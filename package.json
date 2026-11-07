@@ -17,7 +17,9 @@
     "fake-game": "node scripts/fake-game.mjs",
     "icons": "node scripts/gen-icons.mjs",
     "privacy": "node scripts/privacy-scan.mjs",
-    "privacy:all": "node scripts/privacy-scan.mjs --all"
+    "privacy:all": "node scripts/privacy-scan.mjs --all",
+    "hooks": "git config core.hooksPath .githooks",
+    "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.1.1",
