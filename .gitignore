@@ -1,0 +1,29 @@
+# 依赖
+node_modules/
+dist/
+dist-ssr/
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# 编辑器 / 系统
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.log
+
+# 本地调试产物
+shot-*.png
+shots/
+*.bak
+*.orig
+
+# 本地库 / 测试数据（含真实 MOD 与设置，不进仓库）
+.demo*/
+.l4d2mm/
+
+# 暂不纳入版本库：README.md 等文档整理好再单独提交
+README.md

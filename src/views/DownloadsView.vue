@@ -1,0 +1,918 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import Icon from "@/components/Icon.vue";
+import { useDownloads } from "@/composables/useDownloads";
+import { useLibrary } from "@/composables/useLibrary";
+import { ask } from "@/composables/useConfirm";
+import type { ChunkProgress, DownloadTask } from "@/types";
+import { formatBytes, formatRelative, hueOf } from "@/utils";
+
+const emit = defineEmits<{ (e: "goto", view: "library" | "workshop"): void }>();
+
+const {
+  tasks,
+  active,
+  running,
+  history,
+  paused,
+  moving,
+  init,
+  cancel,
+  retry,
+  pause,
+  resume,
+  pauseAll,
+  resumeAll,
+  cancelAll,
+  remove,
+  clearFinished,
+} = useDownloads();
+const { openAddonsDir, activeLibrary } = useLibrary();
+
+const clearing = ref(false);
+const bulkBusy = ref(false);
+
+onMounted(() => {
+  void init();
+});
+
+const stats = computed(() => {
+  const done = tasks.value.filter((t) => t.status === "done").length;
+  const failed = tasks.value.filter((t) => t.status === "error").length;
+  const totalBytes = tasks.value
+    .filter((t) => t.status === "done")
+    .reduce((sum, t) => sum + t.bytesTotal, 0);
+  return { done, failed, totalBytes };
+});
+
+function statusText(task: DownloadTask): string {
+  switch (task.status) {
+    case "queued":
+      return "排队中";
+    case "resolving":
+      return "解析直链";
+    case "downloading":
+      return "下载中";
+    case "copying":
+      return "本地复制";
+    case "verifying":
+      return "校验文件";
+    case "paused":
+      return "已暂停";
+    case "done":
+      return "已完成";
+    case "canceled":
+      return "已取消";
+    default:
+      return "失败";
+  }
+}
+
+/** 剩余时间：总字节 - 已下 / 速度 */
+function eta(task: DownloadTask): string {
+  if (!task.speed || task.bytesTotal <= 0) return "—";
+  const left = Math.max(0, task.bytesTotal - task.bytesDone);
+  const seconds = Math.round(left / task.speed);
+  if (seconds <= 0) return "即将完成";
+  if (seconds < 60) return `${seconds} 秒`;
+  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+}
+
+function queuePosition(task: DownloadTask): number {
+  return active.value.findIndex((t) => t.key === task.key) + 1;
+}
+
+async function onClear() {
+  clearing.value = true;
+  try {
+    await clearFinished();
+  } finally {
+    clearing.value = false;
+  }
+}
+
+function percentOf(task: DownloadTask): number {
+  if (task.status === "done") return 100;
+  if (!task.bytesTotal) return 0;
+  return Math.min(99.5, Math.max(0, task.percent));
+}
+
+/** 暂停过又恢复的任务：进度条上标出「从断点续传」 */
+function isResumed(task: DownloadTask): boolean {
+  return task.status === "downloading" && task.bytesDone > 0 && task.percent < 5;
+}
+
+async function onPauseAll() {
+  bulkBusy.value = true;
+  try {
+    await pauseAll();
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+
+async function onResumeAll() {
+  bulkBusy.value = true;
+  try {
+    await resumeAll();
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+
+/** 全部取消是不可逆的：整队排队/进行中的任务都会被丢弃，先问一次 */
+async function onCancelAll() {
+  if (!active.value.length) return;
+  const pausedTip = paused.value.length ? `其中 ${paused.value.length} 个是暂停中的（半成品会被删掉）。` : "";
+  const ok = await ask({
+    title: "取消全部下载？",
+    message: `队列里还有 ${active.value.length} 个任务，取消后正在下载的部分会被丢弃。`,
+    detail: pausedTip + "已完成的记录不受影响，之后还能在历史里「重试」。",
+    confirmText: "全部取消",
+    cancelText: "继续下载",
+    danger: true,
+  });
+  if (!ok) return;
+  bulkBusy.value = true;
+  try {
+    await cancelAll();
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+
+/** 只有真正分了块（≥2 线程）才画分段条，单线程/缓存复制保持原来的整条 */
+function hasChunks(task: DownloadTask): boolean {
+  return (task.chunks?.length ?? 0) >= 2;
+}
+
+function chunkLen(c: ChunkProgress): number {
+  return Math.max(1, c.end - c.start + 1);
+}
+
+function chunkPct(c: ChunkProgress, task: DownloadTask): number {
+  if (task.status === "done" || c.status === "done") return 100;
+  return Math.min(100, Math.max(0, (c.done / chunkLen(c)) * 100));
+}
+</script>
+
+<template>
+  <section class="view">
+    <header class="head">
+      <div>
+        <h1>下载</h1>
+        <p class="sub">
+          队列里的任务会按顺序下载到当前库
+          <template v-if="activeLibrary">（{{ activeLibrary.name }}）</template>
+        </p>
+      </div>
+      <div class="head-actions">
+        <button
+          class="btn btn-ghost btn-sm"
+          :disabled="bulkBusy || !paused.length"
+          :title="paused.length ? `继续 ${paused.length} 个暂停的任务` : '没有暂停中的任务'"
+          @click="onResumeAll"
+        >
+          <Icon name="play" :size="14" /> 全部开始
+        </button>
+        <button
+          class="btn btn-ghost btn-sm"
+          :disabled="bulkBusy || !moving"
+          :title="moving ? '暂停队列，不再自动开始下一个' : '没有正在进行的任务'"
+          @click="onPauseAll"
+        >
+          <Icon name="pause" :size="14" /> 全部暂停
+        </button>
+        <button
+          class="btn btn-ghost btn-sm is-danger"
+          :disabled="bulkBusy || !active.length"
+          title="取消队列里的所有任务"
+          @click="onCancelAll"
+        >
+          <Icon name="x" :size="14" /> 全部取消
+        </button>
+        <span class="head-sep" />
+        <button class="btn btn-ghost btn-sm" :disabled="clearing || !history.length" @click="onClear">
+          <Icon name="trash" :size="14" /> 清空已完成
+        </button>
+        <button class="btn btn-sm" @click="emit('goto', 'workshop')">
+          <Icon name="store" :size="14" /> 去工坊
+        </button>
+      </div>
+    </header>
+
+    <!-- 概况 -->
+    <div class="summary card">
+      <div class="sum-item">
+        <span class="sum-label">进行中</span>
+        <strong>{{ active.length }}</strong>
+      </div>
+      <div class="sum-item">
+        <span class="sum-label">已完成</span>
+        <strong>{{ stats.done }}</strong>
+      </div>
+      <div class="sum-item">
+        <span class="sum-label">失败</span>
+        <strong :class="{ danger: stats.failed > 0 }">{{ stats.failed }}</strong>
+      </div>
+      <div class="sum-item">
+        <span class="sum-label">累计下载</span>
+        <strong>{{ formatBytes(stats.totalBytes) }}</strong>
+      </div>
+      <div class="sum-live">
+        <template v-if="running">
+          <span class="dot" />
+          <span class="live-text">
+            {{ running.title }} · {{ statusText(running) }}
+            <template v-if="running.speed"> · {{ formatBytes(running.speed) }}/s</template>
+          </span>
+        </template>
+        <template v-else>
+          <span v-if="paused.length" class="idle">已暂停 {{ paused.length }} 个任务</span>
+          <span v-else class="idle">空闲</span>
+        </template>
+      </div>
+    </div>
+
+    <!-- 空状态 -->
+    <div v-if="!tasks.length" class="empty card">
+      <span class="empty-mark"><Icon name="download" :size="24" /></span>
+      <p>还没有下载任务</p>
+      <span class="faint">
+        在「工坊」里解析物品后点「下载到库」，任务会出现在这里
+      </span>
+      <button class="btn btn-primary btn-sm" @click="emit('goto', 'workshop')">
+        <Icon name="store" :size="14" /> 去工坊挑 MOD
+      </button>
+    </div>
+
+    <!-- 进行中 -->
+    <section v-if="active.length" class="group">
+      <h2 class="group-title">
+        进行中<span class="faint"> · {{ active.length }}</span>
+        <span v-if="paused.length" class="faint"> · {{ paused.length }} 个已暂停</span>
+      </h2>
+      <article
+        v-for="task in active"
+        :key="task.key"
+        class="task card is-active"
+        :class="{ 'is-paused': task.status === 'paused' }"
+      >
+        <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
+          <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
+          <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
+          <span class="queue-no">#{{ queuePosition(task) }}</span>
+        </div>
+
+        <div class="task-body">
+          <div class="task-head">
+            <h3 class="task-title">{{ task.title }}</h3>
+            <span
+              v-if="task.proxy"
+              class="chip proxy"
+              :title="`这条任务经代理下载：${task.proxy}`"
+            >
+              代理
+            </span>
+            <span class="chip ws">WORKSHOP</span>
+            <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+          </div>
+
+          <div class="meta-line">
+            <span class="mono">#{{ task.workshopId }}</span>
+            <span class="dot-sep">·</span>
+            <span>目标库：{{ task.libraryName }}</span>
+            <template v-if="task.threads">
+              <span class="dot-sep">·</span>
+              <span class="thread-note">{{ task.threads }} 线程</span>
+            </template>
+          </div>
+
+          <div
+            class="track"
+            :class="{
+              indeterminate: task.status === 'resolving' || task.status === 'verifying',
+              segmented: hasChunks(task),
+            }"
+          >
+            <template v-if="hasChunks(task)">
+              <div
+                v-for="c in task.chunks"
+                :key="c.index"
+                class="chunk"
+                :class="c.status"
+                :title="`线程 ${c.index + 1} · ${formatBytes(c.done)} / ${formatBytes(chunkLen(c))}${c.speed ? ` · ${formatBytes(c.speed)}/s` : ''}`"
+              >
+                <div
+                  class="chunk-fill"
+                  :class="c.status"
+                  :style="{ width: `${chunkPct(c, task)}%` }"
+                />
+              </div>
+            </template>
+            <div v-else class="track-fill" :style="{ width: `${percentOf(task)}%` }" />
+          </div>
+
+          <div class="progress-line">
+            <span class="progress-text">
+              {{ task.message }}
+              <template v-if="isResumed(task)">（断点续传）</template>
+            </span>
+            <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
+            <span v-if="task.speed" class="progress-speed">
+              {{ formatBytes(task.speed) }}/s · 剩余 {{ eta(task) }}
+            </span>
+            <span v-if="task.status === 'paused'" class="progress-speed paused-note">
+              进度已保留，点「开始」继续
+            </span>
+            <span class="progress-num">{{ Math.round(percentOf(task)) }}%</span>
+          </div>
+        </div>
+
+        <div class="task-actions">
+          <button
+            v-if="task.status === 'paused'"
+            class="btn btn-ghost btn-sm"
+            title="从断点继续下载"
+            @click="resume(task.key)"
+          >
+            <Icon name="play" :size="14" /> 开始
+          </button>
+          <button v-else class="btn btn-ghost btn-sm" title="暂停并保留已下载的部分" @click="pause(task.key)">
+            <Icon name="pause" :size="14" /> 暂停
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="cancel(task.key)">
+            <Icon name="x" :size="14" /> 取消
+          </button>
+        </div>
+      </article>
+    </section>
+
+    <!-- 历史 -->
+    <section v-if="history.length" class="group">
+      <h2 class="group-title">
+        历史记录<span class="faint"> · {{ history.length }}</span>
+      </h2>
+      <article
+        v-for="task in history"
+        :key="task.key"
+        class="task card"
+        :class="task.status"
+      >
+        <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
+          <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
+          <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
+          <span class="state-mark" :class="task.status">
+            <Icon :name="task.status === 'done' ? 'check' : task.status === 'error' ? 'alert' : 'x'" :size="12" />
+          </span>
+        </div>
+
+        <div class="task-body">
+          <div class="task-head">
+            <h3 class="task-title">{{ task.title }}</h3>
+            <span
+              v-if="task.proxy"
+              class="chip proxy"
+              :title="`这条任务经代理下载：${task.proxy}`"
+            >
+              代理
+            </span>
+            <span class="chip ws">WORKSHOP</span>
+            <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+            <span v-if="task.source" class="chip">
+              {{ task.source === "game-cache" ? "游戏缓存" : "CDN 直链" }}
+            </span>
+          </div>
+
+          <div class="meta-line">
+            <span class="mono">#{{ task.workshopId }}</span>
+            <span class="dot-sep">·</span>
+            <span>{{ task.libraryName }}</span>
+            <template v-if="task.files.length">
+              <span class="dot-sep">·</span>
+              <span class="mono">{{ task.files.join("、") }}</span>
+            </template>
+            <template v-if="task.finishedAt">
+              <span class="dot-sep">·</span>
+              <span>{{ formatRelative(task.finishedAt) }}</span>
+            </template>
+          </div>
+
+          <p v-if="task.status === 'error' && task.error" class="error-text">
+            <Icon name="alert" :size="13" /> {{ task.error }}
+          </p>
+
+          <div v-else-if="task.status === 'done'" class="done-line">
+            <Icon name="check" :size="14" />
+            <span>{{ task.message }}</span>
+            <button class="link" @click="emit('goto', 'library')">在 MOD 库查看</button>
+            <button class="link" @click="openAddonsDir()">打开库目录</button>
+          </div>
+        </div>
+
+        <div class="task-actions">
+          <button
+            v-if="task.status !== 'done'"
+            class="btn btn-ghost btn-sm"
+            @click="retry(task.key)"
+          >
+            <Icon name="refresh" :size="14" /> 重试
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="remove(task.key)">
+            <Icon name="trash" :size="14" /> 移除
+          </button>
+        </div>
+      </article>
+    </section>
+  </section>
+</template>
+
+<style scoped>
+.view {
+  height: 100%;
+  overflow-y: auto;
+  padding: 22px 26px 30px;
+}
+
+.head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 16px;
+  /* 窄窗口时按钮组整体换到标题下面，而不是被挤出右边界 */
+  flex-wrap: wrap;
+}
+
+.head h1 {
+  font-size: 21px;
+  letter-spacing: 0.4px;
+}
+
+.sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex: 0 0 auto;
+  max-width: 620px;
+}
+
+.head-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 5px;
+  background: var(--border);
+}
+
+/* 「全部取消」是危险操作：平时低调，悬停/可用时给一点红 */
+.btn.is-danger:not(:disabled) {
+  color: var(--danger-text);
+}
+
+.btn.is-danger:not(:disabled):hover {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+/* ---------- 概况 ---------- */
+
+.summary {
+  display: flex;
+  align-items: center;
+  gap: 26px;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+}
+
+.sum-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 62px;
+}
+
+.sum-label {
+  font-size: 10.5px;
+  color: var(--text-3);
+  letter-spacing: 0.4px;
+}
+
+.sum-item strong {
+  font-size: 17px;
+  font-weight: 700;
+}
+
+.sum-item strong.danger {
+  color: var(--danger-text);
+}
+
+.sum-live {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  min-width: 0;
+}
+
+.live-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 380px;
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-soft);
+  animation: breathe 1.5s ease-in-out infinite;
+  flex: 0 0 auto;
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.idle {
+  color: var(--text-3);
+}
+
+/* ---------- 空状态 ---------- */
+
+.empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 300px;
+  padding: 30px;
+  text-align: center;
+}
+
+.empty-mark {
+  width: 46px;
+  height: 46px;
+  border-radius: 13px;
+  display: grid;
+  place-items: center;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  margin-bottom: 4px;
+}
+
+.empty p {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.empty .btn {
+  margin-top: 8px;
+}
+
+/* ---------- 任务 ---------- */
+
+.group + .group {
+  margin-top: 22px;
+}
+
+.group-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: 9px;
+  letter-spacing: 0.3px;
+}
+
+.task {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 15px;
+  margin-bottom: 9px;
+}
+
+.task.is-active {
+  border-color: var(--accent-line);
+  box-shadow: var(--accent-ring) 0 0 0 3px;
+}
+
+/* 暂停的任务不再「活着」，去掉强调光晕，换成虚线边 */
+.task.is-active.is-paused {
+  border-style: dashed;
+  border-color: var(--warn-line);
+  box-shadow: none;
+}
+
+.thumb {
+  position: relative;
+  flex: 0 0 auto;
+  width: 64px;
+  height: 64px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: linear-gradient(
+    140deg,
+    hsl(var(--hue, 210) 42% 62% / 0.28),
+    hsl(calc(var(--hue, 210) + 40) 38% 52% / 0.16)
+  );
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+}
+
+.thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.thumb-fallback {
+  color: var(--text-3);
+  opacity: 0.75;
+}
+
+.queue-no {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #fff;
+  background: rgba(18, 22, 30, 0.6);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.state-mark {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: var(--text-3);
+}
+
+.state-mark.done {
+  background: var(--ok);
+}
+
+.state-mark.error {
+  background: var(--danger);
+}
+
+.task-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.task-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.task-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46%;
+}
+
+.chip.ws {
+  color: var(--info-text);
+  background: var(--info-soft);
+  border: 1px solid var(--info-line);
+  font-size: 9.5px;
+  letter-spacing: 0.6px;
+  padding: 1px 6px;
+}
+
+/* 走代理下载的标记。虚线边框 + 品牌色，和实线的状态标签区分开：
+   它说的是「流量从哪出去的」，不是任务成功还是失败。 */
+.chip.proxy {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px dashed var(--accent-line);
+  font-size: 9.5px;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+  cursor: help;
+}
+
+.chip.done {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.chip.error {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+
+.chip.canceled {
+  color: var(--text-3);
+}
+
+.chip.paused {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+
+/* 校验是个很快的阶段，用信息色，别和「下载中」抢注意力 */
+.chip.verifying {
+  color: var(--info-text);
+  background: var(--info-soft);
+  border-color: var(--info-line);
+}
+
+.meta-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.dot-sep {
+  opacity: 0.5;
+}
+
+.track {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+  margin: 9px 0 5px;
+}
+
+.track-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  transition: width 0.35s ease;
+}
+
+.track.indeterminate .track-fill {
+  width: 34% !important;
+  animation: slide 1.1s ease-in-out infinite;
+}
+
+/* ---------- 多线程分段进度条 ----------
+   一条进度条按线程数平分成 N 段，每段只填自己那一路的完成比例。 */
+.track.segmented {
+  display: flex;
+  gap: 3px;
+  background: transparent;
+  overflow: visible;
+}
+.chunk {
+  flex: 1 1 0;
+  min-width: 3px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+.chunk-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  transition: width 0.25s ease;
+}
+.chunk.running .chunk-fill {
+  animation: chunk-pulse 1.4s ease-in-out infinite;
+}
+.chunk-fill.done {
+  background: var(--ok);
+}
+.chunk-fill.retrying {
+  background: var(--warn);
+}
+.chunk-fill.waiting {
+  opacity: 0.28;
+}
+@keyframes chunk-pulse {
+  0%,
+  100% {
+    filter: brightness(1);
+  }
+  50% {
+    filter: brightness(1.18);
+  }
+}
+
+.thread-note {
+  color: var(--accent-text);
+}
+
+@keyframes slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.progress-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+/* 消息吃剩余宽度，速度和百分比靠右，窄窗时消息先省略 */
+.progress-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.progress-speed {
+  flex: 0 0 auto;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-num {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.paused-note {
+  color: var(--warn-text);
+}
+
+.task-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.error-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  border-radius: 7px;
+  padding: 7px 9px;
+  line-height: 1.5;
+}
+
+.done-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--ok-text);
+}
+
+.done-line .link {
+  color: var(--accent-text);
+}
+</style>

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>SafeRoom 提醒</title>
+    <script>
+      // 桌面提醒是独立窗口，首帧前也要套好皮肤，否则深色下会闪一下白
+      (function () {
+        var theme = "light";
+        try {
+          var saved = localStorage.getItem("l4d2.theme");
+          if (saved === "dark" || saved === "light") theme = saved;
+        } catch (e) {
+          /* 存储不可用时用默认值 */
+        }
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.style.colorScheme = theme;
+      })();
+    </script>
+  </head>
+  <body class="notify-body">
+    <div id="app"></div>
+    <script type="module" src="/src/notify-main.ts"></script>
+  </body>
+</html>

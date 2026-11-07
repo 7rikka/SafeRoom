@@ -1,0 +1,551 @@
+/**
+ * 前后端共享的数据结构，字段与 Rust 端 `#[serde(rename_all = "camelCase")]`
+ * 保持一致。
+ */
+
+export interface DirCount {
+  dir: string;
+  files: number;
+  bytes: number;
+}
+
+/** 拆包分析：不解压，只读目录树统计 */
+export interface ModAnalysis {
+  fileCount: number;
+  totalBytes: number;
+  storedBytes: number;
+  vpkVersion: number;
+  kinds: string[];
+  topDirs: DirCount[];
+  hasAddoninfo: boolean;
+  campaign: boolean;
+  analyzedAt: number;
+}
+
+export interface ModEntry {
+  /** 相对库目录的路径，游戏库里同时也是 addonlist.txt 的键，例如 `workshop/123.vpk` */
+  fileName: string;
+  absPath: string;
+  title: string;
+  /** 用户自定义名称（库内 mods.json） */
+  customTitle: string | null;
+  /** 工坊来源 id */
+  workshopId: string | null;
+  /** 工坊上的物品标题（下载时记录，优先于文件名） */
+  workshopTitle: string | null;
+  /** 工坊发布时间（毫秒）；本地文件没有这个概念，只有工坊来源才有 */
+  publishedAt: number | null;
+  /** 工坊页面上的简介（作者主要维护的那份） */
+  workshopDescription: string | null;
+  /** 加载优先级序号，0 最高 */
+  priorityRank: number | null;
+  analysis: ModAnalysis | null;
+  author: string | null;
+  version: string | null;
+  tags: string[];
+  description: string | null;
+  enabled: boolean;
+  sizeBytes: number;
+  modifiedAt: number;
+  hasImage: boolean;
+  isWorkshop: boolean;
+  valid: boolean;
+  parseError: string | null;
+}
+
+export interface GameLocation {
+  gameDir: string;
+  dataDir: string;
+  addonsDir: string;
+  addonsDirExists: boolean;
+  source: string;
+}
+
+/** 库类型：game = 游戏 addons 目录；folder = 用户自建目录 */
+export type LibraryKind = "game" | "folder";
+
+export interface Library {
+  id: string;
+  name: string;
+  /** mods 所在目录 */
+  path: string;
+  kind: LibraryKind;
+  gameDir?: string | null;
+  createdAt: number;
+}
+
+export interface LibraryPayload {
+  libraries: Library[];
+  activeId: string | null;
+}
+
+/** 「安装到游戏」用的方式 */
+export type InstallMode = "copy" | "hardlink" | "symlink";
+
+/** 安装到游戏的落盘结果：实际用了哪种方式、有没有回退 */
+export interface InstallResult {
+  fileName: string;
+  /** 实际生效的方式（链接建不起来时会变成 copy） */
+  mode: InstallMode;
+  /** 设置里要求的方式 */
+  requested: InstallMode;
+  /** 回退原因，例如「硬链接不可用（跨卷）」 */
+  fallback: string | null;
+}
+
+export interface Settings {
+  gameDir: string | null;
+  gameDirSource: string | null;
+  libraries: Library[];
+  activeLibraryId: string | null;
+  /** 工坊下载的并发连接数，1 表示单线程 */
+  downloadThreads: number;
+  /** 同时下载几条任务（1~5） */
+  maxConcurrentDownloads: number;
+  /** 下载完成后校验 VPK 结构与 CRC32 */
+  verifyDownloads: boolean;
+  /** 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理） */
+  downloadViaProxy: boolean;
+  /** 下载任务开始/完成/失败时在桌面右下角弹提醒 */
+  notifications: boolean;
+  /** 安装到游戏 addons 的方式 */
+  installMode: InstallMode;
+  /** 访问 Steam 接口的代理，例如 http://127.0.0.1:7890 */
+  proxy: string | null;
+  /** 服务器刷新用的 SOCKS5 代理（例如 socks5://127.0.0.1:7890） */
+  socks5Proxy: string | null;
+  /** 工坊接口语言：schinese / tchinese / english / japanese … */
+  workshopLanguage: string;
+  /** 标签显示语言：zh / en */
+  tagLang: "zh" | "en";
+  /** 排序优先用哪种名称：original / custom */
+  namePriority: "original" | "custom";
+  /** 服务器搜索默认区域 */
+  serverRegion: string;
+  /** Steam Web API key（不走 UDP master 时用它搜服务器） */
+  steamApiKey: string | null;
+  /** 收藏的服务器地址 */
+  favoriteServers: string[];
+  lastScanAt: number | null;
+  lastScanCount: number | null;
+  /** 调试模式：额外开一个窗口实时显示后台日志 */
+  debugMode: boolean;
+}
+
+/** MOD 清单里的一项：只记引用，删掉不影响库里的文件 */
+export interface ListItem {
+  /** 相对库目录的文件名（正斜杠） */
+  file: string;
+  /** 加入清单时的显示名 */
+  title: string | null;
+  /** 工坊 id，对方库里没有时可以照着下 */
+  workshopId: string | null;
+}
+
+/** 一个 MOD 清单（库内 `.l4d2mm/lists.json`） */
+export interface ModList {
+  id: string;
+  name: string;
+  mods: ListItem[];
+  createdAt: number;
+  updatedAt: number;
+  note: string | null;
+}
+
+/** 调试窗口里的一行后台日志 */
+export interface DebugLogLine {
+  seq: number;
+  /** info / net / cmd / warn / error */
+  level: string;
+  target: string;
+  message: string;
+  at: number;
+}
+
+/** 网络连通性探测结果 */
+export interface ProbeResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+}
+
+export interface ScanResult {
+  libraryId: string;
+  libraryName: string;
+  libraryKind: LibraryKind;
+  modsDir: string;
+  mods: ModEntry[];
+  warnings: string[];
+  scannedAt: number;
+  elapsedMs: number;
+  enabledCount: number;
+  totalSize: number;
+}
+
+export interface ModDetail {
+  entry: ModEntry;
+  description: string;
+  addonInfoRaw: string;
+  vpkVersion: number | null;
+  fileCount: number;
+  analysis: ModAnalysis | null;
+}
+
+export interface Bootstrap {
+  settings: Settings;
+  location: GameLocation | null;
+  appVersion: string;
+  platform: string;
+  configPath: string;
+}
+
+export interface ToggleResult {
+  changed: boolean;
+  enabled: boolean;
+  fileName: string;
+}
+
+/* ---------------- 创意工坊 ---------------- */
+
+export interface PlayerInfo {
+  index: number;
+  name: string;
+  /** 击杀数 */
+  score: number;
+  /** 已在线秒数 */
+  duration: number;
+}
+
+export interface ServerRule {
+  key: string;
+  value: string;
+}
+
+export interface ServerDetail {
+  info: ServerInfo;
+  players: PlayerInfo[];
+  /** 玩家列表拿不到时的原因（服务器可能不回应 A2S_PLAYER） */
+  playersError: string | null;
+  /** 服务器 cvar（游戏模式、难度、作弊开关…） */
+  rules: ServerRule[];
+  rulesError: string | null;
+}
+
+export interface WorkshopItem {
+  id: string;
+  title: string;
+  description: string;
+  authorSteamId: string;
+  authorName: string | null;
+  previewUrl: string | null;
+  fileSize: number;
+  timeCreated: number;
+  timeUpdated: number;
+  tags: string[];
+  subscriptions: number;
+  favorited: number;
+  views: number;
+  filename: string | null;
+  /** UGC 内容 id（hcontent_file） */
+  ugcId: string | null;
+  /** CDN 直链 */
+  fileUrl: string | null;
+  banned: boolean;
+  /** 本地已有该内容时的说明 */
+  localState: string | null;
+  /** 接口返回的完整字段（未截断），用于「全部字段」展示 */
+  raw: Record<string, unknown>;
+  /** 工坊网页抓到的中文标题（取不到则为空） */
+  cnTitle: string | null;
+  /** 工坊网页抓到的中文简介（纯文本） */
+  cnDescription: string | null;
+}
+
+export interface DownloadReport {
+  id: string;
+  /** game-cache / cdn */
+  source: string;
+  /** 实际使用的并发连接数（game-cache 为 0） */
+  threads: number;
+  libraryId: string;
+  libraryPath: string;
+  files: string[];
+  elapsedMs: number;
+}
+
+/* ---------------- 下载队列 ---------------- */
+
+export type DownloadStatus =
+  | "queued"
+  | "resolving"
+  | "downloading"
+  | "copying"
+  /** 下载完了，正在校验 VPK 结构与 CRC32 */
+  | "verifying"
+  | "paused"
+  | "done"
+  | "error"
+  | "canceled";
+
+/** 单个下载线程（一个 HTTP Range 分块）的实时进度 */
+export interface ChunkProgress {
+  index: number;
+  /** 负责区间的起止字节（含两端） */
+  start: number;
+  end: number;
+  done: number;
+  /** 该线程瞬时速度，字节/秒 */
+  speed: number;
+  /** waiting / running / retrying / done */
+  status: string;
+}
+
+export interface DownloadTask {
+  key: string;
+  workshopId: string;
+  title: string;
+  thumb: string | null;
+  libraryId: string;
+  libraryName: string;
+  status: DownloadStatus;
+  percent: number;
+  message: string;
+  bytesDone: number;
+  bytesTotal: number;
+  /** 字节/秒 */
+  speed: number;
+  threads: number;
+  /** 多线程分块下载时每个线程的独立进度；单线程/缓存复制为空 */
+  chunks: ChunkProgress[];
+  source: string | null;
+  /** 这条任务下载时实际用的代理；null 表示直连（游戏缓存复制也一定是 null） */
+  proxy: string | null;
+  files: string[];
+  error: string | null;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+/* ---------------- 服务器 ---------------- */
+
+export interface ServerInfo {
+  addr: string;
+  name: string;
+  map: string;
+  game: string;
+  players: number;
+  maxPlayers: number;
+  bots: number;
+  pingMs: number;
+  vac: boolean;
+  password: boolean;
+  version: string;
+  keywords: string | null;
+  online: boolean;
+}
+
+/* ---------------- VPK 工具箱 ---------------- */
+
+export interface VpkTreeNode {
+  name: string;
+  kind: "dir" | "file";
+  size: number;
+  path: string;
+  children: VpkTreeNode[];
+}
+
+export interface VpkSummary {
+  path: string;
+  fileName: string;
+  version: number;
+  fileCount: number;
+  totalBytes: number;
+  storedBytes: number;
+  root: VpkTreeNode;
+}
+
+export interface KvPair {
+  key: string;
+  value: string;
+}
+
+/** 点开包里某个文件时拿到的内容 */
+export interface VpkEntryView {
+  path: string;
+  bytes: number;
+  kind: "kv" | "text" | "binary";
+  text: string | null;
+  truncated: boolean;
+  kv: KvPair[];
+}
+
+export interface SprayResult {
+  path: string;
+  fileName: string;
+  bytes: number;
+  textureName: string;
+}
+
+/** 喷漆计划：VMT 预览文本 + 各文件预估字节数（无需真实像素） */
+export interface SprayPlan {
+  vmt: string;
+  vtfBytes: number;
+  vmtBytes: number;
+  addonInfoBytes: number;
+  vpkBytes: number;
+  mipCount: number;
+  frames: number;
+  /** 封面 addonimage.jpg 的字节数，0 表示不生成 */
+  coverBytes: number;
+  /** L4D2 喷漆 VTF 的实际上限（字节），超出后游戏可能不加载 */
+  l4d2Limit: number;
+}
+
+export interface DownloadProgress {
+  id: string;
+  phase: "resolving" | "downloading" | "copying" | "done" | "error";
+  percent: number | null;
+  message: string;
+}
+
+export type ViewKey = "home" | "library" | "workshop" | "downloads" | "toolbox" | "settings";
+export type FilterKey = "all" | "enabled" | "disabled";
+export type SortKey = "default" | "priority" | "title" | "size" | "recent";
+
+/* ---------------- VTF 解析 ---------------- */
+
+/** 解析对象：磁盘上的文件，或 VPK 里的某个条目 */
+export type VtfSource =
+  | { kind: "file"; path: string }
+  | { kind: "vpk"; vpk: string; entry: string };
+
+/** 预览图：后端解好的 RGBA8888，base64 编码，交给 canvas 画 */
+export interface VtfPreview {
+  ok: boolean;
+  message: string | null;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  level: number;
+  frame: number;
+  pixels: string;
+}
+
+export interface VtfFlag {
+  bit: number;
+  name: string;
+  set: boolean;
+}
+
+export interface VtfResource {
+  typeId: number;
+  name: string;
+  flags: number;
+  offset: number;
+  /** `RSRCF_HAS_NO_DATA_CHUNK`：最后 4 字节是内联值，不是偏移 */
+  inline: boolean;
+}
+
+export interface VtfMip {
+  level: number;
+  width: number;
+  height: number;
+  offset: number;
+  bytes: number;
+}
+
+export interface VtfThumb {
+  offset: number;
+  bytes: number;
+  width: number;
+  height: number;
+  formatName: string;
+  preview: VtfPreview;
+}
+
+export interface VtfSegment {
+  label: string;
+  kind: "header" | "thumb" | "image" | "extra";
+  offset: number;
+  bytes: number;
+}
+
+export interface VtfCheck {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface VtfInfo {
+  name: string;
+  origin: string;
+  sourceKind: "file" | "vpk";
+  fileBytes: number;
+
+  version: string;
+  major: number;
+  minor: number;
+  headerSize: number;
+  expectedHeaderSize: number;
+  width: number;
+  height: number;
+  depth: number;
+  frames: number;
+  startFrame: number;
+  flags: number;
+  flagRows: VtfFlag[];
+  reflectivity: [number, number, number];
+  bumpScale: number;
+
+  imageFormat: number;
+  imageFormatName: string;
+  mipCount: number;
+  maxMips: number;
+  lowResFormat: number;
+  lowResFormatName: string;
+  lowResWidth: number;
+  lowResHeight: number;
+
+  faces: number;
+  isCube: boolean;
+
+  resources: VtfResource[];
+  mips: VtfMip[];
+  thumbnail: VtfThumb | null;
+  imageOffset: number;
+  imageBytes: number;
+  layout: VtfSegment[];
+  trailingBytes: number;
+  computedBytes: number;
+
+  checks: VtfCheck[];
+  warnings: string[];
+  headerDump: number[];
+  preview: VtfPreview;
+}
+
+/* ---------------- 浏览器扩展联动（saferoom:// 深链） ---------------- */
+
+/** 浏览器里点「使用 SafeRoom 下载」之后，后端处理完这条链接的结论 */
+export interface DeeplinkNotice {
+  workshopId: string;
+  /** 是否已经进了下载队列 */
+  ok: boolean;
+  /** 入队时的任务标题（后台解析到中文名后会再更新一次） */
+  title: string | null;
+  /** 失败原因，比如「还没有任何 MOD 库」 */
+  error: string | null;
+}
+
+/** `saferoom://` 协议注册现状 */
+export interface DeeplinkStatus {
+  /** 注册表里当前指向的命令行，null = 没注册 */
+  command: string | null;
+  /** 当前进程的可执行文件路径 */
+  exe: string;
+  /** 注册的命令行是否就是当前这个 exe */
+  matchesCurrent: boolean;
+}

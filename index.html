@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>安全屋 SafeRoom — L4D2 MOD 管理器</title>
+    <script>
+      // 首屏前套用已保存的皮肤（默认浅色）和字号，避免深色闪一下 / 字号跳一下
+      (function () {
+        var theme = "light";
+        var zoom = { sm: "0.9", md: "1", lg: "1.12", xl: "1.25" };
+        try {
+          var saved = localStorage.getItem("l4d2.theme");
+          if (saved === "dark" || saved === "light") theme = saved;
+        } catch (e) {
+          /* 存储不可用时用默认值 */
+        }
+        var font = "md";
+        try {
+          var f = localStorage.getItem("l4d2.fontScale");
+          if (f && zoom[f]) font = f;
+        } catch (e) {
+          /* 同上 */
+        }
+        document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.font = font;
+        document.documentElement.style.colorScheme = theme;
+        document.documentElement.style.zoom = zoom[font];
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

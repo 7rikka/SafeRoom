@@ -1,0 +1,13 @@
+# 仓库里一律存 LF；钩子脚本必须是 LF，否则 Git Bash 里 shebang 带 \r 直接报错
+* text=auto
+
+.githooks/* text eol=lf
+scripts/*.mjs text eol=lf
+
+# 二进制，别做换行转换 / diff
+*.png binary
+*.jpg binary
+*.ico binary
+*.vpk binary
+*.vtf binary
+*.vmt binary

@@ -1,0 +1,3255 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
+import { api, pickDirectory, pickFile, toMessage } from "@/api";
+import Icon from "@/components/Icon.vue";
+import FramePickerDialog from "@/components/FramePickerDialog.vue";
+import ToggleSwitch from "@/components/ToggleSwitch.vue";
+import { useDownloads } from "@/composables/useDownloads";
+import { useLibrary } from "@/composables/useLibrary";
+import { useToast } from "@/composables/useToast";
+import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
+import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
+import VtfInspector from "@/components/VtfInspector.vue";
+import type {
+  ServerDetail,
+  ServerInfo,
+  SprayPlan,
+  VpkEntryView,
+  VpkSummary,
+  VpkTreeNode,
+  VtfSource,
+} from "@/types";
+import { formatBytes } from "@/utils";
+
+const toast = useToast();
+const { libraries, activeId, refresh, settings } = useLibrary();
+const { init: initDownloads } = useDownloads();
+
+type Tab = "spray" | "vpk" | "vtf" | "servers";
+const tab = ref<Tab>("spray");
+
+/** 「VTF 解析」当前要看的贴图（磁盘文件或 VPK 内条目，null 表示还没导入） */
+const vtfSource = ref<VtfSource | null>(null);
+
+const TABS: {
+  key: Tab;
+  label: string;
+  icon: "image" | "package" | "layers" | "server";
+  hint: string;
+}[] = [
+  { key: "spray", label: "喷漆制作", icon: "image", hint: "图片 → VTF + VMT → VPK" },
+  { key: "vpk", label: "VPK 工具", icon: "package", hint: "拆包 / 封包 / 结构预览" },
+  { key: "vtf", label: "VTF 解析", icon: "layers", hint: "看头部字段、mip 链、资源目录" },
+  { key: "servers", label: "服务器", icon: "server", hint: "搜索、查询、直连" },
+];
+
+onMounted(async () => {
+  void initDownloads();
+  void loadPlan();
+
+  // 调试用：`?tab=vpk&vpk=D://xx.vpk` 可以直接落到某个页签并打开一个包，
+  // 省得每次截图都要点系统文件对话框。
+  const params = new URLSearchParams(window.location.search);
+  const preset = params.get("tab");
+  if (preset === "spray" || preset === "vpk" || preset === "vtf" || preset === "servers") {
+    tab.value = preset;
+  }
+  const presetVpk = params.get("vpk");
+  if (presetVpk) {
+    tab.value = "vpk";
+    await loadVpk(presetVpk);
+  }
+  // `?vtf=D://xx.vtf`：直接解析一个本地贴图，截图/复现都省事
+  const presetVtf = params.get("vtf");
+  if (presetVtf) {
+    tab.value = "vtf";
+    vtfSource.value = { kind: "file", path: presetVtf };
+  }
+});
+
+/* ===================== 喷漆 ===================== */
+
+const SPRAY = reactive({
+  name: "my_spray",
+  title: "我的喷漆",
+  author: "",
+  width: 256,
+  height: 256,
+  /// VTF 文件格式版本：7.2（默认，所有引擎分支都吃）/ 7.3 / 7.4（Source 2013+）
+  version: "7.2" as "7.2" | "7.3" | "7.4",
+  format: "dxt5",
+  mipmaps: true,
+  shader: "UnlitGeneric",
+  translucent: true,
+  ignoreZ: false,
+  fit: "cover" as "cover" | "contain" | "stretch",
+  /// 生成封面 addonimage.jpg（进 VPK 根目录，MOD 卡片和游戏 addons 列表都读它）
+  cover: true,
+  /// 生成材质 .vmt（关掉只出 .vtf：适合手写 VMT 或复用已有材质，游戏不会自己加载）
+  vmt: true,
+  /// 输出方式：vpk = 打成 mod 进库；files = 只写 VTF + VMT 两个文件
+  output: "vpk" as "vpk" | "files",
+  /// 打成 VPK 时的落点：library = 进库（写元数据）；folder = 只导出到指定目录，不进库
+  vpkTarget: "library" as "library" | "folder",
+  /// 导出目录（绝对路径），files 模式与 vpk+folder 共用
+  outDir: "",
+  libraryId: "" as string,
+  fileName: "",
+});
+
+/* ---------- 喷漆设置持久化 ---------- */
+
+/**
+ * 把「配置」记到 localStorage：尺寸 / 格式 / 版本 / 输出方式 / 库 / 文件名等。
+ *
+ * 图片像素和抽帧结果不落盘 —— 那是几百 KB 的运行态数据，下次也未必还用同一张图。
+ * 恢复时所有字段都过一遍校验，脏数据（改过 key、老版本枚举值）直接忽略用默认值，
+ * 不能让一条坏配置把界面带偏。
+ */
+const SPRAY_STORAGE_KEY = "l4d2.spray.settings";
+const SPRAY_PERSIST_KEYS = [
+  "name",
+  "title",
+  "author",
+  "width",
+  "height",
+  "version",
+  "format",
+  "mipmaps",
+  "shader",
+  "translucent",
+  "ignoreZ",
+  "fit",
+  "cover",
+  "vmt",
+  "output",
+  "vpkTarget",
+  "outDir",
+  "libraryId",
+  "fileName",
+] as const;
+/** 枚举字段的白名单：只认这些值，其余一律丢弃 */
+const SPRAY_ENUMS: Record<string, readonly string[]> = {
+  version: ["7.2", "7.3", "7.4"],
+  format: ["dxt5", "dxt1", "bgra8888", "bgr888"],
+  shader: ["UnlitGeneric", "DecalModulate", "LightmappedGeneric"],
+  fit: ["cover", "contain", "stretch"],
+  output: ["vpk", "files"],
+  vpkTarget: ["library", "folder"],
+};
+
+function loadSpraySettings() {
+  let saved: unknown;
+  try {
+    const raw = localStorage.getItem(SPRAY_STORAGE_KEY);
+    if (!raw) return;
+    saved = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (!saved || typeof saved !== "object") return;
+  const obj = saved as Record<string, unknown>;
+  const target = SPRAY as unknown as Record<string, unknown>;
+
+  for (const key of ["name", "title", "author", "outDir", "libraryId", "fileName"] as const) {
+    const v = obj[key];
+    // 限长：防止旧数据里塞了超长字符串把输入框撑坏
+    if (typeof v === "string" && v.length <= 512) target[key] = v;
+  }
+  for (const key of ["mipmaps", "translucent", "ignoreZ", "cover", "vmt"] as const) {
+    if (typeof obj[key] === "boolean") target[key] = obj[key];
+  }
+  for (const [key, allowed] of Object.entries(SPRAY_ENUMS)) {
+    const v = obj[key];
+    if (typeof v === "string" && allowed.includes(v)) target[key] = v;
+  }
+
+  const w = obj.width;
+  const h = obj.height;
+  if (
+    typeof w === "number" &&
+    typeof h === "number" &&
+    Number.isInteger(w) &&
+    Number.isInteger(h) &&
+    w >= 4 &&
+    h >= 4 &&
+    w <= 4096 &&
+    h <= 4096
+  ) {
+    SPRAY.width = w;
+    SPRAY.height = h;
+  }
+  // 高清档只吃 DXT1 + 无 mipmap，老配置若存了别的组合，恢复时纠正回来
+  if (!isPow2(SPRAY.width) || !isPow2(SPRAY.height)) {
+    SPRAY.format = "dxt1";
+    SPRAY.mipmaps = false;
+  }
+}
+
+function saveSpraySettings() {
+  try {
+    const source = SPRAY as unknown as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of SPRAY_PERSIST_KEYS) out[key] = source[key];
+    localStorage.setItem(SPRAY_STORAGE_KEY, JSON.stringify(out));
+  } catch {
+    /* 隐私模式 / 配额满：静默忽略，不影响生成 */
+  }
+}
+
+loadSpraySettings();
+
+// 改完 300ms 再落盘，拖尺寸 / 连点格式时不会高频写 localStorage
+let spraySaveTimer: number | undefined;
+watch(
+  SPRAY,
+  () => {
+    if (spraySaveTimer) window.clearTimeout(spraySaveTimer);
+    spraySaveTimer = window.setTimeout(saveSpraySettings, 300);
+  },
+  { deep: true },
+);
+
+// 记住的库如果被删了，下拉会变成空白项，这里清回「当前库」
+watch(libraries, (list) => {
+  if (SPRAY.libraryId && !list.some((lib) => lib.id === SPRAY.libraryId)) {
+    SPRAY.libraryId = "";
+  }
+});
+
+/// VTF 版本档：7.3/7.4 在 80 字节基础头后多 8 字节资源目录，体积比 7.2 大 8 B。
+/// 喷漆这条路在所有分支上都吃 7.2，老引擎读不懂带资源目录的 7.3+，所以默认 7.2。
+const VTF_VERSIONS: { key: "7.2" | "7.3" | "7.4"; label: string; hint: string }[] = [
+  { key: "7.2", label: "7.2", hint: "Source 早期分支（含 L4D2）最稳妥，所有工具都吃" },
+  { key: "7.3", label: "7.3", hint: "Source 2013+ 期望的写法，多 8 字节资源目录" },
+  { key: "7.4", label: "7.4", hint: "结构同 7.3，支持更新的像素格式（我们用不到）" },
+];
+
+/**
+ * 尺寸预设。
+ *
+ * 前三档是正规的 2 的幂；`1020 × 1020` 是社区流传的「高清喷漆」黑科技：
+ * 1024×1024 的 DXT1 是 524288 B，加 80 字节头就超了 L4D2 的 512 KB；
+ * 边长砍到 1020（255 个 4×4 块）后是 65025 块 × 8 = 520200 B，加头 520280 B，
+ * 刚好压在 512 KB 以下。代价是必须 DXT1 + 无 mipmap，且纹理过滤会异常。
+ */
+type SizePreset = { w: number; h: number; label: string; hd?: boolean; hint?: string };
+const SIZES: SizePreset[] = [
+  { w: 128, h: 128, label: "128 × 128" },
+  { w: 256, h: 256, label: "256 × 256", hint: "最常用，动图能放十几帧" },
+  { w: 512, h: 512, label: "512 × 512", hint: "静态清晰，动图基本只剩 1～2 帧" },
+  {
+    w: 1020,
+    h: 1020,
+    label: "1020 × 1020",
+    hd: true,
+    hint: "高清单帧：强制 DXT1、关闭 mipmap。1020 是为了把体积压回 512 KB 以下",
+  },
+];
+const FIT_MODES: { key: "cover" | "contain" | "stretch"; label: string; hint: string }[] = [
+  { key: "cover", label: "裁切填满", hint: "按短边铺满后居中裁切，不变形" },
+  { key: "contain", label: "完整留白", hint: "整张图缩进去，四周透明" },
+  { key: "stretch", label: "拉伸铺满", hint: "强行拉成目标比例，会变形" },
+];
+const SHADERS = [
+  { key: "UnlitGeneric", label: "UnlitGeneric", hint: "自发光，喷漆最常用" },
+  { key: "DecalModulate", label: "DecalModulate", hint: "像血迹那样叠加到表面" },
+  { key: "LightmappedGeneric", label: "LightmappedGeneric", hint: "受场景光照影响" },
+];
+
+const canvasRef = ref<HTMLCanvasElement | null>(null);
+const imageRef = ref<HTMLImageElement | null>(null);
+const imageName = ref("");
+/** 预览框里真正显示的那张图：canvas 只当离屏画布，展示交给 img */
+const previewUrl = ref("");
+const spraying = ref(false);
+
+/** canvas → dataURL，无图时清空，让占位提示露出来 */
+function syncPreviewUrl() {
+  const canvas = canvasRef.value;
+  previewUrl.value = canvas && imageName.value ? canvas.toDataURL("image/png") : "";
+}
+
+/** 画布尺寸跟着「尺寸」设置走，每次改设置都要重画 */
+async function renderPreview() {
+  const canvas = canvasRef.value;
+  const img = imageRef.value;
+  if (!canvas) return;
+  const w = SPRAY.width;
+  const h = SPRAY.height;
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return;
+
+  ctx.clearRect(0, 0, w, h);
+  if (img) {
+    const iw = img.naturalWidth;
+    const ih = img.naturalHeight;
+
+    if (SPRAY.fit === "stretch") {
+      ctx.drawImage(img, 0, 0, w, h);
+    } else {
+      const scale = SPRAY.fit === "cover" ? Math.max(w / iw, h / ih) : Math.min(w / iw, h / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.drawImage(img, (w - dw) / 2, (h - dh) / 2, dw, dh);
+    }
+  }
+
+  syncPreviewUrl();
+}
+
+/** 统一的「拿到一个文件」入口：点击选文件与拖拽都走这里 */
+async function loadFile(file: File) {
+  if (!file.type.startsWith("image/") && !/\.(png|jpe?g|webp|gif|bmp|avif|apng)$/i.test(file.name)) {
+    toast.error("这个文件不是图片，喷漆只支持 PNG / JPG / WebP / GIF / BMP");
+    return;
+  }
+  pickedFile.value = file;
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    toast.error("这张图片读不出来，换一张 PNG / JPG / GIF 试试");
+  };
+  try {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("decode"));
+      img.src = url;
+    });
+  } catch {
+    return;
+  }
+  imageRef.value = img;
+  imageName.value = file.name;
+  if (!SPRAY.title || SPRAY.title === "我的喷漆") {
+    SPRAY.title = file.name.replace(/\.[^.]+$/, "");
+  }
+  if (!SPRAY.fileName) {
+    // 贴图名只能用 ASCII：中文文件名会被滤成下划线再被后端拒掉，兜一个随机名
+    const base = file.name
+      .replace(/\.[^.]+$/, "")
+      .replace(/[^a-zA-Z0-9_-]/g, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 32);
+    SPRAY.fileName = base || `spray_${Math.random().toString(36).slice(2, 8)}`;
+  }
+  await nextTick();
+  // 动图且已打开开关：直接抽帧；否则先按首帧出预览
+  if (animated.value && isAnimatedFile(file) && imageDecoderSupported) {
+    await extractAnimatedFrames();
+  } else {
+    if (animated.value && isAnimatedFile(file) && !imageDecoderSupported) {
+      toast.error("当前运行环境不支持动图抽帧，请改用静态图片");
+    }
+    extractedFrames.value = [];
+    sourceFrameCount.value = 0;
+    await renderPreview();
+    await loadPlan();
+  }
+}
+
+function onPickFile() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = "image/png,image/jpeg,image/webp,image/bmp,image/gif,image/apng,image/avif";
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (file) await loadFile(file);
+  };
+  input.click();
+}
+
+/* ---------- 拖拽导入 ---------- */
+const dragActive = ref(false);
+let dragDepth = 0;
+
+function onDragEnter(e: DragEvent) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  dragDepth += 1;
+  dragActive.value = true;
+}
+
+function onDragOver(e: DragEvent) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = "copy";
+}
+
+function onDragLeave(e: DragEvent) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  e.preventDefault();
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dragActive.value = false;
+}
+
+async function onDrop(e: DragEvent) {
+  if (!e.dataTransfer) return;
+  e.preventDefault();
+  dragDepth = 0;
+  dragActive.value = false;
+  const file = e.dataTransfer.files?.[0];
+  if (!file) return;
+  await loadFile(file);
+}
+
+/** 是否 2 的幂（0 不是，留给后端报错） */
+function isPow2(n: number): boolean {
+  return n > 0 && (n & (n - 1)) === 0;
+}
+
+/**
+ * 当前是不是「高清」档。
+ *
+ * 不能用「宽 ≠ 高」判断 —— 1020×1020 是正方形，但依然不是 2 的幂，
+ * 只有 DXT1 + 无 mipmap 一条活路。这里按 2 的幂判定，宽高拆开也照样成立。
+ */
+const hdMode = computed(() => !isPow2(SPRAY.width) || !isPow2(SPRAY.height));
+/** 进高清档前记下格式/mip 设置，切回来时还原，别让用户白白丢配置 */
+let hdBackup: { format: string; mipmaps: boolean } | null = null;
+
+async function onSizeChange(preset: SizePreset) {
+  const wasHd = hdMode.value;
+  if (preset.hd && !wasHd) {
+    hdBackup = { format: SPRAY.format, mipmaps: SPRAY.mipmaps };
+  } else if (!preset.hd && wasHd) {
+    // 可能是启动时从持久化配置直接进的高清档，那时没有备份，回落到常规默认
+    SPRAY.format = hdBackup?.format ?? "dxt5";
+    SPRAY.mipmaps = hdBackup?.mipmaps ?? true;
+    hdBackup = null;
+  }
+  SPRAY.width = preset.w;
+  SPRAY.height = preset.h;
+  if (preset.hd) {
+    // 非 2 的幂只有这一种组合能被引擎接受，别让用户选出必定失败的配置
+    SPRAY.format = "dxt1";
+    SPRAY.mipmaps = false;
+    if (animated.value) {
+      animated.value = false;
+      extractedFrames.value = [];
+      toast.info("高清尺寸塞不下多帧，已关闭动图");
+    }
+  }
+  await nextTick();
+  await renderPreview();
+  await loadPlan();
+}
+
+function pixelCount(): number {
+  return SPRAY.width * SPRAY.height * 4;
+}
+
+/** 逐帧挑选后真正要写进 VTF 的帧（keep 缺省视为保留） */
+const keptFrames = computed(() =>
+  extractedFrames.value.filter((_, i) => frameKeep.value[i] !== false),
+);
+
+/** 生成时要通过 IPC 传输的像素体积（base64 后），1024/多帧时给用户一个心理预期 */
+const transferBase64Bytes = computed(() => {
+  const frames = animated.value ? Math.max(1, keptFrames.value.length) : 1;
+  return Math.round((SPRAY.width * SPRAY.height * 4 * frames * 4) / 3);
+});
+
+/** VTF 超过游戏上限：L4D2 对自定义喷漆的贴图大小有 512KB 的硬限制 */
+const overLimit = computed(() => !!plan.value && plan.value.vtfBytes > plan.value.l4d2Limit);
+
+/** 只出 VTF + VMT 时不需要库，也不打 addoninfo / 封面 */
+const filesMode = computed(() => SPRAY.output === "files");
+
+/** 打成 VPK 但导出到指定目录（不进库） */
+const vpkToFolder = computed(() => !filesMode.value && SPRAY.vpkTarget === "folder");
+
+/** 是否需要用户先选一个目录：files 模式必填；vpk 导出到文件夹也必填 */
+const needsOutDir = computed(() => filesMode.value || vpkToFolder.value);
+
+/**
+ * 把当前预览画成 256×256 的 JPEG 当封面。
+ *
+ * JPEG 没有透明通道，直接存带透明的贴图会变成黑块，所以先铺一层深色底再
+ * 按 contain 缩放居中 —— 跟 L4D2 addons 列表里的缩略图观感一致。
+ */
+function coverBase64(): string {
+  const src = canvasRef.value;
+  if (!src || !src.width || !src.height) return "";
+  // 静态图看 imageRef；动图看抽出来的帧（画布上放的是第一帧）
+  if (!imageRef.value && extractedFrames.value.length === 0) return "";
+  const size = 256;
+  const cv = document.createElement("canvas");
+  cv.width = size;
+  cv.height = size;
+  const c = cv.getContext("2d");
+  if (!c) return "";
+  c.fillStyle = "#14161a";
+  c.fillRect(0, 0, size, size);
+  c.imageSmoothingEnabled = true;
+  c.imageSmoothingQuality = "high";
+  const scale = Math.min(size / src.width, size / src.height);
+  const dw = src.width * scale;
+  const dh = src.height * scale;
+  c.drawImage(src, (size - dw) / 2, (size - dh) / 2, dw, dh);
+  const url = cv.toDataURL("image/jpeg", 0.85);
+  const comma = url.indexOf(",");
+  return comma >= 0 ? url.slice(comma + 1) : "";
+}
+
+/** base64 长度换算成原始字节（去掉 padding） */
+function base64Bytes(b64: string): number {
+  if (!b64) return 0;
+  const padding = b64.endsWith("==") ? 2 : b64.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+/** 选导出目录；取消返回 false。files 与 vpk 导出共用同一份路径 */
+async function pickOutDir(): Promise<boolean> {
+  const title = vpkToFolder.value
+    ? "选择 VPK 保存目录（只导出文件，不加入库）"
+    : "选择导出目录（会生成 materials/spray/...）";
+  const dir = await pickDirectory(title);
+  if (!dir) return false;
+  SPRAY.outDir = dir;
+  return true;
+}
+
+async function buildSpray() {
+  if (!imageRef.value && extractedFrames.value.length === 0) {
+    toast.error("先选一张图片");
+    return;
+  }
+  if (spraying.value) return;
+
+  // files / vpk 导出到文件夹都必须有目录：没选过就弹一次系统对话框
+  if (needsOutDir.value && !SPRAY.outDir.trim()) {
+    if (!(await pickOutDir())) {
+      toast.info(
+        filesMode.value
+          ? "已取消：导出 VTF / VMT 需要先选一个目录"
+          : "已取消：导出 VPK 需要先选一个目录",
+      );
+      return;
+    }
+  }
+
+  spraying.value = true;
+  try {
+    let framesB64: string[];
+    if (animated.value && extractedFrames.value.length > 0) {
+      if (keptFrames.value.length === 0) {
+        toast.error("逐帧挑选里一帧都没留，至少保留一帧再生成");
+        spraying.value = false;
+        return;
+      }
+      framesB64 = keptFrames.value.map((d) => rgbaToBase64(d));
+    } else {
+      if (animated.value) {
+        toast.error("动图还没抽好帧，请稍候或关掉动图开关");
+        spraying.value = false;
+        return;
+      }
+      await renderPreview();
+      const canvas = canvasRef.value;
+      if (!canvas) throw new Error("预览画布不可用");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("无法读取画布");
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      framesB64 = [rgbaToBase64(data)];
+    }
+
+    const useAnimated = animated.value && framesB64.length > 1;
+    // 封面只在「打成 vpk」时才有意义；files 模式后端会直接忽略
+    const cover = !filesMode.value && SPRAY.cover ? coverBase64() : "";
+
+    const result = await api.sprayBuild({
+      name: SPRAY.name,
+      title: SPRAY.title,
+      author: SPRAY.author,
+      width: SPRAY.width,
+      height: SPRAY.height,
+      rgba: framesB64[0],
+      format: SPRAY.format,
+      version: SPRAY.version,
+      mipmaps: SPRAY.mipmaps,
+      shader: SPRAY.shader,
+      translucent: SPRAY.translucent,
+      ignoreZ: SPRAY.ignoreZ,
+      animated: useAnimated,
+      frameRate: frameRate.value,
+      frames: framesB64,
+      cover,
+      vmt: SPRAY.vmt,
+      mode: SPRAY.output,
+      // vpk 模式下给了目录 = 只导出不进库（后端按 out_dir 是否为空判断）
+      outDir: needsOutDir.value ? SPRAY.outDir.trim() : null,
+      libraryId: SPRAY.libraryId || activeId.value,
+      fileName: SPRAY.fileName,
+    });
+
+    if (filesMode.value) {
+      const files = SPRAY.vmt ? ".vtf + .vmt" : ".vtf（未生成 VMT）";
+      toast.success(
+        `已导出 ${SPRAY.name || "spray"}${files}（${formatBytes(result.bytes)}）到 ${result.path}`,
+      );
+    } else if (vpkToFolder.value) {
+      toast.success(`已导出 ${result.fileName}（${formatBytes(result.bytes)}）到 ${result.path}`);
+    } else {
+      toast.success(
+        `已生成 ${result.fileName}（${formatBytes(result.bytes)}），可在 MOD 库里查看`,
+      );
+      await refresh();
+    }
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    spraying.value = false;
+  }
+}
+
+/* ---------- 动图喷漆 + VMT 预览 ---------- */
+
+const animated = ref(false);
+const extractMode = ref<"auto" | "manual">("auto");
+const maxFrames = ref(30);
+const manualStart = ref(0);
+const manualCount = ref(8);
+const manualStep = ref(1);
+const frameRate = ref(5);
+/** 源动画自身的帧率，抽完帧后按它推算建议播放帧率 */
+const sourceFps = ref(0);
+/** 用户手动改过帧率后就不再自动覆盖 */
+const rateDirty = ref(false);
+const sourceFrameCount = ref(0);
+const extractedFrames = ref<Uint8ClampedArray[]>([]);
+/** 与 extractedFrames 等长：true 表示保留 */
+const frameKeep = ref<boolean[]>([]);
+const pickerOpen = ref(false);
+const extractBusy = ref(false);
+const plan = ref<SprayPlan | null>(null);
+/**
+ * 预估请求在途（含 120ms 防抖窗口）。
+ *
+ * 切换「生成材质 VMT」的瞬间 plan 还是上一轮的结果（vmt_bytes = 0），
+ * 直接渲染会先闪一下「0 B」再变成真实体积。在途期间不显示过期数字。
+ */
+const planPending = ref(false);
+const pickedFile = ref<File | null>(null);
+const imageDecoderSupported =
+  typeof (window as unknown as { ImageDecoder?: unknown }).ImageDecoder !== "undefined";
+
+/**
+ * 自动抽帧的体积预算。
+ *
+ * 直接卡 L4D2 的 512KB 喷漆上限：超了游戏根本不加载，抽再多帧也没意义。
+ * 想要更多帧就换小尺寸 / DXT1，预算会跟着变。
+ */
+const VTF_BUDGET = 512 * 1024;
+const TRANSPORT_BUDGET = 18 * 1024 * 1024; // IPC 传输软上限（base64 前）
+
+/**
+ * 是不是动图源。
+ *
+ * 不能只看 MIME：APNG 在各平台常被报成 `image/png`，部分工具导出的 GIF 干脆没有
+ * MIME（空字符串）。所以 MIME 命中或扩展名命中都算。
+ */
+function isAnimatedFile(file: File | null | undefined): boolean {
+  if (!file) return false;
+  const t = (file.type || "").toLowerCase();
+  if (t === "image/gif" || t === "image/webp" || t === "image/apng" || t === "image/avif") {
+    return true;
+  }
+  return /\.(gif|webp|apng|avif)$/i.test(file.name || "");
+}
+
+/**
+ * 按文件头推断 MIME。
+ *
+ * APNG 的字节流就是 PNG，靠 `acTL` 块区分 —— 只要文件里出现 acTL 就按 APNG 报，
+ * 解码器才会走多帧路径。
+ */
+function resolveImageMime(file: File, buf: ArrayBuffer): string {
+  const b = new Uint8Array(buf.slice(0, 64));
+  const ascii = (from: number, to: number) =>
+    String.fromCharCode(...b.subarray(from, Math.min(to, b.length)));
+  if (ascii(0, 6) === "GIF87a" || ascii(0, 6) === "GIF89a") return "image/gif";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image/webp";
+  if (b.length >= 8 && b[0] === 0x89 && ascii(1, 4) === "PNG") {
+    // 往后扫 acTL（APNG 的动画控制块），最多扫 64KB
+    const scan = new Uint8Array(buf.slice(0, Math.min(buf.byteLength, 65536)));
+    const needle = [0x61, 0x63, 0x54, 0x4c]; // "acTL"
+    for (let i = 0; i + 3 < scan.length; i += 1) {
+      if (scan[i] === needle[0] && scan[i + 1] === needle[1] && scan[i + 2] === needle[2] && scan[i + 3] === needle[3]) {
+        return "image/apng";
+      }
+    }
+    return "image/png";
+  }
+  if (b.length >= 12 && ascii(4, 8) === "ftyp") return "image/avif";
+  return file.type || "image/png";
+}
+
+/**
+ * 单帧 VTF 的数据体积（含 mip 链）。
+ *
+ * 必须和后端 `vtf_size_estimate` 算得一模一样：DXT 按 4×4 块、mip 到 4×4 止。
+ * 之前用「×1.33」近似会少算几十字节，导致「刚好卡在上限」的帧数其实已经超了。
+ */
+function frameRawBytes(): number {
+  const block = SPRAY.format === "dxt1" ? 8 : SPRAY.format === "dxt5" ? 16 : 0;
+  const minSide = block ? 4 : 1;
+  const levelBytes = (w: number, h: number) =>
+    block ? Math.ceil(w / 4) * Math.ceil(h / 4) * block : w * h * (SPRAY.format === "bgr888" ? 3 : 4);
+  let w = SPRAY.width;
+  let h = SPRAY.height;
+  let total = levelBytes(w, h);
+  while (SPRAY.mipmaps && (w > minSide || h > minSide)) {
+    w = Math.max(minSide, Math.floor(w / 2));
+    h = Math.max(minSide, Math.floor(h / 2));
+    total += levelBytes(w, h);
+  }
+  return total;
+}
+
+function budgetFrames(): number {
+  const per = frameRawBytes();
+  if (per <= 0) return 1;
+  // 留 128 字节给 VTF 头，避免「刚好等于上限」再超出去
+  const px = Math.floor((VTF_BUDGET - 128) / per);
+  const tx = Math.floor(TRANSPORT_BUDGET / per);
+  return Math.max(1, Math.min(px, tx));
+}
+
+/** 从源动画里挑出要抽取的帧下标（自动：按预算均分；手动：起止/步进） */
+function chooseIndices(total: number): number[] {
+  if (total <= 0) return [];
+  if (extractMode.value === "manual") {
+    const out: number[] = [];
+    let i = manualStart.value;
+    let taken = 0;
+    while (taken < manualCount.value && i < total) {
+      out.push(i);
+      taken += 1;
+      i += Math.max(1, manualStep.value);
+    }
+    return out;
+  }
+  const cap = Math.min(maxFrames.value, budgetFrames(), total);
+  const count = Math.max(1, cap);
+  const out: number[] = [];
+  for (let k = 0; k < count; k += 1) {
+    out.push(count === 1 ? 0 : Math.round((k * (total - 1)) / (count - 1)));
+  }
+  return out;
+}
+
+function drawScaled(
+  ctx: CanvasRenderingContext2D,
+  img: CanvasImageSource,
+  iw: number,
+  ih: number,
+  dw2: number,
+  dh2: number,
+  fit: "cover" | "contain" | "stretch",
+) {
+  if (fit === "stretch") {
+    ctx.drawImage(img, 0, 0, dw2, dh2);
+    return;
+  }
+  const scale = fit === "cover" ? Math.max(dw2 / iw, dh2 / ih) : Math.min(dw2 / iw, dh2 / ih);
+  const dw = iw * scale;
+  const dh = ih * scale;
+  ctx.drawImage(img, (dw2 - dw) / 2, (dh2 - dh) / 2, dw, dh);
+}
+
+function rgbaToBase64(data: Uint8ClampedArray): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < data.length; i += chunk) {
+    binary += String.fromCharCode(...data.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+/** 用 ImageDecoder 抽帧：把每帧画到 size×size 画布取 RGBA */
+async function extractAnimatedFrames() {
+  if (!pickedFile.value) return;
+  const file = pickedFile.value;
+  extractBusy.value = true;
+  try {
+    const DecoderCtor = (
+      window as unknown as { ImageDecoder: new (init: unknown) => { [k: string]: unknown } }
+    ).ImageDecoder;
+    // ImageDecoderInit.data 只收 BufferSource，直接传 File（Blob）会抛
+    // "Failed to construct 'ImageDecoder': The provided value is not of type ..."
+    const buffer = await file.arrayBuffer();
+    // APNG 可能被报成 image/png，解码器认 MIME 才好选对解码路径
+    const mime = resolveImageMime(file, buffer);
+    const dec = new DecoderCtor({ data: buffer, type: mime }) as {
+      tracks: { ready: Promise<unknown>; selectedTrack?: { frameCount?: number } };
+      decode: (opt: { frameIndex: number }) => Promise<unknown>;
+    };
+    await dec.tracks.ready;
+    const total = dec.tracks.selectedTrack?.frameCount ?? 0;
+    sourceFrameCount.value = total;
+    const idxs = chooseIndices(total);
+    const frames: Uint8ClampedArray[] = [];
+    /** 每帧的显示时长（微秒），用来推算源动画帧率 */
+    const durations: number[] = [];
+    let skipped = 0;
+    const cv = document.createElement("canvas");
+    cv.width = SPRAY.width;
+    cv.height = SPRAY.height;
+    const ctx = cv.getContext("2d", { willReadFrequently: true })!;
+    for (const idx of idxs) {
+      // 单帧损坏（常见于被工具重写过的 GIF）不该拖累整段动画，跳过继续
+      let vf:
+        | (CanvasImageSource & {
+            displayWidth: number;
+            displayHeight: number;
+            duration?: number;
+            close?: () => void;
+          })
+        | null = null;
+      try {
+        const res = (await dec.decode({ frameIndex: idx })) as {
+          image?: CanvasImageSource & {
+            displayWidth: number;
+            displayHeight: number;
+            duration?: number;
+            close?: () => void;
+          };
+        };
+        vf = res.image ?? null;
+        if (!vf) throw new Error("帧没有像素数据");
+        if (vf.duration && vf.duration > 0) durations.push(vf.duration);
+        ctx.clearRect(0, 0, SPRAY.width, SPRAY.height);
+        drawScaled(ctx, vf, vf.displayWidth, vf.displayHeight, SPRAY.width, SPRAY.height, SPRAY.fit);
+        frames.push(ctx.getImageData(0, 0, SPRAY.width, SPRAY.height).data);
+      } catch {
+        skipped += 1;
+      } finally {
+        vf?.close?.();
+      }
+    }
+    extractedFrames.value = frames;
+    // 默认全保留；用户要挑就打开逐帧窗口
+    frameKeep.value = frames.map(() => true);
+    // VideoFrame.duration 是微秒：取中位数推源帧率，比用总时长更稳（有些 GIF 首帧延时异常）
+    if (durations.length > 0) {
+      const sorted = [...durations].sort((a, b) => a - b);
+      const mid = sorted[Math.floor(sorted.length / 2)];
+      if (mid > 0) sourceFps.value = Math.min(60, Math.max(1, Math.round(1_000_000 / mid)));
+    }
+    if (!rateDirty.value && sourceFps.value > 0) {
+      // 抽帧只是跳过一部分帧，播放节奏仍按源动画的帧率，动画才不会忽快忽慢
+      frameRate.value = sourceFps.value;
+    }
+    if (skipped > 0) {
+      toast.error(`有 ${skipped} 帧解码失败已跳过，实际抽取 ${frames.length} 帧`);
+    }
+    if (frames.length === 0) {
+      toast.error("这个动图一帧都解不出来，可能文件损坏；换一个 GIF / WebP 试试");
+      await loadPlan();
+      return;
+    }
+    // 用首帧当预览
+    const canvas = canvasRef.value;
+    if (canvas && frames.length) {
+      const c = canvas.getContext("2d", { willReadFrequently: true })!;
+      c.putImageData(new ImageData(frames[0], SPRAY.width, SPRAY.height), 0, 0);
+      syncPreviewUrl();
+    }
+    await loadPlan();
+  } catch (e) {
+    toast.error("动图抽帧失败：" + (e instanceof Error ? e.message : String(e)));
+    extractedFrames.value = [];
+  } finally {
+    extractBusy.value = false;
+  }
+}
+
+function onAnimatedChange(v: boolean) {
+  animated.value = v;
+  if (v) {
+    maybeExtract();
+  } else {
+    extractedFrames.value = [];
+    void renderPreview();
+    void loadPlan();
+  }
+}
+
+function maybeExtract() {
+  if (animated.value && pickedFile.value && isAnimatedFile(pickedFile.value)) {
+    if (imageDecoderSupported) {
+      void extractAnimatedFrames();
+    } else {
+      toast.error("当前运行环境不支持动图抽帧，请改用静态图片");
+      extractedFrames.value = [];
+    }
+  } else {
+    extractedFrames.value = [];
+    void loadPlan();
+  }
+}
+
+let planTimer: ReturnType<typeof setTimeout> | undefined;
+/** 调用后端 spray_plan，实时刷新 VMT 预览与预估大小（不传像素） */
+async function loadPlan() {
+  if (planTimer) clearTimeout(planTimer);
+  planPending.value = true;
+  planTimer = setTimeout(async () => {
+    try {
+      const fc = animated.value ? Math.max(1, keptFrames.value.length) : 1;
+      // 封面体积也算进总量：JPEG 由 canvas 现场编码，后端只知道字节数
+      const coverB64 = !filesMode.value && SPRAY.cover ? coverBase64() : "";
+      plan.value = await api.sprayPlan({
+        name: SPRAY.name,
+        title: SPRAY.title,
+        author: SPRAY.author,
+        width: SPRAY.width,
+        height: SPRAY.height,
+        format: SPRAY.format,
+        version: SPRAY.version,
+        mipmaps: SPRAY.mipmaps,
+        shader: SPRAY.shader,
+        translucent: SPRAY.translucent,
+        ignoreZ: SPRAY.ignoreZ,
+        animated: animated.value && fc > 1,
+        frameRate: frameRate.value,
+        frameCount: fc,
+        coverBytes: base64Bytes(coverB64),
+        vmt: SPRAY.vmt,
+      });
+    } catch {
+      /* 计划预览失败不影响主流程 */
+    } finally {
+      planPending.value = false;
+    }
+  }, 120);
+}
+
+/**
+ * 「材质 VMT」那一行的文案：不生成 / 计算中 / 真实体积，任何时刻都不会出现 0 B。
+ *
+ * 只有「上一轮的结果是 0」这种不可用的情况才显示「计算中」——
+ * 改贴图名之类的输入会让 plan 每 120ms 重算一次，若在途时一律显示「计算中」
+ * 这一行会跟着打字不停闪，所以有旧值就先用旧值。
+ */
+const vmtSizeLabel = computed(() => {
+  if (!SPRAY.vmt) return "不生成";
+  const cur = plan.value;
+  if (!cur) return planPending.value ? "计算中…" : "—";
+  if (cur.vmtBytes > 0) return formatBytes(cur.vmtBytes);
+  return planPending.value ? "计算中…" : "—";
+});
+
+/* ---------- mipmap 链预览 ---------- */
+
+/** 块压缩格式的 mip 链最小到 4×4，未压缩一路减半到 1×1 —— 与后端 `PixelFormat::min_mip()` 一致 */
+function mipMinSize(): number {
+  return SPRAY.format === "dxt1" || SPRAY.format === "dxt5" ? 4 : 1;
+}
+
+/** 某一级 mip 占多少字节：DXT1 每 4×4 块 8 B、DXT5 16 B，未压缩按 3/4 字节每像素 */
+function mipLevelBytes(w: number, h: number): number {
+  if (SPRAY.format === "dxt1" || SPRAY.format === "dxt5") {
+    return Math.ceil(w / 4) * Math.ceil(h / 4) * (SPRAY.format === "dxt5" ? 16 : 8);
+  }
+  return w * h * (SPRAY.format === "bgra8888" ? 4 : 3);
+}
+
+/** 每一级的分辨率与体积（mip0 在前，跟人看图的顺序一致；文件里是反着存的） */
+const mipLevels = computed(() => {
+  if (!SPRAY.mipmaps) return [];
+  const min = mipMinSize();
+  const out: { w: number; h: number; bytes: number }[] = [];
+  let w = SPRAY.width;
+  let h = SPRAY.height;
+  for (;;) {
+    out.push({ w, h, bytes: mipLevelBytes(w, h) });
+    if (w <= min && h <= min) break;
+    w = Math.max(1, Math.floor(w / 2));
+    h = Math.max(1, Math.floor(h / 2));
+  }
+  return out;
+});
+
+/** 动图每一帧都带一整条 mip 链，估算总量要乘帧数 */
+const mipFrameCount = computed(() => (animated.value ? Math.max(1, keptFrames.value.length) : 1));
+const mipTotalBytes = computed(
+  () => mipLevels.value.reduce((sum, lv) => sum + lv.bytes, 0) * mipFrameCount.value,
+);
+
+/** 逐级缩小后的缩略图（dataURL），让用户直观看到小 mip 有多糊 */
+const mipThumbs = ref<string[]>([]);
+const MIP_THUMB_SIZE = 88;
+let mipThumbTimer: number | undefined;
+
+function buildMipThumbs() {
+  const canvas = canvasRef.value;
+  const levels = mipLevels.value;
+  if (!canvas || !levels.length || !imageName.value) {
+    mipThumbs.value = [];
+    return;
+  }
+  const thumbs: string[] = [];
+  let source: HTMLCanvasElement = canvas;
+  let srcW = canvas.width;
+  let srcH = canvas.height;
+  for (const lv of levels) {
+    let full = source;
+    if (lv.w !== srcW || lv.h !== srcH) {
+      const step = document.createElement("canvas");
+      step.width = lv.w;
+      step.height = lv.h;
+      const sctx = step.getContext("2d");
+      if (!sctx) break;
+      // 后端是 2×2 取平均，浏览器的高质量插值结果几乎一致
+      sctx.imageSmoothingQuality = "high";
+      sctx.drawImage(source, 0, 0, lv.w, lv.h);
+      full = step;
+    }
+    const k = Math.min(1, MIP_THUMB_SIZE / Math.max(lv.w, lv.h));
+    const thumb = document.createElement("canvas");
+    thumb.width = Math.max(1, Math.round(lv.w * k));
+    thumb.height = Math.max(1, Math.round(lv.h * k));
+    thumb.getContext("2d")?.drawImage(full, 0, 0, thumb.width, thumb.height);
+    thumbs.push(thumb.toDataURL("image/png"));
+    source = full;
+    srcW = lv.w;
+    srcH = lv.h;
+  }
+  mipThumbs.value = thumbs;
+}
+
+/** 画布重绘 / 换图 / 改格式都异步发生，攒一下再一次性生成十几张小图 */
+function scheduleMipThumbs() {
+  if (mipThumbTimer) window.clearTimeout(mipThumbTimer);
+  mipThumbTimer = window.setTimeout(buildMipThumbs, 120);
+}
+
+watch(
+  () => [
+    SPRAY.mipmaps,
+    SPRAY.format,
+    SPRAY.width,
+    SPRAY.height,
+    SPRAY.fit,
+    imageName.value,
+    animated.value,
+    keptFrames.value.length,
+  ],
+  scheduleMipThumbs,
+);
+
+// 改尺寸/缩放方式：动图要重新抽帧；静态重画预览 + 刷新计划
+/**
+ * 只有「会改变像素数据」的选项才需要重新抽帧：尺寸和缩放方式。
+ *
+ * 像素格式 / mipmap 只影响写出时的体积，重抽会让「抽帧数按 512KB 预算反推」
+ * 自动跟着变，结果换 DXT1 帧数翻倍、总体积还是 512KB，看起来像没变。
+ * 不重抽就能直观看到「同样的帧，压缩后更小」。
+ */
+watch(
+  () => [SPRAY.width, SPRAY.height, SPRAY.fit],
+  () => {
+    if (animated.value && pickedFile.value && isAnimatedFile(pickedFile.value) && imageDecoderSupported) {
+      void extractAnimatedFrames();
+    } else {
+      void renderPreview();
+      void loadPlan();
+    }
+  },
+);
+
+// 其它设置变化：只刷新 VMT 预览与预估大小
+watch(
+  () => [
+    SPRAY.name,
+    SPRAY.title,
+    SPRAY.author,
+    SPRAY.version,
+    SPRAY.format,
+    SPRAY.mipmaps,
+    SPRAY.shader,
+    SPRAY.translucent,
+    SPRAY.ignoreZ,
+    SPRAY.cover,
+    SPRAY.vmt,
+    SPRAY.output,
+    animated.value,
+    frameRate.value,
+    maxFrames.value,
+    manualStart.value,
+    manualCount.value,
+    manualStep.value,
+    extractedFrames.value.length,
+    keptFrames.value.length,
+  ],
+  () => {
+    void loadPlan();
+  },
+);
+
+// 逐帧挑选变化：预览换成第一个保留下来的帧，所见即所得
+watch(
+  () => frameKeep.value.slice(),
+  () => {
+    const first = keptFrames.value[0];
+    const canvas = canvasRef.value;
+    if (!first || !canvas) return;
+    if (canvas.width !== SPRAY.width) canvas.width = SPRAY.width;
+    if (canvas.height !== SPRAY.height) canvas.height = SPRAY.height;
+    canvas.getContext("2d", { willReadFrequently: true })?.putImageData(
+      new ImageData(first, SPRAY.width, SPRAY.height),
+      0,
+      0,
+    );
+    syncPreviewUrl();
+  },
+);
+
+/* ===================== VPK ===================== */
+const vpkPath = ref("");
+const vpk = ref<VpkSummary | null>(null);
+const vpkBusy = ref<"" | "open" | "extract" | "pack">("");
+const expanded = ref<Record<string, boolean>>({});
+const packDir = ref("");
+const packOut = ref("");
+const vpkEntry = ref<VpkEntryView | null>(null);
+const vpkEntryLoading = ref(false);
+
+/** 点树里的文件：读出内容给右侧抽屉（addoninfo.txt 会解析成键值表） */
+async function openEntry(node: VpkTreeNode) {
+  if (node.kind === "dir") {
+    toggle(node.path);
+    return;
+  }
+  if (!vpk.value) return;
+
+  // .vtf 不弹抽屉：直接切到「VTF 解析」，把这张贴图从头到脚拆开看
+  if (/\.vtf$/i.test(node.path)) {
+    vtfSource.value = { kind: "vpk", vpk: vpk.value.path, entry: node.path };
+    tab.value = "vtf";
+    return;
+  }
+
+  vpkEntryLoading.value = true;
+  vpkEntry.value = null;
+  try {
+    vpkEntry.value = await api.vpkEntryRead(vpk.value.path, node.path);
+  } catch (err) {
+    toast.error(toMessage(err));
+    vpkEntryLoading.value = false;
+  } finally {
+    vpkEntryLoading.value = false;
+  }
+}
+
+function closeEntry() {
+  vpkEntry.value = null;
+  vpkEntryLoading.value = false;
+}
+
+async function openVpk() {
+  const picked = await pickFile("选择 VPK 文件", [{ name: "Valve Pak", extensions: ["vpk"] }]);
+  if (!picked) return;
+  await loadVpk(picked);
+}
+
+async function loadVpk(path: string) {
+  vpkBusy.value = "open";
+  try {
+    vpk.value = await api.vpkSummary(path);
+    vpkPath.value = path;
+    expanded.value = {};
+    closeEntry();
+    // 默认全部收起：几千个文件的包全展开会卡，先给个概览
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    vpkBusy.value = "";
+  }
+}
+
+async function extractVpk() {
+  if (!vpk.value) return;
+  const dir = await pickDirectory("选择解包输出目录");
+  if (!dir) return;
+  vpkBusy.value = "extract";
+  try {
+    const result = await api.vpkExtract(vpk.value.path, dir);
+    toast.success(`已解包 ${result.files} 个文件（${formatBytes(result.bytes)}）到 ${dir}`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    vpkBusy.value = "";
+  }
+}
+
+async function pickPackDir() {
+  const dir = await pickDirectory("选择要封包的目录");
+  if (!dir) return;
+  packDir.value = dir;
+  const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? "packed";
+  packOut.value = `${dir}${dir.includes("\\") ? "\\" : "/"}${name}.vpk`;
+}
+
+async function packVpk() {
+  if (!packDir.value) {
+    toast.error("先选一个目录");
+    return;
+  }
+  if (!packOut.value.trim()) {
+    toast.error("填一下输出 vpk 的完整路径");
+    return;
+  }
+  vpkBusy.value = "pack";
+  try {
+    const result = await api.vpkPack(packDir.value, packOut.value.trim());
+    toast.success(`已封包 ${result.files} 个文件 → ${result.outPath}`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    vpkBusy.value = "";
+  }
+}
+
+function toggle(path: string) {
+  expanded.value = { ...expanded.value, [path]: !expanded.value[path] };
+}
+
+/** 收集所有还有子目录的目录路径（「全部展开」用） */
+const expandablePaths = computed(() => {
+  const out: string[] = [];
+  const walk = (node: VpkTreeNode) => {
+    if (node.kind !== "dir") return;
+    if (node.children.length) out.push(node.path);
+    for (const child of node.children) walk(child);
+  };
+  if (vpk.value) walk(vpk.value.root);
+  return out;
+});
+
+function expandAll() {
+  const next: Record<string, boolean> = {};
+  for (const path of expandablePaths.value) next[path] = true;
+  expanded.value = next;
+}
+
+function collapseAll() {
+  expanded.value = {};
+}
+
+const allExpanded = computed(
+  () =>
+    expandablePaths.value.length > 0 &&
+    expandablePaths.value.every((path) => expanded.value[path]),
+);
+
+/** 树拍平成可见行，避免递归组件 */
+const treeRows = computed(() => {
+  const rows: { node: VpkTreeNode; depth: number; expandable: boolean }[] = [];
+  const walk = (node: VpkTreeNode, depth: number) => {
+    if (depth > 0) {
+      rows.push({ node, depth, expandable: node.kind === "dir" && node.children.length > 0 });
+    }
+    if (node.kind === "dir" && (depth === 0 || expanded.value[node.path])) {
+      for (const child of node.children) walk(child, depth + 1);
+    }
+  };
+  if (vpk.value) walk(vpk.value.root, 0);
+  return rows;
+});
+
+/**
+ * 每个目录下所有文件的大小之和。
+ *
+ * 大包里几千个文件，逐行递归会很卡，所以按 path 一次性算好缓存住。
+ */
+const dirBytes = computed(() => {
+  const map = new Map<string, number>();
+  const walk = (node: VpkTreeNode): number => {
+    if (node.kind === "file") return node.size;
+    let sum = 0;
+    for (const child of node.children) sum += walk(child);
+    map.set(node.path, sum);
+    return sum;
+  };
+  if (vpk.value) walk(vpk.value.root);
+  return map;
+});
+
+/* ===================== 服务器 ===================== */
+
+const region = ref("asia");
+const servers = ref<ServerInfo[]>([]);
+const serverBusy = ref(false);
+const serverError = ref<string | null>(null);
+const manualAddr = ref("");
+const REGIONS = [
+  { key: "asia", label: "亚洲" },
+  { key: "eu", label: "欧洲" },
+  { key: "us-west", label: "美西" },
+  { key: "us-east", label: "美东" },
+  { key: "all", label: "全部" },
+];
+
+async function browseServers() {
+  if (serverBusy.value) return;
+  serverBusy.value = true;
+  serverError.value = null;
+  try {
+    servers.value = await api.browseServers(region.value, 120);
+    if (!servers.value.length) serverError.value = "没有查到在线的服务器";
+  } catch (err) {
+    serverError.value = toMessage(err);
+    servers.value = [];
+  } finally {
+    serverBusy.value = false;
+  }
+}
+
+async function queryManual() {
+  const addr = manualAddr.value.trim();
+  if (!addr) {
+    toast.error("填一个 ip:端口");
+    return;
+  }
+  try {
+    const found = await api.queryServers([addr]);
+    servers.value = [...found, ...servers.value.filter((s) => s.addr !== found[0]?.addr)];
+    toast.success(`已查询 ${found.length} 台服务器`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+async function connect(addr: string) {
+  try {
+    await api.connectServer(addr);
+    toast.success(`正在通过 Steam 连接 ${addr}…`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+async function launch() {
+  try {
+    await api.launchGame();
+    toast.success("正在启动 Left 4 Dead 2…");
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+/* ---------- 服务器详情 ---------- */
+
+const detail = ref<ServerDetail | null>(null);
+const detailLoading = ref(false);
+
+/** 点行看详情：基础信息 + 服内玩家 */
+async function openDetail(addr: string) {
+  if (!addr) return;
+  detailLoading.value = true;
+  detail.value = null;
+  try {
+    detail.value = await api.serverDetail(addr);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    detailLoading.value = false;
+  }
+}
+
+function closeDetail() {
+  detail.value = null;
+  detailLoading.value = false;
+}
+
+/** 详情里再刷新一次（玩家进出很快，看完想确认可以点刷新） */
+async function refreshDetail() {
+  const addr = detail.value?.info.addr;
+  if (addr) await openDetail(addr);
+}
+
+/* ---------- 收藏的服务器 ---------- */
+
+const favorites = ref<string[]>([]);
+const favOnly = ref(false);
+const favBusy = ref(false);
+
+watch(
+  () => settings.value?.favoriteServers,
+  (list) => {
+    favorites.value = [...(list ?? [])];
+  },
+  { immediate: true },
+);
+
+async function toggleFav(addr: string) {
+  try {
+    favorites.value = await api.toggleFavorite(addr);
+    if (settings.value) {
+      settings.value = { ...settings.value, favoriteServers: favorites.value };
+    }
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+/** 列表里显示的行：收藏模式下用「收藏优先」的列表，离线收藏也占一行 */
+function serverRows(): ServerInfo[] {
+  if (!favOnly.value) return servers.value;
+  return favorites.value.map(
+    (addr) =>
+      servers.value.find((s) => s.addr === addr) ?? {
+        addr,
+        name: "（未响应）",
+        map: "",
+        game: "",
+        players: 0,
+        maxPlayers: 0,
+        bots: 0,
+        pingMs: 0,
+        vac: false,
+        password: false,
+        version: "",
+        keywords: null,
+        online: false,
+      },
+  );
+}
+
+const rows = computed(serverRows);
+
+/** 切到收藏时，把当前列表里没有的收藏地址补查一次 */
+async function showFavorites() {
+  favOnly.value = true;
+  const missing = favorites.value.filter((a) => !servers.value.some((s) => s.addr === a));
+  if (!missing.length) return;
+  favBusy.value = true;
+  try {
+    const found = await api.queryServers(missing);
+    servers.value = [...found, ...servers.value];
+  } catch {
+    // 离线也照样展示地址，用户还能自己复制或重试
+  } finally {
+    favBusy.value = false;
+  }
+}
+</script>
+
+<template>
+  <section class="view">
+    <header class="head">
+      <div>
+        <h1>工具箱</h1>
+        <p class="sub">喷漆制作、VPK 拆包封包、服务器查询都在这里</p>
+      </div>
+      <div class="head-actions">
+        <button class="btn btn-sm" @click="launch"><Icon name="play" :size="14" /> 启动游戏</button>
+      </div>
+    </header>
+
+    <div class="tabs" role="tablist">
+      <button
+        v-for="item in TABS"
+        :key="item.key"
+        class="tab"
+        :class="{ active: tab === item.key }"
+        :title="item.hint"
+        @click="tab = item.key"
+      >
+        <Icon :name="item.icon" :size="15" />
+        <span>{{ item.label }}</span>
+      </button>
+    </div>
+
+    <!-- ================= 喷漆 ================= -->
+    <div v-if="tab === 'spray'" class="pane">
+      <div class="spray-grid">
+        <div class="spray-main">
+          <div class="card panel">
+            <div class="panel-head">
+              <h2>预览</h2>
+              <span class="chip">{{ SPRAY.width }} × {{ SPRAY.height }}</span>
+            </div>
+
+            <div
+              class="preview"
+              :class="{ empty: !imageName, dragging: dragActive }"
+              @click="onPickFile"
+              @dragenter="onDragEnter"
+              @dragover="onDragOver"
+              @dragleave="onDragLeave"
+              @drop="onDrop"
+            >
+              <!-- canvas 只当离屏画布，真正显示的是下面那张 img：缩放更平滑，也能右键另存 -->
+              <canvas ref="canvasRef" class="canvas-raw" />
+              <img v-if="previewUrl" class="canvas" :src="previewUrl" alt="喷漆预览" />
+              <div v-if="!imageName" class="preview-hint">
+                <Icon name="image" :size="26" />
+                <p>点击选择，或把图片拖进来</p>
+                <span class="faint">PNG / JPG / WebP / GIF，会自动缩放到 {{ SPRAY.width }}×{{ SPRAY.height }}</span>
+              </div>
+              <div v-if="dragActive" class="drop-veil">
+                <Icon name="image" :size="24" />
+                <p>松手导入</p>
+              </div>
+            </div>
+
+            <div class="preview-foot">
+              <span class="faint mono">{{ imageName || "还没有选择图片" }}</span>
+              <button class="btn btn-ghost btn-sm" @click="onPickFile">换一张</button>
+            </div>
+
+            <p class="note">
+              VTF 一般要求边长是 2 的幂（本工具上限 4096px）；DXT 按 4×4 块压缩，最小 mip 到 4×4。
+              L4D2 对单个喷漆贴图有 <b>512 KB</b> 的限制，超了游戏不加载 ——
+              256 用 DXT5、或 DXT1 更省。当前 {{ SPRAY.width }}×{{ SPRAY.height }} 的 RGBA
+              原始像素约 {{ Math.round(pixelCount() / 1024) }} KB。生成后按上面的输出方式打包成
+              <code class="mono">vpk</code> 或导出贴图文件。
+            </p>
+            <p v-if="hdMode" class="note">
+              <b>1020 × 1020 高清档</b>：边长不是 2 的幂，属于社区流传的特殊尺寸 ——
+              1024×1024 的 DXT1 是 524288 B，加 80 字节头就超过 512 KB；边长砍到 1020 后
+              是 520280 B（255×255 个 4×4 块），刚好压回上限以内。代价是只能 DXT1、不能带 mipmap，
+              且纹理过滤会异常（喷漆 1:1 贴上去时几乎看不出）。
+            </p>
+          </div>
+
+          <div class="card panel">
+            <div class="panel-head">
+              <h2>预估大小</h2>
+              <span v-if="plan" class="chip">{{ plan.frames }} 帧 · {{ plan.mipCount }} 级 mip</span>
+            </div>
+
+            <div class="est">
+              <div
+                class="est-total"
+                :class="plan ? (overLimit ? 'state-bad' : 'state-ok') : ''"
+              >
+                <span class="est-label">
+                  {{ filesMode ? "预估 VTF + VMT" : "预估成品 VPK" }}
+                  <span v-if="plan" class="est-state">
+                    {{ overLimit ? "超出" : "未超" }}
+                    {{ (plan.l4d2Limit / 1024).toFixed(0) }} KB
+                  </span>
+                </span>
+                <strong class="est-num">{{
+                  plan
+                    ? formatBytes(filesMode ? plan.vtfBytes + plan.vmtBytes : plan.vpkBytes)
+                    : "—"
+                }}</strong>
+                <i>{{ filesMode ? "只含两个导出文件" : "各文件原始数据之和，未压缩" }}</i>
+              </div>
+              <div class="est-rows">
+                <div :class="{ 'row-bad': overLimit }"><span>主贴图 VTF</span><b class="mono">{{ plan ? formatBytes(plan.vtfBytes) : "—" }}</b></div>
+                <div><span>像素格式</span><b class="mono">{{ SPRAY.format.toUpperCase() }}</b></div>
+                <div><span>材质 VMT</span><b class="mono">{{ vmtSizeLabel }}</b></div>
+                <div><span>addoninfo.txt</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.addonInfoBytes) : "—" }}</b></div>
+                <div><span>封面 addonimage</span><b class="mono">{{ filesMode || !plan?.coverBytes ? "不生成" : formatBytes(plan.coverBytes) }}</b></div>
+                <div><span>动画帧数</span><b class="mono">{{ plan ? plan.frames : "—" }}</b></div>
+                <div><span>mipmap 级数</span><b class="mono">{{ plan ? plan.mipCount : "—" }}</b></div>
+              </div>
+              <p v-if="overLimit" class="warn-note">
+                ⚠️ 贴图 {{ (plan!.vtfBytes / 1024).toFixed(1) }} KB，超过 L4D2 喷漆上限
+                {{ (plan!.l4d2Limit / 1024).toFixed(0) }} KB，游戏里可能不加载。建议换 DXT1 / 降尺寸 / 减帧数。
+              </p>
+              <p class="note">
+                按当前设置实时估算，不含 VPK 目录索引的几十字节。
+                <template v-if="hdMode">
+                  高清档宽高不是 2 的幂，只写单帧、不带 mipmap；生成时需传输约
+                  {{ formatBytes(transferBase64Bytes) }}，请耐心等待。
+                </template>
+                <template v-else-if="SPRAY.width >= 1024">
+                  1024 尺寸像素较大，生成时需传输约 {{ formatBytes(transferBase64Bytes) }}，请耐心等待。
+                </template>
+                <template v-else-if="animated && (plan?.frames ?? 0) > 1">
+                  动图属实验性功能：L4D2 的 decal 贴图对多帧支持有限，若游戏里只显示第一帧属正常现象。
+                </template>
+              </p>
+            </div>
+          </div>
+
+          <!-- VMT 预览：左列第三张，跟着预估大小 -->
+          <div class="card panel plan-panel">
+            <div class="panel-head">
+              <h2>VMT 预览</h2>
+              <span v-if="SPRAY.vmt" class="chip mono" :title="`materials/spray/${SPRAY.name || 'my_spray'}.vmt`">
+                {{ SPRAY.name || "my_spray" }}.vmt
+              </span>
+            </div>
+
+            <pre v-if="SPRAY.vmt" class="vmt">{{ plan && plan.vmt ? plan.vmt : "（预览生成中…）" }}</pre>
+            <p v-else class="hint">
+              已关闭「生成材质 VMT」，只会输出贴图 <code class="mono">.vtf</code>。
+            </p>
+            <p v-if="SPRAY.vmt" class="hint">写进 materials/spray/，内容与最终 VPK 里的完全一致</p>
+          </div>
+        </div>
+
+        <div class="card panel">
+          <div class="panel-head">
+            <h2>设置</h2>
+          </div>
+
+          <div class="field">
+            <label class="label">贴图名</label>
+            <input v-model="SPRAY.name" class="input" placeholder="my_spray" spellcheck="false" />
+            <p class="hint">只能是英文、数字、下划线，进 <code class="mono">$basetexture</code></p>
+          </div>
+
+          <div class="row-2">
+            <div class="field">
+              <label class="label">显示名称</label>
+              <input v-model="SPRAY.title" class="input" placeholder="我的喷漆" />
+            </div>
+            <div class="field">
+              <label class="label">作者</label>
+              <input v-model="SPRAY.author" class="input" placeholder="留空则写 SafeRoom" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label">VTF 版本</label>
+            <div class="seg">
+              <button
+                v-for="v in VTF_VERSIONS"
+                :key="v.key"
+                class="seg-btn"
+                :class="{ active: SPRAY.version === v.key }"
+                :title="v.hint"
+                @click="SPRAY.version = v.key"
+              >
+                {{ v.label }}
+              </button>
+            </div>
+            <p class="hint">
+              7.2 是所有引擎分支都吃的老格式；7.3/7.4 在头后多 8 字节资源目录，
+              Source 2013+ 工具链期望这种写法。喷漆默认用 7.2 最稳。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">尺寸</label>
+            <div class="seg">
+              <button
+                v-for="preset in SIZES"
+                :key="preset.label"
+                class="seg-btn"
+                :class="{ active: SPRAY.width === preset.w && SPRAY.height === preset.h }"
+                :title="preset.hint"
+                @click="onSizeChange(preset)"
+              >
+                {{ preset.label }}<span v-if="preset.hd" class="seg-tag">高清</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <strong>动图喷漆 <span class="exp">实验性</span></strong>
+              <i>{{ hdMode ? "高清档单帧就顶满 512 KB，放不下动画" : "多帧 VTF + AnimatedTexture 代理" }}</i>
+            </div>
+            <ToggleSwitch
+              :model-value="animated"
+              :disabled="hdMode"
+              @update:model-value="onAnimatedChange"
+            />
+          </div>
+
+          <template v-if="animated">
+            <p v-if="!imageDecoderSupported" class="warn-note">
+              ⚠️ 当前 WebView 不支持动图抽帧（需要 ImageDecoder），请改用静态图片或关闭动图。
+            </p>
+            <p v-else-if="!isAnimatedFile(pickedFile)" class="warn-note">
+              动图抽帧需要 GIF / WebP / APNG 源文件；当前选的是静态图，将按单帧生成。
+            </p>
+
+            <div class="field">
+              <label class="label">抽帧方式</label>
+              <div class="seg">
+                <button class="seg-btn" :class="{ active: extractMode === 'auto' }" @click="extractMode = 'auto'">自动</button>
+                <button class="seg-btn" :class="{ active: extractMode === 'manual' }" @click="extractMode = 'manual'">手动</button>
+              </div>
+            </div>
+
+            <template v-if="extractMode === 'auto'">
+              <div class="row-inline">
+                <label class="label">最大帧数</label>
+                <input v-model.number="maxFrames" class="input tiny" type="number" min="1" max="120" />
+                <span class="faint">按 512 KB 上限约 {{ budgetFrames() }} 帧</span>
+              </div>
+              <div class="row-inline">
+                <label class="label">帧率 (fps)</label>
+                <input
+                  class="input tiny"
+                  type="number"
+                  min="1"
+                  max="60"
+                  :value="frameRate"
+                  @input="((rateDirty = true), (frameRate = Number(($event.target as HTMLInputElement).value) || 1))"
+                />
+                <span v-if="sourceFps > 0" class="faint">源动画 {{ sourceFps }} fps</span>
+              </div>
+            </template>
+            <template v-else>
+              <div class="row-2">
+                <div class="field">
+                  <label class="label">起始帧</label>
+                  <input v-model.number="manualStart" class="input tiny" type="number" min="0" />
+                </div>
+                <div class="field">
+                  <label class="label">帧数</label>
+                  <input v-model.number="manualCount" class="input tiny" type="number" min="1" max="240" />
+                </div>
+              </div>
+              <div class="row-2">
+                <div class="field">
+                  <label class="label">步进</label>
+                  <input v-model.number="manualStep" class="input tiny" type="number" min="1" max="50" />
+                </div>
+                <div class="field">
+                  <label class="label">帧率 (fps)</label>
+                  <input
+                    class="input tiny"
+                    type="number"
+                    min="1"
+                    max="60"
+                    :value="frameRate"
+                    @input="((rateDirty = true), (frameRate = Number(($event.target as HTMLInputElement).value) || 1))"
+                  />
+                </div>
+              </div>
+            </template>
+
+            <div class="frame-bar">
+              <p class="note">
+                源动画 <b>{{ sourceFrameCount || "—" }}</b> 帧，将写入
+                <b>{{ extractedFrames.length ? keptFrames.length : "—" }}</b> 帧
+                <template v-if="sourceFps > 0"> · 源 {{ sourceFps }} fps</template>
+                <span v-if="extractBusy">（抽帧中…）</span>
+              </p>
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="!extractedFrames.length || extractBusy"
+                @click="pickerOpen = true"
+              >
+                <Icon name="image" :size="13" /> 逐帧挑选
+              </button>
+            </div>
+          </template>
+
+          <div class="field">
+            <label class="label">缩放方式</label>
+            <div class="seg">
+              <button
+                v-for="mode in FIT_MODES"
+                :key="mode.key"
+                class="seg-btn"
+                :class="{ active: SPRAY.fit === mode.key }"
+                :title="mode.hint"
+                @click="((SPRAY.fit = mode.key), renderPreview())"
+              >
+                {{ mode.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label">像素格式</label>
+            <div class="seg">
+              <button
+                class="seg-btn"
+                :class="{ active: SPRAY.format === 'dxt5' }"
+                :disabled="hdMode"
+                :title="hdMode ? '高清单帧只支持 DXT1' : 'BC3 块压缩，体积约 1/4，带插值透明 —— 推荐'"
+                @click="SPRAY.format = 'dxt5'"
+              >
+                DXT5
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: SPRAY.format === 'dxt1' }"
+                title="BC1 块压缩，体积约 1/8，只有 1 位透明"
+                @click="SPRAY.format = 'dxt1'"
+              >
+                DXT1
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: SPRAY.format === 'bgra8888' }"
+                :disabled="hdMode"
+                :title="hdMode ? '高清单帧只支持 DXT1' : '无损，支持 8 位透明，体积最大'"
+                @click="SPRAY.format = 'bgra8888'"
+              >
+                BGRA8888
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: SPRAY.format === 'bgr888' }"
+                :disabled="hdMode"
+                :title="hdMode ? '高清单帧只支持 DXT1' : '丢掉透明通道，无损'"
+                @click="SPRAY.format = 'bgr888'"
+              >
+                BGR888
+              </button>
+            </div>
+            <p class="hint">
+              DXT 会把颜色按 4×4 块量化，渐变丰富的图可能看到轻微色块；体积小 4～8 倍。
+              <template v-if="hdMode">高清档固定 DXT1，体积才压得进 512 KB。</template>
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">着色器</label>
+            <div class="seg">
+              <button
+                v-for="s in SHADERS"
+                :key="s.key"
+                class="seg-btn"
+                :class="{ active: SPRAY.shader === s.key }"
+                :title="s.hint"
+                @click="SPRAY.shader = s.key"
+              >
+                {{ s.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <strong>生成 mipmap</strong>
+              <i>{{ hdMode ? "高清档必须关闭：1020 没法逐级减半" : "远处不闪烁，体积约 +33%" }}</i>
+            </div>
+            <ToggleSwitch
+              :model-value="SPRAY.mipmaps"
+              :disabled="hdMode"
+              @update:model-value="SPRAY.mipmaps = $event"
+            />
+          </div>
+          <!-- mip 链预览：每一级的分辨率 + 压缩后体积，看看贴图是怎么一路糊下去的 -->
+          <div v-if="SPRAY.mipmaps" class="subpanel">
+            <div class="subpanel-head">
+              <strong>mipmap 链</strong>
+              <span class="faint">
+                {{ mipLevels.length }} 级 · {{ formatBytes(mipTotalBytes) }}
+                <template v-if="mipFrameCount > 1">（{{ mipFrameCount }} 帧）</template>
+              </span>
+            </div>
+            <div class="mip-grid">
+              <div v-for="(lv, i) in mipLevels" :key="`${lv.w}x${lv.h}`" class="mip-item">
+                <div class="mip-thumb">
+                  <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
+                  <span v-else class="faint">—</span>
+                </div>
+                <div class="mip-meta">
+                  <span class="mip-idx">{{ i === 0 ? "原图" : `mip ${i}` }}</span>
+                  <b class="mono">{{ lv.w }} × {{ lv.h }}</b>
+                  <span class="mono faint">
+                    {{ formatBytes(lv.bytes) }}
+                    <template v-if="mipFrameCount > 1">× {{ mipFrameCount }}</template>
+                  </span>
+                </div>
+              </div>
+            </div>
+            <p class="hint">
+              由大往小逐级减半，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，
+              与最终写进 VTF 的字节一致（不含 VTF 文件头）；远处取用小 mip，能避免闪烁和摩尔纹。
+            </p>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <strong>生成材质 VMT</strong>
+              <i>{{
+                SPRAY.vmt
+                  ? "定义贴图怎么渲染：$basetexture、透明、动画代理"
+                  : "已关闭：只输出贴图，需要你自己写一份 VMT"
+              }}</i>
+            </div>
+            <ToggleSwitch :model-value="SPRAY.vmt" @update:model-value="SPRAY.vmt = $event" />
+          </div>
+
+          <p v-if="!SPRAY.vmt" class="warn-note">
+            没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。
+            只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。
+          </p>
+
+          <!-- VMT 相关选项：都写进 .vmt，关掉「生成材质 VMT」这组就没有落点了 -->
+          <div v-if="SPRAY.vmt" class="subpanel">
+            <div class="subpanel-head">
+              <strong>VMT 相关设置</strong>
+              <span class="faint">写进材质参数</span>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <strong>半透明</strong>
+                <i>写入 $translucent / $vertexalpha</i>
+              </div>
+              <ToggleSwitch
+                :model-value="SPRAY.translucent"
+                @update:model-value="SPRAY.translucent = $event"
+              />
+            </div>
+            <div class="switch-row">
+              <div>
+                <strong>穿透显示</strong>
+                <i>加 $ignorez，隔墙也能看到</i>
+              </div>
+              <ToggleSwitch :model-value="SPRAY.ignoreZ" @update:model-value="SPRAY.ignoreZ = $event" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label">输出方式</label>
+            <div class="seg">
+              <button
+                class="seg-btn"
+                :class="{ active: SPRAY.output === 'vpk' }"
+                title="打包成 vpk 放进库，一条完整的 mod"
+                @click="SPRAY.output = 'vpk'"
+              >
+                打成 VPK
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: SPRAY.output === 'files' }"
+                :title="
+                  SPRAY.vmt
+                    ? '只写 materials/spray/xxx.vtf 和 .vmt 两个文件'
+                    : '只写 materials/spray/xxx.vtf 一个文件'
+                "
+                @click="SPRAY.output = 'files'"
+              >
+                {{ SPRAY.vmt ? "只要 VTF + VMT" : "只要 VTF" }}
+              </button>
+            </div>
+            <p class="hint">
+              打成 VPK 会多带 addoninfo.txt（可选封面），直接丢进 addons 就能用；
+              只要文件适合自己塞进别的 addon 或手动放进
+              <code class="mono">left4dead2/materials/spray/</code>。
+            </p>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <strong>生成封面</strong>
+              <i>{{ filesMode ? "只有 VPK 能带封面，当前模式不写" : "在 VPK 根目录写 addonimage.jpg，MOD 列表显示缩略图" }}</i>
+            </div>
+            <ToggleSwitch
+              :model-value="SPRAY.cover && !filesMode"
+              :disabled="filesMode"
+              @update:model-value="SPRAY.cover = $event"
+            />
+          </div>
+
+          <div v-if="filesMode" class="field">
+            <label class="label">导出目录</label>
+            <div class="row-inline">
+              <input
+                v-model="SPRAY.outDir"
+                class="input mono"
+                placeholder="选一个目录，会生成 materials/spray/…"
+                spellcheck="false"
+              />
+              <button class="btn btn-ghost btn-sm" @click="pickOutDir">
+                <Icon name="folder" :size="14" /> 选择
+              </button>
+            </div>
+            <p class="hint">导出后目录结构是 materials/spray/&lt;贴图名&gt;.vtf 与 .vmt，可直接拷进游戏。</p>
+          </div>
+
+          <template v-else>
+            <div class="field">
+              <label class="label">保存到</label>
+              <div class="seg">
+                <button
+                  class="seg-btn"
+                  :class="{ active: SPRAY.vpkTarget === 'library' }"
+                  title="写进所选库并记录元数据，MOD 列表里直接能看到"
+                  @click="SPRAY.vpkTarget = 'library'"
+                >
+                  输出到库
+                </button>
+                <button
+                  class="seg-btn"
+                  :class="{ active: SPRAY.vpkTarget === 'folder' }"
+                  title="只把 .vpk 存到指定目录，不加入库"
+                  @click="SPRAY.vpkTarget = 'folder'"
+                >
+                  指定文件夹
+                </button>
+              </div>
+              <p class="hint">
+                输出到库会写进库并自动记录（可被本工具启用 / 排序 / 删除）；
+                指定文件夹只丢一个 .vpk 出去，不会出现在 MOD 列表里。
+              </p>
+            </div>
+
+            <div v-if="SPRAY.vpkTarget === 'library'" class="field">
+              <label class="label">输出到库</label>
+              <select v-model="SPRAY.libraryId" class="input">
+                <option value="">当前库</option>
+                <option v-for="lib in libraries" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
+              </select>
+            </div>
+
+            <div v-else class="field">
+              <label class="label">保存目录</label>
+              <div class="row-inline">
+                <input
+                  v-model="SPRAY.outDir"
+                  class="input mono"
+                  placeholder="选一个目录，只会写入 .vpk"
+                  spellcheck="false"
+                />
+                <button class="btn btn-ghost btn-sm" @click="pickOutDir">
+                  <Icon name="folder" :size="14" /> 选择
+                </button>
+              </div>
+              <p class="hint">会生成 &lt;目录&gt;/{{ SPRAY.fileName || SPRAY.name || "my_spray" }}.vpk，不进库。</p>
+            </div>
+
+            <div class="field">
+              <label class="label">VPK 文件名</label>
+              <input v-model="SPRAY.fileName" class="input" placeholder="留空用贴图名" spellcheck="false" />
+            </div>
+          </template>
+
+          <button class="btn btn-primary build" :disabled="spraying || !imageName" @click="buildSpray">
+            <Icon name="wrench" :size="15" />
+            {{
+              spraying
+                ? "生成中…"
+                : filesMode
+                  ? SPRAY.vmt
+                    ? "导出 VTF + VMT"
+                    : "导出 VTF"
+                  : vpkToFolder
+                    ? "生成 VPK 并导出"
+                    : "生成喷漆并加入库"
+            }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ================= VPK ================= -->
+    <div v-else-if="tab === 'vpk'" class="pane">
+      <div class="vpk-grid">
+        <div class="card panel">
+          <div class="panel-head">
+            <h2>结构预览</h2>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" :disabled="vpkBusy === 'open'" @click="openVpk">
+                <Icon name="folder" :size="14" /> 打开 VPK
+              </button>
+              <button class="btn btn-ghost btn-sm" :disabled="!vpk || vpkBusy === 'extract'" @click="extractVpk">
+                <Icon name="package" :size="14" /> 解包
+              </button>
+            </div>
+          </div>
+
+          <div v-if="!vpk" class="empty-mini">
+            <Icon name="package" :size="22" />
+            <p>选一个 vpk 文件看它的内部结构</p>
+            <span class="faint">只读目录树，不会解压出文件</span>
+          </div>
+
+          <template v-else>
+            <div class="vpk-facts">
+              <span class="mono">{{ vpk.fileName }}</span>
+              <span class="chip">v{{ vpk.version }}</span>
+              <span class="chip">{{ vpk.fileCount }} 个文件 · {{ formatBytes(vpk.totalBytes) }}</span>
+              <span class="facts-actions">
+                <button class="link" :disabled="allExpanded" @click="expandAll">
+                  <Icon name="arrowDown" :size="11" /> 全部展开
+                </button>
+                <button class="link" :disabled="!expandablePaths.length" @click="collapseAll">
+                  <Icon name="arrowUp" :size="11" /> 全部收起
+                </button>
+              </span>
+            </div>
+
+            <div class="tree">
+              <div
+                v-for="row in treeRows"
+                :key="row.node.path + row.depth"
+                class="tree-row"
+                :class="{
+                  file: row.node.kind === 'file',
+                  expandable: row.expandable,
+                  active: vpkEntry?.path === row.node.path,
+                }"
+                :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
+                :title="row.node.kind === 'file' ? '点击查看内容' : ''"
+                @click="openEntry(row.node)"
+              >
+                <Icon
+                  :name="row.node.kind === 'dir' ? 'arrowDown' : 'file'"
+                  :size="12"
+                  class="tree-icon"
+                  :class="{ folded: row.node.kind === 'dir' && !expanded[row.node.path] }"
+                />
+                <span class="tree-name">{{ row.node.name }}</span>
+                <span v-if="row.node.kind === 'file'" class="tree-size">
+                  {{ formatBytes(row.node.size) }}
+                </span>
+                <span v-else class="tree-size">
+                  {{ row.node.children.length }} 项 · {{ formatBytes(dirBytes.get(row.node.path) ?? 0) }}
+                </span>
+              </div>
+            </div>
+
+            <p class="note">
+              点文件名看内容：<code class="mono">addoninfo.txt</code> 这类键值文件会解析成表格，
+              <code class="mono">.vtf</code> 直接切到「VTF 解析」看头部字段。
+            </p>
+          </template>
+        </div>
+
+        <div class="card panel">
+          <div class="panel-head">
+            <h2>封包</h2>
+          </div>
+          <p class="note">
+            把一个目录打成单文件 vpk（v1，数据内嵌）。适合把散装材质、音效塞进
+            <code class="mono">addons</code>，游戏只认 vpk，不认散文件。
+          </p>
+
+          <div class="field">
+            <label class="label">源目录</label>
+            <div class="path-row">
+              <input v-model="packDir" class="input mono" placeholder="例如 D:\my_mod" />
+              <button class="btn btn-ghost btn-sm" @click="pickPackDir">选择</button>
+            </div>
+          </div>
+          <div class="field">
+            <label class="label">输出 VPK</label>
+            <input v-model="packOut" class="input mono" placeholder="D:\my_mod\my_mod.vpk" />
+          </div>
+
+          <button class="btn btn-primary build" :disabled="vpkBusy === 'pack'" @click="packVpk">
+            <Icon name="package" :size="15" />
+            {{ vpkBusy === "pack" ? "封包中…" : "开始封包" }}
+          </button>
+
+          <p class="note">
+            提示：目录里可以放 <code class="mono">materials/</code>、
+            <code class="mono">models/</code>、<code class="mono">scripts/addoninfo.txt</code>
+            等 Valve 标准结构，封出来的包会被 MOD 库正常识别。
+          </p>
+        </div>
+      </div>
+
+      <VpkFileDrawer :entry="vpkEntry" :loading="vpkEntryLoading" @close="closeEntry" />
+    </div>
+
+    <!-- ================= VTF 解析 ================= -->
+    <div v-else-if="tab === 'vtf'" class="pane">
+      <VtfInspector :source="vtfSource" @loaded="vtfSource = $event" />
+    </div>
+
+    <!-- ================= 服务器 ================= -->
+    <div v-else class="pane">
+      <div class="card panel">
+        <div class="panel-head">
+          <h2>服务器搜索</h2>
+          <div class="head-actions">
+            <div class="seg">
+              <button
+                class="seg-btn"
+                :class="{ active: !favOnly }"
+                @click="favOnly = false"
+              >
+                全部
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: favOnly }"
+                @click="showFavorites"
+              >
+                <Icon name="star" :size="12" /> 收藏 {{ favorites.length || "" }}
+              </button>
+            </div>
+            <select v-model="region" class="input region" @change="browseServers">
+              <option v-for="r in REGIONS" :key="r.key" :value="r.key">{{ r.label }}</option>
+            </select>
+            <button class="btn btn-ghost btn-sm" :disabled="serverBusy" @click="browseServers">
+              <Icon name="refresh" :size="14" :class="{ spin: serverBusy }" />
+              {{ serverBusy ? "搜索中…" : "搜索" }}
+            </button>
+          </div>
+        </div>
+
+        <div class="manual">
+          <input
+            v-model="manualAddr"
+            class="input mono"
+            placeholder="直接查某台：1.2.3.4:27015"
+            @keyup.enter="queryManual"
+          />
+          <button class="btn btn-ghost btn-sm" @click="queryManual">查询</button>
+          <button class="btn btn-ghost btn-sm" @click="connect(manualAddr)">直连</button>
+        </div>
+
+        <div v-if="serverError" class="alert error">
+          <Icon name="alert" :size="15" />
+          <span class="err-text">{{ serverError }}</span>
+        </div>
+
+        <div v-if="favOnly && !favorites.length" class="empty-mini">
+          <Icon name="star" :size="22" />
+          <p>还没有收藏的服务器</p>
+          <span class="faint">在列表里点星标就能收藏，下次直接从这里进服</span>
+        </div>
+
+        <div v-else-if="!rows.length && !serverBusy && !serverError" class="empty-mini">
+          <Icon name="server" :size="22" />
+          <p>点「搜索」从 Steam 主服务器拉一批 L4D2 服务器</p>
+          <span class="faint">
+            master 域名解析不出来时，可在「设置 → 服务器」填一个免费的 Steam Web API key 走 HTTPS
+          </span>
+        </div>
+
+        <div v-if="rows.length" class="server-table">
+          <div class="server-head">
+            <span class="fav-col" />
+            <span>服务器</span>
+            <span>地图</span>
+            <span class="num">人数</span>
+            <span class="num">延迟</span>
+            <span>标记</span>
+            <span />
+          </div>
+          <div
+            v-for="s in rows"
+            :key="s.addr"
+            class="server-row"
+            :class="{
+              offline: !s.online || !s.name || s.name === '（未响应）',
+              picking: detail?.info.addr === s.addr,
+            }"
+            title="点击查看服务器详情"
+            @click="openDetail(s.addr)"
+          >
+            <button
+              class="fav"
+              :class="{ on: favorites.includes(s.addr) }"
+              :title="favorites.includes(s.addr) ? '取消收藏' : '收藏这台服务器'"
+              @click.stop="toggleFav(s.addr)"
+            >
+              <Icon name="star" :size="14" />
+            </button>
+            <div class="server-name">
+              <strong>{{ s.name || "（未响应）" }}</strong>
+              <i class="mono">{{ s.addr }}</i>
+            </div>
+            <span class="mono map">{{ s.map || "—" }}</span>
+            <span class="num">
+              <b :class="{ full: s.players >= s.maxPlayers }">{{ s.players }}</b>/{{ s.maxPlayers }}
+            </span>
+            <span
+              class="num ping"
+              :class="{ high: s.pingMs > 120, mid: s.pingMs > 60 && s.pingMs <= 120 }"
+            >
+              {{ s.pingMs ? `${s.pingMs}ms` : "—" }}
+            </span>
+            <span class="marks">
+              <span v-if="s.password" class="chip warn">密码</span>
+              <span v-if="s.vac" class="chip ok">VAC</span>
+              <span v-if="s.bots" class="chip">{{ s.bots }} bot</span>
+            </span>
+            <button class="btn btn-primary btn-sm" @click.stop="connect(s.addr)">
+              <Icon name="play" :size="13" /> 进服
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <ServerDetailDrawer
+        :detail="detail"
+        :loading="detailLoading"
+        :favorite="!!detail && favorites.includes(detail.info.addr)"
+        @close="closeDetail"
+        @connect="connect"
+        @favorite="toggleFav"
+        @refresh="refreshDetail"
+      />
+    </div>
+
+    <FramePickerDialog
+      v-if="pickerOpen"
+      :frames="extractedFrames"
+      :keep="frameKeep"
+      :width="SPRAY.width"
+      :height="SPRAY.height"
+      :fps="frameRate"
+      :source-fps="sourceFps"
+      :source-frames="sourceFrameCount"
+      @update:keep="frameKeep = $event"
+      @update:fps="((frameRate = $event), (rateDirty = true))"
+      @close="pickerOpen = false"
+    />
+  </section>
+</template>
+
+<style scoped>
+.view {
+  height: 100%;
+  overflow-y: auto;
+  padding: 22px 26px 30px;
+}
+
+.head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+}
+
+.head h1 {
+  font-size: 21px;
+  letter-spacing: 0.4px;
+}
+
+.sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tabs {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 13px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--text-3);
+  transition: background 0.15s, color 0.15s;
+}
+
+.tab:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.tab.active {
+  background: var(--seg-active-bg);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--accent-line);
+}
+
+/* ---------- 面板 ---------- */
+
+.spray-grid {
+  display: grid;
+  /* 下限别定太高：窗口缩到最小宽度时两侧加起来会超过内容宽，把右卡顶出窗口 */
+  grid-template-columns: minmax(260px, 0.9fr) minmax(300px, 1.1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+/* 左列：预览框 + 预估大小上下叠着放 */
+.spray-main {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.vpk-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 1.15fr) minmax(280px, 0.85fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.panel {
+  padding: 15px 16px 16px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.panel-head h2 {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+}
+
+/* ---------- 喷漆预览 ---------- */
+
+.preview {
+  position: relative;
+  width: 100%;
+  /* 正方形靠 max-width + aspect-ratio 一起保证：只写 width:100% 时窗口一拉宽，
+     宽度涨、高度被 max-height 卡住，预览框就变成横条、图也变形了 */
+  max-width: 340px;
+  aspect-ratio: 1 / 1;
+  margin-inline: auto;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background-color: var(--panel-2);
+  background-image:
+    linear-gradient(45deg, var(--fill) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--fill) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--fill) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--fill) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+/* 拖拽导入：整块预览框作为投放区 */
+.preview.dragging {
+  border-color: var(--accent);
+  border-style: solid;
+  box-shadow: 0 0 0 3px var(--accent-soft) inset;
+}
+.drop-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: var(--accent-soft);
+  border-radius: 9px;
+  color: var(--accent);
+  font-size: 12.5px;
+  font-weight: 600;
+  pointer-events: none;
+  backdrop-filter: blur(1px);
+}
+
+.preview.empty {
+  border-style: dashed;
+}
+
+
+/* 离屏画布：只负责像素数据，不参与排版 */
+.canvas-raw {
+  display: none;
+}
+
+.canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  /* 图片预览交给浏览器平滑缩放，边缘不再锯齿轮廓 */
+  image-rendering: auto;
+}
+
+.preview-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--text-3);
+  text-align: center;
+  background: var(--panel-2);
+}
+
+.preview-hint p {
+  font-size: 12.5px;
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.preview-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 9px;
+}
+
+.preview-foot .mono {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 表单 ---------- */
+
+.field {
+  margin-bottom: 12px;
+}
+
+.label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-bottom: 5px;
+  letter-spacing: 0.3px;
+}
+
+.hint {
+  margin-top: 4px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.seg {
+  display: flex;
+  flex: 0 0 auto;
+  /* 尺寸档多了「1020 × 1020 高清」一个较宽的项，窄面板下允许折行 */
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  height: 26px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  padding: 0 10px;
+}
+
+.seg-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+  color: var(--text-3);
+}
+
+.seg-btn.active {
+  background: var(--seg-active-bg);
+  color: var(--accent-text);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--accent-line);
+}
+
+/* 「高清」角标：只在 1020×1020 那档出现，用中性色避免抢主色 */
+.seg-tag {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--fill);
+  color: var(--text-3);
+  font-size: 9.5px;
+  line-height: 13px;
+  letter-spacing: 0.02em;
+}
+
+.seg-btn.active .seg-tag {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line-soft);
+}
+
+.switch-row div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.switch-row strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.switch-row i {
+  font-style: normal;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.build {
+  width: 100%;
+  margin-top: 12px;
+}
+
+.note {
+  margin-top: 10px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-3);
+}
+
+/* ---------- 设置里的子分组（VMT 相关设置 / mip 链） ---------- */
+
+.subpanel {
+  margin-bottom: 12px;
+  padding: 10px 12px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.subpanel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
+.subpanel-head strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.subpanel-head .faint {
+  font-size: 10.5px;
+  text-align: right;
+}
+
+.subpanel .field:last-child,
+.subpanel .switch-row:last-child {
+  margin-bottom: 0;
+}
+
+.mip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(138px, 1fr));
+  gap: 8px;
+}
+
+.mip-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--line-soft);
+  background: var(--fill);
+}
+
+/* 棋盘底：小 mip 只剩几个像素，透明区域也能看清边界 */
+.mip-thumb {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  overflow: hidden;
+  border-radius: 5px;
+  border: 1px solid var(--line-soft);
+  background-color: var(--panel-2);
+  background-image: linear-gradient(45deg, var(--line-soft) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--line-soft) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--line-soft) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--line-soft) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+
+.mip-thumb img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  /* 放大时不插值，4×4 那种小 mip 一眼就能看出糊成几块 */
+  image-rendering: pixelated;
+}
+
+.mip-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.mip-idx {
+  font-size: 9.5px;
+  color: var(--text-3);
+  letter-spacing: 0.3px;
+}
+
+.mip-meta b {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mip-meta .faint {
+  font-size: 10px;
+}
+
+/* ---------- 动图喷漆 + VMT 预览 / 预估 ---------- */
+
+.exp {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  vertical-align: 1px;
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+}
+
+.warn-note {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+}
+
+.row-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.row-inline .label {
+  margin-bottom: 0;
+}
+
+/* 「源动画 N 帧 …」那行 + 逐帧挑选按钮 */
+.frame-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 2px 0 10px;
+}
+
+.frame-bar .note {
+  margin: 0;
+}
+
+.input.tiny {
+  width: 84px;
+  height: 28px;
+  flex: 0 0 auto;
+}
+
+.plan-panel {
+  /* 左列里靠 .spray-main 的 gap 撑间距，不再单加 margin */
+  margin-top: 0;
+}
+
+.vmt {
+  margin: 0;
+  padding: 9px 11px;
+  min-height: 96px;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre;
+  tab-size: 2;
+}
+
+.est-total {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px;
+  margin-bottom: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.est-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  letter-spacing: 0.3px;
+}
+
+/* 上限状态小徽章：描边走 currentColor，跟着父级状态变色，不用另配主题 */
+.est-state {
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid currentColor;
+  font-size: 9.5px;
+  line-height: 14px;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.est-num {
+  font-size: 21px;
+  font-weight: 700;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 符合 L4D2 512 KB 上限 → 绿；超出 → 红 */
+.est-total.state-ok {
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+}
+
+.est-total.state-ok .est-num,
+.est-total.state-ok .est-state {
+  color: var(--ok-text);
+}
+
+.est-total.state-bad {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+}
+
+.est-total.state-bad .est-num,
+.est-total.state-bad .est-state {
+  color: var(--danger-text);
+}
+
+/* 超限时点名是哪一项拖出去的 */
+.est-rows > div.row-bad span,
+.est-rows > div.row-bad b {
+  color: var(--danger-text);
+}
+
+.est-total i {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.est-rows > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 26px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.est-rows > div:last-child {
+  border-bottom: 0;
+}
+
+.est-rows b {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+@media (max-width: 1000px) {
+  .spray-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- VPK ---------- */
+
+.empty-mini {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 220px;
+  color: var(--text-3);
+  text-align: center;
+}
+
+.empty-mini p {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.vpk-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 10px;
+  font-size: 11px;
+}
+
+.facts-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.facts-actions .link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.facts-actions .link:hover:not(:disabled) {
+  color: var(--accent-text);
+}
+
+.facts-actions .link:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.tree {
+  max-height: 340px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  padding: 5px 0;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 23px;
+  padding-right: 9px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.tree-row.expandable {
+  cursor: pointer;
+}
+
+.tree-row.expandable:hover {
+  background: var(--hover);
+}
+
+.tree-row.file {
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.tree-row.file:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.tree-row.active {
+  background: var(--seg-active-bg);
+  color: var(--accent-text);
+}
+
+.tree-row.active .tree-name {
+  font-weight: 600;
+}
+
+.tree-icon {
+  flex: 0 0 auto;
+  opacity: 0.7;
+  transition: transform 0.12s ease;
+}
+
+/* 折叠时箭头转成「指向右」，展开时朝下，和资源管理器一致 */
+.tree-icon.folded {
+  transform: rotate(-90deg);
+}
+
+.tree-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-size {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.path-row {
+  display: flex;
+  gap: 7px;
+}
+
+/* ---------- 服务器 ---------- */
+
+.region {
+  width: 92px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+.manual {
+  display: flex;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+
+.manual .input {
+  flex: 1;
+}
+
+.server-table {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  /* 列全放不下时让表格自己横向滚，别把卡片撑破顶出窗口 */
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.server-head,
+.server-row {
+  display: grid;
+  grid-template-columns: 24px minmax(140px, 1.6fr) 104px 54px 54px 118px 76px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 12px;
+}
+
+/* 收藏星标：默认灰，收藏后填成强调色 */
+.fav {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+  opacity: 0.55;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+
+.server-row:hover .fav,
+.fav.on {
+  opacity: 1;
+}
+
+.fav:hover {
+  background: var(--hover);
+  color: var(--accent);
+}
+
+.fav.on {
+  color: var(--accent);
+}
+
+.fav.on :deep(svg) {
+  fill: currentColor;
+  fill-opacity: 0.22;
+}
+
+.server-row.offline .server-name strong {
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.err-text {
+  white-space: pre-line;
+  line-height: 1.55;
+}
+
+.server-head {
+  height: 30px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  background: var(--fill-soft);
+  border-bottom: 1px solid var(--border);
+  letter-spacing: 0.3px;
+}
+
+.server-row {
+  height: 44px;
+  font-size: 11.5px;
+  border-bottom: 1px solid var(--line-soft);
+  cursor: pointer;
+}
+
+.server-row.picking {
+  background: var(--seg-active-bg);
+}
+
+.server-row:last-child {
+  border-bottom: none;
+}
+
+.server-row:hover {
+  background: var(--hover);
+}
+
+/* 窄窗口先砍「地图」列：这一列最长又最不重要，砍掉后名称列才有呼吸空间 */
+@media (max-width: 1180px) {
+  .server-head,
+  .server-row {
+    grid-template-columns: 24px minmax(140px, 1.6fr) 54px 54px 118px 76px;
+  }
+
+  .server-head > :nth-child(3),
+  .server-row > :nth-child(3) {
+    display: none;
+  }
+}
+
+.server-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.server-name strong {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.server-name i {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.map {
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
+}
+
+.num b {
+  font-weight: 700;
+}
+
+.num b.full {
+  color: var(--danger-text);
+}
+
+.ping {
+  color: var(--ok-text);
+}
+
+.ping.mid {
+  color: var(--warn-text);
+}
+
+.ping.high {
+  color: var(--danger-text);
+}
+
+.marks {
+  display: flex;
+  gap: 4px;
+  flex-wrap: nowrap;
+}
+
+.chip.ok {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.chip.warn {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+}
+
+.alert.error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  font-size: 11.5px;
+  margin-bottom: 10px;
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+</style>

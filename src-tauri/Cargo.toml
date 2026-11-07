@@ -1,0 +1,46 @@
+[package]
+name = "l4d2-mod-manager"
+version = "0.1.0"
+description = "Left 4 Dead 2 MOD Manager"
+authors = ["l4d2-mod-manager"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "l4d2_mod_manager_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+# 可执行文件跟着产品名走，任务管理器里看到的是 SafeRoom 而不是包名
+[[bin]]
+name = "SafeRoom"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+base64 = "0.22"
+ureq = { version = "2", features = ["json", "socks-proxy"] }
+# 删除 MOD 走系统回收站，保证可恢复
+trash = "5"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+# 桌面提醒要自己调 ShowWindow(SW_SHOWNOACTIVATE)：
+# tao 的 show() 用的是 SW_SHOW，会把系统焦点抢过来，正在浏览器里打字会被打断
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

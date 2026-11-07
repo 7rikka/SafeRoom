@@ -1,0 +1,1936 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use trash;
+
+use crate::debug_window;
+use crate::downloads;
+use crate::error::{AppError, AppResult};
+use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
+use crate::l4d2::locator::{self, GameLocation};
+use crate::l4d2::vpk_write;
+use crate::libraries::{self, LibraryContext};
+use crate::lists;
+use crate::logs;
+use crate::mods_meta::MetaStore;
+use crate::servers::{self, ServerInfo};
+use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
+use crate::spray::{self, PixelFormat, SprayOptions};
+use crate::state::AppState;
+use crate::vtf;
+use crate::workshop::{self, WorkshopItem};
+
+/// serde 默认 true：老前端不带这个字段时保持「生成 VMT」的旧行为
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bootstrap {
+    pub settings: Settings,
+    pub location: Option<GameLocation>,
+    pub app_version: String,
+    pub platform: String,
+    pub config_path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryPayload {
+    pub libraries: Vec<LibraryEntry>,
+    pub active_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToggleResult {
+    pub changed: bool,
+    pub enabled: bool,
+    pub file_name: String,
+}
+
+/// 前端启动时调用：返回配置 + 场景信息（必要时自动探测游戏目录并注册游戏库）。
+#[tauri::command]
+pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootstrap> {
+    let mut settings = state.settings()?;
+
+    // 已配置的目录失效时尝试重新探测
+    let mut location = settings
+        .game_dir
+        .as_ref()
+        .and_then(|dir| locator::validate(dir));
+
+    if location.is_none() {
+        if let Some(found) = locator::detect() {
+            settings.game_dir = Some(found.game_dir.clone());
+            settings.game_dir_source = Some(found.source.clone());
+            location = Some(found);
+        }
+    }
+
+    // 有游戏目录就保证「游戏库」已注册
+    if let Some(loc) = &location {
+        libraries::ensure_game_library(&mut settings, loc);
+    }
+    if settings.active_library_id.is_none() {
+        settings.active_library_id = settings.libraries.first().map(|l| l.id.clone());
+    }
+
+    // 与磁盘上的配置比对，有变化才写，避免每次启动都改文件
+    let stored = state.settings()?;
+    if !same_settings(&stored, &settings) {
+        settings = state.mutate_settings(|s| *s = settings.clone())?;
+    }
+
+    Ok(Bootstrap {
+        app_version: app.package_info().version.to_string(),
+        platform: std::env::consts::OS.to_string(),
+        config_path: state.config_path().to_string_lossy().to_string(),
+        settings,
+        location,
+    })
+}
+
+fn same_settings(a: &Settings, b: &Settings) -> bool {
+    a.game_dir == b.game_dir
+        && a.game_dir_source == b.game_dir_source
+        && a.active_library_id == b.active_library_id
+        && a.libraries.len() == b.libraries.len()
+        && a.libraries
+            .iter()
+            .zip(b.libraries.iter())
+            .all(|(x, y)| x.id == y.id && x.path == y.path && x.name == y.name)
+}
+
+#[tauri::command]
+pub fn settings_get(state: State<'_, AppState>) -> AppResult<Settings> {
+    state.settings()
+}
+
+/* ---------------- 库管理 ---------------- */
+
+fn payload(settings: &Settings) -> LibraryPayload {
+    LibraryPayload {
+        libraries: settings.libraries.clone(),
+        active_id: settings.active_library_id.clone(),
+    }
+}
+
+#[tauri::command]
+pub fn library_list(state: State<'_, AppState>) -> AppResult<LibraryPayload> {
+    Ok(payload(&state.settings()?))
+}
+
+/// 创建自建库（目录不存在会自动创建），成功后设为当前库。
+#[tauri::command]
+pub fn library_create(
+    state: State<'_, AppState>,
+    name: String,
+    path: String,
+) -> AppResult<LibraryPayload> {
+    // 先在副本上做，失败就不落盘
+    let mut next = state.settings()?;
+    libraries::create(&mut next, &name, &path)?;
+    let settings = state.mutate_settings(|s| *s = next.clone())?;
+    Ok(payload(&settings))
+}
+
+/// 移除库（只从列表移除，不动磁盘文件）。
+#[tauri::command]
+pub fn library_remove(state: State<'_, AppState>, id: String) -> AppResult<LibraryPayload> {
+    let mut next = state.settings()?;
+    libraries::remove(&mut next, &id)?;
+    let settings = state.mutate_settings(|s| *s = next.clone())?;
+    Ok(payload(&settings))
+}
+
+#[tauri::command]
+pub fn library_activate(state: State<'_, AppState>, id: String) -> AppResult<LibraryPayload> {
+    let mut next = state.settings()?;
+    libraries::activate(&mut next, &id)?;
+    let settings = state.mutate_settings(|s| *s = next.clone())?;
+    Ok(payload(&settings))
+}
+
+#[tauri::command]
+pub fn library_open(state: State<'_, AppState>, id: Option<String>) -> AppResult<()> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, id.as_deref())?;
+    open_in_file_manager(&ctx.mods_dir)
+}
+
+/// 手动指定游戏目录（会同步更新游戏库指向）。
+#[tauri::command]
+pub fn game_set_dir(state: State<'_, AppState>, dir: String) -> AppResult<GameLocation> {
+    let trimmed = dir.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidPath("路径为空".to_string()));
+    }
+    let mut found = locator::validate(trimmed).ok_or_else(|| {
+        AppError::InvalidPath(format!(
+            "该目录下没有找到 left4dead2 文件夹，请选择 Left 4 Dead 2 的安装根目录: {trimmed}"
+        ))
+    })?;
+    found.source = "manual".to_string();
+
+    let loc = found.clone();
+    state.mutate_settings(|s| {
+        s.game_dir = Some(loc.game_dir.clone());
+        s.game_dir_source = Some("manual".to_string());
+        libraries::ensure_game_library(s, &loc);
+    })?;
+
+    Ok(found)
+}
+
+/// 自动探测游戏目录（成功时会写入配置并注册游戏库）。
+#[tauri::command]
+pub fn game_detect(state: State<'_, AppState>) -> AppResult<Option<GameLocation>> {
+    let Some(found) = locator::detect() else {
+        return Ok(None);
+    };
+    let loc = found.clone();
+    state.mutate_settings(|s| {
+        s.game_dir = Some(loc.game_dir.clone());
+        s.game_dir_source = Some(loc.source.clone());
+        libraries::ensure_game_library(s, &loc);
+    })?;
+    Ok(Some(found))
+}
+
+/* ---------------- 扫描与 mod 操作 ---------------- */
+
+/// 扫描指定库（`library_id` 为空时用当前库）。
+#[tauri::command]
+pub async fn mods_scan(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<ScanResult> {
+    let settings = state.settings()?;
+
+    let scan_result = tauri::async_runtime::spawn_blocking(move || -> AppResult<ScanResult> {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        let started = std::time::Instant::now();
+        let (mut mods, warnings) = addons::scan(&ctx.mods_dir, &ctx.enabled);
+        // 自定义名称 / 工坊来源 / 优先级 / 分析缓存都来自库内元数据
+        MetaStore::load(&ctx.mods_dir).apply(&mut mods);
+
+        Ok(ScanResult {
+            library_id: ctx.entry.id.clone(),
+            library_name: ctx.entry.name.clone(),
+            library_kind: match ctx.entry.kind {
+                LibraryKind::Game => "game".to_string(),
+                LibraryKind::Folder => "folder".to_string(),
+            },
+            mods_dir: ctx.mods_dir.to_string_lossy().to_string(),
+            enabled_count: mods.iter().filter(|m| m.enabled).count(),
+            total_size: mods.iter().map(|m| m.size_bytes).sum(),
+            mods,
+            warnings,
+            scanned_at: addons::now_millis(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("扫描任务异常: {e}")))??;
+
+    let count = scan_result.mods.len();
+    let at = scan_result.scanned_at;
+    logs::info(
+        "scan",
+        format!(
+            "扫描「{}」：{} 个 MOD，{} 个启用，{} 条警告，{}ms",
+            scan_result.library_name,
+            count,
+            scan_result.enabled_count,
+            scan_result.warnings.len(),
+            scan_result.elapsed_ms
+        ),
+    );
+    for warning in scan_result.warnings.iter().take(8) {
+        logs::warn("scan", warning.clone());
+    }
+    let _ = state.mutate_settings(|s| {
+        s.last_scan_at = Some(at);
+        s.last_scan_count = Some(count);
+    });
+
+    Ok(scan_result)
+}
+
+/// 启用 / 禁用某个 addon。游戏库写 `addonlist.txt`，自建库写库内清单。
+#[tauri::command]
+pub async fn mod_set_enabled(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+    enabled: bool,
+) -> AppResult<ToggleResult> {
+    let settings = state.settings()?;
+    let key = file_name.clone();
+
+    let changed = tauri::async_runtime::spawn_blocking(move || -> AppResult<bool> {
+        let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+        addons::resolve_inside(&ctx.mods_dir, &key)?;
+        if ctx.enabled.set(&key, enabled) {
+            ctx.enabled.save()?;
+            return Ok(true);
+        }
+        Ok(false)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("写入任务异常: {e}")))??;
+
+    if changed {
+        logs::cmd(
+            "library",
+            format!(
+                "{} {file_name}",
+                if enabled { "启用" } else { "禁用" }
+            ),
+        );
+    }
+
+    Ok(ToggleResult {
+        changed,
+        enabled,
+        file_name,
+    })
+}
+
+/// 懒加载封面图（data URI）。
+#[tauri::command]
+pub async fn mod_image(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Option<String>> {
+    let settings = state.settings()?;
+
+    let image = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<String>> {
+        let ctx: LibraryContext = libraries::open(&settings, library_id.as_deref())?;
+        let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+        addons::read_image_data_uri(&path)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("读取封面异常: {e}")))??;
+
+    Ok(image)
+}
+
+/// addon 详情（完整描述 + addoninfo 原文 + 拆包分析）。
+///
+/// 分析结果会写进库内 `mods.json`，第二次打开直接读缓存。
+#[tauri::command]
+pub async fn mod_detail(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<ModDetail> {
+    let settings = state.settings()?;
+    let key = file_name.clone();
+
+    let (mut detail, mods_dir) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(ModDetail, PathBuf)> {
+            let ctx = libraries::open(&settings, library_id.as_deref())?;
+            let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
+            let detail = addons::read_detail(&path, &ctx.enabled, &key)?;
+            Ok((detail, ctx.mods_dir.clone()))
+        },
+    )
+    .await
+    .map_err(|e| AppError::other(format!("读取详情异常: {e}")))??;
+
+    if let Some(analysis) = detail.analysis.clone() {
+        let mut meta = crate::mods_meta::MetaStore::load(&mods_dir);
+        meta.set_analysis(&file_name, analysis);
+        let _ = meta.save();
+    }
+    // 详情里的 entry 也要带上元数据，抽屉里才能显示自定义名称 / 工坊标识
+    let meta = crate::mods_meta::MetaStore::load(&mods_dir);
+    meta.apply(std::slice::from_mut(&mut detail.entry));
+
+    Ok(detail)
+}
+
+/// 重新拆包分析（详情页里的「重新分析」）。
+#[tauri::command]
+pub async fn mod_analyze(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<addons::ModAnalysis> {
+    let settings = state.settings()?;
+    let key = file_name.clone();
+
+    let (analysis, mods_dir) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(addons::ModAnalysis, PathBuf)> {
+            let ctx = libraries::open(&settings, library_id.as_deref())?;
+            let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
+            let analysis = addons::analyze_vpk(&path)?;
+            Ok((analysis, ctx.mods_dir.clone()))
+        },
+    )
+    .await
+    .map_err(|e| AppError::other(format!("分析任务异常: {e}")))??;
+
+    let mut meta = crate::mods_meta::MetaStore::load(&mods_dir);
+    meta.set_analysis(&file_name, analysis.clone());
+    meta.save()?;
+    Ok(analysis)
+}
+
+/// 设置自定义名称（`title` 为空表示恢复原始名称）。
+#[tauri::command]
+pub fn mod_rename(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+    title: Option<String>,
+) -> AppResult<Option<String>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
+    meta.set_custom_title(&file_name, title.clone());
+    meta.save()?;
+    Ok(title.filter(|t| !t.trim().is_empty()))
+}
+
+/// 保存加载优先级：`order` 里越靠前越优先。
+///
+/// 游戏库里会同步重写 `addonlist.txt` 的条目顺序（游戏按这个顺序加载，
+/// 冲突文件后者覆盖前者），自建库只记在库内 `mods.json`。
+#[tauri::command]
+pub fn mods_reorder(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    order: Vec<String>,
+) -> AppResult<Vec<String>> {
+    let settings = state.settings()?;
+    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
+    meta.reorder(&order);
+    meta.save()?;
+
+    if ctx.is_game() {
+        ctx.enabled.reorder(&order)?;
+    }
+    Ok(meta.sort_names(&order))
+}
+
+/// 把自建库里的 mod 安装到游戏 addons（并启用）。
+#[tauri::command]
+pub async fn mod_install_to_game(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<libraries::InstallResult> {
+    let settings = state.settings()?;
+
+    let installed = tauri::async_runtime::spawn_blocking(move || -> AppResult<libraries::InstallResult> {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        libraries::install_to_game(&settings, &ctx, &file_name)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("安装任务异常: {e}")))??;
+
+    Ok(installed)
+}
+
+/// 设置「安装到游戏」的方式：copy / hardlink / symlink。
+#[tauri::command]
+pub fn install_mode_set(state: State<'_, AppState>, mode: String) -> AppResult<String> {
+    let value = InstallMode::parse(&mode).as_str().to_string();
+    state.mutate_settings(|s| s.install_mode = value.clone())?;
+    Ok(value)
+}
+
+/// 在资源管理器里定位 vpk 文件。
+#[tauri::command]
+pub fn mod_reveal(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<()> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    open_in_file_manager(&path)
+}
+
+/// 打开当前库目录。
+#[tauri::command]
+pub fn addons_dir_open(state: State<'_, AppState>, library_id: Option<String>) -> AppResult<()> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    open_in_file_manager(&ctx.mods_dir)
+}
+
+/// 打开任意已存在路径（用于打开配置目录等）。
+#[tauri::command]
+pub fn path_open(path: String) -> AppResult<()> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(AppError::InvalidPath(path));
+    }
+    open_in_file_manager(&p)
+}
+
+/// 用系统默认浏览器打开链接（工坊页面等）。只允许 http/https。
+#[tauri::command]
+pub fn url_open(url: String) -> AppResult<()> {
+    let target = url.trim();
+    if !target.starts_with("https://") && !target.starts_with("http://") {
+        return Err(AppError::InvalidPath(url));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(target).spawn()?;
+        Ok(())
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(target).spawn()?;
+        Ok(())
+    }
+}
+
+/* ---------------- 创意工坊 ---------------- */
+
+/// 解析工坊链接并拉取物品详情。
+#[tauri::command]
+pub async fn workshop_resolve(
+    state: State<'_, AppState>,
+    input: String,
+) -> AppResult<WorkshopItem> {
+    let id = workshop::parse_id(&input).ok_or_else(|| {
+        AppError::InvalidPath(
+            "看起来不是一个工坊链接。可以粘贴 https://steamcommunity.com/sharedfiles/filedetails/?id=xxx 或直接输入物品 id"
+                .to_string(),
+        )
+    })?;
+    let settings = state.settings()?;
+
+    tauri::async_runtime::spawn_blocking(move || workshop::fetch(&id, &settings))
+        .await
+        .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
+}
+
+/// 下载工坊物品到指定库。
+///
+/// 现在走「下载队列」：这里只负责入队，进度由 `downloads://update` 推给前端。
+#[tauri::command]
+pub fn download_add(
+    app: AppHandle,
+    workshop_id: String,
+    library_id: Option<String>,
+    title: Option<String>,
+    thumb: Option<String>,
+) -> AppResult<downloads::DownloadTask> {
+    downloads::quick_add(&app, &workshop_id, library_id.as_deref(), title, thumb)
+}
+
+#[tauri::command]
+pub fn download_list(state: State<'_, AppState>) -> AppResult<Vec<downloads::DownloadTask>> {
+    Ok(state.downloads.list())
+}
+
+#[tauri::command]
+pub fn download_cancel(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    let ok = state.downloads.cancel(&key);
+    if ok {
+        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
+            let _ = app.emit(downloads::EVENT, &task);
+        }
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    let ok = state.downloads.retry(&key);
+    if ok {
+        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
+            let _ = app.emit(downloads::EVENT, &task);
+        }
+        downloads::ensure_worker(&app);
+    }
+    Ok(ok)
+}
+
+/// 暂停一条任务：正在跑的文件保留（半成品），下次「开始」从断点续传。
+#[tauri::command]
+pub fn download_pause(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    let ok = state.downloads.pause(&key);
+    if ok {
+        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
+            let _ = app.emit(downloads::EVENT, &task);
+        }
+    }
+    Ok(ok)
+}
+
+/// 开始一条被暂停的任务（回到队列，worker 按断点接着下）。
+#[tauri::command]
+pub fn download_resume(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    let ok = state.downloads.resume(&key);
+    if ok {
+        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
+            let _ = app.emit(downloads::EVENT, &task);
+        }
+        downloads::ensure_worker(&app);
+    }
+    Ok(ok)
+}
+
+/// 全部暂停：连队列一起停，不再自动开始下一个。
+#[tauri::command]
+pub fn download_pause_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let n = state.downloads.pause_all();
+    emit_all_tasks(&app, &state);
+    Ok(n)
+}
+
+#[tauri::command]
+pub fn download_resume_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let n = state.downloads.resume_all();
+    emit_all_tasks(&app, &state);
+    downloads::ensure_worker(&app);
+    Ok(n)
+}
+
+/// 全部取消：排队/暂停的直接取消，跑着的通知线程收尾（半成品会删掉）。
+/// 前端要在这里做二次确认，误点会把整队任务清掉。
+#[tauri::command]
+pub fn download_cancel_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let n = state.downloads.cancel_all();
+    emit_all_tasks(&app, &state);
+    Ok(n)
+}
+
+/// 批量操作后把整张队列推一遍，前端不用猜哪几条变了。
+fn emit_all_tasks(app: &AppHandle, state: &State<'_, AppState>) {
+    for task in state.downloads.list() {
+        let _ = app.emit(downloads::EVENT, &task);
+    }
+}
+
+#[tauri::command]
+pub fn download_remove(state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    Ok(state.downloads.remove(&key))
+}
+
+#[tauri::command]
+pub fn download_clear(state: State<'_, AppState>) -> AppResult<usize> {
+    Ok(state.downloads.clear_finished())
+}
+
+/// 设置工坊下载的并发连接数（1 = 单线程）。
+#[tauri::command]
+pub fn download_threads_set(state: State<'_, AppState>, threads: u32) -> AppResult<u32> {
+    let value = threads.clamp(1, crate::settings::MAX_DOWNLOAD_THREADS);
+    state.mutate_settings(|s| s.download_threads = value)?;
+    Ok(value)
+}
+
+/// 设置同时下载的任务数（1~5）。改完立刻生效，正在跑的任务不打断。
+#[tauri::command]
+pub fn download_concurrency_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    count: u32,
+) -> AppResult<u32> {
+    let value = count.clamp(1, crate::settings::MAX_CONCURRENT_DOWNLOADS);
+    state.mutate_settings(|s| s.max_concurrent_downloads = value)?;
+    state.downloads.set_limit(value as usize);
+    // 槽位变多了，可能还有排队任务没被派出去
+    downloads::ensure_worker(&app);
+    Ok(value)
+}
+
+/// 下载完成后是否做 VPK 内容校验（逐文件 CRC32）。
+#[tauri::command]
+pub fn download_verify_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.verify_downloads = enabled)?;
+    Ok(enabled)
+}
+
+/// 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理）。
+///
+/// 只影响拉文件那一段：解析直链、读物品信息仍然按「网络代理」里那份配置走。
+#[tauri::command]
+pub fn download_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.download_via_proxy = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "下载将使用代理"
+        } else {
+            "下载改为直连（不走代理）"
+        },
+    );
+    Ok(enabled)
+}
+
+/// 设置访问 Steam 接口的代理（空字符串表示直连）。
+#[tauri::command]
+pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
+    let trimmed = proxy.trim().to_string();
+    let value = if trimmed.is_empty() {
+        None
+    } else {
+        // 先校验格式，避免保存一个用不了的地址
+        workshop::check_proxy(&trimmed)?;
+        Some(trimmed)
+    };
+    state.mutate_settings(|s| s.proxy = value.clone())?;
+    Ok(value)
+}
+
+/// 探测 Windows 系统代理（Clash / v2rayN 开了「系统代理」时就是这条）。
+///
+/// 应用在用户没手填代理时会自动用它，界面把它显示出来，省得用户以为在直连。
+#[tauri::command]
+pub fn proxy_detect() -> Option<String> {
+    workshop::system_proxy()
+}
+
+/// 设置服务器刷新用的 SOCKS5 代理（空字符串表示清空）。
+///
+/// 只影响「刷新服务器」这条链路：A2S 是 UDP，走不了代理，真正能用上代理的是
+/// Steam Web API 那条 HTTPS 通道。
+#[tauri::command]
+pub fn socks5_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
+    let trimmed = proxy.trim().to_string();
+    let value = if trimmed.is_empty() {
+        None
+    } else {
+        Some(workshop::check_socks5(&trimmed)?)
+    };
+    workshop::set_socks5(value.clone());
+    state.mutate_settings(|s| s.socks5_proxy = value.clone())?;
+    logs::cmd(
+        "settings",
+        match &value {
+            Some(v) => format!("SOCKS5 代理已设为 {v}"),
+            None => "已清空 SOCKS5 代理".to_string(),
+        },
+    );
+    Ok(value)
+}
+
+/* ---------------- MOD 清单 ---------------- */
+
+/// 读取某个库的全部清单。
+#[tauri::command]
+pub fn lists_load(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    Ok(lists::ListStore::load(&ctx.mods_dir).all().to_vec())
+}
+
+/// 新建清单，返回建好的那一个（前端据此直接进入编辑态）。
+#[tauri::command]
+pub fn list_create(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    name: String,
+) -> AppResult<lists::ModList> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    let created = store.create(&name)?;
+    store.save()?;
+    logs::cmd("lists", format!("新建清单《{}》", created.name));
+    Ok(created)
+}
+
+#[tauri::command]
+pub fn list_rename(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    name: String,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    store.rename(&id, &name)?;
+    store.save()?;
+    Ok(store.all().to_vec())
+}
+
+#[tauri::command]
+pub fn list_delete(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    store.remove(&id)?;
+    store.save()?;
+    // 只是删掉「引用」，库里的 vpk 不动，日志里说清楚免得用户担心
+    logs::cmd("lists", format!("删除清单 {id}（库内文件未删除）"));
+    Ok(store.all().to_vec())
+}
+
+/// 往清单里加 MOD（`mods` 是库内文件名）。
+#[tauri::command]
+pub fn list_add_mods(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    mods: Vec<lists::ListItem>,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    let added = store.add_mods(&id, mods)?;
+    store.save()?;
+    logs::cmd("lists", format!("清单 {id} 新增 {added} 个 MOD"));
+    Ok(store.all().to_vec())
+}
+
+#[tauri::command]
+pub fn list_remove_mod(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    file: String,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    store.remove_mod(&id, &file)?;
+    store.save()?;
+    Ok(store.all().to_vec())
+}
+
+/// 用分享码导入清单：前端解码出名字和条目，这里只负责落盘。
+#[tauri::command]
+pub fn list_import(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    name: String,
+    mods: Vec<lists::ListItem>,
+) -> AppResult<lists::ModList> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    let mut created = store.create(&name)?;
+    store.add_mods(&created.id, mods)?;
+    store.save()?;
+    created = store.get(&created.id).cloned().unwrap_or(created);
+    logs::cmd(
+        "lists",
+        format!("从分享码导入清单《{}》，{} 个 MOD", created.name, created.mods.len()),
+    );
+    Ok(created)
+}
+
+/// 把清单里的文件引用换成库内真实存在的文件名（防止改了名字后对不上）。
+#[tauri::command]
+pub fn list_prune(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    let existing: std::collections::BTreeSet<String> = addons::list_vpks(&ctx.mods_dir)
+        .into_iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    if let Some(target) = store.get(&id).cloned() {
+        let kept: Vec<lists::ListItem> = target
+            .mods
+            .into_iter()
+            .filter(|m| existing.contains(&m.file.replace('\\', "/").to_ascii_lowercase()))
+            .collect();
+        store.set_mods(&id, kept)?;
+        store.save()?;
+    }
+    Ok(store.all().to_vec())
+}
+
+/// 调整清单内条目的顺序（分享时会按这个顺序恢复）。
+#[tauri::command]
+pub fn list_reorder(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    files: Vec<String>,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    store.reorder(&id, &files)?;
+    store.save()?;
+    Ok(store.all().to_vec())
+}
+
+/// 删除某个 MOD。
+///
+/// 文件丢进**系统回收站**（可恢复），同时清掉：启停状态（`addonlist.txt` / `.l4d2mm/state.json`）、
+/// 库内元数据（`.l4d2mm/mods.json`）、所有清单里的引用。返回删除后的最新 MOD 列表。
+#[tauri::command]
+pub fn mod_delete(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Vec<ModEntry>> {
+    let settings = state.settings()?;
+    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    // 别在下载进行中删文件：并发删除容易误伤正在写入的临时文件
+    if state.downloads.has_active_in(&ctx.entry.id) {
+        return Err(AppError::other(format!(
+            "「{}」里还有 MOD 正在下载，请等下载完成后再删除",
+            ctx.entry.name
+        )));
+    }
+
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    if !path.exists() {
+        return Err(AppError::InvalidPath(format!("文件不存在: {file_name}")));
+    }
+
+    // 第一步：把文件丢进回收站。这一步成功才算数，失败就整体失败、不动其它元数据。
+    trash::delete(&path).map_err(|e| {
+        AppError::other(format!(
+            "无法删除文件（已尝试移入回收站）：{e}。可手动删除：{}",
+            path.display()
+        ))
+    })?;
+
+    // 第二步：清启停状态（游戏库改写 addonlist.txt，自建库改写 .l4d2mm/state.json）
+    ctx.enabled.remove(&file_name);
+    if let Err(e) = ctx.enabled.save() {
+        // 文件已经进回收站了，这里失败只告警，不再回滚（用户能在回收站找回）
+        logs::error("mods", format!("删除 MOD 后清理启停状态失败：{e}"));
+    }
+
+    // 第三步：清库内元数据（mods.json）
+    let mut meta = MetaStore::load(&ctx.mods_dir);
+    meta.remove(&file_name);
+    meta.save()?;
+
+    // 第四步：从所有清单里摘掉这个文件的引用
+    let mut lists = lists::ListStore::load(&ctx.mods_dir);
+    let touched = lists.remove_mod_everywhere(&file_name);
+    lists.save()?;
+
+    logs::cmd(
+        "mods",
+        format!(
+            "删除 MOD {}（已移入回收站{}）",
+            file_name,
+            if touched > 0 {
+                format!("，从 {touched} 个清单移除引用")
+            } else {
+                String::new()
+            }
+        ),
+    );
+
+    let (mut mods, _) = addons::scan(&ctx.mods_dir, &ctx.enabled);
+    MetaStore::load(&ctx.mods_dir).apply(&mut mods);
+    Ok(mods)
+}
+
+/* ---------------- 调试模式 ---------------- */
+
+/// 开关调试模式：同时决定后台日志是否收集、日志窗口是否打开。
+///
+/// 必须是 **async**：同步命令跑在主线程上，而创建窗口需要主线程继续泵消息，
+/// 在同步命令里 `build()` 会把窗口卡死在 `about:blank`（踩过一次）。
+#[tauri::command]
+pub async fn debug_mode_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    on: bool,
+) -> AppResult<bool> {
+    let config_path = state.config_path().display().to_string();
+    state.mutate_settings(|s| s.debug_mode = on)?;
+    logs::set_enabled(on);
+
+    if on {
+        logs::info("debug", "调试模式已开启，开始记录后台日志");
+        logs::info("debug", format!("配置目录：{config_path}"));
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || debug_window::open(&handle))
+            .await
+            .map_err(|e| AppError::other(format!("日志窗口任务异常: {e}")))?
+            .map_err(AppError::other)?;
+    } else {
+        // 先关窗口再停收集：关窗事件里不会再补一条日志
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || debug_window::close(&handle))
+            .await
+            .map_err(|e| AppError::other(format!("关闭日志窗口异常: {e}")))?;
+        logs::info("debug", "调试模式已关闭");
+        logs::set_enabled(false);
+    }
+    Ok(on)
+}
+
+/// 日志窗口首次打开时回填最近的历史。
+#[tauri::command]
+pub fn debug_logs(limit: Option<usize>) -> Vec<logs::LogLine> {
+    logs::snapshot(limit.unwrap_or(800))
+}
+
+#[tauri::command]
+pub fn debug_clear() {
+    logs::clear();
+}
+
+/// 前端把自己的调用记录也送进来，这样网络错误能和「用户点了哪个操作」对上号。
+#[tauri::command]
+pub fn debug_log(level: String, message: String) {
+    if !logs::is_enabled() {
+        return;
+    }
+    logs::push(&level, "ui", message);
+}
+
+#[tauri::command]
+pub fn debug_window_state(app: AppHandle) -> bool {
+    debug_window::is_open(&app)
+}
+
+/// 把日志导出成文件，落在配置目录的 `logs/` 下（不弹保存框，少一步点击）。
+///
+/// 内容由前端拼好传进来，这样导出的就是「当前筛选看到的那几条」，
+/// 和「复制」按钮的行为一致。
+#[tauri::command]
+pub fn debug_export(app: AppHandle, file_name: String, content: String) -> AppResult<String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| AppError::other(format!("取配置目录失败：{e}")))?
+        .join("logs");
+    std::fs::create_dir_all(&dir)?;
+
+    // 只留安全字符：文件名来自前端，不能让它带路径分隔符跑出去
+    let safe: String = file_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    let target = dir.join(if safe.is_empty() { "debug.log".to_string() } else { safe });
+
+    std::fs::write(&target, content)?;
+    logs::info("debug", format!("日志已导出：{}", target.display()));
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// 测试 Steam 接口连通性（用于验证代理是否生效）。
+#[tauri::command]
+pub async fn network_probe(state: State<'_, AppState>) -> AppResult<workshop::ProbeResult> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || workshop::probe(&settings))
+        .await
+        .map_err(|e| AppError::other(format!("探测任务异常: {e}")))
+}
+
+#[tauri::command]
+pub fn app_info(app: AppHandle) -> AppResult<serde_json::Value> {
+    let cfg = app.config();
+    Ok(serde_json::json!({
+        "name": cfg.product_name.clone(),
+        "version": app.package_info().version.to_string(),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+    }))
+}
+
+/* ---------------- 界面偏好 ---------------- */
+
+/// 保存界面偏好（标签语言 / 名称排序 / 服务器区域）。
+#[tauri::command]
+pub fn settings_set_ui(
+    state: State<'_, AppState>,
+    tag_lang: Option<String>,
+    name_priority: Option<String>,
+    server_region: Option<String>,
+) -> AppResult<Settings> {
+    state.mutate_settings(|s| {
+        if let Some(lang) = &tag_lang {
+            if lang == "zh" || lang == "en" {
+                s.tag_lang = lang.clone();
+            }
+        }
+        if let Some(priority) = &name_priority {
+            if priority == "original" || priority == "custom" {
+                s.name_priority = priority.clone();
+            }
+        }
+        if let Some(region) = &server_region {
+            if !region.trim().is_empty() {
+                s.server_region = region.clone();
+            }
+        }
+    })
+}
+
+/// 选择工坊接口的语言（影响作者做了多语言版本的标题/标签，正文简介不会被翻译）。
+#[tauri::command]
+pub fn workshop_language_set(state: State<'_, AppState>, language: String) -> AppResult<Settings> {
+    let lang = language.trim().to_ascii_lowercase();
+    let allowed = [
+        "schinese", "tchinese", "english", "japanese", "koreana", "russian", "spanish", "french",
+        "german", "portuguese", "brazilian",
+    ];
+    if !allowed.contains(&lang.as_str()) {
+        return Err(AppError::other(format!("不支持的语言：{language}")));
+    }
+    state.mutate_settings(|s| s.workshop_language = lang)
+}
+
+/// 给「已经下载、但没存标题」的工坊 MOD 补一次标题。
+///
+/// 早期版本只记了 workshop_id，列表里只能显示 `2396847377.vpk`。
+/// 启动后补一遍，之后标题就跟着 mods.json 走了（网络失败就下次再说）。
+#[tauri::command]
+pub async fn mods_backfill_titles(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<usize> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<usize> {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        let mut store = MetaStore::load(&ctx.mods_dir);
+        let pending = store.workshop_mods_needing_meta();
+        if pending.is_empty() {
+            return Ok(0);
+        }
+        logs::info("mods", format!("{} 个工坊 MOD 缺标题/发布时间，开始补", pending.len()));
+        let mut filled = 0usize;
+        let mut touched = 0usize;
+        for (name, id) in pending {
+            match workshop::fetch(&id, &settings) {
+                Ok(item) => {
+                    let title = item.title.trim().to_string();
+                    if !title.is_empty() {
+                        store.set_workshop_title(&name, Some(title));
+                        filled += 1;
+                    }
+                    // 顺手把工坊发布时间记下来：列表里「上传于 …」就靠它
+                    if item.time_created > 0 {
+                        store.set_published_at(&name, Some(item.time_created));
+                    }
+                    // vpk 里的 addoninfo 常常是英文，工坊简介才是作者主要维护的那份
+                    if !item.description.trim().is_empty() {
+                        store.set_workshop_description(&name, Some(item.description.clone()));
+                    }
+                    touched += 1;
+                }
+                // 没网/被限流就跳过，不影响其它 MOD
+                Err(err) => logs::warn("mods", format!("补标题失败 {name} · {err}")),
+            }
+        }
+        if touched > 0 {
+            store.save()?;
+            logs::info("mods", format!("已补 {touched} 个 MOD 的工坊信息（其中 {filled} 个补到标题）"));
+        }
+        Ok(filled)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("补标题任务异常: {e}")))?
+}
+
+/* ---------------- 启动游戏 / 连接服务器 ---------------- */
+
+/// 一键启动 L4D2（走 Steam 协议，Steam 没开会先把它拉起来）。
+#[tauri::command]
+pub fn game_launch() -> AppResult<()> {
+    open_external(GAME_URL)
+}
+
+/// 直连某个服务器：`steam://connect/ip:port` 会同时完成「启动游戏 + 进服」。
+#[tauri::command]
+pub fn server_connect(addr: String) -> AppResult<()> {
+    open_external(&connect_url(&addr)?)
+}
+
+/// L4D2 的 Steam AppID 是 550，`rungameid` 会先拉起 Steam 再进游戏。
+const GAME_URL: &str = "steam://rungameid/550";
+
+/// 把用户填的地址（`1.2.3.4` / `1.2.3.4:27015`）拼成 Steam 能吃的 connect 协议地址。
+///
+/// 单独拎出来是为了能测：这段逻辑一错，用户在界面上看到的就是「点了没反应」。
+fn connect_url(raw: &str) -> AppResult<String> {
+    Ok(format!("steam://connect/{}", servers::parse_addr(raw)?))
+}
+
+/* ---------------- 服务器搜索 ---------------- */
+
+#[tauri::command]
+pub async fn servers_browse(
+    state: State<'_, AppState>,
+    region: String,
+    limit: usize,
+) -> AppResult<Vec<ServerInfo>> {
+    // key 存在配置里：有它就优先走 HTTPS 接口（UDP 27011 被拦时唯一可用）
+    let key = state.settings()?.steam_api_key;
+    logs::info(
+        "servers",
+        format!(
+            "servers_browse · region={region} · limit={limit} · apiKey={}",
+            if key.as_deref().map(str::trim).map(|k| !k.is_empty()).unwrap_or(false) {
+                "已配置"
+            } else {
+                "未配置"
+            }
+        ),
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        servers::browse(&region, limit, key.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::other(format!("查询任务异常: {e}")))?
+}
+
+/// 保存 / 清除 Steam Web API key（空串表示清除）。
+#[tauri::command]
+pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<Option<String>> {
+    let trimmed = key.trim().to_string();
+    // key 是 32 位十六进制；格式明显不对就别让它拖到搜索时才报 403
+    if !trimmed.is_empty() {
+        let ok = trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit());
+        if !ok {
+            return Err(AppError::other(
+                "API key 应该是 32 位十六进制字符串，检查一下有没有多复制空格",
+            ));
+        }
+    }
+    let value = if trimmed.is_empty() { None } else { Some(trimmed) };
+    state.mutate_settings(|s| s.steam_api_key = value.clone())?;
+    Ok(value)
+}
+
+/// 收藏 / 取消收藏某台服务器，返回最新的收藏列表。
+#[tauri::command]
+pub fn server_favorite_toggle(state: State<'_, AppState>, addr: String) -> AppResult<Vec<String>> {
+    let trimmed = addr.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidPath("地址为空".to_string()));
+    }
+    let settings = state.mutate_settings(|s| {
+        if let Some(pos) = s.favorite_servers.iter().position(|a| a == &trimmed) {
+            s.favorite_servers.remove(pos);
+        } else {
+            s.favorite_servers.push(trimmed.clone());
+        }
+    })?;
+    logs::info(
+        "servers",
+        format!(
+            "收藏列表已更新（{} 台）：{}",
+            settings.favorite_servers.len(),
+            settings.favorite_servers.join(", ")
+        ),
+    );
+    Ok(settings.favorite_servers)
+}
+
+/// 单台服务器的详情：基础信息 + 服内玩家。
+///
+/// 玩家列表拿不到不算失败（不少服务器直接不回应 A2S_PLAYER），
+/// 用 `players_error` 把原因带回去，界面上仍然能看服务器信息。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDetail {
+    pub info: ServerInfo,
+    pub players: Vec<servers::PlayerInfo>,
+    pub players_error: Option<String>,
+    /// 服务器 cvar（游戏模式、难度、作弊开关…）
+    pub rules: Vec<servers::ServerRule>,
+    pub rules_error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn server_detail(addr: String) -> AppResult<ServerDetail> {
+    logs::info("servers", format!("server_detail · {addr}"));
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<ServerDetail> {
+        let info = servers::query(&addr, std::time::Duration::from_millis(1800))?;
+        let (players, players_error) = match servers::query_players(
+            &addr,
+            std::time::Duration::from_millis(1800),
+        ) {
+            Ok(list) => (list, None),
+            Err(err) => {
+                logs::warn("servers", format!("玩家列表拿不到 · {err}"));
+                (Vec::new(), Some(err.to_string()))
+            }
+        };
+        let (rules, rules_error) =
+            match servers::query_rules(&addr, std::time::Duration::from_millis(1800)) {
+                Ok(list) => (list, None),
+                Err(err) => {
+                    logs::warn("servers", format!("服务器 cvar 拿不到 · {err}"));
+                    (Vec::new(), Some(err.to_string()))
+                }
+            };
+        Ok(ServerDetail {
+            info,
+            players,
+            players_error,
+            rules,
+            rules_error,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("查询任务异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn servers_query(addrs: Vec<String>) -> AppResult<Vec<ServerInfo>> {
+    logs::info("servers", format!("servers_query · {}", addrs.join(", ")));
+    tauri::async_runtime::spawn_blocking(move || {
+        let parsed: Vec<std::net::SocketAddr> = addrs
+            .iter()
+            .filter_map(|a| match servers::parse_addr(a) {
+                Ok(addr) => Some(addr),
+                Err(err) => {
+                    logs::warn("servers", format!("跳过无效地址 {a} · {err}"));
+                    None
+                }
+            })
+            .collect();
+        if parsed.is_empty() {
+            return Err(AppError::InvalidPath("没有有效的服务器地址".to_string()));
+        }
+        let list = servers::query_many(&parsed, 8);
+        if list.is_empty() {
+            logs::warn("servers", "所有地址都没有回应");
+            return Err(AppError::other(
+                "这些地址都没有回应（可能已关闭，或 UDP 27015 被防火墙拦了）",
+            ));
+        }
+        Ok(list)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("查询任务异常: {e}")))?
+}
+
+/* ---------------- 工具箱：喷漆 ---------------- */
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayRequest {
+    /// 贴图名（进 vmt 的 $basetexture），ASCII
+    pub name: String,
+    /// 显示名（写 addoninfo）
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    pub width: u32,
+    pub height: u32,
+    /// RGBA 像素（前端 canvas 导出的原始数据），base64 编码后传过来：
+    /// 512x512 是 1MB 的字节数组，直接走 JSON 数组会膨胀成几百 MB 的文本。
+    pub rgba: String,
+    #[serde(default)]
+    pub format: String,
+    /// VTF 文件格式版本（`"7.2"` / `"7.3"` / `"7.4"`，默认 7.2）
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub mipmaps: bool,
+    #[serde(default)]
+    pub shader: String,
+    #[serde(default)]
+    pub translucent: bool,
+    #[serde(default)]
+    pub ignore_z: bool,
+    /// 动图喷漆：多帧 RGBA 像素（每帧 base64），仅在 animated 时有意义
+    #[serde(default)]
+    pub animated: bool,
+    /// 帧率（fps），仅 animated 生效
+    #[serde(default)]
+    pub frame_rate: u32,
+    /// 每帧 RGBA 像素的 base64（w*h*4），按帧顺序排列；为空则只用 `rgba` 单帧
+    #[serde(default)]
+    pub frames: Vec<String>,
+    /// 可选封面图（JPEG 的 base64），写进 VPK 根的 addonimage.jpg；空串表示不生成
+    #[serde(default)]
+    pub cover: String,
+    /// 是否生成材质 `.vmt`（默认生成；关掉只输出 .vtf，游戏不会自己加载）
+    #[serde(default = "default_true")]
+    pub vmt: bool,
+    /// 输出方式：`"vpk"`（默认，打成 mod 进库）或 `"files"`（只写 VTF + VMT）
+    #[serde(default)]
+    pub mode: String,
+    /// 导出目录（绝对路径）。`mode = "files"` 时必填；
+    /// `mode = "vpk"` 时填了就把 .vpk 写到该目录、**不进库**，留空则写进库
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub library_id: Option<String>,
+    /// 输出 vpk 文件名（不含扩展名），留空用 `name`
+    #[serde(default)]
+    pub file_name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayResult {
+    pub path: String,
+    pub file_name: String,
+    pub bytes: u64,
+    pub texture_name: String,
+}
+
+#[tauri::command]
+pub async fn spray_build(
+    state: State<'_, AppState>,
+    req: SprayRequest,
+) -> AppResult<SprayResult> {
+    let settings = state.settings()?;
+
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<SprayResult> {
+        let texture = spray::sanitize_name(&req.name)?;
+        let stem = if req.file_name.trim().is_empty() {
+            texture.clone()
+        } else {
+            safe_stem(&req.file_name)?
+        };
+
+        let title = if req.title.trim().is_empty() {
+            stem.clone()
+        } else {
+            req.title.trim().to_string()
+        };
+
+        // 输出方式：vpk（默认，进库）或 files（只写 VTF + VMT 到指定目录）
+        let file_mode = req.mode.trim().eq_ignore_ascii_case("files");
+
+        use base64::Engine;
+        let cover = if req.cover.trim().is_empty() {
+            None
+        } else {
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(req.cover.trim())
+                    .map_err(|e| AppError::other(format!("封面数据解码失败: {e}")))?,
+            )
+        };
+
+        // 用户显式指定的目录（files 模式必填；vpk 模式给了就导到目录、不进库）
+        let custom_dir = req
+            .out_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let require_dir = |dir: Option<std::path::PathBuf>| -> AppResult<std::path::PathBuf> {
+            let dir = dir.ok_or_else(|| AppError::other("请先选择导出目录"))?;
+            if !dir.is_absolute() {
+                return Err(AppError::other("导出目录必须是绝对路径"));
+            }
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| AppError::other(format!("创建导出目录失败：{e}")))?;
+            Ok(dir)
+        };
+
+        // files：只写 VTF + VMT；vpk + 指定目录：写 .vpk 但不进库；vpk + 默认：进库
+        let (out_path, ctx) = if file_mode {
+            (require_dir(custom_dir)?, None)
+        } else if let Some(dir) = custom_dir {
+            (
+                require_dir(Some(dir))?.join(format!("{stem}.vpk")),
+                None,
+            )
+        } else {
+            let ctx = libraries::open(&settings, req.library_id.as_deref())?;
+            let out = ctx.mods_dir.join(format!("{stem}.vpk"));
+            (out, Some(ctx))
+        };
+
+        let opts = SprayOptions {
+            name: texture.clone(),
+            title: title.clone(),
+            author: if req.author.trim().is_empty() {
+                "安全屋 SafeRoom".to_string()
+            } else {
+                req.author.trim().to_string()
+            },
+            format: PixelFormat::parse(&req.format)?,
+            version: spray::VtfVersion::parse(&req.version)?,
+            mipmaps: req.mipmaps,
+            shader: req.shader.clone(),
+            translucent: req.translucent,
+            ignore_z: req.ignore_z,
+            animated: req.animated && !req.frames.is_empty(),
+            frame_rate: if req.frame_rate == 0 { 10 } else { req.frame_rate },
+            // 只有打进 vpk 才有封面这个文件，files 模式不写
+            cover: if file_mode { None } else { cover },
+            write_vmt: req.vmt,
+            out_path: out_path.clone(),
+        };
+
+        let pixels = base64::engine::general_purpose::STANDARD
+            .decode(req.rgba.trim())
+            .map_err(|e| AppError::other(format!("图片数据解码失败: {e}")))?;
+        // 动图：用 frames 里的多帧；否则退化成单帧
+        let pixel_frames: Vec<Vec<u8>> = if req.animated && !req.frames.is_empty() {
+            let mut v = Vec::with_capacity(req.frames.len());
+            for (i, s) in req.frames.iter().enumerate() {
+                let d = base64::engine::general_purpose::STANDARD
+                    .decode(s.trim())
+                    .map_err(|e| AppError::other(format!("第 {i} 帧图片数据解码失败: {e}")))?;
+                v.push(d);
+            }
+            v
+        } else {
+            vec![pixels]
+        };
+
+        if file_mode {
+            let bytes = spray::write_spray_files(&opts, req.width, req.height, &pixel_frames, &out_path)?;
+            return Ok(SprayResult {
+                path: out_path.to_string_lossy().to_string(),
+                file_name: format!("{texture}.vtf"),
+                bytes,
+                texture_name: texture,
+            });
+        }
+
+        let bytes = spray::write_spray(&opts, req.width, req.height, &pixel_frames)?;
+        let key = format!("{stem}.vpk");
+        // 只有「输出到库」才写元数据；导到自定义目录的 vpk 不进库
+        if let Some(ctx) = ctx {
+            let mut meta = MetaStore::load(&ctx.mods_dir);
+            meta.set_custom_title(&key, Some(title));
+            meta.record_added(&key);
+            meta.save()?;
+        }
+
+        Ok(SprayResult {
+            path: out_path.to_string_lossy().to_string(),
+            file_name: key,
+            bytes,
+            texture_name: texture,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("喷漆生成异常: {e}")))?
+}
+
+/* ---------------- 工具箱：喷漆计划（预览用，无需像素） ---------------- */
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayPlanRequest {
+    pub name: String,
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub format: String,
+    /// VTF 文件格式版本（`"7.2"` / `"7.3"` / `"7.4"`，默认 7.2）
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub mipmaps: bool,
+    #[serde(default)]
+    pub shader: String,
+    #[serde(default)]
+    pub translucent: bool,
+    #[serde(default)]
+    pub ignore_z: bool,
+    #[serde(default)]
+    pub animated: bool,
+    #[serde(default)]
+    pub frame_rate: u32,
+    /// 动图帧数（不含真实像素，只用于估算体积）
+    #[serde(default)]
+    pub frame_count: u32,
+    /// 封面（addonimage.jpg）字节数，0 表示不生成；前端知道 JPEG 的实际大小
+    #[serde(default)]
+    pub cover_bytes: usize,
+    /// 是否生成材质 `.vmt`；关掉后预估里的 vmtBytes 为 0、VMT 预览为空
+    #[serde(default = "default_true")]
+    pub vmt: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayPlanResult {
+    pub vmt: String,
+    pub vtf_bytes: usize,
+    pub vmt_bytes: usize,
+    pub addon_info_bytes: usize,
+    pub vpk_bytes: usize,
+    pub mip_count: u8,
+    pub frames: u32,
+    pub cover_bytes: usize,
+    pub l4d2_limit: usize,
+}
+
+#[tauri::command]
+pub async fn spray_plan(req: SprayPlanRequest) -> AppResult<SprayPlanResult> {
+    let opts = SprayOptions {
+        name: spray::sanitize_name(&req.name).unwrap_or_else(|_| "spray".to_string()),
+        title: if req.title.trim().is_empty() {
+            "spray".to_string()
+        } else {
+            req.title.trim().to_string()
+        },
+        author: if req.author.trim().is_empty() {
+            "安全屋 SafeRoom".to_string()
+        } else {
+            req.author.trim().to_string()
+        },
+        format: PixelFormat::parse(&req.format)?,
+        version: spray::VtfVersion::parse(&req.version)?,
+        mipmaps: req.mipmaps,
+        shader: req.shader.clone(),
+        translucent: req.translucent,
+        ignore_z: req.ignore_z,
+        animated: req.animated && req.frame_count > 1,
+        frame_rate: if req.frame_rate == 0 { 10 } else { req.frame_rate },
+        // 预估只关心体积，用等长的占位数据即可
+        cover: if req.cover_bytes > 0 {
+            Some(vec![0u8; req.cover_bytes])
+        } else {
+            None
+        },
+        write_vmt: req.vmt,
+        out_path: std::path::PathBuf::from("plan.vpk"),
+    };
+    // 预估也要校验尺寸，否则非法尺寸会先算出体积、点生成才报错
+    spray::check_dimensions(
+        req.width as usize,
+        req.height as usize,
+        opts.format,
+        req.mipmaps,
+    )?;
+    let info = spray::plan(&opts, req.width, req.height, req.frame_count, req.mipmaps);
+    Ok(SprayPlanResult {
+        vmt: info.vmt,
+        vtf_bytes: info.vtf_bytes,
+        vmt_bytes: info.vmt_bytes,
+        addon_info_bytes: info.addon_info_bytes,
+        vpk_bytes: info.vpk_bytes,
+        mip_count: info.mip_count,
+        frames: info.frames,
+        cover_bytes: info.cover_bytes,
+        l4d2_limit: info.l4d2_limit,
+    })
+}
+
+/* ---------------- 工具箱：VPK ---------------- */
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractResult {
+    pub files: usize,
+    pub bytes: u64,
+    pub out_dir: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackResult {
+    pub files: usize,
+    pub bytes: u64,
+    pub out_path: String,
+}
+
+#[tauri::command]
+pub async fn vpk_summary(path: String) -> AppResult<vpk_write::VpkSummary> {
+    tauri::async_runtime::spawn_blocking(move || vpk_write::summary(Path::new(&path)))
+        .await
+        .map_err(|e| AppError::other(format!("读取 VPK 异常: {e}")))?
+}
+
+/// 点开结构树里的某个文件：读出来并整理成可显示的形式（addoninfo.txt 会解析成键值表）。
+#[tauri::command]
+pub async fn vpk_entry_read(path: String, entry: String) -> AppResult<vpk_write::VpkEntryView> {
+    logs::net("vpk", format!("读取条目 {entry} ← {path}"));
+    tauri::async_runtime::spawn_blocking(move || {
+        vpk_write::read_entry_view(Path::new(&path), &entry)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("读取条目异常: {e}")))?
+}
+
+/// 解析一个 VTF：磁盘上的文件，或 VPK 里的某个条目。
+///
+/// 只读、不改文件；预览是在后端解出来的（DXT 解码在前端做太费事），
+/// 缩放到 384px 以内再把 RGBA 用 base64 传回去。
+#[tauri::command]
+pub async fn vtf_inspect(source: vtf::VtfSource) -> AppResult<vtf::VtfInfo> {
+    tauri::async_runtime::spawn_blocking(move || vtf::inspect(&source))
+        .await
+        .map_err(|e| AppError::other(format!("VTF 解析任务异常: {e}")))?
+}
+
+/// 换 mip 层 / 换帧时单独取预览，不用把整个头部再算一遍。
+#[tauri::command]
+pub async fn vtf_preview(
+    source: vtf::VtfSource,
+    level: u32,
+    frame: u32,
+) -> AppResult<vtf::VtfPreview> {
+    tauri::async_runtime::spawn_blocking(move || vtf::preview(&source, level, frame))
+        .await
+        .map_err(|e| AppError::other(format!("VTF 预览任务异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn vpk_extract(path: String, out_dir: String) -> AppResult<ExtractResult> {
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<ExtractResult> {
+        let (files, bytes) = vpk_write::extract(Path::new(&path), Path::new(&out_dir))?;
+        Ok(ExtractResult {
+            files,
+            bytes,
+            out_dir,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("解包任务异常: {e}")))?
+}
+
+#[tauri::command]
+pub async fn vpk_pack(dir: String, out_path: String) -> AppResult<PackResult> {
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<PackResult> {
+        let (files, bytes) = vpk_write::pack_dir(Path::new(&dir), Path::new(&out_path))?;
+        Ok(PackResult {
+            files,
+            bytes,
+            out_path,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("封包任务异常: {e}")))?
+}
+
+/* ---------------- 内部工具 ---------------- */
+
+/// 打开外部协议（`steam://` 这类），只允许白名单协议。
+fn open_external(target: &str) -> AppResult<()> {
+    let allowed = ["steam://", "http://", "https://"];
+    if !allowed.iter().any(|p| target.starts_with(p)) {
+        return Err(AppError::InvalidPath(target.to_string()));
+    }
+    open_command(target)
+}
+
+fn safe_stem(raw: &str) -> AppResult<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else if c.is_whitespace() {
+                '_'
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('_').to_string();
+    if cleaned.is_empty() {
+        return Err(AppError::Other("文件名不能为空".to_string()));
+    }
+    Ok(cleaned)
+}
+
+fn open_command(target: &str) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(target).spawn()?;
+        Ok(())
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(target).spawn()?;
+        Ok(())
+    }
+}
+
+fn open_in_file_manager(path: &Path) -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if path.is_dir() {
+            std::process::Command::new("explorer")
+                .arg(path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+        } else {
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(path);
+            std::process::Command::new("explorer")
+                .arg(arg)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if path.is_dir() {
+            cmd.arg(path);
+        } else {
+            cmd.arg("-R").arg(path);
+        }
+        cmd.spawn()?;
+        Ok(())
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let target = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            path.parent()
+                .map(|p| p.to_path_buf())
+                .ok_or_else(|| AppError::InvalidPath(path.to_string_lossy().to_string()))?
+        };
+        std::process::Command::new("xdg-open").arg(target).spawn()?;
+        Ok(())
+    }
+}
+
+// ================= 浏览器扩展联动（saferoom:// 深链） =================
+
+/// 协议注册现状。前端据此告诉用户「扩展按钮能不能拉起本程序」。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeeplinkStatus {
+    /// 注册表里当前指向的命令行（`None` = 没注册）
+    pub command: Option<String>,
+    /// 当前进程的 exe 路径
+    pub exe: String,
+    /// 注册的命令行是否就是当前这个 exe
+    /// （装了新版、或从别的目录跑起来时会不一致，点「注册」即可修正）
+    pub matches_current: bool,
+}
+
+fn deeplink_status_now() -> DeeplinkStatus {
+    let command = crate::deeplink::protocol_command();
+    let exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let matches_current = command
+        .as_deref()
+        .map(|c| !exe.is_empty() && c.to_lowercase().contains(&exe.to_lowercase()))
+        .unwrap_or(false);
+    DeeplinkStatus {
+        command,
+        exe,
+        matches_current,
+    }
+}
+
+/// 下载任务的状态提醒（桌面右下角小窗）开关。
+#[tauri::command]
+pub fn notifications_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    state.mutate_settings(|s| s.notifications = enabled)?;
+    // 关掉时把还没弹的、正弹着的都收走，别留一个孤零零的窗口在角落
+    if !enabled {
+        crate::notify::clear(&app);
+    }
+    logs::cmd(
+        "settings",
+        if enabled { "已开启下载提醒" } else { "已关闭下载提醒" },
+    );
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn deeplink_status() -> DeeplinkStatus {
+    deeplink_status_now()
+}
+
+/// 重新把 `saferoom://` 指到当前 exe（应用启动时已经自动做过一次，这里是手动兜底）。
+#[tauri::command]
+pub fn deeplink_register() -> AppResult<DeeplinkStatus> {
+    let command = crate::deeplink::register_protocol()?;
+    logs::info("deeplink", format!("已注册 saferoom:// → {command}"));
+    Ok(deeplink_status_now())
+}
+
+/// 取走还没被前端看到的深链提示（冷启动时链接比界面挂载更早到）。
+#[tauri::command]
+pub fn deeplink_take() -> Option<crate::deeplink::DeeplinkNotice> {
+    crate::deeplink::take_pending()
+}
+
+/// 手动喂一条链接，调试和「粘贴链接」入口都复用同一条路径。
+#[tauri::command]
+pub fn deeplink_open(app: AppHandle, url: String) -> AppResult<crate::deeplink::DeeplinkNotice> {
+    crate::deeplink::handle(&app, &url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 点「连接」就是把这个字符串丢给系统；拼错一个斜杠，Steam 会静默无视。
+    #[test]
+    fn builds_steam_connect_url() {
+        assert_eq!(
+            connect_url("1.2.3.4:27015").unwrap(),
+            "steam://connect/1.2.3.4:27015"
+        );
+        // 只填 ip 时补默认端口，否则 Steam 会解析不了
+        assert_eq!(
+            connect_url("  1.2.3.4  ").unwrap(),
+            "steam://connect/1.2.3.4:27015"
+        );
+        assert!(connect_url("").is_err());
+        assert!(connect_url("随便写的").is_err());
+        // 白名单之外的目标不许下发到系统（这里只测拒绝分支，不会真的拉起进程）
+        assert!(open_external("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(open_external("ms-settings:privacy").is_err());
+    }
+}

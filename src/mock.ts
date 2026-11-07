@@ -1,0 +1,1269 @@
+import type {
+  Bootstrap,
+  DebugLogLine,
+  DownloadTask,
+  GameLocation,
+  InstallMode,
+  InstallResult,
+  Library,
+  LibraryPayload,
+  ListItem,
+  ModAnalysis,
+  ModDetail,
+  ModEntry,
+  ModList,
+  ProbeResult,
+  ScanResult,
+  ServerDetail,
+  ServerInfo,
+  Settings,
+  SprayResult,
+  SprayPlan,
+  ToggleResult,
+  VpkEntryView,
+  VpkSummary,
+  VtfInfo,
+  VtfPreview,
+  VtfSource,
+  WorkshopItem,
+} from "./types";
+
+/**
+ * 纯前端预览模式（`npm run dev` 直接开浏览器、没有 Tauri 运行时）下的假数据。
+ * 这样在没装 Rust 工具链时也能先把界面调好。
+ */
+
+const now = Date.now();
+const DAY = 86_400_000;
+
+function analysis(seed: number, campaign = false): ModAnalysis {
+  return {
+    fileCount: 40 + (seed % 260),
+    totalBytes: 12_000_000 + seed * 100_000,
+    storedBytes: 20_000_000 + seed * 120_000,
+    vpkVersion: 1,
+    kinds: campaign ? ["地图", "战役", "材质贴图", "音效"] : ["模型", "材质贴图", "音效", "脚本"],
+    topDirs: [
+      { dir: campaign ? "maps" : "models", files: 12, bytes: 8_000_000 + seed },
+      { dir: "materials", files: 36, bytes: 5_000_000 },
+      { dir: "sound", files: 8, bytes: 900_000 },
+    ],
+    hasAddoninfo: true,
+    campaign,
+    analyzedAt: Date.now(),
+  };
+}
+
+function demoMod(
+  fileName: string,
+  title: string,
+  author: string,
+  sizeBytes: number,
+  enabled: boolean,
+  tags: string[],
+  description: string,
+  dayOffset: number,
+  extra: Partial<ModEntry> = {},
+): ModEntry {
+  return {
+    fileName,
+    absPath: `D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2\\left4dead2\\addons\\${fileName}`,
+    title,
+    customTitle: null,
+    workshopId: null,
+    workshopTitle: null,
+    publishedAt: fileName.startsWith("workshop/") ? now - dayOffset * DAY - 30 * DAY : null,
+    workshopDescription: fileName.startsWith("workshop/")
+      ? "工坊页上作者写的简介（这里是演示数据）。"
+      : null,
+    priorityRank: null,
+    analysis: null,
+    author,
+    version: "1.0",
+    tags,
+    description,
+    enabled,
+    sizeBytes,
+    modifiedAt: now - dayOffset * DAY,
+    hasImage: false,
+    isWorkshop: fileName.startsWith("workshop/"),
+    valid: true,
+    parseError: null,
+    ...extra,
+  };
+}
+
+const gameMods: ModEntry[] = [
+  demoMod("hd_weapons.vpk", "HD 武器模型重制", "ZombieHunter", 184_320_000, true, ["模型", "武器"], "替换全部第一人称武器模型，附带高精度贴图与法线。", 3, { priorityRank: 0 }),
+  demoMod("l4d1_survivors.vpk", "L4D1 生还者替换", "ValveFan", 96_500_000, true, ["角色", "模型"], "把 L4D2 的八名生还者替换成初代形象，保留全部语音与动作。", 8, { priorityRank: 1 }),
+  demoMod("hard_rain.vpk", "暴雨天气增强", "RainyDay", 12_800_000, true, ["环境", "音效"], "更密集的雨幕、更好的水面反射，附带新的雷声采样。", 12, { priorityRank: 2 }),
+  demoMod("no_smoker_tongue.vpk", "取消 Smoker 拉扯", "FairPlay", 2_400_000, false, ["玩法", "平衡"], "把 Smoker 的舌头改成纯视觉表现，适合练习走位。", 20),
+  demoMod("hd_tank.vpk", "HD Tank 重制", "ZombieHunter", 220_100_000, true, ["模型", "特殊感染者"], "Tank 高模替换，含 4 套皮肤与破坏动画修正。", 26),
+  demoMod("workshop/3124531.vpk", "最后一刻 · 自定义战役", "MapMaker", 412_000_000, false, ["战役", "地图"], "五章节自制战役，包含全新配音与结局动画。", 41, {
+    workshopId: "3124531",
+    analysis: analysis(7, true),
+  }),
+  demoMod("ui_clean.vpk", "极简 HUD", "Minimalist", 5_600_000, true, ["界面"], "去除多余边框与提示，只保留血量、弹药与队友状态。", 55),
+  demoMod("broken_addon.vpk", "损坏的示例 Mod", "Unknown", 900_000, false, ["未知"], "", 60),
+].map((m) =>
+  m.fileName === "broken_addon.vpk"
+    ? { ...m, valid: false, parseError: "VPK 签名不匹配（不是 VPK 文件）" }
+    : m,
+);
+
+const folderMods: ModEntry[] = [
+  {
+    ...demoMod("hunter_night.vpk", "猎人夜袭（待安装）", "NightOwl", 64_200_000, true, ["角色", "皮肤"], "从工坊下载后暂存在自建库里，还没装进游戏。", 1),
+    absPath: "E:\\L4D2-MODS\\hunter_night.vpk",
+  },
+  {
+    ...demoMod("witch_dress.vpk", "女巫换装合集", "Dressmaker", 12_100_000, true, ["角色", "皮肤"], "八套女巫服装，含发光贴图。", 2),
+    absPath: "E:\\L4D2-MODS\\witch_dress.vpk",
+  },
+  {
+    ...demoMod("sound_pack_cn.vpk", "中文语音包", "Localizer", 38_400_000, false, ["音效", "语音"], "全角色中文配音替换。", 5),
+    absPath: "E:\\L4D2-MODS\\sound_pack_cn.vpk",
+  },
+];
+
+const location: GameLocation = {
+  gameDir: "D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2",
+  dataDir: "D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2\\left4dead2",
+  addonsDir: "D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2\\left4dead2\\addons",
+  addonsDirExists: true,
+  source: "demo",
+};
+
+let libraries: Library[] = [
+  {
+    id: "game",
+    name: "Left 4 Dead 2",
+    path: location.addonsDir,
+    kind: "game",
+    gameDir: location.gameDir,
+    createdAt: now - 30 * DAY,
+  },
+  {
+    id: "lib_demo_folder",
+    name: "我的 MOD 仓库",
+    path: "E:\\L4D2-MODS",
+    kind: "folder",
+    createdAt: now - 6 * DAY,
+  },
+];
+
+let activeId: string | null = "game";
+
+const modsByLibrary: Record<string, ModEntry[]> = {
+  game: gameMods,
+  lib_demo_folder: folderMods,
+};
+
+let settings: Settings = {
+  gameDir: location.gameDir,
+  gameDirSource: "demo",
+  libraries,
+  activeLibraryId: activeId,
+  downloadThreads: 4,
+  maxConcurrentDownloads: 2,
+  verifyDownloads: true,
+  downloadViaProxy: true,
+  notifications: true,
+  installMode: "hardlink",
+  proxy: null,
+  socks5Proxy: null,
+  workshopLanguage: "schinese",
+  tagLang: "zh",
+  namePriority: "original",
+  serverRegion: "asia",
+  steamApiKey: null,
+  favoriteServers: [],
+  lastScanAt: now - 3_600_000,
+  lastScanCount: gameMods.length,
+  debugMode: false,
+};
+
+const delay = (ms = 320) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 演示用的清单（只在浏览器 mock 模式里有） */
+let mockLists: ModList[] = [
+  {
+    id: "l1",
+    name: "战役必装",
+    mods: [
+      { file: "hard_rain.vpk", title: "暴雨天气增强", workshopId: null },
+      { file: "workshop/3124531.vpk", title: "最后一刻 · 自定义战役", workshopId: "3124531" },
+    ],
+    createdAt: now - 10 * DAY,
+    updatedAt: now - DAY,
+    note: null,
+  },
+];
+
+function currentLibrary(): Library {
+  return libraries.find((l) => l.id === activeId) ?? libraries[0];
+}
+
+function scanResult(libraryId?: string | null): ScanResult {
+  const lib = libraries.find((l) => l.id === (libraryId ?? activeId)) ?? currentLibrary();
+  const mods = modsByLibrary[lib.id] ?? [];
+  return {
+    libraryId: lib.id,
+    libraryName: lib.name,
+    libraryKind: lib.kind,
+    modsDir: lib.path,
+    mods: mods.map((m) => ({ ...m })),
+    warnings: mods.some((m) => !m.valid)
+      ? ["broken_addon.vpk：VPK 签名不匹配（不是 VPK 文件）"]
+      : [],
+    scannedAt: Date.now(),
+    elapsedMs: 128,
+    enabledCount: mods.filter((m) => m.enabled).length,
+    totalSize: mods.reduce((sum, m) => sum + m.sizeBytes, 0),
+  };
+}
+
+function payload(): LibraryPayload {
+  return { libraries: libraries.map((l) => ({ ...l })), activeId };
+}
+
+const demoWorkshopItem: WorkshopItem = {
+  id: "3155389301",
+  title: "L4D2 HD 天空盒合集",
+  description:
+    "替换全部官方地图的天空盒，4K 分辨率。\n· 包含 12 张天空\n· 兼容第三方地图\n· 支持低配模式",
+  authorSteamId: "76561198000000000",
+  authorName: "SkyBoxer",
+  previewUrl: null,
+  fileSize: 48_700_000,
+  timeCreated: 1_690_000_000,
+  timeUpdated: 1_712_000_000,
+  tags: ["Campaigns", "Textures"],
+  subscriptions: 128_400,
+  favorited: 9_820,
+  views: 3_120_000,
+  filename: "skybox_hd.vpk",
+  ugcId: "12309611754740409425",
+  fileUrl: "https://cdn.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A53/",
+  banned: false,
+  localState: null,
+  raw: {
+    publishedfileid: "3155389301",
+    title: "L4D2 HD 天空盒合集",
+    description: "替换全部官方地图的天空盒，4K 分辨率。",
+    creator: "76561198000000000",
+    file_size: "48700000",
+    time_created: "1690000000",
+    time_updated: "1712000000",
+    subscriptions: "128400",
+    favorited: "9820",
+    views: "3120000",
+    filename: "skybox_hd.vpk",
+    hcontent_file: "12309611754740409425",
+    file_url: "https://cdn.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A53/",
+    banned: "0",
+  },
+  cnTitle: "L4D2 HD 天空盒合集",
+  cnDescription: "替换全部官方地图的天空盒，4K 分辨率。",
+};
+
+/* ---------------- 下载队列（浏览器里用定时器模拟进度） ---------------- */
+
+const tasks: DownloadTask[] = [];
+let seq = 0;
+
+const DEMO_THREADS = 4;
+/** 各线程步速故意不同，用来演示分段进度条不同步的效果 */
+const DEMO_PACE = [0.055, 0.078, 0.041, 0.064];
+
+function tickDemo(): void {
+  for (const task of tasks) {
+    if (task.status === "queued") {
+      task.status = "resolving";
+      task.message = "正在获取直链…";
+    } else if (task.status === "resolving") {
+      task.status = "downloading";
+      task.message = `开始下载（${DEMO_THREADS} 线程）…`;
+      task.bytesTotal = 48_700_000;
+      task.threads = DEMO_THREADS;
+      // 预览里没有系统代理可探测，就按「填了代理且开关打开」推断
+      task.proxy = settings.downloadViaProxy ? settings.proxy : null;
+      const len = Math.ceil(task.bytesTotal / DEMO_THREADS);
+      task.chunks = Array.from({ length: DEMO_THREADS }, (_, i) => ({
+        index: i,
+        start: i * len,
+        end: Math.min((i + 1) * len, task.bytesTotal) - 1,
+        done: 0,
+        speed: 0,
+        status: "waiting",
+      }));
+    } else if (task.status === "downloading") {
+      let sum = 0;
+      for (const c of task.chunks) {
+        const size = c.end - c.start + 1;
+        const pace = DEMO_PACE[c.index % DEMO_PACE.length];
+        if (c.done < size) {
+          c.done = Math.min(size, c.done + size * pace);
+          c.speed = Math.round(size * pace * 2);
+          c.status = c.done >= size ? "done" : "running";
+        } else {
+          c.speed = 0;
+          c.status = "done";
+        }
+        sum += c.done;
+      }
+      task.bytesDone = Math.min(task.bytesTotal, sum);
+      task.percent = Math.min(99, (task.bytesDone / task.bytesTotal) * 100);
+      task.speed = task.chunks.reduce((s, c) => s + c.speed, 0);
+      task.message = "下载中（演示数据）";
+      if (task.bytesDone >= task.bytesTotal) {
+        task.status = "done";
+        task.percent = 100;
+        task.speed = 0;
+        task.source = "cdn";
+        task.files = [`${task.workshopId}.vpk`];
+        task.message = "已完成";
+        task.finishedAt = Date.now();
+      }
+    }
+  }
+}
+
+
+/* ---------------- VTF 解析（浏览器预览的假数据） ---------------- */
+
+/** 画一张渐变图当预览，省得在浏览器模式下打开是空白 */
+function fakeVtfPixels(w: number, h: number): string {
+  const arr = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y += 1) {
+    for (let x = 0; x < w; x += 1) {
+      const i = (y * w + x) * 4;
+      arr[i] = Math.round((x / Math.max(1, w - 1)) * 220) + 20;
+      arr[i + 1] = Math.round((y / Math.max(1, h - 1)) * 180) + 40;
+      arr[i + 2] = 110;
+      arr[i + 3] = 255;
+    }
+  }
+  let s = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < arr.length; i += CHUNK) {
+    s += String.fromCharCode(...arr.subarray(i, i + CHUNK));
+  }
+  return btoa(s);
+}
+
+function fakeVtfPreview(w: number, h: number, level: number, frame: number): VtfPreview {
+  return {
+    ok: true,
+    message: null,
+    width: w,
+    height: h,
+    sourceWidth: w,
+    sourceHeight: h,
+    level,
+    frame,
+    pixels: fakeVtfPixels(w, h),
+  };
+}
+
+export const mockApi = {
+  async bootstrap(): Promise<Bootstrap> {
+    await delay(120);
+    return {
+      settings,
+      location,
+      appVersion: "0.1.0-demo",
+      platform: "browser",
+      configPath: "%APPDATA%\\com.l4d2.modmanager\\settings.json",
+    };
+  },
+
+  async libraries(): Promise<LibraryPayload> {
+    await delay(80);
+    return payload();
+  },
+
+  async createLibrary(name: string, path: string): Promise<LibraryPayload> {
+    await delay(260);
+    if (libraries.some((l) => l.path.toLowerCase() === path.toLowerCase())) {
+      throw new Error(`该目录已经是库了: ${path}`);
+    }
+    const id = `lib_${Date.now()}`;
+    const entry: Library = {
+      id,
+      name: name.trim() || path.split(/[\\/]/).pop() || "新建库",
+      path,
+      kind: "folder",
+      createdAt: Date.now(),
+    };
+    libraries = [...libraries, entry];
+    modsByLibrary[id] = [];
+    activeId = id;
+    return payload();
+  },
+
+  async removeLibrary(id: string): Promise<LibraryPayload> {
+    await delay(160);
+    libraries = libraries.filter((l) => l.id !== id);
+    delete modsByLibrary[id];
+    if (activeId === id) activeId = libraries[0]?.id ?? null;
+    return payload();
+  },
+
+  async activateLibrary(id: string): Promise<LibraryPayload> {
+    await delay(120);
+    activeId = id;
+    return payload();
+  },
+
+  async openLibrary(): Promise<void> {
+    await delay(60);
+  },
+
+  async openAddons(): Promise<void> {
+    await delay(60);
+  },
+
+  async reveal(): Promise<void> {
+    await delay(60);
+  },
+
+  async openPath(): Promise<void> {
+    await delay(60);
+  },
+
+  async scan(libraryId?: string | null): Promise<ScanResult> {
+    await delay(420);
+    return scanResult(libraryId);
+  },
+
+  async setEnabled(libraryId: string, fileName: string, enabled: boolean): Promise<ToggleResult> {
+    await delay(160);
+    const list = modsByLibrary[libraryId] ?? [];
+    const target = list.find((m) => m.fileName === fileName);
+    const changed = !!target && target.enabled !== enabled;
+    if (target) target.enabled = enabled;
+    return { changed, enabled, fileName };
+  },
+
+  async image(): Promise<string | null> {
+    await delay(80);
+    return null;
+  },
+
+  async detail(libraryId: string, fileName: string): Promise<ModDetail> {
+    await delay(200);
+    const list = modsByLibrary[libraryId] ?? [];
+    const entry = list.find((m) => m.fileName === fileName) ?? list[0];
+    const info = entry.analysis ?? analysis(3, fileName.includes("3124531"));
+    entry.analysis = info;
+    return {
+      entry: { ...entry },
+      description: entry.description ?? "",
+      addonInfoRaw: `"AddonInfo"\n{\n\t"addonTitle"\t"${entry.title}"\n\t"addonAuthor"\t"${entry.author ?? ""}"\n\t"addonVersion"\t"1.0"\n}`,
+      vpkVersion: 1,
+      fileCount: info.fileCount,
+      analysis: info,
+    };
+  },
+
+  async analyze(libraryId: string, fileName: string): Promise<ModAnalysis> {
+    await delay(260);
+    const list = modsByLibrary[libraryId] ?? [];
+    const entry = list.find((m) => m.fileName === fileName);
+    const info = analysis(9, fileName.includes("campaign"));
+    if (entry) entry.analysis = info;
+    return info;
+  },
+
+  async renameMod(fileName: string, title: string | null): Promise<string | null> {
+    await delay(120);
+    const clean = title?.trim() || null;
+    for (const list of Object.values(modsByLibrary)) {
+      const entry = list.find((m) => m.fileName === fileName);
+      if (entry) entry.customTitle = clean;
+    }
+    return clean;
+  },
+
+  async reorderMods(order: string[]): Promise<string[]> {
+    await delay(120);
+    const list = modsByLibrary[activeId ?? "game"] ?? [];
+    order.forEach((name, index) => {
+      const entry = list.find((m) => m.fileName === name);
+      if (entry) entry.priorityRank = index;
+    });
+    return order;
+  },
+
+  async installToGame(libraryId: string, fileName: string): Promise<InstallResult> {
+    await delay(420);
+    const list = modsByLibrary[libraryId] ?? [];
+    const entry = list.find((m) => m.fileName === fileName);
+    if (!entry) throw new Error("文件不存在");
+    const target = gameMods.find((m) => m.fileName === fileName);
+    if (!target) {
+      gameMods.push({ ...entry, absPath: `${location.addonsDir}\\${fileName}` });
+    }
+    return {
+      fileName,
+      mode: settings.installMode,
+      requested: settings.installMode,
+      fallback: null,
+    };
+  },
+
+  async setGameDir(dir: string): Promise<GameLocation> {
+    await delay(200);
+    settings = { ...settings, gameDir: dir, gameDirSource: "manual" };
+    return { ...location, gameDir: dir, source: "manual" };
+  },
+
+  async detect(): Promise<GameLocation | null> {
+    await delay(500);
+    return location;
+  },
+
+  async launchGame(): Promise<void> {
+    await delay(120);
+  },
+
+  async connectServer(_addr?: string): Promise<void> {
+    await delay(120);
+  },
+
+  async setSteamKey(key: string): Promise<string | null> {
+    await delay(60);
+    settings = { ...settings, steamApiKey: key.trim() || null };
+    return settings.steamApiKey ?? null;
+  },
+
+  async toggleFavorite(addr: string): Promise<string[]> {
+    await delay(60);
+    const list = settings.favoriteServers ?? [];
+    settings = {
+      ...settings,
+      favoriteServers: list.includes(addr) ? list.filter((a) => a !== addr) : [...list, addr],
+    };
+    return settings.favoriteServers;
+  },
+
+  async backfillTitles(): Promise<number> {
+    await delay(120);
+    return 0;
+  },
+
+  /* ---- MOD 清单（内存态，够界面调试用） ---- */
+  async listsLoad(): Promise<ModList[]> {
+    await delay(60);
+    return mockLists;
+  },
+
+  async listCreate(name: string): Promise<ModList> {
+    await delay(80);
+    const created: ModList = {
+      id: `l${Date.now()}`,
+      name: name.trim(),
+      mods: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      note: null,
+    };
+    mockLists = [...mockLists, created];
+    return created;
+  },
+
+  async listRename(id: string, name: string): Promise<ModList[]> {
+    await delay(60);
+    mockLists = mockLists.map((l) => (l.id === id ? { ...l, name: name.trim() } : l));
+    return mockLists;
+  },
+
+  async listDelete(id: string): Promise<ModList[]> {
+    await delay(60);
+    mockLists = mockLists.filter((l) => l.id !== id);
+    return mockLists;
+  },
+
+  async listAddMods(id: string, mods: ListItem[]): Promise<ModList[]> {
+    await delay(60);
+    mockLists = mockLists.map((l) => {
+      if (l.id !== id) return l;
+      const seen = new Set(l.mods.map((m) => m.file.toLowerCase()));
+      const next = [...l.mods];
+      for (const item of mods) {
+        if (!seen.has(item.file.toLowerCase())) next.push(item);
+      }
+      return { ...l, mods: next };
+    });
+    return mockLists;
+  },
+
+  async listRemoveMod(id: string, file: string): Promise<ModList[]> {
+    await delay(60);
+    mockLists = mockLists.map((l) =>
+      l.id === id ? { ...l, mods: l.mods.filter((m) => m.file !== file) } : l,
+    );
+    return mockLists;
+  },
+
+  async listImport(name: string, mods: ListItem[]): Promise<ModList> {
+    await delay(120);
+    const created: ModList = {
+      id: `l${Date.now()}`,
+      name: name.trim() || "导入的清单",
+      mods,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      note: "从分享码导入",
+    };
+    mockLists = [...mockLists, created];
+    return created;
+  },
+
+  async listPrune(id: string): Promise<ModList[]> {
+    await delay(60);
+    return mockLists.map((l) => (l.id === id ? l : l));
+  },
+
+  async listReorder(id: string, files: string[]): Promise<ModList[]> {
+    await delay(60);
+    mockLists = mockLists.map((l) => {
+      if (l.id !== id) return l;
+      const byFile = new Map(l.mods.map((m) => [m.file.toLowerCase(), m]));
+      const next: ListItem[] = [];
+      for (const f of files) {
+        const item = byFile.get(f.toLowerCase());
+        if (item) {
+          next.push(item);
+          byFile.delete(f.toLowerCase());
+        }
+      }
+      for (const rest of byFile.values()) next.push(rest);
+      return { ...l, mods: next };
+    });
+    return mockLists;
+  },
+
+  async deleteMod(libraryId: string | null | undefined, fileName: string): Promise<ModEntry[]> {
+    await delay(80);
+    return (await this.scan(libraryId)).mods.filter((m) => m.fileName !== fileName);
+  },
+
+  async setSocks5(proxy: string): Promise<string | null> {
+    await delay(60);
+    settings = {
+      ...settings,
+      socks5Proxy: proxy.trim() ? `socks5://${proxy.trim()}` : null,
+    };
+    return settings.socks5Proxy;
+  },
+
+  async setWorkshopLanguage(language: string): Promise<Settings> {
+    await delay(60);
+    settings = { ...settings, workshopLanguage: language };
+    return settings;
+  },
+
+  async serverDetail(addr: string): Promise<ServerDetail> {
+    await delay(500);
+    return {
+      info: {
+        addr,
+        name: "【CN】安全屋 #1 合作专家",
+        map: "c8m2_subway",
+        game: "left4dead2",
+        players: 6,
+        maxPlayers: 8,
+        bots: 0,
+        pingMs: 38,
+        vac: true,
+        password: false,
+        version: "2.2.3.4",
+        keywords: "coop,hard",
+        online: true,
+      },
+      players: [
+        { index: 0, name: "橙子", score: 128, duration: 1832 },
+        { index: 1, name: "SkyBoxer", score: 96, duration: 1204 },
+        { index: 2, name: "求生之路", score: 54, duration: 640 },
+        { index: 3, name: "Bill", score: 31, duration: 210 },
+      ],
+      playersError: null,
+      rules: [
+        { key: "mp_gamemode", value: "coop" },
+        { key: "z_difficulty", value: "Hard" },
+        { key: "sv_cheats", value: "0" },
+        { key: "sv_tags", value: "coop,hard" },
+        { key: "hostname", value: "【CN】安全屋 #1 合作专家" },
+      ],
+      rulesError: null,
+    };
+  },
+
+  async browseServers(_region?: string): Promise<ServerInfo[]> {    await delay(900);
+    return [
+      {
+        addr: "203.0.113.10:27015",
+        name: "【CN】安全屋 #1 合作专家",
+        map: "c8m2_subway",
+        game: "Left 4 Dead 2",
+        players: 6,
+        maxPlayers: 8,
+        bots: 0,
+        pingMs: 38,
+        vac: true,
+        password: false,
+        version: "2.2.3.4",
+        keywords: "coop,hard",
+        online: true,
+      },
+      {
+        addr: "203.0.113.24:27015",
+        name: "【CN】生存模式竞技场",
+        map: "c1m4_atrium",
+        game: "Left 4 Dead 2",
+        players: 12,
+        maxPlayers: 16,
+        bots: 0,
+        pingMs: 52,
+        vac: false,
+        password: false,
+        version: "2.2.3.4",
+        keywords: "survival",
+        online: true,
+      },
+      {
+        addr: "198.51.100.7:27016",
+        name: "Realism Versus 24/7",
+        map: "c5m1_waterfront",
+        game: "Left 4 Dead 2",
+        players: 2,
+        maxPlayers: 8,
+        bots: 4,
+        pingMs: 180,
+        vac: true,
+        password: true,
+        version: "2.2.3.4",
+        keywords: "versus,realism",
+        online: true,
+      },
+    ];
+  },
+
+  async queryServers(addrs: string[]): Promise<ServerInfo[]> {
+    await delay(500);
+    if (!addrs.length) throw new Error("没有有效的服务器地址");
+    return (await this.browseServers()).filter((s) => addrs.includes(s.addr));
+  },
+
+  async workshopResolve(input: string): Promise<WorkshopItem> {
+    await delay(700);
+    const id = input.match(/\d{5,}/)?.[0] ?? demoWorkshopItem.id;
+    if (/nothing|bad/i.test(input)) throw new Error("找不到这个工坊物品，可能已被删除");
+    return { ...demoWorkshopItem, id };
+  },
+
+  async downloadAdd(payloadIn: {
+    workshopId: string;
+    libraryId?: string;
+    title?: string;
+    thumb?: string | null;
+  }): Promise<DownloadTask> {
+    await delay(80);
+    const lib = libraries.find((l) => l.id === (payloadIn.libraryId ?? activeId)) ?? currentLibrary();
+    const task: DownloadTask = {
+      key: `${payloadIn.workshopId}-${Date.now()}-${seq++}`,
+      workshopId: payloadIn.workshopId,
+      title: payloadIn.title?.trim() || `工坊物品 ${payloadIn.workshopId}`,
+      thumb: payloadIn.thumb ?? null,
+      libraryId: lib.id,
+      libraryName: lib.name,
+      status: "queued",
+      percent: 0,
+      message: "排队中…",
+      bytesDone: 0,
+      bytesTotal: 0,
+      speed: 0,
+      threads: 0,
+      chunks: [],
+      source: null,
+      proxy: null,
+      files: [],
+      error: null,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+    };
+    tasks.unshift(task);
+    const timer = setInterval(() => {
+      tickDemo();
+      if (tasks.every((t) => !["queued", "resolving", "downloading"].includes(t.status))) {
+        clearInterval(timer);
+      }
+    }, 700);
+    return { ...task };
+  },
+
+  async downloads(): Promise<DownloadTask[]> {
+    await delay(40);
+    return tasks.map((t) => ({ ...t }));
+  },
+
+  async cancelDownload(key: string): Promise<boolean> {
+    const task = tasks.find((t) => t.key === key);
+    if (!task) return false;
+    task.status = "canceled";
+    task.message = "已取消";
+    task.speed = 0;
+    return true;
+  },
+
+  async retryDownload(key: string): Promise<boolean> {
+    const task = tasks.find((t) => t.key === key);
+    if (!task) return false;
+    task.status = "queued";
+    task.percent = 0;
+    task.bytesDone = 0;
+    task.speed = 0;
+    task.error = null;
+    task.proxy = null;
+    task.message = "排队中…";
+    return true;
+  },
+
+  async pauseDownload(key: string): Promise<boolean> {
+    const task = tasks.find((t) => t.key === key);
+    if (!task) return false;
+    if (task.status !== "queued" && !["resolving", "downloading", "copying"].includes(task.status)) {
+      return false;
+    }
+    task.status = "paused";
+    task.message = "已暂停，进度已保留";
+    task.speed = 0;
+    for (const c of task.chunks) c.speed = 0;
+    return true;
+  },
+
+  async resumeDownload(key: string): Promise<boolean> {
+    const task = tasks.find((t) => t.key === key);
+    if (!task || task.status !== "paused") return false;
+    task.status = "queued";
+    task.message = task.bytesDone > 0 ? "排队中…（接着上次进度）" : "排队中…";
+    return true;
+  },
+
+  async pauseAllDownloads(): Promise<number> {
+    let n = 0;
+    for (const task of tasks) {
+      if (["queued", "resolving", "downloading", "copying"].includes(task.status)) {
+        task.status = "paused";
+        task.message = "已暂停";
+        task.speed = 0;
+        for (const c of task.chunks) c.speed = 0;
+        n += 1;
+      }
+    }
+    return n;
+  },
+
+  async resumeAllDownloads(): Promise<number> {
+    let n = 0;
+    for (const task of tasks) {
+      if (task.status === "paused") {
+        task.status = "queued";
+        task.message = "排队中…";
+        n += 1;
+      }
+    }
+    return n;
+  },
+
+  async cancelAllDownloads(): Promise<number> {
+    let n = 0;
+    for (const task of tasks) {
+      if (["queued", "resolving", "downloading", "copying", "paused"].includes(task.status)) {
+        task.status = "canceled";
+        task.message = "已取消";
+        task.speed = 0;
+        n += 1;
+      }
+    }
+    return n;
+  },
+
+  async removeDownload(key: string): Promise<boolean> {
+    const index = tasks.findIndex((t) => t.key === key);
+    if (index < 0) return false;
+    tasks.splice(index, 1);
+    return true;
+  },
+
+  async clearDownloads(): Promise<number> {
+    const before = tasks.length;
+    for (let i = tasks.length - 1; i >= 0; i -= 1) {
+      if (["done", "error", "canceled"].includes(tasks[i].status)) tasks.splice(i, 1);
+    }
+    return before - tasks.length;
+  },
+
+  async sprayBuild(payloadIn: {
+    name: string;
+    title: string;
+    frames?: string[];
+  }): Promise<SprayResult> {
+    await delay(700);
+    return {
+      path: `E:\\L4D2-MODS\\${payloadIn.name}.vpk`,
+      fileName: `${payloadIn.name}.vpk`,
+      bytes: 420_000 + (payloadIn.frames?.length ?? 1) * 12_000,
+      textureName: payloadIn.name,
+    };
+  },
+
+  async sprayPlan(payloadIn: {
+    name: string;
+    title: string;
+    width: number;
+    height: number;
+    format: string;
+    mipmaps: boolean;
+    animated: boolean;
+    frameCount: number;
+    coverBytes?: number;
+    /** 关掉 VMT 时只算 vtf + addoninfo（+ 封面） */
+    vmt?: boolean;
+  }): Promise<SprayPlan> {
+    await delay(60);
+    const w = payloadIn.width;
+    const h = payloadIn.height;
+    /** 每帧数据量与后端保持一致：DXT 按 4×4 块算，未压缩按像素算 */
+    const blockBytes = (cw: number, ch: number): number => {
+      if (payloadIn.format === "dxt1") return Math.ceil(cw / 4) * Math.ceil(ch / 4) * 8;
+      if (payloadIn.format === "dxt5") return Math.ceil(cw / 4) * Math.ceil(ch / 4) * 16;
+      return cw * ch * (payloadIn.format === "bgr888" ? 3 : 4);
+    };
+    let px = blockBytes(w, h);
+    if (payloadIn.mipmaps) {
+      let cw = w;
+      let ch = h;
+      const minSide = payloadIn.format.startsWith("dxt") ? 4 : 1;
+      while (cw > minSide || ch > minSide) {
+        cw = Math.max(minSide, cw >> 1);
+        ch = Math.max(minSide, ch >> 1);
+        px += blockBytes(cw, ch);
+      }
+    }
+    const frames = Math.max(1, payloadIn.frameCount);
+    const withVmt = payloadIn.vmt !== false;
+    const vtfBytes = 80 + px * frames;
+    const vmtBytes = withVmt ? 220 : 0;
+    const addonInfoBytes = 180;
+    const mipCount = payloadIn.mipmaps
+      ? Math.max(1, Math.round(Math.log2(Math.max(w, h))) + 1)
+      : 1;
+    const coverBytes = payloadIn.coverBytes ?? 0;
+    return {
+      vmt: withVmt
+        ? `"UnlitGeneric"\n{\n\t"$basetexture" "spray/${payloadIn.name}"\n\t"$translucent" "1"\n\t"$vertexalpha" "1"\n\t"$nolod" "1"${payloadIn.animated && frames > 1 ? '\n\t"Proxies"\n\t{\n\t\t"AnimatedTexture"\n\t\t{\n\t\t\t"animatedTextureVar" "$basetexture"\n\t\t}\n\t}' : ""}\n}\n`
+        : "",
+      vtfBytes,
+      vmtBytes,
+      addonInfoBytes,
+      vpkBytes: vtfBytes + vmtBytes + addonInfoBytes + coverBytes,
+      mipCount,
+      frames,
+      coverBytes,
+      l4d2Limit: 512 * 1024,
+    };
+  },
+
+  async vpkSummary(path: string): Promise<VpkSummary> {
+    await delay(400);
+    return {
+      path,
+      fileName: path.split(/[\\/]/).pop() ?? "demo.vpk",
+      version: 1,
+      fileCount: 4,
+      totalBytes: 1_240_000,
+      storedBytes: 980_000,
+      root: {
+        name: path.split(/[\\/]/).pop() ?? "demo.vpk",
+        kind: "dir",
+        size: 1_240_000,
+        path: "",
+        children: [
+          {
+            name: "materials",
+            kind: "dir",
+            size: 1_100_000,
+            path: "materials",
+            children: [
+              {
+                name: "spray",
+                kind: "dir",
+                size: 1_100_000,
+                path: "materials/spray",
+                children: [
+                  { name: "logo.vtf", kind: "file", size: 1_050_000, path: "materials/spray/logo.vtf", children: [] },
+                  { name: "logo.vmt", kind: "file", size: 180, path: "materials/spray/logo.vmt", children: [] },
+                ],
+              },
+            ],
+          },
+          {
+            name: "scripts",
+            kind: "dir",
+            size: 140_000,
+            path: "scripts",
+            children: [
+              { name: "addoninfo.txt", kind: "file", size: 140_000, path: "scripts/addoninfo.txt", children: [] },
+            ],
+          },
+        ],
+      },
+    };
+  },
+
+  async vpkEntryRead(_path: string, entry: string): Promise<VpkEntryView> {
+    await delay(120);
+    const isAddon = entry.endsWith("addoninfo.txt");
+    const text = isAddon
+      ? '"AddonInfo"\n{\n\t"addonSteamAppID"\t"550"\n\t"title"\t"演示 Mod"\n\t"description"\t"浏览器预览模式下的假数据"\n}\n'
+      : `// ${entry}\n`;
+    return {
+      path: entry,
+      bytes: text.length,
+      kind: isAddon ? "kv" : "text",
+      text,
+      truncated: false,
+      kv: isAddon
+        ? [
+            { key: "AddonInfo.addonSteamAppID", value: "550" },
+            { key: "AddonInfo.title", value: "演示 Mod" },
+            { key: "AddonInfo.description", value: "浏览器预览模式下的假数据" },
+          ]
+        : [],
+    };
+  },
+
+  async vpkExtract(_path: string, outDir: string): Promise<{ files: number; bytes: number; outDir: string }> {
+    await delay(600);
+    return { files: 3, bytes: 1_240_000, outDir };
+  },
+
+  async vpkPack(dir: string, outPath: string): Promise<{ files: number; bytes: number; outPath: string }> {
+    await delay(600);
+    return { files: 3, bytes: 1_200_000, outPath: outPath || `${dir}.vpk` };
+  },
+
+  async vtfInspect(source: VtfSource): Promise<VtfInfo> {
+    await delay(260);
+    const width = 256;
+    const height = 256;
+    const levels = [256, 128, 64, 32, 16, 8, 4];
+    let cursor = 80;
+    const mips = levels.map((size, level) => {
+      const blocks = Math.ceil(size / 4) ** 2;
+      const bytes = blocks * 16;
+      const row = {
+        level,
+        width: size,
+        height: size,
+        offset: 0,
+        bytes,
+      };
+      cursor += bytes;
+      return row;
+    });
+    // 倒序摆放：最小层紧跟数据区
+    let at = 80;
+    for (let i = mips.length - 1; i >= 0; i -= 1) {
+      mips[i].offset = at;
+      at += mips[i].bytes;
+    }
+    const imageBytes = at - 80;
+    const name = source.kind === "vpk" ? (source.entry.split("/").pop() ?? "texture.vtf") : "demo_spray.vtf";
+
+    return {
+      name,
+      origin: source.kind === "vpk" ? `${source.vpk} → ${source.entry}` : source.path,
+      sourceKind: source.kind === "vpk" ? "vpk" : "file",
+      fileBytes: 349_600,
+      version: "7.2",
+      major: 7,
+      minor: 2,
+      headerSize: 80,
+      expectedHeaderSize: 80,
+      width,
+      height,
+      depth: 1,
+      frames: 1,
+      startFrame: 0,
+      flags: 0x200c,
+      flagRows: [
+        { bit: 0x0004, name: "CLAMPS", set: true },
+        { bit: 0x0008, name: "CLAMPT", set: true },
+        { bit: 0x2000, name: "EIGHTBITALPHA", set: true },
+        { bit: 0x1000, name: "ONEBITALPHA", set: false },
+        { bit: 0x0100, name: "NOMIP", set: false },
+        { bit: 0x4000, name: "ENVMAP", set: false },
+      ],
+      reflectivity: [0.3748, 0.4475, 0.3091],
+      bumpScale: 1,
+      imageFormat: 15,
+      imageFormatName: "DXT5",
+      mipCount: 7,
+      maxMips: 7,
+      lowResFormat: 13,
+      lowResFormatName: "DXT1",
+      lowResWidth: 16,
+      lowResHeight: 16,
+      faces: 1,
+      isCube: false,
+      resources: [],
+      mips,
+      thumbnail: {
+        offset: 80,
+        bytes: 128,
+        width: 16,
+        height: 16,
+        formatName: "DXT1",
+        preview: fakeVtfPreview(16, 16, 0, 0),
+      },
+      imageOffset: 208,
+      imageBytes,
+      layout: [
+        { label: "头部", kind: "header", offset: 0, bytes: 80 },
+        { label: "缩略图", kind: "thumb", offset: 80, bytes: 128 },
+        { label: "图像数据（mip 链）", kind: "image", offset: 208, bytes: imageBytes },
+      ],
+      trailingBytes: 0,
+      computedBytes: 208 + imageBytes,
+      checks: [
+        { key: "pot", label: "宽高是 2 的幂", ok: true, detail: "引擎按 POT 采样，没问题" },
+        { key: "size", label: "边长 ≤ 512", ok: true, detail: "256×256 在喷漆上限内" },
+        { key: "limit", label: "体积 < 512 KB", ok: true, detail: "当前 341.4 KB" },
+        { key: "alpha", label: "带 alpha", ok: true, detail: "DXT5 + flags 里 alpha 位正常" },
+        { key: "square", label: "正方形", ok: true, detail: "喷漆按正方形投影，比例正确" },
+        { key: "mips", label: "完整 mip 链", ok: true, detail: "7 级" },
+        { key: "version", label: "L4D2 能吃这个版本", ok: true, detail: "7.2" },
+      ],
+      warnings: [],
+      headerDump: Array.from({ length: 80 }, (_, i) => (i === 0 ? 0x56 : i === 1 ? 0x54 : i === 2 ? 0x46 : 0)),
+      preview: fakeVtfPreview(width, height, 0, 0),
+    };
+  },
+
+  async vtfPreview(_source: VtfSource, level: number, frame: number): Promise<VtfPreview> {
+    await delay(80);
+    const size = Math.max(4, 256 >> level);
+    return fakeVtfPreview(size, size, level, frame);
+  },
+
+  async setUiPrefs(prefs: {
+    tagLang?: "zh" | "en";
+    namePriority?: "original" | "custom";
+    serverRegion?: string;
+  }): Promise<Settings> {
+    await delay(80);
+    settings = { ...settings, ...prefs };
+    return settings;
+  },
+
+  async setDownloadThreads(threads: number): Promise<number> {
+    await delay(80);
+    settings = { ...settings, downloadThreads: threads };
+    return threads;
+  },
+
+  async setDownloadConcurrency(count: number): Promise<number> {
+    await delay(80);
+    settings = { ...settings, maxConcurrentDownloads: count };
+    return count;
+  },
+
+  async setDownloadVerify(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, verifyDownloads: enabled };
+    return enabled;
+  },
+
+  async setInstallMode(mode: InstallMode): Promise<InstallMode> {
+    await delay(80);
+    settings = { ...settings, installMode: mode };
+    return mode;
+  },
+
+  async setProxy(proxy: string): Promise<string | null> {
+    await delay(80);
+    settings = { ...settings, proxy: proxy || null };
+    return proxy || null;
+  },
+
+  async setDownloadProxy(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, downloadViaProxy: enabled };
+    return enabled;
+  },
+
+  async setNotifications(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, notifications: enabled };
+    return enabled;
+  },
+
+  /** 浏览器预览没有注册表可读，就当没有系统代理 */
+  async detectProxy(): Promise<string | null> {
+    await delay(40);
+    return null;
+  },
+
+  /* ---- 调试模式（浏览器里只做界面演示，不产生真实后端日志）---- */
+  async setDebugMode(on: boolean): Promise<boolean> {
+    await delay(60);
+    settings = { ...settings, debugMode: on };
+    return on;
+  },
+
+  async debugLogs(limit = 600): Promise<DebugLogLine[]> {
+    await delay(40);
+    const now = Date.now();
+    const demo: DebugLogLine[] = [
+      { seq: 1, level: "info", target: "debug", message: "调试模式已开启（浏览器预览为模拟数据）", at: now - 5200 },
+      { seq: 2, level: "net", target: "workshop", message: "代理：http://127.0.0.1:7897（系统代理）", at: now - 4300 },
+      { seq: 3, level: "net", target: "workshop", message: "解析物品 id=2121557118", at: now - 4200 },
+      { seq: 4, level: "net", target: "workshop", message: "接口返回：xdReanimsBase (L4D2) Anim Mods base", at: now - 3900 },
+      { seq: 5, level: "info", target: "workshop", message: "作者：xdshot（76561198048089766）", at: now - 3100 },
+      { seq: 6, level: "cmd", target: "ui", message: "workshop_resolve 402ms · input=https://steamcommunity.com/sharedfiles/f…", at: now - 3050 },
+      { seq: 7, level: "info", target: "download", message: "开始下载 #2121557118 《xdReanimsBase》→ 演示库", at: now - 2400 },
+      { seq: 8, level: "info", target: "scan", message: "扫描「游戏库」：6 个 MOD，6 个启用，0 条警告，8ms", at: now - 1600 },
+      { seq: 9, level: "warn", target: "scan", message: "addonlist.txt 里有 1 条指向不存在的文件：old_test.vpk", at: now - 1200 },
+      { seq: 10, level: "error", target: "download", message: "下载失败 #2121557118：Steam CDN 连接超时（10s）", at: now - 600 },
+    ];
+    return demo.slice(-limit);
+  },
+
+  async debugClear(): Promise<void> {
+    await delay(30);
+  },
+
+  async debugWindowOpen(): Promise<boolean> {
+    await delay(30);
+    return false;
+  },
+
+  async debugExport(fileName: string, _content: string): Promise<string> {
+    await delay(120);
+    return `C:\\\\Users\\\\demo\\\\.l4d2mm\\\\logs\\\\${fileName}`;
+  },
+
+  async probeNetwork(): Promise<ProbeResult> {
+    await delay(600);
+    return {
+      ok: true,
+      latencyMs: 412,
+      message: "Steam 接口可达（result=9，演示数据）",
+    };
+  },
+};

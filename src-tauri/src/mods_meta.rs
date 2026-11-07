@@ -1,0 +1,253 @@
+//! 库内附加元数据：`<库>/.l4d2mm/mods.json`。
+//!
+//! vpk 本身是只读的压缩包，改不了里面的 `addoninfo.txt`，所以「自定义名称」
+//! 「工坊来源」「加载优先级」「拆包分析结果」这些都得记在库旁边。
+//!
+//! ```json
+//! {
+//!   "mods": {
+//!     "workshop/123.vpk": {
+//!       "customTitle": "我的名字",
+//!       "workshopId": "123",
+//!       "analysis": { "fileCount": 120, ... }
+//!     }
+//!   },
+//!   "order": ["workshop/123.vpk", "a.vpk"]
+//! }
+//! ```
+//!
+//! `order` 是**加载优先级**：越靠前越优先。游戏库里它会同步写进 `addonlist.txt`
+//! 的条目顺序（游戏按这个顺序加载 addon，冲突文件后者覆盖前者）。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppResult;
+use crate::l4d2::addons::{ModAnalysis, ModEntry};
+
+pub const STATE_DIR: &str = ".l4d2mm";
+pub const META_FILE: &str = "mods.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModMeta {
+    /// 用户自定义名称，空表示仍用 vpk 里 / 文件名里的原始标题
+    pub custom_title: Option<String>,
+    /// 从创意工坊下载时记录的物品 id，用于显示 WORKSHOP 标识与回链
+    pub workshop_id: Option<String>,
+    /// 工坊物品标题：下载时存一份，列表里就不用显示 `2396847377.vpk` 这种文件名
+    pub workshop_title: Option<String>,
+    /// 工坊上的发布时间（毫秒）。本地文件时间会被下载/复制改写，想看「这个 MOD 什么时候出的」只能靠它
+    pub published_at: Option<u64>,
+    /// 工坊页上的简介。vpk 里的 addoninfo 往往是英文，工坊简介才是作者主要维护的那份
+    pub workshop_description: Option<String>,
+    /// 拆包分析结果（懒加载，点开详情时才生成）
+    pub analysis: Option<ModAnalysis>,
+    pub added_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MetaFile {
+    pub mods: BTreeMap<String, ModMeta>,
+    pub order: Vec<String>,
+}
+
+pub struct MetaStore {
+    path: PathBuf,
+    data: MetaFile,
+}
+
+/// 统一比对键：正斜杠 + 小写（和扫描出来的 `fileName` 一致）
+fn key(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
+impl MetaStore {
+    pub fn load(mods_dir: &Path) -> Self {
+        let path = mods_dir.join(STATE_DIR).join(META_FILE);
+        let data = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<MetaFile>(&text).ok())
+            .unwrap_or_default();
+        Self { path, data }
+    }
+
+    pub fn save(&self) -> AppResult<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| crate::error::AppError::other(format!("元数据序列化失败: {e}")))?;
+        std::fs::write(&self.path, text)?;
+        Ok(())
+    }
+
+    pub fn meta(&self, name: &str) -> Option<&ModMeta> {
+        self.data.mods.get(&key(name))
+    }
+
+    fn entry_mut(&mut self, name: &str) -> &mut ModMeta {
+        self.data.mods.entry(key(name)).or_default()
+    }
+
+    /// 自定义名称：`None` 或空白表示恢复原始名称。
+    pub fn set_custom_title(&mut self, name: &str, title: Option<String>) {
+        let value = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.entry_mut(name).custom_title = value;
+    }
+
+    pub fn set_workshop_id(&mut self, name: &str, id: Option<String>) {
+        self.entry_mut(name).workshop_id = id;
+    }
+
+    pub fn set_workshop_title(&mut self, name: &str, title: Option<String>) {
+        let value = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self.entry_mut(name).workshop_title = value;
+    }
+
+    /// 工坊来源里还缺信息的 MOD（标题 / 发布时间），用于启动后补一次。
+    pub fn workshop_mods_needing_meta(&self) -> Vec<(String, String)> {
+        self.data
+            .mods
+            .iter()
+            .filter_map(|(name, meta)| match &meta.workshop_id {
+                Some(id) if meta.workshop_title.is_none()
+                    || meta.published_at.is_none()
+                    || meta.workshop_description.is_none() =>
+                {
+                    Some((name.clone(), id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn set_published_at(&mut self, name: &str, at: Option<u64>) {
+        self.entry_mut(name).published_at = at;
+    }
+
+    pub fn set_workshop_description(&mut self, name: &str, desc: Option<String>) {
+        let value = desc
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        self.entry_mut(name).workshop_description = value;
+    }
+
+    pub fn set_analysis(&mut self, name: &str, analysis: ModAnalysis) {
+        self.entry_mut(name).analysis = Some(analysis);
+    }
+
+    /// 优先级：数字越小越优先（0 最高）。
+    pub fn rank(&self, name: &str) -> Option<usize> {
+        let k = key(name);
+        self.data.order.iter().position(|n| key(n) == k)
+    }
+
+    /// 用新的顺序覆盖 `order`；不在列表里的名字按原顺序追加在后面。
+    pub fn reorder(&mut self, ordered: &[String]) {
+        let mut next: Vec<String> = Vec::with_capacity(self.data.order.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for name in ordered {
+            if self.data.mods.contains_key(&key(name)) || !name.is_empty() {
+                if seen.insert(key(name)) {
+                    next.push(name.clone());
+                }
+            }
+        }
+        for name in &self.data.order {
+            if seen.insert(key(name)) {
+                next.push(name.clone());
+            }
+        }
+        self.data.order = next;
+    }
+
+    /// 按 `order` 排稳定序列：未登记的条目按原相对顺序排在后面。
+    pub fn sort_names(&self, names: &[String]) -> Vec<String> {
+        let mut ranked: Vec<(usize, String)> = names
+            .iter()
+            .map(|n| (self.rank(n).unwrap_or(usize::MAX), n.clone()))
+            .collect();
+        ranked.sort_by(|a, b| a.0.cmp(&b.0));
+        ranked.into_iter().map(|(_, n)| n).collect()
+    }
+
+    /// 删掉某个 MOD 的全部元数据（同时清 `mods` 与 `order`），返回是否命中。
+    pub fn remove(&mut self, name: &str) -> bool {
+        let k = key(name);
+        let dropped = self.data.mods.remove(&k).is_some();
+        let before = self.data.order.len();
+        self.data.order.retain(|n| key(n) != k);
+        dropped || self.data.order.len() != before
+    }
+
+    pub fn record_added(&mut self, name: &str) {
+        let entry = self.entry_mut(name);
+        if entry.added_at.is_none() {
+            entry.added_at = Some(crate::l4d2::addons::now_millis());
+        }
+    }
+
+    /// 把元数据合并进扫描结果。
+    pub fn apply(&self, mods: &mut [ModEntry]) {
+        for mod_entry in mods.iter_mut() {
+            if let Some(meta) = self.meta(&mod_entry.file_name) {
+                mod_entry.custom_title = meta.custom_title.clone();
+                mod_entry.workshop_id = meta.workshop_id.clone();
+                mod_entry.workshop_title = meta.workshop_title.clone();
+                mod_entry.published_at = meta.published_at;
+                mod_entry.workshop_description = meta.workshop_description.clone();
+                mod_entry.analysis = meta.analysis.clone();
+                // 自建库里下回来的工坊 mod 不在 workshop/ 目录下，
+                // 光看路径判断不出来源，得靠下载时记下的 workshop_id
+                if meta.workshop_id.is_some() {
+                    mod_entry.is_workshop = true;
+                }
+            }
+            mod_entry.priority_rank = self.rank(&mod_entry.file_name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_custom_title_and_order() {
+        let dir = std::env::temp_dir().join("l4d2_meta_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = MetaStore::load(&dir);
+
+        store.set_custom_title("workshop/1.vpk", Some("  新名字  ".to_string()));
+        store.set_workshop_id("workshop/1.vpk", Some("1".to_string()));
+        store.set_custom_title("b.vpk", Some("".to_string()));
+        assert_eq!(
+            store.meta("WORKSHOP\\1.VPK").and_then(|m| m.custom_title.clone()),
+            Some("新名字".to_string())
+        );
+        assert!(store.meta("b.vpk").and_then(|m| m.custom_title.clone()).is_none());
+
+        store.reorder(&["b.vpk".to_string(), "workshop/1.vpk".to_string()]);
+        assert_eq!(store.rank("b.vpk"), Some(0));
+        assert_eq!(store.rank("workshop/1.vpk"), Some(1));
+        assert_eq!(store.rank("missing.vpk"), None);
+
+        store.save().unwrap();
+        let reloaded = MetaStore::load(&dir);
+        assert_eq!(reloaded.rank("b.vpk"), Some(0));
+        assert_eq!(
+            reloaded.meta("workshop/1.vpk").and_then(|m| m.workshop_id.clone()),
+            Some("1".to_string())
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

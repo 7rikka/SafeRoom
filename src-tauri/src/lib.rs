@@ -1,0 +1,195 @@
+mod commands;
+mod debug_window;
+mod deeplink;
+mod downloads;
+mod error;
+mod l4d2;
+mod libraries;
+mod lists;
+mod logs;
+mod mods_meta;
+mod notify;
+mod servers;
+mod settings;
+mod spray;
+mod state;
+mod vtf;
+mod workshop;
+
+pub use error::{AppError, AppResult};
+
+use state::AppState;
+use tauri::{Emitter, Manager};
+
+/// 带命令行参数启动：`SafeRoom.exe "saferoom://2927231410"`。
+///
+/// 浏览器里的「使用 SafeRoom 下载」按钮通过注册表拉起的正是这条命令。
+/// 已经有一个实例在跑就通过本机回环把它转过去，自己直接退出，
+/// 否则两个进程会抢同一个下载队列。
+pub fn launch() {
+    let link = deeplink::current_link();
+    if let Some(link) = &link {
+        if deeplink::forward(link) {
+            return;
+        }
+    }
+    run_with(link);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    run_with(None)
+}
+
+pub fn run_with(initial: Option<String>) {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let state = AppState::new(&handle);
+            let debug_on = state.settings().map(|s| s.debug_mode).unwrap_or(false);
+            // 设置里存着的 SOCKS5 要在第一次刷新服务器之前就装进进程槽位
+            if let Ok(settings) = state.settings() {
+                workshop::set_socks5(settings.socks5_proxy.clone());
+            }
+            app.manage(state);
+
+            logs::attach(handle.clone());
+            logs::set_enabled(debug_on);
+            if debug_on {
+                // 上次退出时调试模式是开着的，这次直接把它恢复出来
+                logs::info("debug", "调试模式已恢复（上次退出时处于开启状态）");
+                if let Err(e) = debug_window::open(&handle) {
+                    logs::warn("debug", e);
+                }
+            }
+
+            // 浏览器扩展能不能拉起本程序，全看这条注册表项。幂等，每次启动刷一遍。
+            match deeplink::register_protocol() {
+                Ok(cmd) => logs::info("deeplink", format!("saferoom:// 已注册 → {cmd}")),
+                Err(e) => logs::warn(
+                    "deeplink",
+                    format!("saferoom:// 注册失败，浏览器里的按钮将拉不起本程序: {e}"),
+                ),
+            }
+            // 本机回环服务：之后再被拉起时，新进程把链接转给这里
+            deeplink::start(handle.clone());
+            // 提醒小窗提前建好并藏着：窗口必须在主线程建，
+            // 不能等到下载完成的通知线程上再建
+            notify::preload(&handle);
+            if let Some(link) = initial {
+                match deeplink::handle(&handle, &link) {
+                    Ok(notice) => logs::info(
+                        "deeplink",
+                        format!("启动参数里的深链已入队: 工坊 {}", notice.workshop_id),
+                    ),
+                    Err(e) => logs::warn("deeplink", format!("启动参数里的深链处理失败: {e}")),
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 用户点 X 关掉日志窗口时，把设置里的开关同步关掉，
+            // 否则下次启动又会莫名其妙弹出来。
+            if window.label() != debug_window::LABEL {
+                return;
+            }
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<AppState>() {
+                    let _ = state.mutate_settings(|s| s.debug_mode = false);
+                }
+                logs::set_enabled(false);
+                let _ = app.emit("debug://mode", false);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::bootstrap,
+            commands::settings_get,
+            commands::settings_set_ui,
+            commands::game_set_dir,
+            commands::game_detect,
+            commands::library_list,
+            commands::library_create,
+            commands::library_remove,
+            commands::library_activate,
+            commands::library_open,
+            commands::mods_scan,
+            commands::mod_set_enabled,
+            commands::mod_image,
+            commands::mod_detail,
+            commands::mod_analyze,
+            commands::mod_rename,
+            commands::mods_reorder,
+            commands::mod_install_to_game,
+            commands::mod_reveal,
+            commands::mod_delete,
+            commands::addons_dir_open,
+            commands::path_open,
+            commands::url_open,
+            commands::game_launch,
+            commands::server_connect,
+            commands::servers_browse,
+            commands::servers_query,
+            commands::server_detail,
+            commands::mods_backfill_titles,
+            commands::steam_key_set,
+            commands::server_favorite_toggle,
+            commands::vpk_entry_read,
+            commands::vtf_inspect,
+            commands::vtf_preview,
+            commands::workshop_resolve,
+            commands::download_add,
+            commands::download_list,
+            commands::download_cancel,
+            commands::download_retry,
+            commands::download_pause,
+            commands::download_resume,
+            commands::download_pause_all,
+            commands::download_resume_all,
+            commands::download_cancel_all,
+            commands::download_remove,
+            commands::download_clear,
+            commands::spray_build,
+            commands::spray_plan,
+            commands::vpk_summary,
+            commands::vpk_extract,
+            commands::vpk_pack,
+            commands::proxy_set,
+            commands::proxy_detect,
+            commands::socks5_set,
+            commands::download_proxy_set,
+            commands::lists_load,
+            commands::list_create,
+            commands::list_rename,
+            commands::list_delete,
+            commands::list_add_mods,
+            commands::list_remove_mod,
+            commands::list_import,
+            commands::list_prune,
+            commands::list_reorder,
+            commands::workshop_language_set,
+            commands::debug_mode_set,
+            commands::debug_logs,
+            commands::debug_clear,
+            commands::debug_log,
+            commands::debug_window_state,
+            commands::debug_export,
+            commands::download_threads_set,
+            commands::download_concurrency_set,
+            commands::download_verify_set,
+            commands::install_mode_set,
+            commands::network_probe,
+            commands::deeplink_status,
+            commands::deeplink_register,
+            commands::deeplink_take,
+            commands::deeplink_open,
+            notify::notify_ready,
+            notify::notify_dismiss,
+            notify::window_focus_state,
+            commands::notifications_set,
+            commands::app_info,
+        ])
+        .run(tauri::generate_context!())
+        .expect("启动 Tauri 应用失败");
+}

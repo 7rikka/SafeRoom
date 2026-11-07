@@ -1,0 +1,215 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppResult;
+
+/// 库的类型。
+/// - `game`：游戏自己的 `left4dead2/addons` 目录，启用状态写 `addonlist.txt`，会真正影响游戏
+/// - `folder`：用户自建/指定的普通目录，启用状态只存在库内的 `.l4d2mm/state.json`，不影响游戏
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibraryKind {
+    Game,
+    Folder,
+}
+
+impl Default for LibraryKind {
+    fn default() -> Self {
+        Self::Folder
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryEntry {
+    pub id: String,
+    pub name: String,
+    /// mods 所在目录（游戏库是 `.../left4dead2/addons`）
+    pub path: String,
+    pub kind: LibraryKind,
+    /// 游戏库才有，用于定位 `addonlist.txt`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_dir: Option<String>,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+/// 持久化到 `app_config_dir/settings.json`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// 游戏根目录（用户指定或自动探测后写回）
+    pub game_dir: Option<String>,
+    /// 目录来源：auto / manual / env
+    pub game_dir_source: Option<String>,
+    /// 所有已注册的 MOD 库
+    pub libraries: Vec<LibraryEntry>,
+    /// 当前使用的库 id
+    pub active_library_id: Option<String>,
+    /// 访问 Steam 接口用的代理，例如 `http://127.0.0.1:7890`，为空表示直连
+    pub proxy: Option<String>,
+    /// SOCKS5 代理，例如 `127.0.0.1:7890` 或 `socks5://user:pass@127.0.0.1:7890`。
+    /// 服务器刷新（Steam Web API 通道）优先走它：HTTP 代理有时连不上 Steam 接口，
+    /// 而很多代理软件同时提供 SOCKS5。
+    pub socks5_proxy: Option<String>,
+    /// 工坊接口的语言（`schinese` / `tchinese` / `english` / `japanese` …）。
+    /// Steam 只会返回作者做过多语言版本的字段，简介原文由作者撰写，不会被翻译。
+    pub workshop_language: String,
+    /// 工坊下载的并发连接数（分块下载），1 表示单线程
+    pub download_threads: u32,
+    /// 同时下载的任务数（队列里并行跑几条）。和 `download_threads` 是两个维度：
+    /// 前者是「一条任务开几路连接」，后者是「同时跑几条任务」。
+    pub max_concurrent_downloads: u32,
+    /// 下载完成后校验 VPK：目录树结构 + 逐文件 CRC32
+    pub verify_downloads: bool,
+    /// 下载 MOD（Steam CDN 直链）本身是否也走上面那个代理。
+    ///
+    /// 单独一个开关，因为两条链路的需求完全不同：解析直链要访问
+    /// `api.steampowered.com`，国内基本离不开代理；而真正拉文件的
+    /// `cdn.steamusercontent.com` 多数网络能直连，走代理往往更慢、还白耗代理流量。
+    /// 关掉时**连系统代理也不用**——用户关它的意思就是「下载走直连」。
+    pub download_via_proxy: bool,
+    /// 下载任务开始 / 完成 / 失败时，在桌面右下角弹一条提醒。
+    /// 提醒是独立的小窗口，主窗口最小化或被浏览器挡住时也看得见。
+    pub notifications: bool,
+    /// 安装到游戏 addons 的方式：`copy` / `hardlink` / `symlink`
+    pub install_mode: String,
+    /// 标签显示语言：`zh`（中文） / `en`（原文）
+    pub tag_lang: String,
+    /// MOD 列表排序时优先用哪种名称：`original`（原文） / `custom`（自定义）
+    pub name_priority: String,
+    /// 服务器搜索默认区域：all / asia / eu / na
+    pub server_region: String,
+    /// Steam Web API key（免费申请）。填了就能走 HTTPS 搜服务器，
+    /// 在 UDP 27011 被拦、或 master 域名解析不出来的网络下这是唯一可用的路径。
+    pub steam_api_key: Option<String>,
+    /// 收藏的服务器地址（`ip:port`），顺序即加入顺序
+    pub favorite_servers: Vec<String>,
+    /// 调试模式：额外开一个窗口实时显示后台日志
+    pub debug_mode: bool,
+    pub last_scan_at: Option<u64>,
+    pub last_scan_count: Option<usize>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            game_dir: None,
+            game_dir_source: None,
+            libraries: Vec::new(),
+            active_library_id: None,
+            proxy: None,
+            socks5_proxy: None,
+            workshop_language: "schinese".to_string(),
+            download_threads: DEFAULT_DOWNLOAD_THREADS,
+            max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
+            verify_downloads: true,
+            download_via_proxy: true,
+            notifications: true,
+            install_mode: DEFAULT_INSTALL_MODE.to_string(),
+            tag_lang: "zh".to_string(),
+            name_priority: "original".to_string(),
+            server_region: "asia".to_string(),
+            steam_api_key: None,
+            favorite_servers: Vec::new(),
+            debug_mode: false,
+            last_scan_at: None,
+            last_scan_count: None,
+        }
+    }
+}
+
+/// 实测 4 并发在 Steam CDN 上比 1 路快 2~3 倍，继续加到 8 路反而因为
+/// 单连接限速和握手开销略微变慢，所以默认 4。
+pub const DEFAULT_DOWNLOAD_THREADS: u32 = 4;
+pub const MAX_DOWNLOAD_THREADS: u32 = 16;
+
+/// 同时下载的任务数。单条任务已经用多线程把带宽吃满，任务级并发主要是
+/// 让一堆小 MOD 不用一个个排队；开太多会互相抢带宽，所以上限给 5。
+pub const DEFAULT_CONCURRENT_DOWNLOADS: u32 = 2;
+pub const MAX_CONCURRENT_DOWNLOADS: u32 = 5;
+
+/// 安装到游戏 addons 的默认方式。
+///
+/// 默认硬链接：不额外占空间，库里删掉文件游戏里那份还在（同一份数据两个名字），
+/// 比复制省一次全量拷贝。跨盘/文件系统不支持时自动回退复制。
+pub const DEFAULT_INSTALL_MODE: &str = "hardlink";
+
+/// 「安装到游戏」的方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InstallMode {
+    /// 真复制：两份独立文件，最稳，但要占双份空间
+    Copy,
+    /// 硬链接：同一份数据两个名字，同卷才成立，不占额外空间
+    Hardlink,
+    /// 符号链接：指向库里的文件，Windows 需要管理员/开发者模式，游戏能直接读
+    Symlink,
+}
+
+impl InstallMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Hardlink => "hardlink",
+            Self::Symlink => "symlink",
+        }
+    }
+
+    /// 从配置里的字符串还原，认不出来的一律回退默认（老配置/手改坏的值）
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "copy" => Self::Copy,
+            "symlink" => Self::Symlink,
+            _ => Self::Hardlink,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> AppResult<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| crate::error::AppError::other(format!("配置序列化失败: {e}")))?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    pub fn library(&self, id: &str) -> Option<&LibraryEntry> {
+        self.libraries.iter().find(|l| l.id == id)
+    }
+
+    /// 当前库；id 失效时退化为第一个。
+    pub fn active_library(&self) -> Option<&LibraryEntry> {
+        self.active_library_id
+            .as_deref()
+            .and_then(|id| self.library(id))
+            .or_else(|| self.libraries.first())
+    }
+
+    /// 并发下载数，越界的旧配置一律夹回安全范围。
+    pub fn download_threads(&self) -> u32 {
+        self.download_threads.clamp(1, MAX_DOWNLOAD_THREADS)
+    }
+
+    /// 同时下载的任务数，同样做一次夹取。
+    pub fn max_concurrent_downloads(&self) -> u32 {
+        self.max_concurrent_downloads
+            .clamp(1, MAX_CONCURRENT_DOWNLOADS)
+    }
+
+    /// 「安装到游戏」的方式；值不合法时按默认处理，不会让整个配置反序列化失败。
+    pub fn install_mode(&self) -> InstallMode {
+        InstallMode::parse(&self.install_mode)
+    }
+}

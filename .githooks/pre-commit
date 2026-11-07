@@ -1,0 +1,22 @@
+#!/bin/sh
+# 提交前隐私检查 —— 规则与例外写法见 scripts/privacy-scan.mjs
+#
+# 命中阻断级规则（本机绝对路径 / 密钥 / 私网 IP / 敏感文件名）会以非 0 退出，
+# Git 随即放弃本次提交。只是提示级（邮箱、公开 SteamID）则放行并打印。
+#
+# 启用方式（已配置好，换机器时执行一次）：
+#   git config core.hooksPath .githooks
+set -u
+
+root=$(git rev-parse --show-toplevel) || {
+  echo "✖ 定位不到仓库根目录，放弃提交。" >&2
+  exit 1
+}
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "✖ 没找到 node，无法执行提交前隐私检查。" >&2
+  echo "  装好 Node.js 后再提交，或临时用 git commit --no-verify 绕过（不建议）。" >&2
+  exit 1
+fi
+
+exec node "$root/scripts/privacy-scan.mjs" --staged

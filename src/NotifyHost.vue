@@ -1,0 +1,304 @@
+<script setup lang="ts">
+import { onMounted, ref } from "vue";
+import Icon from "@/components/Icon.vue";
+import type { IconName } from "@/components/icon-paths";
+import { IS_TAURI } from "@/api";
+
+/**
+ * 桌面右下角提醒窗口的内容。
+ *
+ * 后端一次只推一条（`notify://show`），这里负责：入场动画 → 停 3.8 秒 →
+ * 淡出 → 回一句 `notify_dismiss`，后端再决定放不放下一条。
+ * 页面挂载完成要主动调 `notify_ready`：冷启动时第一条提醒可能比这个页面更早到，
+ * 那个时刻的事件会丢。
+ */
+
+interface Notice {
+  /** created / done / error */
+  kind: "created" | "done" | "error";
+  title: string;
+  body: string;
+}
+
+const notice = ref<Notice | null>(null);
+const leaving = ref(false);
+/** 每次来新消息都自增：用作 key，逼着卡片和进度条重新入场 */
+const seq = ref(0);
+let timer: number | null = null;
+
+const ICONS: Record<Notice["kind"], IconName> = {
+  created: "download",
+  done: "check",
+  error: "alert",
+};
+
+const LABELS: Record<Notice["kind"], string> = {
+  created: "开始下载",
+  done: "下载完成",
+  error: "下载失败",
+};
+
+async function call(command: string) {
+  if (!IS_TAURI) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke(command);
+  } catch {
+    /* 提醒窗口只是附属功能，出异常不要连累主程序 */
+  }
+}
+
+function show(next: Notice) {
+  leaving.value = false;
+  notice.value = next;
+  seq.value += 1;
+  syncTheme();
+  if (timer !== null) window.clearTimeout(timer);
+  timer = window.setTimeout(dismiss, 3800);
+}
+
+/**
+ * 提醒窗口是独立页面，启动时套过一次主题；主界面后来切了深色/浅色，
+ * 这里每次弹之前再对齐一次，免得半夜弹出一张白卡片。
+ */
+function syncTheme() {
+  try {
+    const saved = localStorage.getItem("l4d2.theme");
+    if (saved === "dark" || saved === "light") {
+      document.documentElement.dataset.theme = saved;
+      document.documentElement.style.colorScheme = saved;
+    }
+  } catch {
+    /* 存储不可用时保持现状 */
+  }
+}
+
+function dismiss() {
+  if (timer !== null) {
+    window.clearTimeout(timer);
+    timer = null;
+  }
+  if (!notice.value || leaving.value) return;
+  leaving.value = true;
+  // 等淡出动画走完再让后端藏窗口，否则会硬切
+  window.setTimeout(() => {
+    notice.value = null;
+    leaving.value = false;
+    void call("notify_dismiss");
+  }, 170);
+}
+
+onMounted(async () => {
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") dismiss();
+  });
+  if (!IS_TAURI) return;
+  const { listen } = await import("@tauri-apps/api/event");
+  await listen<Notice>("notify://show", (event) => show(event.payload));
+  await call("notify_ready");
+});
+</script>
+
+<template>
+  <div class="notify-root" :class="{ leaving }">
+    <div
+      v-if="notice"
+      :key="seq"
+      class="notice"
+      :class="notice.kind"
+      role="status"
+      @click="dismiss"
+    >
+      <span class="notice-icon">
+        <Icon :name="ICONS[notice.kind]" :size="18" />
+      </span>
+
+      <div class="notice-text">
+        <div class="notice-top">
+          <span class="notice-label">{{ LABELS[notice.kind] }}</span>
+          <span class="notice-title">{{ notice.title }}</span>
+        </div>
+        <p class="notice-body">{{ notice.body }}</p>
+      </div>
+
+      <!-- 底部这条细线走完就代表这条提醒要消失了；放在卡片里，靠 overflow 收进圆角 -->
+      <div :key="`life-${seq}`" class="life" />
+    </div>
+  </div>
+</template>
+
+<style>
+/* 提醒窗口是透明的无边框小窗：页面本身不能有底色，圆角才不会被方块切断 */
+html,
+body.notify-body,
+body.notify-body #app {
+  background: transparent !important;
+  overflow: hidden;
+}
+
+body.notify-body::before {
+  display: none;
+}
+
+body.notify-body {
+  margin: 0;
+  padding: 0;
+}
+</style>
+
+<style scoped>
+.notify-root {
+  box-sizing: border-box;
+  width: 100vw;
+  height: 100vh;
+  padding: 6px;
+  animation: notice-in 180ms ease-out both;
+}
+
+.notify-root.leaving {
+  animation: notice-out 170ms ease-in both;
+}
+
+.notice {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: calc(100% - 6px);
+  box-sizing: border-box;
+  padding: 10px 13px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+/* 左侧色条区分状态，不靠颜色也能从图标和文字看出来 */
+.notice::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--accent);
+}
+
+.notice.done::before {
+  background: var(--ok);
+}
+
+.notice.error::before {
+  background: var(--danger);
+}
+
+.notice-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.notice.done .notice-icon {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+
+.notice.error .notice-icon {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.notice-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.notice-label {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+}
+
+.notice-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.notice-body {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-2);
+  /* 失败原因可能很长，最多两行，多余的省略 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+/* 底部那条细线走完就代表这条提醒要消失了（贴卡片底边，被圆角裁掉两角） */
+.life {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent-line);
+  transform-origin: left center;
+  animation: life 3800ms linear both;
+}
+
+@keyframes life {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes notice-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes notice-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+</style>

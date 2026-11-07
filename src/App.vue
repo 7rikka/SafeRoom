@@ -1,0 +1,145 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import AppSidebar from "@/components/AppSidebar.vue";
+import ConfirmDialog from "@/components/ConfirmDialog.vue";
+import CreateLibraryDialog from "@/components/CreateLibraryDialog.vue";
+import ModDetailDrawer from "@/components/ModDetailDrawer.vue";
+import ToastHost from "@/components/ToastHost.vue";
+import { api, onDeeplink } from "@/api";
+import { useDownloads } from "@/composables/useDownloads";
+import { useLibrary } from "@/composables/useLibrary";
+import { useToast } from "@/composables/useToast";
+import type { DeeplinkNotice, ModEntry, ViewKey } from "@/types";
+import DownloadsView from "@/views/DownloadsView.vue";
+import HomeView from "@/views/HomeView.vue";
+import LibraryView from "@/views/LibraryView.vue";
+import SettingsView from "@/views/SettingsView.vue";
+import ToolboxView from "@/views/ToolboxView.vue";
+import WorkshopView from "@/views/WorkshopView.vue";
+
+const lib = useLibrary();
+const downloads = useDownloads();
+const toast = useToast();
+
+const view = ref<ViewKey>("home");
+const selectedName = ref<string | null>(null);
+const showCreateLibrary = ref(false);
+
+// 从 mods 里实时取，保证详情面板里的启用状态跟着列表走
+const selected = computed<ModEntry | null>(
+  () => lib.mods.value.find((m) => m.fileName === selectedName.value) ?? null,
+);
+
+onMounted(() => {
+  void lib.init();
+  // 队列要在启动时就订阅，这样在别的页面也能看到下载角标
+  void downloads.init();
+  void bindDeeplink();
+});
+
+/**
+ * 浏览器里点了「使用 SafeRoom 下载」：后端已经把它塞进队列，
+ * 这里只负责把界面切到下载页并说清楚结果。
+ */
+async function handleDeeplink(notice: DeeplinkNotice | null) {
+  if (!notice) return;
+  if (!notice.ok) {
+    toast.error(
+      `没能开始下载（工坊 ${notice.workshopId}）：${notice.error ?? "原因未知"}`,
+    );
+    return;
+  }
+  navigate("downloads");
+  await downloads.refresh();
+  toast.success(`已加入下载队列：${notice.title ?? `工坊 ${notice.workshopId}`}`);
+}
+
+let deeplinkBound = false;
+
+async function bindDeeplink() {
+  if (deeplinkBound) return;
+  deeplinkBound = true;
+  // 应用已经在跑：后端把链接转过来，走事件
+  await onDeeplink((notice) => {
+    void handleDeeplink(notice);
+  });
+  // 冷启动：链接比界面挂载更早到，事件发的时候还没人听，只能主动取一次
+  void handleDeeplink(await api.deeplinkTake());
+}
+
+function openDetail(mod: ModEntry) {
+  selectedName.value = mod.fileName;
+}
+
+function handleToggle(mod: ModEntry) {
+  void lib.toggle(mod);
+}
+
+function navigate(next: ViewKey) {
+  view.value = next;
+  selectedName.value = null;
+}
+
+function onLibraryCreated() {
+  view.value = "library";
+  selectedName.value = null;
+}
+</script>
+
+<template>
+  <div class="shell">
+    <AppSidebar :view="view" @navigate="navigate" @open-addons="lib.openAddonsDir()" />
+
+    <main class="main">
+      <HomeView
+        v-show="view === 'home'"
+        @create-library="showCreateLibrary = true"
+        @goto="navigate"
+      />
+      <LibraryView
+        v-show="view === 'library'"
+        @open-detail="openDetail"
+        @toggle="handleToggle"
+        @create-library="showCreateLibrary = true"
+      />
+      <WorkshopView v-show="view === 'workshop'" @goto="navigate" />
+      <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
+      <ToolboxView v-show="view === 'toolbox'" />
+      <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
+    </main>
+
+    <ModDetailDrawer
+      v-if="selected"
+      :mod="selected"
+      @close="selectedName = null"
+      @toggle="handleToggle(selected)"
+    />
+
+    <CreateLibraryDialog
+      v-if="showCreateLibrary"
+      @close="showCreateLibrary = false"
+      @created="onLibraryCreated"
+    />
+
+    <ConfirmDialog />
+    <ToastHost />
+  </div>
+</template>
+
+<style scoped>
+.shell {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  height: 100%;
+  overflow: hidden;
+}
+
+.main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+</style>

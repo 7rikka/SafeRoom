@@ -1,0 +1,595 @@
+//! MOD 库（Library）管理。
+//!
+//! 一个「库」就是一个装着 .vpk 的目录。两种来源：
+//! - 游戏库：`<game>/left4dead2/addons`，启用状态就是游戏的 `addonlist.txt`
+//! - 自建库：用户指定的任意目录，启用状态存在库内 `.l4d2mm/state.json`，不影响游戏，
+//!   需要时可「安装到游戏」（复制 vpk 进 addons 并写入 addonlist）。
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::error::{AppError, AppResult};
+use crate::l4d2::addonlist::{AddonList, EnabledSource};
+use crate::l4d2::locator;
+use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
+
+pub const STATE_DIR: &str = ".l4d2mm";
+const STATE_FILE: &str = "state.json";
+
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 自建库的启用状态（库内清单）。
+#[derive(Debug, Clone)]
+pub struct FolderState {
+    path: PathBuf,
+    map: BTreeMap<String, bool>,
+    /// 目录不可写时就只在内存里生效，不阻塞使用
+    writable: bool,
+}
+
+impl FolderState {
+    pub fn load(mods_dir: &Path) -> Self {
+        let path = mods_dir.join(STATE_DIR).join(STATE_FILE);
+        let mut map = BTreeMap::new();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(obj) = value.get("enabled").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(b) = v.as_bool() {
+                            map.insert(normalize(k), b);
+                        }
+                    }
+                }
+            }
+        }
+        Self {
+            path,
+            map,
+            writable: true,
+        }
+    }
+
+    pub fn set(&mut self, name: &str, enabled: bool) -> bool {
+        let key = normalize(name);
+        if self.map.get(&key) == Some(&enabled) {
+            return false;
+        }
+        self.map.insert(key, enabled);
+        true
+    }
+
+    /// 删掉某个条目的启停记忆，返回是否命中。
+    pub fn remove(&mut self, name: &str) -> bool {
+        self.map.remove(&normalize(name)).is_some()
+    }
+
+    pub fn save(&self) -> AppResult<()> {
+        if !self.writable {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return Ok(());
+            }
+        }
+        let payload = serde_json::json!({ "enabled": self.map });
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|e| AppError::other(format!("状态序列化失败: {e}")))?;
+        // 写不进去只是丢失「启停」记忆，不影响 addon 本身
+        let _ = std::fs::write(&self.path, text);
+        Ok(())
+    }
+}
+
+impl EnabledSource for FolderState {
+    fn is_enabled(&self, rel_name: &str, default: bool) -> bool {
+        self.map.get(&normalize(rel_name)).copied().unwrap_or(default)
+    }
+}
+
+fn normalize(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// 统一「启用状态来源」，扫描与切换都不用关心是哪种库。
+pub enum EnabledSet {
+    Game(AddonList),
+    Folder(FolderState),
+}
+
+impl EnabledSet {
+    pub fn set(&mut self, name: &str, enabled: bool) -> bool {
+        match self {
+            Self::Game(list) => list.set(name, enabled),
+            Self::Folder(state) => state.set(name, enabled),
+        }
+    }
+
+    /// 让某个 MOD 从「启停状态表」里消失（删除 MOD 时调用）。
+    pub fn remove(&mut self, name: &str) -> bool {
+        match self {
+            Self::Game(list) => list.remove(name),
+            Self::Folder(state) => state.remove(name),
+        }
+    }
+
+    pub fn save(&self) -> AppResult<()> {
+        match self {
+            Self::Game(list) => list.save(),
+            Self::Folder(state) => state.save(),
+        }
+    }
+
+    /// 重排加载优先级。游戏库要落到 `addonlist.txt` 的条目顺序上；
+    /// 自建库的顺序只存在 `mods.json` 里，这里不用动。
+    pub fn reorder(&mut self, order: &[String]) -> AppResult<()> {
+        match self {
+            Self::Game(list) => {
+                list.reorder(order);
+                list.save()
+            }
+            Self::Folder(_) => Ok(()),
+        }
+    }
+}
+
+impl EnabledSource for EnabledSet {
+    fn is_enabled(&self, rel_name: &str, default: bool) -> bool {
+        match self {
+            Self::Game(list) => list.is_enabled(rel_name, default),
+            Self::Folder(state) => state.is_enabled(rel_name, default),
+        }
+    }
+}
+
+/// 解析后的库：目录 + 启用状态。
+pub struct LibraryContext {
+    pub entry: LibraryEntry,
+    pub mods_dir: PathBuf,
+    pub enabled: EnabledSet,
+}
+
+impl LibraryContext {
+    pub fn is_game(&self) -> bool {
+        self.entry.kind == LibraryKind::Game
+    }
+}
+
+/// 打开指定库（`id` 为空时用当前库）。
+pub fn open(settings: &Settings, id: Option<&str>) -> AppResult<LibraryContext> {
+    let entry = match id {
+        Some(id) => settings
+            .library(id)
+            .cloned()
+            .ok_or_else(|| AppError::InvalidPath(format!("库不存在: {id}")))?,
+        None => settings
+            .active_library()
+            .cloned()
+            .ok_or_else(|| AppError::other("还没有任何 MOD 库，请先在首页创建一个"))?,
+    };
+
+    let mods_dir = PathBuf::from(&entry.path);
+    if !mods_dir.is_dir() {
+        std::fs::create_dir_all(&mods_dir).map_err(|e| {
+            AppError::InvalidPath(format!("库目录不可用: {} ({e})", entry.path))
+        })?;
+    }
+
+    let enabled = match entry.kind {
+        LibraryKind::Game => {
+            // addonlist.txt 在 addons 的父目录（left4dead2）里
+            let l4d2_dir = mods_dir
+                .parent()
+                .map(|p| p.to_path_buf())
+                .ok_or_else(|| AppError::other("游戏库目录结构异常"))?;
+            EnabledSet::Game(AddonList::load(&l4d2_dir)?)
+        }
+        LibraryKind::Folder => EnabledSet::Folder(FolderState::load(&mods_dir)),
+    };
+
+    Ok(LibraryContext {
+        entry,
+        mods_dir,
+        enabled,
+    })
+}
+
+/// 确保游戏库已注册（游戏目录变化时同步更新路径）。
+pub fn ensure_game_library(settings: &mut Settings, loc: &locator::GameLocation) -> LibraryEntry {
+    let addons = loc.addons_dir.clone();
+
+    if let Some(existing) = settings
+        .libraries
+        .iter_mut()
+        .find(|l| l.kind == LibraryKind::Game && path_eq(&l.path, &addons))
+    {
+        // 游戏重装/换盘后 gameDir 可能变化，顺手更新
+        existing.game_dir = Some(loc.game_dir.clone());
+        return existing.clone();
+    }
+
+    // 同一台机器上只保留一个"游戏库"：换目录时把旧的那条改指向新目录
+    if let Some(existing) = settings
+        .libraries
+        .iter_mut()
+        .find(|l| l.kind == LibraryKind::Game)
+    {
+        existing.path = addons;
+        existing.game_dir = Some(loc.game_dir.clone());
+        existing.name = "Left 4 Dead 2".to_string();
+        return existing.clone();
+    }
+
+    let entry = LibraryEntry {
+        id: "game".to_string(),
+        name: "Left 4 Dead 2".to_string(),
+        path: addons,
+        kind: LibraryKind::Game,
+        game_dir: Some(loc.game_dir.clone()),
+        created_at: now_millis(),
+    };
+    settings.libraries.push(entry.clone());
+    if settings.active_library_id.is_none() {
+        settings.active_library_id = Some(entry.id.clone());
+    }
+    entry
+}
+
+/// 创建自建库，成功时设为当前库。
+///
+/// 目前限制为**只能有一个自建库**（游戏库由探测自动注册，不占这个名额）。
+pub fn create(settings: &mut Settings, name: &str, path: &str) -> AppResult<LibraryEntry> {
+    if let Some(existing) = settings
+        .libraries
+        .iter()
+        .find(|l| l.kind == LibraryKind::Folder)
+    {
+        return Err(AppError::Other(format!(
+            "目前只支持一个自建库，已经有「{}」了。请先移除它再新建。",
+            existing.name
+        )));
+    }
+
+    let trimmed = path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidPath("路径为空".to_string()));
+    }
+
+    let dir = PathBuf::from(trimmed);
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            AppError::InvalidPath(format!("无法创建目录 {trimmed}: {e}"))
+        })?;
+    }
+    if !dir.is_dir() {
+        return Err(AppError::InvalidPath(format!("不是目录: {trimmed}")));
+    }
+
+    let abs = dir
+        .canonicalize()
+        .map(|p| display(&p))
+        .unwrap_or_else(|_| trimmed.to_string());
+
+    if settings.libraries.iter().any(|l| path_eq(&l.path, &abs)) {
+        return Err(AppError::Other(format!("该目录已经是库了: {abs}")));
+    }
+
+    let fallback = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("新建库")
+        .to_string();
+    let final_name = match name.trim() {
+        "" => fallback,
+        n => n.trim().to_string(),
+    };
+
+    let entry = LibraryEntry {
+        id: next_id(settings),
+        name: final_name,
+        path: abs,
+        kind: LibraryKind::Folder,
+        game_dir: None,
+        created_at: now_millis(),
+    };
+    settings.libraries.push(entry.clone());
+    settings.active_library_id = Some(entry.id.clone());
+    Ok(entry)
+}
+
+pub fn remove(settings: &mut Settings, id: &str) -> AppResult<()> {
+    let before = settings.libraries.len();
+    settings.libraries.retain(|l| l.id != id);
+    if settings.libraries.len() == before {
+        return Err(AppError::InvalidPath(format!("库不存在: {id}")));
+    }
+    if settings.active_library_id.as_deref() == Some(id) {
+        settings.active_library_id = settings.libraries.first().map(|l| l.id.clone());
+    }
+    Ok(())
+}
+
+pub fn activate(settings: &mut Settings, id: &str) -> AppResult<()> {
+    if settings.library(id).is_none() {
+        return Err(AppError::InvalidPath(format!("库不存在: {id}")));
+    }
+    settings.active_library_id = Some(id.to_string());
+    Ok(())
+}
+
+/// 安装结果：实际用了哪种方式，有没有因为不支持而回退。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallResult {
+    /// 装进 addons 后的文件名（可能因为重名加了 `_1` 后缀）
+    pub file_name: String,
+    /// 实际生效的方式：copy / hardlink / symlink
+    pub mode: String,
+    /// 配置里要求的方式
+    pub requested: String,
+    /// 回退原因（例如「硬链接失败：跨卷」），没回退是 null
+    pub fallback: Option<String>,
+}
+
+/// 把 `src` 放到 `target`，按 `wanted` 选方式；链接建不起来就回退复制。
+///
+/// 回退是必要的：硬链接不能跨卷，符号链接在 Windows 上要管理员或开发者模式，
+/// 直接报错会让用户觉得「装不进去」，而复制永远能成。
+pub fn place_file(
+    src: &Path,
+    target: &Path,
+    wanted: InstallMode,
+) -> AppResult<(InstallMode, Option<String>)> {
+    match wanted {
+        InstallMode::Copy => {
+            std::fs::copy(src, target)?;
+            Ok((InstallMode::Copy, None))
+        }
+        InstallMode::Hardlink => match std::fs::hard_link(src, target) {
+            Ok(()) => Ok((InstallMode::Hardlink, None)),
+            Err(err) => {
+                std::fs::copy(src, target)?;
+                Ok((InstallMode::Copy, Some(format!("硬链接不可用（{err}）"))))
+            }
+        },
+        InstallMode::Symlink => match symlink_file(src, target) {
+            Ok(()) => Ok((InstallMode::Symlink, None)),
+            Err(err) => {
+                std::fs::copy(src, target)?;
+                Ok((
+                    InstallMode::Copy,
+                    Some(format!("符号链接不可用（{err}）")),
+                ))
+            }
+        },
+    }
+}
+
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_file;
+
+/// 把自建库里的某个 vpk 装进游戏的 addons 并启用。
+pub fn install_to_game(
+    settings: &Settings,
+    source: &LibraryContext,
+    rel_name: &str,
+) -> AppResult<InstallResult> {
+    if source.is_game() {
+        return Err(AppError::Other("这个库本身就是游戏库".to_string()));
+    }
+
+    let game_dir = settings.game_dir.clone().ok_or(AppError::GameDirMissing)?;
+    let loc = locator::validate(&game_dir)
+        .ok_or_else(|| AppError::InvalidPath("游戏目录已失效，请重新设置".to_string()))?;
+
+    let src = crate::l4d2::addons::resolve_inside(&source.mods_dir, rel_name)?;
+    let addons_dir = PathBuf::from(&loc.addons_dir);
+    std::fs::create_dir_all(&addons_dir)?;
+
+    let file_name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| AppError::InvalidPath(rel_name.to_string()))?
+        .to_string();
+
+    let wanted = settings.install_mode();
+
+    // 重名时加后缀，避免覆盖玩家已有的 mod
+    let mut target = addons_dir.join(&file_name);
+    let stem = Path::new(&file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod")
+        .to_string();
+    let mut index = 1;
+    while target.exists() && !same_file(&src, &target) {
+        // 链接模式下重复点「安装到游戏」很常见（不占空间），
+        // 同名同大小的直接认作已装过，别再生成 `_1` 副本
+        if wanted != InstallMode::Copy && same_size(&src, &target) {
+            let name = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&file_name)
+                .to_string();
+            enable_in_game(&addons_dir, &name)?;
+            crate::logs::info(
+                "library",
+                format!("{name} 已在 addons 里且体积一致，按已安装处理"),
+            );
+            return Ok(InstallResult {
+                file_name: name,
+                mode: wanted.as_str().to_string(),
+                requested: wanted.as_str().to_string(),
+                fallback: None,
+            });
+        }
+        target = addons_dir.join(format!("{stem}_{index}.vpk"));
+        index += 1;
+        if index > 99 {
+            return Err(AppError::Other("同名文件过多，请先清理 addons 目录".to_string()));
+        }
+    }
+
+    let mut used = wanted;
+    let mut fallback = None;
+    if !same_file(&src, &target) {
+        let (placed, reason) = place_file(&src, &target, wanted)?;
+        if let Some(reason) = &reason {
+            crate::logs::warn(
+                "library",
+                format!("安装 {} 时改用复制：{reason}", file_name),
+            );
+        }
+        used = placed;
+        fallback = reason;
+    }
+
+    let installed_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&file_name)
+        .to_string();
+
+    enable_in_game(&addons_dir, &installed_name)?;
+
+    Ok(InstallResult {
+        file_name: installed_name,
+        mode: used.as_str().to_string(),
+        requested: wanted.as_str().to_string(),
+        fallback,
+    })
+}
+
+/// 装进 addons 后立刻在游戏里启用（写 addonlist.txt）。
+fn enable_in_game(addons_dir: &Path, name: &str) -> AppResult<()> {
+    let l4d2_dir = addons_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| AppError::other("addons 目录结构异常"))?;
+    let mut list = AddonList::load(&l4d2_dir)?;
+    if list.set(name, true) {
+        list.save()?;
+    }
+    Ok(())
+}
+
+fn same_size(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.len() == y.len(),
+        _ => false,
+    }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn next_id(settings: &Settings) -> String {
+    let base = now_millis();
+    for offset in 0..1000 {
+        let candidate = format!("lib_{}", base + offset);
+        if settings.libraries.iter().all(|l| l.id != candidate) {
+            return candidate;
+        }
+    }
+    format!("lib_{}", base)
+}
+
+pub fn path_eq(a: &str, b: &str) -> bool {
+    normalize(a) == normalize(b)
+}
+
+fn display(path: &Path) -> String {
+    let s = path.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").map(|s| s.to_string()).unwrap_or(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("l4d2_install_{tag}_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copy_mode_makes_independent_file() {
+        let dir = temp_dir("copy");
+        let src = dir.join("a.vpk");
+        let dst = dir.join("b.vpk");
+        std::fs::write(&src, b"payload").unwrap();
+
+        let (used, fallback) = place_file(&src, &dst, InstallMode::Copy).unwrap();
+        assert_eq!(used, InstallMode::Copy);
+        assert!(fallback.is_none());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+
+        // 真复制：改源文件目标不受影响
+        std::fs::write(&src, b"changed!").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn hardlink_mode_shares_data() {
+        let dir = temp_dir("hardlink");
+        let src = dir.join("a.vpk");
+        let dst = dir.join("b.vpk");
+        std::fs::write(&src, b"payload").unwrap();
+
+        let (used, fallback) = place_file(&src, &dst, InstallMode::Hardlink).unwrap();
+        assert_eq!(used, InstallMode::Hardlink, "同卷硬链接不该回退: {fallback:?}");
+        assert!(fallback.is_none());
+
+        // 同一份数据：写源文件，目标读到的是新内容
+        std::fs::write(&src, b"changed!").unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"changed!");
+        // 删源文件，目标仍然可读（硬链接不随名字消失而失效）
+        std::fs::remove_file(&src).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"changed!");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn symlink_mode_points_at_source_or_falls_back() {
+        let dir = temp_dir("symlink");
+        let src = dir.join("a.vpk");
+        let dst = dir.join("b.vpk");
+        std::fs::write(&src, b"payload").unwrap();
+
+        let (used, fallback) = place_file(&src, &dst, InstallMode::Symlink).unwrap();
+        match used {
+            InstallMode::Symlink => {
+                // Windows 需要管理员或开发者模式才会走到这里
+                let meta = std::fs::symlink_metadata(&dst).unwrap();
+                assert!(meta.file_type().is_symlink());
+                assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+            }
+            InstallMode::Copy => {
+                // 没权限就是预期内的回退，内容照样得对
+                assert!(fallback.is_some(), "回退必须给出原因");
+                assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
+            }
+            other => panic!("非法结果: {other:?}"),
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

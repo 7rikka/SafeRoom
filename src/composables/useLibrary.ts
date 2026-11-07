@@ -1,0 +1,711 @@
+import { computed, ref } from "vue";
+import { listen } from "@tauri-apps/api/event";
+import { api, IS_TAURI, setDebugTrace, toMessage } from "@/api";
+import type {
+  FilterKey,
+  GameLocation,
+  InstallMode,
+  Library,
+  LibraryPayload,
+  ModEntry,
+  ScanResult,
+  Settings,
+  SortKey,
+} from "@/types";
+import { useToast } from "./useToast";
+
+/**
+ * 全局状态：库列表 + 当前库的 mod 列表。
+ * 模块级单例，任何组件 `useLibrary()` 拿到的都是同一份数据。
+ */
+
+const mods = ref<ModEntry[]>([]);
+const location = ref<GameLocation | null>(null);
+const settingsRef = ref<Settings | null>(null);
+const libraries = ref<Library[]>([]);
+const activeId = ref<string | null>(null);
+const downloadThreads = ref<number>(4);
+/** 同时下载几条任务（与 downloadThreads 是两个维度） */
+const maxConcurrentDownloads = ref<number>(2);
+/** 下载完成后校验 VPK */
+const verifyDownloads = ref(true);
+/** 下载 MOD 时是否走代理 */
+const downloadViaProxy = ref(true);
+/** 下载任务的桌面右下角提醒 */
+const notifications = ref(true);
+/** 安装到游戏的方式 */
+const installMode = ref<InstallMode>("hardlink");
+const proxy = ref<string | null>(null);
+/** 调试模式（开一个窗口实时看后台日志） */
+const debugMode = ref(false);
+const appVersion = ref("");
+const configPath = ref("");
+const warnings = ref<string[]>([]);
+const scanning = ref(false);
+const initialized = ref(false);
+const firstLoad = ref(true);
+const busy = ref<Record<string, boolean>>({});
+const lastScan = ref<ScanResult | null>(null);
+
+const query = ref("");
+const filter = ref<FilterKey>("all");
+const sort = ref<SortKey>("default");
+/** 标签多选筛选（空数组表示不过滤） */
+const tagFilter = ref<string[]>([]);
+const tagLang = ref<"zh" | "en">("zh");
+const namePriority = ref<"original" | "custom">("original");
+const serverRegion = ref("asia");
+
+const activeLibrary = computed<Library | null>(
+  () => libraries.value.find((l) => l.id === activeId.value) ?? libraries.value[0] ?? null,
+);
+const isGameLibrary = computed(() => activeLibrary.value?.kind === "game");
+
+const enabledCount = computed(() => mods.value.filter((m) => m.enabled).length);
+const disabledCount = computed(() => mods.value.length - enabledCount.value);
+const totalSize = computed(() => mods.value.reduce((sum, m) => sum + m.sizeBytes, 0));
+const hasGame = computed(() => !!location.value);
+
+/** 列表里显示的名字：自定义优先，否则原始标题 */
+function displayTitle(mod: ModEntry): string {
+  // 顺序：自定义名称 → 工坊标题 → vpk 内 addoninfo / 文件名
+  // 工坊下载的 vpk 常常没有 addoninfo，不存标题就只能显示 `2396847377.vpk`
+  return (mod.customTitle ?? "").trim() || (mod.workshopTitle ?? "").trim() || mod.title;
+}
+
+const visibleMods = computed<ModEntry[]>(() => {
+  const q = query.value.trim().toLowerCase();
+  const picked = tagFilter.value;
+
+  const filtered = mods.value.filter((m) => {
+    if (filter.value === "enabled" && !m.enabled) return false;
+    if (filter.value === "disabled" && m.enabled) return false;
+    if (picked.length && !picked.some((tag) => m.tags.includes(tag))) return false;
+    if (!q) return true;
+    const haystack = [
+        m.title,
+        m.customTitle ?? "",
+        m.workshopTitle ?? "",
+        m.fileName,
+        m.author ?? "",
+        ...(m.tags ?? []),
+      ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(q);
+  });
+
+  const list = [...filtered];
+  const byName = (a: ModEntry, b: ModEntry) => {
+    // 「原文优先 / 自定义优先」决定用哪个名字比较
+    const left = namePriority.value === "custom" ? displayTitle(a) : a.title;
+    const right = namePriority.value === "custom" ? displayTitle(b) : b.title;
+    return left.localeCompare(right, "zh-CN");
+  };
+  switch (sort.value) {
+    case "title":
+      list.sort(byName);
+      break;
+    case "priority":
+      list.sort((a, b) => {
+        const left = a.priorityRank ?? Number.MAX_SAFE_INTEGER;
+        const right = b.priorityRank ?? Number.MAX_SAFE_INTEGER;
+        return left - right || byName(a, b);
+      });
+      break;
+    case "size":
+      list.sort((a, b) => b.sizeBytes - a.sizeBytes);
+      break;
+    case "recent":
+      list.sort((a, b) => b.modifiedAt - a.modifiedAt);
+      break;
+    default:
+      // 后端已按「启用优先 + 标题」排好序；自定义名称生效时需要重排
+      if (namePriority.value === "custom") list.sort(byName);
+      break;
+  }
+  return list;
+});
+
+/** 所有出现过的标签（给筛选浮层用） */
+const allTags = computed<string[]>(() => {
+  const set = new Set<string>();
+  for (const mod of mods.value) {
+    for (const tag of mod.tags ?? []) set.add(tag);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
+});
+
+export function useLibrary() {
+  const toast = useToast();
+
+  function applySettings(next: Settings) {
+    settingsRef.value = next;
+    if (Array.isArray(next.libraries)) libraries.value = next.libraries;
+    activeId.value = next.activeLibraryId;
+    tagLang.value = next.tagLang ?? "zh";
+    namePriority.value = next.namePriority ?? "original";
+    serverRegion.value = next.serverRegion ?? "asia";
+  }
+
+  /** 库的增删改只返回 libraries/activeId，其余配置沿用当前值 */
+  function applyLibraries(payload: LibraryPayload) {
+    libraries.value = payload.libraries;
+    activeId.value = payload.activeId;
+    if (settingsRef.value) {
+      settingsRef.value = {
+        ...settingsRef.value,
+        libraries: payload.libraries,
+        activeLibraryId: payload.activeId,
+      };
+    }
+  }
+
+  let backfillStarted = false;
+
+  /** 早期下载没存工坊标题，启动后补一次；补到了就重扫 */
+  async function backfillTitles() {
+    if (backfillStarted || !activeId.value) return;
+    backfillStarted = true;
+    try {
+      const filled = await api.backfillTitles(activeId.value);
+      if (filled > 0) {
+        await refresh();
+        toast.success(`已补全 ${filled} 个工坊 MOD 的标题`);
+      }
+    } catch {
+      // 没网就算了，下次启动再试
+    }
+  }
+
+  async function init() {
+    if (initialized.value) return;    try {
+      const boot = await api.bootstrap();
+      applySettings(boot.settings);
+      location.value = boot.location;
+      downloadThreads.value = boot.settings.downloadThreads ?? 4;
+      maxConcurrentDownloads.value = boot.settings.maxConcurrentDownloads ?? 2;
+      verifyDownloads.value = boot.settings.verifyDownloads ?? true;
+      downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
+      notifications.value = boot.settings.notifications ?? true;
+      installMode.value = boot.settings.installMode ?? "hardlink";
+      proxy.value = boot.settings.proxy ?? null;
+      debugMode.value = boot.settings.debugMode ?? false;
+      setDebugTrace(debugMode.value);
+      watchDebugWindow();
+      appVersion.value = boot.appVersion;
+      configPath.value = boot.configPath;
+      initialized.value = true;
+      if (boot.settings.libraries?.length) {
+        activeId.value = boot.settings.activeLibraryId ?? boot.settings.libraries[0].id;
+        await refresh();
+        void backfillTitles();
+      } else {
+        firstLoad.value = false;
+      }
+    } catch (err) {
+      firstLoad.value = false;
+      toast.error(toMessage(err));
+    }
+  }
+
+  /**
+   * 扫描是独占的（后端会遍历整个目录），扫的过程中再点「重新扫描」
+   * 或者下载完成要刷新，一律排队等这一轮结束，不能静默丢弃请求。
+   */
+  let pendingRefresh: { libraryId?: string } | null = null;
+
+  async function refresh(libraryId?: string) {
+    if (scanning.value) {
+      pendingRefresh = { libraryId: libraryId ?? pendingRefresh?.libraryId };
+      return;
+    }
+    const target = libraryId ?? activeId.value ?? undefined;
+    scanning.value = true;
+    try {
+      const result = await api.scan(target);
+      // 扫描过程中用户可能切了库，丢弃过期结果
+      if (target && result.libraryId !== target) return;
+      mods.value = result.mods;
+      warnings.value = result.warnings;
+      lastScan.value = result;
+      activeId.value = result.libraryId;
+    } catch (err) {
+      // 扫描失败保留上一次的结果：下载完了自动刷新失败就把列表清空太吓人
+      toast.error(toMessage(err));
+    } finally {
+      scanning.value = false;
+      firstLoad.value = false;
+      if (pendingRefresh) {
+        const next = pendingRefresh;
+        pendingRefresh = null;
+        void refresh(next.libraryId);
+      }
+    }
+  }
+
+  async function activateLibrary(id: string) {
+    if (id === activeId.value) return;
+    try {
+      const payload = await api.activateLibrary(id);
+      applyLibraries(payload);
+      mods.value = [];
+      await refresh(id);
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  async function createLibrary(name: string, path: string) {
+    const payload = await api.createLibrary(name, path);
+    applyLibraries(payload);
+    toast.success(`已创建库「${payload.libraries.find((l) => l.id === payload.activeId)?.name ?? name}」`);
+    await refresh(payload.activeId ?? undefined);
+    return payload;
+  }
+
+  async function removeLibrary(id: string) {
+    const target = libraries.value.find((l) => l.id === id);
+    if (target?.kind === "game") {
+      toast.error("游戏库不能移除");
+      return;
+    }
+    try {
+      const payload = await api.removeLibrary(id);
+      applyLibraries(payload);
+      toast.success(`已移除库「${target?.name ?? id}」（磁盘文件未删除）`);
+      await refresh();
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  async function toggle(mod: ModEntry) {
+    if (busy.value[mod.fileName] || !activeId.value) return;
+    const next = !mod.enabled;
+    busy.value = { ...busy.value, [mod.fileName]: true };
+    mod.enabled = next; // 乐观更新
+    try {
+      await api.setEnabled(activeId.value, mod.fileName, next);
+      const target = mods.value.find((m) => m.fileName === mod.fileName);
+      if (target) target.enabled = next;
+      toast.success(`已${next ? "启用" : "禁用"}「${mod.title}」`);
+    } catch (err) {
+      mod.enabled = !next; // 回滚
+      toast.error(toMessage(err));
+    } finally {
+      busy.value = { ...busy.value, [mod.fileName]: false };
+    }
+  }
+
+  async function installToGame(mod: ModEntry) {
+    if (!activeId.value) return;
+    if (isGameLibrary.value) {
+      toast.error("这个 mod 已经在游戏库里了");
+      return;
+    }
+    busy.value = { ...busy.value, [mod.fileName]: true };
+    try {
+      const result = await api.installToGame(activeId.value, mod.fileName);
+      const how =
+        result.mode === "hardlink" ? "硬链接" : result.mode === "symlink" ? "符号链接" : "复制";
+      if (result.fallback) {
+        toast.success(
+          `已安装到游戏：${result.fileName}（${result.fallback}，已改用复制）`,
+        );
+      } else {
+        toast.success(`已安装到游戏：${result.fileName}（${how}）`);
+      }
+    } catch (err) {
+      toast.error(toMessage(err));
+    } finally {
+      busy.value = { ...busy.value, [mod.fileName]: false };
+    }
+  }
+
+  async function detectGame() {
+    try {
+      const found = await api.detectGame();
+      if (!found) {
+        toast.error("没有自动找到游戏目录，请手动选择 Left 4 Dead 2 的安装根目录");
+        return null;
+      }
+      location.value = found;
+      toast.success("已定位游戏目录");
+      const boot = await api.bootstrap();
+      applySettings(boot.settings);
+      await refresh(activeId.value ?? undefined);
+      return found;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function setGameDir(dir: string) {
+    try {
+      const found = await api.setGameDir(dir);
+      location.value = found;
+      toast.success("游戏目录已更新");
+      const boot = await api.bootstrap();
+      applySettings(boot.settings);
+      await refresh();
+      return found;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function reveal(fileName: string) {
+    if (!activeId.value) return;
+    try {
+      await api.reveal(activeId.value, fileName);
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  /** 删除 MOD：文件移入回收站，并刷新列表。返回是否成功。 */
+  async function deleteMod(mod: ModEntry): Promise<boolean> {
+    if (!activeId.value) return false;
+    const libraryId = activeId.value;
+    const fileName = mod.fileName;
+    try {
+      const next = await api.deleteMod(libraryId, fileName);
+      mods.value = next;
+      toast.success(`已删除「${(mod.customTitle ?? mod.workshopTitle ?? mod.title).trim() || fileName}」，文件已移入回收站`);
+      return true;
+    } catch (err) {
+      toast.error(`删除失败：${toMessage(err)}`);
+      return false;
+    }
+  }
+
+  async function openAddonsDir() {
+    try {
+      const id = activeLibrary.value?.id;
+      if (!id) {
+        toast.error("还没有可用的库");
+        return;
+      }
+      await api.openAddonsDir(id);
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  async function setDownloadThreads(threads: number) {
+    try {
+      const saved = await api.setDownloadThreads(threads);
+      downloadThreads.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, downloadThreads: saved };
+      }
+      toast.success(saved === 1 ? "已改为单线程下载" : `下载并发已设为 ${saved}`);
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 同时下载几条任务，改完对正在排队的任务立即生效 */
+  async function setMaxConcurrentDownloads(count: number) {
+    try {
+      const saved = await api.setDownloadConcurrency(count);
+      maxConcurrentDownloads.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, maxConcurrentDownloads: saved };
+      }
+      toast.success(`同时下载任务数已设为 ${saved}`);
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 下载完成后是否做 VPK 内容校验 */
+  async function setVerifyDownloads(enabled: boolean) {
+    try {
+      const saved = await api.setDownloadVerify(enabled);
+      verifyDownloads.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, verifyDownloads: saved };
+      }
+      toast.success(saved ? "已开启下载后校验" : "已关闭下载后校验");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 下载 MOD 时是否走代理（关掉 = CDN 直连） */
+  async function setDownloadProxy(enabled: boolean) {
+    try {
+      const saved = await api.setDownloadProxy(enabled);
+      downloadViaProxy.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, downloadViaProxy: saved };
+      }
+      toast.success(saved ? "下载将使用代理" : "下载已改为直连（不走代理）");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 下载任务状态提醒（桌面右下角） */
+  async function setNotifications(enabled: boolean) {
+    try {
+      const saved = await api.setNotifications(enabled);
+      notifications.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, notifications: saved };
+      }
+      toast.success(saved ? "已开启下载提醒" : "已关闭下载提醒");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 「安装到游戏」用复制 / 硬链接 / 符号链接 */
+  async function setInstallMode(mode: InstallMode) {
+    try {
+      const saved = await api.setInstallMode(mode);
+      installMode.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, installMode: saved };
+      }
+      const label =
+        saved === "hardlink" ? "硬链接" : saved === "symlink" ? "符号链接" : "复制";
+      toast.success(`安装方式已改为${label}`);
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function setProxy(value: string) {
+    try {
+      const saved = await api.setProxy(value.trim());
+      proxy.value = saved;
+      if (settingsRef.value) settingsRef.value = { ...settingsRef.value, proxy: saved };
+      toast.success(saved ? "代理已保存" : "已切换为直连");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function probeNetwork() {
+    return api.probeNetwork();
+  }
+
+  /**
+   * 开关调试模式。后端会顺手把日志窗口打开 / 关掉，
+   * 这里只负责同步界面状态和命令追踪开关。
+   */
+  async function setDebugMode(on: boolean) {
+    try {
+      const saved = await api.setDebugMode(on);
+      debugMode.value = saved;
+      setDebugTrace(saved);
+      if (settingsRef.value) settingsRef.value = { ...settingsRef.value, debugMode: saved };
+      toast.success(saved ? "调试模式已开启，日志窗口已打开" : "调试模式已关闭");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  /**
+   * 用户直接点日志窗口的 X 关掉时，后端会把设置改回 false 并广播这个事件，
+   * 主界面的开关要跟着回到关闭状态，不然会显示成「运行中」但其实没窗口。
+   */
+  function watchDebugWindow() {
+    if (!IS_TAURI) return;
+    void listen<boolean>("debug://mode", (event) => {
+      debugMode.value = event.payload;
+      setDebugTrace(event.payload);
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, debugMode: event.payload };
+      }
+    }).catch(() => {
+      /* 拿不到事件不影响主流程 */
+    });
+  }
+
+  async function openLibrary(id: string) {
+    try {
+      await api.openLibrary(id);
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  async function openPath(path: string) {
+    try {
+      await api.openPath(path);
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  async function refreshLibraries() {
+    try {
+      const payload = await api.libraries();
+      applyLibraries(payload);
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
+  /** 保存界面偏好（标签语言 / 名称排序 / 服务器区域） */
+  async function saveUiPrefs(patch: {
+    tagLang?: "zh" | "en";
+    namePriority?: "original" | "custom";
+    serverRegion?: string;
+  }) {
+    try {
+      const saved = await api.setUiPrefs(patch);
+      applySettings(saved);
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 改自定义名称；传空字符串恢复原始名称 */
+  async function rename(mod: ModEntry, title: string | null) {
+    if (!activeId.value) return false;
+    try {
+      const saved = await api.renameMod(activeId.value, mod.fileName, title);
+      const target = mods.value.find((m) => m.fileName === mod.fileName);
+      if (target) target.customTitle = saved;
+      toast.success(saved ? `已重命名为「${saved}」` : "已恢复原始名称");
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  /** 保存加载优先级顺序（数组靠前 = 优先级高） */
+  async function reorder(order: string[]) {
+    if (!activeId.value) return false;
+    try {
+      const applied = await api.reorderMods(activeId.value, order);
+      applied.forEach((name, index) => {
+        const target = mods.value.find((m) => m.fileName === name);
+        if (target) target.priorityRank = index;
+      });
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  /** 重新拆包分析 */
+  async function analyze(mod: ModEntry) {
+    if (!activeId.value) return null;
+    try {
+      const analysis = await api.analyze(activeId.value, mod.fileName);
+      const target = mods.value.find((m) => m.fileName === mod.fileName);
+      if (target) target.analysis = analysis;
+      return analysis;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function setTagFilter(tags: string[]) {
+    tagFilter.value = tags;
+  }
+
+  function isBusy(fileName: string) {
+    return !!busy.value[fileName];
+  }
+
+  return {
+    // state
+    mods,
+    visibleMods,
+    location,
+    settings: settingsRef,
+    libraries,
+    activeId,
+    activeLibrary,
+    isGameLibrary,
+    downloadThreads,
+    maxConcurrentDownloads,
+    verifyDownloads,
+    downloadViaProxy,
+    notifications,
+    installMode,
+    proxy,
+    debugMode,
+    appVersion,
+    configPath,
+    warnings,
+    scanning,
+    initialized,
+    firstLoad,
+    lastScan,
+    query,
+    filter,
+    sort,
+    tagFilter,
+    allTags,
+    tagLang,
+    namePriority,
+    serverRegion,
+    displayTitle,
+    enabledCount,
+    disabledCount,
+    totalSize,
+    hasGame,
+    // actions
+    init,
+    refresh,
+    refreshLibraries,
+    activateLibrary,
+    createLibrary,
+    removeLibrary,
+    toggle,
+    installToGame,
+    detectGame,
+    setGameDir,
+    setDownloadThreads,
+    setMaxConcurrentDownloads,
+    setVerifyDownloads,
+    setDownloadProxy,
+    setNotifications,
+    setInstallMode,
+    setProxy,
+    setDebugMode,
+    probeNetwork,
+    reveal,
+    deleteMod,
+    openAddonsDir,
+    openLibrary,
+    openPath,
+    isBusy,
+    saveUiPrefs,
+    rename,
+    reorder,
+    analyze,
+    setTagFilter,
+  };
+}

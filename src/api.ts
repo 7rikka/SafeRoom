@@ -1,0 +1,575 @@
+import { invoke } from "@tauri-apps/api/core";
+import { mockApi } from "./mock";
+import type {
+  Bootstrap,
+  DebugLogLine,
+  DeeplinkNotice,
+  DeeplinkStatus,
+  DownloadTask,
+  GameLocation,
+  InstallMode,
+  InstallResult,
+  LibraryPayload,
+  ListItem,
+  ModAnalysis,
+  ModEntry,
+  ModDetail,
+  ModList,
+  ProbeResult,
+  ScanResult,
+  ServerDetail,
+  ServerInfo,
+  Settings,
+  SprayResult,
+  SprayPlan,
+  ToggleResult,
+  VpkEntryView,
+  VpkSummary,
+  VtfInfo,
+  VtfPreview,
+  VtfSource,
+  WorkshopItem,
+} from "./types";
+
+/**
+ * 是否运行在 Tauri 容器里。直接 `npm run dev` 用浏览器打开时为 false，
+ * 此时所有调用走 mock，方便只调界面（不需要 Rust 工具链）。
+ */
+export const IS_TAURI =
+  typeof window !== "undefined" &&
+  Object.prototype.hasOwnProperty.call(window, "__TAURI_INTERNALS__");
+
+/** 调试模式是否开启：开了以后把每次命令调用都写进后台日志窗口 */
+let tracing = false;
+
+export function setDebugTrace(on: boolean) {
+  tracing = on;
+}
+
+/** 参数太长会把日志窗口刷爆，截断到 60 字 */
+function briefArgs(args: Record<string, unknown> | undefined): string {
+  if (!args) return "";
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    let text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+    if (text.length > 60) text = `${text.slice(0, 57)}…`;
+    parts.push(`${key}=${text}`);
+  }
+  return parts.join(" ");
+}
+
+/** 命令调用追踪：只上报，不等待、不影响主流程 */
+function trace(level: "cmd" | "error", command: string, ms: number, detail = "") {
+  if (!tracing || command.startsWith("debug_")) return;
+  const suffix = detail ? ` · ${detail}` : "";
+  void invoke("debug_log", {
+    level,
+    message: `${command} ${Math.round(ms)}ms${suffix}`,
+  }).catch(() => {
+    /* 日志窗口没开就算了 */
+  });
+}
+
+function call<T>(
+  command: string,
+  args: Record<string, unknown> | undefined,
+  fallback: () => Promise<T>,
+): Promise<T> {
+  if (!IS_TAURI) return fallback();
+  const started = performance.now();
+  return invoke<T>(command, args).then(
+    (result) => {
+      trace("cmd", command, performance.now() - started, briefArgs(args));
+      return result;
+    },
+    (err) => {
+      trace(
+        "error",
+        command,
+        performance.now() - started,
+        `${briefArgs(args)} → ${toMessage(err)}`,
+      );
+      throw err;
+    },
+  );
+}
+
+/** 统一把后端错误转成可展示的字符串 */
+export function toMessage(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object" && "message" in err) {
+    return String((err as { message: unknown }).message);
+  }
+  return "未知错误";
+}
+
+/** 系统目录选择（浏览器预览模式下返回 null，由界面手输兜底） */
+export async function pickDirectory(title = "选择目录"): Promise<string | null> {
+  if (!IS_TAURI) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ directory: true, multiple: false, title });
+  if (typeof picked === "string") return picked;
+  if (Array.isArray(picked) && typeof picked[0] === "string") return picked[0];
+  return null;
+}
+
+/** 选择文件（用于 VPK 工具箱） */
+export async function pickFile(
+  title = "选择文件",
+  filters?: { name: string; extensions: string[] }[],
+): Promise<string | null> {
+  if (!IS_TAURI) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({ multiple: false, title, filters });
+  if (typeof picked === "string") return picked;
+  if (Array.isArray(picked) && typeof picked[0] === "string") return picked[0];
+  return null;
+}
+
+/** 订阅下载队列变化；返回取消订阅函数 */
+export async function onDownloadUpdate(
+  handler: (task: DownloadTask) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<DownloadTask>("downloads://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅浏览器深链（`saferoom://<工坊ID>`）。
+ * 只负责「重新运行中的实例收到链接」这一半；冷启动那一半用 `deeplinkTake()` 取。
+ */
+export async function onDeeplink(
+  handler: (notice: DeeplinkNotice) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<DeeplinkNotice>("deeplink://workshop", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+export const api = {
+  bootstrap: () => call<Bootstrap>("bootstrap", undefined, mockApi.bootstrap),
+
+  settings: () =>
+    call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),
+
+  /** 界面偏好：标签语言 / 名称排序 / 服务器区域 */
+  setUiPrefs: (payload: {
+    tagLang?: "zh" | "en";
+    namePriority?: "original" | "custom";
+    serverRegion?: string;
+  }) =>
+    call<Settings>(
+      "settings_set_ui",
+      {
+        tagLang: payload.tagLang ?? null,
+        namePriority: payload.namePriority ?? null,
+        serverRegion: payload.serverRegion ?? null,
+      },
+      () => mockApi.setUiPrefs(payload),
+    ),
+
+  /* ---- 库 ---- */
+  libraries: () => call<LibraryPayload>("library_list", undefined, mockApi.libraries),
+
+  createLibrary: (name: string, path: string) =>
+    call<LibraryPayload>("library_create", { name, path }, () =>
+      mockApi.createLibrary(name, path),
+    ),
+
+  removeLibrary: (id: string) =>
+    call<LibraryPayload>("library_remove", { id }, () => mockApi.removeLibrary(id)),
+
+  activateLibrary: (id: string) =>
+    call<LibraryPayload>("library_activate", { id }, () => mockApi.activateLibrary(id)),
+
+  openLibrary: (id?: string) =>
+    call<void>("library_open", { id: id ?? null }, () => mockApi.openLibrary()),
+
+  /* ---- mod ---- */
+  scan: (libraryId?: string) =>
+    call<ScanResult>("mods_scan", { libraryId: libraryId ?? null }, () =>
+      mockApi.scan(libraryId),
+    ),
+
+  setEnabled: (libraryId: string, fileName: string, enabled: boolean) =>
+    call<ToggleResult>(
+      "mod_set_enabled",
+      { libraryId, fileName, enabled },
+      () => mockApi.setEnabled(libraryId, fileName, enabled),
+    ),
+
+  image: (libraryId: string, fileName: string) =>
+    call<string | null>("mod_image", { libraryId, fileName }, () => mockApi.image()),
+
+  detail: (libraryId: string, fileName: string) =>
+    call<ModDetail>("mod_detail", { libraryId, fileName }, () =>
+      mockApi.detail(libraryId, fileName),
+    ),
+
+  analyze: (libraryId: string, fileName: string) =>
+    call<ModAnalysis>("mod_analyze", { libraryId, fileName }, () =>
+      mockApi.analyze(libraryId, fileName),
+    ),
+
+  renameMod: (libraryId: string, fileName: string, title: string | null) =>
+    call<string | null>(
+      "mod_rename",
+      { libraryId, fileName, title },
+      () => mockApi.renameMod(fileName, title),
+    ),
+
+  reorderMods: (libraryId: string, order: string[]) =>
+    call<string[]>("mods_reorder", { libraryId, order }, () => mockApi.reorderMods(order)),
+
+  installToGame: (libraryId: string, fileName: string) =>
+    call<InstallResult>("mod_install_to_game", { libraryId, fileName }, () =>
+      mockApi.installToGame(libraryId, fileName),
+    ),
+
+  /** 设置安装到游戏的方式：copy / hardlink / symlink */
+  setInstallMode: (mode: InstallMode) =>
+    call<InstallMode>("install_mode_set", { mode }, () => mockApi.setInstallMode(mode)),
+
+  reveal: (libraryId: string, fileName: string) =>
+    call<void>("mod_reveal", { libraryId, fileName }, () => mockApi.reveal()),
+
+  deleteMod: (libraryId: string | null | undefined, fileName: string) =>
+    call<ModEntry[]>("mod_delete", { libraryId: libraryId ?? null, fileName }, () =>
+      mockApi.scan(libraryId).then((r) => r.mods),
+    ),
+
+  openAddonsDir: (libraryId?: string) =>
+    call<void>("addons_dir_open", { libraryId: libraryId ?? null }, () => mockApi.openAddons()),
+
+  openPath: (path: string) => call<void>("path_open", { path }, () => mockApi.openPath()),
+
+  openUrl: (url: string) =>
+    call<void>("url_open", { url }, async () => {
+      if (typeof window !== "undefined") window.open(url, "_blank", "noopener");
+    }),
+
+  /* ---- 游戏 ---- */
+  setGameDir: (dir: string) =>
+    call<GameLocation>("game_set_dir", { dir }, () => mockApi.setGameDir(dir)),
+
+  detectGame: () => call<GameLocation | null>("game_detect", undefined, mockApi.detect),
+
+  launchGame: () => call<void>("game_launch", undefined, () => mockApi.launchGame()),
+
+  connectServer: (addr: string) =>
+    call<void>("server_connect", { addr }, () => mockApi.connectServer(addr)),
+
+  /* ---- 服务器 ---- */
+  browseServers: (region: string, limit = 120) =>
+    call<ServerInfo[]>("servers_browse", { region, limit }, () =>
+      mockApi.browseServers(region),
+    ),
+
+  queryServers: (addrs: string[]) =>
+    call<ServerInfo[]>("servers_query", { addrs }, () => mockApi.queryServers(addrs)),
+
+  /** 给已下载但没存标题的工坊 MOD 补标题，返回补上的数量 */
+  backfillTitles: (libraryId?: string | null) =>
+    call<number>("mods_backfill_titles", { libraryId: libraryId ?? null }, () =>
+      mockApi.backfillTitles(),
+    ),
+
+  /** 单台服务器详情：基础信息 + 服内玩家 */
+  serverDetail: (addr: string) =>
+    call<ServerDetail>("server_detail", { addr }, () => mockApi.serverDetail(addr)),
+
+  /** 保存 / 清除 Steam Web API key（空串清除） */
+  setSteamKey: (key: string) =>
+    call<string | null>("steam_key_set", { key }, () => mockApi.setSteamKey(key)),
+
+  /** 收藏 / 取消收藏服务器，返回最新收藏列表 */
+  toggleFavorite: (addr: string) =>
+    call<string[]>("server_favorite_toggle", { addr }, () => mockApi.toggleFavorite(addr)),
+
+  /* ---- MOD 清单 ---- */
+  listsLoad: (libraryId?: string | null) =>
+    call<ModList[]>("lists_load", { libraryId: libraryId ?? null }, () => mockApi.listsLoad()),
+
+  listCreate: (libraryId: string | null | undefined, name: string) =>
+    call<ModList>("list_create", { libraryId: libraryId ?? null, name }, () =>
+      mockApi.listCreate(name),
+    ),
+
+  listRename: (libraryId: string | null | undefined, id: string, name: string) =>
+    call<ModList[]>("list_rename", { libraryId: libraryId ?? null, id, name }, () =>
+      mockApi.listRename(id, name),
+    ),
+
+  listDelete: (libraryId: string | null | undefined, id: string) =>
+    call<ModList[]>("list_delete", { libraryId: libraryId ?? null, id }, () =>
+      mockApi.listDelete(id),
+    ),
+
+  listAddMods: (libraryId: string | null | undefined, id: string, mods: ListItem[]) =>
+    call<ModList[]>("list_add_mods", { libraryId: libraryId ?? null, id, mods }, () =>
+      mockApi.listAddMods(id, mods),
+    ),
+
+  listRemoveMod: (libraryId: string | null | undefined, id: string, file: string) =>
+    call<ModList[]>("list_remove_mod", { libraryId: libraryId ?? null, id, file }, () =>
+      mockApi.listRemoveMod(id, file),
+    ),
+
+  listImport: (libraryId: string | null | undefined, name: string, mods: ListItem[]) =>
+    call<ModList>("list_import", { libraryId: libraryId ?? null, name, mods }, () =>
+      mockApi.listImport(name, mods),
+    ),
+
+  listPrune: (libraryId: string | null | undefined, id: string) =>
+    call<ModList[]>("list_prune", { libraryId: libraryId ?? null, id }, () =>
+      mockApi.listPrune(id),
+    ),
+
+  listReorder: (libraryId: string | null | undefined, id: string, files: string[]) =>
+    call<ModList[]>(
+      "list_reorder",
+      { libraryId: libraryId ?? null, id, files },
+      () => mockApi.listPrune(id),
+    ),
+
+  /** 服务器刷新用的 SOCKS5 代理（空串清除） */
+  setSocks5: (proxy: string) =>
+    call<string | null>("socks5_set", { proxy }, () => mockApi.setSocks5(proxy)),
+
+  /** 工坊接口语言 */
+  setWorkshopLanguage: (language: string) =>
+    call<Settings>("workshop_language_set", { language }, () =>
+      mockApi.setWorkshopLanguage(language),
+    ),
+
+  /* ---- 工坊 ---- */
+  workshopResolve: (input: string) =>
+    call<WorkshopItem>("workshop_resolve", { input }, () => mockApi.workshopResolve(input)),
+
+  /* ---- 下载队列 ---- */
+  downloadAdd: (payload: {
+    workshopId: string;
+    libraryId?: string;
+    title?: string;
+    thumb?: string | null;
+  }) =>
+    call<DownloadTask>(
+      "download_add",
+      {
+        workshopId: payload.workshopId,
+        libraryId: payload.libraryId ?? null,
+        title: payload.title ?? null,
+        thumb: payload.thumb ?? null,
+      },
+      () => mockApi.downloadAdd(payload),
+    ),
+
+  downloads: () => call<DownloadTask[]>("download_list", undefined, mockApi.downloads),
+
+  cancelDownload: (key: string) =>
+    call<boolean>("download_cancel", { key }, () => mockApi.cancelDownload(key)),
+
+  retryDownload: (key: string) =>
+    call<boolean>("download_retry", { key }, () => mockApi.retryDownload(key)),
+
+  pauseDownload: (key: string) =>
+    call<boolean>("download_pause", { key }, () => mockApi.pauseDownload(key)),
+
+  resumeDownload: (key: string) =>
+    call<boolean>("download_resume", { key }, () => mockApi.resumeDownload(key)),
+
+  pauseAllDownloads: () =>
+    call<number>("download_pause_all", undefined, mockApi.pauseAllDownloads),
+
+  resumeAllDownloads: () =>
+    call<number>("download_resume_all", undefined, mockApi.resumeAllDownloads),
+
+  cancelAllDownloads: () =>
+    call<number>("download_cancel_all", undefined, mockApi.cancelAllDownloads),
+
+  removeDownload: (key: string) =>
+    call<boolean>("download_remove", { key }, () => mockApi.removeDownload(key)),
+
+  clearDownloads: () => call<number>("download_clear", undefined, mockApi.clearDownloads),
+
+  /* ---- 工具箱 ---- */
+  sprayBuild: (payload: {
+    name: string;
+    title: string;
+    author: string;
+    width: number;
+    height: number;
+    /** RGBA 像素的 base64（canvas 导出，单帧时与 frames[0] 相同） */
+    rgba: string;
+    format: string;
+    /** VTF 文件格式版本（"7.2" / "7.3" / "7.4"，默认 7.2） */
+    version: string;
+    mipmaps: boolean;
+    shader: string;
+    translucent: boolean;
+    ignoreZ: boolean;
+    /** 动图喷漆：多帧 RGBA 的 base64 数组（按帧顺序），静态时为空或只含单帧 */
+    animated: boolean;
+    frameRate: number;
+    frames: string[];
+    /** 封面 JPEG 的 base64，空串表示不生成 addonimage.jpg */
+    cover: string;
+    /** 是否生成材质 .vmt；false 时只输出 .vtf */
+    vmt: boolean;
+    /** "vpk" 打成 mod 进库；"files" 只写 VTF + VMT */
+    mode: "vpk" | "files";
+    /** 导出目录（绝对路径）：files 模式必填；vpk 模式填了则只导出、不进库 */
+    outDir: string | null;
+    libraryId?: string | null;
+    fileName: string;
+  }) => call<SprayResult>("spray_build", { req: payload }, () => mockApi.sprayBuild(payload)),
+
+  /** 预览用：只算 VMT 文本与预估大小，不上传像素 */
+  sprayPlan: (payload: {
+    name: string;
+    title: string;
+    author: string;
+    width: number;
+    height: number;
+    format: string;
+    /** VTF 文件格式版本（"7.2" / "7.3" / "7.4"，默认 7.2） */
+    version: string;
+    mipmaps: boolean;
+    shader: string;
+    translucent: boolean;
+    ignoreZ: boolean;
+    animated: boolean;
+    frameRate: number;
+    frameCount: number;
+    /** 封面字节数（前端知道 JPEG 实际大小），0 表示不生成 */
+    coverBytes: number;
+    /** 是否生成材质 .vmt；false 时 vmtBytes 为 0 */
+    vmt: boolean;
+  }) => call<SprayPlan>("spray_plan", { req: payload }, () => mockApi.sprayPlan(payload)),
+
+  vpkSummary: (path: string) =>
+    call<VpkSummary>("vpk_summary", { path }, () => mockApi.vpkSummary(path)),
+
+  /** 点开包里某个文件：读内容（addoninfo.txt 会解析成键值表） */
+  vpkEntryRead: (path: string, entry: string) =>
+    call<VpkEntryView>("vpk_entry_read", { path, entry }, () =>
+      mockApi.vpkEntryRead(path, entry),
+    ),
+
+  /** 解析 VTF：磁盘文件或 VPK 内条目，返回头部字段 + mip 链 + mip0 预览 */
+  vtfInspect: (source: VtfSource) =>
+    call<VtfInfo>("vtf_inspect", { source }, () => mockApi.vtfInspect(source)),
+
+  /** 换 mip 层 / 帧时单独取预览（不重算整个头部） */
+  vtfPreview: (source: VtfSource, level: number, frame: number) =>
+    call<VtfPreview>("vtf_preview", { source, level, frame }, () =>
+      mockApi.vtfPreview(source, level, frame),
+    ),
+
+  vpkExtract: (path: string, outDir: string) =>
+    call<{ files: number; bytes: number; outDir: string }>(
+      "vpk_extract",
+      { path, outDir },
+      () => mockApi.vpkExtract(path, outDir),
+    ),
+
+  vpkPack: (dir: string, outPath: string) =>
+    call<{ files: number; bytes: number; outPath: string }>(
+      "vpk_pack",
+      { dir, outPath },
+      () => mockApi.vpkPack(dir, outPath),
+    ),
+
+  /* ---- 网络 ---- */
+  setDownloadThreads: (threads: number) =>
+    call<number>("download_threads_set", { threads }, () => mockApi.setDownloadThreads(threads)),
+
+  /** 同时下载几条任务（1~5），与单任务的分块线程数是两回事 */
+  setDownloadConcurrency: (count: number) =>
+    call<number>("download_concurrency_set", { count }, () =>
+      mockApi.setDownloadConcurrency(count),
+    ),
+
+  /** 下载完成后是否校验 VPK（目录树 + CRC32） */
+  setDownloadVerify: (enabled: boolean) =>
+    call<boolean>("download_verify_set", { enabled }, () =>
+      mockApi.setDownloadVerify(enabled),
+    ),
+
+  setProxy: (proxy: string) =>
+    call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
+
+  /** 下载 MOD 本身是否走代理（关掉 = CDN 直连） */
+  setDownloadProxy: (enabled: boolean) =>
+    call<boolean>("download_proxy_set", { enabled }, () =>
+      mockApi.setDownloadProxy(enabled),
+    ),
+
+  /** 下载任务状态提醒（桌面右下角小窗） */
+  setNotifications: (enabled: boolean) =>
+    call<boolean>("notifications_set", { enabled }, () =>
+      mockApi.setNotifications(enabled),
+    ),
+
+  /** 探测 Windows 系统代理；没有就返回 null（应用会直连） */
+  detectProxy: () =>
+    call<string | null>("proxy_detect", undefined, () => mockApi.detectProxy()),
+
+  /* ---- 调试模式 ---- */
+  setDebugMode: (on: boolean) =>
+    call<boolean>("debug_mode_set", { on }, () => mockApi.setDebugMode(on)),
+
+  debugLogs: (limit = 600) =>
+    call<DebugLogLine[]>("debug_logs", { limit }, () => mockApi.debugLogs(limit)),
+
+  debugClear: () => call<void>("debug_clear", undefined, () => mockApi.debugClear()),
+
+  debugWindowOpen: () =>
+    call<boolean>("debug_window_state", undefined, () => mockApi.debugWindowOpen()),
+
+  /** 导出日志到配置目录 logs/ 下，返回文件绝对路径 */
+  debugExport: (fileName: string, content: string) =>
+    call<string>("debug_export", { fileName, content }, () =>
+      mockApi.debugExport(fileName, content),
+    ),
+
+  probeNetwork: () =>
+    call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),
+
+  /* ---- 浏览器扩展联动 ---- */
+  /** 取走还没被显示的深链提示（冷启动时后端比界面先收到链接） */
+  deeplinkTake: () =>
+    call<DeeplinkNotice | null>("deeplink_take", undefined, async () => null),
+
+  deeplinkStatus: () =>
+    call<DeeplinkStatus>(
+      "deeplink_status",
+      undefined,
+      async () => ({ command: null, exe: "", matchesCurrent: false }),
+    ),
+
+  /** 把 saferoom:// 重新指到当前 exe（启动时已自动做过，这里是手动兜底） */
+  deeplinkRegister: () =>
+    call<DeeplinkStatus>("deeplink_register", undefined, async () => ({
+      command: null,
+      exe: "",
+      matchesCurrent: false,
+    })),
+
+  /** 手动喂一条链接，和浏览器点按钮走同一条路径 */
+  deeplinkOpen: (url: string) =>
+    call<DeeplinkNotice>("deeplink_open", { url }, async () => ({
+      workshopId: "",
+      ok: false,
+      title: null,
+      error: "浏览器预览模式下无法联动本机应用",
+    })),
+};

@@ -1,0 +1,701 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import type { CSSProperties } from "vue";
+import { api } from "@/api";
+import { useLibrary } from "@/composables/useLibrary";
+import { translateTag } from "@/tags";
+import type { ModEntry } from "@/types";
+import { basename, formatBytes, formatDate, hueOf } from "@/utils";
+import Icon from "./Icon.vue";
+import ToggleSwitch from "./ToggleSwitch.vue";
+
+/**
+ * 分栏表格：名称 / 体积 / 标签 / 状态 / 优先级。
+ *
+ * 行点击由父组件统一打开右侧抽屉；行内只处理「重命名」「启停」「上下移动」，
+ * 这些按钮都 @click.stop，避免误触抽屉。
+ */
+const props = defineProps<{
+  mods: ModEntry[];
+  /** 优先级编辑模式：显示上下移动按钮 */
+  priorityMode: boolean;
+  /** 允许拖拽排序（只在没筛选、且处于优先级编辑模式时为 true） */
+  dragEnabled: boolean;
+  tagLang: "zh" | "en";
+}>();
+
+const emit = defineEmits<{
+  (e: "open", mod: ModEntry): void;
+  (e: "toggle", mod: ModEntry): void;
+  (e: "rename", mod: ModEntry, title: string | null): void;
+  (e: "move", mod: ModEntry, delta: number): void;
+  (e: "reorder", order: string[]): void;
+  (e: "delete", mod: ModEntry): void;
+}>();
+
+const { activeId, isBusy, displayTitle } = useLibrary();
+
+/* ---------- 封面（串行排队加载，避免一次几百个 IPC 请求把界面卡住） ---------- */
+
+const covers = ref<Record<string, string | null>>({});
+const queue: string[] = [];
+let pumping = false;
+
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  while (queue.length) {
+    const name = queue.shift();
+    if (!name || name in covers.value) continue;
+    const mod = props.mods.find((m) => m.fileName === name);
+    if (!mod || !mod.hasImage || !mod.valid) {
+      covers.value = { ...covers.value, [name]: null };
+      continue;
+    }
+    try {
+      const image = await api.image(activeId.value ?? "", name);
+      covers.value = { ...covers.value, [name]: image };
+    } catch {
+      covers.value = { ...covers.value, [name]: null };
+    }
+  }
+  pumping = false;
+}
+
+watch(
+  () => props.mods.map((m) => m.fileName).join("|"),
+  () => {
+    for (const mod of props.mods) {
+      if (!(mod.fileName in covers.value)) queue.push(mod.fileName);
+    }
+    void pump();
+  },
+  { immediate: true },
+);
+
+onMounted(() => {
+  for (const mod of props.mods) {
+    if (!(mod.fileName in covers.value)) queue.push(mod.fileName);
+  }
+  void pump();
+});
+
+/* ---------- 行内重命名 ---------- */
+
+const editingName = ref<string | null>(null);
+const draft = ref("");
+
+function startRename(mod: ModEntry) {
+  editingName.value = mod.fileName;
+  draft.value = displayTitle(mod);
+  // ref 在 v-for 里会变成数组，直接按类名找当前那个输入框更稳
+  requestAnimationFrame(() => {
+    const input = document.querySelector<HTMLInputElement>(".rename-input");
+    input?.focus();
+    input?.select();
+  });
+}
+
+function cancelRename() {
+  editingName.value = null;
+  draft.value = "";
+}
+
+function commitRename(mod: ModEntry) {
+  if (editingName.value !== mod.fileName) return;
+  const next = draft.value.trim();
+  // 与原名一致 ⇒ 当作恢复默认，避免 meta 里存一份完全相同的自定义名
+  emit("rename", mod, !next || next === mod.title ? null : next);
+  cancelRename();
+}
+
+/* ---------- 展示辅助 ---------- */
+
+function coverStyle(mod: ModEntry): CSSProperties {
+  return { "--hue": String(hueOf(displayTitle(mod) || mod.fileName)) } as CSSProperties;
+}
+
+function initialOf(mod: ModEntry): string {
+  return (displayTitle(mod).trim()[0] || "?").toUpperCase();
+}
+
+function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
+  return (mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, props.tagLang) }));
+}
+
+function rankOf(mod: ModEntry): number | null {
+  return mod.priorityRank ?? null;
+}
+
+const showRank = computed(() => props.priorityMode);
+
+/* ---------- 拖拽排序（优先级编辑模式下按住行上下拖） ---------- */
+
+const dragIndex = ref<number | null>(null);
+const dropIndex = ref<number | null>(null);
+
+function onRowClick(mod: ModEntry) {
+  // 编辑优先级时点行只是在选位置，不该弹详情挡在前面
+  if (props.priorityMode) return;
+  emit("open", mod);
+}
+
+function onDragStart(index: number, event: DragEvent) {
+  if (!props.dragEnabled) return;
+  dragIndex.value = index;
+  dropIndex.value = null;
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = "move";
+    // 某些 WebView 不设数据就不给拖
+    event.dataTransfer.setData("text/plain", String(index));
+  }
+}
+
+function onDragOver(index: number, event: DragEvent) {
+  if (!props.dragEnabled || dragIndex.value === null) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  if (dropIndex.value !== index) dropIndex.value = index;
+}
+
+function onDrop(index: number, event: DragEvent) {
+  if (!props.dragEnabled) return;
+  event.preventDefault();
+  const from = dragIndex.value;
+  dragIndex.value = null;
+  dropIndex.value = null;
+  if (from === null || from === index) return;
+  const order = props.mods.map((m) => m.fileName);
+  const [moved] = order.splice(from, 1);
+  order.splice(index, 0, moved);
+  emit("reorder", order);
+}
+
+function onDragEnd() {
+  dragIndex.value = null;
+  dropIndex.value = null;
+}
+</script>
+
+<template>
+  <div class="table" :class="{ 'prio-mode': showRank }">
+    <div class="head-row">
+      <div class="cell">MOD 名称</div>
+      <div class="cell col-size">体积</div>
+      <div class="cell col-tags">标签</div>
+      <div class="cell col-state">状态</div>
+      <div class="cell col-rank">加载顺序</div>
+      <div class="cell col-act" />
+    </div>
+
+    <div
+      v-for="(mod, index) in mods"
+      :key="mod.fileName"
+      class="row"
+      :class="{
+        off: !mod.enabled,
+        invalid: !mod.valid,
+        editing: editingName === mod.fileName,
+        draggable: dragEnabled,
+        dragging: dragIndex === index,
+        'drop-target': dropIndex === index && dragIndex !== index,
+      }"
+      :draggable="dragEnabled"
+      tabindex="0"
+      role="button"
+      :aria-label="displayTitle(mod)"
+      @click="onRowClick(mod)"
+      @keydown.enter.prevent="onRowClick(mod)"
+      @dragstart="onDragStart(index, $event)"
+      @dragover="onDragOver(index, $event)"
+      @drop="onDrop(index, $event)"
+      @dragend="onDragEnd"
+    >
+      <!-- 名称 + 作者 -->
+      <div class="cell name-cell">
+        <span class="cover" :style="coverStyle(mod)">
+          <img v-if="covers[mod.fileName]" :src="covers[mod.fileName]!" :alt="displayTitle(mod)" loading="lazy" />
+          <span v-else class="cover-initial">{{ initialOf(mod) }}</span>
+        </span>
+
+        <span class="name-text">
+          <span class="name-line">
+            <input
+              v-if="editingName === mod.fileName"
+              v-model="draft"
+              class="rename-input"
+              spellcheck="false"
+              @click.stop
+              @keydown.enter.stop.prevent="commitRename(mod)"
+              @keydown.esc.stop.prevent="cancelRename()"
+              @blur="commitRename(mod)"
+            />
+            <template v-else>
+              <span class="name" :title="displayTitle(mod)">{{ displayTitle(mod) }}</span>
+              <span v-if="mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
+              <span v-if="mod.isWorkshop" class="mini workshop">WORKSHOP</span>
+              <span v-if="!mod.valid" class="mini danger">无法解析</span>
+            </template>
+          </span>
+          <span class="name-sub">
+            <Icon name="user" :size="10" />
+            <span class="ellipsis">{{ mod.author || basename(mod.fileName) }}</span>
+            <!-- 工坊 MOD 显示「发表时间」：本地文件的修改时间会被下载/复制改掉，不能代表出品时间 -->
+            <template v-if="mod.publishedAt">
+              <span class="dot">·</span>
+              <Icon name="clock" :size="10" />
+              <span :title="`工坊发表时间：${formatDate(mod.publishedAt)}`">
+                {{ formatDate(mod.publishedAt) }}
+              </span>
+            </template>
+            <template v-if="mod.customTitle">
+              <span class="dot">·</span>
+              <span class="ellipsis original" :title="mod.title">原名 {{ mod.title }}</span>
+            </template>
+          </span>
+        </span>
+      </div>
+
+      <!-- 体积 -->
+      <div class="cell col-size num">{{ formatBytes(mod.sizeBytes) }}</div>
+
+      <!-- 标签 -->
+      <div class="cell col-tags">
+        <div class="tag-wrap">
+          <span v-for="tag in tagsOf(mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+            {{ tag.label }}
+          </span>
+          <span v-if="mod.tags.length > 2" class="tag more" :title="tagsOf(mod).slice(2).map((t) => t.label).join('、')">
+            +{{ mod.tags.length - 2 }}
+          </span>
+          <span v-if="!mod.tags.length" class="faint">—</span>
+        </div>
+      </div>
+
+      <!-- 状态 -->
+      <div class="cell col-state" @click.stop>
+        <span class="state" :class="{ on: mod.enabled }">{{ mod.enabled ? "已启用" : "已禁用" }}</span>
+        <ToggleSwitch :model-value="mod.enabled" :busy="isBusy(mod.fileName)" @update:model-value="emit('toggle', mod)" />
+      </div>
+
+      <!-- 加载顺序 -->
+      <div class="cell col-rank" @click.stop>
+        <div v-if="showRank" class="rank-ctrl">
+          <span class="rank-num">{{ rankOf(mod) === null ? "—" : rankOf(mod)! + 1 }}</span>
+          <button
+            class="rank-btn"
+            title="提高加载优先级（前移）"
+            :disabled="index === 0"
+            @click="emit('move', mod, -1)"
+          >
+            <Icon name="arrowUp" :size="12" />
+          </button>
+          <button
+            class="rank-btn"
+            title="降低加载优先级（后移）"
+            :disabled="index === mods.length - 1"
+            @click="emit('move', mod, 1)"
+          >
+            <Icon name="arrowDown" :size="12" />
+          </button>
+        </div>
+        <span v-else class="rank-plain">
+          {{ rankOf(mod) === null ? "默认" : `#${rankOf(mod)! + 1}` }}
+        </span>
+      </div>
+
+      <!-- 操作 -->
+      <div class="cell col-act" @click.stop>
+        <button class="icon-btn" title="重命名" @click="startRename(mod)">
+          <Icon name="pencil" :size="13" />
+        </button>
+        <button class="icon-btn" title="查看详情" @click="emit('open', mod)">
+          <Icon name="info" :size="13" />
+        </button>
+        <button class="icon-btn danger" title="删除" @click="emit('delete', mod)">
+          <Icon name="trash" :size="13" />
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.table {
+  --cols: minmax(0, 1fr) 74px 150px 102px 78px 62px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.head-row,
+.row {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+}
+
+.head-row {
+  height: 32px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: 10.5px;
+  letter-spacing: 0.6px;
+  color: var(--text-3);
+}
+
+.row {
+  min-height: 48px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--line-soft);
+  cursor: pointer;
+  outline: none;
+  transition: background 0.13s;
+}
+
+.row:last-child {
+  border-bottom: none;
+}
+
+/* 优先级编辑模式：整行可以按住拖动 */
+.row.draggable {
+  cursor: grab;
+  user-select: none;
+}
+
+.row.draggable:active {
+  cursor: grabbing;
+}
+
+.row.dragging {
+  opacity: 0.45;
+  background: var(--fill);
+}
+
+/* 拖到哪一行就用一条强调色横线标出落点 */
+.row.drop-target {
+  box-shadow: inset 0 2px 0 var(--accent);
+  background: var(--seg-active-bg);
+}
+
+.row:hover,
+.row:focus-visible {
+  background: var(--panel-2);
+}
+
+.row.off .name,
+.row.off .cover {
+  opacity: 0.72;
+}
+
+.row.invalid {
+  box-shadow: inset 3px 0 0 var(--danger);
+}
+
+.row.editing {
+  background: var(--accent-soft);
+}
+
+.cell {
+  min-width: 0;
+}
+
+/* ---------- 名称 ---------- */
+
+.name-cell {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.cover {
+  position: relative;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  color: var(--thumb-initial);
+  font-size: 13px;
+  font-weight: 700;
+  background:
+    radial-gradient(
+      120% 120% at 20% 0%,
+      hsl(var(--hue, 0) var(--thumb-sat-1) var(--thumb-l1)) 0%,
+      hsl(calc(var(--hue, 0) + 30) var(--thumb-sat-2) var(--thumb-l2)) 55%,
+      var(--thumb-base) 100%
+    );
+}
+
+.cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.name-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.name-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* 名称吃掉剩余空间，别被右侧徽章挤成一个字 */
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.name-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  min-width: 0;
+  /* 名称列被窗口宽度压窄时，作者/日期必须横着省略，不能各自折行 ——
+     否则「2026-11-11 00:03」会竖着堆三行，整行高度被撑爆 */
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.name-sub .original {
+  max-width: 52%;
+  opacity: 0.85;
+}
+
+.dot {
+  opacity: 0.5;
+}
+
+.rename-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-line);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  outline: none;
+}
+
+/* ---------- 其它列 ---------- */
+
+.num {
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.tag-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tag {
+  flex: 0 1 auto;
+  max-width: 74px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.tag.more {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.col-state {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.state {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.state.on {
+  color: var(--ok-text);
+}
+
+.rank-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.rank-num {
+  width: 20px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.rank-btn {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-2);
+}
+
+.rank-btn:hover:not(:disabled) {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.rank-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.rank-plain {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.col-act {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.icon-btn {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.14s, color 0.14s, background 0.14s;
+}
+
+.row:hover .icon-btn,
+.row:focus-within .icon-btn,
+.row.editing .icon-btn {
+  opacity: 1;
+}
+
+.icon-btn:hover {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.mini {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  border: 1px solid var(--border);
+  background: var(--fill);
+  color: var(--text-3);
+}
+
+.mini.workshop {
+  color: var(--info-text);
+  background: var(--info-soft);
+  border-color: var(--info-line);
+}
+
+.mini.custom {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.mini.danger {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  letter-spacing: 0;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* 窄窗口先砍标签列，再砍加载顺序列，保证名称不被挤没 */
+@media (max-width: 1180px) {
+  .table {
+    --cols: minmax(0, 1fr) 70px 88px 92px 78px 62px;
+  }
+
+  .row .col-tags .tag:nth-child(2) {
+    display: none;
+  }
+}
+
+/* 再窄一档先砍「加载顺序」：1100 左右名称列只剩一百多像素，
+   会被 WORKSHOP 徽章吃光，标题显示成一个字母 */
+@media (max-width: 1160px) {
+  .table {
+    --cols: minmax(0, 1fr) 70px 88px 78px 62px;
+  }
+
+  .col-rank {
+    display: none;
+  }
+}
+
+@media (max-width: 1040px) {
+  .table {
+    --cols: minmax(0, 1fr) 70px 92px 62px;
+  }
+
+  .col-tags,
+  .col-rank {
+    display: none;
+  }
+}
+</style>

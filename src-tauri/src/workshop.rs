@@ -1,0 +1,2453 @@
+//! Steam 创意工坊：链接解析、物品详情、下载到库。
+//!
+//! 下载路径只有「快 → 慢」两级，不再依赖 SteamCMD：
+//! 1. 玩家已经在浏览器订阅过，游戏缓存里就有这份内容，直接复制；
+//! 2. **CDN 直链 + 分块并发**：`GetPublishedFileDetails` 返回的 `file_url`
+//!    就是 `https://cdn.steamusercontent.com/ugc/...` 直链（匿名、无需登录）。
+//!    CDN 是 GCS 后端，支持 `Range`，实测 4 并发比单线程快 2~3 倍。
+//!
+//! 元数据走 `ISteamRemoteStorage/GetPublishedFileDetails`，不需要 API key。
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::error::{AppError, AppResult};
+use crate::l4d2::locator;
+use crate::l4d2::vpk::VpkArchive;
+use crate::settings::{Settings, MAX_DOWNLOAD_THREADS};
+
+/// L4D2 的 app id
+pub const APP_ID: &str = "550";
+const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
+const MAX_DESC_CHARS: usize = 1200;
+/// 探测连通性用的真实物品（L4D2 工坊，公开可见）
+const PROBE_ITEM_ID: &str = "3727233094";
+/// 小于这个体积不值得分块（线程启动开销比省下的时间还大）
+const MIN_PARALLEL_SIZE: u64 = 3 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkshopItem {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub author_steam_id: String,
+    pub author_name: Option<String>,
+    pub preview_url: Option<String>,
+    pub file_size: u64,
+    pub time_created: u64,
+    pub time_updated: u64,
+    pub tags: Vec<String>,
+    pub subscriptions: u64,
+    pub favorited: u64,
+    pub views: u64,
+    pub filename: Option<String>,
+    /// UGC 内容 id（`hcontent_file`），拼 `GetUGCFileDetails` 直链时用
+    pub ugc_id: Option<String>,
+    /// CDN 直链，通常形如 `https://cdn.steamusercontent.com/ugc/<ugc>/<sha>/`
+    pub file_url: Option<String>,
+    pub banned: bool,
+    /// 本地已有这份内容时的说明（游戏缓存 / 目标库）
+    pub local_state: Option<String>,
+    /// 接口返回的**完整字段**（未截断），用于在界面「全部字段」里展示 API 返回的一切。
+    pub raw: serde_json::Value,
+    /// 工坊网页（steamcommunity.com）里抓到的中文标题；取不到则 `None`，界面回退到 `title`。
+    pub cn_title: Option<String>,
+    /// 工坊网页里抓到的中文简介（已转纯文本）。
+    pub cn_description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadReport {
+    pub id: String,
+    /// game-cache / cdn
+    pub source: String,
+    /// 实际使用的并发连接数（game-cache 恒为 0）
+    pub threads: u32,
+    pub library_id: String,
+    pub library_path: String,
+    pub files: Vec<String>,
+    pub elapsed_ms: u64,
+    /// 是否做过 VPK 完整性校验（结构 + CRC）。前端据此显示「已校验」
+    pub verified: bool,
+}
+
+/// 单个下载线程（一个 Range 分块）的实时进度。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkProgress {
+    /// 线程编号，0 基
+    pub index: u32,
+    /// 负责区间的起止字节（含两端）
+    pub start: u64,
+    pub end: u64,
+    /// 该线程已写入的字节数
+    pub done: u64,
+    /// 该线程瞬时速度（字节/秒），采样间隔太短时为 0
+    pub speed: u64,
+    /// waiting / running / retrying / done
+    pub status: String,
+}
+
+impl ChunkProgress {
+    pub fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start) + 1
+    }
+}
+
+/// 按 `fetch_parallel` 的分块规则生成各线程的初始槽位（都已下 0 字节）。
+/// 抽成纯函数是为了让「分段进度条的段宽」和「实际 Range 区间」共用同一套计算。
+pub fn chunk_ranges(total: u64, threads: u32) -> Vec<ChunkProgress> {
+    let count = threads.max(1) as u64;
+    let size = total.max(1);
+    let len = (size + count - 1) / count;
+    (0..count)
+        .filter_map(|i| {
+            let start = i * len;
+            if start >= size {
+                return None;
+            }
+            let end = (start + len).min(size) - 1;
+            Some(ChunkProgress {
+                index: i as u32,
+                start,
+                end,
+                done: 0,
+                speed: 0,
+                status: "waiting".to_string(),
+            })
+        })
+        .collect()
+}
+
+/// 把各线程的原子计数快照转成可序列化的分块进度。
+/// `prev` 是上次采样的槽位值，`elapsed` 是间隔秒数；`sample=false` 时不算速度。
+fn chunk_snapshot(
+    total: u64,
+    threads: u32,
+    slots: &[u64],
+    prev: &[u64],
+    elapsed: f64,
+    sample: bool,
+) -> Vec<ChunkProgress> {
+    let ranges = chunk_ranges(total, threads);
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, cur)| {
+            let seg = ranges.get(i)?;
+            let size = seg.len();
+            let before = prev.get(i).copied().unwrap_or(0);
+            let status = if *cur >= size {
+                "done"
+            } else if *cur < before {
+                // 分块重连会把槽位清零，界面上要能看出这条线程在重试
+                "retrying"
+            } else if *cur > 0 {
+                "running"
+            } else {
+                "waiting"
+            };
+            let speed = if sample && *cur >= before {
+                ((*cur - before) as f64 / elapsed) as u64
+            } else {
+                0
+            };
+            Some(ChunkProgress {
+                index: seg.index,
+                start: seg.start,
+                end: seg.end,
+                done: *cur,
+                speed,
+                status: status.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// 一次进度推送携带的分线程快照。非下载阶段传 `default()`。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgressSnapshot {
+    /// 实际并发连接数（0 表示还没开始分块）
+    pub threads: u32,
+    pub chunks: Vec<ChunkProgress>,
+    /// 结构化字节数：优先于从文案里解析
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// 这条任务走 CDN 时实际用的代理（`None` = 直连）。
+    /// 只在开始分块下载那一刻填一次，界面据此在任务名后面挂「代理」标签。
+    pub proxy: Option<String>,
+}
+
+/// 下载阶段回调：`(阶段, 百分比, 文案, 分线程快照)`。
+///
+/// 抽成回调而不是直接收 `AppHandle`：下载逻辑既可以被「下载队列」用，
+/// 也可以在测试里跑，不必依赖 Tauri 运行时。
+pub type PhaseReporter = Arc<dyn Fn(&str, Option<f32>, &str, &ProgressSnapshot) + Send + Sync>;
+
+/// 取消标记。
+pub type CancelFlag = Arc<AtomicBool>;
+
+/// 暂停标记。和取消分开：取消要删半成品，暂停必须留着，恢复时按偏移接着下。
+pub type PauseFlag = Arc<AtomicBool>;
+
+/// 下载的正常结局。暂停不是错误 —— 它得把「每块已经下了多少」带回队列，
+/// 下次从这里续上，所以用返回值而不是 `Err` 表达。
+#[derive(Debug)]
+pub enum DownloadOutcome {
+    Done(DownloadReport),
+    Paused { offsets: Vec<u64>, part: PathBuf },
+}
+
+/// 单次抓取（分块或流式）的中间结局。
+enum FetchState {
+    Complete,
+    /// 暂停时各块的已下载字节数
+    Paused(Vec<u64>),
+}
+
+pub fn check_cancel(cancel: &CancelFlag) -> AppResult<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(AppError::Canceled);
+    }
+    Ok(())
+}
+
+fn is_paused(pause: Option<&PauseFlag>) -> bool {
+    pause.map(|p| p.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+/// 从各种工坊链接里抠出物品 id：
+/// - `https://steamcommunity.com/sharedfiles/filedetails/?id=123`
+/// - `https://steamcommunity.com/workshop/filedetails/?id=123&searchtext=xxx`
+/// - `steam://url/CommunityFilePage/123`
+/// - 纯数字 `123`
+pub fn parse_id(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        return Some(raw.to_string());
+    }
+
+    // ?id= 或 &id=
+    for key in ["?id=", "&id="] {
+        if let Some(pos) = raw.find(key) {
+            let rest = &raw[pos + key.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+
+    // steam://url/CommunityFilePage/123
+    if let Some(pos) = raw.find("CommunityFilePage/") {
+        let rest = &raw[pos + "CommunityFilePage/".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return Some(digits);
+        }
+    }
+
+    // 末尾一段纯数字（兼容某些分享链接）
+    let tail: String = raw
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    (!tail.is_empty()).then_some(tail)
+}
+
+fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
+    // 连接超时必须短：Steam 接口在部分网络下会被丢包/被墙，
+    // 不设 connect 超时会让界面一直转圈（总 timeout 覆盖不到连接建立阶段）。
+    // 整体给 15s：实测这条链路会突然「连上了但不回包」，10s 容易被误判成不可达。
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout(Duration::from_secs(15))
+        .user_agent("l4d2-mod-manager/0.1");
+
+    if let Some(url) = resolve_proxy(proxy)? {
+        let parsed = ureq::Proxy::new(&url)
+            .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
+        builder = builder.proxy(parsed);
+    }
+
+    Ok(builder.build())
+}
+
+/// 实际使用的代理地址：手填的优先（填错要报错），没填就跟着系统代理走。
+///
+/// 为什么要跟系统代理：`steamcommunity.com` 在很多国内网络下 DNS 被污染，
+/// 但用户浏览器里的 Clash / v2rayN 早就开着系统代理了。应用若只认自己的配置，
+/// 就会出现「浏览器能打开工坊页面、这里却拿不到作者昵称」的割裂。
+pub fn resolve_proxy(explicit: Option<&str>) -> AppResult<Option<String>> {
+    let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) else {
+        // 单测跑的是 `127.0.0.1` 上的本地 HTTP 服务，ureq 没有 NO_PROXY 这回事，
+        // 套上系统代理只会被转发出去换回一个 502；测试态一律直连。
+        if cfg!(test) {
+            return Ok(None);
+        }
+        // 自动探测失败就当直连：系统里残留一个坏配置，不该让应用彻底上不了网
+        return Ok(system_proxy());
+    };
+    validate_proxy(raw).map(Some)
+}
+
+/// Windows 系统代理（「Internet 选项 → 连接 → 局域网设置」里那一份）。
+///
+/// Clash / v2rayN 打开「系统代理」时写的就是这里，所以能免费蹭上用户已经在用的代理。
+#[cfg(windows)]
+pub fn system_proxy() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled = key.get_value::<u32, _>("ProxyEnable").unwrap_or(0);
+    if enabled == 0 {
+        return None;
+    }
+    // ProxyServer 可能是 `127.0.0.1:7897`，也可能是 `http=...;https=...;socks=...`
+    let raw: String = key.get_value("ProxyServer").ok()?;
+    pick_http_proxy(&raw)
+}
+
+#[cfg(not(windows))]
+pub fn system_proxy() -> Option<String> {
+    None
+}
+
+/// 从 `ProxyServer` 里挑出能用的 HTTP 代理；挑不出来就返回 None（当直连）。
+fn pick_http_proxy(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let chosen = if raw.contains('=') {
+        let mut http: Option<String> = None;
+        let mut https: Option<String> = None;
+        for part in raw.split(';') {
+            let Some((scheme, value)) = part.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            match scheme.trim().to_ascii_lowercase().as_str() {
+                "http" => http = Some(value.to_string()),
+                "https" => https = Some(value.to_string()),
+                _ => {}
+            }
+        }
+        https.or(http)?
+    } else {
+        raw.to_string()
+    };
+
+    // ureq 只支持 HTTP 代理，`socks5://...` 这种直接放弃
+    if chosen.to_ascii_lowercase().starts_with("socks") {
+        return None;
+    }
+    validate_proxy(&chosen).ok()
+}
+
+/// 允许用户只填 `127.0.0.1:7890`
+fn normalize_proxy(raw: &str, default_scheme: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("{default_scheme}://{trimmed}")
+    }
+}
+
+/// 校验并归一化代理地址。
+///
+/// `ureq::Proxy::new` 对 `abc` 这种字符串也会放行（它会当成主机名、端口默认 80），
+/// 光靠它校验等于没校验。这里额外要求「显式端口」——代理几乎不可能是 80 端口，
+/// 少了端口基本就是漏打或粘贴错了。
+fn validate_proxy(raw: &str) -> AppResult<String> {
+    validate_addr(raw, &["http://", "https://"], "http", "http")
+}
+
+/// SOCKS5 走同一套校验，只是允许的 scheme 和默认前缀不同。
+fn validate_socks5(raw: &str) -> AppResult<String> {
+    validate_addr(
+        raw,
+        &["socks5://", "socks5h://", "socks4://", "socks4a://"],
+        "socks5",
+        "socks5",
+    )
+}
+
+fn validate_addr(
+    raw: &str,
+    schemes: &[&str],
+    scheme_name: &str,
+    default_scheme: &str,
+) -> AppResult<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Proxy("地址为空".to_string()));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::Proxy(format!("地址里不能有空格：{trimmed}")));
+    }
+
+    let url = normalize_proxy(trimmed, default_scheme);
+    let lower = url.to_ascii_lowercase();
+    if !schemes.iter().any(|s| lower.starts_with(s)) {
+        return Err(AppError::Proxy(format!(
+            "只支持 {scheme_name}，例如 127.0.0.1:7890（收到的是 {trimmed}）"
+        )));
+    }
+
+    let hostport = url
+        .splitn(2, "://")
+        .nth(1)
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    // 带账号密码时先切掉 `user:pass@`，否则主机名里会混进密码
+    let hostport = hostport.rsplit_once('@').map_or(hostport, |(_, rest)| rest);
+    // IPv6 是 [::1]:7890，从右边切冒号刚好能避开地址里的冒号
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (hostport, None),
+    };
+    if host.is_empty() {
+        return Err(AppError::Proxy(format!("缺少主机名：{url}")));
+    }
+    let Some(port) = port else {
+        return Err(AppError::Proxy(format!(
+            "要写端口，例如 127.0.0.1:7890（收到的是 {trimmed}）"
+        )));
+    };
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => {
+            return Err(AppError::Proxy(format!("端口不合法：{port}")));
+        }
+        Ok(_) => {}
+    }
+
+    // 最后再让 ureq 自己解析一遍，避免放过它不支持的写法
+    ureq::Proxy::new(&url).map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
+    Ok(url)
+}
+
+/// 保存前先校验代理地址格式。
+pub fn check_proxy(raw: &str) -> AppResult<()> {
+    validate_proxy(raw).map(|_| ())
+}
+
+/// 校验 SOCKS5 地址，返回归一化后的写法（`127.0.0.1:7890` → `socks5://127.0.0.1:7890`）。
+pub fn check_socks5(raw: &str) -> AppResult<String> {
+    validate_socks5(raw)
+}
+
+/// 进程内的 SOCKS5 配置。
+///
+/// 服务器搜索链路（`servers::api_agent`）拿不到 Tauri `State`，过去是直接摸系统
+/// 注册表；这里同样放一个进程级槽位，设置保存后立刻生效，不用重启应用。
+static SOCKS5: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+
+fn socks5_slot() -> &'static std::sync::Mutex<Option<String>> {
+    SOCKS5.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 设置（或清空）SOCKS5 代理；`None` / 空串表示不走 SOCKS5。
+pub fn set_socks5(value: Option<String>) {
+    let next = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    if let Ok(mut slot) = socks5_slot().lock() {
+        *slot = next;
+    }
+}
+
+/// 当前生效的 SOCKS5 地址（None 表示没配，走 HTTP / 系统代理）。
+pub fn resolve_socks5() -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    socks5_slot().lock().ok().and_then(|slot| slot.clone())
+}
+
+/// 把网络错误收敛成一句能读的话：折叠 ureq 的重复前缀，并截断过长的系统错误。
+fn clean_detail(e: impl std::fmt::Display) -> String {
+    // ureq 会把 Transport 错误套两层，Display 出来就是
+    // "<url>: Network Error: Network Error: <真实原因>"，
+    // 前缀清不掉（不在开头），直接把重复段折叠掉。
+    let mut detail = e.to_string();
+    while detail.contains("Network Error: Network Error:") {
+        detail = detail.replace("Network Error: Network Error:", "Network Error:");
+    }
+    let raw = detail.trim();
+    // 技术细节留给排查用，但别让它把对话框撑成一屏
+    let mut out: String = raw.chars().take(180).collect();
+    if raw.chars().count() > 180 {
+        out.push('…');
+    }
+    out
+}
+
+fn net_hint(e: impl std::fmt::Display) -> String {
+    // 结论和该做什么放前面，原始错误放括号里
+    format!(
+        "无法连接 Steam 接口。如果本机需要代理才能访问 Steam，\
+         请到「设置 → 网络代理」里填写代理地址后重试。（{}）",
+        clean_detail(e)
+    )
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// 测试 Steam 接口连通性（顺带验证代理是否可用）。
+///
+/// 判定标准是「能不能拿到 Steam 的 HTTP 响应」，而不是「这次请求是否 200」：
+/// 之前的实现拿 `publishedfileids[0]=0` 去探测，Steam 直接回 400，
+/// 于是网络明明通畅也会被报成「连接失败」，把一个正常网络吓成故障。
+pub fn probe(settings: &Settings) -> ProbeResult {
+    let started = Instant::now();
+    let agent = match agent(settings.proxy.as_deref()) {
+        Ok(a) => a,
+        Err(err) => {
+            return ProbeResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("代理配置不可用：{err}"),
+            };
+        }
+    };
+
+    // 用一个真实存在的 L4D2 工坊物品探测；即使它将来被删除，
+    // 只要接口返回 200（result=9），也仍然是「可达」。
+    let form = [("itemcount", "1"), ("publishedfileids[0]", PROBE_ITEM_ID)];
+    crate::logs::net("http", format!("→ POST {API_URL}（连通性探测）"));
+    crate::logs::net(
+        "http",
+        format!("  入参 · itemcount=1 · publishedfileids[0]={PROBE_ITEM_ID}"),
+    );
+    let outcome = match agent.post(API_URL).send_form(&form) {
+        Ok(resp) => {
+            let status = resp.status();
+            let text = resp.into_string().unwrap_or_default();
+            crate::logs::net(
+                "http",
+                format!(
+                    "← {} {} · {}ms · {} 字节",
+                    status,
+                    status_text(status),
+                    started.elapsed().as_millis(),
+                    text.len()
+                ),
+            );
+            crate::logs::net("http", format!("  返回：{}", preview(&text, 600)));
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) => {
+                    let result = value
+                        .pointer("/response/publishedfiledetails/0/result")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(-1);
+                    if result == 1 {
+                        "Steam 接口正常，物品查询可用".to_string()
+                    } else {
+                        format!("Steam 接口可达（result={result}）")
+                    }
+                }
+                Err(_) => "Steam 接口可达".to_string(),
+            }
+        }
+        // 网络已经通了，只是这次请求被拒（400/403/429…）
+        Err(ureq::Error::Status(code, _)) => {
+            crate::logs::warn("http", format!("← {} {}", code, status_text(code)));
+            format!("Steam 接口可达（HTTP {code}）")
+        }
+        Err(err) => {
+            crate::logs::warn("http", format!("✗ 探测失败：{err}"));
+            return ProbeResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("连接失败：{}", clean_detail(err)),
+            };
+        }
+    };
+
+    ProbeResult {
+        ok: true,
+        latency_ms: started.elapsed().as_millis() as u64,
+        message: outcome,
+    }
+}
+
+/// 日志里不铺整页响应：压成一行、截到 `max` 字符，够看清关键字段又不刷屏。
+fn preview(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+/// 完整响应体（给调试窗口用）：JSON 先美化，换行保留；只有超大响应才截断，
+/// 否则一条几 KB 的响应能把整个窗口刷没。
+const MAX_BODY_CHARS: usize = 20_000;
+
+fn body_for_log(text: &str) -> String {
+    let pretty = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| serde_json::to_string_pretty(&v).ok())
+        .unwrap_or_else(|| text.to_string());
+    let len = pretty.chars().count();
+    if len > MAX_BODY_CHARS {
+        format!(
+            "{}…\n（响应共 {len} 字符，超出 {MAX_BODY_CHARS} 的部分已省略）",
+            pretty.chars().take(MAX_BODY_CHARS).collect::<String>()
+        )
+    } else {
+        pretty
+    }
+}
+
+/// 工坊语言名 → Steam 的 ELanguage 枚举值。
+///
+/// 接口按这个值返回**作者做过多语言版本**的字段；正文简介是作者手写的，
+/// Steam 不会机器翻译，所以中文条目用英文写简介时它仍然是英文。
+pub fn language_code(lang: &str) -> u32 {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "english" | "en" => 1,
+        "german" | "de" => 2,
+        "french" | "fr" => 3,
+        "italian" | "it" => 4,
+        "koreana" | "ko" => 5,
+        "spanish" | "es" => 6,
+        "schinese" | "zh-cn" | "zh" => 7,
+        "tchinese" | "zh-tw" => 8,
+        "russian" | "ru" => 9,
+        "thai" | "th" => 10,
+        "japanese" | "ja" => 11,
+        "portuguese" | "pt" => 12,
+        "polish" | "pl" => 13,
+        "brazilian" | "pt-br" => 23,
+        "vietnamese" | "vi" => 28,
+        // 未知语言回落到简体中文
+        _ => 7,
+    }
+}
+
+/// 只取 `/response/publishedfiledetails/0`：`fetch` 和「取直链」共用一份请求逻辑。
+fn detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
+    let language = language_code(&settings.workshop_language).to_string();
+    let form = [
+        ("itemcount", "1"),
+        ("publishedfileids[0]", id),
+        ("language", language.as_str()),
+    ];
+    // Steam 接口在跨境网络上会偶发「连上了但不回包」，重试一次能救掉大部分情况，
+    // 比让用户看到一句「无法连接」再手动点一次要好。
+    let mut last: Option<String> = None;
+    let mut json: Option<serde_json::Value> = None;
+    for attempt in 0..2 {
+        // 调试窗口里要能看到「到底发了什么、回来什么」，所以把请求/响应都记下来
+        crate::logs::net("http", format!("→ POST {API_URL}"));
+        crate::logs::net(
+            "http",
+            format!("  入参 · itemcount=1 · publishedfileids[0]={id}（表单编码）"),
+        );
+        let started = Instant::now();
+        let request = agent(settings.proxy.as_deref())?.post(API_URL).send_form(&form);
+        match request {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.into_string().unwrap_or_default();
+                let elapsed = started.elapsed().as_millis();
+                crate::logs::net(
+                    "http",
+                    format!("← {} {} · {}ms · {} 字节", status, status_text(status), elapsed, text.len()),
+                );
+                crate::logs::net("http", format!("  返回（完整）：\n{}", body_for_log(&text)));
+                match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(value) => {
+                        let detail = value
+                            .pointer("/response/publishedfiledetails/0")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        crate::logs::net(
+                            "http",
+                            format!(
+                                "  关键字段 · title={} · creator={} · file_size={} · result={}",
+                                detail.get("title").and_then(|v| v.as_str()).unwrap_or("-"),
+                                detail.get("creator").and_then(|v| v.as_str()).unwrap_or("-"),
+                                detail.get("file_size").and_then(|v| v.as_str()).unwrap_or("-"),
+                                detail.get("result").map(|v| v.to_string()).unwrap_or_default(),
+                            ),
+                        );
+                        json = Some(value);
+                        break;
+                    }
+                    Err(e) => {
+                        crate::logs::warn("http", format!("响应不是合法 JSON：{e}"));
+                        last = Some(format!("Steam 返回格式异常: {e}"));
+                    }
+                }
+            }
+            Err(err) => {
+                let elapsed = started.elapsed().as_millis();
+                crate::logs::warn("http", format!("✗ 请求失败 · {elapsed}ms · {err}"));
+                last = Some(net_hint(err));
+            }
+        }
+        if attempt == 0 {
+            crate::logs::warn("http", "600ms 后重试一次");
+            std::thread::sleep(Duration::from_millis(600));
+        }
+    }
+    let json = json.ok_or_else(|| {
+        AppError::other(last.unwrap_or_else(|| "请求 Steam 接口失败".to_string()))
+    })?;
+
+    let detail = json
+        .pointer("/response/publishedfiledetails/0")
+        .ok_or_else(|| AppError::other("Steam 没有返回这个物品的信息"))?
+        .clone();
+
+    // result != 1 表示物品不存在 / 已删除 / 私有
+    let result = detail.get("result").and_then(|v| v.as_i64()).unwrap_or(0);
+    if result != 1 {
+        return Err(AppError::other(format!(
+            "找不到这个工坊物品（id={id}），可能已被删除或设为私有"
+        )));
+    }
+    Ok(detail)
+}
+
+/// HTTP 状态码的中文含义，只覆盖会遇到的几个。
+fn status_text(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "请求参数有误",
+        401 => "未授权",
+        403 => "被拒绝（可能需要代理）",
+        404 => "不存在",
+        429 => "请求过于频繁",
+        500..=599 => "服务端错误",
+        _ => "",
+    }
+}
+
+/// 拉取工坊物品详情。
+pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
+    let proxy_desc = match resolve_proxy(settings.proxy.as_deref()) {
+        Ok(Some(url)) => {
+            if settings.proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                format!("{url}（系统代理）")
+            } else {
+                url
+            }
+        }
+        Ok(None) => "直连".to_string(),
+        Err(e) => format!("配置有误：{e}"),
+    };
+    crate::logs::net("workshop", format!("代理：{proxy_desc}"));
+    crate::logs::net("workshop", format!("解析物品 id={id}"));
+    let detail = detail_json(id, settings)?;
+    let title = detail.get("title").and_then(|v| v.as_str()).unwrap_or("?");
+    crate::logs::net("workshop", format!("接口返回：{title}"));
+
+    let author_steam_id = detail
+        .get("creator")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    // 作者名要再打一次接口，本地状态要读磁盘，这两件事留在 fetch 里；
+    // 剩下的字段映射是纯函数，方便离线测（尤其是 file_size 和时间戳的单位坑）。
+    let author_name = fetch_author_name(&author_steam_id, settings.proxy.as_deref());
+    match &author_name {
+        Some(name) => crate::logs::info("workshop", format!("作者：{name}（{author_steam_id}）")),
+        None => crate::logs::warn(
+            "workshop",
+            format!(
+                "作者昵称获取失败（{author_steam_id}），具体状态码见上一条 HTTP 记录。\
+                 常见原因：steamcommunity.com 被墙，或 429 限流——可在「设置 → 网络代理」检查代理"
+            ),
+        ),
+    }
+    let state = local_state(id, settings);
+
+    let mut item = item_from_detail(id, &detail, author_name, state);
+
+    // 工坊接口返回的中文简介永远是作者手写的英文（Steam 不机器翻译），
+    // 真·中文只在 steamcommunity.com 的 HTML 里。这里走代理抓网页、尽力而为，
+    // 抓不到就保持 None，界面回退到接口标题/简介。
+    if let Some(token) = language_token(&settings.workshop_language) {
+        if let Some((cn_title, cn_desc)) = scrape_cn(id, token, settings.proxy.as_deref()) {
+            item.cn_title = Some(cn_title);
+            item.cn_description = Some(cn_desc);
+            crate::logs::info(
+                "workshop",
+                format!("抓到工坊中文标题：{}", item.cn_title.as_deref().unwrap_or("-")),
+            );
+        }
+    }
+
+    Ok(item)
+}
+
+/// 把 `workshop_language`（`schinese` / `english` …）转成工坊网页能用的 `l=` 参数。
+/// API 那条 `language` 参数用数字 code，但网页用 token，两套不一样。
+fn language_token(lang: &str) -> Option<&'static str> {
+    Some(match lang.trim().to_ascii_lowercase().as_str() {
+        "english" | "en" => "english",
+        "german" | "de" => "german",
+        "french" | "fr" => "french",
+        "italian" | "it" => "italian",
+        "koreana" | "ko" => "koreana",
+        "spanish" | "es" => "spanish",
+        "schinese" | "zh-cn" | "zh" => "schinese",
+        "tchinese" | "zh-tw" => "tchinese",
+        "russian" | "ru" => "russian",
+        "thai" | "th" => "thai",
+        "japanese" | "ja" => "japanese",
+        "portuguese" | "pt" => "portuguese",
+        "polish" | "pl" => "polish",
+        "brazilian" | "pt-br" => "brazilian",
+        "vietnamese" | "vi" => "vietnamese",
+        _ => return None,
+    })
+}
+
+/// 从工坊网页 HTML 里抠中文标题和简介。
+///
+/// 必须走代理：国内直连 steamcommunity.com 不通。失败一律返回 `None`，不影响主流程。
+fn scrape_cn(id: &str, token: &str, proxy: Option<&str>) -> Option<(String, String)> {
+    let url = format!(
+        "https://steamcommunity.com/sharedfiles/filedetails/?id={id}&l={token}"
+    );
+    let client = match agent(proxy) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::logs::warn("workshop", format!("中文抓取建连失败：{e}"));
+            return None;
+        }
+    };
+    crate::logs::net("http", format!("→ GET {url}（抓中文标题/简介）"));
+    let resp = match client
+        .get(&url)
+        .set("Accept-Language", "zh-CN,zh;q=0.9")
+        .timeout(Duration::from_secs(12))
+        .call()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            crate::logs::warn(
+                "workshop",
+                format!("工坊页面请求失败：{e}（可在「设置 → 网络代理」检查代理）"),
+            );
+            return None;
+        }
+    };
+    if resp.status() != 200 {
+        crate::logs::warn("workshop", format!("工坊页面返回 {}", resp.status()));
+        return None;
+    }
+    let html = match resp.into_string() {
+        Ok(s) => s,
+        Err(e) => {
+            crate::logs::warn("workshop", format!("工坊页面读取失败：{e}"));
+            return None;
+        }
+    };
+
+    let title = extract_div_text(&html, "workshopItemTitle")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let desc = extract_div_text(&html, "workshopItemDescription")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if title.is_empty() && desc.is_empty() {
+        crate::logs::warn(
+            "workshop",
+            format!("工坊页面没抠到中文标题/简介（HTML {} 字节）", html.len()),
+        );
+        return None;
+    }
+    crate::logs::info(
+        "workshop",
+        format!("抓到工坊中文：{}", title.chars().take(40).collect::<String>()),
+    );
+    // 只抓到标题也照样返回，界面单独判断两个字段，别因为简介为空把标题一起丢了
+    Some((title, desc))
+}
+
+/// 在 HTML 里找 `<div class="<marker>">…</div>`，按 div 深度配平取出内部文本。
+/// `highlightContent` 内部还有嵌套 div，直接截到第一个 `</div>` 会丢一大半内容。
+fn extract_div_text(html: &str, marker: &str) -> Option<String> {
+    // 必须匹配完整的 class 属性：页面里同时存在 `workshopItemDescription`
+    // 和 `workshopItemDescriptionTitle`，用前缀匹配会先命中后者、抓到「简介」标签文字。
+    let needle = format!("class=\"{marker}\"");
+    let class_at = html.find(&needle)?;
+    // 回退到这个 class 所属 div 的开标签
+    let start = html[..class_at].rfind("<div")?;
+    // 从开标签之后找到 `>`，内容从这里开始
+    let after_tag = html[start..].find('>')? + start + 1;
+    let mut depth: i32 = 1;
+    let mut pos = after_tag;
+    let bytes = html.as_bytes();
+    let mut end = None;
+    while pos + 1 < bytes.len() {
+        // 注意：`</div>` 以 `</` 开头，不能只判断 `<d`，否则闭合标签永远匹配不上，
+        // depth 不会回落，解析结果必然是 None。
+        if bytes[pos] == b'<' {
+            if bytes[pos..].starts_with(b"<div") {
+                depth += 1;
+                pos += 4;
+                continue;
+            }
+            if bytes[pos..].starts_with(b"</div") {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(pos);
+                    break;
+                }
+                pos += 5;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    let end = end?;
+    let inner = &html[after_tag..end];
+    Some(html_to_text(inner))
+}
+
+/// 极简 HTML → 纯文本：`<br>` 换行、去标签、解常见实体。
+fn html_to_text(html: &str) -> String {
+    let br = html.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n");
+    let p = br.replace("</p>", "\n").replace("<p>", "");
+    // 去掉所有剩余标签
+    let mut out = String::with_capacity(p.len());
+    let mut in_tag = false;
+    for c in p.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    // 折叠多余空白行
+    let mut cleaned = String::new();
+    let mut last_nl = false;
+    for c in decoded.chars() {
+        if c == '\n' {
+            if !last_nl {
+                cleaned.push('\n');
+            }
+            last_nl = true;
+        } else {
+            cleaned.push(c);
+            last_nl = false;
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+/// 详情 JSON → WorkshopItem（纯函数，不发网络请求）。
+pub fn item_from_detail(
+    id: &str,
+    detail: &serde_json::Value,
+    author_name: Option<String>,
+    local_state: Option<String>,
+) -> WorkshopItem {
+    let tags = detail
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("tag").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    let author_steam_id = detail
+        .get("creator")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    let preview_url = detail
+        .get("preview_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let title = detail
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("未命名物品")
+        .to_string();
+
+    let description = detail
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    WorkshopItem {
+        id: id.to_string(),
+        title,
+        description: truncate(&strip_bbcode(&description), MAX_DESC_CHARS),
+        author_name,
+        author_steam_id,
+        preview_url,
+        // Steam 把 file_size 当**字符串**返回（"9052331"），按数字取会永远拿到 0
+        file_size: num(detail, "file_size"),
+        // 接口给的是 **Unix 秒**，前端统一按毫秒格式化，这里就换算掉
+        time_created: num(detail, "time_created") * 1000,
+        time_updated: num(detail, "time_updated") * 1000,
+        tags,
+        subscriptions: num(detail, "subscriptions"),
+        favorited: num(detail, "favorited"),
+        views: num(detail, "views"),
+        filename: detail
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ugc_id: non_empty(detail, "hcontent_file"),
+        file_url: non_empty(detail, "file_url"),
+        banned: num(detail, "banned") == 1,
+        local_state,
+        raw: detail.clone(),
+        cn_title: None,
+        cn_description: None,
+    }
+}
+
+/// 取数字字段：Steam 有时给数字、有时给字符串（`file_size` 就是字符串）。
+fn num(value: &serde_json::Value, key: &str) -> u64 {
+    match value.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0),
+        Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn non_empty(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// CDN 直链 + 分块并发下载
+//
+// Steam 没有给工坊文件做鉴权下载，`file_url` 就是 GCS 上的公开对象
+// （`https://cdn.steamusercontent.com/ugc/<ugc>/<sha>/`），支持 Range。
+// 所以不需要 SteamCMD、不需要登录，也没有订阅校验。
+// ---------------------------------------------------------------------------
+
+/// 下载专用 agent。
+///
+/// 解析接口用的是 10s 整体超时（为了「点一下别等太久」），
+/// 但一个下载分块可能持续几十秒，套用同一个 agent 会被中途掐断。
+/// `proxy` 传**已经解析好**的地址（见 [`download_proxy`]）：传 `None` 就是纯直连，
+/// 不会再退回系统代理。
+fn download_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(12))
+        .timeout_read(Duration::from_secs(45))
+        .timeout_write(Duration::from_secs(30))
+        .user_agent("l4d2-mod-manager/0.1");
+
+    if let Some(url) = proxy {
+        let parsed = ureq::Proxy::new(url)
+            .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
+        builder = builder.proxy(parsed);
+    }
+    Ok(builder.build())
+}
+
+/// CDN 下载实际使用的代理地址；`None` 表示直连。
+///
+/// 和「工坊解析」用的代理分开控制：关掉 `download_via_proxy` 时连系统代理都不套，
+/// 否则用户以为关了、流量其实还在走代理。
+pub fn download_proxy(settings: &Settings) -> Option<String> {
+    if !settings.download_via_proxy {
+        return None;
+    }
+    // 解析失败当作直连：真正的错误会在解析直链那一步以更清楚的文案报出来
+    resolve_proxy(settings.proxy.as_deref()).ok().flatten()
+}
+
+/// 直链信息：地址 + 总长度 + 是否支持分块。
+struct Remote {
+    url: String,
+    size: u64,
+    ranges: bool,
+}
+
+/// 用 `Range: bytes=0-0` 探一次：既确认能下，也顺手拿到总长和 Range 支持情况。
+fn probe_remote(agent: &ureq::Agent, url: &str) -> AppResult<Remote> {
+    let resp = agent
+        .get(url)
+        .set("Range", "bytes=0-0")
+        .call()
+        .map_err(|e| AppError::other(net_hint(e)))?;
+
+    let ranges = resp.status() == 206;
+    let size = if ranges {
+        resp.header("Content-Range")
+            .and_then(|v| v.rsplit('/').next())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    } else {
+        resp.header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    Ok(Remote {
+        url: url.to_string(),
+        size,
+        ranges,
+    })
+}
+
+fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// 进度回调（已下字节, 总字节, 每个线程已下字节的快照）。
+///
+/// 抽成回调而不是直接传 `AppHandle`：下载逻辑可以在不启动 Tauri 的情况下
+/// 用本地 HTTP 服务器跑集成测试。
+type Reporter = Arc<dyn Fn(u64, u64, &[u64]) + Send + Sync>;
+
+/// 进度推送节流用的单调时钟（进程内全局起点，避免依赖系统时间回拨）。
+static TICK_EPOCH: OnceLock<Instant> = OnceLock::new();
+fn tick_millis() -> u64 {
+    TICK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// 整数百分比每变 1 推一次；另外至少每 180ms 推一次，
+/// 这样哪怕总进度没动，各分块之间此消彼长也能在分段进度条上看到。
+/// 64KB 一次全推会把 IPC 打满，所以必须节流。
+fn tick(
+    report: &Reporter,
+    slots: &[Arc<AtomicU64>],
+    total: u64,
+    last: &AtomicU32,
+    last_ms: &AtomicU64,
+) {
+    if total == 0 {
+        return;
+    }
+    let snapshot: Vec<u64> = slots.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let bytes: u64 = snapshot.iter().sum();
+    let pct = ((bytes as f64 / total as f64) * 100.0).floor().min(99.0) as u32;
+    let previous = last.load(Ordering::Relaxed);
+    let now = tick_millis();
+    let prev_ms = last_ms.load(Ordering::Relaxed);
+    let due = now.saturating_sub(prev_ms) >= 180;
+    if (pct > previous || due)
+        && last_ms
+            .compare_exchange(prev_ms, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        if pct > previous {
+            last.store(pct, Ordering::Relaxed);
+        }
+        report(bytes, total, &snapshot);
+    }
+}
+
+/// 单线程整文件下载（服务器不支持 Range，或文件太小不值得分块）。
+fn fetch_stream(
+    agent: &ureq::Agent,
+    remote: &Remote,
+    dest: &Path,
+    report: &Reporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    done0: u64,
+) -> AppResult<FetchState> {
+    // 续传要服务器认 Range；回了 200 全量说明不支持，那这个响应就是从头开始的数据
+    let mut offset = 0u64;
+    let resp = if done0 > 0 && remote.ranges {
+        let ranged = agent
+            .get(&remote.url)
+            .set("Range", &format!("bytes={done0}-"))
+            .call()
+            .map_err(|e| AppError::other(net_hint(e)))?;
+        if ranged.status() == 206 {
+            offset = done0;
+        }
+        ranged
+    } else {
+        agent
+            .get(&remote.url)
+            .call()
+            .map_err(|e| AppError::other(net_hint(e)))?
+    };
+    let total = if remote.size > 0 {
+        remote.size
+    } else {
+        resp.header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let mut file = if offset > 0 {
+        OpenOptions::new().append(true).open(dest)?
+    } else {
+        File::create(dest)?
+    };
+    let mut reader = resp.into_reader();
+    let slot = vec![Arc::new(AtomicU64::new(offset))];
+    let last = AtomicU32::new(0);
+    let last_ms = AtomicU64::new(0);
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut written = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(AppError::Canceled);
+        }
+        if is_paused(pause) {
+            file.flush()?;
+            return Ok(FetchState::Paused(vec![offset + written]));
+        }
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| AppError::other(format!("下载中断：{}", clean_detail(e))))?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        written += n as u64;
+        slot[0].fetch_add(n as u64, Ordering::Relaxed);
+        tick(report, &slot, total, &last, &last_ms);
+    }
+    file.flush()?;
+    Ok(FetchState::Complete)
+}
+
+/// 分块并发下载：每个线程负责一段连续区间，各自 `seek` 写同一文件的不同偏移。
+///
+/// 之所以不用临时分片再拼接：9MB 的 vpk 拼接要多读一遍写一遍，
+/// 而多线程各写各的偏移在 Windows / POSIX 上都是安全的。
+#[allow(clippy::too_many_arguments)]
+fn fetch_parallel(
+    settings: &Settings,
+    remote: &Remote,
+    dest: &Path,
+    threads: u32,
+    report: &Reporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    resume: &[u64],
+) -> AppResult<FetchState> {
+    let total = remote.size;
+    let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1) as u64;
+    let chunk = (total + count - 1) / count;
+
+    // 续传：文件已经按最终体积占过位，里面是上一轮写进去的字节，绝不能截断重建
+    let reuse = !resume.is_empty()
+        && resume.len() as u64 == count
+        && resume.iter().any(|&d| d > 0)
+        && std::fs::metadata(dest).map(|m| m.len() == total).unwrap_or(false);
+    let resume: Vec<u64> = if reuse {
+        resume.to_vec()
+    } else {
+        // 先按最终体积占位，避免每个线程写之前还要判断文件长度
+        File::create(dest)?.set_len(total)?;
+        vec![0; count as usize]
+    };
+    // 刚点开就被暂停：文件已经是占好位的空壳，原样报回去
+    if is_paused(pause) {
+        return Ok(FetchState::Paused(resume));
+    }
+
+    let slots: Vec<Arc<AtomicU64>> = resume
+        .iter()
+        .map(|&done| Arc::new(AtomicU64::new(done)))
+        .collect();
+    let last = Arc::new(AtomicU32::new(0));
+    let last_ms = Arc::new(AtomicU64::new(0));
+    let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let canceled = Arc::new(AtomicBool::new(false));
+
+    let mut handles = Vec::new();
+    // 每个分块一条线程、各自一个 agent；代理地址只解析一次（读注册表也不便宜）
+    let proxy_url = download_proxy(settings);
+    for index in 0..count {
+        let start = index * chunk;
+        if start >= total {
+            break;
+        }
+        let end = (start + chunk).min(total) - 1;
+        // 这一段上一轮可能已经下完了，跳过它（否则会拿空区间去请求）
+        let done0 = resume[index as usize].min(end - start + 1);
+        if done0 == end - start + 1 {
+            continue;
+        }
+
+        let url = remote.url.clone();
+        let dest = dest.to_path_buf();
+        let agent = download_agent(proxy_url.as_deref())?;
+        let report = Arc::clone(report);
+        let slot = Arc::clone(&slots[index as usize]);
+        let all_slots = Arc::new(slots.clone());
+        let last = Arc::clone(&last);
+        let last_ms = Arc::clone(&last_ms);
+        let failure = Arc::clone(&failure);
+        let outer_cancel = Arc::clone(cancel);
+        let outer_pause = pause.cloned();
+        let canceled_ref = Arc::clone(&canceled);
+
+        handles.push(std::thread::spawn(move || {
+            // 偶发掐连接很常见，重下这一小段比整轮重来便宜得多
+            for attempt in 0..3 {
+                if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
+                    return;
+                }
+                if outer_cancel.load(Ordering::Relaxed) {
+                    canceled_ref.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if is_paused(outer_pause.as_ref()) {
+                    return;
+                }
+                match fetch_chunk(
+                    &agent,
+                    &url,
+                    start,
+                    end,
+                    total,
+                    &dest,
+                    &slot,
+                    &all_slots,
+                    &last,
+                    &last_ms,
+                    &report,
+                    &outer_cancel,
+                    outer_pause.as_ref(),
+                    done0,
+                ) {
+                    Ok(()) => return,
+                    Err(err) => {
+                        // 暂停：已经写进文件的字节是有效的，槽位保持不动，
+                        // 下次从 `start + 已写入` 接着下（不能回滚，否则这段白下）
+                        if err == PAUSED {
+                            return;
+                        }
+                        // 真要重试这一段了，回滚到续传起点重新写
+                        slot.store(done0, Ordering::Relaxed);
+                        if err == CANCELED {
+                            canceled_ref.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        if attempt == 2 {
+                            if let Ok(mut slot) = failure.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        let _ = handle.join();
+    }
+
+    if canceled.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(dest);
+        return Err(AppError::Canceled);
+    }
+    // 暂停的优先级高于「失败」：暂停时线程会提前退出，别把它当成下载错误
+    if is_paused(pause) {
+        let offsets = slots.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        return Ok(FetchState::Paused(offsets));
+    }
+    if let Some(err) = failure.lock().ok().and_then(|mut f| f.take()) {
+        let _ = std::fs::remove_file(dest);
+        return Err(AppError::other(format!(
+            "CDN 分块下载失败：{err}。可以到「设置 → 下载」把并发数调成 1 再试。"
+        )));
+    }
+    Ok(FetchState::Complete)
+}
+
+/// `fetch_chunk` 用字符串错误（它跑在裸线程里），取消/暂停用这两个哨兵值区分。
+const CANCELED: &str = "__canceled__";
+const PAUSED: &str = "__paused__";
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_chunk(
+    agent: &ureq::Agent,
+    url: &str,
+    start: u64,
+    end: u64,
+    total: u64,
+    dest: &Path,
+    slot: &AtomicU64,
+    slots: &[Arc<AtomicU64>],
+    last: &AtomicU32,
+    last_ms: &AtomicU64,
+    report: &Reporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    done0: u64,
+) -> Result<(), String> {
+    // 续传：从这一段里已经下到的位置继续要
+    let from = start + done0;
+    if from > end {
+        return Ok(());
+    }
+    let resp = agent
+        .get(url)
+        .set("Range", &format!("bytes={from}-{end}"))
+        .call()
+        .map_err(|e| clean_detail(e))?;
+
+    // 服务器不认 Range 会直接回 200 全量，这种响应绝不能往偏移位置写
+    if resp.status() != 206 {
+        return Err(format!("CDN 没有按 Range 返回（HTTP {}）", resp.status()));
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(dest)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(from)).map_err(|e| e.to_string())?;
+
+    let mut reader = resp.into_reader();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut written = 0u64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELED.to_string());
+        }
+        if is_paused(pause) {
+            return Err(PAUSED.to_string());
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                written += n as u64;
+                slot.store(done0 + written, Ordering::Relaxed);
+                // 注意：这里传的是**文件总大小**，不是已下载量。
+                // 曾经误传了槽位求和（等于当前进度），导致百分比恒为 100 被夹到 99%，
+                // 界面就永远显示「下载中 1.3 KB / 1.3 KB · 99%」。
+                tick(report, slots, total, last, last_ms);
+            }
+            Err(err) => return Err(clean_detail(err)),
+        }
+    }
+
+    if written != end - from + 1 {
+        return Err(format!(
+            "分块长度不符（{from}-{end} 只收到 {written} 字节）"
+        ));
+    }
+    Ok(())
+}
+
+/// 下载完做两道体检：长度对不对、是不是真的 VPK。
+/// 拦截页面（HTML 错误页）常被救成 200 返回一坨文本，不校验就会当成 mod 存进库里。
+fn verify_download(path: &Path, expected: u64, wants_vpk: bool, id: &str) -> AppResult<()> {
+    let actual = std::fs::metadata(path)?.len();
+    if expected > 0 && actual != expected {
+        let _ = std::fs::remove_file(path);
+        return Err(AppError::other(format!(
+            "下载不完整：期望 {}，实际 {}。请重试。",
+            human_bytes(expected),
+            human_bytes(actual)
+        )));
+    }
+    if wants_vpk {
+        let mut magic = [0u8; 4];
+        let ok = File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic).map(|_| magic))
+            .map(|m| m == [0x34, 0x12, 0xAA, 0x55])
+            .unwrap_or(false);
+        if !ok {
+            let _ = std::fs::remove_file(path);
+            return Err(AppError::other(format!(
+                "物品 {id} 下载到的不是 VPK 文件（可能是错误页或被网络中断），已删除。"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 下载完成后的 VPK 完整性校验。
+///
+/// - 结构：目录树能解析、每个条目都落在文件范围内（能发现截断）
+/// - 内容：目录树里记录的 CRC32 与实际数据逐条比对（`deep` 关掉时跳过，省一次全量读盘）
+///
+/// 返回条目数，方便日志和界面说明「校验了什么」。
+fn verify_vpk_content(path: &Path, id: &str, deep: bool) -> AppResult<usize> {
+    let archive = VpkArchive::open(path)
+        .map_err(|err| AppError::other(format!("物品 {id} 的 VPK 结构已损坏：{err}")))?;
+    let info = if deep {
+        archive.verify_crc()
+    } else {
+        archive.verify_layout()
+    }
+    .map_err(|err| AppError::other(format!("物品 {id} 校验失败：{err}")))?;
+
+    crate::logs::info(
+        "download",
+        format!(
+            "校验通过 #{}：{} 个条目 / {}，CRC 比对 {} 条",
+            id,
+            info.entries,
+            human_bytes(info.data_bytes),
+            info.crc_checked
+        ),
+    );
+    Ok(info.entries)
+}
+
+/// 拿直链：优先用详情里的 `file_url`（实测现在都有值）；
+/// 少数老物品为空时才用 `hcontent_file` 走 `GetUGCFileDetails` 换一次。
+fn direct_url(id: &str, settings: &Settings) -> AppResult<Option<(String, Option<String>)>> {
+    let detail = detail_json(id, settings)?;
+    let filename = non_empty(&detail, "filename");
+
+    if let Some(url) = non_empty(&detail, "file_url") {
+        return Ok(Some((url, filename)));
+    }
+
+    let Some(ugc) = non_empty(&detail, "hcontent_file") else {
+        return Ok(None);
+    };
+    let api = format!(
+        "https://api.steampowered.com/ISteamRemoteStorage/GetUGCFileDetails/v1/?appid={APP_ID}&ugcid={ugc}"
+    );
+    let json: serde_json::Value = agent(settings.proxy.as_deref())?
+        .get(&api)
+        .call()
+        .map_err(|e| AppError::other(net_hint(e)))?
+        .into_json()
+        .map_err(|e| AppError::parse(format!("Steam 返回格式异常: {e}")))?;
+
+    let url = json
+        .pointer("/data/url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let name = json
+        .pointer("/data/filename")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or(filename);
+
+    Ok(url.map(|u| (u, name)))
+}
+
+/// 作者昵称缓存：同一个作者不用反复去撞那个限流接口。
+/// 一次会话里同一个 mod 可能被解析很多次（点开详情、重新解析…）。
+fn author_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 作者昵称：公开的 XML 接口，不需要 key。
+fn fetch_author_name(steam_id: &str, proxy: Option<&str>) -> Option<String> {
+    if steam_id.is_empty() {
+        return None;
+    }
+    if let Ok(cache) = author_cache().lock() {
+        if let Some(name) = cache.get(steam_id) {
+            crate::logs::net("workshop", format!("作者昵称命中缓存：{name}"));
+            return Some(name.clone());
+        }
+    }
+
+    let url = format!("https://steamcommunity.com/profiles/{steam_id}/?xml=1");
+    crate::logs::net("http", format!("→ GET {url}"));
+    crate::logs::net("http", "  入参 · 无（路径里带 steamID64，查询串 xml=1）");
+
+    // 这个接口限流很凶（同一个出口 IP 连着查就 429），退避重试两次再认输
+    for attempt in 0..3u32 {
+        let started = Instant::now();
+        match agent(proxy).ok()?.get(&url).call() {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.into_string().unwrap_or_default();
+                let elapsed = started.elapsed().as_millis();
+                crate::logs::net(
+                    "http",
+                    format!("← {} {} · {}ms · {} 字节", status, status_text(status), elapsed, text.len()),
+                );
+                crate::logs::net("http", format!("  返回（完整）：\n{}", body_for_log(&text)));
+                let name = parse_steam_id_name(&text);
+                if let (Some(name), Ok(mut cache)) = (name.clone(), author_cache().lock()) {
+                    cache.insert(steam_id.to_string(), name);
+                }
+                return name;
+            }
+            Err(ureq::Error::Status(429, _)) if attempt < 2 => {
+                let wait = 1500 * (attempt + 1);
+                crate::logs::warn("http", format!("← 429 请求过于频繁，{wait}ms 后重试"));
+                std::thread::sleep(Duration::from_millis(wait as u64));
+            }
+            Err(err) => {
+                let elapsed = started.elapsed().as_millis();
+                crate::logs::warn("http", format!("✗ 作者接口失败 · {elapsed}ms · {err}"));
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// 从 `?xml=1` 的 profile XML 里抠昵称（纯函数，方便离线测）。
+///
+/// 昵称一般是 `<steamID><![CDATA[xdshot]]></steamID>`，但也见过不带 CDATA
+/// 或带 XML 实体（`&amp;`）的，两边都要认；`<steamID64>` 不能误判成 `<steamID>`。
+fn parse_steam_id_name(xml: &str) -> Option<String> {
+    let open = "<steamID>";
+    let start = xml.find(open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find("</steamID>")?;
+    let raw = rest[..end].trim();
+    let inner = raw
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw)
+        .trim();
+    let decoded = decode_entities(inner);
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+fn decode_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// 描述里常带 BBCode，界面上直接显示会很脏，这里做最简处理。
+fn strip_bbcode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            // 吃掉到 ] 为止的标签；[h1] 这类保留一个换行感
+            let mut tag = String::new();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if next == ']' {
+                    break;
+                }
+                tag.push(next);
+            }
+            if tag.starts_with("h1") || tag.starts_with("h2") || tag == "/h1" || tag == "/h2" {
+                out.push('\n');
+            }
+            if tag == "*" {
+                out.push_str("\n· ");
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+/// 本地已存在该物品时的说明（游戏缓存 / 默认库）。
+fn local_state(id: &str, settings: &Settings) -> Option<String> {
+    if let Some(dir) = game_cache_dir(id) {
+        return Some(format!("游戏缓存里已有：{}", dir.to_string_lossy()));
+    }
+    if let Some(lib) = settings.active_library() {
+        let p = PathBuf::from(&lib.path).join(format!("{id}.vpk"));
+        if p.is_file() {
+            return Some(format!("库「{}」里已有 {id}.vpk", lib.name));
+        }
+    }
+    None
+}
+
+/// `steamapps/workshop/content/550/<id>`（任意 Steam 库）
+fn game_cache_dir(id: &str) -> Option<PathBuf> {
+    for root in locator::library_roots() {
+        let dir = root
+            .join("steamapps")
+            .join("workshop")
+            .join("content")
+            .join(APP_ID)
+            .join(id);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// 下载工坊物品到指定库。
+///
+/// 不做 SteamCMD、不做登录：CDN 直链本身就是匿名公开对象，
+/// 多线程只是多开几条到 CDN 的连接。
+///
+/// `report` 上报阶段与进度，`cancel` 为真时尽快中止（分块下载会在每块后检查）。
+/// 删掉某个物品遗留的半成品（`<id>.<ext>.part`）。
+///
+/// 只有在「不续传」时调用：上一轮的临时文件布局对不上，留着只会串数据。
+fn clear_stale_parts(dir: &Path, id: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{id}.");
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(&prefix) && name.ends_with(".part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn download(
+    settings: &Settings,
+    id: &str,
+    library_id: Option<&str>,
+    target_dir: &Path,
+    report: &PhaseReporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    resume: &[u64],
+) -> AppResult<DownloadOutcome> {
+    let started = Instant::now();
+    let library_id = library_id.unwrap_or("").to_string();
+    std::fs::create_dir_all(target_dir)?;
+    check_cancel(cancel)?;
+
+    // 1) 游戏缓存里已有：本地复制最快，也顺手省掉一次下载
+    if let Some(cache) = game_cache_dir(id) {
+        report("copying", None, "从游戏缓存复制…", &ProgressSnapshot::default());
+        let files = copy_vpks(&cache, target_dir, id)?;
+        if !files.is_empty() {
+            report("verifying", None, "校验文件…", &ProgressSnapshot::default());
+            let mut verified = false;
+            for name in &files {
+                let path = target_dir.join(name);
+                let is_vpk = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("vpk"))
+                    .unwrap_or(false);
+                if !is_vpk {
+                    continue;
+                }
+                if let Err(err) = verify_vpk_content(&path, id, settings.verify_downloads) {
+                    // 复制出来的这一套不完整，全删掉，别在库里留半个 MOD
+                    for copied in &files {
+                        let _ = std::fs::remove_file(target_dir.join(copied));
+                    }
+                    return Err(err);
+                }
+                verified = true;
+            }
+            report("done", Some(100.0), "已完成", &ProgressSnapshot::default());
+            return Ok(DownloadOutcome::Done(DownloadReport {
+                id: id.to_string(),
+                source: "game-cache".to_string(),
+                threads: 0,
+                library_id,
+                library_path: target_dir.to_string_lossy().to_string(),
+                files,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                verified,
+            }));
+        }
+    }
+
+    // 2) CDN 直链 + 分块并发
+    report(
+        "resolving",
+        None,
+        "正在获取直链…",
+        &ProgressSnapshot::default(),
+    );
+    let (url, filename) = direct_url(id, settings)?.ok_or_else(|| {
+        AppError::other(format!(
+            "物品 {id} 没有可用的下载直链。可能是作者设了私有、物品已删除，\
+             或者 Steam 调整了接口。可以稍后重试，或先在浏览器里订阅它。"
+        ))
+    })?;
+    check_cancel(cancel)?;
+
+    // 只有这条路径会真的碰 CDN；游戏缓存复制那条分支上面已经返回了
+    let proxy_url = download_proxy(settings);
+    crate::logs::net(
+        "download",
+        format!(
+            "下载链路：{}",
+            proxy_url
+                .as_deref()
+                .map(|p| format!("经代理 {p}"))
+                .unwrap_or_else(|| "直连（不走代理）".to_string())
+        ),
+    );
+    let agent = download_agent(proxy_url.as_deref())?;
+    let remote = probe_remote(&agent, &url)?;
+
+    let ext = filename
+        .as_deref()
+        .and_then(|f| Path::new(f).extension().and_then(|e| e.to_str()))
+        .unwrap_or("vpk")
+        .to_ascii_lowercase();
+    // 统一命名成 `<id>.<ext>`，和游戏自己下载工坊物品的命名一致
+    let dest = target_dir.join(format!("{id}.{ext}"));
+    // 半成品写 `.part`：暂停时它会留在库里，用最终文件名会被 MOD 列表当成一个坏 mod
+    let part = target_dir.join(format!("{id}.{ext}.part"));
+
+    let wanted = settings.download_threads();
+    let parallel = remote.ranges && remote.size >= MIN_PARALLEL_SIZE && wanted > 1;
+    let threads = if parallel {
+        wanted.clamp(1, MAX_DOWNLOAD_THREADS)
+    } else {
+        1
+    };
+
+    // 续传偏移必须和这一次的分块布局一一对应，对不上就当作从头下
+    let usable_resume: Vec<u64> = if resume.len() == threads as usize {
+        resume.to_vec()
+    } else {
+        Vec::new()
+    };
+    if usable_resume.is_empty() {
+        clear_stale_parts(target_dir, id);
+    }
+
+    let label = if threads > 1 {
+        format!("开始下载（{threads} 线程）…")
+    } else {
+        "开始下载…".to_string()
+    };
+    let resumed_bytes: u64 = usable_resume.iter().sum();
+    let label = if resumed_bytes > 0 {
+        format!("继续下载（已有 {}）…", human_bytes(resumed_bytes))
+    } else {
+        label
+    };
+
+    // 一开始就把线程槽推下去（续传时带上已有进度），界面能在暂停后原样画出来
+    let initial_chunks = chunk_ranges(remote.size, threads)
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            c.done = usable_resume.get(i).copied().unwrap_or(0).min(c.end - c.start + 1);
+            c
+        })
+        .collect();
+    report(
+        "downloading",
+        Some(0.0),
+        &label,
+        &ProgressSnapshot {
+            threads,
+            chunks: initial_chunks,
+            bytes_done: resumed_bytes,
+            bytes_total: remote.size,
+            proxy: proxy_url.clone(),
+        },
+    );
+
+    // 逐线程速度：记录上次各槽位字节数与采样时刻
+    let speed_mark = Arc::new(Mutex::new((vec![0u64; threads as usize], Instant::now())));
+    let phase = Arc::clone(report);
+    let threads_n = threads;
+    let proxy_tag = proxy_url.clone();
+    let ticker: Reporter = Arc::new(move |done: u64, total: u64, slots: &[u64]| {
+        let chunks = {
+            let mut mark = match speed_mark.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            let now = Instant::now();
+            let elapsed = now.duration_since(mark.1).as_secs_f64();
+            let sample = elapsed >= 0.15;
+            let out = chunk_snapshot(total, threads_n, slots, &mark.0, elapsed, sample);
+            if sample {
+                *mark = (slots.to_vec(), now);
+            }
+            out
+        };
+        let pct = ((done as f64 / total.max(1) as f64) * 100.0)
+            .floor()
+            .min(99.0) as f32;
+        phase(
+            "downloading",
+            Some(pct),
+            &format!("下载中 {} / {}", human_bytes(done), human_bytes(total)),
+            &ProgressSnapshot {
+                threads: threads_n,
+                chunks,
+                bytes_done: done,
+                bytes_total: total,
+                proxy: proxy_tag.clone(),
+            },
+        );
+    });
+
+    let result = if threads > 1 {
+        fetch_parallel(
+            settings,
+            &remote,
+            &part,
+            threads,
+            &ticker,
+            cancel,
+            pause,
+            &usable_resume,
+        )
+    } else {
+        fetch_stream(
+            &agent,
+            &remote,
+            &part,
+            &ticker,
+            cancel,
+            pause,
+            usable_resume.first().copied().unwrap_or(0),
+        )
+    };
+    let state = match result {
+        Ok(state) => state,
+        Err(err) => {
+            // 取消 / 失败：半成品一律清掉，别在库里留个坏文件
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+    };
+
+    if let FetchState::Paused(offsets) = state {
+        // 暂停：文件原样留着，等「开始」时按 offsets 接着下
+        return Ok(DownloadOutcome::Paused { offsets, part });
+    }
+
+    verify_download(&part, remote.size, ext == "vpk", id)?;
+    // 长度和魔数都过了不代表内容对：再走一遍目录树 + CRC32
+    let mut verified = false;
+    if ext == "vpk" {
+        report("verifying", None, "校验文件…", &ProgressSnapshot::default());
+        if let Err(err) = verify_vpk_content(&part, id, settings.verify_downloads) {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+        verified = true;
+    }
+    // Windows 上 rename 不覆盖已存在的目标，先删
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&part, &dest)?;
+    report("done", Some(100.0), "已完成", &ProgressSnapshot::default());
+
+    Ok(DownloadOutcome::Done(DownloadReport {
+        id: id.to_string(),
+        source: "cdn".to_string(),
+        threads,
+        library_id,
+        library_path: target_dir.to_string_lossy().to_string(),
+        files: vec![format!("{id}.{ext}")],
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        verified,
+    }))
+}
+
+/// 把源目录里的 vpk 复制进库。单个文件时统一命名成 `<id>.vpk`，便于识别来源。
+fn copy_vpks(src: &Path, target: &Path, id: &str) -> AppResult<Vec<String>> {
+    let mut vpks: Vec<PathBuf> = Vec::new();
+    collect_vpks(src, &mut vpks, 0);
+
+    let mut copied = Vec::new();
+    let single = vpks.len() == 1;
+    for path in vpks {
+        let name = if single {
+            format!("{id}.vpk")
+        } else {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("mod.vpk")
+                .to_string()
+        };
+        let dest = target.join(&name);
+        std::fs::copy(&path, &dest).map_err(|e| {
+            AppError::other(format!("复制 {} 失败: {e}", path.to_string_lossy()))
+        })?;
+        copied.push(name);
+    }
+    Ok(copied)
+}
+
+fn collect_vpks(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_vpks(&path, out, depth + 1);
+        } else if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("vpk"))
+            .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    #[test]
+    fn chunk_ranges_cover_every_byte_once() {
+        for (total, threads) in [(100, 4u32), (101, 4), (9_000_001, 7), (10, 1), (5, 16)] {
+            let ranges = chunk_ranges(total, threads);
+            assert!(!ranges.is_empty());
+            assert!(ranges.len() <= threads.max(1) as usize);
+            // 区间连续、不重叠、不越界，段宽之和正好等于文件总长
+            let mut cursor = 0u64;
+            for seg in &ranges {
+                assert_eq!(seg.start, cursor, "第 {} 段必须紧接上一段", seg.index);
+                assert!(seg.end < total || total == 0);
+                assert_eq!(seg.status, "waiting");
+                cursor = seg.end + 1;
+            }
+            assert_eq!(cursor, total, "{total} 字节 / {threads} 线程应被完整覆盖");
+            assert_eq!(ranges.iter().map(|s| s.len()).sum::<u64>(), total);
+        }
+    }
+
+    #[test]
+    fn chunk_snapshot_reflects_per_thread_state_and_speed() {
+        let total = 1000u64;
+        // 4 段各 250 字节：T1 跑完、T2 重连归零、T3 还没开始、T4 正在跑
+        let chunks = chunk_snapshot(total, 4, &[250, 130, 0, 90], &[200, 140, 0, 0], 0.5, true);
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].status, "done");
+        assert_eq!(chunks[0].speed, 100, "(250-200)/0.5");
+        assert_eq!(chunks[1].status, "retrying");
+        assert_eq!(chunks[1].speed, 0, "归零重连不该算出负速度");
+        assert_eq!(chunks[2].status, "waiting");
+        assert_eq!(chunks[3].status, "running");
+        assert_eq!(chunks[3].speed, 180, "(90-0)/0.5");
+
+        let ranges = chunk_ranges(total, 4);
+        for (a, b) in chunks.iter().zip(ranges.iter()) {
+            assert_eq!((a.start, a.end), (b.start, b.end), "段边界要和实际 Range 一致");
+        }
+        // 采样间隔不够时只推状态、不算速度
+        let quiet = chunk_snapshot(total, 4, &[250, 130, 0, 90], &[0, 0, 0, 0], 0.01, false);
+        assert!(quiet.iter().all(|c| c.speed == 0));
+        assert_eq!(quiet[3].status, "running");
+    }
+
+    /// 造一份「像 VPK 的」数据：4 字节魔数 + 可逐字节比对的内容。
+    fn synthetic_vpk(len: usize) -> Vec<u8> {
+        let mut data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        data[0..4].copy_from_slice(&[0x34, 0x12, 0xAA, 0x55]);
+        data
+    }
+
+    /// 最小可用的 Range 服务器，只为在没网的时候验证分块下载。
+    ///
+    /// 真正的 Steam CDN 在部分网络下连不上，下载逻辑又恰恰是最需要测的部分，
+    /// 所以在本地起一个只认 `Range: bytes=a-b` 的 HTTP 服务，把这段逻辑跑真。
+    fn serve(data: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
+        let addr = listener.local_addr().expect("取本地地址");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let data = data.clone();
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                    let mut line = String::new();
+                    let mut range: Option<(u64, u64)> = None;
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        let trimmed = line.trim_end().to_string();
+                        line.clear();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        let lower = trimmed.to_ascii_lowercase();
+                        if let Some(rest) = lower.strip_prefix("range: bytes=") {
+                            let mut parts = rest.split('-');
+                            let start = parts.next().and_then(|v| v.trim().parse().ok());
+                            let end = parts.next().and_then(|v| v.trim().parse().ok());
+                            if let (Some(start), Some(end)) = (start, end) {
+                                range = Some((start, end));
+                            }
+                        }
+                    }
+
+                    let total = data.len() as u64;
+                    let (status, slice) = match range {
+                        Some((start, end)) if start < total => {
+                            let end = end.min(total - 1);
+                            ("206 Partial Content", &data[start as usize..=end as usize])
+                        }
+                        _ => ("200 OK", &data[..]),
+                    };
+                    let mut head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        slice.len()
+                    );
+                    if let Some((start, end)) = range {
+                        let end = end.min(total - 1);
+                        head.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                });
+            }
+        });
+        format!("http://{addr}/ugc/test/")
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("l4d2mm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        dir.join(name)
+    }
+
+    #[test]
+    fn downloads_parallel_chunks_byte_for_byte() {
+        let data = synthetic_vpk(1024 * 1024 + 777);
+        let total = data.len() as u64;
+        let url = serve(data.clone());
+        let dest = temp_path("parallel.vpk");
+
+        let settings = Settings::default();
+        let agent = download_agent(None).expect("建 agent");
+        let remote = probe_remote(&agent, &url).expect("探测直链");
+        assert!(remote.ranges, "本地服务应该回 206");
+        assert_eq!(remote.size, total, "Content-Range 里的总长要对");
+
+        let peak = Arc::new(AtomicU64::new(0));
+        let calls = Arc::new(AtomicU64::new(0));
+        let bad_slots = Arc::new(AtomicU64::new(0));
+        let peak_ref = Arc::clone(&peak);
+        let calls_ref = Arc::clone(&calls);
+        let bad_slots_ref = Arc::clone(&bad_slots);
+        let report: Reporter = Arc::new(move |done, _, slots| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            peak_ref.fetch_max(done, Ordering::Relaxed);
+            // 分段进度条依赖：快照必须正好每个线程一格，且求和等于上报的总量
+            if slots.len() != 4 || slots.iter().sum::<u64>() != done {
+                bad_slots_ref.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = fetch_parallel(&settings, &remote, &dest, 4, &report, &cancel, None, &[])
+            .expect("四线程下载");
+        assert!(matches!(state, FetchState::Complete));
+        let got = std::fs::read(&dest).expect("读回下载结果");
+        assert_eq!(got.len() as u64, total);
+        assert!(got == data, "四段拼接后应与原文件逐字节一致");
+        assert!(calls.load(Ordering::Relaxed) > 0, "至少上报过一次进度");
+        assert!(peak.load(Ordering::Relaxed) <= total, "进度不能超过总长");
+        assert_eq!(bad_slots.load(Ordering::Relaxed), 0, "每次快照都应是 4 个线程槽且求和等于总量");
+        verify_download(&dest, total, true, "123").expect("体积与魔数校验");
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// 暂停 → 恢复：半成品文件要留着，续传后必须逐字节等于原文件（不是重新下一遍）。
+    #[test]
+    fn pause_then_resume_continues_from_offset() {
+        let data = synthetic_vpk(1024 * 1024);
+        let total = data.len() as u64;
+        let url = serve(data.clone());
+        let dest = temp_path("resume.vpk");
+        let _ = std::fs::remove_file(&dest);
+
+        let settings = Settings::default();
+        let agent = download_agent(None).expect("建 agent");
+        let remote = probe_remote(&agent, &url).expect("探测直链");
+
+        // 下到 1/4 就按暂停
+        let pause: PauseFlag = Arc::new(AtomicBool::new(false));
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let pause_trigger = Arc::clone(&pause);
+        let report: Reporter = Arc::new(move |done, _, _| {
+            if done > total / 4 {
+                pause_trigger.store(true, Ordering::Relaxed);
+            }
+        });
+
+        let state = fetch_parallel(
+            &settings,
+            &remote,
+            &dest,
+            4,
+            &report,
+            &cancel,
+            Some(&pause),
+            &[],
+        )
+        .expect("第一轮");
+        let FetchState::Paused(offsets) = state else {
+            panic!("应该以暂停收场");
+        };
+        let saved: u64 = offsets.iter().sum();
+        assert!(saved > 0 && saved < total, "暂停时应停在中间，实际 {saved}/{total}");
+        assert_eq!(
+            std::fs::metadata(&dest).expect("半成品还在").len(),
+            total,
+            "半成品要按最终体积占好位，续传才能按偏移写"
+        );
+
+        // 续传：换个干净的暂停旗子，偏移沿用上一轮
+        let pause2: PauseFlag = Arc::new(AtomicBool::new(false));
+        let idle: Reporter = Arc::new(|_, _, _| {});
+        let state = fetch_parallel(
+            &settings,
+            &remote,
+            &dest,
+            4,
+            &idle,
+            &cancel,
+            Some(&pause2),
+            &offsets,
+        )
+        .expect("续传");
+        assert!(matches!(state, FetchState::Complete));
+        let got = std::fs::read(&dest).expect("读回");
+        assert_eq!(got.len() as u64, total);
+        assert!(got == data, "续传拼接后仍要与原文件逐字节一致");
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn single_thread_download_matches() {
+        let data = synthetic_vpk(64 * 1024);
+        let total = data.len() as u64;
+        let url = serve(data.clone());
+        let dest = temp_path("stream.vpk");
+
+        let agent = download_agent(None).expect("建 agent");
+        let remote = probe_remote(&agent, &url).expect("探测直链");
+        let report: Reporter = Arc::new(|_, _, _| {});
+        let cancel = Arc::new(AtomicBool::new(false));
+        let state = fetch_stream(&agent, &remote, &dest, &report, &cancel, None, 0)
+            .expect("单线程下载");
+        assert!(matches!(state, FetchState::Complete));
+        assert!(std::fs::read(&dest).expect("读回") == data);
+        verify_download(&dest, total, true, "456").expect("体积与魔数校验");
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// 真实接口的坑：`file_size` 是**字符串**，时间是 **Unix 秒**。
+    /// 两个都曾经原样透传到界面，一个显示 0 B，一个显示成 1970 年。
+    #[test]
+    fn maps_detail_fields_with_correct_units() {
+        let detail = serde_json::json!({
+            "result": 1,
+            "title": "2019 (Anniversary Edition)",
+            "description": "[b]Bold[/b] campaign",
+            "creator": "76561198000000001",
+            "preview_url": "https://images.steamusercontent.com/x.jpg",
+            "file_size": "309250000",
+            "time_created": 1363336260u64,
+            "time_updated": 1588000000u64,
+            "tags": [{ "tag": "Campaigns" }, { "tag": "Versus" }],
+            "subscriptions": 123837,
+            "favorited": "42",
+            "views": 998211,
+            "filename": "myl4d2addons/2019final.vpk",
+            "hcontent_file": "1234567",
+            "banned": 0
+        });
+
+        let item = item_from_detail("132381280", &detail, Some("DasMaddi".into()), None);
+        assert_eq!(item.file_size, 309_250_000, "file_size 是字符串，也要能解析");
+        assert_eq!(item.time_created, 1_363_336_260_000, "秒要换算成毫秒");
+        assert_eq!(item.time_updated, 1_588_000_000_000);
+        assert_eq!(item.favorited, 42, "数字字段给字符串也要认");
+        assert_eq!(item.tags, vec!["Campaigns", "Versus"]);
+        assert_eq!(item.author_name.as_deref(), Some("DasMaddi"));
+        assert!(!item.banned);
+        assert_eq!(item.ugc_id.as_deref(), Some("1234567"));
+        // BBCode 剥掉，只留纯文本
+        assert!(item.description.contains("Bold campaign"));
+        assert!(!item.description.contains("[b]"));
+    }
+
+    #[test]
+    fn rejects_payload_that_is_not_vpk() {
+        let dest = temp_path("bogus.vpk");
+        let payload = b"<html>403 Forbidden</html>";
+        std::fs::write(&dest, payload).expect("写假文件");
+        // 体积对得上，但内容不是 VPK：这类「错误页伪装成文件」必须拦住
+        let err =
+            verify_download(&dest, payload.len() as u64, true, "789").expect_err("非 VPK 必须被拒");
+        assert!(err.to_string().contains("不是 VPK"), "错误信息要说清原因");
+        assert!(!dest.exists(), "检出不通过要删掉坏文件");
+    }
+
+    #[test]
+    fn parses_workshop_links() {
+        assert_eq!(
+            parse_id("https://steamcommunity.com/sharedfiles/filedetails/?id=123456"),
+            Some("123456".to_string())
+        );
+        assert_eq!(
+            parse_id("https://steamcommunity.com/workshop/filedetails/?id=987&searchtext=x"),
+            Some("987".to_string())
+        );
+        assert_eq!(
+            parse_id("steam://url/CommunityFilePage/555"),
+            Some("555".to_string())
+        );
+        assert_eq!(parse_id("  777  "), Some("777".to_string()));
+        assert_eq!(parse_id("https://example.com/nothing"), None);
+        assert_eq!(parse_id(""), None);
+    }
+
+    /// 作者昵称的三种写法：带 CDATA（最常见的）、纯文本、带实体的。
+    #[test]
+    fn parses_author_name_from_profile_xml() {
+        let cdata = "<profile>\n<steamID64>76561198048089766</steamID64>\n\
+                     <steamID><![CDATA[xdshot]]></steamID>\n</profile>";
+        assert_eq!(parse_steam_id_name(cdata).as_deref(), Some("xdshot"));
+
+        let plain = "<profile><steamID>xdshot</steamID></profile>";
+        assert_eq!(parse_steam_id_name(plain).as_deref(), Some("xdshot"));
+
+        let entity = "<profile><steamID><![CDATA[Bob &amp; Alice]]></steamID></profile>";
+        assert_eq!(parse_steam_id_name(entity).as_deref(), Some("Bob & Alice"));
+
+        // 只有 steamID64、没有昵称（私密/注销账号）不能误判
+        let id_only = "<profile><steamID64>76561198048089766</steamID64></profile>";
+        assert_eq!(parse_steam_id_name(id_only), None);
+        assert_eq!(parse_steam_id_name(""), None);
+    }
+
+    /// 系统代理的两种写法 + 不该认的（socks、无端口）。
+    #[test]
+    fn picks_http_proxy_from_system_settings() {
+        assert_eq!(pick_http_proxy("127.0.0.1:7897").as_deref(), Some("http://127.0.0.1:7897"));
+        assert_eq!(
+            pick_http_proxy("http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892")
+                .as_deref(),
+            Some("http://127.0.0.1:7891"),
+            "有 https 段就优先用它"
+        );
+        assert_eq!(
+            pick_http_proxy("http=127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(pick_http_proxy("socks=127.0.0.1:7890"), None, "只有 socks 就直连");
+        assert_eq!(pick_http_proxy("127.0.0.1"), None, "没端口等于没配");
+        assert_eq!(pick_http_proxy("   "), None);
+    }
+
+    /// 中文抓取的两个坑：闭合 `</div>` 以 `</` 开头（配平必须认得），
+    /// 以及 `workshopItemDescription` 不能被 `workshopItemDescriptionTitle` 前缀截胡。
+    #[test]
+    fn extract_div_text_balances_nested_divs_and_matches_exact_class() {
+        let html = r#"<div class="workshopItemDescriptionTitle">简介</div>
+<div class="workshopItemTitle">巨人城废墟 (Part 1/2)</div>
+<div class="workshopItemDescription" id="highlightContent">
+  <div class="bb_tag">第一行</div>
+  <div class="bb_tag">第二行<br>换行</div>
+</div>"#;
+        assert_eq!(
+            extract_div_text(html, "workshopItemTitle").as_deref(),
+            Some("巨人城废墟 (Part 1/2)")
+        );
+        let desc = extract_div_text(html, "workshopItemDescription").unwrap();
+        assert!(desc.contains("第一行"), "嵌套内容丢了：{desc}");
+        assert!(desc.contains("第二行"), "嵌套内容丢了：{desc}");
+        assert!(!desc.contains("简介"), "误命中 DescriptionTitle：{desc}");
+    }
+
+    #[test]
+    fn html_to_text_strips_tags_and_entities() {
+        assert_eq!(html_to_text("A &amp; B<br/>C <div>x</div>"), "A & B\nC x");
+    }
+}

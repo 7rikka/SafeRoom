@@ -1,0 +1,82 @@
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const exp = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const value = bytes / 1024 ** exp;
+  return `${value >= 100 || exp === 0 ? Math.round(value) : value.toFixed(1)} ${units[exp]}`;
+}
+
+export function formatDate(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatRelative(ms: number | null | undefined): string {
+  if (!ms) return "从未";
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff < 30 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`;
+  return formatDate(ms).slice(0, 10);
+}
+
+/** 用标题算一个稳定的色相，给没有封面的 mod 生成占位渐变 */
+export function hueOf(text: string): number {
+  let hash = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    hash = (hash * 31 + text.charCodeAt(i)) % 360;
+  }
+  return hash;
+}
+
+export function basename(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+/**
+ * 复制文本到剪贴板，返回是否成功。
+ *
+ * WebView2 里 `navigator.clipboard` 只在窗口有焦点时才 settle：没焦点时这个 Promise
+ * 既不 resolve 也不 reject，直接 await 会永远卡住（用户看不到任何反馈）。所以这里
+ * 加 600ms 竞速，超时后走 execCommand 兜底。
+ */
+export async function copyText(text: string): Promise<boolean> {
+  const viaApi = (async () => {
+    if (!navigator.clipboard?.writeText) return false;
+    await navigator.clipboard.writeText(text);
+    return true;
+  })().catch(() => false);
+
+  const timeout = new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 600));
+  const first = await Promise.race([viaApi, timeout]);
+  if (first === true) return true;
+
+  // 兜底：临时 textarea + execCommand（老 API，不受焦点策略限制）
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;top:-1000px;left:-1000px;opacity:0";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 秒数 → 时长的短写法：45 → "45s"，95 → "1m35s"，3800 → "1h03m" */
+export function formatDuration(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds || 0));
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m${String(total % 60).padStart(2, "0")}s`;
+  return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, "0")}m`;
+}

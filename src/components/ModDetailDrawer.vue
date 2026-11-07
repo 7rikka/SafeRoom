@@ -1,0 +1,1185 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import type { CSSProperties } from "vue";
+import { api, toMessage } from "@/api";
+import Icon from "@/components/Icon.vue";
+import { useLibrary } from "@/composables/useLibrary";
+import { useToast } from "@/composables/useToast";
+import { ask } from "@/composables/useConfirm";
+import { translateTag } from "@/tags";
+import type { ModAnalysis, ModDetail, ModEntry } from "@/types";
+import { copyText, formatBytes, formatDate, formatRelative, hueOf } from "@/utils";
+
+const props = defineProps<{ mod: ModEntry }>();
+const emit = defineEmits<{ (e: "close"): void; (e: "toggle"): void }>();
+
+const {
+  reveal,
+  isBusy,
+  activeId,
+  isGameLibrary,
+  installToGame,
+  deleteMod,
+  displayTitle,
+  tagLang,
+  rename,
+  analyze,
+} = useLibrary();
+
+const toast = useToast();
+
+const detail = ref<ModDetail | null>(null);
+const image = ref<string | null>(null);
+const error = ref<string | null>(null);
+const loading = ref(false);
+const localAnalysis = ref<ModAnalysis | null>(null);
+const analyzing = ref(false);
+
+const editing = ref(false);
+const draft = ref("");
+
+const title = computed(() => displayTitle(props.mod));
+const initial = computed(() => (title.value.trim()[0] || "?").toUpperCase());
+const hue = computed(() => hueOf(title.value || props.mod.fileName));
+// 只传色相，明暗交给主题变量，保证浅色下是淡彩而不是一块黑
+const heroStyle = computed<CSSProperties>(() => ({ "--hue": String(hue.value) }) as CSSProperties);
+const description = computed(() => detail.value?.description || props.mod.description || "");
+/** 工坊来源的 MOD 优先显示工坊简介：vpk 里的 addoninfo 常常是英文，作者主要维护工坊那份 */
+const workshopDesc = computed(() => (props.mod.workshopDescription ?? "").trim());
+const showWorkshopDesc = computed(() => props.mod.isWorkshop && !!workshopDesc.value);
+/** 简介看哪一份：工坊 / vpk 内 */
+const descView = ref<"workshop" | "addon">("workshop");
+watch(
+  () => props.mod.fileName,
+  () => {
+    descView.value = "workshop";
+  },
+);
+
+/** 工坊简介里有 BBCode（[h1]、[b]、[url]…），转成能读的纯文本 */
+function plainText(raw: string): string {
+  return raw
+    .replace(/\[\/?(h[1-6]|b|i|u|list|olist|\*|quote|code|noparse|table|tr|td|th|hr)\]/gi, "\n")
+    .replace(/\[url=([^\]]+)\]([\s\S]*?)\[\/url\]/gi, "$2（$1）")
+    .replace(/\[url\]([\s\S]*?)\[\/url\]/gi, "$1")
+    .replace(/\[img\]([\s\S]*?)\[\/img\]/gi, "[图片]")
+    .replace(/\[[^\]]+\]/g, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+const descText = computed(() => {
+  const raw =
+    descView.value === "workshop" && showWorkshopDesc.value ? workshopDesc.value : description.value;
+  return plainText(raw);
+});
+const tags = computed(() =>
+  (props.mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
+);
+
+/** 新分析过的优先，其次是详情接口带回来的，最后是列表里缓存的 */
+const analysis = computed<ModAnalysis | null>(
+  () => localAnalysis.value ?? detail.value?.analysis ?? props.mod.analysis ?? null,
+);
+
+const topDirs = computed(() => (analysis.value?.topDirs ?? []).slice(0, 6));
+const maxDirBytes = computed(() =>
+  Math.max(1, ...topDirs.value.map((d) => d.bytes)),
+);
+
+const compression = computed(() => {
+  const a = analysis.value;
+  if (!a || !a.storedBytes) return null;
+  const ratio = a.totalBytes / a.storedBytes;
+  return ratio > 1.02 ? `${ratio.toFixed(2)}×` : null;
+});
+
+/* ---------- 完整字段 ---------- */
+
+/** 展示方式：表格（好读）/ JSON（原样，方便复制反馈） */
+const fieldView = ref<"table" | "json">("table");
+
+/**
+ * 解析接口返回的**全部**字段。
+ *
+ * 之前详情页只挑了 6 个字段拼摘要，用户看不出「VPK 里到底有什么」，
+ * 也没法判断一个 MOD 为什么跟别的冲突。这里把 entry / analysis / detail
+ * 三段原样摊开：字段名用后端 serde 的名字，值做人类可读的转换。
+ */
+const allFields = computed(() => {
+  const a = analysis.value;
+  const rows: { group: string; label: string; value: string }[] = [];
+  const push = (group: string, label: string, value: unknown) => {
+    if (value === null || value === undefined || value === "") return;
+    rows.push({
+      group,
+      label,
+      value: typeof value === "number" ? value.toLocaleString("zh-CN") : String(value),
+    });
+  };
+
+  push("文件", "fileName", props.mod.fileName);
+  push("文件", "sizeBytes", formatBytes(props.mod.sizeBytes));
+  push("文件", "modifiedAt", formatDate(props.mod.modifiedAt));
+  push("文件", "absPath", props.mod.absPath);
+
+  push("解析", "analysis.fileCount", a?.fileCount);
+  push("解析", "analysis.totalBytes", a ? formatBytes(a.totalBytes) : null);
+  push("解析", "analysis.storedBytes", a ? formatBytes(a.storedBytes) : null);
+  push("解析", "analysis.vpkVersion", a?.vpkVersion);
+  push("解析", "analysis.kinds", a?.kinds.join("、"));
+  push("解析", "analysis.topDirs", a ? `${a.topDirs.length} 个顶层目录` : null);
+  push("解析", "analysis.hasAddoninfo", a ? (a.hasAddoninfo ? "是" : "否") : null);
+  push("解析", "analysis.campaign", a ? (a.campaign ? "是（含 maps / missions）" : "否") : null);
+  push("解析", "analysis.analyzedAt", a ? formatDate(a.analyzedAt) : null);
+
+  push("元数据", "title", props.mod.title);
+  push("元数据", "customTitle", props.mod.customTitle);
+  push("元数据", "workshopId", props.mod.workshopId);
+  push("元数据", "workshopTitle", props.mod.workshopTitle);
+  push("元数据", "publishedAt", props.mod.publishedAt ? formatDate(props.mod.publishedAt) : null);
+  push("元数据", "author", props.mod.author);
+  push("元数据", "version", props.mod.version);
+  push("元数据", "tags", props.mod.tags.join("、"));
+  push("元数据", "priorityRank", props.mod.priorityRank === null ? "未登记" : `#${props.mod.priorityRank + 1}`);
+  push("元数据", "enabled", props.mod.enabled ? "已启用" : "已禁用");
+  push("元数据", "isWorkshop", props.mod.isWorkshop ? "是" : "否");
+  push("元数据", "hasImage", props.mod.hasImage ? "是" : "否");
+  push("元数据", "valid", props.mod.valid ? "正常" : "异常");
+  push("元数据", "parseError", props.mod.parseError);
+
+  push("详情", "detail.vpkVersion", detail.value?.vpkVersion);
+  push("详情", "detail.fileCount", detail.value?.fileCount);
+  push("详情", "detail.description", detail.value?.description ? `${detail.value.description.length} 字` : null);
+  push(
+    "详情",
+    "detail.addonInfoRaw",
+    detail.value?.addonInfoRaw ? `${detail.value.addonInfoRaw.split("\n").length} 行` : null,
+  );
+
+  return rows;
+});
+
+/** 原始 JSON：字段名与后端一致，排查问题直接复制这段 */
+const rawJson = computed(() =>
+  JSON.stringify(
+    {
+      entry: props.mod,
+      analysis: analysis.value,
+      detail: detail.value ? { ...detail.value, addonInfoRaw: detail.value.addonInfoRaw ?? null } : null,
+    },
+    null,
+    2,
+  ),
+);
+
+const groupedFields = computed(() => {
+  const map = new Map<string, { label: string; value: string }[]>();
+  for (const row of allFields.value) {
+    if (!map.has(row.group)) map.set(row.group, []);
+    map.get(row.group)?.push({ label: row.label, value: row.value });
+  }
+  return [...map.entries()].map(([group, rows]) => ({ group, rows }));
+});
+
+async function copyJson() {
+  if (await copyText(rawJson.value)) toast.success("已复制解析后的完整 JSON");
+  else toast.error("复制失败，可以手动选中 JSON 复制");
+}
+
+async function load() {
+  loading.value = true;
+  error.value = null;
+  detail.value = null;
+  image.value = null;
+  localAnalysis.value = null;
+  try {
+    detail.value = await api.detail(activeId.value ?? "", props.mod.fileName);
+  } catch (err) {
+    error.value = toMessage(err);
+  }
+  try {
+    if (props.mod.hasImage) image.value = await api.image(activeId.value ?? "", props.mod.fileName);
+  } catch {
+    image.value = null;
+  }
+  loading.value = false;
+}
+
+async function reanalyze() {
+  if (analyzing.value) return;
+  analyzing.value = true;
+  const next = await analyze(props.mod);
+  if (next) localAnalysis.value = next;
+  analyzing.value = false;
+}
+
+function startEdit() {
+  draft.value = title.value;
+  editing.value = true;
+}
+
+async function commitEdit() {
+  if (!editing.value) return;
+  editing.value = false;
+  const next = draft.value.trim();
+  await rename(props.mod, !next || next === props.mod.title ? null : next);
+}
+
+function onKey(event: KeyboardEvent) {
+  if (event.key === "Escape" && !editing.value) emit("close");
+}
+
+async function onDelete() {
+  const ok = await ask({
+    title: `删除这个 MOD？`,
+    message: displayTitle(props.mod),
+    detail: "文件会移入系统回收站（可找回），同时取消其在库里的启用、并从清单中移除。",
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  const ok2 = await deleteMod(props.mod);
+  if (ok2) emit("close");
+}
+
+onMounted(() => {
+  void load();
+  window.addEventListener("keydown", onKey);
+  document.body.style.overflow = "hidden";
+});
+
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
+  document.body.style.overflow = "";
+});
+
+watch(
+  () => props.mod.fileName,
+  () => {
+    editing.value = false;
+    void load();
+  },
+);
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="overlay" @click.self="emit('close')">
+      <aside class="drawer fade-up" role="dialog" aria-modal="true">
+        <header class="top">
+          <span class="eyebrow">MOD 详情</span>
+          <button class="icon-btn" title="关闭 (Esc)" @click="emit('close')">
+            <Icon name="x" :size="15" />
+          </button>
+        </header>
+
+        <div class="scroll">
+          <div class="hero" :style="heroStyle">
+            <img v-if="image" :src="image" :alt="title" />
+            <div v-else class="hero-fallback">
+              <svg class="hero-mark" viewBox="0 0 100 100" aria-hidden="true">
+                <circle cx="50" cy="50" r="34" fill="none" stroke="currentColor" stroke-width="0.9" />
+                <path d="M50 4v18M50 78v18M4 50h18M78 50h18" stroke="currentColor" stroke-width="0.9" />
+              </svg>
+              <span>{{ initial }}</span>
+            </div>
+            <div class="hero-shade" v-if="image" />
+            <span v-if="mod.isWorkshop" class="hero-badge">WORKSHOP</span>
+          </div>
+
+          <div class="content">
+            <!-- 标题：点铅笔改名 -->
+            <div class="title-row">
+              <input
+                v-if="editing"
+                v-model="draft"
+                class="title-input"
+                spellcheck="false"
+                @keydown.enter.prevent="commitEdit()"
+                @keydown.esc.prevent="editing = false"
+                @blur="commitEdit()"
+              />
+              <h2 v-else class="title">{{ title }}</h2>
+              <button v-if="!editing" class="title-edit" title="重命名（留空恢复原名）" @click="startEdit">
+                <Icon name="pencil" :size="13" />
+              </button>
+            </div>
+            <p v-if="mod.customTitle" class="original-name">
+              原始名称：<span>{{ mod.title }}</span>
+            </p>
+
+            <div class="chips">
+              <span class="chip" :class="{ on: mod.enabled }">
+                <i class="dot" />
+                {{ mod.enabled ? "已启用" : "已禁用" }}
+              </span>
+              <span v-if="mod.isWorkshop" class="chip info">
+                <Icon name="store" :size="11" />
+                工坊{{ mod.workshopId ? ` #${mod.workshopId}` : "" }}
+              </span>
+              <span v-if="mod.version" class="chip">v{{ mod.version }}</span>
+              <span v-if="mod.priorityRank !== null" class="chip">加载顺序 #{{ mod.priorityRank + 1 }}</span>
+              <span v-if="!mod.valid" class="chip danger">
+                <Icon name="alert" :size="11" /> 文件异常
+              </span>
+            </div>
+
+            <div v-if="error" class="error">
+              <Icon name="alert" :size="14" />
+              <span>{{ error }}</span>
+            </div>
+
+            <dl class="kv">
+              <div><dt>作者</dt><dd>{{ mod.author || "未知" }}</dd></div>
+              <div><dt>体积</dt><dd>{{ formatBytes(mod.sizeBytes) }}</dd></div>
+              <div><dt>安装时间</dt><dd>{{ formatDate(mod.modifiedAt) }}</dd></div>
+              <div v-if="mod.publishedAt">
+                <dt>发表时间</dt>
+                <dd :title="formatRelative(mod.publishedAt)">{{ formatDate(mod.publishedAt) }}</dd>
+              </div>
+              <div>
+                <dt>文件</dt>
+                <dd>
+                  <span v-if="loading" class="skeleton inline" />
+                  <template v-else>{{ detail ? `${detail.fileCount} 个` : "—" }}</template>
+                </dd>
+              </div>
+              <div><dt>VPK 版本</dt><dd>{{ detail?.vpkVersion ?? analysis?.vpkVersion ?? "—" }}</dd></div>
+              <div>
+                <dt>来源</dt>
+                <dd>{{ mod.isWorkshop ? "创意工坊" : isGameLibrary ? "本地 addons" : "自建库" }}</dd>
+              </div>
+            </dl>
+
+            <!-- 拆包分析 -->
+            <section class="block">
+              <div class="block-head">
+                <h4>拆包分析</h4>
+                <button class="mini-btn" :disabled="analyzing" @click="reanalyze">
+                  <Icon name="package" :size="12" :class="{ spin: analyzing }" />
+                  {{ analyzing ? "分析中…" : analysis ? "重新分析" : "立即分析" }}
+                </button>
+              </div>
+
+              <template v-if="analysis">
+                <div class="stat-grid">
+                  <div class="stat">
+                    <span class="stat-num">{{ analysis.fileCount }}</span>
+                    <span class="stat-label">内含文件</span>
+                  </div>
+                  <div class="stat">
+                    <span class="stat-num">{{ formatBytes(analysis.totalBytes) }}</span>
+                    <span class="stat-label">解包后体积</span>
+                  </div>
+                  <div class="stat">
+                    <span class="stat-num">{{ analysis.kinds.length || "—" }}</span>
+                    <span class="stat-label">内容类型</span>
+                  </div>
+                </div>
+
+                <div v-if="analysis.kinds.length" class="kinds">
+                  <span v-for="kind in analysis.kinds" :key="kind" class="kind">{{ kind }}</span>
+                </div>
+
+                <ul v-if="topDirs.length" class="dirs">
+                  <li v-for="dir in topDirs" :key="dir.dir" class="dir">
+                    <span class="dir-name mono">{{ dir.dir }}</span>
+                    <span class="dir-bar">
+                      <span :style="{ width: `${Math.max(4, (dir.bytes / maxDirBytes) * 100)}%` }" />
+                    </span>
+                    <span class="dir-meta">{{ dir.files }} 个 · {{ formatBytes(dir.bytes) }}</span>
+                  </li>
+                </ul>
+
+                <p class="analysis-note">
+                  <template v-if="analysis.campaign">
+                    <span class="flag ok">战役地图</span>
+                  </template>
+                  <template v-if="analysis.hasAddoninfo">
+                    <span class="flag">含 addoninfo.txt</span>
+                  </template>
+                  <template v-if="compression">
+                    <span class="flag">压缩比 {{ compression }}</span>
+                  </template>
+                  <span class="faint">分析于 {{ formatRelative(analysis.analyzedAt) }}</span>
+                </p>
+              </template>
+              <p v-else class="analysis-empty">
+                {{ loading ? "正在读取 VPK 目录树…" : "还没有拆包记录，点「立即分析」读一下 VPK 的目录树。" }}
+              </p>
+            </section>
+
+            <section class="block">
+              <div class="block-head">
+                <h4>完整字段</h4>
+                <div class="field-switch">
+                  <button
+                    class="mini-btn"
+                    :class="{ on: fieldView === 'table' }"
+                    @click="fieldView = 'table'"
+                  >
+                    表格
+                  </button>
+                  <button
+                    class="mini-btn"
+                    :class="{ on: fieldView === 'json' }"
+                    @click="fieldView = 'json'"
+                  >
+                    JSON
+                  </button>
+                  <button class="mini-btn" title="复制完整 JSON" @click="copyJson">
+                    <Icon name="file" :size="12" />
+                    复制
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="fieldView === 'table'" class="fields">
+                <div v-for="section in groupedFields" :key="section.group" class="field-group">
+                  <div class="field-group-title">{{ section.group }}</div>
+                  <dl class="field-list">
+                    <div v-for="row in section.rows" :key="row.label">
+                      <dt class="mono">{{ row.label }}</dt>
+                      <dd :title="row.value">{{ row.value }}</dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
+              <pre v-else class="json mono">{{ rawJson }}</pre>
+            </section>
+
+            <section class="block">
+              <div class="block-head">
+                <h4>
+                  简介
+                  <span class="src-tag">
+                    {{ descView === "workshop" && showWorkshopDesc ? "工坊" : "addoninfo.txt" }}
+                  </span>
+                </h4>
+                <button
+                  v-if="showWorkshopDesc && description"
+                  class="mini-btn"
+                  title="工坊简介和 vpk 里的 addoninfo 常常不是同一份"
+                  @click="descView = descView === 'workshop' ? 'addon' : 'workshop'"
+                >
+                  看{{ descView === "workshop" ? " addoninfo" : "工坊简介" }}
+                </button>
+              </div>
+              <p class="desc">
+                {{ descText || "这个 Mod 没有写简介。" }}
+              </p>
+              <p v-if="showWorkshopDesc" class="desc-note">
+                简介由作者撰写，Steam 不做机器翻译；可以在「设置 → 工坊接口语言」切换接口语言，
+                但对没做多语言版本的条目仍然只有原文。
+              </p>
+            </section>
+
+            <section v-if="tags.length" class="block">
+              <h4>标签</h4>
+              <div class="tags">
+                <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">
+                  <Icon name="tag" :size="10" />{{ tag.label }}
+                </span>
+              </div>
+            </section>
+
+            <section class="block">
+              <h4>文件</h4>
+              <div class="path-row">
+                <Icon name="box" :size="13" />
+                <span class="mono ellipsis">{{ mod.fileName }}</span>
+                <button class="link" @click="reveal(mod.fileName)">定位</button>
+              </div>
+              <p class="path-full mono faint">{{ mod.absPath }}</p>
+            </section>
+
+            <details v-if="detail?.addonInfoRaw" class="raw">
+              <summary>addoninfo.txt 原文</summary>
+              <pre class="mono">{{ detail.addonInfoRaw }}</pre>
+            </details>
+          </div>
+        </div>
+
+        <footer class="actions">
+          <button class="btn" :disabled="isBusy(mod.fileName)" @click="emit('toggle')">
+            <Icon name="power" :size="15" />
+            {{ mod.enabled ? "禁用此 Mod" : "启用此 Mod" }}
+          </button>
+          <button
+            v-if="!isGameLibrary"
+            class="btn btn-primary"
+            :disabled="isBusy(mod.fileName)"
+            @click="installToGame(mod)"
+          >
+            <Icon name="download" :size="15" />
+            安装到游戏
+          </button>
+          <button v-else class="btn btn-primary" @click="reveal(mod.fileName)">
+            <Icon name="folder" :size="15" />
+            在文件夹中显示
+          </button>
+          <button
+            class="btn btn-ghost danger"
+            :disabled="isBusy(mod.fileName)"
+            @click="onDelete"
+          >
+            <Icon name="trash" :size="15" />
+            删除
+          </button>
+        </footer>
+      </aside>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.overlay {
+  position: fixed;
+  inset: 0;
+  /* 层级：标签浮层 50 < 抽屉 60 < 新建库对话框 70 < Toast 80 */
+  z-index: 60;
+  background: var(--overlay);
+  backdrop-filter: blur(2px);
+  display: flex;
+  justify-content: flex-end;
+  animation: fade-in 0.18s ease both;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.drawer {
+  width: min(460px, 94vw);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--drawer-bg);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+}
+
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 46px;
+  padding: 0 14px 0 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.eyebrow {
+  font-size: 10.5px;
+  letter-spacing: 2px;
+  color: var(--text-3);
+}
+
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+}
+
+.icon-btn:hover {
+  background: var(--hover-strong);
+  color: var(--text);
+}
+
+.scroll {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.hero {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background:
+    radial-gradient(
+      120% 120% at 20% 0%,
+      hsl(var(--hue, 0) var(--thumb-sat-1) var(--thumb-l1)) 0%,
+      hsl(calc(var(--hue, 0) + 30) var(--thumb-sat-2) var(--thumb-l2)) 55%,
+      var(--thumb-base) 100%
+    );
+}
+
+.hero img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.hero-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+.hero-mark {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 46%;
+  transform: translate(-50%, -50%);
+  color: var(--thumb-mark);
+  opacity: 0.75;
+}
+
+.hero-fallback span {
+  position: relative;
+  font-size: 62px;
+  font-weight: 700;
+  color: var(--thumb-initial);
+}
+
+.hero-shade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, transparent 45%, rgba(12, 14, 18, 0.85) 100%);
+}
+
+.hero-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  color: var(--img-badge-info-text);
+  background: var(--img-badge-info-bg);
+  border: 1px solid var(--img-badge-info-border);
+  backdrop-filter: blur(6px);
+}
+
+.content {
+  padding: 16px 18px 22px;
+}
+
+.title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.title {
+  flex: 1;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.title-edit {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--text-3);
+}
+
+.title-edit:hover {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.title-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-line);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+  outline: none;
+}
+
+.original-name {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-3);
+  word-break: break-word;
+}
+
+.original-name span {
+  color: var(--text-2);
+}
+
+.chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.chip.on {
+  color: var(--ok-text);
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+}
+
+.chip.info {
+  color: var(--info-text);
+  border-color: var(--info-line);
+  background: var(--info-soft);
+}
+
+.chip.danger {
+  color: var(--danger-text);
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+}
+
+.chip .dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px 14px;
+  margin: 16px 0 4px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--fill-soft);
+  border: 1px solid var(--border);
+}
+
+.kv > div {
+  min-width: 0;
+}
+
+dt {
+  font-size: 10.5px;
+  color: var(--text-3);
+  margin-bottom: 3px;
+}
+
+dd {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.skeleton.inline {
+  display: inline-block;
+  width: 40px;
+  height: 9px;
+}
+
+.block {
+  margin-top: 18px;
+}
+
+.block h4 {
+  font-size: 11px;
+  letter-spacing: 1.4px;
+  color: var(--text-3);
+  font-weight: 600;
+  margin-bottom: 8px;
+  text-transform: uppercase;
+}
+
+.block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.block-head h4 {
+  margin-bottom: 0;
+}
+
+.mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 10.5px;
+}
+
+.mini-btn:hover:not(:disabled) {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.mini-btn.on {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+/* ---- 完整字段 ---- */
+.field-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.fields {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.field-group-title {
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  margin-bottom: 4px;
+}
+
+.field-list {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.field-list > div {
+  display: grid;
+  grid-template-columns: minmax(150px, 44%) minmax(0, 1fr);
+  gap: 10px;
+  align-items: baseline;
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+
+.field-list > div:nth-child(odd) {
+  background: var(--bg-soft);
+}
+
+.field-list dt {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.field-list dd {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.json {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.mini-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ---------- 拆包分析 ---------- */
+
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  background: var(--fill-soft);
+  border: 1px solid var(--border);
+}
+
+.stat-num {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-label {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.kinds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 9px;
+}
+
+.kind {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.dirs {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dir {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.dir-name {
+  font-size: 10.5px;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dir-bar {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.dir-bar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-grad);
+}
+
+.dir-meta {
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.analysis-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 10.5px;
+}
+
+.flag {
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.flag.ok {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.analysis-empty {
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.6;
+}
+
+.desc {
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  user-select: text;
+  margin: 0;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.src-tag {
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  font-size: 9.5px;
+  font-weight: 400;
+  color: var(--text-dim);
+  letter-spacing: 0.03em;
+}
+
+.desc-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text-dim);
+}
+
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 7px;
+}
+
+.path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 11.5px;
+}
+
+.link {
+  margin-left: auto;
+  color: var(--accent-text);
+  font-size: 11.5px;
+}
+
+.link:hover {
+  text-decoration: underline;
+}
+
+.path-full {
+  margin-top: 6px;
+  font-size: 10.5px;
+  word-break: break-all;
+  user-select: text;
+}
+
+.raw {
+  margin-top: 18px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--fill-soft);
+  overflow: hidden;
+}
+
+.raw summary {
+  padding: 9px 12px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.raw summary::-webkit-details-marker {
+  display: none;
+}
+
+.raw pre {
+  margin: 0;
+  padding: 0 12px 12px;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--text-3);
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 220px;
+  overflow: auto;
+  user-select: text;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.actions .btn {
+  flex: 1;
+  justify-content: center;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+</style>

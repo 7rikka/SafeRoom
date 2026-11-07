@@ -1,0 +1,1699 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { IS_TAURI, api, toMessage } from "@/api";
+import Icon from "@/components/Icon.vue";
+import ToggleSwitch from "@/components/ToggleSwitch.vue";
+import { useLibrary } from "@/composables/useLibrary";
+import { usePrefs } from "@/composables/usePrefs";
+import { THEMES, useTheme } from "@/composables/useTheme";
+import { useToast } from "@/composables/useToast";
+import type { DeeplinkStatus } from "@/types";
+import { formatDate, formatRelative } from "@/utils";
+
+const emit = defineEmits<{ (e: "create-library"): void }>();
+
+const toast = useToast();
+
+const {
+  location,
+  settings,
+  configPath,
+  appVersion,
+  lastScan,
+  mods,
+  enabledCount,
+  detectGame,
+  setGameDir,
+  openAddonsDir,
+  openPath,
+  libraries,
+  activeLibrary,
+  isGameLibrary,
+  downloadThreads,
+  setDownloadThreads,
+  maxConcurrentDownloads,
+  setMaxConcurrentDownloads,
+  verifyDownloads,
+  setVerifyDownloads,
+  downloadViaProxy,
+  setDownloadProxy,
+  notifications,
+  setNotifications,
+  installMode,
+  setInstallMode,
+  openLibrary,
+  activateLibrary,
+  proxy,
+  setProxy,
+  debugMode,
+  setDebugMode,
+  probeNetwork,
+  tagLang,
+  namePriority,
+  serverRegion,
+  saveUiPrefs,
+} = useLibrary();
+
+const TAG_LANGS = [
+  { key: "zh" as const, label: "中文", hint: "工坊标签翻成中文（战役/对抗/贴图…）" },
+  { key: "en" as const, label: "原文", hint: "保持 Steam 上的英文原文" },
+];
+
+const NAME_PRIORITIES = [
+  { key: "original" as const, label: "原文优先", hint: "排序用插件里的原始名称" },
+  { key: "custom" as const, label: "自定义名称优先", hint: "排序用你改过的名字" },
+];
+
+const REGIONS = [
+  { key: "all", label: "全部" },
+  { key: "asia", label: "亚洲" },
+  { key: "eu", label: "欧洲" },
+  { key: "us-east", label: "美东" },
+  { key: "us-west", label: "美西" },
+];
+
+/** 工坊接口语言（和 Steam 的 ELanguage 对齐） */
+const LANGUAGES = [
+  { key: "schinese", label: "简体中文" },
+  { key: "tchinese", label: "繁体中文" },
+  { key: "english", label: "English" },
+  { key: "japanese", label: "日本語" },
+  { key: "koreana", label: "한국어" },
+  { key: "russian", label: "Русский" },
+  { key: "spanish", label: "Español" },
+  { key: "french", label: "Français" },
+  { key: "german", label: "Deutsch" },
+  { key: "portuguese", label: "Português" },
+  { key: "brazilian", label: "Português (BR)" },
+];
+
+const { theme, setTheme } = useTheme();
+const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
+const THREAD_CHOICES = [1, 2, 4, 8, 16];
+/** 同时下载的任务数：单条任务已经开了多路连接，任务级并发给太多反而互相抢带宽 */
+const CONCURRENCY_CHOICES = [1, 2, 3, 4, 5];
+
+/** 「安装到游戏」的三种落盘方式 */
+const INSTALL_MODES = [
+  {
+    key: "hardlink" as const,
+    label: "硬链接",
+    hint: "同一份数据在库里和 addons 各有一个名字：不占第二份空间，库里删掉文件游戏里照样能读。要求两边在同一个盘（同卷）。",
+  },
+  {
+    key: "symlink" as const,
+    label: "符号链接",
+    hint: "addons 里是一个指向库里文件的快捷方式，可以跨盘。Windows 建符号链接需要管理员权限或开启「开发者模式」，权限不足会自动改用复制。",
+  },
+  {
+    key: "copy" as const,
+    label: "复制",
+    hint: "真复制一份到 addons，最稳、跨盘也没问题，代价是占双份空间；之后改库里的文件不会影响游戏那一份。",
+  },
+];
+
+const installModeHint = computed(
+  () => INSTALL_MODES.find((m) => m.key === installMode.value)?.hint ?? "",
+);
+const themes = THEMES;
+const currentSkin = computed(() => themes.find((t) => t.key === theme.value) ?? themes[0]);
+
+const manualPath = ref("");
+const saving = ref(false);
+const detecting = ref(false);
+const proxyInput = ref("");
+const savingProxy = ref(false);
+/** Windows 系统代理由后端探测，手填为空时应用会用它 */
+const systemProxy = ref<string | null>(null);
+const probing = ref(false);
+const probeResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
+const savingDebug = ref(false);
+const savingVerify = ref(false);
+const savingDownloadProxy = ref(false);
+const savingNotifications = ref(false);
+
+async function onToggleDebug(next: boolean) {
+  savingDebug.value = true;
+  try {
+    await setDebugMode(next);
+  } finally {
+    savingDebug.value = false;
+  }
+}
+
+async function onToggleVerify(next: boolean) {
+  savingVerify.value = true;
+  try {
+    await setVerifyDownloads(next);
+  } finally {
+    savingVerify.value = false;
+  }
+}
+
+async function onToggleDownloadProxy(next: boolean) {
+  savingDownloadProxy.value = true;
+  try {
+    await setDownloadProxy(next);
+  } finally {
+    savingDownloadProxy.value = false;
+  }
+}
+
+async function onToggleNotifications(next: boolean) {
+  savingNotifications.value = true;
+  try {
+    await setNotifications(next);
+  } finally {
+    savingNotifications.value = false;
+  }
+}
+
+/** 下载实际会走的出口：开关打开才有代理，否则一律直连 */
+const effectiveProxy = computed(() => proxy.value || systemProxy.value || null);
+
+/* ---------- 浏览器扩展联动（saferoom://） ---------- */
+
+const deeplink = ref<DeeplinkStatus | null>(null);
+const savingDeeplink = ref(false);
+
+/** 注册表里的命令行指向当前这个 exe 才算真的能用 */
+const deeplinkReady = computed(() => deeplink.value?.matchesCurrent === true);
+
+async function loadDeeplink() {
+  try {
+    deeplink.value = await api.deeplinkStatus();
+  } catch {
+    deeplink.value = null;
+  }
+}
+
+async function registerDeeplink() {
+  savingDeeplink.value = true;
+  try {
+    deeplink.value = await api.deeplinkRegister();
+    toast.success("已把 saferoom:// 指向当前程序");
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    savingDeeplink.value = false;
+  }
+}
+
+const downloadEgress = computed(() =>
+  downloadViaProxy.value
+    ? effectiveProxy.value
+      ? `经代理 ${effectiveProxy.value}`
+      : "直连（未配置代理）"
+    : "直连（已关闭代理）",
+);
+
+onMounted(async () => {
+  void loadDeeplink();
+  try {
+    systemProxy.value = await api.detectProxy();
+  } catch {
+    systemProxy.value = null;
+  }
+  try {
+    const saved = await api.settings();
+    steamKey.value = saved.steamApiKey ?? null;
+    socks5Proxy.value = saved.socks5Proxy ?? null;
+  } catch {
+    steamKey.value = null;
+  }
+});
+
+/* ---------- 服务器搜索：Steam Web API key ---------- */
+
+const steamKey = ref<string | null>(null);
+const steamKeyInput = ref("");
+const savingKey = ref(false);
+const keyError = ref<string | null>(null);
+
+async function onSaveKey(value?: string) {
+  const next = value ?? steamKeyInput.value;
+  savingKey.value = true;
+  keyError.value = null;
+  try {
+    steamKey.value = await api.setSteamKey(next);
+    steamKeyInput.value = "";
+    if (settings.value) settings.value = { ...settings.value, steamApiKey: steamKey.value };
+  } catch (err) {
+    // 格式不对时后端会说清楚，直接把原因显示出来
+    keyError.value = String((err as Error)?.message ?? err);
+  } finally {
+    savingKey.value = false;
+  }
+}
+
+const folderLibrary = computed(
+  () => libraries.value.find((l) => l.kind === "folder") ?? null,
+);
+
+/* ---------- 服务器刷新：SOCKS5 ---------- */
+
+const socks5Proxy = ref<string | null>(null);
+const socks5Input = ref("");
+const savingSocks5 = ref(false);
+const socks5Error = ref<string | null>(null);
+
+async function onSaveSocks5(value?: string) {
+  const target = value ?? socks5Input.value;
+  savingSocks5.value = true;
+  socks5Error.value = null;
+  try {
+    socks5Proxy.value = await api.setSocks5(target);
+    if (socks5Proxy.value) socks5Input.value = "";
+    else socks5Input.value = "";
+    if (settings.value) settings.value = { ...settings.value, socks5Proxy: socks5Proxy.value };
+  } catch (err) {
+    socks5Error.value = String((err as Error)?.message ?? err);
+  } finally {
+    savingSocks5.value = false;
+  }
+}
+
+/* ---------- 工坊接口语言 ---------- */
+
+const workshopLanguage = computed(() => settings.value?.workshopLanguage ?? "schinese");
+
+async function onPickLanguage(language: string) {
+  try {
+    const saved = await api.setWorkshopLanguage(language);
+    settings.value = saved;
+  } catch (err) {
+    toast.error(String((err as Error)?.message ?? err));
+  }
+}
+
+async function onDetect() {
+  detecting.value = true;
+  await detectGame();
+  detecting.value = false;
+}
+
+async function onSavePath() {
+  if (!manualPath.value.trim()) return;
+  saving.value = true;
+  const found = await setGameDir(manualPath.value.trim());
+  if (found) manualPath.value = "";
+  saving.value = false;
+}
+
+async function onSaveProxy(value?: string) {
+  const target = value ?? proxyInput.value;
+  savingProxy.value = true;
+  probeResult.value = null;
+  const saved = await setProxy(target);
+  if (saved !== null || !target.trim()) proxyInput.value = "";
+  savingProxy.value = false;
+}
+
+async function onProbe() {
+  probing.value = true;
+  probeResult.value = null;
+  try {
+    probeResult.value = await probeNetwork();
+  } catch (err) {
+    probeResult.value = { ok: false, latencyMs: 0, message: String(err) };
+  } finally {
+    probing.value = false;
+  }
+}
+</script>
+
+<template>
+  <section class="view">
+    <header class="head">
+      <div>
+        <h1>设置</h1>
+        <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录与配置存储</p>
+      </div>
+    </header>
+
+    <div class="stack">
+      <!-- 外观 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="palette" :size="16" />
+            <h2>外观</h2>
+          </div>
+          <span class="chip">{{ currentSkin.label }}</span>
+        </div>
+
+        <div class="skins">
+          <button
+            v-for="item in themes"
+            :key="item.key"
+            class="skin-card"
+            :class="[`preview-${item.key}`, { active: theme === item.key }]"
+            :aria-pressed="theme === item.key"
+            @click="setTheme(item.key)"
+          >
+            <span class="skin-preview" aria-hidden="true">
+              <span class="sp-side">
+                <i class="dot" />
+                <i />
+                <i />
+              </span>
+              <span class="sp-main">
+                <span class="sp-title" />
+                <span class="sp-cards"><i /><i /><i /></span>
+              </span>
+            </span>
+            <span class="skin-meta">
+              <Icon :name="item.key === 'light' ? 'sun' : 'moon'" :size="13" />
+              <strong>{{ item.label }}</strong>
+              <em>{{ item.hint }}</em>
+              <Icon v-if="theme === item.key" name="check" :size="14" class="skin-check" />
+            </span>
+          </button>
+        </div>
+
+        <p class="note">切换立即生效，并会在下次启动时保留。默认使用浅色。</p>
+
+        <div class="field">
+          <label class="label">字号</label>
+          <div class="font-scale">
+            <button
+              v-for="f in fontScales"
+              :key="f.key"
+              class="font-btn"
+              :class="{ active: fontScale === f.key }"
+              :aria-pressed="fontScale === f.key"
+              @click="setFontScale(f.key)"
+            >
+              <span class="font-demo" :style="{ fontSize: `${13 * f.zoom}px` }">Aa</span>
+              <span class="font-label">{{ f.label }}</span>
+              <span class="font-hint">{{ f.hint }}</span>
+            </button>
+          </div>
+          <p class="note">
+            整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">MOD 列表显示方式</label>
+          <div class="mode-list">
+            <button
+              v-for="mode in viewModes"
+              :key="mode.key"
+              class="mode-btn"
+              :class="{ active: viewMode === mode.key }"
+              :aria-pressed="viewMode === mode.key"
+              @click="setViewMode(mode.key)"
+            >
+              <Icon :name="mode.icon" :size="16" />
+              <strong>{{ mode.label }}</strong>
+              <em>{{ mode.hint }}</em>
+              <Icon v-if="viewMode === mode.key" name="check" :size="13" class="mode-check" />
+            </button>
+          </div>
+          <p class="note">MOD 库页面的工具栏里也有同一组按钮，可以随时切换。</p>
+        </div>
+      </div>
+
+      <!-- 显示与筛选 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="filter" :size="16" />
+            <h2>显示与筛选</h2>
+          </div>
+          <span class="chip">{{ tagLang === "zh" ? "中文标签" : "原文标签" }}</span>
+        </div>
+
+        <div class="field">
+          <label class="label">标签语言</label>
+          <div class="mode-list">
+            <button
+              v-for="item in TAG_LANGS"
+              :key="item.key"
+              class="mode-btn"
+              :class="{ active: tagLang === item.key }"
+              :aria-pressed="tagLang === item.key"
+              @click="saveUiPrefs({ tagLang: item.key })"
+            >
+              <Icon name="tag" :size="15" />
+              <strong>{{ item.label }}</strong>
+              <em>{{ item.hint }}</em>
+              <Icon v-if="tagLang === item.key" name="check" :size="13" class="mode-check" />
+            </button>
+          </div>
+          <p class="note">
+            工坊标签是固定英文枚举（Campaigns / Versus / Textures…），翻成中文更好认；
+            没收录的标签一律原样显示，不会瞎翻。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">名称排序优先</label>
+          <div class="mode-list">
+            <button
+              v-for="item in NAME_PRIORITIES"
+              :key="item.key"
+              class="mode-btn"
+              :class="{ active: namePriority === item.key }"
+              :aria-pressed="namePriority === item.key"
+              @click="saveUiPrefs({ namePriority: item.key })"
+            >
+              <Icon name="pencil" :size="15" />
+              <strong>{{ item.label }}</strong>
+              <em>{{ item.hint }}</em>
+              <Icon v-if="namePriority === item.key" name="check" :size="13" class="mode-check" />
+            </button>
+          </div>
+          <p class="note">
+            下载到库的 MOD 默认显示原始名称，在列表里点铅笔图标可以改成自己的名字；
+            这一项只决定「按名称排序」时用哪个名字比较。MOD 库工具栏里也能随手切换。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">服务器搜索默认区域</label>
+          <div class="threads">
+            <button
+              v-for="r in REGIONS"
+              :key="r.key"
+              class="thread-btn"
+              :class="{ active: serverRegion === r.key }"
+              :aria-pressed="serverRegion === r.key"
+              @click="saveUiPrefs({ serverRegion: r.key })"
+            >
+              {{ r.label }}
+            </button>
+          </div>
+          <p class="note">
+            工具箱里的服务器浏览器会先用这个区域拉列表；区域只影响主服务器列表的筛选，
+            不影响手动输入 <code class="mono">ip:port</code> 查询。
+          </p>
+        </div>
+      </div>
+
+      <!-- MOD 库 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="layers" :size="16" />
+            <h2>MOD 库</h2>
+          </div>
+          <button
+            class="btn btn-sm"
+            :disabled="!!folderLibrary"
+            :title="folderLibrary ? '目前只支持一个自建库，先移除现有的' : '新建自建库'"
+            @click="emit('create-library')"
+          >
+            <Icon name="plus" :size="13" /> 新建库
+          </button>
+        </div>
+
+        <div class="lib-rows">
+          <div
+            v-for="lib in libraries"
+            :key="lib.id"
+            class="lib-row"
+            :class="{ current: lib.id === activeLibrary?.id }"
+          >
+            <span class="lib-dot" :class="lib.kind" />
+            <div class="lib-info">
+              <strong>
+                {{ lib.name }}
+                <em>{{ lib.kind === "game" ? "游戏库" : "自建库" }}</em>
+              </strong>
+              <span class="mono ellipsis" :title="lib.path">{{ lib.path }}</span>
+            </div>
+            <span v-if="lib.id === activeLibrary?.id" class="chip on">使用中</span>
+            <button v-else class="link" @click="activateLibrary(lib.id)">切换</button>
+            <button class="link" @click="openLibrary(lib.id)">打开</button>
+          </div>
+          <p v-if="!libraries.length" class="faint small">还没有任何库，点右上角新建。</p>
+        </div>
+
+        <p class="note">
+          游戏库直接写 <code class="mono">addonlist.txt</code>；自建库的启停只记在库内
+          <code class="mono">.l4d2mm/state.json</code>，需要「安装到游戏」才会进 addons。
+        </p>
+      </div>
+
+      <!-- 网络代理 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="store" :size="16" />
+            <h2>网络代理（工坊解析）</h2>
+          </div>
+          <span class="status" :class="effectiveProxy ? 'ok' : 'bad'">
+            {{ proxy ? "已配置" : systemProxy ? "系统代理" : "直连" }}
+          </span>
+        </div>
+
+        <div class="field">
+          <label class="label">当前代理</label>
+          <div class="path-line">
+            <span class="mono ellipsis" :title="effectiveProxy ?? ''">
+              {{ proxy || (systemProxy ? `${systemProxy}（自动）` : "未配置，直接连接 Steam") }}
+            </span>
+          </div>
+          <p class="note">
+            解析工坊链接、读取物品信息要访问 <code class="mono">api.steampowered.com</code>；
+            作者昵称还要访问 <code class="mono">steamcommunity.com</code>（这条在国内常被墙）。
+            手填为空时会自动跟随 Windows 系统代理（Clash / v2rayN 打开「系统代理」即可），
+            也可以在这里固定一个，例如 <code class="mono">127.0.0.1:7890</code>。
+            <br />
+            这份配置<strong>只负责解析和信息抓取</strong>；下载 MOD 要不要也走它，
+            由下面「工坊下载 → 下载时使用代理」单独决定。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">设置代理</label>
+          <div class="row">
+            <input
+              v-model="proxyInput"
+              class="input"
+              placeholder="http://127.0.0.1:7890 或 127.0.0.1:7890"
+              spellcheck="false"
+              @keydown.enter="onSaveProxy()"
+            />
+            <button class="btn" :disabled="!proxyInput.trim() || savingProxy" @click="onSaveProxy()">
+              {{ savingProxy ? "校验中…" : "保存" }}
+            </button>
+            <button v-if="proxy" class="btn btn-ghost" @click="onSaveProxy('')">
+              {{ systemProxy ? "清除（跟随系统）" : "清除（直连）" }}
+            </button>
+          </div>
+          <p class="note">只支持 http / https 代理，且必须带端口（如 127.0.0.1:7890）；保存时会校验。</p>
+        </div>
+
+        <div class="field">
+          <label class="label">连通性测试</label>
+          <div class="row">
+            <button class="btn" :disabled="probing" @click="onProbe">
+              <Icon name="refresh" :size="14" :class="{ spin: probing }" />
+              {{ probing ? "测试中…" : "测试 Steam 接口" }}
+            </button>
+            <span v-if="probeResult" class="probe" :class="probeResult.ok ? 'ok' : 'bad'">
+              <Icon :name="probeResult.ok ? 'check' : 'alert'" :size="13" />
+              {{ probeResult.message }}
+              <i v-if="probeResult.latencyMs">{{ probeResult.latencyMs }} ms</i>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 服务器搜索 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="server" :size="16" />
+            <h2>服务器搜索</h2>
+          </div>
+          <span class="status" :class="steamKey ? 'ok' : ''">
+            {{ steamKey ? "HTTPS 通道已启用" : "仅 UDP" }}
+          </span>
+        </div>
+
+        <div class="field">
+          <label class="label">Steam Web API key</label>
+          <div class="row">
+            <input
+              v-model="steamKeyInput"
+              class="input mono"
+              type="password"
+              placeholder="32 位十六进制，粘贴后点保存"
+              spellcheck="false"
+              autocomplete="off"
+              @keydown.enter="onSaveKey()"
+            />
+            <button class="btn" :disabled="!steamKeyInput.trim() || savingKey" @click="onSaveKey()">
+              {{ savingKey ? "保存中…" : "保存" }}
+            </button>
+            <button v-if="steamKey" class="btn btn-ghost" @click="onSaveKey('')">清除</button>
+          </div>
+          <p class="note">
+            搜索服务器默认走 UDP 查 master server，但
+            <code class="mono">hl2master.steampowered.com</code> 在部分网络下已经解析不出来，
+            而且 UDP 不走 HTTP 代理。填一个免费的 Web API key 后，搜索会改走
+            <code class="mono">GetServerList</code>（HTTPS，能走代理）。
+            <button class="link" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
+              去申请（免费）
+            </button>
+          </p>
+          <p v-if="keyError" class="note" style="color: var(--danger)">{{ keyError }}</p>
+          <p v-if="steamKey" class="note">
+            当前已保存：<code class="mono">{{ steamKey.slice(0, 4) }}…{{ steamKey.slice(-4) }}</code>
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">SOCKS5 代理（刷新服务器用）</label>
+          <div class="row">
+            <input
+              v-model="socks5Input"
+              class="input mono"
+              placeholder="127.0.0.1:7890 或 socks5://user:pass@127.0.0.1:7890"
+              spellcheck="false"
+              autocomplete="off"
+              @keydown.enter="onSaveSocks5()"
+            />
+            <button class="btn" :disabled="!socks5Input.trim() || savingSocks5" @click="onSaveSocks5()">
+              {{ savingSocks5 ? "校验中…" : "保存" }}
+            </button>
+            <button v-if="socks5Proxy" class="btn btn-ghost" @click="onSaveSocks5('')">清除</button>
+          </div>
+          <p class="note">
+            填了以后「刷新服务器」会优先走这个 SOCKS5，其次是上面那个 HTTP / 系统代理。
+            <br />
+            <strong>注意</strong>：A2S 查在线人数用的是 UDP，SOCKS5 只能转发 TCP，
+            所以 UDP 被运营商拦掉时靠它救不回来——它救的是 Steam 接口这条 HTTPS 通道。
+          </p>
+          <p v-if="socks5Proxy" class="note">
+            当前：<code class="mono">{{ socks5Proxy }}</code>
+          </p>
+          <p v-if="socks5Error" class="note" style="color: var(--danger)">{{ socks5Error }}</p>
+        </div>
+      </div>
+
+      <!-- 调试模式 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="alert" :size="16" />
+            <h2>调试模式</h2>
+          </div>
+          <span class="status" :class="debugMode ? 'ok' : ''">
+            {{ debugMode ? "已开启" : "已关闭" }}
+          </span>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>打开后台日志窗口</strong>
+              <p class="note">
+                开启后会额外弹出一个窗口，实时打印后端在做什么：工坊解析、代理选择、
+                下载分块、扫描结果、写 addonlist 的每一步，以及前端每次调用命令的耗时和错误原因。
+                排查问题时把它开着，比翻终端快得多；关掉窗口就等于关闭调试模式。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="debugMode"
+              :busy="savingDebug"
+              @update:model-value="onToggleDebug"
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- 工坊下载 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="download" :size="16" />
+            <h2>工坊下载</h2>
+          </div>
+          <span class="status" :class="downloadThreads > 1 ? 'ok' : ''">
+            {{ downloadThreads > 1 ? `${downloadThreads} 线程` : "单线程" }}
+          </span>
+        </div>
+
+        <div class="field">
+          <label class="label">下载方式</label>
+          <div class="path-line">
+            <span class="mono ellipsis">Steam CDN 直链 · 匿名下载</span>
+          </div>
+          <p class="note">
+            物品详情接口会直接返回 <code class="mono">file_url</code>（
+            <code class="mono">cdn.steamusercontent.com</code>），匿名可下，不需要 SteamCMD、
+            不需要登录 Steam。下载按 <code class="mono">Range</code> 分块并发，完成后校验体积、VPK 魔数，
+            并按目录树逐条比对 CRC32；
+            如果游戏缓存里已经有这份内容，会直接本地复制，不动网络。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">并发连接数</label>
+          <div class="threads">
+            <button
+              v-for="n in THREAD_CHOICES"
+              :key="n"
+              class="thread-btn"
+              :class="{ active: downloadThreads === n }"
+              :aria-pressed="downloadThreads === n"
+              @click="setDownloadThreads(n)"
+            >
+              {{ n === 1 ? "单线程" : `${n} 线程` }}
+            </button>
+          </div>
+          <p class="note">
+            实测 4 线程比单线程快 2~3 倍（9 MB 从 30s 降到 12s）；8 线程以上在部分网络下反而更慢。
+            网络不稳或经常断流时，调成单线程更省心。
+          </p>
+        </div>
+        <div class="field">
+          <label class="label">同时下载任务数</label>
+          <div class="threads">
+            <button
+              v-for="n in CONCURRENCY_CHOICES"
+              :key="n"
+              class="thread-btn"
+              :class="{ active: maxConcurrentDownloads === n }"
+              :aria-pressed="maxConcurrentDownloads === n"
+              @click="setMaxConcurrentDownloads(n)"
+            >
+              {{ n }} 个
+            </button>
+          </div>
+          <p class="note">
+            队列里同时跑几条任务。每条任务自己还会开上面那几路连接，所以这个值管的是
+            「几个 MOD 一起下」：一次订阅一堆小 MOD 时调高更省事，下大文件时调回 1~2 更稳。
+          </p>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>下载后校验</strong>
+              <p class="note">
+                下完先按 VPK 目录树核对每个文件的偏移和长度，再逐条比对 CRC32
+                （和作者上传时记录在目录树里的一致）。发现截断或写坏的文件会直接删掉并报错，
+                不会留一个坏 MOD 在库里。关掉只保留体积和 VPK 魔数检查，校验更快但抓不出内容损坏。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="verifyDownloads"
+              :busy="savingVerify"
+              @update:model-value="onToggleVerify"
+            />
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>下载时使用代理</strong>
+              <p class="note">
+                打开后，拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）也走上面「网络代理」里那份配置；
+                关掉则一律直连，<strong>连 Windows 系统代理都不套</strong>。
+                Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量；
+                只有直连经常断流、速度极慢时才需要打开。
+              </p>
+              <p class="note">
+                当前出口：<code class="mono">{{ downloadEgress }}</code>
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="downloadViaProxy"
+              :busy="savingDownloadProxy"
+              @update:model-value="onToggleDownloadProxy"
+            />
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>下载提醒</strong>
+              <p class="note">
+                任务开始、完成、失败时在<strong>桌面右下角</strong>弹一条提醒，显示 MOD 标题和状态。
+                提醒是独立的小窗口，主窗口最小化或被浏览器挡住时也看得见，不抢键盘焦点。
+                一次订阅一堆 MOD 时嫌吵就关掉，进度在「下载」页里照样能看。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="notifications"
+              :busy="savingNotifications"
+              @update:model-value="onToggleNotifications"
+            />
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label">工坊接口语言</label>
+          <div class="row">
+            <select
+              class="input select"
+              :value="workshopLanguage"
+              @change="onPickLanguage(($event.target as HTMLSelectElement).value)"
+            >
+              <option v-for="item in LANGUAGES" :key="item.key" :value="item.key">
+                {{ item.label }}
+              </option>
+            </select>
+          </div>
+          <p class="note">
+            接口会按这个语言返回**作者做过多语言版本**的标题、标签等字段。
+            简介正文是作者手写的，Steam 不做机器翻译——所以中文 MOD 用英文写简介时，
+            拿到的仍然是英文原文，这不是取错了字段。
+          </p>
+        </div>
+      </div>
+
+      <!-- 浏览器扩展联动 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="external" :size="16" />
+            <h2>浏览器扩展联动</h2>
+          </div>
+          <span class="status" :class="deeplinkReady ? 'ok' : ''">
+            {{ deeplinkReady ? "已启用" : "未启用" }}
+          </span>
+        </div>
+
+        <div class="rows">
+          <div class="info-row">
+            <span class="label">当前程序</span>
+            <div class="info-value">
+              <span class="mono ellipsis">{{ deeplink?.exe || "—" }}</span>
+            </div>
+          </div>
+          <div class="info-row">
+            <span class="label">协议注册</span>
+            <div class="info-value">
+              <span class="mono ellipsis">{{ deeplink?.command || "未注册 saferoom://" }}</span>
+              <button class="link" :disabled="savingDeeplink" @click="registerDeeplink">
+                {{ deeplink?.command ? "重新注册" : "立即注册" }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="tip">
+          <Icon name="info" :size="14" />
+          <p>
+            装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，
+            点它就通过 <code class="mono">saferoom://</code> 把链接交给本程序：自动切到「下载」页并把物品加进队列。
+            首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。
+          </p>
+        </div>
+      </div>
+
+      <!-- 游戏目录 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="gamepad" :size="16" />
+            <h2>游戏目录</h2>
+          </div>
+          <span v-if="location" class="status ok">已定位</span>
+          <span v-else class="status bad">未定位</span>
+        </div>
+
+        <div class="field">
+          <label class="label">当前路径</label>
+          <div class="path-line">
+            <span class="mono ellipsis" :title="location?.gameDir">
+              {{ location?.gameDir || "尚未设置" }}
+            </span>
+            <button v-if="location" class="btn btn-sm" @click="openAddonsDir">
+              <Icon name="folder" :size="13" />
+              打开 addons
+            </button>
+          </div>
+          <p class="note">
+            管理器通过注册表 + Steam <code class="mono">libraryfolders.vdf</code> 自动查找，
+            每次启动会校验路径是否仍然有效。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">自动检测</label>
+          <div class="row">
+            <button class="btn btn-primary" :disabled="detecting" @click="onDetect">
+              <Icon name="crosshair" :size="15" :class="{ spin: detecting }" />
+              {{ detecting ? "检测中…" : "重新检测游戏位置" }}
+            </button>
+            <span v-if="settings?.lastScanAt" class="faint small">
+              上次扫描 {{ formatRelative(settings.lastScanAt) }}
+            </span>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label">手动指定</label>
+          <div class="row">
+            <input
+              v-model="manualPath"
+              class="input"
+              placeholder="例如 D:\SteamLibrary\steamapps\common\Left 4 Dead 2"
+              spellcheck="false"
+              @keydown.enter="onSavePath"
+            />
+            <button class="btn" :disabled="!manualPath.trim() || saving" @click="onSavePath">
+              {{ saving ? "校验中…" : "保存" }}
+            </button>
+          </div>
+          <p class="note">选择包含 <code class="mono">left4dead2</code> 文件夹的那一层即可。</p>
+        </div>
+
+        <div class="field">
+          <label class="label">安装到游戏的方式</label>
+          <div class="threads">
+            <button
+              v-for="opt in INSTALL_MODES"
+              :key="opt.key"
+              class="thread-btn"
+              :class="{ active: installMode === opt.key }"
+              :aria-pressed="installMode === opt.key"
+              @click="setInstallMode(opt.key)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+          <p class="note">{{ installModeHint }}</p>
+        </div>
+      </div>
+
+      <!-- 文件与数据 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="box" :size="16" />
+            <h2>文件与数据</h2>
+          </div>
+        </div>
+
+        <div class="rows">
+          <div class="info-row">
+            <span class="label">当前库目录</span>
+            <div class="info-value">
+              <span class="mono ellipsis">{{ activeLibrary?.path || "—" }}</span>
+              <button v-if="activeLibrary" class="link" @click="openLibrary(activeLibrary.id)">
+                打开
+              </button>
+            </div>
+          </div>
+          <div class="info-row">
+            <span class="label">addonlist.txt</span>
+            <div class="info-value">
+              <span class="mono ellipsis">
+                {{ isGameLibrary && location ? location.dataDir + "\\addonlist.txt" : "自建库不写游戏配置" }}
+              </span>
+            </div>
+          </div>
+          <div class="info-row">
+            <span class="label">配置文件</span>
+            <div class="info-value">
+              <span class="mono ellipsis">{{ configPath || "—" }}</span>
+              <button v-if="configPath" class="link" @click="openPath(configPath)">打开</button>
+            </div>
+          </div>
+          <div class="info-row">
+            <span class="label">上次扫描</span>
+            <div class="info-value">
+              <span>{{ lastScan ? `${formatDate(lastScan.scannedAt)} · ${lastScan.elapsedMs} ms` : "—" }}</span>
+            </div>
+          </div>
+          <div class="info-row">
+            <span class="label">统计</span>
+            <div class="info-value">
+              <span>{{ mods.length }} 个 Mod · 已启用 {{ enabledCount }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="tip">
+          <Icon name="info" :size="14" />
+          <p>
+            切换启用状态只会改写 <code class="mono">addonlist.txt</code>，每次写入前会备份为
+            <code class="mono">addonlist.txt.bak</code>。请先完全退出游戏再操作，避免游戏退出时覆盖配置。
+          </p>
+        </div>
+      </div>
+
+      <!-- 关于 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="info" :size="16" />
+            <h2>关于</h2>
+          </div>
+          <span class="chip">v{{ appVersion || "0.1.0" }}</span>
+        </div>
+
+        <div class="about">
+          <p>
+            L4D2 MOD 管理器 —— Rust + Tauri 2 + Vue 3 桌面应用。后端负责 VPK 解析、
+            addonlist 读写与 Steam 库探测，前端只做展示与交互。
+          </p>
+          <div v-if="!IS_TAURI" class="demo">
+            <Icon name="alert" :size="14" />
+            <span>
+              当前是浏览器预览模式（没有 Tauri 运行时），显示的是演示数据。
+              运行 <code class="mono">npm run desktop</code> 才是真实环境。
+            </span>
+          </div>
+          <div class="stack-tags">
+            <span class="chip">Rust 2021</span>
+            <span class="chip">Tauri 2</span>
+            <span class="chip">Vue 3.5</span>
+            <span class="chip">TypeScript</span>
+            <span class="chip">Vite 6</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.view {
+  height: 100%;
+  overflow-y: auto;
+  padding: 22px 26px 30px;
+}
+
+.head {
+  margin-bottom: 16px;
+}
+
+.head h1 {
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: 0.4px;
+}
+
+.sub {
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 820px;
+}
+
+.panel {
+  padding: 16px 18px 18px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--text-2);
+}
+
+.panel-title h2 {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.status {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.status.ok {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.status.bad {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+
+/* ---------- 外观：皮肤选择 ---------- */
+
+.skins {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.skin-card {
+  flex: 1 1 210px;
+  max-width: 272px;
+  text-align: left;
+  padding: 7px 7px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.12s;
+}
+
+.skin-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.skin-card.active {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+/* 缩略图固定展示目标皮肤本身的配色，不受当前主题影响 */
+.skin-preview {
+  display: flex;
+  height: 82px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid rgba(20, 26, 36, 0.12);
+}
+
+.preview-light .skin-preview {
+  background: #eef1f5;
+}
+
+.preview-dark .skin-preview {
+  background: #0b0d11;
+}
+
+.sp-side {
+  width: 36px;
+  flex: 0 0 36px;
+  padding: 9px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.preview-light .sp-side {
+  background: #ffffff;
+  border-right: 1px solid #e4e7ec;
+}
+
+.preview-dark .sp-side {
+  background: #12151a;
+  border-right: 1px solid #232932;
+}
+
+.sp-side i {
+  display: block;
+  height: 4px;
+  border-radius: 2px;
+}
+
+.preview-light .sp-side i {
+  background: #dfe3ea;
+}
+
+.preview-dark .sp-side i {
+  background: #2a313b;
+}
+
+.preview-light .sp-side i.dot {
+  background: #c62f24;
+  width: 62%;
+}
+
+.preview-dark .sp-side i.dot {
+  background: #e2574a;
+  width: 62%;
+}
+
+.sp-main {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 9px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sp-title {
+  display: block;
+  height: 6px;
+  width: 44%;
+  border-radius: 3px;
+}
+
+.preview-light .sp-title {
+  background: #c8ced8;
+}
+
+.preview-dark .sp-title {
+  background: #262d37;
+}
+
+.sp-cards {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+
+.sp-cards i {
+  display: block;
+  height: 34px;
+  border-radius: 4px;
+}
+
+.preview-light .sp-cards i {
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px #e5e8ee;
+}
+
+.preview-dark .sp-cards i {
+  background: #171b22;
+  box-shadow: inset 0 0 0 1px #262d36;
+}
+
+.skin-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 4px 0;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.skin-meta strong {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.skin-meta em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.skin-check {
+  margin-left: auto;
+  color: var(--accent-text);
+}
+
+.field {
+  margin-bottom: 14px;
+}
+
+.field:last-child {
+  margin-bottom: 0;
+}
+
+.label {
+  display: block;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-bottom: 6px;
+  letter-spacing: 0.3px;
+}
+
+.path-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 8px 0 12px;
+  border-radius: 8px;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 左边说明、右边开关 */
+.switch-line {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.switch-line strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.switch-line .note {
+  margin-top: 6px;
+}
+
+.row .input {
+  flex: 1;
+}
+
+.note {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.6;
+}
+
+/* 说明文字后面紧跟一组控件时，别让标签贴上去 */
+.note + .field {
+  margin-top: 12px;
+}
+
+.small {
+  font-size: 11.5px;
+}
+
+.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.info-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 34px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--line-soft);
+}
+
+.info-row:last-child {
+  border-bottom: none;
+}
+
+.info-row .label {
+  margin: 0;
+  flex: 0 0 92px;
+}
+
+.info-value {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.link {
+  flex: 0 0 auto;
+  color: var(--accent-text);
+  font-size: 11.5px;
+}
+
+.link:hover {
+  text-decoration: underline;
+}
+
+.tip {
+  display: flex;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent-text);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.about p {
+  font-size: 12.5px;
+  line-height: 1.75;
+  color: var(--text-2);
+}
+
+.demo {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin-top: 12px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-text);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.stack-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+code.mono {
+  background: var(--fill);
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 11px;
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+/* ---------- MOD 库列表 ---------- */
+
+.lib-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lib-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+}
+
+.lib-row:hover {
+  background: var(--fill-soft);
+}
+
+.lib-row.current {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.lib-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.lib-dot.game {
+  background: var(--accent);
+}
+
+.lib-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lib-info strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lib-info strong em {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-3);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--fill);
+}
+
+.lib-info > span {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.chip.on {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.small {
+  font-size: 11px;
+}
+
+.probe {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.probe.ok {
+  color: var(--ok-text);
+}
+
+.probe.bad {
+  color: var(--danger-text);
+}
+
+.probe i {
+  font-style: normal;
+  opacity: 0.7;
+}
+/* ---------- 字号 / 显示方式 / 下载并发 ---------- */
+.font-scale {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 8px;
+}
+
+.font-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 9px 6px 7px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.font-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.font-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.font-demo {
+  font-weight: 650;
+  line-height: 1.1;
+  color: var(--text);
+  letter-spacing: 0.3px;
+}
+
+.font-btn.active .font-demo {
+  color: var(--accent-text);
+}
+
+.font-label {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.font-hint {
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mode-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.mode-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.mode-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.mode-btn strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.mode-btn em {
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.mode-check {
+  margin-left: auto;
+  color: var(--accent-text);
+}
+
+.threads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.thread-btn {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.thread-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.thread-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+</style>

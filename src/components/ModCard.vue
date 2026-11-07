@@ -1,0 +1,378 @@
+<script setup lang="ts">
+import { computed, onMounted, ref, watch } from "vue";
+import type { CSSProperties } from "vue";
+import { api } from "@/api";
+import { useLibrary } from "@/composables/useLibrary";
+import type { ModEntry } from "@/types";
+import { basename, formatBytes, formatDate, hueOf } from "@/utils";
+import Icon from "./Icon.vue";
+import ToggleSwitch from "./ToggleSwitch.vue";
+
+const props = withDefaults(defineProps<{ mod: ModEntry; busy: boolean; size?: "md" | "sm" }>(), {
+  size: "md",
+});
+
+defineEmits<{ (e: "toggle"): void; (e: "open"): void; (e: "delete"): void }>();
+
+const { activeId } = useLibrary();
+
+const image = ref<string | null>(null);
+const loadingImage = ref(false);
+
+const initial = computed(() => (props.mod.title.trim()[0] || "?").toUpperCase());
+const hue = computed(() => hueOf(props.mod.title || props.mod.fileName));
+// 明暗由主题变量控制，这里只把色相透传给 CSS，浅色下是淡彩、深色下是暗色
+const fallbackStyle = computed<CSSProperties>(
+  () => ({ "--hue": String(hue.value) }) as CSSProperties,
+);
+
+async function loadImage() {
+  if (!props.mod.hasImage || !props.mod.valid) {
+    image.value = null;
+    return;
+  }
+  loadingImage.value = true;
+  try {
+    image.value = await api.image(activeId.value ?? "", props.mod.fileName);
+  } catch {
+    image.value = null;
+  } finally {
+    loadingImage.value = false;
+  }
+}
+
+onMounted(loadImage);
+watch(() => props.mod.fileName, loadImage);
+</script>
+
+<template>
+  <article
+    class="mod-card"
+    :class="{ off: !mod.enabled, invalid: !mod.valid, sm: size === 'sm' }"
+    tabindex="0"
+    role="button"
+    :aria-label="mod.title"
+    @click="$emit('open')"
+    @keydown.enter.prevent="$emit('open')"
+    @keydown.space.prevent="$emit('open')"
+  >
+    <div class="thumb">
+      <img v-if="image" class="thumb-img" :src="image" :alt="mod.title" loading="lazy" />
+      <div v-else class="thumb-fallback" :style="fallbackStyle">
+        <span class="initial">{{ initial }}</span>
+        <svg class="watermark" viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="50" r="34" fill="none" stroke="currentColor" stroke-width="1.2" />
+          <path d="M50 4v18M50 78v18M4 50h18M78 50h18" stroke="currentColor" stroke-width="1.2" />
+        </svg>
+        <span v-if="loadingImage" class="thumb-loading" />
+      </div>
+
+      <div class="thumb-shade" v-if="image" />
+
+      <span v-if="mod.isWorkshop" class="badge workshop">WORKSHOP</span>
+      <span v-if="!mod.valid" class="badge broken">
+        <Icon name="alert" :size="11" /> 无法解析
+      </span>
+
+      <div class="thumb-actions" @click.stop>
+        <ToggleSwitch :model-value="mod.enabled" :busy="busy" @update:model-value="$emit('toggle')" />
+        <button class="card-del" title="删除" @click="$emit('delete')">
+          <Icon name="trash" :size="13" />
+        </button>
+      </div>
+    </div>
+
+    <div class="body">
+      <h3 class="title" :title="mod.title">{{ mod.title }}</h3>
+      <div class="meta">
+        <span class="ellipsis author">{{ mod.author || basename(mod.fileName) }}</span>
+        <span class="sep">·</span>
+        <span class="size">{{ formatBytes(mod.sizeBytes) }}</span>
+        <template v-if="mod.publishedAt">
+          <span class="sep">·</span>
+          <span class="date" :title="`工坊发表时间：${formatDate(mod.publishedAt)}`">
+            {{ formatDate(mod.publishedAt) }}
+          </span>
+        </template>
+      </div>
+      <div v-if="mod.tags.length" class="tags">
+        <span v-for="tag in mod.tags.slice(0, 3)" :key="tag" class="tag">{{ tag }}</span>
+      </div>
+    </div>
+  </article>
+</template>
+
+<style scoped>
+.mod-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+  cursor: pointer;
+  transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  animation: fade-up 0.26s ease both;
+  outline: none;
+}
+
+.mod-card:hover,
+.mod-card:focus-visible {
+  transform: translateY(-3px);
+  border-color: var(--accent-line);
+  box-shadow: var(--shadow-card);
+}
+
+.thumb {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--thumb-bg);
+}
+
+.thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.4s ease, filter 0.3s ease;
+}
+
+.mod-card:hover .thumb-img {
+  transform: scale(1.04);
+}
+
+.thumb-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--thumb-mark);
+  background:
+    radial-gradient(
+      120% 120% at 20% 0%,
+      hsl(var(--hue, 0) var(--thumb-sat-1) var(--thumb-l1)) 0%,
+      hsl(calc(var(--hue, 0) + 30) var(--thumb-sat-2) var(--thumb-l2)) 55%,
+      var(--thumb-base) 100%
+    );
+}
+
+.initial {
+  font-size: 40px;
+  font-weight: 700;
+  color: var(--thumb-initial);
+  letter-spacing: 1px;
+}
+
+.watermark {
+  position: absolute;
+  width: 74%;
+  opacity: 0.5;
+}
+
+.thumb-loading {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--hover), transparent);
+  background-size: 200% 100%;
+  animation: shimmer 1.3s ease-in-out infinite;
+}
+
+.thumb-shade {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(8, 9, 12, 0.25) 0%, transparent 40%, rgba(8, 9, 12, 0.72) 100%);
+  pointer-events: none;
+}
+
+.badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  background: var(--img-badge-bg);
+  border: 1px solid var(--img-badge-border);
+  color: var(--img-badge-text);
+  backdrop-filter: blur(6px);
+}
+
+.badge.workshop {
+  background: var(--img-badge-info-bg);
+  border-color: var(--img-badge-info-border);
+  color: var(--img-badge-info-text);
+}
+
+.badge.broken {
+  left: auto;
+  right: 8px;
+  background: var(--img-badge-danger-bg);
+  border-color: var(--img-badge-danger-border);
+  color: var(--img-badge-danger-text);
+  letter-spacing: 0;
+}
+
+.thumb-actions {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card-del {
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  background: var(--panel);
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.card-del:hover {
+  color: var(--danger-text);
+  border-color: var(--danger-line);
+  background: var(--danger-soft, color-mix(in srgb, var(--danger) 10%, var(--panel)));
+}
+
+.body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 36px;
+}
+
+.meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  min-width: 0;
+}
+
+.author {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sep {
+  opacity: 0.6;
+}
+
+.date {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.size {
+  flex: 0 0 auto;
+}
+
+.tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  max-height: 20px;
+  overflow: hidden;
+}
+
+.tag {
+  font-size: 10.5px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+.mod-card.off .thumb-img,
+.mod-card.off .thumb-fallback {
+  filter: var(--off-filter);
+}
+
+.mod-card.off .title {
+  color: var(--text-2);
+}
+
+.mod-card.invalid {
+  border-color: var(--danger-line);
+}
+
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 缩略图模式：只留封面 + 一行标题，单位面积塞更多封面 */
+.mod-card.sm .body {
+  padding: 7px 9px 9px;
+  gap: 2px;
+}
+
+.mod-card.sm .title {
+  font-size: 12px;
+  line-height: 1.3;
+  min-height: 0;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+}
+
+.mod-card.sm .meta {
+  font-size: 10.5px;
+  gap: 4px;
+}
+
+.mod-card.sm .tags {
+  display: none;
+}
+
+.mod-card.sm .badge {
+  height: 17px;
+  padding: 0 5px;
+  font-size: 8.5px;
+  letter-spacing: 0.4px;
+  top: 6px;
+  left: 6px;
+}
+
+.mod-card.sm .thumb-actions {
+  right: 5px;
+  bottom: 5px;
+  transform: scale(0.86);
+  transform-origin: bottom right;
+}
+</style>

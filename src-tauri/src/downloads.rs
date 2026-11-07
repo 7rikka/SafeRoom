@@ -1,0 +1,941 @@
+//! 下载队列。
+//!
+//! 工坊页面只负责「入队」，真正的下载由这里的后台调度线程派出去跑：
+//! 排队 → 解析直链 → 下载 → 校验 → 入库，状态变化通过 `downloads://update`
+//! 推给前端（只推变化的那一条，不推整表）。
+//!
+//! 同时在跑的任务数由设置里的「同时下载任务数」决定（1~5，默认 2）：
+//! 每条任务自己还会开多路连接，所以任务级并发只是为了让一堆小 MOD 不至于
+//! 一个个排队，并不是越多越快。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::error::{AppError, AppResult};
+use crate::l4d2::addons::now_millis;
+use crate::libraries;
+use crate::mods_meta::MetaStore;
+use crate::state::AppState;
+use crate::workshop::{
+    self, CancelFlag, ChunkProgress, DownloadOutcome, PauseFlag, PhaseReporter, ProgressSnapshot,
+};
+
+pub const EVENT: &str = "downloads://update";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadTask {
+    /// 队列内唯一 key（同一个物品重复下载也各算一条）
+    pub key: String,
+    pub workshop_id: String,
+    pub title: String,
+    pub thumb: Option<String>,
+    pub library_id: String,
+    pub library_name: String,
+    /// queued / resolving / downloading / copying / paused / done / error / canceled
+    pub status: String,
+    pub percent: f32,
+    pub message: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// 字节/秒，来自两次进度回调的差分
+    pub speed: u64,
+    pub threads: u32,
+    /// 每个下载线程（Range 分块）的独立进度，非分块下载时为空
+    pub chunks: Vec<ChunkProgress>,
+    pub source: Option<String>,
+    /// 这条任务走 CDN 时实际用的代理地址（`None` = 直连）。
+    /// 界面据此在任务名后面挂「代理」标签，让用户知道流量从哪出去的。
+    pub proxy: Option<String>,
+    pub files: Vec<String>,
+    pub error: Option<String>,
+    pub created_at: u64,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    /// 续传偏移：每个分块已经落盘多少字节。只给后端用，前端不需要
+    #[serde(skip)]
+    pub resume: Vec<u64>,
+    /// 暂停时保留的半成品路径（`<id>.<ext>.part`），取消/移除时据此清理
+    #[serde(skip)]
+    pub part: Option<PathBuf>,
+}
+
+impl DownloadTask {
+    pub fn new(workshop_id: &str, library_id: &str, library_name: &str) -> Self {
+        let stamp = now_millis();
+        Self {
+            key: format!("{workshop_id}-{stamp}"),
+            workshop_id: workshop_id.to_string(),
+            title: format!("工坊物品 {workshop_id}"),
+            thumb: None,
+            library_id: library_id.to_string(),
+            library_name: library_name.to_string(),
+            status: "queued".to_string(),
+            percent: 0.0,
+            message: "排队中…".to_string(),
+            bytes_done: 0,
+            bytes_total: 0,
+            speed: 0,
+            threads: 0,
+            chunks: Vec::new(),
+            source: None,
+            proxy: None,
+            files: Vec::new(),
+            error: None,
+            created_at: stamp,
+            started_at: None,
+            finished_at: None,
+            resume: Vec::new(),
+            part: None,
+        }
+    }
+
+    /// 还在队列里（含暂停）。暂停的任务仍占着库里的半成品，不能当历史记录处理。
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "queued" | "resolving" | "downloading" | "copying" | "paused"
+        )
+    }
+
+    /// 正在写盘：这种任务不能从列表里直接删掉，得先取消。
+    pub fn is_downloading(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "resolving" | "downloading" | "copying"
+        )
+    }
+}
+
+pub struct DownloadManager {
+    tasks: Mutex<Vec<DownloadTask>>,
+    cancels: Mutex<HashMap<String, CancelFlag>>,
+    pauses: Mutex<HashMap<String, PauseFlag>>,
+    running: Mutex<bool>,
+    /// 队列级暂停：暂停后 worker 不再取新任务
+    queue_paused: AtomicBool,
+    /// 正在跑（已经派出去、还没收尾）的任务数
+    active: AtomicUsize,
+    /// 同时跑几条，跟着设置里的「同时下载任务数」走
+    limit: AtomicUsize,
+}
+
+impl Default for DownloadManager {
+    fn default() -> Self {
+        Self {
+            tasks: Mutex::new(Vec::new()),
+            cancels: Mutex::new(HashMap::new()),
+            pauses: Mutex::new(HashMap::new()),
+            running: Mutex::new(false),
+            queue_paused: AtomicBool::new(false),
+            active: AtomicUsize::new(0),
+            limit: AtomicUsize::new(crate::settings::DEFAULT_CONCURRENT_DOWNLOADS as usize),
+        }
+    }
+}
+
+impl DownloadManager {
+    pub fn list(&self) -> Vec<DownloadTask> {
+        self.tasks
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .collect()
+    }
+
+    /// 某个库里是否还有正在跑（或排队）的下载。删除 MOD 前用它挡一下，
+    /// 避免把正在写入的临时文件一起删了。
+    pub fn has_active_in(&self, library_id: &str) -> bool {
+        if let Ok(tasks) = self.tasks.lock() {
+            tasks
+                .iter()
+                .any(|t| t.library_id == library_id && t.is_active())
+        } else {
+            false
+        }
+    }
+
+    pub fn push(&self, task: DownloadTask) -> DownloadTask {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.push(task.clone());
+        }
+        task
+    }
+
+    pub fn cancel(&self, key: &str) -> bool {
+        if let Ok(cancels) = self.cancels.lock() {
+            if let Some(flag) = cancels.get(key) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        // 还在排队 / 已暂停：直接标记取消，worker 会跳过；暂停的半成品一并清掉
+        if let Ok(mut tasks) = self.tasks.lock() {
+            if let Some(task) = tasks
+                .iter_mut()
+                .find(|t| t.key == key && (t.status == "queued" || t.status == "paused"))
+            {
+                if let Some(part) = task.part.take() {
+                    let _ = std::fs::remove_file(part);
+                }
+                task.status = "canceled".to_string();
+                task.message = "已取消".to_string();
+                task.speed = 0;
+                task.resume.clear();
+                task.finished_at = Some(now_millis());
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn retry(&self, key: &str) -> bool {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            if let Some(task) = tasks.iter_mut().find(|t| t.key == key) {
+                if task.is_active() {
+                    return false;
+                }
+                task.status = "queued".to_string();
+                task.percent = 0.0;
+                task.bytes_done = 0;
+                task.bytes_total = 0;
+                task.speed = 0;
+                task.threads = 0;
+                task.chunks.clear();
+                task.error = None;
+                task.files.clear();
+                // 重试时代理可能已经被改了，等新一轮下载再写回来
+                task.proxy = None;
+                task.message = "排队中…".to_string();
+                task.started_at = None;
+                task.finished_at = None;
+                task.created_at = now_millis();
+                // 重试是从头再来，上一轮的断点作废
+                task.resume.clear();
+                task.part = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 暂停。正在跑的立旗子让线程收手（半成品留着），排队中的直接改状态。
+    pub fn pause(&self, key: &str) -> bool {
+        if let Ok(pauses) = self.pauses.lock() {
+            if let Some(flag) = pauses.get(key) {
+                flag.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if let Ok(mut tasks) = self.tasks.lock() {
+            if let Some(task) = tasks.iter_mut().find(|t| t.key == key && t.status == "queued") {
+                task.status = "paused".to_string();
+                task.message = "已暂停".to_string();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 恢复：把暂停的任务放回排队，worker 会按断点接着下。
+    ///
+    /// 顺带解除「队列暂停」——用户明确点了「开始」，队列就得放行；
+    /// 其他暂停的任务仍是 paused 状态，不会跟着一起跑。
+    pub fn resume(&self, key: &str) -> bool {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            if let Some(task) = tasks.iter_mut().find(|t| t.key == key) {
+                if task.status != "paused" {
+                    return false;
+                }
+                task.status = "queued".to_string();
+                task.message = if task.bytes_done > 0 {
+                    "排队中…（接着上次进度）".to_string()
+                } else {
+                    "排队中…".to_string()
+                };
+                task.speed = 0;
+                task.finished_at = None;
+                self.queue_paused.store(false, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 全部暂停：连队列一起停，不再取新任务。
+    pub fn pause_all(&self) -> usize {
+        self.queue_paused.store(true, Ordering::Relaxed);
+        if let Ok(pauses) = self.pauses.lock() {
+            for flag in pauses.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut paused = 0;
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for task in tasks.iter_mut() {
+                if task.status == "queued" {
+                    task.status = "paused".to_string();
+                    task.message = "已暂停".to_string();
+                    task.speed = 0;
+                    paused += 1;
+                } else if task.status == "paused" {
+                    paused += 1;
+                }
+            }
+        }
+        paused
+    }
+
+    /// 全部开始：放行队列，所有暂停的任务回到排队。
+    pub fn resume_all(&self) -> usize {
+        self.queue_paused.store(false, Ordering::Relaxed);
+        let mut resumed = 0;
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for task in tasks.iter_mut() {
+                if task.status == "paused" {
+                    task.status = "queued".to_string();
+                    task.message = if task.bytes_done > 0 {
+                        "排队中…（接着上次进度）".to_string()
+                    } else {
+                        "排队中…".to_string()
+                    };
+                    task.speed = 0;
+                    task.finished_at = None;
+                    resumed += 1;
+                }
+            }
+        }
+        resumed
+    }
+
+    /// 全部取消：排队中/暂停的直接标取消；跑着的立取消旗子，由下载线程收尾。
+    /// 暂停任务没人写盘，它的半成品在这里顺手删掉。
+    pub fn cancel_all(&self) -> usize {
+        self.queue_paused.store(false, Ordering::Relaxed);
+        if let Ok(cancels) = self.cancels.lock() {
+            for flag in cancels.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut count = 0;
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for task in tasks.iter_mut() {
+                match task.status.as_str() {
+                    "queued" | "paused" => {
+                        if let Some(part) = task.part.take() {
+                            let _ = std::fs::remove_file(part);
+                        }
+                        task.status = "canceled".to_string();
+                        task.message = "已取消".to_string();
+                        task.speed = 0;
+                        task.resume.clear();
+                        task.finished_at = Some(now_millis());
+                        count += 1;
+                    }
+                    "resolving" | "downloading" | "copying" => {
+                        // 线程会读到取消旗子自己收尾
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        count
+    }
+
+    pub fn queue_paused(&self) -> bool {
+        self.queue_paused.load(Ordering::Relaxed)
+    }
+
+    /// 同时下载的任务数（1~5）。设置变更时立即生效，正在跑的不打断。
+    pub fn set_limit(&self, value: usize) {
+        let clamped = value.clamp(1, crate::settings::MAX_CONCURRENT_DOWNLOADS as usize);
+        self.limit.store(clamped, Ordering::Relaxed);
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit.load(Ordering::Relaxed).max(1)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    fn inc_active(&self) {
+        self.active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn dec_active(&self) {
+        // 每个任务只收尾一次，正常不会减到 0 以下；万一重复收尾，也别让它下溢成 MAX
+        let mut cur = self.active.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.active.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+    fn has_queued(&self) -> bool {
+        self.tasks
+            .lock()
+            .map(|t| t.iter().any(|x| x.status == "queued"))
+            .unwrap_or(false)
+    }
+
+    pub fn remove(&self, key: &str) -> bool {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            let before = tasks.len();
+            // 暂停任务没人在写盘，可以删；正在写盘的那条要留着（先取消）
+            if let Some(part) = tasks
+                .iter()
+                .find(|t| t.key == key && t.status == "paused")
+                .and_then(|t| t.part.clone())
+            {
+                let _ = std::fs::remove_file(part);
+            }
+            tasks.retain(|t| t.key != key || t.is_downloading());
+            return tasks.len() != before;
+        }
+        false
+    }
+
+    /// 清空所有已结束的任务（排队/进行中的保留）。
+    pub fn clear_finished(&self) -> usize {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            let before = tasks.len();
+            tasks.retain(|t| t.is_active());
+            return before - tasks.len();
+        }
+        0
+    }
+
+    /// 就地改一条任务并返回改完的副本（进度回调、深链补标题都靠它）。
+    pub fn update<F>(&self, key: &str, f: F) -> Option<DownloadTask>
+    where
+        F: FnOnce(&mut DownloadTask),
+    {
+        let mut tasks = self.tasks.lock().ok()?;
+        let task = tasks.iter_mut().find(|t| t.key == key)?;
+        f(task);
+        Some(task.clone())
+    }
+
+    fn take_next(&self) -> Option<DownloadTask> {
+        let mut tasks = self.tasks.lock().ok()?;
+        let task = tasks.iter_mut().find(|t| t.status == "queued")?;
+        task.status = "resolving".to_string();
+        task.message = "准备中…".to_string();
+        task.started_at = Some(now_millis());
+        Some(task.clone())
+    }
+
+    fn set_running(&self, value: bool) {
+        if let Ok(mut running) = self.running.lock() {
+            *running = value;
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.lock().map(|r| *r).unwrap_or(false)
+    }
+
+    fn register_cancel(&self, key: &str, flag: CancelFlag) {
+        if let Ok(mut cancels) = self.cancels.lock() {
+            cancels.insert(key.to_string(), flag);
+        }
+    }
+
+    fn drop_cancel(&self, key: &str) {
+        if let Ok(mut cancels) = self.cancels.lock() {
+            cancels.remove(key);
+        }
+    }
+
+    fn register_pause(&self, key: &str, flag: PauseFlag) {
+        if let Ok(mut pauses) = self.pauses.lock() {
+            pauses.insert(key.to_string(), flag);
+        }
+    }
+
+    fn drop_pause(&self, key: &str) {
+        if let Ok(mut pauses) = self.pauses.lock() {
+            pauses.remove(key);
+        }
+    }
+}
+
+fn emit_task(app: &AppHandle, task: &DownloadTask) {
+    let _ = app.emit(EVENT, task);
+    // 顺手判断要不要弹桌面提醒（开始 / 完成 / 失败三种状态变化）
+    crate::notify::on_task(app, task);
+}
+
+/// 入队并确保 worker 在跑。
+/// 从工坊 id 直接入队。
+///
+/// 命令层和浏览器深链（`saferoom://`）都走这里：只依赖 `AppHandle`，
+/// 不需要拿命令的 `State`，所以后台线程也能直接调。
+/// 不传 `library_id` 就落到当前激活的库。
+pub fn quick_add(
+    app: &AppHandle,
+    workshop_id: &str,
+    library_id: Option<&str>,
+    title: Option<String>,
+    thumb: Option<String>,
+) -> AppResult<DownloadTask> {
+    let state = app.state::<AppState>();
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id)?;
+
+    let mut task = DownloadTask::new(workshop_id, &ctx.entry.id, &ctx.entry.name);
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        task.title = title;
+    }
+    if let Some(thumb) = thumb.filter(|t| !t.is_empty()) {
+        task.thumb = Some(thumb);
+    }
+
+    enqueue(app, task)
+}
+
+pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<DownloadTask> {
+    let state = app.state::<AppState>();
+    if task.title.trim().is_empty() {
+        task.title = format!("工坊物品 {}", task.workshop_id);
+    }
+    let saved = state.downloads.push(task);
+    emit_task(app, &saved);
+    ensure_worker(app);
+    Ok(saved)
+}
+
+pub fn ensure_worker(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    {
+        if state.downloads.is_running() {
+            return;
+        }
+        state.downloads.set_running(true);
+    }
+
+    // 调度线程：按「同时下载任务数」把排队任务派给独立线程，自己只管发牌。
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        loop {
+            let (paused, limit, active, queued) = {
+                let state = handle.state::<AppState>();
+                (
+                    state.downloads.queue_paused(),
+                    state.downloads.limit(),
+                    state.downloads.active_count(),
+                    state.downloads.has_queued(),
+                )
+            };
+
+            // 队列暂停 / 槽位已满 / 没有排队的：等一等，别空转
+            if paused || active >= limit || !queued {
+                if active == 0 && !queued {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+                continue;
+            }
+
+            let next = {
+                let state = handle.state::<AppState>();
+                state.downloads.take_next()
+            };
+            let Some(task) = next else {
+                if active == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+                continue;
+            };
+            emit_task(&handle, &task);
+
+            // 槽位先占上再开线程，否则下一轮照样看到 active 没变，会超发
+            handle.state::<AppState>().downloads.inc_active();
+            let worker = handle.clone();
+            std::thread::spawn(move || {
+                run_task(&worker, &task);
+                let state = worker.state::<AppState>();
+                state.downloads.dec_active();
+            });
+        }
+
+        let state = handle.state::<AppState>();
+        state.downloads.set_running(false);
+        // 关掉 running 之前可能有人入队（那一刻 ensure_worker 看到 true 直接返回了），
+        // 这里补一次，别把任务漏在队列里
+        let leftover = state.downloads.has_queued() || state.downloads.active_count() > 0;
+        drop(state);
+        if leftover {
+            ensure_worker(&handle);
+        }
+    });
+}
+
+fn run_task(app: &AppHandle, task: &DownloadTask) {
+    let state = app.state::<AppState>();
+    let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+    let pause: PauseFlag = Arc::new(AtomicBool::new(false));
+    state.downloads.register_cancel(&task.key, Arc::clone(&cancel));
+    state.downloads.register_pause(&task.key, Arc::clone(&pause));
+    crate::logs::info(
+        "download",
+        format!(
+            "开始下载 #{} 《{}》→ {}",
+            task.workshop_id, task.title, task.library_name
+        ),
+    );
+
+    let result = (|| -> AppResult<DownloadOutcome> {
+        let settings = state.settings()?;
+        let ctx = libraries::open(&settings, Some(&task.library_id))?;
+
+        // 进度回调：更新任务 + 算速度，只在整数百分比变化时触发
+        let app_ref = app.clone();
+        let key = task.key.clone();
+        let mark = Arc::new(Mutex::new((0u64, Instant::now())));
+        let report: PhaseReporter = Arc::new(
+            move |phase: &str, percent: Option<f32>, msg: &str, snap: &ProgressSnapshot| {
+                let app = app_ref.clone();
+                let key = key.clone();
+                let mark = Arc::clone(&mark);
+                let phase = phase.to_string();
+                let msg = msg.to_string();
+                let snap = snap.clone();
+                let state = app.state::<AppState>();
+                let updated = state.downloads.update(&key, |task| {
+                    task.status = match phase.as_str() {
+                        "done" => "done".to_string(),
+                        other => other.to_string(),
+                    };
+                    task.message = msg;
+                    if let Some(p) = percent {
+                        task.percent = p;
+                    }
+                    // 下载中把并发数立刻透出（旧实现要等完成才知道几条线程），
+                    // 并逐次刷新每个分块的独立进度。
+                    if snap.threads > 0 {
+                        task.threads = snap.threads;
+                    }
+                    if !snap.chunks.is_empty() {
+                        task.chunks = snap.chunks.clone();
+                    }
+                    // 走 CDN 才会带上代理；游戏缓存复制那条路径一直是 None
+                    if let Some(proxy) = &snap.proxy {
+                        task.proxy = Some(proxy.clone());
+                    }
+                    let numbers = if snap.bytes_total > 0 {
+                        Some((snap.bytes_done, snap.bytes_total))
+                    } else {
+                        // 非下载阶段（或老路径）再从 "下载中 1.2 MB / 9.0 MB" 里解析
+                        parse_progress(&task.message)
+                    };
+                    if let Some((done, total)) = numbers {
+                        let mut guard = match mark.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        let elapsed = guard.1.elapsed().as_millis() as u64;
+                        if elapsed >= 500 {
+                            let delta = done.saturating_sub(guard.0);
+                            task.speed = delta * 1000 / elapsed.max(1);
+                            *guard = (done, Instant::now());
+                        }
+                        task.bytes_done = done;
+                        task.bytes_total = total;
+                    }
+                });
+                if let Some(updated) = updated {
+                    emit_task(&app, &updated);
+                }
+            },
+        );
+
+        let outcome = workshop::download(
+            &settings,
+            &task.workshop_id,
+            Some(&ctx.entry.id),
+            &ctx.mods_dir,
+            &report,
+            &cancel,
+            Some(&pause),
+            &task.resume,
+        )?;
+
+        // 暂停：文件还是半成品，元数据/入库都留到真正下完再做
+        let DownloadOutcome::Done(ref report_result) = outcome else {
+            return Ok(outcome);
+        };
+
+        // 记进库内元数据：工坊 id + 原始标题，后面显示 WORKSHOP 标识用
+        let mut meta = MetaStore::load(&ctx.mods_dir);
+        for file in &report_result.files {
+            meta.set_workshop_id(file, Some(task.workshop_id.clone()));
+            // 标题一起存下来：vpk 里不一定有 addoninfo，光靠文件名认不出是哪个 mod
+            meta.set_workshop_title(file, Some(task.title.clone()));
+            meta.record_added(file);
+        }
+        let _ = meta.save();
+
+        Ok(outcome)
+    })();
+
+    let _ = state.downloads.drop_cancel(&task.key);
+    let _ = state.downloads.drop_pause(&task.key);
+
+    match result {
+        Ok(DownloadOutcome::Paused { offsets, part }) => {
+            crate::logs::info(
+                "download",
+                format!(
+                    "已暂停 #{}：{}／{} 字节已落盘，等恢复",
+                    task.workshop_id,
+                    offsets.iter().sum::<u64>(),
+                    task.bytes_total
+                ),
+            );
+            let updated = state.downloads.update(&task.key, |t| {
+                t.status = "paused".to_string();
+                t.message = "已暂停，进度已保留".to_string();
+                t.speed = 0;
+                for c in &mut t.chunks {
+                    c.speed = 0;
+                    if c.status == "running" || c.status == "retrying" {
+                        c.status = "waiting".to_string();
+                    }
+                }
+                t.resume = offsets;
+                t.part = Some(part);
+            });
+            if let Some(task) = updated {
+                emit_task(app, &task);
+            }
+        }
+        Ok(DownloadOutcome::Done(report)) => {
+            crate::logs::info(
+                "download",
+                format!(
+                    "下载完成 #{}：{} 个文件，{} 线程，来源 {}，{}ms",
+                    task.workshop_id,
+                    report.files.len(),
+                    report.threads,
+                    report.source,
+                    report.elapsed_ms
+                ),
+            );
+            let updated = state.downloads.update(&task.key, |t| {
+                t.status = "done".to_string();
+                t.percent = 100.0;
+                t.message = format!(
+                    "已完成{}，用时 {:.1}s",
+                    if report.verified { "·校验通过" } else { "" },
+                    report.elapsed_ms as f32 / 1000.0
+                );
+                t.speed = 0;
+                t.threads = report.threads;
+                t.resume.clear();
+                t.part = None;
+                if report.threads == 0 {
+                    // 走游戏缓存复制，没有分块概念
+                    t.chunks.clear();
+                } else {
+                    for c in &mut t.chunks {
+                        c.done = c.end.saturating_sub(c.start) + 1;
+                        c.speed = 0;
+                        c.status = "done".to_string();
+                    }
+                }
+                t.source = Some(report.source.clone());
+                t.files = report.files.clone();
+                t.bytes_total = t.bytes_total.max(t.bytes_done);
+                t.bytes_done = t.bytes_total;
+                t.finished_at = Some(now_millis());
+            });
+            if let Some(task) = updated {
+                emit_task(app, &task);
+            }
+        }
+        Err(AppError::Canceled) => {
+            crate::logs::warn("download", format!("已取消 #{}", task.workshop_id));
+            let updated = state.downloads.update(&task.key, |t| {
+                t.status = "canceled".to_string();
+                t.message = "已取消".to_string();
+                t.speed = 0;
+                t.resume.clear();
+                t.part = None;
+                t.finished_at = Some(now_millis());
+            });
+            if let Some(task) = updated {
+                emit_task(app, &task);
+            }
+        }
+        Err(err) => {
+            // 取消和「解析直链失败」撞在一起时，按用户意图算取消，别报成失败
+            if cancel.load(Ordering::Relaxed) {
+                crate::logs::warn("download", format!("已取消 #{}", task.workshop_id));
+                let updated = state.downloads.update(&task.key, |t| {
+                    t.status = "canceled".to_string();
+                    t.message = "已取消".to_string();
+                    t.speed = 0;
+                    t.resume.clear();
+                    t.part = None;
+                    t.finished_at = Some(now_millis());
+                });
+                if let Some(task) = updated {
+                    emit_task(app, &task);
+                }
+                return;
+            }
+            let text = err.to_string();
+            crate::logs::error("download", format!("下载失败 #{}：{text}", task.workshop_id));
+            let updated = state.downloads.update(&task.key, |t| {
+                t.status = "error".to_string();
+                t.message = "下载失败".to_string();
+                t.error = Some(text.clone());
+                t.speed = 0;
+                // 半成品已被 download() 删掉，断点作废
+                t.resume.clear();
+                t.part = None;
+                t.finished_at = Some(now_millis());
+            });
+            if let Some(task) = updated {
+                emit_task(app, &task);
+            }
+        }
+    }
+}
+
+/// 从 `下载中 1.2 MB / 9.0 MB` 里解析出字节数。
+fn parse_progress(message: &str) -> Option<(u64, u64)> {
+    let rest = message.strip_prefix("下载中 ")?;
+    let (done, total) = rest.split_once(" / ")?;
+    Some((parse_size(done)?, parse_size(total)?))
+}
+
+fn parse_size(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit() && c != '.')?);
+    let value: f64 = number.trim().parse().ok()?;
+    let factor = match unit.trim() {
+        "B" => 1.0,
+        "KB" => 1024.0,
+        "MB" => 1024.0 * 1024.0,
+        "GB" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((value * factor) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_progress_line() {
+        assert_eq!(parse_progress("下载中 1.2 MB / 9.0 MB"), Some((1258291, 9437184)));
+        assert_eq!(parse_progress("下载中 512 B / 1.0 KB"), Some((512, 1024)));
+        assert_eq!(parse_progress("正在获取直链…"), None);
+    }
+
+    #[test]
+    fn queue_lifecycle_without_worker() {
+        let manager = DownloadManager::default();
+        let task = manager.push(DownloadTask::new("123", "lib", "演示库"));
+        assert_eq!(manager.list().len(), 1);
+        assert!(manager.retry("nope") == false);
+
+        // 排队中的任务可以直接取消
+        assert!(manager.cancel(&task.key));
+        assert_eq!(manager.list()[0].status, "canceled");
+
+        // 重试后回到排队状态
+        assert!(manager.retry(&task.key));
+        assert_eq!(manager.list()[0].status, "queued");
+
+        assert_eq!(manager.clear_finished(), 0);
+        assert!(manager.remove(&task.key));
+        assert!(manager.list().is_empty());
+    }
+
+    fn status_of(manager: &DownloadManager, key: &str) -> String {
+        manager
+            .list()
+            .into_iter()
+            .find(|t| t.key == key)
+            .map(|t| t.status)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn pause_keeps_task_in_queue_and_resume_puts_it_back() {
+        let manager = DownloadManager::default();
+        let task = manager.push(DownloadTask::new("1", "lib", "演示库"));
+
+        assert!(manager.pause(&task.key));
+        assert_eq!(status_of(&manager, &task.key), "paused");
+        // 暂停不是结束：清空已完成不能把它清掉，否则断点就丢了
+        assert_eq!(manager.clear_finished(), 0);
+        assert!(manager.has_active_in("lib"));
+
+        assert!(manager.resume(&task.key));
+        assert_eq!(status_of(&manager, &task.key), "queued");
+        // 已经是排队状态，再暂停/恢复都不该报成功
+        assert!(!manager.resume(&task.key));
+    }
+
+    #[test]
+    fn pause_all_also_stops_the_queue() {
+        let manager = DownloadManager::default();
+        let a = manager.push(DownloadTask::new("1", "lib", "演示库"));
+        let b = manager.push(DownloadTask::new("2", "lib", "演示库"));
+
+        assert_eq!(manager.pause_all(), 2);
+        assert!(manager.queue_paused());
+        assert_eq!(status_of(&manager, &a.key), "paused");
+        assert_eq!(status_of(&manager, &b.key), "paused");
+
+        // 单独点「开始」必须能把队列放行（否则点了没反应，任务永远卡在排队）
+        assert!(manager.resume(&a.key));
+        assert!(!manager.queue_paused());
+        assert_eq!(status_of(&manager, &a.key), "queued");
+        // 另一条仍然是暂停的，不会跟着跑
+        assert_eq!(status_of(&manager, &b.key), "paused");
+
+        assert_eq!(manager.resume_all(), 1);
+        assert!(!manager.queue_paused());
+        assert_eq!(status_of(&manager, &b.key), "queued");
+    }
+
+    #[test]
+    fn cancel_all_clears_queue_and_pause() {
+        let manager = DownloadManager::default();
+        let a = manager.push(DownloadTask::new("1", "lib", "演示库"));
+        let b = manager.push(DownloadTask::new("2", "lib", "演示库"));
+        manager.pause_all();
+
+        assert_eq!(manager.cancel_all(), 2);
+        assert!(!manager.queue_paused());
+        assert_eq!(status_of(&manager, &a.key), "canceled");
+        assert_eq!(status_of(&manager, &b.key), "canceled");
+        // 新任务还能正常入队，不会被上一步的队列暂停卡住
+        manager.push(DownloadTask::new("3", "lib", "演示库"));
+        assert!(!manager.queue_paused());
+    }
+}
