@@ -55,11 +55,25 @@ function paint(next: ThemeName, animate: boolean) {
   root.style.colorScheme = next;
 }
 
+/**
+ * 调试窗口是**另一个** WebView 页面：它只在加载时读一次 localStorage，
+ * 主窗口切主题它不会自己变。用全局事件广播一下，那边收到就重刷。
+ */
+function broadcast(next: ThemeName) {
+  if (!IS_TAURI) return;
+  void import("@tauri-apps/api/event")
+    .then(({ emit }) => emit("theme://change", next))
+    .catch(() => {
+      /* 事件系统不可用时忽略：最坏情况是调试窗口保持旧配色 */
+    });
+}
+
 export function setTheme(next: ThemeName, opts: { persist?: boolean } = {}) {
   const { persist = true } = opts;
   theme.value = next;
   paint(next, true);
   syncWindow(next);
+  broadcast(next);
   if (persist) {
     try {
       localStorage.setItem(THEME_STORAGE_KEY, next);
