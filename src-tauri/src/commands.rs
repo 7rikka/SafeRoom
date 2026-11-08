@@ -1083,8 +1083,8 @@ pub fn proxy_detect() -> Option<String> {
 
 /// 设置服务器刷新用的 SOCKS5 代理（空字符串表示清空）。
 ///
-/// 只影响「刷新服务器」这条链路：A2S 是 UDP，走不了代理，真正能用上代理的是
-/// Steam Web API 那条 HTTPS 通道。
+/// 除了 Steam Web API 那条 HTTPS，A2S / master 的 UDP 也会走这个代理：
+/// 通过 SOCKS5 的 UDP ASSOCIATE 转出去（见 `socks5.rs`）。
 #[tauri::command]
 pub fn socks5_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
     let trimmed = proxy.trim().to_string();
@@ -1103,6 +1103,30 @@ pub fn socks5_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option
         },
     );
     Ok(value)
+}
+
+/// 测一下 SOCKS5 到底能不能转发 UDP（UDP ASSOCIATE 握手 + 拿到中继地址）。
+///
+/// 设了代理不代表代理打开了 UDP：Clash 系默认是开的，但有些节点/内核会直接拒绝
+/// （错误码 0x07）。这个探测让「配置看起来没错但就是搜不到」有个当场结论。
+#[tauri::command]
+pub async fn socks5_udp_test() -> AppResult<String> {
+    let spec = servers::proxy_spec()
+        .ok_or_else(|| AppError::Proxy("还没配置 SOCKS5 代理，先在上面填地址并保存".to_string()))?;
+    let started = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<String> {
+        let relay = crate::socks5::UdpRelay::open(&spec, std::time::Duration::from_secs(3))?;
+        let message = format!(
+            "UDP 转发可用 · 代理 {} · 中继 {} · {}ms",
+            spec.label(),
+            relay.relay_addr(),
+            started.elapsed().as_millis()
+        );
+        logs::info("servers", message.clone());
+        Ok(message)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("探测任务异常: {e}")))?
 }
 
 /* ---------------- MOD 清单 ---------------- */

@@ -260,6 +260,8 @@ const COMMAND_ZH: Record<string, string> = {
   image_meta: "读取图片大小",
   image_save: "保存图片",
   image_fetch: "抓取外链图片",
+  socks5_set: "设置 SOCKS5 代理",
+  socks5_udp_test: "测试 SOCKS5 UDP 转发",
   spray_build: "生成喷漆",
   spray_plan: "预估喷漆",
   steam_key_set: "设置 Steam API Key",
@@ -642,6 +644,12 @@ export const api = {
   /** 服务器刷新用的 SOCKS5 代理（空串清除） */
   setSocks5: (proxy: string) =>
     call<string | null>("socks5_set", { proxy }, () => mockApi.setSocks5(proxy)),
+
+  /** 测代理是否允许 UDP 转发（UDP ASSOCIATE），成功时返回一句可读的结论 */
+  socks5UdpTest: () =>
+    call<string>("socks5_udp_test", {}, () =>
+      Promise.resolve("UDP 转发可用 · 中继 127.0.0.1:7897（演示数据）"),
+    ),
 
   /** 图片字节数（拿不到就是 null，界面不显示大小即可） */
   imageMeta: (url: string) =>

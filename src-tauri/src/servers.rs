@@ -1,11 +1,15 @@
-//! 服务器搜索器：Steam master server 列表 + A2S_INFO 查询。
+//! 服务器搜索器：master server 列表 + A2S_INFO 查询。
 //!
-//! 全部走 UDP，不需要 Steam Web API key，也不需要登录：
-//! - master：`hl2master.steampowered.com:27011`，请求里带 `\appid\550` 过滤出 L4D2；
+//! 全部走 UDP，不需要登录：
+//! - master：`hl2master.steampowered.com:27011`（**Valve 已停用**，见 `MASTER_FALLBACK` 注释）；
 //! - 状态：源引擎标准 A2S_INFO（`\xFF\xFF\xFF\xFFTSource Engine Query\0`），
 //!   返回服务器名、地图、人数、VAC、密码等。
 //!
 //! 服务器可能先回一个 `0x41` 挑战包（新版反放大），收到后带挑战码重发一次。
+//!
+//! 配了 SOCKS5 时，所有 UDP 都走 `socks5::UdpRelay`（UDP ASSOCIATE）：
+//! HTTP 代理对裸 UDP 无能为力，这条才是「UDP 被运营商拦掉」时的唯一出路。
+//! 拿列表另有一条 HTTP 路：`browse_via_api`（Steam Web API，需要免费 key）。
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
@@ -16,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
+use crate::socks5::{ProxySpec, UdpRelay};
 
 const APP_ID: u16 = 550;
 const MASTER_HOST: &str = "hl2master.steampowered.com:27011";
@@ -24,6 +29,111 @@ const A2S_INFO: &[u8] = b"\xFF\xFF\xFF\xFFTSource Engine Query\0";
 const A2S_PLAYER: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x55];
 /// 服务器 cvar 列表请求：`FF FF FF FF 56` + 挑战码
 const A2S_RULES: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x56];
+
+/* ---------------- UDP 通道：直连 / SOCKS5 UDP ASSOCIATE ---------------- */
+
+/// 该走的 SOCKS5 代理：读「设置 → 网络代理」里的那份进程级配置（保存即生效）。
+///
+/// `None` 表示直连。地址解析不出来只留日志、不报错——UDP 直连还有机会通，
+/// 不该因为用户手抖写错一个字符就整块功能不可用。
+pub fn proxy_spec() -> Option<ProxySpec> {
+    crate::workshop::resolve_socks5().and_then(|raw| match ProxySpec::parse(&raw) {
+        Ok(spec) => Some(spec),
+        Err(err) => {
+            crate::logs::warn("servers", format!("SOCKS5 地址不可用，UDP 走直连：{err}"));
+            None
+        }
+    })
+}
+
+/// 一次查询用的 UDP 通道：直连 socket，或者 SOCKS5 的中继。
+enum Link {
+    Direct(UdpSocket),
+    Relay(UdpRelay),
+}
+
+impl Link {
+    /// 配了 SOCKS5 就先试 UDP 关联；关联失败退回直连。
+    ///
+    /// 退回时一定打日志：用户配代理多半是因为直连不通，
+    /// 悄悄换回直连只会让「还是搜不到」变得没法解释。
+    fn open(timeout: Duration) -> AppResult<Self> {
+        if let Some(spec) = proxy_spec() {
+            match UdpRelay::open(&spec, timeout) {
+                Ok(relay) => {
+                    crate::logs::net(
+                        "servers",
+                        format!(
+                            "UDP 走 SOCKS5 {} · 中继地址 {}",
+                            relay.label(),
+                            relay.relay_addr()
+                        ),
+                    );
+                    return Ok(Link::Relay(relay));
+                }
+                Err(err) => {
+                    crate::logs::warn(
+                        "servers",
+                        format!("SOCKS5 UDP 关联失败，这次改走直连 · {err}"),
+                    );
+                }
+            }
+        }
+        Ok(Link::Direct(UdpSocket::bind("0.0.0.0:0")?))
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> AppResult<()> {
+        match self {
+            Link::Direct(socket) => {
+                socket.set_read_timeout(timeout)?;
+                Ok(())
+            }
+            Link::Relay(relay) => relay.set_read_timeout(timeout),
+        }
+    }
+
+    fn send_to(&self, data: &[u8], target: SocketAddr) -> AppResult<usize> {
+        match self {
+            Link::Direct(socket) => Ok(socket.send_to(data, target)?),
+            Link::Relay(relay) => relay.send_to(data, target),
+        }
+    }
+
+    /// 收一个包，来源是剥掉 SOCKS5 头之后还原出来的。
+    ///
+    /// 返回 `io::Result`：上层靠 `ErrorKind::WouldBlock / TimedOut` 区分「超时」，
+    /// 中继那套解析错误统一折成 `InvalidData` 带文案。
+    fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            Link::Direct(socket) => socket.recv_from(buf),
+            Link::Relay(relay) => relay
+                .recv_from(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
+        }
+    }
+}
+
+/// 收一个包，且只要来自 `target` 的。
+///
+/// 直连时不再 `connect`（中继模式下没法 connect），所以理论上可能收到别人的包；
+/// 这里最多跳过 16 个陌生来源，避免被无关流量拖到超时。
+fn recv_from_target(
+    link: &Link,
+    target: SocketAddr,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, SocketAddr)> {
+    for _ in 0..16 {
+        let (n, from) = link.recv_from(buf)?;
+        if from == target {
+            return Ok((n, from));
+        }
+        crate::logs::net("servers", format!("跳过非目标来源的 UDP 包 · {from}（目标 {target}）"));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "收到的都是其他来源的包",
+    ))
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,7 +190,11 @@ pub fn region_code(raw: &str) -> u8 {
     }
 }
 
-/// 内置备选 master 地址：域名解析不出来时的兜底（Valve 这几个 IP 常年不变）。
+/// 内置备选 master 地址：域名解析不出来时的兜底。
+///
+/// **这些 IP 现在也全都不响应了**（2026-11 实测：5 个 + 另外 7 个候选，直连与
+/// SOCKS5 UDP 转发各试一遍，全部超时）。Valve 已经停用旧版 master 协议，
+/// 列表只能从 Web API 拿。留着这份表是为了不把「万一某个网络里还能通」的可能性彻底焊死。
 const MASTER_FALLBACK: &[&str] = &[
     "208.64.200.39:27011",
     "208.64.200.52:27011",
@@ -220,8 +334,8 @@ fn packet_preview(buf: &[u8], max: usize) -> String {
 pub fn master_list_at(region: u8, limit: usize, master: SocketAddr) -> AppResult<Vec<SocketAddr>> {
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut start = "0.0.0.0:0".to_string();
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
     // 单次 2s：连不上要尽快换下一个候选，5 个候选 × 3s 会让「搜索」转圈 15 秒
+    let socket = Link::open(Duration::from_millis(1500))?;
     socket.set_read_timeout(Some(Duration::from_millis(2000)))?;
 
     for page in 0..8 {
@@ -246,7 +360,7 @@ pub fn master_list_at(region: u8, limit: usize, master: SocketAddr) -> AppResult
         socket.send_to(&request, master)?;
 
         let mut buf = [0u8; 1400];
-        let (n, from) = match socket.recv_from(&mut buf) {
+        let (n, from) = match recv_from_target(&socket, master, &mut buf) {
             Ok(value) => value,
             Err(err) if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut => {
                 crate::logs::warn(
@@ -336,15 +450,14 @@ pub fn parse_master_packet(buf: &[u8]) -> AppResult<Vec<SocketAddr>> {
 /// 查询单个服务器（A2S_INFO，带挑战重试）。
 pub fn query(addr: &str, timeout: Duration) -> AppResult<ServerInfo> {
     let target: SocketAddr = parse_addr(addr)?;
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(target)?;
+    let socket = Link::open(timeout)?;
     socket.set_read_timeout(Some(timeout))?;
 
     let started = Instant::now();
-    socket.send(A2S_INFO)?;
+    socket.send_to(A2S_INFO, target)?;
     let mut buf = [0u8; 4096];
-    let n = match socket.recv(&mut buf) {
-        Ok(n) => n,
+    let n = match recv_from_target(&socket, target, &mut buf) {
+        Ok((n, _from)) => n,
         Err(err) => {
             let reason = match err.kind() {
                 ErrorKind::WouldBlock | ErrorKind::TimedOut => {
@@ -381,8 +494,8 @@ pub fn query(addr: &str, timeout: Duration) -> AppResult<ServerInfo> {
         );
         let mut request = A2S_INFO.to_vec();
         request.extend_from_slice(challenge);
-        socket.send(&request)?;
-        let n2 = socket.recv(&mut buf)?;
+        socket.send_to(&request, target)?;
+        let n2 = recv_from_target(&socket, target, &mut buf)?.0;
         let info = parse_info(&buf[..n2], addr, started.elapsed())?;
         log_info(&info);
         return Ok(info);
@@ -397,9 +510,9 @@ pub fn query(addr: &str, timeout: Duration) -> AppResult<ServerInfo> {
 ///
 /// 大响应（cvar 列表、满员玩家列表）会被拆成多个 UDP 包，头是 `FE FF FF FF`
 /// + id + 总包数 + 序号 + 分片大小。只收第一个包会解析失败，所以这里攒齐再拼。
-fn recv_message(socket: &UdpSocket, buf: &mut [u8]) -> AppResult<Vec<u8>> {
+fn recv_message(socket: &Link, target: SocketAddr, buf: &mut [u8]) -> AppResult<Vec<u8>> {
     // 单包直接返回
-    let n = socket.recv(buf)?;
+    let n = recv_from_target(socket, target, buf)?.0;
     let packet = &buf[..n];
     if !(n >= 10 && packet[0] == 0xFE && packet[1..4] == [0xFF, 0xFF, 0xFF]) {
         return Ok(packet.to_vec());
@@ -434,7 +547,7 @@ fn recv_message(socket: &UdpSocket, buf: &mut [u8]) -> AppResult<Vec<u8>> {
 
     store(packet, &mut parts, &mut filled);
     while filled < parts.len() {
-        let n = socket.recv(buf)?;
+        let n = recv_from_target(socket, target, buf)?.0;
         store(&buf[..n], &mut parts, &mut filled);
     }
 
@@ -452,23 +565,22 @@ fn recv_message(socket: &UdpSocket, buf: &mut [u8]) -> AppResult<Vec<u8>> {
 /// 所以调用方要把它当成「可能为空」，不能因为拿不到玩家就认为整台服务器查不到。
 pub fn query_players(addr: &str, timeout: Duration) -> AppResult<Vec<PlayerInfo>> {
     let target: SocketAddr = parse_addr(addr)?;
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(target)?;
+    let socket = Link::open(timeout)?;
     socket.set_read_timeout(Some(timeout))?;
 
     // 先要挑战码
     let mut request = A2S_PLAYER.to_vec();
     request.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-    socket.send(&request)?;
+    socket.send_to(&request, target)?;
 
     let mut buf = [0u8; 16384];
-    let mut packet = recv_message(&socket, &mut buf)?;
+    let mut packet = recv_message(&socket, target, &mut buf)?;
     if packet.len() >= 9 && packet[4] == 0x41 {
         let challenge = packet[5..9].to_vec();
         request.truncate(A2S_PLAYER.len());
         request.extend_from_slice(&challenge);
-        socket.send(&request)?;
-        packet = recv_message(&socket, &mut buf)?;
+        socket.send_to(&request, target)?;
+        packet = recv_message(&socket, target, &mut buf)?;
     }
 
     let n = packet.len();
@@ -515,22 +627,21 @@ pub fn parse_players(buf: &[u8]) -> AppResult<Vec<PlayerInfo>> {
 /// 查服务器 cvar（A2S_RULES）：游戏模式、难度、作弊开关这些都在这。
 pub fn query_rules(addr: &str, timeout: Duration) -> AppResult<Vec<ServerRule>> {
     let target: SocketAddr = parse_addr(addr)?;
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(target)?;
+    let socket = Link::open(timeout)?;
     socket.set_read_timeout(Some(timeout))?;
 
     let mut request = A2S_RULES.to_vec();
     request.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
-    socket.send(&request)?;
+    socket.send_to(&request, target)?;
 
     let mut buf = [0u8; 32768];
-    let mut packet = recv_message(&socket, &mut buf)?;
+    let mut packet = recv_message(&socket, target, &mut buf)?;
     if packet.len() >= 9 && packet[4] == 0x41 {
         let challenge = packet[5..9].to_vec();
         request.truncate(A2S_RULES.len());
         request.extend_from_slice(&challenge);
-        socket.send(&request)?;
-        packet = recv_message(&socket, &mut buf)?;
+        socket.send_to(&request, target)?;
+        packet = recv_message(&socket, target, &mut buf)?;
     }
 
     let n = packet.len();
@@ -800,19 +911,33 @@ pub fn browse(region: &str, limit: usize, api_key: Option<&str>) -> AppResult<Ve
         "servers",
         format!("开始搜索 · region={region} · limit={cap}"),
     );
+    // 有 key 就先走 API：master 那套（27011）Valve 已经下线了
+    // （域名 NXDOMAIN、十几个老 IP 全部无响应，直连和经代理都一样），
+    // 先试 master 只会白等 2 秒。
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    if let Some(key) = key {
+        match browse_via_api(key, region, cap) {
+            Ok(list) if !list.is_empty() => return Ok(list),
+            Ok(_) => crate::logs::warn("servers", "Web API 返回了空列表，退回 master 路径"),
+            Err(err) => crate::logs::warn("servers", format!("Web API 失败，退回 master 路径：{err}")),
+        }
+    }
     let master = master_list(region_code(region), cap);
     let addrs = match master {
         Ok(addrs) => addrs,
         Err(err) => {
             crate::logs::warn("servers", format!("master 路径失败：{err}"));
-            if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-                crate::logs::info("servers", "改用 Steam Web API（HTTPS）拉服务器列表");
-                return browse_via_api(key, region, cap);
-            }
+            let via = if proxy_spec().is_some() {
+                "这次已经经 SOCKS5（UDP ASSOCIATE）转出去了，也还是没响应"
+            } else {
+                "这次是直连；填了 SOCKS5 代理会改走 UDP 转发"
+            };
             return Err(AppError::other(format!(
-                "{err}\n\nUDP 查询不走 HTTP 代理，master 域名也已经解析不出来。\n\
-                 解决办法：在「设置 → 服务器」填一个免费的 Steam Web API key（HTTPS 可走代理），\
-                 或先用「查询」直接填 ip:port。"
+                "{err}\n\nValve 的旧版 master 协议（hl2master:27011）已经停用：\
+                 域名不再解析，公开的 master IP 也全部不响应，{via}。\n\
+                 现在能拿到列表的路子只有一条：到「设置 → 服务器」填一个免费的 \
+                 Steam Web API key（HTTPS，可走代理）。\
+                 单台服务器仍然可以直接查：在下面的输入框填 ip:port。"
             )));
         }
     };

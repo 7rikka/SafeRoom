@@ -12,6 +12,7 @@ mod mods_meta;
 mod notify;
 mod servers;
 mod settings;
+mod socks5;
 mod spray;
 mod state;
 mod vtf;
@@ -168,6 +169,9 @@ pub fn run_with(initial: Option<String>) {
             commands::addons_dir_open,
             commands::game_addons_open,
             commands::path_open,
+            commands::image_meta,
+            commands::image_save,
+            commands::image_fetch,
             commands::url_open,
             commands::game_launch,
             commands::server_connect,
@@ -204,6 +208,7 @@ pub fn run_with(initial: Option<String>) {
             commands::proxy_set,
             commands::proxy_detect,
             commands::socks5_set,
+            commands::socks5_udp_test,
             commands::download_proxy_set,
             commands::lists_load,
             commands::list_create,

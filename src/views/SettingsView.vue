@@ -297,6 +297,20 @@ const socks5Proxy = ref<string | null>(null);
 const socks5Input = ref("");
 const savingSocks5 = ref(false);
 const socks5Error = ref<string | null>(null);
+const testingUdp = ref(false);
+
+/** 探一下代理的 UDP 转发是否可用：握手成功只能说明 SOCKS5 通，UDP 得单独验 */
+async function onTestUdp() {
+  testingUdp.value = true;
+  try {
+    const message = await api.socks5UdpTest();
+    toast.success(message);
+  } catch (err) {
+    toast.error(String((err as Error)?.message ?? err));
+  } finally {
+    testingUdp.value = false;
+  }
+}
 
 async function onSaveSocks5(value?: string) {
   const target = value ?? socks5Input.value;
@@ -822,16 +836,23 @@ async function onLaunchGame() {
               {{ savingSocks5 ? "校验中…" : "保存" }}
             </button>
             <button v-if="socks5Proxy" class="btn btn-ghost" @click="onSaveSocks5('')">清除</button>
+            <button
+              v-if="socks5Proxy"
+              class="btn btn-ghost"
+              :disabled="testingUdp"
+              title="验证代理是否允许 UDP 转发（UDP ASSOCIATE）"
+              @click="onTestUdp"
+            >
+              {{ testingUdp ? "测试中…" : "测试 UDP" }}
+            </button>
           </div>
           <p class="note">
-            只在<strong>走 Steam Web API 拉列表</strong>（需要上面的 Web API key）时生效：
-            那条是 HTTPS，可以经 SOCKS5 转发。
+            <strong>UDP 也能走它了</strong>：服务器搜索（master 27011 / 状态 27015）都是裸 UDP，
+            现在通过 SOCKS5 的 <code class="mono">UDP ASSOCIATE</code> 转发出去，
+            HTTP 代理帮不上忙的那部分由它兜住。代理端要允许 UDP（Clash / mihomo 默认允许，
+            有些节点或纯 TCP 代理会直接拒绝）。
             <br />
-            <strong>默认的服务器搜索不走代理</strong>：它先用 UDP 问
-            <code class="mono">hl2master.steampowered.com:27011</code> 要地址，再对每台服务器发
-            UDP 27015 查状态。SOCKS5 的 TCP 转发帮不上忙（SOCKS5 虽有 UDP ASSOCIATE，
-            但本程序没实现），所以填了 SOCKS5 也搜不到——想搜到要么让运营商放行 UDP，
-            要么配 API key 走 HTTPS 兜底，或直接在「查询」里填 <code class="mono">ip:port</code>。
+            填了 Web API key 时，拉列表也可以走 HTTPS 的 API。
           </p>
           <p v-if="socks5Proxy" class="note">
             当前：<code class="mono">{{ socks5Proxy }}</code>

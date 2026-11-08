@@ -2237,7 +2237,8 @@ async function showFavorites() {
           <Icon name="server" :size="22" />
           <p>点「搜索」从 Steam 主服务器拉一批 L4D2 服务器</p>
           <span class="faint">
-            master 域名解析不出来时，可在「设置 → 服务器」填一个免费的 Steam Web API key 走 HTTPS
+            Valve 已停用旧的 master 协议（27011），搜列表需要在「设置 → 服务器」填一个免费的
+            Steam Web API key（HTTPS，可走代理）；单台服务器可以在上面直接查 ip:port
           </span>
         </div>
 
