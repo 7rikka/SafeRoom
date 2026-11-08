@@ -717,7 +717,7 @@ function openInSteam(id: string) {
           <button class="btn btn-ghost btn-sm" @click="openInSteam(item.id)">
             <Icon name="external" :size="14" /> 在 Steam 打开
           </button>
-          <span class="faint hint">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
+          <span class="faint target-hint">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
         </div>
       </div>
     </article>
@@ -1428,6 +1428,12 @@ function openInSteam(id: string) {
 
 .hint {
   font-size: 11px;
+}
+
+/* 「目标：xx 库」跟左边那排按钮同字号（12.5px，见 .btn-sm）：
+   它说的是「这些按钮会下载到哪个库」，属于同一行信息，比按钮小一号看着像脚注 */
+.target-hint {
+  font-size: 12.5px;
 }
 
 /* ---------- 空状态 / 历史 ---------- */
