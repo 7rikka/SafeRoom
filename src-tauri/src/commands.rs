@@ -554,6 +554,94 @@ pub fn url_open(url: String) -> AppResult<()> {
     }
 }
 
+/* ---------------- 作者缓存 ---------------- */
+
+/// 缓存里的全部作者（调试窗口的「作者缓存」面板直接铺这个）。
+#[tauri::command]
+pub fn authors_list() -> Vec<crate::authors::AuthorEntry> {
+    crate::authors::all()
+}
+
+/// 清空作者缓存，返回清掉的条数。
+#[tauri::command]
+pub fn authors_clear() -> usize {
+    crate::authors::clear()
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorFillResult {
+    /// 这次真正要去抓的条数（已经缓存过的不算）
+    pub requested: usize,
+    pub filled: Vec<crate::authors::AuthorEntry>,
+    /// 抓失败的条数：网络不通、物品已下架都算，**不进缓存**，下次还能再试
+    pub failed: usize,
+}
+
+/// 补一批没有昵称的工坊物品。
+///
+/// 前端在扫描后挑出「是工坊来源、但 author 为空」的 id 传进来。逐个抓网页有成本，
+/// 所以一次最多 `limit` 个（默认 12）——抓太多不但慢，还容易被 steamcommunity 429。
+#[tauri::command]
+pub fn authors_fill(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    limit: Option<usize>,
+) -> AppResult<AuthorFillResult> {
+    let settings = state.settings()?;
+    let limit = limit.unwrap_or(12).clamp(1, 64);
+
+    let mut queue: Vec<String> = Vec::new();
+    for raw in ids {
+        let id = raw.trim().to_string();
+        // 只认纯数字：它会被拼进 URL，别让奇怪的东西漏进去
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if queue.contains(&id) || crate::authors::name(&id).is_some() {
+            continue;
+        }
+        queue.push(id);
+        if queue.len() >= limit {
+            break;
+        }
+    }
+
+    let requested = queue.len();
+    let mut filled = Vec::new();
+    let mut failed = 0usize;
+    for (index, id) in queue.iter().enumerate() {
+        // 连着抓会被限流，间隔一下；第一个不用等
+        if index > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        let name = workshop::page_desc(id, &settings).and_then(|page| page.author_name);
+        match name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+            Some(name) => {
+                crate::authors::remember(id, &name);
+                if let Some(entry) = crate::authors::entry(id) {
+                    filled.push(entry);
+                }
+            }
+            None => {
+                failed += 1;
+                crate::logs::warn("authors", format!("补作者失败：{id}（网页没抓到昵称）"));
+            }
+        }
+    }
+    if requested > 0 {
+        crate::logs::info(
+            "authors",
+            format!("补作者：{requested} 个待补，成功 {} 个，失败 {failed} 个", filled.len()),
+        );
+    }
+    Ok(AuthorFillResult {
+        requested,
+        filled,
+        failed,
+    })
+}
+
 /* ---------------- 创意工坊 ---------------- */
 
 /// 解析工坊链接并拉取详情。合集返回子项清单，普通物品返回物品本身。

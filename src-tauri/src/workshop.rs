@@ -923,7 +923,12 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
             fetch_author_name(&author_steam_id, settings.proxy.as_deref())
         });
     match &author_name {
-        Some(name) => crate::logs::info("workshop", format!("作者：{name}（{author_steam_id}）")),
+        Some(name) => {
+            // 抓到了就存进全局缓存：工坊下载的 vpk 大多没有 addoninfo，
+            // 列表里那个 `<id>.vpk` 就是靠这份缓存换成作者名的
+            crate::authors::remember(id, name);
+            crate::logs::info("workshop", format!("作者：{name}（{author_steam_id}）"));
+        }
         None => crate::logs::warn(
             "workshop",
             format!(
@@ -1536,6 +1541,9 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .and_then(|token| scrape_page(id, token, settings.proxy.as_deref()))
         .and_then(|page| page.author_name)
         .or_else(|| fetch_author_name(&creator, settings.proxy.as_deref()));
+    if let Some(name) = &author {
+        crate::authors::remember(id, name);
+    }
     Ok(item_from_detail(id, &detail, author, None))
 }
 
@@ -1566,6 +1574,10 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
         description,
         segments: page.cn_description_segments,
     };
+    // 打开详情面板是最常见的「顺手拿到昵称」的时机，存下来给列表用
+    if let Some(name) = &out.author_name {
+        crate::authors::remember(id, name);
+    }
     if let Ok(mut cache) = desc_cache().lock() {
         // 简单封顶：缓存只是省网络，条目多了直接清掉重来，不做 LRU
         if cache.len() > 64 {

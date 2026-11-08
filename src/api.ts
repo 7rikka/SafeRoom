@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { mockApi } from "./mock";
 import type {
+  AuthorEntry,
+  AuthorFillResult,
   Bootstrap,
   DebugLogLine,
   DeeplinkNotice,
@@ -265,6 +267,9 @@ const COMMAND_ZH: Record<string, string> = {
   workshop_language_set: "设置工坊语言",
   workshop_resolve: "解析工坊链接",
   workshop_page_desc: "读取工坊简介",
+  authors_list: "读取作者缓存",
+  authors_clear: "清空作者缓存",
+  authors_fill: "补齐作者名",
 };
 
 const ARG_ZH: Record<string, string> = {
@@ -647,6 +652,22 @@ export const api = {
 
   /** 工坊网页（简体中文）上的标题与简介：MOD 详情面板用 */
   workshopPageDesc: (id: string) => call<PageDesc | null>("workshop_page_desc", { id }, async () => null),
+
+  /* ---- 作者缓存（工坊 id → 昵称，全局复用） ---- */
+
+  /** 缓存里现有的全部条目，新的在前 */
+  authorsList: () => call<AuthorEntry[]>("authors_list", undefined, () => mockApi.authorsList()),
+
+  /** 清空缓存，返回清掉的条数 */
+  authorsClear: () => call<number>("authors_clear", undefined, () => mockApi.authorsClear()),
+
+  /** 补一批没昵称的工坊物品（后端逐个抓网页，成功才进缓存） */
+  authorsFill: (ids: string[], limit?: number) =>
+    call<AuthorFillResult>(
+      "authors_fill",
+      { ids, limit: limit ?? null },
+      () => mockApi.authorsFill(ids),
+    ),
 
   /* ---- 下载队列 ---- */
   downloadAdd: (payload: {

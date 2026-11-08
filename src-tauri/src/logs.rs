@@ -215,6 +215,7 @@ fn target_zh(target: &str) -> &str {
         "settings" => "设置",
         "vtf" => "VTF",
         "steam" => "Steam",
+        "authors" => "作者缓存",
         other => other,
     }
 }

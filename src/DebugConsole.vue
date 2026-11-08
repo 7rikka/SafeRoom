@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, IS_TAURI, toMessage } from "@/api";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DebugLogLine } from "@/types";
+import type { AuthorEntry, DebugLogLine } from "@/types";
 
 /**
  * 调试窗口：只干一件事——把后端日志实时铺出来。
@@ -245,6 +245,69 @@ async function openExported() {
   }
 }
 
+/* ---------------- 作者缓存 ---------------- */
+
+/**
+ * 工坊下载的 vpk 大多没有 addoninfo，作者名靠「工坊网页抓一次 → 存进缓存」补上。
+ * 这里只是把缓存摊开给人看：条数、每条对应的昵称、什么时候写进去的。
+ */
+const authors = ref<AuthorEntry[] | null>(null);
+const authorsOpen = ref(false);
+const authorsLoading = ref(false);
+const authorsNote = ref("");
+/** 清空是两步：第一次点变成「确认清空」，3 秒没有第二次就退回去 */
+const clearArmed = ref(false);
+let clearTimer: number | null = null;
+
+async function toggleAuthors() {
+  if (authorsOpen.value) {
+    authorsOpen.value = false;
+    return;
+  }
+  authorsOpen.value = true;
+  await loadAuthors();
+}
+
+async function loadAuthors() {
+  authorsLoading.value = true;
+  try {
+    authors.value = await api.authorsList();
+    authorsNote.value = "";
+  } catch (err) {
+    authorsNote.value = `读取失败：${toMessage(err)}`;
+  } finally {
+    authorsLoading.value = false;
+  }
+}
+
+async function clearAuthors() {
+  if (!clearArmed.value) {
+    clearArmed.value = true;
+    if (clearTimer !== null) window.clearTimeout(clearTimer);
+    clearTimer = window.setTimeout(() => {
+      clearArmed.value = false;
+    }, 3000);
+    return;
+  }
+  clearArmed.value = false;
+  if (clearTimer !== null) window.clearTimeout(clearTimer);
+  try {
+    const removed = await api.authorsClear();
+    authors.value = [];
+    authorsNote.value = `已清空 ${removed} 条；下次解析工坊物品时会重新写入。`;
+  } catch (err) {
+    authorsNote.value = `清空失败：${toMessage(err)}`;
+  }
+}
+
+function restoredAt(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(
+    d.getMinutes(),
+  )}`;
+}
+
 function togglePause() {
   paused.value = !paused.value;
   if (!paused.value && buffer.length) {
@@ -282,6 +345,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (flushTimer !== null) window.clearTimeout(flushTimer);
+  if (clearTimer !== null) window.clearTimeout(clearTimer);
   unlisten?.();
 });
 </script>
@@ -307,6 +371,7 @@ onBeforeUnmount(() => {
         <button class="btn" @click="onClear">清空</button>
         <button class="btn" @click="onExport">导出</button>
         <button class="btn" @click="onCopy">复制</button>
+        <button class="btn" :class="{ on: authorsOpen }" @click="toggleAuthors">作者缓存</button>
       </div>
     </header>
 
@@ -333,6 +398,30 @@ onBeforeUnmount(() => {
       <button class="link" @click="openExported">打开</button>
       <button class="link" @click="exportedPath = ''">收起</button>
     </div>
+
+    <section v-if="authorsOpen" class="authors">
+      <header class="authors-head">
+        <strong>作者缓存</strong>
+        <span class="authors-count">{{ authorsLoading ? "读取中…" : `${authors?.length ?? 0} 条` }}</span>
+        <span v-if="authorsNote" class="authors-note">{{ authorsNote }}</span>
+        <span class="authors-gap" />
+        <button class="link" @click="loadAuthors">刷新</button>
+        <button class="link danger" :disabled="!authors?.length" @click="clearAuthors">
+          {{ clearArmed ? "确认清空" : "清空" }}
+        </button>
+        <button class="link" @click="authorsOpen = false">收起</button>
+      </header>
+      <div class="authors-list">
+        <p v-if="!authorsLoading && !authors?.length" class="authors-empty">
+          还没有缓存。打开任意工坊 MOD 的详情面板、或解析一个工坊物品，就会写入这里。
+        </p>
+        <div v-for="row in authors ?? []" :key="row.id" class="authors-row">
+          <span class="authors-id">{{ row.id }}</span>
+          <span class="authors-name" :title="row.name">{{ row.name }}</span>
+          <span class="authors-time">{{ restoredAt(row.at) }}</span>
+        </div>
+      </div>
+    </section>
 
     <div ref="listRef" class="list">
       <p v-if="!visible.length" class="empty">还没有日志。在主窗口里操作一下试试。</p>
@@ -537,8 +626,7 @@ onBeforeUnmount(() => {
 
 .empty {
   padding: 18px 12px;
-  color: var(--text-2, #7a8494);
-}
+  color: var(--text-2, #7a8494);}
 
 .row {
   display: grid;
@@ -621,5 +709,105 @@ onBeforeUnmount(() => {
 
 .row.cmd .badge {
   color: var(--text-2, #6b7684);
+}
+
+/* ---------- 作者缓存面板 ---------- */
+
+.authors {
+  border-bottom: 1px solid var(--border, #e2e6ec);
+  background: var(--panel, #fff);
+  display: flex;
+  flex-direction: column;
+  /* 面板最多占窗口的 1/3，日志区还要留着看 */
+  max-height: 34vh;
+}
+
+.authors-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border, #e2e6ec);
+  flex-wrap: wrap;
+}
+
+.authors-count {
+  color: var(--text-2, #5d6878);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.authors-note {
+  color: var(--text-2, #7a8494);
+  font-size: 11px;
+  max-width: 46ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.authors-gap {
+  flex: 1;
+}
+
+.authors-head .link {
+  border: none;
+  background: transparent;
+  color: var(--accent, #3a7afe);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.authors-head .link.danger {
+  color: var(--danger, #d64545);
+}
+
+.authors-head .link:disabled {
+  color: var(--text-3, #9aa4b2);
+  cursor: default;
+}
+
+.authors-list {
+  overflow: auto;
+  padding: 4px 12px 8px;
+}
+
+.authors-row {
+  display: grid;
+  /* id 定宽：工坊 id 都是 10 位数字，对齐之后一眼能扫 */
+  grid-template-columns: 96px 1fr auto;
+  gap: 10px;
+  align-items: baseline;
+  padding: 3px 0;
+  font-size: 11.5px;
+  border-bottom: 1px dashed var(--border, #eef1f5);
+}
+
+.authors-row:last-child {
+  border-bottom: none;
+}
+
+.authors-id {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2, #6b7684);
+}
+
+.authors-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.authors-time {
+  color: var(--text-3, #9aa4b2);
+  font-variant-numeric: tabular-nums;
+}
+
+.authors-empty {
+  padding: 10px 0;
+  color: var(--text-2, #7a8494);
+  font-size: 11.5px;
 }
 </style>

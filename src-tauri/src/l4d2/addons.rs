@@ -393,6 +393,14 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         }
     }
 
+    // addoninfo / meta.json 都没写作者时，看作者缓存：工坊下载来的 vpk 常常两处都空，
+    // 之前解析过这个物品（详情面板、工坊页、下载）就一定有昵称可用
+    if entry.author.is_none() {
+        if let Some(id) = entry.workshop_id.as_deref() {
+            entry.author = crate::authors::name(id);
+        }
+    }
+
     entry
 }
 

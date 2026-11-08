@@ -1,4 +1,6 @@
 import type {
+  AuthorEntry,
+  AuthorFillResult,
   Bootstrap,
   DebugLogLine,
   DownloadTask,
@@ -1361,5 +1363,25 @@ export const mockApi = {
       latencyMs: 412,
       message: "Steam 接口可达（result=9，演示数据）",
     };
+  },
+
+  /* ---- 作者缓存：浏览器预览里给两条假数据，别让面板空着像坏了 ---- */
+
+  async authorsList(): Promise<AuthorEntry[]> {
+    await delay(40);
+    return [
+      { id: "2927231410", name: "ṕöpĭȼħ", at: Date.now() - 64_000 },
+      { id: "2927233120", name: "ṕöpĭȼħ", at: Date.now() - 120_000 },
+    ];
+  },
+
+  async authorsClear(): Promise<number> {
+    await delay(40);
+    return 2;
+  },
+
+  async authorsFill(_ids: string[]): Promise<AuthorFillResult> {
+    await delay(80);
+    return { requested: 0, filled: [], failed: 0 };
   },
 };

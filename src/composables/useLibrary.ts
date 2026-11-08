@@ -250,6 +250,8 @@ export function useLibrary() {
       warnings.value = result.warnings;
       lastScan.value = result;
       activeId.value = result.libraryId;
+      // 列表里还有工坊物品没昵称的话，趁后台闲着补几个（有节流，见函数注释）
+      void fillMissingAuthors();
     } catch (err) {
       // 扫描失败保留上一次的结果：下载完了自动刷新失败就把列表清空太吓人
       toast.error(toMessage(err));
@@ -463,9 +465,61 @@ export function useLibrary() {
     }
   }
 
-  /** 同时下载几条任务，改完对正在排队的任务立即生效 */
-  async function setMaxConcurrentDownloads(count: number) {
+  /* ---------------- 作者名 ---------------- */
+
+  /**
+   * 把刚抓到的昵称写回列表里的那一条。
+   *
+   * 详情面板打开时才拿得到昵称，为这个再扫一遍库太重：直接改这一条，
+   * 抽屉与表格立刻同步；下次扫描时后端缓存里已经有了。
+   */
+  function noteAuthor(fileName: string, name: string) {
+    const trimmed = (name ?? "").trim();
+    if (!trimmed) return;
+    const target = mods.value.find((mod) => mod.fileName === fileName);
+    if (target && !(target.author ?? "").trim()) target.author = trimmed;
+  }
+
+  /** 按工坊 id 回填：补齐任务一次会补好几条 */
+  function noteAuthorById(id: string, name: string) {
+    const trimmed = (name ?? "").trim();
+    if (!trimmed) return;
+    for (const mod of mods.value) {
+      if (mod.workshopId === id && !(mod.author ?? "").trim()) mod.author = trimmed;
+    }
+  }
+
+  /** 上次补作者的时间戳：一波没补完之前，别每次扫描都再打一遍网络 */
+  let authorFillAt = 0;
+
+  /**
+   * 补一批没有昵称的工坊物品。
+   *
+   * 工坊下载来的 vpk 大多没有 addoninfo，昵称只能抓网页；后端有缓存 + 限流
+   * （一次最多 12 个、抓到才入库）。抓到的直接改列表里那几条，不用等下次扫描。
+   * 失败不提示：列表退回「不显示作者」，为这个弹红条太吵。
+   */
+  async function fillMissingAuthors() {
+    if (Date.now() - authorFillAt < 5 * 60_000) return;
+    const ids = [
+      ...new Set(
+        mods.value
+          .filter((mod) => mod.isWorkshop && !(mod.author ?? "").trim() && mod.workshopId)
+          .map((mod) => mod.workshopId as string),
+      ),
+    ];
+    if (!ids.length) return;
+    authorFillAt = Date.now();
     try {
+      const result = await api.authorsFill(ids);
+      for (const entry of result.filled) noteAuthorById(entry.id, entry.name);
+    } catch {
+      // 网络不通就补不上，5 分钟后或下次启动再试
+    }
+  }
+
+  /** 同时下载几条任务，改完对正在排队的任务立即生效 */
+  async function setMaxConcurrentDownloads(count: number) {    try {
       const saved = await api.setDownloadConcurrency(count);
       maxConcurrentDownloads.value = saved;
       if (settingsRef.value) {
@@ -783,5 +837,8 @@ export function useLibrary() {
     reorder,
     analyze,
     setTagFilter,
+    noteAuthor,
+    noteAuthorById,
+    fillMissingAuthors,
   };
 }

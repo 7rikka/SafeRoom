@@ -31,6 +31,7 @@ const {
   tagLang,
   rename,
   analyze,
+  noteAuthor,
 } = useLibrary();
 
 const toast = useToast();
@@ -66,6 +67,8 @@ async function loadPageDesc() {
   descLoading.value = true;
   try {
     pageDesc.value = await api.workshopPageDesc(id);
+    // 这一页顺带给了昵称：写回列表，表格那一行立刻跟着更新（后端也存进缓存了）
+    if (pageDesc.value?.authorName) noteAuthor(props.mod.fileName, pageDesc.value.authorName);
   } catch {
     // 抓不到不算错误：代理不通时退回本地简介，面板其余部分照常可用
     pageDesc.value = null;

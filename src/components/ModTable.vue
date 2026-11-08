@@ -123,6 +123,19 @@ function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
   return (mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, props.tagLang) }));
 }
 
+/**
+ * 副标题里的作者。
+ *
+ * 有昵称就用；本地文件没有「作者」这个概念，退回文件名也还算有意义。
+ * 但工坊物品宁可空着也不显示 `2927231410.vpk`——那是工坊 id / 文件名，
+ * 显示在这儿会让人以为作者叫这个（作者名由后端缓存补，见 authors 模块）。
+ */
+function authorOf(mod: ModEntry): string | null {
+  const author = (mod.author ?? "").trim();
+  if (author) return author;
+  return mod.isWorkshop ? null : basename(mod.fileName);
+}
+
 function rankOf(mod: ModEntry): number | null {
   return mod.priorityRank ?? null;
 }
@@ -238,18 +251,20 @@ function onDragEnd() {
             </template>
           </span>
           <span class="name-sub">
-            <Icon name="user" :size="10" />
-            <span class="ellipsis">{{ mod.author || basename(mod.fileName) }}</span>
+            <template v-if="authorOf(mod)">
+              <Icon name="user" :size="10" />
+              <span class="ellipsis" :title="authorOf(mod) || ''">{{ authorOf(mod) }}</span>
+            </template>
             <!-- 工坊 MOD 显示「发表时间」：本地文件的修改时间会被下载/复制改掉，不能代表出品时间 -->
             <template v-if="mod.publishedAt">
-              <span class="dot">·</span>
+              <span v-if="authorOf(mod)" class="dot">·</span>
               <Icon name="clock" :size="10" />
               <span :title="`工坊发表时间：${formatDate(mod.publishedAt)}`">
                 {{ formatDate(mod.publishedAt) }}
               </span>
             </template>
             <template v-if="mod.customTitle && originalTitle(mod)">
-              <span class="dot">·</span>
+              <span v-if="authorOf(mod) || mod.publishedAt" class="dot">·</span>
               <span class="ellipsis original" :title="originalTitle(mod)">原名 {{ originalTitle(mod) }}</span>
             </template>
           </span>

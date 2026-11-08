@@ -1,3 +1,4 @@
+mod authors;
 mod commands;
 mod debug_window;
 mod deeplink;
@@ -49,6 +50,11 @@ pub fn run_with(initial: Option<String>) {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state = AppState::new(&handle);
+            // 作者名缓存放在配置目录里（跟 settings.json 并排）：它不是库的一部分，
+            // 换库、换游戏目录、重装 MOD 都不该丢
+            if let Some(dir) = state.config_path().parent() {
+                authors::init(dir);
+            }
             let debug_on = state.settings().map(|s| s.debug_mode).unwrap_or(false);
             // 设置里存着的 SOCKS5 要在第一次刷新服务器之前就装进进程槽位
             if let Ok(settings) = state.settings() {
@@ -176,6 +182,9 @@ pub fn run_with(initial: Option<String>) {
             commands::vtf_preview,
             commands::workshop_resolve,
             commands::workshop_page_desc,
+            commands::authors_list,
+            commands::authors_clear,
+            commands::authors_fill,
             commands::download_add,
             commands::download_list,
             commands::download_cancel,

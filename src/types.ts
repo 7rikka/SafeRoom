@@ -262,6 +262,26 @@ export interface PageDesc {
   segments: DescSeg[];
 }
 
+/**
+ * 作者缓存里的一条：工坊物品 id → 作者昵称。
+ *
+ * 工坊下载的 vpk 大多没有 addoninfo，`author` 只能靠网页抓；抓一次存下来，
+ * 列表、详情、重新扫描都复用同一份（全局，不属于某个库）。
+ */
+export interface AuthorEntry {
+  id: string;
+  name: string;
+  /** 写入时间（毫秒），调试面板按它倒序 */
+  at: number;
+}
+
+/** 补作者的结果：抓几个、成几个、失败几个 */
+export interface AuthorFillResult {
+  requested: number;
+  filled: AuthorEntry[];
+  failed: number;
+}
+
 export interface WorkshopItem {
   id: string;
   title: string;
