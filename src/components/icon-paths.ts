@@ -38,6 +38,8 @@ export type IconName =
   | "package"
   | "arrowUp"
   | "arrowDown"
+  | "chevronLeft"
+  | "chevronRight"
   | "filter"
   | "shield"
   | "star"
@@ -98,6 +100,8 @@ export const ICON_PATHS: Record<IconName, string> = {
     '<path d="M12 2.8 21 7.4v9.2L12 21.2 3 16.6V7.4z"/><path d="M3 7.4l9 4.6 9-4.6"/><path d="M12 12v9.2"/><path d="M7.5 5 16.5 9.6"/>',
   arrowUp: '<path d="M12 19V5"/><path d="M6.5 10.5 12 5l5.5 5.5"/>',
   arrowDown: '<path d="M12 5v14"/><path d="M6.5 13.5 12 19l5.5-5.5"/>',
+  chevronLeft: '<path d="M15 4.5 7.5 12 15 19.5"/>',
+  chevronRight: '<path d="M9 4.5 16.5 12 9 19.5"/>',
   filter: '<path d="M3.5 5h17l-6.6 7.8V20l-3.8-2v-5.2z"/>',
   star: '<path d="M12 3.8l2.5 5.1 5.6.8-4 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4-4 5.6-.8z"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',

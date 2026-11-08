@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import Icon from "@/components/Icon.vue";
 
 /**
  * 大图预览：把缩略图点开，用整块窗口看原图，左右键切换上一张/下一张。
@@ -76,8 +77,12 @@ onBeforeUnmount(() => {
         <span aria-hidden="true">✕</span>
       </button>
 
-      <button v-if="count > 1" class="lb-nav prev" title="上一张（←）" @click="step(-1)">‹</button>
-      <button v-if="count > 1" class="lb-nav next" title="下一张（→）" @click="step(1)">›</button>
+      <button v-if="count > 1" class="lb-nav prev" title="上一张（←）" @click="step(-1)">
+        <Icon name="chevronLeft" :size="22" />
+      </button>
+      <button v-if="count > 1" class="lb-nav next" title="下一张（→）" @click="step(1)">
+        <Icon name="chevronRight" :size="22" />
+      </button>
 
       <figure class="lb-figure">
         <img v-if="!failed" :src="current" :alt="alt ? `${alt} ${index + 1}` : `预览图 ${index + 1}`" @load="loaded = true" @error="failed = true" />
@@ -247,12 +252,27 @@ onBeforeUnmount(() => {
 .lb-nav {
   top: 50%;
   transform: translateY(-50%);
-  width: 44px;
-  height: 44px;
-  /* ‹ › 的字形本身偏下，往上抬一点才居中 */
-  padding-bottom: 4px;
-  font-size: 28px;
-  line-height: 1;
+  /* 图片是后画的（.lb-figure 在 DOM 里更靠后），不加 z-index 会被盖住 */
+  z-index: 2;
+  width: 48px;
+  height: 48px;
+  background: rgba(28, 31, 36, 0.86);
+  border-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  transition: background 0.15s, color 0.15s, transform 0.15s, border-color 0.15s;
+}
+
+.lb-nav:hover {
+  background: rgba(58, 62, 70, 0.95);
+  border-color: rgba(255, 255, 255, 0.5);
+}
+
+.lb-nav.prev:hover {
+  transform: translateY(-50%) translateX(-2px);
+}
+
+.lb-nav.next:hover {
+  transform: translateY(-50%) translateX(2px);
 }
 
 .lb-nav.prev {
