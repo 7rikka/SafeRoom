@@ -76,6 +76,36 @@ pub fn run_with(initial: Option<String>) {
             }
             // 本机回环服务：之后再被拉起时，新进程把链接转给这里
             deeplink::start(handle.clone());
+            // 残留半成品的定期清扫：启动 30s 后跑一次，之后每 6 小时一次。
+            // 只删「下载队列里没主」的 `*.part`，正在下载/暂停续传的一律留着，
+            // 否则用户暂停了一晚上的进度会被自己清掉（见 downloads::sweep_parts）。
+            {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    loop {
+                        if let Some(state) = handle.try_state::<AppState>() {
+                            let libs: Vec<(String, String)> = state
+                                .settings()
+                                .map(|s| {
+                                    s.libraries
+                                        .iter()
+                                        .map(|lib| (lib.id.clone(), lib.path.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for (id, path) in libs {
+                                downloads::sweep_parts(
+                                    state.inner(),
+                                    std::path::Path::new(&path),
+                                    &id,
+                                );
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(6 * 3600));
+                    }
+                });
+            }
             // 提醒小窗提前建好并藏着：窗口必须在主线程建，
             // 不能等到下载完成的通知线程上再建
             notify::preload(&handle);
@@ -118,6 +148,7 @@ pub fn run_with(initial: Option<String>) {
             commands::library_activate,
             commands::library_open,
             commands::mods_scan,
+            commands::cleanup_parts,
             commands::mod_set_enabled,
             commands::mod_image,
             commands::mod_detail,

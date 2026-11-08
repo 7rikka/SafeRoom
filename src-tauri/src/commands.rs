@@ -274,6 +274,17 @@ pub async fn mods_scan(
     Ok(scan_result)
 }
 
+/// 清掉库里残留的下载半成品（`*.part`），正在下载/暂停续传的不动。
+#[tauri::command]
+pub fn cleanup_parts(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<downloads::PartCleanup> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    Ok(downloads::sweep_parts(&state, &ctx.mods_dir, &ctx.entry.id))
+}
+
 /// 启用 / 禁用某个 addon。游戏库写 `addonlist.txt`，自建库写库内清单。
 #[tauri::command]
 pub async fn mod_set_enabled(

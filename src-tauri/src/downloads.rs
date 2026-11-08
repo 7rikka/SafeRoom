@@ -176,6 +176,28 @@ impl DownloadManager {
         }
     }
 
+    /// 队列里还活着的任务的物品 id。半成品清扫靠它判断「这个 `.part` 还有主」。
+    pub fn active_workshop_ids(&self) -> Vec<String> {
+        self.tasks
+            .lock()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .filter(|t| t.is_active())
+                    .map(|t| t.workshop_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 暂停中任务保留的半成品精确路径（任务里有记录，直接按路径保护）。
+    pub fn kept_part_paths(&self) -> Vec<PathBuf> {
+        self.tasks
+            .lock()
+            .map(|tasks| tasks.iter().filter_map(|t| t.part.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// 入队。同一个库里已经有一条同物品的任务（还在排队/下载/暂停）就不再新建，
     /// 直接复用它——浏览器里连点两下、或者先点物品链接再点合集，都不该出现两条。
     ///
@@ -930,6 +952,129 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             }
         }
     }
+}
+
+/// 一个库里清掉的半成品。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartCleanup {
+    pub library_id: String,
+    /// 删掉的文件（相对库目录）
+    pub removed: Vec<String>,
+    /// 有主留在那儿没动的（正在下载/暂停续传）
+    pub kept: Vec<String>,
+    pub freed_bytes: u64,
+}
+
+/// 刚写过不到这么久的不动：任务刚起来、任务表还没登记时，文件已经在写了。
+const SWEEP_GRACE: Duration = Duration::from_secs(60);
+
+/// 清掉库里残留的半成品（`*.part`）。
+///
+/// 写这些文件的只有本程序的下载线程，所以「能不能删」只看下载队列：
+/// 1. 暂停任务里精确记录的 `part` 路径 —— 绝不删（那就是续传的进度）；
+/// 2. 队列里还活着（queued/resolving/downloading/copying/paused）的物品 id ——
+///    同名 `.part` 一律不删。运行中的任务不会把路径存进任务表，
+///    只能靠 id 认出来；
+/// 3. `SWEEP_GRACE` 内刚写过的 —— 不删，躲开上面那条的漏网窗口。
+///
+/// 剩下的才是「上次崩溃/强退留下的孤儿」，删掉并记日志。
+pub fn sweep_parts(state: &AppState, mods_dir: &std::path::Path, library_id: &str) -> PartCleanup {
+    let mut report = PartCleanup {
+        library_id: library_id.to_string(),
+        ..Default::default()
+    };
+    let protected_ids = state.downloads.active_workshop_ids();
+    let protected_paths = state.downloads.kept_part_paths();
+
+    for path in list_part_files(mods_dir) {
+        let rel = path
+            .strip_prefix(mods_dir)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().to_string());
+        // 1) 暂停任务记着的那个文件
+        if protected_paths
+            .iter()
+            .any(|kept| libraries::path_eq(&kept.to_string_lossy(), &path.to_string_lossy()))
+        {
+            report.kept.push(rel);
+            continue;
+        }
+        // 2) 队列里还活着的物品（文件名形如 `<id>.vpk.part`）
+        let stem = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if protected_ids.iter().any(|id| stem.starts_with(id.as_str())) {
+            report.kept.push(rel);
+            continue;
+        }
+        // 3) 刚落盘没几秒的
+        let fresh = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|age| age < SWEEP_GRACE)
+            .unwrap_or(false);
+        if fresh {
+            report.kept.push(rel);
+            continue;
+        }
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                report.freed_bytes += bytes;
+                report.removed.push(rel);
+            }
+            Err(err) => crate::logs::warn(
+                "download",
+                format!("清理半成品失败：{}（{err}）", path.display()),
+            ),
+        }
+    }
+
+    if !report.removed.is_empty() {
+        crate::logs::info(
+            "download",
+            format!(
+                "清理未完成文件：{} 个 / {}（{}）",
+                report.removed.len(),
+                crate::workshop::human_bytes(report.freed_bytes),
+                report.removed.join("、")
+            ),
+        );
+    }
+    report
+}
+
+/// 库里所有 `*.part`，最多下两层：游戏库是平铺的，自建库是 `<id>/xxx.vpk.part`。
+fn list_part_files(mods_dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(children) = std::fs::read_dir(&path) {
+                for child in children.flatten() {
+                    let p = child.path();
+                    if p.is_file() && is_part(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        } else if is_part(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn is_part(path: &std::path::Path) -> bool {
+    path.extension()
+        .map(|e| e.eq_ignore_ascii_case("part"))
+        .unwrap_or(false)
 }
 
 /// 从 `下载中 1.2 MB / 9.0 MB` 里解析出字节数。
