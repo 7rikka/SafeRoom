@@ -247,6 +247,8 @@ export interface DescSeg {
 export interface PageDesc {
   id: string;
   title: string | null;
+  /** 网页上的作者昵称（比 profiles 接口稳，详情面板用它兜底） */
+  authorName: string | null;
   description: string;
   segments: DescSeg[];
 }

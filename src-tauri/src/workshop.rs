@@ -94,7 +94,8 @@ pub struct WorkshopItem {
     /// 网页上的 tag 分组；抓不到为空数组
     pub tag_groups: Vec<TagGroup>,
     pub filename: Option<String>,
-    /// UGC 内容 id（`hcontent_file`），拼 `GetUGCFileDetails` 直链时用
+    /// UGC 内容 id（`hcontent_file`）。`file_url` 里也带着它，这里留着方便排查
+    /// 「同一个内容换了 CDN 地址」这类问题
     pub ugc_id: Option<String>,
     /// CDN 直链，通常形如 `https://cdn.steamusercontent.com/ugc/<ugc>/<sha>/`
     pub file_url: Option<String>,
@@ -903,10 +904,24 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    // 作者名要再打一次接口，本地状态要读磁盘，这两件事留在 fetch 里；
-    // 剩下的字段映射是纯函数，方便离线测（尤其是 file_size 和时间戳的单位坑）。
-    crate::logs::progress("正在获取作者昵称…");
-    let author_name = fetch_author_name(&author_steam_id, settings.proxy.as_deref());
+    // 工坊接口返回的中文简介永远是作者手写的英文（Steam 不机器翻译），
+    // 真·中文只在 steamcommunity.com 的 HTML 里。这里走代理抓网页、尽力而为，
+    // 抓不到就保持 None，界面回退到接口标题/简介。
+    // 顺带把接口没有的东西也抠出来：星级、评价数、tag 分组、作者昵称。
+    let page = language_token(&settings.workshop_language).and_then(|token| {
+        crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图 / 作者）…");
+        scrape_page(id, token, settings.proxy.as_deref())
+    });
+
+    // 作者昵称优先用网页里那份：`profiles/<id>/?xml=1` 限流极凶（同一个出口连着查就 429），
+    // 而昵称本来就在已经下载下来的这一页里。网页没抓到才退回 XML。
+    let author_name = page
+        .as_ref()
+        .and_then(|p| p.author_name.clone())
+        .or_else(|| {
+            crate::logs::progress("正在获取作者昵称…");
+            fetch_author_name(&author_steam_id, settings.proxy.as_deref())
+        });
     match &author_name {
         Some(name) => crate::logs::info("workshop", format!("作者：{name}（{author_steam_id}）")),
         None => crate::logs::warn(
@@ -921,26 +936,19 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
 
     let mut item = item_from_detail(id, &detail, author_name, state);
 
-    // 工坊接口返回的中文简介永远是作者手写的英文（Steam 不机器翻译），
-    // 真·中文只在 steamcommunity.com 的 HTML 里。这里走代理抓网页、尽力而为，
-    // 抓不到就保持 None，界面回退到接口标题/简介。
-    // 顺带把接口没有的东西也抠出来：星级、评价数、tag 分组。
-    if let Some(token) = language_token(&settings.workshop_language) {
-        crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图）…");
-        if let Some(page) = scrape_page(id, token, settings.proxy.as_deref()) {
-            item.cn_title = page.cn_title;
-            item.cn_description = page.cn_description;
-            item.cn_description_segments = page.cn_description_segments;
-            item.rating = page.rating;
-            item.rating_count = page.rating_count;
-            item.tag_groups = page.tag_groups;
-            item.screenshots = page.screenshots;
-            item.parent_collections = page.parent_collections;
-            crate::logs::info(
-                "workshop",
-                format!("抓到工坊中文标题：{}", item.cn_title.as_deref().unwrap_or("-")),
-            );
-        }
+    if let Some(page) = page {
+        item.cn_title = page.cn_title;
+        item.cn_description = page.cn_description;
+        item.cn_description_segments = page.cn_description_segments;
+        item.rating = page.rating;
+        item.rating_count = page.rating_count;
+        item.tag_groups = page.tag_groups;
+        item.screenshots = page.screenshots;
+        item.parent_collections = page.parent_collections;
+        crate::logs::info(
+            "workshop",
+            format!("抓到工坊中文标题：{}", item.cn_title.as_deref().unwrap_or("-")),
+        );
     }
 
     Ok(item)
@@ -1225,6 +1233,8 @@ pub struct PageScrape {
     pub cn_title: Option<String>,
     pub cn_description: Option<String>,
     pub cn_description_segments: Vec<DescSeg>,
+    /// 右栏「创建者」第一个人的昵称（网页里的，不用再打 profiles 接口）
+    pub author_name: Option<String>,
     pub rating: Option<u8>,
     pub rating_count: Option<u64>,
     pub tag_groups: Vec<TagGroup>,
@@ -1237,6 +1247,7 @@ impl PageScrape {
     fn is_empty(&self) -> bool {
         self.cn_title.is_none()
             && self.cn_description.is_none()
+            && self.author_name.is_none()
             && self.rating.is_none()
             && self.rating_count.is_none()
             && self.tag_groups.is_empty()
@@ -1416,10 +1427,12 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     let tag_groups = parse_tag_groups(&html);
     let screenshots = parse_screenshots(&html);
     let parent_collections = parse_parent_collections(&html);
+    let author_name = parse_creator_name(&html);
     let page = PageScrape {
         cn_title: (!title.is_empty()).then_some(title),
         cn_description: (!desc.is_empty()).then_some(desc),
         cn_description_segments: desc_segments,
+        author_name,
         rating,
         rating_count,
         tag_groups,
@@ -1436,8 +1449,9 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     crate::logs::info(
         "workshop",
         format!(
-            "网页抓取：标题={} · 星级={} · 评价={} · 标签组={} · 轮播图={} · 所属合集={}",
+            "网页抓取：标题={} · 作者={} · 星级={} · 评价={} · 标签组={} · 轮播图={} · 所属合集={}",
             page.cn_title.as_deref().unwrap_or("-"),
+            page.author_name.as_deref().unwrap_or("-"),
             page.rating.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
             page.rating_count
                 .map(|c| c.to_string())
@@ -1450,6 +1464,33 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     Some(page)
 }
 
+/// 作者昵称（网页里的那份）。
+///
+/// 右栏「创建者」是 `<div class="creatorsBlock">`，里面每个合作者一块
+/// `<div class="friendBlockContent">昵称<br><span class="friendSmallText">…</span></div>`，
+/// **第一块就是创作者本人**，后面跟的是合作者，所以只取第一块。
+///
+/// 以前为了拿昵称要单独打 `profiles/<steamID64>/?xml=1`：那个接口限流极凶
+/// （同一个出口连着查就 429），而这条信息本来就在已经下载下来的简介页面里。
+fn parse_creator_name(html: &str) -> Option<String> {
+    const BLOCK: &str = "class=\"creatorsBlock\"";
+    const MARK: &str = "class=\"friendBlockContent\"";
+    /// 昵称再长也就几十个字符，截断点只是防止结构变了把整页文本吸进来
+    const MAX_CHARS: usize = 80;
+
+    let at = html.find(BLOCK)?;
+    let block = &html[at..];
+    let start = block.find(MARK)? + MARK.len();
+    let rest = &block[start..];
+    let end = rest.find("<br").unwrap_or_else(|| rest.len().min(200));
+    let name = html_to_text(&rest[..end]);
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_CHARS {
+        return None;
+    }
+    Some(name.to_string())
+}
+
 /// 工坊网页上的简介（MOD 详情页用）。
 ///
 /// 这里有意的只抓两样东西：标题和简介。详情面板已经知道了 MOD 是谁，
@@ -1460,6 +1501,8 @@ pub struct PageDesc {
     pub id: String,
     /// 网页标题（同一条物品的 `cn_title`，拿不到就是 `None`）
     pub title: Option<String>,
+    /// 网页上的作者昵称：详情面板里本地 meta 没有作者时用它兜底
+    pub author_name: Option<String>,
     /// 纯文本版简介，`segments` 为空时界面直接显示这段
     pub description: String,
     /// 带链接的分段版简介
@@ -1487,7 +1530,12 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    let author = fetch_author_name(&creator, settings.proxy.as_deref());
+    // 昵称先看网页那份（下载/补全时本来就要抓这一页，顺带就有），
+    // `profiles/<id>/?xml=1` 只在网页抓不到时兜底——它 429 得很勤。
+    let author = language_token(&settings.workshop_language)
+        .and_then(|token| scrape_page(id, token, settings.proxy.as_deref()))
+        .and_then(|page| page.author_name)
+        .or_else(|| fetch_author_name(&creator, settings.proxy.as_deref()));
     Ok(item_from_detail(id, &detail, author, None))
 }
 
@@ -1507,12 +1555,14 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
 
     let page = scrape_page(id, "schinese", settings.proxy.as_deref())?;
     let description = page.cn_description.unwrap_or_default();
-    if description.is_empty() {
+    // 简介为空也可能还有作者/标题：面板里那两样都要用，别一起丢掉
+    if description.is_empty() && page.cn_title.is_none() && page.author_name.is_none() {
         return None;
     }
     let out = PageDesc {
         id: id.to_string(),
         title: page.cn_title,
+        author_name: page.author_name,
         description,
         segments: page.cn_description_segments,
     };
@@ -1845,7 +1895,7 @@ fn probe_remote(agent: &ureq::Agent, url: &str) -> AppResult<Remote> {
     })
 }
 
-fn human_bytes(n: u64) -> String {
+pub(crate) fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
     let mut value = n as f64;
     let mut unit = 0;
@@ -2259,42 +2309,15 @@ fn verify_vpk_content(path: &Path, id: &str, deep: bool) -> AppResult<usize> {
     Ok(info.entries)
 }
 
-/// 拿直链：优先用详情里的 `file_url`（实测现在都有值）；
-/// 少数老物品为空时才用 `hcontent_file` 走 `GetUGCFileDetails` 换一次。
+/// 拿直链：只用详情里的 `file_url`（实测现在都有值）。
+///
+/// 曾经在 `file_url` 为空时拿 `hcontent_file` 走 `ISteamRemoteStorage/GetUGCFileDetails`
+/// 换一次直链，那个接口现在**必须带 key**，无 key 直接 403（Retrying will not help），
+/// 留着只会把「没有直链」报成「接口返回格式异常」。
 fn direct_url(id: &str, settings: &Settings) -> AppResult<Option<(String, Option<String>)>> {
     let detail = detail_json(id, settings)?;
     let filename = non_empty(&detail, "filename");
-
-    if let Some(url) = non_empty(&detail, "file_url") {
-        return Ok(Some((url, filename)));
-    }
-
-    let Some(ugc) = non_empty(&detail, "hcontent_file") else {
-        return Ok(None);
-    };
-    let api = format!(
-        "https://api.steampowered.com/ISteamRemoteStorage/GetUGCFileDetails/v1/?appid={APP_ID}&ugcid={ugc}"
-    );
-    let json: serde_json::Value = agent(settings.proxy.as_deref())?
-        .get(&api)
-        .call()
-        .map_err(|e| AppError::other(net_hint(e)))?
-        .into_json()
-        .map_err(|e| AppError::parse(format!("Steam 返回格式异常: {e}")))?;
-
-    let url = json
-        .pointer("/data/url")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let name = json
-        .pointer("/data/filename")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or(filename);
-
-    Ok(url.map(|u| (u, name)))
+    Ok(non_empty(&detail, "file_url").map(|url| (url, filename)))
 }
 
 /// 作者昵称缓存：同一个作者不用反复去撞那个限流接口。
@@ -3592,6 +3615,39 @@ mod tests {
         let id_only = "<profile><steamID64>76561198048089766</steamID64></profile>";
         assert_eq!(parse_steam_id_name(id_only), None);
         assert_eq!(parse_steam_id_name(""), None);
+    }
+
+    /// 工坊页面右栏「创建者」：第一个 friendBlockContent 是作者本人，
+    /// 后面的合作者不能顶上来；昵称里的实体要解开。
+    #[test]
+    fn parses_creator_name_from_page_html() {
+        let html = r#"<div class="panel"><div class="rightSectionTopTitle">创建者</div>
+<div class="creatorsBlock">
+    <div class="friendBlock persona offline" data-miniprofile="37722657">
+        <a class="friendBlockLinkOverlay" href="https://steamcommunity.com/id/popthesefools"></a>
+        <div class="playerAvatar offline"><img src="a.jpg"></div>
+        <div class="friendBlockContent">
+            ṕöpĭȼħ<br>
+            <span class="friendSmallText">离线</span>
+        </div>
+    </div>
+    <div class="friendBlock persona in-game">
+        <div class="friendBlockContent">
+            Unknown<br><span class="friendSmallText">游戏中</span>
+        </div>
+    </div>
+</div></div>"#;
+        assert_eq!(parse_creator_name(html).as_deref(), Some("ṕöpĭȼħ"));
+
+        let entity = r#"<div class="creatorsBlock"><div class="friendBlockContent">Bob &amp; Alice<br></div></div>"#;
+        assert_eq!(parse_creator_name(entity).as_deref(), Some("Bob & Alice"));
+
+        // 没这一块（例如页面结构变了）就当没抓到，别拿整页文字当昵称
+        assert_eq!(parse_creator_name("<div>无</div>"), None);
+        assert_eq!(
+            parse_creator_name(r#"<div class="creatorsBlock"><div class="friendBlockContent"><br></div></div>"#),
+            None
+        );
     }
 
     /// 系统代理的两种写法 + 不该认的（socks、无端口）。
