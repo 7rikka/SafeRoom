@@ -1278,10 +1278,11 @@ function openInSteam(id: string) {
 /* ---------- 结果卡片 ---------- */
 
 .item {
-  /* 撑满剩余高度：窗口高时由 flex-grow 吃掉空余；窗口矮时停在 420px，
-     让整页滚动——再压下去标题、标签和简介会糊成一团。 */
+  /* 撑满剩余高度：窗口高时由 flex-grow 吃掉空余；窗口矮时停在 470px，
+     让整页滚动——再压下去标题、标签和简介会糊成一团，右栏统计卡也会被裁掉底边。
+     470 是「标题 + 标签 + 至少几行简介 + 四段统计 + 底部按钮」都放得下的大致界线。 */
   flex: 1 1 auto;
-  min-height: 420px;
+  min-height: 470px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1485,9 +1486,13 @@ function openInSteam(id: string) {
 }
 
 /* 右栏只包住自己的内容：简介撑满后卡片变高，别把统计框跟着拉成一条长条。
-   （合集卡片没有撑高，仍沿用 .col-stats 的 align-self: stretch） */
+   （合集卡片没有撑高，仍沿用 .col-stats 的 align-self: stretch）
+   但窗口矮到行高比它还小的时候，卡片会被 .item-top 的 overflow 裁掉底边——
+   加 max-height: 100% 让它改为在自己框内滚动，边框和最后一行都还在。 */
 .item .col-stats {
   align-self: start;
+  max-height: 100%;
+  overflow-y: auto;
 }
 
 .item-head {
@@ -1870,8 +1875,10 @@ function openInSteam(id: string) {
   align-self: stretch;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 12px 14px;
+  /* 间距收一点：这张卡有 4 段，攒下来能省出十几像素，
+     免得在稍矮的窗口里刚好差一行被裁掉 */
+  gap: 8px;
+  padding: 10px 14px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--panel-2);
@@ -1886,7 +1893,7 @@ function openInSteam(id: string) {
 
 /* 块与块之间来一条细线，最后一块不留尾巴 */
 .stat-block + .stat-block {
-  padding-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid var(--line-soft);
 }
 
