@@ -14,8 +14,25 @@ import { formatBytes, formatDate } from "@/utils";
 
 const emit = defineEmits<{ (e: "goto", view: "library" | "settings" | "downloads"): void }>();
 
+const props = defineProps<{
+  /** 外部要求解析的条目（详情面板点「工坊 #id」），seq 变化 = 新请求 */
+  preset?: { id: string; seq: number } | null;
+}>();
+
+/**
+ * 详情面板里点「工坊 #id」：切到这一页就直接解析那一条，用户不用再抄一遍链接。
+ * 看 `seq` 而不是 `id`——同一个物品连点两次也该重新解析一次。
+ */
+watch(
+  () => props.preset,
+  (preset) => {
+    if (!preset) return;
+    void resolve(`https://steamcommunity.com/sharedfiles/filedetails/?id=${preset.id}`);
+  },
+);
+
 const toast = useToast();
-const { libraries, activeId, downloadThreads, refresh, tagLang } = useLibrary();
+const { libraries, activeId, refresh, tagLang } = useLibrary();
 const { tasks, add, starting } = useDownloads();
 
 const input = ref("");
@@ -192,29 +209,6 @@ function stars(rating: number | null): boolean[] {
   const filled = Math.max(0, Math.min(5, Math.round(rating ?? 0)));
   return Array.from({ length: 5 }, (_, i) => i < filled);
 }
-
-/** 「全部字段」：把接口返回的每个键摊开成 键/值 两列。 */
-const rawEntries = computed(() => {
-  const raw = item.value?.raw;
-  if (!raw || typeof raw !== "object") return [];
-  return Object.entries(raw).map(([key, value]) => ({
-    key,
-    value: valueToText(value),
-  }));
-});
-
-function valueToText(value: unknown): string {
-  if (value === null) return "null";
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  try {
-    const text = JSON.stringify(value);
-    return text.length > 280 ? `${text.slice(0, 280)}…` : text;
-  } catch {
-    return String(value);
-  }
-}
-
 
 /* ---------------- 截图 ---------------- */
 
@@ -543,23 +537,27 @@ function openInSteam(id: string) {
           {{ shotsCollapsed ? "展开" : "收起" }}
         </button>
       </div>
-      <div v-if="!shotsCollapsed" class="gal-thumbs">
-        <button
-          v-for="(s, i) in slides"
-          :key="s.url"
-          class="gal-thumb"
-          :title="`${s.cover ? '封面' : `第 ${i + 1} 张`} · 点开看大图`"
-          @click="lightbox = i"
-        >
-          <img
-            v-if="!brokenShots.includes(s.url)"
-            :src="thumbUrl(s)"
-            alt=""
-            loading="lazy"
-            @error="markShotBroken(s.url)"
-          />
-          <Icon v-else name="image" :size="16" />
-        </button>
+      <div class="gal-wrap" :class="{ open: !shotsCollapsed }">
+        <div class="gal-inner">
+          <div class="gal-thumbs">
+            <button
+              v-for="(s, i) in slides"
+              :key="s.url"
+              class="gal-thumb"
+              :title="`${s.cover ? '封面' : `第 ${i + 1} 张`} · 点开看大图`"
+              @click="lightbox = i"
+            >
+              <img
+                v-if="!brokenShots.includes(s.url)"
+                :src="thumbUrl(s)"
+                alt=""
+                loading="lazy"
+                @error="markShotBroken(s.url)"
+              />
+              <Icon v-else name="image" :size="16" />
+            </button>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -721,26 +719,6 @@ function openInSteam(id: string) {
           </button>
           <span class="faint hint">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
         </div>
-
-        <p class="tip">
-          <Icon name="info" :size="13" />
-          走 Steam CDN 直链下载（免登录、不需要 SteamCMD），默认 {{ downloadThreads }}
-          线程并发；任务会进「下载」页排队，关掉这个页面也继续下。
-        </p>
-
-        <!-- 全部字段：接口返回的每个键都摊开 -->
-        <details class="all-fields">
-          <summary>
-            <Icon name="list" :size="13" />
-            全部字段（API 返回 {{ rawEntries.length }} 项）
-          </summary>
-          <div class="field-grid">
-            <div v-for="row in rawEntries" :key="row.key" class="field-row">
-              <span class="field-key mono">{{ row.key }}</span>
-              <span class="field-val">{{ row.value }}</span>
-            </div>
-          </div>
-        </details>
       </div>
     </article>
 
@@ -1084,6 +1062,27 @@ function openInSteam(id: string) {
   color: var(--accent-text);
 }
 
+/* 展开/收起：折叠用 grid-template-rows 的 0fr → 1fr。
+   高度是浏览器实测出来的，比 max-height 猜一个数字靠得住——截图张数一多，
+   猜小了会切掉最后一行，猜大了收起时会先停顿一下。 */
+.gal-wrap {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 0.26s ease, opacity 0.18s ease;
+}
+
+.gal-wrap.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+/* 折叠动画要 overflow hidden：不然内容只是被「压扁」而不裁剪，会溢到卡片外 */
+.gal-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .gal-thumbs {
   display: flex;
   flex-wrap: wrap;
@@ -1325,62 +1324,6 @@ function openInSteam(id: string) {
   color: var(--accent-text);
 }
 
-.all-fields {
-  margin-top: 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-elev, var(--panel));
-  overflow: hidden;
-}
-
-.all-fields > summary {
-  list-style: none;
-  cursor: pointer;
-  padding: 9px 12px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  user-select: none;
-}
-
-.all-fields > summary::-webkit-details-marker {
-  display: none;
-}
-
-.field-grid {
-  border-top: 1px solid var(--border);
-  max-height: 360px;
-  overflow-y: auto;
-}
-
-.field-row {
-  display: grid;
-  grid-template-columns: 200px 1fr;
-  gap: 10px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
-  align-items: start;
-}
-
-.field-row:last-child {
-  border-bottom: none;
-}
-
-.field-key {
-  color: var(--text-dim);
-  word-break: break-all;
-}
-
-.field-val {
-  color: var(--text);
-  word-break: break-all;
-  white-space: pre-wrap;
-}
-
 /* ---------- 队列进度 ---------- */
 
 .queue-box {
@@ -1485,16 +1428,6 @@ function openInSteam(id: string) {
 
 .hint {
   font-size: 11px;
-}
-
-.tip {
-  display: flex;
-  gap: 6px;
-  margin-top: auto;
-  padding-top: 10px;
-  font-size: 11px;
-  color: var(--text-3);
-  line-height: 1.6;
 }
 
 /* ---------- 空状态 / 历史 ---------- */

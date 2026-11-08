@@ -24,6 +24,12 @@ const toast = useToast();
 const view = ref<ViewKey>("home");
 const selectedName = ref<string | null>(null);
 const showCreateLibrary = ref(false);
+/**
+ * 请求工坊解析页去解析某条物品（详情面板里点「工坊 #id」）。
+ * `seq` 让同一个 id 连点两次也能重新触发——只传 id 的话 watch 看不到变化。
+ */
+const workshopPreset = ref<{ id: string; seq: number } | null>(null);
+let presetSeq = 0;
 
 // 从 mods 里实时取，保证详情面板里的启用状态跟着列表走
 const selected = computed<ModEntry | null>(
@@ -89,6 +95,13 @@ function onLibraryCreated() {
   view.value = "library";
   selectedName.value = null;
 }
+
+/** 详情面板里点了「工坊 #id」：关掉面板，切到解析页，让它自己解析这一条 */
+function openWorkshopFromDetail(id: string) {
+  selectedName.value = null;
+  view.value = "workshop";
+  workshopPreset.value = { id, seq: ++presetSeq };
+}
 </script>
 
 <template>
@@ -107,7 +120,7 @@ function onLibraryCreated() {
         @toggle="handleToggle"
         @create-library="showCreateLibrary = true"
       />
-      <WorkshopView v-show="view === 'workshop'" @goto="navigate" />
+      <WorkshopView v-show="view === 'workshop'" :preset="workshopPreset" @goto="navigate" />
       <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
       <ToolboxView v-show="view === 'toolbox'" />
       <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
@@ -118,6 +131,7 @@ function onLibraryCreated() {
       :mod="selected"
       @close="selectedName = null"
       @toggle="handleToggle(selected)"
+      @open-workshop="openWorkshopFromDetail"
     />
 
     <CreateLibraryDialog
