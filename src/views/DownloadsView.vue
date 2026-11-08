@@ -12,7 +12,6 @@ const emit = defineEmits<{ (e: "goto", view: "library" | "workshop"): void }>();
 const {
   tasks,
   active,
-  running,
   history,
   paused,
   moving,
@@ -45,6 +44,33 @@ const stats = computed(() => {
   return { done, failed, totalBytes };
 });
 
+/** 真正在动（排队/解析/下载/复制/校验），用于右上角汇总 */
+const RUNNING_STATUS = ["queued", "resolving", "downloading", "copying", "verifying"];
+const runningList = computed(() => tasks.value.filter((t) => RUNNING_STATUS.includes(t.status)));
+
+/** 所有在跑任务的合计速度：多任务并发时右上角要看整队的吞吐，而不是某一个 */
+const totalSpeed = computed(() => runningList.value.reduce((sum, t) => sum + t.speed, 0));
+
+/** 合计还要下多少字节（只统计已知体积的） */
+const totalLeft = computed(() =>
+  runningList.value.reduce(
+    (sum, t) => sum + (t.bytesTotal > 0 ? Math.max(0, t.bytesTotal - t.bytesDone) : 0),
+    0,
+  ),
+);
+
+const totalEta = computed(() => {
+  if (!totalSpeed.value || !totalLeft.value) return "";
+  return humanEta(Math.round(totalLeft.value / totalSpeed.value));
+});
+
+/** 悬停时逐条列出：合计之外还能看到谁在拖后腿 */
+const runningDetail = computed(() =>
+  runningList.value
+    .map((t) => `${t.title} · ${statusText(t)} · ${t.speed ? `${formatBytes(t.speed)}/s` : "—"}`)
+    .join("\n"),
+);
+
 function statusText(task: DownloadTask): string {
   switch (task.status) {
     case "queued":
@@ -68,14 +94,21 @@ function statusText(task: DownloadTask): string {
   }
 }
 
+/** 秒数 → 人话 */
+function humanEta(seconds: number): string {
+  if (seconds <= 0) return "即将完成";
+  if (seconds < 60) return `${seconds} 秒`;
+  const m = Math.floor(seconds / 60);
+  if (m < 60) return `${m} 分 ${seconds % 60} 秒`;
+  // 合计速度慢的时候会算出几百分钟，得换成小时，否则读不出量级
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
+}
+
 /** 剩余时间：总字节 - 已下 / 速度 */
 function eta(task: DownloadTask): string {
   if (!task.speed || task.bytesTotal <= 0) return "—";
   const left = Math.max(0, task.bytesTotal - task.bytesDone);
-  const seconds = Math.round(left / task.speed);
-  if (seconds <= 0) return "即将完成";
-  if (seconds < 60) return `${seconds} 秒`;
-  return `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+  return humanEta(Math.round(left / task.speed));
 }
 
 function queuePosition(task: DownloadTask): number {
@@ -95,11 +128,6 @@ function percentOf(task: DownloadTask): number {
   if (task.status === "done") return 100;
   if (!task.bytesTotal) return 0;
   return Math.min(99.5, Math.max(0, task.percent));
-}
-
-/** 暂停过又恢复的任务：进度条上标出「从断点续传」 */
-function isResumed(task: DownloadTask): boolean {
-  return task.status === "downloading" && task.bytesDone > 0 && task.percent < 5;
 }
 
 async function onPauseAll() {
@@ -219,12 +247,16 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         <span class="sum-label">累计下载</span>
         <strong>{{ formatBytes(stats.totalBytes) }}</strong>
       </div>
-      <div class="sum-live">
-        <template v-if="running">
+      <div class="sum-live" :title="runningDetail">
+        <template v-if="runningList.length">
           <span class="dot" />
           <span class="live-text">
-            {{ running.title }} · {{ statusText(running) }}
-            <template v-if="running.speed"> · {{ formatBytes(running.speed) }}/s</template>
+            <template v-if="runningList.length > 1">{{ runningList.length }} 个任务下载中</template>
+            <template v-else>{{ runningList[0].title }} · {{ statusText(runningList[0]) }}</template>
+            <template v-if="totalSpeed">
+              · <strong class="live-speed">{{ formatBytes(totalSpeed) }}/s</strong>
+            </template>
+            <template v-if="totalEta"> · 剩余约 {{ totalEta }}</template>
           </span>
         </template>
         <template v-else>
@@ -314,10 +346,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
           </div>
 
           <div class="progress-line">
-            <span class="progress-text">
-              {{ task.message }}
-              <template v-if="isResumed(task)">（断点续传）</template>
-            </span>
+            <span class="progress-text">{{ task.message }}</span>
             <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
             <span v-if="task.speed" class="progress-speed">
               {{ formatBytes(task.speed) }}/s · 剩余 {{ eta(task) }}
@@ -529,6 +558,12 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 380px;
+}
+
+/* 合计速度是这一栏的重点，给个正常字色压过周围的灰字 */
+.live-speed {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .dot {
