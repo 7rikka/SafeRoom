@@ -6,6 +6,7 @@ import type {
   DeeplinkNotice,
   DeeplinkStatus,
   DownloadTask,
+  EnqueueResult,
   GameLocation,
   InstallMode,
   InstallResult,
@@ -362,7 +363,7 @@ export const api = {
     title?: string;
     thumb?: string | null;
   }) =>
-    call<DownloadTask>(
+    call<EnqueueResult>(
       "download_add",
       {
         workshopId: payload.workshopId,

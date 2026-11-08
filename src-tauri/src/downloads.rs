@@ -113,6 +113,19 @@ impl DownloadTask {
     }
 }
 
+/// 入队结果：`created=false` 表示队列里已经有一条同物品（同一个库），返回的是复用的那条。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnqueueResult {
+    pub task: DownloadTask,
+    pub created: bool,
+}
+
+/// 标题还是深链刚入队时的占位（`工坊物品 123`），没拿到真名。
+fn is_placeholder_title(title: &str) -> bool {
+    title.trim().starts_with("工坊物品 ")
+}
+
 pub struct DownloadManager {
     tasks: Mutex<Vec<DownloadTask>>,
     cancels: Mutex<HashMap<String, CancelFlag>>,
@@ -163,11 +176,38 @@ impl DownloadManager {
         }
     }
 
-    pub fn push(&self, task: DownloadTask) -> DownloadTask {
+    /// 入队。同一个库里已经有一条同物品的任务（还在排队/下载/暂停）就不再新建，
+    /// 直接复用它——浏览器里连点两下、或者先点物品链接再点合集，都不该出现两条。
+    ///
+    /// 检查和写入在同一把锁里完成：两个深链几乎同时到达时，后到的那个看到的是
+    /// 已经落位的任务，不会双双通过检查。
+    pub fn push(&self, mut task: DownloadTask) -> EnqueueResult {
         if let Ok(mut tasks) = self.tasks.lock() {
+            if let Some(existing) = tasks.iter_mut().find(|t| {
+                t.workshop_id == task.workshop_id
+                    && t.library_id == task.library_id
+                    && t.is_active()
+            }) {
+                // 先到的是深链占位名（「工坊物品 xxx」），后到的带真名/封面：补上，
+                // 免得用户盯着一条没有名字的任务。反过来保留已经拿到的真名。
+                if is_placeholder_title(&existing.title) && !is_placeholder_title(&task.title) {
+                    existing.title = task.title.clone();
+                }
+                if existing.thumb.is_none() && task.thumb.is_some() {
+                    existing.thumb = task.thumb.clone();
+                }
+                let merged = existing.clone();
+                return EnqueueResult {
+                    task: merged,
+                    created: false,
+                };
+            }
             tasks.push(task.clone());
         }
-        task
+        EnqueueResult {
+            task,
+            created: true,
+        }
     }
 
     pub fn cancel(&self, key: &str) -> bool {
@@ -495,7 +535,7 @@ pub fn quick_add(
     library_id: Option<&str>,
     title: Option<String>,
     thumb: Option<String>,
-) -> AppResult<DownloadTask> {
+) -> AppResult<EnqueueResult> {
     let state = app.state::<AppState>();
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id)?;
@@ -511,15 +551,18 @@ pub fn quick_add(
     enqueue(app, task)
 }
 
-pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<DownloadTask> {
+pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<EnqueueResult> {
     let state = app.state::<AppState>();
     if task.title.trim().is_empty() {
         task.title = format!("工坊物品 {}", task.workshop_id);
     }
-    let saved = state.downloads.push(task);
-    emit_task(app, &saved);
-    ensure_worker(app);
-    Ok(saved)
+    let outcome = state.downloads.push(task);
+    // 复用的那条也可能刚补上真名/封面，一并推给前端；按 key 合并，不会多出一行
+    emit_task(app, &outcome.task);
+    if outcome.created {
+        ensure_worker(app);
+    }
+    Ok(outcome)
 }
 
 pub fn ensure_worker(app: &AppHandle) {
@@ -857,7 +900,7 @@ mod tests {
     #[test]
     fn queue_lifecycle_without_worker() {
         let manager = DownloadManager::default();
-        let task = manager.push(DownloadTask::new("123", "lib", "演示库"));
+        let task = manager.push(DownloadTask::new("123", "lib", "演示库")).task;
         assert_eq!(manager.list().len(), 1);
         assert!(manager.retry("nope") == false);
 
@@ -874,6 +917,32 @@ mod tests {
         assert!(manager.list().is_empty());
     }
 
+    /// 同一个库里同一个物品已经在排队/下载/暂停，就不再建第二条。
+    #[test]
+    fn same_item_in_same_library_is_not_queued_twice() {
+        let manager = DownloadManager::default();
+        let first = manager.push(DownloadTask::new("123", "lib", "演示库"));
+        assert!(first.created);
+
+        // 浏览器里连点两下：第二次复用第一条，占位标题被真名补上
+        let mut again = DownloadTask::new("123", "lib", "演示库");
+        again.title = "寂静岭 (1/4)".to_string();
+        let dup = manager.push(again);
+        assert!(!dup.created);
+        assert_eq!(dup.task.key, first.task.key);
+        assert_eq!(manager.list().len(), 1);
+        assert_eq!(dup.task.title, "寂静岭 (1/4)");
+
+        // 换一个库就是另一条任务：游戏库和自建库各自独立
+        let other = manager.push(DownloadTask::new("123", "game", "游戏库"));
+        assert!(other.created);
+        assert_eq!(manager.list().len(), 2);
+
+        // 已结束（取消/失败/完成）的不挡路，重新下载要能建新任务
+        assert!(manager.cancel(&first.task.key));
+        assert!(manager.push(DownloadTask::new("123", "lib", "演示库")).created);
+    }
+
     fn status_of(manager: &DownloadManager, key: &str) -> String {
         manager
             .list()
@@ -886,7 +955,7 @@ mod tests {
     #[test]
     fn pause_keeps_task_in_queue_and_resume_puts_it_back() {
         let manager = DownloadManager::default();
-        let task = manager.push(DownloadTask::new("1", "lib", "演示库"));
+        let task = manager.push(DownloadTask::new("1", "lib", "演示库")).task;
 
         assert!(manager.pause(&task.key));
         assert_eq!(status_of(&manager, &task.key), "paused");
@@ -903,8 +972,8 @@ mod tests {
     #[test]
     fn pause_all_also_stops_the_queue() {
         let manager = DownloadManager::default();
-        let a = manager.push(DownloadTask::new("1", "lib", "演示库"));
-        let b = manager.push(DownloadTask::new("2", "lib", "演示库"));
+        let a = manager.push(DownloadTask::new("1", "lib", "演示库")).task;
+        let b = manager.push(DownloadTask::new("2", "lib", "演示库")).task;
 
         assert_eq!(manager.pause_all(), 2);
         assert!(manager.queue_paused());
@@ -926,8 +995,8 @@ mod tests {
     #[test]
     fn cancel_all_clears_queue_and_pause() {
         let manager = DownloadManager::default();
-        let a = manager.push(DownloadTask::new("1", "lib", "演示库"));
-        let b = manager.push(DownloadTask::new("2", "lib", "演示库"));
+        let a = manager.push(DownloadTask::new("1", "lib", "演示库")).task;
+        let b = manager.push(DownloadTask::new("2", "lib", "演示库")).task;
         manager.pause_all();
 
         assert_eq!(manager.cancel_all(), 2);

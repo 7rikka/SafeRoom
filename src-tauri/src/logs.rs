@@ -9,6 +9,7 @@
 //! - 推送走 Tauri 事件，窗口不存在时 emit 失败直接忽略，不 panic。
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -120,8 +121,17 @@ pub fn push(level: &str, target: &str, message: impl Into<String>) {
             let _ = app.emit(EVENT, &line);
         }
     }
-    // 终端里也留一份，方便直接在命令行调试
-    eprintln!("[{}] {} {} · {}", line.level, fmt_time(line.at), line.target, line.message);
+    // 终端里也留一份，方便直接在命令行调试。
+    // 浏览器/资源管理器拉起时进程没有控制台，stderr 句柄无效——写失败就算了，
+    // 这里绝不能用 `eprintln!`：它在写不进去时会 panic，把整个程序带崩。
+    let _ = writeln!(
+        std::io::stderr(),
+        "[{}] {} {} · {}",
+        line.level,
+        fmt_time(line.at),
+        line.target,
+        line.message
+    );
 }
 
 pub fn info(target: &str, message: impl Into<String>) {

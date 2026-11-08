@@ -544,7 +544,7 @@ pub fn download_add(
     library_id: Option<String>,
     title: Option<String>,
     thumb: Option<String>,
-) -> AppResult<downloads::DownloadTask> {
+) -> AppResult<downloads::EnqueueResult> {
     downloads::quick_add(&app, &workshop_id, library_id.as_deref(), title, thumb)
 }
 

@@ -2,6 +2,7 @@ import type {
   Bootstrap,
   DebugLogLine,
   DownloadTask,
+  EnqueueResult,
   GameLocation,
   InstallMode,
   InstallResult,
@@ -789,9 +790,17 @@ export const mockApi = {
     libraryId?: string;
     title?: string;
     thumb?: string | null;
-  }): Promise<DownloadTask> {
+  }): Promise<EnqueueResult> {
     await delay(80);
     const lib = libraries.find((l) => l.id === (payloadIn.libraryId ?? activeId)) ?? currentLibrary();
+    // 和后端一样：同一个库、同一个物品还在队列里就复用，不再新建一条
+    const existing = tasks.find(
+      (t) =>
+        t.workshopId === payloadIn.workshopId &&
+        t.libraryId === lib.id &&
+        ["queued", "resolving", "downloading", "copying", "paused"].includes(t.status),
+    );
+    if (existing) return { task: { ...existing }, created: false };
     const task: DownloadTask = {
       key: `${payloadIn.workshopId}-${Date.now()}-${seq++}`,
       workshopId: payloadIn.workshopId,
@@ -822,7 +831,7 @@ export const mockApi = {
         clearInterval(timer);
       }
     }, 700);
-    return { ...task };
+    return { task: { ...task }, created: true };
   },
 
   async downloads(): Promise<DownloadTask[]> {

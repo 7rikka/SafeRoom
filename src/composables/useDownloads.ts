@@ -111,11 +111,15 @@ export function useDownloads() {
   ) {
     starting.value = true;
     try {
-      const task = await api.downloadAdd(payload);
+      const { task, created } = await api.downloadAdd(payload);
       merge(task);
       ensurePolling();
-      if (!options.silent) toast.success(`已加入下载队列：${task.title}`);
-      return task;
+      if (!options.silent) {
+        // 已经在跑的任务不会被再建一条，提示里也说清楚，免得用户以为点了没反应
+        if (created) toast.success(`已加入下载队列：${task.title}`);
+        else toast.info(`已经在下载队列里了：${task.title}`);
+      }
+      return { task, created };
     } catch (err) {
       toast.error(toMessage(err));
       return null;

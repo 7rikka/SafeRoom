@@ -49,6 +49,9 @@ pub struct DeeplinkNotice {
     pub title: Option<String>,
     /// 失败原因（没有库、库目录不可用等）
     pub error: Option<String>,
+    /// 队列里本来就有这条（同一个库、同一个物品），没有新建任务
+    #[serde(default)]
+    pub duplicate: bool,
 }
 
 /// 还没被前端取走的提示。冷启动时用得上。
@@ -379,6 +382,7 @@ fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
                         ok: false,
                         title: None,
                         error: Some("读不到设置（检查一下代理配置），无法展开合集".to_string()),
+                        duplicate: false,
                     },
                 );
             };
@@ -399,6 +403,7 @@ fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
                         ok: false,
                         title: None,
                         error: Some(format!("展开合集失败：{e}")),
+                        duplicate: false,
                     },
                 ),
             }
@@ -412,14 +417,23 @@ fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
 fn accept_item(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> {
     let result = crate::downloads::quick_add(app, workshop_id, None, None, None);
     let notice = match result {
-        Ok(task) => {
-            // 队列里立刻有一条（标题先占位），真实标题和封面后台补
-            spawn_meta_fill(app.clone(), task.key.clone(), workshop_id.to_string());
+        Ok(outcome) => {
+            let task = outcome.task;
+            if outcome.created {
+                // 队列里立刻有一条（标题先占位），真实标题和封面后台补
+                spawn_meta_fill(app.clone(), task.key.clone(), workshop_id.to_string());
+            } else {
+                crate::logs::info(
+                    "deeplink",
+                    format!("{workshop_id} 已经在队列里了（{}），复用那条任务", task.key),
+                );
+            }
             DeeplinkNotice {
                 workshop_id: workshop_id.to_string(),
                 ok: true,
                 title: Some(task.title),
                 error: None,
+                duplicate: !outcome.created,
             }
         }
         Err(e) => DeeplinkNotice {
@@ -427,6 +441,7 @@ fn accept_item(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> 
             ok: false,
             title: None,
             error: Some(e.to_string()),
+            duplicate: false,
         },
     };
 
@@ -446,11 +461,13 @@ fn accept_collection(
                 ok: false,
                 title: Some(collection.title.clone()),
                 error: Some("这个合集里没有物品".to_string()),
+                duplicate: false,
             },
         );
     }
 
     let mut added = 0usize;
+    let mut reused = 0usize;
     let mut last_error: Option<String> = None;
     for item in &collection.items {
         match crate::downloads::quick_add(
@@ -460,21 +477,30 @@ fn accept_collection(
             Some(item.title.clone()),
             item.preview_url.clone(),
         ) {
-            Ok(_) => added += 1,
+            Ok(outcome) if outcome.created => added += 1,
+            Ok(_) => reused += 1,
             Err(e) => last_error = Some(e.to_string()),
         }
     }
 
     let notice = DeeplinkNotice {
         workshop_id: collection.id.clone(),
-        ok: added > 0,
+        ok: added > 0 || reused > 0,
         title: Some(format!(
-            "合集「{}」：{}/{} 个物品",
+            "合集「{}」：{}/{} 个物品{}",
             collection.title,
             added,
-            collection.items.len()
+            collection.items.len(),
+            // 重复点同一个合集时，全都在队列里了，得说清楚不是失败
+            if reused > 0 {
+                format!("（{reused} 个已在队列中）")
+            } else {
+                String::new()
+            }
         )),
-        error: if added > 0 { None } else { last_error },
+        error: if added + reused > 0 { None } else { last_error },
+        // 一条都没新建（全在队列里）才算重复；部分新增的仍按「新增」提示
+        duplicate: added == 0 && reused > 0,
     };
     finish(app, notice)
 }

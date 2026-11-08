@@ -223,21 +223,28 @@ async function enqueueCollection() {
   }
   bulkAdding.value = true;
   let ok = 0;
+  let dup = 0;
   let failed = 0;
   try {
     for (const it of targets) {
-      const added = await add(
+      const res = await add(
         { workshopId: it.id, libraryId: targetLib.value, title: it.title, thumb: it.previewUrl },
         { silent: true },
       );
-      if (added) ok += 1;
-      else failed += 1;
+      if (!res) failed += 1;
+      else if (res.created) ok += 1;
+      else dup += 1;
     }
   } finally {
     bulkAdding.value = false;
   }
-  if (ok) {
-    toast.success(`已加入 ${ok} 个下载任务${failed ? `，${failed} 个失败` : ""}`);
+  const notes = [
+    ok ? `已加入 ${ok} 个下载任务` : "",
+    dup ? `${dup} 个已在队列中` : "",
+    failed ? `${failed} 个失败` : "",
+  ].filter(Boolean);
+  if (ok || dup) {
+    toast.success(notes.join("，"));
     setTimeout(() => void refresh(targetLib.value ?? undefined), 1200);
   } else {
     toast.error("一个都没加入，具体原因见「下载」页的失败记录");

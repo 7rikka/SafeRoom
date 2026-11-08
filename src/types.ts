@@ -343,6 +343,12 @@ export interface DownloadTask {
   finishedAt: number | null;
 }
 
+/** 入队结果：`created=false` 表示同一个库、同一个物品已经在队列里，返回的是复用的那条 */
+export interface EnqueueResult {
+  task: DownloadTask;
+  created: boolean;
+}
+
 /* ---------------- 服务器 ---------------- */
 
 export interface ServerInfo {
@@ -554,6 +560,8 @@ export interface DeeplinkNotice {
   title: string | null;
   /** 失败原因，比如「还没有任何 MOD 库」 */
   error: string | null;
+  /** 队列里本来就有这条（同一个库、同一个物品），没有新建任务 */
+  duplicate?: boolean;
 }
 
 /** `saferoom://` 协议注册现状 */

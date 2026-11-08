@@ -51,6 +51,11 @@ async function handleDeeplink(notice: DeeplinkNotice | null) {
   }
   navigate("downloads");
   await downloads.refresh();
+  if (notice.duplicate) {
+    // 同一个物品再点一次：不会新建任务，说清楚免得用户以为点了没反应
+    toast.info(`已经在下载队列里了：${notice.title ?? `工坊 ${notice.workshopId}`}`);
+    return;
+  }
   toast.success(`已加入下载队列：${notice.title ?? `工坊 ${notice.workshopId}`}`);
 }
 
