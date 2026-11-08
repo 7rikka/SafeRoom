@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, toMessage } from "@/api";
 import DescText from "@/components/DescText.vue";
@@ -11,7 +11,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
 import type { WorkshopCollection, WorkshopItem } from "@/types";
-import { formatBytes, formatDate } from "@/utils";
+import { formatBytes, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{ (e: "goto", view: "library" | "settings" | "downloads"): void }>();
 
@@ -53,6 +53,132 @@ const loading = ref(false);
 const error = ref<string | null>(null);
 const targetLib = ref<string | null>(activeId.value);
 const history = ref<WorkshopItem[]>([]);
+
+/* ---------------- 解析历史：后退 / 前进（全部走缓存，不发请求） ---------------- */
+
+/**
+ * 解析一次要串好几个跨境请求（2~5 秒），所以「看完点返回」必须落在本地：
+ * 每次解析成功就把当时的界面快照压栈，后退/前进只把快照放回去。
+ */
+interface ParsedView {
+  key: string;
+  /** 菜单里显示的名字 */
+  title: string;
+  /** 解析完成的时间，用来算「x 分钟前」 */
+  at: number;
+  item: WorkshopItem | null;
+  collection: WorkshopCollection | null;
+  /** 合集里勾了哪些：回来时保持原样，别让用户重选一遍 */
+  picked: string[];
+}
+
+const views = ref<ParsedView[]>([]);
+const cursor = ref(-1);
+const canBack = computed(() => cursor.value > 0);
+const canForward = computed(() => cursor.value >= 0 && cursor.value < views.value.length - 1);
+
+/** 菜单里的记录：最新的排最上面，带各自在栈里的下标（点它直接跳过去） */
+const sessionRecords = computed(() =>
+  views.value.map((view, index) => ({ ...view, index })).reverse(),
+);
+const menuOpen = ref(false);
+
+function snapshotView(): ParsedView | null {
+  if (item.value) {
+    return {
+      key: `item:${item.value.id}`,
+      title: item.value.title,
+      at: Date.now(),
+      item: item.value,
+      collection: null,
+      picked: [],
+    };
+  }
+  if (collection.value) {
+    return {
+      key: `collection:${collection.value.id}`,
+      title: collection.value.title,
+      at: Date.now(),
+      item: null,
+      collection: collection.value,
+      picked: [...picked.value],
+    };
+  }
+  return null;
+}
+
+/** 解析成功记一笔：从当前位置往前截断（新的分支会丢掉原来的「前进」） */
+function rememberView() {
+  const snap = snapshotView();
+  if (!snap) return;
+  const kept = views.value.slice(0, cursor.value + 1);
+  const last = kept[kept.length - 1];
+  // 连着解析同一条（比如重复点链接）只刷新快照，不在历史里多出一格
+  if (last?.key === snap.key) kept[kept.length - 1] = snap;
+  else kept.push(snap);
+  while (kept.length > 50) kept.shift();
+  views.value = kept;
+  cursor.value = kept.length - 1;
+}
+
+function showView(snap: ParsedView) {
+  item.value = snap.item;
+  collection.value = snap.collection;
+  picked.value = [...snap.picked];
+  brokenCovers.value = [];
+  lightbox.value = null;
+  error.value = null;
+  menuOpen.value = false;
+  input.value = snap.item
+    ? `https://steamcommunity.com/sharedfiles/filedetails/?id=${snap.item.id}`
+    : `https://steamcommunity.com/workshop/filedetails/?id=${snap.collection?.id ?? ""}`;
+  // 胶囊里的「已有 xxx.vpk」之类是解析那一刻的库状态，回来时不重新扫；
+  // 想拿最新的直接点一次「解析」。
+}
+
+function goBack() {
+  if (!canBack.value) return;
+  cursor.value -= 1;
+  showView(views.value[cursor.value]);
+}
+
+function goForward() {
+  if (!canForward.value) return;
+  cursor.value += 1;
+  showView(views.value[cursor.value]);
+}
+
+/** 从菜单直接跳到某一条（同样走缓存） */
+function jumpTo(record: ParsedView & { index: number }) {
+  cursor.value = record.index;
+  showView(views.value[record.index]);
+}
+
+/** 菜单开着时点外面 / 按 Esc 收起来，别挡着下面的内容 */
+function onDocMouseDown(event: MouseEvent) {
+  if (!menuOpen.value) return;
+  const el = event.target as HTMLElement | null;
+  if (el?.closest(".hist-nav")) return;
+  menuOpen.value = false;
+}
+
+function onDocKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && menuOpen.value) menuOpen.value = false;
+}
+
+onMounted(() => {
+  document.addEventListener("mousedown", onDocMouseDown);
+  document.addEventListener("keydown", onDocKeydown);
+});
+onUnmounted(() => {
+  document.removeEventListener("mousedown", onDocMouseDown);
+  document.removeEventListener("keydown", onDocKeydown);
+});
+
+/** 简介里的工坊链接：就地解析，不用去浏览器 */
+function openWorkshopLink(url: string) {
+  void resolve(url);
+}
 
 /**
  * 作者展示文案：昵称要另外访问 steamcommunity.com 才能拿到，
@@ -389,6 +515,7 @@ async function resolve(text?: string) {
       history.value = [found, ...history.value.filter((h) => h.id !== found.id)].slice(0, 6);
     }
     if (!targetLib.value) targetLib.value = activeId.value;
+    rememberView();
   } catch (err) {
     error.value = toMessage(err);
   } finally {
@@ -510,6 +637,48 @@ function openInSteam(id: string) {
     <!-- 链接输入 -->
     <div class="search card">
       <div class="search-row">
+        <div class="hist-nav">
+          <button
+            class="hist-btn"
+            :class="{ on: menuOpen }"
+            title="本次会话的解析记录"
+            @click.stop="menuOpen = !menuOpen"
+          >
+            <Icon name="menu" :size="16" />
+          </button>
+          <button
+            class="hist-btn"
+            :disabled="!canBack"
+            title="上一个解析结果（走缓存，不重新解析）"
+            @click="goBack"
+          >
+            <Icon name="chevronLeft" :size="16" />
+          </button>
+          <button
+            class="hist-btn"
+            :disabled="!canForward"
+            title="下一个解析结果（走缓存，不重新解析）"
+            @click="goForward"
+          >
+            <Icon name="chevronRight" :size="16" />
+          </button>
+
+          <!-- 本次会话解析过的都给出来：最新在最上面，点一下直接切过去 -->
+          <div v-if="menuOpen" class="hist-menu" @click.stop>
+            <div v-if="!sessionRecords.length" class="hist-empty">这次还没解析过任何条目</div>
+            <button
+              v-for="record in sessionRecords"
+              :key="record.index"
+              class="hist-row"
+              :class="{ current: record.index === cursor }"
+              :title="record.title"
+              @click="jumpTo(record)"
+            >
+              <span class="hist-time">{{ formatRelative(record.at) }}</span>
+              <span class="hist-name">{{ record.title }}</span>
+            </button>
+          </div>
+        </div>
         <span class="search-icon"><Icon name="store" :size="16" /></span>
         <input
           v-model="input"
@@ -608,7 +777,7 @@ function openInSteam(id: string) {
 
           <!-- 有 BBCode 原文就画富文本（标题 / 加粗 / 颜色 / 列表都照网页端）；
                没有就退回「文字 + 链接」的平铺版本 -->
-          <SteamDesc v-if="itemBbcode" :bbcode="itemBbcode" />
+          <SteamDesc v-if="itemBbcode" :bbcode="itemBbcode" @workshop="openWorkshopLink" />
           <DescText v-else :segments="displayDescSegs" :text="displayDesc" />
         </div>
 
@@ -956,6 +1125,113 @@ function openInSteam(id: string) {
   display: flex;
   align-items: center;
   gap: 9px;
+}
+
+/* 后退 / 前进：解析结果之间跳，全程走缓存 */
+.hist-nav {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  border-right: 1px solid var(--border);
+}
+
+.hist-btn.on {
+  background: var(--fill);
+  color: var(--text);
+}
+
+/* 解析记录菜单：贴在按钮下面，标题过长就省略 */
+.hist-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 20;
+  width: 268px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.28);
+}
+
+.hist-empty {
+  padding: 10px 10px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.hist-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.hist-row:hover {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.hist-row.current {
+  background: var(--fill);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* 时间固定宽度，「x 分钟前」和「x 小时前」不会把名字推得左右乱跳 */
+.hist-time {
+  flex: 0 0 auto;
+  min-width: 56px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 名字限宽 + 省略号：工坊标题动辄几十个字，不截会把菜单撑爆 */
+.hist-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 178px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+}
+
+.hist-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.hist-btn:hover:not(:disabled) {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.hist-btn:disabled {
+  color: var(--text-3);
+  opacity: 0.45;
+  cursor: default;
 }
 
 .search-icon {

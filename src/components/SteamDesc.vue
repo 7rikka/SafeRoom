@@ -12,14 +12,25 @@ import { computed, reactive } from "vue";
 import { api, toMessage } from "@/api";
 import { useToast } from "@/composables/useToast";
 import { parseBbcode, type DescBlock } from "@/bbcode";
+import { workshopIdFromUrl } from "@/utils";
 
 const props = defineProps<{ bbcode: string }>();
+
+/**
+ * 工坊链接不走浏览器：简介里八成是「这个动作来自 XXX 模组」，
+ * 用户想看的正是那一条的详情，在应用内解析一步到位。
+ */
+const emit = defineEmits<{ workshop: [url: string] }>();
 
 const toast = useToast();
 const blocks = computed<DescBlock[]>(() => parseBbcode(props.bbcode ?? ""));
 
 async function open(url?: string) {
   if (!url) return;
+  if (workshopIdFromUrl(url)) {
+    emit("workshop", url.trim());
+    return;
+  }
   try {
     await api.openUrl(url);
   } catch (err) {

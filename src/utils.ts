@@ -80,3 +80,27 @@ export function formatDuration(seconds: number): string {
   if (minutes < 60) return `${minutes}m${String(total % 60).padStart(2, "0")}s`;
   return `${Math.floor(minutes / 60)}h${String(minutes % 60).padStart(2, "0")}m`;
 }
+
+/**
+ * 从创意工坊链接里抠出物品 / 合集 id。
+ *
+ * 简介里的超链接经常写成三种样子：
+ * `https://steamcommunity.com/sharedfiles/filedetails/?id=123`、
+ * `https://steamcommunity.com/workshop/filedetails/?id=123`、
+ * `steam://url/CommunityFilePage/123`。
+ * 只有工坊页面才返回 id，别的链接（YouTube、图片、作者主页）一律 null——
+ * 调用方据此决定「应用内解析」还是「交给浏览器」。
+ */
+export function workshopIdFromUrl(url: string): string | null {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) return null;
+  const isWorkshop =
+    trimmed.includes("steamcommunity.com/sharedfiles/filedetails") ||
+    trimmed.includes("steamcommunity.com/workshop/filedetails") ||
+    trimmed.includes("steam://url/CommunityFilePage/");
+  if (!isWorkshop) return null;
+  const byQuery = trimmed.match(/[?&]id=(\d+)/);
+  if (byQuery) return byQuery[1];
+  const byDeepLink = trimmed.match(/CommunityFilePage\/(\d+)/);
+  return byDeepLink ? byDeepLink[1] : null;
+}

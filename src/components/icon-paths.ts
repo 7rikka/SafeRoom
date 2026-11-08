@@ -6,6 +6,7 @@ export type IconName =
   | "folder"
   | "grid"
   | "list"
+  | "menu"
   | "gallery"
   | "sliders"
   | "check"
@@ -56,6 +57,8 @@ export const ICON_PATHS: Record<IconName, string> = {
     '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
   list:
     '<path d="M4 6h3M10.5 6H20"/><path d="M4 12h3M10.5 12H20"/><path d="M4 18h3M10.5 18H20"/>',
+  // 三横杠：解析记录菜单
+  menu: '<path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/>',
   gallery:
     '<rect x="3" y="4" width="8" height="7" rx="1.5"/><rect x="13" y="4" width="8" height="7" rx="1.5"/><rect x="3" y="13" width="8" height="7" rx="1.5"/><rect x="13" y="13" width="8" height="7" rx="1.5"/>',
   sliders:
