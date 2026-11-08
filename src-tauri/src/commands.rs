@@ -534,6 +534,23 @@ pub async fn workshop_resolve(
         .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
 }
 
+/// 取工坊网页（简体中文）上的标题与简介。
+///
+/// MOD 详情面板在「拆包分析」上方显示的就是这一份：本地 addoninfo 里的简介
+/// 多半是英文甚至没有，作者真正在维护的是工坊页面上那段中文。
+#[tauri::command]
+pub async fn workshop_page_desc(
+    state: State<'_, AppState>,
+    id: String,
+) -> AppResult<Option<workshop::PageDesc>> {
+    let id = workshop::parse_id(&id)
+        .ok_or_else(|| AppError::InvalidPath(format!("不是有效的工坊 id：{id}")))?;
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || workshop::page_desc(&id, &settings))
+        .await
+        .map_err(|e| AppError::other(format!("抓取简介异常: {e}")))
+}
+
 /// 下载工坊物品到指定库。
 ///
 /// 现在走「下载队列」：这里只负责入队，进度由 `downloads://update` 推给前端。

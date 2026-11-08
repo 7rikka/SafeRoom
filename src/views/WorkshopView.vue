@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, toMessage } from "@/api";
 import DescText from "@/components/DescText.vue";
 import Icon from "@/components/Icon.vue";
+import ImageLightbox from "@/components/ImageLightbox.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
@@ -168,30 +169,21 @@ const collectionTagGroups = computed(() => {
   );
 });
 
-/** 合集也照样用网页中文替换（同一套规则，独立的折叠开关） */
-const showColOriginal = ref(false);
-const colHasCn = computed(() => {
-  const c = collection.value;
-  if (!c) return false;
-  const t = c.cnTitle?.trim() ?? "";
-  const d = c.cnDescription?.trim() ?? "";
-  return (!!t && t !== c.title.trim()) || (!!d && d !== c.description.trim());
-});
+/** 合集也照样只用网页中文文案（同一套规则） */
 const colTitle = computed(() => {
   const c = collection.value;
   if (!c) return "";
-  return !showColOriginal.value && c.cnTitle?.trim() ? c.cnTitle.trim() : c.title;
+  return c.cnTitle?.trim() || c.title;
 });
 const colDesc = computed(() => {
   const c = collection.value;
   if (!c) return "";
-  if (!showColOriginal.value && c.cnDescription?.trim()) return c.cnDescription.trim();
-  return c.description;
+  return c.cnDescription?.trim() || c.description;
 });
 const colDescSegs = computed(() => {
   const c = collection.value;
   if (!c) return [];
-  if (!showColOriginal.value && c.cnDescription?.trim()) return c.cnDescriptionSegments ?? [];
+  if (c.cnDescription?.trim()) return c.cnDescriptionSegments ?? [];
   return c.descriptionSegments ?? [];
 });
 
@@ -224,19 +216,28 @@ function valueToText(value: unknown): string {
 }
 
 
-/* ---------------- 轮播图 ---------------- */
+/* ---------------- 截图 ---------------- */
+
+/** 一张图 + 它是不是封面（封面通常是正方形，取图尺寸和截图不一样） */
+interface Shot {
+  url: string;
+  cover: boolean;
+}
 
 /**
- * 轮播图：优先用网页 `rgFullScreenshotURLs` 抓到的截图（顺序就是作者排的顺序），
- * 一张都没抓到就退回封面单图，至少别让这块空着。
+ * 截图带：**封面排第一**（接口/网页给的那张），后面接网页抓到的轮播截图。
+ * 封面经常比第一张截图更能说明这个 MOD 是什么，排在后面反而没人看见。
  */
-const slides = computed(() => {
+const slides = computed<Shot[]>(() => {
   const it = item.value;
   if (!it) return [];
-  if (it.screenshots.length) return it.screenshots;
-  return it.previewUrl ? [it.previewUrl] : [];
+  const out: Shot[] = [];
+  if (it.previewUrl) out.push({ url: it.previewUrl, cover: true });
+  for (const s of it.screenshots) {
+    if (!out.some((o) => o.url === s)) out.push({ url: s, cover: false });
+  }
+  return out;
 });
-const slide = ref(0);
 const brokenShots = ref<string[]>([]);
 
 function markShotBroken(url: string) {
@@ -246,60 +247,77 @@ function markShotBroken(url: string) {
 /**
  * 后端存的是去掉查询串的原始地址，同一张图有 5000px / 637×358 / 116×65 三种写法，
  * 只差 `?imw=&imh=`，所以按显示尺寸现拼，省得存三份。
+ * 封面的地址自带查询串（`?imw=512&imh=512…`），先切掉再拼，否则会拼出两个 `?`。
  */
 function shotUrl(url: string, w: number, h: number): string {
   if (!url.includes("steamusercontent.com")) return url;
-  return `${url}?imw=${w}&imh=${h}&ima=fit&impolicy=Letterbox&letterbox=false`;
+  const base = url.split("?")[0];
+  return `${base}?imw=${w}&imh=${h}&ima=fit&impolicy=Letterbox&letterbox=false`;
 }
 
-function stepSlide(delta: number) {
-  const n = slides.value.length;
-  if (n < 2) return;
-  slide.value = (slide.value + delta + n) % n;
+/** 缩略图：封面按正方形取，截图按 16:9 取 */
+function thumbUrl(s: Shot): string {
+  return s.cover ? shotUrl(s.url, 160, 160) : shotUrl(s.url, 160, 90);
+}
+
+/** 点开大图用 1920：1280 在高分屏上明显发软，再大就只是拉长等待 */
+function bigUrl(s: Shot): string {
+  return s.cover ? shotUrl(s.url, 1200, 1200) : shotUrl(s.url, 1920, 1080);
+}
+
+/** 大图预览的当前下标；null 表示没打开。原来这里摆一张 16:9 大图，太占地方 */
+const lightbox = ref<number | null>(null);
+const bigShots = computed(() => slides.value.map(bigUrl));
+
+/**
+ * 截图带默认展开，但一屏十几张确实挤——收起状态记在本地，
+ * 下次解析别的物品还是同一个偏好，不用每次都手动收。
+ */
+const SHOTS_KEY = "l4d2.workshop.shotsCollapsed";
+const shotsCollapsed = ref(readShotsCollapsed());
+
+function readShotsCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SHOTS_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function toggleShots() {
+  shotsCollapsed.value = !shotsCollapsed.value;
+  try {
+    localStorage.setItem(SHOTS_KEY, shotsCollapsed.value ? "1" : "0");
+  } catch {
+    /* 隐私模式写不进去就算了，本次会话内仍然生效 */
+  }
 }
 
 watch(slides, () => {
-  slide.value = 0;
   brokenShots.value = [];
+  lightbox.value = null;
 });
 
-/* ---------------- 中文替换 ---------------- */
+/* ---------------- 文案来源 ---------------- */
 
 /**
- * 网页抓到中文标题/简介时直接把界面文案换掉（用户要的效果），
- * 但保留一个「看原文」入口——作者原文里常有英文的安装说明，不能彻底丢掉。
+ * 标题和简介只用**工坊网页「简体中文」页面上那一份**：
+ * 接口给的是作者原文（多半是英文），网页版才是中文用户真正在工坊页看到的内容。
+ * 网页没抓到（代理不通 / 结构变了）才退回接口文本，不能让这块空着。
  */
-const showOriginal = ref(false);
 const cnTitle = computed(() => item.value?.cnTitle?.trim() ?? "");
 const cnDesc = computed(() => item.value?.cnDescription?.trim() ?? "");
-/**
- * 只有「网页版确实和接口版不一样」才算有中文：很多物品的作者根本没给中文，
- * 网页抓回来还是同一段英文，这时候再挂一个「已用中文」的标签就是骗人。
- */
-const hasCn = computed(() => {
-  const it = item.value;
-  if (!it) return false;
-  return (
-    (!!cnTitle.value && cnTitle.value !== it.title.trim()) ||
-    (!!cnDesc.value && cnDesc.value !== it.description.trim())
-  );
-});
-const displayTitle = computed(() =>
-  !showOriginal.value && cnTitle.value ? cnTitle.value : (item.value?.title ?? ""),
-);
+const displayTitle = computed(() => cnTitle.value || item.value?.title || "");
 const displayDesc = computed(() => {
-  if (!showOriginal.value && cnDesc.value) return cnDesc.value;
+  if (cnDesc.value) return cnDesc.value;
   return item.value?.description || "作者没有填写简介。";
 });
-/** 简介里的链接：中文版和原文各有一份分段，跟着当前显示的那份走 */
+/** 简介里的链接：跟着当前显示的那份分段走 */
 const displayDescSegs = computed(() => {
   const it = item.value;
   if (!it) return [];
-  if (!showOriginal.value && cnDesc.value) return it.cnDescriptionSegments ?? [];
+  if (cnDesc.value) return it.cnDescriptionSegments ?? [];
   return it.descriptionSegments ?? [];
-});
-watch(item, () => {
-  showOriginal.value = false;
 });
 
 /* ---------------- 解析进度 ---------------- */
@@ -347,9 +365,7 @@ async function resolve(text?: string) {
   collection.value = null;
   picked.value = [];
   brokenCovers.value = [];
-  slide.value = 0;
-  showOriginal.value = false;
-  showColOriginal.value = false;
+  lightbox.value = null;
   try {
     const found = await api.workshopResolve(value);
     if (found.kind === "collection") {
@@ -515,50 +531,54 @@ function openInSteam(id: string) {
 
     <!-- 解析结果：封面 + 标题/简介 + 右栏统计，和合集卡片一套版式 -->
     <article v-if="item" class="item card">
-      <!-- 轮播：顺序来自网页 rgFullScreenshotURLs；一张都没抓到就退回封面单图 -->
+      <!-- 截图带：封面在前，点开铺满窗口看大图；可收起，状态记在本地 -->
       <div v-if="slides.length" class="gallery">
-        <div class="gal-stage">
-          <img
-            v-if="!brokenShots.includes(slides[slide])"
-            :src="shotUrl(slides[slide], 1280, 720)"
-            :alt="`${displayTitle} 预览图 ${slide + 1}`"
-            @error="markShotBroken(slides[slide])"
-          />
-          <div v-else class="thumb-fallback"><Icon name="image" :size="30" /></div>
-          <span class="badge">WORKSHOP</span>
-          <template v-if="slides.length > 1">
-            <button class="gal-nav prev" title="上一张" @click="stepSlide(-1)">‹</button>
-            <button class="gal-nav next" title="下一张" @click="stepSlide(1)">›</button>
-            <span class="gal-count">{{ slide + 1 }} / {{ slides.length }}</span>
-          </template>
+        <div class="gal-head">
+          <span class="gal-title"><Icon name="gallery" :size="12" />截图 {{ slides.length }} 张</span>
+          <span v-if="!shotsCollapsed" class="faint">点开看大图，← → 切换</span>
+          <button
+            class="gal-toggle"
+            :title="shotsCollapsed ? '展开截图' : '收起截图'"
+            @click="toggleShots"
+          >
+            <Icon :name="shotsCollapsed ? 'arrowDown' : 'arrowUp'" :size="12" />
+            {{ shotsCollapsed ? "展开" : "收起" }}
+          </button>
         </div>
-        <div v-if="slides.length > 1" class="gal-thumbs">
+        <div v-if="!shotsCollapsed" class="gal-thumbs">
           <button
             v-for="(s, i) in slides"
-            :key="s"
+            :key="s.url"
             class="gal-thumb"
-            :class="{ on: i === slide }"
-            title="点击切换"
-            @click="slide = i"
+            :title="`${s.cover ? '封面' : `第 ${i + 1} 张`} · 点开看大图`"
+            @click="lightbox = i"
           >
-            <img :src="shotUrl(s, 116, 65)" alt="" loading="lazy" />
+            <img
+              v-if="!brokenShots.includes(s.url)"
+              :src="thumbUrl(s)"
+              alt=""
+              loading="lazy"
+              @error="markShotBroken(s.url)"
+            />
+            <Icon v-else name="image" :size="16" />
           </button>
         </div>
       </div>
+
+      <ImageLightbox
+        v-if="lightbox !== null"
+        :urls="bigShots"
+        :index="lightbox"
+        :alt="displayTitle"
+        @close="lightbox = null"
+        @change="lightbox = $event"
+      />
 
       <div class="item-top">
         <div class="item-meta">
           <div class="item-head">
             <h2 class="title">{{ displayTitle }}</h2>
             <span class="id mono">#{{ item.id }}</span>
-          </div>
-
-          <div v-if="hasCn" class="cn-switch">
-            <span class="cn-tag">中文</span>
-            <span class="faint">已用工坊网页的中文文案</span>
-            <button class="link" @click="showOriginal = !showOriginal">
-              {{ showOriginal ? "显示中文" : "看原文" }}
-            </button>
           </div>
 
           <div class="chips">
@@ -741,13 +761,6 @@ function openInSteam(id: string) {
           <div class="item-head">
             <h2 class="title">{{ colTitle }}</h2>
             <span class="id mono">#{{ collection.id }}</span>
-          </div>
-          <div v-if="colHasCn" class="cn-switch">
-            <span class="cn-tag">中文</span>
-            <span class="faint">已用工坊网页的中文文案</span>
-            <button class="link" @click="showColOriginal = !showColOriginal">
-              {{ showColOriginal ? "显示中文" : "看原文" }}
-            </button>
           </div>
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
@@ -1018,99 +1031,70 @@ function openInSteam(id: string) {
   margin-bottom: 16px;
 }
 
-/* ---------- 轮播（网页截图） ---------- */
+/* ---------- 截图缩略图带 ---------- */
 
 .gallery {
   border-bottom: 1px solid var(--border);
-  /* 整条带子用封面底色：图按 16:9 居中放，两侧留白看着是「画框」而不是漏白 */
   background: var(--thumb-bg);
+  padding: 8px 12px 10px;
 }
 
-/* 用 contain 而不是 cover：截图里有文字/UI，裁掉上下就没法看了。
-   宽度限 680：再宽就得靠高度换比例，卡片会被顶得很长。
-   注意必须给 width，单靠 aspect-ratio + max-height 算出来的宽度会缩水一半。 */
-.gal-stage {
-  position: relative;
-  width: min(100%, 680px);
-  margin-inline: auto;
-  aspect-ratio: 16 / 9;
-  overflow: hidden;
+.gal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 7px;
+  font-size: 11px;
 }
 
-.gal-stage > img {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  display: block;
+.gal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
 }
 
-.gal-nav {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  padding: 0 0 3px;
-  border-radius: 50%;
-  border: 1px solid var(--img-badge-info-border);
-  background: var(--img-badge-info-bg);
-  color: var(--img-badge-info-text);
-  font-size: 19px;
-  line-height: 1;
-  cursor: pointer;
-  opacity: 0.55;
-  backdrop-filter: blur(6px);
-  transition: opacity 0.15s;
-}
-
-.gal-nav.prev {
-  left: 10px;
-}
-
-.gal-nav.next {
-  right: 10px;
-}
-
-.gal-stage:hover .gal-nav {
-  opacity: 1;
-}
-
-.gal-count {
-  position: absolute;
-  right: 10px;
-  bottom: 10px;
-  padding: 2px 7px;
+/* 收起按钮靠右：标题和提示在左，操作在右，和卡片里其它 head 一致 */
+.gal-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
   border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
   font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--img-badge-info-text);
-  background: var(--img-badge-info-bg);
-  border: 1px solid var(--img-badge-info-border);
-  backdrop-filter: blur(6px);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.gal-toggle:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
 }
 
 .gal-thumbs {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
-  padding: 8px 12px;
-  overflow-x: auto;
-  border-top: 1px solid var(--border);
 }
 
 .gal-thumb {
   flex: 0 0 auto;
-  width: 78px;
-  height: 44px;
+  width: 84px;
+  height: 47px;
+  display: grid;
+  place-items: center;
   padding: 0;
   overflow: hidden;
   border-radius: 5px;
   border: 1px solid var(--border);
   background: var(--fill);
-  cursor: pointer;
-  opacity: 0.62;
-  transition: opacity 0.15s, border-color 0.15s;
+  color: var(--text-3);
+  cursor: zoom-in;
+  transition: border-color 0.15s, transform 0.12s;
 }
 
 .gal-thumb img {
@@ -1121,12 +1105,13 @@ function openInSteam(id: string) {
 }
 
 .gal-thumb:hover {
-  opacity: 1;
+  border-color: var(--accent);
+  transform: translateY(-1px);
 }
 
-.gal-thumb.on {
-  opacity: 1;
-  border-color: var(--accent);
+.gal-thumb:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .thumb-fallback {
@@ -1258,26 +1243,7 @@ function openInSteam(id: string) {
   line-height: 1.5;
 }
 
-/* ---------- 中文替换 / 所属合集 / 全部字段 ---------- */
-.cn-switch {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 7px;
-  font-size: 11px;
-  color: var(--text-3);
-}
-
-.cn-tag {
-  flex: 0 0 auto;
-  padding: 0 6px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-line);
-}
+/* ---------- 所属合集 / 全部字段 ---------- */
 
 .parents {
   margin-top: 14px;

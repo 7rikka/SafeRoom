@@ -141,6 +141,7 @@ pub fn run_with(initial: Option<String>) {
             commands::vtf_inspect,
             commands::vtf_preview,
             commands::workshop_resolve,
+            commands::workshop_page_desc,
             commands::download_add,
             commands::download_list,
             commands::download_cancel,

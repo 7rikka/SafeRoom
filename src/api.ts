@@ -16,6 +16,7 @@ import type {
   ModEntry,
   ModDetail,
   ModList,
+  PageDesc,
   ProbeResult,
   ScanResult,
   ServerDetail,
@@ -57,6 +58,135 @@ function briefArgs(args: Record<string, unknown> | undefined): string {
     parts.push(`${ARG_ZH[key] ?? key}=${text}`);
   }
   return parts.join(" ");
+}
+
+/* ---------------- 返回值的摘要 ----------------
+ * 只记「读取下载队列 5ms」等于没记：看不出队列里有几条、在跑哪条、还剩多少。
+ * 这里给常用命令各写一句摘要，其余按结构给个粗粒度结论（数组 → 几条）。
+ * 摘要只是为了看懂，取不到的字段一律跳过，绝不能因为结构变了就抛错。 */
+
+const STATUS_ZH: Record<string, string> = {
+  queued: "排队",
+  resolving: "准备",
+  downloading: "下载中",
+  copying: "复制缓存",
+  verifying: "校验",
+  paused: "已暂停",
+  error: "失败",
+  canceled: "已取消",
+  done: "已完成",
+};
+
+/** 状态在摘要里的固定顺序：进行中在前，已结束在后 */
+const STATUS_ORDER = [
+  "downloading",
+  "copying",
+  "verifying",
+  "resolving",
+  "queued",
+  "paused",
+  "error",
+  "canceled",
+  "done",
+];
+
+function fmtBytes(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+}
+
+function shorten(text: string, max = 14): string {
+  const s = text.trim();
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/** 下载队列：条数、各状态分布、正在跑的那几条到什么进度、还剩多少没下 */
+function briefQueue(tasks: DownloadTask[]): string {
+  if (!tasks.length) return "队列为空";
+  const counts = new Map<string, number>();
+  for (const t of tasks) counts.set(t.status, (counts.get(t.status) ?? 0) + 1);
+
+  const parts: string[] = [];
+  const live = tasks
+    .filter((t) => t.status === "downloading" || t.status === "copying")
+    .slice(0, 2)
+    .map((t) => {
+      const speed = t.speed > 0 ? ` · ${fmtBytes(t.speed)}/s` : "";
+      return `${shorten(t.title || t.workshopId)} ${Math.round(t.percent)}%${speed}`;
+    });
+  parts.push(`共 ${tasks.length} 条`);
+  const dist = STATUS_ORDER.filter((s) => counts.get(s))
+    .map((s) => `${STATUS_ZH[s]} ${counts.get(s)}`)
+    .join(" / ");
+  if (dist) parts.push(dist);
+  parts.push(...live);
+
+  const pendingBytes = tasks.reduce((sum, t) => {
+    if (t.status === "done" || t.status === "error" || t.status === "canceled") return sum;
+    return sum + Math.max(0, t.bytesTotal - t.bytesDone);
+  }, 0);
+  if (pendingBytes > 0) parts.push(`剩余 ${fmtBytes(pendingBytes)}`);
+  return parts.join(" · ");
+}
+
+/** 逐个命令的返回值摘要；没列出的走下面的通用规则 */
+type ResultBrief = (result: unknown) => string;
+
+const RESULT_ZH: Record<string, ResultBrief> = {
+  download_list: (r) => briefQueue(r as DownloadTask[]),
+  library_list: (r) => {
+    const p = r as LibraryPayload;
+    const active = p.libraries.find((l) => l.id === p.activeId);
+    return `${p.libraries.length} 个库${active ? ` · 当前 ${shorten(active.name, 12)}` : ""}`;
+  },
+  lists_load: (r) => `${(r as ModList[]).length} 份清单`,
+  mods_scan: (r) => {
+    const s = r as ScanResult;
+    return (
+      `${shorten(s.libraryName, 12)} · ${s.mods.length} 个 MOD（启用 ${s.enabledCount}）· ${fmtBytes(s.totalSize)}` +
+      (s.warnings.length ? ` · ${s.warnings.length} 条提示` : "")
+    );
+  },
+  mod_detail: (r) => {
+    const d = r as ModDetail;
+    const name = d.entry.customTitle || d.entry.workshopTitle || d.entry.title;
+    return (
+      `${shorten(name, 18)} · ${d.fileCount} 个文件` +
+      (d.vpkVersion ? ` · vpk v${d.vpkVersion}` : "")
+    );
+  },
+  network_probe: (r) => {
+    const p = r as ProbeResult;
+    return `${p.ok ? "连通" : "不通"} · ${p.latencyMs}ms${p.message ? ` · ${shorten(p.message, 30)}` : ""}`;
+  },
+};
+
+/**
+ * 把返回值压成一句话。结构不符合预期（后端改了字段）就退回通用规则，
+ * 摘要本身不该让一次命令调用失败。
+ */
+function briefResult(command: string, result: unknown): string {
+  const custom = RESULT_ZH[command];
+  if (custom) {
+    try {
+      return custom(result);
+    } catch {
+      /* 结构变了，走通用规则 */
+    }
+  }
+  if (result === null || result === undefined) return "无返回";
+  if (Array.isArray(result)) return `${result.length} 条`;
+  if (typeof result === "boolean") return result ? "成功" : "未生效";
+  if (typeof result === "string") return shorten(result, 50);
+  if (typeof result === "number") return String(result);
+  return "";
 }
 
 /**
@@ -130,6 +260,7 @@ const COMMAND_ZH: Record<string, string> = {
   vtf_preview: "预览 VTF",
   workshop_language_set: "设置工坊语言",
   workshop_resolve: "解析工坊链接",
+  workshop_page_desc: "读取工坊简介",
 };
 
 const ARG_ZH: Record<string, string> = {
@@ -162,17 +293,45 @@ const ARG_ZH: Record<string, string> = {
   writeVmt: "写 VMT",
 };
 
+/**
+ * 少数命令是「每秒轮询」触发的（下载队列），逐条写会把日志刷成瀑布，
+ * 真正有用的行反被挤掉。这里按「内容形状 + 最短间隔」过滤：
+ * 形状变了（任务增减、状态切换、换了个任务在跑）立刻写，
+ * 形状没变就最多每 6 秒留一条心跳，顺带刷新百分比和速度。
+ */
+const POLL_MS: Record<string, number> = { download_list: 6000 };
+const pollState = new Map<string, { shape: string; at: number }>();
+
+function passesPollFilter(command: string, message: string): boolean {
+  const gap = POLL_MS[command];
+  if (!gap) return true;
+  // 数字和体积单位一起抹平：耗时、百分比、速度（1024 KB/s ↔ 1.1 MB/s）、剩余体积
+  // 每秒都在变，但那是同一个状态，不该算「有新信息」
+  const shape = message
+    .replace(/[\d.]+\s*[KMG]?B(\/s)?/gi, "#")
+    .replace(/\d+(\.\d+)?/g, "#");
+  const prev = pollState.get(command);
+  const now = Date.now();
+  if (prev && prev.shape === shape && now - prev.at < gap) return false;
+  pollState.set(command, { shape, at: now });
+  return true;
+}
+
 /** 命令调用追踪：只上报，不等待、不影响主流程 */
 function trace(level: "cmd" | "error", command: string, ms: number, detail = "") {
   if (!tracing || command.startsWith("debug_")) return;
   const suffix = detail ? ` · ${detail}` : "";
   const label = COMMAND_ZH[command] ?? command;
-  void invoke("debug_log", {
-    level,
-    message: `${label} ${Math.round(ms)}ms${suffix}`,
-  }).catch(() => {
+  const message = `${label} ${Math.round(ms)}ms${suffix}`;
+  if (!passesPollFilter(command, message)) return;
+  void invoke("debug_log", { level, message }).catch(() => {
     /* 日志窗口没开就算了 */
   });
+}
+
+/** 成功时的附加信息：先是入参，再是返回值摘要，两段都可能为空 */
+function traceDetail(args: Record<string, unknown> | undefined, command: string, result: unknown) {
+  return [briefArgs(args), briefResult(command, result)].filter(Boolean).join(" · ");
 }
 
 function call<T>(
@@ -184,7 +343,7 @@ function call<T>(
   const started = performance.now();
   return invoke<T>(command, args).then(
     (result) => {
-      trace("cmd", command, performance.now() - started, briefArgs(args));
+      trace("cmd", command, performance.now() - started, traceDetail(args, command, result));
       return result;
     },
     (err) => {
@@ -459,6 +618,9 @@ export const api = {
   /** 单个物品返回 `kind: "item"`，合集返回 `kind: "collection"` + 子项清单 */
   workshopResolve: (input: string) =>
     call<WorkshopLookup>("workshop_resolve", { input }, () => mockApi.workshopResolve(input)),
+
+  /** 工坊网页（简体中文）上的标题与简介：MOD 详情面板用 */
+  workshopPageDesc: (id: string) => call<PageDesc | null>("workshop_page_desc", { id }, async () => null),
 
   /* ---- 下载队列 ---- */
   downloadAdd: (payload: {

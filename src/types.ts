@@ -243,6 +243,14 @@ export interface DescSeg {
   url: string | null;
 }
 
+/** 工坊网页（简体中文）上的标题与简介，MOD 详情面板直接显示这份 */
+export interface PageDesc {
+  id: string;
+  title: string | null;
+  description: string;
+  segments: DescSeg[];
+}
+
 export interface WorkshopItem {
   id: string;
   title: string;

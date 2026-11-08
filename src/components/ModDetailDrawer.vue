@@ -2,12 +2,13 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api, toMessage } from "@/api";
+import DescText from "@/components/DescText.vue";
 import Icon from "@/components/Icon.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
 import { translateTag } from "@/tags";
-import type { ModAnalysis, ModDetail, ModEntry } from "@/types";
+import type { ModAnalysis, ModDetail, ModEntry, PageDesc } from "@/types";
 import { copyText, formatBytes, formatDate, formatRelative, hueOf } from "@/utils";
 
 const props = defineProps<{ mod: ModEntry }>();
@@ -44,17 +45,27 @@ const hue = computed(() => hueOf(title.value || props.mod.fileName));
 // 只传色相，明暗交给主题变量，保证浅色下是淡彩而不是一块黑
 const heroStyle = computed<CSSProperties>(() => ({ "--hue": String(hue.value) }) as CSSProperties);
 const description = computed(() => detail.value?.description || props.mod.description || "");
-/** 工坊来源的 MOD 优先显示工坊简介：vpk 里的 addoninfo 常常是英文，作者主要维护工坊那份 */
-const workshopDesc = computed(() => (props.mod.workshopDescription ?? "").trim());
-const showWorkshopDesc = computed(() => props.mod.isWorkshop && !!workshopDesc.value);
-/** 简介看哪一份：工坊 / vpk 内 */
-const descView = ref<"workshop" | "addon">("workshop");
-watch(
-  () => props.mod.fileName,
-  () => {
-    descView.value = "workshop";
-  },
-);
+
+/**
+ * 简介一律用工坊网页（简体中文）那份：vpk 里的 addoninfo 常常是英文，
+ * 而作者真正在维护的是工坊页面上那段文字。面板一打开就去拿，拿不到再退回本地。
+ */
+const pageDesc = ref<PageDesc | null>(null);
+const descLoading = ref(false);
+
+async function loadPageDesc() {
+  pageDesc.value = null;
+  const id = props.mod.workshopId;
+  if (!props.mod.isWorkshop || !id) return;
+  descLoading.value = true;
+  try {
+    pageDesc.value = await api.workshopPageDesc(id);
+  } catch {
+    // 抓不到不算错误：代理不通时退回本地简介，面板其余部分照常可用
+    pageDesc.value = null;
+  }
+  descLoading.value = false;
+}
 
 /** 工坊简介里有 BBCode（[h1]、[b]、[url]…），转成能读的纯文本 */
 function plainText(raw: string): string {
@@ -68,11 +79,19 @@ function plainText(raw: string): string {
     .trim();
 }
 
+/** 网页简介带链接分段；没有分段（抓到的是纯文本）就让 DescText 平铺显示 */
+const descSegs = computed(() => pageDesc.value?.segments ?? []);
 const descText = computed(() => {
-  const raw =
-    descView.value === "workshop" && showWorkshopDesc.value ? workshopDesc.value : description.value;
-  return plainText(raw);
+  if (pageDesc.value?.description) return pageDesc.value.description;
+  const local = (props.mod.workshopDescription ?? "").trim() || description.value;
+  return plainText(local);
 });
+/** 简介是从哪来的：界面上标一下，免得用户以为工坊页面也是这么写的 */
+const descSource = computed(() => (pageDesc.value ? "工坊网页" : "addoninfo.txt"));
+/** 工坊物品但网页没抓到：给一句能操作的提示，而不是静默显示英文 */
+const descFallback = computed(
+  () => props.mod.isWorkshop && !descLoading.value && !pageDesc.value,
+);
 const tags = computed(() =>
   (props.mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
 );
@@ -193,6 +212,8 @@ async function load() {
   detail.value = null;
   image.value = null;
   localAnalysis.value = null;
+  // 简介和封面各走各的网络，别让其中一条慢的拖住整个面板
+  void loadPageDesc();
   try {
     detail.value = await api.detail(activeId.value ?? "", props.mod.fileName);
   } catch (err) {
@@ -352,6 +373,22 @@ watch(
               </div>
             </dl>
 
+            <!-- 简介：放在拆包分析前面，用户先看「这是什么」再看「里面有什么」 -->
+            <section class="block">
+              <div class="block-head">
+                <h4>
+                  简介
+                  <span class="src-tag">{{ descSource }}</span>
+                </h4>
+              </div>
+              <p v-if="descLoading" class="desc desc-loading">正在读取工坊简介…</p>
+              <DescText v-else :segments="descSegs" :text="descText || '这个 Mod 没有写简介。'" />
+              <p v-if="descFallback" class="desc-note">
+                没能从工坊网页读到中文简介（多半是代理不通，可在「设置 → 网络代理」检查），
+                下面是 MOD 自带 addoninfo 里的文字。
+              </p>
+            </section>
+
             <!-- 拆包分析 -->
             <section class="block">
               <div class="block-head">
@@ -447,32 +484,6 @@ watch(
                 </div>
               </div>
               <pre v-else class="json mono">{{ rawJson }}</pre>
-            </section>
-
-            <section class="block">
-              <div class="block-head">
-                <h4>
-                  简介
-                  <span class="src-tag">
-                    {{ descView === "workshop" && showWorkshopDesc ? "工坊" : "addoninfo.txt" }}
-                  </span>
-                </h4>
-                <button
-                  v-if="showWorkshopDesc && description"
-                  class="mini-btn"
-                  title="工坊简介和 vpk 里的 addoninfo 常常不是同一份"
-                  @click="descView = descView === 'workshop' ? 'addon' : 'workshop'"
-                >
-                  看{{ descView === "workshop" ? " addoninfo" : "工坊简介" }}
-                </button>
-              </div>
-              <p class="desc">
-                {{ descText || "这个 Mod 没有写简介。" }}
-              </p>
-              <p v-if="showWorkshopDesc" class="desc-note">
-                简介由作者撰写，Steam 不做机器翻译；可以在「设置 → 工坊接口语言」切换接口语言，
-                但对没做多语言版本的条目仍然只有原文。
-              </p>
             </section>
 
             <section v-if="tags.length" class="block">
@@ -1058,6 +1069,10 @@ dd {
   margin: 0;
   max-height: 260px;
   overflow-y: auto;
+}
+
+.desc-loading {
+  color: var(--text-dim);
 }
 
 .src-tag {

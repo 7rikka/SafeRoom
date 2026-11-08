@@ -216,7 +216,9 @@ GET https://steamcommunity.com/sharedfiles/filedetails/?id=<id>&l=schinese
 - 合集页和物品页共用这一个 URL：合集的 `sharedfiles` 链接会 302 到
   `workshop/filedetails`，最终 HTML 结构一致，所以两处都调同一个函数
 - 从 HTML 里抠 `<div class="marker">` 之间的简介，以及页面标题；抠不到就返回 `None`，
-  界面回退到接口标题，**不影响主流程**
+  **不影响主流程**
+- 界面上**标题和简介一律用这一份**（网页简体中文），接口给的作者原文只在
+  网页抓不到时才顶上来：接口多半是英文，中文用户要看的是工坊页面上的那段
 - 简介里的外链是 `<a class="bb_link" href="…/linkfilter/?u=<百分号编码>">文字</a>`
   紧跟一个 `<span class="bb_link_host">[域名]</span>`：`html_description_segments`
   解掉 linkfilter 编码、丢掉域名尾巴，产出的 `DescSeg` 与接口 BBCode 解析结果同构，
@@ -237,6 +239,19 @@ GET https://steamcommunity.com/sharedfiles/filedetails/?id=<id>&l=schinese
 
 > 函数：`scrape_page`（返回 `PageScrape`，含中文文案 + 上述三项）；
 > 纯解析部分 `parse_rating` / `parse_tag_groups` 可离线测
+
+### 5.1 只看简介：`workshop_page_desc`
+
+MOD 详情面板要多一份「作者在工坊网页上写的中文简介」，单独走一个命令：
+
+```rust
+workshop_page_desc(id) -> Option<PageDesc>   // { id, title, description, segments }
+```
+
+- 内部就是 `scrape_page(id, "schinese", proxy)`，**不看 `workshop_language`**：
+  用户要的就是中文那份，把接口语言设成英文时也照样取简体中文
+- 结果在内存里缓存 10 分钟（同一条反复开关面板不重复走跨境网络），超过 64 条直接清空
+- 失败返回 `None`，界面退回 `addoninfo.txt` 里的文字并给一句「检查代理」的提示
 
 ## 6. 作者昵称 XML
 

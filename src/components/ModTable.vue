@@ -307,13 +307,13 @@ function onDragEnd() {
       <!-- 操作 -->
       <div class="cell col-act" @click.stop>
         <button class="icon-btn" title="重命名" @click="startRename(mod)">
-          <Icon name="pencil" :size="13" />
+          <Icon name="pencil" :size="15" />
         </button>
         <button class="icon-btn" title="查看详情" @click="emit('open', mod)">
-          <Icon name="info" :size="13" />
+          <Icon name="info" :size="15" />
         </button>
         <button class="icon-btn danger" title="删除" @click="emit('delete', mod)">
-          <Icon name="trash" :size="13" />
+          <Icon name="trash" :size="15" />
         </button>
       </div>
     </div>
@@ -322,7 +322,7 @@ function onDragEnd() {
 
 <style scoped>
 .table {
-  --cols: minmax(0, 1fr) 74px 150px 102px 78px 62px;
+  --cols: minmax(0, 1fr) 74px 150px 102px 78px 96px;
   border: 1px solid var(--border);
   border-radius: 11px;
   background: var(--panel);
@@ -599,12 +599,13 @@ function onDragEnd() {
 .col-act {
   display: flex;
   justify-content: flex-end;
-  gap: 2px;
+  gap: 4px;
 }
 
+/* 24px 的按钮点起来太局促（尤其触控板），放大到 28 并把图标同步放大 */
 .icon-btn {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
   border-radius: 6px;
@@ -668,7 +669,7 @@ function onDragEnd() {
 /* 窄窗口先砍标签列，再砍加载顺序列，保证名称不被挤没 */
 @media (max-width: 1180px) {
   .table {
-    --cols: minmax(0, 1fr) 70px 88px 92px 78px 62px;
+    --cols: minmax(0, 1fr) 70px 88px 92px 78px 96px;
   }
 
   .row .col-tags .tag:nth-child(2) {
@@ -680,7 +681,7 @@ function onDragEnd() {
    会被 WORKSHOP 徽章吃光，标题显示成一个字母 */
 @media (max-width: 1160px) {
   .table {
-    --cols: minmax(0, 1fr) 70px 88px 78px 62px;
+    --cols: minmax(0, 1fr) 70px 88px 78px 96px;
   }
 
   .col-rank {
@@ -690,7 +691,7 @@ function onDragEnd() {
 
 @media (max-width: 1040px) {
   .table {
-    --cols: minmax(0, 1fr) 70px 92px 62px;
+    --cols: minmax(0, 1fr) 70px 92px 96px;
   }
 
   .col-tags,

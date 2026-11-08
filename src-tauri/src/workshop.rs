@@ -8,6 +8,7 @@
 //!
 //! 元数据走 `ISteamRemoteStorage/GetPublishedFileDetails`，不需要 API key。
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -1447,6 +1448,70 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         ),
     );
     Some(page)
+}
+
+/// 工坊网页上的简介（MOD 详情页用）。
+///
+/// 这里有意的只抓两样东西：标题和简介。详情面板已经知道了 MOD 是谁，
+/// 不需要评分、截图、所属合集那一整套，抓完直接用。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageDesc {
+    pub id: String,
+    /// 网页标题（同一条物品的 `cn_title`，拿不到就是 `None`）
+    pub title: Option<String>,
+    /// 纯文本版简介，`segments` 为空时界面直接显示这段
+    pub description: String,
+    /// 带链接的分段版简介
+    pub segments: Vec<DescSeg>,
+}
+
+/// 简介缓存有效期：同一条 MOD 反复开关详情面板不该反复走跨境网络
+const DESC_TTL: Duration = Duration::from_secs(600);
+
+static DESC_CACHE: OnceLock<Mutex<HashMap<String, (Instant, PageDesc)>>> = OnceLock::new();
+
+fn desc_cache() -> &'static Mutex<HashMap<String, (Instant, PageDesc)>> {
+    DESC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 只取「工坊网页简体中文页」上的标题和简介。
+///
+/// 不管 `workshop_language` 设成什么，这里一律要 `schinese`：
+/// 用户要的就是中文那份文案，接口返回的作者原文对中文界面没意义。
+pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
+    if let Ok(cache) = desc_cache().lock() {
+        if let Some((at, hit)) = cache.get(id) {
+            if at.elapsed() < DESC_TTL {
+                crate::logs::info("workshop", format!("简介命中缓存：{id}"));
+                return Some(hit.clone());
+            }
+        }
+    }
+
+    let page = scrape_page(id, "schinese", settings.proxy.as_deref())?;
+    let description = page.cn_description.unwrap_or_default();
+    if description.is_empty() {
+        return None;
+    }
+    let out = PageDesc {
+        id: id.to_string(),
+        title: page.cn_title,
+        description,
+        segments: page.cn_description_segments,
+    };
+    if let Ok(mut cache) = desc_cache().lock() {
+        // 简单封顶：缓存只是省网络，条目多了直接清掉重来，不做 LRU
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(id.to_string(), (Instant::now(), out.clone()));
+    }
+    crate::logs::info(
+        "workshop",
+        format!("网页简介 {} 字（{id}）", out.description.chars().count()),
+    );
+    Some(out)
 }
 
 /// 网页评分：`<div class="fileRatingDetails"><img src="…/5-star_large.png">`。
