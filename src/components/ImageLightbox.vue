@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
+import { useToast } from "@/composables/useToast";
 
 /**
  * 大图预览：把缩略图点开，用整块窗口看原图，左右键切换上一张/下一张。
@@ -24,6 +26,109 @@ const current = computed(() => props.urls[props.index] ?? "");
 const failed = ref(false);
 const loaded = ref(false);
 
+/** 原图像素尺寸，`<img>` 的 load 事件里拿到 */
+const natural = ref<{ w: number; h: number } | null>(null);
+
+/**
+ * 舞台尺寸：宽 88vw、高 80vh。
+ *
+ * 以前只给 `max-width/max-height`，图小的时候（工坊封面常见 400×400）
+ * 就按原始像素 1:1 摆着，在 1080p 窗口里只有一小块，看着像没加载完。
+ * 现在统一「按比例放大/缩小到刚好塞进这个舞台」：
+ * - 比例用 `min(宽比, 高比)`，单边先到边，绝不非等比拉伸；
+ * - 小图允许放大，但最多 2 倍——再往上就是糊，不如老实显示原尺寸。
+ *
+ * 尺寸用**布局坐标**算，而且要除掉 `html { zoom }`：
+ * `innerWidth/innerHeight` 与 `clientWidth/clientHeight` 都是窗口尺寸（860），
+ * 而带 `zoom: 1.25` 的布局实际可用高度只有 860/1.25 = 688，
+ * 按窗口尺寸算 80% 会正好铺满整屏、角标压到图上。
+ */
+const MAX_W = 0.88;
+const MAX_H = 0.8;
+const MAX_UPSCALE = 2;
+
+function readViewport() {
+  const root = document.documentElement;
+  const z = Number.parseFloat(getComputedStyle(root).zoom || "1");
+  const zoom = Number.isFinite(z) && z > 0 ? z : 1;
+  return {
+    w: (root.clientWidth || window.innerWidth) / zoom,
+    h: (root.clientHeight || window.innerHeight) / zoom,
+  };
+}
+
+const viewport = ref(readViewport());
+
+const size = computed(() => {
+  const n = natural.value;
+  if (!n || !n.w || !n.h) return null;
+  const fit = Math.min((viewport.value.w * MAX_W) / n.w, (viewport.value.h * MAX_H) / n.h);
+  const scale = Math.min(fit, MAX_UPSCALE);
+  return { w: Math.round(n.w * scale), h: Math.round(n.h * scale), scale };
+});
+
+/** 角标里的原图尺寸：让「方图」看得出是原图就这样，不是被裁成方的 */
+const naturalText = computed(() => (natural.value ? `${natural.value.w} × ${natural.value.h}` : ""));
+
+/* ---------------- 文件大小 / 保存 ---------------- */
+
+const toast = useToast();
+/** 当前这张图的字节数；HEAD 拿不到就保持 null，界面上不显示 */
+const bytes = ref<number | null>(null);
+const saving = ref(false);
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+const bytesText = computed(() => (bytes.value ? formatBytes(bytes.value) : ""));
+
+/**
+ * 要存的是**原图**：`urls` 里给的是拼好尺寸的地址（`?imw=1920…`），
+ * 拿去保存等于存了张二次压缩的图，所以去掉查询参数再下。
+ */
+const originalUrl = computed(() => current.value.split("?")[0]);
+
+async function loadSize() {
+  bytes.value = null;
+  if (!originalUrl.value) return;
+  try {
+    bytes.value = await api.imageMeta(originalUrl.value);
+  } catch {
+    // 大小只是附加信息，拿不到不该打断看图
+    bytes.value = null;
+  }
+}
+
+async function save() {
+  if (saving.value) return;
+  saving.value = true;
+  try {
+    // 文件名：标题 + 序号，扩展名交给后端兜底成 .jpg
+    const base = (props.alt ?? "saferoom").replace(/[\\/:*?"<>|]/g, "").trim() || "saferoom";
+    const result = await api.saveImage(originalUrl.value, `${base}-${props.index + 1}`);
+    if (!result) return; // 用户取消，不提示
+    if (typeof result.bytes === "number") bytes.value = result.bytes;
+    toast.success(`已保存 ${formatBytes(result.bytes)} · ${result.path}`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    saving.value = false;
+  }
+}
+
+function onImgLoad(e: Event) {
+  const img = e.target as HTMLImageElement;
+  natural.value = { w: img.naturalWidth, h: img.naturalHeight };
+  loaded.value = true;
+}
+
+function onResize() {
+  viewport.value = readViewport();
+}
+
 /** 首尾相接：最后一张按右回到第一张，作者不太可能在意「到头了」这件事 */
 function step(delta: number) {
   if (count.value < 2) return;
@@ -46,6 +151,9 @@ function onKey(e: KeyboardEvent) {
 /** 换图后地址变了才需要重新判断加载失败 */
 watch(current, () => {
   failed.value = false;
+  loaded.value = false;
+  natural.value = null;
+  void loadSize();
   // 提前把左右两张拉进缓存，按方向键时不会先白一下
   for (const d of [-1, 1]) {
     if (count.value < 2) break;
@@ -60,10 +168,13 @@ onMounted(() => {
   prevOverflow = document.body.style.overflow;
   document.body.style.overflow = "hidden";
   window.addEventListener("keydown", onKey);
+  window.addEventListener("resize", onResize);
+  void loadSize();
 });
 onBeforeUnmount(() => {
   document.body.style.overflow = prevOverflow;
   window.removeEventListener("keydown", onKey);
+  window.removeEventListener("resize", onResize);
 });
 </script>
 
@@ -85,7 +196,14 @@ onBeforeUnmount(() => {
       </button>
 
       <figure class="lb-figure">
-        <img v-if="!failed" :src="current" :alt="alt ? `${alt} ${index + 1}` : `预览图 ${index + 1}`" @load="loaded = true" @error="failed = true" />
+        <img
+          v-if="!failed"
+          :src="current"
+          :alt="alt ? `${alt} ${index + 1}` : `预览图 ${index + 1}`"
+          :style="size ? { width: `${size.w}px`, height: `${size.h}px` } : undefined"
+          @load="onImgLoad"
+          @error="failed = true"
+        />
         <div v-else class="lb-broken">这张图加载失败，可能被作者删掉了</div>
       </figure>
 
@@ -101,7 +219,25 @@ onBeforeUnmount(() => {
         </p>
       </div>
 
-      <div v-if="count > 1" class="lb-count">{{ index + 1 }} / {{ count }}</div>
+      <!-- 图下方一条：序号 / 原图尺寸 / 文件大小 / 保存。看图时最常问的两件事都在这 -->
+      <div class="lb-bar">
+        <span v-if="count > 1" class="lb-pos">{{ index + 1 }} / {{ count }}</span>
+        <span v-if="count > 1 && naturalText" class="lb-sep">·</span>
+        <span v-if="naturalText" class="lb-dim">{{ naturalText }}</span>
+        <template v-if="bytesText">
+          <span class="lb-sep">·</span>
+          <span class="lb-size">{{ bytesText }}</span>
+        </template>
+        <button
+          class="lb-save"
+          :disabled="saving || failed"
+          title="把原图保存到本地"
+          @click="save"
+        >
+          <Icon name="download" :size="13" />
+          <span>{{ saving ? "保存中…" : "保存" }}</span>
+        </button>
+      </div>
     </div>
   </Teleport>
 </template>
@@ -137,8 +273,11 @@ onBeforeUnmount(() => {
 }
 
 .lb-figure img {
-  max-width: calc(100vw - 128px);
-  max-height: calc(100vh - 110px);
+  /* 宽高由脚本按原比例算好（塞进 88% × 80% 的舞台），这里只兜底：
+     图还没 load、拿不到 naturalWidth 时按原始像素排，别撑出窗口。
+     用百分比而不是 vw/vh——vw/vh 不算 html 上的 zoom。 */
+  max-width: 100%;
+  max-height: 100%;
   object-fit: contain;
   border-radius: 6px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
@@ -283,18 +422,60 @@ onBeforeUnmount(() => {
   right: 20px;
 }
 
-.lb-count {
+.lb-bar {
   position: absolute;
   left: 50%;
   bottom: 20px;
   transform: translateX(-50%);
-  padding: 3px 10px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 6px 4px 12px;
   border-radius: 999px;
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   color: rgba(255, 255, 255, 0.9);
-  background: rgba(24, 26, 30, 0.72);
+  background: rgba(24, 26, 30, 0.78);
   border: 1px solid rgba(255, 255, 255, 0.18);
   backdrop-filter: blur(6px);
+  white-space: nowrap;
+}
+
+.lb-pos {
+  color: rgba(255, 255, 255, 0.95);
+}
+
+.lb-dim,
+.lb-size {
+  color: rgba(255, 255, 255, 0.62);
+}
+
+.lb-sep {
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.lb-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.lb-save:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.lb-save:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

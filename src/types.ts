@@ -671,3 +671,9 @@ export interface DeeplinkStatus {
   /** 注册的命令行是否就是当前这个 exe */
   matchesCurrent: boolean;
 }
+
+/** 另存图片的结果（用户取消时整条为 null） */
+export interface SavedImage {
+  path: string;
+  bytes: number;
+}

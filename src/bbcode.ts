@@ -245,6 +245,30 @@ export function parseBbcode(src: string): DescBlock[] {
       continue;
     }
 
+    // 图片夹在正文里：Steam 上「图可点」最常见的是 `[url=图][img]图[/img][/url]`，
+    // 外层那圈 url 会让整行退化成一条指向图片的链接（简介里就只剩个蓝字）。
+    // 先把外层剥掉，再把图拆成独立块，图前后残留的文字各自成段。
+    const unwrapped = line.replace(
+      /\[url=[^\]]*\]\s*(\[img\][^\]]*?\[\/img\])\s*\[\/url\]/gi,
+      "$1",
+    );
+    if (/\[img\]/i.test(unwrapped)) {
+      line = unwrapped;
+      const parts = line.split(/\[img\]([^\]]+)\[\/img\]/i);
+      for (let idx = 0; idx < parts.length; idx += 1) {
+        if (idx % 2 === 1) {
+          const url = safeUrl(parts[idx]);
+          // 图床以外（或写坏了）的地址不画成图，按普通链接留在原文里
+          if (url) blocks.push({ kind: "img", spans: [], url });
+          else if (parts[idx].trim()) blocks.push({ kind: "p", spans: [{ text: parts[idx].trim() }] });
+        } else if (parts[idx].trim()) {
+          blocks.push({ kind: "p", spans: parseInline(parts[idx], {}) });
+        }
+      }
+      blank = false;
+      continue;
+    }
+
     // 行首的 `[*]`：一个列表项；一行里写了多个 `[*]` 的也拆开
     if (/^\s*\[\*\]/.test(line)) {
       const parts = line.split(/\[\*\]/).map((p) => p.replace(/\[\/\*\]/g, "").trim());

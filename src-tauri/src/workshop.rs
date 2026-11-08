@@ -400,6 +400,14 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     Ok(builder.build())
 }
 
+/// 给别的模块复用的一次性 HTTPS 请求（图片大小探测 / 保存 / 代抓外链图）。
+///
+/// `proxy` 传「设置 → 网络代理」里那份配置；传 `None` 就跟系统代理走。
+/// 图片链路和 Steam 接口保持一致，用户在设置里填的代理要真的生效。
+pub fn http_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
+    agent(proxy)
+}
+
 /// 实际使用的代理地址：手填的优先（填错要报错），没填就跟着系统代理走。
 ///
 /// 为什么要跟系统代理：`steamcommunity.com` 在很多国内网络下 DNS 被污染，

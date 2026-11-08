@@ -8,7 +8,7 @@
  *
  * 不用 `v-html`：链接和文字都走 Vue 模板，作者写什么都只是文本。
  */
-import { computed } from "vue";
+import { computed, reactive } from "vue";
 import { api, toMessage } from "@/api";
 import { useToast } from "@/composables/useToast";
 import { parseBbcode, type DescBlock } from "@/bbcode";
@@ -26,6 +26,28 @@ async function open(url?: string) {
     toast.error(toMessage(err));
   }
 }
+
+/**
+ * 简介里的图不一定在 Steam 图床上（imgur 之类），WebView 直连经常被墙。
+ * 先让 `<img>` 自己试，失败了再把地址交给后端抓（后端走代理），换成 `data:` URL。
+ */
+const proxied = reactive<Record<string, string>>({});
+const failed = reactive<Record<string, boolean>>({});
+
+async function onImgError(url: string) {
+  if (proxied[url] || failed[url]) return;
+  try {
+    const data = await api.fetchImage(url);
+    if (data) proxied[url] = data;
+    else failed[url] = true;
+  } catch {
+    failed[url] = true;
+  }
+}
+
+function imgSrc(url: string): string {
+  return proxied[url] ?? url;
+}
 </script>
 
 <template>
@@ -33,9 +55,16 @@ async function open(url?: string) {
     <template v-for="(block, i) in blocks" :key="i">
       <hr v-if="block.kind === 'hr'" class="bb-hr" />
 
-      <!-- 简介里的图片：不给撑满整行，点一下用系统浏览器打开 -->
+      <!-- 简介里的图片：直连失败时由后端代抓（图床常被墙），点一下用系统浏览器打开 -->
       <button v-else-if="block.kind === 'img'" class="bb-img" :title="block.url" @click="open(block.url)">
-        <img :src="block.url" alt="" loading="lazy" />
+        <img
+          v-if="!failed[block.url!]"
+          :src="imgSrc(block.url!)"
+          alt=""
+          :data-src="block.url"
+          @error="onImgError(block.url!)"
+        />
+        <span v-else class="bb-img-broken">这张图没取回来，点一下用浏览器看</span>
       </button>
 
       <!-- 空行：作者用它造段落间距，直接留白 -->
@@ -170,7 +199,15 @@ async function open(url?: string) {
   max-width: min(100%, 420px);
   max-height: 260px;
   border-radius: 6px;
-  border: 1px solid var(--border);
+  /* 不加描边：作者贴的是成品图，套一圈框看着像「输入框」 */
+}
+
+/* 图确实取不回来（图床挂了 / 作者删了）：给一句能看懂的话，别留个破图标 */
+.bb-img-broken {
+  display: block;
+  padding: 6px 0;
+  color: var(--text-3);
+  font-size: 11.5px;
 }
 
 .bb-link {
