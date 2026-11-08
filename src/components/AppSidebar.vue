@@ -4,7 +4,6 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
-import { basename, formatBytes } from "@/utils";
 import Icon from "./Icon.vue";
 import type { IconName } from "./icon-paths";
 
@@ -14,7 +13,7 @@ defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>(
 /** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
 const APP_VERSION = __APP_VERSION__;
 
-const { mods, enabledCount, totalSize, activeLibrary, libraries, isGameLibrary } = useLibrary();
+const { mods, activeLibrary, isGameLibrary } = useLibrary();
 const { theme, themes, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
 
@@ -28,9 +27,6 @@ const NAV: { key: ViewKey; label: string; icon: IconName }[] = [
 ];
 
 const total = computed(() => mods.value.length);
-const percent = computed(() =>
-  total.value === 0 ? 0 : Math.round((enabledCount.value / total.value) * 100),
-);
 const libraryLabel = computed(() => activeLibrary.value?.name ?? "还没有库");
 const libraryHint = computed(() => {
   const lib = activeLibrary.value;
@@ -75,35 +71,10 @@ function badge(key: ViewKey): string {
 
     <div class="spacer" />
 
-    <div class="stat">
-      <div class="stat-head">
-        <span class="faint">已启用</span>
-        <span class="stat-value">
-          {{ enabledCount }}<i>/{{ total }}</i>
-        </span>
-      </div>
-      <div class="bar">
-        <div class="bar-fill" :style="{ width: `${percent}%` }" />
-      </div>
-      <div class="stat-foot">
-        <span>{{ formatBytes(totalSize) }}</span>
-        <span>{{ percent }}%</span>
-      </div>
-    </div>
-
-    <button class="lib" :title="libraryHint" @click="$emit('navigate', 'home')">
-      <span class="lib-mark" :class="{ game: isGameLibrary }">
-        <Icon :name="isGameLibrary ? 'gamepad' : 'layers'" :size="13" />
-      </span>
-      <span class="lib-text">
-        <strong>{{ libraryLabel }}</strong>
-        <i>{{ libraries.length }} 个库 · {{ isGameLibrary ? "游戏" : "自建" }}</i>
-      </span>
-    </button>
-
-    <button class="path" :title="activeLibrary?.path ?? '点击前往首页'" @click="$emit('open-addons')">
-      <Icon name="folder" :size="14" />
-      <span class="path-text">{{ activeLibrary ? basename(activeLibrary.path) : "未选择库" }}</span>
+    <!-- 底部只留一行「当前库」：已启用统计与库卡片跟首页/库页重复，侧栏放不下也分散注意力 -->
+    <button class="path" :title="libraryHint" @click="$emit('open-addons')">
+      <Icon :name="isGameLibrary ? 'gamepad' : 'layers'" :size="14" />
+      <span class="path-text">{{ libraryLabel }}</span>
       <Icon v-if="activeLibrary" name="external" :size="12" class="path-arrow" />
     </button>
 
@@ -257,70 +228,21 @@ function badge(key: ViewKey): string {
   flex: 1;
 }
 
-.stat {
-  padding: 12px;
-  border-radius: 10px;
-  background: var(--fill-soft);
-  border: 1px solid var(--border);
-}
-
-.stat-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  font-size: 11.5px;
-}
-
-.stat-value {
-  font-size: 15px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.stat-value i {
-  font-style: normal;
-  font-size: 11px;
-  color: var(--text-3);
-  font-weight: 500;
-}
-
-.bar {
-  height: 4px;
-  border-radius: 999px;
-  background: var(--fill);
-  margin: 9px 0 7px;
-  overflow: hidden;
-}
-
-.bar-fill {
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent-grad);
-  transition: width 0.3s ease;
-}
-
-.stat-foot {
-  display: flex;
-  justify-content: space-between;
-  font-size: 10.5px;
-  color: var(--text-3);
-}
-
 .path {
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
+  height: 34px;
   padding: 0 9px;
   border-radius: 8px;
   border: 1px dashed var(--border-strong);
-  color: var(--text-3);
-  font-size: 11.5px;
+  color: var(--text-2);
+  font-size: 12px;
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
 
 .path:hover {
-  color: var(--text-2);
+  color: var(--text);
   border-color: var(--accent-line);
   background: var(--accent-soft);
 }
@@ -335,62 +257,6 @@ function badge(key: ViewKey): string {
 
 .path-arrow {
   opacity: 0.7;
-}
-
-/* ---------- 当前库 ---------- */
-
-.lib {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 9px;
-  border-radius: 9px;
-  background: var(--fill-soft);
-  border: 1px solid var(--border);
-  text-align: left;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.lib:hover {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
-.lib-mark {
-  flex: 0 0 auto;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  display: grid;
-  place-items: center;
-  color: var(--text-3);
-  background: var(--fill);
-}
-
-.lib-mark.game {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-}
-
-.lib-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  line-height: 1.3;
-}
-
-.lib-text strong {
-  font-size: 12px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.lib-text i {
-  font-style: normal;
-  font-size: 10.5px;
-  color: var(--text-3);
 }
 
 /* ---------- 皮肤切换 ---------- */
