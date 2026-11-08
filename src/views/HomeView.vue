@@ -22,14 +22,10 @@ const {
   detectGame,
   activateLibrary,
   renameLibrary,
-  removeLibrary,
   openLibrary,
   openAddonsDir,
   refresh,
 } = useLibrary();
-
-/** 待确认移除的库 id（避免用浏览器 confirm 阻塞主线程） */
-const pendingRemove = ref<string | null>(null);
 
 /* ---------- 库改名 ---------- */
 
@@ -40,7 +36,6 @@ const libDraft = ref("");
 const libNameInput = ref<HTMLInputElement | null>(null);
 
 async function startLibRename(id: string, name: string) {
-  pendingRemove.value = null;
   editingLib.value = id;
   libDraft.value = name;
   await nextTick();
@@ -72,18 +67,6 @@ const lastScanLabel = computed(() => {
   if (!lastScan.value) return "还没有扫描过";
   return `${formatRelative(lastScan.value.scannedAt)} · ${lastScan.value.elapsedMs} ms`;
 });
-
-function askRemove(id: string) {
-  if (pendingRemove.value === id) {
-    void removeLibrary(id);
-    pendingRemove.value = null;
-    return;
-  }
-  pendingRemove.value = id;
-  window.setTimeout(() => {
-    if (pendingRemove.value === id) pendingRemove.value = null;
-  }, 3000);
-}
 </script>
 
 <template>
@@ -101,7 +84,7 @@ function askRemove(id: string) {
         <button
           class="btn btn-primary btn-sm"
           :disabled="!canCreate"
-          :title="canCreate ? '创建一个自建库' : '目前只支持一个自建库，先移除现有的'"
+          :title="canCreate ? '创建一个自建库' : '目前只支持一个自建库，先去设置里移除现有的'"
           @click="emit('create-library')"
         >
           <Icon name="plus" :size="15" />
@@ -214,15 +197,6 @@ function askRemove(id: string) {
             <button class="icon-btn" title="打开目录" @click="openLibrary(lib.id)">
               <Icon name="external" :size="14" />
             </button>
-            <button
-              v-if="lib.kind !== 'game'"
-              class="icon-btn danger"
-              :class="{ confirm: pendingRemove === lib.id }"
-              :title="pendingRemove === lib.id ? '再点一次确认移除' : '移除库（不删文件）'"
-              @click="askRemove(lib.id)"
-            >
-              <Icon :name="pendingRemove === lib.id ? 'check' : 'trash'" :size="14" />
-            </button>
           </div>
         </article>
 
@@ -236,7 +210,9 @@ function askRemove(id: string) {
           <span class="new-icon muted"><Icon name="info" :size="16" /></span>
           <strong>只能有一个自建库</strong>
           <span class="faint">
-            已有「{{ folderLibrary?.name }}」。要换目录，先移除它（不会删磁盘文件）再新建。
+            已有「{{ folderLibrary?.name }}」。要换目录，先到
+            <button class="hint-link" @click="emit('goto', 'settings')">设置里移除</button>
+            它（只是从应用里移除，磁盘上的 MOD 一个都不会删）再新建。
           </span>
         </div>
       </div>
@@ -568,15 +544,21 @@ function askRemove(id: string) {
   color: var(--text);
 }
 
-.icon-btn.danger:hover {
-  color: var(--danger-text);
-  background: var(--danger-soft);
+/* 提示卡里的行内跳转：删除入口只在设置页，这里负责把人送过去 */
+.hint-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font-size: inherit;
+  font-family: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
 }
 
-.icon-btn.danger.confirm {
-  color: var(--danger-text);
-  background: var(--danger-soft);
-  border-color: var(--danger-line);
+.hint-link:hover {
+  color: var(--accent);
 }
 
 .lib-card.new {

@@ -5,6 +5,7 @@ import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { usePrefs } from "@/composables/usePrefs";
+import { ask } from "@/composables/useConfirm";
 import { THEMES, useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
 import {
@@ -18,7 +19,7 @@ import {
   type LaunchArg,
   type LaunchGroup,
 } from "@/launch-options";
-import type { DeeplinkStatus } from "@/types";
+import type { DeeplinkStatus, Library } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{ (e: "create-library"): void }>();
@@ -57,6 +58,7 @@ const {
   openLibrary,
   activateLibrary,
   renameLibrary,
+  removeLibrary,
   proxy,
   setProxy,
   debugMode,
@@ -289,6 +291,23 @@ async function commitLibRename(id: string) {
   const next = libNameDraft.value;
   renamingLib.value = null;
   await renameLibrary(id, next);
+}
+
+/**
+ * 移除库：删除入口只在设置页（首页只保留切换/改名/打开）。
+ * 必须确认一次，而且要把「磁盘文件不动」写在弹窗里——这句话比任何提示都关键。
+ */
+async function onRemoveLibrary(lib: Library) {
+  if (lib.kind === "game") return;
+  const ok = await ask({
+    title: "从应用里移除这个库？",
+    message: `${lib.name}\n${lib.path}`,
+    detail:
+      "只删掉应用内的库记录，磁盘上已下载的 MOD 一个都不会删。之后把这个目录重新添加回来，就能继续用。",
+    confirmText: "移除",
+    danger: true,
+  });
+  if (ok) await removeLibrary(lib.id);
 }
 
 /* ---------- 服务器刷新：SOCKS5 ---------- */
@@ -701,6 +720,14 @@ async function onLaunchGame() {
             <span v-if="lib.id === activeLibrary?.id" class="chip on">使用中</span>
             <button v-else class="link" @click="activateLibrary(lib.id)">切换</button>
             <button class="link" @click="openLibrary(lib.id)">打开</button>
+            <button
+              v-if="lib.kind !== 'game'"
+              class="icon-btn tiny danger"
+              title="从应用里移除（磁盘上的 MOD 不会被删）"
+              @click="onRemoveLibrary(lib)"
+            >
+              <Icon name="trash" :size="12" />
+            </button>
           </div>
           <p v-if="!libraries.length" class="faint small">还没有任何库，点右上角新建。</p>
         </div>
@@ -708,6 +735,7 @@ async function onLaunchGame() {
         <p class="note">
           游戏库直接写 <code class="mono">addonlist.txt</code>；自建库的启停只记在库内
           <code class="mono">.saferoom/state.json</code>，需要「安装到游戏」才会进 addons。
+          自建库可以在这里移除：只删应用内的记录，磁盘上的 MOD 原样留着。
         </p>
       </div>
 
@@ -1830,6 +1858,34 @@ code.mono {
 .lib-row:hover .lib-name .icon-btn,
 .lib-name .icon-btn:focus-visible {
   opacity: 1;
+}
+
+/* 移除库的小按钮挪到行尾，和「切换 / 打开」同一排。
+   常驻但压暗（它是这里唯一的删除入口，不能只在悬停时才看得见），悬停变红。 */
+.lib-row > .icon-btn {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 0.15s, color 0.15s, background 0.15s, border-color 0.15s;
+}
+
+.lib-row:hover > .icon-btn,
+.lib-row > .icon-btn:focus-visible {
+  opacity: 1;
+}
+
+.lib-row > .icon-btn:hover {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
 }
 
 .lib-name-input {
