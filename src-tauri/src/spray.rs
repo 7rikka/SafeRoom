@@ -1159,7 +1159,7 @@ mod tests {
     /// 只有互相读得通才算真的能进游戏。
     #[test]
     fn spray_vpk_roundtrips_through_vpk_parser() {
-        let dir = std::env::temp_dir().join(format!("l4d2mm-spray-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saferoom-spray-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("spray_test.vpk");
 
@@ -1184,7 +1184,7 @@ mod tests {
     /// files 模式也只写出一个 .vtf。
     #[test]
     fn without_vmt_skips_material_file() {
-        let dir = std::env::temp_dir().join(format!("l4d2mm-spray-novmt-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saferoom-spray-novmt-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1255,7 +1255,7 @@ mod tests {
     /// 「只出 VTF + VMT」：目录结构必须是 materials/spray/，且不写 addoninfo / 封面。
     #[test]
     fn write_spray_files_exports_only_texture_and_material() {
-        let dir = std::env::temp_dir().join(format!("l4d2mm-spray-files-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saferoom-spray-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let mut opts = base_opts();
@@ -1282,7 +1282,7 @@ mod tests {
     /// 动图端到端：多帧写进 VPK 再读回来，帧数、体积、VMT 代理都得对。
     #[test]
     fn animated_spray_vpk_roundtrips_with_frame_count_and_proxy() {
-        let dir = std::env::temp_dir().join(format!("l4d2mm-spray-anim-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saferoom-spray-anim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("anim.vpk");
 

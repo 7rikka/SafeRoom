@@ -2,7 +2,7 @@
 //!
 //! 一个「库」就是一个装着 .vpk 的目录。两种来源：
 //! - 游戏库：`<game>/left4dead2/addons`，启用状态就是游戏的 `addonlist.txt`
-//! - 自建库：用户指定的任意目录，启用状态存在库内 `.l4d2mm/state.json`，不影响游戏，
+//! - 自建库：用户指定的任意目录，启用状态存在库内 `.saferoom/state.json`，不影响游戏，
 //!   需要时可「安装到游戏」（复制 vpk 进 addons 并写入 addonlist）。
 
 use std::collections::BTreeMap;
@@ -14,9 +14,9 @@ use serde::Serialize;
 use crate::error::{AppError, AppResult};
 use crate::l4d2::addonlist::{AddonList, EnabledSource};
 use crate::l4d2::locator;
+use crate::mods_meta::state_dir;
 use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
 
-pub const STATE_DIR: &str = ".l4d2mm";
 const STATE_FILE: &str = "state.json";
 
 pub fn now_millis() -> u64 {
@@ -37,7 +37,7 @@ pub struct FolderState {
 
 impl FolderState {
     pub fn load(mods_dir: &Path) -> Self {
-        let path = mods_dir.join(STATE_DIR).join(STATE_FILE);
+        let path = state_dir(mods_dir).join(STATE_FILE);
         let mut map = BTreeMap::new();
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {

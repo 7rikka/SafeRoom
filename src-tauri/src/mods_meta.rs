@@ -1,4 +1,4 @@
-//! 库内附加元数据：`<库>/.l4d2mm/mods.json`。
+//! 库内附加元数据：`<库>/.saferoom/mods.json`。
 //!
 //! vpk 本身是只读的压缩包，改不了里面的 `addoninfo.txt`，所以「自定义名称」
 //! 「工坊来源」「加载优先级」「拆包分析结果」这些都得记在库旁边。
@@ -27,8 +27,34 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppResult;
 use crate::l4d2::addons::{ModAnalysis, ModEntry};
 
-pub const STATE_DIR: &str = ".l4d2mm";
+/// 库内状态目录（隐藏目录），放 `mods.json` / `lists.json` / `state.json`。
+pub const STATE_DIR: &str = ".saferoom";
+/// 旧目录名（曾用项目名）。只用于兼容读取，不再写入。
+pub const LEGACY_STATE_DIR: &str = ".l4d2mm";
 pub const META_FILE: &str = "mods.json";
+
+/// 解析库内状态目录。
+///
+/// 优先用新名；只找到旧目录时整目录改名过去（一次迁移），改不动就继续用旧的，
+/// 免得老库的启用状态、自定义名、加载顺序在改名后集体消失。
+pub fn state_dir(mods_dir: &Path) -> PathBuf {
+    let current = mods_dir.join(STATE_DIR);
+    if current.is_dir() {
+        return current;
+    }
+    let legacy = mods_dir.join(LEGACY_STATE_DIR);
+    if legacy.is_dir() {
+        if std::fs::rename(&legacy, &current).is_ok() {
+            crate::logs::info(
+                "library",
+                format!("库内状态目录已迁移：{LEGACY_STATE_DIR} → {STATE_DIR}"),
+            );
+            return current;
+        }
+        return legacy;
+    }
+    current
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -67,7 +93,7 @@ fn key(name: &str) -> String {
 
 impl MetaStore {
     pub fn load(mods_dir: &Path) -> Self {
-        let path = mods_dir.join(STATE_DIR).join(META_FILE);
+        let path = state_dir(mods_dir).join(META_FILE);
         let data = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<MetaFile>(&text).ok())
@@ -200,10 +226,20 @@ impl MetaStore {
         for mod_entry in mods.iter_mut() {
             if let Some(meta) = self.meta(&mod_entry.file_name) {
                 mod_entry.custom_title = meta.custom_title.clone();
-                mod_entry.workshop_id = meta.workshop_id.clone();
-                mod_entry.workshop_title = meta.workshop_title.clone();
-                mod_entry.published_at = meta.published_at;
-                mod_entry.workshop_description = meta.workshop_description.clone();
+                // 单条 MOD 文件夹里的 meta.json 优先级更高：库级记录里没有的字段
+                // 不要拿 `None` 把它冲掉，否则搬过目录的 MOD 会丢工坊 id。
+                if meta.workshop_id.is_some() {
+                    mod_entry.workshop_id = meta.workshop_id.clone();
+                }
+                if meta.workshop_title.is_some() {
+                    mod_entry.workshop_title = meta.workshop_title.clone();
+                }
+                if meta.published_at.is_some() {
+                    mod_entry.published_at = meta.published_at;
+                }
+                if meta.workshop_description.is_some() {
+                    mod_entry.workshop_description = meta.workshop_description.clone();
+                }
                 mod_entry.analysis = meta.analysis.clone();
                 // 自建库里下回来的工坊 mod 不在 workshop/ 目录下，
                 // 光看路径判断不出来源，得靠下载时记下的 workshop_id

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use tauri::{AppHandle, Manager};
@@ -6,6 +6,9 @@ use tauri::{AppHandle, Manager};
 use crate::downloads::DownloadManager;
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
+
+/// 旧的应用标识（曾用项目名），配置还留在 `%APPDATA%\<旧标识>` 里。
+const LEGACY_IDENTIFIER: &str = "com.l4d2.modmanager";
 
 /// 全局共享状态：配置 + 配置落盘路径 + 下载队列。
 pub struct AppState {
@@ -22,6 +25,7 @@ impl AppState {
             .unwrap_or_else(|_| PathBuf::from("."));
         let _ = std::fs::create_dir_all(&dir);
         let config_path = dir.join("settings.json");
+        migrate_legacy_config(&config_path, &dir);
         let settings = Settings::load(&config_path);
         let downloads = DownloadManager::default();
         // 并发数来自配置，重启后要还原上次的选择
@@ -60,5 +64,28 @@ impl AppState {
         };
         next.save(&self.config_path)?;
         Ok(next)
+    }
+}
+
+/// 应用标识改成 `com.saferoom.app` 后配置目录跟着变了。
+/// 新目录里还没有 `settings.json` 时，把旧标识目录下的那份拷过来，
+/// 否则升级一次库列表、代理、下载设置就全丢。只拷一份，旧目录原样留着。
+fn migrate_legacy_config(config_path: &Path, dir: &Path) {
+    if config_path.is_file() {
+        return;
+    }
+    let Some(parent) = dir.parent() else {
+        return;
+    };
+    let legacy = parent.join(LEGACY_IDENTIFIER).join("settings.json");
+    if !legacy.is_file() {
+        return;
+    }
+    match std::fs::copy(&legacy, config_path) {
+        Ok(_) => crate::logs::info(
+            "app",
+            format!("已迁移旧配置：{} → {}", legacy.display(), config_path.display()),
+        ),
+        Err(err) => crate::logs::warn("app", format!("迁移旧配置失败（{err}），按默认设置启动")),
     }
 }

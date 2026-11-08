@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
@@ -97,13 +98,39 @@ const speedText = computed(() => {
   return speed > 0 ? `${formatBytes(speed)}/s` : "";
 });
 
-const tags = computed(() => translateTags(item.value?.tags ?? [], tagLang.value));
-
 /** 工坊网页的 tag 分组标题没有中文版（`Game Content` / `Game Modes` 恒为英文） */
 const TAG_GROUP_ZH: Record<string, string> = {
   "Game Content": "游戏内容",
   "Game Modes": "游戏模式",
 };
+
+/** 单个物品右栏的标签分组：和合集同一套逻辑，网页分组优先、接口扁平标签兜底 */
+const itemTagGroups = computed(() => {
+  const it = item.value;
+  if (!it) return [];
+  if (it.tagGroups.length) {
+    return it.tagGroups.map((g) => ({
+      label: TAG_GROUP_ZH[g.label] ?? g.label,
+      tags: translateTags(g.tags, tagLang.value),
+    }));
+  }
+  const flat = translateTags(it.tags, tagLang.value);
+  return flat.length ? [{ label: "标签", tags: flat }] : [];
+});
+
+/** 物品右栏有没有东西可画（网页没抓到 + 接口也没数据时整块不出现） */
+const hasItemStats = computed(() => {
+  const it = item.value;
+  if (!it) return false;
+  return (
+    it.rating !== null ||
+    it.views > 0 ||
+    it.favorited > 0 ||
+    it.lifetimeFavorited > 0 ||
+    it.timeCreated > 0 ||
+    itemTagGroups.value.length > 0
+  );
+});
 
 /** 访客 / 收藏这类数字动辄六七位，不分组根本数不清 */
 function formatCount(n: number | null | undefined): string {
@@ -127,8 +154,7 @@ const collectionTagGroups = computed(() => {
   return flat.length ? [{ label: "标签", tags: flat }] : [];
 });
 
-/** 合集右栏有没有东西可画（网页没抓到 + 接口也没数据时整块不出现） */
-const hasCollectionStats = computed(() => {
+/** 合集右栏有没有东西可画（网页没抓到 + 接口也没数据时整块不出现） */const hasCollectionStats = computed(() => {
   const c = collection.value;
   if (!c) return false;
   return (
@@ -139,6 +165,27 @@ const hasCollectionStats = computed(() => {
     c.timeCreated > 0 ||
     collectionTagGroups.value.length > 0
   );
+});
+
+/** 合集也照样用网页中文替换（同一套规则，独立的折叠开关） */
+const showColOriginal = ref(false);
+const colHasCn = computed(() => {
+  const c = collection.value;
+  if (!c) return false;
+  const t = c.cnTitle?.trim() ?? "";
+  const d = c.cnDescription?.trim() ?? "";
+  return (!!t && t !== c.title.trim()) || (!!d && d !== c.description.trim());
+});
+const colTitle = computed(() => {
+  const c = collection.value;
+  if (!c) return "";
+  return !showColOriginal.value && c.cnTitle?.trim() ? c.cnTitle.trim() : c.title;
+});
+const colDesc = computed(() => {
+  const c = collection.value;
+  if (!c) return "";
+  if (!showColOriginal.value && c.cnDescription?.trim()) return c.cnDescription.trim();
+  return c.description;
 });
 
 /** 星级：1–5 的整数，实心星画到 rating，其余画空心 */
@@ -170,14 +217,103 @@ function valueToText(value: unknown): string {
 }
 
 
-/** 封面走的是 Steam 的 CDN，被墙/超时时别留一个破图图标 */
-const previewBroken = ref(false);
-watch(
-  () => item.value?.previewUrl,
-  () => {
-    previewBroken.value = false;
-  },
+/* ---------------- 轮播图 ---------------- */
+
+/**
+ * 轮播图：优先用网页 `rgFullScreenshotURLs` 抓到的截图（顺序就是作者排的顺序），
+ * 一张都没抓到就退回封面单图，至少别让这块空着。
+ */
+const slides = computed(() => {
+  const it = item.value;
+  if (!it) return [];
+  if (it.screenshots.length) return it.screenshots;
+  return it.previewUrl ? [it.previewUrl] : [];
+});
+const slide = ref(0);
+const brokenShots = ref<string[]>([]);
+
+function markShotBroken(url: string) {
+  if (!brokenShots.value.includes(url)) brokenShots.value.push(url);
+}
+
+/**
+ * 后端存的是去掉查询串的原始地址，同一张图有 5000px / 637×358 / 116×65 三种写法，
+ * 只差 `?imw=&imh=`，所以按显示尺寸现拼，省得存三份。
+ */
+function shotUrl(url: string, w: number, h: number): string {
+  if (!url.includes("steamusercontent.com")) return url;
+  return `${url}?imw=${w}&imh=${h}&ima=fit&impolicy=Letterbox&letterbox=false`;
+}
+
+function stepSlide(delta: number) {
+  const n = slides.value.length;
+  if (n < 2) return;
+  slide.value = (slide.value + delta + n) % n;
+}
+
+watch(slides, () => {
+  slide.value = 0;
+  brokenShots.value = [];
+});
+
+/* ---------------- 中文替换 ---------------- */
+
+/**
+ * 网页抓到中文标题/简介时直接把界面文案换掉（用户要的效果），
+ * 但保留一个「看原文」入口——作者原文里常有英文的安装说明，不能彻底丢掉。
+ */
+const showOriginal = ref(false);
+const cnTitle = computed(() => item.value?.cnTitle?.trim() ?? "");
+const cnDesc = computed(() => item.value?.cnDescription?.trim() ?? "");
+/**
+ * 只有「网页版确实和接口版不一样」才算有中文：很多物品的作者根本没给中文，
+ * 网页抓回来还是同一段英文，这时候再挂一个「已用中文」的标签就是骗人。
+ */
+const hasCn = computed(() => {
+  const it = item.value;
+  if (!it) return false;
+  return (
+    (!!cnTitle.value && cnTitle.value !== it.title.trim()) ||
+    (!!cnDesc.value && cnDesc.value !== it.description.trim())
+  );
+});
+const displayTitle = computed(() =>
+  !showOriginal.value && cnTitle.value ? cnTitle.value : (item.value?.title ?? ""),
 );
+const displayDesc = computed(() => {
+  if (!showOriginal.value && cnDesc.value) return cnDesc.value;
+  return item.value?.description || "作者没有填写简介。";
+});
+watch(item, () => {
+  showOriginal.value = false;
+});
+
+/* ---------------- 解析进度 ---------------- */
+
+/**
+ * 解析一次要串好几个跨境请求（接口 → 作者 → 网页），全在后台跑，
+ * 界面上不给反馈就会被当成卡住。后端每进一段就发一条 `workshop://progress`。
+ */
+const progressText = ref("");
+let unlistenProgress: UnlistenFn | null = null;
+void listen<string>("workshop://progress", (event) => {
+  progressText.value = event.payload;
+})
+  .then((fn) => {
+    unlistenProgress = fn;
+  })
+  .catch(() => {
+    /* 浏览器预览模式没有 Tauri 事件，忽略 */
+  });
+onUnmounted(() => {
+  unlistenProgress?.();
+});
+
+/** 从「所属合集」直接跳过去解析，不用用户再复制一遍链接 */
+function openCollection(id: string) {
+  void resolve(`https://steamcommunity.com/workshop/filedetails/?id=${id}`);
+}
+
 
 const samples = [
   { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=3830961032", label: "id=3830961032" },
@@ -192,10 +328,14 @@ async function resolve(text?: string) {
   input.value = value;
   loading.value = true;
   error.value = null;
+  progressText.value = "正在解析链接…";
   item.value = null;
   collection.value = null;
   picked.value = [];
   brokenCovers.value = [];
+  slide.value = 0;
+  showOriginal.value = false;
+  showColOriginal.value = false;
   try {
     const found = await api.workshopResolve(value);
     if (found.kind === "collection") {
@@ -211,6 +351,7 @@ async function resolve(text?: string) {
     error.value = toMessage(err);
   } finally {
     loading.value = false;
+    progressText.value = "";
   }
 }
 
@@ -346,6 +487,9 @@ function openInSteam(id: string) {
         <button v-for="s in samples" :key="s.url" class="sample" @click="resolve(s.url)">
           {{ s.label }}
         </button>
+        <span v-if="progressText" class="progress-hint">
+          <Icon name="refresh" :size="12" class="spin" />{{ progressText }}
+        </span>
       </div>
     </div>
 
@@ -355,58 +499,143 @@ function openInSteam(id: string) {
       <button class="link" @click="emit('goto', 'settings')">配置代理</button>
     </div>
 
-    <!-- 解析结果：让卡片吃满内容宽度 -->
+    <!-- 解析结果：封面 + 标题/简介 + 右栏统计，和合集卡片一套版式 -->
     <article v-if="item" class="item card">
-      <div class="thumb">
-        <div class="thumb-frame">
+      <!-- 轮播：顺序来自网页 rgFullScreenshotURLs；一张都没抓到就退回封面单图 -->
+      <div v-if="slides.length" class="gallery">
+        <div class="gal-stage">
           <img
-            v-if="item.previewUrl && !previewBroken"
-            :src="item.previewUrl"
-            :alt="item.title"
-            @error="previewBroken = true"
+            v-if="!brokenShots.includes(slides[slide])"
+            :src="shotUrl(slides[slide], 1280, 720)"
+            :alt="`${displayTitle} 预览图 ${slide + 1}`"
+            @error="markShotBroken(slides[slide])"
           />
-          <div v-else class="thumb-fallback"><Icon name="store" :size="42" /></div>
+          <div v-else class="thumb-fallback"><Icon name="image" :size="30" /></div>
           <span class="badge">WORKSHOP</span>
+          <template v-if="slides.length > 1">
+            <button class="gal-nav prev" title="上一张" @click="stepSlide(-1)">‹</button>
+            <button class="gal-nav next" title="下一张" @click="stepSlide(1)">›</button>
+            <span class="gal-count">{{ slide + 1 }} / {{ slides.length }}</span>
+          </template>
+        </div>
+        <div v-if="slides.length > 1" class="gal-thumbs">
+          <button
+            v-for="(s, i) in slides"
+            :key="s"
+            class="gal-thumb"
+            :class="{ on: i === slide }"
+            title="点击切换"
+            @click="slide = i"
+          >
+            <img :src="shotUrl(s, 116, 65)" alt="" loading="lazy" />
+          </button>
         </div>
       </div>
 
-      <div class="item-body">
-        <div class="item-head">
-          <h2 class="title">{{ item.title }}</h2>
-          <span class="id mono">#{{ item.id }}</span>
-        </div>
-
-        <div class="chips">
-          <span class="chip author" :title="authorHint(item)">
-            <Icon name="user" :size="11" />{{ authorLabel(item) }}
-          </span>
-          <span class="chip"><Icon name="box" :size="11" />{{ formatBytes(item.fileSize) }}</span>
-          <span v-if="item.filename" class="chip mono">{{ item.filename }}</span>
-          <span class="chip"><Icon name="clock" :size="11" />{{ formatDate(item.timeUpdated) }} 更新</span>
-          <span class="chip">{{ formatCount(item.subscriptions) }} 订阅</span>
-          <span class="chip">{{ formatCount(item.views) }} 访客</span>
-          <span class="chip">{{ formatCount(item.favorited) }} 收藏</span>
-          <span v-if="item.rating !== null" class="chip rating" :title="`${item.rating} / 5 星`">
-            <span class="stars"><span v-for="(on, i) in stars(item.rating)" :key="i" :class="{ on }">★</span></span>
-            {{ item.ratingCount !== null ? `${formatCount(item.ratingCount)} 个评价` : "已评级" }}
-          </span>
-          <span v-if="item.banned" class="chip danger"><Icon name="alert" :size="11" />已被封禁</span>
-        </div>
-
-        <div v-if="tags.length" class="tags">
-          <span v-for="tag in tags" :key="tag" class="tag">{{ tag }}</span>
-        </div>
-
-        <p class="desc">{{ item.description || "作者没有填写简介。" }}</p>
-
-        <div v-if="item.cnTitle || item.cnDescription" class="cn-box">
-          <div class="cn-head">
-            <Icon name="external" :size="13" />
-            <span>工坊中文（来自 steamcommunity.com 网页）</span>
-            <span class="cn-badge">中文</span>
+      <div class="item-top">
+        <div class="item-meta">
+          <div class="item-head">
+            <h2 class="title">{{ displayTitle }}</h2>
+            <span class="id mono">#{{ item.id }}</span>
           </div>
-          <h3 v-if="item.cnTitle" class="cn-title">{{ item.cnTitle }}</h3>
-          <p class="cn-desc">{{ item.cnDescription }}</p>
+
+          <div v-if="hasCn" class="cn-switch">
+            <span class="cn-tag">中文</span>
+            <span class="faint">已用工坊网页的中文文案</span>
+            <button class="link" @click="showOriginal = !showOriginal">
+              {{ showOriginal ? "显示中文" : "看原文" }}
+            </button>
+          </div>
+
+          <div class="chips">
+            <span class="chip author" :title="authorHint(item)">
+              <Icon name="user" :size="11" />{{ authorLabel(item) }}
+            </span>
+            <span class="chip"><Icon name="box" :size="11" />{{ formatBytes(item.fileSize) }}</span>
+            <span v-if="item.filename" class="chip mono">{{ item.filename }}</span>
+            <span class="chip">{{ formatCount(item.subscriptions) }} 订阅</span>
+            <span v-if="item.banned" class="chip danger"><Icon name="alert" :size="11" />已被封禁</span>
+          </div>
+
+          <p class="desc">{{ displayDesc }}</p>
+        </div>
+
+        <!-- 右栏：和工坊页右侧一致（评分 / 访客 / 收藏 / 分类 / 时间） -->
+        <aside v-if="hasItemStats" class="col-stats">
+          <div v-if="item.rating !== null" class="stat-block stat-rating">
+            <span class="stars" :title="`${item.rating} / 5 星`">
+              <span v-for="(on, i) in stars(item.rating)" :key="i" :class="{ on }">★</span>
+            </span>
+            <span class="rating-count">
+              {{ item.ratingCount !== null ? `${formatCount(item.ratingCount)} 个评价` : "已评级" }}
+            </span>
+          </div>
+
+          <div
+            v-if="item.views || item.favorited || item.lifetimeFavorited"
+            class="stat-block"
+          >
+            <div v-if="item.views" class="stat-row">
+              <span class="stat-num">{{ formatCount(item.views) }}</span>
+              <span class="stat-label">不重复访客数</span>
+            </div>
+            <div v-if="item.favorited" class="stat-row">
+              <span class="stat-num">{{ formatCount(item.favorited) }}</span>
+              <span class="stat-label">当前收藏人数</span>
+            </div>
+            <div v-if="item.lifetimeFavorited" class="stat-row">
+              <span class="stat-num">{{ formatCount(item.lifetimeFavorited) }}</span>
+              <span class="stat-label">不重复收藏总计</span>
+            </div>
+          </div>
+
+          <div v-if="itemTagGroups.length" class="stat-block">
+            <div v-for="g in itemTagGroups" :key="g.label" class="stat-tag">
+              <span class="stat-tag-label">{{ g.label }}：</span>
+              <span class="stat-tag-val">{{ g.tags.join("、") }}</span>
+            </div>
+          </div>
+
+          <div v-if="item.timeCreated || item.timeUpdated" class="stat-block">
+            <div v-if="item.timeCreated" class="stat-row stat-row-date">
+              <span class="stat-label">发表于</span>
+              <span class="stat-date">{{ formatDate(item.timeCreated) }}</span>
+            </div>
+            <div v-if="item.timeUpdated" class="stat-row stat-row-date">
+              <span class="stat-label">更新日期</span>
+              <span class="stat-date">{{ formatDate(item.timeUpdated) }}</span>
+            </div>
+          </div>
+
+          <p v-if="item.rating === null && !item.tagGroups.length" class="stat-hint">
+            评分 / 标签分组来自工坊网页，本次没抓到（检查「设置 → 网络代理」）
+          </p>
+        </aside>
+      </div>
+
+      <div class="item-rest">
+        <!-- 所属合集：网页底部「在 N 个合集中」那块，点一下直接解析过去 -->
+        <div v-if="item.parentCollections.length" class="parents">
+          <div class="parents-head">
+            <Icon name="layers" :size="13" />
+            <span>这件物品出现在 {{ item.parentCollections.length }} 个合集里</span>
+          </div>
+          <div class="parent-list">
+            <button
+              v-for="p in item.parentCollections"
+              :key="p.id"
+              class="parent"
+              :title="`解析合集 #${p.id}`"
+              @click="openCollection(p.id)"
+            >
+              <span class="parent-name">{{ p.title }}</span>
+              <span v-if="p.itemCount" class="parent-meta">{{ p.itemCount }} 个物品</span>
+              <span v-if="p.rating" class="parent-stars" :title="`${p.rating} / 5 星`">
+                {{ "★".repeat(p.rating) }}
+              </span>
+              <span class="parent-go">打开 ›</span>
+            </button>
+          </div>
         </div>
 
         <div v-if="item.localState" class="local">
@@ -496,15 +725,22 @@ function openInSteam(id: string) {
         </div>
         <div class="col-meta">
           <div class="item-head">
-            <h2 class="title">{{ collection.title }}</h2>
+            <h2 class="title">{{ colTitle }}</h2>
             <span class="id mono">#{{ collection.id }}</span>
+          </div>
+          <div v-if="colHasCn" class="cn-switch">
+            <span class="cn-tag">中文</span>
+            <span class="faint">已用工坊网页的中文文案</span>
+            <button class="link" @click="showColOriginal = !showColOriginal">
+              {{ showColOriginal ? "显示中文" : "看原文" }}
+            </button>
           </div>
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
             <span class="chip"><Icon name="box" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
             <span class="chip">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
           </div>
-          <p v-if="collection.description" class="desc">{{ collection.description }}</p>
+          <p v-if="colDesc" class="desc">{{ colDesc }}</p>
         </div>
 
         <!-- 右栏：和工坊页右侧一致（评分 / 访客 / 收藏 / 分类 / 时间） -->
@@ -724,10 +960,25 @@ function openInSteam(id: string) {
 .samples {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px dashed var(--border);
+}
+
+/* 解析进度：贴在「试试：」这一行右边，让人知道后台在跑而不是卡住 */
+.progress-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.progress-hint .spin {
+  color: var(--accent);
 }
 
 .sample {
@@ -747,40 +998,121 @@ function openInSteam(id: string) {
 /* ---------- 结果卡片 ---------- */
 
 .item {
-  display: grid;
-  grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
-  gap: 0;
+  display: block;
   overflow: hidden;
   padding: 0;
   margin-bottom: 16px;
-  align-items: stretch;
 }
 
-/* 工坊封面是方图（Steam 的网格也是按方形裁的），按 1:1 显示才对得上。
-   注意别把 aspect-ratio 直接挂在 grid item 上：它会被拉伸到行高，
-   然后按 1:1 反推出一个比轨道更宽的宽度，把右边的文字盖住。 */
-.thumb {
+/* ---------- 轮播（网页截图） ---------- */
+
+.gallery {
+  border-bottom: 1px solid var(--border);
+  /* 整条带子用封面底色：图按 16:9 居中放，两侧留白看着是「画框」而不是漏白 */
+  background: var(--thumb-bg);
+}
+
+/* 用 contain 而不是 cover：截图里有文字/UI，裁掉上下就没法看了。
+   宽度限 680：再宽就得靠高度换比例，卡片会被顶得很长。
+   注意必须给 width，单靠 aspect-ratio + max-height 算出来的宽度会缩水一半。 */
+.gal-stage {
+  position: relative;
+  width: min(100%, 680px);
+  margin-inline: auto;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+}
+
+.gal-stage > img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.gal-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
-  background: var(--thumb-bg);
-  border-right: 1px solid var(--border);
-  overflow: hidden;
+  padding: 0 0 3px;
+  border-radius: 50%;
+  border: 1px solid var(--img-badge-info-border);
+  background: var(--img-badge-info-bg);
+  color: var(--img-badge-info-text);
+  font-size: 19px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.55;
+  backdrop-filter: blur(6px);
+  transition: opacity 0.15s;
 }
 
-.thumb-frame {
-  position: relative;
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  overflow: hidden;
+.gal-nav.prev {
+  left: 10px;
 }
 
-.thumb img {
+.gal-nav.next {
+  right: 10px;
+}
+
+.gal-stage:hover .gal-nav {
+  opacity: 1;
+}
+
+.gal-count {
   position: absolute;
-  inset: 0;
+  right: 10px;
+  bottom: 10px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--img-badge-info-text);
+  background: var(--img-badge-info-bg);
+  border: 1px solid var(--img-badge-info-border);
+  backdrop-filter: blur(6px);
+}
+
+.gal-thumbs {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+}
+
+.gal-thumb {
+  flex: 0 0 auto;
+  width: 78px;
+  height: 44px;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--fill);
+  cursor: pointer;
+  opacity: 0.62;
+  transition: opacity 0.15s, border-color 0.15s;
+}
+
+.gal-thumb img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
+}
+
+.gal-thumb:hover {
+  opacity: 1;
+}
+
+.gal-thumb.on {
+  opacity: 1;
+  border-color: var(--accent);
 }
 
 .thumb-fallback {
@@ -806,11 +1138,21 @@ function openInSteam(id: string) {
   backdrop-filter: blur(6px);
 }
 
-.item-body {
-  padding: 16px 20px 18px;
+/* 上排：文案 + 右栏统计；下排：合集 / 队列 / 操作 */
+.item-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(186px, 228px);
+  gap: 18px;
+  align-items: start;
+  padding: 16px 20px 0;
+}
+
+.item-meta {
   min-width: 0;
-  display: flex;
-  flex-direction: column;
+}
+
+.item-rest {
+  padding: 0 20px 18px;
 }
 
 .item-head {
@@ -902,49 +1244,96 @@ function openInSteam(id: string) {
   line-height: 1.5;
 }
 
-/* ---------- 工坊中文 / 全部字段 ---------- */
-.cn-box {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--accent-line);
-  background: var(--accent-soft);
-}
-
-.cn-head {
+/* ---------- 中文替换 / 所属合集 / 全部字段 ---------- */
+.cn-switch {
   display: flex;
   align-items: center;
   gap: 6px;
+  margin-top: 7px;
   font-size: 11px;
-  color: var(--text-dim);
-  margin-bottom: 6px;
+  color: var(--text-3);
 }
 
-.cn-badge {
-  margin-left: auto;
-  padding: 0 7px;
-  border-radius: 999px;
-  background: var(--accent);
-  color: var(--accent-text);
+.cn-tag {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 4px;
   font-size: 10px;
   font-weight: 600;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
 }
 
-.cn-title {
-  margin: 0 0 4px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
+.parents {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--fill-soft);
 }
 
-.cn-desc {
-  margin: 0;
-  font-size: 12px;
-  line-height: 1.7;
+.parents-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
   color: var(--text-2);
-  white-space: pre-wrap;
-  max-height: 180px;
-  overflow-y: auto;
+}
+
+.parent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.parent {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.parent:hover {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.parent-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.parent-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.parent-stars {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--warn);
+  letter-spacing: 0.5px;
+}
+
+.parent-go {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--accent-text);
 }
 
 .all-fields {
@@ -1489,17 +1878,9 @@ function openInSteam(id: string) {
 }
 
 @media (max-width: 1080px) {
-  .item {
-    grid-template-columns: 1fr;
-  }
-
-  .thumb {
-    border-right: none;
-    border-bottom: 1px solid var(--border);
-  }
-
-  .thumb-frame {
-    aspect-ratio: 16 / 9;
+  /* 窄窗口：统计栏落到文案下面，别把标题挤成一条竖线 */
+  .item-top {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .col-cover-lg {

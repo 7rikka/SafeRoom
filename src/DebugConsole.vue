@@ -13,13 +13,54 @@ import type { DebugLogLine } from "@/types";
 
 const LEVELS = [
   { key: "all", label: "全部" },
-  { key: "http", label: "HTTP" },
+  { key: "http", label: "网络请求" },
   { key: "error", label: "错误" },
   { key: "warn", label: "警告" },
   { key: "net", label: "网络" },
   { key: "cmd", label: "调用" },
   { key: "info", label: "信息" },
 ] as const;
+
+/**
+ * 日志里的等级 / 来源都是英文短名（后端枚举值，也用于 CSS 类名），
+ * 但窗口是给中文用户看的，显示时统一翻译一遍；筛选、导出仍按原始值走。
+ */
+const LEVEL_ZH: Record<string, string> = {
+  info: "信息",
+  net: "网络",
+  cmd: "操作",
+  warn: "警告",
+  error: "错误",
+};
+
+const TARGET_ZH: Record<string, string> = {
+  ui: "界面",
+  http: "请求",
+  workshop: "工坊",
+  download: "下载",
+  scan: "扫描",
+  mods: "MOD",
+  lists: "清单",
+  library: "库",
+  vpk: "VPK",
+  servers: "服务器",
+  deeplink: "深链",
+  notify: "提醒",
+  debug: "调试",
+  app: "应用",
+  spray: "喷漆",
+  settings: "设置",
+  vtf: "VTF",
+  steam: "Steam",
+};
+
+function levelLabel(level: string): string {
+  return LEVEL_ZH[level] ?? level;
+}
+
+function targetLabel(target: string): string {
+  return TARGET_ZH[target] ?? target;
+}
 
 const lines = ref<DebugLogLine[]>([]);
 const filter = ref<(typeof LEVELS)[number]["key"]>("all");
@@ -72,10 +113,13 @@ const visible = computed(() => {
       return false;
     }
     if (!kw) return true;
+    // 中文标签也参与搜索：用户看到的是「下载 / 警告」，不会去搜 download / warn
     return (
       line.message.toLowerCase().includes(kw) ||
       line.target.toLowerCase().includes(kw) ||
-      line.level.toLowerCase().includes(kw)
+      line.level.toLowerCase().includes(kw) ||
+      targetLabel(line.target).includes(kw) ||
+      levelLabel(line.level).includes(kw)
     );
   });
 });
@@ -132,7 +176,7 @@ async function onClear() {
 
 async function onCopy() {
   const text = visible.value
-    .map((l) => `${timeOf(l.at)} [${l.level}] ${l.target} · ${l.message}`)
+    .map((l) => `${timeOf(l.at)} [${levelLabel(l.level)}] ${targetLabel(l.target)} · ${l.message}`)
     .join("\n");
   await writeClipboard(text);
 }
@@ -142,7 +186,7 @@ const copiedSeq = ref<number | null>(null);
 let copiedTimer: number | null = null;
 
 async function copyLine(line: DebugLogLine) {
-  await writeClipboard(`${timeOf(line.at)} [${line.level}] ${line.target} · ${line.message}`);
+  await writeClipboard(`${timeOf(line.at)} [${levelLabel(line.level)}] ${targetLabel(line.target)} · ${line.message}`);
   copiedSeq.value = line.seq;
   if (copiedTimer !== null) window.clearTimeout(copiedTimer);
   copiedTimer = window.setTimeout(() => {
@@ -181,7 +225,7 @@ async function onExport() {
     "",
   ].join("\n");
   const body = visible.value
-    .map((l) => `${timeOf(l.at)} [${l.level}] ${l.target} · ${l.message}`)
+    .map((l) => `${timeOf(l.at)} [${levelLabel(l.level)}] ${targetLabel(l.target)} · ${l.message}`)
     .join("\n");
   try {
     const path = await api.debugExport(`debug-${stamp()}.log`, `${header}${body}\n`);
@@ -294,8 +338,8 @@ onBeforeUnmount(() => {
       <p v-if="!visible.length" class="empty">还没有日志。在主窗口里操作一下试试。</p>
       <div v-for="line in visible" :key="line.seq" class="row" :class="line.level">
         <span class="time">{{ timeOf(line.at) }}</span>
-        <span class="badge">{{ line.level }}</span>
-        <span class="target">{{ line.target }}</span>
+        <span class="badge">{{ levelLabel(line.level) }}</span>
+        <span class="target">{{ targetLabel(line.target) }}</span>
         <span class="msg">{{ line.message }}</span>
         <button
           class="copy-row"

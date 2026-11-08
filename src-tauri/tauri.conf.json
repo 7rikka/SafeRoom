@@ -3,7 +3,7 @@
   "productName": "SafeRoom",
   "mainBinaryName": "SafeRoom",
   "version": "0.0.1",
-  "identifier": "com.l4d2.modmanager",
+  "identifier": "com.saferoom.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",

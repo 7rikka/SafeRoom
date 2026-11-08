@@ -142,7 +142,7 @@ export interface ListItem {
   workshopId: string | null;
 }
 
-/** 一个 MOD 清单（库内 `.l4d2mm/lists.json`） */
+/** 一个 MOD 清单（库内 `.saferoom/lists.json`） */
 export interface ModList {
   id: string;
   name: string;
@@ -274,6 +274,19 @@ export interface WorkshopItem {
   cnTitle: string | null;
   /** 工坊网页抓到的中文简介（纯文本） */
   cnDescription: string | null;
+  /** 工坊页顶部轮播的截图地址（已去掉查询串，按显示尺寸自己拼 imw/imh） */
+  screenshots: string[];
+  /** 这件物品被收进了哪些合集 */
+  parentCollections: ParentCollection[];
+}
+
+/** 物品所属的合集（工坊页底部「在 X 的 N 个合集中」那一块） */
+export interface ParentCollection {
+  id: string;
+  title: string;
+  /** 合集里有多少件物品，网页没写就是 null */
+  itemCount: number | null;
+  rating: number | null;
 }
 
 /** 工坊合集：一堆物品的收藏夹，本身不是可下载的文件 */
@@ -298,6 +311,8 @@ export interface WorkshopCollection {
   tags: string[];
   cnTitle: string | null;
   cnDescription: string | null;
+  /** 工坊页顶部轮播的截图地址（合集页通常只有封面，可能为空） */
+  screenshots: string[];
   /** 按作者排好的子项 */
   items: WorkshopItem[];
 }

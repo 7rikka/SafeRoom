@@ -1,4 +1,4 @@
-//! 库内 MOD 清单：`<库>/.l4d2mm/lists.json`。
+//! 库内 MOD 清单：`<库>/.saferoom/lists.json`。
 //!
 //! 一个库可以有任意多个清单（「战役必装」「对抗服务器用」…），每个清单只记录
 //! **文件名引用**，不复制、不移动 vpk 本体。所以：
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
-use crate::mods_meta::STATE_DIR;
+use crate::mods_meta::state_dir;
 
 pub const LISTS_FILE: &str = "lists.json";
 /// 单个清单最多装多少个 MOD（防手抖，也保证分享码短到能塞进二维码）
@@ -109,7 +109,7 @@ fn now_millis() -> u64 {
 
 impl ListStore {
     pub fn load(mods_dir: &Path) -> Self {
-        let path = mods_dir.join(STATE_DIR).join(LISTS_FILE);
+        let path = state_dir(mods_dir).join(LISTS_FILE);
         let data = std::fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<ListsFile>(&text).ok())

@@ -275,6 +275,14 @@ const demoWorkshopItem: WorkshopItem = {
   },
   cnTitle: "L4D2 HD 天空盒合集",
   cnDescription: "替换全部官方地图的天空盒，4K 分辨率。",
+  screenshots: [
+    "https://images.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A53",
+    "https://images.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A54",
+    "https://images.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A55",
+  ],
+  parentCollections: [
+    { id: "2927240371", title: "Silent Hill 1 for L4D2", itemCount: 4, rating: 5 },
+  ],
 };
 
 /** 演示合集：浏览器模式下贴 2927240371 就能看到合集长什么样 */
@@ -298,6 +306,7 @@ const demoCollection: WorkshopCollection = {
   tags: ["Campaigns", "Single Player", "Co-op", "Realism"],
   cnTitle: null,
   cnDescription: null,
+  screenshots: [],
   items: ["第 1 部分", "第 2 部分", "第 3 部分", "第 4 部分"].map((part, index) => ({
     ...demoWorkshopItem,
     id: `29272314${10 + index}`,
@@ -413,7 +422,7 @@ export const mockApi = {
       location,
       appVersion: "0.1.0-demo",
       platform: "browser",
-      configPath: "%APPDATA%\\com.l4d2.modmanager\\settings.json",
+      configPath: "%APPDATA%\\com.saferoom.app\\settings.json",
     };
   },
 
@@ -1305,7 +1314,7 @@ export const mockApi = {
 
   async debugExport(fileName: string, _content: string): Promise<string> {
     await delay(120);
-    return `C:\\\\Users\\\\demo\\\\.l4d2mm\\\\logs\\\\${fileName}`;
+    return `C:\\\\Users\\\\demo\\\\.saferoom\\\\logs\\\\${fileName}`;
   },
 
   async probeNetwork(): Promise<ProbeResult> {

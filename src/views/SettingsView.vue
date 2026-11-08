@@ -533,7 +533,7 @@ async function onProbe() {
 
         <p class="note">
           游戏库直接写 <code class="mono">addonlist.txt</code>；自建库的启停只记在库内
-          <code class="mono">.l4d2mm/state.json</code>，需要「安装到游戏」才会进 addons。
+          <code class="mono">.saferoom/state.json</code>，需要「安装到游戏」才会进 addons。
         </p>
       </div>
 

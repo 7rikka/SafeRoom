@@ -895,8 +895,8 @@ pub fn list_reorder(
 
 /// 删除某个 MOD。
 ///
-/// 文件丢进**系统回收站**（可恢复），同时清掉：启停状态（`addonlist.txt` / `.l4d2mm/state.json`）、
-/// 库内元数据（`.l4d2mm/mods.json`）、所有清单里的引用。返回删除后的最新 MOD 列表。
+/// 文件丢进**系统回收站**（可恢复），同时清掉：启停状态（`addonlist.txt` / `.saferoom/state.json`）、
+/// 库内元数据（`.saferoom/mods.json`）、所有清单里的引用。返回删除后的最新 MOD 列表。
 #[tauri::command]
 pub fn mod_delete(
     state: State<'_, AppState>,
@@ -927,7 +927,7 @@ pub fn mod_delete(
         ))
     })?;
 
-    // 第二步：清启停状态（游戏库改写 addonlist.txt，自建库改写 .l4d2mm/state.json）
+    // 第二步：清启停状态（游戏库改写 addonlist.txt，自建库改写 .saferoom/state.json）
     ctx.enabled.remove(&file_name);
     if let Err(e) = ctx.enabled.save() {
         // 文件已经进回收站了，这里失败只告警，不再回滚（用户能在回收站找回）
@@ -1275,7 +1275,7 @@ pub struct ServerDetail {
 
 #[tauri::command]
 pub async fn server_detail(addr: String) -> AppResult<ServerDetail> {
-    logs::info("servers", format!("server_detail · {addr}"));
+    logs::info("servers", format!("查询服务器详情 · {addr}"));
     tauri::async_runtime::spawn_blocking(move || -> AppResult<ServerDetail> {
         let info = servers::query(&addr, std::time::Duration::from_millis(1800))?;
         let (players, players_error) = match servers::query_players(
@@ -1310,7 +1310,7 @@ pub async fn server_detail(addr: String) -> AppResult<ServerDetail> {
 
 #[tauri::command]
 pub async fn servers_query(addrs: Vec<String>) -> AppResult<Vec<ServerInfo>> {
-    logs::info("servers", format!("servers_query · {}", addrs.join(", ")));
+    logs::info("servers", format!("查询服务器列表 · {}", addrs.join(", ")));
     tauri::async_runtime::spawn_blocking(move || {
         let parsed: Vec<std::net::SocketAddr> = addrs
             .iter()

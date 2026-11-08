@@ -24,6 +24,8 @@ use crate::settings::{Settings, MAX_DOWNLOAD_THREADS};
 
 /// L4D2 的 app id
 pub const APP_ID: &str = "550";
+/// 请求 Steam 时带的 UA：产品名 + 版本，方便对面日志里认出是谁在拉
+const USER_AGENT: &str = concat!("saferoom/", env!("CARGO_PKG_VERSION"));
 const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 /// 合集（collection）走另一个接口：物品接口对合集只会返回它自己的封面图。
 const COLLECTION_URL: &str =
@@ -87,6 +89,22 @@ pub struct WorkshopItem {
     pub cn_title: Option<String>,
     /// 工坊网页里抓到的中文简介（已转纯文本）。
     pub cn_description: Option<String>,
+    /// 工坊页顶部轮播里的预览图（不带查询串的原始地址，前端按需拼尺寸）。
+    pub screenshots: Vec<String>,
+    /// 这件物品被收进了哪些合集（网页底部「在 X 的 N 个合集中」）。
+    pub parent_collections: Vec<ParentCollection>,
+}
+
+/// 物品所属的合集（网页里能直接点进去的那种）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParentCollection {
+    pub id: String,
+    pub title: String,
+    /// 合集里有多少件物品，取不到为 `None`
+    pub item_count: Option<u64>,
+    /// 合集星级（1–5），网页没给评分时为 `None`
+    pub rating: Option<u8>,
 }
 
 /// 工坊合集（collection）：一堆物品的收藏夹，本身不是可下载的东西。
@@ -114,6 +132,8 @@ pub struct WorkshopCollection {
     /// 工坊网页抓到的中文标题 / 简介（取不到为 `None`）
     pub cn_title: Option<String>,
     pub cn_description: Option<String>,
+    /// 工坊页顶部轮播的预览图（合集页通常只有封面，可能为空）
+    pub screenshots: Vec<String>,
     /// 按作者排的顺序（`sortorder`）
     pub items: Vec<WorkshopItem>,
 }
@@ -344,7 +364,7 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
-        .user_agent("l4d2-mod-manager/0.1");
+        .user_agent(USER_AGENT);
 
     if let Some(url) = resolve_proxy(proxy)? {
         let parsed = ureq::Proxy::new(&url)
@@ -647,7 +667,7 @@ pub fn probe(settings: &Settings) -> ProbeResult {
         }
         // 网络已经通了，只是这次请求被拒（400/403/429…）
         Err(ureq::Error::Status(code, _)) => {
-            crate::logs::warn("http", format!("← {} {}", code, status_text(code)));
+            crate::logs::warn("http", format!("← 响应 {} {}", code, status_text(code)));
             format!("Steam 接口可达（HTTP {code}）")
         }
         Err(err) => {
@@ -742,7 +762,7 @@ fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json
     let mut json: Option<serde_json::Value> = None;
     for attempt in 0..2 {
         // 调试窗口里要能看到「到底发了什么、回来什么」，所以把请求/响应都记下来
-        crate::logs::net("http", format!("→ POST {API_URL}"));
+        crate::logs::net("http", format!("→ 请求物品接口 POST {API_URL}"));
         crate::logs::net(
             "http",
             format!("  入参 · itemcount={} · {}（表单编码）", ids.len(), ids.join(",")),
@@ -849,6 +869,7 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     };
     crate::logs::net("workshop", format!("代理：{proxy_desc}"));
     crate::logs::net("workshop", format!("解析物品 id={id}"));
+    crate::logs::progress("正在请求工坊接口（物品详情）…");
     let detail = detail_json(id, settings)?;
     let title = detail.get("title").and_then(|v| v.as_str()).unwrap_or("?");
     crate::logs::net("workshop", format!("接口返回：{title}"));
@@ -860,6 +881,7 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .to_string();
     // 作者名要再打一次接口，本地状态要读磁盘，这两件事留在 fetch 里；
     // 剩下的字段映射是纯函数，方便离线测（尤其是 file_size 和时间戳的单位坑）。
+    crate::logs::progress("正在获取作者昵称…");
     let author_name = fetch_author_name(&author_steam_id, settings.proxy.as_deref());
     match &author_name {
         Some(name) => crate::logs::info("workshop", format!("作者：{name}（{author_steam_id}）")),
@@ -880,12 +902,15 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 抓不到就保持 None，界面回退到接口标题/简介。
     // 顺带把接口没有的东西也抠出来：星级、评价数、tag 分组。
     if let Some(token) = language_token(&settings.workshop_language) {
+        crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图）…");
         if let Some(page) = scrape_page(id, token, settings.proxy.as_deref()) {
             item.cn_title = page.cn_title;
             item.cn_description = page.cn_description;
             item.rating = page.rating;
             item.rating_count = page.rating_count;
             item.tag_groups = page.tag_groups;
+            item.screenshots = page.screenshots;
+            item.parent_collections = page.parent_collections;
             crate::logs::info(
                 "workshop",
                 format!("抓到工坊中文标题：{}", item.cn_title.as_deref().unwrap_or("-")),
@@ -960,6 +985,7 @@ fn fetch_collection(
     children: &[String],
     settings: &Settings,
 ) -> AppResult<WorkshopCollection> {
+    crate::logs::progress("正在请求工坊接口（合集信息）…");
     let head = detail_json(id, settings)?;
     let title = head
         .get("title")
@@ -969,9 +995,15 @@ fn fetch_collection(
     crate::logs::info("workshop", format!("合集「{title}」共 {} 个物品", children.len()));
 
     let mut items = Vec::with_capacity(children.len());
+    let mut loaded = 0;
     for batch in children.chunks(DETAILS_PER_CALL) {
+        crate::logs::progress(format!(
+            "正在获取合集子项详情 {loaded}/{}…",
+            children.len()
+        ));
         let details = details_json(batch, settings)?;
         for child in batch {
+            loaded += 1;
             let matched = details
                 .iter()
                 .find(|d| d.get("publishedfileid").and_then(|v| v.as_str()) == Some(child.as_str()));
@@ -1003,6 +1035,7 @@ fn fetch_collection(
     // 抓不到（没代理、被墙、结构变了）就保持空，界面自动隐藏这些块。
     let mut page = PageScrape::default();
     if let Some(token) = language_token(&settings.workshop_language) {
+        crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图）…");
         if let Some(found) = scrape_page(id, token, settings.proxy.as_deref()) {
             page = found;
         }
@@ -1045,6 +1078,7 @@ fn fetch_collection(
         tags,
         cn_title: page.cn_title,
         cn_description: page.cn_description,
+        screenshots: page.screenshots,
         items,
     })
 }
@@ -1165,6 +1199,8 @@ pub struct PageScrape {
     pub rating: Option<u8>,
     pub rating_count: Option<u64>,
     pub tag_groups: Vec<TagGroup>,
+    pub screenshots: Vec<String>,
+    pub parent_collections: Vec<ParentCollection>,
 }
 
 impl PageScrape {
@@ -1175,7 +1211,122 @@ impl PageScrape {
             && self.rating.is_none()
             && self.rating_count.is_none()
             && self.tag_groups.is_empty()
+            && self.screenshots.is_empty()
+            && self.parent_collections.is_empty()
     }
+}
+
+/// 轮播图地址：网页把真图藏在 `rgFullScreenshotURLs` 数组里（顺序就是轮播顺序），
+/// 缩略图目录里的 `<img src>` 全是 `trans.gif` 占位，不能直接用。
+///
+/// 返回**去掉查询串**的地址：同一张图有 5000px / 637×358 / 116×65 三种写法，
+/// 只差 `?imw=&imh=&ima=&impolicy=...`，前端按显示尺寸自己拼，省得存三份。
+fn parse_screenshots(html: &str) -> Vec<String> {
+    /// 工坊一页最多挂十几张，留个上限防止结构变化时吃满内存
+    const MAX: usize = 24;
+
+    let block = if let Some(i) = html.find("rgFullScreenshotURLs") {
+        let end = html[i..].find("];").map(|e| i + e).unwrap_or(html.len());
+        &html[i..end]
+    } else if let Some(i) = html.find("rgScreenshotURLs") {
+        let end = html[i..].find("};").map(|e| i + e).unwrap_or(html.len());
+        &html[i..end]
+    } else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = block[pos..].find("https://images.steamusercontent.com/ugc/") {
+        let start = pos + rel;
+        // 地址后面紧跟 JS 字符串的收尾单引号
+        let end = block[start..].find('\'').map(|e| start + e).unwrap_or(block.len());
+        let raw = &block[start..end];
+        let base = raw.split('?').next().unwrap_or(raw).trim_end_matches('\\');
+        if base.len() > 40 && !out.iter().any(|u| u == base) {
+            out.push(base.to_string());
+            if out.len() >= MAX {
+                break;
+            }
+        }
+        pos = end.max(start + 1);
+    }
+    out
+}
+
+/// 「在 X 的 N 个合集中」里那份清单。
+///
+/// 每项形如 `<div class="parentCollection" onClick="top.location.href='.../?id=123'">`，
+/// 内部再套标题 / 星级 / 件数三个 div。注意不能用 `parentCollection` 做前缀匹配，
+/// 否则会把 `parentCollectionTitle` 之类也当成一项。
+fn parse_parent_collections(html: &str) -> Vec<ParentCollection> {
+    const MARK: &str = "class=\"parentCollection\"";
+    let mut out: Vec<ParentCollection> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find(MARK) {
+        let at = pos + rel;
+        let end = html[at + MARK.len()..]
+            .find(MARK)
+            .map(|e| at + MARK.len() + e)
+            .unwrap_or(html.len());
+        let block = &html[at..end];
+        pos = end.max(at + MARK.len());
+
+        let Some(id) = block
+            .find("filedetails/?id=")
+            .map(|i| {
+                block[i + "filedetails/?id=".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let title = extract_div_text(block, "parentCollectionTitle")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let item_count = extract_div_text(block, "parentCollectionNumChildren")
+            .map(|t| {
+                t.chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
+            .and_then(|d| d.parse::<u64>().ok());
+        // 星级图 `.../5-star.png`，和列表页同一套素材
+        let rating = block
+            .find("class=\"fileRating\"")
+            .map(|i| &block[i..])
+            .and_then(|seg| {
+                let src = seg.find("src=\"")? + 5;
+                let rest = &seg[src..];
+                let end = rest.find('"').unwrap_or(rest.len());
+                let name = rest[..end]
+                    .split('?')
+                    .next()?
+                    .rsplit('/')
+                    .next()?;
+                name.trim_end_matches("-star.png").parse::<u8>().ok()
+            })
+            .filter(|r| (1..=5).contains(r));
+
+        if title.is_empty() && item_count.is_none() {
+            continue;
+        }
+        if out.iter().any(|c| c.id == id) {
+            continue;
+        }
+        out.push(ParentCollection {
+            id,
+            title,
+            item_count,
+            rating,
+        });
+    }
+    out
 }
 
 /// 从工坊网页 HTML 里抠中文标题/简介、星级、评价数和 tag 分组。
@@ -1232,12 +1383,16 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         .to_string();
     let (rating, rating_count) = parse_rating(&html);
     let tag_groups = parse_tag_groups(&html);
+    let screenshots = parse_screenshots(&html);
+    let parent_collections = parse_parent_collections(&html);
     let page = PageScrape {
         cn_title: (!title.is_empty()).then_some(title),
         cn_description: (!desc.is_empty()).then_some(desc),
         rating,
         rating_count,
         tag_groups,
+        screenshots,
+        parent_collections,
     };
     if page.is_empty() {
         crate::logs::warn(
@@ -1249,13 +1404,15 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     crate::logs::info(
         "workshop",
         format!(
-            "网页抓取：标题={} · 星级={} · 评价={} · 标签组={}",
+            "网页抓取：标题={} · 星级={} · 评价={} · 标签组={} · 轮播图={} · 所属合集={}",
             page.cn_title.as_deref().unwrap_or("-"),
             page.rating.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
             page.rating_count
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".into()),
-            page.tag_groups.len()
+            page.tag_groups.len(),
+            page.screenshots.len(),
+            page.parent_collections.len()
         ),
     );
     Some(page)
@@ -1504,6 +1661,8 @@ pub fn item_from_detail(
         raw: detail.clone(),
         cn_title: None,
         cn_description: None,
+        screenshots: Vec::new(),
+        parent_collections: Vec::new(),
     }
 }
 
@@ -1544,7 +1703,7 @@ fn download_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
         .timeout_connect(Duration::from_secs(12))
         .timeout_read(Duration::from_secs(45))
         .timeout_write(Duration::from_secs(30))
-        .user_agent("l4d2-mod-manager/0.1");
+        .user_agent(USER_AGENT);
 
     if let Some(url) = proxy {
         let parsed = ureq::Proxy::new(url)
@@ -2073,7 +2232,7 @@ fn fetch_author_name(steam_id: &str, proxy: Option<&str>) -> Option<String> {
     }
 
     let url = format!("https://steamcommunity.com/profiles/{steam_id}/?xml=1");
-    crate::logs::net("http", format!("→ GET {url}"));
+    crate::logs::net("http", format!("→ 请求 {url}"));
     crate::logs::net("http", "  入参 · 无（路径里带 steamID64，查询串 xml=1）");
 
     // 这个接口限流很凶（同一个出口 IP 连着查就 429），退避重试两次再认输
@@ -2236,21 +2395,34 @@ pub fn download(
     cancel: &CancelFlag,
     pause: Option<&PauseFlag>,
     resume: &[u64],
+    sub_dir: Option<&str>,
 ) -> AppResult<DownloadOutcome> {
     let started = Instant::now();
     let library_id = library_id.unwrap_or("").to_string();
     std::fs::create_dir_all(target_dir)?;
+    // 自建库按 MOD 建文件夹：`<库>/<id>/<id>.vpk` + 封面 + meta.json。
+    // 游戏库不能这么放——L4D2 只认 addons 根目录和 addons/workshop/ 两层。
+    let work_dir = match sub_dir {
+        Some(name) => {
+            let dir = target_dir.join(name);
+            std::fs::create_dir_all(&dir)?;
+            dir
+        }
+        None => target_dir.to_path_buf(),
+    };
+    // 返回给调用方的文件名要带上级目录，因为库里的键就是相对库根的路径
+    let rel_prefix = sub_dir.map(|s| format!("{s}/")).unwrap_or_default();
     check_cancel(cancel)?;
 
     // 1) 游戏缓存里已有：本地复制最快，也顺手省掉一次下载
     if let Some(cache) = game_cache_dir(id) {
         report("copying", None, "从游戏缓存复制…", &ProgressSnapshot::default());
-        let files = copy_vpks(&cache, target_dir, id)?;
-        if !files.is_empty() {
+        let copied = copy_vpks(&cache, &work_dir, id)?;
+        if !copied.is_empty() {
             report("verifying", None, "校验文件…", &ProgressSnapshot::default());
             let mut verified = false;
-            for name in &files {
-                let path = target_dir.join(name);
+            for name in &copied {
+                let path = work_dir.join(name);
                 let is_vpk = path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -2261,8 +2433,8 @@ pub fn download(
                 }
                 if let Err(err) = verify_vpk_content(&path, id, settings.verify_downloads) {
                     // 复制出来的这一套不完整，全删掉，别在库里留半个 MOD
-                    for copied in &files {
-                        let _ = std::fs::remove_file(target_dir.join(copied));
+                    for name in &copied {
+                        let _ = std::fs::remove_file(work_dir.join(name));
                     }
                     return Err(err);
                 }
@@ -2275,7 +2447,7 @@ pub fn download(
                 threads: 0,
                 library_id,
                 library_path: target_dir.to_string_lossy().to_string(),
-                files,
+                files: copied.iter().map(|n| format!("{rel_prefix}{n}")).collect(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 verified,
             }));
@@ -2327,9 +2499,9 @@ pub fn download(
         .unwrap_or("vpk")
         .to_ascii_lowercase();
     // 统一命名成 `<id>.<ext>`，和游戏自己下载工坊物品的命名一致
-    let dest = target_dir.join(format!("{id}.{ext}"));
+    let dest = work_dir.join(format!("{id}.{ext}"));
     // 半成品写 `.part`：暂停时它会留在库里，用最终文件名会被 MOD 列表当成一个坏 mod
-    let part = target_dir.join(format!("{id}.{ext}.part"));
+    let part = work_dir.join(format!("{id}.{ext}.part"));
 
     let wanted = settings.download_threads();
     let parallel = remote.ranges && remote.size >= MIN_PARALLEL_SIZE && wanted > 1;
@@ -2346,7 +2518,7 @@ pub fn download(
         Vec::new()
     };
     if usable_resume.is_empty() {
-        clear_stale_parts(target_dir, id);
+        clear_stale_parts(&work_dir, id);
     }
 
     let label = if threads > 1 {
@@ -2480,10 +2652,68 @@ pub fn download(
         threads,
         library_id,
         library_path: target_dir.to_string_lossy().to_string(),
-        files: vec![format!("{id}.{ext}")],
+        files: vec![format!("{rel_prefix}{id}.{ext}")],
         elapsed_ms: started.elapsed().as_millis() as u64,
         verified,
     }))
+}
+
+/// 把工坊封面图存到 MOD 目录里，返回实际文件名。
+///
+/// 很多老 MOD 的 vpk 只打包了 `addoninfo.txt`，封面只存在于工坊页面上，所以库里
+/// 一直是字母占位。存一份到 MOD 旁边（`addonimage.jpg`）既有图，断网也能看。
+/// 已存在就不再下载——重复下载只会浪费一次跨境请求。
+pub fn save_cover(settings: &Settings, url: &str, dir: &Path) -> AppResult<Option<String>> {
+    use std::io::Read;
+
+    for existing in ["addonimage.jpg", "addonimage.jpeg", "addonimage.png"] {
+        let path = dir.join(existing);
+        if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
+            return Ok(Some(existing.to_string()));
+        }
+    }
+    if url.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let proxy = download_proxy(settings);
+    let agent = download_agent(proxy.as_deref())?;
+    crate::logs::net("download", format!("→ GET {url}（封面）"));
+    let resp = match agent.get(url).timeout(Duration::from_secs(20)).call() {
+        Ok(r) => r,
+        Err(e) => {
+            crate::logs::warn("download", format!("封面下载失败：{e}"));
+            return Ok(None);
+        }
+    };
+    if resp.status() != 200 {
+        crate::logs::warn("download", format!("封面返回 {}", resp.status()));
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = resp.into_reader().read_to_end(&mut bytes) {
+        crate::logs::warn("download", format!("封面读取失败：{e}"));
+        return Ok(None);
+    }
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    // 按魔数决定扩展名：Steam 的预览图地址带 `?imw=...` 查询串，光看 URL 猜不出来
+    let name = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "addonimage.png"
+    } else if bytes.starts_with(b"GIF8") {
+        "addonimage.gif"
+    } else {
+        "addonimage.jpg"
+    };
+    let path = dir.join(name);
+    std::fs::write(&path, &bytes)
+        .map_err(|e| AppError::other(format!("写封面失败（{}）：{e}", path.display())))?;
+    crate::logs::info(
+        "download",
+        format!("封面已保存：{name}（{} KB）", bytes.len() / 1024),
+    );
+    Ok(Some(name.to_string()))
 }
 
 /// 把源目录里的 vpk 复制进库。单个文件时统一命名成 `<id>.vpk`，便于识别来源。
@@ -2716,7 +2946,7 @@ mod tests {
     }
 
     fn temp_path(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("l4d2mm-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("saferoom-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir.join(name)
     }

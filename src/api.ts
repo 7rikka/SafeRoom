@@ -54,18 +54,122 @@ function briefArgs(args: Record<string, unknown> | undefined): string {
   for (const [key, value] of Object.entries(args)) {
     let text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
     if (text.length > 60) text = `${text.slice(0, 57)}…`;
-    parts.push(`${key}=${text}`);
+    parts.push(`${ARG_ZH[key] ?? key}=${text}`);
   }
   return parts.join(" ");
 }
+
+/**
+ * 调试日志是给中文用户看的，命令名 / 参数名都是代码里的英文标识，
+ * 这里统一翻成短中文；没收录的（以后新加的）原样显示，不会缺信息。
+ */
+const COMMAND_ZH: Record<string, string> = {
+  addons_dir_open: "打开 addons 目录",
+  bootstrap: "初始化应用",
+  deeplink_open: "打开深链",
+  deeplink_register: "注册深链协议",
+  deeplink_take: "取待处理深链",
+  download_cancel: "取消下载",
+  download_cancel_all: "取消全部下载",
+  download_clear: "清理下载记录",
+  download_concurrency_set: "设置同时下载数",
+  download_list: "读取下载队列",
+  download_pause: "暂停下载",
+  download_pause_all: "暂停全部下载",
+  download_proxy_set: "设置下载代理",
+  download_remove: "移除下载任务",
+  download_resume: "继续下载",
+  download_resume_all: "继续全部下载",
+  download_retry: "重试下载",
+  download_threads_set: "设置下载线程数",
+  download_verify_set: "设置下载校验",
+  game_detect: "探测游戏目录",
+  game_launch: "启动游戏",
+  game_set_dir: "设置游戏目录",
+  install_mode_set: "设置安装方式",
+  library_activate: "切换库",
+  library_create: "新建库",
+  library_list: "读取库列表",
+  library_open: "打开库",
+  library_remove: "移除库",
+  list_add_mods: "清单添加 MOD",
+  list_create: "新建清单",
+  list_delete: "删除清单",
+  list_import: "导入清单",
+  list_prune: "清理清单失效项",
+  list_remove_mod: "清单移除 MOD",
+  list_rename: "重命名清单",
+  lists_load: "读取清单",
+  mod_analyze: "分析 MOD",
+  mod_delete: "删除 MOD",
+  mod_detail: "读取 MOD 详情",
+  mod_image: "读取 MOD 封面",
+  mod_install_to_game: "安装到游戏",
+  mod_reveal: "在文件夹中显示",
+  mods_backfill_titles: "补齐工坊标题",
+  mods_reorder: "调整加载顺序",
+  mods_scan: "扫描 MOD 库",
+  network_probe: "测试 Steam 连通性",
+  notifications_set: "设置桌面提醒",
+  path_open: "打开本地路径",
+  proxy_detect: "探测系统代理",
+  proxy_set: "设置代理",
+  server_connect: "连接服务器",
+  server_detail: "查询服务器详情",
+  server_favorite_toggle: "收藏服务器",
+  servers_browse: "浏览服务器列表",
+  servers_query: "查询服务器",
+  settings_get: "读取设置",
+  spray_build: "生成喷漆",
+  spray_plan: "预估喷漆",
+  steam_key_set: "设置 Steam API Key",
+  url_open: "打开网页链接",
+  vpk_entry_read: "读取 VPK 条目",
+  vpk_summary: "读取 VPK 结构",
+  vtf_inspect: "解析 VTF",
+  vtf_preview: "预览 VTF",
+  workshop_language_set: "设置工坊语言",
+  workshop_resolve: "解析工坊链接",
+};
+
+const ARG_ZH: Record<string, string> = {
+  libraryId: "库",
+  workshopId: "工坊ID",
+  fileName: "文件",
+  file: "文件",
+  name: "名称",
+  id: "ID",
+  ids: "ID",
+  addr: "地址",
+  addrs: "地址",
+  enabled: "启用",
+  proxy: "代理",
+  input: "输入",
+  key: "键",
+  level: "级别",
+  limit: "条数",
+  threads: "线程数",
+  format: "格式",
+  mode: "模式",
+  count: "数量",
+  content: "内容",
+  outDir: "输出目录",
+  width: "宽",
+  height: "高",
+  alpha: "透明通道",
+  mipmaps: "mipmap",
+  playOnce: "仅播放一次",
+  writeVmt: "写 VMT",
+};
 
 /** 命令调用追踪：只上报，不等待、不影响主流程 */
 function trace(level: "cmd" | "error", command: string, ms: number, detail = "") {
   if (!tracing || command.startsWith("debug_")) return;
   const suffix = detail ? ` · ${detail}` : "";
+  const label = COMMAND_ZH[command] ?? command;
   void invoke("debug_log", {
     level,
-    message: `${command} ${Math.round(ms)}ms${suffix}`,
+    message: `${label} ${Math.round(ms)}ms${suffix}`,
   }).catch(() => {
     /* 日志窗口没开就算了 */
   });

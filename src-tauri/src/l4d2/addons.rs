@@ -15,6 +15,78 @@ const IMAGE_CANDIDATES: [&str; 3] = ["addonimage.jpg", "addonimage.jpeg", "addon
 const ADDONINFO_PATH: &str = "scripts/addoninfo.txt";
 const MAX_DESCRIPTION_CHARS: usize = 320;
 
+/// 每个 MOD 自己文件夹里的元数据文件名。
+///
+/// 库级 `mods.json` 仍然保留（老数据都在里面），但单条 MOD 的来源信息跟着 MOD 走，
+/// 整个文件夹搬走、或者库目录换位置，都不会丢工坊 id / 标题 / 封面。
+const FOLDER_META: &str = "meta.json";
+
+/// `<MOD 文件夹>/meta.json` 的结构。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FolderMeta {
+    /// 工坊物品 id（本地 MOD 为 `None`）
+    pub workshop_id: Option<String>,
+    /// 工坊上的原始标题（vpk 里不一定有 addoninfo，光看文件名认不出来）
+    pub title: Option<String>,
+    pub author: Option<String>,
+    /// 工坊发布时间（毫秒）
+    pub published_at: Option<u64>,
+    /// 工坊页简介
+    pub description: Option<String>,
+    /// 文件夹内的封面文件名（默认 `addonimage.jpg`）
+    pub cover: Option<String>,
+    /// 下载 / 入库时间（毫秒）
+    pub added_at: Option<u64>,
+    /// 来源页面，方便回去核对
+    pub source_url: Option<String>,
+}
+
+/// 读 `<vpk 所在目录>/meta.json`；没有或格式不对都当没有。
+pub fn read_folder_meta(vpk_path: &Path) -> Option<FolderMeta> {
+    let dir = vpk_path.parent()?;
+    let text = std::fs::read_to_string(dir.join(FOLDER_META)).ok()?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+/// 写 `<vpk 所在目录>/meta.json`（先写临时文件再改名，避免写一半断电留下半个 JSON）。
+pub fn write_folder_meta(vpk_path: &Path, meta: &FolderMeta) -> AppResult<()> {
+    let dir = vpk_path
+        .parent()
+        .ok_or_else(|| AppError::other("找不到 MOD 所在目录"))?;
+    let text = serde_json::to_string_pretty(meta)
+        .map_err(|e| AppError::other(format!("序列化 meta.json 失败: {e}")))?;
+    let target = dir.join(FOLDER_META);
+    let tmp = dir.join(format!("{FOLDER_META}.tmp"));
+    std::fs::write(&tmp, text).map_err(|e| AppError::other(format!("写 meta.json 失败: {e}")))?;
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| AppError::other(format!("替换 meta.json 失败: {e}")))
+}
+
+/// MOD 自己的封面文件（和 vpk 并列）。
+///
+/// 三种命名都认：`addonimage.*`（我们下载时写的）、`<vpk 同名>.jpg`
+/// （L4D2 自己下载工坊物品就是这样存的），都不存在才回落到 vpk 内部。
+pub fn cover_path(vpk_path: &Path) -> Option<PathBuf> {
+    let dir = vpk_path.parent()?;
+    for name in IMAGE_CANDIDATES {
+        let path = dir.join(name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let stem = vpk_path.file_stem().and_then(|s| s.to_str())?;
+    for ext in ["jpg", "jpeg", "png"] {
+        let path = dir.join(format!("{stem}.{ext}"));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModEntry {
@@ -116,14 +188,29 @@ pub struct ModDetail {
     pub analysis: Option<ModAnalysis>,
 }
 
-/// 收集 addons 目录（含 `workshop/` 子目录）下的 vpk 文件。
+/// 收集库目录下的 vpk：顶层 + 一层子目录。
+///
+/// 一层子目录是两种布局共用的：游戏库的 `workshop/<id>.vpk`，自建库按 MOD 分文件夹的
+/// `<id>/<id>.vpk`。再深就不扫了——游戏本身也不认更深的结构。
 pub fn list_vpks(addons_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     collect_vpks(addons_dir, "", &mut out);
 
-    let workshop = addons_dir.join("workshop");
-    if workshop.is_dir() {
-        collect_vpks(&workshop, "workshop/", &mut out);
+    if let Ok(entries) = std::fs::read_dir(addons_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // `.saferoom` 之类的隐藏目录里没有 vpk，别浪费一次 read_dir
+            if name.starts_with('.') {
+                continue;
+            }
+            collect_vpks(&path, &format!("{name}/"), &mut out);
+        }
     }
 
     out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
@@ -243,9 +330,11 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
     match VpkArchive::open(abs_path) {
         Ok(vpk) => {
             entry.valid = true;
+            // vpk 里没图也不算没封面：先看同目录的 addonimage.* / <id>.jpg
             entry.has_image = IMAGE_CANDIDATES
                 .iter()
-                .any(|candidate| vpk.find(candidate).is_some());
+                .any(|candidate| vpk.find(candidate).is_some())
+                || cover_path(abs_path).is_some();
 
             if let Some(text) = vpk
                 .read_path(ADDONINFO_PATH)
@@ -265,6 +354,32 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         }
         Err(err) => {
             entry.parse_error = Some(err.to_string());
+        }
+    }
+
+    // 跟着 MOD 走的元数据：库级 mods.json 会被它覆盖（同一份信息，单条更可靠）
+    if let Some(meta) = read_folder_meta(abs_path) {
+        if let Some(id) = meta.workshop_id.filter(|s| !s.trim().is_empty()) {
+            entry.workshop_id = Some(id);
+            // 自建库按 `<id>/` 存放时，光看路径判断不出来源
+            entry.is_workshop = true;
+        }
+        if let Some(title) = meta.title.filter(|s| !s.trim().is_empty()) {
+            entry.workshop_title = Some(title);
+        }
+        if entry.author.is_none() {
+            entry.author = meta.author.filter(|s| !s.trim().is_empty());
+        }
+        if meta.published_at.unwrap_or(0) > 0 {
+            entry.published_at = meta.published_at;
+        }
+        if entry.description.is_none() {
+            entry.description = meta
+                .description
+                .map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
+        }
+        if !entry.has_image {
+            entry.has_image = cover_path(abs_path).is_some();
         }
     }
 
@@ -302,9 +417,10 @@ pub fn scan(addons_dir: &Path, list: &dyn EnabledSource) -> (Vec<ModEntry>, Vec<
 }
 
 /// 读取封面图并转成 data URI。
+///
+/// 顺序：vpk 内的 `addonimage.*` → 同目录的封面文件。工坊上很多老 MOD 的 vpk
+/// 只打包了 `addoninfo.txt`，封面本来就不在包里，所以文件夹这一层必须认。
 pub fn read_image_data_uri(abs_path: &Path) -> AppResult<Option<String>> {
-    use base64::Engine;
-
     let vpk = VpkArchive::open(abs_path)?;
     for candidate in IMAGE_CANDIDATES {
         if let Some(entry) = vpk.find(candidate) {
@@ -312,20 +428,36 @@ pub fn read_image_data_uri(abs_path: &Path) -> AppResult<Option<String>> {
             if bytes.is_empty() {
                 continue;
             }
-            let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-                "image/png"
-            } else if bytes.starts_with(&[0xFF, 0xD8]) {
-                "image/jpeg"
-            } else if bytes.starts_with(b"GIF8") {
-                "image/gif"
-            } else {
-                "image/jpeg"
-            };
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Ok(Some(format!("data:{mime};base64,{encoded}")));
+            return Ok(Some(data_uri(&bytes)));
+        }
+    }
+
+    if let Some(path) = cover_path(abs_path) {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if !bytes.is_empty() {
+                return Ok(Some(data_uri(&bytes)));
+            }
         }
     }
     Ok(None)
+}
+
+fn data_uri(bytes: &[u8]) -> String {
+    use base64::Engine;
+
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    format!("data:{mime};base64,{encoded}")
 }
 
 /// 读取完整的 addoninfo 文本用于详情页。

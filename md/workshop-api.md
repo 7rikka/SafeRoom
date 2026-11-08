@@ -5,7 +5,7 @@
 
 - 代码位置：`src-tauri/src/workshop.rs`（函数名在每节末尾标出）
 - 全部**不需要 API key**，也不需要 SteamCMD；只读公开数据
-- 所有请求都走 `agent()`：`connect timeout 6s`、整体 `timeout 15s`、UA `l4d2-mod-manager/0.1`
+- 所有请求都走 `agent()`：`connect timeout 6s`、整体 `timeout 15s`、UA `saferoom/<版本>`（`USER_AGENT`，由 `CARGO_PKG_VERSION` 拼出）
 - 代理策略：手填代理优先，没填就跟 Windows 系统代理；`cfg!(test)` 下强制直连
 
 ## 总览

@@ -18,7 +18,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
-use crate::l4d2::addons::now_millis;
+use crate::l4d2::addons::{self, now_millis};
 use crate::libraries;
 use crate::mods_meta::MetaStore;
 use crate::state::AppState;
@@ -711,6 +711,20 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             },
         );
 
+        // 自建库按 MOD 建文件夹（`<库>/<id>/`：vpk + 封面 + meta.json）；
+        // 游戏库保持平铺——L4D2 只认 addons 根和 addons/workshop 这两层。
+        let sub_dir = if ctx.is_game() {
+            None
+        } else {
+            Some(task.workshop_id.as_str())
+        };
+        // 封面落在 MOD 旁边：游戏库放 `<id>.jpg`（和游戏官方下载的命名一致），
+        // 自建库放进那个 ID 文件夹里
+        let cover_dir = match sub_dir {
+            Some(name) => ctx.mods_dir.join(name),
+            None => ctx.mods_dir.clone(),
+        };
+
         let outcome = workshop::download(
             &settings,
             &task.workshop_id,
@@ -720,12 +734,18 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             &cancel,
             Some(&pause),
             &task.resume,
+            sub_dir,
         )?;
 
         // 暂停：文件还是半成品，元数据/入库都留到真正下完再做
         let DownloadOutcome::Done(ref report_result) = outcome else {
             return Ok(outcome);
         };
+
+        // 封面：vpk 里没有图（老 MOD 很常见），把工坊缩略图存一份到 MOD 旁边
+        if let Some(thumb) = task.thumb.as_deref() {
+            let _ = workshop::save_cover(&settings, thumb, &cover_dir);
+        }
 
         // 记进库内元数据：工坊 id + 原始标题，后面显示 WORKSHOP 标识用
         let mut meta = MetaStore::load(&ctx.mods_dir);
@@ -736,6 +756,31 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             meta.record_added(file);
         }
         let _ = meta.save();
+
+        // 同一份信息再写进 MOD 自己的 `meta.json`：整个文件夹搬走也不丢来源。
+        // 只有按文件夹存放时才能写——游戏库是平铺的，写进去会让所有 MOD 共用一个文件。
+        if sub_dir.is_some() {
+            for file in &report_result.files {
+                let path = ctx.mods_dir.join(file);
+                let folder = addons::FolderMeta {
+                    workshop_id: Some(task.workshop_id.clone()),
+                    title: Some(task.title.clone()),
+                    cover: Some(match cover_dir.join("addonimage.jpg").is_file() {
+                        true => "addonimage.jpg".to_string(),
+                        false => format!("{}.jpg", task.workshop_id),
+                    }),
+                    added_at: Some(now_millis()),
+                    source_url: Some(format!(
+                        "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
+                        task.workshop_id
+                    )),
+                    ..Default::default()
+                };
+                if let Err(err) = addons::write_folder_meta(&path, &folder) {
+                    crate::logs::warn("download", format!("写 meta.json 失败：{err}"));
+                }
+            }
+        }
 
         Ok(outcome)
     })();

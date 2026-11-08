@@ -352,7 +352,7 @@ pub fn query(addr: &str, timeout: Duration) -> AppResult<ServerInfo> {
                 }
                 _ => err.to_string(),
             };
-            crate::logs::warn("servers", format!("✗ A2S {target} · {reason}"));
+            crate::logs::warn("servers", format!("✗ A2S 探测失败 {target} · {reason}"));
             return Err(AppError::other(format!("{target} {reason}")));
         }
     };
@@ -849,7 +849,7 @@ pub fn browse_via_api(key: &str, region: &str, limit: usize) -> AppResult<Vec<Se
     );
 
     let agent = api_agent()?;
-    crate::logs::net("servers", "→ GET GetServerList（HTTPS）");
+    crate::logs::net("servers", "→ 请求服务器列表（HTTPS 接口）");
     crate::logs::net("servers", format!("  入参 · filter={filter} · limit={limit}"));
     let started = Instant::now();
     let resp = agent.get(&url).call().map_err(|err| {

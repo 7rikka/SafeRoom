@@ -21,7 +21,7 @@ use crate::l4d2::vpk::decode_text;
 pub const ADDONLIST_FILE: &str = "addonlist.txt";
 
 /// 扫描时需要的「启用状态来源」抽象：
-/// 游戏库读 `addonlist.txt`，用户自建的库读库内 `.l4d2mm/state.json`。
+/// 游戏库读 `addonlist.txt`，用户自建的库读库内 `.saferoom/state.json`。
 pub trait EnabledSource {
     fn is_enabled(&self, rel_name: &str, default: bool) -> bool;
 }

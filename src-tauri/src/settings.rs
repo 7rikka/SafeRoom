@@ -6,7 +6,7 @@ use crate::error::AppResult;
 
 /// 库的类型。
 /// - `game`：游戏自己的 `left4dead2/addons` 目录，启用状态写 `addonlist.txt`，会真正影响游戏
-/// - `folder`：用户自建/指定的普通目录，启用状态只存在库内的 `.l4d2mm/state.json`，不影响游戏
+/// - `folder`：用户自建/指定的普通目录，启用状态只存在库内的 `.saferoom/state.json`，不影响游戏
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LibraryKind {

@@ -19,6 +19,11 @@ use tauri::{AppHandle, Emitter};
 /// 日志窗口订阅的事件名
 pub const EVENT: &str = "debug://log";
 
+/// 解析进度事件名：界面拿它在输入框下方显示「正在请求什么」。
+///
+/// 和日志分开是刻意的——日志只在调试模式收集，而进度提示任何时候都要显示。
+pub const PROGRESS_EVENT: &str = "workshop://progress";
+
 /// 缓冲上限：够回溯最近一串操作，又不至于吃内存
 const CAPACITY: usize = 2000;
 
@@ -78,6 +83,17 @@ pub fn is_enabled() -> bool {
     hub().lock().map(|h| h.enabled).unwrap_or(false)
 }
 
+/// 推一条「正在做什么」给界面。
+///
+/// 解析工坊要走四五次网络，慢的时候十几秒，界面只显示一个转圈很容易被当成卡死。
+/// 传空字符串表示这一步结束、清掉提示。窗口不在时 emit 失败忽略即可。
+pub fn progress(text: impl Into<String>) {
+    let app = hub().lock().ok().and_then(|h| h.app.clone());
+    if let Some(app) = app {
+        let _ = app.emit(PROGRESS_EVENT, text.into());
+    }
+}
+
 /// 最近 `limit` 条（按时间正序），窗口首次打开时用来回填。
 pub fn snapshot(limit: usize) -> Vec<LogLine> {
     let Ok(h) = hub().lock() else {
@@ -127,9 +143,9 @@ pub fn push(level: &str, target: &str, message: impl Into<String>) {
     let _ = writeln!(
         std::io::stderr(),
         "[{}] {} {} · {}",
-        line.level,
+        level_zh(&line.level),
         fmt_time(line.at),
-        line.target,
+        target_zh(&line.target),
         line.message
     );
 }
@@ -164,4 +180,41 @@ fn now_ms() -> u64 {
 fn fmt_time(ms: u64) -> String {
     let secs = ms / 1000 % 86_400;
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// 终端输出的等级标签用中文：`level` 字段本身仍是英文枚举（前端拿来当 CSS 类名）。
+fn level_zh(level: &str) -> &str {
+    match level {
+        "info" => "信息",
+        "net" => "网络",
+        "cmd" => "操作",
+        "warn" => "警告",
+        "error" => "错误",
+        other => other,
+    }
+}
+
+/// 来源模块也翻一下，`工坊` 比 `workshop` 直观；没收录的原样输出。
+fn target_zh(target: &str) -> &str {
+    match target {
+        "ui" => "界面",
+        "http" => "请求",
+        "workshop" => "工坊",
+        "download" => "下载",
+        "scan" => "扫描",
+        "mods" => "MOD",
+        "lists" => "清单",
+        "library" => "库",
+        "vpk" => "VPK",
+        "servers" => "服务器",
+        "deeplink" => "深链",
+        "notify" => "提醒",
+        "debug" => "调试",
+        "app" => "应用",
+        "spray" => "喷漆",
+        "settings" => "设置",
+        "vtf" => "VTF",
+        "steam" => "Steam",
+        other => other,
+    }
 }
