@@ -234,7 +234,15 @@ const demoWorkshopItem: WorkshopItem = {
   id: "3155389301",
   title: "L4D2 HD 天空盒合集",
   description:
-    "替换全部官方地图的天空盒，4K 分辨率。\n· 包含 12 张天空\n· 兼容第三方地图\n· 支持低配模式",
+    "替换全部官方地图的天空盒，4K 分辨率。\n· 包含 12 张天空\n· 兼容第三方地图\n· 支持低配模式\n下载：GameMaps 版本",
+  // 演示「简介里的外链」：分段版的最后一段带 url，点一下会用系统浏览器打开
+  descriptionSegments: [
+    {
+      text: "替换全部官方地图的天空盒，4K 分辨率。\n· 包含 12 张天空\n· 兼容第三方地图\n· 支持低配模式\n下载：",
+      url: null,
+    },
+    { text: "GameMaps 版本", url: "https://www.gamemaps.com/details/29064" },
+  ],
   authorSteamId: "76561198000000000",
   authorName: "SkyBoxer",
   previewUrl: null,
@@ -275,6 +283,7 @@ const demoWorkshopItem: WorkshopItem = {
   },
   cnTitle: "L4D2 HD 天空盒合集",
   cnDescription: "替换全部官方地图的天空盒，4K 分辨率。",
+  cnDescriptionSegments: [],
   screenshots: [
     "https://images.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A53",
     "https://images.steamusercontent.com/ugc/12309611754740409425/29DCCB88340D1BD5A8A8D211E9CE085647C12A54",
@@ -290,6 +299,9 @@ const demoCollection: WorkshopCollection = {
   id: "2927240371",
   title: "Silent Hill 1 for L4D2（演示合集）",
   description: "4 个部件打包在一起，一次把整条战役拖下来。",
+  descriptionSegments: [
+    { text: "4 个部件打包在一起，一次把整条战役拖下来。", url: null },
+  ],
   previewUrl: null,
   authorSteamId: "76561198000000000",
   timeCreated: 1_675_342_378_000,
@@ -306,6 +318,7 @@ const demoCollection: WorkshopCollection = {
   tags: ["Campaigns", "Single Player", "Co-op", "Realism"],
   cnTitle: null,
   cnDescription: null,
+  cnDescriptionSegments: [],
   screenshots: [],
   items: ["第 1 部分", "第 2 部分", "第 3 部分", "第 4 部分"].map((part, index) => ({
     ...demoWorkshopItem,

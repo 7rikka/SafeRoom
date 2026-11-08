@@ -2,6 +2,7 @@
 import { computed, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, toMessage } from "@/api";
+import DescText from "@/components/DescText.vue";
 import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
@@ -187,6 +188,12 @@ const colDesc = computed(() => {
   if (!showColOriginal.value && c.cnDescription?.trim()) return c.cnDescription.trim();
   return c.description;
 });
+const colDescSegs = computed(() => {
+  const c = collection.value;
+  if (!c) return [];
+  if (!showColOriginal.value && c.cnDescription?.trim()) return c.cnDescriptionSegments ?? [];
+  return c.descriptionSegments ?? [];
+});
 
 /** 星级：1–5 的整数，实心星画到 rating，其余画空心 */
 function stars(rating: number | null): boolean[] {
@@ -283,6 +290,13 @@ const displayTitle = computed(() =>
 const displayDesc = computed(() => {
   if (!showOriginal.value && cnDesc.value) return cnDesc.value;
   return item.value?.description || "作者没有填写简介。";
+});
+/** 简介里的链接：中文版和原文各有一份分段，跟着当前显示的那份走 */
+const displayDescSegs = computed(() => {
+  const it = item.value;
+  if (!it) return [];
+  if (!showOriginal.value && cnDesc.value) return it.cnDescriptionSegments ?? [];
+  return it.descriptionSegments ?? [];
 });
 watch(item, () => {
   showOriginal.value = false;
@@ -557,7 +571,7 @@ function openInSteam(id: string) {
             <span v-if="item.banned" class="chip danger"><Icon name="alert" :size="11" />已被封禁</span>
           </div>
 
-          <p class="desc">{{ displayDesc }}</p>
+          <DescText :segments="displayDescSegs" :text="displayDesc" />
         </div>
 
         <!-- 右栏：和工坊页右侧一致（评分 / 访客 / 收藏 / 分类 / 时间） -->
@@ -740,7 +754,7 @@ function openInSteam(id: string) {
             <span class="chip"><Icon name="box" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
             <span class="chip">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
           </div>
-          <p v-if="colDesc" class="desc">{{ colDesc }}</p>
+          <DescText v-if="colDesc" :segments="colDescSegs" :text="colDesc" />
         </div>
 
         <!-- 右栏：和工坊页右侧一致（评分 / 访客 / 收藏 / 分类 / 时间） -->

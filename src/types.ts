@@ -237,10 +237,18 @@ export interface TagGroup {
   tags: string[];
 }
 
+/** 简介里的一段：`url` 有值就是可点链接（后端只放行 http/https） */
+export interface DescSeg {
+  text: string;
+  url: string | null;
+}
+
 export interface WorkshopItem {
   id: string;
   title: string;
   description: string;
+  /** `description` 的分段版（带链接），渲染时优先用它 */
+  descriptionSegments: DescSeg[];
   authorSteamId: string;
   authorName: string | null;
   previewUrl: string | null;
@@ -274,6 +282,8 @@ export interface WorkshopItem {
   cnTitle: string | null;
   /** 工坊网页抓到的中文简介（纯文本） */
   cnDescription: string | null;
+  /** 中文简介的分段版（带链接） */
+  cnDescriptionSegments: DescSeg[];
   /** 工坊页顶部轮播的截图地址（已去掉查询串，按显示尺寸自己拼 imw/imh） */
   screenshots: string[];
   /** 这件物品被收进了哪些合集 */
@@ -294,6 +304,8 @@ export interface WorkshopCollection {
   id: string;
   title: string;
   description: string;
+  /** `description` 的分段版（带链接） */
+  descriptionSegments: DescSeg[];
   previewUrl: string | null;
   authorSteamId: string;
   timeCreated: number;
@@ -311,6 +323,8 @@ export interface WorkshopCollection {
   tags: string[];
   cnTitle: string | null;
   cnDescription: string | null;
+  /** 中文简介的分段版（带链接） */
+  cnDescriptionSegments: DescSeg[];
   /** 工坊页顶部轮播的截图地址（合集页通常只有封面，可能为空） */
   screenshots: string[];
   /** 按作者排好的子项 */

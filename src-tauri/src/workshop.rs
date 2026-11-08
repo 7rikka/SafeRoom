@@ -32,7 +32,9 @@ const COLLECTION_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/";
 /// 一次 `GetPublishedFileDetails` 最多问多少个：接口没写死上限，按经验 100 一批最稳
 const DETAILS_PER_CALL: usize = 100;
-const MAX_DESC_CHARS: usize = 1200;
+/// 简介最多保留多少字。原来 1200 太短：长战役的安装说明、外链（GameMaps 版本之类）
+/// 都排在文末，直接被截掉——界面上明明有滚动条，没必要在数据层先砍一刀。
+const MAX_DESC_CHARS: usize = 4000;
 /// 探测连通性用的真实物品（L4D2 工坊，公开可见）
 const PROBE_ITEM_ID: &str = "3727233094";
 /// 小于这个体积不值得分块（线程启动开销比省下的时间还大）
@@ -50,12 +52,27 @@ pub struct TagGroup {
     pub tags: Vec<String>,
 }
 
+/// 简介里的一段：普通文字，或一段带链接的文字。
+///
+/// 工坊简介里的链接有两种写法——接口给的是 BBCode `[url=地址]文字[/url]`，
+/// 网页给的是 `<a href=…>文字</a>`——两边都在后端解析成同一份分段，
+/// 前端不必再猜字符串格式，也不会把 `[www.gamemaps.com]` 这种尾巴当正文展示。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DescSeg {
+    pub text: String,
+    /// 有值就是可点链接（只可能是 http/https），`None` 为普通文字
+    pub url: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopItem {
     pub id: String,
     pub title: String,
     pub description: String,
+    /// `description` 的分段版（带链接），前端按段渲染
+    pub description_segments: Vec<DescSeg>,
     pub author_steam_id: String,
     pub author_name: Option<String>,
     pub preview_url: Option<String>,
@@ -89,6 +106,8 @@ pub struct WorkshopItem {
     pub cn_title: Option<String>,
     /// 工坊网页里抓到的中文简介（已转纯文本）。
     pub cn_description: Option<String>,
+    /// 中文简介的分段版（带链接），和 `cn_description` 一一对应
+    pub cn_description_segments: Vec<DescSeg>,
     /// 工坊页顶部轮播里的预览图（不带查询串的原始地址，前端按需拼尺寸）。
     pub screenshots: Vec<String>,
     /// 这件物品被收进了哪些合集（网页底部「在 X 的 N 个合集中」）。
@@ -114,6 +133,8 @@ pub struct WorkshopCollection {
     pub id: String,
     pub title: String,
     pub description: String,
+    /// `description` 的分段版（带链接）
+    pub description_segments: Vec<DescSeg>,
     pub preview_url: Option<String>,
     pub author_steam_id: String,
     pub time_created: u64,
@@ -132,6 +153,8 @@ pub struct WorkshopCollection {
     /// 工坊网页抓到的中文标题 / 简介（取不到为 `None`）
     pub cn_title: Option<String>,
     pub cn_description: Option<String>,
+    /// 中文简介的分段版（带链接）
+    pub cn_description_segments: Vec<DescSeg>,
     /// 工坊页顶部轮播的预览图（合集页通常只有封面，可能为空）
     pub screenshots: Vec<String>,
     /// 按作者排的顺序（`sortorder`）
@@ -906,6 +929,7 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         if let Some(page) = scrape_page(id, token, settings.proxy.as_deref()) {
             item.cn_title = page.cn_title;
             item.cn_description = page.cn_description;
+            item.cn_description_segments = page.cn_description_segments;
             item.rating = page.rating;
             item.rating_count = page.rating_count;
             item.tag_groups = page.tag_groups;
@@ -1030,6 +1054,7 @@ fn fetch_collection(
         .unwrap_or_default()
         .trim()
         .to_string();
+    let (description, description_segments) = prepare_description(&description);
 
     // 合集页和物品页同源：网页里除了中文文案，还有接口不给的星级 / 评价数 / 标签分组。
     // 抓不到（没代理、被墙、结构变了）就保持空，界面自动隐藏这些块。
@@ -1055,7 +1080,8 @@ fn fetch_collection(
     Ok(WorkshopCollection {
         id: id.to_string(),
         title,
-        description: truncate(&strip_bbcode(&description), MAX_DESC_CHARS),
+        description,
+        description_segments,
         preview_url: head
             .get("preview_url")
             .and_then(|v| v.as_str())
@@ -1078,6 +1104,7 @@ fn fetch_collection(
         tags,
         cn_title: page.cn_title,
         cn_description: page.cn_description,
+        cn_description_segments: page.cn_description_segments,
         screenshots: page.screenshots,
         items,
     })
@@ -1196,6 +1223,7 @@ fn language_token(lang: &str) -> Option<&'static str> {
 pub struct PageScrape {
     pub cn_title: Option<String>,
     pub cn_description: Option<String>,
+    pub cn_description_segments: Vec<DescSeg>,
     pub rating: Option<u8>,
     pub rating_count: Option<u64>,
     pub tag_groups: Vec<TagGroup>,
@@ -1377,10 +1405,12 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         .unwrap_or_default()
         .trim()
         .to_string();
-    let desc = extract_div_text(&html, "workshopItemDescription")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    // 简介要留 HTML：正文里的 `<a>` 是唯一能拿到外链地址的地方
+    let desc_segments = description_inner(&html, "workshopItemDescription")
+        .map(html_description_segments)
+        .map(trim_segments_edges)
+        .unwrap_or_default();
+    let desc = segments_text(&desc_segments);
     let (rating, rating_count) = parse_rating(&html);
     let tag_groups = parse_tag_groups(&html);
     let screenshots = parse_screenshots(&html);
@@ -1388,6 +1418,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     let page = PageScrape {
         cn_title: (!title.is_empty()).then_some(title),
         cn_description: (!desc.is_empty()).then_some(desc),
+        cn_description_segments: desc_segments,
         rating,
         rating_count,
         tag_groups,
@@ -1508,46 +1539,17 @@ fn parse_tag_groups(html: &str) -> Vec<TagGroup> {
 /// 在 HTML 里找 `<div class="<marker>">…</div>`，按 div 深度配平取出内部文本。
 /// `highlightContent` 内部还有嵌套 div，直接截到第一个 `</div>` 会丢一大半内容。
 fn extract_div_text(html: &str, marker: &str) -> Option<String> {
-    // 必须匹配完整的 class 属性：页面里同时存在 `workshopItemDescription`
-    // 和 `workshopItemDescriptionTitle`，用前缀匹配会先命中后者、抓到「简介」标签文字。
-    let needle = format!("class=\"{marker}\"");
-    let class_at = html.find(&needle)?;
-    // 回退到这个 class 所属 div 的开标签
-    let start = html[..class_at].rfind("<div")?;
-    // 从开标签之后找到 `>`，内容从这里开始
-    let after_tag = html[start..].find('>')? + start + 1;
-    let mut depth: i32 = 1;
-    let mut pos = after_tag;
-    let bytes = html.as_bytes();
-    let mut end = None;
-    while pos + 1 < bytes.len() {
-        // 注意：`</div>` 以 `</` 开头，不能只判断 `<d`，否则闭合标签永远匹配不上，
-        // depth 不会回落，解析结果必然是 None。
-        if bytes[pos] == b'<' {
-            if bytes[pos..].starts_with(b"<div") {
-                depth += 1;
-                pos += 4;
-                continue;
-            }
-            if bytes[pos..].starts_with(b"</div") {
-                depth -= 1;
-                if depth == 0 {
-                    end = Some(pos);
-                    break;
-                }
-                pos += 5;
-                continue;
-            }
-        }
-        pos += 1;
-    }
-    let end = end?;
-    let inner = &html[after_tag..end];
-    Some(html_to_text(inner))
+    description_inner(html, marker).map(html_to_text)
 }
 
 /// 极简 HTML → 纯文本：`<br>` 换行、去标签、解常见实体。
 fn html_to_text(html: &str) -> String {
+    html_to_text_raw(html).trim().to_string()
+}
+
+/// 同上但**保留首尾空白**：分段渲染时链接前后的空格是正文的一部分，
+/// 每段都 trim 会把「查看更多GameMaps版本」粘成一坨。
+fn html_to_text_raw(html: &str) -> String {
     let br = html.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n");
     let p = br.replace("</p>", "\n").replace("<p>", "");
     // 去掉所有剩余标签
@@ -1568,7 +1570,7 @@ fn html_to_text(html: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&nbsp;", " ");
-    // 折叠多余空白行
+    // 折叠多余空白行（首尾空白留给调用方：分段拼接时它是正文的一部分）
     let mut cleaned = String::new();
     let mut last_nl = false;
     for c in decoded.chars() {
@@ -1582,7 +1584,7 @@ fn html_to_text(html: &str) -> String {
             last_nl = false;
         }
     }
-    cleaned.trim().to_string()
+    cleaned
 }
 
 /// 详情 JSON → WorkshopItem（纯函数，不发网络请求）。
@@ -1627,11 +1629,13 @@ pub fn item_from_detail(
         .unwrap_or_default()
         .trim()
         .to_string();
+    let (description, description_segments) = prepare_description(&description);
 
     WorkshopItem {
         id: id.to_string(),
         title,
-        description: truncate(&strip_bbcode(&description), MAX_DESC_CHARS),
+        description,
+        description_segments,
         author_name,
         author_steam_id,
         preview_url,
@@ -1661,6 +1665,7 @@ pub fn item_from_detail(
         raw: detail.clone(),
         cn_title: None,
         cn_description: None,
+        cn_description_segments: Vec::new(),
         screenshots: Vec::new(),
         parent_collections: Vec::new(),
     }
@@ -2297,40 +2302,316 @@ fn decode_entities(input: &str) -> String {
         .replace("&apos;", "'")
 }
 
-/// 描述里常带 BBCode，界面上直接显示会很脏，这里做最简处理。
-fn strip_bbcode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '[' {
-            // 吃掉到 ] 为止的标签；[h1] 这类保留一个换行感
-            let mut tag = String::new();
-            while let Some(&next) = chars.peek() {
-                chars.next();
-                if next == ']' {
-                    break;
-                }
-                tag.push(next);
-            }
-            if tag.starts_with("h1") || tag.starts_with("h2") || tag == "/h1" || tag == "/h2" {
-                out.push('\n');
-            }
-            if tag == "*" {
-                out.push_str("\n· ");
-            }
-        } else {
-            out.push(c);
+impl DescSeg {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            url: None,
         }
+    }
+}
+
+/// 往分段数组里追加纯文字：并进上一段（省得一个字一段），
+/// 顺手把跨段的连续换行折成一个——和老的 `html_to_text` 整段处理保持一致。
+fn push_plain(segs: &mut Vec<DescSeg>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    match segs.last_mut() {
+        Some(last) if last.url.is_none() => {
+            if last.text.ends_with('\n') {
+                last.text.push_str(text.trim_start_matches('\n'));
+            } else {
+                last.text.push_str(text);
+            }
+        }
+        _ => segs.push(DescSeg::plain(text)),
+    }
+}
+
+/// 分段拼回纯文本：`description` 字段仍要能给人看、给搜索用。
+fn segments_text(segs: &[DescSeg]) -> String {
+    let mut out = String::new();
+    for seg in segs {
+        out.push_str(&seg.text);
     }
     out.trim().to_string()
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
+/// 按字符数截断分段，和纯文本用同一套规则（否则「看原文」和中文版长度对不上）。
+fn truncate_segments(segs: Vec<DescSeg>, max: usize) -> Vec<DescSeg> {
+    let mut out: Vec<DescSeg> = Vec::with_capacity(segs.len());
+    let mut left = max;
+    let mut cut = false;
+    for mut seg in segs {
+        let n = seg.text.chars().count();
+        if n <= left {
+            left -= n;
+            out.push(seg);
+            continue;
+        }
+        seg.text = seg.text.chars().take(left).collect();
+        seg.text.push('…');
+        out.push(seg);
+        cut = true;
+        break;
     }
-    let cut: String = s.chars().take(max).collect();
-    format!("{cut}…")
+    if cut {
+        // 截断后末尾的空行没意义
+        if let Some(last) = out.last_mut() {
+            let trimmed = last.text.trim_end().to_string();
+            last.text = trimmed;
+        }
+    }
+    out
+}
+
+/// 简介统一出口：BBCode → 分段 → 截断，纯文本由分段拼回。
+///
+/// 两件事必须一起做：只截纯文本会让界面上的链接跑到文字之外，
+/// 只截分段又会让 `description` 和界面对不上。
+fn prepare_description(raw: &str) -> (String, Vec<DescSeg>) {
+    let segs = trim_segments_edges(truncate_segments(
+        bbcode_segments(raw.trim()),
+        MAX_DESC_CHARS,
+    ));
+    (segments_text(&segs), segs)
+}
+
+/// 掐掉首段的前导空白和末段的尾部空白。
+///
+/// 纯文本那边 `trim()` 一眼就干净了，但界面渲染的是分段：作者习惯在简介开头敲几个空行，
+/// 不掐掉的话描述框顶部就凭空多出一段空白。
+fn trim_segments_edges(mut segs: Vec<DescSeg>) -> Vec<DescSeg> {
+    if let Some(first) = segs.first_mut() {
+        first.text = first.text.trim_start().to_string();
+    }
+    if let Some(last) = segs.last_mut() {
+        last.text = last.text.trim_end().to_string();
+    }
+    segs.retain(|s| !s.text.is_empty());
+    segs
+}
+
+/// BBCode → 分段：`[h1]`/`[h2]` 换行、`[*]` 项目符号（老 `strip_bbcode` 的规则），
+/// 另外把 `[url=地址]文字[/url]` 变成带链接的分段。
+fn bbcode_segments(input: &str) -> Vec<DescSeg> {
+    let mut segs: Vec<DescSeg> = Vec::new();
+    let mut text = String::new();
+    // 正在 `[url]` 里：(href, 链接文字)；`[url]` 不带参数时 href 为空，收尾时用文字补齐
+    let mut link: Option<(String, String)> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c != '[' {
+            match link.as_mut() {
+                Some((_, label)) => label.push(c),
+                None => text.push(c),
+            }
+            continue;
+        }
+        // 吃到 `]` 为止；到末尾都没闭合就当普通方括号
+        let mut tag = String::new();
+        let mut closed = false;
+        while let Some(&next) = chars.peek() {
+            chars.next();
+            if next == ']' {
+                closed = true;
+                break;
+            }
+            tag.push(next);
+        }
+        if !closed {
+            text.push('[');
+            text.push_str(&tag);
+            continue;
+        }
+
+        let lower = tag.to_ascii_lowercase();
+        if lower.starts_with("url=") {
+            // 用原始 tag 取地址（地址大小写敏感），`url=` 是 4 个 ASCII 字节
+            let href = tag["url=".len()..].trim().trim_matches('"').to_string();
+            push_plain(&mut segs, &text);
+            text.clear();
+            link = Some((href, String::new()));
+        } else if lower == "url" {
+            push_plain(&mut segs, &text);
+            text.clear();
+            link = Some((String::new(), String::new()));
+        } else if lower == "/url" {
+            if let Some((href, label)) = link.take() {
+                let href = if href.is_empty() {
+                    label.trim().to_string()
+                } else {
+                    href
+                };
+                match normalize_url(&href) {
+                    Some(url) if !label.trim().is_empty() => {
+                        segs.push(DescSeg {
+                            text: label,
+                            url: Some(url),
+                        });
+                    }
+                    // 不是 http(s)（`steam://` / 相对路径解析失败）就降级成文字，不给前端添坑
+                    _ => push_plain(&mut segs, &label),
+                }
+            }
+        } else if tag.starts_with("h1") || tag.starts_with("h2") || tag == "/h1" || tag == "/h2" {
+            text.push('\n');
+        } else if tag == "*" {
+            text.push_str("\n· ");
+        }
+    }
+
+    push_plain(&mut segs, &text);
+    if let Some((_, label)) = link {
+        push_plain(&mut segs, &label);
+    }
+    segs
+}
+
+/// 只放行 http/https：`javascript:` / `steam://` 之类一律不进前端（点一下就是执行 shell）。
+///
+/// 工坊网页把外链包了一层 `.../linkfilter/?u=<百分号编码的真地址>`，这里顺手解掉；
+/// 站内相对路径补成 `steamcommunity.com` 的绝对地址。
+fn normalize_url(raw: &str) -> Option<String> {
+    const FILTER: &str = "linkfilter/?u=";
+    let url = raw.trim();
+    let url = match url.find(FILTER) {
+        Some(i) => {
+            let rest = &url[i + FILTER.len()..];
+            let encoded = rest.split('&').next().unwrap_or(rest);
+            percent_decode(encoded)
+        }
+        None => url.to_string(),
+    };
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    if url.starts_with('/') {
+        return Some(format!("https://steamcommunity.com{url}"));
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+/// `%E4%B8%AD` → `中`。只处理 `%XX`，解不出来就原样保留（不吞字符）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(byte) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 从 `href="…"` / `class="…"` 里取值（只用于标签片段，不解析完整文档）。
+fn attr(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let rest = &tag[start..];
+    let end = rest.find('"')?;
+    Some(decode_entities(&rest[..end]))
+}
+
+/// 取简介 div 的**内部 HTML**（正文里的 `<a>` 还得再解析成链接，不能直接转纯文本）。
+fn description_inner<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
+    // 必须匹配完整的 class 属性：页面里同时存在 `workshopItemDescription`
+    // 和 `workshopItemDescriptionTitle`，用前缀匹配会先命中后者、抓到「简介」标签文字。
+    let needle = format!("class=\"{marker}\"");
+    let class_at = html.find(&needle)?;
+    // 回退到这个 class 所属 div 的开标签，内容从开标签的 `>` 之后开始
+    let start = html[..class_at].rfind("<div")?;
+    let after_tag = html[start..].find('>')? + start + 1;
+    let mut depth: i32 = 1;
+    let mut pos = after_tag;
+    let bytes = html.as_bytes();
+    let mut end = None;
+    while pos + 1 < bytes.len() {
+        // 注意：`</div>` 以 `</` 开头，不能只判断 `<d`，否则闭合标签永远匹配不上，
+        // depth 不会回落，解析结果必然是 None。
+        if bytes[pos] == b'<' {
+            if bytes[pos..].starts_with(b"<div") {
+                depth += 1;
+                pos += 4;
+                continue;
+            }
+            if bytes[pos..].starts_with(b"</div") {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(pos);
+                    break;
+                }
+                pos += 5;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    Some(&html[after_tag..end?])
+}
+
+/// 简介 HTML → 分段：`<a>` 变链接，Steam 插在链接后面的
+/// `<span class="bb_link_host">[域名]</span>` 整段丢掉（它只是给人看的域名提示）。
+fn html_description_segments(inner: &str) -> Vec<DescSeg> {
+    let mut segs: Vec<DescSeg> = Vec::new();
+    let mut rest = inner;
+    while !rest.is_empty() {
+        let next_anchor = rest.find("<a ");
+        let next_host = rest.find("class=\"bb_link_host\"");
+        let cut = match (next_anchor, next_host) {
+            (Some(a), Some(h)) if h < a => h,
+            (Some(a), _) => a,
+            (None, Some(h)) => h,
+            (None, None) => break,
+        };
+        if cut > 0 {
+            push_plain(&mut segs, &html_to_text_raw(&rest[..cut]));
+            rest = &rest[cut..];
+            continue;
+        }
+        if rest.starts_with("<a ") {
+            let Some(gt) = rest.find('>') else { break };
+            let open = &rest[..gt];
+            let Some(close) = rest.find("</a>") else { break };
+            let label = html_to_text_raw(&rest[gt + 1..close]);
+            match attr(open, "href").as_deref().and_then(normalize_url) {
+                Some(url) if !label.trim().is_empty() => segs.push(DescSeg {
+                    text: label,
+                    url: Some(url),
+                }),
+                _ => push_plain(&mut segs, &label),
+            }
+            rest = &rest[close + 4..];
+        } else {
+            // 走到 bb_link_host：跳到它的 `</span>` 之后
+            let Some(close) = rest.find("</span>") else { break };
+            rest = &rest[close + 7..];
+            // span 前面常跟一个空格/换行，别让它在正文里留个孤零零的空白
+            if segs.last().map(|s| s.text.ends_with(' ')).unwrap_or(false) {
+                if let Some(last) = segs.last_mut() {
+                    last.text = last.text.trim_end().to_string();
+                }
+            }
+        }
+    }
+    push_plain(&mut segs, &html_to_text_raw(rest));
+    segs
 }
 
 /// 本地已存在该物品时的说明（游戏缓存 / 默认库）。
@@ -3112,6 +3393,74 @@ mod tests {
         // BBCode 剥掉，只留纯文本
         assert!(item.description.contains("Bold campaign"));
         assert!(!item.description.contains("[b]"));
+    }
+
+    /// 简介里的链接：接口给 BBCode、网页给 `<a>` + `bb_link_host` 尾巴，
+    /// 两边都要变成同一种分段，否则界面只能显示成「GameMaps版本[www.gamemaps.com]」。
+    #[test]
+    fn bbcode_description_becomes_clickable_segments() {
+        let raw = "看这里 [url=https://www.gamemaps.com/details/29064]GameMaps version[/url]。\
+                   [b]粗体[/b] 和 [url]https://example.com/a?b=1[/url]";
+        let (text, segs) = prepare_description(raw);
+
+        let link = segs
+            .iter()
+            .find(|s| s.url.as_deref() == Some("https://www.gamemaps.com/details/29064"))
+            .expect("必须解析出 gamemaps 链接");
+        assert_eq!(link.text, "GameMaps version");
+
+        // `[url]地址[/url]` 这种没写文字的写法，链接文字就是地址本身
+        assert!(
+            segs.iter()
+                .any(|s| s.url.as_deref() == Some("https://example.com/a?b=1")),
+            "裸 [url] 也要认：{segs:?}"
+        );
+        // 纯文本里不能再有 BBCode 标签，也不能把地址丢掉
+        assert!(!text.contains("[url"), "纯文本残留 BBCode：{text}");
+        assert!(text.contains("GameMaps version"));
+
+        // 非 http(s) 一律降级成文字，别把 `steam://` 之类塞进前端
+        let (_, segs) = prepare_description("[url=steam://run/550]启动[/url]");
+        assert!(segs.iter().all(|s| s.url.is_none()), "非 http(s) 不许当链接");
+        assert!(segs.iter().any(|s| s.text.contains("启动")));
+
+        // 开头几个空行要掐掉，否则描述框顶部凭空多一段空白
+        let (text, segs) = prepare_description("\n\n  第一行\n第二行  \n");
+        assert_eq!(segs[0].text, "第一行\n第二行", "首尾空白没掐干净：{segs:?}");
+        assert_eq!(text, "第一行\n第二行");
+    }
+
+    #[test]
+    fn html_description_links_drop_host_hint() {
+        let inner = "<a class=\"bb_link\" href=\"https://steamcommunity.com/linkfilter/?u=https%3A%2F%2Fwww.gamemaps.com%2Fdetails%2F29064\" target=\"_blank\" rel=\" noopener\" >GameMaps版本</a><span class=\"bb_link_host\">[www.gamemaps.com]</span>。 两个版本互相兼容。";
+        let segs = html_description_segments(inner);
+        let text = segments_text(&segs);
+
+        assert_eq!(segs[0].text, "GameMaps版本");
+        assert_eq!(
+            segs[0].url.as_deref(),
+            Some("https://www.gamemaps.com/details/29064"),
+            "linkfilter 的百分号编码要解开"
+        );
+        assert!(
+            !text.contains("[www.gamemaps.com]"),
+            "域名提示是 Steam 加的，不该留在正文里：{text}"
+        );
+        assert!(text.contains("两个版本互相兼容"), "链接后面的正文不能丢：{text}");
+        // 链接文字和后面的标点之间不能多塞空格
+        assert!(text.starts_with("GameMaps版本。"), "拼接错位：{text}");
+
+        // 链接前面的 `<br>` 不能被 eat 掉，否则正文会和链接粘成一行
+        let segs = html_description_segments("上一行<br><br><a href=\"https://x.test/a\">下一行</a>");
+        assert!(segs[0].text.ends_with('\n'), "换行丢了：{segs:?}");
+        assert_eq!(segs[1].url.as_deref(), Some("https://x.test/a"));
+    }
+
+    #[test]
+    fn percent_decode_keeps_broken_sequences() {
+        assert_eq!(percent_decode("%E4%B8%AD%E6%96%87"), "中文");
+        assert_eq!(percent_decode("100%"), "100%", "不完整的 % 原样保留");
+        assert_eq!(percent_decode("%zz"), "%zz");
     }
 
     #[test]

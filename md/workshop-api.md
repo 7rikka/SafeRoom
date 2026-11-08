@@ -82,7 +82,7 @@ itemcount=1&publishedfileids[0]=2927231410
 | `result` | — | `1` = 正常；其它（如 `9`）= 不存在 / 私有 / 已删除 |
 | `publishedfileid` | `id` | 批量查时靠它把结果对回请求 |
 | `title` | `title` | 空则回退「未命名物品」 |
-| `description` | `description` | 含 BBCode，先 `strip_bbcode` 再截断到 1200 字 |
+| `description` | `description` + `descriptionSegments` | 含 BBCode，解析成分段后截断到 4000 字（`prepare_description`） |
 | `creator` | `authorSteamId` | SteamID64，再用第 6 节换昵称 |
 | `filename` | `filename` | **合集时这里是封面 jpg**，见第 2 节 |
 | `file_size` | `fileSize` | **字符串**（`"299639675"`），按数字取会永远得 0 |
@@ -217,6 +217,10 @@ GET https://steamcommunity.com/sharedfiles/filedetails/?id=<id>&l=schinese
   `workshop/filedetails`，最终 HTML 结构一致，所以两处都调同一个函数
 - 从 HTML 里抠 `<div class="marker">` 之间的简介，以及页面标题；抠不到就返回 `None`，
   界面回退到接口标题，**不影响主流程**
+- 简介里的外链是 `<a class="bb_link" href="…/linkfilter/?u=<百分号编码>">文字</a>`
+  紧跟一个 `<span class="bb_link_host">[域名]</span>`：`html_description_segments`
+  解掉 linkfilter 编码、丢掉域名尾巴，产出的 `DescSeg` 与接口 BBCode 解析结果同构，
+  界面统一按分段渲染（链接点开后走系统浏览器）
 - 必须走代理：`steamcommunity.com` 在国内很多网络下 DNS 被污染
 - 这是唯一一个「尽力而为」的接口，失败只记一条 warn 日志
 
