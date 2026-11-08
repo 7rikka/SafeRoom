@@ -249,14 +249,21 @@ function shotUrl(url: string, w: number, h: number): string {
   return `${base}?imw=${w}&imh=${h}&ima=fit&impolicy=Letterbox&letterbox=false`;
 }
 
-/** 缩略图：封面按正方形取，截图按 16:9 取 */
+/**
+ * 缩略图统一按**正方形框**取：`ima=fit` 会把原图等比缩进这个框，
+ * 再配 `letterbox=false` 把补边裁掉，拿到的就是「保持原比例的小图」
+ * （实测 1580×910 的截图取 160×160 → 160×92，比例一模一样）。
+ *
+ * 以前按 160×90 取，是想让接口直接给一张铺满 16:9 的图；结果非 16:9 的截图
+ * 会被拉成 16:9，再塞进同样 16:9 的缩略图格子，变形就这么带到了界面上。
+ */
 function thumbUrl(s: Shot): string {
-  return s.cover ? shotUrl(s.url, 160, 160) : shotUrl(s.url, 160, 90);
+  return shotUrl(s.url, 320, 320);
 }
 
-/** 点开大图用 1920：1280 在高分屏上明显发软，再大就只是拉长等待 */
+/** 点开大图也走正方形框：宽高都写死会重新把图拉变形，1280 在高分屏上明显发软 */
 function bigUrl(s: Shot): string {
-  return s.cover ? shotUrl(s.url, 1200, 1200) : shotUrl(s.url, 1920, 1080);
+  return shotUrl(s.url, 1920, 1920);
 }
 
 /** 大图预览的当前下标；null 表示没打开。原来这里摆一张 16:9 大图，太占地方 */
@@ -551,7 +558,6 @@ function openInSteam(id: string) {
                 v-if="!brokenShots.includes(s.url)"
                 :src="thumbUrl(s)"
                 alt=""
-                loading="lazy"
                 @error="markShotBroken(s.url)"
               />
               <Icon v-else name="image" :size="16" />
@@ -1086,13 +1092,17 @@ function openInSteam(id: string) {
 .gal-thumbs {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 
+/* 缩略图统一 16:9 的格子：封面是方图，让它跟着图自己撑高的话整条带子会被顶出一条，
+   卡片高度也跟着跳。所以格子固定、图片用 cover 裁（裁掉，不是拉扁——原图比例是对的）。 */
 .gal-thumb {
   flex: 0 0 auto;
-  width: 84px;
-  height: 47px;
+  position: relative;
+  width: 96px;
+  height: 54px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -1105,7 +1115,13 @@ function openInSteam(id: string) {
   transition: border-color 0.15s, transform 0.12s;
 }
 
+/* 图片铺满格子，比例交给 object-fit：
+   `cover` 居中裁掉多余部分（正方形封面 → 取中间一条），不会变形。
+   用绝对定位而不是 `height: 100%`：格子是 `place-items: center` 的网格，
+   百分比高度在网格项里会被当成 auto，图片会按自身比例撑出格子再被裁。 */
 .gal-thumb img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: cover;
