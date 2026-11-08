@@ -37,6 +37,7 @@ L4D2 工坊的 tag 是作者勾选的**固定英文枚举**（`Campaigns` / `Ver
 | `Models` / `Model` | 模型 | |
 | `Textures` / `Texture` | 贴图 | |
 | `Weapons` / `Weapon` | 武器 | |
+| `Melee` | 近战武器 | 工坊的近战/冷兵器 MOD 常用，别翻成「混战」 |
 | `UI` | 界面 | |
 | `HUD` | 界面 HUD | 与 `UI` 区分，避免两个 chip 一模一样 |
 | `Animations` | 动作 | |
