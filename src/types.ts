@@ -231,6 +231,12 @@ export interface ServerDetail {
   rulesError: string | null;
 }
 
+/** 工坊页面上的 tag 分组（Game Content / Game Modes），只存在于网页 HTML 里 */
+export interface TagGroup {
+  label: string;
+  tags: string[];
+}
+
 export interface WorkshopItem {
   id: string;
   title: string;
@@ -244,7 +250,16 @@ export interface WorkshopItem {
   tags: string[];
   subscriptions: number;
   favorited: number;
+  /** 历史收藏总数（工坊页「不重复收藏总计」） */
+  lifetimeFavorited: number;
+  /** 工坊页「不重复访客数」 */
   views: number;
+  /** 星级 1–5，网页抓不到为 null */
+  rating: number | null;
+  /** 评价条数，网页抓不到为 null */
+  ratingCount: number | null;
+  /** 网页上的 tag 分组，抓不到为空数组 */
+  tagGroups: TagGroup[];
   filename: string | null;
   /** UGC 内容 id（hcontent_file） */
   ugcId: string | null;
@@ -268,6 +283,21 @@ export interface WorkshopCollection {
   description: string;
   previewUrl: string | null;
   authorSteamId: string;
+  timeCreated: number;
+  timeUpdated: number;
+  /** 合集自身的「不重复访客数」 */
+  views: number;
+  /** 当前收藏人数 */
+  favorited: number;
+  /** 不重复收藏总计 */
+  lifetimeFavorited: number;
+  rating: number | null;
+  ratingCount: number | null;
+  tagGroups: TagGroup[];
+  /** 接口给扁平 tag，网页分组抓不到时前端回退用它 */
+  tags: string[];
+  cnTitle: string | null;
+  cnDescription: string | null;
   /** 按作者排好的子项 */
   items: WorkshopItem[];
 }

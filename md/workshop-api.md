@@ -90,8 +90,13 @@ itemcount=1&publishedfileids[0]=2927231410
 | `hcontent_file` | — | 仅 `file_url` 缺失时的兜底，见第 4 节 |
 | `preview_url` | `previewUrl` | 封面，界面直接用 |
 | `time_created` / `time_updated` | `…At` | 接口给 **Unix 秒**，代码里 ×1000 换成毫秒 |
-| `tags[].tag` | `tags` | 界面显示的分类 |
-| `subscriptions` / `favorited` / `views` | 同名字段 | 详情页显示热度 |
+| `tags[].tag` | `tags` | 界面显示的分类；**丢失了「Game Content / Game Modes」分组**，分组只能从网页取（第 5 节） |
+| `subscriptions` / `favorited` / `views` | 同名字段 | 详情页显示热度；`views` 就是工坊页的「不重复访客数」 |
+| `lifetime_favorited` | `lifetimeFavorited` | 工坊页的「不重复收藏总计」（`favorited` 是当前收藏人数） |
+
+> 工坊页右侧那三个数字全在接口里，**不需要抓网页**：
+> `views`（不重复访客数）、`favorited`（当前收藏人数）、`lifetime_favorited`（不重复收藏总计）。
+> 只有**星级、评价数、标签分组**拿不到，要走第 5 节的 HTML。
 
 ### 容错
 
@@ -200,7 +205,7 @@ GET https://api.steampowered.com/ISteamRemoteStorage/GetUGCFileDetails/v1/?appid
 
 也就是说这条路实际上已经废了，留着只是不给老数据一个硬崩。实际下载只认 `file_url`。
 
-## 5. 工坊网页 HTML（中文标题 / 简介）
+## 5. 工坊网页 HTML（中文标题 / 评分 / 标签分组）
 
 ```http
 GET https://steamcommunity.com/sharedfiles/filedetails/?id=<id>&l=schinese
@@ -208,12 +213,26 @@ GET https://steamcommunity.com/sharedfiles/filedetails/?id=<id>&l=schinese
 
 - 物品接口**不做**翻译，中文标题只在网页里，`l=` 取 `settings.workshop_language` 对应 token
   （`schinese` / `tchinese` / `english` …，见 `language_token`）
+- 合集页和物品页共用这一个 URL：合集的 `sharedfiles` 链接会 302 到
+  `workshop/filedetails`，最终 HTML 结构一致，所以两处都调同一个函数
 - 从 HTML 里抠 `<div class="marker">` 之间的简介，以及页面标题；抠不到就返回 `None`，
   界面回退到接口标题，**不影响主流程**
 - 必须走代理：`steamcommunity.com` 在国内很多网络下 DNS 被污染
 - 这是唯一一个「尽力而为」的接口，失败只记一条 warn 日志
 
-> 函数：`scrape_cn`
+顺带从同一份 HTML 里抠三样接口没有的东西：
+
+| 数据 | HTML 位置 | 说明 |
+| --- | --- | --- |
+| 星级 | `div.fileRatingDetails > img` 的 `…/4-star_large.png` | 1–5 的整数（Steam 不支持半星），`parse_rating` 从文件名取 |
+| 评价数 | `div.numRatings` 文本「2,402 个评价」 | 去掉非数字字符再解析 |
+| 标签分组 | 每个 `div.workshopTags` 里的 `span.workshopTagsTitle` + 若干 `<a>` | 分组标题恒为英文 `Game Content` / `Game Modes`，中文在界面上做映射 |
+
+没评分的物品没有 `fileRatingDetails`，抓不到就返回 `None`，界面不画星级 chip。
+合集同样适用（右侧统计栏的评分 / 评价数 / 分组标签都来自这里）。
+
+> 函数：`scrape_page`（返回 `PageScrape`，含中文文案 + 上述三项）；
+> 纯解析部分 `parse_rating` / `parse_tag_groups` 可离线测
 
 ## 6. 作者昵称 XML
 
@@ -259,10 +278,11 @@ GET https://steamcommunity.com/profiles/<steamID64>/?xml=1
      └─ link_kind        → 是不是 /workshop/ 路径
         └─ lookup
            ├─ GetCollectionDetails   （合集就走 fetch_collection）
-           │    └─ GetPublishedFileDetails × ceil(n/100)
+           │    ├─ GetPublishedFileDetails × ceil(n/100)
+           │    └─ sharedfiles/ HTML   （评分 / 评价数 / 标签分组，尽力而为）
            └─ GetPublishedFileDetails
                 ├─ profiles/?xml=1      （作者昵称）
-                └─ sharedfiles/ HTML    （中文标题，尽力而为）
+                └─ sharedfiles/ HTML    （中文标题 / 评分 / 标签分组，尽力而为）
 
 点「下载」
   └─ GetPublishedFileDetails → file_url

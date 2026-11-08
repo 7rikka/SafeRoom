@@ -99,6 +99,54 @@ const speedText = computed(() => {
 
 const tags = computed(() => translateTags(item.value?.tags ?? [], tagLang.value));
 
+/** 工坊网页的 tag 分组标题没有中文版（`Game Content` / `Game Modes` 恒为英文） */
+const TAG_GROUP_ZH: Record<string, string> = {
+  "Game Content": "游戏内容",
+  "Game Modes": "游戏模式",
+};
+
+/** 访客 / 收藏这类数字动辄六七位，不分组根本数不清 */
+function formatCount(n: number | null | undefined): string {
+  return (n ?? 0).toLocaleString("zh-CN");
+}
+
+/**
+ * 合集右栏的标签分组：优先用网页抓到的分组（「内容 / 模式」这层归类接口没有），
+ * 抓不到就退回接口的扁平 tags，至少别让这一块空着。
+ */
+const collectionTagGroups = computed(() => {
+  const c = collection.value;
+  if (!c) return [];
+  if (c.tagGroups.length) {
+    return c.tagGroups.map((g) => ({
+      label: TAG_GROUP_ZH[g.label] ?? g.label,
+      tags: translateTags(g.tags, tagLang.value),
+    }));
+  }
+  const flat = translateTags(c.tags, tagLang.value);
+  return flat.length ? [{ label: "标签", tags: flat }] : [];
+});
+
+/** 合集右栏有没有东西可画（网页没抓到 + 接口也没数据时整块不出现） */
+const hasCollectionStats = computed(() => {
+  const c = collection.value;
+  if (!c) return false;
+  return (
+    c.rating !== null ||
+    c.views > 0 ||
+    c.favorited > 0 ||
+    c.lifetimeFavorited > 0 ||
+    c.timeCreated > 0 ||
+    collectionTagGroups.value.length > 0
+  );
+});
+
+/** 星级：1–5 的整数，实心星画到 rating，其余画空心 */
+function stars(rating: number | null): boolean[] {
+  const filled = Math.max(0, Math.min(5, Math.round(rating ?? 0)));
+  return Array.from({ length: 5 }, (_, i) => i < filled);
+}
+
 /** 「全部字段」：把接口返回的每个键摊开成 键/值 两列。 */
 const rawEntries = computed(() => {
   const raw = item.value?.raw;
@@ -335,7 +383,13 @@ function openInSteam(id: string) {
           <span class="chip"><Icon name="box" :size="11" />{{ formatBytes(item.fileSize) }}</span>
           <span v-if="item.filename" class="chip mono">{{ item.filename }}</span>
           <span class="chip"><Icon name="clock" :size="11" />{{ formatDate(item.timeUpdated) }} 更新</span>
-          <span class="chip">{{ item.subscriptions.toLocaleString("zh-CN") }} 订阅</span>
+          <span class="chip">{{ formatCount(item.subscriptions) }} 订阅</span>
+          <span class="chip">{{ formatCount(item.views) }} 访客</span>
+          <span class="chip">{{ formatCount(item.favorited) }} 收藏</span>
+          <span v-if="item.rating !== null" class="chip rating" :title="`${item.rating} / 5 星`">
+            <span class="stars"><span v-for="(on, i) in stars(item.rating)" :key="i" :class="{ on }">★</span></span>
+            {{ item.ratingCount !== null ? `${formatCount(item.ratingCount)} 个评价` : "已评级" }}
+          </span>
           <span v-if="item.banned" class="chip danger"><Icon name="alert" :size="11" />已被封禁</span>
         </div>
 
@@ -452,6 +506,61 @@ function openInSteam(id: string) {
           </div>
           <p v-if="collection.description" class="desc">{{ collection.description }}</p>
         </div>
+
+        <!-- 右栏：和工坊页右侧一致（评分 / 访客 / 收藏 / 分类 / 时间） -->
+        <aside v-if="hasCollectionStats" class="col-stats">
+          <div v-if="collection.rating !== null" class="stat-block stat-rating">
+            <span class="stars" :title="`${collection.rating} / 5 星`">
+              <span v-for="(on, i) in stars(collection.rating)" :key="i" :class="{ on }">★</span>
+            </span>
+            <span class="rating-count">
+              {{ collection.ratingCount !== null ? `${formatCount(collection.ratingCount)} 个评价` : "已评级" }}
+            </span>
+          </div>
+
+          <div
+            v-if="collection.views || collection.favorited || collection.lifetimeFavorited"
+            class="stat-block"
+          >
+            <div v-if="collection.views" class="stat-row">
+              <span class="stat-num">{{ formatCount(collection.views) }}</span>
+              <span class="stat-label">不重复访客数</span>
+            </div>
+            <div v-if="collection.favorited" class="stat-row">
+              <span class="stat-num">{{ formatCount(collection.favorited) }}</span>
+              <span class="stat-label">当前收藏人数</span>
+            </div>
+            <div v-if="collection.lifetimeFavorited" class="stat-row">
+              <span class="stat-num">{{ formatCount(collection.lifetimeFavorited) }}</span>
+              <span class="stat-label">不重复收藏总计</span>
+            </div>
+          </div>
+
+          <div v-if="collectionTagGroups.length" class="stat-block">
+            <div v-for="g in collectionTagGroups" :key="g.label" class="stat-tag">
+              <span class="stat-tag-label">{{ g.label }}：</span>
+              <span class="stat-tag-val">{{ g.tags.join("、") }}</span>
+            </div>
+          </div>
+
+          <div v-if="collection.timeCreated || collection.timeUpdated" class="stat-block">
+            <div v-if="collection.timeCreated" class="stat-row stat-row-date">
+              <span class="stat-label">发表于</span>
+              <span class="stat-date">{{ formatDate(collection.timeCreated) }}</span>
+            </div>
+            <div v-if="collection.timeUpdated" class="stat-row stat-row-date">
+              <span class="stat-label">更新日期</span>
+              <span class="stat-date">{{ formatDate(collection.timeUpdated) }}</span>
+            </div>
+          </div>
+
+          <p
+            v-if="collection.rating === null && !collection.tagGroups.length"
+            class="stat-hint"
+          >
+            评分 / 标签分组来自工坊网页，本次没抓到（检查「设置 → 网络代理」）
+          </p>
+        </aside>
       </div>
 
       <div class="col-list">
@@ -1188,6 +1297,111 @@ function openInSteam(id: string) {
   min-width: 0;
 }
 
+/* ---------- 合集右栏统计（对齐工坊页右侧那一条） ---------- */
+
+.col-stats {
+  flex: 0 0 216px;
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  font-size: 11.5px;
+}
+
+.stat-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+/* 块与块之间来一条细线，最后一块不留尾巴 */
+.stat-block + .stat-block {
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.stat-rating {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ★ 是文本不是图标：工坊的星级本来就是整颗实心 */
+.stars {
+  display: inline-flex;
+  gap: 1px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--border-strong);
+}
+
+.stars .on {
+  color: var(--warn);
+}
+
+.rating-count {
+  color: var(--text-3);
+}
+
+.stat-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.stat-num {
+  flex: 0 0 auto;
+  min-width: 54px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-label {
+  color: var(--text-3);
+}
+
+.stat-row-date {
+  justify-content: space-between;
+}
+
+.stat-date {
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-tag {
+  display: flex;
+  gap: 4px;
+  line-height: 1.5;
+}
+
+.stat-tag-label {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+.stat-tag-val {
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.stat-hint {
+  margin: 0;
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+/* 物品卡片里的星级 chip */
+.chip.rating {
+  gap: 5px;
+}
+
 .col-list {
   display: flex;
   flex-direction: column;
@@ -1290,6 +1504,15 @@ function openInSteam(id: string) {
 
   .col-cover-lg {
     width: 96px;
+  }
+
+  /* 窄窗口：统计栏从右栏落到下面整行，别把标题挤成一条竖线 */
+  .col-head {
+    flex-wrap: wrap;
+  }
+
+  .col-stats {
+    flex: 1 1 100%;
   }
 }
 </style>

@@ -36,6 +36,18 @@ const PROBE_ITEM_ID: &str = "3727233094";
 /// 小于这个体积不值得分块（线程启动开销比省下的时间还大）
 const MIN_PARALLEL_SIZE: u64 = 3 * 1024 * 1024;
 
+/// 工坊页面上的 tag 分组，例如「Game Content: Campaigns」「Game Modes: Single Player, Co-op」。
+///
+/// 接口只给一个扁平的 tag 列表，分组（内容 / 模式）只存在于网页 HTML 里，
+/// 所以这个结构只能由 [`scrape_page`] 填充；抓不到就是空数组。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TagGroup {
+    /// 分组标题，已去掉结尾的冒号（`Game Content` / `Game Modes`）
+    pub label: String,
+    pub tags: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopItem {
@@ -51,7 +63,16 @@ pub struct WorkshopItem {
     pub tags: Vec<String>,
     pub subscriptions: u64,
     pub favorited: u64,
+    /// 历史收藏总数（工坊页上的「不重复收藏总计」）
+    pub lifetime_favorited: u64,
+    /// 工坊页上的「不重复访客数」，接口字段就叫 `views`
     pub views: u64,
+    /// 星级（1–5），来自网页评分图；没评分或没抓到为 `None`
+    pub rating: Option<u8>,
+    /// 评价条数，来自网页 `numRatings`
+    pub rating_count: Option<u64>,
+    /// 网页上的 tag 分组；抓不到为空数组
+    pub tag_groups: Vec<TagGroup>,
     pub filename: Option<String>,
     /// UGC 内容 id（`hcontent_file`），拼 `GetUGCFileDetails` 直链时用
     pub ugc_id: Option<String>,
@@ -77,6 +98,22 @@ pub struct WorkshopCollection {
     pub description: String,
     pub preview_url: Option<String>,
     pub author_steam_id: String,
+    pub time_created: u64,
+    pub time_updated: u64,
+    /// 合集自身的浏览 / 收藏数据（和物品同源，接口直接给）
+    pub views: u64,
+    pub favorited: u64,
+    pub lifetime_favorited: u64,
+    /// 星级与评价数（网页抓取，抓不到为 `None`）
+    pub rating: Option<u8>,
+    pub rating_count: Option<u64>,
+    /// 网页上的 tag 分组（`Game Content` / `Game Modes`）
+    pub tag_groups: Vec<TagGroup>,
+    /// 平铺的 tag，接口原样（网页抓不到分组时前端可回退到它）
+    pub tags: Vec<String>,
+    /// 工坊网页抓到的中文标题 / 简介（取不到为 `None`）
+    pub cn_title: Option<String>,
+    pub cn_description: Option<String>,
     /// 按作者排的顺序（`sortorder`）
     pub items: Vec<WorkshopItem>,
 }
@@ -841,10 +878,14 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 工坊接口返回的中文简介永远是作者手写的英文（Steam 不机器翻译），
     // 真·中文只在 steamcommunity.com 的 HTML 里。这里走代理抓网页、尽力而为，
     // 抓不到就保持 None，界面回退到接口标题/简介。
+    // 顺带把接口没有的东西也抠出来：星级、评价数、tag 分组。
     if let Some(token) = language_token(&settings.workshop_language) {
-        if let Some((cn_title, cn_desc)) = scrape_cn(id, token, settings.proxy.as_deref()) {
-            item.cn_title = Some(cn_title);
-            item.cn_description = Some(cn_desc);
+        if let Some(page) = scrape_page(id, token, settings.proxy.as_deref()) {
+            item.cn_title = page.cn_title;
+            item.cn_description = page.cn_description;
+            item.rating = page.rating;
+            item.rating_count = page.rating_count;
+            item.tag_groups = page.tag_groups;
             crate::logs::info(
                 "workshop",
                 format!("抓到工坊中文标题：{}", item.cn_title.as_deref().unwrap_or("-")),
@@ -958,6 +999,26 @@ fn fetch_collection(
         .trim()
         .to_string();
 
+    // 合集页和物品页同源：网页里除了中文文案，还有接口不给的星级 / 评价数 / 标签分组。
+    // 抓不到（没代理、被墙、结构变了）就保持空，界面自动隐藏这些块。
+    let mut page = PageScrape::default();
+    if let Some(token) = language_token(&settings.workshop_language) {
+        if let Some(found) = scrape_page(id, token, settings.proxy.as_deref()) {
+            page = found;
+        }
+    }
+
+    let tags = head
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("tag").and_then(|v| v.as_str()))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
     Ok(WorkshopCollection {
         id: id.to_string(),
         title,
@@ -972,6 +1033,18 @@ fn fetch_collection(
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string(),
+        // 接口给 Unix 秒，与物品一致换算成毫秒
+        time_created: num(&head, "time_created") * 1000,
+        time_updated: num(&head, "time_updated") * 1000,
+        views: num(&head, "views"),
+        favorited: num(&head, "favorited"),
+        lifetime_favorited: num(&head, "lifetime_favorited"),
+        rating: page.rating,
+        rating_count: page.rating_count,
+        tag_groups: page.tag_groups,
+        tags,
+        cn_title: page.cn_title,
+        cn_description: page.cn_description,
         items,
     })
 }
@@ -1082,10 +1155,35 @@ fn language_token(lang: &str) -> Option<&'static str> {
     })
 }
 
-/// 从工坊网页 HTML 里抠中文标题和简介。
+/// 从工坊网页 HTML 里抓到的东西：中文文案 + 接口没有的统计字段。
+///
+/// 所有字段都是「能抓就抓，抓不到为空」，调用方不需要关心网页结构是否变了。
+#[derive(Debug, Clone, Default)]
+pub struct PageScrape {
+    pub cn_title: Option<String>,
+    pub cn_description: Option<String>,
+    pub rating: Option<u8>,
+    pub rating_count: Option<u64>,
+    pub tag_groups: Vec<TagGroup>,
+}
+
+impl PageScrape {
+    /// 一条都没抓到就没必要往返回里塞，也让「没抓到」和「抓到了空」可区分。
+    fn is_empty(&self) -> bool {
+        self.cn_title.is_none()
+            && self.cn_description.is_none()
+            && self.rating.is_none()
+            && self.rating_count.is_none()
+            && self.tag_groups.is_empty()
+    }
+}
+
+/// 从工坊网页 HTML 里抠中文标题/简介、星级、评价数和 tag 分组。
 ///
 /// 必须走代理：国内直连 steamcommunity.com 不通。失败一律返回 `None`，不影响主流程。
-fn scrape_cn(id: &str, token: &str, proxy: Option<&str>) -> Option<(String, String)> {
+/// 合集页和物品页共用同一个 URL 形状（`sharedfiles` 对合集会被 302 到 `workshop` 页），
+/// 所以两处都调这一个函数。
+fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape> {
     let url = format!(
         "https://steamcommunity.com/sharedfiles/filedetails/?id={id}&l={token}"
     );
@@ -1096,7 +1194,7 @@ fn scrape_cn(id: &str, token: &str, proxy: Option<&str>) -> Option<(String, Stri
             return None;
         }
     };
-    crate::logs::net("http", format!("→ GET {url}（抓中文标题/简介）"));
+    crate::logs::net("http", format!("→ GET {url}（抓中文标题/简介/评分/标签）"));
     let resp = match client
         .get(&url)
         .set("Accept-Language", "zh-CN,zh;q=0.9")
@@ -1132,20 +1230,123 @@ fn scrape_cn(id: &str, token: &str, proxy: Option<&str>) -> Option<(String, Stri
         .unwrap_or_default()
         .trim()
         .to_string();
-    if title.is_empty() && desc.is_empty() {
+    let (rating, rating_count) = parse_rating(&html);
+    let tag_groups = parse_tag_groups(&html);
+    let page = PageScrape {
+        cn_title: (!title.is_empty()).then_some(title),
+        cn_description: (!desc.is_empty()).then_some(desc),
+        rating,
+        rating_count,
+        tag_groups,
+    };
+    if page.is_empty() {
         crate::logs::warn(
             "workshop",
-            format!("工坊页面没抠到中文标题/简介（HTML {} 字节）", html.len()),
+            format!("工坊页面没抠到任何可用字段（HTML {} 字节）", html.len()),
         );
         return None;
     }
     crate::logs::info(
         "workshop",
-        format!("抓到工坊中文：{}", title.chars().take(40).collect::<String>()),
+        format!(
+            "网页抓取：标题={} · 星级={} · 评价={} · 标签组={}",
+            page.cn_title.as_deref().unwrap_or("-"),
+            page.rating.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
+            page.rating_count
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".into()),
+            page.tag_groups.len()
+        ),
     );
-    // 只抓到标题也照样返回，界面单独判断两个字段，别因为简介为空把标题一起丢了
-    Some((title, desc))
+    Some(page)
 }
+
+/// 网页评分：`<div class="fileRatingDetails"><img src="…/5-star_large.png">`。
+/// 星级只可能是 1–5 的整数（Steam 不支持半星），从图片文件名里取。
+fn parse_rating(html: &str) -> (Option<u8>, Option<u64>) {
+    let rating = html
+        .find("fileRatingDetails")
+        .and_then(|at| {
+            // 只看这一段，避免误伤页面别处的 `-star_` 图片
+            let seg = &html[at..(at + 400).min(html.len())];
+            let star = seg.find("-star")?;
+            let head = &seg[..star];
+            let digits: String = head
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            digits.parse::<u8>().ok().filter(|v| (1..=5).contains(v))
+        });
+
+    let rating_count = extract_div_text(html, "numRatings").and_then(|text| {
+        let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    });
+
+    (rating, rating_count)
+}
+
+/// 网页 tag 分组：每个 `<div class="workshopTags">` 里有一个
+/// `<span class="workshopTagsTitle">Game Content:&nbsp;</span>` 加若干 `<a>标签</a>`。
+///
+/// 接口给的 tag 是扁平的，丢失了「内容 / 模式」这层归类，只能从这里补。
+fn parse_tag_groups(html: &str) -> Vec<TagGroup> {
+    let mut groups = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find("class=\"workshopTags\"") {
+        let at = pos + rel;
+        // 整块到下一个 `</div>` 就够：这块本身不嵌套，标签都在 `<a>` 里
+        let end = html[at..]
+            .find("</div>")
+            .map(|e| at + e)
+            .unwrap_or(html.len());
+        let block = &html[at..end];
+        pos = end;
+
+        let label = block
+            .find("workshopTagsTitle")
+            .and_then(|t| {
+                let after = &block[t..];
+                let open = after.find('>')? + t + 1;
+                let close = block[open..].find("</span>")? + open;
+                Some(html_to_text(&block[open..close]))
+            })
+            .map(|t| t.trim().trim_end_matches([':', '：']).trim().to_string())
+            .unwrap_or_default();
+        if label.is_empty() {
+            continue;
+        }
+
+        let mut tags = Vec::new();
+        let mut cursor = 0;
+        while let Some(open) = block[cursor..].find("<a ") {
+            let start = cursor + open;
+            let Some(gt) = block[start..].find('>') else {
+                break;
+            };
+            let content_at = start + gt + 1;
+            let Some(close) = block[content_at..].find("</a>") else {
+                break;
+            };
+            let text = html_to_text(&block[content_at..content_at + close])
+                .trim()
+                .to_string();
+            if !text.is_empty() {
+                tags.push(text);
+            }
+            cursor = content_at + close + 4;
+        }
+        if !tags.is_empty() {
+            groups.push(TagGroup { label, tags });
+        }
+    }
+    groups
+}
+
 
 /// 在 HTML 里找 `<div class="<marker>">…</div>`，按 div 深度配平取出内部文本。
 /// `highlightContent` 内部还有嵌套 div，直接截到第一个 `</div>` 会丢一大半内容。
@@ -1285,7 +1486,12 @@ pub fn item_from_detail(
         tags,
         subscriptions: num(detail, "subscriptions"),
         favorited: num(detail, "favorited"),
+        lifetime_favorited: num(detail, "lifetime_favorited"),
         views: num(detail, "views"),
+        // 星级 / 评价数 / 标签分组只能从网页抓，先给空，由 fetch 填
+        rating: None,
+        rating_count: None,
+        tag_groups: Vec::new(),
         filename: detail
             .get("filename")
             .and_then(|v| v.as_str())
@@ -2770,5 +2976,33 @@ mod tests {
     #[test]
     fn html_to_text_strips_tags_and_entities() {
         assert_eq!(html_to_text("A &amp; B<br/>C <div>x</div>"), "A & B\nC x");
+    }
+
+    /// 工坊页右栏：星级图 + 评价条数。数字要从图片名与「2,402 个评价」里取干净。
+    #[test]
+    fn parses_rating_star_image_and_count() {
+        let html = r#"<div class="ratingSection">
+  <div class="fileRatingDetails"><img src="https://x/public/images/sharedfiles/4-star_large.png?v=2" /></div>
+  <div class="numRatings">2,402 个评价</div>
+</div>"#;
+        assert_eq!(parse_rating(html), (Some(4), Some(2402)));
+
+        // 没有评分区（新物品）时不能瞎猜
+        assert_eq!(parse_rating("<div>nothing here</div>"), (None, None));
+    }
+
+    /// 右栏的「Game Content / Game Modes」两组标签，接口只给扁平 tag，分组只能从网页拿。
+    #[test]
+    fn parses_workshop_tag_groups() {
+        let html = r#"<div data-panel="{}" class="workshopTags"><span class="workshopTagsTitle">Game Content:&nbsp;</span><a href="/x">Campaigns</a></div><div data-panel="{}" class="workshopTags"><span class="workshopTagsTitle">Game Modes:&nbsp;</span><a href="/y">Single Player</a>, <a href="/z">Co-op</a>, <a href="/w">Realism</a></div>"#;
+        let groups = parse_tag_groups(html);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "Game Content");
+        assert_eq!(groups[0].tags, vec!["Campaigns"]);
+        assert_eq!(groups[1].label, "Game Modes");
+        assert_eq!(groups[1].tags, vec!["Single Player", "Co-op", "Realism"]);
+
+        // 页面上没有 tag 块时是空数组，不是爆炸
+        assert!(parse_tag_groups("<div>无</div>").is_empty());
     }
 }
