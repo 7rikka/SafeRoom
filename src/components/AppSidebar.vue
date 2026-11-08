@@ -11,6 +11,9 @@ import type { IconName } from "./icon-paths";
 defineProps<{ view: ViewKey }>();
 defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>();
 
+/** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
+const APP_VERSION = __APP_VERSION__;
+
 const { mods, enabledCount, totalSize, activeLibrary, libraries, isGameLibrary } = useLibrary();
 const { theme, themes, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
@@ -50,7 +53,9 @@ function badge(key: ViewKey): string {
       </div>
       <div class="brand-text">
         <strong>安全屋</strong>
-        <span>SAFEROOM</span>
+        <span class="brand-sub"
+          >SAFEROOM<span class="ver" :title="`当前版本 ${APP_VERSION}`">v{{ APP_VERSION }}</span></span
+        >
       </div>
     </div>
 
@@ -169,6 +174,20 @@ function badge(key: ViewKey): string {
   font-size: 9.5px;
   letter-spacing: 2.2px;
   color: var(--text-3);
+}
+
+/* 版本号：跟在 SAFEROOM 后面，弱化成标签而不是正文 */
+.brand-text .ver {
+  margin-left: 5px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--fill-soft);
+  color: var(--text-2);
+  font-size: 9px;
+  letter-spacing: 0.2px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .nav {

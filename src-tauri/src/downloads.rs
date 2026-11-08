@@ -181,7 +181,7 @@ impl DownloadManager {
     ///
     /// 检查和写入在同一把锁里完成：两个深链几乎同时到达时，后到的那个看到的是
     /// 已经落位的任务，不会双双通过检查。
-    pub fn push(&self, mut task: DownloadTask) -> EnqueueResult {
+    pub fn push(&self, task: DownloadTask) -> EnqueueResult {
         if let Ok(mut tasks) = self.tasks.lock() {
             if let Some(existing) = tasks.iter_mut().find(|t| {
                 t.workshop_id == task.workshop_id

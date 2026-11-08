@@ -1,12 +1,22 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 // Tauri 期望固定端口，端口被占用时直接失败而不是自动切换
 const host = process.env.TAURI_DEV_HOST;
 
+// 版本号只有 package.json 一个来源，构建时注入成常量，
+// 界面里同步就能读到（不用等 getVersion() 的异步返回）。
+const pkg = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf8")) as {
+  version: string;
+};
+
 export default defineConfig({
   plugins: [vue()],
+  define: {
+    __APP_VERSION__: JSON.stringify(pkg.version),
+  },
   resolve: {
     alias: {
       "@": resolve(__dirname, "src"),
