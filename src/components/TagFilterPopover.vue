@@ -17,6 +17,11 @@ const props = defineProps<{
   /** 每个标签对应的 mod 数量 */
   counts?: Record<string, number>;
   lang: "zh" | "en";
+  /**
+   * 浮层层级。默认 50；放进模态对话框里时要压过遮罩（弹窗一般是 70），
+   * 否则面板会被遮罩盖住——它被 Teleport 到 body，不在弹窗的堆叠上下文里。
+   */
+  zIndex?: number;
 }>();
 
 const emit = defineEmits<{ (e: "update", tags: string[]): void }>();
@@ -97,7 +102,11 @@ function onOutside(event: MouseEvent) {
 }
 
 function onKey(event: KeyboardEvent) {
-  if (event.key === "Escape") close();
+  if (event.key !== "Escape") return;
+  // 这里注册的是 window 的**捕获**阶段监听，比弹窗的冒泡监听先跑；
+  // 不掐掉的话，在弹窗里按 Esc 会同时关面板 + 关弹窗上一步（一次退两级）。
+  event.stopPropagation();
+  close();
 }
 
 /** 点面板内部滚动不该关闭；页面整体滚动时位置会飘，直接收起 */
@@ -155,7 +164,12 @@ onUnmounted(detach);
         v-if="open"
         ref="panel"
         class="tf-panel"
-        :style="{ top: `${pos.top}px`, left: `${pos.left}px`, width: `${PANEL_W}px` }"
+        :style="{
+          top: `${pos.top}px`,
+          left: `${pos.left}px`,
+          width: `${PANEL_W}px`,
+          zIndex: zIndex ?? 50,
+        }"
         role="dialog"
         aria-label="标签筛选"
       >

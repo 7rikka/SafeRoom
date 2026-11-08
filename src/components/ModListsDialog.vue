@@ -3,9 +3,12 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import qrcode from "qrcode-generator";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
+import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask } from "@/composables/useConfirm";
+import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { decodeShare, encodeShare } from "@/modlist";
+import { translateTag } from "@/tags";
 import type { ListItem, ModEntry, ModList } from "@/types";
 import { copyText } from "@/utils";
 
@@ -19,6 +22,8 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const toast = useToast();
+/** 标签语言跟着设置走（与库页面的筛选浮层同一个来源） */
+const { tagLang } = useLibrary();
 
 const lists = ref<ModList[]>([]);
 const selectedId = ref<string | null>(null);
@@ -36,6 +41,8 @@ const renameDraft = ref("");
 
 const pickQuery = ref("");
 const picked = ref<Set<string>>(new Set());
+/** 「添加 MOD」候选列表的标签筛选（与库页面一样：命中任一即显示） */
+const pickTags = ref<string[]>([]);
 
 const importCode = ref("");
 const importError = ref("");
@@ -57,13 +64,50 @@ const missingCount = computed(
 const pickable = computed(() => {
   const inList = new Set((selected.value?.mods ?? []).map((m) => m.file.toLowerCase()));
   const query = pickQuery.value.trim().toLowerCase();
+  const tags = pickTags.value;
   return props.mods.filter((mod) => {
     if (inList.has(mod.fileName.toLowerCase())) return false;
+    if (tags.length && !tags.some((tag) => (mod.tags ?? []).includes(tag))) return false;
     if (!query) return true;
     const hay = `${displayName(mod)} ${mod.fileName} ${mod.author ?? ""}`.toLowerCase();
     return hay.includes(query);
   });
 });
+
+/** 库内出现过的全部标签（原始英文值），喂给筛选浮层 */
+const allTags = computed<string[]>(() => {
+  const set = new Set<string>();
+  for (const mod of props.mods) for (const tag of mod.tags ?? []) set.add(tag);
+  return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
+});
+
+/** 标签 → 库内数量，浮层右侧显示命中数 */
+const tagCounts = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const mod of props.mods) {
+    for (const tag of mod.tags ?? []) map[tag] = (map[tag] ?? 0) + 1;
+  }
+  return map;
+});
+
+function labelOf(tag: string): string {
+  return translateTag(tag, tagLang.value);
+}
+
+function removePickTag(tag: string) {
+  pickTags.value = pickTags.value.filter((t) => t !== tag);
+}
+
+function clearPickTags() {
+  pickTags.value = [];
+}
+
+/** 进「添加 MOD」时把上一轮的勾选与筛选清掉，免得看着像是没数据 */
+function openPick() {
+  picked.value = new Set();
+  pickTags.value = [];
+  mode.value = "pick";
+}
 
 function displayName(mod: ModEntry): string {
   return (mod.customTitle ?? "").trim() || (mod.workshopTitle ?? "").trim() || mod.title;
@@ -396,7 +440,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     </button>
                   </h3>
                   <div class="pane-actions">
-                    <button class="btn btn-sm" @click="((picked = new Set()), (mode = 'pick'))">
+                    <button class="btn btn-sm" @click="openPick">
                       <Icon name="plus" :size="13" /> 添加 MOD
                     </button>
                     <button class="btn btn-sm" :disabled="!selected.mods.length" @click="openShare">
@@ -474,12 +518,40 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   <Icon name="search" :size="14" />
                   <input v-model="pickQuery" placeholder="搜索名称 / 文件名 / 作者" />
                 </div>
+                <TagFilterPopover
+                  :tags="allTags"
+                  :selected="pickTags"
+                  :counts="tagCounts"
+                  :lang="tagLang"
+                  :z-index="90"
+                  @update="(next) => (pickTags = next)"
+                />
                 <button class="link" @click="toggleAll">
                   {{ picked.size >= pickable.length ? "全不选" : "全选" }}
                 </button>
               </div>
+
+              <div v-if="pickTags.length" class="pick-tags">
+                <span class="pick-tags-label">标签</span>
+                <button
+                  v-for="tag in pickTags"
+                  :key="tag"
+                  class="tag-chip"
+                  :title="`移除「${labelOf(tag)}」筛选`"
+                  @click="removePickTag(tag)"
+                >
+                  {{ labelOf(tag) }}
+                  <Icon name="x" :size="10" />
+                </button>
+                <button class="link" @click="clearPickTags()">清空</button>
+              </div>
+
               <div v-if="!pickable.length" class="pane-empty">
-                当前库里没有可添加的 MOD（可能都已在清单里）。
+                {{
+                  pickTags.length
+                    ? "没有符合标签筛选、且还没加进清单的 MOD。"
+                    : "当前库里没有可添加的 MOD（可能都已在清单里）。"
+                }}
               </div>
               <ul v-else class="items pick">
                 <li
@@ -496,6 +568,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     <span class="item-title">{{ displayName(mod) }}</span>
                     <span class="item-file">{{ mod.fileName }}</span>
                   </div>
+                  <span v-for="tag in (mod.tags ?? []).slice(0, 2)" :key="tag" class="chip tag">
+                    {{ labelOf(tag) }}
+                  </span>
+                  <span v-if="(mod.tags ?? []).length > 2" class="chip tag">
+                    +{{ mod.tags.length - 2 }}
+                  </span>
                   <span v-if="mod.workshopId" class="chip workshop">WORKSHOP</span>
                 </li>
               </ul>
@@ -860,6 +938,45 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+/* 已选标签：浮层里选完得能看见选了啥，也方便一个个摘掉 */
+.pick-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.pick-tags-label {
+  color: var(--text-3);
+}
+
+.tag-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tag-chip:hover {
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
+
+.chip.tag {
+  color: var(--text-2);
+  border-color: var(--border);
+  background: var(--fill-soft);
 }
 
 .search {
