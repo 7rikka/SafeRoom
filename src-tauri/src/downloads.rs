@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
@@ -28,7 +28,7 @@ use crate::workshop::{
 
 pub const EVENT: &str = "downloads://update";
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadTask {
     /// 队列内唯一 key（同一个物品重复下载也各算一条）
@@ -126,6 +126,40 @@ fn is_placeholder_title(title: &str) -> bool {
     title.trim().starts_with("工坊物品 ")
 }
 
+/// 磁盘上的下载记录：就一张任务表，顺序即入队顺序。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StoreFile {
+    #[serde(default)]
+    tasks: Vec<DownloadTask>,
+}
+
+/// 上次退出时还没收尾的状态。`verifying` 也算：那会儿文件还没改名落位。
+fn unfinished(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "resolving" | "downloading" | "copying" | "verifying" | "paused"
+    )
+}
+
+/// 超出上限时从**最旧的已结束任务**开始丢：正在跑的一条都不能丢。
+fn trimmed(tasks: &[DownloadTask]) -> Vec<DownloadTask> {
+    if tasks.len() <= MAX_PERSISTED {
+        return tasks.to_vec();
+    }
+    let mut out = tasks.to_vec();
+    let mut excess = out.len() - MAX_PERSISTED;
+    let mut index = 0;
+    while excess > 0 && index < out.len() {
+        if unfinished(&out[index].status) {
+            index += 1;
+        } else {
+            out.remove(index);
+            excess -= 1;
+        }
+    }
+    out
+}
+
 pub struct DownloadManager {
     tasks: Mutex<Vec<DownloadTask>>,
     cancels: Mutex<HashMap<String, CancelFlag>>,
@@ -137,7 +171,12 @@ pub struct DownloadManager {
     active: AtomicUsize,
     /// 同时跑几条，跟着设置里的「同时下载任务数」走
     limit: AtomicUsize,
+    /// 落盘位置（`%APPDATA%\<标识>\downloads.json`）；没设就只在内存里跑
+    store: Mutex<Option<PathBuf>>,
 }
+
+/// 最多保留多少条任务记录。下载历史会一直长，封个顶（300 条约 100 KB）。
+const MAX_PERSISTED: usize = 300;
 
 impl Default for DownloadManager {
     fn default() -> Self {
@@ -149,11 +188,90 @@ impl Default for DownloadManager {
             queue_paused: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             limit: AtomicUsize::new(crate::settings::DEFAULT_CONCURRENT_DOWNLOADS as usize),
+            store: Mutex::new(None),
         }
     }
 }
 
 impl DownloadManager {
+    /// 指定落盘位置（`AppState::new` 里调用一次）。
+    pub fn attach_store(&self, path: PathBuf) {
+        if let Ok(mut store) = self.store.lock() {
+            *store = Some(path);
+        }
+    }
+
+    fn store_path(&self) -> Option<PathBuf> {
+        self.store.lock().ok().and_then(|s| s.clone())
+    }
+
+    /// 启动时把上次的任务读回来。
+    ///
+    /// 上次没下完的那些接不下去（续传偏移只存在内存里，进程一退就没了），
+    /// 一律标成 `canceled` 并写清原因：留着 `downloading` 会让界面永远显示
+    /// 「99% 下载中」，比直接说「已中断」更误导。
+    pub fn restore(&self) {
+        let Some(path) = self.store_path() else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let file: StoreFile = match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+            Ok(file) => file,
+            Err(err) => {
+                crate::logs::warn("download", format!("下载历史读不出来，忽略：{err}"));
+                return;
+            }
+        };
+
+        let now = now_millis();
+        let mut interrupted = 0usize;
+        let mut tasks: Vec<DownloadTask> = file
+            .tasks
+            .into_iter()
+            .map(|mut task| {
+                if unfinished(&task.status) {
+                    interrupted += 1;
+                    task.status = "canceled".to_string();
+                    task.message = "上次退出时还没下完，已中断（可以重新添加）".to_string();
+                    task.speed = 0;
+                    task.finished_at = Some(now);
+                }
+                task
+            })
+            .collect();
+
+        let total = tasks.len();
+        tasks.drain(..total.saturating_sub(MAX_PERSISTED));
+        if let Ok(mut slot) = self.tasks.lock() {
+            *slot = tasks;
+        }
+        if total > 0 {
+            crate::logs::info(
+                "download",
+                format!("已恢复 {total} 条下载记录（{interrupted} 条上次未完成，标为已中断）"),
+            );
+        }
+    }
+
+    /// 落盘。只在「任务增删 / 状态变化」时调用：
+    /// 进度回调每秒来上百次，跟着写会把磁盘打满。
+    fn persist(&self) {
+        let Some(path) = self.store_path() else { return };
+        let Ok(tasks) = self.tasks.lock().map(|t| trimmed(&t)) else {
+            return;
+        };
+        let Ok(text) = serde_json::to_string_pretty(&StoreFile { tasks }) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
     pub fn list(&self) -> Vec<DownloadTask> {
         self.tasks
             .lock()
@@ -226,6 +344,8 @@ impl DownloadManager {
             }
             tasks.push(task.clone());
         }
+        // 新任务落位后写一次：下次启动还能看到这条（已完成的历史尤其重要）
+        self.persist();
         EnqueueResult {
             task,
             created: true,
@@ -469,7 +589,12 @@ impl DownloadManager {
                 let _ = std::fs::remove_file(part);
             }
             tasks.retain(|t| t.key != key || t.is_downloading());
-            return tasks.len() != before;
+            let changed = tasks.len() != before;
+            if changed {
+                drop(tasks);
+                self.persist();
+            }
+            return changed;
         }
         false
     }
@@ -479,7 +604,12 @@ impl DownloadManager {
         if let Ok(mut tasks) = self.tasks.lock() {
             let before = tasks.len();
             tasks.retain(|t| t.is_active());
-            return before - tasks.len();
+            let removed = before - tasks.len();
+            if removed > 0 {
+                drop(tasks);
+                self.persist();
+            }
+            return removed;
         }
         0
     }
@@ -491,8 +621,16 @@ impl DownloadManager {
     {
         let mut tasks = self.tasks.lock().ok()?;
         let task = tasks.iter_mut().find(|t| t.key == key)?;
+        let before = task.status.clone();
         f(task);
-        Some(task.clone())
+        let out = task.clone();
+        let status_changed = before != out.status;
+        // 锁放掉再写盘：persist 自己还要拿一次 tasks
+        drop(tasks);
+        if status_changed {
+            self.persist();
+        }
+        Some(out)
     }
 
     fn take_next(&self) -> Option<DownloadTask> {
@@ -1218,5 +1356,60 @@ mod tests {
         // 新任务还能正常入队，不会被上一步的队列暂停卡住
         manager.push(DownloadTask::new("3", "lib", "演示库"));
         assert!(!manager.queue_paused());
+    }
+
+    #[test]
+    fn history_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("saferoom_dl_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let manager = DownloadManager::default();
+        manager.attach_store(path.clone());
+        let mut done = DownloadTask::new("2927231410", "game", "Left 4 Dead 2");
+        done.status = "done".to_string();
+        done.title = "Silent Hill 1 (1/4)".to_string();
+        manager.push(done);
+        let mut running = DownloadTask::new("2927233120", "game", "Left 4 Dead 2");
+        running.status = "downloading".to_string();
+        manager.push(running);
+        assert!(path.exists(), "入队后应该已经落盘");
+
+        // 新实例 = 重启
+        let again = DownloadManager::default();
+        again.attach_store(path);
+        again.restore();
+        let list = again.list();
+        assert_eq!(list.len(), 2);
+
+        let finished = list.iter().find(|t| t.workshop_id == "2927231410").unwrap();
+        assert_eq!(finished.status, "done");
+        assert_eq!(finished.title, "Silent Hill 1 (1/4)", "标题要一起存下来");
+
+        // 上次没下完的接不下去，必须明确标成「已中断」，不能留 downloading
+        let broken = list.iter().find(|t| t.workshop_id == "2927233120").unwrap();
+        assert_eq!(broken.status, "canceled");
+        assert!(broken.message.contains("中断"));
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn trimming_drops_old_finished_but_keeps_running() {
+        let mut tasks = Vec::new();
+        for i in 0..(MAX_PERSISTED + 5) {
+            let mut task = DownloadTask::new(&format!("{i}"), "game", "Left 4 Dead 2");
+            task.status = "done".to_string();
+            tasks.push(task);
+        }
+        let mut running = DownloadTask::new("running", "game", "Left 4 Dead 2");
+        running.status = "downloading".to_string();
+        tasks.push(running);
+
+        let kept = trimmed(&tasks);
+        assert_eq!(kept.len(), MAX_PERSISTED);
+        // 正在跑的那条一定还在，被丢的是最旧的几个已结束任务
+        assert!(kept.iter().any(|t| t.workshop_id == "running"));
+        assert!(!kept.iter().any(|t| t.workshop_id == "0"));
     }
 }

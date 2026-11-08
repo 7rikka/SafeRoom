@@ -28,6 +28,9 @@ impl AppState {
         migrate_legacy_config(&config_path, &dir);
         let settings = Settings::load(&config_path);
         let downloads = DownloadManager::default();
+        // 下载记录（含历史）落盘到配置文件旁边：重启后队列不该凭空消失
+        downloads.attach_store(dir.join("downloads.json"));
+        downloads.restore();
         // 并发数来自配置，重启后要还原上次的选择
         downloads.set_limit(settings.max_concurrent_downloads() as usize);
 

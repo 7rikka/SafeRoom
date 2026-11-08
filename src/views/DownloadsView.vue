@@ -111,8 +111,28 @@ function eta(task: DownloadTask): string {
   return humanEta(Math.round(left / task.speed));
 }
 
+/**
+ * 「进行中」的显示顺序：正在下载的置顶，排队的压到下面。
+ *
+ * 队列本身是先进先出，但新加进来的任务会插到列表最前面（见 useDownloads），
+ * 于是一条正在下载的任务会被后面刚排队的顶下去——看起来像「它不动了」。
+ * 这里按状态分三档，同档内保持原有先后（正在下载的几条之间、排队之间都别乱序）。
+ */
+const activeSorted = computed(() => {
+  const rank = (task: DownloadTask) => {
+    if (["downloading", "resolving", "copying", "verifying"].includes(task.status)) return 0;
+    if (task.status === "paused") return 1;
+    return 2; // queued
+  };
+  return active.value
+    .map((task, index) => ({ task, index }))
+    .sort((a, b) => rank(a.task) - rank(b.task) || a.index - b.index)
+    .map((x) => x.task);
+});
+
+/** 编号按**显示顺序**给：从上到下 1、2、3，不要出现「#3 挂在 #1 上面」 */
 function queuePosition(task: DownloadTask): number {
-  return active.value.findIndex((t) => t.key === task.key) + 1;
+  return activeSorted.value.findIndex((t) => t.key === task.key) + 1;
 }
 
 async function onClear() {
@@ -282,7 +302,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         <span v-if="paused.length" class="faint"> · {{ paused.length }} 个已暂停</span>
       </h2>
       <article
-        v-for="task in active"
+        v-for="task in activeSorted"
         :key="task.key"
         class="task card is-active"
         :class="{ 'is-paused': task.status === 'paused' }"
