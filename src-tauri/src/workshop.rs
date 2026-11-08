@@ -881,35 +881,33 @@ fn parse_collection_children(json: &serde_json::Value) -> Option<Vec<String>> {
     )
 }
 
-/// 问一次「这个 id 是不是合集」。是 → 子项 id；不是、或探测本身失败 → `None`。
+/// 问一次「这个 id 是不是合集」。
 ///
-/// 探测失败不往上抛：让后面真正拉详情那一步去报错，报出来的话才和用户的操作对得上。
-fn collection_children(id: &str, settings: &Settings) -> Option<Vec<String>> {
+/// - `Ok(Some(ids))`：是合集；
+/// - `Ok(None)`：接口明确说不是合集；
+/// - `Err(..)`：探测本身失败（断网、代理挂了）。
+///
+/// 最后一种必须和「不是合集」区分开：链接明说了是 list 的时候，
+/// 把网络故障当成「不是合集」会退化成去下合集封面那张 jpg。
+fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Vec<String>>> {
     let form = [("collectioncount", "1"), ("publishedfileids[0]", id)];
-    let agent = match agent(settings.proxy.as_deref()) {
-        Ok(agent) => agent,
-        Err(e) => {
-            crate::logs::warn("http", format!("合集探测建连失败：{e}"));
-            return None;
-        }
-    };
+    let agent = agent(settings.proxy.as_deref())
+        .map_err(|e| AppError::other(format!("连接 Steam 失败：{e}")))?;
     crate::logs::net("http", format!("→ POST {COLLECTION_URL}（探测是否合集）"));
-    let resp = match agent.post(COLLECTION_URL).send_form(&form) {
-        Ok(resp) => resp,
-        Err(err) => {
-            crate::logs::warn("http", format!("合集探测失败：{err}"));
-            return None;
-        }
-    };
+    let resp = agent
+        .post(COLLECTION_URL)
+        .send_form(&form)
+        .map_err(|e| AppError::other(format!("查询合集信息失败：{e}")))?;
     let text = resp.into_string().unwrap_or_default();
     crate::logs::net("http", format!("← {} 字节", text.len()));
-    let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let json = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| AppError::other(format!("合集信息解析失败：{e}")))?;
     let children = parse_collection_children(&json);
     match &children {
         Some(ids) => crate::logs::info("workshop", format!("{id} 是合集：{} 个子项", ids.len())),
         None => crate::logs::net("http", format!("  {id} 不是合集")),
     }
-    children
+    Ok(children)
 }
 
 /// 拉合集：先拿合集自身（标题/简介/封面），再批量拿所有子项。
@@ -1014,21 +1012,28 @@ fn looks_like_image(filename: Option<&str>) -> bool {
 /// 取回来发现是图片（=其实是合集）再补一次合集展开。
 pub fn lookup(id: &str, hint: Option<LinkKind>, settings: &Settings) -> AppResult<WorkshopLookup> {
     if hint == Some(LinkKind::Collection) {
-        if let Some(children) = collection_children(id, settings) {
-            return fetch_collection(id, &children, settings).map(WorkshopLookup::Collection);
+        match collection_children(id, settings)? {
+            Some(children) => {
+                return fetch_collection(id, &children, settings).map(WorkshopLookup::Collection);
+            }
+            // 网址像合集但接口说不是：当作单个物品，别把用户挡在门外
+            None => crate::logs::warn(
+                "workshop",
+                format!("{id} 的网址形如合集，但接口说不是，按单个物品处理"),
+            ),
         }
-        // 网址像合集但接口说不是：当作单个物品，别把用户挡在门外
-        crate::logs::warn(
-            "workshop",
-            format!("{id} 的网址形如合集，但接口说不是，按单个物品处理"),
-        );
     }
 
     let item = fetch(id, settings)?;
 
     // 兜底：拿回来的要是图片，说明这是合集被当成了物品（会把封面 jpg 存成 vpk）
     if looks_like_image(item.filename.as_deref()) {
-        if let Some(children) = collection_children(id, settings) {
+        let children = collection_children(id, settings).map_err(|e| {
+            AppError::other(format!(
+                "{id} 返回的是图片，看起来是合集，但查询合集信息失败：{e}"
+            ))
+        })?;
+        if let Some(children) = children {
             crate::logs::info(
                 "workshop",
                 format!(
@@ -1048,7 +1053,7 @@ pub fn expand_collection(
     id: &str,
     settings: &Settings,
 ) -> AppResult<Option<WorkshopCollection>> {
-    match collection_children(id, settings) {
+    match collection_children(id, settings)? {
         Some(children) => fetch_collection(id, &children, settings).map(Some),
         None => Ok(None),
     }
@@ -2085,6 +2090,15 @@ pub fn download(
         ))
     })?;
     check_cancel(cancel)?;
+
+    // 合集在物品接口里同样是 result=1，但 `file_url` 指向的是它的封面图。
+    // 正常链接会标成 list 走展开，可万一被当成单个物品放进来，绝不能把一张 jpg 存进库里。
+    if looks_like_image(filename.as_deref()) {
+        return Err(AppError::other(format!(
+            "物品 {id} 返回的是图片（{}），说明它其实是合集。请用合集链接 saferoom://list/{id} 重试。",
+            filename.as_deref().unwrap_or("-")
+        )));
+    }
 
     // 只有这条路径会真的碰 CDN；游戏缓存复制那条分支上面已经返回了
     let proxy_url = download_proxy(settings);

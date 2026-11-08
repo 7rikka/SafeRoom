@@ -140,7 +140,7 @@ export async function onDownloadUpdate(
 }
 
 /**
- * 订阅浏览器深链（`saferoom://<工坊ID>`）。
+ * 订阅浏览器深链（`saferoom://item/<物品ID>` / `saferoom://list/<合集ID>`）。
  * 只负责「重新运行中的实例收到链接」这一半；冷启动那一半用 `deeplinkTake()` 取。
  */
 export async function onDeeplink(

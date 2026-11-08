@@ -885,7 +885,8 @@ async function onProbe() {
           <Icon name="info" :size="14" />
           <p>
             装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，
-            点它就通过 <code class="mono">saferoom://</code> 把链接交给本程序：自动切到「下载」页并把物品加进队列。
+            点它就通过 <code class="mono">saferoom://item/&lt;物品ID&gt;</code> 把链接交给本程序；
+            合集页的按钮走 <code class="mono">saferoom://list/&lt;合集ID&gt;</code>，本程序会把合集里的物品整包加进队列。
             首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。
           </p>
         </div>

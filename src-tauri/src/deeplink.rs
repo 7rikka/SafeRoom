@@ -1,4 +1,4 @@
-//! 浏览器扩展联动：`saferoom://<工坊ID>` 深链。
+//! 浏览器扩展联动：`saferoom://item/<工坊ID>`、`saferoom://list/<合集ID>` 深链。
 //!
 //! 干三件事：
 //! 1. **注册协议**：启动时把 `saferoom://` 写进 `HKCU\Software\Classes`（用户级，不要管理员），
@@ -21,11 +21,23 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{AppError, AppResult};
+use crate::workshop::LinkKind;
 
-/// 协议名（`saferoom://2927231410`）
+/// 协议名（`saferoom://item/2927231410`）
 pub const SCHEME: &str = "saferoom";
 /// 链接被接住之后推给前端的事件名
 pub const EVENT: &str = "deeplink://workshop";
+
+/// 一条深链：id + 路径给出的类型提示。
+///
+/// 扩展现在按页面类型生成两种链接：`saferoom://item/<id>` / `saferoom://list/<id>`。
+/// 有提示就照着走，省掉一次「它是不是合集」的探测；老写法（纯 id）没有提示，
+/// 仍然由接口判断。
+#[derive(Debug, Clone)]
+pub struct DeepLink {
+    pub id: String,
+    pub kind: Option<LinkKind>,
+}
 
 /// 一次深链的处理结果，连同事件一起交给前端做提示。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,13 +69,13 @@ pub fn current_link() -> Option<String> {
     None
 }
 
-/// 从 `saferoom://` 链接里挖出工坊 id。
+/// 从 `saferoom://` 链接里挖出工坊 id 和类型提示。
 ///
-/// 兼容这几种写法，扩展以后怎么改都不用动后端：
-/// - `saferoom://2927231410`
-/// - `saferoom://download?id=2927231410`
-/// - `saferoom://l4d2/2927231410`
-pub fn parse_link(url: &str) -> Option<String> {
+/// 认这几种写法：
+/// - `saferoom://item/2927231410` → 单个物品（扩展对物品页生成的链接）
+/// - `saferoom://list/2927240371` → 合集（扩展对合集页生成的链接）
+/// - `saferoom://2927231410` / `saferoom://download?id=…` / `saferoom://l4d2/…` → 老写法，类型未知
+pub fn parse_link(url: &str) -> Option<DeepLink> {
     let raw = url.trim().trim_matches('"');
     let lower = raw.to_ascii_lowercase();
     let rest = if let Some(pos) = lower.find(&format!("{SCHEME}:")) {
@@ -73,11 +85,37 @@ pub fn parse_link(url: &str) -> Option<String> {
     };
     let body = rest.trim_start_matches('/');
 
-    // 先交给工坊模块那套解析（认得纯数字和 ?id=）；它认不出的自定义路径再兜底扫数字
-    if let Some(id) = crate::workshop::parse_id(body) {
-        return Some(id);
+    // 第一段路径决定类型；段后面（`<id>`、`?id=<id>`、`<id>?x=1`）才是 id
+    let (head, tail) = match body.split_once('/') {
+        Some((head, tail)) => (head, tail),
+        None => (body, ""),
+    };
+    let kind = match head.to_ascii_lowercase().as_str() {
+        "item" | "mod" | "file" => Some(LinkKind::Item),
+        "list" | "collection" | "collections" => Some(LinkKind::Collection),
+        _ => None,
+    };
+
+    if let Some(kind) = kind {
+        let id = crate::workshop::parse_id(tail).or_else(|| first_digits(tail))?;
+        // 工坊 id 至少 4 位；`saferoom://item/12` 这种明显是拼错的，别拿去请求
+        if id.len() < 4 {
+            return None;
+        }
+        return Some(DeepLink {
+            id,
+            kind: Some(kind),
+        });
     }
-    let digits: String = body
+
+    // 老写法：交给工坊模块那套解析（认得纯数字和 ?id=）；它认不出的自定义路径再兜底扫数字
+    let id = crate::workshop::parse_id(body).or_else(|| first_digits(body))?;
+    Some(DeepLink { id, kind: None })
+}
+
+/// 兜底：从任意文本里抠出第一段至少 4 位的数字。
+fn first_digits(text: &str) -> Option<String> {
+    let digits: String = text
         .chars()
         .skip_while(|c| !c.is_ascii_digit())
         .take_while(|c| c.is_ascii_digit())
@@ -277,19 +315,19 @@ fn serve_one(app: AppHandle, mut stream: TcpStream, token: &str) -> std::io::Res
         let _ = writeln!(stream, "denied");
         return Ok(());
     }
-    let Some(id) = parse_link(link.trim()) else {
+    let Some(link) = parse_link(link.trim()) else {
         let _ = writeln!(stream, "bad");
         return Ok(());
     };
 
     // 先入队再回 ok：转发方拿到 ok 时任务已经在队列里，不会出现「点完没反应」
-    match accept(&app, &id) {
+    match accept(&app, &link) {
         Ok(_) => {
             let _ = writeln!(stream, "ok");
         }
         Err(e) => {
             let _ = writeln!(stream, "err");
-            crate::logs::warn("deeplink", format!("链接 {id} 入队失败: {e}"));
+            crate::logs::warn("deeplink", format!("链接 {} 入队失败: {e}", link.id));
         }
     }
     Ok(())
@@ -297,32 +335,91 @@ fn serve_one(app: AppHandle, mut stream: TcpStream, token: &str) -> std::io::Res
 
 /* ---------------- 接住链接 ---------------- */
 
-/// 处理一条深链：把窗口拉到前台 → 入队 → 通知前端 → 后台补标题。
+/// 处理一条深链：入队 → 通知前端 → 后台补标题。
 pub fn handle(app: &AppHandle, url: &str) -> AppResult<DeeplinkNotice> {
-    let id = parse_link(url).ok_or_else(|| {
-        AppError::InvalidPath(format!("链接里没有工坊 id: {url}"))
-    })?;
-    accept(app, &id)
+    let link = parse_link(url)
+        .ok_or_else(|| AppError::InvalidPath(format!("链接里没有工坊 id: {url}")))?;
+    accept(app, &link)
 }
 
-fn accept(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> {
+fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
+    let workshop_id = link.id.as_str();
     crate::logs::info(
         "deeplink",
-        format!("收到浏览器深链，准备下载工坊物品 {workshop_id}"),
+        format!(
+            "收到浏览器深链：{workshop_id}（{}）",
+            match link.kind {
+                Some(LinkKind::Collection) => "合集",
+                Some(LinkKind::Item) => "单个物品",
+                None => "链接没标类型，按接口判断",
+            }
+        ),
     );
 
     // 故意不碰主窗口：用户在浏览器里排队下一堆 MOD 时，窗口被反复拎到前台会打断操作。
     // 静默入队，反馈交给桌面右下角的提醒（可在设置里关掉）。
 
-    // 深链里只有 id、没有网址，看不出是合集还是单个物品，只能问一次接口。
-    // 不问的后果很具体：合集会把它自己的封面 jpg 当成 vpk 存进库里。
-    let state = app.state::<crate::state::AppState>();
-    if let Ok(settings) = state.settings() {
-        if let Ok(Some(collection)) = crate::workshop::expand_collection(workshop_id, &settings) {
-            return accept_collection(app, &collection);
+    let settings = app.state::<crate::state::AppState>().settings().ok();
+
+    match link.kind {
+        // 扩展明确说是合集：整包展开，不用再猜
+        Some(LinkKind::Collection) => {
+            let Some(settings) = settings else {
+                return finish(
+                    app,
+                    DeeplinkNotice {
+                        workshop_id: workshop_id.to_string(),
+                        ok: false,
+                        title: None,
+                        error: Some("读不到设置（检查一下代理配置），无法展开合集".to_string()),
+                    },
+                );
+            };
+            match crate::workshop::expand_collection(workshop_id, &settings) {
+                Ok(Some(collection)) => accept_collection(app, &collection),
+                // 链接写着 list、接口说不是合集：别把人挡在门外，按单个物品下
+                Ok(None) => {
+                    crate::logs::warn(
+                        "deeplink",
+                        format!("{workshop_id} 用了 list 链接，但接口说不是合集，按单个物品处理"),
+                    );
+                    accept_item(app, workshop_id)
+                }
+                Err(e) => finish(
+                    app,
+                    DeeplinkNotice {
+                        workshop_id: workshop_id.to_string(),
+                        ok: false,
+                        title: None,
+                        error: Some(format!("展开合集失败：{e}")),
+                    },
+                ),
+            }
+        }
+        // 扩展明确说是单个物品：直接入队，省掉一次探测
+        Some(LinkKind::Item) => accept_item(app, workshop_id),
+        // 老写法（纯 id / ?id=）看不出类型，只能问一次接口。
+        // 不问的后果很具体：合集会把它自己的封面 jpg 当成 vpk 存进库里。
+        None => {
+            if let Some(settings) = settings {
+                match crate::workshop::expand_collection(workshop_id, &settings) {
+                    Ok(Some(collection)) => return accept_collection(app, &collection),
+                    Ok(None) => {}
+                    // 老写法看不出类型，探测失败就照单个物品下；
+                    // 真是合集的话，下载前那道「图片名」检查会拦住，不会往库里塞封面
+                    Err(e) => crate::logs::warn(
+                        "deeplink",
+                        format!("{workshop_id} 合集探测失败，按单个物品处理：{e}"),
+                    ),
+                }
+            }
+            accept_item(app, workshop_id)
         }
     }
+}
 
+/// 单个物品：进队列，标题和封面后台补。
+fn accept_item(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> {
     let result = crate::downloads::quick_add(app, workshop_id, None, None, None);
     let notice = match result {
         Ok(task) => {
@@ -443,40 +540,61 @@ fn spawn_meta_fill(app: AppHandle, key: String, workshop_id: String) {
 #[cfg(test)]
 mod tests {
     use super::parse_link;
+    use crate::workshop::LinkKind;
 
     #[test]
-    fn 认得纯数字形式() {
-        assert_eq!(parse_link("saferoom://2927231410").as_deref(), Some("2927231410"));
-        assert_eq!(parse_link("SAFEROOM://2927231410").as_deref(), Some("2927231410"));
-        assert_eq!(parse_link("\"saferoom://2927231410\"").as_deref(), Some("2927231410"));
+    fn 认得扩展的两种链接() {
+        let item = parse_link("saferoom://item/2927231410").unwrap();
+        assert_eq!(item.id, "2927231410");
+        assert_eq!(item.kind, Some(LinkKind::Item));
+
+        let list = parse_link("saferoom://list/2927240371").unwrap();
+        assert_eq!(list.id, "2927240371");
+        assert_eq!(list.kind, Some(LinkKind::Collection));
     }
 
     #[test]
-    fn 认得带查询参数的形式() {
+    fn 大小写与尾巴容错() {
         assert_eq!(
-            parse_link("saferoom://download?id=2927231410").as_deref(),
-            Some("2927231410")
+            parse_link("SAFEROOM://Item/2927231410").unwrap().kind,
+            Some(LinkKind::Item)
         );
+        let quoted = parse_link("\"saferoom://list/2927240371?x=1\"").unwrap();
+        assert_eq!(quoted.id, "2927240371");
+        assert_eq!(quoted.kind, Some(LinkKind::Collection));
+        let trailing = parse_link("saferoom://item/2927231410/").unwrap();
+        assert_eq!(trailing.id, "2927231410");
+        // 宽松一点的别名也认
         assert_eq!(
-            parse_link("saferoom://download/?id=2927231410&x=1").as_deref(),
-            Some("2927231410")
+            parse_link("saferoom://collection/2927240371").unwrap().kind,
+            Some(LinkKind::Collection)
         );
     }
 
     #[test]
-    fn 认得自定义路径并兜底扫数字() {
-        assert_eq!(parse_link("saferoom://l4d2/2927231410").as_deref(), Some("2927231410"));
-        assert_eq!(
-            parse_link("saferoom://open/mod/2927231410/").as_deref(),
-            Some("2927231410")
-        );
+    fn 老写法没有类型提示() {
+        for raw in [
+            "saferoom://2927231410",
+            "saferoom://download?id=2927231410",
+            "saferoom://download/?id=2927231410&x=1",
+            "saferoom://l4d2/2927231410",
+        ] {
+            let link = parse_link(raw).unwrap_or_else(|| panic!("{raw} 应该能解析"));
+            assert_eq!(link.id, "2927231410", "{raw}");
+            assert_eq!(link.kind, None, "{raw} 不该猜类型");
+        }
     }
 
     #[test]
     fn 垃圾输入不瞎猜() {
-        assert_eq!(parse_link("saferoom://"), None);
-        assert_eq!(parse_link("saferoom://download"), None);
-        assert_eq!(parse_link("https://example.com/abc"), None);
-        assert_eq!(parse_link("saferoom://l4d2/abc"), None);
+        assert!(parse_link("saferoom://").is_none());
+        assert!(parse_link("saferoom://download").is_none());
+        // 有类型但没 id：不能退化成「随便扫个数字」
+        assert!(parse_link("saferoom://item").is_none());
+        assert!(parse_link("saferoom://item/").is_none());
+        assert!(parse_link("saferoom://list/abc").is_none());
+        assert!(parse_link("saferoom://item/12").is_none());
+        assert!(parse_link("https://example.com/abc").is_none());
+        assert!(parse_link("saferoom://l4d2/abc").is_none());
     }
 }
