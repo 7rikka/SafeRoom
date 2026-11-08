@@ -146,6 +146,20 @@ pub fn library_remove(state: State<'_, AppState>, id: String) -> AppResult<Libra
     Ok(payload(&settings))
 }
 
+/// 重命名库（只改显示名，目录和启用状态都不动）。
+#[tauri::command]
+pub fn library_rename(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> AppResult<LibraryPayload> {
+    let mut next = state.settings()?;
+    let entry = libraries::rename(&mut next, &id, &name)?;
+    let settings = state.mutate_settings(|s| *s = next.clone())?;
+    logs::info("library", format!("库已重命名：{} → 「{}」", entry.path, entry.name));
+    Ok(payload(&settings))
+}
+
 #[tauri::command]
 pub fn library_activate(state: State<'_, AppState>, id: String) -> AppResult<LibraryPayload> {
     let mut next = state.settings()?;

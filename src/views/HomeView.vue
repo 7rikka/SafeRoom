@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { formatBytes, formatRelative } from "@/utils";
@@ -21,6 +21,7 @@ const {
   scanning,
   detectGame,
   activateLibrary,
+  renameLibrary,
   removeLibrary,
   openLibrary,
   openAddonsDir,
@@ -29,6 +30,35 @@ const {
 
 /** 待确认移除的库 id（避免用浏览器 confirm 阻塞主线程） */
 const pendingRemove = ref<string | null>(null);
+
+/* ---------- 库改名 ---------- */
+
+/** 正在编辑名字的库 id；`null` 表示没有在编辑 */
+const editingLib = ref<string | null>(null);
+const libDraft = ref("");
+/** 同一时刻只有一个输入框在页面上，单个 ref 就够 */
+const libNameInput = ref<HTMLInputElement | null>(null);
+
+async function startLibRename(id: string, name: string) {
+  pendingRemove.value = null;
+  editingLib.value = id;
+  libDraft.value = name;
+  await nextTick();
+  libNameInput.value?.focus();
+  libNameInput.value?.select();
+}
+
+function cancelLibRename() {
+  editingLib.value = null;
+  libDraft.value = "";
+}
+
+async function commitLibRename(id: string) {
+  if (editingLib.value !== id) return;
+  const next = libDraft.value;
+  editingLib.value = null;
+  await renameLibrary(id, next);
+}
 
 const gameReady = computed(() => !!location.value);
 /** 目前只允许一个自建库（游戏库自动注册，不占名额） */
@@ -146,7 +176,20 @@ function askRemove(id: string) {
               <Icon :name="lib.kind === 'game' ? 'gamepad' : 'layers'" :size="16" />
             </span>
             <div class="lib-name">
-              <strong>{{ lib.name }}</strong>
+              <input
+                v-if="editingLib === lib.id"
+                ref="libNameInput"
+                v-model="libDraft"
+                class="lib-name-input"
+                spellcheck="false"
+                @click.stop
+                @keydown.enter.stop.prevent="commitLibRename(lib.id)"
+                @keydown.esc.stop.prevent="cancelLibRename()"
+                @blur="commitLibRename(lib.id)"
+              />
+              <strong v-else :title="`${lib.name}（双击改名）`" @dblclick="startLibRename(lib.id, lib.name)">
+                {{ lib.name }}
+              </strong>
               <span class="lib-kind">{{ lib.kind === "game" ? "游戏库" : "自建库" }}</span>
             </div>
             <span v-if="lib.id === activeId" class="badge-current">使用中</span>
@@ -165,6 +208,9 @@ function askRemove(id: string) {
             <span v-else class="active-hint">
               <Icon name="check" :size="13" /> 已启用状态写在此库
             </span>
+            <button class="icon-btn" title="重命名库" @click="startLibRename(lib.id, lib.name)">
+              <Icon name="pencil" :size="14" />
+            </button>
             <button class="icon-btn" title="打开目录" @click="openLibrary(lib.id)">
               <Icon name="external" :size="14" />
             </button>
@@ -449,6 +495,21 @@ function askRemove(id: string) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 双击库名就地改名：输入框和标题同一行高，切换时不跳 */
+.lib-name-input {
+  width: 100%;
+  min-width: 0;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--accent-line);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  outline: none;
 }
 
 .lib-kind {

@@ -317,6 +317,24 @@ pub fn remove(settings: &mut Settings, id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// 改库的显示名（只动名字，不碰目录与启用状态）。
+///
+/// 游戏库也允许改名：有人同时装了两份 L4D2（正式版 + 测试版），
+/// 名字全叫「Left 4 Dead 2」在侧栏里根本分不出来。
+pub fn rename(settings: &mut Settings, id: &str, name: &str) -> AppResult<LibraryEntry> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::Other("库名称不能为空".to_string()));
+    }
+    let entry = settings
+        .libraries
+        .iter_mut()
+        .find(|l| l.id == id)
+        .ok_or_else(|| AppError::InvalidPath(format!("库不存在: {id}")))?;
+    entry.name = trimmed.to_string();
+    Ok(entry.clone())
+}
+
 pub fn activate(settings: &mut Settings, id: &str) -> AppResult<()> {
     if settings.library(id).is_none() {
         return Err(AppError::InvalidPath(format!("库不存在: {id}")));

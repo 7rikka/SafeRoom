@@ -114,6 +114,7 @@ pub fn run_with(initial: Option<String>) {
             commands::library_list,
             commands::library_create,
             commands::library_remove,
+            commands::library_rename,
             commands::library_activate,
             commands::library_open,
             commands::mods_scan,

@@ -281,6 +281,25 @@ export function useLibrary() {
     return payload;
   }
 
+  /**
+   * 重命名库：只改显示名，目录和启用状态都不动。
+   * 成功后`payload` 里带的是整张库表，直接覆盖本地那份，侧栏/首页一起更新。
+   */
+  async function renameLibrary(id: string, name: string) {
+    const trimmed = name.trim();
+    const target = libraries.value.find((l) => l.id === id);
+    if (!trimmed || trimmed === target?.name) return false;
+    try {
+      const payload = await api.renameLibrary(id, trimmed);
+      applyLibraries(payload);
+      toast.success(`库已改名为「${trimmed}」`);
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
   async function removeLibrary(id: string) {
     const target = libraries.value.find((l) => l.id === id);
     if (target?.kind === "game") {
@@ -701,6 +720,7 @@ export function useLibrary() {
     activateLibrary,
     createLibrary,
     removeLibrary,
+    renameLibrary,
     toggle,
     installToGame,
     detectGame,

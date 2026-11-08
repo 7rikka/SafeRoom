@@ -222,6 +222,7 @@ const COMMAND_ZH: Record<string, string> = {
   library_list: "读取库列表",
   library_open: "打开库",
   library_remove: "移除库",
+  library_rename: "重命名库",
   list_add_mods: "清单添加 MOD",
   list_create: "新建清单",
   list_delete: "删除清单",
@@ -450,6 +451,11 @@ export const api = {
 
   removeLibrary: (id: string) =>
     call<LibraryPayload>("library_remove", { id }, () => mockApi.removeLibrary(id)),
+
+  renameLibrary: (id: string, name: string) =>
+    call<LibraryPayload>("library_rename", { id, name }, () =>
+      mockApi.renameLibrary(id, name),
+    ),
 
   activateLibrary: (id: string) =>
     call<LibraryPayload>("library_activate", { id }, () => mockApi.activateLibrary(id)),

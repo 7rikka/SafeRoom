@@ -471,6 +471,13 @@ export const mockApi = {
     return payload();
   },
 
+  async renameLibrary(id: string, name: string): Promise<LibraryPayload> {
+    await delay(120);
+    const target = libraries.find((l) => l.id === id);
+    if (target) target.name = name.trim() || target.name;
+    return payload();
+  },
+
   async activateLibrary(id: string): Promise<LibraryPayload> {
     await delay(120);
     activeId = id;
