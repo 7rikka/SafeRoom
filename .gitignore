@@ -35,3 +35,5 @@ shots/
 
 # 暂不纳入版本库：README.md 等文档整理好再单独提交
 README.md
+# 例外：浏览器扩展的使用说明要跟源码一起进仓库（上面那条规则会连它一起忽略）
+!extension/README.md

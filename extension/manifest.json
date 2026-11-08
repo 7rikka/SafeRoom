@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Saferoom 创意工坊下载助手",
+  "version": "1.0.0",
+  "description": "在 L4D2 创意工坊的物品页与合集页添加「使用SAFEROOM下载」按钮，通过 saferoom:// 协议拉起本机 Saferoom 应用进行下载。",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://steamcommunity.com/sharedfiles/filedetails*",
+        "https://steamcommunity.com/workshop/filedetails*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
