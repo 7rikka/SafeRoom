@@ -25,6 +25,12 @@ const toast = useToast();
 const { libraries, activeId, refresh, settings } = useLibrary();
 const { init: initDownloads } = useDownloads();
 
+/**
+ * 外部要求「打开这个包」：详情面板点「在 VPK 工具里预览」时由 App 传下来。
+ * 看的是 `seq`，同一个文件连点两次也能再解析一次。
+ */
+const props = defineProps<{ vpkPreset?: { path: string; seq: number } | null }>();
+
 type Tab = "spray" | "vpk" | "vtf" | "servers";
 const tab = ref<Tab>("spray");
 
@@ -66,6 +72,23 @@ onMounted(async () => {
     vtfSource.value = { kind: "file", path: presetVtf };
   }
 });
+
+/**
+ * 详情面板点「在 VPK 工具里预览」：切到 VPK 页签并解析这个包。
+ *
+ * `immediate: false` —— 首帧没有 preset 也要跑一次 watch 的话，会在
+ * `loadVpk` 定义之前执行（整个 setup 阶段就调），什么都打不开。
+ */
+watch(
+  () => props.vpkPreset?.seq ?? 0,
+  async (seq) => {
+    const preset = props.vpkPreset;
+    if (!seq || !preset) return;
+    tab.value = "vpk";
+    await nextTick();
+    await loadVpk(preset.path);
+  },
+);
 
 /* ===================== 喷漆 ===================== */
 

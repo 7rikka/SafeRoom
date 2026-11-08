@@ -17,6 +17,8 @@ const emit = defineEmits<{
   (e: "toggle"): void;
   /** 点「工坊 #id」：切到解析页并直接解析这一条 */
   (e: "open-workshop", id: string): void;
+  /** 点「在 VPK 工具里预览」：把这个包丢给工具箱的 VPK 页签 */
+  (e: "open-vpk", path: string): void;
 }>();
 
 const {
@@ -550,7 +552,12 @@ watch(
         <div class="file-bar">
           <Icon name="box" :size="13" />
           <span class="mono ellipsis">{{ mod.fileName }}</span>
-          <button class="link" @click="reveal(mod.fileName)">定位</button>
+          <button class="link" title="用系统资源管理器定位这个文件" @click="reveal(mod.fileName)">
+            定位
+          </button>
+          <button class="link" title="在「工具箱 → VPK 工具」里打开这个包" @click="emit('open-vpk', mod.absPath)">
+            在 VPK 工具里预览
+          </button>
         </div>
 
         <footer class="actions">
@@ -1189,6 +1196,16 @@ dd {
 .file-bar .mono {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* 两个链接都要靠右：只让第一个吃掉空余空间。
+   若两个都带 margin-left:auto，flex 会在它们之间也分一份，两个链接就被拉开了 */
+.file-bar .link {
+  margin-left: 0;
+}
+
+.file-bar .link:first-of-type {
+  margin-left: auto;
 }
 
 .link {

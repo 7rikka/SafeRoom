@@ -29,6 +29,11 @@ const showCreateLibrary = ref(false);
  * `seq` 让同一个 id 连点两次也能重新触发——只传 id 的话 watch 看不到变化。
  */
 const workshopPreset = ref<{ id: string; seq: number } | null>(null);
+/**
+ * 请求工具箱的 VPK 页签打开某个包（详情面板里点「在 VPK 工具里预览」）。
+ * 同样带 `seq`：同一个文件连点两次，watch 也得能再打开一次。
+ */
+const vpkPreset = ref<{ path: string; seq: number } | null>(null);
 let presetSeq = 0;
 
 // 从 mods 里实时取，保证详情面板里的启用状态跟着列表走
@@ -102,6 +107,13 @@ function openWorkshopFromDetail(id: string) {
   view.value = "workshop";
   workshopPreset.value = { id, seq: ++presetSeq };
 }
+
+/** 详情面板 → 工具箱的 VPK 页签，直接解析这条 MOD 的包 */
+function openVpkFromDetail(path: string) {
+  selectedName.value = null;
+  view.value = "toolbox";
+  vpkPreset.value = { path, seq: ++presetSeq };
+}
 </script>
 
 <template>
@@ -122,7 +134,7 @@ function openWorkshopFromDetail(id: string) {
       />
       <WorkshopView v-show="view === 'workshop'" :preset="workshopPreset" @goto="navigate" />
       <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
-      <ToolboxView v-show="view === 'toolbox'" />
+      <ToolboxView v-show="view === 'toolbox'" :vpk-preset="vpkPreset" />
       <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
     </main>
 
@@ -132,6 +144,7 @@ function openWorkshopFromDetail(id: string) {
       @close="selectedName = null"
       @toggle="handleToggle(selected)"
       @open-workshop="openWorkshopFromDetail"
+      @open-vpk="openVpkFromDetail"
     />
 
     <CreateLibraryDialog
