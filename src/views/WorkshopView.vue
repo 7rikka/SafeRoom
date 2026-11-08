@@ -529,51 +529,51 @@ function openInSteam(id: string) {
       <button class="link" @click="emit('goto', 'settings')">配置代理</button>
     </div>
 
+    <!-- 截图单独一张卡片：以前贴在物品卡片顶部，圆角被父级 overflow 切掉、和正文糊在一起 -->
+    <section v-if="slides.length" class="gallery card" :class="{ collapsed: shotsCollapsed }">
+      <div class="gal-head">
+        <span class="gal-title"><Icon name="gallery" :size="12" />截图 {{ slides.length }} 张</span>
+        <span v-if="!shotsCollapsed" class="faint">点开看大图，← → 切换</span>
+        <button
+          class="gal-toggle"
+          :title="shotsCollapsed ? '展开截图' : '收起截图'"
+          @click="toggleShots"
+        >
+          <Icon :name="shotsCollapsed ? 'arrowDown' : 'arrowUp'" :size="12" />
+          {{ shotsCollapsed ? "展开" : "收起" }}
+        </button>
+      </div>
+      <div v-if="!shotsCollapsed" class="gal-thumbs">
+        <button
+          v-for="(s, i) in slides"
+          :key="s.url"
+          class="gal-thumb"
+          :title="`${s.cover ? '封面' : `第 ${i + 1} 张`} · 点开看大图`"
+          @click="lightbox = i"
+        >
+          <img
+            v-if="!brokenShots.includes(s.url)"
+            :src="thumbUrl(s)"
+            alt=""
+            loading="lazy"
+            @error="markShotBroken(s.url)"
+          />
+          <Icon v-else name="image" :size="16" />
+        </button>
+      </div>
+    </section>
+
+    <ImageLightbox
+      v-if="lightbox !== null"
+      :urls="bigShots"
+      :index="lightbox"
+      :alt="displayTitle"
+      @close="lightbox = null"
+      @change="lightbox = $event"
+    />
+
     <!-- 解析结果：封面 + 标题/简介 + 右栏统计，和合集卡片一套版式 -->
     <article v-if="item" class="item card">
-      <!-- 截图带：封面在前，点开铺满窗口看大图；可收起，状态记在本地 -->
-      <div v-if="slides.length" class="gallery">
-        <div class="gal-head">
-          <span class="gal-title"><Icon name="gallery" :size="12" />截图 {{ slides.length }} 张</span>
-          <span v-if="!shotsCollapsed" class="faint">点开看大图，← → 切换</span>
-          <button
-            class="gal-toggle"
-            :title="shotsCollapsed ? '展开截图' : '收起截图'"
-            @click="toggleShots"
-          >
-            <Icon :name="shotsCollapsed ? 'arrowDown' : 'arrowUp'" :size="12" />
-            {{ shotsCollapsed ? "展开" : "收起" }}
-          </button>
-        </div>
-        <div v-if="!shotsCollapsed" class="gal-thumbs">
-          <button
-            v-for="(s, i) in slides"
-            :key="s.url"
-            class="gal-thumb"
-            :title="`${s.cover ? '封面' : `第 ${i + 1} 张`} · 点开看大图`"
-            @click="lightbox = i"
-          >
-            <img
-              v-if="!brokenShots.includes(s.url)"
-              :src="thumbUrl(s)"
-              alt=""
-              loading="lazy"
-              @error="markShotBroken(s.url)"
-            />
-            <Icon v-else name="image" :size="16" />
-          </button>
-        </div>
-      </div>
-
-      <ImageLightbox
-        v-if="lightbox !== null"
-        :urls="bigShots"
-        :index="lightbox"
-        :alt="displayTitle"
-        @close="lightbox = null"
-        @change="lightbox = $event"
-      />
-
       <div class="item-top">
         <div class="item-meta">
           <div class="item-head">
@@ -1031,12 +1031,21 @@ function openInSteam(id: string) {
   margin-bottom: 16px;
 }
 
-/* ---------- 截图缩略图带 ---------- */
+/* ---------- 截图缩略图带（独立卡片） ---------- */
 
 .gallery {
-  border-bottom: 1px solid var(--border);
-  background: var(--thumb-bg);
-  padding: 8px 12px 10px;
+  /* 不再嵌在物品卡片里：自己带圆角和边框，跟下面的卡片留出间距 */
+  margin-bottom: 12px;
+  padding: 10px 14px 12px;
+}
+
+/* 收起后只剩标题行，底部别留出多余空白 */
+.gallery.collapsed {
+  padding-bottom: 10px;
+}
+
+.gallery.collapsed .gal-head {
+  margin-bottom: 0;
 }
 
 .gal-head {
