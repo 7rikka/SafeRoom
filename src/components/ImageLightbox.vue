@@ -91,14 +91,25 @@ const bytesText = computed(() => (bytes.value ? formatBytes(bytes.value) : ""));
  */
 const originalUrl = computed(() => current.value.split("?")[0]);
 
+/**
+ * 请求序号：HEAD 是异步的，上一张的响应完全可能在换图之后才回来。
+ * 没有这个序号的话，快速按左右键时底栏会一闪而过别人的文件大小。
+ */
+let sizeSeq = 0;
+
 async function loadSize() {
+  const url = originalUrl.value;
+  const seq = ++sizeSeq;
   bytes.value = null;
-  if (!originalUrl.value) return;
+  if (!url) return;
   try {
-    bytes.value = await api.imageMeta(originalUrl.value);
+    const n = await api.imageMeta(url);
+    // 期间换过图（或关掉又打开），这次结果作废
+    if (seq !== sizeSeq) return;
+    bytes.value = n;
   } catch {
     // 大小只是附加信息，拿不到不该打断看图
-    bytes.value = null;
+    if (seq === sizeSeq) bytes.value = null;
   }
 }
 
@@ -197,10 +208,15 @@ onBeforeUnmount(() => {
       </button>
 
       <figure class="lb-figure">
+        <!--
+          新图没到位之前不能显示这张 <img>：换掉 src 后 Chromium 会继续画上一张的位图，
+          于是「点下一张」的第一秒还是旧图，配着已经变纯黑的遮罩看着像没生效。
+        -->
         <img
           v-if="!failed"
           :src="current"
           :alt="alt ? `${alt} ${index + 1}` : `预览图 ${index + 1}`"
+          :class="{ ready: loaded }"
           :style="size ? { width: `${size.w}px`, height: `${size.h}px` } : undefined"
           @load="onImgLoad"
           @error="failed = true"
@@ -291,6 +307,14 @@ onBeforeUnmount(() => {
   border-radius: 6px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
   display: block;
+  /* 解码完成前整块透明：浏览器会留着上一张的位图，不藏起来就会「点下一张还是旧图」。
+     尺寸在 load 的同一个 tick 里一起套上去，所以出现时不会先跳一下大小。 */
+  opacity: 0;
+  transition: opacity 0.16s ease;
+}
+
+.lb-figure img.ready {
+  opacity: 1;
 }
 
 .lb-broken {
