@@ -1,0 +1,271 @@
+# 工坊解析用到的接口一览
+
+本文记录 SafeRoom 解析 Steam 创意工坊（L4D2，appid `550`）时实际调用的接口：
+请求方式、参数、返回里真正用到的字段，以及踩过的坑。
+
+- 代码位置：`src-tauri/src/workshop.rs`（函数名在每节末尾标出）
+- 全部**不需要 API key**，也不需要 SteamCMD；只读公开数据
+- 所有请求都走 `agent()`：`connect timeout 6s`、整体 `timeout 15s`、UA `l4d2-mod-manager/0.1`
+- 代理策略：手填代理优先，没填就跟 Windows 系统代理；`cfg!(test)` 下强制直连
+
+## 总览
+
+| # | 接口 | 用途 | 域名 | 需要 key | 建议走代理 |
+| - | --- | --- | --- | --- | --- |
+| 1 | `ISteamRemoteStorage/GetPublishedFileDetails/v1/` | 物品详情（标题、大小、直链、作者） | `api.steampowered.com` | 否 | 是（国内常不通） |
+| 2 | `ISteamRemoteStorage/GetCollectionDetails/v1/` | 判断是否合集、取子项 id | `api.steampowered.com` | 否 | 是 |
+| 3 | `file_url` 直链 | 真正下 VPK 的 CDN | `cdn.steamusercontent.com` | 否 | 否（直连通常更快） |
+| 4 | `ISteamRemoteStorage/GetUGCFileDetails/v1/` | 早期兜底换直链 | `api.steampowered.com` | **要**（已不可用） | — |
+| 5 | `steamcommunity.com/sharedfiles/filedetails/` | 抓中文标题/简介（HTML） | `steamcommunity.com` | 否 | 必须（有 DNS 污染） |
+| 6 | `steamcommunity.com/profiles/<id>/?xml=1` | 作者昵称 | `steamcommunity.com` | 否 | 必须 |
+
+## 1. 物品详情：`GetPublishedFileDetails`
+
+```http
+POST https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/
+Content-Type: application/x-www-form-urlencoded
+
+itemcount=1&publishedfileids[0]=2927231410
+```
+
+### 请求参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `itemcount` | 要查几个，必须和后面的 `publishedfileids[i]` 数量一致 |
+| `publishedfileids[0..n]` | 物品 id，纯数字字符串 |
+| `language` | 传了也没用（实测无效，中英文标题都一样），要中文得去抓网页，见第 5 节 |
+
+### 批量
+
+一次最多按 **100** 条一批（`DETAILS_PER_CALL`）。合集有 4 个子项时是**一次** `itemcount=4`
+的请求，不是 4 次单查——否则 4 个物品要等 4 个 RTT。
+
+### 返回（`/response/publishedfiledetails[]`）
+
+```json
+{
+  "response": {
+    "result": 1,
+    "resultcount": 1,
+    "publishedfiledetails": [
+      {
+        "publishedfileid": "2927231410",
+        "result": 1,
+        "title": "Silent Hill 1 (1/4)",
+        "description": "This version of Silent Hill 1 by Leafo ...",
+        "creator": "76561190000000000",
+        "consumer_app_id": 550,
+        "filename": "myl4d2addons/silenthill1.vpk",
+        "file_size": "299639675",
+        "file_url": "https://cdn.steamusercontent.com/ugc/36688218925599031/98BB91B0.../",
+        "hcontent_file": "36688218925599031",
+        "preview_url": "https://images.steamusercontent.com/ugc/2038477194888304101/C139B6.../",
+        "time_created": 1675337828,
+        "time_updated": 1733769858,
+        "visibility": 0,
+        "banned": 0,
+        "tags": [{ "tag": "Campaigns" }, { "tag": "Realism" }],
+        "subscriptions": 111683,
+        "favorited": 9963,
+        "views": 288129
+      }
+    ]
+  }
+}
+```
+
+真正用到的字段：
+
+| 字段 | 映射到 | 备注 |
+| --- | --- | --- |
+| `result` | — | `1` = 正常；其它（如 `9`）= 不存在 / 私有 / 已删除 |
+| `publishedfileid` | `id` | 批量查时靠它把结果对回请求 |
+| `title` | `title` | 空则回退「未命名物品」 |
+| `description` | `description` | 含 BBCode，先 `strip_bbcode` 再截断到 1200 字 |
+| `creator` | `authorSteamId` | SteamID64，再用第 6 节换昵称 |
+| `filename` | `filename` | **合集时这里是封面 jpg**，见第 2 节 |
+| `file_size` | `fileSize` | **字符串**（`"299639675"`），按数字取会永远得 0 |
+| `file_url` | 下载直链 | 见第 3 节 |
+| `hcontent_file` | — | 仅 `file_url` 缺失时的兜底，见第 4 节 |
+| `preview_url` | `previewUrl` | 封面，界面直接用 |
+| `time_created` / `time_updated` | `…At` | 接口给 **Unix 秒**，代码里 ×1000 换成毫秒 |
+| `tags[].tag` | `tags` | 界面显示的分类 |
+| `subscriptions` / `favorited` / `views` | 同名字段 | 详情页显示热度 |
+
+### 容错
+
+- 网络层失败会**重试一次**（间隔 600ms），因为跨境链路上「连上了但不回包」很常见
+- HTTP 状态码有中文映射：`403` 提示可能需要代理、`429` 提示请求过于频繁（`status_text`）
+- 响应不是 JSON 时抛 `Steam 返回格式异常`，不会把 HTML 错误页当数据
+
+> 函数：`details_json`（批量） / `detail_json`（单条，额外校验 `result != 1`） / `item_from_detail`（纯函数映射，可离线测）
+
+## 2. 合集：`GetCollectionDetails`
+
+```http
+POST https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/
+Content-Type: application/x-www-form-urlencoded
+
+collectioncount=1&publishedfileids[0]=2927240371
+```
+
+### 返回
+
+是合集：
+
+```json
+{
+  "response": {
+    "result": 1,
+    "resultcount": 1,
+    "collectiondetails": [{
+      "publishedfileid": "2927240371",
+      "result": 1,
+      "children": [
+        { "publishedfileid": "2927231410", "sortorder": 1, "filetype": 0 },
+        { "publishedfileid": "2927233120", "sortorder": 2, "filetype": 0 }
+      ]
+    }]
+  }
+}
+```
+
+不是合集（普通物品）：
+
+```json
+{ "response": { "result": 1, "resultcount": 0,
+  "collectiondetails": [{ "publishedfileid": "2927231410", "result": 9 }] } }
+```
+
+判定规则（`parse_collection_children`）：
+
+| 情况 | 结论 |
+| --- | --- |
+| `collectiondetails[0].result == 1` 且带 `children` | 是合集，子项按 `sortorder` 升序 |
+| `children: []` | 是**空合集**（作者清空了），**不是**普通物品 |
+| `result == 9` / 没有 `children` | 不是合集 |
+
+### 为什么必须先问这一步
+
+合集在物品接口里**同样是 `result = 1`**，但它返回的 `filename` / `file_url` 指向的是
+**封面 jpg**（例：`1675339332_new_preview_xxx.jpg`，62 KB）。只调第 1 节就把合集当物品下，
+结果是往 MOD 库里塞一张 60 KB 的图片。
+
+所以有两条防线：
+
+1. 拿到 `filename` 是图片后缀 → 回头再问一次本接口（`looks_like_image`）；
+2. `workshop::download` 里最后一道闸：直链文件名是图片就报错，提示改用 `saferoom://list/<id>`。
+
+> 函数：`collection_children`（返回 `AppResult<Option<Vec<String>>>`，**区分「不是合集」和「请求失败」**） /
+> `parse_collection_children`（纯函数） / `fetch_collection`（合集自身标题、封面 + 批量取子项详情） / `expand_collection`
+
+## 3. CDN 直链（下载用）
+
+`file_url` 就是公开的 GCS 直链，**匿名可下、不需要 cookie 或 key**：
+
+```text
+https://cdn.steamusercontent.com/ugc/<ugc_id>/<SHA1>/
+```
+
+### 探测
+
+```http
+GET <file_url>
+Range: bytes=0-0
+```
+
+- 返回 `206 Partial Content` → 支持分段，`Content-Range: bytes 0-0/299639675` 的斜杠后面是总大小
+- 返回 `200` → 不支持分段，用 `Content-Length` 拿大小，单线程下载
+- 小于 3 MB（`MIN_PARALLEL_SIZE`）不分块，线程启动开销不值
+
+### 分块下载
+
+按 `Range: bytes=start-end` 切 N 段，默认线程数由设置决定（上限 `MAX_DOWNLOAD_THREADS`），
+每段各自记账，续传就是各段从自己已落盘的偏移接着下。半成品写 `<id>.<ext>.part`。
+
+> 函数：`probe_remote` / `chunk_ranges` / `download`
+
+## 4. `GetUGCFileDetails`（历史兜底，现已不可用）
+
+```http
+GET https://api.steampowered.com/ISteamRemoteStorage/GetUGCFileDetails/v1/?appid=550&ugcid=<hcontent_file>
+```
+
+只在 `file_url` 为空的极老物品上才走这里。**当前匿名调用会被拒**：
+
+```html
+<title>Forbidden</title> Please verify your <pre>key=</pre> parameter.
+```
+
+也就是说这条路实际上已经废了，留着只是不给老数据一个硬崩。实际下载只认 `file_url`。
+
+## 5. 工坊网页 HTML（中文标题 / 简介）
+
+```http
+GET https://steamcommunity.com/sharedfiles/filedetails/?id=<id>&l=schinese
+```
+
+- 物品接口**不做**翻译，中文标题只在网页里，`l=` 取 `settings.workshop_language` 对应 token
+  （`schinese` / `tchinese` / `english` …，见 `language_token`）
+- 从 HTML 里抠 `<div class="marker">` 之间的简介，以及页面标题；抠不到就返回 `None`，
+  界面回退到接口标题，**不影响主流程**
+- 必须走代理：`steamcommunity.com` 在国内很多网络下 DNS 被污染
+- 这是唯一一个「尽力而为」的接口，失败只记一条 warn 日志
+
+> 函数：`scrape_cn`
+
+## 6. 作者昵称 XML
+
+```http
+GET https://steamcommunity.com/profiles/<steamID64>/?xml=1
+```
+
+- 公开接口，不需要 key；从 `<steamID>` 里取昵称
+- **限流很凶**，同一出口 IP 连续查就 `429`：退避重试 3 次再认输
+- 会话内按 SteamID64 缓存（`author_cache`），同一个作者只查一次
+- 拿不到昵称不影响解析，界面回退显示 SteamID64
+
+> 函数：`fetch_author_name`
+
+## 7. 链接解析（不联网）
+
+粘贴进「工坊」页的输入框支持这些形式，都是本地正则/字符串处理，不产生请求：
+
+| 输入 | 结果 |
+| --- | --- |
+| `https://steamcommunity.com/sharedfiles/filedetails/?id=2927231410` | 单个物品 |
+| `https://steamcommunity.com/workshop/filedetails/?id=2927240371` | 合集（`/workshop/` 判定） |
+| `steam://url/CommunityFilePage/2927231410` | 单个物品 |
+| 纯数字 `2927231410` | 类型未知，交给接口判断 |
+
+浏览器扩展走的是自定义协议，**类型写在路径里**，不需要判断：
+
+| 深链 | 含义 |
+| --- | --- |
+| `saferoom://item/<物品ID>` | 单个物品（不做合集探测，直接入队） |
+| `saferoom://list/<合集ID>` | 合集（整包展开后逐条入队） |
+
+旧写法（`saferoom://<ID>`、`?id=`、`l4d2/<ID>`）**已不再支持**：类型写不出来就没法保证下对东西，
+一律按格式错误拒绝。
+
+> 函数：`parse_id` / `link_kind`（两者在 `workshop.rs`）；深链在 `deeplink::parse_link`
+
+## 附：一个物品从链接到落盘的完整调用链
+
+```text
+用户粘贴链接
+  └─ parse_id            → 物品 id
+     └─ link_kind        → 是不是 /workshop/ 路径
+        └─ lookup
+           ├─ GetCollectionDetails   （合集就走 fetch_collection）
+           │    └─ GetPublishedFileDetails × ceil(n/100)
+           └─ GetPublishedFileDetails
+                ├─ profiles/?xml=1      （作者昵称）
+                └─ sharedfiles/ HTML    （中文标题，尽力而为）
+
+点「下载」
+  └─ GetPublishedFileDetails → file_url
+     └─ GET file_url + Range: bytes=0-0   （探测大小 / 是否支持分段）
+        └─ Range 分块并发 → <id>.vpk.part → 校验 → <id>.vpk
+```

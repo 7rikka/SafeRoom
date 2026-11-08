@@ -21,16 +21,18 @@ pub use error::{AppError, AppResult};
 use state::AppState;
 use tauri::{Emitter, Manager};
 
-/// 带命令行参数启动：`SafeRoom.exe "saferoom://2927231410"`。
+/// 带命令行参数启动：`SafeRoom.exe "saferoom://item/2927231410"`。
 ///
 /// 浏览器里的「使用 SafeRoom 下载」按钮通过注册表拉起的正是这条命令。
 /// 已经有一个实例在跑就通过本机回环把它转过去，自己直接退出，
-/// 否则两个进程会抢同一个下载队列。
+/// 否则两个进程会抢同一个下载队列；对面明确回绝（链接格式不对）时同样退出，
+/// 不再开一个空窗口重复失败。
 pub fn launch() {
     let link = deeplink::current_link();
     if let Some(link) = &link {
-        if deeplink::forward(link) {
-            return;
+        match deeplink::forward(link) {
+            deeplink::Forwarded::Taken | deeplink::Forwarded::Rejected => return,
+            deeplink::Forwarded::NoPeer => {}
         }
     }
     run_with(link);
