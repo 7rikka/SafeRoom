@@ -52,7 +52,6 @@ const bulkAdding = ref(false);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const targetLib = ref<string | null>(activeId.value);
-const history = ref<WorkshopItem[]>([]);
 
 /* ---------------- 解析历史：后退 / 前进（全部走缓存，不发请求） ---------------- */
 
@@ -512,7 +511,6 @@ async function resolve(text?: string) {
       picked.value = found.items.filter((it) => !it.localState).map((it) => it.id);
     } else {
       item.value = found;
-      history.value = [found, ...history.value.filter((h) => h.id !== found.id)].slice(0, 6);
     }
     if (!targetLib.value) targetLib.value = activeId.value;
     rememberView();
@@ -1034,34 +1032,12 @@ function openInSteam(id: string) {
       </div>
     </article>
 
-    <!-- 空状态 / 历史 -->
+    <!-- 空状态 -->
     <div v-if="!item && !collection && !loading" class="empty">
       <span class="empty-mark"><Icon name="store" :size="26" /></span>
       <p>粘贴一个工坊链接开始</p>
       <span class="faint">支持 sharedfiles / workshop / steam:// 以及纯物品 id</span>
     </div>
-
-    <section v-if="history.length" class="history">
-      <div class="block-head"><h3>本次打开过的物品</h3></div>
-      <div class="history-list">
-        <button
-          v-for="h in history"
-          :key="h.id"
-          class="history-item"
-          :class="{ active: item?.id === h.id }"
-          @click="item = h"
-        >
-          <span class="history-thumb">
-            <img v-if="h.previewUrl" :src="h.previewUrl" :alt="h.title" />
-            <Icon v-else name="store" :size="16" />
-          </span>
-          <span class="history-text">
-            <strong>{{ h.title }}</strong>
-            <i>{{ formatBytes(h.fileSize) }} · #{{ h.id }}</i>
-          </span>
-        </button>
-      </div>
-    </section>
   </section>
 </template>
 
@@ -1070,6 +1046,9 @@ function openInSteam(id: string) {
   height: 100%;
   overflow-y: auto;
   padding: 22px 26px 30px;
+  /* 纵向弹性：结果卡片能吃掉剩余高度，简介不再被钉死在 240px、下面空一大片 */
+  display: flex;
+  flex-direction: column;
 }
 
 .head {
@@ -1299,10 +1278,23 @@ function openInSteam(id: string) {
 /* ---------- 结果卡片 ---------- */
 
 .item {
-  display: block;
+  /* 撑满剩余高度：窗口高时由 flex-grow 吃掉空余；窗口矮时停在 420px，
+     让整页滚动——再压下去标题、标签和简介会糊成一团。 */
+  flex: 1 1 auto;
+  min-height: 420px;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   padding: 0;
   margin-bottom: 16px;
+}
+
+/* 简介正文：把卡片多出来的高度都给它。
+   长简介在框内滚动，右侧「下载到库」始终可见；窗口矮时至少留 160px 再整体滚动。 */
+.item :deep(.bb) {
+  flex: 1 1 auto;
+  max-height: none;
+  min-height: 160px;
 }
 
 /* ---------- 截图缩略图带（独立卡片） ---------- */
@@ -1455,17 +1447,47 @@ function openInSteam(id: string) {
 .item-top {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(186px, 228px);
+  /* 行高必须可收缩（minmax(0,1fr)）：不加的话行按内容撑，简介压不下去，
+     会盖到下面的合集块上——之前就是这里露出来的 */
+  grid-template-rows: minmax(0, 1fr);
   gap: 18px;
   align-items: start;
   padding: 16px 20px 0;
+  /* 卡片多出来的高度先给上排，再由 .item-meta 转给简介 */
+  flex: 1 1 auto;
+  min-height: 0;
+  /* 兜底：万一被压得比右栏还矮，别让统计框溢到下面的合集块上 */
+  overflow: hidden;
 }
 
 .item-meta {
   min-width: 0;
+  /* grid 的 align-items:start 会把它压成内容高，简介就没地方长了 */
+  align-self: stretch;
+  display: flex;
+  flex-direction: column;
+  /* 同上：不加就撑成内容高，简介那块永远拿不到「剩余高度」 */
+  min-height: 0;
+  /* 极端窗口（矮到放不下标题 + 160px 简介）时兜底，宁可在简介里滚，也别糊到别的块上 */
+  overflow: hidden;
 }
 
 .item-rest {
   padding: 0 20px 18px;
+  /* 合集 / 队列 / 按钮这一排不参与抢高度，永远按内容高 */
+  flex: 0 0 auto;
+}
+
+/* 标题、徽标同理：简介在收缩时不该把它们压扁 */
+.item-head,
+.chips {
+  flex: 0 0 auto;
+}
+
+/* 右栏只包住自己的内容：简介撑满后卡片变高，别把统计框跟着拉成一条长条。
+   （合集卡片没有撑高，仍沿用 .col-stats 的 align-self: stretch） */
+.item .col-stats {
+  align-self: start;
 }
 
 .item-head {
@@ -1742,7 +1764,7 @@ function openInSteam(id: string) {
   font-size: 12.5px;
 }
 
-/* ---------- 空状态 / 历史 ---------- */
+/* ---------- 空状态 ---------- */
 
 .empty {
   display: flex;
@@ -1772,85 +1794,6 @@ function openInSteam(id: string) {
 .empty p {
   font-size: 13px;
   font-weight: 500;
-}
-
-.history {
-  margin-top: 8px;
-}
-
-.block-head {
-  margin-bottom: 9px;
-}
-
-.block-head h3 {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.history-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 8px;
-}
-
-.history-item {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
-  border-radius: 9px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  text-align: left;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.history-item:hover {
-  border-color: var(--accent-line);
-}
-
-.history-item.active {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
-.history-thumb {
-  width: 36px;
-  height: 36px;
-  border-radius: 6px;
-  overflow: hidden;
-  display: grid;
-  place-items: center;
-  background: var(--fill);
-  color: var(--text-3);
-  flex: 0 0 auto;
-}
-
-.history-thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-.history-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.history-text strong {
-  font-size: 12px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.history-text i {
-  font-style: normal;
-  font-size: 10.5px;
-  color: var(--text-3);
 }
 
 .alert {

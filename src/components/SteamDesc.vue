@@ -8,7 +8,7 @@
  *
  * 不用 `v-html`：链接和文字都走 Vue 模板，作者写什么都只是文本。
  */
-import { computed, reactive } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import { api, toMessage } from "@/api";
 import { useToast } from "@/composables/useToast";
 import { parseBbcode, type DescBlock } from "@/bbcode";
@@ -24,6 +24,19 @@ const emit = defineEmits<{ workshop: [url: string] }>();
 
 const toast = useToast();
 const blocks = computed<DescBlock[]>(() => parseBbcode(props.bbcode ?? ""));
+
+/**
+ * 简介框可能不在页面顶部（现在它还要吃掉剩余高度、自己滚），
+ * 换一条物品时浏览器会保留原来那个 scrollTop，看起来像「新简介缺了开头」。
+ */
+const box = ref<HTMLDivElement | null>(null);
+watch(
+  () => props.bbcode,
+  () => {
+    if (box.value) box.value.scrollTop = 0;
+  },
+  { flush: "post" },
+);
 
 async function open(url?: string) {
   if (!url) return;
