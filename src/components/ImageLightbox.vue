@@ -182,7 +182,8 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div class="lightbox" role="dialog" aria-modal="true" :aria-label="alt ? `${alt} 大图预览` : '大图预览'">
       <!-- 点空白处关闭；点图片本身不关，免得想细看时手一抖就没了 -->
-      <div class="lb-backdrop" @click="emit('close')" />
+      <!-- 图还没到之前铺纯黑：半透明遮罩会把底下的页面透上来，等几秒的加载期很难看 -->
+      <div class="lb-backdrop" :class="{ pending: !loaded }" @click="emit('close')" />
 
       <button class="lb-close" title="关闭（Esc）" @click="emit('close')">
         <span aria-hidden="true">✕</span>
@@ -260,6 +261,14 @@ onBeforeUnmount(() => {
   /* 两套主题都用深色：看图时周围越暗越好，浅色遮罩会把图衬得发灰 */
   background: rgba(10, 11, 13, 0.88);
   backdrop-filter: blur(3px);
+  transition: background 0.18s ease;
+}
+
+/* 图还在路上（工坊原图常常几 MB）：先铺纯黑，页面别透上来；
+   图到了再淡回半透明，让遮罩里的模糊背景回到原来的观感 */
+.lb-backdrop.pending {
+  background: #000;
+  backdrop-filter: none;
 }
 
 .lb-figure {
