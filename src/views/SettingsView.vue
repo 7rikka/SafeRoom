@@ -824,10 +824,14 @@ async function onLaunchGame() {
             <button v-if="socks5Proxy" class="btn btn-ghost" @click="onSaveSocks5('')">清除</button>
           </div>
           <p class="note">
-            填了以后「刷新服务器」会优先走这个 SOCKS5，其次是上面那个 HTTP / 系统代理。
+            只在<strong>走 Steam Web API 拉列表</strong>（需要上面的 Web API key）时生效：
+            那条是 HTTPS，可以经 SOCKS5 转发。
             <br />
-            <strong>注意</strong>：A2S 查在线人数用的是 UDP，SOCKS5 只能转发 TCP，
-            所以 UDP 被运营商拦掉时靠它救不回来——它救的是 Steam 接口这条 HTTPS 通道。
+            <strong>默认的服务器搜索不走代理</strong>：它先用 UDP 问
+            <code class="mono">hl2master.steampowered.com:27011</code> 要地址，再对每台服务器发
+            UDP 27015 查状态。SOCKS5 的 TCP 转发帮不上忙（SOCKS5 虽有 UDP ASSOCIATE，
+            但本程序没实现），所以填了 SOCKS5 也搜不到——想搜到要么让运营商放行 UDP，
+            要么配 API key 走 HTTPS 兜底，或直接在「查询」里填 <code class="mono">ip:port</code>。
           </p>
           <p v-if="socks5Proxy" class="note">
             当前：<code class="mono">{{ socks5Proxy }}</code>
