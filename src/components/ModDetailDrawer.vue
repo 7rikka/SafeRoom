@@ -12,7 +12,12 @@ import type { ModAnalysis, ModDetail, ModEntry, PageDesc } from "@/types";
 import { copyText, formatBytes, formatDate, formatRelative, hueOf } from "@/utils";
 
 const props = defineProps<{ mod: ModEntry }>();
-const emit = defineEmits<{ (e: "close"): void; (e: "toggle"): void }>();
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "toggle"): void;
+  /** 点「工坊 #id」：切到解析页并直接解析这一条 */
+  (e: "open-workshop", id: string): void;
+}>();
 
 const {
   reveal,
@@ -22,6 +27,7 @@ const {
   installToGame,
   deleteMod,
   displayTitle,
+  originalTitle: originalTitleOf,
   tagLang,
   rename,
   analyze,
@@ -92,6 +98,34 @@ const descSource = computed(() => (pageDesc.value ? "工坊网页" : "addoninfo.
 const descFallback = computed(
   () => props.mod.isWorkshop && !descLoading.value && !pageDesc.value,
 );
+
+/**
+ * 「原名」：用户没改名时这条 MOD 该显示的名字。
+ *
+ * 工坊下载回来的 vpk 文件名就是物品 id（`2927231410.vpk`），包里又常常没写
+ * addoninfo，于是 `mod.title` 只有一串数字——把它当「原始名称」纯属误导。
+ * 顺序：工坊标题 → 网页中文标题 → 本地标题（跳过纯数字 / 与 id 相同的那种）。
+ */
+const originalTitle = computed(() => {
+  const own = originalTitleOf(props.mod);
+  if (own) return own;
+  // 本地没记下工坊标题（老 MOD）时，网页那份中文标题也能顶上
+  const fromPage = (pageDesc.value?.title ?? "").trim();
+  return fromPage && !/^\d+$/.test(fromPage) ? fromPage : "";
+});
+
+/** 作者名：本地 meta 没有时用网页那份（同一个页面顺手抓的，不用再打限流接口） */
+const authorName = computed(
+  () => (props.mod.author ?? "").trim() || (pageDesc.value?.authorName ?? "").trim(),
+);
+
+/** 工坊 id 徽章：点了直接去解析页看这一条 */
+function openWorkshop() {
+  const id = props.mod.workshopId;
+  if (!id) return;
+  emit("open-workshop", id);
+}
+
 const tags = computed(() =>
   (props.mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
 );
@@ -326,8 +360,8 @@ watch(
                 <Icon name="pencil" :size="13" />
               </button>
             </div>
-            <p v-if="mod.customTitle" class="original-name">
-              原始名称：<span>{{ mod.title }}</span>
+            <p v-if="mod.customTitle && originalTitle && originalTitle !== mod.customTitle" class="original-name">
+              原名：<span>{{ originalTitle }}</span>
             </p>
 
             <div class="chips">
@@ -335,10 +369,16 @@ watch(
                 <i class="dot" />
                 {{ mod.enabled ? "已启用" : "已禁用" }}
               </span>
-              <span v-if="mod.isWorkshop" class="chip info">
+              <button
+                v-if="mod.isWorkshop"
+                class="chip info chip-link"
+                :disabled="!mod.workshopId"
+                :title="mod.workshopId ? '去工坊解析页看这一条' : '这个 MOD 没记下工坊 id'"
+                @click="openWorkshop"
+              >
                 <Icon name="store" :size="11" />
                 工坊{{ mod.workshopId ? ` #${mod.workshopId}` : "" }}
-              </span>
+              </button>
               <span v-if="mod.version" class="chip">v{{ mod.version }}</span>
               <span v-if="mod.priorityRank !== null" class="chip">加载顺序 #{{ mod.priorityRank + 1 }}</span>
               <span v-if="!mod.valid" class="chip danger">
@@ -352,7 +392,7 @@ watch(
             </div>
 
             <dl class="kv">
-              <div><dt>作者</dt><dd>{{ mod.author || "未知" }}</dd></div>
+              <div><dt>作者</dt><dd>{{ authorName || "未知" }}</dd></div>
               <div><dt>体积</dt><dd>{{ formatBytes(mod.sizeBytes) }}</dd></div>
               <div><dt>安装时间</dt><dd>{{ formatDate(mod.modifiedAt) }}</dd></div>
               <div v-if="mod.publishedAt">
@@ -366,12 +406,21 @@ watch(
                   <template v-else>{{ detail ? `${detail.fileCount} 个` : "—" }}</template>
                 </dd>
               </div>
-              <div><dt>VPK 版本</dt><dd>{{ detail?.vpkVersion ?? analysis?.vpkVersion ?? "—" }}</dd></div>
               <div>
                 <dt>来源</dt>
                 <dd>{{ mod.isWorkshop ? "创意工坊" : isGameLibrary ? "本地 addons" : "自建库" }}</dd>
               </div>
             </dl>
+
+            <!-- 标签放在简介上面：先看「这属于什么」，再看「它讲了什么」 -->
+            <section v-if="tags.length" class="block">
+              <h4>标签</h4>
+              <div class="tags">
+                <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">
+                  <Icon name="tag" :size="10" />{{ tag.label }}
+                </span>
+              </div>
+            </section>
 
             <!-- 简介：放在拆包分析前面，用户先看「这是什么」再看「里面有什么」 -->
             <section class="block">
@@ -486,30 +535,19 @@ watch(
               <pre v-else class="json mono">{{ rawJson }}</pre>
             </section>
 
-            <section v-if="tags.length" class="block">
-              <h4>标签</h4>
-              <div class="tags">
-                <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">
-                  <Icon name="tag" :size="10" />{{ tag.label }}
-                </span>
-              </div>
-            </section>
-
-            <section class="block">
-              <h4>文件</h4>
-              <div class="path-row">
-                <Icon name="box" :size="13" />
-                <span class="mono ellipsis">{{ mod.fileName }}</span>
-                <button class="link" @click="reveal(mod.fileName)">定位</button>
-              </div>
-              <p class="path-full mono faint">{{ mod.absPath }}</p>
-            </section>
-
             <details v-if="detail?.addonInfoRaw" class="raw">
               <summary>addoninfo.txt 原文</summary>
               <pre class="mono">{{ detail.addonInfoRaw }}</pre>
             </details>
           </div>
+        </div>
+
+        <!-- 文件固定贴在底部：它属于「这条 MOD 在磁盘上是什么」，不跟着内容一起滚走。
+             绝对路径不上屏（太长、也没人读），要的话在「完整字段」里看 absPath。 -->
+        <div class="file-bar">
+          <Icon name="box" :size="13" />
+          <span class="mono ellipsis">{{ mod.fileName }}</span>
+          <button class="link" @click="reveal(mod.fileName)">定位</button>
         </div>
 
         <footer class="actions">
@@ -747,6 +785,26 @@ watch(
   color: var(--info-text);
   border-color: var(--info-line);
   background: var(--info-soft);
+}
+
+/* 「工坊 #id」是按钮：点了直接去解析页 */
+.chip-link {
+  font-family: inherit;
+  cursor: pointer;
+  transition: filter 0.14s ease;
+}
+
+.chip-link:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+
+.chip-link:active:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.chip-link:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .chip.danger {
@@ -1111,17 +1169,23 @@ dd {
   padding: 3px 7px;
 }
 
-.path-row {
+/* 底部固定条：文件名 + 定位。只显示库内相对路径，绝对路径留给「完整字段」 */
+.file-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
-  background: var(--input-bg);
-  border: 1px solid var(--border);
+  height: 38px;
+  flex: 0 0 auto;
+  padding: 0 16px;
+  border-top: 1px solid var(--border);
+  background: var(--panel-2);
   color: var(--text-2);
   font-size: 11.5px;
+}
+
+.file-bar .mono {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .link {
@@ -1132,13 +1196,6 @@ dd {
 
 .link:hover {
   text-decoration: underline;
-}
-
-.path-full {
-  margin-top: 6px;
-  font-size: 10.5px;
-  word-break: break-all;
-  user-select: text;
 }
 
 .raw {

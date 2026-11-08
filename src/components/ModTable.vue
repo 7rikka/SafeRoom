@@ -33,7 +33,7 @@ const emit = defineEmits<{
   (e: "delete", mod: ModEntry): void;
 }>();
 
-const { activeId, isBusy, displayTitle } = useLibrary();
+const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
 
 /* ---------- 封面（串行排队加载，避免一次几百个 IPC 请求把界面卡住） ---------- */
 
@@ -248,9 +248,9 @@ function onDragEnd() {
                 {{ formatDate(mod.publishedAt) }}
               </span>
             </template>
-            <template v-if="mod.customTitle">
+            <template v-if="mod.customTitle && originalTitle(mod)">
               <span class="dot">·</span>
-              <span class="ellipsis original" :title="mod.title">原名 {{ mod.title }}</span>
+              <span class="ellipsis original" :title="originalTitle(mod)">原名 {{ originalTitle(mod) }}</span>
             </template>
           </span>
         </span>

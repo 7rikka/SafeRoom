@@ -73,6 +73,23 @@ function displayTitle(mod: ModEntry): string {
   return (mod.customTitle ?? "").trim() || (mod.workshopTitle ?? "").trim() || mod.title;
 }
 
+/**
+ * 原文名：用户改名之前，这条 MOD 该显示的名字。
+ *
+ * 工坊下载回来的 vpk 就叫 `<物品 id>.vpk`，包里又常常没写 addoninfo，于是
+ * `title` 只有一串数字——那不是「原名」，是文件名。这种情况返回空串，
+ * 让界面干脆别显示这一行，免得给人一个「原名 2927231410」的假信息。
+ */
+function originalTitle(mod: ModEntry): string {
+  for (const raw of [mod.workshopTitle ?? "", mod.title ?? ""]) {
+    const text = raw.trim();
+    if (!text) continue;
+    if (/^\d+$/.test(text) || text === mod.workshopId) continue;
+    return text;
+  }
+  return "";
+}
+
 const visibleMods = computed<ModEntry[]>(() => {
   const q = query.value.trim().toLowerCase();
   const picked = tagFilter.value;
@@ -672,6 +689,7 @@ export function useLibrary() {
     namePriority,
     serverRegion,
     displayTitle,
+    originalTitle,
     enabledCount,
     disabledCount,
     totalSize,
