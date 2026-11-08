@@ -5,6 +5,7 @@ import { api, toMessage } from "@/api";
 import DescText from "@/components/DescText.vue";
 import Icon from "@/components/Icon.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
+import SteamDesc from "@/components/SteamDesc.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
@@ -321,6 +322,16 @@ const displayDescSegs = computed(() => {
   return it.descriptionSegments ?? [];
 });
 
+/**
+ * 接口给的 BBCode 原文。后端的 `description` 为了搜索/截断已经拍平了，
+ * 但完整字段 `raw` 里的 `description` 还是作者写的那份，带 `[h1]` `[b]` `[color]`。
+ * 有原文就按它渲染，样式才和网页端一致；没有（老数据 / 合集）退回纯文本分段。
+ */
+const itemBbcode = computed(() => {
+  const desc = (item.value?.raw as { description?: unknown } | undefined)?.description;
+  return typeof desc === "string" ? desc.trim() : "";
+});
+
 /* ---------------- 解析进度 ---------------- */
 
 /**
@@ -595,7 +606,10 @@ function openInSteam(id: string) {
             <span v-if="item.banned" class="chip danger"><Icon name="alert" :size="11" />已被封禁</span>
           </div>
 
-          <DescText :segments="displayDescSegs" :text="displayDesc" />
+          <!-- 有 BBCode 原文就画富文本（标题 / 加粗 / 颜色 / 列表都照网页端）；
+               没有就退回「文字 + 链接」的平铺版本 -->
+          <SteamDesc v-if="itemBbcode" :bbcode="itemBbcode" />
+          <DescText v-else :segments="displayDescSegs" :text="displayDesc" />
         </div>
 
         <!-- 右栏：和工坊页右侧一致（评分 / 访客 / 收藏 / 分类 / 时间） -->
