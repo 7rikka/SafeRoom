@@ -11,6 +11,7 @@ export type IconName =
   | "check"
   | "x"
   | "alert"
+  | "bug"
   | "crosshair"
   | "gamepad"
   | "clock"
@@ -62,6 +63,8 @@ export const ICON_PATHS: Record<IconName, string> = {
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
   alert:
     '<path d="M12 3.5 21 19H3z"/><path d="M12 9.2v4.2"/><circle cx="12" cy="16.4" r="0.7" fill="currentColor" stroke="none"/>',
+  // 调试模式：虫子（和「警告三角」区分开——调试不是错误，只是排查工具）
+  bug: '<path d="M8 2.6 9.9 4.5"/><path d="M16 2.6l-1.9 1.9"/><path d="M9 7.6V6.4a3 3 0 0 1 6 0v1.2"/><path d="M12 20.5c-3.2 0-5.7-2.5-5.7-5.7v-2.9a3.6 3.6 0 0 1 3.6-3.6h4.2a3.6 3.6 0 0 1 3.6 3.6v2.9c0 3.2-2.5 5.7-5.7 5.7"/><path d="M12 20.5v-8.6"/><path d="M6.6 9.3C4.7 9.1 3.2 7.5 3.2 5.5"/><path d="M6.3 13.2H2.6"/><path d="M3.2 21c0-2 1.6-3.7 3.6-3.8"/><path d="M20.8 5.5c0 2-1.5 3.6-3.4 3.8"/><path d="M21.4 13.2h-3.7"/><path d="M17.2 17.2c2 .1 3.6 1.8 3.6 3.8"/>',
   crosshair: '<circle cx="12" cy="12" r="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>',
   gamepad:
     '<rect x="2.5" y="7" width="19" height="10" rx="4"/><path d="M7 10.5v3M5.5 12h3"/><circle cx="16" cy="11" r="0.8" fill="currentColor" stroke="none"/><circle cx="18.4" cy="13" r="0.8" fill="currentColor" stroke="none"/>',

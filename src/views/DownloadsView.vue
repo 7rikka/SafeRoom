@@ -223,9 +223,6 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         <button class="btn btn-ghost btn-sm" :disabled="clearing || !history.length" @click="onClear">
           <Icon name="trash" :size="14" /> 清空已完成
         </button>
-        <button class="btn btn-sm" @click="emit('goto', 'workshop')">
-          <Icon name="store" :size="14" /> 去工坊
-        </button>
       </div>
     </header>
 
@@ -274,7 +271,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         在「工坊」里解析物品后点「下载到库」，任务会出现在这里
       </span>
       <button class="btn btn-primary btn-sm" @click="emit('goto', 'workshop')">
-        <Icon name="store" :size="14" /> 去工坊挑 MOD
+        <Icon name="store" :size="14" /> 去工坊
       </button>
     </div>
 

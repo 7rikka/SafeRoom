@@ -680,7 +680,7 @@ async function onProbe() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="alert" :size="16" />
+            <Icon name="bug" :size="16" />
             <h2>调试模式</h2>
           </div>
           <span class="status" :class="debugMode ? 'ok' : ''">
