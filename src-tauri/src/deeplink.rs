@@ -314,6 +314,15 @@ fn accept(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> {
     // 故意不碰主窗口：用户在浏览器里排队下一堆 MOD 时，窗口被反复拎到前台会打断操作。
     // 静默入队，反馈交给桌面右下角的提醒（可在设置里关掉）。
 
+    // 深链里只有 id、没有网址，看不出是合集还是单个物品，只能问一次接口。
+    // 不问的后果很具体：合集会把它自己的封面 jpg 当成 vpk 存进库里。
+    let state = app.state::<crate::state::AppState>();
+    if let Ok(settings) = state.settings() {
+        if let Ok(Some(collection)) = crate::workshop::expand_collection(workshop_id, &settings) {
+            return accept_collection(app, &collection);
+        }
+    }
+
     let result = crate::downloads::quick_add(app, workshop_id, None, None, None);
     let notice = match result {
         Ok(task) => {
@@ -334,6 +343,57 @@ fn accept(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> {
         },
     };
 
+    finish(app, notice)
+}
+
+/// 合集深链：每个子项各入一条队，详情（标题/封面）已经拿到了，不用再补。
+fn accept_collection(
+    app: &AppHandle,
+    collection: &crate::workshop::WorkshopCollection,
+) -> AppResult<DeeplinkNotice> {
+    if collection.items.is_empty() {
+        return finish(
+            app,
+            DeeplinkNotice {
+                workshop_id: collection.id.clone(),
+                ok: false,
+                title: Some(collection.title.clone()),
+                error: Some("这个合集里没有物品".to_string()),
+            },
+        );
+    }
+
+    let mut added = 0usize;
+    let mut last_error: Option<String> = None;
+    for item in &collection.items {
+        match crate::downloads::quick_add(
+            app,
+            &item.id,
+            None,
+            Some(item.title.clone()),
+            item.preview_url.clone(),
+        ) {
+            Ok(_) => added += 1,
+            Err(e) => last_error = Some(e.to_string()),
+        }
+    }
+
+    let notice = DeeplinkNotice {
+        workshop_id: collection.id.clone(),
+        ok: added > 0,
+        title: Some(format!(
+            "合集「{}」：{}/{} 个物品",
+            collection.title,
+            added,
+            collection.items.len()
+        )),
+        error: if added > 0 { None } else { last_error },
+    };
+    finish(app, notice)
+}
+
+/// 存进待取槽位 + 广播给前端（冷启动时前端还没挂载，事件会丢，所以要槽位）。
+fn finish(app: &AppHandle, notice: DeeplinkNotice) -> AppResult<DeeplinkNotice> {
     if let Ok(mut slot) = PENDING.lock() {
         *slot = Some(notice.clone());
     }

@@ -261,6 +261,22 @@ export interface WorkshopItem {
   cnDescription: string | null;
 }
 
+/** 工坊合集：一堆物品的收藏夹，本身不是可下载的文件 */
+export interface WorkshopCollection {
+  id: string;
+  title: string;
+  description: string;
+  previewUrl: string | null;
+  authorSteamId: string;
+  /** 按作者排好的子项 */
+  items: WorkshopItem[];
+}
+
+/** `workshop_resolve` 的返回：单个物品，或者一个合集 */
+export type WorkshopLookup =
+  | ({ kind: "item" } & WorkshopItem)
+  | ({ kind: "collection" } & WorkshopCollection);
+
 export interface DownloadReport {
   id: string;
   /** game-cache / cdn */

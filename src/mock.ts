@@ -25,7 +25,9 @@ import type {
   VtfInfo,
   VtfPreview,
   VtfSource,
+  WorkshopCollection,
   WorkshopItem,
+  WorkshopLookup,
 } from "./types";
 
 /**
@@ -267,8 +269,23 @@ const demoWorkshopItem: WorkshopItem = {
   cnDescription: "替换全部官方地图的天空盒，4K 分辨率。",
 };
 
-/* ---------------- 下载队列（浏览器里用定时器模拟进度） ---------------- */
+/** 演示合集：浏览器模式下贴 2927240371 就能看到合集长什么样 */
+const demoCollection: WorkshopCollection = {
+  id: "2927240371",
+  title: "Silent Hill 1 for L4D2（演示合集）",
+  description: "4 个部件打包在一起，一次把整条战役拖下来。",
+  previewUrl: null,
+  authorSteamId: "76561198000000000",
+  items: ["第 1 部分", "第 2 部分", "第 3 部分", "第 4 部分"].map((part, index) => ({
+    ...demoWorkshopItem,
+    id: `29272314${10 + index}`,
+    title: `Silent Hill 1 · ${part}`,
+    fileSize: 60_000_000 + index * 12_000_000,
+    localState: null,
+  })),
+};
 
+/* ---------------- 下载队列（浏览器里用定时器模拟进度） ---------------- */
 const tasks: DownloadTask[] = [];
 let seq = 0;
 
@@ -757,11 +774,14 @@ export const mockApi = {
     return (await this.browseServers()).filter((s) => addrs.includes(s.addr));
   },
 
-  async workshopResolve(input: string): Promise<WorkshopItem> {
+  async workshopResolve(input: string): Promise<WorkshopLookup> {
     await delay(700);
     const id = input.match(/\d{5,}/)?.[0] ?? demoWorkshopItem.id;
     if (/nothing|bad/i.test(input)) throw new Error("找不到这个工坊物品，可能已被删除");
-    return { ...demoWorkshopItem, id };
+    if (id === demoCollection.id || /collection|合集/i.test(input)) {
+      return { kind: "collection", ...demoCollection };
+    }
+    return { kind: "item", ...demoWorkshopItem, id };
   },
 
   async downloadAdd(payloadIn: {

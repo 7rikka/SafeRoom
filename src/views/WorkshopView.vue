@@ -6,7 +6,7 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
-import type { WorkshopItem } from "@/types";
+import type { WorkshopCollection, WorkshopItem } from "@/types";
 import { formatBytes, formatDate } from "@/utils";
 
 const emit = defineEmits<{ (e: "goto", view: "library" | "settings" | "downloads"): void }>();
@@ -17,6 +17,17 @@ const { tasks, add, starting } = useDownloads();
 
 const input = ref("");
 const item = ref<WorkshopItem | null>(null);
+/** 解析到合集时放在这里，和 item 互斥 */
+const collection = ref<WorkshopCollection | null>(null);
+/** 合集里勾中的物品 id（默认全选，库里已有的不勾） */
+const picked = ref<string[]>([]);
+/** 加载失败的封面 id：Steam 的缩略图偶尔给 404，别留一个空洞 */
+const brokenCovers = ref<string[]>([]);
+
+function markBroken(id: string) {
+  if (!brokenCovers.value.includes(id)) brokenCovers.value.push(id);
+}
+const bulkAdding = ref(false);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const targetLib = ref<string | null>(activeId.value);
@@ -121,9 +132,10 @@ watch(
 );
 
 const samples = [
-  "https://steamcommunity.com/sharedfiles/filedetails/?id=3830961032",
-  "https://steamcommunity.com/sharedfiles/filedetails/?id=2927231410",
-  "https://steamcommunity.com/sharedfiles/filedetails/?id=141632373",
+  { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=3830961032", label: "id=3830961032" },
+  { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=2927231410", label: "id=2927231410" },
+  { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=141632373", label: "id=141632373" },
+  { url: "https://steamcommunity.com/workshop/filedetails/?id=2927240371", label: "合集 id=2927240371" },
 ];
 
 async function resolve(text?: string) {
@@ -133,10 +145,19 @@ async function resolve(text?: string) {
   loading.value = true;
   error.value = null;
   item.value = null;
+  collection.value = null;
+  picked.value = [];
+  brokenCovers.value = [];
   try {
     const found = await api.workshopResolve(value);
-    item.value = found;
-    history.value = [found, ...history.value.filter((h) => h.id !== found.id)].slice(0, 6);
+    if (found.kind === "collection") {
+      collection.value = found;
+      // 默认勾上新东西：库里已有的不必再下一遍（行尾仍会写明「已有 xxx.vpk」）
+      picked.value = found.items.filter((it) => !it.localState).map((it) => it.id);
+    } else {
+      item.value = found;
+      history.value = [found, ...history.value.filter((h) => h.id !== found.id)].slice(0, 6);
+    }
     if (!targetLib.value) targetLib.value = activeId.value;
   } catch (err) {
     error.value = toMessage(err);
@@ -162,6 +183,64 @@ async function enqueue() {
   if (added) {
     // 详情页里的「已在库中」提示刷新一下（下载完成后列表也会自己刷）
     setTimeout(() => void refresh(targetLib.value ?? undefined), 1200);
+  }
+}
+
+/* ---------------- 合集 ---------------- */
+
+const collectionSize = computed(() =>
+  (collection.value?.items ?? []).reduce((sum, it) => sum + it.fileSize, 0),
+);
+
+const pickedItems = computed(() =>
+  (collection.value?.items ?? []).filter((it) => picked.value.includes(it.id)),
+);
+
+/** 合集里某一项当前在队列 / 库里的状态；长句放进 title，行里只留短标签 */
+function itemState(it: WorkshopItem): { text: string; hint: string } {
+  const t = tasks.value.find((x) => x.workshopId === it.id);
+  if (t) {
+    if (t.status === "done") return { text: "已下载", hint: `已写入「${t.libraryName}」` };
+    if (ACTIVE.includes(t.status)) return { text: "队列中", hint: "在「下载」页里排队" };
+    if (t.status === "error") return { text: "上次失败", hint: t.error ?? "下载失败" };
+  }
+  if (it.localState) return { text: "已在库中", hint: it.localState };
+  return { text: "", hint: "" };
+}
+
+function toggleAll() {
+  const all = collection.value?.items ?? [];
+  picked.value = picked.value.length === all.length ? [] : all.map((it) => it.id);
+}
+
+/** 合集入队：逐条调 download_add，最后只弹一条汇总——十几条 toast 会糊满屏幕 */
+async function enqueueCollection() {
+  const targets = pickedItems.value;
+  if (!targets.length || bulkAdding.value) return;
+  if (!targetLib.value) {
+    toast.error("请先创建一个 MOD 库");
+    return;
+  }
+  bulkAdding.value = true;
+  let ok = 0;
+  let failed = 0;
+  try {
+    for (const it of targets) {
+      const added = await add(
+        { workshopId: it.id, libraryId: targetLib.value, title: it.title, thumb: it.previewUrl },
+        { silent: true },
+      );
+      if (added) ok += 1;
+      else failed += 1;
+    }
+  } finally {
+    bulkAdding.value = false;
+  }
+  if (ok) {
+    toast.success(`已加入 ${ok} 个下载任务${failed ? `，${failed} 个失败` : ""}`);
+    setTimeout(() => void refresh(targetLib.value ?? undefined), 1200);
+  } else {
+    toast.error("一个都没加入，具体原因见「下载」页的失败记录");
   }
 }
 
@@ -209,8 +288,8 @@ function openInSteam(id: string) {
       </div>
       <div class="samples">
         <span class="faint">试试：</span>
-        <button v-for="s in samples" :key="s" class="sample" @click="resolve(s)">
-          {{ s.replace("https://steamcommunity.com/sharedfiles/filedetails/?id=", "id=") }}
+        <button v-for="s in samples" :key="s.url" class="sample" @click="resolve(s.url)">
+          {{ s.label }}
         </button>
       </div>
     </div>
@@ -341,8 +420,76 @@ function openInSteam(id: string) {
       </div>
     </article>
 
+    <!-- 合集：本身不是文件，列子项、勾选后批量入队 -->
+    <article v-else-if="collection" class="collection card">
+      <div class="col-head">
+        <div class="col-cover-lg">
+          <img
+            v-if="collection.previewUrl && !brokenCovers.includes(collection.id)"
+            :src="collection.previewUrl"
+            :alt="collection.title"
+            @error="markBroken(collection.id)"
+          />
+          <div v-else class="thumb-fallback"><Icon name="layers" :size="30" /></div>
+          <span class="badge">合集</span>
+        </div>
+        <div class="col-meta">
+          <div class="item-head">
+            <h2 class="title">{{ collection.title }}</h2>
+            <span class="id mono">#{{ collection.id }}</span>
+          </div>
+          <div class="chips">
+            <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
+            <span class="chip"><Icon name="box" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
+            <span class="chip">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
+          </div>
+          <p v-if="collection.description" class="desc">{{ collection.description }}</p>
+        </div>
+      </div>
+
+      <div class="col-list">
+        <label
+          v-for="it in collection.items"
+          :key="it.id"
+          class="col-row"
+          :class="{ picked: picked.includes(it.id) }"
+        >
+          <input v-model="picked" type="checkbox" :value="it.id" />
+          <img
+            v-if="it.previewUrl && !brokenCovers.includes(it.id)"
+            class="col-cover"
+            :src="it.previewUrl"
+            :alt="it.title"
+            @error="markBroken(it.id)"
+          />
+          <span v-else class="col-cover fallback"><Icon name="box" :size="14" /></span>
+          <span class="col-name">{{ it.title }}</span>
+          <span class="col-state" :title="itemState(it).hint">{{ itemState(it).text }}</span>
+          <span class="col-size mono">{{ formatBytes(it.fileSize) }}</span>
+        </label>
+      </div>
+
+      <div class="col-actions">
+        <button
+          class="btn btn-primary btn-sm"
+          :disabled="bulkAdding || !picked.length"
+          @click="enqueueCollection()"
+        >
+          <Icon name="download" :size="15" />
+          {{ bulkAdding ? "加入中…" : `下载选中 ${picked.length} 个` }}
+        </button>
+        <button class="btn btn-ghost btn-sm" @click="toggleAll()">
+          {{ picked.length === collection.items.length ? "取消全选" : "全选" }}
+        </button>
+        <button class="btn btn-ghost btn-sm" @click="openInSteam(collection.id)">
+          <Icon name="external" :size="14" /> 在 Steam 打开
+        </button>
+        <span class="faint hint">合集自己不是文件，只会把里面的物品逐个加进队列</span>
+      </div>
+    </article>
+
     <!-- 空状态 / 历史 -->
-    <div v-if="!item && !loading" class="empty">
+    <div v-if="!item && !collection && !loading" class="empty">
       <span class="empty-mark"><Icon name="store" :size="26" /></span>
       <p>粘贴一个工坊链接开始</p>
       <span class="faint">支持 sharedfiles / workshop / steam:// 以及纯物品 id</span>
@@ -995,6 +1142,127 @@ function openInSteam(id: string) {
   color: var(--danger-text);
 }
 
+/* ---------- 合集 ---------- */
+
+.collection {
+  padding: 16px 20px 18px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.col-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.col-cover-lg {
+  position: relative;
+  flex: 0 0 auto;
+  width: 132px;
+  aspect-ratio: 1 / 1;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--thumb-bg);
+  border: 1px solid var(--border);
+}
+
+.col-cover-lg img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.col-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.col-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.col-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 12px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--border);
+}
+
+.col-row:last-child {
+  border-bottom: none;
+}
+
+.col-row:hover {
+  background: var(--fill-soft);
+}
+
+.col-row.picked {
+  background: var(--accent-soft);
+}
+
+.col-row input[type="checkbox"] {
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.col-cover {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: var(--thumb-bg);
+}
+
+.col-cover.fallback {
+  display: grid;
+  place-items: center;
+  color: var(--thumb-mark);
+}
+
+.col-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.col-state {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--ok-text);
+}
+
+.col-size {
+  flex: 0 0 auto;
+  min-width: 66px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.col-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .spin {
   animation: spin 1s linear infinite;
 }
@@ -1011,6 +1279,10 @@ function openInSteam(id: string) {
 
   .thumb-frame {
     aspect-ratio: 16 / 9;
+  }
+
+  .col-cover-lg {
+    width: 96px;
   }
 }
 </style>

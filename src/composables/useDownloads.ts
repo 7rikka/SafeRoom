@@ -99,18 +99,22 @@ export function useDownloads() {
     historyLoaded = true;
   }
 
-  async function add(payload: {
-    workshopId: string;
-    libraryId?: string;
-    title?: string;
-    thumb?: string | null;
-  }) {
+  async function add(
+    payload: {
+      workshopId: string;
+      libraryId?: string;
+      title?: string;
+      thumb?: string | null;
+    },
+    // 合集一次入队十几条，逐条弹 toast 会糊满屏幕，调用方自己汇总提示
+    options: { silent?: boolean } = {},
+  ) {
     starting.value = true;
     try {
       const task = await api.downloadAdd(payload);
       merge(task);
       ensurePolling();
-      toast.success(`已加入下载队列：${task.title}`);
+      if (!options.silent) toast.success(`已加入下载队列：${task.title}`);
       return task;
     } catch (err) {
       toast.error(toMessage(err));

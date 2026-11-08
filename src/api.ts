@@ -28,7 +28,7 @@ import type {
   VtfInfo,
   VtfPreview,
   VtfSource,
-  WorkshopItem,
+  WorkshopLookup,
 } from "./types";
 
 /**
@@ -351,8 +351,9 @@ export const api = {
     ),
 
   /* ---- 工坊 ---- */
+  /** 单个物品返回 `kind: "item"`，合集返回 `kind: "collection"` + 子项清单 */
   workshopResolve: (input: string) =>
-    call<WorkshopItem>("workshop_resolve", { input }, () => mockApi.workshopResolve(input)),
+    call<WorkshopLookup>("workshop_resolve", { input }, () => mockApi.workshopResolve(input)),
 
   /* ---- 下载队列 ---- */
   downloadAdd: (payload: {

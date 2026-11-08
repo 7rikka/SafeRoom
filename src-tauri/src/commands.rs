@@ -19,7 +19,7 @@ use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
 use crate::spray::{self, PixelFormat, SprayOptions};
 use crate::state::AppState;
 use crate::vtf;
-use crate::workshop::{self, WorkshopItem};
+use crate::workshop::{self, WorkshopLookup};
 
 /// serde 默认 true：老前端不带这个字段时保持「生成 VMT」的旧行为
 fn default_true() -> bool {
@@ -513,12 +513,12 @@ pub fn url_open(url: String) -> AppResult<()> {
 
 /* ---------------- 创意工坊 ---------------- */
 
-/// 解析工坊链接并拉取物品详情。
+/// 解析工坊链接并拉取详情。合集返回子项清单，普通物品返回物品本身。
 #[tauri::command]
 pub async fn workshop_resolve(
     state: State<'_, AppState>,
     input: String,
-) -> AppResult<WorkshopItem> {
+) -> AppResult<WorkshopLookup> {
     let id = workshop::parse_id(&input).ok_or_else(|| {
         AppError::InvalidPath(
             "看起来不是一个工坊链接。可以粘贴 https://steamcommunity.com/sharedfiles/filedetails/?id=xxx 或直接输入物品 id"
@@ -526,8 +526,10 @@ pub async fn workshop_resolve(
         )
     })?;
     let settings = state.settings()?;
+    // `workshop/` 是合集页、`sharedfiles/` 是单个物品页，先按网址给个提示，接口返回再校正
+    let hint = workshop::link_kind(&input);
 
-    tauri::async_runtime::spawn_blocking(move || workshop::fetch(&id, &settings))
+    tauri::async_runtime::spawn_blocking(move || workshop::lookup(&id, hint, &settings))
         .await
         .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
 }

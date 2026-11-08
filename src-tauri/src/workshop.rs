@@ -25,6 +25,11 @@ use crate::settings::{Settings, MAX_DOWNLOAD_THREADS};
 /// L4D2 的 app id
 pub const APP_ID: &str = "550";
 const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
+/// 合集（collection）走另一个接口：物品接口对合集只会返回它自己的封面图。
+const COLLECTION_URL: &str =
+    "https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/";
+/// 一次 `GetPublishedFileDetails` 最多问多少个：接口没写死上限，按经验 100 一批最稳
+const DETAILS_PER_CALL: usize = 100;
 const MAX_DESC_CHARS: usize = 1200;
 /// 探测连通性用的真实物品（L4D2 工坊，公开可见）
 const PROBE_ITEM_ID: &str = "3727233094";
@@ -61,6 +66,30 @@ pub struct WorkshopItem {
     pub cn_title: Option<String>,
     /// 工坊网页里抓到的中文简介（已转纯文本）。
     pub cn_description: Option<String>,
+}
+
+/// 工坊合集（collection）：一堆物品的收藏夹，本身不是可下载的东西。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkshopCollection {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub preview_url: Option<String>,
+    pub author_steam_id: String,
+    /// 按作者排的顺序（`sortorder`）
+    pub items: Vec<WorkshopItem>,
+}
+
+/// `workshop_resolve` 的返回：要么单个物品，要么合集。
+///
+/// 用内部标记的枚举（`kind`）而不是两个命令：前端拿到一个结果就得知道该怎么画，
+/// 分两次请求既慢又容易在两次之间状态不一致。
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkshopLookup {
+    Item(WorkshopItem),
+    Collection(WorkshopCollection),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -657,14 +686,19 @@ pub fn language_code(lang: &str) -> u32 {
     }
 }
 
-/// 只取 `/response/publishedfiledetails/0`：`fetch` 和「取直链」共用一份请求逻辑。
-fn detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
+/// 批量拉详情：一次请求带 `itemcount=N`。合集必须走批量——逐个问会慢 N 倍。
+fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json::Value>> {
     let language = language_code(&settings.workshop_language).to_string();
-    let form = [
-        ("itemcount", "1"),
-        ("publishedfileids[0]", id),
-        ("language", language.as_str()),
-    ];
+    let mut form: Vec<(String, String)> = Vec::with_capacity(ids.len() + 2);
+    form.push(("itemcount".to_string(), ids.len().to_string()));
+    for (index, id) in ids.iter().enumerate() {
+        form.push((format!("publishedfileids[{index}]"), id.clone()));
+    }
+    form.push(("language".to_string(), language));
+    let form: Vec<(&str, &str)> = form
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
     // Steam 接口在跨境网络上会偶发「连上了但不回包」，重试一次能救掉大部分情况，
     // 比让用户看到一句「无法连接」再手动点一次要好。
     let mut last: Option<String> = None;
@@ -674,7 +708,7 @@ fn detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
         crate::logs::net("http", format!("→ POST {API_URL}"));
         crate::logs::net(
             "http",
-            format!("  入参 · itemcount=1 · publishedfileids[0]={id}（表单编码）"),
+            format!("  入参 · itemcount={} · {}（表单编码）", ids.len(), ids.join(",")),
         );
         let started = Instant::now();
         let request = agent(settings.proxy.as_deref())?.post(API_URL).send_form(&form);
@@ -728,12 +762,18 @@ fn detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
         AppError::other(last.unwrap_or_else(|| "请求 Steam 接口失败".to_string()))
     })?;
 
-    let detail = json
-        .pointer("/response/publishedfiledetails/0")
-        .ok_or_else(|| AppError::other("Steam 没有返回这个物品的信息"))?
-        .clone();
+    json.pointer("/response/publishedfiledetails")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| AppError::other("Steam 没有返回物品信息"))
+}
 
-    // result != 1 表示物品不存在 / 已删除 / 私有
+/// 单个物品：取第一条并检查 `result`（`!= 1` 表示不存在 / 已删除 / 私有）。
+fn detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
+    let mut details = details_json(&[id.to_string()], settings)?;
+    let detail = details
+        .pop()
+        .ok_or_else(|| AppError::other("Steam 没有返回这个物品的信息"))?;
     let result = detail.get("result").and_then(|v| v.as_i64()).unwrap_or(0);
     if result != 1 {
         return Err(AppError::other(format!(
@@ -813,6 +853,205 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     }
 
     Ok(item)
+}
+
+/* ---------------- 合集（collection） ---------------- */
+
+/// 从 `GetCollectionDetails` 的响应里抠出子项 id（纯函数，方便离线测）。
+///
+/// 合集：`collectiondetails[0].result = 1` + `children[]`；
+/// 普通物品：`result = 9`，返回 `None` 表示「这不是合集」。
+fn parse_collection_children(json: &serde_json::Value) -> Option<Vec<String>> {
+    let entry = json.pointer("/response/collectiondetails/0")?;
+    if entry.get("result").and_then(|v| v.as_i64()) != Some(1) {
+        return None;
+    }
+    Some(
+        entry
+            .get("children")
+            .and_then(|v| v.as_array())
+            .map(|children| {
+                children
+                    .iter()
+                    .filter_map(|c| c.get("publishedfileid").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    )
+}
+
+/// 问一次「这个 id 是不是合集」。是 → 子项 id；不是、或探测本身失败 → `None`。
+///
+/// 探测失败不往上抛：让后面真正拉详情那一步去报错，报出来的话才和用户的操作对得上。
+fn collection_children(id: &str, settings: &Settings) -> Option<Vec<String>> {
+    let form = [("collectioncount", "1"), ("publishedfileids[0]", id)];
+    let agent = match agent(settings.proxy.as_deref()) {
+        Ok(agent) => agent,
+        Err(e) => {
+            crate::logs::warn("http", format!("合集探测建连失败：{e}"));
+            return None;
+        }
+    };
+    crate::logs::net("http", format!("→ POST {COLLECTION_URL}（探测是否合集）"));
+    let resp = match agent.post(COLLECTION_URL).send_form(&form) {
+        Ok(resp) => resp,
+        Err(err) => {
+            crate::logs::warn("http", format!("合集探测失败：{err}"));
+            return None;
+        }
+    };
+    let text = resp.into_string().unwrap_or_default();
+    crate::logs::net("http", format!("← {} 字节", text.len()));
+    let json = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let children = parse_collection_children(&json);
+    match &children {
+        Some(ids) => crate::logs::info("workshop", format!("{id} 是合集：{} 个子项", ids.len())),
+        None => crate::logs::net("http", format!("  {id} 不是合集")),
+    }
+    children
+}
+
+/// 拉合集：先拿合集自身（标题/简介/封面），再批量拿所有子项。
+///
+/// 合集在物品接口里也 `result = 1`，`file_url` 指向的是**封面 jpg**，
+/// 所以绝不能把合集当成普通物品丢进下载队列——那会往库里塞一张 60 KB 的图片。
+fn fetch_collection(
+    id: &str,
+    children: &[String],
+    settings: &Settings,
+) -> AppResult<WorkshopCollection> {
+    let head = detail_json(id, settings)?;
+    let title = head
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("未命名合集")
+        .to_string();
+    crate::logs::info("workshop", format!("合集「{title}」共 {} 个物品", children.len()));
+
+    let mut items = Vec::with_capacity(children.len());
+    for batch in children.chunks(DETAILS_PER_CALL) {
+        let details = details_json(batch, settings)?;
+        for child in batch {
+            let matched = details
+                .iter()
+                .find(|d| d.get("publishedfileid").and_then(|v| v.as_str()) == Some(child.as_str()));
+            let Some(detail) = matched else {
+                crate::logs::warn("workshop", format!("合集里的 {child} 没返回，跳过"));
+                continue;
+            };
+            let result = detail.get("result").and_then(|v| v.as_i64()).unwrap_or(0);
+            if result != 1 {
+                crate::logs::warn(
+                    "workshop",
+                    format!("合集里的 {child} 取不到（result={result}），跳过"),
+                );
+                continue;
+            }
+            // 子项的作者昵称不逐个去抓：一个合集往往同一作者，白多 N 次跨境请求
+            items.push(item_from_detail(child, detail, None, local_state(child, settings)));
+        }
+    }
+
+    let description = head
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    Ok(WorkshopCollection {
+        id: id.to_string(),
+        title,
+        description: truncate(&strip_bbcode(&description), MAX_DESC_CHARS),
+        preview_url: head
+            .get("preview_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        author_steam_id: head
+            .get("creator")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string(),
+        items,
+    })
+}
+
+/// 链接形状给出的提示：`/workshop/filedetails` 是合集页，`/sharedfiles/filedetails` 是单个物品页。
+///
+/// 只当提示用，最终仍以 Steam 接口返回为准——有人会用另一种路径打开同一件东西。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    Collection,
+    Item,
+}
+
+/// 按网址判断类型：合集是 `workshop/`，单个文件是 `sharedfiles/`。
+pub fn link_kind(input: &str) -> Option<LinkKind> {
+    let lower = input.trim().to_ascii_lowercase();
+    if lower.contains("/workshop/") {
+        return Some(LinkKind::Collection);
+    }
+    if lower.contains("/sharedfiles/") {
+        return Some(LinkKind::Item);
+    }
+    None
+}
+
+/// 名字像图片 → 多半是合集（合集在物品接口里返回的就是它的封面 jpg）。
+fn looks_like_image(filename: Option<&str>) -> bool {
+    let Some(name) = filename else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// 解析入口：网址说合集就按合集展开，否则按单个物品取，
+/// 取回来发现是图片（=其实是合集）再补一次合集展开。
+pub fn lookup(id: &str, hint: Option<LinkKind>, settings: &Settings) -> AppResult<WorkshopLookup> {
+    if hint == Some(LinkKind::Collection) {
+        if let Some(children) = collection_children(id, settings) {
+            return fetch_collection(id, &children, settings).map(WorkshopLookup::Collection);
+        }
+        // 网址像合集但接口说不是：当作单个物品，别把用户挡在门外
+        crate::logs::warn(
+            "workshop",
+            format!("{id} 的网址形如合集，但接口说不是，按单个物品处理"),
+        );
+    }
+
+    let item = fetch(id, settings)?;
+
+    // 兜底：拿回来的要是图片，说明这是合集被当成了物品（会把封面 jpg 存成 vpk）
+    if looks_like_image(item.filename.as_deref()) {
+        if let Some(children) = collection_children(id, settings) {
+            crate::logs::info(
+                "workshop",
+                format!(
+                    "{id} 返回的是图片（{}），其实是合集，改按合集展开",
+                    item.filename.as_deref().unwrap_or("-")
+                ),
+            );
+            return fetch_collection(id, &children, settings).map(WorkshopLookup::Collection);
+        }
+    }
+
+    Ok(WorkshopLookup::Item(item))
+}
+
+/// 深链 / 快捷入口用：是合集就整包展开，不是就 `None`。
+pub fn expand_collection(
+    id: &str,
+    settings: &Settings,
+) -> AppResult<Option<WorkshopCollection>> {
+    match collection_children(id, settings) {
+        Some(children) => fetch_collection(id, &children, settings).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// 把 `workshop_language`（`schinese` / `english` …）转成工坊网页能用的 `l=` 参数。
@@ -2079,6 +2318,74 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    #[test]
+    fn link_kind_follows_url_path() {
+        // workshop/ 是合集页，sharedfiles/ 是单个物品页
+        assert_eq!(
+            link_kind("https://steamcommunity.com/workshop/filedetails/?id=2927240371"),
+            Some(LinkKind::Collection)
+        );
+        assert_eq!(
+            link_kind("https://steamcommunity.com/sharedfiles/filedetails/?id=2927231410"),
+            Some(LinkKind::Item)
+        );
+        // 大小写 / 带 searchtext / 尾随空格
+        assert_eq!(
+            link_kind("  HTTPS://SteamCommunity.com/Workshop/FileDetails/?id=1&searchtext=x  "),
+            Some(LinkKind::Collection)
+        );
+        // 纯 id 和 steam:// 链接看不出类型，交给接口判断
+        assert_eq!(link_kind("2927231410"), None);
+        assert_eq!(link_kind("steam://url/CommunityFilePage/2927231410"), None);
+    }
+
+    #[test]
+    fn image_filename_marks_collection() {
+        // 合集在物品接口里返回的是封面图，靠这个兜底
+        assert!(looks_like_image(Some("1675339332_new_preview.jpg")));
+        assert!(looks_like_image(Some("COVER.PNG")));
+        assert!(!looks_like_image(Some("addon.vpk")));
+        assert!(!looks_like_image(None));
+    }
+
+    #[test]
+    fn collection_children_parsed_in_sortorder() {
+        // 真实响应的片段（GetCollectionDetails）
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"response":{"result":1,"resultcount":1,"collectiondetails":[{"publishedfileid":"2927240371","result":1,"children":[
+                {"publishedfileid":"2927231410","sortorder":1,"filetype":0},
+                {"publishedfileid":"2927233120","sortorder":2,"filetype":0},
+                {"publishedfileid":"2927234358","sortorder":3,"filetype":0},
+                {"publishedfileid":"2927237718","sortorder":4,"filetype":0}]}]}}"#,
+        )
+        .unwrap();
+        let ids = parse_collection_children(&json).expect("这是合集");
+        assert_eq!(
+            ids,
+            vec!["2927231410", "2927233120", "2927234358", "2927237718"]
+        );
+    }
+
+    #[test]
+    fn single_item_is_not_collection() {
+        // 普通物品：result = 9，没有 children
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"response":{"result":1,"resultcount":0,"collectiondetails":[{"publishedfileid":"2927231410","result":9}]}}"#,
+        )
+        .unwrap();
+        assert!(parse_collection_children(&json).is_none());
+    }
+
+    #[test]
+    fn collection_without_children_is_empty_not_none() {
+        // 空合集（作者清空了）：仍然是合集，只是没有子项，不能被当成普通物品去下封面
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"response":{"result":1,"resultcount":1,"collectiondetails":[{"publishedfileid":"1","result":1,"children":[]}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(parse_collection_children(&json), Some(Vec::new()));
+    }
 
     #[test]
     fn chunk_ranges_cover_every_byte_once() {
