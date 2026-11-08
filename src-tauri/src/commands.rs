@@ -1164,6 +1164,41 @@ pub async fn mods_backfill_titles(
                     if !item.description.trim().is_empty() {
                         store.set_workshop_description(&name, Some(item.description.clone()));
                     }
+                    // 标签只能从工坊接口拿：addoninfo 基本不填 addonTags，
+                    // 不补这一份，列表的「标签」列永远是空的
+                    if !item.tags.is_empty() {
+                        store.set_tags(&name, item.tags.clone());
+                    }
+                    // 单条 MOD 的 meta.json 也补一份：整个文件夹搬走时库级记录就找不到了。
+                    // 游戏库是平铺的，写进去会让所有 MOD 共用同一个文件，跳过。
+                    let abs = ctx.mods_dir.join(&name);
+                    if abs.parent() != Some(ctx.mods_dir.as_path()) {
+                        let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
+                        folder.workshop_id.get_or_insert_with(|| id.clone());
+                        if folder.title.is_none() && !item.title.trim().is_empty() {
+                            folder.title = Some(item.title.clone());
+                        }
+                        if folder.author.is_none() {
+                            folder.author = item.author_name.clone();
+                        }
+                        if folder.published_at.is_none() && item.time_created > 0 {
+                            folder.published_at = Some(item.time_created);
+                        }
+                        if folder.description.is_none() && !item.description.trim().is_empty() {
+                            folder.description = Some(item.description.clone());
+                        }
+                        for tag in &item.tags {
+                            let tag = tag.trim();
+                            if !tag.is_empty()
+                                && !folder.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                            {
+                                folder.tags.push(tag.to_string());
+                            }
+                        }
+                        if let Err(err) = addons::write_folder_meta(&abs, &folder) {
+                            logs::warn("mods", format!("写 {name} 的 meta.json 失败：{err}"));
+                        }
+                    }
                     touched += 1;
                 }
                 // 没网/被限流就跳过，不影响其它 MOD
@@ -1172,12 +1207,17 @@ pub async fn mods_backfill_titles(
         }
         if touched > 0 {
             store.save()?;
-            logs::info("mods", format!("已补 {touched} 个 MOD 的工坊信息（其中 {filled} 个补到标题）"));
+            logs::info(
+                "mods",
+                format!("已补 {touched} 个 MOD 的工坊信息（其中 {filled} 个补到标题）"),
+            );
         }
-        Ok(filled)
+        // 返回「补到内容的条数」而不是只算标题：早期版本最常缺的是标签，
+        // 只报标题数会让前端以为什么都没补、连重扫都不做。
+        Ok(touched)
     })
     .await
-    .map_err(|e| AppError::other(format!("补标题任务异常: {e}")))?
+    .map_err(|e| AppError::other(format!("补工坊信息任务异常: {e}")))?
 }
 
 /* ---------------- 启动游戏 / 连接服务器 ---------------- */

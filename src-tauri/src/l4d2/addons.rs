@@ -34,6 +34,9 @@ pub struct FolderMeta {
     pub published_at: Option<u64>,
     /// 工坊页简介
     pub description: Option<String>,
+    /// 工坊标签（接口里的英文原始值，界面按 `src/tags.ts` 翻译）。
+    /// vpk 里的 addoninfo 常常没有 addonTags，列表的「标签」列只能靠它。
+    pub tags: Vec<String>,
     /// 文件夹内的封面文件名（默认 `addonimage.jpg`）
     pub cover: Option<String>,
     /// 下载 / 入库时间（毫秒）
@@ -369,6 +372,13 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         }
         if entry.author.is_none() {
             entry.author = meta.author.filter(|s| !s.trim().is_empty());
+        }
+        // 工坊标签：addoninfo 基本不填 addonTags，靠下载时存下来的这份
+        for tag in &meta.tags {
+            let tag = tag.trim();
+            if !tag.is_empty() && !entry.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                entry.tags.push(tag.to_string());
+            }
         }
         if meta.published_at.unwrap_or(0) > 0 {
             entry.published_at = meta.published_at;

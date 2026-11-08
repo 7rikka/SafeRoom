@@ -69,6 +69,8 @@ pub struct ModMeta {
     pub published_at: Option<u64>,
     /// 工坊页上的简介。vpk 里的 addoninfo 往往是英文，工坊简介才是作者主要维护的那份
     pub workshop_description: Option<String>,
+    /// 工坊标签（英文原始值）。addoninfo 基本不填 addonTags，列表的「标签」列靠这份
+    pub tags: Vec<String>,
     /// 拆包分析结果（懒加载，点开详情时才生成）
     pub analysis: Option<ModAnalysis>,
     pub added_at: Option<u64>,
@@ -138,21 +140,34 @@ impl MetaStore {
         self.entry_mut(name).workshop_title = value;
     }
 
-    /// 工坊来源里还缺信息的 MOD（标题 / 发布时间），用于启动后补一次。
+    /// 工坊来源里还缺信息的 MOD（标题 / 发布时间 / 简介 / 标签），用于启动后补一次。
     pub fn workshop_mods_needing_meta(&self) -> Vec<(String, String)> {
         self.data
             .mods
             .iter()
             .filter_map(|(name, meta)| match &meta.workshop_id {
-                Some(id) if meta.workshop_title.is_none()
-                    || meta.published_at.is_none()
-                    || meta.workshop_description.is_none() =>
+                Some(id)
+                    if meta.workshop_title.is_none()
+                        || meta.published_at.is_none()
+                        || meta.workshop_description.is_none()
+                        || meta.tags.is_empty() =>
                 {
                     Some((name.clone(), id.clone()))
                 }
                 _ => None,
             })
             .collect()
+    }
+
+    /// 工坊标签：先合并去重再写回，避免 addoninfo 带来的同名标签重复。
+    pub fn set_tags(&mut self, name: &str, tags: Vec<String>) {
+        let entry = self.entry_mut(name);
+        for tag in tags {
+            let tag = tag.trim();
+            if !tag.is_empty() && !entry.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                entry.tags.push(tag.to_string());
+            }
+        }
     }
 
     pub fn set_published_at(&mut self, name: &str, at: Option<u64>) {
@@ -239,6 +254,14 @@ impl MetaStore {
                 }
                 if meta.workshop_description.is_some() {
                     mod_entry.workshop_description = meta.workshop_description.clone();
+                }
+                // 工坊标签和 addoninfo 里的合并（同一份可能在两边都有）
+                for tag in &meta.tags {
+                    let tag = tag.trim();
+                    if !tag.is_empty() && !mod_entry.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
+                    {
+                        mod_entry.tags.push(tag.to_string());
+                    }
                 }
                 mod_entry.analysis = meta.analysis.clone();
                 // 自建库里下回来的工坊 mod 不在 workshop/ 目录下，

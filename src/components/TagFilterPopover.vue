@@ -41,13 +41,27 @@ const rows = computed(() => {
 
 const selectedCount = computed(() => props.selected.length);
 
+/**
+ * 界面字号用的是 `html { zoom }`（0.9~1.25）。此时 `getBoundingClientRect` 与
+ * `position: fixed` 的 left/top 不在同一坐标系：fixed 的数值会被 zoom 再乘一次，
+ * 直接把 rect.left 写进去，缩放越大面板偏得越远（125% 时右移 1/4 屏）。
+ * 所以先按当前 zoom 折算回布局坐标；视口尺寸同理。
+ */
+function uiZoom(): number {
+  const z = Number(getComputedStyle(document.documentElement).zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
+
 function place() {
   const rect = trigger.value?.getBoundingClientRect();
   if (!rect) return;
-  const maxLeft = Math.max(8, window.innerWidth - PANEL_W - 12);
+  const zoom = uiZoom();
+  const vw = window.innerWidth / zoom;
+  const vh = window.innerHeight / zoom;
+  const maxLeft = Math.max(8, vw - PANEL_W - 12);
   pos.value = {
-    top: Math.min(rect.bottom + 8, Math.max(8, window.innerHeight - 380)),
-    left: Math.min(rect.left, maxLeft),
+    top: Math.min((rect.bottom + 8) / zoom, Math.max(8, vh - 380)),
+    left: Math.min(rect.left / zoom, maxLeft),
   };
 }
 

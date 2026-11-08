@@ -163,7 +163,7 @@ export function useLibrary() {
 
   let backfillStarted = false;
 
-  /** 早期下载没存工坊标题，启动后补一次；补到了就重扫 */
+  /** 早期下载没存工坊标题/标签，启动后补一次；补到了就重扫 */
   async function backfillTitles() {
     if (backfillStarted || !activeId.value) return;
     backfillStarted = true;
@@ -171,7 +171,7 @@ export function useLibrary() {
       const filled = await api.backfillTitles(activeId.value);
       if (filled > 0) {
         await refresh();
-        toast.success(`已补全 ${filled} 个工坊 MOD 的标题`);
+        toast.success(`已补全 ${filled} 个工坊 MOD 的标题与标签`);
       }
     } catch {
       // 没网就算了，下次启动再试

@@ -1475,6 +1475,22 @@ fn desc_cache() -> &'static Mutex<HashMap<String, (Instant, PageDesc)>> {
     DESC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 只取工坊接口的物品信息（标题 / 作者 / 发布时间 / 简介 / 标签）。
+///
+/// 下载完成和「补全信息」都用它把工坊元数据落到 `meta.json`。
+/// 标签只能来自这里：绝大多数 MOD 的 addoninfo 没有 `addonTags`，
+/// 不存这一份，列表的「标签」列永远是空的。
+pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
+    let detail = detail_json(id, settings)?;
+    let creator = detail
+        .get("creator")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let author = fetch_author_name(&creator, settings.proxy.as_deref());
+    Ok(item_from_detail(id, &detail, author, None))
+}
+
 /// 只取「工坊网页简体中文页」上的标题和简介。
 ///
 /// 不管 `workshop_language` 设成什么，这里一律要 `schinese`：

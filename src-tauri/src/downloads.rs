@@ -760,11 +760,33 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         // 同一份信息再写进 MOD 自己的 `meta.json`：整个文件夹搬走也不丢来源。
         // 只有按文件夹存放时才能写——游戏库是平铺的，写进去会让所有 MOD 共用一个文件。
         if sub_dir.is_some() {
+            // 工坊元数据一次拿全：作者 / 发布时间 / 标签都在这份里。
+            // 标签只能从接口来——addoninfo 基本不填 addonTags，不存下来列表里永远是「—」。
+            // 拉不到不影响下载结果，退回任务里已知的标题。
+            let info = match workshop::item_meta(&task.workshop_id, &settings) {
+                Ok(item) => Some(item),
+                Err(err) => {
+                    crate::logs::warn("download", format!("工坊信息补全失败：{err}"));
+                    None
+                }
+            };
             for file in &report_result.files {
                 let path = ctx.mods_dir.join(file);
                 let folder = addons::FolderMeta {
                     workshop_id: Some(task.workshop_id.clone()),
-                    title: Some(task.title.clone()),
+                    title: Some(
+                        info.as_ref()
+                            .map(|i| i.title.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| task.title.clone()),
+                    ),
+                    author: info.as_ref().and_then(|i| i.author_name.clone()),
+                    published_at: info.as_ref().map(|i| i.time_created).filter(|t| *t > 0),
+                    description: info
+                        .as_ref()
+                        .map(|i| i.description.clone())
+                        .filter(|d| !d.trim().is_empty()),
+                    tags: info.as_ref().map(|i| i.tags.clone()).unwrap_or_default(),
                     cover: Some(match cover_dir.join("addonimage.jpg").is_file() {
                         true => "addonimage.jpg".to_string(),
                         false => format!("{}.jpg", task.workshop_id),

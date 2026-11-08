@@ -97,6 +97,10 @@ itemcount=1&publishedfileids[0]=2927231410
 > 工坊页右侧那三个数字全在接口里，**不需要抓网页**：
 > `views`（不重复访客数）、`favorited`（当前收藏人数）、`lifetime_favorited`（不重复收藏总计）。
 > 只有**星级、评价数、标签分组**拿不到，要走第 5 节的 HTML。
+>
+> `tags[].tag` 是列表「标签」列与筛选弹窗的唯一来源：vpk 的 `addoninfo.txt` 基本不写
+> `addonTags`，没有这份就永远显示「—」。下载完成时写进 MOD 的 `meta.json`，
+> 旧 MOD 由启动后的 `mods_backfill_titles` 补（`workshop::item_meta`）。
 
 ### 容错
 
