@@ -43,6 +43,9 @@ pub struct Settings {
     pub game_dir: Option<String>,
     /// 目录来源：auto / manual / env
     pub game_dir_source: Option<String>,
+    /// 游戏启动参数（Steam「启动选项」里那一串），例如 `-novid -console -windowed`。
+    /// 存的是用户原文，空格已折叠成单个；空串表示不加参数。
+    pub launch_options: String,
     /// 所有已注册的 MOD 库
     pub libraries: Vec<LibraryEntry>,
     /// 当前使用的库 id
@@ -97,6 +100,7 @@ impl Default for Settings {
         Self {
             game_dir: None,
             game_dir_source: None,
+            launch_options: String::new(),
             libraries: Vec::new(),
             active_library_id: None,
             proxy: None,

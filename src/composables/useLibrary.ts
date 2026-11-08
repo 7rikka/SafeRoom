@@ -35,6 +35,8 @@ const downloadViaProxy = ref(true);
 const notifications = ref(true);
 /** 安装到游戏的方式 */
 const installMode = ref<InstallMode>("hardlink");
+/** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
+const launchOptions = ref("");
 const proxy = ref<string | null>(null);
 /** 调试模式（开一个窗口实时看后台日志） */
 const debugMode = ref(false);
@@ -206,6 +208,7 @@ export function useLibrary() {
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
       notifications.value = boot.settings.notifications ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
+      launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
       debugMode.value = boot.settings.debugMode ?? false;
       setDebugTrace(debugMode.value);
@@ -564,6 +567,24 @@ export function useLibrary() {
   }
 
   /**
+   * 保存游戏启动参数。输入框是防抖自动保存的，成功时**不弹 toast**——
+   * 每敲几个字弹一次太吵；失败必须报出来，否则用户以为早就存下了。
+   */
+  async function setLaunchOptions(raw: string) {
+    try {
+      const saved = await api.setLaunchOptions(raw);
+      launchOptions.value = saved.launchOptions;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, launchOptions: saved.launchOptions };
+      }
+      return saved.launchOptions;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /**
    * 用户直接点日志窗口的 X 关掉时，后端会把设置改回 false 并广播这个事件，
    * 主界面的开关要跟着回到关闭状态，不然会显示成「运行中」但其实没窗口。
    */
@@ -731,6 +752,8 @@ export function useLibrary() {
     setDownloadProxy,
     setNotifications,
     setInstallMode,
+    setLaunchOptions,
+    launchOptions,
     setProxy,
     setDebugMode,
     probeNetwork,

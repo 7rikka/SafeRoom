@@ -6,6 +6,7 @@ import type {
   GameLocation,
   InstallMode,
   InstallResult,
+  LaunchReport,
   Library,
   LibraryPayload,
   ListItem,
@@ -165,6 +166,7 @@ const modsByLibrary: Record<string, ModEntry[]> = {
 let settings: Settings = {
   gameDir: location.gameDir,
   gameDirSource: "demo",
+  launchOptions: "-novid -console",
   libraries,
   activeLibraryId: activeId,
   downloadThreads: 4,
@@ -592,8 +594,12 @@ export const mockApi = {
     return location;
   },
 
-  async launchGame(): Promise<void> {
+  async launchGame(options?: string): Promise<LaunchReport> {
     await delay(120);
+    // 浏览器里只做界面演示：不真的起进程，按有没有参数回一个形状
+    return options?.trim()
+      ? { via: "exe", args: options.trim().split(/\s+/) }
+      : { via: "steam", args: [] };
   },
 
   async connectServer(_addr?: string): Promise<void> {
@@ -1247,6 +1253,13 @@ export const mockApi = {
   }): Promise<Settings> {
     await delay(80);
     settings = { ...settings, ...prefs };
+    return settings;
+  },
+
+  /** 浏览器里只折叠空白，和后端 normalize_launch_options 保持一致的观感 */
+  async setLaunchOptions(options: string): Promise<Settings> {
+    await delay(120);
+    settings = { ...settings, launchOptions: options.split(/\s+/).filter(Boolean).join(" ") };
     return settings;
   },
 

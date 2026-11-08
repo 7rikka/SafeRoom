@@ -44,7 +44,8 @@ export type IconName =
   | "filter"
   | "shield"
   | "star"
-  | "file";
+  | "file"
+  | "copy";
 
 export const ICON_PATHS: Record<IconName, string> = {
   search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/>',
@@ -108,6 +109,7 @@ export const ICON_PATHS: Record<IconName, string> = {
   filter: '<path d="M3.5 5h17l-6.6 7.8V20l-3.8-2v-5.2z"/>',
   star: '<path d="M12 3.8l2.5 5.1 5.6.8-4 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4-4 5.6-.8z"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M15 5.5A2.5 2.5 0 0 0 12.5 3h-6A2.5 2.5 0 0 0 4 5.5v6A2.5 2.5 0 0 0 6.5 14"/>',
   shield:
     '<path d="M12 3 4.8 6v6.2c0 4.2 3 7.4 7.2 8.8 4.2-1.4 7.2-4.6 7.2-8.8V6z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.4"/>',
 };

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { IS_TAURI, api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
@@ -7,8 +7,19 @@ import { useLibrary } from "@/composables/useLibrary";
 import { usePrefs } from "@/composables/usePrefs";
 import { THEMES, useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
+import {
+  LAUNCH_ARGS,
+  LAUNCH_GROUPS,
+  hasArg,
+  joinArgs,
+  previewArgs,
+  splitArgs,
+  toggleArg,
+  type LaunchArg,
+  type LaunchGroup,
+} from "@/launch-options";
 import type { DeeplinkStatus } from "@/types";
-import { formatDate, formatRelative } from "@/utils";
+import { copyText, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{ (e: "create-library"): void }>();
 
@@ -41,6 +52,8 @@ const {
   setNotifications,
   installMode,
   setInstallMode,
+  launchOptions,
+  setLaunchOptions,
   openLibrary,
   activateLibrary,
   proxy,
@@ -320,6 +333,100 @@ async function onProbe() {
     probing.value = false;
   }
 }
+
+/* ---------- 游戏启动参数 ---------- */
+
+/** 输入框里的原文；存盘时统一按「切分再拼回」的方式折叠空白 */
+const argsDraft = ref("");
+const argsSaving = ref(false);
+const argsDirty = ref(false);
+const launching = ref(false);
+/** 防抖句柄：连续敲字只在停手 600ms 后写一次配置 */
+let argsTimer: number | null = null;
+
+const argTokens = computed(() => splitArgs(argsDraft.value));
+const argRows = computed(() => previewArgs(argTokens.value));
+/** 给 Steam 的那一串：带空格的值统一加双引号，和游戏进程实际收到的保持一致 */
+const optionLine = computed(() => joinArgs(argTokens.value));
+const exePath = computed(() =>
+  location.value?.gameDir ? `${location.value.gameDir}\\left4dead2.exe` : "left4dead2.exe",
+);
+const commandLine = computed(() =>
+  optionLine.value ? `${exePath.value} ${optionLine.value}` : exePath.value,
+);
+
+// 配置读回来时填进输入框；用户已经在编辑（dirty）就别覆盖他——后端返回慢一点会吞掉刚敲的字
+watch(
+  launchOptions,
+  (saved) => {
+    if (!argsDirty.value && saved !== argsDraft.value) argsDraft.value = saved;
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  if (argsTimer !== null) window.clearTimeout(argsTimer);
+  // 切走页面时别把刚敲的字丢掉：防抖还没到点就手动补一次
+  if (argsDirty.value) void saveArgs();
+});
+
+function argsOfGroup(group: LaunchGroup) {
+  return LAUNCH_ARGS.filter((arg) => arg.group === group);
+}
+
+function onArgsInput() {
+  argsDirty.value = true;
+  if (argsTimer !== null) window.clearTimeout(argsTimer);
+  argsTimer = window.setTimeout(() => void saveArgs(), 600);
+}
+
+async function saveArgs() {
+  if (!argsDirty.value) return;
+  argsTimer = null;
+  argsSaving.value = true;
+  const saved = await setLaunchOptions(joinArgs(splitArgs(argsDraft.value)));
+  argsSaving.value = false;
+  if (saved === null) return;
+  // 用后端折叠过的结果回填，输入法里夹出来的多余空格也一起收干净
+  argsDraft.value = saved;
+  argsDirty.value = false;
+}
+
+function onToggleArg(arg: LaunchArg) {
+  argsDraft.value = toggleArg(argsDraft.value, arg);
+  onArgsInput();
+}
+
+function onClearArgs() {
+  argsDraft.value = "";
+  onArgsInput();
+}
+
+async function onCopyOptions() {
+  if (!optionLine.value) return;
+  if (await copyText(optionLine.value)) {
+    toast.success("启动选项已复制，粘到 Steam 的启动选项里即可");
+  } else {
+    toast.error("复制失败，可以手动选中那一串复制");
+  }
+}
+
+async function onLaunchGame() {
+  launching.value = true;
+  try {
+    // 带了参数就只能直接起进程（Steam 协议没法传参数），后端会自己判断
+    const report = await api.launchGame(argsDraft.value);
+    toast.success(
+      report.via === "exe"
+        ? `已用 ${report.args.length} 个参数启动游戏`
+        : "已通过 Steam 启动游戏",
+    );
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    launching.value = false;
+  }
+}
 </script>
 
 <template>
@@ -327,7 +434,7 @@ async function onProbe() {
     <header class="head">
       <div>
         <h1>设置</h1>
-        <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录与配置存储</p>
+        <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录、启动参数与配置存储</p>
       </div>
     </header>
 
@@ -965,6 +1072,102 @@ async function onProbe() {
             </button>
           </div>
           <p class="note">{{ installModeHint }}</p>
+        </div>
+      </div>
+
+      <!-- 游戏启动参数 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="play" :size="16" />
+            <h2>游戏启动参数</h2>
+          </div>
+          <span class="status" :class="argTokens.length ? 'ok' : ''">
+            {{ argsSaving ? "保存中…" : argTokens.length ? `${argTokens.length} 个参数` : "未设置" }}
+          </span>
+        </div>
+
+        <div class="field">
+          <label class="label">参数</label>
+          <textarea
+            v-model="argsDraft"
+            class="input args-input mono"
+            rows="2"
+            spellcheck="false"
+            placeholder="-novid -console -windowed -noborder"
+            @input="onArgsInput"
+          />
+          <p class="note">
+            空格分隔，值里带空格就用双引号包住（如 <code class="mono">+exec "my cfg.cfg"</code>）。
+            下面两个按钮对应两种用法：<b>带参数启动</b>会直接执行
+            <code class="mono">left4dead2.exe</code>（需要 Steam 已登录，且不会叠加 Steam 里那串选项）；
+            <b>复制启动选项</b>则是给 Steam 用的，粘到「库 → 右键 Left 4 Dead 2 → 属性 → 启动选项」。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">常用参数（点一下加入 / 再点移除）</label>
+          <div v-for="group in LAUNCH_GROUPS" :key="group.key" class="arg-group">
+            <span class="arg-group-name">{{ group.label }}</span>
+            <div class="arg-chips">
+              <button
+                v-for="arg in argsOfGroup(group.key)"
+                :key="arg.id"
+                class="arg-chip"
+                :class="{ active: hasArg(argTokens, arg), caution: arg.level === 'caution' }"
+                :title="arg.desc"
+                :aria-pressed="hasArg(argTokens, arg)"
+                @click="onToggleArg(arg)"
+              >
+                <span class="mono">{{ arg.insert }}</span>
+                <span class="arg-chip-name">{{ arg.name }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label">预览</label>
+          <div class="args-preview">
+            <div class="args-line">
+              <span class="args-line-label">启动选项</span>
+              <span class="mono" :title="optionLine">{{ optionLine || "（空）" }}</span>
+              <button class="btn btn-sm btn-ghost" :disabled="!optionLine" @click="onCopyOptions">
+                <Icon name="copy" :size="13" /> 复制
+              </button>
+            </div>
+            <div class="args-line">
+              <span class="args-line-label">命令行</span>
+              <span class="mono" :title="commandLine">{{ commandLine }}</span>
+            </div>
+          </div>
+
+          <ul v-if="argRows.length" class="arg-rows">
+            <li
+              v-for="(row, i) in argRows"
+              :key="`${row.flag}-${i}`"
+              class="arg-row"
+              :class="{ unknown: !row.known, secondary: row.secondary }"
+            >
+              <span class="mono arg-flag">{{ row.flag || "—" }}</span>
+              <span v-if="row.values.length" class="mono arg-values">{{ row.values.join(" ") }}</span>
+              <span class="arg-desc">
+                <template v-if="row.name"><b>{{ row.name }}</b> · </template>{{ row.desc }}
+              </span>
+            </li>
+          </ul>
+          <p v-else class="note">还没填参数：启动游戏时会按 Steam 里配置的那串走。</p>
+        </div>
+
+        <div class="row">
+          <button class="btn btn-primary" :disabled="launching" @click="onLaunchGame">
+            <Icon name="play" :size="14" />
+            {{ launching ? "启动中…" : argTokens.length ? "带这些参数启动" : "启动游戏" }}
+          </button>
+          <button class="btn" :disabled="!argsDraft.trim()" @click="onClearArgs">清空</button>
+          <span class="faint small">
+            {{ argsSaving ? "保存中…" : argsDirty ? "有改动待保存…" : "参数会写进配置文件" }}
+          </span>
         </div>
       </div>
 
@@ -1696,5 +1899,186 @@ code.mono {
   background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;
+}
+
+/* ---------- 游戏启动参数 ---------- */
+
+/* 用 textarea 而不是 input：参数一多就要换行，横向滚动看不清自己在写什么 */
+.args-input {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 58px;
+  padding: 9px 12px;
+  resize: vertical;
+  line-height: 1.7;
+  font-size: 12.5px;
+  letter-spacing: 0;
+}
+
+/* 左边一列组名，右边按钮换行时组名不会跟着往下掉 */
+.arg-group {
+  display: grid;
+  grid-template-columns: 34px 1fr;
+  gap: 10px;
+  margin-bottom: 10px;
+  align-items: start;
+}
+
+.arg-group:last-child {
+  margin-bottom: 0;
+}
+
+.arg-group-name {
+  padding-top: 5px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.arg-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.arg-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.arg-chip .mono {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.arg-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.arg-chip.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.arg-chip.active .mono {
+  color: var(--accent-text);
+}
+
+/* 有副作用的参数：名字先标红，别让人当普通选项随手点 */
+.arg-chip.caution .arg-chip-name {
+  color: var(--danger-text);
+}
+
+.arg-chip.active.caution {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.args-preview {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--input-bg);
+  overflow: hidden;
+}
+
+.args-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px 7px 12px;
+  font-size: 12px;
+  color: var(--text);
+}
+
+.args-line + .args-line {
+  border-top: 1px solid var(--border);
+}
+
+/* 参数串可能很长，宁可换行也别截断——预览的意义就是「看全」 */
+.args-line .mono {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.55;
+}
+
+/* 列名定宽，两行的参数串才对得齐 */
+.args-line-label {
+  flex: 0 0 52px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.arg-rows {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.arg-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.arg-flag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11px;
+}
+
+.arg-values {
+  flex: 0 0 auto;
+  color: var(--accent-text);
+}
+
+.arg-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text-3);
+}
+
+.arg-desc b {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+/* 认不出来的参数必须显眼：Steam 那边只会默默不生效，界面上这里是唯一线索 */
+.arg-row.unknown .arg-flag {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.arg-row.unknown .arg-desc {
+  color: var(--danger-text);
+}
+
+/* 成对参数的后半截（-noborder / -h）：说明已经并进上一条，别再给一整段 */
+.arg-row.secondary {
+  opacity: 0.78;
 }
 </style>

@@ -96,6 +96,8 @@ export interface InstallResult {
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
+  /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
+  launchOptions: string;
   libraries: Library[];
   activeLibraryId: string | null;
   /** 工坊下载的并发连接数，1 表示单线程 */
@@ -130,6 +132,13 @@ export interface Settings {
   lastScanCount: number | null;
   /** 调试模式：额外开一个窗口实时显示后台日志 */
   debugMode: boolean;
+}
+
+/** 一次「启动游戏」走了哪条路：steam = Steam 协议，exe = 带参数直接执行 */
+export interface LaunchReport {
+  via: "steam" | "exe";
+  /** 实际传到游戏进程的参数（走 Steam 协议时为空） */
+  args: string[];
 }
 
 /** MOD 清单里的一项：只记引用，删掉不影响库里的文件 */

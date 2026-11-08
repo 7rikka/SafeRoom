@@ -1337,8 +1337,9 @@ async function connect(addr: string) {
 
 async function launch() {
   try {
-    await api.launchGame();
-    toast.success("正在启动 Left 4 Dead 2…");
+    // 设置页里配了启动参数就一起带上（后端会自动改用「直接执行 exe」那条路）
+    const report = await api.launchGame(settings.value?.launchOptions ?? "");
+    toast.success(report.via === "exe" ? "已带启动参数启动游戏" : "正在启动 Left 4 Dead 2…");
   } catch (err) {
     toast.error(toMessage(err));
   }

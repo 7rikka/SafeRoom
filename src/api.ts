@@ -10,6 +10,7 @@ import type {
   GameLocation,
   InstallMode,
   InstallResult,
+  LaunchReport,
   LibraryPayload,
   ListItem,
   ModAnalysis,
@@ -223,6 +224,7 @@ const COMMAND_ZH: Record<string, string> = {
   library_open: "打开库",
   library_remove: "移除库",
   library_rename: "重命名库",
+  launch_options_set: "保存启动参数",
   list_add_mods: "清单添加 MOD",
   list_create: "新建清单",
   list_delete: "删除清单",
@@ -292,6 +294,7 @@ const ARG_ZH: Record<string, string> = {
   mipmaps: "mipmap",
   playOnce: "仅播放一次",
   writeVmt: "写 VMT",
+  options: "参数",
 };
 
 /**
@@ -441,6 +444,12 @@ export const api = {
       () => mockApi.setUiPrefs(payload),
     ),
 
+  /** 保存游戏启动参数（Steam「启动选项」那一串），空串表示清空 */
+  setLaunchOptions: (options: string) =>
+    call<Settings>("launch_options_set", { options }, () =>
+      mockApi.setLaunchOptions(options),
+    ),
+
   /* ---- 库 ---- */
   libraries: () => call<LibraryPayload>("library_list", undefined, mockApi.libraries),
 
@@ -532,7 +541,13 @@ export const api = {
 
   detectGame: () => call<GameLocation | null>("game_detect", undefined, mockApi.detect),
 
-  launchGame: () => call<void>("game_launch", undefined, () => mockApi.launchGame()),
+  /** 启动游戏：不带参数走 Steam 协议；带了参数就直接执行 left4dead2.exe（Steam 协议传不了参数） */
+  launchGame: (options?: string) =>
+    call<LaunchReport>(
+      "game_launch",
+      { options: options?.trim() ? options : null },
+      () => mockApi.launchGame(options),
+    ),
 
   connectServer: (addr: string) =>
     call<void>("server_connect", { addr }, () => mockApi.connectServer(addr)),

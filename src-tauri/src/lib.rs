@@ -139,6 +139,7 @@ pub fn run_with(initial: Option<String>) {
             commands::bootstrap,
             commands::settings_get,
             commands::settings_set_ui,
+            commands::launch_options_set,
             commands::game_set_dir,
             commands::game_detect,
             commands::library_list,

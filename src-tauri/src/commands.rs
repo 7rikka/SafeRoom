@@ -1245,12 +1245,180 @@ pub async fn mods_backfill_titles(
     .map_err(|e| AppError::other(format!("补工坊信息任务异常: {e}")))?
 }
 
-/* ---------------- 启动游戏 / 连接服务器 ---------------- */
+/* ---------------- 游戏启动参数 / 启动游戏 ---------------- */
 
-/// 一键启动 L4D2（走 Steam 协议，Steam 没开会先把它拉起来）。
+/// 启动参数上限：Steam 那个启动选项框也就这么点地方，再长肯定是粘错了。
+const MAX_LAUNCH_OPTIONS: usize = 400;
+
+/// 规范化用户输入的启动参数：换行 / 制表符折成空格，连续空格压成一个，去掉首尾。
+///
+/// 只折叠空白、**不纠正参数拼写**——Steam 也是原样把这一串交给游戏的，
+/// 这里擅自改写会让人误以为自己的参数生效了。
+fn normalize_launch_options(raw: &str) -> AppResult<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for ch in raw.chars() {
+        let ch = if ch.is_whitespace() { ' ' } else { ch };
+        if ch == ' ' {
+            if last_space || out.is_empty() {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        out.push(ch);
+    }
+    let out = out.trim_end().to_string();
+    if out.chars().count() > MAX_LAUNCH_OPTIONS {
+        return Err(AppError::other(format!(
+            "启动参数太长了（上限 {MAX_LAUNCH_OPTIONS} 个字符）"
+        )));
+    }
+    Ok(out)
+}
+
+/// 把启动参数串切成一个个参数，支持用双引号（或单引号）包住带空格的值。
+///
+/// 和前端 `launch-options.ts::splitArgs` 是同一套规则：预览里看到几个参数，
+/// 真正启动时就是几个，不会出现「预览对了、游戏没吃到」这种错位。
+fn split_launch_args(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch.is_whitespace() {
+                    if !current.is_empty() {
+                        out.push(std::mem::take(&mut current));
+                    }
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// 保存游戏启动参数（设置页的输入框与常用参数按钮都落到这里）。空串表示清空。
 #[tauri::command]
-pub fn game_launch() -> AppResult<()> {
-    open_external(GAME_URL)
+pub fn launch_options_set(state: State<'_, AppState>, options: String) -> AppResult<Settings> {
+    let cleaned = normalize_launch_options(&options)?;
+    let saved = state.mutate_settings(|s| s.launch_options = cleaned.clone())?;
+    if cleaned.is_empty() {
+        logs::info("steam", "已清空游戏启动参数");
+    } else {
+        logs::info("steam", format!("游戏启动参数已保存：{cleaned}"));
+    }
+    Ok(saved)
+}
+
+/// 一次启动的结果，前端据此说明「走的是哪条路」。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchReport {
+    /// `steam` = 走 Steam 协议；`exe` = 直接带参数执行 left4dead2.exe
+    pub via: String,
+    pub args: Vec<String>,
+}
+
+/// 启动 L4D2。
+///
+/// - 不带参数：走 `steam://rungameid/550`，由 Steam 拉起（用的就是 Steam 里配的那串启动选项）。
+/// - 带了参数：Steam 协议没法顺带传参数，只能直接执行 `left4dead2.exe`。
+///   这条路要求 Steam 客户端已登录在跑，而且**不会叠加** Steam 属性里的启动选项
+///   （两处都配，只有这里生效）——所以设置页把两种用法分开写了。
+#[tauri::command]
+pub fn game_launch(state: State<'_, AppState>, options: Option<String>) -> AppResult<LaunchReport> {
+    let raw = options.unwrap_or_default();
+    let args = split_launch_args(&raw);
+    if args.is_empty() {
+        open_external(GAME_URL)?;
+        logs::info("steam", "启动游戏（Steam 协议，未附加参数）");
+        return Ok(LaunchReport {
+            via: "steam".to_string(),
+            args,
+        });
+    }
+
+    let settings = state.settings()?;
+    let dir = settings
+        .game_dir
+        .clone()
+        .ok_or_else(|| AppError::other("还没设置游戏目录，没法带参数启动"))?;
+    let exe = Path::new(&dir).join("left4dead2.exe");
+    if !exe.is_file() {
+        return Err(AppError::other(format!(
+            "{} 下没找到 left4dead2.exe，请先在「游戏目录」里重新检测",
+            dir
+        )));
+    }
+    if !steam_client_running() {
+        return Err(AppError::other(
+            "Steam 客户端没在运行（游戏启动时要连它）。先打开 Steam 并登录，\
+             或者改用「复制启动选项」粘贴进 Steam 的启动选项。",
+        ));
+    }
+
+    let mut command = std::process::Command::new(&exe);
+    command
+        .args(&args)
+        .current_dir(Path::new(&dir))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map_err(|err| AppError::other(format!("启动 left4dead2.exe 失败：{err}")))?;
+    logs::info("steam", format!("已带参数启动游戏：{}", args.join(" ")));
+    Ok(LaunchReport {
+        via: "exe".to_string(),
+        args,
+    })
+}
+
+/// Steam 客户端是否登录在跑（`ActiveProcess\ActiveUser` 是当前登录的账号 id）。
+///
+/// 读不到就当作「在跑」：这条检查只是为了把失败说明白，
+/// 不该因为注册表布局变了反倒把带参数启动整条路堵死。
+#[cfg(windows)]
+fn steam_client_running() -> bool {
+    use winreg::RegKey;
+
+    let Ok(key) = RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Valve\Steam\ActiveProcess")
+    else {
+        return true;
+    };
+    match key.get_value::<u32, _>("ActiveUser") {
+        Ok(user) => user != 0,
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(windows))]
+fn steam_client_running() -> bool {
+    true
 }
 
 /// 直连某个服务器：`steam://connect/ip:port` 会同时完成「启动游戏 + 进服」。
@@ -2016,5 +2184,39 @@ mod tests {
         // 白名单之外的目标不许下发到系统（这里只测拒绝分支，不会真的拉起进程）
         assert!(open_external("file:///C:/Windows/System32/calc.exe").is_err());
         assert!(open_external("ms-settings:privacy").is_err());
+    }
+
+    /// 启动参数：折叠空白别把引号里的空格吃掉，切分要认引号。
+    #[test]
+    fn normalizes_and_splits_launch_args() {
+        assert_eq!(
+            normalize_launch_options("  -novid   -console \n -windowed ").unwrap(),
+            "-novid -console -windowed"
+        );
+        // 引号里的空格原样保留，否则半角空格一折叠，带空格的路径就废了
+        assert_eq!(
+            normalize_launch_options(r#"-language "schinese"  -novid"#).unwrap(),
+            r#"-language "schinese" -novid"#
+        );
+        // 换行来自多行粘贴，必须折成空格而不是粘成一个词
+        assert_eq!(
+            normalize_launch_options("-novid\n-console").unwrap(),
+            "-novid -console"
+        );
+        assert_eq!(normalize_launch_options("   ").unwrap(), "");
+        assert!(normalize_launch_options(&"a".repeat(MAX_LAUNCH_OPTIONS + 1)).is_err());
+
+        assert_eq!(
+            split_launch_args("-novid -w 1920 -h 1080"),
+            vec!["-novid", "-w", "1920", "-h", "1080"]
+        );
+        // 引号本身不进结果，包住的空格留在同一个参数里
+        assert_eq!(
+            split_launch_args(r#"+exec "my config.cfg" -console"#),
+            vec!["+exec", "my config.cfg", "-console"]
+        );
+        // 引号没闭合时吃到结尾，不要整条丢掉
+        assert_eq!(split_launch_args(r#"-x "abc"#), vec!["-x", "abc"]);
+        assert!(split_launch_args("   ").is_empty());
     }
 }
