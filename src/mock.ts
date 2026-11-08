@@ -494,6 +494,10 @@ export const mockApi = {
     await delay(60);
   },
 
+  async openGameAddons(): Promise<void> {
+    await delay(60);
+  },
+
   async reveal(): Promise<void> {
     await delay(60);
   },

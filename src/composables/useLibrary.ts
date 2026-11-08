@@ -434,6 +434,20 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 打开游戏自带的 addons。
+   *
+   * 「打开当前库」和「打开游戏的 addons」是两件事：当前库可能是自建库（在别的盘），
+   * 而设置页那张卡写的是游戏安装目录，点开必须是游戏的 addons。
+   */
+  async function openGameAddonsDir() {
+    try {
+      await api.openGameAddonsDir();
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
   async function setDownloadThreads(threads: number) {
     try {
       const saved = await api.setDownloadThreads(threads);
@@ -760,6 +774,7 @@ export function useLibrary() {
     reveal,
     deleteMod,
     openAddonsDir,
+    openGameAddonsDir,
     openLibrary,
     openPath,
     isBusy,

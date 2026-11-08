@@ -494,6 +494,24 @@ pub fn addons_dir_open(state: State<'_, AppState>, library_id: Option<String>) -
     open_in_file_manager(&ctx.mods_dir)
 }
 
+/// 打开**游戏自带**的 addons 目录（与「当前库」无关）。
+///
+/// 设置页「游戏目录」那张卡写的是游戏安装位置，按钮就必须落到
+/// `<游戏目录>/left4dead2/addons`。不能复用 `addons_dir_open`：那个按当前库解析，
+/// 一切到自建库，点了打开的就是自建库目录，跟卡片上显示的路径对不上。
+#[tauri::command]
+pub fn game_addons_open(state: State<'_, AppState>) -> AppResult<()> {
+    let settings = state.settings()?;
+    let game_dir = settings.game_dir.clone().ok_or(AppError::GameDirMissing)?;
+    let loc = locator::validate(&game_dir)
+        .ok_or_else(|| AppError::InvalidPath("游戏目录已失效，请重新设置".to_string()))?;
+
+    let addons = PathBuf::from(&loc.addons_dir);
+    // 没装过 MOD 的游戏可能还没有 addons 目录，先建出来再打开，别让资源管理器报错
+    std::fs::create_dir_all(&addons)?;
+    open_in_file_manager(&addons)
+}
+
 /// 打开任意已存在路径（用于打开配置目录等）。
 #[tauri::command]
 pub fn path_open(path: String) -> AppResult<()> {

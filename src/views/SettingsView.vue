@@ -35,7 +35,7 @@ const {
   enabledCount,
   detectGame,
   setGameDir,
-  openAddonsDir,
+  openGameAddonsDir,
   openPath,
   libraries,
   activeLibrary,
@@ -1016,7 +1016,7 @@ async function onLaunchGame() {
             <span class="mono ellipsis" :title="location?.gameDir">
               {{ location?.gameDir || "尚未设置" }}
             </span>
-            <button v-if="location" class="btn btn-sm" @click="openAddonsDir">
+            <button v-if="location" class="btn btn-sm" @click="openGameAddonsDir">
               <Icon name="folder" :size="13" />
               打开 addons
             </button>

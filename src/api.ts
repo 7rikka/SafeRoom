@@ -196,6 +196,7 @@ function briefResult(command: string, result: unknown): string {
  */
 const COMMAND_ZH: Record<string, string> = {
   addons_dir_open: "打开 addons 目录",
+  game_addons_open: "打开游戏 addons 目录",
   bootstrap: "初始化应用",
   deeplink_open: "打开深链",
   deeplink_register: "注册深链协议",
@@ -527,6 +528,10 @@ export const api = {
 
   openAddonsDir: (libraryId?: string) =>
     call<void>("addons_dir_open", { libraryId: libraryId ?? null }, () => mockApi.openAddons()),
+
+  /** 打开游戏自带的 addons（跟当前是哪个库无关，走游戏安装目录） */
+  openGameAddonsDir: () =>
+    call<void>("game_addons_open", undefined, () => mockApi.openGameAddons()),
 
   openPath: (path: string) => call<void>("path_open", { path }, () => mockApi.openPath()),
 
