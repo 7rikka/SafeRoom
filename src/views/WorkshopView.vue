@@ -1485,12 +1485,10 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
 }
 
-/* 右栏只包住自己的内容：简介撑满后卡片变高，别把统计框跟着拉成一条长条。
-   （合集卡片没有撑高，仍沿用 .col-stats 的 align-self: stretch）
-   但窗口矮到行高比它还小的时候，卡片会被 .item-top 的 overflow 裁掉底边——
+/* 右栏只包住自己的内容：简介撑满或合集简介变长时，别把统计框跟着拉成一条长条。
+   但窗口矮到行高比它还小的时候，卡片会被外层 overflow 裁掉底边——
    加 max-height: 100% 让它改为在自己框内滚动，边框和最后一行都还在。 */
 .item .col-stats {
-  align-self: start;
   max-height: 100%;
   overflow-y: auto;
 }
@@ -1872,7 +1870,9 @@ function openInSteam(id: string) {
 
 .col-stats {
   flex: 0 0 216px;
-  align-self: stretch;
+  /* 物品页和合集页都是「内容多高就多高」：父级分别是 grid / flex row，
+     一旦写成 stretch，简介一长它就被拉成一根长条 */
+  align-self: start;
   display: flex;
   flex-direction: column;
   /* 间距收一点：这张卡有 4 段，攒下来能省出十几像素，
