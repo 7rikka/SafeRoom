@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { IS_TAURI, api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
@@ -56,6 +56,7 @@ const {
   setLaunchOptions,
   openLibrary,
   activateLibrary,
+  renameLibrary,
   proxy,
   setProxy,
   debugMode,
@@ -262,6 +263,33 @@ async function onSaveKey(value?: string) {
 const folderLibrary = computed(
   () => libraries.value.find((l) => l.kind === "folder") ?? null,
 );
+
+/* ---------- 库重命名（就地编辑，和首页一致） ---------- */
+
+const renamingLib = ref<string | null>(null);
+const libNameDraft = ref("");
+const libNameInput = ref<HTMLInputElement | null>(null);
+
+async function startLibRename(id: string, name: string) {
+  renamingLib.value = id;
+  libNameDraft.value = name;
+  await nextTick();
+  libNameInput.value?.focus();
+  libNameInput.value?.select();
+}
+
+function cancelLibRename() {
+  renamingLib.value = null;
+  libNameDraft.value = "";
+}
+
+/** 回车或失焦提交；名字没变、为空都当取消，不发请求 */
+async function commitLibRename(id: string) {
+  if (renamingLib.value !== id) return;
+  const next = libNameDraft.value;
+  renamingLib.value = null;
+  await renameLibrary(id, next);
+}
 
 /* ---------- 服务器刷新：SOCKS5 ---------- */
 
@@ -625,10 +653,35 @@ async function onLaunchGame() {
           >
             <span class="lib-dot" :class="lib.kind" />
             <div class="lib-info">
-              <strong>
-                {{ lib.name }}
+              <div class="lib-name">
+                <input
+                  v-if="renamingLib === lib.id"
+                  :ref="(el) => (libNameInput = el as HTMLInputElement | null)"
+                  v-model="libNameDraft"
+                  class="lib-name-input"
+                  maxlength="40"
+                  spellcheck="false"
+                  @keydown.enter.stop.prevent="commitLibRename(lib.id)"
+                  @keydown.esc.stop.prevent="cancelLibRename()"
+                  @blur="commitLibRename(lib.id)"
+                />
+                <strong
+                  v-else
+                  :title="`${lib.name}（双击改名）`"
+                  @dblclick="startLibRename(lib.id, lib.name)"
+                >
+                  {{ lib.name }}
+                </strong>
+                <button
+                  v-if="renamingLib !== lib.id"
+                  class="icon-btn tiny"
+                  title="重命名库"
+                  @click="startLibRename(lib.id, lib.name)"
+                >
+                  <Icon name="pencil" :size="12" />
+                </button>
                 <em>{{ lib.kind === "game" ? "游戏库" : "自建库" }}</em>
-              </strong>
+              </div>
               <span class="mono ellipsis" :title="lib.path">{{ lib.path }}</span>
             </div>
             <span v-if="lib.id === activeLibrary?.id" class="chip on">使用中</span>
@@ -1725,6 +1778,47 @@ code.mono {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* 名字 + 铅笔 + 类型标签排一行；铅笔平时压暗，悬停整行才亮，免得抢视线 */
+.lib-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.lib-name strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lib-name .icon-btn {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.15s, color 0.15s;
+}
+
+.lib-row:hover .lib-name .icon-btn,
+.lib-name .icon-btn:focus-visible {
+  opacity: 1;
+}
+
+.lib-name-input {
+  flex: 0 1 260px;
+  min-width: 120px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  outline: none;
 }
 
 .lib-info strong em {
