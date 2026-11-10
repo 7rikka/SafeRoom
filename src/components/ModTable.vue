@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
@@ -140,6 +140,103 @@ function rankOf(mod: ModEntry): number | null {
   return mod.priorityRank ?? null;
 }
 
+const tableEl = ref<HTMLElement | null>(null);
+
+/* ---------- 上下移动的交换动画（手写 FLIP） ---------- */
+
+/**
+ * 刚点过上下箭头的行。
+ *
+ * 光有滑动还不够：一次移动只有一行高度（48px），在几十行的列表里眼睛未必跟得住
+ * 是哪一行动了。所以让那一行底色亮一下，跟着它一起滑到新位置。
+ */
+const justMoved = ref<string | null>(null);
+let flashTimer: number | undefined;
+
+/** 只有用户主动换位（箭头 / 拖拽）才做位移动画，换排序方式时不跟着乱滑 */
+let flipPending = false;
+let flipTimer: number | undefined;
+/** 换位前每行的纵向位置，key = fileName */
+const rowTops = new Map<string, number>();
+
+function readRows(): HTMLElement[] {
+  return [...(tableEl.value?.querySelectorAll<HTMLElement>(".row") ?? [])];
+}
+
+/**
+ * 在点击/落下的那一刻就把位置记下来。
+ *
+ * 这里不能交给 watcher：换顺序走的是 IPC（`reorder` 返回后才改 props），
+ * 而 pre 钩子有时候会排在 DOM 更新之后，录到的「旧位置」其实是新位置，
+ * 差值全是 0——表现就是时有时无的动画（实测过）。
+ */
+function armFlip() {
+  rowTops.clear();
+  for (const el of readRows()) {
+    const name = el.dataset.file;
+    if (name) rowTops.set(name, el.getBoundingClientRect().top);
+  }
+  flipPending = true;
+  window.clearTimeout(flipTimer);
+  // reorder 失败、或顺序其实没变时，别让这份快照一直挂着
+  flipTimer = window.setTimeout(() => {
+    flipPending = false;
+    rowTops.clear();
+  }, 700);
+}
+
+function orderKey(): string {
+  return props.mods.map((m) => m.fileName).join("|");
+}
+
+/** 渲染后：先瞬移到它原来的位置，再放掉偏移，让 CSS 过渡把它滑到新位置 */
+watch(
+  orderKey,
+  () => {
+    if (!flipPending || !rowTops.size) return;
+    flipPending = false;
+    window.clearTimeout(flipTimer);
+
+    const shifted: HTMLElement[] = [];
+    for (const el of readRows()) {
+      const name = el.dataset.file;
+      const before = name ? rowTops.get(name) : undefined;
+      if (before === undefined) continue;
+      const dy = Math.round(before - el.getBoundingClientRect().top);
+      if (!dy) continue;
+      el.style.transition = "none";
+      el.style.transform = `translateY(${dy}px)`;
+      shifted.push(el);
+    }
+    rowTops.clear();
+    if (!shifted.length) return;
+
+    // 先让浏览器吃下「停在旧位置」这一帧，否则两次改样式会被合并掉，看不到过渡
+    void tableEl.value?.offsetHeight;
+    for (const el of shifted) {
+      el.style.transition = "";
+      el.style.transform = "";
+    }
+  },
+  { flush: "post" },
+);
+
+function move(mod: ModEntry, delta: number) {
+  justMoved.value = mod.fileName;
+  window.clearTimeout(flashTimer);
+  flashTimer = window.setTimeout(() => {
+    justMoved.value = null;
+  }, 620);
+  armFlip();
+  emit("move", mod, delta);
+}
+
+onBeforeUnmount(() => {
+  window.clearTimeout(flashTimer);
+  window.clearTimeout(flipTimer);
+});
+
+
 const showRank = computed(() => props.priorityMode);
 
 /* ---------- 拖拽排序（优先级编辑模式下按住行上下拖） ---------- */
@@ -181,6 +278,7 @@ function onDrop(index: number, event: DragEvent) {
   const order = props.mods.map((m) => m.fileName);
   const [moved] = order.splice(from, 1);
   order.splice(index, 0, moved);
+  armFlip();
   emit("reorder", order);
 }
 
@@ -191,7 +289,7 @@ function onDragEnd() {
 </script>
 
 <template>
-  <div class="table" :class="{ 'prio-mode': showRank }">
+  <div ref="tableEl" class="table" :class="{ 'prio-mode': showRank }">
     <div class="head-row">
       <div class="cell">MOD 名称</div>
       <div class="cell col-size">体积</div>
@@ -201,9 +299,11 @@ function onDragEnd() {
       <div class="cell col-act" />
     </div>
 
+    <!-- data-file 是交换动画的抓手：脚本按它在两次渲染之间对位置 -->
     <div
       v-for="(mod, index) in mods"
       :key="mod.fileName"
+      :data-file="mod.fileName"
       class="row"
       :class="{
         off: !mod.enabled,
@@ -212,6 +312,7 @@ function onDragEnd() {
         draggable: dragEnabled,
         dragging: dragIndex === index,
         'drop-target': dropIndex === index && dragIndex !== index,
+        moved: justMoved === mod.fileName,
       }"
       :draggable="dragEnabled"
       tabindex="0"
@@ -301,7 +402,7 @@ function onDragEnd() {
             class="rank-btn"
             title="提高加载优先级（前移）"
             :disabled="index === 0"
-            @click="emit('move', mod, -1)"
+            @click="move(mod, -1)"
           >
             <Icon name="arrowUp" :size="12" />
           </button>
@@ -309,7 +410,7 @@ function onDragEnd() {
             class="rank-btn"
             title="降低加载优先级（后移）"
             :disabled="index === mods.length - 1"
-            @click="emit('move', mod, 1)"
+            @click="move(mod, 1)"
           >
             <Icon name="arrowDown" :size="12" />
           </button>
@@ -369,7 +470,11 @@ function onDragEnd() {
   border-bottom: 1px solid var(--line-soft);
   cursor: pointer;
   outline: none;
-  transition: background 0.13s;
+  /* 底色必须是不透明的：交换动画里两行会短暂互相掠过，
+     透明的话上下两行的文字会叠在一起。颜色与 .table 一致，平时看不出区别。 */
+  background: var(--panel);
+  /* transform 这条是给交换动画用的（脚本会临时写死 transition，再清掉让它滑回去） */
+  transition: background 0.13s, transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
 .row:last-child {
@@ -400,6 +505,18 @@ function onDragEnd() {
 .row:hover,
 .row:focus-visible {
   background: var(--panel-2);
+}
+
+/* ---------- 调整加载顺序时的交换动画 ---------- */
+
+/* 刚被移动的那一行：底色亮一下，跟着它一起滑到新位置（620ms 后由脚本摘掉）。
+   强调色本身是半透明的，必须垫在不透明的 --panel 上——交换途中它要从相邻行上方掠过，
+   直接拿半透明色当底色会让两行的文字叠在一起。 */
+.row.moved {
+  position: relative;
+  /* 压在相邻行上面，滑动时不会一半被盖住 */
+  z-index: 1;
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
 }
 
 .row.off .name,
