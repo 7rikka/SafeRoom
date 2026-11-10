@@ -653,7 +653,7 @@ pub fn query_rules(addr: &str, timeout: Duration) -> AppResult<Vec<ServerRule>> 
     Ok(rules)
 }
 
-/// A2S_RULES 响应：`FF FF FF FF 45` + 条数（2 字节） + 若干「键   值  」。
+/// A2S_RULES 响应：`FF FF FF FF 45` + 条数（2 字节） + 若干「键 \0 值 \0」。
 pub fn parse_rules(buf: &[u8]) -> AppResult<Vec<ServerRule>> {
     if buf.len() < 7 || buf[0..4] != [0xFF, 0xFF, 0xFF, 0xFF] {
         return Err(AppError::other("服务器响应不是 A2S 格式"));
@@ -928,16 +928,15 @@ pub fn browse(region: &str, limit: usize, api_key: Option<&str>) -> AppResult<Ve
         Err(err) => {
             crate::logs::warn("servers", format!("master 路径失败：{err}"));
             let via = if proxy_spec().is_some() {
-                "这次已经经 SOCKS5（UDP ASSOCIATE）转出去了，也还是没响应"
+                "已经走 SOCKS5（UDP ASSOCIATE）转发过，还是没响应"
             } else {
-                "这次是直连；填了 SOCKS5 代理会改走 UDP 转发"
+                "这次是直连"
             };
+            // 文案只留「为什么失败 + 怎么解决」两行：详细的分步过程在调试日志里，
+            // 界面上再堆一大段就没人看得下去了
             return Err(AppError::other(format!(
-                "{err}\n\nValve 的旧版 master 协议（hl2master:27011）已经停用：\
-                 域名不再解析，公开的 master IP 也全部不响应，{via}。\n\
-                 现在能拿到列表的路子只有一条：到「设置 → 服务器」填一个免费的 \
-                 Steam Web API key（HTTPS，可走代理）。\
-                 单台服务器仍然可以直接查：在下面的输入框填 ip:port。"
+                "{err}\n\n拿不到列表的原因：Valve 的旧版 master（UDP 27011）已经取不到服务器了，{via}。\n\
+                 解决办法：填一个免费的 Steam Web API key（HTTPS，能走代理），或者直接查单台 ip:port。"
             )));
         }
     };
@@ -1329,7 +1328,7 @@ mod tests {
             assert_eq!(&buf[n2 - 4..n2], &[0xAA, 0xBB, 0xCC, 0xDD], "应带挑战码重发");
 
             let mut packet: Vec<u8> = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x44, 2];
-            // 玩家 1：名字里有中文，验证按字节读到   为止
+            // 玩家 1：名字里有中文，验证按字节读到 \0 为止
             packet.push(0);
             packet.extend_from_slice("橙子".as_bytes());
             packet.push(0);

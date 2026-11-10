@@ -1334,6 +1334,54 @@ async function browseServers() {
   }
 }
 
+/* ---------- Steam Web API key ---------- */
+
+/** 已保存的 key（空串表示没填）——没填就只能靠已经停用的 UDP master */
+const steamKey = computed(() => (settings.value?.steamApiKey ?? "").trim());
+const keyInput = ref("");
+const keySaving = ref(false);
+const keyInputEl = ref<HTMLInputElement | null>(null);
+const KEY_PAGE = "https://steamcommunity.com/dev/apikey";
+
+/** 拿来就去申请：申请页要登录 Steam，用系统浏览器打开，别在应用里塞 WebView */
+function openKeyPage() {
+  void api.openUrl(KEY_PAGE);
+}
+
+function focusKey() {
+  keyInputEl.value?.scrollIntoView({ block: "center", behavior: "smooth" });
+  keyInputEl.value?.focus();
+}
+
+/** 存 key 后立刻重搜一次，省得用户再点一下「搜索」 */
+async function saveKeyAndSearch() {
+  const key = keyInput.value.trim();
+  if (!key || keySaving.value) return;
+  keySaving.value = true;
+  try {
+    const saved = await api.setSteamKey(key);
+    settings.value = { ...settings.value!, steamApiKey: saved };
+    keyInput.value = "";
+    toast.success("key 已保存，改用 Steam 接口搜索");
+    await browseServers();
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    keySaving.value = false;
+  }
+}
+
+/** 清掉 key：回到只有 UDP master 的状态（搜不动时用来确认是不是 key 的问题） */
+async function clearKey() {
+  try {
+    const saved = await api.setSteamKey("");
+    settings.value = { ...settings.value!, steamApiKey: saved };
+    toast.info("已清除 API key");
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
 async function queryManual() {
   const addr = manualAddr.value.trim();
   if (!addr) {
@@ -2222,9 +2270,42 @@ async function showFavorites() {
           <button class="btn btn-ghost btn-sm" @click="connect(manualAddr)">直连</button>
         </div>
 
+        <!-- 搜整个列表要靠 Steam 的接口，而它必须带 key；没填时就把入口摆在最显眼处 -->
+        <div v-if="!steamKey" class="key-row">
+          <Icon name="info" :size="14" />
+          <span class="key-tip">
+            搜列表需要免费的 Steam Web API key（只用来调 Valve 的服务器列表接口）
+          </span>
+          <input
+            ref="keyInputEl"
+            v-model="keyInput"
+            class="input mono key-input"
+            placeholder="粘贴 API key"
+            spellcheck="false"
+            @keyup.enter="saveKeyAndSearch"
+          />
+          <button class="btn btn-sm" :disabled="!keyInput.trim() || keySaving" @click="saveKeyAndSearch">
+            {{ keySaving ? "保存中…" : "保存并搜索" }}
+          </button>
+          <button class="btn btn-ghost btn-sm" @click="openKeyPage">去申请</button>
+        </div>
+        <div v-else class="key-row ok">
+          <Icon name="check" :size="13" />
+          <span class="key-tip">
+            已配置 API key <code class="mono">{{ steamKey.slice(0, 4) }}…{{ steamKey.slice(-4) }}</code>
+          </span>
+          <button class="btn btn-ghost btn-sm" @click="clearKey">清除</button>
+        </div>
+
         <div v-if="serverError" class="alert error">
           <Icon name="alert" :size="15" />
-          <span class="err-text">{{ serverError }}</span>
+          <div class="err-body">
+            <span class="err-text">{{ serverError }}</span>
+            <div v-if="!steamKey" class="err-actions">
+              <button class="btn btn-sm" @click="focusKey">填 API key</button>
+              <button class="btn btn-ghost btn-sm" @click="openKeyPage">去申请（免费）</button>
+            </div>
+          </div>
         </div>
 
         <div v-if="favOnly && !favorites.length" class="empty-mini">
@@ -2237,8 +2318,8 @@ async function showFavorites() {
           <Icon name="server" :size="22" />
           <p>点「搜索」从 Steam 主服务器拉一批 L4D2 服务器</p>
           <span class="faint">
-            Valve 已停用旧的 master 协议（27011），搜列表需要在「设置 → 服务器」填一个免费的
-            Steam Web API key（HTTPS，可走代理）；单台服务器可以在上面直接查 ip:port
+            Valve 已停用旧的 master 协议（UDP 27011）：搜列表需要先在上面填一个免费的 Steam
+            Web API key；单台服务器随时可以直接查 ip:port
           </span>
         </div>
 
@@ -3266,6 +3347,53 @@ async function showFavorites() {
   border: 1px solid var(--danger-line);
   font-size: 11.5px;
   margin-bottom: 10px;
+}
+
+/* 错误框里的操作按钮：说明一行、按钮一行，别挤成一坨 */
+.err-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.err-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+/* 服务器面板上的 API key 输入行 */
+.key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--fill-soft);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.key-row.ok {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.key-tip {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.45;
+}
+
+.key-input {
+  width: 190px;
+  flex: 0 0 auto;
+  height: 26px;
+  font-size: 11.5px;
 }
 
 .spin {
