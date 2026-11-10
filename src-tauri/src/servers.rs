@@ -1105,7 +1105,7 @@ fn api_agent() -> AppResult<ureq::Agent> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))
-        .user_agent("SafeRoom/0.1 (L4D2 mod manager)");
+        .user_agent(crate::ua::USER_AGENT);
     if let Some(raw) = crate::workshop::resolve_socks5() {
         crate::logs::net("servers", format!("使用 SOCKS5 代理：{}", mask_credentials(&raw)));
         let proxy = ureq::Proxy::new(&raw)

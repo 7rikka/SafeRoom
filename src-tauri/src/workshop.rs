@@ -22,11 +22,10 @@ use crate::error::{AppError, AppResult};
 use crate::l4d2::locator;
 use crate::l4d2::vpk::VpkArchive;
 use crate::settings::{Settings, MAX_DOWNLOAD_THREADS};
+use crate::ua::USER_AGENT;
 
 /// L4D2 的 app id
 pub const APP_ID: &str = "550";
-/// 请求 Steam 时带的 UA：产品名 + 版本，方便对面日志里认出是谁在拉
-const USER_AGENT: &str = concat!("saferoom/", env!("CARGO_PKG_VERSION"));
 const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 /// 合集（collection）走另一个接口：物品接口对合集只会返回它自己的封面图。
 const COLLECTION_URL: &str =

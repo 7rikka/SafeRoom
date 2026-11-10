@@ -1,0 +1,52 @@
+//! 全应用对外请求的身份标识（User-Agent）。
+//!
+//! 为什么单独拎出来：工坊抓取、封面下载、服务器列表走的是三家不同的接口，
+//! 但都属于「本程序」。之前 `workshop.rs` 里写的是 `saferoom/0.0.1`、
+//! `servers.rs` 又硬编码了一份 `SafeRoom/0.1 (L4D2 mod manager)`——
+//! 大小写和版本号都不一致，自建中转（比如 `server-api/worker.js` 那个 Cloudflare
+//! Worker）想按 UA 只放行本程序时，一条规则盖不住。
+//!
+//! 格式固定为：
+//!
+//! ```text
+//! SafeRoom/<版本> (L4D2ModManager)
+//! ```
+//!
+//! 版本号来自 `Cargo.toml`，不要在这里写死——中转那边可以拿它做版本闸门
+//! （老客户端被拒时提示升级，比一个笼统的 403 好解释）。
+//!
+//! 改这里等于改对外的契约：`server-api/worker.js` 的 `UA_RE` 和
+//! 本文件末尾的单测用的是同一个格式，三处要一起改。
+
+/// 对外唯一使用的 UA。
+///
+/// 故意不带 `Mozilla` / `Windows NT` 之类的浏览器伪装：
+/// 服务端（含自建 Worker）一眼能看出这是本程序，被挡的时候也好定位是谁。
+///
+/// `concat!` 只吃字面量，所以这里没法拿 `env!("CARGO_PKG_VERSION")` 之外的东西拼；
+/// 想让版本号走别的变量，就得改成 `build.rs` 生成。
+pub const USER_AGENT: &str = concat!("SafeRoom/", env!("CARGO_PKG_VERSION"), " (L4D2ModManager)");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ua_keeps_the_shape_the_worker_expects() {
+        // 和 server-api/worker.js 的 UA_RE 保持一致：
+        //   /^SafeRoom\/(\d+\.\d+\.\d+[^\s)]*)\s*\(\s*L4D2ModManager\s*\)$/
+        let ua = USER_AGENT;
+        let rest = ua
+            .strip_prefix("SafeRoom/")
+            .unwrap_or_else(|| panic!("UA 必须以 SafeRoom/ 开头：{ua}"));
+        let (version, tail) = rest
+            .split_once(' ')
+            .unwrap_or_else(|| panic!("版本号后面跟一个空格和括号：{ua}"));
+        assert!(
+            version.split('.').count() == 3 && version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+            "版本号得是 x.y.z：{version}"
+        );
+        assert_eq!(tail, "(L4D2ModManager)", "括号段不能改：{ua}");
+        assert_eq!(ua.matches(' ').count(), 1, "只留版本号和括号之间那一个空格：{ua}");
+    }
+}

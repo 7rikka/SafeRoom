@@ -15,6 +15,7 @@ mod settings;
 mod socks5;
 mod spray;
 mod state;
+mod ua;
 mod vtf;
 mod workshop;
 
