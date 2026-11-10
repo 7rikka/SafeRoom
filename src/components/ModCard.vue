@@ -3,6 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
+import { translateTag } from "@/tags";
 import type { ModEntry } from "@/types";
 import { basename, formatBytes, formatDate, hueOf } from "@/utils";
 import Icon from "./Icon.vue";
@@ -14,7 +15,7 @@ const props = withDefaults(defineProps<{ mod: ModEntry; busy: boolean; size?: "m
 
 defineEmits<{ (e: "toggle"): void; (e: "open"): void; (e: "delete"): void }>();
 
-const { activeId, displayTitle } = useLibrary();
+const { activeId, displayTitle, tagLang } = useLibrary();
 
 const image = ref<string | null>(null);
 const loadingImage = ref(false);
@@ -32,6 +33,13 @@ const author = computed(() => {
   const base = basename(props.mod.fileName);
   return /^\d+\.vpk$/i.test(base) ? "" : base;
 });
+
+/** 标签：跟着设置里的「标签语言」走，和表格视图 / 详情抽屉同一套翻译表 */
+const tags = computed(() =>
+  (props.mod.tags ?? [])
+    .slice(0, 3)
+    .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
+);
 
 const initial = computed(() => (title.value.trim()[0] || "?").toUpperCase());
 const hue = computed(() => hueOf(title.value || props.mod.fileName));
@@ -111,8 +119,8 @@ watch(() => props.mod.fileName, loadImage);
           </span>
         </template>
       </div>
-      <div v-if="mod.tags.length" class="tags">
-        <span v-for="tag in mod.tags.slice(0, 3)" :key="tag" class="tag">{{ tag }}</span>
+      <div v-if="tags.length" class="tags">
+        <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">{{ tag.label }}</span>
       </div>
     </div>
   </article>
