@@ -18,6 +18,9 @@
  *      值去 steamcommunity.com/dev/apikey 申请，域名随便填 localhost
  *
  *   端点：https://<名字>.<你的子域>.workers.dev/servers?region=255&limit=200
+ *
+ * 没有 CORS / OPTIONS / 预检：唯一调用方是 Rust 侧 ureq，它不看同源策略。
+ * 浏览器就算拿到地址也过不了 UA 白名单，加 CORS 只会显得「WebView 能直连」。
  */
 
 const UPSTREAM = "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
@@ -39,17 +42,10 @@ const APP_ID = 550;
  */
 const UA_RE = /^SafeRoom\/\d+\.\d+\.\d+[^\s]*$/;
 
-const CORS = {
-  // 客户端目前是 Rust 侧 ureq 发的请求，本来不需要 CORS；
-  // 留着是为了以后从 WebView 直接 fetch 时不用再改 Worker。
-  "access-control-allow-origin": "http://tauri.localhost",
-  "access-control-max-age": "86400",
-};
-
 function json(status, body, extra = {}) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", ...CORS, ...extra },
+    headers: { "content-type": "application/json; charset=utf-8", ...extra },
   });
 }
 
@@ -72,11 +68,8 @@ export default {
     if (url.pathname !== "/servers") {
       return json(404, { error: "not found", hint: "只提供 /servers" });
     }
-    if (req.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS });
-    }
     if (req.method !== "GET" && req.method !== "HEAD") {
-      return json(405, { error: "method not allowed" }, { allow: "GET, HEAD, OPTIONS" });
+      return json(405, { error: "method not allowed" }, { allow: "GET, HEAD" });
     }
 
     /* ---------- 1. UA 检查 ---------- */
@@ -127,7 +120,7 @@ export default {
       const body = await upstream.text();
       return new Response(body.slice(0, 400), {
         status: upstream.status,
-        headers: { "content-type": "text/plain; charset=utf-8", ...CORS },
+        headers: { "content-type": "text/plain; charset=utf-8" },
       });
     }
 
@@ -138,7 +131,6 @@ export default {
         // 60s 对服务器列表足够新：人数变化本来就得靠客户端自己 A2S 刷
         "cache-control": "public, max-age=60",
         "x-saferoom-cache": "miss",
-        ...CORS,
       },
     });
 
