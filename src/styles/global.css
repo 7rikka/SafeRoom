@@ -68,6 +68,10 @@
   --fill-soft: rgba(22, 27, 37, 0.028);
   /* 分段控件 / 标签页里“选中项”的底色（总比轨道更亮） */
   --seg-active-bg: #ffffff;
+  /* 自绘悬浮提示：原生 title 要悬停一秒才弹、样式也跟不上，图标按钮一律用它 */
+  --tip-bg: rgba(28, 33, 41, 0.96);
+  --tip-text: #f5f7fa;
+  --tip-border: rgba(255, 255, 255, 0.08);
 
   /* 阴影 */
   --shadow-lg: 0 24px 60px rgba(22, 29, 43, 0.16);
@@ -169,6 +173,9 @@
   --fill: rgba(255, 255, 255, 0.06);
   --fill-soft: rgba(255, 255, 255, 0.028);
   --seg-active-bg: #232935;
+  --tip-bg: rgba(58, 66, 80, 0.98);
+  --tip-text: #f0f3f7;
+  --tip-border: rgba(255, 255, 255, 0.1);
 
   --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
   --shadow-md: 0 10px 26px rgba(0, 0, 0, 0.35);

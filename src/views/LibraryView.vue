@@ -299,7 +299,8 @@ async function onDelete(mod: ModEntry) {
             :key="mode.key"
             class="view-btn"
             :class="{ active: viewMode === mode.key }"
-            :title="`${mode.label} · ${mode.hint}`"
+            :data-tip="`${mode.label} · ${mode.hint}`"
+            :aria-label="`${mode.label}：${mode.hint}`"
             :aria-pressed="viewMode === mode.key"
             @click="setViewMode(mode.key)"
           >
@@ -620,7 +621,8 @@ async function onDelete(mod: ModEntry) {
 }
 
 .view-switch {
-  display: flex;  gap: 2px;
+  display: flex;
+  gap: 2px;
   padding: 3px;
   background: var(--fill);
   border: 1px solid var(--border);
@@ -630,6 +632,7 @@ async function onDelete(mod: ModEntry) {
 }
 
 .view-btn {
+  position: relative;
   width: 28px;
   height: 24px;
   display: grid;
@@ -637,6 +640,35 @@ async function onDelete(mod: ModEntry) {
   border-radius: 6px;
   color: var(--text-3);
   transition: background 0.15s, color 0.15s;
+}
+
+/* 自绘提示：右对齐到按钮自身的右边缘，最右边那个也不会被窗口切掉 */
+.view-btn::after {
+  content: attr(data-tip);
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  z-index: 40;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--tip-bg);
+  border: 1px solid var(--tip-border);
+  color: var(--tip-text);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.25;
+  white-space: nowrap;
+  box-shadow: var(--shadow-md);
+  opacity: 0;
+  transform: translateY(-3px);
+  pointer-events: none;
+  transition: opacity 0.13s ease 0.12s, transform 0.13s ease 0.12s;
+}
+
+.view-btn:hover::after,
+.view-btn:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
 }
 
 .view-btn:hover {

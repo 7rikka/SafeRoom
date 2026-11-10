@@ -14,13 +14,27 @@ const props = withDefaults(defineProps<{ mod: ModEntry; busy: boolean; size?: "m
 
 defineEmits<{ (e: "toggle"): void; (e: "open"): void; (e: "delete"): void }>();
 
-const { activeId } = useLibrary();
+const { activeId, displayTitle } = useLibrary();
 
 const image = ref<string | null>(null);
 const loadingImage = ref(false);
 
-const initial = computed(() => (props.mod.title.trim()[0] || "?").toUpperCase());
-const hue = computed(() => hueOf(props.mod.title || props.mod.fileName));
+/**
+ * 标题：工坊 VPK 的 addoninfo 大多不写 addonTitle，`mod.title` 就只剩文件主名（一串工坊 ID）。
+ * 跟表格视图保持一致，走 displayTitle（自定义名 → 工坊名 → 原名）。
+ */
+const title = computed(() => displayTitle(props.mod));
+/** 作者：工坊物品没作者名时宁可空着，也别把 `<id>.vpk` 当作者显示 */
+const author = computed(() => {
+  const known = (props.mod.author ?? "").trim();
+  if (known) return known;
+  if (props.mod.isWorkshop) return "";
+  const base = basename(props.mod.fileName);
+  return /^\d+\.vpk$/i.test(base) ? "" : base;
+});
+
+const initial = computed(() => (title.value.trim()[0] || "?").toUpperCase());
+const hue = computed(() => hueOf(title.value || props.mod.fileName));
 // 明暗由主题变量控制，这里只把色相透传给 CSS，浅色下是淡彩、深色下是暗色
 const fallbackStyle = computed<CSSProperties>(
   () => ({ "--hue": String(hue.value) }) as CSSProperties,
@@ -51,13 +65,13 @@ watch(() => props.mod.fileName, loadImage);
     :class="{ off: !mod.enabled, invalid: !mod.valid, sm: size === 'sm' }"
     tabindex="0"
     role="button"
-    :aria-label="mod.title"
+    :aria-label="title"
     @click="$emit('open')"
     @keydown.enter.prevent="$emit('open')"
     @keydown.space.prevent="$emit('open')"
   >
     <div class="thumb">
-      <img v-if="image" class="thumb-img" :src="image" :alt="mod.title" loading="lazy" />
+      <img v-if="image" class="thumb-img" :src="image" :alt="title" loading="lazy" />
       <div v-else class="thumb-fallback" :style="fallbackStyle">
         <span class="initial">{{ initial }}</span>
         <svg class="watermark" viewBox="0 0 100 100" aria-hidden="true">
@@ -83,10 +97,12 @@ watch(() => props.mod.fileName, loadImage);
     </div>
 
     <div class="body">
-      <h3 class="title" :title="mod.title">{{ mod.title }}</h3>
+      <h3 class="title" :title="title">{{ title }}</h3>
       <div class="meta">
-        <span class="ellipsis author">{{ mod.author || basename(mod.fileName) }}</span>
-        <span class="sep">·</span>
+        <template v-if="author">
+          <span class="ellipsis author">{{ author }}</span>
+          <span class="sep">·</span>
+        </template>
         <span class="size">{{ formatBytes(mod.sizeBytes) }}</span>
         <template v-if="mod.publishedAt">
           <span class="sep">·</span>
