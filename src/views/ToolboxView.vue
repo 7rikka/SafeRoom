@@ -7,10 +7,13 @@ import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
+import { SERVER_REGIONS } from "@/regions";
+import ServerBlockDialog from "@/components/ServerBlockDialog.vue";
 import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
 import VtfInspector from "@/components/VtfInspector.vue";
 import type {
+  ServerBlockRule,
   ServerDetail,
   ServerInfo,
   SprayPlan,
@@ -22,14 +25,20 @@ import type {
 import { formatBytes } from "@/utils";
 
 const toast = useToast();
-const { libraries, activeId, refresh, settings } = useLibrary();
+const { libraries, activeId, refresh, settings, saveUiPrefs } = useLibrary();
 const { init: initDownloads } = useDownloads();
 
 /**
  * 外部要求「打开这个包」：详情面板点「在 VPK 工具里预览」时由 App 传下来。
  * 看的是 `seq`，同一个文件连点两次也能再解析一次。
  */
-const props = defineProps<{ vpkPreset?: { path: string; seq: number } | null }>();
+const props = defineProps<{
+  vpkPreset?: { path: string; seq: number } | null;
+  /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
+  active?: boolean;
+  /** 启动落点指定的子页签（设置页「启动后默认打开 → 工具箱 · xxx」） */
+  startTab?: "spray" | "vpk" | "vtf" | "servers";
+}>();
 
 type Tab = "spray" | "vpk" | "vtf" | "servers";
 const tab = ref<Tab>("spray");
@@ -48,6 +57,15 @@ const TABS: {
   { key: "vtf", label: "VTF 解析", icon: "layers", hint: "看头部字段、mip 链、资源目录" },
   { key: "servers", label: "服务器", icon: "server", hint: "搜索、查询、直连" },
 ];
+
+// 启动落点指定了子页签就先落那儿（只跟一次，之后用户自己点页签说了算）
+watch(
+  () => props.startTab,
+  (next) => {
+    if (next) tab.value = next;
+  },
+  { immediate: true },
+);
 
 onMounted(async () => {
   void initDownloads();
@@ -1311,74 +1329,51 @@ const servers = ref<ServerInfo[]>([]);
 const serverBusy = ref(false);
 const serverError = ref<string | null>(null);
 const manualAddr = ref("");
-const REGIONS = [
-  { key: "asia", label: "亚洲" },
-  { key: "eu", label: "欧洲" },
-  { key: "us-west", label: "美西" },
-  { key: "us-east", label: "美东" },
-  { key: "all", label: "全部" },
-];
+
+/* 区域存在设置里（设置页那一项就是同一份值）。这里双向：设置变了同步过来，
+   在工具箱里换区也静默存回去——下次启动还是你上次看的那个区。 */
+watch(
+  () => settings.value?.serverRegion,
+  (next) => {
+    // 配置里可能留着老版本的 key，认不出来就退回亚洲，别把 0xFF 当成地区传下去
+    if (next && next !== region.value) {
+      region.value = SERVER_REGIONS.some((r) => r.key === next) ? next : "asia";
+    }
+  },
+  { immediate: true },
+);
+
+/* 一次要多少条：9999 是「新旧中转都吃」的最大值（Steam 单次上限 10000，
+   但旧版 Worker 只认 4 位数，发 10000 会被回退成 200）。基本等于一次拿全。 */
+const SERVER_FETCH_LIMIT = 9_999;
+/* 一次往 DOM 里塞多少行：上万行全渲染会明显卡顿，先给 200 行，其余点按钮续。 */
+const ROWS_PER_PAGE = 200;
+const shownRows = ref(ROWS_PER_PAGE);
+
+/** 换区域：立刻重搜一次，并静默存进设置（下次启动还是这个区） */
+async function changeRegion(next: string) {
+  region.value = next;
+  void saveUiPrefs({ serverRegion: next });
+  await browseServers();
+}
+
+function onRegionChange(event: Event) {
+  void changeRegion((event.target as HTMLSelectElement).value);
+}
 
 async function browseServers() {
   if (serverBusy.value) return;
   serverBusy.value = true;
   serverError.value = null;
   try {
-    servers.value = await api.browseServers(region.value, 120);
+    servers.value = await api.browseServers(region.value, SERVER_FETCH_LIMIT);
+    shownRows.value = ROWS_PER_PAGE;
     if (!servers.value.length) serverError.value = "没有查到在线的服务器";
   } catch (err) {
     serverError.value = toMessage(err);
     servers.value = [];
   } finally {
     serverBusy.value = false;
-  }
-}
-
-/* ---------- Steam Web API key ---------- */
-
-/** 已保存的 key（空串表示没填）——没填就只能靠已经停用的 UDP master */
-const steamKey = computed(() => (settings.value?.steamApiKey ?? "").trim());
-const keyInput = ref("");
-const keySaving = ref(false);
-const keyInputEl = ref<HTMLInputElement | null>(null);
-const KEY_PAGE = "https://steamcommunity.com/dev/apikey";
-
-/** 拿来就去申请：申请页要登录 Steam，用系统浏览器打开，别在应用里塞 WebView */
-function openKeyPage() {
-  void api.openUrl(KEY_PAGE);
-}
-
-function focusKey() {
-  keyInputEl.value?.scrollIntoView({ block: "center", behavior: "smooth" });
-  keyInputEl.value?.focus();
-}
-
-/** 存 key 后立刻重搜一次，省得用户再点一下「搜索」 */
-async function saveKeyAndSearch() {
-  const key = keyInput.value.trim();
-  if (!key || keySaving.value) return;
-  keySaving.value = true;
-  try {
-    const saved = await api.setSteamKey(key);
-    settings.value = { ...settings.value!, steamApiKey: saved };
-    keyInput.value = "";
-    toast.success("key 已保存，改用 Steam 接口搜索");
-    await browseServers();
-  } catch (err) {
-    toast.error(toMessage(err));
-  } finally {
-    keySaving.value = false;
-  }
-}
-
-/** 清掉 key：回到只有 UDP master 的状态（搜不动时用来确认是不是 key 的问题） */
-async function clearKey() {
-  try {
-    const saved = await api.setSteamKey("");
-    settings.value = { ...settings.value!, steamApiKey: saved };
-    toast.info("已清除 API key");
-  } catch (err) {
-    toast.error(toMessage(err));
   }
 }
 
@@ -1488,13 +1483,267 @@ function serverRows(): ServerInfo[] {
         vac: false,
         password: false,
         version: "",
+        dedicated: "",
+        os: "",
         keywords: null,
+        pinged: false,
         online: false,
       },
   );
 }
 
 const rows = computed(serverRows);
+
+/* ---------- 筛选（地图 / 人数 / 延迟 / VAC） ----------
+   都在本地对已有列表过滤，不再请求中转：一次搜索最多几百台，前端筛比重新拉一遍快得多，
+   而且筛完还能直接「清除筛选」退回原样。 */
+
+const PLAYER_FILTERS = [
+  { key: "any", label: "人数不限" },
+  { key: "empty", label: "无人游玩" },
+  { key: "has", label: "有人在玩" },
+  { key: "busy", label: "8 人以上" },
+  { key: "vacant", label: "还有空位" },
+  { key: "full", label: "已满员" },
+] as const;
+const PING_FILTERS = [
+  { key: "any", label: "延迟不限" },
+  { key: "50", label: "≤50ms" },
+  { key: "100", label: "≤100ms" },
+  { key: "200", label: "≤200ms" },
+] as const;
+const VAC_FILTERS = [
+  { key: "any", label: "VAC 不限" },
+  { key: "on", label: "仅 VAC" },
+  { key: "off", label: "仅免 VAC" },
+] as const;
+
+type PlayerFilter = (typeof PLAYER_FILTERS)[number]["key"];
+type PingFilter = (typeof PING_FILTERS)[number]["key"];
+type VacFilter = (typeof VAC_FILTERS)[number]["key"];
+
+const filterMap = ref("");
+const filterPlayers = ref<PlayerFilter>("any");
+const filterPing = ref<PingFilter>("any");
+const filterVac = ref<VacFilter>("any");
+
+/* 筛选条件静默存盘：不设「应用」按钮，改一下就写进 settings.serverFilters，
+   下次启动还是这一套。存的是原始 key，读回来要过白名单——用户可能改过
+   settings.json，或者从新版本降级回旧版本，认不出来的选项一律落回「不限」。 */
+let restoringFilters = false;
+
+function applySavedFilters() {
+  const f = settings.value?.serverFilters;
+  if (!f) return;
+  const pick = <T extends string>(keys: readonly { key: T }[], raw: string, fallback: T): T =>
+    keys.some((k) => k.key === raw) ? (raw as T) : fallback;
+  restoringFilters = true;
+  filterMap.value = f.map ?? "";
+  filterPlayers.value = pick(PLAYER_FILTERS, f.players, "any");
+  filterPing.value = pick(PING_FILTERS, f.ping, "any");
+  filterVac.value = pick(VAC_FILTERS, f.vac, "any");
+  restoringFilters = false;
+}
+
+// 设置从 null 变成对象的那一刻（启动加载完成）读一次，之后本页改动单向写回
+watch(
+  () => settings.value?.serverFilters,
+  (next, prev) => {
+    if (next && !prev) applySavedFilters();
+  },
+  { immediate: true },
+);
+
+watch([filterMap, filterPlayers, filterPing, filterVac], () => {
+  if (restoringFilters || !settings.value) return;
+  void saveUiPrefs({
+    serverFilters: {
+      map: filterMap.value,
+      players: filterPlayers.value,
+      ping: filterPing.value,
+      vac: filterVac.value,
+    },
+  });
+});
+
+/**
+ * 官方战役编号 → 中文名。官方地图的命名是死的：`c<战役 1-14>m<关卡>_名字`，
+ * 所以用「前缀像不像 cXmY_」就能把官方和第三方分开，不用维护几百张图的白名单。
+ * c6/c7/c9/c11/c13 是移植/追加战役（短暂时刻、牺牲、坠机险途、死寂、冷流）。
+ */
+const CAMPAIGNS: Record<number, string> = {
+  1: "死亡中心",
+  2: "黑色狂欢节",
+  3: "沼泽激战",
+  4: "暴风骤雨",
+  5: "教区",
+  6: "短暂时刻",
+  7: "牺牲",
+  8: "毫不留情",
+  9: "坠机险途",
+  10: "死亡丧钟",
+  11: "寂静时分",
+  12: "血腥收获",
+  13: "刺骨寒溪",
+  14: "临死一搏",
+};
+
+const OFFICIAL_MAP_RE = /^c(1[0-4]|[1-9])m(\d{1,2})_/i;
+
+interface MapOption {
+  map: string;
+  n: number;
+}
+interface MapGroup {
+  label: string;
+  maps: MapOption[];
+}
+
+/**
+ * 地图选项：从当前列表现算（不写死 map 白名单），再分成
+ * 「官方 · 战役名」若干组 + 「第三方地图」一组，官方在前。
+ */
+const mapGroups = computed<MapGroup[]>(() => {
+  const count = new Map<string, number>();
+  for (const s of servers.value) {
+    if (!s.map) continue;
+    count.set(s.map, (count.get(s.map) ?? 0) + 1);
+  }
+
+  const official = new Map<number, (MapOption & { stage: number })[]>();
+  const custom: MapOption[] = [];
+  for (const [map, n] of count) {
+    const hit = OFFICIAL_MAP_RE.exec(map);
+    if (!hit) {
+      custom.push({ map, n });
+      continue;
+    }
+    const campaign = Number(hit[1]);
+    const stage = Number(hit[2]);
+    const list = official.get(campaign) ?? [];
+    list.push({ map, n, stage });
+    official.set(campaign, list);
+  }
+
+  const groups: MapGroup[] = [];
+  for (const campaign of [...official.keys()].sort((a, b) => a - b)) {
+    const maps = (official.get(campaign) ?? []).sort((a, b) => a.stage - b.stage);
+    const name = CAMPAIGNS[campaign] ?? `战役 ${campaign}`;
+    groups.push({ label: `官方 · ${name}（${maps.length}）`, maps });
+  }
+  // 第三方按台数降序，同数量按名字，热门图先露头
+  custom.sort((a, b) => b.n - a.n || a.map.localeCompare(b.map));
+  if (custom.length) groups.push({ label: `第三方地图（${custom.length}）`, maps: custom });
+  return groups;
+});
+
+const filterActive = computed(
+  () =>
+    !!filterMap.value ||
+    filterPlayers.value !== "any" ||
+    filterPing.value !== "any" ||
+    filterVac.value !== "any",
+);
+
+function clearFilters() {
+  filterMap.value = "";
+  filterPlayers.value = "any";
+  filterPing.value = "any";
+  filterVac.value = "any";
+}
+
+function matchesFilter(s: ServerInfo): boolean {
+  if (filterMap.value && s.map !== filterMap.value) return false;
+
+  switch (filterPlayers.value) {
+    // 空服：一个人都没有（有 bot 也算无人游玩，bot 不是人）
+    case "empty":
+      if (s.players !== 0) return false;
+      break;
+    case "has":
+      if (s.players < 1) return false;
+      break;
+    case "busy":
+      if (s.players < 8) return false;
+      break;
+    // 满员/空位要跟上限比，没拿到上限（A2S 失败）的服务器不参与判断
+    case "vacant":
+      if (s.maxPlayers < 1 || s.players >= s.maxPlayers) return false;
+      break;
+    case "full":
+      if (s.maxPlayers < 1 || s.players < s.maxPlayers) return false;
+      break;
+  }
+
+  // pingMs 为 0 表示没测到延迟，选任何阈值都不该把它当「0ms 极快」放进来
+  if (filterPing.value !== "any") {
+    if (!s.pingMs || s.pingMs > Number(filterPing.value)) return false;
+  }
+
+  if (filterVac.value === "on" && !s.vac) return false;
+  if (filterVac.value === "off" && s.vac) return false;
+
+  return true;
+}
+
+/* ---------- 排序（点表头切换） ---------- */
+
+type SortField = "name" | "map" | "players" | "ping";
+
+const sortField = ref<SortField | null>(null);
+const sortDir = ref<"asc" | "desc">("asc");
+
+/** 点同一列切换升降序；换列时给个合理初值（人数从多到少，其他从少到多/正序） */
+function toggleSort(field: SortField) {
+  if (sortField.value !== field) {
+    sortField.value = field;
+    sortDir.value = field === "players" ? "desc" : "asc";
+    return;
+  }
+  sortDir.value = sortDir.value === "asc" ? "desc" : "asc";
+}
+
+function sortIcon(field: SortField) {
+  return sortField.value === field ? (sortDir.value === "asc" ? "arrowUp" : "arrowDown") : null;
+}
+
+const visibleRows = computed(() => {
+  const list = rows.value.filter(matchesFilter);
+  const field = sortField.value;
+  if (!field) return list;
+  const dir = sortDir.value === "asc" ? 1 : -1;
+  return [...list].sort((a, b) => {
+    switch (field) {
+      case "name":
+        return dir * (a.name || "").localeCompare(b.name || "", "zh-Hans-CN");
+      case "map":
+        return dir * (a.map || "").localeCompare(b.map || "");
+      case "players":
+        // 先比人数再比上限，8 人服和 16 人服满员时不会排在一起
+        return dir * (a.players - b.players || a.maxPlayers - b.maxPlayers);
+      case "ping": {
+        // pingMs 为 0 = 没测到。不管升降序都沉底，别让它冒充「0ms 最快」
+        const pa = a.pingMs || Number.POSITIVE_INFINITY;
+        const pb = b.pingMs || Number.POSITIVE_INFINITY;
+        if (pa === pb) return 0;
+        if (pa === Number.POSITIVE_INFINITY) return 1;
+        if (pb === Number.POSITIVE_INFINITY) return -1;
+        return dir * (pa - pb);
+      }
+      default:
+        return 0;
+    }
+  });
+});
+
+/** 当前真正渲染的行（分页后面那段等点「显示更多」再给） */
+const pageRows = computed(() => visibleRows.value.slice(0, shownRows.value));
+const moreRows = computed(() => Math.max(0, visibleRows.value.length - shownRows.value));
+
+// 换筛选条件或换排序都等于换了一份列表，分页从头开始，别让人滚在第三页看不见开头
+watch([filterMap, filterPlayers, filterPing, filterVac, sortField, sortDir], () => {
+  shownRows.value = ROWS_PER_PAGE;
+});
 
 /** 切到收藏时，把当前列表里没有的收藏地址补查一次 */
 async function showFavorites() {
@@ -1509,6 +1758,72 @@ async function showFavorites() {
     // 离线也照样展示地址，用户还能自己复制或重试
   } finally {
     favBusy.value = false;
+  }
+}
+
+/* ---------- 屏蔽列表 ---------- */
+
+const blockOpen = ref(false);
+
+// 弹窗是 Teleport 到 body 的：视图用 v-show 切走时它不会跟着消失，这里手动收起来
+watch(
+  () => props.active,
+  (on) => {
+    if (on === false) blockOpen.value = false;
+  },
+);
+const blockBusy = ref(false);
+
+/** 已保存的规则，跟着设置走（设置页/弹窗改完都会回到这里） */
+const blocks = computed<ServerBlockRule[]>(() => settings.value?.serverBlocks ?? []);
+const blockedCount = computed(() => blocks.value.filter((r) => r.enabled).length);
+
+/** 保存整份规则；成功后按新规则重搜一次，让列表立刻符合规则 */
+async function saveBlocks(next: ServerBlockRule[]) {
+  blockBusy.value = true;
+  try {
+    const saved = await api.setServerBlocks(next);
+    if (settings.value) settings.value = { ...settings.value, serverBlocks: saved };
+    blockOpen.value = false;
+    toast.success(`屏蔽列表已保存（${saved.filter((r) => r.enabled).length} 条生效）`);
+    if (servers.value.length) await browseServers();
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    blockBusy.value = false;
+  }
+}
+
+/**
+ * 列表里一键屏蔽：加一条「地址」规则，并立刻把这台从当前结果里拿掉。
+ *
+ * 先本地生效再落盘：屏蔽这种操作要的是「点完它就没了」的即时感；
+ * 写失败再回滚，并把原因说出来（静默失败会让人以为按钮坏了）。
+ */
+async function blockServer(server: ServerInfo) {
+  const addr = server.addr.trim();
+  const prev = blocks.value;
+  if (prev.some((r) => r.kind === "addr" && r.value.trim().toLowerCase() === addr.toLowerCase())) {
+    toast.info("这台已经在屏蔽列表里了");
+    return;
+  }
+  const rule: ServerBlockRule = {
+    id: `blk-${Date.now().toString(36)}`,
+    kind: "addr",
+    value: addr,
+    enabled: true,
+  };
+  const next = [...prev, rule];
+  if (settings.value) settings.value = { ...settings.value, serverBlocks: next };
+  servers.value = servers.value.filter((s) => s.addr !== addr);
+  try {
+    const saved = await api.setServerBlocks(next);
+    if (settings.value) settings.value = { ...settings.value, serverBlocks: saved };
+    toast.success(`已屏蔽 ${server.name || addr}（可在「屏蔽」里改）`);
+  } catch (err) {
+    if (settings.value) settings.value = { ...settings.value, serverBlocks: prev };
+    servers.value = [server, ...servers.value];
+    toast.error(toMessage(err));
   }
 }
 </script>
@@ -2249,9 +2564,16 @@ async function showFavorites() {
                 <Icon name="star" :size="12" /> 收藏 {{ favorites.length || "" }}
               </button>
             </div>
-            <select v-model="region" class="input region" @change="browseServers">
-              <option v-for="r in REGIONS" :key="r.key" :value="r.key">{{ r.label }}</option>
+            <select :value="region" class="input region" @change="onRegionChange">
+              <option v-for="r in SERVER_REGIONS" :key="r.key" :value="r.key">{{ r.label }}</option>
             </select>
+            <button
+              class="btn btn-ghost btn-sm"
+              :title="blockedCount ? `${blockedCount} 条屏蔽规则生效中` : '管理屏蔽列表'"
+              @click="blockOpen = true"
+            >
+              <Icon name="shield" :size="13" /> 屏蔽 {{ blockedCount || "" }}
+            </button>
             <button class="btn btn-ghost btn-sm" :disabled="serverBusy" @click="browseServers">
               <Icon name="refresh" :size="14" :class="{ spin: serverBusy }" />
               {{ serverBusy ? "搜索中…" : "搜索" }}
@@ -2268,43 +2590,44 @@ async function showFavorites() {
           />
           <button class="btn btn-ghost btn-sm" @click="queryManual">查询</button>
           <button class="btn btn-ghost btn-sm" @click="connect(manualAddr)">直连</button>
+          <span v-if="servers.length" class="manual-count">
+            已获取 {{ servers.length }} 台服务器
+          </span>
         </div>
 
-        <!-- 搜整个列表要靠 Steam 的接口，而它必须带 key；没填时就把入口摆在最显眼处 -->
-        <div v-if="!steamKey" class="key-row">
-          <Icon name="info" :size="14" />
-          <span class="key-tip">
-            搜列表需要免费的 Steam Web API key（只用来调 Valve 的服务器列表接口）
-          </span>
-          <input
-            ref="keyInputEl"
-            v-model="keyInput"
-            class="input mono key-input"
-            placeholder="粘贴 API key"
-            spellcheck="false"
-            @keyup.enter="saveKeyAndSearch"
-          />
-          <button class="btn btn-sm" :disabled="!keyInput.trim() || keySaving" @click="saveKeyAndSearch">
-            {{ keySaving ? "保存中…" : "保存并搜索" }}
+        <div v-if="servers.length" class="filters">
+          <Icon name="filter" :size="13" class="filter-mark" />
+          <select v-model="filterMap" class="input f-map" title="按地图筛选（官方 / 第三方分组）">
+            <option value="">全部地图</option>
+            <optgroup v-for="g in mapGroups" :key="g.label" :label="g.label">
+              <option v-for="m in g.maps" :key="m.map" :value="m.map">
+                {{ m.map }}（{{ m.n }}）
+              </option>
+            </optgroup>
+          </select>
+          <select v-model="filterPlayers" class="input f-num" title="按人数筛选">
+            <option v-for="f in PLAYER_FILTERS" :key="f.key" :value="f.key">{{ f.label }}</option>
+          </select>
+          <select v-model="filterPing" class="input f-num" title="按延迟筛选">
+            <option v-for="f in PING_FILTERS" :key="f.key" :value="f.key">{{ f.label }}</option>
+          </select>
+          <select v-model="filterVac" class="input f-vac" title="按 VAC 状态筛选">
+            <option v-for="f in VAC_FILTERS" :key="f.key" :value="f.key">{{ f.label }}</option>
+          </select>
+          <!-- 「清除」紧跟在下拉框后面，条数靠右：窗口窄的时候先换行的是它俩，
+               不会像之前那样把按钮单独甩到第二行左侧 -->
+          <button v-if="filterActive" class="f-clear" title="清除全部筛选" @click="clearFilters">
+            <Icon name="x" :size="11" /> 清除
           </button>
-          <button class="btn btn-ghost btn-sm" @click="openKeyPage">去申请</button>
-        </div>
-        <div v-else class="key-row ok">
-          <Icon name="check" :size="13" />
-          <span class="key-tip">
-            已配置 API key <code class="mono">{{ steamKey.slice(0, 4) }}…{{ steamKey.slice(-4) }}</code>
+          <span v-if="filterActive" class="f-count">
+            {{ visibleRows.length }} / {{ rows.length }} 台
           </span>
-          <button class="btn btn-ghost btn-sm" @click="clearKey">清除</button>
         </div>
 
         <div v-if="serverError" class="alert error">
           <Icon name="alert" :size="15" />
           <div class="err-body">
             <span class="err-text">{{ serverError }}</span>
-            <div v-if="!steamKey" class="err-actions">
-              <button class="btn btn-sm" @click="focusKey">填 API key</button>
-              <button class="btn btn-ghost btn-sm" @click="openKeyPage">去申请（免费）</button>
-            </div>
           </div>
         </div>
 
@@ -2316,25 +2639,73 @@ async function showFavorites() {
 
         <div v-else-if="!rows.length && !serverBusy && !serverError" class="empty-mini">
           <Icon name="server" :size="22" />
-          <p>点「搜索」从 Steam 主服务器拉一批 L4D2 服务器</p>
+          <p>点「搜索」拉一批 L4D2 服务器</p>
           <span class="faint">
-            Valve 已停用旧的 master 协议（UDP 27011）：搜列表需要先在上面填一个免费的 Steam
-            Web API key；单台服务器随时可以直接查 ip:port
+            列表来自自建的中转接口（Steam 的 key 在那边，不用自己申请）；
+            单台服务器随时可以直接查 ip:port
           </span>
         </div>
 
-        <div v-if="rows.length" class="server-table">
+        <div v-else-if="!visibleRows.length && !serverBusy && !serverError" class="empty-mini">
+          <Icon name="filter" :size="22" />
+          <p>没有符合筛选条件的服务器</p>
+          <span class="faint">
+            当前 {{ rows.length }} 台里一台都不满足；放宽延迟阈值或点「清除」看全部
+          </span>
+          <button class="btn btn-ghost btn-sm" @click="clearFilters">清除筛选</button>
+        </div>
+
+        <div v-if="visibleRows.length" class="server-table">
           <div class="server-head">
             <span class="fav-col" />
-            <span>服务器</span>
-            <span>地图</span>
-            <span class="num">人数</span>
-            <span class="num">延迟</span>
+            <button
+              class="sort"
+              :class="{ on: sortField === 'name' }"
+              title="按服务器名排序（再点一次反向）"
+              @click="toggleSort('name')"
+            >
+              服务器
+              <Icon v-if="sortIcon('name')" :name="sortIcon('name')!" :size="10" />
+            </button>
+            <button
+              class="sort"
+              :class="{ on: sortField === 'map' }"
+              title="按地图排序（再点一次反向）"
+              @click="toggleSort('map')"
+            >
+              地图
+              <Icon v-if="sortIcon('map')" :name="sortIcon('map')!" :size="10" />
+            </button>
+            <button
+              class="sort num"
+              :class="{ on: sortField === 'players' }"
+              title="按人数排序（再点一次反向）"
+              @click="toggleSort('players')"
+            >
+              人数
+              <Icon v-if="sortIcon('players')" :name="sortIcon('players')!" :size="10" />
+            </button>
+            <button
+              class="sort num"
+              :class="{ on: sortField === 'ping' }"
+              title="按延迟排序（再点一次反向）"
+              @click="toggleSort('ping')"
+            >
+              延迟
+              <Icon v-if="sortIcon('ping')" :name="sortIcon('ping')!" :size="10" />
+            </button>
             <span>标记</span>
-            <span />
+            <button
+              v-if="sortField"
+              class="sort-reset"
+              title="恢复默认顺序"
+              @click="sortField = null"
+            >
+              默认序
+            </button>
           </div>
           <div
-            v-for="s in rows"
+            v-for="s in pageRows"
             :key="s.addr"
             class="server-row"
             :class="{
@@ -2362,21 +2733,59 @@ async function showFavorites() {
             </span>
             <span
               class="num ping"
-              :class="{ high: s.pingMs > 120, mid: s.pingMs > 60 && s.pingMs <= 120 }"
+              :class="{
+                high: s.pingMs > 120,
+                mid: s.pingMs > 60 && s.pingMs <= 120,
+                dead: s.pinged && !s.pingMs,
+                unknown: !s.pinged,
+              }"
             >
-              {{ s.pingMs ? `${s.pingMs}ms` : "—" }}
+              <template v-if="s.pingMs">{{ s.pingMs }}ms</template>
+              <template v-else-if="s.pinged">无响应</template>
+              <template v-else>—</template>
             </span>
             <span class="marks">
               <span v-if="s.password" class="chip warn">密码</span>
               <span v-if="s.vac" class="chip ok">VAC</span>
               <span v-if="s.bots" class="chip">{{ s.bots }} bot</span>
             </span>
-            <button class="btn btn-primary btn-sm" @click.stop="connect(s.addr)">
-              <Icon name="play" :size="13" /> 进服
-            </button>
+            <div class="row-actions">
+              <button
+                class="shield"
+                title="屏蔽这台服务器（不再出现在搜索结果里）"
+                @click.stop="blockServer(s)"
+              >
+                <Icon name="shield" :size="14" />
+              </button>
+              <button class="btn btn-primary btn-sm" @click.stop="connect(s.addr)">
+                <Icon name="play" :size="13" /> 进服
+              </button>
+            </div>
           </div>
         </div>
+
+        <div v-if="visibleRows.length" class="list-foot">
+          <span class="faint">
+            共 {{ visibleRows.length }} 台<template v-if="moreRows">，已显示 {{ pageRows.length }}</template>；
+            延迟只测了在线人数最多的 200 台，其余显示「—」
+          </span>
+          <button
+            v-if="moreRows"
+            class="btn btn-ghost btn-sm"
+            @click="shownRows += ROWS_PER_PAGE"
+          >
+            再显示 {{ Math.min(moreRows, ROWS_PER_PAGE) }} 台
+          </button>
+        </div>
       </div>
+
+      <ServerBlockDialog
+        v-if="blockOpen"
+        :rules="blocks"
+        :busy="blockBusy"
+        @close="blockOpen = false"
+        @save="saveBlocks"
+      />
 
       <ServerDetailDrawer
         :detail="detail"
@@ -3034,6 +3443,11 @@ async function showFavorites() {
   color: var(--text-2);
 }
 
+/* 空态里偶尔带一个按钮（比如「清除筛选」），给它一点呼吸 */
+.empty-mini .btn {
+  margin-top: 6px;
+}
+
 .vpk-facts {
   display: flex;
   flex-wrap: wrap;
@@ -3165,6 +3579,73 @@ async function showFavorites() {
   flex: 1;
 }
 
+.manual-count {
+  margin-left: auto;
+  align-self: center;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 筛选行：和上面的「直接查某台」错开一档，靠左对齐做成一排，窄窗口自动换行 */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+
+.filters .filter-mark {
+  color: var(--text-3);
+  margin-right: 1px;
+}
+
+.filters .input {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+/* 地图名最长到 c7m3_port 这种，给宽一点；人数/延迟固定窄口 */
+.f-map {
+  width: 200px;
+}
+
+.f-num {
+  width: 104px;
+}
+
+.f-vac {
+  width: 104px;
+}
+
+.f-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.f-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.f-clear:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
 .server-table {
   border: 1px solid var(--border);
   border-radius: 9px;
@@ -3173,13 +3654,61 @@ async function showFavorites() {
   overflow-y: hidden;
 }
 
+/* 表格底栏：总数 / 已显示多少 / 续显按钮。左边淡字是说明，右边才是操作 */
+.list-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 9px;
+  font-size: 11px;
+}
+
+.list-foot .faint {
+  min-width: 0;
+}
+
+.list-foot .btn {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
 .server-head,
 .server-row {
   display: grid;
-  grid-template-columns: 24px minmax(140px, 1.6fr) 104px 54px 54px 118px 76px;
+  grid-template-columns: 24px minmax(140px, 1.6fr) 104px 54px 66px 118px 108px;
   align-items: center;
   gap: 8px;
   padding: 0 12px;
+}
+
+/* 行尾两个动作：屏蔽 + 进服 */
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* 屏蔽：平时藏起来，鼠标移到行上才出现，免得每行都是两排按钮 */
+.shield {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+
+.server-row:hover .shield {
+  opacity: 0.7;
+}
+
+.shield:hover {
+  opacity: 1;
+  color: var(--danger-text);
+  background: var(--danger-soft);
 }
 
 /* 收藏星标：默认灰，收藏后填成强调色 */
@@ -3232,6 +3761,59 @@ async function showFavorites() {
   letter-spacing: 0.3px;
 }
 
+/* 可排序的表头：整格都能点，箭头只在当前排序列出现（一直摆箭头太吵） */
+.sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.15s;
+}
+
+.sort.num {
+  flex-direction: row-reverse;
+  justify-content: flex-start;
+}
+
+/* 数字列右对齐（表头也用 row-reverse 靠右），这样 8/15 和 7/16 的位数能对齐 */
+.server-row .num {
+  text-align: right;
+}
+
+.sort:hover {
+  color: var(--text-2);
+}
+
+.sort.on {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.sort-reset {
+  justify-self: end;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-3);
+  font: inherit;
+  letter-spacing: inherit;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.sort-reset:hover {
+  color: var(--accent-text);
+}
+
 .server-row {
   height: 44px;
   font-size: 11.5px;
@@ -3255,7 +3837,7 @@ async function showFavorites() {
 @media (max-width: 1180px) {
   .server-head,
   .server-row {
-    grid-template-columns: 24px minmax(140px, 1.6fr) 54px 54px 118px 76px;
+    grid-template-columns: 24px minmax(140px, 1.6fr) 54px 54px 118px 108px;
   }
 
   .server-head > :nth-child(3),
@@ -3310,6 +3892,17 @@ async function showFavorites() {
   color: var(--ok-text);
 }
 
+/* 探测了但没回应：不是「0ms」，用灰一点的颜色说清是死服 */
+.ping.dead {
+  color: var(--danger-text);
+  font-size: 11px;
+}
+
+/* 没探测（超出探测预算）：留白，别让人以为是死服 */
+.ping.unknown {
+  color: var(--text-3);
+}
+
 .ping.mid {
   color: var(--warn-text);
 }
@@ -3357,44 +3950,6 @@ async function showFavorites() {
   min-width: 0;
 }
 
-.err-actions {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
-/* 服务器面板上的 API key 输入行 */
-.key-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-  padding: 8px 11px;
-  border-radius: 8px;
-  background: var(--fill-soft);
-  border: 1px solid var(--border);
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.key-row.ok {
-  color: var(--ok-text);
-  background: var(--ok-soft);
-  border-color: var(--ok-line);
-}
-
-.key-tip {
-  flex: 1;
-  min-width: 0;
-  line-height: 1.45;
-}
-
-.key-input {
-  width: 190px;
-  flex: 0 0 auto;
-  height: 26px;
-  font-size: 11.5px;
-}
 
 .spin {
   animation: spin 0.9s linear infinite;

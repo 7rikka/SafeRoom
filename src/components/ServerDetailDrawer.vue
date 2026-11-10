@@ -65,6 +65,48 @@ const DIFFICULTY: Record<string, string> = {
   impossible: "专家",
 };
 
+/* ---------- 服务器属性：类型 / 系统 / 游戏模式 ---------- */
+
+/** A2S 给的是单个字符，这里翻成人话；认不出来就原样显示，不吞信息 */
+const DEDICATED: Record<string, string> = {
+  d: "专用服务器",
+  l: "监听服务器",
+  p: "SourceTV 转播",
+};
+
+const SYSTEMS: Record<string, string> = {
+  l: "Linux",
+  w: "Windows",
+  m: "Mac",
+};
+
+const dedicatedText = computed(() => {
+  const raw = info.value?.dedicated?.trim() ?? "";
+  return raw ? (DEDICATED[raw] ?? raw) : "";
+});
+
+const osText = computed(() => {
+  const raw = info.value?.os?.trim() ?? "";
+  return raw ? (SYSTEMS[raw] ?? raw) : "";
+});
+
+/**
+ * gametype 就是 A2S 的 keywords，可能是 `coop,versus` 这种逗号串。
+ * 认识的翻成中文，不认识的（服主自己加的 tag）保留原文。
+ */
+const gametypeText = computed(() => {
+  const raw = info.value?.keywords?.trim() ?? "";
+  if (!raw) return "";
+  return raw
+    .split(",")
+    .map((token) => {
+      const key = token.trim();
+      return MODES[key.toLowerCase()] ?? key;
+    })
+    .filter(Boolean)
+    .join(" / ");
+});
+
 const showAllRules = ref(false);
 
 function friendlyValue(key: string, value: string): string {
@@ -155,12 +197,28 @@ async function copyAddr() {
           <span v-if="detail.info.password" class="chip warn">有密码</span>
           <span v-if="detail.info.bots" class="chip">{{ detail.info.bots }} 个 bot</span>
           <span v-if="detail.info.version" class="chip mono">v{{ detail.info.version }}</span>
-          <span v-if="detail.info.game" class="chip mono">{{ detail.info.game }}</span>
+          <span
+            v-if="detail.info.game"
+            class="chip mono"
+            title="服务器自己上报的游戏描述（A2S 的 game 字段），服主可以随便写，常见是房名/玩法标注"
+          >
+            {{ detail.info.game }}
+          </span>
         </div>
 
-        <div v-if="detail.info.keywords" class="field-line">
-          <span class="k">标签</span>
-          <span class="v mono">{{ detail.info.keywords }}</span>
+        <div v-if="dedicatedText" class="field-line">
+          <span class="k">类型</span>
+          <span class="v">{{ dedicatedText }}</span>
+        </div>
+
+        <div v-if="osText" class="field-line">
+          <span class="k">系统</span>
+          <span class="v">{{ osText }}</span>
+        </div>
+
+        <div v-if="gametypeText" class="field-line">
+          <span class="k">游戏模式</span>
+          <span class="v mono" :title="detail.info.keywords ?? ''">{{ gametypeText }}</span>
         </div>
 
         <h3 class="sec">

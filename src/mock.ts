@@ -19,7 +19,9 @@ import type {
   ProbeResult,
   ScanResult,
   ServerDetail,
+  ServerFilters,
   ServerInfo,
+  ServerBlockRule,
   Settings,
   SprayResult,
   SprayPlan,
@@ -179,12 +181,14 @@ let settings: Settings = {
   installMode: "hardlink",
   addonlistLock: true,
   proxy: null,
-  socks5Proxy: null,
   workshopLanguage: "schinese",
   tagLang: "zh",
   namePriority: "original",
   serverRegion: "asia",
-  steamApiKey: null,
+  serverFilters: { map: "", players: "any", ping: "any", vac: "any" },
+  startView: "home",
+  serverViaProxy: true,
+  serverBlocks: [],
   favoriteServers: [],
   lastScanAt: now - 3_600_000,
   lastScanCount: gameMods.length,
@@ -613,10 +617,10 @@ export const mockApi = {
     await delay(120);
   },
 
-  async setSteamKey(key: string): Promise<string | null> {
+  async setServerBlocks(blocks: ServerBlockRule[]): Promise<ServerBlockRule[]> {
     await delay(60);
-    settings = { ...settings, steamApiKey: key.trim() || null };
-    return settings.steamApiKey ?? null;
+    settings = { ...settings, serverBlocks: blocks };
+    return blocks;
   },
 
   async toggleFavorite(addr: string): Promise<string[]> {
@@ -731,15 +735,6 @@ export const mockApi = {
     return (await this.scan(libraryId)).mods.filter((m) => m.fileName !== fileName);
   },
 
-  async setSocks5(proxy: string): Promise<string | null> {
-    await delay(60);
-    settings = {
-      ...settings,
-      socks5Proxy: proxy.trim() ? `socks5://${proxy.trim()}` : null,
-    };
-    return settings.socks5Proxy;
-  },
-
   async setWorkshopLanguage(language: string): Promise<Settings> {
     await delay(60);
     settings = { ...settings, workshopLanguage: language };
@@ -761,6 +756,9 @@ export const mockApi = {
         vac: true,
         password: false,
         version: "2.2.3.4",
+        dedicated: "d",
+        os: "l",
+        pinged: true,
         keywords: "coop,hard",
         online: true,
       },
@@ -796,6 +794,9 @@ export const mockApi = {
         vac: true,
         password: false,
         version: "2.2.3.4",
+        dedicated: "d",
+        os: "l",
+        pinged: true,
         keywords: "coop,hard",
         online: true,
       },
@@ -811,6 +812,9 @@ export const mockApi = {
         vac: false,
         password: false,
         version: "2.2.3.4",
+        dedicated: "d",
+        os: "l",
+        pinged: true,
         keywords: "survival",
         online: true,
       },
@@ -826,6 +830,9 @@ export const mockApi = {
         vac: true,
         password: true,
         version: "2.2.3.4",
+        dedicated: "d",
+        os: "l",
+        pinged: true,
         keywords: "versus,realism",
         online: true,
       },
@@ -1257,6 +1264,8 @@ export const mockApi = {
     tagLang?: "zh" | "en";
     namePriority?: "original" | "custom";
     serverRegion?: string;
+    serverFilters?: ServerFilters;
+    startView?: string;
   }): Promise<Settings> {
     await delay(80);
     settings = { ...settings, ...prefs };

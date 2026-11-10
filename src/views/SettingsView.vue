@@ -19,6 +19,8 @@ import {
   type LaunchArg,
   type LaunchGroup,
 } from "@/launch-options";
+import { START_VIEW_OPTIONS } from "@/nav";
+import { SERVER_REGIONS } from "@/regions";
 import type { DeeplinkStatus, Library } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
@@ -55,6 +57,8 @@ const {
   setInstallMode,
   addonlistLock,
   setAddonlistLock,
+  serverViaProxy,
+  setServerViaProxy,
   launchOptions,
   setLaunchOptions,
   openLibrary,
@@ -69,6 +73,7 @@ const {
   tagLang,
   namePriority,
   serverRegion,
+  startView,
   saveUiPrefs,
 } = useLibrary();
 
@@ -80,14 +85,6 @@ const TAG_LANGS = [
 const NAME_PRIORITIES = [
   { key: "original" as const, label: "原文优先", hint: "排序用插件里的原始名称" },
   { key: "custom" as const, label: "自定义名称优先", hint: "排序用你改过的名字" },
-];
-
-const REGIONS = [
-  { key: "all", label: "全部" },
-  { key: "asia", label: "亚洲" },
-  { key: "eu", label: "欧洲" },
-  { key: "us-east", label: "美东" },
-  { key: "us-west", label: "美西" },
 ];
 
 /** 工坊接口语言（和 Steam 的 ELanguage 对齐） */
@@ -244,35 +241,18 @@ onMounted(async () => {
   } catch {
     systemProxy.value = null;
   }
-  try {
-    const saved = await api.settings();
-    steamKey.value = saved.steamApiKey ?? null;
-    socks5Proxy.value = saved.socks5Proxy ?? null;
-  } catch {
-    steamKey.value = null;
-  }
 });
 
-/* ---------- 服务器搜索：Steam Web API key ---------- */
+/* ---------- 服务器搜索：是否走代理 ---------- */
 
-const steamKey = ref<string | null>(null);
-const steamKeyInput = ref("");
-const savingKey = ref(false);
-const keyError = ref<string | null>(null);
+const savingServerProxy = ref(false);
 
-async function onSaveKey(value?: string) {
-  const next = value ?? steamKeyInput.value;
-  savingKey.value = true;
-  keyError.value = null;
+async function onToggleServerProxy(value: boolean) {
+  savingServerProxy.value = true;
   try {
-    steamKey.value = await api.setSteamKey(next);
-    steamKeyInput.value = "";
-    if (settings.value) settings.value = { ...settings.value, steamApiKey: steamKey.value };
-  } catch (err) {
-    // 格式不对时后端会说清楚，直接把原因显示出来
-    keyError.value = String((err as Error)?.message ?? err);
+    await setServerViaProxy(value);
   } finally {
-    savingKey.value = false;
+    savingServerProxy.value = false;
   }
 }
 
@@ -322,43 +302,6 @@ async function onRemoveLibrary(lib: Library) {
     danger: true,
   });
   if (ok) await removeLibrary(lib.id);
-}
-
-/* ---------- 服务器刷新：SOCKS5 ---------- */
-
-const socks5Proxy = ref<string | null>(null);
-const socks5Input = ref("");
-const savingSocks5 = ref(false);
-const socks5Error = ref<string | null>(null);
-const testingUdp = ref(false);
-
-/** 探一下代理的 UDP 转发是否可用：握手成功只能说明 SOCKS5 通，UDP 得单独验 */
-async function onTestUdp() {
-  testingUdp.value = true;
-  try {
-    const message = await api.socks5UdpTest();
-    toast.success(message);
-  } catch (err) {
-    toast.error(String((err as Error)?.message ?? err));
-  } finally {
-    testingUdp.value = false;
-  }
-}
-
-async function onSaveSocks5(value?: string) {
-  const target = value ?? socks5Input.value;
-  savingSocks5.value = true;
-  socks5Error.value = null;
-  try {
-    socks5Proxy.value = await api.setSocks5(target);
-    if (socks5Proxy.value) socks5Input.value = "";
-    else socks5Input.value = "";
-    if (settings.value) settings.value = { ...settings.value, socks5Proxy: socks5Proxy.value };
-  } catch (err) {
-    socks5Error.value = String((err as Error)?.message ?? err);
-  } finally {
-    savingSocks5.value = false;
-  }
 }
 
 /* ---------- 工坊接口语言 ---------- */
@@ -654,10 +597,27 @@ async function onLaunchGame() {
         </div>
 
         <div class="field">
+          <label class="label">启动后默认打开</label>
+          <div class="threads">
+            <button
+              v-for="v in START_VIEW_OPTIONS"
+              :key="v.key"
+              class="thread-btn"
+              :class="{ active: startView === v.key }"
+              :aria-pressed="startView === v.key"
+              @click="saveUiPrefs({ startView: v.key })"
+            >
+              {{ v.label }}
+            </button>
+          </div>
+          <p class="note">下次启动直接落在这一页。</p>
+        </div>
+
+        <div class="field">
           <label class="label">服务器搜索默认区域</label>
           <div class="threads">
             <button
-              v-for="r in REGIONS"
+              v-for="r in SERVER_REGIONS"
               :key="r.key"
               class="thread-btn"
               :class="{ active: serverRegion === r.key }"
@@ -668,8 +628,9 @@ async function onLaunchGame() {
             </button>
           </div>
           <p class="note">
-            工具箱里的服务器浏览器会先用这个区域拉列表；区域只影响主服务器列表的筛选，
-            不影响手动输入 <code class="mono">ip:port</code> 查询。
+            工具箱里的服务器浏览器打开时先用这个区域拉列表；在那边换区会静默存回这里，
+            所以这里显示的也等于「上次用的区」。「全部」= 不按地区筛。
+            区域只影响列表拉取，不影响手动输入 <code class="mono">ip:port</code> 查询。
           </p>
         </div>
       </div>
@@ -826,80 +787,35 @@ async function onLaunchGame() {
             <Icon name="server" :size="16" />
             <h2>服务器搜索</h2>
           </div>
-          <span class="status" :class="steamKey ? 'ok' : ''">
-            {{ steamKey ? "HTTPS 通道已启用" : "仅 UDP" }}
+          <span class="status" :class="serverViaProxy ? 'ok' : ''">
+            {{ serverViaProxy ? '经代理' : '直连' }}
           </span>
         </div>
 
         <div class="field">
-          <label class="label">Steam Web API key</label>
-          <div class="row">
-            <input
-              v-model="steamKeyInput"
-              class="input mono"
-              type="password"
-              placeholder="32 位十六进制，粘贴后点保存"
-              spellcheck="false"
-              autocomplete="off"
-              @keydown.enter="onSaveKey()"
+          <div class="switch-line">
+            <div>
+              <strong>搜服务器走代理</strong>
+              <p class="note">
+                列表来自自建的中转接口（Steam 的 key 存在那边，这里不用填）。
+                本地打不开这个域名时打开它，请求改走上面「网络代理」里那份配置；
+                没配代理就走系统代理。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="serverViaProxy"
+              :busy="savingServerProxy"
+              @update:model-value="onToggleServerProxy"
             />
-            <button class="btn" :disabled="!steamKeyInput.trim() || savingKey" @click="onSaveKey()">
-              {{ savingKey ? "保存中…" : "保存" }}
-            </button>
-            <button v-if="steamKey" class="btn btn-ghost" @click="onSaveKey('')">清除</button>
           </div>
-          <p class="note">
-            搜索服务器默认走 UDP 查 master server，但
-            <code class="mono">hl2master.steampowered.com</code> 在部分网络下已经解析不出来，
-            而且 UDP 不走 HTTP 代理。填一个免费的 Web API key 后，搜索会改走
-            <code class="mono">GetServerList</code>（HTTPS，能走代理）。
-            <button class="link" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
-              去申请（免费）
-            </button>
-          </p>
-          <p v-if="keyError" class="note" style="color: var(--danger)">{{ keyError }}</p>
-          <p v-if="steamKey" class="note">
-            当前已保存：<code class="mono">{{ steamKey.slice(0, 4) }}…{{ steamKey.slice(-4) }}</code>
-          </p>
         </div>
 
         <div class="field">
-          <label class="label">SOCKS5 代理（刷新服务器用）</label>
-          <div class="row">
-            <input
-              v-model="socks5Input"
-              class="input mono"
-              placeholder="127.0.0.1:7890 或 socks5://user:pass@127.0.0.1:7890"
-              spellcheck="false"
-              autocomplete="off"
-              @keydown.enter="onSaveSocks5()"
-            />
-            <button class="btn" :disabled="!socks5Input.trim() || savingSocks5" @click="onSaveSocks5()">
-              {{ savingSocks5 ? "校验中…" : "保存" }}
-            </button>
-            <button v-if="socks5Proxy" class="btn btn-ghost" @click="onSaveSocks5('')">清除</button>
-            <button
-              v-if="socks5Proxy"
-              class="btn btn-ghost"
-              :disabled="testingUdp"
-              title="验证代理是否允许 UDP 转发（UDP ASSOCIATE）"
-              @click="onTestUdp"
-            >
-              {{ testingUdp ? "测试中…" : "测试 UDP" }}
-            </button>
-          </div>
+          <label class="label">屏蔽列表</label>
           <p class="note">
-            <strong>UDP 也能走它了</strong>：服务器搜索（master 27011 / 状态 27015）都是裸 UDP，
-            现在通过 SOCKS5 的 <code class="mono">UDP ASSOCIATE</code> 转发出去，
-            HTTP 代理帮不上忙的那部分由它兜住。代理端要允许 UDP（Clash / mihomo 默认允许，
-            有些节点或纯 TCP 代理会直接拒绝）。
-            <br />
-            填了 Web API key 时，拉列表也可以走 HTTPS 的 API。
+            命中的服务器不会出现在搜索结果里，可以按地址、服务器名或地图配规则。
+            入口在「工具箱 → 服务器」顶部那个「屏蔽」按钮里。
           </p>
-          <p v-if="socks5Proxy" class="note">
-            当前：<code class="mono">{{ socks5Proxy }}</code>
-          </p>
-          <p v-if="socks5Error" class="note" style="color: var(--danger)">{{ socks5Error }}</p>
         </div>
       </div>
 

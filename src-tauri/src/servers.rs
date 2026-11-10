@@ -1,15 +1,12 @@
-//! 服务器搜索器：master server 列表 + A2S_INFO 查询。
+//! 服务器搜索器：列表来自中转接口，单台信息走 A2S。
 //!
-//! 全部走 UDP，不需要登录：
-//! - master：`hl2master.steampowered.com:27011`（**Valve 已停用**，见 `MASTER_FALLBACK` 注释）；
-//! - 状态：源引擎标准 A2S_INFO（`\xFF\xFF\xFF\xFFTSource Engine Query\0`），
+//! - 列表：`GET https://server.l4d2game.workers.dev/servers?region=&limit=`
+//!   （自建 Worker，见 `server-api/worker.js`；Steam 的 key 在它那边，客户端不带）。
+//!   旧的 master 协议（`hl2master:27011`）Valve 已经停用，只在下面留了实现与单测。
+//! - 状态：源引擎标准 A2S_INFO（`\xFF\xFF\xFF\xFFTSource Engine Query\0`），走裸 UDP，
 //!   返回服务器名、地图、人数、VAC、密码等。
 //!
 //! 服务器可能先回一个 `0x41` 挑战包（新版反放大），收到后带挑战码重发一次。
-//!
-//! 配了 SOCKS5 时，所有 UDP 都走 `socks5::UdpRelay`（UDP ASSOCIATE）：
-//! HTTP 代理对裸 UDP 无能为力，这条才是「UDP 被运营商拦掉」时的唯一出路。
-//! 拿列表另有一条 HTTP 路：`browse_via_api`（Steam Web API，需要免费 key）。
 
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
@@ -20,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::socks5::{ProxySpec, UdpRelay};
+use crate::settings::ServerBlock;
 
 const APP_ID: u16 = 550;
 const MASTER_HOST: &str = "hl2master.steampowered.com:27011";
@@ -30,86 +27,31 @@ const A2S_PLAYER: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x55];
 /// 服务器 cvar 列表请求：`FF FF FF FF 56` + 挑战码
 const A2S_RULES: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x56];
 
-/* ---------------- UDP 通道：直连 / SOCKS5 UDP ASSOCIATE ---------------- */
+/* ---------------- UDP 通道 ---------------- */
 
-/// 该走的 SOCKS5 代理：读「设置 → 网络代理」里的那份进程级配置（保存即生效）。
+/// A2S 查询用的 UDP 通道。
 ///
-/// `None` 表示直连。地址解析不出来只留日志、不报错——UDP 直连还有机会通，
-/// 不该因为用户手抖写错一个字符就整块功能不可用。
-pub fn proxy_spec() -> Option<ProxySpec> {
-    crate::workshop::resolve_socks5().and_then(|raw| match ProxySpec::parse(&raw) {
-        Ok(spec) => Some(spec),
-        Err(err) => {
-            crate::logs::warn("servers", format!("SOCKS5 地址不可用，UDP 走直连：{err}"));
-            None
-        }
-    })
-}
-
-/// 一次查询用的 UDP 通道：直连 socket，或者 SOCKS5 的中继。
-enum Link {
-    Direct(UdpSocket),
-    Relay(UdpRelay),
-}
+/// 以前这里会在配了 SOCKS5 时换成 UDP ASSOCIATE 中继；那条配置项已经删掉了
+/// （搜列表改走中转接口，不再需要客户端自己想办法出网），所以只剩直连。
+/// 包一层是让上层调用点保持 `link.send_to / recv_from` 的形状，改动面小。
+struct Link(UdpSocket);
 
 impl Link {
-    /// 配了 SOCKS5 就先试 UDP 关联；关联失败退回直连。
-    ///
-    /// 退回时一定打日志：用户配代理多半是因为直连不通，
-    /// 悄悄换回直连只会让「还是搜不到」变得没法解释。
-    fn open(timeout: Duration) -> AppResult<Self> {
-        if let Some(spec) = proxy_spec() {
-            match UdpRelay::open(&spec, timeout) {
-                Ok(relay) => {
-                    crate::logs::net(
-                        "servers",
-                        format!(
-                            "UDP 走 SOCKS5 {} · 中继地址 {}",
-                            relay.label(),
-                            relay.relay_addr()
-                        ),
-                    );
-                    return Ok(Link::Relay(relay));
-                }
-                Err(err) => {
-                    crate::logs::warn(
-                        "servers",
-                        format!("SOCKS5 UDP 关联失败，这次改走直连 · {err}"),
-                    );
-                }
-            }
-        }
-        Ok(Link::Direct(UdpSocket::bind("0.0.0.0:0")?))
+    fn open() -> AppResult<Self> {
+        Ok(Link(UdpSocket::bind("0.0.0.0:0")?))
     }
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> AppResult<()> {
-        match self {
-            Link::Direct(socket) => {
-                socket.set_read_timeout(timeout)?;
-                Ok(())
-            }
-            Link::Relay(relay) => relay.set_read_timeout(timeout),
-        }
+        self.0.set_read_timeout(timeout)?;
+        Ok(())
     }
 
     fn send_to(&self, data: &[u8], target: SocketAddr) -> AppResult<usize> {
-        match self {
-            Link::Direct(socket) => Ok(socket.send_to(data, target)?),
-            Link::Relay(relay) => relay.send_to(data, target),
-        }
+        Ok(self.0.send_to(data, target)?)
     }
 
-    /// 收一个包，来源是剥掉 SOCKS5 头之后还原出来的。
-    ///
-    /// 返回 `io::Result`：上层靠 `ErrorKind::WouldBlock / TimedOut` 区分「超时」，
-    /// 中继那套解析错误统一折成 `InvalidData` 带文案。
     fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-        match self {
-            Link::Direct(socket) => socket.recv_from(buf),
-            Link::Relay(relay) => relay
-                .recv_from(buf)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())),
-        }
+        self.0.recv_from(buf)
     }
 }
 
@@ -149,7 +91,18 @@ pub struct ServerInfo {
     pub vac: bool,
     pub password: bool,
     pub version: String,
+    /// 服务器类型（A2S 原始字符）：`d` 专用 / `l` 监听 / `p` SourceTV
+    pub dedicated: String,
+    /// 服务器系统（A2S 原始字符）：`l` Linux / `w` Windows / `m` Mac
+    pub os: String,
     pub keywords: Option<String>,
+    /// 本次是否真的用 A2S 问过这台服。
+    ///
+    /// 列表有几千台，不可能每台都等 UDP 回应，所以只探其中一部分。`ping_ms == 0`
+    /// 分两种情况：`pinged == false` 是**没问**（界面显示「—」），`pinged == true`
+    /// 是**问了没人应**（界面显示「无响应」）。不分开的话，没探测的服务器会被
+    /// 当成死服，用户会以为列表全是死的。
+    pub pinged: bool,
     /// master 列表里带过来的信息（A2S 失败时也能显示地址）
     pub online: bool,
 }
@@ -195,6 +148,7 @@ pub fn region_code(raw: &str) -> u8 {
 /// **这些 IP 现在也全都不响应了**（2026-11 实测：5 个 + 另外 7 个候选，直连与
 /// SOCKS5 UDP 转发各试一遍，全部超时）。Valve 已经停用旧版 master 协议，
 /// 列表只能从 Web API 拿。留着这份表是为了不把「万一某个网络里还能通」的可能性彻底焊死。
+#[allow(dead_code)]
 const MASTER_FALLBACK: &[&str] = &[
     "208.64.200.39:27011",
     "208.64.200.52:27011",
@@ -205,9 +159,14 @@ const MASTER_FALLBACK: &[&str] = &[
 
 /// 向 master server 要一批服务器地址。
 ///
+/// **搜索已经不走这里了**（列表改从中转接口取，见 `SERVER_RELAY`），但实现和单测
+/// 留着：`master_list_at` 是本机起假 master 测 UDP 报文格式的锚点，删掉就只剩
+/// A2S 那半边有协议级测试。下同——带 `#[allow(dead_code)]` 的几个都是这个原因。
+///
 /// 一次请求最多回一批（通常 ≤ 2000 条），要更多就用最后一条地址当 `start` 继续翻页。
 /// 域名解析在国内经常被污染/失效（`hl2master.steampowered.com` 现在 CNAME 到的名字
 /// 连 8.8.8.8 都返回 NXDOMAIN），所以逐个候选试，谁先回算谁的。
+#[allow(dead_code)]
 pub fn master_list(region: u8, limit: usize) -> AppResult<Vec<SocketAddr>> {
     let candidates = master_candidates();
     if candidates.is_empty() {
@@ -264,6 +223,7 @@ pub fn master_list(region: u8, limit: usize) -> AppResult<Vec<SocketAddr>> {
 }
 
 /// 域名解析单独拎出来，`master_list_at` 因此可以直连一个本地假 master 做离线测试。
+#[allow(dead_code)]
 fn resolve_master() -> AppResult<Vec<SocketAddr>> {
     // MASTER_HOST 是域名（hl2master.steampowered.com），必须先解析成 IP，
     // 直接 parse::<SocketAddr>() 只认字面量 IP，会报「地址无效」。
@@ -294,6 +254,7 @@ fn resolve_master() -> AppResult<Vec<SocketAddr>> {
 }
 
 /// 所有可尝试的 master 地址：先 DNS，再内置 IP。
+#[allow(dead_code)]
 fn master_candidates() -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     match resolve_master() {
@@ -314,6 +275,7 @@ fn master_candidates() -> Vec<SocketAddr> {
 }
 
 /// 抓包预览：UDP 请求头是二进制，日志里同时给可读文本和 hex，方便对照协议。
+#[allow(dead_code)]
 fn packet_preview(buf: &[u8], max: usize) -> String {
     let shown = &buf[..buf.len().min(max)];
     let text: String = shown
@@ -331,11 +293,12 @@ fn packet_preview(buf: &[u8], max: usize) -> String {
 }
 
 /// 同 [`master_list`]，但直接指定 master 地址（测试用）。
+#[allow(dead_code)]
 pub fn master_list_at(region: u8, limit: usize, master: SocketAddr) -> AppResult<Vec<SocketAddr>> {
     let mut out: Vec<SocketAddr> = Vec::new();
     let mut start = "0.0.0.0:0".to_string();
     // 单次 2s：连不上要尽快换下一个候选，5 个候选 × 3s 会让「搜索」转圈 15 秒
-    let socket = Link::open(Duration::from_millis(1500))?;
+    let socket = Link::open()?;
     socket.set_read_timeout(Some(Duration::from_millis(2000)))?;
 
     for page in 0..8 {
@@ -426,6 +389,7 @@ pub fn master_list_at(region: u8, limit: usize, master: SocketAddr) -> AppResult
 }
 
 /// master 响应：`FF FF FF FF 66 0A` + 若干 6 字节地址（4 字节 IP + 2 字节端口，大端）。
+#[allow(dead_code)]
 pub fn parse_master_packet(buf: &[u8]) -> AppResult<Vec<SocketAddr>> {
     if buf.len() < 6 {
         return Err(AppError::other("master 响应太短"));
@@ -450,7 +414,7 @@ pub fn parse_master_packet(buf: &[u8]) -> AppResult<Vec<SocketAddr>> {
 /// 查询单个服务器（A2S_INFO，带挑战重试）。
 pub fn query(addr: &str, timeout: Duration) -> AppResult<ServerInfo> {
     let target: SocketAddr = parse_addr(addr)?;
-    let socket = Link::open(timeout)?;
+    let socket = Link::open()?;
     socket.set_read_timeout(Some(timeout))?;
 
     let started = Instant::now();
@@ -565,7 +529,7 @@ fn recv_message(socket: &Link, target: SocketAddr, buf: &mut [u8]) -> AppResult<
 /// 所以调用方要把它当成「可能为空」，不能因为拿不到玩家就认为整台服务器查不到。
 pub fn query_players(addr: &str, timeout: Duration) -> AppResult<Vec<PlayerInfo>> {
     let target: SocketAddr = parse_addr(addr)?;
-    let socket = Link::open(timeout)?;
+    let socket = Link::open()?;
     socket.set_read_timeout(Some(timeout))?;
 
     // 先要挑战码
@@ -627,7 +591,7 @@ pub fn parse_players(buf: &[u8]) -> AppResult<Vec<PlayerInfo>> {
 /// 查服务器 cvar（A2S_RULES）：游戏模式、难度、作弊开关这些都在这。
 pub fn query_rules(addr: &str, timeout: Duration) -> AppResult<Vec<ServerRule>> {
     let target: SocketAddr = parse_addr(addr)?;
-    let socket = Link::open(timeout)?;
+    let socket = Link::open()?;
     socket.set_read_timeout(Some(timeout))?;
 
     let mut request = A2S_RULES.to_vec();
@@ -731,8 +695,9 @@ pub fn parse_info(buf: &[u8], addr: &str, ping: Duration) -> AppResult<ServerInf
     let players = cur.u8()? as u32;
     let max_players = cur.u8()? as u32;
     let bots = cur.u8()? as u32;
-    let _server_type = cur.u8()?;
-    let _environment = cur.u8()?;
+    // 这两个字段是原始字符，直接留着，界面上再翻成人话（d/l/p、l/w/m）
+    let dedicated = cur.u8().map(|b| (b as char).to_string()).unwrap_or_default();
+    let os = cur.u8().map(|b| (b as char).to_string()).unwrap_or_default();
     let visibility = cur.u8()?;
     let vac = cur.u8()? != 0;
 
@@ -773,7 +738,10 @@ pub fn parse_info(buf: &[u8], addr: &str, ping: Duration) -> AppResult<ServerInf
         vac,
         password: visibility != 0,
         version,
+        dedicated,
+        os,
         keywords,
+        pinged: true,
         online: true,
     })
 }
@@ -904,87 +872,75 @@ pub fn query_many(addrs: &[SocketAddr], threads: usize) -> Vec<ServerInfo> {
     result
 }
 
-/// 搜索：优先用 master server，拿不到（域名失效/UDP 被拦）时用 Steam Web API。
-pub fn browse(region: &str, limit: usize, api_key: Option<&str>) -> AppResult<Vec<ServerInfo>> {
-    let cap = limit.clamp(1, 400);
+/* ---------------- 服务器列表（中转接口） ---------------- */
+
+/// 列表来自自建的 Cloudflare Worker（源码在 `server-api/worker.js`）。
+///
+/// 为什么不在客户端直连 Steam：`IGameServersService/GetServerList` 必须带 key，
+/// key 放客户端等于每台设备都得自己申请、还会明文躺在 settings.json 里。中转只在
+/// Secret 里存一份，客户端连 key 都不用知道；它的 UA 白名单只放行本程序。
+///
+/// 旧的 master 协议（`hl2master:27011`）Valve 已经停用（域名不解析、老 IP 全部
+/// 无响应），所以这里没有「master 兜底」这条路：中转打不通就直接报错，报错里
+/// 说清楚该动哪个开关，别让人对着「搜不到」自己猜。
+const SERVER_RELAY: &str = "https://server.l4d2game.workers.dev/servers";
+
+/// 一次最多要多少条。
+///
+/// Steam `GetServerList` 单次响应上限是 **10000** 条（再多只能像 smsq 那样按
+/// filter 拆多次请求），Worker 那边也放行到 10000。
+///
+/// 这里发 **9999** 而不是 10000：旧版 Worker 的参数白名单只认 4 位数，
+/// `limit=10000` 会被当成非法值回退成 200——一升级客户端反而只能拿到 200 台。
+/// 9999 是 4 位数，新旧 Worker 都吃，其中新版会把它当上限用（少 1 条没人在意）。
+pub const FETCH_LIMIT: usize = 9_999;
+
+/// 拿实时数据（A2S）的预算：只测在线人数最多的前 N 台。
+///
+/// 为什么不全测：一次全量有 8000 台，24 线程 + 1200ms 超时也要 400 秒，
+/// 而列表里一大半是不响应的死服，全测等于把「搜索」按十分钟转一次圈。
+/// 排序本身已经按人数降序，所以先测头部就等于「先测你会点进去的那些」。
+const PING_BUDGET: usize = 200;
+
+/// 搜服务器：中转拿列表 → 剔掉被屏蔽的 → A2S 补实时延迟。
+pub fn browse(
+    region: &str,
+    limit: usize,
+    via_proxy: bool,
+    proxy: Option<&str>,
+    blocks: &[ServerBlock],
+) -> AppResult<Vec<ServerInfo>> {
+    let cap = limit.clamp(1, FETCH_LIMIT);
+    let code = region_code(region);
     crate::logs::info(
         "servers",
-        format!("开始搜索 · region={region} · limit={cap}"),
+        format!(
+            "开始搜索 · region={region}({code}) · limit={cap} · 走代理={} · 启用规则 {} 条",
+            if via_proxy { "是" } else { "否" },
+            blocks.iter().filter(|b| b.enabled).count()
+        ),
     );
-    // 有 key 就先走 API：master 那套（27011）Valve 已经下线了
-    // （域名 NXDOMAIN、十几个老 IP 全部无响应，直连和经代理都一样），
-    // 先试 master 只会白等 2 秒。
-    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    if let Some(key) = key {
-        match browse_via_api(key, region, cap) {
-            Ok(list) if !list.is_empty() => return Ok(list),
-            Ok(_) => crate::logs::warn("servers", "Web API 返回了空列表，退回 master 路径"),
-            Err(err) => crate::logs::warn("servers", format!("Web API 失败，退回 master 路径：{err}")),
-        }
-    }
-    let master = master_list(region_code(region), cap);
-    let addrs = match master {
-        Ok(addrs) => addrs,
-        Err(err) => {
-            crate::logs::warn("servers", format!("master 路径失败：{err}"));
-            let via = if proxy_spec().is_some() {
-                "已经走 SOCKS5（UDP ASSOCIATE）转发过，还是没响应"
-            } else {
-                "这次是直连"
-            };
-            // 文案只留「为什么失败 + 怎么解决」两行：详细的分步过程在调试日志里，
-            // 界面上再堆一大段就没人看得下去了
-            return Err(AppError::other(format!(
-                "{err}\n\n拿不到列表的原因：Valve 的旧版 master（UDP 27011）已经取不到服务器了，{via}。\n\
-                 解决办法：填一个免费的 Steam Web API key（HTTPS，能走代理），或者直接查单台 ip:port。"
-            )));
+
+    let url = format!("{SERVER_RELAY}?region={code}&limit={cap}");
+    let agent = relay_agent(via_proxy, proxy)?;
+    crate::logs::net("servers", format!("→ {url}"));
+    let started = Instant::now();
+    let send = || agent.get(&url).call();
+    // 代理链路（尤其 Clash 这类）偶尔会在 TLS 握手阶段直接断，重试一次基本就过了；
+    // 真失败时这是一次额外等待，但比让用户自己再点一次「搜索」划算。
+    let resp = match send() {
+        Ok(resp) => resp,
+        Err(first) => {
+            crate::logs::warn(
+                "servers",
+                format!("中转请求失败，重试一次 · {}", net_cause(&first)),
+            );
+            send().map_err(|err| {
+                crate::logs::warn("servers", format!("✗ 中转请求失败 · {err}"));
+                AppError::other(relay_error_text(&err, via_proxy))
+            })?
         }
     };
-    if addrs.is_empty() {
-        return Err(AppError::other("master server 没有返回任何 L4D2 服务器"));
-    }
-    let list = query_many(&addrs, 16);
-    if list.is_empty() {
-        return Err(AppError::other(
-            "拿到了服务器地址，但一个都没回应（UDP 27015 可能被防火墙拦了）",
-        ));
-    }
-    Ok(list)
-}
-
-/* ---------------- Steam Web API 路径（HTTP 代理可用） ---------------- */
-
-const SERVER_LIST_API: &str =
-    "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
-
-/// 用 `IGameServersService/GetServerList` 拿服务器：走 HTTPS，能被 HTTP 代理转发，
-/// 适合 UDP 端口被运营商拦掉的网络。需要免费申请的 Web API key。
-pub fn browse_via_api(key: &str, region: &str, limit: usize) -> AppResult<Vec<ServerInfo>> {
-    // 过滤串：只要 L4D2；区域用 master 的区域码（255 = 全部）
-    let code = region_code(region);
-    let mut filter = format!("\\appid\\{APP_ID}");
-    if code != 0xFF {
-        filter.push_str(&format!("\\region\\{code}"));
-    }
-    let url = format!(
-        "{SERVER_LIST_API}?key={key}&filter={}&limit={}",
-        urlencode(&filter),
-        limit.clamp(1, 5000)
-    );
-
-    let agent = api_agent()?;
-    crate::logs::net("servers", "→ 请求服务器列表（HTTPS 接口）");
-    crate::logs::net("servers", format!("  入参 · filter={filter} · limit={limit}"));
-    let started = Instant::now();
-    let resp = agent.get(&url).call().map_err(|err| {
-        crate::logs::warn("servers", format!("✗ GetServerList 失败 · {err}"));
-        match err {
-            ureq::Error::Status(403, _) => AppError::other(
-                "Steam 拒绝了这个 API key（403）。确认 key 是从 steamcommunity.com/dev/apikey 申请的",
-            ),
-            other => AppError::other(format!("请求 Steam 接口失败: {other}")),
-        }
-    })?;
     let status = resp.status();
     let text = resp.into_string().unwrap_or_default();
     crate::logs::net(
@@ -996,87 +952,104 @@ pub fn browse_via_api(key: &str, region: &str, limit: usize) -> AppResult<Vec<Se
         ),
     );
 
-    let json: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| AppError::other(format!("Steam 返回格式异常: {e}")))?;
-    let servers = json
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        let preview: String = text.chars().take(120).collect();
+        AppError::other(format!("中转返回的不是 JSON（{e}）：{preview}"))
+    })?;
+    let rows = json
         .pointer("/response/servers")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    crate::logs::info("servers", format!("接口返回 {} 台服务器", servers.len()));
-    if servers.is_empty() {
+    crate::logs::info("servers", format!("中转返回 {} 台服务器", rows.len()));
+    if rows.len() >= cap {
+        // 正好等于请求上限 = 上游多半还有，只是被 limit 截断了，记一笔方便排查「怎么少了一半服」
+        crate::logs::warn(
+            "servers",
+            format!("返回 {}/{} 条，已顶到上限，结果可能被截断", rows.len(), cap),
+        );
+    }
+    if rows.is_empty() {
         return Err(AppError::other(
-            "Steam 接口没有返回服务器。可能是这个 key 还没生效，或区域筛选太窄（试试「全部」）",
+            "中转没有返回服务器。换个区域试试（比如「全部」），或者过一会儿再搜",
         ));
     }
 
-    // API 不给延迟，靠 A2S 补：能通就用 A2S 的实时数据，不通就用接口数据（延迟显示为 —）
-    let mut addrs: Vec<SocketAddr> = Vec::new();
-    for item in &servers {
-        if let Some(addr) = item.get("addr").and_then(|v| v.as_str()) {
-            if let Ok(parsed) = parse_addr(addr) {
-                addrs.push(parsed);
-            }
+    // 先剔掉被屏蔽的再查 A2S：挡掉的服没必要再花 UDP 去问
+    let mut items: Vec<ServerInfo> = Vec::new();
+    let mut blocked = 0usize;
+    for row in &rows {
+        let info = info_from_json(row);
+        if info.addr.is_empty() {
+            continue;
         }
+        if is_blocked(&info, blocks) {
+            blocked += 1;
+            continue;
+        }
+        items.push(info);
     }
+    if blocked > 0 {
+        crate::logs::info("servers", format!("屏蔽规则命中 {blocked} 台，已从列表剔除"));
+    }
+    if items.is_empty() {
+        return Err(AppError::other(
+            "这批服务器全被屏蔽规则挡住了。去「屏蔽列表」放宽一下规则",
+        ));
+    }
+
+    // 接口不给延迟，靠 A2S 补：能通就用实时数据，不通就留接口数据（延迟显示为 —）。
+    // 只探人数最多的前 PING_BUDGET 台（理由见常量注释），其余保持「没测到」。
+    let mut ranked: Vec<&ServerInfo> = items.iter().collect();
+    ranked.sort_by(|a, b| b.players.cmp(&a.players));
+    let addrs: Vec<SocketAddr> = ranked
+        .iter()
+        .take(PING_BUDGET)
+        .filter_map(|s| parse_addr(&s.addr).ok())
+        .collect();
+    crate::logs::info(
+        "servers",
+        format!(
+            "A2S 只测人数最多的 {} 台（列表共 {} 台）",
+            addrs.len(),
+            items.len()
+        ),
+    );
     let live = query_many(&addrs, 24);
     let mut by_addr: std::collections::HashMap<String, ServerInfo> = live
         .into_iter()
         .map(|info| (info.addr.clone(), info))
         .collect();
 
+    // A2S 没回来的服务器只会从 `live` 里消失（拿不到数据就没东西可合并），
+    // 但它们**确实被问过**。这里单独记一份地址集合，把 pinged 补成 true，
+    // 界面才能区分「没探测」（显示 —）和「问了没人应」（显示 无响应）。
+    let probed: std::collections::HashSet<String> = addrs
+        .iter()
+        .map(|a| format!("{}:{}", a.ip(), a.port()))
+        .collect();
+
     let mut out: Vec<ServerInfo> = Vec::new();
-    for item in &servers {
-        let addr = item
-            .get("addr")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if addr.is_empty() {
+    let mut live_blocked = 0usize;
+    for info in items {
+        let mut merged = by_addr.remove(&info.addr).unwrap_or(info);
+        if probed.contains(&merged.addr) {
+            merged.pinged = true;
+        }
+        // 实时数据里名字/地图可能变了，规则得再判一次（例如按名字屏蔽的服改名）
+        if is_blocked(&merged, blocks) {
+            live_blocked += 1;
             continue;
         }
-        if let Some(info) = by_addr.remove(&addr) {
-            out.push(info);
-            continue;
-        }
-        out.push(ServerInfo {
-            addr: addr.clone(),
-            name: item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("(未知服务器)")
-                .to_string(),
-            map: item
-                .get("map")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            game: item
-                .get("gamedir")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            players: item.get("players").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            max_players: item
-                .get("max_players")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            bots: item.get("bots").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            ping_ms: 0,
-            vac: item.get("secure").and_then(|v| v.as_bool()).unwrap_or(false),
-            password: false,
-            version: item
-                .get("version")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string(),
-            keywords: item
-                .get("gametype")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string()),
-            online: true,
-        });
+        out.push(merged);
     }
+    if live_blocked > 0 {
+        crate::logs::info(
+            "servers",
+            format!("实时数据里又有 {live_blocked} 台命中屏蔽规则"),
+        );
+    }
+
     out.sort_by(|a, b| {
         b.players
             .cmp(&a.players)
@@ -1097,51 +1070,155 @@ pub fn browse_via_api(key: &str, region: &str, limit: usize) -> AppResult<Vec<Se
     Ok(out)
 }
 
-/// 只用来打 HTTPS 的 agent：连接超时短，整体宽松一点（接口偶尔慢）。
+/// 中转返回的一行（Steam `GetServerList` 的字段名）→ `ServerInfo`。
 ///
-/// 代理优先级：设置里显式填的 SOCKS5 → HTTP 代理 / 系统代理。
-/// SOCKS5 更"底层"，很多机场只开 SOCKS5 而不给 HTTP 端口。
-fn api_agent() -> AppResult<ureq::Agent> {
+/// 此时还没有延迟、也没有真实人数之外的实时数据，`online` 先按「接口说它在」
+/// 算；拿不到 A2S 的时候界面就靠这份数据撑住。
+fn info_from_json(item: &serde_json::Value) -> ServerInfo {
+    let text = |key: &str| {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let num = |key: &str| item.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    // 接口里 `dedicated` 是 1/0，`os` 是 l/w/m，和 A2S 的原始字符对得上，直接归一
+    let dedicated = match item.get("dedicated").and_then(|v| v.as_u64()) {
+        Some(1) => "d".to_string(),
+        Some(0) => "l".to_string(),
+        _ => String::new(),
+    };
+    ServerInfo {
+        addr: text("addr"),
+        name: text("name"),
+        map: text("map"),
+        game: text("gamedir"),
+        players: num("players"),
+        max_players: num("max_players"),
+        bots: num("bots"),
+        ping_ms: 0,
+        vac: item.get("secure").and_then(|v| v.as_bool()).unwrap_or(false),
+        password: false,
+        version: text("version"),
+        dedicated,
+        os: text("os"),
+        keywords: item
+            .get("gametype")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        pinged: false,
+        online: true,
+    }
+}
+
+/// 命中任意一条**启用**的屏蔽规则就算屏蔽。
+///
+/// - `addr`：写全 `1.2.3.4:27015` 就精确比较；只写 `1.2.3.4`（不带冒号）时按 IP
+///   比较，这个 IP 上所有端口一起挡。
+/// - `name` / `map`：不区分大小写的「包含」匹配。
+/// - 值是空串的规则直接跳过：一条空规则会把整张列表挡光，属于最容易犯的手误。
+pub fn is_blocked(server: &ServerInfo, blocks: &[ServerBlock]) -> bool {
+    let addr = server.addr.trim().to_ascii_lowercase();
+    let name = server.name.to_ascii_lowercase();
+    let map = server.map.to_ascii_lowercase();
+    blocks.iter().filter(|b| b.enabled).any(|rule| {
+        let value = rule.value.trim().to_ascii_lowercase();
+        if value.is_empty() {
+            return false;
+        }
+        match rule.kind() {
+            "name" => name.contains(&value),
+            "map" => map.contains(&value),
+            _ => {
+                if value.contains(':') {
+                    addr == value
+                } else {
+                    match addr.rsplit_once(':') {
+                        Some((ip, _)) => ip == value,
+                        None => addr == value,
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// 打中转用的 agent。
+///
+/// UA 必须是 `crate::ua::USER_AGENT`：Worker 按它做白名单，写错就是 403。
+/// `via_proxy` 打开时优先用设置里那份代理，没配就跟随系统代理。
+fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent> {
     let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
+        .timeout_connect(Duration::from_secs(6))
+        // 全量 10000 条是 ~3MB，冷缓存实测要 15 秒上下（Steam 那边现凑列表）。
+        // 给 45 秒是留足余量：宁可转一会儿，也别在最后一秒把已经拉了一半的请求掐掉。
+        .timeout(Duration::from_secs(45))
         .user_agent(crate::ua::USER_AGENT);
-    if let Some(raw) = crate::workshop::resolve_socks5() {
-        crate::logs::net("servers", format!("使用 SOCKS5 代理：{}", mask_credentials(&raw)));
-        let proxy = ureq::Proxy::new(&raw)
-            .map_err(|e| AppError::Proxy(format!("SOCKS5 地址无法解析（{raw}）：{e}")))?;
-        builder = builder.proxy(proxy);
-    } else if let Some(raw) = crate::workshop::resolve_proxy(None)? {
-        crate::logs::net("servers", format!("使用 HTTP 代理：{raw}"));
-        if let Ok(proxy) = ureq::Proxy::new(&raw) {
-            builder = builder.proxy(proxy);
+    if via_proxy {
+        let raw = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(raw.to_string()),
+            None => crate::workshop::system_proxy(),
+        };
+        match raw {
+            Some(raw) => match ureq::Proxy::new(&raw) {
+                Ok(proxy) => {
+                    crate::logs::net("servers", format!("中转请求走代理：{raw}"));
+                    builder = builder.proxy(proxy);
+                }
+                Err(err) => crate::logs::warn(
+                    "servers",
+                    format!("代理地址用不了（{raw}）：{err}，这次按直连发"),
+                ),
+            },
+            None => crate::logs::warn(
+                "servers",
+                "打开了「搜服务器走代理」，但设置里没配代理、也没有系统代理，这次按直连发",
+            ),
         }
     }
     Ok(builder.build())
 }
 
-/// 日志里别把 `socks5://user:pass@host` 的密码打出来。
-fn mask_credentials(raw: &str) -> String {
-    match (raw.find("://"), raw.rfind('@')) {
-        (Some(scheme_end), Some(at)) if at > scheme_end => {
-            format!("{}://***@{}", &raw[..scheme_end], &raw[at + 1..])
+/// 把中转的各种失败翻译成「为什么 + 下一步」，别只丢一个 ureq 的英文错误。
+fn relay_error_text(err: &ureq::Error, via_proxy: bool) -> String {
+    let hint = if via_proxy {
+        "这次是按「走代理」发出的：确认「设置 → 网络代理」里的地址可用，或者先把开关关掉试直连"
+    } else {
+        "这次是直连：如果本地打不开中转所在的域名，去「设置 → 服务器」把「搜服务器走代理」打开"
+    };
+    match err {
+        ureq::Error::Status(403, _) => format!(
+            "中转拒绝了请求（403）：UA 不对，或者 Worker 上的 STEAM_KEY 没配好。\n{hint}"
+        ),
+        ureq::Error::Status(404, _) => {
+            "中转说没有这个路径（404）：地址里的路径或 Worker 名字不对".to_string()
         }
-        _ => raw.to_string(),
+        ureq::Error::Status(code, _) => format!("中转返回 HTTP {code}。\n{hint}"),
+        other => format!("连不上中转接口（{}）。\n{hint}", net_cause(other)),
     }
 }
 
-/// 极简百分号编码：过滤串里有反斜杠和空格，不编码会被服务器当参数截断。
-fn urlencode(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() * 3);
-    for byte in raw.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char)
+/// 把 ureq 的错误压成一句人话，**不带上请求地址**。
+///
+/// `ureq::Error` 的 Display 长这样：`https://host/path?x=1: Connection Failed: ...`
+/// ——整条中转地址（连同 region/limit 参数）会被原样抄进界面。中转地址是这个项目
+/// 的私货（Worker 名字换了就等于换了后端），没必要摆在用户眼前，日志里留着就够了。
+fn net_cause(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::Transport(t) => {
+            let mut text = t.kind().to_string();
+            if let Some(msg) = t.message() {
+                let msg = msg.trim();
+                if !msg.is_empty() {
+                    text.push_str(": ");
+                    text.push_str(msg);
+                }
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            // 「Connection Failed: tls connection init failed」这类前缀重复了，收一下
+            text.replace("Connection Failed: ", "")
         }
+        other => other.to_string().split(':').next().unwrap_or("").trim().to_string(),
     }
-    out
 }
 
 #[cfg(test)]
@@ -1149,11 +1226,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_filter_for_query_string() {
-        // 反斜杠必须编码，否则服务器会把 \appid\550 当成两个参数
-        assert_eq!(urlencode("\\appid\\550"), "%5Cappid%5C550");
-        assert_eq!(urlencode("a b"), "a%20b");
-        assert_eq!(urlencode("AZaz09-_.~"), "AZaz09-_.~");
+    fn blocks_by_addr_name_and_map() {
+        let rules = vec![
+            ServerBlock {
+                id: "1".into(),
+                kind: "addr".into(),
+                value: "1.2.3.4".into(),
+                enabled: true,
+            },
+            ServerBlock {
+                id: "2".into(),
+                kind: "name".into(),
+                value: "满级".into(),
+                enabled: true,
+            },
+            ServerBlock {
+                id: "3".into(),
+                kind: "map".into(),
+                value: "c8m".into(),
+                enabled: false,
+            },
+            // 空值规则是最容易犯的手误：漏一条就会把整张列表挡光
+            ServerBlock {
+                id: "4".into(),
+                kind: "name".into(),
+                value: "  ".into(),
+                enabled: true,
+            },
+        ];
+        let mut server = ServerInfo {
+            addr: "1.2.3.4:27015".into(),
+            name: "普通服".into(),
+            map: "c1m1_hotel".into(),
+            game: "left4dead2".into(),
+            players: 0,
+            max_players: 0,
+            bots: 0,
+            ping_ms: 0,
+            vac: false,
+            password: false,
+            version: "2.2.3.4".into(),
+            dedicated: "d".into(),
+            os: "l".into(),
+            keywords: None,
+            pinged: false,
+            online: true,
+        };
+
+        assert!(is_blocked(&server, &rules), "只写 IP 应挡住这个 IP 的所有端口");
+
+        server.addr = "1.2.3.40:27015".into();
+        assert!(!is_blocked(&server, &rules), "1.2.3.40 不该被 1.2.3.4 误伤");
+
+        server.addr = "5.6.7.8:27015".into();
+        server.name = "【满级】娱乐服".into();
+        assert!(is_blocked(&server, &rules), "名字包含关键词应命中");
+
+        server.name = "普通服".into();
+        server.map = "c8m1_apartment".into();
+        assert!(!is_blocked(&server, &rules), "规则被禁用就不该生效");
+
+        server.map = "c1m1_hotel".into();
+        assert!(!is_blocked(&server, &[]), "没有规则就不屏蔽");
     }
 
     #[test]

@@ -18,6 +18,7 @@
  *      值去 steamcommunity.com/dev/apikey 申请，域名随便填 localhost
  *
  *   端点：https://<名字>.<你的子域>.workers.dev/servers?region=255&limit=200
+ *   （limit 最大 10000 = Steam 单次响应上限；region 省略/255 = 不按地区筛）
  *
  * 没有 CORS / OPTIONS / 预检：唯一调用方是 Rust 侧 ureq，它不看同源策略。
  * 浏览器就算拿到地址也过不了 UA 白名单，加 CORS 只会显得「WebView 能直连」。
@@ -58,15 +59,26 @@ function json(status, body, extra = {}) {
   });
 }
 
-/** 参数白名单化：region 只收 0-255，limit 收 1-5000，别把上游当万能转发器 */
+/**
+ * 参数白名单化：region 只收 0-255，limit 收 1-10000，别把上游当万能转发器。
+ *
+ * limit 的上限为什么是 10000：Steam 的 REST 版 GetServerList **单次响应最多
+ * 10000 条**（再多也不会给，想要更多只能像 smsq 那样做 Discovery——按 filter
+ * 拆成多次请求再合并）。所以这里放行到 10000 正好卡在硬上限，多给没有意义。
+ *
+ * 位数白名单 `\d{1,5}` 是故意的：`limit=10000` 有 5 位，收；`limit=999999`
+ * 超过 5 位直接当没填（回退 200），不给上游塞一个荒唐数字。
+ */
+const MAX_LIMIT = 10000;
+
 function readParams(url) {
   const regionRaw = url.searchParams.get("region") ?? "255";
   const limitRaw = url.searchParams.get("limit") ?? "200";
   const region = /^\d{1,3}$/.test(regionRaw) ? Number(regionRaw) : 255;
-  const limit = /^\d{1,4}$/.test(limitRaw) ? Number(limitRaw) : 200;
+  const limit = /^\d{1,5}$/.test(limitRaw) ? Number(limitRaw) : 200;
   return {
     region: region >= 0 && region <= 255 ? region : 255,
-    limit: Math.min(Math.max(limit, 1), 5000),
+    limit: Math.min(Math.max(limit, 1), MAX_LIMIT),
   };
 }
 

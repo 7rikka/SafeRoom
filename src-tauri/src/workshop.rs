@@ -506,16 +506,6 @@ fn validate_proxy(raw: &str) -> AppResult<String> {
     validate_addr(raw, &["http://", "https://"], "http", "http")
 }
 
-/// SOCKS5 走同一套校验，只是允许的 scheme 和默认前缀不同。
-fn validate_socks5(raw: &str) -> AppResult<String> {
-    validate_addr(
-        raw,
-        &["socks5://", "socks5h://", "socks4://", "socks4a://"],
-        "socks5",
-        "socks5",
-    )
-}
-
 fn validate_addr(
     raw: &str,
     schemes: &[&str],
@@ -573,37 +563,6 @@ fn validate_addr(
 /// 保存前先校验代理地址格式。
 pub fn check_proxy(raw: &str) -> AppResult<()> {
     validate_proxy(raw).map(|_| ())
-}
-
-/// 校验 SOCKS5 地址，返回归一化后的写法（`127.0.0.1:7890` → `socks5://127.0.0.1:7890`）。
-pub fn check_socks5(raw: &str) -> AppResult<String> {
-    validate_socks5(raw)
-}
-
-/// 进程内的 SOCKS5 配置。
-///
-/// 服务器搜索链路（`servers::api_agent`）拿不到 Tauri `State`，过去是直接摸系统
-/// 注册表；这里同样放一个进程级槽位，设置保存后立刻生效，不用重启应用。
-static SOCKS5: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
-
-fn socks5_slot() -> &'static std::sync::Mutex<Option<String>> {
-    SOCKS5.get_or_init(|| std::sync::Mutex::new(None))
-}
-
-/// 设置（或清空）SOCKS5 代理；`None` / 空串表示不走 SOCKS5。
-pub fn set_socks5(value: Option<String>) {
-    let next = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-    if let Ok(mut slot) = socks5_slot().lock() {
-        *slot = next;
-    }
-}
-
-/// 当前生效的 SOCKS5 地址（None 表示没配，走 HTTP / 系统代理）。
-pub fn resolve_socks5() -> Option<String> {
-    if cfg!(test) {
-        return None;
-    }
-    socks5_slot().lock().ok().and_then(|slot| slot.clone())
 }
 
 /// 把网络错误收敛成一句能读的话：折叠 ureq 的重复前缀，并截断过长的系统错误。

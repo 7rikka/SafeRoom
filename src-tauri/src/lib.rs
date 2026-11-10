@@ -12,7 +12,6 @@ mod mods_meta;
 mod notify;
 mod servers;
 mod settings;
-mod socks5;
 mod spray;
 mod state;
 mod ua;
@@ -58,10 +57,6 @@ pub fn run_with(initial: Option<String>) {
                 authors::init(dir);
             }
             let debug_on = state.settings().map(|s| s.debug_mode).unwrap_or(false);
-            // 设置里存着的 SOCKS5 要在第一次刷新服务器之前就装进进程槽位
-            if let Ok(settings) = state.settings() {
-                workshop::set_socks5(settings.socks5_proxy.clone());
-            }
             app.manage(state);
 
             logs::attach(handle.clone());
@@ -182,7 +177,8 @@ pub fn run_with(initial: Option<String>) {
             commands::servers_query,
             commands::server_detail,
             commands::mods_backfill_titles,
-            commands::steam_key_set,
+            commands::server_blocks_set,
+            commands::server_via_proxy_set,
             commands::server_favorite_toggle,
             commands::vpk_entry_read,
             commands::vtf_inspect,
@@ -210,8 +206,6 @@ pub fn run_with(initial: Option<String>) {
             commands::vpk_pack,
             commands::proxy_set,
             commands::proxy_detect,
-            commands::socks5_set,
-            commands::socks5_udp_test,
             commands::download_proxy_set,
             commands::lists_load,
             commands::list_create,

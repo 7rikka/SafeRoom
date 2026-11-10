@@ -9,6 +9,7 @@ import { api, onDeeplink } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
+import { isViewKey, startViewTab, type ToolboxTab } from "@/nav";
 import type { DeeplinkNotice, ModEntry, ViewKey } from "@/types";
 import DownloadsView from "@/views/DownloadsView.vue";
 import HomeView from "@/views/HomeView.vue";
@@ -41,8 +42,32 @@ const selected = computed<ModEntry | null>(
   () => lib.mods.value.find((m) => m.fileName === selectedName.value) ?? null,
 );
 
+/**
+ * 「启动后默认打开」在设置里（settings.startView）。
+ *
+ * 时序上两件事会抢着决定落点：读配置（异步）和深链（saferoom:// 冷启动）。
+ * 深链是用户这一次的明确意图，永远优先——`deeplinkSeen` 一旦置上就不再改落点。
+ */
+let deeplinkSeen = false;
+/** 启动落点是「工具箱 · xxx」时，把子页签一起带过去 */
+const toolboxStartTab = ref<ToolboxTab>("spray");
+
+function applyStartView() {
+  if (deeplinkSeen) return;
+  const want = lib.settings.value?.startView;
+  if (!want) return;
+  const tab = startViewTab(want);
+  if (tab) {
+    toolboxStartTab.value = tab;
+    view.value = "toolbox";
+    return;
+  }
+  // 设置页故意不作为启动页选项，手改配置写进来也忽略
+  if (isViewKey(want) && want !== "settings") view.value = want;
+}
+
 onMounted(() => {
-  void lib.init();
+  void lib.init().then(applyStartView);
   // 队列要在启动时就订阅，这样在别的页面也能看到下载角标
   void downloads.init();
   void bindDeeplink();
@@ -54,6 +79,8 @@ onMounted(() => {
  */
 async function handleDeeplink(notice: DeeplinkNotice | null) {
   if (!notice) return;
+  // 深链优先：迟到的「默认页面」不该把用户从下载页拽回去
+  deeplinkSeen = true;
   if (!notice.ok) {
     toast.error(
       `没能开始下载（工坊 ${notice.workshopId}）：${notice.error ?? "原因未知"}`,
@@ -134,7 +161,12 @@ function openVpkFromDetail(path: string) {
       />
       <WorkshopView v-show="view === 'workshop'" :preset="workshopPreset" @goto="navigate" />
       <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
-      <ToolboxView v-show="view === 'toolbox'" :vpk-preset="vpkPreset" />
+      <ToolboxView
+        v-show="view === 'toolbox'"
+        :active="view === 'toolbox'"
+        :vpk-preset="vpkPreset"
+        :start-tab="toolboxStartTab"
+      />
       <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
     </main>
 

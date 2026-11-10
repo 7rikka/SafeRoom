@@ -4,8 +4,8 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
+import { NAV_ITEMS } from "@/nav";
 import Icon from "./Icon.vue";
-import type { IconName } from "./icon-paths";
 
 defineProps<{ view: ViewKey }>();
 defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>();
@@ -17,14 +17,8 @@ const { mods, activeLibrary, isGameLibrary } = useLibrary();
 const { theme, themes, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
 
-const NAV: { key: ViewKey; label: string; icon: IconName }[] = [
-  { key: "home", label: "首页", icon: "home" },
-  { key: "library", label: "MOD 库", icon: "grid" },
-  { key: "workshop", label: "工坊", icon: "store" },
-  { key: "downloads", label: "下载", icon: "download" },
-  { key: "toolbox", label: "工具箱", icon: "wrench" },
-  { key: "settings", label: "设置", icon: "sliders" },
-];
+// 导航项在 @/nav 里（设置页的「启动后默认打开」也读那一份）
+const NAV = NAV_ITEMS;
 
 const total = computed(() => mods.value.length);
 const libraryLabel = computed(() => activeLibrary.value?.name ?? "还没有库");

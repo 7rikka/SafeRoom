@@ -1240,54 +1240,6 @@ pub fn proxy_detect() -> Option<String> {
     workshop::system_proxy()
 }
 
-/// 设置服务器刷新用的 SOCKS5 代理（空字符串表示清空）。
-///
-/// 除了 Steam Web API 那条 HTTPS，A2S / master 的 UDP 也会走这个代理：
-/// 通过 SOCKS5 的 UDP ASSOCIATE 转出去（见 `socks5.rs`）。
-#[tauri::command]
-pub fn socks5_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
-    let trimmed = proxy.trim().to_string();
-    let value = if trimmed.is_empty() {
-        None
-    } else {
-        Some(workshop::check_socks5(&trimmed)?)
-    };
-    workshop::set_socks5(value.clone());
-    state.mutate_settings(|s| s.socks5_proxy = value.clone())?;
-    logs::cmd(
-        "settings",
-        match &value {
-            Some(v) => format!("SOCKS5 代理已设为 {v}"),
-            None => "已清空 SOCKS5 代理".to_string(),
-        },
-    );
-    Ok(value)
-}
-
-/// 测一下 SOCKS5 到底能不能转发 UDP（UDP ASSOCIATE 握手 + 拿到中继地址）。
-///
-/// 设了代理不代表代理打开了 UDP：Clash 系默认是开的，但有些节点/内核会直接拒绝
-/// （错误码 0x07）。这个探测让「配置看起来没错但就是搜不到」有个当场结论。
-#[tauri::command]
-pub async fn socks5_udp_test() -> AppResult<String> {
-    let spec = servers::proxy_spec()
-        .ok_or_else(|| AppError::Proxy("还没配置 SOCKS5 代理，先在上面填地址并保存".to_string()))?;
-    let started = std::time::Instant::now();
-    tauri::async_runtime::spawn_blocking(move || -> AppResult<String> {
-        let relay = crate::socks5::UdpRelay::open(&spec, std::time::Duration::from_secs(3))?;
-        let message = format!(
-            "UDP 转发可用 · 代理 {} · 中继 {} · {}ms",
-            spec.label(),
-            relay.relay_addr(),
-            started.elapsed().as_millis()
-        );
-        logs::info("servers", message.clone());
-        Ok(message)
-    })
-    .await
-    .map_err(|e| AppError::other(format!("探测任务异常: {e}")))?
-}
-
 /* ---------------- MOD 清单 ---------------- */
 
 /// 读取某个库的全部清单。
@@ -1628,6 +1580,8 @@ pub fn settings_set_ui(
     tag_lang: Option<String>,
     name_priority: Option<String>,
     server_region: Option<String>,
+    server_filters: Option<crate::settings::ServerFilters>,
+    start_view: Option<String>,
 ) -> AppResult<Settings> {
     state.mutate_settings(|s| {
         if let Some(lang) = &tag_lang {
@@ -1643,6 +1597,15 @@ pub fn settings_set_ui(
         if let Some(region) = &server_region {
             if !region.trim().is_empty() {
                 s.server_region = region.clone();
+            }
+        }
+        if let Some(filters) = server_filters.clone() {
+            s.server_filters = filters.cleaned();
+        }
+        if let Some(view) = &start_view {
+            let view = view.trim();
+            if crate::settings::START_VIEWS.contains(&view) {
+                s.start_view = view.to_string();
             }
         }
     })
@@ -1954,42 +1917,85 @@ pub async fn servers_browse(
     region: String,
     limit: usize,
 ) -> AppResult<Vec<ServerInfo>> {
-    // key 存在配置里：有它就优先走 HTTPS 接口（UDP 27011 被拦时唯一可用）
-    let key = state.settings()?.steam_api_key;
+    // 列表统一从中转接口取（key 在 Worker 那边），本地只需要两个开关：
+    // 要不要经代理出去、以及哪些服务器不该出现
+    let settings = state.settings()?;
+    let via_proxy = settings.server_via_proxy;
+    let proxy = settings.proxy.clone();
+    let blocks = settings.server_blocks.clone();
     logs::info(
         "servers",
-        format!(
-            "servers_browse · region={region} · limit={limit} · apiKey={}",
-            if key.as_deref().map(str::trim).map(|k| !k.is_empty()).unwrap_or(false) {
-                "已配置"
-            } else {
-                "未配置"
-            }
-        ),
+        format!("servers_browse · region={region} · limit={limit} · viaProxy={via_proxy}"),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        servers::browse(&region, limit, key.as_deref())
+        servers::browse(&region, limit, via_proxy, proxy.as_deref(), &blocks)
     })
     .await
     .map_err(|e| AppError::other(format!("查询任务异常: {e}")))?
 }
 
-/// 保存 / 清除 Steam Web API key（空串表示清除）。
+/// 整体替换屏蔽规则（界面增删改后一次性保存），返回清洗后的结果。
+///
+/// 用「整表替换」而不是 add/remove 三个命令：规则是一小串、改动都在界面上连着做，
+/// 一次写盘比「先加后删」少一半失败机会（何况 mid-way 失败会留下半套规则）。
 #[tauri::command]
-pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<Option<String>> {
-    let trimmed = key.trim().to_string();
-    // key 是 32 位十六进制；格式明显不对就别让它拖到搜索时才报 403
-    if !trimmed.is_empty() {
-        let ok = trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit());
-        if !ok {
-            return Err(AppError::other(
-                "API key 应该是 32 位十六进制字符串，检查一下有没有多复制空格",
-            ));
+pub fn server_blocks_set(
+    state: State<'_, AppState>,
+    blocks: Vec<crate::settings::ServerBlock>,
+) -> AppResult<Vec<crate::settings::ServerBlock>> {
+    // 清洗：去掉空值、按 (类型, 值) 去重、按 id 补齐、上限 200 条
+    let mut out: Vec<crate::settings::ServerBlock> = Vec::new();
+    for rule in blocks {
+        let value = rule.value.trim().to_string();
+        if value.is_empty() {
+            continue;
         }
+        let kind = rule.kind().to_string();
+        if out
+            .iter()
+            .any(|r| r.kind == kind && r.value.eq_ignore_ascii_case(&value))
+        {
+            continue;
+        }
+        if out.len() >= 200 {
+            break;
+        }
+        out.push(crate::settings::ServerBlock {
+            id: if rule.id.trim().is_empty() {
+                format!("{kind}-{}", out.len() + 1)
+            } else {
+                rule.id
+            },
+            kind,
+            value,
+            enabled: rule.enabled,
+        });
     }
-    let value = if trimmed.is_empty() { None } else { Some(trimmed) };
-    state.mutate_settings(|s| s.steam_api_key = value.clone())?;
-    Ok(value)
+    let saved = state.mutate_settings(|s| s.server_blocks = out.clone())?;
+    logs::cmd(
+        "settings",
+        format!(
+            "屏蔽规则已更新（{} 条，启用 {} 条）",
+            saved.server_blocks.len(),
+            saved.server_blocks.iter().filter(|r| r.enabled).count()
+        ),
+    );
+    Ok(saved.server_blocks)
+}
+
+/// 搜服务器要不要经代理出去（列表来自中转接口，直连多数网络就够）。
+#[tauri::command]
+pub fn server_via_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.server_via_proxy = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "搜服务器改为走代理"
+        } else {
+            "搜服务器改为直连"
+        },
+    );
+    Ok(enabled)
 }
 
 /// 收藏 / 取消收藏某台服务器，返回最新的收藏列表。

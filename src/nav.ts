@@ -1,0 +1,50 @@
+import type { ViewKey } from "./types";
+import type { IconName } from "./components/icon-paths";
+
+/**
+ * 左侧栏的导航项 —— **唯一来源**。
+ *
+ * 侧栏、设置页的「启动后默认打开」、以及启动时校验配置里的 startView 都读这一份，
+ * 免得三个地方各写一份 key/中文名，加个页面时漏掉一处。
+ */
+export const NAV_ITEMS: { key: ViewKey; label: string; icon: IconName }[] = [
+  { key: "home", label: "首页", icon: "home" },
+  { key: "library", label: "MOD 库", icon: "grid" },
+  { key: "workshop", label: "工坊", icon: "store" },
+  { key: "downloads", label: "下载", icon: "download" },
+  { key: "toolbox", label: "工具箱", icon: "wrench" },
+  { key: "settings", label: "设置", icon: "sliders" },
+];
+
+/** 启动页白名单：配置里出现别的值就落回首页 */
+export function isViewKey(value: unknown): value is ViewKey {
+  return NAV_ITEMS.some((item) => item.key === value);
+}
+
+/** 工具箱的四个子页签（和 ToolboxView 的 Tab 一一对应） */
+export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "servers"] as const;
+export type ToolboxTab = (typeof TOOLBOX_TABS)[number];
+
+/**
+ * 「启动后默认打开」的可选值 —— 唯一来源，设置页和后端白名单都对着它。
+ *
+ * 工具箱不整块当选项，而是拆成四个子功能：落进去要的是「直接看服务器」，
+ * 不是「打开工具箱再自己点第二个页签」。设置页本身不列，进设置当启动页没意义。
+ */
+export const START_VIEW_OPTIONS: { key: string; label: string }[] = [
+  { key: "home", label: "首页" },
+  { key: "library", label: "MOD 库" },
+  { key: "workshop", label: "工坊" },
+  { key: "downloads", label: "下载" },
+  { key: "toolbox:spray", label: "工具箱 · 喷漆制作" },
+  { key: "toolbox:vpk", label: "工具箱 · VPK 工具" },
+  { key: "toolbox:vtf", label: "工具箱 · VTF 解析" },
+  { key: "toolbox:servers", label: "工具箱 · 服务器" },
+];
+
+/** `toolbox:vpk` → `vpk`；不是工具箱前缀就返回 null */
+export function startViewTab(value: string | undefined | null): ToolboxTab | null {
+  if (!value || !value.startsWith("toolbox:")) return null;
+  const sub = value.slice("toolbox:".length);
+  return (TOOLBOX_TABS as readonly string[]).includes(sub) ? (sub as ToolboxTab) : null;
+}

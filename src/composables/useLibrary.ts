@@ -9,6 +9,7 @@ import type {
   LibraryPayload,
   ModEntry,
   ScanResult,
+  ServerFilters,
   Settings,
   SortKey,
 } from "@/types";
@@ -37,6 +38,8 @@ const notifications = ref(true);
 const installMode = ref<InstallMode>("hardlink");
 /** 保存加载顺序时把 addonlist.txt 锁成只读 */
 const addonlistLock = ref(true);
+/** 搜服务器时是否经代理出去 */
+const serverViaProxy = ref(true);
 /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
 const launchOptions = ref("");
 const proxy = ref<string | null>(null);
@@ -59,6 +62,7 @@ const tagFilter = ref<string[]>([]);
 const tagLang = ref<"zh" | "en">("zh");
 const namePriority = ref<"original" | "custom">("original");
 const serverRegion = ref("asia");
+const startView = ref<string>("home");
 
 const activeLibrary = computed<Library | null>(
   () => libraries.value.find((l) => l.id === activeId.value) ?? libraries.value[0] ?? null,
@@ -167,6 +171,7 @@ export function useLibrary() {
     tagLang.value = next.tagLang ?? "zh";
     namePriority.value = next.namePriority ?? "original";
     serverRegion.value = next.serverRegion ?? "asia";
+    startView.value = next.startView ?? "home";
   }
 
   /** 库的增删改只返回 libraries/activeId，其余配置沿用当前值 */
@@ -212,6 +217,7 @@ export function useLibrary() {
       notifications.value = boot.settings.notifications ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
       addonlistLock.value = boot.settings.addonlistLock ?? true;
+      serverViaProxy.value = boot.settings.serverViaProxy ?? true;
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
       debugMode.value = boot.settings.debugMode ?? false;
@@ -606,6 +612,22 @@ export function useLibrary() {
     }
   }
 
+  /** 搜服务器是否经代理出去 */
+  async function setServerViaProxy(enabled: boolean) {
+    try {
+      const saved = await api.setServerViaProxy(enabled);
+      serverViaProxy.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, serverViaProxy: saved };
+      }
+      toast.success(saved ? "搜服务器改走代理" : "搜服务器改直连");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   /** 「安装到游戏」用复制 / 硬链接 / 符号链接 */
   async function setInstallMode(mode: InstallMode) {
     try {
@@ -724,6 +746,8 @@ export function useLibrary() {
     tagLang?: "zh" | "en";
     namePriority?: "original" | "custom";
     serverRegion?: string;
+    serverFilters?: ServerFilters;
+    startView?: string;
   }) {
     try {
       const saved = await api.setUiPrefs(patch);
@@ -850,6 +874,8 @@ export function useLibrary() {
     notifications,
     installMode,
     addonlistLock,
+    serverViaProxy,
+    setServerViaProxy,
     proxy,
     debugMode,
     appVersion,
@@ -867,6 +893,7 @@ export function useLibrary() {
     tagLang,
     namePriority,
     serverRegion,
+    startView,
     displayTitle,
     originalTitle,
     enabledCount,

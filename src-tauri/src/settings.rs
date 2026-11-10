@@ -35,6 +35,112 @@ pub struct LibraryEntry {
     pub created_at: u64,
 }
 
+/// 一条服务器屏蔽规则。
+///
+/// 用「类型 + 值」而不是写死成地址列表，是因为要挡的东西不止一种：
+/// 有人只想屏蔽某台服（`addr`），有人想屏蔽所有名字带「满级」的服（`name`），
+/// 也有人专挑某个地图的服不看（`map`）。匹配不区分大小写，`name`/`map` 按「包含」算。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerBlock {
+    /// 前端生成的稳定 id（重新排序/删除时用它定位，不靠下标）
+    pub id: String,
+    /// `addr` / `name` / `map`
+    pub kind: String,
+    /// 匹配值：地址、服务器名片段、地图名片段
+    pub value: String,
+    /// 关掉的规则留着不删，方便临时放行
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl ServerBlock {
+    /// 认不出来的 kind 一律按地址处理（老配置 / 手改坏的值）
+    pub fn kind(&self) -> &str {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "name" => "name",
+            "map" => "map",
+            _ => "addr",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 默认启动页。选首页而不是 MOD 库：新用户第一次打开还没有库，落在空列表上
+/// 不如落在「选游戏目录 / 建库」的引导页。
+pub const DEFAULT_START_VIEW: &str = "home";
+
+/// 启动页的可选值，同时也是命令层的白名单（认不出来的值一律回退首页）。
+///
+/// 工具箱拆成四个子页签：落点是「工具箱 · 服务器」时直接进去看服务器，
+/// 而不是先打开工具箱再让人自己点一下。设成「设置」没意义，所以不列。
+/// 留着裸 `toolbox` 是为了兼容已经存过这个值的老配置。
+pub const START_VIEWS: [&str; 9] = [
+    "home",
+    "library",
+    "workshop",
+    "downloads",
+    "toolbox",
+    "toolbox:spray",
+    "toolbox:vpk",
+    "toolbox:vtf",
+    "toolbox:servers",
+];
+
+/// 服务器页的筛选条件。
+///
+/// 单独抽一个结构体而不是四个顶层字段，是为了让「一套筛选」整体存整体取：
+/// 以后再加维度（模式 / 密码）只往这里加字段，命令签名不用改。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerFilters {
+    /// 地图名，空串表示全部（官方与第三方同名共存时按名字精确比）
+    pub map: String,
+    /// 人数：`any` / `empty` 无人游玩 / `has` 有人在玩 / `busy` 8 人以上 / `vacant` 有空位 / `full` 满员
+    pub players: String,
+    /// 延迟上限（毫秒）：`any` / `50` / `100` / `200`
+    pub ping: String,
+    /// VAC：`any` / `on` 仅 VAC / `off` 仅免 VAC
+    pub vac: String,
+}
+
+impl Default for ServerFilters {
+    fn default() -> Self {
+        Self {
+            map: String::new(),
+            players: "any".to_string(),
+            ping: "any".to_string(),
+            vac: "any".to_string(),
+        }
+    }
+}
+
+impl ServerFilters {
+    /// 把外部传进来的值洗成白名单里的那一套。
+    ///
+    /// 前端的选择项未必和后端同步（用户可能手改了 settings.json，或者降级回旧版本），
+    /// 认不出来的一律落回「不限」——错的值会让前端把整个列表筛空，比丢一个筛选更烦人。
+    pub fn cleaned(mut self) -> Self {
+        self.map = self.map.trim().to_string();
+        self.players = match self.players.trim() {
+            "empty" | "has" | "busy" | "vacant" | "full" => self.players.trim().to_string(),
+            _ => "any".to_string(),
+        };
+        self.ping = match self.ping.trim() {
+            "50" | "100" | "200" => self.ping.trim().to_string(),
+            _ => "any".to_string(),
+        };
+        self.vac = match self.vac.trim() {
+            "on" | "off" => self.vac.trim().to_string(),
+            _ => "any".to_string(),
+        };
+        self
+    }
+}
+
 /// 持久化到 `app_config_dir/settings.json`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -52,10 +158,6 @@ pub struct Settings {
     pub active_library_id: Option<String>,
     /// 访问 Steam 接口用的代理，例如 `http://127.0.0.1:7890`，为空表示直连
     pub proxy: Option<String>,
-    /// SOCKS5 代理，例如 `127.0.0.1:7890` 或 `socks5://user:pass@127.0.0.1:7890`。
-    /// 服务器刷新（Steam Web API 通道）优先走它：HTTP 代理有时连不上 Steam 接口，
-    /// 而很多代理软件同时提供 SOCKS5。
-    pub socks5_proxy: Option<String>,
     /// 工坊接口的语言（`schinese` / `tchinese` / `english` / `japanese` …）。
     /// Steam 只会返回作者做过多语言版本的字段，简介原文由作者撰写，不会被翻译。
     pub workshop_language: String,
@@ -88,11 +190,19 @@ pub struct Settings {
     pub tag_lang: String,
     /// MOD 列表排序时优先用哪种名称：`original`（原文） / `custom`（自定义）
     pub name_priority: String,
-    /// 服务器搜索默认区域：all / asia / eu / na
+    /// 服务器搜索默认区域：all / asia / eu / us-east / us-west / sa / au / me / af
     pub server_region: String,
-    /// Steam Web API key（免费申请）。填了就能走 HTTPS 搜服务器，
-    /// 在 UDP 27011 被拦、或 master 域名解析不出来的网络下这是唯一可用的路径。
-    pub steam_api_key: Option<String>,
+    /// 服务器页的筛选条件（地图 / 人数 / 延迟 / VAC），静默存盘，下次启动照旧
+    pub server_filters: ServerFilters,
+    /// 启动后默认打开哪个页面：home / library / workshop / downloads / toolbox / settings
+    pub start_view: String,
+    /// 搜服务器时是否经上面那份 HTTP 代理出去。
+    ///
+    /// 列表统一从中转接口（HTTPS）取，中转那边自己出网，多数网络直连就够；
+    /// 中转打不开（本地被墙 / DNS 污染）时把这个打开，请求改走本地代理。
+    pub server_via_proxy: bool,
+    /// 服务器屏蔽规则：命中的服务器不会出现在搜索结果里
+    pub server_blocks: Vec<ServerBlock>,
     /// 收藏的服务器地址（`ip:port`），顺序即加入顺序
     pub favorite_servers: Vec<String>,
     /// 调试模式：额外开一个窗口实时显示后台日志
@@ -110,7 +220,6 @@ impl Default for Settings {
             libraries: Vec::new(),
             active_library_id: None,
             proxy: None,
-            socks5_proxy: None,
             workshop_language: "schinese".to_string(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
@@ -123,7 +232,10 @@ impl Default for Settings {
             tag_lang: "zh".to_string(),
             name_priority: "original".to_string(),
             server_region: "asia".to_string(),
-            steam_api_key: None,
+            server_filters: ServerFilters::default(),
+            start_view: DEFAULT_START_VIEW.to_string(),
+            server_via_proxy: true,
+            server_blocks: Vec::new(),
             favorite_servers: Vec::new(),
             debug_mode: false,
             last_scan_at: None,

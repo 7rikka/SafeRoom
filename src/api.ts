@@ -26,7 +26,9 @@ import type {
   SavedImage,
   ScanResult,
   ServerDetail,
+  ServerFilters,
   ServerInfo,
+  ServerBlockRule,
   Settings,
   SprayResult,
   SprayPlan,
@@ -256,17 +258,15 @@ const COMMAND_ZH: Record<string, string> = {
   server_connect: "连接服务器",
   server_detail: "查询服务器详情",
   server_favorite_toggle: "收藏服务器",
+  server_blocks_set: "保存屏蔽规则",
   servers_browse: "浏览服务器列表",
   servers_query: "查询服务器",
   settings_get: "读取设置",
   image_meta: "读取图片大小",
   image_save: "保存图片",
   image_fetch: "抓取外链图片",
-  socks5_set: "设置 SOCKS5 代理",
-  socks5_udp_test: "测试 SOCKS5 UDP 转发",
   spray_build: "生成喷漆",
   spray_plan: "预估喷漆",
-  steam_key_set: "设置 Steam API Key",
   url_open: "打开网页链接",
   vpk_entry_read: "读取 VPK 条目",
   vpk_summary: "读取 VPK 结构",
@@ -442,11 +442,13 @@ export const api = {
   settings: () =>
     call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),
 
-  /** 界面偏好：标签语言 / 名称排序 / 服务器区域 */
+  /** 界面偏好：标签语言 / 名称排序 / 服务器区域 / 服务器筛选 / 启动页 */
   setUiPrefs: (payload: {
     tagLang?: "zh" | "en";
     namePriority?: "original" | "custom";
     serverRegion?: string;
+    serverFilters?: ServerFilters;
+    startView?: string;
   }) =>
     call<Settings>(
       "settings_set_ui",
@@ -454,6 +456,8 @@ export const api = {
         tagLang: payload.tagLang ?? null,
         namePriority: payload.namePriority ?? null,
         serverRegion: payload.serverRegion ?? null,
+        serverFilters: payload.serverFilters ?? null,
+        startView: payload.startView ?? null,
       },
       () => mockApi.setUiPrefs(payload),
     ),
@@ -589,13 +593,19 @@ export const api = {
   serverDetail: (addr: string) =>
     call<ServerDetail>("server_detail", { addr }, () => mockApi.serverDetail(addr)),
 
-  /** 保存 / 清除 Steam Web API key（空串清除） */
-  setSteamKey: (key: string) =>
-    call<string | null>("steam_key_set", { key }, () => mockApi.setSteamKey(key)),
-
   /** 收藏 / 取消收藏服务器，返回最新收藏列表 */
   toggleFavorite: (addr: string) =>
     call<string[]>("server_favorite_toggle", { addr }, () => mockApi.toggleFavorite(addr)),
+
+  /** 整体保存屏蔽规则（增删改都是一次性整表提交），返回清洗后的列表 */
+  setServerBlocks: (blocks: ServerBlockRule[]) =>
+    call<ServerBlockRule[]>("server_blocks_set", { blocks }, () =>
+      mockApi.setServerBlocks(blocks),
+    ),
+
+  /** 搜服务器是否经代理出去 */
+  setServerViaProxy: (enabled: boolean) =>
+    call<boolean>("server_via_proxy_set", { enabled }, async () => enabled),
 
   /* ---- MOD 清单 ---- */
   listsLoad: (libraryId?: string | null) =>
@@ -674,16 +684,6 @@ export const api = {
   /** 打开 / 关掉 addonlist.txt 的只读保护 */
   setAddonlistLock: (libraryId: string | null | undefined, lock: boolean) =>
     call<boolean>("addonlist_lock_set", { libraryId: libraryId ?? null, lock }, async () => lock),
-
-  /** 服务器刷新用的 SOCKS5 代理（空串清除） */
-  setSocks5: (proxy: string) =>
-    call<string | null>("socks5_set", { proxy }, () => mockApi.setSocks5(proxy)),
-
-  /** 测代理是否允许 UDP 转发（UDP ASSOCIATE），成功时返回一句可读的结论 */
-  socks5UdpTest: () =>
-    call<string>("socks5_udp_test", {}, () =>
-      Promise.resolve("UDP 转发可用 · 中继 127.0.0.1:7897（演示数据）"),
-    ),
 
   /** 图片字节数（拿不到就是 null，界面不显示大小即可） */
   imageMeta: (url: string) =>

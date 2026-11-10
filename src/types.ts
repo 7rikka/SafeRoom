@@ -116,24 +116,38 @@ export interface Settings {
   addonlistLock: boolean;
   /** 访问 Steam 接口的代理，例如 http://127.0.0.1:7890 */
   proxy: string | null;
-  /** 服务器刷新用的 SOCKS5 代理（例如 socks5://127.0.0.1:7890） */
-  socks5Proxy: string | null;
   /** 工坊接口语言：schinese / tchinese / english / japanese … */
   workshopLanguage: string;
   /** 标签显示语言：zh / en */
   tagLang: "zh" | "en";
   /** 排序优先用哪种名称：original / custom */
   namePriority: "original" | "custom";
-  /** 服务器搜索默认区域 */
+  /** 服务器搜索区域（设置页和工具箱共用这一份，工具箱里换区会静默存回来） */
   serverRegion: string;
-  /** Steam Web API key（不走 UDP master 时用它搜服务器） */
-  steamApiKey: string | null;
+  /** 服务器页的筛选条件，静默存盘，下次启动照旧 */
+  serverFilters: ServerFilters;
+  /** 启动后默认打开哪个页面：home / library / workshop / downloads / toolbox:spray|vpk|vtf|servers */
+  startView: string;
+  /** 搜服务器时是否经代理出去（列表来自中转接口，直连多数情况就够） */
+  serverViaProxy: boolean;
+  /** 服务器屏蔽规则：命中的服不出现在搜索结果里 */
+  serverBlocks: ServerBlockRule[];
   /** 收藏的服务器地址 */
   favoriteServers: string[];
   lastScanAt: number | null;
   lastScanCount: number | null;
   /** 调试模式：额外开一个窗口实时显示后台日志 */
   debugMode: boolean;
+}
+
+/** 一条服务器屏蔽规则：命中就不出现在搜索结果里 */
+export interface ServerBlockRule {
+  id: string;
+  /** addr = 按 IP/地址挡；name = 服务器名包含；map = 地图名包含 */
+  kind: "addr" | "name" | "map";
+  value: string;
+  /** 关掉的规则留着不删，方便临时放行 */
+  enabled: boolean;
 }
 
 /** 一次「启动游戏」走了哪条路：steam = Steam 协议，exe = 带参数直接执行 */
@@ -474,6 +488,18 @@ export interface EnqueueResult {
 
 /* ---------------- 服务器 ---------------- */
 
+/** 服务器页的筛选条件（地图 / 人数 / 延迟 / VAC），和 settings.json 里那一份同构 */
+export interface ServerFilters {
+  /** 地图名，空串 = 全部 */
+  map: string;
+  /** any / empty 无人游玩 / has 有人在玩 / busy 8 人以上 / vacant 有空位 / full 满员 */
+  players: string;
+  /** 延迟上限：any / 50 / 100 / 200 */
+  ping: string;
+  /** VAC：any / on 仅 VAC / off 仅免 VAC */
+  vac: string;
+}
+
 export interface ServerInfo {
   addr: string;
   name: string;
@@ -486,7 +512,14 @@ export interface ServerInfo {
   vac: boolean;
   password: boolean;
   version: string;
+  /** 服务器类型原始字符：d 专用 / l 监听 / p SourceTV */
+  dedicated: string;
+  /** 服务器系统原始字符：l Linux / w Windows / m Mac */
+  os: string;
+  /** A2S 的 keywords，也就是 Steam 列表里的 gametype（coop / versus …） */
   keywords: string | null;
+  /** 这次是否真的用 A2S 问过：false = 没问（延迟显示「—」），true + pingMs 0 = 问了没回应 */
+  pinged: boolean;
   online: boolean;
 }
 
