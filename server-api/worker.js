@@ -21,17 +21,21 @@ const UPSTREAM = "https://api.steampowered.com/IGameServersService/GetServerList
 const APP_ID = 550;
 
 /**
- * 只放行本应用：`SafeRoom/<版本> (L4D2ModManager)`。
+ * 只放行本应用：`SafeRoom/<版本>`。
  *
  * 这个格式在客户端是硬契约：`src-tauri/src/ua.rs` 的 `USER_AGENT` 常量拼出它，
  * 文件末尾的单测锁住形状。三处（ua.rs / 本文件 / 单测）要一起改。
+ *
+ * 为什么这么短：UA 里不带空格和括号，中间设备（CDN、代理、日志系统）就没机会
+ * 改写或截断，正则也不用处理空白变体。代价是没法拿括号里的产品描述做二次判断，
+ * 那点信息本来就靠不住（UA 谁都能抄）。
  *
  * 为什么要这个 UA 而不是随便一个串：过掉 99% 的扫描器和爬虫（它们要不没 UA、
  * 要是 curl/python-requests/浏览器），省免费额度；日志里也能一眼看出是谁在拉。
  * 但记住 UA 是**客户端自己声明的**，能伪造——它是筛子不是门。
  * 真门是 CLIENT_TOKEN，以及（可选）MIN_CLIENT_VERSION 的版本闸门。
  */
-const UA_RE = /^SafeRoom\/(\d+\.\d+\.\d+[^\s)]*)\s*\(\s*L4D2ModManager\s*\)$/;
+const UA_RE = /^SafeRoom\/(\d+\.\d+\.\d+[^\s]*)$/;
 
 /** `0.1.2` / `1.0.0-beta.1` 这类；逐段比数字，后缀不参与 */
 function isOlder(current, minimum) {
