@@ -139,6 +139,67 @@ impl EnabledSet {
             Self::Folder(_) => Ok(()),
         }
     }
+
+    /// 把一份清单整份应用下去：`order` 里的启用且排在前面，`all` 里其余的都关掉。
+    ///
+    /// 游戏库落 `addonlist.txt`（游戏按这个顺序加载），自建库落 `.saferoom/state.json`。
+    /// 返回（启用数, 关闭数）。
+    pub fn apply_preset(&mut self, order: &[String], all: &[String]) -> AppResult<(usize, usize)> {
+        let wanted: std::collections::HashSet<String> = order
+            .iter()
+            .map(|name| name.replace('\\', "/").to_ascii_lowercase())
+            .collect();
+
+        let mut enabled = 0usize;
+        for name in order {
+            self.set(name, true);
+            enabled += 1;
+        }
+        let mut disabled = 0usize;
+        for name in all {
+            if wanted.contains(&name.replace('\\', "/").to_ascii_lowercase()) {
+                continue;
+            }
+            if self.set(name, false) {
+                disabled += 1;
+            }
+        }
+
+        match self {
+            Self::Game(list) => list.reorder(order),
+            Self::Folder(_) => {}
+        }
+        self.save()?;
+        Ok((enabled, disabled))
+    }
+
+    /// 整库顺序写进游戏库的 addonlist.txt（缺的条目补上）。自建库没有这个文件。
+    /// 返回写进文件的条目数。
+    pub fn sync_order(&mut self, order: &[String]) -> AppResult<usize> {
+        match self {
+            Self::Game(list) => {
+                let count = list.sync_order(order);
+                list.save()?;
+                Ok(count)
+            }
+            Self::Folder(_) => Ok(order.len()),
+        }
+    }
+
+    /// 游戏库才有 addonlist.txt：把文件设成只读 / 解除只读。
+    pub fn lock_addonlist(&self, on: bool) -> AppResult<()> {        match self {
+            Self::Game(list) => list.lock(on),
+            Self::Folder(_) => Ok(()),
+        }
+    }
+
+    /// 当前 addonlist.txt 是否只读（自建库恒为 false）。
+    pub fn addonlist_locked(&self) -> bool {
+        match self {
+            Self::Game(list) => list.is_locked(),
+            Self::Folder(_) => false,
+        }
+    }
 }
 
 impl EnabledSource for EnabledSet {
@@ -160,6 +221,14 @@ pub struct LibraryContext {
 impl LibraryContext {
     pub fn is_game(&self) -> bool {
         self.entry.kind == LibraryKind::Game
+    }
+
+    /// 游戏库才有 `addonlist.txt`（自建库返回 None）。
+    pub fn addonlist_path(&self) -> Option<PathBuf> {
+        match &self.enabled {
+            EnabledSet::Game(list) => Some(list.path().to_path_buf()),
+            EnabledSet::Folder(_) => None,
+        }
     }
 }
 

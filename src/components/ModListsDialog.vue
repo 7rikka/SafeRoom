@@ -23,7 +23,7 @@ const emit = defineEmits<{ (e: "close"): void }>();
 
 const toast = useToast();
 /** 标签语言跟着设置走（与库页面的筛选浮层同一个来源） */
-const { tagLang } = useLibrary();
+const { tagLang, isGameLibrary, applyList } = useLibrary();
 
 const lists = ref<ModList[]>([]);
 const selectedId = ref<string | null>(null);
@@ -246,6 +246,25 @@ async function removeItem(item: ListItem) {
   }
 }
 
+/** 应用中状态：按钮转圈用 */
+const applying = ref(false);
+
+/**
+ * 把这份清单整份应用下去：清单里的 MOD 按顺序启用，库里其它 MOD 全关。
+ *
+ * 一份清单 = 一套独立的加载列表，所以必须把清单外的关掉，否则「切换清单」只是叠加。
+ */
+async function applyCurrent() {
+  const list = selected.value;
+  if (!list || !list.mods.length || applying.value) return;
+  applying.value = true;
+  try {
+    await applyList(list.id, props.libraryId);
+  } finally {
+    applying.value = false;
+  }
+}
+
 /* ---------------- 清单内拖拽排序 ---------------- */
 const dragIndex = ref<number | null>(null);
 const dragOverIndex = ref<number | null>(null);
@@ -440,6 +459,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     </button>
                   </h3>
                   <div class="pane-actions">
+                    <button
+                      class="btn btn-sm primary"
+                      :disabled="!selected.mods.length || applying"
+                      :title="
+                        isGameLibrary
+                          ? '把这份清单写成游戏当前的加载列表：清单内按顺序启用，库里其它 MOD 关掉（写 left4dead2/addonlist.txt）'
+                          : '自建库没有 addonlist.txt，只在库里按这份清单启用 / 关闭'
+                      "
+                      @click="applyCurrent"
+                    >
+                      <Icon name="check" :size="13" />
+                      {{ applying ? "应用中…" : "应用这份清单" }}
+                    </button>
                     <button class="btn btn-sm" @click="openPick">
                       <Icon name="plus" :size="13" /> 添加 MOD
                     </button>

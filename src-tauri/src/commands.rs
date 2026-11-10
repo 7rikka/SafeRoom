@@ -447,6 +447,165 @@ pub fn mods_reorder(
     Ok(meta.sort_names(&order))
 }
 
+/// 「保存加载顺序」的结果：写到哪、写了多少条、有没有锁上。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrderSaveResult {
+    /// `addonlist.txt` 的完整路径（自建库没有这个文件，为 null）
+    pub path: Option<String>,
+    /// 写入的条目数
+    pub count: usize,
+    /// 文件现在是不是只读
+    pub locked: bool,
+}
+
+/// 把当前顺序写进游戏的 `addonlist.txt`，并按设置把它设成只读。
+///
+/// 和 `mods_reorder` 的区别：那个是拖一下写一次（顺带存顺序），这个是用户明确点
+/// 「保存」时调的，会**确保**文件被锁定——游戏退出时整个重写 addonlist.txt，
+/// 不锁的话辛苦调的顺序下次进游戏就散了。
+#[tauri::command]
+pub fn mods_order_save(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    order: Vec<String>,
+) -> AppResult<OrderSaveResult> {
+    let settings = state.settings()?;
+    let lock = settings.addonlist_lock;
+    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    // 顺序先在库里落一份（自建库只有这一份，游戏库同时也决定游戏里的加载先后）
+    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
+    meta.reorder(&order);
+    meta.save()?;
+    let count = ctx.enabled.sync_order(&order)?;
+
+    // 只读是给游戏看的：不锁，退出游戏时它会把 addonlist.txt 整个重写回自己的顺序
+    if ctx.is_game() && lock {
+        ctx.enabled.lock_addonlist(true)?;
+    }
+
+    let result = OrderSaveResult {
+        path: ctx
+            .addonlist_path()
+            .map(|path| path.to_string_lossy().to_string()),
+        count,
+        locked: ctx.enabled.addonlist_locked(),
+    };
+    logs::cmd(
+        "library",
+        format!(
+            "保存加载顺序 · {} 条 · {}",
+            result.count,
+            if result.locked { "已锁定" } else { "未锁定" }
+        ),
+    );
+    Ok(result)
+}
+
+/// 打开 / 关掉 `addonlist.txt` 的只读保护。
+///
+/// 顺手写回设置：用户关了它，说明希望游戏还能自己改 addonlist（比如在游戏里勾选 MOD），
+/// 这时就得立刻把文件属性松开，不然设置和实际情况对不上。
+#[tauri::command]
+pub fn addonlist_lock_set(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    lock: bool,
+) -> AppResult<bool> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    if ctx.is_game() {
+        ctx.enabled.lock_addonlist(lock)?;
+    }
+    state.mutate_settings(|s| s.addonlist_lock = lock)?;
+    Ok(lock)
+}
+
+/// 「应用清单」的结果。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyListResult {
+    pub name: String,
+    /// 这条清单里启用上的 MOD 数
+    pub enabled: usize,
+    /// 为了让它成为「独立的一份列表」而被关掉的库内 MOD 数
+    pub disabled: usize,
+    /// 清单里有几个文件当前库里没有（被跳过了）
+    pub missing: usize,
+    pub path: Option<String>,
+    pub locked: bool,
+}
+
+/// 把一个清单整份应用成当前加载列表：清单里按顺序启用，库里其它 MOD 全关。
+#[tauri::command]
+pub fn lists_apply(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+) -> AppResult<ApplyListResult> {
+    let settings = state.settings()?;
+    let lock = settings.addonlist_lock;
+    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    let store = lists::ListStore::load(&ctx.mods_dir);
+    let list = store
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| AppError::other("这个清单已经不存在了"))?;
+
+    let all: Vec<String> = addons::list_vpks(&ctx.mods_dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let present: std::collections::HashSet<String> =
+        all.iter().map(|name| name.to_ascii_lowercase()).collect();
+
+    let mut order: Vec<String> = Vec::new();
+    for item in &list.mods {
+        let file = item.file.replace('\\', "/");
+        if present.contains(&file.to_ascii_lowercase()) && !order.contains(&file) {
+            order.push(file);
+        }
+    }
+    let missing = list.mods.len().saturating_sub(order.len());
+    if order.is_empty() {
+        return Err(AppError::other(format!(
+            "《{}》里的 MOD 这个库一个都没有，没东西可应用",
+            list.name
+        )));
+    }
+
+    let (enabled, disabled) = ctx.enabled.apply_preset(&order, &all)?;
+
+    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
+    meta.reorder(&order);
+    meta.save()?;
+
+    if ctx.is_game() && lock {
+        ctx.enabled.lock_addonlist(true)?;
+    }
+
+    let result = ApplyListResult {
+        name: list.name.clone(),
+        enabled,
+        disabled,
+        missing,
+        path: ctx
+            .addonlist_path()
+            .map(|path| path.to_string_lossy().to_string()),
+        locked: ctx.enabled.addonlist_locked(),
+    };
+    logs::cmd(
+        "library",
+        format!(
+            "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {}",
+            result.name, result.enabled, result.disabled, result.missing
+        ),
+    );
+    Ok(result)
+}
+
 /// 把自建库里的 mod 安装到游戏 addons（并启用）。
 #[tauri::command]
 pub async fn mod_install_to_game(

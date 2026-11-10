@@ -53,6 +53,8 @@ const {
   setNotifications,
   installMode,
   setInstallMode,
+  addonlistLock,
+  setAddonlistLock,
   launchOptions,
   setLaunchOptions,
   openLibrary,
@@ -131,6 +133,18 @@ const INSTALL_MODES = [
 const installModeHint = computed(
   () => INSTALL_MODES.find((m) => m.key === installMode.value)?.hint ?? "",
 );
+
+/** addonlist.txt 只读开关：改完立刻落盘（后端顺手改文件属性） */
+const lockSaving = ref(false);
+async function onToggleLock(value: boolean) {
+  if (lockSaving.value) return;
+  lockSaving.value = true;
+  try {
+    await setAddonlistLock(value);
+  } finally {
+    lockSaving.value = false;
+  }
+}
 const themes = THEMES;
 const currentSkin = computed(() => themes.find((t) => t.key === theme.value) ?? themes[0]);
 
@@ -1178,6 +1192,24 @@ async function onLaunchGame() {
             </button>
           </div>
           <p class="note">{{ installModeHint }}</p>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>锁定 addonlist.txt（只读）</strong>
+              <p class="note">
+                游戏退出时会把 <code class="mono">left4dead2\addonlist.txt</code>
+                整个重写一遍，在这里调好的加载顺序一关游戏就被冲掉。设成只读后游戏写不进去，
+                顺序才能留住；本应用自己写之前会临时解锁、写完再锁回去。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="addonlistLock"
+              :busy="lockSaving"
+              @update:model-value="onToggleLock"
+            />
+          </div>
         </div>
       </div>
 

@@ -177,6 +177,7 @@ let settings: Settings = {
   downloadViaProxy: true,
   notifications: true,
   installMode: "hardlink",
+  addonlistLock: true,
   proxy: null,
   socks5Proxy: null,
   workshopLanguage: "schinese",

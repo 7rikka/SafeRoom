@@ -35,6 +35,8 @@ const downloadViaProxy = ref(true);
 const notifications = ref(true);
 /** 安装到游戏的方式 */
 const installMode = ref<InstallMode>("hardlink");
+/** 保存加载顺序时把 addonlist.txt 锁成只读 */
+const addonlistLock = ref(true);
 /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
 const launchOptions = ref("");
 const proxy = ref<string | null>(null);
@@ -198,7 +200,8 @@ export function useLibrary() {
   }
 
   async function init() {
-    if (initialized.value) return;    try {
+    if (initialized.value) return;
+    try {
       const boot = await api.bootstrap();
       applySettings(boot.settings);
       location.value = boot.location;
@@ -208,6 +211,7 @@ export function useLibrary() {
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
       notifications.value = boot.settings.notifications ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
+      addonlistLock.value = boot.settings.addonlistLock ?? true;
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
       debugMode.value = boot.settings.debugMode ?? false;
@@ -519,7 +523,8 @@ export function useLibrary() {
   }
 
   /** 同时下载几条任务，改完对正在排队的任务立即生效 */
-  async function setMaxConcurrentDownloads(count: number) {    try {
+  async function setMaxConcurrentDownloads(count: number) {
+    try {
       const saved = await api.setDownloadConcurrency(count);
       maxConcurrentDownloads.value = saved;
       if (settingsRef.value) {
@@ -574,6 +579,26 @@ export function useLibrary() {
         settingsRef.value = { ...settingsRef.value, notifications: saved };
       }
       toast.success(saved ? "已开启下载提醒" : "已关闭下载提醒");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 保存加载顺序时是否把 addonlist.txt 锁成只读 */
+  async function setAddonlistLock(enabled: boolean) {
+    try {
+      const saved = await api.setAddonlistLock(activeId.value, enabled);
+      addonlistLock.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, addonlistLock: saved };
+      }
+      toast.success(
+        saved
+          ? "addonlist.txt 已设为只读，游戏不会再改回去"
+          : "已解除只读，游戏可以自己改 addonlist.txt 了",
+      );
       return saved;
     } catch (err) {
       toast.error(toMessage(err));
@@ -725,19 +750,64 @@ export function useLibrary() {
     }
   }
 
+  /** 后端确认顺序后，把新的 rank 写回本地列表（省一次全量重扫） */
+  function appliedRanks(order: string[]) {
+    order.forEach((name, index) => {
+      const target = mods.value.find((m) => m.fileName === name);
+      if (target) target.priorityRank = index;
+    });
+  }
+
   /** 保存加载优先级顺序（数组靠前 = 优先级高） */
   async function reorder(order: string[]) {
     if (!activeId.value) return false;
     try {
       const applied = await api.reorderMods(activeId.value, order);
-      applied.forEach((name, index) => {
-        const target = mods.value.find((m) => m.fileName === name);
-        if (target) target.priorityRank = index;
-      });
+      appliedRanks(applied);
       return true;
     } catch (err) {
       toast.error(toMessage(err));
       return false;
+    }
+  }
+
+  /**
+   * 「保存加载顺序」：把当前顺序写进游戏库的 `addonlist.txt`，
+   * 并按设置把它设成只读——游戏退出时会重写这个文件，不锁顺序就白调了。
+   */
+  async function saveOrder(order: string[]) {
+    if (!activeId.value) return null;
+    try {
+      const result = await api.saveOrder(activeId.value, order);
+      appliedRanks(order);
+      const where = result.path ? " addonlist.txt" : "库内顺序";
+      if (result.locked) {
+        toast.success(`已写入${where}（${result.count} 条），并设为只读，游戏不会再覆盖`);
+      } else {
+        toast.success(`已写入${where}（${result.count} 条）`);
+      }
+      return result;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 应用一个清单：清单内按顺序启用，库里其它 MOD 关掉 */
+  async function applyList(id: string, libraryId?: string | null) {
+    const target = libraryId ?? activeId.value;
+    if (!target) return null;
+    try {
+      const result = await api.listApply(target, id);
+      const extra = result.missing ? `，${result.missing} 个文件库里没有已跳过` : "";
+      toast.success(
+        `已应用《${result.name}》：启用 ${result.enabled} 个、关闭 ${result.disabled} 个${extra}`,
+      );
+      await refresh();
+      return result;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
     }
   }
 
@@ -779,6 +849,7 @@ export function useLibrary() {
     downloadViaProxy,
     notifications,
     installMode,
+    addonlistLock,
     proxy,
     debugMode,
     appVersion,
@@ -820,6 +891,7 @@ export function useLibrary() {
     setDownloadProxy,
     setNotifications,
     setInstallMode,
+    setAddonlistLock,
     setLaunchOptions,
     launchOptions,
     setProxy,
@@ -835,6 +907,8 @@ export function useLibrary() {
     saveUiPrefs,
     rename,
     reorder,
+    saveOrder,
+    applyList,
     analyze,
     setTagFilter,
     noteAuthor,

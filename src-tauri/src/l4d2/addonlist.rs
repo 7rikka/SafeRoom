@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::l4d2::keyvalues::{self, KvValue};
 use crate::l4d2::vpk::decode_text;
 
@@ -120,7 +120,6 @@ impl AddonList {
     }
 
     /// 保留给调试输出 / 后续功能使用
-    #[allow(dead_code)]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -177,6 +176,28 @@ impl AddonList {
             .sort_by_key(|entry| rank.get(&entry.key).copied().unwrap_or(usize::MAX));
     }
 
+    /// 把整库顺序同步进 addonlist：缺的条目补上（按游戏默认「启用」），再按 `order` 排序。
+    ///
+    /// 和 `reorder` 的区别：`reorder` 只改已有条目的先后，新下下来还没进 addonlist 的
+    /// vpk 不会出现；「保存加载顺序」要的是文件里就是库里这一套完整顺序，所以得补条目。
+    /// 返回文件里现在的条目数。
+    pub fn sync_order(&mut self, order: &[String]) -> usize {
+        for name in order {
+            let key = normalize_key(name);
+            if self.entries.iter().any(|entry| entry.key == key) {
+                continue;
+            }
+            self.entries.push(AddonListEntry {
+                name: display_name(name),
+                key,
+                // 文件里没有记录的 vpk 游戏本来就当启用，补条目时保持这个语义
+                enabled: true,
+            });
+        }
+        self.reorder(order);
+        self.entries.len()
+    }
+
     /// 删掉某条目（删除 MOD 时调用），返回是否真的删了。
     pub fn remove(&mut self, name: &str) -> bool {
         let key = normalize_key(name);
@@ -185,11 +206,55 @@ impl AddonList {
         self.entries.len() != before
     }
 
+    /// 文件现在是不是只读（用来在界面上显示「已锁定」）。
+    pub fn is_locked(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false)
+    }
+
+    /// 打开 / 关掉只读属性。
+    ///
+    /// 只读是给游戏看的：它退出时会重写整个 addonlist.txt，顺序一关游戏就被冲掉。
+    /// 本应用自己写之前会先解除，写完再恢复（见 `save()`）。
+    pub fn lock(&self, on: bool) -> AppResult<()> {
+        if !self.path.exists() {
+            if !on {
+                return Ok(());
+            }
+            return Err(AppError::other(
+                "还没有 addonlist.txt：先在游戏库里调一次加载顺序，或启动一次游戏让它生成",
+            ));
+        }
+        set_readonly(&self.path, on)
+    }
+
     /// 写回磁盘。写入前会把原文件备份为 `addonlist.txt.bak`。
+    ///
+    /// 原文件是只读的时候（用户开了锁定）会先解除、写完再恢复，
+    /// 否则本应用自己也写不进去。
     pub fn save(&self) -> AppResult<()> {
+        let locked = self.path.exists() && self.is_locked();
+        if locked {
+            set_readonly(&self.path, false)?;
+        }
+        let result = self.save_unlocked();
+        if locked {
+            // 写失败也要把只读恢复回去，别留下一个「本以为锁着的」文件
+            let _ = set_readonly(&self.path, true);
+        }
+        result
+    }
+
+    fn save_unlocked(&self) -> AppResult<()> {
         if self.existed && self.path.exists() {
             let bak = self.path.with_extension("txt.bak");
+            // 上一轮的备份可能也是只读的（copy 会连权限一起复制），先清掉再写
+            if bak.exists() {
+                let _ = set_readonly(&bak, false);
+            }
             std::fs::copy(&self.path, &bak)?;
+            let _ = set_readonly(&bak, false);
         }
 
         let mut out = String::from("\"AddonList\"\n{\n");
@@ -213,6 +278,18 @@ impl AddonList {
         std::fs::write(&self.path, text)?;
         Ok(())
     }
+}
+
+/// 设置 / 清除文件的只读属性（Windows 上是 readonly 属性，Unix 上是去掉写位）。
+fn set_readonly(path: &Path, on: bool) -> AppResult<()> {
+    let meta = std::fs::metadata(path)?;
+    if meta.permissions().readonly() == on {
+        return Ok(());
+    }
+    let mut perms = meta.permissions();
+    perms.set_readonly(on);
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,6 +352,36 @@ mod tests {
         let reloaded = AddonList::load(&dir).unwrap();
         assert_eq!(reloaded.get("workshop/3482847628.vpk"), Some(false));
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 锁定（只读）之后本应用还得能写：写前解除、写后恢复。
+    #[test]
+    fn save_through_readonly_lock() {
+        let dir = std::env::temp_dir().join("l4d2_addonlist_lock_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ADDONLIST_FILE);
+        std::fs::write(&path, "\"AddonList\"\n{\n\t\"a.vpk\"\t\"1\"\n}\n").unwrap();
+
+        let mut list = AddonList::load(&dir).unwrap();
+        assert!(!list.is_locked());
+        list.set("b.vpk", true);
+        list.save().unwrap();
+        list.lock(true).unwrap();
+        assert!(list.is_locked(), "lock(true) 之后应该是只读");
+
+        // 重新读一遍：文件确实被锁住了
+        let mut again = AddonList::load(&dir).unwrap();
+        assert!(again.is_locked());
+        again.set("b.vpk", false);
+        again.save().expect("锁着也要能写进去（写前临时解锁）");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"b.vpk\"\t\t\"0\""), "没写进去: {text}");
+        assert!(again.is_locked(), "写完没有恢复只读");
+
+        again.lock(false).unwrap();
+        assert!(!again.is_locked());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

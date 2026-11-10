@@ -112,6 +112,8 @@ export interface Settings {
   notifications: boolean;
   /** 安装到游戏 addons 的方式 */
   installMode: InstallMode;
+  /** 保存加载顺序时把 addonlist.txt 设成只读（防止游戏退出时把顺序覆盖掉） */
+  addonlistLock: boolean;
   /** 访问 Steam 接口的代理，例如 http://127.0.0.1:7890 */
   proxy: string | null;
   /** 服务器刷新用的 SOCKS5 代理（例如 socks5://127.0.0.1:7890） */
@@ -159,6 +161,29 @@ export interface ModList {
   createdAt: number;
   updatedAt: number;
   note: string | null;
+}
+
+/** 保存加载顺序的结果 */
+export interface OrderSaveResult {
+  /** `addonlist.txt` 的完整路径（自建库没有这个文件，为 null） */
+  path: string | null;
+  /** 写进去的条目数 */
+  count: number;
+  /** 文件现在是不是只读 */
+  locked: boolean;
+}
+
+/** 应用一个清单的结果 */
+export interface ApplyListResult {
+  name: string;
+  /** 清单里启用上的 MOD 数 */
+  enabled: number;
+  /** 为了让清单成为独立的一份列表而关掉的库内 MOD 数 */
+  disabled: number;
+  /** 清单里有几个文件当前库里没有 */
+  missing: number;
+  path: string | null;
+  locked: boolean;
 }
 
 /** 调试窗口里的一行后台日志 */

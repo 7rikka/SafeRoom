@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { mockApi } from "./mock";
 import type {
+  ApplyListResult,
   AuthorEntry,
   AuthorFillResult,
   Bootstrap,
@@ -19,6 +20,7 @@ import type {
   ModEntry,
   ModDetail,
   ModList,
+  OrderSaveResult,
   PageDesc,
   ProbeResult,
   SavedImage,
@@ -640,6 +642,38 @@ export const api = {
       { libraryId: libraryId ?? null, id, files },
       () => mockApi.listPrune(id),
     ),
+
+  /** 把一个清单整份应用成当前加载列表（写 addonlist.txt，其余 MOD 关掉） */
+  listApply: (libraryId: string | null | undefined, id: string) =>
+    call<ApplyListResult>(
+      "lists_apply",
+      { libraryId: libraryId ?? null, id },
+      async () => ({
+        name: "演示清单",
+        enabled: 3,
+        disabled: 5,
+        missing: 0,
+        path: "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Left 4 Dead 2\\left4dead2\\addonlist.txt",
+        locked: true,
+      }),
+    ),
+
+  /* ---- 加载顺序 / addonlist.txt ---- */
+  /** 保存加载顺序并（按设置）把 addonlist.txt 设成只读 */
+  saveOrder: (libraryId: string | null | undefined, order: string[]) =>
+    call<OrderSaveResult>(
+      "mods_order_save",
+      { libraryId: libraryId ?? null, order },
+      async () => ({
+        path: "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Left 4 Dead 2\\left4dead2\\addonlist.txt",
+        count: order.length,
+        locked: true,
+      }),
+    ),
+
+  /** 打开 / 关掉 addonlist.txt 的只读保护 */
+  setAddonlistLock: (libraryId: string | null | undefined, lock: boolean) =>
+    call<boolean>("addonlist_lock_set", { libraryId: libraryId ?? null, lock }, async () => lock),
 
   /** 服务器刷新用的 SOCKS5 代理（空串清除） */
   setSocks5: (proxy: string) =>

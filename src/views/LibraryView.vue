@@ -48,6 +48,7 @@ const {
   saveUiPrefs,
   rename,
   reorder,
+  saveOrder,
   deleteMod,
   setTagFilter,
 } = useLibrary();
@@ -150,6 +151,33 @@ async function onRename(mod: ModEntry, title: string | null) {
 const dragEnabled = computed(
   () => priorityMode.value && !query.value.trim() && filter.value === "all" && tagFilter.value.length === 0,
 );
+
+const savingOrder = ref(false);
+
+/**
+ * 保存加载顺序：把整库顺序写进 `addonlist.txt` 并（按设置）锁成只读。
+ *
+ * 有筛选时列表里只有一部分 MOD，那就退回「按已记录的优先级」排全库顺序，
+ * 不能拿可见的那几行当整库顺序写下去。
+ */
+async function saveCurrentOrder() {
+  if (savingOrder.value) return;
+  savingOrder.value = true;
+  try {
+    const filtered =
+      !!query.value.trim() || filter.value !== "all" || tagFilter.value.length > 0;
+    const ordered = filtered
+      ? mods.value.slice().sort(
+          (a, b) =>
+            (a.priorityRank ?? Number.MAX_SAFE_INTEGER) -
+            (b.priorityRank ?? Number.MAX_SAFE_INTEGER),
+        )
+      : visibleMods.value.slice();
+    await saveOrder(ordered.map((m) => m.fileName));
+  } finally {
+    savingOrder.value = false;
+  }
+}
 
 /** 拖拽结果：表格给的已经是可见顺序，未筛选时它就是整库顺序 */
 async function onReorder(order: string[]) {
@@ -323,6 +351,20 @@ async function onDelete(mod: ModEntry) {
           <Icon name="arrowUp" :size="12" />
           调整加载顺序：靠上的先加载{{ isGameLibrary ? "，会同步写入 addonlist.txt" : "，仅影响安装到游戏时的顺序" }}
         </span>
+        <button
+          v-if="priorityMode"
+          class="btn btn-sm sub-save"
+          :disabled="savingOrder"
+          :title="
+            isGameLibrary
+              ? '把当前顺序写进 left4dead2/addonlist.txt，并按设置设为只读'
+              : '自建库没有 addonlist.txt，顺序只记在库内'
+          "
+          @click="saveCurrentOrder"
+        >
+          <Icon name="check" :size="12" />
+          {{ savingOrder ? "写入中…" : "保存顺序" }}
+        </button>
       </div>
 
       <div v-if="warnings.length" class="warn">
@@ -733,6 +775,13 @@ async function onDelete(mod: ModEntry) {
   gap: 5px;
   font-size: 11px;
   color: var(--warn-text);
+}
+
+/* 保存顺序：钉在提示条右侧，调完顺序顺手就能点 */
+.sub-save {
+  margin-left: auto;
+  gap: 5px;
+  flex: 0 0 auto;
 }
 
 .warn {

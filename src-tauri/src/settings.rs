@@ -78,6 +78,12 @@ pub struct Settings {
     pub notifications: bool,
     /// 安装到游戏 addons 的方式：`copy` / `hardlink` / `symlink`
     pub install_mode: String,
+    /// 把游戏库的 `addonlist.txt` 设成只读。
+    ///
+    /// 游戏退出时会把内存里的 addon 列表整个重写一遍，用户在这里调好的加载顺序
+    /// （谁先谁后）一关游戏就被冲掉；文件设成只读后游戏写不进去，顺序才能留住。
+    /// 本应用自己写之前会临时解除只读，写完再恢复。
+    pub addonlist_lock: bool,
     /// 标签显示语言：`zh`（中文） / `en`（原文）
     pub tag_lang: String,
     /// MOD 列表排序时优先用哪种名称：`original`（原文） / `custom`（自定义）
@@ -112,6 +118,8 @@ impl Default for Settings {
             download_via_proxy: true,
             notifications: true,
             install_mode: DEFAULT_INSTALL_MODE.to_string(),
+            // 保存过加载顺序的用户基本都是冲着「别被游戏改回去」来的，默认就锁
+            addonlist_lock: true,
             tag_lang: "zh".to_string(),
             name_priority: "original".to_string(),
             server_region: "asia".to_string(),
