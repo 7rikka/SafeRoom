@@ -3,7 +3,7 @@
  *
  * 作用：把 Steam 的 IGameServersService/GetServerList 代理由来。
  *   - Steam API key 只存在 Worker 的 Secret 里，客户端不再带 key
- *   - 列表边缘缓存 60s，多台设备共用一份 key、也不容易被刷配额
+ *   - 同一组参数的结果在边缘缓存 1 小时，多台设备共用一份 key、也不容易被刷配额
  *
  * 局限（别指望它能干的事）：
  *   - 它替代不了 key：GetServerList 本身就是 key 鉴权
@@ -25,6 +25,15 @@
 
 const UPSTREAM = "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
 const APP_ID = 550;
+
+/**
+ * 边缘缓存存活多久（秒）。同一个 region/limit 在这一小时内只真正打一次 Steam。
+ *
+ * 这个值同时决定两件事：缓存条目什么时候过期（Cache API 认响应头的 max-age），
+ * 以及客户端拿到的 `cache-control`。Steam 那边的配额和列表变化都很慢，一小时
+ * 足够；代价是人数字段最多旧一小时——要实时人数得客户端自己 A2S 查。
+ */
+const CACHE_TTL = 3600;
 
 /**
  * 只放行本应用：`SafeRoom/<版本>`。
@@ -93,8 +102,11 @@ export default {
     let filter = `\\appid\\${APP_ID}`;
     if (region !== 255) filter += `\\region\\${region}`;
 
-    // 缓存键故意不含 key：免得 API key 出现在边缘缓存的 URL 里
-    const cacheKey = new Request(`https://cache.internal/servers/${filter}/${limit}`);
+    // 缓存键用 region/limit 拼，故意不含 key：免得 API key 出现在边缘缓存的 URL 里。
+    // （别用 filter 拼：里面的反斜杠会被 URL 规范化成斜杠，日志里一串 //appid//550。）
+    const cacheKey = new Request(
+      `https://cache.internal/servers?appid=${APP_ID}&region=${region}&limit=${limit}`,
+    );
     const cache = caches.default;
 
     const hit = await cache.match(cacheKey);
@@ -128,8 +140,8 @@ export default {
       status: 200,
       headers: {
         "content-type": "application/json",
-        // 60s 对服务器列表足够新：人数变化本来就得靠客户端自己 A2S 刷
-        "cache-control": "public, max-age=60",
+        // 同时是缓存条目的 TTL：Cache API 按这个头算过期时间
+        "cache-control": `public, max-age=${CACHE_TTL}`,
         "x-saferoom-cache": "miss",
       },
     });
