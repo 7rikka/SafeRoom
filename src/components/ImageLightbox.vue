@@ -241,10 +241,14 @@ onBeforeUnmount(() => {
         <span v-if="count > 1" class="lb-pos">{{ index + 1 }} / {{ count }}</span>
         <span v-if="count > 1 && naturalText" class="lb-sep">·</span>
         <span v-if="naturalText" class="lb-dim">{{ naturalText }}</span>
-        <template v-if="bytesText">
-          <span class="lb-sep">·</span>
-          <span class="lb-size">{{ bytesText }}</span>
-        </template>
+        <!-- 文件大小要等 HEAD 回来（比图慢一两秒），直接蹦出来底栏会猛地变宽。
+             用 grid 的 0fr → 1fr 展开 + 淡入，宽度按内容自己算，不用猜数字。 -->
+        <span class="lb-size-wrap" :class="{ on: !!bytesText }">
+          <span class="lb-size-inner">
+            <span class="lb-sep">·</span>
+            <span class="lb-size">{{ bytesText }}</span>
+          </span>
+        </span>
         <button
           class="lb-save"
           :disabled="saving || failed"
@@ -476,6 +480,36 @@ onBeforeUnmount(() => {
 
 .lb-pos {
   color: rgba(255, 255, 255, 0.95);
+}
+
+/* 大小这块平时收成 0 宽（元素留着才有的可过渡）：
+   用 inline-grid 的 0fr → 1fr 做展开——列宽按内容自己算，
+   不像 max-width 那样得猜一个上限（猜大了就前几毫秒撞顶，看着仍是「蹦出来」）。
+   margin-left 抵掉父级的 gap，否则收起来也会空出 7px。 */
+.lb-size-wrap {
+  display: inline-grid;
+  grid-template-columns: 0fr;
+  overflow: hidden;
+  margin-left: -7px;
+  opacity: 0;
+  transition: grid-template-columns 0.3s cubic-bezier(0.25, 0.46, 0.45, 0.94),
+    opacity 0.24s ease, margin-left 0.3s ease;
+}
+
+.lb-size-wrap.on {
+  grid-template-columns: 1fr;
+  margin-left: 0;
+  opacity: 1;
+}
+
+/* 0fr 下这层被压成 0 宽，内容得自己裁住，不然会溢出到「保存」上 */
+.lb-size-inner {
+  min-width: 0;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
 }
 
 .lb-dim,
