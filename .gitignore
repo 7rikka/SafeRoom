@@ -20,6 +20,8 @@ shot-*.png
 shots/
 *.bak
 *.orig
+# CDP 探针脚本与截图，验证用，不进仓库
+.probe/
 
 # 凭据类文件（提交前钩子也会拦，这里再兜一层）
 .env
