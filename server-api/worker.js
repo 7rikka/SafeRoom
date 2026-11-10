@@ -11,10 +11,11 @@
  *   - 它只返回向 Steam 主服务器注册过的服，国内社区服很多不在里面
  *
  * 部署：
- *   wrangler secret put STEAM_KEY            # 必填，steamcommunity.com/dev/apikey
- *   wrangler secret put CLIENT_TOKEN         # 选填，设了客户端就得带 x-saferoom-token
- *   wrangler secret put MIN_CLIENT_VERSION   # 选填，如 0.0.1，低于它的客户端返回 426
+ *   wrangler secret put STEAM_KEY        # 必填，steamcommunity.com/dev/apikey
  *   wrangler deploy
+ *
+ * 网页部署：Workers & Pages → Create Worker → Deploy → Edit code 粘本文件
+ *           → Deploy → Settings → Variables and Secrets 加 STEAM_KEY（选 Secret）
  */
 
 const UPSTREAM = "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
@@ -24,38 +25,22 @@ const APP_ID = 550;
  * 只放行本应用：`SafeRoom/<版本>`。
  *
  * 这个格式在客户端是硬契约：`src-tauri/src/ua.rs` 的 `USER_AGENT` 常量拼出它，
- * 文件末尾的单测锁住形状。三处（ua.rs / 本文件 / 单测）要一起改。
+ * 那边末尾的单测锁住形状。两处要一起改。
  *
  * 为什么这么短：UA 里不带空格和括号，中间设备（CDN、代理、日志系统）就没机会
- * 改写或截断，正则也不用处理空白变体。代价是没法拿括号里的产品描述做二次判断，
- * 那点信息本来就靠不住（UA 谁都能抄）。
+ * 改写或截断，正则也不用处理空白变体。
  *
  * 为什么要这个 UA 而不是随便一个串：过掉 99% 的扫描器和爬虫（它们要不没 UA、
  * 要是 curl/python-requests/浏览器），省免费额度；日志里也能一眼看出是谁在拉。
- * 但记住 UA 是**客户端自己声明的**，能伪造——它是筛子不是门。
- * 真门是 CLIENT_TOKEN，以及（可选）MIN_CLIENT_VERSION 的版本闸门。
+ * 但记住 UA 是**客户端自己声明的**，能伪造——它是筛子不是门。真正的门只有
+ * Cloudflare 账号本身：别公开 worker 地址，发现被白嫖就换一个名字重新部署。
  */
-const UA_RE = /^SafeRoom\/(\d+\.\d+\.\d+[^\s]*)$/;
-
-/** `0.1.2` / `1.0.0-beta.1` 这类；逐段比数字，后缀不参与 */
-function isOlder(current, minimum) {
-  const num = (v) => (v.split(/[-+]/)[0] || "").split(".").map((p) => parseInt(p, 10) || 0);
-  const a = num(current);
-  const b = num(minimum);
-  const len = Math.max(a.length, b.length);
-  for (let i = 0; i < len; i += 1) {
-    const x = a[i] ?? 0;
-    const y = b[i] ?? 0;
-    if (x !== y) return x < y;
-  }
-  return false;
-}
+const UA_RE = /^SafeRoom\/\d+\.\d+\.\d+[^\s]*$/;
 
 const CORS = {
   // 客户端目前是 Rust 侧 ureq 发的请求，本来不需要 CORS；
   // 留着是为了以后从 WebView 直接 fetch 时不用再改 Worker。
   "access-control-allow-origin": "http://tauri.localhost",
-  "access-control-allow-headers": "x-saferoom-token",
   "access-control-max-age": "86400",
 };
 
@@ -94,9 +79,8 @@ export default {
 
     /* ---------- 1. UA 检查 ---------- */
     const ua = req.headers.get("user-agent") ?? "";
-    const matched = UA_RE.exec(ua);
 
-    if (!matched) {
+    if (!UA_RE.test(ua)) {
       // 用浏览器直接打开时给一句人话，省得以为 Worker 挂了
       if (/mozilla|chrome|safari|edg\//i.test(ua)) {
         return new Response(
@@ -109,28 +93,7 @@ export default {
       return json(403, { error: "unexpected user-agent" });
     }
 
-    /* ---------- 1.5 版本闸门（可选） ---------- */
-    const minVersion = env.MIN_CLIENT_VERSION;
-    if (minVersion && isOlder(matched[1], minVersion)) {
-      return json(426, {
-        error: "client too old",
-        min: minVersion,
-        got: matched[1],
-        hint: "旧版 SafeRoom 请先升级",
-      });
-    }
-
-    /* ---------- 2. 共享 token（可选） ---------- */
-    const expected = env.CLIENT_TOKEN;
-    if (expected) {
-      const got = req.headers.get("x-saferoom-token") ?? "";
-      // 长度先比，避免明显长的串走完整比较；这里不在乎时序泄露，够用就行
-      if (got.length !== expected.length || got !== expected) {
-        return json(403, { error: "bad token" });
-      }
-    }
-
-    /* ---------- 3. 查 Steam（带边缘缓存） ---------- */
+    /* ---------- 2. 查 Steam（带边缘缓存） ---------- */
     const { region, limit } = readParams(url);
     let filter = `\\appid\\${APP_ID}`;
     if (region !== 255) filter += `\\region\\${region}`;

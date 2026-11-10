@@ -3,10 +3,8 @@ main = "worker.js"
 # 用 wrangler 部署当天的日期即可，别写未来时间
 compatibility_date = "2026-11-10"
 
-# 全部配置走 secret，别写进这个文件（会进 git）：
+# 密钥只走 secret，别写进这个文件（会进 git）：
 #   wrangler secret put STEAM_KEY
-#   wrangler secret put CLIENT_TOKEN           # 选填
-#   wrangler secret put MIN_CLIENT_VERSION     # 选填
 #
 # 免费版每天 10 万次请求，60s 边缘缓存之后实际打给 Steam 的次数远低于此。
 # 想绑自己的域名就把下面两行注释打开（workers.dev 在国内时好时坏）：
