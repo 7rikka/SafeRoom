@@ -10,12 +10,14 @@
  *   - 它发不了 UDP：旧版 master 27011 查询和 A2S ping 都得客户端自己来
  *   - 它只返回向 Steam 主服务器注册过的服，国内社区服很多不在里面
  *
- * 部署：
- *   wrangler secret put STEAM_KEY        # 必填，steamcommunity.com/dev/apikey
- *   wrangler deploy
+ * 部署（只用网页控制台，不需要 wrangler / 不需要任何本地文件）：
+ *   1. dash.cloudflare.com → Workers & Pages → Create application
+ *      → Create Worker → 起个名字 → Deploy
+ *   2. Edit code → 清空默认代码 → 粘入本文件全文 → Deploy
+ *   3. Settings → Variables and Secrets → 加 STEAM_KEY（类型必须选 Secret）
+ *      值去 steamcommunity.com/dev/apikey 申请，域名随便填 localhost
  *
- * 网页部署：Workers & Pages → Create Worker → Deploy → Edit code 粘本文件
- *           → Deploy → Settings → Variables and Secrets 加 STEAM_KEY（选 Secret）
+ *   端点：https://<名字>.<你的子域>.workers.dev/servers?region=255&limit=200
  */
 
 const UPSTREAM = "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
