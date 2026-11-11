@@ -1443,8 +1443,19 @@ async function refreshDetail() {
 
 /* ---------- 收藏的服务器 ---------- */
 
+/**
+ * 列表页签：全部 / 收藏 / 已屏蔽 / 黑名单。
+ *
+ * 后两个都来自后端随行返回的 `blockedBy`，区别只在规则类型：
+ * - 「已屏蔽」是**规则顺手挡掉**的（地址 / 服务器名 / 地图），没有手动入口——
+ *   想挡某台就去「屏蔽」里加规则，列表跟着变，不维护第二份状态
+ * - 「黑名单」是**用户明确拉黑**的单台（kind = "black"），行内一键加删
+ *
+ * 仍然只有一份规则数据，所以「屏蔽列表」里改规则这里立刻跟着变，不存在两处状态要对齐。
+ */
+type ServerTab = "all" | "fav" | "shielded" | "black";
+const serverTab = ref<ServerTab>("all");
 const favorites = ref<string[]>([]);
-const favOnly = ref(false);
 const favBusy = ref(false);
 
 watch(
@@ -1466,9 +1477,48 @@ async function toggleFav(addr: string) {
   }
 }
 
-/** 列表里显示的行：收藏模式下用「收藏优先」的列表，离线收藏也占一行 */
+/**
+ * 已拉黑的地址集合（含只写 IP 的规则）。
+ *
+ * 「已屏蔽」和「黑名单」是两个互斥的列表：拉黑的服务器只该出现在黑名单里。
+ * `blockedBy` 已经是 black 优先（前后端同一套匹配顺序），这层是按规则再兜一次底——
+ * 万一某行还挂着上一版规则留下的普通命中，也不会让它同时出现在两处。
+ */
+const blackAddrs = computed(() => {
+  const rules = settings.value?.serverBlocks ?? [];
+  const set = new Set<string>();
+  for (const rule of rules) {
+    const value = rule.value.trim().toLowerCase();
+    if (rule.enabled && rule.kind === "black" && value) set.add(value);
+  }
+  return set;
+});
+
+/** 地址里的 IP 部分（`1.2.3.4:27015` → `1.2.3.4`），规则可能只写 IP */
+function ipOf(addr: string): string {
+  const text = addr.trim().toLowerCase();
+  return text.includes(":") ? text.slice(0, text.lastIndexOf(":")) : text;
+}
+
+const shieldedRows = computed(() =>
+  servers.value.filter((s) => {
+    if (!s.blockedBy || s.blockedBy.kind === "black") return false;
+    // 既然被明确拉黑，就不该再以「被规则屏蔽」的身份出现在另一个页签里
+    return !blackAddrs.value.has(s.addr.toLowerCase()) && !blackAddrs.value.has(ipOf(s.addr));
+  }),
+);
+const blackRows = computed(() => servers.value.filter((s) => s.blockedBy?.kind === "black"));
+const freeRows = computed(() => servers.value.filter((s) => !s.blockedBy));
+
+/** 页签上的数字 */
+const shieldedCount = computed(() => shieldedRows.value.length);
+const blackCount = computed(() => blackRows.value.length);
+
+/** 列表里显示的行：已屏蔽 / 黑名单 / 收藏 / 全部，各是同一批 servers 的不同切面 */
 function serverRows(): ServerInfo[] {
-  if (!favOnly.value) return servers.value;
+  if (serverTab.value === "shielded") return shieldedRows.value;
+  if (serverTab.value === "black") return blackRows.value;
+  if (serverTab.value === "all") return freeRows.value;
   return favorites.value.map(
     (addr) =>
       servers.value.find((s) => s.addr === addr) ?? {
@@ -1795,34 +1845,106 @@ async function saveBlocks(next: ServerBlockRule[]) {
 }
 
 /**
- * 列表里一键屏蔽：加一条「地址」规则，并立刻把这台从当前结果里拿掉。
+ * 拉黑：加一条 `kind = "black"` 的规则，只针对这一台。
  *
- * 先本地生效再落盘：屏蔽这种操作要的是「点完它就没了」的即时感；
- * 写失败再回滚，并把原因说出来（静默失败会让人以为按钮坏了）。
+ * 和屏蔽规则共用一张表，但类型分开：「已屏蔽」完全由规则推出来（改了规则列表立刻跟着变，
+ * 不存在手动「屏蔽某台」这种多余动作），「黑名单」只收这种明确点的拉黑。用户才能分清
+ * 「这批服是被规则连累的」还是「我亲手禁的」，撤销时也不会误删一条挡着几十台的规则。
  */
-async function blockServer(server: ServerInfo) {
+async function blacklistServer(server: ServerInfo) {
   const addr = server.addr.trim();
   const prev = blocks.value;
-  if (prev.some((r) => r.kind === "addr" && r.value.trim().toLowerCase() === addr.toLowerCase())) {
-    toast.info("这台已经在屏蔽列表里了");
+  const prevRows = servers.value;
+  if (
+    prev.some((r) => r.kind === "black" && r.value.trim().toLowerCase() === addr.toLowerCase())
+  ) {
+    toast.info("这台已经在黑名单里了");
     return;
   }
   const rule: ServerBlockRule = {
     id: `blk-${Date.now().toString(36)}`,
-    kind: "addr",
+    kind: "black",
     value: addr,
     enabled: true,
   };
   const next = [...prev, rule];
   if (settings.value) settings.value = { ...settings.value, serverBlocks: next };
-  servers.value = servers.value.filter((s) => s.addr !== addr);
+  servers.value = remark(prevRows, next);
   try {
     const saved = await api.setServerBlocks(next);
     if (settings.value) settings.value = { ...settings.value, serverBlocks: saved };
-    toast.success(`已屏蔽 ${server.name || addr}（可在「屏蔽」里改）`);
+    toast.success(`已拉黑 ${server.name || addr}（可在「黑名单」里移出）`);
   } catch (err) {
     if (settings.value) settings.value = { ...settings.value, serverBlocks: prev };
-    servers.value = [server, ...servers.value];
+    servers.value = prevRows;
+    toast.error(toMessage(err));
+  }
+}
+
+/**
+ * 前端版的 `block_hit`：判断某台服务器命中哪条规则。
+ *
+ * 撤销 / 追加规则后必须**对所有行重算一遍归属**，不能只把命中的那条清掉——
+ * 一台服常常同时被两条规则挡着（例如「名字包含无限火力」+「手动拉黑」），
+ * 删掉黑名单那条后它应该退回「已屏蔽」，而不是短暂地出现在「全部」里。
+ *
+ * 匹配口径和后端 `servers::block_hit` 保持一致：black 优先，name/map 按包含，
+ * addr 不带端口时按 IP 比。
+ */
+function matchRule(server: ServerInfo, rules: ServerBlockRule[]): ServerBlockRule | null {
+  const addr = server.addr.trim().toLowerCase();
+  const ip = addr.includes(":") ? addr.slice(0, addr.lastIndexOf(":")) : addr;
+  const name = (server.name || "").toLowerCase();
+  const map = (server.map || "").toLowerCase();
+  const hits = (rule: ServerBlockRule) => {
+    const value = rule.value.trim().toLowerCase();
+    if (!rule.enabled || !value) return false;
+    if (rule.kind === "name") return name.includes(value);
+    if (rule.kind === "map") return map.includes(value);
+    return value.includes(":") ? addr === value : ip === value || addr === value;
+  };
+  return (
+    rules.find((r) => r.enabled && r.kind === "black" && hits(r)) ??
+    rules.find((r) => r.enabled && r.kind !== "black" && hits(r)) ??
+    null
+  );
+}
+
+/** 按当前规则重算每一行的 `blockedBy`，页签归属随之更新 */
+function remark(rows: ServerInfo[], rules: ServerBlockRule[]): ServerInfo[] {
+  return rows.map((s) => ({ ...s, blockedBy: matchRule(s, rules) }));
+}
+
+/** 规则值的中文说明，列表里用来交代「为什么被挡」 */
+function blockReason(rule: ServerBlockRule): string {
+  const value = rule.value.trim() || "（空值）";
+  if (rule.kind === "black") return `手动拉黑 ${value}`;
+  if (rule.kind === "name") return `服务器名包含「${value}」`;
+  if (rule.kind === "map") return `地图包含「${value}」`;
+  return `地址 ${value}`;
+}
+
+/**
+ * 移出黑名单 = 删掉那条 `black` 规则。
+ *
+ * 只认 black：拉黑是一台一条，删掉不影响别人。规则型屏蔽（地址/名称/地图）不在这里撤销——
+ * 那些规则管着一批服务器，要改就去「屏蔽」弹窗改整条规则。
+ */
+async function unblacklistServer(server: ServerInfo) {
+  const rule = server.blockedBy;
+  if (!rule || rule.kind !== "black") return;
+  const prev = blocks.value;
+  const prevRows = servers.value;
+  const next = prev.filter((r) => r.id !== rule.id);
+  if (settings.value) settings.value = { ...settings.value, serverBlocks: next };
+  servers.value = remark(prevRows, next);
+  try {
+    const saved = await api.setServerBlocks(next);
+    if (settings.value) settings.value = { ...settings.value, serverBlocks: saved };
+    toast.success(`已移出黑名单：${server.name || server.addr}`);
+  } catch (err) {
+    if (settings.value) settings.value = { ...settings.value, serverBlocks: prev };
+    servers.value = prevRows;
     toast.error(toMessage(err));
   }
 }
@@ -2551,29 +2673,39 @@ async function blockServer(server: ServerInfo) {
             <div class="seg">
               <button
                 class="seg-btn"
-                :class="{ active: !favOnly }"
-                @click="favOnly = false"
+                :class="{ active: serverTab === 'all' }"
+                :title="`本次搜索到、没被任何规则挡住的服务器（${freeRows.length} 台）`"
+                @click="serverTab = 'all'"
               >
-                全部
+                全部 {{ freeRows.length || "" }}
               </button>
               <button
                 class="seg-btn"
-                :class="{ active: favOnly }"
+                :class="{ active: serverTab === 'fav' }"
                 @click="showFavorites"
               >
                 <Icon name="star" :size="12" /> 收藏 {{ favorites.length || "" }}
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: serverTab === 'shielded' }"
+                :title="`命中屏蔽规则、不进「全部」的服务器（本次 ${shieldedCount} 台）`"
+                @click="serverTab = 'shielded'"
+              >
+                <Icon name="shield" :size="12" /> 已屏蔽 {{ shieldedCount || "" }}
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: serverTab === 'black' }"
+                :title="`你明确拉黑的服务器（本次 ${blackCount} 台）`"
+                @click="serverTab = 'black'"
+              >
+                <Icon name="ban" :size="12" /> 黑名单 {{ blackCount || "" }}
               </button>
             </div>
             <select :value="region" class="input region" @change="onRegionChange">
               <option v-for="r in SERVER_REGIONS" :key="r.key" :value="r.key">{{ r.label }}</option>
             </select>
-            <button
-              class="btn btn-ghost btn-sm"
-              :title="blockedCount ? `${blockedCount} 条屏蔽规则生效中` : '管理屏蔽列表'"
-              @click="blockOpen = true"
-            >
-              <Icon name="shield" :size="13" /> 屏蔽 {{ blockedCount || "" }}
-            </button>
             <button class="btn btn-ghost btn-sm" :disabled="serverBusy" @click="browseServers">
               <Icon name="refresh" :size="14" :class="{ spin: serverBusy }" />
               {{ serverBusy ? "搜索中…" : "搜索" }}
@@ -2591,7 +2723,8 @@ async function blockServer(server: ServerInfo) {
           <button class="btn btn-ghost btn-sm" @click="queryManual">查询</button>
           <button class="btn btn-ghost btn-sm" @click="connect(manualAddr)">直连</button>
           <span v-if="servers.length" class="manual-count">
-            已获取 {{ servers.length }} 台服务器
+            已获取 {{ servers.length }} 台服务器<template v-if="shieldedCount || blackCount">
+              （已屏蔽 {{ shieldedCount }} · 黑名单 {{ blackCount }}）</template>
           </span>
         </div>
 
@@ -2631,10 +2764,27 @@ async function blockServer(server: ServerInfo) {
           </div>
         </div>
 
-        <div v-if="favOnly && !favorites.length" class="empty-mini">
+        <div v-if="serverTab === 'fav' && !favorites.length" class="empty-mini">
           <Icon name="star" :size="22" />
           <p>还没有收藏的服务器</p>
           <span class="faint">在列表里点星标就能收藏，下次直接从这里进服</span>
+        </div>
+
+        <div v-else-if="serverTab === 'shielded' && !shieldedRows.length" class="empty-mini">
+          <Icon name="shield" :size="22" />
+          <p>本次搜索没有被规则挡住的服务器</p>
+          <span class="faint">
+            这个列表完全由规则推出来：被地址 / 服务器名 / 地图规则命中的服务器
+            会自动出现在这里，并从「全部」里消失
+          </span>
+        </div>
+
+        <div v-else-if="serverTab === 'black' && !blackRows.length" class="empty-mini">
+          <Icon name="ban" :size="22" />
+          <p>黑名单还是空的</p>
+          <span class="faint">
+            在列表里点禁止图标是「明确拉黑」某一台，只有这种操作才会进这里
+          </span>
         </div>
 
         <div v-else-if="!rows.length && !serverBusy && !serverError" class="empty-mini">
@@ -2725,7 +2875,9 @@ async function blockServer(server: ServerInfo) {
             </button>
             <div class="server-name">
               <strong>{{ s.name || "（未响应）" }}</strong>
-              <i class="mono">{{ s.addr }}</i>
+              <i class="mono">
+                {{ s.addr }}<template v-if="s.blockedBy"> · {{ blockReason(s.blockedBy) }}</template>
+              </i>
             </div>
             <span class="mono map">{{ s.map || "—" }}</span>
             <span class="num">
@@ -2751,11 +2903,20 @@ async function blockServer(server: ServerInfo) {
             </span>
             <div class="row-actions">
               <button
-                class="shield"
-                title="屏蔽这台服务器（不再出现在搜索结果里）"
-                @click.stop="blockServer(s)"
+                v-if="s.blockedBy?.kind === 'black'"
+                class="shield ban stay"
+                title="移出黑名单"
+                @click.stop="unblacklistServer(s)"
               >
-                <Icon name="shield" :size="14" />
+                <Icon name="x" :size="16" />
+              </button>
+              <button
+                v-else
+                class="shield ban"
+                :title="s.blockedBy ? '改成明确拉黑（挪进「黑名单」）' : '拉黑这台（进「黑名单」）'"
+                @click.stop="blacklistServer(s)"
+              >
+                <Icon name="ban" :size="16" />
               </button>
               <button class="btn btn-primary btn-sm" @click.stop="connect(s.addr)">
                 <Icon name="play" :size="13" /> 进服
@@ -3681,7 +3842,7 @@ async function blockServer(server: ServerInfo) {
   padding: 0 12px;
 }
 
-/* 行尾两个动作：屏蔽 + 进服 */
+/* 行尾两个动作：拉黑 / 进服 */
 .row-actions {
   display: flex;
   align-items: center;
@@ -3689,20 +3850,25 @@ async function blockServer(server: ServerInfo) {
   gap: 6px;
 }
 
-/* 屏蔽：平时藏起来，鼠标移到行上才出现，免得每行都是两排按钮 */
+/* 拉黑：按钮做得比星标大一圈，这是行里最容易误点、也最需要看清的动作 */
 .shield {
   display: grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   color: var(--text-3);
   opacity: 0;
   transition: opacity 0.15s, color 0.15s, background 0.15s;
 }
 
 .server-row:hover .shield {
-  opacity: 0.7;
+  opacity: 0.8;
+}
+
+/* 黑名单里的「移出」常显：那是这个页签唯一的操作，藏起来就没人找得到撤销 */
+.shield.stay {
+  opacity: 0.85;
 }
 
 .shield:hover {

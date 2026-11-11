@@ -105,6 +105,11 @@ pub struct ServerInfo {
     pub pinged: bool,
     /// master 列表里带过来的信息（A2S 失败时也能显示地址）
     pub online: bool,
+    /// 命中的屏蔽规则（`None` = 正常显示）。
+    ///
+    /// 被挡的服务器**仍然返回**给前端，只是带着这条规则：直接在后端丢掉的话，
+    /// 「黑名单」页签就没东西可看，用户也说不清自己为什么搜不到某台服。
+    pub blocked_by: Option<ServerBlock>,
 }
 
 /// 服务器里的一个玩家（A2S_PLAYER）。
@@ -743,6 +748,8 @@ pub fn parse_info(buf: &[u8], addr: &str, ping: Duration) -> AppResult<ServerInf
         keywords,
         pinged: true,
         online: true,
+        // A2S 只回服务器自身的信息，屏蔽规则由 browse 在合并后统一判
+        blocked_by: None,
     })
 }
 
@@ -975,32 +982,37 @@ pub fn browse(
         ));
     }
 
-    // 先剔掉被屏蔽的再查 A2S：挡掉的服没必要再花 UDP 去问
+    // 命中规则的**不丢掉**：打上标记一起返回，前端「黑名单」页签要用它。
+    // 但 A2S 预算只花在没被挡的服上——挡掉的没必要再花一次 UDP 去问。
     let mut items: Vec<ServerInfo> = Vec::new();
     let mut blocked = 0usize;
     for row in &rows {
-        let info = info_from_json(row);
+        let mut info = info_from_json(row);
         if info.addr.is_empty() {
             continue;
         }
-        if is_blocked(&info, blocks) {
+        if let Some(rule) = block_hit(&info, blocks) {
             blocked += 1;
-            continue;
+            info.blocked_by = Some(rule.clone());
         }
         items.push(info);
     }
     if blocked > 0 {
-        crate::logs::info("servers", format!("屏蔽规则命中 {blocked} 台，已从列表剔除"));
+        crate::logs::info(
+            "servers",
+            format!("屏蔽规则命中 {blocked} 台，归入黑名单（仍返回给界面）"),
+        );
     }
     if items.is_empty() {
         return Err(AppError::other(
-            "这批服务器全被屏蔽规则挡住了。去「屏蔽列表」放宽一下规则",
+            "中转返回的条目都没有地址，没法查。换个区域再试一次",
         ));
     }
 
     // 接口不给延迟，靠 A2S 补：能通就用实时数据，不通就留接口数据（延迟显示为 —）。
     // 只探人数最多的前 PING_BUDGET 台（理由见常量注释），其余保持「没测到」。
-    let mut ranked: Vec<&ServerInfo> = items.iter().collect();
+    // 黑名单里的服不占预算：既然不看它们，就别让它们把名额吃掉。
+    let mut ranked: Vec<&ServerInfo> = items.iter().filter(|s| s.blocked_by.is_none()).collect();
     ranked.sort_by(|a, b| b.players.cmp(&a.players));
     let addrs: Vec<SocketAddr> = ranked
         .iter()
@@ -1010,9 +1022,10 @@ pub fn browse(
     crate::logs::info(
         "servers",
         format!(
-            "A2S 只测人数最多的 {} 台（列表共 {} 台）",
+            "A2S 只测人数最多的 {} 台（列表共 {} 台，其中黑名单 {} 台不参与）",
             addrs.len(),
-            items.len()
+            items.len(),
+            items.iter().filter(|s| s.blocked_by.is_some()).count()
         ),
     );
     let live = query_many(&addrs, 24);
@@ -1036,17 +1049,19 @@ pub fn browse(
         if probed.contains(&merged.addr) {
             merged.pinged = true;
         }
-        // 实时数据里名字/地图可能变了，规则得再判一次（例如按名字屏蔽的服改名）
-        if is_blocked(&merged, blocks) {
+        // 实时数据里名字/地图可能变了，规则得再判一次（例如按名字屏蔽的服改了名，
+        // 或者探测后才发现新名字命中规则），这一判同时决定它归「全部」还是「黑名单」
+        let was_blocked = merged.blocked_by.is_some();
+        merged.blocked_by = block_hit(&merged, blocks).cloned();
+        if merged.blocked_by.is_some() && !was_blocked {
             live_blocked += 1;
-            continue;
         }
         out.push(merged);
     }
     if live_blocked > 0 {
         crate::logs::info(
             "servers",
-            format!("实时数据里又有 {live_blocked} 台命中屏蔽规则"),
+            format!("实时数据里又有 {live_blocked} 台命中屏蔽规则，已归入黑名单"),
         );
     }
 
@@ -1108,20 +1123,26 @@ fn info_from_json(item: &serde_json::Value) -> ServerInfo {
             .map(|s| s.to_string()),
         pinged: false,
         online: true,
+        blocked_by: None,
     }
 }
 
-/// 命中任意一条**启用**的屏蔽规则就算屏蔽。
+/// 命中任意一条**启用**的屏蔽规则就算屏蔽，返回命中的那条规则。
 ///
+/// 返回整条规则而不只是 bool：界面上的「已屏蔽 / 黑名单」页签要告诉用户是被哪条规则
+/// 挡的，「移出」也得知道该删哪一条。
+///
+/// - `black`：人工拉黑的单台服务器，匹配方式和 `addr` 一样，但**优先级最高**——
+///   同一台服既命中自动规则又被拉黑时，返回 black 那条，界面才会把它算进「黑名单」。
 /// - `addr`：写全 `1.2.3.4:27015` 就精确比较；只写 `1.2.3.4`（不带冒号）时按 IP
 ///   比较，这个 IP 上所有端口一起挡。
 /// - `name` / `map`：不区分大小写的「包含」匹配。
 /// - 值是空串的规则直接跳过：一条空规则会把整张列表挡光，属于最容易犯的手误。
-pub fn is_blocked(server: &ServerInfo, blocks: &[ServerBlock]) -> bool {
+pub fn block_hit<'a>(server: &ServerInfo, blocks: &'a [ServerBlock]) -> Option<&'a ServerBlock> {
     let addr = server.addr.trim().to_ascii_lowercase();
     let name = server.name.to_ascii_lowercase();
     let map = server.map.to_ascii_lowercase();
-    blocks.iter().filter(|b| b.enabled).any(|rule| {
+    let hits = |rule: &ServerBlock| -> bool {
         let value = rule.value.trim().to_ascii_lowercase();
         if value.is_empty() {
             return false;
@@ -1140,7 +1161,17 @@ pub fn is_blocked(server: &ServerInfo, blocks: &[ServerBlock]) -> bool {
                 }
             }
         }
-    })
+    };
+    blocks
+        .iter()
+        .filter(|b| b.enabled && b.kind() == "black")
+        .find(|b| hits(b))
+        .or_else(|| {
+            blocks
+                .iter()
+                .filter(|b| b.enabled && b.kind() != "black")
+                .find(|b| hits(b))
+        })
 }
 
 /// 打中转用的 agent。
@@ -1271,23 +1302,69 @@ mod tests {
             keywords: None,
             pinged: false,
             online: true,
+            blocked_by: None,
         };
 
-        assert!(is_blocked(&server, &rules), "只写 IP 应挡住这个 IP 的所有端口");
+        assert!(block_hit(&server, &rules).is_some(), "只写 IP 应挡住这个 IP 的所有端口");
 
         server.addr = "1.2.3.40:27015".into();
-        assert!(!is_blocked(&server, &rules), "1.2.3.40 不该被 1.2.3.4 误伤");
+        assert!(block_hit(&server, &rules).is_none(), "1.2.3.40 不该被 1.2.3.4 误伤");
 
         server.addr = "5.6.7.8:27015".into();
         server.name = "【满级】娱乐服".into();
-        assert!(is_blocked(&server, &rules), "名字包含关键词应命中");
+        assert!(block_hit(&server, &rules).is_some(), "名字包含关键词应命中");
 
         server.name = "普通服".into();
         server.map = "c8m1_apartment".into();
-        assert!(!is_blocked(&server, &rules), "规则被禁用就不该生效");
+        assert!(block_hit(&server, &rules).is_none(), "规则被禁用就不该生效");
 
         server.map = "c1m1_hotel".into();
-        assert!(!is_blocked(&server, &[]), "没有规则就不屏蔽");
+        assert!(block_hit(&server, &[]).is_none(), "没有规则就不屏蔽");
+    }
+
+    /// 「已屏蔽」和「黑名单」是同一份规则里两种 kind，命中时人工拉黑优先。
+    #[test]
+    fn black_beats_generic_rules() {
+        let server = ServerInfo {
+            addr: "5.6.7.8:27015".into(),
+            name: "【满级】娱乐服".into(),
+            map: "c1m1_hotel".into(),
+            game: "left4dead2".into(),
+            players: 0,
+            max_players: 0,
+            bots: 0,
+            ping_ms: 0,
+            vac: false,
+            password: false,
+            version: "2.2.3.4".into(),
+            dedicated: "d".into(),
+            os: "l".into(),
+            keywords: None,
+            pinged: false,
+            online: true,
+            blocked_by: None,
+        };
+        let rules = vec![
+            ServerBlock {
+                id: "auto".into(),
+                kind: "name".into(),
+                value: "满级".into(),
+                enabled: true,
+            },
+            ServerBlock {
+                id: "manual".into(),
+                kind: "black".into(),
+                value: "5.6.7.8:27015".into(),
+                enabled: true,
+            },
+        ];
+
+        let hit = block_hit(&server, &rules).expect("两条规则都该命中");
+        assert_eq!(hit.id, "manual", "同时命中时应该归到人工拉黑那条");
+
+        let only_auto: Vec<ServerBlock> = rules.into_iter().filter(|r| r.kind != "black").collect();
+        let hit = block_hit(&server, &only_auto).expect("名字规则仍应命中");
+        assert_eq!(hit.kind, "name");
     }
 
     #[test]

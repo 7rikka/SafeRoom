@@ -45,6 +45,7 @@ export type IconName =
   | "chevronRight"
   | "filter"
   | "shield"
+  | "ban"
   | "star"
   | "file"
   | "copy";

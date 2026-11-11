@@ -45,7 +45,7 @@ pub struct LibraryEntry {
 pub struct ServerBlock {
     /// 前端生成的稳定 id（重新排序/删除时用它定位，不靠下标）
     pub id: String,
-    /// `addr` / `name` / `map`
+    /// `addr` / `name` / `map` / `black`
     pub kind: String,
     /// 匹配值：地址、服务器名片段、地图名片段
     pub value: String,

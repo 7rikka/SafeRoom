@@ -151,8 +151,11 @@ export interface Settings {
 /** 一条服务器屏蔽规则：命中就不出现在搜索结果里 */
 export interface ServerBlockRule {
   id: string;
-  /** addr = 按 IP/地址挡；name = 服务器名包含；map = 地图名包含 */
-  kind: "addr" | "name" | "map";
+  /**
+   * addr = 按 IP/地址挡；name = 服务器名包含；map = 地图名包含；
+   * black = 人工拉黑的单台服务器（匹配同 addr，但优先判定，归入「黑名单」页签）
+   */
+  kind: "addr" | "name" | "map" | "black";
   value: string;
   /** 关掉的规则留着不删，方便临时放行 */
   enabled: boolean;
@@ -610,6 +613,12 @@ export interface ServerInfo {
   /** 这次是否真的用 A2S 问过：false = 没问（延迟显示「—」），true + pingMs 0 = 问了没回应 */
   pinged: boolean;
   online: boolean;
+  /**
+   * 命中的屏蔽规则；有值时这台只在「黑名单」页签里出现，不进「全部」。
+   *
+   * 后端**不会**再把被屏蔽的服务器丢掉——否则用户根本看不到自己挡掉了什么。
+   */
+  blockedBy?: ServerBlockRule | null;
 }
 
 /* ---------------- VPK 工具箱 ---------------- */

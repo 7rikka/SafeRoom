@@ -21,6 +21,11 @@ const KINDS = [
   { key: "addr" as const, label: "地址", hint: "1.2.3.4 挡这个 IP 的所有端口；写全 1.2.3.4:27015 只挡这一台" },
   { key: "name" as const, label: "服务器名", hint: "名称里包含这段文字就挡（不分大小写）" },
   { key: "map" as const, label: "地图", hint: "地图名包含这段文字就挡，例如 c8m" },
+  {
+    key: "black" as const,
+    label: "黑名单",
+    hint: "手动拉黑的单台服务器，优先判定；只有列表里点禁止图标加入的才会是这一类",
+  },
 ];
 
 function placeholder(kind: string): string {
@@ -68,8 +73,8 @@ function submit() {
 
         <div class="body">
           <p class="tip">
-            命中的服务器不会出现在搜索结果里；收藏夹里已经有的照样能进。
-            规则不分大小写，按「包含」算，空值会被忽略。
+            命中的服务器不会出现在「全部」列表里：规则挡掉的归「已屏蔽」，手动拉黑的归「黑名单」。
+            收藏夹里已经有的照样能进。规则不分大小写，按「包含」算，空值会被忽略。
           </p>
 
           <div v-if="!draft.length" class="empty">
