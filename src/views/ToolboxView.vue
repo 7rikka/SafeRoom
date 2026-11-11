@@ -8,6 +8,7 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { SERVER_REGIONS } from "@/regions";
+import { CAMPAIGNS, normalizeMapName, officialMapOf } from "@/l4d2-maps";
 import ServerBlockDialog from "@/components/ServerBlockDialog.vue";
 import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
@@ -1573,6 +1574,15 @@ type PlayerFilter = (typeof PLAYER_FILTERS)[number]["key"];
 type PingFilter = (typeof PING_FILTERS)[number]["key"];
 type VacFilter = (typeof VAC_FILTERS)[number]["key"];
 
+/**
+ * 地图筛选的两个「档位」值：只看官方 / 只看第三方。
+ *
+ * 和具体地图名共用同一个 select 和同一个 `filterMap`，靠这两个不会跟地图名撞车的
+ * 哨兵值区分——这样切档位、选具体图、清除筛选都是同一套逻辑，不用多一个 ref。
+ */
+const MAP_SCOPE_OFFICIAL = "__official";
+const MAP_SCOPE_CUSTOM = "__custom";
+
 const filterMap = ref("");
 const filterPlayers = ref<PlayerFilter>("any");
 const filterPing = ref<PingFilter>("any");
@@ -1589,7 +1599,9 @@ function applySavedFilters() {
   const pick = <T extends string>(keys: readonly { key: T }[], raw: string, fallback: T): T =>
     keys.some((k) => k.key === raw) ? (raw as T) : fallback;
   restoringFilters = true;
-  filterMap.value = f.map ?? "";
+  // 存档里的地图名可能是旧的大小写写法（`C12m1_hilltop`），归一化后再塞回下拉，
+  // 否则 select 找不到匹配的 option 会显示成空白
+  filterMap.value = f.map ? normalizeMapName(f.map) : "";
   filterPlayers.value = pick(PLAYER_FILTERS, f.players, "any");
   filterPing.value = pick(PING_FILTERS, f.ping, "any");
   filterVac.value = pick(VAC_FILTERS, f.vac, "any");
@@ -1617,30 +1629,6 @@ watch([filterMap, filterPlayers, filterPing, filterVac], () => {
   });
 });
 
-/**
- * 官方战役编号 → 中文名。官方地图的命名是死的：`c<战役 1-14>m<关卡>_名字`，
- * 所以用「前缀像不像 cXmY_」就能把官方和第三方分开，不用维护几百张图的白名单。
- * c6/c7/c9/c11/c13 是移植/追加战役（短暂时刻、牺牲、坠机险途、死寂、冷流）。
- */
-const CAMPAIGNS: Record<number, string> = {
-  1: "死亡中心",
-  2: "黑色狂欢节",
-  3: "沼泽激战",
-  4: "暴风骤雨",
-  5: "教区",
-  6: "短暂时刻",
-  7: "牺牲",
-  8: "毫不留情",
-  9: "坠机险途",
-  10: "死亡丧钟",
-  11: "寂静时分",
-  12: "血腥收获",
-  13: "刺骨寒溪",
-  14: "临死一搏",
-};
-
-const OFFICIAL_MAP_RE = /^c(1[0-4]|[1-9])m(\d{1,2})_/i;
-
 interface MapOption {
   map: string;
   n: number;
@@ -1651,29 +1639,34 @@ interface MapGroup {
 }
 
 /**
- * 地图选项：从当前列表现算（不写死 map 白名单），再分成
- * 「官方 · 战役名」若干组 + 「第三方地图」一组，官方在前。
+ * 地图选项：从当前列表现算，再分成「官方 · 战役名」若干组 + 「第三方地图」一组，官方在前。
+ *
+ * 官方判定查的是 `l4d2-maps.ts` 里的白名单（Valve 官方 14 个战役 57 张图），
+ * 不是「前缀像 cXmY_」——`c1m3_pre` 这类开发期残留图套着官方前缀，前缀匹配会把
+ * 它塞进死亡中心。
  */
 const mapGroups = computed<MapGroup[]>(() => {
+  // key 用归一化名：有的服把同一张图报成 `C12m1_hilltop`，不合并会在下拉里出现两个
+  // 长得一样的选项、台数还各自算一半
   const count = new Map<string, number>();
   for (const s of servers.value) {
     if (!s.map) continue;
-    count.set(s.map, (count.get(s.map) ?? 0) + 1);
+    const key = normalizeMapName(s.map);
+    if (!key) continue;
+    count.set(key, (count.get(key) ?? 0) + 1);
   }
 
   const official = new Map<number, (MapOption & { stage: number })[]>();
   const custom: MapOption[] = [];
   for (const [map, n] of count) {
-    const hit = OFFICIAL_MAP_RE.exec(map);
+    const hit = officialMapOf(map);
     if (!hit) {
       custom.push({ map, n });
       continue;
     }
-    const campaign = Number(hit[1]);
-    const stage = Number(hit[2]);
-    const list = official.get(campaign) ?? [];
-    list.push({ map, n, stage });
-    official.set(campaign, list);
+    const list = official.get(hit.campaign) ?? [];
+    list.push({ map, n, stage: hit.stage });
+    official.set(hit.campaign, list);
   }
 
   const groups: MapGroup[] = [];
@@ -1704,7 +1697,13 @@ function clearFilters() {
 }
 
 function matchesFilter(s: ServerInfo): boolean {
-  if (filterMap.value && s.map !== filterMap.value) return false;
+  if (filterMap.value === MAP_SCOPE_OFFICIAL) {
+    if (!officialMapOf(s.map)) return false;
+  } else if (filterMap.value === MAP_SCOPE_CUSTOM) {
+    if (officialMapOf(s.map)) return false;
+  } else if (filterMap.value && normalizeMapName(s.map) !== normalizeMapName(filterMap.value)) {
+    return false;
+  }
 
   switch (filterPlayers.value) {
     // 空服：一个人都没有（有 bot 也算无人游玩，bot 不是人）
@@ -2832,6 +2831,8 @@ async function unblacklistServer(server: ServerInfo) {
           <Icon name="filter" :size="13" class="filter-mark" />
           <select v-model="filterMap" class="input f-map" title="按地图筛选（官方 / 第三方分组）">
             <option value="">全部地图</option>
+            <option :value="MAP_SCOPE_OFFICIAL">只看官方图</option>
+            <option :value="MAP_SCOPE_CUSTOM">只看第三方图</option>
             <optgroup v-for="g in mapGroups" :key="g.label" :label="g.label">
               <option v-for="m in g.maps" :key="m.map" :value="m.map">
                 {{ m.map }}（{{ m.n }}）
