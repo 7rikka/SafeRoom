@@ -1743,6 +1743,14 @@ type SortField = "name" | "map" | "players" | "ping";
 const sortField = ref<SortField | null>(null);
 const sortDir = ref<"asc" | "desc">("asc");
 
+/**
+ * 最近一次刷新里「问了但没人应」的地址。
+ *
+ * 这些服不管当前按哪列、哪个方向排，都固定沉到列表末尾——让一排「无响应」
+ * 混在活服中间，等于白刷新一次。重新搜索时清空。
+ */
+const deadAddrs = ref<Set<string>>(new Set());
+
 /** 点同一列切换升降序；换列时给个合理初值（人数从多到少，其他从少到多/正序） */
 function toggleSort(field: SortField) {
   if (sortField.value !== field) {
@@ -1757,12 +1765,12 @@ function sortIcon(field: SortField) {
   return sortField.value === field ? (sortDir.value === "asc" ? "arrowUp" : "arrowDown") : null;
 }
 
-const visibleRows = computed(() => {
-  const list = rows.value.filter(matchesFilter);
+/** 按当前表头排序；不排就原样返回（browse 已按人数给了一版默认序） */
+function sortRows(input: ServerInfo[]): ServerInfo[] {
   const field = sortField.value;
-  if (!field) return list;
+  if (!field) return input;
   const dir = sortDir.value === "asc" ? 1 : -1;
-  return [...list].sort((a, b) => {
+  return [...input].sort((a, b) => {
     switch (field) {
       case "name":
         return dir * (a.name || "").localeCompare(b.name || "", "zh-Hans-CN");
@@ -1784,20 +1792,108 @@ const visibleRows = computed(() => {
         return 0;
     }
   });
+}
+
+/**
+ * 筛选 + 排序后的完整列表。
+ *
+ * 无响应的那些单独成段拼在最后：刷新完想找「还有谁活着」，眼睛不该被一片
+ * 「无响应」挡在半路上，所以它们连升降序都不参与，固定沉底。
+ */
+const visibleRows = computed(() => {
+  const list = rows.value.filter(matchesFilter);
+  const dead = deadAddrs.value;
+  if (!dead.size) return sortRows(list);
+  const alive: ServerInfo[] = [];
+  const gone: ServerInfo[] = [];
+  for (const s of list) (dead.has(s.addr) ? gone : alive).push(s);
+  return [...sortRows(alive), ...sortRows(gone)];
 });
 
 /** 当前真正渲染的行（分页后面那段等点「显示更多」再给） */
 const pageRows = computed(() => visibleRows.value.slice(0, shownRows.value));
 const moreRows = computed(() => Math.max(0, visibleRows.value.length - shownRows.value));
 
+/** 刷新当前列表（本页那几十台）的时候置 true，按钮据此禁用 */
+const refreshBusy = ref(false);
+
+/** 刚刷新出数据的那几行：闪一下浅绿，让「这次真取到新数据了」看得见 */
+const flashAddrs = ref<Set<string>>(new Set());
+let flashTimer: ReturnType<typeof setTimeout> | undefined;
+
+function flashRows(addrs: Set<string>) {
+  if (flashTimer) clearTimeout(flashTimer);
+  flashAddrs.value = new Set();
+  if (!addrs.size) return;
+  // 下一拍再加回去：连续刷新时 class 得先摘掉，浏览器才会重播动画
+  setTimeout(() => {
+    flashAddrs.value = addrs;
+    flashTimer = setTimeout(() => {
+      flashAddrs.value = new Set();
+    }, 1100);
+  }, 16);
+}
+
+/**
+ * 刷新当前列表内服务器的实时信息。
+ *
+ * 只重查 A2S（人数 / 地图 / 延迟），不重新走中转拉 master 列表——后者要十几秒，
+ * 而「刷新」想知道的往往只是「这几台还活着吗、现在几个人」。
+ *
+ * 范围限定当前页：一次搜索可能几千台，全量重探按并发 8 要几分钟；想刷更多就点
+ * 「再显示 N 台」把行放出来再刷。刷新完顺手用 `remark()` 重算规则命中——
+ * 服务器改名/换图后归属可能变，这样「已屏蔽 / 黑名单」不会留着旧判定。
+ */
+async function refreshRows() {
+  if (refreshBusy.value) return;
+  const targets = pageRows.value.map((s) => s.addr);
+  if (!targets.length) {
+    toast.info("当前列表是空的，先搜索一批服务器");
+    return;
+  }
+  refreshBusy.value = true;
+  const started = performance.now();
+  try {
+    // 32 并发：200 台的整页刷新从 ~17 秒压到 4 秒上下；A2S 是 UDP，不怕开大
+    // allowEmpty：整页都挂了也算刷新成功，界面要把每行标成「无响应」并沉底
+    const fresh = await api.queryServers(targets, 32, true);
+    const byAddr = new Map(fresh.map((s) => [s.addr, s]));
+    const asked = new Set(targets);
+    const dead = new Set<string>();
+    const merged = servers.value.map((s) => {
+      const hit = byAddr.get(s.addr);
+      if (hit) return { ...hit, blockedBy: s.blockedBy };
+      // 问了没人应：后端只返回有回应的，没回应的会从 fresh 里消失。
+      // 这里必须自己把状态改掉——否则这一行还挂着上次的延迟和人数，
+      // 用户会以为「刷新没用」。名字/地图留着，不然行里只剩个 IP 认不出是谁。
+      if (!asked.has(s.addr)) return s;
+      dead.add(s.addr);
+      return { ...s, pingMs: 0, pinged: true, online: false, bots: 0 };
+    });
+    deadAddrs.value = dead;
+    servers.value = remark(merged, blocks.value);
+    flashRows(new Set(fresh.filter((s) => s.pingMs > 0).map((s) => s.addr)));
+    const secs = (performance.now() - started) / 1000;
+    const alive = fresh.filter((s) => s.pingMs > 0).length;
+    toast.success(
+      `刷新了本页 ${targets.length} 台 · 用时 ${secs.toFixed(1)}s · ${alive} 台有响应` +
+        (dead.size > 0 ? `，${dead.size} 台无响应（已排到列表最后）` : ""),
+    );
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    refreshBusy.value = false;
+  }
+}
+
 // 换筛选条件或换排序都等于换了一份列表，分页从头开始，别让人滚在第三页看不见开头
-watch([filterMap, filterPlayers, filterPing, filterVac, sortField, sortDir], () => {
+watch([filterMap, filterPlayers, filterPing, filterVac, sortField, sortDir, serverTab], () => {
   shownRows.value = ROWS_PER_PAGE;
 });
 
 /** 切到收藏时，把当前列表里没有的收藏地址补查一次 */
 async function showFavorites() {
-  favOnly.value = true;
+  serverTab.value = "fav";
   const missing = favorites.value.filter((a) => !servers.value.some((s) => s.addr === a));
   if (!missing.length) return;
   favBusy.value = true;
@@ -2752,8 +2848,34 @@ async function unblacklistServer(server: ServerInfo) {
           <button v-if="filterActive" class="f-clear" title="清除全部筛选" @click="clearFilters">
             <Icon name="x" :size="11" /> 清除
           </button>
-          <span v-if="filterActive" class="f-count">
-            {{ visibleRows.length }} / {{ rows.length }} 台
+          <!-- 右侧一组：筛选条数 + 规则 + 刷新当前列表 -->
+          <span class="f-right">
+            <span v-if="filterActive" class="f-count">
+              {{ visibleRows.length }} / {{ rows.length }} 台
+            </span>
+            <!-- 规则只在「已屏蔽」页签露出：那里才是「为什么被挡、怎么改规则」的地方，
+                 在「全部」摆着只会让人以为它能筛什么 -->
+            <button
+              v-if="serverTab === 'shielded'"
+              class="f-refresh"
+              :title="
+                blockedCount
+                  ? `${blockedCount} 条屏蔽规则生效中，点此编辑`
+                  : '管理屏蔽规则（按地址 / 服务器名 / 地图）'
+              "
+              @click="blockOpen = true"
+            >
+              <Icon name="shield" :size="12" /> 规则 {{ blockedCount || "" }}
+            </button>
+            <button
+              class="f-refresh"
+              :disabled="refreshBusy"
+              :title="`重新探测本页 ${pageRows.length} 台的延迟 / 人数 / 地图（不重新拉列表）`"
+              @click="refreshRows"
+            >
+              <Icon name="refresh" :size="12" :class="{ spin: refreshBusy }" />
+              {{ refreshBusy ? "刷新中…" : "刷新" }}
+            </button>
           </span>
         </div>
 
@@ -2861,6 +2983,7 @@ async function unblacklistServer(server: ServerInfo) {
             :class="{
               offline: !s.online || !s.name || s.name === '（未响应）',
               picking: detail?.info.addr === s.addr,
+              flash: flashAddrs.has(s.addr),
             }"
             title="点击查看服务器详情"
             @click="openDetail(s.addr)"
@@ -3782,10 +3905,42 @@ async function unblacklistServer(server: ServerInfo) {
 }
 
 .f-count {
-  margin-left: auto;
   font-size: 11px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+}
+
+/* 筛选条右端：条数 + 规则 + 刷新按钮成组，整组靠右 */
+.f-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.f-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 11.5px;
+  transition: border-color 0.15s, color 0.15s, opacity 0.15s;
+}
+
+.f-refresh:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* 刷新中禁用：既防重复点击，也给一个「正在忙」的视觉反馈 */
+.f-refresh:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .f-clear {
@@ -3997,6 +4152,21 @@ async function unblacklistServer(server: ServerInfo) {
 
 .server-row:hover {
   background: var(--hover);
+}
+
+/* 刷新成功那一行闪一下浅绿：这是「刚刚取到新数据」的唯一即时反馈，
+   动画跑完自动回到常规背景（1.1s 够看见又不至于一直绿着） */
+@keyframes row-flash-ok {
+  from {
+    background: rgba(63, 185, 80, 0.22);
+  }
+  to {
+    background: rgba(63, 185, 80, 0);
+  }
+}
+
+.server-row.flash {
+  animation: row-flash-ok 1.1s ease-out;
 }
 
 /* 窄窗口先砍「地图」列：这一列最长又最不重要，砍掉后名称列才有呼吸空间 */

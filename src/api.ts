@@ -598,8 +598,16 @@ export const api = {
       mockApi.browseServers(region),
     ),
 
-  queryServers: (addrs: string[]) =>
-    call<ServerInfo[]>("servers_query", { addrs }, () => mockApi.queryServers(addrs)),
+  /**
+   * 批量查 A2S。
+   *
+   * `allowEmpty` 给「刷新列表」用：整批都没回应时返回空数组（= 全挂了，是有效结论），
+   * 而不是抛错。单地址查询别开它——用户要的是「这个地址没回应」的明确提示。
+   */
+  queryServers: (addrs: string[], concurrency?: number, allowEmpty?: boolean) =>
+    call<ServerInfo[]>("servers_query", { addrs, concurrency, allowEmpty }, () =>
+      mockApi.queryServers(addrs),
+    ),
 
   /** 给已下载但没存标题的工坊 MOD 补标题，返回补上的数量 */
   backfillTitles: (libraryId?: string | null) =>

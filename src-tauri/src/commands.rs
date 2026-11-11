@@ -2513,8 +2513,18 @@ pub async fn server_detail(addr: String) -> AppResult<ServerDetail> {
 }
 
 #[tauri::command]
-pub async fn servers_query(addrs: Vec<String>) -> AppResult<Vec<ServerInfo>> {
+pub async fn servers_query(
+    addrs: Vec<String>,
+    // 并发线程数：单地址查询用默认 8，列表批量刷新可以传大一些（内部 clamp 到 32）
+    concurrency: Option<usize>,
+    // 全军覆没时是否当成正常结果返回空列表。
+    // 单地址查询要报错（用户得知道这次没问到）；列表刷新则相反——「这一页都挂了」
+    // 是有效结论，界面要把这些行标成「无响应」并沉底，报错反而丢了这份信息。
+    allow_empty: Option<bool>,
+) -> AppResult<Vec<ServerInfo>> {
+    let lenient = allow_empty.unwrap_or(false);
     logs::info("servers", format!("查询服务器列表 · {}", addrs.join(", ")));
+    let threads = concurrency.unwrap_or(8).clamp(1, 32);
     tauri::async_runtime::spawn_blocking(move || {
         let parsed: Vec<std::net::SocketAddr> = addrs
             .iter()
@@ -2529,9 +2539,12 @@ pub async fn servers_query(addrs: Vec<String>) -> AppResult<Vec<ServerInfo>> {
         if parsed.is_empty() {
             return Err(AppError::InvalidPath("没有有效的服务器地址".to_string()));
         }
-        let list = servers::query_many(&parsed, 8);
+        let list = servers::query_many(&parsed, threads);
         if list.is_empty() {
             logs::warn("servers", "所有地址都没有回应");
+            if lenient {
+                return Ok(list);
+            }
             return Err(AppError::other(
                 "这些地址都没有回应（可能已关闭，或 UDP 27015 被防火墙拦了）",
             ));
