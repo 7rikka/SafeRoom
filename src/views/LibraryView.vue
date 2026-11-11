@@ -678,7 +678,7 @@ async function onDelete(mod: ModEntry) {
           <span class="chip-name">{{ f.name }}</span>
           <span class="chip-count">{{ folderCounts[f.id] ?? 0 }}</span>
         </button>
-        <p class="folders-tip faint">虚拟分组：只记归属，不移动文件</p>
+        <p class="folders-tip faint">文件夹：只记归属，不移动文件</p>
       </div>
 
       <!-- 已选标签 / 优先级编辑提示 -->

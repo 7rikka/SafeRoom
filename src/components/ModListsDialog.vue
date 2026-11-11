@@ -569,8 +569,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
               </li>
             </ul>
 
-            <button class="btn btn-ghost btn-sm rail-import" @click="mode = 'import'">
-              <Icon name="download" :size="13" /> 导入分享码
+            <button
+              class="btn btn-ghost btn-sm rail-import"
+              title="粘贴分享码导入清单"
+              @click="mode = 'import'"
+            >
+              <Icon name="download" :size="13" /> 导入
             </button>
           </aside>
 
