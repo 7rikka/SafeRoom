@@ -305,6 +305,17 @@ select {
   background-clip: content-box;
 }
 
+/*
+ * 滚动条槽常驻。
+ *
+ * 视图容器都是 overflow-y: auto：内容一超过一屏就多出 10px 滚动条，整页内容横向
+ * 缩一下；切页签/换筛选又缩回去，画面就在那儿抖。预留槽位后有没有滚动条都占同样的
+ * 宽度，位置再也不动。
+ */
+.view {
+  scrollbar-gutter: stable;
+}
+
 /* ---------- 通用控件 ---------- */
 
 .btn {
