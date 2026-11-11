@@ -26,7 +26,20 @@ const emit = defineEmits<{ (e: "close"): void }>();
 defineOptions({ inheritAttrs: false });
 
 const rootEl = ref<HTMLElement | null>(null);
-const pos = ref({ left: props.x, top: props.y });
+
+/**
+ * 界面字号用的是 `html { zoom }`（0.9~1.25）。`position: fixed` 的 left/top 会被
+ * zoom 再乘一次，而 `clientX/clientY`、`getBoundingClientRect()` 是视觉坐标，
+ * 两者不在同一坐标系——直接把 clientX 写进 left，缩放越大菜单离指针越远
+ * （125% 时右下各偏 1/4 屏）。所以统一先除以 zoom 折算回布局坐标，
+ * 视口尺寸同理。跟 TagFilterPopover 是同一套处理。
+ */
+function uiZoom(): number {
+  const z = Number.parseFloat(getComputedStyle(document.documentElement).zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
+
+const pos = ref({ left: props.x / uiZoom(), top: props.y / uiZoom() });
 /** 当前展开的子菜单：父项 key + 它在屏幕上的锚点 */
 const openSub = ref<{ key: string; left: number; top: number } | null>(null);
 const subEl = ref<HTMLElement | null>(null);
@@ -36,13 +49,49 @@ const visible = computed(() => props.items.filter((i) => i.divider || !i.disable
 function clamp() {
   const el = rootEl.value;
   if (!el) return;
+  const zoom = uiZoom();
   const rect = el.getBoundingClientRect();
-  let left = props.x;
-  let top = props.y;
+  const width = rect.width / zoom;
+  const height = rect.height / zoom;
+  const vw = window.innerWidth / zoom;
+  const vh = window.innerHeight / zoom;
   const pad = 6;
-  if (left + rect.width > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - pad - rect.width);
-  if (top + rect.height > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - pad - rect.height);
+  let left = props.x / zoom;
+  let top = props.y / zoom;
+  if (left + width > vw - pad) left = Math.max(pad, vw - pad - width);
+  if (top + height > vh - pad) top = Math.max(pad, vh - pad - height);
   pos.value = { left, top };
+}
+
+/** 子菜单锚点：贴着父项右侧，超出视口就翻到左侧（同样要折算 zoom） */
+function anchorSub(item: ContextMenuItem, target: DOMRect) {
+  const zoom = uiZoom();
+  const vw = window.innerWidth / zoom;
+  const vh = window.innerHeight / zoom;
+  const width = 208;
+  let left = target.right / zoom - 2;
+  if (left + width > vw - 6) left = Math.max(6, target.left / zoom - width + 2);
+  // 顶部先跟父项对齐，越界与否等渲染出来量到真实高度再收（见 fitSub）
+  openSub.value = { key: item.key, left, top: Math.min(target.top / zoom - 4, vh - 80) };
+}
+
+/** 子菜单渲染后按真实高度兜底：贴着底边就往上提，别让最后几项掉出视口 */
+function fitSub() {
+  const el = subEl.value;
+  const sub = openSub.value;
+  if (!el || !sub) return;
+  const zoom = uiZoom();
+  const height = el.getBoundingClientRect().height / zoom;
+  const vh = window.innerHeight / zoom;
+  const pad = 6;
+  if (sub.top + height > vh - pad) sub.top = Math.max(pad, vh - pad - height);
+}
+
+/** 先按父项位置摆，再量尺寸修正——否则只能靠猜一个「大概 240px」的高度 */
+async function showSub(item: ContextMenuItem, target: DOMRect) {
+  anchorSub(item, target);
+  await nextTick();
+  fitSub();
 }
 
 function openSubmenu(item: ContextMenuItem, event: MouseEvent) {
@@ -50,19 +99,18 @@ function openSubmenu(item: ContextMenuItem, event: MouseEvent) {
     openSub.value = null;
     return;
   }
-  const target = (event.currentTarget as HTMLElement).getBoundingClientRect();
-  // 子菜单默认贴着父项右侧，超出视口就翻到左侧
-  const width = 208;
-  let left = target.right - 2;
-  if (left + width > window.innerWidth - 6) left = Math.max(6, target.left - width + 2);
-  openSub.value = { key: item.key, left, top: Math.min(target.top - 4, window.innerHeight - 240) };
+  void showSub(item, (event.currentTarget as HTMLElement).getBoundingClientRect());
 }
 
-async function pick(item: ContextMenuItem) {
+function pick(item: ContextMenuItem) {
   if (item.divider || item.disabled) return;
   if (item.children?.length) return;
-  await item.action?.();
+  // 先关菜单再干活：有些 action 会当场弹对话框（新建文件夹、重命名…），
+  // 等它 resolve 才关的话菜单会一直挂在对话框后面。原生菜单也是点完就消失。
   emit("close");
+  void Promise.resolve(item.action?.()).catch((err) => {
+    console.error("[context-menu] action failed", err);
+  });
 }
 
 function onDocPointer(event: PointerEvent) {
@@ -82,14 +130,7 @@ function onKey(event: KeyboardEvent) {
     const item = visible.value.find((i) => i.children?.length);
     if (item) {
       const el = rootEl.value?.querySelector<HTMLElement>(`[data-key="${item.key}"]`);
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        openSub.value = {
-          key: item.key,
-          left: rect.right - 2,
-          top: Math.min(rect.top - 4, window.innerHeight - 240),
-        };
-      }
+      if (el) void showSub(item, el.getBoundingClientRect());
     }
   }
 }
@@ -157,19 +198,22 @@ const subItems = computed(() => {
       role="menu"
       @contextmenu.prevent
     >
-      <button
-        v-for="item in subItems"
-        :key="item.key"
-        class="ctx-item"
-        :class="{ danger: item.danger, off: item.disabled }"
-        role="menuitem"
-        :disabled="item.disabled"
-        @click="pick(item)"
-      >
-        <Icon v-if="item.icon" :name="item.icon" :size="14" class="ctx-icon" />
-        <span class="ctx-label">{{ item.label }}</span>
-        <span v-if="item.hint" class="ctx-hint">{{ item.hint }}</span>
-      </button>
+      <!-- 子菜单也要走 divider 分支：直接 v-for 渲染成 button，分隔线会变成一条 30px 的空白 -->
+      <template v-for="item in subItems" :key="item.key">
+        <div v-if="item.divider" class="ctx-divider" role="separator" />
+        <button
+          v-else
+          class="ctx-item"
+          :class="{ danger: item.danger, off: item.disabled }"
+          role="menuitem"
+          :disabled="item.disabled"
+          @click="pick(item)"
+        >
+          <Icon v-if="item.icon" :name="item.icon" :size="14" class="ctx-icon" />
+          <span class="ctx-label">{{ item.label }}</span>
+          <span v-if="item.hint" class="ctx-hint">{{ item.hint }}</span>
+        </button>
+      </template>
     </div>
   </Teleport>
 </template>
