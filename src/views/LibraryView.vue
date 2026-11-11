@@ -98,6 +98,17 @@ async function refreshLists() {
   }
 }
 
+/**
+ * 关掉清单弹窗时重新拉一次清单。
+ *
+ * 弹窗里能新建 / 导入 / 改名 / 删清单，而右键菜单「添加到清单」用的是本视图这一份
+ * `lists`——不重新拉就还是打开弹窗前的旧名单，新导入的清单在菜单里根本找不到。
+ */
+async function closeListsDialog() {
+  showLists.value = false;
+  await refreshLists();
+}
+
 onMounted(() => void refreshLists());
 watch(() => activeLibrary.value?.id, () => void refreshLists());
 
@@ -862,7 +873,7 @@ async function onDelete(mod: ModEntry) {
       :library-id="activeLibrary?.id ?? null"
       :library-name="activeLibrary?.name ?? '当前库'"
       :mods="mods"
-      @close="showLists = false"
+      @close="closeListsDialog"
     />
 
     <ContextMenu
