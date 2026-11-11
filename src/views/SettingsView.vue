@@ -160,6 +160,12 @@ const updateChannelHint = computed(
 
 /** 更新地址输入框（防抖没必要，点保存才落盘，免得边打边发请求） */
 const updateUrlDraft = ref("");
+/**
+ * 声明必须排在下面那个 `watch(..., { immediate: true })` **之前**：
+ * immediate 回调在 setup 期间立刻执行，读到后面的 ref 就是 TDZ
+ * （`Cannot access 'x' before initialization`，整个应用白屏）。
+ */
+const editingUpdateUrl = ref(false);
 
 watch(
   () => updatePrefs.value.url,
@@ -168,7 +174,6 @@ watch(
   },
   { immediate: true },
 );
-const editingUpdateUrl = ref(false);
 
 async function onPickUpdateChannel(key: string) {
   if (updatePrefs.value.channel === key) return;
