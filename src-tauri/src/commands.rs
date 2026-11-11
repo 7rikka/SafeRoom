@@ -2354,20 +2354,20 @@ fn connect_url(raw: &str) -> AppResult<String> {
 pub async fn servers_browse(
     state: State<'_, AppState>,
     region: String,
-    limit: usize,
 ) -> AppResult<Vec<ServerInfo>> {
     // 列表统一从中转接口取（key 在 Worker 那边），本地只需要两个开关：
-    // 要不要经代理出去、以及哪些服务器不该出现
+    // 要不要经代理出去、以及哪些服务器不该出现。
+    // 条数不传：中转固定给满 10000（Steam 单次上限），客户端只关心区域。
     let settings = state.settings()?;
     let via_proxy = settings.server_via_proxy;
     let proxy = settings.proxy.clone();
     let blocks = settings.server_blocks.clone();
     logs::info(
         "servers",
-        format!("servers_browse · region={region} · limit={limit} · viaProxy={via_proxy}"),
+        format!("servers_browse · region={region} · viaProxy={via_proxy}"),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        servers::browse(&region, limit, via_proxy, proxy.as_deref(), &blocks)
+        servers::browse(&region, via_proxy, proxy.as_deref(), &blocks)
     })
     .await
     .map_err(|e| AppError::other(format!("查询任务异常: {e}")))?

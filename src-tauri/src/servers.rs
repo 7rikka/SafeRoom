@@ -892,15 +892,12 @@ pub fn query_many(addrs: &[SocketAddr], threads: usize) -> Vec<ServerInfo> {
 /// 说清楚该动哪个开关，别让人对着「搜不到」自己猜。
 const SERVER_RELAY: &str = "https://server.l4d2game.workers.dev/servers";
 
-/// 一次最多要多少条。
+/// Worker 一次给多少条：**不由客户端决定**，它固定向 Steam 要满 10000 条。
 ///
 /// Steam `GetServerList` 单次响应上限是 **10000** 条（再多只能像 smsq 那样按
-/// filter 拆多次请求），Worker 那边也放行到 10000。
-///
-/// 这里发 **9999** 而不是 10000：旧版 Worker 的参数白名单只认 4 位数，
-/// `limit=10000` 会被当成非法值回退成 200——一升级客户端反而只能拿到 200 台。
-/// 9999 是 4 位数，新旧 Worker 都吃，其中新版会把它当上限用（少 1 条没人在意）。
-pub const FETCH_LIMIT: usize = 9_999;
+/// filter 拆多次请求）。既然拿满是免费的，客户端就没有「只要 200 条」的理由——
+/// 少一个参数，也少一种「怎么才这么点服」的误判。
+pub const FETCH_LIMIT: usize = 10_000;
 
 /// 拿实时数据（A2S）的预算：只测在线人数最多的前 N 台。
 ///
@@ -910,25 +907,26 @@ pub const FETCH_LIMIT: usize = 9_999;
 const PING_BUDGET: usize = 200;
 
 /// 搜服务器：中转拿列表 → 剔掉被屏蔽的 → A2S 补实时延迟。
+///
+/// 没有 `limit` 参数：Worker 固定返回最多 10000 条（Steam 的单次硬上限），
+/// 客户端只告诉它「哪个区域」。
 pub fn browse(
     region: &str,
-    limit: usize,
     via_proxy: bool,
     proxy: Option<&str>,
     blocks: &[ServerBlock],
 ) -> AppResult<Vec<ServerInfo>> {
-    let cap = limit.clamp(1, FETCH_LIMIT);
     let code = region_code(region);
     crate::logs::info(
         "servers",
         format!(
-            "开始搜索 · region={region}({code}) · limit={cap} · 走代理={} · 启用规则 {} 条",
+            "开始搜索 · region={region}({code}) · 走代理={} · 启用规则 {} 条",
             if via_proxy { "是" } else { "否" },
             blocks.iter().filter(|b| b.enabled).count()
         ),
     );
 
-    let url = format!("{SERVER_RELAY}?region={code}&limit={cap}");
+    let url = format!("{SERVER_RELAY}?region={code}");
     let agent = relay_agent(via_proxy, proxy)?;
     crate::logs::net("servers", format!("→ {url}"));
     let started = Instant::now();
@@ -969,11 +967,15 @@ pub fn browse(
         .cloned()
         .unwrap_or_default();
     crate::logs::info("servers", format!("中转返回 {} 台服务器", rows.len()));
-    if rows.len() >= cap {
-        // 正好等于请求上限 = 上游多半还有，只是被 limit 截断了，记一笔方便排查「怎么少了一半服」
+    if rows.len() >= FETCH_LIMIT {
+        // 顶到 10000 ＝ Steam 单次响应的硬上限，说明「还有更多」但这一轮拿不到了
         crate::logs::warn(
             "servers",
-            format!("返回 {}/{} 条，已顶到上限，结果可能被截断", rows.len(), cap),
+            format!(
+                "返回 {} 条，已顶到 Steam 单次上限 {}，结果可能被截断",
+                rows.len(),
+                FETCH_LIMIT
+            ),
         );
     }
     if rows.is_empty() {

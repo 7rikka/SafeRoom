@@ -1344,10 +1344,8 @@ watch(
   { immediate: true },
 );
 
-/* 一次要多少条：9999 是「新旧中转都吃」的最大值（Steam 单次上限 10000，
-   但旧版 Worker 只认 4 位数，发 10000 会被回退成 200）。基本等于一次拿全。 */
-const SERVER_FETCH_LIMIT = 9_999;
-/* 一次往 DOM 里塞多少行：上万行全渲染会明显卡顿，先给 200 行，其余点按钮续。 */
+/* 一次往 DOM 里塞多少行：上万行全渲染会明显卡顿，先给 200 行，其余点按钮续。
+   （条数不用传：中转固定给满 10000，客户端只管区域。） */
 const ROWS_PER_PAGE = 200;
 const shownRows = ref(ROWS_PER_PAGE);
 
@@ -1367,7 +1365,9 @@ async function browseServers() {
   serverBusy.value = true;
   serverError.value = null;
   try {
-    servers.value = await api.browseServers(region.value, SERVER_FETCH_LIMIT);
+    servers.value = await api.browseServers(region.value);
+    // 新搜出来的列表自带「有没有响应」的信息，上一轮的沉底名单作废
+    deadAddrs.value = new Set();
     shownRows.value = ROWS_PER_PAGE;
     if (!servers.value.length) serverError.value = "没有查到在线的服务器";
   } catch (err) {

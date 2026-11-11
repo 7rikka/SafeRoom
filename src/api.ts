@@ -593,10 +593,9 @@ export const api = {
     call<void>("server_connect", { addr }, () => mockApi.connectServer(addr)),
 
   /* ---- 服务器 ---- */
-  browseServers: (region: string, limit = 120) =>
-    call<ServerInfo[]>("servers_browse", { region, limit }, () =>
-      mockApi.browseServers(region),
-    ),
+  /** 服务器列表：只告诉中转「哪个区域」，条数固定 10000（Steam 单次上限） */
+  browseServers: (region: string) =>
+    call<ServerInfo[]>("servers_browse", { region }, () => mockApi.browseServers(region)),
 
   /**
    * 批量查 A2S。
