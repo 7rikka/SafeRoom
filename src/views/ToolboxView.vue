@@ -1561,6 +1561,7 @@ const PING_FILTERS = [
   { key: "50", label: "≤50ms" },
   { key: "100", label: "≤100ms" },
   { key: "200", label: "≤200ms" },
+  { key: "200plus", label: ">200ms" },
 ] as const;
 const VAC_FILTERS = [
   { key: "any", label: "VAC 不限" },
@@ -1725,8 +1726,11 @@ function matchesFilter(s: ServerInfo): boolean {
       break;
   }
 
-  // pingMs 为 0 表示没测到延迟，选任何阈值都不该把它当「0ms 极快」放进来
-  if (filterPing.value !== "any") {
+  // pingMs 为 0 表示没测到延迟，选任何阈值都不该把它算进来
+  if (filterPing.value === "200plus") {
+    // 「>200ms」只收真测到、而且真慢的：没测到的那些不是「慢」，是「不知道」
+    if (!s.pingMs || s.pingMs <= 200) return false;
+  } else if (filterPing.value !== "any") {
     if (!s.pingMs || s.pingMs > Number(filterPing.value)) return false;
   }
 
@@ -4099,12 +4103,12 @@ async function unblacklistServer(server: ServerInfo) {
   transition: color 0.15s;
 }
 
+/* 表头一律左对齐：数字列的数据靠右，但标题跟着列左边缘站，读表时视线是直的 */
 .sort.num {
-  flex-direction: row-reverse;
   justify-content: flex-start;
 }
 
-/* 数字列右对齐（表头也用 row-reverse 靠右），这样 8/15 和 7/16 的位数能对齐 */
+/* 数字列右对齐，这样 8/15 和 7/16 的位数能对齐（只管数据行，不动表头） */
 .server-row .num {
   text-align: right;
 }
