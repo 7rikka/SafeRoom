@@ -283,204 +283,219 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
       </div>
     </div>
 
-    <!-- 空状态 -->
-    <div v-if="!tasks.length" class="empty card">
-      <span class="empty-mark"><Icon name="download" :size="24" /></span>
-      <p>还没有下载任务</p>
-      <span class="faint">
-        在「工坊」里解析物品后点「下载到库」，任务会出现在这里
-      </span>
-      <button class="btn btn-primary btn-sm" @click="emit('goto', 'workshop')">
-        <Icon name="store" :size="14" /> 去工坊
-      </button>
-    </div>
+    <!-- 任务区：标题和概况卡固定在上面，队列再长也只滚这一块 -->
+    <div class="task-scroll">
+      <!-- 空状态 -->
+      <div v-if="!tasks.length" class="empty card">
+        <span class="empty-mark"><Icon name="download" :size="24" /></span>
+        <p>还没有下载任务</p>
+        <span class="faint">
+          在「工坊」里解析物品后点「下载到库」，任务会出现在这里
+        </span>
+        <button class="btn btn-primary btn-sm" @click="emit('goto', 'workshop')">
+          <Icon name="store" :size="14" /> 去工坊
+        </button>
+      </div>
 
-    <!-- 进行中 -->
-    <section v-if="active.length" class="group">
-      <h2 class="group-title">
-        进行中<span class="faint"> · {{ active.length }}</span>
-        <span v-if="paused.length" class="faint"> · {{ paused.length }} 个已暂停</span>
-      </h2>
-      <article
-        v-for="task in activeSorted"
-        :key="task.key"
-        class="task card is-active"
-        :class="{ 'is-paused': task.status === 'paused' }"
-      >
-        <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
-          <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
-          <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
-          <span class="queue-no">#{{ queuePosition(task) }}</span>
-        </div>
-
-        <div class="task-body">
-          <div class="task-head">
-            <h3 class="task-title">{{ task.title }}</h3>
-            <span
-              v-if="task.proxy"
-              class="chip proxy"
-              :title="`这条任务经代理下载：${task.proxy}`"
-            >
-              代理
-            </span>
-            <span class="chip ws">WORKSHOP</span>
-            <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+      <!-- 进行中 -->
+      <section v-if="active.length" class="group">
+        <h2 class="group-title">
+          进行中<span class="faint"> · {{ active.length }}</span>
+          <span v-if="paused.length" class="faint"> · {{ paused.length }} 个已暂停</span>
+        </h2>
+        <article
+          v-for="task in activeSorted"
+          :key="task.key"
+          class="task card is-active"
+          :class="{ 'is-paused': task.status === 'paused' }"
+        >
+          <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
+            <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
+            <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
+            <span class="queue-no">#{{ queuePosition(task) }}</span>
           </div>
 
-          <div class="meta-line">
-            <span class="mono">#{{ task.workshopId }}</span>
-            <span class="dot-sep">·</span>
-            <span>目标库：{{ task.libraryName }}</span>
-            <template v-if="task.threads">
-              <span class="dot-sep">·</span>
-              <span class="thread-note">{{ task.threads }} 线程</span>
-            </template>
-          </div>
-
-          <div
-            class="track"
-            :class="{
-              indeterminate: task.status === 'resolving' || task.status === 'verifying',
-              segmented: hasChunks(task),
-            }"
-          >
-            <template v-if="hasChunks(task)">
-              <div
-                v-for="c in task.chunks"
-                :key="c.index"
-                class="chunk"
-                :class="c.status"
-                :title="`线程 ${c.index + 1} · ${formatBytes(c.done)} / ${formatBytes(chunkLen(c))}${c.speed ? ` · ${formatBytes(c.speed)}/s` : ''}`"
+          <div class="task-body">
+            <div class="task-head">
+              <h3 class="task-title">{{ task.title }}</h3>
+              <span
+                v-if="task.proxy"
+                class="chip proxy"
+                :title="`这条任务经代理下载：${task.proxy}`"
               >
-                <div
-                  class="chunk-fill"
-                  :class="c.status"
-                  :style="{ width: `${chunkPct(c, task)}%` }"
-                />
-              </div>
-            </template>
-            <div v-else class="track-fill" :style="{ width: `${percentOf(task)}%` }" />
-          </div>
+                代理
+              </span>
+              <span v-else class="chip direct" title="这条任务不走代理，直接连 Steam 下载">
+                直连
+              </span>
+              <span class="chip ws">WORKSHOP</span>
+              <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+            </div>
 
-          <div class="progress-line">
-            <span class="progress-text">{{ task.message }}</span>
-            <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
-            <span v-if="task.speed" class="progress-speed">
-              {{ formatBytes(task.speed) }}/s · 剩余 {{ eta(task) }}
-            </span>
-            <span v-if="task.status === 'paused'" class="progress-speed paused-note">
-              进度已保留，点「开始」继续
-            </span>
-            <span class="progress-num">{{ Math.round(percentOf(task)) }}%</span>
-          </div>
-        </div>
+            <div class="meta-line">
+              <span class="mono">#{{ task.workshopId }}</span>
+              <span class="dot-sep">·</span>
+              <span>目标库：{{ task.libraryName }}</span>
+              <template v-if="task.threads">
+                <span class="dot-sep">·</span>
+                <span class="thread-note">{{ task.threads }} 线程</span>
+              </template>
+            </div>
 
-        <div class="task-actions">
-          <button
-            v-if="task.status === 'paused'"
-            class="btn btn-ghost btn-sm"
-            title="从断点继续下载"
-            @click="resume(task.key)"
-          >
-            <Icon name="play" :size="14" /> 开始
-          </button>
-          <button v-else class="btn btn-ghost btn-sm" title="暂停并保留已下载的部分" @click="pause(task.key)">
-            <Icon name="pause" :size="14" /> 暂停
-          </button>
-          <button class="btn btn-ghost btn-sm" @click="cancel(task.key)">
-            <Icon name="x" :size="14" /> 取消
-          </button>
-        </div>
-      </article>
-    </section>
-
-    <!-- 历史 -->
-    <section v-if="history.length" class="group">
-      <h2 class="group-title">
-        历史记录<span class="faint"> · {{ history.length }}</span>
-      </h2>
-      <article
-        v-for="task in history"
-        :key="task.key"
-        class="task card"
-        :class="task.status"
-      >
-        <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
-          <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
-          <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
-          <span class="state-mark" :class="task.status">
-            <Icon :name="task.status === 'done' ? 'check' : task.status === 'error' ? 'alert' : 'x'" :size="12" />
-          </span>
-        </div>
-
-        <div class="task-body">
-          <div class="task-head">
-            <h3 class="task-title">{{ task.title }}</h3>
-            <span
-              v-if="task.proxy"
-              class="chip proxy"
-              :title="`这条任务经代理下载：${task.proxy}`"
+            <div
+              class="track"
+              :class="{
+                indeterminate: task.status === 'resolving' || task.status === 'verifying',
+                segmented: hasChunks(task),
+              }"
             >
-              代理
+              <template v-if="hasChunks(task)">
+                <div
+                  v-for="c in task.chunks"
+                  :key="c.index"
+                  class="chunk"
+                  :class="c.status"
+                  :title="`线程 ${c.index + 1} · ${formatBytes(c.done)} / ${formatBytes(chunkLen(c))}${c.speed ? ` · ${formatBytes(c.speed)}/s` : ''}`"
+                >
+                  <div
+                    class="chunk-fill"
+                    :class="c.status"
+                    :style="{ width: `${chunkPct(c, task)}%` }"
+                  />
+                </div>
+              </template>
+              <div v-else class="track-fill" :style="{ width: `${percentOf(task)}%` }" />
+            </div>
+
+            <div class="progress-line">
+              <span class="progress-text">{{ task.message }}</span>
+              <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
+              <span v-if="task.speed" class="progress-speed">
+                {{ formatBytes(task.speed) }}/s · 剩余 {{ eta(task) }}
+              </span>
+              <span v-if="task.status === 'paused'" class="progress-speed paused-note">
+                进度已保留，点「开始」继续
+              </span>
+              <span class="progress-num">{{ Math.round(percentOf(task)) }}%</span>
+            </div>
+          </div>
+
+          <div class="task-actions">
+            <button
+              v-if="task.status === 'paused'"
+              class="btn btn-ghost btn-sm"
+              title="从断点继续下载"
+              @click="resume(task.key)"
+            >
+              <Icon name="play" :size="14" /> 开始
+            </button>
+            <button v-else class="btn btn-ghost btn-sm" title="暂停并保留已下载的部分" @click="pause(task.key)">
+              <Icon name="pause" :size="14" /> 暂停
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="cancel(task.key)">
+              <Icon name="x" :size="14" /> 取消
+            </button>
+          </div>
+        </article>
+      </section>
+
+      <!-- 历史 -->
+      <section v-if="history.length" class="group">
+        <h2 class="group-title">
+          历史记录<span class="faint"> · {{ history.length }}</span>
+        </h2>
+        <article
+          v-for="task in history"
+          :key="task.key"
+          class="task card"
+          :class="task.status"
+        >
+          <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
+            <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
+            <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
+            <span class="state-mark" :class="task.status">
+              <Icon :name="task.status === 'done' ? 'check' : task.status === 'error' ? 'alert' : 'x'" :size="12" />
             </span>
-            <span class="chip ws">WORKSHOP</span>
-            <span class="chip" :class="task.status">{{ statusText(task) }}</span>
-            <span v-if="task.source" class="chip">
-              {{ task.source === "game-cache" ? "游戏缓存" : "CDN 直链" }}
-            </span>
           </div>
 
-          <div class="meta-line">
-            <span class="mono">#{{ task.workshopId }}</span>
-            <span class="dot-sep">·</span>
-            <span>{{ task.libraryName }}</span>
-            <template v-if="task.files.length">
+          <div class="task-body">
+            <div class="task-head">
+              <h3 class="task-title">{{ task.title }}</h3>
+              <span
+                v-if="task.proxy"
+                class="chip proxy"
+                :title="`这条任务经代理下载：${task.proxy}`"
+              >
+                代理
+              </span>
+              <span v-else class="chip direct" title="这条任务不走代理，直接连 Steam 下载">
+                直连
+              </span>
+              <span class="chip ws">WORKSHOP</span>
+              <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+              <span v-if="task.source" class="chip">
+                {{ task.source === "game-cache" ? "游戏缓存" : "CDN 直链" }}
+              </span>
+            </div>
+
+            <div class="meta-line">
+              <span class="mono">#{{ task.workshopId }}</span>
               <span class="dot-sep">·</span>
-              <span class="mono">{{ task.files.join("、") }}</span>
-            </template>
-            <template v-if="task.finishedAt">
-              <span class="dot-sep">·</span>
-              <span>{{ formatRelative(task.finishedAt) }}</span>
-            </template>
+              <span>{{ task.libraryName }}</span>
+              <template v-if="task.files.length">
+                <span class="dot-sep">·</span>
+                <span class="mono">{{ task.files.join("、") }}</span>
+              </template>
+              <template v-if="task.finishedAt">
+                <span class="dot-sep">·</span>
+                <span>{{ formatRelative(task.finishedAt) }}</span>
+              </template>
+            </div>
+
+            <p v-if="task.status === 'error' && task.error" class="error-text">
+              <Icon name="alert" :size="13" /> {{ task.error }}
+            </p>
+
+            <div v-else-if="task.status === 'done'" class="done-line">
+              <Icon name="check" :size="14" />
+              <span>{{ task.message }}</span>
+              <button class="link" @click="emit('goto', 'library')">在 MOD 库查看</button>
+              <button class="link" @click="openAddonsDir()">打开库目录</button>
+            </div>
           </div>
 
-          <p v-if="task.status === 'error' && task.error" class="error-text">
-            <Icon name="alert" :size="13" /> {{ task.error }}
-          </p>
-
-          <div v-else-if="task.status === 'done'" class="done-line">
-            <Icon name="check" :size="14" />
-            <span>{{ task.message }}</span>
-            <button class="link" @click="emit('goto', 'library')">在 MOD 库查看</button>
-            <button class="link" @click="openAddonsDir()">打开库目录</button>
+          <div class="task-actions">
+            <button
+              v-if="task.status !== 'done'"
+              class="btn btn-ghost btn-sm"
+              @click="retry(task.key)"
+            >
+              <Icon name="refresh" :size="14" /> 重试
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="remove(task.key)">
+              <Icon name="trash" :size="14" /> 移除
+            </button>
           </div>
-        </div>
-
-        <div class="task-actions">
-          <button
-            v-if="task.status !== 'done'"
-            class="btn btn-ghost btn-sm"
-            @click="retry(task.key)"
-          >
-            <Icon name="refresh" :size="14" /> 重试
-          </button>
-          <button class="btn btn-ghost btn-sm" @click="remove(task.key)">
-            <Icon name="trash" :size="14" /> 移除
-          </button>
-        </div>
-      </article>
-    </section>
+        </article>
+      </section>
+    </div>
   </section>
 </template>
 
 <style scoped>
 .view {
   height: 100%;
-  overflow-y: auto;
-  padding: 22px 26px 30px;
+  display: flex;
+  flex-direction: column;
+  /* 整页不再滚动：滚动交给下面的 .task-scroll */
+  overflow: hidden;
+  padding: 0;
 }
 
+/* 左右留白从 .view 挪到各块身上：滚动条得贴窗口右边，
+   如果留在父级 padding 里，滚动条会跑到内容中间那道缝上 */
 .head {
+  padding: 22px 26px 0;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -535,7 +550,20 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   align-items: center;
   gap: 26px;
   padding: 12px 16px;
-  margin-bottom: 18px;
+  margin: 0 26px 18px;
+}
+
+/*
+ * 任务列表自己的滚动区。
+ * min-height: 0 是必须的：flex 子项默认 min-height: auto，不加这行内容会把
+ * 容器撑到内容高度，滚动的又变回整页。
+ */
+.task-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 0 26px 30px;
 }
 
 .sum-item {
@@ -772,6 +800,17 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   color: var(--accent-text);
   background: var(--accent-soft);
   border: 1px dashed var(--accent-line);
+  font-size: 9.5px;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+  cursor: help;
+}
+
+/* 不走代理：同一位置同一形状，只把颜色收灰——它和「代理」是同一件事的两种取值 */
+.chip.direct {
+  color: var(--text-3);
+  background: var(--fill-soft);
+  border: 1px dashed var(--border-strong);
   font-size: 9.5px;
   letter-spacing: 0.4px;
   padding: 1px 6px;
