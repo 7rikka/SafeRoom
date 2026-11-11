@@ -336,6 +336,16 @@ function onCardPick(mod: ModEntry) {
     : [...selected.value, mod.fileName];
 }
 
+/**
+ * 卡片拖动时带走哪些文件。
+ *
+ * 和表格视图一个规矩：拖的是选中项之一就整批搬，否则只搬手上这张。
+ * （选中状态在父组件，卡片自己不知道，所以在这里算好传下去。）
+ */
+function dragNamesOf(mod: ModEntry): string[] {
+  return selected.value.includes(mod.fileName) ? [...selected.value] : [mod.fileName];
+}
+
 /** 文件夹条的右键：重命名 / 删除 */
 function onFolderMenu(folder: ModFolder, event: MouseEvent) {
   event.preventDefault();
@@ -771,11 +781,13 @@ async function onDelete(mod: ModEntry) {
             :size="viewMode === 'thumb' ? 'sm' : 'md'"
             :busy="isBusy(mod.fileName)"
             :picked="selected.includes(mod.fileName)"
+            :drag-names="dragNamesOf(mod)"
             @toggle="emit('toggle', mod)"
             @open="emit('open-detail', mod)"
             @delete="onDelete(mod)"
             @menu="onCardMenu"
             @pick="onCardPick"
+            @dragend="dropKey = null"
           />
         </div>
       </div>

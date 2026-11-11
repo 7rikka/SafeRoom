@@ -488,7 +488,13 @@ function onFolderDrop(id: string, event: DragEvent) {
       <!-- 名称 + 作者 -->
       <div class="cell name-cell">
         <span class="cover" :style="coverStyle(mod)">
-          <img v-if="covers[mod.fileName]" :src="covers[mod.fileName]!" :alt="displayTitle(mod)" loading="lazy" />
+          <img
+            v-if="covers[mod.fileName]"
+            :src="covers[mod.fileName]!"
+            :alt="displayTitle(mod)"
+            loading="lazy"
+            draggable="false"
+          />
           <span v-else class="cover-initial">{{ initialOf(mod) }}</span>
         </span>
 

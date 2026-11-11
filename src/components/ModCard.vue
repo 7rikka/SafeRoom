@@ -16,8 +16,15 @@ const props = withDefaults(
     size?: "md" | "sm";
     /** 是否在多选里（父组件持有选择状态） */
     picked?: boolean;
+    /**
+     * 这次拖动要带走的文件名。
+     *
+     * 卡片不知道自己是不是在多选里（选择状态在父组件），所以由父组件算好传进来：
+     * 拖的是选中项之一就整批搬，否则只搬手上这张。列表视图的批量拖拽是同一套语义。
+     */
+    dragNames?: string[];
   }>(),
-  { size: "md", picked: false },
+  { size: "md", picked: false, dragNames: () => [] },
 );
 
 const emit = defineEmits<{
@@ -40,8 +47,10 @@ function onClick(event: MouseEvent) {
 
 function onDragStart(event: DragEvent) {
   if (!event.dataTransfer) return;
+  const batch = props.dragNames.length ? props.dragNames : [props.mod.fileName];
   event.dataTransfer.effectAllowed = "move";
-  event.dataTransfer.setData("application/x-saferoom-mods", JSON.stringify([props.mod.fileName]));
+  event.dataTransfer.setData("application/x-saferoom-mods", JSON.stringify(batch));
+  // 有些 WebView 不设 text/plain 就不认这次拖拽
   event.dataTransfer.setData("text/plain", props.mod.fileName);
 }
 
@@ -113,7 +122,14 @@ watch(() => props.mod.fileName, loadImage);
   >
     <span v-if="picked" class="pick-mark"><Icon name="check" :size="11" /></span>
     <div class="thumb">
-      <img v-if="image" class="thumb-img" :src="image" :alt="title" loading="lazy" />
+      <img
+        v-if="image"
+        class="thumb-img"
+        :src="image"
+        :alt="title"
+        loading="lazy"
+        draggable="false"
+      />
       <div v-else class="thumb-fallback" :style="fallbackStyle">
         <span class="initial">{{ initial }}</span>
         <svg class="watermark" viewBox="0 0 100 100" aria-hidden="true">
