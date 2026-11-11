@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
-import { translateTag } from "@/tags";
+import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModEntry, ModFolder } from "@/types";
 import { basename, formatBytes, formatDate, hueOf } from "@/utils";
 import Icon from "./Icon.vue";
@@ -137,7 +137,20 @@ function initialOf(mod: ModEntry): string {
 }
 
 function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
-  return (mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, props.tagLang) }));
+  return (mod.tags ?? [])
+    .filter((raw) => raw !== IMPORT_TAG)
+    .map((raw) => ({ raw, label: translateTag(raw, props.tagLang) }));
+}
+
+/**
+ * 来源标签「本地导入」。
+ *
+ * 后端导入时会把它当普通标签写进 vpk 元数据，于是它会混在「武器/近战武器」这些内容
+ * 标签里——但那是「这 MOD 从哪来的」，和 WORKSHOP 同级，不是内容分类。这里把它从
+ * 标签列摘出来，放到名字后面和 WORKSHOP 同一个位置显示。
+ */
+function isLocalImport(mod: ModEntry): boolean {
+  return (mod.tags ?? []).includes(IMPORT_TAG);
 }
 
 /**
@@ -513,7 +526,11 @@ function onFolderDrop(id: string, event: DragEvent) {
             <template v-else>
               <span class="name" :title="displayTitle(mod)">{{ displayTitle(mod) }}</span>
               <span v-if="mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
+              <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
               <span v-if="mod.isWorkshop" class="mini workshop">WORKSHOP</span>
+              <span v-else-if="isLocalImport(mod)" class="mini local" title="从本地文件导入的 MOD">
+                本地导入
+              </span>
               <span v-if="!mod.valid" class="mini danger">无法解析</span>
             </template>
           </span>
@@ -541,16 +558,20 @@ function onFolderDrop(id: string, event: DragEvent) {
       <!-- 体积 -->
       <div class="cell col-size num">{{ formatBytes(mod.sizeBytes) }}</div>
 
-      <!-- 标签 -->
+      <!-- 标签（来源标签「本地导入」不在这儿，它跟 WORKSHOP 一起挂在名字后面） -->
       <div class="cell col-tags">
         <div class="tag-wrap">
           <span v-for="tag in tagsOf(mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
             {{ tag.label }}
           </span>
-          <span v-if="mod.tags.length > 2" class="tag more" :title="tagsOf(mod).slice(2).map((t) => t.label).join('、')">
-            +{{ mod.tags.length - 2 }}
+          <span
+            v-if="tagsOf(mod).length > 2"
+            class="tag more"
+            :title="tagsOf(mod).slice(2).map((t) => t.label).join('、')"
+          >
+            +{{ tagsOf(mod).length - 2 }}
           </span>
-          <span v-if="!mod.tags.length" class="faint">—</span>
+          <span v-if="!tagsOf(mod).length" class="faint">—</span>
         </div>
       </div>
 
@@ -1004,6 +1025,14 @@ function onFolderDrop(id: string, event: DragEvent) {
   color: var(--danger-text);
   background: var(--danger-soft);
   border-color: var(--danger-line);
+  letter-spacing: 0;
+}
+
+/* 来源是本地文件：和 WORKSHOP 同一个位置、同一种胶囊，只换配色 */
+.mini.local {
+  color: var(--text-2);
+  background: var(--fill-soft);
+  border-color: var(--border-strong);
   letter-spacing: 0;
 }
 

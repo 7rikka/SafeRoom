@@ -7,7 +7,7 @@ import Icon from "@/components/Icon.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
-import { translateTag } from "@/tags";
+import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModAnalysis, ModDetail, ModEntry, PageDesc } from "@/types";
 import { copyText, formatBytes, formatDate, formatRelative, hueOf } from "@/utils";
 
@@ -131,8 +131,11 @@ function openWorkshop() {
   emit("open-workshop", id);
 }
 
+/** 「本地导入」不算内容标签（下方「来源」那行已经说了），列在这里只会重复 */
 const tags = computed(() =>
-  (props.mod.tags ?? []).map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
+  (props.mod.tags ?? [])
+    .filter((raw) => raw !== IMPORT_TAG)
+    .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
 );
 
 /** 新分析过的优先，其次是详情接口带回来的，最后是列表里缓存的 */

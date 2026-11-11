@@ -115,6 +115,11 @@ const activeFolderName = computed(
   () => folders.value.find((f) => f.id === activeFolder.value)?.name ?? null,
 );
 
+/** 没归进任何文件夹的 MOD 数（顶部分类条的「未归类」计数） */
+const looseCount = computed(
+  () => mods.value.length - Object.values(folderCounts.value).reduce((sum, n) => sum + n, 0),
+);
+
 /** 每个文件夹里 MOD 的总大小（和计数一样按整库算，不受当前筛选影响） */
 const folderSizes = computed<Record<string, number>>(() => {
   const map: Record<string, number> = {};
@@ -125,10 +130,17 @@ const folderSizes = computed<Record<string, number>>(() => {
   return map;
 });
 
-/** 在搜索/标签/启停筛选之上再叠一层文件夹过滤 */
+/**
+ * 在搜索/标签/启停筛选之上再叠一层文件夹过滤。
+ *
+ * 归进文件夹的 MOD 不再出现在根视图里：一个 MOD 只在一处出现，拖进去就从当前
+ * 列表里消失、要看去文件夹里看。否则同一份 MOD 在「未归类」和文件夹里都列一遍，
+ * 分类本身就没有意义了。
+ */
 const shownMods = computed(() => {
-  if (!activeFolder.value) return visibleMods.value;
-  return visibleMods.value.filter((m) => folderIdOf(m.fileName) === activeFolder.value);
+  const list = visibleMods.value;
+  if (activeFolder.value) return list.filter((m) => folderIdOf(m.fileName) === activeFolder.value);
+  return list.filter((m) => !folderIdOf(m.fileName));
 });
 
 function openFolder(id: string | null) {
@@ -427,6 +439,31 @@ watch(sort, (value) => {
   if (value === "priority" && viewMode.value !== "list") setViewMode("list");
 });
 
+/**
+ * 把「列表里的新顺序」写回整库顺序。
+ *
+ * 根视图只显示未归类的 MOD（归进文件夹的在这里看不到），所以列出的这几十行不等于
+ * 整库顺序：可见的那些按新顺序填回它们原来的槽位，隐藏的原位不动。否则拖一次就
+ * 把文件夹里的 MOD 全挤到一边去了。
+ */
+async function reorderVisible(names: string[]) {
+  const full = visibleMods.value.map((m) => m.fileName);
+  if (names.length === full.length) {
+    await reorder(names);
+    return;
+  }
+  const keep = new Set(names);
+  const slots: number[] = [];
+  full.forEach((f, i) => {
+    if (keep.has(f)) slots.push(i);
+  });
+  if (slots.length !== names.length) return;
+  slots.forEach((pos, k) => {
+    full[pos] = names[k];
+  });
+  await reorder(full);
+}
+
 async function moveMod(mod: ModEntry, delta: number) {
   // 没筛选时以「用户当前看到的顺序」为准做交换，这样第一次点箭头就先把
   // 整库顺序钉下来（否则后端会按自己的扫描顺序编号，行会莫名跳位）。
@@ -437,13 +474,13 @@ async function moveMod(mod: ModEntry, delta: number) {
         (a, b) =>
           (a.priorityRank ?? Number.MAX_SAFE_INTEGER) - (b.priorityRank ?? Number.MAX_SAFE_INTEGER),
       )
-    : visibleMods.value.slice();
+    : shownMods.value.slice();
   const from = ordered.findIndex((m) => m.fileName === mod.fileName);
   const to = from + delta;
   if (from < 0 || to < 0 || to >= ordered.length) return;
   const [moved] = ordered.splice(from, 1);
   ordered.splice(to, 0, moved);
-  await reorder(ordered.map((m) => m.fileName));
+  await reorderVisible(ordered.map((m) => m.fileName));
 }
 
 async function onRename(mod: ModEntry, title: string | null) {
@@ -489,8 +526,7 @@ async function saveCurrentOrder() {
 
 /** 拖拽结果：表格给的已经是可见顺序，未筛选时它就是整库顺序 */
 async function onReorder(order: string[]) {
-  if (order.length !== mods.value.length) return;
-  await reorder(order);
+  await reorderVisible(order);
 }
 
 /** 删除 MOD：二次确认（确认框是自建的，window.confirm 在 WebView2 下不弹窗） */
@@ -655,12 +691,12 @@ async function onDelete(mod: ModEntry) {
         <button
           class="folder-chip"
           :class="{ active: activeFolder === null }"
-          title="显示全部 MOD"
+          title="未归类的 MOD（归进文件夹的只在对应文件夹里显示）"
           @click="openFolder(null)"
         >
           <Icon name="layers" :size="13" />
-          全部
-          <span class="chip-count">{{ mods.length }}</span>
+          未归类
+          <span class="chip-count">{{ looseCount }}</span>
         </button>
         <button
           v-for="f in folders"

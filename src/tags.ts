@@ -56,6 +56,14 @@ export const TAG_ZH: Record<string, string> = {
   Addon: "插件",
 };
 
+/**
+ * 本地导入时后端打上的标签（和 `src-tauri/src/import.rs` 的 `IMPORT_TAG` 必须一致）。
+ *
+ * 它混在内容标签里会显得莫名其妙——「本地导入」说的是来源，和 WORKSHOP 同级，
+ * 所以界面上单独当来源标签显示，不再列进标签列。
+ */
+export const IMPORT_TAG = "本地导入";
+
 /** 常见标签的展示顺序权重（越小的排前面） */
 const PRIORITY = [
   "战役",

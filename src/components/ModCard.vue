@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
-import { translateTag } from "@/tags";
+import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModEntry } from "@/types";
 import { basename, formatBytes, formatDate, hueOf } from "@/utils";
 import Icon from "./Icon.vue";
@@ -76,9 +76,13 @@ const author = computed(() => {
 /** 标签：跟着设置里的「标签语言」走，和表格视图 / 详情抽屉同一套翻译表 */
 const tags = computed(() =>
   (props.mod.tags ?? [])
+    .filter((raw) => raw !== IMPORT_TAG)
     .slice(0, 3)
     .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
 );
+
+/** 来源是本地文件：和 WORKSHOP 同级，所以放在封面角上而不是内容标签里 */
+const isLocalImport = computed(() => (props.mod.tags ?? []).includes(IMPORT_TAG));
 
 const initial = computed(() => (title.value.trim()[0] || "?").toUpperCase());
 const hue = computed(() => hueOf(title.value || props.mod.fileName));
@@ -145,6 +149,8 @@ watch(() => props.mod.fileName, loadImage);
       <span v-if="!mod.valid" class="badge broken">
         <Icon name="alert" :size="11" /> 无法解析
       </span>
+      <!-- 来源标签：工坊 / 本地导入同级，位置和配色都对齐 WORKSHOP -->
+      <span v-if="!mod.isWorkshop && isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
 
       <div class="thumb-actions" @click.stop>
         <ToggleSwitch :model-value="mod.enabled" :busy="busy" @update:model-value="$emit('toggle')" />
@@ -313,6 +319,14 @@ watch(() => props.mod.fileName, loadImage);
   border-color: var(--img-badge-danger-border);
   color: var(--img-badge-danger-text);
   letter-spacing: 0;
+}
+
+/* 本地导入：和 WORKSHOP 抢同一个左上角，两者互斥（工坊物品不会被标成本地导入） */
+.badge.local {
+  letter-spacing: 0;
+  background: var(--img-badge-bg);
+  border-color: var(--img-badge-border);
+  color: var(--img-badge-text);
 }
 
 .thumb-actions {
