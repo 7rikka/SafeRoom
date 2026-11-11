@@ -5,6 +5,7 @@ import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
 import ModCard from "@/components/ModCard.vue";
 import ModTable from "@/components/ModTable.vue";
+import FolderCard from "@/components/FolderCard.vue";
 import ModListsDialog from "@/components/ModListsDialog.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { useLibrary } from "@/composables/useLibrary";
@@ -114,6 +115,16 @@ const activeFolderName = computed(
   () => folders.value.find((f) => f.id === activeFolder.value)?.name ?? null,
 );
 
+/** 每个文件夹里 MOD 的总大小（和计数一样按整库算，不受当前筛选影响） */
+const folderSizes = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const mod of mods.value) {
+    const id = folderIdOf(mod.fileName);
+    if (id) map[id] = (map[id] ?? 0) + (mod.sizeBytes || 0);
+  }
+  return map;
+});
+
 /** 在搜索/标签/启停筛选之上再叠一层文件夹过滤 */
 const shownMods = computed(() => {
   if (!activeFolder.value) return visibleMods.value;
@@ -124,6 +135,9 @@ function openFolder(id: string | null) {
   activeFolder.value = id;
   selected.value = [];
 }
+
+/** 列表顶部要显示的文件夹行：进到某个文件夹里就不再列（没有嵌套，列了会让人以为能点） */
+const listFolders = computed(() => (activeFolder.value ? [] : folders.value));
 
 async function onNewFolder(): Promise<ModFolder | null> {
   const name = await promptText({
@@ -712,10 +726,13 @@ async function onDelete(mod: ModEntry) {
       </div>
 
       <!-- 表格 / 卡片 -->
-      <div v-else-if="shownMods.length" :class="{ dim: scanning }">
+      <div v-else-if="shownMods.length || listFolders.length" :class="{ dim: scanning }">
         <ModTable
           v-if="viewMode === 'list'"
           :mods="shownMods"
+          :folders="listFolders"
+          :folder-counts="folderCounts"
+          :folder-sizes="folderSizes"
           :priority-mode="priorityMode"
           :drag-enabled="dragEnabled"
           :tag-lang="tagLang"
@@ -728,8 +745,25 @@ async function onDelete(mod: ModEntry) {
           @delete="onDelete"
           @update:selected="selected = $event"
           @menu="openRowMenu"
+          @open-folder="openFolder($event.id)"
+          @folder-menu="onFolderMenu"
+          @folder-drop="onFolderDrop"
         />
         <div v-else class="grid" :class="{ sm: viewMode === 'thumb' }">
+          <FolderCard
+            v-for="f in listFolders"
+            :key="`folder-${f.id}`"
+            :folder="f"
+            :count="folderCounts[f.id] ?? 0"
+            :size-bytes="folderSizes[f.id] ?? 0"
+            :size="viewMode === 'thumb' ? 'sm' : 'md'"
+            :drop-active="dropKey === f.id"
+            @open="openFolder(f.id)"
+            @menu="onFolderMenu(f, $event)"
+            @dragover="onFolderDragOver(f.id, $event)"
+            @dragleave="dropKey = null"
+            @drop="onFolderDrop(f.id, $event)"
+          />
           <ModCard
             v-for="mod in shownMods"
             :key="mod.fileName"

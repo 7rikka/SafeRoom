@@ -4,9 +4,10 @@ import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { translateTag } from "@/tags";
-import type { ModEntry } from "@/types";
+import type { ModEntry, ModFolder } from "@/types";
 import { basename, formatBytes, formatDate, hueOf } from "@/utils";
 import Icon from "./Icon.vue";
+import FolderCover from "./FolderCover.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 
 /**
@@ -24,6 +25,12 @@ const props = defineProps<{
   tagLang: "zh" | "en";
   /** 已选中的 fileName（多选来自 Ctrl/Shift 与复选框），状态由父组件持有 */
   selected?: string[];
+  /** 列表最前面显示的文件夹（只在「全部」视图传；进了某个文件夹就不该再列文件夹） */
+  folders?: ModFolder[];
+  /** 每个文件夹装了几个 MOD */
+  folderCounts?: Record<string, number>;
+  /** 每个文件夹里 MOD 的总大小（字节） */
+  folderSizes?: Record<string, number>;
 }>();
 
 const emit = defineEmits<{
@@ -36,6 +43,11 @@ const emit = defineEmits<{
   (e: "update:selected", files: string[]): void;
   /** 右键：父组件据此弹菜单（多选时作用于整批） */
   (e: "menu", mod: ModEntry, event: MouseEvent): void;
+  /** 点文件夹行：进入该文件夹 */
+  (e: "open-folder", folder: ModFolder): void;
+  (e: "folder-menu", folder: ModFolder, event: MouseEvent): void;
+  /** MOD 被拖到文件夹行上：父组件负责写归属 */
+  (e: "folder-drop", id: string, event: DragEvent): void;
 }>();
 
 const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
@@ -352,7 +364,19 @@ function onDrop(index: number, event: DragEvent) {
 function onDragEnd() {
   dragIndex.value = null;
   dropIndex.value = null;
+  folderDropTarget.value = null;
 }
+
+/* ---------- 文件夹行 ---------- */
+
+/** 正被 MOD 悬停的文件夹（高亮用） */
+const folderDropTarget = ref<string | null>(null);
+
+function onFolderDrop(id: string, event: DragEvent) {
+  folderDropTarget.value = null;
+  emit("folder-drop", id, event);
+}
+
 </script>
 
 <template>
@@ -374,6 +398,53 @@ function onDragEnd() {
       <div class="cell col-state">状态</div>
       <div class="cell col-rank">加载顺序</div>
       <div class="cell col-act" />
+    </div>
+
+    <!-- 文件夹排在最前面（资源管理器的习惯）：点一下进去，拖 MOD 上去就是归类 -->
+    <div
+      v-for="folder in folders"
+      :key="`folder-${folder.id}`"
+      :data-folder="folder.id"
+      class="row"
+      :class="{ 'folder-row': true, 'drop-into': folderDropTarget === folder.id }"
+      tabindex="0"
+      role="button"
+      :aria-label="`文件夹 ${folder.name}`"
+      :title="`打开文件夹「${folder.name}」`"
+      @click="emit('open-folder', folder)"
+      @keydown.enter.prevent="emit('open-folder', folder)"
+      @contextmenu.prevent="emit('folder-menu', folder, $event)"
+      @dragover.prevent="folderDropTarget = folder.id"
+      @dragleave="folderDropTarget = null"
+      @drop.prevent="onFolderDrop(folder.id, $event)"
+    >
+      <div class="cell col-pick" />
+
+      <div class="cell name-cell">
+        <span class="cover folder-box"><FolderCover /></span>
+        <span class="name-text">
+          <span class="name-line">
+            <span class="name">{{ folder.name }}</span>
+            <span class="mini folder-tag">文件夹</span>
+          </span>
+          <span class="name-sub">
+            <Icon name="folder" :size="10" />
+            <span>{{ folderCounts?.[folder.id] ?? 0 }} 个 MOD</span>
+            <span class="dot">·</span>
+            <span>{{ formatBytes(folderSizes?.[folder.id] ?? 0) }}</span>
+          </span>
+        </span>
+      </div>
+
+      <div class="cell col-size num">{{ formatBytes(folderSizes?.[folder.id] ?? 0) }}</div>
+      <div class="cell col-tags"><span class="faint">—</span></div>
+      <div class="cell col-state"><span class="faint">—</span></div>
+      <div class="cell col-rank"><span class="rank-plain faint">文件夹</span></div>
+      <div class="cell col-act" @click.stop>
+        <button class="icon-btn" title="打开文件夹" @click="emit('open-folder', folder)">
+          <Icon name="folder" :size="15" />
+        </button>
+      </div>
     </div>
 
     <!-- data-file 是交换动画的抓手：脚本按它在两次渲染之间对位置 -->
@@ -568,6 +639,39 @@ function onDragEnd() {
 
 .row:last-child {
   border-bottom: none;
+}
+
+/* ---------- 文件夹行（排在所有 MOD 前面） ---------- */
+
+.folder-row {
+  /* 和 MOD 行区分开：稍微压一档底色，一眼看出这是「容器」而不是文件 */
+  background: var(--panel-2);
+}
+
+.folder-row:hover {
+  background: var(--hover);
+}
+
+.folder-row .name {
+  font-weight: 600;
+}
+
+.folder-row .cover.folder-box {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  padding: 4px;
+}
+
+/* MOD 拖到文件夹上时的落点提示 */
+.folder-row.drop-into {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.mini.folder-tag {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
 }
 
 /* 优先级编辑模式：整行可以按住拖动 */
