@@ -246,11 +246,23 @@ export function useApplyList() {
 
       const extra = res.missing ? `，${res.missing} 个文件库里没有已跳过` : "";
       const pushed = res.pushed ? `，推送 ${res.pushed} 个进游戏` : "";
-      toast.success(
-        `已应用《${res.name}》：启用 ${res.enabled} 个、关闭 ${res.disabled} 个${pushed}${extra}`,
-      );
-      // 没有错误（推送失败数为 0）才自动关闭
-      if (!res.pushFailed) startAutoClose();
+      // addonlist.txt 的写入结果是这次操作的最终落点：写没写进去要单独说一句，
+      // 不然「启用 12 个」听起来像成了，实际上文件可能被游戏占着没改成
+      const written =
+        res.addonlistOk === null
+          ? ""
+          : res.addonlistOk
+            ? `，addonlist.txt 已写入 ${res.addonlistEntries ?? 0} 条`
+            : `，addonlist.txt 写入校验失败`;
+      if (res.addonlistOk === false) {
+        toast.error(res.addonlistNote ?? "addonlist.txt 写入校验失败，游戏里的加载列表可能没变");
+      } else {
+        toast.success(
+          `已应用《${res.name}》：启用 ${res.enabled} 个、关闭 ${res.disabled} 个${pushed}${extra}${written}`,
+        );
+      }
+      // 有推送失败或 addonlist 没写进去都不自动关，让人看清问题
+      if (!res.pushFailed && res.addonlistOk !== false) startAutoClose();
       return res;
     } catch (err) {
       error.value = toMessage(err);

@@ -200,6 +200,29 @@ impl EnabledSet {
             Self::Folder(_) => false,
         }
     }
+
+    /// 回读 addonlist.txt，拿到「现在文件里到底有几条、几条启用」。
+    ///
+    /// 自建库没有这个文件，返回 `None`——界面上据此区分「写进 addonlist」
+    /// 和「只写了库内状态」两种情况，而不是把 0 条当成写入失败。
+    pub fn verify_addonlist(&self) -> AppResult<Option<AddonListReceipt>> {
+        match self {
+            Self::Game(list) => {
+                let (entries, enabled) = list.verify()?;
+                Ok(Some(AddonListReceipt { entries, enabled }))
+            }
+            Self::Folder(_) => Ok(None),
+        }
+    }
+}
+
+/// `addonlist.txt` 的回读结果。
+#[derive(Debug, Clone, Copy)]
+pub struct AddonListReceipt {
+    /// 文件里的条目总数
+    pub entries: usize,
+    /// 其中启用（标记为 "1"）的条数
+    pub enabled: usize,
 }
 
 impl EnabledSource for EnabledSet {

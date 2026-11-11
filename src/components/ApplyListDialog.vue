@@ -65,6 +65,20 @@ const summary = computed(() => {
   return parts.join(" · ");
 });
 
+/**
+ * addonlist.txt 那一行。
+ *
+ * 这是整次操作的最终落点：前面启用/关闭算得再对，文件没写进去游戏也不会变。
+ * 自建库没有这个文件（`addonlistOk === null`），就不显示，避免误以为失败了。
+ */
+const addonlistLine = computed(() => {
+  const res = result.value;
+  if (!res || res.addonlistOk === null) return null;
+  return res.addonlistOk
+    ? { ok: true, text: `addonlist.txt 已写入，${res.addonlistEntries ?? 0} 条启用` }
+    : { ok: false, text: res.addonlistNote ?? "addonlist.txt 写入校验失败" };
+});
+
 function onKey(e: KeyboardEvent) {
   // 别让 Esc / Enter 冒到下面的清单窗口，那边也有快捷键
   e.stopPropagation();
@@ -174,6 +188,10 @@ function onKey(e: KeyboardEvent) {
           <p v-if="result && result.pushFailed" class="done-warn">
             <Icon name="alert" :size="13" />
             {{ result.pushFailed }} 个推送失败，可在下载/日志窗口查看原因
+          </p>
+          <p v-if="addonlistLine" class="done-file" :class="{ bad: !addonlistLine.ok }">
+            <Icon :name="addonlistLine.ok ? 'file' : 'alert'" :size="13" />
+            <span :title="result?.path ?? ''">{{ addonlistLine.text }}</span>
           </p>
           <p v-if="closeIn !== null" class="done-count">
             {{ closeIn }} 秒后自动关闭
@@ -447,6 +465,27 @@ function onKey(e: KeyboardEvent) {
   gap: 6px;
   margin: 6px 0 0;
   font-size: 11.5px;
+  color: var(--warn-text);
+}
+
+/* addonlist.txt 的写入回执：成功是灰色事实陈述，失败才抢眼（用警示色） */
+.done-file {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+  min-width: 0;
+}
+
+.done-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.done-file.bad {
   color: var(--warn-text);
 }
 

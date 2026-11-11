@@ -206,6 +206,23 @@ impl AddonList {
         self.entries.len() != before
     }
 
+    /// 写完回读：把文件重新解析一遍，返回（条目总数, 启用条目数）。
+    ///
+    /// `fs::write` 返回 Ok 只说明「这次调用没报错」，内容仍可能没落地：文件被游戏
+    /// 独占、被安全软件拦写、磁盘满都可能让磁盘上还是旧的那一份。用户问的
+    /// 「到底写进去了没有」只有回读一遍才答得上，所以保存后一律来这里对一次。
+    pub fn verify(&self) -> AppResult<(usize, usize)> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| AppError::other("addonlist.txt 路径不正常，没法回读"))?;
+        let fresh = AddonList::load(dir)?;
+        Ok((
+            fresh.entries.len(),
+            fresh.entries.iter().filter(|entry| entry.enabled).count(),
+        ))
+    }
+
     /// 文件现在是不是只读（用来在界面上显示「已锁定」）。
     pub fn is_locked(&self) -> bool {
         std::fs::metadata(&self.path)

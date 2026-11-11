@@ -542,6 +542,12 @@ pub struct ApplyListResult {
     pub pushed: usize,
     /// 推送失败的个数
     pub push_failed: usize,
+    /// addonlist.txt 写完回读到的启用条数（自建库没有这个文件 → None）
+    pub addonlist_entries: Option<usize>,
+    /// 回读结果是否与预期一致（自建库 → None）
+    pub addonlist_ok: Option<bool>,
+    /// 回读失败 / 条数不符时的说明，成功时是 None
+    pub addonlist_note: Option<String>,
 }
 
 /// 推送进度事件的负载（前端画进度条用）。
@@ -687,6 +693,32 @@ pub async fn list_apply_push(
         let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
         meta.reorder(&order);
         meta.save()?;
+
+        // 写完立刻回读一次：`save()` 返回 Ok 不代表内容落地了（游戏独占、只读、
+        // 安全软件拦写都可能让它悄悄失败）。用户要的「最后写入成功没有」就是这一步。
+        let (addonlist_entries, addonlist_ok, addonlist_note) =
+            match ctx.enabled.verify_addonlist() {
+                Ok(Some(receipt)) => {
+                    if receipt.enabled >= enabled {
+                        (Some(receipt.enabled), Some(true), None)
+                    } else {
+                        let note = format!(
+                            "addonlist.txt 里只有 {} 条启用（文件共 {} 条），预期 {} 条——文件可能被游戏或安全软件占用，没能写进去",
+                            receipt.enabled, receipt.entries, enabled
+                        );
+                        logs::warn("library", note.clone());
+                        (Some(receipt.enabled), Some(false), Some(note))
+                    }
+                }
+                // 自建库：本来就没有 addonlist.txt，不算失败
+                Ok(None) => (None, None, None),
+                Err(err) => {
+                    let note = format!("addonlist.txt 回读失败：{err}");
+                    logs::warn("library", note.clone());
+                    (None, Some(false), Some(note))
+                }
+            };
+
         if ctx.is_game() && lock {
             ctx.enabled.lock_addonlist(true)?;
         }
@@ -702,14 +734,27 @@ pub async fn list_apply_push(
             locked: ctx.enabled.addonlist_locked(),
             pushed,
             push_failed,
+            addonlist_entries,
+            addonlist_ok,
+            addonlist_note,
         };
 
         emit("done", order.len(), None, bytes_total);
         logs::cmd(
             "library",
             format!(
-                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}）",
-                result.name, enabled, disabled, missing, pushed, push_failed
+                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}）· addonlist {}",
+                result.name,
+                enabled,
+                disabled,
+                missing,
+                pushed,
+                push_failed,
+                match addonlist_entries {
+                    Some(n) if addonlist_ok == Some(true) => format!("写入 {n} 条（回读校验通过）"),
+                    Some(n) => format!("只回读到 {n} 条（校验未通过）"),
+                    None => "不涉及（自建库）".to_string(),
+                }
             ),
         );
         Ok(result)

@@ -232,6 +232,16 @@ export interface ApplyListResult {
   pushed: number;
   /** 推送失败的个数 */
   pushFailed: number;
+  /**
+   * 写完 addonlist.txt 后回读到的启用条数。
+   *
+   * `null` = 自建库没有这个文件（只写了库内状态），不是失败。
+   */
+  addonlistEntries: number | null;
+  /** 回读结果是否与预期一致（`null` = 自建库，不涉及） */
+  addonlistOk: boolean | null;
+  /** 回读失败 / 条数不符时的说明 */
+  addonlistNote: string | null;
 }
 
 /**
