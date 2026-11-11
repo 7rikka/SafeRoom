@@ -1,0 +1,393 @@
+//! 从系统拖入的 VPK 导入到库根目录。
+//!
+//! 两条路：
+//! - `probe`：只**看**，把用户拖进来的文件/文件夹展开成候选清单（不落盘），
+//!   前端据此勾选、决定复制还是移动；
+//! - `import`：真正搬文件，并给搬进来的每个 vpk 打上「本地导入」标签。
+//!
+//! 几个约束：
+//!
+//! - 只认 `.vpk`。拖一整个 Steam 游戏目录进来也不会把几千个无关文件搬进库。
+//! - 目标永远是**库根目录**（不是子目录）：游戏只扫 `addons` 根目录，
+//!   放进子目录等于装了不生效。
+//! - 同名不覆盖，自动改成 `名字_1.vpk`。丢文件比留个丑名字糟糕得多。
+
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::error::{AppError, AppResult};
+
+/// 一次最多导入多少个（拖一整个下载目录进来时兜底，防止界面卡死）
+pub const MAX_FILES: usize = 500;
+/// 递归展开文件夹时的最大深度
+const MAX_DEPTH: usize = 8;
+/// 导入后打上的标签
+pub const IMPORT_TAG: &str = "本地导入";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DroppedFile {
+    /// 磁盘上的绝对路径
+    pub path: String,
+    /// 文件名（不含目录）
+    pub file_name: String,
+    pub size: u64,
+    /// 库里已经有同名文件：导入时会自动改名，界面上提示一下
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    /// 实际落进库的文件名（可能带 `_1` 后缀）
+    pub imported: Vec<String>,
+    /// 跳过的（不是 vpk / 源文件不见了 / 重复拖入）
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+    pub mode: String,
+}
+
+/// 是 `.vpk` 吗（大小写不敏感）
+pub fn is_vpk(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("vpk"))
+        .unwrap_or(false)
+}
+
+/// 展开用户拖进来的路径：文件直接收，文件夹递归找 vpk。
+///
+/// 不做去重以外的过滤——同名同大小也算重复（拖同一个文件两次很常见）。
+pub fn probe(paths: &[String], mods_dir: &Path) -> AppResult<Vec<DroppedFile>> {
+    let mut out: Vec<DroppedFile> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for raw in paths {
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            if is_vpk(&path) {
+                push_candidate(&mut out, &mut seen, &path, mods_dir);
+            }
+        } else if path.is_dir() {
+            walk(&path, &mut out, &mut seen, mods_dir, 0);
+        }
+        if out.len() >= MAX_FILES {
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        return Err(AppError::other(
+            "没有找到 .vpk 文件。可以拖单个 vpk、或者一个装着 vpk 的文件夹进来",
+        ));
+    }
+    Ok(out)
+}
+
+fn walk(
+    dir: &Path,
+    out: &mut Vec<DroppedFile>,
+    seen: &mut std::collections::BTreeSet<String>,
+    mods_dir: &Path,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_FILES {
+            return;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, out, seen, mods_dir, depth + 1);
+        } else if is_vpk(&path) {
+            push_candidate(out, seen, &path, mods_dir);
+        }
+    }
+}
+
+fn push_candidate(
+    out: &mut Vec<DroppedFile>,
+    seen: &mut std::collections::BTreeSet<String>,
+    path: &Path,
+    mods_dir: &Path,
+) {
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return;
+    };
+    // 同一个文件拖两次 / 文件夹和里面的文件各拖一次，只留一份
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !seen.insert(abs.to_string_lossy().to_ascii_lowercase()) {
+        return;
+    }
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    out.push(DroppedFile {
+        path: path.to_string_lossy().to_string(),
+        file_name: file_name.to_string(),
+        size,
+        exists: mods_dir.join(file_name).exists(),
+    });
+}
+
+/// 导入方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMode {
+    Copy,
+    Move,
+}
+
+impl ImportMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "move" => ImportMode::Move,
+            _ => ImportMode::Copy,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ImportMode::Copy => "copy",
+            ImportMode::Move => "move",
+        }
+    }
+}
+
+/// 把选中的文件搬进库根目录。
+///
+/// 单个文件失败不影响其余的：拖 50 个进来，其中 1 个被占用不该让另外 49 个白等。
+pub fn import_into(paths: &[String], mode: ImportMode, mods_dir: &Path) -> ImportReport {
+    let mut report = ImportReport {
+        mode: mode.as_str().to_string(),
+        ..ImportReport::default()
+    };
+    std::fs::create_dir_all(mods_dir).ok();
+
+    let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for raw in paths.iter().take(MAX_FILES) {
+        let src = PathBuf::from(raw);
+        let label = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw.as_str())
+            .to_string();
+
+        if !src.is_file() {
+            report.skipped.push(format!("{label}（源文件不存在）"));
+            continue;
+        }
+        if !is_vpk(&src) {
+            report.skipped.push(format!("{label}（不是 vpk）"));
+            continue;
+        }
+        // 已经在库里的源文件（拖库目录自己进来）直接跳过，否则会复制出一堆副本
+        if same_dir(&src, mods_dir) {
+            report.skipped.push(format!("{label}（已经在这个库里）"));
+            continue;
+        }
+
+        let target = unique_target(mods_dir, &label, &mut used);
+        let target_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&label)
+            .to_string();
+
+        match mode {
+            ImportMode::Copy => {
+                if let Err(err) = std::fs::copy(&src, &target) {
+                    report.errors.push(format!("{label}: {err}"));
+                    continue;
+                }
+            }
+            ImportMode::Move => {
+                if let Err(err) = move_file(&src, &target) {
+                    report.errors.push(format!("{label}: {err}"));
+                    continue;
+                }
+            }
+        }
+
+        used.insert(target_name.to_ascii_lowercase());
+        report.imported.push(target_name);
+    }
+
+    report
+}
+
+/// 优先 rename（同卷瞬间完成），跨卷时退回复制 + 删源文件。
+fn move_file(src: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, target) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, target)?;
+            // 复制成功了但删不掉源文件（被占用）不算失败，文件已经进库了
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn same_dir(file: &Path, dir: &Path) -> bool {
+    match (file.parent(), dir.canonicalize()) {
+        (Some(parent), Ok(target)) => parent
+            .canonicalize()
+            .map(|p| p == target)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// 找一个不冲突的目标路径：`a.vpk` → `a_1.vpk` → `a_2.vpk`…
+///
+/// `used` 记录本次已占用的名字：同一批里拖进两个 `a.vpk`（来自不同目录）时，
+/// 第一个 a.vpk 刚复制完还没落进 `exists()` 的视野，靠它才不会互相覆盖。
+fn unique_target(
+    mods_dir: &Path,
+    file_name: &str,
+    used: &std::collections::BTreeSet<String>,
+) -> PathBuf {
+    let taken = |p: &Path| {
+        p.exists()
+            || p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| used.contains(&n.to_ascii_lowercase()))
+                .unwrap_or(false)
+    };
+
+    let candidate = mods_dir.join(file_name);
+    if !taken(&candidate) {
+        return candidate;
+    }
+
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod");
+    for index in 1..1000 {
+        let next = mods_dir.join(format!("{stem}_{index}.vpk"));
+        if !taken(&next) {
+            return next;
+        }
+    }
+    // 极端情况（同名 1000 个）就带时间戳，总能落下来
+    mods_dir.join(format!(
+        "{stem}_{}.vpk",
+        crate::l4d2::addons::now_millis()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "l4d2_import_{tag}_{}",
+            crate::l4d2::addons::now_millis()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn probe_expands_folders_and_ignores_other_files() {
+        let src = temp_dir("src");
+        let lib = temp_dir("lib");
+        std::fs::write(src.join("a.vpk"), b"aaa").unwrap();
+        std::fs::write(src.join("b.txt"), b"bbb").unwrap();
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(src.join("nested/c.vpk"), b"ccc").unwrap();
+
+        let found = probe(&[src.to_string_lossy().to_string()], &lib).unwrap();
+        let mut names: Vec<String> = found.iter().map(|f| f.file_name.clone()).collect();
+        names.sort();
+        assert_eq!(names, vec!["a.vpk", "c.vpk"], "只收 vpk，且文件夹要递归");
+
+        // 没有 vpk 时给出人话
+        let empty = temp_dir("empty");
+        assert!(probe(&[empty.to_string_lossy().to_string()], &lib).is_err());
+
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&lib).ok();
+        std::fs::remove_dir_all(&empty).ok();
+    }
+
+    #[test]
+    fn copy_keeps_source_and_avoids_overwrite() {
+        let src = temp_dir("copy_src");
+        let lib = temp_dir("copy_lib");
+        let file = src.join("a.vpk");
+        std::fs::write(&file, b"payload").unwrap();
+        // 库里已有同名文件：不能覆盖
+        std::fs::write(lib.join("a.vpk"), b"original").unwrap();
+
+        let report = import_into(
+            &[file.to_string_lossy().to_string()],
+            ImportMode::Copy,
+            &lib,
+        );
+        assert_eq!(report.imported, vec!["a_1.vpk".to_string()]);
+        assert!(file.exists(), "复制模式源文件必须还在");
+        assert_eq!(std::fs::read(lib.join("a.vpk")).unwrap(), b"original");
+        assert_eq!(std::fs::read(lib.join("a_1.vpk")).unwrap(), b"payload");
+
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&lib).ok();
+    }
+
+    #[test]
+    fn move_removes_source() {
+        let src = temp_dir("move_src");
+        let lib = temp_dir("move_lib");
+        let file = src.join("b.vpk");
+        std::fs::write(&file, b"payload").unwrap();
+
+        let report = import_into(
+            &[file.to_string_lossy().to_string()],
+            ImportMode::Move,
+            &lib,
+        );
+        assert_eq!(report.imported, vec!["b.vpk".to_string()]);
+        assert!(!file.exists(), "移动模式源文件要消失");
+        assert_eq!(std::fs::read(lib.join("b.vpk")).unwrap(), b"payload");
+
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&lib).ok();
+    }
+
+    #[test]
+    fn two_same_named_files_in_one_batch_do_not_clobber() {
+        let one = temp_dir("one");
+        let two = temp_dir("two");
+        let lib = temp_dir("batch_lib");
+        std::fs::write(one.join("x.vpk"), b"first").unwrap();
+        std::fs::write(two.join("x.vpk"), b"second").unwrap();
+
+        let report = import_into(
+            &[
+                one.join("x.vpk").to_string_lossy().to_string(),
+                two.join("x.vpk").to_string_lossy().to_string(),
+            ],
+            ImportMode::Copy,
+            &lib,
+        );
+        assert_eq!(report.imported.len(), 2);
+        assert_ne!(report.imported[0], report.imported[1], "同名要自动改名");
+        let mut contents = vec![
+            std::fs::read(lib.join(&report.imported[0])).unwrap(),
+            std::fs::read(lib.join(&report.imported[1])).unwrap(),
+        ];
+        contents.sort();
+        assert_eq!(contents, vec![b"first".to_vec(), b"second".to_vec()]);
+
+        std::fs::remove_dir_all(&one).ok();
+        std::fs::remove_dir_all(&two).ok();
+        std::fs::remove_dir_all(&lib).ok();
+    }
+}

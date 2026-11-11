@@ -1,0 +1,485 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import Icon from "./Icon.vue";
+import { useApplyList } from "@/composables/useApplyList";
+import { formatBytes, formatDuration } from "@/utils";
+
+const {
+  open,
+  running,
+  phase,
+  listName,
+  mode,
+  modeLabel,
+  push,
+  total,
+  done,
+  current,
+  bytesDone,
+  bytesTotal,
+  bytesLeft,
+  speed,
+  eta,
+  elapsed,
+  percent,
+  result,
+  error,
+  closeIn,
+  close,
+} = useApplyList();
+
+/** 阶段文案 */
+const phaseText = computed(() => {
+  switch (phase.value) {
+    case "start":
+      return "准备中";
+    case "push":
+      return "正在推送 MOD 到游戏";
+    case "apply":
+      return "正在写入添加列表";
+    case "done":
+      return "已完成";
+    case "error":
+      return "出错了";
+    default:
+      return "";
+  }
+});
+
+/** 正在处理第几个（done 是「已处理完」，界面上要 +1 才符合直觉） */
+const ordinal = computed(() => Math.min(done.value + (running.value ? 1 : 0), total.value || 1));
+
+/** 复制模式才显示字节 / 速度 / 剩余时间 */
+const showBytes = computed(() => push.value && mode.value === "copy" && bytesTotal.value > 0);
+
+/** 软连接要管理员授权，得提前讲清楚，不然用户一脸懵地看着权限被拒 */
+const showSymlinkHint = computed(() => push.value && mode.value === "symlink");
+
+/** 完成后的统计行 */
+const summary = computed(() => {
+  const res = result.value;
+  if (!res) return "";
+  const parts = [`启用 ${res.enabled} 个`, `关闭 ${res.disabled} 个`];
+  if (res.pushed) parts.push(`推送 ${res.pushed} 个进游戏`);
+  if (res.missing) parts.push(`跳过缺失 ${res.missing} 个`);
+  return parts.join(" · ");
+});
+
+function onKey(e: KeyboardEvent) {
+  // 别让 Esc / Enter 冒到下面的清单窗口，那边也有快捷键
+  e.stopPropagation();
+  if (e.key === "Escape") {
+    e.preventDefault();
+    close();
+  }
+}
+</script>
+
+<template>
+  <Teleport to="body">
+    <div
+      v-if="open"
+      class="apply-overlay"
+      @keydown="onKey"
+      @click.self="!running && close()"
+    >
+      <div
+        class="apply-box"
+        role="dialog"
+        aria-modal="true"
+        aria-live="polite"
+        :aria-label="`应用清单 ${listName}`"
+        tabindex="-1"
+      >
+        <header class="apply-head">
+          <div class="apply-badge" :class="phase">
+            <Icon :name="phase === 'done' ? 'check' : phase === 'error' ? 'alert' : 'layers'" :size="18" />
+          </div>
+          <div class="apply-title">
+            <h3>应用清单《{{ listName }}》</h3>
+            <p class="apply-sub">
+              <span class="mode-chip">{{ modeLabel }}</span>
+              <span v-if="total" class="faint">共 {{ total }} 个 MOD</span>
+              <span class="faint">{{ phaseText }}</span>
+            </p>
+          </div>
+          <button v-if="!running" class="apply-x" title="关闭" @click="close">
+            <Icon name="x" :size="15" />
+          </button>
+        </header>
+
+        <p v-if="showSymlinkHint && phase !== 'done'" class="apply-note warn">
+          <Icon name="shield" :size="14" />
+          <span>
+            符号链接（软连接）需要管理员权限，Windows 会弹出「用户账户控制」授权框，请点<strong>允许</strong>；
+            拒绝了推送会失败（可在设置里换成硬链接或复制）。
+          </span>
+        </p>
+
+        <p v-else-if="!push && phase !== 'done'" class="apply-note info">
+          <Icon name="info" :size="14" />
+          <span>当前库不需要搬文件，只是把这份清单写进游戏添加列表。</span>
+        </p>
+
+        <div class="apply-progress">
+          <div class="bar">
+            <div class="bar-fill" :class="{ done: phase === 'done' }" :style="{ width: `${percent}%` }" />
+          </div>
+          <div class="bar-line">
+            <span v-if="total && phase !== 'done'" class="count">
+              第 {{ ordinal }} 个 / 共 {{ total }} 个
+            </span>
+            <span v-else-if="phase === 'done'" class="count">全部完成</span>
+            <span v-else class="count">正在统计要推送的 MOD…</span>
+            <span class="pct">{{ percent }}%</span>
+          </div>
+        </div>
+
+        <!-- 复制模式：大小 / 速度 / 剩余时间 -->
+        <dl v-if="showBytes" class="apply-stats">
+          <div>
+            <dt>已完成</dt>
+            <dd>{{ formatBytes(bytesDone) }}</dd>
+          </div>
+          <div>
+            <dt>剩余</dt>
+            <dd>{{ formatBytes(bytesLeft) }}</dd>
+          </div>
+          <div>
+            <dt>总大小</dt>
+            <dd>{{ formatBytes(bytesTotal) }}</dd>
+          </div>
+          <div>
+            <dt>速度</dt>
+            <dd>{{ speed > 0 ? `${formatBytes(speed)}/s` : "—" }}</dd>
+          </div>
+          <div>
+            <dt>剩余时间</dt>
+            <dd>{{ eta !== null ? formatDuration(eta) : "—" }}</dd>
+          </div>
+        </dl>
+
+        <p v-if="current && running" class="apply-current" :title="current">
+          <Icon name="file" :size="13" />
+          <span>{{ current }}</span>
+          <span class="faint">已用 {{ formatDuration(elapsed) }}</span>
+        </p>
+
+        <!-- 完成 / 失败 -->
+        <div v-if="phase === 'done'" class="apply-done">
+          <p class="done-line">
+            <Icon name="check" :size="14" />
+            <span>{{ push ? "推送完成" : "已完成" }} · {{ summary }}</span>
+          </p>
+          <p v-if="result && result.pushFailed" class="done-warn">
+            <Icon name="alert" :size="13" />
+            {{ result.pushFailed }} 个推送失败，可在下载/日志窗口查看原因
+          </p>
+          <p v-if="closeIn !== null" class="done-count">
+            {{ closeIn }} 秒后自动关闭
+          </p>
+        </div>
+
+        <p v-if="error" class="apply-error">
+          <Icon name="alert" :size="14" />
+          <span>{{ error }}</span>
+        </p>
+
+        <footer class="apply-actions">
+          <span v-if="running" class="faint hint">关掉这个窗口不影响推送，它会继续跑</span>
+          <button v-if="running" class="btn btn-ghost" @click="close">后台运行</button>
+          <button v-else-if="phase === 'error'" class="btn" @click="close">关闭</button>
+          <button v-else class="btn btn-primary" @click="close">完成</button>
+        </footer>
+      </div>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.apply-overlay {
+  position: fixed;
+  inset: 0;
+  /* 高于 Clarity 70、低于确认框 75，跟提示框同层但错开 */
+  z-index: 74;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--overlay);
+  backdrop-filter: blur(2px);
+}
+
+.apply-box {
+  width: min(500px, 100%);
+  padding: 18px 20px 16px;
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  outline: none;
+}
+
+.apply-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.apply-badge {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-line);
+}
+
+.apply-badge.done {
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  border-color: var(--ok-line);
+}
+
+.apply-badge.error {
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  border-color: var(--danger-line);
+}
+
+.apply-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.apply-title h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.apply-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.mode-chip {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--fill);
+  border: 1px solid var(--line-soft);
+  color: var(--text-2);
+  font-weight: 500;
+}
+
+.faint {
+  color: var(--text-3);
+}
+
+.apply-x {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-3);
+}
+
+.apply-x:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.apply-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 12px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.apply-note.warn {
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  color: var(--warn-text);
+}
+
+.apply-note.info {
+  background: var(--info-soft);
+  border: 1px solid var(--info-line);
+  color: var(--info-text);
+}
+
+.apply-note strong {
+  font-weight: 600;
+}
+
+.apply-progress {
+  margin-top: 14px;
+}
+
+.bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  transition: width 0.3s ease;
+}
+
+.bar-fill.done {
+  background: var(--ok);
+}
+
+.bar-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pct {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--accent-text);
+}
+
+.apply-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--line-soft);
+}
+
+.apply-stats dt {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.apply-stats dd {
+  margin: 3px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.apply-current {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 11px 0 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.apply-current > span:first-of-type {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.apply-done {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+}
+
+.done-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ok-text);
+}
+
+.done-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--warn-text);
+}
+
+.done-count {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.apply-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 12px 0 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.apply-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 15px;
+}
+
+.hint {
+  margin-right: auto;
+  font-size: 11px;
+}
+</style>

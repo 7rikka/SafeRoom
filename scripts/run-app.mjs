@@ -88,6 +88,10 @@ if (!has("no-build")) {
   // 注意不能用裸 cargo build —— debug 二进制会去连 devUrl(1420)，dev server 没起就是空白页。
   // beforeBuildCommand 已配置为 `npm run build`（vue-tsc + vite build），所以这里是完整校验。
   run(npxCmd, ["tauri", "build", "--debug", "--no-bundle"]);
+
+  // 软链接子程序是独立的 bin（src/bin/link.rs），tauri 只保证主程序，
+  // 这里补编译一次，免得软链接模式因为找不到它而静默退回复制。
+  run("cargo", ["build", "--manifest-path", join("src-tauri", "Cargo.toml"), "--bin", "SafeRoomLink"]);
 }
 
 if (!existsSync(exe)) {

@@ -426,50 +426,90 @@ pub struct InstallResult {
     pub fallback: Option<String>,
 }
 
+/// 复制进度的回调：每写一块就报一次累计字节数。
+///
+/// 只有真正「复制」时才会被调用（链接是瞬间完成的，没有进度可言）。
+pub type CopyProgress<'a> = &'a mut dyn FnMut(u64);
+
 /// 把 `src` 放到 `target`，按 `wanted` 选方式；链接建不起来就回退复制。
 ///
 /// 回退是必要的：硬链接不能跨卷，符号链接在 Windows 上要管理员或开发者模式，
 /// 直接报错会让用户觉得「装不进去」，而复制永远能成。
-pub fn place_file(
+///
+/// 复制模式下手动分块搬运而不是 `fs::copy`：一个 200MB 的包一次阻塞到底，
+/// 界面上只能干等，看不出是在动还是卡住了。
+pub fn place_file_with(
     src: &Path,
     target: &Path,
     wanted: InstallMode,
+    on_bytes: CopyProgress<'_>,
 ) -> AppResult<(InstallMode, Option<String>)> {
     match wanted {
         InstallMode::Copy => {
-            std::fs::copy(src, target)?;
+            copy_stream(src, target, on_bytes)?;
             Ok((InstallMode::Copy, None))
         }
         InstallMode::Hardlink => match std::fs::hard_link(src, target) {
             Ok(()) => Ok((InstallMode::Hardlink, None)),
             Err(err) => {
-                std::fs::copy(src, target)?;
+                copy_stream(src, target, on_bytes)?;
                 Ok((InstallMode::Copy, Some(format!("硬链接不可用（{err}）"))))
             }
         },
-        InstallMode::Symlink => match symlink_file(src, target) {
-            Ok(()) => Ok((InstallMode::Symlink, None)),
-            Err(err) => {
-                std::fs::copy(src, target)?;
-                Ok((
-                    InstallMode::Copy,
-                    Some(format!("符号链接不可用（{err}）")),
-                ))
+        // 符号链接走子程序来建：它只认「建软链接」这一件事，越界路径一律拒绝，
+        // 也能在需要提权时单独提，不必把整个主程序拉高权限
+        InstallMode::Symlink => {
+            let addons = target.parent().unwrap_or_else(|| Path::new("."));
+            let pair = [(src.to_path_buf(), target.to_path_buf())];
+            match crate::link_helper::symlink_batch(addons, &pair, &mut |_, _| {}) {
+                Ok(()) => Ok((InstallMode::Symlink, None)),
+                Err(err) => {
+                    copy_stream(src, target, on_bytes)?;
+                    Ok((
+                        InstallMode::Copy,
+                        Some(format!("符号链接不可用（{err}）")),
+                    ))
+                }
             }
-        },
+        }
     }
 }
 
-#[cfg(windows)]
-use std::os::windows::fs::symlink_file;
-#[cfg(unix)]
-use std::os::unix::fs::symlink as symlink_file;
+/// 分块复制（每块 1MB，够细也够快），每块结束回调一次累计字节。
+fn copy_stream(src: &Path, target: &Path, on_bytes: CopyProgress<'_>) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(target)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        total += n as u64;
+        on_bytes(total);
+    }
+    writer.flush()?;
+    Ok(())
+}
 
 /// 把自建库里的某个 vpk 装进游戏的 addons 并启用。
 pub fn install_to_game(
     settings: &Settings,
     source: &LibraryContext,
     rel_name: &str,
+) -> AppResult<InstallResult> {
+    install_to_game_with(settings, source, rel_name, &mut |_| {})
+}
+
+/// 带复制进度的 `install_to_game`（批量推送清单时用来画进度条）。
+pub fn install_to_game_with(
+    settings: &Settings,
+    source: &LibraryContext,
+    rel_name: &str,
+    on_bytes: CopyProgress<'_>,
 ) -> AppResult<InstallResult> {
     if source.is_game() {
         return Err(AppError::Other("这个库本身就是游戏库".to_string()));
@@ -500,9 +540,10 @@ pub fn install_to_game(
         .to_string();
     let mut index = 1;
     while target.exists() && !same_file(&src, &target) {
-        // 链接模式下重复点「安装到游戏」很常见（不占空间），
-        // 同名同大小的直接认作已装过，别再生成 `_1` 副本
-        if wanted != InstallMode::Copy && same_size(&src, &target) {
+        // 重复推送很常见（应用同一份清单、连点「安装到游戏」），
+        // 同名同体积的直接认作已装过，别再生成 `_1` 副本——复制模式下
+        // 一个 300MB 的包每点一次就多占一份，几次就把盘塞满了
+        if same_size(&src, &target) {
             let name = target
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -530,7 +571,7 @@ pub fn install_to_game(
     let mut used = wanted;
     let mut fallback = None;
     if !same_file(&src, &target) {
-        let (placed, reason) = place_file(&src, &target, wanted)?;
+        let (placed, reason) = place_file_with(&src, &target, wanted, on_bytes)?;
         if let Some(reason) = &reason {
             crate::logs::warn(
                 "library",
@@ -621,7 +662,8 @@ mod tests {
         let dst = dir.join("b.vpk");
         std::fs::write(&src, b"payload").unwrap();
 
-        let (used, fallback) = place_file(&src, &dst, InstallMode::Copy).unwrap();
+        let (used, fallback) =
+            place_file_with(&src, &dst, InstallMode::Copy, &mut |_| {}).unwrap();
         assert_eq!(used, InstallMode::Copy);
         assert!(fallback.is_none());
         assert_eq!(std::fs::read(&dst).unwrap(), b"payload");
@@ -640,7 +682,8 @@ mod tests {
         let dst = dir.join("b.vpk");
         std::fs::write(&src, b"payload").unwrap();
 
-        let (used, fallback) = place_file(&src, &dst, InstallMode::Hardlink).unwrap();
+        let (used, fallback) =
+            place_file_with(&src, &dst, InstallMode::Hardlink, &mut |_| {}).unwrap();
         assert_eq!(used, InstallMode::Hardlink, "同卷硬链接不该回退: {fallback:?}");
         assert!(fallback.is_none());
 
@@ -661,7 +704,8 @@ mod tests {
         let dst = dir.join("b.vpk");
         std::fs::write(&src, b"payload").unwrap();
 
-        let (used, fallback) = place_file(&src, &dst, InstallMode::Symlink).unwrap();
+        let (used, fallback) =
+            place_file_with(&src, &dst, InstallMode::Symlink, &mut |_| {}).unwrap();
         match used {
             InstallMode::Symlink => {
                 // Windows 需要管理员或开发者模式才会走到这里

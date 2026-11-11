@@ -5,6 +5,9 @@ description = "SafeRoom — 安全屋，L4D2 MOD 管理器"
 authors = ["SafeRoom"]
 edition = "2021"
 rust-version = "1.77.2"
+# 有两个 bin（主程序 + 软链接子程序），得指名哪个是入口，
+# 否则 tauri CLI 会报 "failed to find main binary"
+default-run = "SafeRoom"
 
 [lib]
 name = "saferoom_lib"
@@ -14,6 +17,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "SafeRoom"
 path = "src/main.rs"
+
+# 软链接子程序：只负责建符号链接，见 src/bin/link.rs 里的安全约束
+[[bin]]
+name = "SafeRoomLink"
+path = "src/bin/link.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

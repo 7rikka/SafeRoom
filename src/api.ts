@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { mockApi } from "./mock";
 import type {
   ApplyListResult,
+  UpdateCheck,
+  UpdatePrefs,
   AuthorEntry,
   AuthorFillResult,
   Bootstrap,
@@ -9,8 +11,11 @@ import type {
   DeeplinkNotice,
   DeeplinkStatus,
   DownloadTask,
+  DroppedFile,
   EnqueueResult,
+  FoldersFile,
   GameLocation,
+  ImportReport,
   InstallMode,
   InstallResult,
   LaunchReport,
@@ -208,6 +213,7 @@ const COMMAND_ZH: Record<string, string> = {
   deeplink_open: "打开深链",
   deeplink_register: "注册深链协议",
   deeplink_take: "取待处理深链",
+  debug_shortcut_set: "设置调试快捷键",
   download_cancel: "取消下载",
   download_cancel_all: "取消全部下载",
   download_clear: "清理下载记录",
@@ -231,9 +237,17 @@ const COMMAND_ZH: Record<string, string> = {
   library_list: "读取库列表",
   library_open: "打开库",
   library_remove: "移除库",
+  folder_create: "新建文件夹",
+  import_probe: "解析拖入的文件",
+  import_vpks: "导入 VPK",
+  folder_delete: "删除文件夹",
+  folder_rename: "重命名文件夹",
+  folders_load: "读取文件夹",
+  mods_assign_folder: "移动 MOD 到文件夹",
   library_rename: "重命名库",
   launch_options_set: "保存启动参数",
   list_add_mods: "清单添加 MOD",
+  list_apply_push: "应用清单",
   list_create: "新建清单",
   list_delete: "删除清单",
   list_import: "导入清单",
@@ -252,6 +266,10 @@ const COMMAND_ZH: Record<string, string> = {
   mods_scan: "扫描 MOD 库",
   network_probe: "测试 Steam 连通性",
   notifications_set: "设置桌面提醒",
+  update_check: "检查更新",
+  update_download: "下载更新",
+  update_install: "安装更新",
+  update_settings_set: "设置更新偏好",
   path_open: "打开本地路径",
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
@@ -607,6 +625,46 @@ export const api = {
   setServerViaProxy: (enabled: boolean) =>
     call<boolean>("server_via_proxy_set", { enabled }, async () => enabled),
 
+  /* ---- MOD 库文件夹（虚拟分组，不动文件） ---- */
+  foldersLoad: (libraryId?: string | null) =>
+    call<FoldersFile>("folders_load", { libraryId: libraryId ?? null }, () =>
+      mockApi.foldersLoad(),
+    ),
+
+  folderCreate: (libraryId: string | null | undefined, name: string) =>
+    call<FoldersFile>("folder_create", { libraryId: libraryId ?? null, name }, () =>
+      mockApi.folderCreate(name),
+    ),
+
+  folderRename: (libraryId: string | null | undefined, id: string, name: string) =>
+    call<FoldersFile>("folder_rename", { libraryId: libraryId ?? null, id, name }, () =>
+      mockApi.folderRename(id, name),
+    ),
+
+  folderDelete: (libraryId: string | null | undefined, id: string) =>
+    call<FoldersFile>("folder_delete", { libraryId: libraryId ?? null, id }, () =>
+      mockApi.folderDelete(id),
+    ),
+
+  /** `folderId` 为 null = 移回根目录 */
+  assignFolder: (libraryId: string | null | undefined, files: string[], folderId: string | null) =>
+    call<FoldersFile>(
+      "mods_assign_folder",
+      { libraryId: libraryId ?? null, files, folderId },
+      () => mockApi.assignFolder(files, folderId),
+    ),
+
+  /* ---- 拖入 VPK 导入 ---- */
+  importProbe: (libraryId: string | null | undefined, paths: string[]) =>
+    call<DroppedFile[]>("import_probe", { libraryId: libraryId ?? null, paths }, () =>
+      mockApi.importProbe(paths),
+    ),
+
+  importVpks: (libraryId: string | null | undefined, paths: string[], mode: "copy" | "move") =>
+    call<ImportReport>("import_vpks", { libraryId: libraryId ?? null, paths, mode }, () =>
+      mockApi.importVpks(paths, mode),
+    ),
+
   /* ---- MOD 清单 ---- */
   listsLoad: (libraryId?: string | null) =>
     call<ModList[]>("lists_load", { libraryId: libraryId ?? null }, () => mockApi.listsLoad()),
@@ -653,18 +711,25 @@ export const api = {
       () => mockApi.listPrune(id),
     ),
 
-  /** 把一个清单整份应用成当前加载列表（写 addonlist.txt，其余 MOD 关掉） */
-  listApply: (libraryId: string | null | undefined, id: string) =>
+  /**
+   * 应用清单；自建库还会把文件推送进游戏 addons。
+   *
+   * 推送进度通过 `list://push` 事件流式回报，所以调用方要先把进度对话框
+   * 画出来再等结果——不能像普通命令那样只看返回值。
+   */
+  listApplyPush: (libraryId: string | null | undefined, id: string, install: boolean) =>
     call<ApplyListResult>(
-      "lists_apply",
-      { libraryId: libraryId ?? null, id },
+      "list_apply_push",
+      { libraryId: libraryId ?? null, id, install },
       async () => ({
         name: "演示清单",
         enabled: 3,
         disabled: 5,
         missing: 0,
-        path: "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Left 4 Dead 2\\left4dead2\\addonlist.txt",
-        locked: true,
+        path: null,
+        locked: false,
+        pushed: install ? 3 : 0,
+        pushFailed: 0,
       }),
     ),
 
@@ -902,6 +967,10 @@ export const api = {
   setDebugMode: (on: boolean) =>
     call<boolean>("debug_mode_set", { on }, () => mockApi.setDebugMode(on)),
 
+  /** 改日志窗口的快捷键，后端会回传规范化之后的写法 */
+  setDebugShortcut: (shortcut: string) =>
+    call<string>("debug_shortcut_set", { shortcut }, () => mockApi.setDebugShortcut(shortcut)),
+
   debugLogs: (limit = 600) =>
     call<DebugLogLine[]>("debug_logs", { limit }, () => mockApi.debugLogs(limit)),
 
@@ -918,6 +987,23 @@ export const api = {
 
   probeNetwork: () =>
     call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),
+
+  /* ---- 在线更新 ---- */
+  /** 查一次更新（频道 / 地址都按设置里的走） */
+  updateCheck: () =>
+    call<UpdateCheck>("update_check", undefined, () => mockApi.updateCheck()),
+
+  /** 下载安装包，进度走 `update://progress` 事件；返回落盘路径 */
+  updateDownload: (url: string, sha1: string | null) =>
+    call<string>("update_download", { url, sha1 }, () => mockApi.updateDownload(url)),
+
+  /** 运行已下载的安装包并退出（只认更新目录里的 exe / msi） */
+  updateInstall: (path: string) =>
+    call<void>("update_install", { path }, () => mockApi.updateInstall(path)),
+
+  /** 保存更新设置（三个字段都可选，只传改动的那个） */
+  updateSettingsSet: (patch: { channel?: string; auto?: boolean; url?: string }) =>
+    call<UpdatePrefs>("update_settings_set", patch, () => mockApi.updateSettingsSet(patch)),
 
   /* ---- 浏览器扩展联动 ---- */
   /** 取走还没被显示的深链提示（冷启动时后端比界面先收到链接） */

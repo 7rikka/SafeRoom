@@ -4,7 +4,10 @@ import type {
   Bootstrap,
   DebugLogLine,
   DownloadTask,
+  DroppedFile,
   EnqueueResult,
+  FoldersFile,
+  ImportReport,
   GameLocation,
   InstallMode,
   InstallResult,
@@ -25,6 +28,8 @@ import type {
   Settings,
   SprayResult,
   SprayPlan,
+  UpdateCheck,
+  UpdatePrefs,
   ToggleResult,
   VpkEntryView,
   VpkSummary,
@@ -193,11 +198,21 @@ let settings: Settings = {
   lastScanAt: now - 3_600_000,
   lastScanCount: gameMods.length,
   debugMode: false,
+  debugShortcut: "Ctrl+F12",
+  updateChannel: "stable",
+  autoCheckUpdate: true,
+  updateUrl: "",
 };
 
 const delay = (ms = 320) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** 演示用的清单（只在浏览器 mock 模式里有） */
+let mockFolders: FoldersFile = {
+  version: 1,
+  folders: [{ id: "f1", name: "常用", createdAt: now - 5 * DAY }],
+  assign: { "hard_rain.vpk": "f1" },
+};
+
 let mockLists: ModList[] = [
   {
     id: "l1",
@@ -639,6 +654,78 @@ export const mockApi = {
   },
 
   /* ---- MOD 清单（内存态，够界面调试用） ---- */
+  async importProbe(paths: string[]): Promise<DroppedFile[]> {
+    await delay(80);
+    return paths
+      .filter((p) => p.toLowerCase().endsWith(".vpk"))
+      .map((p) => {
+        const fileName = p.split(/[\\/]/).pop() ?? p;
+        return { path: p, fileName, size: 12 * 1024 * 1024, exists: false };
+      });
+  },
+
+  async importVpks(paths: string[], mode: "copy" | "move"): Promise<ImportReport> {
+    await delay(200);
+    return {
+      imported: paths.map((p) => p.split(/[\\/]/).pop() ?? p),
+      skipped: [],
+      errors: [],
+      mode,
+    };
+  },
+
+  async foldersLoad(): Promise<FoldersFile> {
+    await delay(40);
+    return mockFolders;
+  },
+
+  async folderCreate(name: string): Promise<FoldersFile> {
+    await delay(60);
+    mockFolders = {
+      ...mockFolders,
+      folders: [
+        ...mockFolders.folders,
+        { id: `f${Date.now()}`, name: name.trim(), createdAt: Date.now() },
+      ],
+    };
+    return mockFolders;
+  },
+
+  async folderRename(id: string, name: string): Promise<FoldersFile> {
+    await delay(50);
+    mockFolders = {
+      ...mockFolders,
+      folders: mockFolders.folders.map((f) => (f.id === id ? { ...f, name: name.trim() } : f)),
+    };
+    return mockFolders;
+  },
+
+  async folderDelete(id: string): Promise<FoldersFile> {
+    await delay(50);
+    const assign: Record<string, string> = {};
+    for (const [file, folder] of Object.entries(mockFolders.assign)) {
+      if (folder !== id) assign[file] = folder;
+    }
+    mockFolders = {
+      ...mockFolders,
+      folders: mockFolders.folders.filter((f) => f.id !== id),
+      assign,
+    };
+    return mockFolders;
+  },
+
+  async assignFolder(files: string[], folderId: string | null): Promise<FoldersFile> {
+    await delay(50);
+    const assign = { ...mockFolders.assign };
+    for (const file of files) {
+      const key = file.replace(/\\/g, "/").toLowerCase();
+      if (folderId) assign[key] = folderId;
+      else delete assign[key];
+    }
+    mockFolders = { ...mockFolders, assign };
+    return mockFolders;
+  },
+
   async listsLoad(): Promise<ModList[]> {
     await delay(60);
     return mockLists;
@@ -1332,6 +1419,57 @@ export const mockApi = {
     await delay(60);
     settings = { ...settings, debugMode: on };
     return on;
+  },
+
+  /* ---- 在线更新（浏览器里只演示界面，不真的下载）---- */
+  async updateCheck(): Promise<UpdateCheck> {
+    await delay(150);
+    return {
+      current: "0.0.1",
+      channel: settings.updateChannel,
+      latest: settings.updateChannel === "beta" ? "0.1.1" : "0.1.0",
+      newer: true,
+      notes: "演示数据：新增文件夹分组、拖入导入、清单推送进度与在线更新。",
+      publishedAt: new Date(now - 86_400_000).toISOString(),
+      url: "https://example.com/SafeRoom_0.1.0_x64-setup.exe",
+      sha1: "",
+      size: 84_000_000,
+    };
+  },
+
+  async updateDownload(url: string): Promise<string> {
+    await delay(500);
+    return `C:/tmp/${url.split("/").pop() ?? "SafeRoom-update.exe"}`;
+  },
+
+  async updateInstall(_path: string): Promise<void> {
+    await delay(80);
+  },
+
+  async updateSettingsSet(patch: {
+    channel?: string;
+    auto?: boolean;
+    url?: string;
+  }): Promise<UpdatePrefs> {
+    await delay(50);
+    settings = {
+      ...settings,
+      updateChannel: patch.channel ?? settings.updateChannel,
+      autoCheckUpdate: patch.auto ?? settings.autoCheckUpdate,
+      updateUrl: patch.url ?? settings.updateUrl,
+    };
+    return {
+      channel: settings.updateChannel,
+      autoCheck: settings.autoCheckUpdate,
+      url: settings.updateUrl,
+    };
+  },
+
+  /** 浏览器预览不做规范化，原样存下（真实校验在后端） */
+  async setDebugShortcut(shortcut: string): Promise<string> {
+    await delay(40);
+    settings = { ...settings, debugShortcut: shortcut };
+    return shortcut;
   },
 
   async debugLogs(limit = 600): Promise<DebugLogLine[]> {

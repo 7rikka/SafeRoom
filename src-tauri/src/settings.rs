@@ -69,6 +69,85 @@ fn default_true() -> bool {
     true
 }
 
+/// 默认的调试窗口快捷键
+pub const DEFAULT_DEBUG_SHORTCUT: &str = "Ctrl+F12";
+
+fn default_debug_shortcut() -> String {
+    DEFAULT_DEBUG_SHORTCUT.to_string()
+}
+
+fn default_update_channel() -> String {
+    "stable".to_string()
+}
+
+fn default_update_url() -> String {
+    crate::update::DEFAULT_UPDATE_URL.to_string()
+}
+
+/// 把用户输入的快捷键收敛成统一写法（`Ctrl+Shift+F12`）。
+///
+/// 为什么存字符串而不是枚举：前端录制出来的组合太杂（F1..F12 加几个修饰键，
+/// 还得留出以后支持字母的余地），枚举会让「不认识的值」把整份配置打回默认。
+/// 这里只做规范化：认得出来就用规范写法存，认不出来返回 None 让调用方报错。
+pub fn normalize_shortcut(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw
+        .split('+')
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut key: Option<String> = None;
+
+    for part in parts {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" => alt = true,
+            "shift" => shift = true,
+            "meta" | "win" | "cmd" | "super" => return None,
+            _ => {
+                // 主键只允许一个，且必须是功能键或单个字符
+                if key.is_some() {
+                    return None;
+                }
+                let upper = part.to_ascii_uppercase();
+                let is_fn = upper
+                    .strip_prefix('F')
+                    .and_then(|n| n.parse::<u8>().ok())
+                    .map(|n| (1..=24).contains(&n))
+                    .unwrap_or(false);
+                let is_single = part.chars().count() == 1;
+                if !is_fn && !is_single {
+                    return None;
+                }
+                key = Some(upper);
+            }
+        }
+    }
+
+    // 至少一个修饰键：裸 F12 之类的按键要留给游戏 / 系统，不能霸占
+    if !ctrl && !alt && !shift {
+        return None;
+    }
+    let mut out = String::new();
+    if ctrl {
+        out.push_str("Ctrl+");
+    }
+    if alt {
+        out.push_str("Alt+");
+    }
+    if shift {
+        out.push_str("Shift+");
+    }
+    out.push_str(&key?);
+    Some(out)
+}
+
 /// 默认启动页。选首页而不是 MOD 库：新用户第一次打开还没有库，落在空列表上
 /// 不如落在「选游戏目录 / 建库」的引导页。
 pub const DEFAULT_START_VIEW: &str = "home";
@@ -207,6 +286,21 @@ pub struct Settings {
     pub favorite_servers: Vec<String>,
     /// 调试模式：额外开一个窗口实时显示后台日志
     pub debug_mode: bool,
+    /// 接收哪个频道的更新：`stable` / `beta`
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    /// 启动后自动查一次更新
+    #[serde(default = "default_true")]
+    pub auto_check_update: bool,
+    /// `latest.json` 的地址；留空时用内置默认（同一个 Worker）
+    #[serde(default = "default_update_url")]
+    pub update_url: String,
+    /// 打开 / 关闭调试窗口的快捷键（默认 `Ctrl+F12`）
+    ///
+    /// 只在程序窗口有焦点时生效——不注册成系统级全局热键，免得在别的游戏／
+    /// 编辑器里误触。
+    #[serde(default = "default_debug_shortcut")]
+    pub debug_shortcut: String,
     pub last_scan_at: Option<u64>,
     pub last_scan_count: Option<usize>,
 }
@@ -238,6 +332,10 @@ impl Default for Settings {
             server_blocks: Vec::new(),
             favorite_servers: Vec::new(),
             debug_mode: false,
+            debug_shortcut: default_debug_shortcut(),
+            update_channel: default_update_channel(),
+            auto_check_update: true,
+            update_url: default_update_url(),
             last_scan_at: None,
             last_scan_count: None,
         }
@@ -332,8 +430,55 @@ impl Settings {
             .clamp(1, MAX_CONCURRENT_DOWNLOADS)
     }
 
+    /// 更新频道；认不出来的一律当稳定版
+    pub fn update_channel(&self) -> &'static str {
+        match self.update_channel.trim().to_ascii_lowercase().as_str() {
+            "beta" => "beta",
+            _ => "stable",
+        }
+    }
+
+    /// 更新地址；没填就用默认中转
+    pub fn update_url(&self) -> String {
+        let raw = self.update_url.trim();
+        if raw.is_empty() {
+            crate::update::DEFAULT_UPDATE_URL.to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+
     /// 「安装到游戏」的方式；值不合法时按默认处理，不会让整个配置反序列化失败。
     pub fn install_mode(&self) -> InstallMode {
         InstallMode::parse(&self.install_mode)
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::normalize_shortcut;
+
+    #[test]
+    fn normalizes_case_and_order() {
+        assert_eq!(normalize_shortcut("ctrl+f12").as_deref(), Some("Ctrl+F12"));
+        assert_eq!(
+            normalize_shortcut(" shift + alt + m ").as_deref(),
+            Some("Alt+Shift+M")
+        );
+        assert_eq!(normalize_shortcut("Control+F1").as_deref(), Some("Ctrl+F1"));
+        assert_eq!(normalize_shortcut("ctrl+k").as_deref(), Some("Ctrl+K"));
+    }
+
+    #[test]
+    fn rejects_bare_or_impossible_combos() {
+        // 裸键会被游戏 / 系统抢走，不收
+        assert!(normalize_shortcut("F12").is_none());
+        // 只有修饰键，没有主键
+        assert!(normalize_shortcut("Ctrl+Shift").is_none());
+        // Win 键在 WebView 里收不到，直接拒绝，免得存了却按不出来
+        assert!(normalize_shortcut("Ctrl+Meta").is_none());
+        // 两个主键
+        assert!(normalize_shortcut("Ctrl+A+B").is_none());
+        assert!(normalize_shortcut("").is_none());
     }
 }

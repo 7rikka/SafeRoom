@@ -9,11 +9,41 @@ import { basename, formatBytes, formatDate, hueOf } from "@/utils";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 
-const props = withDefaults(defineProps<{ mod: ModEntry; busy: boolean; size?: "md" | "sm" }>(), {
-  size: "md",
-});
+const props = withDefaults(
+  defineProps<{
+    mod: ModEntry;
+    busy: boolean;
+    size?: "md" | "sm";
+    /** 是否在多选里（父组件持有选择状态） */
+    picked?: boolean;
+  }>(),
+  { size: "md", picked: false },
+);
 
-defineEmits<{ (e: "toggle"): void; (e: "open"): void; (e: "delete"): void }>();
+const emit = defineEmits<{
+  (e: "toggle"): void;
+  (e: "open"): void;
+  (e: "delete"): void;
+  /** 右键：父组件弹菜单 */
+  (e: "menu", mod: ModEntry, event: MouseEvent): void;
+  /** Ctrl / Shift 点击：交给父组件做多选 */
+  (e: "pick", mod: ModEntry, event: MouseEvent): void;
+}>();
+
+function onClick(event: MouseEvent) {
+  if (event.ctrlKey || event.metaKey || event.shiftKey) {
+    emit("pick", props.mod, event);
+    return;
+  }
+  emit("open");
+}
+
+function onDragStart(event: DragEvent) {
+  if (!event.dataTransfer) return;
+  event.dataTransfer.effectAllowed = "move";
+  event.dataTransfer.setData("application/x-saferoom-mods", JSON.stringify([props.mod.fileName]));
+  event.dataTransfer.setData("text/plain", props.mod.fileName);
+}
 
 const { activeId, displayTitle, tagLang } = useLibrary();
 
@@ -70,14 +100,18 @@ watch(() => props.mod.fileName, loadImage);
 <template>
   <article
     class="mod-card"
-    :class="{ off: !mod.enabled, invalid: !mod.valid, sm: size === 'sm' }"
+    :class="{ off: !mod.enabled, invalid: !mod.valid, sm: size === 'sm', picked }"
     tabindex="0"
     role="button"
     :aria-label="title"
-    @click="$emit('open')"
+    draggable="true"
+    @click="onClick"
     @keydown.enter.prevent="$emit('open')"
     @keydown.space.prevent="$emit('open')"
+    @contextmenu.prevent="$emit('menu', mod, $event)"
+    @dragstart="onDragStart"
   >
+    <span v-if="picked" class="pick-mark"><Icon name="check" :size="11" /></span>
     <div class="thumb">
       <img v-if="image" class="thumb-img" :src="image" :alt="title" loading="lazy" />
       <div v-else class="thumb-fallback" :style="fallbackStyle">
@@ -146,6 +180,27 @@ watch(() => props.mod.fileName, loadImage);
   transform: translateY(-3px);
   border-color: var(--accent-line);
   box-shadow: var(--shadow-card);
+}
+
+/* 选中态：边框加粗 + 左上角勾，和表格视图的 picked 行呼应 */
+.mod-card.picked {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.pick-mark {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  z-index: 3;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 5px;
+  color: var(--accent-fg, #fff);
+  background: var(--accent);
+  box-shadow: var(--shadow-sm);
 }
 
 .thumb {

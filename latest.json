@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "channels": {
+    "stable": {
+      "version": "0.1.0",
+      "pubDate": "2026-02-01T00:00:00Z",
+      "notes": "稳定版：MOD 库文件夹分组、拖入 VPK 导入、清单推送进度、软链接子程序、在线更新。",
+      "platforms": {
+        "windows-x86_64": {
+          "url": "https://server.l4d2game.workers.dev/download/SafeRoom_0.1.0_x64-setup.exe",
+          "sha1": "",
+          "size": 0
+        }
+      }
+    },
+    "beta": {
+      "version": "0.1.1-beta",
+      "pubDate": "2026-02-10T00:00:00Z",
+      "notes": "测试版（版本号带 -beta）：在稳定版基础上修了复制模式下重复推送会多存一份文件的问题。",
+      "platforms": {
+        "windows-x86_64": {
+          "url": "https://server.l4d2game.workers.dev/download/SafeRoom_0.1.1_x64-setup.exe",
+          "sha1": "",
+          "size": 0
+        }
+      }
+    }
+  }
+}

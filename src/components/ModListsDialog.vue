@@ -5,6 +5,7 @@ import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask } from "@/composables/useConfirm";
+import { useApplyList } from "@/composables/useApplyList";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { decodeShare, encodeShare } from "@/modlist";
@@ -23,7 +24,9 @@ const emit = defineEmits<{ (e: "close"): void }>();
 
 const toast = useToast();
 /** 标签语言跟着设置走（与库页面的筛选浮层同一个来源） */
-const { tagLang, isGameLibrary, applyList } = useLibrary();
+const { tagLang, isGameLibrary, installMode, hasGame, activeId, refresh } = useLibrary();
+/** 应用清单的进度对话框（单例，挂在 App 上） */
+const { run: runApply } = useApplyList();
 
 const lists = ref<ModList[]>([]);
 const selectedId = ref<string | null>(null);
@@ -56,10 +59,28 @@ const existing = computed(() => {
   return map;
 });
 
-const missingCount = computed(
-  () =>
-    selected.value?.mods.filter((m) => !existing.value.has(m.file.toLowerCase())).length ?? 0,
-);
+/**
+ * 清单条目里有多少「库里没有」。
+ *
+ * 优先按**工坊 id** 判：同一个 MOD 在游戏库叫 `workshop/123.vpk`、在自建库叫
+ * `123/123.vpk`，光比文件名会把明明下过的条目误判成缺失。
+ * 没有工坊 id 的（本地导入的 vpk）才退回比文件名。
+ */
+const existingById = computed(() => {
+  const map = new Map<string, ModEntry>();
+  for (const mod of props.mods) {
+    if (mod.workshopId) map.set(mod.workshopId, mod);
+  }
+  return map;
+});
+
+function isMissing(item: ListItem): boolean {
+  if (item.workshopId) return !existingById.value.has(item.workshopId);
+  return !existing.value.has(item.file.replace(/\\/g, "/").toLowerCase());
+}
+
+const missingItems = computed(() => (selected.value?.mods ?? []).filter(isMissing));
+const missingCount = computed(() => missingItems.value.length);
 
 const pickable = computed(() => {
   const inList = new Set((selected.value?.mods ?? []).map((m) => m.file.toLowerCase()));
@@ -149,6 +170,111 @@ async function createList() {
     toast.error(toMessage(err));
   }
   busy.value = false;
+}
+
+/* ---------------- 完整性校验 ---------------- */
+
+const verifying = ref(false);
+
+/**
+ * 校验清单完整性：把不在库里的条目直接加进下载队列。
+ *
+ * 逐条入队而不是批量：一条失败（下架 / 已删除）不该让整份清单都下不了，
+ * 失败的条目单独报出来。
+ */
+async function verifyAndFetch() {
+  if (!selected.value || verifying.value) return;
+  const target = selected.value;
+  const missing = missingItems.value;
+  if (!missing.length) {
+    toast.success(`《${target.name}》里的 MOD 都在库里`);
+    return;
+  }
+
+  const withId = missing.filter((m) => !!m.workshopId);
+  const noId = missing.length - withId.length;
+  if (!withId.length) {
+    toast.error("缺失的条目没有工坊 id，没法自动下载，请手动补");
+    return;
+  }
+
+  verifying.value = true;
+  let enqueued = 0;
+  let duplicated = 0;
+  const errors: string[] = [];
+  try {
+    for (const item of withId) {
+      try {
+        const result = await api.downloadAdd({
+          workshopId: item.workshopId!,
+          libraryId: props.libraryId ?? undefined,
+          title: item.title ?? undefined,
+        });
+        if (result.created) enqueued += 1;
+        else duplicated += 1;
+      } catch (err) {
+        errors.push(`${item.title ?? item.file}: ${toMessage(err)}`);
+      }
+    }
+    if (enqueued) toast.success(`已把 ${enqueued} 个缺失的 MOD 加入下载队列`);
+    if (duplicated) toast.info(`${duplicated} 个已经在下载队列里了`);
+    if (errors.length) toast.error(`${errors.length} 个入队失败：${errors[0]}`);
+    if (noId) toast.info(`另有 ${noId} 个条目没有工坊 id，需要手动补`);
+  } finally {
+    verifying.value = false;
+  }
+}
+
+/* ---------------- 从 Steam 合集导入 ---------------- */
+
+const collectionInput = ref("");
+const importingCollection = ref(false);
+
+/** 从「分享链接」或纯 id 里抠出合集 id */
+function parseCollectionId(raw: string): string | null {
+  const text = raw.trim();
+  const fromUrl = text.match(/[?&]id=(\d+)/);
+  if (fromUrl) return fromUrl[1];
+  return /^\d+$/.test(text) ? text : null;
+}
+
+async function importFromCollection() {
+  const id = parseCollectionId(collectionInput.value);
+  if (!id) {
+    toast.error("看不懂这个地址。可以直接粘贴合集 id（一串数字）或它的创意工坊链接");
+    return;
+  }
+  importingCollection.value = true;
+  try {
+    const found = await api.workshopResolve(id);
+    if (found.kind !== "collection") {
+      toast.error("这个链接是单个物品，不是合集。单个物品可以直接下载，不用走清单");
+      return;
+    }
+    const items: ListItem[] = found.items.map((item) => ({
+      // 游戏库里工坊 MOD 就叫 workshop/<id>.vpk；自建库是 <id>/<id>.vpk。
+      // 这里只是给个占位，判「未下载」靠 workshopId，不靠这个文件名。
+      file: `workshop/${item.id}.vpk`,
+      title: (item.cnTitle ?? item.title ?? "").trim() || null,
+      workshopId: item.id,
+    }));
+    if (!items.length) {
+      toast.error("这个合集里没有物品");
+      return;
+    }
+    const name = ((found.cnTitle ?? found.title ?? "").trim() || `合集 ${id}`).slice(0, 40);
+    const created = await api.listImport(props.libraryId, name, items);
+    await load(created.id);
+    collectionInput.value = "";
+    mode.value = "edit";
+    toast.success(
+      `已导入合集《${name}》，${items.length} 个条目（只记引用，没有下载 MOD 本体）`,
+    );
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    importingCollection.value = false;
+  }
 }
 
 function startRename() {
@@ -259,7 +385,17 @@ async function applyCurrent() {
   if (!list || !list.mods.length || applying.value) return;
   applying.value = true;
   try {
-    await applyList(list.id, props.libraryId);
+    // 自建库 + 配了游戏目录时，应用清单顺带把文件推进 addons（链接 / 复制按设置走）
+    const install = !isGameLibrary.value && hasGame.value;
+    const result = await runApply({
+      libraryId: props.libraryId ?? activeId.value,
+      listId: list.id,
+      listName: list.name,
+      install,
+      expectPush: install,
+      mode: installMode.value,
+    });
+    if (result) await refresh();
   } finally {
     applying.value = false;
   }
@@ -492,7 +628,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                 <div class="meta-line">
                   共 {{ selected.mods.length }} 个 MOD
                   <template v-if="missingCount">
-                    · <span class="warn">{{ missingCount }} 个不在当前库里</span>
+                    · <span class="warn">{{ missingCount }} 个未下载</span>
+                    <button class="link" :disabled="verifying" @click="verifyAndFetch">
+                      {{ verifying ? "入队中…" : "校验并下载" }}
+                    </button>
                     <button class="link" @click="pruneMissing">清理掉</button>
                   </template>
                   · 清单只是引用，移除条目不会删除库里的文件
@@ -519,8 +658,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <span class="item-file">{{ item.file }}</span>
                     </div>
                     <span v-if="item.workshopId" class="chip workshop">WORKSHOP</span>
-                    <span v-if="!existing.has(item.file.toLowerCase())" class="chip missing">
-                      库里没有
+                    <span v-if="isMissing(item)" class="chip missing" title="库里还没有这个 MOD">
+                      未下载
                     </span>
                     <button class="icon-btn tiny" title="从清单移除" @click="removeItem(item)">
                       <Icon name="x" :size="14" />
@@ -644,26 +783,64 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
             <!-- 导入 -->
             <template v-else>
               <div class="pane-head">
-                <h3 class="pane-title">导入分享码</h3>
+                <h3 class="pane-title">导入清单</h3>
                 <div class="pane-actions">
                   <button class="btn btn-ghost btn-sm" @click="mode = 'edit'">返回</button>
                 </div>
               </div>
-              <p class="share-hint">把朋友发来的分享码（以 SR1: 开头）粘进来：</p>
-              <textarea
-                v-model="importCode"
-                class="code big"
-                rows="5"
-                placeholder="SR1:eyJuIjoi..."
-              />
-              <p v-if="importError" class="error-line">{{ importError }}</p>
-              <div class="import-actions">
-                <button class="btn btn-sm primary" :disabled="busy || !importCode.trim()" @click="doImport">
-                  导入为新清单
-                </button>
-                <span class="share-note">
-                  导入只会生成一份清单，不会自动下载 MOD；缺的条目会标成「库里没有」。
-                </span>
+
+              <!-- 从 Steam 合集导入：只记引用，不下载本体 -->
+              <div class="import-block">
+                <h4 class="block-title">
+                  <Icon name="store" :size="14" />
+                  从 Steam 工坊合集导入
+                </h4>
+                <p class="share-hint">
+                  粘贴合集链接或合集 id。导入后每个条目都记着工坊 id，
+                  没下载的会标「未下载」，可以一键补下载。
+                </p>
+                <div class="collection-line">
+                  <input
+                    v-model="collectionInput"
+                    class="input"
+                    spellcheck="false"
+                    placeholder="https://steamcommunity.com/sharedfiles/filedetails/?id=…  或  1234567890"
+                    @keydown.enter.prevent="importFromCollection"
+                  />
+                  <button
+                    class="btn btn-sm primary"
+                    :disabled="importingCollection || !collectionInput.trim()"
+                    @click="importFromCollection"
+                  >
+                    {{ importingCollection ? "解析中…" : "导入合集" }}
+                  </button>
+                </div>
+                <p class="share-note">只导入清单，<strong>不会下载 MOD 本体</strong>。</p>
+              </div>
+
+              <div class="import-block">
+                <h4 class="block-title">
+                  <Icon name="file" :size="14" />
+                  导入分享码
+                </h4>
+                <p class="share-hint">把朋友发来的分享码（以 SR1: 开头）粘进来：</p>
+                <textarea
+                  v-model="importCode"
+                  class="code big"
+                  rows="4"
+                  placeholder="SR1:eyJuIjoi..."
+                />
+                <p v-if="importError" class="error-line">{{ importError }}</p>
+                <div class="import-actions">
+                  <button
+                    class="btn btn-sm primary"
+                    :disabled="busy || !importCode.trim()"
+                    @click="doImport"
+                  >
+                    导入为新清单
+                  </button>
+                  <span class="share-note">导入只生成清单，不会自动下载；缺的条目标「未下载」。</span>
+                </div>
               </div>
             </template>
           </section>
@@ -845,6 +1022,38 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.import-block {
+  margin-bottom: 18px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.import-block:last-child {
+  border-bottom: none;
+  margin-bottom: 0;
+}
+
+.block-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.collection-line {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.collection-line .input {
+  flex: 1;
+  min-width: 0;
 }
 
 .meta-line {

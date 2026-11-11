@@ -22,6 +22,8 @@ const props = defineProps<{
   /** 允许拖拽排序（只在没筛选、且处于优先级编辑模式时为 true） */
   dragEnabled: boolean;
   tagLang: "zh" | "en";
+  /** 已选中的 fileName（多选来自 Ctrl/Shift 与复选框），状态由父组件持有 */
+  selected?: string[];
 }>();
 
 const emit = defineEmits<{
@@ -31,6 +33,9 @@ const emit = defineEmits<{
   (e: "move", mod: ModEntry, delta: number): void;
   (e: "reorder", order: string[]): void;
   (e: "delete", mod: ModEntry): void;
+  (e: "update:selected", files: string[]): void;
+  /** 右键：父组件据此弹菜单（多选时作用于整批） */
+  (e: "menu", mod: ModEntry, event: MouseEvent): void;
 }>();
 
 const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
@@ -244,21 +249,83 @@ const showRank = computed(() => props.priorityMode);
 const dragIndex = ref<number | null>(null);
 const dropIndex = ref<number | null>(null);
 
-function onRowClick(mod: ModEntry) {
+/* ---------- 多选（Ctrl 点选 / Shift 连选 / 复选框） ---------- */
+
+const selectedSet = computed(() => new Set(props.selected ?? []));
+/** Shift 连选的锚点 */
+const anchorIndex = ref<number | null>(null);
+
+function isPicked(mod: ModEntry): boolean {
+  return selectedSet.value.has(mod.fileName);
+}
+
+function setSelection(files: string[], anchor?: number) {
+  emit("update:selected", files);
+  if (anchor !== undefined) anchorIndex.value = anchor;
+}
+
+function toggleOne(mod: ModEntry, index: number) {
+  const next = new Set(props.selected ?? []);
+  if (next.has(mod.fileName)) next.delete(mod.fileName);
+  else next.add(mod.fileName);
+  setSelection([...next], index);
+}
+
+function selectRange(to: number) {
+  const from = anchorIndex.value ?? to;
+  const [start, end] = from <= to ? [from, to] : [to, from];
+  setSelection(
+    props.mods.slice(start, end + 1).map((m) => m.fileName),
+    anchorIndex.value ?? to,
+  );
+}
+
+const allPicked = computed(
+  () => props.mods.length > 0 && props.mods.every((m) => selectedSet.value.has(m.fileName)),
+);
+
+function toggleAll() {
+  setSelection(allPicked.value ? [] : props.mods.map((m) => m.fileName));
+  anchorIndex.value = null;
+}
+
+function onRowClick(mod: ModEntry, index: number, event: MouseEvent | KeyboardEvent) {
+  if (event.ctrlKey || event.metaKey) {
+    toggleOne(mod, index);
+    return;
+  }
+  if (event.shiftKey) {
+    selectRange(index);
+    return;
+  }
   // 编辑优先级时点行只是在选位置，不该弹详情挡在前面
   if (props.priorityMode) return;
+  // 普通点击：清掉多选再打开详情，否则「选了三个再看某一个」会留下旧选择
+  if ((props.selected?.length ?? 0) > 0) setSelection([], index);
   emit("open", mod);
 }
 
+function onRowMenu(mod: ModEntry, index: number, event: MouseEvent) {
+  event.preventDefault();
+  // 右键没选中的行 = 把选择重置成这一行（资源管理器也是这个行为）
+  if (!isPicked(mod)) setSelection([mod.fileName], index);
+  emit("menu", mod, event);
+}
+
 function onDragStart(index: number, event: DragEvent) {
+  const mod = props.mods[index];
+  if (event.dataTransfer && mod) {
+    // 拖到文件夹用的是这一份：选了多个就整批搬，没选就搬手上这个
+    const batch = isPicked(mod) && (props.selected?.length ?? 0) > 0 ? props.selected! : [mod.fileName];
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData("application/x-saferoom-mods", JSON.stringify(batch));
+    // 某些 WebView 不设 text/plain 就不给拖
+    event.dataTransfer.setData("text/plain", String(index));
+  }
+  // 排序只在优先级编辑模式里做；其余情况这次拖动是「拖去文件夹」
   if (!props.dragEnabled) return;
   dragIndex.value = index;
   dropIndex.value = null;
-  if (event.dataTransfer) {
-    event.dataTransfer.effectAllowed = "move";
-    // 某些 WebView 不设数据就不给拖
-    event.dataTransfer.setData("text/plain", String(index));
-  }
 }
 
 function onDragOver(index: number, event: DragEvent) {
@@ -291,6 +358,16 @@ function onDragEnd() {
 <template>
   <div ref="tableEl" class="table" :class="{ 'prio-mode': showRank }">
     <div class="head-row">
+      <div class="cell col-pick">
+        <input
+          type="checkbox"
+          class="pick-box"
+          :checked="allPicked"
+          :indeterminate.prop="!allPicked && (selected?.length ?? 0) > 0"
+          title="全选 / 取消全选"
+          @change="toggleAll"
+        />
+      </div>
       <div class="cell">MOD 名称</div>
       <div class="cell col-size">体积</div>
       <div class="cell col-tags">标签</div>
@@ -313,18 +390,30 @@ function onDragEnd() {
         dragging: dragIndex === index,
         'drop-target': dropIndex === index && dragIndex !== index,
         moved: justMoved === mod.fileName,
+        picked: isPicked(mod),
       }"
-      :draggable="dragEnabled"
+      :draggable="editingName !== mod.fileName"
       tabindex="0"
       role="button"
       :aria-label="displayTitle(mod)"
-      @click="onRowClick(mod)"
-      @keydown.enter.prevent="onRowClick(mod)"
+      @click="onRowClick(mod, index, $event)"
+      @keydown.enter.prevent="onRowClick(mod, index, $event)"
+      @contextmenu="onRowMenu(mod, index, $event)"
       @dragstart="onDragStart(index, $event)"
       @dragover="onDragOver(index, $event)"
       @drop="onDrop(index, $event)"
       @dragend="onDragEnd"
     >
+      <div class="cell col-pick" @click.stop>
+        <input
+          type="checkbox"
+          class="pick-box"
+          :checked="isPicked(mod)"
+          :aria-label="`选择 ${displayTitle(mod)}`"
+          @change="toggleOne(mod, index)"
+        />
+      </div>
+
       <!-- 名称 + 作者 -->
       <div class="cell name-cell">
         <span class="cover" :style="coverStyle(mod)">
@@ -438,7 +527,7 @@ function onDragEnd() {
 
 <style scoped>
 .table {
-  --cols: minmax(0, 1fr) 74px 150px 102px 78px 96px;
+  --cols: 22px minmax(0, 1fr) 74px 150px 102px 78px 96px;
   border: 1px solid var(--border);
   border-radius: 11px;
   background: var(--panel);
@@ -534,6 +623,23 @@ function onDragEnd() {
 
 .cell {
   min-width: 0;
+}
+
+/* 选择列：勾选框平时就可见，多选状态一眼看得出来 */
+.col-pick {
+  display: grid;
+  place-items: center;
+}
+
+.pick-box {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.row.picked {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
 }
 
 /* ---------- 名称 ---------- */

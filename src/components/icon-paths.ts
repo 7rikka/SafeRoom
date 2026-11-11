@@ -29,6 +29,7 @@ export type IconName =
   | "store"
   | "plus"
   | "download"
+  | "import"
   | "trash"
   | "layers"
   | "wrench"
@@ -90,6 +91,9 @@ export const ICON_PATHS: Record<IconName, string> = {
     '<path d="M3.5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h14A1.5 1.5 0 0 0 20.5 19V9.5"/><path d="M2.6 9.5 5.2 4h13.6l2.6 5.5z"/><path d="M9.6 13.4a2.4 2.4 0 0 0 4.8 0"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   download: '<path d="M12 3.6v10.8"/><path d="M7.6 10.4 12 14.8l4.4-4.4"/><path d="M4.6 19.4h14.8"/>',
+  /* 「导入」：箭头落进托盘。和 download（箭头出托盘）区分开，方向感相反 */
+  import:
+    '<path d="M12 3.4v9.2"/><path d="M8.2 8.8 12 12.6l3.8-3.8"/><path d="M4.6 15.6v2.6a2 2 0 0 0 2 2h10.8a2 2 0 0 0 2-2v-2.6"/>',
   trash: '<path d="M4 7h16"/><path d="M9.6 7V4.8h4.8V7"/><path d="M6.2 7l1 12.4h9.6L17.8 7"/>',
   layers:
     '<path d="M12 3.2 3.2 8l8.8 4.8L20.8 8z"/><path d="M3.2 12.6 12 17.4l8.8-4.8"/><path d="M3.2 17 12 21.8 20.8 17"/>',

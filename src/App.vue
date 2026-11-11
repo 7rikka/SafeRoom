@@ -1,14 +1,20 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import AppSidebar from "@/components/AppSidebar.vue";
+import ApplyListDialog from "@/components/ApplyListDialog.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
+import DropImport from "@/components/DropImport.vue";
+import PromptDialog from "@/components/PromptDialog.vue";
 import CreateLibraryDialog from "@/components/CreateLibraryDialog.vue";
 import ModDetailDrawer from "@/components/ModDetailDrawer.vue";
 import ToastHost from "@/components/ToastHost.vue";
+import UpdateBanner from "@/components/UpdateBanner.vue";
+import UpdateDialog from "@/components/UpdateDialog.vue";
 import { api, onDeeplink } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
+import { useUpdate } from "@/composables/useUpdate";
 import { isViewKey, startViewTab, type ToolboxTab } from "@/nav";
 import type { DeeplinkNotice, ModEntry, ViewKey } from "@/types";
 import DownloadsView from "@/views/DownloadsView.vue";
@@ -20,6 +26,7 @@ import WorkshopView from "@/views/WorkshopView.vue";
 
 const lib = useLibrary();
 const downloads = useDownloads();
+const update = useUpdate();
 const toast = useToast();
 
 const view = ref<ViewKey>("home");
@@ -67,11 +74,54 @@ function applyStartView() {
 }
 
 onMounted(() => {
-  void lib.init().then(applyStartView);
+  void lib.init().then(() => {
+    applyStartView();
+    // 更新偏好跟着配置走；开了「自动检查」才在启动时静默查一次
+    update.init(lib.settings.value);
+    if (update.prefs.value.autoCheck) void update.check(true);
+  });
   // 队列要在启动时就订阅，这样在别的页面也能看到下载角标
   void downloads.init();
   void bindDeeplink();
+  window.addEventListener("keydown", onDebugShortcut);
 });
+
+onUnmounted(() => {
+  window.removeEventListener("keydown", onDebugShortcut);
+});
+
+/**
+ * 调试窗口的快捷键（默认 Ctrl+F12，可在设置里改）。
+ *
+ * 只用窗口内的 keydown，不注册系统级热键：需求是「仅程序窗口可视时生效」，
+ * 全局热键在游戏里按 F12 系组合也照样触发，反而更烦人。
+ * 窗口最小化 / 失焦时收不到键盘事件，天然满足这个约束。
+ */
+function onDebugShortcut(e: KeyboardEvent) {
+  const shortcut = lib.debugShortcut.value;
+  if (!shortcut || document.visibilityState !== "visible") return;
+  if (!matchesShortcut(e, shortcut)) return;
+  // 别让浏览器/WebView 自己吃掉（F12 会开 DevTools）
+  e.preventDefault();
+  e.stopPropagation();
+  void lib.setDebugMode(!lib.debugMode.value);
+}
+
+/** `Ctrl+Shift+F12` 这种写法与真实按键事件比对（不区分大小写） */
+function matchesShortcut(e: KeyboardEvent, shortcut: string) {
+  const parts = shortcut
+    .split("+")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  const key = parts.pop();
+  if (!key) return false;
+  const needCtrl = parts.includes("ctrl");
+  const needAlt = parts.includes("alt");
+  const needShift = parts.includes("shift");
+  if (e.ctrlKey !== needCtrl || e.altKey !== needAlt || e.shiftKey !== needShift) return false;
+  if (e.metaKey) return false;
+  return e.key.toLowerCase() === key;
+}
 
 /**
  * 浏览器里点了「使用 SafeRoom 下载」：后端已经把它塞进队列，
@@ -185,7 +235,12 @@ function openVpkFromDetail(path: string) {
       @created="onLibraryCreated"
     />
 
+    <DropImport />
+    <ApplyListDialog />
+    <UpdateDialog />
+    <UpdateBanner />
     <ConfirmDialog />
+    <PromptDialog />
     <ToastHost />
   </div>
 </template>

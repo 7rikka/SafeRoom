@@ -1,9 +1,13 @@
 mod authors;
 mod commands;
 mod debug_window;
+mod link_helper;
+mod update;
 mod deeplink;
 mod downloads;
 mod error;
+mod folders;
+mod import;
 mod l4d2;
 mod libraries;
 mod lists;
@@ -208,6 +212,13 @@ pub fn run_with(initial: Option<String>) {
             commands::proxy_detect,
             commands::download_proxy_set,
             commands::lists_load,
+            commands::folders_load,
+            commands::folder_create,
+            commands::folder_rename,
+            commands::folder_delete,
+            commands::mods_assign_folder,
+            commands::import_probe,
+            commands::import_vpks,
             commands::list_create,
             commands::list_rename,
             commands::list_delete,
@@ -216,9 +227,14 @@ pub fn run_with(initial: Option<String>) {
             commands::list_import,
             commands::list_prune,
             commands::list_reorder,
-            commands::lists_apply,
+            commands::list_apply_push,
             commands::workshop_language_set,
             commands::debug_mode_set,
+            commands::update_check,
+            commands::update_download,
+            commands::update_install,
+            commands::update_settings_set,
+            commands::debug_shortcut_set,
             commands::debug_logs,
             commands::debug_clear,
             commands::debug_log,

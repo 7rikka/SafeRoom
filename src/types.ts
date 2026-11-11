@@ -138,6 +138,14 @@ export interface Settings {
   lastScanCount: number | null;
   /** 调试模式：额外开一个窗口实时显示后台日志 */
   debugMode: boolean;
+  /** 打开 / 关闭日志窗口的快捷键，例如 `Ctrl+F12` */
+  debugShortcut: string;
+  /** 接收哪个频道的更新：stable / beta */
+  updateChannel: string;
+  /** 启动后自动查一次更新 */
+  autoCheckUpdate: boolean;
+  /** latest.json 地址（留空用内置默认） */
+  updateUrl: string;
 }
 
 /** 一条服务器屏蔽规则：命中就不出现在搜索结果里 */
@@ -177,6 +185,25 @@ export interface ModList {
   note: string | null;
 }
 
+/**
+ * 库里的虚拟文件夹（`.saferoom/folders.json`）。
+ *
+ * 只是分组标签：不移动、不复制 vpk。游戏库是 `left4dead2/addons`，
+ * 引擎只扫根目录和 `workshop/`，真建子目录会让 MOD 静默失效。
+ */
+export interface ModFolder {
+  id: string;
+  name: string;
+  createdAt: number;
+}
+
+export interface FoldersFile {
+  version: number;
+  folders: ModFolder[];
+  /** 归一化 fileName（小写正斜杠）→ folderId；没有键就是「在根目录」 */
+  assign: Record<string, string>;
+}
+
 /** 保存加载顺序的结果 */
 export interface OrderSaveResult {
   /** `addonlist.txt` 的完整路径（自建库没有这个文件，为 null） */
@@ -198,6 +225,68 @@ export interface ApplyListResult {
   missing: number;
   path: string | null;
   locked: boolean;
+  /** 这次真正推送进游戏的个数 */
+  pushed: number;
+  /** 推送失败的个数 */
+  pushFailed: number;
+}
+
+/**
+ * 推送清单时的实时进度（事件 `list://push` 的负载）。
+ *
+ * `phase` 的顺序是 start → push（每个文件一条，复制时还会按 120ms 节流再发）→ apply → done。
+ */
+export interface ListPushProgress {
+  phase: "start" | "push" | "apply" | "done";
+  /** 这次要推的 MOD 总数 */
+  total: number;
+  /** 已经处理完的个数（不含正在处理的那个） */
+  done: number;
+  /** 当前正在处理的文件名 */
+  current: string | null;
+  /** 实际生效的安装方式：copy / hardlink / symlink */
+  mode: string;
+  /** 本次是否真在搬文件（false 时只是写 addonlist） */
+  push: boolean;
+  /** 复制模式下的累计 / 总字节数（链接模式两者都是 0） */
+  bytesDone: number;
+  bytesTotal: number;
+}
+
+/** 一次更新检查的结果（`latest.json` 里当前频道 + 当前平台那一条） */
+export interface UpdateCheck {
+  /** 当前程序版本 */
+  current: string;
+  /** 这次查的频道：stable / beta */
+  channel: string;
+  /** 频道里的最新版本 */
+  latest: string;
+  /** 有没有新版本 */
+  newer: boolean;
+  notes: string | null;
+  publishedAt: string | null;
+  url: string;
+  /** 安装包的 sha1（空串表示服务端没给，跳过校验） */
+  sha1: string | null;
+  /** 安装包字节数（0 / null 表示未知） */
+  size: number | null;
+}
+
+/** 更新设置 */
+export interface UpdatePrefs {
+  channel: string;
+  autoCheck: boolean;
+  url: string;
+}
+
+/** 下载安装包的进度（事件 `update://progress`） */
+export interface UpdateProgress {
+  /** download / verify / done */
+  phase: string;
+  done: number;
+  total: number;
+  /** done 阶段才有值：安装包落盘路径 */
+  path: string | null;
 }
 
 /** 调试窗口里的一行后台日志 */
@@ -728,6 +817,26 @@ export interface DeeplinkStatus {
   exe: string;
   /** 注册的命令行是否就是当前这个 exe */
   matchesCurrent: boolean;
+}
+
+/* ---------------- 从系统拖入导入 ---------------- */
+
+/** 拖入的候选文件（文件夹已被展开成里面的 vpk） */
+export interface DroppedFile {
+  path: string;
+  fileName: string;
+  size: number;
+  /** 库里已有同名文件：导入时会自动改名 */
+  exists: boolean;
+}
+
+export interface ImportReport {
+  /** 实际落进库的文件名（可能带 `_1` 后缀） */
+  imported: string[];
+  skipped: string[];
+  errors: string[];
+  /** copy / move */
+  mode: string;
 }
 
 /** 另存图片的结果（用户取消时整条为 null） */

@@ -8,6 +8,8 @@ use trash;
 use crate::debug_window;
 use crate::downloads;
 use crate::error::{AppError, AppResult};
+use crate::folders;
+use crate::import;
 use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
 use crate::l4d2::locator::{self, GameLocation};
 use crate::l4d2::vpk_write;
@@ -19,6 +21,7 @@ use crate::servers::{self, ServerInfo};
 use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
 use crate::spray::{self, PixelFormat, SprayOptions};
 use crate::state::AppState;
+use crate::update;
 use crate::vtf;
 use crate::workshop::{self, WorkshopLookup};
 
@@ -535,75 +538,184 @@ pub struct ApplyListResult {
     pub missing: usize,
     pub path: Option<String>,
     pub locked: bool,
+    /// 这次推送进游戏的个数（只有自建库 + 要求推送时才有）
+    pub pushed: usize,
+    /// 推送失败的个数
+    pub push_failed: usize,
 }
 
-/// 把一个清单整份应用成当前加载列表：清单里按顺序启用，库里其它 MOD 全关。
+/// 推送进度事件的负载（前端画进度条用）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPushProgress {
+    /// start / push / apply / done
+    pub phase: String,
+    pub total: usize,
+    pub done: usize,
+    /// 当前正在处理的文件名
+    pub current: Option<String>,
+    /// 这次实际用的安装方式：copy / hardlink / symlink
+    pub mode: String,
+    /// 本次是否真的要搬文件（游戏库 / 没配游戏目录 / 不安装时 false，只是改 addonlist）
+    pub push: bool,
+    /// 复制模式下的累计字节与总字节（链接模式两者都是 0）
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+/// 应用清单，并把清单里的 MOD 推送进游戏（自建库才真的搬文件）。
+///
+/// 进度走 `list://push` 事件。为什么不写成普通同步命令：推送要复制上百 MB，
+/// 同步命令会把界面卡死，也就没地方画进度条了。
 #[tauri::command]
-pub fn lists_apply(
-    state: State<'_, AppState>,
+pub async fn list_apply_push(
+    app: AppHandle,
     library_id: Option<String>,
     id: String,
+    install: bool,
 ) -> AppResult<ApplyListResult> {
-    let settings = state.settings()?;
-    let lock = settings.addonlist_lock;
-    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let settings = state.settings()?;
+        let lock = settings.addonlist_lock;
+        let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
-    let store = lists::ListStore::load(&ctx.mods_dir);
-    let list = store
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| AppError::other("这个清单已经不存在了"))?;
+        let store = lists::ListStore::load(&ctx.mods_dir);
+        let list = store
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| AppError::other("这个清单已经不存在了"))?;
 
-    let all: Vec<String> = addons::list_vpks(&ctx.mods_dir)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    let present: std::collections::HashSet<String> =
-        all.iter().map(|name| name.to_ascii_lowercase()).collect();
+        let all: Vec<String> = addons::list_vpks(&ctx.mods_dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let present: std::collections::HashSet<String> =
+            all.iter().map(|name| name.to_ascii_lowercase()).collect();
 
-    let mut order: Vec<String> = Vec::new();
-    for item in &list.mods {
-        let file = item.file.replace('\\', "/");
-        if present.contains(&file.to_ascii_lowercase()) && !order.contains(&file) {
-            order.push(file);
+        let mut order: Vec<String> = Vec::new();
+        for item in &list.mods {
+            let file = item.file.replace('\\', "/");
+            if present.contains(&file.to_ascii_lowercase()) && !order.contains(&file) {
+                order.push(file);
+            }
         }
-    }
-    let missing = list.mods.len().saturating_sub(order.len());
-    if order.is_empty() {
-        return Err(AppError::other(format!(
-            "《{}》里的 MOD 这个库一个都没有，没东西可应用",
-            list.name
-        )));
-    }
+        let missing = list.mods.len().saturating_sub(order.len());
+        if order.is_empty() {
+            return Err(AppError::other(format!(
+                "《{}》里的 MOD 这个库一个都没有，没东西可应用",
+                list.name
+            )));
+        }
 
-    let (enabled, disabled) = ctx.enabled.apply_preset(&order, &all)?;
+        // 只有自建库需要「推送」：游戏库本来就是 addons 目录，写 addonlist 就够了
+        let push = install && !ctx.is_game() && settings.game_dir.is_some();
+        let mode = settings.install_mode().as_str().to_string();
 
-    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
-    meta.reorder(&order);
-    meta.save()?;
+        let bytes_total: u64 = if push && mode == "copy" {
+            order
+                .iter()
+                .filter_map(|file| addons::resolve_inside(&ctx.mods_dir, file).ok())
+                .filter_map(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .sum()
+        } else {
+            0
+        };
 
-    if ctx.is_game() && lock {
-        ctx.enabled.lock_addonlist(true)?;
-    }
+        let emit = |phase: &str, done: usize, current: Option<String>, bytes: u64| {
+            let _ = handle.emit(
+                "list://push",
+                ListPushProgress {
+                    phase: phase.to_string(),
+                    total: order.len(),
+                    done,
+                    current,
+                    mode: mode.clone(),
+                    push,
+                    bytes_done: bytes,
+                    bytes_total,
+                },
+            );
+        };
 
-    let result = ApplyListResult {
-        name: list.name.clone(),
-        enabled,
-        disabled,
-        missing,
-        path: ctx
-            .addonlist_path()
-            .map(|path| path.to_string_lossy().to_string()),
-        locked: ctx.enabled.addonlist_locked(),
-    };
-    logs::cmd(
-        "library",
-        format!(
-            "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {}",
-            result.name, result.enabled, result.disabled, result.missing
-        ),
-    );
-    Ok(result)
+        let mut pushed = 0usize;
+        let mut push_failed = 0usize;
+
+        // start 无条件发一次：前端要拿 mode / total / push 才能先把对话框画出来，
+        // 等到第一次 on_bytes 才发的话，「链接模式」和「不推送」这两种情况会一直空着。
+        emit("start", 0, None, 0);
+
+        if push {
+            let mut carried = 0u64;
+            for (index, file) in order.iter().enumerate() {
+                emit("push", index, Some(file.clone()), carried);
+                let mut block_total = 0u64;
+                let mut last_emit = std::time::Instant::now();
+                let mut failed: Option<AppError> = None;
+                {
+                    // 每 1MB 回调一次；节流到 120ms 一发，免得几百次事件把界面刷爆
+                    let mut on_bytes = |chunk: u64| {
+                        block_total = chunk;
+                        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                            last_emit = std::time::Instant::now();
+                            emit("push", index, Some(file.clone()), carried + chunk);
+                        }
+                    };
+                    if let Err(err) =
+                        libraries::install_to_game_with(&settings, &ctx, file, &mut on_bytes)
+                    {
+                        failed = Some(err);
+                    }
+                }
+                match failed {
+                    None => pushed += 1,
+                    Some(err) => {
+                        push_failed += 1;
+                        logs::warn("library", format!("推送 {file} 失败：{err}"));
+                    }
+                }
+                carried += block_total;
+                emit("push", index + 1, Some(file.clone()), carried);
+            }
+        }
+
+        emit("apply", order.len(), None, bytes_total);
+
+        let (enabled, disabled) = ctx.enabled.apply_preset(&order, &all)?;
+        let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
+        meta.reorder(&order);
+        meta.save()?;
+        if ctx.is_game() && lock {
+            ctx.enabled.lock_addonlist(true)?;
+        }
+
+        let result = ApplyListResult {
+            name: list.name.clone(),
+            enabled,
+            disabled,
+            missing,
+            path: ctx
+                .addonlist_path()
+                .map(|path| path.to_string_lossy().to_string()),
+            locked: ctx.enabled.addonlist_locked(),
+            pushed,
+            push_failed,
+        };
+
+        emit("done", order.len(), None, bytes_total);
+        logs::cmd(
+            "library",
+            format!(
+                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}）",
+                result.name, enabled, disabled, missing, pushed, push_failed
+            ),
+        );
+        Ok(result)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("应用清单任务异常: {e}")))?
 }
 
 /// 把自建库里的 mod 安装到游戏 addons（并启用）。
@@ -1240,6 +1352,149 @@ pub fn proxy_detect() -> Option<String> {
     workshop::system_proxy()
 }
 
+/* ---------------- MOD 库文件夹（虚拟分组） ---------------- */
+
+/// 读取库里的文件夹与归属关系。
+#[tauri::command]
+pub fn folders_load(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<folders::FoldersFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    Ok(folders::FolderStore::load(&ctx.mods_dir).snapshot())
+}
+
+/// 新建文件夹。返回整份结构，前端直接覆盖，不用自己拼增量。
+#[tauri::command]
+pub fn folder_create(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    name: String,
+) -> AppResult<folders::FoldersFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = folders::FolderStore::load(&ctx.mods_dir);
+    let created = store.create(&name)?;
+    store.save()?;
+    logs::cmd("folders", format!("新建文件夹《{}》", created.name));
+    Ok(store.snapshot())
+}
+
+#[tauri::command]
+pub fn folder_rename(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    name: String,
+) -> AppResult<folders::FoldersFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = folders::FolderStore::load(&ctx.mods_dir);
+    store.rename(&id, &name)?;
+    store.save()?;
+    Ok(store.snapshot())
+}
+
+/// 删文件夹：只清归属，库里的 vpk 一个都不动。
+#[tauri::command]
+pub fn folder_delete(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+) -> AppResult<folders::FoldersFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = folders::FolderStore::load(&ctx.mods_dir);
+    let released = store.remove(&id)?;
+    store.save()?;
+    logs::cmd(
+        "folders",
+        format!("删除文件夹 {id}，{released} 个 MOD 回到根目录（文件未删除）"),
+    );
+    Ok(store.snapshot())
+}
+
+/// 把一批 MOD 放进某个文件夹；`folder_id` 为 `None` 表示移回根目录。
+#[tauri::command]
+pub fn mods_assign_folder(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    files: Vec<String>,
+    folder_id: Option<String>,
+) -> AppResult<folders::FoldersFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = folders::FolderStore::load(&ctx.mods_dir);
+    let changed = store.assign(&files, folder_id.as_deref())?;
+    if changed > 0 {
+        store.save()?;
+        logs::cmd(
+            "folders",
+            match folder_id {
+                Some(id) => format!("{changed} 个 MOD 移入文件夹 {id}"),
+                None => format!("{changed} 个 MOD 移回根目录"),
+            },
+        );
+    }
+    Ok(store.snapshot())
+}
+
+/* ---------------- 从系统拖入 VPK 导入 ---------------- */
+
+/// 拖进来之后先「看一眼」：展开文件夹、过滤非 vpk，返回候选清单（不落盘）。
+#[tauri::command]
+pub fn import_probe(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    paths: Vec<String>,
+) -> AppResult<Vec<import::DroppedFile>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    import::probe(&paths, &ctx.mods_dir)
+}
+
+/// 真正把选中的文件搬进库根目录，并打上「本地导入」标签。
+#[tauri::command]
+pub fn import_vpks(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    paths: Vec<String>,
+    mode: String,
+) -> AppResult<import::ImportReport> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let picking = import::ImportMode::parse(&mode);
+
+    if state.downloads.has_active_in(&ctx.entry.id) {
+        // 下载会往里写 `*.part`，这时批量搬文件容易和清扫撞上
+        logs::warn("import", "库里有下载任务在进行，导入仍继续（目标文件名带后缀避让）");
+    }
+
+    let report = import::import_into(&paths, picking, &ctx.mods_dir);
+
+    if !report.imported.is_empty() {
+        let mut meta = MetaStore::load(&ctx.mods_dir);
+        for name in &report.imported {
+            meta.set_tags(name, vec![import::IMPORT_TAG.to_string()]);
+            meta.record_added(name);
+        }
+        meta.save()?;
+    }
+
+    logs::cmd(
+        "import",
+        format!(
+            "导入 {} 个 VPK（{}，跳过 {}，失败 {}）",
+            report.imported.len(),
+            report.mode,
+            report.skipped.len(),
+            report.errors.len()
+        ),
+    );
+    Ok(report)
+}
+
 /* ---------------- MOD 清单 ---------------- */
 
 /// 读取某个库的全部清单。
@@ -1447,6 +1702,12 @@ pub fn mod_delete(
     let touched = lists.remove_mod_everywhere(&file_name);
     lists.save()?;
 
+    // 第五步：清掉文件夹归属（文件没了还挂着分组就是悬空引用）
+    let mut folders = folders::FolderStore::load(&ctx.mods_dir);
+    if folders.forget(&file_name) {
+        let _ = folders.save();
+    }
+
     logs::cmd(
         "mods",
         format!(
@@ -1463,6 +1724,171 @@ pub fn mod_delete(
     let (mut mods, _) = addons::scan(&ctx.mods_dir, &ctx.enabled);
     MetaStore::load(&ctx.mods_dir).apply(&mut mods);
     Ok(mods)
+}
+
+/* ---------------- 在线更新 ---------------- */
+
+/// 更新相关的设置（前端改完直接拿这个对象回填界面）
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdatePrefs {
+    pub channel: String,
+    pub auto_check: bool,
+    pub url: String,
+}
+
+fn update_prefs(settings: &Settings) -> UpdatePrefs {
+    UpdatePrefs {
+        channel: settings.update_channel().to_string(),
+        auto_check: settings.auto_check_update,
+        url: settings.update_url(),
+    }
+}
+
+/// 保存更新设置：三个字段都是可选的，只传改动的那个。
+#[tauri::command]
+pub fn update_settings_set(
+    state: State<'_, AppState>,
+    channel: Option<String>,
+    auto: Option<bool>,
+    url: Option<String>,
+) -> AppResult<UpdatePrefs> {
+    let channel = channel.map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+        "beta" => "beta".to_string(),
+        _ => "stable".to_string(),
+    });
+    let url = url.map(|raw| {
+        let trimmed = raw.trim().to_string();
+        // 只收 http(s)：别让配置里塞进 file:// 之类的东西
+        if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed
+        } else {
+            String::new()
+        }
+    });
+    state.mutate_settings(|s| {
+        if let Some(channel) = channel.clone() {
+            s.update_channel = channel;
+        }
+        if let Some(auto) = auto {
+            s.auto_check_update = auto;
+        }
+        if let Some(url) = url.clone() {
+            s.update_url = url;
+        }
+    })?;
+    let settings = state.settings()?;
+    Ok(update_prefs(&settings))
+}
+
+/// 查一次更新。没新版本时返回的 `newer` 是 false，前端据此决定要不要弹窗。
+#[tauri::command]
+pub async fn update_check(app: AppHandle, state: State<'_, AppState>) -> AppResult<update::UpdateCheck> {
+    let settings = state.settings()?;
+    let url = settings.update_url();
+    let channel = settings.update_channel().to_string();
+    let proxy = settings.proxy.clone();
+    let current = app.package_info().version.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        update::check(&url, &channel, proxy.as_deref(), &current)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("检查更新任务异常: {e}")))?
+}
+
+/// 下载安装包，进度走 `update://progress` 事件；返回落盘路径。
+#[tauri::command]
+pub async fn update_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    sha1: Option<String>,
+) -> AppResult<String> {
+    let settings = state.settings()?;
+    let proxy = settings.proxy.clone();
+    let config_dir = state
+        .config_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let out_dir = config_dir.join("updates");
+    let handle = app.clone();
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        update::download(&url, sha1.as_deref(), &out_dir, proxy.as_deref(), |phase, done, total| {
+            let _ = handle.emit(
+                "update://progress",
+                update::UpdateProgress {
+                    phase: phase.to_string(),
+                    done,
+                    total,
+                    path: None,
+                },
+            );
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("下载安装包任务异常: {e}")))??;
+    let path = path.to_string_lossy().to_string();
+    let _ = app.emit(
+        "update://progress",
+        update::UpdateProgress {
+            phase: "done".to_string(),
+            done: 0,
+            total: 0,
+            path: Some(path.clone()),
+        },
+    );
+    Ok(path)
+}
+
+/// 运行已经下载好的安装包，然后退出本程序（不然安装程序会提示「程序正在运行」）。
+///
+/// 只允许运行配置目录 `updates/` 下的文件：这个命令的参数来自前端，
+/// 不设限的话等于给了一个「运行任意 exe」的入口。
+#[tauri::command]
+pub async fn update_install(app: AppHandle, state: State<'_, AppState>, path: String) -> AppResult<()> {
+    let root = state
+        .config_path()
+        .parent()
+        .map(|p| p.join("updates"))
+        .unwrap_or_else(|| std::path::PathBuf::from("updates"));
+    let target = std::path::PathBuf::from(&path);
+    let canonical_root = root.canonicalize().unwrap_or(root);
+    let canonical = target
+        .canonicalize()
+        .map_err(|_| AppError::other("安装包不见了，请重新下载"))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(AppError::other("安装包不在更新目录里，已拒绝执行"));
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "exe" && ext != "msi" {
+        return Err(AppError::other("只支持 exe / msi 安装包"));
+    }
+
+    logs::cmd("update", format!("启动安装程序：{}", canonical.display()));
+    std::process::Command::new(&canonical)
+        .spawn()
+        .map_err(|err| AppError::other(format!("启动安装程序失败：{err}")))?;
+    // 给安装程序一点时间起来，再退出自己
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio_sleep().await;
+        handle.exit(0);
+    });
+    Ok(())
+}
+
+/// 小睡一下再退出：直接 exit 有可能在安装器还没完全起来时就把句柄全收了
+async fn tokio_sleep() {
+    tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+    })
+    .await
+    .ok();
 }
 
 /* ---------------- 调试模式 ---------------- */
@@ -1501,10 +1927,23 @@ pub async fn debug_mode_set(
     Ok(on)
 }
 
+/// 改调试窗口的快捷键（存规范化之后的写法）。
+///
+/// 校验放后端：前端录制的组合不一定合法（比如只按了 F12），
+/// 这里统一拒绝并把规范写法回传，前端直接显示返回值即可。
+#[tauri::command]
+pub fn debug_shortcut_set(state: State<'_, AppState>, shortcut: String) -> AppResult<String> {
+    let normalized = crate::settings::normalize_shortcut(&shortcut).ok_or_else(|| {
+        AppError::other("快捷键至少要带 Ctrl / Alt / Shift 中的一个，再加一个按键，例如 Ctrl+F12")
+    })?;
+    state.mutate_settings(|s| s.debug_shortcut = normalized.clone())?;
+    logs::cmd("debug", format!("调试窗口快捷键改为 {normalized}"));
+    Ok(normalized)
+}
+
 /// 日志窗口首次打开时回填最近的历史。
 #[tauri::command]
-pub fn debug_logs(limit: Option<usize>) -> Vec<logs::LogLine> {
-    logs::snapshot(limit.unwrap_or(800))
+pub fn debug_logs(limit: Option<usize>) -> Vec<logs::LogLine> {    logs::snapshot(limit.unwrap_or(800))
 }
 
 #[tauri::command]

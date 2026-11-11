@@ -8,6 +8,7 @@ import { usePrefs } from "@/composables/usePrefs";
 import { ask } from "@/composables/useConfirm";
 import { THEMES, useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
+import { useUpdate } from "@/composables/useUpdate";
 import {
   LAUNCH_ARGS,
   LAUNCH_GROUPS,
@@ -69,6 +70,8 @@ const {
   setProxy,
   debugMode,
   setDebugMode,
+  debugShortcut,
+  setDebugShortcut,
   probeNetwork,
   tagLang,
   namePriority,
@@ -103,6 +106,16 @@ const LANGUAGES = [
 ];
 
 const { theme, setTheme } = useTheme();
+/** 更新状态与设置（版本号后缀、频道、自动检查、更新地址） */
+const {
+  prefs: updatePrefs,
+  available: updateAvailable,
+  checking: updateChecking,
+  versionLabel,
+  check: checkUpdate,
+  openDialog: openUpdateDialog,
+  savePrefs: saveUpdatePrefs,
+} = useUpdate();
 const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
 const THREAD_CHOICES = [1, 2, 4, 8, 16];
 /** 同时下载的任务数：单条任务已经开了多路连接，任务级并发给太多反而互相抢带宽 */
@@ -126,6 +139,54 @@ const INSTALL_MODES = [
     hint: "真复制一份到 addons，最稳、跨盘也没问题，代价是占双份空间；之后改库里的文件不会影响游戏那一份。",
   },
 ];
+
+/** 更新频道：稳定版 / 测试版（beta 的版本号带 -beta 后缀） */
+const UPDATE_CHANNELS = [
+  {
+    key: "stable",
+    label: "稳定版",
+    hint: "只收正式发布：新功能先在测试版里放一阵，确认没大问题再进这里。",
+  },
+  {
+    key: "beta",
+    label: "测试版",
+    hint: "能更早拿到修好的问题，但可能有新坑；版本号会带 -beta 后缀，方便和正式版区分。",
+  },
+];
+
+const updateChannelHint = computed(
+  () => UPDATE_CHANNELS.find((c) => c.key === updatePrefs.value.channel)?.hint ?? "",
+);
+
+/** 更新地址输入框（防抖没必要，点保存才落盘，免得边打边发请求） */
+const updateUrlDraft = ref("");
+
+watch(
+  () => updatePrefs.value.url,
+  (url) => {
+    if (!editingUpdateUrl.value) updateUrlDraft.value = url;
+  },
+  { immediate: true },
+);
+const editingUpdateUrl = ref(false);
+
+async function onPickUpdateChannel(key: string) {
+  if (updatePrefs.value.channel === key) return;
+  await saveUpdatePrefs({ channel: key });
+  toast.success(key === "beta" ? "已切到测试版频道（版本号会带 -beta）" : "已切回稳定版频道");
+}
+
+async function onToggleAutoCheck(value: boolean) {
+  await saveUpdatePrefs({ auto: value });
+  toast.success(value ? "启动时会自动检查更新" : "已关闭自动检查，只能手动查");
+}
+
+async function onSaveUpdateUrl() {
+  const saved = await saveUpdatePrefs({ url: updateUrlDraft.value.trim() });
+  editingUpdateUrl.value = false;
+  updateUrlDraft.value = saved.url;
+  toast.success(saved.url ? "更新地址已保存" : "已恢复默认更新地址");
+}
 
 const installModeHint = computed(
   () => INSTALL_MODES.find((m) => m.key === installMode.value)?.hint ?? "",
@@ -155,6 +216,54 @@ const systemProxy = ref<string | null>(null);
 const probing = ref(false);
 const probeResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 const savingDebug = ref(false);
+/** 正在录制新的快捷键：拦下所有按键，按下的组合存进设置 */
+const recordingShortcut = ref(false);
+/** 录制中只按了修饰键时给的提示（不落盘，纯视觉） */
+const recordHint = ref("");
+
+function startRecordShortcut() {
+  recordingShortcut.value = true;
+  recordHint.value = "";
+  // 捕获阶段拦：否则 App.vue 那层会先看到这个组合，把调试窗口开关掉
+  window.addEventListener("keydown", onRecordShortcut, true);
+}
+
+function stopRecordShortcut() {
+  recordingShortcut.value = false;
+  recordHint.value = "";
+  window.removeEventListener("keydown", onRecordShortcut, true);
+}
+
+function onRecordShortcut(e: KeyboardEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.key === "Escape") {
+    stopRecordShortcut();
+    return;
+  }
+  const mods: string[] = [];
+  if (e.ctrlKey) mods.push("Ctrl");
+  if (e.altKey) mods.push("Alt");
+  if (e.shiftKey) mods.push("Shift");
+  // 只按住修饰键时先别收，等真正的按键
+  if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) {
+    recordHint.value = mods.length ? `${mods.join("+")}+…` : "";
+    return;
+  }
+  if (!mods.length) {
+    recordHint.value = "至少要带 Ctrl / Alt / Shift 里的一个";
+    return;
+  }
+  const key = e.key.length === 1 ? e.key.toUpperCase() : e.key;
+  const combo = [...mods, key].join("+");
+  stopRecordShortcut();
+  void setDebugShortcut(combo);
+}
+
+/** 恢复默认快捷键（Ctrl+F12） */
+function resetDebugShortcut() {
+  void setDebugShortcut("Ctrl+F12");
+}
 const savingVerify = ref(false);
 const savingDownloadProxy = ref(false);
 const savingNotifications = ref(false);
@@ -386,6 +495,8 @@ onBeforeUnmount(() => {
   if (argsTimer !== null) window.clearTimeout(argsTimer);
   // 切走页面时别把刚敲的字丢掉：防抖还没到点就手动补一次
   if (argsDirty.value) void saveArgs();
+  // 录制中切走页面会把键盘整个吞掉，务必摘掉监听
+  stopRecordShortcut();
 });
 
 function argsOfGroup(group: LaunchGroup) {
@@ -819,6 +930,94 @@ async function onLaunchGame() {
         </div>
       </div>
 
+      <!-- 在线更新 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="download" :size="16" />
+            <h2>在线更新</h2>
+          </div>
+          <span class="status" :class="updatePrefs.autoCheck ? 'ok' : ''">
+            {{ updatePrefs.autoCheck ? "自动检查" : "手动检查" }}
+          </span>
+        </div>
+
+        <div class="field">
+          <label class="label">接收哪个频道的更新</label>
+          <div class="threads">
+            <button
+              v-for="opt in UPDATE_CHANNELS"
+              :key="opt.key"
+              class="thread-btn"
+              :class="{ active: updatePrefs.channel === opt.key }"
+              :aria-pressed="updatePrefs.channel === opt.key"
+              @click="onPickUpdateChannel(opt.key)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+          <p class="note">{{ updateChannelHint }}</p>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>启动时自动检查更新</strong>
+              <p class="note">
+                打开后每次启动静默查一次：有新版本才弹窗，没新版本或断网都一声不吭。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="updatePrefs.autoCheck"
+              @update:model-value="onToggleAutoCheck"
+            />
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="label">手动检查</label>
+          <div class="shortcut-line">
+            <button class="btn btn-sm" :disabled="updateChecking" @click="checkUpdate(false)">
+              <Icon name="refresh" :size="13" />
+              {{ updateChecking ? "检查中…" : "检查更新" }}
+            </button>
+            <button
+              v-if="updateAvailable && updateAvailable.newer"
+              class="btn btn-sm btn-primary"
+              @click="openUpdateDialog"
+            >
+              有新版本 {{ versionLabel(updateAvailable.latest) }}
+            </button>
+            <span v-else-if="updateAvailable" class="note">
+              已是最新（{{ versionLabel(updateAvailable.current) }}）
+            </span>
+          </div>
+          <p class="note">
+            查到的版本会跟当前 {{ versionLabel(appVersion || "0.1.0") }} 比较；「测试版」频道里
+            的版本号带 <code class="mono">-beta</code> 后缀。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">更新地址（latest.json）</label>
+          <div class="shortcut-line">
+            <input
+              v-model="updateUrlDraft"
+              class="input"
+              placeholder="留空使用默认地址"
+              spellcheck="false"
+              @focus="editingUpdateUrl = true"
+            />
+            <button class="btn btn-sm" :disabled="!editingUpdateUrl" @click="onSaveUpdateUrl">
+              保存
+            </button>
+          </div>
+          <p class="note">
+            填 latest.json 的完整地址（支持 http / https）。留空就用内置的中转地址。
+          </p>
+        </div>
+      </div>
+
       <!-- 调试模式 -->
       <div class="card panel">
         <div class="panel-head">
@@ -847,6 +1046,25 @@ async function onLaunchGame() {
               @update:model-value="onToggleDebug"
             />
           </div>
+        </div>
+
+        <div class="field">
+          <label class="label">打开 / 关闭日志窗口的快捷键</label>
+          <div class="shortcut-line">
+            <button
+              class="shortcut-key"
+              :class="{ recording: recordingShortcut }"
+              :title="recordingShortcut ? '按 Esc 取消录制' : '点一下，再按下新的组合键'"
+              @click="recordingShortcut ? stopRecordShortcut() : startRecordShortcut()"
+            >
+              {{ recordingShortcut ? recordHint || "请按下组合键…" : debugShortcut }}
+            </button>
+            <button class="btn btn-ghost btn-sm" @click="resetDebugShortcut">恢复默认</button>
+          </div>
+          <p class="note">
+            默认 <code class="mono">Ctrl+F12</code>。只在程序窗口处于最前（有焦点）时生效，
+            不会抢游戏或其它软件里的按键。
+          </p>
         </div>
       </div>
 
@@ -1289,7 +1507,7 @@ async function onLaunchGame() {
             <Icon name="info" :size="16" />
             <h2>关于</h2>
           </div>
-          <span class="chip">v{{ appVersion || "0.1.0" }}</span>
+          <span class="chip">v{{ versionLabel(appVersion || "0.1.0") }}</span>
         </div>
 
         <div class="about">
@@ -1551,6 +1769,50 @@ async function onLaunchGame() {
 .skin-check {
   margin-left: auto;
   color: var(--accent-text);
+}
+
+/* 快捷键录制：看着像输入框，其实是个按钮 */
+.shortcut-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shortcut-key {
+  min-width: 150px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  letter-spacing: 0.02em;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.shortcut-key:hover {
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+}
+
+.shortcut-key.recording {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  animation: shortcut-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes shortcut-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 var(--accent-ring);
+  }
+  50% {
+    box-shadow: 0 0 0 4px var(--accent-ring);
+  }
 }
 
 .field {

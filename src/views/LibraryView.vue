@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
+import { api } from "@/api";
+import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
 import ModCard from "@/components/ModCard.vue";
 import ModTable from "@/components/ModTable.vue";
@@ -9,8 +11,10 @@ import { useLibrary } from "@/composables/useLibrary";
 import { usePrefs } from "@/composables/usePrefs";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
+import { promptText } from "@/composables/usePrompt";
+import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
-import type { FilterKey, ModEntry } from "@/types";
+import type { FilterKey, ListItem, ModEntry, ModFolder, ModList } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
@@ -51,12 +55,287 @@ const {
   saveOrder,
   deleteMod,
   setTagFilter,
+  displayTitle,
+  toggle,
+  folders,
+  folderIdOf,
+  createFolder,
+  renameFolder,
+  deleteFolder,
+  assignFolder,
 } = useLibrary();
 
 const { viewMode, viewModes, setViewMode } = usePrefs();
 const showWarnings = ref(false);
 /** MOD 清单弹窗（多套清单 + 二维码分享） */
 const showLists = ref(false);
+
+/* ---------------- 库内文件夹（虚拟分组） ---------------- */
+
+/** 当前正在看的文件夹；null = 全部（含根目录） */
+const activeFolder = ref<string | null>(null);
+/** 多选：右键菜单、拖拽都作用于这一批 */
+const selected = ref<string[]>([]);
+/** 右键菜单内容（null = 不显示） */
+const menu = ref<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+/** 拖拽经过哪个文件夹（"root" = 根目录区），用于高亮落点 */
+const DROP_ROOT = "root";
+const dropKey = ref<string | null>(null);
+const DRAG_TYPE = "application/x-saferoom-mods";
+
+const lists = ref<ModList[]>([]);
+
+async function refreshLists() {
+  if (!activeLibrary.value) {
+    lists.value = [];
+    return;
+  }
+  try {
+    lists.value = await api.listsLoad(activeLibrary.value.id);
+  } catch {
+    lists.value = [];
+  }
+}
+
+onMounted(() => void refreshLists());
+watch(() => activeLibrary.value?.id, () => void refreshLists());
+
+/** 每个文件夹有几个 MOD（按整库算，不受搜索/筛选影响，数字才稳定） */
+const folderCounts = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const mod of mods.value) {
+    const id = folderIdOf(mod.fileName);
+    if (id) map[id] = (map[id] ?? 0) + 1;
+  }
+  return map;
+});
+
+const activeFolderName = computed(
+  () => folders.value.find((f) => f.id === activeFolder.value)?.name ?? null,
+);
+
+/** 在搜索/标签/启停筛选之上再叠一层文件夹过滤 */
+const shownMods = computed(() => {
+  if (!activeFolder.value) return visibleMods.value;
+  return visibleMods.value.filter((m) => folderIdOf(m.fileName) === activeFolder.value);
+});
+
+function openFolder(id: string | null) {
+  activeFolder.value = id;
+  selected.value = [];
+}
+
+async function onNewFolder(): Promise<ModFolder | null> {
+  const name = await promptText({
+    title: "新建文件夹",
+    label: "名称",
+    placeholder: "例如：武器、角色、地图…",
+    maxLength: 30,
+  });
+  if (!name) return null;
+  return createFolder(name);
+}
+
+async function onRenameFolder(folder: ModFolder) {
+  const name = await promptText({ title: "重命名文件夹", value: folder.name, maxLength: 30 });
+  if (!name || name === folder.name) return;
+  await renameFolder(folder.id, name);
+}
+
+async function onDeleteFolder(folder: ModFolder) {
+  const count = folderCounts.value[folder.id] ?? 0;
+  const ok = await ask({
+    title: `删除文件夹「${folder.name}」？`,
+    message: count ? `里面 ${count} 个 MOD 会回到根目录。` : "这个文件夹是空的。",
+    detail: "只是取消分组，库里的 vpk 文件一个都不会动。",
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  await deleteFolder(folder.id);
+  if (activeFolder.value === folder.id) openFolder(null);
+}
+
+/* ---------------- 拖拽归类 ---------------- */
+
+function allowDrop(event: DragEvent): boolean {
+  if (!event.dataTransfer?.types.includes(DRAG_TYPE)) return false;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  return true;
+}
+
+function dragFiles(event: DragEvent): string[] {
+  const raw = event.dataTransfer?.getData(DRAG_TYPE);
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function onFolderDragOver(id: string | null, event: DragEvent) {
+  if (!allowDrop(event)) return;
+  dropKey.value = id ?? DROP_ROOT;
+}
+
+async function onFolderDrop(id: string | null, event: DragEvent) {
+  if (!allowDrop(event)) return;
+  const files = dragFiles(event);
+  dropKey.value = null;
+  if (!files.length) return;
+  await assignFolder(files, id);
+  selected.value = [];
+}
+
+/* ---------------- 右键菜单 ---------------- */
+
+/** 右键的目标：点中已选中的就用整批，否则只有这一行 */
+function targetsOf(mod: ModEntry): ModEntry[] {
+  const files = selected.value.includes(mod.fileName) ? selected.value : [mod.fileName];
+  return mods.value.filter((m) => files.includes(m.fileName));
+}
+
+function folderItems(targets: ModEntry[]): ContextMenuItem[] {
+  const files = targets.map((m) => m.fileName);
+  const allInRoot = files.every((f) => folderIdOf(f) === null);
+  const items: ContextMenuItem[] = [
+    {
+      key: "move-root",
+      label: "根目录（不归类）",
+      icon: "folder",
+      disabled: allInRoot,
+      action: () => assignFolder(files, null),
+    },
+  ];
+  for (const folder of folders.value) {
+    const allHere = files.every((f) => folderIdOf(f) === folder.id);
+    items.push({
+      key: `move-${folder.id}`,
+      label: folder.name,
+      icon: "folder",
+      hint: String(folderCounts.value[folder.id] ?? 0),
+      disabled: allHere,
+      action: () => assignFolder(files, folder.id),
+    });
+  }
+  items.push({ key: "move-div", divider: true, label: "" });
+  items.push({
+    key: "move-new",
+    label: "新建文件夹…",
+    icon: "plus",
+    action: async () => {
+      const created = await onNewFolder();
+      // 新建完直接把这一批塞进去，省得再拖一次
+      if (created) await assignFolder(files, created.id);
+    },
+  });
+  return items;
+}
+
+async function addToList(list: ModList, targets: ModEntry[]) {
+  const items: ListItem[] = targets.map((m) => ({
+    file: m.fileName,
+    title: displayTitle(m),
+    workshopId: m.workshopId,
+  }));
+  try {
+    const before = list.mods.length;
+    lists.value = await api.listAddMods(activeLibrary.value?.id, list.id, items);
+    const after = lists.value.find((l) => l.id === list.id)?.mods.length ?? before;
+    // 用「实际新增数」而不是请求条数：清单里已有的会被后端去重，说 3 个其实 0 个就误导人了
+    if (after > before) toast.success(`已把 ${after - before} 个 MOD 加入清单「${list.name}」`);
+    else toast.info(`这些 MOD 已经在清单「${list.name}」里了`);
+  } catch (err) {
+    toast.error(String((err as Error)?.message ?? err));
+  }
+}
+
+function listItems(targets: ModEntry[]): ContextMenuItem[] {
+  const items: ContextMenuItem[] = lists.value.map((list) => ({
+    key: `list-${list.id}`,
+    label: list.name,
+    icon: "list",
+    hint: String(list.mods.length),
+    action: () => addToList(list, targets),
+  }));
+  if (!items.length) {
+    items.push({ key: "list-none", label: "还没有清单", disabled: true });
+  }
+  items.push({ key: "list-div", divider: true, label: "" });
+  items.push({
+    key: "list-manage",
+    label: "管理清单…",
+    icon: "sliders",
+    action: () => (showLists.value = true),
+  });
+  return items;
+}
+
+function openRowMenu(mod: ModEntry, event: MouseEvent) {
+  const targets = targetsOf(mod);
+  const n = targets.length;
+  const withCount = (text: string) => (n > 1 ? `${text}（${n} 个）` : text);
+  const items: ContextMenuItem[] = [
+    {
+      key: "open",
+      label: "查看详情",
+      icon: "info",
+      disabled: n !== 1,
+      action: () => emit("open-detail", mod),
+    },
+    {
+      key: "toggle",
+      label: mod.enabled ? "禁用" : "启用",
+      icon: "check",
+      disabled: n !== 1,
+      action: () => toggle(mod),
+    },
+    { key: "d1", divider: true, label: "" },
+    { key: "move", label: withCount("移动到文件夹"), icon: "folder", children: folderItems(targets) },
+    { key: "list", label: withCount("添加到清单"), icon: "list", children: listItems(targets) },
+    { key: "d2", divider: true, label: "" },
+    {
+      key: "delete",
+      label: withCount("删除"),
+      icon: "trash",
+      danger: true,
+      disabled: n !== 1,
+      action: () => onDelete(mod),
+    },
+  ];
+  menu.value = { x: event.clientX, y: event.clientY, items };
+}
+
+/** 卡片右键：先把选择对齐到这张卡，再弹同一套菜单 */
+function onCardMenu(mod: ModEntry, event: MouseEvent) {
+  if (!selected.value.includes(mod.fileName)) selected.value = [mod.fileName];
+  openRowMenu(mod, event);
+}
+
+/** 卡片 Ctrl+点击：切换单张 */
+function onCardPick(mod: ModEntry) {
+  selected.value = selected.value.includes(mod.fileName)
+    ? selected.value.filter((f) => f !== mod.fileName)
+    : [...selected.value, mod.fileName];
+}
+
+/** 文件夹条的右键：重命名 / 删除 */
+function onFolderMenu(folder: ModFolder, event: MouseEvent) {
+  event.preventDefault();
+  menu.value = {
+    x: event.clientX,
+    y: event.clientY,
+    items: [
+      { key: "f-open", label: "只看这个文件夹", icon: "folder", action: () => openFolder(folder.id) },
+      { key: "f-d1", divider: true, label: "" },
+      { key: "f-rename", label: "重命名", icon: "pencil", action: () => onRenameFolder(folder) },
+      { key: "f-delete", label: "删除文件夹", icon: "trash", danger: true, action: () => onDeleteFolder(folder) },
+    ],
+  };
+}
 
 const filters = computed(() => [
   { key: "all" as FilterKey, label: "全部", count: mods.value.length },
@@ -149,7 +428,12 @@ async function onRename(mod: ModEntry, title: string | null) {
 
 /** 有筛选时拖拽会打乱看不见的 MOD，直接禁用（箭头按钮仍然可用） */
 const dragEnabled = computed(
-  () => priorityMode.value && !query.value.trim() && filter.value === "all" && tagFilter.value.length === 0,
+  () =>
+    priorityMode.value &&
+    !activeFolder.value &&
+    !query.value.trim() &&
+    filter.value === "all" &&
+    tagFilter.value.length === 0,
 );
 
 const savingOrder = ref(false);
@@ -316,6 +600,11 @@ async function onDelete(mod: ModEntry) {
           加载顺序
         </button>
 
+        <button class="btn btn-sm" title="新建文件夹：把 MOD 分组归类（只记归属，不移动文件）" @click="onNewFolder">
+          <Icon name="folder" :size="13" />
+          新建文件夹
+        </button>
+
         <button class="btn btn-sm" title="MOD 清单：把常一起用的 MOD 归到一块，可分享" @click="showLists = true">
           <Icon name="list" :size="13" />
           清单
@@ -335,6 +624,37 @@ async function onDelete(mod: ModEntry) {
             <Icon :name="mode.icon" :size="15" />
           </button>
         </div>
+      </div>
+
+      <!-- 文件夹条：虚拟分组，拖 MOD 到这上面就是归类（文件不动） -->
+      <div v-if="folders.length" class="folders-bar">
+        <button
+          class="folder-chip"
+          :class="{ active: activeFolder === null }"
+          title="显示全部 MOD"
+          @click="openFolder(null)"
+        >
+          <Icon name="layers" :size="13" />
+          全部
+          <span class="chip-count">{{ mods.length }}</span>
+        </button>
+        <button
+          v-for="f in folders"
+          :key="f.id"
+          class="folder-chip"
+          :class="{ active: activeFolder === f.id, drop: dropKey === f.id }"
+          :title="`${f.name} · 右键可重命名/删除，把 MOD 拖到这里可归类`"
+          @click="openFolder(f.id)"
+          @contextmenu="onFolderMenu(f, $event)"
+          @dragover="onFolderDragOver(f.id, $event)"
+          @dragleave="dropKey = null"
+          @drop="onFolderDrop(f.id, $event)"
+        >
+          <Icon name="folder" :size="13" />
+          <span class="chip-name">{{ f.name }}</span>
+          <span class="chip-count">{{ folderCounts[f.id] ?? 0 }}</span>
+        </button>
+        <p class="folders-tip faint">虚拟分组：只记归属，不移动文件</p>
       </div>
 
       <!-- 已选标签 / 优先级编辑提示 -->
@@ -392,30 +712,36 @@ async function onDelete(mod: ModEntry) {
       </div>
 
       <!-- 表格 / 卡片 -->
-      <div v-else-if="visibleMods.length" :class="{ dim: scanning }">
+      <div v-else-if="shownMods.length" :class="{ dim: scanning }">
         <ModTable
           v-if="viewMode === 'list'"
-          :mods="visibleMods"
+          :mods="shownMods"
           :priority-mode="priorityMode"
           :drag-enabled="dragEnabled"
           :tag-lang="tagLang"
+          :selected="selected"
           @open="emit('open-detail', $event)"
           @toggle="emit('toggle', $event)"
           @rename="onRename"
           @move="moveMod"
           @reorder="onReorder"
           @delete="onDelete"
+          @update:selected="selected = $event"
+          @menu="openRowMenu"
         />
         <div v-else class="grid" :class="{ sm: viewMode === 'thumb' }">
           <ModCard
-            v-for="mod in visibleMods"
+            v-for="mod in shownMods"
             :key="mod.fileName"
             :mod="mod"
             :size="viewMode === 'thumb' ? 'sm' : 'md'"
             :busy="isBusy(mod.fileName)"
+            :picked="selected.includes(mod.fileName)"
             @toggle="emit('toggle', mod)"
             @open="emit('open-detail', mod)"
             @delete="onDelete(mod)"
+            @menu="onCardMenu"
+            @pick="onCardPick"
           />
         </div>
       </div>
@@ -423,10 +749,13 @@ async function onDelete(mod: ModEntry) {
       <!-- 空列表 -->
       <div v-else class="empty card fade-up">
         <div class="empty-mark subtle"><Icon name="box" :size="26" /></div>
-        <h3>{{ emptyTitle }}</h3>
+        <h3>{{ activeFolderName ? `「${activeFolderName}」里还没有 MOD` : emptyTitle }}</h3>
         <template v-if="query.trim() || tagFilter.length">
           <p class="muted">换个关键词，或清掉标签筛选再试。</p>
           <button v-if="tagFilter.length" class="btn btn-sm" @click="clearTags">清空标签筛选</button>
+        </template>
+        <template v-else-if="activeFolderName">
+          <p class="muted">把 MOD 拖到上面的文件夹按钮上就能归类，或者右键 MOD 选「移动到文件夹」。</p>
         </template>
         <template v-else>
           <p class="muted">
@@ -452,6 +781,14 @@ async function onDelete(mod: ModEntry) {
       :library-name="activeLibrary?.name ?? '当前库'"
       :mods="mods"
       @close="showLists = false"
+    />
+
+    <ContextMenu
+      v-if="menu"
+      :x="menu.x"
+      :y="menu.y"
+      :items="menu.items"
+      @close="menu = null"
     />
   </section>
 </template>
@@ -532,6 +869,74 @@ async function onDelete(mod: ModEntry) {
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+
+/* ---------- 文件夹条（虚拟分组） ---------- */
+
+.folders-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  background: var(--fill-soft);
+  border: 1px solid var(--border);
+}
+
+.folder-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--text-2);
+  border: 1px solid transparent;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.folder-chip:hover {
+  background: var(--hover-strong);
+  color: var(--text);
+}
+
+.folder-chip.active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+/* 拖拽经过：虚线边 + 强调色，明确「松手就归到这里」 */
+.folder-chip.drop {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  border-style: dashed;
+}
+
+.chip-name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-count {
+  font-size: 10px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.folder-chip.active .chip-count {
+  color: var(--accent-text);
+}
+
+.folders-tip {
+  margin-left: auto;
+  font-size: 10px;
 }
 
 .search {

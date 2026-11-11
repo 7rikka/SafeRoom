@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
+import { useUpdate } from "@/composables/useUpdate";
 import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
 import { NAV_ITEMS } from "@/nav";
@@ -11,9 +12,12 @@ defineProps<{ view: ViewKey }>();
 defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>();
 
 /** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
+/** 构建时的版本号；beta 频道会显示成 `0.0.1-beta`，由 useUpdate 统一处理 */
 const APP_VERSION = __APP_VERSION__;
 
 const { mods, activeLibrary, isGameLibrary } = useLibrary();
+/** 只为了版本号后缀：beta 频道显示 `x.y.z-beta` */
+const { versionLabel } = useUpdate();
 const { theme, themes, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
 
@@ -44,7 +48,11 @@ function badge(key: ViewKey): string {
       <div class="brand-text">
         <strong>安全屋</strong>
         <span class="brand-sub"
-          >SAFEROOM<span class="ver" :title="`当前版本 ${APP_VERSION}`">v{{ APP_VERSION }}</span></span
+          >SAFEROOM<span
+            class="ver"
+            :title="`当前版本 ${versionLabel(APP_VERSION)}`"
+            >v{{ versionLabel(APP_VERSION) }}</span
+          ></span
         >
       </div>
     </div>
