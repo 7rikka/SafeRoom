@@ -60,6 +60,32 @@ function json(status, body, extra = {}) {
 }
 
 /**
+ * 每次响应前打一行结构化日志（`wrangler tail` / 控制台 Logs 里能直接看）。
+ *
+ * 只打「谁、问了什么、命中缓存没有、多久、给了什么状态」，不打响应体——
+ * 服务器列表动辄几百条，塞进日志既没用又会把免费额度烧在日志上。
+ * 也不打 STEAM_KEY：那是 Secret，日志反而是最容易泄漏的地方。
+ */
+function logRequest(info) {
+  console.log({
+    userAgent: info.userAgent,
+    method: info.method,
+    path: info.path,
+    query: info.query,
+    region: info.region ?? null,
+    limit: info.limit ?? null,
+    // 缓存是否命中：hit / miss / null（还没查到缓存那一步，比如参数/UA 被拒）
+    cache: info.cache ?? null,
+    cached: info.cache === "hit",
+    status: info.status,
+    ms: info.ms,
+    // 只在校验 UA 失败时才有值：用来判断是不是同一个人在刷
+    ip: info.ip ?? null,
+    note: info.note ?? null,
+  });
+}
+
+/**
  * 参数白名单化：region 只收 0-255，limit 收 1-10000，别把上游当万能转发器。
  *
  * limit 的上限为什么是 10000：Steam 的 REST 版 GetServerList **单次响应最多
@@ -84,28 +110,41 @@ function readParams(url) {
 
 export default {
   async fetch(req, env, ctx) {
+    const started = Date.now();
     const url = new URL(req.url);
+    const ua = req.headers.get("user-agent") ?? "";
+    // 每个分支返回前都调一次，省得漏日志；具体字段在 logRequest 里拼
+    const log = (fields) =>
+      logRequest({
+        userAgent: ua,
+        method: req.method,
+        path: url.pathname,
+        query: url.search || null,
+        ms: Date.now() - started,
+        ...fields,
+      });
 
     if (url.pathname !== "/servers") {
+      log({ status: 404, note: "path" });
       return json(404, { error: "not found", hint: "只提供 /servers" });
     }
     if (req.method !== "GET" && req.method !== "HEAD") {
+      log({ status: 405, note: "method" });
       return json(405, { error: "method not allowed" }, { allow: "GET, HEAD" });
     }
 
     /* ---------- 1. UA 检查 ---------- */
-    const ua = req.headers.get("user-agent") ?? "";
-
     if (!UA_RE.test(ua)) {
       // 用浏览器直接打开时给一句人话，省得以为 Worker 挂了
       if (/mozilla|chrome|safari|edg\//i.test(ua)) {
+        log({ status: 403, note: "browser-ua" });
         return new Response(
           "SafeRoom server-list relay.\n这个地址只给 SafeRoom 客户端用，浏览器打不开是正常的。",
           { status: 403, headers: { "content-type": "text/plain; charset=utf-8" } },
         );
       }
-      // 空 UA / curl / python-requests / 扫描器一律拒，顺带记个日志方便排查
-      console.log("blocked ua", JSON.stringify(ua).slice(0, 120), "from", req.headers.get("cf-connecting-ip"));
+      // 空 UA / curl / python-requests / 扫描器一律拒
+      log({ status: 403, note: "bad-ua", ip: req.headers.get("cf-connecting-ip") });
       return json(403, { error: "unexpected user-agent" });
     }
 
@@ -123,6 +162,7 @@ export default {
 
     const hit = await cache.match(cacheKey);
     if (hit) {
+      log({ status: 200, region, limit, cache: "hit" });
       return new Response(req.method === "HEAD" ? null : hit.body, {
         status: 200,
         headers: { ...Object.fromEntries(hit.headers), "x-saferoom-cache": "hit" },
@@ -135,13 +175,14 @@ export default {
     try {
       upstream = await fetch(target);
     } catch (err) {
-      console.log("upstream fetch failed", String(err));
+      log({ status: 502, region, limit, cache: "miss", note: `upstream: ${String(err)}` });
       return json(502, { error: "upstream unreachable" });
     }
 
     if (!upstream.ok) {
       // 403 = key 被拒（填错或没申请），原样透出状态码，客户端好区分是网络还是 key
       const body = await upstream.text();
+      log({ status: upstream.status, region, limit, cache: "miss", note: "upstream-status" });
       return new Response(body.slice(0, 400), {
         status: upstream.status,
         headers: { "content-type": "text/plain; charset=utf-8" },
@@ -161,6 +202,7 @@ export default {
     if (req.method === "GET") {
       ctx.waitUntil(cache.put(cacheKey, out.clone()));
     }
+    log({ status: 200, region, limit, cache: "miss" });
     return out;
   },
 };
