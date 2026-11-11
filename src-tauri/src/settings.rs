@@ -56,10 +56,14 @@ pub struct ServerBlock {
 
 impl ServerBlock {
     /// 认不出来的 kind 一律按地址处理（老配置 / 手改坏的值）
+    ///
+    /// `black` 是「明确拉黑某台」——匹配方式和 `addr` 一样，但语义不同：
+    /// 界面上「已屏蔽」只看规则命中，「黑名单」只放人工拉黑的那些。
     pub fn kind(&self) -> &str {
         match self.kind.trim().to_ascii_lowercase().as_str() {
             "name" => "name",
             "map" => "map",
+            "black" => "black",
             _ => "addr",
         }
     }
