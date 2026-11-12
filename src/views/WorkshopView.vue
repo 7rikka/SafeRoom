@@ -1102,10 +1102,12 @@ function openInSteam(id: string) {
   flex-direction: column;
 }
 
-/* 合集视图：整页不动，滚动条只长在文件列表里。
-   几十上百条要是把整页顶长，翻到下面想勾一个就得先滚回去看标题。 */
+/* 合集视图：不再强行挤在一屏里。
+   之前把整页滚动收掉、只让文件列表滚，结果简介一长列表就被压成一条缝，
+   统计栏还画到了列表上面。现在让页面按内容撑开：列表有最小高度，
+   太长时自己在框里滚（max-height 兜住），整页也能滚下去看底部按钮。 */
 .view.fit {
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .view.fit > :not(.collection) {
@@ -1896,9 +1898,8 @@ function openInSteam(id: string) {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  /* 撑满头部以下的剩余高度，好把「内部滚动」交给 .col-list */
-  flex: 1 1 auto;
-  min-height: 0;
+  /* 按内容撑开，别为了塞进一屏把列表压没 */
+  flex: 0 0 auto;
 }
 
 .col-head {
@@ -1909,11 +1910,11 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
 }
 
-/* 合集页的头部要能压缩：作者写几千字简介时，头部会长到把文件列表挤成一条缝。
-   这里把头部限在 44% 高度内，超出的部分由简介自己滚。 */
+/* 合集页的头部限个高：作者写几千字简介时，头部能长到一屏，
+   把文件列表推到看不见的地方。超出的部分由简介自己滚。 */
 .collection .col-head {
-  flex: 0 1 auto;
-  max-height: 44%;
+  flex: 0 0 auto;
+  max-height: 260px;
   min-height: 0;
 }
 
@@ -1922,6 +1923,14 @@ function openInSteam(id: string) {
   flex-direction: column;
   max-height: 100%;
   min-height: 0;
+}
+
+/* 右侧统计和简介一样会被限高：它内容也多（评分/访客/分类/时间），
+   不裁就会画到下面的文件列表上 */
+.collection .col-stats {
+  max-height: 100%;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 /* 简介内部滚动，标题和 chips 始终留在原位 */
@@ -2069,10 +2078,11 @@ function openInSteam(id: string) {
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 10px;
-  /* 列表自己滚：合集再长也不把页面顶长，标题和右侧统计始终在原地 */
-  flex: 1 1 auto;
-  /* 再长的简介也抢不走这块：至少留 180px 给文件列表 */
-  min-height: 180px;
+  /* 至少这么高（再长的简介也抢不走），再长就在框里自己滚，
+     不至于把整页拉到几百条的长度 */
+  flex: 0 0 auto;
+  min-height: 360px;
+  max-height: 62vh;
   overflow-y: auto;
   overflow-x: hidden;
 }
