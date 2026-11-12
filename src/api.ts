@@ -917,6 +917,8 @@ export const api = {
     libraryId?: string | null;
     name: string;
     collectionId?: string | null;
+    /** 合集封面：挂在组任务上，下载完也写进组的 cover */
+    cover?: string | null;
     items: GroupDownloadItem[];
   }) =>
     call<EnqueueResult>(
@@ -925,6 +927,7 @@ export const api = {
         libraryId: payload.libraryId ?? null,
         name: payload.name,
         collectionId: payload.collectionId ?? null,
+        cover: payload.cover ?? null,
         items: payload.items.map((item) => ({
           workshopId: item.workshopId,
           title: item.title,

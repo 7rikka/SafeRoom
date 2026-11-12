@@ -628,6 +628,7 @@ async function enqueueAsGroup() {
       libraryId: targetLib.value,
       name,
       collectionId: collection.value?.id ?? null,
+      cover: collection.value?.previewUrl ?? null,
       items: targets.map((it) => ({
         workshopId: it.id,
         title: it.title,

@@ -1268,6 +1268,7 @@ pub fn download_group_add(
     library_id: Option<String>,
     name: String,
     collection_id: Option<String>,
+    cover: Option<String>,
     items: Vec<downloads::GroupItem>,
 ) -> AppResult<downloads::EnqueueResult> {
     downloads::enqueue_group(
@@ -1275,6 +1276,7 @@ pub fn download_group_add(
         &name,
         collection_id.as_deref(),
         library_id.as_deref(),
+        cover.as_deref(),
         items,
     )
 }

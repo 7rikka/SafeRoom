@@ -71,6 +71,8 @@ pub struct Group {
     pub collection_id: Option<String>,
     /// 组成员：相对库根的 fileName 原样保存，顺序即加载顺序
     pub members: Vec<String>,
+    /// 组封面（工坊合集预览图 URL）。手动建的组没有，界面上退回默认图标
+    pub cover: Option<String>,
     pub note: Option<String>,
 }
 
@@ -170,10 +172,28 @@ impl GroupStore {
             source: norm_source(source),
             collection_id: collection_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             members: dedup_files(files),
+            cover: None,
             note: None,
         };
         self.data.groups.push(group.clone());
         Ok(group)
+    }
+
+    /// 给组挂一张封面（合集预览图）。传空字符串等于清掉。
+    ///
+    /// 封面只用来在列表里认人，不参与任何下载/启停逻辑，所以存的是工坊给的 URL，
+    /// 不落盘成图片——合集封面变了几次也无所谓，下次打开重新拉。
+    pub fn set_cover(&mut self, id: &str, cover: Option<&str>) -> AppResult<()> {
+        let group = self
+            .data
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        group.cover = cover
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok(())
     }
 
     pub fn rename(&mut self, id: &str, name: &str) -> AppResult<()> {

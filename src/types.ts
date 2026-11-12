@@ -241,6 +241,8 @@ export interface ModGroup {
   collectionId: string | null;
   /** 组成员（相对库根的文件名），顺序即加载顺序 */
   members: string[];
+  /** 组封面（工坊合集预览图）；手动建的组没有 */
+  cover: string | null;
   note: string | null;
 }
 

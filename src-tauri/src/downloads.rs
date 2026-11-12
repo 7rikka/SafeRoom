@@ -882,6 +882,7 @@ pub fn enqueue_group(
     name: &str,
     collection_id: Option<&str>,
     library_id: Option<&str>,
+    cover: Option<&str>,
     items: Vec<GroupItem>,
 ) -> AppResult<EnqueueResult> {
     if items.is_empty() {
@@ -913,6 +914,10 @@ pub fn enqueue_group(
         .collect();
 
     let mut parent = DownloadTask::new_group(&name, collection_id, &ctx.entry.id, &ctx.entry.name, children);
+    // 合集封面挂在组任务上：下载列表里认得出是哪个合集，建组时也顺手带过去
+    parent.thumb = cover
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     // 子任务：顺序入队，key 带上父任务前后缀，保证同一个物品在同一组里不撞
     let mut children_tasks = Vec::with_capacity(items.len());
@@ -1479,6 +1484,9 @@ fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: 
     let mut store = crate::groups::GroupStore::load(&ctx.mods_dir);
     match store.create(&name, &files, Some("workshop"), parent.collection_id.as_deref()) {
         Ok(group) => {
+            if parent.thumb.is_some() {
+                let _ = store.set_cover(&group.id, parent.thumb.as_deref());
+            }
             if let Err(err) = store.save() {
                 crate::logs::warn("download", format!("组已建好但写盘失败：{err}"));
                 return;
