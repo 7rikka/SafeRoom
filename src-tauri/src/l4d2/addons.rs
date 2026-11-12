@@ -457,16 +457,30 @@ pub fn scan(addons_dir: &Path, list: &dyn EnabledSource) -> (Vec<ModEntry>, Vec<
         mods.push(entry);
     }
 
-    // 同一基名有几个文件 → 标成「多」。只比基名不比哈希：算哈希要读整份文件，
-    // 扫描阶段（几百毫秒）承担不起；这里是给界面的提示，精确比对在检查更新里做。
-    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // 同一基名下有几个**不同文件名** → 标成「多版本」。只比文件名不比哈希：算哈希
+    // 要读整份文件，扫描阶段（几百毫秒）承担不起。
+    //
+    // 数的是文件名而不是文件：库里可能同时存在 `123.vpk` 和 `123/123.vpk`
+    // （安装到游戏留下的硬链接、或早期导入的残留），那是同一份 MOD 的两份拷贝，
+    // 不是两个版本，数成两个会让「多版本」标签凭空出现、详情里还列不出来。
+    let mut names: std::collections::HashMap<String, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
     for entry in &mods {
-        *counts.entry(version_base(&entry.file_name)).or_insert(0) += 1;
+        let file = entry
+            .file_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&entry.file_name)
+            .to_ascii_lowercase();
+        names
+            .entry(version_base(&entry.file_name))
+            .or_default()
+            .insert(file);
     }
     for entry in mods.iter_mut() {
-        entry.versions = counts
+        entry.versions = names
             .get(&version_base(&entry.file_name))
-            .copied()
+            .map(|set| set.len() as u32)
             .unwrap_or(1);
     }
 

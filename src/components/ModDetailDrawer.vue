@@ -9,7 +9,16 @@ import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
 import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModAnalysis, ModDetail, ModEntry, PageDesc } from "@/types";
-import { copyText, formatBytes, formatDate, formatRelative, hueOf } from "@/utils";
+import {
+  basename,
+  copyText,
+  formatBytes,
+  formatDate,
+  formatRelative,
+  hueOf,
+  vpkVersionBase,
+  vpkVersionNo,
+} from "@/utils";
 
 const props = defineProps<{ mod: ModEntry }>();
 const emit = defineEmits<{
@@ -22,6 +31,7 @@ const emit = defineEmits<{
 }>();
 
 const {
+  mods,
   reveal,
   isBusy,
   activeId,
@@ -34,6 +44,7 @@ const {
   rename,
   analyze,
   noteAuthor,
+  sha1Of,
 } = useLibrary();
 
 const toast = useToast();
@@ -123,6 +134,76 @@ const originalTitle = computed(() => {
 const authorName = computed(
   () => (props.mod.author ?? "").trim() || (pageDesc.value?.authorName ?? "").trim(),
 );
+
+/**
+ * 同一份 MOD 的其它版本（`<id>_v1.vpk` 这种）。
+ *
+ * 更新时旧版不改名留着：玩家可能还在用旧版配的存档 / 服务器，也可能新版出问题
+ * 要回退。它们平时在列表里各占一行，只有「多版本」标签提示还有别的；真要看清单
+ * 得进这里。
+ */
+const versions = computed(() => {
+  const base = vpkVersionBase(props.mod.fileName);
+  const siblings = mods.value.filter((m) => vpkVersionBase(m.fileName) === base);
+  if (siblings.length < 2) return [];
+  // 最新在最前：没有 `_vN` 后缀的那份就是当前版本；旧版之间按修改时间倒序
+  // （`_v2` 其实比 `_v1` 新——每次更新都往下顺延一个号，号大不代表老）
+  const ordered = [...siblings].sort((a, b) => {
+    const left = vpkVersionNo(a.fileName);
+    const right = vpkVersionNo(b.fileName);
+    if (left === null && right !== null) return -1;
+    if (right === null && left !== null) return 1;
+    return (b.modifiedAt ?? 0) - (a.modifiedAt ?? 0);
+  });
+  // 同名不同目录的两份是同一版本的拷贝（安装到游戏留下的硬链接、导入残留），
+  // 不是两个版本：只列第一条，否则「最新」会出现在两行上，没法判断该用哪份
+  const seen = new Set<string>();
+  const unique = ordered.filter((m) => {
+    const key = basename(m.fileName).toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return unique.length > 1 ? unique : [];
+});
+
+/** 正在补算 sha1（读整份 vpk，大包要等一会） */
+const sha1Busy = ref(false);
+
+async function fillVersionsSha1() {
+  const missing = versions.value.filter((m) => !m.sha1).map((m) => m.fileName);
+  if (!missing.length || sha1Busy.value) return;
+  sha1Busy.value = true;
+  try {
+    await sha1Of(missing);
+  } finally {
+    sha1Busy.value = false;
+  }
+}
+
+// 打开抽屉、或换了一条 MOD 时补算：sha1 是版本身份，缺了这一段就没什么可比的
+watch(versions, () => void fillVersionsSha1(), { immediate: true });
+
+/** 版本行里的时间：省掉年份（`11-08 20:32`），年份放在 title 里——这一列太宽
+ *  会把文件名挤成省略号，而文件名的差异才是看版本时要找的东西 */
+function shortDate(ms: number | null | undefined): string {
+  const full = formatDate(ms);
+  return full ? full.slice(5) : "—";
+}
+
+function sha1Text(mod: ModEntry): string {
+  if (mod.sha1) return `${mod.sha1.slice(0, 10)}…`;
+  return sha1Busy.value ? "计算中…" : "未计算";
+}
+
+async function copySha1(mod: ModEntry) {
+  if (!mod.sha1) {
+    void fillVersionsSha1();
+    return;
+  }
+  const ok = await copyText(mod.sha1);
+  if (ok) toast.success("已复制 sha1");
+}
 
 /** 工坊 id 徽章：点了直接去解析页看这一条 */
 function openWorkshop() {
@@ -443,6 +524,48 @@ watch(
               <p v-if="descFallback" class="desc-note">
                 没能从工坊网页读到中文简介（多半是代理不通，可在「设置 → 网络代理」检查），
                 下面是 MOD 自带 addoninfo 里的文字。
+              </p>
+            </section>
+
+            <!--
+              多版本：同名 VPK 的其它份。
+              放在拆包分析上面——拆包说的是「这一份里有什么」，多版本说的是「这几份
+              之间是什么关系」，先看清是哪一份再往里看更顺。
+            -->
+            <section v-if="versions.length > 1" class="block">
+              <div class="block-head">
+                <h4>多版本</h4>
+                <span class="ver-count">{{ versions.length }} 份</span>
+              </div>
+
+              <ul class="ver-list">
+                <li
+                  v-for="(item, index) in versions"
+                  :key="item.fileName"
+                  class="ver"
+                  :class="{ cur: index === 0 }"
+                >
+                  <span class="ver-tag">{{ index === 0 ? "最新" : "旧版" }}</span>
+                  <span class="ver-name mono" :title="item.fileName">{{ item.fileName }}</span>
+                  <span class="ver-size">{{ formatBytes(item.sizeBytes) }}</span>
+                  <span class="ver-time" :title="formatDate(item.modifiedAt)">
+                    {{ shortDate(item.modifiedAt) }}
+                  </span>
+                  <button
+                    class="ver-sha mono"
+                    :title="item.sha1 ? `点击复制完整 sha1\n${item.sha1}` : '点击计算 sha1'"
+                    @click="copySha1(item)"
+                  >
+                    {{ sha1Text(item) }}
+                  </button>
+                </li>
+              </ul>
+
+              <p class="ver-note">
+                <Icon name="info" :size="12" />
+                只有最新那份参与加载；旧版改名成
+                <span class="mono">&lt;id&gt;_v1.vpk</span>
+                留在库里，回退时把它改回原名即可。
               </p>
             </section>
 
@@ -1129,6 +1252,119 @@ dd {
   font-size: 11.5px;
   color: var(--text-3);
   line-height: 1.6;
+}
+
+/* ---------- 多版本 ---------- */
+
+.ver-count {
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.ver-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* 一行五格：标签 / 文件名 / 体积 / 时间 / sha1 */
+.ver {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) 50px 62px 80px;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.ver:hover {
+  background: var(--hover);
+}
+
+/* 当前版本压在后面，旧版淡一点：一眼看出哪个在用 */
+.ver:not(.cur) .ver-name,
+.ver:not(.cur) .ver-size,
+.ver:not(.cur) .ver-time {
+  color: var(--text-3);
+}
+
+.ver-tag {
+  display: inline-grid;
+  place-items: center;
+  height: 16px;
+  border-radius: 4px;
+  background: var(--fill-soft);
+  color: var(--text-3);
+  font-size: 9.5px;
+}
+
+.ver.cur .ver-tag {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.ver-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-2);
+}
+
+.ver-size,
+.ver-time {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  /* 日期是「2026-11-08 20:32」，窄一点就折成两行，这一列不能换行 */
+  white-space: nowrap;
+}
+
+/* sha1 只漏前 10 位：40 位铺开会把这一行挤成一团，点一下复制全文 */
+.ver-sha {
+  min-width: 0;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-align: center;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ver-sha:hover {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+/* 说明文字：不能是 flex——里面是「文字 + 行内代码 + 文字」，flex 会把每段
+   拆成独立的一块，换行时各块各排各的，读起来是断的 */
+.ver-note {
+  margin: 8px 0 0;
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text-3);
+}
+
+.ver-note .icon {
+  vertical-align: -2px;
+  margin-right: 3px;
+}
+
+.ver-note .mono {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--fill-soft);
 }
 
 .desc {

@@ -38,6 +38,36 @@ export function basename(path: string): string {
 }
 
 /**
+ * VPK 的「同一个 MOD」基名：剥掉自己加的 `_v1` 旧版后缀。
+ *
+ * 和后端 `addons::version_base` 保持同一套规则（大小写不敏感、循环剥），
+ * 否则详情页会把同一份 MOD 的新旧版算成两个不同的东西。
+ */
+export function vpkVersionBase(fileName: string): string {
+  const name = basename(fileName);
+  const dot = name.lastIndexOf(".");
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  let base = stem.toLowerCase();
+  for (;;) {
+    const pos = base.lastIndexOf("_v");
+    if (pos < 0) break;
+    const tail = base.slice(pos + 2);
+    if (!tail || !/^\d+$/.test(tail)) break;
+    base = base.slice(0, pos);
+  }
+  return base;
+}
+
+/** 旧版序号：`123_v2.vpk` → 2；当前版本（没有后缀）→ null */
+export function vpkVersionNo(fileName: string): number | null {
+  const name = basename(fileName);
+  const dot = name.lastIndexOf(".");
+  const stem = (dot > 0 ? name.slice(0, dot) : name).toLowerCase();
+  const match = /_v(\d+)$/.exec(stem);
+  return match ? Number(match[1]) : null;
+}
+
+/**
  * 复制文本到剪贴板，返回是否成功。
  *
  * WebView2 里 `navigator.clipboard` 只在窗口有焦点时才 settle：没焦点时这个 Promise
