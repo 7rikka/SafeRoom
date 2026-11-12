@@ -73,6 +73,13 @@ const emit = defineEmits<{
   (e: "move", key: string, delta: number): void;
   /** 拖拽后新的块序列（key 同 `orderKeys`） */
   (e: "reorder", keys: string[]): void;
+  /**
+   * 不在编辑态却把一行拖到了另一行上。
+   *
+   * 拖动换位只在按加载顺序排的时候有意义（别的排序下行的先后不代表加载先后），
+   * 但用户不会先点按钮再拖——所以由父组件借这个信号把编辑态打开并提示再拖一次。
+   */
+  (e: "drag-intent"): void;
   (e: "delete", mod: ModEntry): void;
   (e: "update:selected", files: string[]): void;
   /** 右键：父组件据此弹菜单（多选时作用于整批） */
@@ -396,6 +403,8 @@ function rankOfKey(key: string): number | null {
 
 const dragIndex = ref<number | null>(null);
 const dropIndex = ref<number | null>(null);
+/** 这一次拖动是否已经喊过「想调顺序」了（dragover 每帧都触发，只能喊一次） */
+let intentFired = false;
 
 /* ---------- 多选（Ctrl 点选 / Shift 连选 / 复选框） ---------- */
 
@@ -475,6 +484,7 @@ function onRowMenu(mod: ModEntry, event: MouseEvent) {
  * 和以前用 `mods` 下标不是一回事：交错之后两者就对不上了。
  */
 function onDragStart(slot: number, mod: ModEntry | null, event: DragEvent) {
+  intentFired = false;
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = "move";
     if (mod) {
@@ -493,7 +503,16 @@ function onDragStart(slot: number, mod: ModEntry | null, event: DragEvent) {
 }
 
 function onDragOver(slot: number, event: DragEvent) {
-  if (!props.dragEnabled || dragIndex.value === null) return;
+  if (!props.dragEnabled || dragIndex.value === null) {
+    // 没在编辑态：用户正把一行拖到另一行上，说明他想调顺序，但这次拖拽注定
+    // 没结果（拖动换位只认加载顺序）。让父组件把编辑态打开并提示再拖一次，
+    // 免得松手之后什么都没发生。只喊一次，dragover 是每帧都在响的。
+    if (!intentFired) {
+      intentFired = true;
+      emit("drag-intent");
+    }
+    return;
+  }
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
   if (dropIndex.value !== slot) dropIndex.value = slot;
@@ -553,6 +572,7 @@ function onDragEnd() {
   dropIndex.value = null;
   folderDropTarget.value = null;
   groupDropTarget.value = null;
+  intentFired = false;
 }
 
 /* ---------- 文件夹行 ---------- */

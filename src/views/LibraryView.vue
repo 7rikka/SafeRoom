@@ -821,19 +821,45 @@ function editPriority() {
 }
 
 /**
- * 换成别的排序就退出编辑：箭头旁边的数字是「块在序列里的位次」，排序一变它
- * 指的就不是行所在的位置了，留着只会误导。
+ * 排序方式直接决定编辑态。
  *
- * 注意这里**不再**替用户切视图：选排序只是换看法，跳不跳表格由他自己决定。
+ * 选「按加载优先级」= 想按顺序看、想调顺序，那就把箭头和拖拽一并打开——否则
+ * 用户在列表里按住一行往上拖，什么都没发生（拖动只在编辑态生效，而按钮藏在一排
+ * 工具里，没人会先点它）。换成别的排序则退出编辑：箭头旁边的数字指的是块在序列
+ * 里的位次，排序一变它指的位置就不对了。
+ *
+ * 注意仍然**不**替用户切视图：跳不跳表格由他自己决定。
  */
 watch(sort, (value) => {
-  if (value !== "priority") orderEditing.value = false;
+  orderEditing.value = value === "priority";
 });
 
 /** 编辑要一行一行地挪，切到卡片就没得挪了 */
 watch(viewMode, (value) => {
   if (value !== "list") orderEditing.value = false;
 });
+
+/**
+ * 用户没进编辑态就把一行拖到了另一行上。
+ *
+ * 拖动换位只认加载顺序——别的排序下行的先后不代表加载先后，照视觉顺序写回去
+ * 会把既有顺序打乱。所以这里直接把他送到该去的地方：切到「按加载优先级」，
+ * 再提示拖第二次。这次拖拽本身注定没结果（DOM 会重排），但至少不是石沉大海。
+ */
+function onDragIntent() {
+  if (priorityMode.value) {
+    // 编辑态但不让拖：只有筛选/进文件夹这几种，说清原因，别让人以为坏了
+    if (query.value.trim() || filter.value !== "all" || tagFilter.value.length) {
+      toast.info("搜索或筛选时不能拖动排序，清掉筛选再拖");
+    } else if (activeFolder.value) {
+      toast.info("文件夹里不能拖动排序，先回到「全部」");
+    }
+    return;
+  }
+  sort.value = "priority";
+  orderEditing.value = true;
+  toast.info("已切到按加载顺序，再拖一次就能换位");
+}
 
 /**
  * 把「列表里的新顺序」写回整库顺序。
@@ -1232,6 +1258,7 @@ async function onDelete(mod: ModEntry) {
           @rename="onRename"
           @move="moveBlock"
           @reorder="onReorderKeys"
+          @drag-intent="onDragIntent"
           @delete="onDelete"
           @update:selected="selected = $event"
           @menu="openRowMenu"
