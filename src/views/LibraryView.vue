@@ -910,7 +910,10 @@ async function saveCurrentOrder() {
             (b.priorityRank ?? Number.MAX_SAFE_INTEGER),
         )
       : visibleMods.value.slice();
-    await saveOrder(ordered.map((m) => m.fileName));
+    const saved = await saveOrder(ordered.map((m) => m.fileName));
+    // 顺序已经落盘，没必要还停在编辑态：留着箭头会让人以为没保存成功。
+    // 保存失败（saved 为 null）时反过来——留在原位，好让人接着调。
+    if (saved) orderEditing.value = false;
   } finally {
     savingOrder.value = false;
   }
