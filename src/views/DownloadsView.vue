@@ -1224,6 +1224,9 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   flex-direction: column;
   gap: 6px;
   flex: 0 0 auto;
+  /* 钉在卡片右上角，不跟着卡片高度居中：展开文件列表、进度条出现或换行时，
+     这两个按钮会一直上下漂，点了几次都点不中 */
+  align-self: flex-start;
 }
 
 .error-text {
