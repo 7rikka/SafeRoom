@@ -32,6 +32,16 @@ const props = defineProps<{
   canDown?: boolean;
   /** 整组启停正在写盘 */
   busy?: boolean;
+  /**
+   * 这一块在加载顺序里的 key（`g:<组 id>`）。
+   *
+   * 表格的交换动画按 `data-file` 认行：块是组的时候没有名为「文件」的东西，
+   * 只能把块 key 塞进去，否则组和 MOD 换位时组那一行是不动的（MOD 滑走了、
+   * 组留在原地，看起来像两行交换了内容）。
+   */
+  rowKey?: string;
+  /** 刚被用户挪过：底色亮一下，跟着一起滑 */
+  moved?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -66,8 +76,9 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
 
 <template>
   <div
+    :data-file="rowKey"
     class="row group-row"
-    :class="{ open: expanded }"
+    :class="{ open: expanded, moved }"
     tabindex="0"
     role="button"
     :aria-expanded="expanded"
@@ -106,8 +117,8 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
     <div class="cell col-tags">
       <span class="faint">—</span>
     </div>
+    <!-- 只有开关：旁边再写「2/2 启用」是同一件事说两遍 -->
     <div class="cell col-state" @click.stop>
-      <span class="g-state">{{ enabledCount }}/{{ members.length }} 启用</span>
       <ToggleSwitch
         :model-value="allEnabled"
         :busy="!!busy"
@@ -273,15 +284,6 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
 .col-state {
   display: flex;
   align-items: center;
-  gap: 8px;
-}
-
-.g-state {
-  font-size: 10.5px;
-  color: var(--text-3);
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--fill-soft);
 }
 
 .rank-plain {
@@ -289,16 +291,17 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
   color: var(--text-3);
 }
 
-/* 和 MOD 行那套上下箭头长得一样：两处都是「加载顺序」，样式不该有第二套 */
+/* 和 MOD 行那套上下箭头一模一样：两处都是「加载顺序」，长得不该有两套 */
 .rank-ctrl {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
 }
 
 .rank-num {
-  min-width: 16px;
-  font-size: 11px;
+  width: 20px;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
@@ -308,16 +311,16 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
   height: 20px;
   display: grid;
   place-items: center;
-  border: 1px solid var(--border);
   border-radius: 5px;
-  background: var(--panel);
-  color: var(--text-3);
-  cursor: pointer;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-2);
 }
 
 .rank-btn:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--hover);
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
 }
 
 .rank-btn:disabled {
@@ -356,6 +359,18 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
 
 .group-row.open .icon-btn:first-child {
   transform: rotate(90deg);
+}
+
+/* 和 MOD 行保持一致：动画脚本会临时写死 transition，再清掉让它滑回去 */
+.group-row {
+  transition: background 0.13s, transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.group-row.moved {
+  position: relative;
+  /* 压在相邻行上面，滑动时不会一半被盖住 */
+  z-index: 1;
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
 }
 
 /* 展开的明细：跨满整行，底色压暗一档表示这是组的内部 */

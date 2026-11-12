@@ -252,42 +252,6 @@ function armFlip() {
   }, 700);
 }
 
-function orderKey(): string {
-  return props.mods.map((m) => m.fileName).join("|");
-}
-
-/** 渲染后：先瞬移到它原来的位置，再放掉偏移，让 CSS 过渡把它滑到新位置 */
-watch(
-  orderKey,
-  () => {
-    if (!flipPending || !rowTops.size) return;
-    flipPending = false;
-    window.clearTimeout(flipTimer);
-
-    const shifted: HTMLElement[] = [];
-    for (const el of readRows()) {
-      const name = el.dataset.file;
-      const before = name ? rowTops.get(name) : undefined;
-      if (before === undefined) continue;
-      const dy = Math.round(before - el.getBoundingClientRect().top);
-      if (!dy) continue;
-      el.style.transition = "none";
-      el.style.transform = `translateY(${dy}px)`;
-      shifted.push(el);
-    }
-    rowTops.clear();
-    if (!shifted.length) return;
-
-    // 先让浏览器吃下「停在旧位置」这一帧，否则两次改样式会被合并掉，看不到过渡
-    void tableEl.value?.offsetHeight;
-    for (const el of shifted) {
-      el.style.transition = "";
-      el.style.transform = "";
-    }
-  },
-  { flush: "post" },
-);
-
 function move(key: string, delta: number) {
   justMoved.value = key;
   window.clearTimeout(flashTimer);
@@ -353,6 +317,47 @@ const rows = computed<TableRow[]>(() => {
     ...props.mods.map<TableRow>((mod) => ({ key: mod.fileName, kind: "mod", mod })),
   ];
 });
+
+/**
+ * 行序列的指纹。
+ *
+ * 以前盯的是 `props.mods` 的顺序，但组和它的成员不在一个数组里：挪动一整组时
+ * 组自己的位置变了、`mods` 里的顺序未必跟着变，于是只有 MOD 那一行滑走、组原地
+ * 不动。这里直接盯渲染出来的块序列，两种行一视同仁。
+ */
+const rowKeys = computed(() => rows.value.map((row) => row.key).join("|"));
+
+/** 渲染后：先瞬移到它原来的位置，再放掉偏移，让 CSS 过渡把它滑到新位置 */
+watch(
+  rowKeys,
+  () => {
+    if (!flipPending || !rowTops.size) return;
+    flipPending = false;
+    window.clearTimeout(flipTimer);
+
+    const shifted: HTMLElement[] = [];
+    for (const el of readRows()) {
+      const name = el.dataset.file;
+      const before = name ? rowTops.get(name) : undefined;
+      if (before === undefined) continue;
+      const dy = Math.round(before - el.getBoundingClientRect().top);
+      if (!dy) continue;
+      el.style.transition = "none";
+      el.style.transform = `translateY(${dy}px)`;
+      shifted.push(el);
+    }
+    rowTops.clear();
+    if (!shifted.length) return;
+
+    // 先让浏览器吃下「停在旧位置」这一帧，否则两次改样式会被合并掉，看不到过渡
+    void tableEl.value?.offsetHeight;
+    for (const el of shifted) {
+      el.style.transition = "";
+      el.style.transform = "";
+    }
+  },
+  { flush: "post" },
+);
 
 /** 块在加载顺序里的序号；普通模式下不给（组行那格显示「组」而不是假排名） */
 function rankOfKey(key: string): number | null {
@@ -582,6 +587,8 @@ function onFolderDrop(id: string, event: DragEvent) {
         :total-bytes="groupSizes?.[row.group.id] ?? 0"
         :rank="rankOfKey(row.key)"
         :busy="groupBusy(row.group)"
+        :row-key="row.key"
+        :moved="justMoved === row.key"
         :can-up="rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) > 0"
         :can-down="
           rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) < (orderKeys?.length ?? 0) - 1

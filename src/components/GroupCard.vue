@@ -73,11 +73,7 @@ const allEnabled = computed(
         </template>
       </span>
       <span class="meta">
-        <span>{{ enabledCount }}/{{ members.length }} 启用</span>
-        <template v-if="group.source === 'workshop'">
-          <span class="dot">·</span>
-          <span>工坊合集</span>
-        </template>
+        <span v-if="group.source === 'workshop'">工坊合集</span>
         <ToggleSwitch
           :model-value="allEnabled"
           :busy="!!busy"
