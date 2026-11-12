@@ -317,6 +317,9 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  /* 名字吃掉剩余宽度，右侧「组」标签就落在 WORKSHOP 那一列上 */
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .name-sub {
