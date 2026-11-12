@@ -1068,7 +1068,15 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                     if let Some(proxy) = &snap.proxy {
                         task.proxy = Some(proxy.clone());
                     }
-                    let numbers = if snap.bytes_total > 0 {
+                    // 校验读的是本地盘：这时的「已校验字节」不能盖掉「已下载字节」，
+                    // 否则组任务按字节算的进度会从 100% 倒退回 0；速度也要清零，
+                    // 否则卡片会一直挂着刚才那 35 MB/s，好像还在下载。
+                    if phase == "verifying" {
+                        task.speed = 0;
+                    }
+                    let numbers = if phase == "verifying" {
+                        None
+                    } else if snap.bytes_total > 0 {
                         Some((snap.bytes_done, snap.bytes_total))
                     } else {
                         // 非下载阶段（或老路径）再从 "下载中 1.2 MB / 9.0 MB" 里解析

@@ -167,7 +167,10 @@ function itemDoneBytes(item: DownloadItem): number {
 function itemPercent(item: DownloadItem): number | null {
   if (item.status === "done") return 100;
   if (item.status === "queued" || item.status === "canceled" || item.status === "error") return null;
-  const total = item.bytesTotal || childOf(item)?.bytesTotal || 0;
+  const child = childOf(item);
+  // 校验时字节早满了（按字节算永远是 100%），这时要看的是子任务报的校验进度
+  if (child?.status === "verifying") return Math.min(100, Math.max(0, child.percent));
+  const total = item.bytesTotal || child?.bytesTotal || 0;
   if (!total) return null;
   return Math.min(99.5, Math.max(0, (itemDoneBytes(item) / total) * 100));
 }
@@ -325,6 +328,11 @@ async function onClear() {
 
 function percentOf(task: DownloadTask): number {
   if (task.status === "done") return 100;
+  // 校验阶段文件已经下完了，这时手里只有「校验到哪了」的百分比：
+  // 拿它让进度条从 0 再走一遍，比原地转圈更能说明还要等多久。
+  if (task.status === "verifying") {
+    return Math.min(100, Math.max(0, task.percent));
+  }
   // 组任务按字节算：15 个文件里已经下了 3 个半，进度条就该走 1/4 左右，
   // 而「几个文件下完了」那种算法在长文件上会长时间纹丝不动。
   if (task.items.length) {
@@ -377,6 +385,9 @@ async function onCancelAll() {
 
 /** 只有真正分了块（≥2 线程）才画分段条，单线程/缓存复制保持原来的整条 */
 function hasChunks(task: DownloadTask): boolean {
+  // 校验阶段是「把整个文件读一遍」，跟几条线程下的一点关系都没有：
+  // 继续画分段条的话每段都是满的，反而看不出校验走没走，所以切成整条。
+  if (task.status === "verifying") return false;
   return (task.chunks?.length ?? 0) >= 2;
 }
 
@@ -550,8 +561,9 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
             <div
               class="track"
               :class="{
-                indeterminate: task.status === 'resolving' || task.status === 'verifying',
+                indeterminate: task.status === 'resolving',
                 segmented: hasChunks(task),
+                verifying: task.status === 'verifying',
               }"
             >
               <template v-if="hasChunks(task)">
@@ -1227,6 +1239,12 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 .track.indeterminate .track-fill {
   width: 34% !important;
   animation: slide 1.1s ease-in-out infinite;
+}
+
+/* 校验读的是本地盘，进度含义和下载不一样：换个信息色，一眼能分出
+   「还在从网上拉」和「已经下完、正在核对」两种等待 */
+.track.verifying .track-fill {
+  background: var(--info-text);
 }
 
 /* ---------- 多线程分段进度条 ----------

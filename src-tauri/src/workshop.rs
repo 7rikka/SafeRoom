@@ -2561,14 +2561,20 @@ fn verify_download(path: &Path, expected: u64, wants_vpk: bool, id: &str) -> App
 /// - 结构：目录树能解析、每个条目都落在文件范围内（能发现截断）
 /// - 内容：目录树里记录的 CRC32 与实际数据逐条比对（`deep` 关掉时跳过，省一次全量读盘）
 ///
+/// `progress` 会在读盘过程中被频繁调用（每 256 KB 一次），调用方要自己节流。
 /// 返回条目数，方便日志和界面说明「校验了什么」。
-fn verify_vpk_content(path: &Path, id: &str, deep: bool) -> AppResult<usize> {
+fn verify_vpk_content(
+    path: &Path,
+    id: &str,
+    deep: bool,
+    progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> AppResult<usize> {
     let archive = VpkArchive::open(path)
         .map_err(|err| AppError::other(format!("物品 {id} 的 VPK 结构已损坏：{err}")))?;
-    let info = if deep {
-        archive.verify_crc()
-    } else {
-        archive.verify_layout()
+    let info = match (deep, progress) {
+        (true, Some(cb)) => archive.verify_crc_with(cb),
+        (true, None) => archive.verify_crc(),
+        (false, _) => archive.verify_layout(),
     }
     .map_err(|err| AppError::other(format!("物品 {id} 校验失败：{err}")))?;
 
@@ -2583,6 +2589,56 @@ fn verify_vpk_content(path: &Path, id: &str, deep: bool) -> AppResult<usize> {
         ),
     );
     Ok(info.entries)
+}
+
+/// 校验进度要不要往界面上报。
+///
+/// 读本地盘一秒能过好几个 GB，256 KB 一次回调等于一秒几千条事件，会把 IPC 打满。
+/// 双闸门：整数百分比变了就报（保证进度条每格都有），没变时至少隔 150ms
+/// 才补一次（不然长时间停在同一个整数上会被当成卡死）。
+fn should_report_verify(step: i32, last: i32, since: Duration) -> bool {
+    step != last || since >= Duration::from_millis(150)
+}
+
+/// 校验并把读盘进度报给界面。
+///
+/// 大 MOD 的 CRC 要全量读一遍盘，几秒里页面一动不动，看着像卡死；把这趟进度
+/// 报上去，「已完成」之前那一格才有内容可看。本地盘一秒能过好几个 GB，
+/// 每 256 KB 回调一次太密，所以用「整数百分比变化 + 150ms」双闸门节流。
+fn verify_with_progress(
+    report: &PhaseReporter,
+    path: &Path,
+    id: &str,
+    deep: bool,
+) -> AppResult<usize> {
+    report("verifying", Some(0.0), "校验文件…", &ProgressSnapshot::default());
+
+    let mut last_pct = -1i32;
+    let mut last_at = Instant::now();
+    let mut on = |done: u64, total: u64| {
+        let pct = if total == 0 {
+            100.0
+        } else {
+            (done as f64 / total as f64 * 100.0) as f32
+        };
+        let step = pct as i32;
+        if !should_report_verify(step, last_pct, last_at.elapsed()) {
+            return;
+        }
+        last_pct = step;
+        last_at = Instant::now();
+        report(
+            "verifying",
+            Some(pct.min(99.5)),
+            &format!(
+                "校验中 {} / {}",
+                human_bytes(done.min(total)),
+                human_bytes(total)
+            ),
+            &ProgressSnapshot::default(),
+        );
+    };
+    verify_vpk_content(path, id, deep, Some(&mut on))
 }
 
 /// 拿直链：只用详情里的 `file_url`（实测现在都有值）。
@@ -3080,7 +3136,6 @@ pub fn download(
         report("copying", None, "从游戏缓存复制…", &ProgressSnapshot::default());
         let copied = copy_vpks(&cache, &work_dir, id)?;
         if !copied.is_empty() {
-            report("verifying", None, "校验文件…", &ProgressSnapshot::default());
             let mut verified = false;
             for name in &copied {
                 let path = work_dir.join(name);
@@ -3092,7 +3147,7 @@ pub fn download(
                 if !is_vpk {
                     continue;
                 }
-                if let Err(err) = verify_vpk_content(&path, id, settings.verify_downloads) {
+                if let Err(err) = verify_with_progress(report, &path, id, settings.verify_downloads) {
                     // 复制出来的这一套不完整，全删掉，别在库里留半个 MOD
                     for name in &copied {
                         let _ = std::fs::remove_file(work_dir.join(name));
@@ -3300,8 +3355,7 @@ pub fn download(
     // 长度和魔数都过了不代表内容对：再走一遍目录树 + CRC32
     let mut verified = false;
     if ext == "vpk" {
-        report("verifying", None, "校验文件…", &ProgressSnapshot::default());
-        if let Err(err) = verify_vpk_content(&part, id, settings.verify_downloads) {
+        if let Err(err) = verify_with_progress(report, &part, id, settings.verify_downloads) {
             let _ = std::fs::remove_file(&part);
             return Err(err);
         }
@@ -3718,7 +3772,6 @@ mod tests {
     #[test]
     fn segmented_strategy_downloads_byte_for_byte() {
         let data = synthetic_vpk(1024 * 1024 + 7);
-        let total = data.len() as u64;
         let url = serve(data.clone());
         let dest = temp_path("segmented.vpk");
         let _ = std::fs::remove_file(&dest);
@@ -4105,5 +4158,16 @@ mod tests {
 
         // 页面上没有 tag 块时是空数组，不是爆炸
         assert!(parse_tag_groups("<div>无</div>").is_empty());
+    }
+
+    /// 校验进度的节流：百分比一变就报；不变时靠时间兜底。
+    #[test]
+    fn verify_progress_throttles_repeated_percent() {
+        let fast = Duration::from_millis(10);
+        let slow = Duration::from_millis(400);
+        assert!(should_report_verify(5, 4, fast), "百分比变了必须报");
+        assert!(!should_report_verify(5, 5, fast), "同一格又太快，先省掉");
+        assert!(should_report_verify(5, 5, slow), "卡在同一格久了也要报，否则像死了");
+        assert!(should_report_verify(0, -1, fast), "第一个点（0%）不能省");
     }
 }

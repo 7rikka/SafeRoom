@@ -228,6 +228,15 @@ impl VpkArchive {
     /// CDN 返回了错误的字节）但长度恰好对得上的情况。代价是把文件读一遍。
     /// 目录树里 `crc == 0` 的条目是上传者没填，跳过。
     pub fn verify_crc(&self) -> AppResult<VpkVerify> {
+        self.verify_crc_with(&mut |_, _| {})
+    }
+
+    /// 同 [`verify_crc`](Self::verify_crc)，但边读边回报进度。
+    ///
+    /// 回调参数是（已校验字节，待校验总字节），分母只算真正要比 CRC 的那部分
+    /// ——列进进度条得能走到 100%，而整个文件里还有目录树、preload、
+    /// 上传者没填 CRC 的条目，拿文件长度当分母永远差一截。
+    pub fn verify_crc_with(&self, on_progress: &mut dyn FnMut(u64, u64)) -> AppResult<VpkVerify> {
         let layout = self.verify_layout()?;
 
         let mut order: Vec<&VpkEntry> = self
@@ -236,6 +245,9 @@ impl VpkArchive {
             .filter(|e| e.archive_index == DIR_INDEX && e.length > 0 && e.crc != 0)
             .collect();
         order.sort_by_key(|e| e.offset);
+
+        let total: u64 = order.iter().map(|e| e.length as u64).sum();
+        let mut done = 0u64;
 
         let base = self.header_size + self.tree_size;
         let mut file = File::open(&self.file)?;
@@ -251,6 +263,8 @@ impl VpkArchive {
                 file.read_exact(&mut buf[..want])?;
                 crc = crc32_update(crc, &buf[..want]);
                 remain -= want as u64;
+                done += want as u64;
+                on_progress(done, total);
             }
             if crc ^ 0xFFFF_FFFF != entry.crc {
                 return Err(AppError::parse(format!(
@@ -588,6 +602,45 @@ mod tests {
         std::fs::write(&path, short).unwrap();
         let truncated = VpkArchive::open(&path).unwrap();
         assert!(truncated.verify_layout().is_err(), "截断的文件必须被结构校验拒绝");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn verify_crc_reports_progress_until_done() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_verify_progress");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("progress.vpk");
+        // 300 KB × 3 条：比 256 KB 的读取缓冲大，必然多次回调
+        let blob = vec![0x5Au8; 300 * 1024];
+        std::fs::write(
+            &path,
+            build_vpk(&[
+                ("bin", "data/", "a", &blob),
+                ("bin", "data/", "b", &blob),
+                ("bin", "data/", "c", &blob),
+            ]),
+        )
+        .unwrap();
+
+        let archive = VpkArchive::open(&path).unwrap();
+        let expected = 3 * blob.len() as u64;
+        let mut points: Vec<(u64, u64)> = Vec::new();
+        let info = archive
+            .verify_crc_with(&mut |done, total| points.push((done, total)))
+            .unwrap();
+
+        assert_eq!(info.crc_checked, 3);
+        assert!(points.len() >= 3, "大条目应该分多次回报，实际 {points:?}");
+        assert!(
+            points.iter().all(|(_, total)| *total == expected),
+            "分母是待校验的数据量，不是文件长度"
+        );
+        assert!(
+            points.windows(2).all(|w| w[0].0 <= w[1].0),
+            "进度只能往前走，不能回退"
+        );
+        assert_eq!(points.last().unwrap().0, expected, "最后一个点必须走满");
 
         std::fs::remove_file(&path).ok();
     }
