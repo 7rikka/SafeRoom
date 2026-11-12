@@ -696,7 +696,8 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
             </p>
 
             <div v-else-if="task.status === 'done'" class="done-line">
-              <Icon name="check" :size="14" />
+              <!-- 行首不放图标：勾会把文字往右顶一格，跟上面那行（#id · 库 · 文件）
+                   的左缘错开；「已完成」已经有绿色 chip 和缩略图角标在说了 -->
               <span>{{ doneMessage(task) }}</span>
               <span v-if="doneStat(task)" class="progress-stat">{{ doneStat(task) }}</span>
               <button class="link" @click="emit('goto', 'library')">在 MOD 库查看</button>
