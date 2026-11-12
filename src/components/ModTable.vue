@@ -84,6 +84,8 @@ const emit = defineEmits<{
   (e: "group-move-member", group: ModGroup, mod: ModEntry, delta: number): void;
   /** 整组启用 / 禁用 */
   (e: "group-toggle-all", group: ModGroup, enabled: boolean): void;
+  /** 有 MOD 被拖到某个组上：外部把它加进这个组 */
+  (e: "group-drop", group: ModGroup, event: DragEvent): void;
   (e: "copy", text: string): void;
 }>();
 
@@ -269,6 +271,22 @@ onBeforeUnmount(() => {
 
 
 const showRank = computed(() => props.priorityMode);
+
+/**
+ * 组在加载顺序里的位次（0 起）。
+ *
+ * 组成员在顺序表里是连续的，所以取成员里最靠前的那个 rank 就是整块的位置——
+ * 组在 `mods.json` 里没有自己的一条，它占的就是成员占的那几个位置。
+ */
+function groupLoadRank(group: ModGroup): number | null {
+  let min: number | null = null;
+  for (const mod of props.groupMembers?.[group.id] ?? []) {
+    const rank = mod.priorityRank;
+    if (rank === null || rank === undefined) continue;
+    if (min === null || rank < min) min = rank;
+  }
+  return min;
+}
 
 /** 组里有没有文件正在写（整组启停会一个一个写盘） */
 function groupBusy(group: ModGroup): boolean {
@@ -487,16 +505,55 @@ function onDrop(slot: number, event: DragEvent) {
   emit("reorder", keys);
 }
 
+/**
+ * 组行上的拖动，两种用法。
+ *
+ * - 正在编辑加载顺序（`dragEnabled`）：组是一整块，和 MOD 行共用槽位那套换位逻辑。
+ *   传 `null` 当 mod——组不是一个文件，`application/x-saferoom-mods` 那份数据不写，
+ *   所以拖到文件夹上不会把整组塞进去（整组要搬得走右键菜单）。
+ * - 平时：这里是「装 MOD 的筐」，把 MOD 拖到组上就是加进这个组。别的行没有 drop
+ *   处理，所以只有组行接得住。
+ */
+function onBlockDrag(
+  group: ModGroup,
+  phase: "start" | "over" | "drop" | "leave" | "end",
+  event: DragEvent,
+) {
+  if (!props.dragEnabled) {
+    if (phase === "over") {
+      // 不 preventDefault 浏览器不会触发 drop，整行高亮也就永远等不到松手
+      event.preventDefault();
+      groupDropTarget.value = group.id;
+    } else if (phase === "leave") {
+      if (groupDropTarget.value === group.id) groupDropTarget.value = null;
+    } else if (phase === "drop") {
+      event.preventDefault();
+      groupDropTarget.value = null;
+      emit("group-drop", group, event);
+    }
+    return;
+  }
+  const slot = slotOf(`g:${group.id}`);
+  if (phase === "start") onDragStart(slot, null, event);
+  else if (phase === "over") onDragOver(slot, event);
+  else if (phase === "drop") onDrop(slot, event);
+  else onDragEnd();
+}
+
 function onDragEnd() {
   dragIndex.value = null;
   dropIndex.value = null;
   folderDropTarget.value = null;
+  groupDropTarget.value = null;
 }
 
 /* ---------- 文件夹行 ---------- */
 
 /** 正被 MOD 悬停的文件夹（高亮用） */
 const folderDropTarget = ref<string | null>(null);
+
+/** 正被 MOD 悬停的组：松手就把这个 MOD 加进去 */
+const groupDropTarget = ref<string | null>(null);
 
 function onFolderDrop(id: string, event: DragEvent) {
   folderDropTarget.value = null;
@@ -586,9 +643,16 @@ function onFolderDrop(id: string, event: DragEvent) {
         :computing="!!groupComputing && (groupExpanded ?? []).includes(row.group.id)"
         :total-bytes="groupSizes?.[row.group.id] ?? 0"
         :rank="rankOfKey(row.key)"
+        :load-rank="groupLoadRank(row.group)"
         :busy="groupBusy(row.group)"
         :row-key="row.key"
         :moved="justMoved === row.key"
+        :drag-enabled="dragEnabled"
+        :dragging="dragIndex === slotOf(row.key)"
+        :drop-target="dropIndex === slotOf(row.key) && dragIndex !== slotOf(row.key)"
+        :drop-into="groupDropTarget === row.group.id"
+        @drag="(phase, event) => onBlockDrag(row.group, phase, event)"
+        @dropped="emit('group-drop', row.group, $event)"
         :can-up="rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) > 0"
         :can-down="
           rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) < (orderKeys?.length ?? 0) - 1

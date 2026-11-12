@@ -178,8 +178,31 @@ function openFolder(id: string | null) {
 /** 列表顶部要显示的文件夹行：进到某个文件夹里就不再列（没有嵌套，列了会让人以为能点） */
 const listFolders = computed(() => (activeFolder.value ? [] : folders.value));
 
+/**
+ * 组在加载顺序里的位次（0 起）：成员连续，取最靠前的那个 rank。
+ *
+ * 组在 `mods.json` 里没有自己的一条记录，它占的位置就是成员占的那几个。
+ */
+function groupLoadRank(group: ModGroup): number | null {
+  let min: number | null = null;
+  for (const mod of groupMembers.value[group.id] ?? []) {
+    const rank = mod.priorityRank;
+    if (rank === null || rank === undefined) continue;
+    if (min === null || rank < min) min = rank;
+  }
+  return min;
+}
+
 /** 组同理：进了某个文件夹只看那一类，不再把组混进来 */
-const listGroups = computed(() => (activeFolder.value ? [] : groups.value));
+const listGroups = computed(() => {
+  if (activeFolder.value) return [];
+  // 组也排在加载顺序里：列表顶部的这几个组按各自的位次排，而不是按建组先后
+  return [...groups.value].sort((a, b) => {
+    const left = groupLoadRank(a) ?? Number.MAX_SAFE_INTEGER;
+    const right = groupLoadRank(b) ?? Number.MAX_SAFE_INTEGER;
+    return left - right || a.name.localeCompare(b.name, "zh-CN");
+  });
+});
 
 async function onNewFolder(): Promise<ModFolder | null> {
   const name = await promptText({
@@ -541,6 +564,21 @@ function dragFiles(event: DragEvent): string[] {
 function onFolderDragOver(id: string | null, event: DragEvent) {
   if (!allowDrop(event)) return;
   dropKey.value = id ?? DROP_ROOT;
+}
+
+/**
+ * 把 MOD 拖到某个组上：加进这个组。
+ *
+ * 组和文件夹不是一回事——文件夹只是标签，组是「这几个 VPK 必须一起用」。所以拖进
+ * 组之后成员会从列表里消失、只在组里出现（一个文件只属于一个组，重复拖会自动从
+ * 原组摘走，后端 detach 管这个）。
+ */
+async function onGroupDrop(group: ModGroup, event: DragEvent) {
+  if (!allowDrop(event)) return;
+  const files = dragFiles(event);
+  if (!files.length) return;
+  await addToGroup(group.id, files);
+  selected.value = [];
 }
 
 async function onFolderDrop(id: string | null, event: DragEvent) {
@@ -1183,6 +1221,7 @@ async function onDelete(mod: ModEntry) {
           @group-remove-member="onRemoveMember"
           @group-move-member="onMoveMember"
           @group-toggle-all="onToggleGroupAll"
+          @group-drop="onGroupDrop"
           @copy="copyText"
         />
         <div v-else-if="viewMode !== 'list'" class="grid" :class="{ sm: viewMode === 'thumb' }">

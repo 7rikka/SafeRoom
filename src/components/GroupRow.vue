@@ -30,6 +30,13 @@ const props = defineProps<{
   rank?: number | null;
   canUp?: boolean;
   canDown?: boolean;
+  /**
+   * 组在加载顺序里的位次（0 起），只读。
+   *
+   * 编辑优先级时用 `rank`（那是块序号，可以上下挪）；其它排序方式下 `rank` 是
+   * null，这一格就显示真正的位次——组和 MOD 一样排在加载顺序里，不该只写一个「组」。
+   */
+  loadRank?: number | null;
   /** 整组启停正在写盘 */
   busy?: boolean;
   /**
@@ -42,6 +49,12 @@ const props = defineProps<{
   rowKey?: string;
   /** 刚被用户挪过：底色亮一下，跟着一起滑 */
   moved?: boolean;
+  /** 正在编辑加载顺序：这一行可以被拖动换位（和 MOD 行同一套） */
+  dragEnabled?: boolean;
+  dragging?: boolean;
+  dropTarget?: boolean;
+  /** 有 MOD 正被拖到这一行上（松手就加进这个组） */
+  dropInto?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -63,6 +76,16 @@ const emit = defineEmits<{
    * 残缺的 MOD（分包地图缺一块会直接报错）。所以组行的开关就是这一组的开关。
    */
   (e: "toggle-all", enabled: boolean): void;
+  /**
+   * 拖动换位。
+   *
+   * 组要能拖：它和 MOD 都是加载顺序里的一块，箭头能挪、拖也应该能挪。
+   * 原生事件照原样交出去，拼装 dataTransfer 和算槽位都在表格那边做——
+   * 组自己不该知道「顺序表」长什么样。
+   */
+  (e: "drag", phase: "start" | "over" | "drop" | "leave" | "end", event: DragEvent): void;
+  /** 有 MOD 落在这个组上：加进组里 */
+  (e: "dropped", event: DragEvent): void;
 }>();
 
 function moveMember(mod: ModEntry, delta: number) {
@@ -78,7 +101,15 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
   <div
     :data-file="rowKey"
     class="row group-row"
-    :class="{ open: expanded, moved }"
+    :class="{
+      open: expanded,
+      moved,
+      draggable: dragEnabled,
+      dragging,
+      'drop-target': dropTarget,
+      'drop-into': dropInto,
+    }"
+    :draggable="!!dragEnabled"
     tabindex="0"
     role="button"
     :aria-expanded="expanded"
@@ -87,6 +118,11 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
     @click="emit('toggle')"
     @keydown.enter.prevent="emit('toggle')"
     @contextmenu="emit('menu', $event)"
+    @dragstart="emit('drag', 'start', $event)"
+    @dragover="emit('drag', 'over', $event)"
+    @drop="emit('drag', 'drop', $event)"
+    @dragleave="emit('drag', 'leave', $event)"
+    @dragend="emit('drag', 'end', $event)"
   >
     <div class="cell col-pick" />
 
@@ -147,7 +183,17 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
           <Icon name="arrowDown" :size="12" />
         </button>
       </div>
-      <span v-else class="rank-plain" :title="`组内 ${members.length} 个文件连续加载`">组</span>
+      <span
+        v-else
+        class="rank-plain"
+        :title="
+          loadRank !== null && loadRank !== undefined
+            ? `整组从第 ${loadRank + 1} 位开始，${members.length} 个文件连续加载`
+            : `组内 ${members.length} 个文件连续加载`
+        "
+      >
+        {{ loadRank !== null && loadRank !== undefined ? `#${loadRank + 1}` : "组" }}
+      </span>
     </div>
     <div class="cell col-act" @click.stop>
       <button class="icon-btn always" :title="expanded ? '收起成员' : '展开成员'" @click="emit('toggle')">
@@ -364,6 +410,25 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
 /* 和 MOD 行保持一致：动画脚本会临时写死 transition，再清掉让它滑回去 */
 .group-row {
   transition: background 0.13s, transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.group-row.draggable {
+  cursor: grab;
+}
+
+.group-row.dragging {
+  opacity: 0.5;
+}
+
+/* 拖到哪一行，哪一行上沿亮一条：和 MOD 行的落点提示一致 */
+.group-row.drop-target {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+/* 拖 MOD 进来：整行铺一层强调色，比一条线更清楚「松手就进这个组」 */
+.group-row.drop-into {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 
 .group-row.moved {
