@@ -41,6 +41,7 @@ export type IconName =
   | "package"
   | "arrowUp"
   | "arrowDown"
+  | "swap"
   | "chevronLeft"
   | "chevronRight"
   | "filter"
@@ -112,6 +113,8 @@ export const ICON_PATHS: Record<IconName, string> = {
     '<path d="M12 2.8 21 7.4v9.2L12 21.2 3 16.6V7.4z"/><path d="M3 7.4l9 4.6 9-4.6"/><path d="M12 12v9.2"/><path d="M7.5 5 16.5 9.6"/>',
   arrowUp: '<path d="M12 19V5"/><path d="M6.5 10.5 12 5l5.5 5.5"/>',
   arrowDown: '<path d="M12 5v14"/><path d="M6.5 13.5 12 19l5.5-5.5"/>',
+  // 一上一下就「交换」：两根竖线各带一个箭头，比单个上行箭头更像在调顺序
+  swap: '<path d="M7.5 20.5v-17"/><path d="M4.5 6.5 7.5 3.5l3 3"/><path d="M16.5 3.5v17"/><path d="M13.5 17.5 16.5 20.5l3-3"/>',
   chevronLeft: '<path d="M15 4.5 7.5 12 15 19.5"/>',
   chevronRight: '<path d="M9 4.5 16.5 12 9 19.5"/>',
   filter: '<path d="M3.5 5h17l-6.6 7.8V20l-3.8-2v-5.2z"/>',

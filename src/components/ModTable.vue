@@ -47,10 +47,17 @@ const props = defineProps<{
   /**
    * 优先级编辑模式下的「块序列」：`g:<组 id>` 是一整组，其余是 fileName。
    *
-   * 只在优先级模式传：加载顺序是一串块，组必须站在它**真实的位置**上——普通模式
-   * 下组被提到所有 MOD 前面（那样一眼就能找到），但那不是它的加载位置。
+   * 只在按加载顺序排的时候传：加载顺序是一串块，组必须站在它**真实的位置**上——
+   * 普通模式组被提到所有 MOD 前面（那样一眼就能找到），但那不是它的加载位置。
    */
   orderKeys?: string[];
+  /**
+   * 当前排序就是「按加载优先级」（只读也算）。
+   *
+   * 和 `priorityMode` 分开：选了按优先级只看顺序时，行序也得按块序列交错（组不能
+   * 又跑到顶上），但上下箭头、拖拽这些编辑用的东西仍然只有 `priorityMode` 才有。
+   */
+  sortedByPriority?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -311,7 +318,8 @@ type TableRow =
  */
 const rows = computed<TableRow[]>(() => {
   const keys = props.orderKeys ?? [];
-  if (props.priorityMode && keys.length) {
+  // 按加载顺序排的时候（编辑或只是看）都要按块序列交错，组不能飘到顶上
+  if ((props.priorityMode || props.sortedByPriority) && keys.length) {
     const groupById = new Map((props.groups ?? []).map((g) => [g.id, g]));
     const modByFile = new Map(props.mods.map((m) => [m.fileName, m]));
     const out: TableRow[] = [];

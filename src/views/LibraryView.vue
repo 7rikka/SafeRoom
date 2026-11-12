@@ -769,8 +769,18 @@ const emptyTitle = computed(() =>
 
 const libraryPath = computed(() => activeLibrary.value?.path ?? "");
 
-/** 优先级编辑模式 = 按加载顺序排序 + 表格视图（否则没有行可上下移动） */
-const priorityMode = computed(() => sort.value === "priority" && viewMode.value === "list");
+/**
+ * 「加载顺序」编辑态：只有工具栏按钮能开。
+ *
+ * 和排序方式解耦——在下拉里选「按加载优先级」只是想按这个顺序**看**列表，
+ * 不该顺手把整张表变成可拖拽、每行都塞两根箭头（点行还不弹详情）。要改顺序
+ * 就明确点「加载顺序」。
+ */
+const orderEditing = ref(false);
+/** 优先级编辑模式 = 已显式进入编辑 + 表格视图（卡片没有行可上下移动） */
+const priorityMode = computed(() => orderEditing.value && viewMode.value === "list");
+/** 当前排序就是按加载顺序（只读）：行序按块序列交错，组也要站在真实位次上 */
+const sortedByPriority = computed(() => sort.value === "priority");
 
 /** 标签 → 数量，给筛选浮层显示命中数 */
 const tagCounts = computed<Record<string, number>>(() => {
@@ -804,14 +814,25 @@ async function setNamePriority(value: "original" | "custom") {
 }
 
 function editPriority() {
+  orderEditing.value = true;
   sort.value = "priority";
   setViewMode("list");
   toast.info("上下箭头调整加载顺序，靠上的先加载");
 }
 
-/** 选中「按加载优先级」时自动切回表格，否则看不到顺序 */
+/**
+ * 换成别的排序就退出编辑：箭头旁边的数字是「块在序列里的位次」，排序一变它
+ * 指的就不是行所在的位置了，留着只会误导。
+ *
+ * 注意这里**不再**替用户切视图：选排序只是换看法，跳不跳表格由他自己决定。
+ */
 watch(sort, (value) => {
-  if (value === "priority" && viewMode.value !== "list") setViewMode("list");
+  if (value !== "priority") orderEditing.value = false;
+});
+
+/** 编辑要一行一行地挪，切到卡片就没得挪了 */
+watch(viewMode, (value) => {
+  if (value !== "list") orderEditing.value = false;
 });
 
 /**
@@ -1047,10 +1068,10 @@ async function onDelete(mod: ModEntry) {
         <button
           class="btn btn-sm prio-btn"
           :class="{ on: priorityMode }"
-          :title="priorityMode ? '退出优先级编辑' : '编辑 MOD 加载优先级'"
-          @click="priorityMode ? (sort = 'default') : editPriority()"
+          :title="priorityMode ? '退出编辑（仍按加载顺序显示）' : '编辑 MOD 加载优先级'"
+          @click="priorityMode ? (orderEditing = false) : editPriority()"
         >
-          <Icon name="arrowUp" :size="13" />
+          <Icon name="swap" :size="13" />
           加载顺序
         </button>
 
@@ -1199,6 +1220,7 @@ async function onDelete(mod: ModEntry) {
           :group-sha1="sha1Map"
           :group-computing="computingSha1"
           :priority-mode="priorityMode"
+          :sorted-by-priority="sortedByPriority"
           :order-keys="orderKeys"
           :drag-enabled="dragEnabled"
           :tag-lang="tagLang"
