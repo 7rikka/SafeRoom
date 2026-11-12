@@ -656,7 +656,7 @@ function openInSteam(id: string) {
 </script>
 
 <template>
-  <section class="view">
+  <section class="view" :class="{ fit: !!collection }">
     <header class="head">
       <div>
         <h1>工坊</h1>
@@ -1099,6 +1099,16 @@ function openInSteam(id: string) {
   /* 纵向弹性：结果卡片能吃掉剩余高度，简介不再被钉死在 240px、下面空一大片 */
   display: flex;
   flex-direction: column;
+}
+
+/* 合集视图：整页不动，滚动条只长在文件列表里。
+   几十上百条要是把整页顶长，翻到下面想勾一个就得先滚回去看标题。 */
+.view.fit {
+  overflow: hidden;
+}
+
+.view.fit > :not(.collection) {
+  flex: 0 0 auto;
 }
 
 .head {
@@ -1885,12 +1895,17 @@ function openInSteam(id: string) {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  /* 撑满头部以下的剩余高度，好把「内部滚动」交给 .col-list */
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .col-head {
   display: flex;
   align-items: flex-start;
   gap: 16px;
+  /* 标题/简介/统计这一块不参与压缩，压缩的只有中间那个列表 */
+  flex: 0 0 auto;
 }
 
 .col-cover-lg {
@@ -2030,7 +2045,11 @@ function openInSteam(id: string) {
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 10px;
-  overflow: hidden;
+  /* 列表自己滚：合集再长也不把页面顶长，标题和右侧统计始终在原地 */
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .col-row {
@@ -2113,6 +2132,8 @@ function openInSteam(id: string) {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  /* 底下那排按钮常驻，不跟着列表一起被压扁 */
+  flex: 0 0 auto;
 }
 
 .spin {
