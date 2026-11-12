@@ -173,6 +173,19 @@ function queuePosition(task: DownloadTask): number {
 }
 
 async function onClear() {
+  if (!history.value.length) return;
+  // 按钮只差一个字（「全部取消」在旁边），误点的代价是历史全没了：加一道确认。
+  // 失败的任务被清掉就没有「重试」入口了，这一点必须写在明面上。
+  const failedTip = stats.value.failed ? `其中 ${stats.value.failed} 条是失败的，清掉之后不能重试。` : "";
+  const ok = await ask({
+    title: "清空已完成的任务？",
+    message: `历史里还有 ${history.value.length} 条记录，清空后列表会变空。`,
+    detail: failedTip + "只删下载记录，已经下到库里的 MOD 文件不受影响。",
+    confirmText: "清空记录",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!ok) return;
   clearing.value = true;
   try {
     await clearFinished();
