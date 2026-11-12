@@ -187,6 +187,7 @@ let settings: Settings = {
   libraries,
   activeLibraryId: activeId,
   downloadThreads: 4,
+  downloadStrategy: "queue",
   maxConcurrentDownloads: 2,
   verifyDownloads: true,
   downloadViaProxy: true,
