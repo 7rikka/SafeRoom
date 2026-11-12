@@ -4,7 +4,7 @@ import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { ask } from "@/composables/useConfirm";
-import type { ChunkProgress, DownloadTask } from "@/types";
+import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
 
 const emit = defineEmits<{ (e: "goto", view: "library" | "workshop"): void }>();
@@ -105,13 +105,54 @@ function toggleItems(key: string) {
     : [...openItems.value, key];
 }
 
-/** 组任务的一句话概况：「3 个文件 · 128 MB · 2/3 完成」 */
+/** 组任务的一句话概况：「132 个文件 · 4.5 GB / 34.2 GB · 11/132 完成」 */
 function groupSummary(task: DownloadTask): string {
   const done = task.items.filter((i) => i.status === "done").length;
   const parts = [`${task.items.length} 个文件`];
-  if (task.bytesTotal) parts.push(formatBytes(task.bytesTotal));
+  if (task.bytesTotal) {
+    // 已经下了多少 / 一共多少，两个数放一起才有意义（只报总量看不出进度）
+    parts.push(`${formatBytes(task.bytesDone)} / ${formatBytes(task.bytesTotal)}`);
+  }
   parts.push(`${done}/${task.items.length} 完成`);
   return parts.join(" · ");
+}
+
+/**
+ * 子任务 key → 子任务。
+ *
+ * 组任务自己的 `items` 里只有状态和总大小（后端只在子任务收尾时汇总一次），
+ * 要看每个文件「下了多少」得回到子任务本身——它们从没离开过任务列表，只是
+ * 列表里不显示（`parent` 非空的都被藏起来了）。
+ */
+const childByKey = computed(() => {
+  const map = new Map<string, DownloadTask>();
+  for (const task of tasks.value) if (task.parent) map.set(task.key, task);
+  return map;
+});
+
+function childOf(item: DownloadItem): DownloadTask | null {
+  return item.taskKey ? (childByKey.value.get(item.taskKey) ?? null) : null;
+}
+
+/** 子项已下载字节：完成的直接算满，没完成的看子任务实时值 */
+function itemDoneBytes(item: DownloadItem): number {
+  if (item.status === "done") return item.bytesTotal;
+  return childOf(item)?.bytesDone ?? 0;
+}
+
+/** 子项进度百分比；排队/解析阶段没有意义，返回 null 不显示 */
+function itemPercent(item: DownloadItem): number | null {
+  if (item.status === "done") return 100;
+  if (item.status === "queued" || item.status === "canceled" || item.status === "error") return null;
+  const total = item.bytesTotal || childOf(item)?.bytesTotal || 0;
+  if (!total) return null;
+  return Math.min(99.5, Math.max(0, (itemDoneBytes(item) / total) * 100));
+}
+
+/** 子项那格的大小：没下完是「已下 / 总」，下完了只留一个数，免得两个一样的数字并排 */
+function itemSizeText(item: DownloadItem): string {
+  if (item.status === "done" || !item.bytesTotal) return formatBytes(item.bytesTotal);
+  return `${formatBytes(itemDoneBytes(item))} / ${formatBytes(item.bytesTotal)}`;
 }
 
 /** 子项状态 → 两三个字（列表里长句放不下） */
@@ -454,7 +495,10 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
                 <span class="gi-dot" />
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
                 <span class="gi-state">{{ itemStateText(item.status) }}</span>
-                <span class="gi-size mono">{{ formatBytes(item.bytesTotal) }}</span>
+                <span v-if="itemPercent(item) !== null" class="gi-pct mono">
+                  {{ Math.round(itemPercent(item)!) }}%
+                </span>
+                <span class="gi-size mono">{{ itemSizeText(item) }}</span>
               </li>
             </ul>
           </div>
@@ -981,6 +1025,19 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   flex: none;
   font-size: 10px;
   color: var(--text-3);
+  /* 「已下 / 总」比单个数字长，给个下限 + 右对齐，右边百分比列才不会左右跳 */
+  min-width: 92px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.gi-pct {
+  flex: none;
+  width: 34px;
+  font-size: 10px;
+  color: var(--text-2);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 走代理下载的标记。虚线边框 + 品牌色，和实线的状态标签区分开：
