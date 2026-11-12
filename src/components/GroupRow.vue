@@ -95,6 +95,23 @@ function moveMember(mod: ModEntry, delta: number) {
 const enabledCount = computed(() => props.members.filter((m) => m.enabled).length);
 /** 全开会显示为「开」；只要缺一个就是关，点一下把整组打开 */
 const allEnabled = computed(() => props.members.length > 0 && enabledCount.value === props.members.length);
+
+/**
+ * 状态文字，和 MOD 行一样的两个词。
+ *
+ * 加「部分启用」这一档是因为组成员理论上不该分家：出现这种状态只可能是外部
+ * 改了 addonlist（比如游戏里手动开关过、或者上次写盘被打断）。这时候既不能
+ * 写「已启用」（骗人），也不能写「已禁用」（更像错的），就直接说出来。
+ */
+const stateText = computed(() => {
+  if (props.members.length === 0) return "空组";
+  if (enabledCount.value === 0) return "已禁用";
+  if (allEnabled.value) return "已启用";
+  return "部分启用";
+});
+
+/** 具体的分子分母只放在悬停提示里，别占着列宽 */
+const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 个文件已启用`);
 </script>
 
 <template>
@@ -153,11 +170,19 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
     <div class="cell col-tags">
       <span class="faint">—</span>
     </div>
-    <!-- 只有开关：旁边再写「2/2 启用」是同一件事说两遍 -->
+    <!-- 和 MOD 行同一套：文字 + 开关。文字说的是整组的状态（成员一律跟着走），
+         不写「2/3 启用」那种计数——那是组详情里的事 -->
     <div class="cell col-state" @click.stop>
+      <span
+        class="state"
+        :class="{ on: allEnabled, partial: !allEnabled && enabledCount > 0 }"
+        :title="stateHint"
+        >{{ stateText }}</span
+      >
       <ToggleSwitch
         :model-value="allEnabled"
         :busy="!!busy"
+        :title="`整组启用 / 禁用（${members.length} 个文件一起）`"
         @update:model-value="emit('toggle-all', $event)"
       />
     </div>
@@ -330,6 +355,22 @@ const allEnabled = computed(() => props.members.length > 0 && enabledCount.value
 .col-state {
   display: flex;
   align-items: center;
+  gap: 7px;
+}
+
+/* 和 MOD 行那套一模一样（字号、色号都对齐），两处说的都是「这一块开没开」 */
+.state {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.state.on {
+  color: var(--ok-text);
+}
+
+.state.partial {
+  color: var(--warn-text, #b45309);
 }
 
 .rank-plain {
