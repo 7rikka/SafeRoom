@@ -1909,6 +1909,29 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
 }
 
+/* 合集页的头部要能压缩：作者写几千字简介时，头部会长到把文件列表挤成一条缝。
+   这里把头部限在 44% 高度内，超出的部分由简介自己滚。 */
+.collection .col-head {
+  flex: 0 1 auto;
+  max-height: 44%;
+  min-height: 0;
+}
+
+.collection .col-meta {
+  display: flex;
+  flex-direction: column;
+  max-height: 100%;
+  min-height: 0;
+}
+
+/* 简介内部滚动，标题和 chips 始终留在原位 */
+.collection .col-meta :deep(.desc) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 .col-cover-lg {
   position: relative;
   flex: 0 0 auto;
@@ -2048,7 +2071,8 @@ function openInSteam(id: string) {
   border-radius: 10px;
   /* 列表自己滚：合集再长也不把页面顶长，标题和右侧统计始终在原地 */
   flex: 1 1 auto;
-  min-height: 0;
+  /* 再长的简介也抢不走这块：至少留 180px 给文件列表 */
+  min-height: 180px;
   overflow-y: auto;
   overflow-x: hidden;
 }
