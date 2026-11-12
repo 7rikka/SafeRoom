@@ -49,7 +49,10 @@ const RUNNING_STATUS = ["queued", "resolving", "downloading", "copying", "verify
 const runningList = computed(() => tasks.value.filter((t) => RUNNING_STATUS.includes(t.status)));
 
 /** 所有在跑任务的合计速度：多任务并发时右上角要看整队的吞吐，而不是某一个 */
-const totalSpeed = computed(() => runningList.value.reduce((sum, t) => sum + t.speed, 0));
+const totalSpeed = computed(() =>
+  // 组任务自己的 speed 恒为 0，速度在子任务身上，得走 speedOf 汇总
+  runningList.value.reduce((sum, t) => sum + speedOf(t), 0),
+);
 
 /** 合计还要下多少字节（只统计已知体积的） */
 const totalLeft = computed(() =>
@@ -67,7 +70,10 @@ const totalEta = computed(() => {
 /** 悬停时逐条列出：合计之外还能看到谁在拖后腿 */
 const runningDetail = computed(() =>
   runningList.value
-    .map((t) => `${t.title} · ${statusText(t)} · ${t.speed ? `${formatBytes(t.speed)}/s` : "—"}`)
+    .map((t) => {
+      const speed = speedOf(t);
+      return `${t.title} · ${statusText(t)} · ${speed ? `${formatBytes(speed)}/s` : "—"}`;
+    })
     .join("\n"),
 );
 
@@ -109,12 +115,29 @@ function toggleItems(key: string) {
 function groupSummary(task: DownloadTask): string {
   const done = task.items.filter((i) => i.status === "done").length;
   const parts = [`${task.items.length} 个文件`];
-  if (task.bytesTotal) {
+  const total = totalBytesOf(task);
+  if (total) {
     // 已经下了多少 / 一共多少，两个数放一起才有意义（只报总量看不出进度）
-    parts.push(`${formatBytes(task.bytesDone)} / ${formatBytes(task.bytesTotal)}`);
+    parts.push(`${formatBytes(doneBytesOf(task))} / ${formatBytes(total)}`);
   }
   parts.push(`${done}/${task.items.length} 完成`);
   return parts.join(" · ");
+}
+
+/**
+ * 组任务的总字节 / 已下字节。
+ *
+ * 组任务自己没有连接，后端只在子任务收尾时汇总一次 `bytesDone`，所以整组下到一半时
+ * 它还是 0。要看真实进度（以及按字节算的百分比）只能回到子任务上累加。
+ */
+function totalBytesOf(task: DownloadTask): number {
+  if (!task.items.length) return task.bytesTotal;
+  return task.bytesTotal || task.items.reduce((sum, it) => sum + (it.bytesTotal || 0), 0);
+}
+
+function doneBytesOf(task: DownloadTask): number {
+  if (!task.items.length) return task.bytesDone;
+  return task.items.reduce((sum, it) => sum + itemDoneBytes(it), 0);
 }
 
 /**
@@ -182,11 +205,76 @@ function humanEta(seconds: number): string {
   return `${Math.floor(m / 60)} 小时 ${m % 60} 分`;
 }
 
+/**
+ * 这条任务此刻的下载速度。
+ *
+ * 组任务自己没有连接，速度在各子任务身上，所以要把还在跑的子任务加起来——
+ * 否则整组下载时卡片上永远没有速度，只能干看百分比涨。
+ */
+function speedOf(task: DownloadTask): number {
+  if (task.speed) return task.speed;
+  if (!task.items.length) return 0;
+  let sum = 0;
+  for (const item of task.items) {
+    if (item.status !== "done" && item.status !== "error" && item.status !== "canceled") {
+      sum += childOf(item)?.speed ?? 0;
+    }
+  }
+  return sum;
+}
+
+/**
+ * 这条任务的起算时刻。
+ *
+ * 组任务自己不进取牌队列，`startedAt` 可能是空的；退回到子任务里最早开始的那个，
+ * 这样连旧记录也能算出「这一整趟花了多久」。
+ */
+function startMs(task: DownloadTask): number | null {
+  if (task.startedAt) return task.startedAt;
+  if (!task.items.length) return null;
+  const starts = task.items
+    .map((it) => childOf(it)?.startedAt)
+    .filter((v): v is number => typeof v === "number" && v > 0);
+  return starts.length ? Math.min(...starts) : null;
+}
+
+/**
+ * 完成文案。老记录里后端把「用时 413.2s」写进了 message，现在这活儿归右边的统计，
+ * 显示前把它剥掉，免得同一行说两遍。
+ */
+function doneMessage(task: DownloadTask): string {
+  return task.message.replace(/[，,]?\s*用时\s*[\d.]+\s*s\s*$/, "").trim();
+}
+
+/** 完成任务的耗时（秒）；算不出来（缺时间戳）时返回 null */
+function elapsedSeconds(task: DownloadTask): number | null {
+  const start = startMs(task);
+  if (!start || !task.finishedAt) return null;
+  const ms = task.finishedAt - start;
+  return ms > 500 ? ms / 1000 : null;
+}
+
+/**
+ * 完成后的收尾统计：整轮的平均速度和总耗时。
+ *
+ * 下载中看的是瞬时速度和剩余时间，做完之后那两样都没意义了，要有的是
+ * 「这一趟花了多久、平均多快」——重下 / 换网络时才知道该不该期待更快。
+ */
+function doneStat(task: DownloadTask): string {
+  const secs = elapsedSeconds(task);
+  if (!secs) return "";
+  const bytes = doneBytesOf(task) || task.bytesTotal;
+  if (!bytes) return "";
+  return `平均 ${formatBytes(Math.round(bytes / secs))}/s · 用时 ${humanEta(Math.round(secs))}`;
+}
+
 /** 剩余时间：总字节 - 已下 / 速度 */
 function eta(task: DownloadTask): string {
-  if (!task.speed || task.bytesTotal <= 0) return "—";
-  const left = Math.max(0, task.bytesTotal - task.bytesDone);
-  return humanEta(Math.round(left / task.speed));
+  const speed = speedOf(task);
+  const total = totalBytesOf(task);
+  if (!speed || total <= 0) return "—";
+  const left = Math.max(0, total - doneBytesOf(task));
+  return humanEta(Math.round(left / speed));
 }
 
 /**
@@ -237,6 +325,13 @@ async function onClear() {
 
 function percentOf(task: DownloadTask): number {
   if (task.status === "done") return 100;
+  // 组任务按字节算：15 个文件里已经下了 3 个半，进度条就该走 1/4 左右，
+  // 而「几个文件下完了」那种算法在长文件上会长时间纹丝不动。
+  if (task.items.length) {
+    const total = totalBytesOf(task);
+    if (!total) return 0;
+    return Math.min(99.5, Math.max(0, (doneBytesOf(task) / total) * 100));
+  }
   if (!task.bytesTotal) return 0;
   return Math.min(99.5, Math.max(0, task.percent));
 }
@@ -480,8 +575,8 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
             <div class="progress-line">
               <span class="progress-text">{{ task.message }}</span>
               <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
-              <span v-if="task.speed" class="progress-speed">
-                {{ formatBytes(task.speed) }}/s · 剩余 {{ eta(task) }}
+              <span v-if="speedOf(task)" class="progress-speed">
+                {{ formatBytes(speedOf(task)) }}/s · 剩余 {{ eta(task) }}
               </span>
               <span v-if="task.status === 'paused'" class="progress-speed paused-note">
                 进度已保留，点「开始」继续
@@ -559,14 +654,19 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               </span>
               <span v-else class="chip ws">WORKSHOP</span>
               <span class="chip" :class="task.status">{{ statusText(task) }}</span>
-              <span v-if="task.source" class="chip">
-                {{ task.source === "game-cache" ? "游戏缓存" : "CDN 直链" }}
-              </span>
+              <!-- 只有「游戏缓存」值得单独标一下（说明没走网络）；CDN 直链是默认路径，
+                   每张卡都挂一个等于噪音 -->
+              <span v-if="task.source === 'game-cache'" class="chip">游戏缓存</span>
             </div>
 
             <div class="meta-line">
               <span v-if="task.items.length" class="mono">{{ groupSummary(task) }}</span>
-              <span v-else class="mono">#{{ task.workshopId }}</span>
+              <!-- 组任务是「一个合集」，普通任务是「一个物品」，但都该报出自己是哪个 id -->
+              <template v-if="task.collectionId">
+                <span class="dot-sep">·</span>
+                <span class="mono">#{{ task.collectionId }}</span>
+              </template>
+              <span v-else-if="!task.items.length" class="mono">#{{ task.workshopId }}</span>
               <span class="dot-sep">·</span>
               <span>{{ task.libraryName }}</span>
               <template v-if="task.files.length">
@@ -585,7 +685,8 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 
             <div v-else-if="task.status === 'done'" class="done-line">
               <Icon name="check" :size="14" />
-              <span>{{ task.message }}</span>
+              <span>{{ doneMessage(task) }}</span>
+              <span v-if="doneStat(task)" class="progress-stat">{{ doneStat(task) }}</span>
               <button class="link" @click="emit('goto', 'library')">在 MOD 库查看</button>
               <button class="link" @click="openAddonsDir()">打开库目录</button>
             </div>
@@ -1129,24 +1230,24 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 }
 
 /* ---------- 多线程分段进度条 ----------
-   一条进度条按线程数平分成 N 段，每段只填自己那一路的完成比例。 */
+   一条进度条按线程数平分成 N 段，每段只填自己那一路的完成比例。
+   段与段之间不留缝：整条底槽是连续的，各段只负责自己那截的填充，
+   圆角交给外层裁切，否则 4 段并排会切出 8 个半圆缺口，看着像断成几节。 */
 .track.segmented {
   display: flex;
-  gap: 3px;
-  background: transparent;
-  overflow: visible;
+  gap: 0;
+  background: var(--fill);
+  overflow: hidden;
 }
 .chunk {
   flex: 1 1 0;
   min-width: 3px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--fill);
+  height: 100%;
+  background: transparent;
   overflow: hidden;
 }
 .chunk-fill {
   height: 100%;
-  border-radius: 999px;
   background: var(--accent-grad);
   transition: width 0.25s ease;
 }
@@ -1191,6 +1292,14 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   gap: 10px;
   font-size: 11px;
   color: var(--text-2);
+}
+
+.progress-stat {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 /* 消息吃剩余宽度，速度和百分比靠右，窄窗时消息先省略 */

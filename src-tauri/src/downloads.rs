@@ -1254,10 +1254,11 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             let updated = state.downloads.update(&task.key, |t| {
                 t.status = "done".to_string();
                 t.percent = 100.0;
+                // 用时 / 平均速度交给界面统一展示（它还能把秒数写成「6 分 53 秒」），
+                // 这里只留「做完了没有、校验过没有」
                 t.message = format!(
-                    "已完成{}，用时 {:.1}s",
-                    if report.verified { "·校验通过" } else { "" },
-                    report.elapsed_ms as f32 / 1000.0
+                    "已完成{}",
+                    if report.verified { " · 校验通过" } else { "" }
                 );
                 t.speed = 0;
                 t.threads = report.threads;
@@ -1397,6 +1398,9 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
         .filter(|c| matches!(c.status.as_str(), "error" | "canceled"))
         .count();
     let settled = children.iter().all(|c| !c.is_active());
+    // 组任务自己没有「开始」那一刻（它不进取牌队列，是子任务在跑），
+    // 起算时间取子任务里最早那个，界面才能算「这一整趟花了多久」
+    let earliest = children.iter().filter_map(|c| c.started_at).min();
     let percent = if total > 0 {
         (done as f32 / total as f32 * 100.0).min(99.9)
     } else {
@@ -1406,6 +1410,9 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
     let updated = state.downloads.update(parent_key, |task| {
         task.bytes_total = total;
         task.bytes_done = done;
+        if task.started_at.is_none() {
+            task.started_at = earliest;
+        }
         if !settled {
             task.percent = percent;
         }
