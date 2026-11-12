@@ -2,6 +2,7 @@ import { computed, ref } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { api, IS_TAURI, setDebugTrace, toMessage } from "@/api";
 import type {
+  DownloadStrategy,
   FilterKey,
   FoldersFile,
   GroupsFile,
@@ -30,6 +31,8 @@ const settingsRef = ref<Settings | null>(null);
 const libraries = ref<Library[]>([]);
 const activeId = ref<string | null>(null);
 const downloadThreads = ref<number>(4);
+/** 分片策略：queue = 小块队列（谁空谁取下一块），segmented = 按线程均分区间 */
+const downloadStrategy = ref<DownloadStrategy>("queue");
 /** 同时下载几条任务（与 downloadThreads 是两个维度） */
 const maxConcurrentDownloads = ref<number>(2);
 /** 下载完成后校验 VPK */
@@ -223,6 +226,7 @@ export function useLibrary() {
       applySettings(boot.settings);
       location.value = boot.location;
       downloadThreads.value = boot.settings.downloadThreads ?? 4;
+      downloadStrategy.value = boot.settings.downloadStrategy ?? "queue";
       maxConcurrentDownloads.value = boot.settings.maxConcurrentDownloads ?? 2;
       verifyDownloads.value = boot.settings.verifyDownloads ?? true;
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
@@ -503,6 +507,23 @@ export function useLibrary() {
       await api.openGameAddonsDir();
     } catch (err) {
       toast.error(toMessage(err));
+    }
+  }
+
+  async function setDownloadStrategy(strategy: DownloadStrategy) {
+    try {
+      const saved = await api.setDownloadStrategy(strategy);
+      downloadStrategy.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, downloadStrategy: saved };
+      }
+      toast.success(
+        saved === "queue" ? "已改为小块队列（下完一块取下一块）" : "已改为按线程均分区间",
+      );
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
     }
   }
 
@@ -1124,6 +1145,8 @@ export function useLibrary() {
     activeLibrary,
     isGameLibrary,
     downloadThreads,
+    downloadStrategy,
+    setDownloadStrategy,
     maxConcurrentDownloads,
     verifyDownloads,
     downloadViaProxy,

@@ -90,6 +90,14 @@ export interface LibraryPayload {
 /** 「安装到游戏」用的方式 */
 export type InstallMode = "copy" | "hardlink" | "symlink";
 
+/**
+ * 分片策略。
+ *
+ * - `queue`：把文件切成小块排队，谁下完一块谁取下一块（默认，抗慢连接）
+ * - `segmented`：开始时按线程数均分区间，一条线程一段下到底
+ */
+export type DownloadStrategy = "queue" | "segmented";
+
 /** 安装到游戏的落盘结果：实际用了哪种方式、有没有回退 */
 export interface InstallResult {
   fileName: string;
@@ -110,6 +118,8 @@ export interface Settings {
   activeLibraryId: string | null;
   /** 工坊下载的并发连接数，1 表示单线程 */
   downloadThreads: number;
+  /** 分片策略：queue = 小块队列（谁空谁取下一块）；segmented = 按线程均分区间 */
+  downloadStrategy: DownloadStrategy;
   /** 同时下载几条任务（1~5） */
   maxConcurrentDownloads: number;
   /** 下载完成后校验 VPK 结构与 CRC32 */

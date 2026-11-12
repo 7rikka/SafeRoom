@@ -246,6 +246,12 @@ pub struct Settings {
     pub workshop_language: String,
     /// 工坊下载的并发连接数（分块下载），1 表示单线程
     pub download_threads: u32,
+    /// 分片策略：
+    /// - `queue`：把文件切成小块排成队列，谁下完一块谁取下一块（抗慢连接）
+    /// - `segmented`：开始时就按线程数把文件均分，一人一段下到底
+    ///
+    /// 存 String 不存 enum：枚举反序列化失败会让整份 Settings 落回 default。
+    pub download_strategy: String,
     /// 同时下载的任务数（队列里并行跑几条）。和 `download_threads` 是两个维度：
     /// 前者是「一条任务开几路连接」，后者是「同时跑几条任务」。
     pub max_concurrent_downloads: u32,
@@ -320,6 +326,7 @@ impl Default for Settings {
             proxy: None,
             workshop_language: "schinese".to_string(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
+            download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
             verify_downloads: true,
             download_via_proxy: true,
@@ -350,6 +357,15 @@ impl Default for Settings {
 /// 单连接限速和握手开销略微变慢，所以默认 4。
 pub const DEFAULT_DOWNLOAD_THREADS: u32 = 4;
 pub const MAX_DOWNLOAD_THREADS: u32 = 16;
+
+/// 分片策略默认值：小块队列。
+///
+/// 均分区间看起来更整齐（界面上每段正好一条线程），但 Steam CDN 各连接的快慢
+/// 能差几倍，一条慢连接会把整轮拖成两三倍时长；队列策略下慢连接只拖住手里那一块。
+pub const DEFAULT_DOWNLOAD_STRATEGY: &str = "queue";
+
+/// 分片策略的白名单（认不出来的值一律当队列）。
+pub const DOWNLOAD_STRATEGIES: [&str; 2] = ["queue", "segmented"];
 
 /// 同时下载的任务数。单条任务已经用多线程把带宽吃满，任务级并发主要是
 /// 让一堆小 MOD 不用一个个排队；开太多会互相抢带宽，所以上限给 5。

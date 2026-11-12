@@ -1382,6 +1382,19 @@ pub fn download_threads_set(state: State<'_, AppState>, threads: u32) -> AppResu
     Ok(value)
 }
 
+/// 设置分片策略：`queue`（小块队列，默认）或 `segmented`（按线程均分区间）。
+#[tauri::command]
+pub fn download_strategy_set(state: State<'_, AppState>, strategy: String) -> AppResult<String> {
+    let raw = strategy.trim().to_ascii_lowercase();
+    let value = if crate::settings::DOWNLOAD_STRATEGIES.contains(&raw.as_str()) {
+        raw
+    } else {
+        crate::settings::DEFAULT_DOWNLOAD_STRATEGY.to_string()
+    };
+    state.mutate_settings(|s| s.download_strategy = value.clone())?;
+    Ok(value)
+}
+
 /// 设置同时下载的任务数（1~5）。改完立刻生效，正在跑的任务不打断。
 #[tauri::command]
 pub fn download_concurrency_set(

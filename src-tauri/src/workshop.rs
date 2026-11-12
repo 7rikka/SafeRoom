@@ -1914,20 +1914,45 @@ fn tick_millis() -> u64 {
 }
 
 /// 整数百分比每变 1 推一次；另外至少每 180ms 推一次，
-/// 这样哪怕总进度没动，各分块之间此消彼长也能在分段进度条上看到。
+/// 这样哪怕总进度没动，各线程你追我赶也能在分段进度条上看到。
 /// 64KB 一次全推会把 IPC 打满，所以必须节流。
+///
+/// `slots` 是**按小块**记的已下载量，`view` 是要给界面画几段。
+/// 界面上的段还是「把文件等分成 view 份」，所以这里顺手把块折算进各自的段。
 fn tick(
     report: &Reporter,
     slots: &[Arc<AtomicU64>],
     total: u64,
+    block: u64,
+    view: u64,
     last: &AtomicU32,
     last_ms: &AtomicU64,
 ) {
     if total == 0 {
         return;
     }
-    let snapshot: Vec<u64> = slots.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-    let bytes: u64 = snapshot.iter().sum();
+    let block = block.max(1);
+    let view = (view.max(1)) as usize;
+    let seg = (total + view as u64 - 1) / view as u64;
+    let mut folded = vec![0u64; view];
+    for (i, s) in slots.iter().enumerate() {
+        let start = i as u64 * block;
+        if start >= total {
+            break;
+        }
+        let len = block.min(total - start);
+        let done = s.load(Ordering::Relaxed).min(len);
+        // 块按区间中点归到某个展示段：块宽和段宽不成整数倍时，取中点最不容易串位
+        let slot = ((start + len / 2) / seg).min(view as u64 - 1) as usize;
+        folded[slot] += done;
+    }
+    for (i, v) in folded.iter_mut().enumerate() {
+        let cap = seg.min(total.saturating_sub(i as u64 * seg));
+        *v = (*v).min(cap);
+    }
+    // 上报的字节数用折算后的和：界面上的「已下载」和分段进度条之和必须一致，
+    // 否则会出现「已下载 941 MB」而进度条只填了 900 MB 的怪状。
+    let bytes: u64 = folded.iter().sum();
     let pct = ((bytes as f64 / total as f64) * 100.0).floor().min(99.0) as u32;
     let previous = last.load(Ordering::Relaxed);
     let now = tick_millis();
@@ -1941,7 +1966,7 @@ fn tick(
         if pct > previous {
             last.store(pct, Ordering::Relaxed);
         }
-        report(bytes, total, &snapshot);
+        report(bytes, total, &folded);
     }
 }
 
@@ -2010,16 +2035,18 @@ fn fetch_stream(
         file.write_all(&buf[..n])?;
         written += n as u64;
         slot[0].fetch_add(n as u64, Ordering::Relaxed);
-        tick(report, &slot, total, &last, &last_ms);
+        tick(report, &slot, total, total, 1, &last, &last_ms);
     }
     file.flush()?;
     Ok(FetchState::Complete)
 }
 
-/// 分块并发下载：每个线程负责一段连续区间，各自 `seek` 写同一文件的不同偏移。
+/// 并发下载的入口：按设置里选的策略分派。
 ///
-/// 之所以不用临时分片再拼接：9MB 的 vpk 拼接要多读一遍写一遍，
-/// 而多线程各写各的偏移在 Windows / POSIX 上都是安全的。
+/// - `queue`（默认）：小块队列，谁空谁取下一块，抗慢连接
+/// - `segmented`：开始时就按线程数均分，一人一段下到底
+///
+/// 两种策略共用 `fetch_chunk` 和同一套进度上报，区别只在「块怎么分给线程」。
 #[allow(clippy::too_many_arguments)]
 fn fetch_parallel(
     settings: &Settings,
@@ -2031,9 +2058,265 @@ fn fetch_parallel(
     pause: Option<&PauseFlag>,
     resume: &[u64],
 ) -> AppResult<FetchState> {
+    match settings.download_strategy.as_str() {
+        "segmented" => fetch_segmented(
+            settings, remote, dest, threads, report, cancel, pause, resume,
+        ),
+        _ => fetch_queue(
+            settings, remote, dest, threads, report, cancel, pause, resume,
+        ),
+    }
+}
+
+/// 每块多少字节：按「每条线程分到 16 块」估，夹在 4–16 MB。
+///
+/// 太小会让 HTTP 请求本身成为瓶颈（每块一次握手），太大则慢连接又会拖住太久：
+/// 16 MB 在 500 KB/s 的慢连接上也就半分钟。
+fn block_size(total: u64, threads: u32) -> u64 {
+    let threads = threads.max(1) as u64;
+    let seg = (total + threads - 1) / threads;
+    (seg / 16).clamp(4 << 20, 16 << 20).max(1)
+}
+
+/// 把「按块记的续传进度」折算成界面上的 `threads` 段（段宽同 `chunk_ranges`）。
+///
+/// 队列策略的续传偏移是每个小块一格，长度和线程数对不上：直接按序号取会让
+/// 第 2 段的进度显示成第 2 块的进度。均分策略的偏移正好一段一个，直接对齐。
+pub fn fold_progress(total: u64, threads: u32, done: &[u64]) -> Vec<u64> {
+    let view = threads.max(1) as usize;
+    let seg = (total + view as u64 - 1) / view as u64;
+    let mut out = vec![0u64; view];
+    if done.is_empty() || total == 0 {
+        return out;
+    }
+    if done.len() == view {
+        for (i, d) in done.iter().enumerate() {
+            let cap = seg.min(total.saturating_sub(i as u64 * seg));
+            out[i] = (*d).min(cap);
+        }
+        return out;
+    }
+    let block = block_size(total, threads);
+    for (i, d) in done.iter().enumerate() {
+        let start = i as u64 * block;
+        if start >= total {
+            break;
+        }
+        let len = block.min(total - start);
+        let d = (*d).min(len);
+        let slot = ((start + len / 2) / seg).min(view as u64 - 1) as usize;
+        out[slot] += d;
+    }
+    for (i, v) in out.iter_mut().enumerate() {
+        let cap = seg.min(total.saturating_sub(i as u64 * seg));
+        *v = (*v).min(cap);
+    }
+    out
+}
+
+/// 队列策略：把文件切成固定大小的小块排成一条队列，几条线程谁空谁取下一块，
+/// 各自 `seek` 写同一文件的不同偏移。
+///
+/// 为什么不用「先按线程数均分区间」：Steam CDN 各条连接的快慢能差好几倍，均分之后
+/// 先跑完的线程只能干等最慢的那一条，一条慢连接就能把整轮拖到几倍时长。改成小块
+/// 队列后，慢连接只拖住它手上那一块（十几 MB），其余线程一直在往后推进。
+///
+/// 块从文件头部开始按顺序取，取满一块再取下一块；暂停时按块记进度，恢复能接着下。
+#[allow(clippy::too_many_arguments)]
+fn fetch_queue(
+    settings: &Settings,
+    remote: &Remote,
+    dest: &Path,
+    threads: u32,
+    report: &Reporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    resume: &[u64],
+) -> AppResult<FetchState> {
+    let total = remote.size;
+    let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1);
+    let block = block_size(total, count);
+    let blocks = if total == 0 {
+        0
+    } else {
+        ((total + block - 1) / block) as usize
+    };
+
+    // 续传：文件已经按最终体积占过位，里面是上一轮写进去的字节，绝不能截断重建
+    let reuse = !resume.is_empty()
+        && resume.len() == blocks
+        && resume.iter().any(|&d| d > 0)
+        && std::fs::metadata(dest).map(|m| m.len() == total).unwrap_or(false);
+    let resume: Vec<u64> = if reuse {
+        resume.to_vec()
+    } else {
+        // 先按最终体积占位，避免每个线程写之前还要判断文件长度
+        File::create(dest)?.set_len(total)?;
+        vec![0; blocks]
+    };
+    // 刚点开就被暂停：文件已经是占好位的空壳，原样报回去
+    if is_paused(pause) {
+        return Ok(FetchState::Paused(resume));
+    }
+    if blocks == 0 {
+        return Ok(FetchState::Complete);
+    }
+
+    let slots: Vec<Arc<AtomicU64>> = resume
+        .iter()
+        .map(|&done| Arc::new(AtomicU64::new(done)))
+        .collect();
+    // 取块游标：只增不减，谁先拿到序号谁下这块
+    let queue = Arc::new(AtomicU64::new(0));
+    let last = Arc::new(AtomicU32::new(0));
+    let last_ms = Arc::new(AtomicU64::new(0));
+    let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let canceled = Arc::new(AtomicBool::new(false));
+
+    let mut handles = Vec::new();
+    // 每条线程一个 agent；代理地址只解析一次（读注册表也不便宜）
+    let proxy_url = download_proxy(settings);
+    // 界面上的进度条仍然按并发数画几段（块太多画出来是碎渣）
+    let view = count as u64;
+    for _ in 0..count {
+        let url = remote.url.clone();
+        let dest = dest.to_path_buf();
+        let agent = download_agent(proxy_url.as_deref())?;
+        let report = Arc::clone(report);
+        let all_slots = Arc::new(slots.clone());
+        let queue = Arc::clone(&queue);
+        let last = Arc::clone(&last);
+        let last_ms = Arc::clone(&last_ms);
+        let failure = Arc::clone(&failure);
+        let outer_cancel = Arc::clone(cancel);
+        let outer_pause = pause.cloned();
+        let canceled_ref = Arc::clone(&canceled);
+
+        handles.push(std::thread::spawn(move || {
+            loop {
+                if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
+                    return;
+                }
+                if outer_cancel.load(Ordering::Relaxed) {
+                    canceled_ref.store(true, Ordering::Relaxed);
+                    return;
+                }
+                if is_paused(outer_pause.as_ref()) {
+                    return;
+                }
+                // 取下一块：取块游标只增不减，取完就没了
+                let idx = queue.fetch_add(1, Ordering::Relaxed);
+                if idx >= all_slots.len() as u64 {
+                    return;
+                }
+                let start = idx * block;
+                let end = (start + block).min(total) - 1;
+                let len = end - start + 1;
+                let slot = Arc::clone(&all_slots[idx as usize]);
+                // 上一轮已经下完的块直接跳过（续传）
+                let done0 = slot.load(Ordering::Relaxed).min(len);
+                if done0 == len {
+                    continue;
+                }
+
+                // 偶发掐连接很常见，重下这一小块比整轮重来便宜得多
+                for attempt in 0..3 {
+                    if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
+                        return;
+                    }
+                    if outer_cancel.load(Ordering::Relaxed) {
+                        canceled_ref.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if is_paused(outer_pause.as_ref()) {
+                        return;
+                    }
+                    match fetch_chunk(
+                        &agent,
+                        &url,
+                        start,
+                        end,
+                        total,
+                        block,
+                        view,
+                        &dest,
+                        &slot,
+                        &all_slots,
+                        &last,
+                        &last_ms,
+                        &report,
+                        &outer_cancel,
+                        outer_pause.as_ref(),
+                        done0,
+                    ) {
+                        Ok(()) => break,
+                        Err(err) => {
+                            // 暂停：已经写进文件的字节是有效的，槽位保持不动，
+                            // 下次从 `start + 已写入` 接着下（不能回滚，否则这块白下）
+                            if err == PAUSED {
+                                return;
+                            }
+                            // 真要重试这一块了，回滚到这块的起点重新写
+                            slot.store(done0, Ordering::Relaxed);
+                            if err == CANCELED {
+                                canceled_ref.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                            if attempt == 2 {
+                                if let Ok(mut slot) = failure.lock() {
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        let _ = handle.join();
+    }
+
+    if canceled.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(dest);
+        return Err(AppError::Canceled);
+    }
+    // 暂停的优先级高于「失败」：暂停时线程会提前退出，别把它当成下载错误
+    if is_paused(pause) {
+        let offsets = slots.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        return Ok(FetchState::Paused(offsets));
+    }
+    if let Some(err) = failure.lock().ok().and_then(|mut f| f.take()) {
+        let _ = std::fs::remove_file(dest);
+        return Err(AppError::other(format!(
+            "CDN 分块下载失败：{err}。可以到「设置 → 下载」把并发数调成 1 再试。"
+        )));
+    }
+    Ok(FetchState::Complete)
+}
+
+/// 分段策略：开始时按线程数把文件均分，一条线程一段下到底。
+///
+/// 好处是直观（界面每段正好一条线程）、续传偏移一一对应；代价是各连接快慢不一时，
+/// 先下完的线程只能干等最慢那条——所以默认给了队列策略。
+#[allow(clippy::too_many_arguments)]
+fn fetch_segmented(
+    settings: &Settings,
+    remote: &Remote,
+    dest: &Path,
+    threads: u32,
+    report: &Reporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    resume: &[u64],
+) -> AppResult<FetchState> {
     let total = remote.size;
     let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1) as u64;
-    let chunk = (total + count - 1) / count;
+    let seg = (total + count - 1) / count;
 
     // 续传：文件已经按最终体积占过位，里面是上一轮写进去的字节，绝不能截断重建
     let reuse = !resume.is_empty()
@@ -2043,11 +2326,9 @@ fn fetch_parallel(
     let resume: Vec<u64> = if reuse {
         resume.to_vec()
     } else {
-        // 先按最终体积占位，避免每个线程写之前还要判断文件长度
         File::create(dest)?.set_len(total)?;
         vec![0; count as usize]
     };
-    // 刚点开就被暂停：文件已经是占好位的空壳，原样报回去
     if is_paused(pause) {
         return Ok(FetchState::Paused(resume));
     }
@@ -2062,17 +2343,17 @@ fn fetch_parallel(
     let canceled = Arc::new(AtomicBool::new(false));
 
     let mut handles = Vec::new();
-    // 每个分块一条线程、各自一个 agent；代理地址只解析一次（读注册表也不便宜）
     let proxy_url = download_proxy(settings);
     for index in 0..count {
-        let start = index * chunk;
+        let start = index * seg;
         if start >= total {
             break;
         }
-        let end = (start + chunk).min(total) - 1;
-        // 这一段上一轮可能已经下完了，跳过它（否则会拿空区间去请求）
-        let done0 = resume[index as usize].min(end - start + 1);
-        if done0 == end - start + 1 {
+        let end = (start + seg).min(total) - 1;
+        // 这一段上一轮已经下完了：跳过，别拿空区间去请求（会被回 416）
+        let len = end - start + 1;
+        let done0 = resume[index as usize].min(len);
+        if done0 == len {
             continue;
         }
 
@@ -2090,7 +2371,7 @@ fn fetch_parallel(
         let canceled_ref = Arc::clone(&canceled);
 
         handles.push(std::thread::spawn(move || {
-            // 偶发掐连接很常见，重下这一小段比整轮重来便宜得多
+            // 偶发掐连接很常见，重下这一段比整轮重来便宜得多
             for attempt in 0..3 {
                 if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
                     return;
@@ -2108,6 +2389,8 @@ fn fetch_parallel(
                     start,
                     end,
                     total,
+                    seg,
+                    count,
                     &dest,
                     &slot,
                     &all_slots,
@@ -2177,6 +2460,8 @@ fn fetch_chunk(
     start: u64,
     end: u64,
     total: u64,
+    block: u64,
+    view: u64,
     dest: &Path,
     slot: &AtomicU64,
     slots: &[Arc<AtomicU64>],
@@ -2187,7 +2472,7 @@ fn fetch_chunk(
     pause: Option<&PauseFlag>,
     done0: u64,
 ) -> Result<(), String> {
-    // 续传：从这一段里已经下到的位置继续要
+    // 续传：从这一块里已经下到的位置继续要
     let from = start + done0;
     if from > end {
         return Ok(());
@@ -2229,7 +2514,7 @@ fn fetch_chunk(
                 // 注意：这里传的是**文件总大小**，不是已下载量。
                 // 曾经误传了槽位求和（等于当前进度），导致百分比恒为 100 被夹到 99%，
                 // 界面就永远显示「下载中 1.3 KB / 1.3 KB · 99%」。
-                tick(report, slots, total, last, last_ms);
+                tick(report, slots, total, block, view, last, last_ms);
             }
             Err(err) => return Err(clean_detail(err)),
         }
@@ -2909,12 +3194,19 @@ pub fn download(
         label
     };
 
-    // 一开始就把线程槽推下去（续传时带上已有进度），界面能在暂停后原样画出来
+    // 一开始就把线程槽推下去（续传时带上已有进度），界面能在暂停后原样画出来。
+    // 队列策略的续传偏移是按小块记的，长度和线程数对不上，直接按序号取会串位，
+    // 所以统一折算成 threads 段。
+    let folded = fold_progress(remote.size, threads, &usable_resume);
     let initial_chunks = chunk_ranges(remote.size, threads)
         .into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            c.done = usable_resume.get(i).copied().unwrap_or(0).min(c.end - c.start + 1);
+            c.done = folded
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .min(c.end - c.start + 1);
             c
         })
         .collect();
@@ -3268,13 +3560,22 @@ mod tests {
     /// 真正的 Steam CDN 在部分网络下连不上，下载逻辑又恰恰是最需要测的部分，
     /// 所以在本地起一个只认 `Range: bytes=a-b` 的 HTTP 服务，把这段逻辑跑真。
     fn serve(data: Vec<u8>) -> String {
+        serve_cfg(data, None, Arc::new(AtomicU64::new(0)))
+    }
+
+    /// 同 `serve`，但可以指定「从某偏移开始的请求故意变慢」，并统计请求条数。
+    /// 用来验证慢段会不会被空闲线程抢着下（抢了就会多出几条 Range 请求）。
+    fn serve_cfg(data: Vec<u8>, slow_from: Option<u64>, hits: Arc<AtomicU64>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地端口");
         let addr = listener.local_addr().expect("取本地地址");
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let data = data.clone();
+                let hits = Arc::clone(&hits);
                 std::thread::spawn(move || {
+                    let _ = stream.set_nodelay(true);
+                    hits.fetch_add(1, Ordering::Relaxed);
                     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
                     let mut line = String::new();
                     let mut range: Option<(u64, u64)> = None;
@@ -3313,6 +3614,20 @@ mod tests {
                     }
                     head.push_str("\r\n");
                     let _ = stream.write_all(head.as_bytes());
+                    let slow = slow_from
+                        .map(|from| range.map(|(s, _)| s >= from).unwrap_or(false))
+                        .unwrap_or(false);
+                    if slow {
+                        // 一小块一小块地吐，模拟「这条连接被限速」
+                        for piece in slice.chunks(32 * 1024) {
+                            if stream.write_all(piece).is_err() {
+                                return;
+                            }
+                            let _ = stream.flush();
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                        }
+                        return;
+                    }
                     let _ = stream.write_all(slice);
                     let _ = stream.flush();
                 });
@@ -3369,7 +3684,85 @@ mod tests {
         let _ = std::fs::remove_file(&dest);
     }
 
+    /// 队列策略：文件切成小块排队，谁空谁取下一块。
+    #[test]
+    fn queue_strategy_downloads_byte_for_byte() {
+        // 块大小下限 4 MB，所以文件要够大才切得出多于线程数的块
+        let data = synthetic_vpk(20 * 1024 * 1024 + 333);
+        let total = data.len() as u64;
+        let hits = Arc::new(AtomicU64::new(0));
+        // 最后四分之一的第一条连接被限速：均分策略下这条会拖住整轮
+        let url = serve_cfg(data.clone(), Some(total * 3 / 4), Arc::clone(&hits));
+        let dest = temp_path("queue.vpk");
+        let _ = std::fs::remove_file(&dest);
+
+        // Settings::default() 就是 queue
+        let settings = Settings::default();
+        let agent = download_agent(None).expect("建 agent");
+        let remote = probe_remote(&agent, &url).expect("探测直链");
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let report: Reporter = Arc::new(|_, _, _| {});
+        let state = fetch_parallel(&settings, &remote, &dest, 4, &report, &cancel, None, &[])
+            .expect("队列下载");
+        assert!(matches!(state, FetchState::Complete));
+        assert!(std::fs::read(&dest).expect("读回") == data, "块队列拼出来要逐字节一致");
+        assert!(
+            hits.load(Ordering::Relaxed) > 4,
+            "五块以上应产生多于四条线程的请求（实际 {} 条）",
+            hits.load(Ordering::Relaxed)
+        );
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// 均分策略：开始时就一人一段，续传偏移一段一个。
+    #[test]
+    fn segmented_strategy_downloads_byte_for_byte() {
+        let data = synthetic_vpk(1024 * 1024 + 7);
+        let total = data.len() as u64;
+        let url = serve(data.clone());
+        let dest = temp_path("segmented.vpk");
+        let _ = std::fs::remove_file(&dest);
+
+        let mut settings = Settings::default();
+        settings.download_strategy = "segmented".to_string();
+        let agent = download_agent(None).expect("建 agent");
+        let remote = probe_remote(&agent, &url).expect("探测直链");
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let report: Reporter = Arc::new(|_, _, _| {});
+        // 续传偏移长度 = 线程数，说明确实是按段记的
+        let resume = vec![1000u64, 0, 0, 0];
+        let state = fetch_parallel(
+            &settings, &remote, &dest, 4, &report, &cancel, None, &resume,
+        )
+        .expect("均分下载");
+        assert!(matches!(state, FetchState::Complete));
+        assert!(std::fs::read(&dest).expect("读回") == data);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn fold_progress_maps_blocks_onto_thread_slots() {
+        let total = 40_000_000u64;
+        let threads = 4u32;
+        let block = block_size(total, threads);
+        let blocks = ((total + block - 1) / block) as usize;
+        let mut done = vec![0u64; blocks];
+        done[0] = block;
+        let folded = fold_progress(total, threads, &done);
+        assert_eq!(folded.len(), 4);
+        assert!(folded[0] > 0, "第一块应落在第一段");
+        assert_eq!(
+            folded[1..].iter().sum::<u64>(),
+            0,
+            "其它段不该被算进第一块的进度"
+        );
+        // 长度正好等于线程数（均分策略）时按序号直接对齐
+        assert_eq!(fold_progress(1000, 4, &[250, 100, 0, 0]), vec![250, 100, 0, 0]);
+    }
+
     /// 暂停 → 恢复：半成品文件要留着，续传后必须逐字节等于原文件（不是重新下一遍）。
+    ///
+    /// 这里显式走均分策略：1 MB 的文件按队列策略只会切出一块，暂停时机不好控。
     #[test]
     fn pause_then_resume_continues_from_offset() {
         let data = synthetic_vpk(1024 * 1024);
@@ -3378,7 +3771,8 @@ mod tests {
         let dest = temp_path("resume.vpk");
         let _ = std::fs::remove_file(&dest);
 
-        let settings = Settings::default();
+        let mut settings = Settings::default();
+        settings.download_strategy = "segmented".to_string();
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");
 

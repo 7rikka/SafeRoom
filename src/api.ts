@@ -11,6 +11,7 @@ import type {
   DeeplinkNotice,
   DeeplinkStatus,
   DownloadTask,
+  DownloadStrategy,
   GroupDownloadItem,
   DroppedFile,
   EnqueueResult,
@@ -231,6 +232,7 @@ const COMMAND_ZH: Record<string, string> = {
   download_resume_all: "继续全部下载",
   download_retry: "重试下载",
   download_threads_set: "设置下载线程数",
+  download_strategy_set: "设置分片策略",
   download_verify_set: "设置下载校验",
   game_detect: "探测游戏目录",
   game_launch: "启动游戏",
@@ -1061,6 +1063,12 @@ export const api = {
   /* ---- 网络 ---- */
   setDownloadThreads: (threads: number) =>
     call<number>("download_threads_set", { threads }, () => mockApi.setDownloadThreads(threads)),
+
+  /** 分片策略：queue = 小块队列（下完一块取下一块），segmented = 按线程均分区间 */
+  setDownloadStrategy: (strategy: DownloadStrategy) =>
+    call<DownloadStrategy>("download_strategy_set", { strategy }, () =>
+      mockApi.setDownloadStrategy(strategy),
+    ),
 
   /** 同时下载几条任务（1~5），与单任务的分块线程数是两回事 */
   setDownloadConcurrency: (count: number) =>

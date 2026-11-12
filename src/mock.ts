@@ -4,6 +4,7 @@ import type {
   Bootstrap,
   DebugLogLine,
   DownloadTask,
+  DownloadStrategy,
   DroppedFile,
   EnqueueResult,
   FoldersFile,
@@ -1542,6 +1543,12 @@ export const mockApi = {
     await delay(120);
     settings = { ...settings, launchOptions: options.split(/\s+/).filter(Boolean).join(" ") };
     return settings;
+  },
+
+  async setDownloadStrategy(strategy: DownloadStrategy): Promise<DownloadStrategy> {
+    await delay(80);
+    settings = { ...settings, downloadStrategy: strategy };
+    return strategy;
   },
 
   async setDownloadThreads(threads: number): Promise<number> {

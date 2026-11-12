@@ -46,6 +46,8 @@ const {
   isGameLibrary,
   downloadThreads,
   setDownloadThreads,
+  downloadStrategy,
+  setDownloadStrategy,
   maxConcurrentDownloads,
   setMaxConcurrentDownloads,
   verifyDownloads,
@@ -118,6 +120,12 @@ const {
 } = useUpdate();
 const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
 const THREAD_CHOICES = [1, 2, 4, 8, 16];
+
+/** 分片策略：队列（抗慢连接）/ 均分（每段一条线程） */
+const STRATEGIES = [
+  { value: "queue" as const, label: "小块队列", hint: "下完一块再取下一块" },
+  { value: "segmented" as const, label: "按线程均分", hint: "一人一段下到底" },
+];
 /** 同时下载的任务数：单条任务已经开了多路连接，任务级并发给太多反而互相抢带宽 */
 const CONCURRENCY_CHOICES = [1, 2, 3, 4, 5];
 
@@ -1118,6 +1126,30 @@ async function onLaunchGame() {
             网络不稳或经常断流时，调成单线程更省心。
           </p>
         </div>
+        <div class="field">
+          <label class="label">分片方式</label>
+          <div class="strategy">
+            <button
+              v-for="s in STRATEGIES"
+              :key="s.value"
+              class="strategy-btn"
+              :class="{ active: downloadStrategy === s.value }"
+              :aria-pressed="downloadStrategy === s.value"
+              @click="setDownloadStrategy(s.value)"
+            >
+              <span class="strategy-name">{{ s.label }}</span>
+              <span class="strategy-hint">{{ s.hint }}</span>
+            </button>
+          </div>
+          <p class="note">
+            <strong>小块队列</strong>：把文件切成 16 MB 以内的小块排队，谁下完一块谁取下一块。
+            各连接快慢不一时（Steam CDN 常见）不会互相等，整体速度最稳，默认选它。
+            <br />
+            <strong>按线程均分</strong>：开始时就按线程数把文件切成几段，一人一段下到底。
+            界面上每段正好一条线程，续传最直观；但只要有一段的分到的连接慢，其它线程下完就只能干等。
+          </p>
+        </div>
+
         <div class="field">
           <label class="label">同时下载任务数</label>
           <div class="threads">
@@ -2289,6 +2321,54 @@ code.mono {
   background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;
+}
+
+/* ---------- 分片方式 ---------- */
+
+.strategy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 两个选项要能一眼说清区别，所以做成两行小卡片而不是一排同宽按钮 */
+.strategy-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text-2);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.strategy-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.strategy-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.strategy-name {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.strategy-hint {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.strategy-btn.active .strategy-hint {
+  color: color-mix(in srgb, var(--accent-text) 70%, transparent);
 }
 
 /* ---------- 游戏启动参数 ---------- */
