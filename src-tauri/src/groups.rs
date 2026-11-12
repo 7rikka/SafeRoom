@@ -1,0 +1,463 @@
+//! 库内「组」：`<库>/.saferoom/groups.json`。
+//!
+//! **组和文件夹不是一回事**，虽然两边都只是记了个归属：
+//!
+//! - 文件夹（`folders.rs`）纯粹是分类标签，一个 MOD 归哪儿不影响它怎么用；
+//! - 组是「几个 VPK 合起来才算一个 MOD」。分包地图最典型：`map_p1.vpk` +
+//!   `map_p2.vpk` 拆开单独加载就是缺关卡，必须一起启用、一起装、一起进清单。
+//!
+//! 所以组是有语义的整体：组本身在 MOD 库里和单个 MOD 同级（能整体加入清单、
+//! 整体启停、整体推送到游戏），组成员带「组」标签。
+//!
+//! 一个 VPK **最多属于一个组**：两个组共用一份文件时，「整体启用」到底该听谁的
+//! 就说不清了，界面上也会出现同一个文件挂两个组标签的怪相。重复加入会自动从
+//! 原来的组里摘掉。
+//!
+//! ```json
+//! {
+//!   "version": 1,
+//!   "groups": [{
+//!     "id": "g1793800000000",
+//!     "name": "死亡中心（3 部分）",
+//!     "createdAt": 1793800000000,
+//!     "source": "workshop",
+//!     "collectionId": "2380405611",
+//!     "members": ["workshop/111.vpk", "workshop/112.vpk"],
+//!     "note": null
+//!   }]
+//! }
+//! ```
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+use crate::mods_meta::state_dir;
+
+pub const GROUPS_FILE: &str = "groups.json";
+/// 一个库最多多少个组（和文件夹同量级：再多侧栏放不下，该用清单了）
+pub const MAX_GROUPS: usize = 200;
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 统一比对键：正斜杠 + 小写（与 `ModEntry.fileName` 的规范一致）
+fn key(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// 组的来源：工坊合集下载出来的，还是用户在库里手动画出来的。
+fn norm_source(source: Option<&str>) -> String {
+    match source.map(str::trim) {
+        Some("workshop") => "workshop".to_string(),
+        _ => "manual".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub created_at: u64,
+    /// workshop = 工坊合集导下来的；manual = 库里选中几个 MOD 建的
+    pub source: String,
+    /// 工坊合集 id（`source=workshop` 时才有），用于「回工坊看看有没有更新」
+    pub collection_id: Option<String>,
+    /// 组成员：相对库根的 fileName 原样保存，顺序即加载顺序
+    pub members: Vec<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GroupsFile {
+    pub version: u32,
+    pub groups: Vec<Group>,
+}
+
+impl GroupsFile {
+    /// 某个文件属于哪个组（返回组 id）。
+    pub fn group_of(&self, file: &str) -> Option<&str> {
+        let k = key(file);
+        self.groups
+            .iter()
+            .find(|g| g.members.iter().any(|m| key(m) == k))
+            .map(|g| g.id.as_str())
+    }
+
+    /// 按 id 取一份组（测试里断言用的读口；正式路径都是拿 id 直接改 store）。
+    #[cfg(test)]
+    pub fn get(&self, id: &str) -> Option<&Group> {
+        self.groups.iter().find(|g| g.id == id)
+    }
+}
+
+pub struct GroupStore {
+    path: PathBuf,
+    data: GroupsFile,
+}
+
+impl GroupStore {
+    pub fn load(mods_dir: &Path) -> Self {
+        let path = state_dir(mods_dir).join(GROUPS_FILE);
+        let mut data = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<GroupsFile>(&text).ok())
+            .unwrap_or(GroupsFile {
+                version: 1,
+                groups: Vec::new(),
+            });
+        if data.version == 0 {
+            data.version = 1;
+        }
+        // 老版本可能留下重复归属（同一文件在两个组里）：只保留第一个，别让界面
+        // 显示两个「组」标签、也别让「整体启用」同时指两个组。
+        let mut seen = std::collections::BTreeSet::new();
+        for group in data.groups.iter_mut() {
+            group.members.retain(|m| {
+                let k = key(m);
+                !k.is_empty() && seen.insert(k)
+            });
+        }
+        data.groups.retain(|g| !g.id.is_empty());
+        Self { path, data }
+    }
+
+    pub fn save(&self) -> AppResult<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(&self.data)
+            .map_err(|e| AppError::other(format!("组序列化失败: {e}")))?;
+        std::fs::write(&self.path, text)?;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> GroupsFile {
+        self.data.clone()
+    }
+
+    /// 建组。`files` 会先剔掉已在别的组里的（一个文件只属于一个组）。
+    pub fn create(
+        &mut self,
+        name: &str,
+        files: &[String],
+        source: Option<&str>,
+        collection_id: Option<&str>,
+    ) -> AppResult<Group> {
+        if self.data.groups.len() >= MAX_GROUPS {
+            return Err(AppError::other(format!("最多只能建 {MAX_GROUPS} 个组")));
+        }
+        let at = now_millis();
+        // 毫秒会撞：同一毫秒连建两个会拿到同一个 id
+        let mut id = format!("g{at}");
+        let mut suffix = 0u32;
+        while self.data.groups.iter().any(|g| g.id == id) {
+            suffix += 1;
+            id = format!("g{at}_{suffix}");
+        }
+        self.detach(files);
+        let group = Group {
+            id,
+            name: clean_name(name)?,
+            created_at: at,
+            source: norm_source(source),
+            collection_id: collection_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            members: dedup_files(files),
+            note: None,
+        };
+        self.data.groups.push(group.clone());
+        Ok(group)
+    }
+
+    pub fn rename(&mut self, id: &str, name: &str) -> AppResult<()> {
+        let next = clean_name(name)?;
+        let group = self
+            .data
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        group.name = next;
+        Ok(())
+    }
+
+    /// 解散组：只删记录，库里的 vpk 一个都不动。返回被放出来的成员数。
+    pub fn remove(&mut self, id: &str) -> AppResult<usize> {
+        let index = self
+            .data
+            .groups
+            .iter()
+            .position(|g| g.id == id)
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        let removed = self.data.groups.remove(index);
+        Ok(removed.members.len())
+    }
+
+    /// 整体替换成员（顺序即加载顺序）。会把这些文件从别的组里摘掉。
+    pub fn set_members(&mut self, id: &str, files: &[String]) -> AppResult<()> {
+        if !self.data.groups.iter().any(|g| g.id == id) {
+            return Err(AppError::other("组不存在，可能已被删除"));
+        }
+        let members = dedup_files(files);
+        // 只从**别的**组里摘：本组的成员本来就是这一批
+        self.detach_except(&members, Some(id));
+        let group = self
+            .data
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        group.members = members;
+        Ok(())
+    }
+
+    /// 往组里追加成员（已在组里的跳过），返回真正加进去的个数。
+    pub fn add_members(&mut self, id: &str, files: &[String]) -> AppResult<usize> {
+        let current = self
+            .data
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.members.clone())
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        let have: std::collections::BTreeSet<String> = current.iter().map(|m| key(m)).collect();
+        let fresh: Vec<String> = dedup_files(files)
+            .into_iter()
+            .filter(|f| !have.contains(&key(f)))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        self.detach(&fresh);
+        let group = self
+            .data
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        let added = fresh.len();
+        group.members.extend(fresh);
+        Ok(added)
+    }
+
+    /// 把文件从组里移出。组因此空了就一并解散（空组没有任何意义）。
+    pub fn remove_members(&mut self, id: &str, files: &[String]) -> AppResult<()> {
+        let drop: std::collections::BTreeSet<String> = files.iter().map(|f| key(f)).collect();
+        let group = self
+            .data
+            .groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+        group.members.retain(|m| !drop.contains(&key(m)));
+        if group.members.is_empty() {
+            self.data.groups.retain(|g| g.id != id);
+        }
+        Ok(())
+    }
+
+    /// MOD 被删除时把它从所有组里摘掉，组空了就解散。
+    pub fn forget(&mut self, file: &str) {
+        let k = key(file);
+        for group in self.data.groups.iter_mut() {
+            group.members.retain(|m| key(m) != k);
+        }
+        self.data.groups.retain(|g| !g.members.is_empty());
+    }
+
+    /// 把给定文件从**其它**组里摘掉（一个文件只属于一个组）。
+    ///
+    /// `except` 是「别动这个组」——整体重排成员时列表里就是本组的成员，
+    /// 不排除自己的话会被摘空、进而被下面那句 retain 解散，紧接着
+    /// 「组不存在」报错（调一次组内顺序就把组弄没了）。
+    fn detach_except(&mut self, files: &[String], except: Option<&str>) {
+        let drop: std::collections::BTreeSet<String> = files.iter().map(|f| key(f)).collect();
+        if drop.is_empty() {
+            return;
+        }
+        for group in self.data.groups.iter_mut() {
+            if Some(group.id.as_str()) == except {
+                continue;
+            }
+            group.members.retain(|m| !drop.contains(&key(m)));
+        }
+        self.data.groups.retain(|g| {
+            Some(g.id.as_str()) == except || !g.members.is_empty()
+        });
+    }
+
+    fn detach(&mut self, files: &[String]) {
+        self.detach_except(files, None);
+    }
+}
+
+/// 去空、去重（按归一化键），保留原始写法与先后顺序。
+fn dedup_files(files: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let trimmed = file.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(key(trimmed)) {
+            out.push(trimmed.replace('\\', "/"));
+        }
+    }
+    out
+}
+
+fn clean_name(name: &str) -> AppResult<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::other("组名称不能为空"));
+    }
+    if trimmed.chars().count() > 40 {
+        return Err(AppError::other("组名称最多 40 个字"));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("l4d2_groups_{tag}_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn creates_renames_and_disbands_groups() {
+        let dir = temp_dir("crud");
+        let mut store = GroupStore::load(&dir);
+
+        let group = store
+            .create(
+                "  死亡中心  ",
+                &["workshop/1.vpk".into(), "workshop/2.vpk".into()],
+                Some("workshop"),
+                Some("2380405611"),
+            )
+            .unwrap();
+        assert_eq!(group.name, "死亡中心");
+        assert_eq!(group.source, "workshop");
+        assert_eq!(group.collection_id.as_deref(), Some("2380405611"));
+        assert_eq!(group.members.len(), 2);
+
+        assert!(store.create("   ", &[], None, None).is_err());
+
+        // 同一毫秒连建两个不能撞 id
+        let second = store.create("第二组", &["a.vpk".into()], None, None).unwrap();
+        assert_ne!(second.id, group.id);
+
+        store.rename(&group.id, "改了名").unwrap();
+        assert_eq!(store.snapshot().get(&group.id).unwrap().name, "改了名");
+
+        store.save().unwrap();
+        let reloaded = GroupStore::load(&dir);
+        assert_eq!(reloaded.snapshot().groups.len(), 2);
+
+        let released = store.remove(&group.id).unwrap();
+        assert_eq!(released, 2);
+        assert_eq!(store.snapshot().groups.len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_file_belongs_to_at_most_one_group() {
+        let dir = temp_dir("unique");
+        let mut store = GroupStore::load(&dir);
+        let a = store.create("A", &["x.vpk".into(), "y.vpk".into()], None, None).unwrap();
+        let b = store.create("B", &["y.vpk".into()], None, None).unwrap();
+
+        let snap = store.snapshot();
+        // y.vpk 被后建的 B 抢走，A 只剩 x.vpk
+        assert_eq!(snap.get(&a.id).unwrap().members, vec!["x.vpk".to_string()]);
+        assert_eq!(snap.get(&b.id).unwrap().members, vec!["y.vpk".to_string()]);
+        assert_eq!(snap.group_of("y.vpk"), Some(b.id.as_str()));
+
+        // 大小写 / 反斜杠归一之后仍算同一个文件
+        store.add_members(&b.id, &["Y.VPK".into()]).unwrap();
+        assert_eq!(store.snapshot().get(&b.id).unwrap().members.len(), 1);
+        store.add_members(&b.id, &["z\\w.vpk".into()]).unwrap();
+        assert_eq!(store.snapshot().group_of("z/w.vpk"), Some(b.id.as_str()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reordering_members_keeps_the_group() {
+        let dir = temp_dir("set-members");
+        let mut store = GroupStore::load(&dir);
+        let g = store
+            .create("G", &["a.vpk".into(), "b.vpk".into()], None, None)
+            .unwrap();
+
+        // 组内换位：列表里全是本组成员，不能把自己摘空 / 解散
+        store.set_members(&g.id, &["b.vpk".into(), "a.vpk".into()]).unwrap();
+        assert_eq!(
+            store.snapshot().get(&g.id).unwrap().members,
+            vec!["b.vpk".to_string(), "a.vpk".to_string()]
+        );
+
+        // 换成另一批文件：原成员留在库里、只是不在组里了
+        store.set_members(&g.id, &["c.vpk".into()]).unwrap();
+        assert_eq!(store.snapshot().get(&g.id).unwrap().members, vec!["c.vpk".to_string()]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn empty_group_is_disbanded_and_forget_cleans_up() {
+        let dir = temp_dir("forget");
+        let mut store = GroupStore::load(&dir);
+        let g = store.create("G", &["a.vpk".into(), "b.vpk".into()], None, None).unwrap();
+
+        store.remove_members(&g.id, &["a.vpk".into()]).unwrap();
+        assert_eq!(store.snapshot().groups.len(), 1);
+        // 移走最后一个成员 → 空组自动解散
+        store.remove_members(&g.id, &["b.vpk".into()]).unwrap();
+        assert!(store.snapshot().groups.is_empty());
+
+        let g2 = store.create("G2", &["c.vpk".into()], None, None).unwrap();
+        store.forget("c.vpk");
+        assert!(store.snapshot().get(&g2.id).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn duplicate_membership_on_disk_is_collapsed_on_load() {
+        let dir = temp_dir("dirty");
+        std::fs::create_dir_all(dir.join(crate::mods_meta::STATE_DIR)).unwrap();
+        let raw = serde_json::json!({
+            "version": 1,
+            "groups": [
+                { "id": "g1", "name": "一", "members": ["a.vpk", "b.vpk"] },
+                { "id": "g2", "name": "二", "members": ["A.vpk", "c.vpk"] }
+            ]
+        });
+        std::fs::write(
+            dir.join(crate::mods_meta::STATE_DIR).join(GROUPS_FILE),
+            raw.to_string(),
+        )
+        .unwrap();
+
+        let store = GroupStore::load(&dir);
+        let snap = store.snapshot();
+        assert_eq!(snap.groups[1].members, vec!["c.vpk".to_string()]);
+        assert_eq!(snap.group_of("a.vpk"), Some("g1"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

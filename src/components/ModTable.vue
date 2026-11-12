@@ -4,10 +4,11 @@ import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { IMPORT_TAG, translateTag } from "@/tags";
-import type { ModEntry, ModFolder } from "@/types";
+import type { ModEntry, ModFolder, ModGroup } from "@/types";
 import { basename, formatBytes, formatDate, hueOf } from "@/utils";
 import Icon from "./Icon.vue";
 import FolderCover from "./FolderCover.vue";
+import GroupRow from "./GroupRow.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 
 /**
@@ -31,14 +32,40 @@ const props = defineProps<{
   folderCounts?: Record<string, number>;
   /** 每个文件夹里 MOD 的总大小（字节） */
   folderSizes?: Record<string, number>;
+  /** 库里的组（和 MOD 同级，排在文件夹之后、MOD 之前） */
+  groups?: ModGroup[];
+  /** 组 id → 成员条目 */
+  groupMembers?: Record<string, ModEntry[]>;
+  /** 组 id → 总字节数 */
+  groupSizes?: Record<string, number>;
+  /** 当前展开着的组 id */
+  groupExpanded?: string[];
+  /** 文件名 → sha1 */
+  groupSha1?: Record<string, string>;
+  /** 正在补算 sha1 */
+  groupComputing?: boolean;
+  /**
+   * 优先级编辑模式下的「块序列」：`g:<组 id>` 是一整组，其余是 fileName。
+   *
+   * 只在优先级模式传：加载顺序是一串块，组必须站在它**真实的位置**上——普通模式
+   * 下组被提到所有 MOD 前面（那样一眼就能找到），但那不是它的加载位置。
+   */
+  orderKeys?: string[];
 }>();
 
 const emit = defineEmits<{
   (e: "open", mod: ModEntry): void;
   (e: "toggle", mod: ModEntry): void;
   (e: "rename", mod: ModEntry, title: string | null): void;
-  (e: "move", mod: ModEntry, delta: number): void;
-  (e: "reorder", order: string[]): void;
+  /**
+   * 上下移动一块（单个 MOD 或整组）。
+   *
+   * 传的是**块 key**而不是 fileName：组必须整块移动，拆开挪一个成员会把这几个
+   * VPK 在加载顺序里拆散，那正是组要防的事。
+   */
+  (e: "move", key: string, delta: number): void;
+  /** 拖拽后新的块序列（key 同 `orderKeys`） */
+  (e: "reorder", keys: string[]): void;
   (e: "delete", mod: ModEntry): void;
   (e: "update:selected", files: string[]): void;
   /** 右键：父组件据此弹菜单（多选时作用于整批） */
@@ -48,6 +75,16 @@ const emit = defineEmits<{
   (e: "folder-menu", folder: ModFolder, event: MouseEvent): void;
   /** MOD 被拖到文件夹行上：父组件负责写归属 */
   (e: "folder-drop", id: string, event: DragEvent): void;
+  (e: "group-toggle", id: string): void;
+  (e: "group-menu", group: ModGroup, event: MouseEvent): void;
+  (e: "group-rename", group: ModGroup): void;
+  (e: "group-disband", group: ModGroup): void;
+  (e: "group-remove-member", group: ModGroup, mod: ModEntry): void;
+  /** 组内上下移动成员（组内加载顺序） */
+  (e: "group-move-member", group: ModGroup, mod: ModEntry, delta: number): void;
+  /** 整组启用 / 禁用 */
+  (e: "group-toggle-all", group: ModGroup, enabled: boolean): void;
+  (e: "copy", text: string): void;
 }>();
 
 const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
@@ -251,14 +288,14 @@ watch(
   { flush: "post" },
 );
 
-function move(mod: ModEntry, delta: number) {
-  justMoved.value = mod.fileName;
+function move(key: string, delta: number) {
+  justMoved.value = key;
   window.clearTimeout(flashTimer);
   flashTimer = window.setTimeout(() => {
     justMoved.value = null;
   }, 620);
   armFlip();
-  emit("move", mod, delta);
+  emit("move", key, delta);
 }
 
 onBeforeUnmount(() => {
@@ -268,6 +305,61 @@ onBeforeUnmount(() => {
 
 
 const showRank = computed(() => props.priorityMode);
+
+/** 组里有没有文件正在写（整组启停会一个一个写盘） */
+function groupBusy(group: ModGroup): boolean {
+  return (props.groupMembers?.[group.id] ?? []).some((mod) => isBusy(mod.fileName));
+}
+
+/** 块 key → 行号（拖拽排序按下标说话，组占一行） */
+function slotOf(key: string): number {
+  return rows.value.findIndex((row) => row.key === key);
+}
+
+type TableRow =
+  | { key: string; kind: "group"; group: ModGroup }
+  | { key: string; kind: "mod"; mod: ModEntry };
+
+/**
+ * 实际渲染的行序列。
+ *
+ * 普通模式：组排在 MOD 前面（组是个容器，先列出来好找）。
+ * 优先级模式：按块序列交错。一块要么是整组、要么是单个 MOD，**顺序就是加载顺序**，
+ * 组不会再被提到最上面——那样看不出它到底排在第几位。
+ */
+const rows = computed<TableRow[]>(() => {
+  const keys = props.orderKeys ?? [];
+  if (props.priorityMode && keys.length) {
+    const groupById = new Map((props.groups ?? []).map((g) => [g.id, g]));
+    const modByFile = new Map(props.mods.map((m) => [m.fileName, m]));
+    const out: TableRow[] = [];
+    for (const key of keys) {
+      if (key.startsWith("g:")) {
+        const group = groupById.get(key.slice(2));
+        if (group) out.push({ key, kind: "group", group });
+        continue;
+      }
+      const mod = modByFile.get(key);
+      if (mod) out.push({ key, kind: "mod", mod });
+    }
+    return out;
+  }
+  return [
+    ...(props.groups ?? []).map<TableRow>((group) => ({
+      key: `g:${group.id}`,
+      kind: "group",
+      group,
+    })),
+    ...props.mods.map<TableRow>((mod) => ({ key: mod.fileName, kind: "mod", mod })),
+  ];
+});
+
+/** 块在加载顺序里的序号；普通模式下不给（组行那格显示「组」而不是假排名） */
+function rankOfKey(key: string): number | null {
+  if (!props.priorityMode) return null;
+  const index = (props.orderKeys ?? []).indexOf(key);
+  return index < 0 ? null : index;
+}
 
 /* ---------- 拖拽排序（优先级编辑模式下按住行上下拖） ---------- */
 
@@ -289,11 +381,21 @@ function setSelection(files: string[], anchor?: number) {
   if (anchor !== undefined) anchorIndex.value = anchor;
 }
 
-function toggleOne(mod: ModEntry, index: number) {
+/**
+ * 这一行在 `mods` 里的下标。
+ *
+ * 表格渲染的是「块序列」（组占一行、成员不单独出行），行序号和 `mods` 下标不是一回事；
+ * Shift 连选和锚点都按 `mods` 算，否则跨过组行就选歪。
+ */
+function indexOf(mod: ModEntry): number {
+  return props.mods.findIndex((m) => m.fileName === mod.fileName);
+}
+
+function toggleOne(mod: ModEntry) {
   const next = new Set(props.selected ?? []);
   if (next.has(mod.fileName)) next.delete(mod.fileName);
   else next.add(mod.fileName);
-  setSelection([...next], index);
+  setSelection([...next], indexOf(mod));
 }
 
 function selectRange(to: number) {
@@ -314,64 +416,70 @@ function toggleAll() {
   anchorIndex.value = null;
 }
 
-function onRowClick(mod: ModEntry, index: number, event: MouseEvent | KeyboardEvent) {
+function onRowClick(mod: ModEntry, event: MouseEvent | KeyboardEvent) {
   if (event.ctrlKey || event.metaKey) {
-    toggleOne(mod, index);
+    toggleOne(mod);
     return;
   }
   if (event.shiftKey) {
-    selectRange(index);
+    selectRange(indexOf(mod));
     return;
   }
   // 编辑优先级时点行只是在选位置，不该弹详情挡在前面
   if (props.priorityMode) return;
   // 普通点击：清掉多选再打开详情，否则「选了三个再看某一个」会留下旧选择
-  if ((props.selected?.length ?? 0) > 0) setSelection([], index);
+  if ((props.selected?.length ?? 0) > 0) setSelection([], indexOf(mod));
   emit("open", mod);
 }
 
-function onRowMenu(mod: ModEntry, index: number, event: MouseEvent) {
+function onRowMenu(mod: ModEntry, event: MouseEvent) {
   event.preventDefault();
   // 右键没选中的行 = 把选择重置成这一行（资源管理器也是这个行为）
-  if (!isPicked(mod)) setSelection([mod.fileName], index);
+  if (!isPicked(mod)) setSelection([mod.fileName], indexOf(mod));
   emit("menu", mod, event);
 }
 
-function onDragStart(index: number, event: DragEvent) {
-  const mod = props.mods[index];
-  if (event.dataTransfer && mod) {
-    // 拖到文件夹用的是这一份：选了多个就整批搬，没选就搬手上这个
-    const batch = isPicked(mod) && (props.selected?.length ?? 0) > 0 ? props.selected! : [mod.fileName];
+/*
+ * 拖拽排序按「行」算（组占一行、成员不单独出行），所以下标是 `rows` 的下标，
+ * 和以前用 `mods` 下标不是一回事：交错之后两者就对不上了。
+ */
+function onDragStart(slot: number, mod: ModEntry | null, event: DragEvent) {
+  if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData("application/x-saferoom-mods", JSON.stringify(batch));
+    if (mod) {
+      // 拖到文件夹用的是这一份：选了多个就整批搬，没选就搬手上这个
+      const batch =
+        isPicked(mod) && (props.selected?.length ?? 0) > 0 ? props.selected! : [mod.fileName];
+      event.dataTransfer.setData("application/x-saferoom-mods", JSON.stringify(batch));
+    }
     // 某些 WebView 不设 text/plain 就不给拖
-    event.dataTransfer.setData("text/plain", String(index));
+    event.dataTransfer.setData("text/plain", String(slot));
   }
   // 排序只在优先级编辑模式里做；其余情况这次拖动是「拖去文件夹」
   if (!props.dragEnabled) return;
-  dragIndex.value = index;
+  dragIndex.value = slot;
   dropIndex.value = null;
 }
 
-function onDragOver(index: number, event: DragEvent) {
+function onDragOver(slot: number, event: DragEvent) {
   if (!props.dragEnabled || dragIndex.value === null) return;
   event.preventDefault();
   if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
-  if (dropIndex.value !== index) dropIndex.value = index;
+  if (dropIndex.value !== slot) dropIndex.value = slot;
 }
 
-function onDrop(index: number, event: DragEvent) {
+function onDrop(slot: number, event: DragEvent) {
   if (!props.dragEnabled) return;
   event.preventDefault();
   const from = dragIndex.value;
   dragIndex.value = null;
   dropIndex.value = null;
-  if (from === null || from === index) return;
-  const order = props.mods.map((m) => m.fileName);
-  const [moved] = order.splice(from, 1);
-  order.splice(index, 0, moved);
+  if (from === null || from === slot) return;
+  const keys = rows.value.map((row) => row.key);
+  const [moved] = keys.splice(from, 1);
+  keys.splice(slot, 0, moved);
   armFlip();
-  emit("reorder", order);
+  emit("reorder", keys);
 }
 
 function onDragEnd() {
@@ -460,166 +568,209 @@ function onFolderDrop(id: string, event: DragEvent) {
       </div>
     </div>
 
-    <!-- data-file 是交换动画的抓手：脚本按它在两次渲染之间对位置 -->
-    <div
-      v-for="(mod, index) in mods"
-      :key="mod.fileName"
-      :data-file="mod.fileName"
-      class="row"
-      :class="{
-        off: !mod.enabled,
-        invalid: !mod.valid,
-        editing: editingName === mod.fileName,
-        draggable: dragEnabled,
-        dragging: dragIndex === index,
-        'drop-target': dropIndex === index && dragIndex !== index,
-        moved: justMoved === mod.fileName,
-        picked: isPicked(mod),
-      }"
-      :draggable="editingName !== mod.fileName"
-      tabindex="0"
-      role="button"
-      :aria-label="displayTitle(mod)"
-      @click="onRowClick(mod, index, $event)"
-      @keydown.enter.prevent="onRowClick(mod, index, $event)"
-      @contextmenu="onRowMenu(mod, index, $event)"
-      @dragstart="onDragStart(index, $event)"
-      @dragover="onDragOver(index, $event)"
-      @drop="onDrop(index, $event)"
-      @dragend="onDragEnd"
-    >
+    <!-- 行序列：组和单个 MOD 都是加载顺序里的一块。
+         普通模式下先列组、再列 MOD；优先级编辑模式下按 `orderKeys` 交错排，
+         组整块移动——它不是一个成员一个成员地插进顺序里的。 -->
+    <template v-for="row in rows" :key="row.key">
+      <GroupRow
+        v-if="row.kind === 'group'"
+        :group="row.group"
+        :members="groupMembers?.[row.group.id] ?? []"
+        :expanded="(groupExpanded ?? []).includes(row.group.id)"
+        :sha1="groupSha1 ?? {}"
+        :computing="!!groupComputing && (groupExpanded ?? []).includes(row.group.id)"
+        :total-bytes="groupSizes?.[row.group.id] ?? 0"
+        :rank="rankOfKey(row.key)"
+        :busy="groupBusy(row.group)"
+        :can-up="rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) > 0"
+        :can-down="
+          rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) < (orderKeys?.length ?? 0) - 1
+        "
+        @toggle="emit('group-toggle', row.group.id)"
+        @menu="emit('group-menu', row.group, $event)"
+        @rename="emit('group-rename', row.group)"
+        @disband="emit('group-disband', row.group)"
+        @move="move(row.key, $event)"
+        @open="emit('open', $event)"
+        @remove-member="emit('group-remove-member', row.group, $event)"
+        @move-member="(mod, delta) => emit('group-move-member', row.group, mod, delta)"
+        @toggle-all="(enabled) => emit('group-toggle-all', row.group, enabled)"
+        @copy="emit('copy', $event)"
+      />
+
+      <!-- data-file 是交换动画的抓手：脚本按它在两次渲染之间对位置 -->
+      <div
+        v-else
+        :key="row.mod.fileName"
+        :data-file="row.mod.fileName"
+        class="row"
+        :class="{
+          off: !row.mod.enabled,
+          invalid: !row.mod.valid,
+          editing: editingName === row.mod.fileName,
+          draggable: dragEnabled,
+          dragging: dragIndex === slotOf(row.key),
+          'drop-target': dropIndex === slotOf(row.key) && dragIndex !== slotOf(row.key),
+          moved: justMoved === row.key,
+          picked: isPicked(row.mod),
+        }"
+        :draggable="editingName !== row.mod.fileName"
+        tabindex="0"
+        role="button"
+        :aria-label="displayTitle(row.mod)"
+        @click="onRowClick(row.mod, $event)"
+        @keydown.enter.prevent="onRowClick(row.mod, $event)"
+        @contextmenu="onRowMenu(row.mod, $event)"
+        @dragstart="onDragStart(slotOf(row.key), row.mod, $event)"
+        @dragover="onDragOver(slotOf(row.key), $event)"
+        @drop="onDrop(slotOf(row.key), $event)"
+        @dragend="onDragEnd"
+      >
       <div class="cell col-pick" @click.stop>
         <input
           type="checkbox"
           class="pick-box"
-          :checked="isPicked(mod)"
-          :aria-label="`选择 ${displayTitle(mod)}`"
-          @change="toggleOne(mod, index)"
+          :checked="isPicked(row.mod)"
+          :aria-label="`选择 ${displayTitle(row.mod)}`"
+          @change="toggleOne(row.mod)"
         />
       </div>
 
       <!-- 名称 + 作者 -->
       <div class="cell name-cell">
-        <span class="cover" :style="coverStyle(mod)">
+        <span class="cover" :style="coverStyle(row.mod)">
           <img
-            v-if="covers[mod.fileName]"
-            :src="covers[mod.fileName]!"
-            :alt="displayTitle(mod)"
+            v-if="covers[row.mod.fileName]"
+            :src="covers[row.mod.fileName]!"
+            :alt="displayTitle(row.mod)"
             loading="lazy"
             draggable="false"
           />
-          <span v-else class="cover-initial">{{ initialOf(mod) }}</span>
+          <span v-else class="cover-initial">{{ initialOf(row.mod) }}</span>
         </span>
 
         <span class="name-text">
           <span class="name-line">
             <input
-              v-if="editingName === mod.fileName"
+              v-if="editingName === row.mod.fileName"
               v-model="draft"
               class="rename-input"
               spellcheck="false"
               @click.stop
-              @keydown.enter.stop.prevent="commitRename(mod)"
+              @keydown.enter.stop.prevent="commitRename(row.mod)"
               @keydown.esc.stop.prevent="cancelRename()"
-              @blur="commitRename(mod)"
+              @blur="commitRename(row.mod)"
             />
             <template v-else>
-              <span class="name" :title="displayTitle(mod)">{{ displayTitle(mod) }}</span>
-              <span v-if="mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
+              <span class="name" :title="displayTitle(row.mod)">{{ displayTitle(row.mod) }}</span>
+              <span v-if="row.mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
               <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
-              <span v-if="mod.isWorkshop" class="mini workshop">WORKSHOP</span>
-              <span v-else-if="isLocalImport(mod)" class="mini local" title="从本地文件导入的 MOD">
+              <span v-if="row.mod.isWorkshop" class="mini workshop">WORKSHOP</span>
+              <span v-else-if="isLocalImport(row.mod)" class="mini local" title="从本地文件导入的 MOD">
                 本地导入
               </span>
-              <span v-if="!mod.valid" class="mini danger">无法解析</span>
+              <span v-if="row.mod.versions > 1" class="mini many" :title="`库里还有同名的其它版本（共 ${row.mod.versions} 份）`">
+                多版本
+              </span>
+              <span v-if="row.mod.groupId" class="mini group-of" title="属于一个组：这些 VPK 必须一起用">
+                组
+              </span>
+              <span v-if="!row.mod.valid" class="mini danger">无法解析</span>
             </template>
           </span>
           <span class="name-sub">
-            <template v-if="authorOf(mod)">
+            <template v-if="authorOf(row.mod)">
               <Icon name="user" :size="10" />
-              <span class="ellipsis" :title="authorOf(mod) || ''">{{ authorOf(mod) }}</span>
+              <span class="ellipsis" :title="authorOf(row.mod) || ''">{{ authorOf(row.mod) }}</span>
             </template>
             <!-- 工坊 MOD 显示「发表时间」：本地文件的修改时间会被下载/复制改掉，不能代表出品时间 -->
-            <template v-if="mod.publishedAt">
-              <span v-if="authorOf(mod)" class="dot">·</span>
+            <template v-if="row.mod.publishedAt">
+              <span v-if="authorOf(row.mod)" class="dot">·</span>
               <Icon name="clock" :size="10" />
-              <span :title="`工坊发表时间：${formatDate(mod.publishedAt)}`">
-                {{ formatDate(mod.publishedAt) }}
+              <span :title="`工坊发表时间：${formatDate(row.mod.publishedAt)}`">
+                {{ formatDate(row.mod.publishedAt) }}
               </span>
             </template>
-            <template v-if="mod.customTitle && originalTitle(mod)">
-              <span v-if="authorOf(mod) || mod.publishedAt" class="dot">·</span>
-              <span class="ellipsis original" :title="originalTitle(mod)">原名 {{ originalTitle(mod) }}</span>
+            <template v-if="row.mod.customTitle && originalTitle(row.mod)">
+              <span v-if="authorOf(row.mod) || row.mod.publishedAt" class="dot">·</span>
+              <span class="ellipsis original" :title="originalTitle(row.mod)">原名 {{ originalTitle(row.mod) }}</span>
             </template>
           </span>
         </span>
       </div>
 
       <!-- 体积 -->
-      <div class="cell col-size num">{{ formatBytes(mod.sizeBytes) }}</div>
+      <div class="cell col-size num">{{ formatBytes(row.mod.sizeBytes) }}</div>
 
       <!-- 标签（来源标签「本地导入」不在这儿，它跟 WORKSHOP 一起挂在名字后面） -->
       <div class="cell col-tags">
         <div class="tag-wrap">
-          <span v-for="tag in tagsOf(mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+          <span v-for="tag in tagsOf(row.mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
             {{ tag.label }}
           </span>
           <span
-            v-if="tagsOf(mod).length > 2"
+            v-if="tagsOf(row.mod).length > 2"
             class="tag more"
-            :title="tagsOf(mod).slice(2).map((t) => t.label).join('、')"
+            :title="tagsOf(row.mod).slice(2).map((t) => t.label).join('、')"
           >
-            +{{ tagsOf(mod).length - 2 }}
+            +{{ tagsOf(row.mod).length - 2 }}
           </span>
-          <span v-if="!tagsOf(mod).length" class="faint">—</span>
+          <span v-if="!tagsOf(row.mod).length" class="faint">—</span>
         </div>
       </div>
 
       <!-- 状态 -->
       <div class="cell col-state" @click.stop>
-        <span class="state" :class="{ on: mod.enabled }">{{ mod.enabled ? "已启用" : "已禁用" }}</span>
-        <ToggleSwitch :model-value="mod.enabled" :busy="isBusy(mod.fileName)" @update:model-value="emit('toggle', mod)" />
+        <span class="state" :class="{ on: row.mod.enabled }">{{ row.mod.enabled ? "已启用" : "已禁用" }}</span>
+        <ToggleSwitch
+          :model-value="row.mod.enabled"
+          :busy="isBusy(row.mod.fileName)"
+          :disabled="!!row.mod.groupId"
+          :title="row.mod.groupId ? '属于组：跟着整组一起启用 / 禁用' : undefined"
+          @update:model-value="emit('toggle', row.mod)"
+        />
       </div>
 
-      <!-- 加载顺序 -->
+      <!-- 加载顺序：编辑模式下按「行」算（组占一行、成员不单独出行） -->
       <div class="cell col-rank" @click.stop>
         <div v-if="showRank" class="rank-ctrl">
-          <span class="rank-num">{{ rankOf(mod) === null ? "—" : rankOf(mod)! + 1 }}</span>
+          <span class="rank-num">{{ (rankOfKey(row.key) ?? 0) + 1 }}</span>
           <button
             class="rank-btn"
             title="提高加载优先级（前移）"
-            :disabled="index === 0"
-            @click="move(mod, -1)"
+            :disabled="(rankOfKey(row.key) ?? 0) <= 0"
+            @click="move(row.key, -1)"
           >
             <Icon name="arrowUp" :size="12" />
           </button>
           <button
             class="rank-btn"
             title="降低加载优先级（后移）"
-            :disabled="index === mods.length - 1"
-            @click="move(mod, 1)"
+            :disabled="(rankOfKey(row.key) ?? 0) >= (orderKeys?.length ?? 0) - 1"
+            @click="move(row.key, 1)"
           >
             <Icon name="arrowDown" :size="12" />
           </button>
         </div>
         <span v-else class="rank-plain">
-          {{ rankOf(mod) === null ? "默认" : `#${rankOf(mod)! + 1}` }}
+          {{ rankOf(row.mod) === null ? "—" : `#${rankOf(row.mod)! + 1}` }}
         </span>
       </div>
 
       <!-- 操作 -->
       <div class="cell col-act" @click.stop>
-        <button class="icon-btn" title="重命名" @click="startRename(mod)">
+        <button class="icon-btn" title="重命名" @click="startRename(row.mod)">
           <Icon name="pencil" :size="15" />
         </button>
-        <button class="icon-btn" title="查看详情" @click="emit('open', mod)">
+        <button class="icon-btn" title="查看详情" @click="emit('open', row.mod)">
           <Icon name="info" :size="15" />
         </button>
-        <button class="icon-btn danger" title="删除" @click="emit('delete', mod)">
+        <button class="icon-btn danger" title="删除" @click="emit('delete', row.mod)">
           <Icon name="trash" :size="15" />
         </button>
       </div>
     </div>
+    </template>
   </div>
 </template>
 
@@ -1034,6 +1185,24 @@ function onFolderDrop(id: string, event: DragEvent) {
   background: var(--fill-soft);
   border-color: var(--border-strong);
   letter-spacing: 0;
+}
+
+/* 组：说的是「这个 VPK 不能单独用」，用强调色，和来源标签区分开 */
+.mini.group-of {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  letter-spacing: 0;
+  font-weight: 600;
+}
+
+/* 多：同一 MOD 在库里有多份（多版本），提醒去详情里挑一份启用的 */
+.mini.many {
+  color: var(--text-2);
+  background: var(--fill-soft);
+  border-color: var(--border-strong);
+  letter-spacing: 0;
+  font-weight: 600;
 }
 
 .ellipsis {

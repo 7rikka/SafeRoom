@@ -1,0 +1,382 @@
+<script setup lang="ts">
+import { computed } from "vue";
+import GroupDetail from "./GroupDetail.vue";
+import Icon from "./Icon.vue";
+import ToggleSwitch from "./ToggleSwitch.vue";
+import { formatBytes } from "@/utils";
+import type { ModEntry, ModGroup } from "@/types";
+
+/**
+ * 表格视图里的一行「组」。
+ *
+ * 故意做得和 MOD 行同一副骨架（同样的 grid 列、同样的 min-height），因为组在库
+ * 里就是和单个 MOD 同级的一个条目——它同样能整体加入清单、整体启用。区别只有
+ * 两处：缩略图换成一个包（这几个文件合起来才算一个 MOD），展开后是成员明细，
+ * 而不是打开详情抽屉。
+ *
+ * 两个根节点：第一是组行本身，第二是展开出来的明细行（跨满整行）。
+ */
+const props = defineProps<{
+  group: ModGroup;
+  members: ModEntry[];
+  expanded: boolean;
+  sha1: Record<string, string>;
+  computing: boolean;
+  totalBytes: number;
+  /**
+   * 这个组在加载顺序里的位置（0 起）。`null` = 当前不是按加载顺序看，
+   * 那格就还显示「组」而不是一个假的排名。
+   */
+  rank?: number | null;
+  canUp?: boolean;
+  canDown?: boolean;
+  /** 整组启停正在写盘 */
+  busy?: boolean;
+}>();
+
+const emit = defineEmits<{
+  (e: "toggle"): void;
+  (e: "rename"): void;
+  (e: "disband"): void;
+  (e: "menu", event: MouseEvent): void;
+  (e: "open", mod: ModEntry): void;
+  (e: "remove-member", mod: ModEntry): void;
+  (e: "copy", text: string): void;
+  /** 整组上移 / 下移一格（成员不能拆开单独挪） */
+  (e: "move", delta: number): void;
+  /** 组内上移 / 下移一个成员（组内加载顺序） */
+  (e: "move-member", mod: ModEntry, delta: number): void;
+  /**
+   * 整组启用 / 禁用。
+   *
+   * 组成员不能单独开关：几个 VPK 合起来才算一个 MOD，只开其中一半等于装了个
+   * 残缺的 MOD（分包地图缺一块会直接报错）。所以组行的开关就是这一组的开关。
+   */
+  (e: "toggle-all", enabled: boolean): void;
+}>();
+
+function moveMember(mod: ModEntry, delta: number) {
+  emit("move-member", mod, delta);
+}
+
+const enabledCount = computed(() => props.members.filter((m) => m.enabled).length);
+/** 全开会显示为「开」；只要缺一个就是关，点一下把整组打开 */
+const allEnabled = computed(() => props.members.length > 0 && enabledCount.value === props.members.length);
+</script>
+
+<template>
+  <div
+    class="row group-row"
+    :class="{ open: expanded }"
+    tabindex="0"
+    role="button"
+    :aria-expanded="expanded"
+    :aria-label="`组 ${group.name}`"
+    :title="`${group.name} · 点开看组内每个文件，右键有更多操作`"
+    @click="emit('toggle')"
+    @keydown.enter.prevent="emit('toggle')"
+    @contextmenu="emit('menu', $event)"
+  >
+    <div class="cell col-pick" />
+
+    <div class="cell name-cell">
+      <span class="cover group-box">
+        <Icon name="package" :size="16" />
+      </span>
+      <span class="name-text">
+        <span class="name-line">
+          <span class="name" :title="group.name">{{ group.name }}</span>
+          <span class="mini group-tag" title="组：这些 VPK 必须一起用">组</span>
+        </span>
+        <span class="name-sub">
+          <span>{{ members.length }} 个文件</span>
+          <template v-if="totalBytes">
+            <span class="dot">·</span>
+            <span>{{ formatBytes(totalBytes) }}</span>
+          </template>
+          <template v-if="group.source === 'workshop'">
+            <span class="dot">·</span>
+            <span>工坊合集</span>
+          </template>
+        </span>
+      </span>
+    </div>
+
+    <div class="cell col-size num">{{ formatBytes(totalBytes) }}</div>
+    <div class="cell col-tags">
+      <span class="faint">—</span>
+    </div>
+    <div class="cell col-state" @click.stop>
+      <span class="g-state">{{ enabledCount }}/{{ members.length }} 启用</span>
+      <ToggleSwitch
+        :model-value="allEnabled"
+        :busy="!!busy"
+        @update:model-value="emit('toggle-all', $event)"
+      />
+    </div>
+    <!-- 加载顺序：整组占一格。上移/下移把这一整块连同成员一起挪，
+         组内成员的先后由展开后的明细里调 -->
+    <div class="cell col-rank" @click.stop>
+      <div v-if="rank !== null && rank !== undefined" class="rank-ctrl">
+        <span class="rank-num">{{ rank + 1 }}</span>
+        <button
+          class="rank-btn"
+          title="整组上移（提高加载优先级）"
+          :disabled="canUp === false"
+          @click="emit('move', -1)"
+        >
+          <Icon name="arrowUp" :size="12" />
+        </button>
+        <button
+          class="rank-btn"
+          title="整组下移（降低加载优先级）"
+          :disabled="canDown === false"
+          @click="emit('move', 1)"
+        >
+          <Icon name="arrowDown" :size="12" />
+        </button>
+      </div>
+      <span v-else class="rank-plain" :title="`组内 ${members.length} 个文件连续加载`">组</span>
+    </div>
+    <div class="cell col-act" @click.stop>
+      <button class="icon-btn always" :title="expanded ? '收起成员' : '展开成员'" @click="emit('toggle')">
+        <Icon name="chevronRight" :size="15" />
+      </button>
+      <button class="icon-btn always" title="重命名组" @click="emit('rename')">
+        <Icon name="pencil" :size="14" />
+      </button>
+      <button class="icon-btn always danger" title="解散组（不动 vpk 文件）" @click="emit('disband')">
+        <Icon name="trash" :size="14" />
+      </button>
+    </div>
+  </div>
+
+  <div v-if="expanded" class="row group-expand">
+    <GroupDetail
+      :group="group"
+      :members="members"
+      :sha1="sha1"
+      :computing="computing"
+      @open="emit('open', $event)"
+      @remove-member="emit('remove-member', $event)"
+      @move-member="moveMember"
+      @copy="emit('copy', $event)"
+    />
+  </div>
+</template>
+
+<style scoped>
+.row {
+  display: grid;
+  grid-template-columns: var(--cols);
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  min-height: 48px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--panel-2);
+  cursor: pointer;
+  outline: none;
+  transition: background 0.13s;
+}
+
+.row:hover {
+  background: var(--hover);
+}
+
+.cell {
+  min-width: 0;
+}
+
+.col-pick {
+  display: grid;
+  place-items: center;
+}
+
+.name-cell {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+/* 组图标：和文件夹卡一个语言（强调色淡底），但图标是「包」不是文件夹——
+   文件夹是分类，组是「一整套」 */
+.cover.group-box {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  color: var(--accent);
+}
+
+.name-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.name-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.name-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot {
+  opacity: 0.5;
+}
+
+.mini.group-tag {
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
+.col-size {
+  text-align: left;
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.col-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.g-state {
+  font-size: 10.5px;
+  color: var(--text-3);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--fill-soft);
+}
+
+.rank-plain {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+/* 和 MOD 行那套上下箭头长得一样：两处都是「加载顺序」，样式不该有第二套 */
+.rank-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.rank-num {
+  min-width: 16px;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.rank-btn {
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.rank-btn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.rank-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.col-act {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+/* 组的操作按钮常显：组没有「悬停才出现操作」的必要，它本来就是个容器 */
+.icon-btn.always {
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.icon-btn.always:hover {
+  color: var(--text);
+  background: var(--panel);
+  border-color: var(--border);
+}
+
+.icon-btn.always.danger:hover {
+  color: var(--danger-text, #c0392b);
+}
+
+.group-row.open .icon-btn:first-child {
+  transform: rotate(90deg);
+}
+
+/* 展开的明细：跨满整行，底色压暗一档表示这是组的内部 */
+.group-expand {
+  display: block;
+  min-height: 0;
+  padding: 10px 14px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line-soft);
+  cursor: default;
+}
+
+.group-expand:hover {
+  background: var(--panel);
+}
+
+.faint {
+  color: var(--text-3);
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+}
+</style>

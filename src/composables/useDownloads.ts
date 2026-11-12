@@ -51,7 +51,16 @@ function merge(task: DownloadTask) {
 }
 
 /** 还在队列里的状态。暂停也算「没结束」——它占着库里的半成品 */
-const activeStatus = ["queued", "resolving", "downloading", "copying", "verifying", "paused"];
+const activeStatus = [
+  "queued",
+  "resolving",
+  "downloading",
+  "copying",
+  "verifying",
+  "paused",
+  // grouping：组任务的壳，子任务还在跑，得继续轮询
+  "grouping",
+];
 
 function ensurePolling() {
   const hasActive = tasks.value.some((t) => activeStatus.includes(t.status));
@@ -218,26 +227,37 @@ export function useDownloads() {
     }
   }
 
-  const active = computed(() => tasks.value.filter((t) => activeStatus.includes(t.status)));
+  /**
+   * 顶层任务：组任务本身留下，它拆出去的子任务不算。
+   *
+   * 子任务是实现细节（每件物品一条，为了复用单件下载/续传逻辑），
+   * 界面上只该看到「一个组任务 · N 个文件」这一条。
+   */
+  const topLevel = computed(() => tasks.value.filter((t) => !t.parent));
+
+  const active = computed(() => topLevel.value.filter((t) => activeStatus.includes(t.status)));
   /** 「当前在动的那条」——暂停的不算，否则概况栏会把它当成正在下载 */
   const running = computed(
     () =>
-      tasks.value.find((t) =>
-        ["queued", "resolving", "downloading", "copying", "verifying"].includes(t.status),
+      topLevel.value.find((t) =>
+        ["queued", "resolving", "downloading", "copying", "verifying", "grouping"].includes(
+          t.status,
+        ),
       ) ?? null,
   );
-  const history = computed(() => tasks.value.filter((t) => !activeStatus.includes(t.status)));
-  const paused = computed(() => tasks.value.filter((t) => t.status === "paused"));
+  const history = computed(() => topLevel.value.filter((t) => !activeStatus.includes(t.status)));
+  const paused = computed(() => topLevel.value.filter((t) => t.status === "paused"));
   /** 真正在动（排队/解析/下载/复制）的条数，用来决定「全部暂停」能不能点 */
   const moving = computed(
     () =>
-      tasks.value.filter((t) =>
+      topLevel.value.filter((t) =>
         ["queued", "resolving", "downloading", "copying", "verifying"].includes(t.status),
       ).length,
   );
 
   return {
     tasks,
+    topLevel,
     active,
     running,
     history,

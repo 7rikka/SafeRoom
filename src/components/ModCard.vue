@@ -145,12 +145,19 @@ watch(() => props.mod.fileName, loadImage);
 
       <div class="thumb-shade" v-if="image" />
 
-      <span v-if="mod.isWorkshop" class="badge workshop">WORKSHOP</span>
+      <!-- 徽章排一行：以前每个都是 absolute top-left，同时出现会互相盖住 -->
+      <div class="badge-row">
+        <!-- 来源标签：工坊 / 本地导入同级，同一位置、同一配色 -->
+        <span v-if="mod.isWorkshop" class="badge workshop">WORKSHOP</span>
+        <span v-else-if="isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
+        <span v-if="mod.groupId" class="badge group-of" title="属于一个组：这些 VPK 必须一起用">组</span>
+        <span v-if="mod.versions > 1" class="badge many" :title="`库里还有同名的其它版本（共 ${mod.versions} 份）`">
+          多版本
+        </span>
+      </div>
       <span v-if="!mod.valid" class="badge broken">
         <Icon name="alert" :size="11" /> 无法解析
       </span>
-      <!-- 来源标签：工坊 / 本地导入同级，位置和配色都对齐 WORKSHOP -->
-      <span v-if="!mod.isWorkshop && isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
 
       <div class="thumb-actions" @click.stop>
         <ToggleSwitch :model-value="mod.enabled" :busy="busy" @update:model-value="$emit('toggle')" />
@@ -287,6 +294,22 @@ watch(() => props.mod.fileName, loadImage);
   pointer-events: none;
 }
 
+/* 左上角一组徽章：排成一行，装不下就换行，不再互相覆盖 */
+.badge-row {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: calc(100% - 84px);
+  pointer-events: none;
+}
+
+.badge-row .badge {
+  position: static;
+}
+
 .badge {
   position: absolute;
   top: 8px;
@@ -323,6 +346,22 @@ watch(() => props.mod.fileName, loadImage);
 
 /* 本地导入：和 WORKSHOP 抢同一个左上角，两者互斥（工坊物品不会被标成本地导入） */
 .badge.local {
+  letter-spacing: 0;
+  background: var(--img-badge-bg);
+  border-color: var(--img-badge-border);
+  color: var(--img-badge-text);
+}
+
+/* 组：强调色，和来源标签区分开——它说的是「不能单独用」，不是「从哪来的」 */
+.badge.group-of {
+  letter-spacing: 0;
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
+/* 多：同名多版本，提醒去详情里挑一份启用的 */
+.badge.many {
   letter-spacing: 0;
   background: var(--img-badge-bg);
   border-color: var(--img-badge-border);

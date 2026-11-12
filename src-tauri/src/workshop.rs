@@ -1494,6 +1494,19 @@ fn desc_cache() -> &'static Mutex<HashMap<String, (Instant, PageDesc)>> {
 /// 下载完成和「补全信息」都用它把工坊元数据落到 `meta.json`。
 /// 标签只能来自这里：绝大多数 MOD 的 addoninfo 没有 `addonTags`，
 /// 不存这一份，列表的「标签」列永远是空的。
+/// 工坊侧「这一件现在是什么版本」：最后更新时间 + 文件大小（都是毫秒 / 字节）。
+///
+/// 检查更新只需要这两个数，所以**不抓网页**（`item_meta` 会去 scrape_page，
+/// 一个物品一次要几百毫秒到几秒，几十个 MOD 排队检查根本受不了）。
+pub fn remote_stamp(id: &str, settings: &Settings) -> AppResult<(u64, u64)> {
+    let detail = detail_json(id, settings)?;
+    // 接口给的是秒，库内一律用毫秒
+    let updated = num(&detail, "time_updated").saturating_mul(1000);
+    // `file_size` 是**字符串**（"9052331"），直接 as_u64 会永远拿到 0
+    let size = num(&detail, "file_size");
+    Ok((updated, size))
+}
+
 pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     let detail = detail_json(id, settings)?;
     let creator = detail

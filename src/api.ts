@@ -11,10 +11,12 @@ import type {
   DeeplinkNotice,
   DeeplinkStatus,
   DownloadTask,
+  GroupDownloadItem,
   DroppedFile,
   EnqueueResult,
   FoldersFile,
   GameLocation,
+  GroupsFile,
   ImportReport,
   InstallMode,
   InstallResult,
@@ -25,11 +27,13 @@ import type {
   ModEntry,
   ModDetail,
   ModList,
+  ModUpdate,
   OrderSaveResult,
   PageDesc,
   ProbeResult,
   SavedImage,
   ScanResult,
+  Sha1Result,
   ServerDetail,
   ServerFilters,
   ServerInfo,
@@ -661,6 +665,90 @@ export const api = {
       () => mockApi.assignFolder(files, folderId),
     ),
 
+  /* ---- MOD 版本 / 检查更新 ---- */
+
+  /** 检查工坊来源的 MOD 有没有新版（只打接口，不下载） */
+  checkUpdates: (libraryId?: string | null) =>
+    call<ModUpdate[]>("mods_check_updates", { libraryId: libraryId ?? null }, () =>
+      mockApi.checkUpdates(),
+    ),
+
+  /** 下载新版并保留旧版（旧文件改名成 `<id>_v1.vpk`） */
+  modUpdateDownload: (payload: {
+    libraryId?: string | null;
+    workshopId: string;
+    title?: string | null;
+    thumb?: string | null;
+  }) =>
+    call<EnqueueResult>(
+      "mod_update_download",
+      {
+        libraryId: payload.libraryId ?? null,
+        workshopId: payload.workshopId,
+        title: payload.title ?? null,
+        thumb: payload.thumb ?? null,
+      },
+      () =>
+        mockApi.modUpdateDownload(payload.workshopId, payload.title ?? null, payload.thumb ?? null),
+    ),
+
+  /* ---- MOD 库「组」（几个 VPK 合起来才算一个 MOD） ---- */
+  groupsLoad: (libraryId?: string | null) =>
+    call<GroupsFile>("groups_load", { libraryId: libraryId ?? null }, () =>
+      mockApi.groupsLoad(),
+    ),
+
+  groupCreate: (
+    libraryId: string | null | undefined,
+    name: string,
+    files: string[],
+    opts?: { source?: "workshop" | "manual"; collectionId?: string | null },
+  ) =>
+    call<GroupsFile>(
+      "group_create",
+      {
+        libraryId: libraryId ?? null,
+        name,
+        files,
+        source: opts?.source ?? null,
+        collectionId: opts?.collectionId ?? null,
+      },
+      () => mockApi.groupCreate(name, files),
+    ),
+
+  groupRename: (libraryId: string | null | undefined, id: string, name: string) =>
+    call<GroupsFile>("group_rename", { libraryId: libraryId ?? null, id, name }, () =>
+      mockApi.groupRename(id, name),
+    ),
+
+  /** 解散组：只删记录，库里的 vpk 不动 */
+  groupDelete: (libraryId: string | null | undefined, id: string) =>
+    call<GroupsFile>("group_delete", { libraryId: libraryId ?? null, id }, () =>
+      mockApi.groupDelete(id),
+    ),
+
+  groupAddMembers: (libraryId: string | null | undefined, id: string, files: string[]) =>
+    call<GroupsFile>("group_add_members", { libraryId: libraryId ?? null, id, files }, () =>
+      mockApi.groupAddMembers(id, files),
+    ),
+
+  groupRemoveMembers: (libraryId: string | null | undefined, id: string, files: string[]) =>
+    call<GroupsFile>("group_remove_members", { libraryId: libraryId ?? null, id, files }, () =>
+      mockApi.groupRemoveMembers(id, files),
+    ),
+
+  /** 整体替换成员，顺序即加载顺序 */
+  groupSetMembers: (libraryId: string | null | undefined, id: string, files: string[]) =>
+    call<GroupsFile>("group_set_members", { libraryId: libraryId ?? null, id, files }, () =>
+      mockApi.groupSetMembers(id, files),
+    ),
+
+  /** 算 sha1 并缓存到各自目录的 meta.json */
+  modsSha1: (libraryId: string | null | undefined, files: string[]) =>
+    call<Sha1Result[]>("mods_sha1", { libraryId: libraryId ?? null, files }, () =>
+      mockApi.modsSha1(files),
+    ),
+
   /* ---- 拖入 VPK 导入 ---- */
   importProbe: (libraryId: string | null | undefined, paths: string[]) =>
     call<DroppedFile[]>("import_probe", { libraryId: libraryId ?? null, paths }, () =>
@@ -820,6 +908,38 @@ export const api = {
         thumb: payload.thumb ?? null,
       },
       () => mockApi.downloadAdd(payload),
+    ),
+
+  /** 把工坊合集当「组」整体下载：队列里只多一条组任务 */
+  downloadGroupAdd: (payload: {
+    libraryId?: string | null;
+    name: string;
+    collectionId?: string | null;
+    items: GroupDownloadItem[];
+  }) =>
+    call<EnqueueResult>(
+      "download_group_add",
+      {
+        libraryId: payload.libraryId ?? null,
+        name: payload.name,
+        collectionId: payload.collectionId ?? null,
+        items: payload.items.map((item) => ({
+          workshopId: item.workshopId,
+          title: item.title,
+          thumb: item.thumb ?? null,
+          bytesTotal: item.bytesTotal ?? 0,
+        })),
+      },
+      () =>
+        mockApi.downloadGroupAdd({
+          name: payload.name,
+          items: payload.items.map((item) => ({
+            workshopId: item.workshopId,
+            title: item.title,
+            thumb: item.thumb ?? null,
+            bytesTotal: item.bytesTotal ?? 0,
+          })),
+        }),
     ),
 
   downloads: () => call<DownloadTask[]>("download_list", undefined, mockApi.downloads),

@@ -74,6 +74,11 @@ pub struct ModMeta {
     /// 拆包分析结果（懒加载，点开详情时才生成）
     pub analysis: Option<ModAnalysis>,
     pub added_at: Option<u64>,
+    /// 工坊侧「这一件是什么版本」的基线（`time_updated`，毫秒）。
+    ///
+    /// 检查更新就是拿它和接口上的现值比。下载新版后不更新它也没关系——
+    /// 下次检查会照旧报「有新版」，直到用户真的把新版下下来（那时重新写基线）。
+    pub workshop_updated: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -174,6 +179,10 @@ impl MetaStore {
         self.entry_mut(name).published_at = at;
     }
 
+    pub fn set_workshop_updated(&mut self, name: &str, at: Option<u64>) {
+        self.entry_mut(name).workshop_updated = at;
+    }
+
     pub fn set_workshop_description(&mut self, name: &str, desc: Option<String>) {
         let value = desc
             .map(|d| d.trim().to_string())
@@ -220,6 +229,74 @@ impl MetaStore {
         ranked.into_iter().map(|(_, n)| n).collect()
     }
 
+    /// 给还没排过位置的条目补一个（追加到末尾），返回有没有改动。
+    ///
+    /// 顺序表是「按需生成」的历史遗留：老库里只有用户动过的那几个有 rank，
+    /// 其余全是 None——界面那一列就一堆「默认」，`addonlist.txt` 里也排不出来。
+    /// 扫描时补全一次，从此全库都是 1..N 的完整顺序。
+    pub fn complete_order(&mut self, names: &[String]) -> bool {
+        let mut seen: std::collections::BTreeSet<String> =
+            self.data.order.iter().map(|n| key(n)).collect();
+        let mut changed = false;
+        for name in names {
+            if seen.insert(key(name)) {
+                self.data.order.push(name.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// 把每「块」成员在 `order` 里收拢到一起，位置取该块第一个成员原来的位置。
+    ///
+    /// 用给组的：组是「这几个 VPK 合起来才算一个 MOD」，那就必须**连续加载**——
+    /// 中间插进别的 MOD，这张地图的分包在 addonlist.txt 里就被隔开了。建组时成员
+    /// 是按各自老位置散在库里的，这里把它们并到一块。
+    ///
+    /// 块内顺序以传进来的成员顺序为准（`groups.json` 里的顺序才是用户调的顺序）。
+    /// 返回有没有真的改动。
+    pub fn coalesce_blocks(&mut self, blocks: &[Vec<String>]) -> bool {
+        let mut changed = false;
+        for block in blocks.iter().filter(|b| b.len() > 1) {
+            let keys: Vec<String> = block.iter().map(|m| key(m)).collect();
+            let orig = self.data.order.clone();
+            let mut at: Option<usize> = None;
+            let mut kept: Vec<String> = Vec::with_capacity(orig.len());
+            let mut found: Vec<String> = Vec::new();
+            for name in orig {
+                if keys.contains(&key(&name)) {
+                    if at.is_none() {
+                        at = Some(kept.len());
+                    }
+                    found.push(name);
+                } else {
+                    kept.push(name);
+                }
+            }
+            let Some(at) = at else {
+                // 成员都还没进顺序表（老库一次都没排过），保持原样
+                continue;
+            };
+            let mut ordered: Vec<String> = Vec::new();
+            for name in block {
+                if let Some(hit) = found.iter().find(|n| key(n) == key(name)) {
+                    ordered.push(hit.clone());
+                }
+            }
+            for name in found {
+                if !ordered.iter().any(|n| key(n) == key(&name)) {
+                    ordered.push(name);
+                }
+            }
+            kept.splice(at..at, ordered);
+            if kept != self.data.order {
+                changed = true;
+            }
+            self.data.order = kept;
+        }
+        changed
+    }
+
     /// 删掉某个 MOD 的全部元数据（同时清 `mods` 与 `order`），返回是否命中。
     pub fn remove(&mut self, name: &str) -> bool {
         let k = key(name);
@@ -262,6 +339,9 @@ impl MetaStore {
                     {
                         mod_entry.tags.push(tag.to_string());
                     }
+                }
+                if meta.workshop_updated.is_some() {
+                    mod_entry.workshop_updated = meta.workshop_updated;
                 }
                 mod_entry.analysis = meta.analysis.clone();
                 // 自建库里下回来的工坊 mod 不在 workshop/ 目录下，
@@ -306,6 +386,32 @@ mod tests {
             reloaded.meta("workshop/1.vpk").and_then(|m| m.workshop_id.clone()),
             Some("1".to_string())
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn coalesce_pulls_group_members_together() {
+        let dir = std::env::temp_dir().join("l4d2_meta_coalesce_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = MetaStore::load(&dir);
+
+        // a b c d e；组 = (d, b)
+        store.reorder(&["a", "b", "c", "d", "e"].map(String::from).to_vec());
+        let changed = store.coalesce_blocks(&[vec!["d".to_string(), "b".to_string()]]);
+        assert!(changed);
+        // 位置取组里第一个成员（b）原来的槽位，块内顺序以传进来的为准
+        assert_eq!(store.rank("a"), Some(0));
+        assert_eq!(store.rank("d"), Some(1));
+        assert_eq!(store.rank("b"), Some(2));
+        assert_eq!(store.rank("c"), Some(3));
+        assert_eq!(store.rank("e"), Some(4));
+
+        // 已经连续了就不再动
+        assert!(!store.coalesce_blocks(&[vec!["d".to_string(), "b".to_string()]]));
+
+        // 单成员不理会
+        assert!(!store.coalesce_blocks(&[vec!["a".to_string()]]));
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -7,6 +7,8 @@ import ModCard from "@/components/ModCard.vue";
 import ModTable from "@/components/ModTable.vue";
 import FolderCard from "@/components/FolderCard.vue";
 import ModListsDialog from "@/components/ModListsDialog.vue";
+import UpdateModsDialog from "@/components/UpdateModsDialog.vue";
+import GroupCard from "@/components/GroupCard.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { usePrefs } from "@/composables/usePrefs";
@@ -15,7 +17,7 @@ import { ask } from "@/composables/useConfirm";
 import { promptText } from "@/composables/usePrompt";
 import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
-import type { FilterKey, ListItem, ModEntry, ModFolder, ModList } from "@/types";
+import type { FilterKey, ListItem, ModEntry, ModFolder, ModGroup, ModList, ModUpdate } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
@@ -64,6 +66,16 @@ const {
   renameFolder,
   deleteFolder,
   assignFolder,
+  groups,
+  groupIdOf,
+  createGroup,
+  renameGroup,
+  deleteGroup,
+  addToGroup,
+  removeFromGroup,
+  setGroupMembers,
+  setGroupEnabled,
+  sha1Of,
 } = useLibrary();
 
 const { viewMode, viewModes, setViewMode } = usePrefs();
@@ -126,9 +138,10 @@ const activeFolderName = computed(
   () => folders.value.find((f) => f.id === activeFolder.value)?.name ?? null,
 );
 
-/** 没归进任何文件夹的 MOD 数（顶部分类条的「未归类」计数） */
+/** 既没进文件夹、也没进组的 MOD 数（顶部分类条的「未归类」计数） */
 const looseCount = computed(
-  () => mods.value.length - Object.values(folderCounts.value).reduce((sum, n) => sum + n, 0),
+  () =>
+    mods.value.filter((m) => !folderIdOf(m.fileName) && !groupIdOf(m.fileName)).length,
 );
 
 /** 每个文件夹里 MOD 的总大小（和计数一样按整库算，不受当前筛选影响） */
@@ -151,7 +164,10 @@ const folderSizes = computed<Record<string, number>>(() => {
 const shownMods = computed(() => {
   const list = visibleMods.value;
   if (activeFolder.value) return list.filter((m) => folderIdOf(m.fileName) === activeFolder.value);
-  return list.filter((m) => !folderIdOf(m.fileName));
+  // 根视图摘掉「归进文件夹的」和「属于某个组的」：一个文件只在一处出现，
+  // 拖进文件夹/组里就从列表里消失。组的成员在组行展开后的明细里看（仍然是
+  // 可点开详情、可单独启停的），列表里再来一份只会让人以为它们是独立的 MOD。
+  return list.filter((m) => !folderIdOf(m.fileName) && !groupIdOf(m.fileName));
 });
 
 function openFolder(id: string | null) {
@@ -161,6 +177,9 @@ function openFolder(id: string | null) {
 
 /** 列表顶部要显示的文件夹行：进到某个文件夹里就不再列（没有嵌套，列了会让人以为能点） */
 const listFolders = computed(() => (activeFolder.value ? [] : folders.value));
+
+/** 组同理：进了某个文件夹只看那一类，不再把组混进来 */
+const listGroups = computed(() => (activeFolder.value ? [] : groups.value));
 
 async function onNewFolder(): Promise<ModFolder | null> {
   const name = await promptText({
@@ -192,6 +211,312 @@ async function onDeleteFolder(folder: ModFolder) {
   await deleteFolder(folder.id);
   if (activeFolder.value === folder.id) openFolder(null);
 }
+
+/* ---------------- 库内组（几个 VPK 合起来才算一个 MOD） ---------------- */
+
+/** 与后端一致的比对键 */
+function keyOf(fileName: string): string {
+  return fileName.replace(/\\/g, "/").toLowerCase();
+}
+
+/** 当前展开着的组 id（可以同时展开多个，方便对比两组的内容） */
+const expandedGroups = ref<string[]>([]);
+/** 已经算出来的 sha1（fileName → hash）。算过的就留着，不随展开收起丢失 */
+const sha1Map = ref<Record<string, string>>({});
+/** 正在补算 sha1：读整份 vpk 要一会儿，得给人一个「在算」的信号 */
+const computingSha1 = ref(false);
+
+/**
+ * 组 id → 成员条目，顺序按组里记的加载顺序。
+ *
+ * 库里已经删掉的文件会从组里「消失」但 id 还留在 members 里——这里跳过它们，
+ * 组行用 `members.length` 和 `group.members.length` 的差算出「几个已丢失」。
+ */
+const groupMembers = computed<Record<string, ModEntry[]>>(() => {
+  const byFile = new Map(mods.value.map((m) => [keyOf(m.fileName), m]));
+  const map: Record<string, ModEntry[]> = {};
+  for (const group of groups.value) {
+    map[group.id] = group.members
+      .map((file) => byFile.get(keyOf(file)))
+      .filter((mod): mod is ModEntry => !!mod);
+  }
+  return map;
+});
+
+/** 每个组在库里占多少字节 */
+const groupSizes = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const [id, members] of Object.entries(groupMembers.value)) {
+    map[id] = members.reduce((sum, mod) => sum + (mod.sizeBytes || 0), 0);
+  }
+  return map;
+});
+
+/**
+ * 加载顺序里的一块：**组是一整块**，单个 MOD 也是一块。
+ *
+ * 组不能拆着挪——几个 VPK 合起来才算一个 MOD（分包地图就是这样），成员在加载
+ * 顺序里必须挨着。所以组行和 MOD 行在这张表里是同一种「块」，只是块里装了
+ * 一个文件还是几个文件。
+ */
+type OrderBlock = {
+  /** `g:<组 id>` 或 fileName */
+  key: string;
+  kind: "group" | "mod";
+  /** 摊平后的文件名（组 = 成员，MOD = 自己），调顺序时按这个写回 */
+  files: string[];
+};
+
+/**
+ * 优先级序列（只在「按加载顺序」排序时有意义，`shownMods` 那时已经按 rank 排好）。
+ *
+ * 组的成员可能散在库里的各处（建组之前各排各的），这里在显示上把它们收拢到
+ * 组里排最前的那个成员的位置——和写盘时后端的收拢规则一致，两边不会打架。
+ *
+ * `files` 只算**当前视图里看得到的**成员：`reorderVisible` 是按「可见行的槽位」
+ * 回填的，塞进看不见的文件会直接让它判定失败、整次调序被静默丢掉。
+ */
+const orderBlocks = computed<OrderBlock[]>(() => {
+  // 文件夹视图里不列组：成员就是普通行，各自调各自的位置
+  if (activeFolder.value) {
+    return shownMods.value.map<OrderBlock>((mod) => ({
+      key: mod.fileName,
+      kind: "mod",
+      files: [mod.fileName],
+    }));
+  }
+  // 组的成员不在根列表里（`shownMods` 摘掉了），所以这里从 `visibleMods` 走：
+  // 它按 rank 排好了、也还留着成员，正好用来判断「这一块该落哪」
+  const groupOfFile = new Map<string, ModGroup>();
+  for (const group of groups.value) {
+    for (const file of group.members) groupOfFile.set(keyOf(file), group);
+  }
+  const done = new Set<string>();
+  const blocks: OrderBlock[] = [];
+  for (const mod of visibleMods.value) {
+    const group = groupOfFile.get(keyOf(mod.fileName));
+    if (group) {
+      if (done.has(group.id)) continue;
+      done.add(group.id);
+      blocks.push({ key: `g:${group.id}`, kind: "group", files: group.members.slice() });
+      continue;
+    }
+    if (folderIdOf(mod.fileName)) continue;
+    blocks.push({ key: mod.fileName, kind: "mod", files: [mod.fileName] });
+  }
+  // 成员全被归进文件夹的组：还要露一行，不然这个组在列表里凭空消失
+  for (const group of groups.value) {
+    if (done.has(group.id)) continue;
+    blocks.push({ key: `g:${group.id}`, kind: "group", files: group.members.slice() });
+  }
+  return blocks;
+});
+
+/** 交给表格的块序列（行就是按这个顺序渲染的） */
+const orderKeys = computed(() => orderBlocks.value.map((block) => block.key));
+
+/**
+ * 组归属同步到扫描结果上。
+ *
+ * 后端只在扫描时填 `groupId`，而新建组 / 加入组不会重新扫库；不同步的话
+ * 「组」标签要等下次扫描才出现，用户刚拖进去会以为没生效。
+ */
+watch(
+  groups,
+  (list) => {
+    const owner = new Map<string, string>();
+    for (const group of list) {
+      for (const file of group.members) owner.set(keyOf(file), group.id);
+    }
+    for (const mod of mods.value) {
+      const id = owner.get(keyOf(mod.fileName)) ?? null;
+      if (mod.groupId !== id) mod.groupId = id;
+    }
+  },
+  { immediate: true },
+);
+
+async function toggleGroup(id: string) {
+  if (expandedGroups.value.includes(id)) {
+    expandedGroups.value = expandedGroups.value.filter((x) => x !== id);
+    return;
+  }
+  expandedGroups.value = [...expandedGroups.value, id];
+  // 展开时才补算 sha1：全库扫描不算哈希（读整份 vpk 太贵），这里按需补。
+  // 逐个要而不是一次要一整批：算一个显示一个，大文件不会让人对着空白等半天
+  const todo = (groupMembers.value[id] ?? [])
+    .filter((m) => !sha1Map.value[m.fileName] && !m.sha1)
+    .map((m) => m.fileName);
+  if (!todo.length) return;
+  computingSha1.value = true;
+  try {
+    for (const file of todo) {
+      if (!expandedGroups.value.includes(id)) break; // 用户已经收起了，别再算
+      const got = await sha1Of([file]);
+      sha1Map.value = { ...sha1Map.value, ...got };
+    }
+  } finally {
+    computingSha1.value = false;
+  }
+}
+
+/** 建组：没选中就直接说清楚，别弹一个空组的输入框 */
+async function onNewGroup(files?: string[]): Promise<ModGroup | null> {
+  const list = files ?? selected.value;
+  if (!list.length) {
+    toast.info("先选中要放进组的 MOD（Ctrl 多选），再建组");
+    return null;
+  }
+  const name = await promptText({
+    title: `新建组 · ${list.length} 个文件`,
+    label: "组名",
+    placeholder: "例如：死亡中心（3 部分）",
+    maxLength: 40,
+  });
+  if (!name) return null;
+  const created = await createGroup(name, list);
+  if (created) expandedGroups.value = [...expandedGroups.value, created.id];
+  return created;
+}
+
+async function onRenameGroup(group: ModGroup) {
+  const name = await promptText({ title: "重命名组", value: group.name, maxLength: 40 });
+  if (!name || name === group.name) return;
+  await renameGroup(group.id, name);
+}
+
+async function onDeleteGroup(group: ModGroup) {
+  const count = group.members.length;
+  const ok = await ask({
+    title: `解散组「${group.name}」？`,
+    message: `${count} 个文件会恢复成独立的 MOD。`,
+    detail: "只是取消「它们是一套」的记录，库里的 vpk 文件一个都不会动。",
+    confirmText: "解散",
+    danger: true,
+  });
+  if (!ok) return;
+  await deleteGroup(group.id);
+  expandedGroups.value = expandedGroups.value.filter((x) => x !== group.id);
+}
+
+async function onRemoveMember(group: ModGroup, mod: ModEntry) {
+  await removeFromGroup(group.id, [mod.fileName]);
+}
+
+async function copyText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast.success("sha1 已复制");
+  } catch {
+    toast.error("复制失败，可以手动选中那串哈希");
+  }
+}
+
+/* ---------------- 检查更新 ---------------- */
+
+const showUpdates = ref(false);
+const checkingUpdates = ref(false);
+const updates = ref<ModUpdate[]>([]);
+/** 正在提交更新的文件名（按钮转圈，也防重复点） */
+const updatingMods = ref<string[]>([]);
+
+async function checkUpdates() {
+  if (checkingUpdates.value) return;
+  checkingUpdates.value = true;
+  try {
+    updates.value = await api.checkUpdates(activeLibrary.value?.id);
+    showUpdates.value = true;
+    const fresh = updates.value.filter((u) => u.newer).length;
+    if (!updates.value.length) toast.info("库里还没有工坊来源的 MOD");
+    else if (!fresh) toast.success(`都已是最新（检查了 ${updates.value.length} 个）`);
+  } catch (err) {
+    toast.error(String((err as Error)?.message ?? err));
+  } finally {
+    checkingUpdates.value = false;
+  }
+}
+
+/** 更新单个：新版进下载队列，旧版由后端改名留档 */
+async function updateOne(row: ModUpdate) {
+  if (updatingMods.value.includes(row.file)) return;
+  updatingMods.value = [...updatingMods.value, row.file];
+  try {
+    const res = await api.modUpdateDownload({
+      libraryId: activeLibrary.value?.id,
+      workshopId: row.workshopId,
+      title: row.title,
+    });
+    if (res.created) {
+      toast.success(`已加入下载：${row.title}（旧版会留成 _v1）`);
+      // 已经提交过的不再重复提示「有新版」，但要让用户知道去哪看进度
+      row.newer = false;
+    } else {
+      toast.info("这条已经在下载队列里了");
+    }
+  } catch (err) {
+    toast.error(String((err as Error)?.message ?? err));
+  } finally {
+    updatingMods.value = updatingMods.value.filter((f) => f !== row.file);
+  }
+}
+
+/** 组右键菜单：展开、加入清单、重命名、解散 */
+function openGroupMenu(group: ModGroup, event: MouseEvent) {
+  event.preventDefault();
+  const members = groupMembers.value[group.id] ?? [];
+  const items: ContextMenuItem[] = [
+    {
+      key: "g-toggle",
+      label: expandedGroups.value.includes(group.id) ? "收起成员" : "展开成员",
+      icon: "layers",
+      action: () => void toggleGroup(group.id),
+    },
+    {
+      key: "g-list",
+      label: "整体加入清单",
+      icon: "list",
+      disabled: !members.length,
+      children: listItems(members),
+    },
+    { key: "g-d1", divider: true, label: "" },
+    { key: "g-rename", label: "重命名", icon: "pencil", action: () => void onRenameGroup(group) },
+    {
+      key: "g-delete",
+      label: "解散组",
+      icon: "trash",
+      danger: true,
+      action: () => void onDeleteGroup(group),
+    },
+  ];
+  menu.value = { x: event.clientX, y: event.clientY, items };
+}
+
+/** 右键「加入组」：已有组建成员，或现场用选中的这批新建一个 */
+function groupItems(targets: ModEntry[]): ContextMenuItem[] {
+  const files = targets.map((m) => m.fileName);
+  const items: ContextMenuItem[] = [];
+  for (const group of groups.value) {
+    const allHere = files.every((f) => groupIdOf(f) === group.id);
+    items.push({
+      key: `grp-${group.id}`,
+      label: group.name,
+      icon: "package",
+      hint: `${group.members.length}`,
+      disabled: allHere,
+      action: () => addToGroup(group.id, files),
+    });
+  }
+  if (!items.length) items.push({ key: "grp-none", label: "还没有组", disabled: true });
+  items.push({ key: "grp-div", divider: true, label: "" });
+  items.push({
+    key: "grp-new",
+    label: "新建组…",
+    icon: "plus",
+    action: () => void onNewGroup(files),
+  });
+  return items;
+}
+
 
 /* ---------------- 拖拽归类 ---------------- */
 
@@ -332,6 +657,7 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
     },
     { key: "d1", divider: true, label: "" },
     { key: "move", label: withCount("移动到文件夹"), icon: "folder", children: folderItems(targets) },
+    { key: "group", label: withCount("加入组"), icon: "package", children: groupItems(targets) },
     { key: "list", label: withCount("添加到清单"), icon: "list", children: listItems(targets) },
     { key: "d2", divider: true, label: "" },
     {
@@ -475,23 +801,19 @@ async function reorderVisible(names: string[]) {
   await reorder(full);
 }
 
-async function moveMod(mod: ModEntry, delta: number) {
-  // 没筛选时以「用户当前看到的顺序」为准做交换，这样第一次点箭头就先把
-  // 整库顺序钉下来（否则后端会按自己的扫描顺序编号，行会莫名跳位）。
-  const filtered =
-    !!query.value.trim() || filter.value !== "all" || tagFilter.value.length > 0;
-  const ordered = filtered
-    ? mods.value.slice().sort(
-        (a, b) =>
-          (a.priorityRank ?? Number.MAX_SAFE_INTEGER) - (b.priorityRank ?? Number.MAX_SAFE_INTEGER),
-      )
-    : shownMods.value.slice();
-  const from = ordered.findIndex((m) => m.fileName === mod.fileName);
+/**
+ * 上移 / 下移**一块**（单个 MOD 或整组）。
+ *
+ * 传 key 不传 ModEntry：组要整块挪，它是顺序里的一个条目而不是几个成员。
+ */
+async function moveBlock(key: string, delta: number) {
+  const blocks = orderBlocks.value.slice();
+  const from = blocks.findIndex((block) => block.key === key);
   const to = from + delta;
-  if (from < 0 || to < 0 || to >= ordered.length) return;
-  const [moved] = ordered.splice(from, 1);
-  ordered.splice(to, 0, moved);
-  await reorderVisible(ordered.map((m) => m.fileName));
+  if (from < 0 || to < 0 || to >= blocks.length) return;
+  const [moved] = blocks.splice(from, 1);
+  blocks.splice(to, 0, moved);
+  await reorderVisible(blocks.flatMap((block) => block.files));
 }
 
 async function onRename(mod: ModEntry, title: string | null) {
@@ -536,8 +858,31 @@ async function saveCurrentOrder() {
 }
 
 /** 拖拽结果：表格给的已经是可见顺序，未筛选时它就是整库顺序 */
-async function onReorder(order: string[]) {
-  await reorderVisible(order);
+/** 拖拽后是一串块 key（组占一格），摊平成文件名再写盘 */
+async function onReorderKeys(keys: string[]) {
+  const filesOf = new Map(orderBlocks.value.map((block) => [block.key, block.files]));
+  await reorderVisible(keys.flatMap((key) => filesOf.get(key) ?? []));
+}
+
+/**
+ * 组内上下移动：`groups.json` 里的成员顺序**就是组内加载顺序**。
+ *
+ * 组内顺序和「组的排位」是两回事：前者决定这几个 VPK 谁先加载（分包地图
+ * part1/part2 的覆盖关系），后者决定整组排在库里的第几位。这里调的是前者。
+ */
+async function onMoveMember(group: ModGroup, mod: ModEntry, delta: number) {
+  const members = group.members.slice();
+  const from = members.findIndex((file) => keyOf(file) === keyOf(mod.fileName));
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= members.length) return;
+  const [moved] = members.splice(from, 1);
+  members.splice(to, 0, moved);
+  await setGroupMembers(group.id, members);
+}
+
+/** 整组启用 / 禁用：组里每个文件都跟着走 */
+async function onToggleGroupAll(group: ModGroup, enabled: boolean) {
+  await setGroupEnabled(groupMembers.value[group.id] ?? [], enabled);
 }
 
 /** 删除 MOD：二次确认（确认框是自建的，window.confirm 在 WebView2 下不弹窗） */
@@ -676,6 +1021,25 @@ async function onDelete(mod: ModEntry) {
           新建文件夹
         </button>
 
+        <button
+          class="btn btn-sm"
+          title="检查工坊来源的 MOD 有没有新版（按工坊更新时间比，不下文件）"
+          :disabled="checkingUpdates"
+          @click="checkUpdates()"
+        >
+          <Icon name="refresh" :size="13" />
+          {{ checkingUpdates ? "检查中…" : "检查更新" }}
+        </button>
+
+        <button
+          class="btn btn-sm"
+          title="新建组：几个 VPK 合起来才算一个 MOD（比如分包地图），选中 MOD 后再点这里"
+          @click="onNewGroup()"
+        >
+          <Icon name="package" :size="13" />
+          新建组
+        </button>
+
         <button class="btn btn-sm" title="MOD 清单：把常一起用的 MOD 归到一块，可分享" @click="showLists = true">
           <Icon name="list" :size="13" />
           清单
@@ -783,30 +1147,45 @@ async function onDelete(mod: ModEntry) {
       </div>
 
       <!-- 表格 / 卡片 -->
-      <div v-else-if="shownMods.length || listFolders.length" :class="{ dim: scanning }">
+      <div v-else-if="shownMods.length || listFolders.length || groups.length" :class="{ dim: scanning }">
         <ModTable
-          v-if="viewMode === 'list'"
+          v-if="viewMode === 'list' && (shownMods.length || listFolders.length)"
           :mods="shownMods"
           :folders="listFolders"
           :folder-counts="folderCounts"
           :folder-sizes="folderSizes"
+          :groups="listGroups"
+          :group-members="groupMembers"
+          :group-sizes="groupSizes"
+          :group-expanded="expandedGroups"
+          :group-sha1="sha1Map"
+          :group-computing="computingSha1"
           :priority-mode="priorityMode"
+          :order-keys="orderKeys"
           :drag-enabled="dragEnabled"
           :tag-lang="tagLang"
           :selected="selected"
           @open="emit('open-detail', $event)"
           @toggle="emit('toggle', $event)"
           @rename="onRename"
-          @move="moveMod"
-          @reorder="onReorder"
+          @move="moveBlock"
+          @reorder="onReorderKeys"
           @delete="onDelete"
           @update:selected="selected = $event"
           @menu="openRowMenu"
           @open-folder="openFolder($event.id)"
           @folder-menu="onFolderMenu"
           @folder-drop="onFolderDrop"
+          @group-toggle="toggleGroup"
+          @group-menu="openGroupMenu"
+          @group-rename="onRenameGroup"
+          @group-disband="onDeleteGroup"
+          @group-remove-member="onRemoveMember"
+          @group-move-member="onMoveMember"
+          @group-toggle-all="onToggleGroupAll"
+          @copy="copyText"
         />
-        <div v-else class="grid" :class="{ sm: viewMode === 'thumb' }">
+        <div v-else-if="viewMode !== 'list'" class="grid" :class="{ sm: viewMode === 'thumb' }">
           <FolderCard
             v-for="f in listFolders"
             :key="`folder-${f.id}`"
@@ -820,6 +1199,27 @@ async function onDelete(mod: ModEntry) {
             @dragover="onFolderDragOver(f.id, $event)"
             @dragleave="dropKey = null"
             @drop="onFolderDrop(f.id, $event)"
+          />
+          <GroupCard
+            v-for="group in listGroups"
+            :key="`group-${group.id}`"
+            :group="group"
+            :members="groupMembers[group.id] ?? []"
+            :expanded="expandedGroups.includes(group.id)"
+            :sha1="sha1Map"
+            :computing="computingSha1 && expandedGroups.includes(group.id)"
+            :total-bytes="groupSizes[group.id] ?? 0"
+            :busy="(groupMembers[group.id] ?? []).some((m) => isBusy(m.fileName))"
+            :size="viewMode === 'thumb' ? 'sm' : 'md'"
+            @toggle="toggleGroup(group.id)"
+            @rename="onRenameGroup(group)"
+            @disband="onDeleteGroup(group)"
+            @menu="openGroupMenu(group, $event)"
+            @open="emit('open-detail', $event)"
+            @remove-member="onRemoveMember(group, $event)"
+            @move-member="(mod, delta) => onMoveMember(group, mod, delta)"
+            @toggle-all="onToggleGroupAll(group, $event)"
+            @copy="copyText"
           />
           <ModCard
             v-for="mod in shownMods"
@@ -867,6 +1267,16 @@ async function onDelete(mod: ModEntry) {
         <span v-if="lastScan">上次扫描 {{ formatRelative(lastScan.scannedAt) }}</span>
       </footer>
     </template>
+
+    <UpdateModsDialog
+      v-if="showUpdates"
+      :rows="updates"
+      :busy="updatingMods"
+      :library-name="activeLibrary?.name ?? '当前库'"
+      @update="updateOne"
+      @rescan="refresh()"
+      @close="showUpdates = false"
+    />
 
     <ModListsDialog
       v-if="showLists"
@@ -977,6 +1387,7 @@ async function onDelete(mod: ModEntry) {
   background: var(--fill-soft);
   border: 1px solid var(--border);
 }
+
 
 .folder-chip {
   display: inline-flex;

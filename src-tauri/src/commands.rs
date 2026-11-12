@@ -9,6 +9,7 @@ use crate::debug_window;
 use crate::downloads;
 use crate::error::{AppError, AppResult};
 use crate::folders;
+use crate::groups;
 use crate::import;
 use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
 use crate::l4d2::locator::{self, GameLocation};
@@ -233,7 +234,26 @@ pub async fn mods_scan(
         let started = std::time::Instant::now();
         let (mut mods, warnings) = addons::scan(&ctx.mods_dir, &ctx.enabled);
         // 自定义名称 / 工坊来源 / 优先级 / 分析缓存都来自库内元数据
-        MetaStore::load(&ctx.mods_dir).apply(&mut mods);
+        let mut meta = MetaStore::load(&ctx.mods_dir);
+        // 新进来的 MOD（导入 / 下载 / 第一次扫描）在顺序表里没有位置，界面那一列
+        // 就显示「默认」、addonlist.txt 里也排不出来。扫完补全一次，全库就是 1..N。
+        let names: Vec<String> = mods.iter().map(|m| m.file_name.clone()).collect();
+        let mut order_changed = meta.complete_order(&names);
+        // 组的归属和文件夹不一样，没并进 MetaStore：组是「必须一起用」的整体，
+        // 单独一份 groups.json 管，扫描完按文件回填到条目上即可
+        let groups = groups::GroupStore::load(&ctx.mods_dir).snapshot();
+        // 组内成员在顺序里必须挨着——补完位置后成员可能是按文件名散开的
+        let blocks: Vec<Vec<String>> = groups.groups.iter().map(|g| g.members.clone()).collect();
+        if !blocks.is_empty() && meta.coalesce_blocks(&blocks) {
+            order_changed = true;
+        }
+        if order_changed {
+            let _ = meta.save();
+        }
+        meta.apply(&mut mods);
+        for entry in mods.iter_mut() {
+            entry.group_id = groups.group_of(&entry.file_name).map(|s| s.to_string());
+        }
 
         Ok(ScanResult {
             library_id: ctx.entry.id.clone(),
@@ -442,12 +462,16 @@ pub fn mods_reorder(
 
     let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
     meta.reorder(&order);
+    // 组必须连续加载：界面送来的顺序里成员可能被拆开了（比如在文件夹视图里
+    // 单独挪了其中一个），在这里统一并拢，块内顺序以 groups.json 为准
+    meta.coalesce_blocks(&group_blocks(&ctx.mods_dir));
+    let order = meta.sort_names(&order);
     meta.save()?;
 
     if ctx.is_game() {
         ctx.enabled.reorder(&order)?;
     }
-    Ok(meta.sort_names(&order))
+    Ok(order)
 }
 
 /// 「保存加载顺序」的结果：写到哪、写了多少条、有没有锁上。
@@ -480,6 +504,8 @@ pub fn mods_order_save(
     // 顺序先在库里落一份（自建库只有这一份，游戏库同时也决定游戏里的加载先后）
     let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
     meta.reorder(&order);
+    meta.coalesce_blocks(&group_blocks(&ctx.mods_dir));
+    let order = meta.sort_names(&order);
     meta.save()?;
     let count = ctx.enabled.sync_order(&order)?;
 
@@ -1232,6 +1258,27 @@ pub fn download_add(
     downloads::quick_add(&app, &workshop_id, library_id.as_deref(), title, thumb)
 }
 
+/// 把一个工坊合集当作「组」整体下载。
+///
+/// 队列里只多一条组任务（显示文件数、总大小），实际下载由它拆出的子任务完成——
+/// 分包地图必须整组一起用，拆开单独下等于缺关卡。
+#[tauri::command]
+pub fn download_group_add(
+    app: AppHandle,
+    library_id: Option<String>,
+    name: String,
+    collection_id: Option<String>,
+    items: Vec<downloads::GroupItem>,
+) -> AppResult<downloads::EnqueueResult> {
+    downloads::enqueue_group(
+        &app,
+        &name,
+        collection_id.as_deref(),
+        library_id.as_deref(),
+        items,
+    )
+}
+
 #[tauri::command]
 pub fn download_list(state: State<'_, AppState>) -> AppResult<Vec<downloads::DownloadTask>> {
     Ok(state.downloads.list())
@@ -1483,6 +1530,412 @@ pub fn mods_assign_folder(
         );
     }
     Ok(store.snapshot())
+}
+
+/* ---------------- MOD 版本 / 检查更新 ---------------- */
+
+/// 一个 MOD 的更新检查结果
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModUpdate {
+    pub file: String,
+    pub workshop_id: String,
+    pub title: String,
+    /// 本地记录的上次已知更新时间（毫秒）。null = 还没建立基线
+    pub known_updated: Option<u64>,
+    /// 工坊侧现在的更新时间（毫秒）
+    pub remote_updated: u64,
+    /// 工坊侧文件大小（字节）
+    pub remote_size: u64,
+    /// vpk 里 addoninfo 写的版本号（作者不一定填，只作参考）
+    pub local_version: Option<String>,
+    /// 是否确认有更新
+    pub newer: bool,
+    /// 检查失败的原因
+    pub error: Option<String>,
+}
+
+/// 检查库里工坊来源的 MOD 有没有新版。
+///
+/// 判据是工坊的 `time_updated` 比本地记的那份新。**不用 sha1 比**：要拿远端
+/// 哈希就得先把文件整个下回来，那也不用「检查」了。sha1 管的是另一件事——
+/// 两个本地文件是不是同一份内容（改过名、`_v1` 后缀都绕不过它）。
+///
+/// 老库第一次检查时本地没有基线，这一轮只把基线记下来（`newer=false`），
+/// 否则所有工坊 MOD 都会在第一次检查时集体报「有更新」。
+#[tauri::command]
+pub async fn mods_check_updates(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<Vec<ModUpdate>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    // 只查工坊来源的：本地导入的 MOD 没有「上游」可比
+    let targets: Vec<(String, String, String, Option<String>, Option<u64>)> = {
+        let meta = MetaStore::load(&ctx.mods_dir);
+        let (mods, _) = addons::scan(&ctx.mods_dir, &ctx.enabled);
+        mods.into_iter()
+            .filter_map(|m| {
+                let id = m.workshop_id.clone()?;
+                Some((
+                    m.file_name.clone(),
+                    id,
+                    m.custom_title
+                        .or(m.workshop_title)
+                        .unwrap_or_else(|| m.title.clone()),
+                    m.version.clone(),
+                    meta.meta(&m.file_name).and_then(|x| x.workshop_updated),
+                ))
+            })
+            .collect()
+    };
+
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 接口一物品一次请求，串行几十个要半分钟。分几条线程各跑一段，
+    // 每条内部仍是串行——Steam 那边也不喜欢一次涌上来几十个请求。
+    const WORKERS: usize = 6;
+    let chunk = targets.len().div_ceil(WORKERS).max(1);
+    let mut handles = Vec::new();
+    for part in targets.chunks(chunk) {
+        let part = part.to_vec();
+        let settings = settings.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut out = Vec::with_capacity(part.len());
+            for (file, id, title, version, known) in part {
+                let row = match workshop::remote_stamp(&id, &settings) {
+                    Ok((remote, size)) => {
+                        let newer = matches!(known, Some(k) if k > 0 && remote > k);
+                        ModUpdate {
+                            file,
+                            workshop_id: id,
+                            title,
+                            known_updated: known,
+                            remote_updated: remote,
+                            remote_size: size,
+                            local_version: version,
+                            newer,
+                            error: None,
+                        }
+                    }
+                    Err(err) => ModUpdate {
+                        file,
+                        workshop_id: id,
+                        title,
+                        known_updated: known,
+                        remote_updated: 0,
+                        remote_size: 0,
+                        local_version: version,
+                        newer: false,
+                        error: Some(err.to_string()),
+                    },
+                };
+                out.push(row);
+            }
+            out
+        }));
+    }
+
+    let mut rows = Vec::new();
+    for handle in handles {
+        match handle.join() {
+            Ok(part) => rows.extend(part),
+            Err(_) => continue,
+        }
+    }
+    // 有更新的排前面，其次按标题
+    rows.sort_by(|a, b| {
+        b.newer
+            .cmp(&a.newer)
+            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+
+    // 第一次检查到的工坊 MOD：把基线记下来，下次才比得出来
+    {
+        let mut meta = MetaStore::load(&ctx.mods_dir);
+        let mut touched = false;
+        for row in rows
+            .iter()
+            .filter(|r| r.error.is_none() && r.remote_updated > 0)
+        {
+            if row.known_updated.unwrap_or(0) == 0 {
+                // 用 set_workshop_updated：它走 entry_mut，条目不存在也会建出来，
+                // 否则「老库第一次检查」永远记不上基线，每次点都还是「最新」
+                meta.set_workshop_updated(&row.file, Some(row.remote_updated));
+                touched = true;
+            }
+        }
+        if touched {
+            let _ = meta.save();
+        }
+    }
+
+    let newer = rows.iter().filter(|r| r.newer).count();
+    let failed = rows.iter().filter(|r| r.error.is_some()).count();
+    logs::cmd(
+        "mods",
+        format!(
+            "检查更新：{} 个工坊 MOD，{newer} 个有新版，{failed} 个查询失败",
+            rows.len()
+        ),
+    );
+    Ok(rows)
+}
+
+/// 下载某个 MOD 的新版，并**保留旧版**（旧文件改名成 `<id>_v1.vpk`）。
+///
+/// 旧版默认禁用：同一张地图两份 vpk 同时启用，游戏里会各加载一次，冲突起来
+/// 是「地图错乱」这种最难查的问题。想回退的时候在库里把新版关掉、旧版打开就行。
+#[tauri::command]
+pub async fn mod_update_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    workshop_id: String,
+    title: Option<String>,
+    thumb: Option<String>,
+) -> AppResult<downloads::EnqueueResult> {
+    let settings = state.settings()?;
+    let (library_id, library_name) = {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        (ctx.entry.id.clone(), ctx.entry.name.clone())
+    };
+    let mut task = downloads::DownloadTask::new(&workshop_id, &library_id, &library_name);
+    task.keep_old = true;
+    if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
+        task.title = title;
+    }
+    if let Some(thumb) = thumb.filter(|t| !t.is_empty()) {
+        task.thumb = Some(thumb);
+    }
+    downloads::enqueue(&app, task)
+}
+
+/* ---------------- MOD 库「组」（几个 VPK 合起来才算一个 MOD） ---------------- */
+
+/// 组是**连续加载**的：成员在库内顺序里必须挨着。
+///
+/// 建组 / 加成员时成员是按各自老位置散在库里的（一个排第 3、一个排第 40），
+/// 不并拢的话写进 `addonlist.txt` 就是「这张地图的 part1 和 part2 之间隔着十几个
+/// 武器 MOD」。这里把成员收拢到组里第一个成员的位置，块内顺序以 `groups.json`
+/// 为准（那才是用户调的组内顺序）。
+fn coalesce_group_order(mods_dir: &std::path::Path) {
+    let blocks = group_blocks(mods_dir);
+    if blocks.is_empty() {
+        return;
+    }
+    let mut meta = MetaStore::load(mods_dir);
+    if meta.coalesce_blocks(&blocks) {
+        // 顺序只是「摆法」，写盘失败不该让建组失败
+        let _ = meta.save();
+    }
+}
+
+/// 每个组的成员列表（`groups.json` 里的顺序，也就是组内加载顺序）。
+fn group_blocks(mods_dir: &std::path::Path) -> Vec<Vec<String>> {
+    groups::GroupStore::load(mods_dir)
+        .snapshot()
+        .groups
+        .into_iter()
+        .map(|g| g.members)
+        .collect()
+}
+
+/// 读取库里的组。
+#[tauri::command]
+pub fn groups_load(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    Ok(groups::GroupStore::load(&ctx.mods_dir).snapshot())
+}
+
+/// 建组。`files` 里已在别的组的会自动被摘走（一个 VPK 只属于一个组）。
+#[tauri::command]
+pub fn group_create(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    name: String,
+    files: Vec<String>,
+    source: Option<String>,
+    collection_id: Option<String>,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = groups::GroupStore::load(&ctx.mods_dir);
+    let created = store.create(&name, &files, source.as_deref(), collection_id.as_deref())?;
+    store.save()?;
+    coalesce_group_order(&ctx.mods_dir);
+    logs::cmd(
+        "groups",
+        format!("新建组《{}》· {} 个文件", created.name, created.members.len()),
+    );
+    Ok(store.snapshot())
+}
+
+#[tauri::command]
+pub fn group_rename(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    name: String,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = groups::GroupStore::load(&ctx.mods_dir);
+    store.rename(&id, &name)?;
+    store.save()?;
+    Ok(store.snapshot())
+}
+
+/// 解散组：只删记录，库里的 vpk 一个都不动。
+#[tauri::command]
+pub fn group_delete(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = groups::GroupStore::load(&ctx.mods_dir);
+    let released = store.remove(&id)?;
+    store.save()?;
+    logs::cmd(
+        "groups",
+        format!("解散组 {id}，{released} 个文件恢复独立（文件未删除）"),
+    );
+    Ok(store.snapshot())
+}
+
+/// 往组里加成员（已在组里的跳过）。
+#[tauri::command]
+pub fn group_add_members(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    files: Vec<String>,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = groups::GroupStore::load(&ctx.mods_dir);
+    let added = store.add_members(&id, &files)?;
+    if added > 0 {
+        store.save()?;
+        coalesce_group_order(&ctx.mods_dir);
+        logs::cmd("groups", format!("组 {id} 加入 {added} 个文件"));
+    }
+    Ok(store.snapshot())
+}
+
+/// 把成员移出组（组空了会自动解散）。
+#[tauri::command]
+pub fn group_remove_members(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    files: Vec<String>,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = groups::GroupStore::load(&ctx.mods_dir);
+    store.remove_members(&id, &files)?;
+    store.save()?;
+    Ok(store.snapshot())
+}
+
+/// 整体替换成员（顺序即加载顺序，界面拖拽排序用）。
+#[tauri::command]
+pub fn group_set_members(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    files: Vec<String>,
+) -> AppResult<groups::GroupsFile> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = groups::GroupStore::load(&ctx.mods_dir);
+    store.set_members(&id, &files)?;
+    store.save()?;
+    coalesce_group_order(&ctx.mods_dir);
+    Ok(store.snapshot())
+}
+
+/// 算 sha1 并写进 `<MOD 目录>/meta.json` 缓存。
+///
+/// 全库扫描时不算哈希（读整份 VPK 太慢，几百毫秒的扫描会变成几秒），
+/// 只有真的要展示时才补：打开组详情、检查更新、比对两份文件是不是同一内容。
+#[tauri::command]
+pub async fn mods_sha1(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    files: Vec<String>,
+) -> AppResult<Vec<Sha1Result>> {
+    let settings = state.settings()?;
+    // 必须扔到阻塞线程池：算 sha1 要读完整个 VPK，几 GB 的整合包能读好几秒，
+    // 同步命令跑在主线程上就是「点开组、界面直接僵住」
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<Sha1Result>> {
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let path = match addons::resolve_inside(&ctx.mods_dir, &file) {
+            Ok(path) => path,
+            Err(err) => {
+                out.push(Sha1Result {
+                    file,
+                    sha1: None,
+                    error: Some(err.to_string()),
+                });
+                continue;
+            }
+        };
+        let outcome = addons::file_sha1(&path).and_then(|sha1| {
+            // 顺手把缓存写回去，下次扫描直接用
+            let bytes = std::fs::metadata(&path).ok();
+            let size = bytes.as_ref().map(|m| m.len());
+            let mtime = bytes
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+            meta.sha1 = Some(sha1.clone());
+            meta.sha1_size = size;
+            meta.sha1_mtime = mtime;
+            addons::write_folder_meta(&path, &meta)?;
+            Ok(sha1)
+        });
+        match outcome {
+            Ok(sha1) => out.push(Sha1Result {
+                file,
+                sha1: Some(sha1),
+                error: None,
+            }),
+            Err(err) => out.push(Sha1Result {
+                file,
+                sha1: None,
+                error: Some(err.to_string()),
+            }),
+        }
+    }
+    Ok(out)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("计算 sha1 异常: {e}")))?
+}
+
+/// 一条 sha1 计算结果
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sha1Result {
+    pub file: String,
+    pub sha1: Option<String>,
+    /// 算不出来时的原因（文件被删、读不了）
+    pub error: Option<String>,
 }
 
 /* ---------------- 从系统拖入 VPK 导入 ---------------- */
@@ -1751,6 +2204,14 @@ pub fn mod_delete(
     let mut folders = folders::FolderStore::load(&ctx.mods_dir);
     if folders.forget(&file_name) {
         let _ = folders.save();
+    }
+
+    // 第六步：把它从组里摘掉。分包地图少了某一 Part 整组已经不完整了，但组本身
+    // 只要还有别的成员就留着——用户自己决定是补下那个文件还是解散（全摘空才自动解散）
+    let mut groups = groups::GroupStore::load(&ctx.mods_dir);
+    groups.forget(&file_name);
+    if let Err(e) = groups.save() {
+        logs::warn("groups", format!("删除 MOD 后清理组归属失败：{e}"));
     }
 
     logs::cmd(

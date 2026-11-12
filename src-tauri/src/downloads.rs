@@ -9,7 +9,7 @@
 //! 一个个排队，并不是越多越快。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -64,6 +64,41 @@ pub struct DownloadTask {
     /// 暂停时保留的半成品路径（`<id>.<ext>.part`），取消/移除时据此清理
     #[serde(skip)]
     pub part: Option<PathBuf>,
+    /// 组任务的子项（空 = 普通单物品任务）。
+    ///
+    /// 组任务自己**不下载**，也不占下载槽位：它把子项拆成普通任务扔进队列，
+    /// 自己只汇总进度。这样分包地图的每一 Part 都复用同一套下载/校验/续传逻辑，
+    /// 出问题也能单条重试。
+    #[serde(default)]
+    pub items: Vec<DownloadItem>,
+    /// 组名（组任务才有）
+    #[serde(default)]
+    pub group_name: Option<String>,
+    /// 来源工坊合集 id（组任务才有），下完建组时记进去
+    #[serde(default)]
+    pub collection_id: Option<String>,
+    /// 父组任务的 key（子任务才有）。前端靠它把子任务从列表里藏起来
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// 下载新版时保留旧版：落盘前先把已有的 `<id>.vpk` 改名成 `<id>_v1.vpk`
+    #[serde(default)]
+    pub keep_old: bool,
+}
+
+/// 组任务里的一个子项（对应一个工坊物品）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DownloadItem {
+    pub workshop_id: String,
+    pub title: String,
+    /// queued / resolving / downloading / done / error / canceled
+    pub status: String,
+    pub bytes_total: u64,
+    /// 落盘后的相对文件名（完成后才有）
+    pub file: Option<String>,
+    pub error: Option<String>,
+    /// 派出去的子任务 key
+    pub task_key: Option<String>,
 }
 
 impl DownloadTask {
@@ -93,14 +128,49 @@ impl DownloadTask {
             finished_at: None,
             resume: Vec::new(),
             part: None,
+            items: Vec::new(),
+            group_name: None,
+            collection_id: None,
+            parent: None,
+            keep_old: false,
         }
+    }
+
+    /// 组任务：一个不下载的壳，只为把 N 个子项汇总成一条列表项。
+    pub fn new_group(
+        name: &str,
+        collection_id: Option<&str>,
+        library_id: &str,
+        library_name: &str,
+        items: Vec<DownloadItem>,
+    ) -> Self {
+        let stamp = now_millis();
+        let mut task = Self::new(&format!("group-{stamp}"), library_id, library_name);
+        // key 和 workshop_id 都带上时间戳：同一个合集下两次不能互相顶掉
+        task.key = format!("group-{stamp}");
+        task.title = name.to_string();
+        task.group_name = Some(name.to_string());
+        task.collection_id = collection_id.map(|s| s.to_string());
+        // 组任务不是「排队中」：take_next 只取 status == queued，
+        // 用 queued 会把一个根本不下载的壳派给 worker，白占一个槽位
+        task.status = "grouping".to_string();
+        task.message = "准备下载…".to_string();
+        task.bytes_total = items.iter().map(|i| i.bytes_total).sum();
+        task.items = items;
+        task
+    }
+
+    /// 是不是组任务（壳）
+    pub fn is_group(&self) -> bool {
+        !self.items.is_empty() || self.status == "grouping"
     }
 
     /// 还在队列里（含暂停）。暂停的任务仍占着库里的半成品，不能当历史记录处理。
     pub fn is_active(&self) -> bool {
         matches!(
             self.status.as_str(),
-            "queued" | "resolving" | "downloading" | "copying" | "paused"
+            // grouping：组任务的壳，子任务没跑完之前它一直在队里
+            "queued" | "resolving" | "downloading" | "copying" | "paused" | "grouping"
         )
     }
 
@@ -137,7 +207,9 @@ struct StoreFile {
 fn unfinished(status: &str) -> bool {
     matches!(
         status,
-        "queued" | "resolving" | "downloading" | "copying" | "verifying" | "paused"
+        // grouping：组任务的壳。重启后它同样收不了尾（子任务早被标成 canceled 了），
+        // 所以要跟普通任务一样被清理，否则界面上永远挂着一个「准备下载…」
+        "queued" | "resolving" | "downloading" | "copying" | "verifying" | "paused" | "grouping"
     )
 }
 
@@ -352,19 +424,78 @@ impl DownloadManager {
         }
     }
 
+    /// 直接把任务塞进表里，不做「同一物品已在队列」的去重。
+    ///
+    /// 组任务的子项必须绕过去重：它们共用父任务的时间戳 key，但 workshop_id
+    /// 和队列里已有任务相同，走去重会被并成一条、且不带 `parent`，
+    /// 那样组任务永远等不到它完成。
+    pub fn push_child(&self, task: DownloadTask) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.retain(|t| t.key != task.key);
+            tasks.push(task);
+        }
+        self.persist();
+    }
+
+    /// 找一条还在跑的组任务（同一个库 + 同一个合集），用于「别重复下」。
+    pub fn find_active_group(
+        &self,
+        library_id: &str,
+        collection_id: Option<&str>,
+        name: &str,
+    ) -> Option<DownloadTask> {
+        let tasks = self.tasks.lock().ok()?;
+        tasks
+            .iter()
+            .rev()
+            .find(|t| {
+                t.is_group()
+                    && t.library_id == library_id
+                    && t.is_active()
+                    && match collection_id {
+                        Some(id) => t.collection_id.as_deref() == Some(id),
+                        // 没有合集 id（手动指定的一批）就按组名认
+                        None => t.group_name.as_deref() == Some(name),
+                    }
+            })
+            .cloned()
+    }
+
+    /// 取消任务。组任务会先级联取消它拆出去的所有子任务——只停壳子不停子任务，
+    /// 会出现「列表里已取消、后台还在下载」的错位。
     pub fn cancel(&self, key: &str) -> bool {
+        let children: Vec<String> = self
+            .tasks
+            .lock()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .filter(|t| t.parent.as_deref() == Some(key))
+                    .map(|t| t.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut any = false;
+        for child in &children {
+            any |= self.cancel_one(child);
+        }
+        any |= self.cancel_one(key);
+        any
+    }
+
+    fn cancel_one(&self, key: &str) -> bool {
         if let Ok(cancels) = self.cancels.lock() {
             if let Some(flag) = cancels.get(key) {
                 flag.store(true, Ordering::Relaxed);
                 return true;
             }
         }
-        // 还在排队 / 已暂停：直接标记取消，worker 会跳过；暂停的半成品一并清掉
+        // 还在排队 / 已暂停 / 组任务的壳：直接标记取消，worker 会跳过；
+        // 暂停的半成品一并清掉
         if let Ok(mut tasks) = self.tasks.lock() {
-            if let Some(task) = tasks
-                .iter_mut()
-                .find(|t| t.key == key && (t.status == "queued" || t.status == "paused"))
-            {
+            if let Some(task) = tasks.iter_mut().find(|t| {
+                t.key == key && matches!(t.status.as_str(), "queued" | "paused" | "grouping")
+            }) {
                 if let Some(part) = task.part.take() {
                     let _ = std::fs::remove_file(part);
                 }
@@ -588,6 +719,9 @@ impl DownloadManager {
             {
                 let _ = std::fs::remove_file(part);
             }
+            // 删组任务时把它的子任务一起带走，否则它们会永远留在表里
+            // （前端不显示，还占着 300 条的上限）
+            tasks.retain(|t| t.parent.as_deref() != Some(key));
             tasks.retain(|t| t.key != key || t.is_downloading());
             let changed = tasks.len() != before;
             if changed {
@@ -723,6 +857,91 @@ pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<EnqueueResu
         ensure_worker(app);
     }
     Ok(outcome)
+}
+
+/// 组下载的一个子项（从工坊合集里挑出来的一件物品）
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupItem {
+    pub workshop_id: String,
+    pub title: String,
+    pub thumb: Option<String>,
+    /// 工坊接口给的文件大小，0 = 未知。只用于组任务的总大小显示
+    pub bytes_total: u64,
+}
+
+/// 把一个合集作为「组」整体入队。
+///
+/// 队列里只有**一条**组任务（`items` 里是多件物品），实际下载由它拆出来的子任务
+/// 完成——子任务带 `parent`，前端不显示。这样分包的每一 Part 都走同一套下载、
+/// 校验、续传逻辑，坏了一个还能单条重试，而不是整组重来。
+///
+/// 同一个合集已经在下载时不重复建组，返回队列里那条。
+pub fn enqueue_group(
+    app: &AppHandle,
+    name: &str,
+    collection_id: Option<&str>,
+    library_id: Option<&str>,
+    items: Vec<GroupItem>,
+) -> AppResult<EnqueueResult> {
+    if items.is_empty() {
+        return Err(AppError::other("这个合集里没有可下载的物品"));
+    }
+    let state = app.state::<AppState>();
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id)?;
+
+    // 同一个合集 / 同一个库已经在跑：直接把那条还给界面
+    if let Some(existing) = state.downloads.find_active_group(&ctx.entry.id, collection_id, name) {
+        return Ok(EnqueueResult {
+            task: existing,
+            created: false,
+        });
+    }
+
+    let children: Vec<DownloadItem> = items
+        .iter()
+        .map(|item| DownloadItem {
+            workshop_id: item.workshop_id.clone(),
+            title: item.title.clone(),
+            status: "queued".to_string(),
+            bytes_total: item.bytes_total,
+            file: None,
+            error: None,
+            task_key: None,
+        })
+        .collect();
+
+    let mut parent = DownloadTask::new_group(&name, collection_id, &ctx.entry.id, &ctx.entry.name, children);
+
+    // 子任务：顺序入队，key 带上父任务前后缀，保证同一个物品在同一组里不撞
+    let mut children_tasks = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let mut child = DownloadTask::new(&item.workshop_id, &ctx.entry.id, &ctx.entry.name);
+        child.key = format!("{}-p{index}", parent.key);
+        child.title = item.title.clone();
+        child.thumb = item.thumb.clone();
+        child.bytes_total = item.bytes_total;
+        child.parent = Some(parent.key.clone());
+        children_tasks.push(child);
+    }
+    for (index, child) in children_tasks.iter().enumerate() {
+        if let Some(slot) = parent.items.get_mut(index) {
+            slot.task_key = Some(child.key.clone());
+        }
+    }
+
+    // 父任务先进表，前端第一眼看到的就是「一个组任务」
+    state.downloads.push_child(parent.clone());
+    for child in children_tasks {
+        state.downloads.push_child(child);
+    }
+    emit_task(app, &parent);
+    ensure_worker(app);
+    Ok(EnqueueResult {
+        task: parent,
+        created: true,
+    })
 }
 
 pub fn ensure_worker(app: &AppHandle) {
@@ -885,6 +1104,22 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             None => ctx.mods_dir.clone(),
         };
 
+        // 保留旧版：这个位置已经有一份同 id 的 vpk 就先改名挪开。
+        // 必须赶在 download() 下笔之前——它是直接覆盖 `<id>.vpk` 的。
+        if task.keep_old {
+            match move_aside_old(&ctx.mods_dir, sub_dir, &task.workshop_id) {
+                Ok(Some(path)) => crate::logs::info(
+                    "download",
+                    format!("旧版已留档：{}", path.file_name().unwrap_or_default().to_string_lossy()),
+                ),
+                Ok(None) => {}
+                Err(err) => crate::logs::warn(
+                    "download",
+                    format!("旧版改名失败，新版照样下（旧内容会被覆盖）：{err}"),
+                ),
+            }
+        }
+
         let outcome = workshop::download(
             &settings,
             &task.workshop_id,
@@ -956,6 +1191,12 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                         "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
                         task.workshop_id
                     )),
+                    // 下载这一刻的工坊版本号，作为「检查更新」的基线：
+                    // 下次比它新才提示有新版
+                    workshop_updated: info
+                        .as_ref()
+                        .map(|i| i.time_updated)
+                        .filter(|t| *t > 0),
                     ..Default::default()
                 };
                 if let Err(err) = addons::write_folder_meta(&path, &folder) {
@@ -1071,23 +1312,179 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 if let Some(task) = updated {
                     emit_task(app, &task);
                 }
+            } else {
+                let text = err.to_string();
+                crate::logs::error("download", format!("下载失败 #{}：{text}", task.workshop_id));
+                let updated = state.downloads.update(&task.key, |t| {
+                    t.status = "error".to_string();
+                    t.message = "下载失败".to_string();
+                    t.error = Some(text.clone());
+                    t.speed = 0;
+                    // 半成品已被 download() 删掉，断点作废
+                    t.resume.clear();
+                    t.part = None;
+                    t.finished_at = Some(now_millis());
+                });
+                if let Some(task) = updated {
+                    emit_task(app, &task);
+                }
+            }
+        }
+    }
+
+    // 子任务收尾：回头汇总父组任务（全部结束才落定，中途失败也如实反映）
+    if let Some(parent) = task.parent.clone() {
+        settle_group(app, &parent);
+    }
+}
+
+/// 把库里已有的 `<id>.vpk` 改名成 `<id>_v1.vpk`（已存在就 `_v2`、`_v3`…）。
+///
+/// 更新 MOD 时旧版不能直接删：新版可能是坏的、也可能玩家就是想回退到上一版。
+/// 改名后续传/覆盖都不受影响（新文件名不同），列表里两条会同时出现，
+/// 靠 `versions > 1` 标出「多」。
+fn move_aside_old(
+    mods_dir: &Path,
+    sub_dir: Option<&str>,
+    id: &str,
+) -> AppResult<Option<PathBuf>> {
+    let dir = match sub_dir {
+        Some(name) => mods_dir.join(name),
+        None => mods_dir.to_path_buf(),
+    };
+    let current = dir.join(format!("{id}.vpk"));
+    if !current.is_file() {
+        return Ok(None);
+    }
+    for n in 1..=99 {
+        let target = dir.join(format!("{id}_v{n}.vpk"));
+        if !target.exists() {
+            std::fs::rename(&current, &target)
+                .map_err(|e| AppError::other(format!("给旧版改名失败：{e}")))?;
+            return Ok(Some(target));
+        }
+    }
+    Err(AppError::other("旧版已经存了 99 份，先清理一些再更新"))
+}
+
+/// 汇总一个组任务：所有子任务都落了定，父任务才落定；全成功时顺手在库里建组。
+///
+/// 组任务的进度不能靠单条回调——子任务是独立的线程，谁先完谁后完没定数。
+/// 所以每次有子任务收尾都来这里重算一遍整组，取的永远是「此刻的真实合并状态」。
+fn settle_group(app: &AppHandle, parent_key: &str) {
+    let state = app.state::<AppState>();
+    let all = state.downloads.list();
+    let Some(parent) = all.iter().find(|t| t.key == parent_key).cloned() else {
+        return;
+    };
+    if !parent.is_group() {
+        return;
+    }
+    let children: Vec<DownloadTask> = all
+        .iter()
+        .filter(|t| t.parent.as_deref() == Some(parent_key))
+        .cloned()
+        .collect();
+    if children.is_empty() {
+        return;
+    }
+
+    let total: u64 = children.iter().map(|c| c.bytes_total).sum();
+    let done: u64 = children.iter().map(|c| c.bytes_done).sum();
+    let finished = children.iter().filter(|c| c.status == "done").count();
+    let failed = children
+        .iter()
+        .filter(|c| matches!(c.status.as_str(), "error" | "canceled"))
+        .count();
+    let settled = children.iter().all(|c| !c.is_active());
+    let percent = if total > 0 {
+        (done as f32 / total as f32 * 100.0).min(99.9)
+    } else {
+        0.0
+    };
+
+    let updated = state.downloads.update(parent_key, |task| {
+        task.bytes_total = total;
+        task.bytes_done = done;
+        if !settled {
+            task.percent = percent;
+        }
+        // 子项状态同步一份到父任务上：界面展开组任务就能看到哪个 Part 卡住了
+        for item in task.items.iter_mut() {
+            let Some(child) = children
+                .iter()
+                .find(|c| Some(c.key.as_str()) == item.task_key.as_deref())
+            else {
+                continue;
+            };
+            item.status = child.status.clone();
+            item.bytes_total = child.bytes_total.max(item.bytes_total);
+            item.file = child.files.first().cloned();
+            item.error = child.error.clone();
+        }
+        task.message = format!("{finished}/{} 个文件完成", children.len());
+        if settled {
+            task.speed = 0;
+            task.finished_at = Some(now_millis());
+            if failed == 0 {
+                task.status = "done".to_string();
+                task.percent = 100.0;
+                task.message = format!("{} 个文件全部完成", children.len());
+            } else if finished == 0 {
+                task.status = "canceled".to_string();
+                task.message = "已取消".to_string();
+            } else {
+                task.status = "error".to_string();
+                task.error = Some(format!("{} 个文件没下成", failed));
+                task.message = format!("{finished}/{} 完成", children.len());
+            }
+        }
+    });
+    if let Some(task) = updated {
+        emit_task(app, &task);
+    }
+
+    if settled && failed == 0 && finished == children.len() && finished > 0 {
+        create_group_from_download(app, &parent, &children);
+    }
+}
+
+/// 组件下载完 → 在库里建一个组，成员就是刚下下来的这些文件。
+///
+/// 这一步做的是「让界面上出现一个组」，文件本身早就落在库里了；即使这里失败
+/// （比如写盘权限），MOD 也都在，用户手动圈一遍即可，所以只告警不报错。
+fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: &[DownloadTask]) {
+    let state = app.state::<AppState>();
+    let Ok(settings) = state.settings() else { return };
+    let Ok(ctx) = libraries::open(&settings, Some(&parent.library_id)) else {
+        return;
+    };
+    let files: Vec<String> = children.iter().flat_map(|c| c.files.clone()).collect();
+    if files.is_empty() {
+        return;
+    }
+    let name = parent
+        .group_name
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| parent.title.clone());
+
+    let mut store = crate::groups::GroupStore::load(&ctx.mods_dir);
+    match store.create(&name, &files, Some("workshop"), parent.collection_id.as_deref()) {
+        Ok(group) => {
+            if let Err(err) = store.save() {
+                crate::logs::warn("download", format!("组已建好但写盘失败：{err}"));
                 return;
             }
-            let text = err.to_string();
-            crate::logs::error("download", format!("下载失败 #{}：{text}", task.workshop_id));
-            let updated = state.downloads.update(&task.key, |t| {
-                t.status = "error".to_string();
-                t.message = "下载失败".to_string();
-                t.error = Some(text.clone());
-                t.speed = 0;
-                // 半成品已被 download() 删掉，断点作废
-                t.resume.clear();
-                t.part = None;
-                t.finished_at = Some(now_millis());
-            });
-            if let Some(task) = updated {
-                emit_task(app, &task);
-            }
+            crate::logs::info(
+                "download",
+                format!("合集下载完成，建组《{}》· {} 个文件", group.name, group.members.len()),
+            );
+            // 组的归属存在库内另一份文件里：前端在下载任务变 done 时会重扫当前库，
+            // 那一次刷新里就带上 loadGroups，不用再单独发事件
+        }
+        Err(err) => {
+            crate::logs::warn("download", format!("下载完成但没能建组（{name}）：{err}"));
         }
     }
 }

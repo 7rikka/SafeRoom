@@ -7,6 +7,7 @@ import type {
   DroppedFile,
   EnqueueResult,
   FoldersFile,
+  GroupsFile,
   ImportReport,
   GameLocation,
   InstallMode,
@@ -19,8 +20,10 @@ import type {
   ModDetail,
   ModEntry,
   ModList,
+  ModUpdate,
   ProbeResult,
   ScanResult,
+  Sha1Result,
   ServerDetail,
   ServerFilters,
   ServerInfo,
@@ -102,6 +105,10 @@ function demoMod(
     isWorkshop: fileName.startsWith("workshop/"),
     valid: true,
     parseError: null,
+    sha1: null,
+    workshopUpdated: null,
+    groupId: null,
+    versions: 1,
     ...extra,
   };
 }
@@ -211,6 +218,21 @@ let mockFolders: FoldersFile = {
   version: 1,
   folders: [{ id: "f1", name: "常用", createdAt: now - 5 * DAY }],
   assign: { "hard_rain.vpk": "f1" },
+};
+
+let mockGroups: GroupsFile = {
+  version: 1,
+  groups: [
+    {
+      id: "g1",
+      name: "最后一刻（3 部分）",
+      createdAt: now - 3 * DAY,
+      source: "workshop",
+      collectionId: "2380405611",
+      members: ["workshop/3124531.vpk", "workshop/3124532.vpk"],
+      note: null,
+    },
+  ],
 };
 
 let mockLists: ModList[] = [
@@ -726,6 +748,112 @@ export const mockApi = {
     return mockFolders;
   },
 
+  async checkUpdates(): Promise<ModUpdate[]> {
+    await delay(600);
+    return [];
+  },
+
+  async modUpdateDownload(
+    workshopId: string,
+    title: string | null,
+    thumb: string | null,
+  ): Promise<EnqueueResult> {
+    return this.downloadAdd({
+      workshopId,
+      libraryId: activeId ?? undefined,
+      title: title ?? undefined,
+      thumb,
+    });
+  },
+
+  async groupsLoad(): Promise<GroupsFile> {
+    await delay(40);
+    return mockGroups;
+  },
+
+  async groupCreate(name: string, files: string[]): Promise<GroupsFile> {
+    await delay(60);
+    const key = (f: string) => f.replace(/\\/g, "/").toLowerCase();
+    const drop = new Set(files.map(key));
+    mockGroups = {
+      version: 1,
+      groups: [
+        ...mockGroups.groups.map((g) => ({
+          ...g,
+          members: g.members.filter((m) => !drop.has(key(m))),
+        })).filter((g) => g.members.length > 0),
+        {
+          id: `g${Date.now()}`,
+          name: name.trim(),
+          createdAt: Date.now(),
+          source: "manual",
+          collectionId: null,
+          members: files.map((f) => f.replace(/\\/g, "/")),
+          note: null,
+        },
+      ],
+    };
+    return mockGroups;
+  },
+
+  async groupRename(id: string, name: string): Promise<GroupsFile> {
+    await delay(40);
+    mockGroups = {
+      ...mockGroups,
+      groups: mockGroups.groups.map((g) => (g.id === id ? { ...g, name: name.trim() } : g)),
+    };
+    return mockGroups;
+  },
+
+  async groupDelete(id: string): Promise<GroupsFile> {
+    await delay(40);
+    mockGroups = { ...mockGroups, groups: mockGroups.groups.filter((g) => g.id !== id) };
+    return mockGroups;
+  },
+
+  async groupAddMembers(id: string, files: string[]): Promise<GroupsFile> {
+    await delay(40);
+    const key = (f: string) => f.replace(/\\/g, "/").toLowerCase();
+    const drop = new Set(files.map(key));
+    mockGroups = {
+      ...mockGroups,
+      groups: mockGroups.groups.map((g) => {
+        const kept = g.members.filter((m) => g.id === id || !drop.has(key(m)));
+        if (g.id !== id) return { ...g, members: kept };
+        const have = new Set(kept.map(key));
+        return { ...g, members: [...kept, ...files.filter((f) => !have.has(key(f)))] };
+      }),
+    };
+    return mockGroups;
+  },
+
+  async groupRemoveMembers(id: string, files: string[]): Promise<GroupsFile> {
+    await delay(40);
+    const key = (f: string) => f.replace(/\\/g, "/").toLowerCase();
+    const drop = new Set(files.map(key));
+    mockGroups = {
+      ...mockGroups,
+      groups: mockGroups.groups
+        .map((g) => (g.id === id ? { ...g, members: g.members.filter((m) => !drop.has(key(m))) } : g))
+        .filter((g) => g.members.length > 0),
+    };
+    return mockGroups;
+  },
+
+  async groupSetMembers(id: string, files: string[]): Promise<GroupsFile> {
+    await delay(40);
+    mockGroups = {
+      ...mockGroups,
+      groups: mockGroups.groups.map((g) => (g.id === id ? { ...g, members: files } : g)),
+    };
+    return mockGroups;
+  },
+
+  async modsSha1(files: string[]): Promise<Sha1Result[]> {
+    await delay(200);
+    return files.map((file) => ({ file, sha1: null, error: "演示模式不算 sha1" }));
+  },
+
   async listsLoad(): Promise<ModList[]> {
     await delay(60);
     return mockLists;
@@ -980,6 +1108,10 @@ export const mockApi = {
       createdAt: Date.now(),
       startedAt: null,
       finishedAt: null,
+      items: [],
+      groupName: null,
+      collectionId: null,
+      parent: null,
     };
     tasks.unshift(task);
     const timer = setInterval(() => {
@@ -989,6 +1121,52 @@ export const mockApi = {
       }
     }, 700);
     return { task: { ...task }, created: true };
+  },
+
+  async downloadGroupAdd(payload: {
+    name: string;
+    items: { workshopId: string; title: string; thumb: string | null; bytesTotal: number }[];
+  }): Promise<EnqueueResult> {
+    await delay(80);
+    const lib = currentLibrary();
+    const key = `group-${Date.now()}`;
+    const task: DownloadTask = {
+      key,
+      workshopId: key,
+      title: payload.name,
+      thumb: payload.items[0]?.thumb ?? null,
+      libraryId: lib.id,
+      libraryName: lib.name,
+      status: "grouping",
+      percent: 0,
+      message: `0/${payload.items.length} 个文件完成`,
+      bytesDone: 0,
+      bytesTotal: payload.items.reduce((sum, i) => sum + i.bytesTotal, 0),
+      speed: 0,
+      threads: 0,
+      chunks: [],
+      source: null,
+      proxy: null,
+      files: [],
+      error: null,
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      items: payload.items.map((i) => ({
+        workshopId: i.workshopId,
+        title: i.title,
+        status: "queued",
+        bytesTotal: i.bytesTotal,
+        file: null,
+        error: null,
+        taskKey: null,
+      })),
+      groupName: payload.name,
+      collectionId: null,
+      parent: null,
+    };
+    tasks.push(task);
+    return { task, created: true };
   },
 
   async downloads(): Promise<DownloadTask[]> {

@@ -1,0 +1,352 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import Icon from "./Icon.vue";
+import { formatBytes, formatDate } from "@/utils";
+import type { ModUpdate } from "@/types";
+
+/**
+ * 「检查更新」结果。
+ *
+ * 判据是工坊的 `time_updated` 比本地记的基线新——列表里把两侧时间都列出来，
+ * 用户自己也能判断；只写「有新版」而不给依据，出问题时没人知道该信谁。
+ *
+ * 更新时旧版会改名留档（`<id>_v1.vpk`），所以这里明确写出来，免得用户以为
+ * 旧文件被删了。
+ */
+const props = defineProps<{
+  rows: ModUpdate[];
+  /** 正在提交更新的文件名（按钮转圈用） */
+  busy: string[];
+  libraryName: string;
+}>();
+
+const emit = defineEmits<{
+  (e: "close"): void;
+  (e: "update", row: ModUpdate): void;
+  (e: "rescan"): void;
+}>();
+
+const newerRows = computed(() => props.rows.filter((r) => r.newer));
+const failedRows = computed(() => props.rows.filter((r) => r.error));
+const okRows = computed(() => props.rows.filter((r) => !r.error));
+
+const updating = ref(false);
+
+function updateAll() {
+  updating.value = true;
+  try {
+    for (const row of newerRows.value) emit("update", row);
+  } finally {
+    updating.value = false;
+  }
+}
+</script>
+
+<template>
+  <div class="mask" @click.self="emit('close')">
+    <div class="dlg card" role="dialog" aria-modal="true" aria-label="MOD 更新检查结果">
+      <header class="dlg-head">
+        <div>
+          <h3>检查更新</h3>
+          <p class="sub faint">库：{{ libraryName }} · 共检查 {{ okRows.length }} 个工坊 MOD</p>
+        </div>
+        <button class="x" title="关闭" @click="emit('close')"><Icon name="x" :size="14" /></button>
+      </header>
+
+      <div class="sum">
+        <span v-if="newerRows.length" class="pill new">
+          {{ newerRows.length }} 个有新版
+        </span>
+        <span v-else class="pill ok">都已是最新</span>
+        <span v-if="failedRows.length" class="pill bad">{{ failedRows.length }} 个查询失败</span>
+        <button v-if="newerRows.length" class="btn btn-primary btn-sm" :disabled="updating" @click="updateAll">
+          <Icon name="download" :size="13" />
+          全部更新
+        </button>
+      </div>
+
+      <ul class="list">
+        <li v-for="row in rows" :key="row.file" class="row" :class="{ fresh: row.newer, bad: row.error }">
+          <div class="main">
+            <span class="title" :title="row.title">{{ row.title }}</span>
+            <span class="file mono" :title="row.file">{{ row.file }}</span>
+          </div>
+
+          <div class="dates">
+            <span class="dlabel">工坊更新</span>
+            <span class="mono">{{ row.remoteUpdated ? formatDate(row.remoteUpdated) : "—" }}</span>
+            <span v-if="row.knownUpdated" class="was">
+              本地记录的上一版：{{ formatDate(row.knownUpdated) }}
+            </span>
+            <span v-else class="was">第一次检查，这一轮只记基线</span>
+          </div>
+
+          <div class="ver">
+            <span v-if="row.localVersion" class="mono">v{{ row.localVersion }}</span>
+            <span v-else class="faint">—</span>
+            <span v-if="row.remoteSize" class="faint size">{{ formatBytes(row.remoteSize) }}</span>
+          </div>
+
+          <div class="state">
+            <span v-if="row.error" class="tag bad" :title="row.error">检查失败</span>
+            <span v-else-if="row.newer" class="tag new">有新版</span>
+            <span v-else class="tag ok">最新</span>
+          </div>
+
+          <div class="act">
+            <button
+              v-if="row.newer"
+              class="btn btn-sm"
+              :disabled="busy.includes(row.file)"
+              :title="`下载新版，旧版会改名成 ${row.workshopId}_v1.vpk 留在库里`"
+              @click="emit('update', row)"
+            >
+              {{ busy.includes(row.file) ? "提交中…" : "更新" }}
+            </button>
+          </div>
+        </li>
+        <li v-if="!rows.length" class="empty">库里没有工坊来源的 MOD，没什么可比的。</li>
+      </ul>
+
+      <footer class="dlg-foot">
+        <span class="faint hint">
+          更新会在下载页跑，旧版保留为 <code class="mono">&lt;id&gt;_v1.vpk</code> 并默认禁用
+        </span>
+        <div class="foot-actions">
+          <button class="btn btn-sm" @click="emit('rescan')">重新扫描</button>
+          <button class="btn btn-sm" @click="emit('close')">关闭</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.42);
+  display: grid;
+  place-items: center;
+  z-index: 60;
+  padding: 24px;
+}
+
+.dlg {
+  width: min(860px, 100%);
+  max-height: min(76vh, 720px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
+}
+
+.dlg-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 10px;
+}
+
+.dlg-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.sub {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+}
+
+.x {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.x:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.sum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px 10px;
+}
+
+.pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--fill-soft);
+  color: var(--text-2);
+}
+
+.pill.new {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.pill.ok {
+  color: var(--text-2);
+}
+
+.pill.bad {
+  color: var(--danger-text, #c0392b);
+  border-color: var(--danger-line, var(--border));
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0 16px 8px;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 0;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 168px 96px 74px 72px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.row:last-child {
+  border-bottom: 0;
+}
+
+.row.fresh {
+  background: var(--accent-soft);
+  border-radius: 7px;
+}
+
+.main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file {
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dates {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.dlabel {
+  font-size: 9.5px;
+  color: var(--text-3);
+}
+
+.was {
+  font-size: 9.5px;
+  color: var(--text-3);
+}
+
+.ver {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.size {
+  font-size: 9.5px;
+}
+
+.tag {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--fill-soft);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.tag.new {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.tag.bad {
+  color: var(--danger-text, #c0392b);
+}
+
+.act {
+  text-align: right;
+}
+
+.empty {
+  padding: 26px 0;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+.dlg-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.hint {
+  font-size: 11px;
+}
+
+.foot-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 6px;
+}
+
+.faint {
+  color: var(--text-3);
+}
+
+.mono {
+  font-family: var(--mono, ui-monospace, monospace);
+}
+</style>

@@ -7,6 +7,7 @@ mod deeplink;
 mod downloads;
 mod error;
 mod folders;
+mod groups;
 mod import;
 mod l4d2;
 mod libraries;
@@ -193,6 +194,7 @@ pub fn run_with(initial: Option<String>) {
             commands::authors_clear,
             commands::authors_fill,
             commands::download_add,
+            commands::download_group_add,
             commands::download_list,
             commands::download_cancel,
             commands::download_retry,
@@ -217,6 +219,16 @@ pub fn run_with(initial: Option<String>) {
             commands::folder_rename,
             commands::folder_delete,
             commands::mods_assign_folder,
+            commands::groups_load,
+            commands::group_create,
+            commands::group_rename,
+            commands::group_delete,
+            commands::group_add_members,
+            commands::group_remove_members,
+            commands::group_set_members,
+            commands::mods_sha1,
+            commands::mods_check_updates,
+            commands::mod_update_download,
             commands::import_probe,
             commands::import_vpks,
             commands::list_create,

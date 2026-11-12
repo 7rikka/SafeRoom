@@ -51,6 +51,14 @@ export interface ModEntry {
   isWorkshop: boolean;
   valid: boolean;
   parseError: string | null;
+  /** VPK 内容的 sha1（身份标识）。只有缓存命中或主动算过才有值 */
+  sha1: string | null;
+  /** 工坊侧最后更新时间（毫秒），检查更新拿它和接口比 */
+  workshopUpdated: number | null;
+  /** 所属组的 id（一个 VPK 最多一个组），没归组为 null */
+  groupId: string | null;
+  /** 同一基名的 VPK 份数（含自己），>1 表示库里有多份，界面标「多」 */
+  versions: number;
 }
 
 export interface GameLocation {
@@ -205,6 +213,57 @@ export interface FoldersFile {
   folders: ModFolder[];
   /** 归一化 fileName（小写正斜杠）→ folderId；没有键就是「在根目录」 */
   assign: Record<string, string>;
+}
+
+/**
+ * 库里的「组」（`.saferoom/groups.json`）。
+ *
+ * 和文件夹不是一回事：文件夹只是分类标签，组是「几个 VPK 合起来才算一个 MOD」
+ * ——分包地图就是典型，拆开单独加载缺关卡，必须一起启用、一起装、一起进清单。
+ */
+export interface ModGroup {
+  id: string;
+  name: string;
+  createdAt: number;
+  /** workshop = 从工坊合集下来的；manual = 库里选中几个 MOD 建的 */
+  source: "workshop" | "manual";
+  /** 工坊合集 id（`source=workshop` 时才有） */
+  collectionId: string | null;
+  /** 组成员（相对库根的文件名），顺序即加载顺序 */
+  members: string[];
+  note: string | null;
+}
+
+export interface GroupsFile {
+  version: number;
+  groups: ModGroup[];
+}
+
+/** 一次「检查更新」里某个 MOD 的结论 */
+export interface ModUpdate {
+  file: string;
+  workshopId: string;
+  title: string;
+  /** 本地记录的基线（毫秒）；null = 第一次检查，这轮只记基线 */
+  knownUpdated: number | null;
+  /** 工坊侧现在的更新时间（毫秒） */
+  remoteUpdated: number;
+  /** 工坊侧文件大小（字节） */
+  remoteSize: number;
+  /** vpk 里 addoninfo 写的版本号（作者不一定填） */
+  localVersion: string | null;
+  /** 是否确认有新版 */
+  newer: boolean;
+  /** 查询失败的原因 */
+  error: string | null;
+}
+
+/** 补算 sha1 的结果 */
+export interface Sha1Result {
+  file: string;
+  sha1: string | null;
+  /** 算不出来的原因 */
+  error: string | null;
 }
 
 /** 保存加载顺序的结果 */
@@ -537,6 +596,8 @@ export type DownloadStatus =
   | "copying"
   /** 下载完了，正在校验 VPK 结构与 CRC32 */
   | "verifying"
+  /** 组任务的壳：子任务在跑，它只汇总进度，本身不下载 */
+  | "grouping"
   | "paused"
   | "done"
   | "error"
@@ -580,6 +641,34 @@ export interface DownloadTask {
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;
+  /** 组任务的子项（空 = 普通单物品任务） */
+  items: DownloadItem[];
+  /** 组名（组任务才有） */
+  groupName: string | null;
+  /** 来源工坊合集 id（组任务才有） */
+  collectionId: string | null;
+  /** 父组任务的 key（子任务才有）：前端据此把子任务从列表里藏起来 */
+  parent: string | null;
+}
+
+/** 组下载里的一个子项 */
+export interface DownloadItem {
+  workshopId: string;
+  title: string;
+  status: string;
+  bytesTotal: number;
+  /** 落盘后的相对文件名（完成后才有） */
+  file: string | null;
+  error: string | null;
+  taskKey: string | null;
+}
+
+/** 组下载的一个子项（入队时从前端传） */
+export interface GroupDownloadItem {
+  workshopId: string;
+  title: string;
+  thumb?: string | null;
+  bytesTotal?: number;
 }
 
 /** 入队结果：`created=false` 表示同一个库、同一个物品已经在队列里，返回的是复用的那条 */

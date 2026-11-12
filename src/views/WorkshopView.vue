@@ -607,6 +607,47 @@ async function enqueueCollection() {
   }
 }
 
+/**
+ * 把选中的物拼成一个「组」整体下载。
+ *
+ * 和「逐个加入队列」的区别不只是省事：分包地图的几个 Part 拆开单独进队列，
+ * 中间一断就只剩半张图；合成一个组任务后进度是一条、落库后自动建组，
+ * 游戏里那几件才算一个完整 MOD。
+ */
+async function enqueueAsGroup() {
+  const targets = pickedItems.value;
+  if (!targets.length || bulkAdding.value) return;
+  if (!targetLib.value) {
+    toast.error("请先创建一个 MOD 库");
+    return;
+  }
+  const name = (collection.value?.cnTitle || collection.value?.title || "工坊合集").trim();
+  bulkAdding.value = true;
+  try {
+    const res = await api.downloadGroupAdd({
+      libraryId: targetLib.value,
+      name,
+      collectionId: collection.value?.id ?? null,
+      items: targets.map((it) => ({
+        workshopId: it.id,
+        title: it.title,
+        thumb: it.previewUrl,
+        bytesTotal: it.fileSize,
+      })),
+    });
+    if (res.created) {
+      toast.success(`已把「${name}」作为组加入下载队列（${targets.length} 个文件）`);
+    } else {
+      toast.info("这个合集已经在下载队列里了");
+    }
+    setTimeout(() => void refresh(targetLib.value ?? undefined), 1200);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    bulkAdding.value = false;
+  }
+}
+
 function openInSteam(id: string) {
   void api
     .openUrl(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)
@@ -1022,13 +1063,22 @@ function openInSteam(id: string) {
           <Icon name="download" :size="15" />
           {{ bulkAdding ? "加入中…" : `下载选中 ${picked.length} 个` }}
         </button>
+        <button
+          class="btn btn-sm group-add"
+          :disabled="bulkAdding || !picked.length"
+          title="把这几个物品当成一个组整体下载：立刻只多一条任务，下完自动在库里建组（分包地图就该这么下）"
+          @click="enqueueAsGroup()"
+        >
+          <Icon name="package" :size="14" />
+          作为组下载
+        </button>
         <button class="btn btn-ghost btn-sm" @click="toggleAll()">
           {{ picked.length === collection.items.length ? "取消全选" : "全选" }}
         </button>
         <button class="btn btn-ghost btn-sm" @click="openInSteam(collection.id)">
           <Icon name="external" :size="14" /> 在 Steam 打开
         </button>
-        <span class="faint hint">合集自己不是文件，只会把里面的物品逐个加进队列</span>
+        <span class="faint hint">合集自己不是文件；「下载选中」逐条入队，「作为组下载」合成一条组任务</span>
       </div>
     </article>
 
@@ -2048,6 +2098,14 @@ function openInSteam(id: string) {
   text-align: right;
   font-size: 11px;
   color: var(--text-3);
+}
+
+/* 作为组下载：和「下载选中」并排，但用次级样式——默认动作仍是逐个下，
+   组是给「必须一起用」的场景准备的 */
+.group-add {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
 }
 
 .col-actions {

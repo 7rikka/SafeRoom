@@ -83,6 +83,8 @@ function statusText(task: DownloadTask): string {
       return "本地复制";
     case "verifying":
       return "校验文件";
+    case "grouping":
+      return "整组下载";
     case "paused":
       return "已暂停";
     case "done":
@@ -92,6 +94,41 @@ function statusText(task: DownloadTask): string {
     default:
       return "失败";
   }
+}
+
+/** 展开着子项列表的组任务（key） */
+const openItems = ref<string[]>([]);
+
+function toggleItems(key: string) {
+  openItems.value = openItems.value.includes(key)
+    ? openItems.value.filter((k) => k !== key)
+    : [...openItems.value, key];
+}
+
+/** 组任务的一句话概况：「3 个文件 · 128 MB · 2/3 完成」 */
+function groupSummary(task: DownloadTask): string {
+  const done = task.items.filter((i) => i.status === "done").length;
+  const parts = [`${task.items.length} 个文件`];
+  if (task.bytesTotal) parts.push(formatBytes(task.bytesTotal));
+  parts.push(`${done}/${task.items.length} 完成`);
+  return parts.join(" · ");
+}
+
+/** 子项状态 → 两三个字（列表里长句放不下） */
+function itemStateText(status: string): string {
+  const map: Record<string, string> = {
+    queued: "排队",
+    resolving: "解析",
+    downloading: "下载中",
+    copying: "复制中",
+    verifying: "校验",
+    grouping: "准备中",
+    done: "完成",
+    paused: "暂停",
+    error: "失败",
+    canceled: "已取消",
+  };
+  return map[status] ?? status;
 }
 
 /** 秒数 → 人话 */
@@ -328,18 +365,37 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               <span v-else class="chip direct" title="这条任务不走代理，直接连 Steam 下载">
                 直连
               </span>
-              <span class="chip ws">WORKSHOP</span>
+              <template v-if="task.items.length">
+                <span class="chip group" title="组：这几个文件合起来才算一个 MOD">
+                  组 · {{ task.items.length }} 个文件
+                </span>
+              </template>
+              <span v-else class="chip ws">WORKSHOP</span>
               <span class="chip" :class="task.status">{{ statusText(task) }}</span>
             </div>
 
             <div class="meta-line">
-              <span class="mono">#{{ task.workshopId }}</span>
+              <template v-if="task.items.length">
+                <span class="mono">{{ groupSummary(task) }}</span>
+              </template>
+              <template v-else>
+                <span class="mono">#{{ task.workshopId }}</span>
+              </template>
               <span class="dot-sep">·</span>
               <span>目标库：{{ task.libraryName }}</span>
               <template v-if="task.threads">
                 <span class="dot-sep">·</span>
                 <span class="thread-note">{{ task.threads }} 线程</span>
               </template>
+              <button
+                v-if="task.items.length"
+                class="items-toggle"
+                :aria-expanded="openItems.includes(task.key)"
+                @click="toggleItems(task.key)"
+              >
+                {{ openItems.includes(task.key) ? "收起文件" : "看每个文件" }}
+                <Icon :name="openItems.includes(task.key) ? 'chevronLeft' : 'chevronRight'" :size="10" />
+              </button>
             </div>
 
             <div
@@ -378,6 +434,16 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               </span>
               <span class="progress-num">{{ Math.round(percentOf(task)) }}%</span>
             </div>
+
+            <!-- 组任务的子项：哪一 Part 卡住了一眼看得出来 -->
+            <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
+              <li v-for="item in task.items" :key="item.workshopId" class="gi" :class="item.status">
+                <span class="gi-dot" />
+                <span class="gi-title" :title="item.title">{{ item.title }}</span>
+                <span class="gi-state">{{ itemStateText(item.status) }}</span>
+                <span class="gi-size mono">{{ formatBytes(item.bytesTotal) }}</span>
+              </li>
+            </ul>
           </div>
 
           <div class="task-actions">
@@ -431,7 +497,10 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               <span v-else class="chip direct" title="这条任务不走代理，直接连 Steam 下载">
                 直连
               </span>
-              <span class="chip ws">WORKSHOP</span>
+              <span v-if="task.items.length" class="chip group">
+                组 · {{ task.items.length }} 个文件
+              </span>
+              <span v-else class="chip ws">WORKSHOP</span>
               <span class="chip" :class="task.status">{{ statusText(task) }}</span>
               <span v-if="task.source" class="chip">
                 {{ task.source === "game-cache" ? "游戏缓存" : "CDN 直链" }}
@@ -439,7 +508,8 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
             </div>
 
             <div class="meta-line">
-              <span class="mono">#{{ task.workshopId }}</span>
+              <span v-if="task.items.length" class="mono">{{ groupSummary(task) }}</span>
+              <span v-else class="mono">#{{ task.workshopId }}</span>
               <span class="dot-sep">·</span>
               <span>{{ task.libraryName }}</span>
               <template v-if="task.files.length">
@@ -792,6 +862,112 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   font-size: 9.5px;
   letter-spacing: 0.6px;
   padding: 1px 6px;
+}
+
+/* 组任务：一条任务代表好几个文件，用强调色标出来，
+   否则用户会以为「下载列表里少了几条」 */
+.chip.group {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+  font-size: 9.5px;
+  letter-spacing: 0.2px;
+  padding: 1px 6px;
+}
+
+/* 展开子项的小按钮：贴在 meta 行末尾，不抢视线 */
+.items-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.items-toggle:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+/* 组的子项列表：一行一个文件，状态用左侧小圆点表示 */
+.group-items {
+  list-style: none;
+  margin: 7px 0 0;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-radius: 7px;
+  background: var(--fill-soft);
+  border: 1px solid var(--border);
+  max-height: 190px;
+  overflow-y: auto;
+}
+
+.gi {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.gi-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+  opacity: 0.5;
+}
+
+.gi.done .gi-dot {
+  background: var(--ok-text, #2e9e5b);
+  opacity: 1;
+}
+
+.gi.downloading .gi-dot,
+.gi.copying .gi-dot,
+.gi.resolving .gi-dot,
+.gi.verifying .gi-dot {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.gi.error .gi-dot {
+  background: var(--danger-text, #c0392b);
+  opacity: 1;
+}
+
+.gi-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gi.error .gi-title {
+  color: var(--danger-text, #c0392b);
+}
+
+.gi-state {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.gi-size {
+  flex: none;
+  font-size: 10px;
+  color: var(--text-3);
 }
 
 /* 走代理下载的标记。虚线边框 + 品牌色，和实线的状态标签区分开：

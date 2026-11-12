@@ -43,6 +43,16 @@ pub struct FolderMeta {
     pub added_at: Option<u64>,
     /// 来源页面，方便回去核对
     pub source_url: Option<String>,
+    /// VPK 的 sha1（内容身份）。
+    ///
+    /// 文件名会变（`_v1` 后缀、重命名），addoninfo 里的 version 作者也常常不写，
+    /// 只有内容哈希能确定「这两个文件是不是同一个东西」。懒算 + 缓存：下面
+    /// `sha1Size` / `sha1Mtime` 记的是算这份哈希时的文件状态，对不上就作废重算。
+    pub sha1: Option<String>,
+    pub sha1_size: Option<u64>,
+    pub sha1_mtime: Option<u64>,
+    /// 工坊侧的最后更新时间（毫秒）。检查更新拿它和接口的 `time_updated` 比
+    pub workshop_updated: Option<u64>,
 }
 
 /// 读 `<vpk 所在目录>/meta.json`；没有或格式不对都当没有。
@@ -124,6 +134,14 @@ pub struct ModEntry {
     /// vpk 头能否正常解析；损坏文件也不隐藏，只是禁用操作
     pub valid: bool,
     pub parse_error: Option<String>,
+    /// VPK 内容的 sha1（身份标识）。只在有缓存时才有值，缺的由 `mods_sha1` 命令补算
+    pub sha1: Option<String>,
+    /// 工坊最后更新时间（毫秒），检查更新用
+    pub workshop_updated: Option<u64>,
+    /// 所属组的 id（一个 VPK 最多一个组，见 `groups.rs`）
+    pub group_id: Option<String>,
+    /// 同一组「基名」的 VPK 个数（含自己）。>1 表示库里有多份，界面打「多」标识
+    pub versions: u32,
 }
 
 /// 拆包分析：不真正解压，只读目录树统计。
@@ -328,6 +346,10 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         is_workshop: rel_name.starts_with("workshop/"),
         valid: false,
         parse_error: None,
+        sha1: None,
+        workshop_updated: None,
+        group_id: None,
+        versions: 1,
     };
 
     match VpkArchive::open(abs_path) {
@@ -391,6 +413,17 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         if !entry.has_image {
             entry.has_image = cover_path(abs_path).is_some();
         }
+        // sha1 缓存：只有在「当时算哈希的文件」和现在这个文件大小、修改时间都一样时
+        // 才敢复用——文件名不变但内容被换掉（重新下载、手动覆盖）是常事。
+        entry.sha1 = match (&meta.sha1, meta.sha1_size, meta.sha1_mtime) {
+            (Some(hash), Some(size), Some(mtime))
+                if !hash.is_empty() && size == size_bytes && mtime == modified_at =>
+            {
+                Some(hash.clone())
+            }
+            _ => None,
+        };
+        entry.workshop_updated = meta.workshop_updated.filter(|v| *v > 0);
     }
 
     // addoninfo / meta.json 都没写作者时，看作者缓存：工坊下载来的 vpk 常常两处都空，
@@ -422,6 +455,19 @@ pub fn scan(addons_dir: &Path, list: &dyn EnabledSource) -> (Vec<ModEntry>, Vec<
             }
         }
         mods.push(entry);
+    }
+
+    // 同一基名有几个文件 → 标成「多」。只比基名不比哈希：算哈希要读整份文件，
+    // 扫描阶段（几百毫秒）承担不起；这里是给界面的提示，精确比对在检查更新里做。
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for entry in &mods {
+        *counts.entry(version_base(&entry.file_name)).or_insert(0) += 1;
+    }
+    for entry in mods.iter_mut() {
+        entry.versions = counts
+            .get(&version_base(&entry.file_name))
+            .copied()
+            .unwrap_or(1);
     }
 
     // 已启用的排在前面，其次按标题排序
@@ -605,6 +651,56 @@ pub fn now_millis() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 算文件的 sha1（流式读，不把整个 VPK 读进内存）。
+///
+/// 这是 MOD 的**内容身份**：文件名会变（`_v1` 后缀、手动改名），addoninfo 里的
+/// version 作者常常不写或写得随意，只有哈希能回答「这两个文件是不是同一份东西」。
+pub fn file_sha1(path: &Path) -> AppResult<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| AppError::other(format!("打不开文件，没法算 sha1：{e}")))?;
+    let mut hasher = crate::update::Sha1::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| AppError::other(format!("读文件失败（算 sha1）：{e}")))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finish_hex())
+}
+
+/// 去掉版本后缀后的「基名」，用来认出同一 MOD 的多个版本。
+///
+/// 保旧版时我们写的是 `<id>_v1.vpk`，所以 `workshop/123.vpk` 和
+/// `workshop/123_v1.vpk` 必须归成同一个基名 `123`，否则界面上两份各算各的，
+/// 既标不出「多」也认不出版本关系。只认我们自己产生的 `_v<数字>` 后缀，
+/// 不碰作者本来就叫 `xxx_v2` 的文件（那种没有 `_v1` 兄弟时也就只有一份）。
+pub fn version_base(file_name: &str) -> String {
+    let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let stem = match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[..dot],
+        _ => name,
+    };
+    let lower = stem.to_ascii_lowercase();
+    // 循环剥：`_v1_v2` 这种理论上不会出现，但剥干净更稳
+    let mut base = lower.as_str();
+    loop {
+        let Some(pos) = base.rfind("_v") else { break };
+        let tail = &base[pos + 2..];
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            base = &base[..pos];
+        } else {
+            break;
+        }
+    }
+    base.to_string()
 }
 
 #[cfg(test)]

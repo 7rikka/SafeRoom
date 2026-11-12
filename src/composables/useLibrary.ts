@@ -4,6 +4,8 @@ import { api, IS_TAURI, setDebugTrace, toMessage } from "@/api";
 import type {
   FilterKey,
   FoldersFile,
+  GroupsFile,
+  ModGroup,
   GameLocation,
   InstallMode,
   Library,
@@ -70,6 +72,7 @@ const startView = ref<string>("home");
 
 /** 库内虚拟文件夹（分组）：只是标签，不移动任何文件 */
 const folders = ref<ModFolder[]>([]);
+const groups = ref<ModGroup[]>([]);
 /** 归一化 fileName → folderId；没有键就是「在根目录」 */
 const folderAssign = ref<Record<string, string>>({});
 
@@ -270,6 +273,7 @@ export function useLibrary() {
       warnings.value = result.warnings;
       // 分组是库内另一份文件，失败不该挡住列表：扫完顺手读一次
       void loadFolders(result.libraryId);
+      void loadGroups(result.libraryId);
       lastScan.value = result;
       activeId.value = result.libraryId;
       // 列表里还有工坊物品没昵称的话，趁后台闲着补几个（有节流，见函数注释）
@@ -359,6 +363,36 @@ export function useLibrary() {
     } finally {
       busy.value = { ...busy.value, [mod.fileName]: false };
     }
+  }
+
+  /**
+   * 整组启用 / 禁用：把组里每个文件都设成同一个状态。
+   *
+   * 成员不能单独开关——几个 VPK 合起来才算一个 MOD，只开一半等于装了个残缺的
+   * MOD（分包地图缺一块直接进不去）。所以这里不是「切一下所有」，而是明确地
+   * 全部设成 `enabled`：中途失败也能停在「有一半开着」，再点一次能修正。
+   */
+  async function setGroupEnabled(members: ModEntry[], enabled: boolean) {
+    if (!activeId.value) return;
+    const targets = members.filter((m) => m.enabled !== enabled);
+    if (!targets.length) return;
+    let done = 0;
+    for (const mod of targets) {
+      busy.value = { ...busy.value, [mod.fileName]: true };
+      try {
+        await api.setEnabled(activeId.value, mod.fileName, enabled);
+        mod.enabled = enabled;
+        const target = mods.value.find((m) => m.fileName === mod.fileName);
+        if (target) target.enabled = enabled;
+        done += 1;
+      } catch (err) {
+        toast.error(toMessage(err));
+        break;
+      } finally {
+        busy.value = { ...busy.value, [mod.fileName]: false };
+      }
+    }
+    if (done) toast.success(`已${enabled ? "启用" : "禁用"}组内 ${done} 个文件`);
   }
 
   async function installToGame(mod: ModEntry) {
@@ -845,6 +879,133 @@ export function useLibrary() {
     }
   }
 
+  /* ---------------- 库内「组」（几个 VPK 合起来才算一个 MOD） ---------------- */
+
+  /**
+   * 组和文件夹刻意分成两套数据：文件夹是分类标签，组是「必须一起用」的整体。
+   * 界面上两者并列（顶部各一条），但归属互不影响——一个 MOD 可以在「地图」
+   * 文件夹里，同时属于「死亡中心（3 部分）」这个组。
+   */
+  async function loadGroups(libraryId?: string | null) {
+    try {
+      applyGroups(await api.groupsLoad(libraryId ?? activeId.value));
+    } catch {
+      // 读不到就当没有组，别让库列表跟着报错
+      groups.value = [];
+    }
+  }
+
+  function applyGroups(next: GroupsFile) {
+    groups.value = next.groups;
+  }
+
+  /** 某个 MOD 属于哪个组；null = 没归组 */
+  function groupIdOf(fileName: string): string | null {
+    const k = folderKey(fileName);
+    for (const group of groups.value) {
+      if (group.members.some((m) => folderKey(m) === k)) return group.id;
+    }
+    return null;
+  }
+
+  /** 建组；`files` 里已在别的组的会被后端自动摘走 */
+  async function createGroup(
+    name: string,
+    files: string[],
+    opts?: { source?: "workshop" | "manual"; collectionId?: string | null },
+  ): Promise<ModGroup | null> {
+    try {
+      const next = await api.groupCreate(activeId.value, name, files, opts);
+      applyGroups(next);
+      const created = next.groups[next.groups.length - 1] ?? null;
+      toast.success(`已建组「${name.trim()}」· ${files.length} 个文件`);
+      return created;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function renameGroup(id: string, name: string) {
+    try {
+      applyGroups(await api.groupRename(activeId.value, id, name));
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  async function deleteGroup(id: string) {
+    try {
+      applyGroups(await api.groupDelete(activeId.value, id));
+      toast.success("组已解散，里面的 MOD 恢复独立（文件没动）");
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  /** 把一批 MOD 加进组；返回真正的增量 */
+  async function addToGroup(id: string, files: string[]) {
+    if (!files.length) return 0;
+    try {
+      const next = await api.groupAddMembers(activeId.value, id, files);
+      applyGroups(next);
+      const name = groups.value.find((g) => g.id === id)?.name ?? "组";
+      toast.success(`已把 ${files.length} 个 MOD 加入「${name}」`);
+      return files.length;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return 0;
+    }
+  }
+
+  async function removeFromGroup(id: string, files: string[]) {
+    try {
+      applyGroups(await api.groupRemoveMembers(activeId.value, id, files));
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  async function setGroupMembers(id: string, files: string[]) {
+    try {
+      applyGroups(await api.groupSetMembers(activeId.value, id, files));
+      return true;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return false;
+    }
+  }
+
+  /**
+   * 补算 sha1（拿到的同时写进各自 meta.json 的缓存）。
+   *
+   * 只在需要展示时才调：读整份 VPK 算哈希，全库扫描时做会从几百毫秒变成几秒。
+   */
+  async function sha1Of(files: string[]): Promise<Record<string, string>> {
+    if (!files.length) return {};
+    try {
+      const rows = await api.modsSha1(activeId.value, files);
+      const map: Record<string, string> = {};
+      for (const row of rows) {
+        if (row.sha1) map[row.file] = row.sha1;
+      }
+      // 顺手补到内存里，省得再算一遍
+      for (const mod of mods.value) {
+        const hash = map[mod.fileName];
+        if (hash) mod.sha1 = hash;
+      }
+      return map;
+    } catch {
+      return {};
+    }
+  }
+
   async function refreshLibraries() {
     try {
       const payload = await api.libraries();
@@ -991,6 +1152,7 @@ export function useLibrary() {
     serverRegion,
     startView,
     folders,
+    groups,
     folderAssign,
     folderIdOf,
     loadFolders,
@@ -998,6 +1160,16 @@ export function useLibrary() {
     renameFolder,
     deleteFolder,
     assignFolder,
+    loadGroups,
+    groupIdOf,
+    createGroup,
+    renameGroup,
+    deleteGroup,
+    addToGroup,
+    removeFromGroup,
+    setGroupMembers,
+    setGroupEnabled,
+    sha1Of,
     displayTitle,
     originalTitle,
     enabledCount,
