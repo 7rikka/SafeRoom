@@ -1194,6 +1194,17 @@ function closeEntry() {
   vpkEntryLoading.value = false;
 }
 
+/** 结构树每行的图标：图片 / 音效能预览，先在这里给出提示，不用点开才知道 */
+const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp)$/i;
+const AUDIO_EXT = /\.(wav|mp3|ogg|mid|midi|flac)$/i;
+
+function nodeIcon(node: VpkTreeNode): "arrowDown" | "image" | "play" | "file" {
+  if (node.kind === "dir") return "arrowDown";
+  if (IMAGE_EXT.test(node.path)) return "image";
+  if (AUDIO_EXT.test(node.path)) return "play";
+  return "file";
+}
+
 async function openVpk() {
   const picked = await pickFile("选择 VPK 文件", [{ name: "Valve Pak", extensions: ["vpk"] }]);
   if (!picked) return;
@@ -2699,7 +2710,7 @@ async function unblacklistServer(server: ServerInfo) {
                 @click="openEntry(row.node)"
               >
                 <Icon
-                  :name="row.node.kind === 'dir' ? 'arrowDown' : 'file'"
+                  :name="nodeIcon(row.node)"
                   :size="12"
                   class="tree-icon"
                   :class="{ folded: row.node.kind === 'dir' && !expanded[row.node.path] }"
@@ -2716,7 +2727,8 @@ async function unblacklistServer(server: ServerInfo) {
 
             <p class="note">
               点文件名看内容：<code class="mono">addoninfo.txt</code> 这类键值文件会解析成表格，
-              <code class="mono">.vtf</code> 直接切到「VTF 解析」看头部字段。
+              图片直接显示、音效直接播放，
+              <code class="mono">.vtf</code> 切到「VTF 解析」看头部字段。
             </p>
           </template>
         </div>

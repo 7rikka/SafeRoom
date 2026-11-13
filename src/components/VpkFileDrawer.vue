@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useToast } from "@/composables/useToast";
 import type { VpkEntryView } from "@/types";
@@ -12,6 +12,33 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: [] }>();
 const toast = useToast();
+
+const KIND_LABEL: Record<string, string> = {
+  kv: "键值文件",
+  text: "文本",
+  image: "图片",
+  audio: "音频",
+  binary: "二进制",
+};
+
+/** 图片点一下看原尺寸（抽屉只有 440px 宽，封面基本都看不全） */
+const zoomed = ref(false);
+/** `<img>` / `<audio>` 解不开时给一句人话，而不是留一块空白 */
+const broken = ref(false);
+
+watch(
+  () => props.entry?.path,
+  () => {
+    zoomed.value = false;
+    broken.value = false;
+  },
+);
+
+const mediaSize = computed(() => {
+  const m = props.entry?.media;
+  if (!m?.width || !m.height) return "";
+  return `${m.width} × ${m.height}`;
+});
 
 /** addoninfo.txt 里的键名都是 Valve 的缩写，翻译一下更好读 */
 const LABELS: Record<string, string> = {
@@ -107,10 +134,39 @@ async function copy() {
         <div class="meta">
           <span class="mono ellipsis" :title="entry.path">{{ entry.path }}</span>
           <span class="chip">{{ formatBytes(entry.bytes) }}</span>
-          <span class="chip">{{ entry.kind === "kv" ? "键值文件" : entry.kind === "text" ? "文本" : "二进制" }}</span>
+          <span class="chip">{{ KIND_LABEL[entry.kind] ?? entry.kind }}</span>
+          <span v-if="entry.media && mediaSize" class="chip">{{ mediaSize }}</span>
         </div>
 
-        <template v-if="entry.kind === 'kv' && entry.kv.length">
+        <!-- 图片 / 音频：后端把原文件字节包成 data URL，这里直接显示 -->
+        <template v-if="entry.kind === 'image' || entry.kind === 'audio'">
+          <template v-if="entry.media">
+            <div
+              v-if="entry.kind === 'image'"
+              class="media-box"
+              :class="{ zoomed }"
+              :title="zoomed ? '点击还原' : '点击看原尺寸'"
+              @click="zoomed = !zoomed"
+            >
+              <img :src="entry.media.dataUrl" :alt="fileName" @error="broken = true" />
+            </div>
+            <div v-else class="media-box audio">
+              <audio controls :src="entry.media.dataUrl" @error="broken = true" />
+            </div>
+            <p v-if="broken" class="note warn">
+              这个文件解不开（可能是游戏专用的压缩格式，比如 Xbox ADPCM 音效），解包后用外部工具看。
+            </p>
+            <p v-if="entry.note" class="note">{{ entry.note }}</p>
+            <p v-if="entry.kind === 'image' && !broken" class="note">点击图片可切换原尺寸查看。</p>
+          </template>
+          <div v-else class="binary">
+            <Icon name="package" :size="22" />
+            <p>{{ entry.kind === "image" ? "图片太大，没生成预览" : "音频太大，没生成预览" }}</p>
+            <span class="faint">{{ entry.note }}</span>
+          </div>
+        </template>
+
+        <template v-else-if="entry.kind === 'kv' && entry.kv.length">
           <h3 class="sec">解析结果</h3>
           <table class="kv">
             <tbody>
@@ -146,7 +202,7 @@ async function copy() {
           <p v-if="entry.truncated" class="note">文件较大，只显示了前 64 KB</p>
         </template>
 
-        <div v-else class="binary">
+        <div v-else-if="entry.kind === 'binary'" class="binary">
           <Icon name="package" :size="22" />
           <p>二进制文件，不能直接预览</p>
           <span class="faint">大小 {{ formatBytes(entry.bytes) }}（贴图 / 音效这类资源就是这个格式）</span>
@@ -360,6 +416,55 @@ async function copy() {
   overflow: auto;
 }
 
+/* 图片 / 音频预览框。棋盘格底是给带透明的 PNG / GIF 用的，
+   不然白图贴在浅色面板上等于看不见边界 */
+.media-box {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background-color: var(--fill);
+  background-image:
+    linear-gradient(45deg, var(--border) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--border) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--border) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--border) 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
+  overflow: auto;
+  cursor: zoom-in;
+}
+
+.media-box img {
+  display: block;
+  max-width: 100%;
+  max-height: 46vh;
+  border-radius: 6px;
+}
+
+.media-box.zoomed {
+  cursor: zoom-out;
+}
+
+/* 原尺寸：抽屉里放不下就滚动看，别缩成看不清的小图 */
+.media-box.zoomed img {
+  max-width: none;
+  max-height: none;
+}
+
+.media-box.audio {
+  padding: 14px 10px;
+  cursor: default;
+  background-image: none;
+  background-color: var(--fill);
+}
+
+.media-box audio {
+  width: 100%;
+}
+
 .binary {
   display: flex;
   flex-direction: column;
@@ -369,7 +474,6 @@ async function copy() {
   color: var(--text-3);
   text-align: center;
 }
-
 .binary p {
   font-size: 12.5px;
   color: var(--text-2);
@@ -379,6 +483,10 @@ async function copy() {
   margin-top: 8px;
   font-size: 11.5px;
   color: var(--text-3);
+}
+
+.note.warn {
+  color: var(--warn);
 }
 
 .foot {

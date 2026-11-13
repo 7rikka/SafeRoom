@@ -442,9 +442,46 @@ function tickDemo(): void {
 
 /* ---------------- VTF 解析（浏览器预览的假数据） ---------------- */
 
+/**
+ * 演示用的极简 wav：8 kHz / 8 bit / 单声道，0.4 秒 440 Hz 正弦。
+ *
+ * 只是为了浏览器模式下点开 `sound/*.wav` 时 `<audio>` 有东西可放——
+ * 真机走的是后端返回的原文件字节，不经过这个函数。
+ */
+function demoWav(): string {
+  const rate = 8000;
+  const samples = Math.round(rate * 0.4);
+  const bytes = new Uint8Array(44 + samples);
+  const view = new DataView(bytes.buffer);
+  const ascii = (at: number, s: string) => {
+    for (let i = 0; i < s.length; i += 1) bytes[at + i] = s.charCodeAt(i);
+  };
+  ascii(0, "RIFF");
+  view.setUint32(4, 36 + samples, true);
+  ascii(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // 单声道
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  ascii(36, "data");
+  view.setUint32(40, samples, true);
+  for (let i = 0; i < samples; i += 1) {
+    const fade = Math.min(1, i / 400, (samples - i) / 400);
+    bytes[44 + i] = 128 + Math.round(60 * fade * Math.sin((i / rate) * 440 * 2 * Math.PI));
+  }
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return `data:audio/wav;base64,${btoa(bin)}`;
+}
+
 /** 画一张渐变图当预览，省得在浏览器模式下打开是空白 */
-function fakeVtfPixels(w: number, h: number): string {
-  const arr = new Uint8Array(w * h * 4);
+function fakeVtfPixels(w: number, h: number): string {  const arr = new Uint8Array(w * h * 4);
   for (let y = 0; y < h; y += 1) {
     for (let x = 0; x < w; x += 1) {
       const i = (y * w + x) * 4;
@@ -1395,6 +1432,46 @@ export const mockApi = {
 
   async vpkEntryRead(_path: string, entry: string): Promise<VpkEntryView> {
     await delay(120);
+
+    // 演示模式也给一条能看的图片 / 能听的音频，否则这两个预览分支在浏览器里没法验
+    if (/\.(jpe?g|png|gif|webp|bmp)$/i.test(entry)) {
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="288">
+        <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#3a4250"/><stop offset="1" stop-color="#1d2229"/>
+        </linearGradient></defs>
+        <rect width="512" height="288" fill="url(#g)"/>
+        <text x="256" y="140" fill="#c8d2e0" font-family="monospace" font-size="22" text-anchor="middle">addonimage 预览</text>
+        <text x="256" y="170" fill="#7d8798" font-family="monospace" font-size="13" text-anchor="middle">演示模式 · 512 × 288</text>
+      </svg>`;
+      return {
+        path: entry,
+        bytes: 240_640,
+        kind: "image",
+        text: null,
+        truncated: false,
+        kv: [],
+        media: {
+          mime: "image/svg+xml",
+          dataUrl: `data:image/svg+xml,${encodeURIComponent(svg)}`,
+          width: 512,
+          height: 288,
+        },
+        note: null,
+      };
+    }
+    if (/\.(wav|mp3|ogg|mid|midi|flac)$/i.test(entry)) {
+      return {
+        path: entry,
+        bytes: 96_256,
+        kind: "audio",
+        text: null,
+        truncated: false,
+        kv: [],
+        media: { mime: "audio/wav", dataUrl: demoWav(), width: null, height: null },
+        note: null,
+      };
+    }
+
     const isAddon = entry.endsWith("addoninfo.txt");
     const text = isAddon
       ? '"AddonInfo"\n{\n\t"addonSteamAppID"\t"550"\n\t"title"\t"演示 Mod"\n\t"description"\t"浏览器预览模式下的假数据"\n}\n'
@@ -1412,6 +1489,8 @@ export const mockApi = {
             { key: "AddonInfo.description", value: "浏览器预览模式下的假数据" },
           ]
         : [],
+      media: null,
+      note: null,
     };
   },
 

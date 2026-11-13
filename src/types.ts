@@ -761,10 +761,23 @@ export interface KvPair {
 export interface VpkEntryView {
   path: string;
   bytes: number;
-  kind: "kv" | "text" | "binary";
+  kind: "kv" | "text" | "image" | "audio" | "binary";
   text: string | null;
   truncated: boolean;
   kv: KvPair[];
+  /** 图片 / 音频的预览数据（`data:` URL）；超过上限或格式不认识时为 null */
+  media: EntryMedia | null;
+  /** 需要额外告诉用户的一句话（例如「文件太大，没生成预览」） */
+  note: string | null;
+}
+
+/** 图片 / 音频预览：`dataUrl` 直接给 `<img>` / `<audio>` 用 */
+export interface EntryMedia {
+  mime: string;
+  dataUrl: string;
+  /** 只有图片有：像素尺寸，解析不出来为 null */
+  width: number | null;
+  height: number | null;
 }
 
 export interface SprayResult {

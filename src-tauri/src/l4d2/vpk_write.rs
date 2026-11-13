@@ -54,13 +54,17 @@ pub struct VpkSummary {
 pub struct VpkEntryView {
     pub path: String,
     pub bytes: u64,
-    /// `kv`（addoninfo 这类键值文件） / `text` / `binary`
+    /// `kv`（addoninfo 这类键值文件） / `text` / `image` / `audio` / `binary`
     pub kind: String,
     pub text: Option<String>,
     /// 超过预览上限被截断
     pub truncated: bool,
     /// 键值文件扁平化后的结果（分组用 `组.键` 表示）
     pub kv: Vec<KvPair>,
+    /// 图片 / 音频的预览数据（`data:` URL）；太大或不认识这个格式时为 `None`
+    pub media: Option<EntryMedia>,
+    /// 有一句话要额外告诉用户（比如「超过预览上限」）
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,10 +74,32 @@ pub struct KvPair {
     pub value: String,
 }
 
+/// 图片 / 音频预览：直接给 `data:` URL，前端塞进 `<img>` / `<audio>` 就能用。
+///
+/// 为什么不返回路径让前端自己读：这些文件在 VPK 包里，磁盘上没有对应文件；
+/// 解包到临时目录再给路径又得多管一份垃圾，几十 KB 的封面直接塞进响应最简单。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryMedia {
+    /// 按字节魔数判定，不看扩展名（见过 `.jpg` 里其实装着 PNG 的包）
+    pub mime: String,
+    pub data_url: String,
+    /// 只有图片有：像素尺寸，解析不出来就 `None`
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
 /// 预览上限：文本超过这个长度就截断（游戏里的 txt/vmt 都远小于它）。
 const TEXT_PREVIEW_MAX: usize = 64 * 1024;
+/// 图片预览上限。base64 会再涨 1/3，8 MB 原图 ≈ 11 MB 字符串；
+/// 工坊封面通常几十 KB，真要大图（几千像素的贴图）解包出来看更合适。
+const IMAGE_PREVIEW_MAX: usize = 8 * 1024 * 1024;
+/// 音频预览上限。L4D2 的音效多在几百 KB，整段语音 wav 也就几 MB；
+/// 再大的一律进不了浏览器解码器，塞进界面只会卡。
+const AUDIO_PREVIEW_MAX: usize = 16 * 1024 * 1024;
 
-/// 读包里某个文件的内容并按类型整理：键值文件解析成表，其余文本原样给，二进制只报大小。
+/// 读包里某个文件的内容并按类型整理：键值文件解析成表，文本原样给，
+/// 图片 / 音频给 `data:` URL，其余二进制只报大小。
 pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryView> {
     let archive = VpkArchive::open(vpk_path)?;
     let entry = archive
@@ -81,6 +107,34 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry_path}")))?;
     let bytes = archive.read_entry(entry)?;
     let size = bytes.len();
+
+    // 图片 / 音频先走一遍魔数探测：这类文件按文本读只会得到一堆乱码
+    if let Some(mime) = sniff_audio(&bytes) {
+        let too_big = size > AUDIO_PREVIEW_MAX;
+        return Ok(media_view(
+            &entry.path,
+            size,
+            "audio",
+            mime,
+            &bytes,
+            None,
+            too_big,
+            AUDIO_PREVIEW_MAX,
+        ));
+    }
+    if let Some((mime, dims)) = sniff_image(&bytes) {
+        let too_big = size > IMAGE_PREVIEW_MAX;
+        return Ok(media_view(
+            &entry.path,
+            size,
+            "image",
+            mime,
+            &bytes,
+            dims,
+            too_big,
+            IMAGE_PREVIEW_MAX,
+        ));
+    }
 
     let truncated = size > TEXT_PREVIEW_MAX;
     let slice = &bytes[..size.min(TEXT_PREVIEW_MAX)];
@@ -103,6 +157,8 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
             text: None,
             truncated: false,
             kv: Vec::new(),
+            media: None,
+            note: None,
         });
     }
 
@@ -128,7 +184,202 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         text: Some(text),
         truncated,
         kv,
+        media: None,
+        note: None,
     })
+}
+
+/// 拼一个图片 / 音频条目的返回结构；超上限时只带尺寸和一句说明，不带数据本体。
+#[allow(clippy::too_many_arguments)]
+fn media_view(
+    path: &str,
+    size: usize,
+    kind: &str,
+    mime: &str,
+    bytes: &[u8],
+    dims: Option<(u32, u32)>,
+    too_big: bool,
+    limit: usize,
+) -> VpkEntryView {
+    let media = (!too_big).then(|| EntryMedia {
+        mime: mime.to_string(),
+        data_url: data_url(mime, bytes),
+        width: dims.map(|d| d.0),
+        height: dims.map(|d| d.1),
+    });
+    let note = too_big.then(|| {
+        format!(
+            "文件 {} MB，超过 {} MB 预览上限（解包之后可以看原文件）",
+            mb(size),
+            limit / 1024 / 1024
+        )
+    });
+    VpkEntryView {
+        path: path.to_string(),
+        bytes: size as u64,
+        kind: kind.to_string(),
+        text: None,
+        truncated: false,
+        kv: Vec::new(),
+        media,
+        note,
+    }
+}
+
+fn mb(bytes: usize) -> String {
+    format!("{:.1}", bytes as f64 / 1024.0 / 1024.0)
+}
+
+fn data_url(mime: &str, bytes: &[u8]) -> String {
+    use base64::Engine;
+    format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+/// 按魔数认出音频。扩展名不可靠（工坊包里 `.wav` 装 WAVE、`.mp3` 装 ID3 是常态）。
+fn sniff_audio(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"MThd") {
+        return Some("audio/midi");
+    }
+    if bytes.starts_with(b"ID3") {
+        return Some("audio/mpeg");
+    }
+    // 没写 ID3 头的裸 MP3：帧同步字 11 位全 1（同时覆盖 ADTS/AAC）
+    if bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 {
+        return Some("audio/mpeg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    None
+}
+
+/// 按魔数认出图片，顺带把像素尺寸抠出来（只有头部，不解码像素）。
+fn sniff_image(bytes: &[u8]) -> Option<(&'static str, Option<(u32, u32)>)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.starts_with(&PNG_SIG) {
+        // 8 字节签名 + 4 字节长度 + "IHDR" + 4 字节宽 + 4 字节高
+        let dims = (bytes.len() >= 24 && &bytes[12..16] == b"IHDR")
+            .then(|| (be32(bytes, 16), be32(bytes, 20)));
+        return Some(("image/png", dims));
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(("image/jpeg", jpeg_size(bytes)));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let dims = (bytes.len() >= 10).then(|| (le16(bytes, 6) as u32, le16(bytes, 8) as u32));
+        return Some(("image/gif", dims));
+    }
+    if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+        // BITMAPINFOHEADER：宽高都是 32 位小端，高为负表示自上而下
+        let w = le32(bytes, 18) as i32;
+        let h = le32(bytes, 22) as i32;
+        return Some(("image/bmp", Some((w.unsigned_abs(), h.unsigned_abs()))));
+    }
+    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", webp_size(bytes)));
+    }
+    None
+}
+
+/// 在 JPEG 里找 SOF 段取宽高：逐段跳过 marker + 长度，见到 SOFn 就读。
+fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2usize;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        // 填充字节和「无长度」的标记
+        if marker == 0xFF {
+            i += 1;
+            continue;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        // 扫描数据开始，后面不会再有 SOF 了
+        if marker == 0xDA {
+            return None;
+        }
+        let seg_len = be16(bytes, i + 2) as usize;
+        if seg_len < 2 {
+            return None;
+        }
+        let is_sof = (0xC0..=0xCF).contains(&marker)
+            && marker != 0xC4
+            && marker != 0xC8
+            && marker != 0xCC;
+        if is_sof {
+            // SOFn: 长度(2) 精度(1) 高(2) 宽(2)
+            return Some((be16(bytes, i + 7) as u32, be16(bytes, i + 5) as u32));
+        }
+        i += 2 + seg_len;
+    }
+    None
+}
+
+fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    match &bytes[12..16] {
+        // 扩展格式：画布尺寸 24 位小端，比实际图像大 1
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return None;
+            }
+            let w = 1 + (bytes[24] as u32 | (bytes[25] as u32) << 8 | (bytes[26] as u32) << 16);
+            let h = 1 + (bytes[27] as u32 | (bytes[28] as u32) << 8 | (bytes[29] as u32) << 16);
+            Some((w, h))
+        }
+        // 有损：3 字节起始码 + 14 位宽 + 14 位高
+        b"VP8 " => {
+            if bytes.len() < 30 || &bytes[23..26] != [0x9D, 0x01, 0x2A] {
+                return None;
+            }
+            let w = (le16(bytes, 26) & 0x3FFF) as u32;
+            let h = (le16(bytes, 28) & 0x3FFF) as u32;
+            Some((w, h))
+        }
+        // 无损：14 位宽 + 14 位高，跨字节打包
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2F {
+                return None;
+            }
+            let b = |i: usize| bytes[i] as u32;
+            let w = 1 + (((b(22) & 0x3F) << 8) | b(21));
+            let h = 1 + (((b(24) & 0x0F) << 10) | (b(23) << 2) | ((b(22) & 0xC0) >> 6));
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn be16(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+fn le16(b: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([b[at], b[at + 1]])
+}
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+fn le32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
 fn flatten_kv(obj: &crate::l4d2::keyvalues::KvObject, prefix: &str, out: &mut Vec<KvPair>) {
@@ -543,5 +794,126 @@ mod tests {
         assert!(safe_rel_path("a/../../b").is_err());
         assert!(safe_rel_path("C:/Windows/x.dll").is_err());
         assert!(safe_rel_path("materials/ok.vtf").is_ok());
+    }
+
+    /* ---------------- 图片 / 音频预览 ---------------- */
+
+    /// 只造到 IHDR 为止的 PNG 头（够 `sniff_image` 取宽高）
+    fn png_head(w: u32, h: u32) -> Vec<u8> {
+        let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        v.extend_from_slice(&13u32.to_be_bytes());
+        v.extend_from_slice(b"IHDR");
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&[8, 6, 0, 0, 0]);
+        v
+    }
+
+    /// APP0 + SOF0 两段，够验证「逐段跳过找 SOFn」
+    fn jpeg_head(w: u16, h: u16) -> Vec<u8> {
+        let mut v = vec![0xFF, 0xD8];
+        v.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+        v.extend_from_slice(&[0u8; 14]);
+        v.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        v.extend_from_slice(&h.to_be_bytes());
+        v.extend_from_slice(&w.to_be_bytes());
+        v.extend_from_slice(&[0u8; 10]);
+        v
+    }
+
+    /// 44 字节的空 PCM wav 头
+    fn wav_head() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&36u32.to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+        v.extend_from_slice(&8000u32.to_le_bytes());
+        v.extend_from_slice(&8000u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&8u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&0u32.to_le_bytes());
+        v
+    }
+
+    #[test]
+    fn previews_image_and_audio_entries() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_media_view_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("media.vpk");
+        write_vpk(
+            &vpk,
+            &[
+                PackEntry {
+                    path: "addonimage.png".into(),
+                    data: png_head(64, 32),
+                },
+                // 扩展名写 jpg、内容其实是 PNG：按魔数走，别信扩展名
+                PackEntry {
+                    path: "materials/spray/logo.jpg".into(),
+                    data: png_head(128, 96),
+                },
+                PackEntry {
+                    path: "addonimage2.jpg".into(),
+                    data: jpeg_head(256, 128),
+                },
+                PackEntry {
+                    path: "sound/click.wav".into(),
+                    data: wav_head(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let png = read_entry_view(&vpk, "addonimage.png").unwrap();
+        assert_eq!(png.kind, "image");
+        assert!(png.text.is_none());
+        let media = png.media.expect("图片要给 data URL");
+        assert_eq!(media.mime, "image/png");
+        assert_eq!((media.width, media.height), (Some(64), Some(32)));
+        assert!(media.data_url.starts_with("data:image/png;base64,"));
+
+        let fake_jpg = read_entry_view(&vpk, "materials/spray/logo.jpg").unwrap();
+        let media = fake_jpg.media.expect("按魔数也要认出来");
+        assert_eq!(media.mime, "image/png", "扩展名不可信，魔数说了算");
+        assert_eq!((media.width, media.height), (Some(128), Some(96)));
+
+        let jpg = read_entry_view(&vpk, "addonimage2.jpg").unwrap();
+        let media = jpg.media.expect("JPEG 要能读出宽高");
+        assert_eq!(media.mime, "image/jpeg");
+        assert_eq!((media.width, media.height), (Some(256), Some(128)));
+
+        let wav = read_entry_view(&vpk, "sound/click.wav").unwrap();
+        assert_eq!(wav.kind, "audio");
+        let media = wav.media.expect("音频要给 data URL");
+        assert_eq!(media.mime, "audio/wav");
+        assert!(media.data_url.starts_with("data:audio/wav;base64,"));
+        assert_eq!((media.width, media.height), (None, None), "音频没有像素尺寸");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn flags_oversized_media_instead_of_inlining_it() {
+        // 用假文件头把体积撑过上限：能认出格式，但不该把 8 MB 之后的数据塞进响应
+        let mut big = png_head(4096, 4096);
+        big.resize(IMAGE_PREVIEW_MAX + 1, 0);
+        let view = media_view(
+            "addonimage.png",
+            big.len(),
+            "image",
+            "image/png",
+            &big,
+            Some((4096, 4096)),
+            true,
+            IMAGE_PREVIEW_MAX,
+        );
+        assert_eq!(view.kind, "image");
+        assert!(view.media.is_none(), "超上限不要内联数据");
+        assert!(view.note.unwrap_or_default().contains("预览上限"));
     }
 }
