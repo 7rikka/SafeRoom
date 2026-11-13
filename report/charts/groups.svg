@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="302" viewBox="0 0 720 302" font-family="Microsoft YaHei,PingFang SC,Hiragino Sans GB,Segoe UI,sans-serif">
+<rect width="720" height="302" fill="#ffffff"/>
+<rect x="96" y="12" width="9" height="9" rx="2" fill="#12a150"/>
+<text x="110" y="20" font-size="11" fill="#8b94a3">已完成</text>
+<rect x="157" y="12" width="9" height="9" rx="2" fill="#c3cad6"/>
+<text x="171" y="20" font-size="11" fill="#8b94a3">剩余</text>
+<text x="86" y="55.0" font-size="12" fill="#1f2430" text-anchor="end">感染者</text>
+<rect x="96" y="34" width="224.6" height="34" rx="4" fill="#c3cad6" opacity="0.35"/>
+<rect x="96" y="34" width="105.1" height="34" rx="4" fill="#12a150" opacity="0.85"/>
+<text x="328.6" y="55.0" font-size="11" fill="#8b94a3">46.8%</text>
+<text x="86" y="97.0" font-size="12" fill="#1f2430" text-anchor="end">幸存者</text>
+<rect x="96" y="76" width="236.2" height="34" rx="4" fill="#c3cad6" opacity="0.35"/>
+<rect x="96" y="76" width="214.7" height="34" rx="4" fill="#12a150" opacity="0.85"/>
+<text x="340.2" y="97.0" font-size="11" fill="#8b94a3">90.9%</text>
+<text x="86" y="139.0" font-size="12" fill="#1f2430" text-anchor="end">游戏内容</text>
+<rect x="96" y="118" width="289.4" height="34" rx="4" fill="#c3cad6" opacity="0.35"/>
+<text x="393.4" y="139.0" font-size="11" fill="#8b94a3">0.0%</text>
+<text x="86" y="181.0" font-size="12" fill="#1f2430" text-anchor="end">武器细分</text>
+<rect x="96" y="160" width="149.3" height="34" rx="4" fill="#c3cad6" opacity="0.35"/>
+<text x="253.3" y="181.0" font-size="11" fill="#8b94a3">0.0%</text>
+<text x="86" y="223.0" font-size="12" fill="#1f2430" text-anchor="end">游戏模式</text>
+<rect x="96" y="202" width="528.0" height="34" rx="4" fill="#c3cad6" opacity="0.35"/>
+<text x="632.0" y="223.0" font-size="11" fill="#8b94a3">0.0%</text>
+<text x="86" y="265.0" font-size="12" fill="#1f2430" text-anchor="end">物品细分</text>
+<rect x="96" y="244" width="69.2" height="34" rx="4" fill="#c3cad6" opacity="0.35"/>
+<text x="173.2" y="265.0" font-size="11" fill="#8b94a3">0.0%</text>
+</svg>

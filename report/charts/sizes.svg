@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="240" viewBox="0 0 720 240" font-family="Microsoft YaHei,PingFang SC,Hiragino Sans GB,Segoe UI,sans-serif">
+<rect width="720" height="240" fill="#ffffff"/>
+<text x="122" y="44.0" font-size="11.5" fill="#1f2430" text-anchor="end">0–1 MB</text>
+<rect x="132" y="26" width="135.1" height="28" rx="3" fill="#2f6feb" opacity="0.8"/>
+<text x="275.1" y="44.0" font-size="10.5" fill="#8b94a3">147/1117 · 13%</text>
+<text x="122" y="78.0" font-size="11.5" fill="#1f2430" text-anchor="end">1–10 MB</text>
+<rect x="132" y="60" width="336.4" height="28" rx="3" fill="#2f6feb" opacity="0.8"/>
+<text x="476.4" y="78.0" font-size="10.5" fill="#8b94a3">366/1376 · 27%</text>
+<text x="122" y="112.0" font-size="11.5" fill="#1f2430" text-anchor="end">10–50 MB</text>
+<rect x="132" y="94" width="478.0" height="28" rx="3" fill="#2f6feb" opacity="0.8"/>
+<text x="618.0" y="112.0" font-size="10.5" fill="#8b94a3">520/1512 · 34%</text>
+<text x="122" y="146.0" font-size="11.5" fill="#1f2430" text-anchor="end">50–100 MB</text>
+<rect x="132" y="128" width="89.2" height="28" rx="3" fill="#2f6feb" opacity="0.8"/>
+<text x="229.2" y="146.0" font-size="10.5" fill="#8b94a3">97/447 · 22%</text>
+<text x="122" y="180.0" font-size="11.5" fill="#1f2430" text-anchor="end">100–300 MB</text>
+<rect x="132" y="162" width="88.2" height="28" rx="3" fill="#2f6feb" opacity="0.8"/>
+<text x="228.2" y="180.0" font-size="10.5" fill="#8b94a3">96/427 · 22%</text>
+<text x="122" y="214.0" font-size="11.5" fill="#1f2430" text-anchor="end">≥300 MB</text>
+<rect x="132" y="196" width="14.7" height="28" rx="3" fill="#2f6feb" opacity="0.8"/>
+<text x="154.7" y="214.0" font-size="10.5" fill="#8b94a3">16/121 · 13%</text>
+</svg>
