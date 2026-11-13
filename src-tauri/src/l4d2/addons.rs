@@ -10,8 +10,16 @@ use crate::l4d2::addonlist::EnabledSource;
 use crate::l4d2::keyvalues;
 use crate::l4d2::vpk::{decode_text, VpkArchive};
 
-/// 封面图在 vpk 里的候选路径
-const IMAGE_CANDIDATES: [&str; 3] = ["addonimage.jpg", "addonimage.jpeg", "addonimage.png"];
+/// 封面图在 vpk 里的候选路径。
+///
+/// 带 `gif` 是因为工坊预览图有的就是动图：`save_cover` 按魔数写出来的名字
+/// 可能是 `addonimage.gif`，读的时候不认这份就等于白存。
+const IMAGE_CANDIDATES: [&str; 4] = [
+    "addonimage.jpg",
+    "addonimage.jpeg",
+    "addonimage.png",
+    "addonimage.gif",
+];
 const ADDONINFO_PATH: &str = "scripts/addoninfo.txt";
 const MAX_DESCRIPTION_CHARS: usize = 320;
 
@@ -740,6 +748,24 @@ mod tests {
         let (mods, warnings) = scan(&dir, &AllEnabled);
         assert!(mods.is_empty());
         assert!(warnings.is_empty(), "空目录不该有警告: {warnings:?}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 动图封面：`save_cover` 按魔数会写出 `addonimage.gif`，扫描时必须认得，
+    /// 否则工坊那 51 个动图预览等于白下（列表还是空图标）。
+    #[test]
+    fn gif_cover_counts_as_image() {
+        let dir = std::env::temp_dir().join(format!("l4d2_cover_gif_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("123.vpk");
+        std::fs::write(&vpk, b"not a real vpk").unwrap();
+        std::fs::write(dir.join("addonimage.gif"), b"GIF89a....").unwrap();
+
+        assert_eq!(
+            cover_path(&vpk).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+            Some("addonimage.gif".to_string())
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }

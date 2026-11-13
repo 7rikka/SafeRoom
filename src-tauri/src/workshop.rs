@@ -3388,7 +3388,8 @@ pub fn download(
 pub fn save_cover(settings: &Settings, url: &str, dir: &Path) -> AppResult<Option<String>> {
     use std::io::Read;
 
-    for existing in ["addonimage.jpg", "addonimage.jpeg", "addonimage.png"] {
+    // 已有封面就别重复下载（gif 也算：动图是我们自己写出去的）
+    for existing in ["addonimage.jpg", "addonimage.jpeg", "addonimage.png", "addonimage.gif"] {
         let path = dir.join(existing);
         if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
             return Ok(Some(existing.to_string()));

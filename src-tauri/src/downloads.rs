@@ -1150,10 +1150,18 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             return Ok(outcome);
         };
 
-        // 封面：vpk 里没有图（老 MOD 很常见），把工坊缩略图存一份到 MOD 旁边
-        if let Some(thumb) = task.thumb.as_deref() {
-            let _ = workshop::save_cover(&settings, thumb, &cover_dir);
-        }
+        // 封面：vpk 里没有图（老 MOD 很常见），把工坊缩略图存一份到 MOD 旁边。
+        // 记住真正落盘的文件名——下面写 meta.json 时用它，不能靠猜。
+        let saved_cover = match task.thumb.as_deref() {
+            Some(thumb) => match workshop::save_cover(&settings, thumb, &cover_dir) {
+                Ok(name) => name,
+                Err(err) => {
+                    crate::logs::warn("download", format!("封面保存失败：{err}"));
+                    None
+                }
+            },
+            None => None,
+        };
 
         // 记进库内元数据：工坊 id + 原始标题，后面显示 WORKSHOP 标识用
         let mut meta = MetaStore::load(&ctx.mods_dir);
@@ -1195,9 +1203,11 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                         .map(|i| i.description.clone())
                         .filter(|d| !d.trim().is_empty()),
                     tags: info.as_ref().map(|i| i.tags.clone()).unwrap_or_default(),
-                    cover: Some(match cover_dir.join("addonimage.jpg").is_file() {
-                        true => "addonimage.jpg".to_string(),
-                        false => format!("{}.jpg", task.workshop_id),
+                    // 封面文件名：用真正落盘的那个；这次没存成也认目录里已有的
+                    // （游戏库里 Steam 自己放的 `<id>.jpg` 就属于这种）
+                    cover: saved_cover.clone().or_else(|| {
+                        addons::cover_path(&path)
+                            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                     }),
                     added_at: Some(now_millis()),
                     source_url: Some(format!(
