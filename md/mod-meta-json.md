@@ -1,0 +1,122 @@
+# 单条 MOD 的 `meta.json` 字段说明
+
+每个按文件夹存放的 MOD 旁边会有一份 `meta.json`，记的是**这个 MOD 自己的来源信息**。
+它跟文件放在一起，所以把整个文件夹搬到另一个库、或者库目录换位置，工坊 id、标题、标签、
+封面都还在 —— 这正是库级 [`mods.json`](./mods-json.md) 做不到的。
+
+```
+I:\MOD\1086464333\
+├── 1086464333.vpk      MOD 本体
+├── addonimage.jpg      封面（VPK 里没有图时才存，见 cover 字段）
+└── meta.json           本文件
+```
+
+- 代码：`src-tauri/src/l4d2/addons.rs`（结构 `FolderMeta`，读写 `read_folder_meta` / `write_folder_meta`）
+- 文件名固定为 `meta.json`，与 VPK 同级
+
+> **只在「按文件夹存放」的库里才写**。游戏库是平铺的（`addons/xxx.vpk`、`addons/workshop/xxx.vpk`），
+> 往那儿写会让几百个 MOD 共用同一个 `meta.json`，所以下载收尾与补工时都会先判断
+> 「父目录是不是库根」，是就跳过。
+
+## 一、字段表
+
+字段名 camelCase，全部可选，缺失或格式不对按默认值解析（`#[serde(default)]`）。
+读取时会去掉 UTF-8 BOM（用记事本另存过的文件也能读）。
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `workshopId` | `string \| null` | `null` | 工坊物品 id。本地 MOD 为 `null`。有它 → 列表显示 WORKSHOP 徽章、能回链工坊页；自建库里目录名不是 id 时，这是唯一的来源线索 |
+| `title` | `string \| null` | `null` | 工坊上的**原始标题**（不是用户改的名）。vpk 里不一定有 addoninfo，光看文件名认不出是哪个 MOD。界面「名称」列的副标题与工坊标识靠它 |
+| `author` | `string \| null` | `null` | 作者昵称，来自工坊网页/接口。**只在 VPK 的 addoninfo 没写作者时才用**；两边都空还会去查全局 `author-cache.json` |
+| `publishedAt` | `number \| null` | `null` | 工坊发布时间，**毫秒**（接口给秒，取时 ×1000）。`0` 视作没有 |
+| `description` | `string \| null` | `null` | 工坊页简介全文（写入时不截断，读进界面时按 320 字截断）。**只在 addoninfo 没有简介时才用** |
+| `tags` | `string[]` | `[]` | 工坊标签，**英文原始值**（`Charger`、`Special Infected`…），界面按 `src/tags.ts` 翻中文。addoninfo 基本不填 `addonTags`，「标签」列只能靠这份；与 addoninfo 的标签合并去重（大小写不敏感） |
+| `cover` | `string \| null` | `null` | **封面文件名**（不是路径），默认 `addonimage.jpg`。老 MOD 的 VPK 里常常没有图，这时下载会把工坊缩略图存到 MOD 旁边，并存下真正落盘的名字（可能是 `addonimage.gif`，按图片魔数决定扩展名） |
+| `addedAt` | `number \| null` | `null` | 下载/入库时间，毫秒 |
+| `sourceUrl` | `string \| null` | `null` | 来源页面，形如 `https://steamcommunity.com/sharedfiles/filedetails/?id=<id>`，方便回去核对 |
+| `sha1` | `string \| null` | `null` | VPK 内容的 sha1（40 位小写十六进制）。文件名会变（`_v1` 后缀、重命名），addoninfo 里的 version 作者又常常不写，只有内容哈希能确定「两个文件是不是同一个东西」 |
+| `sha1Size` | `number \| null` | `null` | 算上面那份哈希时文件有多大（字节）。**校验用**，不是当前大小 |
+| `sha1Mtime` | `number \| null` | `null` | 算哈希时文件的修改时间（毫秒）。**校验用** |
+| `workshopUpdated` | `number \| null` | `null` | 工坊侧最后更新时间（`time_updated`，毫秒），「检查更新」的基线：接口现值比它大才提示有新版 |
+
+### sha1 的三个字段是一组
+
+算 sha1 要读完整个 VPK（几 GB 的整合包好几秒），所以是**懒算 + 缓存**：全库扫描时不算，
+真正要展示时才补（打开组详情、检查更新、判断两份文件是不是同一内容）。
+
+复用条件是「当时那个文件」与「现在这个文件」完全一致：
+
+```
+sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时间
+```
+
+对不上就当作没有缓存（重新算，算完覆盖这三个字段）。所以**手动替换 VPK 内容后不用清缓存**
+—— 大小或修改时间变了自动失效；但如果是「同名同大小、时间也被刻意改成一样」的替换，
+会误用旧哈希。
+
+## 二、示例
+
+真实文件（`I:\MOD\1086464333\meta.json`，仅 `sha1*` 三项因尚未算过而为 `null`）：
+
+```json
+{
+  "workshopId": "1086464333",
+  "title": "[AOT/SNK] Armored Titan as Charger",
+  "author": "Mixnace",
+  "publishedAt": 1500755392000,
+  "description": "Armored titan was a track star in highschool!\r\n\r\nFirst-person arms NOT YET included!",
+  "tags": ["Charger", "Special Infected"],
+  "cover": "addonimage.jpg",
+  "addedAt": 1794506134735,
+  "sourceUrl": "https://steamcommunity.com/sharedfiles/filedetails/?id=1086464333",
+  "sha1": null,
+  "sha1Size": null,
+  "sha1Mtime": null,
+  "workshopUpdated": 1500755392000
+}
+```
+
+本地拖入的 MOD 没有工坊来源，只有封面与哈希（`workshopId` / `title` / `sourceUrl` 都是 `null`，
+`addedAt` 是导入时间、`sha1Mtime` 是算哈希时那个文件自己的修改时间）：
+
+```json
+{
+  "cover": "addonimage.png",
+  "addedAt": 1794506134735,
+  "sha1": "0f1d2c7a4b9e83d5c6019ab27f4e33d0c8b5a961",
+  "sha1Size": 4823014,
+  "sha1Mtime": 1794506130000
+}
+```
+
+## 三、写入时机
+
+| 动作 | 入口 | 写法 |
+| --- | --- | --- |
+| 下载完成（按文件夹存放时） | `downloads.rs` 收尾 | **整份重建**：一次写全 id / 标题 / 作者 / 发布时间 / 简介 / 标签 / 封面 / `addedAt` / `sourceUrl` / `workshopUpdated`；旧的 `sha1*` 三项因此被清空（内容确实换了，重新算才对） |
+| 启动后补工坊信息 | `mods_enrich` | **增量 merge**：`read → get_or_insert → write`，已有值一律不覆盖（只补 null 与追加标签） |
+| 懒算 sha1 | `mods_sha1` | `read → 填 sha1 三项 → write`（其余字段原样保留） |
+
+- 写盘是**原子替换**：先写 `meta.json.tmp`，删旧文件，再 rename。半路断电不会留下半个 JSON。
+- 下载时的封面写入先于本文件：`save_cover` 返回真正落盘的文件名，直接填进 `cover`；这次没存成
+  （工坊图 404 / 网络断）就退回目录里已有的封面文件（游戏库里 Steam 自己放的 `<id>.jpg` 属于这种），
+  两个都没有则为 `null`，界面按「无封面」显示而不是空白框。
+- `title` 取工坊接口的标题；接口拉不到就退回下载任务里记的标题（那份是解析工坊链接时拿到的）。
+
+## 四、三层信息的合并顺序
+
+一次扫描里，同一个字段可能三处都有，后一层在值非空时覆盖前一层：
+
+1. VPK 内的 `scripts/addoninfo.txt` → 标题、作者、版本、`addonTags`、简介
+2. **本文件 `meta.json`** → id / 标题 / 作者（仅当 addoninfo 空）/ 时间 / 简介（仅当 addoninfo 空）/ 标签（合并）/ 封面 / sha1 / 更新基线
+3. 库级 `mods.json` → 非空时覆盖上面两层（`customTitle` 只认那一层）
+
+## 五、已知限制
+
+- **自定义名称（`customTitle`）与拆包分析（`analysis`）不在这里**，只在库级 `mods.json`。
+  把文件夹单独搬走，这两项会丢。
+- `cover` 存的是文件名，不是路径，也不存图片本身：文件名搬动/改名后这个字段只会变成
+  「猜得不对」，实际是否显示封面还看 `cover_path()` 找不找得到（它先认
+  `addonimage.{jpg,jpeg,png,gif}`，再认 `<vpk 同名>.{jpg,jpeg,png}`），所以字段过期不会导致图片消失。
+- `tags` 存英文原文，中文翻译在代码里（`src/tags.ts`），这里改中文不会生效。
+- 游戏库不写这个文件，游戏库里 MOD 的来源信息只在库级 `mods.json`（以及全局 `author-cache.json`）。
