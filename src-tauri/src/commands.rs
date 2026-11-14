@@ -1436,6 +1436,15 @@ pub fn download_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResul
     Ok(enabled)
 }
 
+/// 把主窗口从托盘 / 最小化状态叫回来。
+///
+/// 前端目前没直接用它；留着是因为「关闭即隐藏」之后总会有人问
+/// 「怎么把它调出来」，命令行 / 脚本也能用。
+#[tauri::command]
+pub fn window_reveal(app: tauri::AppHandle) {
+    crate::tray::reveal(&app);
+}
+
 /// 设置访问 Steam 接口的代理（空字符串表示直连）。
 #[tauri::command]
 pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {

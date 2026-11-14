@@ -19,6 +19,7 @@ mod servers;
 mod settings;
 mod spray;
 mod state;
+mod tray;
 mod ua;
 mod vtf;
 mod workshop;
@@ -114,6 +115,10 @@ pub fn run_with(initial: Option<String>) {
                     }
                 });
             }
+            // 托盘：关窗口只藏起来，退出走托盘右键菜单
+            if let Err(e) = tray::setup(&handle) {
+                logs::warn("tray", format!("托盘图标创建失败：{e}"));
+            }
             // 提醒小窗提前建好并藏着：窗口必须在主线程建，
             // 不能等到下载完成的通知线程上再建
             notify::preload(&handle);
@@ -129,6 +134,16 @@ pub fn run_with(initial: Option<String>) {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 主窗口点 X：藏到托盘不退出。下载队列、深链监听、清扫线程都不受影响，
+            // 真正的退出在托盘右键菜单里（`tray::exit`，那时 QUITTING 是 true）。
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if tray::should_hide(window.label()) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    logs::info("tray", "主窗口已收进托盘（程序仍在运行）");
+                    return;
+                }
+            }
             // 用户点 X 关掉日志窗口时，把设置里的开关同步关掉，
             // 否则下次启动又会莫名其妙弹出来。
             if window.label() != debug_window::LABEL {
@@ -210,6 +225,7 @@ pub fn run_with(initial: Option<String>) {
             commands::vpk_summary,
             commands::vpk_extract,
             commands::vpk_pack,
+            commands::window_reveal,
             commands::proxy_set,
             commands::proxy_auth_set,
             commands::proxy_detect,
