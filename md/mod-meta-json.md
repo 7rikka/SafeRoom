@@ -27,7 +27,8 @@ I:\MOD\1086464333\
 | --- | --- | --- | --- |
 | `workshopId` | `string \| null` | `null` | 工坊物品 id。本地 MOD 为 `null`。有它 → 列表显示 WORKSHOP 徽章、能回链工坊页；自建库里目录名不是 id 时，这是唯一的来源线索 |
 | `title` | `string \| null` | `null` | 工坊上的**原始标题**（不是用户改的名）。vpk 里不一定有 addoninfo，光看文件名认不出是哪个 MOD。界面「名称」列的副标题与工坊标识靠它 |
-| `author` | `string \| null` | `null` | 作者昵称，来自工坊网页/接口。**只在 VPK 的 addoninfo 没写作者时才用**；两边都空还会去查全局 `author-cache.json` |
+| `author` | `string \| null` | `null` | 作者 **SteamID64**（纯数字，如 `76561198006306928`），不是昵称。存 id 是因为昵称会改、会重名；界面显示的昵称由库内 `.saferoom/author-cache.json` 按 id 反查。早期版本这里写的是昵称，读取时按「不是纯数字就当昵称用」兼容 |
+| `authorName` | `string \| null` | `null` | 作者昵称的**快照**（接口当时返回的那份）。缓存没有这个 id 时用它兜底；界面优先用缓存（昵称可能已经改了） |
 | `publishedAt` | `number \| null` | `null` | 工坊发布时间，**毫秒**（接口给秒，取时 ×1000）。`0` 视作没有 |
 | `description` | `string \| null` | `null` | 工坊页简介全文（写入时不截断，读进界面时按 320 字截断）。**只在 addoninfo 没有简介时才用** |
 | `tags` | `string[]` | `[]` | 工坊标签，**英文原始值**（`Charger`、`Special Infected`…），界面按 `src/tags.ts` 翻中文。addoninfo 基本不填 `addonTags`，「标签」列只能靠这份；与 addoninfo 的标签合并去重（大小写不敏感） |
@@ -108,8 +109,13 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 一次扫描里，同一个字段可能三处都有，后一层在值非空时覆盖前一层：
 
 1. VPK 内的 `scripts/addoninfo.txt` → 标题、作者、版本、`addonTags`、简介
-2. **本文件 `meta.json`** → id / 标题 / 作者（仅当 addoninfo 空）/ 时间 / 简介（仅当 addoninfo 空）/ 标签（合并）/ 封面 / sha1 / 更新基线
+2. **本文件 `meta.json`** → id / 标题 / 作者（仅当 addoninfo 空；`author` 是 id，显示前查库内作者缓存，
+   缓存没有才用 `authorName` 快照）/ 时间 / 简介（仅当 addoninfo 空）/ 标签（合并）/ 封面 / sha1 / 更新基线
 3. 库级 `mods.json` → 非空时覆盖上面两层（`customTitle` 只认那一层）
+
+> 作者名缓存自己的位置：`<库>/.saferoom/author-cache.json`（键是**物品 id**）。
+> 换库就换一份；第一次绑定某个库时，如果库内还没有这个文件，会把配置目录里的旧缓存抄过来
+> （升级前存在 `%APPDATA%\com.saferoom.app\author-cache.json`）。
 
 ## 五、已知限制
 
@@ -119,4 +125,6 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
   「猜得不对」，实际是否显示封面还看 `cover_path()` 找不找得到（它先认
   `addonimage.{jpg,jpeg,png,gif}`，再认 `<vpk 同名>.{jpg,jpeg,png}`），所以字段过期不会导致图片消失。
 - `tags` 存英文原文，中文翻译在代码里（`src/tags.ts`），这里改中文不会生效。
-- 游戏库不写这个文件，游戏库里 MOD 的来源信息只在库级 `mods.json`（以及全局 `author-cache.json`）。
+- 游戏库不写这个文件，游戏库里 MOD 的来源信息只在库级 `mods.json`（以及库内作者缓存；
+  游戏库平铺时作者缓存仍写在该库的 `.saferoom` 里）。
+

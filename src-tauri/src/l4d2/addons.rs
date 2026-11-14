@@ -37,7 +37,15 @@ pub struct FolderMeta {
     pub workshop_id: Option<String>,
     /// 工坊上的原始标题（vpk 里不一定有 addoninfo，光看文件名认不出来）
     pub title: Option<String>,
+    /// 作者 **SteamID64**（纯数字），不是昵称。
+    ///
+    /// 存 id 的理由：昵称会改、会重名，id 不会；昵称在库内
+    /// `.saferoom/author-cache.json` 里按 id 反查。老数据里如果放的是昵称，
+    /// 读取时按「不是纯数字就当昵称用」兼容。
     pub author: Option<String>,
+    /// 作者昵称（接口当时返回的那一份）。缓存丢了也能显示，但**界面以缓存为准**，
+    /// 因为昵称可能已经改了。
+    pub author_name: Option<String>,
     /// 工坊发布时间（毫秒）
     pub published_at: Option<u64>,
     /// 工坊页简介
@@ -61,6 +69,32 @@ pub struct FolderMeta {
     pub sha1_mtime: Option<u64>,
     /// 工坊侧的最后更新时间（毫秒）。检查更新拿它和接口的 `time_updated` 比
     pub workshop_updated: Option<u64>,
+}
+
+/// 把 `meta.json` 里的作者信息翻成**界面上能显示的名字**。
+///
+/// 工坊入库时 `author` 存的是 SteamID64（昵称会改、id 不会），昵称在库内
+/// `.saferoom/author-cache.json` 里按物品 id 反查——查到缓存里已经更新过的昵称
+/// 比 `meta.json` 里那份快照新。缓存没有才退回快照 `authorName`。
+///
+/// 早期版本往 `author` 里写的就是昵称：不是纯数字就当昵称直接用，老库不用迁移。
+fn author_from_meta(meta: &FolderMeta) -> Option<String> {
+    let raw = meta.author.as_deref().map(str::trim).unwrap_or("");
+    let by_id = if raw.is_empty() {
+        None
+    } else if raw.chars().all(|c| c.is_ascii_digit()) {
+        // 纯数字 = SteamID64；缓存里没有就返回 None，绝不能把数字当昵称显示
+        crate::authors::name(raw)
+    } else {
+        Some(raw.to_string())
+    };
+    by_id.or_else(|| {
+        meta.author_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    })
 }
 
 /// 读 `<vpk 所在目录>/meta.json`；没有或格式不对都当没有。
@@ -392,6 +426,8 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
 
     // 跟着 MOD 走的元数据：库级 mods.json 会被它覆盖（同一份信息，单条更可靠）
     if let Some(meta) = read_folder_meta(abs_path) {
+        // 先算作者：下面几处 `filter/map` 会把 meta 的字段 move 走
+        let meta_author = author_from_meta(&meta);
         if let Some(id) = meta.workshop_id.filter(|s| !s.trim().is_empty()) {
             entry.workshop_id = Some(id);
             // 自建库按 `<id>/` 存放时，光看路径判断不出来源
@@ -401,7 +437,7 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
             entry.workshop_title = Some(title);
         }
         if entry.author.is_none() {
-            entry.author = meta.author.filter(|s| !s.trim().is_empty());
+            entry.author = meta_author;
         }
         // 工坊标签：addoninfo 基本不填 addonTags，靠下载时存下来的这份
         for tag in &meta.tags {
@@ -736,6 +772,31 @@ mod tests {
         fn is_enabled(&self, _rel_name: &str, default: bool) -> bool {
             default
         }
+    }
+
+    /// `meta.json` 的 `author` 现在存 SteamID64：不能把它当昵称显示，
+    /// 缓存查不到时要退回下载时记下那份昵称快照。
+    #[test]
+    fn folder_meta_author_is_id_or_snapshot() {
+        let named = FolderMeta {
+            author: Some("张三".into()),
+            ..Default::default()
+        };
+        assert_eq!(author_from_meta(&named).as_deref(), Some("张三"));
+
+        // 纯数字 = SteamID64；作者缓存里没有就留空（界面自己退回「未知」）
+        let id_only = FolderMeta {
+            author: Some("76561198000000000".into()),
+            ..Default::default()
+        };
+        assert_eq!(author_from_meta(&id_only), None);
+
+        let with_snapshot = FolderMeta {
+            author: Some("76561198000000000".into()),
+            author_name: Some("张三".into()),
+            ..Default::default()
+        };
+        assert_eq!(author_from_meta(&with_snapshot).as_deref(), Some("张三"));
     }
 
     /// 空库不该产生任何警告：界面按「N 个文件无法解析」展示 warnings，

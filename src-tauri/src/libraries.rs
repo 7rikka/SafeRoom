@@ -287,6 +287,10 @@ pub fn open(settings: &Settings, id: Option<&str>) -> AppResult<LibraryContext> 
         LibraryKind::Folder => EnabledSet::Folder(FolderState::load(&mods_dir)),
     };
 
+    // 作者缓存跟着库走：打开哪个库就把缓存指到它的 `.saferoom`。
+    // 扫库、下载、解析工坊都会走这里，所以不用每个命令各自记一遍。
+    crate::authors::bind(&crate::mods_meta::state_dir(&mods_dir));
+
     Ok(LibraryContext {
         entry,
         mods_dir,

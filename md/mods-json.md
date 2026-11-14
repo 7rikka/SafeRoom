@@ -212,4 +212,7 @@ VPK 是只读的压缩包，改不了里面的 `scripts/addoninfo.txt`。而这�
 
 - `customTitle` 与 `analysis` **只存在库级**，把 MOD 文件夹单独搬到另一个库，自定义名称和
   拆包缓存会丢（工坊 id/标题/标签不会）。
-- 作者名不在本文件里，走全局缓存 `author-cache.json`（与 `settings.json` 同目录）。
+- 作者名不在本文件里：库里 `meta.json` 的 `author` 存的是作者 SteamID64，昵称由
+  同目录的 `author-cache.json`（`<库>/.saferoom/author-cache.json`）按物品 id 反查。
+  缓存跟着库走，换库就换一份；没有库时（工坊页闲逛）才退到配置目录。
+

@@ -1,4 +1,4 @@
-//! 作者名缓存：工坊物品 id → 作者昵称，全局复用。
+//! 作者名缓存：工坊物品 id → 作者昵称。
 //!
 //! 工坊下载下来的 vpk 大多没有 addoninfo（`addonauthor` 是空的），列表里就只剩
 //! `2927231410.vpk` 这种文件名——那是工坊 id，不是作者。
@@ -6,8 +6,15 @@
 //! 昵称只有工坊网页（或 `profiles/<id64>/?xml=1`，限流极凶）才给，抓一次就存下来：
 //! 浏览详情、解析工坊页、下载、补齐任务都往这里写，扫描与列表只读。
 //!
-//! 文件放在 `%APPDATA%\<标识>\author-cache.json`，跟 `settings.json` 并排——
-//! 「谁做的这个物品」是关于工坊的事实，不属于某个库：换库、换游戏目录、重装都还在。
+//! 文件放在**当前库的 `.saferoom\author-cache.json`**（与 `mods.json` 并排）。
+//! 缓存跟着库走：一个库的作者表只对这个库有用，换库没必要再读别人的那一份；
+//! 库整个搬走/备份时作者名也跟着走。还没建库时（工坊页闲逛）退回到配置目录。
+//!
+//! 谁负责指路：`libraries::open`（按实际打开的库）和 `AppState::settings`
+//! （按当前库）都会调 `bind`，所以扫库、下载、解析工坊都写到正确的库里。
+//!
+//! MOD 自己目录里的 `meta.json` 存的是作者 **SteamID64**（数字），昵称靠这份缓存
+//! 翻译——工坊 id 与作者 id 都是稳定不变的，昵称会改。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,34 +47,66 @@ struct CacheFile {
 }
 
 struct Cache {
+    /// 当前缓存文件；`None` 表示还没 bind 过（此时只读不到任何东西）
+    path: Option<PathBuf>,
     file: CacheFile,
-    path: PathBuf,
 }
 
-static DIR: OnceLock<PathBuf> = OnceLock::new();
+/// 没有库时用的目录（配置目录，跟 `settings.json` 并排）
+static DEFAULT_DIR: OnceLock<PathBuf> = OnceLock::new();
 static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
 
-/// 由 `AppState::new` 调用一次，指定缓存文件所在目录（与 `settings.json` 同目录）。
+/// 由 `AppState::new` 调用一次：设置兜底目录并加载它。
 pub fn init(dir: &Path) {
-    let _ = DIR.set(dir.to_path_buf());
+    let _ = DEFAULT_DIR.set(dir.to_path_buf());
+    bind(dir);
 }
 
-fn cache_path() -> PathBuf {
-    DIR.get()
-        .cloned()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(FILE)
+/// 把缓存指到某个目录（通常是 `<库>/.saferoom`）。
+///
+/// 目录没变就什么都不做——下载线程、扫描、工坊抓取都会调它，不能每次都读一遍盘。
+pub fn bind(dir: &Path) {
+    let target = dir.join(FILE);
+    let Some(mut guard) = lock() else { return };
+    if guard.path.as_deref() == Some(target.as_path()) {
+        return;
+    }
+    // 这个库还没有自己的缓存：把旧版本存在配置目录里的那份直接抄过来。
+    // 不抄的话升级后 1000 多个 MOD 的作者名会集体消失，还得重新逐个抓（会被限流）。
+    if !target.exists() {
+        if let Some(fallback) = DEFAULT_DIR.get() {
+            let legacy = fallback.join(FILE);
+            if legacy != target {
+                let seeded = load(&legacy);
+                if !seeded.authors.is_empty() {
+                    save(&target, &seeded);
+                    logs::info(
+                        "authors",
+                        format!("作者缓存已迁入库内：{}（{} 条）", target.display(), seeded.authors.len()),
+                    );
+                }
+            }
+        }
+    }
+    guard.path = Some(target.clone());
+    guard.file = load(&target);
+    logs::info("authors", format!("作者缓存：{}", target.display()));
 }
 
-/// 取全局缓存。锁坏了（前面某个线程 panic）就当没有缓存，不影响主流程。
-fn cache() -> Option<MutexGuard<'static, Cache>> {
+fn lock() -> Option<MutexGuard<'static, Cache>> {
     let cell = CACHE.get_or_init(|| {
-        let path = cache_path();
-        Mutex::new(Cache {
-            file: load(&path),
-            path,
-        })
+        let mut cache = Cache {
+            path: None,
+            file: CacheFile::default(),
+        };
+        if let Some(dir) = DEFAULT_DIR.get() {
+            let path = dir.join(FILE);
+            cache.file = load(&path);
+            cache.path = Some(path);
+        }
+        Mutex::new(cache)
     });
+    // 锁坏了（前面某个线程 panic）就当没有缓存，不影响主流程
     cell.lock().ok()
 }
 
@@ -110,7 +149,7 @@ pub fn name(id: &str) -> Option<String> {
     if key.is_empty() {
         return None;
     }
-    let guard = cache()?;
+    let guard = lock()?;
     guard.file.authors.get(&key).map(|e| e.name.clone())
 }
 
@@ -123,7 +162,7 @@ pub fn remember(id: &str, name: &str) -> bool {
     if key.is_empty() || name.is_empty() {
         return false;
     }
-    let Some(mut guard) = cache() else {
+    let Some(mut guard) = lock() else {
         return false;
     };
     if let Some(existing) = guard.file.authors.get(&key) {
@@ -140,8 +179,10 @@ pub fn remember(id: &str, name: &str) -> bool {
         },
     );
     prune(&mut guard.file.authors);
-    let path = guard.path.clone();
-    save(&path, &guard.file);
+    // 没 bind 过目录（理论上只在初始化前）就只留内存
+    if let Some(path) = guard.path.clone() {
+        save(&path, &guard.file);
+    }
     logs::info("authors", format!("作者缓存：{key} → {name}"));
     true
 }
@@ -160,7 +201,7 @@ fn prune(map: &mut BTreeMap<String, AuthorEntry>) {
 
 /// 全部条目，新的在前（调试面板直接铺这个）。
 pub fn all() -> Vec<AuthorEntry> {
-    let Some(guard) = cache() else {
+    let Some(guard) = lock() else {
         return Vec::new();
     };
     let mut list: Vec<AuthorEntry> = guard.file.authors.values().cloned().collect();
@@ -174,18 +215,19 @@ pub fn entry(id: &str) -> Option<AuthorEntry> {
     if key.is_empty() {
         return None;
     }
-    cache()?.file.authors.get(&key).cloned()
+    lock()?.file.authors.get(&key).cloned()
 }
 
 /// 清空缓存，返回清掉的条数。
 pub fn clear() -> usize {
-    let Some(mut guard) = cache() else {
+    let Some(mut guard) = lock() else {
         return 0;
     };
     let removed = guard.file.authors.len();
     guard.file.authors.clear();
-    let path = guard.path.clone();
-    save(&path, &guard.file);
+    if let Some(path) = guard.path.clone() {
+        save(&path, &guard.file);
+    }
     if removed > 0 {
         logs::info("authors", format!("作者缓存已清空（{removed} 条）"));
     }
@@ -226,6 +268,23 @@ mod tests {
         assert!(load(&path).authors.is_empty());
 
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// 作者缓存跟着库走：同一个 id 在两个库里可以有两个昵称，切换后各读各的。
+    #[test]
+    fn bind_switches_cache_file_with_library() {
+        let a = temp_path("lib_a");
+        let b = temp_path("lib_b");
+        std::fs::write(&a, r#"{"authors":{"1":{"id":"1","name":"A库作者","at":1}}}"#).unwrap();
+        std::fs::write(&b, r#"{"authors":{"1":{"id":"1","name":"B库作者","at":2}}}"#).unwrap();
+
+        bind(a.parent().unwrap());
+        assert_eq!(name("1").as_deref(), Some("A库作者"));
+        bind(b.parent().unwrap());
+        assert_eq!(name("1").as_deref(), Some("B库作者"));
+
+        std::fs::remove_dir_all(a.parent().unwrap()).ok();
+        std::fs::remove_dir_all(b.parent().unwrap()).ok();
     }
 
     #[test]

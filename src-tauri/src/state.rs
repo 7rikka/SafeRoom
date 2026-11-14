@@ -48,7 +48,14 @@ impl AppState {
     }
 
     pub fn settings(&self) -> AppResult<Settings> {
-        Ok(self.lock()?.clone())
+        let settings = self.lock()?.clone();
+        // 作者缓存放在库内 `.saferoom`：顺手把它指到当前库。
+        // 这里开销只有一次路径比较（`bind` 目录没变就直接返回），
+        // 但能保证工坊页这种不打开库的命令也写到正确的库里。
+        if let Some(library) = settings.active_library() {
+            crate::authors::bind(&crate::mods_meta::state_dir(Path::new(&library.path)));
+        }
+        Ok(settings)
     }
 
     pub fn config_path(&self) -> &PathBuf {
