@@ -99,8 +99,114 @@ export function normalizeMapName(map: string): string {
 /**
  * 服务器上报的地图名 → 官方地图信息；不是官方图就返回 null。
  *
- * 服务器给的 map 可能大小写混着、个别地方还带 `.bsp`，统一归一化后再查表。
+ * 服务器给的 map 可能大小写混着、个别地方还带 `.bsp`，统一归一化后再查表；
+ * 查不到再看是不是「战役名 + 数字」那种写法（见 `parseCampaignLabel`）。
  */
 export function officialMapOf(map: string): OfficialMap | null {
-  return INDEX.get(normalizeMapName(map)) ?? null;
+  const key = normalizeMapName(map);
+  return INDEX.get(key) ?? parseCampaignLabel(key) ?? null;
+}
+
+/** 战役英文名 → 编号（中文名在 `CAMPAIGNS` 里，两套都认） */
+const CAMPAIGNS_EN: Record<number, string> = {
+  1: "Dead Center",
+  2: "Dark Carnival",
+  3: "Swamp Fever",
+  4: "Hard Rain",
+  5: "The Parish",
+  6: "The Passing",
+  7: "The Sacrifice",
+  8: "No Mercy",
+  9: "Crash Course",
+  10: "Death Toll",
+  11: "Dead Air",
+  12: "Blood Harvest",
+  13: "Cold Stream",
+  14: "The Last Stand",
+};
+
+const CAMPAIGN_BY_NAME = new Map<string, number>();
+for (const [id, name] of Object.entries(CAMPAIGNS)) {
+  CAMPAIGN_BY_NAME.set(name, Number(id));
+}
+for (const [id, name] of Object.entries(CAMPAIGNS_EN)) {
+  CAMPAIGN_BY_NAME.set(name.toLowerCase(), Number(id));
+}
+// 同一个战役在服务器上被译成了不止一种写法的，都收进来（只能是一对一，别乱加）
+CAMPAIGN_BY_NAME.set("静寂时分", 11);
+
+/**
+ * 「战役名 + 数字」形式的地图 → 官方地图。
+ *
+ * 有些服务器 / 地图包上报的不是 `c5m2_park`，而是战役名加第几关。实际见到过的写法：
+ *
+ * - `教区 2/5`、`教区 2`
+ * - `黑色狂欢节 [1/5]`、`黑色狂欢节[1]`（方括号是地图包作者随手敲的）
+ * - `黑色狂欢节 [1:高速公路]`、`死亡中心[1:旅馆]`（后面还跟了地图中文名）
+ * - `静寂时分[1:花房]`（「寂静时分」的另一种译名）
+ *
+ * 这些在 `cXmY_xxx` 的白名单里查不到，会被归进「第三方地图」，于是「只看官方图」的
+ * 筛选、按战役分组、按图筛选全都漏掉它。
+ *
+ * 只认最后那个数字（也就是「第几关」），`/5` 是作者写的总数，不参与定位；
+ * 名字必须能对上 14 个战役之一，其它「xxx 2」形式的字符串照样返回 null，
+ * 不会被误认成官方图。
+ */
+export function parseCampaignLabel(map: string): OfficialMap | null {
+  // 方括号、全角冒号这些包装先削掉，剩下的才是「名字 + 数字」
+  const text = map
+    .replace(/[[\]【】]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const m = text.match(
+    /^(.*?)[\s:：\-_]*(\d{1,2})(?:\s*\/\s*\d{1,2})?(?:\s*[:：][\s\S]*)?$/,
+  );
+  // 没有序号、只有地图名的写法（`黑色狂欢节 [高速公路]`）走另一条路
+  if (!m) return matchCampaignMapName(text);
+  const name = m[1].trim();
+  const campaign = CAMPAIGN_BY_NAME.get(name) ?? CAMPAIGN_BY_NAME.get(name.replace(/\s+/g, " "));
+  if (!campaign) return null;
+  const maps = OFFICIAL_MAPS[campaign] ?? [];
+  const stage = Number(m[2]);
+  if (stage < 1 || stage > maps.length) return null;
+  return { campaign, stage, map: maps[stage - 1] };
+}
+
+/**
+ * 战役 → 中文地图名 → 关卡序号。
+ *
+ * 只收「在服务器上报里真的见过、并且能和数字写法对上」的那几个名字：
+ * `黑色狂欢节 [1:高速公路]` 与 `黑色狂欢节 [高速公路]` 是同一张图，前者给了序号，
+ * 后者只能靠这张表。**没见过的名字一律不猜**——猜错会把第三方图塞进官方分组，
+ * 比留在「第三方地图」里糟糕得多。
+ */
+const MAP_NAMES_ZH: Record<number, Record<string, number>> = {
+  1: { 旅馆: 1, 街道: 2 },
+  2: { 高速公路: 1, 过山车: 3, 谷仓: 4, 音乐会: 5, 演唱会: 5 },
+  3: { 乡村: 1 },
+  6: { 河畔: 1 },
+  9: { 停车场: 2 },
+  10: { 排水沟: 2 },
+  11: { 花房: 1 },
+};
+
+/**
+ * 「战役名 + 地图中文名」但不带序号的形式（`黑色狂欢节 [高速公路]`）。
+ *
+ * 名字要整段命中才能定位，`死亡丧钟 [白嫖公路]` 这种借用官方战役名的自制图
+ * 会因为查不到名字而返回 null——宁可留在第三方，也不硬塞进官方分组。
+ */
+function matchCampaignMapName(text: string): OfficialMap | null {
+  const entries = [...CAMPAIGN_BY_NAME.entries()].sort((a, b) => b[0].length - a[0].length);
+  for (const [name, campaign] of entries) {
+    if (!text.toLowerCase().startsWith(name.toLowerCase())) continue;
+    const rest = text.slice(name.length).replace(/^[\s:：\-_]+/, "").trim();
+    if (!rest) continue;
+    const stage = MAP_NAMES_ZH[campaign]?.[rest];
+    if (!stage) continue;
+    const maps = OFFICIAL_MAPS[campaign] ?? [];
+    if (stage < 1 || stage > maps.length) continue;
+    return { campaign, stage, map: maps[stage - 1] };
+  }
+  return null;
 }

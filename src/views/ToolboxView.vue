@@ -1635,9 +1635,9 @@ function applySavedFilters() {
   const pick = <T extends string>(keys: readonly { key: T }[], raw: string, fallback: T): T =>
     keys.some((k) => k.key === raw) ? (raw as T) : fallback;
   restoringFilters = true;
-  // 存档里的地图名可能是旧的大小写写法（`C12m1_hilltop`），归一化后再塞回下拉，
-  // 否则 select 找不到匹配的 option 会显示成空白
-  filterMap.value = f.map ? normalizeMapName(f.map) : "";
+  // 存档里的地图名可能是旧的大小写写法（`C12m1_hilltop`），也可能还是「黑色狂欢节 1/5」
+  // 这种战役写法，都先归一键再塞回下拉，否则 select 找不到匹配的 option 会显示成空白
+  filterMap.value = f.map ? mapKeyOf(f.map) : "";
   filterPlayers.value = pick(PLAYER_FILTERS, f.players, "any");
   filterPing.value = pick(PING_FILTERS, f.ping, "any");
   filterVac.value = pick(VAC_FILTERS, f.vac, "any");
@@ -1675,6 +1675,17 @@ interface MapGroup {
 }
 
 /**
+ * 地图归一键：官方图统一抹成 `cXmY_xxx`，第三方就用归一化后的原始名。
+ *
+ * 同一个战役的不同写法（`c2m1_highway` / `黑色狂欢节 1/5` / `Dark Carnival 1/5`）
+ * 必须落到同一个 key 上，否则地图下拉里会出现三行「同一张图」、台数还各算各的。
+ */
+function mapKeyOf(map: string): string {
+  const hit = officialMapOf(map);
+  return hit ? hit.map : normalizeMapName(map);
+}
+
+/**
  * 地图选项：从当前列表现算，再分成「官方 · 战役名」若干组 + 「第三方地图」一组，官方在前。
  *
  * 官方判定查的是 `l4d2-maps.ts` 里的白名单（Valve 官方 14 个战役 57 张图），
@@ -1682,12 +1693,12 @@ interface MapGroup {
  * 它塞进死亡中心。
  */
 const mapGroups = computed<MapGroup[]>(() => {
-  // key 用归一化名：有的服把同一张图报成 `C12m1_hilltop`，不合并会在下拉里出现两个
-  // 长得一样的选项、台数还各自算一半
+  // key 走 `mapKeyOf`：有的服把同一张图报成 `C12m1_hilltop`，也有的报「黑色狂欢节 1/5」，
+  // 不合并会在地图下拉里出现好几个长得不一样的选项、台数还各自算一半
   const count = new Map<string, number>();
   for (const s of servers.value) {
     if (!s.map) continue;
-    const key = normalizeMapName(s.map);
+    const key = mapKeyOf(s.map);
     if (!key) continue;
     count.set(key, (count.get(key) ?? 0) + 1);
   }
@@ -1737,7 +1748,7 @@ function matchesFilter(s: ServerInfo): boolean {
     if (!officialMapOf(s.map)) return false;
   } else if (filterMap.value === MAP_SCOPE_CUSTOM) {
     if (officialMapOf(s.map)) return false;
-  } else if (filterMap.value && normalizeMapName(s.map) !== normalizeMapName(filterMap.value)) {
+  } else if (filterMap.value && mapKeyOf(s.map) !== filterMap.value) {
     return false;
   }
 
