@@ -241,6 +241,12 @@ pub struct Settings {
     pub active_library_id: Option<String>,
     /// 访问 Steam 接口用的代理，例如 `http://127.0.0.1:7890`，为空表示直连
     pub proxy: Option<String>,
+    /// 代理的 HTTP Basic 认证用户名（可空）。企业代理普遍要账号，
+    /// 只填地址的话会在 CONNECT 上收到 407。
+    pub proxy_username: Option<String>,
+    /// 代理密码。这份配置和 `settings.json` 里的其它内容一样是**明文**存的，
+    /// 界面上也直说了——本机配置没有可用的密钥环，不假装加密。
+    pub proxy_password: Option<String>,
     /// 工坊接口的语言（`schinese` / `tchinese` / `english` / `japanese` …）。
     /// Steam 只会返回作者做过多语言版本的字段，简介原文由作者撰写，不会被翻译。
     pub workshop_language: String,
@@ -324,6 +330,8 @@ impl Default for Settings {
             libraries: Vec::new(),
             active_library_id: None,
             proxy: None,
+            proxy_username: None,
+            proxy_password: None,
             workshop_language: "schinese".to_string(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
@@ -429,6 +437,37 @@ impl Settings {
 
     pub fn library(&self, id: &str) -> Option<&LibraryEntry> {
         self.libraries.iter().find(|l| l.id == id)
+    }
+
+    /// 真正交给 ureq 的代理地址：把账号密码塞进 URL 的 userinfo 段。
+    ///
+    /// ureq 2.x 的 `Proxy` 字段是 crate 内可见的，外面没法设账号，只能拼成
+    /// `http://user:pass@host:port` 再让它自己拆。几个必须踩准的点：
+    /// - 地址里没写协议时补 `http://`，否则 `127.0.0.1:7897` 拼出来会变成
+    ///   `user:pass@"127.0.0.1:7897"` 这种没有 host 的东西；
+    /// - 密码里带 `@` 是安全的（ureq 用 `rsplitn(2, '@')` 取最后一个），
+    ///   带 `:` 也安全（它用小写 `splitn(2, ':')`，密码里剩下的冒号原样保留）；
+    /// - 用户自己在地址里填了 `user:pass@` 时**不再叠加**，以他填的为准。
+    pub fn proxy_url(&self) -> Option<String> {
+        let raw = self.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let user = self
+            .proxy_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(user) = user else {
+            return Some(raw.to_string());
+        };
+        let (scheme, rest) = match raw.split_once("://") {
+            Some((scheme, rest)) => (scheme, rest.trim_end_matches('/')),
+            None => ("http", raw),
+        };
+        // 地址里已经有账号了，别覆盖用户的写法
+        if rest.contains('@') {
+            return Some(format!("{scheme}://{rest}"));
+        }
+        let password = self.proxy_password.as_deref().unwrap_or("");
+        Some(format!("{scheme}://{user}:{password}@{rest}"))
     }
 
     /// 当前库；id 失效时退化为第一个。

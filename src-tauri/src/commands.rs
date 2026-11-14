@@ -924,7 +924,7 @@ fn safe_image_name(raw: &str, fallback: &str) -> String {
 pub async fn image_meta(state: State<'_, AppState>, url: String) -> AppResult<Option<u64>> {
     let url = check_image_url(&url)?;
     // 图片也吃「设置 → 网络代理」里的代理，跟工坊接口一个策略
-    let proxy = state.settings().ok().and_then(|s| s.proxy);
+    let proxy = state.settings().ok().and_then(|s| s.proxy_url());
     tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<u64>> {
         let agent = workshop::http_agent(proxy.as_deref())?;
         // HEAD 被图床拒掉不算错误：这只是个「顺手显示大小」的附加信息
@@ -963,7 +963,7 @@ pub async fn image_save(
 ) -> AppResult<Option<SavedImage>> {
     let url = check_image_url(&url)?;
     let file_name = safe_image_name(&name, "saferoom-image");
-    let proxy = state.settings().ok().and_then(|s| s.proxy);
+    let proxy = state.settings().ok().and_then(|s| s.proxy_url());
     tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<SavedImage>> {
         use tauri_plugin_dialog::DialogExt;
 
@@ -1055,7 +1055,7 @@ fn check_public_http(url: &str) -> AppResult<String> {
 pub async fn image_fetch(state: State<'_, AppState>, url: String) -> AppResult<String> {
     let url = check_public_http(&url)?;
     // 简介里的图（imgur 之类）同样走「设置 → 网络代理」那份代理
-    let proxy = state.settings().ok().and_then(|s| s.proxy);
+    let proxy = state.settings().ok().and_then(|s| s.proxy_url());
     tauri::async_runtime::spawn_blocking(move || -> AppResult<String> {
         use base64::Engine;
 
@@ -1440,15 +1440,51 @@ pub fn download_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResul
 #[tauri::command]
 pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
     let trimmed = proxy.trim().to_string();
-    let value = if trimmed.is_empty() {
-        None
-    } else {
-        // 先校验格式，避免保存一个用不了的地址
-        workshop::check_proxy(&trimmed)?;
-        Some(trimmed)
-    };
-    state.mutate_settings(|s| s.proxy = value.clone())?;
-    Ok(value)
+    if trimmed.is_empty() {
+        state.mutate_settings(|s| s.proxy = None)?;
+        return Ok(None);
+    }
+    // 粘进来的地址可能自带 `user:pass@`：拆成两个字段，地址只留 host。
+    // 否则界面上一路显示着密码，日志和 downloads.json 也容易把它带出去。
+    let (clean, creds) = workshop::split_proxy_credentials(&trimmed);
+    workshop::check_proxy(&clean)?;
+    if let Some((user, pass)) = creds.as_ref() {
+        workshop::check_proxy_auth(&clean, Some(user), Some(pass))?;
+    }
+    state.mutate_settings(|s| {
+        s.proxy = Some(clean.clone());
+        if let Some((user, pass)) = creds.as_ref() {
+            s.proxy_username = Some(user.clone());
+            s.proxy_password = Some(pass.clone());
+        }
+    })?;
+    Ok(Some(clean))
+}
+
+/// 保存代理的 HTTP Basic 账号密码（用户名留空表示不需要认证）。
+///
+/// 只动这两个字段，地址原样留着；保存前拿「地址 + 账号」真的拼一遍，
+/// 拼不出来当场报错，省得等到解析工坊时才收到 407。
+#[tauri::command]
+pub fn proxy_auth_set(
+    state: State<'_, AppState>,
+    username: Option<String>,
+    password: Option<String>,
+) -> AppResult<bool> {
+    let settings = state.settings()?;
+    let user = username
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pass = password.unwrap_or_default();
+    if let (Some(url), Some(user)) = (settings.proxy.as_deref(), user.as_deref()) {
+        workshop::check_proxy_auth(url, Some(user), Some(&pass))?;
+    }
+    state.mutate_settings(|s| {
+        s.proxy_username = user.clone();
+        // 没有用户名就没有认证，密码留着没意义
+        s.proxy_password = if user.is_some() { Some(pass.clone()) } else { None };
+    })?;
+    Ok(user.is_some())
 }
 
 /// 探测 Windows 系统代理（Clash / v2rayN 开了「系统代理」时就是这条）。
@@ -2308,7 +2344,7 @@ pub async fn update_check(app: AppHandle, state: State<'_, AppState>) -> AppResu
     let settings = state.settings()?;
     let url = settings.update_url();
     let channel = settings.update_channel().to_string();
-    let proxy = settings.proxy.clone();
+    let proxy = settings.proxy_url();
     let current = app.package_info().version.to_string();
     tauri::async_runtime::spawn_blocking(move || {
         update::check(&url, &channel, proxy.as_deref(), &current)
@@ -2326,7 +2362,7 @@ pub async fn update_download(
     sha1: Option<String>,
 ) -> AppResult<String> {
     let settings = state.settings()?;
-    let proxy = settings.proxy.clone();
+    let proxy = settings.proxy_url();
     let config_dir = state
         .config_path()
         .parent()
@@ -2881,7 +2917,7 @@ pub async fn servers_browse(
     // 条数不传：中转固定给满 10000（Steam 单次上限），客户端只关心区域。
     let settings = state.settings()?;
     let via_proxy = settings.server_via_proxy;
-    let proxy = settings.proxy.clone();
+    let proxy = settings.proxy_url();
     let blocks = settings.server_blocks.clone();
     logs::info(
         "servers",

@@ -1195,12 +1195,18 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
         match raw {
             Some(raw) => match ureq::Proxy::new(&raw) {
                 Ok(proxy) => {
-                    crate::logs::net("servers", format!("中转请求走代理：{raw}"));
+                    crate::logs::net(
+                        "servers",
+                        format!("中转请求走代理：{}", crate::workshop::mask_proxy(&raw)),
+                    );
                     builder = builder.proxy(proxy);
                 }
                 Err(err) => crate::logs::warn(
                     "servers",
-                    format!("代理地址用不了（{raw}）：{err}，这次按直连发"),
+                    format!(
+                        "代理地址用不了（{}）：{err}，这次按直连发",
+                        crate::workshop::mask_proxy(&raw)
+                    ),
                 ),
             },
             None => crate::logs::warn(

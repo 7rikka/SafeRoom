@@ -565,6 +565,80 @@ pub fn check_proxy(raw: &str) -> AppResult<()> {
     validate_proxy(raw).map(|_| ())
 }
 
+/// 校验「地址 + 账号 + 密码」能不能拼成 ureq 认得的代理。
+///
+/// 密码里出现 `@` / `:` 是允许的（ureq 分别用 `rsplitn(2,'@')` 和小写
+/// `splitn(2,':')` 切），但结尾的 `/`、空格、以及用户名里带 `@` 会把地址切坏，
+/// 这里提前让 ureq 解析一遍，把错误落在保存按钮上而不是等到下载时才报。
+pub fn check_proxy_auth(url: &str, username: Option<&str>, password: Option<&str>) -> AppResult<()> {
+    let url = validate_proxy(url)?;
+    let Some(user) = username.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if user.contains('@') || user.contains('/') {
+        return Err(AppError::Proxy(format!(
+            "代理用户名里不能有 @ 或 /（收到的是 {user}）"
+        )));
+    }
+    if user.chars().any(char::is_whitespace) {
+        return Err(AppError::Proxy("代理用户名里不能有空格".to_string()));
+    }
+    if password.unwrap_or("").chars().any(char::is_whitespace) {
+        return Err(AppError::Proxy("代理密码里不能有空格".to_string()));
+    }
+    let (scheme, rest) = match url.split_once("://") {
+        Some((scheme, rest)) => (scheme, rest.trim_end_matches('/')),
+        None => ("http", url.trim_end_matches('/')),
+    };
+    let joined = format!("{scheme}://{user}:{}@{rest}", password.unwrap_or(""));
+    ureq::Proxy::new(&joined)
+        .map_err(|e| AppError::Proxy(format!("地址 + 账号拼不成合法代理：{e}")))?;
+    Ok(())
+}
+
+/// 把 `http://user:pass@host:port` 拆成（地址, 账号密码）。
+///
+/// 粘整条带账号的代理地址是最常见的用法（浏览器/系统设置里就是那么写的），
+/// 存的时候把 userinfo 摘出来单独放，界面才不会一路显示着密码。
+/// 分隔符取**最后一个** `@`：密码里带 `@` 也不会切错。
+pub fn split_proxy_credentials(raw: &str) -> (String, Option<(String, String)>) {
+    let trimmed = raw.trim();
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let Some((userinfo, host)) = rest.rsplit_once('@') else {
+        return (trimmed.to_string(), None);
+    };
+    let (user, pass) = match userinfo.split_once(':') {
+        Some((u, p)) => (u.to_string(), p.to_string()),
+        None => (userinfo.to_string(), String::new()),
+    };
+    let clean = match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host.to_string(),
+    };
+    (clean, Some((user, pass)))
+}
+
+/// 把代理地址里的密码打码，只留 `user:***@host:port`。
+///
+/// 下载任务卡片、日志都会显示「这条走了哪个代理」，原样带出密码就等于把它
+/// 写进了 `downloads.json` 和界面的 tooltip 里。
+pub fn mask_proxy(raw: &str) -> String {
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), raw),
+    };
+    match rest.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(u, _)| u);
+            format!("{scheme}{user}:***@{host}")
+        }
+        None => raw.to_string(),
+    }
+}
+
 /// 把网络错误收敛成一句能读的话：折叠 ureq 的重复前缀，并截断过长的系统错误。
 fn clean_detail(e: impl std::fmt::Display) -> String {
     // ureq 会把 Transport 错误套两层，Display 出来就是
@@ -607,7 +681,7 @@ pub struct ProbeResult {
 /// 于是网络明明通畅也会被报成「连接失败」，把一个正常网络吓成故障。
 pub fn probe(settings: &Settings) -> ProbeResult {
     let started = Instant::now();
-    let agent = match agent(settings.proxy.as_deref()) {
+    let agent = match agent(settings.proxy_url().as_deref()) {
         Ok(a) => a,
         Err(err) => {
             return ProbeResult {
@@ -759,7 +833,7 @@ fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json
             format!("  入参 · itemcount={} · {}（表单编码）", ids.len(), ids.join(",")),
         );
         let started = Instant::now();
-        let request = agent(settings.proxy.as_deref())?.post(API_URL).send_form(&form);
+        let request = agent(settings.proxy_url().as_deref())?.post(API_URL).send_form(&form);
         match request {
             Ok(resp) => {
                 let status = resp.status();
@@ -876,7 +950,7 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 顺带把接口没有的东西也抠出来：星级、评价数、tag 分组、作者昵称。
     let page = language_token(&settings.workshop_language).and_then(|token| {
         crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图 / 作者）…");
-        scrape_page(id, token, settings.proxy.as_deref())
+        scrape_page(id, token, settings.proxy_url().as_deref())
     });
 
     // 作者昵称优先用网页里那份：`profiles/<id>/?xml=1` 限流极凶（同一个出口连着查就 429），
@@ -886,7 +960,7 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .and_then(|p| p.author_name.clone())
         .or_else(|| {
             crate::logs::progress("正在获取作者昵称…");
-            fetch_author_name(&author_steam_id, settings.proxy.as_deref())
+            fetch_author_name(&author_steam_id, settings.proxy_url().as_deref())
         });
     match &author_name {
         Some(name) => {
@@ -961,7 +1035,7 @@ fn parse_collection_children(json: &serde_json::Value) -> Option<Vec<String>> {
 /// 把网络故障当成「不是合集」会退化成去下合集封面那张 jpg。
 fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Vec<String>>> {
     let form = [("collectioncount", "1"), ("publishedfileids[0]", id)];
-    let agent = agent(settings.proxy.as_deref())
+    let agent = agent(settings.proxy_url().as_deref())
         .map_err(|e| AppError::other(format!("连接 Steam 失败：{e}")))?;
     crate::logs::net("http", format!("→ POST {COLLECTION_URL}（探测是否合集）"));
     let resp = agent
@@ -1041,7 +1115,7 @@ fn fetch_collection(
     let mut page = PageScrape::default();
     if let Some(token) = language_token(&settings.workshop_language) {
         crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图）…");
-        if let Some(found) = scrape_page(id, token, settings.proxy.as_deref()) {
+        if let Some(found) = scrape_page(id, token, settings.proxy_url().as_deref()) {
             page = found;
         }
     }
@@ -1517,9 +1591,9 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 昵称先看网页那份（下载/补全时本来就要抓这一页，顺带就有），
     // `profiles/<id>/?xml=1` 只在网页抓不到时兜底——它 429 得很勤。
     let author = language_token(&settings.workshop_language)
-        .and_then(|token| scrape_page(id, token, settings.proxy.as_deref()))
+        .and_then(|token| scrape_page(id, token, settings.proxy_url().as_deref()))
         .and_then(|page| page.author_name)
-        .or_else(|| fetch_author_name(&creator, settings.proxy.as_deref()));
+        .or_else(|| fetch_author_name(&creator, settings.proxy_url().as_deref()));
     if let Some(name) = &author {
         crate::authors::remember(id, name);
     }
@@ -1540,7 +1614,7 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
         }
     }
 
-    let page = scrape_page(id, "schinese", settings.proxy.as_deref())?;
+    let page = scrape_page(id, "schinese", settings.proxy_url().as_deref())?;
     let description = page.cn_description.unwrap_or_default();
     // 简介为空也可能还有作者/标题：面板里那两样都要用，别一起丢掉
     if description.is_empty() && page.cn_title.is_none() && page.author_name.is_none() {
@@ -1849,7 +1923,7 @@ pub fn download_proxy(settings: &Settings) -> Option<String> {
         return None;
     }
     // 解析失败当作直连：真正的错误会在解析直链那一步以更清楚的文案报出来
-    resolve_proxy(settings.proxy.as_deref()).ok().flatten()
+    resolve_proxy(settings.proxy_url().as_deref()).ok().flatten()
 }
 
 /// 直链信息：地址 + 总长度 + 是否支持分块。
@@ -3202,7 +3276,7 @@ pub fn download(
             "下载链路：{}",
             proxy_url
                 .as_deref()
-                .map(|p| format!("经代理 {p}"))
+                .map(|p| format!("经代理 {}", mask_proxy(p)))
                 .unwrap_or_else(|| "直连（不走代理）".to_string())
         ),
     );

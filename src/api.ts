@@ -279,6 +279,7 @@ const COMMAND_ZH: Record<string, string> = {
   path_open: "打开本地路径",
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
+  proxy_auth_set: "设置代理账号",
   server_connect: "连接服务器",
   server_detail: "查询服务器详情",
   server_favorite_toggle: "收藏服务器",
@@ -1087,6 +1088,14 @@ export const api = {
 
   setProxy: (proxy: string) =>
     call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
+
+  /** 代理的 HTTP Basic 账号密码（用户名留空 = 不需要认证） */
+  setProxyAuth: (username: string | null, password: string | null) =>
+    call<boolean>(
+      "proxy_auth_set",
+      { username, password },
+      () => mockApi.setProxyAuth(username, password),
+    ),
 
   /** 下载 MOD 本身是否走代理（关掉 = CDN 直连） */
   setDownloadProxy: (enabled: boolean) =>

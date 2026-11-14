@@ -8,6 +8,10 @@
 - 全部**不需要 API key**，也不需要 SteamCMD；只读公开数据
 - 所有请求都走 `agent()`：`connect timeout 6s`、整体 `timeout 15s`、UA `saferoom/<版本>`（`USER_AGENT`，由 `CARGO_PKG_VERSION` 拼出）
 - 代理策略：手填代理优先，没填就跟 Windows 系统代理；`cfg!(test)` 下强制直连
+- 代理认证：`proxy_username` / `proxy_password` 两个字段（HTTP Basic）。真正用的时候由
+  `Settings::proxy_url()` 拼成 `http://user:pass@host:port` 交给 ureq——它的 `Proxy` 字段是
+  crate 内可见的，外面只能走 URL。密码里带 `@` / `:` 都安全（ureq 分别用 `rsplitn(2,'@')` 和小写
+  `splitn(2,':')` 切）；界面/日志/`downloads.json` 里一律经 `mask_proxy()` 打成 `user:***@host`。
 
 ## 总览
 

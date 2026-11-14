@@ -134,6 +134,10 @@ export interface Settings {
   addonlistLock: boolean;
   /** 访问 Steam 接口的代理，例如 http://127.0.0.1:7890 */
   proxy: string | null;
+  /** 代理的 HTTP Basic 认证用户名（可空；企业代理一般要） */
+  proxyUsername: string | null;
+  /** 代理密码。和 settings.json 里其它配置一样是明文存的 */
+  proxyPassword: string | null;
   /** 工坊接口语言：schinese / tchinese / english / japanese … */
   workshopLanguage: string;
   /** 标签显示语言：zh / en */

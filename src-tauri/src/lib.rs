@@ -211,6 +211,7 @@ pub fn run_with(initial: Option<String>) {
             commands::vpk_extract,
             commands::vpk_pack,
             commands::proxy_set,
+            commands::proxy_auth_set,
             commands::proxy_detect,
             commands::download_proxy_set,
             commands::lists_load,

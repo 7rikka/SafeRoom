@@ -296,12 +296,18 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     if let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         match ureq::Proxy::new(raw) {
             Ok(parsed) => {
-                crate::logs::net("update", format!("更新请求走代理：{raw}"));
+                crate::logs::net(
+                    "update",
+                    format!("更新请求走代理：{}", crate::workshop::mask_proxy(raw)),
+                );
                 builder = builder.proxy(parsed);
             }
             Err(err) => crate::logs::warn(
                 "update",
-                format!("代理地址用不了（{raw}）：{err}，这次按直连发"),
+                format!(
+                    "代理地址用不了（{}）：{err}，这次按直连发",
+                    crate::workshop::mask_proxy(raw)
+                ),
             ),
         }
     }

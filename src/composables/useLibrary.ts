@@ -50,6 +50,10 @@ const serverViaProxy = ref(true);
 /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
 const launchOptions = ref("");
 const proxy = ref<string | null>(null);
+/** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
+const proxyUsername = ref<string | null>(null);
+/** 代理密码：明文存在 settings.json 里，界面也照实说明 */
+const proxyPassword = ref<string | null>(null);
 /** 调试模式（开一个窗口实时看后台日志） */
 const debugMode = ref(false);
 /** 开关调试窗口的快捷键，例如 Ctrl+F12（只在程序窗口有焦点时生效） */
@@ -236,6 +240,8 @@ export function useLibrary() {
       serverViaProxy.value = boot.settings.serverViaProxy ?? true;
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
+      proxyUsername.value = boot.settings.proxyUsername ?? null;
+      proxyPassword.value = boot.settings.proxyPassword ?? null;
       debugMode.value = boot.settings.debugMode ?? false;
       debugShortcut.value = boot.settings.debugShortcut || "Ctrl+F12";
       setDebugTrace(debugMode.value);
@@ -717,9 +723,37 @@ export function useLibrary() {
     try {
       const saved = await api.setProxy(value.trim());
       proxy.value = saved;
-      if (settingsRef.value) settingsRef.value = { ...settingsRef.value, proxy: saved };
+      // 地址里若自带 user:pass@，后端会把它拆进两个字段，这里跟着刷一下
+      const fresh = await api.settings();
+      proxyUsername.value = fresh.proxyUsername ?? null;
+      proxyPassword.value = fresh.proxyPassword ?? null;
+      if (settingsRef.value) settingsRef.value = fresh;
       toast.success(saved ? "代理已保存" : "已切换为直连");
       return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 保存代理的账号密码；用户名清空即取消认证 */
+  async function setProxyAuth(username: string, password: string) {
+    try {
+      const enabled = await api.setProxyAuth(
+        username.trim() || null,
+        password || null,
+      );
+      proxyUsername.value = enabled ? username.trim() : null;
+      proxyPassword.value = enabled ? password : null;
+      if (settingsRef.value) {
+        settingsRef.value = {
+          ...settingsRef.value,
+          proxyUsername: proxyUsername.value,
+          proxyPassword: proxyPassword.value,
+        };
+      }
+      toast.success(enabled ? "代理账号已保存" : "已取消代理认证");
+      return enabled;
     } catch (err) {
       toast.error(toMessage(err));
       return null;
@@ -1156,6 +1190,9 @@ export function useLibrary() {
     serverViaProxy,
     setServerViaProxy,
     proxy,
+    proxyUsername,
+    proxyPassword,
+    setProxyAuth,
     debugMode,
     debugShortcut,
     appVersion,

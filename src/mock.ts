@@ -195,6 +195,8 @@ let settings: Settings = {
   installMode: "hardlink",
   addonlistLock: true,
   proxy: null,
+  proxyUsername: null,
+  proxyPassword: null,
   workshopLanguage: "schinese",
   tagLang: "zh",
   namePriority: "original",
@@ -1661,6 +1663,17 @@ export const mockApi = {
     await delay(80);
     settings = { ...settings, proxy: proxy || null };
     return proxy || null;
+  },
+
+  async setProxyAuth(username: string | null, password: string | null): Promise<boolean> {
+    await delay(80);
+    const user = (username ?? "").trim() || null;
+    settings = {
+      ...settings,
+      proxyUsername: user,
+      proxyPassword: user ? password : null,
+    };
+    return user !== null;
   },
 
   async setDownloadProxy(enabled: boolean): Promise<boolean> {

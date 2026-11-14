@@ -1066,7 +1066,10 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                     }
                     // 走 CDN 才会带上代理；游戏缓存复制那条路径一直是 None
                     if let Some(proxy) = &snap.proxy {
-                        task.proxy = Some(proxy.clone());
+                        // 打码后再落进任务记录：这份会写进 downloads.json、还会显示在
+                        // 下载卡片的 tooltip 上，带着密码出去不合适。真正发请求用的是
+                        // workshop 那边手里那份完整地址，不靠这个字段。
+                        task.proxy = Some(crate::workshop::mask_proxy(proxy));
                     }
                     // 校验读的是本地盘：这时的「已校验字节」不能盖掉「已下载字节」，
                     // 否则组任务按字节算的进度会从 100% 倒退回 0；速度也要清零，

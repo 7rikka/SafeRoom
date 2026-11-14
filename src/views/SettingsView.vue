@@ -69,6 +69,9 @@ const {
   renameLibrary,
   removeLibrary,
   proxy,
+  proxyUsername,
+  proxyPassword,
+  setProxyAuth,
   setProxy,
   debugMode,
   setDebugMode,
@@ -224,6 +227,11 @@ const saving = ref(false);
 const detecting = ref(false);
 const proxyInput = ref("");
 const savingProxy = ref(false);
+/** 代理认证：草稿值，点保存才写盘（密码框支持临时显示明文） */
+const proxyUserDraft = ref("");
+const proxyPassDraft = ref("");
+const showProxyPass = ref(false);
+const savingProxyAuth = ref(false);
 /** Windows 系统代理由后端探测，手填为空时应用会用它 */
 const systemProxy = ref<string | null>(null);
 const probing = ref(false);
@@ -462,6 +470,31 @@ async function onSaveProxy(value?: string) {
   savingProxy.value = false;
 }
 
+/** 保存代理账号密码（用户名留空 = 不需要认证） */
+async function onSaveProxyAuth() {
+  savingProxyAuth.value = true;
+  try {
+    await setProxyAuth(proxyUserDraft.value, proxyPassDraft.value);
+    proxyPassDraft.value = "";
+  } finally {
+    savingProxyAuth.value = false;
+  }
+}
+
+/** 取消代理认证：清两个字段，地址不动 */
+async function onSaveProxyAuthClear() {
+  savingProxyAuth.value = true;
+  try {
+    const done = await setProxyAuth("", "");
+    if (done !== null) {
+      proxyUserDraft.value = "";
+      proxyPassDraft.value = "";
+    }
+  } finally {
+    savingProxyAuth.value = false;
+  }
+}
+
 async function onProbe() {
   probing.value = true;
   probeResult.value = null;
@@ -500,6 +533,15 @@ watch(
   launchOptions,
   (saved) => {
     if (!argsDirty.value && saved !== argsDraft.value) argsDraft.value = saved;
+  },
+  { immediate: true },
+);
+
+// 代理账号同理：设置读回来先填上，用户改过就不再覆盖
+watch(
+  proxyUsername,
+  (saved) => {
+    if (!proxyUserDraft.value) proxyUserDraft.value = saved ?? "";
   },
   { immediate: true },
 );
@@ -886,6 +928,68 @@ async function onLaunchGame() {
             </button>
           </div>
           <p class="note">只支持 http / https 代理，且必须带端口（如 127.0.0.1:7890）；保存时会校验。</p>
+        </div>
+
+        <div class="field">
+          <label class="label">代理认证（可选）</label>
+          <div class="row">
+            <input
+              v-model="proxyUserDraft"
+              class="input"
+              placeholder="用户名"
+              spellcheck="false"
+              autocomplete="off"
+              @keydown.enter="onSaveProxyAuth"
+            />
+            <div class="pass-wrap">
+              <input
+                v-model="proxyPassDraft"
+                class="input"
+                :type="showProxyPass ? 'text' : 'password'"
+                placeholder="密码"
+                spellcheck="false"
+                autocomplete="new-password"
+                @keydown.enter="onSaveProxyAuth"
+              />
+              <button
+                class="icon-btn tiny pass-eye"
+                :title="showProxyPass ? '隐藏密码' : '显示密码'"
+                type="button"
+                @click="showProxyPass = !showProxyPass"
+              >
+                <Icon :name="showProxyPass ? 'eye-off' : 'eye'" :size="13" />
+              </button>
+            </div>
+            <button
+              class="btn"
+              :disabled="savingProxyAuth || (!proxyUserDraft.trim() && !proxyPassword)"
+              @click="onSaveProxyAuth"
+            >
+              {{ savingProxyAuth ? "保存中…" : "保存" }}
+            </button>
+            <button
+              v-if="proxyUsername"
+              class="btn btn-ghost"
+              :disabled="savingProxyAuth"
+              @click="onSaveProxyAuthClear"
+            >
+              取消认证
+            </button>
+          </div>
+          <p class="note">
+            企业 / 校园网代理要账号时填在这里，走 HTTP Basic（<code class="mono">CONNECT</code>
+            带 <code class="mono">Proxy-Authorization</code>）。用户名留空即视为不需要认证。
+          </p>
+          <p class="note faint">
+            当前状态：
+            <template v-if="proxyUsername">
+              已配置账号 <strong>{{ proxyUsername }}</strong
+              >，密码{{ proxyPassword ? "已保存" : "为空" }}
+            </template>
+            <template v-else>未配置账号密码</template>
+            。密码和其它配置一样<strong>明文存在</strong>
+            <code class="mono">settings.json</code> 里，本机没有可用的密钥环，不假装加密。
+          </p>
         </div>
 
         <div class="field">
@@ -1866,6 +1970,26 @@ async function onLaunchGame() {
   color: var(--text-3);
   margin-bottom: 6px;
   letter-spacing: 0.3px;
+}
+
+/* 密码框：右边叠一个显示/隐藏按钮，输入的右边留出位置 */
+.pass-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 160px;
+  display: flex;
+}
+
+.pass-wrap .input {
+  width: 100%;
+  padding-right: 30px;
+}
+
+.pass-eye {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
 }
 
 .path-line {
