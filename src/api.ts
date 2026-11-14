@@ -275,6 +275,7 @@ const COMMAND_ZH: Record<string, string> = {
   mod_verify: "校验 MOD",
   mod_workshop_refresh: "补全工坊字段",
   mods_backfill_titles: "补齐工坊标题",
+  mods_backfill_stop: "中止补齐工坊标题",
   mods_reorder: "调整加载顺序",
   mods_scan: "扫描 MOD 库",
   network_probe: "测试 Steam 连通性",
@@ -643,6 +644,17 @@ export const api = {
       mockApi.backfillTitles(),
     ),
 
+  /** 中止正在跑的补全任务：手上这一条处理完就停，已写入的不回滚 */
+  backfillStop: () =>
+    call<boolean>("mods_backfill_stop", {}, () => Promise.resolve(true)),
+
+  /**
+   * 补全**单个** MOD 的工坊原样字段（作者 ID / filename / file_size /
+   * file_url / preview_url / 订阅收藏浏览数），写进它自己的 `meta.json`。
+   *
+   * 已经补过的返回 `null`（不重复联网）——所以详情面板可以每次都调。
+   * 游戏库平铺的 MOD 没有自己的文件夹，永远返回 `null`。
+   */
   modWorkshopRefresh: (fileName: string, libraryId?: string | null) =>
     call<Record<string, unknown> | null>(
       "mod_workshop_refresh",
@@ -1168,6 +1180,12 @@ export const api = {
   setNotifications: (enabled: boolean) =>
     call<boolean>("notifications_set", { enabled }, () =>
       mockApi.setNotifications(enabled),
+    ),
+
+  /** 启动时是否自动补工坊标题/标签；关掉会立刻中止正在跑的那一趟 */
+  setAutoBackfill: (enabled: boolean) =>
+    call<boolean>("auto_backfill_set", { enabled }, () =>
+      mockApi.setAutoBackfill(enabled),
     ),
 
   /** 探测 Windows 系统代理；没有就返回 null（应用会直连） */

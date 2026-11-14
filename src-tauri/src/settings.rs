@@ -302,6 +302,13 @@ pub struct Settings {
     pub favorite_servers: Vec<String>,
     /// 调试模式：额外开一个窗口实时显示后台日志
     pub debug_mode: bool,
+    /// 启动后是否自动给「缺标题/标签」的工坊 MOD 补一遍工坊数据。
+    ///
+    /// 补一条要打两三次网络（物品接口 + 工坊网页 + 可能的作者 XML），
+    /// 库里新下载几千个 MOD 时这一趟能跑几小时，日志里全是请求，
+    /// 还容易撞上 Steam 的 429。关掉后只在右键「校验」时按单个 MOD 去拉。
+    #[serde(default = "default_true")]
+    pub auto_backfill_titles: bool,
     /// 接收哪个频道的更新：`stable` / `beta`
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
@@ -351,6 +358,7 @@ impl Default for Settings {
             server_blocks: Vec::new(),
             favorite_servers: Vec::new(),
             debug_mode: false,
+            auto_backfill_titles: true,
             debug_shortcut: default_debug_shortcut(),
             update_channel: default_update_channel(),
             auto_check_update: true,

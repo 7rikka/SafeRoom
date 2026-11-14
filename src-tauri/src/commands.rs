@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -2682,6 +2683,12 @@ pub fn workshop_language_set(state: State<'_, AppState>, language: String) -> Ap
     state.mutate_settings(|s| s.workshop_language = lang)
 }
 
+/// 「补全工坊信息」的中止开关：几千条的长循环里每处理一条看一次。
+///
+/// 只置位不杀线程——手上那条 `workshop::fetch` 有 12 秒超时，等它自己回来
+/// 比强行打断安全（半截写进 meta.json 才是麻烦）。
+static BACKFILL_CANCEL: AtomicBool = AtomicBool::new(false);
+
 /// 给「已经下载、但没存标题」的工坊 MOD 补一次标题。
 ///
 /// 早期版本只记了 workshop_id，列表里只能显示 `2396847377.vpk`。
@@ -2699,10 +2706,21 @@ pub async fn mods_backfill_titles(
         if pending.is_empty() {
             return Ok(0);
         }
+        // 新一轮开始，清掉上次留下的中止标记
+        BACKFILL_CANCEL.store(false, Ordering::Relaxed);
         logs::info("mods", format!("{} 个工坊 MOD 缺标题/发布时间，开始补", pending.len()));
         let mut filled = 0usize;
         let mut touched = 0usize;
         for (name, id) in pending {
+            // 一条要打两三次网络，几千条就是几小时：每处理一条看一眼要不要收手。
+            // 中止时已经写进 meta.json 的那部分不受影响，只跳过剩下的。
+            if BACKFILL_CANCEL.load(Ordering::Relaxed) {
+                logs::info(
+                    "mods",
+                    format!("补全已中止：本轮处理 {touched} 个，剩下的下次启动再补"),
+                );
+                break;
+            }
             match workshop::fetch(&id, &settings) {
                 Ok(item) => {
                     let title = item.title.trim().to_string();
@@ -2728,32 +2746,18 @@ pub async fn mods_backfill_titles(
                     let abs = ctx.mods_dir.join(&name);
                     if abs.parent() != Some(ctx.mods_dir.as_path()) {
                         let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
-                        folder.workshop_id.get_or_insert_with(|| id.clone());
-                        if folder.title.is_none() && !item.title.trim().is_empty() {
-                            folder.title = Some(item.title.clone());
-                        }
-                        if folder.author.is_none() {
-                            folder.author = item.author_name.clone();
-                        }
-                        if folder.published_at.is_none() && item.time_created > 0 {
-                            folder.published_at = Some(item.time_created);
-                        }
-                        if folder.description.is_none() && !item.description.trim().is_empty() {
-                            folder.description = Some(item.description.clone());
-                        }
-                        for tag in &item.tags {
-                            let tag = tag.trim();
-                            if !tag.is_empty()
-                                && !folder.tags.iter().any(|t| t.eq_ignore_ascii_case(tag))
-                            {
-                                folder.tags.push(tag.to_string());
-                            }
-                        }
+                        // 作者存 SteamID64，其余接口字段（filename / file_size /
+                        // file_url / preview_url / 订阅收藏浏览数）一并补进 meta.json
+                        folder.fill_workshop(&item);
                         if let Err(err) = addons::write_folder_meta(&abs, &folder) {
                             logs::warn("mods", format!("写 {name} 的 meta.json 失败：{err}"));
                         }
                     }
                     touched += 1;
+                    // 中途落盘：用户随时可能关程序或点停止，不能只在跑完时存一次
+                    if touched % 50 == 0 {
+                        let _ = store.save();
+                    }
                 }
                 // 没网/被限流就跳过，不影响其它 MOD
                 Err(err) => logs::warn("mods", format!("补标题失败 {name} · {err}")),
@@ -2772,6 +2776,16 @@ pub async fn mods_backfill_titles(
     })
     .await
     .map_err(|e| AppError::other(format!("补工坊信息任务异常: {e}")))?
+}
+
+/// 中止正在跑的「补全工坊信息」任务（当前这一条处理完就停）。
+///
+/// 关掉「启动时自动补全」时前端顺手调一次，否则用户得等这一趟跑完才生效。
+#[tauri::command]
+pub fn mods_backfill_stop() -> bool {
+    BACKFILL_CANCEL.store(true, Ordering::Relaxed);
+    logs::info("mods", "收到中止请求：当前这条处理完就停");
+    true
 }
 
 /* ---------------- 单个 MOD 的工坊元数据 ---------------- */
@@ -4541,6 +4555,20 @@ fn deeplink_status_now() -> DeeplinkStatus {
         exe,
         matches_current,
     }
+}
+
+/// 启动时是否自动补工坊标题/标签（一次几千条，会连着跑很久）。
+///
+/// 关掉的瞬间就把正在跑的那一趟叫停：用户点这个开关的意思就是「现在别拉了」，
+/// 让他等到跑完再生效等于没关。
+#[tauri::command]
+pub fn auto_backfill_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.auto_backfill_titles = enabled)?;
+    if !enabled {
+        BACKFILL_CANCEL.store(true, Ordering::Relaxed);
+        logs::info("mods", "已关闭自动补全，正在中止当前任务");
+    }
+    Ok(enabled)
 }
 
 /// 下载任务的状态提醒（桌面右下角小窗）开关。

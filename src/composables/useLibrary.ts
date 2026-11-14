@@ -41,6 +41,8 @@ const verifyDownloads = ref(true);
 const downloadViaProxy = ref(true);
 /** 下载任务的桌面右下角提醒 */
 const notifications = ref(true);
+/** 启动后是否自动补工坊标题/标签（几千条时会连着跑很久） */
+const autoBackfillTitles = ref(true);
 /** 安装到游戏的方式 */
 const installMode = ref<InstallMode>("hardlink");
 /** 保存加载顺序时把 addonlist.txt 锁成只读 */
@@ -212,7 +214,7 @@ export function useLibrary() {
 
   /** 早期下载没存工坊标题/标签，启动后补一次；补到了就重扫 */
   async function backfillTitles() {
-    if (backfillStarted || !activeId.value) return;
+    if (backfillStarted || !activeId.value || !autoBackfillTitles.value) return;
     backfillStarted = true;
     try {
       const filled = await api.backfillTitles(activeId.value);
@@ -237,6 +239,7 @@ export function useLibrary() {
       verifyDownloads.value = boot.settings.verifyDownloads ?? true;
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
       notifications.value = boot.settings.notifications ?? true;
+      autoBackfillTitles.value = boot.settings.autoBackfillTitles ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
       addonlistLock.value = boot.settings.addonlistLock ?? true;
       serverViaProxy.value = boot.settings.serverViaProxy ?? true;
@@ -588,6 +591,9 @@ export function useLibrary() {
    * 失败不提示：列表退回「不显示作者」，为这个弹红条太吵。
    */
   async function fillMissingAuthors() {
+    // 和「补标题」同属启动后的自动补全：一条要抓一次工坊网页，几千个连着抓
+    // 必然撞 429，所以共用一个开关，关掉就整条链路都不自动跑。
+    if (!autoBackfillTitles.value) return;
     if (Date.now() - authorFillAt < 5 * 60_000) return;
     const ids = [
       ...new Set(
@@ -655,6 +661,23 @@ export function useLibrary() {
   }
 
   /** 下载任务状态提醒（桌面右下角） */
+  async function setAutoBackfill(enabled: boolean) {
+    try {
+      const saved = await api.setAutoBackfill(enabled);
+      autoBackfillTitles.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, autoBackfillTitles: saved };
+      }
+      toast.success(
+        saved ? "已开启：启动时自动补全工坊标题与标签" : "已关闭，并中止当前补全任务",
+      );
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   async function setNotifications(enabled: boolean) {
     try {
       const saved = await api.setNotifications(enabled);
@@ -1208,6 +1231,8 @@ export function useLibrary() {
     verifyDownloads,
     downloadViaProxy,
     notifications,
+    autoBackfillTitles,
+    setAutoBackfill,
     installMode,
     addonlistLock,
     serverViaProxy,

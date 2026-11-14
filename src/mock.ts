@@ -222,6 +222,7 @@ let settings: Settings = {
   lastScanCount: gameMods.length,
   debugMode: false,
   debugShortcut: "Ctrl+F12",
+  autoBackfillTitles: true,
   updateChannel: "stable",
   autoCheckUpdate: true,
   updateUrl: "",
@@ -1762,6 +1763,12 @@ export const mockApi = {
   async setNotifications(enabled: boolean): Promise<boolean> {
     await delay(80);
     settings = { ...settings, notifications: enabled };
+    return enabled;
+  },
+
+  async setAutoBackfill(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, autoBackfillTitles: enabled };
     return enabled;
   },
 

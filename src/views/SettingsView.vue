@@ -56,6 +56,8 @@ const {
   setDownloadProxy,
   notifications,
   setNotifications,
+  autoBackfillTitles,
+  setAutoBackfill,
   installMode,
   setInstallMode,
   addonlistLock,
@@ -286,6 +288,7 @@ function resetDebugShortcut() {
   void setDebugShortcut("Ctrl+F12");
 }
 const savingVerify = ref(false);
+const savingAutoBackfill = ref(false);
 const savingDownloadProxy = ref(false);
 const savingNotifications = ref(false);
 
@@ -345,6 +348,15 @@ async function onToggleVerify(next: boolean) {
     await setVerifyDownloads(next);
   } finally {
     savingVerify.value = false;
+  }
+}
+
+async function onToggleAutoBackfill(next: boolean) {
+  savingAutoBackfill.value = true;
+  try {
+    await setAutoBackfill(next);
+  } finally {
+    savingAutoBackfill.value = false;
   }
 }
 
@@ -945,6 +957,27 @@ async function onLaunchGame() {
           </p>
         </div>
 
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>启动时自动补全工坊数据</strong>
+              <p class="note">
+                给「只有工坊 ID、没有标题/标签」的 MOD 补一遍名称、简介、标签、发布时间。
+                每一条要打两三次网络（物品接口 + 工坊网页 + 作者昵称），新下载几千个 MOD 时
+                这一趟能连着跑几个小时，日志里会一直是请求，也容易撞上 Steam 的限流（429）。
+              </p>
+              <p class="note">
+                关掉后启动不再自动跑，<strong>当前正在跑的也会立刻停</strong>（手上这一条处理完）；
+                之后需要时用右键「校验」或详情面板单独拉。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="autoBackfillTitles"
+              :busy="savingAutoBackfill"
+              @update:model-value="onToggleAutoBackfill"
+            />
+          </div>
+        </div>
       </div>
 
       <!-- 网络代理 -->
