@@ -5,7 +5,7 @@
 
 /* ---------- 浅色（默认） ---------- */
 :root,
-:root[data-theme="light"] {
+[data-theme="light"] {
   color-scheme: light;
 
   /* 背景层 */
@@ -117,7 +117,8 @@
 }
 
 /* ---------- 深色皮肤 ---------- */
-:root[data-theme="dark"] {
+/* 选择器故意不限定 :root：主题切换的色幕要能挂 `data-theme` 直接拿到目标皮肤的背景色 */
+[data-theme="dark"] {
   color-scheme: dark;
 
   --bg: #0a0b0e;
@@ -222,11 +223,49 @@
   --img-badge-danger-text: #ffc4ba;
 }
 
-/* 切换主题时短暂开启过渡，避免生硬闪变 */
+/* 切换主题时短暂开启过渡，避免生硬闪变。
+   只作为**降级路径**（关了过渡动画 / 系统要求减少动态效果）：正常走下面的圆形色幕。 */
 :root.theme-anim,
 :root.theme-anim * {
   transition: background-color 0.22s ease, border-color 0.22s ease, color 0.22s ease,
     fill 0.22s ease, box-shadow 0.22s ease !important;
+}
+
+/*
+ * 主题切换的「圆形色幕」。
+ *
+ * 一块**圆形**的纯色层，颜色就是目标皮肤的背景色（所以它自己带 `data-theme`），
+ * 从点击处由 scale(0) 放大到铺满视口；铺满那一刻真实换主题，色幕再淡出，
+ * 界面从背景色里浮出来。圆心/半径由 useTheme 写成 --veil-x/y/r。
+ *
+ * 为什么不用 clip-path 也不用原生 View Transitions：
+ * - clip-path 是非合成属性，全屏层每帧都要重绘，实测主线程被 paint 占满（采样都跑不动）；
+ * - View Transitions 要先把整页拍成快照，4928 行的列表上实测卡 1.3 秒。
+ * scale + opacity 都只走合成器，主线程全程不参与。
+ */
+.theme-veil {
+  position: fixed;
+  left: var(--veil-x, 50%);
+  top: var(--veil-y, 50%);
+  width: calc(var(--veil-r, 150vmax) * 2);
+  height: calc(var(--veil-r, 150vmax) * 2);
+  /* 把圆心平移到 left/top 上，缩放时才是「从点击点长出来」而不是从左上角 */
+  transform: translate(-50%, -50%) scale(0);
+  border-radius: 50%;
+  background: var(--bg);
+  z-index: 9990;
+  pointer-events: auto;
+  will-change: transform, opacity;
+}
+
+/* 设置里关掉「界面过渡动画」：一切过渡/动画立即结束（保留 0.01ms 让 transitionend 照常触发） */
+:root.no-motion *,
+:root.no-motion *::before,
+:root.no-motion *::after {
+  transition-duration: 0.01ms !important;
+  animation-duration: 0.01ms !important;
+  animation-delay: 0ms !important;
+  animation-iteration-count: 1 !important;
 }
 
 * {

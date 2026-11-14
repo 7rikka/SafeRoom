@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useUpdate } from "@/composables/useUpdate";
@@ -8,7 +8,7 @@ import type { ViewKey } from "@/types";
 import { NAV_ITEMS } from "@/nav";
 import Icon from "./Icon.vue";
 
-defineProps<{ view: ViewKey }>();
+const props = defineProps<{ view: ViewKey }>();
 defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>();
 
 /** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
@@ -37,6 +37,41 @@ function badge(key: ViewKey): string {
   if (key === "downloads") return activeDownloads.value.length ? String(activeDownloads.value.length) : "";
   return "";
 }
+
+/**
+ * 选中态的滑块。
+ *
+ * 不再让每个 `.nav-item` 自己画背景 —— 那样切页只是「这儿的背景瞬间没了、
+ * 那儿瞬间有了」，六块高亮没有任何空间关系。改成一块绝对定位的滑块跟着选中的
+ * 那一项平移，切页时眼睛能顺着它走，也能看出跳了几项。
+ *
+ * 位置**实测**而不是算 `index * (38 + 3)`：字号/系统缩放/将来加分隔线都可能改行高，
+ * 算出来的常量迟早对不上。
+ */
+const navEl = ref<HTMLElement | null>(null);
+const thumb = ref({ top: 0, height: 0, ready: false });
+
+function measureThumb() {
+  const nav = navEl.value;
+  if (!nav) return;
+  const active = nav.querySelector<HTMLElement>(".nav-item.active");
+  if (!active) {
+    thumb.value = { ...thumb.value, ready: false };
+    return;
+  }
+  thumb.value = { top: active.offsetTop, height: active.offsetHeight, ready: true };
+}
+
+watch(
+  () => props.view,
+  () => void nextTick(measureThumb),
+);
+// 侧栏宽度/字体变化都会改行高，跟着窗口尺寸重测一次就够（侧栏不随内容变高）
+onMounted(() => {
+  void nextTick(measureThumb);
+  window.addEventListener("resize", measureThumb);
+});
+onUnmounted(() => window.removeEventListener("resize", measureThumb));
 </script>
 
 <template>
@@ -57,7 +92,13 @@ function badge(key: ViewKey): string {
       </div>
     </div>
 
-    <nav class="nav">
+    <nav ref="navEl" class="nav">
+      <span
+        class="nav-thumb"
+        :class="{ ready: thumb.ready }"
+        :style="{ transform: `translateY(${thumb.top}px)`, height: `${thumb.height}px` }"
+        aria-hidden="true"
+      />
       <button
         v-for="item in NAV"
         :key="item.key"
@@ -82,6 +123,7 @@ function badge(key: ViewKey): string {
 
     <!-- 皮肤切换 -->
     <div class="skin" role="group" aria-label="界面皮肤">
+      <span class="skin-thumb" :class="{ dark: theme === 'dark' }" aria-hidden="true" />
       <button
         v-for="item in themes"
         :key="item.key"
@@ -89,7 +131,7 @@ function badge(key: ViewKey): string {
         :class="{ active: theme === item.key }"
         :title="`${item.label}皮肤 · ${item.hint}`"
         :aria-pressed="theme === item.key"
-        @click="setTheme(item.key)"
+        @click="setTheme(item.key, $event)"
       >
         <Icon :name="item.key === 'light' ? 'sun' : 'moon'" :size="13" />
         <span>{{ item.label }}</span>
@@ -164,12 +206,40 @@ function badge(key: ViewKey): string {
 }
 
 .nav {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
+/*
+ * 选中滑块：平移 + 拉伸都走合成/尺寸过渡，不要给每项自己做背景切换。
+ * top 恒为 0，位置全交给 translateY —— transform 改的是合成层，不触发布局。
+ */
+.nav-thumb {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 0;
+  border-radius: 9px;
+  border: 1px solid var(--accent-line);
+  background: linear-gradient(90deg, var(--accent-soft), transparent);
+  pointer-events: none;
+  opacity: 0;
+  transition:
+    transform 0.26s cubic-bezier(0.34, 1.12, 0.44, 1),
+    height 0.2s cubic-bezier(0.34, 1.12, 0.44, 1),
+    opacity 0.18s ease;
+}
+
+.nav-thumb.ready {
+  opacity: 1;
+}
+
 .nav-item {
+  position: relative;
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -178,19 +248,31 @@ function badge(key: ViewKey): string {
   border-radius: 9px;
   color: var(--text-2);
   font-weight: 500;
-  transition: background 0.15s, color 0.15s;
+  transition: background 0.15s, color 0.15s, transform 0.12s ease;
   border: 1px solid transparent;
 }
 
-.nav-item:hover {
+/* active 项的底色由滑块承载，自己保持透明（只要文字/图标变色） */
+.nav-item:hover:not(.active) {
   background: var(--hover);
   color: var(--text);
 }
 
+/* 按下时往回收一点，切页的手感有回弹 */
+.nav-item:active {
+  transform: scale(0.985);
+}
+
 .nav-item.active {
-  background: linear-gradient(90deg, var(--accent-soft), transparent);
-  border-color: var(--accent-line);
   color: var(--accent-text);
+}
+
+.nav-item.active :deep(svg) {
+  transform: translateX(1px);
+}
+
+.nav-item :deep(svg) {
+  transition: transform 0.24s cubic-bezier(0.34, 1.16, 0.44, 1);
 }
 
 .count {
@@ -264,6 +346,7 @@ function badge(key: ViewKey): string {
 /* ---------- 皮肤切换 ---------- */
 
 .skin {
+  position: relative;
   display: flex;
   gap: 3px;
   padding: 3px;
@@ -272,7 +355,30 @@ function badge(key: ViewKey): string {
   border: 1px solid var(--border);
 }
 
+/*
+ * 选中块跟着皮肤平移（和侧栏导航同一套手感）。
+ * 只有两项、又是等分的，所以直接算宽度：总宽减左右 padding(6) 和中间 gap(3) 再对半。
+ */
+.skin-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc((100% - 9px) / 2);
+  border-radius: 6px;
+  background: var(--seg-active-bg);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--accent-line);
+  pointer-events: none;
+  transition: transform 0.24s cubic-bezier(0.34, 1.12, 0.44, 1);
+}
+
+.skin-thumb.dark {
+  transform: translateX(calc(100% + 3px));
+}
+
 .skin-btn {
+  position: relative;
+  z-index: 1;
   flex: 1;
   height: 26px;
   display: inline-flex;
@@ -285,14 +391,23 @@ function badge(key: ViewKey): string {
   transition: background 0.15s, color 0.15s, box-shadow 0.15s;
 }
 
-.skin-btn:hover {
+.skin-btn:hover:not(.active) {
   color: var(--text);
   background: var(--hover);
 }
 
+/* 选中块的底色/描边交给 .skin-thumb，这里只管文字颜色 */
 .skin-btn.active {
-  background: var(--seg-active-bg);
   color: var(--accent-text);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--accent-line);
+}
+
+/* 系统开了「减少动态效果」就别让滑块滑过去，直接落位 */
+@media (prefers-reduced-motion: reduce) {
+  .nav-thumb,
+  .skin-thumb,
+  .nav-item,
+  .nav-item :deep(svg) {
+    transition: none;
+  }
 }
 </style>

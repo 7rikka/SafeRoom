@@ -4,6 +4,7 @@ import { IS_TAURI, api, onMetaNormalize, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useLibrary } from "@/composables/useLibrary";
+import { useMotion } from "@/composables/useMotion";
 import { usePrefs } from "@/composables/usePrefs";
 import { ask } from "@/composables/useConfirm";
 import { THEMES, useTheme } from "@/composables/useTheme";
@@ -113,6 +114,7 @@ const LANGUAGES = [
 ];
 
 const { theme, setTheme } = useTheme();
+const { motion, setMotion } = useMotion();
 /** 更新状态与设置（版本号后缀、频道、自动检查、更新地址） */
 const {
   prefs: updatePrefs,
@@ -693,7 +695,7 @@ async function onLaunchGame() {
             class="skin-card"
             :class="[`preview-${item.key}`, { active: theme === item.key }]"
             :aria-pressed="theme === item.key"
-            @click="setTheme(item.key)"
+            @click="setTheme(item.key, $event)"
           >
             <span class="skin-preview" aria-hidden="true">
               <span class="sp-side">
@@ -736,6 +738,19 @@ async function onLaunchGame() {
           <p class="note">
             整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
           </p>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>界面过渡动画</strong>
+              <p class="note">
+                切页淡入、深浅色圆形扩散、侧栏选中块平移这些效果。关掉后界面切换瞬间完成，
+                长列表上手感也更利落。
+              </p>
+            </div>
+            <ToggleSwitch :model-value="motion" @update:model-value="setMotion" />
+          </div>
         </div>
 
         <div class="field">

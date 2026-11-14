@@ -13,9 +13,10 @@ import UpdateDialog from "@/components/UpdateDialog.vue";
 import { api, onDeeplink } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
+import { useMotion } from "@/composables/useMotion";
 import { useToast } from "@/composables/useToast";
 import { useUpdate } from "@/composables/useUpdate";
-import { isViewKey, startViewTab, type ToolboxTab } from "@/nav";
+import { isViewKey, NAV_ITEMS, startViewTab, type ToolboxTab } from "@/nav";
 import type { DeeplinkNotice, ModEntry, ViewKey } from "@/types";
 import DownloadsView from "@/views/DownloadsView.vue";
 import HomeView from "@/views/HomeView.vue";
@@ -28,8 +29,22 @@ const lib = useLibrary();
 const downloads = useDownloads();
 const update = useUpdate();
 const toast = useToast();
+/** 设置里关掉「界面过渡动画」后，切页直接换，不要那两帧的等待窗口 */
+const { motion } = useMotion();
 
 const view = ref<ViewKey>("home");
+/**
+ * 切页方向：1 = 往后翻（新页从右侧进），-1 = 往前翻，0 = 没有方向感（纯淡入）。
+ *
+ * 侧栏的六项本身是竖向排列的，用户点「下载」时心里是按「往下走」理解的，
+ * 所以方向只取**侧栏顺序的先后**，不跟着视觉上的上下走 —— 上下滑动的大块内容
+ * 反而更像在拖抽屉，不像翻页。
+ */
+const pageDir = ref(0);
+/** 启动落点是「瞬间到位」：给 main 挂上这个类，首屏显示时就不播过渡 */
+const noPageAnim = ref(false);
+const pageStyle = computed(() => `--page-dir:${pageDir.value}`);
+
 const selectedName = ref<string | null>(null);
 const showCreateLibrary = ref(false);
 /**
@@ -59,6 +74,33 @@ let deeplinkSeen = false;
 /** 启动落点是「工具箱 · xxx」时，把子页签一起带过去 */
 const toolboxStartTab = ref<ToolboxTab>("spray");
 
+/**
+ * 切到某一页，顺便定好过渡方向。
+ *
+ * 全应用只有这一个入口改 `view`（启动落点例外，走 `jumpTo`），
+ * 否则总会漏掉 direction，动画一半有方向一半没有，看着像坏了。
+ */
+function switchView(next: ViewKey) {
+  selectedName.value = null;
+  if (view.value === next) return;
+  const from = NAV_ITEMS.findIndex((item) => item.key === view.value);
+  const to = NAV_ITEMS.findIndex((item) => item.key === next);
+  pageDir.value = from < 0 || to < 0 || from === to ? 0 : to > from ? 1 : -1;
+  view.value = next;
+}
+
+/** 启动落点：不播过渡，直接停在配置的那一页 */
+function jumpTo(next: ViewKey) {
+  noPageAnim.value = true;
+  switchView(next);
+  // 两帧后再放开：Transition 的 enter-from / enter-active 类都在这两帧内结算完
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      noPageAnim.value = false;
+    });
+  });
+}
+
 function applyStartView() {
   if (deeplinkSeen) return;
   const want = lib.settings.value?.startView;
@@ -66,11 +108,11 @@ function applyStartView() {
   const tab = startViewTab(want);
   if (tab) {
     toolboxStartTab.value = tab;
-    view.value = "toolbox";
+    jumpTo("toolbox");
     return;
   }
   // 设置页故意不作为启动页选项，手改配置写进来也忽略
-  if (isViewKey(want) && want !== "settings") view.value = want;
+  if (isViewKey(want) && want !== "settings") jumpTo(want);
 }
 
 onMounted(() => {
@@ -169,55 +211,68 @@ function handleToggle(mod: ModEntry) {
 }
 
 function navigate(next: ViewKey) {
-  view.value = next;
-  selectedName.value = null;
+  switchView(next);
 }
 
 function onLibraryCreated() {
-  view.value = "library";
-  selectedName.value = null;
+  switchView("library");
 }
 
 /** 详情面板里点了「工坊 #id」：关掉面板，切到解析页，让它自己解析这一条 */
 function openWorkshopFromDetail(id: string) {
-  selectedName.value = null;
-  view.value = "workshop";
+  switchView("workshop");
   workshopPreset.value = { id, seq: ++presetSeq };
 }
 
 /** 详情面板 → 工具箱的 VPK 页签，直接解析这条 MOD 的包 */
 function openVpkFromDetail(path: string) {
-  selectedName.value = null;
-  view.value = "toolbox";
+  switchView("toolbox");
   vpkPreset.value = { path, seq: ++presetSeq };
 }
 </script>
 
 <template>
-  <div class="shell">
+  <div class="shell" :class="{ 'no-page-anim': noPageAnim }">
     <AppSidebar :view="view" @navigate="navigate" @open-addons="lib.openAddonsDir()" />
 
-    <main class="main">
-      <HomeView
-        v-show="view === 'home'"
-        @create-library="showCreateLibrary = true"
-        @goto="navigate"
-      />
-      <LibraryView
-        v-show="view === 'library'"
-        @open-detail="openDetail"
-        @toggle="handleToggle"
-        @create-library="showCreateLibrary = true"
-      />
-      <WorkshopView v-show="view === 'workshop'" :preset="workshopPreset" @goto="navigate" />
-      <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
-      <ToolboxView
-        v-show="view === 'toolbox'"
-        :active="view === 'toolbox'"
-        :vpk-preset="vpkPreset"
-        :start-tab="toolboxStartTab"
-      />
-      <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
+    <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
+      <!--
+        每个页面常驻（v-show），切页只做「淡出 + 轻微位移」的交叉过渡。
+        没有换成 v-if / 动态组件：六个视图都带着自己的一次性状态（滚动位置、
+        筛选、正在解析的结果），重建一次就得重新扫库、重新请求，代价比动画本身大得多。
+      -->
+      <Transition name="page" :css="motion">
+        <HomeView
+          v-show="view === 'home'"
+          @create-library="showCreateLibrary = true"
+          @goto="navigate"
+        />
+      </Transition>
+      <Transition name="page" :css="motion">
+        <LibraryView
+          v-show="view === 'library'"
+          @open-detail="openDetail"
+          @toggle="handleToggle"
+          @create-library="showCreateLibrary = true"
+        />
+      </Transition>
+      <Transition name="page" :css="motion">
+        <WorkshopView v-show="view === 'workshop'" :preset="workshopPreset" @goto="navigate" />
+      </Transition>
+      <Transition name="page" :css="motion">
+        <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
+      </Transition>
+      <Transition name="page" :css="motion">
+        <ToolboxView
+          v-show="view === 'toolbox'"
+          :active="view === 'toolbox'"
+          :vpk-preset="vpkPreset"
+          :start-tab="toolboxStartTab"
+        />
+      </Transition>
+      <Transition name="page" :css="motion">
+        <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
+      </Transition>
     </main>
 
     <ModDetailDrawer
@@ -260,5 +315,70 @@ function openVpkFromDetail(path: string) {
   height: 100%;
   position: relative;
   overflow: hidden;
+  /* 兜底：还没切过一次页时方向是 0，等价于纯淡入 */
+  --page-dir: 0;
+}
+
+/* ---------- 页面切换过渡 ---------- */
+
+/*
+ * 过渡期间两屏都脱离文档流。否则新页一进来就把旧页顶下去，整个窗口先抖一下
+ * 再开始淡入 —— 那是布局在动，不是动画。
+ * inset:0 铺满主区，宽高与 static 时一致（各视图根节点都是 height:100%）。
+ */
+.main :deep(.page-enter-active),
+.main :deep(.page-leave-active) {
+  position: absolute;
+  inset: 0;
+  will-change: opacity, transform;
+}
+
+/* 入场略慢、退场更快：眼睛跟的是新页，旧页拖太久会糊成两层 */
+.main :deep(.page-enter-active) {
+  z-index: 2;
+  transition:
+    opacity 0.2s ease-out,
+    transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.main :deep(.page-leave-active) {
+  z-index: 1;
+  transition:
+    opacity 0.14s ease-in,
+    transform 0.18s ease-in;
+  /* 淡出中的那屏盖在下面，不该再吃鼠标事件 */
+  pointer-events: none;
+}
+
+.main :deep(.page-enter-from) {
+  opacity: 0;
+  transform: translate3d(calc(var(--page-dir, 0) * 16px), 0, 0);
+}
+
+.main :deep(.page-leave-to) {
+  opacity: 0;
+  transform: translate3d(calc(var(--page-dir, 0) * -12px), 0, 0);
+}
+
+/* 启动落点、以及系统开了「减少动态效果」时：直接到位 */
+.main.no-page-anim :deep(.page-enter-active),
+.main.no-page-anim :deep(.page-leave-active) {
+  transition: none;
+}
+
+/*
+ * 启动时侧栏滑块也得跟着「瞬移」：落点是「工具箱」的话，
+ * 不然会看见高亮从首页一路滑下去，而内容早就切完了。
+ * 侧栏的测量发生在 nextTick（microtask），比清除这个类的双 rAF 更早，还能吃到这条规则。
+ */
+.shell.no-page-anim :deep(.nav-thumb) {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .main :deep(.page-enter-active),
+  .main :deep(.page-leave-active) {
+    transition-duration: 0.01ms;
+  }
 }
 </style>

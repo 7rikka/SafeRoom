@@ -18,7 +18,16 @@ mkdirSync(outDir, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-const page = targets.find((t) => t.type === "page") ?? targets[0];
+// 多窗口时默认挑主窗口：提醒窗口 / 调试窗口也在 target 列表里，
+// 取「第一个 page」会落到 notify.html，后面所有导航点击都报 nav not found。
+const pages = targets.filter((t) => t.type === "page");
+const match = process.env.CDP_URL_MATCH ?? "";
+const page =
+  (match.startsWith("=")
+    ? pages.find((t) => t.url === match.slice(1))
+    : pages.find((t) => t.url.endsWith("tauri.localhost/"))) ??
+  pages[0] ??
+  targets[0];
 if (!page) {
   console.error("没有找到页面 target");
   process.exit(1);
