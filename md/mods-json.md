@@ -216,3 +216,46 @@ VPK 是只读的压缩包，改不了里面的 `scripts/addoninfo.txt`。而这�
   同目录的 `author-cache.json`（`<库>/.saferoom/author-cache.json`）按物品 id 反查。
   缓存跟着库走，换库就换一份；没有库时（工坊页闲逛）才退到配置目录。
 
+## 十、同目录下的 `scan-cache.json`（扫描缓存）
+
+`.saferoom/` 里还有一份前端不读、只给扫描器自己用的文件：`scan-cache.json`。
+它解决的问题很具体——打开一个 VPK 要读头部、把整棵目录树读进内存、再找
+`addoninfo.txt`，机械盘上平均 3~4 ms 一个，1300 个就是四五秒；而绝大多数扫描
+（启动、下载完自动刷新、手动点一下）文件根本没变。
+
+结构（紧凑 JSON，1300 条约 1.4 MB）：
+
+```json
+{
+  "version": 2,
+  "entries": {
+    "1086464333/1086464333.vpk": {
+      "size": 31668828,
+      "mtime": 1794506132929,
+      "metaSize": 551,
+      "metaMtime": 1794579015332,
+      "coverName": "addonimage.jpg",
+      "coverSize": 32331,
+      "coverMtime": 1794579015326,
+      "entry": { "fileName": "…", "title": "…", "hasImage": true, "…": "…" }
+    }
+  }
+}
+```
+
+**命中条件**（全部相等才复用，否则重新解析该文件）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `size` / `mtime` | VPK 自己的大小与修改时间 |
+| `metaSize` / `metaMtime` | 同目录 `meta.json`，都 0 表示没有这个文件。大小也要比——同一毫秒内连改两次时 mtime 可能一样 |
+| `coverName` / `coverSize` / `coverMtime` | 封面文件。补封面（`tools/covers.py`）只往目录里丢文件，VPK 和 `meta.json` 都不动，所以必须单独记 |
+
+`version` 对不上整份当空（宁可慢一次也不读错结构）。扫完只在有变化时才写，
+写盘走 `tmp` + 改名。
+
+这份文件**删掉是安全的**，下次扫描会重建，只是慢一次。怀疑标题/封面不对时，
+删它比翻代码快。
+
+缓存复用不改变语义：`enabled` 每次仍从 `addonlist.txt` 现读，`customTitle` /
+`priorityRank` / `analysis` / `groupId` 仍由本文件与 `groups.json` 在扫描后覆盖。

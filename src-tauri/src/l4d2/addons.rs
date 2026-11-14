@@ -307,8 +307,10 @@ pub fn cover_path(vpk_path: &Path) -> Option<PathBuf> {
     None
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+/// 也要 `Deserialize`：扫描缓存（`.saferoom/scan-cache.json`）把整个条目存下来，
+/// 下次文件没变就直接复用，不再重新打开 VPK 解析 addoninfo。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ModEntry {
     /// 相对 addons 目录的路径（正斜杠），同时是 addonlist.txt 里的键
     pub file_name: String,
@@ -467,6 +469,96 @@ fn collect_vpks(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     }
 }
 
+/// 一个扫描候选：vpk 路径 + 同目录文件清单。
+///
+/// 清单用来判断「文件有没有变」：Windows 上 `read_dir` 返回的 `DirEntry` 自带
+/// 大小和时间戳，枚举目录时顺手就拿到了。机械盘上 1300 个 MOD 如果逐个
+/// `metadata()`，光寻道就要一秒多；有了这份清单，命中缓存时一次额外 IO 都不用做。
+struct Candidate {
+    rel: String,
+    abs: PathBuf,
+    /// `None` 表示 vpk 直接躺在库根（游戏库平铺）：那层目录里是整个库，
+    /// 收集下来既没用又占内存
+    siblings: Option<Vec<(String, u64, u64)>>,
+}
+
+fn scan_candidates(addons_dir: &Path) -> Vec<Candidate> {
+    let mut out = Vec::new();
+
+    // 根层文件：游戏库平铺的 `addons/123.vpk`
+    if let Ok(entries) = std::fs::read_dir(addons_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".vpk") {
+                continue;
+            }
+            out.push(Candidate {
+                rel: name,
+                abs: path,
+                siblings: None,
+            });
+        }
+    }
+
+    // 一层子目录：`workshop/<id>.vpk` 与自建库的 `<id>/<id>.vpk`
+    if let Ok(entries) = std::fs::read_dir(addons_dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Some(dir_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            // `.saferoom` 之类的隐藏目录里没有 vpk
+            if dir_name.starts_with('.') {
+                continue;
+            }
+            let dir = entry.path();
+            let Ok(files) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut siblings: Vec<(String, u64, u64)> = Vec::new();
+            let mut vpks: Vec<(String, PathBuf)> = Vec::new();
+            for file in files.flatten() {
+                let is_file = file.file_type().map(|t| t.is_file()).unwrap_or(false);
+                if !is_file {
+                    continue;
+                }
+                let Some(name) = file.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                // 这里不 `?`：单个文件元数据读不到不该让整个目录消失
+                let Ok(meta) = file.metadata() else {
+                    continue;
+                };
+                if name.to_ascii_lowercase().ends_with(".vpk") {
+                    vpks.push((name.clone(), file.path()));
+                }
+                siblings.push((name, meta.len(), mtime_ms(&meta)));
+            }
+            for (name, abs) in vpks {
+                out.push(Candidate {
+                    rel: format!("{dir_name}/{name}"),
+                    abs,
+                    siblings: Some(siblings.clone()),
+                });
+            }
+        }
+    }
+
+    out.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    out
+}
+
 /// 解析 addoninfo.txt 文本。
 pub fn parse_addoninfo(text: &str) -> AddonMeta {
     let mut meta = AddonMeta::default();
@@ -562,11 +654,10 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
     match VpkArchive::open(abs_path) {
         Ok(vpk) => {
             entry.valid = true;
-            // vpk 里没图也不算没封面：先看同目录的 addonimage.* / <id>.jpg
+            // 包内自带的那张封面
             entry.has_image = IMAGE_CANDIDATES
                 .iter()
-                .any(|candidate| vpk.find(candidate).is_some())
-                || cover_path(abs_path).is_some();
+                .any(|candidate| vpk.find(candidate).is_some());
 
             if let Some(text) = vpk
                 .read_path(ADDONINFO_PATH)
@@ -587,6 +678,13 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         Err(err) => {
             entry.parse_error = Some(err.to_string());
         }
+    }
+
+    // 包内没有就找同目录的封面文件（`addonimage.*` / `<vpk 同名>.jpg`）。
+    // 这一步和 vpk 能不能解析**无关**：损坏的包里照样可能留着作者放好的图，
+    // 只在 Ok 分支里判断会让这类条目在列表里显示成没封面。
+    if !entry.has_image {
+        entry.has_image = cover_path(abs_path).is_some();
     }
 
     // 跟着 MOD 走的元数据：库级 mods.json 会被它覆盖（同一份信息，单条更可靠）
@@ -619,9 +717,6 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
                 .description
                 .map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
         }
-        if !entry.has_image {
-            entry.has_image = cover_path(abs_path).is_some();
-        }
         // sha1 缓存：只有在「当时算哈希的文件」和现在这个文件大小、修改时间都一样时
         // 才敢复用——文件名不变但内容被换掉（重新下载、手动覆盖）是常事。
         entry.sha1 = match (&meta.sha1, meta.sha1_size, meta.sha1_mtime) {
@@ -646,24 +741,383 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
     entry
 }
 
-/// 扫描库目录。
+/* ---------------- 扫描缓存 ---------------- */
+
+/// 扫描缓存文件（放库内状态目录 `.saferoom/`）。
+///
+/// 打开一个 VPK 要读头部、把整棵目录树读进内存、再找 `addoninfo.txt`，机械盘上
+/// 平均 3~4ms 一个；1300 个就是四五秒，界面只有一句「扫描中…」，看着像卡死。
+/// 但绝大多数扫描（启动、下载完刷新、点一下刷新）文件根本没变，所以把解析结果
+/// 存下来，命中时只做几次 `stat`。
+const SCAN_CACHE_FILE: &str = "scan-cache.json";
+/// 结构版本：字段语义变了就加一，旧缓存整体作废（比兼容老结构省事得多）。
+const SCAN_CACHE_VERSION: u32 = 2;
+
+/// 一条缓存：先记「当时文件长什么样」，再记解析结果。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct CachedMod {
+    size: u64,
+    mtime: u64,
+    /// 同目录 `meta.json` 的大小与 mtime，都 0 表示当时没有这个文件
+    ///
+    /// 大小也要比：同一毫秒里连改两次 `meta.json` 时 mtime 可能一样，
+    /// 但内容（长度）不一样，光看 mtime 会把旧的标题留在列表里。
+    meta_size: u64,
+    meta_mtime: u64,
+    /// 封面文件的文件名与大小 / mtime（`None` 表示封面在 vpk 内或没有）
+    cover_name: Option<String>,
+    cover_size: u64,
+    cover_mtime: u64,
+    entry: ModEntry,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScanCache {
+    version: u32,
+    entries: std::collections::BTreeMap<String, CachedMod>,
+    /// 文件位置只在内存里用，不写进 JSON（否则搬库后路径写死）
+    #[serde(skip)]
+    path: Option<PathBuf>,
+    #[serde(skip)]
+    dirty: bool,
+    /// 命中 / 未命中次数：只给测试断言「确实跳过了重新解析」用
+    #[serde(skip)]
+    hits: usize,
+    #[serde(skip)]
+    misses: usize,
+}
+
+impl ScanCache {
+    /// 读库里的缓存；没有、坏掉、版本不符都当空缓存处理（只是慢一次，不影响正确性）。
+    pub fn load(mods_dir: &Path) -> Self {
+        let path = crate::mods_meta::state_dir(mods_dir).join(SCAN_CACHE_FILE);
+        let mut cache: ScanCache = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or_default();
+        if cache.version != SCAN_CACHE_VERSION {
+            cache.entries.clear();
+            cache.dirty = true;
+        }
+        cache.version = SCAN_CACHE_VERSION;
+        cache.path = Some(path);
+        cache
+    }
+
+    /// 只在有变化时落盘。写的是紧凑 JSON（没有 pretty）：这文件给人看的价值近乎零，
+    /// 1300 条 pretty 出来要 3 MB。
+    pub fn save(&self) -> AppResult<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_string(self)
+            .map_err(|e| AppError::other(format!("扫描缓存序列化失败: {e}")))?;
+        // 扫描经常紧跟着下载收尾触发，写一半被杀会留下半个 JSON：先写 tmp 再换名
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text).map_err(|e| AppError::other(format!("写扫描缓存失败: {e}")))?;
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&tmp, path).map_err(|e| AppError::other(format!("替换扫描缓存失败: {e}")))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// vpk（大小 + mtime）、meta.json（大小 + mtime）、封面文件三项全对得上才复用。
+    fn hit(&mut self, name: &str, stamp: &Stamp) -> Option<&ModEntry> {
+        let matched = self.entries.get(name).is_some_and(|cached| {
+            cached.size == stamp.size
+                && cached.mtime == stamp.mtime
+                && cached.meta_size == stamp.meta_size
+                && cached.meta_mtime == stamp.meta_mtime
+                && cached.cover_name == stamp.cover_name
+                && cached.cover_size == stamp.cover_size
+                && cached.cover_mtime == stamp.cover_mtime
+        });
+        if matched {
+            self.hits += 1;
+            return self.entries.get(name).map(|c| &c.entry);
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn put(&mut self, name: &str, stamp: &Stamp, entry: &ModEntry) {
+        let mut copy = entry.clone();
+        // `analysis` 来自库级 mods.json，扫描后由 MetaStore 统一覆盖；存进缓存等于
+        // 把旧的分析结果固化下来，还白白占几 MB
+        copy.analysis = None;
+        copy.enabled = false;
+        self.entries.insert(
+            name.to_string(),
+            CachedMod {
+                size: stamp.size,
+                mtime: stamp.mtime,
+                meta_size: stamp.meta_size,
+                meta_mtime: stamp.meta_mtime,
+                cover_name: stamp.cover_name.clone(),
+                cover_size: stamp.cover_size,
+                cover_mtime: stamp.cover_mtime,
+                entry: copy,
+            },
+        );
+        self.dirty = true;
+    }
+
+    /// 只留下这轮扫描还存在的文件（删掉的 MOD 不必继续占位）
+    fn retain_files<'a>(&mut self, keep: impl Iterator<Item = &'a str>) {
+        let keep: std::collections::HashSet<&str> = keep.collect();
+        let before = self.entries.len();
+        self.entries.retain(|name, _| keep.contains(name.as_str()));
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
+    }
+}
+
+/// 一次 `stat` 或一次 `read_dir` 得到的东西：命中判断全靠它们。
+#[derive(Debug, Clone, Default)]
+struct Stamp {
+    size: u64,
+    mtime: u64,
+    meta_size: u64,
+    meta_mtime: u64,
+    cover_name: Option<String>,
+    cover_size: u64,
+    cover_mtime: u64,
+}
+
+fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn file_stamp(path: &Path) -> (u64, u64) {
+    match std::fs::metadata(path) {
+        Ok(meta) => (meta.len(), mtime_ms(&meta)),
+        Err(_) => (0, 0),
+    }
+}
+
+/// 从同目录文件清单里取某个文件的（大小, mtime）。
+///
+/// 清单来自 `read_dir`，文件名大小写按文件系统原样给；这里不区分大小写地比，
+/// 免得 `Meta.Json` 这种写法漏掉。取不到返回 `None`，调用方据此退回 `stat`。
+fn sibling(siblings: Option<&[(String, u64, u64)]>, name: &str) -> Option<(u64, u64)> {
+    siblings?
+        .iter()
+        .find(|(file, _, _)| file.eq_ignore_ascii_case(name))
+        .map(|(_, size, mtime)| (*size, *mtime))
+}
+
+/// 清单里按候选顺序找封面文件（`addonimage.*` 优先，其次 `<vpk 同名>.<ext>`）。
+fn cover_in_siblings(
+    siblings: Option<&[(String, u64, u64)]>,
+    abs_path: &Path,
+) -> Option<(String, u64, u64)> {
+    let list = siblings?;
+    for name in IMAGE_CANDIDATES {
+        if let Some((size, mtime)) = sibling(Some(list), name) {
+            return Some((name.to_string(), size, mtime));
+        }
+    }
+    let stem = abs_path.file_stem().and_then(|s| s.to_str())?;
+    for ext in ["jpg", "jpeg", "png"] {
+        let name = format!("{stem}.{ext}");
+        if let Some((size, mtime)) = sibling(Some(list), &name) {
+            return Some((name, size, mtime));
+        }
+    }
+    None
+}
+
+/// 算封面文件的当前指纹。
+///
+/// 有同目录清单时（自建库的 `<id>/` 结构）一次额外 IO 都不用做；只有平铺库或
+/// 「上次没有封面、这次要重新找」时才回到 `cover_path` 逐个 `is_file`。
+fn cover_stamp(
+    abs_path: &Path,
+    known: Option<&str>,
+    in_pack: bool,
+    siblings: Option<&[(String, u64, u64)]>,
+) -> (Option<String>, u64, u64) {
+    if let Some(name) = known {
+        if let Some((size, mtime)) = sibling(siblings, name) {
+            return (Some(name.to_string()), size, mtime);
+        }
+        // 有清单却找不到 = 被删/改名了；没有清单则 stat 一次确认
+        if siblings.is_none() {
+            if let Some(dir) = abs_path.parent() {
+                let (size, mtime) = file_stamp(&dir.join(name));
+                if size > 0 {
+                    return (Some(name.to_string()), size, mtime);
+                }
+            }
+        }
+        // 往下走重新探测
+    } else if in_pack {
+        // 封面在 vpk 里面，vpk 的指纹已经校验过，不用碰文件系统
+        return (None, 0, 0);
+    }
+
+    if let Some((name, size, mtime)) = cover_in_siblings(siblings, abs_path) {
+        return (Some(name), size, mtime);
+    }
+    if siblings.is_some() {
+        // 清单里就没有封面文件，不必再一个个 is_file
+        return (None, 0, 0);
+    }
+    match cover_path(abs_path) {
+        Some(path) => {
+            let (size, mtime) = file_stamp(&path);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            (name, size, mtime)
+        }
+        None => (None, 0, 0),
+    }
+}
+
+/// 有缓存时走这条路：先算「指纹」，命中就直接复用上次的解析结果。
+///
+/// `siblings` 是 `scan_candidates` 枚举目录时顺手收下的文件清单；有它就不必再
+/// 为每个 MOD 做三四次 `stat`——那在机械盘上正是扫描慢的主因。
+fn load_mod_cached(
+    rel_name: &str,
+    abs_path: &Path,
+    lib_root: &Path,
+    list: &dyn EnabledSource,
+    cache: &mut ScanCache,
+    lib_siblings: Option<&[(String, u64, u64)]>,
+) -> ModEntry {
+    let base_name = abs_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_name);
+    let from_list = |name: &str| sibling(lib_siblings, name);
+
+    let (size, mtime) = from_list(base_name).unwrap_or_else(|| file_stamp(abs_path));
+    // meta.json：清单里没有就是没有（先生成 0，避免再 stat 一次）
+    let (meta_size, meta_mtime) = match lib_siblings {
+        Some(_) => sibling(lib_siblings, FOLDER_META).unwrap_or((0, 0)),
+        None => {
+            let parent = abs_path.parent().unwrap_or(lib_root);
+            file_stamp(&parent.join(FOLDER_META))
+        }
+    };
+
+    let known_cover = cache
+        .entries
+        .get(rel_name)
+        .and_then(|c| c.cover_name.clone());
+    let in_pack = cache
+        .entries
+        .get(rel_name)
+        .is_some_and(|c| c.cover_name.is_none() && c.entry.has_image);
+    let (cover_name, cover_size, cover_mtime) =
+        cover_stamp(abs_path, known_cover.as_deref(), in_pack, lib_siblings);
+
+    let stamp = Stamp {
+        size,
+        mtime,
+        meta_size,
+        meta_mtime,
+        cover_name,
+        cover_size,
+        cover_mtime,
+    };
+
+    if let Some(hit) = cache.hit(rel_name, &stamp) {
+        let mut entry = hit.clone();
+        // 路径与启用状态不属于文件内容，每次按当前情况重算——改 `addonlist.txt`
+        // 不碰 vpk 的 mtime，缓存里存着会一直是旧状态
+        entry.file_name = rel_name.to_string();
+        entry.abs_path = abs_path.to_string_lossy().to_string();
+        entry.enabled = list.is_enabled(rel_name, true);
+        // 作者昵称走全局缓存，扫描之外也会变（详情页、工坊页补过），命中时补一次
+        if entry.author.is_none() {
+            if let Some(id) = entry.workshop_id.as_deref() {
+                entry.author = crate::authors::name(id);
+            }
+        }
+        return entry;
+    }
+
+    let entry = load_mod(rel_name, abs_path, list);
+    cache.put(rel_name, &stamp, &entry);
+    entry
+}
+
+/// 扫描库目录（不读缓存、不报进度）。
 ///
 /// 返回值第二项只放**单个文件**的解析失败（`文件名：原因`），界面上是按
 /// 「N 个文件无法解析」展示的。目录空不空不算警告——空库有专门的空状态卡片，
 /// 而且这里的目录既可能是游戏 addons，也可能是自建库，文案里别写死「addons」。
+///
+/// 应用里跑的扫描都带缓存（`scan_with`），这个版本留给测试和「怀疑缓存有问题时
+/// 强制全量解析」的场合。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scan(addons_dir: &Path, list: &dyn EnabledSource) -> (Vec<ModEntry>, Vec<String>) {
-    let mut warnings = Vec::new();
-    let files = list_vpks(addons_dir);
+    scan_with(addons_dir, list, None, |_, _| {})
+}
 
-    let mut mods = Vec::with_capacity(files.len());
-    for (rel_name, abs_path) in files {
-        let entry = load_mod(&rel_name, &abs_path, list);
+/// 带缓存与进度回调的扫描（`scan` 是它的薄封装）。
+///
+/// 进度回调**只报「已处理 / 总数」**，不做时间估算：每个文件的解析开销差别很大
+/// （有的要读几 MB 目录树），按条数估时间会越算越离谱。
+pub fn scan_with(
+    addons_dir: &Path,
+    list: &dyn EnabledSource,
+    mut cache: Option<&mut ScanCache>,
+    mut on_progress: impl FnMut(usize, usize),
+) -> (Vec<ModEntry>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let files = scan_candidates(addons_dir);
+    let total = files.len();
+    on_progress(0, total);
+
+    // 每 1% 报一次：1314 个文件时是每 13 个一次，足够跟手又不至于把事件通道灌满
+    let step = (total / 100).max(1);
+
+    let mut mods = Vec::with_capacity(total);
+    for (idx, candidate) in files.iter().enumerate() {
+        let entry = match cache.as_deref_mut() {
+            Some(store) => load_mod_cached(
+                &candidate.rel,
+                &candidate.abs,
+                addons_dir,
+                list,
+                store,
+                candidate.siblings.as_deref(),
+            ),
+            None => load_mod(&candidate.rel, &candidate.abs, list),
+        };
         if !entry.valid {
             if let Some(err) = &entry.parse_error {
                 warnings.push(format!("{}：{}", entry.file_name, err));
             }
         }
         mods.push(entry);
+        if (idx + 1) % step == 0 || idx + 1 == total {
+            on_progress(idx + 1, total);
+        }
+    }
+
+    // 已经在库里删掉的 MOD 没必要继续占缓存（5000 条的库攒一年能有几 MB）
+    if let Some(store) = cache.as_deref_mut() {
+        store.retain_files(files.iter().map(|c| c.rel.as_str()));
     }
 
     // 同一基名下有几个**不同文件名** → 标成「多版本」。只比文件名不比哈希：算哈希
@@ -992,6 +1446,83 @@ mod tests {
             cover_path(&vpk).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
             Some("addonimage.gif".to_string())
         );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 扫描缓存的核心承诺：文件没动就别再解析；vpk 或 meta.json 一动就必须重扫。
+    ///
+    /// 这里不检查「解析得更快」，只看命中/未命中次数——时间断言在 CI 上必然是
+    /// flaky，而次数能精确说明走了哪条路。
+    #[test]
+    fn scan_cache_reuses_unchanged_files() {
+        let dir = std::env::temp_dir().join(format!("l4d2_scan_cache_{}", now_millis()));
+        let mod_dir = dir.join("123");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        let vpk = mod_dir.join("123.vpk");
+        std::fs::write(&vpk, b"not a real vpk").unwrap();
+        std::fs::write(
+            mod_dir.join("meta.json"),
+            r#"{"workshopId":"123","title":"原始标题"}"#,
+        )
+        .unwrap();
+
+        // 第一次：没有缓存，全部未命中
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert_eq!(mods.len(), 1);
+        assert_eq!(mods[0].workshop_title.as_deref(), Some("原始标题"));
+        assert_eq!((cache.hits, cache.misses), (0, 1));
+        cache.save().unwrap();
+        assert!(dir.join(".saferoom/scan-cache.json").is_file(), "缓存要落盘");
+
+        // 第二次：文件一个字节都没动 → 必须命中
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert_eq!((cache.hits, cache.misses), (1, 0), "文件没变应命中缓存");
+        assert_eq!(mods[0].workshop_title.as_deref(), Some("原始标题"));
+
+        // 只改 meta.json（补工坊信息就是这样）→ 必须重扫，否则列表标题一直是旧的
+        std::fs::write(
+            mod_dir.join("meta.json"),
+            r#"{"workshopId":"123","title":"补完信息之后的标题"}"#,
+        )
+        .unwrap();
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert_eq!((cache.hits, cache.misses), (0, 1), "meta.json 变了要重扫");
+        assert_eq!(mods[0].workshop_title.as_deref(), Some("补完信息之后的标题"));
+
+        // vpk 换了内容 → 重扫
+        std::fs::write(&vpk, b"not a real vpk, but this one is longer").unwrap();
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert_eq!((cache.hits, cache.misses), (0, 1), "vpk 变了要重扫");
+        assert_eq!(mods.len(), 1);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 目录里多出封面文件（补封面时就是往 MOD 文件夹里丢 `addonimage.jpg`），
+    /// vpk 和 meta.json 都没动，但 `hasImage` 必须跟着变。
+    #[test]
+    fn scan_cache_notices_new_cover_file() {
+        let dir = std::env::temp_dir().join(format!("l4d2_cache_cover_{}", now_millis()));
+        let mod_dir = dir.join("9");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("9.vpk"), b"not a real vpk").unwrap();
+
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert!(!mods[0].has_image);
+        cache.save().unwrap();
+
+        // 往目录里写封面：vpk 与 meta.json 的 size/mtime 都不变，只有目录 mtime 变
+        std::fs::write(mod_dir.join("addonimage.jpg"), b"\xFF\xD8\xFF\xD9").unwrap();
+
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert!(mods[0].has_image, "新加的封面要让缓存失效");
 
         std::fs::remove_dir_all(&dir).ok();
     }

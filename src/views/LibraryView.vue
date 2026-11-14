@@ -35,6 +35,7 @@ const {
   filter,
   sort,
   scanning,
+  scanProgress,
   firstLoad,
   location,
   warnings,
@@ -755,12 +756,25 @@ const filters = computed(() => [
 ]);
 
 const summary = computed(() => {
-  if (firstLoad.value || scanning.value) return "正在扫描库目录…";
+  if (firstLoad.value || scanning.value) {
+    const progress = scanProgress.value;
+    // 带数字：几千个文件的库首次扫描要十几秒，只转圈会被当成程序卡死
+    return progress && progress.total > 0
+      ? `正在扫描 ${progress.done} / ${progress.total}…`
+      : "正在扫描库目录…";
+  }
   const parts = [`共 ${mods.value.length} 个 Mod`, `占用 ${formatBytes(totalSize.value)}`];
   if (lastScan.value) {
     parts.push(`扫描耗时 ${lastScan.value.elapsedMs} ms`);
   }
   return parts.join(" · ");
+});
+
+/** 扫描进度条宽度（0~100）。没收到首帧时给 0，别让条满着假装扫完了 */
+const scanPercent = computed(() => {
+  const progress = scanProgress.value;
+  if (!progress || progress.total <= 0) return 0;
+  return Math.min(100, Math.round((progress.done / progress.total) * 100));
 });
 
 const emptyTitle = computed(() =>
@@ -1009,6 +1023,18 @@ async function onDelete(mod: ModEntry) {
         </button>
       </div>
     </header>
+
+    <!-- 扫描进度：几千个文件的库首次扫描要十几秒，光看按钮变「扫描中…」会以为卡死 -->
+    <div
+      v-if="scanning"
+      class="scan-bar"
+      role="progressbar"
+      :aria-valuenow="scanPercent"
+      aria-valuemin="0"
+      aria-valuemax="100"
+    >
+      <i class="scan-bar-fill" :style="{ width: `${scanPercent}%` }" />
+    </div>
 
     <!-- 一个库都没有 -->
     <div v-if="!activeLibrary" class="empty big card fade-up">
@@ -1449,6 +1475,23 @@ async function onDelete(mod: ModEntry) {
   margin-top: 3px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+/* 扫描进度条：2px 足够，不占版面，但一眼能看出在动 */
+.scan-bar {
+  height: 2px;
+  margin: -8px 0 14px;
+  border-radius: 2px;
+  background: var(--line-soft);
+  overflow: hidden;
+}
+
+.scan-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.2s ease;
 }
 
 .head-right {

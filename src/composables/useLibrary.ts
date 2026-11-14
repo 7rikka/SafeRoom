@@ -62,6 +62,8 @@ const appVersion = ref("");
 const configPath = ref("");
 const warnings = ref<string[]>([]);
 const scanning = ref(false);
+/** 扫描进度：`null` 表示没有在扫或还没收到第一帧 */
+const scanProgress = ref<{ done: number; total: number } | null>(null);
 const initialized = ref(false);
 const firstLoad = ref(true);
 const busy = ref<Record<string, boolean>>({});
@@ -246,6 +248,7 @@ export function useLibrary() {
       debugShortcut.value = boot.settings.debugShortcut || "Ctrl+F12";
       setDebugTrace(debugMode.value);
       watchDebugWindow();
+      watchScanProgress();
       appVersion.value = boot.appVersion;
       configPath.value = boot.configPath;
       initialized.value = true;
@@ -275,6 +278,7 @@ export function useLibrary() {
     }
     const target = libraryId ?? activeId.value ?? undefined;
     scanning.value = true;
+    scanProgress.value = null;
     try {
       const result = await api.scan(target);
       // 扫描过程中用户可能切了库，丢弃过期结果
@@ -293,6 +297,7 @@ export function useLibrary() {
       toast.error(toMessage(err));
     } finally {
       scanning.value = false;
+      scanProgress.value = null;
       firstLoad.value = false;
       if (pendingRefresh) {
         const next = pendingRefresh;
@@ -836,6 +841,24 @@ export function useLibrary() {
     });
   }
 
+  /**
+   * 扫描进度：大库（几千个 MOD）首次扫描要十几秒，只有一句「扫描中…」会被
+   * 当成卡死。后端每 1% 报一次，这里只留最新一条。
+   */
+  function watchScanProgress() {
+    if (!IS_TAURI) return;
+    void listen<{ libraryId: string; done: number; total: number }>(
+      "scan://progress",
+      (event) => {
+        // 切了库就把别的库的进度丢掉，别在 A 库头上画 B 库的进度条
+        if (activeId.value && event.payload.libraryId !== activeId.value) return;
+        scanProgress.value = { done: event.payload.done, total: event.payload.total };
+      },
+    ).catch(() => {
+      /* 事件通道不可用不影响扫描本身 */
+    });
+  }
+
   async function openLibrary(id: string) {
     try {
       await api.openLibrary(id);
@@ -1199,6 +1222,7 @@ export function useLibrary() {
     configPath,
     warnings,
     scanning,
+    scanProgress,
     initialized,
     firstLoad,
     lastScan,

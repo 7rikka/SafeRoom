@@ -221,9 +221,16 @@ pub fn game_detect(state: State<'_, AppState>) -> AppResult<Option<GameLocation>
 
 /* ---------------- 扫描与 mod 操作 ---------------- */
 
+/// 扫描进度事件：`{ libraryId, done, total }`。
+///
+/// 大库（几千个 MOD）首次扫描要十几秒，界面只把按钮改成「扫描中…」的话
+/// 用户会以为卡死了。前端拿它画一条细进度条。
+pub const SCAN_PROGRESS: &str = "scan://progress";
+
 /// 扫描指定库（`library_id` 为空时用当前库）。
 #[tauri::command]
 pub async fn mods_scan(
+    app: AppHandle,
     state: State<'_, AppState>,
     library_id: Option<String>,
 ) -> AppResult<ScanResult> {
@@ -232,7 +239,39 @@ pub async fn mods_scan(
     let scan_result = tauri::async_runtime::spawn_blocking(move || -> AppResult<ScanResult> {
         let ctx = libraries::open(&settings, library_id.as_deref())?;
         let started = std::time::Instant::now();
-        let (mut mods, warnings) = addons::scan(&ctx.mods_dir, &ctx.enabled);
+        // 文件没变的条目直接复用上次的解析结果（见 `addons::ScanCache`）：
+        // 二次扫描通常从几秒掉到几百毫秒
+        let mut cache = addons::ScanCache::load(&ctx.mods_dir);
+        let cached_before = cache.len();
+        let lib_id = ctx.entry.id.clone();
+        // 进度事件节流 120ms：1300 条会触发几百次，每次 emit 都要跨进程序列化
+        let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let (mut mods, warnings) = addons::scan_with(
+            &ctx.mods_dir,
+            &ctx.enabled,
+            Some(&mut cache),
+            |done, total| {
+                if done == total || last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                    last_emit = std::time::Instant::now();
+                    let _ = app.emit(
+                        SCAN_PROGRESS,
+                        serde_json::json!({ "libraryId": lib_id, "done": done, "total": total }),
+                    );
+                }
+            },
+        );
+        if let Err(e) = cache.save() {
+            logs::warn("scan", format!("写扫描缓存失败：{e}"));
+        }
+        logs::info(
+            "scan",
+            format!(
+                "扫描解析：{} 个文件，命中缓存 {} 条，{}ms",
+                mods.len(),
+                cached_before.min(mods.len()),
+                started.elapsed().as_millis()
+            ),
+        );
         // 自定义名称 / 工坊来源 / 优先级 / 分析缓存都来自库内元数据
         let mut meta = MetaStore::load(&ctx.mods_dir);
         // 新进来的 MOD（导入 / 下载 / 第一次扫描）在顺序表里没有位置，界面那一列
@@ -296,6 +335,19 @@ pub async fn mods_scan(
     });
 
     Ok(scan_result)
+}
+
+/// 扫一遍库并复用扫描缓存——不需要进度事件的调用方用这个。
+///
+/// 「检查更新」「删除 MOD」原来各自 `addons::scan`，等于每次操作都把几千个 VPK
+/// 重新打开一遍；现在它们和主扫描共用同一份缓存，第二次起基本是 stat 的量级。
+fn scan_library(ctx: &LibraryContext) -> (Vec<ModEntry>, Vec<String>) {
+    let mut cache = addons::ScanCache::load(&ctx.mods_dir);
+    let result = addons::scan_with(&ctx.mods_dir, &ctx.enabled, Some(&mut cache), |_, _| {});
+    if let Err(e) = cache.save() {
+        logs::warn("scan", format!("写扫描缓存失败：{e}"));
+    }
+    result
 }
 
 /// 清掉库里残留的下载半成品（`*.part`），正在下载/暂停续传的不动。
@@ -1634,7 +1686,7 @@ pub async fn mods_check_updates(
     // 只查工坊来源的：本地导入的 MOD 没有「上游」可比
     let targets: Vec<(String, String, String, Option<String>, Option<u64>)> = {
         let meta = MetaStore::load(&ctx.mods_dir);
-        let (mods, _) = addons::scan(&ctx.mods_dir, &ctx.enabled);
+        let (mods, _) = scan_library(&ctx);
         mods.into_iter()
             .filter_map(|m| {
                 let id = m.workshop_id.clone()?;
@@ -2287,7 +2339,7 @@ pub fn mod_delete(
         ),
     );
 
-    let (mut mods, _) = addons::scan(&ctx.mods_dir, &ctx.enabled);
+    let (mut mods, _) = scan_library(&ctx);
     MetaStore::load(&ctx.mods_dir).apply(&mut mods);
     Ok(mods)
 }
