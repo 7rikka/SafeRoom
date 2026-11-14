@@ -2722,6 +2722,118 @@ pub async fn mods_backfill_titles(
     .map_err(|e| AppError::other(format!("补工坊信息任务异常: {e}")))?
 }
 
+/* ---------------- 单个 MOD 的工坊元数据 ---------------- */
+/// 重新解析某个已入库的工坊 MOD，把接口原样字段写回它自己的 `meta.json`。
+///
+/// 详情面板打开时静默调一次。**已经补过就不再联网**（`filename` / `file_size` /
+/// `subscriptions` 都有值直接返回 `None`），所以不会每开一次面板打一次接口。
+///
+/// 只处理「放在自己文件夹里」的 MOD：游戏库是平铺的，写进去会让所有 MOD 共用一个
+/// `meta.json`。
+#[tauri::command]
+pub async fn mod_workshop_refresh(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Option<addons::FolderMeta>> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<addons::FolderMeta>> {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        let abs = ctx.mods_dir.join(&file_name);
+        if abs.parent() == Some(ctx.mods_dir.as_path()) {
+            return Ok(None);
+        }
+        let mut meta = addons::read_folder_meta(&abs).unwrap_or_default();
+        let Some(id) = meta.workshop_id.clone().filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        // 一套齐全就说明补过了；缺任何一项才去请求（旧版本写下的 meta.json 都没有）
+        if meta.filename.is_some() && meta.file_size.is_some() && meta.subscriptions.is_some() {
+            return Ok(None);
+        }
+        let item = workshop::item_meta(&id, &settings)?;
+        meta.fill_workshop(&item);
+        addons::write_folder_meta(&abs, &meta)?;
+        logs::info("mods", format!("已补 {file_name} 的工坊字段（作者 {id}）"));
+        Ok(Some(meta))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("解析工坊元数据任务异常: {e}")))?
+}
+
+/* ---------------- 读单个 MOD 的 meta.json（详情面板展示用） ---------------- */
+
+/// 详情面板要看的「工坊数据」。
+///
+/// 单独开一个结构而不是直接把 `FolderMeta` 丢过去：那份里还有 `files`（校验时记下的
+/// 包内路径清单，几千条），面板只需要条数，整份塞过来纯属浪费带宽。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModMetaView {
+    pub workshop_id: Option<String>,
+    pub title: Option<String>,
+    /// 作者 SteamID64
+    pub author: Option<String>,
+    /// 抓取那一刻的昵称快照
+    pub author_name: Option<String>,
+    pub published_at: Option<u64>,
+    pub added_at: Option<u64>,
+    pub source_url: Option<String>,
+    /// 工坊接口给的 vpk 文件名（可能带作者自己的子目录）
+    pub filename: Option<String>,
+    pub file_size: Option<u64>,
+    pub file_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub subscriptions: Option<u64>,
+    pub favorited: Option<u64>,
+    pub lifetime_subscriptions: Option<u64>,
+    pub lifetime_favorited: Option<u64>,
+    pub views: Option<u64>,
+    pub workshop_updated: Option<u64>,
+    /// 校验时记下的包内路径条数（0 = 还没校验过）
+    pub files_recorded: usize,
+}
+
+/// 读某个 MOD 自己的 `meta.json`：不联网、不改盘，纯读。
+///
+/// 游戏库平铺的 MOD 没有自己的 meta.json（写进去会让整个库共用一份），返回 `None`。
+#[tauri::command]
+pub fn mod_meta_read(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Option<ModMetaView>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    if path.parent() == Some(ctx.mods_dir.as_path()) {
+        return Ok(None);
+    }
+    let Some(meta) = addons::read_folder_meta(&path) else {
+        return Ok(None);
+    };
+    Ok(Some(ModMetaView {
+        workshop_id: meta.workshop_id,
+        title: meta.title,
+        author: meta.author,
+        author_name: meta.author_name,
+        published_at: meta.published_at,
+        added_at: meta.added_at,
+        source_url: meta.source_url,
+        filename: meta.filename,
+        file_size: meta.file_size,
+        file_url: meta.file_url,
+        preview_url: meta.preview_url,
+        subscriptions: meta.subscriptions,
+        favorited: meta.favorited,
+        lifetime_subscriptions: meta.lifetime_subscriptions,
+        lifetime_favorited: meta.lifetime_favorited,
+        views: meta.views,
+        workshop_updated: meta.workshop_updated,
+        files_recorded: meta.files.len(),
+    }))
+}
+
 /* ---------------- 游戏启动参数 / 启动游戏 ---------------- */
 
 /// 启动参数上限：Steam 那个启动选项框也就这么点地方，再长肯定是粘错了。

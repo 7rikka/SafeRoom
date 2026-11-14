@@ -82,6 +82,8 @@ pub struct WorkshopItem {
     pub tags: Vec<String>,
     pub subscriptions: u64,
     pub favorited: u64,
+    /// 历史订阅总数（含已退订），接口字段就叫 `lifetime_subscriptions`
+    pub lifetime_subscriptions: u64,
     /// 历史收藏总数（工坊页上的「不重复收藏总计」）
     pub lifetime_favorited: u64,
     /// 工坊页上的「不重复访客数」，接口字段就叫 `views`
@@ -1843,6 +1845,7 @@ pub fn item_from_detail(
         tags,
         subscriptions: num(detail, "subscriptions"),
         favorited: num(detail, "favorited"),
+        lifetime_subscriptions: num(detail, "lifetime_subscriptions"),
         lifetime_favorited: num(detail, "lifetime_favorited"),
         views: num(detail, "views"),
         // 星级 / 评价数 / 标签分组只能从网页抓，先给空，由 fetch 填

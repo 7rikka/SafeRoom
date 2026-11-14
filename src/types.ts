@@ -282,6 +282,37 @@ export interface Sha1Result {
   error: string | null;
 }
 
+/**
+ * 单个 MOD 的 `meta.json`（工坊原样字段）。
+ *
+ * 只包含详情面板要展示的那部分——包里那份还有校验时记下的路径清单，
+ * 后端只给条数，几千条路径不往界面搬。
+ */
+export interface ModMetaView {
+  workshopId: string | null;
+  title: string | null;
+  /** 作者 SteamID64 */
+  author: string | null;
+  /** 抓取那一刻的昵称快照 */
+  authorName: string | null;
+  publishedAt: number | null;
+  addedAt: number | null;
+  sourceUrl: string | null;
+  /** 工坊接口给的 vpk 文件名（可能带作者自己的子目录） */
+  filename: string | null;
+  fileSize: number | null;
+  fileUrl: string | null;
+  previewUrl: string | null;
+  subscriptions: number | null;
+  favorited: number | null;
+  lifetimeSubscriptions: number | null;
+  lifetimeFavorited: number | null;
+  views: number | null;
+  workshopUpdated: number | null;
+  /** 校验时记下的包内路径条数（0 = 还没校验过） */
+  filesRecorded: number;
+}
+
 /** 保存加载顺序的结果 */
 export interface OrderSaveResult {
   /** `addonlist.txt` 的完整路径（自建库没有这个文件，为 null） */
@@ -513,6 +544,8 @@ export interface WorkshopItem {
   tags: string[];
   subscriptions: number;
   favorited: number;
+  /** 被订阅总次数（含已退订） */
+  lifetimeSubscriptions: number;
   /** 历史收藏总数（工坊页「不重复收藏总计」） */
   lifetimeFavorited: number;
   /** 工坊页「不重复访客数」 */

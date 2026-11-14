@@ -1191,7 +1191,7 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             };
             for file in &report_result.files {
                 let path = ctx.mods_dir.join(file);
-                let folder = addons::FolderMeta {
+                let mut folder = addons::FolderMeta {
                     workshop_id: Some(task.workshop_id.clone()),
                     title: Some(
                         info.as_ref()
@@ -1199,13 +1199,6 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| task.title.clone()),
                     ),
-                    author: info.as_ref().and_then(|i| i.author_name.clone()),
-                    published_at: info.as_ref().map(|i| i.time_created).filter(|t| *t > 0),
-                    description: info
-                        .as_ref()
-                        .map(|i| i.description.clone())
-                        .filter(|d| !d.trim().is_empty()),
-                    tags: info.as_ref().map(|i| i.tags.clone()).unwrap_or_default(),
                     // 封面文件名：用真正落盘的那个；这次没存成也认目录里已有的
                     // （游戏库里 Steam 自己放的 `<id>.jpg` 就属于这种）
                     cover: saved_cover.clone().or_else(|| {
@@ -1217,14 +1210,14 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                         "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
                         task.workshop_id
                     )),
-                    // 下载这一刻的工坊版本号，作为「检查更新」的基线：
-                    // 下次比它新才提示有新版
-                    workshop_updated: info
-                        .as_ref()
-                        .map(|i| i.time_updated)
-                        .filter(|t| *t > 0),
                     ..Default::default()
                 };
+                // 作者（存 SteamID64）、发布时间、简介、标签，以及接口当时给的
+                // filename / file_size / file_url / preview_url / 订阅收藏浏览数、
+                // 下载这一刻的 `time_updated`（检查更新的基线）一次补齐
+                if let Some(item) = info.as_ref() {
+                    folder.fill_workshop(item);
+                }
                 if let Err(err) = addons::write_folder_meta(&path, &folder) {
                     crate::logs::warn("download", format!("写 meta.json 失败：{err}"));
                 }

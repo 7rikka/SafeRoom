@@ -21,6 +21,7 @@ import type {
   ModDetail,
   ModEntry,
   ModList,
+  ModMetaView,
   ModUpdate,
   ProbeResult,
   ScanResult,
@@ -180,6 +181,15 @@ const modsByLibrary: Record<string, ModEntry[]> = {
   lib_demo_folder: folderMods,
 };
 
+/** 演示模式里按文件名找条目（各库都翻一遍，名字不重复） */
+function findMockMod(fileName: string): ModEntry | undefined {
+  for (const list of Object.values(modsByLibrary)) {
+    const hit = list.find((m) => m.fileName === fileName);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 let settings: Settings = {
   gameDir: location.gameDir,
   gameDirSource: "demo",
@@ -303,6 +313,7 @@ const demoWorkshopItem: WorkshopItem = {
   tags: ["Campaigns", "Textures"],
   subscriptions: 128_400,
   favorited: 9_820,
+  lifetimeSubscriptions: 143_900,
   lifetimeFavorited: 11_260,
   views: 3_120_000,
   rating: 5,
@@ -793,6 +804,35 @@ export const mockApi = {
   async checkUpdates(): Promise<ModUpdate[]> {
     await delay(600);
     return [];
+  },
+
+  /** 演示模式：拿演示数据拼一份「工坊字段」，让详情面板那一段有东西可看 */
+  async modMeta(fileName: string): Promise<ModMetaView | null> {
+    await delay(60);
+    const mod = findMockMod(fileName);
+    if (!mod?.isWorkshop) return null;
+    return {
+      workshopId: mod.workshopId,
+      title: mod.workshopTitle,
+      author: "76561198000000000",
+      authorName: mod.author,
+      publishedAt: mod.publishedAt,
+      addedAt: mod.modifiedAt,
+      sourceUrl: mod.workshopId
+        ? `https://steamcommunity.com/sharedfiles/filedetails/?id=${mod.workshopId}`
+        : null,
+      filename: `${mod.workshopId ?? "demo"}.vpk`,
+      fileSize: mod.sizeBytes,
+      fileUrl: null,
+      previewUrl: null,
+      subscriptions: 12_840,
+      favorited: 982,
+      lifetimeSubscriptions: 41_003,
+      lifetimeFavorited: 1_260,
+      views: 3_120_000,
+      workshopUpdated: mod.publishedAt,
+      filesRecorded: 0,
+    };
   },
 
   async modUpdateDownload(

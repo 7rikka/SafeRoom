@@ -35,6 +35,15 @@ I:\MOD\1086464333\
 | `cover` | `string \| null` | `null` | **封面文件名**（不是路径），默认 `addonimage.jpg`。老 MOD 的 VPK 里常常没有图，这时下载会把工坊缩略图存到 MOD 旁边，并存下真正落盘的名字（可能是 `addonimage.gif`，按图片魔数决定扩展名） |
 | `addedAt` | `number \| null` | `null` | 下载/入库时间，毫秒 |
 | `sourceUrl` | `string \| null` | `null` | 来源页面，形如 `https://steamcommunity.com/sharedfiles/filedetails/?id=<id>`，方便回去核对 |
+| `filename` | `string \| null` | `null` | 工坊接口给的 VPK 文件名原值，可能带作者自己的子目录（`myl4d2addons/louis head_goatee blk_l4d2.vpk`）。注意它跟本地落盘的文件名不一定一致 |
+| `fileSize` | `number \| null` | `null` | 工坊接口给的文件大小（字节）。与 `sizeBytes` 不同：这是**下载那一刻接口说的**大小，用来核对「本地这份是不是完整/同一版」 |
+| `fileUrl` | `string \| null` | `null` | 内容直链（`https://cdn.steamusercontent.com/ugc/<ugc>/<sha>/`）。地址里带内容 sha，CDN 换了域名时靠它排查 |
+| `previewUrl` | `string \| null` | `null` | 工坊封面图地址（`https://images.steamusercontent.com/ugc/...`）。封面文件丢了还能按它重新下 |
+| `subscriptions` | `number \| null` | `null` | 当前订阅者数（工坊页「当前订阅者」） |
+| `favorited` | `number \| null` | `null` | 当前收藏人数（工坊页「当前收藏人数」） |
+| `lifetimeSubscriptions` | `number \| null` | `null` | 被订阅总次数（含已退订） |
+| `lifetimeFavorited` | `number \| null` | `null` | 被收藏总次数（工坊页「不重复收藏总计」） |
+| `views` | `number \| null` | `null` | 不重复访客数（接口字段就叫 `views`） |
 | `sha1` | `string \| null` | `null` | VPK 内容的 sha1（40 位小写十六进制）。文件名会变（`_v1` 后缀、重命名），addoninfo 里的 version 作者又常常不写，只有内容哈希能确定「两个文件是不是同一个东西」 |
 | `sha1Size` | `number \| null` | `null` | 算上面那份哈希时文件有多大（字节）。**校验用**，不是当前大小 |
 | `sha1Mtime` | `number \| null` | `null` | 算哈希时文件的修改时间（毫秒）。**校验用** |
@@ -57,25 +66,39 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 
 ## 二、示例
 
-真实文件（`I:\MOD\1086464333\meta.json`，仅 `sha1*` 三项因尚未算过而为 `null`）：
+真实文件（`I:\MOD\121106052\meta.json`，作者缓存里有这个物品，所以 `author` 是 id、
+`authorName` 是当时抓到的昵称；`sha1*` 三项还没算过）：
 
 ```json
 {
-  "workshopId": "1086464333",
-  "title": "[AOT/SNK] Armored Titan as Charger",
-  "author": "Mixnace",
-  "publishedAt": 1500755392000,
-  "description": "Armored titan was a track star in highschool!\r\n\r\nFirst-person arms NOT YET included!",
-  "tags": ["Charger", "Special Infected"],
+  "workshopId": "121106052",
+  "title": "Louis Head - goatee",
+  "author": "76561198006306928",
+  "authorName": "TOG | K1CHWA",
+  "publishedAt": 1358492672000,
+  "description": "added a goatee to louis head\ntexture/normal\n* this modifies head only\nLOUIS SKIN ARCHIVE\n...",
+  "tags": ["Louis"],
   "cover": "addonimage.jpg",
-  "addedAt": 1794506134735,
-  "sourceUrl": "https://steamcommunity.com/sharedfiles/filedetails/?id=1086464333",
+  "addedAt": 1794504622408,
+  "sourceUrl": "https://steamcommunity.com/sharedfiles/filedetails/?id=121106052",
+  "filename": "myl4d2addons/louis head_goatee blk_l4d2.vpk",
+  "fileSize": 8674863,
+  "fileUrl": "https://cdn.steamusercontent.com/ugc/98351576809038816/D552F7E0A59501AE767531BB48BA84D42E0AEAEC/",
+  "previewUrl": "https://images.steamusercontent.com/ugc/594744798342798306/51355B74543E37C3D5EA30C70E3B890EEACB007F/",
+  "subscriptions": 12578,
+  "favorited": 544,
+  "lifetimeSubscriptions": 41003,
+  "lifetimeFavorited": 827,
+  "views": 25298,
   "sha1": null,
   "sha1Size": null,
   "sha1Mtime": null,
-  "workshopUpdated": 1500755392000
+  "workshopUpdated": 1484417175000
 }
 ```
+
+早期版本写下的文件只有前一半字段（没有 `authorName` / `filename` / `fileSize` / `fileUrl` /
+`previewUrl` / 三个订阅收藏浏览数），`author` 可能是昵称；打开一次详情面板就补齐（见下文「写入时机」）。
 
 本地拖入的 MOD 没有工坊来源，只有封面与哈希（`workshopId` / `title` / `sourceUrl` 都是 `null`，
 `addedAt` 是导入时间、`sha1Mtime` 是算哈希时那个文件自己的修改时间）：
@@ -94,8 +117,9 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 
 | 动作 | 入口 | 写法 |
 | --- | --- | --- |
-| 下载完成（按文件夹存放时） | `downloads.rs` 收尾 | **整份重建**：一次写全 id / 标题 / 作者 / 发布时间 / 简介 / 标签 / 封面 / `addedAt` / `sourceUrl` / `workshopUpdated`；旧的 `sha1*` 三项因此被清空（内容确实换了，重新算才对） |
-| 启动后补工坊信息 | `mods_enrich` | **增量 merge**：`read → get_or_insert → write`，已有值一律不覆盖（只补 null 与追加标签） |
+| 下载完成（按文件夹存放时） | `downloads.rs` 收尾 | **整份重建**：一次写全 id / 标题 / 作者 id + 昵称快照 / 发布时间 / 简介 / 标签 / 封面 / `addedAt` / `sourceUrl` / 接口原样字段 / `workshopUpdated`；旧的 `sha1*` 三项因此被清空（内容确实换了，重新算才对） |
+| 打开详情面板 | `mod_workshop_refresh` | **补齐**：只在该 MOD 的 `filename` / `file_size` / `subscriptions` 有缺失时才请求一次接口，`read → fill_workshop → write`；已有值一律不覆盖，所以**同一个 MOD 只会联网一次** |
+| 启动后补工坊信息 | `mods_enrich` | **增量 merge**：`read → fill_workshop → write`（同一套补齐规则，绝不覆盖人工改过的值） |
 | 懒算 sha1 | `mods_sha1` | `read → 填 sha1 三项 → write`（其余字段原样保留） |
 
 - 写盘是**原子替换**：先写 `meta.json.tmp`，删旧文件，再 rename。半路断电不会留下半个 JSON。
@@ -103,6 +127,8 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
   （工坊图 404 / 网络断）就退回目录里已有的封面文件（游戏库里 Steam 自己放的 `<id>.jpg` 属于这种），
   两个都没有则为 `null`，界面按「无封面」显示而不是空白框。
 - `title` 取工坊接口的标题；接口拉不到就退回下载任务里记的标题（那份是解析工坊链接时拿到的）。
+- 三个订阅/收藏/访客数（`subscriptions` / `favorited` / `views`）是**抓取那一刻的快照**，不会自动刷新；
+  在列表里右键「校验」会重新拉一遍接口并覆盖它们，详情面板的「工坊数据」那一段显示的就是这份值。
 
 ## 四、三层信息的合并顺序
 

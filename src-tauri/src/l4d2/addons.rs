@@ -30,6 +30,11 @@ const MAX_DESCRIPTION_CHARS: usize = 320;
 const FOLDER_META: &str = "meta.json";
 
 /// `<MOD 文件夹>/meta.json` 的结构。
+///
+/// 分两类：**跟着 MOD 走的事实**（工坊 id、标题、作者、发布时间）和**工坊接口
+/// 当时返回的原样字段**（`filename` / `file_size` / 订阅数 …）。后者不在界面上
+/// 全用，但排查「这个 vpk 对应哪次发布」「下载的大小对不对」时只有它还在——
+/// 库里 1000 多个 MOD，回头再逐个请求接口既慢又会被限流。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FolderMeta {
@@ -59,6 +64,24 @@ pub struct FolderMeta {
     pub added_at: Option<u64>,
     /// 来源页面，方便回去核对
     pub source_url: Option<String>,
+    /// 工坊接口给的 VPK 文件名（`xxx.vpk`，可能是子目录里的名字）
+    pub filename: Option<String>,
+    /// 工坊接口给的文件大小（字节，未压缩的 vpk 大小）
+    pub file_size: Option<u64>,
+    /// 内容直链（`https://cdn.steamusercontent.com/ugc/...`）
+    pub file_url: Option<String>,
+    /// 工坊封面图地址
+    pub preview_url: Option<String>,
+    /// 当前订阅者数（工坊页「当前订阅者」）
+    pub subscriptions: Option<u64>,
+    /// 当前收藏人数（工坊页「当前收藏人数」）
+    pub favorited: Option<u64>,
+    /// 被订阅总次数（含已退订）
+    pub lifetime_subscriptions: Option<u64>,
+    /// 被收藏总次数（工坊页「不重复收藏总计」）
+    pub lifetime_favorited: Option<u64>,
+    /// 不重复访客数（接口字段就叫 `views`）
+    pub views: Option<u64>,
     /// VPK 的 sha1（内容身份）。
     ///
     /// 文件名会变（`_v1` 后缀、重命名），addoninfo 里的 version 作者也常常不写，
@@ -69,6 +92,148 @@ pub struct FolderMeta {
     pub sha1_mtime: Option<u64>,
     /// 工坊侧的最后更新时间（毫秒）。检查更新拿它和接口的 `time_updated` 比
     pub workshop_updated: Option<u64>,
+    /// 包内文件路径清单（校验时解包写入，正斜杠相对路径，已排序）。
+    ///
+    /// 不打开 vpk 也能回答「这个包到底装了什么」：查同一个模型被几个 MOD 各带一份、
+    /// 某个 MOD 有没有自己的 `maps/`、两版之间多了哪些文件。只在「校验」时写——
+    /// 扫一遍目录树要把整个 vpk 头读完，不该混进日常扫描。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl FolderMeta {
+    /// 用工坊解析结果补齐缺的字段（已有值不覆盖）。
+    ///
+    /// 走「补」而不是「盖」：`meta.json` 里可能已经有人工修正或更可信的值
+    /// （比如封面实际落盘的文件名），解析结果只填空。
+    pub fn fill_workshop(&mut self, item: &crate::workshop::WorkshopItem) {
+        if self.workshop_id.as_deref().unwrap_or("").trim().is_empty() {
+            self.workshop_id = Some(item.id.clone());
+        }
+        if self.title.as_deref().unwrap_or("").trim().is_empty() && !item.title.trim().is_empty() {
+            self.title = Some(item.title.clone());
+        }
+        // 作者存 id；昵称单独一份，别把昵称写进 author
+        if self.author.as_deref().unwrap_or("").trim().is_empty() && !item.author_steam_id.is_empty()
+        {
+            self.author = Some(item.author_steam_id.clone());
+        }
+        if self.author_name.as_deref().unwrap_or("").trim().is_empty() {
+            if let Some(name) = item.author_name.as_deref().map(str::trim) {
+                if !name.is_empty() {
+                    self.author_name = Some(name.to_string());
+                }
+            }
+        }
+        if self.published_at.is_none() && item.time_created > 0 {
+            self.published_at = Some(item.time_created);
+        }
+        if self.description.as_deref().unwrap_or("").trim().is_empty()
+            && !item.description.trim().is_empty()
+        {
+            self.description = Some(item.description.clone());
+        }
+        for tag in &item.tags {
+            let tag = tag.trim();
+            if !tag.is_empty() && !self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                self.tags.push(tag.to_string());
+            }
+        }
+        if self.filename.is_none() {
+            self.filename = item.filename.clone();
+        }
+        if self.file_size.is_none() {
+            self.file_size = Some(item.file_size).filter(|v| *v > 0);
+        }
+        if self.file_url.is_none() {
+            self.file_url = item.file_url.clone();
+        }
+        if self.preview_url.is_none() {
+            self.preview_url = item.preview_url.clone();
+        }
+        if self.subscriptions.is_none() {
+            self.subscriptions = Some(item.subscriptions);
+        }
+        if self.favorited.is_none() {
+            self.favorited = Some(item.favorited);
+        }
+        if self.lifetime_subscriptions.is_none() {
+            self.lifetime_subscriptions = Some(item.lifetime_subscriptions);
+        }
+        if self.lifetime_favorited.is_none() {
+            self.lifetime_favorited = Some(item.lifetime_favorited);
+        }
+        if self.views.is_none() {
+            self.views = Some(item.views);
+        }
+        if self.workshop_updated.is_none() {
+            self.workshop_updated = Some(item.time_updated).filter(|v| *v > 0);
+        }
+    }
+
+    /// 用工坊最新解析结果**刷新**这份 meta（「校验」用）。
+    ///
+    /// 和 [`fill_workshop`] 的「只填空」不同，这里会把工坊那边说了算的东西盖掉：
+    /// 标题（作者可能改过）、作者、发布时间、简介、内容直链、体积、订阅/收藏/浏览数。
+    /// 标签取并集——作者删掉的标签留着不算错，比误删用户看得见的分类安全。
+    ///
+    /// 本地的东西一概不动：`cover`（真正落盘的文件名）、`addedAt`、`sha1*`（调用方算完
+    /// 再写）、`workshopUpdated`（基线由调用方按「发现新版就不推进基线」的规矩处理）。
+    pub fn refresh_workshop(&mut self, item: &crate::workshop::WorkshopItem) {
+        if self.workshop_id.as_deref().unwrap_or("").trim().is_empty() {
+            self.workshop_id = Some(item.id.clone());
+        }
+        if !item.title.trim().is_empty() {
+            self.title = Some(item.title.trim().to_string());
+        }
+        if !item.author_steam_id.trim().is_empty() {
+            self.author = Some(item.author_steam_id.trim().to_string());
+        }
+        if let Some(name) = item.author_name.as_deref().map(str::trim) {
+            if !name.is_empty() {
+                self.author_name = Some(name.to_string());
+            }
+        }
+        if item.time_created > 0 {
+            self.published_at = Some(item.time_created);
+        }
+        if !item.description.trim().is_empty() {
+            self.description = Some(item.description.clone());
+        }
+        for tag in &item.tags {
+            let tag = tag.trim();
+            if !tag.is_empty() && !self.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                self.tags.push(tag.to_string());
+            }
+        }
+        // 下面这几项跟着「内容」走：换版本时 CDN 直链里的 sha 会变，体积也会变，
+        // 只补空会让它们永远停在第一次下载时的值。
+        if item.filename.is_some() {
+            self.filename = item.filename.clone();
+        }
+        if item.file_size > 0 {
+            self.file_size = Some(item.file_size);
+        }
+        if item.file_url.is_some() {
+            self.file_url = item.file_url.clone();
+        }
+        if item.preview_url.is_some() {
+            self.preview_url = item.preview_url.clone();
+        }
+        // 统计数字本身就是「某一刻的快照」，校验的意义就是刷新它们；
+        // 接口这次没给（0）才不动，免得把真实数据洗成 0。
+        for (slot, value) in [
+            (&mut self.subscriptions, item.subscriptions),
+            (&mut self.favorited, item.favorited),
+            (&mut self.lifetime_subscriptions, item.lifetime_subscriptions),
+            (&mut self.lifetime_favorited, item.lifetime_favorited),
+            (&mut self.views, item.views),
+        ] {
+            if value > 0 {
+                *slot = Some(value);
+            }
+        }
+    }
 }
 
 /// 把 `meta.json` 里的作者信息翻成**界面上能显示的名字**。

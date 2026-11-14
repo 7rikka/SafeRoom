@@ -28,6 +28,7 @@ import type {
   ModEntry,
   ModDetail,
   ModList,
+  ModMetaView,
   ModUpdate,
   OrderSaveResult,
   PageDesc,
@@ -266,7 +267,9 @@ const COMMAND_ZH: Record<string, string> = {
   mod_detail: "读取 MOD 详情",
   mod_image: "读取 MOD 封面",
   mod_install_to_game: "安装到游戏",
+  mod_meta_read: "读取 MOD 元数据",
   mod_reveal: "在文件夹中显示",
+  mod_workshop_refresh: "补全工坊字段",
   mods_backfill_titles: "补齐工坊标题",
   mods_reorder: "调整加载顺序",
   mods_scan: "扫描 MOD 库",
@@ -621,6 +624,25 @@ export const api = {
       mockApi.backfillTitles(),
     ),
 
+  modWorkshopRefresh: (fileName: string, libraryId?: string | null) =>
+    call<Record<string, unknown> | null>(
+      "mod_workshop_refresh",
+      { libraryId: libraryId ?? null, fileName },
+      async () => null,
+    ),
+
+  /** 读这个 MOD 自己的 `meta.json`（工坊原样字段），纯读不联网；平铺库返回 `null` */
+  modMeta: (fileName: string, libraryId?: string | null) =>
+    call<ModMetaView | null>(
+      "mod_meta_read",
+      { libraryId: libraryId ?? null, fileName },
+      async () => mockApi.modMeta(fileName),
+    ),
+
+  /**
+   * 校验单个 MOD：重新解析 vpk → 用工坊最新数据刷新 `meta.json` → 有新版就入队下载
+   * （旧版由下载器改名成 `_v1` 留档）→ 重算 sha1 → 解包记下包内所有路径。
+   */
   /** 单台服务器详情：基础信息 + 服内玩家 */
   serverDetail: (addr: string) =>
     call<ServerDetail>("server_detail", { addr }, () => mockApi.serverDetail(addr)),

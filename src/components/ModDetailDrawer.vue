@@ -8,7 +8,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
 import { IMPORT_TAG, translateTag } from "@/tags";
-import type { ModAnalysis, ModDetail, ModEntry, PageDesc } from "@/types";
+import type { ModAnalysis, ModDetail, ModEntry, ModMetaView, PageDesc } from "@/types";
 import {
   basename,
   copyText,
@@ -73,10 +73,44 @@ const description = computed(() => detail.value?.description || props.mod.descri
 const pageDesc = ref<PageDesc | null>(null);
 const descLoading = ref(false);
 
+/**
+ * 这个 MOD 自己 `meta.json` 里的工坊原样字段（作者 ID / 文件名 / 直链 / 订阅收藏浏览数…）。
+ *
+ * 纯读本地文件，不联网也不改盘，所以面板一打开就读；数据是用「校验」或下载时
+ * 写进去的那份，想刷新就右键点「校验」。
+ */
+const wsMeta = ref<ModMetaView | null>(null);
+
+async function loadMeta() {
+  wsMeta.value = null;
+  try {
+    wsMeta.value = await api.modMeta(props.mod.fileName, activeId.value ?? undefined);
+  } catch {
+    wsMeta.value = null;
+  }
+}
+
+/** 统计数字：三位分组，缺数据给「—」而不是 0（0 是有意义的真实值） */
+function fmtNum(value: number | null | undefined): string {
+  return typeof value === "number" ? value.toLocaleString("zh-CN") : "—";
+}
+
+function openLink(url: string | null) {
+  if (url) void api.openUrl(url);
+}
+
+async function copyLink(url: string | null) {
+  if (!url) return;
+  if (await copyText(url)) toast.success("已复制链接");
+}
+
 async function loadPageDesc() {
   pageDesc.value = null;
   const id = props.mod.workshopId;
   if (!props.mod.isWorkshop || !id) return;
+  // 让后端把接口原样字段（作者 ID、filename、file_size、订阅收藏浏览数…）
+  // 写回 MOD 自己的 meta.json。已经补过时后端直接返回，不联网，所以每次都调没事。
+  void api.modWorkshopRefresh(props.mod.fileName).catch(() => {});
   descLoading.value = true;
   try {
     pageDesc.value = await api.workshopPageDesc(id);
@@ -337,6 +371,8 @@ async function load() {
   localAnalysis.value = null;
   // 简介和封面各走各的网络，别让其中一条慢的拖住整个面板
   void loadPageDesc();
+  // meta.json 是本地文件，几十微秒，直接读
+  void loadMeta();
   try {
     detail.value = await api.detail(activeId.value ?? "", props.mod.fileName);
   } catch (err) {
@@ -521,9 +557,101 @@ watch(
               </div>
               <p v-if="descLoading" class="desc desc-loading">正在读取工坊简介…</p>
               <DescText v-else :segments="descSegs" :text="descText || '这个 Mod 没有写简介。'" />
-              <p v-if="descFallback" class="desc-note">
-                没能从工坊网页读到中文简介（多半是代理不通，可在「设置 → 网络代理」检查），
-                下面是 MOD 自带 addoninfo 里的文字。
+              <!-- 抓不到中文简介是要用户去处理的（多半是代理），不能只是一行灰字 -->
+              <div v-if="descFallback" class="desc-warn">
+                <Icon name="alert" :size="14" />
+                <div>
+                  <strong>没能从工坊网页读到中文简介</strong>
+                  <p>
+                    多半是代理不通，可以到「设置 → 网络代理」检查一下再重新打开本面板。
+                    下面是 MOD 自带 <span class="mono">addoninfo.txt</span> 里的文字。
+                  </p>
+                </div>
+              </div>
+            </section>
+
+            <!--
+              工坊数据：`meta.json` 里跟工坊接口原样对齐的那几个字段。
+              放在简介后面——看完「它讲了什么」，接着看「它有多热、源文件是哪个」。
+            -->
+            <section v-if="wsMeta" class="block">
+              <div class="block-head">
+                <h4>工坊数据</h4>
+                <span class="src-tag">meta.json</span>
+              </div>
+
+              <div class="stat-grid">
+                <div class="stat">
+                  <span class="stat-num">{{ fmtNum(wsMeta.subscriptions) }}</span>
+                  <span class="stat-label">当前订阅者</span>
+                </div>
+                <div class="stat">
+                  <span class="stat-num">{{ fmtNum(wsMeta.favorited) }}</span>
+                  <span class="stat-label">当前收藏</span>
+                </div>
+                <div class="stat">
+                  <span class="stat-num">{{ fmtNum(wsMeta.lifetimeSubscriptions) }}</span>
+                  <span class="stat-label">订阅总计</span>
+                </div>
+                <div class="stat">
+                  <span class="stat-num">{{ fmtNum(wsMeta.lifetimeFavorited) }}</span>
+                  <span class="stat-label">收藏总计</span>
+                </div>
+                <div class="stat">
+                  <span class="stat-num">{{ fmtNum(wsMeta.views) }}</span>
+                  <span class="stat-label">不重复访客</span>
+                </div>
+              </div>
+
+              <dl class="kv">
+                <div v-if="wsMeta.filename">
+                  <dt>工坊文件</dt>
+                  <dd class="mono" :title="wsMeta.filename">{{ wsMeta.filename }}</dd>
+                </div>
+                <div v-if="wsMeta.fileSize">
+                  <dt>工坊体积</dt>
+                  <dd>
+                    {{ formatBytes(wsMeta.fileSize) }}
+                    <span class="aside">本地 {{ formatBytes(mod.sizeBytes) }}</span>
+                  </dd>
+                </div>
+                <div v-if="wsMeta.workshopUpdated">
+                  <dt>工坊更新</dt>
+                  <dd :title="formatDate(wsMeta.workshopUpdated)">
+                    {{ formatRelative(wsMeta.workshopUpdated) }}
+                  </dd>
+                </div>
+                <div v-if="wsMeta.filesRecorded">
+                  <dt>包内路径</dt>
+                  <dd>
+                    {{ fmtNum(wsMeta.filesRecorded) }} 条
+                    <span class="aside">校验时记录</span>
+                  </dd>
+                </div>
+                <div v-if="wsMeta.fileUrl">
+                  <dt>内容直链</dt>
+                  <dd class="link-row">
+                    <button class="mini-btn" @click="openLink(wsMeta.fileUrl)">
+                      <Icon name="external" :size="11" /> 打开
+                    </button>
+                    <button class="mini-btn" @click="copyLink(wsMeta.fileUrl)">复制</button>
+                  </dd>
+                </div>
+                <div v-if="wsMeta.previewUrl">
+                  <dt>预览图</dt>
+                  <dd class="link-row">
+                    <button class="mini-btn" @click="openLink(wsMeta.previewUrl)">
+                      <Icon name="image" :size="11" /> 打开
+                    </button>
+                    <button class="mini-btn" @click="copyLink(wsMeta.previewUrl)">复制</button>
+                  </dd>
+                </div>
+              </dl>
+
+              <p class="ver-note">
+                <Icon name="info" :size="12" />
+                这些是工坊接口返回的原样数据，存在 MOD 自己的
+                <span class="mono">meta.json</span> 里；右键「校验」会重新拉一遍。
               </p>
             </section>
 
@@ -1398,6 +1526,51 @@ dd {
   font-size: 11px;
   line-height: 1.7;
   color: var(--text-dim);
+}
+
+/* 工坊简介抓不到＝需要用户动手（多半是代理），所以整块用警示色抬出来，
+   而不是像原来那样只给一行灰字——一眼扫过去很容易当成简介本身 */
+.desc-warn {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--warn-soft);
+  border: 1px solid var(--warn-line);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.desc-warn > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warn);
+}
+
+.desc-warn strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--warn-text);
+  margin-bottom: 2px;
+}
+
+.desc-warn p {
+  margin: 0;
+  color: var(--text-dim);
+}
+
+/* 主值后面的小字补充（本地体积、数据来源这类） */
+.aside {
+  margin-left: 5px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.link-row {
+  display: flex;
+  gap: 6px;
 }
 
 .tags {
