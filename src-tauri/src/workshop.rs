@@ -3494,20 +3494,81 @@ pub fn download(
     }))
 }
 
-/// 把工坊封面图存到 MOD 目录里，返回实际文件名。
+/// 封面文件认的扩展名。`save_cover` 按魔数写出来的可能是任意一种，读的时候得全认。
+pub const COVER_EXTS: [&str; 5] = ["jpg", "jpeg", "png", "gif", "webp"];
+
+/// 早期版本固定的封面名（那时还没有按 MOD id 命名的规矩）。
+const LEGACY_COVERS: [&str; 4] = [
+    "addonimage.jpg",
+    "addonimage.jpeg",
+    "addonimage.png",
+    "addonimage.gif",
+];
+
+/// 图片二进制 → 扩展名。
+///
+/// Steam 的预览图地址带着 `?imw=...` 之类的查询串，看 URL 猜不出格式；同一件物品
+/// 的图可能是 jpg，也可能是 png，动图甚至会是 gif，所以只能看开头的魔数。
+/// 认不出来返回 `None`——宁可这张不存，也别把一个看不懂的文件硬当图片写下去。
+pub fn image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else {
+        None
+    }
+}
+
+/// 目录里已有的封面：`<stem>.*` 优先，其次历史命名 `addonimage.*`。
+///
+/// 两种都认是因为老库里的封面全叫 `addonimage.*`，改名会牵动 meta.json 里记的名字；
+/// 认出来直接复用，等价于一次迁移，还省一次跨境请求。
+pub fn existing_cover(dir: &Path, stem: &str) -> Option<String> {
+    let mut candidates: Vec<String> = COVER_EXTS.iter().map(|ext| format!("{stem}.{ext}")).collect();
+    if !stem.eq_ignore_ascii_case("addonimage") {
+        candidates.extend(LEGACY_COVERS.iter().map(|name| name.to_string()));
+    }
+    candidates.into_iter().find(|name| {
+        std::fs::metadata(dir.join(name))
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
+/// 把工坊封面图存进 MOD 目录，文件名用 `<stem>.<由二进制判断的扩展名>`。
 ///
 /// 很多老 MOD 的 vpk 只打包了 `addoninfo.txt`，封面只存在于工坊页面上，所以库里
-/// 一直是字母占位。存一份到 MOD 旁边（`addonimage.jpg`）既有图，断网也能看。
+/// 一直是字母占位。存一份到 MOD 旁边既有图，断网也能看。
+/// `stem` 传 MOD 的工坊 id：Steam 自己下的工坊物品就是 `<id>.jpg`，命名对齐就不会
+/// 在同一个目录里出现两份图。
 /// 已存在就不再下载——重复下载只会浪费一次跨境请求。
-pub fn save_cover(settings: &Settings, url: &str, dir: &Path) -> AppResult<Option<String>> {
+pub fn save_cover(
+    settings: &Settings,
+    url: &str,
+    dir: &Path,
+    stem: &str,
+) -> AppResult<Option<String>> {
     use std::io::Read;
 
-    // 已有封面就别重复下载（gif 也算：动图是我们自己写出去的）
-    for existing in ["addonimage.jpg", "addonimage.jpeg", "addonimage.png", "addonimage.gif"] {
-        let path = dir.join(existing);
-        if std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) {
-            return Ok(Some(existing.to_string()));
-        }
+    // 文件名只用 id 那串数字/字母，别让奇怪的值带出路径
+    let stem: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let stem = if stem.is_empty() {
+        "addonimage".to_string()
+    } else {
+        stem
+    };
+
+    // 已有封面就别重复下载
+    if let Some(name) = existing_cover(dir, &stem) {
+        return Ok(Some(name));
     }
     if url.trim().is_empty() {
         return Ok(None);
@@ -3535,22 +3596,23 @@ pub fn save_cover(settings: &Settings, url: &str, dir: &Path) -> AppResult<Optio
     if bytes.is_empty() {
         return Ok(None);
     }
-    // 按魔数决定扩展名：Steam 的预览图地址带 `?imw=...` 查询串，光看 URL 猜不出来
-    let name = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        "addonimage.png"
-    } else if bytes.starts_with(b"GIF8") {
-        "addonimage.gif"
-    } else {
-        "addonimage.jpg"
+    // 扩展名按图片二进制定：Steam 的预览图地址带 `?imw=...` 查询串，光看 URL 猜不出来
+    let Some(ext) = image_ext(&bytes) else {
+        crate::logs::warn(
+            "download",
+            format!("封面不是认得出的图片，跳过（{} 字节）", bytes.len()),
+        );
+        return Ok(None);
     };
-    let path = dir.join(name);
+    let name = format!("{stem}.{ext}");
+    let path = dir.join(&name);
     std::fs::write(&path, &bytes)
         .map_err(|e| AppError::other(format!("写封面失败（{}）：{e}", path.display())))?;
     crate::logs::info(
         "download",
         format!("封面已保存：{name}（{} KB）", bytes.len() / 1024),
     );
-    Ok(Some(name.to_string()))
+    Ok(Some(name))
 }
 
 /// 把源目录里的 vpk 复制进库。单个文件时统一命名成 `<id>.vpk`，便于识别来源。
@@ -3634,6 +3696,33 @@ mod tests {
         assert!(looks_like_image(Some("COVER.PNG")));
         assert!(!looks_like_image(Some("addon.vpk")));
         assert!(!looks_like_image(None));
+    }
+
+    #[test]
+    fn cover_ext_comes_from_bytes() {
+        // Steam 预览图地址带 `?imw=...`，只能看魔数
+        assert_eq!(image_ext(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]), Some("png"));
+        assert_eq!(image_ext(b"GIF89a...."), Some("gif"));
+        assert_eq!(image_ext(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+        assert_eq!(image_ext(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("jpg"));
+        // 认不出来就别写文件，免得把一段 HTML 错误页当图片存进库里
+        assert_eq!(image_ext(b"<html>429 Too Many Requests</html>"), None);
+    }
+
+    #[test]
+    fn existing_cover_prefers_id_then_legacy() {
+        let dir = std::env::temp_dir().join(format!("sr_cover_{}", crate::libraries::now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 老的 `addonimage.jpg` 还算数
+        std::fs::write(dir.join("addonimage.jpg"), b"\xFF\xD8\xFF\xD9").unwrap();
+        assert_eq!(existing_cover(&dir, "1101344033").as_deref(), Some("addonimage.jpg"));
+        // 有了 `<id>.png` 就优先用它
+        std::fs::write(dir.join("1101344033.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        assert_eq!(existing_cover(&dir, "1101344033").as_deref(), Some("1101344033.png"));
+        // 0 字节的半成品不算
+        std::fs::write(dir.join("999.jpg"), b"").unwrap();
+        assert_eq!(existing_cover(&dir, "999"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

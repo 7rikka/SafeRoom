@@ -326,24 +326,36 @@ pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResu
 
 /// MOD 自己的封面文件（和 vpk 并列）。
 ///
+/// 封面候选文件名，按优先级排好：`addonimage.*` → `<vpk 同名>.*` → `<所在文件夹同名>.*`。
+///
+/// 第一种是我们早期写的、第二种是 L4D2 自己下工坊物品时写的；第三种对应自建库的
+/// `<工坊 id>/` 目录——校验补封面时按 MOD id 命名，vpk 名字万一和 id 不一致也能找回来。
+fn cover_candidates(vpk_path: &Path) -> Vec<String> {
+    let mut names: Vec<String> = IMAGE_CANDIDATES.iter().map(|n| n.to_string()).collect();
+    let mut stems: Vec<&str> = Vec::new();
+    if let Some(stem) = vpk_path.file_stem().and_then(|s| s.to_str()) {
+        stems.push(stem);
+    }
+    if let Some(dir) = vpk_path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+        stems.push(dir);
+    }
+    for stem in stems {
+        for ext in crate::workshop::COVER_EXTS {
+            names.push(format!("{stem}.{ext}"));
+        }
+    }
+    names
+}
+
 /// 三种命名都认：`addonimage.*`（我们下载时写的）、`<vpk 同名>.jpg`
-/// （L4D2 自己下载工坊物品就是这样存的），都不存在才回落到 vpk 内部。
+/// （L4D2 自己下载工坊物品就是这样存的）、`<文件夹同名>.*`（按 MOD id 命名），
+/// 都不存在才回落到 vpk 内部。
 pub fn cover_path(vpk_path: &Path) -> Option<PathBuf> {
     let dir = vpk_path.parent()?;
-    for name in IMAGE_CANDIDATES {
-        let path = dir.join(name);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let stem = vpk_path.file_stem().and_then(|s| s.to_str())?;
-    for ext in ["jpg", "jpeg", "png"] {
-        let path = dir.join(format!("{stem}.{ext}"));
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
+    cover_candidates(vpk_path)
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 /// 也要 `Deserialize`：扫描缓存（`.saferoom/scan-cache.json`）把整个条目存下来，
@@ -962,25 +974,15 @@ fn sibling(siblings: Option<&[(String, u64, u64)]>, name: &str) -> Option<(u64, 
         .map(|(_, size, mtime)| (*size, *mtime))
 }
 
-/// 清单里按候选顺序找封面文件（`addonimage.*` 优先，其次 `<vpk 同名>.<ext>`）。
+/// 清单里按候选顺序找封面文件（`addonimage.*` 优先，其次按 vpk / 文件夹同名的）。
 fn cover_in_siblings(
     siblings: Option<&[(String, u64, u64)]>,
     abs_path: &Path,
 ) -> Option<(String, u64, u64)> {
     let list = siblings?;
-    for name in IMAGE_CANDIDATES {
-        if let Some((size, mtime)) = sibling(Some(list), name) {
-            return Some((name.to_string(), size, mtime));
-        }
-    }
-    let stem = abs_path.file_stem().and_then(|s| s.to_str())?;
-    for ext in ["jpg", "jpeg", "png"] {
-        let name = format!("{stem}.{ext}");
-        if let Some((size, mtime)) = sibling(Some(list), &name) {
-            return Some((name, size, mtime));
-        }
-    }
-    None
+    cover_candidates(abs_path)
+        .into_iter()
+        .find_map(|name| sibling(Some(list), &name).map(|(size, mtime)| (name, size, mtime)))
 }
 
 /// 算封面文件的当前指纹。

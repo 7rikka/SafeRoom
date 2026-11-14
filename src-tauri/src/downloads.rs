@@ -1154,15 +1154,18 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         };
 
         // 封面：vpk 里没有图（老 MOD 很常见），把工坊缩略图存一份到 MOD 旁边。
+        // 文件名就用工坊 id（扩展名按图片二进制定），和游戏自己下的工坊物品一致。
         // 记住真正落盘的文件名——下面写 meta.json 时用它，不能靠猜。
         let saved_cover = match task.thumb.as_deref() {
-            Some(thumb) => match workshop::save_cover(&settings, thumb, &cover_dir) {
-                Ok(name) => name,
-                Err(err) => {
-                    crate::logs::warn("download", format!("封面保存失败：{err}"));
-                    None
+            Some(thumb) => {
+                match workshop::save_cover(&settings, thumb, &cover_dir, &task.workshop_id) {
+                    Ok(name) => name,
+                    Err(err) => {
+                        crate::logs::warn("download", format!("封面保存失败：{err}"));
+                        None
+                    }
                 }
-            },
+            }
             None => None,
         };
 

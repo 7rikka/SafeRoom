@@ -3080,6 +3080,57 @@ pub async fn mod_verify(
                 Err(err) => notes.push(format!("解包失败：{err}")),
             }
 
+            // ⑦ 封面：本地没有才按 `previewUrl` 下，下载后按 **MOD id** 命名
+            //    （`<id>.jpg` / `<id>.png` …，扩展名看图片二进制，和 Steam 自己下的
+            //    工坊物品一致）。previewUrl 为空就什么都不下，`cover` 保持空着。
+            //
+            //    两种库都补：`<id>.<ext>` 天然唯一，不像 `addonimage.*` 那样在平铺的
+            //    游戏库里会被所有 MOD 抢同一个名字；Steam 自己下工坊物品也是这么放的。
+            let cover_dir = path.parent().unwrap_or(ctx.mods_dir.as_path());
+            // 命名用的 id：工坊 id 最准，本地 MOD 就退回 vpk 文件名（库内也只有它算身份）
+            let cover_stem = workshop_id
+                .clone()
+                .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+
+            match addons::cover_path(&path)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            {
+                // 目录里已有（`<id>.*` 或老的 `addonimage.*`）：把 meta 里记的名字
+                // 校准成真实落盘的那份，不联网
+                Some(name) => folder.cover = Some(name),
+                None => {
+                    // 工坊接口这次没问到（限流 / 没网）就用 meta.json 里存着的那份
+                    // 预览图地址：图片在 CDN 上，接口挂了往往图片还下得动
+                    let preview = item
+                        .as_ref()
+                        .and_then(|i| i.preview_url.clone())
+                        .or_else(|| folder.preview_url.clone())
+                        .filter(|u| !u.trim().is_empty());
+                    match preview {
+                        Some(url) if !cover_stem.trim().is_empty() => {
+                            match workshop::save_cover(&settings, &url, cover_dir, &cover_stem) {
+                                Ok(Some(name)) => {
+                                    notes.push(format!("封面缺失，已按预览图补下：{name}"));
+                                    folder.cover = Some(name);
+                                }
+                                Ok(None) => {
+                                    notes.push("封面缺失，预览图没下下来（或不是图片）".into())
+                                }
+                                Err(err) => notes.push(format!("封面补下失败：{err}")),
+                            }
+                        }
+                        // 没有预览图地址：封面保持为空，别凭空写个文件名进去
+                        _ => {
+                            folder.cover = None;
+                            if item.is_some() || folder.workshop_id.is_some() {
+                                notes.push("封面缺失，也没有可用的预览图地址".into());
+                            }
+                        }
+                    }
+                }
+            }
+
             if own_folder {
                 if let Err(err) = addons::write_folder_meta(&path, &folder) {
                     notes.push(format!("写 meta.json 失败：{err}"));
