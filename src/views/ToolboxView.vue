@@ -1356,10 +1356,31 @@ watch(
   { immediate: true },
 );
 
-/* 一次往 DOM 里塞多少行：上万行全渲染会明显卡顿，先给 200 行，其余点按钮续。
+/* 一次往 DOM 里塞多少行由设置页的「服务器列表分页大小」决定：上万行全渲染会明显卡顿，
+   所以默认 200 行、其余点按钮续；设成「不分页」就一次全给。
    （条数不用传：中转固定给满 10000，客户端只管区域。） */
-const ROWS_PER_PAGE = 200;
-const shownRows = ref(ROWS_PER_PAGE);
+const FALLBACK_PAGE_SIZE = 200;
+/** 设置里的一页台数；`0`（或读不到设置）当默认，`Infinity` 表示不分页 */
+const pageSize = computed(() => {
+  const n = settings.value?.serverPageSize ?? FALLBACK_PAGE_SIZE;
+  return n > 0 ? n : Number.POSITIVE_INFINITY;
+});
+/** 一次「再显示」追加多少台；不分页时按钮根本不出现，这里只是给个有限值兜住 */
+const pageStep = computed(() =>
+  Number.isFinite(pageSize.value) ? pageSize.value : FALLBACK_PAGE_SIZE,
+);
+/** 已放出行数；初值 Infinity，watch immediate 会立刻按设置纠正 */
+const shownRows = ref(Number.POSITIVE_INFINITY);
+watch(pageSize, (n) => (shownRows.value = n), { immediate: true });
+
+/**
+ * 一次刷新最多探多少台。
+ *
+ * A2S 得等超时才认「这台没了」，32 并发下 600 台也要十几二十秒；设成不分页时
+ * 当前页可能有上万行，全探会把「搜完自动补一遍」拖成十几分钟。超出的部分
+ * 等点「再显示」放出来后再刷。
+ */
+const REFRESH_CAP = 600;
 
 /** 换区域：立刻重搜一次，并静默存进设置（下次启动还是这个区） */
 async function changeRegion(next: string) {
@@ -1380,7 +1401,7 @@ async function browseServers() {
     servers.value = await api.browseServers(region.value);
     // 新搜出来的列表自带「有没有响应」的信息，上一轮的沉底名单作废
     deadAddrs.value = new Set();
-    shownRows.value = ROWS_PER_PAGE;
+    shownRows.value = pageSize.value;
     if (!servers.value.length) serverError.value = "没有查到在线的服务器";
   } catch (err) {
     serverError.value = toMessage(err);
@@ -1388,6 +1409,9 @@ async function browseServers() {
   } finally {
     serverBusy.value = false;
   }
+  // 中转给的列表只有名字和地址，人数 / 地图 / 延迟要靠 A2S 补一遍：
+  // 列表一到就自己跑，不用再让人点一次「刷新」（静默，不弹成功提示）
+  if (servers.value.length) void refreshRows({ quiet: true });
 }
 
 async function queryManual() {
@@ -1810,43 +1834,73 @@ function sortRows(input: ServerInfo[]): ServerInfo[] {
 }
 
 /**
+ * 这台服务器算不算「没有响应」。
+ *
+ * 三种来源都认：本轮刷新确认挂了的（`deadAddrs`）、A2S 问过但没测到延迟的（`pinged`
+ * 且 `pingMs` 为 0）、以及压根没在线过的（`online` 为 false，比如只留在收藏里的地址）。
+ * 判定标准统一放这里，排序和样式的判断才不会各说各话。
+ */
+function isDeadRow(s: ServerInfo): boolean {
+  return deadAddrs.value.has(s.addr) || !s.online || (s.pinged && !s.pingMs);
+}
+
+/**
  * 筛选 + 排序后的完整列表。
  *
  * 无响应的那些单独成段拼在最后：刷新完想找「还有谁活着」，眼睛不该被一片
- * 「无响应」挡在半路上，所以它们连升降序都不参与，固定沉底。
+ * 「无响应」挡在半路上，所以它们**不参与任何排序**（升序降序都原样沉底），
+ * 只在组内保持原来的先后。
  */
 const visibleRows = computed(() => {
   const list = rows.value.filter(matchesFilter);
-  const dead = deadAddrs.value;
-  if (!dead.size) return sortRows(list);
   const alive: ServerInfo[] = [];
   const gone: ServerInfo[] = [];
-  for (const s of list) (dead.has(s.addr) ? gone : alive).push(s);
-  return [...sortRows(alive), ...sortRows(gone)];
+  for (const s of list) (isDeadRow(s) ? gone : alive).push(s);
+  return [...sortRows(alive), ...gone];
 });
 
-/** 当前真正渲染的行（分页后面那段等点「显示更多」再给） */
+/** 当前真正渲染的行（分页后面那段等点「显示更多」再给；不分页时就是全部） */
 const pageRows = computed(() => visibleRows.value.slice(0, shownRows.value));
 const moreRows = computed(() => Math.max(0, visibleRows.value.length - shownRows.value));
+
+/** 「再显示 N 台」的步进；不分页时按钮不会出现，所以只需要有限值 */
+function showMore() {
+  shownRows.value += pageStep.value;
+}
 
 /** 刷新当前列表（本页那几十台）的时候置 true，按钮据此禁用 */
 const refreshBusy = ref(false);
 
-/** 刚刷新出数据的那几行：闪一下浅绿，让「这次真取到新数据了」看得见 */
+/** 刚刷新出数据的那几行：扫一道浅绿水幕，让「这次真取到新数据了」看得见 */
 const flashAddrs = ref<Set<string>>(new Set());
-let flashTimer: ReturnType<typeof setTimeout> | undefined;
+/** 每行各自计时：单条刷新是陆续回来的，不能因为后一条回来就把前一条的动画掐掉 */
+const flashTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+const FLASH_MS = 900;
 
 function flashRows(addrs: Set<string>) {
-  if (flashTimer) clearTimeout(flashTimer);
-  flashAddrs.value = new Set();
-  if (!addrs.size) return;
-  // 下一拍再加回去：连续刷新时 class 得先摘掉，浏览器才会重播动画
-  setTimeout(() => {
-    flashAddrs.value = addrs;
-    flashTimer = setTimeout(() => {
-      flashAddrs.value = new Set();
-    }, 1100);
-  }, 16);
+  for (const addr of addrs) {
+    const timer = flashTimers.get(addr);
+    if (timer) clearTimeout(timer);
+    // 先摘掉、下一拍再加回去：连续刷同一台时 class 得先消失，浏览器才会重播动画
+    if (flashAddrs.value.has(addr)) {
+      const next = new Set(flashAddrs.value);
+      next.delete(addr);
+      flashAddrs.value = next;
+    }
+    requestAnimationFrame(() => {
+      flashAddrs.value = new Set(flashAddrs.value).add(addr);
+      flashTimers.set(
+        addr,
+        setTimeout(() => {
+          const next = new Set(flashAddrs.value);
+          next.delete(addr);
+          flashAddrs.value = next;
+          flashTimers.delete(addr);
+        }, FLASH_MS),
+      );
+    });
+  }
 }
 
 /**
@@ -1855,15 +1909,17 @@ function flashRows(addrs: Set<string>) {
  * 只重查 A2S（人数 / 地图 / 延迟），不重新走中转拉 master 列表——后者要十几秒，
  * 而「刷新」想知道的往往只是「这几台还活着吗、现在几个人」。
  *
- * 范围限定当前页：一次搜索可能几千台，全量重探按并发 8 要几分钟；想刷更多就点
- * 「再显示 N 台」把行放出来再刷。刷新完顺手用 `remark()` 重算规则命中——
+ * 范围限定当前页，且**封顶** `REFRESH_CAP` 台：一次搜索可能上万台，A2S 又得等
+ * 超时才判定「无响应」，全量重探能把「搜完自动补一遍」拖成十几分钟；想刷更多就点
+ * 「再显示 N 台」把新行放出来再刷。刷新完顺手用 `remark()` 重算规则命中——
  * 服务器改名/换图后归属可能变，这样「已屏蔽 / 黑名单」不会留着旧判定。
  */
-async function refreshRows() {
+async function refreshRows(opts: { quiet?: boolean } = {}) {
   if (refreshBusy.value) return;
-  const targets = pageRows.value.map((s) => s.addr);
+  const shown = pageRows.value;
+  const targets = shown.slice(0, REFRESH_CAP).map((s) => s.addr);
   if (!targets.length) {
-    toast.info("当前列表是空的，先搜索一批服务器");
+    if (!opts.quiet) toast.info("当前列表是空的，先搜索一批服务器");
     return;
   }
   refreshBusy.value = true;
@@ -1890,10 +1946,16 @@ async function refreshRows() {
     flashRows(new Set(fresh.filter((s) => s.pingMs > 0).map((s) => s.addr)));
     const secs = (performance.now() - started) / 1000;
     const alive = fresh.filter((s) => s.pingMs > 0).length;
-    toast.success(
-      `刷新了本页 ${targets.length} 台 · 用时 ${secs.toFixed(1)}s · ${alive} 台有响应` +
-        (dead.size > 0 ? `，${dead.size} 台无响应（已排到列表最后）` : ""),
-    );
+    // 自动刷新（搜索完就补一遍）不弹成功提示：每次换区域都弹一条太吵，
+    // 行尾的水幕和数字已经在说「更新完了」
+    if (!opts.quiet) {
+      const capped = shown.length > targets.length ? `（本页 ${shown.length} 台，只探了前 ${targets.length} 台）` : "";
+      toast.success(
+        `刷新了本页 ${targets.length} 台 · 用时 ${secs.toFixed(1)}s · ${alive} 台有响应` +
+          (dead.size > 0 ? `，${dead.size} 台无响应（已排到列表最后）` : "") +
+          capped,
+      );
+    }
   } catch (err) {
     toast.error(toMessage(err));
   } finally {
@@ -1903,8 +1965,50 @@ async function refreshRows() {
 
 // 换筛选条件或换排序都等于换了一份列表，分页从头开始，别让人滚在第三页看不见开头
 watch([filterMap, filterPlayers, filterPing, filterVac, sortField, sortDir, serverTab], () => {
-  shownRows.value = ROWS_PER_PAGE;
+  shownRows.value = pageSize.value;
 });
+
+/** 正在单条刷新的地址：按钮据此转圈并禁用（整页刷新是另一套状态） */
+const rowBusy = ref<Set<string>>(new Set());
+
+/**
+ * 只刷这一台。
+ *
+ * 整页刷新按 32 并发跑，几百台几秒钟就完；但列表里常有一两台「看着像挂了」的，
+ * 单刷它不用等别人。合并逻辑和 `refreshRows` 保持一致：问了没回应就把这行标成
+ * 无响应（否则界面上还挂着上次的人数，看着像没刷）。
+ */
+async function refreshOne(addr: string) {
+  if (rowBusy.value.has(addr)) return;
+  rowBusy.value = new Set(rowBusy.value).add(addr);
+  try {
+    const [hit] = await api.queryServers([addr], 1, true);
+    const next = servers.value.map((s) => {
+      if (s.addr !== addr) return s;
+      if (hit) return { ...hit, blockedBy: s.blockedBy };
+      return { ...s, pingMs: 0, pinged: true, online: false, bots: 0 };
+    });
+    servers.value = remark(next, blocks.value);
+    if (hit?.pingMs) {
+      // 之前沉底的那台活过来了：从沉底名单里摘掉，否则它一直在最后面
+      if (deadAddrs.value.has(addr)) {
+        const rest = new Set(deadAddrs.value);
+        rest.delete(addr);
+        deadAddrs.value = rest;
+      }
+      flashRows(new Set([addr]));
+    } else {
+      deadAddrs.value = new Set(deadAddrs.value).add(addr);
+      toast.info(`${hit?.name || addr} 没有响应`);
+    }
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    const rest = new Set(rowBusy.value);
+    rest.delete(addr);
+    rowBusy.value = rest;
+  }
+}
 
 /** 切到收藏时，把当前列表里没有的收藏地址补查一次 */
 async function showFavorites() {
@@ -2062,7 +2166,7 @@ async function unblacklistServer(server: ServerInfo) {
 </script>
 
 <template>
-  <section class="view">
+  <section class="view" :class="{ 'view-fit': tab === 'servers' }">
     <header class="head">
       <div>
         <h1>工具箱</h1>
@@ -2786,7 +2890,7 @@ async function unblacklistServer(server: ServerInfo) {
     </div>
 
     <!-- ================= 服务器 ================= -->
-    <div v-else class="pane">
+    <div v-else class="pane pane-server">
       <div class="card panel">
         <div class="panel-head">
           <h2>服务器搜索</h2>
@@ -2899,7 +3003,7 @@ async function unblacklistServer(server: ServerInfo) {
               class="f-refresh"
               :disabled="refreshBusy"
               :title="`重新探测本页 ${pageRows.length} 台的延迟 / 人数 / 地图（不重新拉列表）`"
-              @click="refreshRows"
+              @click="refreshRows()"
             >
               <Icon name="refresh" :size="12" :class="{ spin: refreshBusy }" />
               {{ refreshBusy ? "刷新中…" : "刷新" }}
@@ -3054,6 +3158,14 @@ async function unblacklistServer(server: ServerInfo) {
             </span>
             <div class="row-actions">
               <button
+                class="row-refresh"
+                :disabled="rowBusy.has(s.addr)"
+                :title="`只重查这一台：延迟 / 人数 / 地图（${s.addr}）`"
+                @click.stop="refreshOne(s.addr)"
+              >
+                <Icon name="refresh" :size="14" :class="{ spin: rowBusy.has(s.addr) }" />
+              </button>
+              <button
                 v-if="s.blockedBy?.kind === 'black'"
                 class="shield ban stay"
                 title="移出黑名单"
@@ -3079,14 +3191,14 @@ async function unblacklistServer(server: ServerInfo) {
         <div v-if="visibleRows.length" class="list-foot">
           <span class="faint">
             共 {{ visibleRows.length }} 台<template v-if="moreRows">，已显示 {{ pageRows.length }}</template>；
-            延迟只测了在线人数最多的 200 台，其余显示「—」
+            延迟只测了已经放出来的那批，其余显示「—」，行尾 ↻ 可以单独探一台
           </span>
           <button
             v-if="moreRows"
             class="btn btn-ghost btn-sm"
-            @click="shownRows += ROWS_PER_PAGE"
+            @click="showMore()"
           >
-            再显示 {{ Math.min(moreRows, ROWS_PER_PAGE) }} 台
+            再显示 {{ Math.min(moreRows, pageStep) }} 台
           </button>
         </div>
       </div>
@@ -3131,6 +3243,41 @@ async function unblacklistServer(server: ServerInfo) {
   height: 100%;
   overflow-y: auto;
   padding: 22px 26px 30px;
+}
+
+/*
+ * 服务器页：整页不滚，滚动交给列表。
+ *
+ * 一屏能看十几台就够了，几千台那种列表整页滚起来会把搜索框、筛选条、页签
+ * 一起滚走——翻到后面想换个筛选还得先滚回去。
+ */
+.view.view-fit {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+/* 除列表块以外都按自身高度占位，窗口变矮时宁可裁列表也不挤压工具栏 */
+.view-fit > :not(.pane-server) {
+  flex-shrink: 0;
+}
+
+.pane-server {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pane-server .panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pane-server .panel > :not(.server-table) {
+  flex-shrink: 0;
 }
 
 .head {
@@ -4000,9 +4147,15 @@ async function unblacklistServer(server: ServerInfo) {
 .server-table {
   border: 1px solid var(--border);
   border-radius: 9px;
-  /* 列全放不下时让表格自己横向滚，别把卡片撑破顶出窗口 */
-  overflow-x: auto;
-  overflow-y: hidden;
+  /* 列全放不下时让表格自己横向滚，别把卡片撑破顶出窗口；
+     纵向也滚——高度由父容器给（flex: 1），表头吸顶，整页不动 */
+  overflow: auto;
+  flex: 1;
+  min-height: 200px;
+  /* 滚到底后别把滚动传给外面的页面 */
+  overscroll-behavior: contain;
+  /* 滚动条出现/消失时列宽不跳 */
+  scrollbar-gutter: stable;
 }
 
 /* 表格底栏：总数 / 已显示多少 / 续显按钮。左边淡字是说明，右边才是操作 */
@@ -4038,6 +4191,32 @@ async function unblacklistServer(server: ServerInfo) {
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
+}
+
+/* 单台刷新：和拉黑同尺寸，但常显一半——「这台看着挂了」是这一行最想点的东西 */
+.row-refresh {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+  opacity: 0.55;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+
+.server-row:hover .row-refresh {
+  opacity: 0.9;
+}
+
+.row-refresh:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--hover);
+}
+
+.row-refresh:disabled {
+  cursor: default;
 }
 
 /* 拉黑：按钮做得比星标大一圈，这是行里最容易误点、也最需要看清的动作 */
@@ -4115,6 +4294,10 @@ async function unblacklistServer(server: ServerInfo) {
   background: var(--fill-soft);
   border-bottom: 1px solid var(--border);
   letter-spacing: 0.3px;
+  /* 表头吸顶：列表自己滚动时列名一直看得见 */
+  position: sticky;
+  top: 0;
+  z-index: 3;
 }
 
 /* 可排序的表头：整格都能点，箭头只在当前排序列出现（一直摆箭头太吵） */
@@ -4175,6 +4358,9 @@ async function unblacklistServer(server: ServerInfo) {
   font-size: 11.5px;
   border-bottom: 1px solid var(--line-soft);
   cursor: pointer;
+  /* 水幕是绝对定位的伪元素，给它一个定位上下文并裁掉两端的溢出 */
+  position: relative;
+  overflow: hidden;
 }
 
 .server-row.picking {
@@ -4189,19 +4375,50 @@ async function unblacklistServer(server: ServerInfo) {
   background: var(--hover);
 }
 
-/* 刷新成功那一行闪一下浅绿：这是「刚刚取到新数据」的唯一即时反馈，
-   动画跑完自动回到常规背景（1.1s 够看见又不至于一直绿着） */
-@keyframes row-flash-ok {
-  from {
-    background: rgba(63, 185, 80, 0.22);
-  }
-  to {
-    background: rgba(63, 185, 80, 0);
-  }
+/*
+ * 刷新成功：一道浅绿水幕从左冲到右。
+ *
+ * 之前是整行背景淡绿一下，看着更像「被选中」；扫过去的动势才像「刚灌进来一批
+ * 新数据」。伪元素铺满整行、横向平移，两端淡出，不会在行尾留下硬边。
+ */
+.server-row::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    rgba(126, 224, 146, 0) 0%,
+    rgba(126, 224, 146, 0) 16%,
+    rgba(126, 224, 146, 0.18) 34%,
+    rgba(138, 230, 156, 0.52) 52%,
+    rgba(126, 224, 146, 0.18) 70%,
+    rgba(126, 224, 146, 0) 88%,
+    rgba(126, 224, 146, 0) 100%
+  );
 }
 
-.server-row.flash {
-  animation: row-flash-ok 1.1s ease-out;
+.server-row.flash::after {
+  animation: row-flash-sweep 0.9s cubic-bezier(0.22, 0.68, 0.28, 1);
+}
+
+@keyframes row-flash-sweep {
+  0% {
+    opacity: 0;
+    transform: translateX(-100%);
+  }
+  14% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 0.85;
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(100%);
+  }
 }
 
 /* 窄窗口先砍「地图」列：这一列最长又最不重要，砍掉后名称列才有呼吸空间 */

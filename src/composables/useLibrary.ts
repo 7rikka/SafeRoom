@@ -79,6 +79,8 @@ const tagFilter = ref<string[]>([]);
 const tagLang = ref<"zh" | "en">("zh");
 const namePriority = ref<"original" | "custom">("original");
 const serverRegion = ref("asia");
+/** 服务器列表一页多少台；0 = 不分页。服务器页读这个值决定一次挂多少行 */
+const serverPageSize = ref(200);
 const startView = ref<string>("home");
 
 /** 库内虚拟文件夹（分组）：只是标签，不移动任何文件 */
@@ -194,6 +196,7 @@ export function useLibrary() {
     tagLang.value = next.tagLang ?? "zh";
     namePriority.value = next.namePriority ?? "original";
     serverRegion.value = next.serverRegion ?? "asia";
+    serverPageSize.value = next.serverPageSize ?? 200;
     startView.value = next.startView ?? "home";
   }
 
@@ -1116,12 +1119,13 @@ export function useLibrary() {
     }
   }
 
-  /** 保存界面偏好（标签语言 / 名称排序 / 服务器区域） */
+  /** 保存界面偏好（标签语言 / 名称排序 / 服务器区域 / 服务器分页大小） */
   async function saveUiPrefs(patch: {
     tagLang?: "zh" | "en";
     namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;
+    serverPageSize?: number;
     startView?: string;
   }) {
     try {
@@ -1259,6 +1263,7 @@ export function useLibrary() {
     tagLang,
     namePriority,
     serverRegion,
+    serverPageSize,
     startView,
     folders,
     groups,

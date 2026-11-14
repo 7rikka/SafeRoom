@@ -2632,7 +2632,7 @@ pub fn app_info(app: AppHandle) -> AppResult<serde_json::Value> {
 
 /* ---------------- 界面偏好 ---------------- */
 
-/// 保存界面偏好（标签语言 / 名称排序 / 服务器区域）。
+/// 保存界面偏好（标签语言 / 名称排序 / 服务器区域 / 服务器分页大小）。
 #[tauri::command]
 pub fn settings_set_ui(
     state: State<'_, AppState>,
@@ -2640,6 +2640,7 @@ pub fn settings_set_ui(
     name_priority: Option<String>,
     server_region: Option<String>,
     server_filters: Option<crate::settings::ServerFilters>,
+    server_page_size: Option<u32>,
     start_view: Option<String>,
 ) -> AppResult<Settings> {
     state.mutate_settings(|s| {
@@ -2660,6 +2661,14 @@ pub fn settings_set_ui(
         }
         if let Some(filters) = server_filters.clone() {
             s.server_filters = filters.cleaned();
+        }
+        if let Some(size) = server_page_size {
+            // 0 = 不分页，其余按档位给个下限/上限；配置被手改成 3 或 999999 也能兜住
+            s.server_page_size = if size == 0 {
+                0
+            } else {
+                size.clamp(50, crate::settings::MAX_SERVER_PAGE_SIZE)
+            };
         }
         if let Some(view) = &start_view {
             let view = view.trim();

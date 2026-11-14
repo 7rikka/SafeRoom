@@ -73,6 +73,16 @@ fn default_true() -> bool {
     true
 }
 
+/// 服务器列表一页多少台（0 = 不分页）
+pub const DEFAULT_SERVER_PAGE_SIZE: u32 = 200;
+
+/// 手改配置时给个上限，免得塞个天文数字把界面拖死
+pub const MAX_SERVER_PAGE_SIZE: u32 = 5000;
+
+fn default_server_page_size() -> u32 {
+    DEFAULT_SERVER_PAGE_SIZE
+}
+
 /// 默认的调试窗口快捷键
 pub const DEFAULT_DEBUG_SHORTCUT: &str = "Ctrl+F12";
 
@@ -287,6 +297,13 @@ pub struct Settings {
     pub name_priority: String,
     /// 服务器搜索默认区域：all / asia / eu / us-east / us-west / sa / au / me / af
     pub server_region: String,
+    /// 服务器列表一页铺多少台；`0` 表示不分页（一次全挂进 DOM）。
+    ///
+    /// 中转固定给满一万条，全塞进 DOM 时滚动和筛选都会明显掉帧，所以默认 200、
+    /// 点「再显示」续着来。想一眼看全的人可以设成 0，代价是这类大数据量机型
+    /// 上滚动会变钝。
+    #[serde(default = "default_server_page_size")]
+    pub server_page_size: u32,
     /// 服务器页的筛选条件（地图 / 人数 / 延迟 / VAC），静默存盘，下次启动照旧
     pub server_filters: ServerFilters,
     /// 启动后默认打开哪个页面：home / library / workshop / downloads / toolbox / settings
@@ -352,6 +369,7 @@ impl Default for Settings {
             tag_lang: "zh".to_string(),
             name_priority: "original".to_string(),
             server_region: "asia".to_string(),
+            server_page_size: DEFAULT_SERVER_PAGE_SIZE,
             server_filters: ServerFilters::default(),
             start_view: DEFAULT_START_VIEW.to_string(),
             server_via_proxy: true,

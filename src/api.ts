@@ -500,12 +500,13 @@ export const api = {
   settings: () =>
     call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),
 
-  /** 界面偏好：标签语言 / 名称排序 / 服务器区域 / 服务器筛选 / 启动页 */
+  /** 界面偏好：标签语言 / 名称排序 / 服务器区域 / 服务器筛选 / 分页大小 / 启动页 */
   setUiPrefs: (payload: {
     tagLang?: "zh" | "en";
     namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;
+    serverPageSize?: number;
     startView?: string;
   }) =>
     call<Settings>(
@@ -515,6 +516,7 @@ export const api = {
         namePriority: payload.namePriority ?? null,
         serverRegion: payload.serverRegion ?? null,
         serverFilters: payload.serverFilters ?? null,
+        serverPageSize: payload.serverPageSize ?? null,
         startView: payload.startView ?? null,
       },
       () => mockApi.setUiPrefs(payload),

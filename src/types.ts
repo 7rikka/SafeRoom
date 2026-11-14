@@ -146,6 +146,8 @@ export interface Settings {
   namePriority: "original" | "custom";
   /** 服务器搜索区域（设置页和工具箱共用这一份，工具箱里换区会静默存回来） */
   serverRegion: string;
+  /** 服务器列表一页铺多少台；0 = 不分页（一次全渲染） */
+  serverPageSize: number;
   /** 服务器页的筛选条件，静默存盘，下次启动照旧 */
   serverFilters: ServerFilters;
   /** 启动后默认打开哪个页面：home / library / workshop / downloads / toolbox:spray|vpk|vtf|servers */

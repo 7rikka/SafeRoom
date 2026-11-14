@@ -84,6 +84,7 @@ const {
   tagLang,
   namePriority,
   serverRegion,
+  serverPageSize,
   startView,
   saveUiPrefs,
 } = useLibrary();
@@ -135,6 +136,20 @@ const STRATEGIES = [
 ];
 /** 同时下载的任务数：单条任务已经开了多路连接，任务级并发给太多反而互相抢带宽 */
 const CONCURRENCY_CHOICES = [1, 2, 3, 4, 5];
+
+/**
+ * 服务器列表分页档位。
+ *
+ * `0` 是「不分页」：中转一次给满一万条，全塞进 DOM 会明显掉帧，所以默认 200；
+ * 想一眼看全的人可以选不分页，代价是滚动/筛选变钝（尤其核显轻薄本）。
+ */
+const SERVER_PAGE_CHOICES = [
+  { value: 100, label: "100 台" },
+  { value: 200, label: "200 台" },
+  { value: 500, label: "500 台" },
+  { value: 1000, label: "1000 台" },
+  { value: 0, label: "不分页" },
+];
 
 /** 「安装到游戏」的三种落盘方式 */
 const INSTALL_MODES = [
@@ -865,6 +880,27 @@ async function onLaunchGame() {
             工具箱里的服务器浏览器打开时先用这个区域拉列表；在那边换区会静默存回这里，
             所以这里显示的也等于「上次用的区」。「全部」= 不按地区筛。
             区域只影响列表拉取，不影响手动输入 <code class="mono">ip:port</code> 查询。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">服务器列表分页大小</label>
+          <div class="threads">
+            <button
+              v-for="c in SERVER_PAGE_CHOICES"
+              :key="c.value"
+              class="thread-btn"
+              :class="{ active: serverPageSize === c.value }"
+              :aria-pressed="serverPageSize === c.value"
+              @click="saveUiPrefs({ serverPageSize: c.value })"
+            >
+              {{ c.label }}
+            </button>
+          </div>
+          <p class="note">
+            一次往列表里铺多少行。中转一次给满一万台，全塞进页面会明显掉帧，所以默认 200，
+            看不够点行尾的「再显示」续一页。「不分页」就一次全部显示——机器较弱时滚动会变钝。
+            无论选哪档，浏览时自动补的那遍延迟都只探前 600 台，其余行显示「—」，可以点行尾 ↻ 单探。
           </p>
         </div>
       </div>

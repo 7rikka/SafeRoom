@@ -213,6 +213,7 @@ let settings: Settings = {
   tagLang: "zh",
   namePriority: "original",
   serverRegion: "asia",
+  serverPageSize: 200,
   serverFilters: { map: "", players: "any", ping: "any", vac: "any" },
   startView: "home",
   serverViaProxy: true,
@@ -1693,6 +1694,7 @@ export const mockApi = {
     namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;
+    serverPageSize?: number;
     startView?: string;
   }): Promise<Settings> {
     await delay(80);
