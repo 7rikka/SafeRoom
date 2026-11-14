@@ -32,7 +32,7 @@ I:\MOD\1086464333\
 | `publishedAt` | `number \| null` | `null` | 工坊发布时间，**毫秒**（接口给秒，取时 ×1000）。`0` 视作没有 |
 | `description` | `string \| null` | `null` | 工坊页简介全文（写入时不截断，读进界面时按 320 字截断）。**只在 addoninfo 没有简介时才用** |
 | `tags` | `string[]` | `[]` | 工坊标签，**英文原始值**（`Charger`、`Special Infected`…），界面按 `src/tags.ts` 翻中文。addoninfo 基本不填 `addonTags`，「标签」列只能靠这份；与 addoninfo 的标签合并去重（大小写不敏感） |
-| `cover` | `string \| null` | `null` | **封面文件名**（不是路径），默认 `addonimage.jpg`。老 MOD 的 VPK 里常常没有图，这时下载会把工坊缩略图存到 MOD 旁边，并存下真正落盘的名字（可能是 `addonimage.gif`，按图片魔数决定扩展名） |
+| `cover` | `string \| null` | `null` | **封面文件名**（不是路径），默认 `addonimage.jpg`。老 MOD 的 VPK 里常常没有图，这时下载会把工坊缩略图存到 MOD 旁边，并存下真正落盘的名字（可能是 `addonimage.gif`，按图片魔数决定扩展名）。**列表缩略图只认这个字段指向的同目录文件**，为空就不显示——不再去解 VPK（一张 500ms，滚一下几十张） |
 | `addedAt` | `number \| null` | `null` | 下载/入库时间，毫秒 |
 | `sourceUrl` | `string \| null` | `null` | 来源页面，形如 `https://steamcommunity.com/sharedfiles/filedetails/?id=<id>`，方便回去核对 |
 | `filename` | `string \| null` | `null` | 工坊接口给的 VPK 文件名原值，可能带作者自己的子目录（`myl4d2addons/louis head_goatee blk_l4d2.vpk`）。注意它跟本地落盘的文件名不一定一致 |

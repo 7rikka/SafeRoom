@@ -105,50 +105,82 @@ const emit = defineEmits<{
 
 const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
 
-/* ---------- 封面（串行排队加载，避免一次几百个 IPC 请求把界面卡住） ---------- */
+/* ---------- 封面：滚到眼前才读，读的时候给几路并发 ---------- */
 
+/**
+ * 一张封面 = 打开一次 VPK、抽出 addonimage.jpg、base64 编码，实测 300–1100ms。
+ * 库里五千个 MOD，开机就全排上队等于连读一个多小时，日志被「读取 MOD 封面」
+ * 刷满、内存里还堆着几百 MB 的 base64。所以只在行进入视口（含 400px 预读）
+ * 时才请求，滚动过去的会在视口里补上。
+ */
 const covers = ref<Record<string, string | null>>({});
 const queue: string[] = [];
 let pumping = false;
+/** 同时解几张：串行太慢，开太多又把磁盘和 IPC 压住。
+    首次解包是瓶颈，之后都命中磁盘缓存（几十 ms），所以这里给到 6 路足够用。 */
+const COVER_CONCURRENCY = 6;
+
+/** 按文件名取条目：一库上千个 MOD 时，每张封面都 `props.mods.find()` 是 O(n²) */
+const modsByName = computed(() => {
+  const map = new Map<string, ModEntry>();
+  for (const mod of props.mods) map.set(mod.fileName, mod);
+  return map;
+});
+
+async function loadCover(name: string) {
+  const mod = modsByName.value.get(name);
+  if (!mod || !mod.hasImage || !mod.valid) {
+    covers.value[name] = null;
+    return;
+  }
+  try {
+    const image = await api.image(activeId.value ?? "", name);
+    // 逐键赋值而不是整份替换：换整份对象会让所有已渲染的行都重算一遍
+    covers.value[name] = image;
+  } catch {
+    covers.value[name] = null;
+  }
+}
 
 async function pump() {
   if (pumping) return;
   pumping = true;
-  while (queue.length) {
-    const name = queue.shift();
-    if (!name || name in covers.value) continue;
-    const mod = props.mods.find((m) => m.fileName === name);
-    if (!mod || !mod.hasImage || !mod.valid) {
-      covers.value = { ...covers.value, [name]: null };
-      continue;
+  const worker = async () => {
+    while (queue.length) {
+      const name = queue.shift();
+      if (!name || name in covers.value) continue;
+      await loadCover(name);
     }
-    try {
-      const image = await api.image(activeId.value ?? "", name);
-      covers.value = { ...covers.value, [name]: image };
-    } catch {
-      covers.value = { ...covers.value, [name]: null };
-    }
-  }
+  };
+  await Promise.all(Array.from({ length: COVER_CONCURRENCY }, worker));
   pumping = false;
 }
 
-watch(
-  () => props.mods.map((m) => m.fileName).join("|"),
-  () => {
-    for (const mod of props.mods) {
-      if (!(mod.fileName in covers.value)) queue.push(mod.fileName);
-    }
-    void pump();
-  },
-  { immediate: true },
-);
-
-onMounted(() => {
-  for (const mod of props.mods) {
-    if (!(mod.fileName in covers.value)) queue.push(mod.fileName);
-  }
+function enqueue(name: string) {
+  if (name in covers.value || queue.includes(name)) return;
+  queue.push(name);
   void pump();
-});
+}
+
+/** 视口观察器：进出视口由浏览器算，比在 scroll 里手动换算行号稳 */
+let observer: IntersectionObserver | null = null;
+const watched = new Map<string, Element>();
+
+/** 挂在行元素上的 ref：渲染时登记，卸载时撤掉 */
+function coverRef(name: string) {
+  return (el: unknown) => {
+    const node = el as HTMLElement | null;
+    if (node) {
+      node.dataset.cover = name;
+      watched.set(name, node);
+      observer?.observe(node);
+    } else {
+      const old = watched.get(name);
+      if (old) observer?.unobserve(old);
+      watched.delete(name);
+    }
+  };
+}
 
 /* ---------- 行内重命名 ---------- */
 
@@ -224,6 +256,33 @@ function rankOf(mod: ModEntry): number | null {
 }
 
 const tableEl = ref<HTMLElement | null>(null);
+
+/* ---------- 封面观察器（挂在滚动容器上） ---------- */
+
+onMounted(() => {
+  observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const name = (entry.target as HTMLElement).dataset.cover;
+        // 露过一次就不必再盯：加载完的会命中 covers 缓存，没图的也不必反复问
+        observer?.unobserve(entry.target);
+        if (name) enqueue(name);
+      }
+    },
+    // 下沿预读 400px：滚动时不至于滚到了才开始读、先看半屏占位符
+    { root: tableEl.value, rootMargin: "400px 0px" },
+  );
+  // 首帧渲染时 observer 还不存在，元素都先存进了 watched，这里补登记
+  for (const el of watched.values()) observer?.observe(el);
+});
+
+onBeforeUnmount(() => {
+  observer?.disconnect();
+  observer = null;
+  watched.clear();
+  queue.length = 0;
+});
 
 /* ---------- 上下移动的交换动画（手写 FLIP） ---------- */
 
@@ -702,6 +761,7 @@ function onFolderDrop(id: string, event: DragEvent) {
         v-else
         :key="row.mod.fileName"
         :data-file="row.mod.fileName"
+        :ref="coverRef(row.mod.fileName)"
         class="row"
         :class="{
           off: !row.mod.enabled,

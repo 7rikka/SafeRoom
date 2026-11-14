@@ -369,9 +369,19 @@ function passesPollFilter(command: string, message: string): boolean {
   return true;
 }
 
+/**
+ * 不记成功的命令。
+ *
+ * `mod_image` 是一屏几十次、滚一下几百次的取图命令，成功那次除了耗时没有别的
+ * 信息量（返回值是整张 base64，还得再截断），记下来只会把日志刷成封面瀑布，
+ * 把限流、下载、校验这些真正要看的东西全挤出去。失败仍然照记。
+ */
+const SILENT_COMMANDS = new Set(["mod_image"]);
+
 /** 命令调用追踪：只上报，不等待、不影响主流程 */
 function trace(level: "cmd" | "error", command: string, ms: number, detail = "") {
   if (!tracing || command.startsWith("debug_")) return;
+  if (level === "cmd" && SILENT_COMMANDS.has(command)) return;
   const suffix = detail ? ` · ${detail}` : "";
   const label = COMMAND_ZH[command] ?? command;
   const message = `${label} ${Math.round(ms)}ms${suffix}`;

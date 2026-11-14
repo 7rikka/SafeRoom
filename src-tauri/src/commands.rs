@@ -414,7 +414,8 @@ pub async fn mod_image(
     let image = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<String>> {
         let ctx: LibraryContext = libraries::open(&settings, library_id.as_deref())?;
         let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
-        addons::read_image_data_uri(&path)
+        // 只读 `meta.json` 里记的那张图；没记就当没有，不去解包
+        addons::read_cover_from_meta(&path)
     })
     .await
     .map_err(|e| AppError::other(format!("读取封面异常: {e}")))??;
