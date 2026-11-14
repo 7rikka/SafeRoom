@@ -649,7 +649,8 @@ async function enqueueAsGroup() {
   }
 }
 
-function openInSteam(id: string) {
+/** 用系统默认浏览器打开工坊页面（不是拉起 Steam 客户端——这里给的是网页地址） */
+function openInBrowser(id: string) {
   void api
     .openUrl(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)
     .catch((err) => toast.error(toMessage(err)));
@@ -943,8 +944,8 @@ function openInSteam(id: string) {
           <button v-if="task" class="btn btn-ghost btn-sm" @click="emit('goto', 'downloads')">
             <Icon name="download" :size="14" /> 打开下载页
           </button>
-          <button class="btn btn-ghost btn-sm" @click="openInSteam(item.id)">
-            <Icon name="external" :size="14" /> 在 Steam 打开
+          <button class="btn btn-ghost btn-sm" @click="openInBrowser(item.id)">
+            <Icon name="external" :size="14" /> 使用浏览器打开
           </button>
           <span class="faint target-hint">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
         </div>
@@ -1076,8 +1077,8 @@ function openInSteam(id: string) {
         <button class="btn btn-ghost btn-sm" @click="toggleAll()">
           {{ picked.length === collection.items.length ? "取消全选" : "全选" }}
         </button>
-        <button class="btn btn-ghost btn-sm" @click="openInSteam(collection.id)">
-          <Icon name="external" :size="14" /> 在 Steam 打开
+        <button class="btn btn-ghost btn-sm" @click="openInBrowser(collection.id)">
+          <Icon name="external" :size="14" /> 使用浏览器打开
         </button>
         <span class="faint hint">合集自己不是文件；「下载选中」逐条入队，「作为组下载」合成一条组任务</span>
       </div>
