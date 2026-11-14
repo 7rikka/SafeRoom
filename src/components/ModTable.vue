@@ -939,7 +939,15 @@ function onFolderDrop(id: string, event: DragEvent) {
   border: 1px solid var(--border);
   border-radius: 11px;
   background: var(--panel);
-  overflow: hidden;
+  /* 滚动条只出现在这张表里（整页不动）：1300 多个 MOD 也不会把页头、工具栏滚走。
+     高度跟着内容走，最多到父容器给的高度——库小的时候不会撑出一大片空表格。 */
+  overflow: auto;
+  max-height: 100%;
+  min-height: 0;
+  /* 滚到底后别把滚动传给外面的页面 */
+  overscroll-behavior: contain;
+  /* 滚动条出现/消失时列宽不跳（表头是 grid，抖一下很明显） */
+  scrollbar-gutter: stable;
 }
 
 .head-row,
@@ -952,6 +960,10 @@ function onFolderDrop(id: string, event: DragEvent) {
 }
 
 .head-row {
+  /* 表头吸顶：滚动时列名一直看得见 */
+  position: sticky;
+  top: 0;
+  z-index: 4;
   height: 32px;
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);
@@ -972,6 +984,12 @@ function onFolderDrop(id: string, event: DragEvent) {
   background: var(--panel);
   /* transform 这条是给交换动画用的（脚本会临时写死 transition，再清掉让它滑回去） */
   transition: background 0.13s, transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+  /* 一库五千行、一屏才九行：屏幕外的行没必要排版和绘制。
+     Skypping（content-visibility:auto）比手写虚拟滚动稳——分组行、拖拽、FLIP
+     动画都不必跟着改。intrinsic-size 用 auto 让浏览器记住真实高度，
+     不给死值的话滚动条会随行高估算来回跳。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
 }
 
 .row:last-child {

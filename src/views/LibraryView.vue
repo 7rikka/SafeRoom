@@ -1316,136 +1316,144 @@ async function onDelete(mod: ModEntry) {
         </ul>
       </div>
 
-      <!-- 骨架屏 -->
-      <div v-if="firstLoad && scanning" class="skeleton-table">
-        <div v-for="i in 8" :key="i" class="skeleton-row">
-          <div class="skeleton sk-thumb" />
-          <div class="sk-lines">
-            <div class="skeleton line" style="width: 38%" />
-            <div class="skeleton line small" style="width: 22%" />
+      <!-- 列表区：只有这里滚动，页头 / 工具栏固定在上方 -->
+      <div class="list-area">
+        <!-- 骨架屏 -->
+        <div v-if="firstLoad && scanning" class="skeleton-table">
+          <div v-for="i in 8" :key="i" class="skeleton-row">
+            <div class="skeleton sk-thumb" />
+            <div class="sk-lines">
+              <div class="skeleton line" style="width: 38%" />
+              <div class="skeleton line small" style="width: 22%" />
+            </div>
+            <div class="skeleton line small" style="width: 54px" />
+            <div class="skeleton line small" style="width: 76px" />
           </div>
-          <div class="skeleton line small" style="width: 54px" />
-          <div class="skeleton line small" style="width: 76px" />
         </div>
-      </div>
 
-      <!-- 表格 / 卡片 -->
-      <div v-else-if="shownMods.length || listFolders.length || groups.length" :class="{ dim: scanning }">
-        <ModTable
-          v-if="viewMode === 'list' && (shownMods.length || listFolders.length)"
-          :mods="shownMods"
-          :folders="listFolders"
-          :folder-counts="folderCounts"
-          :folder-sizes="folderSizes"
-          :groups="listGroups"
-          :group-members="groupMembers"
-          :group-sizes="groupSizes"
-          :group-expanded="expandedGroups"
-          :group-sha1="sha1Map"
-          :group-computing="computingSha1"
-          :priority-mode="priorityMode"
-          :sorted-by-priority="sortedByPriority"
-          :order-keys="orderKeys"
-          :drag-enabled="dragEnabled"
-          :tag-lang="tagLang"
-          :selected="selected"
-          @open="emit('open-detail', $event)"
-          @toggle="emit('toggle', $event)"
-          @rename="onRename"
-          @move="moveBlock"
-          @reorder="onReorderKeys"
-          @drag-intent="onDragIntent"
-          @delete="onDelete"
-          @update:selected="selected = $event"
-          @menu="openRowMenu"
-          @open-folder="openFolder($event.id)"
-          @folder-menu="onFolderMenu"
-          @folder-drop="onFolderDrop"
-          @group-toggle="toggleGroup"
-          @group-menu="openGroupMenu"
-          @group-rename="onRenameGroup"
-          @group-disband="onDeleteGroup"
-          @group-remove-member="onRemoveMember"
-          @group-move-member="onMoveMember"
-          @group-toggle-all="onToggleGroupAll"
-          @group-drop="onGroupDrop"
-          @copy="copyText"
-        />
-        <div v-else-if="viewMode !== 'list'" class="grid" :class="{ sm: viewMode === 'thumb' }">
-          <FolderCard
-            v-for="f in listFolders"
-            :key="`folder-${f.id}`"
-            :folder="f"
-            :count="folderCounts[f.id] ?? 0"
-            :size-bytes="folderSizes[f.id] ?? 0"
-            :size="viewMode === 'thumb' ? 'sm' : 'md'"
-            :drop-active="dropKey === f.id"
-            @open="openFolder(f.id)"
-            @menu="onFolderMenu(f, $event)"
-            @dragover="onFolderDragOver(f.id, $event)"
-            @dragleave="dropKey = null"
-            @drop="onFolderDrop(f.id, $event)"
-          />
-          <GroupCard
-            v-for="group in listGroups"
-            :key="`group-${group.id}`"
-            :group="group"
-            :members="groupMembers[group.id] ?? []"
-            :expanded="expandedGroups.includes(group.id)"
-            :sha1="sha1Map"
-            :computing="computingSha1 && expandedGroups.includes(group.id)"
-            :total-bytes="groupSizes[group.id] ?? 0"
-            :busy="(groupMembers[group.id] ?? []).some((m) => isBusy(m.fileName))"
-            :size="viewMode === 'thumb' ? 'sm' : 'md'"
-            @toggle="toggleGroup(group.id)"
-            @rename="onRenameGroup(group)"
-            @disband="onDeleteGroup(group)"
-            @menu="openGroupMenu(group, $event)"
+        <!-- 表格 / 卡片 -->
+        <div
+          v-else-if="shownMods.length || listFolders.length || groups.length"
+          class="list-body"
+          :class="{ dim: scanning, scrolls: viewMode !== 'list' }"
+        >
+          <ModTable
+            v-if="viewMode === 'list' && (shownMods.length || listFolders.length)"
+            :mods="shownMods"
+            :folders="listFolders"
+            :folder-counts="folderCounts"
+            :folder-sizes="folderSizes"
+            :groups="listGroups"
+            :group-members="groupMembers"
+            :group-sizes="groupSizes"
+            :group-expanded="expandedGroups"
+            :group-sha1="sha1Map"
+            :group-computing="computingSha1"
+            :priority-mode="priorityMode"
+            :sorted-by-priority="sortedByPriority"
+            :order-keys="orderKeys"
+            :drag-enabled="dragEnabled"
+            :tag-lang="tagLang"
+            :selected="selected"
             @open="emit('open-detail', $event)"
-            @remove-member="onRemoveMember(group, $event)"
-            @move-member="(mod, delta) => onMoveMember(group, mod, delta)"
-            @toggle-all="onToggleGroupAll(group, $event)"
+            @toggle="emit('toggle', $event)"
+            @rename="onRename"
+            @move="moveBlock"
+            @reorder="onReorderKeys"
+            @drag-intent="onDragIntent"
+            @delete="onDelete"
+            @update:selected="selected = $event"
+            @menu="openRowMenu"
+            @open-folder="openFolder($event.id)"
+            @folder-menu="onFolderMenu"
+            @folder-drop="onFolderDrop"
+            @group-toggle="toggleGroup"
+            @group-menu="openGroupMenu"
+            @group-rename="onRenameGroup"
+            @group-disband="onDeleteGroup"
+            @group-remove-member="onRemoveMember"
+            @group-move-member="onMoveMember"
+            @group-toggle-all="onToggleGroupAll"
+            @group-drop="onGroupDrop"
             @copy="copyText"
           />
-          <ModCard
-            v-for="mod in shownMods"
-            :key="mod.fileName"
-            :mod="mod"
-            :size="viewMode === 'thumb' ? 'sm' : 'md'"
-            :busy="isBusy(mod.fileName)"
-            :picked="selected.includes(mod.fileName)"
-            :drag-names="dragNamesOf(mod)"
-            @toggle="emit('toggle', mod)"
-            @open="emit('open-detail', mod)"
-            @delete="onDelete(mod)"
-            @menu="onCardMenu"
-            @pick="onCardPick"
-            @dragend="dropKey = null"
-          />
+          <div v-else-if="viewMode !== 'list'" class="grid" :class="{ sm: viewMode === 'thumb' }">
+            <FolderCard
+              v-for="f in listFolders"
+              :key="`folder-${f.id}`"
+              :folder="f"
+              :count="folderCounts[f.id] ?? 0"
+              :size-bytes="folderSizes[f.id] ?? 0"
+              :size="viewMode === 'thumb' ? 'sm' : 'md'"
+              :drop-active="dropKey === f.id"
+              @open="openFolder(f.id)"
+              @menu="onFolderMenu(f, $event)"
+              @dragover="onFolderDragOver(f.id, $event)"
+              @dragleave="dropKey = null"
+              @drop="onFolderDrop(f.id, $event)"
+            />
+            <GroupCard
+              v-for="group in listGroups"
+              :key="`group-${group.id}`"
+              :group="group"
+              :members="groupMembers[group.id] ?? []"
+              :expanded="expandedGroups.includes(group.id)"
+              :sha1="sha1Map"
+              :computing="computingSha1 && expandedGroups.includes(group.id)"
+              :total-bytes="groupSizes[group.id] ?? 0"
+              :busy="(groupMembers[group.id] ?? []).some((m) => isBusy(m.fileName))"
+              :size="viewMode === 'thumb' ? 'sm' : 'md'"
+              @toggle="toggleGroup(group.id)"
+              @rename="onRenameGroup(group)"
+              @disband="onDeleteGroup(group)"
+              @menu="openGroupMenu(group, $event)"
+              @open="emit('open-detail', $event)"
+              @remove-member="onRemoveMember(group, $event)"
+              @move-member="(mod, delta) => onMoveMember(group, mod, delta)"
+              @toggle-all="onToggleGroupAll(group, $event)"
+              @copy="copyText"
+            />
+            <ModCard
+              v-for="mod in shownMods"
+              :key="mod.fileName"
+              :mod="mod"
+              :size="viewMode === 'thumb' ? 'sm' : 'md'"
+              :busy="isBusy(mod.fileName)"
+              :picked="selected.includes(mod.fileName)"
+              :drag-names="dragNamesOf(mod)"
+              @toggle="emit('toggle', mod)"
+              @open="emit('open-detail', mod)"
+              @delete="onDelete(mod)"
+              @menu="onCardMenu"
+              @pick="onCardPick"
+              @dragend="dropKey = null"
+            />
+          </div>
         </div>
-      </div>
 
-      <!-- 空列表 -->
-      <div v-else class="empty card fade-up">
-        <div class="empty-mark subtle"><Icon name="box" :size="26" /></div>
-        <h3>{{ activeFolderName ? `「${activeFolderName}」里还没有 MOD` : emptyTitle }}</h3>
-        <template v-if="query.trim() || tagFilter.length">
-          <p class="muted">换个关键词，或清掉标签筛选再试。</p>
-          <button v-if="tagFilter.length" class="btn btn-sm" @click="clearTags">清空标签筛选</button>
-        </template>
-        <template v-else-if="activeFolderName">
-          <p class="muted">把 MOD 拖到上面的文件夹按钮上就能归类，或者右键 MOD 选「移动到文件夹」。</p>
-        </template>
-        <template v-else>
-          <p class="muted">
-            把 <code class="mono">.vpk</code> 文件放进下面的目录，然后点「重新扫描」。
-          </p>
-          <button class="path-box" @click="openAddonsDir">
-            <Icon name="folder" :size="13" />
-            <span class="mono ellipsis">{{ libraryPath }}</span>
-            <Icon name="external" :size="12" />
-          </button>
-        </template>
+        <!-- 空列表 -->
+        <div v-else class="empty card fade-up">
+          <div class="empty-mark subtle"><Icon name="box" :size="26" /></div>
+          <h3>{{ activeFolderName ? `「${activeFolderName}」里还没有 MOD` : emptyTitle }}</h3>
+          <template v-if="query.trim() || tagFilter.length">
+            <p class="muted">换个关键词，或清掉标签筛选再试。</p>
+            <button v-if="tagFilter.length" class="btn btn-sm" @click="clearTags">清空标签筛选</button>
+          </template>
+          <template v-else-if="activeFolderName">
+            <p class="muted">把 MOD 拖到上面的文件夹按钮上就能归类，或者右键 MOD 选「移动到文件夹」。</p>
+          </template>
+          <template v-else>
+            <p class="muted">
+              把 <code class="mono">.vpk</code> 文件放进下面的目录，然后点「重新扫描」。
+            </p>
+            <button class="path-box" @click="openAddonsDir">
+              <Icon name="folder" :size="13" />
+              <span class="mono ellipsis">{{ libraryPath }}</span>
+              <Icon name="external" :size="12" />
+            </button>
+          </template>
+        </div>
+
       </div>
 
       <footer class="foot faint">
@@ -1485,10 +1493,49 @@ async function onDelete(mod: ModEntry) {
 <style scoped>
 .view {
   height: 100%;
-  overflow-y: auto;
+  /* 整页不滚：滚动交给列表区，页头 / 工具栏 / 页脚始终留在原位 */
+  overflow: hidden;
   padding: 22px 26px 26px;
   display: flex;
   flex-direction: column;
+}
+
+/* 除列表区以外的块都按自身高度占位，窗口变矮时宁可裁列表也不挤压工具栏 */
+.view > *:not(.list-area) {
+  flex-shrink: 0;
+}
+
+/* 列表区：吃满剩余高度，内部自己滚（表格滚在表内，卡片滚在这一层） */
+.list-area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.list-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 卡片视图整块滚；表格视图由 .table 内部滚（表头才能吸顶） */
+.list-body.scrolls {
+  overflow-y: auto;
+  overflow-x: hidden;
+  /* 留一点余量，卡的阴影不被滚动容器裁掉 */
+  padding-right: 3px;
+}
+
+.list-body.scrolls > .grid {
+  flex: 0 0 auto;
+}
+
+/* 空态在列表区里垂直居中，不要贴在上沿 */
+.list-area > .empty {
+  margin: auto 0;
 }
 
 .head {
