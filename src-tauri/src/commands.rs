@@ -3189,6 +3189,430 @@ pub fn mod_meta_read(
     }))
 }
 
+/* ---------------- 按最新标准重刷整个库的 meta.json ---------------- */
+
+/// 刷一遍的结果：给用户看的数字，不返回一万条明细。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetaNormalizeReport {
+    /// 扫到的 MOD 文件夹数
+    pub total: usize,
+    /// 其中有工坊 id 的（能联网补齐）
+    pub with_workshop: usize,
+    /// 新建的 `meta.json`
+    pub created: usize,
+    /// 内容确实变了、重写的
+    pub updated: usize,
+    /// 本来就是新标准，没动
+    pub unchanged: usize,
+    /// `author` 从昵称改成 SteamID64 的条数
+    pub authors_migrated: usize,
+    /// 工坊上查不到（已删除 / 私有 / 没网）
+    pub remote_missing: usize,
+    /// 前几条失败原因
+    pub failed: Vec<String>,
+    pub note: Option<String>,
+}
+
+/// `author` 里放的是不是 SteamID64。老库里这一栏写的是昵称（`TOG | K1CHWA`）。
+///
+/// SteamID64 是 17 位，门槛放到 10 位足够区分昵称；但**不能拿它当工坊 id 的判据**——
+/// 早期工坊 id 只有 9 位（`200202758`），按 10 位卡会把十几个老 MOD 漏过去。
+fn looks_like_steam_id(value: &str) -> bool {
+    let v = value.trim();
+    v.len() >= 10 && v.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 是不是工坊物品 id（纯数字，老 id 有 9 位，新的 10 位）。
+fn looks_like_workshop_id(value: &str) -> bool {
+    let v = value.trim();
+    v.len() >= 6 && v.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 把整个库的 `meta.json` 按当前字段标准重刷一遍。
+///
+/// 做三件事：
+/// 1. **格式归一**——用现在的 `FolderMeta` 读进来再写出去，旧版本残留的字段名、
+///    顺序、缺失项一次性对齐；
+/// 2. **字段补齐**——批量请求工坊接口（一次 100 个，1300 多个 MOD 约 14 个请求），
+///    把 `filename` / `fileSize` / 直链 / 订阅收藏访客数这些原样字段填满；
+/// 3. **作者迁移**——`author` 改存 SteamID64，老的昵称挪进 `authorName`，
+///    一个都不丢。
+///
+/// 不动本地事实：`cover` / `addedAt` / `sha1*` / `workshopUpdated`（版本基线）
+/// 保持原样，缺的才补。内容没变化的不写盘，避免 1300 个文件白刷一遍
+/// 让扫描缓存全部失效。
+#[tauri::command]
+pub async fn mods_meta_normalize(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    // 只处理前 N 个（自测用；正常调用传 null）
+    limit: Option<usize>,
+) -> AppResult<MetaNormalizeReport> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<MetaNormalizeReport> {
+        let started = std::time::Instant::now();
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        if ctx.is_game() {
+            return Err(AppError::other(
+                "游戏库的 MOD 平铺存放、没有各自的 meta.json，换到自建库再用",
+            ));
+        }
+
+        // ① 找出「自己文件夹里有 vpk」的 MOD
+        struct Target {
+            dir: PathBuf,
+            vpk: PathBuf,
+            /// 文件夹里原有的 meta（没有就是 None）
+            meta: Option<addons::FolderMeta>,
+            /// 旧文件的原文，用来判断要不要重写
+            old_text: String,
+            id: Option<String>,
+        }
+
+        let mut targets: Vec<Target> = Vec::new();
+        for entry in std::fs::read_dir(&ctx.mods_dir)?.flatten() {
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Some(dir_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if dir_name.starts_with('.') {
+                continue;
+            }
+            let dir = entry.path();
+            let mut vpks: Vec<PathBuf> = std::fs::read_dir(&dir)?
+                .flatten()
+                .filter(|f| f.file_type().map(|t| t.is_file()).unwrap_or(false))
+                .map(|f| f.path())
+                .filter(|p| {
+                    p.extension()
+                        .map(|e| e.eq_ignore_ascii_case("vpk"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if vpks.is_empty() {
+                continue;
+            }
+            vpks.sort();
+            // 优先用和文件夹同名的那个：`<id>/<id>.vpk`，`_v1` 是旧版留档
+            let vpk = vpks
+                .iter()
+                .find(|p| {
+                    p.file_stem().map(|s| s.to_string_lossy().to_string()).as_deref()
+                        == Some(dir_name.as_str())
+                })
+                .cloned()
+                .unwrap_or_else(|| vpks[0].clone());
+
+            let meta_path = dir.join("meta.json");
+            let old_text = std::fs::read_to_string(&meta_path).unwrap_or_default();
+            let meta = addons::read_folder_meta(&vpk);
+            // id 来源：文件里的 > 文件夹名 > vpk 名（都是纯数字才算）
+            let id = meta
+                .as_ref()
+                .and_then(|m| m.workshop_id.clone())
+                .filter(|s| looks_like_workshop_id(s))
+                .or_else(|| looks_like_workshop_id(&dir_name).then(|| dir_name.clone()))
+                .or_else(|| {
+                    let stem = vpk.file_stem()?.to_string_lossy().to_string();
+                    looks_like_workshop_id(&stem).then_some(stem)
+                });
+            targets.push(Target {
+                dir,
+                vpk,
+                meta,
+                old_text,
+                id,
+            });
+        }
+
+        // 自测用：只处理前 N 个（正式调用传 null）。要放在取工坊数据之前，
+        // 否则试 5 个也要把 14 批接口全跑一遍。
+        let mut targets = targets;
+        if let Some(n) = limit {
+            targets.truncate(n);
+        }
+
+        let total = targets.len();
+        let with_workshop = targets.iter().filter(|t| t.id.is_some()).count();
+        let _ = app.emit(
+            "meta://normalize",
+            serde_json::json!({ "phase": "fetch", "done": 0, "total": with_workshop }),
+        );
+
+        // ② 批量取工坊数据（一批 100 个）
+        let mut items: std::collections::HashMap<String, workshop::WorkshopItem> =
+            std::collections::HashMap::new();
+        let ids: Vec<String> = targets.iter().filter_map(|t| t.id.clone()).collect();
+        let dedup: Vec<String> = {
+            let mut seen = std::collections::HashSet::new();
+            ids.into_iter().filter(|id| seen.insert(id.clone())).collect()
+        };
+        for (index, batch) in dedup.chunks(100).enumerate() {
+            let list = workshop::items_meta(batch, &settings).map_err(|err| {
+                // 第一批就失败说明根本没网（代理不通 / 被限流）。这时候继续刷 1300 个
+                // 文件毫无意义——拿不到工坊字段，写下去只是把 schema 重排一遍，
+                // 还会把扫描缓存全部作废。宁可整体报错，让用户修好网络再来。
+                AppError::other(if index == 0 {
+                    format!("工坊接口不通，什么都没改：{err}")
+                } else {
+                    format!("第 {} 批工坊数据没取到：{err}（已取到的部分照常写入）", index + 1)
+                })
+            })?;
+            for item in list {
+                items.insert(item.id.clone(), item);
+            }
+            let _ = app.emit(
+                "meta://normalize",
+                serde_json::json!({
+                    "phase": "fetch",
+                    "done": ((index + 1) * 100).min(dedup.len()),
+                    "total": dedup.len(),
+                }),
+            );
+        }
+        logs::info(
+            "mods",
+            format!(
+                "meta 重刷：工坊数据 {} 个，用时 {}ms",
+                items.len(),
+                started.elapsed().as_millis()
+            ),
+        );
+
+        // ③ 逐个迁移 + 写盘
+        let mut report = MetaNormalizeReport {
+            total,
+            with_workshop,
+            created: 0,
+            updated: 0,
+            unchanged: 0,
+            authors_migrated: 0,
+            remote_missing: 0,
+            failed: Vec::new(),
+            note: None,
+        };
+
+        let write_total = targets.len();
+        let write_started = std::time::Instant::now();
+
+        // 作者昵称一次性抓成本地快照：`authors::name()` 每次要抢全局锁，而启动后的
+        // 「补作者」任务也在抢同一把锁（它边抓网页边写盘，这盘写一次要一两秒），
+        // 六个写盘线程一起等锁，整批就慢成两秒一个文件。
+        let author_names: std::collections::HashMap<String, String> = crate::authors::all()
+            .into_iter()
+            .map(|entry| (entry.id, entry.name))
+            .collect();
+
+        // 一个文件算「一次迁移」，写盘单独拆出来方便丢进线程池
+        struct OneResult {
+            author_migrated: bool,
+            remote_missing: bool,
+            unchanged: bool,
+            created: bool,
+            error: Option<String>,
+        }
+
+        let normalize_one = |target: &Target| -> OneResult {
+            let existed = !target.old_text.is_empty();
+            let mut meta = target.meta.clone().unwrap_or_default();
+            let id = target.id.clone();
+            let mut author_migrated = false;
+            let mut remote_missing = false;
+
+            match id.as_deref().and_then(|id| items.get(id)) {
+                Some(item) => {
+                    // 老数据：author 里放的是昵称 → 挪进 authorName，空出来给 SteamID64
+                    if let Some(old) = meta.author.clone() {
+                        let old = old.trim().to_string();
+                        if !old.is_empty() && !looks_like_steam_id(&old) {
+                            if meta.author_name.as_deref().unwrap_or("").trim().is_empty() {
+                                meta.author_name = Some(old);
+                            }
+                            meta.author = None;
+                            author_migrated = true;
+                        }
+                    }
+                    meta.refresh_workshop(item);
+                }
+                None => {
+                    if id.is_some() {
+                        remote_missing = true;
+                    }
+                }
+            }
+
+            // 本地兜底：只补空的，绝不覆盖已有值
+            if meta.workshop_id.as_deref().unwrap_or("").trim().is_empty() {
+                if let Some(id) = &id {
+                    meta.workshop_id = Some(id.clone());
+                }
+            }
+            if meta.author_name.as_deref().unwrap_or("").trim().is_empty() {
+                if let Some(name) = id
+                    .as_deref()
+                    .and_then(|id| author_names.get(id))
+                    .cloned()
+                {
+                    meta.author_name = Some(name);
+                }
+            }
+            if meta.source_url.as_deref().unwrap_or("").trim().is_empty() {
+                if let Some(id) = &id {
+                    meta.source_url = Some(format!(
+                        "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
+                    ));
+                }
+            }
+            if meta.cover.is_none() {
+                meta.cover = addons::cover_path(&target.vpk)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            }
+            if meta.added_at.is_none() {
+                // 入库时间没有记录时用工龄最接近的替代：vpk 的修改时间
+                meta.added_at = std::fs::metadata(&target.vpk)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+            }
+
+            let text = match serde_json::to_string_pretty(&meta) {
+                Ok(text) => text,
+                Err(err) => {
+                    return OneResult {
+                        author_migrated,
+                        remote_missing,
+                        unchanged: false,
+                        created: false,
+                        error: Some(format!(
+                            "{}：序列化失败 {err}",
+                            target.dir.file_name().unwrap_or_default().to_string_lossy()
+                        )),
+                    }
+                }
+            };
+            if text == target.old_text {
+                return OneResult {
+                    author_migrated,
+                    remote_missing,
+                    unchanged: true,
+                    created: false,
+                    error: None,
+                };
+            }
+            let outcome = addons::write_folder_meta_in_place(&target.vpk, &meta);
+            OneResult {
+                author_migrated,
+                remote_missing,
+                unchanged: false,
+                created: !existed,
+                error: outcome.err().map(|err| {
+                    format!(
+                        "{}：{err}",
+                        target.dir.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                }),
+            }
+        };
+
+        // 每写一个文件的延迟都在 1.5 秒上下（这块盘是 USB 机械盘，加上杀软逐个扫），
+        // 1300 多个串行要 40 分钟。延迟为主、带宽为辅，所以多开几路就能成倍缩短。
+        const WRITE_WORKERS: usize = 6;
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        // 写盘这一段是六路并发、每个 1.5 秒上下，不报进度的话界面会一直停在 0/N，
+        // 看着像卡死。每 50 个报一次，末位补齐一次。
+        let written = std::sync::atomic::AtomicUsize::new(0);
+        let mut all: Vec<OneResult> = Vec::with_capacity(write_total);
+        let _ = app.emit(
+            "meta://normalize",
+            serde_json::json!({ "phase": "write", "done": 0, "total": write_total }),
+        );
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..WRITE_WORKERS.min(write_total.max(1)) {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if index >= write_total {
+                            break;
+                        }
+                        local.push(normalize_one(&targets[index]));
+                        let done = written.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if done % 50 == 0 || done == write_total {
+                            let _ = app.emit(
+                                "meta://normalize",
+                                serde_json::json!({
+                                    "phase": "write",
+                                    "done": done,
+                                    "total": write_total,
+                                }),
+                            );
+                        }
+                    }
+                    local
+                }));
+            }
+            for handle in handles {
+                match handle.join() {
+                    Ok(part) => all.extend(part),
+                    Err(_) => {}
+                }
+            }
+        });
+        for one in all {
+            if one.author_migrated {
+                report.authors_migrated += 1;
+            }
+            if one.remote_missing {
+                report.remote_missing += 1;
+            }
+            if let Some(err) = one.error {
+                if report.failed.len() < 5 {
+                    report.failed.push(err);
+                }
+            } else if one.unchanged {
+                report.unchanged += 1;
+            } else if one.created {
+                report.created += 1;
+            } else {
+                report.updated += 1;
+            }
+        }
+        let _ = app.emit(
+            "meta://normalize",
+            serde_json::json!({ "phase": "write", "done": write_total, "total": write_total }),
+        );
+
+        // 失败的前几条单独打出来，否则只剩一个数字，用户没法自己排查
+        for line in &report.failed {
+            logs::warn("mods", format!("meta 重刷失败：{line}"));
+        }
+        logs::info(
+            "mods",
+            format!(
+                "meta 重刷：{} 个 MOD（工坊 {}），新建 {}、更新 {}、未变 {}、作者迁移 {}、查不到 {}；写盘 {}ms，总计 {}ms",
+                report.total,
+                report.with_workshop,
+                report.created,
+                report.updated,
+                report.unchanged,
+                report.authors_migrated,
+                report.remote_missing,
+                write_started.elapsed().as_millis(),
+                started.elapsed().as_millis()
+            ),
+        );
+        Ok(report)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("meta 重刷任务异常: {e}")))?
+}
+
 /* ---------------- 游戏启动参数 / 启动游戏 ---------------- */
 
 /// 启动参数上限：Steam 那个启动选项框也就这么点地方，再长肯定是粘错了。

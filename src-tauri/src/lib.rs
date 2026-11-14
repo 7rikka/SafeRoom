@@ -200,6 +200,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_workshop_refresh,
             commands::mod_meta_read,
             commands::mod_verify,
+            commands::mods_meta_normalize,
             commands::server_blocks_set,
             commands::server_via_proxy_set,
             commands::server_favorite_toggle,

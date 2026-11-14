@@ -286,6 +286,44 @@ pub fn write_folder_meta(vpk_path: &Path, meta: &FolderMeta) -> AppResult<()> {
     std::fs::rename(&tmp, &target).map_err(|e| AppError::other(format!("替换 meta.json 失败: {e}")))
 }
 
+/// **批量迁移专用**的写法：直接覆盖，不建临时文件、不先删原文件。
+///
+/// [`write_folder_meta`] 走的是「写 tmp → 删旧 → 改名」，一次迁移要重写上千个
+/// `meta.json`，三个文件操作在三方杀软（360 / Defender 实时防护）眼皮底下会被
+/// 放大成秒级 —— 实测 1378 个文件跑了半小时还没完，还留下 `.tmp` 残骸
+/// （删旧失败 → 改名失败）。这份数据坏了顶多重新解析一次，不值得为它付原子性的代价。
+pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResult<()> {
+    let dir = vpk_path
+        .parent()
+        .ok_or_else(|| AppError::other("找不到 MOD 所在目录"))?;
+    let text = serde_json::to_string_pretty(meta)
+        .map_err(|e| AppError::other(format!("序列化 meta.json 失败: {e}")))?;
+    let target = dir.join(FOLDER_META);
+    // 这台机器上（360 实时防护 + 机械盘）**直接覆盖已有文件会被拦**：
+    // `fs::write(目标)` 必报 `os error 5 拒绝访问`，但「建新文件」和「改名覆盖」都放行。
+    // 所以写 `.new` 再改名——注意不要先删旧文件：删完改名失败就真把 meta 弄丢了。
+    let tmp = dir.join(format!("{FOLDER_META}.new"));
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..4 {
+        if let Err(err) = std::fs::write(&tmp, &text) {
+            last = Some(err);
+        } else {
+            match std::fs::rename(&tmp, &target) {
+                Ok(()) => return Ok(()),
+                Err(err) => last = Some(err),
+            }
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(AppError::other(format!(
+        "写 meta.json 失败: {}",
+        last.map(|e| e.to_string()).unwrap_or_default()
+    )))
+}
+
 /// MOD 自己的封面文件（和 vpk 并列）。
 ///
 /// 三种命名都认：`addonimage.*`（我们下载时写的）、`<vpk 同名>.jpg`

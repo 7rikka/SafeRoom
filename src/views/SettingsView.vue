@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { IS_TAURI, api, toMessage } from "@/api";
+import { IS_TAURI, api, onMetaNormalize, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useLibrary } from "@/composables/useLibrary";
@@ -288,6 +288,47 @@ function resetDebugShortcut() {
 const savingVerify = ref(false);
 const savingDownloadProxy = ref(false);
 const savingNotifications = ref(false);
+
+/* 按最新标准重刷 meta：几千个文件要几十秒，中间靠后端事件报进度 */
+const metaBusy = ref(false);
+const metaText = ref("");
+const metaResult = ref<string | null>(null);
+
+async function onNormalizeMeta() {
+  if (metaBusy.value) return;
+  const target = activeLibrary.value;
+  if (!target) return;
+  if (target.kind === "game") {
+    toast.error("游戏库的 addons 归 Steam 管，不能往里写状态文件；换成自建库再刷");
+    return;
+  }
+  metaBusy.value = true;
+  metaResult.value = null;
+  metaText.value = "准备中…";
+  let off: (() => void) | null = null;
+  try {
+    off = await onMetaNormalize((progress) => {
+      const label = progress.phase === "fetch" ? "取工坊数据" : "写入 meta.json";
+      metaText.value = `${label} ${progress.done}/${progress.total}`;
+    });
+    const report = await api.normalizeMeta(target.id);
+    const parts = [`共 ${report.total} 个`];
+    if (report.created) parts.push(`新建 ${report.created}`);
+    if (report.updated) parts.push(`重写 ${report.updated}`);
+    if (report.authorsMigrated) parts.push(`作者改存 ID ${report.authorsMigrated}`);
+    parts.push(`未变 ${report.unchanged}`);
+    if (report.remoteMissing) parts.push(`工坊查不到 ${report.remoteMissing}`);
+    metaResult.value = parts.join(" · ") + (report.note ? `（${report.note}）` : "");
+    toast.success("meta.json 已按最新标准刷完");
+  } catch (err) {
+    metaResult.value = null;
+    toast.error(toMessage(err));
+  } finally {
+    off?.();
+    metaBusy.value = false;
+    metaText.value = "";
+  }
+}
 
 async function onToggleDebug(next: boolean) {
   savingDebug.value = true;
@@ -878,6 +919,32 @@ async function onLaunchGame() {
           <code class="mono">.saferoom/state.json</code>，需要「安装到游戏」才会进 addons。
           自建库可以在这里移除：只删应用内的记录，磁盘上的 MOD 原样留着。
         </p>
+
+        <div class="field">
+          <label class="label">元数据维护</label>
+          <div class="row">
+            <button
+              class="btn"
+              :disabled="metaBusy || !activeLibrary || activeLibrary.kind === 'game'"
+              @click="onNormalizeMeta"
+            >
+              <Icon name="wrench" :size="14" :class="{ spin: metaBusy }" />
+              {{ metaBusy ? metaText || '刷写中…' : '按最新标准重刷 meta.json' }}
+            </button>
+          </div>
+          <p class="note">
+            给库内每个 MOD 目录重写一份 <code class="mono">meta.json</code>：工坊字段（订阅数、
+            收藏数、直链、更新时间…）按接口原样补齐，<code class="mono">author</code> 统一存成
+            SteamID64，昵称挪到 <code class="mono">authorName</code>。已经是新标准的文件不会重写。
+          </p>
+          <p v-if="metaResult" class="note">
+            上次结果：{{ metaResult }}
+          </p>
+          <p v-else class="note faint">
+            会联网批量取工坊数据，几千个 MOD 约几十秒；只对自建库有效。
+          </p>
+        </div>
+
       </div>
 
       <!-- 网络代理 -->

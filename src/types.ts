@@ -310,6 +310,38 @@ export interface VerifyReport {
 }
 
 /**
+ * 「按最新标准重刷 meta」的进度。
+ *
+ * 两个阶段：先批量取工坊数据（`fetch`），再逐文件写盘（`write`）。
+ */
+export interface MetaNormalizeProgress {
+  phase: "fetch" | "write";
+  done: number;
+  total: number;
+}
+
+/** 「按最新标准重刷 meta」的结果汇总 */
+export interface MetaNormalizeReport {
+  /** 扫到的 MOD 文件夹数 */
+  total: number;
+  /** 其中有工坊 id 的（能联网补齐） */
+  withWorkshop: number;
+  /** 新建的 meta.json */
+  created: number;
+  /** 内容确实变了、重写的 */
+  updated: number;
+  /** 本来就是新标准，没动 */
+  unchanged: number;
+  /** author 从昵称改成 SteamID64 的条数 */
+  authorsMigrated: number;
+  /** 工坊上查不到（已删除 / 私有 / 没网） */
+  remoteMissing: number;
+  /** 前几条失败原因 */
+  failed: string[];
+  note: string | null;
+}
+
+/**
  * 单个 MOD 的 `meta.json`（工坊原样字段）。
  *
  * 只包含详情面板要展示的那部分——包里那份还有校验时记下的路径清单，

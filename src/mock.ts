@@ -22,6 +22,7 @@ import type {
   ModEntry,
   ModList,
   ModMetaView,
+  MetaNormalizeReport,
   ModUpdate,
   ProbeResult,
   ScanResult,
@@ -853,6 +854,21 @@ export const mockApi = {
       parseError: null,
       fileCount: 0,
       note: "演示模式不校验",
+    };
+  },
+
+  async normalizeMeta(): Promise<MetaNormalizeReport> {
+    await delay(400);
+    return {
+      total: 0,
+      withWorkshop: 0,
+      created: 0,
+      updated: 0,
+      unchanged: 0,
+      authorsMigrated: 0,
+      remoteMissing: 0,
+      failed: [],
+      note: "演示模式不重刷 meta",
     };
   },
 

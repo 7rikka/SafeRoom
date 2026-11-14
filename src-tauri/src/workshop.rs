@@ -1602,6 +1602,43 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     Ok(item_from_detail(id, &detail, author, None))
 }
 
+/// 批量取工坊物品详情（接口一次最多 100 个）。
+///
+/// 给「按最新标准重刷整个库」用：1300 多个 MOD 逐个请求既慢又会被限流，
+/// 分批走一次接口把 `creator` / 统计数 / 直链全拿回来。
+///
+/// **昵称不在这里抓**：网页一页一个请求，批量场景必然 429。这里只查库内
+/// `author-cache.json`，查不到就留空——界面按 id 再查缓存，不会显示数字。
+///
+/// 已删除 / 转私有的物品（`result != 1`）直接跳过，不返回占位项。
+pub fn items_meta(ids: &[String], settings: &Settings) -> AppResult<Vec<WorkshopItem>> {
+    const BATCH: usize = 100;
+    let mut out = Vec::with_capacity(ids.len());
+    for batch in ids.chunks(BATCH) {
+        let details = details_json(batch, settings)?;
+        for detail in &details {
+            let result = detail.get("result").and_then(|v| v.as_i64()).unwrap_or(0);
+            if result != 1 {
+                continue;
+            }
+            // 返回顺序不保证和入参一致，按 `publishedfileid` 认领
+            let id = detail
+                .get("publishedfileid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    // 极少数情况下没有这个字段，退回按位置对
+                    let index = details.iter().position(|d| std::ptr::eq(d, detail))?;
+                    batch.get(index).cloned()
+                });
+            let Some(id) = id else { continue };
+            let name = crate::authors::name(&id);
+            out.push(item_from_detail(&id, detail, name, None));
+        }
+    }
+    Ok(out)
+}
+
 /// 只取「工坊网页简体中文页」上的标题和简介。
 ///
 /// 不管 `workshop_language` 设成什么，这里一律要 `schinese`：

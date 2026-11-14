@@ -29,6 +29,8 @@ import type {
   ModDetail,
   ModList,
   ModMetaView,
+  MetaNormalizeProgress,
+  MetaNormalizeReport,
   ModUpdate,
   OrderSaveResult,
   PageDesc,
@@ -308,6 +310,7 @@ const COMMAND_ZH: Record<string, string> = {
   authors_list: "读取作者缓存",
   authors_clear: "清空作者缓存",
   authors_fill: "补齐作者名",
+  mods_meta_normalize: "重刷 MOD 元数据",
 };
 
 const ARG_ZH: Record<string, string> = {
@@ -446,6 +449,20 @@ export async function onDownloadUpdate(
   if (!IS_TAURI) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<DownloadTask>("downloads://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅「按最新标准重刷 meta」的进度（取工坊数据 / 逐文件写盘两段）。
+ * 返回取消订阅函数。
+ */
+export async function onMetaNormalize(
+  handler: (progress: MetaNormalizeProgress) => void,
+): Promise<() => void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<MetaNormalizeProgress>("meta://normalize", (event) => {
     handler(event.payload);
   });
   return unlisten;
@@ -658,6 +675,13 @@ export const api = {
    * 只对自建库有效（游戏库的 addons 目录归 Steam 管，不往里写状态文件）。
    * 会联网批量取工坊数据，几千个 MOD 要几十秒，进度走 `meta://normalize`。
    */
+  normalizeMeta: (libraryId?: string | null, limit?: number | null) =>
+    call<MetaNormalizeReport>(
+      "mods_meta_normalize",
+      { libraryId: libraryId ?? null, limit: limit ?? null },
+      () => mockApi.normalizeMeta(),
+    ),
+
   /** 单台服务器详情：基础信息 + 服内玩家 */
   serverDetail: (addr: string) =>
     call<ServerDetail>("server_detail", { addr }, () => mockApi.serverDetail(addr)),
