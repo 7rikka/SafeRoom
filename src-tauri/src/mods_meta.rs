@@ -98,6 +98,17 @@ fn key(name: &str) -> String {
     name.replace('\\', "/").to_ascii_lowercase()
 }
 
+/// 临时文件名后缀：纳秒 + 进程内自增，保证同一毫秒里两次保存也不会撞名。
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
 impl MetaStore {
     pub fn load(mods_dir: &Path) -> Self {
         let path = state_dir(mods_dir).join(META_FILE);
@@ -114,8 +125,30 @@ impl MetaStore {
         }
         let text = serde_json::to_string_pretty(&self.data)
             .map_err(|e| crate::error::AppError::other(format!("元数据序列化失败: {e}")))?;
-        std::fs::write(&self.path, text)?;
-        Ok(())
+        // 先写临时文件再改名：半路失败不会把 mods.json 留成半个 JSON。
+        // 临时名带纳秒后缀——扫描、校验、改名可能同时各存一份，共用一个 `.tmp`
+        // 会互相踩（Windows 上直接就是「拒绝访问」）。
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.tmp", unique_suffix()));
+        std::fs::write(&tmp, text)?;
+        // 改名那一下如果撞上别人正开着这个文件，也会「拒绝访问」；短促重试几次
+        // 比让界面弹「写 mods.json 失败」要好——这类竞争几百毫秒就过去了。
+        let mut last: Option<std::io::Error> = None;
+        for attempt in 0..4 {
+            match std::fs::rename(&tmp, &self.path) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    last = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(30 * (attempt + 1)));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(crate::error::AppError::other(format!(
+            "写 mods.json 失败：{}",
+            last.map(|e| e.to_string()).unwrap_or_default()
+        )))
     }
 
     pub fn meta(&self, name: &str) -> Option<&ModMeta> {
@@ -192,6 +225,16 @@ impl MetaStore {
 
     pub fn set_analysis(&mut self, name: &str, analysis: ModAnalysis) {
         self.entry_mut(name).analysis = Some(analysis);
+    }
+
+    /// 丢掉缓存的拆包分析（「校验」发现本地内容真的换了才调）。
+    ///
+    /// 分析结果是按内容算的：sha1 变了还留着旧的那份，详情里会显示上一个版本
+    /// 的文件数、目录树，比空着更容易误导人。
+    pub fn clear_analysis(&mut self, name: &str) {
+        if let Some(meta) = self.data.mods.get_mut(&key(name)) {
+            meta.analysis = None;
+        }
     }
 
     /// 优先级：数字越小越优先（0 最高）。

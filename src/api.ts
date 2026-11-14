@@ -49,6 +49,7 @@ import type {
   VtfInfo,
   VtfPreview,
   VtfSource,
+  VerifyReport,
   WorkshopLookup,
 } from "./types";
 
@@ -269,6 +270,7 @@ const COMMAND_ZH: Record<string, string> = {
   mod_install_to_game: "安装到游戏",
   mod_meta_read: "读取 MOD 元数据",
   mod_reveal: "在文件夹中显示",
+  mod_verify: "校验 MOD",
   mod_workshop_refresh: "补全工坊字段",
   mods_backfill_titles: "补齐工坊标题",
   mods_reorder: "调整加载顺序",
@@ -642,6 +644,19 @@ export const api = {
   /**
    * 校验单个 MOD：重新解析 vpk → 用工坊最新数据刷新 `meta.json` → 有新版就入队下载
    * （旧版由下载器改名成 `_v1` 留档）→ 重算 sha1 → 解包记下包内所有路径。
+   */
+  modVerify: (fileName: string, libraryId?: string | null) =>
+    call<VerifyReport>(
+      "mod_verify",
+      { libraryId: libraryId ?? null, fileName },
+      () => mockApi.modVerify(fileName),
+    ),
+
+  /**
+   * 按最新标准把整个库的 `meta.json` 刷一遍。
+   *
+   * 只对自建库有效（游戏库的 addons 目录归 Steam 管，不往里写状态文件）。
+   * 会联网批量取工坊数据，几千个 MOD 要几十秒，进度走 `meta://normalize`。
    */
   /** 单台服务器详情：基础信息 + 服内玩家 */
   serverDetail: (addr: string) =>

@@ -2813,6 +2813,309 @@ pub async fn mod_workshop_refresh(
     .map_err(|e| AppError::other(format!("解析工坊元数据任务异常: {e}")))?
 }
 
+/* ---------------- 校验单个 MOD ---------------- */
+
+/// 「校验」的结果：重新解析 + 刷新 meta.json + 查新版 + 重算 sha1。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyReport {
+    pub file: String,
+    /// 界面上该显示的名字（自定义名 > 工坊标题 > addoninfo 标题）
+    pub title: String,
+    pub workshop_id: Option<String>,
+    /// 本地 vpk 的实际字节数
+    pub local_size: u64,
+    /// 这次重新算出来的 sha1
+    pub sha1: Option<String>,
+    /// 之前缓存的 sha1（内容被换过才有意义）
+    pub prev_sha1: Option<String>,
+    /// 本地内容和上次算哈希时不一样（被重新下载 / 手动覆盖过）
+    pub content_changed: bool,
+    /// 工坊最新 `time_updated`（毫秒），0 = 没查到
+    pub remote_updated: u64,
+    /// 之前记录的版本基线
+    pub known_updated: Option<u64>,
+    /// 工坊上有比本地新的版本
+    pub newer: bool,
+    /// 新版已进下载队列（旧版会在下载时改名成 `_v1` 留档）
+    pub queued: bool,
+    /// 本地 vpk 解析失败的原因
+    pub parse_error: Option<String>,
+    /// 这次解包记录下来的包内路径数（写进 meta.json 的 `files`）
+    pub file_count: usize,
+    /// 补充说明（跳过版本检查、基线已记录、写盘失败 …）
+    pub note: Option<String>,
+}
+
+fn note_join(prev: Option<String>, extra: String) -> Option<String> {
+    Some(match prev {
+        Some(prev) if !prev.is_empty() => format!("{prev}；{extra}"),
+        _ => extra,
+    })
+}
+
+/// 「校验」时本地版本与工坊版本的四种结论。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionVerdict {
+    /// 接口没查到（没网 / 不是工坊物品），版本无从判断
+    Unknown,
+    /// 第一次校验：只记基线，不算新版
+    Baseline,
+    /// 本地这份就是最新
+    Latest,
+    /// 工坊上有更新的版本
+    Newer,
+}
+
+/// 比对「本地基线」和「工坊现值」。
+///
+/// 基线是**本地这份对应工坊哪一版**，不是「上次检查到哪一版」。所以：
+/// - 没有基线 → 只记下来（没法判断本地新旧，宁可少报一次）；
+/// - 工坊比基线新 → 有新版（此时**不能**把基线推进到现值，不然下次就查不出来了）；
+/// - 工坊不比基线新 → 已是最新（作者回滚版本也算）。
+fn version_verdict(known: Option<u64>, remote: u64) -> VersionVerdict {
+    if remote == 0 {
+        return VersionVerdict::Unknown;
+    }
+    match known.filter(|v| *v > 0) {
+        None => VersionVerdict::Baseline,
+        Some(base) if remote > base => VersionVerdict::Newer,
+        _ => VersionVerdict::Latest,
+    }
+}
+
+/// 校验一个 MOD：**重新解析**它的 vpk，用工坊最新数据刷新 `meta.json`，
+/// 有新版就丢进下载队列（旧版由下载器改名成 `<id>_v1.vpk` 留档），最后强制重算一次 sha1。
+///
+/// 和「检查更新」的区别：那个是全库批量、只打接口不落地；这个是一次一个，
+/// 把「本地这份到底是什么」和「工坊上现在是什么」对齐到同一份记录里——
+/// 文件坏了、被手动替换过、`meta.json` 缺字段，都能在这一步暴露出来。
+#[tauri::command]
+pub async fn mod_verify(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<VerifyReport> {
+    let settings = state.settings()?;
+    let (mut report, update_task) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(VerifyReport, Option<downloads::DownloadTask>)> {
+            let ctx = libraries::open(&settings, library_id.as_deref())?;
+            let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+            if !path.is_file() {
+                return Err(AppError::other(format!("找不到文件：{file_name}")));
+            }
+
+            // ① 重新解析：直接读 vpk，不走扫描缓存
+            let entry = addons::load_mod(&file_name, &path, &ctx.enabled);
+
+            // 有自己的文件夹才写 meta.json——游戏库是平铺的，写进去会让所有 MOD
+            // 共用一个文件（和 `mod_workshop_refresh` 一个规矩）
+            let own_folder = path.parent() != Some(ctx.mods_dir.as_path());
+            let mut folder = if own_folder {
+                addons::read_folder_meta(&path).unwrap_or_default()
+            } else {
+                addons::FolderMeta::default()
+            };
+            let mut store = MetaStore::load(&ctx.mods_dir);
+            let mut store_dirty = false;
+            let mut notes: Vec<String> = Vec::new();
+
+            if !entry.valid {
+                notes.push("本地文件无法解析（可能不是 vpk 或已损坏）".into());
+            }
+
+            // ② 工坊 id / 版本基线：文件夹 meta 优先，其次库级 mods.json（平铺库只有后者）
+            let workshop_id = folder
+                .workshop_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_id.clone()))
+                .or_else(|| entry.workshop_id.clone())
+                .filter(|s| !s.trim().is_empty());
+            let known = folder
+                .workshop_updated
+                .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_updated))
+                .filter(|v| *v > 0);
+
+            let mut report = VerifyReport {
+                file: file_name.clone(),
+                title: entry.title.clone(),
+                workshop_id: workshop_id.clone(),
+                local_size: entry.size_bytes,
+                sha1: None,
+                prev_sha1: None,
+                content_changed: false,
+                remote_updated: 0,
+                known_updated: known,
+                newer: false,
+                queued: false,
+                parse_error: entry.parse_error.clone(),
+                file_count: 0,
+                note: None,
+            };
+
+            let mut item = None;
+            match workshop_id.as_deref() {
+                None => notes.push("不是工坊来源，跳过版本检查".into()),
+                Some(id) => match workshop::item_meta(id, &settings) {
+                    Ok(it) => item = Some(it),
+                    // 没网 / 被限流：解析和 sha1 照样做完，只是没有版本信息
+                    Err(err) => notes.push(format!("工坊接口没查到：{err}")),
+                },
+            }
+
+            // ③ 用工坊最新数据刷新 meta（统计数字、标题、直链都跟着变）
+            if let Some(it) = &item {
+                folder.refresh_workshop(it);
+                store.set_workshop_id(&file_name, Some(it.id.clone()));
+                store.set_workshop_title(&file_name, Some(it.title.clone()));
+                if it.time_created > 0 {
+                    store.set_published_at(&file_name, Some(it.time_created));
+                }
+                store.set_tags(&file_name, it.tags.clone());
+                if !it.description.trim().is_empty() {
+                    store.set_workshop_description(&file_name, Some(it.description.clone()));
+                }
+                store_dirty = true;
+                report.remote_updated = it.time_updated;
+            }
+
+            // 显示用的标题：自定义名最优先，其次工坊标题，最后才是 vpk 里的
+            let custom = store
+                .meta(&file_name)
+                .and_then(|m| m.custom_title.clone())
+                .filter(|s| !s.trim().is_empty());
+            report.title = custom.unwrap_or_else(|| match &item {
+                Some(it) if !it.title.trim().is_empty() => it.title.trim().to_string(),
+                _ => entry.title.clone(),
+            });
+
+            // ④ 版本比较。基线是「本地这份对应工坊哪一版」，所以：
+            //    第一次校验只记基线；发现新版**不推进基线**——新版还没落盘，
+            //    推进了下次就查不出来了，等于把更新提示吞掉。
+            let mut task = None;
+            match version_verdict(known, report.remote_updated) {
+                VersionVerdict::Unknown | VersionVerdict::Latest => {}
+                VersionVerdict::Baseline => {
+                    folder.workshop_updated = Some(report.remote_updated);
+                    store.set_workshop_updated(&file_name, Some(report.remote_updated));
+                    store_dirty = true;
+                    notes.push("第一次校验，已把当前版本记为基线".into());
+                }
+                VersionVerdict::Newer => {
+                    report.newer = true;
+                    if let Some(id) = workshop_id.clone() {
+                        let mut next =
+                            downloads::DownloadTask::new(&id, &ctx.entry.id, &ctx.entry.name);
+                        // 旧版留档：下载器落盘前会把 `<id>.vpk` 改名成 `<id>_v1.vpk`
+                        next.keep_old = true;
+                        next.title = report.title.clone();
+                        if let Some(thumb) = item.as_ref().and_then(|i| i.preview_url.clone()) {
+                            next.thumb = Some(thumb);
+                        }
+                        task = Some(next);
+                    }
+                }
+            }
+
+            // ⑤ 强制重算 sha1（这份缓存是「文件没变」的证明，可能早就过期了）
+            report.prev_sha1 = folder.sha1.clone().filter(|s| !s.is_empty());
+            match addons::file_sha1(&path) {
+                Ok(hash) => {
+                    report.content_changed = matches!(
+                        &report.prev_sha1,
+                        Some(prev) if !prev.eq_ignore_ascii_case(&hash)
+                    );
+                    folder.sha1 = Some(hash.clone());
+                    folder.sha1_size = Some(entry.size_bytes);
+                    folder.sha1_mtime = Some(entry.modified_at);
+                    report.sha1 = Some(hash);
+                    if report.content_changed {
+                        // 内容真换了：缓存的拆包分析属于上一版，留着会误导
+                        store.clear_analysis(&file_name);
+                        store_dirty = true;
+                        notes.push("本地内容和上次记录的 sha1 不一致".into());
+                    }
+                }
+                Err(err) => notes.push(format!("sha1 计算失败：{err}")),
+            }
+
+            // ⑥ 解包一遍，把包内所有路径记进 meta.json。
+            //    只读目录树、不解压内容，所以几百 MB 的包也就几十毫秒；
+            //    有了这份清单，不打开 vpk 也能查重、比对两版差在哪。
+            match crate::l4d2::vpk::VpkArchive::open(&path) {
+                Ok(vpk) => {
+                    let mut files: Vec<String> =
+                        vpk.entries.iter().map(|e| e.path.clone()).collect();
+                    files.sort_unstable();
+                    files.dedup();
+                    report.file_count = files.len();
+                    folder.files = files;
+                }
+                Err(err) => notes.push(format!("解包失败：{err}")),
+            }
+
+            if own_folder {
+                if let Err(err) = addons::write_folder_meta(&path, &folder) {
+                    notes.push(format!("写 meta.json 失败：{err}"));
+                }
+            } else {
+                notes.push("游戏库平铺存放，没有自己的 meta.json（sha1 不缓存）".into());
+            }
+            if store_dirty {
+                if let Err(err) = store.save() {
+                    notes.push(format!("写库内 mods.json 失败：{err}"));
+                }
+            }
+
+            logs::info(
+                "mods",
+                format!(
+                    "校验 {file_name}：sha1 {}，{}",
+                    report
+                        .sha1
+                        .as_deref()
+                        .map(|h| &h[..h.len().min(8)])
+                        .unwrap_or("(未算出)"),
+                    if report.newer {
+                        "工坊有新版"
+                    } else if report.remote_updated > 0 {
+                        "已是最新"
+                    } else {
+                        "无版本信息"
+                    }
+                ),
+            );
+            report.note = if notes.is_empty() {
+                None
+            } else {
+                Some(notes.join("；"))
+            };
+            Ok((report, task))
+        },
+    )
+    .await
+    .map_err(|e| AppError::other(format!("校验任务异常: {e}")))??;
+
+    // ⑥ 有新版本才入队。放着让下载器去改名，是因为重命名和落盘必须是一个动作：
+    //    先改名后入队，一旦入队失败库里就只剩 `_v1`、主文件没了。
+    if let Some(task) = update_task {
+        match downloads::enqueue(&app, task) {
+            Ok(res) => {
+                report.queued = res.created;
+                if !res.created {
+                    report.note = note_join(report.note.take(), "已在下载队列里".into());
+                }
+            }
+            Err(err) => {
+                report.note = note_join(report.note.take(), format!("加入下载失败：{err}"));
+            }
+        }
+    }
+    Ok(report)
+}
+
 /* ---------------- 读单个 MOD 的 meta.json（详情面板展示用） ---------------- */
 
 /// 详情面板要看的「工坊数据」。
@@ -3881,6 +4184,26 @@ mod tests {
         // 白名单之外的目标不许下发到系统（这里只测拒绝分支，不会真的拉起进程）
         assert!(open_external("file:///C:/Windows/System32/calc.exe").is_err());
         assert!(open_external("ms-settings:privacy").is_err());
+    }
+
+    /// 版本判定：基线是「本地这份对应工坊哪一版」。
+    ///
+    /// 最容易搞错的是 `Newer` 分支——它**不能**顺手把基线推进到现值，
+    /// 否则下一轮校验就变成「已是最新」，新版提示被自己吞掉。
+    #[test]
+    fn compares_local_baseline_with_remote_version() {
+        use VersionVerdict::*;
+        // 接口没查到，什么都不判（别把 0 当基线写进去）
+        assert!(matches!(version_verdict(Some(100), 0), Unknown));
+        assert!(matches!(version_verdict(None, 0), Unknown));
+        // 没有基线（老库、刚拖进来的包）：只记，不报新版
+        assert!(matches!(version_verdict(None, 100), Baseline));
+        // 基线是 0 等于没有（接口有时给 0）
+        assert!(matches!(version_verdict(Some(0), 100), Baseline));
+        assert!(matches!(version_verdict(Some(100), 200), Newer));
+        assert!(matches!(version_verdict(Some(100), 100), Latest));
+        // 作者回滚过：工坊比基线旧也算「已是最新」，不该提示下载
+        assert!(matches!(version_verdict(Some(200), 100), Latest));
     }
 
     /// 启动参数：折叠空白别把引号里的空格吃掉，切分要认引号。

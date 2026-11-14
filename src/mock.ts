@@ -41,6 +41,7 @@ import type {
   VtfInfo,
   VtfPreview,
   VtfSource,
+  VerifyReport,
   WorkshopCollection,
   WorkshopItem,
   WorkshopLookup,
@@ -832,6 +833,26 @@ export const mockApi = {
       views: 3_120_000,
       workshopUpdated: mod.publishedAt,
       filesRecorded: 0,
+    };
+  },
+
+  async modVerify(file: string): Promise<VerifyReport> {
+    await delay(500);
+    return {
+      file,
+      title: findMockMod(file)?.title ?? file,
+      workshopId: null,
+      localSize: 0,
+      sha1: null,
+      prevSha1: null,
+      contentChanged: false,
+      remoteUpdated: 0,
+      knownUpdated: null,
+      newer: false,
+      queued: false,
+      parseError: null,
+      fileCount: 0,
+      note: "演示模式不校验",
     };
   },
 

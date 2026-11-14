@@ -199,6 +199,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mods_backfill_titles,
             commands::mod_workshop_refresh,
             commands::mod_meta_read,
+            commands::mod_verify,
             commands::server_blocks_set,
             commands::server_via_proxy_set,
             commands::server_favorite_toggle,

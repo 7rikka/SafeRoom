@@ -675,6 +675,70 @@ function listItems(targets: ModEntry[]): ContextMenuItem[] {
   return items;
 }
 
+/** 正在校验的 MOD：校验要连工坊 + 读整份 vpk，期间防重复点 */
+const verifying = ref<string[]>([]);
+
+/**
+ * 「校验」：重新解析 vpk、用工坊最新数据刷新 meta.json、有新版就丢进下载队列
+ * （旧版由下载器改名成 `_v1` 留档）、重算 sha1、并解包记下包内所有路径。
+ *
+ * 多选时逐个来：每个都要打一次接口、可能还要读几百 MB 的包，并发只会互相拖慢，
+ * 也更容易被 Steam 那边限流。
+ */
+async function verifyMods(targets: ModEntry[]) {
+  const list = targets.filter((m) => !verifying.value.includes(m.fileName));
+  if (!list.length) return;
+  verifying.value = [...verifying.value, ...list.map((m) => m.fileName)];
+  const many = list.length > 1;
+  toast.info(many ? `正在校验 ${list.length} 个 MOD…` : `正在校验：${displayTitle(list[0])}…`);
+
+  let newerCount = 0;
+  const failed: string[] = [];
+  try {
+    for (const mod of list) {
+      try {
+        const rep = await api.modVerify(mod.fileName, activeLibrary.value?.id);
+        if (rep.newer) {
+          newerCount += 1;
+          if (!many) {
+            toast.info(
+              rep.queued
+                ? `发现新版：${rep.title}（已加入下载，旧版会留成 _v1）`
+                : `发现新版：${rep.title}（这条已经在下载队列里了）`,
+            );
+          }
+        } else if (!many) {
+          const bits = [`sha1 ${rep.sha1 ? `${rep.sha1.slice(0, 10)}…` : "算不出来"}`];
+          if (rep.fileCount) bits.push(`包内 ${rep.fileCount} 个路径`);
+          if (rep.contentChanged) bits.push("本地内容有变化");
+          bits.push(rep.remoteUpdated ? "已是最新" : "无工坊来源");
+          toast.success(`校验完成：${rep.title} · ${bits.join(" · ")}`);
+        }
+        if (!many && rep.note) toast.info(rep.note);
+      } catch (err) {
+        failed.push(displayTitle(mod));
+        if (!many) toast.error(`${displayTitle(mod)}：${String((err as Error)?.message ?? err)}`);
+      }
+    }
+  } finally {
+    verifying.value = verifying.value.filter((f) => !list.some((m) => m.fileName === f));
+    // 标题 / 标签 / sha1 / 多版本都可能变了，重扫一次让列表跟上
+    await refresh();
+  }
+
+  if (many) {
+    if (newerCount) {
+      toast.info(`${list.length} 个 MOD 校验完成，${newerCount} 个发现新版（已加入下载）`);
+    } else if (failed.length !== list.length) {
+      toast.success(`${list.length} 个 MOD 校验完成`);
+    }
+    if (failed.length) {
+      const names = failed.slice(0, 3).join("、") + (failed.length > 3 ? "…" : "");
+      toast.error(`${failed.length} 个校验失败：${names}`);
+    }
+  }
+}
+
 function openRowMenu(mod: ModEntry, event: MouseEvent) {
   const targets = targetsOf(mod);
   const n = targets.length;
@@ -693,6 +757,12 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
       icon: "check",
       disabled: n !== 1,
       action: () => toggle(mod),
+    },
+    {
+      key: "verify",
+      label: withCount("校验"),
+      icon: "shield",
+      action: () => void verifyMods(targets),
     },
     { key: "d1", divider: true, label: "" },
     { key: "move", label: withCount("移动到文件夹"), icon: "folder", children: folderItems(targets) },

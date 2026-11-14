@@ -282,6 +282,33 @@ export interface Sha1Result {
   error: string | null;
 }
 
+/** 「校验」一个 MOD 的结果：重新解析 + 刷新 meta.json + 查新版 + 重算 sha1 + 解包记路径 */
+export interface VerifyReport {
+  file: string;
+  /** 界面上该显示的名字（自定义名 > 工坊标题 > addoninfo 标题） */
+  title: string;
+  workshopId: string | null;
+  localSize: number;
+  /** 这次重新算出来的 sha1 */
+  sha1: string | null;
+  /** 之前缓存的 sha1 */
+  prevSha1: string | null;
+  /** 本地内容和上次算哈希时不一样 */
+  contentChanged: boolean;
+  /** 工坊最新更新时间（毫秒），0 = 没查到 */
+  remoteUpdated: number;
+  /** 之前记录的版本基线 */
+  knownUpdated: number | null;
+  newer: boolean;
+  /** 新版已进下载队列（旧版会在下载时改名成 _v1） */
+  queued: boolean;
+  parseError: string | null;
+  /** 这次解包记录下来的包内路径数 */
+  fileCount: number;
+  /** 补充说明（跳过版本检查、基线已记录、写盘失败…） */
+  note: string | null;
+}
+
 /**
  * 单个 MOD 的 `meta.json`（工坊原样字段）。
  *

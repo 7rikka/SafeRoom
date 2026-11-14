@@ -47,7 +47,8 @@ I:\MOD\1086464333\
 | `sha1` | `string \| null` | `null` | VPK 内容的 sha1（40 位小写十六进制）。文件名会变（`_v1` 后缀、重命名），addoninfo 里的 version 作者又常常不写，只有内容哈希能确定「两个文件是不是同一个东西」 |
 | `sha1Size` | `number \| null` | `null` | 算上面那份哈希时文件有多大（字节）。**校验用**，不是当前大小 |
 | `sha1Mtime` | `number \| null` | `null` | 算哈希时文件的修改时间（毫秒）。**校验用** |
-| `workshopUpdated` | `number \| null` | `null` | 工坊侧最后更新时间（`time_updated`，毫秒），「检查更新」的基线：接口现值比它大才提示有新版 |
+| `workshopUpdated` | `number \| null` | `null` | 工坊侧最后更新时间（`time_updated`，毫秒），「检查更新」的基线：接口现值比它大才提示有新版。它表示**本地这份对应工坊哪一版**，所以校验发现新版时不会推进它 |
+| `files` | `string[]` | 字段缺省 | 包内文件路径清单（正斜杠相对路径，已排序去重）。只在**右键「校验」**时写：那时本来就要解一次包，顺手把目录树记下来，之后不开 vpk 也能查重、比对两版差在哪。没校验过的 MOD 没有这个字段（空数组不写进文件） |
 
 ### sha1 的三个字段是一组
 
@@ -121,6 +122,7 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 | 打开详情面板 | `mod_workshop_refresh` | **补齐**：只在该 MOD 的 `filename` / `file_size` / `subscriptions` 有缺失时才请求一次接口，`read → fill_workshop → write`；已有值一律不覆盖，所以**同一个 MOD 只会联网一次** |
 | 启动后补工坊信息 | `mods_enrich` | **增量 merge**：`read → fill_workshop → write`（同一套补齐规则，绝不覆盖人工改过的值） |
 | 懒算 sha1 | `mods_sha1` | `read → 填 sha1 三项 → write`（其余字段原样保留） |
+| 右键「校验」 | `mod_verify` | **刷新**：`read → refresh_workshop（工坊说了算的字段直接盖，统计数字同步）→ 重算 sha1 → 解包记 files → write`。本地字段（`cover` / `addedAt` / `workshopUpdated` 基线）不动；发现新版时**不推进基线**，新版由下载器落盘后自己写 |
 
 - 写盘是**原子替换**：先写 `meta.json.tmp`，删旧文件，再 rename。半路断电不会留下半个 JSON。
 - 下载时的封面写入先于本文件：`save_cover` 返回真正落盘的文件名，直接填进 `cover`；这次没存成

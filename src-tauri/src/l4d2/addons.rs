@@ -90,7 +90,8 @@ pub struct FolderMeta {
     pub sha1: Option<String>,
     pub sha1_size: Option<u64>,
     pub sha1_mtime: Option<u64>,
-    /// 工坊侧的最后更新时间（毫秒）。检查更新拿它和接口的 `time_updated` 比
+    /// 工坊侧的最后更新时间（毫秒）。检查更新拿它和接口的 `time_updated` 比。
+    /// 注意它是**本地这份对应工坊哪一版**的基线，所以校验发现新版时不能推进它。
     pub workshop_updated: Option<u64>,
     /// 包内文件路径清单（校验时解包写入，正斜杠相对路径，已排序）。
     ///
