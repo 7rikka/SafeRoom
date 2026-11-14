@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
+import SlideThumb from "@/components/SlideThumb.vue";
 import { useToast } from "@/composables/useToast";
 import type { VpkEntryView } from "@/types";
 import { formatBytes } from "@/utils";
@@ -182,6 +183,7 @@ async function copy() {
           <div class="sec-row">
             <h3 class="sec">{{ rawMode === "json" ? "JSON" : entry.kind === "kv" ? "原始内容" : "文件内容" }}</h3>
             <div v-if="entry.kind === 'kv' && entry.kv.length" class="seg">
+              <SlideThumb />
               <button
                 class="seg-btn"
                 :class="{ active: rawMode === 'text' }"
@@ -335,6 +337,10 @@ async function copy() {
   border-radius: 7px;
   background: var(--fill);
   border: 1px solid var(--border);
+  position: relative;
+  --slide-thumb-radius: 5px;
+  /* 这里没有 --shadow-sm，描边比主界面轻一档 */
+  --slide-thumb-shadow: inset 0 0 0 1px var(--accent-line);
 }
 
 .seg-btn {
@@ -344,16 +350,17 @@ async function copy() {
   font-size: 11px;
   color: var(--text-3);
   white-space: nowrap;
+  position: relative;
+  z-index: 1;
 }
 
-.seg-btn:hover {
+.seg-btn:hover:not(.active) {
   color: var(--text);
 }
 
+/* 底色与描边交给滑块（SlideThumb.vue） */
 .seg-btn.active {
-  background: var(--seg-active-bg);
   color: var(--accent-text);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 
 .sec {

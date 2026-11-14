@@ -11,6 +11,7 @@ import { SERVER_REGIONS } from "@/regions";
 import { CAMPAIGNS, normalizeMapName, officialMapOf } from "@/l4d2-maps";
 import ServerBlockDialog from "@/components/ServerBlockDialog.vue";
 import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
+import SlideThumb from "@/components/SlideThumb.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
 import VtfInspector from "@/components/VtfInspector.vue";
 import type {
@@ -2073,6 +2074,7 @@ async function unblacklistServer(server: ServerInfo) {
     </header>
 
     <div class="tabs" role="tablist">
+      <SlideThumb />
       <button
         v-for="item in TABS"
         :key="item.key"
@@ -2235,6 +2237,7 @@ async function unblacklistServer(server: ServerInfo) {
           <div class="field">
             <label class="label">VTF 版本</label>
             <div class="seg">
+              <SlideThumb />
               <button
                 v-for="v in VTF_VERSIONS"
                 :key="v.key"
@@ -2255,6 +2258,7 @@ async function unblacklistServer(server: ServerInfo) {
           <div class="field">
             <label class="label">尺寸</label>
             <div class="seg">
+              <SlideThumb />
               <button
                 v-for="preset in SIZES"
                 :key="preset.label"
@@ -2291,6 +2295,7 @@ async function unblacklistServer(server: ServerInfo) {
             <div class="field">
               <label class="label">抽帧方式</label>
               <div class="seg">
+                <SlideThumb />
                 <button class="seg-btn" :class="{ active: extractMode === 'auto' }" @click="extractMode = 'auto'">自动</button>
                 <button class="seg-btn" :class="{ active: extractMode === 'manual' }" @click="extractMode = 'manual'">手动</button>
               </div>
@@ -2365,6 +2370,7 @@ async function unblacklistServer(server: ServerInfo) {
           <div class="field">
             <label class="label">缩放方式</label>
             <div class="seg">
+              <SlideThumb />
               <button
                 v-for="mode in FIT_MODES"
                 :key="mode.key"
@@ -2381,6 +2387,7 @@ async function unblacklistServer(server: ServerInfo) {
           <div class="field">
             <label class="label">像素格式</label>
             <div class="seg">
+              <SlideThumb />
               <button
                 class="seg-btn"
                 :class="{ active: SPRAY.format === 'dxt5' }"
@@ -2426,6 +2433,7 @@ async function unblacklistServer(server: ServerInfo) {
           <div class="field">
             <label class="label">着色器</label>
             <div class="seg">
+              <SlideThumb />
               <button
                 v-for="s in SHADERS"
                 :key="s.key"
@@ -2527,6 +2535,7 @@ async function unblacklistServer(server: ServerInfo) {
           <div class="field">
             <label class="label">输出方式</label>
             <div class="seg">
+              <SlideThumb />
               <button
                 class="seg-btn"
                 :class="{ active: SPRAY.output === 'vpk' }"
@@ -2587,6 +2596,7 @@ async function unblacklistServer(server: ServerInfo) {
             <div class="field">
               <label class="label">保存到</label>
               <div class="seg">
+                <SlideThumb />
                 <button
                   class="seg-btn"
                   :class="{ active: SPRAY.vpkTarget === 'library' }"
@@ -2782,6 +2792,7 @@ async function unblacklistServer(server: ServerInfo) {
           <h2>服务器搜索</h2>
           <div class="head-actions">
             <div class="seg">
+              <SlideThumb />
               <button
                 class="seg-btn"
                 :class="{ active: serverTab === 'all' }"
@@ -3155,6 +3166,8 @@ async function unblacklistServer(server: ServerInfo) {
   background: var(--fill);
   border: 1px solid var(--border);
   margin-bottom: 16px;
+  /* 选中块由 <SlideThumb> 画，它要相对这层定位 */
+  position: relative;
 }
 
 .tab {
@@ -3167,17 +3180,19 @@ async function unblacklistServer(server: ServerInfo) {
   font-size: 12px;
   color: var(--text-3);
   transition: background 0.15s, color 0.15s;
+  /* 压在滑块上面，否则滑块的底色会盖住文字 */
+  position: relative;
+  z-index: 1;
 }
 
-.tab:hover {
+.tab:hover:not(.active) {
   color: var(--text);
   background: var(--hover);
 }
 
+/* 底色与描边交给滑块（见 SlideThumb.vue），这里只留文字颜色 */
 .tab.active {
-  background: var(--seg-active-bg);
   color: var(--accent-text);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--accent-line);
 }
 
 /* ---------- 面板 ---------- */
@@ -3361,6 +3376,8 @@ async function unblacklistServer(server: ServerInfo) {
   border-radius: 8px;
   background: var(--fill);
   border: 1px solid var(--border);
+  position: relative; /* 滑块相对它定位（折行后纵向位置也由它算） */
+  --slide-thumb-radius: 6px;
 }
 
 .seg-btn {
@@ -3375,9 +3392,11 @@ async function unblacklistServer(server: ServerInfo) {
   color: var(--text-3);
   white-space: nowrap;
   padding: 0 10px;
+  position: relative; /* 压在滑块上面 */
+  z-index: 1;
 }
 
-.seg-btn:hover {
+.seg-btn:hover:not(.active) {
   color: var(--text);
   background: var(--hover);
 }
@@ -3389,10 +3408,9 @@ async function unblacklistServer(server: ServerInfo) {
   color: var(--text-3);
 }
 
+/* 底色与描边交给滑块，这里只留文字颜色 */
 .seg-btn.active {
-  background: var(--seg-active-bg);
   color: var(--accent-text);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--accent-line);
 }
 
 /* 「高清」角标：只在 1020×1020 那档出现，用中性色避免抢主色 */
