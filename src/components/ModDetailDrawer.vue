@@ -434,6 +434,19 @@ async function load() {
   } catch {
     image.value = null;
   }
+  // 工坊 MOD 本地还没存封面（老数据、或下载时没拿到缩略图）：让后端按 previewUrl
+  // 补一张，落盘之后列表和详情都走本地快路径。补不上就保持占位图，不报错。
+  if (!image.value && props.mod.isWorkshop) {
+    try {
+      const fetched = await api.coverFetch(activeId.value ?? "", props.mod.fileName);
+      if (fetched) {
+        image.value = fetched;
+        props.mod.hasImage = true;
+      }
+    } catch {
+      image.value = null;
+    }
+  }
   loading.value = false;
 }
 

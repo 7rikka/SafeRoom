@@ -7,6 +7,7 @@ import type {
   AuthorEntry,
   AuthorFillResult,
   Bootstrap,
+  ConflictJobState,
   DebugLogLine,
   DeeplinkNotice,
   DeeplinkStatus,
@@ -52,6 +53,8 @@ import type {
   VtfPreview,
   VtfSource,
   VerifyReport,
+  VerifyJobState,
+  OneVerifyState,
   WorkshopLookup,
 } from "./types";
 
@@ -268,6 +271,7 @@ const COMMAND_ZH: Record<string, string> = {
   mod_analyze: "分析 MOD",
   mod_delete: "删除 MOD",
   mod_detail: "读取 MOD 详情",
+  mod_cover_fetch: "补下工坊封面",
   mod_image: "读取 MOD 封面",
   mod_install_to_game: "安装到游戏",
   mod_meta_read: "读取 MOD 元数据",
@@ -480,6 +484,51 @@ export async function onMetaNormalize(
 }
 
 /**
+ * 订阅全库校验的进度。载荷是整份状态快照（前端直接替换，不做增量合并）。
+ * 返回取消订阅函数。
+ */
+export async function onVerifyUpdate(
+  handler: (job: VerifyJobState) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<VerifyJobState>("verify://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅「单条校验」的分阶段进度。载荷是这一条当前状态的快照，
+ * 前端按 `file` 归并。返回取消订阅函数。
+ */
+export async function onOneVerifyUpdate(
+  handler: (state: OneVerifyState) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<OneVerifyState>("verify-one://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅冲突检测的进度。载荷是整份状态快照（前端直接替换，不做增量合并）。
+ * 返回取消订阅函数。
+ */
+export async function onConflictUpdate(
+  handler: (job: ConflictJobState) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ConflictJobState>("conflict://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
  * 订阅浏览器深链（`saferoom://item/<物品ID>` / `saferoom://list/<合集ID>`）。
  * 只负责「重新运行中的实例收到链接」这一半；冷启动那一半用 `deeplinkTake()` 取。
  */
@@ -567,6 +616,15 @@ export const api = {
 
   image: (libraryId: string, fileName: string) =>
     call<string | null>("mod_image", { libraryId, fileName }, () => mockApi.image()),
+
+  /**
+   * 缺封面时按工坊预览图补下一张（详情面板专用）。
+   *
+   * 和 `image` 分开是有意的：这条会联网 + 写盘，只该在「用户正看着这一个 MOD」
+   * 的时候跑；列表滚屏几百张走它会被 Steam 限流。
+   */
+  coverFetch: (libraryId: string, fileName: string) =>
+    call<string | null>("mod_cover_fetch", { libraryId, fileName }, () => mockApi.image()),
 
   detail: (libraryId: string, fileName: string) =>
     call<ModDetail>("mod_detail", { libraryId, fileName }, () =>
@@ -703,6 +761,56 @@ export const api = {
       { libraryId: libraryId ?? null, fileName },
       () => mockApi.modVerify(fileName),
     ),
+
+  /**
+   * 开始全库校验：库里每个 MOD 依次跑一遍「校验」。
+   *
+   * 后台跑，进度走 `verify://update`（下载页里那张卡片），可以随时取消。
+   * 已经有一轮在跑时返回的是正在跑的那份状态，不会起第二个。
+   */
+  verifyAllStart: (libraryId?: string | null) =>
+    call<VerifyJobState>(
+      "verify_all_start",
+      { libraryId: libraryId ?? null },
+      () => mockApi.verifyAllStart(),
+    ),
+
+  /** 上一次（或正在跑的）全库校验状态；没跑过是 null */
+  verifyAllState: () =>
+    call<VerifyJobState | null>("verify_all_state", undefined, () => mockApi.verifyAllState()),
+
+  /** 取消全库校验（当前这条跑完才停） */
+  verifyAllCancel: () =>
+    call<boolean>("verify_all_cancel", undefined, () => mockApi.verifyAllCancel()),
+
+  /**
+   * 开始一轮冲突检测。
+   *
+   * 传 `listName` + `files` 就只测这一个清单（顺序即加载顺序），都不传则测当前库
+   * 所有已启用的 MOD（按加载优先级）。后台跑，进度走 `conflict://update`。
+   */
+  conflictStart: (payload: {
+    libraryId?: string | null;
+    listName?: string | null;
+    files?: string[] | null;
+  }) =>
+    call<ConflictJobState>(
+      "conflict_start",
+      {
+        libraryId: payload.libraryId ?? null,
+        listName: payload.listName ?? null,
+        files: payload.files ?? null,
+      },
+      () => mockApi.conflictStart(payload.listName ?? null),
+    ),
+
+  /** 上一次（或正在跑的）冲突检测状态；没跑过是 null */
+  conflictState: () =>
+    call<ConflictJobState | null>("conflict_state", undefined, () => mockApi.conflictState()),
+
+  /** 取消冲突检测（没读全就不出结论） */
+  conflictCancel: () =>
+    call<boolean>("conflict_cancel", undefined, () => mockApi.conflictCancel()),
 
   /**
    * 按最新标准把整个库的 `meta.json` 刷一遍。

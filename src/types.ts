@@ -290,7 +290,7 @@ export interface Sha1Result {
   error: string | null;
 }
 
-/** 「校验」一个 MOD 的结果：重新解析 + 刷新 meta.json + 查新版 + 重算 sha1 + 解包记路径 */
+/** 「校验」一个 MOD 的结果：查工坊 → 检查更新（下完）→ 比对封面 → 解析包 → 算 sha1 → 写 meta.json */
 export interface VerifyReport {
   file: string;
   /** 界面上该显示的名字（自定义名 > 工坊标题 > addoninfo 标题） */
@@ -301,28 +301,183 @@ export interface VerifyReport {
   sha1: string | null;
   /** 之前缓存的 sha1 */
   prevSha1: string | null;
-  /** 本地内容和上次算哈希时不一样 */
+  /** 本地内容和上次算哈希时不一样（被手动覆盖过 / 换了文件） */
   contentChanged: boolean;
   /** 工坊最新更新时间（毫秒），0 = 没查到 */
   remoteUpdated: number;
   /** 之前记录的版本基线 */
   knownUpdated: number | null;
+  /** 工坊上有比本地新的版本 */
   newer: boolean;
-  /** 新版已进下载队列（旧版会在下载时改名成 _v1） */
+  /** 有新版并且这次已经下完落盘，后面的解析和 sha1 都跑在新文件上 */
+  updated: boolean;
+  /** 新版已进下载队列（没能等到它下完时看这个） */
   queued: boolean;
   parseError: string | null;
   /** 这次解包记录下来的包内路径数 */
   fileCount: number;
-  /** 补充说明（跳过版本检查、基线已记录、写盘失败…） */
+  /** 封面这次有变化：缺的补下了，或和工坊那张不一样换掉了 */
+  coverFilled: boolean;
+  /** 补充说明（跳过版本检查、基线已记录、下载没下成…） */
   note: string | null;
+}
+
+/** 冲突检测里参与比对的一个 MOD（按加载顺序，`rank` 从 1 开始） */
+export interface ConflictMod {
+  file: string;
+  title: string;
+  /** 加载位次：1 = 最先加载 = 优先级最高 */
+  rank: number;
+  /** 包内路径条数 */
+  files: number;
+  /** 自己的路径被更早加载的 MOD 占掉多少条 */
+  lost: number;
+  /** 自己占住、挡住后来者的路径条数 */
+  won: number;
+  /** 自己有多少条路径和上面重复（内容完全相同，谁生效都一样） */
+  dup: number;
+  /** 有没有拿到路径清单（没拿到就不参与判定） */
+  indexed: boolean;
+}
+
+/** 一组冲突：`winner` 先占了路径，`loser` 后来带的同一路径不生效 */
+export interface ConflictPair {
+  /** 覆盖者在 `report.mods` 里的下标 */
+  winner: number;
+  loser: number;
+  /** 共享（被抢）的路径条数 */
+  count: number;
+  /** 路径样例（最多 40 条） */
+  samples: string[];
+}
+
+/** 目录维度的冲突热度 */
+export interface ConflictDir {
+  dir: string;
+  count: number;
+}
+
+/** 一轮冲突检测的结论 */
+export interface ConflictReport {
+  libraryId: string;
+  libraryName: string;
+  scope: "library" | "list";
+  scopeName: string;
+  mods: ConflictMod[];
+  pairs: ConflictPair[];
+  /** 按冲突条数降序 */
+  dirs: ConflictDir[];
+  /** 登记过的路径总数（含重复被抢的） */
+  totalPaths: number;
+  /** 去重后的路径总数 */
+  uniquePaths: number;
+  /** 被覆盖的路径条目数（一个路径被 3 个 MOD 抢算 2 次） */
+  conflictEntries: number;
+  /** 被覆盖的路径数（去重） */
+  conflictPaths: number;
+  /** 路径相同但内容一致（CRC 一样）的条目数，不影响使用 */
+  duplicateEntries: number;
+  /** 至少有一次冲突的 MOD 数 */
+  conflictedMods: number;
+  /** 有路径没拿到的 MOD 数 */
+  noIndex: number;
+  /** 冲突对是否被截断（超过 200 组） */
+  pairsTruncated: boolean;
+  /** 清单里在库中找不到的文件 */
+  missingFiles: string[];
+  notes: string[];
+  elapsedMs: number;
+  builtAt: number;
+}
+
+/** 冲突检测任务的状态（`conflict://update` 推的整份快照） */
+export interface ConflictJobState {
+  id: string;
+  libraryId: string;
+  libraryName: string;
+  scope: "library" | "list";
+  scopeName: string;
+  status: "running" | "done" | "canceled";
+  /** indexing（读包内路径）/ comparing（算冲突）/ done */
+  phase: "indexing" | "comparing" | "done";
+  total: number;
+  done: number;
+  percent: number;
+  current: string;
+  message: string;
+  /** 这一轮现算了多少个包的路径（没有缓存） */
+  indexed: number;
+  report: ConflictReport | null;
+  startedAt: number;
+  finishedAt: number | null;
+  cancelling: boolean;
+}
+
+/**
+ * 全库校验任务的状态（后端 `verify://update` 推的整份快照，前端直接替换）。
+ *
+ * 和下载任务分开：它没有字节级进度，也不需要续传/暂停，
+ * 进度就是「处理到第几个 MOD」。
+ */
+export interface VerifyJobState {
+  id: string;
+  libraryId: string;
+  libraryName: string;
+  status: "running" | "done" | "canceled";
+  /** 这一轮要处理多少个 MOD（清点完才有值） */
+  total: number;
+  /** 已处理完的条数（成功 + 失败） */
+  done: number;
+  percent: number;
+  /** 当前这条的显示名 */
+  current: string;
+  message: string;
+  ok: number;
+  /** 发现工坊新版并已加入下载队列 */
+  newer: number;
+  /** 补下封面的条数 */
+  covers: number;
+  failed: number;
+  /** 失败明细（`标题：原因`），最多 20 条 */
+  errors: string[];
+  startedAt: number;
+  finishedAt: number | null;
+  /** 已请求取消，正在等手上这条跑完 */
+  cancelling: boolean;
+}
+
+/**
+ * 单条校验的分阶段进度（右下角浮层）。
+ *
+ * 和 `VerifyJobState` 是两套东西：那个按「N 个 MOD 的第几个」算，给全库校验用；
+ * 这个按「这一条走到第几步 + 阶段内比例」算，只给单条校验用。
+ */
+export interface OneVerifyState {
+  /** 一次运行的标识（起跑时间戳 + 文件名） */
+  run: string;
+  /** 库内文件名，前端按它归并同一条 */
+  file: string;
+  /** 显示名：后端解析出 addoninfo / 工坊标题后会更正 */
+  title: string;
+  /** 当前阶段 id：open / workshop / version / sha1 / files / cover */
+  stage: string;
+  /** 当前阶段的中文说明 */
+  label: string;
+  /** 第几步（1 起，0 = 还没开始） */
+  step: number;
+  steps: number;
+  percent: number;
+  status: "running" | "done" | "failed";
+  message: string;
+  startedAt: number;
+  finishedAt: number | null;
 }
 
 /**
  * 「按最新标准重刷 meta」的进度。
  *
  * 两个阶段：先批量取工坊数据（`fetch`），再逐文件写盘（`write`）。
- */
-export interface MetaNormalizeProgress {
+ */export interface MetaNormalizeProgress {
   phase: "fetch" | "write";
   done: number;
   total: number;

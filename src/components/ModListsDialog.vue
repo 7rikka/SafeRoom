@@ -6,6 +6,7 @@ import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask } from "@/composables/useConfirm";
 import { useApplyList } from "@/composables/useApplyList";
+import { useConflicts } from "@/composables/useConflicts";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { decodeShare, encodeShare } from "@/modlist";
@@ -381,6 +382,24 @@ async function removeItem(item: ListItem) {
 /** 应用中状态：按钮转圈用 */
 const applying = ref(false);
 
+const { detect: detectConflicts, running: conflictsRunning } = useConflicts();
+
+/**
+ * 按清单内顺序检测冲突。
+ *
+ * 清单里的顺序**就是**推送时的加载顺序（`list_apply_push` 原样写进 addonlist.txt），
+ * 所以这次检测的结论和「真的应用这份清单之后」一致。
+ */
+async function checkListConflicts() {
+  const list = selected.value;
+  if (!list || !list.mods.length) return;
+  await detectConflicts({
+    libraryId: props.libraryId ?? activeId.value,
+    listName: list.name,
+    files: list.mods.map((item) => item.file),
+  });
+}
+
 /**
  * 把这份清单整份应用下去：清单里的 MOD 按顺序启用，库里其它 MOD 全关。
  *
@@ -620,6 +639,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     </button>
                     <button class="btn btn-sm" @click="openPick">
                       <Icon name="plus" :size="13" /> 添加 MOD
+                    </button>
+                    <button
+                      class="btn btn-sm"
+                      :disabled="!selected.mods.length"
+                      :title="
+                        conflictsRunning
+                          ? '检测还在跑，点开看进度'
+                          : '按清单里的顺序检测路径冲突：先出现的 MOD 先占用包内路径，后面的同名路径不生效'
+                      "
+                      @click="checkListConflicts()"
+                    >
+                      <Icon name="alert" :size="13" />
+                      {{ conflictsRunning ? "检测中…" : "冲突检测" }}
                     </button>
                     <button class="btn btn-sm" :disabled="!selected.mods.length" @click="openShare">
                       <Icon name="external" :size="13" /> 分享

@@ -342,7 +342,9 @@ pub async fn mods_scan(
 ///
 /// 「检查更新」「删除 MOD」原来各自 `addons::scan`，等于每次操作都把几千个 VPK
 /// 重新打开一遍；现在它们和主扫描共用同一份缓存，第二次起基本是 stat 的量级。
-fn scan_library(ctx: &LibraryContext) -> (Vec<ModEntry>, Vec<String>) {
+/// 扫一遍库里的 MOD（走扫描缓存）。全库校验要的只是「有哪些文件」，
+/// 和 `mods_scan` 用的是同一份缓存，所以点完立即就有一份清单。
+pub(crate) fn scan_library(ctx: &LibraryContext) -> (Vec<ModEntry>, Vec<String>) {
     let mut cache = addons::ScanCache::load(&ctx.mods_dir);
     let result = addons::scan_with(&ctx.mods_dir, &ctx.enabled, Some(&mut cache), |_, _| {});
     if let Err(e) = cache.save() {
@@ -423,9 +425,68 @@ pub async fn mod_image(
     Ok(image)
 }
 
+/// 缺封面时按工坊 `previewUrl` 补下一张（详情面板专用）。
+///
+/// 列表滚屏不走这条：一屏几十张、每张都要过代理，既慢又容易被限流。详情面板
+/// 一次只开一个，补一张几十 KB，落盘之后就永远走 `mod_image` 的本地快路径。
+#[tauri::command]
+pub async fn mod_cover_fetch(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Option<String>> {
+    let settings = state.settings()?;
+
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<String>> {
+        let ctx: LibraryContext = libraries::open(&settings, library_id.as_deref())?;
+        let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+        // 已经有的就别联网（列表那一路可能刚好补上了，或者用户手动放了图）
+        if let Some(uri) = addons::read_cover_from_meta(&path)? {
+            return Ok(Some(uri));
+        }
+
+        let own_folder = path.parent() != Some(ctx.mods_dir.as_path());
+        let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+        let mut preview = meta.preview_url.clone().filter(|u| !u.trim().is_empty());
+
+        // 老 MOD 的 meta.json 里没有预览图地址：问一次接口，顺手把工坊字段补齐
+        if preview.is_none() {
+            if let Some(id) = meta.workshop_id.clone().filter(|s| !s.trim().is_empty()) {
+                if let Ok(item) = workshop::item_meta(&id, &settings) {
+                    meta.fill_workshop(&item);
+                    preview = item.preview_url.clone().filter(|u| !u.trim().is_empty());
+                    if own_folder {
+                        let _ = addons::write_folder_meta(&path, &meta);
+                    }
+                }
+            }
+        }
+
+        let Some(url) = preview else { return Ok(None) };
+        let stem = meta
+            .workshop_id
+            .clone()
+            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let dir = path.parent().unwrap_or(ctx.mods_dir.as_path());
+        let Some(name) = workshop::save_cover(&settings, &url, dir, &stem, false)? else {
+            return Ok(None);
+        };
+        if own_folder {
+            meta.cover = Some(name);
+            let _ = addons::write_folder_meta(&path, &meta);
+        }
+        addons::read_cover_from_meta(&path)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("补封面异常: {e}")))?
+}
+
 /// addon 详情（完整描述 + addoninfo 原文 + 拆包分析）。
 ///
-/// 分析结果会写进库内 `mods.json`，第二次打开直接读缓存。
+/// 拆包分析第一次算完就写进库内 `mods.json`，并记下当时文件的 size + mtime；
+/// 之后每次打开先拿这两个数比一次，一样就直接用缓存——不再重复解包、也不再
+/// 每次写一遍 1.2MB 的 `mods.json`。
 #[tauri::command]
 pub async fn mod_detail(
     state: State<'_, AppState>,
@@ -2854,7 +2915,7 @@ pub async fn mod_workshop_refresh(
 
 /* ---------------- 校验单个 MOD ---------------- */
 
-/// 「校验」的结果：重新解析 + 刷新 meta.json + 查新版 + 重算 sha1。
+/// 「校验」的结果：查工坊 → 检查更新 → 比对封面 → 解析包 → 算 sha1 → 写 meta.json。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyReport {
@@ -2868,7 +2929,7 @@ pub struct VerifyReport {
     pub sha1: Option<String>,
     /// 之前缓存的 sha1（内容被换过才有意义）
     pub prev_sha1: Option<String>,
-    /// 本地内容和上次算哈希时不一样（被重新下载 / 手动覆盖过）
+    /// 本地内容和上次算哈希时不一样（被手动覆盖过 / 换了文件）
     pub content_changed: bool,
     /// 工坊最新 `time_updated`（毫秒），0 = 没查到
     pub remote_updated: u64,
@@ -2876,21 +2937,18 @@ pub struct VerifyReport {
     pub known_updated: Option<u64>,
     /// 工坊上有比本地新的版本
     pub newer: bool,
-    /// 新版已进下载队列（旧版会在下载时改名成 `_v1` 留档）
+    /// 有新版并且**这次已经下完落盘**（后面的解析/sha1 都跑在新文件上）
+    pub updated: bool,
+    /// 新版已进下载队列（没能等到它下完时看这个）
     pub queued: bool,
     /// 本地 vpk 解析失败的原因
     pub parse_error: Option<String>,
     /// 这次解包记录下来的包内路径数（写进 meta.json 的 `files`）
     pub file_count: usize,
-    /// 补充说明（跳过版本检查、基线已记录、写盘失败 …）
+    /// 封面这次有变化（缺的补下了，或和工坊那张不一样换掉了）
+    pub cover_filled: bool,
+    /// 补充说明（跳过版本检查、基线已记录、下载没下成 …）
     pub note: Option<String>,
-}
-
-fn note_join(prev: Option<String>, extra: String) -> Option<String> {
-    Some(match prev {
-        Some(prev) if !prev.is_empty() => format!("{prev}；{extra}"),
-        _ => extra,
-    })
 }
 
 /// 「校验」时本地版本与工坊版本的四种结论。
@@ -2910,7 +2968,7 @@ enum VersionVerdict {
 ///
 /// 基线是**本地这份对应工坊哪一版**，不是「上次检查到哪一版」。所以：
 /// - 没有基线 → 只记下来（没法判断本地新旧，宁可少报一次）；
-/// - 工坊比基线新 → 有新版（此时**不能**把基线推进到现值，不然下次就查不出来了）；
+/// - 工坊比基线新 → 有新版（此时**不能**把基线推进到现值，要等新版真落盘）；
 /// - 工坊不比基线新 → 已是最新（作者回滚版本也算）。
 fn version_verdict(known: Option<u64>, remote: u64) -> VersionVerdict {
     if remote == 0 {
@@ -2923,8 +2981,61 @@ fn version_verdict(known: Option<u64>, remote: u64) -> VersionVerdict {
     }
 }
 
-/// 校验一个 MOD：**重新解析**它的 vpk，用工坊最新数据刷新 `meta.json`，
-/// 有新版就丢进下载队列（旧版由下载器改名成 `<id>_v1.vpk` 留档），最后强制重算一次 sha1。
+/// 等「有新版」那条下载任务收尾，返回它落盘的文件（相对库根）。
+///
+/// 校验后面几步必须跑在**更新后的文件**上：先算 sha1 再让下载器把文件换掉，
+/// 记下来的指纹和包内路径当场就是过期的。所以这里一直等着，并把下载百分比接进
+/// 这个阶段的进度——几十秒到几分钟的等待，条要是不动看起来就是卡死。
+///
+/// 失败/取消/超时都只返回原因，由调用方决定「按旧文件继续校验」：
+/// 下载失败时库里那份旧文件是完好的，没有理由连它的 sha1 都不给。
+fn wait_download(
+    app: &AppHandle,
+    key: &str,
+    bar: &mut crate::one_verify::Tracker<'_>,
+) -> Result<Vec<String>, String> {
+    use std::time::{Duration, Instant};
+
+    /// 队列里可能还排着别的任务，加上跨境线路慢，留足十分钟
+    const LIMIT: Duration = Duration::from_secs(600);
+    /// 轮询间隔：下载本身有 100ms 级的进度回调，这里只是隔一层队列读状态
+    const POLL: Duration = Duration::from_millis(300);
+
+    let state = app.state::<AppState>();
+    let started = Instant::now();
+    loop {
+        let Some(task) = state.downloads.get(key) else {
+            return Err("下载任务从队列里消失了".into());
+        };
+        match task.status.as_str() {
+            "done" => return Ok(task.files),
+            "error" => return Err(task.error.unwrap_or_else(|| "下载失败".into())),
+            "canceled" => return Err("下载被取消".into()),
+            _ => {}
+        }
+        if started.elapsed() >= LIMIT {
+            return Err("等了十分钟还没下完（可以稍后在下载列表里看进度）".into());
+        }
+        bar.sub(task.percent / 100.0);
+        // 暂停也继续等：用户可能马上点继续，这时把浮层撤掉反而让人以为校验完了
+        bar.note(&if task.status == "paused" {
+            "新版下载已暂停，等继续…".to_string()
+        } else if task.message.trim().is_empty() {
+            format!("新版下载中 {}%", task.percent.round() as i64)
+        } else {
+            format!("{}（{}%）", task.message.trim(), task.percent.round() as i64)
+        });
+        std::thread::sleep(POLL);
+    }
+}
+
+/// 校验一个 MOD：查工坊 → 检查更新（要下新版就等下完）→ 比对封面 →
+/// 解析包结构 → 算 sha1 → 全部成功后写 meta.json。
+///
+/// 顺序是**为了一致性**排的，不能随便调：解析包和算 sha1 必须排在检查更新之后，
+/// 否则读的是马上要被下载器替换掉的旧文件，算出来的指纹隔一分钟就过期。
+/// 每一步之间没有依赖的都并发了——工坊接口和网页简介同时发，封面下载和版本比对
+/// 同时跑，整个流程的网络等待只花了「最慢那一条」的时间，而不是相加。
 ///
 /// 和「检查更新」的区别：那个是全库批量、只打接口不落地；这个是一次一个，
 /// 把「本地这份到底是什么」和「工坊上现在是什么」对齐到同一份记录里——
@@ -2937,103 +3048,189 @@ pub async fn mod_verify(
     file_name: String,
 ) -> AppResult<VerifyReport> {
     let settings = state.settings()?;
-    let (mut report, update_task) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(VerifyReport, Option<downloads::DownloadTask>)> {
-            let ctx = libraries::open(&settings, library_id.as_deref())?;
-            let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
-            if !path.is_file() {
-                return Err(AppError::other(format!("找不到文件：{file_name}")));
+    // 「是不是单独校验这一条」。全库校验（`verify_job`）会逐条调这个函数，
+    // 那个场景下有两件事必须退化：
+    // ① 浮层不推事件——那边已经在按条数报进度，这里再刷 4900 次纯属噪声；
+    // ② **不等下载**——几千条里但凡有几条更新，挨个等下载会把整库校验拖成几小时，
+    //    所以全库模式下只入队、校验仍跑本地现有文件（下载器随后替换）。
+    let single = !state.verify.is_running();
+    let progress_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<VerifyReport> {
+        let mut bar = crate::one_verify::Tracker::new(&progress_app, &file_name, "", single);
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        let mut path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+        if !path.is_file() {
+            return Err(AppError::other(format!("找不到文件：{file_name}")));
+        }
+
+        // 有自己的文件夹才写 meta.json——游戏库是平铺的，写进去会让所有 MOD
+        // 共用一个文件（和 `mod_workshop_refresh` 一个规矩）
+        let own_folder = path.parent() != Some(ctx.mods_dir.as_path());
+        let mut folder = if own_folder {
+            addons::read_folder_meta(&path).unwrap_or_default()
+        } else {
+            addons::FolderMeta::default()
+        };
+        let mut store = MetaStore::load(&ctx.mods_dir);
+        let mut store_dirty = false;
+        let mut notes: Vec<String> = Vec::new();
+
+        // 工坊 id / 版本基线：文件夹 meta 优先，其次库级 mods.json（平铺库只有后者）
+        let workshop_id = folder
+            .workshop_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_id.clone()))
+            .filter(|s| !s.trim().is_empty());
+        let known = folder
+            .workshop_updated
+            .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_updated))
+            .filter(|v| *v > 0);
+        // 上次记录的预览图地址：③ 靠它判断「图有没有换」，省掉一次跨境请求。
+        // 必须在 ② 之前读——`refresh_workshop` 会把 folder 里的地址刷成新值
+        let known_preview = folder.preview_url.clone().filter(|u| !u.trim().is_empty());
+
+        let mut report = VerifyReport {
+            file: file_name.clone(),
+            title: String::new(),
+            workshop_id: workshop_id.clone(),
+            local_size: 0,
+            sha1: None,
+            prev_sha1: None,
+            content_changed: false,
+            remote_updated: 0,
+            known_updated: known,
+            newer: false,
+            updated: false,
+            queued: false,
+            parse_error: None,
+            file_count: 0,
+            cover_filled: false,
+            note: None,
+        };
+
+        /* ① 查工坊：接口 + 网页中文简介，两条请求并发发出去 */
+        bar.step("workshop");
+        let mut desc = None;
+        let mut item = match workshop_id.as_deref() {
+            None => {
+                notes.push("不是工坊来源，跳过版本检查".into());
+                None
             }
-
-            // ① 重新解析：直接读 vpk，不走扫描缓存
-            let entry = addons::load_mod(&file_name, &path, &ctx.enabled);
-
-            // 有自己的文件夹才写 meta.json——游戏库是平铺的，写进去会让所有 MOD
-            // 共用一个文件（和 `mod_workshop_refresh` 一个规矩）
-            let own_folder = path.parent() != Some(ctx.mods_dir.as_path());
-            let mut folder = if own_folder {
-                addons::read_folder_meta(&path).unwrap_or_default()
-            } else {
-                addons::FolderMeta::default()
-            };
-            let mut store = MetaStore::load(&ctx.mods_dir);
-            let mut store_dirty = false;
-            let mut notes: Vec<String> = Vec::new();
-
-            if !entry.valid {
-                notes.push("本地文件无法解析（可能不是 vpk 或已损坏）".into());
-            }
-
-            // ② 工坊 id / 版本基线：文件夹 meta 优先，其次库级 mods.json（平铺库只有后者）
-            let workshop_id = folder
-                .workshop_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_id.clone()))
-                .or_else(|| entry.workshop_id.clone())
-                .filter(|s| !s.trim().is_empty());
-            let known = folder
-                .workshop_updated
-                .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_updated))
-                .filter(|v| *v > 0);
-
-            let mut report = VerifyReport {
-                file: file_name.clone(),
-                title: entry.title.clone(),
-                workshop_id: workshop_id.clone(),
-                local_size: entry.size_bytes,
-                sha1: None,
-                prev_sha1: None,
-                content_changed: false,
-                remote_updated: 0,
-                known_updated: known,
-                newer: false,
-                queued: false,
-                parse_error: entry.parse_error.clone(),
-                file_count: 0,
-                note: None,
-            };
-
-            let mut item = None;
-            match workshop_id.as_deref() {
-                None => notes.push("不是工坊来源，跳过版本检查".into()),
-                Some(id) => match workshop::item_meta(id, &settings) {
-                    Ok(it) => item = Some(it),
-                    // 没网 / 被限流：解析和 sha1 照样做完，只是没有版本信息
-                    Err(err) => notes.push(format!("工坊接口没查到：{err}")),
-                },
-            }
-
-            // ③ 用工坊最新数据刷新 meta（统计数字、标题、直链都跟着变）
-            if let Some(it) = &item {
-                folder.refresh_workshop(it);
-                store.set_workshop_id(&file_name, Some(it.id.clone()));
-                store.set_workshop_title(&file_name, Some(it.title.clone()));
-                if it.time_created > 0 {
-                    store.set_published_at(&file_name, Some(it.time_created));
+            Some(id) => {
+                // 一条打接口（版本/统计/直链），一条抓网页（中文标题简介）。
+                // 两个域名、互不依赖，串着发等于白等一个完整往返。
+                // `item_api` 不抓页面：昵称由下面网页那份补，别把同一页抓两遍
+                let (item, page) = std::thread::scope(|scope| {
+                    let api = scope.spawn(|| workshop::item_api(id, &settings));
+                    let page = scope.spawn(|| workshop::page_desc(id, &settings));
+                    (
+                        api.join()
+                            .unwrap_or_else(|_| Err(AppError::other("工坊接口线程异常"))),
+                        page.join().ok().flatten(),
+                    )
+                });
+                desc = page;
+                match item {
+                    Ok(it) => Some(it),
+                    // 没网 / 被限流：后面几步照做，只是没有版本信息
+                    Err(err) => {
+                        notes.push(format!("工坊接口没查到：{err}"));
+                        None
+                    }
                 }
-                store.set_tags(&file_name, it.tags.clone());
-                if !it.description.trim().is_empty() {
-                    store.set_workshop_description(&file_name, Some(it.description.clone()));
-                }
+            }
+        };
+        // 接口那份没带昵称（`item_api` 只查本地缓存），用网页抓到的补上
+        if let (Some(it), Some(page)) = (item.as_mut(), desc.as_ref()) {
+            if it.author_name.as_deref().unwrap_or("").trim().is_empty() {
+                it.author_name = page.author_name.clone();
+            }
+        }
+
+        /* ② 用工坊最新数据刷新 meta（标题、统计、直链、简介都跟着变） */
+        if let Some(it) = &item {
+            folder.refresh_workshop(it);
+            store.set_workshop_id(&file_name, Some(it.id.clone()));
+            store.set_workshop_title(&file_name, Some(it.title.clone()));
+            if it.time_created > 0 {
+                store.set_published_at(&file_name, Some(it.time_created));
+            }
+            store.set_tags(&file_name, it.tags.clone());
+            if !it.description.trim().is_empty() {
+                store.set_workshop_description(&file_name, Some(it.description.clone()));
+            }
+            store_dirty = true;
+            report.remote_updated = it.time_updated;
+        }
+        // 网页那份是简体中文文案（接口给的是作者原文），详情面板显示的也是它：
+        // 简介优先存中文，接口那份只在中文抓不到时兜底
+        if let Some(page) = &desc {
+            let text = page.description.trim();
+            if !text.is_empty() {
+                folder.description = Some(text.to_string());
+                store.set_workshop_description(&file_name, Some(text.to_string()));
                 store_dirty = true;
-                report.remote_updated = it.time_updated;
             }
+        }
 
-            // 显示用的标题：自定义名最优先，其次工坊标题，最后才是 vpk 里的
-            let custom = store
-                .meta(&file_name)
-                .and_then(|m| m.custom_title.clone())
-                .filter(|s| !s.trim().is_empty());
-            report.title = custom.unwrap_or_else(|| match &item {
-                Some(it) if !it.title.trim().is_empty() => it.title.trim().to_string(),
-                _ => entry.title.clone(),
-            });
+        // 显示用的标题：自定义名最优先，其次工坊标题，最后才轮到 vpk 里的
+        // （此时包还没解析，解析完会再用 addoninfo 里的标题更正一次）
+        report.title = store
+            .meta(&file_name)
+            .and_then(|m| m.custom_title.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                item.as_ref()
+                    .map(|i| i.title.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| folder.title.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| file_name.clone());
+        bar.rename(&report.title);
 
-            // ④ 版本比较。基线是「本地这份对应工坊哪一版」，所以：
-            //    第一次校验只记基线；发现新版**不推进基线**——新版还没落盘，
-            //    推进了下次就查不出来了，等于把更新提示吞掉。
-            let mut task = None;
+        /* ③ 版本比对（纯本地）+ 封面同步（网络）：互不依赖，并行跑 */
+        let cover_url = item
+            .as_ref()
+            .and_then(|i| i.preview_url.clone())
+            .or_else(|| folder.preview_url.clone())
+            .filter(|u| !u.trim().is_empty());
+        // 命名用的 id：工坊 id 最准，本地 MOD 就退回 vpk 文件名（库内也只有它算身份）
+        let cover_stem = workshop_id
+            .clone()
+            .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let cover_dir = path
+            .parent()
+            .unwrap_or(ctx.mods_dir.as_path())
+            .to_path_buf();
+
+        let mut cover_sync: Option<workshop::CoverSync> = None;
+        let mut updated_files: Option<Vec<String>> = None;
+        let mut dl_error: Option<String> = None;
+        // 全库校验模式下攒着，等这一条校验跑完再入队（见函数末尾）
+        let mut deferred: Option<downloads::DownloadTask> = None;
+
+        std::thread::scope(|scope| {
+            // 封面抓原图要一次网络往返，版本比对只是两个数字比大小：
+            // 把封面丢到旁边线程去，主线程该等下载等下载。
+            // 地址没变时 `sync_cover` 直接返回，连请求都不发
+            let cover_job = match (&cover_url, workshop_id.is_some()) {
+                (Some(url), true) => {
+                    let settings_ref: &Settings = &settings;
+                    let dir_ref: &Path = cover_dir.as_path();
+                    let stem_ref: &str = cover_stem.as_str();
+                    let known_ref: Option<&str> = known_preview.as_deref();
+                    Some(scope.spawn(move || {
+                        workshop::sync_cover(settings_ref, url, known_ref, dir_ref, stem_ref)
+                    }))
+                }
+                _ => None,
+            };
+
+            bar.step("version");
+            // 基线是「本地这份对应工坊哪一版」，所以：
+            // 第一次校验只记基线；发现新版**先不推进**——要等它真的落盘
             match version_verdict(known, report.remote_updated) {
                 VersionVerdict::Unknown | VersionVerdict::Latest => {}
                 VersionVerdict::Baseline => {
@@ -3053,157 +3250,276 @@ pub async fn mod_verify(
                         if let Some(thumb) = item.as_ref().and_then(|i| i.preview_url.clone()) {
                             next.thumb = Some(thumb);
                         }
-                        task = Some(next);
+                        // 全库校验：先攒着，等这一条校验完再入队。边校验边让下载器
+                        // 换文件，Windows 上删除被占用的 vpk 会直接失败
+                        if !single {
+                            deferred = Some(next);
+                        } else {
+                            match downloads::enqueue(&progress_app, next) {
+                                Ok(res) => {
+                                    report.queued = true;
+                                    // 就地等它下完：④⑤ 两步读的必须是新文件
+                                    match wait_download(&progress_app, &res.task.key, &mut bar) {
+                                        Ok(files) => updated_files = Some(files),
+                                        Err(msg) => dl_error = Some(msg),
+                                    }
+                                }
+                                Err(err) => dl_error = Some(format!("加入下载失败：{err}")),
+                            }
+                        }
                     }
                 }
             }
 
-            // ⑤ 强制重算 sha1（这份缓存是「文件没变」的证明，可能早就过期了）
-            report.prev_sha1 = folder.sha1.clone().filter(|s| !s.is_empty());
-            match addons::file_sha1(&path) {
-                Ok(hash) => {
-                    report.content_changed = matches!(
+            // 封面线程从进 scope 就在跑了；这里才开始报阶段名，是因为等它的时间
+            // 该算在「比对封面」上——算在「检查更新」上会让人以为是工坊接口卡了
+            bar.step("cover");
+            if let Some(job) = cover_job {
+                cover_sync = job.join().ok();
+            }
+        });
+
+        // 新版真落了盘：基线跟着推进（本地这份**就是**新版了），旧的分析缓存作废
+        if let Some(files) = &updated_files {
+            report.updated = true;
+            folder.workshop_updated = Some(report.remote_updated);
+            store.set_workshop_updated(&file_name, Some(report.remote_updated));
+            store.clear_analysis(&file_name);
+            store_dirty = true;
+            if let Some(rel) = files.first() {
+                // 自建库按 `<id>/` 存放，换版本后落盘位置可能和原来那份不一样
+                if rel != &file_name {
+                    if let Ok(next) = addons::resolve_inside(&ctx.mods_dir, rel) {
+                        if next.is_file() {
+                            notes.push(format!("新版落盘为 {rel}"));
+                            path = next;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = dl_error {
+            notes.push(format!("新版没下成：{err}；这次仍按本地现有文件校验"));
+        }
+
+        /* ④ 封面：地址变过才真去比字节，一样就沿用本地那张 */
+        match cover_sync {
+            Some(workshop::CoverSync::Kept(name)) => folder.cover = Some(name),
+            Some(workshop::CoverSync::Updated(name)) => {
+                notes.push(format!("封面已换成工坊原图：{name}"));
+                folder.cover = Some(name);
+                report.cover_filled = true;
+            }
+            Some(workshop::CoverSync::Missing) => {
+                // 本地本来就没有、这次也没下到：封面保持空着，别凭空写个文件名进去
+                folder.cover = None;
+                notes.push("封面没下下来（可能没预览图或网络不通）".into());
+            }
+            // 不是工坊来源 / 没有预览图地址：只校准 meta 里记的文件名，不联网
+            Some(workshop::CoverSync::Unavailable) | None => {
+                match addons::cover_path(&path)
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                {
+                    Some(name) => folder.cover = Some(name),
+                    None => {
+                        folder.cover = None;
+                        if workshop_id.is_some() {
+                            notes.push("封面缺失，也没有可用的预览图地址".into());
+                        }
+                    }
+                }
+            }
+        }
+
+        /* ⑤ 解析包结构 + 整理包内路径：只开一次 vpk，两样都从这棵树里拿 */
+        bar.step("open");
+        report.prev_sha1 = folder.sha1.clone().filter(|s| !s.is_empty());
+        let entry = match crate::l4d2::vpk::VpkArchive::open(&path) {
+            Ok(vpk) => {
+                let entry = addons::load_mod_with_vpk(&file_name, &path, &ctx.enabled, &vpk);
+                report.parse_error = entry.parse_error.clone();
+                report.local_size = entry.size_bytes;
+                bar.rename(&entry.title);
+
+                bar.step("files");
+                let mut files: Vec<String> = vpk.entries.iter().map(|e| e.path.clone()).collect();
+                files.sort_unstable();
+                files.dedup();
+                report.file_count = files.len();
+                folder.files = files;
+                entry
+            }
+            Err(err) => {
+                // 打不开也要把体积/修改时间拿到，报告得说清「这份文件坏了」
+                let entry = addons::load_mod(&file_name, &path, &ctx.enabled);
+                report.parse_error = Some(err.to_string());
+                report.local_size = entry.size_bytes;
+                bar.step("files");
+                notes.push(format!("解包失败：{err}"));
+                entry
+            }
+        };
+
+        /* ⑥ 算 sha1：整份 vpk 读一遍，是唯一能给出真实逐字节进度的步骤 */
+        bar.step("sha1");
+        match addons::file_sha1_with_progress(&path, |done, total| {
+            bar.sub(done as f32 / total as f32);
+        }) {
+            Ok(hash) => {
+                // 刚更新过的话，「内容和上次不一样」是我们自己造成的，不算异常
+                report.content_changed = !report.updated
+                    && matches!(
                         &report.prev_sha1,
                         Some(prev) if !prev.eq_ignore_ascii_case(&hash)
                     );
-                    folder.sha1 = Some(hash.clone());
-                    folder.sha1_size = Some(entry.size_bytes);
-                    folder.sha1_mtime = Some(entry.modified_at);
-                    report.sha1 = Some(hash);
-                    if report.content_changed {
-                        // 内容真换了：缓存的拆包分析属于上一版，留着会误导
-                        store.clear_analysis(&file_name);
-                        store_dirty = true;
-                        notes.push("本地内容和上次记录的 sha1 不一致".into());
-                    }
-                }
-                Err(err) => notes.push(format!("sha1 计算失败：{err}")),
-            }
-
-            // ⑥ 解包一遍，把包内所有路径记进 meta.json。
-            //    只读目录树、不解压内容，所以几百 MB 的包也就几十毫秒；
-            //    有了这份清单，不打开 vpk 也能查重、比对两版差在哪。
-            match crate::l4d2::vpk::VpkArchive::open(&path) {
-                Ok(vpk) => {
-                    let mut files: Vec<String> =
-                        vpk.entries.iter().map(|e| e.path.clone()).collect();
-                    files.sort_unstable();
-                    files.dedup();
-                    report.file_count = files.len();
-                    folder.files = files;
-                }
-                Err(err) => notes.push(format!("解包失败：{err}")),
-            }
-
-            // ⑦ 封面：本地没有才按 `previewUrl` 下，下载后按 **MOD id** 命名
-            //    （`<id>.jpg` / `<id>.png` …，扩展名看图片二进制，和 Steam 自己下的
-            //    工坊物品一致）。previewUrl 为空就什么都不下，`cover` 保持空着。
-            //
-            //    两种库都补：`<id>.<ext>` 天然唯一，不像 `addonimage.*` 那样在平铺的
-            //    游戏库里会被所有 MOD 抢同一个名字；Steam 自己下工坊物品也是这么放的。
-            let cover_dir = path.parent().unwrap_or(ctx.mods_dir.as_path());
-            // 命名用的 id：工坊 id 最准，本地 MOD 就退回 vpk 文件名（库内也只有它算身份）
-            let cover_stem = workshop_id
-                .clone()
-                .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
-                .unwrap_or_default();
-
-            match addons::cover_path(&path)
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-            {
-                // 目录里已有（`<id>.*` 或老的 `addonimage.*`）：把 meta 里记的名字
-                // 校准成真实落盘的那份，不联网
-                Some(name) => folder.cover = Some(name),
-                None => {
-                    // 工坊接口这次没问到（限流 / 没网）就用 meta.json 里存着的那份
-                    // 预览图地址：图片在 CDN 上，接口挂了往往图片还下得动
-                    let preview = item
-                        .as_ref()
-                        .and_then(|i| i.preview_url.clone())
-                        .or_else(|| folder.preview_url.clone())
-                        .filter(|u| !u.trim().is_empty());
-                    match preview {
-                        Some(url) if !cover_stem.trim().is_empty() => {
-                            match workshop::save_cover(&settings, &url, cover_dir, &cover_stem) {
-                                Ok(Some(name)) => {
-                                    notes.push(format!("封面缺失，已按预览图补下：{name}"));
-                                    folder.cover = Some(name);
-                                }
-                                Ok(None) => {
-                                    notes.push("封面缺失，预览图没下下来（或不是图片）".into())
-                                }
-                                Err(err) => notes.push(format!("封面补下失败：{err}")),
-                            }
-                        }
-                        // 没有预览图地址：封面保持为空，别凭空写个文件名进去
-                        _ => {
-                            folder.cover = None;
-                            if item.is_some() || folder.workshop_id.is_some() {
-                                notes.push("封面缺失，也没有可用的预览图地址".into());
-                            }
-                        }
-                    }
+                folder.sha1 = Some(hash.clone());
+                folder.sha1_size = Some(entry.size_bytes);
+                folder.sha1_mtime = Some(entry.modified_at);
+                report.sha1 = Some(hash);
+                if report.content_changed {
+                    // 内容真换了：缓存的拆包分析属于上一版，留着会误导
+                    store.clear_analysis(&file_name);
+                    store_dirty = true;
+                    notes.push("本地内容和上次记录的 sha1 不一致".into());
                 }
             }
+            Err(err) => notes.push(format!("sha1 计算失败：{err}")),
+        }
 
-            if own_folder {
-                if let Err(err) = addons::write_folder_meta(&path, &folder) {
-                    notes.push(format!("写 meta.json 失败：{err}"));
-                }
-            } else {
-                notes.push("游戏库平铺存放，没有自己的 meta.json（sha1 不缓存）".into());
+        /* ⑦ 全部走完才落盘：中途哪一步失败，磁盘上还是上一次那份记录 */
+        if own_folder {
+            if let Err(err) = addons::write_folder_meta(&path, &folder) {
+                notes.push(format!("写 meta.json 失败：{err}"));
             }
-            if store_dirty {
-                if let Err(err) = store.save() {
-                    notes.push(format!("写库内 mods.json 失败：{err}"));
-                }
-            }
-
-            logs::info(
-                "mods",
-                format!(
-                    "校验 {file_name}：sha1 {}，{}",
-                    report
-                        .sha1
-                        .as_deref()
-                        .map(|h| &h[..h.len().min(8)])
-                        .unwrap_or("(未算出)"),
-                    if report.newer {
-                        "工坊有新版"
-                    } else if report.remote_updated > 0 {
-                        "已是最新"
-                    } else {
-                        "无版本信息"
-                    }
-                ),
-            );
-            report.note = if notes.is_empty() {
-                None
-            } else {
-                Some(notes.join("；"))
-            };
-            Ok((report, task))
-        },
-    )
-    .await
-    .map_err(|e| AppError::other(format!("校验任务异常: {e}")))??;
-
-    // ⑥ 有新版本才入队。放着让下载器去改名，是因为重命名和落盘必须是一个动作：
-    //    先改名后入队，一旦入队失败库里就只剩 `_v1`、主文件没了。
-    if let Some(task) = update_task {
-        match downloads::enqueue(&app, task) {
-            Ok(res) => {
-                report.queued = res.created;
-                if !res.created {
-                    report.note = note_join(report.note.take(), "已在下载队列里".into());
-                }
-            }
-            Err(err) => {
-                report.note = note_join(report.note.take(), format!("加入下载失败：{err}"));
+        } else {
+            notes.push("游戏库平铺存放，没有自己的 meta.json（sha1 不缓存）".into());
+        }
+        if store_dirty {
+            if let Err(err) = store.save() {
+                notes.push(format!("写库内 mods.json 失败：{err}"));
             }
         }
-    }
-    Ok(report)
+
+        // 全库校验攒下的新版：到这里本地这份已经读完、meta 也写完了，可以放心交给
+        // 下载器去替换文件（它会在落盘前把旧版改名成 `_v1`）
+        if let Some(task) = deferred {
+            match downloads::enqueue(&progress_app, task) {
+                Ok(res) => report.queued = res.created,
+                Err(err) => notes.push(format!("加入下载失败：{err}")),
+            }
+        }
+
+        logs::info(
+            "mods",
+            format!(
+                "校验 {file_name}：sha1 {}，{}",
+                report
+                    .sha1
+                    .as_deref()
+                    .map(|h| &h[..h.len().min(8)])
+                    .unwrap_or("(未算出)"),
+                if report.updated {
+                    "已更新到新版"
+                } else if report.newer && report.queued {
+                    "工坊有新版，已加入下载"
+                } else if report.newer {
+                    "工坊有新版，没下成"
+                } else if report.remote_updated > 0 {
+                    "已是最新"
+                } else {
+                    "无版本信息"
+                }
+            ),
+        );
+        report.note = if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("；"))
+        };
+
+        // 浮层关掉之前显示的那句话：只放能一眼看懂的结论，长明细还在 toast 里
+        let mut bits: Vec<String> = Vec::new();
+        if report.updated {
+            bits.push("已更新到最新版".into());
+        } else if report.newer {
+            bits.push(if report.queued {
+                "有新版本，下载没完成".into()
+            } else {
+                "有新版本".into()
+            });
+        }
+        if let Some(hash) = report.sha1.as_deref() {
+            bits.push(format!("sha1 {}", &hash[..hash.len().min(8)]));
+        }
+        if report.file_count > 0 {
+            bits.push(format!("包内 {} 个路径", report.file_count));
+        }
+        if report.cover_filled {
+            bits.push("换了封面".into());
+        }
+        bar.done(&bits.join(" · "));
+
+        Ok(report)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("校验任务异常: {e}")))?
+}
+
+/* ---------------- 包内路径冲突检测（后台任务） ---------------- */
+
+/// 开始一轮冲突检测。传 `list_name` + `files` 就只测这一个清单（按清单内顺序），
+/// 都不传则测当前库里所有已启用的 MOD（按加载优先级）。
+#[tauri::command]
+pub fn conflict_start(
+    app: AppHandle,
+    library_id: Option<String>,
+    list_name: Option<String>,
+    files: Option<Vec<String>>,
+) -> AppResult<crate::conflict_job::ConflictJobState> {
+    let scope = match (list_name, files) {
+        (Some(name), Some(files)) => crate::conflict_job::Scope::List { name, files },
+        _ => crate::conflict_job::Scope::Library,
+    };
+    crate::conflict_job::start(&app, library_id.as_deref(), scope)
+}
+
+/// 上一次（或正在跑的）冲突检测的状态。抽屉打开时先拉一次，补上事件订阅的空窗。
+#[tauri::command]
+pub fn conflict_state(
+    state: State<'_, AppState>,
+) -> Option<crate::conflict_job::ConflictJobState> {
+    state.conflicts.snapshot()
+}
+
+/// 取消冲突检测：读路径的过程中随时停；没读全就不出结论（缺几个包必然少报）。
+#[tauri::command]
+pub fn conflict_cancel(state: State<'_, AppState>) -> bool {
+    state.conflicts.cancel()
+}
+
+/* ---------------- 全库校验（后台任务） ---------------- */
+
+/// 开始一轮全库校验。真正的循环在 `verify_job` 里跑，这里只负责起手：
+/// 清点、逐条校验、逐条推进度，前端在「下载」页看那张卡片。
+#[tauri::command]
+pub fn verify_all_start(
+    app: AppHandle,
+    library_id: Option<String>,
+) -> AppResult<crate::verify_job::VerifyJobState> {
+    crate::verify_job::start(&app, library_id.as_deref())
+}
+
+/// 上一次（或正在跑的）全库校验的状态。
+/// 下载页打开时先拉一次：事件订阅可能晚两帧，光靠推的话首屏会空一块。
+#[tauri::command]
+pub fn verify_all_state(state: State<'_, AppState>) -> Option<crate::verify_job::VerifyJobState> {
+    state.verify.snapshot()
+}
+
+/// 取消全库校验：当前这一条跑完就停（中途在读 vpk / 写 meta，硬打断会留半个文件）。
+#[tauri::command]
+pub fn verify_all_cancel(state: State<'_, AppState>) -> bool {
+    state.verify.cancel()
 }
 
 /* ---------------- 读单个 MOD 的 meta.json（详情面板展示用） ---------------- */

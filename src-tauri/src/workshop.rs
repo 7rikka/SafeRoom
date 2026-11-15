@@ -387,9 +387,17 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     // 连接超时必须短：Steam 接口在部分网络下会被丢包/被墙，
     // 不设 connect 超时会让界面一直转圈（总 timeout 覆盖不到连接建立阶段）。
     // 整体给 15s：实测这条链路会突然「连上了但不回包」，10s 容易被误判成不可达。
+    agent_timed(proxy, Duration::from_secs(15))
+}
+
+/// 同 [`agent`]，但整体超时可指定。
+///
+/// 只有「重试」那一次会传更短的值：第一轮已经等满 15 秒了，第二轮再等同样久，
+/// 用户看到的就是半分钟没反应——这段时间足够他以为程序卡死。
+fn agent_timed(proxy: Option<&str>, total: Duration) -> AppResult<ureq::Agent> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
-        .timeout(Duration::from_secs(15))
+        .timeout(total)
         .user_agent(USER_AGENT);
 
     if let Some(url) = resolve_proxy(proxy)? {
@@ -835,7 +843,14 @@ fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json
             format!("  入参 · itemcount={} · {}（表单编码）", ids.len(), ids.join(",")),
         );
         let started = Instant::now();
-        let request = agent(settings.proxy_url().as_deref())?.post(API_URL).send_form(&form);
+        // 重试那次只给 8 秒：上一轮已经耗掉 15 秒，再等满就是半分钟没反应
+        let attempt_timeout = if attempt == 0 { 15 } else { 8 };
+        let request = agent_timed(
+            settings.proxy_url().as_deref(),
+            Duration::from_secs(attempt_timeout),
+        )?
+        .post(API_URL)
+        .send_form(&form);
         match request {
             Ok(resp) => {
                 let status = resp.status();
@@ -1599,6 +1614,18 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     if let Some(name) = &author {
         crate::authors::remember(id, name);
     }
+    Ok(item_from_detail(id, &detail, author, None))
+}
+
+/// 只打接口、**不抓网页**的物品详情。
+///
+/// 给「调用方已经另外并发抓了网页那份」的场景用（校验单条就是：中文简介必须来
+/// 自网页，接口那份是作者原文）。[`item_meta`] 会顺手抓一次页面拿昵称，这里不抓——
+/// 同样的页面抓两遍纯属浪费一个跨境往返，昵称交给调用方用网页那份补。
+pub fn item_api(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
+    let detail = detail_json(id, settings)?;
+    // 昵称先用库里缓存的（列表上早就存过），缓存没有就留空
+    let author = crate::authors::name(id);
     Ok(item_from_detail(id, &detail, author, None))
 }
 
@@ -3528,9 +3555,19 @@ pub fn image_ext(bytes: &[u8]) -> Option<&'static str> {
 ///
 /// 两种都认是因为老库里的封面全叫 `addonimage.*`，改名会牵动 meta.json 里记的名字；
 /// 认出来直接复用，等价于一次迁移，还省一次跨境请求。
+/// 只给测试用的「老口径」封装：`<stem>.*` 优先，其次 `addonimage.*`。
+#[cfg(test)]
 pub fn existing_cover(dir: &Path, stem: &str) -> Option<String> {
+    existing_cover_with(dir, stem, true)
+}
+
+/// `allow_legacy=false` 时只认 `<stem>.<ext>`（工坊原图），不认 `addonimage.*`。
+///
+/// 详情面板补封面走这条：那个 MOD 明明是从工坊下的，却顶着一张早年从 vpk 里
+/// 抠出来的图，画质和构图都跟工坊页面不一样——宁可多下一次，也要换成原图。
+pub fn existing_cover_with(dir: &Path, stem: &str, allow_legacy: bool) -> Option<String> {
     let mut candidates: Vec<String> = COVER_EXTS.iter().map(|ext| format!("{stem}.{ext}")).collect();
-    if !stem.eq_ignore_ascii_case("addonimage") {
+    if allow_legacy && !stem.eq_ignore_ascii_case("addonimage") {
         candidates.extend(LEGACY_COVERS.iter().map(|name| name.to_string()));
     }
     candidates.into_iter().find(|name| {
@@ -3538,6 +3575,90 @@ pub fn existing_cover(dir: &Path, stem: &str) -> Option<String> {
             .map(|meta| meta.len() > 0)
             .unwrap_or(false)
     })
+}
+
+/// 新封面落盘后清掉早年那张 `addonimage.*`。
+///
+/// 那张是从 vpk 里抠出来的包内图，工坊 MOD 早就不认它了；但老版本的补图逻辑把它
+/// 写在了 MOD 目录里，于是同一个文件夹会并排放着 `1086464333.jpg` 和
+/// `addonimage.jpg` 两张一模一样的图——看着像「有两份封面」，实际只有前一张在用。
+/// 只在已经写成功新封面之后调，删掉的必然是可再生的副本。
+fn drop_legacy_cover(dir: &Path, stem: &str) {
+    if stem.eq_ignore_ascii_case("addonimage") {
+        return;
+    }
+    for name in LEGACY_COVERS {
+        let old = dir.join(name);
+        if old.is_file() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+}
+
+/// 封面文件名只用 id 那串数字/字母，别让奇怪的值带出路径。
+fn safe_stem(stem: &str) -> String {
+    let stem: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if stem.is_empty() {
+        "addonimage".to_string()
+    } else {
+        stem
+    }
+}
+
+/// 抓一张封面图，返回 `(字节, 扩展名)`。
+///
+/// 连不上、非 200、读失败、认不出格式都返回 `None`：封面不在关键路径上，
+/// 失败了让调用方保留本地那张就好，不值得往上报错。
+fn fetch_image(url: &str, settings: &Settings) -> Option<(Vec<u8>, &'static str)> {
+    use std::io::Read;
+
+    if url.trim().is_empty() {
+        return None;
+    }
+    let proxy = download_proxy(settings);
+    let agent = match download_agent(proxy.as_deref()) {
+        Ok(agent) => agent,
+        Err(e) => {
+            crate::logs::warn("download", format!("封面下载器建不起来：{e}"));
+            return None;
+        }
+    };
+    crate::logs::net("download", format!("→ GET {url}（封面）"));
+    // 封面是几十 KB 的小图，10 秒还没下来基本就是线路不通了。
+    // 这里不能用下载 vpk 那种二十多秒的超时：校验是交互动作，卡在封面上等不起
+    let resp = match agent.get(url).timeout(Duration::from_secs(10)).call() {
+        Ok(r) => r,
+        Err(e) => {
+            crate::logs::warn("download", format!("封面下载失败：{e}"));
+            return None;
+        }
+    };
+    if resp.status() != 200 {
+        crate::logs::warn("download", format!("封面返回 {}", resp.status()));
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if let Err(e) = resp.into_reader().read_to_end(&mut bytes) {
+        crate::logs::warn("download", format!("封面读取失败：{e}"));
+        return None;
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    // 扩展名按图片二进制定：Steam 的预览图地址带 `?imw=...` 查询串，光看 URL 猜不出来
+    match image_ext(&bytes) {
+        Some(ext) => Some((bytes, ext)),
+        None => {
+            crate::logs::warn(
+                "download",
+                format!("封面不是认得出的图片，跳过（{} 字节）", bytes.len()),
+            );
+            None
+        }
+    }
 }
 
 /// 把工坊封面图存进 MOD 目录，文件名用 `<stem>.<由二进制判断的扩展名>`。
@@ -3552,67 +3673,122 @@ pub fn save_cover(
     url: &str,
     dir: &Path,
     stem: &str,
+    allow_legacy: bool,
 ) -> AppResult<Option<String>> {
-    use std::io::Read;
+    let stem = safe_stem(stem);
 
-    // 文件名只用 id 那串数字/字母，别让奇怪的值带出路径
-    let stem: String = stem
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    let stem = if stem.is_empty() {
-        "addonimage".to_string()
-    } else {
-        stem
-    };
-
-    // 已有封面就别重复下载
-    if let Some(name) = existing_cover(dir, &stem) {
+    // 已有封面就别重复下载（工坊 MOD 传 `allow_legacy=false`：旧 addonimage 不算数）
+    if let Some(name) = existing_cover_with(dir, &stem, allow_legacy) {
+        // 手里已经有正经那张了，早年那张 `addonimage.*` 就是纯冗余，顺手清掉
+        drop_legacy_cover(dir, &stem);
         return Ok(Some(name));
     }
-    if url.trim().is_empty() {
-        return Ok(None);
-    }
-
-    let proxy = download_proxy(settings);
-    let agent = download_agent(proxy.as_deref())?;
-    crate::logs::net("download", format!("→ GET {url}（封面）"));
-    let resp = match agent.get(url).timeout(Duration::from_secs(20)).call() {
-        Ok(r) => r,
-        Err(e) => {
-            crate::logs::warn("download", format!("封面下载失败：{e}"));
-            return Ok(None);
-        }
-    };
-    if resp.status() != 200 {
-        crate::logs::warn("download", format!("封面返回 {}", resp.status()));
-        return Ok(None);
-    }
-    let mut bytes = Vec::new();
-    if let Err(e) = resp.into_reader().read_to_end(&mut bytes) {
-        crate::logs::warn("download", format!("封面读取失败：{e}"));
-        return Ok(None);
-    }
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    // 扩展名按图片二进制定：Steam 的预览图地址带 `?imw=...` 查询串，光看 URL 猜不出来
-    let Some(ext) = image_ext(&bytes) else {
-        crate::logs::warn(
-            "download",
-            format!("封面不是认得出的图片，跳过（{} 字节）", bytes.len()),
-        );
+    let Some((bytes, ext)) = fetch_image(url, settings) else {
         return Ok(None);
     };
     let name = format!("{stem}.{ext}");
     let path = dir.join(&name);
     std::fs::write(&path, &bytes)
         .map_err(|e| AppError::other(format!("写封面失败（{}）：{e}", path.display())))?;
+    // 顺手清掉早年的 `addonimage.*`，别让目录里并排放两张同图
+    drop_legacy_cover(dir, &stem);
     crate::logs::info(
         "download",
         format!("封面已保存：{name}（{} KB）", bytes.len() / 1024),
     );
     Ok(Some(name))
+}
+
+/// 「校验」时封面同步的四种结论。
+#[derive(Debug, Clone)]
+pub enum CoverSync {
+    /// 本地那张就是工坊现在这张（文件名）
+    Kept(String),
+    /// 字节不一样，已重下覆盖（文件名）
+    Updated(String),
+    /// 本地没有、这次也没下到
+    Missing,
+    /// 没有可用的预览图地址，什么都没做
+    Unavailable,
+}
+
+/// 比对工坊封面和本地那张，**不一样才重下覆盖**（校验第 3 步）。
+///
+/// 和 [`save_cover`] 的分工：那个是「本地没有就补一张」，只在文件缺失时联网；
+/// 这里每次都要确认本地那张是不是工坊现在这张——作者换了封面、或者本地那张还是
+/// 早年的 `addonimage.*`，光看「文件在不在」是看不出来的。
+///
+/// 省请求的办法是比**地址**：预览图 URL 里带着图在 CDN 上的内容哈希，地址没变就
+/// 说明图没变（`known_url` 传上次记下的那个）。地址变了才真去下一遍比字节——
+/// 这一趟是跨境请求，慢起来十几秒，不能每次校验都走。
+///
+/// 工坊 MOD 只认 `<id>.<ext>`：`addonimage.*` 是早年从 vpk 里抠出来的图，
+/// 拿它当「本地已有」会让每张封面都停在老版本上。
+pub fn sync_cover(
+    settings: &Settings,
+    url: &str,
+    known_url: Option<&str>,
+    dir: &Path,
+    stem: &str,
+) -> CoverSync {
+    let stem = safe_stem(stem);
+    let local = existing_cover_with(dir, &stem, false);
+    // 本地已经有 `<id>.<ext>` 了：早年的 `addonimage.*` 留着只会让人以为有两个封面
+    if local.is_some() {
+        drop_legacy_cover(dir, &stem);
+    }
+    // 没有预览图地址：什么都不做，本地有就用本地那张
+    if url.trim().is_empty() {
+        return match local {
+            Some(name) => CoverSync::Kept(name),
+            None => CoverSync::Unavailable,
+        };
+    }
+    // 地址没变且本地有图：就是同一张，连请求都不用发
+    if known_url.map(|k| k.trim() == url.trim()).unwrap_or(false) {
+        if let Some(name) = local.clone() {
+            return CoverSync::Kept(name);
+        }
+    }
+    let Some((bytes, ext)) = fetch_image(url, settings) else {
+        return match local {
+            Some(name) => CoverSync::Kept(name),
+            None => CoverSync::Missing,
+        };
+    };
+    // 同扩展名且字节完全一样：什么都不用做（本地读不出来也算不一样，重写一次更稳）
+    if let Some(name) = &local {
+        if name.eq_ignore_ascii_case(&format!("{stem}.{ext}"))
+            && std::fs::read(dir.join(name)).map(|old| old == bytes).unwrap_or(false)
+        {
+            return CoverSync::Kept(name.clone());
+        }
+    }
+
+    let name = format!("{stem}.{ext}");
+    if let Err(err) = std::fs::write(dir.join(&name), &bytes) {
+        crate::logs::warn("download", format!("写封面失败（{name}）：{err}"));
+        return match local {
+            Some(name) => CoverSync::Kept(name),
+            None => CoverSync::Missing,
+        };
+    }
+    // 换了格式（jpg → png）时同名其它扩展的旧图要删掉：`cover_candidates` 按扩展名
+    // 固定顺序找文件，老那张要是排在前面，界面还是显示旧封面。只动 `<stem>.<ext>` 这一族
+    for other in COVER_EXTS {
+        if other != ext {
+            let old = dir.join(format!("{stem}.{other}"));
+            if old.is_file() {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+    }
+    drop_legacy_cover(dir, &stem);
+    crate::logs::info(
+        "download",
+        format!("封面已更新：{name}（{} KB）", bytes.len() / 1024),
+    );
+    CoverSync::Updated(name)
 }
 
 /// 把源目录里的 vpk 复制进库。单个文件时统一命名成 `<id>.vpk`，便于识别来源。

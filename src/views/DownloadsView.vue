@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
+import { useVerify } from "@/composables/useVerify";
 import { ask } from "@/composables/useConfirm";
 import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
@@ -28,11 +29,24 @@ const {
 } = useDownloads();
 const { openAddonsDir, activeLibrary } = useLibrary();
 
+/** 全库校验不是下载任务（没有字节流、不能暂停），但同样是后台在跑，
+    所以单独一张卡片挂在本页最上面，和下载队列共用「进度条」这一套视觉。 */
+const {
+  visible: verifyVisible,
+  running: verifyRunning,
+  percent: verifyPercent,
+  cancelling: verifyCancelling,
+  init: initVerify,
+  cancel: cancelVerify,
+  dismiss: dismissVerify,
+} = useVerify();
+
 const clearing = ref(false);
 const bulkBusy = ref(false);
 
 onMounted(() => {
   void init();
+  void initVerify();
 });
 
 const stats = computed(() => {
@@ -482,6 +496,71 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 
     <!-- 任务区：标题和概况卡固定在上面，队列再长也只滚这一块 -->
     <div class="task-scroll">
+      <!-- 全库校验：从设置页点「校验全部 MOD」后出现在这里。
+           它不是下载任务（没有字节流、不能暂停），所以不进队列，单独一张卡。 -->
+      <section v-if="verifyVisible" class="verify card">
+        <div class="verify-head">
+          <span class="verify-mark"><Icon name="shield" :size="16" /></span>
+          <div class="verify-title">
+            <h3>全库校验</h3>
+            <span class="faint ellipsis">{{ verifyVisible.libraryName }}</span>
+          </div>
+          <span class="chip" :class="{ on: verifyRunning }">
+            {{
+              verifyRunning
+                ? verifyVisible.cancelling
+                  ? "正在停止"
+                  : "校验中"
+                : verifyVisible.status === "canceled"
+                  ? "已取消"
+                  : "已完成"
+            }}
+          </span>
+          <span v-if="verifyVisible.total" class="verify-count mono">
+            {{ verifyVisible.done }} / {{ verifyVisible.total }}
+          </span>
+          <div class="verify-actions">
+            <button
+              v-if="verifyRunning"
+              class="btn btn-ghost btn-sm"
+              :disabled="verifyCancelling"
+              title="当前这条跑完就停"
+              @click="cancelVerify"
+            >
+              <Icon name="x" :size="13" /> 停止
+            </button>
+            <button v-else class="btn btn-ghost btn-sm" title="只收起这张卡片，记录还在" @click="dismissVerify">
+              <Icon name="x" :size="13" /> 收起
+            </button>
+          </div>
+        </div>
+
+        <div class="track" :class="{ verifying: verifyRunning }">
+          <div class="track-fill" :style="{ width: `${verifyPercent}%` }" />
+        </div>
+
+        <div class="progress-line">
+          <span class="progress-text">{{ verifyVisible.message }}</span>
+          <span class="progress-num">{{ Math.round(verifyPercent) }}%</span>
+        </div>
+
+        <div class="verify-stats">
+          <span>成功 <strong>{{ verifyVisible.ok }}</strong></span>
+          <span v-if="verifyVisible.newer">
+            发现新版 <strong class="warn">{{ verifyVisible.newer }}</strong>
+          </span>
+          <span v-if="verifyVisible.covers">补封面 <strong>{{ verifyVisible.covers }}</strong></span>
+          <span v-if="verifyVisible.failed">
+            失败 <strong class="danger">{{ verifyVisible.failed }}</strong>
+          </span>
+        </div>
+
+        <!-- 失败明细只给前几条：这里是「哪里出问题了」的入口，不是错误日志 -->
+        <ul v-if="verifyVisible.errors.length" class="verify-errors">
+          <li v-for="item in verifyVisible.errors" :key="item">{{ item }}</li>
+        </ul>
+      </section>
+
       <!-- 空状态 -->
       <div v-if="!tasks.length" class="empty card">
         <span class="empty-mark"><Icon name="download" :size="24" /></span>
@@ -1246,6 +1325,90 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
    「还在从网上拉」和「已经下完、正在核对」两种等待 */
 .track.verifying .track-fill {
   background: var(--info-text);
+}
+
+/* ---------- 全库校验卡片 ---------- */
+/* 和下载任务共用进度条和时间轴那套写法，但它是「按条数」推进的，
+   没有缩略图、没有分块、不能暂停，所以不套 .task 的横向布局。 */
+.verify {
+  padding: 13px 16px 12px;
+  margin-bottom: 16px;
+}
+
+.verify-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.verify-mark {
+  display: flex;
+  color: var(--accent-text);
+}
+
+.verify-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.verify-title h3 {
+  font-size: 13.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.verify-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.verify-actions {
+  display: flex;
+  gap: 6px;
+  margin-left: 2px;
+}
+
+.verify-stats {
+  display: flex;
+  gap: 14px;
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.verify-stats strong {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.verify-stats strong.warn {
+  color: var(--warn-text);
+}
+
+.verify-stats strong.danger {
+  color: var(--danger-text);
+}
+
+.verify-errors {
+  margin-top: 8px;
+  padding: 8px 10px;
+  max-height: 110px;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.verify-errors li {
+  list-style: none;
+  word-break: break-word;
 }
 
 /* ---------- 多线程分段进度条 ----------

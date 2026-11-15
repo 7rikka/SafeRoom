@@ -11,6 +11,8 @@ import UpdateModsDialog from "@/components/UpdateModsDialog.vue";
 import GroupCard from "@/components/GroupCard.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { useLibrary } from "@/composables/useLibrary";
+import { useConflicts } from "@/composables/useConflicts";
+import { useVerifyOne } from "@/composables/useVerifyOne";
 import { usePrefs } from "@/composables/usePrefs";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
@@ -27,6 +29,8 @@ const emit = defineEmits<{
 }>();
 
 const toast = useToast();
+/** 右下角那块进度浮层（单条 / 多条校验共用同一份） */
+const hud = useVerifyOne();
 
 const {
   mods,
@@ -81,9 +85,27 @@ const {
 } = useLibrary();
 
 const { viewMode, viewModes, setViewMode } = usePrefs();
+const { detect: detectConflicts, running: conflictsRunning } = useConflicts();
 const showWarnings = ref(false);
 /** MOD 清单弹窗（多套清单 + 二维码分享） */
 const showLists = ref(false);
+
+/**
+ * 按加载优先级检测路径冲突：抽屉挂在 `App.vue` 上（库页和清单对话框共用一份状态）。
+ * 只需要库 id，范围由后端按「已启用 + priority_rank」自己排。
+ */
+async function checkConflicts() {
+  const lib = activeLibrary.value;
+  if (!lib) {
+    toast.info("先选一个 MOD 库");
+    return;
+  }
+  if (!enabledCount.value) {
+    toast.info("这个库里没有已启用的 MOD");
+    return;
+  }
+  await detectConflicts({ libraryId: lib.id });
+}
 
 /* ---------------- 库内文件夹（虚拟分组） ---------------- */
 
@@ -680,8 +702,8 @@ function listItems(targets: ModEntry[]): ContextMenuItem[] {
 const verifying = ref<string[]>([]);
 
 /**
- * 「校验」：重新解析 vpk、用工坊最新数据刷新 meta.json、有新版就丢进下载队列
- * （旧版由下载器改名成 `_v1` 留档）、重算 sha1、并解包记下包内所有路径。
+ * 「校验」：查工坊（接口 + 网页中文简介）→ 检查更新（有新版就下完再往下走）→
+ * 比对封面（不一样才换）→ 解析包结构 → 算 sha1 → 全部成功后写 meta.json。
  *
  * 多选时逐个来：每个都要打一次接口、可能还要读几百 MB 的包，并发只会互相拖慢，
  * 也更容易被 Steam 那边限流。
@@ -691,37 +713,61 @@ async function verifyMods(targets: ModEntry[]) {
   if (!list.length) return;
   verifying.value = [...verifying.value, ...list.map((m) => m.fileName)];
   const many = list.length > 1;
-  toast.info(many ? `正在校验 ${list.length} 个 MOD…` : `正在校验：${displayTitle(list[0])}…`);
+  // 进度交给右下角浮层：查工坊 → 检查更新 → 比对封面 → 解析包 → 路径 → sha1，
+  // 每一步都有名字和百分比，比一句「正在校验…」的 toast 有信息量得多
+  hud.begin(list.length);
 
   let newerCount = 0;
   const failed: string[] = [];
   try {
     for (const mod of list) {
+      const name = displayTitle(mod);
+      hud.mark(mod.fileName, name);
       try {
         const rep = await api.modVerify(mod.fileName, activeLibrary.value?.id);
-        if (rep.newer) {
+        const bits: string[] = [
+          rep.sha1 ? `sha1 ${rep.sha1.slice(0, 10)}…` : "sha1 算不出来",
+        ];
+        if (rep.fileCount) bits.push(`包内 ${rep.fileCount} 个路径`);
+        if (rep.contentChanged) bits.push("本地内容有变化");
+        // updated 和 newer 分开看：前者是「新版已经落盘、后面的结果都是新版的」，
+        // 后者只是「工坊上有更新的」，下载可能是失败或没等到
+        if (rep.updated) {
+          bits.push("已更新到最新版");
+        } else if (rep.newer) {
+          bits.push(rep.queued ? "发现新版，下载没完成" : "发现新版，已加入下载");
+        } else {
+          bits.push(rep.remoteUpdated ? "已是最新" : "无工坊来源");
+        }
+        hud.settle(mod.fileName, "done", bits.join(" · "), { title: rep.title || name });
+
+        if (rep.updated) {
+          newerCount += 1;
+          if (!many) toast.success(`已更新到最新版：${rep.title}（旧版留成 _v1）`);
+        } else if (rep.newer) {
           newerCount += 1;
           if (!many) {
             toast.info(
               rep.queued
-                ? `发现新版：${rep.title}（已加入下载，旧版会留成 _v1）`
+                ? `发现新版：${rep.title}（下载没完成，可在下载列表里看）`
                 : `发现新版：${rep.title}（这条已经在下载队列里了）`,
             );
           }
         } else if (!many) {
-          const bits = [`sha1 ${rep.sha1 ? `${rep.sha1.slice(0, 10)}…` : "算不出来"}`];
-          if (rep.fileCount) bits.push(`包内 ${rep.fileCount} 个路径`);
-          if (rep.contentChanged) bits.push("本地内容有变化");
-          bits.push(rep.remoteUpdated ? "已是最新" : "无工坊来源");
           toast.success(`校验完成：${rep.title} · ${bits.join(" · ")}`);
         }
         if (!many && rep.note) toast.info(rep.note);
       } catch (err) {
-        failed.push(displayTitle(mod));
-        if (!many) toast.error(`${displayTitle(mod)}：${String((err as Error)?.message ?? err)}`);
+        const message = String((err as Error)?.message ?? err);
+        failed.push(name);
+        hud.settle(mod.fileName, "failed", message, { title: name });
+        if (!many) toast.error(`${name}：${message}`);
+      } finally {
+        hud.advance();
       }
     }
   } finally {
+    hud.end();
     verifying.value = verifying.value.filter((f) => !list.some((m) => m.fileName === f));
     // 标题 / 标签 / sha1 / 多版本都可能变了，重扫一次让列表跟上
     await refresh();
@@ -729,7 +775,7 @@ async function verifyMods(targets: ModEntry[]) {
 
   if (many) {
     if (newerCount) {
-      toast.info(`${list.length} 个 MOD 校验完成，${newerCount} 个发现新版（已加入下载）`);
+      toast.info(`${list.length} 个 MOD 校验完成，${newerCount} 个有新版（已更新或加入下载）`);
     } else if (failed.length !== list.length) {
       toast.success(`${list.length} 个 MOD 校验完成`);
     }
@@ -1238,6 +1284,19 @@ async function onDelete(mod: ModEntry) {
         <button class="btn btn-sm" title="MOD 清单：把常一起用的 MOD 归到一块，可分享" @click="showLists = true">
           <Icon name="list" :size="13" />
           清单
+        </button>
+
+        <button
+          class="btn btn-sm"
+          :title="
+            conflictsRunning
+              ? '检测还在跑，点开看进度'
+              : '按加载顺序检测路径冲突：先加载的 MOD 先占用包内路径，后面带的同名路径不生效'
+          "
+          @click="checkConflicts()"
+        >
+          <Icon name="alert" :size="13" />
+          {{ conflictsRunning ? "检测中…" : "冲突检测" }}
         </button>
 
         <div class="view-switch" role="group" aria-label="显示方式">

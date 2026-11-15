@@ -10,6 +10,7 @@ import { ask } from "@/composables/useConfirm";
 import { THEMES, useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
 import { useUpdate } from "@/composables/useUpdate";
+import { useVerify } from "@/composables/useVerify";
 import {
   LAUNCH_ARGS,
   LAUNCH_GROUPS,
@@ -26,7 +27,10 @@ import { SERVER_REGIONS } from "@/regions";
 import type { DeeplinkStatus, Library } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
-const emit = defineEmits<{ (e: "create-library"): void }>();
+const emit = defineEmits<{
+  (e: "create-library"): void;
+  (e: "goto", view: "downloads"): void;
+}>();
 
 const toast = useToast();
 
@@ -332,6 +336,46 @@ const metaBusy = ref(false);
 const metaText = ref("");
 const metaResult = ref<string | null>(null);
 
+/* 全库校验：跑在后端，进度推给「下载」页，这里只做入口 + 一眼可见的状态 */
+const {
+  job: verifyJob,
+  running: verifyRunning,
+  percent: verifyPercent,
+  starting: verifyStarting,
+  cancelling: verifyCancelling,
+  init: initVerify,
+  start: startVerify,
+  cancel: cancelVerify,
+} = useVerify();
+
+/**
+ * 开始全库校验并跳到下载页：那里才有完整的进度卡片和失败明细。
+ *
+ * 先问一次：几千个 MOD 要跑很久（每条都要联网 + 读整份 vpk），还可能有新版
+ * 自动进下载队列，误点的代价不小。
+ */
+async function onVerifyAll() {
+  const lib = activeLibrary.value;
+  if (!lib) return;
+  const count = mods.value.length;
+  const ok = await ask({
+    title: "校验整个库？",
+    message: `会对「${lib.name}」里的 ${count} 个 MOD 逐个校验。`,
+    detail:
+      "每个都要联网查工坊、读一遍 vpk（算 sha1 + 记录包内路径）。" +
+      "发现新版会自动加入下载队列，旧文件留成 _v1.vpk。中途可以在「下载」页停止。",
+    confirmText: "开始校验",
+    cancelText: "取消",
+  });
+  if (!ok) return;
+  const state = await startVerify(lib.id);
+  if (state) emit("goto", "downloads");
+}
+
+async function onVerifyCancel() {
+  await cancelVerify();
+}
+
 /** 换标签来源：顺手清掉旧的标签筛选（那套标签在新来源里多半不存在） */
 async function setTagSource(next: "workshop" | "content") {
   if (tagSource.value === next) return;
@@ -461,6 +505,8 @@ const downloadEgress = computed(() =>
 
 onMounted(async () => {
   void loadDeeplink();
+  // 校验可能在别的页面就已经开跑了，这里拿一次当前状态，卡片不至于空着
+  void initVerify();
   try {
     systemProxy.value = await api.detectProxy();
   } catch {
@@ -1082,6 +1128,100 @@ async function onLaunchGame() {
             />
           </div>
         </div>
+      </div>
+
+      <!-- MOD 校验 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="shield" :size="16" />
+            <h2>MOD 校验</h2>
+          </div>
+          <span v-if="verifyRunning" class="chip on">校验中</span>
+          <span v-else-if="verifyJob" class="chip">
+            {{ verifyJob.status === "canceled" ? "上次已取消" : "上次已完成" }}
+          </span>
+        </div>
+
+        <div class="check-layout">
+          <div class="check-action">
+            <div class="row">
+              <button
+                class="btn"
+                :disabled="verifyStarting || verifyRunning || !activeLibrary"
+                :title="activeLibrary ? `校验「${activeLibrary.name}」里的全部 MOD` : '先选一个库'"
+                @click="onVerifyAll"
+              >
+                <Icon name="shield" :size="14" />
+                {{ verifyRunning ? "校验中…" : "校验全部 MOD" }}
+              </button>
+              <button
+                v-if="verifyRunning"
+                class="btn btn-ghost"
+                :disabled="verifyCancelling"
+                title="当前这条跑完就停"
+                @click="onVerifyCancel"
+              >
+                <Icon name="x" :size="14" /> 停止
+              </button>
+              <button
+                v-else-if="verifyJob"
+                class="link"
+                title="进度卡片和历史明细在「下载」页"
+                @click="emit('goto', 'downloads')"
+              >
+                查看结果
+              </button>
+            </div>
+
+            <div v-if="verifyRunning" class="check-track">
+              <span :style="{ width: `${verifyPercent}%` }" />
+            </div>
+            <p v-if="verifyRunning" class="check-live">
+              <template v-if="verifyJob?.total">
+                {{ verifyJob.done }} / {{ verifyJob.total }}
+              </template>
+              <template v-else>正在清点库里的 MOD…</template>
+              <span v-if="verifyJob?.current" class="ellipsis"> · {{ verifyJob.current }}</span>
+            </p>
+            <p v-else-if="verifyJob" class="note">{{ verifyJob.message }}</p>
+            <p v-else class="note faint">还没跑过。</p>
+          </div>
+
+          <div class="check-detail">
+            <p class="note">
+              对<strong>当前库</strong>里的每个 MOD 依次执行下面这些操作
+              （和右键「校验」是同一套逻辑，只是不用一个个点）：
+            </p>
+            <ul class="check-list">
+              <li>
+                <b>重新解析 vpk</b> — 直接读文件、不用扫描缓存，包坏了或被手动换过能当场发现。
+              </li>
+              <li>
+                <b>刷新工坊数据</b> — 标题、订阅/收藏数、标签、直链、更新时间按接口重写进
+                <code class="mono">meta.json</code>。
+              </li>
+              <li>
+                <b>比对版本</b> — 工坊有新版就自动加入下载队列，旧文件留成
+                <code class="mono">_v1.vpk</code> 备查。
+              </li>
+              <li><b>重算 sha1</b> — 和上次记录的比较，内容被覆盖过会标出来。</li>
+              <li>
+                <b>记录包内路径</b> — 只读目录树、不解压，之后查重和比对两版差异不用再打开 vpk。
+              </li>
+              <li>
+                <b>补封面</b> — 本地缺封面且工坊给了预览图时，按
+                <code class="mono">&lt;MOD id&gt;.jpg</code> 补一张。
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <p class="note faint">
+          每条都要联网查工坊 + 读整份 vpk，几千个 MOD 会连着跑一阵；中途可以停止（等手上这条跑完）。
+          进度、失败明细和「发现新版」的下载都显示在「下载」页。
+          游戏库的 MOD 平铺存放、没有各自的 <code class="mono">meta.json</code>，这类库只记 sha1 与封面。
+        </p>
       </div>
 
       <!-- 网络代理 -->
@@ -2878,5 +3018,71 @@ code.mono {
 /* 成对参数的后半截（-noborder / -h）：说明已经并进上一条，别再给一整段 */
 .arg-row.secondary {
   opacity: 0.78;
+}
+
+/* ---------- MOD 校验 ---------- */
+
+/* 左边是动作 + 实时进度，右边是「这一趟到底会做什么」。
+   两栏各自有 min-width，窄窗口下自动堆成上下两块。 */
+.check-layout {
+  display: flex;
+  gap: 22px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.check-action {
+  flex: 1 1 210px;
+  min-width: 190px;
+}
+
+.check-detail {
+  flex: 2 1 400px;
+  min-width: 260px;
+}
+
+.check-detail .note {
+  margin-bottom: 6px;
+}
+
+.check-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-3);
+}
+
+.check-list b {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.check-track {
+  margin-top: 10px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.check-track span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent-grad);
+  transition: width 0.3s ease;
+}
+
+.check-live {
+  display: flex;
+  min-width: 0;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
 }
 </style>

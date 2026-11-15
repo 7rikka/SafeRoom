@@ -6,15 +6,21 @@ use tauri::{AppHandle, Manager};
 use crate::downloads::DownloadManager;
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
+use crate::conflict_job::ConflictJob;
+use crate::verify_job::VerifyJob;
 
 /// 旧的应用标识（曾用项目名），配置还留在 `%APPDATA%\<旧标识>` 里。
 const LEGACY_IDENTIFIER: &str = "com.l4d2.modmanager";
 
-/// 全局共享状态：配置 + 配置落盘路径 + 下载队列。
+/// 全局共享状态：配置 + 配置落盘路径 + 下载队列 + 全库校验任务 + 冲突检测任务。
 pub struct AppState {
     settings: Mutex<Settings>,
     config_path: PathBuf,
     pub downloads: DownloadManager,
+    /// 全库校验的状态机（同一时间只跑一轮）
+    pub verify: VerifyJob,
+    /// 包内路径冲突检测的状态机（同一时间只跑一轮）
+    pub conflicts: ConflictJob,
 }
 
 impl AppState {
@@ -38,6 +44,8 @@ impl AppState {
             settings: Mutex::new(settings),
             config_path,
             downloads,
+            verify: VerifyJob::default(),
+            conflicts: ConflictJob::default(),
         }
     }
 

@@ -2,6 +2,7 @@ import type {
   AuthorEntry,
   AuthorFillResult,
   Bootstrap,
+  ConflictJobState,
   DebugLogLine,
   DownloadTask,
   DownloadStrategy,
@@ -43,6 +44,7 @@ import type {
   VtfPreview,
   VtfSource,
   VerifyReport,
+  VerifyJobState,
   WorkshopCollection,
   WorkshopItem,
   WorkshopLookup,
@@ -877,11 +879,171 @@ export const mockApi = {
       remoteUpdated: 0,
       knownUpdated: null,
       newer: false,
+      updated: false,
       queued: false,
       parseError: null,
       fileCount: 0,
+      coverFilled: false,
       note: "演示模式不校验",
     };
+  },
+
+  /** 演示模式：不真跑，直接给一份「刚做完」的结果，界面能看出卡片长什么样 */
+  async verifyAllStart(): Promise<VerifyJobState> {
+    await delay(300);
+    const now = Date.now();
+    return {
+      id: `verify-${now}`,
+      libraryId: "mock",
+      libraryName: "示例库",
+      status: "done",
+      total: 12,
+      done: 12,
+      percent: 100,
+      current: "",
+      message: "校验了 12/12 个 MOD · 2 个发现新版（已加入下载） · 补下 3 张封面",
+      ok: 12,
+      newer: 2,
+      covers: 3,
+      failed: 0,
+      errors: [],
+      startedAt: now - 42_000,
+      finishedAt: now,
+      cancelling: false,
+    };
+  },
+
+  async verifyAllState(): Promise<VerifyJobState | null> {
+    return null;
+  },
+
+  async verifyAllCancel(): Promise<boolean> {
+    return false;
+  },
+
+  /** 演示模式：给一份「有 3 组冲突」的假报告，界面能看到可视化的样子 */
+  async conflictStart(listName: string | null): Promise<ConflictJobState> {
+    await delay(400);
+    const now = Date.now();
+    const files = [
+      "models/infected/charger.mdl",
+      "materials/models/infected/charger/charger.vmt",
+      "sound/npc/charger/scream.wav",
+      "scripts/npc_sounds_charger.txt",
+      "materials/hud/hud_icons.vtf",
+    ];
+    return {
+      id: `conflict-${now}`,
+      libraryId: "mock",
+      libraryName: "示例库",
+      scope: listName ? "list" : "library",
+      scopeName: listName ?? "",
+      status: "done",
+      phase: "done",
+      total: 4,
+      done: 4,
+      percent: 100,
+      current: "",
+      message: "4 个 MOD 里有 3 个撞车，8 条路径被覆盖",
+      indexed: 2,
+      report: {
+        libraryId: "mock",
+        libraryName: "示例库",
+        scope: listName ? "list" : "library",
+        scopeName: listName ?? "",
+        mods: [
+          {
+            file: "1001.vpk",
+            title: "装甲泰坦 (Charger)",
+            rank: 1,
+            files: 17,
+            lost: 0,
+            won: 5,
+            dup: 0,
+            indexed: true,
+          },
+          {
+            file: "1002.vpk",
+            title: "Charger 音效重制",
+            rank: 2,
+            files: 42,
+            lost: 3,
+            won: 2,
+            dup: 0,
+            indexed: true,
+          },
+          {
+            file: "1003.vpk",
+            title: "HUD 清爽版",
+            rank: 3,
+            files: 9,
+            lost: 2,
+            won: 1,
+            dup: 0,
+            indexed: true,
+          },
+          {
+            file: "1004.vpk",
+            title: "Rochelle 米卡莎",
+            rank: 4,
+            files: 52,
+            lost: 3,
+            won: 0,
+            dup: 0,
+            indexed: true,
+          },
+        ],
+        pairs: [
+          {
+            winner: 0,
+            loser: 1,
+            count: 3,
+            samples: files.slice(0, 3),
+          },
+          {
+            winner: 0,
+            loser: 3,
+            count: 3,
+            samples: files.slice(0, 3),
+          },
+          {
+            winner: 2,
+            loser: 3,
+            count: 2,
+            samples: files.slice(3),
+          },
+        ],
+        dirs: [
+          { dir: "models/infected", count: 3 },
+          { dir: "materials/models/infected", count: 3 },
+          { dir: "sound/npc/charger", count: 1 },
+          { dir: "materials/hud", count: 1 },
+        ],
+        totalPaths: 120,
+        uniquePaths: 108,
+        conflictEntries: 8,
+        conflictPaths: 6,
+        duplicateEntries: 12,
+        conflictedMods: 3,
+        noIndex: 0,
+        pairsTruncated: false,
+        missingFiles: [],
+        notes: [],
+        elapsedMs: 1500,
+        builtAt: now,
+      },
+      startedAt: now - 1500,
+      finishedAt: now,
+      cancelling: false,
+    };
+  },
+
+  async conflictState(): Promise<ConflictJobState | null> {
+    return null;
+  },
+
+  async conflictCancel(): Promise<boolean> {
+    return false;
   },
 
   async normalizeMeta(): Promise<MetaNormalizeReport> {

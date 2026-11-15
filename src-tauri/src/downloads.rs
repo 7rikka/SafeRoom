@@ -354,6 +354,14 @@ impl DownloadManager {
             .collect()
     }
 
+    /// 按 key 取一条任务快照。
+    ///
+    /// 校验单条时用它轮询「新版下完了没有」：校验必须跑在更新后的文件上，
+    /// 所以那一步会一直等到这条任务收尾（`done` / `error` / `canceled`）。
+    pub fn get(&self, key: &str) -> Option<DownloadTask> {
+        self.tasks.lock().ok()?.iter().find(|t| t.key == key).cloned()
+    }
+
     /// 某个库里是否还有正在跑（或排队）的下载。删除 MOD 前用它挡一下，
     /// 避免把正在写入的临时文件一起删了。
     pub fn has_active_in(&self, library_id: &str) -> bool {
@@ -1158,7 +1166,7 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         // 记住真正落盘的文件名——下面写 meta.json 时用它，不能靠猜。
         let saved_cover = match task.thumb.as_deref() {
             Some(thumb) => {
-                match workshop::save_cover(&settings, thumb, &cover_dir, &task.workshop_id) {
+                match workshop::save_cover(&settings, thumb, &cover_dir, &task.workshop_id, true) {
                     Ok(name) => name,
                     Err(err) => {
                         crate::logs::warn("download", format!("封面保存失败：{err}"));

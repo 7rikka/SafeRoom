@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import AppSidebar from "@/components/AppSidebar.vue";
 import ApplyListDialog from "@/components/ApplyListDialog.vue";
+import ConflictDrawer from "@/components/ConflictDrawer.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import DropImport from "@/components/DropImport.vue";
 import PromptDialog from "@/components/PromptDialog.vue";
@@ -10,6 +11,7 @@ import ModDetailDrawer from "@/components/ModDetailDrawer.vue";
 import ToastHost from "@/components/ToastHost.vue";
 import UpdateBanner from "@/components/UpdateBanner.vue";
 import UpdateDialog from "@/components/UpdateDialog.vue";
+import VerifyHud from "@/components/VerifyHud.vue";
 import { api, onDeeplink } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
@@ -271,7 +273,11 @@ function openVpkFromDetail(path: string) {
         />
       </Transition>
       <Transition name="page" :css="motion">
-        <SettingsView v-show="view === 'settings'" @create-library="showCreateLibrary = true" />
+        <SettingsView
+          v-show="view === 'settings'"
+          @create-library="showCreateLibrary = true"
+          @goto="navigate"
+        />
       </Transition>
     </main>
 
@@ -292,10 +298,14 @@ function openVpkFromDetail(path: string) {
 
     <DropImport />
     <ApplyListDialog />
+    <!-- 冲突检测抽屉：库页和清单对话框共用一份状态，所以挂在这里 -->
+    <ConflictDrawer />
     <UpdateDialog />
     <UpdateBanner />
     <ConfirmDialog />
     <PromptDialog />
+    <!-- 单条校验的阶段性进度：右下角浮层，任何页面都看得到 -->
+    <VerifyHud />
     <ToastHost />
   </div>
 </template>

@@ -1,5 +1,6 @@
 mod authors;
 mod commands;
+mod conflict_job;
 mod content_tags;
 mod debug_window;
 mod link_helper;
@@ -16,6 +17,7 @@ mod lists;
 mod logs;
 mod mods_meta;
 mod notify;
+mod one_verify;
 mod servers;
 mod settings;
 mod spray;
@@ -23,6 +25,7 @@ mod state;
 mod tray;
 mod ua;
 mod vtf;
+mod verify_job;
 mod workshop;
 
 pub use error::{AppError, AppResult};
@@ -176,6 +179,7 @@ pub fn run_with(initial: Option<String>) {
             commands::cleanup_parts,
             commands::mod_set_enabled,
             commands::mod_image,
+            commands::mod_cover_fetch,
             commands::mod_detail,
             commands::mod_analyze,
             commands::mod_rename,
@@ -204,6 +208,12 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_meta_read,
             commands::mod_meta_raw,
             commands::mod_verify,
+            commands::verify_all_start,
+            commands::verify_all_state,
+            commands::verify_all_cancel,
+            commands::conflict_start,
+            commands::conflict_state,
+            commands::conflict_cancel,
             commands::mods_meta_normalize,
             commands::server_blocks_set,
             commands::server_via_proxy_set,

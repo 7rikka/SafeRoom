@@ -1,13 +1,18 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useToast } from "@/composables/useToast";
+import { useVerifyOne } from "@/composables/useVerifyOne";
 
 const { toasts, dismiss } = useToast();
+// 校验浮层也贴在右下角：它出现时 toast 让上去，别叠成一团
+const { hudHeight } = useVerifyOne();
+const bottom = computed(() => (hudHeight.value ? `${18 + hudHeight.value + 8}px` : "18px"));
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="toast-host">
+    <div class="toast-host" :style="{ bottom }">
       <TransitionGroup name="toast">
         <div v-for="t in toasts" :key="t.id" class="toast" :class="t.type" @click="dismiss(t.id)">
           <Icon
@@ -32,6 +37,7 @@ const { toasts, dismiss } = useToast();
   gap: 8px;
   align-items: flex-end;
   pointer-events: none;
+  transition: bottom 0.2s ease;
 }
 
 .toast {

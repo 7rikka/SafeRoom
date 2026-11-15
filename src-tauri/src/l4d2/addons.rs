@@ -1460,8 +1460,22 @@ pub fn now_millis() -> u64 {
 /// 这是 MOD 的**内容身份**：文件名会变（`_v1` 后缀、手动改名），addoninfo 里的
 /// version 作者常常不写或写得随意，只有哈希能回答「这两个文件是不是同一份东西」。
 pub fn file_sha1(path: &Path) -> AppResult<String> {
+    file_sha1_with_progress(path, |_, _| {})
+}
+
+/// 同 `file_sha1`，额外按块回报 `(已读字节, 总字节)`。
+///
+/// 校验单条时这是**唯一**一段能给出真实比例的耗时（其余步骤都是「开个文件、
+/// 解析个头」级别），所以进度浮层靠它把 47% 那一段撑住，不然几 GB 的整合包
+/// 会在最后卡住十几秒。
+pub fn file_sha1_with_progress<F>(path: &Path, mut on_progress: F) -> AppResult<String>
+where
+    F: FnMut(u64, u64),
+{
     use std::io::Read;
 
+    let total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let mut done: u64 = 0;
     let mut file = std::fs::File::open(path)
         .map_err(|e| AppError::other(format!("打不开文件，没法算 sha1：{e}")))?;
     let mut hasher = crate::update::Sha1::new();
@@ -1474,6 +1488,10 @@ pub fn file_sha1(path: &Path) -> AppResult<String> {
             break;
         }
         hasher.update(&buffer[..read]);
+        done += read as u64;
+        if total > 0 {
+            on_progress(done, total);
+        }
     }
     Ok(hasher.finish_hex())
 }
