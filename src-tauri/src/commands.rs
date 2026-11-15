@@ -2866,6 +2866,225 @@ pub fn debug_export(app: AppHandle, file_name: String, content: String) -> AppRe
     Ok(target.to_string_lossy().to_string())
 }
 
+/* ---------------- 调试：所有缓存 ---------------- */
+
+/// 「全部缓存」面板里的一行。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheItem {
+    /// 稳定标识（前端排序、定位用）
+    pub key: String,
+    pub label: String,
+    /// 这份缓存是干什么的
+    pub note: String,
+    pub path: String,
+    pub exists: bool,
+    pub size: u64,
+    /// 修改时间（毫秒，0 = 文件不存在）
+    pub mtime: u64,
+    /// 条目数；没有「条」这个概念的给 null
+    pub entries: Option<u64>,
+    /// 额外信息，目前是内置的版本号（`v8` 之类）
+    pub extra: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryCache {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheReport {
+    pub library: String,
+    pub library_dir: String,
+    pub config_dir: String,
+    /// 所有缓存文件加起来占多少字节
+    pub total_size: u64,
+    pub items: Vec<CacheItem>,
+    /// 只在内存里的那几份（进程退出就没了）
+    pub memory: Vec<MemoryCache>,
+}
+
+/// 数一份 JSON 的条目：依次试几个键（对象取键数、数组取长度），都没有就按顶层对象算。
+fn json_len(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        match value.get(*key) {
+            Some(serde_json::Value::Object(map)) => return Some(map.len() as u64),
+            Some(serde_json::Value::Array(list)) => return Some(list.len() as u64),
+            _ => {}
+        }
+    }
+    value.as_object().map(|m| m.len() as u64)
+}
+
+/// 把程序里所有落盘的状态 / 缓存摊开给调试窗口看。
+///
+/// 排查「为什么列表里没有作者」「为什么标签不对」这类问题时，第一件事就是确认
+/// 到底是哪个文件在起作用、它多大、多久没更新了。这些都是本地文件，读一遍几百毫秒。
+#[tauri::command]
+pub fn debug_caches(app: AppHandle, state: State<'_, AppState>) -> AppResult<CacheReport> {
+    let settings = state.settings()?;
+    let config_dir = app
+        .path()
+        .app_config_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let ctx = libraries::open(&settings, None).ok();
+    let lib_state = ctx.as_ref().map(|c| crate::mods_meta::state_dir(&c.mods_dir));
+
+    let mut items: Vec<CacheItem> = Vec::new();
+    let mut probe = |key: &str,
+                     label: &str,
+                     note: &str,
+                     path: Option<PathBuf>,
+                     keys: &[&str]| {
+        let Some(path) = path else { return };
+        let meta = std::fs::metadata(&path).ok();
+        let exists = meta.is_some();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let parsed = if exists && !keys.is_empty() {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| {
+                    serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok()
+                })
+        } else {
+            None
+        };
+        let entries = parsed.as_ref().and_then(|v| json_len(v, keys));
+        // 带 `version` 字段的文件（扫描缓存）顺手把版本号报出来：它决定老缓存整不整体作废
+        let extra = parsed
+            .as_ref()
+            .and_then(|v| v.get("version"))
+            .and_then(|v| v.as_u64())
+            .map(|v| format!("v{v}"))
+            .unwrap_or_default();
+
+        items.push(CacheItem {
+            key: key.to_string(),
+            label: label.to_string(),
+            note: note.to_string(),
+            path: path.display().to_string(),
+            exists,
+            size,
+            mtime,
+            entries,
+            extra,
+        });
+    };
+
+    probe(
+        "settings",
+        "设置",
+        "外观、安装方式、代理、库列表——这个丢了才是真的丢",
+        Some(config_dir.join("settings.json")),
+        &[],
+    );
+    probe(
+        "downloads",
+        "下载记录",
+        "任务列表与历史（进度不写盘，重启未完成的标记为已取消）",
+        Some(config_dir.join("downloads.json")),
+        &["tasks"],
+    );
+    probe(
+        "authors",
+        "作者昵称",
+        "作者 SteamID64 → 昵称，工坊网页抓到后存这里",
+        lib_state.as_ref().map(|d| d.join("author-cache.json")),
+        &["authors"],
+    );
+    probe(
+        "folder-state",
+        "启用状态",
+        "自建库的「哪个 MOD 勾上了」，游戏库看 addonlist.txt",
+        lib_state.as_ref().map(|d| d.join("state.json")),
+        &["enabled"],
+    );
+    probe(
+        "mods",
+        "自定义名称 / 顺序",
+        "重命名、加载优先级、老版本存这里的拆包分析",
+        lib_state.as_ref().map(|d| d.join("mods.json")),
+        &["mods"],
+    );
+    probe(
+        "scan",
+        "扫描缓存",
+        "每个 vpk 的解析结果（文件数、addoninfo、内容标签），文件没变就直接复用",
+        lib_state.as_ref().map(|d| d.join("scan-cache.json")),
+        &["entries"],
+    );
+    probe(
+        "path-index",
+        "路径冲突索引",
+        "包内路径 → 占用它的 MOD，用来算覆盖关系",
+        lib_state.as_ref().map(|d| d.join("path-index.json")),
+        &["mods"],
+    );
+    probe(
+        "lists",
+        "应用清单",
+        "清单本身和清单里的条目",
+        lib_state.as_ref().map(|d| d.join("lists.json")),
+        &["lists"],
+    );
+    probe(
+        "folders",
+        "分组",
+        "虚拟分组（不建子目录，只记归属）",
+        lib_state.as_ref().map(|d| d.join("folders.json")),
+        &["folders"],
+    );
+    probe(
+        "groups",
+        "多版本组",
+        "同一个 MOD 的不同版本之间的从属关系",
+        lib_state.as_ref().map(|d| d.join("groups.json")),
+        &["groups"],
+    );
+
+    let memory = vec![
+        MemoryCache {
+            label: "作者昵称表".into(),
+            value: format!("{} 条（上面那个文件的常驻副本）", crate::authors::all().len()),
+        },
+        MemoryCache {
+            label: "工坊网页简介".into(),
+            value: format!("{} 条（10 分钟过期，最多 64 条）", workshop::desc_cache_len()),
+        },
+        MemoryCache {
+            label: "后台日志".into(),
+            value: format!("{} / {} 条（环形缓冲）", logs::count(), logs::capacity()),
+        },
+    ];
+
+    let total_size = items.iter().filter(|i| i.exists).map(|i| i.size).sum();
+    Ok(CacheReport {
+        library: ctx
+            .as_ref()
+            .map(|c| c.entry.name.clone())
+            .unwrap_or_else(|| "（还没有库）".to_string()),
+        library_dir: ctx
+            .as_ref()
+            .map(|c| c.mods_dir.display().to_string())
+            .unwrap_or_default(),
+        config_dir: config_dir.display().to_string(),
+        total_size,
+        items,
+        memory,
+    })
+}
+
 /// 测试 Steam 接口连通性（用于验证代理是否生效）。
 #[tauri::command]
 pub async fn network_probe(state: State<'_, AppState>) -> AppResult<workshop::ProbeResult> {

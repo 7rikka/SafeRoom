@@ -783,6 +783,36 @@ export interface AuthorFillResult {
   failed: number;
 }
 
+/** 调试窗口「全部缓存」里的一行：一个落盘文件 */
+export interface CacheItem {
+  key: string;
+  label: string;
+  note: string;
+  path: string;
+  exists: boolean;
+  size: number;
+  /** 修改时间（毫秒，0 = 文件不存在） */
+  mtime: number;
+  entries: number | null;
+  /** 文件里记的版本号（`v8` 之类），没有就是空串 */
+  extra: string;
+}
+
+/** 只在内存里、进程退出就没的那几份 */
+export interface MemoryCache {
+  label: string;
+  value: string;
+}
+
+export interface CacheReport {
+  library: string;
+  libraryDir: string;
+  configDir: string;
+  totalSize: number;
+  items: CacheItem[];
+  memory: MemoryCache[];
+}
+
 export interface WorkshopItem {
   id: string;
   title: string;

@@ -1,6 +1,7 @@
 import type {
   AuthorEntry,
   AuthorFillResult,
+  CacheReport,
   Bootstrap,
   ConflictJobState,
   DebugLogLine,
@@ -2085,5 +2086,57 @@ export const mockApi = {
   async authorsFill(_ids: string[]): Promise<AuthorFillResult> {
     await delay(80);
     return { requested: 0, filled: [], failed: 0 };
+  },
+
+  /** 浏览器预览里的假缓存清单：字段和真实接口一一对应，方便调样式 */
+  async debugCaches(): Promise<CacheReport> {
+    await delay(60);
+    const now = Date.now();
+    return {
+      library: "MOD 库",
+      libraryDir: "I:\\MOD",
+      configDir: "C:\\Users\\demo\\AppData\\Roaming\\com.saferoom.app",
+      totalSize: 7_120_000,
+      items: [
+        {
+          key: "settings",
+          label: "设置",
+          note: "外观、安装方式、代理、库列表",
+          path: "C:\\Users\\demo\\AppData\\Roaming\\com.saferoom.app\\settings.json",
+          exists: true,
+          size: 4_120,
+          mtime: now - 300_000,
+          entries: null,
+          extra: "",
+        },
+        {
+          key: "scan",
+          label: "扫描缓存",
+          note: "每个 vpk 的解析结果，文件没变就直接复用",
+          path: "I:\\MOD\\.saferoom\\scan-cache.json",
+          exists: true,
+          size: 5_100_000,
+          mtime: now - 600_000,
+          entries: 4928,
+          extra: "v8",
+        },
+        {
+          key: "authors",
+          label: "作者昵称",
+          note: "作者 SteamID64 → 昵称",
+          path: "I:\\MOD\\.saferoom\\author-cache.json",
+          exists: true,
+          size: 324_000,
+          mtime: now - 900_000,
+          entries: 3052,
+          extra: "",
+        },
+      ],
+      memory: [
+        { label: "作者昵称表", value: "3052 条（上面那个文件的常驻副本）" },
+        { label: "工坊网页简介", value: "0 条（10 分钟过期，最多 64 条）" },
+        { label: "后台日志", value: "18 / 2000 条（环形缓冲）" },
+      ],
+    };
   },
 };

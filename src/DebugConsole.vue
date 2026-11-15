@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, IS_TAURI, toMessage } from "@/api";
+import { formatBytes } from "@/utils";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AuthorEntry, DebugLogLine } from "@/types";
+import type { AuthorEntry, CacheReport, DebugLogLine } from "@/types";
 
 /**
  * 调试窗口：只干一件事——把后端日志实时铺出来。
@@ -308,6 +309,51 @@ function restoredAt(ms: number): string {
   )}`;
 }
 
+/* ---------------- 全部缓存 ---------------- */
+
+/**
+ * 程序里所有落盘的状态 / 缓存（设置、扫描缓存、作者表、清单、冲突索引…）。
+ * 排查「作者没显示」「标签不对」这类问题时，先看是哪个文件在起作用、多久没更新。
+ */
+const caches = ref<CacheReport | null>(null);
+const cachesOpen = ref(false);
+const cachesLoading = ref(false);
+const cachesNote = ref("");
+
+async function toggleCaches() {
+  if (cachesOpen.value) {
+    cachesOpen.value = false;
+    return;
+  }
+  cachesOpen.value = true;
+  await loadCaches();
+}
+
+async function loadCaches() {
+  cachesLoading.value = true;
+  try {
+    caches.value = await api.debugCaches();
+    cachesNote.value = "";
+  } catch (err) {
+    cachesNote.value = `读取失败：${toMessage(err)}`;
+  } finally {
+    cachesLoading.value = false;
+  }
+}
+
+/** 点路径就在资源管理器里定位到那个文件（不存在的会失败，提示在标题栏说明） */
+async function revealCache(path: string) {
+  try {
+    await api.openPath(path);
+  } catch (err) {
+    cachesNote.value = `打开失败：${toMessage(err)}`;
+  }
+}
+
+function countText(entries: number | null): string {
+  return entries === null ? "—" : `${entries.toLocaleString()} 条`;
+}
+
 function togglePause() {
   paused.value = !paused.value;
   if (!paused.value && buffer.length) {
@@ -372,6 +418,7 @@ onBeforeUnmount(() => {
         <button class="btn" @click="onExport">导出</button>
         <button class="btn" @click="onCopy">复制</button>
         <button class="btn" :class="{ on: authorsOpen }" @click="toggleAuthors">作者缓存</button>
+        <button class="btn" :class="{ on: cachesOpen }" @click="toggleCaches">全部缓存</button>
       </div>
     </header>
 
@@ -419,6 +466,48 @@ onBeforeUnmount(() => {
           <span class="authors-id">{{ row.id }}</span>
           <span class="authors-name" :title="row.name">{{ row.name }}</span>
           <span class="authors-time">{{ restoredAt(row.at) }}</span>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="cachesOpen" class="caches">
+      <header class="authors-head">
+        <strong>全部缓存</strong>
+        <span class="authors-count">
+          {{
+            cachesLoading
+              ? "读取中…"
+              : `${caches?.items.length ?? 0} 个文件 · ${formatBytes(caches?.totalSize ?? 0)}`
+          }}
+        </span>
+        <span v-if="cachesNote" class="authors-note">{{ cachesNote }}</span>
+        <span class="authors-gap" />
+        <button class="link" @click="loadCaches">刷新</button>
+        <button class="link" @click="cachesOpen = false">收起</button>
+      </header>
+      <div class="caches-body">
+        <p class="caches-sub">
+          库：{{ caches?.library ?? "—" }}
+          <span v-if="caches?.libraryDir" class="mono">· {{ caches.libraryDir }}</span>
+        </p>
+        <div v-for="item in caches?.items ?? []" :key="item.key" class="cache-row">
+          <span class="cache-name" :title="item.note">
+            {{ item.label }}
+            <em v-if="item.extra" class="cache-ver">{{ item.extra }}</em>
+            <em v-if="!item.exists" class="cache-off">无</em>
+          </span>
+          <span class="cache-count">{{ countText(item.entries) }}</span>
+          <span class="cache-size">{{ item.exists ? formatBytes(item.size) : "—" }}</span>
+          <span class="cache-time">{{ item.mtime ? restoredAt(item.mtime) : "—" }}</span>
+          <button class="cache-path mono" :title="item.path" @click="revealCache(item.path)">
+            {{ item.path }}
+          </button>
+        </div>
+        <div class="caches-mem">
+          <span v-for="m in caches?.memory ?? []" :key="m.label" class="mem-chip">
+            <b>{{ m.label }}</b>
+            {{ m.value }}
+          </span>
         </div>
       </div>
     </section>
@@ -776,8 +865,8 @@ onBeforeUnmount(() => {
 
 .authors-row {
   display: grid;
-  /* id 定宽：工坊 id 都是 10 位数字，对齐之后一眼能扫 */
-  grid-template-columns: 96px 1fr auto;
+  /* id 定宽：作者 SteamID64 恒为 17 位，对齐之后一眼能扫 */
+  grid-template-columns: 132px 1fr auto;
   gap: 10px;
   align-items: baseline;
   padding: 3px 0;
@@ -809,5 +898,113 @@ onBeforeUnmount(() => {
   padding: 10px 0;
   color: var(--text-2, #7a8494);
   font-size: 11.5px;
+}
+
+/* ---------- 全部缓存面板 ---------- */
+
+.caches {
+  border-bottom: 1px solid var(--border, #e2e6ec);
+  background: var(--panel, #fff);
+  display: flex;
+  flex-direction: column;
+  /* 比作者缓存高一点：要铺九行；日志区仍留得住 */
+  max-height: 44vh;
+}
+
+.caches .authors-head {
+  flex: none;
+}
+
+.caches-body {
+  overflow: auto;
+  padding: 6px 12px 10px;
+}
+
+.caches-sub {
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: var(--text-2, #5d6878);
+}
+
+.cache-row {
+  display: grid;
+  grid-template-columns: 148px 82px 66px 118px 1fr;
+  gap: 10px;
+  align-items: baseline;
+  padding: 3px 0;
+  font-size: 11.5px;
+  border-bottom: 1px dashed var(--border, #eef1f5);
+}
+
+.cache-row:last-of-type {
+  border-bottom: none;
+}
+
+.cache-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cache-ver,
+.cache-off {
+  font-style: normal;
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--text-2, #6b7684);
+  background: var(--fill, #eef1f5);
+}
+
+.cache-off {
+  color: var(--text-3, #9aa4b2);
+}
+
+.cache-count,
+.cache-size,
+.cache-time {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2, #6b7684);
+}
+
+.cache-path {
+  border: none;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: var(--accent, #3a7afe);
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cache-path:hover {
+  text-decoration: underline;
+}
+
+.caches-mem {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mem-chip {
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--fill, #f1f3f6);
+  color: var(--text-2, #5d6878);
+  border: 1px solid var(--border, #e2e6ec);
+}
+
+.mem-chip b {
+  font-weight: 600;
+  margin-right: 5px;
 }
 </style>

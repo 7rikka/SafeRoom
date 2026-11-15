@@ -287,6 +287,7 @@ pub fn run_with(initial: Option<String>) {
             commands::debug_log,
             commands::debug_window_state,
             commands::debug_export,
+            commands::debug_caches,
             commands::download_threads_set,
             commands::download_strategy_set,
             commands::download_concurrency_set,

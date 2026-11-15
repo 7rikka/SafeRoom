@@ -1617,6 +1617,11 @@ fn desc_cache() -> &'static Mutex<HashMap<String, (Instant, PageDesc)>> {
     DESC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 简介缓存里现在有几条（调试面板显示用）。
+pub fn desc_cache_len() -> usize {
+    desc_cache().lock().map(|c| c.len()).unwrap_or(0)
+}
+
 /// 只取工坊接口的物品信息（标题 / 作者 / 发布时间 / 简介 / 标签）。
 ///
 /// 下载完成和「补全信息」都用它把工坊元数据落到 `meta.json`。

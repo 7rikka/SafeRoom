@@ -109,6 +109,16 @@ pub fn clear() {
     }
 }
 
+/// 当前缓冲里有多少条（调试面板「全部缓存」显示用）。
+pub fn count() -> usize {
+    hub().lock().map(|h| h.lines.len()).unwrap_or(0)
+}
+
+/// 缓冲上限（和 [`count`] 一起显示成 `123 / 2000`）。
+pub fn capacity() -> usize {
+    CAPACITY
+}
+
 /// 写一条日志。未开启调试模式时直接返回（调用方不需要自己判断）。
 pub fn push(level: &str, target: &str, message: impl Into<String>) {
     let line = {

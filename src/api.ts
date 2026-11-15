@@ -7,6 +7,7 @@ import type {
   AuthorEntry,
   AuthorFillResult,
   Bootstrap,
+  CacheReport,
   ConflictJobState,
   DebugLogLine,
   DeeplinkNotice,
@@ -1347,6 +1348,9 @@ export const api = {
     call<string>("debug_export", { fileName, content }, () =>
       mockApi.debugExport(fileName, content),
     ),
+
+  /** 程序里所有落盘缓存 / 状态的现状（调试窗口「全部缓存」） */
+  debugCaches: () => call<CacheReport>("debug_caches", undefined, () => mockApi.debugCaches()),
 
   probeNetwork: () =>
     call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),
