@@ -854,12 +854,6 @@ watch(
                 </ul>
 
                 <p class="analysis-note">
-                  <template v-if="analysis.campaign">
-                    <span class="flag ok">战役地图</span>
-                  </template>
-                  <template v-if="analysis.hasAddoninfo">
-                    <span class="flag">含 addoninfo.txt</span>
-                  </template>
                   <template v-if="compression">
                     <span class="flag">压缩比 {{ compression }}</span>
                   </template>
@@ -1557,12 +1551,6 @@ dd {
   color: var(--text-2);
   background: var(--fill);
   border: 1px solid var(--border);
-}
-
-.flag.ok {
-  color: var(--ok-text);
-  background: var(--ok-soft);
-  border-color: var(--ok-line);
 }
 
 .analysis-empty {

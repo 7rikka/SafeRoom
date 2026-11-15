@@ -590,9 +590,6 @@ pub struct ModAnalysis {
     pub stored_bytes: u64,
     pub vpk_version: u32,
     pub top_dirs: Vec<DirCount>,
-    pub has_addoninfo: bool,
-    /// 含 maps/ 或 missions/，大概率是战役/地图
-    pub campaign: bool,
     pub analyzed_at: u64,
 }
 
@@ -1584,21 +1581,13 @@ pub fn read_detail(
         .description
         .unwrap_or_default();
 
-    // 缓存的拆包分析可能是老版本算的（那时只在 `scripts/` 里找 addoninfo，真库里
-    // 基本全判成「没有」）。文件没变，缓存就一直命中，于是出现「简介有原文、标签
-    // 却写着没有 addoninfo」的自相矛盾。这里顺手纠正，不为了一个 bool 让整份统计作废。
-    let mut analysis = cached.unwrap_or_else(|| analyze_archive(&vpk));
-    if !analysis.has_addoninfo && !addon_info_raw.is_empty() {
-        analysis.has_addoninfo = true;
-    }
-
     Ok(ModDetail {
         entry,
         description,
         addon_info_raw,
         vpk_version: Some(vpk.version),
         file_count: vpk.entries.len(),
-        analysis: Some(analysis),
+        analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
     })
 }
 
@@ -1635,20 +1624,12 @@ pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
     top_dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     top_dirs.truncate(8);
 
-    let has_addoninfo = addoninfo_entry(vpk).is_some();
-    let campaign = vpk
-        .entries
-        .iter()
-        .any(|e| e.path.starts_with("maps/") || e.path.starts_with("missions/"));
-
     ModAnalysis {
         file_count: vpk.entries.len(),
         total_bytes,
         stored_bytes,
         vpk_version: vpk.version,
         top_dirs,
-        has_addoninfo,
-        campaign,
         analyzed_at: now_millis(),
     }
 }

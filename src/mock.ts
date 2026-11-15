@@ -70,8 +70,6 @@ function analysis(seed: number, campaign = false): ModAnalysis {
       { dir: "materials", files: 36, bytes: 5_000_000 },
       { dir: "sound", files: 8, bytes: 900_000 },
     ],
-    hasAddoninfo: true,
-    campaign,
     analyzedAt: Date.now(),
   };
 }
