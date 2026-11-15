@@ -23,7 +23,12 @@ let inited = false;
 /** 上一份状态：只在「running → 结束」那一次弹提示，重复的结束快照不重复弹 */
 let lastStatus = "";
 /** 最近一次检测用的范围：清单名 + 文件顺序都在这里，点「重新检测」原样再来一遍 */
-let lastScope: { libraryId?: string | null; listName?: string | null; files?: string[] | null } = {};
+let lastScope: {
+  libraryId?: string | null;
+  listName?: string | null;
+  files?: string[] | null;
+  selected?: string[] | null;
+} = {};
 
 function apply(next: ConflictJobState | null) {
   if (!next) return;
@@ -76,12 +81,14 @@ export function useConflicts() {
    * 打开抽屉并开始一轮检测。
    *
    * - 只传 `libraryId`：测当前库所有已启用的 MOD，按加载优先级；
-   * - 传 `listName` + `files`：只测这个清单，顺序就是清单里的顺序（也就是推送时的加载顺序）。
+   * - 传 `listName` + `files`：只测这个清单，顺序就是清单里的顺序（也就是推送时的加载顺序）；
+   * - 传 `selected`：只测列表里勾中的这几个，顺序由后端按加载优先级重排。
    */
   async function detect(opts: {
     libraryId?: string | null;
     listName?: string | null;
     files?: string[] | null;
+    selected?: string[] | null;
   } = {}) {
     visible.value = true;
     if (job.value?.status === "running") return job.value;
@@ -93,6 +100,7 @@ export function useConflicts() {
         libraryId: opts.libraryId ?? null,
         listName: opts.listName ?? null,
         files: opts.files ?? null,
+        selected: opts.selected ?? null,
       });
       job.value = state;
       lastStatus = state.status;

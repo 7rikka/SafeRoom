@@ -92,12 +92,19 @@ const showLists = ref(false);
 
 /**
  * 按加载优先级检测路径冲突：抽屉挂在 `App.vue` 上（库页和清单对话框共用一份状态）。
- * 只需要库 id，范围由后端按「已启用 + priority_rank」自己排。
+ *
+ * 有勾选就只测勾中的那几个（勾选顺序不代表加载顺序，后端按 priority_rank 重排）；
+ * 没勾选则测整个库里已启用的 MOD。
  */
 async function checkConflicts() {
   const lib = activeLibrary.value;
   if (!lib) {
     toast.info("先选一个 MOD 库");
+    return;
+  }
+  const picked = selected.value;
+  if (picked.length > 0) {
+    await detectConflicts({ libraryId: lib.id, selected: picked });
     return;
   }
   if (!enabledCount.value) {
@@ -1288,15 +1295,24 @@ async function onDelete(mod: ModEntry) {
 
         <button
           class="btn btn-sm"
+          :class="{ on: selected.length > 0 }"
           :title="
             conflictsRunning
               ? '检测还在跑，点开看进度'
-              : '按加载顺序检测路径冲突：先加载的 MOD 先占用包内路径，后面带的同名路径不生效'
+              : selected.length > 0
+                ? `只检测勾中的 ${selected.length} 个 MOD：按加载顺序比对它们的包内路径`
+                : '按加载顺序检测路径冲突：先加载的 MOD 先占用包内路径，后面带的同名路径不生效'
           "
           @click="checkConflicts()"
         >
           <Icon name="alert" :size="13" />
-          {{ conflictsRunning ? "检测中…" : "冲突检测" }}
+          {{
+            conflictsRunning
+              ? "检测中…"
+              : selected.length > 0
+                ? `检测选中 ${selected.length} 个`
+                : "冲突检测"
+          }}
         </button>
 
         <div class="view-switch" role="group" aria-label="显示方式">

@@ -358,7 +358,8 @@ export interface ConflictDir {
 export interface ConflictReport {
   libraryId: string;
   libraryName: string;
-  scope: "library" | "list";
+  /** library（当前库已启用）/ list（某个清单）/ selection（列表里勾选的几个） */
+  scope: "library" | "list" | "selection";
   scopeName: string;
   mods: ConflictMod[];
   pairs: ConflictPair[];
@@ -392,7 +393,7 @@ export interface ConflictJobState {
   id: string;
   libraryId: string;
   libraryName: string;
-  scope: "library" | "list";
+  scope: "library" | "list" | "selection";
   scopeName: string;
   status: "running" | "done" | "canceled";
   /** indexing（读包内路径）/ comparing（算冲突）/ done */

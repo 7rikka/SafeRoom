@@ -205,11 +205,16 @@ pub struct ConflictJobState {
     pub cancelling: bool,
 }
 
-/// 检测范围：整个库的已启用 MOD，还是一个清单里的 MOD（按清单内顺序）。
+/// 检测范围。
 #[derive(Debug, Clone)]
 pub enum Scope {
+    /// 整个库里已启用的 MOD（按加载优先级）
     Library,
+    /// 一个清单里的 MOD，顺序就是清单内的顺序（它会被原样写进 addonlist.txt）
     List { name: String, files: Vec<String> },
+    /// 用户在列表里勾选的几个 MOD。勾选顺序没有意义——加载先后才有，
+    /// 所以和「测全库」同一个口径，按 `priority_rank` 排。
+    Selection { files: Vec<String> },
 }
 
 impl Scope {
@@ -217,15 +222,44 @@ impl Scope {
         match self {
             Self::Library => "library",
             Self::List { .. } => "list",
+            Self::Selection { .. } => "selection",
         }
     }
 
     fn name(&self) -> String {
         match self {
-            Self::Library => String::new(),
+            Self::Library | Self::Selection { .. } => String::new(),
             Self::List { name, .. } => name.clone(),
         }
     }
+}
+
+/// 加载顺序：`rank` 小的先加载；没登记的排最后（扫描时会补全，这里只是兜底）。
+fn sort_by_load_order(list: &mut [ModEntry]) {
+    list.sort_by(|a, b| {
+        a.priority_rank
+            .unwrap_or(usize::MAX)
+            .cmp(&b.priority_rank.unwrap_or(usize::MAX))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+}
+
+/// 按文件名挑出一批 MOD（大小写、`/` 与 `\` 都不计较），返回（挑中的, 库里没有的）。
+fn pick_files(mods: Vec<ModEntry>, files: &[String]) -> (Vec<ModEntry>, Vec<String>) {
+    let mut by_key: HashMap<String, ModEntry> = HashMap::new();
+    for m in mods {
+        by_key.insert(m.file_name.replace('\\', "/").to_ascii_lowercase(), m);
+    }
+    let mut list = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for file in files {
+        let key = file.replace('\\', "/").to_ascii_lowercase();
+        match by_key.remove(&key) {
+            Some(m) => list.push(m),
+            None => missing.push(file.clone()),
+        }
+    }
+    (list, missing)
 }
 
 #[derive(Default)]
@@ -331,6 +365,7 @@ pub fn start(app: &AppHandle, library_id: Option<&str>, scope: Scope) -> AppResu
             match &scope {
                 Scope::Library => "当前库已启用".to_string(),
                 Scope::List { name, files } => format!("清单《{}》{} 个 MOD", name, files.len()),
+                Scope::Selection { files } => format!("列表里选中的 {} 个 MOD", files.len()),
             }
         ),
     );
@@ -366,30 +401,18 @@ async fn run(
                     Scope::Library => {
                         let mut list: Vec<ModEntry> =
                             mods.into_iter().filter(|m| m.enabled && m.valid).collect();
-                        // rank 小的先加载；没登记的排最后（扫描时会补全，这里只是兜底）
-                        list.sort_by(|a, b| {
-                            a.priority_rank
-                                .unwrap_or(usize::MAX)
-                                .cmp(&b.priority_rank.unwrap_or(usize::MAX))
-                                .then_with(|| a.file_name.cmp(&b.file_name))
-                        });
+                        sort_by_load_order(&mut list);
                         Ok((list, Vec::new(), ctx.mods_dir))
                     }
                     Scope::List { files, .. } => {
                         // 清单里的顺序**就是**加载顺序：它会被原样写进 addonlist.txt
-                        let mut by_key: HashMap<String, ModEntry> = HashMap::new();
-                        for m in mods {
-                            by_key.insert(m.file_name.replace('\\', "/").to_ascii_lowercase(), m);
-                        }
-                        let mut list = Vec::new();
-                        let mut missing: Vec<String> = Vec::new();
-                        for file in files {
-                            let key = file.replace('\\', "/").to_ascii_lowercase();
-                            match by_key.remove(&key) {
-                                Some(m) => list.push(m),
-                                None => missing.push(file),
-                            }
-                        }
+                        let (list, missing) = pick_files(mods, &files);
+                        Ok((list, missing, ctx.mods_dir))
+                    }
+                    Scope::Selection { files } => {
+                        // 勾选顺序不是加载顺序：这几个 MOD 装进游戏后仍按 priority_rank 排
+                        let (mut list, missing) = pick_files(mods, &files);
+                        sort_by_load_order(&mut list);
                         Ok((list, missing, ctx.mods_dir))
                     }
                 }
@@ -423,6 +446,8 @@ async fn run(
     if total == 0 {
         let message = if missing_files.is_empty() {
             "没有可检测的 MOD".to_string()
+        } else if matches!(scope, Scope::Selection { .. }) {
+            format!("选中的 {} 个 MOD 在这个库里一个都没找到", missing_files.len())
         } else {
             format!("清单里的 {} 个 MOD 这个库一个都没有", missing_files.len())
         };
@@ -467,6 +492,17 @@ async fn run(
     let mut paths: Vec<Vec<IndexFile>> = Vec::with_capacity(total);
     let mut indexed = 0usize;
     let mut notes: Vec<String> = Vec::new();
+    // 勾选里夹着禁用项时要说明白：本报告仍按加载顺序比对（能看出重不重），
+    // 但游戏里禁用的那些根本不会加载，实际生效的只有其余几个。
+    if matches!(scope, Scope::Selection { .. }) {
+        let off = mods.iter().filter(|m| !m.enabled).count();
+        if off > 0 {
+            notes.push(format!(
+                "选中的 MOD 里有 {off} 个当前是禁用的：游戏不会加载它们，实际生效的只有其余 {} 个",
+                mods.len() - off
+            ));
+        }
+    }
     let mut last_emit = Instant::now();
     let mut stopped = false;
     let mut seen: HashSet<String> = HashSet::with_capacity(total);

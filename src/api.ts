@@ -800,13 +800,18 @@ export const api = {
   /**
    * 开始一轮冲突检测。
    *
-   * 传 `listName` + `files` 就只测这一个清单（顺序即加载顺序），都不传则测当前库
-   * 所有已启用的 MOD（按加载优先级）。后台跑，进度走 `conflict://update`。
+   * 三种范围，优先级从上到下：
+   * - 传 `selected`：只测列表里勾中的这几个（顺序由后端按加载优先级重排）；
+   * - 传 `listName` + `files`：只测这一个清单（顺序即加载顺序）；
+   * - 都不传：测当前库所有已启用的 MOD（按加载优先级）。
+   *
+   * 后台跑，进度走 `conflict://update`。
    */
   conflictStart: (payload: {
     libraryId?: string | null;
     listName?: string | null;
     files?: string[] | null;
+    selected?: string[] | null;
   }) =>
     call<ConflictJobState>(
       "conflict_start",
@@ -814,8 +819,9 @@ export const api = {
         libraryId: payload.libraryId ?? null,
         listName: payload.listName ?? null,
         files: payload.files ?? null,
+        selected: payload.selected ?? null,
       },
-      () => mockApi.conflictStart(payload.listName ?? null),
+      () => mockApi.conflictStart(payload.listName ?? null, payload.selected ?? null),
     ),
 
   /** 上一次（或正在跑的）冲突检测状态；没跑过是 null */

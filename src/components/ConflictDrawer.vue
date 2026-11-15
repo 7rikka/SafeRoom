@@ -1,36 +1,37 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useConflicts } from "@/composables/useConflicts";
 import type { ConflictMod, ConflictPair } from "@/types";
 
 /**
- * 冲突检测抽屉：按加载优先级把「同一条包内路径被多个 MOD 各带一份」找出来。
+ * 冲突检测抽屉：按加载顺序把「同一条包内路径被多个 MOD 各带一份」画成关系图。
  *
- * 三块可视化：
- * - **覆盖关系图**：左列先加载（生效），右列后加载（被挡），连线越粗撞得越多；
- * - **冲突 MOD 排行**：自己有多少条路径被上面占掉，占比一眼看出「这个 MOD 基本白装」；
- * - **目录热度**：撞在 models / materials / sound 哪一块，决定要不要动。
+ * 版式照抄一张手绘稿：一行一个 MOD，横条越长代表加载越早（越权威）；被更早的
+ * MOD 盖掉路径的行画成斜纹虚线，并在右侧走廊引出一根主线、途中分叉，汇聚到
+ * 那几行「占住路径」的横条末端，末端只有一个箭头。悬浮连线看冲突的具体路径。
+ *
+ * 为什么不画全部 MOD：真实库里有四千多个包互相撞（大量 MOD 都带同一份原版资源），
+ * 全画是一束一万像素高的线。图里只留「牵涉冲突条数最多」的那几十个，排行和明细
+ * 仍在下方给结论。
  */
 
-const { job, report, visible, running, close, again, cancel, conflicted, init } = useConflicts();
+const { job, report, visible, running, close, again, cancel, init } = useConflicts();
 
 /** 组件常驻（App 里挂一次），订阅在这里起：抽屉还没打开时也在收进度 */
 onMounted(() => {
   void init();
 });
 
-/** 点节点后只看这个 MOD 相关的冲突对；再点一次取消 */
+/** 点一行只看它相关的冲突；再点一次取消 */
 const focus = ref<number | null>(null);
-/** 展开路径样例的组（key = winner:loser） */
-const open = ref<Set<string>>(new Set());
 
 const scopeLabel = computed(() => {
   const r = report.value;
   if (!r) return "";
-  return r.scope === "list"
-    ? `清单《${r.scopeName}》· ${r.mods.length} 个 MOD · 按清单内顺序`
-    : `「${r.libraryName}」当前启用的 ${r.mods.length} 个 MOD · 按加载优先级`;
+  if (r.scope === "list") return `清单《${r.scopeName}》· ${r.mods.length} 个 MOD · 按清单内顺序`;
+  if (r.scope === "selection") return `选中的 ${r.mods.length} 个 MOD · 按加载优先级`;
+  return `「${r.libraryName}」当前启用的 ${r.mods.length} 个 MOD · 按加载优先级`;
 });
 
 const hasConflict = computed(() => (report.value?.conflictEntries ?? 0) > 0);
@@ -54,141 +55,519 @@ function modOf(index: number): ConflictMod {
   );
 }
 
-/* ---------------- 覆盖关系图 ---------------- */
+/* ---------------- 关系图：行 ---------------- */
 
-interface Node {
+/** 图里最多画几行。挑「牵涉条数最多」的那批，剩下的在下面的提示里报个总数。 */
+const MAX_ROWS = 26;
+
+interface BoardRow {
   idx: number;
-  title: string;
   rank: number;
-  total: number;
-  y: number;
-}
-
-interface Link {
-  key: string;
-  pair: ConflictPair;
-  y1: number;
-  y2: number;
+  title: string;
+  note: string;
+  /** 冲突相关的路径样例（横条上那串字 + 悬浮补全） */
+  paths: string[];
+  invalid: boolean;
+  /** 横条宽度百分比：越靠后越短，表示权威性越低 */
   width: number;
 }
 
-const NODE_W = 244;
-const NODE_H = 40;
-const GAP = 10;
-const PAD = 14;
-const VIEW_W = 640;
-/**
- * 图里每列最多几个节点。
- *
- * 真实库里有四千多个 MOD 互相撞车（大量 MOD 都带同名的基础脚本 / 材质），
- * 全画出来是一万多像素高的一束线，什么也看不出来。这里只画「被挡得最狠的
- * 那几个」和「挡住它们的几个」，其余交给下面的排行和明细。
- */
-const MAX_NODES = 6;
-
-const graph = computed(() => {
-  const r = report.value;
-  if (!r || !r.pairs.length) return null;
-
-  // 右列（后加载、被挡）：按被覆盖条数取前几个
-  const lostTotal = new Map<number, number>();
-  for (const p of r.pairs) lostTotal.set(p.loser, (lostTotal.get(p.loser) ?? 0) + p.count);
-  const loserIdx = [...lostTotal.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_NODES)
-    .map(([idx]) => idx);
-
-  // 左列（先加载、生效）：只留和上面这几个 loser 有关的 winner，按牵连条数排
-  const wonTotal = new Map<number, number>();
-  for (const p of r.pairs) {
-    if (!loserIdx.includes(p.loser)) continue;
-    wonTotal.set(p.winner, (wonTotal.get(p.winner) ?? 0) + p.count);
+/** 一条冲突对里出现在某一端的路径（按 MOD 聚合后当横条文字用） */
+function pathsOf(idx: number): string[] {
+  const pairs = report.value?.pairs ?? [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const p of pairs) {
+    if (p.loser !== idx && p.winner !== idx) continue;
+    for (const s of p.samples) {
+      if (seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+    }
   }
-  const winnerIdx = [...wonTotal.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_NODES)
-    .map(([idx]) => idx);
+  return out;
+}
 
-  const node = (idx: number, total: number): Node => ({
-    idx,
-    title: modOf(idx).title,
-    rank: modOf(idx).rank,
-    total,
-    y: 0,
+const boardRows = computed<BoardRow[]>(() => {
+  const r = report.value;
+  if (!r) return [];
+
+  let idxs: number[];
+  if (focus.value !== null) {
+    // 只看这一行的上下家：它盖住了谁、又被谁盖住
+    const set = new Set<number>([focus.value]);
+    for (const p of r.pairs) {
+      if (p.loser === focus.value) set.add(p.winner);
+      if (p.winner === focus.value) set.add(p.loser);
+    }
+    idxs = [...set];
+  } else {
+    // 按「牵涉条数」挑最狠的一批（被盖的权重更高），再把它们的上家补进来，
+    // 不然一边是箭头飞向没有画出来的行，图就没法看了
+    const score = new Map<number, number>();
+    const bump = (i: number, n: number) => score.set(i, (score.get(i) ?? 0) + n);
+    for (const p of r.pairs) {
+      bump(p.loser, p.count * 2);
+      bump(p.winner, p.count);
+    }
+    const picked = [...score.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_ROWS)
+      .map(([i]) => i);
+    const set = new Set(picked);
+    for (const p of r.pairs) {
+      if (set.has(p.loser)) set.add(p.winner);
+    }
+    idxs = [...set];
+  }
+
+  // 画的顺序就是加载顺序：横条从上到下逐行变短
+  idxs.sort((a, b) => (r.mods[a]?.rank ?? 0) - (r.mods[b]?.rank ?? 0));
+  const n = idxs.length;
+  const step = n > 1 ? 78 / (n - 1) : 0;
+
+  return idxs.map((idx, i) => {
+    const mod = modOf(idx);
+    const paths = pathsOf(idx);
+    const covered = r.pairs.filter((p) => p.loser === idx).length;
+    return {
+      idx,
+      rank: mod.rank,
+      title: mod.title,
+      note: mod.lost > 0 ? `被 ${covered} 处覆盖` : `占住 ${mod.won} 条路径`,
+      paths,
+      invalid: mod.lost > 0,
+      width: Math.max(100 - i * step, 22),
+    };
+  });
+});
+
+/** 画出来的「被覆盖」行数少于实际受影响数时，提示一句 */
+const hiddenRows = computed(() => {
+  const r = report.value;
+  if (!r) return 0;
+  const shown = boardRows.value.filter((row) => row.invalid).length;
+  return Math.max(0, r.conflictedMods - shown);
+});
+
+/* ---------------- 关系图：连线 ---------------- */
+
+interface BoardLink {
+  /** 被覆盖那行在 `boardRows` 里的下标（靠后 = 加载更晚） */
+  from: number;
+  /** 占住路径那行 */
+  to: number;
+  count: number;
+  samples: string[];
+}
+
+const rowIndexOf = computed(() => {
+  const map = new Map<number, number>();
+  boardRows.value.forEach((row, i) => map.set(row.idx, i));
+  return map;
+});
+
+const links = computed<BoardLink[]>(() => {
+  const r = report.value;
+  if (!r) return [];
+  const pos = rowIndexOf.value;
+  const out: BoardLink[] = [];
+  for (const p of r.pairs as ConflictPair[]) {
+    const from = pos.get(p.loser);
+    const to = pos.get(p.winner);
+    // 两端都画出来了才连线，否则箭头会指向图外的行
+    if (from === undefined || to === undefined || from === to) continue;
+    out.push({ from, to, count: p.count, samples: p.samples });
+  }
+  return out;
+});
+
+/* ---------------- 关系图：几何与绘制 ---------------- */
+
+const NS = "http://www.w3.org/2000/svg";
+const LANE_START = 22;
+const LANE_GAP = 12;
+
+const boardEl = ref<HTMLElement | null>(null);
+let svgEl: SVGSVGElement | null = null;
+let ro: ResizeObserver | null = null;
+let raf = 0;
+
+/** 一段可强调的线/点：hover 时整组变亮，其余变淡 */
+interface Part {
+  node: SVGElement;
+  /** 线宽；<= 0 表示这是圆点，用半径做强调 */
+  w: number;
+  op: number;
+  /** 这条线属于哪个「引出方」行；null = 接入线，不属于任何一行 */
+  g: number | null;
+  /** 这条线指向哪一行 */
+  t: number | null;
+}
+let parts: Part[] = [];
+
+/* 悬浮提示：内容用 Vue 渲染，位置跟鼠标走 */
+interface TipItem {
+  path: string;
+  text: string;
+}
+interface TipState {
+  x: number;
+  y: number;
+  title: string;
+  items: TipItem[];
+  foot?: string;
+}
+const tip = ref<TipState | null>(null);
+
+function placeTip(e: MouseEvent) {
+  const t = tip.value;
+  if (!t) return;
+  const pad = 16;
+  // 不测量实际尺寸：宽度上限写在 CSS 里，按最坏情况估一个，够用来判边界
+  const w = Math.min(380, 140 + Math.max(...t.items.map((i) => i.path.length), 20) * 5.2);
+  const h = 34 + t.items.length * 24 + (t.foot ? 22 : 0);
+  let x = e.clientX + pad;
+  let y = e.clientY + pad;
+  if (x + w > window.innerWidth - 8) x = Math.max(8, e.clientX - w - pad);
+  if (y + h > window.innerHeight - 8) y = Math.max(8, e.clientY - h - pad);
+  t.x = x;
+  t.y = y;
+}
+
+function stroke(node: SVGElement, color = "var(--danger)") {
+  node.style.stroke = color;
+}
+
+function scheduleDraw() {
+  if (raf) cancelAnimationFrame(raf);
+  raf = requestAnimationFrame(() => {
+    raf = 0;
+    drawLinks();
+  });
+}
+
+let settleTimers: number[] = [];
+
+function clearSettleTimers() {
+  for (const id of settleTimers) window.clearTimeout(id);
+  settleTimers = [];
+}
+
+/**
+ * 数据一变就画，但**只画一次不够**：抽屉刚打开时滚动条可能还没出现、字体度量也
+ * 可能晚一帧，横条末端的 x 会跟着变，线就指到旁边去了。这里补两帧 + 两个延时重画，
+ * 重画只是换掉 SVG（不产生新布局），所以不会抖。
+ */
+function settleDraws() {
+  clearSettleTimers();
+  scheduleDraw();
+  for (const delay of [120, 400]) {
+    settleTimers.push(window.setTimeout(scheduleDraw, delay));
+  }
+}
+
+function clearSvg() {
+  svgEl?.remove();
+  svgEl = null;
+  parts = [];
+}
+
+function drawLinks() {
+  const board = boardEl.value;
+  clearSvg();
+  if (!board) return;
+
+  const rowEls = [...board.querySelectorAll<HTMLElement>(".row")];
+  if (!rowEls.length || !links.value.length) return;
+
+  // 用 offset* 而不是 getBoundingClientRect：窗口有 zoom / 缩放时 rect 返的是缩放
+  // 后的值，而 SVG 的 width/height 与用户坐标用的是布局像素，两者混用会把连线画到
+  // 卡片外面去（曾经真的发生过）。offsetTop/offsetWidth 永远是布局像素，跟 SVG 同一套。
+  const geo = rowEls.map((el) => {
+    const zone = el.querySelector<HTMLElement>(".barzone");
+    const bar = el.querySelector<HTMLElement>(".bar");
+    const barEnd =
+      zone && bar
+        ? el.offsetLeft + zone.offsetLeft + bar.offsetLeft + bar.offsetWidth
+        : el.offsetLeft + el.offsetWidth;
+    return { cy: el.offsetTop + el.offsetHeight / 2, barEnd };
   });
 
-  const byRank = (a: Node, b: Node) => a.rank - b.rank;
-  const left: Node[] = winnerIdx.map((idx) => node(idx, wonTotal.get(idx) ?? 0)).sort(byRank);
-  const right: Node[] = loserIdx.map((idx) => node(idx, lostTotal.get(idx) ?? 0)).sort(byRank);
+  const bw = board.clientWidth;
+  const last = rowEls[rowEls.length - 1];
+  const bh = Math.max(board.clientHeight, last.offsetTop + last.offsetHeight);
+  if (bw <= 0 || bh <= 0) return;
 
-  const rows = Math.max(left.length, right.length);
-  const height = PAD * 2 + rows * (NODE_H + GAP) - GAP;
-  left.forEach((n, i) => (n.y = PAD + i * (NODE_H + GAP)));
-  right.forEach((n, i) => (n.y = PAD + i * (NODE_H + GAP)));
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("width", String(bw));
+  svg.setAttribute("height", String(bh));
+  svg.setAttribute("class", "links");
+  svg.style.position = "absolute";
+  svg.style.left = "0";
+  svg.style.top = "0";
+  svg.style.overflow = "visible";
+  svg.style.pointerEvents = "none";
 
-  const yOf = (list: Node[], idx: number) => list.find((n) => n.idx === idx)?.y ?? 0;
-  const shown = r.pairs.filter((p) => winnerIdx.includes(p.winner) && loserIdx.includes(p.loser));
-  const maxCount = Math.max(1, ...shown.map((p) => p.count));
-  const links: Link[] = shown.map((p) => ({
-    key: `${p.winner}:${p.loser}`,
-    pair: p,
-    y1: yOf(left, p.winner) + NODE_H / 2,
-    y2: yOf(right, p.loser) + NODE_H / 2,
-    // 面积感：线宽跟 sqrt(条数) 走，几千条对几十条时细线仍然看得见
-    width: 1.4 + (Math.sqrt(p.count) / Math.sqrt(maxCount)) * 7,
-  }));
+  const defs = document.createElementNS(NS, "defs");
+  defs.innerHTML =
+    '<marker id="cf-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">' +
+    '<path d="M 0 0 L 10 5 L 0 10 z" /></marker>';
+  const arrow = defs.querySelector("path");
+  if (arrow) arrow.style.fill = "var(--danger)";
+  svg.appendChild(defs);
 
-  /** 没画出来的「被覆盖」MOD 数（图下面提示用；右列就是被覆盖的一侧） */
-  const hidden = Math.max(0, r.conflictedMods - right.length);
+  /** 每个「引出方」一根主线：从它横条末端向右进走廊，再上行到最高的目标行 */
+  interface Group {
+    from: number;
+    sx: number;
+    sy: number;
+    topY: number;
+    topRow: number;
+    span: number;
+    laneX: number;
+    branches: { link: BoardLink; tx: number; ty: number }[];
+  }
+  const groups: Group[] = [];
+  for (const link of links.value) {
+    let g = groups.find((x) => x.from === link.from);
+    if (!g) {
+      g = {
+        from: link.from,
+        sx: geo[link.from].barEnd,
+        sy: geo[link.from].cy,
+        topY: 0,
+        topRow: link.to,
+        span: 0,
+        laneX: 0,
+        branches: [],
+      };
+      groups.push(g);
+    }
+    g.branches.push({
+      link,
+      tx: geo[link.to].barEnd + 2,
+      ty: geo[link.to].cy,
+    });
+  }
+  for (const g of groups) {
+    const top = g.branches.reduce((a, b) => (b.ty < a.ty ? b : a));
+    g.topY = top.ty;
+    g.topRow = top.link.to;
+    g.span = g.sy - g.topY;
+  }
 
-  return { left, right, links, height, hidden };
+  // 跨度短的靠内、跨度长的靠外；竖段只需越过它最高那行的横条末端
+  groups.sort((a, b) => a.span - b.span);
+  const used: number[] = [];
+  for (const g of groups) {
+    let x = geo[g.topRow].barEnd + LANE_START;
+    while (used.some((u) => Math.abs(u - x) < 10)) x += LANE_GAP;
+    g.laneX = Math.min(x, bw - 8);
+    used.push(g.laneX);
+  }
+
+  /** 指向同一行的所有支线共用一根接入线，末端只有一个箭头 */
+  const collectors = new Map<number, { to: number; ty: number; tx: number; from: Group[] }>();
+  for (const g of groups) {
+    for (const b of g.branches) {
+      const to = b.link.to;
+      let c = collectors.get(to);
+      if (!c) {
+        c = { to, ty: b.ty, tx: b.tx, from: [] };
+        collectors.set(to, c);
+      }
+      c.from.push(g);
+    }
+  }
+
+  const addLink = (node: SVGElement, w: number, op: number, g: number | null, t: number | null) => {
+    svg.appendChild(node);
+    parts.push({ node, w, op, g, t });
+    return node;
+  };
+
+  const emphasize = (hit: (p: Part) => boolean) => {
+    for (const p of parts) {
+      const on = hit(p);
+      p.node.setAttribute("opacity", on ? "1" : "0.12");
+      if (p.w > 0) {
+        p.node.style.strokeWidth = on ? `${p.w + 1.1}` : `${p.w}`;
+        stroke(p.node, on ? "var(--danger-text)" : "var(--danger)");
+      }
+    }
+  };
+  const resetEmphasis = () => {
+    for (const p of parts) {
+      p.node.setAttribute("opacity", String(p.op));
+      if (p.w > 0) {
+        p.node.style.strokeWidth = `${p.w}`;
+        stroke(p.node);
+      }
+    }
+  };
+  const hideTip = () => {
+    resetEmphasis();
+    tip.value = null;
+  };
+
+  /* ① 主线：从横条末端 → 走廊 → 上行，途中在目标行高度分叉 */
+  for (const g of groups) {
+    const rr = Math.max(3, Math.min(9, (g.sy - g.topY) / 2));
+    const d = `M ${g.sx} ${g.sy} L ${g.laneX - rr} ${g.sy} Q ${g.laneX} ${g.sy} ${g.laneX} ${
+      g.sy - rr
+    } L ${g.laneX} ${g.topY}`;
+    const spine = document.createElementNS(NS, "path");
+    spine.setAttribute("d", d);
+    spine.setAttribute("fill", "none");
+    spine.setAttribute("stroke-dasharray", "6 4");
+    spine.setAttribute("opacity", "0.95");
+    stroke(spine);
+    spine.style.strokeWidth = "2";
+    spine.style.pointerEvents = "none";
+    addLink(spine, 2, 0.95, g.from, null);
+
+    const hit = document.createElementNS(NS, "path");
+    hit.setAttribute("d", d);
+    hit.setAttribute("fill", "none");
+    hit.setAttribute("stroke", "transparent");
+    hit.setAttribute("stroke-width", "12");
+    hit.style.pointerEvents = "stroke";
+    hit.style.cursor = "pointer";
+    hit.addEventListener("mouseenter", (e) => {
+      const targets = new Set(g.branches.map((b) => b.link.to));
+      emphasize((p) => p.g === g.from || (p.g === null && p.t !== null && targets.has(p.t)));
+      const row = boardRows.value[g.from];
+      tip.value = {
+        x: 0,
+        y: 0,
+        title: `#${row?.rank ?? "?"} ${row?.title ?? ""} 引出的 ${g.branches.length} 处冲突`,
+        items: g.branches.map((b) => ({
+          path: b.link.samples[0] ?? "（路径样例已省略）",
+          text: `→ #${boardRows.value[b.link.to]?.rank ?? "?"} ${
+            boardRows.value[b.link.to]?.title ?? ""
+          }${b.link.count > 1 ? `（共 ${b.link.count} 条）` : ""}`,
+        })),
+      };
+      placeTip(e as MouseEvent);
+    });
+    hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
+    hit.addEventListener("mouseleave", hideTip);
+    svg.appendChild(hit);
+  }
+
+  /* ② 接入线：每个目标行一根，末端一个箭头，各主线在此汇合（画个圆点） */
+  for (const c of collectors.values()) {
+    const maxX = Math.max(...c.from.map((g) => g.laneX));
+    const d = `M ${maxX} ${c.ty} L ${c.tx} ${c.ty}`;
+
+    const line = document.createElementNS(NS, "path");
+    line.setAttribute("d", d);
+    line.setAttribute("fill", "none");
+    line.setAttribute("stroke-dasharray", "5 4");
+    line.setAttribute("marker-end", "url(#cf-arrow)");
+    line.setAttribute("opacity", "0.95");
+    stroke(line);
+    line.style.strokeWidth = "2.2";
+    line.style.pointerEvents = "none";
+    addLink(line, 2.2, 0.95, null, c.to);
+
+    for (const g of c.from) {
+      const dot = document.createElementNS(NS, "circle");
+      dot.setAttribute("cx", String(g.laneX));
+      dot.setAttribute("cy", String(c.ty));
+      dot.setAttribute("r", "2.6");
+      dot.setAttribute("opacity", "0.95");
+      dot.style.fill = "var(--danger)";
+      addLink(dot, -1, 0.95, g.from, c.to);
+    }
+
+    const hit = document.createElementNS(NS, "path");
+    hit.setAttribute("d", d);
+    hit.setAttribute("fill", "none");
+    hit.setAttribute("stroke", "transparent");
+    hit.setAttribute("stroke-width", "14");
+    hit.style.pointerEvents = "stroke";
+    hit.style.cursor = "pointer";
+    hit.addEventListener("mouseenter", (e) => {
+      const sources = new Set(c.from.map((g) => g.from));
+      emphasize((p) => p.t === c.to || (p.g !== null && sources.has(p.g)));
+      const row = boardRows.value[c.to];
+      const items: TipItem[] = [];
+      for (const g of c.from) {
+        const b = g.branches.find((x) => x.link.to === c.to);
+        if (!b) continue;
+        for (const [i, path] of b.link.samples.slice(0, 3).entries()) {
+          items.push({
+            path,
+            text:
+              i === 0
+                ? `来自 #${boardRows.value[g.from]?.rank ?? "?"} ${
+                    boardRows.value[g.from]?.title ?? ""
+                  }`
+                : "",
+          });
+        }
+        if (b.link.samples.length > 3) {
+          items.push({ path: `… 还有 ${b.link.count - 3} 条`, text: "" });
+        }
+      }
+      tip.value = {
+        x: 0,
+        y: 0,
+        title: `有 ${c.from.length} 处冲突指向 #${row?.rank ?? "?"} ${row?.title ?? ""}`,
+        items,
+        foot: `以 #${row?.rank ?? "?"} 为准，上面这些行带的同名路径不生效`,
+      };
+      placeTip(e as MouseEvent);
+    });
+    hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
+    hit.addEventListener("mouseleave", hideTip);
+    svg.appendChild(hit);
+  }
+
+  board.appendChild(svg);
+  svgEl = svg;
+}
+
+watch(boardEl, (el) => {
+  ro?.disconnect();
+  ro = null;
+  if (!el) return;
+  ro = new ResizeObserver(() => scheduleDraw());
+  ro.observe(el);
 });
 
-/** 一条线是否和当前聚焦的 MOD 有关 */
-function linkActive(link: Link): boolean {
-  if (focus.value === null) return true;
-  return link.pair.winner === focus.value || link.pair.loser === focus.value;
-}
-
-function focusMod(idx: number) {
-  focus.value = focus.value === idx ? null : idx;
-}
-
-/* ---------------- 冲突 MOD 排行 ---------------- */
-
-const topLost = computed(() =>
-  [...conflicted.value].sort((a, b) => b.lost - a.lost).slice(0, 12),
+// 行集合、连线、抽屉可见性任何一样变了都重画：DOM 尺寸只有渲染完才拿得到
+watch(
+  [boardRows, links, visible, running],
+  () => {
+    if (!visible.value) {
+      clearSvg();
+      clearSettleTimers();
+      tip.value = null;
+      return;
+    }
+    settleDraws();
+  },
+  { immediate: true },
 );
 
-function lostRatio(mod: ConflictMod): number {
-  if (!mod.files) return 0;
-  return Math.min(1, mod.lost / mod.files);
-}
-
-/* ---------------- 明细 ---------------- */
-
-const visiblePairs = computed(() => {
-  const pairs = report.value?.pairs ?? [];
-  if (focus.value === null) return pairs;
-  return pairs.filter((p) => p.winner === focus.value || p.loser === focus.value);
+onBeforeUnmount(() => {
+  ro?.disconnect();
+  clearSettleTimers();
+  clearSvg();
+  if (raf) cancelAnimationFrame(raf);
 });
 
-function pairKey(p: ConflictPair): string {
-  return `${p.winner}:${p.loser}`;
-}
-
-function togglePair(p: ConflictPair) {
-  const key = pairKey(p);
-  const next = new Set(open.value);
-  if (next.has(key)) next.delete(key);
-  else next.add(key);
-  open.value = next;
+function focusRow(idx: number) {
+  focus.value = focus.value === idx ? null : idx;
 }
 
 watch(visible, (on) => {
   if (!on) {
     focus.value = null;
-    open.value = new Set();
+    tip.value = null;
   }
 });
 </script>
@@ -207,12 +586,7 @@ watch(visible, (on) => {
             <p class="sub">{{ scopeLabel || "按加载顺序检查各 MOD 的包内路径" }}</p>
           </div>
           <div class="head-actions">
-            <button
-              v-if="running"
-              class="btn btn-sm"
-              :disabled="job?.cancelling"
-              @click="cancel"
-            >
+            <button v-if="running" class="btn btn-sm" :disabled="job?.cancelling" @click="cancel">
               {{ job?.cancelling ? "正在停止…" : "停止" }}
             </button>
             <button v-else class="btn btn-sm" @click="again">
@@ -226,13 +600,6 @@ watch(visible, (on) => {
         </header>
 
         <div class="body">
-          <!-- 规则说明：只在第一次/没结果时占地方，有结果后收成一行小字 -->
-          <p class="rule">
-            游戏按加载顺序加载：<b>先加载的 MOD 先占住路径</b>，后面带的同一条路径不生效。
-            路径相同但内容一致（VPK 里的 CRC 一样）不算冲突 —— 很多地图包会把同一份原版资源
-            再打包一遍，谁生效都没差别。下面把「谁先占了哪条路径」按优先级列出来。
-          </p>
-
           <!-- 进度 -->
           <section v-if="running" class="card progress-card">
             <div class="progress-top">
@@ -244,7 +611,7 @@ watch(visible, (on) => {
             </div>
             <p class="progress-msg">{{ job?.message }}</p>
             <p v-if="(job?.indexed ?? 0) > 0" class="progress-hint">
-              已现读 {{ job?.indexed }} 个包的目录树（首次检测会慢一些，结果会写回 meta.json，下次直接命中）
+              已现读 {{ job?.indexed }} 个包的目录树（首次检测会慢一些，结果写进库内路径索引，下次直接命中）
             </p>
           </section>
 
@@ -275,8 +642,10 @@ watch(visible, (on) => {
               <template v-if="report.duplicateEntries">
                 · 另有 {{ report.duplicateEntries.toLocaleString() }} 条路径内容相同（无影响）
               </template>
-              <template v-if="report.noIndex"> · {{ report.noIndex }} 个 MOD 读不到包内路径（未参与判定）</template>
-              <template v-if="report.pairsTruncated"> · 冲突对过多，只列前 200 组</template>
+              <template v-if="report.noIndex">
+                · {{ report.noIndex }} 个 MOD 读不到包内路径（未参与判定）
+              </template>
+              <template v-if="report.pairsTruncated"> · 冲突对过多，只统计了前 200 组</template>
             </p>
 
             <!-- 无冲突 -->
@@ -289,100 +658,62 @@ watch(visible, (on) => {
             </div>
 
             <template v-else>
-              <!-- ① 覆盖关系图 -->
-              <section v-if="graph" class="card">
+              <!-- 关系图 -->
+              <section class="card board-card">
                 <div class="card-head">
-                  <h3>谁覆盖了谁</h3>
+                  <h3>文件冲突关系图</h3>
                   <div class="legend">
-                    <span class="legend-item"><i class="dot win" />先加载 · 生效</span>
-                    <span class="legend-item"><i class="dot lose" />后加载 · 被挡</span>
-                    <button v-if="focus !== null" class="link-btn" @click="focus = null">清除聚焦</button>
+                    <span class="legend-item"><i class="chip solid" />有效（权威）</span>
+                    <span class="legend-item"><i class="chip dead" />无效（被覆盖）</span>
+                    <span class="legend-item"><i class="chip line" />冲突主线</span>
+                    <button v-if="focus !== null" class="link-btn" @click="focus = null">
+                      清除聚焦
+                    </button>
                   </div>
                 </div>
                 <p class="card-hint">
-                  连线粗细 = 被挡下的路径条数；点一个 MOD 只看它相关的冲突。
+                  横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
+                  每一行只引出一根主线：从横条末端向右进走廊，上行途中分叉；多个冲突指向同一行时，
+                  只在末端汇聚成一个箭头。悬浮连线看冲突的文件路径，点一行只看它相关的冲突。
                 </p>
 
-                <div class="graph-scroll">
-                  <div class="graph" :style="{ height: `${graph.height}px` }">
-                    <svg
-                      class="links"
-                      :viewBox="`0 0 ${VIEW_W} ${graph.height}`"
-                      preserveAspectRatio="xMidYMid meet"
-                    >
-                    <path
-                      v-for="link in graph.links"
-                      :key="link.key"
-                      :d="`M ${NODE_W} ${link.y1} C ${NODE_W + 56} ${link.y1}, ${VIEW_W - NODE_W - 56} ${link.y2}, ${VIEW_W - NODE_W} ${link.y2}`"
-                      :stroke-width="link.width"
-                      class="link"
-                      :class="{ dim: !linkActive(link) }"
-                    />
-                  </svg>
-
-                  <div class="col left">
-                    <button
-                      v-for="(node, i) in graph.left"
-                      :key="`w${node.idx}`"
-                      class="node winner"
-                      :class="{ focus: focus === node.idx, dim: focus !== null && focus !== node.idx }"
-                      :style="{ top: `${node.y}px`, '--i': i }"
-                      :title="`${node.title}（第 ${node.rank} 个加载）占了 ${node.total} 条路径`"
-                      @click="focusMod(node.idx)"
-                    >
-                      <span class="rank">#{{ node.rank }}</span>
-                      <span class="name">{{ clip(node.title, 13) }}</span>
-                      <span class="count">{{ node.total }}</span>
-                    </button>
+                <div ref="boardEl" class="board">
+                  <div
+                    v-for="row in boardRows"
+                    :key="row.idx"
+                    class="row"
+                    :class="{ focused: focus === row.idx, dim: focus !== null && focus !== row.idx }"
+                    @click="focusRow(row.idx)"
+                  >
+                    <div class="ord" :class="{ dead: row.invalid }">#{{ row.rank }}</div>
+                    <div class="src" :title="row.title">
+                      {{ clip(row.title, 26) }}
+                      <small>{{ row.note }}</small>
+                    </div>
+                    <div class="barzone">
+                      <div
+                        class="bar"
+                        :class="row.invalid ? 'dead' : 'alive'"
+                        :style="{ width: `${row.width}%` }"
+                        :title="row.paths.join('\n')"
+                      >
+                        <span class="paths">{{ row.paths.join(" · ") }}</span>
+                        <span v-if="row.invalid" class="badge">无效</span>
+                      </div>
+                    </div>
                   </div>
-
-                  <div class="col right">
-                    <button
-                      v-for="(node, i) in graph.right"
-                      :key="`l${node.idx}`"
-                      class="node loser"
-                      :class="{ focus: focus === node.idx, dim: focus !== null && focus !== node.idx }"
-                      :style="{ top: `${node.y}px`, '--i': i }"
-                      :title="`${node.title}（第 ${node.rank} 个加载）有 ${node.total} 条路径被更早的 MOD 占住`"
-                      @click="focusMod(node.idx)"
-                    >
-                      <span class="rank">#{{ node.rank }}</span>
-                      <span class="name">{{ clip(node.title, 13) }}</span>
-                      <span class="count">{{ node.total }}</span>
-                    </button>
-                  </div>
-                  </div>
+                  <p v-if="!boardRows.length" class="board-empty">
+                    这轮没有画出任何行：冲突对都被截断或读取失败。
+                  </p>
                 </div>
-                <p v-if="graph.hidden > 0" class="graph-more">
-                  图中只画了被挡得最狠的 {{ graph.right.length }} 个 MOD，
-                  另外还有 {{ graph.hidden }} 个也有路径被覆盖，完整排行见下。
+
+                <p v-if="hiddenRows > 0" class="graph-more">
+                  图中只画了牵涉冲突最多的 {{ boardRows.length }} 行，另外还有
+                  {{ hiddenRows }} 个 MOD 的路径被覆盖，未画入图内。
                 </p>
               </section>
 
-              <!-- ② 冲突 MOD 排行 -->
-              <section class="card">
-                <div class="card-head">
-                  <h3>被挡得最狠的 MOD</h3>
-                  <span class="card-note">被覆盖路径 / 自己带的路径</span>
-                </div>
-                <ul class="bars">
-                  <li v-for="mod in topLost" :key="mod.file" class="bar-row">
-                    <span class="bar-rank">#{{ mod.rank }}</span>
-                    <span class="bar-name" :title="mod.title">{{ clip(mod.title, 16) }}</span>
-                    <span class="bar-track">
-                      <i
-                        class="bar-fill"
-                        :style="{ width: `${Math.max(2, lostRatio(mod) * 100)}%` }"
-                      />
-                    </span>
-                    <span class="bar-val">
-                      {{ mod.lost }}<template v-if="mod.files"> / {{ mod.files }}</template>
-                    </span>
-                  </li>
-                </ul>
-              </section>
-
-              <!-- ③ 目录热度 -->
+              <!-- 目录热度 -->
               <section v-if="report.dirs.length" class="card">
                 <div class="card-head">
                   <h3>撞在哪些目录</h3>
@@ -407,58 +738,10 @@ watch(visible, (on) => {
                 </ul>
               </section>
 
-              <!-- ④ 冲突明细 -->
-              <section class="card">
-                <div class="card-head">
-                  <h3>冲突明细</h3>
-                  <span class="card-note">
-                    {{ visiblePairs.length }} 组<template v-if="focus !== null">（已聚焦 1 个 MOD）</template>
-                  </span>
-                </div>
-
-                <ul class="pairs">
-                  <li v-for="pair in visiblePairs" :key="pairKey(pair)" class="pair">
-                    <button class="pair-head" @click="togglePair(pair)">
-                      <span class="chip win">#{{ modOf(pair.winner).rank }}</span>
-                      <span class="pair-name" :title="modOf(pair.winner).title">
-                        {{ clip(modOf(pair.winner).title, 14) }}
-                      </span>
-                      <span class="arrow">覆盖</span>
-                      <span class="chip lose">#{{ modOf(pair.loser).rank }}</span>
-                      <span class="pair-name" :title="modOf(pair.loser).title">
-                        {{ clip(modOf(pair.loser).title, 14) }}
-                      </span>
-                      <span class="pair-count">{{ pair.count }} 条</span>
-                      <Icon
-                        :name="open.has(pairKey(pair)) ? 'x' : 'plus'"
-                        :size="11"
-                        class="pair-toggle"
-                      />
-                    </button>
-
-                    <ul v-if="open.has(pairKey(pair))" class="paths">
-                      <li v-for="path in pair.samples" :key="path" class="path">
-                        <code>{{ path }}</code>
-                      </li>
-                      <li v-if="pair.count > pair.samples.length" class="path more">
-                        仅列出前 {{ pair.samples.length }} 条，共 {{ pair.count }} 条
-                      </li>
-                    </ul>
-                  </li>
-                </ul>
-
-                <p v-if="!visiblePairs.length" class="muted small">
-                  这个 MOD 没有冲突（不在任何覆盖关系里）。
-                </p>
-              </section>
-
               <!-- 其他信息 -->
-              <section
-                v-if="report.missingFiles.length || report.notes.length"
-                class="card notes"
-              >
+              <section v-if="report.missingFiles.length || report.notes.length" class="card notes">
                 <p v-for="file in report.missingFiles" :key="file" class="note-line">
-                  清单里的 <code>{{ file }}</code> 在这个库找不到，已跳过
+                  要检测的 <code>{{ file }}</code> 在这个库找不到，已跳过
                 </p>
                 <p v-for="note in report.notes" :key="note" class="note-line">{{ note }}</p>
               </section>
@@ -482,6 +765,20 @@ watch(visible, (on) => {
           </div>
         </div>
       </aside>
+
+      <!-- 悬浮提示：位置跟鼠标走，内容用模板渲染（路径里可能有 `<` 之类） -->
+      <div
+        v-if="tip"
+        class="cf-tip"
+        :style="{ left: `${tip.x}px`, top: `${tip.y}px` }"
+      >
+        <div class="tip-title">{{ tip.title }}</div>
+        <div v-for="(item, i) in tip.items" :key="i" class="tip-item">
+          <code>{{ item.path }}</code>
+          <span v-if="item.text" class="tip-row">{{ item.text }}</span>
+        </div>
+        <div v-if="tip.foot" class="tip-foot">{{ tip.foot }}</div>
+      </div>
     </div>
   </Teleport>
 </template>
@@ -507,7 +804,7 @@ watch(visible, (on) => {
 }
 
 .drawer {
-  width: min(760px, 96vw);
+  width: min(1040px, 97vw);
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -535,7 +832,7 @@ watch(visible, (on) => {
 }
 
 .title-icon {
-  color: var(--warn-text);
+  color: var(--danger-text);
 }
 
 .tag {
@@ -586,18 +883,6 @@ watch(visible, (on) => {
   padding: 14px 20px 28px;
 }
 
-.rule {
-  margin-bottom: 12px;
-  font-size: 11.5px;
-  line-height: 1.7;
-  color: var(--text-3);
-}
-
-.rule b {
-  color: var(--text-2);
-  font-weight: 600;
-}
-
 .card {
   margin-bottom: 12px;
   padding: 14px 16px;
@@ -628,6 +913,7 @@ watch(visible, (on) => {
 
 .card-hint {
   margin-bottom: 10px;
+  line-height: 1.75;
 }
 
 /* KPI */
@@ -736,11 +1022,11 @@ watch(visible, (on) => {
   color: var(--text-3);
 }
 
-/* 关系图 */
+/* 图例 */
 .legend {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   font-size: 10.5px;
   color: var(--text-3);
 }
@@ -751,18 +1037,44 @@ watch(visible, (on) => {
   gap: 5px;
 }
 
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 2px;
+.chip {
+  width: 18px;
+  height: 10px;
+  border-radius: 3px;
+  display: inline-block;
 }
 
-.dot.win {
-  background: var(--accent);
+.chip.solid {
+  background: linear-gradient(90deg, var(--danger), var(--danger-text));
 }
 
-.dot.lose {
-  background: var(--warn);
+.chip.dead {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--danger-soft),
+    var(--danger-soft) 4px,
+    transparent 4px,
+    transparent 8px
+  );
+  border: 1px dashed var(--danger-line);
+}
+
+.chip.line {
+  height: 2px;
+  width: 18px;
+  border-radius: 0;
+  background: var(--danger);
+  position: relative;
+}
+
+.chip.line::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  top: -3px;
+  border-left: 6px solid var(--danger);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
 }
 
 .link-btn {
@@ -774,16 +1086,132 @@ watch(visible, (on) => {
   cursor: pointer;
 }
 
-.graph {
+/* 关系图本体 */
+.board {
   position: relative;
-  /* 坐标写死 640：SVG 的 viewBox 和 HTML 节点必须用同一套像素，缩放会让连线和方块错位。
-     窗口太窄时由下面 `.graph-scroll` 横向滚动，而不是把两者压变形。 */
-  width: 640px;
-  margin: 4px auto 0;
+  padding-right: 210px;
 }
 
-.graph-scroll {
-  overflow-x: auto;
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+  position: relative;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.row.dim {
+  opacity: 0.35;
+}
+
+.row.focused .bar {
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.ord {
+  flex: 0 0 38px;
+  font-family: var(--mono, Consolas, Menlo, monospace);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger-text);
+  letter-spacing: 0.03em;
+}
+
+.ord.dead {
+  color: var(--text-3);
+}
+
+.src {
+  flex: 0 0 170px;
+  font-size: 12px;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.src small {
+  display: block;
+  margin-top: 1px;
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.barzone {
+  flex: 1;
+  position: relative;
+  height: 28px;
+  min-width: 0;
+}
+
+.bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  height: 28px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  overflow: hidden;
+  transition: filter 0.15s ease, box-shadow 0.15s ease;
+}
+
+.bar.alive {
+  background: linear-gradient(90deg, var(--danger), var(--danger-text));
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+
+.bar.dead {
+  background: repeating-linear-gradient(
+    45deg,
+    var(--danger-soft),
+    var(--danger-soft) 5px,
+    transparent 5px,
+    transparent 10px
+  );
+  border: 1.5px dashed var(--danger-line);
+}
+
+.row:hover .bar {
+  filter: brightness(1.05);
+}
+
+.paths {
+  flex: 1;
+  min-width: 0;
+  font-size: 10.5px;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--mono, Consolas, Menlo, monospace);
+  letter-spacing: 0.01em;
+  pointer-events: none;
+}
+
+.bar.dead .paths {
+  color: var(--danger-text);
+}
+
+.badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--danger-text);
+  border: 1px solid var(--danger-line);
+  border-radius: 10px;
+  padding: 0 7px;
+  background: var(--panel);
+  white-space: nowrap;
+}
+
+.board-empty {
+  padding: 10px 0;
+  font-size: 11.5px;
+  color: var(--text-3);
 }
 
 .graph-more {
@@ -791,172 +1219,6 @@ watch(visible, (on) => {
   font-size: 10.5px;
   line-height: 1.6;
   color: var(--text-3);
-}
-
-.links {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-}
-
-.link {
-  fill: none;
-  stroke: var(--warn);
-  opacity: 0.42;
-  transition: opacity 0.18s ease;
-}
-
-.link.dim {
-  opacity: 0.07;
-}
-
-.col {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 244px;
-}
-
-.col.left {
-  left: 0;
-}
-
-.col.right {
-  right: 0;
-}
-
-.node {
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 40px;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--text-2);
-  font-size: 11.5px;
-  text-align: left;
-  cursor: pointer;
-  overflow: hidden;
-  animation: node-in 0.28s ease both;
-  animation-delay: calc(var(--i) * 22ms);
-  transition: opacity 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
-}
-
-@keyframes node-in {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
-}
-
-.node.winner {
-  border-left: 3px solid var(--accent);
-}
-
-.node.loser {
-  border-left: 3px solid var(--warn);
-}
-
-.node:hover {
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
-.node.focus {
-  border-color: var(--accent-line);
-  box-shadow: 0 0 0 2px var(--accent-ring);
-  background: var(--panel);
-}
-
-.node.dim {
-  opacity: 0.35;
-}
-
-.node .rank {
-  flex: 0 0 auto;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-3);
-}
-
-.node .name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.node .count {
-  flex: 0 0 auto;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--fill);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
-}
-
-/* 排行 */
-.bars {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  margin-top: 8px;
-}
-
-.bar-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 11px;
-}
-
-.bar-rank {
-  flex: 0 0 32px;
-  color: var(--text-3);
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.bar-name {
-  flex: 0 0 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-2);
-}
-
-.bar-track {
-  flex: 1;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--fill);
-  overflow: hidden;
-}
-
-.bar-fill {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, var(--warn), var(--danger));
-  opacity: 0.85;
-}
-
-.bar-val {
-  flex: 0 0 auto;
-  min-width: 58px;
-  text-align: right;
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-2);
 }
 
 /* 目录 */
@@ -994,8 +1256,8 @@ watch(visible, (on) => {
   display: block;
   height: 100%;
   border-radius: inherit;
-  background: var(--info-text);
-  opacity: 0.6;
+  background: var(--danger);
+  opacity: 0.55;
 }
 
 .dir-count {
@@ -1004,106 +1266,6 @@ watch(visible, (on) => {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   color: var(--text-3);
-}
-
-/* 明细 */
-.pairs {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-  list-style: none;
-}
-
-.pair {
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  overflow: hidden;
-}
-
-.pair-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  width: 100%;
-  padding: 8px 10px;
-  border: none;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 11.5px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.pair-head:hover {
-  background: var(--hover);
-}
-
-.chip {
-  flex: 0 0 auto;
-  padding: 1px 5px;
-  border-radius: 4px;
-  font-size: 10px;
-  font-variant-numeric: tabular-nums;
-}
-
-.chip.win {
-  background: var(--accent-soft);
-  color: var(--accent-text);
-}
-
-.chip.lose {
-  background: var(--warn-soft);
-  color: var(--warn-text);
-}
-
-.pair-name {
-  min-width: 0;
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.arrow {
-  flex: 0 0 auto;
-  font-size: 10px;
-  color: var(--text-3);
-}
-
-.pair-count {
-  margin-left: auto;
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-3);
-}
-
-.pair-toggle {
-  flex: 0 0 auto;
-  color: var(--text-3);
-}
-
-.paths {
-  padding: 2px 10px 9px 10px;
-  border-top: 1px dashed var(--border);
-  list-style: none;
-}
-
-.path {
-  padding: 3px 0;
-  font-size: 10.5px;
-  color: var(--text-3);
-  word-break: break-all;
-}
-
-.path code {
-  font-size: 10.5px;
-  color: var(--text-2);
-}
-
-.path.more {
-  font-style: italic;
 }
 
 /* 空状态 */
@@ -1159,21 +1321,59 @@ watch(visible, (on) => {
   color: var(--text-2);
 }
 
-.small {
-  font-size: 10.5px;
+/* 悬浮提示 */
+.cf-tip {
+  position: fixed;
+  z-index: 90;
+  max-width: 380px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--text);
+  color: var(--drawer-bg);
+  font-size: 11.5px;
+  line-height: 1.65;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
 }
 
-@media (max-width: 720px) {
+.cf-tip .tip-title {
+  margin-bottom: 4px;
+  font-weight: 650;
+  color: var(--danger);
+}
+
+.cf-tip .tip-item + .tip-item {
+  margin-top: 3px;
+}
+
+.cf-tip .tip-item code {
+  font-family: var(--mono, Consolas, Menlo, monospace);
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.cf-tip .tip-row {
+  display: block;
+  opacity: 0.75;
+}
+
+.cf-tip .tip-foot {
+  margin-top: 5px;
+  font-size: 10.5px;
+  opacity: 0.8;
+}
+
+@media (max-width: 860px) {
   .kpis {
     grid-template-columns: repeat(2, 1fr);
   }
 
-  .dir-name {
-    flex-basis: 130px;
+  .src {
+    flex-basis: 120px;
   }
 
-  .bar-name {
-    flex-basis: 100px;
+  .dir-name {
+    flex-basis: 140px;
   }
 }
 </style>

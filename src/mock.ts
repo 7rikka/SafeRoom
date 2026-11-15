@@ -935,9 +935,13 @@ export const mockApi = {
   },
 
   /** 演示模式：给一份「有 3 组冲突」的假报告，界面能看到可视化的样子 */
-  async conflictStart(listName: string | null): Promise<ConflictJobState> {
+  async conflictStart(
+    listName: string | null,
+    selected: string[] | null = null,
+  ): Promise<ConflictJobState> {
     await delay(400);
     const now = Date.now();
+    const scope = selected?.length ? "selection" : listName ? "list" : "library";
     const files = [
       "models/infected/charger.mdl",
       "materials/models/infected/charger/charger.vmt",
@@ -949,7 +953,7 @@ export const mockApi = {
       id: `conflict-${now}`,
       libraryId: "mock",
       libraryName: "示例库",
-      scope: listName ? "list" : "library",
+      scope,
       scopeName: listName ?? "",
       status: "done",
       phase: "done",
@@ -962,7 +966,7 @@ export const mockApi = {
       report: {
         libraryId: "mock",
         libraryName: "示例库",
-        scope: listName ? "list" : "library",
+        scope,
         scopeName: listName ?? "",
         mods: [
           {

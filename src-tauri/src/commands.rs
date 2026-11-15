@@ -3911,9 +3911,14 @@ pub fn conflict_start(
     library_id: Option<String>,
     list_name: Option<String>,
     files: Option<Vec<String>>,
+    selected: Option<Vec<String>>,
 ) -> AppResult<crate::conflict_job::ConflictJobState> {
-    let scope = match (list_name, files) {
-        (Some(name), Some(files)) => crate::conflict_job::Scope::List { name, files },
+    let scope = match (selected, list_name, files) {
+        // 列表里勾了几个：只测这几个（顺序由后端按加载优先级重排）
+        (Some(picked), _, _) if !picked.is_empty() => {
+            crate::conflict_job::Scope::Selection { files: picked }
+        }
+        (_, Some(name), Some(files)) => crate::conflict_job::Scope::List { name, files },
         _ => crate::conflict_job::Scope::Library,
     };
     crate::conflict_job::start(&app, library_id.as_deref(), scope)
