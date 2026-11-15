@@ -579,6 +579,22 @@ export interface ApplyListResult {
   addonlistOk: boolean | null;
   /** 回读失败 / 条数不符时的说明 */
   addonlistNote: string | null;
+  /**
+   * 推送前对游戏 addons 的体检结果（不推送 / 没配游戏目录时是 `null`）。
+   *
+   * `foreign` 非空表示这次**没有推送**：addons 里有不属于本库的文件。
+   */
+  sweep: AddonsSweep | null;
+}
+
+/** 推送前清理游戏 addons 目录的结果 */
+export interface AddonsSweep {
+  /** 与库里的 MOD 同名（或 `xxx_1`）的旧副本，已经移进回收站 */
+  removed: string[];
+  /** 想清却清不掉的（多半被游戏占着） */
+  failed: string[];
+  /** 库里没有收录的文件：非空就中止了整次推送，什么都没改 */
+  foreign: string[];
 }
 
 /**

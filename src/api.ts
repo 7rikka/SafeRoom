@@ -1037,6 +1037,7 @@ export const api = {
         addonlistEntries: null,
         addonlistOk: null,
         addonlistNote: null,
+        sweep: null,
       }),
     ),
 

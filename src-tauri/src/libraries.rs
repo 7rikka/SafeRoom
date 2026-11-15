@@ -667,6 +667,176 @@ fn finish_install(
     })
 }
 
+/// 推送前对游戏 addons 目录的体检结果。
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddonsSweep {
+    /// 与库里的 MOD 同名（或带 `_1` 后缀）、已经移进回收站的旧副本
+    pub removed: Vec<String>,
+    /// 想清却清不掉的（多半被游戏或安全软件占着）
+    pub failed: Vec<String>,
+    /// 库里没有收录、挡在 addons 里的文件：有它在就整个中止推送
+    pub foreign: Vec<String>,
+}
+
+impl AddonsSweep {
+    /// 有外来文件就什么都不该做（连删都不删，中止要中止得干净）
+    pub fn blocked(&self) -> bool {
+        !self.foreign.is_empty()
+    }
+}
+
+/// 判断 addons 里这个文件名是不是「我们自己装的」，返回对应的库内相对路径。
+///
+/// 除了原名，还要认 `_1`、`_2` 这种后缀 —— 那是 `prepare_install` 遇到重名时
+/// 留的副本，同样是历史推送的残留。不认的话第一次出现 `_1` 之后，addons 就
+/// 永远有一个「外来文件」，推送再也走不下去。
+///
+/// 返回值第二项表示是不是 `_N` 副本：副本一律清掉（它不会被复用，只会在游戏里
+/// 和正本一起被加载），正本则要再比一下内容才决定。
+fn match_library_vpk<'a>(
+    name_lower: &str,
+    known: &'a std::collections::HashMap<String, String>,
+) -> Option<(&'a String, bool)> {
+    if let Some(rel) = known.get(name_lower) {
+        return Some((rel, false));
+    }
+    let stem = name_lower.strip_suffix(".vpk")?;
+    let cut = stem.rfind('_')?;
+    let suffix = &stem[cut + 1..];
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let base = format!("{}.vpk", &stem[..cut]);
+    known.get(&base).map(|rel| (rel, true))
+}
+
+/// 推送前体检游戏 addons 目录，必要时把库里收录过的旧副本清进回收站。
+///
+/// 两件事：
+/// 1. 库里收录过、但跟库里那份**对不上**的 vpk 是以前推送留下的旧版本，先清掉
+///    再装。不清的话 `prepare_install` 会把新的装成 `xxx_1.vpk`，游戏把两份都
+///    加载（同一个 MOD 加载多份，材质/脚本互相打架）。`_1`、`_2` 这种副本本身
+///    不会被复用，也一并清掉。
+/// 2. 库里没有的文件是别人的东西（手动丢进 addons 的、从别处拷来的）。清单一旦
+///    应用，它会被 `apply_preset` 关掉；悄悄删掉又是在删用户的东西。所以只报告，
+///    由调用方中止整次推送。
+///
+/// **同名同体积的不动**：那是「已经装好了」的状态，`prepare_install` 会直接认下
+/// （硬链接 / 软连接下甚至是同一个文件）。无脑全删的话，复制模式每应用一次清单
+/// 就要把整个库重新搬一遍。
+///
+/// **先扫完再动手**：确认没有外来文件才真的删，中止时不留任何改动。
+pub fn sweep_game_addons(
+    settings: &Settings,
+    source: &LibraryContext,
+    known: &[String],
+) -> AppResult<AddonsSweep> {
+    let game_dir = settings.game_dir.clone().ok_or(AppError::GameDirMissing)?;
+    let loc = locator::validate(&game_dir)
+        .ok_or_else(|| AppError::InvalidPath("游戏目录已失效，请重新设置".to_string()))?;
+    let addons_dir = PathBuf::from(&loc.addons_dir);
+
+    // 自建库如果指到游戏 addons 本身（配置串了），那份「旧副本」就是库里的原件，
+    // 一个都不能删
+    if path_eq(&display(&addons_dir), &display(&source.mods_dir)) {
+        return Ok(AddonsSweep::default());
+    }
+    if !addons_dir.is_dir() {
+        return Ok(AddonsSweep::default());
+    }
+
+    // 库里的名字可能带子目录前缀（`xxx/mod.vpk`），而装进 addons 是平铺的，
+    // 所以按文件名比，别拿整条相对路径去撞
+    let known_names: std::collections::HashMap<String, String> = known
+        .iter()
+        .filter_map(|rel| {
+            let name = Path::new(rel).file_name()?.to_str()?.to_ascii_lowercase();
+            Some((name, rel.clone()))
+        })
+        .collect();
+
+    let mut victims: Vec<PathBuf> = Vec::new();
+    let mut foreign: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(&addons_dir)?.flatten() {
+        let path = entry.path();
+        // 只看顶层：`workshop/` 是 Steam 自己管的，`_1` 副本也都在顶层
+        let is_vpk = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("vpk"))
+            .unwrap_or(false);
+        if !is_vpk {
+            continue;
+        }
+        // 用 symlink_metadata：链接也要算进来（它才能被安全地删掉）
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some((rel, is_copy)) = match_library_vpk(&name.to_ascii_lowercase(), &known_names)
+        else {
+            foreign.push(name.to_string());
+            continue;
+        };
+        if is_copy {
+            // `_1` 副本：永远清掉
+            victims.push(path);
+            continue;
+        }
+        let src = source.mods_dir.join(rel);
+        // 同一个文件（硬链接 / 软连接）或体积一致 → 已经是这个文件了，留着复用
+        if same_file(&src, &path) || same_size(&src, &path) {
+            continue;
+        }
+        victims.push(path);
+    }
+    foreign.sort_by_key(|name| name.to_ascii_lowercase());
+
+    let mut sweep = AddonsSweep {
+        foreign,
+        ..Default::default()
+    };
+    if sweep.blocked() {
+        return Ok(sweep);
+    }
+
+    for path in victims {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let is_link = std::fs::symlink_metadata(&path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        // 符号链接只删链接本身：回收站对它的处理各版本不一致，而且链接背后是
+        // 库里的原件，绝不能跟着走（直接 remove_file 只会摘掉这个目录项）
+        let done = if is_link {
+            std::fs::remove_file(&path).map_err(|err| err.to_string())
+        } else {
+            trash::delete(&path).map_err(|err| err.to_string())
+        };
+        match done {
+            Ok(()) => sweep.removed.push(name),
+            Err(err) => {
+                crate::logs::warn(
+                    "library",
+                    format!("清理 addons 里的旧副本 {name} 失败：{err}"),
+                );
+                sweep.failed.push(name);
+            }
+        }
+    }
+
+    Ok(sweep)
+}
+
 pub fn install_to_game(
     settings: &Settings,
     source: &LibraryContext,
@@ -1049,6 +1219,92 @@ mod tests {
         assert!(results[0].1.is_ok(), "存在的文件应装成功");
         assert!(results[1].1.is_err(), "不存在的文件应报错");
         // 失败的那条不影响其它：a.vpk 照样落地了
+        assert!(addons.join("a.vpk").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 有外来文件：只报告，一个字节都不许动
+    #[test]
+    fn sweep_stops_on_foreign_file_without_deleting_anything() {
+        let (dir, addons, settings, ctx) = fake_library("sweep_foreign");
+        std::fs::write(ctx.mods_dir.join("a.vpk"), b"a").unwrap();
+        // addons 里：一个库里的副本、一个 `_1` 残留、一个谁都不是的
+        std::fs::write(addons.join("a.vpk"), b"old").unwrap();
+        std::fs::write(addons.join("a_1.vpk"), b"old").unwrap();
+        std::fs::write(addons.join("stranger.vpk"), b"x").unwrap();
+
+        let known = vec!["a.vpk".to_string()];
+        let sweep = sweep_game_addons(&settings, &ctx, &known).unwrap();
+
+        assert!(sweep.blocked(), "有外来文件必须拦住");
+        assert_eq!(sweep.foreign, vec!["stranger.vpk".to_string()]);
+        // 拦住时不能有任何副作用：`_1` 残留也得留着
+        assert!(sweep.removed.is_empty(), "拦住时不该删任何东西");
+        for name in ["a.vpk", "a_1.vpk", "stranger.vpk"] {
+            assert!(addons.join(name).exists(), "{name} 不该被删掉");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 全是自己人：清掉旧副本（含 `_1`），外来文件为空
+    #[test]
+    fn sweep_clears_leftovers_including_numbered_copies() {
+        let (dir, addons, settings, ctx) = fake_library("sweep_clean");
+        for name in ["a.vpk", "b.vpk"] {
+            std::fs::write(ctx.mods_dir.join(name), name.as_bytes()).unwrap();
+            std::fs::write(addons.join(name), b"old").unwrap();
+        }
+        std::fs::write(addons.join("a_2.vpk"), b"old").unwrap();
+        // 不相干的东西必须留着
+        std::fs::write(addons.join("addonlist.txt"), b"\xff").unwrap();
+
+        let known = vec!["a.vpk".to_string(), "b.vpk".to_string()];
+        let sweep = sweep_game_addons(&settings, &ctx, &known).unwrap();
+
+        assert!(!sweep.blocked());
+        assert!(sweep.foreign.is_empty());
+        // 回收站在某些环境里会失败，那时应落到 failed 而不是静默丢掉
+        assert_eq!(sweep.removed.len() + sweep.failed.len(), 3);
+        for name in &sweep.removed {
+            assert!(!addons.join(name).exists(), "{} 应已移入回收站", name);
+        }
+        for name in &sweep.failed {
+            assert!(addons.join(name).exists(), "{} 没删掉就该还在", name);
+        }
+        assert!(addons.join("addonlist.txt").exists(), "非 vpk 文件不归我们管");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 同名同体积 = 已经装好了，别删（复制模式下无脑删会让每次应用都重传整库）
+    #[test]
+    fn sweep_keeps_matching_copies() {
+        let (dir, addons, settings, ctx) = fake_library("sweep_keep");
+        std::fs::write(ctx.mods_dir.join("a.vpk"), b"same-bytes").unwrap();
+        std::fs::write(addons.join("a.vpk"), b"same-bytes").unwrap();
+
+        let sweep = sweep_game_addons(&settings, &ctx, &["a.vpk".to_string()]).unwrap();
+
+        assert!(!sweep.blocked());
+        assert!(sweep.removed.is_empty(), "体积一致的不该被清掉");
+        assert!(addons.join("a.vpk").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 库目录本身就是游戏 addons（配置串了）：那边全是原件，一个都不能碰
+    #[test]
+    fn sweep_skips_when_library_is_the_addons_dir() {
+        let (dir, addons, settings, mut ctx) = fake_library("sweep_self");
+        std::fs::write(addons.join("a.vpk"), b"kept").unwrap();
+        ctx.mods_dir = addons.clone();
+
+        let sweep = sweep_game_addons(&settings, &ctx, &["a.vpk".to_string()]).unwrap();
+
+        assert!(!sweep.blocked());
+        assert!(sweep.removed.is_empty(), "库目录就是 addons 时不许清任何东西");
         assert!(addons.join("a.vpk").exists());
 
         std::fs::remove_dir_all(&dir).ok();

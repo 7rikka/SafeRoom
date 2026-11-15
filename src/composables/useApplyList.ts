@@ -12,7 +12,7 @@ import { useToast } from "./useToast";
  * 清单互抢 addonlist.txt。
  */
 
-export type ApplyPhase = "idle" | "start" | "push" | "apply" | "done" | "error";
+export type ApplyPhase = "idle" | "start" | "push" | "apply" | "done" | "blocked" | "error";
 
 export interface ApplyOptions {
   libraryId: string | null;
@@ -243,6 +243,17 @@ export function useApplyList() {
       speed.value = 0;
       running.value = false;
       stopTimers();
+
+      // addons 里有不属于本库的文件：后端在动任何东西之前就停了，
+      // 这里不能说「已应用」，得让用户看清楚是什么挡住了
+      const blocked = res.sweep?.foreign.length ?? 0;
+      if (blocked) {
+        phase.value = "blocked";
+        toast.error(
+          `游戏 addons 里有 ${blocked} 个文件不属于这个库，已停止推送，什么都没有改动`,
+        );
+        return res;
+      }
 
       const extra = res.missing ? `，${res.missing} 个文件库里没有已跳过` : "";
       const pushed = res.pushed ? `，推送 ${res.pushed} 个进游戏` : "";

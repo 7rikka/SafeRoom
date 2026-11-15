@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import Icon from "./Icon.vue";
+import { api } from "@/api";
 import { useApplyList, INSTALL_MODE_LABEL } from "@/composables/useApplyList";
 import { formatBytes, formatDuration } from "@/utils";
 
@@ -39,6 +40,8 @@ const phaseText = computed(() => {
       return "正在写入添加列表";
     case "done":
       return "已完成";
+    case "blocked":
+      return "已停止";
     case "error":
       return "出错了";
     default:
@@ -107,6 +110,24 @@ const addonlistLine = computed(() => {
     : { ok: false, text: res.addonlistNote ?? "addonlist.txt 写入校验失败" };
 });
 
+/**
+ * addons 里不属于本库的文件。
+ *
+ * 非空 = 这次推送在动任何文件之前就停下了：那既不是本库能删的，
+ * 也不能任由清单把它挤掉（apply_preset 会把不在清单里的关掉）。
+ */
+const blockedForeign = computed(() => result.value?.sweep?.foreign ?? []);
+
+/** 想清却清不掉的旧副本（被游戏或安全软件占着，多半会出现 `_1` 副本） */
+const sweepFailed = computed(() => result.value?.sweep?.failed ?? []);
+
+/** 这次清掉了多少旧副本 */
+const sweptCount = computed(() => result.value?.sweep?.removed.length ?? 0);
+
+function openAddons() {
+  void api.openGameAddonsDir().catch(() => {});
+}
+
 function onKey(e: KeyboardEvent) {
   // 别让 Esc / Enter 冒到下面的清单窗口，那边也有快捷键
   e.stopPropagation();
@@ -135,7 +156,10 @@ function onKey(e: KeyboardEvent) {
       >
         <header class="apply-head">
           <div class="apply-badge" :class="phase">
-            <Icon :name="phase === 'done' ? 'check' : phase === 'error' ? 'alert' : 'layers'" :size="18" />
+            <Icon
+              :name="phase === 'done' ? 'check' : phase === 'error' || phase === 'blocked' ? 'alert' : 'layers'"
+              :size="18"
+            />
           </div>
           <div class="apply-title">
             <h3>应用清单《{{ listName }}》</h3>
@@ -150,7 +174,7 @@ function onKey(e: KeyboardEvent) {
           </button>
         </header>
 
-        <p v-if="showSymlinkHint && phase !== 'done'" class="apply-note warn">
+        <p v-if="showSymlinkHint && phase !== 'done' && phase !== 'blocked'" class="apply-note warn">
           <Icon name="shield" :size="14" />
           <span>
             符号链接（软连接）需要管理员权限，Windows 会弹出「用户账户控制」授权框，请点<strong>允许</strong>；
@@ -158,12 +182,34 @@ function onKey(e: KeyboardEvent) {
           </span>
         </p>
 
-        <p v-else-if="!push && phase !== 'done'" class="apply-note info">
+        <p v-else-if="!push && phase !== 'done' && phase !== 'blocked'" class="apply-note info">
           <Icon name="info" :size="14" />
           <span>当前库不需要搬文件，只是把这份清单写进游戏添加列表。</span>
         </p>
 
-        <div class="apply-progress">
+        <!-- addons 里有不属于本库的文件：整次推送已经在动手前停下 -->
+        <div v-if="phase === 'blocked'" class="apply-blocked">
+          <p class="blocked-title">
+            <Icon name="alert" :size="14" />
+            <span>游戏 addons 里有 {{ blockedForeign.length }} 个文件不属于这个库，已停止推送</span>
+          </p>
+          <ul class="blocked-list">
+            <li v-for="f in blockedForeign.slice(0, 50)" :key="f" :title="f">{{ f }}</li>
+            <li v-if="blockedForeign.length > 50" class="more">
+              还有 {{ blockedForeign.length - 50 }} 个…
+            </li>
+          </ul>
+          <p class="blocked-note">
+            这些文件不是本库装的。继续推送会把它们从游戏加载列表里挤掉，自动删掉又等于替你删文件，
+            所以这次什么都没改动。把它们移走（或导入这个库）后再重新应用。
+          </p>
+          <button class="btn btn-ghost blocked-open" @click="openAddons">
+            <Icon name="folder" :size="14" />
+            打开 addons 目录
+          </button>
+        </div>
+
+        <div v-if="phase !== 'blocked'" class="apply-progress">
           <div class="bar">
             <div class="bar-fill" :class="{ done: phase === 'done' }" :style="{ width: `${percent}%` }" />
           </div>
@@ -230,6 +276,18 @@ function onKey(e: KeyboardEvent) {
             <Icon name="alert" :size="13" />
             {{ result.pushFailed }} 个推送失败，可在下载/日志窗口查看原因
           </p>
+          <p v-if="sweptCount" class="done-file">
+            <Icon name="trash" :size="13" />
+            <span>推送前清掉了 {{ sweptCount }} 个 addons 里的旧副本（已移入回收站）</span>
+          </p>
+          <p v-if="sweepFailed.length" class="done-warn">
+            <Icon name="alert" :size="13" />
+            <span>
+              {{ sweepFailed.length }} 个旧副本没能清理（可能被游戏占用），这次可能多出 `_1` 副本：{{
+                sweepFailed.slice(0, 3).join("；")
+              }}
+            </span>
+          </p>
           <p v-if="addonlistLine" class="done-file" :class="{ bad: !addonlistLine.ok }">
             <Icon :name="addonlistLine.ok ? 'file' : 'alert'" :size="13" />
             <span :title="result?.path ?? ''">{{ addonlistLine.text }}</span>
@@ -247,7 +305,9 @@ function onKey(e: KeyboardEvent) {
         <footer class="apply-actions">
           <span v-if="running" class="faint hint">关掉这个窗口不影响推送，它会继续跑</span>
           <button v-if="running" class="btn btn-ghost" @click="close">后台运行</button>
-          <button v-else-if="phase === 'error'" class="btn" @click="close">关闭</button>
+          <button v-else-if="phase === 'error' || phase === 'blocked'" class="btn" @click="close">
+            关闭
+          </button>
           <button v-else class="btn btn-primary" @click="close">完成</button>
         </footer>
       </div>
@@ -303,7 +363,8 @@ function onKey(e: KeyboardEvent) {
   border-color: var(--ok-line);
 }
 
-.apply-badge.error {
+.apply-badge.error,
+.apply-badge.blocked {
   background: var(--danger-soft);
   color: var(--danger-text);
   border-color: var(--danger-line);
@@ -548,6 +609,67 @@ function onKey(e: KeyboardEvent) {
   color: var(--danger-text);
   font-size: 11.5px;
   line-height: 1.6;
+}
+
+/* addons 里有外来文件：红色面板，把文件名一条条摆出来，别让人只知道「被拦了」 */
+.apply-blocked {
+  margin-top: 12px;
+  padding: 11px 12px 12px;
+  border-radius: 10px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+}
+
+.blocked-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.6;
+  color: var(--danger-text);
+}
+
+.blocked-list {
+  max-height: 132px;
+  margin: 8px 0 0;
+  padding: 6px 8px;
+  list-style: none;
+  overflow-y: auto;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--line-soft);
+}
+
+.blocked-list li {
+  padding: 1px 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.blocked-list .more {
+  color: var(--text-3);
+}
+
+.blocked-note {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+
+.blocked-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 9px;
+  font-size: 11.5px;
 }
 
 .apply-actions {

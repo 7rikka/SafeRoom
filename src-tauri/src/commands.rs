@@ -676,7 +676,7 @@ pub fn addonlist_lock_set(
 }
 
 /// 「应用清单」的结果。
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApplyListResult {
     pub name: String,
@@ -705,6 +705,11 @@ pub struct ApplyListResult {
     pub addonlist_ok: Option<bool>,
     /// 回读失败 / 条数不符时的说明，成功时是 None
     pub addonlist_note: Option<String>,
+    /// 推送前对游戏 addons 的体检结果（没推送 / 没配游戏目录时是 None）。
+    ///
+    /// `foreign` 非空代表这次**没有推送**：addons 里有不属于本库的文件，
+    /// 进去会被清单挤掉、删掉又是在动别人的东西，只能停下来问。
+    pub sweep: Option<libraries::AddonsSweep>,
 }
 
 /// 推送进度事件的负载（前端画进度条用）。
@@ -775,6 +780,48 @@ pub async fn list_apply_push(
         // 只有自建库需要「推送」：游戏库本来就是 addons 目录，写 addonlist 就够了
         let push = install && !ctx.is_game() && settings.game_dir.is_some();
         let mode = settings.install_mode().as_str().to_string();
+
+        // 推送前先体检游戏 addons：把以前推送留下的旧副本清进回收站；
+        // 碰上库里没有的文件就整单中止 —— 那既不是我们能删的，也不能让它被清单挤掉
+        let mut sweep: Option<libraries::AddonsSweep> = None;
+        if push {
+            let outcome = libraries::sweep_game_addons(&settings, &ctx, &all)?;
+            if outcome.blocked() {
+                let preview = outcome
+                    .foreign
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("、");
+                logs::warn(
+                    "library",
+                    format!(
+                        "《{}》推送中止：游戏 addons 里有 {} 个文件不属于本库（{}）",
+                        list.name,
+                        outcome.foreign.len(),
+                        preview
+                    ),
+                );
+                return Ok(ApplyListResult {
+                    name: list.name.clone(),
+                    missing,
+                    locked: ctx.enabled.addonlist_locked(),
+                    sweep: Some(outcome),
+                    ..Default::default()
+                });
+            }
+            if !outcome.removed.is_empty() {
+                logs::cmd(
+                    "library",
+                    format!(
+                        "推送前清理游戏 addons：{} 个旧副本已移入回收站",
+                        outcome.removed.len()
+                    ),
+                );
+            }
+            sweep = Some(outcome);
+        }
 
         let bytes_total: u64 = if push && mode == "copy" {
             order
@@ -946,6 +993,7 @@ pub async fn list_apply_push(
             addonlist_entries,
             addonlist_ok,
             addonlist_note,
+            sweep,
         };
 
         emit("done", order.len(), None, bytes_total);
