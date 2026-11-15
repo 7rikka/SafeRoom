@@ -2180,13 +2180,20 @@ async function unblacklistServer(server: ServerInfo) {
 /* ===================== 自定义准星 ===================== */
 
 /**
- * L4D2 的准星只有 8 个 convar 可调 —— 这份清单是从游戏 `client.dll` 里
- * 抠出来的字符串，又和 Valve 官方 wiki 的 cvar 列表逐项对过，两边完全一致。
+ * L4D2 的准星只有 **6 个** convar 可调 —— 这份清单是从游戏运行时控制台
+ * 实际导出的（`cl_crosshair_*` 全部能查到），每条都带 `client archive`，
+ * 也就是能直接粘控制台、也能写进 autoexec.cfg 持久生效。
  *
  * 特别提醒：**L4D2 不支持** `cl_crosshair_file` / `cl_crosshair_scale` /
  * `cl_crosshair_gap` / `cl_crosshair_outline` —— 那是 TF2 / CS 的东西，
  * 这几个名字在 client.dll 里根本不存在。所以准星形状是固定的，
- * 只能调颜色、透明度、粗细，外加散布圆。
+ * 只能调颜色、透明度、粗细和动态张合。
+ *
+ * 另有 `cl_crosshair_circle_alpha` / `cl_crosshair_circle_mode`（散布圆）
+ * 在 client.dll 里注册了，但它们是**隐藏 cvar**：控制台直接输名字会报
+ * Unknown command，只能用 `script Convars.SetValue(...)` 调用，而 script 是
+ * 作弊命令、这两条也不带 archive 标记、换图就重置。属于实验性玩法，
+ * 不适合做成常规参数，所以这里不做。
  */
 interface CrosshairState {
   red: number;
@@ -2195,11 +2202,9 @@ interface CrosshairState {
   alpha: number;
   thickness: number;
   dynamic: number;
-  circleAlpha: number;
-  circleMode: number;
 }
 
-/** 各 convar 的默认值（官方 wiki 的 default 列） */
+/** 各 convar 的默认值（游戏控制台里的 def. 值） */
 const CROSSHAIR_DEFAULTS: CrosshairState = {
   red: 138,
   green: 182,
@@ -2207,8 +2212,6 @@ const CROSSHAIR_DEFAULTS: CrosshairState = {
   alpha: 255,
   thickness: 2,
   dynamic: 1,
-  circleAlpha: 0,
-  circleMode: 0,
 };
 
 const xhair = reactive<CrosshairState>({ ...CROSSHAIR_DEFAULTS });
@@ -2220,7 +2223,7 @@ function resetCrosshair() {
 }
 
 /**
- * 套用配色预设 —— 只改预设里给的字段，其余（粗细/动态/散布圆）保持不动。
+ * 套用配色预设 —— 只改预设里给的字段，其余（粗细 / 动态）保持不动。
  * 整份覆盖会让用户调好的参数被无声重置掉。
  */
 function applyPreset(state: Partial<CrosshairState>) {
@@ -2230,8 +2233,8 @@ function applyPreset(state: Partial<CrosshairState>) {
 /**
  * 常用配色。第一个就是官方默认值（淡蓝色），其余是玩家常用的几套。
  *
- * 只管颜色（RGB + 透明度），**不动**粗细 / 动态 / 散布圆 ——
- * 用户换个配色时不该把自己调好的粗细和散布圆一起重置掉。
+ * 只管颜色（RGB + 透明度），**不动**粗细 / 动态 ——
+ * 用户换个配色时不该把自己调好的参数一起重置掉。
  */
 const CROSSHAIR_PRESETS: { name: string; note: string; state: Partial<CrosshairState> }[] = [
   {
@@ -2256,7 +2259,7 @@ const CROSSHAIR_PRESETS: { name: string; note: string; state: Partial<CrosshairS
   },
   {
     name: "隐形",
-    note: "全透明，只留散布圆",
+    note: "全透明，准星完全不可见",
     state: { alpha: 0 },
   },
 ];
@@ -2290,7 +2293,7 @@ const xhairOpacity = computed(() => xhair.alpha / 255);
  * L4D2 的准星是 4 段短线围出一个**中心空隙**，不是连通的十字；
  * 臂长固定，粗细由 `cl_crosshair_thickness` 决定。
  *
- * 预览按 1 游戏像素 = 6 屏幕像素放大，这样粗细档位（1~10）之间的
+ * 预览按 1 游戏像素 = 6 屏幕像素放大，这样粗细档位（1~5）之间的
  * 差异一眼能看出来；实际游戏里是屏幕像素，所以数字会小得多。
  */
 const XHAIR_SCALE = 6;
@@ -2299,6 +2302,20 @@ const XHAIR_GAP = 3;
 
 /** 准星层的边长（正方形，臂的位置按它算比例） */
 const XHAIR_STAGE = 200;
+
+/**
+ * 「散布模拟」滑杆 —— 模拟不同武器/姿态下的散布量。
+ *
+ * `cl_crosshair_dynamic` 的官方描述是 "Crosshair scales based on accuracy"，
+ * 也就是准星会随准确度张开。所以这个滑杆驱动的是**准星臂之间的空隙**，
+ * 而不是画一个散布圆（L4D2 那个散布圆是隐藏 cvar，见上面的说明）。
+ */
+const xhairSpread = ref(30);
+
+/** 动态模式下准星额外张开的距离（游戏像素） */
+const xhairDynamicGap = computed(() =>
+  xhair.dynamic ? (xhairSpread.value / 100) * 6 : 0,
+);
 
 /** 单条臂的 CSS 矩形（百分比，相对准星层） */
 interface XhairArm {
@@ -2309,10 +2326,13 @@ interface XhairArm {
 const xhairArms = computed<XhairArm[]>(() => {
   const t = Math.max(1, xhair.thickness) * XHAIR_SCALE;
   const len = XHAIR_ARM_LEN * XHAIR_SCALE;
-  // 中心空隙要比臂宽大，否则粗细一调大四条臂就互相叠上、
+  // 中心空隙要比臂宽大，否则粗细一调大四条臂就在拐角互相叠上、
   // 把中央的空隙填死（看着像一块实心方块，不像准星）。
-  // 粗细越大空隙跟着张开一点，保证任何档位都还是「四条独立的臂」。
-  const gap = Math.max(XHAIR_GAP, xhair.thickness * 2) * XHAIR_SCALE;
+  // 粗细越大空隙跟着张开一点，保证 1~5 任何档位都还是「四条独立的臂」。
+  // 动态模式再按散布模拟值额外张开，模拟真实的张合。
+  const gap =
+    (Math.max(XHAIR_GAP, xhair.thickness + 1) + xhairDynamicGap.value) *
+    XHAIR_SCALE;
   // 中心点在正中，四条臂从 gap 处往外延伸；用百分比跟着容器缩放
   const c = 50;
   const half = (v: number) => (v / 2 / XHAIR_STAGE) * 100;
@@ -2350,70 +2370,9 @@ const xhairArms = computed<XhairArm[]>(() => {
 });
 
 /**
- * 散布圆的半径（预览百分比）。
- *
- * 准星是「随散布缩放」的：动态模式下开枪/移动会让准星张开。
- * 这里给一个可调的「散布」滑杆模拟不同武器的状态，
- * 让 `cl_crosshair_dynamic` 的效果看得出来。
+ * 常规 convar —— 游戏控制台里实测能查到的这 6 条，全部带 `client archive`：
+ * 可以直接粘进控制台，也可以写进 autoexec.cfg 持久生效。
  */
-const xhairSpread = ref(30);
-
-/** 动态准星张开后的额外半径（游戏像素） */
-const xhairDynamicRadius = computed(() =>
-  xhair.dynamic ? (xhairSpread.value / 100) * 18 : 0,
-);
-
-/** 散布圆的实际半径（游戏像素） */
-const xhairCircleRadius = computed(
-  () => XHAIR_ARM_LEN + XHAIR_GAP / 2 + xhairDynamicRadius.value,
-);
-
-/** 散布圆在预览里的直径（百分比，相对准星层） */
-const xhairCircleSize = computed(
-  () => (xhairCircleRadius.value * 2 * XHAIR_SCALE * 100) / XHAIR_STAGE,
-);
-
-/**
- * 散布圆的颜色。
- *
- * `cl_crosshair_circle_mode` 的三个档（官方描述）：
- * - 0 = 实际瞄准误差 + 弹丸散布（合成一个圆）
- * - 1 = 绿色是瞄准误差，红色是弹丸散布（两个圆）
- * - 2 = 画在十字线内侧
- */
-const xhairCircleStyle = computed<CSSProperties>(() => {
-  if (xhair.circleAlpha <= 0) return { display: "none" };
-  const alpha = xhair.circleAlpha / 255;
-  const mode = xhair.circleMode;
-  if (mode === 1) {
-    // 两个同心圆：绿=瞄准误差，红=弹丸散布
-    return {
-      display: "block",
-      border: "2px solid rgba(80, 220, 80, 0.85)",
-      background: "rgba(220, 60, 60, 0.35)",
-      opacity: String(alpha),
-    };
-  }
-  if (mode === 2) {
-    // 内侧：圆画在准星臂围出的空隙里（注意保留 translate，否则圆会跑偏）
-    return {
-      display: "block",
-      border: "2px solid rgba(230, 230, 230, 0.85)",
-      background: "transparent",
-      opacity: String(alpha),
-      transform: "translate(-50%, -50%) scale(0.42)",
-    };
-  }
-  // 默认 0：合成一个圆
-  return {
-    display: "block",
-    border: "2px solid rgba(235, 235, 235, 0.8)",
-    background: "transparent",
-    opacity: String(alpha),
-  };
-});
-
-/** 当前设置生成的 convar 命令（按官方 wiki 的顺序） */
 const xhairCommands = computed<string[]>(() => [
   `cl_crosshair_red ${xhair.red}`,
   `cl_crosshair_green ${xhair.green}`,
@@ -2421,8 +2380,6 @@ const xhairCommands = computed<string[]>(() => [
   `cl_crosshair_alpha ${xhair.alpha}`,
   `cl_crosshair_thickness ${xhair.thickness}`,
   `cl_crosshair_dynamic ${xhair.dynamic}`,
-  `cl_crosshair_circle_alpha ${xhair.circleAlpha}`,
-  `cl_crosshair_circle_mode ${xhair.circleMode}`,
 ]);
 
 /** 一行一条的控制台代码 */
@@ -2431,22 +2388,25 @@ const xhairConsoleCode = computed(() => xhairCommands.value.join("\n"));
 /**
  * autoexec.cfg 片段：带注释，粘进 `left4dead2\cfg\autoexec.cfg` 就能用。
  *
- * 准星那几个 convar 都带 `a` 标记（可在 autoexec 里执行），
- * 所以这样写是合法的。
+ * 只放控制台里标着 `client archive`（可存档）的常规 convar —— 引擎存档时会记住它们。
  */
 const xhairAutoexec = computed(() => {
   const lines = [
     "// ===== L4D2 准星（由 SafeRoom 工具箱 · 自定义准星 导出）=====",
-    "// 改完这条 autoexec 生效；进游戏后按 ~ 呼出控制台也能直接输下面这些命令",
+    "// 粘进 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效",
+    "// 下面这 6 条在游戏控制台里都标着 client archive（可存档），引擎会记住你的选择",
   ];
   for (const cmd of xhairCommands.value) lines.push(cmd);
-  return lines.join("\n");
+    lines.push("");
+    lines.push("// 散布圆（cl_crosshair_circle_alpha / cl_crosshair_circle_mode）是隐藏 cvar，");
+    lines.push("// 写在这里不生效，故略 —— 细节见工具箱里的说明。");
+    return lines.join("\n");
 });
 
 /** 复制一段文本并提示（copyText 失败会自己兜底 execCommand，所以只认返回值） */
-async function copyXhair(text: string, what: string) {
+async function copyXhair(text: string, what: string, tip = "去控制台粘贴就行") {
   const ok = await copyText(text);
-  if (ok) toast.success(`${what}已复制，去控制台粘贴就行`);
+  if (ok) toast.success(`${what}已复制，${tip}`);
   else toast.error("复制失败，手动选中下面的代码复制吧");
 }
 
@@ -3208,16 +3168,6 @@ function copyXhairAutoexec() {
 
             <!-- 准星层：正方形，准星精确居中 -->
             <div class="xh-viewport">
-              <!-- 散布圆 -->
-              <div
-                class="xh-circle"
-                :style="{
-                  ...xhairCircleStyle,
-                  width: `${xhairCircleSize}px`,
-                  height: `${xhairCircleSize}px`,
-                }"
-              ></div>
-
               <!-- 准星四臂 -->
               <div class="xh-arms" :style="{ opacity: String(xhairOpacity) }">
                 <div
@@ -3341,7 +3291,7 @@ function copyXhairAutoexec() {
               class="xh-range"
               type="range"
               min="1"
-              max="10"
+              max="5"
               step="1"
             />
           </div>
@@ -3353,31 +3303,6 @@ function copyXhairAutoexec() {
               :model-value="xhair.dynamic === 1"
               @update:model-value="xhair.dynamic = $event ? 1 : 0"
             />
-          </div>
-
-          <!-- 散布圆 -->
-          <div class="field">
-            <label class="label">
-              <span>散布圆透明度</span>
-              <span class="mono faint">{{ xhair.circleAlpha }}</span>
-            </label>
-            <input
-              v-model.number="xhair.circleAlpha"
-              class="xh-range"
-              type="range"
-              min="0"
-              max="255"
-              step="1"
-            />
-          </div>
-
-          <div class="field">
-            <label class="label">散布圆模式</label>
-            <select v-model.number="xhair.circleMode" class="input">
-              <option :value="0">0 · 实际瞄准误差 + 弹丸散布</option>
-              <option :value="1">1 · 绿=瞄准误差，红=弹丸散布</option>
-              <option :value="2">2 · 画在十字线内侧</option>
-            </select>
           </div>
         </div>
 
@@ -3420,6 +3345,12 @@ function copyXhairAutoexec() {
               <span class="mono">cl_crosshair_outline</span>
               这几个是 TF2 / CS 的命令，L4D2 的 <span class="mono">client.dll</span> 里根本没有。
               想换形状只能装 MOD。
+              <br />
+              「散布圆」（<span class="mono">cl_crosshair_circle_alpha</span> /
+              <span class="mono">cl_crosshair_circle_mode</span>）在 L4D2 里是<strong>隐藏命令</strong>：
+              控制台直接输名字会报 Unknown command，得开作弊用
+              <span class="mono">script Convars.SetValue(...)</span> 调用、换图就失效，
+              所以没有做成常规参数。
             </div>
           </div>
         </div>
@@ -5184,16 +5115,6 @@ function copyXhairAutoexec() {
   width: min(78%, 220px);
   aspect-ratio: 1 / 1;
   transform: translate(-50%, -50%);
-  pointer-events: none;
-}
-
-/* 散布圆：跟着准星居中 */
-.xh-circle {
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  border-radius: 50%;
   pointer-events: none;
 }
 
