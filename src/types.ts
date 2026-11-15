@@ -530,8 +530,14 @@ export interface ModMetaView {
   lifetimeFavorited: number | null;
   views: number | null;
   workshopUpdated: number | null;
-  /** 校验时记下的包内路径条数（0 = 还没校验过） */
-  filesRecorded: number;
+  /** 包内文件数（校验或拆包分析时数出来的；null = 这个包还没打开过） */
+  fileCount: number | null;
+  /** 工坊网页（简体中文）简介：面板直接显示这份，不联网 */
+  desc: string | null;
+  /** 简介的带链接分段版，空数组表示按 `desc` 平铺 */
+  descSegs: DescSeg[];
+  /** 抓这份简介的时间（毫秒） */
+  descAt: number | null;
 }
 
 /** 保存加载顺序的结果 */

@@ -568,6 +568,11 @@ pub async fn mod_detail(
                 size,
                 mtime,
             );
+            // 「文件」格读的是 meta.json 里的 fileCount：老数据没有这个字段，
+            // 打开一次详情就补齐（一个数字不值得每次开面板都去数一遍 vpk）
+            if let Some(analysis) = detail.analysis.as_ref() {
+                addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count);
+            }
             Ok((detail, ctx.mods_dir.clone()))
         },
     )
@@ -3765,6 +3770,7 @@ pub async fn mod_verify(
                 files.sort_unstable();
                 files.dedup();
                 report.file_count = files.len();
+                folder.file_count = Some(files.len());
                 folder.files = files;
                 entry
             }
@@ -3981,8 +3987,46 @@ pub struct ModMetaView {
     pub lifetime_favorited: Option<u64>,
     pub views: Option<u64>,
     pub workshop_updated: Option<u64>,
-    /// 校验时记下的包内路径条数（0 = 还没校验过）
-    pub files_recorded: usize,
+    /// 包内文件数（校验或拆包分析时数出来的；`None` = 这个包还没打开过）
+    pub file_count: Option<usize>,
+    /// 工坊网页（简体中文）简介：面板直接显示这份，不联网
+    pub desc: Option<String>,
+    /// 简介的带链接分段版，空表示按 `desc` 平铺
+    pub desc_segs: Vec<workshop::DescSeg>,
+    /// 抓这份简介的时间（毫秒）
+    pub desc_at: Option<u64>,
+}
+
+impl ModMetaView {
+    fn from_meta(meta: addons::FolderMeta) -> Self {
+        // 老数据没有 `fileCount`，但校验时写下的 `files` 清单条数一样准
+        let file_count = meta
+            .file_count
+            .or_else(|| (!meta.files.is_empty()).then_some(meta.files.len()));
+        Self {
+            workshop_id: meta.workshop_id,
+            title: meta.title,
+            author: meta.author,
+            author_name: meta.author_name,
+            published_at: meta.published_at,
+            added_at: meta.added_at,
+            source_url: meta.source_url,
+            filename: meta.filename,
+            file_size: meta.file_size,
+            file_url: meta.file_url,
+            preview_url: meta.preview_url,
+            subscriptions: meta.subscriptions,
+            favorited: meta.favorited,
+            lifetime_subscriptions: meta.lifetime_subscriptions,
+            lifetime_favorited: meta.lifetime_favorited,
+            views: meta.views,
+            workshop_updated: meta.workshop_updated,
+            file_count,
+            desc: meta.desc,
+            desc_segs: meta.desc_segs,
+            desc_at: meta.desc_at,
+        }
+    }
 }
 
 /// 读某个 MOD 自己的 `meta.json`：不联网、不改盘，纯读。
@@ -4003,26 +4047,68 @@ pub fn mod_meta_read(
     let Some(meta) = addons::read_folder_meta(&path) else {
         return Ok(None);
     };
-    Ok(Some(ModMetaView {
-        workshop_id: meta.workshop_id,
-        title: meta.title,
-        author: meta.author,
-        author_name: meta.author_name,
-        published_at: meta.published_at,
-        added_at: meta.added_at,
-        source_url: meta.source_url,
-        filename: meta.filename,
-        file_size: meta.file_size,
-        file_url: meta.file_url,
-        preview_url: meta.preview_url,
-        subscriptions: meta.subscriptions,
-        favorited: meta.favorited,
-        lifetime_subscriptions: meta.lifetime_subscriptions,
-        lifetime_favorited: meta.lifetime_favorited,
-        views: meta.views,
-        workshop_updated: meta.workshop_updated,
-        files_recorded: meta.files.len(),
-    }))
+    Ok(Some(ModMetaView::from_meta(meta)))
+}
+
+/// 重新去工坊网页抓一次简介，写进 MOD 自己的 `meta.json`，返回刷新后的视图。
+///
+/// 详情面板只在打开时读本地那份（跨国网络不该卡在每次开面板上），要更新得由用户
+/// 点「重新获取」。**无视 10 分钟缓存**：点了这个按钮就是不信手上那份。
+///
+/// 失败分两种，都原样抛给前端提示：网络不通（多半是代理）、网页里没简介。
+#[tauri::command]
+pub async fn mod_desc_refresh(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<ModMetaView> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    if path.parent() == Some(ctx.mods_dir.as_path()) {
+        return Err(AppError::other(
+            "这个 MOD 平铺在库根，没有自己的 meta.json，简介没处存",
+        ));
+    }
+    let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+    let id = meta
+        .workshop_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            // 兜底：下载回来的 vpk 名就是物品 id（`2927231410.vpk`），
+            // meta.json 里没写 workshopId 的老数据靠它
+            let stem = file_name.rsplit('/').next().unwrap_or(&file_name);
+            let stem = stem.strip_suffix(".vpk").unwrap_or(stem).trim();
+            (stem.len() >= 6 && stem.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| stem.to_string())
+        })
+        .ok_or_else(|| AppError::other("不是工坊来源的 MOD，网页上没有简介"))?;
+
+    let page = tauri::async_runtime::spawn_blocking(move || workshop::page_desc_fresh(&id, &settings))
+        .await
+        .map_err(|e| AppError::other(format!("抓取简介的任务异常: {e}")))?
+        .ok_or_else(|| AppError::other("网页里没读到简介（可能已下架，或代理不通）"))?;
+
+    if page.description.trim().is_empty() {
+        return Err(AppError::other("工坊页面上这段简介是空的"));
+    }
+    let at = addons::now_millis();
+    meta.desc = Some(page.description.clone());
+    meta.desc_segs = page.segments.clone();
+    meta.desc_at = Some(at);
+    // 顺带把昵称补上：这次抓的就是作者那一栏，别再单独请求一遍
+    if meta.author_name.as_deref().unwrap_or("").trim().is_empty() {
+        if let Some(name) = page.author_name.as_deref().map(str::trim) {
+            if !name.is_empty() {
+                meta.author_name = Some(name.to_string());
+            }
+        }
+    }
+    addons::write_folder_meta(&path, &meta)?;
+    Ok(ModMetaView::from_meta(meta))
 }
 
 /// 读某个 MOD 自己 `meta.json` 的**原文**。

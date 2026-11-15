@@ -57,7 +57,7 @@ pub struct TagGroup {
 /// 工坊简介里的链接有两种写法——接口给的是 BBCode `[url=地址]文字[/url]`，
 /// 网页给的是 `<a href=…>文字</a>`——两边都在后端解析成同一份分段，
 /// 前端不必再猜字符串格式，也不会把 `[www.gamemaps.com]` 这种尾巴当正文展示。
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DescSeg {
     pub text: String,
@@ -1763,6 +1763,18 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
         format!("网页简介 {} 字（{id}）", out.description.chars().count()),
     );
     Some(out)
+}
+
+/// 同 [`page_desc`]，但**无视 10 分钟缓存**先抓一次。
+///
+/// 详情面板的「重新获取」按钮就用它：用户点这个按钮的意思就是「我不信你手上
+/// 那份，去网上再看一眼」，还回缓存等于骗人。抓失败时缓存里那份也一并作废，
+/// 免得界面继续显示过期内容。
+pub fn page_desc_fresh(id: &str, settings: &Settings) -> Option<PageDesc> {
+    if let Ok(mut cache) = desc_cache().lock() {
+        cache.remove(id);
+    }
+    page_desc(id, settings)
 }
 
 /// 网页评分：`<div class="fileRatingDetails"><img src="…/5-star_large.png">`。

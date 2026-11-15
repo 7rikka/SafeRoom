@@ -8,7 +8,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
 import { IMPORT_TAG, translateTag } from "@/tags";
-import type { ModAnalysis, ModDetail, ModEntry, ModMetaView, PageDesc } from "@/types";
+import type { ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
 import {
   basename,
   copyText,
@@ -70,11 +70,12 @@ const heroStyle = computed<CSSProperties>(() => ({ "--hue": String(hue.value) })
 const description = computed(() => detail.value?.description || props.mod.description || "");
 
 /**
- * 简介一律用工坊网页（简体中文）那份：vpk 里的 addoninfo 常常是英文，
- * 而作者真正在维护的是工坊页面上那段文字。面板一打开就去拿，拿不到再退回本地。
+ * 简介：**只读 `meta.json` 里那份**，打开面板不联网。
+ *
+ * 工坊网页（简体中文）的文案比 vpk 里的 addoninfo 靠谱，但跨国网络不该卡在每次
+ * 开面板上；想让它跟上网页就点标题右边的「重新获取」，那一下才真去抓。
  */
-const pageDesc = ref<PageDesc | null>(null);
-const descLoading = ref(false);
+const descBusy = ref(false);
 
 /**
  * 这个 MOD 自己 `meta.json` 里的工坊原样字段（作者 ID / 文件名 / 直链 / 订阅收藏浏览数…）。
@@ -113,23 +114,27 @@ async function copyLink(url: string | null) {
   if (await copyText(url)) toast.success("已复制链接");
 }
 
-async function loadPageDesc() {
-  pageDesc.value = null;
-  const id = props.mod.workshopId;
-  if (!props.mod.isWorkshop || !id) return;
-  // 让后端把接口原样字段（作者 ID、filename、file_size、订阅收藏浏览数…）
-  // 写回 MOD 自己的 meta.json。已经补过时后端直接返回，不联网，所以每次都调没事。
-  void api.modWorkshopRefresh(props.mod.fileName).catch(() => {});
-  descLoading.value = true;
+/**
+ * 去工坊网页重新抓一次简介，结果由后端写进 `meta.json` 再返回。
+ *
+ * 成功之后整份视图都用返回值刷新（`descAt` / 作者昵称 / 原文都可能变），
+ * 顺手把列表里那行的作者名也更新掉。
+ */
+async function refreshDesc() {
+  if (descBusy.value) return;
+  descBusy.value = true;
   try {
-    pageDesc.value = await api.workshopPageDesc(id);
-    // 这一页顺带给了昵称：写回列表，表格那一行立刻跟着更新（后端也存进缓存了）
-    if (pageDesc.value?.authorName) noteAuthor(props.mod.fileName, pageDesc.value.authorName);
-  } catch {
-    // 抓不到不算错误：代理不通时退回本地简介，面板其余部分照常可用
-    pageDesc.value = null;
+    wsMeta.value = await api.modDescRefresh(props.mod.fileName, activeId.value ?? undefined);
+    metaRaw.value = await api
+      .modMetaRaw(props.mod.fileName, activeId.value ?? undefined)
+      .catch(() => metaRaw.value);
+    if (wsMeta.value?.authorName) noteAuthor(props.mod.fileName, wsMeta.value.authorName);
+    toast.success("简介已更新并写入 meta.json");
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    descBusy.value = false;
   }
-  descLoading.value = false;
 }
 
 /** 工坊简介里有 BBCode（[h1]、[b]、[url]…），转成能读的纯文本 */
@@ -144,19 +149,26 @@ function plainText(raw: string): string {
     .trim();
 }
 
-/** 网页简介带链接分段；没有分段（抓到的是纯文本）就让 DescText 平铺显示 */
-const descSegs = computed(() => pageDesc.value?.segments ?? []);
+/** 简介的带链接分段（存在 `meta.json` 里）；空就按纯文本平铺 */
+const descSegs = computed(() => wsMeta.value?.descSegs ?? []);
+/** `meta.json` 里那份工坊网页简介优先；没抓过才退回 vpk 里 addoninfo 的文字 */
 const descText = computed(() => {
-  if (pageDesc.value?.description) return pageDesc.value.description;
+  const stored = wsMeta.value?.desc?.trim();
+  if (stored) return stored;
   const local = (props.mod.workshopDescription ?? "").trim() || description.value;
   return plainText(local);
 });
-/** 简介是从哪来的：界面上标一下，免得用户以为工坊页面也是这么写的 */
-const descSource = computed(() => (pageDesc.value ? "工坊网页" : "addoninfo.txt"));
-/** 工坊物品但网页没抓到：给一句能操作的提示，而不是静默显示英文 */
+/** 简介是从哪来的：界面上标一下，免得用户以为 addoninfo 里就有这段中文 */
+const descSource = computed(() => (wsMeta.value?.desc ? "工坊网页" : "addoninfo.txt"));
+/** 工坊物品但还没存过网页简介：提示去点「重新获取」，而不是静默显示英文 */
 const descFallback = computed(
-  () => props.mod.isWorkshop && !descLoading.value && !pageDesc.value,
+  () => props.mod.isWorkshop && !descBusy.value && !wsMeta.value?.desc,
 );
+/** 「更新于 …」：抓过就显示，让用户知道这份是不是陈年旧文 */
+const descAtText = computed(() => {
+  const at = wsMeta.value?.descAt;
+  return at ? `获取于 ${formatDate(at)}` : "";
+});
 
 /**
  * 「原名」：用户没改名时这条 MOD 该显示的名字。
@@ -168,14 +180,14 @@ const descFallback = computed(
 const originalTitle = computed(() => {
   const own = originalTitleOf(props.mod);
   if (own) return own;
-  // 本地没记下工坊标题（老 MOD）时，网页那份中文标题也能顶上
-  const fromPage = (pageDesc.value?.title ?? "").trim();
-  return fromPage && !/^\d+$/.test(fromPage) ? fromPage : "";
+  // 本地没记下工坊标题（老 MOD）时，`meta.json` 里那份工坊标题也能顶上
+  const fromMeta = (wsMeta.value?.title ?? "").trim();
+  return fromMeta && !/^\d+$/.test(fromMeta) ? fromMeta : "";
 });
 
-/** 作者名：本地 meta 没有时用网页那份（同一个页面顺手抓的，不用再打限流接口） */
+/** 作者名：列表里没有时用 `meta.json` 里那份昵称快照（下载 / 校验时存下的） */
 const authorName = computed(
-  () => (props.mod.author ?? "").trim() || (pageDesc.value?.authorName ?? "").trim(),
+  () => (props.mod.author ?? "").trim() || (wsMeta.value?.authorName ?? "").trim(),
 );
 
 /**
@@ -305,22 +317,13 @@ const workshopSize = computed(() => {
 });
 
 /**
- * 「文件」格的小字：`filesRecorded` 是上一次校验写进 meta 的包内路径条数。
- * 和当前打开文件数不一致，说明包被换过（换了新版本、或手动覆盖），值得点出来。
+ * 「文件」格：直接读 `meta.json` 里的 `fileCount`（校验或拆包分析时记下的）。
+ *
+ * 后端不再为这一个数字开一遍 vpk；`meta.json` 里没有（老数据、平铺的 MOD）时
+ * 才退回详情接口现算的那个。
  */
-const filesNote = computed(() => {
-  const recorded = wsMeta.value?.filesRecorded ?? 0;
-  if (!recorded) return "";
-  const now = detail.value?.fileCount ?? 0;
-  // 详情还在路上时先不下结论，否则会闪一下「校验时记录」再变
-  if (!now) return "";
-  return now !== recorded ? `校验记录 ${fmtNum(recorded)} 条` : "校验时记录";
-});
-
-const filesNoteTitle = computed(() =>
-  filesNote.value.startsWith("校验记录")
-    ? "上一次校验时包里有这么多路径，和现在打开的文件数不一致，建议右键「校验」重算"
-    : "这个数字与校验时记录的包内路径数一致",
+const fileCount = computed(
+  () => wsMeta.value?.fileCount ?? detail.value?.fileCount ?? null,
 );
 
 /** 新分析过的优先，其次是详情接口带回来的，最后是列表里缓存的 */
@@ -395,6 +398,11 @@ function metaText(key: string, value: unknown): string | null {
   if (Array.isArray(value)) {
     // 包内路径动辄几千条，只报总数
     if (key === "files") return `${fmtNum(value.length)} 条路径`;
+    // 简介分段是 `{text, url}` 数组，String() 会变成一串 [object Object]
+    if (key === "descSegs") {
+      const links = value.filter((seg) => (seg as { url?: string | null }).url).length;
+      return links ? `${fmtNum(value.length)} 段 · ${fmtNum(links)} 条链接` : `${fmtNum(value.length)} 段`;
+    }
     if (!value.length) return "空";
     const head = value.slice(0, 3).map(String).join("、");
     return value.length > 3 ? `${fmtNum(value.length)} 项：${head}…` : head;
@@ -407,6 +415,8 @@ function metaText(key: string, value: unknown): string | null {
   }
   if (typeof value === "boolean") return value ? "是" : "否";
   const text = String(value).trim();
+  // 简介动辄上千字，字段表只给个开头，全文上面已经显示了
+  if (key === "desc" && text.length > 80) return `${text.slice(0, 80)}…（${text.length} 字）`;
   return text ? text : null;
 }
 
@@ -435,8 +445,10 @@ async function load() {
   localAnalysis.value = null;
   wsMeta.value = null;
   metaRaw.value = null;
-  // 简介和封面各走各的网络，别让其中一条慢的拖住整个面板
-  void loadPageDesc();
+  // 工坊数据（订阅/收藏/浏览数）由后端按接口补进 meta.json；已经补过的直接
+  // 返回不联网，所以每次打开都调没事。简介**不在这里抓**——那份只在用户点
+  // 「重新获取」时才更新。
+  void api.modWorkshopRefresh(props.mod.fileName, activeId.value ?? undefined).catch(() => null);
   try {
     detail.value = await api.detail(activeId.value ?? "", props.mod.fileName);
   } catch (err) {
@@ -633,8 +645,7 @@ watch(
                 <dt>文件</dt>
                 <dd>
                   <span v-if="loading" class="skeleton inline" />
-                  <template v-else>{{ detail ? `${fmtNum(detail.fileCount)} 个` : "—" }}</template>
-                  <span v-if="filesNote" class="aside" :title="filesNoteTitle">{{ filesNote }}</span>
+                  <template v-else>{{ fileCount === null ? "—" : `${fmtNum(fileCount)} 个` }}</template>
                 </dd>
               </div>
               <div>
@@ -688,24 +699,42 @@ watch(
               </div>
             </section>
 
-            <!-- 简介：放在拆包分析前面，用户先看「这是什么」再看「里面有什么」 -->
+            <!-- 简介：放在拆包分析前面，用户先看「这是什么」再看「里面有什么」。
+                 内容只读 meta.json，想跟上网页得自己点右边那个按钮 -->
             <section class="block">
               <div class="block-head">
                 <h4>
                   简介
                   <span class="src-tag">{{ descSource }}</span>
                 </h4>
+                <button
+                  class="mini-btn"
+                  :disabled="descBusy || !mod.isWorkshop"
+                  :title="
+                    mod.isWorkshop
+                      ? '去工坊网页重新抓一次简介，写进这个 MOD 的 meta.json'
+                      : '本地导入的 MOD 没有工坊网页'
+                  "
+                  @click="refreshDesc"
+                >
+                  <Icon name="refresh" :size="11" />
+                  {{ descBusy ? "获取中…" : "重新获取" }}
+                </button>
               </div>
-              <p v-if="descLoading" class="desc desc-loading">正在读取工坊简介…</p>
+              <p v-if="descBusy" class="desc desc-loading">正在从工坊网页获取简介…</p>
               <DescText v-else :segments="descSegs" :text="descText || '这个 Mod 没有写简介。'" />
-              <!-- 抓不到中文简介是要用户去处理的（多半是代理），不能只是一行灰字 -->
+              <!-- 时间放正文下面：它是「这份内容什么时候抄下来的」，不是标题的一部分 -->
+              <p v-if="descAtText && !descBusy" class="desc-at">{{ descAtText }}</p>
+              <!-- 没存过网页简介是要用户去处理的（多半是代理），不能只是一行灰字 -->
               <div v-if="descFallback" class="desc-warn">
                 <Icon name="alert" :size="14" />
                 <div>
-                  <strong>没能从工坊网页读到中文简介</strong>
+                  <strong>还没存过工坊网页的中文简介</strong>
                   <p>
-                    多半是代理不通，可以到「设置 → 网络代理」检查一下再重新打开本面板。
-                    下面是 MOD 自带 <span class="mono">addoninfo.txt</span> 里的文字。
+                    点右上角「重新获取」会去工坊页面抓一次并写入
+                    <span class="mono">meta.json</span>；抓不到多半是代理不通，可以先到「设置 →
+                    网络代理」看看。下面是 MOD 自带
+                    <span class="mono">addoninfo.txt</span> 里的文字。
                   </p>
                 </div>
               </div>
@@ -1687,6 +1716,13 @@ dd {
   font-weight: 400;
   color: var(--text-dim);
   letter-spacing: 0.03em;
+}
+
+/* 简介的「获取于 …」：放在正文下面的一行小字，只用来判断是不是陈年旧文 */
+.desc-at {
+  margin: 6px 0 0;
+  font-size: 10px;
+  color: var(--text-dim);
 }
 
 .desc-note {

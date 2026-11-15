@@ -100,6 +100,24 @@ pub struct FolderMeta {
     /// 扫一遍目录树要把整个 vpk 头读完，不该混进日常扫描。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// 包内文件数。校验时按 `files` 条数写，只做过拆包分析时按分析结果写。
+    ///
+    /// 详情面板的「文件」格直接读它：一个数字而已，没必要为了它再开一遍 vpk。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    /// 工坊网页（简体中文）上的简介，纯文本版。
+    ///
+    /// 和上面的 `description` 不是一回事：那个是接口返回的（常常是英文、带 BBCode），
+    /// 这个是从网页抓的中文那份，用户点「重新获取」时才更新。抓一次存下来，
+    /// 之后打开详情纯读本地——跨国网络不该卡在每次开面板上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    /// `desc` 的带链接分段版（网页里那些 `<a>`），空表示按 `desc` 平铺
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desc_segs: Vec<crate::workshop::DescSeg>,
+    /// 抓这份简介的时间（毫秒），界面用它显示「更新于 …」
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc_at: Option<u64>,
     /// 拆包分析结果（点开详情时算一次，之后直接复用）。
     ///
     /// 跟着 MOD 走：整个文件夹搬走、换库、换机器，分析结果都还在。游戏库平铺的
@@ -391,6 +409,8 @@ pub fn write_folder_analysis(
     meta.analysis = Some(analysis.clone());
     meta.analysis_size = Some(size);
     meta.analysis_mtime = Some(mtime);
+    // 顺手把文件数补上：分析刚数过，面板「文件」格就不用再开一次 vpk
+    meta.file_count = Some(analysis.file_count);
     write_folder_meta(vpk_path, &meta)
 }
 
@@ -873,6 +893,36 @@ pub fn persist_content_tags(
             crate::logs::warn(
                 "scan",
                 format!("写 {} 的内容标签失败：{err}", vpk_path.display()),
+            );
+            false
+        }
+    }
+}
+
+/// 把包内文件数补进 `meta.json`，返回是否真的写了。
+///
+/// 详情面板「文件」格直接读这个数，所以打开一次详情就该把它补齐——老 `meta.json`
+/// 只有 `files` 清单（几千条路径），不能为了一个数字每次开面板都去数一遍 vpk。
+/// 已有且一样就不写：`meta.json` 的 mtime 一动，扫描缓存里那条记录就作废。
+pub fn persist_file_count(vpk_path: &Path, mods_dir: &Path, count: usize) -> bool {
+    let Some(dir) = vpk_path.parent() else {
+        return false;
+    };
+    if is_shared_addons_dir(dir, mods_dir) {
+        return false;
+    }
+    let mut meta = match read_folder_meta(vpk_path) {
+        Some(meta) if meta.file_count == Some(count) => return false,
+        Some(meta) => meta,
+        None => FolderMeta::default(),
+    };
+    meta.file_count = Some(count);
+    match write_folder_meta(vpk_path, &meta) {
+        Ok(()) => true,
+        Err(err) => {
+            crate::logs::warn(
+                "scan",
+                format!("写 {} 的文件数失败：{err}", vpk_path.display()),
             );
             false
         }

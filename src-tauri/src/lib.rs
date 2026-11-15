@@ -207,6 +207,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_workshop_refresh,
             commands::mod_meta_read,
             commands::mod_meta_raw,
+            commands::mod_desc_refresh,
             commands::mod_verify,
             commands::verify_all_start,
             commands::verify_all_state,

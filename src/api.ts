@@ -752,6 +752,19 @@ export const api = {
     ),
 
   /**
+   * 重新去工坊网页抓一次简介，写进 `meta.json` 并返回刷新后的视图。
+   *
+   * 详情面板只在打开时读本地那份，想让简介跟上网页就得点「重新获取」。
+   * **无视后台那 10 分钟简介缓存**——点了按钮就是不信手上那份。
+   */
+  modDescRefresh: (fileName: string, libraryId?: string | null) =>
+    call<ModMetaView>(
+      "mod_desc_refresh",
+      { libraryId: libraryId ?? null, fileName },
+      async () => mockApi.modDescRefresh(fileName),
+    ),
+
+  /**
    * 校验单个 MOD：查工坊（接口 + 网页中文简介，并发）→ 检查更新（有新版就下完
    * 再往下走）→ 比对封面（和工坊那张不一样才换）→ 解析包结构 → 重算 sha1 →
    * 全部成功后写回 `meta.json`。

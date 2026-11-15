@@ -856,7 +856,22 @@ export const mockApi = {
       lifetimeFavorited: 1_260,
       views: 3_120_000,
       workshopUpdated: mod.publishedAt,
-      filesRecorded: 0,
+      fileCount: 137,
+      desc: "（演示数据）这是一段存在 meta.json 里的工坊简介，打开详情不会再联网。",
+      descSegs: [],
+      descAt: Date.now() - 3_600_000,
+    };
+  },
+
+  async modDescRefresh(fileName: string): Promise<ModMetaView> {
+    await delay(700);
+    const meta = await this.modMeta(fileName);
+    if (!meta) throw new Error("演示模式：这个 MOD 没有 meta.json");
+    return {
+      ...meta,
+      desc: `（演示数据）刚刚从网页重新获取的简介 · ${new Date().toLocaleTimeString("zh-CN")}`,
+      descSegs: [],
+      descAt: Date.now(),
     };
   },
 
