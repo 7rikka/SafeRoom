@@ -982,8 +982,10 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     match &author_name {
         Some(name) => {
             // 抓到了就存进全局缓存：工坊下载的 vpk 大多没有 addoninfo，
-            // 列表里那个 `<id>.vpk` 就是靠这份缓存换成作者名的
-            crate::authors::remember(id, name);
+            // 列表里那个 `<id>.vpk` 就是靠这份缓存换成作者名的。
+            // 键用**作者 SteamID64**（`creator`），不是物品 id——同一个作者的十个 MOD
+            // 只有一条昵称，`meta.json` 里记的也是 SteamID64
+            crate::authors::remember(&author_steam_id, name);
             crate::logs::info("workshop", format!("作者：{name}（{author_steam_id}）"));
         }
         None => crate::logs::warn(
@@ -1297,6 +1299,9 @@ pub struct PageScrape {
     pub cn_description_segments: Vec<DescSeg>,
     /// 右栏「创建者」第一个人的昵称（网页里的，不用再打 profiles 接口）
     pub author_name: Option<String>,
+    /// 同一个人的 SteamID64（网页链接里的 `profiles/<id64>`）。
+    /// 自定义主页（`/id/xxx`）拿不到，这时为 `None`——那份只能靠 `creator` 字段补。
+    pub author_id: Option<String>,
     pub rating: Option<u8>,
     pub rating_count: Option<u64>,
     pub tag_groups: Vec<TagGroup>,
@@ -1310,6 +1315,7 @@ impl PageScrape {
         self.cn_title.is_none()
             && self.cn_description.is_none()
             && self.author_name.is_none()
+            && self.author_id.is_none()
             && self.rating.is_none()
             && self.rating_count.is_none()
             && self.tag_groups.is_empty()
@@ -1490,11 +1496,13 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     let screenshots = parse_screenshots(&html);
     let parent_collections = parse_parent_collections(&html);
     let author_name = parse_creator_name(&html);
+    let author_id = parse_creator_id(&html);
     let page = PageScrape {
         cn_title: (!title.is_empty()).then_some(title),
         cn_description: (!desc.is_empty()).then_some(desc),
         cn_description_segments: desc_segments,
         author_name,
+        author_id,
         rating,
         rating_count,
         tag_groups,
@@ -1553,6 +1561,31 @@ fn parse_creator_name(html: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// 右栏「创建者」第一个人的 SteamID64。
+///
+/// 昵称旁边那个头像链接是 `steamcommunity.com/profiles/<id64>/`——一个数字就是
+/// 作者的身份，昵称改了它也不变，正好当 `author-cache.json` 的键。作者用了自定义
+/// 主页（`/id/customname`）时这里没有 id，返回 None，调用方改用接口的 `creator`。
+fn parse_creator_id(html: &str) -> Option<String> {
+    const BLOCK: &str = "class=\"creatorsBlock\"";
+    const MARK: &str = "profiles/";
+    /// 只在创造者区块里找，别扫到页面别处（截图/合集的链接也可能是 profiles/）
+    const WINDOW: usize = 4000;
+
+    let at = html.find(BLOCK)?;
+    let block = &html[at..(at + WINDOW).min(html.len())];
+    let mut rest = block;
+    while let Some(idx) = rest.find(MARK) {
+        let tail = &rest[idx + MARK.len()..];
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if crate::authors::is_steam_id64(&digits) {
+            return Some(digits);
+        }
+        rest = tail;
+    }
+    None
+}
+
 /// 工坊网页上的简介（MOD 详情页用）。
 ///
 /// 这里有意的只抓两样东西：标题和简介。详情面板已经知道了 MOD 是谁，
@@ -1565,6 +1598,10 @@ pub struct PageDesc {
     pub title: Option<String>,
     /// 网页上的作者昵称：详情面板里本地 meta 没有作者时用它兜底
     pub author_name: Option<String>,
+    /// 作者 SteamID64（网页「创建者」链接里的；自定义主页时为 None）。
+    /// 作者缓存的键，`authors_fill` 用它把昵称写到正确的人名下。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author_id: Option<String>,
     /// 纯文本版简介，`segments` 为空时界面直接显示这段
     pub description: String,
     /// 带链接的分段版简介
@@ -1612,7 +1649,7 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .and_then(|page| page.author_name)
         .or_else(|| fetch_author_name(&creator, settings.proxy_url().as_deref()));
     if let Some(name) = &author {
-        crate::authors::remember(id, name);
+        crate::authors::remember(&creator, name);
     }
     Ok(item_from_detail(id, &detail, author, None))
 }
@@ -1624,9 +1661,18 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
 /// 同样的页面抓两遍纯属浪费一个跨境往返，昵称交给调用方用网页那份补。
 pub fn item_api(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     let detail = detail_json(id, settings)?;
-    // 昵称先用库里缓存的（列表上早就存过），缓存没有就留空
-    let author = crate::authors::name(id);
+    // 昵称先用库里缓存的（列表上早就存过），缓存没有就留空。
+    // 查缓存要用作者 SteamID64，不是物品 id
+    let author = crate::authors::name(creator_of(&detail));
     Ok(item_from_detail(id, &detail, author, None))
+}
+
+/// 接口详情里的 `creator`：作者 SteamID64（物品没作者时是空串）。
+fn creator_of(detail: &serde_json::Value) -> &str {
+    detail
+        .get("creator")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
 }
 
 /// 批量取工坊物品详情（接口一次最多 100 个）。
@@ -1659,7 +1705,7 @@ pub fn items_meta(ids: &[String], settings: &Settings) -> AppResult<Vec<Workshop
                     batch.get(index).cloned()
                 });
             let Some(id) = id else { continue };
-            let name = crate::authors::name(&id);
+            let name = crate::authors::name(creator_of(detail));
             out.push(item_from_detail(&id, detail, name, None));
         }
     }
@@ -1681,6 +1727,7 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
     }
 
     let page = scrape_page(id, "schinese", settings.proxy_url().as_deref())?;
+    let author_id = page.author_id.clone();
     let description = page.cn_description.unwrap_or_default();
     // 简介为空也可能还有作者/标题：面板里那两样都要用，别一起丢掉
     if description.is_empty() && page.cn_title.is_none() && page.author_name.is_none() {
@@ -1690,12 +1737,14 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
         id: id.to_string(),
         title: page.cn_title,
         author_name: page.author_name,
+        author_id: author_id.clone(),
         description,
         segments: page.cn_description_segments,
     };
-    // 打开详情面板是最常见的「顺手拿到昵称」的时机，存下来给列表用
-    if let Some(name) = &out.author_name {
-        crate::authors::remember(id, name);
+    // 打开详情面板是最常见的「顺手拿到昵称」的时机，存下来给列表用。
+    // 键是作者 SteamID64；作者用自定义主页时网页里没有 id，那就等接口的 `creator` 那份
+    if let (Some(name), Some(author_id)) = (&out.author_name, author_id.as_deref()) {
+        crate::authors::remember(author_id, name);
     }
     if let Ok(mut cache) = desc_cache().lock() {
         // 简单封顶：缓存只是省网络，条目多了直接清掉重来，不做 LRU

@@ -627,7 +627,8 @@ export function useLibrary() {
     authorFillAt = Date.now();
     try {
       const result = await api.authorsFill(ids);
-      for (const entry of result.filled) noteAuthorById(entry.id, entry.name);
+      // 缓存按作者 SteamID64 建键，回写列表要用「这个作者是哪个物品的」
+      for (const entry of result.filled) noteAuthorById(entry.workshopId, entry.name);
     } catch {
       // 网络不通就补不上，5 分钟后或下次启动再试
     }

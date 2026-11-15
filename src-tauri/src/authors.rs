@@ -1,10 +1,14 @@
-//! 作者名缓存：工坊物品 id → 作者昵称。
+//! 作者名缓存：作者 **SteamID64** → 昵称。
 //!
 //! 工坊下载下来的 vpk 大多没有 addoninfo（`addonauthor` 是空的），列表里就只剩
-//! `2927231410.vpk` 这种文件名——那是工坊 id，不是作者。
+//! `2927231410.vpk` 这种文件名——那是**工坊物品 id**，不是作者。
 //!
 //! 昵称只有工坊网页（或 `profiles/<id64>/?xml=1`，限流极凶）才给，抓一次就存下来：
 //! 浏览详情、解析工坊页、下载、补齐任务都往这里写，扫描与列表只读。
+//!
+//! **键是作者的 SteamID64**（17 位纯数字），不是物品 id：一个人发十个 MOD，
+//! 十个物品 id 都指向同一个昵称，按物品 id 存等于同一份数据抄十遍；而且
+//! `meta.json` 里记的就是 SteamID64，拿物品 id 当键根本查不到（老版本的 bug）。
 //!
 //! 文件放在**当前库的 `.saferoom\author-cache.json`**（与 `mods.json` 并排）。
 //! 缓存跟着库走：一个库的作者表只对这个库有用，换库没必要再读别人的那一份；
@@ -26,14 +30,22 @@ use serde::{Deserialize, Serialize};
 use crate::logs;
 
 const FILE: &str = "author-cache.json";
-/// 上限：工坊 id 无限增长，缓存必须封顶（4000 条约 300 KB）。
+/// 上限：作者 id 无限增长，缓存必须封顶（4000 条约 300 KB）。
 /// 超了先丢最久没更新的那条——昵称几乎不会变，丢掉的代价只是回头再抓一次。
 const MAX_ENTRIES: usize = 4000;
+
+/// 是不是一个「个人账号」的 SteamID64：17 位纯数字。
+///
+/// 不用查 Steam 也能认：个人账号的 id 全部以 `7656119` 开头、恒为 17 位，
+/// 而工坊物品 id 是 10 位上下。靠长度就能把两种 id 分开，顺手挡住误传。
+pub fn is_steam_id64(id: &str) -> bool {
+    id.len() == 17 && id.bytes().all(|b| b.is_ascii_digit())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorEntry {
-    /// 工坊物品 id（纯数字字符串）
+    /// 作者 SteamID64（17 位纯数字）
     pub id: String,
     pub name: String,
     /// 写入时间（毫秒），调试面板按它倒序
@@ -111,10 +123,26 @@ fn lock() -> Option<MutexGuard<'static, Cache>> {
 }
 
 fn load(path: &Path) -> CacheFile {
-    std::fs::read_to_string(path)
+    let mut file: CacheFile = std::fs::read_to_string(path)
         .ok()
         .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+
+    // 老版本按「工坊物品 id」建键，和现在按作者 SteamID64 建的键一次也对不上。
+    // 留着只是让文件里多出一堆永远查不到的记录，直接丢掉——昵称本身还有
+    // `meta.json` 里的 `authorName` 快照兜着，界面上不会变成空白。
+    let before = file.authors.len();
+    file.authors.retain(|key, _| is_steam_id64(key));
+    let dropped = before - file.authors.len();
+    if dropped > 0 {
+        logs::info(
+            "authors",
+            format!("作者缓存丢弃 {dropped} 条旧记录（键从工坊物品 id 改成作者 SteamID64）"),
+        );
+        // 顺手把瘦身后的结果写回去，下次启动不用再算一遍
+        save(path, &file);
+    }
+    file
 }
 
 /// 先写临时文件再改名：写一半断电也不会留下半个 JSON 把缓存整体废掉。
@@ -144,8 +172,10 @@ fn key(id: &str) -> String {
 }
 
 /// 查昵称。没有就返回 `None`——调用方自己决定退回文件名还是留空。
-pub fn name(id: &str) -> Option<String> {
-    let key = key(id);
+///
+/// 传工坊物品 id 永远是 `None`（键是作者 SteamID64），别拿它来试。
+pub fn name(author_id: &str) -> Option<String> {
+    let key = key(author_id);
     if key.is_empty() {
         return None;
     }
@@ -155,11 +185,14 @@ pub fn name(id: &str) -> Option<String> {
 
 /// 记一条。昵称没变时不写盘（`fetch` 每次解析都会走这里，别每次都碰磁盘）。
 ///
+/// `author_id` 必须是作者 SteamID64；工坊物品 id 直接被忽略——那不是同一个人，
+/// 拿它当键只会让 `meta.json` 里的作者永远查不到昵称。
+///
 /// 返回 true 表示这次真的新增/更新了，调用方可以据此通知界面。
-pub fn remember(id: &str, name: &str) -> bool {
-    let key = key(id);
+pub fn remember(author_id: &str, name: &str) -> bool {
+    let key = key(author_id);
     let name = name.trim();
-    if key.is_empty() || name.is_empty() {
+    if !is_steam_id64(&key) || name.is_empty() {
         return false;
     }
     let Some(mut guard) = lock() else {
@@ -209,15 +242,6 @@ pub fn all() -> Vec<AuthorEntry> {
     list
 }
 
-/// 单条查回来（补齐任务要把「这次补到了什么」回给前端）。
-pub fn entry(id: &str) -> Option<AuthorEntry> {
-    let key = key(id);
-    if key.is_empty() {
-        return None;
-    }
-    lock()?.file.authors.get(&key).cloned()
-}
-
 /// 清空缓存，返回清掉的条数。
 pub fn clear() -> usize {
     let Some(mut guard) = lock() else {
@@ -256,12 +280,16 @@ mod tests {
     fn saves_and_loads_roundtrip() {
         let path = temp_path("roundtrip");
         let mut file = CacheFile::default();
-        file.authors.insert("2927231410".into(), entry("2927231410", 1));
+        file.authors
+            .insert("76561198099877724".into(), entry("76561198099877724", 1));
 
         save(&path, &file);
         let back = load(&path);
         assert_eq!(back.authors.len(), 1);
-        assert_eq!(back.authors["2927231410"].name, "作者2927231410");
+        assert_eq!(
+            back.authors["76561198099877724"].name,
+            "作者76561198099877724"
+        );
 
         // 文件坏了不该把整个缓存搞崩，读成空表就行
         std::fs::write(&path, "{ 半个 JSON").unwrap();
@@ -270,18 +298,50 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
-    /// 作者缓存跟着库走：同一个 id 在两个库里可以有两个昵称，切换后各读各的。
+    /// 老版本的键是工坊物品 id（10 位），读进来必须丢掉——留着也永远查不到。
+    #[test]
+    fn legacy_item_id_keys_are_dropped_on_load() {
+        let path = temp_path("legacy_keys");
+        std::fs::write(
+            &path,
+            r#"{"authors":{
+                "2927231410":{"id":"2927231410","name":"物品 id 当键","at":1},
+                "76561198099877724":{"id":"76561198099877724","name":"张三","at":2}
+            }}"#,
+        )
+        .unwrap();
+
+        let back = load(&path);
+        assert_eq!(back.authors.len(), 1, "只留 SteamID64 那条");
+        assert!(back.authors.contains_key("76561198099877724"));
+        // 瘦身后的结果写回了磁盘
+        let again = load(&path);
+        assert_eq!(again.authors.len(), 1);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    /// 作者缓存跟着库走：同一个作者在两个库里可以有两个昵称，切换后各读各的。
     #[test]
     fn bind_switches_cache_file_with_library() {
         let a = temp_path("lib_a");
         let b = temp_path("lib_b");
-        std::fs::write(&a, r#"{"authors":{"1":{"id":"1","name":"A库作者","at":1}}}"#).unwrap();
-        std::fs::write(&b, r#"{"authors":{"1":{"id":"1","name":"B库作者","at":2}}}"#).unwrap();
+        let id = "76561198099877724";
+        std::fs::write(
+            &a,
+            format!(r#"{{"authors":{{"{id}":{{"id":"{id}","name":"A库作者","at":1}}}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            format!(r#"{{"authors":{{"{id}":{{"id":"{id}","name":"B库作者","at":2}}}}}}"#),
+        )
+        .unwrap();
 
         bind(a.parent().unwrap());
-        assert_eq!(name("1").as_deref(), Some("A库作者"));
+        assert_eq!(name(id).as_deref(), Some("A库作者"));
         bind(b.parent().unwrap());
-        assert_eq!(name("1").as_deref(), Some("B库作者"));
+        assert_eq!(name(id).as_deref(), Some("B库作者"));
 
         std::fs::remove_dir_all(a.parent().unwrap()).ok();
         std::fs::remove_dir_all(b.parent().unwrap()).ok();
@@ -307,7 +367,16 @@ mod tests {
     fn blank_id_or_name_is_ignored() {
         // 只验证入参过滤，不碰全局单例（同一进程只能 init 一次目录）
         assert!(key("  ").is_empty());
-        let key = key(" 2927231410 ");
-        assert_eq!(key, "2927231410");
+        let key = key(" 76561198099877724 ");
+        assert_eq!(key, "76561198099877724");
+    }
+
+    /// 工坊物品 id 不是作者 id：认错会让「昵称会改、id 不变」这条彻底失效。
+    #[test]
+    fn only_steam_id64_is_accepted_as_key() {
+        assert!(is_steam_id64("76561198099877724"));
+        assert!(!is_steam_id64("2927231410"), "10 位是工坊物品 id");
+        assert!(!is_steam_id64("7656119809987772a"));
+        assert!(!is_steam_id64(""));
     }
 }

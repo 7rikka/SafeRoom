@@ -1421,10 +1421,20 @@ pub fn authors_clear() -> usize {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AuthorFilled {
+    /// 这次补的是哪个**工坊物品**（前端按它更新列表里那一条）
+    pub workshop_id: String,
+    /// 作者 SteamID64（缓存里的键，同一个作者的多个 MOD 共用一条）
+    pub author_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuthorFillResult {
     /// 这次真正要去抓的条数（已经缓存过的不算）
     pub requested: usize,
-    pub filled: Vec<crate::authors::AuthorEntry>,
+    pub filled: Vec<AuthorFilled>,
     /// 抓失败的条数：网络不通、物品已下架都算，**不进缓存**，下次还能再试
     pub failed: usize,
 }
@@ -1449,7 +1459,7 @@ pub fn authors_fill(
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
-        if queue.contains(&id) || crate::authors::name(&id).is_some() {
+        if queue.contains(&id) {
             continue;
         }
         queue.push(id);
@@ -1466,17 +1476,28 @@ pub fn authors_fill(
         if index > 0 {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let name = workshop::page_desc(id, &settings).and_then(|page| page.author_name);
-        match name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
-            Some(name) => {
-                crate::authors::remember(id, &name);
-                if let Some(entry) = crate::authors::entry(id) {
-                    filled.push(entry);
-                }
+        // 昵称和作者 id 都在同一页上：id 来自「创建者」区块里那个 profiles 链接，
+        // 缓存按它建键（同一个作者的其他 MOD 立刻跟着有名字）
+        let got = workshop::page_desc(id, &settings).and_then(|page| {
+            let name = page.author_name?.trim().to_string();
+            let author_id = page.author_id?;
+            (!name.is_empty()).then_some((author_id, name))
+        });
+        match got {
+            Some((author_id, name)) => {
+                crate::authors::remember(&author_id, &name);
+                filled.push(AuthorFilled {
+                    workshop_id: id.clone(),
+                    author_id,
+                    name,
+                });
             }
             None => {
                 failed += 1;
-                crate::logs::warn("authors", format!("补作者失败：{id}（网页没抓到昵称）"));
+                crate::logs::warn(
+                    "authors",
+                    format!("补作者失败：{id}（网页没抓到昵称或作者 id）"),
+                );
             }
         }
     }

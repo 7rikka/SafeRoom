@@ -1031,14 +1031,6 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         };
     }
 
-    // addoninfo / meta.json 都没写作者时，看作者缓存：工坊下载来的 vpk 常常两处都空，
-    // 之前解析过这个物品（详情面板、工坊页、下载）就一定有昵称可用
-    if entry.author.is_none() {
-        if let Some(id) = entry.workshop_id.as_deref() {
-            entry.author = crate::authors::name(id);
-        }
-    }
-
     entry
 }
 
@@ -1342,12 +1334,6 @@ fn load_mod_cached(
         entry.file_name = rel_name.to_string();
         entry.abs_path = abs_path.to_string_lossy().to_string();
         entry.enabled = list.is_enabled(rel_name, true);
-        // 作者昵称走全局缓存，扫描之外也会变（详情页、工坊页补过），命中时补一次
-        if entry.author.is_none() {
-            if let Some(id) = entry.workshop_id.as_deref() {
-                entry.author = crate::authors::name(id);
-            }
-        }
         return entry;
     }
 

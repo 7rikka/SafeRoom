@@ -2070,9 +2070,10 @@ export const mockApi = {
 
   async authorsList(): Promise<AuthorEntry[]> {
     await delay(40);
+    // 键是作者 SteamID64：同一个人发多个 MOD 也只占一条
     return [
-      { id: "2927231410", name: "ṕöpĭȼħ", at: Date.now() - 64_000 },
-      { id: "2927233120", name: "ṕöpĭȼħ", at: Date.now() - 120_000 },
+      { id: "76561198099877724", name: "popic", at: Date.now() - 64_000 },
+      { id: "76561197960265728", name: "DasMaddi", at: Date.now() - 120_000 },
     ];
   },
 

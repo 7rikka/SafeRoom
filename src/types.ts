@@ -762,16 +762,24 @@ export interface PageDesc {
  * 列表、详情、重新扫描都复用同一份（全局，不属于某个库）。
  */
 export interface AuthorEntry {
+  /** 作者 SteamID64（17 位纯数字），不是工坊物品 id */
   id: string;
   name: string;
   /** 写入时间（毫秒），调试面板按它倒序 */
   at: number;
 }
 
+/** 补到的一个作者：物品 id 用来回写列表，作者 id 是缓存里的键 */
+export interface AuthorFilled {
+  workshopId: string;
+  authorId: string;
+  name: string;
+}
+
 /** 补作者的结果：抓几个、成几个、失败几个 */
 export interface AuthorFillResult {
   requested: number;
-  filled: AuthorEntry[];
+  filled: AuthorFilled[];
   failed: number;
 }
 
