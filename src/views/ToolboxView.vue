@@ -2382,8 +2382,15 @@ const xhairCommands = computed<string[]>(() => [
   `cl_crosshair_dynamic ${xhair.dynamic}`,
 ]);
 
-/** 一行一条的控制台代码 */
-const xhairConsoleCode = computed(() => xhairCommands.value.join("\n"));
+/**
+ * 控制台代码：一条命令一行，用 `;` 收尾分隔。
+ *
+ * Source 引擎的控制台把 `;` 当命令分隔符，整段粘进去回车一次就全生效，
+ * 不用一条一条敲（也方便直接写进 bind / alias 之类的一行命令里）。
+ */
+const xhairConsoleCode = computed(() =>
+  xhairCommands.value.map((cmd) => `${cmd};`).join(" "),
+);
 
 /**
  * autoexec.cfg 片段：带注释，粘进 `left4dead2\cfg\autoexec.cfg` 就能用。
@@ -2395,6 +2402,7 @@ const xhairAutoexec = computed(() => {
     "// ===== L4D2 准星（由 SafeRoom 工具箱 · 自定义准星 导出）=====",
     "// 粘进 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效",
     "// 下面这 6 条在游戏控制台里都标着 client archive（可存档），引擎会记住你的选择",
+    "// 这里一行一条（cfg 是逐行执行的，比拼成 ; 分隔的一行更好读、好改）",
   ];
   for (const cmd of xhairCommands.value) lines.push(cmd);
     lines.push("");
@@ -3318,7 +3326,8 @@ function copyXhairAutoexec() {
           </div>
 
           <p class="hint">
-            进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效。
+            进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效 ——
+            命令用 <span class="mono">;</span> 分隔，一次全执行。
           </p>
           <pre class="xh-code mono">{{ xhairConsoleCode }}</pre>
 
