@@ -2288,83 +2288,81 @@ const xhairHex = computed({
 const xhairOpacity = computed(() => xhair.alpha / 255);
 
 /**
- * 准星十字的四条臂。
+ * 准星几何 —— 全部来自游戏内实拍截图（2560×1440，thickness 1~5 各一张，
+ * 动态关的状态下逐像素量出来的）：
  *
- * L4D2 的准星是 4 段短线围出一个**中心空隙**，不是连通的十字；
- * 臂长固定，粗细由 `cl_crosshair_thickness` 决定。
+ *   thickness | 臂宽 | 臂长 | 内边缘距中心 | 总跨度
+ *      1      |  1   |  21  |      10      |    62
+ *      2      |  2   |  22  |     9~10     |    62
+ *      3      |  3   |  22  |      9       |    62
+ *      4      |  4   |  22  |      9       |    62
+ *      5      |  5   |  22  |      9       |    62
  *
- * 预览按 1 游戏像素 = 6 屏幕像素放大，这样粗细档位（1~5）之间的
- * 差异一眼能看出来；实际游戏里是屏幕像素，所以数字会小得多。
+ * 三个关键结论：
+ * 1. **臂长和中心空隙是固定的**，只有臂的粗细随 thickness 变。
+ *    （截图里量到的宽度比 thickness 多 1px，那是两侧各半像素的抗锯齿。）
+ * 2. 准星是**四段独立短线**围出一个中心空隙，不是连通的十字。
+ * 3. 臂的粗细是**以轴线为中心**向两侧展开的 —— thickness 调大只让臂变宽，
+ *    不会让臂往中心挪。
  */
-const XHAIR_SCALE = 6;
-const XHAIR_ARM_LEN = 8;
-const XHAIR_GAP = 3;
 
-/** 准星层的边长（正方形，臂的位置按它算比例） */
-const XHAIR_STAGE = 200;
+/** 中心空隙半径（游戏像素）—— 臂的内边缘离屏幕中心多远 */
+const XHAIR_GAP = 10;
+
+/** 臂长（游戏像素） */
+const XHAIR_ARM_LEN = 20;
 
 /**
- * 「散布模拟」滑杆 —— 模拟不同武器/姿态下的散布量。
+ * 预览里那个「取景框」的边长（游戏像素）。
  *
- * `cl_crosshair_dynamic` 的官方描述是 "Crosshair scales based on accuracy"，
- * 也就是准星会随准确度张开。所以这个滑杆驱动的是**准星臂之间的空隙**，
- * 而不是画一个散布圆（L4D2 那个散布圆是隐藏 cvar，见上面的说明）。
+ * 准星总跨度 = 2 × (10 + 20) = 60，正好占取景框的一半 ——
+ * 所以取景框代表的是屏幕中心那块 120×120 像素的区域。
+ * 几何全用百分比画，框随预览区一起缩放，比例永远和实拍一致。
  */
-const xhairSpread = ref(30);
+const XHAIR_VIEW = 120;
 
-/** 动态模式下准星额外张开的距离（游戏像素） */
-const xhairDynamicGap = computed(() =>
-  xhair.dynamic ? (xhairSpread.value / 100) * 6 : 0,
-);
-
-/** 单条臂的 CSS 矩形（百分比，相对准星层） */
+/** 单条臂的 CSS 矩形（百分比，相对取景框） */
 interface XhairArm {
   key: string;
   style: CSSProperties;
 }
 
 const xhairArms = computed<XhairArm[]>(() => {
-  const t = Math.max(1, xhair.thickness) * XHAIR_SCALE;
-  const len = XHAIR_ARM_LEN * XHAIR_SCALE;
-  // 中心空隙要比臂宽大，否则粗细一调大四条臂就在拐角互相叠上、
-  // 把中央的空隙填死（看着像一块实心方块，不像准星）。
-  // 粗细越大空隙跟着张开一点，保证 1~5 任何档位都还是「四条独立的臂」。
-  // 动态模式再按散布模拟值额外张开，模拟真实的张合。
-  const gap =
-    (Math.max(XHAIR_GAP, xhair.thickness + 1) + xhairDynamicGap.value) *
-    XHAIR_SCALE;
-  // 中心点在正中，四条臂从 gap 处往外延伸；用百分比跟着容器缩放
+  // 臂宽 = thickness 像素，以臂的轴线为中心向两侧展开
+  const thick = Math.max(1, xhair.thickness);
+  const t = (thick / XHAIR_VIEW) * 100;
+  const len = (XHAIR_ARM_LEN / XHAIR_VIEW) * 100;
+  const gap = (XHAIR_GAP / XHAIR_VIEW) * 100;
   const c = 50;
-  const half = (v: number) => (v / 2 / XHAIR_STAGE) * 100;
   const arm = (key: string, style: CSSProperties): XhairArm => ({ key, style });
   return [
-    // 上臂：水平居中，垂直向上；内边缘固定在 gap 处（不随粗细往里挪）
+    // 上臂：水平居中，垂直向上
     arm("up", {
-      left: `${c - half(t)}%`,
-      top: `${c - half(gap) - (len / XHAIR_STAGE) * 100}%`,
-      width: `${half(t) * 2}%`,
-      height: `${(len / XHAIR_STAGE) * 100}%`,
+      left: `${c - t / 2}%`,
+      top: `${c - gap - len}%`,
+      width: `${t}%`,
+      height: `${len}%`,
     }),
     // 下臂
     arm("down", {
-      left: `${c - half(t)}%`,
-      top: `${c + half(gap)}%`,
-      width: `${half(t) * 2}%`,
-      height: `${(len / XHAIR_STAGE) * 100}%`,
+      left: `${c - t / 2}%`,
+      top: `${c + gap}%`,
+      width: `${t}%`,
+      height: `${len}%`,
     }),
     // 左臂
     arm("left", {
-      left: `${c - half(gap) - (len / XHAIR_STAGE) * 100}%`,
-      top: `${c - half(t)}%`,
-      width: `${(len / XHAIR_STAGE) * 100}%`,
-      height: `${half(t) * 2}%`,
+      left: `${c - gap - len}%`,
+      top: `${c - t / 2}%`,
+      width: `${len}%`,
+      height: `${t}%`,
     }),
     // 右臂
     arm("right", {
-      left: `${c + half(gap)}%`,
-      top: `${c - half(t)}%`,
-      width: `${(len / XHAIR_STAGE) * 100}%`,
-      height: `${half(t) * 2}%`,
+      left: `${c + gap}%`,
+      top: `${c - t / 2}%`,
+      width: `${len}%`,
+      height: `${t}%`,
     }),
   ];
 });
@@ -2401,14 +2399,9 @@ const xhairAutoexec = computed(() => {
   const lines = [
     "// ===== L4D2 准星（由 SafeRoom 工具箱 · 自定义准星 导出）=====",
     "// 粘进 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效",
-    "// 下面这 6 条在游戏控制台里都标着 client archive（可存档），引擎会记住你的选择",
-    "// 这里一行一条（cfg 是逐行执行的，比拼成 ; 分隔的一行更好读、好改）",
   ];
   for (const cmd of xhairCommands.value) lines.push(cmd);
-    lines.push("");
-    lines.push("// 散布圆（cl_crosshair_circle_alpha / cl_crosshair_circle_mode）是隐藏 cvar，");
-    lines.push("// 写在这里不生效，故略 —— 细节见工具箱里的说明。");
-    return lines.join("\n");
+  return lines.join("\n");
 });
 
 /** 复制一段文本并提示（copyText 失败会自己兜底 execCommand，所以只认返回值） */
@@ -3188,27 +3181,18 @@ function copyXhairAutoexec() {
             </div>
           </div>
 
-          <!-- 散布模拟 -->
-          <div class="xh-spread">
-            <label class="label">散布模拟</label>
-            <input
-              v-model.number="xhairSpread"
-              class="xh-range"
-              type="range"
-              min="0"
-              max="100"
-              step="1"
-              :disabled="!xhair.dynamic"
-            />
-            <span class="mono xh-spread-val">{{ xhairSpread }}%</span>
-          </div>
           <p class="hint">
             <template v-if="xhair.dynamic">
-              动态准星会随武器散布张开 —— 拖上面的滑杆看看移动、开火时的样子。
+              动态准星在游戏里会随武器散布张开 —— 不同枪的散布不一样，
+              这里只画<strong>基础形态</strong>（动态关闭时的大小）。
             </template>
             <template v-else>
-              静态准星不随散布变化，永远是固定大小（竞技玩家常用）。
+              静态准星永远是固定大小（竞技玩家常用）。
             </template>
+          </p>
+          <p class="hint faint">
+            按 2560×1440 实拍比例绘制：臂长 20px、中心空隙直径 20px、总跨度 60px
+            ——虚线框代表屏幕中心 120×120 像素的区域。
           </p>
 
           <!-- 配色预设 -->
@@ -3343,25 +3327,6 @@ function copyXhairAutoexec() {
             粘到 <span class="mono">left4dead2\cfg\autoexec.cfg</span>，每次开游戏自动生效。
           </p>
           <pre class="xh-code mono">{{ xhairAutoexec }}</pre>
-
-          <div class="xh-note">
-            <Icon name="info" :size="14" />
-            <div>
-              <strong>L4D2 的准星形状是固定的</strong>，不能换图片、不能缩放、不能调中心间距
-              ——<span class="mono">cl_crosshair_file</span> /
-              <span class="mono">cl_crosshair_scale</span> /
-              <span class="mono">cl_crosshair_gap</span> /
-              <span class="mono">cl_crosshair_outline</span>
-              这几个是 TF2 / CS 的命令，L4D2 的 <span class="mono">client.dll</span> 里根本没有。
-              想换形状只能装 MOD。
-              <br />
-              「散布圆」（<span class="mono">cl_crosshair_circle_alpha</span> /
-              <span class="mono">cl_crosshair_circle_mode</span>）在 L4D2 里是<strong>隐藏命令</strong>：
-              控制台直接输名字会报 Unknown command，得开作弊用
-              <span class="mono">script Convars.SetValue(...)</span> 调用、换图就失效，
-              所以没有做成常规参数。
-            </div>
-          </div>
         </div>
       </div>
     </div>
@@ -5121,10 +5086,13 @@ function copyXhairAutoexec() {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: min(78%, 220px);
+  /* 取景框：正方形、高度等于预览区高度，准星按实拍比例画在里面 */
+  height: 100%;
   aspect-ratio: 1 / 1;
   transform: translate(-50%, -50%);
   pointer-events: none;
+  /* 极淡的虚线框，提示这是屏幕中心的取景区域 */
+  border: 1px dashed rgba(255, 255, 255, 0.12);
 }
 
 /* 四条臂的容器，中心对齐用 flex */
@@ -5136,32 +5104,8 @@ function copyXhairAutoexec() {
 
 .xh-arm {
   position: absolute;
-  border-radius: 1px;
-  /* 描边让准星在亮背景上也能看清（L4D2 本体没有描边，这里只作预览辅助） */
-  box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.55),
-    0 1px 2px rgba(0, 0, 0, 0.4);
-}
-
-/* 散布模拟滑杆 */
-.xh-spread {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 12px;
-}
-
-.xh-spread .label {
-  white-space: nowrap;
-  flex: none;
-}
-
-.xh-spread-val {
-  font-size: 11.5px;
-  color: var(--text-2);
-  min-width: 40px;
-  text-align: right;
-  flex: none;
+  /* 实拍里准星是硬边平头，没有圆角 */
+  border-radius: 0;
 }
 
 /* 配色预设 */
@@ -5302,29 +5246,5 @@ function copyXhairAutoexec() {
   word-break: break-all;
   color: var(--text);
   user-select: all;
-}
-
-/* 底部提示框：说明 L4D2 不支持换贴图 */
-.xh-note {
-  display: flex;
-  gap: 9px;
-  align-items: flex-start;
-  padding: 11px 13px;
-  border-radius: 8px;
-  background: var(--panel-2);
-  border: 1px solid var(--border);
-  font-size: 12px;
-  line-height: 1.7;
-  color: var(--text-2);
-}
-
-.xh-note strong {
-  color: var(--text);
-}
-
-.xh-note svg {
-  flex: none;
-  margin-top: 3px;
-  opacity: 0.7;
 }
 </style>
