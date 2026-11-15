@@ -113,6 +113,22 @@ pub struct FolderMeta {
     /// 算这份分析时 vpk 的修改时间（毫秒）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_mtime: Option<u64>,
+    /// 按包内目录结构算出来的内容标签（`materials/` → 材质贴图 …）。
+    ///
+    /// 原来只活在库级 `scan-cache.json` 里：那是**扫描缓存**，换个结构版本就整体
+    /// 作废，标签跟着一起没了。可「这个包到底装了什么」是这个 MOD 自己的事实，
+    /// 跟工坊 id、作者一样该跟着文件夹走，所以搬进 `meta.json`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_tags: Vec<String>,
+    /// 算法版本：`content_tags.rs` 的规则变了就加一，老值作废重算
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_tags_v: Option<u32>,
+    /// 算这份标签时 vpk 有多大（字节），与 `contentTagsMtime` 成对使用
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_tags_size: Option<u64>,
+    /// 算这份标签时 vpk 的修改时间（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_tags_mtime: Option<u64>,
 }
 
 impl FolderMeta {
@@ -375,6 +391,43 @@ pub fn write_folder_analysis(
     meta.analysis = Some(analysis.clone());
     meta.analysis_size = Some(size);
     meta.analysis_mtime = Some(mtime);
+    write_folder_meta(vpk_path, &meta)
+}
+
+/// 从 `<vpk 所在目录>/meta.json` 取内容标签；版本或文件状态对不上就返回 `None`。
+///
+/// 和拆包分析同一个规矩：算它时看到的 size + mtime 必须和现在完全一致。内容标签
+/// 是按包内结构推出来的，「vpk 被换成另一个版本、标签还留在 meta.json 里」比空着
+/// 更容易误导人（比如把枪械包标成地图）。
+pub fn content_tags_fresh_from(meta: &FolderMeta, size: u64, mtime: u64) -> Option<Vec<String>> {
+    if meta.content_tags_v != Some(crate::content_tags::VERSION) {
+        return None;
+    }
+    if meta.content_tags_size != Some(size) || meta.content_tags_mtime != Some(mtime) {
+        return None;
+    }
+    if meta.content_tags.is_empty() {
+        return None;
+    }
+    Some(meta.content_tags.clone())
+}
+
+/// 把内容标签写进 `<vpk 所在目录>/meta.json`，同时记下文件状态作为缓存基线。
+///
+/// **只对「有自己的文件夹」的 MOD 调用**（游戏库平铺的 vpk 走库级 `scan-cache.json`）。
+/// 内容没变就一个字节也不写：`meta.json` 的 mtime 一动，扫描缓存里那条记录就作废，
+/// 下次扫描要为它重新开一遍 vpk。
+pub fn write_folder_content_tags(
+    vpk_path: &Path,
+    tags: &[String],
+    size: u64,
+    mtime: u64,
+) -> AppResult<()> {
+    let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
+    meta.content_tags = tags.to_vec();
+    meta.content_tags_v = Some(crate::content_tags::VERSION);
+    meta.content_tags_size = Some(size);
+    meta.content_tags_mtime = Some(mtime);
     write_folder_meta(vpk_path, &meta)
 }
 
@@ -762,7 +815,7 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         Ok(vpk) => fill_from_vpk(&mut entry, abs_path, meta.as_ref(), &vpk),
         Err(err) => entry.parse_error = Some(err.to_string()),
     }
-    finish_entry(entry, meta)
+    finish_entry(entry, meta.as_ref())
 }
 
 /// 目录树已经在手时走这条：省掉一次重复打开。
@@ -778,7 +831,52 @@ pub fn load_mod_with_vpk(
     let meta = read_folder_meta(abs_path);
     let mut entry = entry_skeleton(rel_name, abs_path, list);
     fill_from_vpk(&mut entry, abs_path, meta.as_ref(), vpk);
-    finish_entry(entry, meta)
+    finish_entry(entry, meta.as_ref())
+}
+
+/// 把内容标签落进 `meta.json`（`meta.json` 已经有一份一样的就不写）。
+///
+/// **不要在扫描里调它**：这台机器上是机械盘 + 三方杀软，写一个 `meta.json` 实测
+/// ~110ms，4928 个 MOD 就是十分钟。扫描走的是 `scan-cache.json`（整库一个文件），
+/// 这里只给「本来就要写这个文件」的场合用——打开详情、校验、改标题。
+///
+/// 平铺目录（库根 / 游戏库的 `workshop/`）直接跳过：那里一份 `meta.json` 是全库共用的。
+/// 返回是否真的写了。
+pub fn persist_content_tags(
+    vpk_path: &Path,
+    mods_dir: &Path,
+    tags: &[String],
+    size: u64,
+    mtime: u64,
+) -> bool {
+    if tags.is_empty() {
+        return false;
+    }
+    let Some(dir) = vpk_path.parent() else {
+        return false;
+    };
+    if is_shared_addons_dir(dir, mods_dir) {
+        return false;
+    }
+    if let Some(meta) = read_folder_meta(vpk_path) {
+        let same = meta.content_tags == tags
+            && meta.content_tags_v == Some(crate::content_tags::VERSION)
+            && meta.content_tags_size == Some(size)
+            && meta.content_tags_mtime == Some(mtime);
+        if same {
+            return false;
+        }
+    }
+    match write_folder_content_tags(vpk_path, tags, size, mtime) {
+        Ok(()) => true,
+        Err(err) => {
+            crate::logs::warn(
+                "scan",
+                format!("写 {} 的内容标签失败：{err}", vpk_path.display()),
+            );
+            false
+        }
+    }
 }
 
 /// 只有 stat 和 addonlist 的字段，还没碰 VPK。
@@ -861,21 +959,31 @@ fn fill_from_vpk(
 }
 
 /// 收尾：合并 MOD 自己的 `meta.json` 与全局作者缓存（和 vpk 能否解析无关）。
-fn finish_entry(mut entry: ModEntry, meta: Option<FolderMeta>) -> ModEntry {
+///
+/// 借引用而不是拿走所有权：调用方写回 `meta.json`（内容标签）还要用它。
+fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
     // 跟着 MOD 走的元数据：库级 mods.json 会被它覆盖（同一份信息，单条更可靠）
     if let Some(meta) = meta {
-        // 先算作者：下面几处 `filter/map` 会把 meta 的字段 move 走
-        let meta_author = author_from_meta(&meta);
-        if let Some(id) = meta.workshop_id.filter(|s| !s.trim().is_empty()) {
-            entry.workshop_id = Some(id);
+        if let Some(id) = meta
+            .workshop_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.workshop_id = Some(id.to_string());
             // 自建库按 `<id>/` 存放时，光看路径判断不出来源
             entry.is_workshop = true;
         }
-        if let Some(title) = meta.title.filter(|s| !s.trim().is_empty()) {
-            entry.workshop_title = Some(title);
+        if let Some(title) = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.workshop_title = Some(title.to_string());
         }
         if entry.author.is_none() {
-            entry.author = meta_author;
+            entry.author = author_from_meta(meta);
         }
         // 工坊标签：addoninfo 基本不填 addonTags，靠下载时存下来的这份
         for tag in &meta.tags {
@@ -890,7 +998,15 @@ fn finish_entry(mut entry: ModEntry, meta: Option<FolderMeta>) -> ModEntry {
         if entry.description.is_none() {
             entry.description = meta
                 .description
-                .map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
+                .as_deref()
+                .map(|d| truncate_chars(d, MAX_DESCRIPTION_CHARS));
+        }
+        // 内容标签优先用 `meta.json` 里那份：vpk 打不开（文件损坏、被占用）时列表
+        // 仍能按内容筛，不至于整列空白。基线对不上就当没有，后面会重算并写回。
+        if entry.content_tags.is_empty() {
+            if let Some(tags) = content_tags_fresh_from(meta, entry.size_bytes, entry.modified_at) {
+                entry.content_tags = tags;
+            }
         }
         // sha1 缓存：只有在「当时算哈希的文件」和现在这个文件大小、修改时间都一样时
         // 才敢复用——文件名不变但内容被换掉（重新下载、手动覆盖）是常事。
@@ -1631,6 +1747,36 @@ mod tests {
         std::fs::write(&vpk, b"fake but longer").unwrap();
         let (size2, mtime2) = file_stamp(&vpk);
         assert!(analysis_fresh_from(&vpk, size2, mtime2).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 内容标签也存在 MOD 自己的 `meta.json`：版本或文件状态变了就作废。
+    #[test]
+    fn folder_content_tags_roundtrip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("l4d2_tags_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("123.vpk");
+        std::fs::write(&vpk, b"fake").unwrap();
+        let (size, mtime) = file_stamp(&vpk);
+
+        write_folder_content_tags(&vpk, &["地图".into(), "材质贴图".into()], size, mtime).unwrap();
+
+        let meta = read_folder_meta(&vpk).unwrap();
+        assert_eq!(meta.content_tags, vec!["地图", "材质贴图"]);
+        assert_eq!(meta.content_tags_v, Some(crate::content_tags::VERSION));
+        let fresh = content_tags_fresh_from(&meta, size, mtime).expect("文件没变应命中");
+        assert_eq!(fresh.len(), 2);
+
+        // 文件被换过（这里换大小）→ 旧标签作废，不能让新版本顶着旧标签
+        std::fs::write(&vpk, b"fake but longer").unwrap();
+        let (size2, mtime2) = file_stamp(&vpk);
+        assert!(content_tags_fresh_from(&meta, size2, mtime2).is_none());
+
+        // 算法版本变了 → 同样作废，下次扫描重算
+        let mut stale = meta.clone();
+        stale.content_tags_v = Some(crate::content_tags::VERSION - 1);
+        assert!(content_tags_fresh_from(&stale, size, mtime).is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }

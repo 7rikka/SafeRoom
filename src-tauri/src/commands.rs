@@ -559,6 +559,15 @@ pub async fn mod_detail(
                     save_analysis(&ctx.mods_dir, &path, &key, analysis, size, mtime);
                 }
             }
+            // 内容标签顺手写进 meta.json：反正已经在写这个文件了，多一个字段不多一次操作。
+            // 扫描阶段不写——那会变成几千次磁盘写（实测每个 ~110ms）
+            addons::persist_content_tags(
+                &path,
+                &ctx.mods_dir,
+                &detail.entry.content_tags,
+                size,
+                mtime,
+            );
             Ok((detail, ctx.mods_dir.clone()))
         },
     )
@@ -3563,6 +3572,12 @@ pub async fn mod_verify(
 
         /* ⑦ 全部走完才落盘：中途哪一步失败，磁盘上还是上一次那份记录 */
         if own_folder {
+            // 内容标签一并落盘：校验刚把 vpk 打开过，这里不写的话又得等下一个人来算。
+            // 基线用**当前**文件的 size + mtime（第 ⑤ 步刚读过），对不上下次自然重算
+            folder.content_tags = entry.content_tags.clone();
+            folder.content_tags_v = Some(crate::content_tags::VERSION);
+            folder.content_tags_size = Some(entry.size_bytes);
+            folder.content_tags_mtime = Some(entry.modified_at);
             if let Err(err) = addons::write_folder_meta(&path, &folder) {
                 notes.push(format!("写 meta.json 失败：{err}"));
             }
