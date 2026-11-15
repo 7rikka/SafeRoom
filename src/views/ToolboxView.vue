@@ -3161,12 +3161,6 @@ function copyXhairAutoexec() {
           </div>
 
           <div class="xh-stage">
-            <!-- 模拟游戏画面，好看清准星在深色/浅色背景上的表现 -->
-            <div class="xh-scene">
-              <div class="xh-floor"></div>
-              <div class="xh-wall"></div>
-            </div>
-
             <!-- 准星层：正方形，准星精确居中 -->
             <div class="xh-viewport">
               <!-- 准星四臂 -->
@@ -5037,47 +5031,17 @@ function copyXhairAutoexec() {
   }
 }
 
-/* 预览舞台：模拟一个游戏画面，好判断准星在明暗背景上的表现 */
+/* 预览舞台：中性上浅下深，够看出准星在明暗底色上的对比，也不假装是游戏截图 */
 .xh-stage {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
   border-radius: 8px;
   overflow: hidden;
-  background: #1b1e24;
+  background:
+    radial-gradient(120% 88% at 50% 42%, rgba(158, 176, 198, 0.16) 0%, rgba(158, 176, 198, 0) 62%),
+    linear-gradient(180deg, #3f4854 0%, #2b323a 48%, #191c21 100%);
   border: 1px solid var(--border);
-}
-
-.xh-scene {
-  position: absolute;
-  inset: 0;
-}
-
-/* 上半是天空、下半是地面，中间一条墙 —— 足够看出准星在不同底色上的对比 */
-.xh-scene::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 42% 0;
-  background: linear-gradient(180deg, #4a5a6e 0%, #7d8b98 100%);
-}
-
-.xh-floor {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 42%;
-  background: linear-gradient(180deg, #4b4136 0%, #2e2823 100%);
-}
-
-.xh-wall {
-  position: absolute;
-  left: 12%;
-  right: 12%;
-  top: 22%;
-  height: 26%;
-  background: linear-gradient(180deg, #6b6157 0%, #4a423a 100%);
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
 /* 准星层：正方形居中，四臂用绝对百分比定位，所以基准必须正方形。
