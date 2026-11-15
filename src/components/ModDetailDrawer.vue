@@ -164,12 +164,6 @@ const descSource = computed(() => (wsMeta.value?.desc ? "工坊网页" : "addoni
 const descFallback = computed(
   () => props.mod.isWorkshop && !descBusy.value && !wsMeta.value?.desc,
 );
-/** 「更新于 …」：抓过就显示，让用户知道这份是不是陈年旧文 */
-const descAtText = computed(() => {
-  const at = wsMeta.value?.descAt;
-  return at ? `获取于 ${formatDate(at)}` : "";
-});
-
 /**
  * 「原名」：用户没改名时这条 MOD 该显示的名字。
  *
@@ -723,8 +717,6 @@ watch(
               </div>
               <p v-if="descBusy" class="desc desc-loading">正在从工坊网页获取简介…</p>
               <DescText v-else :segments="descSegs" :text="descText || '这个 Mod 没有写简介。'" />
-              <!-- 时间放正文下面：它是「这份内容什么时候抄下来的」，不是标题的一部分 -->
-              <p v-if="descAtText && !descBusy" class="desc-at">{{ descAtText }}</p>
               <!-- 没存过网页简介是要用户去处理的（多半是代理），不能只是一行灰字 -->
               <div v-if="descFallback" class="desc-warn">
                 <Icon name="alert" :size="14" />
@@ -1718,12 +1710,6 @@ dd {
   letter-spacing: 0.03em;
 }
 
-/* 简介的「获取于 …」：放在正文下面的一行小字，只用来判断是不是陈年旧文 */
-.desc-at {
-  margin: 6px 0 0;
-  font-size: 10px;
-  color: var(--text-dim);
-}
 
 .desc-note {
   margin: 8px 0 0;
