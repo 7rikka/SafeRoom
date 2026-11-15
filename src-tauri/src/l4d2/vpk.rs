@@ -14,7 +14,7 @@
 //! [文件数据]
 //! ```
 //!
-//! 这里只做读取，足够拿到 `scripts/addoninfo.txt` 与 `addonimage.jpg`。
+//! 这里只做读取，足够拿到 `addoninfo.txt`（包根目录，老工具也可能放 `scripts/`）与 `addonimage.jpg`。
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -119,6 +119,17 @@ impl VpkArchive {
         })
     }
 
+    /// 按路径后缀读一份内容。**只给测试用**：生产代码要找某个文件得自己判断
+    /// 落点（比如 `addoninfo.txt` 在包根目录还是 `scripts/`），后缀匹配会把两者
+    /// 混成「谁先出现算谁」。
+    #[cfg(test)]
+    pub fn read_path(&self, suffix: &str) -> AppResult<Option<Vec<u8>>> {
+        match self.find(suffix) {
+            Some(entry) => Ok(Some(self.read_entry(entry)?)),
+            None => Ok(None),
+        }
+    }
+
     /// 读取条目内容（preload 段 + 数据段拼接）。
     pub fn read_entry(&self, entry: &VpkEntry) -> AppResult<Vec<u8>> {
         let mut out = entry.preload.clone();
@@ -145,14 +156,6 @@ impl VpkArchive {
         }
 
         Ok(out)
-    }
-
-    /// 读取指定路径的文件内容。
-    pub fn read_path(&self, suffix: &str) -> AppResult<Option<Vec<u8>>> {
-        match self.find(suffix) {
-            Some(entry) => Ok(Some(self.read_entry(entry)?)),
-            None => Ok(None),
-        }
     }
 
     /// 解包用：不受 [`MAX_ENTRY_READ`] 限制（那 8MB 是给「读文本/封面」设的）。
@@ -557,10 +560,18 @@ mod tests {
         assert_eq!(archive.version, 1);
         assert_eq!(archive.entries.len(), 2);
 
-        let text = archive.read_path("scripts/addoninfo.txt").unwrap().unwrap();
-        assert!(decode_text(&text).contains("addonTitle"));
-        let img = archive.read_path("addonimage.jpg").unwrap().unwrap();
-        assert_eq!(img, vec![0xFF, 0xD8, 0xFF]);
+        let ai = archive
+            .entries
+            .iter()
+            .find(|e| e.path == "scripts/addoninfo.txt")
+            .unwrap();
+        assert!(decode_text(&archive.read_entry(ai).unwrap()).contains("addonTitle"));
+        let img = archive
+            .entries
+            .iter()
+            .find(|e| e.path == "addonimage.jpg")
+            .unwrap();
+        assert_eq!(archive.read_entry(img).unwrap(), vec![0xFF, 0xD8, 0xFF]);
 
         std::fs::remove_file(&path).ok();
     }

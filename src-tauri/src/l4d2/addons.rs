@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::l4d2::addonlist::EnabledSource;
 use crate::l4d2::keyvalues;
-use crate::l4d2::vpk::{decode_text, VpkArchive};
+use crate::l4d2::vpk::{decode_text, VpkArchive, VpkEntry};
 
 /// 封面图在 vpk 里的候选路径。
 ///
@@ -20,7 +20,9 @@ const IMAGE_CANDIDATES: [&str; 4] = [
     "addonimage.png",
     "addonimage.gif",
 ];
-const ADDONINFO_PATH: &str = "scripts/addoninfo.txt";
+/// 早期版本把 addoninfo 的路径写死成这一处，结果真库里几乎一步都没命中——见
+/// [`addoninfo_entry`]。
+const ADDONINFO_PATH: &str = "addoninfo.txt";
 const MAX_DESCRIPTION_CHARS: usize = 320;
 
 /// 每个 MOD 自己文件夹里的元数据文件名。
@@ -781,6 +783,45 @@ fn scan_candidates(addons_dir: &Path) -> Vec<Candidate> {
     out
 }
 
+/// 找包里的 `addoninfo.txt` 条目。
+///
+/// L4D2 认的位置是**包根目录**（`addoninfo.txt`），这也是工坊下载回来的包里
+/// 实际的样子；早年的打包工具和一部分教程会把它塞进 `scripts/`。老代码只查
+/// `scripts/addoninfo.txt`，于是真库里几乎每个包都判成「没有 addoninfo」——
+/// 列表里的标题、作者、版本一直是空的，简介也永远退不回本地文案。
+///
+/// 顺序：根目录 → `scripts/` → 任意同名文件（`addoninfo.txt` 能在别的目录里
+/// 出现，通常是被误打包的副本，聊胜于无）。
+fn addoninfo_entry(vpk: &VpkArchive) -> Option<&VpkEntry> {
+    let mut nested: Option<&VpkEntry> = None;
+    for entry in &vpk.entries {
+        if entry.path.eq_ignore_ascii_case(ADDONINFO_PATH) {
+            return Some(entry);
+        }
+        if nested.is_none() && entry.path.eq_ignore_ascii_case("scripts/addoninfo.txt") {
+            nested = Some(entry);
+        }
+    }
+    nested.or_else(|| {
+        vpk.entries
+            .iter()
+            .find(|e| e.path.to_ascii_lowercase().ends_with("/addoninfo.txt"))
+    })
+}
+
+/// 读出 addoninfo 原文。包里没有就返回 `None`（和「有但读不出来」区分开：
+/// 后者只写日志，界面照旧当没有）。
+fn read_addoninfo(vpk: &VpkArchive) -> Option<String> {
+    let entry = addoninfo_entry(vpk)?;
+    match vpk.read_entry(entry) {
+        Ok(bytes) => Some(decode_text(&bytes)),
+        Err(e) => {
+            crate::logs::warn("addoninfo", format!("读 {} 失败：{e}", entry.path));
+            None
+        }
+    }
+}
+
 /// 解析 addoninfo.txt 文本。
 pub fn parse_addoninfo(text: &str) -> AddonMeta {
     let mut meta = AddonMeta::default();
@@ -991,12 +1032,7 @@ fn fill_from_vpk(
             .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
     );
 
-    if let Some(text) = vpk
-        .read_path(ADDONINFO_PATH)
-        .ok()
-        .flatten()
-        .map(|bytes| decode_text(&bytes))
-    {
+    if let Some(text) = read_addoninfo(vpk) {
         let meta = parse_addoninfo(&text);
         if let Some(title) = meta.title {
             entry.title = title;
@@ -1098,7 +1134,9 @@ const SCAN_CACHE_FILE: &str = "scan-cache.json";
 /// 4：`hasImage` 的口径从「包内 addonimage 也算」改成「只认磁盘上那张工坊封面」，
 /// 老缓存里的 `true` 会让详情/列表对着一个读不出来的图请求半天。
 /// 7：`contentTags` 前面多了精细主体（`人物 · 教练` / `武器 · AK-47`），老缓存只有大类。
-const SCAN_CACHE_VERSION: u32 = 7;
+/// 8：`addoninfo.txt` 的查找位置从写死的 `scripts/` 改成根目录优先。老缓存里
+///    `title` / `author` / `version` 全是「没读到 addoninfo」的结果，不重扫就永远补不上。
+const SCAN_CACHE_VERSION: u32 = 8;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1540,16 +1578,19 @@ pub fn read_detail(
     let vpk = VpkArchive::open(abs_path)?;
     let entry = load_mod_with_vpk(rel_name, abs_path, list, &vpk);
 
-    let addon_info_raw = vpk
-        .read_path(ADDONINFO_PATH)
-        .ok()
-        .flatten()
-        .map(|bytes| decode_text(&bytes))
-        .unwrap_or_default();
+    let addon_info_raw = read_addoninfo(&vpk).unwrap_or_default();
 
     let description = parse_addoninfo(&addon_info_raw)
         .description
         .unwrap_or_default();
+
+    // 缓存的拆包分析可能是老版本算的（那时只在 `scripts/` 里找 addoninfo，真库里
+    // 基本全判成「没有」）。文件没变，缓存就一直命中，于是出现「简介有原文、标签
+    // 却写着没有 addoninfo」的自相矛盾。这里顺手纠正，不为了一个 bool 让整份统计作废。
+    let mut analysis = cached.unwrap_or_else(|| analyze_archive(&vpk));
+    if !analysis.has_addoninfo && !addon_info_raw.is_empty() {
+        analysis.has_addoninfo = true;
+    }
 
     Ok(ModDetail {
         entry,
@@ -1557,7 +1598,7 @@ pub fn read_detail(
         addon_info_raw,
         vpk_version: Some(vpk.version),
         file_count: vpk.entries.len(),
-        analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
+        analysis: Some(analysis),
     })
 }
 
@@ -1594,7 +1635,7 @@ pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
     top_dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     top_dirs.truncate(8);
 
-    let has_addoninfo = vpk.find(ADDONINFO_PATH).is_some();
+    let has_addoninfo = addoninfo_entry(vpk).is_some();
     let campaign = vpk
         .entries
         .iter()
