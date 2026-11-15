@@ -4190,7 +4190,9 @@ async function unblacklistServer(server: ServerInfo) {
 .server-head,
 .server-row {
   display: grid;
-  grid-template-columns: 24px minmax(140px, 1.6fr) 104px 54px 66px 118px 108px;
+  /* 地图名普遍比服务器名长（`cave7downm17` / `洞穴之旅5鬼 [8/12]`），
+     104px 一行放不下几个字就成省略号了，给到 152 */
+  grid-template-columns: 24px minmax(140px, 1.6fr) 152px 54px 66px 118px 108px;
   align-items: center;
   gap: 8px;
   padding: 0 12px;
@@ -4302,7 +4304,11 @@ async function unblacklistServer(server: ServerInfo) {
   height: 30px;
   font-size: 10.5px;
   color: var(--text-3);
-  background: var(--fill-soft);
+  /* 吸顶表头**必须完全不透明**：`--fill-soft` 只有 2.8% 的透明度，
+     行滚到下面就直接透出来，看着像表头没了。
+     做法是底色铺满 panel，再叠一层淡色把表头和行区分开。 */
+  background-color: var(--panel);
+  background-image: linear-gradient(var(--fill-soft), var(--fill-soft));
   border-bottom: 1px solid var(--border);
   letter-spacing: 0.3px;
   /* 表头吸顶：列表自己滚动时列名一直看得见 */
