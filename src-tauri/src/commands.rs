@@ -445,7 +445,10 @@ pub async fn mod_cover_fetch(
             return Ok(Some(uri));
         }
 
-        let own_folder = path.parent() != Some(ctx.mods_dir.as_path());
+        // `workshop/` 是所有工坊物品共用的，不能往里写 meta.json
+        let own_folder = path
+            .parent()
+            .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
         let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
         let mut preview = meta.preview_url.clone().filter(|u| !u.trim().is_empty());
 
@@ -482,11 +485,44 @@ pub async fn mod_cover_fetch(
     .map_err(|e| AppError::other(format!("补封面异常: {e}")))?
 }
 
+/// 把拆包分析存进「最合适的那份元数据」。
+///
+/// 自建库每个 MOD 有自己的文件夹 → 存它自己的 `meta.json`：跟着 MOD 走，搬目录、
+/// 换库、换机器都还在，也不用为了几条统计让库级 `mods.json` 越滚越大。
+/// 平铺在库根的 vpk（游戏库）没有自己的 `meta.json`，写下去等于全库共用一份，
+/// 只能退回库级 `mods.json`。
+fn save_analysis(
+    mods_dir: &Path,
+    path: &Path,
+    rel_name: &str,
+    analysis: addons::ModAnalysis,
+    size: u64,
+    mtime: u64,
+) {
+    let own_folder = path
+        .parent()
+        .is_some_and(|dir| !addons::is_shared_addons_dir(dir, mods_dir));
+    if own_folder {
+        if let Err(err) = addons::write_folder_analysis(path, &analysis, size, mtime) {
+            logs::warn("mods", format!("写 {rel_name} 的 meta.json 失败：{err}"));
+        }
+        // 老版本存在库级 mods.json 里的那份清掉，免得两边各说一套
+        let mut store = MetaStore::load(mods_dir);
+        if store.clear_analysis(rel_name) {
+            let _ = store.save();
+        }
+    } else {
+        let mut store = MetaStore::load(mods_dir);
+        store.set_analysis(rel_name, analysis, size, mtime);
+        let _ = store.save();
+    }
+}
+
 /// addon 详情（完整描述 + addoninfo 原文 + 拆包分析）。
 ///
-/// 拆包分析第一次算完就写进库内 `mods.json`，并记下当时文件的 size + mtime；
-/// 之后每次打开先拿这两个数比一次，一样就直接用缓存——不再重复解包、也不再
-/// 每次写一遍 1.2MB 的 `mods.json`。
+/// 拆包分析第一次算完就写进 MOD 自己的 `meta.json`（平铺在库根的写库级
+/// `mods.json`），并记下当时文件的 size + mtime；之后每次打开先拿这两个数比一次，
+/// 一样就直接用缓存——不再重复解包。
 #[tauri::command]
 pub async fn mod_detail(
     state: State<'_, AppState>,
@@ -496,30 +532,39 @@ pub async fn mod_detail(
     let settings = state.settings()?;
     let key = file_name.clone();
 
-    // 第三个返回值：这次是复用缓存（true）还是现算（false），决定要不要写盘
-    let (mut detail, mods_dir, reused) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(ModDetail, PathBuf, bool)> {
+    let (mut detail, mods_dir) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(ModDetail, PathBuf)> {
             let ctx = libraries::open(&settings, library_id.as_deref())?;
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
             let (size, mtime) = addons::file_stamp(&path);
-            let cached = crate::mods_meta::MetaStore::load(&ctx.mods_dir)
-                .analysis_fresh(&key, size, mtime);
-            let reused = cached.is_some();
+
+            // MOD 自己的 meta.json 优先；库级 mods.json 只给老数据和游戏库平铺兜底
+            let from_folder = addons::analysis_fresh_from(&path, size, mtime);
+            let from_store = if from_folder.is_none() {
+                MetaStore::load(&ctx.mods_dir).analysis_fresh(&key, size, mtime)
+            } else {
+                None
+            };
+            // 老数据存在库级 mods.json 里：这次顺手搬进 meta.json，之后不用再翻库级文件
+            if let Some(analysis) = from_store.clone() {
+                save_analysis(&ctx.mods_dir, &path, &key, analysis, size, mtime);
+            }
+
+            let cached = from_folder.or(from_store);
+            let recompute = cached.is_none();
             let detail = addons::read_detail(&path, &ctx.enabled, &key, cached)?;
-            Ok((detail, ctx.mods_dir.clone(), reused))
+            // 第一次算：同样存到 MOD 自己的 meta.json（游戏库平铺的进 mods.json）
+            if recompute {
+                if let Some(analysis) = detail.analysis.clone() {
+                    save_analysis(&ctx.mods_dir, &path, &key, analysis, size, mtime);
+                }
+            }
+            Ok((detail, ctx.mods_dir.clone()))
         },
     )
     .await
     .map_err(|e| AppError::other(format!("读取详情异常: {e}")))??;
 
-    if !reused {
-        if let Some(analysis) = detail.analysis.clone() {
-            let (size, mtime) = addons::file_stamp(&mods_dir.join(&file_name));
-            let mut store = crate::mods_meta::MetaStore::load(&mods_dir);
-            store.set_analysis(&file_name, analysis, size, mtime);
-            let _ = store.save();
-        }
-    }
     // 详情里的 entry 也要带上元数据，抽屉里才能显示自定义名称 / 工坊标识
     let meta = crate::mods_meta::MetaStore::load(&mods_dir);
     meta.apply(std::slice::from_mut(&mut detail.entry));
@@ -528,6 +573,9 @@ pub async fn mod_detail(
 }
 
 /// 重新拆包分析（详情页里的「重新分析」）。
+///
+/// **每次都重新读 vpk 目录树**，不复用任何缓存——这个按钮存在的意义就是「我不信
+/// 上次那份」。算完直接覆盖 `meta.json` 里的记录（平铺的写 `mods.json`）。
 #[tauri::command]
 pub async fn mod_analyze(
     state: State<'_, AppState>,
@@ -537,21 +585,21 @@ pub async fn mod_analyze(
     let settings = state.settings()?;
     let key = file_name.clone();
 
-    let (analysis, mods_dir, size, mtime) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(addons::ModAnalysis, PathBuf, u64, u64)> {
-            let ctx = libraries::open(&settings, library_id.as_deref())?;
-            let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
-            let (size, mtime) = addons::file_stamp(&path);
-            let analysis = addons::analyze_vpk(&path)?;
-            Ok((analysis, ctx.mods_dir.clone(), size, mtime))
-        },
-    )
-    .await
-    .map_err(|e| AppError::other(format!("分析任务异常: {e}")))??;
+    let (analysis, mods_dir, path, size, mtime) =
+        tauri::async_runtime::spawn_blocking(
+            move || -> AppResult<(addons::ModAnalysis, PathBuf, PathBuf, u64, u64)> {
+                let ctx = libraries::open(&settings, library_id.as_deref())?;
+                let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
+                let (size, mtime) = addons::file_stamp(&path);
+                let analysis = addons::analyze_vpk(&path)?;
+                Ok((analysis, ctx.mods_dir.clone(), path, size, mtime))
+            },
+        )
+        .await
+        .map_err(|e| AppError::other(format!("分析任务异常: {e}")))??;
 
-    let mut meta = crate::mods_meta::MetaStore::load(&mods_dir);
-    meta.set_analysis(&file_name, analysis.clone(), size, mtime);
-    meta.save()?;
+    save_analysis(&mods_dir, &path, &file_name, analysis.clone(), size, mtime);
+    logs::cmd("mods", format!("重新拆包分析 {file_name}"));
     Ok(analysis)
 }
 
@@ -2936,9 +2984,12 @@ pub async fn mods_backfill_titles(
                         store.set_tags(&name, item.tags.clone());
                     }
                     // 单条 MOD 的 meta.json 也补一份：整个文件夹搬走时库级记录就找不到了。
-                    // 游戏库是平铺的，写进去会让所有 MOD 共用同一个文件，跳过。
+                    // 游戏库是平铺的（`workshop/` 也共用），写进去会让所有 MOD 共用同一个文件，跳过。
                     let abs = ctx.mods_dir.join(&name);
-                    if abs.parent() != Some(ctx.mods_dir.as_path()) {
+                    let own_folder = abs
+                        .parent()
+                        .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
+                    if own_folder {
                         let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
                         // 作者存 SteamID64，其余接口字段（filename / file_size /
                         // file_url / preview_url / 订阅收藏浏览数）一并补进 meta.json
@@ -3000,7 +3051,11 @@ pub async fn mod_workshop_refresh(
     tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<addons::FolderMeta>> {
         let ctx = libraries::open(&settings, library_id.as_deref())?;
         let abs = ctx.mods_dir.join(&file_name);
-        if abs.parent() == Some(ctx.mods_dir.as_path()) {
+        // `workshop/` 是所有工坊物品共用的，也别往里写
+        let own_folder = abs
+            .parent()
+            .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
+        if !own_folder {
             return Ok(None);
         }
         let mut meta = addons::read_folder_meta(&abs).unwrap_or_default();
@@ -3171,9 +3226,11 @@ pub async fn mod_verify(
             return Err(AppError::other(format!("找不到文件：{file_name}")));
         }
 
-        // 有自己的文件夹才写 meta.json——游戏库是平铺的，写进去会让所有 MOD
-        // 共用一个文件（和 `mod_workshop_refresh` 一个规矩）
-        let own_folder = path.parent() != Some(ctx.mods_dir.as_path());
+        // 有自己的文件夹才写 meta.json——游戏库是平铺的（`workshop/` 也是共用的），
+        // 写进去会让所有 MOD 共用一个文件（和 `mod_workshop_refresh` 一个规矩）
+        let own_folder = path
+            .parent()
+            .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
         let mut folder = if own_folder {
             addons::read_folder_meta(&path).unwrap_or_default()
         } else {
@@ -3392,8 +3449,13 @@ pub async fn mod_verify(
             report.updated = true;
             folder.workshop_updated = Some(report.remote_updated);
             store.set_workshop_updated(&file_name, Some(report.remote_updated));
-            store.clear_analysis(&file_name);
-            store_dirty = true;
+            if store.clear_analysis(&file_name) {
+                store_dirty = true;
+            }
+            // `folder` 马上要写进 meta.json：旧分析是按上一版内容算的，别带过去
+            folder.analysis = None;
+            folder.analysis_size = None;
+            folder.analysis_mtime = None;
             if let Some(rel) = files.first() {
                 // 自建库按 `<id>/` 存放，换版本后落盘位置可能和原来那份不一样
                 if rel != &file_name {
@@ -3486,8 +3548,13 @@ pub async fn mod_verify(
                 report.sha1 = Some(hash);
                 if report.content_changed {
                     // 内容真换了：缓存的拆包分析属于上一版，留着会误导
-                    store.clear_analysis(&file_name);
-                    store_dirty = true;
+                    if store.clear_analysis(&file_name) {
+                        store_dirty = true;
+                    }
+                    // 新版 meta.json 里那份一起清（下面统一写盘）
+                    folder.analysis = None;
+                    folder.analysis_size = None;
+                    folder.analysis_mtime = None;
                     notes.push("本地内容和上次记录的 sha1 不一致".into());
                 }
             }

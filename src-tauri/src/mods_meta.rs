@@ -8,13 +8,15 @@
 //!   "mods": {
 //!     "workshop/123.vpk": {
 //!       "customTitle": "我的名字",
-//!       "workshopId": "123",
-//!       "analysis": { "fileCount": 120, ... }
+//!       "workshopId": "123"
 //!     }
 //!   },
 //!   "order": ["workshop/123.vpk", "a.vpk"]
 //! }
 //! ```
+//!
+//! 拆包分析**不在这里**：它跟着 MOD 走，存在 `<MOD 目录>/meta.json`。只有平铺在
+//! 库根、没有自己文件夹的 vpk（游戏库）才退回这里的 `analysis` 字段。
 //!
 //! `order` 是**加载优先级**：越靠前越优先。游戏库里它会同步写进 `addonlist.txt`
 //! 的条目顺序（游戏按这个顺序加载 addon，冲突文件后者覆盖前者）。
@@ -71,7 +73,10 @@ pub struct ModMeta {
     pub workshop_description: Option<String>,
     /// 工坊标签（英文原始值）。addoninfo 基本不填 addonTags，列表的「标签」列靠这份
     pub tags: Vec<String>,
-    /// 拆包分析结果（懒加载，点开详情时才生成）
+    /// 拆包分析结果（懒加载，点开详情时才生成）。
+    ///
+    /// 正常情况下它存在 MOD 自己的 `meta.json` 里；这里只给平铺在库根的 vpk
+    /// （游戏库）和老数据用，读取时以 `meta.json` 为准。
     pub analysis: Option<ModAnalysis>,
     /// 这份 analysis 是按多大的文件算出来的（字节）
     ///
@@ -260,12 +265,20 @@ impl MetaStore {
     ///
     /// 分析结果是按内容算的：sha1 变了还留着旧的那份，详情里会显示上一个版本
     /// 的文件数、目录树，比空着更容易误导人。
-    pub fn clear_analysis(&mut self, name: &str) {
-        if let Some(meta) = self.data.mods.get_mut(&key(name)) {
-            meta.analysis = None;
-            meta.analysis_size = None;
-            meta.analysis_mtime = None;
+    ///
+    /// 新数据存在 `<MOD 目录>/meta.json` 里，这里只清库级的老记录。返回有没有
+    /// 真清掉东西——调用方据此决定要不要写盘，1300 个 MOD 的校验不该每个都存一次。
+    pub fn clear_analysis(&mut self, name: &str) -> bool {
+        let Some(meta) = self.data.mods.get_mut(&key(name)) else {
+            return false;
+        };
+        if meta.analysis.is_none() && meta.analysis_size.is_none() && meta.analysis_mtime.is_none() {
+            return false;
         }
+        meta.analysis = None;
+        meta.analysis_size = None;
+        meta.analysis_mtime = None;
+        true
     }
 
     /// 优先级：数字越小越优先（0 最高）。
@@ -417,7 +430,12 @@ impl MetaStore {
                 if meta.workshop_updated.is_some() {
                     mod_entry.workshop_updated = meta.workshop_updated;
                 }
-                mod_entry.analysis = meta.analysis.clone();
+                // 拆包分析现在跟着 MOD 走（`<MOD 目录>/meta.json`），这里只是老数据的
+                // 兜底：扫描时 `finish_entry` 已经从 meta.json 填过就不要覆盖——库级
+                // 那份可能是上一版留下的，比 meta.json 旧。
+                if mod_entry.analysis.is_none() {
+                    mod_entry.analysis = meta.analysis.clone();
+                }
                 // 自建库里下回来的工坊 mod 不在 workshop/ 目录下，
                 // 光看路径判断不出来源，得靠下载时记下的 workshop_id
                 if meta.workshop_id.is_some() {

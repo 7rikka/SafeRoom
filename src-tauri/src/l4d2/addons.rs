@@ -100,6 +100,19 @@ pub struct FolderMeta {
     /// 扫一遍目录树要把整个 vpk 头读完，不该混进日常扫描。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// 拆包分析结果（点开详情时算一次，之后直接复用）。
+    ///
+    /// 跟着 MOD 走：整个文件夹搬走、换库、换机器，分析结果都还在。游戏库平铺的
+    /// vpk 没有自己的 `meta.json`，那份仍留在库级 `mods.json` 里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis: Option<ModAnalysis>,
+    /// 算这份分析时 vpk 有多大（字节）。和 `analysisMtime` 一对，任一不符就重算——
+    /// 只看 `analyzedAt` 判断不了文件有没有被换过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_size: Option<u64>,
+    /// 算这份分析时 vpk 的修改时间（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_mtime: Option<u64>,
 }
 
 impl FolderMeta {
@@ -270,6 +283,15 @@ pub fn read_folder_meta(vpk_path: &Path) -> Option<FolderMeta> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
+/// vpk 所在的目录是不是「大家共用」的：库根本身，以及游戏库的 `workshop/`。
+///
+/// 只有**独占文件夹**的 MOD（自建库 `<id>/<id>.vpk`）才该写自己的 `meta.json`。
+/// 游戏库的 `workshop/` 是 Steam 所有工坊物品共用的，往里写等于全库一份；
+/// 库根更不用说。
+pub fn is_shared_addons_dir(dir: &Path, mods_dir: &Path) -> bool {
+    dir == mods_dir || dir == mods_dir.join("workshop")
+}
+
 /// 写 `<vpk 所在目录>/meta.json`（先写临时文件再改名，避免写一半断电留下半个 JSON）。
 pub fn write_folder_meta(vpk_path: &Path, meta: &FolderMeta) -> AppResult<()> {
     let dir = vpk_path
@@ -322,6 +344,38 @@ pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResu
         "写 meta.json 失败: {}",
         last.map(|e| e.to_string()).unwrap_or_default()
     )))
+}
+
+/// 从 `<vpk 所在目录>/meta.json` 取拆包分析；文件状态对不上就返回 `None`。
+///
+/// 和库级 `mods.json` 那份（`MetaStore::analysis_fresh`）同一条规矩：只有
+/// 「算它时看到的 size + mtime」和现在完全一样才敢复用。老数据没有这两个基线，
+/// 一律当过期——宁可多算一次，也别拿上一版的文件数糊弄人。
+pub fn analysis_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<ModAnalysis> {
+    let meta = read_folder_meta(vpk_path)?;
+    let analysis = meta.analysis?;
+    if meta.analysis_size == Some(size) && meta.analysis_mtime == Some(mtime) {
+        Some(analysis)
+    } else {
+        None
+    }
+}
+
+/// 把拆包分析写进 `<vpk 所在目录>/meta.json`，同时记下当时的文件状态作为缓存基线。
+///
+/// **只对「有自己的文件夹」的 MOD 调用**：平铺在库根的 vpk（游戏库）父目录就是
+/// 整个库，写进去等于全库共用一份 `meta.json`，那份走库级 `mods.json`。
+pub fn write_folder_analysis(
+    vpk_path: &Path,
+    analysis: &ModAnalysis,
+    size: u64,
+    mtime: u64,
+) -> AppResult<()> {
+    let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
+    meta.analysis = Some(analysis.clone());
+    meta.analysis_size = Some(size);
+    meta.analysis_mtime = Some(mtime);
+    write_folder_meta(vpk_path, &meta)
 }
 
 /// MOD 自己的封面文件（和 vpk 并列）。
@@ -851,6 +905,16 @@ fn finish_entry(mut entry: ModEntry, meta: Option<FolderMeta>) -> ModEntry {
             _ => None,
         };
         entry.workshop_updated = meta.workshop_updated.filter(|v| *v > 0);
+        // 拆包分析也跟 MOD 走（存在它自己的 meta.json 里）。同样要核对文件状态：
+        // 换了新版本、手动覆盖过，旧那份统计就不该再显示。
+        entry.analysis = match (&meta.analysis, meta.analysis_size, meta.analysis_mtime) {
+            (Some(analysis), Some(size), Some(mtime))
+                if size == entry.size_bytes && mtime == entry.modified_at =>
+            {
+                Some(analysis.clone())
+            }
+            _ => None,
+        };
     }
 
     // addoninfo / meta.json 都没写作者时，看作者缓存：工坊下载来的 vpk 常常两处都空，
@@ -1559,6 +1623,49 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(author_from_meta(&with_snapshot).as_deref(), Some("张三"));
+    }
+
+    /// 拆包分析跟着 MOD 走：写进它自己的 `meta.json`，文件一变就当过期，
+    /// 而且不能把同一份 meta 里的工坊字段冲掉。
+    #[test]
+    fn folder_analysis_roundtrip_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!("l4d2_analysis_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("123.vpk");
+        std::fs::write(&vpk, b"fake").unwrap();
+        let (size, mtime) = file_stamp(&vpk);
+
+        // 先放一份带工坊信息的 meta.json，写分析时它必须原样保留
+        let seeded = FolderMeta {
+            workshop_id: Some("123".into()),
+            title: Some("原作标题".into()),
+            ..Default::default()
+        };
+        write_folder_meta(&vpk, &seeded).unwrap();
+
+        let analysis = ModAnalysis {
+            file_count: 7,
+            total_bytes: 1234,
+            ..Default::default()
+        };
+        write_folder_analysis(&vpk, &analysis, size, mtime).unwrap();
+
+        let meta = read_folder_meta(&vpk).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("原作标题"), "别的字段不能被冲掉");
+        assert_eq!(meta.analysis.as_ref().map(|a| a.file_count), Some(7));
+        assert_eq!(meta.analysis_size, Some(size));
+        assert_eq!(meta.analysis_mtime, Some(mtime));
+
+        let fresh = analysis_fresh_from(&vpk, size, mtime).expect("文件没变应命中缓存");
+        assert_eq!(fresh.file_count, 7);
+        assert_eq!(fresh.total_bytes, 1234);
+
+        // 文件被换过（这里换大小）→ 旧分析作废，宁可重算也不显示上一版的数字
+        std::fs::write(&vpk, b"fake but longer").unwrap();
+        let (size2, mtime2) = file_stamp(&vpk);
+        assert!(analysis_fresh_from(&vpk, size2, mtime2).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 空库不该产生任何警告：界面按「N 个文件无法解析」展示 warnings，

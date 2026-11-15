@@ -87,13 +87,13 @@ const wsMeta = ref<ModMetaView | null>(null);
 const metaRaw = ref<string | null>(null);
 
 async function loadMeta() {
-  wsMeta.value = null;
-  metaRaw.value = null;
   try {
-    [wsMeta.value, metaRaw.value] = await Promise.all([
+    const [meta, raw] = await Promise.all([
       api.modMeta(props.mod.fileName, activeId.value ?? undefined),
       api.modMetaRaw(props.mod.fileName, activeId.value ?? undefined).catch(() => null),
     ]);
+    wsMeta.value = meta;
+    metaRaw.value = raw;
   } catch {
     wsMeta.value = null;
   }
@@ -379,6 +379,19 @@ const metaFields = computed(() => {
 /** 值转成人能读的一行；`null` 表示这个字段干脆不列（空值占位没意义） */
 function metaText(key: string, value: unknown): string | null {
   if (value === null || value === undefined) return null;
+  // 拆包分析是个嵌套对象，直接 String() 会变成 [object Object]
+  if (key === "analysis" && typeof value === "object") {
+    const a = value as {
+      fileCount?: number;
+      totalBytes?: number;
+      analyzedAt?: number;
+    };
+    const parts: string[] = [];
+    if (a.fileCount) parts.push(`${fmtNum(a.fileCount)} 个文件`);
+    if (a.totalBytes) parts.push(`解包 ${formatBytes(a.totalBytes)}`);
+    if (a.analyzedAt) parts.push(formatDate(a.analyzedAt));
+    return parts.length ? parts.join(" · ") : "有记录";
+  }
   if (Array.isArray(value)) {
     // 包内路径动辄几千条，只报总数
     if (key === "files") return `${fmtNum(value.length)} 条路径`;
@@ -420,15 +433,18 @@ async function load() {
   image.value = null;
   preview.value = false;
   localAnalysis.value = null;
+  wsMeta.value = null;
+  metaRaw.value = null;
   // 简介和封面各走各的网络，别让其中一条慢的拖住整个面板
   void loadPageDesc();
-  // meta.json 是本地文件，几十微秒，直接读
-  void loadMeta();
   try {
     detail.value = await api.detail(activeId.value ?? "", props.mod.fileName);
   } catch (err) {
     error.value = toMessage(err);
   }
+  // meta.json 要在详情之后读：第一次打开详情时后端会顺手把拆包分析写进这份文件，
+  // 读早了就看不到刚写进去的 analysis。
+  void loadMeta();
   try {
     if (props.mod.hasImage) image.value = await api.image(activeId.value ?? "", props.mod.fileName);
   } catch {
@@ -454,7 +470,11 @@ async function reanalyze() {
   if (analyzing.value) return;
   analyzing.value = true;
   const next = await analyze(props.mod);
-  if (next) localAnalysis.value = next;
+  if (next) {
+    localAnalysis.value = next;
+    // 分析结果已经写回 meta.json，底下的「完整信息」也得跟着刷新
+    void loadMeta();
+  }
   analyzing.value = false;
 }
 
