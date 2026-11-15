@@ -168,10 +168,10 @@ pub const DEFAULT_START_VIEW: &str = "home";
 
 /// 启动页的可选值，同时也是命令层的白名单（认不出来的值一律回退首页）。
 ///
-/// 工具箱拆成四个子页签：落点是「工具箱 · 服务器」时直接进去看服务器，
+/// 工具箱拆成五个子页签：落点是「工具箱 · 服务器」时直接进去看服务器，
 /// 而不是先打开工具箱再让人自己点一下。设成「设置」没意义，所以不列。
 /// 留着裸 `toolbox` 是为了兼容已经存过这个值的老配置。
-pub const START_VIEWS: [&str; 9] = [
+pub const START_VIEWS: [&str; 10] = [
     "home",
     "library",
     "workshop",
@@ -180,6 +180,7 @@ pub const START_VIEWS: [&str; 9] = [
     "toolbox:spray",
     "toolbox:vpk",
     "toolbox:vtf",
+    "toolbox:crosshair",
     "toolbox:servers",
 ];
 

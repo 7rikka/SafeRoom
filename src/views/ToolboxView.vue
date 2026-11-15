@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
+import type { CSSProperties } from "vue";
 import { api, pickDirectory, pickFile, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import FramePickerDialog from "@/components/FramePickerDialog.vue";
@@ -24,7 +25,7 @@ import type {
   VpkTreeNode,
   VtfSource,
 } from "@/types";
-import { formatBytes } from "@/utils";
+import { copyText, formatBytes } from "@/utils";
 
 const toast = useToast();
 const { libraries, activeId, refresh, settings, saveUiPrefs } = useLibrary();
@@ -39,10 +40,10 @@ const props = defineProps<{
   /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
   active?: boolean;
   /** 启动落点指定的子页签（设置页「启动后默认打开 → 工具箱 · xxx」） */
-  startTab?: "spray" | "vpk" | "vtf" | "servers";
+  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "servers";
 }>();
 
-type Tab = "spray" | "vpk" | "vtf" | "servers";
+type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "servers";
 const tab = ref<Tab>("spray");
 
 /** 「VTF 解析」当前要看的贴图（磁盘文件或 VPK 内条目，null 表示还没导入） */
@@ -51,12 +52,13 @@ const vtfSource = ref<VtfSource | null>(null);
 const TABS: {
   key: Tab;
   label: string;
-  icon: "image" | "package" | "layers" | "server";
+  icon: "image" | "package" | "layers" | "crosshair" | "server";
   hint: string;
 }[] = [
   { key: "spray", label: "喷漆制作", icon: "image", hint: "图片 → VTF + VMT → VPK" },
   { key: "vpk", label: "VPK 工具", icon: "package", hint: "拆包 / 封包 / 结构预览" },
   { key: "vtf", label: "VTF 解析", icon: "layers", hint: "看头部字段、mip 链、资源目录" },
+  { key: "crosshair", label: "自定义准星", icon: "crosshair", hint: "调颜色粗细，导出控制台代码" },
   { key: "servers", label: "服务器", icon: "server", hint: "搜索、查询、直连" },
 ];
 
@@ -77,7 +79,7 @@ onMounted(async () => {
   // 省得每次截图都要点系统文件对话框。
   const params = new URLSearchParams(window.location.search);
   const preset = params.get("tab");
-  if (preset === "spray" || preset === "vpk" || preset === "vtf" || preset === "servers") {
+  if (preset === "spray" || preset === "vpk" || preset === "vtf" || preset === "crosshair" || preset === "servers") {
     tab.value = preset;
   }
   const presetVpk = params.get("vpk");
@@ -2174,6 +2176,289 @@ async function unblacklistServer(server: ServerInfo) {
     toast.error(toMessage(err));
   }
 }
+
+/* ===================== 自定义准星 ===================== */
+
+/**
+ * L4D2 的准星只有 8 个 convar 可调 —— 这份清单是从游戏 `client.dll` 里
+ * 抠出来的字符串，又和 Valve 官方 wiki 的 cvar 列表逐项对过，两边完全一致。
+ *
+ * 特别提醒：**L4D2 不支持** `cl_crosshair_file` / `cl_crosshair_scale` /
+ * `cl_crosshair_gap` / `cl_crosshair_outline` —— 那是 TF2 / CS 的东西，
+ * 这几个名字在 client.dll 里根本不存在。所以准星形状是固定的，
+ * 只能调颜色、透明度、粗细，外加散布圆。
+ */
+interface CrosshairState {
+  red: number;
+  green: number;
+  blue: number;
+  alpha: number;
+  thickness: number;
+  dynamic: number;
+  circleAlpha: number;
+  circleMode: number;
+}
+
+/** 各 convar 的默认值（官方 wiki 的 default 列） */
+const CROSSHAIR_DEFAULTS: CrosshairState = {
+  red: 138,
+  green: 182,
+  blue: 220,
+  alpha: 255,
+  thickness: 2,
+  dynamic: 1,
+  circleAlpha: 0,
+  circleMode: 0,
+};
+
+const xhair = reactive<CrosshairState>({ ...CROSSHAIR_DEFAULTS });
+
+/** 复原官方默认值 */
+function resetCrosshair() {
+  Object.assign(xhair, CROSSHAIR_DEFAULTS);
+  toast.success("已恢复 L4D2 默认准星");
+}
+
+/**
+ * 套用配色预设 —— 只改预设里给的字段，其余（粗细/动态/散布圆）保持不动。
+ * 整份覆盖会让用户调好的参数被无声重置掉。
+ */
+function applyPreset(state: Partial<CrosshairState>) {
+  Object.assign(xhair, state);
+}
+
+/**
+ * 常用配色。第一个就是官方默认值（淡蓝色），其余是玩家常用的几套。
+ *
+ * 只管颜色（RGB + 透明度），**不动**粗细 / 动态 / 散布圆 ——
+ * 用户换个配色时不该把自己调好的粗细和散布圆一起重置掉。
+ */
+const CROSSHAIR_PRESETS: { name: string; note: string; state: Partial<CrosshairState> }[] = [
+  {
+    name: "默认",
+    note: "官方原始配色（淡蓝）",
+    state: { red: 138, green: 182, blue: 220, alpha: 255 },
+  },
+  {
+    name: "纯绿",
+    note: "在沼泽等绿植场景最扎眼",
+    state: { red: 0, green: 255, blue: 0 },
+  },
+  {
+    name: "纯红",
+    note: "高对比，背景亮时更清楚",
+    state: { red: 255, green: 0, blue: 0 },
+  },
+  {
+    name: "亮青",
+    note: "深色背景下的经典选择",
+    state: { red: 0, green: 255, blue: 255 },
+  },
+  {
+    name: "隐形",
+    note: "全透明，只留散布圆",
+    state: { alpha: 0 },
+  },
+];
+
+/** 当前准星颜色的 CSS 写法 */
+const xhairColor = computed(() => `rgb(${xhair.red}, ${xhair.green}, ${xhair.blue})`);
+
+/** 色板用的十六进制，和 RGB 三通道双向同步 */
+const xhairHex = computed({
+  get: () =>
+    "#" +
+    [xhair.red, xhair.green, xhair.blue]
+      .map((v) => Math.max(0, Math.min(255, v)).toString(16).padStart(2, "0"))
+      .join(""),
+  set: (hex: string) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+    if (!m) return;
+    const n = parseInt(m[1], 16);
+    xhair.red = (n >> 16) & 0xff;
+    xhair.green = (n >> 8) & 0xff;
+    xhair.blue = n & 0xff;
+  },
+});
+
+/** 准星整体的透明度（0~1），供预览用 */
+const xhairOpacity = computed(() => xhair.alpha / 255);
+
+/**
+ * 准星十字的四条臂。
+ *
+ * L4D2 的准星是 4 段短线围出一个**中心空隙**，不是连通的十字；
+ * 臂长固定，粗细由 `cl_crosshair_thickness` 决定。
+ *
+ * 预览按 1 游戏像素 = 6 屏幕像素放大，这样粗细档位（1~10）之间的
+ * 差异一眼能看出来；实际游戏里是屏幕像素，所以数字会小得多。
+ */
+const XHAIR_SCALE = 6;
+const XHAIR_ARM_LEN = 8;
+const XHAIR_GAP = 3;
+
+/** 准星层的边长（正方形，臂的位置按它算比例） */
+const XHAIR_STAGE = 200;
+
+/** 单条臂的 CSS 矩形（百分比，相对准星层） */
+interface XhairArm {
+  key: string;
+  style: CSSProperties;
+}
+
+const xhairArms = computed<XhairArm[]>(() => {
+  const t = Math.max(1, xhair.thickness) * XHAIR_SCALE;
+  const len = XHAIR_ARM_LEN * XHAIR_SCALE;
+  // 中心空隙要比臂宽大，否则粗细一调大四条臂就互相叠上、
+  // 把中央的空隙填死（看着像一块实心方块，不像准星）。
+  // 粗细越大空隙跟着张开一点，保证任何档位都还是「四条独立的臂」。
+  const gap = Math.max(XHAIR_GAP, xhair.thickness * 2) * XHAIR_SCALE;
+  // 中心点在正中，四条臂从 gap 处往外延伸；用百分比跟着容器缩放
+  const c = 50;
+  const half = (v: number) => (v / 2 / XHAIR_STAGE) * 100;
+  const arm = (key: string, style: CSSProperties): XhairArm => ({ key, style });
+  return [
+    // 上臂：水平居中，垂直向上；内边缘固定在 gap 处（不随粗细往里挪）
+    arm("up", {
+      left: `${c - half(t)}%`,
+      top: `${c - half(gap) - (len / XHAIR_STAGE) * 100}%`,
+      width: `${half(t) * 2}%`,
+      height: `${(len / XHAIR_STAGE) * 100}%`,
+    }),
+    // 下臂
+    arm("down", {
+      left: `${c - half(t)}%`,
+      top: `${c + half(gap)}%`,
+      width: `${half(t) * 2}%`,
+      height: `${(len / XHAIR_STAGE) * 100}%`,
+    }),
+    // 左臂
+    arm("left", {
+      left: `${c - half(gap) - (len / XHAIR_STAGE) * 100}%`,
+      top: `${c - half(t)}%`,
+      width: `${(len / XHAIR_STAGE) * 100}%`,
+      height: `${half(t) * 2}%`,
+    }),
+    // 右臂
+    arm("right", {
+      left: `${c + half(gap)}%`,
+      top: `${c - half(t)}%`,
+      width: `${(len / XHAIR_STAGE) * 100}%`,
+      height: `${half(t) * 2}%`,
+    }),
+  ];
+});
+
+/**
+ * 散布圆的半径（预览百分比）。
+ *
+ * 准星是「随散布缩放」的：动态模式下开枪/移动会让准星张开。
+ * 这里给一个可调的「散布」滑杆模拟不同武器的状态，
+ * 让 `cl_crosshair_dynamic` 的效果看得出来。
+ */
+const xhairSpread = ref(30);
+
+/** 动态准星张开后的额外半径（游戏像素） */
+const xhairDynamicRadius = computed(() =>
+  xhair.dynamic ? (xhairSpread.value / 100) * 18 : 0,
+);
+
+/** 散布圆的实际半径（游戏像素） */
+const xhairCircleRadius = computed(
+  () => XHAIR_ARM_LEN + XHAIR_GAP / 2 + xhairDynamicRadius.value,
+);
+
+/** 散布圆在预览里的直径（百分比，相对准星层） */
+const xhairCircleSize = computed(
+  () => (xhairCircleRadius.value * 2 * XHAIR_SCALE * 100) / XHAIR_STAGE,
+);
+
+/**
+ * 散布圆的颜色。
+ *
+ * `cl_crosshair_circle_mode` 的三个档（官方描述）：
+ * - 0 = 实际瞄准误差 + 弹丸散布（合成一个圆）
+ * - 1 = 绿色是瞄准误差，红色是弹丸散布（两个圆）
+ * - 2 = 画在十字线内侧
+ */
+const xhairCircleStyle = computed<CSSProperties>(() => {
+  if (xhair.circleAlpha <= 0) return { display: "none" };
+  const alpha = xhair.circleAlpha / 255;
+  const mode = xhair.circleMode;
+  if (mode === 1) {
+    // 两个同心圆：绿=瞄准误差，红=弹丸散布
+    return {
+      display: "block",
+      border: "2px solid rgba(80, 220, 80, 0.85)",
+      background: "rgba(220, 60, 60, 0.35)",
+      opacity: String(alpha),
+    };
+  }
+  if (mode === 2) {
+    // 内侧：圆画在准星臂围出的空隙里（注意保留 translate，否则圆会跑偏）
+    return {
+      display: "block",
+      border: "2px solid rgba(230, 230, 230, 0.85)",
+      background: "transparent",
+      opacity: String(alpha),
+      transform: "translate(-50%, -50%) scale(0.42)",
+    };
+  }
+  // 默认 0：合成一个圆
+  return {
+    display: "block",
+    border: "2px solid rgba(235, 235, 235, 0.8)",
+    background: "transparent",
+    opacity: String(alpha),
+  };
+});
+
+/** 当前设置生成的 convar 命令（按官方 wiki 的顺序） */
+const xhairCommands = computed<string[]>(() => [
+  `cl_crosshair_red ${xhair.red}`,
+  `cl_crosshair_green ${xhair.green}`,
+  `cl_crosshair_blue ${xhair.blue}`,
+  `cl_crosshair_alpha ${xhair.alpha}`,
+  `cl_crosshair_thickness ${xhair.thickness}`,
+  `cl_crosshair_dynamic ${xhair.dynamic}`,
+  `cl_crosshair_circle_alpha ${xhair.circleAlpha}`,
+  `cl_crosshair_circle_mode ${xhair.circleMode}`,
+]);
+
+/** 一行一条的控制台代码 */
+const xhairConsoleCode = computed(() => xhairCommands.value.join("\n"));
+
+/**
+ * autoexec.cfg 片段：带注释，粘进 `left4dead2\cfg\autoexec.cfg` 就能用。
+ *
+ * 准星那几个 convar 都带 `a` 标记（可在 autoexec 里执行），
+ * 所以这样写是合法的。
+ */
+const xhairAutoexec = computed(() => {
+  const lines = [
+    "// ===== L4D2 准星（由 SafeRoom 工具箱 · 自定义准星 导出）=====",
+    "// 改完这条 autoexec 生效；进游戏后按 ~ 呼出控制台也能直接输下面这些命令",
+  ];
+  for (const cmd of xhairCommands.value) lines.push(cmd);
+  return lines.join("\n");
+});
+
+/** 复制一段文本并提示（copyText 失败会自己兜底 execCommand，所以只认返回值） */
+async function copyXhair(text: string, what: string) {
+  const ok = await copyText(text);
+  if (ok) toast.success(`${what}已复制，去控制台粘贴就行`);
+  else toast.error("复制失败，手动选中下面的代码复制吧");
+}
+
+/** 复制控制台代码 */
+function copyXhairConsole() {
+  void copyXhair(xhairConsoleCode.value, "控制台代码");
+}
+
+/** 复制 autoexec.cfg 片段 */
+function copyXhairAutoexec() {
+  void copyXhair(xhairAutoexec.value, "autoexec.cfg 片段");
+}
 </script>
 
 <template>
@@ -2900,6 +3185,247 @@ async function unblacklistServer(server: ServerInfo) {
       <VtfInspector :source="vtfSource" @loaded="vtfSource = $event" />
     </div>
 
+    <!-- ================= 自定义准星 ================= -->
+    <div v-else-if="tab === 'crosshair'" class="pane">
+      <div class="xh-grid">
+        <!-- 预览 -->
+        <div class="card panel xh-preview-panel">
+          <div class="panel-head">
+            <h2>预览</h2>
+            <div class="head-actions">
+              <span class="chip">
+                粗细 {{ xhair.thickness }} · {{ xhair.dynamic ? "动态" : "静态" }}
+              </span>
+            </div>
+          </div>
+
+          <div class="xh-stage">
+            <!-- 模拟游戏画面，好看清准星在深色/浅色背景上的表现 -->
+            <div class="xh-scene">
+              <div class="xh-floor"></div>
+              <div class="xh-wall"></div>
+            </div>
+
+            <!-- 准星层：正方形，准星精确居中 -->
+            <div class="xh-viewport">
+              <!-- 散布圆 -->
+              <div
+                class="xh-circle"
+                :style="{
+                  ...xhairCircleStyle,
+                  width: `${xhairCircleSize}px`,
+                  height: `${xhairCircleSize}px`,
+                }"
+              ></div>
+
+              <!-- 准星四臂 -->
+              <div class="xh-arms" :style="{ opacity: String(xhairOpacity) }">
+                <div
+                  v-for="arm in xhairArms"
+                  :key="arm.key"
+                  class="xh-arm"
+                  :style="{ ...arm.style, background: xhairColor }"
+                ></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 散布模拟 -->
+          <div class="xh-spread">
+            <label class="label">散布模拟</label>
+            <input
+              v-model.number="xhairSpread"
+              class="xh-range"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              :disabled="!xhair.dynamic"
+            />
+            <span class="mono xh-spread-val">{{ xhairSpread }}%</span>
+          </div>
+          <p class="hint">
+            <template v-if="xhair.dynamic">
+              动态准星会随武器散布张开 —— 拖上面的滑杆看看移动、开火时的样子。
+            </template>
+            <template v-else>
+              静态准星不随散布变化，永远是固定大小（竞技玩家常用）。
+            </template>
+          </p>
+
+          <!-- 配色预设 -->
+          <div class="panel-head">
+            <h2>配色预设</h2>
+          </div>
+          <div class="xh-presets">
+            <button
+              v-for="p in CROSSHAIR_PRESETS"
+              :key="p.name"
+              class="xh-preset"
+              :title="p.note"
+              @click="applyPreset(p.state)"
+            >
+              <span
+                class="xh-dot"
+                :style="{
+                  background: `rgb(${p.state.red ?? xhair.red}, ${p.state.green ?? xhair.green}, ${p.state.blue ?? xhair.blue})`,
+                  opacity: String((p.state.alpha ?? xhair.alpha) / 255),
+                }"
+              ></span>
+              <span class="xh-preset-name">{{ p.name }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 参数 -->
+        <div class="card panel">
+          <div class="panel-head">
+            <h2>参数</h2>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" @click="resetCrosshair">
+                <Icon name="refresh" :size="13" /> 恢复默认
+              </button>
+            </div>
+          </div>
+
+          <!-- 颜色 -->
+          <div class="field">
+            <label class="label">
+              <span>颜色</span>
+              <span class="mono faint">{{ xhair.red }}, {{ xhair.green }}, {{ xhair.blue }}</span>
+            </label>
+            <div class="xh-rgb">
+              <label class="xh-chan">
+                <span>R</span>
+                <input v-model.number="xhair.red" class="input mono" type="number" min="0" max="255" />
+              </label>
+              <label class="xh-chan">
+                <span>G</span>
+                <input v-model.number="xhair.green" class="input mono" type="number" min="0" max="255" />
+              </label>
+              <label class="xh-chan">
+                <span>B</span>
+                <input v-model.number="xhair.blue" class="input mono" type="number" min="0" max="255" />
+              </label>
+              <label class="xh-chan xh-chan-color">
+                <span class="faint">色板</span>
+                <input v-model="xhairHex" class="xh-color" type="color" />
+              </label>
+            </div>
+          </div>
+
+          <!-- 透明度 -->
+          <div class="field">
+            <label class="label">
+              <span>透明度</span>
+              <span class="mono faint">{{ xhair.alpha }}</span>
+            </label>
+            <input
+              v-model.number="xhair.alpha"
+              class="xh-range"
+              type="range"
+              min="0"
+              max="255"
+              step="1"
+            />
+          </div>
+
+          <!-- 粗细 -->
+          <div class="field">
+            <label class="label">
+              <span>粗细</span>
+              <span class="mono faint">{{ xhair.thickness }} 像素</span>
+            </label>
+            <input
+              v-model.number="xhair.thickness"
+              class="xh-range"
+              type="range"
+              min="1"
+              max="10"
+              step="1"
+            />
+          </div>
+
+          <!-- 动态 -->
+          <div class="field xh-field-row">
+            <label class="label">动态准星</label>
+            <ToggleSwitch
+              :model-value="xhair.dynamic === 1"
+              @update:model-value="xhair.dynamic = $event ? 1 : 0"
+            />
+          </div>
+
+          <!-- 散布圆 -->
+          <div class="field">
+            <label class="label">
+              <span>散布圆透明度</span>
+              <span class="mono faint">{{ xhair.circleAlpha }}</span>
+            </label>
+            <input
+              v-model.number="xhair.circleAlpha"
+              class="xh-range"
+              type="range"
+              min="0"
+              max="255"
+              step="1"
+            />
+          </div>
+
+          <div class="field">
+            <label class="label">散布圆模式</label>
+            <select v-model.number="xhair.circleMode" class="input">
+              <option :value="0">0 · 实际瞄准误差 + 弹丸散布</option>
+              <option :value="1">1 · 绿=瞄准误差，红=弹丸散布</option>
+              <option :value="2">2 · 画在十字线内侧</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- 交付 -->
+        <div class="card panel xh-code-panel">
+          <div class="panel-head">
+            <h2>控制台代码</h2>
+            <div class="head-actions">
+              <button class="btn btn-primary btn-sm" @click="copyXhairConsole">
+                <Icon name="copy" :size="13" /> 复制代码
+              </button>
+            </div>
+          </div>
+
+          <p class="hint">
+            进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效。
+          </p>
+          <pre class="xh-code mono">{{ xhairConsoleCode }}</pre>
+
+          <div class="panel-head">
+            <h2>autoexec.cfg</h2>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" @click="copyXhairAutoexec">
+                <Icon name="copy" :size="13" /> 复制片段
+              </button>
+            </div>
+          </div>
+          <p class="hint">
+            粘到 <span class="mono">left4dead2\cfg\autoexec.cfg</span>，每次开游戏自动生效。
+          </p>
+          <pre class="xh-code mono">{{ xhairAutoexec }}</pre>
+
+          <div class="xh-note">
+            <Icon name="info" :size="14" />
+            <div>
+              <strong>L4D2 的准星形状是固定的</strong>，不能换图片、不能缩放、不能调中心间距
+              ——<span class="mono">cl_crosshair_file</span> /
+              <span class="mono">cl_crosshair_scale</span> /
+              <span class="mono">cl_crosshair_gap</span> /
+              <span class="mono">cl_crosshair_outline</span>
+              这几个是 TF2 / CS 的命令，L4D2 的 <span class="mono">client.dll</span> 里根本没有。
+              想换形状只能装 MOD。
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- ================= 服务器 ================= -->
     <div v-else class="pane pane-server">
       <div class="card panel">
@@ -3326,6 +3852,14 @@ async function unblacklistServer(server: ServerInfo) {
   margin-bottom: 16px;
   /* 选中块由 <SlideThumb> 画，它要相对这层定位 */
   position: relative;
+  /* 页签一多，窗口窄的时候别把文字压成竖排 —— 横向滚动即可 */
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -3341,6 +3875,9 @@ async function unblacklistServer(server: ServerInfo) {
   /* 压在滑块上面，否则滑块的底色会盖住文字 */
   position: relative;
   z-index: 1;
+  /* 窄屏下宁可横向滚动，也不能把「自定义准星」压成竖排 */
+  white-space: nowrap;
+  flex: none;
 }
 
 .tab:hover:not(.active) {
@@ -4564,5 +5101,300 @@ async function unblacklistServer(server: ServerInfo) {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* ===================== 自定义准星 ===================== */
+
+/* 三栏：预览 / 参数 / 交付。窄屏时依次竖排 */
+.xh-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) minmax(270px, 0.9fr) minmax(300px, 1.15fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1180px) {
+  .xh-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  /* 交付那栏内容多，单独占满一行 */
+  .xh-code-panel {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 760px) {
+  .xh-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .xh-code-panel {
+    grid-column: auto;
+  }
+}
+
+/* 预览舞台：模拟一个游戏画面，好判断准星在明暗背景上的表现 */
+.xh-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #1b1e24;
+  border: 1px solid var(--border);
+}
+
+.xh-scene {
+  position: absolute;
+  inset: 0;
+}
+
+/* 上半是天空、下半是地面，中间一条墙 —— 足够看出准星在不同底色上的对比 */
+.xh-scene::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 42% 0;
+  background: linear-gradient(180deg, #4a5a6e 0%, #7d8b98 100%);
+}
+
+.xh-floor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 42%;
+  background: linear-gradient(180deg, #4b4136 0%, #2e2823 100%);
+}
+
+.xh-wall {
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  top: 22%;
+  height: 26%;
+  background: linear-gradient(180deg, #6b6157 0%, #4a423a 100%);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* 准星层：正方形居中，四臂用绝对百分比定位，所以基准必须正方形。
+   用 aspect-ratio 锁住，别让它被 flex 拉扁 */
+.xh-viewport {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: min(78%, 220px);
+  aspect-ratio: 1 / 1;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+/* 散布圆：跟着准星居中 */
+.xh-circle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  pointer-events: none;
+}
+
+/* 四条臂的容器，中心对齐用 flex */
+.xh-arms {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.xh-arm {
+  position: absolute;
+  border-radius: 1px;
+  /* 描边让准星在亮背景上也能看清（L4D2 本体没有描边，这里只作预览辅助） */
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+/* 散布模拟滑杆 */
+.xh-spread {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.xh-spread .label {
+  white-space: nowrap;
+  flex: none;
+}
+
+.xh-spread-val {
+  font-size: 11.5px;
+  color: var(--text-2);
+  min-width: 40px;
+  text-align: right;
+  flex: none;
+}
+
+/* 配色预设 */
+.xh-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* 预览卡里「配色预设」是第二个分区，跟上一段拉开点距离 */
+.xh-preview-panel .panel-head + .xh-presets,
+.xh-preview-panel .hint + .panel-head {
+  margin-top: 18px;
+}
+
+.xh-preset {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+
+.xh-preset:hover {
+  border-color: var(--accent);
+  background: var(--panel-3);
+}
+
+.xh-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.35);
+  flex: none;
+}
+
+.xh-preset-name {
+  white-space: nowrap;
+}
+
+/* RGB 三通道 */
+.xh-rgb {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.xh-chan {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.xh-chan .input {
+  width: 68px;
+}
+
+.xh-chan-color {
+  margin-left: auto;
+}
+
+/* 原生色板 */
+.xh-color {
+  width: 68px;
+  height: 30px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  cursor: pointer;
+}
+
+/* 滑杆 */
+.xh-range {
+  display: block;
+  width: 100%;
+  /* WebView2 的 range 控件默认会把轨道画得比盒子宽几像素，
+     加上 border-box 才不会顶出容器 */
+  box-sizing: border-box;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+/* 参数区的标题行：文字在左、数值在右 */
+.xh-grid .field .label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  /* flex 子项默认 min-width:auto，文字不换行就会把行撑破 4px */
+  flex-wrap: wrap;
+}
+
+.xh-grid .field .label .mono {
+  flex: none;
+}
+
+/* grid 里的 .field 默认 min-width:auto，滑杆会把整列撑破 —— 得允许收缩 */
+.xh-grid .field {
+  min-width: 0;
+}
+
+/* 同理，卡片本身也别被内容顶宽 */
+.xh-grid > .panel {
+  min-width: 0;
+}
+
+/* 动态准星那一行：标签在左，开关在右 */
+.xh-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* 代码块 */
+.xh-code {
+  margin: 0 0 14px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text);
+  user-select: all;
+}
+
+/* 底部提示框：说明 L4D2 不支持换贴图 */
+.xh-note {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding: 11px 13px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+
+.xh-note strong {
+  color: var(--text);
+}
+
+.xh-note svg {
+  flex: none;
+  margin-top: 3px;
+  opacity: 0.7;
 }
 </style>
