@@ -77,6 +77,8 @@ const sort = ref<SortKey>("default");
 /** 标签多选筛选（空数组表示不过滤） */
 const tagFilter = ref<string[]>([]);
 const tagLang = ref<"zh" | "en">("zh");
+/** 标签来源：工坊标签（作者填的） / 内容标签（按 vpk 结构算出来的） */
+const tagSource = ref<"workshop" | "content">("workshop");
 const namePriority = ref<"original" | "custom">("original");
 const serverRegion = ref("asia");
 /** 服务器列表一页多少台；0 = 不分页。服务器页读这个值决定一次挂多少行 */
@@ -123,6 +125,16 @@ function originalTitle(mod: ModEntry): string {
   return "";
 }
 
+/**
+ * 一个 MOD 当前生效的标签。
+ *
+ * 两套标签后端都算、都留着（内容标签在扫描时顺手算），这里只按设置挑一套
+ * 给列表显示和筛选用——所以切换来源不需要重新扫描。
+ */
+function activeTags(mod: ModEntry): string[] {
+  return tagSource.value === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
+}
+
 const visibleMods = computed<ModEntry[]>(() => {
   const q = query.value.trim().toLowerCase();
   const picked = tagFilter.value;
@@ -130,7 +142,7 @@ const visibleMods = computed<ModEntry[]>(() => {
   const filtered = mods.value.filter((m) => {
     if (filter.value === "enabled" && !m.enabled) return false;
     if (filter.value === "disabled" && m.enabled) return false;
-    if (picked.length && !picked.some((tag) => m.tags.includes(tag))) return false;
+    if (picked.length && !picked.some((tag) => activeTags(m).includes(tag))) return false;
     if (!q) return true;
     const haystack = [
         m.title,
@@ -138,7 +150,9 @@ const visibleMods = computed<ModEntry[]>(() => {
         m.workshopTitle ?? "",
         m.fileName,
         m.author ?? "",
+        // 搜索两套标签都算：用户不一定记得当前开的是哪一套
         ...(m.tags ?? []),
+        ...(m.contentTags ?? []),
       ]
       .join(" ")
       .toLowerCase();
@@ -177,11 +191,11 @@ const visibleMods = computed<ModEntry[]>(() => {
   return list;
 });
 
-/** 所有出现过的标签（给筛选浮层用） */
+/** 所有出现过的标签（给筛选浮层用）；跟着「标签来源」走 */
 const allTags = computed<string[]>(() => {
   const set = new Set<string>();
   for (const mod of mods.value) {
-    for (const tag of mod.tags ?? []) set.add(tag);
+    for (const tag of activeTags(mod)) set.add(tag);
   }
   return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
 });
@@ -194,6 +208,7 @@ export function useLibrary() {
     if (Array.isArray(next.libraries)) libraries.value = next.libraries;
     activeId.value = next.activeLibraryId;
     tagLang.value = next.tagLang ?? "zh";
+    tagSource.value = next.tagSource ?? "workshop";
     namePriority.value = next.namePriority ?? "original";
     serverRegion.value = next.serverRegion ?? "asia";
     serverPageSize.value = next.serverPageSize ?? 200;
@@ -1119,9 +1134,10 @@ export function useLibrary() {
     }
   }
 
-  /** 保存界面偏好（标签语言 / 名称排序 / 服务器区域 / 服务器分页大小） */
+  /** 保存界面偏好（标签语言 / 标签来源 / 名称排序 / 服务器区域 / 服务器分页大小） */
   async function saveUiPrefs(patch: {
     tagLang?: "zh" | "en";
+    tagSource?: "workshop" | "content";
     namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;
@@ -1261,6 +1277,7 @@ export function useLibrary() {
     tagFilter,
     allTags,
     tagLang,
+    tagSource,
     namePriority,
     serverRegion,
     serverPageSize,

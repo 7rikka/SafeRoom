@@ -111,6 +111,12 @@ const tagCounts = computed<Record<string, number>>(() => {
   return map;
 });
 
+/** 一组标签命中「任一即可」的 mod 数（浮层里分类头的合计） */
+function tagCountOf(list: string[]): number {
+  const set = new Set(list);
+  return props.mods.filter((mod) => (mod.tags ?? []).some((tag) => set.has(tag))).length;
+}
+
 function labelOf(tag: string): string {
   return translateTag(tag, tagLang.value);
 }
@@ -697,6 +703,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   :tags="allTags"
                   :selected="pickTags"
                   :counts="tagCounts"
+                  :count-of="tagCountOf"
                   :lang="tagLang"
                   :z-index="90"
                   @update="(next) => (pickTags = next)"

@@ -52,6 +52,7 @@ const {
   tagFilter,
   allTags,
   tagLang,
+  tagSource,
   namePriority,
   saveUiPrefs,
   rename,
@@ -866,14 +867,23 @@ const priorityMode = computed(() => orderEditing.value && viewMode.value === "li
 /** 当前排序就是按加载顺序（只读）：行序按块序列交错，组也要站在真实位次上 */
 const sortedByPriority = computed(() => sort.value === "priority");
 
-/** 标签 → 数量，给筛选浮层显示命中数 */
+/** 标签 → 数量，给筛选浮层显示命中数；统计当前选中的那套标签 */
+const pickTagsOf = (mod: ModEntry) =>
+  tagSource.value === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
+
 const tagCounts = computed<Record<string, number>>(() => {
   const map: Record<string, number> = {};
   for (const mod of mods.value) {
-    for (const tag of mod.tags ?? []) map[tag] = (map[tag] ?? 0) + 1;
+    for (const tag of pickTagsOf(mod)) map[tag] = (map[tag] ?? 0) + 1;
   }
   return map;
 });
+
+/** 一组标签命中「任一即可」的 mod 数（筛选浮层里分类头的合计） */
+function tagCountOf(list: string[]): number {
+  const set = new Set(list);
+  return mods.value.filter((mod) => pickTagsOf(mod).some((tag) => set.has(tag))).length;
+}
 
 /** 搜索框提示里塞上当前筛选状态 */
 const searchHint = computed(() =>
@@ -1159,6 +1169,7 @@ async function onDelete(mod: ModEntry) {
           :tags="allTags"
           :selected="tagFilter"
           :counts="tagCounts"
+          :count-of="tagCountOf"
           :lang="tagLang"
           @update="setTagFilter"
         />
@@ -1354,6 +1365,7 @@ async function onDelete(mod: ModEntry) {
             :order-keys="orderKeys"
             :drag-enabled="dragEnabled"
             :tag-lang="tagLang"
+            :tag-source="tagSource"
             :selected="selected"
             @open="emit('open-detail', $event)"
             @toggle="emit('toggle', $event)"

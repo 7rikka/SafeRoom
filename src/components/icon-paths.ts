@@ -10,6 +10,7 @@ export type IconName =
   | "gallery"
   | "sliders"
   | "check"
+  | "minus"
   | "x"
   | "alert"
   | "bug"
@@ -69,6 +70,8 @@ export const ICON_PATHS: Record<IconName, string> = {
   sliders:
     '<path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h10M18 17h2"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="17" r="2"/>',
   check: '<path d="M4 12.5l5 5L20 6.5"/>',
+  // 半选：分类下只选中了一部分时的状态
+  minus: '<path d="M5 12h14"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
   alert:
     '<path d="M12 3.5 21 19H3z"/><path d="M12 9.2v4.2"/><circle cx="12" cy="16.4" r="0.7" fill="currentColor" stroke="none"/>',

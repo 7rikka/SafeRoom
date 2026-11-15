@@ -73,6 +73,14 @@ pub struct ModMeta {
     pub tags: Vec<String>,
     /// 拆包分析结果（懒加载，点开详情时才生成）
     pub analysis: Option<ModAnalysis>,
+    /// 这份 analysis 是按多大的文件算出来的（字节）
+    ///
+    /// 和 `analysisMtime` 成对，判断缓存还能不能用。单个 `analyzedAt` 不够：
+    /// 改过时间戳、搬过盘都不可靠，只有「当时看到的 size + mtime」和现在完全一样
+    /// 才能确定 VPK 没被换过。
+    pub analysis_size: Option<u64>,
+    /// 这份 analysis 是按哪个修改时间算出来的（毫秒）
+    pub analysis_mtime: Option<u64>,
     pub added_at: Option<u64>,
     /// 工坊侧「这一件是什么版本」的基线（`time_updated`，毫秒）。
     ///
@@ -223,8 +231,29 @@ impl MetaStore {
         self.entry_mut(name).workshop_description = value;
     }
 
-    pub fn set_analysis(&mut self, name: &str, analysis: ModAnalysis) {
-        self.entry_mut(name).analysis = Some(analysis);
+    /// 记下拆包分析，同时记下「这是按哪个文件状态算的」。
+    ///
+    /// 之后 `analysis_fresh()` 拿当前 size + mtime 一比就知道还能不能复用，
+    /// 不必每次点开详情都把 VPK 目录树重新解一遍。
+    pub fn set_analysis(&mut self, name: &str, analysis: ModAnalysis, size: u64, mtime: u64) {
+        let entry = self.entry_mut(name);
+        entry.analysis = Some(analysis);
+        entry.analysis_size = Some(size);
+        entry.analysis_mtime = Some(mtime);
+    }
+
+    /// 取出可复用的拆包分析：文件没变才给，变了返回 `None`（调用方重新算）。
+    ///
+    /// 老数据没有 `analysisSize`（早期只存了结果、没存基线），这里一律当不新鲜：
+    /// 宁可多算一次把基线补上，也别拿旧版本的文件数糊弄人。
+    pub fn analysis_fresh(&self, name: &str, size: u64, mtime: u64) -> Option<ModAnalysis> {
+        let meta = self.meta(name)?;
+        let analysis = meta.analysis.clone()?;
+        if meta.analysis_size == Some(size) && meta.analysis_mtime == Some(mtime) {
+            Some(analysis)
+        } else {
+            None
+        }
     }
 
     /// 丢掉缓存的拆包分析（「校验」发现本地内容真的换了才调）。
@@ -234,6 +263,8 @@ impl MetaStore {
     pub fn clear_analysis(&mut self, name: &str) {
         if let Some(meta) = self.data.mods.get_mut(&key(name)) {
             meta.analysis = None;
+            meta.analysis_size = None;
+            meta.analysis_mtime = None;
         }
     }
 

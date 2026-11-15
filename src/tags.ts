@@ -126,8 +126,157 @@ const PRIORITY = [
   "界面 HUD",
 ];
 
+/**
+ * 内容标签（按 vpk 内的文件结构算出来的那套）的中英对照。
+ *
+ * 这套标签**以中文为键**（后端直接产出中文），所以方向和老表相反：
+ * 界面选「原文」时把它翻成英文。没收录的原样显示。
+ */
+export const CONTENT_TAG_EN: Record<string, string> = {
+  地图: "Map",
+  战役脚本: "Campaign Scripts",
+  幸存者模型: "Survivor Models",
+  感染者模型: "Infected Models",
+  武器模型: "Weapon Models",
+  场景模型: "Prop Models",
+  模型: "Models",
+  幸存者贴图: "Survivor Textures",
+  感染者贴图: "Infected Textures",
+  武器贴图: "Weapon Textures",
+  模型贴图: "Model Textures",
+  "界面 HUD": "UI / HUD",
+  喷漆: "Spray",
+  粒子特效: "Particles",
+  材质贴图: "Textures",
+  音乐: "Music",
+  音效: "Sounds",
+  玩法脚本: "VScript",
+  数值调整: "Gameplay Tweaks",
+  字幕文本: "Captions",
+  角色语音: "Voice Lines",
+  配置: "Config",
+  // 「人物 · 教练」这类精细标签：只翻前面的类别，名字（教练 / Charger / AK-47）已经是可读的了
+  人物: "Survivor",
+  特感: "Special Infected",
+  武器: "Weapon",
+  物品: "Item",
+};
+
+/**
+ * 标签分类表：把标签按「这是什么内容」归组，筛选浮层里按组分层显示。
+ *
+ * 归类键用的是**中文名**：工坊 tag 是英文枚举（`Sounds`），内容 tag 直接就是中文
+ * （`音效`），两边都先翻成中文再归类，同一个词自然落进同一组。
+ * 组内顺序 = 本表顺序，不随数量变化，位置稳定。
+ */
+export interface TagCategory {
+  key: string;
+  zh: string;
+  en: string;
+}
+
+export const TAG_CATEGORIES: TagCategory[] = [
+  { key: "mode", zh: "玩法模式", en: "Game Modes" },
+  { key: "map", zh: "地图", en: "Maps" },
+  { key: "model", zh: "模型", en: "Models" },
+  { key: "texture", zh: "贴图", en: "Textures" },
+  { key: "audio", zh: "音频", en: "Audio" },
+  { key: "ui", zh: "界面", en: "Interface" },
+  { key: "effect", zh: "特效", en: "Effects" },
+  { key: "gameplay", zh: "玩法", en: "Gameplay" },
+  { key: "weapon", zh: "武器", en: "Weapons" },
+  { key: "infected", zh: "感染者", en: "Infected" },
+  { key: "role", zh: "角色", en: "Survivors" },
+  { key: "item", zh: "物品", en: "Items" },
+  { key: "other", zh: "其它", en: "Other" },
+];
+
+/** 每个分类包含哪些标签（中文名） */
+const CATEGORY_MEMBERS: Record<string, string[]> = {
+  mode: ["战役", "对抗", "生存", "清道夫", "写实对抗", "写实模式", "合作", "单人", "突变模式"],
+  map: ["地图"],
+  model: ["模型", "场景模型", "幸存者模型", "感染者模型", "武器模型", "动作"],
+  texture: ["贴图", "模型贴图", "材质贴图", "幸存者贴图", "感染者贴图", "武器贴图"],
+  audio: ["音效", "音乐", "角色语音"],
+  ui: ["界面", "界面 HUD", "字幕文本"],
+  effect: ["粒子特效", "喷漆"],
+  gameplay: ["脚本", "玩法脚本", "战役脚本", "数值调整", "配置"],
+  weapon: [
+    "武器",
+    "近战武器",
+    "步枪",
+    "手枪",
+    "霰弹枪",
+    "冲锋枪",
+    "狙击枪",
+    "榴弹发射器",
+    "M60 机枪",
+    "投掷物",
+  ],
+  infected: [
+    "特殊感染者",
+    "普通感染者",
+    "坦克",
+    "女巫",
+    "猎人",
+    "烟鬼",
+    "呕吐者",
+    "冲撞者",
+    "骑师",
+    "吐酸者",
+  ],
+  role: [
+    "角色",
+    "佐伊",
+    "路易斯",
+    "弗朗西斯",
+    "比尔",
+    "尼克",
+    "教练",
+    "埃利斯",
+    "罗谢尔",
+  ],
+  item: ["物品", "医疗包", "除颤器", "肾上腺素", "止痛药"],
+  other: ["其它", "趣味", "服务器", "工具", "插件"],
+};
+
+/**
+ * 精细标签（`特感 · Charger`）按前缀归类。
+ *
+ * 前缀本身就是类别，后面的名字可以带多个（`特感 · Boomer、Tank`），只取前缀。
+ */
+const SUBJECT_CATEGORY: Record<string, string> = {
+  人物: "role",
+  特感: "infected",
+  武器: "weapon",
+  物品: "item",
+};
+
+/** 标签（中文名）→ 分类 key；认不出来归「其它」 */
+export function categoryKeyOf(zhLabel: string): string {
+  const at = zhLabel.indexOf(" · ");
+  if (at > 0) {
+    const key = SUBJECT_CATEGORY[zhLabel.slice(0, at)];
+    if (key) return key;
+  }
+  for (const [key, members] of Object.entries(CATEGORY_MEMBERS)) {
+    if (members.includes(zhLabel)) return key;
+  }
+  return "other";
+}
+
 export function translateTag(tag: string, lang: "zh" | "en"): string {
-  if (lang === "en") return tag;
+  if (lang === "en") {
+    const mapped = CONTENT_TAG_EN[tag];
+    if (mapped) return mapped;
+    // `武器 · AK-47`：拆开只翻类别，名字原样保留
+    const at = tag.indexOf(" · ");
+    if (at > 0) {
+      const kind = CONTENT_TAG_EN[tag.slice(0, at)];
+      if (kind) return `${kind} · ${tag.slice(at + 3)}`;
+    }
+    return tag;
+  }
   return TAG_ZH[tag] ?? TAG_ZH[normalizeKey(tag)] ?? tag;
 }
 
@@ -146,7 +295,10 @@ export function translateTags(tags: string[], lang: "zh" | "en"): string[] {
 
 /** 常用标签排前面，其余按长度/字典序，界面更整齐 */
 export function sortTags(tags: string[]): string[] {
+  // 精细标签（`武器 · AK-47`）永远排最前：认出「这是哪把枪」比「这是个武器包」有用得多
+  const detailed = (tag: string) => tag.includes(" · ");
   return [...tags].sort((a, b) => {
+    if (detailed(a) !== detailed(b)) return detailed(a) ? -1 : 1;
     const ai = PRIORITY.indexOf(a);
     const bi = PRIORITY.indexOf(b);
     if (ai !== -1 || bi !== -1) {

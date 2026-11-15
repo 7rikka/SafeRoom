@@ -82,6 +82,8 @@ const {
   setDebugShortcut,
   probeNetwork,
   tagLang,
+  tagSource,
+  setTagFilter,
   namePriority,
   serverRegion,
   serverPageSize,
@@ -97,6 +99,22 @@ const TAG_LANGS = [
 const NAME_PRIORITIES = [
   { key: "original" as const, label: "原文优先", hint: "排序用插件里的原始名称" },
   { key: "custom" as const, label: "自定义名称优先", hint: "排序用你改过的名字" },
+];
+
+/** 标签来源：作者勾的工坊标签，还是按包里文件结构算出来的内容标签 */
+const TAG_SOURCES = [
+  {
+    key: "workshop" as const,
+    label: "工坊标签",
+    icon: "tag" as const,
+    hint: "作者在工坊里勾的（Campaigns / Textures…）",
+  },
+  {
+    key: "content" as const,
+    label: "内容分析",
+    icon: "package" as const,
+    hint: "按 vpk 里实际装的文件判断",
+  },
 ];
 
 /** 工坊接口语言（和 Steam 的 ELanguage 对齐） */
@@ -313,6 +331,13 @@ const savingNotifications = ref(false);
 const metaBusy = ref(false);
 const metaText = ref("");
 const metaResult = ref<string | null>(null);
+
+/** 换标签来源：顺手清掉旧的标签筛选（那套标签在新来源里多半不存在） */
+async function setTagSource(next: "workshop" | "content") {
+  if (tagSource.value === next) return;
+  await setTagFilter([]);
+  await saveUiPrefs({ tagSource: next });
+}
 
 async function onNormalizeMeta() {
   if (metaBusy.value) return;
@@ -819,6 +844,34 @@ async function onLaunchGame() {
           <p class="note">
             工坊标签是固定英文枚举（Campaigns / Versus / Textures…），翻成中文更好认；
             没收录的标签一律原样显示，不会瞎翻。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">标签来源</label>
+          <div class="mode-list">
+            <button
+              v-for="item in TAG_SOURCES"
+              :key="item.key"
+              class="mode-btn"
+              :class="{ active: tagSource === item.key }"
+              :aria-pressed="tagSource === item.key"
+              @click="setTagSource(item.key)"
+            >
+              <Icon :name="item.icon" :size="15" />
+              <strong>{{ item.label }}</strong>
+              <em>{{ item.hint }}</em>
+              <Icon v-if="tagSource === item.key" name="check" :size="13" class="mode-check" />
+            </button>
+          </div>
+          <p class="note">
+            工坊标签是作者自己勾的，常漏填、有时还被塞进一句广告；
+            「内容分析」只看包里实际装了什么（地图 / 模型 / 音效 / 贴图 / 玩法脚本…），
+            扫描 vpk 目录树时顺手算出来，不联网、不额外读盘。
+          </p>
+          <p class="note">
+            两套标签一直都留着：切换会同时影响列表的标签列、筛选浮层和 MOD 详情里的「标签」；
+            换过来不会「看不见原来那份」，随时可以再切回去。
           </p>
         </div>
 

@@ -293,6 +293,11 @@ pub struct Settings {
     pub addonlist_lock: bool,
     /// 标签显示语言：`zh`（中文） / `en`（原文）
     pub tag_lang: String,
+    /// 标签来源：`workshop`（作者填的工坊标签） / `content`（按 vpk 内容分析）
+    ///
+    /// 两套标签都一直算、一直留着（内容标签在扫描时顺手算出来），这里只决定
+    /// 列表里显示和筛选用哪一套——换回来不需要重新扫描。
+    pub tag_source: String,
     /// MOD 列表排序时优先用哪种名称：`original`（原文） / `custom`（自定义）
     pub name_priority: String,
     /// 服务器搜索默认区域：all / asia / eu / us-east / us-west / sa / au / me / af
@@ -367,6 +372,7 @@ impl Default for Settings {
             // 保存过加载顺序的用户基本都是冲着「别被游戏改回去」来的，默认就锁
             addonlist_lock: true,
             tag_lang: "zh".to_string(),
+            tag_source: "workshop".to_string(),
             name_priority: "original".to_string(),
             server_region: "asia".to_string(),
             server_page_size: DEFAULT_SERVER_PAGE_SIZE,

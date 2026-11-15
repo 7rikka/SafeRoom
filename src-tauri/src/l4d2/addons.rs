@@ -326,13 +326,42 @@ pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResu
 
 /// MOD 自己的封面文件（和 vpk 并列）。
 ///
-/// 封面候选文件名，按优先级排好：`addonimage.*` → `<vpk 同名>.*` → `<所在文件夹同名>.*`。
+/// 封面口径统一成「**从创意工坊下载存下来的那张**」，候选顺序：
+/// ① `meta.json` 的 `cover` 记录的文件名（下载 / 校验时真正落盘的那个）
+/// ② 工坊 id → `<id>.<ext>`（Steam 自己下工坊物品就是这个命名）
+/// ③ `<vpk 同名>.<ext>` / `<文件夹同名>.<ext>`
 ///
-/// 第一种是我们早期写的、第二种是 L4D2 自己下工坊物品时写的；第三种对应自建库的
-/// `<工坊 id>/` 目录——校验补封面时按 MOD id 命名，vpk 名字万一和 id 不一致也能找回来。
-fn cover_candidates(vpk_path: &Path) -> Vec<String> {
-    let mut names: Vec<String> = IMAGE_CANDIDATES.iter().map(|n| n.to_string()).collect();
+/// 老式的 `addonimage.*`（我们自己早期从 vpk 抽出来的）**只对本地 MOD 生效**：
+/// 工坊 MOD 一律用下载图，免得同一个库里两种画风混着。
+fn cover_candidates(vpk_path: &Path, meta: Option<&FolderMeta>) -> Vec<String> {
+    let workshop_id = meta
+        .and_then(|m| m.workshop_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut names: Vec<String> = Vec::new();
+
+    if let Some(name) = meta.and_then(|m| m.cover.as_deref()) {
+        let name = name.trim();
+        // `addonimage.*` 是早期从 vpk 抽出来的那张图：工坊 MOD 不再认它，
+        // 否则库里会一半工坊原图、一半包内图，画质和构图都不一样。
+        let legacy = name.to_ascii_lowercase().starts_with("addonimage.");
+        let usable = !legacy || workshop_id.is_none();
+        // 只认同目录下的文件名：`cover` 是历史字段，别让它变成路径穿越的入口
+        if usable
+            && !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..")
+        {
+            names.push(name.to_string());
+        }
+    }
+
     let mut stems: Vec<&str> = Vec::new();
+    if let Some(id) = workshop_id {
+        stems.push(id);
+    }
     if let Some(stem) = vpk_path.file_stem().and_then(|s| s.to_str()) {
         stems.push(stem);
     }
@@ -341,8 +370,16 @@ fn cover_candidates(vpk_path: &Path) -> Vec<String> {
     }
     for stem in stems {
         for ext in crate::workshop::COVER_EXTS {
-            names.push(format!("{stem}.{ext}"));
+            let name = format!("{stem}.{ext}");
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
+    }
+
+    // 工坊 MOD 到此为止：不再拿包内 addonimage 顶替
+    if workshop_id.is_none() {
+        names.extend(IMAGE_CANDIDATES.iter().map(|n| n.to_string()));
     }
     names
 }
@@ -351,8 +388,13 @@ fn cover_candidates(vpk_path: &Path) -> Vec<String> {
 /// （L4D2 自己下载工坊物品就是这样存的）、`<文件夹同名>.*`（按 MOD id 命名），
 /// 都不存在才回落到 vpk 内部。
 pub fn cover_path(vpk_path: &Path) -> Option<PathBuf> {
+    cover_path_with(vpk_path, None)
+}
+
+/// 已有 `meta.json` 时走这条：省掉一次重复读盘，也能按工坊 id 排出正确优先级。
+pub fn cover_path_with(vpk_path: &Path, meta: Option<&FolderMeta>) -> Option<PathBuf> {
     let dir = vpk_path.parent()?;
-    cover_candidates(vpk_path)
+    cover_candidates(vpk_path, meta)
         .into_iter()
         .map(|name| dir.join(name))
         .find(|path| path.is_file())
@@ -384,6 +426,10 @@ pub struct ModEntry {
     pub author: Option<String>,
     pub version: Option<String>,
     pub tags: Vec<String>,
+    /// 按包内文件结构算出来的内容标签（地图 / 音效 / 幸存者贴图 …）。
+    /// 和 `tags`（作者填的工坊标签）是两套，界面上按设置里选的来源显示。
+    #[serde(default)]
+    pub content_tags: Vec<String>,
     /// 列表用的简介（已截断）
     pub description: Option<String>,
     pub enabled: bool,
@@ -658,22 +704,41 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 /// 读取单个 addon 的完整信息（含封面图存在性判断）。
 pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> ModEntry {
-    let meta = std::fs::metadata(abs_path).ok();
-    let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-    let modified_at = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let meta = read_folder_meta(abs_path);
+    let mut entry = entry_skeleton(rel_name, abs_path, list);
+    match VpkArchive::open(abs_path) {
+        Ok(vpk) => fill_from_vpk(&mut entry, abs_path, meta.as_ref(), &vpk),
+        Err(err) => entry.parse_error = Some(err.to_string()),
+    }
+    finish_entry(entry, meta)
+}
 
+/// 目录树已经在手时走这条：省掉一次重复打开。
+///
+/// 详情面板本来就要读 addoninfo.txt / 算拆包分析，那次读数已经把整棵树拉进内存了，
+/// 再让 `load_mod` 自己开一遍纯属浪费——机械盘上这一下就是几十到上百毫秒。
+pub fn load_mod_with_vpk(
+    rel_name: &str,
+    abs_path: &Path,
+    list: &dyn EnabledSource,
+    vpk: &VpkArchive,
+) -> ModEntry {
+    let meta = read_folder_meta(abs_path);
+    let mut entry = entry_skeleton(rel_name, abs_path, list);
+    fill_from_vpk(&mut entry, abs_path, meta.as_ref(), vpk);
+    finish_entry(entry, meta)
+}
+
+/// 只有 stat 和 addonlist 的字段，还没碰 VPK。
+fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> ModEntry {
+    let (size_bytes, modified_at) = file_stamp(abs_path);
     let stem = abs_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(rel_name)
         .to_string();
 
-    let mut entry = ModEntry {
+    let entry = ModEntry {
         file_name: rel_name.to_string(),
         abs_path: abs_path.to_string_lossy().to_string(),
         title: stem,
@@ -687,6 +752,7 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         author: None,
         version: None,
         tags: Vec::new(),
+        content_tags: Vec::new(),
         description: None,
         // 未记录在 addonlist.txt 中的 vpk 默认启用（与游戏行为一致）
         enabled: list.is_enabled(rel_name, true),
@@ -702,44 +768,50 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         versions: 1,
     };
 
-    match VpkArchive::open(abs_path) {
-        Ok(vpk) => {
-            entry.valid = true;
-            // 包内自带的那张封面
-            entry.has_image = IMAGE_CANDIDATES
-                .iter()
-                .any(|candidate| vpk.find(candidate).is_some());
+    entry
+}
 
-            if let Some(text) = vpk
-                .read_path(ADDONINFO_PATH)
-                .ok()
-                .flatten()
-                .map(|bytes| decode_text(&bytes))
-            {
-                let meta = parse_addoninfo(&text);
-                if let Some(title) = meta.title {
-                    entry.title = title;
-                }
-                entry.author = meta.author;
-                entry.version = meta.version;
-                entry.tags = meta.tags;
-                entry.description = meta.description.map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
-            }
+/// 用已经解析好的目录树补齐内容（内容标签、addoninfo、封面存在性）。
+fn fill_from_vpk(
+    entry: &mut ModEntry,
+    abs_path: &Path,
+    folder: Option<&FolderMeta>,
+    vpk: &VpkArchive,
+) {
+    entry.valid = true;
+    // 封面口径统一：只认磁盘上那张图。工坊 MOD 就是下载时存下来的 `<id>.<ext>`，
+    // 本地 MOD 没有工坊图才回退 `addonimage.*`。包内那张不再参与判断——它既读得慢，
+    // 又会和工坊封面在同一列表里混出两种画风。
+    entry.has_image = cover_path_with(abs_path, folder).is_some();
+
+    // 内容标签：只看包内目录结构，vpk 已经在手里，等于顺手算出来，不额外读盘
+    entry.content_tags = crate::content_tags::classify(
+        vpk.entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
+    );
+
+    if let Some(text) = vpk
+        .read_path(ADDONINFO_PATH)
+        .ok()
+        .flatten()
+        .map(|bytes| decode_text(&bytes))
+    {
+        let meta = parse_addoninfo(&text);
+        if let Some(title) = meta.title {
+            entry.title = title;
         }
-        Err(err) => {
-            entry.parse_error = Some(err.to_string());
-        }
+        entry.author = meta.author;
+        entry.version = meta.version;
+        entry.tags = meta.tags;
+        entry.description = meta.description.map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
     }
+}
 
-    // 包内没有就找同目录的封面文件（`addonimage.*` / `<vpk 同名>.jpg`）。
-    // 这一步和 vpk 能不能解析**无关**：损坏的包里照样可能留着作者放好的图，
-    // 只在 Ok 分支里判断会让这类条目在列表里显示成没封面。
-    if !entry.has_image {
-        entry.has_image = cover_path(abs_path).is_some();
-    }
-
+/// 收尾：合并 MOD 自己的 `meta.json` 与全局作者缓存（和 vpk 能否解析无关）。
+fn finish_entry(mut entry: ModEntry, meta: Option<FolderMeta>) -> ModEntry {
     // 跟着 MOD 走的元数据：库级 mods.json 会被它覆盖（同一份信息，单条更可靠）
-    if let Some(meta) = read_folder_meta(abs_path) {
+    if let Some(meta) = meta {
         // 先算作者：下面几处 `filter/map` 会把 meta 的字段 move 走
         let meta_author = author_from_meta(&meta);
         if let Some(id) = meta.workshop_id.filter(|s| !s.trim().is_empty()) {
@@ -772,7 +844,7 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
         // 才敢复用——文件名不变但内容被换掉（重新下载、手动覆盖）是常事。
         entry.sha1 = match (&meta.sha1, meta.sha1_size, meta.sha1_mtime) {
             (Some(hash), Some(size), Some(mtime))
-                if !hash.is_empty() && size == size_bytes && mtime == modified_at =>
+                if !hash.is_empty() && size == entry.size_bytes && mtime == entry.modified_at =>
             {
                 Some(hash.clone())
             }
@@ -802,7 +874,11 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
 /// 存下来，命中时只做几次 `stat`。
 const SCAN_CACHE_FILE: &str = "scan-cache.json";
 /// 结构版本：字段语义变了就加一，旧缓存整体作废（比兼容老结构省事得多）。
-const SCAN_CACHE_VERSION: u32 = 2;
+///
+/// 4：`hasImage` 的口径从「包内 addonimage 也算」改成「只认磁盘上那张工坊封面」，
+/// 老缓存里的 `true` 会让详情/列表对着一个读不出来的图请求半天。
+/// 7：`contentTags` 前面多了精细主体（`人物 · 教练` / `武器 · AK-47`），老缓存只有大类。
+const SCAN_CACHE_VERSION: u32 = 7;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -956,7 +1032,8 @@ fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn file_stamp(path: &Path) -> (u64, u64) {
+/// 文件的大小与修改时间（毫秒）——判断「缓存还能不能用」的基线全靠这两个数。
+pub fn file_stamp(path: &Path) -> (u64, u64) {
     match std::fs::metadata(path) {
         Ok(meta) => (meta.len(), mtime_ms(&meta)),
         Err(_) => (0, 0),
@@ -980,7 +1057,7 @@ fn cover_in_siblings(
     abs_path: &Path,
 ) -> Option<(String, u64, u64)> {
     let list = siblings?;
-    cover_candidates(abs_path)
+    cover_candidates(abs_path, None)
         .into_iter()
         .find_map(|name| sibling(Some(list), &name).map(|(size, mtime)| (name, size, mtime)))
 }
@@ -1198,26 +1275,17 @@ pub fn scan_with(
     (mods, warnings)
 }
 
-/// 只读 `meta.json` 里记录的那张封面。
+/// 读封面图，返回 data URI。
 ///
-/// 为什么不再去解包：取一张图要把整个 VPK 索引拉一遍，几百 MB 的包在机械盘上
+/// 为什么不去解包：取一张图要把整个 VPK 索引拉一遍，几百 MB 的包在机械盘上
 /// 一次 400~600ms，滚一下列表就是几十次——这就是「缩略图加载很慢」的全部原因。
-/// 现在口径统一成「`meta.json` 的 `cover` 指向同目录的哪个文件，就读哪个文件」，
-/// 一次读几十 KB，实测 2~6ms；**没记就跳过**，界面显示占位图。
+/// 现在口径统一成「磁盘上那张工坊封面（`<id>.<ext>`，由 `cover_path` 定位）」，
+/// 一次读几十 KB，实测 2~6ms；找不到就返回 `None`，界面显示占位图。
 pub fn read_cover_from_meta(abs_path: &Path) -> AppResult<Option<String>> {
-    let dir = match abs_path.parent() {
-        Some(dir) => dir,
-        None => return Ok(None),
-    };
-    let Some(name) = read_folder_meta(abs_path).and_then(|meta| meta.cover) else {
+    let meta = read_folder_meta(abs_path);
+    let Some(path) = cover_path_with(abs_path, meta.as_ref()) else {
         return Ok(None);
     };
-    let name = name.trim();
-    // 只认同目录下的文件名：`cover` 是历史字段，别让它变成路径穿越的入口
-    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
-        return Ok(None);
-    }
-    let path = dir.join(name);
     let Ok(bytes) = std::fs::read(&path) else {
         return Ok(None);
     };
@@ -1246,9 +1314,17 @@ fn data_uri(bytes: &[u8]) -> String {
 }
 
 /// 读取完整的 addoninfo 文本用于详情页。
-pub fn read_detail(abs_path: &Path, list: &dyn EnabledSource, rel_name: &str) -> AppResult<ModDetail> {
-    let entry = load_mod(rel_name, abs_path, list);
+///
+/// `cached` 是库内 `mods.json` 里存着的拆包分析（由调用方按「文件没变」挑出来的）。
+/// 给了就直接用，没有才现算；无论走哪条，这棵目录树只打开一次。
+pub fn read_detail(
+    abs_path: &Path,
+    list: &dyn EnabledSource,
+    rel_name: &str,
+    cached: Option<ModAnalysis>,
+) -> AppResult<ModDetail> {
     let vpk = VpkArchive::open(abs_path)?;
+    let entry = load_mod_with_vpk(rel_name, abs_path, list, &vpk);
 
     let addon_info_raw = vpk
         .read_path(ADDONINFO_PATH)
@@ -1267,7 +1343,7 @@ pub fn read_detail(abs_path: &Path, list: &dyn EnabledSource, rel_name: &str) ->
         addon_info_raw,
         vpk_version: Some(vpk.version),
         file_count: vpk.entries.len(),
-        analysis: analyze_vpk(abs_path).ok(),
+        analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
     })
 }
 
@@ -1277,6 +1353,11 @@ pub fn read_detail(abs_path: &Path, list: &dyn EnabledSource, rel_name: &str) ->
 /// `preload + length` 就是解包后的真实大小。
 pub fn analyze_vpk(abs_path: &Path) -> AppResult<ModAnalysis> {
     let vpk = VpkArchive::open(abs_path)?;
+    Ok(analyze_archive(&vpk))
+}
+
+/// 目录树已经在手时的统计（不再读盘），详情页和「重新分析」共用同一份口径。
+pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
     let mut dirs: std::collections::BTreeMap<String, DirCount> = std::collections::BTreeMap::new();
     let mut kinds: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut total_bytes = 0u64;
@@ -1314,7 +1395,7 @@ pub fn analyze_vpk(abs_path: &Path) -> AppResult<ModAnalysis> {
         .iter()
         .any(|e| e.path.starts_with("maps/") || e.path.starts_with("missions/"));
 
-    Ok(ModAnalysis {
+    ModAnalysis {
         file_count: vpk.entries.len(),
         total_bytes,
         stored_bytes,
@@ -1324,7 +1405,7 @@ pub fn analyze_vpk(abs_path: &Path) -> AppResult<ModAnalysis> {
         has_addoninfo,
         campaign,
         analyzed_at: now_millis(),
-    })
+    }
 }
 
 /// 按 Valve 的内容目录归类。顺序有讲究：先判特殊目录，再落到大类。

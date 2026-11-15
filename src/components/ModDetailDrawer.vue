@@ -41,6 +41,7 @@ const {
   displayTitle,
   originalTitle: originalTitleOf,
   tagLang,
+  tagSource,
   rename,
   analyze,
   noteAuthor,
@@ -51,6 +52,8 @@ const toast = useToast();
 
 const detail = ref<ModDetail | null>(null);
 const image = ref<string | null>(null);
+/** 点封面看大图 */
+const preview = ref(false);
 const error = ref<string | null>(null);
 const loading = ref(false);
 const localAnalysis = ref<ModAnalysis | null>(null);
@@ -80,11 +83,17 @@ const descLoading = ref(false);
  * 写进去的那份，想刷新就右键点「校验」。
  */
 const wsMeta = ref<ModMetaView | null>(null);
+/** `meta.json` 原文：面板底部「完整信息」摊的就是这份文件 */
+const metaRaw = ref<string | null>(null);
 
 async function loadMeta() {
   wsMeta.value = null;
+  metaRaw.value = null;
   try {
-    wsMeta.value = await api.modMeta(props.mod.fileName, activeId.value ?? undefined);
+    [wsMeta.value, metaRaw.value] = await Promise.all([
+      api.modMeta(props.mod.fileName, activeId.value ?? undefined),
+      api.modMetaRaw(props.mod.fileName, activeId.value ?? undefined).catch(() => null),
+    ]);
   } catch {
     wsMeta.value = null;
   }
@@ -239,6 +248,30 @@ async function copySha1(mod: ModEntry) {
   if (ok) toast.success("已复制 sha1");
 }
 
+/**
+ * 重算这条 MOD 的 sha1。
+ *
+ * 和「重新分析」一样是显式动作：读整份 VPK 算哈希，几 GB 的整合包要好几秒。
+ * 算完由后端写回它自己的 `meta.json`，下次扫描直接用。
+ */
+async function recalcSha1() {
+  if (sha1Busy.value) return;
+  sha1Busy.value = true;
+  try {
+    const map = await sha1Of([props.mod.fileName]);
+    if (map[props.mod.fileName]) toast.success("sha1 已重算并写回 meta.json");
+    else toast.error("重算失败：文件读不了");
+  } finally {
+    sha1Busy.value = false;
+  }
+}
+
+/** 详情里那条 sha1 的说明：有值就一定和当前文件对得上（后端只放行 size+mtime 一致的缓存） */
+const sha1State = computed(() => {
+  if (props.mod.sha1) return "与当前文件一致";
+  return sha1Busy.value ? "计算中…" : "未计算";
+});
+
 /** 工坊 id 徽章：点了直接去解析页看这一条 */
 function openWorkshop() {
   const id = props.mod.workshopId;
@@ -251,6 +284,43 @@ const tags = computed(() =>
   (props.mod.tags ?? [])
     .filter((raw) => raw !== IMPORT_TAG)
     .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
+);
+
+/** 按包内文件结构算出来的那套标签 */
+const contentTags = computed(() =>
+  (props.mod.contentTags ?? []).map((raw) => ({
+    raw,
+    label: translateTag(raw, tagLang.value),
+  })),
+);
+
+/** 详情跟着「设置 → 标签来源」走，只显示选中的那一套 */
+const isContentTag = computed(() => tagSource.value === "content");
+const shownTags = computed(() => (isContentTag.value ? contentTags.value : tags.value));
+
+/** 工坊体积：和本地一样就没什么可说，省掉那行重复的小字 */
+const workshopSize = computed(() => {
+  const remote = wsMeta.value?.fileSize ?? 0;
+  return remote && remote !== props.mod.sizeBytes ? remote : 0;
+});
+
+/**
+ * 「文件」格的小字：`filesRecorded` 是上一次校验写进 meta 的包内路径条数。
+ * 和当前打开文件数不一致，说明包被换过（换了新版本、或手动覆盖），值得点出来。
+ */
+const filesNote = computed(() => {
+  const recorded = wsMeta.value?.filesRecorded ?? 0;
+  if (!recorded) return "";
+  const now = detail.value?.fileCount ?? 0;
+  // 详情还在路上时先不下结论，否则会闪一下「校验时记录」再变
+  if (!now) return "";
+  return now !== recorded ? `校验记录 ${fmtNum(recorded)} 条` : "校验时记录";
+});
+
+const filesNoteTitle = computed(() =>
+  filesNote.value.startsWith("校验记录")
+    ? "上一次校验时包里有这么多路径，和现在打开的文件数不一致，建议右键「校验」重算"
+    : "这个数字与校验时记录的包内路径数一致",
 );
 
 /** 新分析过的优先，其次是详情接口带回来的，最后是列表里缓存的 */
@@ -275,91 +345,71 @@ const compression = computed(() => {
 /** 展示方式：表格（好读）/ JSON（原样，方便复制反馈） */
 const fieldView = ref<"table" | "json">("table");
 
+/** 解析 meta.json 原文；手改坏了解析不了，就只剩 JSON 视图可看 */
+const metaObj = computed<Record<string, unknown> | null>(() => {
+  const raw = metaRaw.value;
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+});
+
 /**
- * 解析接口返回的**全部**字段。
+ * 把 `meta.json` 的顶层字段摊成行，**顺序就用文件里的顺序**。
  *
- * 之前详情页只挑了 6 个字段拼摘要，用户看不出「VPK 里到底有什么」，
- * 也没法判断一个 MOD 为什么跟别的冲突。这里把 entry / analysis / detail
- * 三段原样摊开：字段名用后端 serde 的名字，值做人类可读的转换。
+ * 这里回答的是「磁盘上到底存了什么」，所以不做取舍：老版本留下的未知键、
+ * 内部基线（`sha1Size` / `sha1Mtime`）、空数组都照列，字段名也不翻译。
  */
-const allFields = computed(() => {
-  const a = analysis.value;
-  const rows: { group: string; label: string; value: string }[] = [];
-  const push = (group: string, label: string, value: unknown) => {
-    if (value === null || value === undefined || value === "") return;
-    rows.push({
-      group,
-      label,
-      value: typeof value === "number" ? value.toLocaleString("zh-CN") : String(value),
-    });
-  };
-
-  push("文件", "fileName", props.mod.fileName);
-  push("文件", "sizeBytes", formatBytes(props.mod.sizeBytes));
-  push("文件", "modifiedAt", formatDate(props.mod.modifiedAt));
-  push("文件", "absPath", props.mod.absPath);
-
-  push("解析", "analysis.fileCount", a?.fileCount);
-  push("解析", "analysis.totalBytes", a ? formatBytes(a.totalBytes) : null);
-  push("解析", "analysis.storedBytes", a ? formatBytes(a.storedBytes) : null);
-  push("解析", "analysis.vpkVersion", a?.vpkVersion);
-  push("解析", "analysis.kinds", a?.kinds.join("、"));
-  push("解析", "analysis.topDirs", a ? `${a.topDirs.length} 个顶层目录` : null);
-  push("解析", "analysis.hasAddoninfo", a ? (a.hasAddoninfo ? "是" : "否") : null);
-  push("解析", "analysis.campaign", a ? (a.campaign ? "是（含 maps / missions）" : "否") : null);
-  push("解析", "analysis.analyzedAt", a ? formatDate(a.analyzedAt) : null);
-
-  push("元数据", "title", props.mod.title);
-  push("元数据", "customTitle", props.mod.customTitle);
-  push("元数据", "workshopId", props.mod.workshopId);
-  push("元数据", "workshopTitle", props.mod.workshopTitle);
-  push("元数据", "publishedAt", props.mod.publishedAt ? formatDate(props.mod.publishedAt) : null);
-  push("元数据", "author", props.mod.author);
-  push("元数据", "version", props.mod.version);
-  push("元数据", "tags", props.mod.tags.join("、"));
-  push("元数据", "priorityRank", props.mod.priorityRank === null ? "未登记" : `#${props.mod.priorityRank + 1}`);
-  push("元数据", "enabled", props.mod.enabled ? "已启用" : "已禁用");
-  push("元数据", "isWorkshop", props.mod.isWorkshop ? "是" : "否");
-  push("元数据", "hasImage", props.mod.hasImage ? "是" : "否");
-  push("元数据", "valid", props.mod.valid ? "正常" : "异常");
-  push("元数据", "parseError", props.mod.parseError);
-
-  push("详情", "detail.vpkVersion", detail.value?.vpkVersion);
-  push("详情", "detail.fileCount", detail.value?.fileCount);
-  push("详情", "detail.description", detail.value?.description ? `${detail.value.description.length} 字` : null);
-  push(
-    "详情",
-    "detail.addonInfoRaw",
-    detail.value?.addonInfoRaw ? `${detail.value.addonInfoRaw.split("\n").length} 行` : null,
-  );
-
+const metaFields = computed(() => {
+  const obj = metaObj.value;
+  if (!obj) return [];
+  const rows: { label: string; value: string }[] = [];
+  for (const [key, value] of Object.entries(obj)) {
+    const text = metaText(key, value);
+    if (text !== null) rows.push({ label: key, value: text });
+  }
   return rows;
 });
 
-/** 原始 JSON：字段名与后端一致，排查问题直接复制这段 */
-const rawJson = computed(() =>
-  JSON.stringify(
-    {
-      entry: props.mod,
-      analysis: analysis.value,
-      detail: detail.value ? { ...detail.value, addonInfoRaw: detail.value.addonInfoRaw ?? null } : null,
-    },
-    null,
-    2,
-  ),
-);
-
-const groupedFields = computed(() => {
-  const map = new Map<string, { label: string; value: string }[]>();
-  for (const row of allFields.value) {
-    if (!map.has(row.group)) map.set(row.group, []);
-    map.get(row.group)?.push({ label: row.label, value: row.value });
+/** 值转成人能读的一行；`null` 表示这个字段干脆不列（空值占位没意义） */
+function metaText(key: string, value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) {
+    // 包内路径动辄几千条，只报总数
+    if (key === "files") return `${fmtNum(value.length)} 条路径`;
+    if (!value.length) return "空";
+    const head = value.slice(0, 3).map(String).join("、");
+    return value.length > 3 ? `${fmtNum(value.length)} 项：${head}…` : head;
   }
-  return [...map.entries()].map(([group, rows]) => ({ group, rows }));
+  if (typeof value === "number") {
+    // 毫秒时间戳 / 字节数只能靠字段名认：meta.json 里没有类型标注
+    if (/At$|[Uu]pdated$|mtime$/i.test(key)) return value > 0 ? formatDate(value) : "—";
+    if (/[Ss]ize$|[Bb]ytes$/.test(key)) return formatBytes(value);
+    return fmtNum(value);
+  }
+  if (typeof value === "boolean") return value ? "是" : "否";
+  const text = String(value).trim();
+  return text ? text : null;
+}
+
+/** JSON 视图：能解析就美化缩进，解析不了原样贴出来，方便看出哪里写坏了 */
+const rawJson = computed(() => {
+  const raw = metaRaw.value;
+  if (!raw) return "";
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
 });
 
 async function copyJson() {
-  if (await copyText(rawJson.value)) toast.success("已复制解析后的完整 JSON");
+  if (await copyText(rawJson.value)) toast.success("已复制 meta.json 原文");
   else toast.error("复制失败，可以手动选中 JSON 复制");
 }
 
@@ -368,6 +418,7 @@ async function load() {
   error.value = null;
   detail.value = null;
   image.value = null;
+  preview.value = false;
   localAnalysis.value = null;
   // 简介和封面各走各的网络，别让其中一条慢的拖住整个面板
   void loadPageDesc();
@@ -407,7 +458,13 @@ async function commitEdit() {
 }
 
 function onKey(event: KeyboardEvent) {
-  if (event.key === "Escape" && !editing.value) emit("close");
+  if (event.key !== "Escape") return;
+  // 大图开着时 Esc 只关大图，抽屉留着——不然看图看到一半整块面板都没了
+  if (preview.value) {
+    preview.value = false;
+    return;
+  }
+  if (!editing.value) emit("close");
 }
 
 async function onDelete() {
@@ -455,7 +512,13 @@ watch(
         </header>
 
         <div class="scroll">
-          <div class="hero" :style="heroStyle">
+          <div
+            class="hero"
+            :class="{ zoomable: !!image }"
+            :style="heroStyle"
+            :title="image ? '点击查看大图' : ''"
+            @click="image && (preview = true)"
+          >
             <img v-if="image" :src="image" :alt="title" />
             <div v-else class="hero-fallback">
               <svg class="hero-mark" viewBox="0 0 100 100" aria-hidden="true">
@@ -518,7 +581,16 @@ watch(
 
             <dl class="kv">
               <div><dt>作者</dt><dd>{{ authorName || "未知" }}</dd></div>
-              <div><dt>体积</dt><dd>{{ formatBytes(mod.sizeBytes) }}</dd></div>
+              <div>
+                <dt>体积</dt>
+                <dd>
+                  {{ formatBytes(mod.sizeBytes) }}
+                  <!-- 和本地一样就只说一遍，差几 MB 才值得单独标出工坊那份 -->
+                  <span v-if="workshopSize" class="aside">
+                    工坊 {{ formatBytes(workshopSize) }}
+                  </span>
+                </dd>
+              </div>
               <div><dt>安装时间</dt><dd>{{ formatDate(mod.modifiedAt) }}</dd></div>
               <div v-if="mod.publishedAt">
                 <dt>发表时间</dt>
@@ -528,21 +600,57 @@ watch(
                 <dt>文件</dt>
                 <dd>
                   <span v-if="loading" class="skeleton inline" />
-                  <template v-else>{{ detail ? `${detail.fileCount} 个` : "—" }}</template>
+                  <template v-else>{{ detail ? `${fmtNum(detail.fileCount)} 个` : "—" }}</template>
+                  <span v-if="filesNote" class="aside" :title="filesNoteTitle">{{ filesNote }}</span>
                 </dd>
               </div>
               <div>
                 <dt>来源</dt>
                 <dd>{{ mod.isWorkshop ? "创意工坊" : isGameLibrary ? "本地 addons" : "自建库" }}</dd>
               </div>
+              <div v-if="wsMeta?.workshopUpdated">
+                <dt>工坊更新</dt>
+                <dd :title="formatDate(wsMeta.workshopUpdated)">
+                  {{ formatRelative(wsMeta.workshopUpdated) }}
+                </dd>
+              </div>
+              <div v-if="wsMeta?.filename">
+                <dt>工坊文件</dt>
+                <dd class="mono" :title="wsMeta.filename">{{ wsMeta.filename }}</dd>
+              </div>
+              <div v-if="wsMeta?.fileUrl">
+                <dt>内容直链</dt>
+                <dd class="link-row">
+                  <button class="mini-btn" @click="openLink(wsMeta.fileUrl)">
+                    <Icon name="external" :size="11" /> 打开
+                  </button>
+                  <button class="mini-btn" @click="copyLink(wsMeta.fileUrl)">复制</button>
+                </dd>
+              </div>
+              <div v-if="wsMeta?.previewUrl">
+                <dt>预览图</dt>
+                <dd class="link-row">
+                  <button class="mini-btn" @click="openLink(wsMeta.previewUrl)">
+                    <Icon name="image" :size="11" /> 打开
+                  </button>
+                  <button class="mini-btn" @click="copyLink(wsMeta.previewUrl)">复制</button>
+                </dd>
+              </div>
             </dl>
 
-            <!-- 标签放在简介上面：先看「这属于什么」，再看「它讲了什么」 -->
-            <section v-if="tags.length" class="block">
+            <!-- 标签放在简介上面：先看「这属于什么」，再看「它讲了什么」。
+                 只显示「设置 → 标签来源」选中的那一套——图标已经能看出处，
+                 再顶一格「工坊」「内容」的小前缀纯属噪声 -->
+            <section v-if="shownTags.length" class="block">
               <h4>标签</h4>
               <div class="tags">
-                <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">
-                  <Icon name="tag" :size="10" />{{ tag.label }}
+                <span
+                  v-for="tag in shownTags"
+                  :key="tag.raw"
+                  class="tag"
+                  :title="tag.raw"
+                >
+                  <Icon :name="isContentTag ? 'package' : 'tag'" :size="10" />{{ tag.label }}
                 </span>
               </div>
             </section>
@@ -603,50 +711,7 @@ watch(
                 </div>
               </div>
 
-              <dl class="kv">
-                <div v-if="wsMeta.filename">
-                  <dt>工坊文件</dt>
-                  <dd class="mono" :title="wsMeta.filename">{{ wsMeta.filename }}</dd>
-                </div>
-                <div v-if="wsMeta.fileSize">
-                  <dt>工坊体积</dt>
-                  <dd>
-                    {{ formatBytes(wsMeta.fileSize) }}
-                    <span class="aside">本地 {{ formatBytes(mod.sizeBytes) }}</span>
-                  </dd>
-                </div>
-                <div v-if="wsMeta.workshopUpdated">
-                  <dt>工坊更新</dt>
-                  <dd :title="formatDate(wsMeta.workshopUpdated)">
-                    {{ formatRelative(wsMeta.workshopUpdated) }}
-                  </dd>
-                </div>
-                <div v-if="wsMeta.filesRecorded">
-                  <dt>包内路径</dt>
-                  <dd>
-                    {{ fmtNum(wsMeta.filesRecorded) }} 条
-                    <span class="aside">校验时记录</span>
-                  </dd>
-                </div>
-                <div v-if="wsMeta.fileUrl">
-                  <dt>内容直链</dt>
-                  <dd class="link-row">
-                    <button class="mini-btn" @click="openLink(wsMeta.fileUrl)">
-                      <Icon name="external" :size="11" /> 打开
-                    </button>
-                    <button class="mini-btn" @click="copyLink(wsMeta.fileUrl)">复制</button>
-                  </dd>
-                </div>
-                <div v-if="wsMeta.previewUrl">
-                  <dt>预览图</dt>
-                  <dd class="link-row">
-                    <button class="mini-btn" @click="openLink(wsMeta.previewUrl)">
-                      <Icon name="image" :size="11" /> 打开
-                    </button>
-                    <button class="mini-btn" @click="copyLink(wsMeta.previewUrl)">复制</button>
-                  </dd>
-                </div>
-              </dl>
+              <!-- 文件相关的那几项已经并到顶部信息网格，这里只留订阅/收藏这类数字 -->
 
               <p class="ver-note">
                 <Icon name="info" :size="12" />
@@ -755,9 +820,48 @@ watch(
               </p>
             </section>
 
+            <!--
+              文件指纹：sha1 是「这份文件到底是什么」的唯一凭据，判断两份 MOD 是不是
+              同一个东西、更新后内容有没有真变，都靠它。
+              值来自 meta.json 的缓存——后端只在 size + mtime 都对得上时才放行，
+              所以显示出来的就是当前文件的值；重算要读整份 VPK，做成显式按钮。
+            -->
             <section class="block">
               <div class="block-head">
-                <h4>完整字段</h4>
+                <h4>
+                  文件指纹
+                  <span class="src-tag">meta.json</span>
+                </h4>
+                <button class="mini-btn" :disabled="sha1Busy" @click="recalcSha1">
+                  <Icon name="refresh" :size="12" :class="{ spin: sha1Busy }" />
+                  {{ sha1Busy ? "计算中…" : "重算 sha1" }}
+                </button>
+              </div>
+
+              <div class="fingerprint">
+                <div class="fp-head">
+                  <span class="fp-hash mono">{{ mod.sha1 || "未计算" }}</span>
+                  <button v-if="mod.sha1" class="mini-btn" @click="copySha1(mod)">
+                    <Icon name="copy" :size="11" />
+                    复制
+                  </button>
+                </div>
+                <span class="fp-state">{{ sha1State }}</span>
+              </div>
+
+              <p class="ver-note">
+                <Icon name="info" :size="12" />
+                按整份 VPK 内容算出并写进 MOD 自己的
+                <span class="mono">meta.json</span>；文件被重新下载或手动替换后，旧值自动失效。
+              </p>
+            </section>
+
+            <section class="block">
+              <div class="block-head">
+                <h4>
+                  完整信息
+                  <span class="src-tag">meta.json</span>
+                </h4>
                 <div class="field-switch">
                   <button
                     class="mini-btn"
@@ -773,25 +877,28 @@ watch(
                   >
                     JSON
                   </button>
-                  <button class="mini-btn" title="复制完整 JSON" @click="copyJson">
+                  <button class="mini-btn" title="复制 meta.json 原文" @click="copyJson">
                     <Icon name="file" :size="12" />
                     复制
                   </button>
                 </div>
               </div>
 
-              <div v-if="fieldView === 'table'" class="fields">
-                <div v-for="section in groupedFields" :key="section.group" class="field-group">
-                  <div class="field-group-title">{{ section.group }}</div>
+              <template v-if="metaObj">
+                <div v-if="fieldView === 'table'" class="fields">
                   <dl class="field-list">
-                    <div v-for="row in section.rows" :key="row.label">
+                    <div v-for="row in metaFields" :key="row.label">
                       <dt class="mono">{{ row.label }}</dt>
                       <dd :title="row.value">{{ row.value }}</dd>
                     </div>
                   </dl>
                 </div>
-              </div>
-              <pre v-else class="json mono">{{ rawJson }}</pre>
+                <pre v-else class="json mono">{{ rawJson }}</pre>
+              </template>
+              <p v-else class="analysis-empty">
+                这个 MOD 没有自己的 <span class="mono">meta.json</span>
+                （平铺在库根的 MOD 共用库级记录），没有可摊开的字段。
+              </p>
             </section>
 
             <details v-if="detail?.addonInfoRaw" class="raw">
@@ -802,15 +909,23 @@ watch(
         </div>
 
         <!-- 文件固定贴在底部：它属于「这条 MOD 在磁盘上是什么」，不跟着内容一起滚走。
-             绝对路径不上屏（太长、也没人读），要的话在「完整字段」里看 absPath。 -->
+             绝对路径不上屏（太长、也没人读），要的话在「拆包分析」里看分析结果。 -->
         <div class="file-bar">
           <Icon name="box" :size="13" />
           <span class="mono ellipsis">{{ mod.fileName }}</span>
-          <button class="link" title="用系统资源管理器定位这个文件" @click="reveal(mod.fileName)">
-            定位
+          <button
+            class="mini-btn"
+            title="用系统资源管理器定位这个文件"
+            @click="reveal(mod.fileName)"
+          >
+            <Icon name="folder" :size="11" /> 定位
           </button>
-          <button class="link" title="在「工具箱 → VPK 工具」里打开这个包" @click="emit('open-vpk', mod.absPath)">
-            在 VPK 工具里预览
+          <button
+            class="mini-btn"
+            title="在「工具箱 → VPK 工具」里打开这个包"
+            @click="emit('open-vpk', mod.absPath)"
+          >
+            <Icon name="box" :size="11" /> 在 VPK 工具里预览
           </button>
         </div>
 
@@ -842,6 +957,15 @@ watch(
           </button>
         </footer>
       </aside>
+
+      <!-- 大图：点封面打开。背景压暗但不改图片本身色彩（看图时颜色准确比氛围重要） -->
+      <div v-if="preview && image" class="lightbox" @click.self="preview = false">
+        <button class="lightbox-close" title="关闭 (Esc)" @click="preview = false">
+          <Icon name="x" :size="18" />
+        </button>
+        <img :src="image" :alt="title" @click.stop />
+        <span class="lightbox-hint">点击空白处或按 Esc 关闭</span>
+      </div>
     </div>
   </Teleport>
 </template>
@@ -927,6 +1051,39 @@ watch(
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* 有图才可点：从 16:9 的裁切图点开看完整原图 */
+.hero.zoomable {
+  cursor: zoom-in;
+}
+
+.hero.zoomable img {
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hero.zoomable:hover img {
+  transform: scale(1.02);
+}
+
+.hero.zoomable::after {
+  content: "看大图";
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.46);
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  pointer-events: none;
+}
+
+.hero.zoomable:hover::after {
+  opacity: 1;
 }
 
 .hero-fallback {
@@ -1184,7 +1341,7 @@ dd {
   background: var(--accent-soft);
 }
 
-/* ---- 完整字段 ---- */
+/* ---- 完整信息（meta.json 原文） ---- */
 .field-switch {
   display: flex;
   align-items: center;
@@ -1195,14 +1352,6 @@ dd {
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.field-group-title {
-  font-size: 10.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  margin-bottom: 4px;
 }
 
 .field-list {
@@ -1610,24 +1759,15 @@ dd {
   min-width: 0;
 }
 
-/* 两个链接都要靠右：只让第一个吃掉空余空间。
-   若两个都带 margin-left:auto，flex 会在它们之间也分一份，两个链接就被拉开了 */
-.file-bar .link {
+/* 两个按钮都要靠右：只让第一个吃掉空余空间。
+   若都带 margin-left:auto，flex 会在它们之间也分一份，两个按钮就被拉开了 */
+.file-bar .mini-btn {
   margin-left: 0;
+  flex: 0 0 auto;
 }
 
-.file-bar .link:first-of-type {
+.file-bar .mini-btn:first-of-type {
   margin-left: auto;
-}
-
-.link {
-  margin-left: auto;
-  color: var(--accent-text);
-  font-size: 11.5px;
-}
-
-.link:hover {
-  text-decoration: underline;
 }
 
 .raw {
@@ -1685,5 +1825,93 @@ dd {
 
 .spin {
   animation: spin 0.9s linear infinite;
+}
+
+/* 40 位哈希在抽屉里一行放不下：允许换行，别用 dd 的省略号把它吃掉一半 */
+.fingerprint {
+  margin: 14px 0 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--fill-soft);
+  border: 1px solid var(--border);
+}
+
+.fp-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fp-hash {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+  word-break: break-all;
+  user-select: all;
+}
+
+.fp-state {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  padding: 4vh 4vw;
+  background: rgba(0, 0, 0, 0.74);
+  backdrop-filter: blur(6px);
+  cursor: zoom-out;
+  animation: fade-in 0.16s ease both;
+}
+
+.lightbox img {
+  /* 小图保持原尺寸，别为了铺满网格把 640px 的工坊图吹成 1400px 的糊片 */
+  justify-self: center;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 86vh;
+  object-fit: contain;
+  border-radius: 10px;
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.55);
+  cursor: default;
+}
+
+.lightbox-close {
+  position: absolute;
+  top: 16px;
+  right: 18px;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: none;
+  border-radius: 50%;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.14);
+  cursor: pointer;
+  transition: background 0.16s ease;
+}
+
+.lightbox-close:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+.lightbox-hint {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.62);
+  pointer-events: none;
 }
 </style>

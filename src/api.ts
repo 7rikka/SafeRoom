@@ -500,9 +500,10 @@ export const api = {
   settings: () =>
     call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),
 
-  /** 界面偏好：标签语言 / 名称排序 / 服务器区域 / 服务器筛选 / 分页大小 / 启动页 */
+  /** 界面偏好：标签语言 / 标签来源 / 名称排序 / 服务器区域 / 服务器筛选 / 分页大小 / 启动页 */
   setUiPrefs: (payload: {
     tagLang?: "zh" | "en";
+    tagSource?: "workshop" | "content";
     namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;
@@ -513,6 +514,7 @@ export const api = {
       "settings_set_ui",
       {
         tagLang: payload.tagLang ?? null,
+        tagSource: payload.tagSource ?? null,
         namePriority: payload.namePriority ?? null,
         serverRegion: payload.serverRegion ?? null,
         serverFilters: payload.serverFilters ?? null,
@@ -682,9 +684,18 @@ export const api = {
       async () => mockApi.modMeta(fileName),
     ),
 
+  /** 同上，但要**原文**：详情面板「完整信息」直接摊开这份文件，字段名和缺省都对得上磁盘 */
+  modMetaRaw: (fileName: string, libraryId?: string | null) =>
+    call<string | null>(
+      "mod_meta_raw",
+      { libraryId: libraryId ?? null, fileName },
+      async () => mockApi.modMetaRaw(fileName),
+    ),
+
   /**
-   * 校验单个 MOD：重新解析 vpk → 用工坊最新数据刷新 `meta.json` → 有新版就入队下载
-   * （旧版由下载器改名成 `_v1` 留档）→ 重算 sha1 → 解包记下包内所有路径。
+   * 校验单个 MOD：查工坊（接口 + 网页中文简介，并发）→ 检查更新（有新版就下完
+   * 再往下走）→ 比对封面（和工坊那张不一样才换）→ 解析包结构 → 重算 sha1 →
+   * 全部成功后写回 `meta.json`。
    */
   modVerify: (fileName: string, libraryId?: string | null) =>
     call<VerifyReport>(

@@ -43,6 +43,8 @@ export interface ModEntry {
   author: string | null;
   version: string | null;
   tags: string[];
+  /** 按包内文件结构算出来的内容标签（地图 / 音效 / 幸存者贴图…）；设置里可切换显示哪一套 */
+  contentTags: string[];
   description: string | null;
   enabled: boolean;
   sizeBytes: number;
@@ -142,6 +144,8 @@ export interface Settings {
   workshopLanguage: string;
   /** 标签显示语言：zh / en */
   tagLang: "zh" | "en";
+  /** 标签来源：workshop（工坊标签）/ content（按 vpk 内容分析） */
+  tagSource: "workshop" | "content";
   /** 排序优先用哪种名称：original / custom */
   namePriority: "original" | "custom";
   /** 服务器搜索区域（设置页和工具箱共用这一份，工具箱里换区会静默存回来） */

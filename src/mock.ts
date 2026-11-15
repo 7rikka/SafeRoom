@@ -74,6 +74,23 @@ function analysis(seed: number, campaign = false): ModAnalysis {
   };
 }
 
+/** 演示数据用：从工坊标签粗糙映射出几个「内容标签」，让切换来源时看得出区别 */
+function demoContentTags(tags: string[]): string[] {
+  const map: Record<string, string> = {
+    Campaigns: "地图",
+    Maps: "地图",
+    Textures: "材质贴图",
+    Models: "模型",
+    Sounds: "音效",
+    Weapons: "武器模型",
+    UI: "界面 HUD",
+    Particles: "粒子特效",
+    Scripts: "数值调整",
+  };
+  const out = tags.map((tag) => map[tag]).filter((v): v is string => !!v);
+  return out.length ? [...new Set(out)] : ["材质贴图"];
+}
+
 function demoMod(
   fileName: string,
   title: string,
@@ -101,6 +118,7 @@ function demoMod(
     author,
     version: "1.0",
     tags,
+    contentTags: demoContentTags(tags),
     description,
     enabled,
     sizeBytes,
@@ -211,6 +229,7 @@ let settings: Settings = {
   proxyPassword: null,
   workshopLanguage: "schinese",
   tagLang: "zh",
+  tagSource: "workshop",
   namePriority: "original",
   serverRegion: "asia",
   serverPageSize: 200,
@@ -837,6 +856,12 @@ export const mockApi = {
       workshopUpdated: mod.publishedAt,
       filesRecorded: 0,
     };
+  },
+
+  async modMetaRaw(fileName: string): Promise<string | null> {
+    const meta = await this.modMeta(fileName);
+    if (!meta) return null;
+    return JSON.stringify(meta, null, 2);
   },
 
   async modVerify(file: string): Promise<VerifyReport> {
@@ -1691,6 +1716,7 @@ export const mockApi = {
 
   async setUiPrefs(prefs: {
     tagLang?: "zh" | "en";
+    tagSource?: "workshop" | "content";
     namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;

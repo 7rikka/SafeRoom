@@ -24,6 +24,8 @@ const props = defineProps<{
   /** 允许拖拽排序（只在没筛选、且处于优先级编辑模式时为 true） */
   dragEnabled: boolean;
   tagLang: "zh" | "en";
+  /** 标签来源：工坊标签 / 内容分析（决定标签列显示哪一套） */
+  tagSource?: "workshop" | "content";
   /** 已选中的 fileName（多选来自 Ctrl/Shift 与复选框），状态由父组件持有 */
   selected?: string[];
   /** 列表最前面显示的文件夹（只在「全部」视图传；进了某个文件夹就不该再列文件夹） */
@@ -222,7 +224,9 @@ function initialOf(mod: ModEntry): string {
 }
 
 function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
-  return (mod.tags ?? [])
+  // 两套标签都一直带着，这里只挑设置里选的那套显示
+  const source = props.tagSource === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
+  return source
     .filter((raw) => raw !== IMPORT_TAG)
     .map((raw) => ({ raw, label: translateTag(raw, props.tagLang) }));
 }

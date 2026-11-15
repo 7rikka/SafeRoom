@@ -1,5 +1,6 @@
 mod authors;
 mod commands;
+mod content_tags;
 mod debug_window;
 mod link_helper;
 mod update;
@@ -201,6 +202,7 @@ pub fn run_with(initial: Option<String>) {
             commands::auto_backfill_set,
             commands::mod_workshop_refresh,
             commands::mod_meta_read,
+            commands::mod_meta_raw,
             commands::mod_verify,
             commands::mods_meta_normalize,
             commands::server_blocks_set,

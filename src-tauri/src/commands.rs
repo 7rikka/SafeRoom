@@ -435,21 +435,29 @@ pub async fn mod_detail(
     let settings = state.settings()?;
     let key = file_name.clone();
 
-    let (mut detail, mods_dir) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(ModDetail, PathBuf)> {
+    // 第三个返回值：这次是复用缓存（true）还是现算（false），决定要不要写盘
+    let (mut detail, mods_dir, reused) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(ModDetail, PathBuf, bool)> {
             let ctx = libraries::open(&settings, library_id.as_deref())?;
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
-            let detail = addons::read_detail(&path, &ctx.enabled, &key)?;
-            Ok((detail, ctx.mods_dir.clone()))
+            let (size, mtime) = addons::file_stamp(&path);
+            let cached = crate::mods_meta::MetaStore::load(&ctx.mods_dir)
+                .analysis_fresh(&key, size, mtime);
+            let reused = cached.is_some();
+            let detail = addons::read_detail(&path, &ctx.enabled, &key, cached)?;
+            Ok((detail, ctx.mods_dir.clone(), reused))
         },
     )
     .await
     .map_err(|e| AppError::other(format!("读取详情异常: {e}")))??;
 
-    if let Some(analysis) = detail.analysis.clone() {
-        let mut meta = crate::mods_meta::MetaStore::load(&mods_dir);
-        meta.set_analysis(&file_name, analysis);
-        let _ = meta.save();
+    if !reused {
+        if let Some(analysis) = detail.analysis.clone() {
+            let (size, mtime) = addons::file_stamp(&mods_dir.join(&file_name));
+            let mut store = crate::mods_meta::MetaStore::load(&mods_dir);
+            store.set_analysis(&file_name, analysis, size, mtime);
+            let _ = store.save();
+        }
     }
     // 详情里的 entry 也要带上元数据，抽屉里才能显示自定义名称 / 工坊标识
     let meta = crate::mods_meta::MetaStore::load(&mods_dir);
@@ -468,19 +476,20 @@ pub async fn mod_analyze(
     let settings = state.settings()?;
     let key = file_name.clone();
 
-    let (analysis, mods_dir) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(addons::ModAnalysis, PathBuf)> {
+    let (analysis, mods_dir, size, mtime) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(addons::ModAnalysis, PathBuf, u64, u64)> {
             let ctx = libraries::open(&settings, library_id.as_deref())?;
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
+            let (size, mtime) = addons::file_stamp(&path);
             let analysis = addons::analyze_vpk(&path)?;
-            Ok((analysis, ctx.mods_dir.clone()))
+            Ok((analysis, ctx.mods_dir.clone(), size, mtime))
         },
     )
     .await
     .map_err(|e| AppError::other(format!("分析任务异常: {e}")))??;
 
     let mut meta = crate::mods_meta::MetaStore::load(&mods_dir);
-    meta.set_analysis(&file_name, analysis.clone());
+    meta.set_analysis(&file_name, analysis.clone(), size, mtime);
     meta.save()?;
     Ok(analysis)
 }
@@ -2632,11 +2641,12 @@ pub fn app_info(app: AppHandle) -> AppResult<serde_json::Value> {
 
 /* ---------------- 界面偏好 ---------------- */
 
-/// 保存界面偏好（标签语言 / 名称排序 / 服务器区域 / 服务器分页大小）。
+/// 保存界面偏好（标签语言 / 标签来源 / 名称排序 / 服务器区域 / 服务器分页大小）。
 #[tauri::command]
 pub fn settings_set_ui(
     state: State<'_, AppState>,
     tag_lang: Option<String>,
+    tag_source: Option<String>,
     name_priority: Option<String>,
     server_region: Option<String>,
     server_filters: Option<crate::settings::ServerFilters>,
@@ -2647,6 +2657,11 @@ pub fn settings_set_ui(
         if let Some(lang) = &tag_lang {
             if lang == "zh" || lang == "en" {
                 s.tag_lang = lang.clone();
+            }
+        }
+        if let Some(source) = &tag_source {
+            if source == "workshop" || source == "content" {
+                s.tag_source = source.clone();
             }
         }
         if let Some(priority) = &name_priority {
@@ -3262,6 +3277,33 @@ pub fn mod_meta_read(
         workshop_updated: meta.workshop_updated,
         files_recorded: meta.files.len(),
     }))
+}
+
+/// 读某个 MOD 自己 `meta.json` 的**原文**。
+///
+/// 详情面板的「完整信息」要展示的就是这份文件本身：字段名、缺省字段、字段顺序
+/// 都以磁盘上那份为准。走 [`mod_meta_read`] 只能拿到归一化后的结构，像
+/// `sha1Size` / `sha1Mtime` / 老版本留下的未知键都会丢。
+#[tauri::command]
+pub fn mod_meta_raw(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Option<String>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    // 平铺在库根的 MOD 没有自己的 meta.json（整个库共用一份，写它等于污染全库）
+    if path.parent() == Some(ctx.mods_dir.as_path()) {
+        return Ok(None);
+    }
+    let Some(dir) = path.parent() else {
+        return Ok(None);
+    };
+    match std::fs::read(dir.join("meta.json")) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        Err(_) => Ok(None),
+    }
 }
 
 /* ---------------- 按最新标准重刷整个库的 meta.json ---------------- */

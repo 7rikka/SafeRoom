@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { translateTag } from "@/tags";
+import { TAG_CATEGORIES, categoryKeyOf, translateTag } from "@/tags";
 import Icon from "./Icon.vue";
 
 /**
@@ -8,6 +8,9 @@ import Icon from "./Icon.vue";
  *
  * 面板用 Teleport 挂到 body 并按触发按钮的位置定位，
  * 这样不会被库列表那个 overflow 容器裁掉，也不会把页面顶出横向滚动条。
+ *
+ * 标签按「分类」分层显示：分类头（可折叠、带合计命中数）+ 分类下的具体标签。
+ * 分类是由 `src/tags.ts` 的分类表按中文名归的，工坊 tag 和内容 tag 同一套归类。
  */
 const props = defineProps<{
   /** 全部标签（原始值，即 mods 里的英文 tag） */
@@ -16,6 +19,11 @@ const props = defineProps<{
   selected: string[];
   /** 每个标签对应的 mod 数量 */
   counts?: Record<string, number>;
+  /**
+   * 给一组标签返回「命中任一即可」的 mod 数量（分类头上的合计）。
+   * 不传就不显示合计数——各标签的数量相加会重复计数，是错的。
+   */
+  countOf?: (tags: string[]) => number;
   lang: "zh" | "en";
   /**
    * 浮层层级。默认 50；放进模态对话框里时要压过遮罩（弹窗一般是 70），
@@ -33,16 +41,116 @@ const panel = ref<HTMLElement | null>(null);
 const pos = ref({ top: 0, left: 0 });
 const PANEL_W = 296;
 
-const rows = computed(() => {
+/** 一行标签 */
+interface TagRow {
+  raw: string;
+  /** 当前语言的显示名 */
+  label: string;
+  /** 中文名（归类用，也用来做搜索匹配） */
+  zh: string;
+  count: number;
+}
+
+/** 一个分类 */
+interface TagGroup {
+  key: string;
+  label: string;
+  rows: TagRow[];
+}
+
+const groups = computed<TagGroup[]>(() => {
   const q = keyword.value.trim().toLowerCase();
-  return props.tags
-    .map((raw) => ({ raw, label: translateTag(raw, props.lang), count: props.counts?.[raw] ?? 0 }))
-    .filter((row) => {
-      if (!q) return true;
-      return row.raw.toLowerCase().includes(q) || row.label.toLowerCase().includes(q);
-    })
-    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
+  const buckets = new Map<string, TagRow[]>();
+  for (const raw of props.tags) {
+    const zh = translateTag(raw, "zh");
+    const key = categoryKeyOf(zh);
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push({
+      raw,
+      label: translateTag(raw, props.lang),
+      zh,
+      count: props.counts?.[raw] ?? 0,
+    });
+  }
+
+  const out: TagGroup[] = [];
+  for (const cat of TAG_CATEGORIES) {
+    const rows = buckets.get(cat.key);
+    if (!rows || !rows.length) continue;
+    rows.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label, "zh-CN"));
+    // 搜到分类名就整组显示；否则只留命中的标签
+    const hitGroup =
+      !!q && (cat.zh.toLowerCase().includes(q) || cat.en.toLowerCase().includes(q));
+    const matched = q
+      ? rows.filter(
+          (r) =>
+            r.raw.toLowerCase().includes(q) ||
+            r.label.toLowerCase().includes(q) ||
+            r.zh.toLowerCase().includes(q),
+        )
+      : rows;
+    if (q && !hitGroup && !matched.length) continue;
+    out.push({
+      key: cat.key,
+      label: props.lang === "en" ? cat.en : cat.zh,
+      rows: hitGroup ? rows : matched,
+    });
+  }
+  return out;
 });
+
+/** 标签太多的分类默认收起（找东西时先看大类，点开再看细的） */
+const DEFAULT_EXPAND_LIMIT = 6;
+
+const searching = computed(() => keyword.value.trim().length > 0);
+/** 用户手动收起的分类 */
+const collapsed = ref<Set<string>>(new Set());
+/** 用户手动展开的分类（覆盖默认收起） */
+const expanded = ref<Set<string>>(new Set());
+
+function isCollapsed(group: TagGroup): boolean {
+  if (searching.value) return false;
+  if (collapsed.value.has(group.key)) return true;
+  if (expanded.value.has(group.key)) return false;
+  return group.rows.length > DEFAULT_EXPAND_LIMIT;
+}
+
+function toggleCollapsed(group: TagGroup) {
+  const nextCollapsed = new Set(collapsed.value);
+  const nextExpanded = new Set(expanded.value);
+  if (isCollapsed(group)) {
+    nextCollapsed.delete(group.key);
+    nextExpanded.add(group.key);
+  } else {
+    nextCollapsed.add(group.key);
+    nextExpanded.delete(group.key);
+  }
+  collapsed.value = nextCollapsed;
+  expanded.value = nextExpanded;
+}
+
+/** 分类下已选了几个 */
+function groupState(group: TagGroup) {
+  let picked = 0;
+  for (const row of group.rows) {
+    if (props.selected.includes(row.raw)) picked += 1;
+  }
+  return {
+    picked,
+    all: picked > 0 && picked === group.rows.length,
+    mixed: picked > 0 && picked < group.rows.length,
+  };
+}
+
+/** 分类头右侧的合计命中数（命中任一标签即可） */
+function groupCount(group: TagGroup): number | null {
+  if (!props.countOf) return null;
+  return props.countOf(group.rows.map((r) => r.raw));
+}
 
 const selectedCount = computed(() => props.selected.length);
 
@@ -131,6 +239,18 @@ function toggleTag(raw: string) {
   emit("update", next);
 }
 
+/** 分类头上的勾选框：全选/全不选这一类 */
+function toggleGroup(group: TagGroup) {
+  const next = new Set(props.selected);
+  const allPicked = group.rows.every((r) => next.has(r.raw));
+  if (allPicked) {
+    for (const row of group.rows) next.delete(row.raw);
+  } else {
+    for (const row of group.rows) next.add(row.raw);
+  }
+  emit("update", [...next]);
+}
+
 function clearAll() {
   emit("update", []);
 }
@@ -138,7 +258,9 @@ function clearAll() {
 /** 把当前搜索结果一次性全选（已经选中的保持不动） */
 function selectVisible() {
   const merged = new Set(props.selected);
-  for (const row of rows.value) merged.add(row.raw);
+  for (const group of groups.value) {
+    for (const row of group.rows) merged.add(row.raw);
+  }
   emit("update", [...merged]);
 }
 
@@ -184,21 +306,57 @@ onUnmounted(detach);
         </div>
 
         <div class="tf-body">
-          <button
-            v-for="row in rows"
-            :key="row.raw"
-            class="tf-row"
-            :class="{ picked: selected.includes(row.raw) }"
-            @click="toggleTag(row.raw)"
-          >
-            <span class="tf-box">
-              <Icon v-if="selected.includes(row.raw)" name="check" :size="11" />
-            </span>
-            <span class="tf-label">{{ row.label }}</span>
-            <span v-if="lang === 'zh' && row.label !== row.raw" class="tf-raw">{{ row.raw }}</span>
-            <span class="tf-num">{{ row.count }}</span>
-          </button>
-          <p v-if="!rows.length" class="tf-empty">
+          <section v-for="group in groups" :key="group.key" class="tf-group">
+            <div class="tf-ghead">
+              <button
+                class="tf-caret"
+                :class="{ open: !isCollapsed(group) }"
+                :title="isCollapsed(group) ? '展开' : '收起'"
+                @click="toggleCollapsed(group)"
+              >
+                <Icon name="chevronRight" :size="12" />
+              </button>
+              <button
+                class="tf-box tf-gbox"
+                :class="{ mixed: groupState(group).mixed, on: groupState(group).all }"
+                :title="groupState(group).all ? '取消这一类' : '全选这一类'"
+                @click="toggleGroup(group)"
+              >
+                <Icon v-if="groupState(group).all" name="check" :size="11" />
+                <Icon v-else-if="groupState(group).mixed" name="minus" :size="11" />
+              </button>
+              <button class="tf-glabel" @click="toggleCollapsed(group)">
+                {{ group.label }}
+              </button>
+              <span v-if="groupState(group).picked" class="tf-picked">
+                {{ groupState(group).picked }}/{{ group.rows.length }}
+              </span>
+              <span v-if="groupCount(group) !== null" class="tf-num tf-gnum">
+                {{ groupCount(group) }}
+              </span>
+            </div>
+
+            <div v-show="!isCollapsed(group)" class="tf-gbody">
+              <button
+                v-for="row in group.rows"
+                :key="row.raw"
+                class="tf-row tf-child"
+                :class="{ picked: selected.includes(row.raw) }"
+                @click="toggleTag(row.raw)"
+              >
+                <span class="tf-box">
+                  <Icon v-if="selected.includes(row.raw)" name="check" :size="11" />
+                </span>
+                <span class="tf-label">{{ row.label }}</span>
+                <span v-if="lang === 'zh' && row.label !== row.raw" class="tf-raw">
+                  {{ row.raw }}
+                </span>
+                <span class="tf-num">{{ row.count }}</span>
+              </button>
+            </div>
+          </section>
+
+          <p v-if="!groups.length" class="tf-empty">
             {{ tags.length ? "没有匹配的标签" : "这个库里还没有标签" }}
           </p>
         </div>
@@ -331,6 +489,87 @@ onUnmounted(detach);
   flex: 1;
   overflow-y: auto;
   padding: 5px;
+}
+
+/* ---- 分类头 ---- */
+.tf-ghead {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 6px 0 2px;
+  border-radius: 6px;
+  color: var(--text);
+}
+
+.tf-ghead:hover {
+  background: var(--hover);
+}
+
+.tf-caret {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-3);
+  transition: transform 0.15s ease;
+}
+
+.tf-caret:hover {
+  color: var(--text);
+}
+
+.tf-caret.open {
+  transform: rotate(90deg);
+}
+
+.tf-gbox {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+}
+
+.tf-gbox.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.tf-gbox.mixed {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+}
+
+.tf-glabel {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tf-picked {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.tf-gnum {
+  min-width: 26px;
+  text-align: right;
+}
+
+/* ---- 分类下的标签 ---- */
+.tf-gbody {
+  margin-left: 10px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
 }
 
 .tf-row {
