@@ -15,7 +15,6 @@ export interface ModAnalysis {
   totalBytes: number;
   storedBytes: number;
   vpkVersion: number;
-  kinds: string[];
   topDirs: DirCount[];
   hasAddoninfo: boolean;
   campaign: boolean;

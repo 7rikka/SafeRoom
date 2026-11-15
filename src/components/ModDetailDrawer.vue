@@ -268,7 +268,7 @@ async function recalcSha1() {
 
 /** 详情里那条 sha1 的说明：有值就一定和当前文件对得上（后端只放行 size+mtime 一致的缓存） */
 const sha1State = computed(() => {
-  if (props.mod.sha1) return "与当前文件一致";
+  if (props.mod.sha1) return "校验通过";
   return sha1Busy.value ? "计算中…" : "未计算";
 });
 
@@ -717,8 +717,10 @@ watch(
             -->
             <section v-if="wsMeta" class="block">
               <div class="block-head">
-                <h4>工坊数据</h4>
-                <span class="src-tag">meta.json</span>
+                <h4>
+                  工坊数据
+                  <span class="src-tag">meta.json</span>
+                </h4>
               </div>
 
               <div class="stat-grid">
@@ -798,7 +800,10 @@ watch(
             <!-- 拆包分析 -->
             <section class="block">
               <div class="block-head">
-                <h4>拆包分析</h4>
+                <h4>
+                  拆包分析
+                  <span class="src-tag">meta.json</span>
+                </h4>
                 <button class="mini-btn" :disabled="analyzing" @click="reanalyze">
                   <Icon name="package" :size="12" :class="{ spin: analyzing }" />
                   {{ analyzing ? "分析中…" : analysis ? "重新分析" : "立即分析" }}
@@ -806,7 +811,7 @@ watch(
               </div>
 
               <template v-if="analysis">
-                <div class="stat-grid">
+                <div class="stat-grid slim">
                   <div class="stat">
                     <span class="stat-num">{{ analysis.fileCount }}</span>
                     <span class="stat-label">内含文件</span>
@@ -815,14 +820,6 @@ watch(
                     <span class="stat-num">{{ formatBytes(analysis.totalBytes) }}</span>
                     <span class="stat-label">解包后体积</span>
                   </div>
-                  <div class="stat">
-                    <span class="stat-num">{{ analysis.kinds.length || "—" }}</span>
-                    <span class="stat-label">内容类型</span>
-                  </div>
-                </div>
-
-                <div v-if="analysis.kinds.length" class="kinds">
-                  <span v-for="kind in analysis.kinds" :key="kind" class="kind">{{ kind }}</span>
                 </div>
 
                 <ul v-if="topDirs.length" class="dirs">
@@ -1452,6 +1449,11 @@ dd {
   gap: 7px;
 }
 
+/* 只有两项时别留一个空格子（拆包分析就是这种） */
+.stat-grid.slim {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .stat {
   display: flex;
   flex-direction: column;
@@ -1472,22 +1474,6 @@ dd {
 .stat-label {
   font-size: 10px;
   color: var(--text-3);
-}
-
-.kinds {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 9px;
-}
-
-.kind {
-  font-size: 10.5px;
-  padding: 2px 7px;
-  border-radius: 5px;
-  color: var(--text-2);
-  background: var(--fill);
-  border: 1px solid var(--border);
 }
 
 .dirs {

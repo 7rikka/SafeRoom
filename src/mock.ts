@@ -64,7 +64,6 @@ function analysis(seed: number, campaign = false): ModAnalysis {
     totalBytes: 12_000_000 + seed * 100_000,
     storedBytes: 20_000_000 + seed * 120_000,
     vpkVersion: 1,
-    kinds: campaign ? ["地图", "战役", "材质贴图", "音效"] : ["模型", "材质贴图", "音效", "脚本"],
     topDirs: [
       { dir: campaign ? "maps" : "models", files: 12, bytes: 8_000_000 + seed },
       { dir: "materials", files: 36, bytes: 5_000_000 },

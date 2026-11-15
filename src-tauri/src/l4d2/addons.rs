@@ -514,8 +514,6 @@ pub struct ModAnalysis {
     /// vpk 里实际占用的字节数
     pub stored_bytes: u64,
     pub vpk_version: u32,
-    /// 内容类型（中文，按文件数排序）
-    pub kinds: Vec<String>,
     pub top_dirs: Vec<DirCount>,
     pub has_addoninfo: bool,
     /// 含 maps/ 或 missions/，大概率是战役/地图
@@ -1423,7 +1421,6 @@ pub fn analyze_vpk(abs_path: &Path) -> AppResult<ModAnalysis> {
 /// 目录树已经在手时的统计（不再读盘），详情页和「重新分析」共用同一份口径。
 pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
     let mut dirs: std::collections::BTreeMap<String, DirCount> = std::collections::BTreeMap::new();
-    let mut kinds: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut total_bytes = 0u64;
     let mut stored_bytes = 0u64;
 
@@ -1439,19 +1436,11 @@ pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
         });
         bucket.files += 1;
         bucket.bytes += size;
-
-        if let Some(kind) = classify(&entry.path) {
-            *kinds.entry(kind).or_insert(0) += 1;
-        }
     }
 
     let mut top_dirs: Vec<DirCount> = dirs.into_values().collect();
     top_dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     top_dirs.truncate(8);
-
-    let mut kind_list: Vec<(&str, usize)> = kinds.into_iter().collect();
-    kind_list.sort_by(|a, b| b.1.cmp(&a.1));
-    let kind_names: Vec<String> = kind_list.into_iter().map(|(k, _)| k.to_string()).collect();
 
     let has_addoninfo = vpk.find(ADDONINFO_PATH).is_some();
     let campaign = vpk
@@ -1464,33 +1453,11 @@ pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
         total_bytes,
         stored_bytes,
         vpk_version: vpk.version,
-        kinds: kind_names,
         top_dirs,
         has_addoninfo,
         campaign,
         analyzed_at: now_millis(),
     }
-}
-
-/// 按 Valve 的内容目录归类。顺序有讲究：先判特殊目录，再落到大类。
-fn classify(path: &str) -> Option<&'static str> {
-    const RULES: [(&str, &str); 11] = [
-        ("maps/", "地图"),
-        ("missions/", "战役"),
-        ("models/", "模型"),
-        ("materials/", "材质贴图"),
-        ("sound/", "音效"),
-        ("particles/", "粒子特效"),
-        ("scripts/", "脚本"),
-        ("resource/", "界面文本"),
-        ("scenes/", "场景"),
-        ("cfg/", "配置"),
-        ("survivors/", "角色配置"),
-    ];
-    RULES
-        .iter()
-        .find(|(prefix, _)| path.starts_with(prefix))
-        .map(|(_, name)| *name)
 }
 
 /// 把 addonlist 里的相对名解析成真实路径，并保证不会越出 addons 目录。
