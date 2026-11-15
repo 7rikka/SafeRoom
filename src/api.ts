@@ -1032,6 +1032,8 @@ export const api = {
         locked: false,
         pushed: install ? 3 : 0,
         pushFailed: 0,
+        pushModes: install ? [["copy", 3]] : [],
+        pushFallbacks: [],
         addonlistEntries: null,
         addonlistOk: null,
         addonlistNote: null,

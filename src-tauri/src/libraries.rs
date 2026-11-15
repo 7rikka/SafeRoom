@@ -489,7 +489,18 @@ pub fn place_file_with(
             let addons = target.parent().unwrap_or_else(|| Path::new("."));
             let pair = [(src.to_path_buf(), target.to_path_buf())];
             match crate::link_helper::symlink_batch(addons, &pair, &mut |_, _| {}) {
-                Ok(()) => Ok((InstallMode::Symlink, None)),
+                // 建成了
+                Ok(outcome) if outcome.failed.is_empty() => Ok((InstallMode::Symlink, None)),
+                // 这一条没建出来：回退复制
+                Ok(outcome) => {
+                    let reason = outcome
+                        .failed
+                        .first()
+                        .map(|(_, message)| message.clone())
+                        .unwrap_or_else(|| "符号链接失败".to_string());
+                    copy_stream(src, target, on_bytes)?;
+                    Ok((InstallMode::Copy, Some(format!("符号链接不可用（{reason}）"))))
+                }
                 Err(err) => {
                     copy_stream(src, target, on_bytes)?;
                     Ok((
@@ -523,21 +534,31 @@ fn copy_stream(src: &Path, target: &Path, on_bytes: CopyProgress<'_>) -> std::io
 }
 
 /// 把自建库里的某个 vpk 装进游戏的 addons 并启用。
-pub fn install_to_game(
-    settings: &Settings,
-    source: &LibraryContext,
-    rel_name: &str,
-) -> AppResult<InstallResult> {
-    install_to_game_with(settings, source, rel_name, &mut |_| {})
+/// 一次安装前的落点计算结果。
+///
+/// 把「算装到哪」和「真的装」拆开，批量安装才能先把整批的落点算出来，
+/// 再一次性交给子程序。
+pub struct InstallPlan {
+    /// 库里的相对名（日志、报错用）
+    pub rel_name: String,
+    /// 源文件绝对路径
+    pub src: PathBuf,
+    /// 目标绝对路径（addons 目录下一层）
+    pub target: PathBuf,
+    /// addons 目录
+    pub addons_dir: PathBuf,
+    /// 目标文件名
+    pub file_name: String,
+    /// 已经在 addons 里、体积一致 —— 不用再装，直接按已安装返回
+    pub already: Option<InstallResult>,
 }
 
-/// 带复制进度的 `install_to_game`（批量推送清单时用来画进度条）。
-pub fn install_to_game_with(
+/// 算出一个文件该装到哪：源、目标、可能的 `_1` 后缀，以及「已经装过了」的情况。
+pub fn prepare_install(
     settings: &Settings,
     source: &LibraryContext,
     rel_name: &str,
-    on_bytes: CopyProgress<'_>,
-) -> AppResult<InstallResult> {
+) -> AppResult<InstallPlan> {
     if source.is_game() {
         return Err(AppError::Other("这个库本身就是游戏库".to_string()));
     }
@@ -566,6 +587,7 @@ pub fn install_to_game_with(
         .unwrap_or("mod")
         .to_string();
     let mut index = 1;
+    let mut already = None;
     while target.exists() && !same_file(&src, &target) {
         // 重复推送很常见（应用同一份清单、连点「安装到游戏」），
         // 同名同体积的直接认作已装过，别再生成 `_1` 副本——复制模式下
@@ -581,12 +603,13 @@ pub fn install_to_game_with(
                 "library",
                 format!("{name} 已在 addons 里且体积一致，按已安装处理"),
             );
-            return Ok(InstallResult {
+            already = Some(InstallResult {
                 file_name: name,
                 mode: wanted.as_str().to_string(),
                 requested: wanted.as_str().to_string(),
                 fallback: None,
             });
+            break;
         }
         target = addons_dir.join(format!("{stem}_{index}.vpk"));
         index += 1;
@@ -595,27 +618,46 @@ pub fn install_to_game_with(
         }
     }
 
+    Ok(InstallPlan {
+        rel_name: rel_name.to_string(),
+        src,
+        target,
+        addons_dir,
+        file_name,
+        already,
+    })
+}
+
+/// 照着算好的落点真正落地（建链接 / 复制 / 硬链接），装完在 addons 里启用。
+fn finish_install(
+    settings: &Settings,
+    plan: &InstallPlan,
+    on_bytes: CopyProgress<'_>,
+) -> AppResult<InstallResult> {
+    let wanted = settings.install_mode();
+
     let mut used = wanted;
     let mut fallback = None;
-    if !same_file(&src, &target) {
-        let (placed, reason) = place_file_with(&src, &target, wanted, on_bytes)?;
+    if !same_file(&plan.src, &plan.target) {
+        let (placed, reason) = place_file_with(&plan.src, &plan.target, wanted, on_bytes)?;
         if let Some(reason) = &reason {
             crate::logs::warn(
                 "library",
-                format!("安装 {} 时改用复制：{reason}", file_name),
+                format!("安装 {} 时改用复制：{reason}", plan.file_name),
             );
         }
         used = placed;
         fallback = reason;
     }
 
-    let installed_name = target
+    let installed_name = plan
+        .target
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(&file_name)
+        .unwrap_or(&plan.file_name)
         .to_string();
 
-    enable_in_game(&addons_dir, &installed_name)?;
+    enable_in_game(&plan.addons_dir, &installed_name)?;
 
     Ok(InstallResult {
         file_name: installed_name,
@@ -623,6 +665,186 @@ pub fn install_to_game_with(
         requested: wanted.as_str().to_string(),
         fallback,
     })
+}
+
+pub fn install_to_game(
+    settings: &Settings,
+    source: &LibraryContext,
+    rel_name: &str,
+) -> AppResult<InstallResult> {
+    install_to_game_with(settings, source, rel_name, &mut |_| {})
+}
+
+/// 带复制进度的 `install_to_game`（批量推送清单时用来画进度条）。
+pub fn install_to_game_with(
+    settings: &Settings,
+    source: &LibraryContext,
+    rel_name: &str,
+    on_bytes: CopyProgress<'_>,
+) -> AppResult<InstallResult> {
+    let plan = prepare_install(settings, source, rel_name)?;
+    if let Some(done) = plan.already {
+        return Ok(done);
+    }
+    finish_install(settings, &plan, on_bytes)
+}
+
+/// 批量安装：符号链接模式下整批交给子程序，只启动一次进程。
+///
+/// 复制 / 硬链接还是逐个来（复制要流式传字节，没法合并）；
+/// 只有符号链接能批 —— 以前每个文件都拉起一次 SafeRoomLink，
+/// 装一份几十个 MOD 的清单就要启动几十次进程，光进程开销就比建链接本身还贵。
+///
+/// 返回值和输入一一对应（顺序不变），每项是这次安装的结果。
+pub fn install_many_to_game_with(
+    settings: &Settings,
+    source: &LibraryContext,
+    rel_names: &[String],
+    on_bytes: CopyProgress<'_>,
+) -> Vec<(String, AppResult<InstallResult>)> {
+    // 结果按输入顺序返回，所以先记下标，最后再排序
+    let mut results: Vec<(usize, String, AppResult<InstallResult>)> = Vec::new();
+    let mut todo: Vec<(usize, InstallPlan)> = Vec::new();
+
+    for (index, rel) in rel_names.iter().enumerate() {
+        match prepare_install(settings, source, rel) {
+            // 已经在 addons 里、体积一致：算装过了，不用再落地
+            Ok(plan) => match plan.already {
+                Some(done) => results.push((index, plan.rel_name.clone(), Ok(done))),
+                None => todo.push((index, plan)),
+            },
+            Err(err) => results.push((index, rel.clone(), Err(err))),
+        }
+    }
+
+    if todo.is_empty() {
+        results.sort_by_key(|(index, _, _)| *index);
+        return results
+            .into_iter()
+            .map(|(_, rel, outcome)| (rel, outcome))
+            .collect();
+    }
+
+    let wanted = settings.install_mode();
+
+    if wanted != InstallMode::Symlink {
+        // 复制 / 硬链接：逐个来
+        for (index, plan) in todo {
+            let outcome = finish_install(settings, &plan, on_bytes);
+            results.push((index, plan.rel_name.clone(), outcome));
+        }
+        results.sort_by_key(|(index, _, _)| *index);
+        return results
+            .into_iter()
+            .map(|(_, rel, outcome)| (rel, outcome))
+            .collect();
+    }
+
+    // 符号链接：整批一次性交给子程序
+    let addons_dir = todo[0].1.addons_dir.clone();
+    let pairs: Vec<(PathBuf, PathBuf)> = todo
+        .iter()
+        .map(|(_, plan)| (plan.src.clone(), plan.target.clone()))
+        .collect();
+
+    match crate::link_helper::symlink_batch(&addons_dir, &pairs, &mut |_, _| {}) {
+        Ok(outcome) => {
+            let failed: std::collections::HashMap<usize, String> =
+                outcome.failed.into_iter().collect();
+            for (position, (index, plan)) in todo.iter().enumerate() {
+                let name = plan
+                    .target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&plan.file_name)
+                    .to_string();
+                if let Some(reason) = failed.get(&position) {
+                    // 这一条建不出来：回退复制（和单个安装时的行为一样）
+                    match copy_stream(&plan.src, &plan.target, on_bytes) {
+                        Ok(()) => {
+                            if let Err(err) = enable_in_game(&addons_dir, &name) {
+                                results.push((*index, plan.rel_name.clone(), Err(err)));
+                                continue;
+                            }
+                            crate::logs::warn(
+                                "library",
+                                format!("安装 {} 时改用复制：符号链接不可用（{reason}）", name),
+                            );
+                            results.push((
+                                *index,
+                                plan.rel_name.clone(),
+                                Ok(InstallResult {
+                                    file_name: name,
+                                    mode: "copy".to_string(),
+                                    requested: "symlink".to_string(),
+                                    fallback: Some(format!("符号链接不可用（{reason}）")),
+                                }),
+                            ));
+                        }
+                        Err(err) => {
+                            results.push((*index, plan.rel_name.clone(), Err(err.into())));
+                        }
+                    }
+                    continue;
+                }
+                match enable_in_game(&addons_dir, &name) {
+                    Ok(()) => results.push((
+                        *index,
+                        plan.rel_name.clone(),
+                        Ok(InstallResult {
+                            file_name: name,
+                            mode: "symlink".to_string(),
+                            requested: "symlink".to_string(),
+                            fallback: None,
+                        }),
+                    )),
+                    Err(err) => results.push((*index, plan.rel_name.clone(), Err(err))),
+                }
+            }
+        }
+        Err(err) => {
+            // 子程序整体起不来（文件缺失、权限不够…）：整批回退复制
+            crate::logs::warn(
+                "library",
+                format!("批量符号链接失败，全部改用复制：{err}"),
+            );
+            for (index, plan) in todo {
+                let name = plan
+                    .target
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&plan.file_name)
+                    .to_string();
+                match copy_stream(&plan.src, &plan.target, on_bytes) {
+                    Ok(()) => {
+                        if let Err(err) = enable_in_game(&addons_dir, &name) {
+                            results.push((index, plan.rel_name.clone(), Err(err)));
+                            continue;
+                        }
+                        results.push((
+                            index,
+                            plan.rel_name.clone(),
+                            Ok(InstallResult {
+                                file_name: name,
+                                mode: "copy".to_string(),
+                                requested: "symlink".to_string(),
+                                fallback: Some(format!("符号链接不可用（{err}）")),
+                            }),
+                        ));
+                    }
+                    Err(copy_err) => {
+                        results.push((index, plan.rel_name.clone(), Err(copy_err.into())));
+                    }
+                }
+            }
+        }
+    }
+
+    results.sort_by_key(|(index, _, _)| *index);
+    results
+        .into_iter()
+        .map(|(_, rel, outcome)| (rel, outcome))
+        .collect()
 }
 
 /// 装进 addons 后立刻在游戏里启用（写 addonlist.txt）。
@@ -747,6 +969,87 @@ mod tests {
             }
             other => panic!("非法结果: {other:?}"),
         }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 造一个「假游戏目录 + 自建库」，用来测批量安装
+    fn fake_library(tag: &str) -> (PathBuf, PathBuf, Settings, LibraryContext) {
+        let dir = temp_dir(tag);
+        // 假游戏目录：<game>/left4dead2/addons
+        let game = dir.join("game");
+        let addons = game.join("left4dead2").join("addons");
+        std::fs::create_dir_all(&addons).unwrap();
+        // 自建库
+        let lib = dir.join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let mut settings = Settings::default();
+        settings.game_dir = Some(game.to_string_lossy().to_string());
+        settings.install_mode = "copy".to_string();
+
+        let ctx = LibraryContext {
+            entry: LibraryEntry {
+                id: "test".to_string(),
+                name: "测试库".to_string(),
+                path: lib.to_string_lossy().to_string(),
+                kind: LibraryKind::Folder,
+                game_dir: None,
+                created_at: 0,
+            },
+            mods_dir: lib.clone(),
+            enabled: EnabledSet::Folder(FolderState::load(&lib)),
+        };
+        (dir, addons, settings, ctx)
+    }
+
+    #[test]
+    fn batch_install_keeps_order_and_skips_duplicates() {
+        let (dir, addons, settings, ctx) = fake_library("batch");
+        let names = ["a.vpk", "b.vpk", "c.vpk"];
+        for name in names {
+            std::fs::write(ctx.mods_dir.join(name), name.as_bytes()).unwrap();
+        }
+        let rels: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+
+        let results = install_many_to_game_with(&settings, &ctx, &rels, &mut |_| {});
+        assert_eq!(results.len(), names.len());
+        for (index, (rel, outcome)) in results.iter().enumerate() {
+            assert_eq!(rel, &rels[index], "结果顺序必须和输入一致");
+            assert!(outcome.is_ok(), "第 {index} 个应成功: {outcome:?}");
+        }
+        for name in names {
+            assert_eq!(
+                std::fs::read(addons.join(name)).unwrap(),
+                name.as_bytes()
+            );
+        }
+
+        // 再装一次：同名同体积 → 按「已安装」处理，不该多出 _1 副本
+        let again = install_many_to_game_with(&settings, &ctx, &rels, &mut |_| {});
+        assert_eq!(again.len(), names.len());
+        assert!(again.iter().all(|(_, outcome)| outcome.is_ok()));
+        assert_eq!(
+            std::fs::read_dir(&addons).unwrap().count(),
+            names.len(),
+            "重复安装不该多出副本"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn batch_install_reports_missing_source() {
+        let (dir, addons, settings, ctx) = fake_library("batch_missing");
+        std::fs::write(ctx.mods_dir.join("a.vpk"), b"a").unwrap();
+        let rels = vec!["a.vpk".to_string(), "nope.vpk".to_string()];
+
+        let results = install_many_to_game_with(&settings, &ctx, &rels, &mut |_| {});
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1.is_ok(), "存在的文件应装成功");
+        assert!(results[1].1.is_err(), "不存在的文件应报错");
+        // 失败的那条不影响其它：a.vpk 照样落地了
+        assert!(addons.join("a.vpk").exists());
 
         std::fs::remove_dir_all(&dir).ok();
     }

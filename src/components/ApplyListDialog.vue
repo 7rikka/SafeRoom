@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import Icon from "./Icon.vue";
-import { useApplyList } from "@/composables/useApplyList";
+import { useApplyList, INSTALL_MODE_LABEL } from "@/composables/useApplyList";
 import { formatBytes, formatDuration } from "@/utils";
 
 const {
@@ -66,6 +66,34 @@ const summary = computed(() => {
 });
 
 /**
+ * 实际用了什么安装方式。
+ *
+ * 设置里选的只是「想要的方式」—— 硬链接跨卷建不起来会自动退成复制。
+ * 这里报**实际**的结果，别让用户以为跨卷硬链接成功了。
+ */
+const actualModes = computed(() => {
+  const modes = result.value?.pushModes ?? [];
+  return modes
+    .map(([mode, count]) => `${INSTALL_MODE_LABEL[mode] ?? mode} ${count} 个`)
+    .join("、");
+});
+
+/** 有没有发生回退（实际方式跟设置里选的不一样） */
+const fellBack = computed(() => {
+  const res = result.value;
+  if (!res || !res.pushModes.length) return false;
+  const expected = mode.value;
+  return res.pushModes.some(([m]) => m !== expected);
+});
+
+/** 顶部的模式标签：回退发生后就换成实际方式，别让标签继续骗人 */
+const chipLabel = computed(() =>
+  phase.value === "done" && fellBack.value && actualModes.value
+    ? actualModes.value
+    : modeLabel.value,
+);
+
+/**
  * addonlist.txt 那一行。
  *
  * 这是整次操作的最终落点：前面启用/关闭算得再对，文件没写进去游戏也不会变。
@@ -112,7 +140,7 @@ function onKey(e: KeyboardEvent) {
           <div class="apply-title">
             <h3>应用清单《{{ listName }}》</h3>
             <p class="apply-sub">
-              <span class="mode-chip">{{ modeLabel }}</span>
+              <span class="mode-chip">{{ chipLabel }}</span>
               <span v-if="total" class="faint">共 {{ total }} 个 MOD</span>
               <span class="faint">{{ phaseText }}</span>
             </p>
@@ -184,6 +212,19 @@ function onKey(e: KeyboardEvent) {
           <p class="done-line">
             <Icon name="check" :size="14" />
             <span>{{ push ? "推送完成" : "已完成" }} · {{ summary }}</span>
+          </p>
+          <p v-if="actualModes" class="done-file">
+            <Icon name="info" :size="13" />
+            <span>实际方式：{{ actualModes }}</span>
+          </p>
+          <p v-if="fellBack" class="done-warn">
+            <Icon name="alert" :size="13" />
+            <span>
+              没能用{{ modeLabel }}，已自动改用别的方式
+              <template v-if="result?.pushFallbacks.length">
+                ：{{ result.pushFallbacks.join("；") }}
+              </template>
+            </span>
           </p>
           <p v-if="result && result.pushFailed" class="done-warn">
             <Icon name="alert" :size="13" />

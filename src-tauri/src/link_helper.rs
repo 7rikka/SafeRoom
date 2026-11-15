@@ -26,7 +26,19 @@ pub fn helper_path() -> Option<PathBuf> {
     candidate.exists().then_some(candidate)
 }
 
-/// 批量建符号链接；每完成一条回调一次（done, total）。
+/// 批量建符号链接的结果。
+///
+/// 子程序里某一条失败不影响其余，所以这里要能区分「整体请求非法」（Err）和
+/// 「部分条目失败」（Ok 里带 failed 列表）—— 后者由主程序逐条回退复制。
+#[derive(Debug, Clone, Default)]
+pub struct SymlinkOutcome {
+    /// 建成的条数
+    pub done: usize,
+    /// 失败条目的下标（对应传入 pairs 的顺序）与原因
+    pub failed: Vec<(usize, String)>,
+}
+
+/// 批量建符号链接；每完成一条回调一次（done, total)。
 ///
 /// 只传一个元素也能用，但批量才是它的意义所在：一次进程启动比逐条拉起便宜得多，
 /// 进度也更有意义。
@@ -34,9 +46,9 @@ pub fn symlink_batch(
     addons: &Path,
     pairs: &[(PathBuf, PathBuf)],
     on_progress: &mut dyn FnMut(usize, usize),
-) -> AppResult<()> {
+) -> AppResult<SymlinkOutcome> {
     if pairs.is_empty() {
-        return Ok(());
+        return Ok(SymlinkOutcome::default());
     }
     let helper = helper_path().ok_or_else(|| {
         AppError::other("软链接子程序缺失：程序目录里找不到 SafeRoomLink，请重新安装或改用复制")
@@ -81,6 +93,7 @@ pub fn symlink_batch(
         // 关掉 stdin：子程序读到 EOF 才开始干活
     }
 
+    let mut outcome = SymlinkOutcome::default();
     let mut failure: Option<String> = None;
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -92,6 +105,25 @@ pub fn symlink_batch(
                     let done = value.get("done").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     let total = value.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     on_progress(done, total);
+                }
+                // 单条失败：记下下标，主程序回头自己回退复制
+                Some("item-error") => {
+                    let index = value.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let message = value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("链接失败")
+                        .to_string();
+                    outcome.failed.push((index, message));
+                }
+                // 汇总：整体完成
+                Some("done") => {
+                    outcome.done = value.get("done").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let failed = value.get("failed").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    if failed > 0 && outcome.failed.is_empty() {
+                        // 汇总说有失败却没拿到明细：当成整体失败处理
+                        failure = Some(format!("{failed} 条链接失败"));
+                    }
                 }
                 Some("error") => {
                     failure = value
@@ -106,7 +138,12 @@ pub fn symlink_batch(
 
     let status = child.wait().map_err(|err| AppError::other(format!("等待子程序失败：{err}")))?;
     if status.success() {
-        return Ok(());
+        return Ok(outcome);
+    }
+    // 退出码非 0：有条目失败（明细已经在 item-error 里收好了），
+    // 或者请求整体非法（那时才看 stderr）
+    if failure.is_none() && !outcome.failed.is_empty() {
+        return Ok(outcome);
     }
     if failure.is_none() {
         let mut detail = String::new();

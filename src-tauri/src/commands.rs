@@ -692,6 +692,13 @@ pub struct ApplyListResult {
     pub pushed: usize,
     /// 推送失败的个数
     pub push_failed: usize,
+    /// **实际**用的安装方式统计：方式 → 个数。
+    ///
+    /// 不能只报「设置里选的方式」—— 硬链接跨卷建不起来时会自动回退复制，
+    /// 界面上还写着「硬链接」就成了误导。
+    pub push_modes: Vec<(String, usize)>,
+    /// 回退成别的方式的说明（最多几条，够用户看懂就行）
+    pub push_fallbacks: Vec<String>,
     /// addonlist.txt 写完回读到的启用条数（自建库没有这个文件 → None）
     pub addonlist_entries: Option<usize>,
     /// 回读结果是否与预期一致（自建库 → None）
@@ -798,42 +805,81 @@ pub async fn list_apply_push(
 
         let mut pushed = 0usize;
         let mut push_failed = 0usize;
+        // 实际用了什么方式 + 回退原因：跨卷硬链接会自动退成复制，
+        // 只报「设置里选的方式」会让用户以为跨卷硬链接成功了
+        let mut mode_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut fallbacks: Vec<String> = Vec::new();
+        let mut note_install = |install: &libraries::InstallResult| {
+            *mode_counts.entry(install.mode.clone()).or_insert(0) += 1;
+            if let Some(reason) = &install.fallback {
+                if fallbacks.len() < 5 {
+                    fallbacks.push(format!("{}：{reason}", install.file_name));
+                }
+            }
+        };
 
         // start 无条件发一次：前端要拿 mode / total / push 才能先把对话框画出来，
         // 等到第一次 on_bytes 才发的话，「链接模式」和「不推送」这两种情况会一直空着。
         emit("start", 0, None, 0);
 
         if push {
-            let mut carried = 0u64;
-            for (index, file) in order.iter().enumerate() {
-                emit("push", index, Some(file.clone()), carried);
-                let mut block_total = 0u64;
-                let mut last_emit = std::time::Instant::now();
-                let mut failed: Option<AppError> = None;
-                {
-                    // 每 1MB 回调一次；节流到 120ms 一发，免得几百次事件把界面刷爆
-                    let mut on_bytes = |chunk: u64| {
-                        block_total = chunk;
-                        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
-                            last_emit = std::time::Instant::now();
-                            emit("push", index, Some(file.clone()), carried + chunk);
+            if mode == "symlink" {
+                // 符号链接：整批交给子程序，只启动一次进程
+                // （以前每个文件都拉起一次 SafeRoomLink，装几十个就是几十次启动）
+                emit("push", 0, order.first().cloned(), 0);
+                let results =
+                    libraries::install_many_to_game_with(&settings, &ctx, &order, &mut |_| {});
+                for (index, (file, outcome)) in results.iter().enumerate() {
+                    match outcome {
+                        Ok(install) => {
+                            pushed += 1;
+                            note_install(install);
                         }
-                    };
-                    if let Err(err) =
-                        libraries::install_to_game_with(&settings, &ctx, file, &mut on_bytes)
+                        Err(err) => {
+                            push_failed += 1;
+                            logs::warn("library", format!("推送 {file} 失败：{err}"));
+                        }
+                    }
+                    emit("push", index + 1, Some(file.clone()), 0);
+                }
+            } else {
+                let mut carried = 0u64;
+                for (index, file) in order.iter().enumerate() {
+                    emit("push", index, Some(file.clone()), carried);
+                    let mut block_total = 0u64;
+                    let mut last_emit = std::time::Instant::now();
+                    let mut failed: Option<AppError> = None;
+                    let mut installed: Option<libraries::InstallResult> = None;
                     {
-                        failed = Some(err);
+                        // 每 1MB 回调一次；节流到 120ms 一发，免得几百次事件把界面刷爆
+                        let mut on_bytes = |chunk: u64| {
+                            block_total = chunk;
+                            if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                                last_emit = std::time::Instant::now();
+                                emit("push", index, Some(file.clone()), carried + chunk);
+                            }
+                        };
+                        match libraries::install_to_game_with(&settings, &ctx, file, &mut on_bytes)
+                        {
+                            Ok(result) => installed = Some(result),
+                            Err(err) => failed = Some(err),
+                        }
                     }
-                }
-                match failed {
-                    None => pushed += 1,
-                    Some(err) => {
-                        push_failed += 1;
-                        logs::warn("library", format!("推送 {file} 失败：{err}"));
+                    match (&installed, failed) {
+                        (Some(result), None) => {
+                            pushed += 1;
+                            note_install(result);
+                        }
+                        (_, Some(err)) => {
+                            push_failed += 1;
+                            logs::warn("library", format!("推送 {file} 失败：{err}"));
+                        }
+                        (None, None) => {}
                     }
+                    carried += block_total;
+                    emit("push", index + 1, Some(file.clone()), carried);
                 }
-                carried += block_total;
-                emit("push", index + 1, Some(file.clone()), carried);
             }
         }
 
@@ -873,6 +919,17 @@ pub async fn list_apply_push(
             ctx.enabled.lock_addonlist(true)?;
         }
 
+        let push_modes: Vec<(String, usize)> = mode_counts.into_iter().collect();
+        let mode_text = if push_modes.is_empty() {
+            "—".to_string()
+        } else {
+            push_modes
+                .iter()
+                .map(|(m, n)| format!("{m} {n}"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+
         let result = ApplyListResult {
             name: list.name.clone(),
             enabled,
@@ -884,6 +941,8 @@ pub async fn list_apply_push(
             locked: ctx.enabled.addonlist_locked(),
             pushed,
             push_failed,
+            push_modes: push_modes.clone(),
+            push_fallbacks: fallbacks.clone(),
             addonlist_entries,
             addonlist_ok,
             addonlist_note,
@@ -893,13 +952,14 @@ pub async fn list_apply_push(
         logs::cmd(
             "library",
             format!(
-                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}）· addonlist {}",
+                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}·实际方式 {}）· addonlist {}",
                 result.name,
                 enabled,
                 disabled,
                 missing,
                 pushed,
                 push_failed,
+                mode_text,
                 match addonlist_entries {
                     Some(n) if addonlist_ok == Some(true) => format!("写入 {n} 条（回读校验通过）"),
                     Some(n) => format!("只回读到 {n} 条（校验未通过）"),

@@ -561,6 +561,15 @@ export interface ApplyListResult {
   /** 推送失败的个数 */
   pushFailed: number;
   /**
+   * **实际**用的安装方式统计：方式 → 个数。
+   *
+   * 不能只报「设置里选的方式」—— 硬链接跨卷建不起来时会自动回退复制，
+   * 界面上还写着「硬链接」就成了误导。
+   */
+  pushModes: [string, number][];
+  /** 回退成别的方式的说明（最多几条） */
+  pushFallbacks: string[];
+  /**
    * 写完 addonlist.txt 后回读到的启用条数。
    *
    * `null` = 自建库没有这个文件（只写了库内状态），不是失败。

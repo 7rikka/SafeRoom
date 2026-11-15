@@ -13,7 +13,13 @@
 //!   4. 数量封顶，先全部校验再动手，校验不过则一个都不建（避免半成品）。
 //!
 //! 输出：每建好一个就往 stdout 打一行 JSON（`{"type":"ok","done":1,"total":N}`），
-//! 主程序据此把进度显示到界面上。退出码：0 成功，2 请求非法，3 建链接失败。
+//! 主程序据此把进度显示到界面上。批量时某一条建失败不影响其余 —— 失败的那条打
+//! `{"type":"item-error","index":i,"message":...}`，最后再打一行汇总
+//! `{"type":"done","done":S,"total":N,"failed":F}`。
+//! 退出码：0 全部成功，2 请求非法，3 有条目失败（其余已建好）。
+//!
+//! 请求本身**一次可以带一整批**（`items` 数组）：主程序装一整份清单时只启动
+//! 一次子进程，而不是每个文件启动一次。
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -72,13 +78,45 @@ fn main() {
     }
 
     let total = pairs.len();
+    let mut failed: Vec<(usize, String)> = Vec::new();
     for (index, (src, dst)) in pairs.iter().enumerate() {
-        if let Err(err) = link(src, dst) {
-            fail(3, &format!("{} → {} 失败：{err}", src.display(), dst.display()));
+        match link(src, dst) {
+            Ok(()) => {
+                let line = serde_json::json!({ "type": "ok", "done": index + 1, "total": total });
+                println!("{line}");
+                let _ = std::io::stdout().flush();
+            }
+            Err(err) => {
+                // 一条失败不该让整批白干：记下来，剩下的继续建
+                let message = format!("{} → {} 失败：{err}", src.display(), dst.display());
+                let line = serde_json::json!({
+                    "type": "item-error",
+                    "index": index,
+                    "message": message,
+                });
+                println!("{line}");
+                let _ = std::io::stdout().flush();
+                failed.push((index, message));
+            }
         }
-        let line = serde_json::json!({ "type": "ok", "done": index + 1, "total": total });
-        println!("{line}");
-        let _ = std::io::stdout().flush();
+    }
+
+    // 汇总：主程序据此知道哪些成功了、哪些要自己回退复制
+    let done = total - failed.len();
+    let summary = serde_json::json!({
+        "type": "done",
+        "done": done,
+        "total": total,
+        "failed": failed.len(),
+    });
+    println!("{summary}");
+    let _ = std::io::stdout().flush();
+
+    if !failed.is_empty() {
+        let _ = std::io::stderr().write_all(
+            format!("{} 条链接失败", failed.len()).as_bytes(),
+        );
+        std::process::exit(3);
     }
 }
 
