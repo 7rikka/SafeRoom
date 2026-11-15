@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import qrcode from "qrcode-generator";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
@@ -7,7 +7,7 @@ import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask } from "@/composables/useConfirm";
 import { useApplyList } from "@/composables/useApplyList";
 import { useConflicts } from "@/composables/useConflicts";
-import { useLibrary } from "@/composables/useLibrary";
+import { activeTags, useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { decodeShare, encodeShare } from "@/modlist";
 import { translateTag } from "@/tags";
@@ -47,11 +47,18 @@ const pickQuery = ref("");
 const picked = ref<Set<string>>(new Set());
 /** 「添加 MOD」候选列表的标签筛选（与库页面一样：命中任一即显示） */
 const pickTags = ref<string[]>([]);
+/** 清单内容自身的标签筛选（同样的判定、同样的控件） */
+const listTags = ref<string[]>([]);
 
 const importCode = ref("");
 const importError = ref("");
 
 const selected = computed(() => lists.value.find((l) => l.id === selectedId.value) ?? null);
+
+/** 换清单就把上一轮的标签筛选清掉（标签是按内容算的，换一本就不适用了） */
+watch(selectedId, () => {
+  listTags.value = [];
+});
 
 /** 库内文件名（小写）→ 用来判断清单里的条目还在不在 */
 const existing = computed(() => {
@@ -80,6 +87,70 @@ function isMissing(item: ListItem): boolean {
   return !existing.value.has(item.file.replace(/\\/g, "/").toLowerCase());
 }
 
+/**
+ * 清单条目 → 库里对应的 MOD。
+ *
+ * 清单只存「引用」（文件名 + 工坊 id），标签得从库里反查回来。
+ * 优先按工坊 id（同一个 MOD 在游戏库和自建库文件名不一样），
+ * 找不到再按文件名。
+ */
+function modOfItem(item: ListItem): ModEntry | undefined {
+  if (item.workshopId) {
+    const byId = existingById.value.get(item.workshopId);
+    if (byId) return byId;
+  }
+  return existing.value.get(item.file.replace(/\\/g, "/").toLowerCase());
+}
+
+/** 清单里出现过的全部标签（按当前标签来源算） */
+const listTagSet = computed<string[]>(() => {
+  const set = new Set<string>();
+  for (const item of selected.value?.mods ?? []) {
+    const mod = modOfItem(item);
+    if (!mod) continue;
+    for (const tag of activeTags(mod)) set.add(tag);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
+});
+
+/** 标签 → 清单内的条目数 */
+const listTagCounts = computed<Record<string, number>>(() => {
+  const map: Record<string, number> = {};
+  for (const item of selected.value?.mods ?? []) {
+    const mod = modOfItem(item);
+    if (!mod) continue;
+    for (const tag of activeTags(mod)) map[tag] = (map[tag] ?? 0) + 1;
+  }
+  return map;
+});
+
+/** 一组标签命中「任一即可」的条目数（浮层里分类头的合计） */
+function listTagCountOf(list: string[]): number {
+  const set = new Set(list);
+  return (selected.value?.mods ?? []).filter((item) => {
+    const mod = modOfItem(item);
+    return mod ? activeTags(mod).some((tag) => set.has(tag)) : false;
+  }).length;
+}
+
+/**
+ * 清单内容按标签筛出来的条目（没选标签就是全部）。
+ *
+ * 带着**清单里的原始下标**一起返回 —— 清单支持拖拽排序，拖拽用的是
+ * `selected.mods` 里的位置，筛完再拖要是拿筛选后的下标就会排错位。
+ */
+const visibleItems = computed<{ item: ListItem; index: number }[]>(() => {
+  const items = selected.value?.mods ?? [];
+  const tags = listTags.value;
+  return items
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => {
+      if (!tags.length) return true;
+      const mod = modOfItem(item);
+      return mod ? tags.some((tag) => activeTags(mod).includes(tag)) : false;
+    });
+});
+
 const missingItems = computed(() => (selected.value?.mods ?? []).filter(isMissing));
 const missingCount = computed(() => missingItems.value.length);
 
@@ -89,9 +160,20 @@ const pickable = computed(() => {
   const tags = pickTags.value;
   return props.mods.filter((mod) => {
     if (inList.has(mod.fileName.toLowerCase())) return false;
-    if (tags.length && !tags.some((tag) => (mod.tags ?? []).includes(tag))) return false;
+    // 标签判定和库页面共用 activeTags：设置里切到「内容标签」时，
+    // 这里也按内容标签筛，不会跟库页面对不上
+    if (tags.length && !tags.some((tag) => activeTags(mod).includes(tag))) return false;
     if (!query) return true;
-    const hay = `${displayName(mod)} ${mod.fileName} ${mod.author ?? ""}`.toLowerCase();
+    // 搜索范围跟库页面一致：名称 / 文件名 / 作者 / 标签都算
+    const hay = [
+      displayName(mod),
+      mod.fileName,
+      mod.author ?? "",
+      ...(mod.tags ?? []),
+      ...(mod.contentTags ?? []),
+    ]
+      .join(" ")
+      .toLowerCase();
     return hay.includes(query);
   });
 });
@@ -99,7 +181,7 @@ const pickable = computed(() => {
 /** 库内出现过的全部标签（原始英文值），喂给筛选浮层 */
 const allTags = computed<string[]>(() => {
   const set = new Set<string>();
-  for (const mod of props.mods) for (const tag of mod.tags ?? []) set.add(tag);
+  for (const mod of props.mods) for (const tag of activeTags(mod)) set.add(tag);
   return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
 });
 
@@ -107,7 +189,7 @@ const allTags = computed<string[]>(() => {
 const tagCounts = computed<Record<string, number>>(() => {
   const map: Record<string, number> = {};
   for (const mod of props.mods) {
-    for (const tag of mod.tags ?? []) map[tag] = (map[tag] ?? 0) + 1;
+    for (const tag of activeTags(mod)) map[tag] = (map[tag] ?? 0) + 1;
   }
   return map;
 });
@@ -115,12 +197,19 @@ const tagCounts = computed<Record<string, number>>(() => {
 /** 一组标签命中「任一即可」的 mod 数（浮层里分类头的合计） */
 function tagCountOf(list: string[]): number {
   const set = new Set(list);
-  return props.mods.filter((mod) => (mod.tags ?? []).some((tag) => set.has(tag))).length;
+  return props.mods.filter((mod) => activeTags(mod).some((tag) => set.has(tag))).length;
 }
 
 function labelOf(tag: string): string {
   return translateTag(tag, tagLang.value);
 }
+
+/** 搜索框提示：和库页面一样，选了标签就说明是在筛选范围内搜 */
+const pickSearchHint = computed(() =>
+  pickTags.value.length
+    ? `在 ${pickTags.value.length} 个标签筛选内搜索…`
+    : "搜索名称 / 作者 / 标签…",
+);
 
 function removePickTag(tag: string) {
   pickTags.value = pickTags.value.filter((t) => t !== tag);
@@ -128,6 +217,14 @@ function removePickTag(tag: string) {
 
 function clearPickTags() {
   pickTags.value = [];
+}
+
+function removeListTag(tag: string) {
+  listTags.value = listTags.value.filter((t) => t !== tag);
+}
+
+function clearListTags() {
+  listTags.value = [];
 }
 
 /** 进「添加 MOD」时把上一轮的勾选与筛选清掉，免得看着像是没数据 */
@@ -679,31 +776,65 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   · 清单只是引用，移除条目不会删除库里的文件
                 </div>
 
+                <!-- 标签筛选：与库页面同一个浮层、同一套判定（命中任一即可） -->
+                <div v-if="selected.mods.length" class="pick-bar list-bar">
+                  <TagFilterPopover
+                    :tags="listTagSet"
+                    :selected="listTags"
+                    :counts="listTagCounts"
+                    :count-of="listTagCountOf"
+                    :lang="tagLang"
+                    :z-index="90"
+                    @update="(next) => (listTags = next)"
+                  />
+                  <span v-if="listTags.length" class="list-filter-note">
+                    筛出 {{ visibleItems.length }} / {{ selected.mods.length }} 个
+                  </span>
+                </div>
+
+                <div v-if="listTags.length" class="pick-tags">
+                  <span class="pick-tags-label">标签</span>
+                  <button
+                    v-for="tag in listTags"
+                    :key="tag"
+                    class="tag-chip"
+                    :title="`移除「${labelOf(tag)}」筛选`"
+                    @click="removeListTag(tag)"
+                  >
+                    {{ labelOf(tag) }}
+                    <Icon name="x" :size="10" />
+                  </button>
+                  <button class="link" @click="clearListTags()">清空</button>
+                </div>
+
                 <div v-if="!selected.mods.length" class="pane-empty">
                   这个清单还是空的。点右上角「添加 MOD」从当前库里挑几个。
                 </div>
+                <div v-else-if="!visibleItems.length" class="pane-empty">
+                  没有符合标签筛选的条目。
+                </div>
                 <ul v-else class="items">
                   <li
-                    v-for="(item, idx) in selected.mods"
-                    :key="item.file"
+                    v-for="v in visibleItems"
+                    :key="v.item.file"
                     class="item"
-                    :class="{ dragging: dragIndex === idx, 'drop-target': dragOverIndex === idx }"
+                    :class="{ dragging: dragIndex === v.index, 'drop-target': dragOverIndex === v.index }"
                     draggable="true"
-                    @dragstart="onItemDragStart(idx)"
-                    @dragover="onItemDragOver(idx, $event)"
+                    @dragstart="onItemDragStart(v.index)"
+                    @dragover="onItemDragOver(v.index, $event)"
                     @dragend="dragIndex = null"
-                    @drop="onItemDrop(idx)"
+                    @drop="onItemDrop(v.index)"
                   >
-                    <span class="rank">{{ idx + 1 }}</span>
+                    <span class="rank">{{ v.index + 1 }}</span>
                     <div class="item-main">
-                      <span class="item-title">{{ titleOf(item) }}</span>
-                      <span class="item-file">{{ item.file }}</span>
+                      <span class="item-title">{{ titleOf(v.item) }}</span>
+                      <span class="item-file">{{ v.item.file }}</span>
                     </div>
-                    <span v-if="item.workshopId" class="chip workshop">WORKSHOP</span>
-                    <span v-if="isMissing(item)" class="chip missing" title="库里还没有这个 MOD">
+                    <span v-if="v.item.workshopId" class="chip workshop">WORKSHOP</span>
+                    <span v-if="isMissing(v.item)" class="chip missing" title="库里还没有这个 MOD">
                       未下载
                     </span>
-                    <button class="icon-btn tiny" title="从清单移除" @click="removeItem(item)">
+                    <button class="icon-btn tiny" title="从清单移除" @click="removeItem(v.item)">
                       <Icon name="x" :size="14" />
                     </button>
                   </li>
@@ -729,7 +860,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
               <div class="pick-bar">
                 <div class="search">
                   <Icon name="search" :size="14" />
-                  <input v-model="pickQuery" placeholder="搜索名称 / 文件名 / 作者" />
+                  <input v-model="pickQuery" :placeholder="pickSearchHint" />
                 </div>
                 <TagFilterPopover
                   :tags="allTags"
@@ -782,11 +913,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     <span class="item-title">{{ displayName(mod) }}</span>
                     <span class="item-file">{{ mod.fileName }}</span>
                   </div>
-                  <span v-for="tag in (mod.tags ?? []).slice(0, 2)" :key="tag" class="chip tag">
+                  <span v-for="tag in activeTags(mod).slice(0, 2)" :key="tag" class="chip tag">
                     {{ labelOf(tag) }}
                   </span>
-                  <span v-if="(mod.tags ?? []).length > 2" class="chip tag">
-                    +{{ mod.tags.length - 2 }}
+                  <span v-if="activeTags(mod).length > 2" class="chip tag">
+                    +{{ activeTags(mod).length - 2 }}
                   </span>
                   <span v-if="mod.workshopId" class="chip workshop">WORKSHOP</span>
                 </li>
@@ -1222,6 +1353,17 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+/* 清单内容区的筛选条：左边是标签浮层，右边说明筛出几个 */
+.list-bar {
+  justify-content: flex-start;
+  margin-top: 10px;
+}
+
+.list-filter-note {
+  font-size: 11.5px;
+  color: var(--text-dim);
 }
 
 /* 已选标签：浮层里选完得能看见选了啥，也方便一个个摘掉 */

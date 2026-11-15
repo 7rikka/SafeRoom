@@ -130,8 +130,11 @@ function originalTitle(mod: ModEntry): string {
  *
  * 两套标签后端都算、都留着（内容标签在扫描时顺手算），这里只按设置挑一套
  * 给列表显示和筛选用——所以切换来源不需要重新扫描。
+ *
+ * **库页面、清单弹窗都要用这一个判定**（清单里那份以前自己写死 `mod.tags`，
+ * 于是设置里切到「内容标签」时清单还是按工坊标签筛，两边对不上）。
  */
-function activeTags(mod: ModEntry): string[] {
+export function activeTags(mod: ModEntry): string[] {
   return tagSource.value === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
 }
 
@@ -1276,6 +1279,7 @@ export function useLibrary() {
     sort,
     tagFilter,
     allTags,
+    activeTags,
     tagLang,
     tagSource,
     namePriority,

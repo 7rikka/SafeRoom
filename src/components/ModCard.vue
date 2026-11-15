@@ -54,7 +54,7 @@ function onDragStart(event: DragEvent) {
   event.dataTransfer.setData("text/plain", props.mod.fileName);
 }
 
-const { activeId, displayTitle, tagLang } = useLibrary();
+const { activeId, displayTitle, tagLang, activeTags } = useLibrary();
 
 const image = ref<string | null>(null);
 const loadingImage = ref(false);
@@ -73,9 +73,13 @@ const author = computed(() => {
   return /^\d+\.vpk$/i.test(base) ? "" : base;
 });
 
-/** 标签：跟着设置里的「标签语言」走，和表格视图 / 详情抽屉同一套翻译表 */
+/**
+ * 标签：跟着设置里的「标签语言」和「标签来源」走，
+ * 和表格视图 / 清单弹窗同一套判定（以前这里写死 `mod.tags`，
+ * 切到内容标签时卡片视图会跟表格对不上）。
+ */
 const tags = computed(() =>
-  (props.mod.tags ?? [])
+  activeTags(props.mod)
     .filter((raw) => raw !== IMPORT_TAG)
     .slice(0, 3)
     .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
