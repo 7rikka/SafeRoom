@@ -134,7 +134,10 @@ const boardRows = computed<BoardRow[]>(() => {
   // 画的顺序就是加载顺序：横条从上到下逐行变短
   idxs.sort((a, b) => (r.mods[a]?.rank ?? 0) - (r.mods[b]?.rank ?? 0));
   const n = idxs.length;
-  const step = n > 1 ? 78 / (n - 1) : 0;
+  // 只会变短，但别压成小方块：22% 时横条里只剩几个字符，路径看不到。
+  // 40% 下限 + 平缓的步进，最长最短都还装得下一段路径。
+  const floor = 40;
+  const step = n > 1 ? (100 - floor) / (n - 1) : 0;
 
   return idxs.map((idx, i) => {
     const mod = modOf(idx);
@@ -147,7 +150,7 @@ const boardRows = computed<BoardRow[]>(() => {
       note: mod.lost > 0 ? `被 ${covered} 处覆盖` : `占住 ${mod.won} 条路径`,
       paths,
       invalid: mod.lost > 0,
-      width: Math.max(100 - i * step, 22),
+      width: Math.max(100 - i * step, floor),
     };
   });
 });
@@ -169,6 +172,8 @@ interface BoardLink {
   to: number;
   count: number;
   samples: string[];
+  /** 被略去的冲突：撞在更晚加载的行上，不画（见 `links`） */
+  dropped: number;
 }
 
 const rowIndexOf = computed(() => {
@@ -181,15 +186,30 @@ const links = computed<BoardLink[]>(() => {
   const r = report.value;
   if (!r) return [];
   const pos = rowIndexOf.value;
-  const out: BoardLink[] = [];
+  // 一行可能同时被**好几个**更早加载的 MOD 覆盖（图上就是分叉）。全画出来走廊
+  // 会挤成一团，还看不出主因：路径最终只能被最早那个占住，后面那些覆盖者相对
+  // 它也只是「被覆盖者」。所以每行只留与**最先加载**（`to` 下标最小，行已按
+  // rank 排过）那个的连线，其余只记条数，悬浮时提一句。
+  const best = new Map<number, BoardLink>();
   for (const p of r.pairs as ConflictPair[]) {
     const from = pos.get(p.loser);
     const to = pos.get(p.winner);
     // 两端都画出来了才连线，否则箭头会指向图外的行
     if (from === undefined || to === undefined || from === to) continue;
-    out.push({ from, to, count: p.count, samples: p.samples });
+    const cur = best.get(from);
+    if (!cur) {
+      best.set(from, { from, to, count: p.count, samples: p.samples, dropped: 0 });
+    } else if (to < cur.to) {
+      // 更早加载的一条顶上来，原来那条的路径数也算进「略去」
+      cur.dropped += cur.count;
+      cur.to = to;
+      cur.count = p.count;
+      cur.samples = p.samples;
+    } else {
+      cur.dropped += p.count;
+    }
   }
-  return out;
+  return [...best.values()];
 });
 
 /* ---------------- 关系图：几何与绘制 ---------------- */
@@ -499,6 +519,8 @@ function drawLinks() {
       // 同一张原版资源）。标题按**路径条数**说，明细里把路径都列出来，
       // 只列第一条再写个「共 2 条」会让人以为漏了东西。
       const total = g.branches.reduce((n, b) => n + b.link.count, 0);
+      /** 画不下（撞在更晚加载的行上）的路径数 */
+      const dropped = g.branches.reduce((n, b) => n + b.link.dropped, 0);
       const items: TipItem[] = [];
       for (const b of g.branches) {
         const to = boardRows.value[b.link.to];
@@ -513,6 +535,9 @@ function drawLinks() {
       showTip(e as MouseEvent, {
         title: `#${row?.rank ?? "?"} ${row?.title ?? ""} 引出的 ${total} 条冲突路径`,
         items,
+        foot: dropped
+          ? `另有 ${dropped} 条路径也与更晚加载的 MOD 冲突，图上只保留最先加载的那条`
+          : undefined,
       });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
@@ -734,8 +759,9 @@ watch(visible, (on) => {
                 </div>
                 <p class="card-hint">
                   横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
-                  每一行只引出一根主线：从横条末端向右进走廊，上行途中分叉；多个冲突指向同一行时，
-                  只在末端汇聚成一个箭头。悬浮连线看冲突的文件路径，点一行只看它相关的冲突。
+                  每一行只引出一根主线，接向最先加载、且占了同名路径的那个 MOD；即使被好几个更早的
+                  MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。
+                  悬浮连线看冲突的文件路径，点一行只看它相关的冲突。
                 </p>
 
                 <div ref="boardEl" class="board" @mouseleave="tip = null">
@@ -1171,7 +1197,8 @@ watch(visible, (on) => {
 /* 关系图本体 */
 .board {
   position: relative;
-  padding-right: 210px;
+  /* 右侧走廊：给连线留出折返的空间。太宽横条就短，路径文字看不全，170 是折中 */
+  padding-right: 170px;
 }
 
 .row {
