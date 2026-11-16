@@ -180,6 +180,51 @@ const relatedIdxs = computed<Set<number> | null>(() => {
   return set;
 });
 
+/**
+ * 聚焦那一行的结论：谁占住了它、它又盖住了谁。
+ *
+ * 之前点一行是把无关的行压到 0.35 透明度，看着就像「只剩它和它的上下家」，
+ * 用户以为别的行没了。所以改成：行全都留着（无关的只是淡一点点），把它跟谁
+ * 冲突写在这一行文字里，看图的人不用去猜。
+ */
+const focusInfo = computed(() => {
+  const r = report.value;
+  const f = focus.value;
+  if (!r || f === null) return null;
+  /** 更早加载、占住了同一批路径的（= 这一行失效的原因） */
+  const coveredBy = new Map<number, number>();
+  /** 被这一行盖住的更晚加载的 */
+  const covers = new Map<number, number>();
+  let coveredPaths = 0;
+  for (const p of r.pairs) {
+    if (p.loser === f) {
+      coveredBy.set(p.winner, (coveredBy.get(p.winner) ?? 0) + p.count);
+      coveredPaths += p.count;
+    } else if (p.winner === f) {
+      covers.set(p.loser, (covers.get(p.loser) ?? 0) + p.count);
+    }
+  }
+  const nameOf = (idx: number) => `#${modOf(idx).rank} ${clip(modOf(idx).title, 18)}`;
+  const join = (m: Map<number, number>) =>
+    [...m.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([idx]) => nameOf(idx))
+      .join("、");
+  let coverPaths = 0;
+  for (const n of covers.values()) coverPaths += n;
+  const self = modOf(f);
+  return {
+    rank: self.rank,
+    title: self.title,
+    coveredByText: join(coveredBy),
+    coveredByCount: coveredBy.size,
+    coveredPaths,
+    coversText: join(covers),
+    coversCount: covers.size,
+    coverPaths,
+  };
+});
+
 /* ---------------- 关系图：连线 ---------------- */
 
 interface BoardLink {
@@ -869,17 +914,31 @@ watch(visible, (on) => {
                     <span class="legend-item"><i class="chip solid" />有效（权威）</span>
                     <span class="legend-item"><i class="chip dead" />无效（被覆盖）</span>
                     <span class="legend-item"><i class="chip line" />冲突主线</span>
-                    <button v-if="focus !== null" class="link-btn" @click="focus = null">
-                      清除聚焦
-                    </button>
                   </div>
                 </div>
                 <p class="card-hint">
                   横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
                   每一行只引出一根主线，接向最先加载、且占了同名路径的那个 MOD；即使被好几个更早的
                   MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。<br />
-                  点一行＝只看它相关的冲突：无关的行与线压暗，**行的数量不会变**。悬浮连线看冲突的文件路径。
+                  点一行＝高亮它相关的冲突：<b>所有行都还在</b>，无关的行只是变淡，图上方那行字写清它和谁冲突。悬浮连线看冲突的文件路径。
                 </p>
+
+                <!-- 聚焦结论：点一行后，这里直接说清它和谁冲突（不靠压暗别的行来表达） -->
+                <div v-if="focusInfo" class="focus-strip">
+                  <Icon name="info" :size="13" class="focus-icon" />
+                  <div class="focus-text">
+                    <b>#{{ focusInfo.rank }} {{ focusInfo.title }}</b>
+                    <template v-if="focusInfo.coveredByCount">
+                      被更早加载的 {{ focusInfo.coveredByText }} 占住 {{ focusInfo.coveredPaths }} 条路径
+                      （{{ focusInfo.coveredByCount }} 个 MOD）
+                    </template>
+                    <template v-else>没有更早加载的 MOD 跟它抢路径</template>
+                    <template v-if="focusInfo.coversCount">
+                      · 它盖住 {{ focusInfo.coversText }} 共 {{ focusInfo.coverPaths }} 条
+                    </template>
+                  </div>
+                  <button class="link-btn" @click="focus = null">清除聚焦</button>
+                </div>
 
                 <div ref="boardEl" class="board" @mouseleave="tip = null">
                   <div
@@ -888,6 +947,10 @@ watch(visible, (on) => {
                     class="row"
                     :class="{
                       focused: focus === row.idx,
+                      related:
+                        relatedIdxs !== null &&
+                        relatedIdxs.has(row.idx) &&
+                        focus !== row.idx,
                       dim: relatedIdxs !== null && !relatedIdxs.has(row.idx),
                     }"
                     @click="focusRow(row.idx)"
@@ -1145,6 +1208,47 @@ watch(visible, (on) => {
   line-height: 1.75;
 }
 
+.card-hint b {
+  color: var(--text-2);
+}
+
+/* 聚焦结论条 */
+.focus-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+
+.focus-icon {
+  margin-top: 2px;
+  color: var(--info-text);
+}
+
+.focus-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.focus-text b {
+  color: var(--text);
+  font-weight: 650;
+  margin-right: 4px;
+}
+
+.focus-strip .link-btn {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  white-space: nowrap;
+}
+
 /* KPI */
 .kpis {
   display: grid;
@@ -1329,11 +1433,31 @@ watch(visible, (on) => {
   padding: 6px 0;
   position: relative;
   cursor: pointer;
-  transition: opacity 0.15s ease;
 }
 
-.row.dim {
-  opacity: 0.35;
+/*
+ * 无关的行不是「藏起来」：文字照旧能读，只是横条退到后面去。
+ * 之前整行压到 0.35，看着就像只剩它和它的上下家，用户以为数据没了。
+ */
+.row.dim .bar {
+  opacity: 0.4;
+}
+
+.row.dim .src {
+  color: var(--text-3);
+}
+
+.row.related .src {
+  color: var(--text);
+}
+
+.row.related .bar {
+  box-shadow: 0 0 0 1.5px var(--accent-ring);
+}
+
+.row.focused .src {
+  color: var(--text);
+  font-weight: 650;
 }
 
 .row.focused .bar {
@@ -1387,7 +1511,7 @@ watch(visible, (on) => {
   gap: 8px;
   padding: 0 10px;
   overflow: hidden;
-  transition: filter 0.15s ease, box-shadow 0.15s ease;
+  transition: filter 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
 }
 
 .bar.alive {
