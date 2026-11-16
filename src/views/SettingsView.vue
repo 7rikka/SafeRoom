@@ -1134,7 +1134,7 @@ async function onLaunchGame() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="shield" :size="16" />
+            <Icon name="verify" :size="16" />
             <h2>MOD 校验</h2>
           </div>
           <span v-if="verifyRunning" class="chip on">校验中</span>
@@ -1152,7 +1152,7 @@ async function onLaunchGame() {
                 :title="activeLibrary ? `校验「${activeLibrary.name}」里的全部 MOD` : '先选一个库'"
                 @click="onVerifyAll"
               >
-                <Icon name="shield" :size="14" />
+                <Icon name="verify" :size="14" />
                 {{ verifyRunning ? "校验中…" : "校验全部 MOD" }}
               </button>
               <button
@@ -1228,7 +1228,7 @@ async function onLaunchGame() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="store" :size="16" />
+            <Icon name="proxy" :size="16" />
             <h2>网络代理（工坊解析）</h2>
           </div>
           <span class="status" :class="effectiveProxy ? 'ok' : 'bad'">
@@ -1356,7 +1356,7 @@ async function onLaunchGame() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="server" :size="16" />
+            <Icon name="servers" :size="16" />
             <h2>服务器搜索</h2>
           </div>
           <span class="status" :class="serverViaProxy ? 'ok' : ''">
@@ -1395,7 +1395,7 @@ async function onLaunchGame() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="download" :size="16" />
+            <Icon name="update" :size="16" />
             <h2>在线更新</h2>
           </div>
           <span class="status" :class="updatePrefs.autoCheck ? 'ok' : ''">
@@ -1701,7 +1701,7 @@ async function onLaunchGame() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="external" :size="16" />
+            <Icon name="link" :size="16" />
             <h2>浏览器扩展联动</h2>
           </div>
           <span class="status" :class="deeplinkReady ? 'ok' : ''">
@@ -1932,7 +1932,7 @@ async function onLaunchGame() {
       <div class="card panel">
         <div class="panel-head">
           <div class="panel-title">
-            <Icon name="box" :size="16" />
+            <Icon name="file" :size="16" />
             <h2>文件与数据</h2>
           </div>
         </div>

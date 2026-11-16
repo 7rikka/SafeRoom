@@ -853,7 +853,7 @@ watch(visible, (on) => {
         <header class="head">
           <div class="head-main">
             <h2 class="title">
-              <Icon name="alert" :size="16" class="title-icon" />
+              <Icon name="conflict" :size="16" class="title-icon" />
               路径冲突检测
               <span class="tag">先加载优先</span>
             </h2>

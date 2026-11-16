@@ -4,6 +4,7 @@ import type { CSSProperties } from "vue";
 import { api, toMessage } from "@/api";
 import DescText from "@/components/DescText.vue";
 import Icon from "@/components/Icon.vue";
+import type { IconName } from "@/components/icon-paths";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
@@ -304,6 +305,22 @@ const contentTags = computed(() =>
 const isContentTag = computed(() => tagSource.value === "content");
 const shownTags = computed(() => (isContentTag.value ? contentTags.value : tags.value));
 
+/**
+ * 内容标签按类别配图标：一个「音效包」和一个「地图包」长得很不一样，
+ * 全挂打包盒等于没挂。判断用翻译后的中文，因为内容标签本身就是中文、
+ * 工坊标签翻过来也是这几个词。
+ */
+function tagIcon(label: string): IconName {
+  if (label.startsWith("地图") || label.startsWith("战役")) return "map";
+  if (label.includes("模型")) return "model";
+  if (label.includes("音效") || label.includes("语音") || label.includes("音乐")) return "audio";
+  if (label.includes("角色")) return "user";
+  if (label.includes("喷漆")) return "spray";
+  if (label.includes("贴图")) return "image";
+  if (label.includes("服务器")) return "servers";
+  return "package";
+}
+
 /** 工坊体积：和本地一样就没什么可说，省掉那行重复的小字 */
 const workshopSize = computed(() => {
   const remote = wsMeta.value?.fileSize ?? 0;
@@ -603,7 +620,7 @@ watch(
                 :title="mod.workshopId ? '去工坊解析页看这一条' : '这个 MOD 没记下工坊 id'"
                 @click="openWorkshop"
               >
-                <Icon name="store" :size="11" />
+                <Icon name="workshop" :size="11" />
                 工坊{{ mod.workshopId ? ` #${mod.workshopId}` : "" }}
               </button>
               <span v-if="mod.version" class="chip">v{{ mod.version }}</span>
@@ -688,7 +705,7 @@ watch(
                   class="tag"
                   :title="tag.raw"
                 >
-                  <Icon :name="isContentTag ? 'package' : 'tag'" :size="10" />{{ tag.label }}
+                  <Icon :name="isContentTag ? tagIcon(tag.label) : 'tag'" :size="10" />{{ tag.label }}
                 </span>
               </div>
             </section>
@@ -956,7 +973,7 @@ watch(
         <!-- 文件固定贴在底部：它属于「这条 MOD 在磁盘上是什么」，不跟着内容一起滚走。
              绝对路径不上屏（太长、也没人读），要的话在「拆包分析」里看分析结果。 -->
         <div class="file-bar">
-          <Icon name="box" :size="13" />
+          <Icon name="vpk" :size="13" />
           <span class="mono ellipsis">{{ mod.fileName }}</span>
           <button
             class="mini-btn"
@@ -970,7 +987,7 @@ watch(
             title="在「工具箱 → VPK 工具」里打开这个包"
             @click="emit('open-vpk', mod.absPath)"
           >
-            <Icon name="box" :size="11" /> 在 VPK 工具里预览
+            <Icon name="vpk" :size="11" /> 在 VPK 工具里预览
           </button>
         </div>
 

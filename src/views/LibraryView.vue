@@ -1296,7 +1296,7 @@ async function onDelete(mod: ModEntry) {
           :disabled="checkingUpdates"
           @click="checkUpdates()"
         >
-          <Icon name="refresh" :size="13" />
+          <Icon name="update" :size="13" />
           {{
             checkingUpdates
               ? "检查中…"
@@ -1316,7 +1316,7 @@ async function onDelete(mod: ModEntry) {
         </button>
 
         <button class="btn btn-sm" title="MOD 清单：把常一起用的 MOD 归到一块，可分享" @click="showLists = true">
-          <Icon name="list" :size="13" />
+          <Icon name="lists" :size="13" />
           清单
         </button>
 
@@ -1332,7 +1332,7 @@ async function onDelete(mod: ModEntry) {
           "
           @click="checkConflicts()"
         >
-          <Icon name="alert" :size="13" />
+          <Icon name="conflict" :size="13" />
           {{
             conflictsRunning
               ? "检测中…"
@@ -1547,7 +1547,7 @@ async function onDelete(mod: ModEntry) {
 
         <!-- 空列表 -->
         <div v-else class="empty card fade-up">
-          <div class="empty-mark subtle"><Icon name="box" :size="26" /></div>
+          <div class="empty-mark subtle"><Icon name="library" :size="26" /></div>
           <h3>{{ activeFolderName ? `「${activeFolderName}」里还没有 MOD` : emptyTitle }}</h3>
           <template v-if="query.trim() || tagFilter.length">
             <p class="muted">换个关键词，或清掉标签筛选再试。</p>

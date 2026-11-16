@@ -213,14 +213,14 @@ async function copy() {
 
       <footer v-if="entry?.text" class="foot">
         <button class="btn btn-ghost btn-sm" @click="copy">
-          <Icon name="box" :size="13" /> 复制内容
+          <Icon name="copy" :size="13" /> 复制内容
         </button>
         <button
           v-if="entry.kind === 'kv' && entry.kv.length"
           class="btn btn-ghost btn-sm"
           @click="copyJson"
         >
-          <Icon name="box" :size="13" /> 复制 JSON
+          <Icon name="copy" :size="13" /> 复制 JSON
         </button>
       </footer>
     </aside>

@@ -154,7 +154,7 @@ async function copyAddr() {
     <aside v-if="detail || loading" class="drawer" role="dialog">
       <header class="head">
         <div class="title">
-          <Icon name="server" :size="15" />
+          <Icon name="servers" :size="15" />
           <strong>{{ info?.name || "读取中…" }}</strong>
         </div>
         <button class="icon-btn" title="关闭" @click="emit('close')">

@@ -54,15 +54,15 @@ const vtfSource = ref<VtfSource | null>(null);
 const TABS: {
   key: Tab;
   label: string;
-  icon: "image" | "package" | "layers" | "crosshair" | "user" | "server";
+  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers";
   hint: string;
 }[] = [
-  { key: "spray", label: "喷漆制作", icon: "image", hint: "图片 → VTF + VMT → VPK" },
-  { key: "vpk", label: "VPK 工具", icon: "package", hint: "拆包 / 封包 / 结构预览" },
+  { key: "spray", label: "喷漆制作", icon: "spray", hint: "图片 → VTF + VMT → VPK" },
+  { key: "vpk", label: "VPK 工具", icon: "vpk", hint: "拆包 / 封包 / 结构预览" },
   { key: "vtf", label: "VTF 解析", icon: "layers", hint: "看头部字段、mip 链、资源目录" },
   { key: "crosshair", label: "自定义准星", icon: "crosshair", hint: "调颜色粗细，导出控制台代码" },
-  { key: "steamid", label: "SteamID", icon: "user", hint: "任意格式的 SteamID 互转" },
-  { key: "servers", label: "服务器", icon: "server", hint: "搜索、查询、直连" },
+  { key: "steamid", label: "SteamID", icon: "steamid", hint: "任意格式的 SteamID 互转" },
+  { key: "servers", label: "服务器", icon: "servers", hint: "搜索、查询、直连" },
 ];
 
 // 启动落点指定了子页签就先落那儿（只跟一次，之后用户自己点页签说了算）
@@ -3486,7 +3486,7 @@ function copyXhairAutoexec() {
         </div>
 
         <div v-else-if="!rows.length && !serverBusy && !serverError" class="empty-mini">
-          <Icon name="server" :size="22" />
+          <Icon name="servers" :size="22" />
           <p>点「搜索」拉一批 L4D2 服务器</p>
           <span class="faint">
             列表来自自建的中转接口（Steam 的 key 在那边，不用自己申请）；

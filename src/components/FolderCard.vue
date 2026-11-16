@@ -52,7 +52,7 @@ const emit = defineEmits<{
     <div class="body">
       <span class="title" :title="folder.name">{{ folder.name }}</span>
       <span class="meta">
-        <Icon name="folder" :size="11" />
+        <Icon name="groups" :size="11" />
         文件夹 · {{ count }} 个 MOD
         <template v-if="sizeBytes"> · {{ formatBytes(sizeBytes) }}</template>
       </span>

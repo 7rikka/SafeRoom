@@ -9,8 +9,8 @@ import type { IconName } from "./components/icon-paths";
  */
 export const NAV_ITEMS: { key: ViewKey; label: string; icon: IconName }[] = [
   { key: "home", label: "首页", icon: "home" },
-  { key: "library", label: "MOD 库", icon: "grid" },
-  { key: "workshop", label: "工坊", icon: "store" },
+  { key: "library", label: "MOD 库", icon: "library" },
+  { key: "workshop", label: "工坊", icon: "workshop" },
   { key: "downloads", label: "下载", icon: "download" },
   { key: "toolbox", label: "工具箱", icon: "wrench" },
   { key: "settings", label: "设置", icon: "sliders" },

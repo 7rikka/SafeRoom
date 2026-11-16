@@ -223,7 +223,7 @@ const lastScanLabel = computed(() => {
       <div class="block-head"><h3>快捷操作</h3></div>
       <div class="quick">
         <button class="quick-card" @click="emit('goto', 'workshop')">
-          <span class="quick-icon"><Icon name="store" :size="17" /></span>
+          <span class="quick-icon"><Icon name="workshop" :size="17" /></span>
           <span class="quick-text">
             <strong>从工坊下载</strong>
             <i>粘贴工坊链接，直接下到当前库</i>

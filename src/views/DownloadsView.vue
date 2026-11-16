@@ -500,7 +500,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
            它不是下载任务（没有字节流、不能暂停），所以不进队列，单独一张卡。 -->
       <section v-if="verifyVisible" class="verify card">
         <div class="verify-head">
-          <span class="verify-mark"><Icon name="shield" :size="16" /></span>
+          <span class="verify-mark"><Icon name="verify" :size="16" /></span>
           <div class="verify-title">
             <h3>全库校验</h3>
             <span class="faint ellipsis">{{ verifyVisible.libraryName }}</span>
@@ -569,7 +569,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
           在「工坊」里解析物品后点「下载到库」，任务会出现在这里
         </span>
         <button class="btn btn-primary btn-sm" @click="emit('goto', 'workshop')">
-          <Icon name="store" :size="14" /> 去工坊
+          <Icon name="workshop" :size="14" /> 去工坊
         </button>
       </div>
 
@@ -587,7 +587,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         >
           <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
             <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
-            <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
+            <span v-else class="thumb-fallback"><Icon name="vpk" :size="20" /></span>
             <span class="queue-no">#{{ queuePosition(task) }}</span>
           </div>
 
@@ -721,7 +721,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         >
           <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
             <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
-            <span v-else class="thumb-fallback"><Icon name="box" :size="20" /></span>
+            <span v-else class="thumb-fallback"><Icon name="vpk" :size="20" /></span>
             <span class="state-mark" :class="task.status">
               <Icon :name="task.status === 'done' ? 'check' : task.status === 'error' ? 'alert' : 'x'" :size="12" />
             </span>

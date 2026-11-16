@@ -843,7 +843,7 @@ function onFolderDrop(id: string, event: DragEvent) {
           </span>
           <span class="name-sub">
             <template v-if="authorOf(row.mod)">
-              <Icon name="user" :size="10" />
+              <Icon name="author" :size="10" />
               <span class="ellipsis" :title="authorOf(row.mod) || ''">{{ authorOf(row.mod) }}</span>
             </template>
             <!-- 工坊 MOD 显示「发表时间」：本地文件的修改时间会被下载/复制改掉，不能代表出品时间 -->

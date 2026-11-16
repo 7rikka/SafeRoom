@@ -649,7 +649,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
       <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="MOD 清单">
         <header class="head">
           <div class="head-title">
-            <Icon name="list" :size="16" />
+            <Icon name="lists" :size="16" />
             <strong>MOD 清单</strong>
             <span class="sub">{{ libraryName }}</span>
           </div>
@@ -747,7 +747,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       "
                       @click="checkListConflicts()"
                     >
-                      <Icon name="alert" :size="13" />
+                      <Icon name="conflict" :size="13" />
                       {{ conflictsRunning ? "检测中…" : "冲突检测" }}
                     </button>
                     <button class="btn btn-sm" :disabled="!selected.mods.length" @click="openShare">
@@ -841,7 +841,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                 </ul>
               </template>
               <div v-else class="pane-empty">
-                <Icon name="list" :size="26" />
+                <Icon name="lists" :size="26" />
                 <p>左侧选一个清单，或先新建一个。</p>
               </div>
             </template>
@@ -966,7 +966,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
               <!-- 从 Steam 合集导入：只记引用，不下载本体 -->
               <div class="import-block">
                 <h4 class="block-title">
-                  <Icon name="store" :size="14" />
+                  <Icon name="workshop" :size="14" />
                   从 Steam 工坊合集导入
                 </h4>
                 <p class="share-hint">

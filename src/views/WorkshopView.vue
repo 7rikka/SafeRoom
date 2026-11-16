@@ -720,7 +720,7 @@ function openInBrowser(id: string) {
             </button>
           </div>
         </div>
-        <span class="search-icon"><Icon name="store" :size="16" /></span>
+        <span class="search-icon"><Icon name="search" :size="16" /></span>
         <input
           v-model="input"
           class="search-input"
@@ -808,9 +808,9 @@ function openInBrowser(id: string) {
 
           <div class="chips">
             <span class="chip author" :title="authorHint(item)">
-              <Icon name="user" :size="11" />{{ authorLabel(item) }}
+              <Icon name="author" :size="11" />{{ authorLabel(item) }}
             </span>
-            <span class="chip"><Icon name="box" :size="11" />{{ formatBytes(item.fileSize) }}</span>
+            <span class="chip"><Icon name="vpk" :size="11" />{{ formatBytes(item.fileSize) }}</span>
             <span v-if="item.filename" class="chip mono">{{ item.filename }}</span>
             <span class="chip">{{ formatCount(item.subscriptions) }} 订阅</span>
             <span v-if="item.banned" class="chip danger"><Icon name="alert" :size="11" />已被封禁</span>
@@ -972,7 +972,7 @@ function openInBrowser(id: string) {
           </div>
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
-            <span class="chip"><Icon name="box" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
+            <span class="chip"><Icon name="vpk" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
             <span class="chip">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
           </div>
           <DescText v-if="colDesc" :segments="colDescSegs" :text="colDesc" />
@@ -1049,7 +1049,7 @@ function openInBrowser(id: string) {
             :alt="it.title"
             @error="markBroken(it.id)"
           />
-          <span v-else class="col-cover fallback"><Icon name="box" :size="14" /></span>
+          <span v-else class="col-cover fallback"><Icon name="vpk" :size="14" /></span>
           <span class="col-name">{{ it.title }}</span>
           <span class="col-state" :title="itemState(it).hint">{{ itemState(it).text }}</span>
           <span class="col-size mono">{{ formatBytes(it.fileSize) }}</span>
@@ -1086,7 +1086,7 @@ function openInBrowser(id: string) {
 
     <!-- 空状态 -->
     <div v-if="!item && !collection && !loading" class="empty">
-      <span class="empty-mark"><Icon name="store" :size="26" /></span>
+      <span class="empty-mark"><Icon name="workshop" :size="26" /></span>
       <p>粘贴一个工坊链接开始</p>
       <span class="faint">支持 sharedfiles / workshop / steam:// 以及纯物品 id</span>
     </div>
