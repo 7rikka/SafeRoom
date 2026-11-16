@@ -10,9 +10,11 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { SERVER_REGIONS } from "@/regions";
 import { CAMPAIGNS, normalizeMapName, officialMapOf } from "@/l4d2-maps";
+import { TOOLBOX_TABS } from "@/nav";
 import ServerBlockDialog from "@/components/ServerBlockDialog.vue";
 import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
+import SteamIdTool from "@/components/SteamIdTool.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
 import VtfInspector from "@/components/VtfInspector.vue";
 import type {
@@ -40,10 +42,10 @@ const props = defineProps<{
   /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
   active?: boolean;
   /** 启动落点指定的子页签（设置页「启动后默认打开 → 工具箱 · xxx」） */
-  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "servers";
+  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers";
 }>();
 
-type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "servers";
+type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers";
 const tab = ref<Tab>("spray");
 
 /** 「VTF 解析」当前要看的贴图（磁盘文件或 VPK 内条目，null 表示还没导入） */
@@ -52,13 +54,14 @@ const vtfSource = ref<VtfSource | null>(null);
 const TABS: {
   key: Tab;
   label: string;
-  icon: "image" | "package" | "layers" | "crosshair" | "server";
+  icon: "image" | "package" | "layers" | "crosshair" | "user" | "server";
   hint: string;
 }[] = [
   { key: "spray", label: "喷漆制作", icon: "image", hint: "图片 → VTF + VMT → VPK" },
   { key: "vpk", label: "VPK 工具", icon: "package", hint: "拆包 / 封包 / 结构预览" },
   { key: "vtf", label: "VTF 解析", icon: "layers", hint: "看头部字段、mip 链、资源目录" },
   { key: "crosshair", label: "自定义准星", icon: "crosshair", hint: "调颜色粗细，导出控制台代码" },
+  { key: "steamid", label: "SteamID", icon: "user", hint: "任意格式的 SteamID 互转" },
   { key: "servers", label: "服务器", icon: "server", hint: "搜索、查询、直连" },
 ];
 
@@ -79,8 +82,8 @@ onMounted(async () => {
   // 省得每次截图都要点系统文件对话框。
   const params = new URLSearchParams(window.location.search);
   const preset = params.get("tab");
-  if (preset === "spray" || preset === "vpk" || preset === "vtf" || preset === "crosshair" || preset === "servers") {
-    tab.value = preset;
+  if (preset && (TOOLBOX_TABS as readonly string[]).includes(preset)) {
+    tab.value = preset as Tab;
   }
   const presetVpk = params.get("vpk");
   if (presetVpk) {
@@ -3326,6 +3329,11 @@ function copyXhairAutoexec() {
     </div>
 
     <!-- ================= 服务器 ================= -->
+    <!-- ================= SteamID 转换 ================= -->
+    <div v-else-if="tab === 'steamid'" class="pane">
+      <SteamIdTool />
+    </div>
+
     <div v-else class="pane pane-server">
       <div class="card panel">
         <div class="panel-head">

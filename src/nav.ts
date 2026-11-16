@@ -22,7 +22,7 @@ export function isViewKey(value: unknown): value is ViewKey {
 }
 
 /** 工具箱的五个子页签（和 ToolboxView 的 Tab 一一对应） */
-export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "crosshair", "servers"] as const;
+export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "crosshair", "steamid", "servers"] as const;
 export type ToolboxTab = (typeof TOOLBOX_TABS)[number];
 
 /**
@@ -40,6 +40,7 @@ export const START_VIEW_OPTIONS: { key: string; label: string }[] = [
   { key: "toolbox:vpk", label: "工具箱 · VPK 工具" },
   { key: "toolbox:vtf", label: "工具箱 · VTF 解析" },
   { key: "toolbox:crosshair", label: "工具箱 · 自定义准星" },
+  { key: "toolbox:steamid", label: "工具箱 · SteamID 转换" },
   { key: "toolbox:servers", label: "工具箱 · 服务器" },
 ];
 
