@@ -316,6 +316,8 @@ let parts: Part[] = [];
 
 /* 悬浮提示：内容用 Vue 渲染，位置跟鼠标走 */
 interface TipItem {
+  /** group = 分组标题（「被 #1 … 占住（4 条）」）；path = 一行包内路径 */
+  kind?: "path" | "group";
   path: string;
   text: string;
 }
@@ -323,6 +325,8 @@ interface TipState {
   x: number;
   y: number;
   title: string;
+  /** 标题下面那行小字：一句话说清「这组数字到底什么意思」 */
+  sub?: string;
   items: TipItem[];
   foot?: string;
 }
@@ -676,23 +680,37 @@ function drawLinks() {
       const items: TipItem[] = [];
       for (const b of g.branches) {
         const to = boardRows.value[b.link.to];
-        const label = `→ #${to?.rank ?? "?"} ${to?.title ?? ""}`;
-        const shown = b.link.samples.slice(0, 3);
-        shown.forEach((path, i) =>
-          items.push({ path, text: i === 0 ? `${label}（${b.link.count} 条）` : "" }),
-        );
-        if (!shown.length) items.push({ path: "（路径样例已省略）", text: label });
-        if (b.link.count > shown.length) {
-          items.push({ path: `… 还有 ${b.link.count - shown.length} 条`, text: "" });
+        // 先给出「这组路径归谁」，路径列在它下面：以前把「→ #1…（4 条）」挂在
+        // 第一条路径后面，看着像只有那一条路径归 #1。
+        items.push({
+          kind: "group",
+          path: `被 #${to?.rank ?? "?"} ${to?.title ?? ""} 占住（${b.link.count} 条）`,
+          text: "",
+        });
+        if (!b.link.samples.length) {
+          items.push({ path: "（这份报告没留下路径样例）", text: "" });
+          continue;
+        }
+        // 全部列出：只给 3 条 + 「还有 1 条」时，用户会以为剩下那条是另一回事
+        for (const p of b.link.samples) items.push({ path: p, text: "" });
+        if (b.link.count > b.link.samples.length) {
+          items.push({
+            path:
+              `… 另有 ${b.link.count - b.link.samples.length} 条没列出` +
+              `（一份报告里每条冲突最多记 ${b.link.samples.length} 条样例）`,
+            text: "",
+          });
         }
       }
       showTip(e as MouseEvent, {
-        title: `#${row?.rank ?? "?"} ${row?.title ?? ""}：${lostAll} 条路径被更早加载的 MOD 占住`,
+        title: `#${row?.rank ?? "?"} ${row?.title ?? ""}`,
+        sub: `${lostAll} 条包内路径被更早加载的 MOD 占住，下面按「被谁拿走」分组`,
         items,
         foot: dropped
-          ? `上面列的是被最先加载那个占住的 ${total} 条；另有 ${dropped} 条被更早加载的 ` +
-            `${droppedNames || "另一个 MOD"} 占住，同样不生效。图上每行只画最先加载那一条的连线`
-          : "这些文件在游戏里不会生效——先加载的 MOD 已经占住了同名路径",
+          ? `上面按最先加载的那个分组列出 ${total} 条；另有 ${dropped} 条被更早加载的 ` +
+            `${droppedNames || "另一个 MOD"}占住，同样不生效（图上每行只画最先加载那一条线）`
+          : `同一路径只能装一份：这 ${lostAll} 条生效的都是上面那些 MOD 的版本，` +
+            `本行自带的同名文件不会被游戏加载。`,
       });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
@@ -738,28 +756,36 @@ function drawLinks() {
       emphasize((p) => p.t === c.to || (p.g !== null && sources.has(p.g)));
       const row = boardRows.value[c.to];
       const items: TipItem[] = [];
+      let sum = 0;
       for (const g of c.from) {
         const b = g.branches.find((x) => x.link.to === c.to);
         if (!b) continue;
-        for (const [i, path] of b.link.samples.slice(0, 3).entries()) {
-          items.push({
-            path,
-            text:
-              i === 0
-                ? `来自 #${boardRows.value[g.from]?.rank ?? "?"} ${
-                    boardRows.value[g.from]?.title ?? ""
-                  }`
-                : "",
-          });
+        sum += b.link.count;
+        const from = boardRows.value[g.from];
+        items.push({
+          kind: "group",
+          path: `来自 #${from?.rank ?? "?"} ${from?.title ?? ""} 的 ${b.link.count} 条`,
+          text: "",
+        });
+        if (!b.link.samples.length) {
+          items.push({ path: "（这份报告没留下路径样例）", text: "" });
+          continue;
         }
-        if (b.link.samples.length > 3) {
-          items.push({ path: `… 还有 ${b.link.count - 3} 条`, text: "" });
+        for (const p of b.link.samples) items.push({ path: p, text: "" });
+        if (b.link.count > b.link.samples.length) {
+          items.push({
+            path:
+              `… 另有 ${b.link.count - b.link.samples.length} 条没列出` +
+              `（一份报告里每条冲突最多记 ${b.link.samples.length} 条样例）`,
+            text: "",
+          });
         }
       }
       showTip(e as MouseEvent, {
-        title: `有 ${c.from.length} 处冲突指向 #${row?.rank ?? "?"} ${row?.title ?? ""}`,
+        title: `#${row?.rank ?? "?"} ${row?.title ?? ""}`,
+        sub: `它最先加载，所以后面 ${c.from.length} 个 MOD 的 ${sum} 条同名路径都被它占住`,
         items,
-        foot: `以 #${row?.rank ?? "?"} 为准，上面这些行带的同名路径不生效`,
+        foot: `以最先加载的 #${row?.rank ?? "?"} 为准：上面这些行自带的同名文件都会被它盖住，不生效。`,
       });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
@@ -1052,8 +1078,15 @@ watch(visible, (on) => {
       :style="{ left: `${tip.x}px`, top: `${tip.y}px` }"
     >
       <div class="tip-title">{{ tip.title }}</div>
-      <div v-for="(item, i) in tip.items" :key="i" class="tip-item">
-        <code>{{ item.path }}</code>
+      <div v-if="tip.sub" class="tip-sub">{{ tip.sub }}</div>
+      <div
+        v-for="(item, i) in tip.items"
+        :key="i"
+        class="tip-item"
+        :class="{ 'is-group': item.kind === 'group' }"
+      >
+        <span v-if="item.kind === 'group'" class="tip-group">{{ item.path }}</span>
+        <code v-else>{{ item.path }}</code>
         <span v-if="item.text" class="tip-row">{{ item.text }}</span>
       </div>
       <div v-if="tip.foot" class="tip-foot">{{ tip.foot }}</div>
@@ -1679,7 +1712,7 @@ watch(visible, (on) => {
 .cf-tip {
   position: fixed;
   z-index: 90;
-  max-width: 380px;
+  max-width: 420px;
   padding: 9px 12px;
   border-radius: 8px;
   background: var(--text);
@@ -1691,18 +1724,35 @@ watch(visible, (on) => {
 }
 
 .cf-tip .tip-title {
-  margin-bottom: 4px;
+  margin-bottom: 2px;
   font-weight: 650;
   color: var(--danger);
+}
+
+/* 标题下面那句「这组数字什么意思」，比路径粗一点、比标题淡一点 */
+.cf-tip .tip-sub {
+  margin-bottom: 6px;
+  opacity: 0.8;
 }
 
 .cf-tip .tip-item + .tip-item {
   margin-top: 3px;
 }
 
+/* 分组标题：「被 #1 … 占住（4 条）」，下面才是它拿走的那几条路径 */
+.cf-tip .tip-item.is-group {
+  margin-top: 7px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--danger);
+}
+
 .cf-tip .tip-item code {
+  display: block;
+  padding-left: 8px;
   font-family: var(--mono, Consolas, Menlo, monospace);
   font-size: 10.5px;
+  line-height: 1.5;
   word-break: break-all;
 }
 
@@ -1712,7 +1762,7 @@ watch(visible, (on) => {
 }
 
 .cf-tip .tip-foot {
-  margin-top: 5px;
+  margin-top: 6px;
   font-size: 10.5px;
   opacity: 0.8;
 }
