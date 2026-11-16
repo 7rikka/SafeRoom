@@ -134,3 +134,16 @@ export function workshopIdFromUrl(url: string): string | null {
   const byDeepLink = trimmed.match(/CommunityFilePage\/(\d+)/);
   return byDeepLink ? byDeepLink[1] : null;
 }
+
+/**
+ * 当前界面缩放。外观设置里的界面字号是 `html { zoom }`（0.9~1.25）。
+ *
+ * 关键点：`clientX/clientY` 与 `getBoundingClientRect()` 是**视觉**坐标，而
+ * `position: fixed` 的 `left/top`、`offsetWidth`、`clientWidth` 是**布局**坐标，
+ * 后者会被 zoom 再乘一次。直接把前者写进后者，缩放越大偏得越远（125% 时右下
+ * 各偏 1/4 屏）。凡是跟着鼠标或元素定位的浮层，都先除一遍再写。
+ */
+export function uiZoom(): number {
+  const z = Number.parseFloat(getComputedStyle(document.documentElement).zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}

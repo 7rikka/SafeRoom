@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import type { ContextMenuItem } from "@/context-menu";
+import { uiZoom } from "@/utils";
 import Icon from "./Icon.vue";
 
 /**
@@ -26,18 +27,6 @@ const emit = defineEmits<{ (e: "close"): void }>();
 defineOptions({ inheritAttrs: false });
 
 const rootEl = ref<HTMLElement | null>(null);
-
-/**
- * 界面字号用的是 `html { zoom }`（0.9~1.25）。`position: fixed` 的 left/top 会被
- * zoom 再乘一次，而 `clientX/clientY`、`getBoundingClientRect()` 是视觉坐标，
- * 两者不在同一坐标系——直接把 clientX 写进 left，缩放越大菜单离指针越远
- * （125% 时右下各偏 1/4 屏）。所以统一先除以 zoom 折算回布局坐标，
- * 视口尺寸同理。跟 TagFilterPopover 是同一套处理。
- */
-function uiZoom(): number {
-  const z = Number.parseFloat(getComputedStyle(document.documentElement).zoom);
-  return Number.isFinite(z) && z > 0 ? z : 1;
-}
 
 const pos = ref({ left: props.x / uiZoom(), top: props.y / uiZoom() });
 /** 当前展开的子菜单：父项 key + 它在屏幕上的锚点 */

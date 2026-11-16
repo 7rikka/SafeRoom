@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { TAG_CATEGORIES, categoryKeyOf, translateTag } from "@/tags";
+import { uiZoom } from "@/utils";
 import Icon from "./Icon.vue";
 
 /**
@@ -153,17 +154,6 @@ function groupCount(group: TagGroup): number | null {
 }
 
 const selectedCount = computed(() => props.selected.length);
-
-/**
- * 界面字号用的是 `html { zoom }`（0.9~1.25）。此时 `getBoundingClientRect` 与
- * `position: fixed` 的 left/top 不在同一坐标系：fixed 的数值会被 zoom 再乘一次，
- * 直接把 rect.left 写进去，缩放越大面板偏得越远（125% 时右移 1/4 屏）。
- * 所以先按当前 zoom 折算回布局坐标；视口尺寸同理。
- */
-function uiZoom(): number {
-  const z = Number(getComputedStyle(document.documentElement).zoom);
-  return Number.isFinite(z) && z > 0 ? z : 1;
-}
 
 function place() {
   const rect = trigger.value?.getBoundingClientRect();
