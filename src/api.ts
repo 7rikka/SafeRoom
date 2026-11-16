@@ -894,10 +894,16 @@ export const api = {
 
   /* ---- MOD 版本 / 检查更新 ---- */
 
-  /** 检查工坊来源的 MOD 有没有新版（只打接口，不下载） */
-  checkUpdates: (libraryId?: string | null) =>
-    call<ModUpdate[]>("mods_check_updates", { libraryId: libraryId ?? null }, () =>
-      mockApi.checkUpdates(),
+  /**
+   * 检查工坊来源的 MOD 有没有新版（只打接口，不下载）。
+   *
+   * 传 `files` 就只查这几个（列表里勾中的），传空/不传 = 整个库。
+   */
+  checkUpdates: (libraryId?: string | null, files?: string[] | null) =>
+    call<ModUpdate[]>(
+      "mods_check_updates",
+      { libraryId: libraryId ?? null, files: files?.length ? files : null },
+      () => mockApi.checkUpdates(files),
     ),
 
   /** 下载新版并保留旧版（旧文件改名成 `<id>_v1.vpk`） */

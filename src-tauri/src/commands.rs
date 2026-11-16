@@ -1938,13 +1938,23 @@ pub struct ModUpdate {
 ///
 /// 老库第一次检查时本地没有基线，这一轮只把基线记下来（`newer=false`），
 /// 否则所有工坊 MOD 都会在第一次检查时集体报「有更新」。
+///
+/// 传 `files` 就只查这几个（列表里勾中的）：勾了三个 MOD 却把整库几千个
+/// 都拿去问一遍 Steam，是白等半分钟外加给自己刷限流。
 #[tauri::command]
 pub async fn mods_check_updates(
     state: State<'_, AppState>,
     library_id: Option<String>,
+    // 只查这几个文件（列表里勾中的 MOD）；`None` = 整个库
+    files: Option<Vec<String>>,
 ) -> AppResult<Vec<ModUpdate>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    // 勾选检测：只留勾中的那几个。用 HashSet 而不是 `contains` 比对，
+    // 几千个 MOD 时逐个线性找是白烧 CPU
+    let picked: Option<std::collections::HashSet<String>> =
+        files.map(|v| v.into_iter().collect());
 
     // 只查工坊来源的：本地导入的 MOD 没有「上游」可比
     let targets: Vec<(String, String, String, Option<String>, Option<u64>)> = {
@@ -1952,6 +1962,11 @@ pub async fn mods_check_updates(
         let (mods, _) = scan_library(&ctx);
         mods.into_iter()
             .filter_map(|m| {
+                if let Some(p) = &picked {
+                    if !p.contains(&m.file_name) {
+                        return None;
+                    }
+                }
                 let id = m.workshop_id.clone()?;
                 Some((
                     m.file_name.clone(),
@@ -2050,10 +2065,11 @@ pub async fn mods_check_updates(
 
     let newer = rows.iter().filter(|r| r.newer).count();
     let failed = rows.iter().filter(|r| r.error.is_some()).count();
+    let scope = if picked.is_some() { "选中" } else { "全库" };
     logs::cmd(
         "mods",
         format!(
-            "检查更新：{} 个工坊 MOD，{newer} 个有新版，{failed} 个查询失败",
+            "检查更新（{scope}）：{} 个工坊 MOD，{newer} 个有新版，{failed} 个查询失败",
             rows.len()
         ),
     );

@@ -824,7 +824,7 @@ export const mockApi = {
     return mockFolders;
   },
 
-  async checkUpdates(): Promise<ModUpdate[]> {
+  async checkUpdates(_files?: string[] | null): Promise<ModUpdate[]> {
     await delay(600);
     return [];
   },

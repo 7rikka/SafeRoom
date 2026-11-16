@@ -18,6 +18,8 @@ const props = defineProps<{
   /** 正在提交更新的文件名（按钮转圈用） */
   busy: string[];
   libraryName: string;
+  /** 这轮查的范围说明（「选中的 12 个 MOD」/「整个库」），没有就不显示 */
+  scopeNote?: string;
 }>();
 
 const emit = defineEmits<{
@@ -48,7 +50,10 @@ function updateAll() {
       <header class="dlg-head">
         <div>
           <h3>检查更新</h3>
-          <p class="sub faint">库：{{ libraryName }} · 共检查 {{ okRows.length }} 个工坊 MOD</p>
+          <p class="sub faint">
+            库：{{ libraryName }}<template v-if="scopeNote"> · {{ scopeNote }}</template> ·
+            共检查 {{ okRows.length }} 个工坊 MOD
+          </p>
         </div>
         <button class="x" title="关闭" @click="emit('close')"><Icon name="x" :size="14" /></button>
       </header>

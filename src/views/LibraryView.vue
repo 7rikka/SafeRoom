@@ -471,18 +471,34 @@ async function copyText(text: string) {
 const showUpdates = ref(false);
 const checkingUpdates = ref(false);
 const updates = ref<ModUpdate[]>([]);
+/** 这轮查的范围（显示在结果框副标题上，免得「共检查 12 个」看不出是选中的） */
+const updatesScope = ref("");
 /** 正在提交更新的文件名（按钮转圈，也防重复点） */
 const updatingMods = ref<string[]>([]);
 
+/**
+ * 检查更新：列表里勾了 MOD 就只查勾中的那几个，没勾才查整库。
+ *
+ * 勾选优先是必须的：库里几千个工坊 MOD，整库查一轮要半分钟并且会被 Steam
+ * 限流；而用户勾三个多半就是想确认这三个是不是最新。
+ */
 async function checkUpdates() {
   if (checkingUpdates.value) return;
+  const picked = selected.value.length ? [...selected.value] : null;
+  updatesScope.value = picked ? `选中的 ${picked.length} 个 MOD` : "整个库";
   checkingUpdates.value = true;
   try {
-    updates.value = await api.checkUpdates(activeLibrary.value?.id);
+    updates.value = await api.checkUpdates(activeLibrary.value?.id, picked);
     showUpdates.value = true;
     const fresh = updates.value.filter((u) => u.newer).length;
-    if (!updates.value.length) toast.info("库里还没有工坊来源的 MOD");
-    else if (!fresh) toast.success(`都已是最新（检查了 ${updates.value.length} 个）`);
+    // 选中的里面可能有本地导入的（没有上游可比），点明跳过了几个，别让人以为漏查
+    const skipped = picked ? picked.length - updates.value.length : 0;
+    const tail = skipped > 0 ? `；另有 ${skipped} 个不是工坊来源，跳过` : "";
+    if (!updates.value.length) {
+      toast.info(picked ? "选中的 MOD 都不是工坊来源，没得比" : "库里还没有工坊来源的 MOD");
+    } else if (!fresh) {
+      toast.success(`都已是最新（检查了 ${updates.value.length} 个${tail}）`);
+    }
   } catch (err) {
     toast.error(String((err as Error)?.message ?? err));
   } finally {
@@ -1271,12 +1287,23 @@ async function onDelete(mod: ModEntry) {
 
         <button
           class="btn btn-sm"
-          title="检查工坊来源的 MOD 有没有新版（按工坊更新时间比，不下文件）"
+          :class="{ on: selected.length > 0 }"
+          :title="
+            selected.length > 0
+              ? `只检查勾中的 ${selected.length} 个 MOD 有没有新版`
+              : '检查工坊来源的 MOD 有没有新版（按工坊更新时间比，不下文件）'
+          "
           :disabled="checkingUpdates"
           @click="checkUpdates()"
         >
           <Icon name="refresh" :size="13" />
-          {{ checkingUpdates ? "检查中…" : "检查更新" }}
+          {{
+            checkingUpdates
+              ? "检查中…"
+              : selected.length > 0
+                ? `检查选中 ${selected.length} 个`
+                : "检查更新"
+          }}
         </button>
 
         <button
@@ -1554,6 +1581,7 @@ async function onDelete(mod: ModEntry) {
       :rows="updates"
       :busy="updatingMods"
       :library-name="activeLibrary?.name ?? '当前库'"
+      :scope-note="updatesScope"
       @update="updateOne"
       @rescan="refresh()"
       @close="showUpdates = false"
