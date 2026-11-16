@@ -10,10 +10,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::libraries;
 use crate::logs;
 use crate::state::AppState;
@@ -23,6 +23,70 @@ pub const EVENT: &str = "verify://update";
 
 /// 失败明细最多留几条：几千个 MOD 全军覆没时，界面也只需要看前几条判断原因。
 const MAX_ERRORS: usize = 20;
+
+/// 「校验」要做的几件事，逐项可关。
+///
+/// 前端弹窗里勾的就是这五项（顺序即执行顺序）；不传＝全开，
+/// 也就是右键「校验」那种一整套。字段故意用 `bool` + `default_true`，
+/// 老前端少传字段时按「开」处理，而不是悄悄退化成只算 sha1。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifySteps {
+    /// ① 查工坊（接口 + 网页中文简介）并重写 meta.json
+    pub workshop: bool,
+    /// ②/③ 基线 vs 工坊现值，有新版就入队
+    pub version: bool,
+    /// ④ 同步封面
+    pub cover: bool,
+    /// ⑤ 解析 vpk、记录包内路径、算内容标签
+    pub paths: bool,
+    /// ⑥ 重算 sha1
+    pub sha1: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for VerifySteps {
+    fn default() -> Self {
+        Self {
+            workshop: default_true(),
+            version: default_true(),
+            cover: default_true(),
+            paths: default_true(),
+            sha1: default_true(),
+        }
+    }
+}
+
+impl VerifySteps {
+    /// 一项都没勾：没有意义（连 sha1 都不算，跑完什么也没留下）
+    pub fn none(&self) -> bool {
+        !(self.workshop || self.version || self.cover || self.paths || self.sha1)
+    }
+
+    /// 日志/结果里用的短清单：「工坊+版本+封面」
+    pub fn label(&self) -> String {
+        let mut bits: Vec<&str> = Vec::new();
+        if self.workshop {
+            bits.push("工坊");
+        }
+        if self.version {
+            bits.push("版本");
+        }
+        if self.cover {
+            bits.push("封面");
+        }
+        if self.paths {
+            bits.push("包内路径");
+        }
+        if self.sha1 {
+            bits.push("sha1");
+        }
+        bits.join("+")
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +117,8 @@ pub struct VerifyJobState {
     pub finished_at: Option<u64>,
     /// 已经点了取消，正在等手上这条跑完
     pub cancelling: bool,
+    /// 这一轮勾了哪几项（下载页据此提示「只跑了 2 项」，别让人以为连版本都比过了）
+    pub steps: VerifySteps,
 }
 
 impl Default for VerifyJobState {
@@ -75,6 +141,7 @@ impl Default for VerifyJobState {
             started_at: 0,
             finished_at: None,
             cancelling: false,
+            steps: VerifySteps::default(),
         }
     }
 }
@@ -142,7 +209,7 @@ impl VerifyJob {
 
 /// 开始/继续等待一轮全库校验。已经有一轮在跑时直接返回它，不报错——
 /// 界面上那个按钮本来就该是禁用的，走到了这里说明是连点/多窗口，让它看到同一份进度更好。
-pub fn start(app: &AppHandle, library_id: Option<&str>) -> AppResult<VerifyJobState> {
+pub fn start(app: &AppHandle, library_id: Option<&str>, steps: VerifySteps) -> AppResult<VerifyJobState> {
     let state = app.state::<AppState>();
     let job = &state.verify;
 
@@ -150,6 +217,11 @@ pub fn start(app: &AppHandle, library_id: Option<&str>) -> AppResult<VerifyJobSt
         if let Some(snap) = job.snapshot() {
             return Ok(snap);
         }
+    }
+
+    // 一项都没勾就别起跑了：跑完既没更新记录也没算指纹，纯浪费时间
+    if steps.none() {
+        return Err(AppError::other("至少要勾一项要执行的操作"));
     }
 
     let settings = state.settings()?;
@@ -163,6 +235,7 @@ pub fn start(app: &AppHandle, library_id: Option<&str>) -> AppResult<VerifyJobSt
         status: "running".into(),
         message: "正在清点库里的 MOD…".into(),
         started_at: stamp,
+        steps: steps.clone(),
         ..Default::default()
     };
     if let Ok(mut slot) = job.state.lock() {
@@ -179,17 +252,22 @@ pub fn start(app: &AppHandle, library_id: Option<&str>) -> AppResult<VerifyJobSt
     let lib_id = ctx.entry.id.clone();
     logs::info(
         "mods",
-        format!("开始全库校验：{}（{}）", ctx.entry.name, lib_id),
+        format!(
+            "开始全库校验：{}（{}）· 项目 {}",
+            ctx.entry.name,
+            lib_id,
+            steps.label()
+        ),
     );
     tauri::async_runtime::spawn(async move {
-        run(handle, lib_id, flag).await;
+        run(handle, lib_id, flag, steps).await;
     });
 
     Ok(initial)
 }
 
 /// 后台主循环。每一步都重新从 `AppState` 取句柄，不长期持有 `State`。
-async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>) {
+async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>, steps: VerifySteps) {
     // ① 清点：走扫描缓存，扫过的库这一步是毫秒级；没扫过就现扫一遍
     let listed = {
         let handle = app.clone();
@@ -260,12 +338,14 @@ async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>) {
             st.message = format!("正在校验 {}/{}：{}", index + 1, total, title);
         });
 
-        // 单条的细节都在这里：刷 meta、比版本、新版入队、重算 sha1、补封面
+        // 单条的细节都在这里：刷 meta、比版本、新版入队、重算 sha1、补封面。
+        // 勾选项按条透传 —— 用户在小窗口里关掉的那几项，这一轮一条都不做
         let result = crate::commands::mod_verify(
             app.clone(),
             app.state::<AppState>(),
             Some(library_id.clone()),
             file.clone(),
+            Some(steps.clone()),
         )
         .await;
 
@@ -338,8 +418,9 @@ async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>) {
     logs::info(
         "mods",
         format!(
-            "全库校验{}：{done}/{total}，{newer} 个有新版，{covers} 张封面，{failed} 个失败",
-            if canceled { "已取消" } else { "完成" }
+            "全库校验{}：{done}/{total}，{newer} 个有新版，{covers} 张封面，{failed} 个失败 · 项目 {}",
+            if canceled { "已取消" } else { "完成" },
+            steps.label()
         ),
     );
 }

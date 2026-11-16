@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import { IS_TAURI, api, onMetaNormalize, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
+import VerifyStepsDialog from "@/components/VerifyStepsDialog.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
 import { usePrefs } from "@/composables/usePrefs";
@@ -23,8 +24,9 @@ import {
   type LaunchGroup,
 } from "@/launch-options";
 import { START_VIEW_OPTIONS } from "@/nav";
+import { VERIFY_ALWAYS, VERIFY_STEPS } from "@/verify-steps";
 import { SERVER_REGIONS } from "@/regions";
-import type { DeeplinkStatus, Library } from "@/types";
+import type { DeeplinkStatus, Library, VerifySteps } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
@@ -349,26 +351,25 @@ const {
 } = useVerify();
 
 /**
- * 开始全库校验并跳到下载页：那里才有完整的进度卡片和失败明细。
+ * 点「校验全部 MOD」：先弹小窗口勾「这一轮要跑哪几项」，勾完才起跑。
  *
- * 先问一次：几千个 MOD 要跑很久（每条都要联网 + 读整份 vpk），还可能有新版
- * 自动进下载队列，误点的代价不小。
+ * 以前是一个确认框直接开跑整套。但整套里最贵的两件事差别很大：查工坊是每条
+ * 一次联网（几千条能跑几十分钟），sha1 只是读盘。用户常常只想其中一件，
+ * 所以这里把选择权交出去，勾选结果会记住。
  */
-async function onVerifyAll() {
+const verifyDialog = ref(false);
+
+function onVerifyAll() {
+  if (!activeLibrary.value) return;
+  verifyDialog.value = true;
+}
+
+/** 小窗口点「开始校验」：带着勾好的项目起跑，并跳到下载页看进度 */
+async function onVerifyStart(steps: VerifySteps) {
   const lib = activeLibrary.value;
+  verifyDialog.value = false;
   if (!lib) return;
-  const count = mods.value.length;
-  const ok = await ask({
-    title: "校验整个库？",
-    message: `会对「${lib.name}」里的 ${count} 个 MOD 逐个校验。`,
-    detail:
-      "每个都要联网查工坊、读一遍 vpk（算 sha1 + 记录包内路径）。" +
-      "发现新版会自动加入下载队列，旧文件留成 _v1.vpk。中途可以在「下载」页停止。",
-    confirmText: "开始校验",
-    cancelText: "取消",
-  });
-  if (!ok) return;
-  const state = await startVerify(lib.id);
+  const state = await startVerify(lib.id, steps);
   if (state) emit("goto", "downloads");
 }
 
@@ -1190,35 +1191,21 @@ async function onLaunchGame() {
 
           <div class="check-detail">
             <p class="note">
-              对<strong>当前库</strong>里的每个 MOD 依次执行下面这些操作
-              （和右键「校验」是同一套逻辑，只是不用一个个点）：
+              对<strong>当前库</strong>里的每个 MOD 依次执行下面这些操作（按实际执行顺序，
+              和右键「校验」是同一套逻辑，只是不用一个个点）；点上面的按钮可以只挑其中几项跑：
             </p>
-            <ul class="check-list">
-              <li>
-                <b>重新解析 vpk</b> — 直接读文件、不用扫描缓存，包坏了或被手动换过能当场发现。
+            <ol class="check-list">
+              <li v-for="step in VERIFY_STEPS" :key="step.key">
+                <b>{{ step.title }}</b> — {{ step.detail }}
               </li>
-              <li>
-                <b>刷新工坊数据</b> — 标题、订阅/收藏数、标签、直链、更新时间按接口重写进
-                <code class="mono">meta.json</code>。
-              </li>
-              <li>
-                <b>比对版本</b> — 工坊有新版就自动加入下载队列，旧文件留成
-                <code class="mono">_v1.vpk</code> 备查。
-              </li>
-              <li><b>重算 sha1</b> — 和上次记录的比较，内容被覆盖过会标出来。</li>
-              <li>
-                <b>记录包内路径</b> — 只读目录树、不解压，之后查重和比对两版差异不用再打开 vpk。
-              </li>
-              <li>
-                <b>补封面</b> — 本地缺封面且工坊给了预览图时，按
-                <code class="mono">&lt;MOD id&gt;.jpg</code> 补一张。
-              </li>
-            </ul>
+            </ol>
+            <p class="note faint">{{ VERIFY_ALWAYS }}</p>
           </div>
         </div>
 
         <p class="note faint">
-          每条都要联网查工坊 + 读整份 vpk，几千个 MOD 会连着跑一阵；中途可以停止（等手上这条跑完）。
+          含「联网」的项每条都要查一次工坊，几千个 MOD 会连着跑一阵；只勾本地项（包内路径 / sha1）
+          则可以完全离线、快得多。中途可以停止（等手上这条跑完）。
           进度、失败明细和「发现新版」的下载都显示在「下载」页。
           游戏库的 MOD 平铺存放、没有各自的 <code class="mono">meta.json</code>，这类库只记 sha1 与封面。
         </p>
@@ -2018,6 +2005,15 @@ async function onLaunchGame() {
       </div>
     </div>
   </section>
+
+  <!-- 校验前先问「跑哪几项」：整套里联网和读盘的成本差一个数量级 -->
+  <VerifyStepsDialog
+    v-if="verifyDialog"
+    :library-name="activeLibrary?.name ?? ''"
+    :count="mods.length"
+    @close="verifyDialog = false"
+    @start="onVerifyStart"
+  />
 </template>
 
 <style scoped>

@@ -1,6 +1,6 @@
 import { computed, ref } from "vue";
 import { api, onVerifyUpdate, toMessage } from "@/api";
-import type { VerifyJobState } from "@/types";
+import type { VerifyJobState, VerifySteps } from "@/types";
 import { useLibrary } from "./useLibrary";
 import { useToast } from "./useToast";
 
@@ -67,12 +67,16 @@ export function useVerify() {
     }
   }
 
-  /** 开始一轮；`libraryId` 空 = 当前激活的库 */
-  async function start(libraryId?: string | null) {
+  /**
+   * 开始一轮；`libraryId` 空 = 当前激活的库。
+   *
+   * `steps` 是这次要跑的项目（设置页小窗口里勾的）；不传＝整套。
+   */
+  async function start(libraryId?: string | null, steps?: VerifySteps | null) {
     if (starting.value) return null;
     starting.value = true;
     try {
-      const state = await api.verifyAllStart(libraryId ?? null);
+      const state = await api.verifyAllStart(libraryId ?? null, steps ?? null);
       dismissed.value = dismissed.value.filter((id) => id !== state.id);
       job.value = state;
       // 起手就是 running，这样收尾那次事件推过来时能认出「刚刚从跑变成结束」

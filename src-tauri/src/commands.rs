@@ -3470,6 +3470,10 @@ fn wait_download(
 /// 每一步之间没有依赖的都并发了——工坊接口和网页简介同时发，封面下载和版本比对
 /// 同时跑，整个流程的网络等待只花了「最慢那一条」的时间，而不是相加。
 ///
+/// `steps` 决定这一次做哪几件事（全库校验的小窗口里勾的）；不传＝全做。
+/// 关掉的项会退回「不动 meta 里对应字段」，而不是写空值——否则一次「只算 sha1」
+/// 就会把标题、标签、内容标签全抹掉。
+///
 /// 和「检查更新」的区别：那个是全库批量、只打接口不落地；这个是一次一个，
 /// 把「本地这份到底是什么」和「工坊上现在是什么」对齐到同一份记录里——
 /// 文件坏了、被手动替换过、`meta.json` 缺字段，都能在这一步暴露出来。
@@ -3479,7 +3483,9 @@ pub async fn mod_verify(
     state: State<'_, AppState>,
     library_id: Option<String>,
     file_name: String,
+    steps: Option<crate::verify_job::VerifySteps>,
 ) -> AppResult<VerifyReport> {
+    let steps = steps.unwrap_or_default();
     let settings = state.settings()?;
     // 「是不是单独校验这一条」。全库校验（`verify_job`）会逐条调这个函数，
     // 那个场景下有两件事必须退化：
@@ -3547,31 +3553,36 @@ pub async fn mod_verify(
         /* ① 查工坊：接口 + 网页中文简介，两条请求并发发出去 */
         bar.step("workshop");
         let mut desc = None;
-        let mut item = match workshop_id.as_deref() {
-            None => {
-                notes.push("不是工坊来源，跳过版本检查".into());
-                None
-            }
-            Some(id) => {
-                // 一条打接口（版本/统计/直链），一条抓网页（中文标题简介）。
-                // 两个域名、互不依赖，串着发等于白等一个完整往返。
-                // `item_api` 不抓页面：昵称由下面网页那份补，别把同一页抓两遍
-                let (item, page) = std::thread::scope(|scope| {
-                    let api = scope.spawn(|| workshop::item_api(id, &settings));
-                    let page = scope.spawn(|| workshop::page_desc(id, &settings));
-                    (
-                        api.join()
-                            .unwrap_or_else(|_| Err(AppError::other("工坊接口线程异常"))),
-                        page.join().ok().flatten(),
-                    )
-                });
-                desc = page;
-                match item {
-                    Ok(it) => Some(it),
-                    // 没网 / 被限流：后面几步照做，只是没有版本信息
-                    Err(err) => {
-                        notes.push(format!("工坊接口没查到：{err}"));
-                        None
+        let mut item = if !steps.workshop {
+            notes.push("跳过工坊数据（标题/标签/简介保持原样）".into());
+            None
+        } else {
+            match workshop_id.as_deref() {
+                None => {
+                    notes.push("不是工坊来源，跳过版本检查".into());
+                    None
+                }
+                Some(id) => {
+                    // 一条打接口（版本/统计/直链），一条抓网页（中文标题简介）。
+                    // 两个域名、互不依赖，串着发等于白等一个完整往返。
+                    // `item_api` 不抓页面：昵称由下面网页那份补，别把同一页抓两遍
+                    let (item, page) = std::thread::scope(|scope| {
+                        let api = scope.spawn(|| workshop::item_api(id, &settings));
+                        let page = scope.spawn(|| workshop::page_desc(id, &settings));
+                        (
+                            api.join()
+                                .unwrap_or_else(|_| Err(AppError::other("工坊接口线程异常"))),
+                            page.join().ok().flatten(),
+                        )
+                    });
+                    desc = page;
+                    match item {
+                        Ok(it) => Some(it),
+                        // 没网 / 被限流：后面几步照做，只是没有版本信息
+                        Err(err) => {
+                            notes.push(format!("工坊接口没查到：{err}"));
+                            None
+                        }
                     }
                 }
             }
@@ -3650,8 +3661,8 @@ pub async fn mod_verify(
             // 封面抓原图要一次网络往返，版本比对只是两个数字比大小：
             // 把封面丢到旁边线程去，主线程该等下载等下载。
             // 地址没变时 `sync_cover` 直接返回，连请求都不发
-            let cover_job = match (&cover_url, workshop_id.is_some()) {
-                (Some(url), true) => {
+            let cover_job = match (&cover_url, workshop_id.is_some(), steps.cover) {
+                (Some(url), true, true) => {
                     let settings_ref: &Settings = &settings;
                     let dir_ref: &Path = cover_dir.as_path();
                     let stem_ref: &str = cover_stem.as_str();
@@ -3666,40 +3677,45 @@ pub async fn mod_verify(
             bar.step("version");
             // 基线是「本地这份对应工坊哪一版」，所以：
             // 第一次校验只记基线；发现新版**先不推进**——要等它真的落盘
-            match version_verdict(known, report.remote_updated) {
-                VersionVerdict::Unknown | VersionVerdict::Latest => {}
-                VersionVerdict::Baseline => {
-                    folder.workshop_updated = Some(report.remote_updated);
-                    store.set_workshop_updated(&file_name, Some(report.remote_updated));
-                    store_dirty = true;
-                    notes.push("第一次校验，已把当前版本记为基线".into());
-                }
-                VersionVerdict::Newer => {
-                    report.newer = true;
-                    if let Some(id) = workshop_id.clone() {
-                        let mut next =
-                            downloads::DownloadTask::new(&id, &ctx.entry.id, &ctx.entry.name);
-                        // 旧版留档：下载器落盘前会把 `<id>.vpk` 改名成 `<id>_v1.vpk`
-                        next.keep_old = true;
-                        next.title = report.title.clone();
-                        if let Some(thumb) = item.as_ref().and_then(|i| i.preview_url.clone()) {
-                            next.thumb = Some(thumb);
-                        }
-                        // 全库校验：先攒着，等这一条校验完再入队。边校验边让下载器
-                        // 换文件，Windows 上删除被占用的 vpk 会直接失败
-                        if !single {
-                            deferred = Some(next);
-                        } else {
-                            match downloads::enqueue(&progress_app, next) {
-                                Ok(res) => {
-                                    report.queued = true;
-                                    // 就地等它下完：④⑤ 两步读的必须是新文件
-                                    match wait_download(&progress_app, &res.task.key, &mut bar) {
-                                        Ok(files) => updated_files = Some(files),
-                                        Err(msg) => dl_error = Some(msg),
+            if !steps.version {
+                notes.push("跳过版本比对（没勾这一项）".into());
+            } else {
+                match version_verdict(known, report.remote_updated) {
+                    VersionVerdict::Unknown | VersionVerdict::Latest => {}
+                    VersionVerdict::Baseline => {
+                        folder.workshop_updated = Some(report.remote_updated);
+                        store.set_workshop_updated(&file_name, Some(report.remote_updated));
+                        store_dirty = true;
+                        notes.push("第一次校验，已把当前版本记为基线".into());
+                    }
+                    VersionVerdict::Newer => {
+                        report.newer = true;
+                        if let Some(id) = workshop_id.clone() {
+                            let mut next =
+                                downloads::DownloadTask::new(&id, &ctx.entry.id, &ctx.entry.name);
+                            // 旧版留档：下载器落盘前会把 `<id>.vpk` 改名成 `<id>_v1.vpk`
+                            next.keep_old = true;
+                            next.title = report.title.clone();
+                            if let Some(thumb) = item.as_ref().and_then(|i| i.preview_url.clone()) {
+                                next.thumb = Some(thumb);
+                            }
+                            // 全库校验：先攒着，等这一条校验完再入队。边校验边让下载器
+                            // 换文件，Windows 上删除被占用的 vpk 会直接失败
+                            if !single {
+                                deferred = Some(next);
+                            } else {
+                                match downloads::enqueue(&progress_app, next) {
+                                    Ok(res) => {
+                                        report.queued = true;
+                                        // 就地等它下完：④⑤ 两步读的必须是新文件
+                                        match wait_download(&progress_app, &res.task.key, &mut bar)
+                                        {
+                                            Ok(files) => updated_files = Some(files),
+                                            Err(msg) => dl_error = Some(msg),
+                                        }
                                     }
+                                    Err(err) => dl_error = Some(format!("加入下载失败：{err}")),
                                 }
-                                Err(err) => dl_error = Some(format!("加入下载失败：{err}")),
                             }
                         }
                     }
@@ -3743,28 +3759,33 @@ pub async fn mod_verify(
         }
 
         /* ④ 封面：地址变过才真去比字节，一样就沿用本地那张 */
-        match cover_sync {
-            Some(workshop::CoverSync::Kept(name)) => folder.cover = Some(name),
-            Some(workshop::CoverSync::Updated(name)) => {
-                notes.push(format!("封面已换成工坊原图：{name}"));
-                folder.cover = Some(name);
-                report.cover_filled = true;
-            }
-            Some(workshop::CoverSync::Missing) => {
-                // 本地本来就没有、这次也没下到：封面保持空着，别凭空写个文件名进去
-                folder.cover = None;
-                notes.push("封面没下下来（可能没预览图或网络不通）".into());
-            }
-            // 不是工坊来源 / 没有预览图地址：只校准 meta 里记的文件名，不联网
-            Some(workshop::CoverSync::Unavailable) | None => {
-                match addons::cover_path(&path)
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                {
-                    Some(name) => folder.cover = Some(name),
-                    None => {
-                        folder.cover = None;
-                        if workshop_id.is_some() {
-                            notes.push("封面缺失，也没有可用的预览图地址".into());
+        if !steps.cover {
+            // 不碰 `folder.cover`：一次「只算 sha1」不该把已经记下的封面文件名抹掉
+            notes.push("跳过封面（保持 meta 里原来的记录）".into());
+        } else {
+            match cover_sync {
+                Some(workshop::CoverSync::Kept(name)) => folder.cover = Some(name),
+                Some(workshop::CoverSync::Updated(name)) => {
+                    notes.push(format!("封面已换成工坊原图：{name}"));
+                    folder.cover = Some(name);
+                    report.cover_filled = true;
+                }
+                Some(workshop::CoverSync::Missing) => {
+                    // 本地本来就没有、这次也没下到：封面保持空着，别凭空写个文件名进去
+                    folder.cover = None;
+                    notes.push("封面没下下来（可能没预览图或网络不通）".into());
+                }
+                // 不是工坊来源 / 没有预览图地址：只校准 meta 里记的文件名，不联网
+                Some(workshop::CoverSync::Unavailable) | None => {
+                    match addons::cover_path(&path)
+                        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    {
+                        Some(name) => folder.cover = Some(name),
+                        None => {
+                            folder.cover = None;
+                            if workshop_id.is_some() {
+                                notes.push("封面缺失，也没有可用的预览图地址".into());
+                            }
                         }
                     }
                 }
@@ -3774,72 +3795,92 @@ pub async fn mod_verify(
         /* ⑤ 解析包结构 + 整理包内路径：只开一次 vpk，两样都从这棵树里拿 */
         bar.step("open");
         report.prev_sha1 = folder.sha1.clone().filter(|s| !s.is_empty());
-        let entry = match crate::l4d2::vpk::VpkArchive::open(&path) {
-            Ok(vpk) => {
-                let entry = addons::load_mod_with_vpk(&file_name, &path, &ctx.enabled, &vpk);
-                report.parse_error = entry.parse_error.clone();
-                report.local_size = entry.size_bytes;
-                bar.rename(&entry.title);
+        let entry = if !steps.paths {
+            // 不解析包：体积和修改时间还是要有（sha1 的失效基线靠它），
+            // 但 `folder.files` / `file_count` / 内容标签一律不碰
+            let entry = addons::load_mod(&file_name, &path, &ctx.enabled);
+            report.local_size = entry.size_bytes;
+            bar.rename(&entry.title);
+            bar.step("files");
+            notes.push("跳过包结构解析（包内路径、内容标签保持原样）".into());
+            entry
+        } else {
+            match crate::l4d2::vpk::VpkArchive::open(&path) {
+                Ok(vpk) => {
+                    let entry = addons::load_mod_with_vpk(&file_name, &path, &ctx.enabled, &vpk);
+                    report.parse_error = entry.parse_error.clone();
+                    report.local_size = entry.size_bytes;
+                    bar.rename(&entry.title);
 
-                bar.step("files");
-                let mut files: Vec<String> = vpk.entries.iter().map(|e| e.path.clone()).collect();
-                files.sort_unstable();
-                files.dedup();
-                report.file_count = files.len();
-                folder.file_count = Some(files.len());
-                folder.files = files;
-                entry
-            }
-            Err(err) => {
-                // 打不开也要把体积/修改时间拿到，报告得说清「这份文件坏了」
-                let entry = addons::load_mod(&file_name, &path, &ctx.enabled);
-                report.parse_error = Some(err.to_string());
-                report.local_size = entry.size_bytes;
-                bar.step("files");
-                notes.push(format!("解包失败：{err}"));
-                entry
+                    bar.step("files");
+                    let mut files: Vec<String> =
+                        vpk.entries.iter().map(|e| e.path.clone()).collect();
+                    files.sort_unstable();
+                    files.dedup();
+                    report.file_count = files.len();
+                    folder.file_count = Some(files.len());
+                    folder.files = files;
+                    entry
+                }
+                Err(err) => {
+                    // 打不开也要把体积/修改时间拿到，报告得说清「这份文件坏了」
+                    let entry = addons::load_mod(&file_name, &path, &ctx.enabled);
+                    report.parse_error = Some(err.to_string());
+                    report.local_size = entry.size_bytes;
+                    bar.step("files");
+                    notes.push(format!("解包失败：{err}"));
+                    entry
+                }
             }
         };
 
         /* ⑥ 算 sha1：整份 vpk 读一遍，是唯一能给出真实逐字节进度的步骤 */
         bar.step("sha1");
-        match addons::file_sha1_with_progress(&path, |done, total| {
-            bar.sub(done as f32 / total as f32);
-        }) {
-            Ok(hash) => {
-                // 刚更新过的话，「内容和上次不一样」是我们自己造成的，不算异常
-                report.content_changed = !report.updated
-                    && matches!(
-                        &report.prev_sha1,
-                        Some(prev) if !prev.eq_ignore_ascii_case(&hash)
-                    );
-                folder.sha1 = Some(hash.clone());
-                folder.sha1_size = Some(entry.size_bytes);
-                folder.sha1_mtime = Some(entry.modified_at);
-                report.sha1 = Some(hash);
-                if report.content_changed {
-                    // 内容真换了：缓存的拆包分析属于上一版，留着会误导
-                    if store.clear_analysis(&file_name) {
-                        store_dirty = true;
+        if !steps.sha1 {
+            notes.push("跳过 sha1（沿用上次记录的指纹）".into());
+        } else {
+            match addons::file_sha1_with_progress(&path, |done, total| {
+                bar.sub(done as f32 / total as f32);
+            }) {
+                Ok(hash) => {
+                    // 刚更新过的话，「内容和上次不一样」是我们自己造成的，不算异常
+                    report.content_changed = !report.updated
+                        && matches!(
+                            &report.prev_sha1,
+                            Some(prev) if !prev.eq_ignore_ascii_case(&hash)
+                        );
+                    folder.sha1 = Some(hash.clone());
+                    folder.sha1_size = Some(entry.size_bytes);
+                    folder.sha1_mtime = Some(entry.modified_at);
+                    report.sha1 = Some(hash);
+                    if report.content_changed {
+                        // 内容真换了：缓存的拆包分析属于上一版，留着会误导
+                        if store.clear_analysis(&file_name) {
+                            store_dirty = true;
+                        }
+                        // 新版 meta.json 里那份一起清（下面统一写盘）
+                        folder.analysis = None;
+                        folder.analysis_size = None;
+                        folder.analysis_mtime = None;
+                        notes.push("本地内容和上次记录的 sha1 不一致".into());
                     }
-                    // 新版 meta.json 里那份一起清（下面统一写盘）
-                    folder.analysis = None;
-                    folder.analysis_size = None;
-                    folder.analysis_mtime = None;
-                    notes.push("本地内容和上次记录的 sha1 不一致".into());
                 }
+                Err(err) => notes.push(format!("sha1 计算失败：{err}")),
             }
-            Err(err) => notes.push(format!("sha1 计算失败：{err}")),
         }
 
         /* ⑦ 全部走完才落盘：中途哪一步失败，磁盘上还是上一次那份记录 */
         if own_folder {
             // 内容标签一并落盘：校验刚把 vpk 打开过，这里不写的话又得等下一个人来算。
-            // 基线用**当前**文件的 size + mtime（第 ⑤ 步刚读过），对不上下次自然重算
-            folder.content_tags = entry.content_tags.clone();
-            folder.content_tags_v = Some(crate::content_tags::VERSION);
-            folder.content_tags_size = Some(entry.size_bytes);
-            folder.content_tags_mtime = Some(entry.modified_at);
+            // 基线用**当前**文件的 size + mtime（第 ⑤ 步刚读过），对不上下次自然重算。
+            // 没解析包就别动这几项——`entry.content_tags` 在那种情况下是空的，
+            // 照写等于把整库算好的内容标签全抹掉
+            if steps.paths {
+                folder.content_tags = entry.content_tags.clone();
+                folder.content_tags_v = Some(crate::content_tags::VERSION);
+                folder.content_tags_size = Some(entry.size_bytes);
+                folder.content_tags_mtime = Some(entry.modified_at);
+            }
             if let Err(err) = addons::write_folder_meta(&path, &folder) {
                 notes.push(format!("写 meta.json 失败：{err}"));
             }
@@ -3958,12 +3999,15 @@ pub fn conflict_cancel(state: State<'_, AppState>) -> bool {
 
 /// 开始一轮全库校验。真正的循环在 `verify_job` 里跑，这里只负责起手：
 /// 清点、逐条校验、逐条推进度，前端在「下载」页看那张卡片。
+///
+/// `steps` 是界面上那个小窗口里勾的几项；不传＝一整套（右键「校验」的行为）。
 #[tauri::command]
 pub fn verify_all_start(
     app: AppHandle,
     library_id: Option<String>,
+    steps: Option<crate::verify_job::VerifySteps>,
 ) -> AppResult<crate::verify_job::VerifyJobState> {
-    crate::verify_job::start(&app, library_id.as_deref())
+    crate::verify_job::start(&app, library_id.as_deref(), steps.unwrap_or_default())
 }
 
 /// 上一次（或正在跑的）全库校验的状态。

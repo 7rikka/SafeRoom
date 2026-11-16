@@ -7,6 +7,7 @@ import { useVerify } from "@/composables/useVerify";
 import { ask } from "@/composables/useConfirm";
 import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
+import { isEveryStep, stepNames } from "@/verify-steps";
 
 const emit = defineEmits<{ (e: "goto", view: "library" | "workshop"): void }>();
 
@@ -41,6 +42,13 @@ const {
   dismiss: dismissVerify,
 } = useVerify();
 
+/** 这一轮勾的项目（不是整套时在卡片上标出来：只跑了 sha1 和跑完整套不能长一个样） */
+const verifyStepsNote = computed(() => {
+  const steps = verifyVisible.value?.steps;
+  if (!steps || isEveryStep(steps)) return "";
+  const names = stepNames(steps);
+  return names.length ? names.join("+") : "无";
+});
 const clearing = ref(false);
 const bulkBusy = ref(false);
 
@@ -504,6 +512,13 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
           <div class="verify-title">
             <h3>全库校验</h3>
             <span class="faint ellipsis">{{ verifyVisible.libraryName }}</span>
+            <span
+              v-if="verifyStepsNote"
+              class="chip steps"
+              title="这一轮只跑了这几项，其余项没有执行"
+            >
+              只跑了 {{ verifyStepsNote }}
+            </span>
           </div>
           <span class="chip" :class="{ on: verifyRunning }">
             {{

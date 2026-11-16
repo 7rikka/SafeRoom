@@ -412,6 +412,28 @@ export interface ConflictJobState {
 }
 
 /**
+ * 「校验」要做的几件事，逐项可关。
+ *
+ * 和 `src/verify-steps.ts` 里的说明一一对应；后端 `VerifySteps` 同名字段，
+ * 缺省全开（＝以前那种一整套校验）。
+ *
+ * 注意 `version` 依赖 `workshop`：不查工坊就没有「工坊现值」可比，
+ * 后端会把这种组合当成「只比对不了」处理，界面上也联动取消。
+ */
+export interface VerifySteps {
+  /** 查工坊接口 + 网页中文简介，重写 meta.json */
+  workshop: boolean;
+  /** 基线 vs 工坊现值，有新版就入队 */
+  version: boolean;
+  /** 补封面（地址变过才真下） */
+  cover: boolean;
+  /** 解析 vpk、记录包内路径、算内容标签 */
+  paths: boolean;
+  /** 重算 sha1 并和上次比 */
+  sha1: boolean;
+}
+
+/**
  * 全库校验任务的状态（后端 `verify://update` 推的整份快照，前端直接替换）。
  *
  * 和下载任务分开：它没有字节级进度，也不需要续传/暂停，
@@ -442,6 +464,8 @@ export interface VerifyJobState {
   finishedAt: number | null;
   /** 已请求取消，正在等手上这条跑完 */
   cancelling: boolean;
+  /** 这一轮勾了哪几项（老版本后端没这个字段，按全选兜底） */
+  steps?: VerifySteps;
 }
 
 /**

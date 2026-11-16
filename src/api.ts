@@ -55,6 +55,7 @@ import type {
   VtfSource,
   VerifyReport,
   VerifyJobState,
+  VerifySteps,
   OneVerifyState,
   WorkshopLookup,
 } from "./types";
@@ -779,13 +780,14 @@ export const api = {
   /**
    * 开始全库校验：库里每个 MOD 依次跑一遍「校验」。
    *
+   * `steps` 是设置页那个小窗口里勾的项目；不传＝一整套（右键「校验」的行为）。
    * 后台跑，进度走 `verify://update`（下载页里那张卡片），可以随时取消。
    * 已经有一轮在跑时返回的是正在跑的那份状态，不会起第二个。
    */
-  verifyAllStart: (libraryId?: string | null) =>
+  verifyAllStart: (libraryId?: string | null, steps?: VerifySteps | null) =>
     call<VerifyJobState>(
       "verify_all_start",
-      { libraryId: libraryId ?? null },
+      { libraryId: libraryId ?? null, steps: steps ?? null },
       () => mockApi.verifyAllStart(),
     ),
 

@@ -923,6 +923,7 @@ export const mockApi = {
       startedAt: now - 42_000,
       finishedAt: now,
       cancelling: false,
+      steps: { workshop: true, version: true, cover: true, paths: true, sha1: true },
     };
   },
 
