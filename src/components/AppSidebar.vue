@@ -6,6 +6,7 @@ import { useUpdate } from "@/composables/useUpdate";
 import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
 import { NAV_ITEMS } from "@/nav";
+import BrandMark from "./BrandMark.vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ view: ViewKey }>();
@@ -78,7 +79,7 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   <aside class="sidebar">
     <div class="brand">
       <div class="mark">
-        <Icon name="crosshair" :size="20" />
+        <BrandMark :size="36" />
       </div>
       <div class="brand-text">
         <strong>安全屋</strong>
@@ -162,16 +163,13 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   padding: 0 6px 4px;
 }
 
+/* 品牌位直接用应用图标本体（深色底 36px），不再另外套一层主题色底板 */
 .mark {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
   display: grid;
   place-items: center;
-  color: var(--mark-fg);
-  background: var(--mark-bg);
-  border: 1px solid var(--accent-line);
-  box-shadow: var(--mark-shadow);
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(10, 14, 20, 0.18);
 }
 
 .brand-text {
