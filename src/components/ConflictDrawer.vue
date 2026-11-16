@@ -67,8 +67,14 @@ function modOf(index: number): ConflictMod {
 
 /* ---------------- 关系图：行 ---------------- */
 
-/** 图里最多画几行。挑「牵涉条数最多」的那批，剩下的在下面的提示里报个总数。 */
-const MAX_ROWS = 26;
+/**
+ * 图里最多画几行。
+ *
+ * 默认就是「全部」：参与过冲突的行都列出来，不按分数淘汰——否则「只撞一条路径」
+ * 的行会被悄悄截掉，用户点了某一行才发现「原来还有这些」。数字只是性能护栏
+ * （全库几千个 MOD 互撞时，几千行 DOM + 几千条线会卡），正常勾选检测远到不了。
+ */
+const MAX_ROWS = 400;
 
 interface BoardRow {
   idx: number;
@@ -102,34 +108,24 @@ const boardRows = computed<BoardRow[]>(() => {
   const r = report.value;
   if (!r) return [];
 
-  let idxs: number[];
-  if (focus.value !== null) {
-    // 只看这一行的上下家：它盖住了谁、又被谁盖住
-    const set = new Set<number>([focus.value]);
-    for (const p of r.pairs) {
-      if (p.loser === focus.value) set.add(p.winner);
-      if (p.winner === focus.value) set.add(p.loser);
-    }
-    idxs = [...set];
-  } else {
-    // 按「牵涉条数」挑最狠的一批（被盖的权重更高），再把它们的上家补进来，
-    // 不然一边是箭头飞向没有画出来的行，图就没法看了
-    const score = new Map<number, number>();
-    const bump = (i: number, n: number) => score.set(i, (score.get(i) ?? 0) + n);
-    for (const p of r.pairs) {
-      bump(p.loser, p.count * 2);
-      bump(p.winner, p.count);
-    }
-    const picked = [...score.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, MAX_ROWS)
-      .map(([i]) => i);
-    const set = new Set(picked);
-    for (const p of r.pairs) {
-      if (set.has(p.loser)) set.add(p.winner);
-    }
-    idxs = [...set];
+  // 行集合与「有没有聚焦」无关：默认就是全部参与冲突的行。
+  // 曾经按「牵涉条数」取前 26 行，又在聚焦时换成「这一行的上下家」——两次换集合
+  // 都让人以为数据在陆续加载（点一下冒出几行），所以行数固定，点行只做高亮。
+  const score = new Map<number, number>();
+  const bump = (i: number, n: number) => score.set(i, (score.get(i) ?? 0) + n);
+  for (const p of r.pairs) {
+    bump(p.loser, p.count * 2);
+    bump(p.winner, p.count);
   }
+  const picked = [...score.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_ROWS)
+    .map(([i]) => i);
+  const set = new Set(picked);
+  for (const p of r.pairs) {
+    if (set.has(p.loser)) set.add(p.winner);
+  }
+  const idxs = [...set];
 
   // 画的顺序就是加载顺序：横条从上到下逐行变短
   idxs.sort((a, b) => (r.mods[a]?.rank ?? 0) - (r.mods[b]?.rank ?? 0));
@@ -161,6 +157,24 @@ const hiddenRows = computed(() => {
   if (!r) return 0;
   const shown = boardRows.value.filter((row) => row.invalid).length;
   return Math.max(0, r.conflictedMods - shown);
+});
+
+/**
+ * 聚焦某一行时，与它直接相关的行：它盖住了谁、又被谁盖住。
+ *
+ * 行集合不再因聚焦而改变，只是把无关的行压暗、相关的线提亮——不然点一下
+ * 少了几行，看着像「数据没了」。
+ */
+const relatedIdxs = computed<Set<number> | null>(() => {
+  const r = report.value;
+  const f = focus.value;
+  if (!r || f === null) return null;
+  const set = new Set<number>([f]);
+  for (const p of r.pairs) {
+    if (p.loser === f) set.add(p.winner);
+    if (p.winner === f) set.add(p.loser);
+  }
+  return set;
 });
 
 /* ---------------- 关系图：连线 ---------------- */
@@ -350,6 +364,58 @@ function clearSvg() {
   lastPointer = null;
 }
 
+/** 只把命中的连线拉亮，其余压暗 */
+function emphasize(hit: (p: Part) => boolean) {
+  for (const p of parts) {
+    const on = hit(p);
+    p.node.setAttribute("opacity", on ? "1" : "0.12");
+    if (p.w > 0) {
+      p.node.style.strokeWidth = on ? `${p.w + 1.1}` : `${p.w}`;
+      stroke(p.node, on ? "var(--danger-text)" : "var(--danger)");
+    }
+  }
+}
+
+/** 恢复默认亮度 */
+function resetEmphasis() {
+  for (const p of parts) {
+    p.node.setAttribute("opacity", String(p.op));
+    if (p.w > 0) {
+      p.node.style.strokeWidth = `${p.w}`;
+      stroke(p.node);
+    }
+  }
+}
+
+/**
+ * 按当前聚焦的行重新分配线的亮度：与它相关的线拉亮，无关的压暗。
+ *
+ * 聚焦不再改变行集合（行数固定），所以这里只管线上的明暗，
+ * 点一下不会让图「少几行」或多出几行。
+ */
+function applyFocusEmphasis() {
+  const rel = relatedIdxs.value;
+  if (!rel) {
+    resetEmphasis();
+    return;
+  }
+  // 报告里的下标 → 图里的行下标
+  const boardIdx = new Map<number, number>();
+  boardRows.value.forEach((row, i) => boardIdx.set(row.idx, i));
+  const srcs = new Set<number>();
+  const dsts = new Set<number>();
+  for (const p of report.value?.pairs ?? []) {
+    if (!rel.has(p.loser) || !rel.has(p.winner)) continue;
+    const a = boardIdx.get(p.loser);
+    const b = boardIdx.get(p.winner);
+    if (a !== undefined) srcs.add(a);
+    if (b !== undefined) dsts.add(b);
+  }
+  emphasize(
+    (p) => (p.g !== null && srcs.has(p.g)) || (p.t !== null && dsts.has(p.t)),
+  );
+}
+
 function drawLinks() {
   const board = boardEl.value;
   clearSvg();
@@ -402,6 +468,8 @@ function drawLinks() {
     topY: number;
     topRow: number;
     span: number;
+    /** 走廊里的起点（目标行横条末端再往右一点） */
+    start: number;
     laneX: number;
     branches: { link: BoardLink; tx: number; ty: number }[];
   }
@@ -416,6 +484,7 @@ function drawLinks() {
         topY: 0,
         topRow: link.to,
         span: 0,
+        start: 0,
         laneX: 0,
         branches: [],
       };
@@ -432,30 +501,49 @@ function drawLinks() {
     g.topY = top.ty;
     g.topRow = top.link.to;
     g.span = g.sy - g.topY;
+    g.start = geo[g.topRow].barEnd + LANE_START;
+    g.laneX = g.start;
   }
 
-  // 跨度短的靠内、跨度长的靠外；竖段只需越过它最高那行的横条末端
-  groups.sort((a, b) => a.span - b.span);
-  const used: number[] = [];
-  for (const g of groups) {
-    let x = geo[g.topRow].barEnd + LANE_START;
-    while (used.some((u) => Math.abs(u - x) < 10)) x += LANE_GAP;
-    g.laneX = Math.min(x, bw - 8);
-    used.push(g.laneX);
-  }
-
-  /** 指向同一行的所有支线共用一根接入线，末端只有一个箭头 */
-  const collectors = new Map<number, { to: number; ty: number; tx: number; from: Group[] }>();
+  /** 指向同一行的所有支线共用一根竖线和一根接入线，末端只有一个箭头 */
+  const collectors = new Map<
+    number,
+    { to: number; ty: number; tx: number; laneX: number; from: Group[] }
+  >();
   for (const g of groups) {
     for (const b of g.branches) {
       const to = b.link.to;
       let c = collectors.get(to);
       if (!c) {
-        c = { to, ty: b.ty, tx: b.tx, from: [] };
+        c = { to, ty: b.ty, tx: b.tx, laneX: 0, from: [] };
         collectors.set(to, c);
       }
       c.from.push(g);
     }
+  }
+
+  // 走廊里的竖线**按目标行**分，不按引出方分：默认画全部行之后，一个目标可能
+  // 压着几十行，按引出方分就是几十根竖线挤在 170px 里（压成一坨阴影）；按目标
+  // 分则只占一根，其余是各自高度接进来的横线，走廊一下就干净了。
+  // 间距按走廊可用宽度均分（下限 3px），保证再多目标也不会挤到同一条 x 上。
+  const lanes = [...collectors.values()].sort(
+    (a, b) => geo[a.to].barEnd - geo[b.to].barEnd,
+  );
+  const base = lanes.length ? geo[lanes[0].to].barEnd + LANE_START : 0;
+  const gap = Math.max(
+    3,
+    Math.min(LANE_GAP, lanes.length > 1 ? (bw - 12 - base) / lanes.length : LANE_GAP),
+  );
+  let cursor = 0;
+  for (const c of lanes) {
+    const x = Math.max(geo[c.to].barEnd + LANE_START, cursor);
+    c.laneX = Math.min(x, bw - 8);
+    cursor = c.laneX + gap;
+  }
+  // 每条主线沿用它的目标行那根竖线
+  for (const g of groups) {
+    const c = collectors.get(g.topRow);
+    if (c) g.laneX = c.laneX;
   }
 
   const addLink = (node: SVGElement, w: number, op: number, g: number | null, t: number | null) => {
@@ -464,27 +552,11 @@ function drawLinks() {
     return node;
   };
 
-  const emphasize = (hit: (p: Part) => boolean) => {
-    for (const p of parts) {
-      const on = hit(p);
-      p.node.setAttribute("opacity", on ? "1" : "0.12");
-      if (p.w > 0) {
-        p.node.style.strokeWidth = on ? `${p.w + 1.1}` : `${p.w}`;
-        stroke(p.node, on ? "var(--danger-text)" : "var(--danger)");
-      }
-    }
-  };
-  const resetEmphasis = () => {
-    for (const p of parts) {
-      p.node.setAttribute("opacity", String(p.op));
-      if (p.w > 0) {
-        p.node.style.strokeWidth = `${p.w}`;
-        stroke(p.node);
-      }
-    }
-  };
   const hideTip = () => {
-    resetEmphasis();
+    // 悬停结束时回到「聚焦态」的亮度，而不是全亮：正在聚焦某行时，
+    // 无关的线本来就该压着。
+    if (focus.value !== null) applyFocusEmphasis();
+    else resetEmphasis();
     tip.value = null;
   };
 
@@ -614,6 +686,8 @@ function drawLinks() {
 
   board.appendChild(svg);
   svgEl = svg;
+  // 重画后线是默认亮度，聚焦态要重新贴上去（否则聚焦的那几行线也变暗了）
+  if (focus.value !== null) applyFocusEmphasis();
 }
 
 watch(boardEl, (el) => {
@@ -649,6 +723,11 @@ onBeforeUnmount(() => {
 function focusRow(idx: number) {
   focus.value = focus.value === idx ? null : idx;
 }
+
+// 聚焦只改「线的明暗 + 行的压暗」，不改行集合，所以这里不用重画
+watch(focus, () => {
+  void nextTick(() => applyFocusEmphasis());
+});
 
 watch(visible, (on) => {
   if (!on) {
@@ -760,8 +839,8 @@ watch(visible, (on) => {
                 <p class="card-hint">
                   横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
                   每一行只引出一根主线，接向最先加载、且占了同名路径的那个 MOD；即使被好几个更早的
-                  MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。
-                  悬浮连线看冲突的文件路径，点一行只看它相关的冲突。
+                  MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。<br />
+                  点一行＝只看它相关的冲突：无关的行与线压暗，**行的数量不会变**。悬浮连线看冲突的文件路径。
                 </p>
 
                 <div ref="boardEl" class="board" @mouseleave="tip = null">
@@ -769,7 +848,10 @@ watch(visible, (on) => {
                     v-for="row in boardRows"
                     :key="row.idx"
                     class="row"
-                    :class="{ focused: focus === row.idx, dim: focus !== null && focus !== row.idx }"
+                    :class="{
+                      focused: focus === row.idx,
+                      dim: relatedIdxs !== null && !relatedIdxs.has(row.idx),
+                    }"
                     @click="focusRow(row.idx)"
                   >
                     <div class="ord" :class="{ dead: row.invalid }">#{{ row.rank }}</div>
@@ -795,8 +877,9 @@ watch(visible, (on) => {
                 </div>
 
                 <p v-if="hiddenRows > 0" class="graph-more">
-                  图中只画了牵涉冲突最多的 {{ boardRows.length }} 行，另外还有
-                  {{ hiddenRows }} 个 MOD 的路径被覆盖，未画入图内。
+                  图中列了 {{ boardRows.length }} 行；另外还有
+                  {{ hiddenRows }} 个 MOD 的路径被覆盖，因行数过多未画入（上限
+                  {{ MAX_ROWS }} 行）。
                 </p>
               </section>
 
