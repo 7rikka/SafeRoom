@@ -7,6 +7,7 @@ import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
 import { NAV_ITEMS } from "@/nav";
 import BrandMark from "./BrandMark.vue";
+import FpsMeter from "./FpsMeter.vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ view: ViewKey }>();
@@ -121,6 +122,9 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
       <span class="path-text">{{ libraryLabel }}</span>
       <Icon v-if="activeLibrary" name="external" :size="12" class="path-arrow" />
     </button>
+
+    <!-- 帧率读数：只在设置里打开时出现，夹在「当前库」和皮肤切换之间，关掉整块收起 -->
+    <FpsMeter />
 
     <!-- 皮肤切换 -->
     <div class="skin" role="group" aria-label="界面皮肤">

@@ -63,6 +63,8 @@ const {
   setDownloadProxy,
   notifications,
   setNotifications,
+  showFps,
+  setShowFps,
   autoBackfillTitles,
   setAutoBackfill,
   installMode,
@@ -837,6 +839,20 @@ async function onLaunchGame() {
               </p>
             </div>
             <ToggleSwitch :model-value="motion" @update:model-value="setMotion" />
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>显示帧率</strong>
+              <p class="note">
+                侧栏底部常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
+                开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
+                平时不必一直开着——截图、录屏时它也会一起被拍进去。
+              </p>
+            </div>
+            <ToggleSwitch :model-value="showFps" @update:model-value="setShowFps" />
           </div>
         </div>
 

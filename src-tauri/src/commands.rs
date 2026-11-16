@@ -5590,6 +5590,21 @@ pub fn notifications_set(
     Ok(enabled)
 }
 
+/// 侧栏底部那枚帧率读数的开关。
+///
+/// 纯显示开关，不碰后端任何东西：前端按这个值决定要不要挂那个 250ms 结算一次的
+/// 计数器。存进 settings.json 而不是 localStorage，是因为它属于「这台机器上怎么用」
+/// 的配置，跟着配置文件走才不会每次启动都要重新打开。
+#[tauri::command]
+pub fn fps_meter_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.show_fps = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled { "已显示帧率" } else { "已隐藏帧率" },
+    );
+    Ok(enabled)
+}
+
 #[tauri::command]
 pub fn deeplink_status() -> DeeplinkStatus {
     deeplink_status_now()

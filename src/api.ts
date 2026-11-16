@@ -1344,6 +1344,10 @@ export const api = {
       mockApi.setNotifications(enabled),
     ),
 
+  /** 侧栏底部的帧率读数（诊断用，默认关） */
+  setFpsMeter: (enabled: boolean) =>
+    call<boolean>("fps_meter_set", { enabled }, () => mockApi.setFpsMeter(enabled)),
+
   /** 启动时是否自动补工坊标题/标签；关掉会立刻中止正在跑的那一趟 */
   setAutoBackfill: (enabled: boolean) =>
     call<boolean>("auto_backfill_set", { enabled }, () =>

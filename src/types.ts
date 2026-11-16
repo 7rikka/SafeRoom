@@ -163,6 +163,8 @@ export interface Settings {
   lastScanCount: number | null;
   /** 调试模式：额外开一个窗口实时显示后台日志 */
   debugMode: boolean;
+  /** 侧栏底部是否常驻一枚帧率读数（诊断用，默认关） */
+  showFps: boolean;
   /** 启动后自动给缺标题/标签的工坊 MOD 补一遍工坊数据（几千条时会跑很久） */
   autoBackfillTitles: boolean;
   /** 打开 / 关闭日志窗口的快捷键，例如 `Ctrl+F12` */

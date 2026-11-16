@@ -241,6 +241,7 @@ let settings: Settings = {
   lastScanAt: now - 3_600_000,
   lastScanCount: gameMods.length,
   debugMode: false,
+  showFps: false,
   debugShortcut: "Ctrl+F12",
   autoBackfillTitles: true,
   updateChannel: "stable",
@@ -1971,6 +1972,12 @@ export const mockApi = {
   async setNotifications(enabled: boolean): Promise<boolean> {
     await delay(80);
     settings = { ...settings, notifications: enabled };
+    return enabled;
+  },
+
+  async setFpsMeter(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, showFps: enabled };
     return enabled;
   },
 

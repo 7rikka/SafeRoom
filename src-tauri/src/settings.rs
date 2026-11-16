@@ -325,6 +325,11 @@ pub struct Settings {
     pub favorite_servers: Vec<String>,
     /// 调试模式：额外开一个窗口实时显示后台日志
     pub debug_mode: bool,
+    /// 侧栏底部是否常驻一枚帧率读数（排查掉帧 / 大列表滚动时用）。
+    ///
+    /// 纯诊断开关：它自己每 250ms 才结算一次，开销可以忽略；但会跟着截图、
+    /// 录屏一起被拍进去，平时没必要一直挂着，所以默认关。
+    pub show_fps: bool,
     /// 启动后是否自动给「缺标题/标签」的工坊 MOD 补一遍工坊数据。
     ///
     /// 补一条要打两三次网络（物品接口 + 工坊网页 + 可能的作者 XML），
@@ -383,6 +388,7 @@ impl Default for Settings {
             server_blocks: Vec::new(),
             favorite_servers: Vec::new(),
             debug_mode: false,
+            show_fps: false,
             auto_backfill_titles: true,
             debug_shortcut: default_debug_shortcut(),
             update_channel: default_update_channel(),

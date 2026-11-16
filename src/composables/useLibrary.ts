@@ -41,6 +41,8 @@ const verifyDownloads = ref(true);
 const downloadViaProxy = ref(true);
 /** 下载任务的桌面右下角提醒 */
 const notifications = ref(true);
+/** 侧栏底部的帧率读数（诊断用） */
+const showFps = ref(false);
 /** 启动后是否自动补工坊标题/标签（几千条时会连着跑很久） */
 const autoBackfillTitles = ref(true);
 /** 安装到游戏的方式 */
@@ -260,6 +262,7 @@ export function useLibrary() {
       verifyDownloads.value = boot.settings.verifyDownloads ?? true;
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
       notifications.value = boot.settings.notifications ?? true;
+      showFps.value = boot.settings.showFps ?? false;
       autoBackfillTitles.value = boot.settings.autoBackfillTitles ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
       addonlistLock.value = boot.settings.addonlistLock ?? true;
@@ -708,6 +711,21 @@ export function useLibrary() {
         settingsRef.value = { ...settingsRef.value, notifications: saved };
       }
       toast.success(saved ? "已开启下载提醒" : "已关闭下载提醒");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 侧栏底部的帧率读数；纯诊断，不弹 toast（开关本身就是反馈） */
+  async function setShowFps(enabled: boolean) {
+    try {
+      const saved = await api.setFpsMeter(enabled);
+      showFps.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, showFps: saved };
+      }
       return saved;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1329,6 +1347,8 @@ export function useLibrary() {
     setVerifyDownloads,
     setDownloadProxy,
     setNotifications,
+    showFps,
+    setShowFps,
     setInstallMode,
     setAddonlistLock,
     setLaunchOptions,

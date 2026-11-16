@@ -303,6 +303,7 @@ pub fn run_with(initial: Option<String>) {
             notify::notify_dismiss,
             notify::window_focus_state,
             commands::notifications_set,
+            commands::fps_meter_set,
             commands::app_info,
         ])
         .run(tauri::generate_context!())
