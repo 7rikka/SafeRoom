@@ -40,16 +40,6 @@ const rows = computed<Row[]>(() => {
   ];
 });
 
-const SAMPLES = [
-  { label: "SteamID64", value: "76561197960287930" },
-  { label: "旧版", value: "STEAM_1:0:11101" },
-  { label: "主页链接", value: "https://steamcommunity.com/profiles/76561197960287930/" },
-];
-
-function useSample(value: string) {
-  input.value = value;
-}
-
 async function copy(row: Row) {
   const ok = await copyText(row.value);
   if (ok) toast.success(`已复制${row.label}`);
@@ -69,7 +59,6 @@ async function open(url: string) {
   <div class="card panel sid">
     <div class="panel-head">
       <h2>SteamID 转换</h2>
-      <span class="chip">本地换算 · 不联网</span>
     </div>
 
     <div class="field">
@@ -122,22 +111,6 @@ async function open(url: string) {
             <Icon name="copy" :size="13" />
           </button>
         </span>
-      </div>
-    </div>
-
-    <!-- 空态：给几个示例，省得用户不知道该粘什么 -->
-    <div v-else-if="!input.trim()" class="sid-empty">
-      <p class="hint">试试这些：</p>
-      <div class="samples">
-        <button
-          v-for="s in SAMPLES"
-          :key="s.label"
-          class="sample"
-          @click="useSample(s.value)"
-        >
-          <span class="sample-label">{{ s.label }}</span>
-          <code>{{ s.value }}</code>
-        </button>
       </div>
     </div>
   </div>
@@ -290,41 +263,6 @@ async function open(url: string) {
 .mini-btn:hover {
   color: var(--text);
   border-color: var(--border-strong);
-}
-
-.sid-empty .samples {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 6px;
-}
-
-.sample {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px dashed var(--border-strong);
-  background: transparent;
-  text-align: left;
-  cursor: pointer;
-}
-
-.sample:hover {
-  border-style: solid;
-  background: var(--panel-2);
-}
-
-.sample-label {
-  font-size: 10px;
-  color: var(--text-3);
-}
-
-.sample code {
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--text-2);
 }
 
 @media (max-width: 720px) {
