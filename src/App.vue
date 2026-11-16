@@ -239,45 +239,52 @@ function openVpkFromDetail(path: string) {
 
     <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
       <!--
-        每个页面常驻（v-show），切页只做「淡出 + 轻微位移」的交叉过渡。
+        每个页面常驻（v-show），切页是「新页整块盖上来 + 旧页原位淡出」。
         没有换成 v-if / 动态组件：六个视图都带着自己的一次性状态（滚动位置、
         筛选、正在解析的结果），重建一次就得重新扫库、重新请求，代价比动画本身大得多。
+
+        v-show 必须落在这一层普通 div 上，不能直接挂在视图组件根节点：
+        挂在组件上时 BaseTransition 只把 hooks 塞进 `vnode.component.subTree`，
+        v-show 的 enter 分支拿不到 transition（leave 却能拿到），结果就是
+        退场有动画、进场没有——新页「啪」地出现，旧页还在下面慢慢淡出。
       -->
       <Transition name="page" :css="motion">
-        <HomeView
-          v-show="view === 'home'"
-          @create-library="showCreateLibrary = true"
-          @goto="navigate"
-        />
+        <div v-show="view === 'home'" class="page">
+          <HomeView @create-library="showCreateLibrary = true" @goto="navigate" />
+        </div>
       </Transition>
       <Transition name="page" :css="motion">
-        <LibraryView
-          v-show="view === 'library'"
-          @open-detail="openDetail"
-          @toggle="handleToggle"
-          @create-library="showCreateLibrary = true"
-        />
+        <div v-show="view === 'library'" class="page">
+          <LibraryView
+            @open-detail="openDetail"
+            @toggle="handleToggle"
+            @create-library="showCreateLibrary = true"
+          />
+        </div>
       </Transition>
       <Transition name="page" :css="motion">
-        <WorkshopView v-show="view === 'workshop'" :preset="workshopPreset" @goto="navigate" />
+        <div v-show="view === 'workshop'" class="page">
+          <WorkshopView :preset="workshopPreset" @goto="navigate" />
+        </div>
       </Transition>
       <Transition name="page" :css="motion">
-        <DownloadsView v-show="view === 'downloads'" @goto="navigate" />
+        <div v-show="view === 'downloads'" class="page">
+          <DownloadsView @goto="navigate" />
+        </div>
       </Transition>
       <Transition name="page" :css="motion">
-        <ToolboxView
-          v-show="view === 'toolbox'"
-          :active="view === 'toolbox'"
-          :vpk-preset="vpkPreset"
-          :start-tab="toolboxStartTab"
-        />
+        <div v-show="view === 'toolbox'" class="page">
+          <ToolboxView
+            :active="view === 'toolbox'"
+            :vpk-preset="vpkPreset"
+            :start-tab="toolboxStartTab"
+          />
+        </div>
       </Transition>
       <Transition name="page" :css="motion">
-        <SettingsView
-          v-show="view === 'settings'"
-          @create-library="showCreateLibrary = true"
-          @goto="navigate"
-        />
+        <div v-show="view === 'settings'" class="page">
+          <SettingsView @create-library="showCreateLibrary = true" @goto="navigate" />
+        </div>
       </Transition>
     </main>
 
@@ -331,28 +338,41 @@ function openVpkFromDetail(path: string) {
 
 /* ---------- 页面切换过渡 ---------- */
 
+/* 视图外面那层常驻壳：只负责占满主区和承载过渡类 */
+.page {
+  height: 100%;
+}
+
 /*
  * 过渡期间两屏都脱离文档流。否则新页一进来就把旧页顶下去，整个窗口先抖一下
  * 再开始淡入 —— 那是布局在动，不是动画。
  * inset:0 铺满主区，宽高与 static 时一致（各视图根节点都是 height:100%）。
+ *
+ * 进入的那屏要自带一层不透明底，而且**不做透明度渐变**：
+ * 视图下面是透明的（背景在 body::before 那层），只要让它从 opacity:0 淡入，
+ * 旧页的文字就会从新页身下透出来，一屏里同时读到两段互不相干的正文，
+ * 谁的都看不清（工坊 → 设置那次尤其明显）。
+ * 所以改成「整块盖上来 + 轻微横移」：新页第一帧就是不透明的，直接把旧页遮住，
+ * 只留边缘一条缝让它顺势退出。
+ * 底色用 var(--bg-layer) 而非 var(--bg)：它和 body::before 是同一套渐变
+ * （最后一层是不透明的 linear-gradient），过渡结束撤掉这个类时不会闪色差。
  */
 .main :deep(.page-enter-active),
 .main :deep(.page-leave-active) {
   position: absolute;
   inset: 0;
-  will-change: opacity, transform;
+  background: var(--bg-layer);
 }
 
-/* 入场略慢、退场更快：眼睛跟的是新页，旧页拖太久会糊成两层 */
 .main :deep(.page-enter-active) {
   z-index: 2;
-  transition:
-    opacity 0.2s ease-out,
-    transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1);
+  will-change: transform;
+  transition: transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
 .main :deep(.page-leave-active) {
   z-index: 1;
+  will-change: opacity, transform;
   transition:
     opacity 0.14s ease-in,
     transform 0.18s ease-in;
@@ -360,9 +380,9 @@ function openVpkFromDetail(path: string) {
   pointer-events: none;
 }
 
+/* 位移只发生在 enter 上：旧页原地淡出，眼睛跟的是新页那 28px */
 .main :deep(.page-enter-from) {
-  opacity: 0;
-  transform: translate3d(calc(var(--page-dir, 0) * 16px), 0, 0);
+  transform: translate3d(calc(var(--page-dir, 0) * 28px), 0, 0);
 }
 
 .main :deep(.page-leave-to) {
