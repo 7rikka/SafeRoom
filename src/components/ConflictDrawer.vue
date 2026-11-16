@@ -84,6 +84,8 @@ interface BoardRow {
   /** 冲突相关的路径样例（横条上那串字 + 悬浮补全） */
   paths: string[];
   invalid: boolean;
+  /** 这一行被盖掉了多少条路径（文件条目数，不是冲突对数） */
+  lost: number;
   /** 横条宽度百分比：越靠后越短，表示权威性越低 */
   width: number;
 }
@@ -143,9 +145,10 @@ const boardRows = computed<BoardRow[]>(() => {
       idx,
       rank: mod.rank,
       title: mod.title,
-      note: mod.lost > 0 ? `被 ${covered} 处覆盖` : `占住 ${mod.won} 条路径`,
+      note: mod.lost > 0 ? `被 ${covered} 个 MOD 覆盖` : `占住 ${mod.won} 条路径`,
       paths,
       invalid: mod.lost > 0,
+      lost: mod.lost,
       width: Math.max(100 - i * step, floor),
     };
   });
@@ -186,8 +189,15 @@ interface BoardLink {
   to: number;
   count: number;
   samples: string[];
-  /** 被略去的冲突：撞在更晚加载的行上，不画（见 `links`） */
+  /** 被略去的冲突：撞在别的更早加载的行上，不画（见 `links`） */
   dropped: number;
+  /**
+   * 被略去的那些冲突分别撞在谁身上（图里的行下标 + 条数）。
+   *
+   * 悬浮时要说清「被谁占住」：只给个条数的话，用户会以为是别的更晚加载的
+   * MOD 抢了——其实那些 MOD 都比这一行**先**加载，不然就轮不到这一行失效。
+   */
+  droppedOthers: { idx: number; count: number }[];
 }
 
 const rowIndexOf = computed(() => {
@@ -212,15 +222,24 @@ const links = computed<BoardLink[]>(() => {
     if (from === undefined || to === undefined || from === to) continue;
     const cur = best.get(from);
     if (!cur) {
-      best.set(from, { from, to, count: p.count, samples: p.samples, dropped: 0 });
+      best.set(from, {
+        from,
+        to,
+        count: p.count,
+        samples: p.samples,
+        dropped: 0,
+        droppedOthers: [],
+      });
     } else if (to < cur.to) {
       // 更早加载的一条顶上来，原来那条的路径数也算进「略去」
+      cur.droppedOthers.push({ idx: cur.to, count: cur.count });
       cur.dropped += cur.count;
       cur.to = to;
       cur.count = p.count;
       cur.samples = p.samples;
     } else {
       cur.dropped += p.count;
+      cur.droppedOthers.push({ idx: to, count: p.count });
     }
   }
   return [...best.values()];
@@ -588,28 +607,47 @@ function drawLinks() {
       emphasize((p) => p.g === g.from || (p.g === null && p.t !== null && targets.has(p.t)));
       const row = boardRows.value[g.from];
       // 一处「冲突」是一对 MOD，但一对 MOD 之间常常撞了好几条路径（同一套材质、
-      // 同一张原版资源）。标题按**路径条数**说，明细里把路径都列出来，
-      // 只列第一条再写个「共 2 条」会让人以为漏了东西。
+      // 同一张原版资源）。标题按**这一行一共丢了多少条路径**说——那才是「我装它
+      // 有没有用」的数字；画在图上的那一条线只占其中一部分，差别在脚注里说明。
       const total = g.branches.reduce((n, b) => n + b.link.count, 0);
-      /** 画不下（撞在更晚加载的行上）的路径数 */
+      const lostAll = row?.lost ?? total;
+      /** 图上没画出来的那部分：撞在别的更早加载的行上 */
       const dropped = g.branches.reduce((n, b) => n + b.link.dropped, 0);
+      /** 那些「别的行」分别是谁（合并同一个） */
+      const droppedNames = (() => {
+        const agg = new Map<number, number>();
+        for (const b of g.branches) {
+          for (const o of b.link.droppedOthers) {
+            agg.set(o.idx, (agg.get(o.idx) ?? 0) + o.count);
+          }
+        }
+        return [...agg.entries()]
+          .map(([idx, n]) => {
+            const other = boardRows.value[idx];
+            return other ? `#${other.rank} ${other.title}（${n} 条）` : `另一个 MOD（${n} 条）`;
+          })
+          .join("、");
+      })();
       const items: TipItem[] = [];
       for (const b of g.branches) {
         const to = boardRows.value[b.link.to];
         const label = `→ #${to?.rank ?? "?"} ${to?.title ?? ""}`;
         const shown = b.link.samples.slice(0, 3);
-        shown.forEach((path, i) => items.push({ path, text: i === 0 ? label : "" }));
+        shown.forEach((path, i) =>
+          items.push({ path, text: i === 0 ? `${label}（${b.link.count} 条）` : "" }),
+        );
         if (!shown.length) items.push({ path: "（路径样例已省略）", text: label });
         if (b.link.count > shown.length) {
           items.push({ path: `… 还有 ${b.link.count - shown.length} 条`, text: "" });
         }
       }
       showTip(e as MouseEvent, {
-        title: `#${row?.rank ?? "?"} ${row?.title ?? ""} 引出的 ${total} 条冲突路径`,
+        title: `#${row?.rank ?? "?"} ${row?.title ?? ""}：${lostAll} 条路径被更早加载的 MOD 占住`,
         items,
         foot: dropped
-          ? `另有 ${dropped} 条路径也与更晚加载的 MOD 冲突，图上只保留最先加载的那条`
-          : undefined,
+          ? `上面列的是被最先加载那个占住的 ${total} 条；另有 ${dropped} 条被更早加载的 ` +
+            `${droppedNames || "另一个 MOD"} 占住，同样不生效。图上每行只画最先加载那一条的连线`
+          : "这些文件在游戏里不会生效——先加载的 MOD 已经占住了同名路径",
       });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
