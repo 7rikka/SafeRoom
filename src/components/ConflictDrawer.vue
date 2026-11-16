@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useConflicts } from "@/composables/useConflicts";
 import type { ConflictMod, ConflictPair } from "@/types";
+import { uiZoom } from "@/utils";
 
 /**
  * 冲突检测抽屉：按加载顺序把「同一条包内路径被多个 MOD 各带一份」画成关系图。
@@ -18,10 +19,19 @@ import type { ConflictMod, ConflictPair } from "@/types";
 
 const { job, report, visible, running, close, again, cancel, init } = useConflicts();
 
-/** 组件常驻（App 里挂一次），订阅在这里起：抽屉还没打开时也在收进度 */
+/** 组件常驻（App 里挂一次），订阅在这里起：还没打开时也在收进度 */
 onMounted(() => {
   void init();
+  window.addEventListener("keydown", onKey);
 });
+
+/** 现在是应用内窗口，Esc 就该能关（抽屉时代没做，浮在整页上更需要） */
+function onKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && visible.value) {
+    e.stopPropagation();
+    close();
+  }
+}
 
 /** 点一行只看它相关的冲突；再点一次取消 */
 const focus = ref<number | null>(null);
@@ -219,20 +229,63 @@ interface TipState {
   foot?: string;
 }
 const tip = ref<TipState | null>(null);
+const tipEl = ref<HTMLElement | null>(null);
+/** 最后一次鼠标位置（**视觉**像素）：重画后要按它把提示贴回去 */
+let lastPointer: { x: number; y: number } | null = null;
+/** 已量过真实尺寸：每次新开一个提示都要重新量 */
+let tipSized = false;
+const TIP_PAD = 16;
 
-function placeTip(e: MouseEvent) {
+/**
+ * 提示框按**布局**坐标贴边。
+ *
+ * `clientX/clientY` 是视觉坐标（受 `html { zoom }` 影响），`style.left/top` 是布局
+ * 坐标，直接写会越靠右下偏得越多——本机 125% 时能偏出 1/4 屏。折算见
+ * `utils.uiZoom`。
+ */
+function placeTipNow() {
   const t = tip.value;
   if (!t) return;
-  const pad = 16;
-  // 不测量实际尺寸：宽度上限写在 CSS 里，按最坏情况估一个，够用来判边界
-  const w = Math.min(380, 140 + Math.max(...t.items.map((i) => i.path.length), 20) * 5.2);
-  const h = 34 + t.items.length * 24 + (t.foot ? 22 : 0);
-  let x = e.clientX + pad;
-  let y = e.clientY + pad;
-  if (x + w > window.innerWidth - 8) x = Math.max(8, e.clientX - w - pad);
-  if (y + h > window.innerHeight - 8) y = Math.max(8, e.clientY - h - pad);
+  const zoom = uiZoom();
+  const px = (lastPointer?.x ?? 0) / zoom;
+  const py = (lastPointer?.y ?? 0) / zoom;
+  // 视口尺寸也要折回布局坐标：`clientWidth` 在 html 带 zoom 时仍是视觉值
+  const vw = window.innerWidth / zoom;
+  const vh = window.innerHeight / zoom;
+  // 还没挂上 DOM 时按最坏情况估一个，挂上后下一帧再量
+  const w = tipEl.value?.offsetWidth ?? 260;
+  const h = tipEl.value?.offsetHeight ?? 64;
+  let x = px + TIP_PAD;
+  let y = py + TIP_PAD;
+  if (x + w > vw - 8) x = Math.max(8, px - w - TIP_PAD);
+  if (y + h > vh - 8) y = Math.max(8, py - h - TIP_PAD);
   t.x = x;
   t.y = y;
+}
+
+/** 开一个新提示：先按鼠标位置摆上去，等 DOM 落地再按真实尺寸挪一次 */
+function showTip(e: MouseEvent, body: Omit<TipState, "x" | "y">) {
+  const zoom = uiZoom();
+  lastPointer = { x: e.clientX, y: e.clientY };
+  tipSized = false;
+  tip.value = { ...body, x: e.clientX / zoom + TIP_PAD, y: e.clientY / zoom + TIP_PAD };
+  void nextTick(() => {
+    tipSized = true;
+    placeTipNow();
+  });
+}
+
+/** 鼠标在连线上移动时跟着走 */
+function placeTip(e: MouseEvent) {
+  if (!tip.value) return;
+  lastPointer = { x: e.clientX, y: e.clientY };
+  placeTipNow();
+  if (!tipSized) {
+    void nextTick(() => {
+      tipSized = !!tipEl.value;
+      placeTipNow();
+    });
+  }
 }
 
 function stroke(node: SVGElement, color = "var(--danger)") {
@@ -271,6 +324,10 @@ function clearSvg() {
   svgEl?.remove();
   svgEl = null;
   parts = [];
+  // 节点一换，鼠标底下的旧节点不会再有 mouseleave，提示框就会留在原地飘着
+  // （用户看到的就是「悬浮框偏离鼠标」）。重画一律先收掉。
+  tip.value = null;
+  lastPointer = null;
 }
 
 function drawLinks() {
@@ -438,18 +495,25 @@ function drawLinks() {
       const targets = new Set(g.branches.map((b) => b.link.to));
       emphasize((p) => p.g === g.from || (p.g === null && p.t !== null && targets.has(p.t)));
       const row = boardRows.value[g.from];
-      tip.value = {
-        x: 0,
-        y: 0,
-        title: `#${row?.rank ?? "?"} ${row?.title ?? ""} 引出的 ${g.branches.length} 处冲突`,
-        items: g.branches.map((b) => ({
-          path: b.link.samples[0] ?? "（路径样例已省略）",
-          text: `→ #${boardRows.value[b.link.to]?.rank ?? "?"} ${
-            boardRows.value[b.link.to]?.title ?? ""
-          }${b.link.count > 1 ? `（共 ${b.link.count} 条）` : ""}`,
-        })),
-      };
-      placeTip(e as MouseEvent);
+      // 一处「冲突」是一对 MOD，但一对 MOD 之间常常撞了好几条路径（同一套材质、
+      // 同一张原版资源）。标题按**路径条数**说，明细里把路径都列出来，
+      // 只列第一条再写个「共 2 条」会让人以为漏了东西。
+      const total = g.branches.reduce((n, b) => n + b.link.count, 0);
+      const items: TipItem[] = [];
+      for (const b of g.branches) {
+        const to = boardRows.value[b.link.to];
+        const label = `→ #${to?.rank ?? "?"} ${to?.title ?? ""}`;
+        const shown = b.link.samples.slice(0, 3);
+        shown.forEach((path, i) => items.push({ path, text: i === 0 ? label : "" }));
+        if (!shown.length) items.push({ path: "（路径样例已省略）", text: label });
+        if (b.link.count > shown.length) {
+          items.push({ path: `… 还有 ${b.link.count - shown.length} 条`, text: "" });
+        }
+      }
+      showTip(e as MouseEvent, {
+        title: `#${row?.rank ?? "?"} ${row?.title ?? ""} 引出的 ${total} 条冲突路径`,
+        items,
+      });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
     hit.addEventListener("mouseleave", hideTip);
@@ -512,14 +576,11 @@ function drawLinks() {
           items.push({ path: `… 还有 ${b.link.count - 3} 条`, text: "" });
         }
       }
-      tip.value = {
-        x: 0,
-        y: 0,
+      showTip(e as MouseEvent, {
         title: `有 ${c.from.length} 处冲突指向 #${row?.rank ?? "?"} ${row?.title ?? ""}`,
         items,
         foot: `以 #${row?.rank ?? "?"} 为准，上面这些行带的同名路径不生效`,
-      };
-      placeTip(e as MouseEvent);
+      });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
     hit.addEventListener("mouseleave", hideTip);
@@ -575,7 +636,7 @@ watch(visible, (on) => {
 <template>
   <Teleport to="body">
     <div v-if="visible" class="overlay" @click.self="close">
-      <aside class="drawer" role="dialog" aria-modal="true" aria-label="路径冲突检测">
+      <section class="win" role="dialog" aria-modal="true" aria-label="路径冲突检测">
         <header class="head">
           <div class="head-main">
             <h2 class="title">
@@ -599,7 +660,7 @@ watch(visible, (on) => {
           </div>
         </header>
 
-        <div class="body">
+        <div class="body" @scroll.passive="tip = null">
           <!-- 进度 -->
           <section v-if="running" class="card progress-card">
             <div class="progress-top">
@@ -677,7 +738,7 @@ watch(visible, (on) => {
                   只在末端汇聚成一个箭头。悬浮连线看冲突的文件路径，点一行只看它相关的冲突。
                 </p>
 
-                <div ref="boardEl" class="board">
+                <div ref="boardEl" class="board" @mouseleave="tip = null">
                   <div
                     v-for="row in boardRows"
                     :key="row.idx"
@@ -764,21 +825,28 @@ watch(visible, (on) => {
             <button class="btn btn-primary" @click="again">开始检测</button>
           </div>
         </div>
-      </aside>
+      </section>
+    </div>
+  </Teleport>
 
-      <!-- 悬浮提示：位置跟鼠标走，内容用模板渲染（路径里可能有 `<` 之类） -->
-      <div
-        v-if="tip"
-        class="cf-tip"
-        :style="{ left: `${tip.x}px`, top: `${tip.y}px` }"
-      >
-        <div class="tip-title">{{ tip.title }}</div>
-        <div v-for="(item, i) in tip.items" :key="i" class="tip-item">
-          <code>{{ item.path }}</code>
-          <span v-if="item.text" class="tip-row">{{ item.text }}</span>
-        </div>
-        <div v-if="tip.foot" class="tip-foot">{{ tip.foot }}</div>
+  <!--
+    悬浮提示单独 Teleport：不能留在 `.overlay` 里 —— 它带 `backdrop-filter`，
+    那会让 fixed 子元素以它为定位基准（只要哪天 overlay 有了位移/缩放，提示框就
+    整体跟着偏）。放在 body 下、以视口为基准最稳。
+  -->
+  <Teleport to="body">
+    <div
+      v-if="tip && visible"
+      ref="tipEl"
+      class="cf-tip"
+      :style="{ left: `${tip.x}px`, top: `${tip.y}px` }"
+    >
+      <div class="tip-title">{{ tip.title }}</div>
+      <div v-for="(item, i) in tip.items" :key="i" class="tip-item">
+        <code>{{ item.path }}</code>
+        <span v-if="item.text" class="tip-row">{{ item.text }}</span>
       </div>
+      <div v-if="tip.foot" class="tip-foot">{{ tip.foot }}</div>
     </div>
   </Teleport>
 </template>
@@ -787,13 +855,16 @@ watch(visible, (on) => {
 .overlay {
   position: fixed;
   inset: 0;
-  /* 层级：MOD 详情抽屉 60 < 清单对话框 70 < 应用进度 74 < 本抽屉 76 < Toast 80。
+  /* 层级：MOD 详情抽屉 60 < 清单对话框 70 < 应用进度 74 < 本窗口 76 < Toast 80。
      要高于清单对话框：清单里点「冲突检测」时它是盖在那个对话框上面打开的。 */
   z-index: 76;
   background: var(--overlay);
   backdrop-filter: blur(2px);
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: center;
+  /* 应用内全屏：四周只留一圈边，看起来是一扇盖住整个应用的窗口 */
+  padding: 8px;
   animation: fade-in 0.18s ease both;
 }
 
@@ -803,14 +874,25 @@ watch(visible, (on) => {
   }
 }
 
-.drawer {
-  width: min(1040px, 97vw);
+@keyframes win-in {
+  from {
+    opacity: 0;
+    transform: scale(0.99);
+  }
+}
+
+.win {
+  width: min(1560px, 100%);
   height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--drawer-bg);
-  border-left: 1px solid var(--border-strong);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
   box-shadow: var(--shadow-lg);
+  animation: win-in 0.18s cubic-bezier(0.2, 0.8, 0.3, 1) both;
 }
 
 .head {
