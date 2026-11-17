@@ -1394,10 +1394,13 @@ function onFolderDrop(id: string, event: DragEvent) {
   min-width: 0;
 }
 
-/* 窄窗口先砍标签列，再砍加载顺序列，保证名称不被挤没 */
+/* 窄窗口先砍标签列，再砍加载顺序列，保证名称不被挤没。
+   注意这里重写的是**整套**列宽：`--cols` 里少写一档，格子就会整体错位一列
+   （每行固定 7 个 cell，缺选择列那 22px 的话，全行都往右串一格，名称被压到
+   70px 宽、勾选框跑到 1fr 的大格子里居中）。 */
 @media (max-width: 1180px) {
   .table {
-    --cols: minmax(0, 1fr) 70px 88px 92px 78px 96px;
+    --cols: 22px minmax(0, 1fr) 70px 88px 92px 78px 96px;
   }
 
   .row .col-tags .tag:nth-child(2) {
@@ -1406,24 +1409,30 @@ function onFolderDrop(id: string, event: DragEvent) {
 }
 
 /* 再窄一档先砍「加载顺序」：1100 左右名称列只剩一百多像素，
-   会被 WORKSHOP 徽章吃光，标题显示成一个字母 */
+   会被 WORKSHOP 徽章吃光，标题显示成一个字母。
+
+   隐藏走 :deep()：组行是子组件（GroupRow.vue）渲染的，scoped 的 `.col-rank`
+   带的是本组件的 data-v 属性，选不中它内部那几个 cell —— 组行会比别人多出
+   一格，整格被挤到下一行去（编辑/删除按钮跑到行尾另起一行）。 */
 @media (max-width: 1160px) {
   .table {
-    --cols: minmax(0, 1fr) 70px 88px 78px 96px;
+    /* 加载顺序列已隐藏 → 少一档（选择 / 名称 / 体积 / 标签 / 状态 / 操作） */
+    --cols: 22px minmax(0, 1fr) 70px 88px 78px 96px;
   }
 
-  .col-rank {
+  .table :deep(.col-rank) {
     display: none;
   }
 }
 
 @media (max-width: 1040px) {
   .table {
-    --cols: minmax(0, 1fr) 70px 92px 96px;
+    /* 标签 + 加载顺序都隐藏 → 选择 / 名称 / 体积 / 状态 / 操作 */
+    --cols: 22px minmax(0, 1fr) 70px 92px 96px;
   }
 
-  .col-tags,
-  .col-rank {
+  .table :deep(.col-tags),
+  .table :deep(.col-rank) {
     display: none;
   }
 }
