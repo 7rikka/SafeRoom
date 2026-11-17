@@ -1616,8 +1616,14 @@ pub fn download_cancel(app: AppHandle, state: State<'_, AppState>, key: String) 
 pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
     let ok = state.downloads.retry(&key);
     if ok {
-        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
-            let _ = app.emit(downloads::EVENT, &task);
+        // 重试的若是组内子项，父组任务此刻刚被拉回 grouping —— 一起广播，
+        // 否则界面要等这个子任务第一次进度回调才会把它从「已完成」挪回「进行中」
+        let all = state.downloads.list();
+        let parent = all.iter().find(|t| t.key == key).and_then(|t| t.parent.clone());
+        for task in all.iter().filter(|t| {
+            t.key == key || Some(t.key.as_str()) == parent.as_deref()
+        }) {
+            let _ = app.emit(downloads::EVENT, task);
         }
         downloads::ensure_worker(&app);
     }

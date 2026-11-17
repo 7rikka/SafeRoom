@@ -518,16 +518,34 @@ impl DownloadManager {
         false
     }
 
+    /// 重试一条任务；组内的子项重试时，顺手把父组任务从「已落定」拉回「整组下载中」。
+    ///
+    /// 子任务是一条独立任务（有自己的 key、自己的线程），所以重试一个失败的分片不需要
+    /// 动整个组：其它已完成的文件保持 done，父组只负责重新汇总。但父组在被 settle_group
+    /// 落定过之后 status 已经是 error/done、finished_at 有值，不拉回来它会一直躺在
+    /// 「已完成」里，子任务重下的进度也没人汇总。
     pub fn retry(&self, key: &str) -> bool {
         if let Ok(mut tasks) = self.tasks.lock() {
-            if let Some(task) = tasks.iter_mut().find(|t| t.key == key) {
+            let Some(index) = tasks.iter().position(|t| t.key == key) else {
+                return false;
+            };
+            let parent_key = {
+                let task = &tasks[index];
                 if task.is_active() {
                     return false;
                 }
+                task.parent.clone()
+            };
+            {
+                let task = &mut tasks[index];
                 task.status = "queued".to_string();
                 task.percent = 0.0;
                 task.bytes_done = 0;
-                task.bytes_total = 0;
+                // 组内子项的体积来自合集清单：清成 0 会让父组的合计变小、百分比
+                // 立刻虚高，进度条还会往回跳。等解析出真实大小再覆盖。
+                if task.parent.is_none() {
+                    task.bytes_total = 0;
+                }
                 task.speed = 0;
                 task.threads = 0;
                 task.chunks.clear();
@@ -542,8 +560,20 @@ impl DownloadManager {
                 // 重试是从头再来，上一轮的断点作废
                 task.resume.clear();
                 task.part = None;
-                return true;
             }
+            if let Some(parent_key) = parent_key {
+                if let Some(parent) = tasks.iter_mut().find(|t| t.key == parent_key) {
+                    // 只拉状态，不碰 bytes_done / percent：其它文件已经下完的进度要留着
+                    if !parent.is_active() {
+                        parent.status = "grouping".to_string();
+                        parent.finished_at = None;
+                        parent.error = None;
+                        parent.speed = 0;
+                        parent.message = "准备下载…".to_string();
+                    }
+                }
+            }
+            return true;
         }
         false
     }
@@ -1472,7 +1502,7 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
                 task.message = "已取消".to_string();
             } else {
                 task.status = "error".to_string();
-                task.error = Some(format!("{} 个文件没下成", failed));
+                task.error = Some(format!("{failed} 个文件下载失败"));
                 task.message = format!("{finished}/{} 完成", children.len());
             }
         }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
+import type { IconName } from "@/components/icon-paths";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useVerify } from "@/composables/useVerify";
@@ -58,9 +59,12 @@ onMounted(() => {
 });
 
 const stats = computed(() => {
-  const done = tasks.value.filter((t) => t.status === "done").length;
-  const failed = tasks.value.filter((t) => t.status === "error").length;
-  const totalBytes = tasks.value
+  // 只算顶层任务：组任务的子项也在表里，一起统计会把「1 个合集」数成 9 个任务，
+  // 累计体积还会被父子重复加一遍
+  const top = tasks.value.filter((t) => !t.parent);
+  const done = top.filter((t) => t.status === "done").length;
+  const failed = top.filter((t) => t.status === "error").length;
+  const totalBytes = top
     .filter((t) => t.status === "done")
     .reduce((sum, t) => sum + t.bytesTotal, 0);
   return { done, failed, totalBytes };
@@ -106,7 +110,23 @@ const runningDetail = computed(() =>
     .join("\n"),
 );
 
+/** 组里已经下完几项 */
+function doneItemCount(task: DownloadTask): number {
+  return task.items.filter((it) => itemStatus(it) === "done").length;
+}
+
+/**
+ * 「部分失败」：组里有下成的、也有没下成的。
+ *
+ * 后端这种情况只写 status = error（它不分「全挂」和「挂一个」），于是一个 8/9
+ * 完成的合集在界面上跟「一个都没下成」长得一样 —— 用户看到「失败」会以为整组白下。
+ */
+function isPartial(task: DownloadTask): boolean {
+  return task.items.length > 0 && task.status === "error" && doneItemCount(task) > 0;
+}
+
 function statusText(task: DownloadTask): string {
+  if (isPartial(task)) return "部分失败";
   switch (task.status) {
     case "queued":
       return "排队中";
@@ -259,6 +279,63 @@ function messageOf(task: DownloadTask): string {
   const moving = task.items.find((it) => MOVING_TEXT[itemStatus(it)]);
   if (!moving) return task.message;
   return MOVING_TEXT[itemStatus(moving)];
+}
+
+/** 状态 chip 的配色档：部分失败单独一档，别跟「全挂」用同一个红色 */
+function statusClass(task: DownloadTask): string {
+  return isPartial(task) ? "partial" : task.status;
+}
+
+/** 子项行首的状态图标 */
+function itemIcon(item: DownloadItem): IconName {
+  switch (itemStatus(item)) {
+    case "done":
+      return "check";
+    case "error":
+      return "alert";
+    case "canceled":
+      return "x";
+    case "paused":
+      return "pause";
+    case "queued":
+      return "clock";
+    case "verifying":
+      return "verify";
+    case "copying":
+      return "copy";
+    default:
+      return "download";
+  }
+}
+
+/** 失败的子项可以单独重来，不用整组重下 */
+function itemCanRetry(item: DownloadItem): boolean {
+  const status = itemStatus(item);
+  return !!item.taskKey && (status === "error" || status === "canceled");
+}
+
+/** 组里已经废掉的分片数（整组还在跑时也用得上） */
+function failItemCount(task: DownloadTask): number {
+  return task.items.filter((it) => {
+    const status = itemStatus(it);
+    return status === "error" || status === "canceled";
+  }).length;
+}
+
+function retryItem(item: DownloadItem): void {
+  if (item.taskKey) void retry(item.taskKey);
+}
+
+/**
+ * 组任务的重试：父壳自己不下载，直接重试它只会让 worker 去取一个并不存在的物品。
+ * 该重来的是组里没下成的那几项 —— 已经下完的一条都不用动。
+ */
+async function retryGroup(task: DownloadTask): Promise<void> {
+  const retryable = task.items.filter((it) => it.taskKey && itemCanRetry(it));
+  const targets = retryable.length ? retryable : task.items.filter((it) => it.taskKey);
+  for (const item of targets) {
+    if (item.taskKey) await retry(item.taskKey);
+  }
 }
 
 /** 秒数 → 人话 */
@@ -667,7 +744,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
                 </span>
               </template>
               <span v-else class="chip ws">WORKSHOP</span>
-              <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+              <span class="chip" :class="statusClass(task)">{{ statusText(task) }}</span>
             </div>
 
             <div class="meta-line">
@@ -729,19 +806,42 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               <span v-if="task.status === 'paused'" class="progress-speed paused-note">
                 进度已保留，点「开始」继续
               </span>
+              <!-- 整组还在跑的时候，也得让人知道里头已经有一条废了，否则要等收尾才看见 -->
+              <span v-if="failItemCount(task)" class="progress-speed fail-note">
+                {{ failItemCount(task) }} 个文件下载失败
+              </span>
               <span class="progress-num">{{ Math.round(percentOf(task)) }}%</span>
             </div>
 
             <!-- 组任务的子项：哪一 Part 卡住了一眼看得出来 -->
             <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
-              <li v-for="item in task.items" :key="item.workshopId" class="gi" :class="itemStatus(item)">
-                <span class="gi-dot" />
+              <li
+                v-for="item in task.items"
+                :key="item.workshopId"
+                class="gi"
+                :class="itemStatus(item)"
+              >
+                <span class="gi-state">
+                  <Icon :name="itemIcon(item)" :size="11" />
+                  {{ itemStateText(itemStatus(item)) }}
+                </span>
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
-                <span class="gi-state">{{ itemStateText(itemStatus(item)) }}</span>
-                <span v-if="itemPercent(item) !== null" class="gi-pct mono">
-                  {{ Math.round(itemPercent(item)!) }}%
+                <span class="gi-track" aria-hidden="true">
+                  <span class="gi-fill" :style="{ width: `${itemPercent(item) ?? 0}%` }" />
+                </span>
+                <span class="gi-pct mono">
+                  {{ itemPercent(item) === null ? "—" : `${Math.round(itemPercent(item)!)}%` }}
                 </span>
                 <span class="gi-size mono">{{ itemSizeText(item) }}</span>
+                <button
+                  v-if="itemCanRetry(item)"
+                  class="gi-retry"
+                  :title="`只重下这一个文件：${item.title}`"
+                  @click.stop="retryItem(item)"
+                >
+                  <Icon name="refresh" :size="10" /> 重试
+                </button>
+                <span v-else class="gi-retry-slot" />
               </li>
             </ul>
           </div>
@@ -801,7 +901,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
                 组 · {{ task.items.length }} 个文件
               </span>
               <span v-else class="chip ws">WORKSHOP</span>
-              <span class="chip" :class="task.status">{{ statusText(task) }}</span>
+              <span class="chip" :class="statusClass(task)">{{ statusText(task) }}</span>
               <!-- 只有「游戏缓存」值得单独标一下（说明没走网络）；CDN 直链是默认路径，
                    每张卡都挂一个等于噪音 -->
               <span v-if="task.source === 'game-cache'" class="chip">游戏缓存</span>
@@ -825,27 +925,75 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
                 <span class="dot-sep">·</span>
                 <span>{{ formatRelative(task.finishedAt) }}</span>
               </template>
+              <!-- 已落定的组任务也要能摊开看：哪些下成了、哪个是补下的 -->
+              <button
+                v-if="task.items.length"
+                class="items-toggle"
+                :aria-expanded="openItems.includes(task.key)"
+                @click="toggleItems(task.key)"
+              >
+                {{ openItems.includes(task.key) ? "收起文件" : "看每个文件" }}
+                <Icon :name="openItems.includes(task.key) ? 'chevronLeft' : 'chevronRight'" :size="10" />
+              </button>
             </div>
 
             <p v-if="task.status === 'error' && task.error" class="error-text">
               <Icon name="alert" :size="13" /> {{ task.error }}
             </p>
 
-            <div v-else-if="task.status === 'done'" class="done-line">
+            <div v-if="task.status === 'done' || isPartial(task)" class="done-line">
               <!-- 行首不放图标：勾会把文字往右顶一格，跟上面那行（#id · 库 · 文件）
                    的左缘错开；「已完成」已经有绿色 chip 和缩略图角标在说了 -->
-              <span>{{ doneMessage(task) }}</span>
-              <span v-if="doneStat(task)" class="progress-stat">{{ doneStat(task) }}</span>
+              <template v-if="isPartial(task)">
+                <span>已下成的 {{ doneItemCount(task) }} 个文件已经入库</span>
+              </template>
+              <template v-else>
+                <span>{{ doneMessage(task) }}</span>
+                <span v-if="doneStat(task)" class="progress-stat">{{ doneStat(task) }}</span>
+              </template>
               <button class="link" @click="emit('goto', 'library')">在 MOD 库查看</button>
               <button class="link" @click="openAddonsDir()">打开库目录</button>
             </div>
+
+            <!-- 历史里的组任务同样能摊开：8/9 那种情况得看得出缺的是哪一个 -->
+            <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
+              <li
+                v-for="item in task.items"
+                :key="item.workshopId"
+                class="gi"
+                :class="itemStatus(item)"
+              >
+                <span class="gi-state">
+                  <Icon :name="itemIcon(item)" :size="11" />
+                  {{ itemStateText(itemStatus(item)) }}
+                </span>
+                <span class="gi-title" :title="item.title">{{ item.title }}</span>
+                <span class="gi-track" aria-hidden="true">
+                  <span class="gi-fill" :style="{ width: `${itemPercent(item) ?? 0}%` }" />
+                </span>
+                <span class="gi-pct mono">
+                  {{ itemPercent(item) === null ? "—" : `${Math.round(itemPercent(item)!)}%` }}
+                </span>
+                <span class="gi-size mono">{{ itemSizeText(item) }}</span>
+                <button
+                  v-if="itemCanRetry(item)"
+                  class="gi-retry"
+                  :title="`只重下这一个文件：${item.title}`"
+                  @click.stop="retryItem(item)"
+                >
+                  <Icon name="refresh" :size="10" /> 重试
+                </button>
+                <span v-else class="gi-retry-slot" />
+              </li>
+            </ul>
           </div>
 
           <div class="task-actions">
             <button
               v-if="task.status !== 'done'"
               class="btn btn-ghost btn-sm"
-              @click="retry(task.key)"
+              :title="task.items.length ? '重下这个组里没成的文件，已完成的不会重下' : '从头重下这条任务'"
+              @click="task.items.length ? retryGroup(task) : retry(task.key)"
             >
               <Icon name="refresh" :size="14" /> 重试
             </button>
@@ -1203,54 +1351,72 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   background: var(--hover);
 }
 
-/* 组的子项列表：一行一个文件，状态用左侧小圆点表示 */
+/* 组的子项列表：一行一个文件。状态、进度、体积各占一列，行尾才放操作按钮 ——
+   光靠一句文字说「排队 / 失败」，扫九行看不出谁在动、谁掉队了 */
 .group-items {
   list-style: none;
   margin: 7px 0 0;
-  padding: 6px 8px;
+  padding: 4px;
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  border-radius: 7px;
+  gap: 1px;
+  border-radius: var(--radius-sm);
   background: var(--fill-soft);
   border: 1px solid var(--border);
-  max-height: 190px;
+  max-height: 210px;
   overflow-y: auto;
 }
 
 .gi {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
   font-size: 11px;
   color: var(--text-2);
 }
 
-.gi-dot {
+.gi:hover {
+  background: var(--hover);
+}
+
+/* 状态列：图标 + 两个字，固定宽度让九行的标题左缘对齐 */
+.gi-state {
   flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--text-3);
-  opacity: 0.5;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 58px;
+  font-size: 10px;
+  color: var(--text-3);
 }
 
-.gi.done .gi-dot {
-  background: var(--ok-text, #2e9e5b);
-  opacity: 1;
+.gi.done .gi-state {
+  color: var(--ok-text);
 }
 
-.gi.downloading .gi-dot,
-.gi.copying .gi-dot,
-.gi.resolving .gi-dot,
-.gi.verifying .gi-dot {
-  background: var(--accent);
-  opacity: 1;
+.gi.error .gi-state {
+  color: var(--danger-text);
 }
 
-.gi.error .gi-dot {
-  background: var(--danger-text, #c0392b);
-  opacity: 1;
+.gi.downloading .gi-state,
+.gi.copying .gi-state,
+.gi.resolving .gi-state,
+.gi.verifying .gi-state {
+  color: var(--accent-text);
+}
+
+/* 正在下载的那一行给整行一层极淡的底色，眼睛先找到它 */
+.gi.downloading,
+.gi.copying,
+.gi.verifying {
+  background: var(--accent-soft);
+}
+
+.gi.error {
+  background: var(--danger-soft);
 }
 
 .gi-title {
@@ -1262,32 +1428,81 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 }
 
 .gi.error .gi-title {
-  color: var(--danger-text, #c0392b);
+  color: var(--danger-text);
 }
 
-.gi-state {
+/* 细进度条：只做「大概走到哪」的提示，精确数字在旁边 */
+.gi-track {
   flex: none;
+  width: 84px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+.gi-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--text-3);
+  transition: width 0.3s ease;
+}
+
+/* 下完的那几条压淡一半：九行满格绿条会连成一片「绿色矩阵」，把注意力从
+   真正在动的那行抢走。状态列已经说了「完成」，条只是结构性的存在 */
+.gi.done .gi-fill {
+  background: var(--ok);
+  opacity: 0.5;
+}
+
+.gi.downloading .gi-fill,
+.gi.copying .gi-fill,
+.gi.verifying .gi-fill {
+  background: var(--accent);
+}
+
+.gi-pct {
+  flex: none;
+  width: 30px;
   font-size: 10px;
   color: var(--text-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .gi-size {
   flex: none;
   font-size: 10px;
   color: var(--text-3);
-  /* 「已下 / 总」比单个数字长，给个下限 + 右对齐，右边百分比列才不会左右跳 */
-  min-width: 92px;
+  /* 「已下 / 总」比单个数字长，给个下限 + 右对齐，各行的这一列才不会左右跳 */
+  min-width: 96px;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-.gi-pct {
+/* 行尾重试：只有失败/取消的行有，其余留等宽占位，保证所有行的右缘是一条线 */
+.gi-retry,
+.gi-retry-slot {
   flex: none;
-  width: 34px;
+  width: 48px;
+}
+
+.gi-retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid var(--danger-line);
+  background: transparent;
+  color: var(--danger-text);
   font-size: 10px;
-  color: var(--text-2);
-  text-align: right;
-  font-variant-numeric: tabular-nums;
+}
+
+.gi-retry:hover {
+  background: var(--danger-soft);
 }
 
 /* 走代理下载的标记。虚线边框 + 品牌色，和实线的状态标签区分开：
@@ -1323,6 +1538,14 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   color: var(--danger-text);
   background: var(--danger-soft);
   border-color: var(--danger-line);
+}
+
+/* 部分失败：8/9 下成的那种。用警告色而不是失败红 —— 一大半已经落在库里了，
+   跟「一个都没下成」用同一个颜色会让人以为整组白干 */
+.chip.partial {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
 }
 
 .chip.canceled {
@@ -1567,6 +1790,10 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   color: var(--warn-text);
 }
 
+.fail-note {
+  color: var(--danger-text);
+}
+
 .task-actions {
   display: flex;
   flex-direction: column;
@@ -1579,14 +1806,16 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 
 .error-text {
   display: flex;
-  align-items: flex-start;
-  gap: 6px;
+  /* 图标和一行字的视觉中线对不上：文字 line-height 1.5（≈17px），13px 的图标
+     顶到盒子上沿会显得偏高，居中对齐最省事，多行时图标落在中间也不难看 */
+  align-items: center;
+  gap: 5px;
   margin-top: 7px;
   font-size: 11.5px;
   color: var(--danger-text);
   background: var(--danger-soft);
   border: 1px solid var(--danger-line);
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   padding: 7px 9px;
   line-height: 1.5;
 }
