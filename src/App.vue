@@ -238,7 +238,12 @@ function openVpkFromDetail(path: string) {
 
 <template>
   <div class="shell" :class="{ 'no-page-anim': noPageAnim }">
-    <AppSidebar :view="view" @navigate="navigate" @open-addons="lib.openAddonsDir()" />
+    <AppSidebar
+      :view="view"
+      @navigate="navigate"
+      @open-addons="lib.openAddonsDir()"
+      @create-library="showCreateLibrary = true"
+    />
 
     <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
       <!--
@@ -267,7 +272,11 @@ function openVpkFromDetail(path: string) {
       </Transition>
       <Transition name="page" :css="motion">
         <div v-show="view === 'workshop'" class="page">
-          <WorkshopView :preset="workshopPreset" @goto="navigate" />
+          <WorkshopView
+            :preset="workshopPreset"
+            @goto="navigate"
+            @create-library="showCreateLibrary = true"
+          />
         </div>
       </Transition>
       <Transition name="page" :css="motion">

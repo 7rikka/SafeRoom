@@ -13,7 +13,11 @@ import { translateTags } from "@/tags";
 import type { WorkshopCollection, WorkshopItem } from "@/types";
 import { formatBytes, formatDate, formatRelative } from "@/utils";
 
-const emit = defineEmits<{ (e: "goto", view: "library" | "settings" | "downloads"): void }>();
+const emit = defineEmits<{
+  (e: "goto", view: "library" | "settings" | "downloads"): void;
+  /** 还没有 MOD 库时由这里打开「新建库」：游戏目录不能当下载目标 */
+  (e: "create-library"): void;
+}>();
 
 const props = defineProps<{
   /** 外部要求解析的条目（详情面板点「工坊 #id」），seq 变化 = 新请求 */
@@ -33,7 +37,7 @@ watch(
 );
 
 const toast = useToast();
-const { libraries, activeId, refresh, tagLang } = useLibrary();
+const { modLibraries, activeId, refresh, tagLang } = useLibrary();
 const { tasks, add, starting } = useDownloads();
 
 const input = ref("");
@@ -200,10 +204,14 @@ function authorHint(w: WorkshopItem): string {
 
 // 库是异步加载的，首次进这个页面时 activeId 还是 null，
 // 所以在库列表到位后把目标库补上（同时兜底处理库被移除的情况）。
+//
+// 只在**自建库**里挑：游戏目录不是工作库，下载落到 addons 会让「原版」和
+// 「下载的」彻底混在一起（后端 quick_add 也会拒）。一个自建库都没有时留空，
+// 由模板把按钮换成「先建 MOD 库」。
 watch(
-  () => [libraries.value.length, activeId.value] as const,
+  () => [modLibraries.value.length, activeId.value] as const,
   () => {
-    const ids = libraries.value.map((l) => l.id);
+    const ids = modLibraries.value.map((l) => l.id);
     if (!targetLib.value || !ids.includes(targetLib.value)) {
       targetLib.value = activeId.value ?? ids[0] ?? null;
     }
@@ -212,7 +220,7 @@ watch(
 );
 
 const targetLibrary = computed(
-  () => libraries.value.find((l) => l.id === targetLib.value) ?? null,
+  () => modLibraries.value.find((l) => l.id === targetLib.value) ?? null,
 );
 
 const ACTIVE = ["queued", "resolving", "downloading", "copying"];
@@ -522,17 +530,28 @@ async function resolve(text?: string) {
   }
 }
 
+/**
+ * 有库就返回它的 id；没有就弹建库引导并返回 null。
+ *
+ * 只弹一句 toast 用户不知道该去哪儿建，所以顺手把「新建 MOD 库」对话框打开。
+ * 真正的拦截在后端 `quick_add`，这里是让入口干脆不出现「下到游戏目录」这个选项。
+ */
+function requireLibrary(): string | null {
+  if (targetLib.value) return targetLib.value;
+  toast.error("下载需要一个 MOD 库，游戏目录不能当库用");
+  emit("create-library");
+  return null;
+}
+
 /** 加入下载队列：真正的下载在后台队列里跑，这里只管入队和跳转 */
 async function enqueue() {
   const target = item.value;
   if (!target || isActive.value || starting.value) return;
-  if (!targetLib.value) {
-    toast.error("请先创建一个 MOD 库");
-    return;
-  }
+  const libraryId = requireLibrary();
+  if (!libraryId) return;
   const added = await add({
     workshopId: target.id,
-    libraryId: targetLib.value,
+    libraryId,
     title: target.title,
     thumb: target.previewUrl,
   });
@@ -573,10 +592,8 @@ function toggleAll() {
 async function enqueueCollection() {
   const targets = pickedItems.value;
   if (!targets.length || bulkAdding.value) return;
-  if (!targetLib.value) {
-    toast.error("请先创建一个 MOD 库");
-    return;
-  }
+  const libraryId = requireLibrary();
+  if (!libraryId) return;
   bulkAdding.value = true;
   let ok = 0;
   let dup = 0;
@@ -584,7 +601,7 @@ async function enqueueCollection() {
   try {
     for (const it of targets) {
       const res = await add(
-        { workshopId: it.id, libraryId: targetLib.value, title: it.title, thumb: it.previewUrl },
+        { workshopId: it.id, libraryId, title: it.title, thumb: it.previewUrl },
         { silent: true },
       );
       if (!res) failed += 1;
@@ -617,15 +634,13 @@ async function enqueueCollection() {
 async function enqueueAsGroup() {
   const targets = pickedItems.value;
   if (!targets.length || bulkAdding.value) return;
-  if (!targetLib.value) {
-    toast.error("请先创建一个 MOD 库");
-    return;
-  }
+  const libraryId = requireLibrary();
+  if (!libraryId) return;
   const name = (collection.value?.cnTitle || collection.value?.title || "工坊合集").trim();
   bulkAdding.value = true;
   try {
     const res = await api.downloadGroupAdd({
-      libraryId: targetLib.value,
+      libraryId,
       name,
       collectionId: collection.value?.id ?? null,
       cover: collection.value?.previewUrl ?? null,
@@ -666,12 +681,16 @@ function openInBrowser(id: string) {
       </div>
       <div class="target">
         <span class="target-label">下载到</span>
-        <select v-model="targetLib" class="select" :disabled="!libraries.length">
-          <option v-if="!libraries.length" :value="null" disabled>还没有库</option>
-          <option v-for="lib in libraries" :key="lib.id" :value="lib.id">
-            {{ lib.name }}{{ lib.kind === "game" ? "（游戏库）" : "" }}
+        <!-- 没有自建库时不给下拉：列表里只剩游戏目录，选了就是往 addons 里写 -->
+        <select v-if="modLibraries.length" v-model="targetLib" class="select">
+          <option v-for="lib in modLibraries" :key="lib.id" :value="lib.id">
+            {{ lib.name }}
           </option>
         </select>
+        <button v-else class="btn btn-sm" @click="emit('create-library')">
+          <Icon name="plus" :size="14" />
+          新建 MOD 库
+        </button>
       </div>
     </header>
 
@@ -933,7 +952,18 @@ function openInBrowser(id: string) {
         </div>
 
         <div class="item-actions">
+          <!-- 没有自建库时不提供「下载」：目标只能是游戏 addons，那正是要避免的 -->
           <button
+            v-if="!targetLibrary"
+            class="btn btn-primary btn-sm"
+            title="下载需要一个 MOD 库，游戏目录不能当库用"
+            @click="emit('create-library')"
+          >
+            <Icon name="plus" :size="15" />
+            先建 MOD 库
+          </button>
+          <button
+            v-else
             class="btn btn-primary btn-sm"
             :disabled="isActive || starting"
             @click="enqueue()"
@@ -947,7 +977,7 @@ function openInBrowser(id: string) {
           <button class="btn btn-ghost btn-sm" @click="openInBrowser(item.id)">
             <Icon name="external" :size="14" /> 使用浏览器打开
           </button>
-          <span class="faint target-hint">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
+          <span class="faint target-hint">目标：{{ targetLibrary?.name ?? "还没有 MOD 库" }}</span>
         </div>
       </div>
     </article>
@@ -973,7 +1003,7 @@ function openInBrowser(id: string) {
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
             <span class="chip"><Icon name="vpk" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
-            <span class="chip">目标：{{ targetLibrary?.name ?? "未选择库" }}</span>
+            <span class="chip">目标：{{ targetLibrary?.name ?? "还没有 MOD 库" }}</span>
           </div>
           <DescText v-if="colDesc" :segments="colDescSegs" :text="colDesc" />
         </div>
@@ -1058,6 +1088,16 @@ function openInBrowser(id: string) {
 
       <div class="col-actions">
         <button
+          v-if="!targetLibrary"
+          class="btn btn-primary btn-sm"
+          title="下载需要一个 MOD 库，游戏目录不能当库用"
+          @click="emit('create-library')"
+        >
+          <Icon name="plus" :size="15" />
+          先建 MOD 库
+        </button>
+        <button
+          v-else
           class="btn btn-primary btn-sm"
           :disabled="bulkAdding || !picked.length"
           @click="enqueueCollection()"
@@ -1067,7 +1107,7 @@ function openInBrowser(id: string) {
         </button>
         <button
           class="btn btn-sm group-add"
-          :disabled="bulkAdding || !picked.length"
+          :disabled="bulkAdding || !picked.length || !targetLibrary"
           title="把这几个物品当成一个组整体下载：立刻只多一条任务，下完自动在库里建组（分包地图就该这么下）"
           @click="enqueueAsGroup()"
         >

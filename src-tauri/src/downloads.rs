@@ -861,6 +861,20 @@ fn emit_task(app: &AppHandle, task: &DownloadTask) {
 /// 命令层和浏览器深链（`saferoom://`）都走这里：只依赖 `AppHandle`，
 /// 不需要拿命令的 `State`，所以后台线程也能直接调。
 /// 不传 `library_id` 就落到当前激活的库。
+/// 下载目标只能是自建库。
+///
+/// 游戏目录（`addons`）里放的是游戏自己的内容：把下载的 VPK 直接写进去，原版和
+/// 下载的会彻底混在一起，也没法整库迁移。界面已经不列游戏库了，这里再挡一道，
+/// 免得旧配置或手搓的 `libraryId` 绕过去。
+fn ensure_folder(ctx: &libraries::LibraryContext) -> AppResult<()> {
+    if ctx.entry.kind == crate::settings::LibraryKind::Game {
+        return Err(AppError::InvalidPath(
+            "游戏目录不能当 MOD 库：请先新建一个 MOD 库再下载".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn quick_add(
     app: &AppHandle,
     workshop_id: &str,
@@ -871,6 +885,7 @@ pub fn quick_add(
     let state = app.state::<AppState>();
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id)?;
+    ensure_folder(&ctx)?;
 
     let mut task = DownloadTask::new(workshop_id, &ctx.entry.id, &ctx.entry.name);
     if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
@@ -929,6 +944,7 @@ pub fn enqueue_group(
     let state = app.state::<AppState>();
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id)?;
+    ensure_folder(&ctx)?;
 
     // 同一个合集 / 同一个库已经在跑：直接把那条还给界面
     if let Some(existing) = state.downloads.find_active_group(&ctx.entry.id, collection_id, name) {

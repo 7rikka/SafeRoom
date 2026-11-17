@@ -11,7 +11,12 @@ import FpsMeter from "./FpsMeter.vue";
 import Icon from "./Icon.vue";
 
 const props = defineProps<{ view: ViewKey }>();
-defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>();
+defineEmits<{
+  (e: "navigate", view: ViewKey): void;
+  (e: "open-addons"): void;
+  /** 没有自建库时，底部那块就是「新建」入口 */
+  (e: "create-library"): void;
+}>();
 
 /** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
 /** 构建时的版本号；beta 频道会显示成 `0.0.1-beta`，由 useUpdate 统一处理 */
@@ -116,11 +121,17 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 
     <div class="spacer" />
 
-    <!-- 底部只留一行「当前库」：已启用统计与库卡片跟首页/库页重复，侧栏放不下也分散注意力 -->
-    <button class="path" :title="libraryHint" @click="$emit('open-addons')">
+    <!-- 底部只留一行「当前库」：已启用统计与库卡片跟首页/库页重复，侧栏放不下也分散注意力。
+         没有库时这行就是新建入口——title 写着「点这里新建」，那就得真的能新建。 -->
+    <button
+      class="path"
+      :title="libraryHint"
+      @click="activeLibrary ? $emit('open-addons') : $emit('create-library')"
+    >
       <Icon name="layers" :size="14" />
       <span class="path-text">{{ libraryLabel }}</span>
       <Icon v-if="activeLibrary" name="external" :size="12" class="path-arrow" />
+      <Icon v-else name="plus" :size="12" class="path-arrow" />
     </button>
 
     <!-- 帧率读数：只在设置里打开时出现，夹在「当前库」和皮肤切换之间，关掉整块收起 -->
