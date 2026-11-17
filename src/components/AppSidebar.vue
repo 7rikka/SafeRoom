@@ -31,6 +31,45 @@ const { active: activeDownloads } = useDownloads();
 // 导航项在 @/nav 里（设置页的「启动后默认打开」也读那一份）
 const NAV = NAV_ITEMS;
 
+/**
+ * 收起侧栏，只留图标。
+ *
+ * 240px 对「只想点着切页」的人是白占地方（MOD 库那张表 1180px 以下就要收列），
+ * 收起后 64px、只剩图标，名字挪到 title 里悬停可看。
+ *
+ * 和主题一样存 localStorage：这是「窗口怎么摆」的偏好，不该为了它去走后端配置，
+ * 也不该每次启动复位。
+ */
+const COLLAPSE_KEY = "l4d2.sidebar.collapsed";
+
+function readCollapsed(): boolean {
+  try {
+    return localStorage.getItem(COLLAPSE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+const collapsed = ref(readCollapsed());
+
+function toggleCollapse() {
+  collapsed.value = !collapsed.value;
+  try {
+    localStorage.setItem(COLLAPSE_KEY, collapsed.value ? "1" : "0");
+  } catch {
+    /* 隐私模式禁用存储时忽略：本次会话照样生效 */
+  }
+  // 宽度变了但行高没变，滑块位置不受影响；仍重测一次，免得将来改了折叠态的间距漏掉
+  void nextTick(measureThumb);
+}
+
+/** 收起时没有文字，只能靠 title：带角标的把数字也说上，不然「有东西在下载」看不出来 */
+function navTitle(key: ViewKey, label: string): string | undefined {
+  if (!collapsed.value) return undefined;
+  const n = badge(key);
+  return n ? `${label} · ${n}` : label;
+}
+
 const total = computed(() => mods.value.length);
 const libraryLabel = computed(() => activeLibrary.value?.name ?? "还没有 MOD 库");
 const libraryHint = computed(() => {
@@ -82,7 +121,7 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 </script>
 
 <template>
-  <aside class="sidebar">
+  <aside class="sidebar" :class="{ collapsed }">
     <div class="brand">
       <div class="mark">
         <BrandMark :size="36" />
@@ -110,11 +149,16 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
         v-for="item in NAV"
         :key="item.key"
         class="nav-item"
-        :class="{ active: view === item.key, pulse: item.key === 'downloads' && activeDownloads.length > 0 }"
+        :class="{
+          active: view === item.key,
+          pulse: item.key === 'downloads' && activeDownloads.length > 0,
+          'has-badge': !!badge(item.key),
+        }"
+        :title="navTitle(item.key, item.label)"
         @click="$emit('navigate', item.key)"
       >
         <Icon :name="item.icon" :size="17" />
-        <span>{{ item.label }}</span>
+        <span class="label">{{ item.label }}</span>
         <span v-if="badge(item.key)" class="count">{{ badge(item.key) }}</span>
       </button>
     </nav>
@@ -137,8 +181,8 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
     <!-- 帧率读数：只在设置里打开时出现，夹在「当前库」和皮肤切换之间，关掉整块收起 -->
     <FpsMeter />
 
-    <!-- 皮肤切换 -->
-    <div class="skin" role="group" aria-label="界面皮肤">
+    <!-- 皮肤：展开时两档并排；收起后只留当前这套的图标，点一下就换另一套 -->
+    <div v-if="!collapsed" class="skin" role="group" aria-label="界面皮肤">
       <span class="skin-thumb" :class="{ dark: theme === 'dark' }" aria-hidden="true" />
       <button
         v-for="item in themes"
@@ -153,6 +197,25 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
         <span>{{ item.label }}</span>
       </button>
     </div>
+    <button
+      v-else
+      class="skin-toggle"
+      :title="theme === 'light' ? '切换到深色皮肤' : '切换到浅色皮肤'"
+      @click="setTheme(theme === 'light' ? 'dark' : 'light', $event)"
+    >
+      <Icon :name="theme === 'light' ? 'sun' : 'moon'" :size="14" />
+    </button>
+
+    <!-- 收起 / 展开：放最底下，跟导航、当前库、皮肤这些「侧栏自己的东西」摆在一起 -->
+    <button
+      class="collapse"
+      :title="collapsed ? '展开侧栏' : '收起侧栏，只留图标'"
+      :aria-expanded="!collapsed"
+      @click="toggleCollapse"
+    >
+      <Icon :name="collapsed ? 'chevronRight' : 'chevronLeft'" :size="14" />
+      <span class="collapse-text">收起侧栏</span>
+    </button>
   </aside>
 </template>
 
@@ -169,6 +232,32 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   padding: 18px 14px 14px;
   background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
+  /*
+   * 收起时收窄到 64px。宽度变化会让右边整页重排，所以过渡压到 0.2s ——
+   * 再长就是在拖动列宽了，而且大列表上每帧都要重排，得不偿失。
+   */
+  transition:
+    width 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+    flex-basis 0.2s cubic-bezier(0.4, 0, 0.2, 1),
+    padding 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* 64px = 图标 17 + 两侧留白；再窄选中滑块就贴到图标上了 */
+.sidebar.collapsed {
+  width: 64px;
+  flex-basis: 64px;
+  padding-left: 9px;
+  padding-right: 9px;
+}
+
+.sidebar.collapsed .brand {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.sidebar.collapsed .brand-text {
+  display: none;
 }
 
 .brand {
@@ -321,6 +410,42 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   }
 }
 
+/* ---------- 收起态：只剩图标 ---------- */
+
+/*
+ * 文字直接 display:none 而不是淡出：这一版是「宽度过渡 + 图标归中」，
+ * 文字留着不占位也会在收窄过程中被压成半个字，比消失更难看。
+ */
+.sidebar.collapsed .nav-item {
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+}
+
+.sidebar.collapsed .nav-item .label {
+  display: none;
+}
+
+/*
+ * 角标收成右上角一个点。不做「图标上叠数字」：17px 的图标里塞两位数是看不清的，
+ * 具体条数留在 title 里。
+ */
+.sidebar.collapsed .nav-item .count {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  min-width: 0;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: transparent;
+  font-size: 0;
+  line-height: 0;
+  overflow: hidden;
+}
+
 .spacer {
   flex: 1;
 }
@@ -354,6 +479,17 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 
 .path-arrow {
   opacity: 0.7;
+}
+
+.sidebar.collapsed .path {
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+}
+
+.sidebar.collapsed .path-text,
+.sidebar.collapsed .path-arrow {
+  display: none;
 }
 
 /* ---------- 皮肤切换 ---------- */
@@ -414,12 +550,79 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   color: var(--accent-text);
 }
 
+/*
+ * 收起后皮肤只剩一个图标按钮：图标是当前这套（太阳=浅色、月亮=深色），
+ * 点一下换另一套。两档并排在这个宽度里每个只有 17px，热区也好、观感也好都不划算。
+ */
+.skin-toggle {
+  display: grid;
+  place-items: center;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--fill);
+  color: var(--text-2);
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.skin-toggle:hover {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+/* 帧率读数：收起时只留数字（曲线和「fps」都放不下），掉帧的颜色提示还在 */
+.sidebar.collapsed :deep(.fps) {
+  justify-content: center;
+  margin: 0;
+  padding: 2px 0;
+}
+
+.sidebar.collapsed :deep(.fps .spark),
+.sidebar.collapsed :deep(.fps span) {
+  display: none;
+}
+
+/* ---------- 收起 / 展开 ---------- */
+
+.collapse {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+  transition: color 0.15s, background 0.15s;
+}
+
+.collapse:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.sidebar.collapsed .collapse {
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+}
+
+.sidebar.collapsed .collapse-text {
+  display: none;
+}
+
 /* 系统开了「减少动态效果」就别让滑块滑过去，直接落位 */
 @media (prefers-reduced-motion: reduce) {
   .nav-thumb,
   .skin-thumb,
   .nav-item,
   .nav-item :deep(svg) {
+    transition: none;
+  }
+
+  /* 收放侧栏也别演，宽度直接落 */
+  .sidebar {
     transition: none;
   }
 }
