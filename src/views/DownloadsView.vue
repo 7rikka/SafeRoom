@@ -66,9 +66,16 @@ const stats = computed(() => {
   return { done, failed, totalBytes };
 });
 
-/** 真正在动（排队/解析/下载/复制/校验），用于右上角汇总 */
-const RUNNING_STATUS = ["queued", "resolving", "downloading", "copying", "verifying"];
-const runningList = computed(() => tasks.value.filter((t) => RUNNING_STATUS.includes(t.status)));
+/**
+ * 真正在动（排队/解析/下载/复制/校验/整组在跑），用于右上角汇总。
+ *
+ * 只看顶层任务：组任务的子项也在 tasks 里（只是列表里藏着），把它们算进来
+ * 就会出现「1 个合集显示 9 个任务下载中」，速度还会被重复累加一遍。
+ */
+const RUNNING_STATUS = ["queued", "resolving", "downloading", "copying", "verifying", "grouping"];
+const runningList = computed(() =>
+  tasks.value.filter((t) => !t.parent && RUNNING_STATUS.includes(t.status)),
+);
 
 /** 所有在跑任务的合计速度：多任务并发时右上角要看整队的吞吐，而不是某一个 */
 const totalSpeed = computed(() =>
@@ -179,16 +186,29 @@ function childOf(item: DownloadItem): DownloadTask | null {
   return item.taskKey ? (childByKey.value.get(item.taskKey) ?? null) : null;
 }
 
+/**
+ * 子项此刻的真实状态。
+ *
+ * 后端只在子任务「收尾」时把状态同步到组的 `items` 上（见 settle_group 的注释），
+ * 所以一个正在下载的文件，`items[].status` 从头到尾都还是 `queued` —— 展开组任务
+ * 就变成「整组都在排队」，明明第一行已经在跑。子任务自己一直在 tasks 里（只是列表
+ * 里藏起来），直接问它，别信那份会滞后的快照。
+ */
+function itemStatus(item: DownloadItem): string {
+  return childOf(item)?.status ?? item.status;
+}
+
 /** 子项已下载字节：完成的直接算满，没完成的看子任务实时值 */
 function itemDoneBytes(item: DownloadItem): number {
-  if (item.status === "done") return item.bytesTotal;
+  if (itemStatus(item) === "done") return item.bytesTotal;
   return childOf(item)?.bytesDone ?? 0;
 }
 
 /** 子项进度百分比；排队/解析阶段没有意义，返回 null 不显示 */
 function itemPercent(item: DownloadItem): number | null {
-  if (item.status === "done") return 100;
-  if (item.status === "queued" || item.status === "canceled" || item.status === "error") return null;
+  const status = itemStatus(item);
+  if (status === "done") return 100;
+  if (status === "queued" || status === "canceled" || status === "error") return null;
   const child = childOf(item);
   // 校验时字节早满了（按字节算永远是 100%），这时要看的是子任务报的校验进度
   if (child?.status === "verifying") return Math.min(100, Math.max(0, child.percent));
@@ -199,7 +219,7 @@ function itemPercent(item: DownloadItem): number | null {
 
 /** 子项那格的大小：没下完是「已下 / 总」，下完了只留一个数，免得两个一样的数字并排 */
 function itemSizeText(item: DownloadItem): string {
-  if (item.status === "done" || !item.bytesTotal) return formatBytes(item.bytesTotal);
+  if (itemStatus(item) === "done" || !item.bytesTotal) return formatBytes(item.bytesTotal);
   return `${formatBytes(itemDoneBytes(item))} / ${formatBytes(item.bytesTotal)}`;
 }
 
@@ -218,6 +238,27 @@ function itemStateText(status: string): string {
     canceled: "已取消",
   };
   return map[status] ?? status;
+}
+
+/**
+ * 组任务那行说明。
+ *
+ * 后端只在入队和收尾时写 `message`，中间这段一直是「准备下载…」—— 明明已经有
+ * 12 MB/s 的速度和 12% 的进度，文案却还停在准备阶段。改成跟着子任务的实际阶段说，
+ * 数量那半句交给上面那行 meta（「0/9 完成」已经写了），这里不重复。
+ */
+const MOVING_TEXT: Record<string, string> = {
+  resolving: "解析直链…",
+  downloading: "下载中…",
+  copying: "本地复制…",
+  verifying: "校验文件…",
+};
+
+function messageOf(task: DownloadTask): string {
+  if (!task.items.length) return task.message;
+  const moving = task.items.find((it) => MOVING_TEXT[itemStatus(it)]);
+  if (!moving) return task.message;
+  return MOVING_TEXT[itemStatus(moving)];
 }
 
 /** 秒数 → 人话 */
@@ -241,7 +282,8 @@ function speedOf(task: DownloadTask): number {
   if (!task.items.length) return 0;
   let sum = 0;
   for (const item of task.items) {
-    if (item.status !== "done" && item.status !== "error" && item.status !== "canceled") {
+    const status = itemStatus(item);
+    if (status !== "done" && status !== "error" && status !== "canceled") {
       sum += childOf(item)?.speed ?? 0;
     }
   }
@@ -679,7 +721,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
             </div>
 
             <div class="progress-line">
-              <span class="progress-text">{{ task.message }}</span>
+              <span class="progress-text">{{ messageOf(task) }}</span>
               <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
               <span v-if="speedOf(task)" class="progress-speed">
                 {{ formatBytes(speedOf(task)) }}/s · 剩余 {{ eta(task) }}
@@ -692,10 +734,10 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 
             <!-- 组任务的子项：哪一 Part 卡住了一眼看得出来 -->
             <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
-              <li v-for="item in task.items" :key="item.workshopId" class="gi" :class="item.status">
+              <li v-for="item in task.items" :key="item.workshopId" class="gi" :class="itemStatus(item)">
                 <span class="gi-dot" />
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
-                <span class="gi-state">{{ itemStateText(item.status) }}</span>
+                <span class="gi-state">{{ itemStateText(itemStatus(item)) }}</span>
                 <span v-if="itemPercent(item) !== null" class="gi-pct mono">
                   {{ Math.round(itemPercent(item)!) }}%
                 </span>
