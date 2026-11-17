@@ -1507,12 +1507,14 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
             }
         }
     });
-    if let Some(task) = updated {
-        emit_task(app, &task);
-    }
-
+    // 建组要赶在广播「done」之前：前端一收到 done 就重扫当前库，扫描时会顺带读
+    // groups.json。组晚一步落盘，那一屏就是「组没成立、几个文件散在库里」，
+    // 得切页再回来才好 —— 看起来就像建组压根没跑。
     if settled && failed == 0 && finished == children.len() && finished > 0 {
         create_group_from_download(app, &parent, &children);
+    }
+    if let Some(task) = updated {
+        emit_task(app, &task);
     }
 }
 
