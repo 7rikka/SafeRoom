@@ -693,6 +693,21 @@ function openInBrowser(id: string) {
     .openUrl(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)
     .catch((err) => toast.error(toMessage(err)));
 }
+
+/**
+ * 在 Steam 客户端里打开工坊页面：`steam://url/CommunityFilePage/<id>`。
+ *
+ * 和「使用浏览器打开」的区别不只是壳子——打开的是客户端里的工坊物品页，
+ * 「订阅」按钮和评论区都在，不用再在浏览器里登录一遍账号。
+ * Steam 没在跑时协议会先把客户端冷启动起来，窗口十几秒才出来，所以先提示一句，
+ * 免得用户以为点了没反应又去点第二次。
+ */
+function openInSteam(id: string) {
+  void api
+    .openInSteam(id)
+    .then(() => toast.info("已交给 Steam 打开；客户端没在跑时会先启动，稍等"))
+    .catch((err) => toast.error(toMessage(err)));
+}
 </script>
 
 <template>
@@ -997,6 +1012,13 @@ function openInBrowser(id: string) {
           <button v-if="task" class="btn btn-ghost btn-sm" @click="emit('goto', 'downloads')">
             <Icon name="download" :size="14" /> 打开下载页
           </button>
+          <button
+            class="btn btn-ghost btn-sm"
+            title="在 Steam 客户端里打开这个工坊页，可以直接订阅"
+            @click="openInSteam(item.id)"
+          >
+            <Icon name="gamepad" :size="14" /> 在 Steam 中打开
+          </button>
           <button class="btn btn-ghost btn-sm" @click="openInBrowser(item.id)">
             <Icon name="external" :size="14" /> 使用浏览器打开
           </button>
@@ -1139,6 +1161,13 @@ function openInBrowser(id: string) {
         </button>
         <button class="btn btn-ghost btn-sm" @click="toggleAll()">
           {{ picked.length === collection.items.length ? "取消全选" : "全选" }}
+        </button>
+        <button
+          class="btn btn-ghost btn-sm"
+          title="在 Steam 客户端里打开这个合集页，可以直接订阅全部"
+          @click="openInSteam(collection.id)"
+        >
+          <Icon name="gamepad" :size="14" /> 在 Steam 中打开
         </button>
         <button class="btn btn-ghost btn-sm" @click="openInBrowser(collection.id)">
           <Icon name="external" :size="14" /> 使用浏览器打开

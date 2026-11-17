@@ -679,6 +679,13 @@ export const api = {
       if (typeof window !== "undefined") window.open(url, "_blank", "noopener");
     }),
 
+  /** 在 Steam 客户端里打开工坊页面：那里的「订阅」才是真订阅，也不用再登录一次 */
+  openInSteam: (id: string) =>
+    call<void>("workshop_open_in_steam", { id }, async () => {
+      // 演示模式里没有 Steam：把要发的深链打到控制台，方便核对拼得对不对
+      console.info(`[demo] steam://url/CommunityFilePage/${id}`);
+    }),
+
   /* ---- 游戏 ---- */
   setGameDir: (dir: string) =>
     call<GameLocation>("game_set_dir", { dir }, () => mockApi.setGameDir(dir)),

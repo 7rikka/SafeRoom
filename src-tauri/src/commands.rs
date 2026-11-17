@@ -1416,6 +1416,34 @@ pub fn url_open(url: String) -> AppResult<()> {
     }
 }
 
+/// 在 Steam 客户端里打开工坊页面。
+///
+/// 走 `steam://url/CommunityFilePage/<id>`：参数是 Steam 自己的社区路径，域名由客户端补，
+/// 打开的是客户端里的工坊物品页，订阅按钮、评论区都在。
+///
+/// 不用 `steam://openurl/https://...`：那条要拼完整 URL（`&` `#` 进了 `cmd /C start`
+/// 会被当成命令分隔符，必须一路转义），而且外面调它打开站外页面会被 Steam 直接忽略。
+///
+/// id 只收数字 —— 这条命令最后是一次 shell 调用，别的字符一个都不放进来。
+/// 拼 Steam 工坊深链：`steam://url/CommunityFilePage/<id>`。
+///
+/// 单独拆出来是为了能测：这条最后要交给系统去拉起 Steam，测试里不能真去开窗口。
+fn workshop_steam_url(raw: &str) -> AppResult<String> {
+    let id = raw.trim();
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::InvalidPath(raw.to_string()));
+    }
+    Ok(format!("steam://url/CommunityFilePage/{id}"))
+}
+
+#[tauri::command]
+pub fn workshop_open_in_steam(id: String) -> AppResult<()> {
+    let url = workshop_steam_url(&id)?;
+    open_external(&url)?;
+    logs::info("workshop", format!("在 Steam 中打开 {url}"));
+    Ok(())
+}
+
 /* ---------------- 作者缓存 ---------------- */
 
 /// 缓存里的全部作者（调试窗口的「作者缓存」面板直接铺这个）。
@@ -5663,6 +5691,30 @@ mod tests {
         // 白名单之外的目标不许下发到系统（这里只测拒绝分支，不会真的拉起进程）
         assert!(open_external("file:///C:/Windows/System32/calc.exe").is_err());
         assert!(open_external("ms-settings:privacy").is_err());
+    }
+
+    /// 「在 Steam 中打开」拼的是 `steam://url/CommunityFilePage/<id>`。
+    ///
+    /// 这条字符串会经 `cmd /C start` 交给系统，所以 id 必须是纯数字：
+    /// 带 `&`、空格、引号的一律拒掉，别让用户粘进来的东西变成第二条命令。
+    #[test]
+    fn builds_steam_workshop_url() {
+        assert_eq!(
+            workshop_steam_url("2927231410").unwrap(),
+            "steam://url/CommunityFilePage/2927231410"
+        );
+        // 首尾空白（从网页复制常带）容忍
+        assert_eq!(
+            workshop_steam_url("  2927231410  ").unwrap(),
+            "steam://url/CommunityFilePage/2927231410"
+        );
+        assert!(workshop_steam_url("").is_err());
+        assert!(workshop_steam_url("   ").is_err());
+        assert!(workshop_steam_url("2927 231410").is_err());
+        assert!(workshop_steam_url("2927231410&calc").is_err());
+        assert!(workshop_steam_url("2927231410\" & calc & \"").is_err());
+        assert!(workshop_steam_url("steam://url/CommunityFilePage/1").is_err());
+        assert!(workshop_steam_url("合集").is_err());
     }
 
     /// 版本判定：基线是「本地这份对应工坊哪一版」。

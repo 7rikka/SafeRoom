@@ -196,6 +196,7 @@ pub fn run_with(initial: Option<String>) {
             commands::image_save,
             commands::image_fetch,
             commands::url_open,
+            commands::workshop_open_in_steam,
             commands::game_launch,
             commands::server_connect,
             commands::servers_browse,
