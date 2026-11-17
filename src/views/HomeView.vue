@@ -10,7 +10,7 @@ const emit = defineEmits<{
 }>();
 
 const {
-  libraries,
+  modLibraries,
   activeId,
   activeLibrary,
   mods,
@@ -56,8 +56,8 @@ async function commitLibRename(id: string) {
 }
 
 const gameReady = computed(() => !!location.value);
-/** 目前只允许一个自建库（游戏库自动注册，不占名额） */
-const folderLibrary = computed(() => libraries.value.find((l) => l.kind === "folder") ?? null);
+/** 目前只允许一个自建库。游戏库不在这里 —— 它不是工作库 */
+const folderLibrary = computed(() => modLibraries.value[0] ?? null);
 const canCreate = computed(() => !folderLibrary.value);
 const enabledPercent = computed(() =>
   mods.value.length === 0 ? 0 : Math.round((enabledCount.value / mods.value.length) * 100),
@@ -120,7 +120,7 @@ const lastScanLabel = computed(() => {
       <div class="stats">
         <div class="stat">
           <span class="stat-label">MOD 库</span>
-          <strong class="stat-value">{{ libraries.length }}</strong>
+          <strong class="stat-value">{{ modLibraries.length }}</strong>
         </div>
         <div class="stat">
           <span class="stat-label">当前库 MOD</span>
@@ -149,15 +149,13 @@ const lastScanLabel = computed(() => {
 
       <div class="lib-grid">
         <article
-          v-for="lib in libraries"
+          v-for="lib in modLibraries"
           :key="lib.id"
           class="lib-card"
-          :class="{ active: lib.id === activeId, game: lib.kind === 'game' }"
+          :class="{ active: lib.id === activeId }"
         >
           <div class="lib-top">
-            <span class="lib-icon" :class="lib.kind">
-              <Icon :name="lib.kind === 'game' ? 'gamepad' : 'layers'" :size="16" />
-            </span>
+            <span class="lib-icon"><Icon name="layers" :size="16" /></span>
             <div class="lib-name">
               <input
                 v-if="editingLib === lib.id"
@@ -173,7 +171,7 @@ const lastScanLabel = computed(() => {
               <strong v-else :title="`${lib.name}（双击改名）`" @dblclick="startLibRename(lib.id, lib.name)">
                 {{ lib.name }}
               </strong>
-              <span class="lib-kind">{{ lib.kind === "game" ? "游戏库" : "自建库" }}</span>
+              <span class="lib-kind">自建库</span>
             </div>
             <span v-if="lib.id === activeId" class="badge-current">使用中</span>
           </div>
@@ -450,12 +448,6 @@ const lastScanLabel = computed(() => {
   color: var(--text-2);
   background: var(--fill);
   border: 1px solid var(--border);
-}
-
-.lib-icon.game {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
 }
 
 .lib-name {

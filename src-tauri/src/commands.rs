@@ -76,12 +76,16 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootst
         }
     }
 
-    // 有游戏目录就保证「游戏库」已注册
+    // 有游戏目录就保证「游戏库」已注册（只注册，不接管当前库）
     if let Some(loc) = &location {
         libraries::ensure_game_library(&mut settings, loc);
     }
-    if settings.active_library_id.is_none() {
-        settings.active_library_id = settings.libraries.first().map(|l| l.id.clone());
+    // 当前库必须是自建库：老配置可能指向游戏库（旧版本会自动那样做），也可能
+    // 指向已经被移除的库。`active_library()` 会退回「第一个自建库」，一个都没有
+    // 就返回 None —— 前端看到空当前库就弹新建引导，这是唯一能继续用下去的路。
+    let normalized = settings.active_library().map(|l| l.id.clone());
+    if normalized != settings.active_library_id {
+        settings.active_library_id = normalized;
     }
 
     // 与磁盘上的配置比对，有变化才写，避免每次启动都改文件
@@ -120,7 +124,9 @@ pub fn settings_get(state: State<'_, AppState>) -> AppResult<Settings> {
 fn payload(settings: &Settings) -> LibraryPayload {
     LibraryPayload {
         libraries: settings.libraries.clone(),
-        active_id: settings.active_library_id.clone(),
+        // 只报自建库的 id：游戏库即便还留在配置里也不算「当前库」，否则前端
+        // 会把它当工作库打开，MOD 转眼就进了 addons。
+        active_id: settings.active_library().map(|l| l.id.clone()),
     }
 }
 

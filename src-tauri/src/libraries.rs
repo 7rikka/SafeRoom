@@ -333,9 +333,9 @@ pub fn ensure_game_library(settings: &mut Settings, loc: &locator::GameLocation)
         created_at: now_millis(),
     };
     settings.libraries.push(entry.clone());
-    if settings.active_library_id.is_none() {
-        settings.active_library_id = Some(entry.id.clone());
-    }
+    // 不接管「当前库」：游戏库只用来读 addons、写 addonlist.txt、给自建库的 MOD
+    // 建链接。让 MOD 直接躺在 addons 里，原版和下载的就分不开了，也没法整库迁移。
+    // 当前库必须是自建库，没有就让 `active_library()` 返回 None，前端弹新建引导。
     entry
 }
 
@@ -408,7 +408,8 @@ pub fn remove(settings: &mut Settings, id: &str) -> AppResult<()> {
         return Err(AppError::InvalidPath(format!("库不存在: {id}")));
     }
     if settings.active_library_id.as_deref() == Some(id) {
-        settings.active_library_id = settings.libraries.first().map(|l| l.id.clone());
+        let fallback = settings.folder_libraries().next().map(|l| l.id.clone());
+        settings.active_library_id = fallback;
     }
     Ok(())
 }
@@ -431,9 +432,16 @@ pub fn rename(settings: &mut Settings, id: &str, name: &str) -> AppResult<Librar
     Ok(entry.clone())
 }
 
+/// 切到某个自建库。游戏库进不来 —— 它不是工作库。
 pub fn activate(settings: &mut Settings, id: &str) -> AppResult<()> {
-    if settings.library(id).is_none() {
-        return Err(AppError::InvalidPath(format!("库不存在: {id}")));
+    let entry = settings
+        .library(id)
+        .ok_or_else(|| AppError::InvalidPath(format!("库不存在: {id}")))?;
+    if entry.kind != LibraryKind::Folder {
+        return Err(AppError::Other(
+            "游戏目录不能当 MOD 库用：它只负责游戏自己的 addons。请先新建一个自建库。"
+                .to_string(),
+        ));
     }
     settings.active_library_id = Some(id.to_string());
     Ok(())
@@ -1308,5 +1316,67 @@ mod tests {
         assert!(addons.join("a.vpk").exists());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /* ---------- 游戏库不能当 MOD 库 ---------- */
+
+    fn lib_entry(id: &str, kind: LibraryKind) -> LibraryEntry {
+        LibraryEntry {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: format!("C:/{id}"),
+            kind,
+            game_dir: None,
+            created_at: 0,
+        }
+    }
+
+    /// 只有游戏库的时候等于「还没有 MOD 库」——不能让界面把 addons 当工作库打开。
+    #[test]
+    fn game_library_alone_means_no_active_library() {
+        let mut settings = Settings::default();
+        settings.libraries = vec![lib_entry("game", LibraryKind::Game)];
+
+        assert!(settings.active_library().is_none());
+
+        // 老配置里 active 指着游戏库（旧版本会自动那样做），仍然算没有库
+        settings.active_library_id = Some("game".to_string());
+        assert!(settings.active_library().is_none());
+
+        // 建了自建库就自动落到它身上，不用等用户手动切
+        settings.libraries.push(lib_entry("mine", LibraryKind::Folder));
+        assert_eq!(
+            settings.active_library().map(|l| l.id.as_str()),
+            Some("mine")
+        );
+    }
+
+    #[test]
+    fn activate_refuses_the_game_library() {
+        let mut settings = Settings::default();
+        settings.libraries = vec![
+            lib_entry("game", LibraryKind::Game),
+            lib_entry("mine", LibraryKind::Folder),
+        ];
+
+        assert!(activate(&mut settings, "game").is_err());
+        assert_eq!(settings.active_library_id, None, "被拒时不能已经改掉当前库");
+
+        assert!(activate(&mut settings, "mine").is_ok());
+        assert_eq!(settings.active_library_id.as_deref(), Some("mine"));
+    }
+
+    /// 移除当前库时回退到另一个自建库；只剩游戏库就该留空，不能退回 addons。
+    #[test]
+    fn removing_active_library_never_falls_back_to_the_game_library() {
+        let mut settings = Settings::default();
+        settings.libraries = vec![
+            lib_entry("game", LibraryKind::Game),
+            lib_entry("mine", LibraryKind::Folder),
+        ];
+        settings.active_library_id = Some("mine".to_string());
+
+        remove(&mut settings, "mine").unwrap();
+        assert_eq!(settings.active_library_id, None);
     }
 }

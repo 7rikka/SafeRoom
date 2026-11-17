@@ -509,12 +509,28 @@ impl Settings {
         Some(format!("{scheme}://{user}:{password}@{rest}"))
     }
 
-    /// 当前库；id 失效时退化为第一个。
+    /// 自建库。**所有「MOD 库列表 / 当前库 / 回退」都只看这个集合**。
+    ///
+    /// 游戏库（addons）虽然也挂在 `libraries` 里，但它不是工作库：只用来读
+    /// addons、写 addonlist.txt、给自建库的 MOD 建链接。把它算进 MOD 库列表，
+    /// 用户就会以为「点一下就选好了」，结果 MOD 直接落进游戏目录。
+    pub fn folder_libraries(&self) -> impl Iterator<Item = &LibraryEntry> {
+        self.libraries
+            .iter()
+            .filter(|l| l.kind == LibraryKind::Folder)
+    }
+
+    /// 当前 MOD 库。**只可能是自建库**。
+    ///
+    /// 游戏目录（addons）不是工作库：它只用来读 addons、写 addonlist.txt、给自建库
+    /// 里的 MOD 建链接。把 MOD 直接丢进 addons 会让「哪个是原版、哪个是下载的」彻底
+    /// 混在一起，也没法整库迁移。老配置里 active 指向游戏库时，这里按「没有库」
+    /// 处理（`active_library_id` 会在 bootstrap 里一并纠正），逼出新建引导。
     pub fn active_library(&self) -> Option<&LibraryEntry> {
         self.active_library_id
             .as_deref()
-            .and_then(|id| self.library(id))
-            .or_else(|| self.libraries.first())
+            .and_then(|id| self.folder_libraries().find(|l| l.id == id))
+            .or_else(|| self.folder_libraries().next())
     }
 
     /// 并发下载数，越界的旧配置一律夹回安全范围。

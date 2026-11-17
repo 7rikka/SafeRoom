@@ -1190,26 +1190,24 @@ async function onDelete(mod: ModEntry) {
       <div class="empty-mark"><Icon name="layers" :size="30" /></div>
       <h2>还没有 MOD 库</h2>
       <p class="muted">
-        可以新建一个自建库指向任意目录，也可以用「自动探测」把游戏自带的
-        <code class="mono">left4dead2/addons</code> 注册成游戏库。
+        新建一个库，指定任意目录来存放 MOD。游戏自带的
+        <code class="mono">left4dead2/addons</code> 不算 MOD 库 —— 那里只放游戏自己的
+        内容，从库里「安装到游戏」时才往里建链接。
       </p>
       <div class="empty-actions">
         <button class="btn btn-primary" @click="emit('create-library')">
           <Icon name="plus" :size="15" />
           新建库
         </button>
-        <button class="btn" @click="detectGame">
-          <Icon name="crosshair" :size="15" />
-          自动探测游戏
-        </button>
       </div>
-      <p class="hint faint">手动指定游戏目录请前往「设置 → 游戏目录」</p>
+      <p class="hint faint">游戏目录可以稍后再指定，不影响先建库</p>
     </div>
 
     <template v-else>
       <div v-if="!location" class="banner">
         <Icon name="info" :size="14" />
-        <span>还没有定位到游戏，自建库里的 mod 暂时无法安装进游戏。</span>
+        <span>还没有定位到游戏，库里的 mod 暂时无法安装进游戏。</span>
+        <button class="sub-link" @click="detectGame()">自动探测游戏</button>
       </div>
 
       <div class="toolbar">

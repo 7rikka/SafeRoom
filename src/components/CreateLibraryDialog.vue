@@ -6,7 +6,7 @@ import { useLibrary } from "@/composables/useLibrary";
 
 const emit = defineEmits<{ (e: "close"): void; (e: "created", id: string): void }>();
 
-const { createLibrary, libraries } = useLibrary();
+const { createLibrary } = useLibrary();
 
 const name = ref("");
 const path = ref("");
@@ -118,8 +118,9 @@ onUnmounted(() => {
           <div class="note">
             <Icon name="info" :size="14" />
             <span>
-              自建库里的 mod 不会自动进游戏。切换到这个库后，可以在任意 mod 的详情里点「安装到游戏」，
-              复制进 addons 并启用。已有的库共 <strong>{{ libraries.length }}</strong> 个。
+              游戏自带的 <code class="mono">addons</code> 不能当 MOD 库用——那里只放游戏自己的内容。
+              这个库里存 MOD 原件，启用状态单独记；想让某几个生效，在 mod 详情里点「安装到游戏」，
+              再链接进 addons。
             </span>
           </div>
         </div>
@@ -224,9 +225,16 @@ onUnmounted(() => {
   gap: 8px;
 }
 
-.input {
+/* 只有和「浏览…」并排的那只输入框需要 flex: 1。
+   写在 .input 上会让「库名称」也跟着 flex: 1 —— 它爷爷是 column 方向的 flex
+   容器，flex-basis 变 0 就把 34px 的高度压成一行字那么高，两个框看着像两套控件。 */
+.row .input {
   flex: 1;
   min-width: 0;
+}
+
+.input {
+  width: 100%;
   height: 34px;
   padding: 0 10px;
   border-radius: 8px;
@@ -240,7 +248,8 @@ onUnmounted(() => {
 .input:focus {
   outline: none;
   border-color: var(--accent-line);
-  box-shadow: 0 0 0 3px var(--accent-ring);
+  /* 光环收成 2px：3px 外扩后两个输入框一个「胖」一个「瘦」，并排看着不齐 */
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
 .hint {

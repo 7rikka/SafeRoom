@@ -93,9 +93,20 @@ const groups = ref<ModGroup[]>([]);
 /** 归一化 fileName → folderId；没有键就是「在根目录」 */
 const folderAssign = ref<Record<string, string>>({});
 
+/**
+ * 自建库 —— 界面上所有「MOD 库」列表都用这一份。
+ *
+ * 游戏库（addons）虽然也注册在 `libraries` 里，但它不是工作库：只用来读
+ * addons、写 addonlist.txt、给自建库的 MOD 建链接。列进 MOD 库列表，用户
+ * 会以为「点一下就选好了」，MOD 转眼就落进游戏目录，原版和下载的分不开。
+ */
+const modLibraries = computed(() => libraries.value.filter((l) => l.kind === "folder"));
+const hasLibrary = computed(() => modLibraries.value.length > 0);
+
 const activeLibrary = computed<Library | null>(
-  () => libraries.value.find((l) => l.id === activeId.value) ?? libraries.value[0] ?? null,
+  () => modLibraries.value.find((l) => l.id === activeId.value) ?? modLibraries.value[0] ?? null,
 );
+/** 现在当前库只可能是自建库，这里恒为 false。留着是给还没收干净的组件兜底用的 */
 const isGameLibrary = computed(() => activeLibrary.value?.kind === "game");
 
 const enabledCount = computed(() => mods.value.filter((m) => m.enabled).length);
@@ -279,8 +290,10 @@ export function useLibrary() {
       appVersion.value = boot.appVersion;
       configPath.value = boot.configPath;
       initialized.value = true;
-      if (boot.settings.libraries?.length) {
-        activeId.value = boot.settings.activeLibraryId ?? boot.settings.libraries[0].id;
+      // 落点只看「当前库」有没有：libraries 里可能只有自动注册的游戏库，
+      // 那种情况等于还没有 MOD 库，直接走首屏空状态 + 新建引导。
+      if (boot.settings.activeLibraryId) {
+        activeId.value = boot.settings.activeLibraryId;
         await refresh();
         void backfillTitles();
       } else {
@@ -1263,6 +1276,8 @@ export function useLibrary() {
     location,
     settings: settingsRef,
     libraries,
+    modLibraries,
+    hasLibrary,
     activeId,
     activeLibrary,
     isGameLibrary,

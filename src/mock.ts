@@ -194,7 +194,8 @@ let libraries: Library[] = [
   },
 ];
 
-let activeId: string | null = "game";
+// 游戏库不是工作库：默认落在自建库上，跟后端 `Settings::active_library()` 一致
+let activeId: string | null = "lib_demo_folder";
 
 const modsByLibrary: Record<string, ModEntry[]> = {
   game: gameMods,
@@ -603,6 +604,11 @@ export const mockApi = {
 
   async activateLibrary(id: string): Promise<LibraryPayload> {
     await delay(120);
+    const target = libraries.find((l) => l.id === id);
+    if (!target) throw new Error(`库不存在: ${id}`);
+    if (target.kind !== "folder") {
+      throw new Error("游戏目录不能当 MOD 库用：它只负责游戏自己的 addons。请先新建一个自建库。");
+    }
     activeId = id;
     return payload();
   },

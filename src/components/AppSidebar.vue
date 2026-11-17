@@ -17,7 +17,7 @@ defineEmits<{ (e: "navigate", view: ViewKey): void; (e: "open-addons"): void }>(
 /** 构建时的版本号；beta 频道会显示成 `0.0.1-beta`，由 useUpdate 统一处理 */
 const APP_VERSION = __APP_VERSION__;
 
-const { mods, activeLibrary, isGameLibrary } = useLibrary();
+const { mods, activeLibrary } = useLibrary();
 /** 只为了版本号后缀：beta 频道显示 `x.y.z-beta` */
 const { versionLabel } = useUpdate();
 const { theme, themes, setTheme } = useTheme();
@@ -27,11 +27,11 @@ const { active: activeDownloads } = useDownloads();
 const NAV = NAV_ITEMS;
 
 const total = computed(() => mods.value.length);
-const libraryLabel = computed(() => activeLibrary.value?.name ?? "还没有库");
+const libraryLabel = computed(() => activeLibrary.value?.name ?? "还没有 MOD 库");
 const libraryHint = computed(() => {
   const lib = activeLibrary.value;
-  if (!lib) return "点击创建或选择 MOD 库";
-  return `${lib.kind === "game" ? "游戏库" : "自建库"} · ${lib.path}`;
+  if (!lib) return "点这里新建一个 MOD 库";
+  return `MOD 库 · ${lib.path}`;
 });
 
 function badge(key: ViewKey): string {
@@ -118,7 +118,7 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 
     <!-- 底部只留一行「当前库」：已启用统计与库卡片跟首页/库页重复，侧栏放不下也分散注意力 -->
     <button class="path" :title="libraryHint" @click="$emit('open-addons')">
-      <Icon :name="isGameLibrary ? 'gamepad' : 'layers'" :size="14" />
+      <Icon name="layers" :size="14" />
       <span class="path-text">{{ libraryLabel }}</span>
       <Icon v-if="activeLibrary" name="external" :size="12" class="path-arrow" />
     </button>

@@ -123,6 +123,9 @@ onMounted(() => {
     // 更新偏好跟着配置走；开了「自动检查」才在启动时静默查一次
     update.init(lib.settings.value);
     if (update.prefs.value.autoCheck) void update.check(true);
+    // 第一次用：一个 MOD 库都没有。不弹这一下，六个页签全是空的，用户不知道
+    // 该从哪开始 —— 而游戏目录本身不能当库用，所以这里没有别的可选动作。
+    if (!lib.hasLibrary.value) showCreateLibrary.value = true;
   });
   // 队列要在启动时就订阅，这样在别的页面也能看到下载角标
   void downloads.init();

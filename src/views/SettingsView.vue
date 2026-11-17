@@ -48,7 +48,7 @@ const {
   setGameDir,
   openGameAddonsDir,
   openPath,
-  libraries,
+  modLibraries,
   activeLibrary,
   isGameLibrary,
   downloadThreads,
@@ -530,9 +530,8 @@ async function onToggleServerProxy(value: boolean) {
   }
 }
 
-const folderLibrary = computed(
-  () => libraries.value.find((l) => l.kind === "folder") ?? null,
-);
+/** 目前只允许一个自建库。游戏库不在这个列表里 —— 它不是工作库 */
+const folderLibrary = computed(() => modLibraries.value[0] ?? null);
 
 /* ---------- 库重命名（就地编辑，和首页一致） ---------- */
 
@@ -1040,12 +1039,12 @@ async function onLaunchGame() {
 
         <div class="lib-rows">
           <div
-            v-for="lib in libraries"
+            v-for="lib in modLibraries"
             :key="lib.id"
             class="lib-row"
             :class="{ current: lib.id === activeLibrary?.id }"
           >
-            <span class="lib-dot" :class="lib.kind" />
+            <span class="lib-dot folder" />
             <div class="lib-info">
               <div class="lib-name">
                 <input
@@ -1074,7 +1073,7 @@ async function onLaunchGame() {
                 >
                   <Icon name="pencil" :size="12" />
                 </button>
-                <em>{{ lib.kind === "game" ? "游戏库" : "自建库" }}</em>
+                <em>自建库</em>
               </div>
               <span class="mono ellipsis" :title="lib.path">{{ lib.path }}</span>
             </div>
@@ -1082,7 +1081,6 @@ async function onLaunchGame() {
             <button v-else class="link" @click="activateLibrary(lib.id)">切换</button>
             <button class="link" @click="openLibrary(lib.id)">打开</button>
             <button
-              v-if="lib.kind !== 'game'"
               class="icon-btn tiny danger"
               title="从应用里移除（磁盘上的 MOD 不会被删）"
               @click="onRemoveLibrary(lib)"
@@ -1090,13 +1088,16 @@ async function onLaunchGame() {
               <Icon name="trash" :size="12" />
             </button>
           </div>
-          <p v-if="!libraries.length" class="faint small">还没有任何库，点右上角新建。</p>
+          <p v-if="!modLibraries.length" class="faint small">
+            还没有自建库。点右上角「新建库」选一个目录开始 —— 游戏目录不能直接当 MOD 库用。
+          </p>
         </div>
 
         <p class="note">
-          游戏库直接写 <code class="mono">addonlist.txt</code>；自建库的启停只记在库内
-          <code class="mono">.saferoom/state.json</code>，需要「安装到游戏」才会进 addons。
-          自建库可以在这里移除：只删应用内的记录，磁盘上的 MOD 原样留着。
+          MOD 只存在自建库里，启停记在库内的 <code class="mono">.saferoom/state.json</code>；
+          点「安装到游戏」才把文件链接进游戏目录的 <code class="mono">addons</code>，
+          由那一边写 <code class="mono">addonlist.txt</code>。
+          这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着。
         </p>
 
         <div class="field">
@@ -2538,10 +2539,6 @@ code.mono {
   height: 7px;
   border-radius: 50%;
   background: var(--text-3);
-}
-
-.lib-dot.game {
-  background: var(--accent);
 }
 
 .lib-info {
