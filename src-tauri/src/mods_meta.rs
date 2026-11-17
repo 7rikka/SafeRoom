@@ -21,8 +21,9 @@
 //! `order` 是**加载优先级**：越靠前越优先。游戏库里它会同步写进 `addonlist.txt`
 //! 的条目顺序（游戏按这个顺序加载 addon，冲突文件后者覆盖前者）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -104,7 +105,17 @@ pub struct MetaFile {
 pub struct MetaStore {
     path: PathBuf,
     data: MetaFile,
+    /// 合并模式：保存时只读回磁盘那份、把「自己动过的条目」盖上去。
+    /// 全库校验四条线路各持一份旧快照，整份覆盖会把别人刚写的记录抹掉。
+    merge: bool,
+    dirty: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    dirty_order: bool,
 }
+
+/// 所有 `mods.json` 写入的进程内闸门。合并模式下「读回 → 改 → 落盘」必须是一步，
+/// 否则四条线路同时读回同一份，最后一份还是会把前面的覆盖掉。
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// 统一比对键：正斜杠 + 小写（和扫描出来的 `fileName` 一致）
 fn key(name: &str) -> String {
@@ -122,21 +133,62 @@ fn unique_suffix() -> String {
     format!("{nanos}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
+/// 读整份文件；坏了/不存在就当空的（和原来 `load` 的行为一致）。
+fn read_file(path: &Path) -> MetaFile {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<MetaFile>(&text).ok())
+        .unwrap_or_default()
+}
+
 impl MetaStore {
     pub fn load(mods_dir: &Path) -> Self {
         let path = state_dir(mods_dir).join(META_FILE);
-        let data = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<MetaFile>(&text).ok())
-            .unwrap_or_default();
-        Self { path, data }
+        let data = read_file(&path);
+        Self {
+            path,
+            data,
+            // 一律走合并保存：校验四条线在跑时，下载完成还会触发重扫也写这份文件。
+            // 整份覆盖会互相抹掉刚写进去的记录，按动过的条目合并就没有这个问题。
+            merge: true,
+            dirty: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            dirty_order: false,
+        }
+    }
+
+    /// 语义同 `load`，只是调用点用它表明「这里会和其它任务同时写」。
+    pub fn load_shared(mods_dir: &Path) -> Self {
+        Self::load(mods_dir)
     }
 
     pub fn save(&self) -> AppResult<()> {
+        // 闸门只在「组装最终内容 + 写盘」这一段，不跨网络/读 vpk 的等待。
+        // 中毒的锁（别的线程在锁里 panic）按空壳继续：宁可冒一点竞争，也别让
+        // 一次无关 panic 把后面所有保存都变成「写 mods.json 失败」。
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let payload = if self.merge {
+            let mut base = read_file(&self.path);
+            for k in &self.removed {
+                base.mods.remove(k);
+                base.order.retain(|n| key(n) != *k);
+            }
+            for k in &self.dirty {
+                if let Some(meta) = self.data.mods.get(k) {
+                    base.mods.insert(k.clone(), meta.clone());
+                }
+            }
+            if self.dirty_order {
+                base.order = self.data.order.clone();
+            }
+            base
+        } else {
+            self.data.clone()
+        };
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(&self.data)
+        let text = serde_json::to_string_pretty(&payload)
             .map_err(|e| crate::error::AppError::other(format!("元数据序列化失败: {e}")))?;
         // 先写临时文件再改名：半路失败不会把 mods.json 留成半个 JSON。
         // 临时名带纳秒后缀——扫描、校验、改名可能同时各存一份，共用一个 `.tmp`
@@ -169,7 +221,27 @@ impl MetaStore {
     }
 
     fn entry_mut(&mut self, name: &str) -> &mut ModMeta {
-        self.data.mods.entry(key(name)).or_default()
+        let k = key(name);
+        if self.merge {
+            self.dirty.insert(k.clone());
+            self.removed.remove(&k);
+        }
+        self.data.mods.entry(k).or_default()
+    }
+
+    /// 合并模式下标记「这个条目整条被改过」；非合并模式是空操作。
+    fn mark_dirty(&mut self, name: &str) {
+        if self.merge {
+            let k = key(name);
+            self.dirty.insert(k.clone());
+            self.removed.remove(&k);
+        }
+    }
+
+    fn mark_order_dirty(&mut self) {
+        if self.merge {
+            self.dirty_order = true;
+        }
     }
 
     /// 自定义名称：`None` 或空白表示恢复原始名称。
@@ -269,12 +341,15 @@ impl MetaStore {
     /// 新数据存在 `<MOD 目录>/meta.json` 里，这里只清库级的老记录。返回有没有
     /// 真清掉东西——调用方据此决定要不要写盘，1300 个 MOD 的校验不该每个都存一次。
     pub fn clear_analysis(&mut self, name: &str) -> bool {
-        let Some(meta) = self.data.mods.get_mut(&key(name)) else {
-            return false;
-        };
-        if meta.analysis.is_none() && meta.analysis_size.is_none() && meta.analysis_mtime.is_none() {
+        let k = key(name);
+        let has = self.data.mods.get(&k).is_some_and(|meta| {
+            meta.analysis.is_some() || meta.analysis_size.is_some() || meta.analysis_mtime.is_some()
+        });
+        if !has {
             return false;
         }
+        self.mark_dirty(name);
+        let meta = self.data.mods.get_mut(&k).expect("刚查过，一定有条目");
         meta.analysis = None;
         meta.analysis_size = None;
         meta.analysis_mtime = None;
@@ -304,6 +379,7 @@ impl MetaStore {
             }
         }
         self.data.order = next;
+        self.mark_order_dirty();
     }
 
     /// 按 `order` 排稳定序列：未登记的条目按原相对顺序排在后面。
@@ -330,6 +406,9 @@ impl MetaStore {
                 self.data.order.push(name.clone());
                 changed = true;
             }
+        }
+        if changed {
+            self.mark_order_dirty();
         }
         changed
     }
@@ -380,6 +459,7 @@ impl MetaStore {
                 changed = true;
             }
             self.data.order = kept;
+            self.mark_order_dirty();
         }
         changed
     }
@@ -390,6 +470,13 @@ impl MetaStore {
         let dropped = self.data.mods.remove(&k).is_some();
         let before = self.data.order.len();
         self.data.order.retain(|n| key(n) != k);
+        if dropped || self.data.order.len() != before {
+            self.mark_order_dirty();
+            if self.merge {
+                self.removed.insert(k.clone());
+                self.dirty.remove(&k);
+            }
+        }
         dropped || self.data.order.len() != before
     }
 

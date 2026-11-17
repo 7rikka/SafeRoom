@@ -931,6 +931,8 @@ export const mockApi = {
       finishedAt: now,
       cancelling: false,
       steps: { workshop: true, version: true, cover: true, paths: true, sha1: true },
+      workers: 4,
+      lanes: [],
     };
   },
 

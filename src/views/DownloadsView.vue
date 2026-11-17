@@ -113,6 +113,16 @@ const verifyStepsNote = computed(() => {
   const names = stepNames(steps);
   return names.length ? names.join("+") : "无";
 });
+
+/** 校验的并发线路：后端一开跑就给 4 条，跑完清空。老后端没这字段就退回单条进度 */
+const verifyLanes = computed(() => verifyVisible.value?.lanes ?? []);
+const verifyWorkers = computed(() => verifyVisible.value?.workers ?? 0);
+/** 每段占整条的 1/N，段内填自己那份：四段填幅之和正好等于总进度 */
+function laneFill(lane: { done: number }): number {
+  const total = verifyVisible.value?.total ?? 0;
+  const workers = verifyWorkers.value || 1;
+  return total ? Math.min(100, (lane.done / total) * workers * 100) : 0;
+}
 const clearing = ref(false);
 const bulkBusy = ref(false);
 
@@ -751,6 +761,9 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               只跑了 {{ verifyStepsNote }}
             </span>
           </div>
+          <span v-if="verifyWorkers > 1" class="chip ws mono" :title="`${verifyWorkers} 条线路同时校验，谁空谁取下一个`">
+            {{ verifyWorkers }} 路并发
+          </span>
           <span class="chip" :class="{ on: verifyRunning }">
             {{
               verifyRunning
@@ -781,13 +794,38 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
           </div>
         </div>
 
-        <div class="track" :class="{ verifying: verifyRunning }">
-          <div class="track-fill" :style="{ width: `${verifyPercent}%` }" />
+        <div
+          class="track"
+          :class="{ verifying: verifyRunning, segmented: verifyLanes.length > 1 }"
+        >
+          <template v-if="verifyLanes.length > 1">
+            <div
+              v-for="lane in verifyLanes"
+              :key="lane.index"
+              class="chunk"
+              :class="{ running: lane.state === 'busy' }"
+              :title="`#${lane.index}：已处理 ${lane.done} 条${lane.current ? `，正在校验 ${lane.current}` : ''}`"
+            >
+              <div class="chunk-fill" :style="{ width: `${laneFill(lane)}%` }" />
+            </div>
+          </template>
+          <div v-else class="track-fill" :style="{ width: `${verifyPercent}%` }" />
         </div>
 
         <div class="progress-line">
           <span class="progress-text">{{ verifyVisible.message }}</span>
           <span class="progress-num">{{ Math.round(verifyPercent) }}%</span>
+        </div>
+
+        <!-- 四条线路各自在做什么。只看一条总进度，看不出是不是真的并发在跑 -->
+        <div v-if="verifyLanes.length > 1" class="verify-lanes">
+          <div v-for="lane in verifyLanes" :key="lane.index" class="v-lane" :class="lane.state">
+            <span class="v-lane-tag mono">#{{ lane.index }}</span>
+            <span class="v-lane-name ellipsis">
+              {{ lane.current || (lane.state === "done" ? "已收工" : "空闲") }}
+            </span>
+            <span class="v-lane-num mono">{{ lane.done }}</span>
+          </div>
         </div>
 
         <div class="verify-stats">
@@ -1845,6 +1883,54 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   color: var(--danger-text);
 }
 
+/* 四路并发的线路明细：两列铺开，窄窗也不会把卡片撑高成一长条 */
+.verify-lanes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+  margin-top: 8px;
+}
+
+.v-lane {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  background: var(--fill);
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.v-lane.busy {
+  color: var(--text-2);
+  background: var(--info-soft);
+}
+
+.v-lane.stopping {
+  color: var(--warn-text);
+}
+
+.v-lane-tag {
+  flex: none;
+  color: var(--info-text);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.v-lane-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.v-lane-num {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
 .verify-errors {
   margin-top: 8px;
   padding: 8px 10px;
@@ -1895,6 +1981,10 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 }
 .chunk-fill.waiting {
   opacity: 0.28;
+}
+/* 全库校验的四段用信息色，跟「正在从网上拉」的分段条一眼分得开 */
+.track.segmented.verifying .chunk-fill {
+  background: var(--info-text);
 }
 @keyframes chunk-pulse {
   0%,

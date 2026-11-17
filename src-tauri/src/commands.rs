@@ -3546,7 +3546,9 @@ pub async fn mod_verify(
         } else {
             addons::FolderMeta::default()
         };
-        let mut store = MetaStore::load(&ctx.mods_dir);
+        // 合并模式：全库校验有四条线路同时跑，各自持有一份旧快照。保存时只把自己
+        // 动过的条目盖回磁盘，否则最后写完的那条会把另外三条刚记的版本/标签抹掉
+        let mut store = MetaStore::load_shared(&ctx.mods_dir);
         let mut store_dirty = false;
         let mut notes: Vec<String> = Vec::new();
 

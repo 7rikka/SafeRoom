@@ -1,13 +1,20 @@
-//! 全库校验：把当前库里的每个 MOD 依次跑一遍「校验」。
+//! 全库校验：把当前库里的每个 MOD 跑一遍「校验」，4 条线路并发。
 //!
 //! 单条的活儿全复用 `commands::mod_verify`（右键「校验」就是它），这里只负责
-//! 排队、报进度、能取消——两处行为必须一模一样，否则「右键校验」和「全库校验」
+//! 派活、报进度、能取消——两处行为必须一模一样，否则「右键校验」和「全库校验」
 //! 会给出不同结论，用户没法判断哪个才准。
+//!
+//! **为什么能并发**：一条校验的耗时九成在等（工坊接口往返、封面下载）和顺序读文件
+//! （解包、算 sha1），单条占不满一个核。四条线路各拿一个「下一号」的原子计数器，
+//! 谁空谁取下一个，快慢自然摊平——不像静态切段那样会被一条大 vpk 拖住整条尾巴。
+//! 并发安全靠两条：每条 MOD 的 `meta.json` 在自己文件夹里（互不相干），库级
+//! `mods.json` 走 `MetaStore` 的合并保存（只盖自己动过的条目，见 `mods_meta::save`）；
+//! 下载只入队不等待，不跟校验抢文件句柄。
 //!
 //! 进度不落盘：这是一次性动作，重启后再留着「上次校验到 37%」没有意义，
 //! 反而会让人以为还有后台任务在跑。状态通过 `verify://update` 推给前端。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +30,26 @@ pub const EVENT: &str = "verify://update";
 
 /// 失败明细最多留几条：几千个 MOD 全军覆没时，界面也只需要看前几条判断原因。
 const MAX_ERRORS: usize = 20;
+
+/// 并发线路数。
+///
+/// 4 是个折中：每条约两三个跨境请求，8 条并发就开始被 Steam 限流（429 反而更慢），
+/// 而 1 条又完全占不满带宽。这个数也是下载页「分段进度条」的段数，改这里界面会跟着变。
+const WORKERS: usize = 4;
+
+/// 一条校验线路的当前状态（下载页按这个画分段进度条和线路列表）。
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyLane {
+    /// 1 起的线路号（界面显示 `#1`…`#4`），也是分段条的段序
+    pub index: usize,
+    /// 手上这一条的显示名，空闲时为空
+    pub current: String,
+    /// 这条线路自己处理完的条数（成功 + 失败）
+    pub done: usize,
+    /// busy（正在校验）/ idle（等活）/ done（没活了）
+    pub state: String,
+}
 
 /// 「校验」要做的几件事，逐项可关。
 ///
@@ -119,6 +146,10 @@ pub struct VerifyJobState {
     pub cancelling: bool,
     /// 这一轮勾了哪几项（下载页据此提示「只跑了 2 项」，别让人以为连版本都比过了）
     pub steps: VerifySteps,
+    /// 这一轮开了几条并发线路（库里 MOD 比线路少时会跟着降）
+    pub workers: usize,
+    /// 每条线路各自的进度，按 `index` 升序；跑完清空（收尾只看汇总）
+    pub lanes: Vec<VerifyLane>,
 }
 
 impl Default for VerifyJobState {
@@ -142,6 +173,8 @@ impl Default for VerifyJobState {
             finished_at: None,
             cancelling: false,
             steps: VerifySteps::default(),
+            workers: 0,
+            lanes: Vec::new(),
         }
     }
 }
@@ -181,10 +214,15 @@ impl VerifyJob {
             if let Some(st) = guard.as_mut() {
                 if !st.cancelling {
                     st.cancelling = true;
+                    // 几条线路在跑就得等几条，别让界面以为「一条就完事」
+                    let busy = st.lanes.iter().filter(|l| l.state == "busy").count().max(1);
                     st.message = format!(
-                        "正在停止，等当前这条处理完…（已处理 {}/{}）",
+                        "正在停止，等 {busy} 条线路把手上这条跑完…（已处理 {}/{}）",
                         st.done, st.total
                     );
+                    for lane in st.lanes.iter_mut().filter(|l| l.state == "busy") {
+                        lane.state = "stopping".into();
+                    }
                     hit = true;
                 }
             }
@@ -323,65 +361,55 @@ async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>, steps:
         st.message = format!("共 {total} 个 MOD 待校验");
     });
 
-    let mut ok = 0usize;
-    let mut newer = 0usize;
-    let mut covers = 0usize;
-    let mut failed = 0usize;
-    let mut errors: Vec<String> = Vec::new();
+    // 线路数不能多于条数：库里只有 2 个 MOD 时开 4 条，界面上会挂着两条永远空闲的线
+    let workers = WORKERS.min(total).max(1);
+    job(&app).update(&app, |st| {
+        st.total = total;
+        st.workers = workers;
+        st.lanes = (1..=workers)
+            .map(|index| VerifyLane {
+                index,
+                current: String::new(),
+                done: 0,
+                state: "idle".into(),
+            })
+            .collect();
+        st.message = if workers > 1 {
+            format!("共 {total} 个 MOD 待校验 · {workers} 路并发")
+        } else {
+            format!("共 {total} 个 MOD 待校验")
+        };
+    });
 
-    for (index, (file, title)) in files.iter().enumerate() {
-        if cancel.load(Ordering::SeqCst) {
-            break;
-        }
-        job(&app).update(&app, |st| {
-            st.current = title.clone();
-            st.message = format!("正在校验 {}/{}：{}", index + 1, total, title);
-        });
-
-        // 单条的细节都在这里：刷 meta、比版本、新版入队、重算 sha1、补封面。
-        // 勾选项按条透传 —— 用户在小窗口里关掉的那几项，这一轮一条都不做
-        let result = crate::commands::mod_verify(
-            app.clone(),
-            app.state::<AppState>(),
-            Some(library_id.clone()),
-            file.clone(),
-            Some(steps.clone()),
-        )
-        .await;
-
-        match result {
-            Ok(rep) => {
-                ok += 1;
-                if rep.newer {
-                    newer += 1;
-                }
-                if rep.cover_filled {
-                    covers += 1;
-                }
-            }
-            Err(err) => {
-                failed += 1;
-                if errors.len() < MAX_ERRORS {
-                    errors.push(format!("{title}：{err}"));
-                }
-            }
-        }
-
-        let done = index + 1;
-        let percent = done as f32 * 100.0 / total as f32;
-        job(&app).update(&app, |st| {
-            st.done = done;
-            st.percent = percent;
-            st.ok = ok;
-            st.newer = newer;
-            st.covers = covers;
-            st.failed = failed;
-            st.errors = errors.clone();
-        });
+    // 待办列表和「下一号」都共享：谁空谁取下一个，快线路自然多干几条。
+    // 静态切段（一人一段）在这里不合适——一条几百 MB 的整合包落在一段里，
+    // 那段拖到天荒地老，其余三条早干完了也帮不上。
+    let files = Arc::new(files);
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let mut lanes = Vec::with_capacity(workers);
+    for slot in 0..workers {
+        let app = app.clone();
+        let files = Arc::clone(&files);
+        let cursor = Arc::clone(&cursor);
+        let cancel = Arc::clone(&cancel);
+        let library_id = library_id.clone();
+        let steps = steps.clone();
+        lanes.push(tauri::async_runtime::spawn(async move {
+            lane(slot, app, files, cursor, cancel, library_id, steps, total).await;
+        }));
+    }
+    // 四路都收工才算这一轮结束：中途有线路报错也不能让另外三条继续往一张已经
+    // 标了「完成」的卡片里写进度
+    for handle in lanes {
+        let _ = handle.await;
     }
 
     let canceled = cancel.load(Ordering::SeqCst);
-    let done = ok + failed;
+    // 汇总数都在状态里（每条线路各自 +=，共用同一把锁），这里直接读一份
+    let (newer, covers, failed, done) = job(&app)
+        .snapshot()
+        .map(|st| (st.newer, st.covers, st.failed, st.done))
+        .unwrap_or((0, 0, 0, 0));
     job(&app).update(&app, |st| {
         st.status = if canceled { "canceled" } else { "done" }.into();
         st.done = done;
@@ -392,6 +420,7 @@ async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>, steps:
         };
         st.current.clear();
         st.cancelling = false;
+        st.lanes.clear();
         st.finished_at = Some(libraries::now_millis());
         let mut bits = vec![format!("校验了 {done}/{total} 个 MOD")];
         if newer > 0 {
@@ -418,11 +447,101 @@ async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>, steps:
     logs::info(
         "mods",
         format!(
-            "全库校验{}：{done}/{total}，{newer} 个有新版，{covers} 张封面，{failed} 个失败 · 项目 {}",
+            "全库校验{}：{done}/{total}，{newer} 个有新版，{covers} 张封面，{failed} 个失败，{workers} 路并发 · 项目 {}",
             if canceled { "已取消" } else { "完成" },
             steps.label()
         ),
     );
+}
+
+/// 一条线路的循环：取号 → 校验 → 记分 → 再取号，直到取消或没活了。
+///
+/// `total` 只用来算百分比和线路名，真正的边界是共享计数器。
+#[allow(clippy::too_many_arguments)]
+async fn lane(
+    slot: usize,
+    app: AppHandle,
+    files: Arc<Vec<(String, String)>>,
+    cursor: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
+    library_id: String,
+    steps: VerifySteps,
+    total: usize,
+) {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let index = cursor.fetch_add(1, Ordering::SeqCst);
+        if index >= files.len() {
+            break;
+        }
+        let (file, title) = &files[index];
+
+        job(&app).update(&app, |st| {
+            // 汇总行报「第几条 / 共几条」，具体是谁在做什么由下面的线路列表回答：
+            // 四条线同时在跑，单写一个标题会来回跳，反而看不出谁是谁
+            st.message = format!("正在校验 {}/{} · {} 路并发", index + 1, total, st.workers);
+            if let Some(lane) = st.lanes.get_mut(slot) {
+                lane.current = title.clone();
+                lane.state = "busy".into();
+            }
+        });
+
+        // 单条的细节都在这里：刷 meta、比版本、新版入队、重算 sha1、补封面。
+        // 勾选项按条透传 —— 用户在小窗口里关掉的那几项，这一轮一条都不做
+        let result = crate::commands::mod_verify(
+            app.clone(),
+            app.state::<AppState>(),
+            Some(library_id.clone()),
+            file.clone(),
+            Some(steps.clone()),
+        )
+        .await;
+
+        // 先把结果拆成几个 bool，再交给状态锁：`VerifyReport` 不能跨进闭包再跨出来
+        let (good, newer_hit, cover_hit, err_text) = match result {
+            Ok(rep) => (true, rep.newer, rep.cover_filled, None),
+            Err(err) => (false, false, false, Some(format!("{title}：{err}"))),
+        };
+        let stopping = cancel.load(Ordering::SeqCst);
+        job(&app).update(&app, |st| {
+            st.done += 1;
+            st.percent = st.done as f32 * 100.0 / total.max(1) as f32;
+            if good {
+                st.ok += 1;
+            } else {
+                st.failed += 1;
+            }
+            if newer_hit {
+                st.newer += 1;
+            }
+            if cover_hit {
+                st.covers += 1;
+            }
+            if let Some(text) = err_text {
+                if st.errors.len() < MAX_ERRORS {
+                    st.errors.push(text);
+                }
+            }
+            if let Some(lane) = st.lanes.get_mut(slot) {
+                lane.done += 1;
+                lane.current.clear();
+                lane.state = if stopping { "stopping" } else { "idle" }.into();
+            }
+            if !st.cancelling {
+                st.message = format!("正在校验 {}/{} · {} 路并发", st.done, total, st.workers);
+            }
+        });
+    }
+
+    // 收工时把「正在做什么」抹掉，别留着一条早就做完的标题
+    job(&app).update(&app, |st| {
+        if let Some(lane) = st.lanes.get_mut(slot) {
+            lane.current.clear();
+            lane.state = "done".into();
+        }
+    });
 }
 
 /// 清点阶段就失败了：把任务标成 done + 说明原因，别再挂一条「正在清点…」转圈。

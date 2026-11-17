@@ -82,8 +82,9 @@ export function useVerify() {
       // 起手就是 running，这样收尾那次事件推过来时能认出「刚刚从跑变成结束」
       lastStatus = state.status;
       if (state.status === "running") {
+        const threads = state.workers && state.workers > 1 ? `${state.workers} 路并发` : "";
         toast.info(
-          `已开始校验${state.total ? ` ${state.total} 个 MOD` : ""}，进度在「下载」页`,
+          `已开始${threads}校验${state.total ? ` ${state.total} 个 MOD` : ""}，进度在「下载」页`,
         );
       }
       return state;
@@ -100,7 +101,7 @@ export function useVerify() {
     cancelling.value = true;
     try {
       const ok = await api.verifyAllCancel();
-      if (ok) toast.info("正在停止，当前这条跑完就结束");
+      if (ok) toast.info("正在停止，各线路手上这条跑完就结束");
       else toast.info("没有正在进行的校验");
     } catch (err) {
       toast.error(toMessage(err));

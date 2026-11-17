@@ -441,6 +441,18 @@ export interface VerifySteps {
  * 和下载任务分开：它没有字节级进度，也不需要续传/暂停，
  * 进度就是「处理到第几个 MOD」。
  */
+/** 全库校验的一条并发线路（下载页按它画分段进度条） */
+export interface VerifyLane {
+  /** 1 起的线路号，也是分段条的段序 */
+  index: number;
+  /** 手上这一条的显示名，空闲时为空 */
+  current: string;
+  /** 这条线路自己处理完的条数 */
+  done: number;
+  /** busy / idle / stopping / done */
+  state: string;
+}
+
 export interface VerifyJobState {
   id: string;
   libraryId: string;
@@ -468,6 +480,10 @@ export interface VerifyJobState {
   cancelling: boolean;
   /** 这一轮勾了哪几项（老版本后端没这个字段，按全选兜底） */
   steps?: VerifySteps;
+  /** 并发线路数（老版本后端没这个字段时不显示分段条） */
+  workers?: number;
+  /** 各线路自己的进度；跑完清空 */
+  lanes?: VerifyLane[];
 }
 
 /**
