@@ -286,30 +286,32 @@ impl FolderMeta {
     }
 }
 
-/// 把 `meta.json` 里的作者信息翻成**界面上能显示的名字**。
+/// 把 `meta.json` 里的作者信息翻成**界面上能显示的那一行**。
 ///
 /// 工坊入库时 `author` 存的是 SteamID64（昵称会改、id 不会），昵称在库内
-/// `.saferoom/author-cache.json` 里按物品 id 反查——查到缓存里已经更新过的昵称
-/// 比 `meta.json` 里那份快照新。缓存没有才退回快照 `authorName`。
+/// `.saferoom/author-cache.json` 里按作者 id 反查。三级顺序：
+/// 缓存里的昵称（最新）→ `meta.json` 里的昵称快照 → **SteamID 本身**。
+/// 最后那级是「昵称从来没抓到过」的情形：显示 `SteamID 7656119…`，
+/// 点进 community 就能找到人，比留空写「未知」有用。
 ///
 /// 早期版本往 `author` 里写的就是昵称：不是纯数字就当昵称直接用，老库不用迁移。
 fn author_from_meta(meta: &FolderMeta) -> Option<String> {
     let raw = meta.author.as_deref().map(str::trim).unwrap_or("");
-    let by_id = if raw.is_empty() {
-        None
-    } else if raw.chars().all(|c| c.is_ascii_digit()) {
-        // 纯数字 = SteamID64；缓存里没有就返回 None，绝不能把数字当昵称显示
-        crate::authors::name(raw)
-    } else {
-        Some(raw.to_string())
-    };
-    by_id.or_else(|| {
-        meta.author_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-    })
+    let snapshot = meta
+        .author_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    if raw.is_empty() {
+        return snapshot;
+    }
+    if raw.chars().all(|c| c.is_ascii_digit()) {
+        return crate::authors::name(raw)
+            .or(snapshot)
+            .or_else(|| Some(raw.to_string()));
+    }
+    Some(raw.to_string())
 }
 
 /// 读 `<vpk 所在目录>/meta.json`；没有或格式不对都当没有。
@@ -1741,8 +1743,8 @@ mod tests {
         }
     }
 
-    /// `meta.json` 的 `author` 现在存 SteamID64：不能把它当昵称显示，
-    /// 缓存查不到时要退回下载时记下那份昵称快照。
+    /// `meta.json` 的 `author` 现在存 SteamID64：缓存里有昵称就用昵称，
+    /// 没有就把 id 原样交给界面（显示成 `SteamID …`，而不是「未知」）。
     #[test]
     fn folder_meta_author_is_id_or_snapshot() {
         let named = FolderMeta {
@@ -1751,12 +1753,15 @@ mod tests {
         };
         assert_eq!(author_from_meta(&named).as_deref(), Some("张三"));
 
-        // 纯数字 = SteamID64；作者缓存里没有就留空（界面自己退回「未知」）
+        // 纯数字 = SteamID64；作者缓存里没有就原样返回，界面标成 SteamID
         let id_only = FolderMeta {
             author: Some("76561198000000000".into()),
             ..Default::default()
         };
-        assert_eq!(author_from_meta(&id_only), None);
+        assert_eq!(
+            author_from_meta(&id_only).as_deref(),
+            Some("76561198000000000")
+        );
 
         let with_snapshot = FolderMeta {
             author: Some("76561198000000000".into()),
@@ -1764,6 +1769,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(author_from_meta(&with_snapshot).as_deref(), Some("张三"));
+
+        // author 为空时退回快照（缓存里没这个人，只能信 meta 里那份）
+        let snapshot_only = FolderMeta {
+            author_name: Some("张三".into()),
+            ..Default::default()
+        };
+        assert_eq!(author_from_meta(&snapshot_only).as_deref(), Some("张三"));
     }
 
     /// 拆包分析跟着 MOD 走：写进它自己的 `meta.json`，文件一变就当过期，

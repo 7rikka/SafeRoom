@@ -64,7 +64,11 @@ const loadingImage = ref(false);
  * 跟表格视图保持一致，走 displayTitle（自定义名 → 工坊名 → 原名）。
  */
 const title = computed(() => displayTitle(props.mod));
-/** 作者：工坊物品没作者名时宁可空着，也别把 `<id>.vpk` 当作者显示 */
+/**
+ * 作者：有昵称显示昵称；没有昵称时后端给的是作者 SteamID64，照样显示
+ * （17 位数字能定位到人，比空着有用）。本地文件退回文件名，但别把
+ * `<id>.vpk` 当作者——那是工坊物品 id。
+ */
 const author = computed(() => {
   const known = (props.mod.author ?? "").trim();
   if (known) return known;
@@ -175,7 +179,7 @@ watch(() => props.mod.fileName, loadImage);
       <h3 class="title" :title="title">{{ title }}</h3>
       <div class="meta">
         <template v-if="author">
-          <span class="ellipsis author">{{ author }}</span>
+          <span class="ellipsis author" :title="author">{{ author }}</span>
           <span class="sep">·</span>
         </template>
         <span class="size">{{ formatBytes(mod.sizeBytes) }}</span>

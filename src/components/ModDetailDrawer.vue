@@ -180,10 +180,15 @@ const originalTitle = computed(() => {
   return fromMeta && !/^\d+$/.test(fromMeta) ? fromMeta : "";
 });
 
-/** 作者名：列表里没有时用 `meta.json` 里那份昵称快照（下载 / 校验时存下的） */
-const authorName = computed(
-  () => (props.mod.author ?? "").trim() || (wsMeta.value?.authorName ?? "").trim(),
-);
+/**
+ * 作者：昵称优先。后端在没有昵称时给的是作者 SteamID64，这里加个前缀标出来，
+ * 免得 17 位数字看着像乱码——点进 community 就能找到人。
+ */
+const authorName = computed(() => {
+  const raw = (props.mod.author ?? "").trim() || (wsMeta.value?.authorName ?? "").trim();
+  if (!raw) return "";
+  return /^\d{17}$/.test(raw) ? `SteamID ${raw}` : raw;
+});
 
 /**
  * 同一份 MOD 的其它版本（`<id>_v1.vpk` 这种）。

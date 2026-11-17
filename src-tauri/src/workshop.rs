@@ -970,15 +970,13 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         scrape_page(id, token, settings.proxy_url().as_deref())
     });
 
-    // 作者昵称优先用网页里那份：`profiles/<id>/?xml=1` 限流极凶（同一个出口连着查就 429），
-    // 而昵称本来就在已经下载下来的这一页里。网页没抓到才退回 XML。
-    let author_name = page
-        .as_ref()
-        .and_then(|p| p.author_name.clone())
-        .or_else(|| {
-            crate::logs::progress("正在获取作者昵称…");
-            fetch_author_name(&author_steam_id, settings.proxy_url().as_deref())
-        });
+    // 昵称只有一个来源：上面那个已经下载好的物品页。
+    //
+    // 曾经还有一条 `profiles/<id>/?xml=1` 的兜底，去掉了：那个接口 429 得很勤
+    // （同一出口连着查就限流），失败时还多一次跨境往返；而昵称本来就跟标题、
+    // 简介躺在同一页里，网页都抓不到的话它大概率也抓不到。现在拿不到就留空，
+    // 界面直接显示作者 SteamID —— 一样能定位到人，比写「未知」有用。
+    let author_name = page.as_ref().and_then(|p| p.author_name.clone());
     match &author_name {
         Some(name) => {
             // 抓到了就存进全局缓存：工坊下载的 vpk 大多没有 addoninfo，
@@ -991,8 +989,8 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         None => crate::logs::warn(
             "workshop",
             format!(
-                "作者昵称获取失败（{author_steam_id}），具体状态码见上一条 HTTP 记录。\
-                 常见原因：steamcommunity.com 被墙，或 429 限流——可在「设置 → 网络代理」检查代理"
+                "没抓到作者昵称（{author_steam_id}），界面显示 SteamID。\
+                 常见原因：steamcommunity.com 被墙，或页面结构变了——可在「设置 → 网络代理」检查代理"
             ),
         ),
     }
@@ -1540,8 +1538,9 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
 /// `<div class="friendBlockContent">昵称<br><span class="friendSmallText">…</span></div>`，
 /// **第一块就是创作者本人**，后面跟的是合作者，所以只取第一块。
 ///
-/// 以前为了拿昵称要单独打 `profiles/<steamID64>/?xml=1`：那个接口限流极凶
-/// （同一个出口连着查就 429），而这条信息本来就在已经下载下来的简介页面里。
+/// 这是昵称的**唯一来源**。以前还打过 `profiles/<steamID64>/?xml=1` 当兜底，
+/// 那个接口限流极凶（同一个出口连着查就 429），已经去掉；这条信息本来就在
+/// 已经下载下来的简介页面里，抓不到就由界面显示 SteamID。
 fn parse_creator_name(html: &str) -> Option<String> {
     const BLOCK: &str = "class=\"creatorsBlock\"";
     const MARK: &str = "class=\"friendBlockContent\"";
@@ -1647,12 +1646,13 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .to_string();
-    // 昵称先看网页那份（下载/补全时本来就要抓这一页，顺带就有），
-    // `profiles/<id>/?xml=1` 只在网页抓不到时兜底——它 429 得很勤。
+    // 昵称来自网页那份（下载/补全时本来就要抓这一页，顺带就有）。
+    // 网页没抓到就查库内缓存，缓存也没有才留空——界面按 id 显示 SteamID。
+    // 不再请求 `profiles/<id>/?xml=1`：它 429 得很勤，代价大于收益。
     let author = language_token(&settings.workshop_language)
         .and_then(|token| scrape_page(id, token, settings.proxy_url().as_deref()))
         .and_then(|page| page.author_name)
-        .or_else(|| fetch_author_name(&creator, settings.proxy_url().as_deref()));
+        .or_else(|| crate::authors::name(&creator));
     if let Some(name) = &author {
         crate::authors::remember(&creator, name);
     }
@@ -1686,7 +1686,7 @@ fn creator_of(detail: &serde_json::Value) -> &str {
 /// 分批走一次接口把 `creator` / 统计数 / 直链全拿回来。
 ///
 /// **昵称不在这里抓**：网页一页一个请求，批量场景必然 429。这里只查库内
-/// `author-cache.json`，查不到就留空——界面按 id 再查缓存，不会显示数字。
+/// `author-cache.json`，查不到就留空——界面退回显示作者 SteamID。
 ///
 /// 已删除 / 转私有的物品（`result != 1`）直接跳过，不返回占位项。
 pub fn items_meta(ids: &[String], settings: &Settings) -> AppResult<Vec<WorkshopItem>> {
@@ -2859,83 +2859,15 @@ fn direct_url(id: &str, settings: &Settings) -> AppResult<Option<(String, Option
     Ok(non_empty(&detail, "file_url").map(|url| (url, filename)))
 }
 
-/// 作者昵称缓存：同一个作者不用反复去撞那个限流接口。
-/// 一次会话里同一个 mod 可能被解析很多次（点开详情、重新解析…）。
-fn author_cache() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-/// 作者昵称：公开的 XML 接口，不需要 key。
-fn fetch_author_name(steam_id: &str, proxy: Option<&str>) -> Option<String> {
-    if steam_id.is_empty() {
-        return None;
-    }
-    if let Ok(cache) = author_cache().lock() {
-        if let Some(name) = cache.get(steam_id) {
-            crate::logs::net("workshop", format!("作者昵称命中缓存：{name}"));
-            return Some(name.clone());
-        }
-    }
-
-    let url = format!("https://steamcommunity.com/profiles/{steam_id}/?xml=1");
-    crate::logs::net("http", format!("→ 请求 {url}"));
-    crate::logs::net("http", "  入参 · 无（路径里带 steamID64，查询串 xml=1）");
-
-    // 这个接口限流很凶（同一个出口 IP 连着查就 429），退避重试两次再认输
-    for attempt in 0..3u32 {
-        let started = Instant::now();
-        match agent(proxy).ok()?.get(&url).call() {
-            Ok(resp) => {
-                let status = resp.status();
-                let text = resp.into_string().unwrap_or_default();
-                let elapsed = started.elapsed().as_millis();
-                crate::logs::net(
-                    "http",
-                    format!("← {} {} · {}ms · {} 字节", status, status_text(status), elapsed, text.len()),
-                );
-                crate::logs::net("http", format!("  返回（完整）：\n{}", body_for_log(&text)));
-                let name = parse_steam_id_name(&text);
-                if let (Some(name), Ok(mut cache)) = (name.clone(), author_cache().lock()) {
-                    cache.insert(steam_id.to_string(), name);
-                }
-                return name;
-            }
-            Err(ureq::Error::Status(429, _)) if attempt < 2 => {
-                let wait = 1500 * (attempt + 1);
-                crate::logs::warn("http", format!("← 429 请求过于频繁，{wait}ms 后重试"));
-                std::thread::sleep(Duration::from_millis(wait as u64));
-            }
-            Err(err) => {
-                let elapsed = started.elapsed().as_millis();
-                crate::logs::warn("http", format!("✗ 作者接口失败 · {elapsed}ms · {err}"));
-                return None;
-            }
-        }
-    }
-    None
-}
-
-/// 从 `?xml=1` 的 profile XML 里抠昵称（纯函数，方便离线测）。
+/// 作者昵称**不再有独立的抓取入口**。
 ///
-/// 昵称一般是 `<steamID><![CDATA[xdshot]]></steamID>`，但也见过不带 CDATA
-/// 或带 XML 实体（`&amp;`）的，两边都要认；`<steamID64>` 不能误判成 `<steamID>`。
-fn parse_steam_id_name(xml: &str) -> Option<String> {
-    let open = "<steamID>";
-    let start = xml.find(open)? + open.len();
-    let rest = &xml[start..];
-    let end = rest.find("</steamID>")?;
-    let raw = rest[..end].trim();
-    let inner = raw
-        .strip_prefix("<![CDATA[")
-        .and_then(|s| s.strip_suffix("]]>"))
-        .unwrap_or(raw)
-        .trim();
-    let decoded = decode_entities(inner);
-    (!decoded.is_empty()).then_some(decoded)
-}
-
+/// 这里原本有一条 `GET /profiles/<steamID64>/?xml=1` 的兜底（还配了一个进程内
+/// 缓存 + 429 退避重试）。它被删掉了，原因有两条：
+/// 1. 那个接口限流很凶，连着查就 429，重试只会把等待时间拖长；
+/// 2. 昵称和标题、简介本来就在同一个物品页里，网页都抓不到的话，它大概率也抓不到。
+///
+/// 现在只有一个来源：`scrape_page` 下载的那份 HTML（`parse_creator_name`）。
+/// 抓不到就留空，界面显示作者 SteamID —— 17 位数字点进 community 就能找到人。
 fn decode_entities(input: &str) -> String {
     input
         .replace("&amp;", "&")
@@ -4480,25 +4412,6 @@ mod tests {
         assert_eq!(parse_id("  777  "), Some("777".to_string()));
         assert_eq!(parse_id("https://example.com/nothing"), None);
         assert_eq!(parse_id(""), None);
-    }
-
-    /// 作者昵称的三种写法：带 CDATA（最常见的）、纯文本、带实体的。
-    #[test]
-    fn parses_author_name_from_profile_xml() {
-        let cdata = "<profile>\n<steamID64>76561198048089766</steamID64>\n\
-                     <steamID><![CDATA[xdshot]]></steamID>\n</profile>";
-        assert_eq!(parse_steam_id_name(cdata).as_deref(), Some("xdshot"));
-
-        let plain = "<profile><steamID>xdshot</steamID></profile>";
-        assert_eq!(parse_steam_id_name(plain).as_deref(), Some("xdshot"));
-
-        let entity = "<profile><steamID><![CDATA[Bob &amp; Alice]]></steamID></profile>";
-        assert_eq!(parse_steam_id_name(entity).as_deref(), Some("Bob & Alice"));
-
-        // 只有 steamID64、没有昵称（私密/注销账号）不能误判
-        let id_only = "<profile><steamID64>76561198048089766</steamID64></profile>";
-        assert_eq!(parse_steam_id_name(id_only), None);
-        assert_eq!(parse_steam_id_name(""), None);
     }
 
     /// 工坊页面右栏「创建者」：第一个 friendBlockContent 是作者本人，

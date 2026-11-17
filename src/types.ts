@@ -780,7 +780,8 @@ export interface DescSeg {
 export interface PageDesc {
   id: string;
   title: string | null;
-  /** 网页上的作者昵称（比 profiles 接口稳，详情面板用它兜底） */
+  /** 网页上的作者昵称。昵称只有这一个来源（`profiles/?xml=1` 已去掉），
+   *  拿不到就是 null，由界面显示 `authorSteamId`。 */
   authorName: string | null;
   description: string;
   segments: DescSeg[];
