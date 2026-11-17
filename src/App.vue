@@ -36,15 +36,6 @@ const { motion } = useMotion();
 
 const view = ref<ViewKey>("home");
 /**
- * 页面历史：鼠标侧键的后退/前进走这里。
- *
- * 侧栏六个页签之间是「跳」，来回点没有前后可言；但用户按侧键时想的是
- * 「刚才那一页」。所以每次真正换页压一条，从栈中间跳走时后面那些「前进」
- * 记录直接作废（和浏览器一样）。上限 50 条，够用又不至于攒一辈子。
- */
-const viewStack = ref<ViewKey[]>(["home"]);
-const viewCursor = ref(0);
-/**
  * 切页方向：1 = 往后翻（新页从右侧进），-1 = 往前翻，0 = 没有方向感（纯淡入）。
  *
  * 侧栏的六项本身是竖向排列的，用户点「下载」时心里是按「往下走」理解的，
@@ -102,32 +93,14 @@ function switchView(next: ViewKey) {
   if (view.value === next) return;
   const from = NAV_ITEMS.findIndex((item) => item.key === view.value);
   const to = NAV_ITEMS.findIndex((item) => item.key === next);
-  applyView(next, from < 0 || to < 0 || from === to ? 0 : to > from ? 1 : -1);
-  rememberView(next);
-}
-
-/** 真正换页：内容和方向一起落地，动画不会跟内容错位 */
-function applyView(next: ViewKey, dir: number) {
-  // 侧键切页不走 switchView 开头那道清理，这里补上：详情抽屉是全局浮层，
-  // 底下换成别的页还挂着「上一页选中的 MOD」会让人不知道自己在看哪儿。
-  selectedName.value = null;
-  pageDir.value = dir;
+  pageDir.value = from < 0 || to < 0 || from === to ? 0 : to > from ? 1 : -1;
   view.value = next;
-}
-
-/** 压一条历史；从栈中间跳走时，后面的「前进」记录作废 */
-function rememberView(next: ViewKey) {
-  viewStack.value = [...viewStack.value.slice(0, viewCursor.value + 1), next].slice(-50);
-  viewCursor.value = viewStack.value.length - 1;
 }
 
 /** 启动落点：不播过渡，直接停在配置的那一页 */
 function jumpTo(next: ViewKey) {
   noPageAnim.value = true;
   switchView(next);
-  // 启动落点之前没有「上一页」，历史从这里重新开始
-  viewStack.value = [view.value];
-  viewCursor.value = 0;
   // 两帧后再放开：Transition 的 enter-from / enter-active 类都在这两帧内结算完
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
@@ -256,43 +229,32 @@ function navigate(next: ViewKey) {
   switchView(next);
 }
 
-/* ---------------- 鼠标侧键：后退 / 前进 ---------------- */
+/* ---------------- 鼠标侧键：上一条 / 下一条解析结果 ---------------- */
 
 /**
- * 侧键后退。
+ * 侧键只在工坊页有意义：那里有一份「本次会话解析过的条目」历史，
+ * 就是顶部两个箭头按钮走的那套缓存，按侧键等价于点它们。
  *
- * 工坊页里有自己的「解析历史」（上一条 MOD），那个离用户的手更近，优先走它；
- * 解析历史用完了，再退到页面历史。其余页面直接走页面历史。
+ * 不做页面级历史：侧栏六个页签是并列的，按侧键在页签之间跳来跳去
+ * 想不起来自己在哪儿，用户要的是「刚才解析的那个 MOD」。
  */
-function navBack() {
+function navParsed(delta: -1 | 1) {
   const ws = workshopRef.value;
-  if (view.value === "workshop" && ws?.canBack) {
-    ws.goBack();
+  if (view.value !== "workshop" || !ws) return;
+  // 建库对话框 / MOD 详情抽屉开着时不响应：底下悄悄换了内容，关掉浮层会一脸问号
+  if (showCreateLibrary.value || selected.value) return;
+  if (delta < 0) {
+    if (ws.canBack) ws.goBack();
     return;
   }
-  if (viewCursor.value <= 0) return;
-  viewCursor.value -= 1;
-  applyView(viewStack.value[viewCursor.value], -1);
-}
-
-/** 侧键前进，和后退对称 */
-function navForward() {
-  const ws = workshopRef.value;
-  if (view.value === "workshop" && ws?.canForward) {
-    ws.goForward();
-    return;
-  }
-  if (viewCursor.value >= viewStack.value.length - 1) return;
-  viewCursor.value += 1;
-  applyView(viewStack.value[viewCursor.value], 1);
+  if (ws.canForward) ws.goForward();
 }
 
 /**
  * 侧键的默认动作是 WebView 的浏览器后退/前进。
  *
- * 单页应用里没有历史条目，放过去就是「按了没反应」，偶尔还会把页面导走。
- * 所以 mousedown 先按住默认动作（Chromium 的导航由它触发），动作留到 mouseup，
- * 避免连按时一路闪过去。
+ * 单页应用里没有历史条目，放过去就是「按了没反应」，偶尔还会把页面导走，
+ * 所以不管在哪个页面都先按住；真正切解析结果留到 mouseup，避免连按时一路闪过去。
  */
 function onMouseNavDown(event: MouseEvent) {
   if (event.button === 3 || event.button === 4) event.preventDefault();
@@ -301,8 +263,7 @@ function onMouseNavDown(event: MouseEvent) {
 function onMouseNavUp(event: MouseEvent) {
   if (event.button !== 3 && event.button !== 4) return;
   event.preventDefault();
-  if (event.button === 3) navBack();
-  else navForward();
+  navParsed(event.button === 3 ? -1 : 1);
 }
 
 function onLibraryCreated() {

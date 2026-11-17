@@ -170,9 +170,9 @@ function onDocKeydown(event: KeyboardEvent) {
 }
 
 /**
- * 鼠标侧键（后退/前进）优先走这里的解析历史：在工坊页按一下侧键，
- * 用户想的是「回到上一条解析的 MOD」，不是「回到上一个页签」。
- * 解析历史走完（canBack 为 false）时，由 App.vue 退回页面级历史。
+ * 鼠标侧键（后退/前进）走这里的解析历史：按一下等价于点标题栏那两个箭头，
+ * 在上一条 / 下一条解析结果之间切，走缓存不重新请求。
+ * 会话里没解析过第二条时 canBack / canForward 为 false，侧键就什么都不做。
  */
 defineExpose({ goBack, goForward, canBack, canForward });
 
