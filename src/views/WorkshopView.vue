@@ -10,7 +10,7 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
-import type { WorkshopCollection, WorkshopItem } from "@/types";
+import type { DownloadTask, WorkshopCollection, WorkshopItem } from "@/types";
 import { formatBytes, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
@@ -169,6 +169,13 @@ function onDocKeydown(event: KeyboardEvent) {
   if (event.key === "Escape" && menuOpen.value) menuOpen.value = false;
 }
 
+/**
+ * 鼠标侧键（后退/前进）优先走这里的解析历史：在工坊页按一下侧键，
+ * 用户想的是「回到上一条解析的 MOD」，不是「回到上一个页签」。
+ * 解析历史走完（canBack 为 false）时，由 App.vue 退回页面级历史。
+ */
+defineExpose({ goBack, goForward, canBack, canForward });
+
 onMounted(() => {
   document.addEventListener("mousedown", onDocMouseDown);
   document.addEventListener("keydown", onDocKeydown);
@@ -224,10 +231,25 @@ const targetLibrary = computed(
 );
 
 const ACTIVE = ["queued", "resolving", "downloading", "copying"];
+
+/**
+ * 这条任务还算不算「当前物品的状态」。
+ *
+ * 修复前没有自建库时下载会落到游戏 addons，那批任务在队列记录里永远停在
+ * `done`、`libraryName` 写着「Left 4 Dead 2」。目标库现在既不是 MOD 库、
+ * 多半也被删了，再把它读成「已写入……」只会让人以为又写进游戏目录一次，
+ * 所以目标库不在自建库列表里的 `done` 任务在工坊页一律当作没有。
+ */
+function isLiveTask(t: DownloadTask): boolean {
+  if (t.status !== "done") return true;
+  return modLibraries.value.some((l) => l.id === t.libraryId);
+}
+
 /** 当前物品在下载队列里的那条任务 */
-const task = computed(
-  () => tasks.value.find((t) => t.workshopId === item.value?.id) ?? null,
-);
+const task = computed(() => {
+  const found = tasks.value.find((t) => t.workshopId === item.value?.id) ?? null;
+  return found && isLiveTask(found) ? found : null;
+});
 const isActive = computed(() => !!task.value && ACTIVE.includes(task.value.status));
 const statusLabel = computed(() => {
   const t = task.value;
@@ -573,7 +595,8 @@ const pickedItems = computed(() =>
 
 /** 合集里某一项当前在队列 / 库里的状态；长句放进 title，行里只留短标签 */
 function itemState(it: WorkshopItem): { text: string; hint: string } {
-  const t = tasks.value.find((x) => x.workshopId === it.id);
+  const found = tasks.value.find((x) => x.workshopId === it.id);
+  const t = found && isLiveTask(found) ? found : null;
   if (t) {
     if (t.status === "done") return { text: "已下载", hint: `已写入「${t.libraryName}」` };
     if (ACTIVE.includes(t.status)) return { text: "队列中", hint: "在「下载」页里排队" };
