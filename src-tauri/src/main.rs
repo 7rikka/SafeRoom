@@ -9,6 +9,9 @@
 #![windows_subsystem = "windows"]
 
 fn main() {
+    // 便携模式（exe 旁边有 `portable` 标记）要把 WebView2 的 profile 也留在本地。
+    // 这一步必须在建窗口之前：WebView2 进程一起来，目录就定死了。
+    saferoom_lib::portable::prepare();
     // 带参数启动（`SafeRoom.exe "saferoom://item/123"`，由注册表里的浏览器协议触发）时
     // 走深链分支：已有实例就把链接转过去再退出，没有再开窗。
     saferoom_lib::launch()

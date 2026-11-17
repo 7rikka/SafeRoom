@@ -18,6 +18,7 @@ mod logs;
 mod mods_meta;
 mod notify;
 mod one_verify;
+pub mod portable;
 mod servers;
 mod settings;
 mod spray;

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 use crate::downloads::DownloadManager;
 use crate::error::{AppError, AppResult};
@@ -25,10 +25,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(app: &AppHandle) -> Self {
-        let dir = app
-            .path()
-            .app_config_dir()
-            .unwrap_or_else(|_| PathBuf::from("."));
+        // 便携模式会把这个目录指到 exe 旁边的 `data\`，其余照旧走 %APPDATA%
+        let dir = crate::portable::config_dir(app);
         let _ = std::fs::create_dir_all(&dir);
         let config_path = dir.join("settings.json");
         migrate_legacy_config(&config_path, &dir);

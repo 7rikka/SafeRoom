@@ -2908,11 +2908,8 @@ pub fn debug_window_state(app: AppHandle) -> bool {
 /// 和「复制」按钮的行为一致。
 #[tauri::command]
 pub fn debug_export(app: AppHandle, file_name: String, content: String) -> AppResult<String> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|e| AppError::other(format!("取配置目录失败：{e}")))?
-        .join("logs");
+    // 走 portable::config_dir：便携版要导出到 exe 旁边的 data\logs，不能写到 %APPDATA%
+    let dir = crate::portable::config_dir(&app).join("logs");
     std::fs::create_dir_all(&dir)?;
 
     // 只留安全字符：文件名来自前端，不能让它带路径分隔符跑出去
@@ -2988,10 +2985,7 @@ fn json_len(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
 #[tauri::command]
 pub fn debug_caches(app: AppHandle, state: State<'_, AppState>) -> AppResult<CacheReport> {
     let settings = state.settings()?;
-    let config_dir = app
-        .path()
-        .app_config_dir()
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let config_dir = crate::portable::config_dir(&app);
     let ctx = libraries::open(&settings, None).ok();
     let lib_state = ctx.as_ref().map(|c| crate::mods_meta::state_dir(&c.mods_dir));
 
