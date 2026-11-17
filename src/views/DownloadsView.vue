@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import type { IconName } from "@/components/icon-paths";
@@ -71,6 +71,29 @@ async function onEgress(mode: "direct" | "proxy") {
   }
 }
 
+/**
+ * 任务列表自己滚动，`scrollbar-gutter: stable` 会在右边永久留一条滚动条的宽度。
+ * 那条缝只在滚动容器里，上面的汇总卡没有，于是卡片右边缘比汇总卡往里缩一截，
+ * 上下看着对不齐。这里量出那条缝，让 `.task-scroll` 的右内边距把它减掉，
+ * 卡片右缘就回到和汇总卡同一条竖线上；保留 stable 是为了弹出滚动条时内容不横跳。
+ *
+ * 直接写到元素的自定义属性上：这只是布局补偿，没必要为它触发一次渲染。
+ * 用 ResizeObserver 而不是 window.resize —— 这一页是 v-show 藏着的，
+ * 挂载那一刻宽度是 0，等切过来才量得到真实值。
+ */
+const scroller = ref<HTMLElement | null>(null);
+let gutterRO: ResizeObserver | null = null;
+
+function measureGutter() {
+  const el = scroller.value;
+  if (!el || !el.offsetWidth) return;
+  const next = `${Math.max(0, el.offsetWidth - el.clientWidth)}px`;
+  // 值没变就别再写一次：写进去会让内容宽度变、再触发一轮 RO
+  if (el.style.getPropertyValue("--sb-gutter") !== next) {
+    el.style.setProperty("--sb-gutter", next);
+  }
+}
+
 /** 全库校验不是下载任务（没有字节流、不能暂停），但同样是后台在跑，
     所以单独一张卡片挂在本页最上面，和下载队列共用「进度条」这一套视觉。 */
 const {
@@ -96,6 +119,17 @@ const bulkBusy = ref(false);
 onMounted(() => {
   void init();
   void initVerify();
+  // 页面切到前台、窗口缩放都由这个 RO 兜住（v-show 藏着时量不到宽度）
+  if (scroller.value) {
+    gutterRO = new ResizeObserver(measureGutter);
+    gutterRO.observe(scroller.value);
+  }
+  requestAnimationFrame(measureGutter);
+});
+
+onBeforeUnmount(() => {
+  gutterRO?.disconnect();
+  gutterRO = null;
 });
 
 const stats = computed(() => {
@@ -700,7 +734,7 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
     </div>
 
     <!-- 任务区：标题和概况卡固定在上面，队列再长也只滚这一块 -->
-    <div class="task-scroll">
+    <div ref="scroller" class="task-scroll">
       <!-- 全库校验：从设置页点「校验全部 MOD」后出现在这里。
            它不是下载任务（没有字节流、不能暂停），所以不进队列，单独一张卡。 -->
       <section v-if="verifyVisible" class="verify card">
@@ -1224,7 +1258,8 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   min-height: 0;
   overflow-y: auto;
   scrollbar-gutter: stable;
-  padding: 0 26px 30px;
+  /* 右内边距减掉滚动条那条缝（--sb-gutter 由脚本量出），卡片右缘才和上面的汇总卡对齐 */
+  padding: 0 max(0px, calc(26px - var(--sb-gutter, 0px))) 30px 26px;
 }
 
 .sum-item {
