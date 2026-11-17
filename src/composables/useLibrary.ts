@@ -54,6 +54,8 @@ const serverViaProxy = ref(true);
 /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
 const launchOptions = ref("");
 const proxy = ref<string | null>(null);
+/** Steam Web API Key：配了就优先用官方接口取工坊信息（明文存在 settings.json） */
+const steamApiKey = ref<string | null>(null);
 /** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
 const proxyUsername = ref<string | null>(null);
 /** 代理密码：明文存在 settings.json 里，界面也照实说明 */
@@ -280,6 +282,7 @@ export function useLibrary() {
       serverViaProxy.value = boot.settings.serverViaProxy ?? true;
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
+      steamApiKey.value = boot.settings.steamApiKey ?? null;
       proxyUsername.value = boot.settings.proxyUsername ?? null;
       proxyPassword.value = boot.settings.proxyPassword ?? null;
       debugMode.value = boot.settings.debugMode ?? false;
@@ -817,6 +820,26 @@ export function useLibrary() {
     }
   }
 
+  /** 保存 / 清除 Steam Web API Key；只回传「有没有配」，key 本身不回显到日志 */
+  async function setSteamKey(key: string) {
+    try {
+      const configured = await api.setSteamKey(key);
+      const fresh = await api.settings();
+      steamApiKey.value = fresh.steamApiKey ?? null;
+      if (settingsRef.value) settingsRef.value = fresh;
+      toast.success(configured ? "Steam Key 已保存，优先使用官方接口" : "已清除 Steam Key");
+      return configured;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 真打一次官方接口验 key；传 null 表示验已保存的那把 */
+  async function verifySteamKey(key: string | null) {
+    return api.verifySteamKey(key);
+  }
+
   /** 保存代理的账号密码；用户名清空即取消认证 */
   async function setProxyAuth(username: string, password: string) {
     try {
@@ -1295,6 +1318,7 @@ export function useLibrary() {
     serverViaProxy,
     setServerViaProxy,
     proxy,
+    steamApiKey,
     proxyUsername,
     proxyPassword,
     setProxyAuth,
@@ -1369,6 +1393,8 @@ export function useLibrary() {
     setLaunchOptions,
     launchOptions,
     setProxy,
+    setSteamKey,
+    verifySteamKey,
     setDebugMode,
     setDebugShortcut,
     probeNetwork,

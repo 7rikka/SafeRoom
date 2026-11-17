@@ -80,6 +80,9 @@ const {
   renameLibrary,
   removeLibrary,
   proxy,
+  steamApiKey,
+  setSteamKey,
+  verifySteamKey,
   proxyUsername,
   proxyPassword,
   setProxyAuth,
@@ -272,6 +275,13 @@ const saving = ref(false);
 const detecting = ref(false);
 const proxyInput = ref("");
 const savingProxy = ref(false);
+/** Steam Key：草稿值，点保存才写盘；key 本身不回显到调试日志 */
+const steamKeyDraft = ref("");
+const steamKeyEditing = ref(false);
+const savingSteamKey = ref(false);
+const verifyingSteamKey = ref(false);
+const steamKeyResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
+const showSteamKey = ref(false);
 /** 代理认证：草稿值，点保存才写盘（密码框支持临时显示明文） */
 const proxyUserDraft = ref("");
 const proxyPassDraft = ref("");
@@ -650,6 +660,34 @@ async function onProbe() {
   }
 }
 
+async function onSaveSteamKey(value?: string) {
+  const target = value ?? steamKeyDraft.value;
+  savingSteamKey.value = true;
+  steamKeyResult.value = null;
+  try {
+    const configured = await setSteamKey(target);
+    if (configured !== null) {
+      steamKeyEditing.value = false;
+      steamKeyDraft.value = configured ? target.trim() : "";
+      showSteamKey.value = false;
+    }
+  } finally {
+    savingSteamKey.value = false;
+  }
+}
+
+async function onVerifySteamKey() {
+  verifyingSteamKey.value = true;
+  steamKeyResult.value = null;
+  try {
+    steamKeyResult.value = await verifySteamKey(steamKeyDraft.value.trim() || null);
+  } catch (err) {
+    steamKeyResult.value = { ok: false, latencyMs: 0, message: toMessage(err) };
+  } finally {
+    verifyingSteamKey.value = false;
+  }
+}
+
 /* ---------- 游戏启动参数 ---------- */
 
 /** 输入框里的原文；存盘时统一按「切分再拼回」的方式折叠空白 */
@@ -676,6 +714,15 @@ watch(
   launchOptions,
   (saved) => {
     if (!argsDirty.value && saved !== argsDraft.value) argsDraft.value = saved;
+  },
+  { immediate: true },
+);
+
+// Steam Key 同理：配置读回来先填上，用户正在编辑就不覆盖
+watch(
+  steamApiKey,
+  (saved) => {
+    if (!steamKeyEditing.value) steamKeyDraft.value = saved ?? "";
   },
   { immediate: true },
 );
@@ -1353,6 +1400,69 @@ async function onLaunchGame() {
               <i v-if="probeResult.latencyMs">{{ probeResult.latencyMs }} ms</i>
             </span>
           </div>
+        </div>
+
+        <div class="field">
+          <label class="label">Steam Web API Key（可选）</label>
+          <div class="row">
+            <div class="pass-wrap">
+              <input
+                v-model="steamKeyDraft"
+                class="input mono"
+                :type="showSteamKey ? 'text' : 'password'"
+                placeholder="32 位十六进制，留空则用匿名接口"
+                spellcheck="false"
+                autocomplete="off"
+                @input="steamKeyEditing = true"
+                @keydown.enter="onSaveSteamKey()"
+              />
+              <button
+                class="icon-btn tiny pass-eye"
+                type="button"
+                :title="showSteamKey ? '隐藏密钥' : '显示密钥'"
+                @click="showSteamKey = !showSteamKey"
+              >
+                <Icon :name="showSteamKey ? 'eye-off' : 'eye'" :size="13" />
+              </button>
+            </div>
+            <button
+              class="btn"
+              :disabled="savingSteamKey || !steamKeyDraft.trim()"
+              @click="onSaveSteamKey()"
+            >
+              {{ savingSteamKey ? "保存中…" : "保存" }}
+            </button>
+            <button
+              class="btn"
+              :disabled="verifyingSteamKey || !steamKeyDraft.trim()"
+              @click="onVerifySteamKey"
+            >
+              {{ verifyingSteamKey ? "验证中…" : "验证密钥" }}
+            </button>
+            <button
+              v-if="steamApiKey"
+              class="btn btn-ghost"
+              :disabled="savingSteamKey"
+              @click="onSaveSteamKey('')"
+            >
+              清除
+            </button>
+          </div>
+          <p class="note">
+            配了密钥就优先通过 Steam 官方接口读取工坊信息；官方接口暂时不可用时自动退回匿名接口。
+            <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
+              去 Steam 申请密钥
+            </button>
+          </p>
+          <p class="note faint">
+            密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
+            中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
+          </p>
+          <p v-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
+            <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
+            {{ steamKeyResult.message }}
+            <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
+          </p>
         </div>
       </div>
 

@@ -75,14 +75,21 @@ export function setDebugTrace(on: boolean) {
   tracing = on;
 }
 
+/** 这些参数会原样写进调试窗口日志，必须打码（Steam key / 代理密码） */
+const SECRET_ARGS = new Set(["key", "steamApiKey", "password", "proxyPassword"]);
+
 /** 参数太长会把日志窗口刷爆，截断到 60 字 */
 function briefArgs(args: Record<string, unknown> | undefined): string {
   if (!args) return "";
   const parts: string[] = [];
-  for (const [key, value] of Object.entries(args)) {
-    let text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  for (const [name, value] of Object.entries(args)) {
+    let text = SECRET_ARGS.has(name)
+      ? "***"
+      : typeof value === "string"
+        ? value
+        : JSON.stringify(value) ?? "";
     if (text.length > 60) text = `${text.slice(0, 57)}…`;
-    parts.push(`${ARG_ZH[key] ?? key}=${text}`);
+    parts.push(`${ARG_ZH[name] ?? name}=${text}`);
   }
   return parts.join(" ");
 }
@@ -1330,6 +1337,14 @@ export const api = {
 
   setProxy: (proxy: string) =>
     call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
+
+  /** 保存 Steam Web API Key（空串 = 清除，之后走匿名接口） */
+  setSteamKey: (key: string) =>
+    call<boolean>("steam_key_set", { key }, () => mockApi.setSteamKey(key)),
+
+  /** 真打一次官方接口验证 key；传 null 表示验证已保存的那把 */
+  verifySteamKey: (key: string | null) =>
+    call<ProbeResult>("steam_key_verify", { key }, () => mockApi.verifySteamKey(key)),
 
   /** 代理的 HTTP Basic 账号密码（用户名留空 = 不需要认证） */
   setProxyAuth: (username: string | null, password: string | null) =>

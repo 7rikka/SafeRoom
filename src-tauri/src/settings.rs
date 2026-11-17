@@ -261,6 +261,11 @@ pub struct Settings {
     /// 工坊接口的语言（`schinese` / `tchinese` / `english` / `japanese` …）。
     /// Steam 只会返回作者做过多语言版本的字段，简介原文由作者撰写，不会被翻译。
     pub workshop_language: String,
+    /// Steam Web API Key（32 位十六进制），在 https://steamcommunity.com/dev/apikey 申请。
+    /// 填了就优先走 `IPublishedFileService/GetDetails`；失败自动回退匿名接口。
+    /// 和代理密码一样明文存在 settings.json 里，界面会照实说明。
+    #[serde(default)]
+    pub steam_api_key: Option<String>,
     /// 工坊下载的并发连接数（分块下载），1 表示单线程
     pub download_threads: u32,
     /// 分片策略：
@@ -368,6 +373,7 @@ impl Default for Settings {
             proxy_username: None,
             proxy_password: None,
             workshop_language: "schinese".to_string(),
+            steam_api_key: None,
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
@@ -531,6 +537,26 @@ impl Settings {
             .as_deref()
             .and_then(|id| self.folder_libraries().find(|l| l.id == id))
             .or_else(|| self.folder_libraries().next())
+    }
+
+    /// 校验 Steam Web API Key 的格式。Steam 发的就是 32 位十六进制，
+    /// 粘错（少一位、带引号、粘进整条 URL）在保存时挡住，别等请求 403 才发现。
+    pub fn check_steam_key(raw: &str) -> Option<String> {
+        let key = raw.trim().trim_matches('"').trim();
+        if key.is_empty() {
+            return None;
+        }
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(key.to_ascii_lowercase())
+    }
+
+    /// 填了 key 就走官方接口；空串一律按没配处理。
+    pub fn steam_api_key(&self) -> Option<String> {
+        self.steam_api_key
+            .as_deref()
+            .and_then(Self::check_steam_key)
     }
 
     /// 并发下载数，越界的旧配置一律夹回安全范围。

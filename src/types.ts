@@ -139,6 +139,8 @@ export interface Settings {
   proxyPassword: string | null;
   /** 工坊接口语言：schinese / tchinese / english / japanese … */
   workshopLanguage: string;
+  /** Steam Web API Key（32 位十六进制）；配了就优先用官方接口取工坊信息 */
+  steamApiKey: string | null;
   /** 标签显示语言：zh / en */
   tagLang: "zh" | "en";
   /** 标签来源：workshop（工坊标签）/ content（按 vpk 内容分析） */

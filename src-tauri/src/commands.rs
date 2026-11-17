@@ -1800,6 +1800,49 @@ pub fn window_reveal(app: tauri::AppHandle) {
     crate::tray::reveal(&app);
 }
 
+/// 保存 Steam Web API Key。空串表示清除，之后所有查询退回匿名接口。
+///
+/// 只在这里做格式校验，不联网——点「验证」才会真的打一次官方接口。
+/// 返回的是「有没有配」，不回传 key 本身，免得它出现在调试窗口的命令追踪里。
+#[tauri::command]
+pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    let saved = if key.trim().is_empty() {
+        None
+    } else {
+        Some(Settings::check_steam_key(&key).ok_or_else(|| {
+            AppError::other("Steam Web API Key 应该是 32 位十六进制字符串（可在 steamcommunity.com/dev/apikey 申请）")
+        })?)
+    };
+    let configured = saved.is_some();
+    state.mutate_settings(move |s| s.steam_api_key = saved)?;
+    crate::logs::info(
+        "workshop",
+        if configured {
+            "Steam Web API Key 已保存，工坊信息优先走官方接口"
+        } else {
+            "已清除 Steam Web API Key，工坊信息走匿名接口"
+        },
+    );
+    Ok(configured)
+}
+
+/// 用官方接口验证 key（不保存）。传空串时验证设置里已存的那把。
+#[tauri::command]
+pub fn steam_key_verify(
+    state: State<'_, AppState>,
+    key: Option<String>,
+) -> AppResult<crate::workshop::ProbeResult> {
+    let settings = state.settings()?;
+    let candidate = match key {
+        Some(raw) if !raw.trim().is_empty() => Settings::check_steam_key(&raw)
+            .ok_or_else(|| AppError::other("Steam Web API Key 应该是 32 位十六进制字符串"))?,
+        _ => settings
+            .steam_api_key()
+            .ok_or_else(|| AppError::other("还没配置 Steam Web API Key"))?,
+    };
+    workshop::verify_key(&candidate, &settings)
+}
+
 /// 设置访问 Steam 接口的代理（空字符串表示直连）。
 #[tauri::command]
 pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {

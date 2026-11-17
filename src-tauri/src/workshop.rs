@@ -6,7 +6,9 @@
 //!    就是 `https://cdn.steamusercontent.com/ugc/...` 直链（匿名、无需登录）。
 //!    CDN 是 GCS 后端，支持 `Range`，实测 4 并发比单线程快 2~3 倍。
 //!
-//! 元数据走 `ISteamRemoteStorage/GetPublishedFileDetails`，不需要 API key。
+//! 元数据优先走 `IPublishedFileService/GetDetails`（带用户填的 Steam Web API Key），
+//! 没配 key 或官方接口失败时回退 `ISteamRemoteStorage/GetPublishedFileDetails`（匿名）。
+//! 下载直链始终从匿名接口取：官方接口不保证返回 `file_url`。
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -27,6 +29,10 @@ use crate::ua::USER_AGENT;
 /// L4D2 的 app id
 pub const APP_ID: &str = "550";
 const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
+/// 带 key 的官方接口。返回字段和上面那个匿名接口不一样（`file_description` /
+/// `banned` 是布尔值 / 不给 `file_url`），由 [`official_details_json`] 归一化。
+const OFFICIAL_API_URL: &str =
+    "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/";
 /// 合集（collection）走另一个接口：物品接口对合集只会返回它自己的封面图。
 const COLLECTION_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/";
@@ -667,6 +673,16 @@ fn clean_detail(e: impl std::fmt::Display) -> String {
     out
 }
 
+/// 官方接口用 GET，key 会出现在 URL 里；ureq 的错误文本会带上整条 URL，
+/// 直接记进日志就等于把密钥写出来了。所有对外错误一律先过这里。
+fn redact_key(text: String, key: &str) -> String {
+    if key.is_empty() {
+        text
+    } else {
+        text.replace(key, "***")
+    }
+}
+
 fn net_hint(e: impl std::fmt::Display) -> String {
     // 结论和该做什么放前面，原始错误放括号里
     format!(
@@ -818,8 +834,139 @@ pub fn language_code(lang: &str) -> u32 {
     }
 }
 
-/// 批量拉详情：一次请求带 `itemcount=N`。合集必须走批量——逐个问会慢 N 倍。
+/// 批量拉详情：配了 Steam Web API Key 就先问官方接口，失败一律回退匿名接口。
+///
+/// 回退必须是「静默降级」而不是报错：key 可能过期、被 Steam 限流、或者用户代理
+/// 到不了官方域名，但匿名接口本来就能拿到同样的公开数据，不该让解析整个失效。
 fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json::Value>> {
+    if let Some(key) = settings.steam_api_key() {
+        match official_details_json(ids, settings, &key, Duration::from_secs(15)) {
+            Ok(details) => return Ok(details),
+            Err(err) => {
+                crate::logs::warn(
+                    "http",
+                    format!("官方接口不可用（{err}），这一轮改走匿名接口"),
+                );
+                crate::logs::progress("官方接口暂时不可用，改用匿名接口…");
+            }
+        }
+    }
+    legacy_details_json(ids, settings)
+}
+
+/// 带 key 的官方接口。返回结构和匿名接口有三处不同，这里就地抹平：
+/// 1. 简介字段叫 `file_description`；
+/// 2. `banned` 是布尔值而不是 0/1（`item_from_detail` 里一并兼容）；
+/// 3. 不保证给 `file_url` —— 所以下载直链绝不走这条路。
+fn official_details_json(
+    ids: &[String],
+    settings: &Settings,
+    key: &str,
+    timeout: Duration,
+) -> AppResult<Vec<serde_json::Value>> {
+    let language = language_code(&settings.workshop_language).to_string();
+    let mut form: Vec<(String, String)> = Vec::with_capacity(ids.len() + 4);
+    form.push(("key".to_string(), key.to_string()));
+    for (index, id) in ids.iter().enumerate() {
+        form.push((format!("publishedfileids[{index}]"), id.clone()));
+    }
+    form.push(("language".to_string(), language));
+    form.push(("includetags".to_string(), "true".to_string()));
+    form.push(("includechildren".to_string(), "true".to_string()));
+    let form: Vec<(&str, &str)> = form
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+
+    // 官方接口文档未列出 GetDetails，社区唯一稳定验证过的调用是 GET + query。
+    // key 会进 URL，所以：这里绝不打印拼好的 URL，错误文本也统一把 key 换成 ***。
+    crate::logs::net(
+        "http",
+        format!("→ 请求官方物品接口 GET {OFFICIAL_API_URL}（{} 条，key 已隐藏）", ids.len()),
+    );
+    let started = Instant::now();
+    let mut request = agent_timed(settings.proxy_url().as_deref(), timeout)?.get(OFFICIAL_API_URL);
+    for (name, value) in &form {
+        request = request.query(name, value);
+    }
+    let resp = request.call().map_err(|err| match err {
+        ureq::Error::Status(403, _) => AppError::other("Steam Web API Key 无效（HTTP 403）"),
+        ureq::Error::Status(429, _) => AppError::other("官方接口请求过于频繁（HTTP 429）"),
+        other => AppError::other(format!(
+            "官方接口请求失败：{}",
+            redact_key(clean_detail(other), key)
+        )),
+    })?;
+    let status = resp.status();
+    let text = resp.into_string().unwrap_or_default();
+    crate::logs::net(
+        "http",
+        format!(
+            "← 官方接口 {status} · {}ms · {} 字节",
+            started.elapsed().as_millis(),
+            text.len()
+        ),
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::other(format!("官方接口返回格式异常：{e}")))?;
+    let result = json
+        .pointer("/response/result")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if result != 1 {
+        return Err(AppError::other(format!(
+            "官方接口拒绝请求（result={result}），检查 key 是否有效"
+        )));
+    }
+    let mut details = json
+        .pointer("/response/publishedfiledetails")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| AppError::other("官方接口没有返回物品信息"))?;
+    if details.is_empty() {
+        return Err(AppError::other("官方接口返回的物品列表为空"));
+    }
+    for detail in &mut details {
+        if detail
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .is_empty()
+        {
+            if let Some(desc) = detail.get("file_description").and_then(|v| v.as_str()) {
+                detail["description"] = serde_json::Value::String(desc.to_string());
+            }
+        }
+    }
+    crate::logs::net(
+        "http",
+        format!("  官方接口返回 {} 条详情（key 已隐藏）", details.len()),
+    );
+    Ok(details)
+}
+
+/// 设置页的「验证密钥」用：拿探测物品真打一次官方接口，成功才算配好。
+pub fn verify_key(key: &str, settings: &Settings) -> AppResult<ProbeResult> {
+    let started = Instant::now();
+    let probe = [PROBE_ITEM_ID.to_string()];
+    // 验证按钮是同步等待的，超时给短一点：网络不通时别让用户对着转圈等半分钟
+    match official_details_json(&probe, settings, key, Duration::from_secs(8)) {
+        Ok(_) => Ok(ProbeResult {
+            ok: true,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: "Steam Web API Key 可用，工坊信息将优先从官方接口读取".to_string(),
+        }),
+        Err(err) => Ok(ProbeResult {
+            ok: false,
+            latency_ms: started.elapsed().as_millis() as u64,
+            message: format!("官方接口不可用：{err}"),
+        }),
+    }
+}
+
+/// 匿名接口批量拉详情：一次请求带 `itemcount=N`。合集必须走批量——逐个问会慢 N 倍。
+fn legacy_details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json::Value>> {
     let language = language_code(&settings.workshop_language).to_string();
     let mut form: Vec<(String, String)> = Vec::with_capacity(ids.len() + 2);
     form.push(("itemcount".to_string(), ids.len().to_string()));
@@ -909,7 +1056,20 @@ fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json
 
 /// 单个物品：取第一条并检查 `result`（`!= 1` 表示不存在 / 已删除 / 私有）。
 fn detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
-    let mut details = details_json(&[id.to_string()], settings)?;
+    let details = details_json(&[id.to_string()], settings)?;
+    detail_from_details(id, details)
+}
+
+/// 只走匿名接口的单条查询：下载直链专用（官方接口不返回 `file_url`）。
+fn legacy_detail_json(id: &str, settings: &Settings) -> AppResult<serde_json::Value> {
+    let details = legacy_details_json(&[id.to_string()], settings)?;
+    detail_from_details(id, details)
+}
+
+fn detail_from_details(
+    id: &str,
+    mut details: Vec<serde_json::Value>,
+) -> AppResult<serde_json::Value> {
     let detail = details
         .pop()
         .ok_or_else(|| AppError::other("Steam 没有返回这个物品的信息"))?;
@@ -1989,7 +2149,11 @@ pub fn item_from_detail(
             .map(str::to_string),
         ugc_id: non_empty(detail, "hcontent_file"),
         file_url: non_empty(detail, "file_url"),
-        banned: num(detail, "banned") == 1,
+        // 匿名接口给 0/1，官方接口给 true/false，两种都要认
+        banned: detail
+            .get("banned")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| num(detail, "banned") == 1),
         local_state,
         raw: detail.clone(),
         cn_title: None,
@@ -2848,13 +3012,13 @@ fn verify_with_progress(
     verify_vpk_content(path, id, deep, Some(&mut on))
 }
 
-/// 拿直链：只用详情里的 `file_url`（实测现在都有值）。
+/// 拿直链：**强制走匿名接口**。
 ///
-/// 曾经在 `file_url` 为空时拿 `hcontent_file` 走 `ISteamRemoteStorage/GetUGCFileDetails`
-/// 换一次直链，那个接口现在**必须带 key**，无 key 直接 403（Retrying will not help），
-/// 留着只会把「没有直链」报成「接口返回格式异常」。
+/// 官方 `GetDetails` 的返回里没有 `file_url`（只有 `hcontent_file` 和空 `filename`），
+/// 而 CDN 直链中间那段 SHA 没法从 ugc id 推出来——所以下载必须问匿名接口。
+/// 这是「官方优先」唯一的例外，和付费/鉴权无关，纯粹是字段缺失。
 fn direct_url(id: &str, settings: &Settings) -> AppResult<Option<(String, Option<String>)>> {
-    let detail = detail_json(id, settings)?;
+    let detail = legacy_detail_json(id, settings)?;
     let filename = non_empty(&detail, "filename");
     Ok(non_empty(&detail, "file_url").map(|url| (url, filename)))
 }

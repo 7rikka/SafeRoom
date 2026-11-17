@@ -229,6 +229,7 @@ let settings: Settings = {
   proxyUsername: null,
   proxyPassword: null,
   workshopLanguage: "schinese",
+  steamApiKey: null,
   tagLang: "zh",
   tagSource: "workshop",
   namePriority: "original",
@@ -1958,6 +1959,25 @@ export const mockApi = {
     await delay(80);
     settings = { ...settings, proxy: proxy || null };
     return proxy || null;
+  },
+
+  async setSteamKey(key: string): Promise<boolean> {
+    await delay(80);
+    const value = key.trim() || null;
+    settings = { ...settings, steamApiKey: value };
+    return value !== null;
+  },
+
+  async verifySteamKey(key: string | null): Promise<ProbeResult> {
+    await delay(500);
+    const configured = key ?? settings.steamApiKey;
+    return {
+      ok: !!configured,
+      latencyMs: 380,
+      message: configured
+        ? "Steam Web API Key 可用（演示数据）"
+        : "还没配置 Steam Web API Key",
+    };
   },
 
   async setProxyAuth(username: string | null, password: string | null): Promise<boolean> {

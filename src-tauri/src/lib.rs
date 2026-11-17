@@ -248,6 +248,8 @@ pub fn run_with(initial: Option<String>) {
             commands::vpk_pack,
             commands::window_reveal,
             commands::proxy_set,
+            commands::steam_key_set,
+            commands::steam_key_verify,
             commands::proxy_auth_set,
             commands::proxy_detect,
             commands::download_proxy_set,
