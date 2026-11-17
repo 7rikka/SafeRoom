@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
+import SlideThumb from "@/components/SlideThumb.vue";
 import type { IconName } from "@/components/icon-paths";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
@@ -10,7 +11,11 @@ import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
 import { isEveryStep, stepNames } from "@/verify-steps";
 
-const emit = defineEmits<{ (e: "goto", view: "library" | "workshop"): void }>();
+const emit = defineEmits<{
+  (e: "goto", view: "library" | "workshop"): void;
+  /** 把某条记录对应的工坊条目交给外面去「解析」，页面切到工坊由外层负责 */
+  (e: "open-workshop", id: string): void;
+}>();
 
 const {
   tasks,
@@ -29,7 +34,42 @@ const {
   remove,
   clearFinished,
 } = useDownloads();
-const { openAddonsDir, activeLibrary } = useLibrary();
+const { openAddonsDir, activeLibrary, downloadViaProxy, proxy, setDownloadProxy } = useLibrary();
+
+/**
+ * 下载方式（直连 / 代理）。
+ *
+ * 这就是设置页那个 `download_via_proxy`，只是把它挪到最常用的地方：想换出口的人
+ * 通常在下载页看着速度发愁，不该再切到设置里翻两屏。
+ *
+ * 「立即生效」的边界：后端在每条任务真正开始连 CDN 时才读一次这个开关，所以
+ * 排队中的、以及组任务里还没开始的那些文件马上按新方式走；已经连上的那条不会
+ * 半路换出口（换就得断掉重下），要按「重试」才会用新设置。
+ */
+const savingEgress = ref(false);
+
+/**
+ * 两种方式的真实含义（后端 `download_proxy()` 的逻辑）：
+ * 直连 = 一个代理都不套，连 Windows 系统代理也不看；代理 = 填了地址就用填的，
+ * 没填就跟着 Windows 系统代理走（Clash / v2rayN 开「系统代理」时就是这条路）。
+ */
+const egressNote = computed(() => {
+  if (!downloadViaProxy.value) return "直连：不套任何代理，也不看 Windows 系统代理";
+  if (proxy.value) return `代理：${proxy.value}`;
+  return "代理：还没填地址，跟着 Windows 系统代理走";
+});
+
+async function onEgress(mode: "direct" | "proxy") {
+  const want = mode === "proxy";
+  if (want === downloadViaProxy.value) return;
+  savingEgress.value = true;
+  try {
+    // setDownloadProxy 自己会 toast 结果，这里不再补一条
+    await setDownloadProxy(want);
+  } finally {
+    savingEgress.value = false;
+  }
+}
 
 /** 全库校验不是下载任务（没有字节流、不能暂停），但同样是后台在跑，
     所以单独一张卡片挂在本页最上面，和下载队列共用「进度条」这一套视觉。 */
@@ -338,6 +378,18 @@ async function retryGroup(task: DownloadTask): Promise<void> {
   }
 }
 
+/**
+ * 在工坊里重新解析这条记录。
+ *
+ * 组任务开它来源的那个合集：点进合集页能看到组里每一个物品，比单独开一个子项更接近
+ * 「这条记录原本是什么」；普通任务开物品自己。页面切换交给外层，这里只管把 id 递出去。
+ */
+function openInWorkshop(task: DownloadTask): void {
+  const id = task.collectionId || task.workshopId;
+  if (!id) return;
+  emit("open-workshop", id);
+}
+
 /** 秒数 → 人话 */
 function humanEta(seconds: number): string {
   if (seconds <= 0) return "即将完成";
@@ -553,6 +605,32 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
         </p>
       </div>
       <div class="head-actions">
+        <div
+          class="seg egress"
+          :class="{ busy: savingEgress }"
+          :title="`下载方式 · ${egressNote}（切换后下一条开始连的任务立即按新方式走）`"
+        >
+          <SlideThumb />
+          <button
+            class="seg-btn"
+            :class="{ active: !downloadViaProxy }"
+            :disabled="savingEgress"
+            title="不走代理，直接连 Steam CDN"
+            @click="onEgress('direct')"
+          >
+            直连
+          </button>
+          <button
+            class="seg-btn"
+            :class="{ active: downloadViaProxy }"
+            :disabled="savingEgress"
+            title="走「设置 → 网络代理」里那份配置"
+            @click="onEgress('proxy')"
+          >
+            代理
+          </button>
+        </div>
+        <span class="head-sep" />
         <button
           class="btn btn-ghost btn-sm"
           :disabled="bulkBusy || !paused.length"
@@ -990,6 +1068,17 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 
           <div class="task-actions">
             <button
+              class="btn btn-ghost btn-sm"
+              :title="
+                task.items.length
+                  ? `在工坊里重新解析这个合集：${task.groupName ?? task.title}`
+                  : `在工坊里重新解析这个物品：${task.title}`
+              "
+              @click="openInWorkshop(task)"
+            >
+              <Icon name="workshop" :size="14" /> 在工坊打开
+            </button>
+            <button
               v-if="task.status !== 'done'"
               class="btn btn-ghost btn-sm"
               :title="task.items.length ? '重下这个组里没成的文件，已完成的不会重下' : '从头重下这条任务'"
@@ -1056,6 +1145,53 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   height: 16px;
   margin: 0 5px;
   background: var(--border);
+}
+
+/* 直连 / 代理：两档分段控件，和工具箱、库页那几个是同一种长相 */
+.seg {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+  position: relative;
+  --slide-thumb-radius: 6px;
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  position: relative;
+  z-index: 1;
+}
+
+.seg-btn:hover:not(.active):not(:disabled) {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.seg-btn.active {
+  color: var(--accent-text);
+}
+
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 切换在读盘/写配置的几十毫秒里整体压暗一点，免得连点两次 */
+.seg.busy {
+  opacity: 0.7;
 }
 
 /* 「全部取消」是危险操作：平时低调，悬停/可用时给一点红 */

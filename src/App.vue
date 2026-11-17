@@ -270,8 +270,11 @@ function onLibraryCreated() {
   switchView("library");
 }
 
-/** 详情面板里点了「工坊 #id」：关掉面板，切到解析页，让它自己解析这一条 */
-function openWorkshopFromDetail(id: string) {
+/**
+ * 外面（MOD 详情面板、下载历史）要把某条工坊条目交给解析页：切过去并压一条 preset，
+ * 工坊页收到就自己按 id 解析，等于在搜索框里粘链接再点解析。
+ */
+function openWorkshopItem(id: string) {
   switchView("workshop");
   workshopPreset.value = { id, seq: ++presetSeq };
 }
@@ -329,7 +332,7 @@ function openVpkFromDetail(path: string) {
       </Transition>
       <Transition name="page" :css="motion">
         <div v-show="view === 'downloads'" class="page">
-          <DownloadsView @goto="navigate" />
+          <DownloadsView @goto="navigate" @open-workshop="openWorkshopItem" />
         </div>
       </Transition>
       <Transition name="page" :css="motion">
@@ -353,7 +356,7 @@ function openVpkFromDetail(path: string) {
       :mod="selected"
       @close="selectedName = null"
       @toggle="handleToggle(selected)"
-      @open-workshop="openWorkshopFromDetail"
+      @open-workshop="openWorkshopItem"
       @open-vpk="openVpkFromDetail"
     />
 
