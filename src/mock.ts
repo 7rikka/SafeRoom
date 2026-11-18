@@ -1,6 +1,8 @@
 import type {
   AuthorEntry,
   AuthorFillResult,
+  BrowseItem,
+  BrowsePage,
   CacheReport,
   Bootstrap,
   ConflictJobState,
@@ -230,6 +232,7 @@ let settings: Settings = {
   proxyPassword: null,
   workshopLanguage: "schinese",
   steamApiKey: null,
+  workshopRelay: "",
   tagLang: "zh",
   tagSource: "workshop",
   namePriority: "original",
@@ -316,6 +319,151 @@ function scanResult(libraryId?: string | null): ScanResult {
 function payload(): LibraryPayload {
   return { libraries: libraries.map((l) => ({ ...l })), activeId };
 }
+
+/**
+ * 工坊浏览的演示数据。
+ *
+ * 刻意混了几种情况：战役、模型、武器、音效、UI、对抗，外加一条合集——
+ * 这样浏览器里点标签筛选和「合集」角标都能看到效果，不用真连 Steam。
+ */
+const demoBrowseItems: BrowseItem[] = [
+  {
+    id: "3006080001",
+    title: "Dead Before Dawn DC",
+    previewUrl: null,
+    fileSize: 214_000_000,
+    timeCreated: 1_600_000_000,
+    timeUpdated: 1_760_000_000,
+    subscriptions: 412_000,
+    favorited: 88_000,
+    views: 3_100_000,
+    tags: ["Campaigns", "Co-op", "Single Player"],
+    votesUp: 21_000,
+    votesDown: 640,
+    banned: false,
+    isCollection: false,
+    shortDescription: "五关战役，穿越被感染者占领的小镇和地下实验室。",
+  },
+  {
+    id: "3006080002",
+    title: "女巫重制模型 Witch Remaster",
+    previewUrl: null,
+    fileSize: 63_500_000,
+    timeCreated: 1_700_000_000,
+    timeUpdated: 1_759_000_000,
+    subscriptions: 96_000,
+    favorited: 21_000,
+    views: 720_000,
+    tags: ["Models", "Special Infected", "Witch"],
+    votesUp: 5_400,
+    votesDown: 120,
+    banned: false,
+    isCollection: false,
+    shortDescription: "4K 材质 + 重新绑定骨骼，替换全部动作。",
+  },
+  {
+    id: "3006080003",
+    title: "Modern Weapons Pack",
+    previewUrl: null,
+    fileSize: 340_000_000,
+    timeCreated: 1_650_000_000,
+    timeUpdated: 1_755_000_000,
+    subscriptions: 288_000,
+    favorited: 54_000,
+    views: 1_900_000,
+    tags: ["Weapons", "Models", "Sounds"],
+    votesUp: 12_000,
+    votesDown: 400,
+    banned: false,
+    isCollection: false,
+    shortDescription: "16 把枪 + 对应音效与弹道参数。",
+  },
+  {
+    id: "3006080004",
+    title: "L4D2 必备合集（2026 版）",
+    previewUrl: null,
+    fileSize: 0,
+    timeCreated: 1_720_000_000,
+    timeUpdated: 1_760_500_000,
+    subscriptions: 530_000,
+    favorited: 130_000,
+    views: 4_400_000,
+    tags: ["Items", "Miscellaneous"],
+    votesUp: 30_000,
+    votesDown: 900,
+    banned: false,
+    isCollection: true,
+    shortDescription: "42 个常用模组打包，装完就能进服。",
+  },
+  {
+    id: "3006080005",
+    title: "Realistic Gun Sounds",
+    previewUrl: null,
+    fileSize: 41_000_000,
+    timeCreated: 1_600_500_000,
+    timeUpdated: 1_758_000_000,
+    subscriptions: 71_000,
+    favorited: 15_000,
+    views: 460_000,
+    tags: ["Sounds", "Weapons"],
+    votesUp: 3_900,
+    votesDown: 90,
+    banned: false,
+    isCollection: false,
+    shortDescription: "实录音效，含换弹和空仓细节。",
+  },
+  {
+    id: "3006080006",
+    title: "极简 HUD",
+    previewUrl: null,
+    fileSize: 2_400_000,
+    timeCreated: 1_730_000_000,
+    timeUpdated: 1_760_200_000,
+    subscriptions: 38_000,
+    favorited: 9_100,
+    views: 210_000,
+    tags: ["UI", "Miscellaneous"],
+    votesUp: 2_100,
+    votesDown: 60,
+    banned: false,
+    isCollection: false,
+    shortDescription: "去掉多余装饰，只留血量、弹药和队友状态。",
+  },
+  {
+    id: "3006080007",
+    title: "Versus Balance Patch",
+    previewUrl: null,
+    fileSize: 6_800_000,
+    timeCreated: 1_700_200_000,
+    timeUpdated: 1_759_500_000,
+    subscriptions: 24_000,
+    favorited: 5_600,
+    views: 180_000,
+    tags: ["Versus", "Realism", "Scripts"],
+    votesUp: 1_400,
+    votesDown: 210,
+    banned: false,
+    isCollection: false,
+    shortDescription: "调整感染者血量与复活时间，适配比赛规则。",
+  },
+  {
+    id: "3006080008",
+    title: "废弃医院（Survival）",
+    previewUrl: null,
+    fileSize: 98_000_000,
+    timeCreated: 1_745_000_000,
+    timeUpdated: 1_760_400_000,
+    subscriptions: 17_000,
+    favorited: 3_800,
+    views: 96_000,
+    tags: ["Survival", "Campaigns"],
+    votesUp: 820,
+    votesDown: 30,
+    banned: false,
+    isCollection: false,
+    shortDescription: "单人生存图，四面刷怪，适合练枪。",
+  },
+];
 
 const demoWorkshopItem: WorkshopItem = {
   id: "3155389301",
@@ -1961,11 +2109,52 @@ export const mockApi = {
     return proxy || null;
   },
 
+  async workshopBrowse(query: {
+    page?: number;
+    sort?: string;
+    search?: string;
+    tags?: string[];
+    matchAll?: boolean;
+    filetype?: number;
+  }): Promise<BrowsePage> {
+    await delay(420);
+    const perPage = 100;
+    const page = query.page ?? 1;
+    const keyword = (query.search ?? "").trim().toLowerCase();
+    const tags = query.tags ?? [];
+    const wantCollection = (query.filetype ?? 0) === 1;
+
+    const items = demoBrowseItems.filter((item) => {
+      if (item.isCollection !== wantCollection) return false;
+      if (keyword && !item.title.toLowerCase().includes(keyword)) return false;
+      if (tags.length) {
+        return query.matchAll
+          ? tags.every((tag) => item.tags.includes(tag))
+          : tags.some((tag) => item.tags.includes(tag));
+      }
+      return true;
+    });
+
+    return {
+      total: items.length,
+      page,
+      perPage,
+      items: items.slice((page - 1) * perPage, page * perPage),
+    };
+  },
+
   async setSteamKey(key: string): Promise<boolean> {
     await delay(80);
     const value = key.trim() || null;
     settings = { ...settings, steamApiKey: value };
     return value !== null;
+  },
+
+  async setWorkshopRelay(relay: string): Promise<string> {
+    await delay(80);
+    const value = relay.trim().replace(/\/+$/, "");
+    settings = { ...settings, workshopRelay: value };
+    return value;
   },
 
   async verifySteamKey(key: string | null): Promise<ProbeResult> {

@@ -83,6 +83,8 @@ const {
   steamApiKey,
   setSteamKey,
   verifySteamKey,
+  workshopRelay,
+  setWorkshopRelay,
   proxyUsername,
   proxyPassword,
   setProxyAuth,
@@ -282,6 +284,9 @@ const savingSteamKey = ref(false);
 const verifyingSteamKey = ref(false);
 const steamKeyResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 const showSteamKey = ref(false);
+/** 工坊浏览中转地址的草稿值；空 = 直连 Steam */
+const relayDraft = ref("");
+const savingRelay = ref(false);
 /** 代理认证：草稿值，点保存才写盘（密码框支持临时显示明文） */
 const proxyUserDraft = ref("");
 const proxyPassDraft = ref("");
@@ -688,6 +693,26 @@ async function onVerifySteamKey() {
   }
 }
 
+/* ---------- 工坊浏览中转 ---------- */
+
+/**
+ * 保存中转地址。空串 = 清除（之后直连 Steam）。
+ *
+ * 不做「测试连通性」按钮：Worker 的 `/` 自检页已经把 key 状态写在页面上了，
+ * 再做一个按钮只会在地址写错时多绕一圈。地址错了浏览页会直接把中转返回的
+ * 状态码和 body 打出来，比这里猜更准。
+ */
+async function onSaveRelay(value?: string) {
+  const target = value ?? relayDraft.value;
+  savingRelay.value = true;
+  try {
+    const saved = await setWorkshopRelay(target);
+    if (saved !== null) relayDraft.value = saved;
+  } finally {
+    savingRelay.value = false;
+  }
+}
+
 /* ---------- 游戏启动参数 ---------- */
 
 /** 输入框里的原文；存盘时统一按「切分再拼回」的方式折叠空白 */
@@ -723,6 +748,15 @@ watch(
   steamApiKey,
   (saved) => {
     if (!steamKeyEditing.value) steamKeyDraft.value = saved ?? "";
+  },
+  { immediate: true },
+);
+
+// 中转地址只有一个输入框、没有「编辑中」状态：配置变了直接覆盖草稿
+watch(
+  workshopRelay,
+  (saved) => {
+    relayDraft.value = saved ?? "";
   },
   { immediate: true },
 );
@@ -1462,6 +1496,41 @@ async function onLaunchGame() {
             <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
             {{ steamKeyResult.message }}
             <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">工坊浏览中转（可选）</label>
+          <div class="row">
+            <input
+              v-model="relayDraft"
+              class="input mono"
+              placeholder="https://xxx.workers.dev（留空 = 直连 Steam）"
+              spellcheck="false"
+              autocomplete="off"
+              @keydown.enter="onSaveRelay()"
+            />
+            <button class="btn" :disabled="savingRelay" @click="onSaveRelay()">
+              {{ savingRelay ? "保存中…" : "保存" }}
+            </button>
+            <button
+              v-if="workshopRelay"
+              class="btn btn-ghost"
+              :disabled="savingRelay"
+              @click="onSaveRelay('')"
+            >
+              清除
+            </button>
+          </div>
+          <p class="note">
+            填了就走 Cloudflare Worker 中转（代码在
+            <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的 Secret 里，
+            同一组筛选的列表在边缘缓存 5 分钟，多人共用时不容易撞限流。留空则直连 Steam，
+            此时必须配上面的 Steam Web API Key。
+          </p>
+          <p class="note faint">
+            「工坊 → 浏览」的标签筛选两种方式都支持——关键是请求要走
+            <code class="mono">input_json</code>，用普通查询参数传标签会被 Steam 静默忽略。
           </p>
         </div>
       </div>

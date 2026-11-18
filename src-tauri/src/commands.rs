@@ -1576,6 +1576,34 @@ pub async fn workshop_resolve(
         .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
 }
 
+/// 浏览工坊列表（排序 / 搜索 / 标签 / 分页），配了中转地址走 Worker，否则直连 Steam。
+///
+/// 每页固定 100 条，前端不传条数：条数是客户端与 `server-api/worker-query.js` 之间的
+/// 硬约定，放开只会让边缘缓存分成好几份、命中率下降。
+#[tauri::command]
+pub async fn workshop_browse(
+    state: State<'_, AppState>,
+    page: Option<u32>,
+    sort: Option<String>,
+    search: Option<String>,
+    tags: Option<Vec<String>>,
+    match_all: Option<bool>,
+    filetype: Option<u8>,
+) -> AppResult<workshop::BrowsePage> {
+    let query = workshop::BrowseQuery {
+        page: page.unwrap_or(1),
+        sort: sort.unwrap_or_default(),
+        search: search.unwrap_or_default(),
+        tags: tags.unwrap_or_default(),
+        match_all: match_all.unwrap_or(false),
+        filetype: filetype.unwrap_or(0),
+    };
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || workshop::browse(&query, &settings))
+        .await
+        .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
+}
+
 /// 取工坊网页（简体中文）上的标题与简介。
 ///
 /// MOD 详情面板在「拆包分析」上方显示的就是这一份：本地 addoninfo 里的简介
@@ -1824,6 +1852,34 @@ pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<bool>
         },
     );
     Ok(configured)
+}
+
+/// 保存工坊浏览的中转地址（Cloudflare Worker）。空串表示直连 Steam。
+///
+/// 只校验「像不像一个 http(s) 地址」，不联网：地址写错时浏览页会给出中转返回的
+/// 具体错误，比在这里猜更准。返回规范化之后的地址（去掉了末尾斜杠）。
+#[tauri::command]
+pub fn workshop_relay_set(state: State<'_, AppState>, relay: String) -> AppResult<String> {
+    let trimmed = relay.trim().trim_end_matches('/').to_string();
+    if !trimmed.is_empty() {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(AppError::other(
+                "中转地址要以 http:// 或 https:// 开头，例如 https://queryfile.xxx.workers.dev",
+            ));
+        }
+    }
+    let saved = trimmed.clone();
+    state.mutate_settings(move |s| s.workshop_relay = saved)?;
+    crate::logs::info(
+        "workshop",
+        if trimmed.is_empty() {
+            "已清除工坊浏览中转地址，改为直连 Steam".to_string()
+        } else {
+            format!("工坊浏览中转已设置：{trimmed}")
+        },
+    );
+    Ok(trimmed)
 }
 
 /// 用官方接口验证 key（不保存）。传空串时验证设置里已存的那把。

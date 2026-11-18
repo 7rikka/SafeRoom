@@ -225,6 +225,8 @@ pub fn run_with(initial: Option<String>) {
             commands::vtf_inspect,
             commands::vtf_preview,
             commands::workshop_resolve,
+            commands::workshop_browse,
+            commands::workshop_relay_set,
             commands::workshop_page_desc,
             commands::authors_list,
             commands::authors_clear,

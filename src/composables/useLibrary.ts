@@ -56,6 +56,8 @@ const launchOptions = ref("");
 const proxy = ref<string | null>(null);
 /** Steam Web API Key：配了就优先用官方接口取工坊信息（明文存在 settings.json） */
 const steamApiKey = ref<string | null>(null);
+/** 工坊浏览中转地址（Cloudflare Worker）：空串表示直连 Steam */
+const workshopRelay = ref("");
 /** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
 const proxyUsername = ref<string | null>(null);
 /** 代理密码：明文存在 settings.json 里，界面也照实说明 */
@@ -283,6 +285,7 @@ export function useLibrary() {
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
       steamApiKey.value = boot.settings.steamApiKey ?? null;
+      workshopRelay.value = boot.settings.workshopRelay ?? "";
       proxyUsername.value = boot.settings.proxyUsername ?? null;
       proxyPassword.value = boot.settings.proxyPassword ?? null;
       debugMode.value = boot.settings.debugMode ?? false;
@@ -840,6 +843,22 @@ export function useLibrary() {
     return api.verifySteamKey(key);
   }
 
+  /** 保存 / 清除工坊浏览中转地址（空串 = 直连 Steam） */
+  async function setWorkshopRelay(value: string) {
+    try {
+      const saved = await api.setWorkshopRelay(value.trim());
+      workshopRelay.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, workshopRelay: saved };
+      }
+      toast.success(saved ? "中转地址已保存，工坊浏览改走中转" : "已清除中转地址，改为直连 Steam");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   /** 保存代理的账号密码；用户名清空即取消认证 */
   async function setProxyAuth(username: string, password: string) {
     try {
@@ -1319,6 +1338,8 @@ export function useLibrary() {
     setServerViaProxy,
     proxy,
     steamApiKey,
+    workshopRelay,
+    setWorkshopRelay,
     proxyUsername,
     proxyPassword,
     setProxyAuth,

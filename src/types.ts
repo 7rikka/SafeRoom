@@ -141,6 +141,11 @@ export interface Settings {
   workshopLanguage: string;
   /** Steam Web API Key（32 位十六进制）；配了就优先用官方接口取工坊信息 */
   steamApiKey: string | null;
+  /**
+   * 工坊浏览中转地址（Cloudflare Worker）。空串 = 直连 Steam（要 steamApiKey）；
+   * 填了就让 Worker 带 key 去查，客户端不再接触 key。
+   */
+  workshopRelay: string;
   /** 标签显示语言：zh / en */
   tagLang: "zh" | "en";
   /** 标签来源：workshop（工坊标签）/ content（按 vpk 内容分析） */
@@ -1347,4 +1352,41 @@ export interface ImportReport {
 export interface SavedImage {
   path: string;
   bytes: number;
+}
+
+/* ---------------- 工坊浏览（QueryFiles） ---------------- */
+
+/**
+ * 工坊浏览列表里的一条。
+ *
+ * 后端从 `QueryFiles` 的 51 个字段里只留了卡片要用的这些——想加字段（比如作者 id）
+ * 要去 `workshop.rs` 的 `browse_item_from` 里加，前端单独取是拿不到的。
+ */
+export interface BrowseItem {
+  id: string;
+  title: string;
+  previewUrl: string | null;
+  fileSize: number;
+  timeCreated: number;
+  timeUpdated: number;
+  /** 当前订阅数 */
+  subscriptions: number;
+  /** 收藏数 */
+  favorited: number;
+  views: number;
+  tags: string[];
+  votesUp: number;
+  votesDown: number;
+  banned: boolean;
+  /** 合集（`file_type=2`，注意别和查询参数 `filetype=1` 混） */
+  isCollection: boolean;
+  shortDescription: string;
+}
+
+export interface BrowsePage {
+  total: number;
+  page: number;
+  /** 每页条数是后端与 Worker 写死的 100，前端不该按它算别的 */
+  perPage: number;
+  items: BrowseItem[];
 }

@@ -266,6 +266,16 @@ pub struct Settings {
     /// 和代理密码一样明文存在 settings.json 里，界面会照实说明。
     #[serde(default)]
     pub steam_api_key: Option<String>,
+    /// 工坊浏览中转地址（Cloudflare Worker，代码在 `server-api/worker-query.js`）。
+    ///
+    /// 留空 = 客户端直连 Steam 的 `QueryFiles`，这时必须配 `steam_api_key`。
+    /// 填了就走中转：key 存在 Worker 的 Secret 里，客户端不再带 key，同一组筛选的
+    /// 列表在边缘缓存 5 分钟——多人共用时能显著减少 429。
+    ///
+    /// 存 String 不存 Option：空串就是「没配」，省掉一层 null 分支，
+    /// 也避免手改配置时写成 `"workshop_relay": ""` 和 `null` 两种等价形式。
+    #[serde(default)]
+    pub workshop_relay: String,
     /// 工坊下载的并发连接数（分块下载），1 表示单线程
     pub download_threads: u32,
     /// 分片策略：
@@ -374,6 +384,7 @@ impl Default for Settings {
             proxy_password: None,
             workshop_language: "schinese".to_string(),
             steam_api_key: None,
+            workshop_relay: String::new(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
@@ -557,6 +568,25 @@ impl Settings {
         self.steam_api_key
             .as_deref()
             .and_then(Self::check_steam_key)
+    }
+
+    /// 工坊浏览中转地址（已规范化）：没配返回 None。
+    ///
+    /// 只认 http(s)，并去掉末尾斜杠——客户端拼的是 `{relay}/query?...`，
+    /// 用户从浏览器地址栏复制时常常会带一个尾巴，带着就会拼出 `//query`。
+    /// 填了但不合法一律当没配（走直连），不报错：这里不是致命配置，
+    /// 让浏览页因为一个多余的空格打不开才更糟。
+    pub fn workshop_relay(&self) -> Option<String> {
+        let raw = self.workshop_relay.trim().trim_end_matches('/');
+        if raw.is_empty() {
+            return None;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            Some(raw.to_string())
+        } else {
+            None
+        }
     }
 
     /// 并发下载数，越界的旧配置一律夹回安全范围。

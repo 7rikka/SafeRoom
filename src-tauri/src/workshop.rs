@@ -1424,6 +1424,374 @@ pub fn expand_collection(
     }
 }
 
+/* ---------------- 工坊浏览（QueryFiles） ---------------- */
+
+/// 浏览列表一页多少条。
+///
+/// 和 `server-api/worker-query.js` 里的 `NUM_PER_PAGE` 是同一个契约：两边都写死 100，
+/// 谁也不该单独改。100 条一次约 240–310KB，正好落在「首屏够多」和「边缘缓存命中率
+/// 够高」之间。
+pub const BROWSE_PER_PAGE: u32 = 100;
+
+/// Steam 的 `page` 上限（官方文档写的值）。越过只会返回空数组，不报错，
+/// 所以客户端要拿 `total` 自己算总页数，别一路翻到底。
+const BROWSE_MAX_PAGE: u32 = 1000;
+
+/// 直连时用的官方接口。配了中转地址（`settings.workshop_relay`）就不会走到这里。
+const QUERY_API_URL: &str = "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/";
+
+/// 一次最多带几个标签。再多上游只是拼更长的 IN 条件，收益递减。
+const BROWSE_MAX_TAGS: usize = 8;
+
+/// 浏览列表里的一条。只保留卡片要显示的字段。
+///
+/// `QueryFiles` 原始返回有 51 个字段，全塞给前端会让 100 条的响应凭空多出几十 KB
+/// （`revision_change_number`、`maybe_inappropriate_*`、`consumer_shortcutid` 之类
+/// 全都用不上）。砍字段的代价是这里要跟着上游加字段，但那比每次渲染 5000 个属性便宜。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowseItem {
+    pub id: String,
+    pub title: String,
+    pub preview_url: Option<String>,
+    pub file_size: u64,
+    pub time_created: u64,
+    pub time_updated: u64,
+    pub subscriptions: u64,
+    pub favorited: u64,
+    pub views: u64,
+    pub tags: Vec<String>,
+    pub votes_up: u64,
+    pub votes_down: u64,
+    pub banned: bool,
+    pub is_collection: bool,
+    pub short_description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowsePage {
+    pub total: u64,
+    pub page: u32,
+    pub per_page: u32,
+    pub items: Vec<BrowseItem>,
+}
+
+/// 前端传来的浏览条件。越界值在 [`browse`] 里夹住，不在这里做校验。
+#[derive(Debug, Clone, Default)]
+pub struct BrowseQuery {
+    pub page: u32,
+    /// `recent_updated` / `trend` / `newest` / `top_rated` / `most_subscribed`
+    pub sort: String,
+    pub search: String,
+    pub tags: Vec<String>,
+    pub match_all: bool,
+    /// 0 = 物品，1 = 合集（对齐 Steam 的 `EPublishedFileInfoMatchingFileType`）
+    pub filetype: u8,
+}
+
+/// 规范化之后的浏览条件，两条路径（中转 / 直连）共用一份。
+struct BrowsePlan {
+    page: u32,
+    sort: &'static str,
+    query_type: u32,
+    search: String,
+    tags: Vec<String>,
+    match_all: bool,
+    filetype: u8,
+}
+
+impl BrowsePlan {
+    fn new(query: &BrowseQuery) -> Self {
+        let search: String = query
+            .search
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        let tags: Vec<String> = query
+            .tags
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && t.chars().count() <= 40)
+            .take(BROWSE_MAX_TAGS)
+            .collect();
+        let sort = browse_sort_key(&query.sort);
+        Self {
+            page: query.page.clamp(1, BROWSE_MAX_PAGE),
+            // 有搜索词就必须用 12（RankedByTextSearch）：别的排序配 `search_text`
+            // 时 Steam 只会回 {result, publishedfileid, language}，列表变一排空白卡片。
+            query_type: if search.is_empty() {
+                browse_query_type(sort)
+            } else {
+                12
+            },
+            sort,
+            search,
+            match_all: query.match_all && !tags.is_empty(),
+            tags,
+            // 只认 0/1：L4D2 的浏览页就这两类，别的 filetype（美术/视频/指南）没有意义
+            filetype: if query.filetype == 0 { 0 } else { 1 },
+        }
+    }
+}
+
+/// 排序名白名单。认不出来一律回「最近更新」——拼错一个 sort 不该让整页空白。
+fn browse_sort_key(sort: &str) -> &'static str {
+    match sort.trim().to_ascii_lowercase().as_str() {
+        "trend" => "trend",
+        "newest" => "newest",
+        "top_rated" => "top_rated",
+        "most_subscribed" => "most_subscribed",
+        _ => "recent_updated",
+    }
+}
+
+/// 排序名 → `EPublishedFileQueryType`。
+///
+/// 21 是按最后更新：MOD 的价值在「最近还在改」，而 1（按发布日）会把刚上传就没人管
+/// 的东西顶在前面，3（trend）又长期被几个老牌热门占着。所以默认 21。
+fn browse_query_type(sort: &str) -> u32 {
+    match sort {
+        "trend" => 3,
+        "newest" => 1,
+        "top_rated" => 0,
+        "most_subscribed" => 9,
+        _ => 21,
+    }
+}
+
+/// 拉一页工坊列表。配了中转地址就走 Worker，否则直连 Steam（要本地 API Key）。
+pub fn browse(query: &BrowseQuery, settings: &Settings) -> AppResult<BrowsePage> {
+    let plan = BrowsePlan::new(query);
+    match settings.workshop_relay() {
+        Some(relay) => browse_via_relay(&relay, &plan, settings),
+        None => browse_direct(&plan, settings),
+    }
+}
+
+fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppResult<BrowsePage> {
+    let url = format!("{relay}/query");
+    let started = Instant::now();
+    crate::logs::net(
+        "http",
+        format!(
+            "→ 工坊浏览（中转）{url} · page={} · 排序 {} · 标签 {} 个{}{}",
+            plan.page,
+            plan.sort,
+            plan.tags.len(),
+            if plan.tags.is_empty() {
+                String::new()
+            } else {
+                format!("（{}）", plan.tags.join(","))
+            },
+            if plan.search.is_empty() {
+                String::new()
+            } else {
+                format!(" · 搜索「{}」", preview(&plan.search, 30))
+            },
+        ),
+    );
+
+    let agent = agent(settings.proxy_url().as_deref())?;
+    let mut request = agent
+        .get(&url)
+        .query("page", &plan.page.to_string())
+        .query("sort", plan.sort)
+        .query("filetype", &plan.filetype.to_string());
+    if !plan.search.is_empty() {
+        request = request.query("search", &plan.search);
+    }
+    if !plan.tags.is_empty() {
+        request = request.query("tags", &plan.tags.join(","));
+        request = request.query("matchAll", if plan.match_all { "1" } else { "0" });
+    }
+
+    let resp = request.call().map_err(|err| match err {
+        ureq::Error::Status(429, _) => AppError::other(
+            "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。",
+        ),
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            AppError::other(format!(
+                "中转返回 HTTP {code}：{}",
+                preview(&body, 200)
+            ))
+        }
+        other => AppError::other(net_hint(other)),
+    })?;
+
+    // 命中边缘缓存时 Worker 会标 hit：排查「怎么这么慢」时这是第一个要看的值
+    let cached = resp.header("x-saferoom-cache").unwrap_or("-").to_string();
+    let status = resp.status();
+    let text = resp.into_string().unwrap_or_default();
+    crate::logs::net(
+        "http",
+        format!(
+            "← 中转 {status} · 缓存 {cached} · {}ms · {} 字节",
+            started.elapsed().as_millis(),
+            text.len()
+        ),
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::other(format!("中转返回格式异常：{e}")))?;
+    parse_browse_page(&json, plan.page)
+}
+
+fn browse_direct(plan: &BrowsePlan, settings: &Settings) -> AppResult<BrowsePage> {
+    let Some(key) = settings.steam_api_key() else {
+        return Err(AppError::other(
+            "工坊浏览需要 Steam Web API Key，或者填一个中转地址。\
+             两者都在「设置 → 网络」里：Key 在 https://steamcommunity.com/dev/apikey 申请。",
+        ));
+    };
+
+    let app_id: u32 = APP_ID.parse().unwrap_or(550);
+    let mut input = serde_json::json!({
+        "appid": app_id,
+        "creator_appid": app_id,
+        "query_type": plan.query_type,
+        "numperpage": BROWSE_PER_PAGE,
+        "filetype": plan.filetype,
+        "page": plan.page,
+        "cache_max_age_seconds": 120,
+        // 这四个返回位是必需的：不带的话搜索只回 id 和 language，列表变空白卡片
+        "return_vote_data": true,
+        "return_tags": true,
+        "return_previews": true,
+        "return_short_description": true,
+    });
+    if !plan.search.is_empty() {
+        input["search_text"] = serde_json::Value::String(plan.search.clone());
+    }
+    if !plan.tags.is_empty() {
+        // 标签必须走 `input_json`，而且必须是真数组。
+        //
+        // 实测：用普通查询参数传 `requiredtags`（逗号分隔 / 重复参数 / `[]` / 数字 id）
+        // Steam 全都静默忽略——不报错，直接返回全库 7.2 万条。只有 JSON 形式才筛选。
+        // 所以这个函数里所有参数都塞进 input_json，URL 上只留 key。
+        input["requiredtags"] = serde_json::json!(plan.tags);
+        input["match_all_tags"] = serde_json::Value::Bool(plan.match_all);
+    }
+
+    let started = Instant::now();
+    // key 在 URL 里，所以绝不打拼好的完整地址，错误文本也要过 redact_key
+    crate::logs::net(
+        "http",
+        format!(
+            "→ 工坊浏览（直连 {QUERY_API_URL}）· page={} · 排序 {} · key 已隐藏",
+            plan.page, plan.sort
+        ),
+    );
+    let agent = agent(settings.proxy_url().as_deref())?;
+    let resp = agent
+        .get(QUERY_API_URL)
+        .query("key", &key)
+        .query("input_json", &input.to_string())
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::Status(403, _) => {
+                AppError::other("Steam 拒绝了请求（HTTP 403）：API Key 可能无效或已失效")
+            }
+            ureq::Error::Status(429, _) => AppError::other(
+                "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。",
+            ),
+            other => AppError::other(redact_key(net_hint(other), &key)),
+        })?;
+
+    let status = resp.status();
+    let text = resp.into_string().unwrap_or_default();
+    crate::logs::net(
+        "http",
+        format!(
+            "← 直连 {status} · {}ms · {} 字节（key 已隐藏）",
+            started.elapsed().as_millis(),
+            text.len()
+        ),
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::other(format!("Steam 返回格式异常：{e}")))?;
+    parse_browse_page(&json, plan.page)
+}
+
+fn parse_browse_page(json: &serde_json::Value, page: u32) -> AppResult<BrowsePage> {
+    let response = json
+        .get("response")
+        .ok_or_else(|| AppError::other("浏览结果里没有 response 字段"))?;
+    let total = response.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let items = response
+        .get("publishedfiledetails")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(browse_item_from)
+                .collect::<Vec<BrowseItem>>()
+        })
+        .unwrap_or_default();
+    crate::logs::net(
+        "http",
+        format!("  浏览结果：total={total}，本页 {} 条", items.len()),
+    );
+    Ok(BrowsePage {
+        total,
+        page,
+        per_page: BROWSE_PER_PAGE,
+        items,
+    })
+}
+
+fn browse_item_from(value: &serde_json::Value) -> BrowseItem {
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let num = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    BrowseItem {
+        id: text("publishedfileid"),
+        title: text("title"),
+        preview_url: Some(text("preview_url")).filter(|s| !s.is_empty()),
+        file_size: num("file_size"),
+        time_created: num("time_created"),
+        time_updated: num("time_updated"),
+        subscriptions: num("subscriptions"),
+        favorited: num("favorited"),
+        views: num("views"),
+        tags: value
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("tag").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        votes_up: value
+            .pointer("/vote_data/votes_up")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        votes_down: value
+            .pointer("/vote_data/votes_down")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        // 官方接口给布尔，匿名/QueryFiles 给 0/1，两种都认
+        banned: value
+            .get("banned")
+            .map(|v| v.as_bool().unwrap_or_else(|| v.as_u64().unwrap_or(0) != 0))
+            .unwrap_or(false),
+        // EWorkshopFileType::Collection = 2（注意别和查询参数 filetype=1 混）
+        is_collection: num("file_type") == 2,
+        short_description: text("short_description"),
+    }
+}
+
+
 /// 把 `workshop_language`（`schinese` / `english` …）转成工坊网页能用的 `l=` 参数。
 /// API 那条 `language` 参数用数字 code，但网页用 token，两套不一样。
 fn language_token(lang: &str) -> Option<&'static str> {

@@ -7,6 +7,7 @@ import type {
   AuthorEntry,
   AuthorFillResult,
   Bootstrap,
+  BrowsePage,
   CacheReport,
   ConflictJobState,
   DebugLogLine,
@@ -1128,6 +1129,33 @@ export const api = {
   /** 工坊网页（简体中文）上的标题与简介：MOD 详情面板用 */
   workshopPageDesc: (id: string) => call<PageDesc | null>("workshop_page_desc", { id }, async () => null),
 
+  /**
+   * 浏览工坊列表：排序 / 搜索 / 标签 / 分页，每页固定 100 条。
+   *
+   * 后端自己决定走中转 Worker 还是直连 Steam（看设置里的中转地址），这里不关心。
+   * `search` 一旦非空，后端会把排序强制切成文本搜索（Steam 的限制）。
+   */
+  workshopBrowse: (query: {
+    page?: number;
+    sort?: string;
+    search?: string;
+    tags?: string[];
+    matchAll?: boolean;
+    filetype?: number;
+  }) =>
+    call<BrowsePage>(
+      "workshop_browse",
+      {
+        page: query.page ?? 1,
+        sort: query.sort ?? "",
+        search: query.search ?? "",
+        tags: query.tags ?? [],
+        matchAll: query.matchAll ?? false,
+        filetype: query.filetype ?? 0,
+      },
+      () => mockApi.workshopBrowse(query),
+    ),
+
   /* ---- 作者缓存（工坊 id → 昵称，全局复用） ---- */
 
   /** 缓存里现有的全部条目，新的在前 */
@@ -1341,6 +1369,10 @@ export const api = {
   /** 保存 Steam Web API Key（空串 = 清除，之后走匿名接口） */
   setSteamKey: (key: string) =>
     call<boolean>("steam_key_set", { key }, () => mockApi.setSteamKey(key)),
+
+  /** 工坊浏览中转地址（空串 = 直连 Steam）；返回规范化后的地址 */
+  setWorkshopRelay: (relay: string) =>
+    call<string>("workshop_relay_set", { relay }, () => mockApi.setWorkshopRelay(relay)),
 
   /** 真打一次官方接口验证 key；传 null 表示验证已保存的那把 */
   verifySteamKey: (key: string | null) =>
