@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, toMessage } from "@/api";
 import DescText from "@/components/DescText.vue";
@@ -12,6 +12,7 @@ import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
 import type { DownloadTask, WorkshopCollection, WorkshopItem } from "@/types";
 import { formatBytes, formatDate, formatRelative } from "@/utils";
+import WorkshopBrowse from "./WorkshopBrowse.vue";
 
 const emit = defineEmits<{
   (e: "goto", view: "library" | "settings" | "downloads"): void;
@@ -56,6 +57,74 @@ const bulkAdding = ref(false);
 const loading = ref(false);
 const error = ref<string | null>(null);
 const targetLib = ref<string | null>(activeId.value);
+
+/**
+ * 顶部两个页签：解析（按链接查一条）/ 浏览（按排序和标签翻列表）。
+ *
+ * 记在 localStorage 而不是 settings.json：这是纯界面偏好，和主题、动效一个级别，
+ * 没必要为它多一个后端字段、多一次写盘。
+ */
+type WorkshopTab = "resolve" | "browse";
+
+function readTab(): WorkshopTab {
+  try {
+    return localStorage.getItem("l4d2.workshopTab") === "browse" ? "browse" : "resolve";
+  } catch {
+    // 隐私模式 / 存储被禁：不支持就别记，默认解析
+    return "resolve";
+  }
+}
+
+const tab = ref<WorkshopTab>(readTab());
+
+/**
+ * 浏览页是否已经挂载过。
+ *
+ * 切到解析页时不能把浏览页卸载：`v-if` 一卸，回来重新挂载就会重新拉一页 100 条，
+ * 用户刚才翻到的第 7 页、选中的标签全没了。所以浏览页用 `v-show` 常驻，
+ * 只有「从没打开过」时才不创建——避免进工坊页就白打一次接口。
+ */
+const browseMounted = ref(tab.value === "browse");
+
+/**
+ * 浏览页的滚动位置。
+ *
+ * 浏览页被 `v-show` 藏起来时高度塌成 0，外层 `.view` 的 scrollTop 会被浏览器
+ * 夹回 0；不记下来的话，切回来虽然数据还在（第 7 页也还在），人却停在列表顶部，
+ * 看上去仍然像「刷新过一遍」。所以离开时记一笔，回来时放回去。
+ */
+const viewEl = ref<HTMLElement | null>(null);
+let browseScroll = 0;
+
+watch(tab, async (next, prev) => {
+  if (next === "browse") browseMounted.value = true;
+  const el = viewEl.value;
+  if (!el) return;
+  if (prev === "browse") browseScroll = el.scrollTop;
+  // 等 DOM 切换（display 变化）落地再设，否则 scrollTop 还是被夹在 0
+  await nextTick();
+  el.scrollTop = next === "browse" ? browseScroll : 0;
+});
+
+function setTab(next: WorkshopTab) {
+  tab.value = next;
+  try {
+    localStorage.setItem("l4d2.workshopTab", next);
+  } catch {
+    // 写不进去不影响使用
+  }
+}
+
+/**
+ * 浏览页点了卡片：先切到解析页，再按 id 解析。
+ *
+ * 只调 `resolve()` 不切 tab 的话，请求已经在跑、界面却还停在列表上，用户会以为
+ * 点了没反应——而且解析要 2~5 秒，切过去至少能看到「正在解析」。
+ */
+function openFromBrowse(id: string) {
+  setTab("resolve");
+  void resolve(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`);
+}
 
 /* ---------------- 解析历史：后退 / 前进（全部走缓存，不发请求） ---------------- */
 
@@ -329,7 +398,8 @@ const collectionTagGroups = computed(() => {
   return flat.length ? [{ label: "标签", tags: flat }] : [];
 });
 
-/** 合集右栏有没有东西可画（网页没抓到 + 接口也没数据时整块不出现） */const hasCollectionStats = computed(() => {
+/** 合集右栏有没有东西可画（网页没抓到 + 接口也没数据时整块不出现） */
+const hasCollectionStats = computed(() => {
   const c = collection.value;
   if (!c) return false;
   return (
@@ -711,13 +781,36 @@ function openInSteam(id: string) {
 </script>
 
 <template>
-  <section class="view" :class="{ fit: !!collection }">
+  <section ref="viewEl" class="view" :class="{ fit: !!collection }">
     <header class="head">
       <div>
-        <h1>工坊</h1>
-        <p class="sub">粘贴 Steam 创意工坊链接，加入下载队列并直接落到 MOD 库</p>
+        <!-- 页签和标题同一行：单独占一行太浪费，而且这页本来就不高 -->
+        <div class="title-row">
+          <h1>工坊</h1>
+          <!-- 顺序：浏览在左、解析在右。滑块默认停在左边（浏览），选中解析时才滑过去 -->
+          <div class="tabs" :class="{ right: tab === 'resolve' }">
+            <!-- 滑动的白色底块：两个页签等宽，用 translateX 平移，纯合成不重绘 -->
+            <span class="tab-glider" aria-hidden="true" />
+            <button class="tab" :class="{ on: tab === 'browse' }" @click="setTab('browse')">
+              <Icon name="grid" :size="14" />
+              浏览工坊
+            </button>
+            <button class="tab" :class="{ on: tab === 'resolve' }" @click="setTab('resolve')">
+              <Icon name="link" :size="14" />
+              解析链接
+            </button>
+          </div>
+        </div>
+        <p class="sub">
+          {{
+            tab === "browse"
+              ? "按排序和标签翻工坊列表，看中就下载"
+              : "粘贴 Steam 创意工坊链接，加入下载队列并直接落到 MOD 库"
+          }}
+        </p>
       </div>
-      <div class="target">
+      <!-- 浏览页自己带「下载到」下拉，这里只管解析模式，免得两处选择不一致 -->
+      <div v-if="tab === 'resolve'" class="target">
         <span class="target-label">下载到</span>
         <!-- 没有自建库时不给下拉：列表里只剩游戏目录，选了就是往 addons 里写 -->
         <select v-if="modLibraries.length" v-model="targetLib" class="select">
@@ -732,8 +825,21 @@ function openInSteam(id: string) {
       </div>
     </header>
 
-    <!-- 链接输入 -->
-    <div class="search card">
+    <!-- 浏览点卡片 -> 切到解析页看详情；不切的话数据加载了但界面还停在列表，像点了没反应 -->
+    <div v-show="tab === 'browse'" class="browse-pane">
+      <WorkshopBrowse
+        v-if="browseMounted"
+        @resolve="openFromBrowse"
+        @goto-settings="emit('goto', 'settings')"
+        @create-library="emit('create-library')"
+      />
+    </div>
+
+    <!-- 这里不能写 v-else：上面那个容器是 v-show，而 v-else 只认 v-if / v-else-if，
+         写在 v-show 后面会被编译器当成孤立分支，整个模板都解析不出来。 -->
+    <template v-if="tab === 'resolve'">
+      <!-- 链接输入 -->
+      <div class="search card">
       <div class="search-row">
         <div class="hist-nav">
           <button
@@ -1182,6 +1288,7 @@ function openInSteam(id: string) {
       <p>粘贴一个工坊链接开始</p>
       <span class="faint">支持 sharedfiles / workshop / steam:// 以及纯物品 id</span>
     </div>
+    </template>
   </section>
 </template>
 
@@ -1204,6 +1311,83 @@ function openInSteam(id: string) {
 }
 
 .view.fit > :not(.collection) {
+  flex: 0 0 auto;
+}
+
+/* 标题和页签同一行（页签单独占一行太占地方）。窄窗口下换行，不影响对齐 */
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+/* 页签做成一个凹槽里的分段控件，比两个并排按钮轻一些 */
+.tabs {
+  position: relative;
+  display: flex;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+/*
+ * 白色底块跟着选中项滑过去。
+ *
+ * 不做成「两个按钮各自换背景」：那样切换是左边瞬间变白、右边瞬间变灰，眼睛跟不上
+ * 当前在哪个页签。一块底滑过去，动势就是「选中了右边那个」。两个页签等宽，
+ * 所以位移正好是一整块（translateX(100%)），不用去量 DOM。
+ */
+.tab-glider {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: var(--panel);
+  box-shadow: 0 1px 3px rgba(20, 24, 33, 0.08);
+  /* 只动 transform：纯合成层，不触发布局重算 */
+  transition: transform 0.24s cubic-bezier(0.34, 0.16, 0.24, 1);
+  pointer-events: none;
+}
+
+.tabs.right .tab-glider {
+  transform: translateX(100%);
+}
+
+.tab {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 14px;
+  border: none;
+  border-radius: calc(var(--radius-sm) - 2px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.24s;
+}
+
+.tab:hover {
+  color: var(--text);
+}
+
+.tab.on {
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+/* 浏览页常驻容器（v-show 切换）：切走再切回来不会重新挂载，列表和页码都还在 */
+.browse-pane {
   flex: 0 0 auto;
 }
 
