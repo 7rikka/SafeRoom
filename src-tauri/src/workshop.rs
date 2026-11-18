@@ -2088,6 +2088,20 @@ fn parse_creator_name(html: &str) -> Option<String> {
     Some(name.to_string())
 }
 
+/// 从 `at` 往后切最多 `max` 字节，**不切开多字节字符**。
+///
+/// `at` 都来自 `find`（找的是纯 ASCII 标记），本身就是字符边界；但 `at + max`
+/// 会落在一个汉字或 emoji 中间——`&html[at..at + 4000]` 在带中文简介的页面上
+/// 会直接 panic（`end byte index … is not a char boundary`），整个解析任务跟着挂。
+/// 工坊页的中文简介一大把，所以不能赌页面是纯 ASCII。
+fn window_from(s: &str, at: usize, max: usize) -> &str {
+    let mut end = (at + max).min(s.len());
+    while end > at && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[at..end]
+}
+
 /// 右栏「创建者」第一个人的 SteamID64。
 ///
 /// 昵称旁边那个头像链接是 `steamcommunity.com/profiles/<id64>/`——一个数字就是
@@ -2100,7 +2114,7 @@ fn parse_creator_id(html: &str) -> Option<String> {
     const WINDOW: usize = 4000;
 
     let at = html.find(BLOCK)?;
-    let block = &html[at..(at + WINDOW).min(html.len())];
+    let block = window_from(html, at, WINDOW);
     let mut rest = block;
     while let Some(idx) = rest.find(MARK) {
         let tail = &rest[idx + MARK.len()..];
@@ -2312,7 +2326,7 @@ fn parse_rating(html: &str) -> (Option<u8>, Option<u64>) {
         .find("fileRatingDetails")
         .and_then(|at| {
             // 只看这一段，避免误伤页面别处的 `-star_` 图片
-            let seg = &html[at..(at + 400).min(html.len())];
+            let seg = window_from(html, at, 400);
             let star = seg.find("-star")?;
             let head = &seg[..star];
             let digits: String = head
@@ -4375,6 +4389,33 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn window_slice_never_splits_a_char() {
+        // 复现 3829535289 的 panic：简介里全是中文时，定长窗口会正好落在汉字中间
+        let html = format!("{}修", "x".repeat(3999));
+        // at=0 时 0+4000 落在「修」的第一个字节之后 → 必须退回到 3999
+        assert_eq!(window_from(&html, 0, 4000), "x".repeat(3999));
+        // 窗口越过字符串末尾也不会越界
+        assert_eq!(window_from(&html, 0, 99_999), html.as_str());
+        // 正常边界不受影响
+        assert_eq!(window_from("abcdef", 2, 3), "cde");
+        // 直接切这个位置确实会 panic，留一句当证据
+        assert!(!html.is_char_boundary(4000));
+    }
+
+    #[test]
+    fn parse_creator_id_survives_chinese_page() {
+        // 区块起点后面跟着中文，窗口末尾会踩进汉字
+        let html = format!(
+            "class=\"creatorsBlock\"><a href=\"https://steamcommunity.com/profiles/76561198048089766/\">作者</a>{}",
+            "修".repeat(3000)
+        );
+        assert_eq!(
+            parse_creator_id(&html).as_deref(),
+            Some("76561198048089766")
+        );
+    }
+
+    #[test]
     fn link_kind_follows_url_path() {
         // workshop/ 是合集页，sharedfiles/ 是单个物品页
         assert_eq!(
@@ -4425,9 +4466,12 @@ mod tests {
         // 有了 `<id>.png` 就优先用它
         std::fs::write(dir.join("1101344033.png"), b"\x89PNG\r\n\x1a\n").unwrap();
         assert_eq!(existing_cover(&dir, "1101344033").as_deref(), Some("1101344033.png"));
-        // 0 字节的半成品不算
-        std::fs::write(dir.join("999.jpg"), b"").unwrap();
-        assert_eq!(existing_cover(&dir, "999"), None);
+        // 0 字节的半成品不算。这一条必须另开目录：同一个目录里已经躺着
+        // `addonimage.jpg`，兜底链会接着去找它，测不出「半成品被忽略」这件事。
+        let empty_dir = dir.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join("999.jpg"), b"").unwrap();
+        assert_eq!(existing_cover(&empty_dir, "999"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
