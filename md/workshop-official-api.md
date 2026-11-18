@@ -155,3 +155,137 @@ direct_url(id)                         ← 下载链路专用
   `password` / `proxyPassword` 一律显示 `***`。
 - `steam_key_set` 只回传「有没有配」，不回传密钥本身。
 - 不要把自己真正的 key 贴进 issue / 聊天记录；泄露后去申请页撤销重建。
+
+## 8. 工坊浏览：QueryFiles 与中转 Worker（2026-11-18 实测）
+
+列表浏览只需要**一个**接口：`IPublishedFileService/QueryFiles`。和 `GetDetails` 不同，
+它不是按 id 取，而是按「排序 + 标签 + 搜索词」分页吐列表，所以能撑起整个浏览页。
+
+### 8.1 必须先知道：`return_*` 决定字段完整度
+
+返回位是四个独立开关，**不传就真的不给**：
+
+| 请求 | 字段数 | 结果 |
+| --- | --- | --- |
+| `query_type=12&search_text=zombie` | 3 | 只有 `result` / `publishedfileid` / `language`，一页 100 个空白卡片 |
+| 同上 + `return_vote_data` `return_tags` `return_previews` `return_short_description` | 51 | `title` / `preview_url` / `tags` / `vote_data` / `short_description` / `subscriptions` 全在 |
+
+也就是说：**「搜索结果只回 id，必须再逐条查详情」的说法不成立**——那是漏了 `return_*`。
+带上之后搜索页一次就能渲染完整卡片，省掉 100 倍配额。`server-api/worker-query.js`
+把这四个位写死，客户端碰不到，也就不会再退化成空白卡片。
+
+### 8.2 标签过滤必须走 `input_json`，否则**静默失效**
+
+这是本次踩得最深的一个坑。用普通查询参数传 `requiredtags`，Steam **不报错也不筛选**，
+直接返回全库：
+
+| 请求形式 | total |
+| --- | --- |
+| 不传标签（基准） | 72791 |
+| `?requiredtags=Maps` | 72791 |
+| `?requiredtags=Maps,Weapons` | 72791 |
+| `?requiredtags%5B%5D=Maps` | 72791 |
+| `?requiredtags=Maps&requiredtags=Maps` | 72791 |
+| `?excludedtags=Maps` | 72791 |
+| `?key=…&input_json={"requiredtags":["Co-op"]}` | **3158** ✅ |
+| `?key=…&input_json={"requiredtags":["Survivors","Models"],"match_all_tags":false}` | **37482** ✅ |
+| `?key=…&input_json={"excludedtags":["Sounds"]}` | **56530** ✅ |
+
+几条硬结论：
+
+1. **key 必须在 URL 上**，其余参数放进 `input_json`。把 key 也塞进 `input_json` 会返
+   403「verify your key parameter」。
+2. **只能 GET**。`POST …/QueryFiles/v1/` 一律 405「This API must be called with a
+   HTTP GET request」——官方文档说 Service 接口该用 `input_json`，但没说清楚它是要
+   以查询参数形式塞进去。
+3. 标签是**真正的数组**，不是逗号分隔字符串。这也顺带解决了逗号被编码成 `%2C` 的
+   麻烦。
+4. `match_all_tags` 在 JSON 里是真布尔：`true` = 全部命中（Co-op 3158），
+   `false` = 任一命中（Survivors+Models 37482）。
+5. 其余参数（`query_type` / `page` / `numperpage` / `search_text` / `cursor` /
+   `filetype` / `totalonly` / `return_*`）两种形式都生效，所以「query 形式能用」
+   这个印象很容易建立起来，直到你试标签。
+
+`server-api/worker-query.js` 的 `buildUpstream()` 因此统一走 `?key=…&input_json=…`。
+
+### 8.3 L4D2 实际在用的标签（实测 669 个样本，51 个）
+
+**没有 `Maps`**——找地图请用 `Campaigns` / `Survival` / `Single Player`。标签名区分
+大小写，必须和下面完全一致。
+
+| 分组 | 标签 |
+| --- | --- |
+| 内容类型 | `Campaigns` `Survival` `Versus` `Single Player` `Co-op` `Mutations` `Realism` `Realism Versus` `Items` `Miscellaneous` `Other` |
+| 资源类型 | `Models` `Textures` `Weapons` `Sounds` `UI` `Scripts` |
+| 武器 | `Rifle` `Shotgun` `SMG` `Sniper` `Pistol` `Melee` `Grenade Launcher` `M60` |
+| 物资 | `Medkit` `Throwable` `Pills` `Adrenaline` `Defibrillator` |
+| 幸存者 | `Survivors` `Coach` `Ellis` `Nick` `Rochelle` `Bill` `Louis` `Zoey` `Francis` |
+| 感染者 | `Special Infected` `Common Infected` `Tank` `Hunter` `Witch` `Charger` `Smoker` `Spitter` `Boomer` `Jockey` |
+
+样本里 `Models`(266) / `Survivors`(247) / `Textures`(197) / `Weapons`(148) /
+`Sounds`(121) / `UI`(120) 最密集；`Campaigns`(66) 和 `Co-op`(64) 才是「找地图」和
+「找联机内容」的入口。
+
+### 8.4 实测参数结论
+
+| 项 | 结论 |
+| --- | --- |
+| `numperpage` | 100 可用（单页 240–310KB），再多不会给 |
+| `page` | 官方上限 1000；越过返回**空数组而不是报错**，客户端要拿 `total` 自己算总页数 |
+| `cursor` | **真的能用**。首请求 `cursor=*`，用响应里的 `next_cursor`（16 字符）翻下一页，实测两页 0 条重叠；传了 cursor 就忽略 page。注意 `page` 形式**不返回** `next_cursor` |
+| `query_type=21` | 按最后更新，`time_updated` 严格降序。比 `1`（按发布日）更符合「最近有改动」的直觉 |
+| `totalonly` | 只回 `{"response":{"total":N}}`，**28 字节**。分页器 / 标签计数用它，别为拿 total 拉整页 |
+| `days` | 只影响 trend 的**排序权重**，不改变 `total`；文档写 `[1,7]`，实测 30 也生效、365 与 30 结果相同（疑似上限 30）。想做「最近 N 天新上传」得用 `query_type=1` 自己按 `time_created` 筛 |
+| `cache_max_age_seconds` | 接受。允许 Steam 回旧数据，压 429 的实用旋钮 |
+| `language` | 同第 5 节：**不翻译**，`language` 字段是作者标注的语言 |
+| `strip_description_bbcode` | **不是 QueryFiles 的参数**（那是 `GetPublishedFileDetails` 的），传上去被丢弃 |
+
+另外文档表格的 Required 列**不可信**：`requiredtags` / `filetype` / `days` / 每个
+`return_*` 全标着 ✔，实际都能省略。真正必填的只有 `key`、`query_type`、`appid`、
+`creator_appid`。
+
+### 8.5 排序名 → query_type
+
+| 客户端写法 | query_type | 说明 |
+| --- | --- | --- |
+| `recent_updated` | 21 | RankedByLastUpdatedDate，**Worker 默认** |
+| `trend` | 3 | RankedByTrend，Steam 工坊首页那个 |
+| `newest` | 1 | RankedByPublicationDate |
+| `top_rated` | 0 | RankedByVote |
+| `most_subscribed` | 9 | RankedByTotalUniqueSubscriptions |
+| （有 `search`）| 12 | RankedByTextSearch，**强制**，不看客户端要的排序 |
+
+### 8.6 为什么走 Worker 而不是客户端直连
+
+| 理由 | 说明 |
+| --- | --- |
+| key 会进 URL | QueryFiles 是 GET，key 只能拼在查询串里。下发到客户端就等于把它写进本地日志、代理记录 |
+| 每页 100 条是重查询 | 一页一页翻很容易撞 429；放边缘缓存后，同一组筛选 5 分钟内全世界共用一次上游请求 |
+| 参数规范化 | 排序名、`days` 的适用条件、`return_*` 的必需性、`input_json` 的拼法都收在一份代码里，客户端出错的空间少 |
+| 每页固定 100 | 缓存粒度粗、命中率高；客户端也少一个可调参数 |
+
+### 8.7 端点
+
+```text
+GET https://<worker>.workers.dev/query     （每页固定 100 条，无 CORS，只给 Rust 侧 ureq 调）
+
+sort=recent_updated|trend|newest|top_rated|most_subscribed   默认 recent_updated
+page=1..1000                                                 默认 1
+cursor=<上一页的 next_cursor>                                 深分页，传了就忽略 page
+search=<文本>                                                最长 100 字，给了就切 qt=12
+tags=Co-op,Zombies                                           最多 8 个（Steam 英文精确名）
+matchAll=1                                                   标签全部命中（默认任一）
+filetype=0|1                                                 0=物品 1=合集
+days=1..30                                                   只对 trend 生效，其他排序忽略
+totalOnly=1                                                  只回 {"response":{"total":N}}
+```
+
+### 8.8 各接口的分工
+
+| 场景 | 接口 | 位置 |
+| --- | --- | --- |
+| 浏览列表 / 排序 / 标签 / 搜索 | `QueryFiles` | Worker `/query` |
+| 搜索结果补全 | 不需要 | `return_*` 已一次拿全 |
+| 详情页 / 下载直链 `file_url` | `GetPublishedFileDetails`（匿名） | 已有链路，`workshop.rs` |
+| 合集里的子项 | `GetCollectionDetails`（匿名） | 点开合集时才查 |
+| 某作者的全部作品 | `GetUserFiles` | 暂不需要 |
