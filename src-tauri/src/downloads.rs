@@ -1008,9 +1008,18 @@ pub struct GroupItem {
 ///
 /// 自建库是 `<id>/<id>.vpk`，游戏库平铺在 addons 根，所以两处都要看。
 /// `.part` 是没下完的半成品，不能算数。
-fn existing_download(mods_dir: &std::path::Path, id: &str, want: u64) -> bool {
+/// 库里已有完整的一份时，返回它相对库根的文件名（`<id>/<id>.vpk` 或平铺的
+/// `<id>.vpk`），没有就 None。
+///
+/// 返回文件名而不是 bool：合集下载要把「跳过下载的那些」也算进合集成员，
+/// 光知道「有」没法建合集。
+fn existing_download_file(
+    mods_dir: &std::path::Path,
+    id: &str,
+    want: u64,
+) -> Option<String> {
     if want == 0 {
-        return false;
+        return None;
     }
     let prefix = format!("{id}.");
     let matches = |path: &std::path::Path| {
@@ -1027,12 +1036,22 @@ fn existing_download(mods_dir: &std::path::Path, id: &str, want: u64) -> bool {
             continue;
         };
         for entry in entries.flatten() {
-            if matches(&entry.path()) {
-                return true;
+            let path = entry.path();
+            if !matches(&path) {
+                continue;
             }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // 相对库根：子目录里的写成 `<id>/<文件名>`，合集成员一律用这种写法
+            return Some(if dir == mods_dir {
+                name.to_string()
+            } else {
+                format!("{id}/{name}")
+            });
         }
     }
-    false
+    None
 }
 
 /// 把一个合集作为「合集」整体入队。
@@ -1090,9 +1109,11 @@ pub fn enqueue_group(
     let mut children_tasks = Vec::with_capacity(items.len());
     let mut reused = 0;
     for (index, item) in items.iter().enumerate() {
-        if existing_download(&ctx.mods_dir, &item.workshop_id, item.bytes_total) {
+        if let Some(existing) = existing_download_file(&ctx.mods_dir, &item.workshop_id, item.bytes_total) {
             if let Some(slot) = parent.items.get_mut(index) {
                 slot.status = "done".to_string();
+                // 文件名要留下来：合集成员里得包含这些「库里已有」的
+                slot.file = Some(existing);
                 reused += 1;
             }
             continue;
@@ -1125,6 +1146,10 @@ pub fn enqueue_group(
         parent.finished_at = Some(crate::l4d2::addons::now_millis());
         parent.message = format!("{} 个文件库里已有，无需下载", parent.items.len());
         state.downloads.push_child(parent.clone());
+        // 一件都没下也得建合集：文件在库里不等于合集已经存在（上一次可能根本没建成），
+        // 而用户点「作为合集下载」要的就是这个合集。先写 groups.json 再广播 done，
+        // 前端收到 done 就重扫，那一屏才带得上合集。
+        create_group_from_download(app, &parent, &[]);
         emit_task(app, &parent);
         return Ok(EnqueueResult {
             task: parent,
@@ -1692,7 +1717,10 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
     // 建合集要赶在广播「done」之前：前端一收到 done 就重扫当前库，扫描时会顺带读
     // groups.json。合集晚一步落盘，那一屏就是「合集没成立、几个文件散在库里」，
     // 得切页再回来才好 —— 看起来就像建合集压根没跑。
-    if settled && failed == 0 && finished == children.len() && finished > 0 {
+    //
+    // 比对的是「子任务 + 库里已有」的总数：合集里本来就有一半在库时（补缺下载），
+    // 只跟 children.len() 比会永远相等不了，合集照样建不出来。
+    if settled && failed == 0 && finished == children.len() + reused.len() && finished > 0 {
         create_group_from_download(app, &parent, &children);
     }
     if let Some(task) = updated {
@@ -1710,7 +1738,16 @@ fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: 
     let Ok(ctx) = libraries::open(&settings, Some(&parent.library_id)) else {
         return;
     };
-    let files: Vec<String> = children.iter().flat_map(|c| c.files.clone()).collect();
+    let mut files: Vec<String> = children.iter().flat_map(|c| c.files.clone()).collect();
+    // 入库时就因为「库里已有」被标完成的子项没有子任务，成员只能从 items 上取。
+    // 漏掉它们的话，合集里会只剩这次新下的那几个 Part。
+    for item in parent.items.iter() {
+        if item.task_key.is_none() && item.status == "done" {
+            if let Some(file) = item.file.as_deref().filter(|f| !f.trim().is_empty()) {
+                files.push(file.to_string());
+            }
+        }
+    }
     if files.is_empty() {
         return;
     }
@@ -1719,6 +1756,9 @@ fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: 
         .clone()
         .filter(|n| !n.trim().is_empty())
         .unwrap_or_else(|| parent.title.clone());
+    // 合集标题来自 Steam，长度没有上限；超了要截断而不是让整个建合集失败，
+    // 否则文件都下来了、合集却没成立，界面上只能看到几个散着的 MOD。
+    let name = crate::groups::clip_name(&name, &parent.title);
 
     let mut store = crate::groups::GroupStore::load(&ctx.mods_dir);
     match store.create(&name, &files, Some("workshop"), parent.collection_id.as_deref()) {
@@ -1896,6 +1936,28 @@ mod tests {
         assert_eq!(parse_progress("下载中 1.2 MB / 9.0 MB"), Some((1258291, 9437184)));
         assert_eq!(parse_progress("下载中 512 B / 1.0 KB"), Some((512, 1024)));
         assert_eq!(parse_progress("正在获取直链…"), None);
+    }
+
+    /// 合集下载要拿「库里已有」那几份的文件名去建成员，光判有无不够。
+    #[test]
+    fn existing_download_reports_the_file_name() {
+        let dir = std::env::temp_dir().join(format!("sr_existing_{}", crate::l4d2::addons::now_millis()));
+        std::fs::create_dir_all(dir.join("111")).unwrap();
+        // 自建库：<id>/<id>.vpk
+        std::fs::write(dir.join("111").join("111.vpk"), vec![0u8; 16]).unwrap();
+        assert_eq!(
+            existing_download_file(&dir, "111", 16).as_deref(),
+            Some("111/111.vpk")
+        );
+        // 体积对不上（MOD 更新过）不算
+        assert_eq!(existing_download_file(&dir, "111", 17), None);
+        // 平铺在库根的则只回文件名
+        std::fs::write(dir.join("222.vpk"), vec![0u8; 8]).unwrap();
+        assert_eq!(existing_download_file(&dir, "222", 8).as_deref(), Some("222.vpk"));
+        // 半成品不算
+        std::fs::write(dir.join("333.vpk.part"), vec![0u8; 4]).unwrap();
+        assert_eq!(existing_download_file(&dir, "333", 4), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
