@@ -221,6 +221,7 @@ let settings: Settings = {
   activeLibraryId: activeId,
   downloadThreads: 4,
   downloadStrategy: "queue",
+  downloadBlockMb: 8,
   maxConcurrentDownloads: 2,
   verifyDownloads: true,
   downloadViaProxy: true,
@@ -2071,6 +2072,11 @@ export const mockApi = {
     await delay(120);
     settings = { ...settings, launchOptions: options.split(/\s+/).filter(Boolean).join(" ") };
     return settings;
+  },
+
+  async setDownloadBlock(mb: number): Promise<number> {
+    settings = { ...settings, downloadBlockMb: mb };
+    return mb;
   },
 
   async setDownloadStrategy(strategy: DownloadStrategy): Promise<DownloadStrategy> {

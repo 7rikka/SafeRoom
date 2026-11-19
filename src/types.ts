@@ -119,6 +119,8 @@ export interface Settings {
   downloadThreads: number;
   /** 分片策略：queue = 小块队列（谁空谁取下一块）；segmented = 按线程均分区间 */
   downloadStrategy: DownloadStrategy;
+  /** 小块大小（MB），只对小块队列有效；可选 1/2/4/8/16 */
+  downloadBlockMb: number;
   /** 同时下载几条任务（1~5） */
   maxConcurrentDownloads: number;
   /** 下载完成后校验 VPK 结构与 CRC32 */

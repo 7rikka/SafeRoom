@@ -2670,14 +2670,15 @@ fn tick_millis() -> u64 {
 /// 这样哪怕总进度没动，各线程你追我赶也能在分段进度条上看到。
 /// 64KB 一次全推会把 IPC 打满，所以必须节流。
 ///
-/// `slots` 是**按小块**记的已下载量，`view` 是要给界面画几段。
-/// 界面上的段还是「把文件等分成 view 份」，所以这里顺手把块折算进各自的段。
+/// `slots` 是**按小块**记的已下载量。`queue` 为真时把每块的偏移原样交给界面
+/// （一块一格，队列往前推的观感），否则折算成 `view` 段（均分策略：一段一线程）。
 fn tick(
     report: &Reporter,
     slots: &[Arc<AtomicU64>],
     total: u64,
     block: u64,
     view: u64,
+    queue: bool,
     last: &AtomicU32,
     last_ms: &AtomicU64,
 ) {
@@ -2688,6 +2689,7 @@ fn tick(
     let view = (view.max(1)) as usize;
     let seg = (total + view as u64 - 1) / view as u64;
     let mut folded = vec![0u64; view];
+    let mut raw = Vec::with_capacity(slots.len());
     for (i, s) in slots.iter().enumerate() {
         let start = i as u64 * block;
         if start >= total {
@@ -2695,6 +2697,7 @@ fn tick(
         }
         let len = block.min(total - start);
         let done = s.load(Ordering::Relaxed).min(len);
+        raw.push(done);
         // 块按区间中点归到某个展示段：块宽和段宽不成整数倍时，取中点最不容易串位
         let slot = ((start + len / 2) / seg).min(view as u64 - 1) as usize;
         folded[slot] += done;
@@ -2703,9 +2706,13 @@ fn tick(
         let cap = seg.min(total.saturating_sub(i as u64 * seg));
         *v = (*v).min(cap);
     }
-    // 上报的字节数用折算后的和：界面上的「已下载」和分段进度条之和必须一致，
-    // 否则会出现「已下载 941 MB」而进度条只填了 900 MB 的怪状。
-    let bytes: u64 = folded.iter().sum();
+    // 上报的字节数要和界面上那些格子加起来一致：队列模式是块之和，
+    // 均分模式是折算后的段之和。否则会出现「已下载 941 MB」而进度条只填了 900 MB。
+    let bytes: u64 = if queue {
+        raw.iter().sum()
+    } else {
+        folded.iter().sum()
+    };
     let pct = ((bytes as f64 / total as f64) * 100.0).floor().min(99.0) as u32;
     let previous = last.load(Ordering::Relaxed);
     let now = tick_millis();
@@ -2719,7 +2726,7 @@ fn tick(
         if pct > previous {
             last.store(pct, Ordering::Relaxed);
         }
-        report(bytes, total, &folded);
+        report(bytes, total, if queue { &raw } else { &folded });
     }
 }
 
@@ -2788,7 +2795,7 @@ fn fetch_stream(
         file.write_all(&buf[..n])?;
         written += n as u64;
         slot[0].fetch_add(n as u64, Ordering::Relaxed);
-        tick(report, &slot, total, total, 1, &last, &last_ms);
+        tick(report, &slot, total, total, 1, false, &last, &last_ms);
     }
     file.flush()?;
     Ok(FetchState::Complete)
@@ -2821,21 +2828,81 @@ fn fetch_parallel(
     }
 }
 
-/// 每块多少字节：按「每条线程分到 16 块」估，夹在 4–16 MB。
+/// 每块多少字节：用户在设置里选的值（1/2/4/8/16 MB，默认 8）。
 ///
-/// 太小会让 HTTP 请求本身成为瓶颈（每块一次握手），太大则慢连接又会拖住太久：
-/// 16 MB 在 500 KB/s 的慢连接上也就半分钟。
-fn block_size(total: u64, threads: u32) -> u64 {
-    let threads = threads.max(1) as u64;
-    let seg = (total + threads - 1) / threads;
-    (seg / 16).clamp(4 << 20, 16 << 20).max(1)
+/// 块就是界面上进度条的格子。小一点，慢连接只拖住它手上那一小块，队列推进得更均匀；
+/// 但每块一次 HTTP 握手，1 MB 在高速链路上会明显被请求开销吃掉，所以给了范围让用户选。
+fn block_size(mb: u64) -> u64 {
+    mb.clamp(1, 16) << 20
+}
+
+/// 把按小块记的进度转成界面上的「一块一格」。
+///
+/// 队列策略下块就是进度条上的格子：前几条线程各占一块往前跑，谁下完谁点亮，
+/// 游标往后挪一格接着下——不是把整个文件均分成线程数那么多段。
+/// 块的状态只看已落盘字节：满了算完成、有字节算正在下、零就是还没轮到。
+fn block_chunks(total: u64, block: u64, slots: &[u64]) -> Vec<ChunkProgress> {
+    let block = block.max(1);
+    slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            let start = i as u64 * block;
+            if start >= total {
+                return None;
+            }
+            let end = (start + block).min(total) - 1;
+            let len = end - start + 1;
+            let done = (*s).min(len);
+            let status = if done >= len {
+                "done"
+            } else if done > 0 {
+                "running"
+            } else {
+                "waiting"
+            };
+            Some(ChunkProgress {
+                index: i as u32,
+                start,
+                end,
+                done,
+                speed: 0,
+                status: status.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// 续传偏移还能不能用：两种策略记进度的手册不一样。
+///
+/// 均分策略一段一格（长度 = 线程数），队列策略一块一格（长度 = 块数）。
+/// 长度对不上说明分块布局变了（改了线程数、文件大小变了），只能从头下。
+fn resume_layout_matches(
+    total: u64,
+    threads: u32,
+    strategy: &str,
+    block: u64,
+    resume: &[u64],
+) -> bool {
+    if resume.is_empty() || total == 0 {
+        return false;
+    }
+    if threads <= 1 {
+        return resume.len() == 1;
+    }
+    if strategy == "segmented" {
+        return resume.len() == threads as usize;
+    }
+    let block = block.max(1);
+    let blocks = ((total + block - 1) / block) as usize;
+    resume.len() == blocks
 }
 
 /// 把「按块记的续传进度」折算成界面上的 `threads` 段（段宽同 `chunk_ranges`）。
 ///
 /// 队列策略的续传偏移是每个小块一格，长度和线程数对不上：直接按序号取会让
 /// 第 2 段的进度显示成第 2 块的进度。均分策略的偏移正好一段一个，直接对齐。
-pub fn fold_progress(total: u64, threads: u32, done: &[u64]) -> Vec<u64> {
+pub fn fold_progress(total: u64, threads: u32, block: u64, done: &[u64]) -> Vec<u64> {
     let view = threads.max(1) as usize;
     let seg = (total + view as u64 - 1) / view as u64;
     let mut out = vec![0u64; view];
@@ -2849,7 +2916,7 @@ pub fn fold_progress(total: u64, threads: u32, done: &[u64]) -> Vec<u64> {
         }
         return out;
     }
-    let block = block_size(total, threads);
+    let block = block.max(1);
     for (i, d) in done.iter().enumerate() {
         let start = i as u64 * block;
         if start >= total {
@@ -2888,7 +2955,7 @@ fn fetch_queue(
 ) -> AppResult<FetchState> {
     let total = remote.size;
     let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1);
-    let block = block_size(total, count);
+    let block = block_size(settings.download_block_mb);
     let blocks = if total == 0 {
         0
     } else {
@@ -2992,6 +3059,7 @@ fn fetch_queue(
                         total,
                         block,
                         view,
+                        true,
                         &dest,
                         &slot,
                         &all_slots,
@@ -3144,6 +3212,7 @@ fn fetch_segmented(
                     total,
                     seg,
                     count,
+                    false,
                     &dest,
                     &slot,
                     &all_slots,
@@ -3215,6 +3284,7 @@ fn fetch_chunk(
     total: u64,
     block: u64,
     view: u64,
+    queue: bool,
     dest: &Path,
     slot: &AtomicU64,
     slots: &[Arc<AtomicU64>],
@@ -3267,7 +3337,7 @@ fn fetch_chunk(
                 // 注意：这里传的是**文件总大小**，不是已下载量。
                 // 曾经误传了槽位求和（等于当前进度），导致百分比恒为 100 被夹到 99%，
                 // 界面就永远显示「下载中 1.3 KB / 1.3 KB · 99%」。
-                tick(report, slots, total, block, view, last, last_ms);
+                tick(report, slots, total, block, view, queue, last, last_ms);
             }
             Err(err) => return Err(clean_detail(err)),
         }
@@ -3906,14 +3976,30 @@ pub fn download(
 
     let wanted = settings.download_threads();
     let parallel = remote.ranges && remote.size >= MIN_PARALLEL_SIZE && wanted > 1;
-    let threads = if parallel {
+    // 两种策略记进度的手册不同：均分是「一段一格」，小块队列是「一块一格」。
+    let queue_mode = settings.download_strategy != "segmented";
+    let block = if queue_mode {
+        block_size(settings.download_block_mb)
+    } else {
+        (remote.size + wanted.max(1) as u64 - 1) / wanted.max(1) as u64
+    };
+    // 文件还装不满一块：切出来只有一块，多开线程也没东西可抢，退回单线程
+    let threads = if parallel && !(queue_mode && remote.size <= block) {
         wanted.clamp(1, MAX_DOWNLOAD_THREADS)
     } else {
         1
     };
 
-    // 续传偏移必须和这一次的分块布局一一对应，对不上就当作从头下
-    let usable_resume: Vec<u64> = if resume.len() == threads as usize {
+    // 续传偏移必须和这一次的分块布局一一对应，对不上就当作从头下。
+    // 队列模式按「块数」比长度（不是线程数）——否则暂停恢复会被判成布局不符，
+    // 半成品清掉、从 0 重下。
+    let usable_resume: Vec<u64> = if resume_layout_matches(
+        remote.size,
+        threads,
+        &settings.download_strategy,
+        block,
+        resume,
+    ) {
         resume.to_vec()
     } else {
         Vec::new()
@@ -3934,22 +4020,32 @@ pub fn download(
         label
     };
 
-    // 一开始就把线程槽推下去（续传时带上已有进度），界面能在暂停后原样画出来。
-    // 队列策略的续传偏移是按小块记的，长度和线程数对不上，直接按序号取会串位，
-    // 所以统一折算成 threads 段。
-    let folded = fold_progress(remote.size, threads, &usable_resume);
-    let initial_chunks = chunk_ranges(remote.size, threads)
-        .into_iter()
-        .enumerate()
-        .map(|(i, mut c)| {
-            c.done = folded
-                .get(i)
-                .copied()
-                .unwrap_or(0)
-                .min(c.end - c.start + 1);
-            c
-        })
-        .collect();
+    // 一开始就把进度推下去（续传时带上已有进度），界面能在暂停后原样画出来。
+    // 队列模式一块一格；均分模式一段一线程。
+    let block = if queue_mode { block } else { remote.size.max(1) };
+    let block_count = ((remote.size + block - 1) / block) as usize;
+    let initial_chunks = if queue_mode {
+        let offsets = if usable_resume.is_empty() {
+            vec![0u64; block_count]
+        } else {
+            usable_resume.clone()
+        };
+        block_chunks(remote.size, block, &offsets)
+    } else {
+        let folded = fold_progress(remote.size, threads, block, &usable_resume);
+        chunk_ranges(remote.size, threads)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut c)| {
+                c.done = folded
+                    .get(i)
+                    .copied()
+                    .unwrap_or(0)
+                    .min(c.end - c.start + 1);
+                c
+            })
+            .collect()
+    };
     report(
         "downloading",
         Some(0.0),
@@ -3963,13 +4059,18 @@ pub fn download(
         },
     );
 
-    // 逐线程速度：记录上次各槽位字节数与采样时刻
+    // 逐线程速度：记录上次各槽位字节数与采样时刻（只有均分策略用得上）
     let speed_mark = Arc::new(Mutex::new((vec![0u64; threads as usize], Instant::now())));
     let phase = Arc::clone(report);
     let threads_n = threads;
     let proxy_tag = proxy_url.clone();
+    let queue_n = queue_mode;
+    let block_n = block;
     let ticker: Reporter = Arc::new(move |done: u64, total: u64, slots: &[u64]| {
-        let chunks = {
+        let chunks = if queue_n {
+            // 小块队列：slots 就是每块的已下字节，界面上直接一格一块
+            block_chunks(total, block_n, slots)
+        } else {
             let mut mark = match speed_mark.lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -4751,11 +4852,11 @@ mod tests {
     fn fold_progress_maps_blocks_onto_thread_slots() {
         let total = 40_000_000u64;
         let threads = 4u32;
-        let block = block_size(total, threads);
+        let block = block_size(8);
         let blocks = ((total + block - 1) / block) as usize;
         let mut done = vec![0u64; blocks];
         done[0] = block;
-        let folded = fold_progress(total, threads, &done);
+        let folded = fold_progress(total, threads, block, &done);
         assert_eq!(folded.len(), 4);
         assert!(folded[0] > 0, "第一块应落在第一段");
         assert_eq!(
@@ -4764,7 +4865,10 @@ mod tests {
             "其它段不该被算进第一块的进度"
         );
         // 长度正好等于线程数（均分策略）时按序号直接对齐
-        assert_eq!(fold_progress(1000, 4, &[250, 100, 0, 0]), vec![250, 100, 0, 0]);
+        assert_eq!(
+            fold_progress(1000, 4, block, &[250, 100, 0, 0]),
+            vec![250, 100, 0, 0]
+        );
     }
 
     /// 暂停 → 恢复：半成品文件要留着，续传后必须逐字节等于原文件（不是重新下一遍）。

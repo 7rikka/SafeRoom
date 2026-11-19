@@ -296,12 +296,13 @@ fn hide_window(win: &WebviewWindow) {
 /// 把队首交给提醒窗口；队列空了就把窗口藏起来。
 fn pump(app: &AppHandle) {
     let Some(win) = app.get_webview_window(LABEL) else {
-        // 窗口被销毁了：回主线程补一个，别在这里直接建（可能正在命令线程上）
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            preload(&handle);
-            pump(&handle);
-        });
+        // 窗口不在（启动时 WebView2 没建起来，或被系统销毁）：这条提醒直接放弃。
+        //
+        // 曾经这里是 `run_on_main_thread { preload(); pump(); }`，等于在事件循环的
+        // 回调栈上再初始化一个 WebView2。debug 构建主线程只有 1 MB 栈，第一次
+        // 弹提醒就把整个应用顶成 stack overflow 退出——下载本身没毛病，是提醒
+        // 把进程带走了。宁可少一条提醒，也不能让应用没了。
+        crate::logs::warn("notify", "提醒窗口不可用，跳过这条桌面提醒");
         return;
     };
 

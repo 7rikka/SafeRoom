@@ -923,6 +923,41 @@ pub struct GroupItem {
     pub bytes_total: u64,
 }
 
+/// 目标库里这个工坊物品是不是已经有一份完整的文件。
+///
+/// 组下载经常是「补缺」用的：用户先单独下过其中一个 Part，整组再点一次下载时，
+/// 不该把已经下好的那几件又下一遍。只看大小——工坊接口给的 `bytes_total` 和本地
+/// 文件一样大，就认为内容还是那一版；对不上（MOD 更新了、上次只下了一半）就重下。
+///
+/// 自建库是 `<id>/<id>.vpk`，游戏库平铺在 addons 根，所以两处都要看。
+/// `.part` 是没下完的半成品，不能算数。
+fn existing_download(mods_dir: &std::path::Path, id: &str, want: u64) -> bool {
+    if want == 0 {
+        return false;
+    }
+    let prefix = format!("{id}.");
+    let matches = |path: &std::path::Path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with(&prefix) && !n.ends_with(".part"))
+            .unwrap_or(false)
+            && std::fs::metadata(path)
+                .map(|m| m.is_file() && m.len() == want)
+                .unwrap_or(false)
+    };
+    for dir in [mods_dir.join(id), mods_dir.to_path_buf()] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if matches(&entry.path()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// 把一个合集作为「组」整体入队。
 ///
 /// 队列里只有**一条**组任务（`items` 里是多件物品），实际下载由它拆出来的子任务
@@ -973,26 +1008,56 @@ pub fn enqueue_group(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // 子任务：顺序入队，key 带上父任务前后缀，保证同一个物品在同一组里不撞
+    // 子任务：顺序入队，key 带上父任务前后缀，保证同一个物品在同一组里不撞。
+    // 库里已经有完整一份的直接标完成——组下载是用来补缺的，不是整组重下。
     let mut children_tasks = Vec::with_capacity(items.len());
+    let mut reused = 0;
     for (index, item) in items.iter().enumerate() {
+        if existing_download(&ctx.mods_dir, &item.workshop_id, item.bytes_total) {
+            if let Some(slot) = parent.items.get_mut(index) {
+                slot.status = "done".to_string();
+                reused += 1;
+            }
+            continue;
+        }
         let mut child = DownloadTask::new(&item.workshop_id, &ctx.entry.id, &ctx.entry.name);
         child.key = format!("{}-p{index}", parent.key);
         child.title = item.title.clone();
         child.thumb = item.thumb.clone();
         child.bytes_total = item.bytes_total;
         child.parent = Some(parent.key.clone());
-        children_tasks.push(child);
+        children_tasks.push((index, child));
     }
-    for (index, child) in children_tasks.iter().enumerate() {
-        if let Some(slot) = parent.items.get_mut(index) {
+    for (index, child) in &children_tasks {
+        if let Some(slot) = parent.items.get_mut(*index) {
             slot.task_key = Some(child.key.clone());
         }
+    }
+    if reused > 0 {
+        crate::logs::info(
+            "download",
+            format!("组「{name}」里有 {reused} 个文件库里已有，跳过下载"),
+        );
+    }
+
+    // 一件都不用下：组任务自己落定，别把壳扔进队列等一个永远不会来的子任务
+    if children_tasks.is_empty() {
+        parent.status = "done".to_string();
+        parent.percent = 100.0;
+        parent.bytes_done = parent.bytes_total;
+        parent.finished_at = Some(crate::l4d2::addons::now_millis());
+        parent.message = format!("{} 个文件库里已有，无需下载", parent.items.len());
+        state.downloads.push_child(parent.clone());
+        emit_task(app, &parent);
+        return Ok(EnqueueResult {
+            task: parent,
+            created: true,
+        });
     }
 
     // 父任务先进表，前端第一眼看到的就是「一个组任务」
     state.downloads.push_child(parent.clone());
-    for child in children_tasks {
+    for (_, child) in children_tasks {
         state.downloads.push_child(child);
     }
     emit_task(app, &parent);
@@ -1466,9 +1531,18 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
         return;
     }
 
-    let total: u64 = children.iter().map(|c| c.bytes_total).sum();
-    let done: u64 = children.iter().map(|c| c.bytes_done).sum();
-    let finished = children.iter().filter(|c| c.status == "done").count();
+    // 入队时就因为「库里已有」被标完成的子项没有对应子任务，统计时要一起算上，
+    // 否则 4 个文件里已有 1 个时会显示成 0/3，进度也从 0 起。
+    let reused: Vec<&DownloadItem> = parent
+        .items
+        .iter()
+        .filter(|i| i.task_key.is_none() && i.status == "done")
+        .collect();
+    let reused_bytes: u64 = reused.iter().map(|i| i.bytes_total).sum();
+
+    let total: u64 = children.iter().map(|c| c.bytes_total).sum::<u64>() + reused_bytes;
+    let done: u64 = children.iter().map(|c| c.bytes_done).sum::<u64>() + reused_bytes;
+    let finished = children.iter().filter(|c| c.status == "done").count() + reused.len();
     let failed = children
         .iter()
         .filter(|c| matches!(c.status.as_str(), "error" | "canceled"))
@@ -1505,7 +1579,7 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
             item.file = child.files.first().cloned();
             item.error = child.error.clone();
         }
-        task.message = format!("{finished}/{} 个文件完成", children.len());
+        task.message = format!("{finished}/{} 个文件完成", children.len() + reused.len());
         if settled {
             task.speed = 0;
             task.finished_at = Some(now_millis());

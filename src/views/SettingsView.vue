@@ -93,6 +93,8 @@ const {
   setDownloadThreads,
   downloadStrategy,
   setDownloadStrategy,
+  downloadBlockMb,
+  setDownloadBlock,
   maxConcurrentDownloads,
   setMaxConcurrentDownloads,
   verifyDownloads,
@@ -197,6 +199,9 @@ const {
 } = useUpdate();
 const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
 const THREAD_CHOICES = [1, 2, 4, 8, 16];
+
+/** 小块队列的块大小（MB） */
+const BLOCK_CHOICES = [1, 2, 4, 8, 16];
 
 /** 分片策略：队列（抗慢连接）/ 均分（每段一条线程） */
 const STRATEGIES = [
@@ -1819,6 +1824,27 @@ async function onLaunchGame() {
           </p>
         </div>
 
+        <div class="field" :class="{ muted: downloadStrategy !== 'queue' }">
+          <label class="label">小块大小</label>
+          <div class="threads">
+            <button
+              v-for="mb in BLOCK_CHOICES"
+              :key="mb"
+              class="thread-btn"
+              :class="{ active: downloadBlockMb === mb }"
+              :aria-pressed="downloadBlockMb === mb"
+              :disabled="downloadStrategy !== 'queue'"
+              @click="setDownloadBlock(mb)"
+            >
+              {{ mb }} MB
+            </button>
+          </div>
+          <p class="note">
+            小块队列每取一块下一次，块越小越不容易被一条慢连接拖住，但每块都要单独握手。
+            默认 8 MB。改完只影响之后开始的任务，正在跑的那条要「重试」才按新大小切。
+          </p>
+        </div>
+
         <div class="field">
           <label class="label">同时下载任务数</label>
           <div class="threads">
@@ -3023,6 +3049,17 @@ code.mono {
 .thread-btn:hover {
   border-color: var(--border-strong);
   color: var(--text);
+}
+
+/* 按线程均分时不切块，「小块大小」那组按钮跟着失效 */
+.field.muted .thread-btn:disabled,
+.thread-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.field.muted .thread-btn:disabled:hover {
+  border-color: var(--border);
+  color: var(--text-2);
 }
 
 .thread-btn.active {

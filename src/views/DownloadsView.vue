@@ -34,7 +34,8 @@ const {
   remove,
   clearFinished,
 } = useDownloads();
-const { openAddonsDir, activeLibrary, downloadViaProxy, proxy, setDownloadProxy } = useLibrary();
+const { openAddonsDir, activeLibrary, downloadViaProxy, proxy, setDownloadProxy, downloadStrategy } =
+  useLibrary();
 
 /**
  * 下载方式（直连 / 代理）。
@@ -365,6 +366,24 @@ function messageOf(task: DownloadTask): string {
   return MOVING_TEXT[itemStatus(moving)];
 }
 
+/**
+ * 进度行左边那句话。
+ *
+ * 下载中后端把「下载中 1.2 MB / 9.0 MB」整句写进 `message`；暂停时只把 message
+ * 换成「已暂停，进度已保留」，大小就跟着没了——任务上明明还挂着 bytesDone /
+ * bytesTotal。这里补回来，顺带去掉跟右侧重复的那半句：
+ * 「已暂停 · 18.2 MB / 285.8 MB」。
+ */
+function progressOf(task: DownloadTask): string {
+  if (task.status !== "paused") return messageOf(task);
+  const total = totalBytesOf(task);
+  if (!total) return messageOf(task);
+  // 分块任务用各块已落盘的字节更准：`bytesDone` 只是上一次 tick 的快照，要滞后一点
+  const chunked = task.chunks.reduce((sum, c) => sum + (c.done || 0), 0);
+  const done = Math.min(total, Math.max(doneBytesOf(task), chunked));
+  return `已暂停 · ${formatBytes(done)} / ${formatBytes(total)}`;
+}
+
 /** 状态 chip 的配色档：部分失败单独一档，别跟「全挂」用同一个红色 */
 function statusClass(task: DownloadTask): string {
   return isPartial(task) ? "partial" : task.status;
@@ -635,6 +654,72 @@ function chunkLen(c: ChunkProgress): number {
 function chunkPct(c: ChunkProgress, task: DownloadTask): number {
   if (task.status === "done" || c.status === "done") return 100;
   return Math.min(100, Math.max(0, (c.done / chunkLen(c)) * 100));
+}
+
+/**
+ * 分段条的悬停说明。
+ *
+ * 均分策略下「第几段」就是「第几条线程」；小块队列不是——块是抢着下的，
+ * 段只是为了不让进度条碎成几百格，按字节区间折出来的窗口。这里写成「段」，
+ * 免得有人对照着「线程 2 一动不动」去找问题。
+ */
+function chunkTitle(c: ChunkProgress): string {
+  const label = downloadStrategy.value === "segmented" ? `线程 ${c.index + 1}` : `第 ${c.index + 1} 段`;
+  const speed = c.speed ? ` · ${formatBytes(c.speed)}/s` : "";
+  return `${label} · ${formatBytes(c.done)} / ${formatBytes(chunkLen(c))}${speed}`;
+}
+
+/**
+ * 进度条上最多画多少格。
+ *
+ * 小块队列是一块一格，几个 GB 的整合包会有上百块：再细分下去每格只有两三像素，
+ * 看着像虚线，还会让浏览器每 180ms 重排上百个节点。超过就相邻合并，
+ * 合并后的格子仍然按文件顺序排列，观感还是「从前往后点亮」。
+ */
+const MAX_LANES = 48;
+
+interface Lane {
+  key: string;
+  pct: number;
+  status: string;
+  title: string;
+}
+
+function lanesOf(task: DownloadTask): Lane[] {
+  const chunks = task.chunks ?? [];
+  if (!chunks.length) return [];
+
+  // 均分策略：一块就是一条线程，原样画，tooltip 也说「线程」
+  if (downloadStrategy.value === "segmented") {
+    return chunks.map((c) => ({
+      key: `t${c.index}`,
+      pct: chunkPct(c, task),
+      status: c.status,
+      title: chunkTitle(c),
+    }));
+  }
+
+  const per = Math.ceil(chunks.length / MAX_LANES);
+  const lanes: Lane[] = [];
+  for (let i = 0; i < chunks.length; i += per) {
+    const group = chunks.slice(i, i + per);
+    const done = group.reduce((sum, c) => sum + c.done, 0);
+    const len = group.reduce((sum, c) => sum + chunkLen(c), 0);
+    const finished = task.status === "done" || group.every((c) => c.done >= chunkLen(c));
+    const running = !finished && done > 0;
+    const from = group[0].index + 1;
+    const to = group[group.length - 1].index + 1;
+    lanes.push({
+      key: `b${group[0].index}`,
+      pct: finished ? 100 : Math.min(100, (done / Math.max(1, len)) * 100),
+      status: finished ? "done" : running ? "running" : "waiting",
+      title:
+        per === 1
+          ? `第 ${from} 块 · ${formatBytes(done)} / ${formatBytes(len)}`
+          : `第 ${from}–${to} 块 · ${formatBytes(done)} / ${formatBytes(len)}`,
+    });
+  }
+  return lanes;
 }
 </script>
 
@@ -926,29 +1011,26 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
               :class="{
                 indeterminate: task.status === 'resolving',
                 segmented: hasChunks(task),
+                queue: hasChunks(task) && downloadStrategy !== 'segmented',
                 verifying: task.status === 'verifying',
               }"
             >
               <template v-if="hasChunks(task)">
                 <div
-                  v-for="c in task.chunks"
-                  :key="c.index"
+                  v-for="lane in lanesOf(task)"
+                  :key="lane.key"
                   class="chunk"
-                  :class="c.status"
-                  :title="`线程 ${c.index + 1} · ${formatBytes(c.done)} / ${formatBytes(chunkLen(c))}${c.speed ? ` · ${formatBytes(c.speed)}/s` : ''}`"
+                  :class="lane.status"
+                  :title="lane.title"
                 >
-                  <div
-                    class="chunk-fill"
-                    :class="c.status"
-                    :style="{ width: `${chunkPct(c, task)}%` }"
-                  />
+                  <div class="chunk-fill" :class="lane.status" :style="{ width: `${lane.pct}%` }" />
                 </div>
               </template>
               <div v-else class="track-fill" :style="{ width: `${percentOf(task)}%` }" />
             </div>
 
             <div class="progress-line">
-              <span class="progress-text">{{ messageOf(task) }}</span>
+              <span class="progress-text">{{ progressOf(task) }}</span>
               <!-- 速度和剩余时间并到这一行末尾：单独一行只放两三个数字，白占高度 -->
               <span v-if="speedOf(task)" class="progress-speed">
                 {{ formatBytes(speedOf(task)) }}/s · 剩余 {{ eta(task) }}
@@ -1951,12 +2033,16 @@ function chunkPct(c: ChunkProgress, task: DownloadTask): number {
 /* ---------- 多线程分段进度条 ----------
    一条进度条按线程数平分成 N 段，每段只填自己那一路的完成比例。
    段与段之间不留缝：整条底槽是连续的，各段只负责自己那截的填充，
-   圆角交给外层裁切，否则 4 段并排会切出 8 个半圆缺口，看着像断成几节。 */
+   圆角交给外层裁切，否则 4 段并排会切出 8 个半圆缺口，看着像断成几节。
+   小块队列是另一回事：一块一格、随队列往后推进，留 1px 缝才看得出「下一块开始了」。 */
 .track.segmented {
   display: flex;
   gap: 0;
   background: var(--fill);
   overflow: hidden;
+}
+.track.segmented.queue {
+  gap: 1px;
 }
 .chunk {
   flex: 1 1 0;

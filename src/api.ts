@@ -1351,6 +1351,10 @@ export const api = {
       mockApi.setDownloadStrategy(strategy),
     ),
 
+  /** 小块队列的块大小（MB）：1/2/4/8/16，默认 8 */
+  setDownloadBlock: (mb: number) =>
+    call<number>("download_block_set", { mb }, () => mockApi.setDownloadBlock(mb)),
+
   /** 同时下载几条任务（1~5），与单任务的分块线程数是两回事 */
   setDownloadConcurrency: (count: number) =>
     call<number>("download_concurrency_set", { count }, () =>

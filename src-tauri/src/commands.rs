@@ -1780,6 +1780,18 @@ pub fn download_strategy_set(state: State<'_, AppState>, strategy: String) -> Ap
     Ok(value)
 }
 
+/// 设置小块队列的块大小（MB）。只认 1/2/4/8/16，其它值回到默认 8。
+#[tauri::command]
+pub fn download_block_set(state: State<'_, AppState>, mb: u64) -> AppResult<u64> {
+    let value = if crate::settings::DOWNLOAD_BLOCK_CHOICES.contains(&mb) {
+        mb
+    } else {
+        crate::settings::DEFAULT_DOWNLOAD_BLOCK_MB
+    };
+    state.mutate_settings(|s| s.download_block_mb = value)?;
+    Ok(value)
+}
+
 /// 设置同时下载的任务数（1~5）。改完立刻生效，正在跑的任务不打断。
 #[tauri::command]
 pub fn download_concurrency_set(

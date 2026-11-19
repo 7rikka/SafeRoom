@@ -284,6 +284,9 @@ pub struct Settings {
     ///
     /// 存 String 不存 enum：枚举反序列化失败会让整份 Settings 落回 default。
     pub download_strategy: String,
+    /// 小块队列的块大小（MB）。只对 `queue` 策略有效：块越小，慢连接拖住的
+    /// 时间越短、进度条越细；但每块一次 HTTP 握手，太小反而会被请求开销吃掉。
+    pub download_block_mb: u64,
     /// 同时下载的任务数（队列里并行跑几条）。和 `download_threads` 是两个维度：
     /// 前者是「一条任务开几路连接」，后者是「同时跑几条任务」。
     pub max_concurrent_downloads: u32,
@@ -387,6 +390,7 @@ impl Default for Settings {
             workshop_relay: String::new(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
+            download_block_mb: DEFAULT_DOWNLOAD_BLOCK_MB,
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
             verify_downloads: true,
             download_via_proxy: true,
@@ -430,6 +434,11 @@ pub const DEFAULT_DOWNLOAD_STRATEGY: &str = "queue";
 
 /// 分片策略的白名单（认不出来的值一律当队列）。
 pub const DOWNLOAD_STRATEGIES: [&str; 2] = ["queue", "segmented"];
+
+/// 小块队列可选的块大小（MB）。
+pub const DOWNLOAD_BLOCK_CHOICES: [u64; 5] = [1, 2, 4, 8, 16];
+/// 默认 8 MB：4 线程时前 4 块正好 32 MB，进度条上一眼能看出几条连接在跑。
+pub const DEFAULT_DOWNLOAD_BLOCK_MB: u64 = 8;
 
 /// 同时下载的任务数。单条任务已经用多线程把带宽吃满，任务级并发主要是
 /// 让一堆小 MOD 不用一个个排队；开太多会互相抢带宽，所以上限给 5。
@@ -592,6 +601,16 @@ impl Settings {
     /// 并发下载数，越界的旧配置一律夹回安全范围。
     pub fn download_threads(&self) -> u32 {
         self.download_threads.clamp(1, MAX_DOWNLOAD_THREADS)
+    }
+
+    /// 小块大小（字节）。只认白名单里的值，手改配置写成 7 也回到默认 8。
+    pub fn download_block_bytes(&self) -> u64 {
+        let mb = if DOWNLOAD_BLOCK_CHOICES.contains(&self.download_block_mb) {
+            self.download_block_mb
+        } else {
+            DEFAULT_DOWNLOAD_BLOCK_MB
+        };
+        mb << 20
     }
 
     /// 同时下载的任务数，同样做一次夹取。

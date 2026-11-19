@@ -33,6 +33,8 @@ const activeId = ref<string | null>(null);
 const downloadThreads = ref<number>(4);
 /** 分片策略：queue = 小块队列（谁空谁取下一块），segmented = 按线程均分区间 */
 const downloadStrategy = ref<DownloadStrategy>("queue");
+/** 小块队列的块大小（MB）。默认 8，和设置页的按钮组一一对应 */
+const downloadBlockMb = ref(8);
 /** 同时下载几条任务（与 downloadThreads 是两个维度） */
 const maxConcurrentDownloads = ref<number>(2);
 /** 下载完成后校验 VPK */
@@ -273,6 +275,7 @@ export function useLibrary() {
       location.value = boot.location;
       downloadThreads.value = boot.settings.downloadThreads ?? 4;
       downloadStrategy.value = boot.settings.downloadStrategy ?? "queue";
+      downloadBlockMb.value = boot.settings.downloadBlockMb ?? 8;
       maxConcurrentDownloads.value = boot.settings.maxConcurrentDownloads ?? 2;
       verifyDownloads.value = boot.settings.verifyDownloads ?? true;
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
@@ -577,6 +580,21 @@ export function useLibrary() {
       toast.success(
         saved === "queue" ? "已改为小块队列（下完一块取下一块）" : "已改为按线程均分区间",
       );
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  async function setDownloadBlock(mb: number) {
+    try {
+      const saved = await api.setDownloadBlock(mb);
+      downloadBlockMb.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, downloadBlockMb: saved };
+      }
+      toast.success(`小块大小已改为 ${saved} MB`);
       return saved;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1326,6 +1344,8 @@ export function useLibrary() {
     downloadThreads,
     downloadStrategy,
     setDownloadStrategy,
+    downloadBlockMb,
+    setDownloadBlock,
     maxConcurrentDownloads,
     verifyDownloads,
     downloadViaProxy,
