@@ -285,10 +285,10 @@ pub async fn mods_scan(
         // 就显示「默认」、addonlist.txt 里也排不出来。扫完补全一次，全库就是 1..N。
         let names: Vec<String> = mods.iter().map(|m| m.file_name.clone()).collect();
         let mut order_changed = meta.complete_order(&names);
-        // 组的归属和文件夹不一样，没并进 MetaStore：组是「必须一起用」的整体，
+        // 合集的归属和文件夹不一样，没并进 MetaStore：合集是「必须一起用」的整体，
         // 单独一份 groups.json 管，扫描完按文件回填到条目上即可
         let groups = groups::GroupStore::load(&ctx.mods_dir).snapshot();
-        // 组内成员在顺序里必须挨着——补完位置后成员可能是按文件名散开的
+        // 合集内成员在顺序里必须挨着——补完位置后成员可能是按文件名散开的
         let blocks: Vec<Vec<String>> = groups.groups.iter().map(|g| g.members.clone()).collect();
         if !blocks.is_empty() && meta.coalesce_blocks(&blocks) {
             order_changed = true;
@@ -654,7 +654,7 @@ pub fn mods_reorder(
 
     let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
     meta.reorder(&order);
-    // 组必须连续加载：界面送来的顺序里成员可能被拆开了（比如在文件夹视图里
+    // 合集必须连续加载：界面送来的顺序里成员可能被拆开了（比如在文件夹视图里
     // 单独挪了其中一个），在这里统一并拢，块内顺序以 groups.json 为准
     meta.coalesce_blocks(&group_blocks(&ctx.mods_dir));
     let order = meta.sort_names(&order);
@@ -1556,10 +1556,15 @@ pub fn authors_fill(
 /* ---------------- 创意工坊 ---------------- */
 
 /// 解析工坊链接并拉取详情。合集返回子项清单，普通物品返回物品本身。
+///
+/// `library_id` 是界面上「下载到」选的那本库，只用来判断「这份文件在不在目标库里」。
+/// 不传就退回当前库——这个判断决定列表里标不标「已在库中」，认错库会让人以为
+/// 已经下好了（或者以为白下了）。
 #[tauri::command]
 pub async fn workshop_resolve(
     state: State<'_, AppState>,
     input: String,
+    library_id: Option<String>,
 ) -> AppResult<WorkshopLookup> {
     let id = workshop::parse_id(&input).ok_or_else(|| {
         AppError::InvalidPath(
@@ -1570,10 +1575,13 @@ pub async fn workshop_resolve(
     let settings = state.settings()?;
     // `workshop/` 是合集页、`sharedfiles/` 是单个物品页，先按网址给个提示，接口返回再校正
     let hint = workshop::link_kind(&input);
+    let target = library_id;
 
-    tauri::async_runtime::spawn_blocking(move || workshop::lookup(&id, hint, &settings))
-        .await
-        .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
+    tauri::async_runtime::spawn_blocking(move || {
+        workshop::lookup(&id, hint, &settings, target.as_deref())
+    })
+    .await
+    .map_err(|e| AppError::other(format!("请求任务异常: {e}")))?
 }
 
 /// 浏览工坊列表（排序 / 搜索 / 标签 / 分页），配了中转地址走 Worker，否则直连 Steam。
@@ -1635,10 +1643,10 @@ pub fn download_add(
     downloads::quick_add(&app, &workshop_id, library_id.as_deref(), title, thumb)
 }
 
-/// 把一个工坊合集当作「组」整体下载。
+/// 把一个工坊合集当作「合集」整体下载。
 ///
-/// 队列里只多一条组任务（显示文件数、总大小），实际下载由它拆出的子任务完成——
-/// 分包地图必须整组一起用，拆开单独下等于缺关卡。
+/// 队列里只多一条合集任务（显示文件数、总大小），实际下载由它拆出的子任务完成——
+/// 分包地图必须整个合集一起用，拆开单独下等于缺关卡。
 #[tauri::command]
 pub fn download_group_add(
     app: AppHandle,
@@ -1660,7 +1668,12 @@ pub fn download_group_add(
 
 #[tauri::command]
 pub fn download_list(state: State<'_, AppState>) -> AppResult<Vec<downloads::DownloadTask>> {
-    Ok(state.downloads.list())
+    let settings = state.settings()?;
+    let mut list = state.downloads.list();
+    // 历史记录里的「已完成」要按当前磁盘再核一遍：MOD 库里删掉文件之后
+    // 工坊页不该继续显示「已下载 · 已写入」
+    downloads::mark_presence(&settings, &mut list);
+    Ok(list)
 }
 
 #[tauri::command]
@@ -1678,7 +1691,7 @@ pub fn download_cancel(app: AppHandle, state: State<'_, AppState>, key: String) 
 pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
     let ok = state.downloads.retry(&key);
     if ok {
-        // 重试的若是组内子项，父组任务此刻刚被拉回 grouping —— 一起广播，
+        // 重试的若是合集内子项，父合集任务此刻刚被拉回 grouping —— 一起广播，
         // 否则界面要等这个子任务第一次进度回调才会把它从「已完成」挪回「进行中」
         let all = state.downloads.list();
         let parent = all.iter().find(|t| t.key == key).and_then(|t| t.parent.clone());
@@ -2256,14 +2269,14 @@ pub async fn mod_update_download(
     downloads::enqueue(&app, task)
 }
 
-/* ---------------- MOD 库「组」（几个 VPK 合起来才算一个 MOD） ---------------- */
+/* ---------------- MOD 库「合集」（几个 VPK 合起来才算一个 MOD） ---------------- */
 
-/// 组是**连续加载**的：成员在库内顺序里必须挨着。
+/// 合集是**连续加载**的：成员在库内顺序里必须挨着。
 ///
-/// 建组 / 加成员时成员是按各自老位置散在库里的（一个排第 3、一个排第 40），
+/// 建合集 / 加成员时成员是按各自老位置散在库里的（一个排第 3、一个排第 40），
 /// 不并拢的话写进 `addonlist.txt` 就是「这张地图的 part1 和 part2 之间隔着十几个
-/// 武器 MOD」。这里把成员收拢到组里第一个成员的位置，块内顺序以 `groups.json`
-/// 为准（那才是用户调的组内顺序）。
+/// 武器 MOD」。这里把成员收拢到合集里第一个成员的位置，块内顺序以 `groups.json`
+/// 为准（那才是用户调的合集内顺序）。
 fn coalesce_group_order(mods_dir: &std::path::Path) {
     let blocks = group_blocks(mods_dir);
     if blocks.is_empty() {
@@ -2271,12 +2284,12 @@ fn coalesce_group_order(mods_dir: &std::path::Path) {
     }
     let mut meta = MetaStore::load(mods_dir);
     if meta.coalesce_blocks(&blocks) {
-        // 顺序只是「摆法」，写盘失败不该让建组失败
+        // 顺序只是「摆法」，写盘失败不该让建合集失败
         let _ = meta.save();
     }
 }
 
-/// 每个组的成员列表（`groups.json` 里的顺序，也就是组内加载顺序）。
+/// 每个合集的成员列表（`groups.json` 里的顺序，也就是合集内加载顺序）。
 fn group_blocks(mods_dir: &std::path::Path) -> Vec<Vec<String>> {
     groups::GroupStore::load(mods_dir)
         .snapshot()
@@ -2286,7 +2299,7 @@ fn group_blocks(mods_dir: &std::path::Path) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// 读取库里的组。
+/// 读取库里的合集。
 #[tauri::command]
 pub fn groups_load(
     state: State<'_, AppState>,
@@ -2297,7 +2310,7 @@ pub fn groups_load(
     Ok(groups::GroupStore::load(&ctx.mods_dir).snapshot())
 }
 
-/// 建组。`files` 里已在别的组的会自动被摘走（一个 VPK 只属于一个组）。
+/// 建合集。`files` 里已在别的合集的会自动被摘走（一个 VPK 只属于一个合集）。
 #[tauri::command]
 pub fn group_create(
     state: State<'_, AppState>,
@@ -2315,7 +2328,7 @@ pub fn group_create(
     coalesce_group_order(&ctx.mods_dir);
     logs::cmd(
         "groups",
-        format!("新建组《{}》· {} 个文件", created.name, created.members.len()),
+        format!("新建合集《{}》· {} 个文件", created.name, created.members.len()),
     );
     Ok(store.snapshot())
 }
@@ -2335,7 +2348,7 @@ pub fn group_rename(
     Ok(store.snapshot())
 }
 
-/// 解散组：只删记录，库里的 vpk 一个都不动。
+/// 解散合集：只删记录，库里的 vpk 一个都不动。
 #[tauri::command]
 pub fn group_delete(
     state: State<'_, AppState>,
@@ -2349,12 +2362,12 @@ pub fn group_delete(
     store.save()?;
     logs::cmd(
         "groups",
-        format!("解散组 {id}，{released} 个文件恢复独立（文件未删除）"),
+        format!("解散合集 {id}，{released} 个文件恢复独立（文件未删除）"),
     );
     Ok(store.snapshot())
 }
 
-/// 往组里加成员（已在组里的跳过）。
+/// 往合集里加成员（已在合集里的跳过）。
 #[tauri::command]
 pub fn group_add_members(
     state: State<'_, AppState>,
@@ -2369,12 +2382,12 @@ pub fn group_add_members(
     if added > 0 {
         store.save()?;
         coalesce_group_order(&ctx.mods_dir);
-        logs::cmd("groups", format!("组 {id} 加入 {added} 个文件"));
+        logs::cmd("groups", format!("合集 {id} 加入 {added} 个文件"));
     }
     Ok(store.snapshot())
 }
 
-/// 把成员移出组（组空了会自动解散）。
+/// 把成员移出合集（合集空了会自动解散）。
 #[tauri::command]
 pub fn group_remove_members(
     state: State<'_, AppState>,
@@ -2410,7 +2423,7 @@ pub fn group_set_members(
 /// 算 sha1 并写进 `<MOD 目录>/meta.json` 缓存。
 ///
 /// 全库扫描时不算哈希（读整份 VPK 太慢，几百毫秒的扫描会变成几秒），
-/// 只有真的要展示时才补：打开组详情、检查更新、比对两份文件是不是同一内容。
+/// 只有真的要展示时才补：打开合集详情、检查更新、比对两份文件是不是同一内容。
 #[tauri::command]
 pub async fn mods_sha1(
     state: State<'_, AppState>,
@@ -2419,7 +2432,7 @@ pub async fn mods_sha1(
 ) -> AppResult<Vec<Sha1Result>> {
     let settings = state.settings()?;
     // 必须扔到阻塞线程池：算 sha1 要读完整个 VPK，几 GB 的整合包能读好几秒，
-    // 同步命令跑在主线程上就是「点开组、界面直接僵住」
+    // 同步命令跑在主线程上就是「点开合集、界面直接僵住」
     tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<Sha1Result>> {
     let ctx = libraries::open(&settings, library_id.as_deref())?;
     let mut out = Vec::with_capacity(files.len());
@@ -2435,22 +2448,36 @@ pub async fn mods_sha1(
                 continue;
             }
         };
-        let outcome = addons::file_sha1(&path).and_then(|sha1| {
-            // 顺手把缓存写回去，下次扫描直接用
-            let bytes = std::fs::metadata(&path).ok();
-            let size = bytes.as_ref().map(|m| m.len());
-            let mtime = bytes
-                .as_ref()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64);
-            let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
-            meta.sha1 = Some(sha1.clone());
-            meta.sha1_size = size;
-            meta.sha1_mtime = mtime;
-            addons::write_folder_meta(&path, &meta)?;
-            Ok(sha1)
+        // 先看 meta.json 里的缓存：下载时已经算过一遍（`docs` 见 downloads.rs 收尾那段），
+        // 大小和修改时间都对得上就直接用——合集详情一展开就显示，不用再读一遍整个 vpk。
+        let (cached_size, cached_mtime) = addons::file_stamp(&path);
+        let cached = addons::read_folder_meta(&path).and_then(|m| match (m.sha1, m.sha1_size, m.sha1_mtime) {
+            (Some(hash), Some(size), Some(mtime))
+                if !hash.is_empty() && size == cached_size && mtime == cached_mtime =>
+            {
+                Some(hash)
+            }
+            _ => None,
         });
+        let outcome = match cached {
+            Some(hash) => Ok(hash),
+            None => addons::file_sha1(&path).and_then(|sha1| {
+                // 顺手把缓存写回去，下次直接用
+                let bytes = std::fs::metadata(&path).ok();
+                let size = bytes.as_ref().map(|m| m.len());
+                let mtime = bytes
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64);
+                let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+                meta.sha1 = Some(sha1.clone());
+                meta.sha1_size = size;
+                meta.sha1_mtime = mtime;
+                addons::write_folder_meta(&path, &meta)?;
+                Ok(sha1)
+            }),
+        };
         match outcome {
             Ok(sha1) => out.push(Sha1Result {
                 file,
@@ -2748,12 +2775,12 @@ pub fn mod_delete(
         let _ = folders.save();
     }
 
-    // 第六步：把它从组里摘掉。分包地图少了某一 Part 整组已经不完整了，但组本身
+    // 第六步：把它从合集里摘掉。分包地图少了某一 Part 整个合集已经不完整了，但合集本身
     // 只要还有别的成员就留着——用户自己决定是补下那个文件还是解散（全摘空才自动解散）
     let mut groups = groups::GroupStore::load(&ctx.mods_dir);
     groups.forget(&file_name);
     if let Err(e) = groups.save() {
-        logs::warn("groups", format!("删除 MOD 后清理组归属失败：{e}"));
+        logs::warn("groups", format!("删除 MOD 后清理合集归属失败：{e}"));
     }
 
     logs::cmd(
@@ -2772,6 +2799,168 @@ pub fn mod_delete(
     let (mut mods, _) = scan_library(&ctx);
     MetaStore::load(&ctx.mods_dir).apply(&mut mods);
     Ok(mods)
+}
+
+/// 批量删除的结果：删完的库列表 + 哪些没删掉（以及原因）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteManyResult {
+    /// 删除后重新扫出来的库列表，前端直接拿去替换
+    pub mods: Vec<ModEntry>,
+    pub deleted: usize,
+    /// 没删掉的，一条一句「文件名：原因」
+    pub failed: Vec<String>,
+    /// 这轮是彻底删除（`false` = 移入回收站）
+    pub permanent: bool,
+}
+
+/// 批量删除 MOD。
+///
+/// `permanent` 为真时**不进回收站**，直接删文件，删掉就找不回来了（界面上必须
+/// 二次确认）；为假时和单个删除一样丢进系统回收站。
+///
+/// 删不掉的（文件被别的程序占着、路径不合法）收集进 `failed` 里，**不回滚整批**：
+/// 勾了 20 个，删掉 19 个也比一个都不动强。元数据（启停状态 / mods.json / 清单 /
+/// 文件夹 / 合集归属）最后统一收尾一次，不用每个文件都落一遍盘。
+#[tauri::command]
+pub fn mod_delete_many(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    files: Vec<String>,
+    permanent: bool,
+) -> AppResult<DeleteManyResult> {
+    let settings = state.settings()?;
+    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+
+    if state.downloads.has_active_in(&ctx.entry.id) {
+        return Err(AppError::other(format!(
+            "「{}」里还有 MOD 正在下载，请等下载完成后再删除",
+            ctx.entry.name
+        )));
+    }
+
+    let mut deleted: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for file in &files {
+        let path = match addons::resolve_inside(&ctx.mods_dir, file) {
+            Ok(path) => path,
+            Err(err) => {
+                failed.push(format!("{file}：{err}"));
+                continue;
+            }
+        };
+        if !path.exists() {
+            failed.push(format!("{file}：文件不存在"));
+            continue;
+        }
+        let outcome = if permanent {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())
+        } else {
+            trash::delete(&path).map_err(|e| e.to_string())
+        };
+        match outcome {
+            Ok(()) => {
+                if permanent {
+                    // 彻底删除才顺带清空那个 MOD 自己的文件夹（封面、meta.json）：
+                    // 回收站模式下这些东西用户可能还想找回，不动
+                    tidy_mod_dir(&ctx.mods_dir, &path);
+                }
+                deleted.push(file.clone());
+            }
+            Err(err) => failed.push(format!(
+                "{file}：{err}{}",
+                if permanent {
+                    ""
+                } else {
+                    "（可以改用「彻底删除」再试）"
+                }
+            )),
+        }
+    }
+
+    if !deleted.is_empty() {
+        for file in &deleted {
+            ctx.enabled.remove(file);
+        }
+        if let Err(e) = ctx.enabled.save() {
+            logs::warn("mods", format!("批量删除后清理启停状态失败：{e}"));
+        }
+
+        let mut meta = MetaStore::load(&ctx.mods_dir);
+        let mut lists = lists::ListStore::load(&ctx.mods_dir);
+        let mut folders = folders::FolderStore::load(&ctx.mods_dir);
+        let mut groups = groups::GroupStore::load(&ctx.mods_dir);
+        let mut touched = 0usize;
+        for file in &deleted {
+            meta.remove(file);
+            touched += lists.remove_mod_everywhere(file);
+            folders.forget(file);
+            groups.forget(file);
+        }
+        meta.save()?;
+        lists.save()?;
+        if let Err(e) = folders.save() {
+            logs::warn("mods", format!("批量删除后清理文件夹归属失败：{e}"));
+        }
+        if let Err(e) = groups.save() {
+            logs::warn("groups", format!("批量删除后清理合集归属失败：{e}"));
+        }
+
+        logs::cmd(
+            "mods",
+            format!(
+                "批量删除 {} 个 MOD（{}，{} 个失败{}）",
+                deleted.len(),
+                if permanent { "彻底删除" } else { "已移入回收站" },
+                failed.len(),
+                if touched > 0 {
+                    format!("，从 {touched} 个清单移除引用")
+                } else {
+                    String::new()
+                }
+            ),
+        );
+    }
+
+    let (mut mods, _) = scan_library(&ctx);
+    MetaStore::load(&ctx.mods_dir).apply(&mut mods);
+    Ok(DeleteManyResult {
+        mods,
+        deleted: deleted.len(),
+        failed,
+        permanent,
+    })
+}
+
+/// 彻底删除后，把该 MOD 独占的文件夹里剩下的封面 / meta.json 一并清掉。
+///
+/// 只在「目录里剩下的都是它自己的东西」时才动手：用户往 MOD 文件夹里放了
+/// 别的东西（截图、补丁）就整目录保留，绝不连带删除。
+fn tidy_mod_dir(mods_dir: &Path, vpk: &Path) {
+    let Some(dir) = vpk.parent() else { return };
+    if dir == mods_dir {
+        // 平铺布局（游戏库 / 早期自建库）：目录就是库根，绝不动
+        return;
+    }
+    let Some(name) = dir.file_name() else { return };
+    let id = name.to_string_lossy().to_string();
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let entries: Vec<_> = entries.flatten().collect();
+    let owned = |name: &str| {
+        name.eq_ignore_ascii_case("meta.json")
+            || name.to_ascii_lowercase().starts_with(&format!("{}.", id.to_ascii_lowercase()))
+            || name.to_ascii_lowercase().starts_with("addonimage.")
+    };
+    if !entries
+        .iter()
+        .all(|e| owned(&e.file_name().to_string_lossy()))
+    {
+        return;
+    }
+    for entry in entries {
+        let _ = std::fs::remove_file(entry.path());
+    }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /* ---------------- 在线更新 ---------------- */
@@ -3213,7 +3402,7 @@ pub fn debug_caches(app: AppHandle, state: State<'_, AppState>) -> AppResult<Cac
     );
     probe(
         "groups",
-        "多版本组",
+        "多版本合集",
         "同一个 MOD 的不同版本之间的从属关系",
         lib_state.as_ref().map(|d| d.join("groups.json")),
         &["groups"],
@@ -3378,7 +3567,7 @@ pub async fn mods_backfill_titles(
                 );
                 break;
             }
-            match workshop::fetch(&id, &settings) {
+            match workshop::fetch(&id, &settings, None) {
                 Ok(item) => {
                     let title = item.title.trim().to_string();
                     if !title.is_empty() {

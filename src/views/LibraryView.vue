@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "@/api";
 import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
@@ -63,6 +63,7 @@ const {
   reorder,
   saveOrder,
   deleteMod,
+  deleteMods,
   setTagFilter,
   displayTitle,
   toggle,
@@ -169,7 +170,7 @@ const activeFolderName = computed(
   () => folders.value.find((f) => f.id === activeFolder.value)?.name ?? null,
 );
 
-/** 既没进文件夹、也没进组的 MOD 数（顶部分类条的「未归类」计数） */
+/** 既没进文件夹、也没进合集的 MOD 数（顶部分类条的「未归类」计数） */
 const looseCount = computed(
   () =>
     mods.value.filter((m) => !folderIdOf(m.fileName) && !groupIdOf(m.fileName)).length,
@@ -195,8 +196,8 @@ const folderSizes = computed<Record<string, number>>(() => {
 const shownMods = computed(() => {
   const list = visibleMods.value;
   if (activeFolder.value) return list.filter((m) => folderIdOf(m.fileName) === activeFolder.value);
-  // 根视图摘掉「归进文件夹的」和「属于某个组的」：一个文件只在一处出现，
-  // 拖进文件夹/组里就从列表里消失。组的成员在组行展开后的明细里看（仍然是
+  // 根视图摘掉「归进文件夹的」和「属于某个合集的」：一个文件只在一处出现，
+  // 拖进文件夹/合集里就从列表里消失。合集的成员在合集行展开后的明细里看（仍然是
   // 可点开详情、可单独启停的），列表里再来一份只会让人以为它们是独立的 MOD。
   return list.filter((m) => !folderIdOf(m.fileName) && !groupIdOf(m.fileName));
 });
@@ -210,9 +211,9 @@ function openFolder(id: string | null) {
 const listFolders = computed(() => (activeFolder.value ? [] : folders.value));
 
 /**
- * 组在加载顺序里的位次（0 起）：成员连续，取最靠前的那个 rank。
+ * 合集在加载顺序里的位次（0 起）：成员连续，取最靠前的那个 rank。
  *
- * 组在 `mods.json` 里没有自己的一条记录，它占的位置就是成员占的那几个。
+ * 合集在 `mods.json` 里没有自己的一条记录，它占的位置就是成员占的那几个。
  */
 function groupLoadRank(group: ModGroup): number | null {
   let min: number | null = null;
@@ -224,10 +225,10 @@ function groupLoadRank(group: ModGroup): number | null {
   return min;
 }
 
-/** 组同理：进了某个文件夹只看那一类，不再把组混进来 */
+/** 合集同理：进了某个文件夹只看那一类，不再把合集混进来 */
 const listGroups = computed(() => {
   if (activeFolder.value) return [];
-  // 组也排在加载顺序里：列表顶部的这几个组按各自的位次排，而不是按建组先后
+  // 合集也排在加载顺序里：列表顶部的这几个合集按各自的位次排，而不是按建合集先后
   return [...groups.value].sort((a, b) => {
     const left = groupLoadRank(a) ?? Number.MAX_SAFE_INTEGER;
     const right = groupLoadRank(b) ?? Number.MAX_SAFE_INTEGER;
@@ -266,14 +267,14 @@ async function onDeleteFolder(folder: ModFolder) {
   if (activeFolder.value === folder.id) openFolder(null);
 }
 
-/* ---------------- 库内组（几个 VPK 合起来才算一个 MOD） ---------------- */
+/* ---------------- 库内合集（几个 VPK 合起来才算一个 MOD） ---------------- */
 
 /** 与后端一致的比对键 */
 function keyOf(fileName: string): string {
   return fileName.replace(/\\/g, "/").toLowerCase();
 }
 
-/** 当前展开着的组 id（可以同时展开多个，方便对比两组的内容） */
+/** 当前展开着的合集 id（可以同时展开多个，方便对比两个合集的内容） */
 const expandedGroups = ref<string[]>([]);
 /** 已经算出来的 sha1（fileName → hash）。算过的就留着，不随展开收起丢失 */
 const sha1Map = ref<Record<string, string>>({});
@@ -281,10 +282,10 @@ const sha1Map = ref<Record<string, string>>({});
 const computingSha1 = ref(false);
 
 /**
- * 组 id → 成员条目，顺序按组里记的加载顺序。
+ * 合集 id → 成员条目，顺序按合集里记的加载顺序。
  *
- * 库里已经删掉的文件会从组里「消失」但 id 还留在 members 里——这里跳过它们，
- * 组行用 `members.length` 和 `group.members.length` 的差算出「几个已丢失」。
+ * 库里已经删掉的文件会从合集里「消失」但 id 还留在 members 里——这里跳过它们，
+ * 合集行用 `members.length` 和 `group.members.length` 的差算出「几个已丢失」。
  */
 const groupMembers = computed<Record<string, ModEntry[]>>(() => {
   const byFile = new Map(mods.value.map((m) => [keyOf(m.fileName), m]));
@@ -297,7 +298,7 @@ const groupMembers = computed<Record<string, ModEntry[]>>(() => {
   return map;
 });
 
-/** 每个组在库里占多少字节 */
+/** 每个合集在库里占多少字节 */
 const groupSizes = computed<Record<string, number>>(() => {
   const map: Record<string, number> = {};
   for (const [id, members] of Object.entries(groupMembers.value)) {
@@ -307,31 +308,31 @@ const groupSizes = computed<Record<string, number>>(() => {
 });
 
 /**
- * 加载顺序里的一块：**组是一整块**，单个 MOD 也是一块。
+ * 加载顺序里的一块：**合集是一整块**，单个 MOD 也是一块。
  *
- * 组不能拆着挪——几个 VPK 合起来才算一个 MOD（分包地图就是这样），成员在加载
- * 顺序里必须挨着。所以组行和 MOD 行在这张表里是同一种「块」，只是块里装了
+ * 合集不能拆着挪——几个 VPK 合起来才算一个 MOD（分包地图就是这样），成员在加载
+ * 顺序里必须挨着。所以合集行和 MOD 行在这张表里是同一种「块」，只是块里装了
  * 一个文件还是几个文件。
  */
 type OrderBlock = {
-  /** `g:<组 id>` 或 fileName */
+  /** `g:<合集 id>` 或 fileName */
   key: string;
   kind: "group" | "mod";
-  /** 摊平后的文件名（组 = 成员，MOD = 自己），调顺序时按这个写回 */
+  /** 摊平后的文件名（合集 = 成员，MOD = 自己），调顺序时按这个写回 */
   files: string[];
 };
 
 /**
  * 优先级序列（只在「按加载顺序」排序时有意义，`shownMods` 那时已经按 rank 排好）。
  *
- * 组的成员可能散在库里的各处（建组之前各排各的），这里在显示上把它们收拢到
- * 组里排最前的那个成员的位置——和写盘时后端的收拢规则一致，两边不会打架。
+ * 合集的成员可能散在库里的各处（建合集之前各排各的），这里在显示上把它们收拢到
+ * 合集里排最前的那个成员的位置——和写盘时后端的收拢规则一致，两边不会打架。
  *
  * `files` 只算**当前视图里看得到的**成员：`reorderVisible` 是按「可见行的槽位」
  * 回填的，塞进看不见的文件会直接让它判定失败、整次调序被静默丢掉。
  */
 const orderBlocks = computed<OrderBlock[]>(() => {
-  // 文件夹视图里不列组：成员就是普通行，各自调各自的位置
+  // 文件夹视图里不列合集：成员就是普通行，各自调各自的位置
   if (activeFolder.value) {
     return shownMods.value.map<OrderBlock>((mod) => ({
       key: mod.fileName,
@@ -339,7 +340,7 @@ const orderBlocks = computed<OrderBlock[]>(() => {
       files: [mod.fileName],
     }));
   }
-  // 组的成员不在根列表里（`shownMods` 摘掉了），所以这里从 `visibleMods` 走：
+  // 合集的成员不在根列表里（`shownMods` 摘掉了），所以这里从 `visibleMods` 走：
   // 它按 rank 排好了、也还留着成员，正好用来判断「这一块该落哪」
   const groupOfFile = new Map<string, ModGroup>();
   for (const group of groups.value) {
@@ -358,7 +359,7 @@ const orderBlocks = computed<OrderBlock[]>(() => {
     if (folderIdOf(mod.fileName)) continue;
     blocks.push({ key: mod.fileName, kind: "mod", files: [mod.fileName] });
   }
-  // 成员全被归进文件夹的组：还要露一行，不然这个组在列表里凭空消失
+  // 成员全被归进文件夹的合集：还要露一行，不然这个合集在列表里凭空消失
   for (const group of groups.value) {
     if (done.has(group.id)) continue;
     blocks.push({ key: `g:${group.id}`, kind: "group", files: group.members.slice() });
@@ -370,10 +371,10 @@ const orderBlocks = computed<OrderBlock[]>(() => {
 const orderKeys = computed(() => orderBlocks.value.map((block) => block.key));
 
 /**
- * 组归属同步到扫描结果上。
+ * 合集归属同步到扫描结果上。
  *
- * 后端只在扫描时填 `groupId`，而新建组 / 加入组不会重新扫库；不同步的话
- * 「组」标签要等下次扫描才出现，用户刚拖进去会以为没生效。
+ * 后端只在扫描时填 `groupId`，而新建合集 / 加入合集不会重新扫库；不同步的话
+ * 「合集」标签要等下次扫描才出现，用户刚拖进去会以为没生效。
  */
 watch(
   groups,
@@ -414,16 +415,33 @@ async function toggleGroup(id: string) {
   }
 }
 
-/** 建组：没选中就直接说清楚，别弹一个空组的输入框 */
+/** 这批文件里有几个已经归了合集 */
+function groupedIn(files: string[]): number {
+  return files.filter((file) => !!groupIdOf(file)).length;
+}
+
+/**
+ * 选中的这批里含「已在合集里的文件」。
+ *
+ * 选中一个合集 = 把合集里那几个文件一起选上，它们都带着 groupId。这时候建合集没有意义：
+ * 成员已经属于别的合集，新建出来的只会是个空合集。合集不能再套合集，要挪就先从原合集里移出来。
+ */
+const selectionGrouped = computed(() => groupedIn(selected.value) > 0);
+
+/** 建合集：没选中就直接说清楚，别弹一个空合集的输入框 */
 async function onNewGroup(files?: string[]): Promise<ModGroup | null> {
   const list = files ?? selected.value;
   if (!list.length) {
-    toast.info("先选中要放进组的 MOD（Ctrl 多选），再建组");
+    toast.info("先选中要放进合集的 MOD（Ctrl 多选），再建合集");
+    return null;
+  }
+  if (groupedIn(list)) {
+    toast.info("选中的里有已在合集中的文件：合集不能再套合集，先从原来的合集里移出来");
     return null;
   }
   const name = await promptText({
-    title: `新建组 · ${list.length} 个文件`,
-    label: "组名",
+    title: `新建合集 · ${list.length} 个文件`,
+    label: "合集名",
     placeholder: "例如：死亡中心（3 部分）",
     maxLength: 40,
   });
@@ -434,7 +452,7 @@ async function onNewGroup(files?: string[]): Promise<ModGroup | null> {
 }
 
 async function onRenameGroup(group: ModGroup) {
-  const name = await promptText({ title: "重命名组", value: group.name, maxLength: 40 });
+  const name = await promptText({ title: "重命名合集", value: group.name, maxLength: 40 });
   if (!name || name === group.name) return;
   await renameGroup(group.id, name);
 }
@@ -442,7 +460,7 @@ async function onRenameGroup(group: ModGroup) {
 async function onDeleteGroup(group: ModGroup) {
   const count = group.members.length;
   const ok = await ask({
-    title: `解散组「${group.name}」？`,
+    title: `解散合集「${group.name}」？`,
     message: `${count} 个文件会恢复成独立的 MOD。`,
     detail: "只是取消「它们是一套」的记录，库里的 vpk 文件一个都不会动。",
     confirmText: "解散",
@@ -530,7 +548,7 @@ async function updateOne(row: ModUpdate) {
   }
 }
 
-/** 组右键菜单：展开、加入清单、重命名、解散 */
+/** 合集右键菜单：展开、加入清单、重命名、解散 */
 function openGroupMenu(group: ModGroup, event: MouseEvent) {
   event.preventDefault();
   const members = groupMembers.value[group.id] ?? [];
@@ -552,7 +570,7 @@ function openGroupMenu(group: ModGroup, event: MouseEvent) {
     { key: "g-rename", label: "重命名", icon: "pencil", action: () => void onRenameGroup(group) },
     {
       key: "g-delete",
-      label: "解散组",
+      label: "解散合集",
       icon: "trash",
       danger: true,
       action: () => void onDeleteGroup(group),
@@ -561,7 +579,7 @@ function openGroupMenu(group: ModGroup, event: MouseEvent) {
   menu.value = { x: event.clientX, y: event.clientY, items };
 }
 
-/** 右键「加入组」：已有组建成员，或现场用选中的这批新建一个 */
+/** 右键「加入合集」：已有合集就往里加成员，或现场用选中的这批新建一个 */
 function groupItems(targets: ModEntry[]): ContextMenuItem[] {
   const files = targets.map((m) => m.fileName);
   const items: ContextMenuItem[] = [];
@@ -576,12 +594,13 @@ function groupItems(targets: ModEntry[]): ContextMenuItem[] {
       action: () => addToGroup(group.id, files),
     });
   }
-  if (!items.length) items.push({ key: "grp-none", label: "还没有组", disabled: true });
+  if (!items.length) items.push({ key: "grp-none", label: "还没有合集", disabled: true });
   items.push({ key: "grp-div", divider: true, label: "" });
   items.push({
     key: "grp-new",
-    label: "新建组…",
+    label: "新建合集…",
     icon: "plus",
+    disabled: groupedIn(files) > 0,
     action: () => void onNewGroup(files),
   });
   return items;
@@ -614,11 +633,11 @@ function onFolderDragOver(id: string | null, event: DragEvent) {
 }
 
 /**
- * 把 MOD 拖到某个组上：加进这个组。
+ * 把 MOD 拖到某个合集上：加进这个合集。
  *
- * 组和文件夹不是一回事——文件夹只是标签，组是「这几个 VPK 必须一起用」。所以拖进
- * 组之后成员会从列表里消失、只在组里出现（一个文件只属于一个组，重复拖会自动从
- * 原组摘走，后端 detach 管这个）。
+ * 合集和文件夹不是一回事——文件夹只是标签，合集是「这几个 VPK 必须一起用」。所以拖进
+ * 合集之后成员会从列表里消失、只在合集里出现（一个文件只属于一个合集，重复拖会自动从
+ * 原合集摘走，后端 detach 管这个）。
  */
 async function onGroupDrop(group: ModGroup, event: DragEvent) {
   if (!allowDrop(event)) return;
@@ -836,7 +855,7 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
     },
     { key: "d1", divider: true, label: "" },
     { key: "move", label: withCount("移动到文件夹"), icon: "folder", children: folderItems(targets) },
-    { key: "group", label: withCount("加入组"), icon: "package", children: groupItems(targets) },
+    { key: "group", label: withCount("加入合集"), icon: "package", children: groupItems(targets) },
     { key: "list", label: withCount("添加到清单"), icon: "list", children: listItems(targets) },
     { key: "d2", divider: true, label: "" },
     {
@@ -844,8 +863,22 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
       label: withCount("删除"),
       icon: "trash",
       danger: true,
-      disabled: n !== 1,
-      action: () => onDelete(mod),
+      // 两种删法：回收站留着后路，彻底删除腾空间，都得自己选
+      children: [
+        {
+          key: "delete-trash",
+          label: "移入回收站",
+          hint: "可找回",
+          action: () => void deleteFiles(deleteNames(targets), false),
+        },
+        {
+          key: "delete-forever",
+          label: "彻底删除",
+          hint: "不可恢复",
+          danger: true,
+          action: () => void deleteFiles(deleteNames(targets), true),
+        },
+      ],
     },
   ];
   menu.value = { x: event.clientX, y: event.clientY, items };
@@ -895,8 +928,29 @@ const filters = computed(() => [
   { key: "disabled" as FilterKey, label: "已禁用", count: disabledCount.value },
 ]);
 
+/**
+ * 扫描慢到值得说一声。
+ *
+ * 小库两毫秒就扫完，进度条、列表变暗、「正在扫描…」这些提示连一帧都占不满，
+ * 点了「重新扫描」只看见画面闪一下——比不提示还吵。所以延迟 150ms 才显形：
+ * 真正的长扫描（几千个文件）照样看得见进度，快扫则安静地过去。
+ */
+const scanSlow = ref(false);
+let scanSlowTimer = 0;
+
+watch(scanning, (on) => {
+  window.clearTimeout(scanSlowTimer);
+  if (!on) {
+    scanSlow.value = false;
+    return;
+  }
+  scanSlowTimer = window.setTimeout(() => (scanSlow.value = true), 150);
+});
+
+onBeforeUnmount(() => window.clearTimeout(scanSlowTimer));
+
 const summary = computed(() => {
-  if (firstLoad.value || scanning.value) {
+  if (firstLoad.value || scanSlow.value) {
     const progress = scanProgress.value;
     // 带数字：几千个文件的库首次扫描要十几秒，只转圈会被当成程序卡死
     return progress && progress.total > 0
@@ -933,7 +987,7 @@ const libraryPath = computed(() => activeLibrary.value?.path ?? "");
 const orderEditing = ref(false);
 /** 优先级编辑模式 = 已显式进入编辑 + 表格视图（卡片没有行可上下移动） */
 const priorityMode = computed(() => orderEditing.value && viewMode.value === "list");
-/** 当前排序就是按加载顺序（只读）：行序按块序列交错，组也要站在真实位次上 */
+/** 当前排序就是按加载顺序（只读）：行序按块序列交错，合集也要站在真实位次上 */
 const sortedByPriority = computed(() => sort.value === "priority");
 
 /** 标签 → 数量，给筛选浮层显示命中数；统计当前选中的那套标签 */
@@ -1050,9 +1104,9 @@ async function reorderVisible(names: string[]) {
 }
 
 /**
- * 上移 / 下移**一块**（单个 MOD 或整组）。
+ * 上移 / 下移**一块**（单个 MOD 或整个合集）。
  *
- * 传 key 不传 ModEntry：组要整块挪，它是顺序里的一个条目而不是几个成员。
+ * 传 key 不传 ModEntry：合集要整块挪，它是顺序里的一个条目而不是几个成员。
  */
 async function moveBlock(key: string, delta: number) {
   const blocks = orderBlocks.value.slice();
@@ -1109,17 +1163,17 @@ async function saveCurrentOrder() {
 }
 
 /** 拖拽结果：表格给的已经是可见顺序，未筛选时它就是整库顺序 */
-/** 拖拽后是一串块 key（组占一格），摊平成文件名再写盘 */
+/** 拖拽后是一串块 key（合集占一格），摊平成文件名再写盘 */
 async function onReorderKeys(keys: string[]) {
   const filesOf = new Map(orderBlocks.value.map((block) => [block.key, block.files]));
   await reorderVisible(keys.flatMap((key) => filesOf.get(key) ?? []));
 }
 
 /**
- * 组内上下移动：`groups.json` 里的成员顺序**就是组内加载顺序**。
+ * 合集内上下移动：`groups.json` 里的成员顺序**就是合集内加载顺序**。
  *
- * 组内顺序和「组的排位」是两回事：前者决定这几个 VPK 谁先加载（分包地图
- * part1/part2 的覆盖关系），后者决定整组排在库里的第几位。这里调的是前者。
+ * 合集内顺序和「合集的排位」是两回事：前者决定这几个 VPK 谁先加载（分包地图
+ * part1/part2 的覆盖关系），后者决定整个合集排在库里的第几位。这里调的是前者。
  */
 async function onMoveMember(group: ModGroup, mod: ModEntry, delta: number) {
   const members = group.members.slice();
@@ -1131,7 +1185,7 @@ async function onMoveMember(group: ModGroup, mod: ModEntry, delta: number) {
   await setGroupMembers(group.id, members);
 }
 
-/** 整组启用 / 禁用：组里每个文件都跟着走 */
+/** 整个合集启用 / 禁用：合集里每个文件都跟着走 */
 async function onToggleGroupAll(group: ModGroup, enabled: boolean) {
   await setGroupEnabled(groupMembers.value[group.id] ?? [], enabled);
 }
@@ -1146,6 +1200,83 @@ async function onDelete(mod: ModEntry) {
     danger: true,
   });
   if (ok) await deleteMod(mod);
+}
+
+/** 右键菜单里的目标是条目，删除接口要的是库内相对路径 */
+function deleteNames(mods: ModEntry[]): string[] {
+  return mods.map((m) => m.fileName);
+}
+
+/**
+ * 删一批文件（`permanent` 为真是彻底删除）。
+ *
+ * 两步都要过确认：彻底删除是不可逆操作，回收站至少还能从系统回收站捞回来。
+ */
+async function deleteFiles(files: string[], permanent: boolean) {
+  const n = files.length;
+  if (!n) return;
+  const ok = await ask(
+    permanent
+      ? {
+          title: `彻底删除选中的 ${n} 个 MOD？`,
+          message: "文件会被直接删除，不进系统回收站。",
+          detail: "删掉就找不回来了。只是想清理列表的话，改用「移入回收站」。",
+          confirmText: `彻底删除 ${n} 个`,
+          cancelText: "取消",
+          danger: true,
+        }
+      : {
+          title: `删除选中的 ${n} 个 MOD？`,
+          message: "文件移入系统回收站（可找回），同时取消启用、移出清单和合集。",
+          detail: "库里的 MOD 文件可能有好几个 GB，删完记得清空回收站才真正腾出空间。",
+          confirmText: "移入回收站",
+          danger: true,
+        },
+  );
+  if (!ok) return;
+
+  const res = await deleteMods(files, permanent);
+  if (!res) return;
+  selected.value = selected.value.filter((f) => !files.includes(f));
+  if (res.failed.length) {
+    const first = res.failed[0];
+    toast.error(
+      `${res.failed.length} 个没删掉（${first}${res.failed.length > 1 ? " …" : ""}）` +
+        (permanent ? "" : "，可在文件被占用时改用「彻底删除」"),
+    );
+  } else {
+    toast.success(
+      permanent ? `已彻底删除 ${res.deleted} 个 MOD` : `已把 ${res.deleted} 个 MOD 移入回收站`,
+    );
+  }
+}
+
+/** 工具栏「删除选中」：先选回收站还是彻底删除，选择落在按钮下方 */
+function openBatchDelete(event: MouseEvent) {
+  const files = [...selected.value];
+  if (!files.length) return;
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  menu.value = {
+    x: rect.left,
+    y: rect.bottom + 6,
+    items: [
+      {
+        key: "del-trash",
+        label: `移入回收站（${files.length} 个）`,
+        hint: "可找回",
+        icon: "trash",
+        action: () => void deleteFiles(files, false),
+      },
+      {
+        key: "del-forever",
+        label: `彻底删除（${files.length} 个）`,
+        hint: "不可恢复",
+        icon: "trash",
+        danger: true,
+        action: () => void deleteFiles(files, true),
+      },
+    ],
+  };
 }
 </script>
 
@@ -1167,22 +1298,25 @@ async function onDelete(mod: ModEntry) {
           打开库目录
         </button>
         <button class="btn btn-primary" :disabled="!activeLibrary || scanning" @click="refresh()">
-          <Icon name="refresh" :size="15" :class="{ spin: scanning }" />
-          {{ scanning ? "扫描中…" : "重新扫描" }}
+          <Icon name="refresh" :size="15" :class="{ spin: scanning && scanSlow }" />
+          {{ scanning && scanSlow ? "扫描中…" : "重新扫描" }}
         </button>
       </div>
     </header>
 
-    <!-- 扫描进度：几千个文件的库首次扫描要十几秒，光看按钮变「扫描中…」会以为卡死 -->
-    <div
-      v-if="scanning"
-      class="scan-bar"
-      role="progressbar"
-      :aria-valuenow="scanPercent"
-      aria-valuemin="0"
-      aria-valuemax="100"
-    >
-      <i class="scan-bar-fill" :style="{ width: `${scanPercent}%` }" />
+    <!-- 扫描进度：几千个文件的库首次扫描要十几秒，光看按钮变「扫描中…」会以为卡死。
+         整块高度为 0、条子绝对定位悬在页头下方的留白里：进度条一出现就占位的话，
+         下面整列表会跟着下移 8px，扫完再弹回来，看着就是「点一下画面跳两下」。 -->
+    <div v-if="scanning && scanSlow" class="scan-slot">
+      <div
+        class="scan-bar"
+        role="progressbar"
+        :aria-valuenow="scanPercent"
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <i class="scan-bar-fill" :style="{ width: `${scanPercent}%` }" />
+      </div>
     </div>
 
     <!-- 一个库都没有 -->
@@ -1306,11 +1440,16 @@ async function onDelete(mod: ModEntry) {
 
         <button
           class="btn btn-sm"
-          title="新建组：几个 VPK 合起来才算一个 MOD（比如分包地图），选中 MOD 后再点这里"
+          :disabled="selectionGrouped"
+          :title="
+            selectionGrouped
+              ? '选中的里有已在合集中的文件（选中合集本身也是这样）：合集不能再套合集，先从原来的合集里移出来'
+              : '新建合集：几个 VPK 合起来才算一个 MOD（比如分包地图），选中 MOD 后再点这里'
+          "
           @click="onNewGroup()"
         >
           <Icon name="package" :size="13" />
-          新建组
+          新建合集
         </button>
 
         <button class="btn btn-sm" title="MOD 清单：把常一起用的 MOD 归到一块，可分享" @click="showLists = true">
@@ -1338,6 +1477,21 @@ async function onDelete(mod: ModEntry) {
                 ? `检测选中 ${selected.length} 个`
                 : "冲突检测"
           }}
+        </button>
+
+        <button
+          class="btn btn-sm del-many"
+          :class="{ on: selected.length > 0 }"
+          :disabled="!selected.length"
+          :title="
+            selected.length
+              ? `删除勾中的 ${selected.length} 个 MOD：可选移入回收站或彻底删除`
+              : '先勾选要删除的 MOD（Ctrl 点击多选、Shift 连选）'
+          "
+          @click="openBatchDelete"
+        >
+          <Icon name="trash" :size="13" />
+          {{ selected.length ? `删除选中 ${selected.length} 个` : "删除选中" }}
         </button>
 
         <div class="view-switch" role="group" aria-label="显示方式">
@@ -1446,10 +1600,12 @@ async function onDelete(mod: ModEntry) {
         <div
           v-else-if="shownMods.length || listFolders.length || groups.length"
           class="list-body"
-          :class="{ dim: scanning, scrolls: viewMode !== 'list' }"
+          :class="{ dim: scanning && scanSlow, scrolls: viewMode !== 'list' }"
         >
           <ModTable
-            v-if="viewMode === 'list' && (shownMods.length || listFolders.length)"
+            v-if="
+              viewMode === 'list' && (shownMods.length || listFolders.length || listGroups.length)
+            "
             :mods="shownMods"
             :folders="listFolders"
             :folder-counts="folderCounts"
@@ -1708,9 +1864,20 @@ async function onDelete(mod: ModEntry) {
 }
 
 /* 扫描进度条：2px 足够，不占版面，但一眼能看出在动 */
+/* 进度条的占位槽：高度恒为 0，插进来不推挤任何东西 */
+.scan-slot {
+  position: relative;
+  height: 0;
+  flex-shrink: 0;
+}
+
 .scan-bar {
+  /* -9px 正好落进页头下方那 16px 的留白里，上下各留 7px */
+  position: absolute;
+  top: -9px;
+  left: 0;
+  right: 0;
   height: 2px;
-  margin: -8px 0 14px;
   border-radius: 2px;
   background: var(--line-soft);
   overflow: hidden;
@@ -1927,6 +2094,24 @@ async function onDelete(mod: ModEntry) {
   color: var(--accent-text);
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+
+/* 有勾选时才亮成危险色：平时是个灰按钮，不抢「重新扫描」的注意力 */
+.del-many {
+  flex: 0 0 auto;
+  gap: 5px;
+  color: var(--text-2);
+}
+
+.del-many.on:not(:disabled) {
+  color: var(--danger-text);
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+}
+
+.del-many.on:not(:disabled):hover {
+  background: var(--danger-soft);
+  border-color: var(--danger-text);
 }
 
 .view-switch {

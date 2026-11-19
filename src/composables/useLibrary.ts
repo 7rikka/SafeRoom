@@ -430,11 +430,10 @@ export function useLibrary() {
   }
 
   /**
-   * 整组启用 / 禁用：把组里每个文件都设成同一个状态。
+   * 整个合集启用 / 禁用：把合集里每个文件都设成同一个状态。
    *
-   * 成员不能单独开关——几个 VPK 合起来才算一个 MOD，只开一半等于装了个残缺的
-   * MOD（分包地图缺一块直接进不去）。所以这里不是「切一下所有」，而是明确地
-   * 全部设成 `enabled`：中途失败也能停在「有一半开着」，再点一次能修正。
+   * 子项自己也能单独开关，这里是「全开 / 全关」的批量入口。不做「切一下所有」而是
+   * 明确地全部设成 `enabled`：中途失败也能停在「有一半开着」，再点一次能修正。
    */
   async function setGroupEnabled(members: ModEntry[], enabled: boolean) {
     if (!activeId.value) return;
@@ -456,7 +455,7 @@ export function useLibrary() {
         busy.value = { ...busy.value, [mod.fileName]: false };
       }
     }
-    if (done) toast.success(`已${enabled ? "启用" : "禁用"}组内 ${done} 个文件`);
+    if (done) toast.success(`已${enabled ? "启用" : "禁用"}合集内 ${done} 个文件`);
   }
 
   async function installToGame(mod: ModEntry) {
@@ -540,6 +539,26 @@ export function useLibrary() {
     } catch (err) {
       toast.error(`删除失败：${toMessage(err)}`);
       return false;
+    }
+  }
+
+  /**
+   * 批量删除：`permanent` 为真是彻底删除（不进回收站，找不回来）。
+   *
+   * 能删的先删掉，删不掉的把原因带回去给调用方提示——不因为一个失败就把整批白删。
+   */
+  async function deleteMods(
+    files: string[],
+    permanent: boolean,
+  ): Promise<{ deleted: number; failed: string[] } | null> {
+    if (!activeId.value || !files.length) return null;
+    try {
+      const res = await api.deleteMods(activeId.value, files, permanent);
+      mods.value = res.mods;
+      return { deleted: res.deleted, failed: res.failed };
+    } catch (err) {
+      toast.error(`删除失败：${toMessage(err)}`);
+      return null;
     }
   }
 
@@ -1093,18 +1112,18 @@ export function useLibrary() {
     }
   }
 
-  /* ---------------- 库内「组」（几个 VPK 合起来才算一个 MOD） ---------------- */
+  /* ---------------- 库内「合集」（几个 VPK 合起来才算一个 MOD） ---------------- */
 
   /**
-   * 组和文件夹刻意分成两套数据：文件夹是分类标签，组是「必须一起用」的整体。
+   * 合集和文件夹刻意分成两套数据：文件夹是分类标签，合集是「必须一起用」的整体。
    * 界面上两者并列（顶部各一条），但归属互不影响——一个 MOD 可以在「地图」
-   * 文件夹里，同时属于「死亡中心（3 部分）」这个组。
+   * 文件夹里，同时属于「死亡中心（3 部分）」这个合集。
    */
   async function loadGroups(libraryId?: string | null) {
     try {
       applyGroups(await api.groupsLoad(libraryId ?? activeId.value));
     } catch {
-      // 读不到就当没有组，别让库列表跟着报错
+      // 读不到就当没有合集，别让库列表跟着报错
       groups.value = [];
     }
   }
@@ -1113,7 +1132,7 @@ export function useLibrary() {
     groups.value = next.groups;
   }
 
-  /** 某个 MOD 属于哪个组；null = 没归组 */
+  /** 某个 MOD 属于哪个合集；null = 没归合集 */
   function groupIdOf(fileName: string): string | null {
     const k = folderKey(fileName);
     for (const group of groups.value) {
@@ -1122,7 +1141,7 @@ export function useLibrary() {
     return null;
   }
 
-  /** 建组；`files` 里已在别的组的会被后端自动摘走 */
+  /** 建合集；`files` 里已在别的合集的会被后端自动摘走 */
   async function createGroup(
     name: string,
     files: string[],
@@ -1132,7 +1151,7 @@ export function useLibrary() {
       const next = await api.groupCreate(activeId.value, name, files, opts);
       applyGroups(next);
       const created = next.groups[next.groups.length - 1] ?? null;
-      toast.success(`已建组「${name.trim()}」· ${files.length} 个文件`);
+      toast.success(`已建合集「${name.trim()}」· ${files.length} 个文件`);
       return created;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1153,7 +1172,7 @@ export function useLibrary() {
   async function deleteGroup(id: string) {
     try {
       applyGroups(await api.groupDelete(activeId.value, id));
-      toast.success("组已解散，里面的 MOD 恢复独立（文件没动）");
+      toast.success("合集已解散，里面的 MOD 恢复独立（文件没动）");
       return true;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1161,13 +1180,13 @@ export function useLibrary() {
     }
   }
 
-  /** 把一批 MOD 加进组；返回真正的增量 */
+  /** 把一批 MOD 加进合集；返回真正的增量 */
   async function addToGroup(id: string, files: string[]) {
     if (!files.length) return 0;
     try {
       const next = await api.groupAddMembers(activeId.value, id, files);
       applyGroups(next);
-      const name = groups.value.find((g) => g.id === id)?.name ?? "组";
+      const name = groups.value.find((g) => g.id === id)?.name ?? "合集";
       toast.success(`已把 ${files.length} 个 MOD 加入「${name}」`);
       return files.length;
     } catch (err) {
@@ -1441,6 +1460,7 @@ export function useLibrary() {
     probeNetwork,
     reveal,
     deleteMod,
+    deleteMods,
     openAddonsDir,
     openGameAddonsDir,
     openLibrary,

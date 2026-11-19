@@ -415,8 +415,8 @@ impl MetaStore {
 
     /// 把每「块」成员在 `order` 里收拢到一起，位置取该块第一个成员原来的位置。
     ///
-    /// 用给组的：组是「这几个 VPK 合起来才算一个 MOD」，那就必须**连续加载**——
-    /// 中间插进别的 MOD，这张地图的分包在 addonlist.txt 里就被隔开了。建组时成员
+    /// 用给合集的：合集是「这几个 VPK 合起来才算一个 MOD」，那就必须**连续加载**——
+    /// 中间插进别的 MOD，这张地图的分包在 addonlist.txt 里就被隔开了。建合集时成员
     /// 是按各自老位置散在库里的，这里把它们并到一块。
     ///
     /// 块内顺序以传进来的成员顺序为准（`groups.json` 里的顺序才是用户调的顺序）。
@@ -575,11 +575,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut store = MetaStore::load(&dir);
 
-        // a b c d e；组 = (d, b)
+        // a b c d e；合集 = (d, b)
         store.reorder(&["a", "b", "c", "d", "e"].map(String::from).to_vec());
         let changed = store.coalesce_blocks(&[vec!["d".to_string(), "b".to_string()]]);
         assert!(changed);
-        // 位置取组里第一个成员（b）原来的槽位，块内顺序以传进来的为准
+        // 位置取合集里第一个成员（b）原来的槽位，块内顺序以传进来的为准
         assert_eq!(store.rank("a"), Some(0));
         assert_eq!(store.rank("d"), Some(1));
         assert_eq!(store.rank("b"), Some(2));

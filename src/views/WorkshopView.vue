@@ -38,8 +38,19 @@ watch(
 );
 
 const toast = useToast();
-const { modLibraries, activeId, refresh, tagLang } = useLibrary();
-const { tasks, add, starting } = useDownloads();
+const { mods, modLibraries, activeId, refresh, tagLang } = useLibrary();
+const { tasks, add, starting, refresh: refreshTasks } = useDownloads();
+
+/**
+ * MOD 库里的文件变了（下载完成自动重扫、删掉某个 MOD）就重拉一次任务列表。
+ *
+ * 队列记录里 `done` 那几条的「文件还在不在」是后端按磁盘现算的，删完不重拉
+ * 就一直停在旧结论上，工坊页会继续显示「已下载 · 已写入」。
+ */
+watch(
+  () => mods.value.map((m) => m.fileName).join("\n"),
+  () => void refreshTasks(),
+);
 
 const input = ref("");
 const item = ref<WorkshopItem | null>(null);
@@ -321,10 +332,14 @@ const ACTIVE = ["queued", "resolving", "downloading", "copying"];
  * `done`、`libraryName` 写着「Left 4 Dead 2」。目标库现在既不是 MOD 库、
  * 多半也被删了，再把它读成「已写入……」只会让人以为又写进游戏目录一次，
  * 所以目标库不在自建库列表里的 `done` 任务在工坊页一律当作没有。
+ *
+ * 同理，下完之后用户在 MOD 库里把 MOD 删了，记录还是 `done`，但文件已经不在
+ * （后端按磁盘算出的 `filesPresent`）。这种记录只能算历史，不能再当「现在在库里」。
  */
 function isLiveTask(t: DownloadTask): boolean {
   if (t.status !== "done") return true;
-  return modLibraries.value.some((l) => l.id === t.libraryId);
+  if (!modLibraries.value.some((l) => l.id === t.libraryId)) return false;
+  return t.filesPresent !== false;
 }
 
 /** 当前物品在下载队列里的那条任务 */
@@ -353,6 +368,20 @@ const percent = computed(() => {
 const speedText = computed(() => {
   const speed = task.value?.speed ?? 0;
   return speed > 0 ? `${formatBytes(speed)}/s` : "";
+});
+
+/**
+ * 「库里已有」那条提示。
+ *
+ * `localState` 是解析那一刻的快照；下载记录说文件已经不在库里时它已经过期，
+ * 继续显示会让人以为刚删掉的 MOD 还在。
+ */
+const localNote = computed(() => {
+  const it = item.value;
+  if (!it?.localState) return "";
+  const t = tasks.value.find((x) => x.workshopId === it.id);
+  if (t?.status === "done" && t.filesPresent === false) return "";
+  return it.localState;
 });
 
 /** 工坊网页的 tag 分组标题没有中文版（`Game Content` / `Game Modes` 恒为英文） */
@@ -617,7 +646,8 @@ async function resolve(text?: string) {
   brokenCovers.value = [];
   lightbox.value = null;
   try {
-    const found = await api.workshopResolve(value);
+    // 带上「下载到」那本库：后端据此判断子项在不在**目标库**里，决定标不标「已在库中」
+    const found = await api.workshopResolve(value, targetLib.value ?? activeId.value);
     if (found.kind === "collection") {
       collection.value = found;
       // 默认勾上新东西：库里已有的不必再下一遍（行尾仍会写明「已有 xxx.vpk」）
@@ -685,7 +715,15 @@ function itemState(it: WorkshopItem): { text: string; hint: string } {
     if (ACTIVE.includes(t.status)) return { text: "队列中", hint: "在「下载」页里排队" };
     if (t.status === "error") return { text: "上次失败", hint: t.error ?? "下载失败" };
   }
-  if (it.localState) return { text: "已在库中", hint: it.localState };
+  // 记录说下完过、文件却已经不在库里（刚在 MOD 库里删掉）：解析那一刻抓到的
+  // `localState` 已经过期，别拿它再说一遍「已在库中」
+  if (found?.status === "done" && found.filesPresent === false) return { text: "", hint: "" };
+  // 游戏缓存（Steam 订阅目录）不是「库」：文件在那儿不等于已经下进目标库，
+  // 所以这两种情况分开说，别让人以为自己的库里已经有了
+  if (it.localState) {
+    const cached = it.localState.startsWith("游戏缓存");
+    return { text: cached ? "游戏缓存已有" : "已在库中", hint: it.localState };
+  }
   return { text: "", hint: "" };
 }
 
@@ -731,10 +769,10 @@ async function enqueueCollection() {
 }
 
 /**
- * 把选中的物拼成一个「组」整体下载。
+ * 把选中的物拼成一个「合集」整体下载。
  *
  * 和「逐个加入队列」的区别不只是省事：分包地图的几个 Part 拆开单独进队列，
- * 中间一断就只剩半张图；合成一个组任务后进度是一条、落库后自动建组，
+ * 中间一断就只剩半张图；合成一个合集任务后进度是一条、落库后自动建合集，
  * 游戏里那几件才算一个完整 MOD。
  */
 async function enqueueAsGroup() {
@@ -758,7 +796,7 @@ async function enqueueAsGroup() {
       })),
     });
     if (res.created) {
-      toast.success(`已把「${name}」作为组加入下载队列（${targets.length} 个文件）`);
+      toast.success(`已把「${name}」作为合集加入下载队列（${targets.length} 个文件）`);
     } else {
       toast.info("这个合集已经在下载队列里了");
     }
@@ -1076,9 +1114,9 @@ function openInSteam(id: string) {
           </div>
         </div>
 
-        <div v-if="item.localState" class="local">
+        <div v-if="localNote" class="local">
           <Icon name="info" :size="14" />
-          <span>{{ item.localState }}</span>
+          <span>{{ localNote }}</span>
         </div>
 
         <!-- 队列状态 -->
@@ -1284,11 +1322,11 @@ function openInSteam(id: string) {
         <button
           class="btn btn-sm group-add"
           :disabled="bulkAdding || !picked.length || !targetLibrary"
-          title="把这几个物品当成一个组整体下载：立刻只多一条任务，下完自动在库里建组（分包地图就该这么下）"
+          title="把这几个物品当成一个合集整体下载：立刻只多一条任务，下完自动在库里建合集（分包地图就该这么下）"
           @click="enqueueAsGroup()"
         >
           <Icon name="package" :size="14" />
-          作为组下载
+          作为合集下载
         </button>
         <button class="btn btn-ghost btn-sm" @click="toggleAll()">
           {{ picked.length === collection.items.length ? "取消全选" : "全选" }}
@@ -1303,7 +1341,7 @@ function openInSteam(id: string) {
         <button class="btn btn-ghost btn-sm" @click="openInBrowser(collection.id)">
           <Icon name="external" :size="14" /> 使用浏览器打开
         </button>
-        <span class="faint hint">合集自己不是文件；「下载选中」逐条入队，「作为组下载」合成一条组任务</span>
+        <span class="faint hint">合集自己不是文件；「下载选中」逐条入队，「作为合集下载」合成一条合集任务</span>
       </div>
     </article>
 
@@ -2489,8 +2527,8 @@ function openInSteam(id: string) {
   color: var(--text-3);
 }
 
-/* 作为组下载：和「下载选中」并排，但用次级样式——默认动作仍是逐个下，
-   组是给「必须一起用」的场景准备的 */
+/* 作为合集下载：和「下载选中」并排，但用次级样式——默认动作仍是逐个下，
+   合集是给「必须一起用」的场景准备的 */
 .group-add {
   color: var(--accent);
   border-color: var(--accent-line);

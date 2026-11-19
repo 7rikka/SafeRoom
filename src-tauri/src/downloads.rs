@@ -54,6 +54,14 @@ pub struct DownloadTask {
     /// 界面据此在任务名后面挂「代理」标签，让用户知道流量从哪出去的。
     pub proxy: Option<String>,
     pub files: Vec<String>,
+    /// 落盘的文件现在还在不在库里。
+    ///
+    /// 队列记录是账本：下完之后用户去 MOD 库把那个 MOD 删了，记录不会自己消失。
+    /// 工坊页拿这条记录当「当前状态」，就会一直挂着「已完成 · 已写入『mod』」，
+    /// 看着像文件还在。这里只在列列表时按磁盘重算（只查 `done` 的几条，代价可忽略），
+    /// 不参与落盘语义——重启后旧值会被重新算。
+    #[serde(default = "present_by_default")]
+    pub files_present: bool,
     pub error: Option<String>,
     pub created_at: u64,
     pub started_at: Option<u64>,
@@ -64,20 +72,20 @@ pub struct DownloadTask {
     /// 暂停时保留的半成品路径（`<id>.<ext>.part`），取消/移除时据此清理
     #[serde(skip)]
     pub part: Option<PathBuf>,
-    /// 组任务的子项（空 = 普通单物品任务）。
+    /// 合集任务的子项（空 = 普通单物品任务）。
     ///
-    /// 组任务自己**不下载**，也不占下载槽位：它把子项拆成普通任务扔进队列，
+    /// 合集任务自己**不下载**，也不占下载槽位：它把子项拆成普通任务扔进队列，
     /// 自己只汇总进度。这样分包地图的每一 Part 都复用同一套下载/校验/续传逻辑，
     /// 出问题也能单条重试。
     #[serde(default)]
     pub items: Vec<DownloadItem>,
-    /// 组名（组任务才有）
+    /// 合集名（合集任务才有）
     #[serde(default)]
     pub group_name: Option<String>,
-    /// 来源工坊合集 id（组任务才有），下完建组时记进去
+    /// 来源工坊合集 id（合集任务才有），下完建合集时记进去
     #[serde(default)]
     pub collection_id: Option<String>,
-    /// 父组任务的 key（子任务才有）。前端靠它把子任务从列表里藏起来
+    /// 父合集任务的 key（子任务才有）。前端靠它把子任务从列表里藏起来
     #[serde(default)]
     pub parent: Option<String>,
     /// 下载新版时保留旧版：落盘前先把已有的 `<id>.vpk` 改名成 `<id>_v1.vpk`
@@ -85,7 +93,7 @@ pub struct DownloadTask {
     pub keep_old: bool,
 }
 
-/// 组任务里的一个子项（对应一个工坊物品）
+/// 合集任务里的一个子项（对应一个工坊物品）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct DownloadItem {
@@ -99,6 +107,12 @@ pub struct DownloadItem {
     pub error: Option<String>,
     /// 派出去的子任务 key
     pub task_key: Option<String>,
+}
+
+/// `files_present` 的缺省值：老记录里没有这个字段，当成文件还在，
+/// 由 `mark_presence` 在列列表时按磁盘改写。
+fn present_by_default() -> bool {
+    true
 }
 
 impl DownloadTask {
@@ -122,6 +136,7 @@ impl DownloadTask {
             source: None,
             proxy: None,
             files: Vec::new(),
+            files_present: true,
             error: None,
             created_at: stamp,
             started_at: None,
@@ -136,7 +151,7 @@ impl DownloadTask {
         }
     }
 
-    /// 组任务：一个不下载的壳，只为把 N 个子项汇总成一条列表项。
+    /// 合集任务：一个不下载的壳，只为把 N 个子项汇总成一条列表项。
     pub fn new_group(
         name: &str,
         collection_id: Option<&str>,
@@ -151,7 +166,7 @@ impl DownloadTask {
         task.title = name.to_string();
         task.group_name = Some(name.to_string());
         task.collection_id = collection_id.map(|s| s.to_string());
-        // 组任务不是「排队中」：take_next 只取 status == queued，
+        // 合集任务不是「排队中」：take_next 只取 status == queued，
         // 用 queued 会把一个根本不下载的壳派给 worker，白占一个槽位
         task.status = "grouping".to_string();
         task.message = "准备下载…".to_string();
@@ -160,7 +175,7 @@ impl DownloadTask {
         task
     }
 
-    /// 是不是组任务（壳）
+    /// 是不是合集任务（壳）
     pub fn is_group(&self) -> bool {
         !self.items.is_empty() || self.status == "grouping"
     }
@@ -169,7 +184,7 @@ impl DownloadTask {
     pub fn is_active(&self) -> bool {
         matches!(
             self.status.as_str(),
-            // grouping：组任务的壳，子任务没跑完之前它一直在队里
+            // grouping：合集任务的壳，子任务没跑完之前它一直在队里
             "queued" | "resolving" | "downloading" | "copying" | "paused" | "grouping"
         )
     }
@@ -181,6 +196,68 @@ impl DownloadTask {
             "resolving" | "downloading" | "copying"
         )
     }
+}
+
+/// 按磁盘现状标一遍「文件还在不在」。
+///
+/// 只核 `done` 的那几条：其它状态本来就没有落盘文件，暂停的还留着一份半成品，
+/// 都不该被当成「文件没了」。库被移除时同样算没有——那条记录已经无处可落。
+pub fn mark_presence(settings: &crate::settings::Settings, tasks: &mut [DownloadTask]) {
+    for task in tasks.iter_mut().filter(|t| t.status == "done") {
+        let Some(lib) = settings.library(&task.library_id) else {
+            task.files_present = false;
+            continue;
+        };
+        task.files_present = task_files_present(Path::new(&lib.path), task);
+    }
+}
+
+/// 这条任务落盘的文件现在还在不在。
+///
+/// 文件名有两个来源：普通任务 / 子任务的 `files`，以及合集任务 `items[].file`。
+/// 都核不到（早期记录、子任务已被清掉）时按 `<id>/` 或 `<id>.vpk` 兜底，
+/// 一个都认不出来才维持原判——宁可说「还在」，也别把正常记录误标成已删除。
+fn task_files_present(root: &Path, task: &DownloadTask) -> bool {
+    for rel in &task.files {
+        if !root.join(rel).is_file() {
+            return false;
+        }
+    }
+    for item in task.items.iter().filter(|i| i.status == "done") {
+        match item.file.as_deref() {
+            Some(rel) => {
+                if !root.join(rel).is_file() {
+                    return false;
+                }
+            }
+            None => {
+                if !has_vpk(root, &item.workshop_id) {
+                    return false;
+                }
+            }
+        }
+    }
+    // 上面任何一条对不上就已经返回 false 了；走到这里说明核到的都在，
+    // 或者压根没有可核的（早期记录），两种情况都算「还在」
+    true
+}
+
+/// 库里有没有这件物品：自建库是 `<id>/<id>.vpk`，游戏库是平铺的 `<id>.vpk`。
+fn has_vpk(root: &Path, id: &str) -> bool {
+    let vpk_in = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .map(|it| {
+                it.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".vpk")
+                        && e.path().is_file()
+                })
+            })
+            .unwrap_or(false)
+    };
+    vpk_in(&root.join(id)) || root.join(format!("{id}.vpk")).is_file()
 }
 
 /// 入队结果：`created=false` 表示队列里已经有一条同物品（同一个库），返回的是复用的那条。
@@ -207,7 +284,7 @@ struct StoreFile {
 fn unfinished(status: &str) -> bool {
     matches!(
         status,
-        // grouping：组任务的壳。重启后它同样收不了尾（子任务早被标成 canceled 了），
+        // grouping：合集任务的壳。重启后它同样收不了尾（子任务早被标成 canceled 了），
         // 所以要跟普通任务一样被清理，否则界面上永远挂着一个「准备下载…」
         "queued" | "resolving" | "downloading" | "copying" | "verifying" | "paused" | "grouping"
     )
@@ -434,9 +511,9 @@ impl DownloadManager {
 
     /// 直接把任务塞进表里，不做「同一物品已在队列」的去重。
     ///
-    /// 组任务的子项必须绕过去重：它们共用父任务的时间戳 key，但 workshop_id
+    /// 合集任务的子项必须绕过去重：它们共用父任务的时间戳 key，但 workshop_id
     /// 和队列里已有任务相同，走去重会被并成一条、且不带 `parent`，
-    /// 那样组任务永远等不到它完成。
+    /// 那样合集任务永远等不到它完成。
     pub fn push_child(&self, task: DownloadTask) {
         if let Ok(mut tasks) = self.tasks.lock() {
             tasks.retain(|t| t.key != task.key);
@@ -445,7 +522,7 @@ impl DownloadManager {
         self.persist();
     }
 
-    /// 找一条还在跑的组任务（同一个库 + 同一个合集），用于「别重复下」。
+    /// 找一条还在跑的合集任务（同一个库 + 同一个合集），用于「别重复下」。
     pub fn find_active_group(
         &self,
         library_id: &str,
@@ -462,14 +539,14 @@ impl DownloadManager {
                     && t.is_active()
                     && match collection_id {
                         Some(id) => t.collection_id.as_deref() == Some(id),
-                        // 没有合集 id（手动指定的一批）就按组名认
+                        // 没有合集 id（手动指定的一批）就按合集名认
                         None => t.group_name.as_deref() == Some(name),
                     }
             })
             .cloned()
     }
 
-    /// 取消任务。组任务会先级联取消它拆出去的所有子任务——只停壳子不停子任务，
+    /// 取消任务。合集任务会先级联取消它拆出去的所有子任务——只停壳子不停子任务，
     /// 会出现「列表里已取消、后台还在下载」的错位。
     pub fn cancel(&self, key: &str) -> bool {
         let children: Vec<String> = self
@@ -498,7 +575,7 @@ impl DownloadManager {
                 return true;
             }
         }
-        // 还在排队 / 已暂停 / 组任务的壳：直接标记取消，worker 会跳过；
+        // 还在排队 / 已暂停 / 合集任务的壳：直接标记取消，worker 会跳过；
         // 暂停的半成品一并清掉
         if let Ok(mut tasks) = self.tasks.lock() {
             if let Some(task) = tasks.iter_mut().find(|t| {
@@ -518,10 +595,10 @@ impl DownloadManager {
         false
     }
 
-    /// 重试一条任务；组内的子项重试时，顺手把父组任务从「已落定」拉回「整组下载中」。
+    /// 重试一条任务；合集内的子项重试时，顺手把父合集任务从「已落定」拉回「整个合集下载中」。
     ///
     /// 子任务是一条独立任务（有自己的 key、自己的线程），所以重试一个失败的分片不需要
-    /// 动整个组：其它已完成的文件保持 done，父组只负责重新汇总。但父组在被 settle_group
+    /// 动整个合集：其它已完成的文件保持 done，父合集只负责重新汇总。但父合集在被 settle_group
     /// 落定过之后 status 已经是 error/done、finished_at 有值，不拉回来它会一直躺在
     /// 「已完成」里，子任务重下的进度也没人汇总。
     pub fn retry(&self, key: &str) -> bool {
@@ -541,7 +618,7 @@ impl DownloadManager {
                 task.status = "queued".to_string();
                 task.percent = 0.0;
                 task.bytes_done = 0;
-                // 组内子项的体积来自合集清单：清成 0 会让父组的合计变小、百分比
+                // 合集内子项的体积来自合集清单：清成 0 会让父合集的合计变小、百分比
                 // 立刻虚高，进度条还会往回跳。等解析出真实大小再覆盖。
                 if task.parent.is_none() {
                     task.bytes_total = 0;
@@ -757,7 +834,7 @@ impl DownloadManager {
             {
                 let _ = std::fs::remove_file(part);
             }
-            // 删组任务时把它的子任务一起带走，否则它们会永远留在表里
+            // 删合集任务时把它的子任务一起带走，否则它们会永远留在表里
             // （前端不显示，还占着 300 条的上限）
             tasks.retain(|t| t.parent.as_deref() != Some(key));
             tasks.retain(|t| t.key != key || t.is_downloading());
@@ -912,20 +989,20 @@ pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<EnqueueResu
     Ok(outcome)
 }
 
-/// 组下载的一个子项（从工坊合集里挑出来的一件物品）
+/// 合集下载的一个子项（从工坊合集里挑出来的一件物品）
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupItem {
     pub workshop_id: String,
     pub title: String,
     pub thumb: Option<String>,
-    /// 工坊接口给的文件大小，0 = 未知。只用于组任务的总大小显示
+    /// 工坊接口给的文件大小，0 = 未知。只用于合集任务的总大小显示
     pub bytes_total: u64,
 }
 
 /// 目标库里这个工坊物品是不是已经有一份完整的文件。
 ///
-/// 组下载经常是「补缺」用的：用户先单独下过其中一个 Part，整组再点一次下载时，
+/// 合集下载经常是「补缺」用的：用户先单独下过其中一个 Part，整个合集再点一次下载时，
 /// 不该把已经下好的那几件又下一遍。只看大小——工坊接口给的 `bytes_total` 和本地
 /// 文件一样大，就认为内容还是那一版；对不上（MOD 更新了、上次只下了一半）就重下。
 ///
@@ -958,13 +1035,13 @@ fn existing_download(mods_dir: &std::path::Path, id: &str, want: u64) -> bool {
     false
 }
 
-/// 把一个合集作为「组」整体入队。
+/// 把一个合集作为「合集」整体入队。
 ///
-/// 队列里只有**一条**组任务（`items` 里是多件物品），实际下载由它拆出来的子任务
+/// 队列里只有**一条**合集任务（`items` 里是多件物品），实际下载由它拆出来的子任务
 /// 完成——子任务带 `parent`，前端不显示。这样分包的每一 Part 都走同一套下载、
-/// 校验、续传逻辑，坏了一个还能单条重试，而不是整组重来。
+/// 校验、续传逻辑，坏了一个还能单条重试，而不是整个合集重来。
 ///
-/// 同一个合集已经在下载时不重复建组，返回队列里那条。
+/// 同一个合集已经在下载时不重复建合集，返回队列里那条。
 pub fn enqueue_group(
     app: &AppHandle,
     name: &str,
@@ -1003,13 +1080,13 @@ pub fn enqueue_group(
         .collect();
 
     let mut parent = DownloadTask::new_group(&name, collection_id, &ctx.entry.id, &ctx.entry.name, children);
-    // 合集封面挂在组任务上：下载列表里认得出是哪个合集，建组时也顺手带过去
+    // 合集封面挂在合集任务上：下载列表里认得出是哪个合集，建合集时也顺手带过去
     parent.thumb = cover
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
     // 子任务：顺序入队，key 带上父任务前后缀，保证同一个物品在同一组里不撞。
-    // 库里已经有完整一份的直接标完成——组下载是用来补缺的，不是整组重下。
+    // 库里已经有完整一份的直接标完成——合集下载是用来补缺的，不是整个合集重下。
     let mut children_tasks = Vec::with_capacity(items.len());
     let mut reused = 0;
     for (index, item) in items.iter().enumerate() {
@@ -1036,11 +1113,11 @@ pub fn enqueue_group(
     if reused > 0 {
         crate::logs::info(
             "download",
-            format!("组「{name}」里有 {reused} 个文件库里已有，跳过下载"),
+            format!("合集「{name}」里有 {reused} 个文件库里已有，跳过下载"),
         );
     }
 
-    // 一件都不用下：组任务自己落定，别把壳扔进队列等一个永远不会来的子任务
+    // 一件都不用下：合集任务自己落定，别把壳扔进队列等一个永远不会来的子任务
     if children_tasks.is_empty() {
         parent.status = "done".to_string();
         parent.percent = 100.0;
@@ -1055,7 +1132,7 @@ pub fn enqueue_group(
         });
     }
 
-    // 父任务先进表，前端第一眼看到的就是「一个组任务」
+    // 父任务先进表，前端第一眼看到的就是「一个合集任务」
     state.downloads.push_child(parent.clone());
     for (_, child) in children_tasks {
         state.downloads.push_child(child);
@@ -1191,7 +1268,7 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                         task.proxy = Some(crate::workshop::mask_proxy(proxy));
                     }
                     // 校验读的是本地盘：这时的「已校验字节」不能盖掉「已下载字节」，
-                    // 否则组任务按字节算的进度会从 100% 倒退回 0；速度也要清零，
+                    // 否则合集任务按字节算的进度会从 100% 倒退回 0；速度也要清零，
                     // 否则卡片会一直挂着刚才那 35 MB/s，好像还在下载。
                     if phase == "verifying" {
                         task.speed = 0;
@@ -1340,6 +1417,21 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 if let Some(item) = info.as_ref() {
                     folder.fill_workshop(item);
                 }
+                // sha1 跟着下完就一起算掉：合集详情里要显示这一列，算过的值存在
+                // meta.json 里，展开合集时直接读缓存——否则「下载时校验过一遍、
+                // 展开合集又读一遍整个 vpk」，大整合包能再等好几秒。
+                // 只有开了下载校验才顺手算：关掉校验的人要的是快，这里别再读一遍盘。
+                if settings.verify_downloads {
+                    match addons::file_sha1(&path) {
+                        Ok(sha1) => {
+                            let (size, mtime) = addons::file_stamp(&path);
+                            folder.sha1 = Some(sha1);
+                            folder.sha1_size = Some(size);
+                            folder.sha1_mtime = Some(mtime);
+                        }
+                        Err(err) => crate::logs::warn("download", format!("算 sha1 失败：{err}")),
+                    }
+                }
                 if let Err(err) = addons::write_folder_meta(&path, &folder) {
                     crate::logs::warn("download", format!("写 meta.json 失败：{err}"));
                 }
@@ -1474,7 +1566,7 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         }
     }
 
-    // 子任务收尾：回头汇总父组任务（全部结束才落定，中途失败也如实反映）
+    // 子任务收尾：回头汇总父合集任务（全部结束才落定，中途失败也如实反映）
     if let Some(parent) = task.parent.clone() {
         settle_group(app, &parent);
     }
@@ -1509,10 +1601,10 @@ fn move_aside_old(
     Err(AppError::other("旧版已经存了 99 份，先清理一些再更新"))
 }
 
-/// 汇总一个组任务：所有子任务都落了定，父任务才落定；全成功时顺手在库里建组。
+/// 汇总一个合集任务：所有子任务都落了定，父任务才落定；全成功时顺手在库里建合集。
 ///
-/// 组任务的进度不能靠单条回调——子任务是独立的线程，谁先完谁后完没定数。
-/// 所以每次有子任务收尾都来这里重算一遍整组，取的永远是「此刻的真实合并状态」。
+/// 合集任务的进度不能靠单条回调——子任务是独立的线程，谁先完谁后完没定数。
+/// 所以每次有子任务收尾都来这里重算一遍整个合集，取的永远是「此刻的真实合并状态」。
 fn settle_group(app: &AppHandle, parent_key: &str) {
     let state = app.state::<AppState>();
     let all = state.downloads.list();
@@ -1548,7 +1640,7 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
         .filter(|c| matches!(c.status.as_str(), "error" | "canceled"))
         .count();
     let settled = children.iter().all(|c| !c.is_active());
-    // 组任务自己没有「开始」那一刻（它不进取牌队列，是子任务在跑），
+    // 合集任务自己没有「开始」那一刻（它不进取牌队列，是子任务在跑），
     // 起算时间取子任务里最早那个，界面才能算「这一整趟花了多久」
     let earliest = children.iter().filter_map(|c| c.started_at).min();
     let percent = if total > 0 {
@@ -1566,7 +1658,7 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
         if !settled {
             task.percent = percent;
         }
-        // 子项状态同步一份到父任务上：界面展开组任务就能看到哪个 Part 卡住了
+        // 子项状态同步一份到父任务上：界面展开合集任务就能看到哪个 Part 卡住了
         for item in task.items.iter_mut() {
             let Some(child) = children
                 .iter()
@@ -1597,9 +1689,9 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
             }
         }
     });
-    // 建组要赶在广播「done」之前：前端一收到 done 就重扫当前库，扫描时会顺带读
-    // groups.json。组晚一步落盘，那一屏就是「组没成立、几个文件散在库里」，
-    // 得切页再回来才好 —— 看起来就像建组压根没跑。
+    // 建合集要赶在广播「done」之前：前端一收到 done 就重扫当前库，扫描时会顺带读
+    // groups.json。合集晚一步落盘，那一屏就是「合集没成立、几个文件散在库里」，
+    // 得切页再回来才好 —— 看起来就像建合集压根没跑。
     if settled && failed == 0 && finished == children.len() && finished > 0 {
         create_group_from_download(app, &parent, &children);
     }
@@ -1610,7 +1702,7 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
 
 /// 组件下载完 → 在库里建一个组，成员就是刚下下来的这些文件。
 ///
-/// 这一步做的是「让界面上出现一个组」，文件本身早就落在库里了；即使这里失败
+/// 这一步做的是「让界面上出现一个合集」，文件本身早就落在库里了；即使这里失败
 /// （比如写盘权限），MOD 也都在，用户手动圈一遍即可，所以只告警不报错。
 fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: &[DownloadTask]) {
     let state = app.state::<AppState>();
@@ -1635,18 +1727,18 @@ fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: 
                 let _ = store.set_cover(&group.id, parent.thumb.as_deref());
             }
             if let Err(err) = store.save() {
-                crate::logs::warn("download", format!("组已建好但写盘失败：{err}"));
+                crate::logs::warn("download", format!("合集已建好但写盘失败：{err}"));
                 return;
             }
             crate::logs::info(
                 "download",
-                format!("合集下载完成，建组《{}》· {} 个文件", group.name, group.members.len()),
+                format!("合集下载完成，建合集《{}》· {} 个文件", group.name, group.members.len()),
             );
-            // 组的归属存在库内另一份文件里：前端在下载任务变 done 时会重扫当前库，
+            // 合集的归属存在库内另一份文件里：前端在下载任务变 done 时会重扫当前库，
             // 那一次刷新里就带上 loadGroups，不用再单独发事件
         }
         Err(err) => {
-            crate::logs::warn("download", format!("下载完成但没能建组（{name}）：{err}"));
+            crate::logs::warn("download", format!("下载完成但没能建合集（{name}）：{err}"));
         }
     }
 }

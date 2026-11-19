@@ -575,7 +575,7 @@ pub struct ModEntry {
     pub sha1: Option<String>,
     /// 工坊最后更新时间（毫秒），检查更新用
     pub workshop_updated: Option<u64>,
-    /// 所属组的 id（一个 VPK 最多一个组，见 `groups.rs`）
+    /// 所属合集的 id（一个 VPK 最多一个合集，见 `groups.rs`）
     pub group_id: Option<String>,
     /// 同一组「基名」的 VPK 个数（含自己）。>1 表示库里有多份，界面打「多」标识
     pub versions: u32,

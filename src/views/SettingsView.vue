@@ -1676,11 +1676,11 @@ async function onLaunchGame() {
               有新版本 {{ versionLabel(updateAvailable.latest) }}
             </button>
             <span v-else-if="updateAvailable" class="note">
-              已是最新（{{ versionLabel(updateAvailable.current) }}）
+              已是最新（{{ updateAvailable.current }}）
             </span>
           </div>
           <p class="note">
-            查到的版本会跟当前 {{ versionLabel(appVersion || "0.1.0") }} 比较；「测试版」频道里
+            查到的版本会跟当前 v{{ appVersion || "0.1.0" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
             的版本号带 <code class="mono">-beta</code> 后缀。
           </p>
         </div>
@@ -2239,7 +2239,7 @@ async function onLaunchGame() {
             <Icon name="info" :size="16" />
             <h2>关于</h2>
           </div>
-          <span class="chip">v{{ versionLabel(appVersion || "0.1.0") }}</span>
+          <span class="chip">v{{ appVersion || "0.1.0" }}</span>
         </div>
 
         <div class="about">
@@ -2983,13 +2983,17 @@ code.mono {
   font-variant-numeric: tabular-nums;
 }
 
+/* 一行排开：三个选项叠成三行太占地方，设置页本来就一屏看不完。
+   窗口收窄时 flex 会把各自的说明省略成「…」，文字不至于把按钮挤变形。 */
 .mode-list {
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .mode-btn {
+  flex: 1 1 0;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -3016,12 +3020,18 @@ code.mono {
 .mode-btn strong {
   font-size: 12.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .mode-btn em {
+  flex: 0 1 auto;
+  min-width: 0;
   font-style: normal;
   font-size: 11.5px;
   color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mode-check {

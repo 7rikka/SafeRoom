@@ -190,6 +190,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_install_to_game,
             commands::mod_reveal,
             commands::mod_delete,
+            commands::mod_delete_many,
             commands::addons_dir_open,
             commands::game_addons_open,
             commands::path_open,

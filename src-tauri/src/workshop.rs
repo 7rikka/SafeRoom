@@ -1097,7 +1097,7 @@ fn status_text(code: u16) -> &'static str {
 }
 
 /// 拉取工坊物品详情。
-pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
+pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<WorkshopItem> {
     let proxy_desc = match resolve_proxy(settings.proxy.as_deref()) {
         Ok(Some(url)) => {
             if settings.proxy.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -1154,7 +1154,7 @@ pub fn fetch(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
             ),
         ),
     }
-    let state = local_state(id, settings);
+    let state = local_state(id, settings, target);
 
     let mut item = item_from_detail(id, &detail, author_name, state);
 
@@ -1239,6 +1239,7 @@ fn fetch_collection(
     id: &str,
     children: &[String],
     settings: &Settings,
+    target: Option<&str>,
 ) -> AppResult<WorkshopCollection> {
     crate::logs::progress("正在请求工坊接口（合集信息）…");
     let head = detail_json(id, settings)?;
@@ -1275,7 +1276,7 @@ fn fetch_collection(
                 continue;
             }
             // 子项的作者昵称不逐个去抓：一个合集往往同一作者，白多 N 次跨境请求
-            items.push(item_from_detail(child, detail, None, local_state(child, settings)));
+            items.push(item_from_detail(child, detail, None, local_state(child, settings, target)));
         }
     }
 
@@ -1375,11 +1376,16 @@ fn looks_like_image(filename: Option<&str>) -> bool {
 
 /// 解析入口：网址说合集就按合集展开，否则按单个物品取，
 /// 取回来发现是图片（=其实是合集）再补一次合集展开。
-pub fn lookup(id: &str, hint: Option<LinkKind>, settings: &Settings) -> AppResult<WorkshopLookup> {
+pub fn lookup(
+    id: &str,
+    hint: Option<LinkKind>,
+    settings: &Settings,
+    target: Option<&str>,
+) -> AppResult<WorkshopLookup> {
     if hint == Some(LinkKind::Collection) {
         match collection_children(id, settings)? {
             Some(children) => {
-                return fetch_collection(id, &children, settings).map(WorkshopLookup::Collection);
+                return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
             }
             // 网址像合集但接口说不是：当作单个物品，别把用户挡在门外
             None => crate::logs::warn(
@@ -1389,7 +1395,7 @@ pub fn lookup(id: &str, hint: Option<LinkKind>, settings: &Settings) -> AppResul
         }
     }
 
-    let item = fetch(id, settings)?;
+    let item = fetch(id, settings, target)?;
 
     // 兜底：拿回来的要是图片，说明这是合集被当成了物品（会把封面 jpg 存成 vpk）
     if looks_like_image(item.filename.as_deref()) {
@@ -1406,7 +1412,7 @@ pub fn lookup(id: &str, hint: Option<LinkKind>, settings: &Settings) -> AppResul
                     item.filename.as_deref().unwrap_or("-")
                 ),
             );
-            return fetch_collection(id, &children, settings).map(WorkshopLookup::Collection);
+            return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
         }
     }
 
@@ -1419,7 +1425,7 @@ pub fn expand_collection(
     settings: &Settings,
 ) -> AppResult<Option<WorkshopCollection>> {
     match collection_children(id, settings)? {
-        Some(children) => fetch_collection(id, &children, settings).map(Some),
+        Some(children) => fetch_collection(id, &children, settings, None).map(Some),
         None => Ok(None),
     }
 }
@@ -3805,15 +3811,48 @@ fn html_description_segments(inner: &str) -> Vec<DescSeg> {
     segs
 }
 
-/// 本地已存在该物品时的说明（游戏缓存 / 默认库）。
-fn local_state(id: &str, settings: &Settings) -> Option<String> {
+/// 本地已存在该物品时的说明（游戏缓存 / 目标库）。
+///
+/// 只认**目标库**（界面上「下载到」选的那本），三种布局都认：自建库是
+/// 「一个 MOD 一个文件夹」`<库>/<id>/<id>.vpk`（旁边还有封面和 meta.json），
+/// 游戏库是平铺的 `<库>/<id>.vpk` 或 `<库>/workshop/<id>.vpk`。
+///
+/// 不跨库查：别的库里有这份文件，不代表「目标库」里已经有了。以前遍历全部库，
+/// 结果游戏 addons 里装过的合集，在「下到自建库」时也全标成「已在库中」，
+/// 用户点开自己的库发现一个都没有。
+fn local_state(id: &str, settings: &Settings, target: Option<&str>) -> Option<String> {
     if let Some(dir) = game_cache_dir(id) {
         return Some(format!("游戏缓存里已有：{}", dir.to_string_lossy()));
     }
-    if let Some(lib) = settings.active_library() {
-        let p = PathBuf::from(&lib.path).join(format!("{id}.vpk"));
-        if p.is_file() {
-            return Some(format!("库「{}」里已有 {id}.vpk", lib.name));
+    // 优先用界面上的「下载到」那本库；没传（或已经不存在）才退回当前库
+    let lib = target
+        .and_then(|id| settings.libraries.iter().find(|lib| lib.id == id))
+        .or_else(|| settings.active_library())?;
+    let name = local_vpk(&PathBuf::from(&lib.path), id)?;
+    Some(format!("库「{}」里已有 {name}", lib.name))
+}
+
+/// 库根目录下这件物品的 vpk 相对路径（含子目录），没有就 `None`。
+///
+/// 只认 `.vpk`：删除 MOD 后 `<id>/` 这个文件夹还在（封面、meta.json 留在原处），
+/// 按「目录里有东西」判断会把删掉的物品又算成「已在库中」。
+fn local_vpk(root: &Path, id: &str) -> Option<String> {
+    let is_vpk = |name: &str| name.to_ascii_lowercase().ends_with(".vpk");
+
+    // 自建库：`<id>/` 里任何一个 vpk（文件名不一定等于 id）
+    if let Ok(entries) = std::fs::read_dir(root.join(id)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_vpk(&name) && entry.path().is_file() {
+                return Some(format!("{id}/{name}"));
+            }
+        }
+    }
+    // 平铺：游戏库的 `<id>.vpk`，以及 addons/workshop 下那一层
+    let flat = format!("{id}.vpk");
+    for (dir, prefix) in [(root.to_path_buf(), ""), (root.join("workshop"), "workshop/")] {
+        if dir.join(&flat).is_file() {
+            return Some(format!("{prefix}{flat}"));
         }
     }
     None

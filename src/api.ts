@@ -11,6 +11,7 @@ import type {
   CacheReport,
   ConflictJobState,
   DebugLogLine,
+  DeleteManyResult,
   DeeplinkNotice,
   DeeplinkStatus,
   DownloadTask,
@@ -280,6 +281,7 @@ const COMMAND_ZH: Record<string, string> = {
   lists_load: "读取清单",
   mod_analyze: "分析 MOD",
   mod_delete: "删除 MOD",
+  mod_delete_many: "批量删除 MOD",
   mod_detail: "读取 MOD 详情",
   mod_cover_fetch: "补下工坊封面",
   mod_image: "读取 MOD 封面",
@@ -673,6 +675,26 @@ export const api = {
       mockApi.scan(libraryId).then((r) => r.mods),
     ),
 
+  /** 批量删除：`permanent` 为真是彻底删除（不进回收站），否则丢进回收站 */
+  deleteMods: (
+    libraryId: string | null | undefined,
+    files: string[],
+    permanent: boolean,
+  ) =>
+    call<DeleteManyResult>(
+      "mod_delete_many",
+      { libraryId: libraryId ?? null, files, permanent },
+      async () => {
+        const r = await mockApi.scan(libraryId);
+        return {
+          mods: r.mods.filter((m) => !files.includes(m.fileName)),
+          deleted: files.length,
+          failed: [],
+          permanent,
+        };
+      },
+    ),
+
   openAddonsDir: (libraryId?: string) =>
     call<void>("addons_dir_open", { libraryId: libraryId ?? null }, () => mockApi.openAddons()),
 
@@ -942,7 +964,7 @@ export const api = {
         mockApi.modUpdateDownload(payload.workshopId, payload.title ?? null, payload.thumb ?? null),
     ),
 
-  /* ---- MOD 库「组」（几个 VPK 合起来才算一个 MOD） ---- */
+  /* ---- MOD 库「合集」（几个 VPK 合起来才算一个 MOD） ---- */
   groupsLoad: (libraryId?: string | null) =>
     call<GroupsFile>("groups_load", { libraryId: libraryId ?? null }, () =>
       mockApi.groupsLoad(),
@@ -971,7 +993,7 @@ export const api = {
       mockApi.groupRename(id, name),
     ),
 
-  /** 解散组：只删记录，库里的 vpk 不动 */
+  /** 解散合集：只删记录，库里的 vpk 不动 */
   groupDelete: (libraryId: string | null | undefined, id: string) =>
     call<GroupsFile>("group_delete", { libraryId: libraryId ?? null, id }, () =>
       mockApi.groupDelete(id),
@@ -1123,8 +1145,17 @@ export const api = {
 
   /* ---- 工坊 ---- */
   /** 单个物品返回 `kind: "item"`，合集返回 `kind: "collection"` + 子项清单 */
-  workshopResolve: (input: string) =>
-    call<WorkshopLookup>("workshop_resolve", { input }, () => mockApi.workshopResolve(input)),
+  /**
+   * 单个物品返回 `kind: "item"`，合集返回 `kind: "collection"` + 子项清单。
+   *
+   * `libraryId` 只影响「已在库中」那行提示：按它判断文件在不在**目标库**里。
+   */
+  workshopResolve: (input: string, libraryId?: string | null) =>
+    call<WorkshopLookup>(
+      "workshop_resolve",
+      { input, libraryId: libraryId ?? null },
+      () => mockApi.workshopResolve(input),
+    ),
 
   /** 工坊网页（简体中文）上的标题与简介：MOD 详情面板用 */
   workshopPageDesc: (id: string) => call<PageDesc | null>("workshop_page_desc", { id }, async () => null),
@@ -1190,12 +1221,12 @@ export const api = {
       () => mockApi.downloadAdd(payload),
     ),
 
-  /** 把工坊合集当「组」整体下载：队列里只多一条组任务 */
+  /** 把工坊合集当「合集」整体下载：队列里只多一条合集任务 */
   downloadGroupAdd: (payload: {
     libraryId?: string | null;
     name: string;
     collectionId?: string | null;
-    /** 合集封面：挂在组任务上，下载完也写进组的 cover */
+    /** 合集封面：挂在合集任务上，下载完也写进合集的 cover */
     cover?: string | null;
     items: GroupDownloadItem[];
   }) =>

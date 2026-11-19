@@ -531,7 +531,7 @@ fn spawn_meta_fill(app: AppHandle, key: String, workshop_id: String) {
         let Ok(settings) = state.settings() else {
             return;
         };
-        let Ok(item) = crate::workshop::fetch(&workshop_id, &settings) else {
+        let Ok(item) = crate::workshop::fetch(&workshop_id, &settings, None) else {
             // 解析失败就保持占位名，任务本身照旧下
             return;
         };

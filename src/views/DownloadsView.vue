@@ -44,7 +44,7 @@ const { openAddonsDir, activeLibrary, downloadViaProxy, proxy, setDownloadProxy,
  * 通常在下载页看着速度发愁，不该再切到设置里翻两屏。
  *
  * 「立即生效」的边界：后端在每条任务真正开始连 CDN 时才读一次这个开关，所以
- * 排队中的、以及组任务里还没开始的那些文件马上按新方式走；已经连上的那条不会
+ * 排队中的、以及合集任务里还没开始的那些文件马上按新方式走；已经连上的那条不会
  * 半路换出口（换就得断掉重下），要按「重试」才会用新设置。
  */
 const savingEgress = ref(false);
@@ -144,7 +144,7 @@ onBeforeUnmount(() => {
 });
 
 const stats = computed(() => {
-  // 只算顶层任务：组任务的子项也在表里，一起统计会把「1 个合集」数成 9 个任务，
+  // 只算顶层任务：合集任务的子项也在表里，一起统计会把「1 个合集」数成 9 个任务，
   // 累计体积还会被父子重复加一遍
   const top = tasks.value.filter((t) => !t.parent);
   const done = top.filter((t) => t.status === "done").length;
@@ -156,9 +156,9 @@ const stats = computed(() => {
 });
 
 /**
- * 真正在动（排队/解析/下载/复制/校验/整组在跑），用于右上角汇总。
+ * 真正在动（排队/解析/下载/复制/校验/整个合集在跑），用于右上角汇总。
  *
- * 只看顶层任务：组任务的子项也在 tasks 里（只是列表里藏着），把它们算进来
+ * 只看顶层任务：合集任务的子项也在 tasks 里（只是列表里藏着），把它们算进来
  * 就会出现「1 个合集显示 9 个任务下载中」，速度还会被重复累加一遍。
  */
 const RUNNING_STATUS = ["queued", "resolving", "downloading", "copying", "verifying", "grouping"];
@@ -168,7 +168,7 @@ const runningList = computed(() =>
 
 /** 所有在跑任务的合计速度：多任务并发时右上角要看整队的吞吐，而不是某一个 */
 const totalSpeed = computed(() =>
-  // 组任务自己的 speed 恒为 0，速度在子任务身上，得走 speedOf 汇总
+  // 合集任务自己的 speed 恒为 0，速度在子任务身上，得走 speedOf 汇总
   runningList.value.reduce((sum, t) => sum + speedOf(t), 0),
 );
 
@@ -195,16 +195,16 @@ const runningDetail = computed(() =>
     .join("\n"),
 );
 
-/** 组里已经下完几项 */
+/** 合集里已经下完几项 */
 function doneItemCount(task: DownloadTask): number {
   return task.items.filter((it) => itemStatus(it) === "done").length;
 }
 
 /**
- * 「部分失败」：组里有下成的、也有没下成的。
+ * 「部分失败」：合集里有下成的、也有没下成的。
  *
  * 后端这种情况只写 status = error（它不分「全挂」和「挂一个」），于是一个 8/9
- * 完成的合集在界面上跟「一个都没下成」长得一样 —— 用户看到「失败」会以为整组白下。
+ * 完成的合集在界面上跟「一个都没下成」长得一样 —— 用户看到「失败」会以为整个合集白下。
  */
 function isPartial(task: DownloadTask): boolean {
   return task.items.length > 0 && task.status === "error" && doneItemCount(task) > 0;
@@ -224,7 +224,7 @@ function statusText(task: DownloadTask): string {
     case "verifying":
       return "校验文件";
     case "grouping":
-      return "整组下载";
+      return "整个合集下载";
     case "paused":
       return "已暂停";
     case "done":
@@ -236,7 +236,7 @@ function statusText(task: DownloadTask): string {
   }
 }
 
-/** 展开着子项列表的组任务（key） */
+/** 展开着子项列表的合集任务（key） */
 const openItems = ref<string[]>([]);
 
 function toggleItems(key: string) {
@@ -245,7 +245,7 @@ function toggleItems(key: string) {
     : [...openItems.value, key];
 }
 
-/** 组任务的一句话概况：「132 个文件 · 4.5 GB / 34.2 GB · 11/132 完成」 */
+/** 合集任务的一句话概况：「132 个文件 · 4.5 GB / 34.2 GB · 11/132 完成」 */
 function groupSummary(task: DownloadTask): string {
   const done = task.items.filter((i) => i.status === "done").length;
   const parts = [`${task.items.length} 个文件`];
@@ -259,9 +259,9 @@ function groupSummary(task: DownloadTask): string {
 }
 
 /**
- * 组任务的总字节 / 已下字节。
+ * 合集任务的总字节 / 已下字节。
  *
- * 组任务自己没有连接，后端只在子任务收尾时汇总一次 `bytesDone`，所以整组下到一半时
+ * 合集任务自己没有连接，后端只在子任务收尾时汇总一次 `bytesDone`，所以整个合集下到一半时
  * 它还是 0。要看真实进度（以及按字节算的百分比）只能回到子任务上累加。
  */
 function totalBytesOf(task: DownloadTask): number {
@@ -277,7 +277,7 @@ function doneBytesOf(task: DownloadTask): number {
 /**
  * 子任务 key → 子任务。
  *
- * 组任务自己的 `items` 里只有状态和总大小（后端只在子任务收尾时汇总一次），
+ * 合集任务自己的 `items` 里只有状态和总大小（后端只在子任务收尾时汇总一次），
  * 要看每个文件「下了多少」得回到子任务本身——它们从没离开过任务列表，只是
  * 列表里不显示（`parent` 非空的都被藏起来了）。
  */
@@ -294,9 +294,9 @@ function childOf(item: DownloadItem): DownloadTask | null {
 /**
  * 子项此刻的真实状态。
  *
- * 后端只在子任务「收尾」时把状态同步到组的 `items` 上（见 settle_group 的注释），
- * 所以一个正在下载的文件，`items[].status` 从头到尾都还是 `queued` —— 展开组任务
- * 就变成「整组都在排队」，明明第一行已经在跑。子任务自己一直在 tasks 里（只是列表
+ * 后端只在子任务「收尾」时把状态同步到合集的 `items` 上（见 settle_group 的注释），
+ * 所以一个正在下载的文件，`items[].status` 从头到尾都还是 `queued` —— 展开合集任务
+ * 就变成「整个合集都在排队」，明明第一行已经在跑。子任务自己一直在 tasks 里（只是列表
  * 里藏起来），直接问它，别信那份会滞后的快照。
  */
 function itemStatus(item: DownloadItem): string {
@@ -328,6 +328,21 @@ function itemSizeText(item: DownloadItem): string {
   return `${formatBytes(itemDoneBytes(item))} / ${formatBytes(item.bytesTotal)}`;
 }
 
+/**
+ * 子项那条窄进度条里的分块。
+ *
+ * 合集里每个文件都是独立的子任务，分块策略跟单 MOD 下载完全一样；展开合集任务时
+ * 那条 84px 的小条也按块画，才能看出「这块下完了、正在抢下一块」。
+ * 条太窄，格子数压到 10 以内，再碎就成虚线了。
+ */
+const MAX_ITEM_LANES = 10;
+
+function itemLanes(item: DownloadItem): Lane[] {
+  const child = childOf(item);
+  if (!child || !hasChunks(child)) return [];
+  return lanesOf(child, MAX_ITEM_LANES);
+}
+
 /** 子项状态 → 两三个字（列表里长句放不下） */
 function itemStateText(status: string): string {
   const map: Record<string, string> = {
@@ -346,7 +361,7 @@ function itemStateText(status: string): string {
 }
 
 /**
- * 组任务那行说明。
+ * 合集任务那行说明。
  *
  * 后端只在入队和收尾时写 `message`，中间这段一直是「准备下载…」—— 明明已经有
  * 12 MB/s 的速度和 12% 的进度，文案却还停在准备阶段。改成跟着子任务的实际阶段说，
@@ -411,13 +426,13 @@ function itemIcon(item: DownloadItem): IconName {
   }
 }
 
-/** 失败的子项可以单独重来，不用整组重下 */
+/** 失败的子项可以单独重来，不用整个合集重下 */
 function itemCanRetry(item: DownloadItem): boolean {
   const status = itemStatus(item);
   return !!item.taskKey && (status === "error" || status === "canceled");
 }
 
-/** 组里已经废掉的分片数（整组还在跑时也用得上） */
+/** 合集里已经废掉的分片数（整个合集还在跑时也用得上） */
 function failItemCount(task: DownloadTask): number {
   return task.items.filter((it) => {
     const status = itemStatus(it);
@@ -430,8 +445,8 @@ function retryItem(item: DownloadItem): void {
 }
 
 /**
- * 组任务的重试：父壳自己不下载，直接重试它只会让 worker 去取一个并不存在的物品。
- * 该重来的是组里没下成的那几项 —— 已经下完的一条都不用动。
+ * 合集任务的重试：父壳自己不下载，直接重试它只会让 worker 去取一个并不存在的物品。
+ * 该重来的是合集里没下成的那几项 —— 已经下完的一条都不用动。
  */
 async function retryGroup(task: DownloadTask): Promise<void> {
   const retryable = task.items.filter((it) => it.taskKey && itemCanRetry(it));
@@ -444,7 +459,7 @@ async function retryGroup(task: DownloadTask): Promise<void> {
 /**
  * 在工坊里重新解析这条记录。
  *
- * 组任务开它来源的那个合集：点进合集页能看到组里每一个物品，比单独开一个子项更接近
+ * 合集任务开它来源的那个合集：点进合集页能看到合集里每一个物品，比单独开一个子项更接近
  * 「这条记录原本是什么」；普通任务开物品自己。页面切换交给外层，这里只管把 id 递出去。
  */
 function openInWorkshop(task: DownloadTask): void {
@@ -466,8 +481,8 @@ function humanEta(seconds: number): string {
 /**
  * 这条任务此刻的下载速度。
  *
- * 组任务自己没有连接，速度在各子任务身上，所以要把还在跑的子任务加起来——
- * 否则整组下载时卡片上永远没有速度，只能干看百分比涨。
+ * 合集任务自己没有连接，速度在各子任务身上，所以要把还在跑的子任务加起来——
+ * 否则整个合集下载时卡片上永远没有速度，只能干看百分比涨。
  */
 function speedOf(task: DownloadTask): number {
   if (task.speed) return task.speed;
@@ -485,7 +500,7 @@ function speedOf(task: DownloadTask): number {
 /**
  * 这条任务的起算时刻。
  *
- * 组任务自己不进取牌队列，`startedAt` 可能是空的；退回到子任务里最早开始的那个，
+ * 合集任务自己不进取牌队列，`startedAt` 可能是空的；退回到子任务里最早开始的那个，
  * 这样连旧记录也能算出「这一整趟花了多久」。
  */
 function startMs(task: DownloadTask): number | null {
@@ -589,7 +604,7 @@ function percentOf(task: DownloadTask): number {
   if (task.status === "verifying") {
     return Math.min(100, Math.max(0, task.percent));
   }
-  // 组任务按字节算：15 个文件里已经下了 3 个半，进度条就该走 1/4 左右，
+  // 合集任务按字节算：15 个文件里已经下了 3 个半，进度条就该走 1/4 左右，
   // 而「几个文件下完了」那种算法在长文件上会长时间纹丝不动。
   if (task.items.length) {
     const total = totalBytesOf(task);
@@ -685,7 +700,7 @@ interface Lane {
   title: string;
 }
 
-function lanesOf(task: DownloadTask): Lane[] {
+function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   const chunks = task.chunks ?? [];
   if (!chunks.length) return [];
 
@@ -699,7 +714,7 @@ function lanesOf(task: DownloadTask): Lane[] {
     }));
   }
 
-  const per = Math.ceil(chunks.length / MAX_LANES);
+  const per = Math.ceil(chunks.length / limit);
   const lanes: Lane[] = [];
   for (let i = 0; i < chunks.length; i += per) {
     const group = chunks.slice(i, i + per);
@@ -974,12 +989,21 @@ function lanesOf(task: DownloadTask): Lane[] {
                 直连
               </span>
               <template v-if="task.items.length">
-                <span class="chip group" title="组：这几个文件合起来才算一个 MOD">
-                  组 · {{ task.items.length }} 个文件
+                <span class="chip group" title="合集：这几个文件合起来才算一个 MOD">
+                  合集 · {{ task.items.length }} 个文件
                 </span>
               </template>
               <span v-else class="chip ws">WORKSHOP</span>
               <span class="chip" :class="statusClass(task)">{{ statusText(task) }}</span>
+              <!-- 下完之后文件被删了（MOD 库里清掉 / 手动删了）：光写「已完成」
+                   会让人以为文件还在库里 -->
+              <span
+                v-if="task.status === 'done' && task.filesPresent === false"
+                class="chip gone"
+                title="这条任务下好的文件已经不在库里了（在 MOD 库里删过，或手动删了文件）"
+              >
+                文件已不在
+              </span>
             </div>
 
             <div class="meta-line">
@@ -1038,14 +1062,14 @@ function lanesOf(task: DownloadTask): Lane[] {
               <span v-if="task.status === 'paused'" class="progress-speed paused-note">
                 进度已保留，点「开始」继续
               </span>
-              <!-- 整组还在跑的时候，也得让人知道里头已经有一条废了，否则要等收尾才看见 -->
+              <!-- 整个合集还在跑的时候，也得让人知道里头已经有一条废了，否则要等收尾才看见 -->
               <span v-if="failItemCount(task)" class="progress-speed fail-note">
                 {{ failItemCount(task) }} 个文件下载失败
               </span>
               <span class="progress-num">{{ Math.round(percentOf(task)) }}%</span>
             </div>
 
-            <!-- 组任务的子项：哪一 Part 卡住了一眼看得出来 -->
+            <!-- 合集任务的子项：哪一 Part 卡住了一眼看得出来 -->
             <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
               <li
                 v-for="item in task.items"
@@ -1058,8 +1082,26 @@ function lanesOf(task: DownloadTask): Lane[] {
                   {{ itemStateText(itemStatus(item)) }}
                 </span>
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
-                <span class="gi-track" aria-hidden="true">
-                  <span class="gi-fill" :style="{ width: `${itemPercent(item) ?? 0}%` }" />
+                <span
+                  class="gi-track"
+                  :class="{ segmented: itemLanes(item).length }"
+                  aria-hidden="true"
+                >
+                  <template v-if="itemLanes(item).length">
+                    <span
+                      v-for="lane in itemLanes(item)"
+                      :key="lane.key"
+                      class="gi-seg"
+                      :title="lane.title"
+                    >
+                      <span
+                        class="gi-seg-fill"
+                        :class="lane.status"
+                        :style="{ width: `${lane.pct}%` }"
+                      />
+                    </span>
+                  </template>
+                  <span v-else class="gi-fill" :style="{ width: `${itemPercent(item) ?? 0}%` }" />
                 </span>
                 <span class="gi-pct mono">
                   {{ itemPercent(item) === null ? "—" : `${Math.round(itemPercent(item)!)}%` }}
@@ -1130,10 +1172,19 @@ function lanesOf(task: DownloadTask): Lane[] {
                 直连
               </span>
               <span v-if="task.items.length" class="chip group">
-                组 · {{ task.items.length }} 个文件
+                合集 · {{ task.items.length }} 个文件
               </span>
               <span v-else class="chip ws">WORKSHOP</span>
               <span class="chip" :class="statusClass(task)">{{ statusText(task) }}</span>
+              <!-- 下完之后文件被删了（MOD 库里清掉 / 手动删了）：光写「已完成」
+                   会让人以为文件还在库里 -->
+              <span
+                v-if="task.status === 'done' && task.filesPresent === false"
+                class="chip gone"
+                title="这条任务下好的文件已经不在库里了（在 MOD 库里删过，或手动删了文件）"
+              >
+                文件已不在
+              </span>
               <!-- 只有「游戏缓存」值得单独标一下（说明没走网络）；CDN 直链是默认路径，
                    每张卡都挂一个等于噪音 -->
               <span v-if="task.source === 'game-cache'" class="chip">游戏缓存</span>
@@ -1141,7 +1192,7 @@ function lanesOf(task: DownloadTask): Lane[] {
 
             <div class="meta-line">
               <span v-if="task.items.length" class="mono">{{ groupSummary(task) }}</span>
-              <!-- 组任务是「一个合集」，普通任务是「一个物品」，但都该报出自己是哪个 id -->
+              <!-- 合集任务是「一个合集」，普通任务是「一个物品」，但都该报出自己是哪个 id -->
               <template v-if="task.collectionId">
                 <span class="dot-sep">·</span>
                 <span class="mono">#{{ task.collectionId }}</span>
@@ -1157,7 +1208,7 @@ function lanesOf(task: DownloadTask): Lane[] {
                 <span class="dot-sep">·</span>
                 <span>{{ formatRelative(task.finishedAt) }}</span>
               </template>
-              <!-- 已落定的组任务也要能摊开看：哪些下成了、哪个是补下的 -->
+              <!-- 已落定的合集任务也要能摊开看：哪些下成了、哪个是补下的 -->
               <button
                 v-if="task.items.length"
                 class="items-toggle"
@@ -1187,7 +1238,7 @@ function lanesOf(task: DownloadTask): Lane[] {
               <button class="link" @click="openAddonsDir()">打开库目录</button>
             </div>
 
-            <!-- 历史里的组任务同样能摊开：8/9 那种情况得看得出缺的是哪一个 -->
+            <!-- 历史里的合集任务同样能摊开：8/9 那种情况得看得出缺的是哪一个 -->
             <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
               <li
                 v-for="item in task.items"
@@ -1200,8 +1251,26 @@ function lanesOf(task: DownloadTask): Lane[] {
                   {{ itemStateText(itemStatus(item)) }}
                 </span>
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
-                <span class="gi-track" aria-hidden="true">
-                  <span class="gi-fill" :style="{ width: `${itemPercent(item) ?? 0}%` }" />
+                <span
+                  class="gi-track"
+                  :class="{ segmented: itemLanes(item).length }"
+                  aria-hidden="true"
+                >
+                  <template v-if="itemLanes(item).length">
+                    <span
+                      v-for="lane in itemLanes(item)"
+                      :key="lane.key"
+                      class="gi-seg"
+                      :title="lane.title"
+                    >
+                      <span
+                        class="gi-seg-fill"
+                        :class="lane.status"
+                        :style="{ width: `${lane.pct}%` }"
+                      />
+                    </span>
+                  </template>
+                  <span v-else class="gi-fill" :style="{ width: `${itemPercent(item) ?? 0}%` }" />
                 </span>
                 <span class="gi-pct mono">
                   {{ itemPercent(item) === null ? "—" : `${Math.round(itemPercent(item)!)}%` }}
@@ -1235,7 +1304,7 @@ function lanesOf(task: DownloadTask): Lane[] {
             <button
               v-if="task.status !== 'done'"
               class="btn btn-ghost btn-sm"
-              :title="task.items.length ? '重下这个组里没成的文件，已完成的不会重下' : '从头重下这条任务'"
+              :title="task.items.length ? '重下这个合集里没成的文件，已完成的不会重下' : '从头重下这条任务'"
               @click="task.items.length ? retryGroup(task) : retry(task.key)"
             >
               <Icon name="refresh" :size="14" /> 重试
@@ -1610,7 +1679,7 @@ function lanesOf(task: DownloadTask): Lane[] {
   padding: 1px 6px;
 }
 
-/* 组任务：一条任务代表好几个文件，用强调色标出来，
+/* 合集任务：一条任务代表好几个文件，用强调色标出来，
    否则用户会以为「下载列表里少了几条」 */
 .chip.group {
   color: var(--accent);
@@ -1642,7 +1711,7 @@ function lanesOf(task: DownloadTask): Lane[] {
   background: var(--hover);
 }
 
-/* 组的子项列表：一行一个文件。状态、进度、体积各占一列，行尾才放操作按钮 ——
+/* 合集的子项列表：一行一个文件。状态、进度、体积各占一列，行尾才放操作按钮 ——
    光靠一句文字说「排队 / 失败」，扫九行看不出谁在动、谁掉队了 */
 .group-items {
   list-style: none;
@@ -1740,6 +1809,43 @@ function lanesOf(task: DownloadTask): Lane[] {
   transition: width 0.3s ease;
 }
 
+/* 子项的分块条：和上面的大条同一套观感，只是窄——不留缝，一格接一格 */
+.gi-track.segmented {
+  display: flex;
+  gap: 0;
+}
+
+.gi-seg {
+  flex: 1 1 0;
+  min-width: 2px;
+  height: 100%;
+  overflow: hidden;
+}
+
+.gi-seg-fill {
+  display: block;
+  height: 100%;
+  background: var(--text-3);
+  transition: width 0.3s ease;
+}
+
+.gi-seg-fill.done {
+  background: var(--ok);
+  opacity: 0.5;
+}
+
+.gi-seg-fill.running {
+  background: var(--accent-grad);
+}
+
+.gi-seg-fill.waiting {
+  opacity: 0.28;
+}
+
+.gi-seg-fill.retrying {
+  background: var(--warn);
+}
+
 /* 下完的那几条压淡一半：九行满格绿条会连成一片「绿色矩阵」，把注意力从
    真正在动的那行抢走。状态列已经说了「完成」，条只是结构性的存在 */
 .gi.done .gi-fill {
@@ -1832,11 +1938,19 @@ function lanesOf(task: DownloadTask): Lane[] {
 }
 
 /* 部分失败：8/9 下成的那种。用警告色而不是失败红 —— 一大半已经落在库里了，
-   跟「一个都没下成」用同一个颜色会让人以为整组白干 */
+   跟「一个都没下成」用同一个颜色会让人以为整个合集白干 */
 .chip.partial {
   color: var(--warn-text);
   background: var(--warn-soft);
   border-color: var(--warn-line);
+}
+
+/* 文件已经不在库里：用告警色，但比「失败」轻——这不是下载出错，是后来被删了 */
+.chip.gone {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
+  cursor: help;
 }
 
 .chip.canceled {
@@ -2034,15 +2148,13 @@ function lanesOf(task: DownloadTask): Lane[] {
    一条进度条按线程数平分成 N 段，每段只填自己那一路的完成比例。
    段与段之间不留缝：整条底槽是连续的，各段只负责自己那截的填充，
    圆角交给外层裁切，否则 4 段并排会切出 8 个半圆缺口，看着像断成几节。
-   小块队列是另一回事：一块一格、随队列往后推进，留 1px 缝才看得出「下一块开始了」。 */
+   小块队列也一样——1px 的缝在浅色底槽上就是一串白道，远看像进度条被打断了；
+   「这一块下完了」靠的是填充色变绿、下一块开始冒头，不靠缝。 */
 .track.segmented {
   display: flex;
   gap: 0;
   background: var(--fill);
   overflow: hidden;
-}
-.track.segmented.queue {
-  gap: 1px;
 }
 .chunk {
   flex: 1 1 0;

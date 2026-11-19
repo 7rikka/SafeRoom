@@ -2,7 +2,6 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
-import { useUpdate } from "@/composables/useUpdate";
 import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
 import { NAV_ITEMS } from "@/nav";
@@ -19,12 +18,17 @@ defineEmits<{
 }>();
 
 /** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
-/** 构建时的版本号；beta 频道会显示成 `0.0.1-beta`，由 useUpdate 统一处理 */
+/**
+ * 构建时的版本号，**和「接收哪个频道的更新」无关**。
+ *
+ * 那个频道只是「以后拉哪个 feed」的偏好：今天换成测试版，手上跑的仍然是同一个
+ * 编译产物，版本号不该跟着变成 `0.0.1-beta`。`-beta` 后缀只用在 feed 回报的
+ * 版本上（见 useUpdate 的 versionLabel）。
+ */
 const APP_VERSION = __APP_VERSION__;
 
 const { mods, activeLibrary } = useLibrary();
 /** 只为了版本号后缀：beta 频道显示 `x.y.z-beta` */
-const { versionLabel } = useUpdate();
 const { theme, themes, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
 
@@ -131,8 +135,8 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
         <span class="brand-sub"
           >SAFEROOM<span
             class="ver"
-            :title="`当前版本 ${versionLabel(APP_VERSION)}`"
-            >v{{ versionLabel(APP_VERSION) }}</span
+            :title="`当前版本 v${APP_VERSION}`"
+            >v{{ APP_VERSION }}</span
           ></span
         >
       </div>

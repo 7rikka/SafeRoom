@@ -8,6 +8,7 @@ import type { IconName } from "@/components/icon-paths";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
+import { motionAllowed } from "@/composables/useMotion";
 import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
 import {
@@ -518,6 +519,37 @@ async function commitEdit() {
   await rename(props.mod, !next || next === props.mod.title ? null : next);
 }
 
+/**
+ * 关抽屉：先播完滑出动画再交还给父组件。
+ *
+ * 父组件是 `v-if="selected"`，直接 emit 会让整块面板当场消失，右侧推入的那股
+ * 动量就断在半空、关闭时又硬切。这里自己播完退场（CSS 的 drawer-out）再走，
+ * 期间挡住重复触发（Esc 连按、按钮连点）。
+ *
+ * 用 animationend 而不是 setTimeout：定时器和 CSS 时长各写一个数，改一处忘了
+ * 另一处就会在半路卸载面板（滑到七成突然消失）。400ms 只是兜底——动画被中途
+ * 掐掉（窗口失焦、元素被隐藏）时也保证关得掉。
+ */
+const closing = ref(false);
+let closeTimer = 0;
+
+function requestClose() {
+  if (closing.value) return;
+  if (!motionAllowed()) {
+    emit("close");
+    return;
+  }
+  closing.value = true;
+  closeTimer = window.setTimeout(() => emit("close"), 400);
+}
+
+/** 进来的动画也会冒到这里，靠 closing 挡掉；子元素的动画靠 target 判断 */
+function onDrawerAnimEnd(event: AnimationEvent) {
+  if (!closing.value || event.target !== event.currentTarget) return;
+  window.clearTimeout(closeTimer);
+  emit("close");
+}
+
 function onKey(event: KeyboardEvent) {
   if (event.key !== "Escape") return;
   // 大图开着时 Esc 只关大图，抽屉留着——不然看图看到一半整块面板都没了
@@ -525,7 +557,7 @@ function onKey(event: KeyboardEvent) {
     preview.value = false;
     return;
   }
-  if (!editing.value) emit("close");
+  if (!editing.value) requestClose();
 }
 
 async function onDelete() {
@@ -538,7 +570,8 @@ async function onDelete() {
   });
   if (!ok) return;
   const ok2 = await deleteMod(props.mod);
-  if (ok2) emit("close");
+  // 删掉的正是抽屉里这一条，跟着走滑出，别让用户盯着一个已经不存在的 MOD
+  if (ok2) requestClose();
 }
 
 onMounted(() => {
@@ -549,6 +582,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKey);
+  window.clearTimeout(closeTimer);
   document.body.style.overflow = "";
 });
 
@@ -563,11 +597,11 @@ watch(
 
 <template>
   <Teleport to="body">
-    <div class="overlay" @click.self="emit('close')">
-      <aside class="drawer fade-up" role="dialog" aria-modal="true">
+    <div class="overlay" :class="{ closing }" @click.self="requestClose">
+      <aside class="drawer" role="dialog" aria-modal="true" @animationend="onDrawerAnimEnd">
         <header class="top">
           <span class="eyebrow">MOD 详情</span>
-          <button class="icon-btn" title="关闭 (Esc)" @click="emit('close')">
+          <button class="icon-btn" title="关闭 (Esc)" @click="requestClose">
             <Icon name="x" :size="15" />
           </button>
         </header>
@@ -1056,6 +1090,19 @@ watch(
   }
 }
 
+/* 退场：遮罩跟着一起淡掉，不然面板滑走了还剩一层灰挡着界面 */
+.overlay.closing {
+  animation: fade-out 0.2s ease both;
+  /* 滑出的这一下别再接收点击：否则点到的是「已经要关掉的东西」 */
+  pointer-events: none;
+}
+
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
 .drawer {
   width: min(460px, 94vw);
   height: 100%;
@@ -1064,6 +1111,27 @@ watch(
   background: var(--drawer-bg);
   border-left: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
+  /* 从右边界外整块推进来（位移正好等于自身宽度），比淡入更有方向感 */
+  animation: drawer-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes drawer-in {
+  from {
+    transform: translateX(100%);
+  }
+}
+
+.overlay.closing .drawer {
+  /* 退出比进入快一点（0.22s vs 0.34s）：关是用户已经决定的事，不该等。
+     曲线用减速而不是 ease-in——ease-in 的末段速度最高，量下来最后 10ms 要走
+     130px，看着像闪没了；减速曲线一路匀速离开视野，收得干净。 */
+  animation: drawer-out 0.22s cubic-bezier(0.4, 0, 0.2, 1) both;
+}
+
+@keyframes drawer-out {
+  to {
+    transform: translateX(100%);
+  }
 }
 
 .top {

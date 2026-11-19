@@ -39,7 +39,7 @@ function onKey(e: KeyboardEvent) {
           <div class="upd-title">
             <h3>发现新版本</h3>
             <p class="upd-sub">
-              <span class="ver">{{ versionLabel(available.current) }}</span>
+              <span class="ver">{{ available.current }}</span>
               <span class="arrow">→</span>
               <span class="ver new">{{ versionLabel(available.latest) }}</span>
               <span v-if="available.channel === 'beta'" class="chan">测试版</span>

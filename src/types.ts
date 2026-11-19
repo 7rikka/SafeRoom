@@ -54,7 +54,7 @@ export interface ModEntry {
   sha1: string | null;
   /** 工坊侧最后更新时间（毫秒），检查更新拿它和接口比 */
   workshopUpdated: number | null;
-  /** 所属组的 id（一个 VPK 最多一个组），没归组为 null */
+  /** 所属合集的 id（一个 VPK 最多一个合集），没归合集为 null */
   groupId: string | null;
   /** 同一基名的 VPK 份数（含自己），>1 表示库里有多份，界面标「多」 */
   versions: number;
@@ -246,9 +246,9 @@ export interface FoldersFile {
 }
 
 /**
- * 库里的「组」（`.saferoom/groups.json`）。
+ * 库里的「合集」（`.saferoom/groups.json`）。
  *
- * 和文件夹不是一回事：文件夹只是分类标签，组是「几个 VPK 合起来才算一个 MOD」
+ * 和文件夹不是一回事：文件夹只是分类标签，合集是「几个 VPK 合起来才算一个 MOD」
  * ——分包地图就是典型，拆开单独加载缺关卡，必须一起启用、一起装、一起进清单。
  */
 export interface ModGroup {
@@ -259,9 +259,9 @@ export interface ModGroup {
   source: "workshop" | "manual";
   /** 工坊合集 id（`source=workshop` 时才有） */
   collectionId: string | null;
-  /** 组成员（相对库根的文件名），顺序即加载顺序 */
+  /** 合集成员（相对库根的文件名），顺序即加载顺序 */
   members: string[];
-  /** 组封面（工坊合集预览图）；手动建的组没有 */
+  /** 合集封面（工坊合集预览图）；手动建的合集没有 */
   cover: string | null;
   note: string | null;
 }
@@ -986,7 +986,7 @@ export type DownloadStatus =
   | "copying"
   /** 下载完了，正在校验 VPK 结构与 CRC32 */
   | "verifying"
-  /** 组任务的壳：子任务在跑，它只汇总进度，本身不下载 */
+  /** 合集任务的壳：子任务在跑，它只汇总进度，本身不下载 */
   | "grouping"
   | "paused"
   | "done"
@@ -1027,21 +1027,39 @@ export interface DownloadTask {
   /** 这条任务下载时实际用的代理；null 表示直连（游戏缓存复制也一定是 null） */
   proxy: string | null;
   files: string[];
+  /**
+   * 落盘的文件现在还在不在库里。
+   *
+   * 后端列任务时按磁盘现算：`done` 只是「当时下完并写进过库」，用户在 MOD 库里
+   * 把 MOD 删掉之后这条记录仍然在，但文件已经没了。
+   */
+  filesPresent: boolean;
   error: string | null;
   createdAt: number;
   startedAt: number | null;
   finishedAt: number | null;
-  /** 组任务的子项（空 = 普通单物品任务） */
+  /** 合集任务的子项（空 = 普通单物品任务） */
   items: DownloadItem[];
-  /** 组名（组任务才有） */
+  /** 合集名（合集任务才有） */
   groupName: string | null;
-  /** 来源工坊合集 id（组任务才有） */
+  /** 来源工坊合集 id（合集任务才有） */
   collectionId: string | null;
-  /** 父组任务的 key（子任务才有）：前端据此把子任务从列表里藏起来 */
+  /** 父合集任务的 key（子任务才有）：前端据此把子任务从列表里藏起来 */
   parent: string | null;
 }
 
-/** 组下载里的一个子项 */
+/** 批量删除的结果（`mod_delete_many`） */
+export interface DeleteManyResult {
+  /** 删除后重新扫出来的库列表 */
+  mods: ModEntry[];
+  deleted: number;
+  /** 没删掉的，一条一句「文件名：原因」 */
+  failed: string[];
+  /** 这轮是彻底删除（false = 移入回收站） */
+  permanent: boolean;
+}
+
+/** 合集下载里的一个子项 */
 export interface DownloadItem {
   workshopId: string;
   title: string;
@@ -1053,7 +1071,7 @@ export interface DownloadItem {
   taskKey: string | null;
 }
 
-/** 组下载的一个子项（入队时从前端传） */
+/** 合集下载的一个子项（入队时从前端传） */
 export interface GroupDownloadItem {
   workshopId: string;
   title: string;

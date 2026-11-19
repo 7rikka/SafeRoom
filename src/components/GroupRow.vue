@@ -7,14 +7,14 @@ import { formatBytes } from "@/utils";
 import type { ModEntry, ModGroup } from "@/types";
 
 /**
- * 表格视图里的一行「组」。
+ * 表格视图里的一行「合集」。
  *
- * 故意做得和 MOD 行同一副骨架（同样的 grid 列、同样的 min-height），因为组在库
+ * 故意做得和 MOD 行同一副骨架（同样的 grid 列、同样的 min-height），因为合集在库
  * 里就是和单个 MOD 同级的一个条目——它同样能整体加入清单、整体启用。区别只有
  * 两处：缩略图换成一个包（这几个文件合起来才算一个 MOD），展开后是成员明细，
  * 而不是打开详情抽屉。
  *
- * 两个根节点：第一是组行本身，第二是展开出来的明细行（跨满整行）。
+ * 两个根节点：第一是合集行本身，第二是展开出来的明细行（跨满整行）。
  */
 const props = defineProps<{
   group: ModGroup;
@@ -24,27 +24,27 @@ const props = defineProps<{
   computing: boolean;
   totalBytes: number;
   /**
-   * 这个组在加载顺序里的位置（0 起）。`null` = 当前不是按加载顺序看，
-   * 那格就还显示「组」而不是一个假的排名。
+   * 这个合集在加载顺序里的位置（0 起）。`null` = 当前不是按加载顺序看，
+   * 那格就还显示「合集」而不是一个假的排名。
    */
   rank?: number | null;
   canUp?: boolean;
   canDown?: boolean;
   /**
-   * 组在加载顺序里的位次（0 起），只读。
+   * 合集在加载顺序里的位次（0 起），只读。
    *
    * 编辑优先级时用 `rank`（那是块序号，可以上下挪）；其它排序方式下 `rank` 是
-   * null，这一格就显示真正的位次——组和 MOD 一样排在加载顺序里，不该只写一个「组」。
+   * null，这一格就显示真正的位次——合集和 MOD 一样排在加载顺序里，不该只写一个「合集」。
    */
   loadRank?: number | null;
-  /** 整组启停正在写盘 */
+  /** 整个合集启停正在写盘 */
   busy?: boolean;
   /**
-   * 这一块在加载顺序里的 key（`g:<组 id>`）。
+   * 这一块在加载顺序里的 key（`g:<合集 id>`）。
    *
-   * 表格的交换动画按 `data-file` 认行：块是组的时候没有名为「文件」的东西，
-   * 只能把块 key 塞进去，否则组和 MOD 换位时组那一行是不动的（MOD 滑走了、
-   * 组留在原地，看起来像两行交换了内容）。
+   * 表格的交换动画按 `data-file` 认行：块是合集的时候没有名为「文件」的东西，
+   * 只能把块 key 塞进去，否则合集和 MOD 换位时合集那一行是不动的（MOD 滑走了、
+   * 合集留在原地，看起来像两行交换了内容）。
    */
   rowKey?: string;
   /** 刚被用户挪过：底色亮一下，跟着一起滑 */
@@ -53,9 +53,23 @@ const props = defineProps<{
   dragEnabled?: boolean;
   dragging?: boolean;
   dropTarget?: boolean;
-  /** 有 MOD 正被拖到这一行上（松手就加进这个组） */
+  /** 有 MOD 正被拖到这一行上（松手就加进这个合集） */
   dropInto?: boolean;
+  /**
+   * 合集内已被勾选的文件数。
+   *
+   * 合集的勾选框不代表「合集」这个对象（合集没法删，只能解散），它代表合集里的文件：
+   * 数到几个就画成全选 / 半选，勾上就是把这几个文件一起加进 selected。
+   */
+  pickedCount?: number;
 }>();
+
+/** 合集内文件是否已全被勾上（勾选框的全选态） */
+const allPicked = computed(
+  () => props.members.length > 0 && (props.pickedCount ?? 0) >= props.members.length,
+);
+/** 只勾了一部分：显示半选，提示「这一组里还有没选上的」 */
+const somePicked = computed(() => !allPicked.value && (props.pickedCount ?? 0) > 0);
 
 const emit = defineEmits<{
   (e: "toggle"): void;
@@ -65,26 +79,28 @@ const emit = defineEmits<{
   (e: "open", mod: ModEntry): void;
   (e: "remove-member", mod: ModEntry): void;
   (e: "copy", text: string): void;
-  /** 整组上移 / 下移一格（成员不能拆开单独挪） */
+  /** 整个合集上移 / 下移一格（成员不能拆开单独挪） */
   (e: "move", delta: number): void;
-  /** 组内上移 / 下移一个成员（组内加载顺序） */
+  /** 合集内上移 / 下移一个成员（合集内加载顺序） */
   (e: "move-member", mod: ModEntry, delta: number): void;
   /**
-   * 整组启用 / 禁用。
+   * 整个合集启用 / 禁用。
    *
-   * 组成员不能单独开关：几个 VPK 合起来才算一个 MOD，只开其中一半等于装了个
-   * 残缺的 MOD（分包地图缺一块会直接报错）。所以组行的开关就是这一组的开关。
+   * 合集行的开关是一次批量操作：把这一整块设成同一个状态。子项本身也能单独开关
+   * （展开后的明细里每行一个开关），所以这里只是「全开 / 全关」的快捷方式。
    */
   (e: "toggle-all", enabled: boolean): void;
+  /** 勾选 / 取消勾选合集内全部文件 */
+  (e: "pick-all", on: boolean): void;
   /**
    * 拖动换位。
    *
-   * 组要能拖：它和 MOD 都是加载顺序里的一块，箭头能挪、拖也应该能挪。
+   * 合集要能拖：它和 MOD 都是加载顺序里的一块，箭头能挪、拖也应该能挪。
    * 原生事件照原样交出去，拼装 dataTransfer 和算槽位都在表格那边做——
-   * 组自己不该知道「顺序表」长什么样。
+   * 合集自己不该知道「顺序表」长什么样。
    */
   (e: "drag", phase: "start" | "over" | "drop" | "leave" | "end", event: DragEvent): void;
-  /** 有 MOD 落在这个组上：加进组里 */
+  /** 有 MOD 落在这个合集上：加进合集里 */
   (e: "dropped", event: DragEvent): void;
 }>();
 
@@ -92,19 +108,50 @@ function moveMember(mod: ModEntry, delta: number) {
   emit("move-member", mod, delta);
 }
 
+/*
+ * 展开 / 收起的高度过渡。
+ *
+ * 明细高度不固定（成员从一两个到几十个），CSS 里写不出终点，只能用 JS 把
+ * scrollHeight 拿来当这一帧的 height；动画结束再清掉，之后内容变高（比如 sha1
+ * 补算完多出一行提示）不会被固定高度裁掉。
+ */
+function onExpandEnter(el: Element) {
+  const box = el as HTMLElement;
+  box.style.height = "0px";
+  box.style.opacity = "0";
+  // 先把 0 高度吃进一帧，否则这次赋值会和下面的目标值合并，动画根本不发生
+  void box.offsetHeight;
+  box.style.height = `${box.scrollHeight}px`;
+  box.style.opacity = "1";
+}
+
+function onExpandAfter(el: Element) {
+  const box = el as HTMLElement;
+  box.style.height = "";
+  box.style.opacity = "";
+}
+
+function onExpandLeave(el: Element) {
+  const box = el as HTMLElement;
+  box.style.height = `${box.scrollHeight}px`;
+  box.style.opacity = "1";
+  void box.offsetHeight;
+  box.style.height = "0px";
+  box.style.opacity = "0";
+}
+
 const enabledCount = computed(() => props.members.filter((m) => m.enabled).length);
-/** 全开会显示为「开」；只要缺一个就是关，点一下把整组打开 */
+/** 全开会显示为「开」；只要缺一个就是关，点一下把整个合集打开 */
 const allEnabled = computed(() => props.members.length > 0 && enabledCount.value === props.members.length);
 
 /**
  * 状态文字，和 MOD 行一样的两个词。
  *
- * 加「部分启用」这一档是因为组成员理论上不该分家：出现这种状态只可能是外部
- * 改了 addonlist（比如游戏里手动开关过、或者上次写盘被打断）。这时候既不能
- * 写「已启用」（骗人），也不能写「已禁用」（更像错的），就直接说出来。
+ * 「部分启用」是常态之一（子项可以单独开关），但仍然要写清楚：合集里几个文件
+ * 只开了一半时，既不能说「已启用」也不能说「已禁用」，直接说出来最省事。
  */
 const stateText = computed(() => {
-  if (props.members.length === 0) return "空组";
+  if (props.members.length === 0) return "空合集";
   if (enabledCount.value === 0) return "已禁用";
   if (allEnabled.value) return "已启用";
   return "部分启用";
@@ -120,6 +167,7 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
     class="row group-row"
     :class="{
       open: expanded,
+      picked: allPicked,
       moved,
       draggable: dragEnabled,
       dragging,
@@ -130,8 +178,8 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
     tabindex="0"
     role="button"
     :aria-expanded="expanded"
-    :aria-label="`组 ${group.name}`"
-    :title="`${group.name} · 点开看组内每个文件，右键有更多操作`"
+    :aria-label="`合集 ${group.name}`"
+    :title="`${group.name} · 点开看合集内每个文件，右键有更多操作`"
     @click="emit('toggle')"
     @keydown.enter.prevent="emit('toggle')"
     @contextmenu="emit('menu', $event)"
@@ -141,7 +189,20 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
     @dragleave="emit('drag', 'leave', $event)"
     @dragend="emit('drag', 'end', $event)"
   >
-    <div class="cell col-pick" />
+    <!-- 勾选框：勾的是「合集内这几个文件」，和单个 MOD 的勾选是同一份 selected，
+         所以批量删除、检查更新这些按文件走的操作能直接复用到整个合集 -->
+    <div class="cell col-pick" @click.stop>
+      <input
+        v-if="members.length"
+        type="checkbox"
+        class="pick-box"
+        :checked="allPicked"
+        :indeterminate.prop="somePicked"
+        :aria-label="`选择合集「${group.name}」里的 ${members.length} 个文件`"
+        :title="allPicked ? '取消勾选合集内全部文件' : '勾选合集内全部文件'"
+        @change="emit('pick-all', !allPicked)"
+      />
+    </div>
 
     <div class="cell name-cell">
       <span class="cover group-box">
@@ -150,7 +211,6 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
       <span class="name-text">
         <span class="name-line">
           <span class="name" :title="group.name">{{ group.name }}</span>
-          <span class="mini group-tag" title="组：这些 VPK 必须一起用">组</span>
         </span>
         <span class="name-sub">
           <span>{{ members.length }} 个文件</span>
@@ -164,14 +224,17 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
           </template>
         </span>
       </span>
+      <!-- 徽章放在名称块外面：名称是两行，挂在第一行上会跟右侧「体积」错半行，
+           放在 name-cell 里由 flex 居中，才和体积数字在同一水平线上 -->
+      <span class="mini group-tag" title="合集：这些 VPK 必须一起用">合集</span>
     </div>
 
     <div class="cell col-size num">{{ formatBytes(totalBytes) }}</div>
     <div class="cell col-tags">
       <span class="faint">—</span>
     </div>
-    <!-- 和 MOD 行同一套：文字 + 开关。文字说的是整组的状态（成员一律跟着走），
-         不写「2/3 启用」那种计数——那是组详情里的事 -->
+    <!-- 和 MOD 行同一套：文字 + 开关。文字说的是整个合集的状态（成员一律跟着走），
+         不写「2/3 启用」那种计数——那是合集详情里的事 -->
     <div class="cell col-state" @click.stop>
       <span
         class="state"
@@ -182,18 +245,18 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
       <ToggleSwitch
         :model-value="allEnabled"
         :busy="!!busy"
-        :title="`整组启用 / 禁用（${members.length} 个文件一起）`"
+        :title="`整个合集启用 / 禁用（${members.length} 个文件一起）`"
         @update:model-value="emit('toggle-all', $event)"
       />
     </div>
-    <!-- 加载顺序：整组占一格。上移/下移把这一整块连同成员一起挪，
-         组内成员的先后由展开后的明细里调 -->
+    <!-- 加载顺序：整个合集占一格。上移/下移把这一整块连同成员一起挪，
+         合集内成员的先后由展开后的明细里调 -->
     <div class="cell col-rank" @click.stop>
       <div v-if="rank !== null && rank !== undefined" class="rank-ctrl">
         <span class="rank-num">{{ rank + 1 }}</span>
         <button
           class="rank-btn"
-          title="整组上移（提高加载优先级）"
+          title="整个合集上移（提高加载优先级）"
           :disabled="canUp === false"
           @click="emit('move', -1)"
         >
@@ -201,7 +264,7 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
         </button>
         <button
           class="rank-btn"
-          title="整组下移（降低加载优先级）"
+          title="整个合集下移（降低加载优先级）"
           :disabled="canDown === false"
           @click="emit('move', 1)"
         >
@@ -213,38 +276,48 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
         class="rank-plain"
         :title="
           loadRank !== null && loadRank !== undefined
-            ? `整组从第 ${loadRank + 1} 位开始，${members.length} 个文件连续加载`
-            : `组内 ${members.length} 个文件连续加载`
+            ? `整个合集从第 ${loadRank + 1} 位开始，${members.length} 个文件连续加载`
+            : `合集内 ${members.length} 个文件连续加载`
         "
       >
-        {{ loadRank !== null && loadRank !== undefined ? `#${loadRank + 1}` : "组" }}
+        {{ loadRank !== null && loadRank !== undefined ? `#${loadRank + 1}` : "合集" }}
       </span>
     </div>
     <div class="cell col-act" @click.stop>
       <button class="icon-btn always" :title="expanded ? '收起成员' : '展开成员'" @click="emit('toggle')">
         <Icon name="chevronRight" :size="15" />
       </button>
-      <button class="icon-btn always" title="重命名组" @click="emit('rename')">
+      <button class="icon-btn always" title="重命名合集" @click="emit('rename')">
         <Icon name="pencil" :size="14" />
       </button>
-      <button class="icon-btn always danger" title="解散组（不动 vpk 文件）" @click="emit('disband')">
+      <button class="icon-btn always danger" title="解散合集（不动 vpk 文件）" @click="emit('disband')">
         <Icon name="trash" :size="14" />
       </button>
     </div>
   </div>
 
-  <div v-if="expanded" class="row group-expand">
-    <GroupDetail
-      :group="group"
-      :members="members"
-      :sha1="sha1"
-      :computing="computing"
-      @open="emit('open', $event)"
-      @remove-member="emit('remove-member', $event)"
-      @move-member="moveMember"
-      @copy="emit('copy', $event)"
-    />
-  </div>
+  <Transition
+    name="g-slide"
+    @enter="onExpandEnter"
+    @after-enter="onExpandAfter"
+    @leave="onExpandLeave"
+    @after-leave="onExpandAfter"
+  >
+    <div v-if="expanded" class="row group-expand">
+      <div class="g-clip">
+        <GroupDetail
+          :group="group"
+          :members="members"
+          :sha1="sha1"
+          :computing="computing"
+          @open="emit('open', $event)"
+          @remove-member="emit('remove-member', $event)"
+          @move-member="moveMember"
+          @copy="emit('copy', $event)"
+        />
+      </div>
+    </div>
+  </Transition>
 </template>
 
 <style scoped>
@@ -266,6 +339,11 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   background: var(--hover);
 }
 
+/* 合集内文件全被勾上：和 MOD 行选中时同一个底色，一眼看出「这整个合集都在选里」 */
+.group-row.picked {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
+}
+
 .cell {
   min-width: 0;
 }
@@ -275,14 +353,21 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   place-items: center;
 }
 
+.pick-box {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 .name-cell {
   display: flex;
   align-items: center;
   gap: 9px;
 }
 
-/* 组图标：和文件夹卡一个语言（强调色淡底），但图标是「包」不是文件夹——
-   文件夹是分类，组是「一整套」 */
+/* 合集图标：和文件夹卡一个语言（强调色淡底），但图标是「包」不是文件夹——
+   文件夹是分类，合集是「一整套」 */
 .cover.group-box {
   flex: 0 0 auto;
   width: 34px;
@@ -317,7 +402,7 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  /* 名字吃掉剩余宽度，右侧「组」标签就落在 WORKSHOP 那一列上 */
+  /* 名字吃掉剩余宽度，右侧「合集」标签就落在 WORKSHOP 那一列上 */
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -339,6 +424,7 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
 }
 
 .mini.group-tag {
+  flex: 0 0 auto;
   font-size: 9.5px;
   font-weight: 600;
   padding: 1px 5px;
@@ -424,7 +510,7 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   gap: 2px;
 }
 
-/* 组的操作按钮常显：组没有「悬停才出现操作」的必要，它本来就是个容器 */
+/* 合集的操作按钮常显：合集没有「悬停才出现操作」的必要，它本来就是个容器 */
 .icon-btn.always {
   width: 26px;
   height: 26px;
@@ -469,7 +555,7 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   box-shadow: inset 0 2px 0 var(--accent);
 }
 
-/* 拖 MOD 进来：整行铺一层强调色，比一条线更清楚「松手就进这个组」 */
+/* 拖 MOD 进来：整行铺一层强调色，比一条线更清楚「松手就进这个合集」 */
 .group-row.drop-into {
   background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
   box-shadow: inset 0 0 0 1px var(--accent-line);
@@ -482,14 +568,25 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
   background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
 }
 
-/* 展开的明细：跨满整行，底色压暗一档表示这是组的内部 */
+/* 展开的明细：跨满整行，底色压暗一档表示这是合集的内部。
+   padding 挪到内层 .g-clip：外层要参与高度动画，自己带 padding 时 height:0
+   也还剩二十几像素，收起时那一条细缝一直在 */
 .group-expand {
   display: block;
   min-height: 0;
-  padding: 10px 14px 12px;
+  padding: 0;
+  overflow: hidden;
   background: var(--panel);
   border-bottom: 1px solid var(--line-soft);
   cursor: default;
+  transition:
+    height 0.22s cubic-bezier(0.22, 0.61, 0.36, 1),
+    opacity 0.16s ease;
+}
+
+.g-clip {
+  /* 左右和普通行的 12px 内边距对齐：明细表的右边线不该比上面那行的按钮更靠里 */
+  padding: 10px 12px 12px;
 }
 
 .group-expand:hover {

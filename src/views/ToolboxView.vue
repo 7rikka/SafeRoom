@@ -1865,7 +1865,7 @@ function isDeadRow(s: ServerInfo): boolean {
  *
  * 无响应的那些单独成段拼在最后：刷新完想找「还有谁活着」，眼睛不该被一片
  * 「无响应」挡在半路上，所以它们**不参与任何排序**（升序降序都原样沉底），
- * 只在组内保持原来的先后。
+ * 只在合集内保持原来的先后。
  */
 const visibleRows = computed(() => {
   const list = rows.value.filter(matchesFilter);
@@ -3307,8 +3307,7 @@ function copyXhairAutoexec() {
           </div>
 
           <p class="hint">
-            进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效 ——
-            命令用 <span class="mono">;</span> 分隔，一次全执行。
+            进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效
           </p>
           <pre class="xh-code mono">{{ xhairConsoleCode }}</pre>
 

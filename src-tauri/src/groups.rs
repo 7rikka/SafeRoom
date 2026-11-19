@@ -1,17 +1,17 @@
-//! 库内「组」：`<库>/.saferoom/groups.json`。
+//! 库内「合集」：`<库>/.saferoom/groups.json`。
 //!
-//! **组和文件夹不是一回事**，虽然两边都只是记了个归属：
+//! **合集和文件夹不是一回事**，虽然两边都只是记了个归属：
 //!
 //! - 文件夹（`folders.rs`）纯粹是分类标签，一个 MOD 归哪儿不影响它怎么用；
-//! - 组是「几个 VPK 合起来才算一个 MOD」。分包地图最典型：`map_p1.vpk` +
+//! - 合集是「几个 VPK 合起来才算一个 MOD」。分包地图最典型：`map_p1.vpk` +
 //!   `map_p2.vpk` 拆开单独加载就是缺关卡，必须一起启用、一起装、一起进清单。
 //!
-//! 所以组是有语义的整体：组本身在 MOD 库里和单个 MOD 同级（能整体加入清单、
-//! 整体启停、整体推送到游戏），组成员带「组」标签。
+//! 所以合集是有语义的整体：合集本身在 MOD 库里和单个 MOD 同级（能整体加入清单、
+//! 整体启停、整体推送到游戏），合集成员带「合集」标签。
 //!
-//! 一个 VPK **最多属于一个组**：两个组共用一份文件时，「整体启用」到底该听谁的
-//! 就说不清了，界面上也会出现同一个文件挂两个组标签的怪相。重复加入会自动从
-//! 原来的组里摘掉。
+//! 一个 VPK **最多属于一个合集**：两个合集共用一份文件时，「整体启用」到底该听谁的
+//! 就说不清了，界面上也会出现同一个文件挂两个合集标签的怪相。重复加入会自动从
+//! 原来的合集里摘掉。
 //!
 //! ```json
 //! {
@@ -36,7 +36,7 @@ use crate::error::{AppError, AppResult};
 use crate::mods_meta::state_dir;
 
 pub const GROUPS_FILE: &str = "groups.json";
-/// 一个库最多多少个组（和文件夹同量级：再多侧栏放不下，该用清单了）
+/// 一个库最多多少个合集（和文件夹同量级：再多侧栏放不下，该用清单了）
 pub const MAX_GROUPS: usize = 200;
 
 fn now_millis() -> u64 {
@@ -51,7 +51,7 @@ fn key(name: &str) -> String {
     name.replace('\\', "/").to_ascii_lowercase()
 }
 
-/// 组的来源：工坊合集下载出来的，还是用户在库里手动画出来的。
+/// 合集的来源：工坊合集下载出来的，还是用户在库里手动画出来的。
 fn norm_source(source: Option<&str>) -> String {
     match source.map(str::trim) {
         Some("workshop") => "workshop".to_string(),
@@ -69,9 +69,9 @@ pub struct Group {
     pub source: String,
     /// 工坊合集 id（`source=workshop` 时才有），用于「回工坊看看有没有更新」
     pub collection_id: Option<String>,
-    /// 组成员：相对库根的 fileName 原样保存，顺序即加载顺序
+    /// 合集成员：相对库根的 fileName 原样保存，顺序即加载顺序
     pub members: Vec<String>,
-    /// 组封面（工坊合集预览图 URL）。手动建的组没有，界面上退回默认图标
+    /// 合集封面（工坊合集预览图 URL）。手动建的合集没有，界面上退回默认图标
     pub cover: Option<String>,
     pub note: Option<String>,
 }
@@ -84,7 +84,7 @@ pub struct GroupsFile {
 }
 
 impl GroupsFile {
-    /// 某个文件属于哪个组（返回组 id）。
+    /// 某个文件属于哪个合集（返回合集 id）。
     pub fn group_of(&self, file: &str) -> Option<&str> {
         let k = key(file);
         self.groups
@@ -93,7 +93,7 @@ impl GroupsFile {
             .map(|g| g.id.as_str())
     }
 
-    /// 按 id 取一份组（测试里断言用的读口；正式路径都是拿 id 直接改 store）。
+    /// 按 id 取一份合集（测试里断言用的读口；正式路径都是拿 id 直接改 store）。
     #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
@@ -118,8 +118,8 @@ impl GroupStore {
         if data.version == 0 {
             data.version = 1;
         }
-        // 老版本可能留下重复归属（同一文件在两个组里）：只保留第一个，别让界面
-        // 显示两个「组」标签、也别让「整体启用」同时指两个组。
+        // 老版本可能留下重复归属（同一文件在两个合集里）：只保留第一个，别让界面
+        // 显示两个「合集」标签、也别让「整体启用」同时指两个合集。
         let mut seen = std::collections::BTreeSet::new();
         for group in data.groups.iter_mut() {
             group.members.retain(|m| {
@@ -136,7 +136,7 @@ impl GroupStore {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(&self.data)
-            .map_err(|e| AppError::other(format!("组序列化失败: {e}")))?;
+            .map_err(|e| AppError::other(format!("合集序列化失败: {e}")))?;
         std::fs::write(&self.path, text)?;
         Ok(())
     }
@@ -145,7 +145,7 @@ impl GroupStore {
         self.data.clone()
     }
 
-    /// 建组。`files` 会先剔掉已在别的组里的（一个文件只属于一个组）。
+    /// 建合集。`files` 会先剔掉已在别的合集里的（一个文件只属于一个合集）。
     pub fn create(
         &mut self,
         name: &str,
@@ -154,7 +154,7 @@ impl GroupStore {
         collection_id: Option<&str>,
     ) -> AppResult<Group> {
         if self.data.groups.len() >= MAX_GROUPS {
-            return Err(AppError::other(format!("最多只能建 {MAX_GROUPS} 个组")));
+            return Err(AppError::other(format!("最多只能建 {MAX_GROUPS} 个合集")));
         }
         let at = now_millis();
         // 毫秒会撞：同一毫秒连建两个会拿到同一个 id
@@ -179,7 +179,7 @@ impl GroupStore {
         Ok(group)
     }
 
-    /// 给组挂一张封面（合集预览图）。传空字符串等于清掉。
+    /// 给合集挂一张封面（合集预览图）。传空字符串等于清掉。
     ///
     /// 封面只用来在列表里认人，不参与任何下载/启停逻辑，所以存的是工坊给的 URL，
     /// 不落盘成图片——合集封面变了几次也无所谓，下次打开重新拉。
@@ -189,7 +189,7 @@ impl GroupStore {
             .groups
             .iter_mut()
             .find(|g| g.id == id)
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         group.cover = cover
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -203,42 +203,42 @@ impl GroupStore {
             .groups
             .iter_mut()
             .find(|g| g.id == id)
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         group.name = next;
         Ok(())
     }
 
-    /// 解散组：只删记录，库里的 vpk 一个都不动。返回被放出来的成员数。
+    /// 解散合集：只删记录，库里的 vpk 一个都不动。返回被放出来的成员数。
     pub fn remove(&mut self, id: &str) -> AppResult<usize> {
         let index = self
             .data
             .groups
             .iter()
             .position(|g| g.id == id)
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         let removed = self.data.groups.remove(index);
         Ok(removed.members.len())
     }
 
-    /// 整体替换成员（顺序即加载顺序）。会把这些文件从别的组里摘掉。
+    /// 整体替换成员（顺序即加载顺序）。会把这些文件从别的合集里摘掉。
     pub fn set_members(&mut self, id: &str, files: &[String]) -> AppResult<()> {
         if !self.data.groups.iter().any(|g| g.id == id) {
-            return Err(AppError::other("组不存在，可能已被删除"));
+            return Err(AppError::other("合集不存在，可能已被删除"));
         }
         let members = dedup_files(files);
-        // 只从**别的**组里摘：本组的成员本来就是这一批
+        // 只从**别的**合集里摘：本合集的成员本来就是这一批
         self.detach_except(&members, Some(id));
         let group = self
             .data
             .groups
             .iter_mut()
             .find(|g| g.id == id)
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         group.members = members;
         Ok(())
     }
 
-    /// 往组里追加成员（已在组里的跳过），返回真正加进去的个数。
+    /// 往合集里追加成员（已在合集里的跳过），返回真正加进去的个数。
     pub fn add_members(&mut self, id: &str, files: &[String]) -> AppResult<usize> {
         let current = self
             .data
@@ -246,7 +246,7 @@ impl GroupStore {
             .iter()
             .find(|g| g.id == id)
             .map(|g| g.members.clone())
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         let have: std::collections::BTreeSet<String> = current.iter().map(|m| key(m)).collect();
         let fresh: Vec<String> = dedup_files(files)
             .into_iter()
@@ -261,13 +261,13 @@ impl GroupStore {
             .groups
             .iter_mut()
             .find(|g| g.id == id)
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         let added = fresh.len();
         group.members.extend(fresh);
         Ok(added)
     }
 
-    /// 把文件从组里移出。组因此空了就一并解散（空组没有任何意义）。
+    /// 把文件从合集里移出。合集因此空了就一并解散（空合集没有任何意义）。
     pub fn remove_members(&mut self, id: &str, files: &[String]) -> AppResult<()> {
         let drop: std::collections::BTreeSet<String> = files.iter().map(|f| key(f)).collect();
         let group = self
@@ -275,7 +275,7 @@ impl GroupStore {
             .groups
             .iter_mut()
             .find(|g| g.id == id)
-            .ok_or_else(|| AppError::other("组不存在，可能已被删除"))?;
+            .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
         group.members.retain(|m| !drop.contains(&key(m)));
         if group.members.is_empty() {
             self.data.groups.retain(|g| g.id != id);
@@ -283,7 +283,7 @@ impl GroupStore {
         Ok(())
     }
 
-    /// MOD 被删除时把它从所有组里摘掉，组空了就解散。
+    /// MOD 被删除时把它从所有合集里摘掉，合集空了就解散。
     pub fn forget(&mut self, file: &str) {
         let k = key(file);
         for group in self.data.groups.iter_mut() {
@@ -292,11 +292,11 @@ impl GroupStore {
         self.data.groups.retain(|g| !g.members.is_empty());
     }
 
-    /// 把给定文件从**其它**组里摘掉（一个文件只属于一个组）。
+    /// 把给定文件从**其它**合集里摘掉（一个文件只属于一个合集）。
     ///
-    /// `except` 是「别动这个组」——整体重排成员时列表里就是本组的成员，
+    /// `except` 是「别动这个合集」——整体重排成员时列表里就是本合集的成员，
     /// 不排除自己的话会被摘空、进而被下面那句 retain 解散，紧接着
-    /// 「组不存在」报错（调一次组内顺序就把组弄没了）。
+    /// 「合集不存在」报错（调一次合集内顺序就把合集弄没了）。
     fn detach_except(&mut self, files: &[String], except: Option<&str>) {
         let drop: std::collections::BTreeSet<String> = files.iter().map(|f| key(f)).collect();
         if drop.is_empty() {
@@ -337,10 +337,10 @@ fn dedup_files(files: &[String]) -> Vec<String> {
 fn clean_name(name: &str) -> AppResult<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(AppError::other("组名称不能为空"));
+        return Err(AppError::other("合集名称不能为空"));
     }
     if trimmed.chars().count() > 40 {
-        return Err(AppError::other("组名称最多 40 个字"));
+        return Err(AppError::other("合集名称最多 40 个字"));
     }
     Ok(trimmed.to_string())
 }
@@ -376,7 +376,7 @@ mod tests {
         assert!(store.create("   ", &[], None, None).is_err());
 
         // 同一毫秒连建两个不能撞 id
-        let second = store.create("第二组", &["a.vpk".into()], None, None).unwrap();
+        let second = store.create("第二合集", &["a.vpk".into()], None, None).unwrap();
         assert_ne!(second.id, group.id);
 
         store.rename(&group.id, "改了名").unwrap();
@@ -423,14 +423,14 @@ mod tests {
             .create("G", &["a.vpk".into(), "b.vpk".into()], None, None)
             .unwrap();
 
-        // 组内换位：列表里全是本组成员，不能把自己摘空 / 解散
+        // 合集内换位：列表里全是本合集成员，不能把自己摘空 / 解散
         store.set_members(&g.id, &["b.vpk".into(), "a.vpk".into()]).unwrap();
         assert_eq!(
             store.snapshot().get(&g.id).unwrap().members,
             vec!["b.vpk".to_string(), "a.vpk".to_string()]
         );
 
-        // 换成另一批文件：原成员留在库里、只是不在组里了
+        // 换成另一批文件：原成员留在库里、只是不在合集里了
         store.set_members(&g.id, &["c.vpk".into()]).unwrap();
         assert_eq!(store.snapshot().get(&g.id).unwrap().members, vec!["c.vpk".to_string()]);
 
@@ -445,7 +445,7 @@ mod tests {
 
         store.remove_members(&g.id, &["a.vpk".into()]).unwrap();
         assert_eq!(store.snapshot().groups.len(), 1);
-        // 移走最后一个成员 → 空组自动解散
+        // 移走最后一个成员 → 空合集自动解散
         store.remove_members(&g.id, &["b.vpk".into()]).unwrap();
         assert!(store.snapshot().groups.is_empty());
 

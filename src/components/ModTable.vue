@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
@@ -34,29 +34,29 @@ const props = defineProps<{
   folderCounts?: Record<string, number>;
   /** 每个文件夹里 MOD 的总大小（字节） */
   folderSizes?: Record<string, number>;
-  /** 库里的组（和 MOD 同级，排在文件夹之后、MOD 之前） */
+  /** 库里的合集（和 MOD 同级，排在文件夹之后、MOD 之前） */
   groups?: ModGroup[];
-  /** 组 id → 成员条目 */
+  /** 合集 id → 成员条目 */
   groupMembers?: Record<string, ModEntry[]>;
-  /** 组 id → 总字节数 */
+  /** 合集 id → 总字节数 */
   groupSizes?: Record<string, number>;
-  /** 当前展开着的组 id */
+  /** 当前展开着的合集 id */
   groupExpanded?: string[];
   /** 文件名 → sha1 */
   groupSha1?: Record<string, string>;
   /** 正在补算 sha1 */
   groupComputing?: boolean;
   /**
-   * 优先级编辑模式下的「块序列」：`g:<组 id>` 是一整组，其余是 fileName。
+   * 优先级编辑模式下的「块序列」：`g:<合集 id>` 是一整个合集，其余是 fileName。
    *
-   * 只在按加载顺序排的时候传：加载顺序是一串块，组必须站在它**真实的位置**上——
-   * 普通模式组被提到所有 MOD 前面（那样一眼就能找到），但那不是它的加载位置。
+   * 只在按加载顺序排的时候传：加载顺序是一串块，合集必须站在它**真实的位置**上——
+   * 普通模式合集被提到所有 MOD 前面（那样一眼就能找到），但那不是它的加载位置。
    */
   orderKeys?: string[];
   /**
    * 当前排序就是「按加载优先级」（只读也算）。
    *
-   * 和 `priorityMode` 分开：选了按优先级只看顺序时，行序也得按块序列交错（组不能
+   * 和 `priorityMode` 分开：选了按优先级只看顺序时，行序也得按块序列交错（合集不能
    * 又跑到顶上），但上下箭头、拖拽这些编辑用的东西仍然只有 `priorityMode` 才有。
    */
   sortedByPriority?: boolean;
@@ -67,10 +67,10 @@ const emit = defineEmits<{
   (e: "toggle", mod: ModEntry): void;
   (e: "rename", mod: ModEntry, title: string | null): void;
   /**
-   * 上下移动一块（单个 MOD 或整组）。
+   * 上下移动一块（单个 MOD 或整个合集）。
    *
-   * 传的是**块 key**而不是 fileName：组必须整块移动，拆开挪一个成员会把这几个
-   * VPK 在加载顺序里拆散，那正是组要防的事。
+   * 传的是**块 key**而不是 fileName：合集必须整块移动，拆开挪一个成员会把这几个
+   * VPK 在加载顺序里拆散，那正是合集要防的事。
    */
   (e: "move", key: string, delta: number): void;
   /** 拖拽后新的块序列（key 同 `orderKeys`） */
@@ -96,11 +96,11 @@ const emit = defineEmits<{
   (e: "group-rename", group: ModGroup): void;
   (e: "group-disband", group: ModGroup): void;
   (e: "group-remove-member", group: ModGroup, mod: ModEntry): void;
-  /** 组内上下移动成员（组内加载顺序） */
+  /** 合集内上下移动成员（合集内加载顺序） */
   (e: "group-move-member", group: ModGroup, mod: ModEntry, delta: number): void;
-  /** 整组启用 / 禁用 */
+  /** 整个合集启用 / 禁用 */
   (e: "group-toggle-all", group: ModGroup, enabled: boolean): void;
-  /** 有 MOD 被拖到某个组上：外部把它加进这个组 */
+  /** 有 MOD 被拖到某个合集上：外部把它加进这个合集 */
   (e: "group-drop", group: ModGroup, event: DragEvent): void;
   (e: "copy", text: string): void;
 }>();
@@ -262,6 +262,24 @@ function rankOf(mod: ModEntry): number | null {
 
 const tableEl = ref<HTMLElement | null>(null);
 
+/**
+ * 这张表当前需不需要滚动条。
+ *
+ * 滚动条槽是用 CSS `scrollbar-gutter: stable` 预留的，但它是**无条件**预留：
+ * 库里只有一行（比如一整个合集）时根本没有滚动条，右边却还是空出十几像素，
+ * 看起来就像表格右边缺了一块。所以只在真的溢出时才加那个类：
+ * 溢出 = 马上就有滚动条，提前预留正好避免列宽跳动；没溢出就该占满整宽。
+ */
+const scrolls = ref(false);
+
+function measureScroll() {
+  const el = tableEl.value;
+  if (!el) return;
+  scrolls.value = el.scrollHeight > el.clientHeight + 1;
+}
+
+let tableResize: ResizeObserver | null = null;
+
 /* ---------- 封面观察器（挂在滚动容器上） ---------- */
 
 onMounted(() => {
@@ -280,6 +298,10 @@ onMounted(() => {
   );
   // 首帧渲染时 observer 还不存在，元素都先存进了 watched，这里补登记
   for (const el of watched.values()) observer?.observe(el);
+
+  tableResize = new ResizeObserver(() => measureScroll());
+  if (tableEl.value) tableResize.observe(tableEl.value);
+  measureScroll();
 });
 
 onBeforeUnmount(() => {
@@ -287,7 +309,10 @@ onBeforeUnmount(() => {
   observer = null;
   watched.clear();
   queue.length = 0;
+  tableResize?.disconnect();
+  tableResize = null;
 });
+
 
 /* ---------- 上下移动的交换动画（手写 FLIP） ---------- */
 
@@ -351,10 +376,10 @@ onBeforeUnmount(() => {
 const showRank = computed(() => props.priorityMode);
 
 /**
- * 组在加载顺序里的位次（0 起）。
+ * 合集在加载顺序里的位次（0 起）。
  *
- * 组成员在顺序表里是连续的，所以取成员里最靠前的那个 rank 就是整块的位置——
- * 组在 `mods.json` 里没有自己的一条，它占的就是成员占的那几个位置。
+ * 合集成员在顺序表里是连续的，所以取成员里最靠前的那个 rank 就是整块的位置——
+ * 合集在 `mods.json` 里没有自己的一条，它占的就是成员占的那几个位置。
  */
 function groupLoadRank(group: ModGroup): number | null {
   let min: number | null = null;
@@ -366,12 +391,12 @@ function groupLoadRank(group: ModGroup): number | null {
   return min;
 }
 
-/** 组里有没有文件正在写（整组启停会一个一个写盘） */
+/** 合集里有没有文件正在写（整个合集启停会一个一个写盘） */
 function groupBusy(group: ModGroup): boolean {
   return (props.groupMembers?.[group.id] ?? []).some((mod) => isBusy(mod.fileName));
 }
 
-/** 块 key → 行号（拖拽排序按下标说话，组占一行） */
+/** 块 key → 行号（拖拽排序按下标说话，合集占一行） */
 function slotOf(key: string): number {
   return rows.value.findIndex((row) => row.key === key);
 }
@@ -383,13 +408,13 @@ type TableRow =
 /**
  * 实际渲染的行序列。
  *
- * 普通模式：组排在 MOD 前面（组是个容器，先列出来好找）。
- * 优先级模式：按块序列交错。一块要么是整组、要么是单个 MOD，**顺序就是加载顺序**，
- * 组不会再被提到最上面——那样看不出它到底排在第几位。
+ * 普通模式：合集排在 MOD 前面（合集是个容器，先列出来好找）。
+ * 优先级模式：按块序列交错。一块要么是整个合集、要么是单个 MOD，**顺序就是加载顺序**，
+ * 合集不会再被提到最上面——那样看不出它到底排在第几位。
  */
 const rows = computed<TableRow[]>(() => {
   const keys = props.orderKeys ?? [];
-  // 按加载顺序排的时候（编辑或只是看）都要按块序列交错，组不能飘到顶上
+  // 按加载顺序排的时候（编辑或只是看）都要按块序列交错，合集不能飘到顶上
   if ((props.priorityMode || props.sortedByPriority) && keys.length) {
     const groupById = new Map((props.groups ?? []).map((g) => [g.id, g]));
     const modByFile = new Map(props.mods.map((m) => [m.fileName, m]));
@@ -418,11 +443,14 @@ const rows = computed<TableRow[]>(() => {
 /**
  * 行序列的指纹。
  *
- * 以前盯的是 `props.mods` 的顺序，但组和它的成员不在一个数组里：挪动一整组时
- * 组自己的位置变了、`mods` 里的顺序未必跟着变，于是只有 MOD 那一行滑走、组原地
+ * 以前盯的是 `props.mods` 的顺序，但合集和它的成员不在一个数组里：挪动一整个合集时
+ * 合集自己的位置变了、`mods` 里的顺序未必跟着变，于是只有 MOD 那一行滑走、合集原地
  * 不动。这里直接盯渲染出来的块序列，两种行一视同仁。
  */
 const rowKeys = computed(() => rows.value.map((row) => row.key).join("|"));
+
+/** 行数 / 展开的合集变了，高度就变了：重算一次要不要滚动条 */
+watch(rowKeys, () => void nextTick(measureScroll));
 
 /** 渲染后：先瞬移到它原来的位置，再放掉偏移，让 CSS 过渡把它滑到新位置 */
 watch(
@@ -456,7 +484,7 @@ watch(
   { flush: "post" },
 );
 
-/** 块在加载顺序里的序号；普通模式下不给（组行那格显示「组」而不是假排名） */
+/** 块在加载顺序里的序号；普通模式下不给（合集行那格显示「合集」而不是假排名） */
 function rankOfKey(key: string): number | null {
   if (!props.priorityMode) return null;
   const index = (props.orderKeys ?? []).indexOf(key);
@@ -480,6 +508,22 @@ function isPicked(mod: ModEntry): boolean {
   return selectedSet.value.has(mod.fileName);
 }
 
+/** 合集内已勾选的文件数：合集的勾选框据此显示全选 / 半选 */
+function pickedCountOf(group: ModGroup): number {
+  return (props.groupMembers?.[group.id] ?? []).filter((m) => selectedSet.value.has(m.fileName))
+    .length;
+}
+
+/** 勾 / 取消勾一整个合集：改的还是文件级的 selected，批量操作（删除、校验、检查更新）全都认 */
+function pickGroup(group: ModGroup, on: boolean) {
+  const next = new Set(selectedSet.value);
+  for (const mod of props.groupMembers?.[group.id] ?? []) {
+    if (on) next.add(mod.fileName);
+    else next.delete(mod.fileName);
+  }
+  emit("update:selected", [...next]);
+}
+
 function setSelection(files: string[], anchor?: number) {
   emit("update:selected", files);
   if (anchor !== undefined) anchorIndex.value = anchor;
@@ -488,8 +532,8 @@ function setSelection(files: string[], anchor?: number) {
 /**
  * 这一行在 `mods` 里的下标。
  *
- * 表格渲染的是「块序列」（组占一行、成员不单独出行），行序号和 `mods` 下标不是一回事；
- * Shift 连选和锚点都按 `mods` 算，否则跨过组行就选歪。
+ * 表格渲染的是「块序列」（合集占一行、成员不单独出行），行序号和 `mods` 下标不是一回事；
+ * Shift 连选和锚点都按 `mods` 算，否则跨过合集行就选歪。
  */
 function indexOf(mod: ModEntry): number {
   return props.mods.findIndex((m) => m.fileName === mod.fileName);
@@ -511,12 +555,26 @@ function selectRange(to: number) {
   );
 }
 
+/**
+ * 表头的「全选」能勾到的全部文件。
+ *
+ * 归进合集里的 MOD 不在 `mods` 里（渲染成组行，成员收在展开明细里），只按 `mods` 算的话
+ * 列表里全是合集时它是空的：全选框永远是半选态、点一下什么也选不上。这里把各合集成员一并算进来。
+ */
+const pickableFiles = computed(() => {
+  const files = new Set(props.mods.map((m) => m.fileName));
+  for (const group of props.groups ?? []) {
+    for (const member of props.groupMembers?.[group.id] ?? []) files.add(member.fileName);
+  }
+  return [...files];
+});
+
 const allPicked = computed(
-  () => props.mods.length > 0 && props.mods.every((m) => selectedSet.value.has(m.fileName)),
+  () => pickableFiles.value.length > 0 && pickableFiles.value.every((f) => selectedSet.value.has(f)),
 );
 
 function toggleAll() {
-  setSelection(allPicked.value ? [] : props.mods.map((m) => m.fileName));
+  setSelection(allPicked.value ? [] : pickableFiles.value);
   anchorIndex.value = null;
 }
 
@@ -544,7 +602,7 @@ function onRowMenu(mod: ModEntry, event: MouseEvent) {
 }
 
 /*
- * 拖拽排序按「行」算（组占一行、成员不单独出行），所以下标是 `rows` 的下标，
+ * 拖拽排序按「行」算（合集占一行、成员不单独出行），所以下标是 `rows` 的下标，
  * 和以前用 `mods` 下标不是一回事：交错之后两者就对不上了。
  */
 function onDragStart(slot: number, mod: ModEntry | null, event: DragEvent) {
@@ -597,13 +655,13 @@ function onDrop(slot: number, event: DragEvent) {
 }
 
 /**
- * 组行上的拖动，两种用法。
+ * 合集行上的拖动，两种用法。
  *
- * - 正在编辑加载顺序（`dragEnabled`）：组是一整块，和 MOD 行共用槽位那套换位逻辑。
- *   传 `null` 当 mod——组不是一个文件，`application/x-saferoom-mods` 那份数据不写，
- *   所以拖到文件夹上不会把整组塞进去（整组要搬得走右键菜单）。
- * - 平时：这里是「装 MOD 的筐」，把 MOD 拖到组上就是加进这个组。别的行没有 drop
- *   处理，所以只有组行接得住。
+ * - 正在编辑加载顺序（`dragEnabled`）：合集是一整块，和 MOD 行共用槽位那套换位逻辑。
+ *   传 `null` 当 mod——合集不是一个文件，`application/x-saferoom-mods` 那份数据不写，
+ *   所以拖到文件夹上不会把整个合集塞进去（整个合集要搬得走右键菜单）。
+ * - 平时：这里是「装 MOD 的筐」，把 MOD 拖到合集上就是加进这个合集。别的行没有 drop
+ *   处理，所以只有合集行接得住。
  */
 function onBlockDrag(
   group: ModGroup,
@@ -644,7 +702,7 @@ function onDragEnd() {
 /** 正被 MOD 悬停的文件夹（高亮用） */
 const folderDropTarget = ref<string | null>(null);
 
-/** 正被 MOD 悬停的组：松手就把这个 MOD 加进去 */
+/** 正被 MOD 悬停的合集：松手就把这个 MOD 加进去 */
 const groupDropTarget = ref<string | null>(null);
 
 function onFolderDrop(id: string, event: DragEvent) {
@@ -655,7 +713,7 @@ function onFolderDrop(id: string, event: DragEvent) {
 </script>
 
 <template>
-  <div ref="tableEl" class="table" :class="{ 'prio-mode': showRank }">
+  <div ref="tableEl" class="table" :class="{ 'prio-mode': showRank, scrolls }">
     <div class="head-row">
       <div class="cell col-pick">
         <input
@@ -722,9 +780,9 @@ function onFolderDrop(id: string, event: DragEvent) {
       </div>
     </div>
 
-    <!-- 行序列：组和单个 MOD 都是加载顺序里的一块。
-         普通模式下先列组、再列 MOD；优先级编辑模式下按 `orderKeys` 交错排，
-         组整块移动——它不是一个成员一个成员地插进顺序里的。 -->
+    <!-- 行序列：合集和单个 MOD 都是加载顺序里的一块。
+         普通模式下先列合集、再列 MOD；优先级编辑模式下按 `orderKeys` 交错排，
+         合集整块移动——它不是一个成员一个成员地插进顺序里的。 -->
     <template v-for="row in rows" :key="row.key">
       <GroupRow
         v-if="row.kind === 'group'"
@@ -743,6 +801,8 @@ function onFolderDrop(id: string, event: DragEvent) {
         :dragging="dragIndex === slotOf(row.key)"
         :drop-target="dropIndex === slotOf(row.key) && dragIndex !== slotOf(row.key)"
         :drop-into="groupDropTarget === row.group.id"
+        :picked-count="pickedCountOf(row.group)"
+        @pick-all="pickGroup(row.group, $event)"
         @drag="(phase, event) => onBlockDrag(row.group, phase, event)"
         @dropped="emit('group-drop', row.group, $event)"
         :can-up="rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) > 0"
@@ -836,8 +896,8 @@ function onFolderDrop(id: string, event: DragEvent) {
               <span v-if="row.mod.versions > 1" class="mini many" :title="`库里还有同名的其它版本（共 ${row.mod.versions} 份）`">
                 多版本
               </span>
-              <span v-if="row.mod.groupId" class="mini group-of" title="属于一个组：这些 VPK 必须一起用">
-                组
+              <span v-if="row.mod.groupId" class="mini group-of" title="属于一个合集：这些 VPK 必须一起用">
+                合集
               </span>
               <span v-if="!row.mod.valid" class="mini danger">无法解析</span>
             </template>
@@ -889,13 +949,12 @@ function onFolderDrop(id: string, event: DragEvent) {
         <ToggleSwitch
           :model-value="row.mod.enabled"
           :busy="isBusy(row.mod.fileName)"
-          :disabled="!!row.mod.groupId"
-          :title="row.mod.groupId ? '属于组：跟着整组一起启用 / 禁用' : undefined"
+          :title="row.mod.groupId ? '只切这一份；合集里其它文件不动' : undefined"
           @update:model-value="emit('toggle', row.mod)"
         />
       </div>
 
-      <!-- 加载顺序：编辑模式下按「行」算（组占一行、成员不单独出行） -->
+      <!-- 加载顺序：编辑模式下按「行」算（合集占一行、成员不单独出行） -->
       <div class="cell col-rank" @click.stop>
         <div v-if="showRank" class="rank-ctrl">
           <span class="rank-num">{{ (rankOfKey(row.key) ?? 0) + 1 }}</span>
@@ -951,7 +1010,11 @@ function onFolderDrop(id: string, event: DragEvent) {
   min-height: 0;
   /* 滚到底后别把滚动传给外面的页面 */
   overscroll-behavior: contain;
-  /* 滚动条出现/消失时列宽不跳（表头是 grid，抖一下很明显） */
+}
+
+/* 只有真的溢出（马上会出现滚动条）才预留槽位：
+   溢出时提前留好，列宽不跳；没溢出就占满整宽，右边不会凭空少一块 */
+.table.scrolls {
   scrollbar-gutter: stable;
 }
 
@@ -1369,7 +1432,7 @@ function onFolderDrop(id: string, event: DragEvent) {
   letter-spacing: 0;
 }
 
-/* 组：说的是「这个 VPK 不能单独用」，用强调色，和来源标签区分开 */
+/* 合集：说的是「这个 VPK 不能单独用」，用强调色，和来源标签区分开 */
 .mini.group-of {
   color: var(--accent);
   background: var(--accent-soft);
@@ -1411,8 +1474,8 @@ function onFolderDrop(id: string, event: DragEvent) {
 /* 再窄一档先砍「加载顺序」：1100 左右名称列只剩一百多像素，
    会被 WORKSHOP 徽章吃光，标题显示成一个字母。
 
-   隐藏走 :deep()：组行是子组件（GroupRow.vue）渲染的，scoped 的 `.col-rank`
-   带的是本组件的 data-v 属性，选不中它内部那几个 cell —— 组行会比别人多出
+   隐藏走 :deep()：合集行是子组件（GroupRow.vue）渲染的，scoped 的 `.col-rank`
+   带的是本组件的 data-v 属性，选不中它内部那几个 cell —— 合集行会比别人多出
    一格，整格被挤到下一行去（编辑/删除按钮跑到行尾另起一行）。 */
 @media (max-width: 1160px) {
   .table {

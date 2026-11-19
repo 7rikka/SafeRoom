@@ -775,7 +775,7 @@ mod tests {
         let view = read_entry_view(&vpk, "scripts/addoninfo.txt").unwrap();
         assert_eq!(view.kind, "kv");
         assert_eq!(view.path, "scripts/addoninfo.txt");
-        // 分组前缀要保留，前端据此显示「AddonInfo 组里的键」
+        // 分组前缀要保留，前端据此显示「AddonInfo 合集里的键」
         let keys: Vec<&str> = view.kv.iter().map(|p| p.key.as_str()).collect();
         assert!(keys.contains(&"AddonInfo.addonSteamAppID"));
         assert!(keys.contains(&"AddonInfo.title"));

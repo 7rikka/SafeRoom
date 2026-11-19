@@ -7,10 +7,10 @@ import { formatBytes } from "@/utils";
 import type { ModEntry, ModGroup } from "@/types";
 
 /**
- * 卡片视图里的一张「组」。
+ * 卡片视图里的一张「合集」。
  *
- * 和 ModCard 同尺寸同网格、和文件夹卡一样是「容器」，但组和文件夹的地位不同：
- * 组里的文件合起来才算一个 MOD，所以卡片上要给文件数、总大小、启用数，
+ * 和 ModCard 同尺寸同网格、和文件夹卡一样是「容器」，但合集和文件夹的地位不同：
+ * 合集里的文件合起来才算一个 MOD，所以卡片上要给文件数、总大小、启用数，
  * 展开后是成员明细（名称 / 文件名 / 版本 / 发布日期 / sha1）。
  */
 const props = defineProps<{
@@ -21,7 +21,7 @@ const props = defineProps<{
   computing: boolean;
   totalBytes: number;
   size?: "md" | "sm";
-  /** 整组启停正在写盘 */
+  /** 整个合集启停正在写盘 */
   busy?: boolean;
 }>();
 
@@ -32,9 +32,9 @@ const emit = defineEmits<{
   (e: "menu", event: MouseEvent): void;
   (e: "open", mod: ModEntry): void;
   (e: "remove-member", mod: ModEntry): void;
-  /** 组内上移 / 下移一个成员（组内加载顺序） */
+  /** 合集内上移 / 下移一个成员（合集内加载顺序） */
   (e: "move-member", mod: ModEntry, delta: number): void;
-  /** 整组启用 / 禁用（成员不能单独开关） */
+  /** 整个合集启用 / 禁用（成员不能单独开关） */
   (e: "toggle-all", enabled: boolean): void;
   (e: "copy", text: string): void;
 }>();
@@ -64,8 +64,8 @@ const allEnabled = computed(
     tabindex="0"
     role="button"
     :aria-expanded="expanded"
-    :aria-label="`组 ${group.name}`"
-    :title="`${group.name} · 点开看组内每个文件`"
+    :aria-label="`合集 ${group.name}`"
+    :title="`${group.name} · 点开看合集内每个文件`"
     @click="emit('toggle')"
     @keydown.enter.prevent="emit('toggle')"
     @contextmenu.prevent="emit('menu', $event)"
@@ -80,8 +80,23 @@ const allEnabled = computed(
         @error="coverBroken = true"
       />
       <span v-else class="ico"><Icon name="package" :size="size === 'sm' ? 22 : 30" /></span>
-      <span class="tag">组</span>
+      <span class="tag">合集</span>
       <span class="chev" :class="{ open: expanded }"><Icon name="chevronRight" :size="11" /></span>
+      <!-- 开关和删除都是「整张卡」的附属操作，挡住卡片点击，免得点一下顺手展开了 -->
+      <div class="thumb-actions" @click.stop>
+        <ToggleSwitch
+          :model-value="allEnabled"
+          :busy="!!busy"
+          @update:model-value="emit('toggle-all', $event)"
+        />
+        <button
+          class="card-del"
+          title="解散合集（不动 vpk 文件）"
+          @click="emit('disband')"
+        >
+          <Icon name="trash" :size="13" />
+        </button>
+      </div>
     </div>
     <div class="body">
       <span class="title" :title="group.name">{{ group.name }}</span>
@@ -91,14 +106,10 @@ const allEnabled = computed(
           <span class="dot">·</span>
           <span>{{ formatBytes(totalBytes) }}</span>
         </template>
-      </span>
-      <span class="meta">
-        <span v-if="group.source === 'workshop'">工坊合集</span>
-        <ToggleSwitch
-          :model-value="allEnabled"
-          :busy="!!busy"
-          @update:model-value="emit('toggle-all', $event)"
-        />
+        <template v-if="group.source === 'workshop'">
+          <span class="dot">·</span>
+          <span>工坊合集</span>
+        </template>
       </span>
     </div>
   </article>
@@ -108,10 +119,10 @@ const allEnabled = computed(
     <header class="gd-head">
       <span class="gd-name">{{ group.name }}</span>
       <div class="gd-acts">
-        <button class="gd-act" title="重命名组" @click="emit('rename')">
+        <button class="gd-act" title="重命名合集" @click="emit('rename')">
           <Icon name="pencil" :size="12" />
         </button>
-        <button class="gd-act danger" title="解散组（不动 vpk 文件）" @click="emit('disband')">
+        <button class="gd-act danger" title="解散合集（不动 vpk 文件）" @click="emit('disband')">
           <Icon name="trash" :size="12" />
         </button>
         <button class="gd-act" title="收起" @click="emit('toggle')">
@@ -179,7 +190,7 @@ const allEnabled = computed(
   display: block;
 }
 
-/* 「组」这个字是关键信息：这不是一个 vpk，是一套 */
+/* 「合集」这个字是关键信息：这不是一个 vpk，是一套 */
 .tag {
   position: absolute;
   top: 8px;
@@ -211,6 +222,44 @@ const allEnabled = computed(
 
 .chev.open {
   transform: rotate(90deg);
+}
+
+/* 和 ModCard 的封面控件同位置同尺寸：两种卡片并排时不该有两种摆法 */
+.thumb-actions {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card-del {
+  width: 24px;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-2);
+  background: var(--panel);
+  cursor: pointer;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.card-del:hover {
+  color: var(--danger-text);
+  border-color: var(--danger-line);
+  background: var(--danger-soft, color-mix(in srgb, var(--danger) 10%, var(--panel)));
+}
+
+/* 缩略图模式一行挤三四个卡，控件跟着缩一点，别把封面盖住 */
+.group-card.sm .thumb-actions {
+  right: 5px;
+  bottom: 5px;
+  transform: scale(0.86);
+  transform-origin: bottom right;
 }
 
 .body {

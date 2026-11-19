@@ -58,7 +58,7 @@ const activeStatus = [
   "copying",
   "verifying",
   "paused",
-  // grouping：组任务的壳，子任务还在跑，得继续轮询
+  // grouping：合集任务的壳，子任务还在跑，得继续轮询
   "grouping",
 ];
 
@@ -228,10 +228,10 @@ export function useDownloads() {
   }
 
   /**
-   * 顶层任务：组任务本身留下，它拆出去的子任务不算。
+   * 顶层任务：合集任务本身留下，它拆出去的子任务不算。
    *
    * 子任务是实现细节（每件物品一条，为了复用单件下载/续传逻辑），
-   * 界面上只该看到「一个组任务 · N 个文件」这一条。
+   * 界面上只该看到「一个合集任务 · N 个文件」这一条。
    */
   const topLevel = computed(() => tasks.value.filter((t) => !t.parent));
 

@@ -59,8 +59,8 @@ static LAST_STATUS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
 /// 下载任务状态变化 → 弹提醒。挂在 `downloads::emit_task` 里，所有状态更新都会经过。
 pub fn on_task(app: &AppHandle, task: &crate::downloads::DownloadTask) {
-    // 组任务的子项一律不吭声：合集一进去就是十几二十个文件，逐个「开始下载 / 下载
-    // 完成」会把屏幕糊满。组任务自己会把总进度汇总成一条（完成、失败都在里面），
+    // 合集任务的子项一律不吭声：合集一进去就是十几二十个文件，逐个「开始下载 / 下载
+    // 完成」会把屏幕糊满。合集任务自己会把总进度汇总成一条（完成、失败都在里面），
     // 那一条就够用户知道结果了。
     if task.parent.is_some() {
         return;
