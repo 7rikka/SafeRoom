@@ -129,9 +129,14 @@ const modsByName = computed(() => {
   return map;
 });
 
+/** 取图失败的重试次数：扫描刚结束时 IPC 正忙，失败一次不代表这张图不存在 */
+const coverTries = new Map<string, number>();
+const MAX_COVER_TRIES = 2;
+
 async function loadCover(name: string) {
   const mod = modsByName.value.get(name);
   if (!mod || !mod.hasImage || !mod.valid) {
+    // 确认没封面（或这条已经不在列表里）：记下「无图」，别再反复问
     covers.value[name] = null;
     return;
   }
@@ -139,8 +144,17 @@ async function loadCover(name: string) {
     const image = await api.image(activeId.value ?? "", name);
     // 逐键赋值而不是整份替换：换整份对象会让所有已渲染的行都重算一遍
     covers.value[name] = image;
+    coverTries.delete(name);
   } catch {
-    covers.value[name] = null;
+    // 失败不能写进 covers：写一次 null 就再也救不回来（观察器已经 unobserve，
+    // 重扫也不会重新入队），那张封面会永远停在首字母占位上。这里只清掉占位，
+    // 隔一会儿重试。
+    delete covers.value[name];
+    const tries = (coverTries.get(name) ?? 0) + 1;
+    coverTries.set(name, tries);
+    if (tries <= MAX_COVER_TRIES) {
+      window.setTimeout(() => enqueue(name), 1200);
+    }
   }
 }
 
@@ -163,6 +177,28 @@ function enqueue(name: string) {
   queue.push(name);
   void pump();
 }
+
+/**
+ * 列表刷新后回头清一遍「无图」的负缓存。
+ *
+ * 下载完成的那一刻，vpk 是先 rename 落位的，封面还要联网抓、还要写 meta.json，
+ * 前端那次补扫（done 后 500 ms）有可能扫在封面落盘之前 —— 那一扫 `hasImage` 是
+ * false，这张 MOD 就被记成「没图」；观察器早就把它 unobserve 了，之后重扫、
+ * 搜索过滤都不会再问后端，列表里就一直挂着首字母占位。
+ *
+ * 所以每次 `mods` 换新都核一次：后端说有图、本地却记着「无图」的，重新排队。
+ */
+watch(
+  () => props.mods,
+  (list) => {
+    for (const mod of list) {
+      if (mod.hasImage && mod.valid && covers.value[mod.fileName] === null) {
+        delete covers.value[mod.fileName];
+        enqueue(mod.fileName);
+      }
+    }
+  },
+);
 
 /** 视口观察器：进出视口由浏览器算，比在 scroll 里手动换算行号稳 */
 let observer: IntersectionObserver | null = null;

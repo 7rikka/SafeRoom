@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
@@ -99,6 +99,10 @@ const fallbackStyle = computed<CSSProperties>(
   () => ({ "--hue": String(hue.value) }) as CSSProperties,
 );
 
+/** 取图失败的重试次数：下载刚结束那会儿磁盘和 IPC 都忙，失败一次不代表没图 */
+let retries = 0;
+let retryTimer: number | null = null;
+
 async function loadImage() {
   if (!props.mod.hasImage || !props.mod.valid) {
     image.value = null;
@@ -107,8 +111,18 @@ async function loadImage() {
   loadingImage.value = true;
   try {
     image.value = await api.image(activeId.value ?? "", props.mod.fileName);
+    retries = 0;
   } catch {
     image.value = null;
+    // 失败一次就放弃的话，这张卡片会一直空着（文件名没变，没有别的触发点）
+    if (retries < 2) {
+      retries += 1;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        void loadImage();
+      }, 1200);
+    }
   } finally {
     loadingImage.value = false;
   }
@@ -116,6 +130,21 @@ async function loadImage() {
 
 onMounted(loadImage);
 watch(() => props.mod.fileName, loadImage);
+/**
+ * 下载完成后补扫时，封面可能还差一步落盘（要联网抓、还要写 meta.json），
+ * 那一次列表里 `hasImage` 是 false，卡片就把图置空了 —— 文件名没变，
+ * 上面那个 watch 不会重跑。等 `hasImage` 翻回 true 时再取一次。
+ */
+watch(
+  () => props.mod.hasImage,
+  (has, was) => {
+    if (has && !was) void loadImage();
+  },
+);
+
+onBeforeUnmount(() => {
+  if (retryTimer !== null) window.clearTimeout(retryTimer);
+});
 </script>
 
 <template>
