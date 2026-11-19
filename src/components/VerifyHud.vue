@@ -59,7 +59,10 @@ const queueLabel = computed(() => {
             <span v-if="running" class="pulse" />
             <Icon v-else :name="status === 'failed' ? 'alert' : 'check'" :size="12" />
           </span>
-          <span class="hud-name">{{ status === "failed" ? "校验失败" : "校验 MOD" }}</span>
+          <!-- 合集菜单进来的整轮校验写「校验合集」，单条 / 多选还是「校验 MOD」 -->
+          <span class="hud-name">{{
+            status === "failed" ? "校验失败" : queue.scope || "校验 MOD"
+          }}</span>
           <span v-if="showQueue" class="hud-queue mono">{{ queueLabel }}</span>
           <button class="hud-close" title="收起（校验继续跑）" @click="dismiss">
             <Icon name="x" :size="12" />

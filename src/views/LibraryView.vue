@@ -567,7 +567,7 @@ async function updateOne(row: ModUpdate) {
   }
 }
 
-/** 合集右键菜单：展开、加入清单、重命名、解散 */
+/** 合集右键菜单：展开、校验全部子项、加入清单、重命名、解散 */
 function openGroupMenu(group: ModGroup, event: MouseEvent) {
   event.preventDefault();
   const members = groupMembers.value[group.id] ?? [];
@@ -577,6 +577,15 @@ function openGroupMenu(group: ModGroup, event: MouseEvent) {
       label: expandedGroups.value.includes(group.id) ? "收起成员" : "展开成员",
       icon: "layers",
       action: () => void toggleGroup(group.id),
+    },
+    {
+      // 合集就是「一套分包地图 / 一整套替换」：坏一个子项，进游戏才炸；
+      // 逐个点右键太费事，这里一次性把成员都过一遍（和逐个校验同一套流程）
+      key: "g-verify",
+      label: members.length ? `校验合集（${members.length} 个）` : "校验合集",
+      icon: "shield",
+      disabled: !members.length,
+      action: () => void verifyMods(members, "校验合集"),
     },
     {
       key: "g-list",
@@ -768,15 +777,17 @@ const verifying = ref<string[]>([]);
  *
  * 多选时逐个来：每个都要打一次接口、可能还要读几百 MB 的包，并发只会互相拖慢，
  * 也更容易被 Steam 那边限流。
+ *
+ * `scope` 只影响右下角浮层的标题（比如「校验合集」），队列和逐条进度照旧。
  */
-async function verifyMods(targets: ModEntry[]) {
+async function verifyMods(targets: ModEntry[], scope?: string) {
   const list = targets.filter((m) => !verifying.value.includes(m.fileName));
   if (!list.length) return;
   verifying.value = [...verifying.value, ...list.map((m) => m.fileName)];
   const many = list.length > 1;
   // 进度交给右下角浮层：查工坊 → 检查更新 → 比对封面 → 解析包 → 路径 → sha1，
   // 每一步都有名字和百分比，比一句「正在校验…」的 toast 有信息量得多
-  hud.begin(list.length);
+  hud.begin(list.length, scope);
 
   let newerCount = 0;
   const failed: string[] = [];

@@ -36,8 +36,8 @@ export interface OneTask {
 }
 
 const tasks = ref<OneTask[]>([]);
-/** 这一轮要校验几个、已完成几个（多个一起校验时才有意义） */
-const queue = ref({ done: 0, total: 0 });
+/** 这一轮要校验几个、已完成几个（多个一起校验时才有意义），外加一句场景名 */
+const queue = ref({ done: 0, total: 0, scope: "" });
 /** 用户点了「收起」：只影响显示，不影响正在跑的校验 */
 const collapsed = ref(false);
 /** 浮层实际高度，Toast 靠它把自己顶上去，避免两块东西叠在一起 */
@@ -155,12 +155,16 @@ export function useVerifyOne() {
     });
   }
 
-  /** 开始一轮（`total` 个 MOD 排队） */
-  function begin(total: number) {
+  /**
+   * 开始一轮（`total` 个 MOD 排队）。
+   *
+   * `scope` 是浮层标题，比如合集菜单进来的「校验合集」；不传就是默认的「校验 MOD」。
+   */
+  function begin(total: number, scope = "") {
     clearTimers();
     tasks.value = [];
     collapsed.value = false;
-    queue.value = { done: 0, total: Math.max(0, total) };
+    queue.value = { done: 0, total: Math.max(0, total), scope };
   }
 
   /** 轮到这一条了（调用点在 `await` 之前调，后端事件随后就到） */
