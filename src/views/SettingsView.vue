@@ -966,20 +966,6 @@ async function onLaunchGame() {
         </div>
 
         <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>显示帧率</strong>
-              <p class="note">
-                侧栏底部常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
-                开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
-                平时不必一直开着——截图、录屏时它也会一起被拍进去。
-              </p>
-            </div>
-            <ToggleSwitch :model-value="showFps" @update:model-value="setShowFps" />
-          </div>
-        </div>
-
-        <div class="field">
           <label class="label">MOD 列表显示方式</label>
           <div class="mode-list">
             <button
@@ -1758,6 +1744,20 @@ async function onLaunchGame() {
             不会抢游戏或其它软件里的按键。
           </p>
         </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>显示帧率</strong>
+              <p class="note">
+                侧栏底部常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
+                开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
+                平时不必一直开着——截图、录屏时它也会一起被拍进去。
+              </p>
+            </div>
+            <ToggleSwitch :model-value="showFps" @update:model-value="setShowFps" />
+          </div>
+        </div>
       </div>
 
       <!-- 工坊下载 -->
@@ -1770,20 +1770,6 @@ async function onLaunchGame() {
           <span class="status" :class="downloadThreads > 1 ? 'ok' : ''">
             {{ downloadThreads > 1 ? `${downloadThreads} 线程` : "单线程" }}
           </span>
-        </div>
-
-        <div class="field">
-          <label class="label">下载方式</label>
-          <div class="path-line">
-            <span class="mono ellipsis">Steam CDN 直链 · 匿名下载</span>
-          </div>
-          <p class="note">
-            物品详情接口会直接返回 <code class="mono">file_url</code>（
-            <code class="mono">cdn.steamusercontent.com</code>），匿名可下，不需要 SteamCMD、
-            不需要登录 Steam。下载按 <code class="mono">Range</code> 分块并发，完成后校验体积、VPK 魔数，
-            并按目录树逐条比对 CRC32；
-            如果游戏缓存里已经有这份内容，会直接本地复制，不动网络。
-          </p>
         </div>
 
         <div class="field">
@@ -1800,6 +1786,11 @@ async function onLaunchGame() {
               {{ n === 1 ? "单线程" : `${n} 线程` }}
             </button>
           </div>
+          <p class="note">
+            文件走 Steam CDN 直链（<code class="mono">cdn.steamusercontent.com</code>，详情接口直接给
+            <code class="mono">file_url</code>），匿名可下，不需要 SteamCMD、不用登录 Steam；
+            下载按 <code class="mono">Range</code> 分块并发，游戏缓存里已有这份内容时直接本地复制。
+          </p>
           <p class="note">
             实测 4 线程比单线程快 2~3 倍（9 MB 从 30s 降到 12s）；8 线程以上在部分网络下反而更慢。
             网络不稳或经常断流时，调成单线程更省心。
