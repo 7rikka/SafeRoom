@@ -11,7 +11,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
 import type { DownloadTask, SettingsAnchor, WorkshopCollection, WorkshopItem } from "@/types";
-import { formatBytes, formatDate, formatRelative } from "@/utils";
+import { copyText, formatBytes, formatDate, formatRelative } from "@/utils";
 import WorkshopBrowse from "./WorkshopBrowse.vue";
 
 const emit = defineEmits<{
@@ -52,6 +52,19 @@ const brokenCovers = ref<string[]>([]);
 
 function markBroken(id: string) {
   if (!brokenCovers.value.includes(id)) brokenCovers.value.push(id);
+}
+
+/** 编号点一下就能拿走：粘进链接、丢给朋友查工坊，都比手抄 10 位数字省事 */
+async function copyId(id: string) {
+  const ok = await copyText(id);
+  if (ok) toast.success(`已复制编号 ${id}`);
+  else toast.error("复制失败，请手动选中编号");
+}
+
+/** 合集子项的一行简介：优先网页中文那份，没有就用接口原文（已是拍平的纯文本） */
+function itemBrief(it: WorkshopItem): string {
+  const text = (it.cnDescription || it.description || "").replace(/\s+/g, " ").trim();
+  return text.length > 140 ? `${text.slice(0, 140)}…` : text;
 }
 const bulkAdding = ref(false);
 const loading = ref(false);
@@ -1149,7 +1162,14 @@ function openInSteam(id: string) {
         <div class="col-meta">
           <div class="item-head">
             <h2 class="title">{{ colTitle }}</h2>
-            <span class="id mono">#{{ collection.id }}</span>
+            <button
+              class="id mono copyable"
+              type="button"
+              :title="`复制合集编号 ${collection.id}`"
+              @click="copyId(collection.id)"
+            >
+              #{{ collection.id }}
+            </button>
           </div>
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
@@ -1231,7 +1251,12 @@ function openInSteam(id: string) {
             @error="markBroken(it.id)"
           />
           <span v-else class="col-cover fallback"><Icon name="vpk" :size="14" /></span>
-          <span class="col-name">{{ it.title }}</span>
+          <span class="col-main">
+            <span class="col-name">{{ it.title }}</span>
+            <span v-if="itemBrief(it)" class="col-desc" :title="itemBrief(it)">
+              {{ itemBrief(it) }}
+            </span>
+          </span>
           <span class="col-state" :title="itemState(it).hint">{{ itemState(it).text }}</span>
           <span class="col-size mono">{{ formatBytes(it.fileSize) }}</span>
         </label>
@@ -1853,6 +1878,22 @@ function openInSteam(id: string) {
   color: var(--text-3);
 }
 
+/* 编号可以点：点了复制纯数字（不带 #），方便拿去粘链接或查工坊 */
+.id.copyable {
+  border: 0;
+  background: none;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: 6px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.id.copyable:hover {
+  color: var(--accent-text);
+  background: var(--fill);
+}
+
 .chips {
   display: flex;
   flex-wrap: wrap;
@@ -2408,10 +2449,27 @@ function openInSteam(id: string) {
   color: var(--thumb-mark);
 }
 
-.col-name {
+.col-main {
+  display: flex;
   flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.col-name {
   min-width: 0;
   font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 子项简介：和工坊网页的合集页一样，一行带过，长了就省略 */
+.col-desc {
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
