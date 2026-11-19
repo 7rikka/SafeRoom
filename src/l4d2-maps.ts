@@ -144,6 +144,8 @@ CAMPAIGN_BY_NAME.set("静寂时分", 11);
  * - `黑色狂欢节 [1/5]`、`黑色狂欢节[1]`（方括号是地图包作者随手敲的）
  * - `黑色狂欢节 [1:高速公路]`、`死亡中心[1:旅馆]`（后面还跟了地图中文名）
  * - `静寂时分[1:花房]`（「寂静时分」的另一种译名）
+ * - `沼泽激战 [沼泽]`（只有战役名 + 关卡中文名，没有序号，见 `matchCampaignMapName`）
+ * - `沼泽激战 [沼泽] 2/4`（名字和序号都写了，顺序还不固定）
  *
  * 这些在 `cXmY_xxx` 的白名单里查不到，会被归进「第三方地图」，于是「只看官方图」的
  * 筛选、按战役分组、按图筛选全都漏掉它。
@@ -165,7 +167,9 @@ export function parseCampaignLabel(map: string): OfficialMap | null {
   if (!m) return matchCampaignMapName(text);
   const name = m[1].trim();
   const campaign = CAMPAIGN_BY_NAME.get(name) ?? CAMPAIGN_BY_NAME.get(name.replace(/\s+/g, " "));
-  if (!campaign) return null;
+  // 序号前面那段不是战役名，说明名字里还裹着关卡名（`沼泽激战 沼泽 2/4`）：
+  // 交给按关卡名查的那条路，别在这里直接判死
+  if (!campaign) return matchCampaignMapName(text);
   const maps = OFFICIAL_MAPS[campaign] ?? [];
   const stage = Number(m[2]);
   if (stage < 1 || stage > maps.length) return null;
@@ -173,25 +177,56 @@ export function parseCampaignLabel(map: string): OfficialMap | null {
 }
 
 /**
- * 战役 → 中文地图名 → 关卡序号。
+ * 战役 → 关卡中文名 → 关卡序号。
  *
- * 只收「在服务器上报里真的见过、并且能和数字写法对上」的那几个名字：
- * `黑色狂欢节 [1:高速公路]` 与 `黑色狂欢节 [高速公路]` 是同一张图，前者给了序号，
- * 后者只能靠这张表。**没见过的名字一律不猜**——猜错会把第三方图塞进官方分组，
- * 比留在「第三方地图」里糟糕得多。
+ * 服务器上报里真的见过、并且能和数字写法对上的名字才收：`黑色狂欢节 [1:高速公路]`
+ * 与 `黑色狂欢节 [高速公路]` 是同一张图，前者给了序号，后者只能靠这张表。
+ * **没见过的名字一律不猜**——猜错会把第三方图塞进官方分组，比留在「第三方地图」里
+ * 糟糕得多。
+ *
+ * 名字取自官方简体中文版的章节名。同名但不是同一关的（暴风骤雨的「糖厂」「密尔镇」
+ * 各出现两次）干脆不收：一个键只能指一个序号，指错了等于把服务器挂到错的图上。
  */
 const MAP_NAMES_ZH: Record<number, Record<string, number>> = {
-  1: { 旅馆: 1, 街道: 2 },
-  2: { 高速公路: 1, 过山车: 3, 谷仓: 4, 音乐会: 5, 演唱会: 5 },
-  3: { 乡村: 1 },
-  6: { 河畔: 1 },
-  9: { 停车场: 2 },
-  10: { 排水沟: 2 },
-  11: { 花房: 1 },
+  1: { 旅馆: 1, 街道: 2, 购物中心: 3, 中庭: 4 },
+  2: { 高速公路: 1, 游乐场: 2, 过山车: 3, 谷仓: 4, 音乐会: 5, 演唱会: 5 },
+  // 「沼泽」是 c3m2 的关卡名，不是「沼泽激战」这个战役名的一部分——
+  // 服务器上报的 `沼泽激战 [沼泽]` 就是这种写法
+  3: { 乡村: 1, 沼泽乡村: 1, 沼泽: 2, 贫民窟: 3, 种植园: 4 },
+  5: { 河岸: 1, 公园: 2, 墓地: 3, 法国区: 4, 大桥: 5 },
+  6: { 河畔: 1, 港口: 3 },
+  7: { 码头: 1, 驳船: 2, 港口: 3 },
+  8: { 公寓: 1, 地铁: 2, 下水道: 3, 内部: 4, 屋顶: 5 },
+  9: { 小巷: 1, 停车场: 2 },
+  10: { 洞穴: 1, 排水沟: 2, 牧场: 3, 大街: 4, 船屋: 5 },
+  11: { 花房: 1, 办公室: 2, 车库: 3, 航站楼: 4, 跑道: 5 },
+  12: { 山顶: 1, 火车隧道: 2, 隧道: 2, 桥: 3, 谷仓: 4, 玉米地: 5 },
+  14: { 废车场: 1, 灯塔: 2 },
 };
 
 /**
- * 「战役名 + 地图中文名」但不带序号的形式（`黑色狂欢节 [高速公路]`）。
+ * 把「关卡名（可能还跟着序号）」定位到某一关。
+ *
+ * 号码有时候写在名字后面（`沼泽 2/4`），有时候用冒号隔开（`高速公路:2`），
+ * 都先剥掉再查表——但剥不出已知名字就不算数，宁可返回 null。
+ */
+function stageFromName(campaign: number, rest: string): number | null {
+  const table = MAP_NAMES_ZH[campaign];
+  if (!table) return null;
+  const key = rest.trim();
+  const direct = table[key];
+  if (direct) return direct;
+  const head = key.split(/[:：]/)[0].trim();
+  if (head !== key && table[head]) return table[head];
+  // 末尾的「2」「2/4」是关卡序号，不是名字的一部分
+  const bare = key.replace(/\s*\d{1,2}\s*(?:\/\s*\d{1,2})?\s*$/, "").trim();
+  if (bare && bare !== key && table[bare]) return table[bare];
+  return null;
+}
+
+/**
+ * 「战役名 + 关卡中文名」但不带序号的形式（`黑色狂欢节 [高速公路]`、
+ * `沼泽激战 [沼泽]`）。
  *
  * 名字要整段命中才能定位，`死亡丧钟 [白嫖公路]` 这种借用官方战役名的自制图
  * 会因为查不到名字而返回 null——宁可留在第三方，也不硬塞进官方分组。
@@ -202,7 +237,7 @@ function matchCampaignMapName(text: string): OfficialMap | null {
     if (!text.toLowerCase().startsWith(name.toLowerCase())) continue;
     const rest = text.slice(name.length).replace(/^[\s:：\-_]+/, "").trim();
     if (!rest) continue;
-    const stage = MAP_NAMES_ZH[campaign]?.[rest];
+    const stage = stageFromName(campaign, rest);
     if (!stage) continue;
     const maps = OFFICIAL_MAPS[campaign] ?? [];
     if (stage < 1 || stage > maps.length) continue;

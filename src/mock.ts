@@ -1538,6 +1538,26 @@ export const mockApi = {
         keywords: "versus,realism",
         online: true,
       },
+      {
+        // 中文服常见的上报写法：「战役名 [关卡中文名]」，没有序号。
+        // 地图分组要能把它认成官方 c3m2，而不是塞进「第三方地图」
+        addr: "192.0.2.66:27015",
+        name: "【CN】沼泽激战 8人合作",
+        map: "沼泽激战 [沼泽]",
+        game: "Left 4 Dead 2",
+        players: 6,
+        maxPlayers: 8,
+        bots: 0,
+        pingMs: 46,
+        vac: true,
+        password: false,
+        version: "2.2.3.4",
+        dedicated: "d",
+        os: "l",
+        pinged: true,
+        keywords: "coop",
+        online: true,
+      },
     ];
   },
 
