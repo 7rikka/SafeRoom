@@ -463,7 +463,6 @@ async function onNewGroup(files?: string[]): Promise<ModGroup | null> {
     title: `新建合集 · ${list.length} 个文件`,
     label: "合集名",
     placeholder: "例如：死亡中心（3 部分）",
-    maxLength: 40,
   });
   if (!name) return null;
   const created = await createGroup(name, list);
@@ -472,7 +471,7 @@ async function onNewGroup(files?: string[]): Promise<ModGroup | null> {
 }
 
 async function onRenameGroup(group: ModGroup) {
-  const name = await promptText({ title: "重命名合集", value: group.name, maxLength: 40 });
+  const name = await promptText({ title: "重命名合集", value: group.name });
   if (!name || name === group.name) return;
   await renameGroup(group.id, name);
 }

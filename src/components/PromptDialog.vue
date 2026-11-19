@@ -69,12 +69,12 @@ function onKey(event: KeyboardEvent) {
           class="input prompt-input"
           spellcheck="false"
           :placeholder="state.placeholder ?? ''"
-          :maxlength="state.maxLength ?? 60"
+          :maxlength="state.maxLength"
           @keydown="onKey"
         />
         <p class="prompt-foot">
           <span v-if="!canSubmit" class="faint">名称不能为空</span>
-          <span v-else class="faint">{{ trimmed.length }} / {{ state.maxLength ?? 60 }}</span>
+          <span v-else-if="state.maxLength" class="faint">{{ trimmed.length }} / {{ state.maxLength }}</span>
         </p>
         <div class="prompt-actions">
           <button class="btn" @click="cancel">取消</button>

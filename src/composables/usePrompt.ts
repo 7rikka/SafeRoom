@@ -18,6 +18,7 @@ export interface PromptOptions {
   confirmText?: string;
   /** 允许留空（少数场景，比如清空自定义名） */
   allowEmpty?: boolean;
+  /** 字符上限；不给就不限制（合集名走这条，名称只存 json，不参与路径） */
   maxLength?: number;
 }
 

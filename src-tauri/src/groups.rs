@@ -334,40 +334,31 @@ fn dedup_files(files: &[String]) -> Vec<String> {
     out
 }
 
-/// 合集名上限（字符数，不是字节）。列表里的合集行放不下更长的名字。
-pub const MAX_NAME_CHARS: usize = 40;
-
+/// 合集名不设长度上限，只要求非空。
+///
+/// 早先卡过 40 个字符，结果 Steam 上标题长一点的合集（`Silent Hill 1 for L4D2
+/// [Fixed and Actively Supported]` 就有 42 个字符）自动建合集时被打回，文件都下好
+/// 了合集却不出现。合集名只存在 `groups.json` 里、不参与路径，没有必须截短的理由；
+/// 界面上合集行本来就是单行省略号，长名字撑不破布局。
 fn clean_name(name: &str) -> AppResult<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err(AppError::other("合集名称不能为空"));
     }
-    if trimmed.chars().count() > MAX_NAME_CHARS {
-        return Err(AppError::other(format!("合集名称最多 {MAX_NAME_CHARS} 个字")));
-    }
     Ok(trimmed.to_string())
 }
 
-/// 自动建合集（下载完成时）用的名字：超长就截断，不报错。
+/// 自动建合集（下载完成时）用的名字：原样保留，只在没名字时逐级回退。
 ///
-/// Steam 上的合集标题没有长度限制，`Silent Hill 1 for L4D2 [Fixed and Actively
-/// Supported]` 就有 42 个字符——直接扔给 `clean_name` 会被打回来，而下载完成这条
-/// 路径没人盯着看警告，结果就是「文件都下来了，合集却没建」。手动改名仍然走
-/// `clean_name` 的硬限制：那是用户自己输入，报错他看得见也改得了。
+/// 和 `clean_name` 的区别是不报错——下载完成这条路径没人盯着看警告，
+/// 名字有问题也该用回退值把合集结出来，而不是让整批文件散在库里。
 pub fn clip_name(name: &str, fallback: &str) -> String {
     let raw = name.trim();
     let raw = if raw.is_empty() { fallback.trim() } else { raw };
-    let mut clipped: String = if raw.chars().count() > MAX_NAME_CHARS {
-        // 留一格给省略号：截在 `Fixed and Active` 这种半个词上，看着像拼错了
-        raw.chars().take(MAX_NAME_CHARS - 1).collect::<String>() + "…"
-    } else {
-        raw.to_string()
-    };
-    clipped = clipped.trim_end().to_string();
-    if clipped.is_empty() {
+    if raw.is_empty() {
         "未命名合集".to_string()
     } else {
-        clipped
+        raw.to_string()
     }
 }
 
@@ -382,25 +373,28 @@ mod tests {
     }
 
     #[test]
-    fn clip_name_truncates_long_collection_titles() {
-        // 这条就是踩到的真实标题：42 个字以上，被 clean_name 打回来过
+    fn clip_name_keeps_long_collection_titles_whole() {
+        // 这条就是踩到的真实标题：42 个字，早先被 40 字上限打回来过
         let long = "Silent Hill 1 for L4D2 [Fixed and Actively Supported]";
-        assert!(long.chars().count() > MAX_NAME_CHARS);
-        let clipped = clip_name(long, "回退");
-        assert_eq!(clipped.chars().count(), MAX_NAME_CHARS);
-        assert!(clipped.starts_with("Silent Hill 1 for L4D2"));
-        // 截断要留省略号，别让人以为原名就断在半个词上
-        assert!(clipped.ends_with('…'));
+        assert_eq!(clip_name(long, "回退"), long);
 
-        // 短名字原样保留，只去首尾空格
+        // 长中文名同样原样保留（不截断就不可能切出半个字符）
+        let zh: String = "战".repeat(120);
+        assert_eq!(clip_name(&zh, ""), zh);
+
+        // 只去首尾空格
         assert_eq!(clip_name("  短名字 ", "回退"), "短名字");
         // 名字为空时回退到标题
         assert_eq!(clip_name("   ", "回退标题"), "回退标题");
         // 两个都空也不能建出空名合集
         assert_eq!(clip_name("", ""), "未命名合集");
-        // 截断点落在汉字上也不能切出半个字符
-        let zh: String = "战".repeat(50);
-        assert_eq!(clip_name(&zh, "").chars().count(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn clean_name_accepts_long_names() {
+        let long = "Silent Hill 1 for L4D2 [Fixed and Actively Supported]";
+        assert_eq!(clean_name(long).unwrap(), long);
+        assert!(clean_name("   ").is_err());
     }
 
     #[test]
