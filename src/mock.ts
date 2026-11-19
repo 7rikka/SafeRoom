@@ -52,7 +52,7 @@ import type {
   WorkshopItem,
   WorkshopLookup,
 } from "./types";
-import { DEFAULT_WORKSHOP_RELAY } from "./types";
+import { DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT } from "./types";
 
 /**
  * 纯前端预览模式（`npm run dev` 直接开浏览器、没有 Tauri 运行时）下的假数据。
@@ -2161,7 +2161,9 @@ export const mockApi = {
 
   async setWorkshopRelay(relay: string): Promise<string> {
     await delay(80);
-    const value = relay.trim().replace(/\/+$/, "");
+    const raw = relay.trim().replace(/\/+$/, "");
+    // 和 Rust 端一致：`direct` 存小写哨兵，空串照存（读取时按内置中转处理）
+    const value = raw.toLowerCase() === WORKSHOP_RELAY_DIRECT ? WORKSHOP_RELAY_DIRECT : raw;
     settings = { ...settings, workshopRelay: value };
     return value;
   },

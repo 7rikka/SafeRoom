@@ -1423,7 +1423,13 @@ export interface BrowsePage {
  * 内置的工坊浏览中转地址，和 Rust 端 `settings::DEFAULT_WORKSHOP_RELAY`
  * 是同一个值（改一处要改两处）。
  *
- * 后端 `Settings::default()` 与「字段缺失」都落到这个地址；空串则是用户
- * 主动点了「清除」选的直连，别在这里做「空就补默认」的兜底。
+ * 后端 `Settings::default()`、字段缺失、空串三者都落到这个地址——空串不再
+ * 表示直连（漏填和「故意直连」长得一模一样，混在一起容易掉进必须自备 key 的状态）。
  */
 export const DEFAULT_WORKSHOP_RELAY = "https://queryfile.l4d2game.workers.dev";
+
+/**
+ * 「直连 Steam」的显式取值，和 Rust 端 `settings::WORKSHOP_RELAY_DIRECT` 一致。
+ * 存的是这个哨兵而不是空串，配置里一眼能看出是故意关掉中转。
+ */
+export const WORKSHOP_RELAY_DIRECT = "direct";

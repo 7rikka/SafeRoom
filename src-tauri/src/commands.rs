@@ -1879,14 +1879,16 @@ pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<bool>
     Ok(configured)
 }
 
-/// 保存工坊浏览的中转地址（Cloudflare Worker）。空串表示直连 Steam。
+/// 保存工坊浏览的中转地址（Cloudflare Worker）。
 ///
+/// 空串 = 用内置中转（`DEFAULT_WORKSHOP_RELAY`），`direct` = 直连 Steam。
 /// 只校验「像不像一个 http(s) 地址」，不联网：地址写错时浏览页会给出中转返回的
 /// 具体错误，比在这里猜更准。返回规范化之后的地址（去掉了末尾斜杠）。
 #[tauri::command]
 pub fn workshop_relay_set(state: State<'_, AppState>, relay: String) -> AppResult<String> {
     let trimmed = relay.trim().trim_end_matches('/').to_string();
-    if !trimmed.is_empty() {
+    let direct = trimmed.eq_ignore_ascii_case(crate::settings::WORKSHOP_RELAY_DIRECT);
+    if !trimmed.is_empty() && !direct {
         let lower = trimmed.to_ascii_lowercase();
         if !lower.starts_with("http://") && !lower.starts_with("https://") {
             return Err(AppError::other(
@@ -1894,17 +1896,29 @@ pub fn workshop_relay_set(state: State<'_, AppState>, relay: String) -> AppResul
             ));
         }
     }
-    let saved = trimmed.clone();
-    state.mutate_settings(move |s| s.workshop_relay = saved)?;
-    crate::logs::info(
-        "workshop",
-        if trimmed.is_empty() {
-            "已清除工坊浏览中转地址，改为直连 Steam".to_string()
-        } else {
-            format!("工坊浏览中转已设置：{trimmed}")
-        },
-    );
-    Ok(trimmed)
+    // 直连统一存小写哨兵，界面上比较大小写就不会漏判
+    let saved = if direct {
+        crate::settings::WORKSHOP_RELAY_DIRECT.to_string()
+    } else {
+        trimmed.clone()
+    };
+    let log = if direct {
+        "已切换工坊浏览为直连 Steam（需要 Web API Key）".to_string()
+    } else if saved.is_empty() {
+        format!(
+            "工坊浏览中转地址已清空，改用内置中转 {}",
+            crate::settings::DEFAULT_WORKSHOP_RELAY
+        )
+    } else {
+        format!("工坊浏览中转已设置：{saved}")
+    };
+    state.mutate_settings(|s| s.workshop_relay = saved.clone())?;
+    crate::logs::info("workshop", log);
+    Ok(if direct {
+        crate::settings::WORKSHOP_RELAY_DIRECT.to_string()
+    } else {
+        trimmed
+    })
 }
 
 /// 用官方接口验证 key（不保存）。传空串时验证设置里已存的那把。

@@ -94,6 +94,13 @@ fn default_workshop_relay() -> String {
     DEFAULT_WORKSHOP_RELAY.to_string()
 }
 
+/// 「直连 Steam」的显式取值。
+///
+/// 空串已经表示「用内置中转」（见 [`Settings::workshop_relay`]），直连不能
+/// 再靠清空输入框来表达——那正是「配置里漏了一项」的样子，两者混在一起，
+/// 用户清一下地址就会掉进「必须自备 Web API Key」的状态。
+pub const WORKSHOP_RELAY_DIRECT: &str = "direct";
+
 /// 默认的调试窗口快捷键
 pub const DEFAULT_DEBUG_SHORTCUT: &str = "Ctrl+F12";
 
@@ -279,16 +286,14 @@ pub struct Settings {
     pub steam_api_key: Option<String>,
     /// 工坊浏览中转地址（Cloudflare Worker，代码在 `server-api/worker-query.js`）。
     ///
-    /// 默认走自建中转 [`DEFAULT_WORKSHOP_RELAY`]：直连 Steam 的 `QueryFiles` 必须
-    /// 自备 Web API Key，而绝大多数人没有；中转把 key 放在 Worker 的 Secret 里，
-    /// 装上就能翻工坊。同一组筛选的列表还会在边缘缓存 5 分钟，多人共用时不容易撞 429。
+    /// 空串 = 用内置中转 [`DEFAULT_WORKSHOP_RELAY`]：漏写这一项、旧版本存成 `""`、
+    /// 或者把输入框清空保存，都按「用内置中转」处理。直连 Steam 必须显式写
+    /// [`WORKSHOP_RELAY_DIRECT`]（`"direct"`）——直连要自备 Web API Key，
+    /// 不该是「地址忘了填」的默认结果。
     ///
-    /// 留空 = 客户端直连 Steam，这时必须配 `steam_api_key`。空串是**用户主动选择直连**
-    /// 的结果（设置页「清除」），所以这里不能用「空串当没配就补默认」的逻辑，否则
-    /// 点一次清除、下次启动又回来了。
-    ///
-    /// 存 String 不存 Option：空串就是「直连」，省掉一层 null 分支，
-    /// 也避免手改配置时写成 `"workshop_relay": ""` 和 `null` 两种等价形式。
+    /// 存 String 不存 Option：空串和缺失走同一条语义，省掉一层 null 分支，
+    /// 手改配置也只有一种写法。默认值在 `Settings::default()` 与这里的
+    /// `#[serde(default = …)]` 两处都指向同一个常量。
     #[serde(default = "default_workshop_relay")]
     pub workshop_relay: String,
     /// 工坊下载的并发连接数（分块下载），1 表示单线程
@@ -594,22 +599,26 @@ impl Settings {
             .and_then(Self::check_steam_key)
     }
 
-    /// 工坊浏览中转地址（已规范化）：没配返回 None。
+    /// 工坊浏览中转地址（已规范化）：`None` = 直连 Steam。
+    ///
+    /// 空串一律回落到内置中转 [`DEFAULT_WORKSHOP_RELAY`]——配置里漏写、旧版本存成
+    /// `""`、用户把地址清空保存，都不该把浏览页丢进「必须自备 API Key」的状态。
+    /// 直连只能显式写 [`WORKSHOP_RELAY_DIRECT`]。
     ///
     /// 只认 http(s)，并去掉末尾斜杠——客户端拼的是 `{relay}/query?...`，
     /// 用户从浏览器地址栏复制时常常会带一个尾巴，带着就会拼出 `//query`。
-    /// 填了但不合法一律当没配（走直连），不报错：这里不是致命配置，
+    /// 写了别的一律也回落到内置中转，不报错：这里不是致命配置，
     /// 让浏览页因为一个多余的空格打不开才更糟。
     pub fn workshop_relay(&self) -> Option<String> {
         let raw = self.workshop_relay.trim().trim_end_matches('/');
-        if raw.is_empty() {
+        if raw.eq_ignore_ascii_case(WORKSHOP_RELAY_DIRECT) {
             return None;
         }
         let lower = raw.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             Some(raw.to_string())
         } else {
-            None
+            Some(DEFAULT_WORKSHOP_RELAY.to_string())
         }
     }
 
@@ -684,5 +693,61 @@ mod shortcut_tests {
         // 两个主键
         assert!(normalize_shortcut("Ctrl+A+B").is_none());
         assert!(normalize_shortcut("").is_none());
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::{Settings, DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT};
+
+    fn with_relay(raw: &str) -> Option<String> {
+        Settings {
+            workshop_relay: raw.to_string(),
+            ..Settings::default()
+        }
+        .workshop_relay()
+    }
+
+    #[test]
+    fn default_settings_use_builtin_relay() {
+        assert_eq!(
+            Settings::default().workshop_relay.as_str(),
+            DEFAULT_WORKSHOP_RELAY
+        );
+        assert_eq!(
+            Settings::default().workshop_relay().as_deref(),
+            Some(DEFAULT_WORKSHOP_RELAY)
+        );
+    }
+
+    #[test]
+    fn empty_or_broken_falls_back_to_builtin() {
+        // 空串 = 用内置中转，不再等于「直连」
+        for raw in ["", "   ", "/", "   /  ", "relay.example.com", "ftp://x.dev"] {
+            assert_eq!(
+                with_relay(raw).as_deref(),
+                Some(DEFAULT_WORKSHOP_RELAY),
+                "`{raw}` 应该回落到内置中转"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_must_be_explicit() {
+        assert_eq!(with_relay("direct"), None);
+        assert_eq!(with_relay(" Direct "), None);
+        assert_eq!(with_relay(WORKSHOP_RELAY_DIRECT), None);
+    }
+
+    #[test]
+    fn custom_relay_is_normalized() {
+        assert_eq!(
+            with_relay(" https://relay.example.dev/ ").as_deref(),
+            Some("https://relay.example.dev")
+        );
+        assert_eq!(
+            with_relay("http://127.0.0.1:8787//").as_deref(),
+            Some("http://127.0.0.1:8787")
+        );
     }
 }

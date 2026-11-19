@@ -7,12 +7,13 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
 import type { BrowseItem } from "@/types";
+import { WORKSHOP_RELAY_DIRECT } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
 
 const emit = defineEmits<{
   /** 点卡片：交给解析页看详情（合集则是展开子项） */
   (e: "resolve", id: string): void;
-  /** 既没配 key 也没配中转地址：把用户送去设置页 */
+  /** 显式选了直连又没配 key：把用户送去设置页 */
   (e: "goto-settings"): void;
   /** 没有自建库时点下载：弹出「新建库」对话框 */
   (e: "create-library"): void;
@@ -94,10 +95,13 @@ const addingId = ref<string | null>(null);
 const brokenCovers = ref<string[]>([]);
 
 /**
- * 没配中转也没配 key：请求必定失败，与其发出去再弹错误，不如先给引导卡片。
+ * 只有「显式直连且没配 key」才会读不到列表：空串 / 漏配都走内置中转。
  * 中转地址的优先级和 key 一样——配了任一个就能浏览。
  */
-const configured = computed(() => !!workshopRelay.value || !!steamApiKey.value);
+const relayDirect = computed(
+  () => (workshopRelay.value ?? "").trim().toLowerCase() === WORKSHOP_RELAY_DIRECT,
+);
+const configured = computed(() => !relayDirect.value || !!steamApiKey.value);
 
 /** 库里已有的工坊 id：卡片上标「已入库」，不用每次渲染都遍历 4900 条 */
 const ownedIds = computed(() => {
@@ -322,8 +326,8 @@ async function download(item: BrowseItem) {
       <div class="gate-body">
         <h3>还读不到工坊列表</h3>
         <p>
-          浏览需要「Steam Web API Key」或一个中转地址，配一个就行。
-          中转（Cloudflare Worker）的好处是 key 放在服务端，列表还有 5 分钟边缘缓存。
+          现在是「直连 Steam」，需要上面填一个 Steam Web API Key；或者在设置里点
+          「改回内置中转」——内置中转把 key 放在服务端，不用自己申请，列表还有 5 分钟边缘缓存。
         </p>
         <button class="btn btn-sm" @click="emit('goto-settings')">去设置</button>
       </div>

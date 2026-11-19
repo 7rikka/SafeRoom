@@ -27,6 +27,7 @@ import { START_VIEW_OPTIONS } from "@/nav";
 import { VERIFY_ALWAYS, VERIFY_STEPS } from "@/verify-steps";
 import { SERVER_REGIONS } from "@/regions";
 import type { DeeplinkStatus, Library, SettingsAnchor, VerifySteps } from "@/types";
+import { DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
@@ -327,9 +328,13 @@ const savingSteamKey = ref(false);
 const verifyingSteamKey = ref(false);
 const steamKeyResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 const showSteamKey = ref(false);
-/** 工坊浏览中转地址的草稿值；空 = 直连 Steam */
+/** 工坊浏览中转地址的草稿值；留空保存 = 用内置中转 */
 const relayDraft = ref("");
 const savingRelay = ref(false);
+/** 当前配置是不是「直连 Steam」：直连时输入框让位给一行状态 */
+const relayDirect = computed(
+  () => (workshopRelay.value ?? "").trim().toLowerCase() === WORKSHOP_RELAY_DIRECT,
+);
 /** 代理认证：草稿值，点保存才写盘（密码框支持临时显示明文） */
 const proxyUserDraft = ref("");
 const proxyPassDraft = ref("");
@@ -739,7 +744,7 @@ async function onVerifySteamKey() {
 /* ---------- 工坊浏览中转 ---------- */
 
 /**
- * 保存中转地址。空串 = 清除（之后直连 Steam）。
+ * 保存中转地址。空串 = 用内置中转；`direct` = 直连 Steam。
  *
  * 不做「测试连通性」按钮：Worker 的 `/` 自检页已经把 key 状态写在页面上了，
  * 再做一个按钮只会在地址写错时多绕一圈。地址错了浏览页会直接把中转返回的
@@ -750,7 +755,12 @@ async function onSaveRelay(value?: string) {
   savingRelay.value = true;
   try {
     const saved = await setWorkshopRelay(target);
-    if (saved !== null) relayDraft.value = saved;
+    // 存的是空串也回显内置中转地址：输入框显示「当前生效的地址」，
+    // 而不是让人对着空白猜到底走没走中转
+    if (saved !== null) {
+      relayDraft.value =
+        saved === WORKSHOP_RELAY_DIRECT ? "" : saved.trim() || DEFAULT_WORKSHOP_RELAY;
+    }
   } finally {
     savingRelay.value = false;
   }
@@ -795,11 +805,15 @@ watch(
   { immediate: true },
 );
 
-// 中转地址只有一个输入框、没有「编辑中」状态：配置变了直接覆盖草稿
+// 中转地址只有一个输入框、没有「编辑中」状态：配置变了直接覆盖草稿。
+// 直连时草稿留空——输入框里显示 "direct" 会让人以为是半截地址；
+// 配置里是空串（= 内置中转）时回显内置地址，显示的就是当前真正在用的那个。
 watch(
   workshopRelay,
   (saved) => {
-    relayDraft.value = saved ?? "";
+    const raw = (saved ?? "").trim();
+    relayDraft.value =
+      raw.toLowerCase() === WORKSHOP_RELAY_DIRECT ? "" : raw || DEFAULT_WORKSHOP_RELAY;
   },
   { immediate: true },
 );
@@ -1537,20 +1551,37 @@ async function onLaunchGame() {
               placeholder="https://xxx.workers.dev"
               spellcheck="false"
               autocomplete="off"
+              :disabled="relayDirect"
               @keydown.enter="onSaveRelay()"
             />
-            <button class="btn" :disabled="savingRelay" @click="onSaveRelay()">
+            <button
+              class="btn"
+              :disabled="savingRelay || relayDirect"
+              @click="onSaveRelay()"
+            >
               {{ savingRelay ? "保存中…" : "保存" }}
             </button>
             <button
-              v-if="workshopRelay"
+              v-if="!relayDirect"
+              class="btn btn-ghost"
+              :disabled="savingRelay"
+              @click="onSaveRelay(WORKSHOP_RELAY_DIRECT)"
+            >
+              直连 Steam
+            </button>
+            <button
+              v-else
               class="btn btn-ghost"
               :disabled="savingRelay"
               @click="onSaveRelay('')"
             >
-              改直连
+              改回内置中转
             </button>
           </div>
+          <p v-if="relayDirect" class="probe bad">
+            <Icon name="alert" :size="13" />
+            当前直连 Steam，不经过中转——这时必须配上面的 Steam Web API Key，否则浏览页读不到列表。
+          </p>
           <p class="note">
             默认走内置中转
             <code class="mono">queryfile.l4d2game.workers.dev</code>
@@ -1559,8 +1590,7 @@ async function onLaunchGame() {
             多人共用时不容易撞限流。
           </p>
           <p class="note">
-            想直连 Steam 就点「改直连」（地址清空），这时必须配上面的 Steam Web API Key。
-            换自己的中转也行，填地址保存即可。
+            输入框留空、或者配置里没写这一项，都按「内置中转」处理；想换自己的中转，填地址保存即可。
           </p>
           <p class="note faint">
             「工坊 → 浏览」的标签筛选两种方式都支持——关键是请求要走

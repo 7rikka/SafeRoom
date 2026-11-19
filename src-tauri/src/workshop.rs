@@ -1443,7 +1443,8 @@ pub const BROWSE_PER_PAGE: u32 = 100;
 /// 所以客户端要拿 `total` 自己算总页数，别一路翻到底。
 const BROWSE_MAX_PAGE: u32 = 1000;
 
-/// 直连时用的官方接口。配了中转地址（`settings.workshop_relay`）就不会走到这里。
+/// 直连时用的官方接口。只有用户显式选了「直连 Steam」
+/// （`workshop_relay = "direct"`）才会走到这里，其余（含空串）都走中转。
 const QUERY_API_URL: &str = "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/";
 
 /// 一次最多带几个标签。再多上游只是拼更长的 IN 条件，收益递减。
@@ -1649,8 +1650,8 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
 fn browse_direct(plan: &BrowsePlan, settings: &Settings) -> AppResult<BrowsePage> {
     let Some(key) = settings.steam_api_key() else {
         return Err(AppError::other(
-            "工坊浏览需要 Steam Web API Key，或者填一个中转地址。\
-             两者都在「设置 → 网络」里：Key 在 https://steamcommunity.com/dev/apikey 申请。",
+            "当前是「直连 Steam」，需要 Steam Web API Key（https://steamcommunity.com/dev/apikey 申请，\
+             填在「设置 → 网络」）。不想自己申请就在设置里点「改回内置中转」，装上就能翻工坊。",
         ));
     };
 
