@@ -154,7 +154,27 @@ async function closeListsDialog() {
 }
 
 onMounted(() => void refreshLists());
-watch(() => activeLibrary.value?.id, () => void refreshLists());
+watch(
+  () => activeLibrary.value?.id,
+  () => {
+    // 换库（删库后新建也算）时，上一份状态一律作废：
+    // - `selected` 存的是文件名，新库里根本没有这些文件，留着只会让工具栏显示
+    //   「检查选中 4930 个」而列表是空的；
+    // - `activeFolder` 是**上一个库**的文件夹 id，新库里不存在，留着会把列表筛空；
+    // - 右键菜单、合集展开、加载顺序编辑态、SHA1 缓存、更新检查结果，全是上一份
+    //   列表的快照，新库里要么没有对应条目，要么同名文件对不上，留着只会骗人。
+    selected.value = [];
+    activeFolder.value = null;
+    menu.value = null;
+    expandedGroups.value = [];
+    sha1Map.value = {};
+    updates.value = [];
+    updatesScope.value = "";
+    showUpdates.value = false;
+    orderEditing.value = false;
+    void refreshLists();
+  },
+);
 
 /** 每个文件夹有几个 MOD（按整库算，不受搜索/筛选影响，数字才稳定） */
 const folderCounts = computed<Record<string, number>>(() => {
