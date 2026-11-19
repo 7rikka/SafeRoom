@@ -2,11 +2,12 @@
 import { computed, nextTick, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useLibrary } from "@/composables/useLibrary";
+import type { SettingsAnchor } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
   (e: "create-library"): void;
-  (e: "goto", view: "library" | "workshop" | "settings"): void;
+  (e: "goto", view: "library" | "workshop" | "settings", anchor?: SettingsAnchor): void;
 }>();
 
 const {
@@ -108,7 +109,7 @@ const lastScanLabel = computed(() => {
           <button class="btn btn-sm" @click="detectGame()">
             <Icon name="crosshair" :size="14" /> 自动探测
           </button>
-          <button class="btn btn-ghost btn-sm" @click="emit('goto', 'settings')">
+          <button class="btn btn-ghost btn-sm" @click="emit('goto', 'settings', 'game-dir')">
             <Icon name="sliders" :size="14" /> 手动指定
           </button>
           <button class="btn btn-ghost btn-sm" @click="openAddonsDir()">
@@ -209,7 +210,7 @@ const lastScanLabel = computed(() => {
           <strong>只能有一个自建库</strong>
           <span class="faint">
             已有「{{ folderLibrary?.name }}」。要换目录，先到
-            <button class="hint-link" @click="emit('goto', 'settings')">设置里移除</button>
+            <button class="hint-link" @click="emit('goto', 'settings', 'library')">设置里移除</button>
             它（只是从应用里移除，磁盘上的 MOD 一个都不会删）再新建。
           </span>
         </div>

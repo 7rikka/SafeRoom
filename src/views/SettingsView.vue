@@ -26,13 +26,51 @@ import {
 import { START_VIEW_OPTIONS } from "@/nav";
 import { VERIFY_ALWAYS, VERIFY_STEPS } from "@/verify-steps";
 import { SERVER_REGIONS } from "@/regions";
-import type { DeeplinkStatus, Library, VerifySteps } from "@/types";
+import type { DeeplinkStatus, Library, SettingsAnchor, VerifySteps } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
   (e: "create-library"): void;
   (e: "goto", view: "downloads"): void;
 }>();
+
+const props = defineProps<{
+  /** 别的页面点「去设置」要求定位到某一项；`seq` 变化 = 新请求（同一项连点也要重新闪） */
+  target?: { anchor: SettingsAnchor; seq: number } | null;
+}>();
+
+/**
+ * 「去设置」落点：滚到视线正中，再把那一项闪两下。
+ *
+ * 不用 `v-if` 挂载/卸载来做，也不在模板上绑 `:class`——设置页常驻（v-show），
+ * 直接操作 DOM 最省事：目标元素本来就一直在，只是藏起来时没有布局。
+ */
+let flashTimer: number | undefined;
+
+function flash(el: HTMLElement) {
+  // 连点两次：先摘掉类、强制回流，动画才会从头再放一遍
+  el.classList.remove("set-flash");
+  void el.offsetWidth;
+  el.classList.add("set-flash");
+  window.clearTimeout(flashTimer);
+  // 2 × 1.5s 的动画，多留一点余量再摘类：早摘会让最后一帧突然消失
+  flashTimer = window.setTimeout(() => el.classList.remove("set-flash"), 3300);
+}
+
+watch(
+  () => props.target,
+  async (want) => {
+    if (!want) return;
+    await nextTick();
+    // v-show 刚切回来的那一帧还没有布局，得等下一帧量到的位置才是真的
+    requestAnimationFrame(() => {
+      const el = document.getElementById(`set-${want.anchor}`);
+      if (!el) return;
+      el.scrollIntoView({ block: "center", behavior: motion.value ? "smooth" : "auto" });
+      flash(el);
+    });
+  },
+);
 
 const toast = useToast();
 
@@ -1102,7 +1140,7 @@ async function onLaunchGame() {
       </div>
 
       <!-- MOD 库 -->
-      <div class="card panel">
+      <div id="set-library" class="card panel">
         <div class="panel-head">
           <div class="panel-title">
             <Icon name="layers" :size="16" />
@@ -1339,7 +1377,7 @@ async function onLaunchGame() {
           </p>
         </div>
 
-        <div class="field">
+        <div id="set-proxy" class="field">
           <label class="label">设置代理</label>
           <div class="row">
             <input
@@ -1436,7 +1474,7 @@ async function onLaunchGame() {
           </div>
         </div>
 
-        <div class="field">
+        <div id="set-steam-key" class="field">
           <label class="label">Steam Web API Key（可选）</label>
           <div class="row">
             <div class="pass-wrap">
@@ -1499,7 +1537,7 @@ async function onLaunchGame() {
           </p>
         </div>
 
-        <div class="field">
+        <div id="set-relay" class="field">
           <label class="label">工坊浏览中转（可选）</label>
           <div class="row">
             <input
@@ -1962,7 +2000,7 @@ async function onLaunchGame() {
           </div>
         </div>
 
-        <div class="field">
+        <div id="set-game-dir" class="field">
           <label class="label">手动指定</label>
           <div class="row">
             <input
@@ -2238,7 +2276,7 @@ async function onLaunchGame() {
 .stack {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   max-width: 820px;
 }
 
@@ -2492,12 +2530,27 @@ async function onLaunchGame() {
   }
 }
 
+/*
+ * 每个设置项之间给一条发丝线。
+ *
+ * 原来只靠 14px 间距分隔，而一项里就有「label + 输入框 + 两行说明」，
+ * 说明文字和下一项的 label 差不多重，扫下来分不清哪儿是分界——
+ * 线比留白更能说明「这一项到此为止」。
+ */
 .field {
-  margin-bottom: 14px;
+  padding: 14px 0;
+  border-top: 1px solid var(--border-strong);
+}
+
+/* 面板里第一项紧跟标题：不要线，也不要有双份的上下留白 */
+.panel-head + .field,
+.field:first-child {
+  padding-top: 0;
+  border-top: none;
 }
 
 .field:last-child {
-  margin-bottom: 0;
+  padding-bottom: 0;
 }
 
 .label {
@@ -3272,5 +3325,47 @@ code.mono {
   font-size: 12px;
   color: var(--text-2);
   white-space: nowrap;
+}
+
+/* ---------- 「去设置」定位到的那一项 ---------- */
+
+/*
+ * 从别的页面点「去设置」过来时，这一块要自己说明「就是这里」：
+ * 铺一层浅红底 + 一圈描边，闪两下。
+ *
+ * 底色用 `inset 0 0 0 999px` 的阴影来铺，不用 `background-color`：
+ * 阴影画在背景之上、文字之下，所以 ① 不覆盖输入框自己的白底，② 目标正好是
+ * 整块 `.card`（MOD 库）时也不会把卡片原来的背景色顶掉、退出时闪一下白。
+ * 描边用 outline，不占布局，页面不会因为高亮抖一下。
+ */
+.set-flash {
+  border-radius: 8px;
+  animation: set-flash 1.5s ease-out 2;
+}
+
+@keyframes set-flash {
+  0% {
+    box-shadow: inset 0 0 0 999px var(--accent-ring);
+    outline: 2px solid var(--accent-line);
+    outline-offset: 7px;
+  }
+  55% {
+    box-shadow: inset 0 0 0 999px var(--accent-ring);
+    outline: 2px solid var(--accent-line);
+    outline-offset: 7px;
+  }
+  100% {
+    box-shadow: inset 0 0 0 999px transparent;
+    outline: 2px solid transparent;
+    outline-offset: 7px;
+  }
+}
+
+/* 关掉界面动画时不能闪：留一层静态底色 + 描边，同样等 JS 到点摘掉 */
+html.no-motion .set-flash {
+  animation: none;
+  box-shadow: inset 0 0 0 999px var(--accent-ring);
+  outline: 2px solid var(--accent-line);
+  outline-offset: 7px;
 }
 </style>

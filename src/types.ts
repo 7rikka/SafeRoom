@@ -1186,6 +1186,14 @@ export interface DownloadProgress {
 }
 
 export type ViewKey = "home" | "library" | "workshop" | "downloads" | "toolbox" | "settings";
+
+/**
+ * 「去设置」能直接落到的那几项。
+ *
+ * 值就是设置页里对应元素的 id 后缀（拼成 `set-<anchor>`），两边改名要一起改。
+ * 只收**真的会被别的页面指过去**的那几项，不是设置页的目录——列全了没人维护。
+ */
+export type SettingsAnchor = "game-dir" | "library" | "proxy" | "steam-key" | "relay";
 export type FilterKey = "all" | "enabled" | "disabled";
 export type SortKey = "default" | "priority" | "title" | "size" | "recent";
 

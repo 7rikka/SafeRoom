@@ -19,7 +19,7 @@ import { useMotion } from "@/composables/useMotion";
 import { useToast } from "@/composables/useToast";
 import { useUpdate } from "@/composables/useUpdate";
 import { isViewKey, NAV_ITEMS, startViewTab, type ToolboxTab } from "@/nav";
-import type { DeeplinkNotice, ModEntry, ViewKey } from "@/types";
+import type { DeeplinkNotice, ModEntry, SettingsAnchor, ViewKey } from "@/types";
 import DownloadsView from "@/views/DownloadsView.vue";
 import HomeView from "@/views/HomeView.vue";
 import LibraryView from "@/views/LibraryView.vue";
@@ -59,6 +59,11 @@ const workshopPreset = ref<{ id: string; seq: number } | null>(null);
  * 同样带 `seq`：同一个文件连点两次，watch 也得能再打开一次。
  */
 const vpkPreset = ref<{ path: string; seq: number } | null>(null);
+/**
+ * 请求设置页滚到某一项并高亮（工坊说「去设置」填 Key、首页说「设置里移除」库…）。
+ * `seq` 同理：同一项连着点两次也要重新闪一次，只比 anchor 看不出变化。
+ */
+const settingsTarget = ref<{ anchor: SettingsAnchor; seq: number } | null>(null);
 let presetSeq = 0;
 
 /**
@@ -229,6 +234,27 @@ function navigate(next: ViewKey) {
   switchView(next);
 }
 
+/**
+ * 「去设置」：切到设置页，并把要改的那一项滚到眼前、闪两下。
+ *
+ * 设置页有十几个分节、几千像素长，只切页等于让人自己从头找——
+ * 尤其是「工坊说缺 Key」「首页说库满了」这种带着明确目的过来的。
+ */
+function openSettings(anchor?: SettingsAnchor) {
+  // 已经在设置页时 switchView 会直接 return，但锚点还是得生效
+  if (anchor) settingsTarget.value = { anchor, seq: ++presetSeq };
+  switchView("settings");
+}
+
+/** 各视图的 `goto` 统一走这里：带锚点的就落到设置页对应那一项 */
+function onGoto(next: ViewKey, anchor?: SettingsAnchor) {
+  if (next === "settings") {
+    openSettings(anchor);
+    return;
+  }
+  switchView(next);
+}
+
 /* ---------------- 鼠标侧键：上一条 / 下一条解析结果 ---------------- */
 
 /**
@@ -308,7 +334,7 @@ function openVpkFromDetail(path: string) {
       -->
       <Transition name="page" :css="motion">
         <div v-show="view === 'home'" class="page">
-          <HomeView @create-library="showCreateLibrary = true" @goto="navigate" />
+          <HomeView @create-library="showCreateLibrary = true" @goto="onGoto" />
         </div>
       </Transition>
       <Transition name="page" :css="motion">
@@ -325,14 +351,14 @@ function openVpkFromDetail(path: string) {
           <WorkshopView
             ref="workshopRef"
             :preset="workshopPreset"
-            @goto="navigate"
+            @goto="onGoto"
             @create-library="showCreateLibrary = true"
           />
         </div>
       </Transition>
       <Transition name="page" :css="motion">
         <div v-show="view === 'downloads'" class="page">
-          <DownloadsView @goto="navigate" @open-workshop="openWorkshopItem" />
+          <DownloadsView @goto="onGoto" @open-workshop="openWorkshopItem" />
         </div>
       </Transition>
       <Transition name="page" :css="motion">
@@ -346,7 +372,11 @@ function openVpkFromDetail(path: string) {
       </Transition>
       <Transition name="page" :css="motion">
         <div v-show="view === 'settings'" class="page">
-          <SettingsView @create-library="showCreateLibrary = true" @goto="navigate" />
+          <SettingsView
+            :target="settingsTarget"
+            @create-library="showCreateLibrary = true"
+            @goto="onGoto"
+          />
         </div>
       </Transition>
     </main>

@@ -10,12 +10,12 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
-import type { DownloadTask, WorkshopCollection, WorkshopItem } from "@/types";
+import type { DownloadTask, SettingsAnchor, WorkshopCollection, WorkshopItem } from "@/types";
 import { formatBytes, formatDate, formatRelative } from "@/utils";
 import WorkshopBrowse from "./WorkshopBrowse.vue";
 
 const emit = defineEmits<{
-  (e: "goto", view: "library" | "settings" | "downloads"): void;
+  (e: "goto", view: "library" | "settings" | "downloads", anchor?: SettingsAnchor): void;
   /** 还没有 MOD 库时由这里打开「新建库」：游戏目录不能当下载目标 */
   (e: "create-library"): void;
 }>();
@@ -830,7 +830,7 @@ function openInSteam(id: string) {
       <WorkshopBrowse
         v-if="browseMounted"
         @resolve="openFromBrowse"
-        @goto-settings="emit('goto', 'settings')"
+        @goto-settings="emit('goto', 'settings', 'steam-key')"
         @create-library="emit('create-library')"
       />
     </div>
@@ -911,7 +911,7 @@ function openInSteam(id: string) {
     <div v-if="error" class="alert error">
       <Icon name="alert" :size="15" />
       <span class="alert-text">{{ error }}</span>
-      <button class="link" @click="emit('goto', 'settings')">配置代理</button>
+      <button class="link" @click="emit('goto', 'settings', 'proxy')">配置代理</button>
     </div>
 
     <!-- 截图单独一张卡片：以前贴在物品卡片顶部，圆角被父级 overflow 切掉、和正文糊在一起 -->
