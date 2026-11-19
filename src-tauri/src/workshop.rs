@@ -193,7 +193,13 @@ pub struct DownloadReport {
     pub library_path: String,
     pub files: Vec<String>,
     pub elapsed_ms: u64,
-    /// 是否做过 VPK 完整性校验（结构 + CRC）。前端据此显示「已校验」
+    /// 校验时算出的 sha1，键和 `files` 里的相对路径一致。
+    ///
+    /// 收尾写 `meta.json` 时直接用它，别为一个哈希把整个 vpk 再读一遍——
+    /// 几百 MB 到几 GB 的整合包，这一遍就是好几秒。
+    pub sha1: HashMap<String, String>,
+    /// 是否做过 VPK 完整性校验（sha1 比对直链，或退回结构 + CRC）。
+    /// 前端据此显示「已校验」
     pub verified: bool,
 }
 
@@ -3386,39 +3392,95 @@ fn verify_download(path: &Path, expected: u64, wants_vpk: bool, id: &str) -> App
     Ok(())
 }
 
+/// 校验产物：这一趟算出来的 sha1（没算就是 `None`），调用方留着写 meta.json。
+type VpkCheck = Option<String>;
+
+/// 从 CDN 直链里取文件指纹。
+///
+/// Steam 的内容直链形如 `https://cdn.steamusercontent.com/ugc/<ugc>/<sha1>/`，
+/// 末尾那串 40 位十六进制**就是这份文件的 SHA1**，跟下载完自己算出来的一模一样。
+/// 这是唯一一个「官方给出的、能逐字节验证整份文件」的值，比 VPK 目录树里的
+/// CRC32 更强：CRC 只能说明「和打包时记的一致」，sha1 说明「和 CDN 上那份一致」。
+///
+/// 取不到就返回 `None`（退回老的 CRC 校验），不报错：Steam 哪天换了 URL 形态，
+/// 下载不该因此失败。
+pub fn url_sha1(url: &str) -> Option<String> {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let tail = path.trim_end_matches('/').rsplit('/').next()?;
+    (tail.len() == 40 && tail.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| tail.to_ascii_lowercase())
+}
+
 /// 下载完成后的 VPK 完整性校验。
 ///
 /// - 结构：目录树能解析、每个条目都落在文件范围内（能发现截断）
-/// - 内容：目录树里记录的 CRC32 与实际数据逐条比对（`deep` 关掉时跳过，省一次全量读盘）
+/// - 内容：有直链指纹就比 sha1（顺带留下这个值写 meta.json）；没有就退回目录树里
+///   记录的 CRC32 逐条比对。`deep` 关掉时两者都跳过，省一次全量读盘。
 ///
 /// `progress` 会在读盘过程中被频繁调用（每 256 KB 一次），调用方要自己节流。
-/// 返回条目数，方便日志和界面说明「校验了什么」。
 fn verify_vpk_content(
     path: &Path,
     id: &str,
     deep: bool,
-    progress: Option<&mut dyn FnMut(u64, u64)>,
-) -> AppResult<usize> {
+    expected_sha1: Option<&str>,
+    mut progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> AppResult<VpkCheck> {
     let archive = VpkArchive::open(path)
         .map_err(|err| AppError::other(format!("物品 {id} 的 VPK 结构已损坏：{err}")))?;
-    let info = match (deep, progress) {
-        (true, Some(cb)) => archive.verify_crc_with(cb),
-        (true, None) => archive.verify_crc(),
-        (false, _) => archive.verify_layout(),
+    // 偏移和长度先过一遍：截断的文件在这里就能拦住，不用把几个 G 读完才发现
+    let layout = archive
+        .verify_layout()
+        .map_err(|err| AppError::other(format!("物品 {id} 校验失败：{err}")))?;
+
+    if !deep {
+        return Ok(None);
+    }
+
+    // 有直链指纹就比 sha1：一遍顺序读，比 CRC 逐条跳读更友好，且校验的是
+    // 「和 CDN 上那份完全一致」。取不到指纹（比如从游戏缓存复制的）才退回 CRC。
+    if let Some(want) = expected_sha1 {
+        let got = match progress.take() {
+            Some(cb) => crate::l4d2::addons::file_sha1_with_progress(path, |done, total| {
+                cb(done, total)
+            })?,
+            None => crate::l4d2::addons::file_sha1(path)?,
+        };
+        if !got.eq_ignore_ascii_case(want) {
+            return Err(AppError::other(format!(
+                "物品 {id} 内容与直链指纹不一致：本地 {got}，直链 {want}。\
+                 文件已删除，请重试下载（多线程并发时偶发，重下一次通常就好）。"
+            )));
+        }
+        crate::logs::info(
+            "download",
+            format!(
+                "校验通过 #{}：sha1 与直链一致（{} 个条目 / {}）· {}…",
+                id,
+                layout.entries,
+                human_bytes(layout.data_bytes),
+                &got[..got.len().min(12)]
+            ),
+        );
+        return Ok(Some(got));
+    }
+
+    let info = match progress.take() {
+        Some(cb) => archive.verify_crc_with(cb),
+        None => archive.verify_crc(),
     }
     .map_err(|err| AppError::other(format!("物品 {id} 校验失败：{err}")))?;
 
     crate::logs::info(
         "download",
         format!(
-            "校验通过 #{}：{} 个条目 / {}，CRC 比对 {} 条",
+            "校验通过 #{}：{} 个条目 / {}，CRC 比对 {} 条（直链没带指纹）",
             id,
             info.entries,
             human_bytes(info.data_bytes),
             info.crc_checked
         ),
     );
-    Ok(info.entries)
+    Ok(None)
 }
 
 /// 校验进度要不要往界面上报。
@@ -3432,15 +3494,18 @@ fn should_report_verify(step: i32, last: i32, since: Duration) -> bool {
 
 /// 校验并把读盘进度报给界面。
 ///
-/// 大 MOD 的 CRC 要全量读一遍盘，几秒里页面一动不动，看着像卡死；把这趟进度
-/// 报上去，「已完成」之前那一格才有内容可看。本地盘一秒能过好几个 GB，
+/// 大 MOD 要全量读一遍盘（算 sha1 或 CRC），几秒里页面一动不动，看着像卡死；把这趟
+/// 进度报上去，「已完成」之前那一格才有内容可看。本地盘一秒能过好几个 GB，
 /// 每 256 KB 回调一次太密，所以用「整数百分比变化 + 150ms」双闸门节流。
+///
+/// `expected_sha1` 一般来自直链（见 [`url_sha1`]）：给了就比 sha1，不给退回 CRC。
 fn verify_with_progress(
     report: &PhaseReporter,
     path: &Path,
     id: &str,
     deep: bool,
-) -> AppResult<usize> {
+    expected_sha1: Option<&str>,
+) -> AppResult<VpkCheck> {
     report("verifying", Some(0.0), "校验文件…", &ProgressSnapshot::default());
 
     let mut last_pct = -1i32;
@@ -3468,7 +3533,7 @@ fn verify_with_progress(
             &ProgressSnapshot::default(),
         );
     };
-    verify_vpk_content(path, id, deep, Some(&mut on))
+    verify_vpk_content(path, id, deep, expected_sha1, Some(&mut on))
 }
 
 /// 拿直链：**强制走匿名接口**。
@@ -3942,7 +4007,9 @@ pub fn download(
                 if !is_vpk {
                     continue;
                 }
-                if let Err(err) = verify_with_progress(report, &path, id, settings.verify_downloads) {
+                // 从游戏缓存复制：手上没有直链，取不到指纹，退回结构 + CRC 校验
+                if let Err(err) = verify_with_progress(report, &path, id, settings.verify_downloads, None)
+                {
                     // 复制出来的这一套不完整，全删掉，别在库里留半个 MOD
                     for name in &copied {
                         let _ = std::fs::remove_file(work_dir.join(name));
@@ -3960,6 +4027,7 @@ pub fn download(
                 library_path: target_dir.to_string_lossy().to_string(),
                 files: copied.iter().map(|n| format!("{rel_prefix}{n}")).collect(),
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                sha1: HashMap::new(),
                 verified,
             }));
         }
@@ -4178,12 +4246,27 @@ pub fn download(
     }
 
     verify_download(&part, remote.size, ext == "vpk", id)?;
-    // 长度和魔数都过了不代表内容对：再走一遍目录树 + CRC32
+    // 长度和魔数都过了不代表内容对：sha1 跟直链里那串指纹比一遍（取不到才退回 CRC）
     let mut verified = false;
+    let mut sha1_by_file: HashMap<String, String> = HashMap::new();
     if ext == "vpk" {
-        if let Err(err) = verify_with_progress(report, &part, id, settings.verify_downloads) {
-            let _ = std::fs::remove_file(&part);
-            return Err(err);
+        let expected = url_sha1(&url);
+        match verify_with_progress(
+            report,
+            &part,
+            id,
+            settings.verify_downloads,
+            expected.as_deref(),
+        ) {
+            Ok(sha1) => {
+                if let Some(hash) = sha1 {
+                    sha1_by_file.insert(format!("{rel_prefix}{id}.{ext}"), hash);
+                }
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(err);
+            }
         }
         verified = true;
     }
@@ -4202,6 +4285,7 @@ pub fn download(
         library_path: target_dir.to_string_lossy().to_string(),
         files: vec![format!("{rel_prefix}{id}.{ext}")],
         elapsed_ms: started.elapsed().as_millis() as u64,
+        sha1: sha1_by_file,
         verified,
     }))
 }
@@ -5248,5 +5332,84 @@ mod tests {
         assert!(!should_report_verify(5, 5, fast), "同一格又太快，先省掉");
         assert!(should_report_verify(5, 5, slow), "卡在同一格久了也要报，否则像死了");
         assert!(should_report_verify(0, -1, fast), "第一个点（0%）不能省");
+    }
+
+    /// CDN 直链末尾那串 40 位十六进制就是文件 sha1，大小写都要认。
+    #[test]
+    fn extracts_sha1_from_cdn_url() {
+        let hash = "98BB91B055DAE2BB04F92C627E3DB1A625B0E780";
+        let url = format!("https://cdn.steamusercontent.com/ugc/36688218925599031/{hash}/");
+        let lower = hash.to_ascii_lowercase();
+        assert_eq!(url_sha1(&url).as_deref(), Some(lower.as_str()));
+        // 带查询串 / 没尾斜杠 / 小写也都认
+        assert_eq!(url_sha1(&format!("{url}?imw=256")).as_deref(), Some(lower.as_str()));
+        assert_eq!(
+            url_sha1(&format!("https://cdn.steamusercontent.com/ugc/1/{lower}")).as_deref(),
+            Some(lower.as_str())
+        );
+    }
+
+    #[test]
+    fn url_without_sha1_falls_back_to_crc() {
+        assert_eq!(url_sha1("https://cdn.steamusercontent.com/ugc/1/"), None);
+        assert_eq!(url_sha1("https://example.com/file.vpk"), None);
+        // 长度不对、含非十六进制字符都不能当指纹，否则会平白判成校验失败
+        assert_eq!(url_sha1("https://x.dev/98BB91B0"), None);
+        assert_eq!(url_sha1(&format!("{}Z", "0".repeat(39))), None);
+    }
+
+    /// 下载后校验：有直链指纹就比 sha1（大写也认），不符报错；没指纹退回 CRC。
+    #[test]
+    fn download_verify_compares_url_sha1() {
+        use crate::l4d2::addons::file_sha1;
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let dir = std::env::temp_dir().join("saferoom_verify_sha1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.vpk");
+        std::fs::write(
+            &path,
+            build_vpk(&[("txt", "scripts/", "addoninfo", b"\"AddonInfo\" { }")]),
+        )
+        .unwrap();
+        let good = file_sha1(&path).unwrap();
+
+        // 直链里那串指纹是**大写**的，比对不能区分大小写
+        let upper = good.to_ascii_uppercase();
+        assert_eq!(
+            verify_vpk_content(&path, "1", true, Some(&upper), None)
+                .unwrap()
+                .as_deref(),
+            Some(good.as_str())
+        );
+
+        // 指纹不符：报错，文件由调用方删（这里只验错误文本说清了原因）
+        let wrong = "0".repeat(40);
+        let err = verify_vpk_content(&path, "1", true, Some(&wrong), None).unwrap_err();
+        assert!(err.to_string().contains("不一致"), "{err}");
+
+        // 算 sha1 这一趟要把读盘进度报出去，否则几 GB 的包看着像卡死
+        let mut ticks = 0usize;
+        verify_vpk_content(
+            &path,
+            "1",
+            true,
+            Some(&good),
+            Some(&mut |_done: u64, _total: u64| ticks += 1),
+        )
+        .unwrap();
+        assert!(ticks > 0, "进度回调一次都没触发");
+
+        // 没有指纹（游戏缓存复制）：退回 CRC，不产出 sha1
+        assert!(verify_vpk_content(&path, "1", true, None, None)
+            .unwrap()
+            .is_none());
+
+        // 关掉「下载后校验」：只查结构，不读整份文件
+        assert!(verify_vpk_content(&path, "1", false, Some(&good), None)
+            .unwrap()
+            .is_none());
+
+        std::fs::remove_file(&path).ok();
     }
 }

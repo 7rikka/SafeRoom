@@ -1442,12 +1442,18 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 if let Some(item) = info.as_ref() {
                     folder.fill_workshop(item);
                 }
-                // sha1 跟着下完就一起算掉：合集详情里要显示这一列，算过的值存在
-                // meta.json 里，展开合集时直接读缓存——否则「下载时校验过一遍、
-                // 展开合集又读一遍整个 vpk」，大整合包能再等好几秒。
-                // 只有开了下载校验才顺手算：关掉校验的人要的是快，这里别再读一遍盘。
+                // sha1 记进 meta.json：合集详情里要显示这一列，算过的值存下来，
+                // 展开合集时直接读缓存——否则「下载时算过一遍、展开又读一遍整个 vpk」，
+                // 大整合包能再等好几秒。
+                // 校验那趟如果比过直链指纹，这里直接用它的结果；
+                // 只有从游戏缓存复制的（没指纹，走 CRC）才需要再读一遍盘。
                 if settings.verify_downloads {
-                    match addons::file_sha1(&path) {
+                    let known = report_result.sha1.get(file).cloned();
+                    let computed = match known {
+                        Some(hash) => Ok(hash),
+                        None => addons::file_sha1(&path),
+                    };
+                    match computed {
                         Ok(sha1) => {
                             let (size, mtime) = addons::file_stamp(&path);
                             folder.sha1 = Some(sha1);

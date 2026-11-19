@@ -472,8 +472,12 @@ fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     value
 }
 
+/// 测试用的最小 VPK 构造器。
+///
+/// 放在 `mod tests` 外面是为了让 `workshop` 的校验测试也能用同一份夹具——
+/// 校验逻辑要么有一个真 VPK 才测得动，要么就只剩「函数能编译」这种假测试。
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
     use super::*;
 
     /// 构造一个最小可用的 VPK（v1，单归档、无 preload 数据）。
@@ -481,7 +485,7 @@ mod tests {
     /// 条目为 `(扩展名, 目录, 文件名, 内容)`，目录传 `""` 表示根目录。
     /// 目录树严格按 Valve 的三层结构写：扩展名 → 目录 → 文件名，
     /// 每一层都用空串结束（所以每个分组的末尾是两个连续 NUL）。
-    fn build_vpk(entries: &[(&str, &str, &str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn build_vpk(entries: &[(&str, &str, &str, &[u8])]) -> Vec<u8> {
         type Names<'a> = Vec<(&'a str, &'a [u8])>;
         type Dirs<'a> = Vec<(&'a str, Names<'a>)>;
         type Exts<'a> = Vec<(&'a str, Dirs<'a>)>;
@@ -544,6 +548,12 @@ mod tests {
         out.extend_from_slice(&data);
         out
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::build_vpk;
+    use super::*;
 
     #[test]
     fn parses_tree_and_reads_entry() {
