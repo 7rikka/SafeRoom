@@ -102,6 +102,18 @@ async function loadMeta() {
   }
 }
 
+/**
+ * 工坊 id：条目上的优先，列表里没有就退回去读 `meta.json`。
+ *
+ * 列表是扫描结果，而扫描可能赶在下载收尾写 `meta.json` 之前（那一刻文件已经落盘、
+ * 但 workshopId 还没写），于是这条 MOD 一直顶着「自建库 / 本地导入」，连简介的
+ * 「重新获取」都是灰的——用户得自己点一次「重新扫描」才对得上。面板本来就要读
+ * `meta.json`，拿它的 id 兜一层，不用等用户发现要去刷新。
+ */
+const workshopId = computed(() => (props.mod.workshopId ?? wsMeta.value?.workshopId ?? "").trim());
+/** 是不是工坊来源：`isWorkshop` 会因上面那个时序漏标，所以再看一眼 workshopId */
+const fromWorkshop = computed(() => props.mod.isWorkshop || !!workshopId.value);
+
 /** 统计数字：三位分组，缺数据给「—」而不是 0（0 是有意义的真实值） */
 function fmtNum(value: number | null | undefined): string {
   return typeof value === "number" ? value.toLocaleString("zh-CN") : "—";
@@ -164,7 +176,7 @@ const descText = computed(() => {
 const descSource = computed(() => (wsMeta.value?.desc ? "工坊网页" : "addoninfo.txt"));
 /** 工坊物品但还没存过网页简介：提示去点「重新获取」，而不是静默显示英文 */
 const descFallback = computed(
-  () => props.mod.isWorkshop && !descBusy.value && !wsMeta.value?.desc,
+  () => fromWorkshop.value && !descBusy.value && !wsMeta.value?.desc,
 );
 /**
  * 「原名」：用户没改名时这条 MOD 该显示的名字。
@@ -287,7 +299,7 @@ const sha1State = computed(() => {
 
 /** 工坊 id 徽章：点了直接去解析页看这一条 */
 function openWorkshop() {
-  const id = props.mod.workshopId;
+  const id = workshopId.value;
   if (!id) return;
   emit("open-workshop", id);
 }
@@ -481,7 +493,7 @@ async function load() {
   }
   // 工坊 MOD 本地还没存封面（老数据、或下载时没拿到缩略图）：让后端按 previewUrl
   // 补一张，落盘之后列表和详情都走本地快路径。补不上就保持占位图，不报错。
-  if (!image.value && props.mod.isWorkshop) {
+  if (!image.value && fromWorkshop.value) {
     try {
       const fetched = await api.coverFetch(activeId.value ?? "", props.mod.fileName);
       if (fetched) {
@@ -623,7 +635,7 @@ watch(
               <span>{{ initial }}</span>
             </div>
             <div class="hero-shade" v-if="image" />
-            <span v-if="mod.isWorkshop" class="hero-badge">WORKSHOP</span>
+            <span v-if="fromWorkshop" class="hero-badge">WORKSHOP</span>
           </div>
 
           <div class="content">
@@ -653,14 +665,14 @@ watch(
                 {{ mod.enabled ? "已启用" : "已禁用" }}
               </span>
               <button
-                v-if="mod.isWorkshop"
+                v-if="fromWorkshop"
                 class="chip info chip-link"
-                :disabled="!mod.workshopId"
-                :title="mod.workshopId ? '去工坊解析页看这一条' : '这个 MOD 没记下工坊 id'"
+                :disabled="!workshopId"
+                :title="workshopId ? '去工坊解析页看这一条' : '这个 MOD 没记下工坊 id'"
                 @click="openWorkshop"
               >
                 <Icon name="workshop" :size="11" />
-                工坊{{ mod.workshopId ? ` #${mod.workshopId}` : "" }}
+                工坊{{ workshopId ? ` #${workshopId}` : "" }}
               </button>
               <span v-if="mod.version" class="chip">v{{ mod.version }}</span>
               <span v-if="mod.priorityRank !== null" class="chip">加载顺序 #{{ mod.priorityRank + 1 }}</span>
@@ -700,7 +712,7 @@ watch(
               </div>
               <div>
                 <dt>来源</dt>
-                <dd>{{ mod.isWorkshop ? "创意工坊" : isGameLibrary ? "本地 addons" : "自建库" }}</dd>
+                <dd>{{ fromWorkshop ? "创意工坊" : isGameLibrary ? "本地 addons" : "自建库" }}</dd>
               </div>
               <div v-if="wsMeta?.workshopUpdated">
                 <dt>工坊更新</dt>
@@ -759,9 +771,9 @@ watch(
                 </h4>
                 <button
                   class="mini-btn"
-                  :disabled="descBusy || !mod.isWorkshop"
+                  :disabled="descBusy || !fromWorkshop"
                   :title="
-                    mod.isWorkshop
+                    fromWorkshop
                       ? '去工坊网页重新抓一次简介，写进这个 MOD 的 meta.json'
                       : '本地导入的 MOD 没有工坊网页'
                   "

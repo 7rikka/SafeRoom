@@ -21,11 +21,18 @@ let timer: number | null = null;
 /** 首次拉到历史记录之前，列表里的 done 都是旧任务，不算「刚下完」 */
 let historyLoaded = false;
 let rescanTimer: number | null = null;
+/** 收尾那次补扫：vpk 落盘比 meta.json 早，5 秒内再扫一次才带得上工坊字段 */
+let settleTimer: number | null = null;
 
 /**
  * 一条任务刚下完 → 库里多了一个 vpk，但 MOD 列表还是上次扫描的缓存。
- * 不主动补扫的话，用户切回「MOD 库」会以为下载失败（必须手点「重新扫描」）。
+ * 不补扫的话，用户切回「MOD 库」会以为下载失败（必须手点「重新扫描」）。
  * 几条几乎同时完成时 debounce 成一次扫描。
+ *
+ * 为什么还要扫第二遍：vpk 的 rename 比 `meta.json` 的写入早一步（校验、算 sha1
+ * 都在中间），扫在第一遍时这条 MOD 只是「一个有 vpk 的文件夹」——没有工坊 id、
+ * 没有网页简介，于是面板上「重新获取」是灰的、来源写着「自建库」，用户得当它是
+ * 本地导入的。隔几秒补扫一次，这条才补上工坊字段；扫的是 scan-cache，几十毫秒。
  */
 function scheduleLibraryRescan(task: DownloadTask) {
   if (!historyLoaded) return;
@@ -36,6 +43,12 @@ function scheduleLibraryRescan(task: DownloadTask) {
   rescanTimer = window.setTimeout(() => {
     rescanTimer = null;
     void lib.refresh();
+    if (settleTimer !== null) window.clearTimeout(settleTimer);
+    settleTimer = window.setTimeout(() => {
+      settleTimer = null;
+      // 用户中途切了库就别再刷了：`refresh()` 不带 id 会去扫当前库
+      if (lib.activeId.value === task.libraryId) void lib.refresh();
+    }, 3000);
   }, 500);
 }
 
