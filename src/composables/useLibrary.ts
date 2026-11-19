@@ -18,6 +18,7 @@ import type {
   Settings,
   SortKey,
 } from "@/types";
+import { DEFAULT_WORKSHOP_RELAY } from "@/types";
 import { useToast } from "./useToast";
 
 /**
@@ -59,7 +60,7 @@ const proxy = ref<string | null>(null);
 /** Steam Web API Key：配了就优先用官方接口取工坊信息（明文存在 settings.json） */
 const steamApiKey = ref<string | null>(null);
 /** 工坊浏览中转地址（Cloudflare Worker）：空串表示直连 Steam */
-const workshopRelay = ref("");
+const workshopRelay = ref(DEFAULT_WORKSHOP_RELAY);
 /** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
 const proxyUsername = ref<string | null>(null);
 /** 代理密码：明文存在 settings.json 里，界面也照实说明 */

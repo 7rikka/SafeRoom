@@ -1418,3 +1418,12 @@ export interface BrowsePage {
   perPage: number;
   items: BrowseItem[];
 }
+
+/**
+ * 内置的工坊浏览中转地址，和 Rust 端 `settings::DEFAULT_WORKSHOP_RELAY`
+ * 是同一个值（改一处要改两处）。
+ *
+ * 后端 `Settings::default()` 与「字段缺失」都落到这个地址；空串则是用户
+ * 主动点了「清除」选的直连，别在这里做「空就补默认」的兜底。
+ */
+export const DEFAULT_WORKSHOP_RELAY = "https://queryfile.l4d2game.workers.dev";

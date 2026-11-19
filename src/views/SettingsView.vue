@@ -1543,12 +1543,12 @@ async function onLaunchGame() {
         </div>
 
         <div id="set-relay" class="field">
-          <label class="label">工坊浏览中转（可选）</label>
+          <label class="label">工坊浏览中转</label>
           <div class="row">
             <input
               v-model="relayDraft"
               class="input mono"
-              placeholder="https://xxx.workers.dev（留空 = 直连 Steam）"
+              placeholder="https://xxx.workers.dev"
               spellcheck="false"
               autocomplete="off"
               @keydown.enter="onSaveRelay()"
@@ -1562,14 +1562,19 @@ async function onLaunchGame() {
               :disabled="savingRelay"
               @click="onSaveRelay('')"
             >
-              清除
+              改直连
             </button>
           </div>
           <p class="note">
-            填了就走 Cloudflare Worker 中转（代码在
-            <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的 Secret 里，
-            同一组筛选的列表在边缘缓存 5 分钟，多人共用时不容易撞限流。留空则直连 Steam，
-            此时必须配上面的 Steam Web API Key。
+            默认走内置中转
+            <code class="mono">queryfile.l4d2game.workers.dev</code>
+            （代码在 <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的
+            Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，
+            多人共用时不容易撞限流。
+          </p>
+          <p class="note">
+            想直连 Steam 就点「改直连」（地址清空），这时必须配上面的 Steam Web API Key。
+            换自己的中转也行，填地址保存即可。
           </p>
           <p class="note faint">
             「工坊 → 浏览」的标签筛选两种方式都支持——关键是请求要走

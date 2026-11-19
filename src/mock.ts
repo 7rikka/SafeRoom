@@ -52,6 +52,7 @@ import type {
   WorkshopItem,
   WorkshopLookup,
 } from "./types";
+import { DEFAULT_WORKSHOP_RELAY } from "./types";
 
 /**
  * 纯前端预览模式（`npm run dev` 直接开浏览器、没有 Tauri 运行时）下的假数据。
@@ -233,7 +234,7 @@ let settings: Settings = {
   proxyPassword: null,
   workshopLanguage: "schinese",
   steamApiKey: null,
-  workshopRelay: "",
+  workshopRelay: DEFAULT_WORKSHOP_RELAY,
   tagLang: "zh",
   tagSource: "workshop",
   namePriority: "original",

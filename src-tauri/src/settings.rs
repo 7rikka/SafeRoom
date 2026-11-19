@@ -83,6 +83,17 @@ fn default_server_page_size() -> u32 {
     DEFAULT_SERVER_PAGE_SIZE
 }
 
+/// 内置的工坊浏览中转（Cloudflare Worker，源码在 `server-api/worker-query.js`）。
+///
+/// 新装默认用它。直连 Steam 的 `IPublishedFileService/QueryFiles` 必须自备
+/// Web API Key，而绝大多数人没有；中转把 key 放在 Worker 的 Secret 里，
+/// 装上就能翻工坊，列表还会在边缘缓存 5 分钟，多人共用时不容易撞 429。
+pub const DEFAULT_WORKSHOP_RELAY: &str = "https://queryfile.l4d2game.workers.dev";
+
+fn default_workshop_relay() -> String {
+    DEFAULT_WORKSHOP_RELAY.to_string()
+}
+
 /// 默认的调试窗口快捷键
 pub const DEFAULT_DEBUG_SHORTCUT: &str = "Ctrl+F12";
 
@@ -268,13 +279,17 @@ pub struct Settings {
     pub steam_api_key: Option<String>,
     /// 工坊浏览中转地址（Cloudflare Worker，代码在 `server-api/worker-query.js`）。
     ///
-    /// 留空 = 客户端直连 Steam 的 `QueryFiles`，这时必须配 `steam_api_key`。
-    /// 填了就走中转：key 存在 Worker 的 Secret 里，客户端不再带 key，同一组筛选的
-    /// 列表在边缘缓存 5 分钟——多人共用时能显著减少 429。
+    /// 默认走自建中转 [`DEFAULT_WORKSHOP_RELAY`]：直连 Steam 的 `QueryFiles` 必须
+    /// 自备 Web API Key，而绝大多数人没有；中转把 key 放在 Worker 的 Secret 里，
+    /// 装上就能翻工坊。同一组筛选的列表还会在边缘缓存 5 分钟，多人共用时不容易撞 429。
     ///
-    /// 存 String 不存 Option：空串就是「没配」，省掉一层 null 分支，
+    /// 留空 = 客户端直连 Steam，这时必须配 `steam_api_key`。空串是**用户主动选择直连**
+    /// 的结果（设置页「清除」），所以这里不能用「空串当没配就补默认」的逻辑，否则
+    /// 点一次清除、下次启动又回来了。
+    ///
+    /// 存 String 不存 Option：空串就是「直连」，省掉一层 null 分支，
     /// 也避免手改配置时写成 `"workshop_relay": ""` 和 `null` 两种等价形式。
-    #[serde(default)]
+    #[serde(default = "default_workshop_relay")]
     pub workshop_relay: String,
     /// 工坊下载的并发连接数（分块下载），1 表示单线程
     pub download_threads: u32,
@@ -387,7 +402,7 @@ impl Default for Settings {
             proxy_password: None,
             workshop_language: "schinese".to_string(),
             steam_api_key: None,
-            workshop_relay: String::new(),
+            workshop_relay: DEFAULT_WORKSHOP_RELAY.to_string(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
             download_block_mb: DEFAULT_DOWNLOAD_BLOCK_MB,
