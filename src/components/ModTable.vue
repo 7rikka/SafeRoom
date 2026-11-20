@@ -925,19 +925,6 @@ function onFolderDrop(id: string, event: DragEvent) {
             />
             <template v-else>
               <span class="name" :title="displayTitle(row.mod)">{{ displayTitle(row.mod) }}</span>
-              <span v-if="row.mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
-              <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
-              <span v-if="row.mod.isWorkshop" class="mini workshop">WORKSHOP</span>
-              <span v-else-if="isLocalImport(row.mod)" class="mini local" title="从本地文件导入的 MOD">
-                本地导入
-              </span>
-              <span v-if="row.mod.versions > 1" class="mini many" :title="`库里还有同名的其它版本（共 ${row.mod.versions} 份）`">
-                多版本
-              </span>
-              <span v-if="row.mod.groupId" class="mini group-of" title="属于一个合集：这些 VPK 必须一起用">
-                合集
-              </span>
-              <span v-if="!row.mod.valid" class="mini danger">无法解析</span>
             </template>
           </span>
           <span class="name-sub">
@@ -958,6 +945,24 @@ function onFolderDrop(id: string, event: DragEvent) {
               <span class="ellipsis original" :title="originalTitle(row.mod)">原名 {{ originalTitle(row.mod) }}</span>
             </template>
           </span>
+        </span>
+
+        <!-- 徽章放在名称块外面：名称是两行，挂在标题行上会比右侧「体积」高半行，
+             放在 name-cell 里由 flex 居中，才和体积数字、合集行的「合集」标签在同一条水平线上 -->
+        <span class="badges">
+          <span v-if="row.mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
+          <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
+          <span v-if="row.mod.isWorkshop" class="mini workshop">WORKSHOP</span>
+          <span v-else-if="isLocalImport(row.mod)" class="mini local" title="从本地文件导入的 MOD">
+            本地导入
+          </span>
+          <span v-if="row.mod.versions > 1" class="mini many" :title="`库里还有同名的其它版本（共 ${row.mod.versions} 份）`">
+            多版本
+          </span>
+          <span v-if="row.mod.groupId" class="mini group-of" title="属于一个合集：这些 VPK 必须一起用">
+            合集
+          </span>
+          <span v-if="!row.mod.valid" class="mini danger">无法解析</span>
         </span>
       </div>
 
@@ -1256,6 +1261,14 @@ function onFolderDrop(id: string, event: DragEvent) {
   align-items: center;
   gap: 5px;
   min-width: 0;
+}
+
+/* 徽章组：和 name-text 并排、自己撑满高度内的居中，和合集行的「合集」标签对齐 */
+.badges {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .name {

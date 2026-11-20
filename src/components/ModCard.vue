@@ -205,7 +205,16 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="body">
-      <h3 class="title" :title="title">{{ title }}</h3>
+      <div class="title-row">
+        <h3 class="title" :title="title">{{ title }}</h3>
+        <!-- 加载顺序：卡片视图没有那一列，标在标题行最右边，改顺序时不用切回列表 -->
+        <span
+          v-if="mod.priorityRank !== null"
+          class="rank"
+          :title="`加载顺序 #${mod.priorityRank + 1}：数字越小越先加载（冲突时它覆盖后者）`"
+          >#{{ mod.priorityRank + 1 }}</span
+        >
+      </div>
       <div class="meta">
         <template v-if="author">
           <span class="ellipsis author" :title="author">{{ author }}</span>
@@ -452,7 +461,27 @@ onBeforeUnmount(() => {
   line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 36px;
+}
+
+/* 标题 + 加载顺序同一行：标题吃掉宽度，序号贴在最右边不换行 */
+.title-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.title-row .title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.rank {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
 }
 
 .meta {
