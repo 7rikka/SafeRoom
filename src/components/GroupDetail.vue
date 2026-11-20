@@ -30,8 +30,9 @@ const emit = defineEmits<{
   (e: "copy", text: string): void;
 }>();
 
+/** 成员名：和列表同一个判定（自定义 → 工坊标题按语言设置挑 → addoninfo/文件名） */
 function nameOf(mod: ModEntry): string {
-  return mod.customTitle?.trim() || mod.workshopTitle?.trim() || mod.title;
+  return displayTitle(mod);
 }
 
 function sha1Of(mod: ModEntry): string {
@@ -50,7 +51,7 @@ function shortSha1(mod: ModEntry): string {
  * 菜单、别的管理器）本来就改得动，界面上锁着只会让人以为坏了。现在照实给，
  * 缺部件的风险由用户自己判断，「全部启用 / 全部禁用」就在表头上。
  */
-const { isBusy, toggle, setGroupEnabled } = useLibrary();
+const { isBusy, toggle, setGroupEnabled, displayTitle } = useLibrary();
 
 const canEnableAll = computed(() => props.members.some((mod) => !mod.enabled));
 const canDisableAll = computed(() => props.members.some((mod) => mod.enabled));

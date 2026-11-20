@@ -112,6 +112,7 @@ function demoMod(
     customTitle: null,
     workshopId: null,
     workshopTitle: null,
+    cnTitle: null,
     publishedAt: fileName.startsWith("workshop/") ? now - dayOffset * DAY - 30 * DAY : null,
     workshopDescription: fileName.startsWith("workshop/")
       ? "工坊页上作者写的简介（这里是演示数据）。"
@@ -238,6 +239,7 @@ let settings: Settings = {
   tagLang: "zh",
   tagSource: "workshop",
   namePriority: "original",
+  modTextLang: "zh",
   serverRegion: "asia",
   serverPageSize: 200,
   serverFilters: { map: "", players: "any", ping: "any", vac: "any" },
@@ -995,6 +997,7 @@ export const mockApi = {
     return {
       workshopId: mod.workshopId,
       title: mod.workshopTitle,
+      cnTitle: mod.cnTitle,
       author: "76561198000000000",
       authorName: mod.author,
       publishedAt: mod.publishedAt,
@@ -1013,6 +1016,7 @@ export const mockApi = {
       views: 3_120_000,
       workshopUpdated: mod.publishedAt,
       fileCount: 137,
+      description: mod.workshopDescription,
       desc: "（演示数据）这是一段存在 meta.json 里的工坊简介，打开详情不会再联网。",
       descSegs: [],
       descAt: Date.now() - 3_600_000,

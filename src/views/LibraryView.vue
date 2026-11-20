@@ -83,6 +83,7 @@ const {
   setGroupMembers,
   setGroupEnabled,
   sha1Of,
+  fillCnTitles,
 } = useLibrary();
 
 const { viewMode, viewModes, setViewMode } = usePrefs();
@@ -417,6 +418,9 @@ async function toggleGroup(id: string) {
     return;
   }
   expandedGroups.value = [...expandedGroups.value, id];
+  // 成员里可能混着「下载时没存中文标题」的老 MOD，同一个合集一半中文一半英文
+  // 看着就像坏了；这里静默补一次，补到了会自己重扫。不 await：别卡着 sha1 那一列。
+  void fillCnTitles((groupMembers.value[id] ?? []).map((m) => m.fileName));
   // 展开时才补算 sha1：全库扫描不算哈希（读整份 vpk 太贵），这里按需补。
   // 逐个要而不是一次要一整批：算一个显示一个，大文件不会让人对着空白等半天
   const todo = (groupMembers.value[id] ?? [])

@@ -139,6 +139,7 @@ const {
   tagSource,
   setTagFilter,
   namePriority,
+  modTextLang,
   serverRegion,
   serverPageSize,
   startView,
@@ -148,6 +149,15 @@ const {
 const TAG_LANGS = [
   { key: "zh" as const, label: "中文", hint: "工坊标签翻成中文（战役/对抗/贴图…）" },
   { key: "en" as const, label: "原文", hint: "保持 Steam 上的英文原文" },
+];
+
+/**
+ * MOD 标题与简介的语言：工坊的标题/简介有两份（接口原文 + 网页中文），
+ * 两份都存进 meta.json，这里只决定界面显示哪一套。
+ */
+const TEXT_LANGS = [
+  { key: "zh" as const, label: "中文", hint: "网页中文标题 / 简介（没有就回落原文）" },
+  { key: "original" as const, label: "原文", hint: "接口返回的原始标题 / 简介" },
 ];
 
 const NAME_PRIORITIES = [
@@ -1081,6 +1091,31 @@ async function onLaunchGame() {
           <p class="note">
             下载到库的 MOD 默认显示原始名称，在列表里点铅笔图标可以改成自己的名字；
             这一项只决定「按名称排序」时用哪个名字比较。MOD 库工具栏里也能随手切换。
+          </p>
+        </div>
+
+        <div class="field">
+          <label class="label">标题与简介语言</label>
+          <div class="mode-list">
+            <button
+              v-for="item in TEXT_LANGS"
+              :key="item.key"
+              class="mode-btn"
+              :class="{ active: modTextLang === item.key }"
+              :aria-pressed="modTextLang === item.key"
+              @click="saveUiPrefs({ modTextLang: item.key })"
+            >
+              <Icon name="file" :size="15" />
+              <strong>{{ item.label }}</strong>
+              <em>{{ item.hint }}</em>
+              <Icon v-if="modTextLang === item.key" name="check" :size="13" class="mode-check" />
+            </button>
+          </div>
+          <p class="note">
+            工坊物品有两套文字：接口给的原文（多数作者写英文）和工坊网页上的中文标题 / 简介。
+            下载时两份都写进 MOD 自己的
+            <span class="mono">meta.json</span>，这里只决定列表和详情显示哪一套；
+            中文那份缺失时自动回落原文，不会显示空白。
           </p>
         </div>
 

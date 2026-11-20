@@ -44,6 +44,7 @@ const {
   originalTitle: originalTitleOf,
   tagLang,
   tagSource,
+  modTextLang,
   rename,
   analyze,
   noteAuthor,
@@ -163,20 +164,52 @@ function plainText(raw: string): string {
     .trim();
 }
 
-/** 简介的带链接分段（存在 `meta.json` 里）；空就按纯文本平铺 */
-const descSegs = computed(() => wsMeta.value?.descSegs ?? []);
-/** `meta.json` 里那份工坊网页简介优先；没抓过才退回 vpk 里 addoninfo 的文字 */
-const descText = computed(() => {
-  const stored = wsMeta.value?.desc?.trim();
-  if (stored) return stored;
-  const local = (props.mod.workshopDescription ?? "").trim() || description.value;
-  return plainText(local);
+/**
+ * **原文**简介：优先读这个 MOD 自己 `meta.json` 里的 `description`，没有再退到
+ * 列表那份（库级 `mods.json` 的 `workshopDescription`）。
+ *
+ * 两份简介是分开存的：`description` 是接口原文，`desc` 是工坊简体中文网页上抓的。
+ * 以前这里只读库级那份，而下载收尾并不写库级简介 → 自建库里的新 MOD 切到
+ * 「原文」时会掉到 addoninfo 的说明里，明明 meta.json 里就存着工坊原文。
+ */
+const workshopDesc = computed(
+  () =>
+    (wsMeta.value?.description ?? "").trim() ||
+    (props.mod.workshopDescription ?? "").trim(),
+);
+/**
+ * 选中的那份简介（中文 / 接口原文，缺一份就回落另一份）。
+ *
+ * 中文那份是网页抓的（带分段）；原文那份是接口给的。显示另一种语言，总比掉回
+ * addoninfo 里那段英文说明（或空白）好。
+ */
+const pickedDesc = computed(() => {
+  const cn = wsMeta.value?.desc?.trim() ?? "";
+  const original = workshopDesc.value;
+  return modTextLang.value === "zh"
+    ? cn || original || description.value
+    : original || cn || description.value;
 });
+const descText = computed(() => plainText(pickedDesc.value));
+/**
+ * 带链接分段**只属于中文那份**。选中的是接口原文时不能拿它渲染：分段里是另一段
+ * 文字，切到「原文」会照样显示中文，而且 `DescText` 只要有分段就优先用它，
+ * 连 `descText` 都盖掉了。
+ */
+const descSegs = computed(() =>
+  pickedDesc.value && pickedDesc.value === (wsMeta.value?.desc ?? "").trim()
+    ? wsMeta.value?.descSegs ?? []
+    : [],
+);
 /** 简介是从哪来的：界面上标一下，免得用户以为 addoninfo 里就有这段中文 */
-const descSource = computed(() => (wsMeta.value?.desc ? "工坊网页" : "addoninfo.txt"));
-/** 工坊物品但还没存过网页简介：提示去点「重新获取」，而不是静默显示英文 */
+const descSource = computed(() => {
+  if (modTextLang.value === "zh" && wsMeta.value?.desc) return "工坊网页";
+  if (workshopDesc.value || wsMeta.value?.desc) return "工坊简介";
+  return "addoninfo.txt";
+});
+/** 简介但还没存过网页抓取版：提示去点「重新获取」，而不是静默显示英文 */
 const descFallback = computed(
-  () => fromWorkshop.value && !descBusy.value && !wsMeta.value?.desc,
+  () => fromWorkshop.value && !descBusy.value && !wsMeta.value?.desc && !workshopDesc.value,
 );
 /**
  * 「原名」：用户没改名时这条 MOD 该显示的名字。

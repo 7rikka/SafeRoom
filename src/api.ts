@@ -292,6 +292,7 @@ const COMMAND_ZH: Record<string, string> = {
   mod_workshop_refresh: "补全工坊字段",
   mods_backfill_titles: "补齐工坊标题",
   mods_backfill_stop: "中止补齐工坊标题",
+  mods_cn_titles_fill: "补齐中文标题",
   mods_reorder: "调整加载顺序",
   mods_scan: "扫描 MOD 库",
   network_probe: "测试 Steam 连通性",
@@ -566,6 +567,7 @@ export const api = {
     tagLang?: "zh" | "en";
     tagSource?: "workshop" | "content";
     namePriority?: "original" | "custom";
+    modTextLang?: "zh" | "original";
     serverRegion?: string;
     serverFilters?: ServerFilters;
     serverPageSize?: number;
@@ -577,6 +579,7 @@ export const api = {
         tagLang: payload.tagLang ?? null,
         tagSource: payload.tagSource ?? null,
         namePriority: payload.namePriority ?? null,
+        modTextLang: payload.modTextLang ?? null,
         serverRegion: payload.serverRegion ?? null,
         serverFilters: payload.serverFilters ?? null,
         serverPageSize: payload.serverPageSize ?? null,
@@ -758,6 +761,19 @@ export const api = {
   /** 中止正在跑的补全任务：手上这一条处理完就停，已写入的不回滚 */
   backfillStop: () =>
     call<boolean>("mods_backfill_stop", {}, () => Promise.resolve(true)),
+
+  /**
+   * 按文件名补「工坊网页上的中文标题」（下载时没存中文的老 MOD）。
+   *
+   * 只抓网页那一份（固定简体中文），补过的跳过；返回这次补到几条。
+   * 合集展开时静默调一次，补到了前端再重扫。
+   */
+  fillCnTitles: (fileNames: string[], libraryId?: string | null) =>
+    call<number>(
+      "mods_cn_titles_fill",
+      { libraryId: libraryId ?? null, fileNames },
+      async () => 0,
+    ),
 
   /**
    * 补全**单个** MOD 的工坊原样字段（作者 ID / filename / file_size /

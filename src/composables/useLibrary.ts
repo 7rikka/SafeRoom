@@ -89,6 +89,13 @@ const tagLang = ref<"zh" | "en">("zh");
 /** 标签来源：工坊标签（作者填的） / 内容标签（按 vpk 结构算出来的） */
 const tagSource = ref<"workshop" | "content">("workshop");
 const namePriority = ref<"original" | "custom">("original");
+/**
+ * MOD 标题/简介显示哪一套：`zh` 用网页中文那份，`original` 用接口原文。
+ *
+ * 两份都存在 `meta.json` 里（`title`/`description` 原文、`cnTitle`/`desc` 中文），
+ * 这里只决定显示哪份，切换不需要重扫；中文缺失时一律回落原文。
+ */
+const modTextLang = ref<"zh" | "original">("zh");
 const serverRegion = ref("asia");
 /** 服务器列表一页多少台；0 = 不分页。服务器页读这个值决定一次挂多少行 */
 const serverPageSize = ref(200);
@@ -123,9 +130,13 @@ const hasGame = computed(() => !!location.value);
 
 /** 列表里显示的名字：自定义优先，否则原始标题 */
 function displayTitle(mod: ModEntry): string {
-  // 顺序：自定义名称 → 工坊标题 → vpk 内 addoninfo / 文件名
+  // 顺序：自定义名称 → 工坊标题（按设置挑中文/原文）→ vpk 内 addoninfo / 文件名
   // 工坊下载的 vpk 常常没有 addoninfo，不存标题就只能显示 `2396847377.vpk`
-  return (mod.customTitle ?? "").trim() || (mod.workshopTitle ?? "").trim() || mod.title;
+  const cn = (mod.cnTitle ?? "").trim();
+  const original = (mod.workshopTitle ?? "").trim();
+  // 选中的那份没有就回落另一份：宁可显示另一种语言，也别掉回文件名
+  const shop = modTextLang.value === "zh" ? cn || original : original || cn;
+  return (mod.customTitle ?? "").trim() || shop || mod.title;
 }
 
 /**
@@ -233,6 +244,7 @@ export function useLibrary() {
     tagLang.value = next.tagLang ?? "zh";
     tagSource.value = next.tagSource ?? "workshop";
     namePriority.value = next.namePriority ?? "original";
+    modTextLang.value = next.modTextLang ?? "zh";
     serverRegion.value = next.serverRegion ?? "asia";
     serverPageSize.value = next.serverPageSize ?? 200;
     startView.value = next.startView ?? "home";
@@ -261,10 +273,32 @@ export function useLibrary() {
       const filled = await api.backfillTitles(activeId.value);
       if (filled > 0) {
         await refresh();
-        toast.success(`已补全 ${filled} 个工坊 MOD 的标题与标签`);
+        toast.success(`已补全 ${filled} 个工坊 MOD 的信息（标题 / 中文标题 / 标签）`);
       }
     } catch {
       // 没网就算了，下次启动再试
+    }
+  }
+
+  /**
+   * 按文件名补「工坊网页上的中文标题」（老 MOD 的 `meta.json` 里是 `null`）。
+   *
+   * 合集展开时静默调一次：同一个合集里只有补过的那几个显示中文，看着就像坏了。
+   * 已请求过的文件不再重复发（补不到也别每次展开都去试），补到了就重扫。
+   */
+  const cnRequested = new Set<string>();
+
+  async function fillCnTitles(files: string[]) {
+    if (!activeId.value || modTextLang.value === "original") return;
+    const todo = files.filter((f) => f && !cnRequested.has(f));
+    if (!todo.length) return;
+    todo.forEach((f) => cnRequested.add(f));
+    try {
+      const filled = await api.fillCnTitles(todo, activeId.value);
+      if (filled > 0) await refresh();
+    } catch {
+      // 没网 / 代理不通：撤掉标记，下次展开再试
+      todo.forEach((f) => cnRequested.delete(f));
     }
   }
 
@@ -1254,6 +1288,7 @@ export function useLibrary() {
     tagLang?: "zh" | "en";
     tagSource?: "workshop" | "content";
     namePriority?: "original" | "custom";
+    modTextLang?: "zh" | "original";
     serverRegion?: string;
     serverFilters?: ServerFilters;
     serverPageSize?: number;
@@ -1401,6 +1436,7 @@ export function useLibrary() {
     activeTags,
     tagLang,
     tagSource,
+    modTextLang,
     namePriority,
     serverRegion,
     serverPageSize,
@@ -1424,6 +1460,7 @@ export function useLibrary() {
     setGroupMembers,
     setGroupEnabled,
     sha1Of,
+    fillCnTitles,
     displayTitle,
     originalTitle,
     enabledCount,

@@ -28,8 +28,10 @@ export interface ModEntry {
   customTitle: string | null;
   /** 工坊来源 id */
   workshopId: string | null;
-  /** 工坊上的物品标题（下载时记录，优先于文件名） */
+  /** 工坊上的物品标题（原文，下载时记录，优先于文件名） */
   workshopTitle: string | null;
+  /** 工坊网页的中文标题；没有中文版时为 null（界面回落 workshopTitle） */
+  cnTitle: string | null;
   /** 工坊发布时间（毫秒）；本地文件没有这个概念，只有工坊来源才有 */
   publishedAt: number | null;
   /** 工坊页面上的简介（作者主要维护的那份） */
@@ -154,6 +156,8 @@ export interface Settings {
   tagSource: "workshop" | "content";
   /** 排序优先用哪种名称：original / custom */
   namePriority: "original" | "custom";
+  /** MOD 标题与简介显示哪一套文字：zh（网页中文）/ original（接口原文） */
+  modTextLang: "zh" | "original";
   /** 服务器搜索区域（设置页和工具箱共用这一份，工具箱里换区会静默存回来） */
   serverRegion: string;
   /** 服务器列表一页铺多少台；0 = 不分页（一次全渲染） */
@@ -561,7 +565,10 @@ export interface MetaNormalizeReport {
  */
 export interface ModMetaView {
   workshopId: string | null;
+  /** 工坊原文标题（接口语言） */
   title: string | null;
+  /** 工坊网页的中文标题；抓不到为 null */
+  cnTitle: string | null;
   /** 作者 SteamID64 */
   author: string | null;
   /** 抓取那一刻的昵称快照 */
@@ -582,6 +589,8 @@ export interface ModMetaView {
   workshopUpdated: number | null;
   /** 包内文件数（校验或拆包分析时数出来的；null = 这个包还没打开过） */
   fileCount: number | null;
+  /** 工坊接口给的原文简介（作者写什么语言就是什么语言） */
+  description: string | null;
   /** 工坊网页（简体中文）简介：面板直接显示这份，不联网 */
   desc: string | null;
   /** 简介的带链接分段版，空数组表示按 `desc` 平铺 */
