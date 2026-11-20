@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::error::{AppError, AppResult};
 use crate::l4d2::addonlist::{AddonList, EnabledSource};
 use crate::l4d2::locator;
-use crate::mods_meta::state_dir;
+use crate::mods_meta::{state_dir, OrderStore};
 use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
 
 const STATE_FILE: &str = "state.json";
@@ -129,7 +129,7 @@ impl EnabledSet {
     }
 
     /// 重排加载优先级。游戏库要落到 `addonlist.txt` 的条目顺序上；
-    /// 自建库的顺序只存在 `mods.json` 里，这里不用动。
+    /// 自建库的顺序只存在 `order.json` 里，这里不用动。
     pub fn reorder(&mut self, order: &[String]) -> AppResult<()> {
         match self {
             Self::Game(list) => {
@@ -251,6 +251,21 @@ impl LibraryContext {
         match &self.enabled {
             EnabledSet::Game(list) => Some(list.path().to_path_buf()),
             EnabledSet::Folder(_) => None,
+        }
+    }
+
+    /// 这个库的加载顺序（`<库>/.saferoom/order.json`）。
+    ///
+    /// 库级**只存加载顺序**：每个 MOD 的标题、工坊信息、拆包统计都在它自己的
+    /// `meta.json` 里，跟着文件夹走。顺序不是某个 MOD 的属性，只能记在库旁边。
+    ///
+    /// **游戏库拿到的是空壳**：`addons` 的加载顺序由 `addonlist.txt` 说了算
+    /// （游戏只认那个文件），库级再存一份只会两边打架。
+    pub fn order_store(&self) -> OrderStore {
+        if self.is_game() {
+            OrderStore::disabled()
+        } else {
+            OrderStore::load(&self.mods_dir)
         }
     }
 }

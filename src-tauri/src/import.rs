@@ -22,9 +22,6 @@ use crate::error::{AppError, AppResult};
 pub const MAX_FILES: usize = 500;
 /// 递归展开文件夹时的最大深度
 const MAX_DEPTH: usize = 8;
-/// 导入后打上的标签
-pub const IMPORT_TAG: &str = "本地导入";
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DroppedFile {

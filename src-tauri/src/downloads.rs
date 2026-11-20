@@ -20,7 +20,6 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{AppError, AppResult};
 use crate::l4d2::addons::{self, now_millis};
 use crate::libraries;
-use crate::mods_meta::MetaStore;
 use crate::state::AppState;
 use crate::workshop::{
     self, CancelFlag, ChunkProgress, DownloadOutcome, PauseFlag, PhaseReporter, ProgressSnapshot,
@@ -1390,17 +1389,7 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             None => None,
         };
 
-        // 记进库内元数据：工坊 id + 原始标题，后面显示 WORKSHOP 标识用
-        let mut meta = MetaStore::load(&ctx.mods_dir);
-        for file in &report_result.files {
-            meta.set_workshop_id(file, Some(task.workshop_id.clone()));
-            // 标题一起存下来：vpk 里不一定有 addoninfo，光靠文件名认不出是哪个 mod
-            meta.set_workshop_title(file, Some(task.title.clone()));
-            meta.record_added(file);
-        }
-        let _ = meta.save();
-
-        // 同一份信息再写进 MOD 自己的 `meta.json`：整个文件夹搬走也不丢来源。
+        // 元数据只写进 MOD 自己的 `meta.json`：整个文件夹搬走也不丢来源。
         // 只有按文件夹存放时才能写——游戏库是平铺的，写进去会让所有 MOD 共用一个文件。
         if sub_dir.is_some() {
             // 工坊元数据一次拿全：作者 / 发布时间 / 标签都在这份里。

@@ -27,8 +27,8 @@ const MAX_DESCRIPTION_CHARS: usize = 320;
 
 /// 每个 MOD 自己文件夹里的元数据文件名。
 ///
-/// 库级 `mods.json` 仍然保留（老数据都在里面），但单条 MOD 的来源信息跟着 MOD 走，
-/// 整个文件夹搬走、或者库目录换位置，都不会丢工坊 id / 标题 / 封面。
+/// 它跟着 MOD 走：整个文件夹搬走、或者库目录换位置，都不会丢工坊 id / 标题 /
+/// 封面。库级那边只剩加载顺序（`order.json`）。
 const FOLDER_META: &str = "meta.json";
 
 /// `<MOD 文件夹>/meta.json` 的结构。
@@ -40,6 +40,11 @@ const FOLDER_META: &str = "meta.json";
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct FolderMeta {
+    /// 用户自定义名称，「重命名」写的就是它。空表示仍用 `addoninfo` / 工坊标题。
+    ///
+    /// 跟着 MOD 走：文件夹搬走、换库、换机器都还在。平铺的 vpk（游戏库、
+    /// `workshop/`）没有自己的 `meta.json`，所以那边不支持改名。
+    pub custom_title: Option<String>,
     /// 工坊物品 id（本地 MOD 为 `None`）
     pub workshop_id: Option<String>,
     /// 工坊上的原始标题（vpk 里不一定有 addoninfo，光看文件名认不出来）
@@ -130,8 +135,8 @@ pub struct FolderMeta {
     pub desc_at: Option<u64>,
     /// 拆包分析结果（点开详情时算一次，之后直接复用）。
     ///
-    /// 跟着 MOD 走：整个文件夹搬走、换库、换机器，分析结果都还在。游戏库平铺的
-    /// vpk 没有自己的 `meta.json`，那份仍留在库级 `mods.json` 里。
+    /// 跟着 MOD 走：整个文件夹搬走、换库、换机器，分析结果都还在。平铺的 vpk 没有
+    /// 自己的 `meta.json`，那边每次打开详情重算一次。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<ModAnalysis>,
     /// 算这份分析时 vpk 有多大（字节）。和 `analysisMtime` 一对，任一不符就重算——
@@ -416,9 +421,8 @@ pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResu
 
 /// 从 `<vpk 所在目录>/meta.json` 取拆包分析；文件状态对不上就返回 `None`。
 ///
-/// 和库级 `mods.json` 那份（`MetaStore::analysis_fresh`）同一条规矩：只有
-/// 「算它时看到的 size + mtime」和现在完全一样才敢复用。老数据没有这两个基线，
-/// 一律当过期——宁可多算一次，也别拿上一版的文件数糊弄人。
+/// 只有「算它时看到的 size + mtime」和现在完全一样才敢复用。老数据没有这两个
+/// 基线，一律当过期——宁可多算一次，也别拿上一版的文件数糊弄人。
 pub fn analysis_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<ModAnalysis> {
     let meta = read_folder_meta(vpk_path)?;
     let analysis = meta.analysis?;
@@ -432,7 +436,7 @@ pub fn analysis_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<Mod
 /// 把拆包分析写进 `<vpk 所在目录>/meta.json`，同时记下当时的文件状态作为缓存基线。
 ///
 /// **只对「有自己的文件夹」的 MOD 调用**：平铺在库根的 vpk（游戏库）父目录就是
-/// 整个库，写进去等于全库共用一份 `meta.json`，那份走库级 `mods.json`。
+/// 整个库，写进去等于全库共用一份 `meta.json`，那种情况直接跳过。
 pub fn write_folder_analysis(
     vpk_path: &Path,
     analysis: &ModAnalysis,
@@ -570,7 +574,7 @@ pub struct ModEntry {
     pub file_name: String,
     pub abs_path: String,
     pub title: String,
-    /// 用户自定义名称（库内 mods.json 记录），空表示用 `title`
+    /// 用户自定义名称（存在 `<MOD>/meta.json`），空表示用 `title`
     pub custom_title: Option<String>,
     /// 从创意工坊下载时记录的物品 id
     pub workshop_id: Option<String>,
@@ -1080,8 +1084,17 @@ fn fill_from_vpk(
 ///
 /// 借引用而不是拿走所有权：调用方写回 `meta.json`（内容标签）还要用它。
 fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
-    // 跟着 MOD 走的元数据：库级 mods.json 会被它覆盖（同一份信息，单条更可靠）
+    // 所有元数据都跟着 MOD 走，就在它自己的这个 meta.json 里
     if let Some(meta) = meta {
+        // 自定义名（「重命名」写的）
+        if let Some(title) = meta
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.custom_title = Some(title.to_string());
+        }
         if let Some(id) = meta
             .workshop_id
             .as_deref()
@@ -1282,8 +1295,8 @@ impl ScanCache {
 
     fn put(&mut self, name: &str, stamp: &Stamp, entry: &ModEntry) {
         let mut copy = entry.clone();
-        // `analysis` 来自库级 mods.json，扫描后由 MetaStore 统一覆盖；存进缓存等于
-        // 把旧的分析结果固化下来，还白白占几 MB
+        // 拆包分析不进扫描缓存：那是一次性的详情数据，存进来等于把旧结果固化，
+        // 还白白占几 MB（每次详情都从 `meta.json` 现读）
         copy.analysis = None;
         copy.enabled = false;
         self.entries.insert(
@@ -1610,7 +1623,7 @@ fn data_uri(bytes: &[u8]) -> String {
 
 /// 读取完整的 addoninfo 文本用于详情页。
 ///
-/// `cached` 是库内 `mods.json` 里存着的拆包分析（由调用方按「文件没变」挑出来的）。
+/// `cached` 是 `meta.json` 里存着的拆包分析（由调用方按「文件没变」挑出来的）。
 /// 给了就直接用，没有才现算；无论走哪条，这棵目录树只打开一次。
 pub fn read_detail(
     abs_path: &Path,

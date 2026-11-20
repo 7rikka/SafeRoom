@@ -18,7 +18,6 @@ use crate::l4d2::vpk_write;
 use crate::libraries::{self, LibraryContext};
 use crate::lists;
 use crate::logs;
-use crate::mods_meta::MetaStore;
 use crate::servers::{self, ServerInfo};
 use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
 use crate::spray::{self, PixelFormat, SprayOptions};
@@ -279,24 +278,24 @@ pub async fn mods_scan(
                 started.elapsed().as_millis()
             ),
         );
-        // 自定义名称 / 工坊来源 / 优先级 / 分析缓存都来自库内元数据
-        let mut meta = MetaStore::load(&ctx.mods_dir);
+        // 库级只剩加载顺序：标题、工坊来源、拆包统计扫描时已从各自的 meta.json 读进来
+        let mut order = ctx.order_store();
         // 新进来的 MOD（导入 / 下载 / 第一次扫描）在顺序表里没有位置，界面那一列
         // 就显示「默认」、addonlist.txt 里也排不出来。扫完补全一次，全库就是 1..N。
         let names: Vec<String> = mods.iter().map(|m| m.file_name.clone()).collect();
-        let mut order_changed = meta.complete_order(&names);
+        let mut order_changed = order.complete_order(&names);
         // 合集的归属和文件夹不一样，没并进 MetaStore：合集是「必须一起用」的整体，
         // 单独一份 groups.json 管，扫描完按文件回填到条目上即可
         let groups = groups::GroupStore::load(&ctx.mods_dir).snapshot();
         // 合集内成员在顺序里必须挨着——补完位置后成员可能是按文件名散开的
         let blocks: Vec<Vec<String>> = groups.groups.iter().map(|g| g.members.clone()).collect();
-        if !blocks.is_empty() && meta.coalesce_blocks(&blocks) {
+        if !blocks.is_empty() && order.coalesce_blocks(&blocks) {
             order_changed = true;
         }
         if order_changed {
-            let _ = meta.save();
+            let _ = order.save();
         }
-        meta.apply(&mut mods);
+        order.apply(&mut mods);
         for entry in mods.iter_mut() {
             entry.group_id = groups.group_of(&entry.file_name).map(|s| s.to_string());
         }
@@ -455,7 +454,13 @@ pub async fn mod_cover_fetch(
         let own_folder = path
             .parent()
             .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
-        let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+        // 同理也不该**读**：共用目录里那份 `meta.json` 记的是别人的封面地址，
+        // 拿来用会给这个 MOD 下错图
+        let mut meta = if own_folder {
+            addons::read_folder_meta(&path).unwrap_or_default()
+        } else {
+            addons::FolderMeta::default()
+        };
         let mut preview = meta.preview_url.clone().filter(|u| !u.trim().is_empty());
 
         // 老 MOD 的 meta.json 里没有预览图地址：问一次接口，顺手把工坊字段补齐
@@ -494,9 +499,9 @@ pub async fn mod_cover_fetch(
 /// 把拆包分析存进「最合适的那份元数据」。
 ///
 /// 自建库每个 MOD 有自己的文件夹 → 存它自己的 `meta.json`：跟着 MOD 走，搬目录、
-/// 换库、换机器都还在，也不用为了几条统计让库级 `mods.json` 越滚越大。
+/// 换库、换机器都还在，库级也不用为几条统计养一份索引。
 /// 平铺在库根的 vpk（游戏库）没有自己的 `meta.json`，写下去等于全库共用一份，
-/// 只能退回库级 `mods.json`。
+/// 所以那边干脆不存（下次打开重算）。
 fn save_analysis(
     mods_dir: &Path,
     path: &Path,
@@ -512,23 +517,40 @@ fn save_analysis(
         if let Err(err) = addons::write_folder_analysis(path, &analysis, size, mtime) {
             logs::warn("mods", format!("写 {rel_name} 的 meta.json 失败：{err}"));
         }
-        // 老版本存在库级 mods.json 里的那份清掉，免得两边各说一套
-        let mut store = MetaStore::load(mods_dir);
-        if store.clear_analysis(rel_name) {
-            let _ = store.save();
-        }
     } else {
-        let mut store = MetaStore::load(mods_dir);
-        store.set_analysis(rel_name, analysis, size, mtime);
-        let _ = store.save();
+        // 平铺的 vpk（游戏库）既没有自己的 `meta.json`，库级那份也不再存：
+        // 拆包结果只在这一趟里返回给界面，下次打开重算一次。
+    }
+}
+
+/// 把「本地这份对应工坊哪一版」的基线写进 MOD 自己的 `meta.json`。
+///
+/// 平铺在库根 / `workshop/` 的 vpk 没有自己的 meta.json（写下去等于全库共用一份），
+/// 跳过即可：下次检查更新照样能比出来，只是每次都得问一次接口。
+fn save_workshop_baseline(mods_dir: &Path, rel_name: &str, remote_updated: Option<u64>) {
+    let Ok(path) = addons::resolve_inside(mods_dir, rel_name) else {
+        return;
+    };
+    if path
+        .parent()
+        .is_some_and(|dir| addons::is_shared_addons_dir(dir, mods_dir))
+    {
+        return;
+    }
+    let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+    if meta.workshop_updated == remote_updated {
+        return;
+    }
+    meta.workshop_updated = remote_updated;
+    if let Err(err) = addons::write_folder_meta(&path, &meta) {
+        logs::warn("mods", format!("写 {rel_name} 的版本基线失败：{err}"));
     }
 }
 
 /// addon 详情（完整描述 + addoninfo 原文 + 拆包分析）。
 ///
-/// 拆包分析第一次算完就写进 MOD 自己的 `meta.json`（平铺在库根的写库级
-/// `mods.json`），并记下当时文件的 size + mtime；之后每次打开先拿这两个数比一次，
-/// 一样就直接用缓存——不再重复解包。
+/// 拆包分析第一次算完就写进 MOD 自己的 `meta.json`，并记下当时文件的 size + mtime；
+/// 之后每次打开先拿这两个数比一次，一样就直接用缓存——不再重复解包。
 #[tauri::command]
 pub async fn mod_detail(
     state: State<'_, AppState>,
@@ -538,28 +560,17 @@ pub async fn mod_detail(
     let settings = state.settings()?;
     let key = file_name.clone();
 
-    let (mut detail, mods_dir) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(ModDetail, PathBuf)> {
+    let (mut detail, order) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(ModDetail, crate::mods_meta::OrderStore)> {
             let ctx = libraries::open(&settings, library_id.as_deref())?;
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
             let (size, mtime) = addons::file_stamp(&path);
 
-            // MOD 自己的 meta.json 优先；库级 mods.json 只给老数据和游戏库平铺兜底
-            let from_folder = addons::analysis_fresh_from(&path, size, mtime);
-            let from_store = if from_folder.is_none() {
-                MetaStore::load(&ctx.mods_dir).analysis_fresh(&key, size, mtime)
-            } else {
-                None
-            };
-            // 老数据存在库级 mods.json 里：这次顺手搬进 meta.json，之后不用再翻库级文件
-            if let Some(analysis) = from_store.clone() {
-                save_analysis(&ctx.mods_dir, &path, &key, analysis, size, mtime);
-            }
-
-            let cached = from_folder.or(from_store);
+            // 拆包分析只存在 MOD 自己的 meta.json 里（跟着文件夹走）
+            let cached = addons::analysis_fresh_from(&path, size, mtime);
             let recompute = cached.is_none();
             let detail = addons::read_detail(&path, &ctx.enabled, &key, cached)?;
-            // 第一次算：同样存到 MOD 自己的 meta.json（游戏库平铺的进 mods.json）
+            // 第一次算：存到 MOD 自己的 meta.json
             if recompute {
                 if let Some(analysis) = detail.analysis.clone() {
                     save_analysis(&ctx.mods_dir, &path, &key, analysis, size, mtime);
@@ -579,15 +590,16 @@ pub async fn mod_detail(
             if let Some(analysis) = detail.analysis.as_ref() {
                 addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count);
             }
-            Ok((detail, ctx.mods_dir.clone()))
+            // 游戏库这里是空壳，`apply` 只补加载序号（那边本来也没有）
+            let order = ctx.order_store();
+            Ok((detail, order))
         },
     )
     .await
     .map_err(|e| AppError::other(format!("读取详情异常: {e}")))??;
 
-    // 详情里的 entry 也要带上元数据，抽屉里才能显示自定义名称 / 工坊标识
-    let meta = crate::mods_meta::MetaStore::load(&mods_dir);
-    meta.apply(std::slice::from_mut(&mut detail.entry));
+    // 详情里的 entry 也要带上加载序号（标题等信息 `read_detail` 已从 meta.json 读到）
+    order.apply(std::slice::from_mut(&mut detail.entry));
 
     Ok(detail)
 }
@@ -595,7 +607,7 @@ pub async fn mod_detail(
 /// 重新拆包分析（详情页里的「重新分析」）。
 ///
 /// **每次都重新读 vpk 目录树**，不复用任何缓存——这个按钮存在的意义就是「我不信
-/// 上次那份」。算完直接覆盖 `meta.json` 里的记录（平铺的写 `mods.json`）。
+/// 上次那份」。算完直接覆盖 MOD 自己的 `meta.json`。
 #[tauri::command]
 pub async fn mod_analyze(
     state: State<'_, AppState>,
@@ -624,6 +636,10 @@ pub async fn mod_analyze(
 }
 
 /// 设置自定义名称（`title` 为空表示恢复原始名称）。
+///
+/// 名字写进 MOD 自己的 `meta.json`：跟着文件夹走，搬目录、换库、换机器都还在。
+/// 平铺在库根 / `workshop/` 的 vpk 没有自己的 `meta.json`（写下去等于全库共用
+/// 一份），所以那里改名直接拒绝，让它先有个文件夹。
 #[tauri::command]
 pub fn mod_rename(
     state: State<'_, AppState>,
@@ -633,16 +649,36 @@ pub fn mod_rename(
 ) -> AppResult<Option<String>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
-    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
-    meta.set_custom_title(&file_name, title.clone());
-    meta.save()?;
-    Ok(title.filter(|t| !t.trim().is_empty()))
+    let value = title
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    let own_folder = path
+        .parent()
+        .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
+
+    if !own_folder {
+        // 平铺在库根 / `workshop/` 的 vpk 没有自己的 meta.json，库级又只存加载顺序，
+        // 名字没地方落——写进 addons 根那份 meta.json 会被所有平铺 MOD 共用
+        return Err(AppError::other(
+            "这个 MOD 是散装 vpk，没有自己的 meta.json，改不了名；先把它放进一个文件夹",
+        ));
+    }
+
+    let mut folder = addons::read_folder_meta(&path).unwrap_or_default();
+    if folder.custom_title != value {
+        folder.custom_title = value.clone();
+        addons::write_folder_meta(&path, &folder)?;
+    }
+
+    Ok(value)
 }
 
 /// 保存加载优先级：`order` 里越靠前越优先。
 ///
 /// 游戏库里会同步重写 `addonlist.txt` 的条目顺序（游戏按这个顺序加载，
-/// 冲突文件后者覆盖前者），自建库只记在库内 `mods.json`。
+/// 冲突文件后者覆盖前者），自建库只记在库内 `order.json`。
 #[tauri::command]
 pub fn mods_reorder(
     state: State<'_, AppState>,
@@ -652,13 +688,13 @@ pub fn mods_reorder(
     let settings = state.settings()?;
     let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
-    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
-    meta.reorder(&order);
+    let mut store = ctx.order_store();
+    store.reorder(&order);
     // 合集必须连续加载：界面送来的顺序里成员可能被拆开了（比如在文件夹视图里
     // 单独挪了其中一个），在这里统一并拢，块内顺序以 groups.json 为准
-    meta.coalesce_blocks(&group_blocks(&ctx.mods_dir));
-    let order = meta.sort_names(&order);
-    meta.save()?;
+    store.coalesce_blocks(&group_blocks(&ctx.mods_dir));
+    let order = store.sort_names(&order);
+    store.save()?;
 
     if ctx.is_game() {
         ctx.enabled.reorder(&order)?;
@@ -694,11 +730,11 @@ pub fn mods_order_save(
     let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
     // 顺序先在库里落一份（自建库只有这一份，游戏库同时也决定游戏里的加载先后）
-    let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
-    meta.reorder(&order);
-    meta.coalesce_blocks(&group_blocks(&ctx.mods_dir));
-    let order = meta.sort_names(&order);
-    meta.save()?;
+    let mut store = ctx.order_store();
+    store.reorder(&order);
+    store.coalesce_blocks(&group_blocks(&ctx.mods_dir));
+    let order = store.sort_names(&order);
+    store.save()?;
     let count = ctx.enabled.sync_order(&order)?;
 
     // 只读是给游戏看的：不锁，退出游戏时它会把 addonlist.txt 整个重写回自己的顺序
@@ -1001,9 +1037,9 @@ pub async fn list_apply_push(
         emit("apply", order.len(), None, bytes_total);
 
         let (enabled, disabled) = ctx.enabled.apply_preset(&order, &all)?;
-        let mut meta = crate::mods_meta::MetaStore::load(&ctx.mods_dir);
-        meta.reorder(&order);
-        meta.save()?;
+        let mut store = ctx.order_store();
+        store.reorder(&order);
+        store.save()?;
 
         // 写完立刻回读一次：`save()` 返回 Ok 不代表内容落地了（游戏独占、只读、
         // 安全软件拦写都可能让它悄悄失败）。用户要的「最后写入成功没有」就是这一步。
@@ -2136,7 +2172,6 @@ pub async fn mods_check_updates(
 
     // 只查工坊来源的：本地导入的 MOD 没有「上游」可比
     let targets: Vec<(String, String, String, Option<String>, Option<u64>)> = {
-        let meta = MetaStore::load(&ctx.mods_dir);
         let (mods, _) = scan_library(&ctx);
         mods.into_iter()
             .filter_map(|m| {
@@ -2153,7 +2188,7 @@ pub async fn mods_check_updates(
                         .or(m.workshop_title)
                         .unwrap_or_else(|| m.title.clone()),
                     m.version.clone(),
-                    meta.meta(&m.file_name).and_then(|x| x.workshop_updated),
+                    m.workshop_updated,
                 ))
             })
             .collect()
@@ -2222,22 +2257,12 @@ pub async fn mods_check_updates(
     });
 
     // 第一次检查到的工坊 MOD：把基线记下来，下次才比得出来
+    for row in rows
+        .iter()
+        .filter(|r| r.error.is_none() && r.remote_updated > 0)
     {
-        let mut meta = MetaStore::load(&ctx.mods_dir);
-        let mut touched = false;
-        for row in rows
-            .iter()
-            .filter(|r| r.error.is_none() && r.remote_updated > 0)
-        {
-            if row.known_updated.unwrap_or(0) == 0 {
-                // 用 set_workshop_updated：它走 entry_mut，条目不存在也会建出来，
-                // 否则「老库第一次检查」永远记不上基线，每次点都还是「最新」
-                meta.set_workshop_updated(&row.file, Some(row.remote_updated));
-                touched = true;
-            }
-        }
-        if touched {
-            let _ = meta.save();
+        if row.known_updated.unwrap_or(0) == 0 {
+            save_workshop_baseline(&ctx.mods_dir, &row.file, Some(row.remote_updated));
         }
     }
 
@@ -2291,15 +2316,20 @@ pub async fn mod_update_download(
 /// 不并拢的话写进 `addonlist.txt` 就是「这张地图的 part1 和 part2 之间隔着十几个
 /// 武器 MOD」。这里把成员收拢到合集里第一个成员的位置，块内顺序以 `groups.json`
 /// 为准（那才是用户调的合集内顺序）。
-fn coalesce_group_order(mods_dir: &std::path::Path) {
-    let blocks = group_blocks(mods_dir);
+fn coalesce_group_order(ctx: &libraries::LibraryContext) {
+    // 游戏库不存库级顺序：合集在那边靠 `addonlist.txt` 的条目顺序生效，
+    // 这里只处理自建库的顺序表。
+    if ctx.is_game() {
+        return;
+    }
+    let blocks = group_blocks(&ctx.mods_dir);
     if blocks.is_empty() {
         return;
     }
-    let mut meta = MetaStore::load(mods_dir);
-    if meta.coalesce_blocks(&blocks) {
+    let mut order = ctx.order_store();
+    if order.coalesce_blocks(&blocks) {
         // 顺序只是「摆法」，写盘失败不该让建合集失败
-        let _ = meta.save();
+        let _ = order.save();
     }
 }
 
@@ -2339,7 +2369,7 @@ pub fn group_create(
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     let created = store.create(&name, &files, source.as_deref(), collection_id.as_deref())?;
     store.save()?;
-    coalesce_group_order(&ctx.mods_dir);
+    coalesce_group_order(&ctx);
     logs::cmd(
         "groups",
         format!("新建合集《{}》· {} 个文件", created.name, created.members.len()),
@@ -2395,7 +2425,7 @@ pub fn group_add_members(
     let added = store.add_members(&id, &files)?;
     if added > 0 {
         store.save()?;
-        coalesce_group_order(&ctx.mods_dir);
+        coalesce_group_order(&ctx);
         logs::cmd("groups", format!("合集 {id} 加入 {added} 个文件"));
     }
     Ok(store.snapshot())
@@ -2430,7 +2460,7 @@ pub fn group_set_members(
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     store.set_members(&id, &files)?;
     store.save()?;
-    coalesce_group_order(&ctx.mods_dir);
+    coalesce_group_order(&ctx);
     Ok(store.snapshot())
 }
 
@@ -2464,31 +2494,43 @@ pub async fn mods_sha1(
         };
         // 先看 meta.json 里的缓存：下载时已经算过一遍（`docs` 见 downloads.rs 收尾那段），
         // 大小和修改时间都对得上就直接用——合集详情一展开就显示，不用再读一遍整个 vpk。
+        //
+        // 平铺在共用目录（游戏库）的 vpk 不读也不写这份缓存：那里的 `meta.json` 是
+        // 全库共用一份，读到的 sha1 可能是别的 MOD 的，宁可每次重算。
+        let own_folder = path
+            .parent()
+            .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
         let (cached_size, cached_mtime) = addons::file_stamp(&path);
-        let cached = addons::read_folder_meta(&path).and_then(|m| match (m.sha1, m.sha1_size, m.sha1_mtime) {
-            (Some(hash), Some(size), Some(mtime))
-                if !hash.is_empty() && size == cached_size && mtime == cached_mtime =>
-            {
-                Some(hash)
-            }
-            _ => None,
-        });
+        let cached = if own_folder {
+            addons::read_folder_meta(&path).and_then(|m| match (m.sha1, m.sha1_size, m.sha1_mtime) {
+                (Some(hash), Some(size), Some(mtime))
+                    if !hash.is_empty() && size == cached_size && mtime == cached_mtime =>
+                {
+                    Some(hash)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         let outcome = match cached {
             Some(hash) => Ok(hash),
             None => addons::file_sha1(&path).and_then(|sha1| {
                 // 顺手把缓存写回去，下次直接用
-                let bytes = std::fs::metadata(&path).ok();
-                let size = bytes.as_ref().map(|m| m.len());
-                let mtime = bytes
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as u64);
-                let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
-                meta.sha1 = Some(sha1.clone());
-                meta.sha1_size = size;
-                meta.sha1_mtime = mtime;
-                addons::write_folder_meta(&path, &meta)?;
+                if own_folder {
+                    let bytes = std::fs::metadata(&path).ok();
+                    let size = bytes.as_ref().map(|m| m.len());
+                    let mtime = bytes
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64);
+                    let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
+                    meta.sha1 = Some(sha1.clone());
+                    meta.sha1_size = size;
+                    meta.sha1_mtime = mtime;
+                    addons::write_folder_meta(&path, &meta)?;
+                }
                 Ok(sha1)
             }),
         };
@@ -2554,14 +2596,8 @@ pub fn import_vpks(
 
     let report = import::import_into(&paths, picking, &ctx.mods_dir);
 
-    if !report.imported.is_empty() {
-        let mut meta = MetaStore::load(&ctx.mods_dir);
-        for name in &report.imported {
-            meta.set_tags(name, vec![import::IMPORT_TAG.to_string()]);
-            meta.record_added(name);
-        }
-        meta.save()?;
-    }
+    // 库级只存加载顺序了：导入的标记不再落盘。列表靠「有没有工坊 id /
+    // addoninfo 来源」区分是不是本地文件，`IMPORT_TAG` 只留给老数据。
 
     logs::cmd(
         "import",
@@ -2735,7 +2771,7 @@ pub fn list_reorder(
 /// 删除某个 MOD。
 ///
 /// 文件丢进**系统回收站**（可恢复），同时清掉：启停状态（`addonlist.txt` / `.saferoom/state.json`）、
-/// 库内元数据（`.saferoom/mods.json`）、所有清单里的引用。返回删除后的最新 MOD 列表。
+/// 加载顺序（`.saferoom/order.json`）、所有清单里的引用。返回删除后的最新 MOD 列表。
 #[tauri::command]
 pub fn mod_delete(
     state: State<'_, AppState>,
@@ -2773,10 +2809,10 @@ pub fn mod_delete(
         logs::error("mods", format!("删除 MOD 后清理启停状态失败：{e}"));
     }
 
-    // 第三步：清库内元数据（mods.json）
-    let mut meta = MetaStore::load(&ctx.mods_dir);
-    meta.remove(&file_name);
-    meta.save()?;
+    // 第三步：清掉它在顺序表里的位置（标题等信息跟着文件一起没了）
+    let mut order = ctx.order_store();
+    order.remove(&file_name);
+    order.save()?;
 
     // 第四步：从所有清单里摘掉这个文件的引用
     let mut lists = lists::ListStore::load(&ctx.mods_dir);
@@ -2811,7 +2847,7 @@ pub fn mod_delete(
     );
 
     let (mut mods, _) = scan_library(&ctx);
-    MetaStore::load(&ctx.mods_dir).apply(&mut mods);
+    ctx.order_store().apply(&mut mods);
     Ok(mods)
 }
 
@@ -2834,7 +2870,7 @@ pub struct DeleteManyResult {
 /// 二次确认）；为假时和单个删除一样丢进系统回收站。
 ///
 /// 删不掉的（文件被别的程序占着、路径不合法）收集进 `failed` 里，**不回滚整批**：
-/// 勾了 20 个，删掉 19 个也比一个都不动强。元数据（启停状态 / mods.json / 清单 /
+/// 勾了 20 个，删掉 19 个也比一个都不动强。元数据（启停状态 / order.json / 清单 /
 /// 文件夹 / 合集归属）最后统一收尾一次，不用每个文件都落一遍盘。
 #[tauri::command]
 pub fn mod_delete_many(
@@ -2900,18 +2936,18 @@ pub fn mod_delete_many(
             logs::warn("mods", format!("批量删除后清理启停状态失败：{e}"));
         }
 
-        let mut meta = MetaStore::load(&ctx.mods_dir);
+        let mut order = ctx.order_store();
         let mut lists = lists::ListStore::load(&ctx.mods_dir);
         let mut folders = folders::FolderStore::load(&ctx.mods_dir);
         let mut groups = groups::GroupStore::load(&ctx.mods_dir);
         let mut touched = 0usize;
         for file in &deleted {
-            meta.remove(file);
+            order.remove(file);
             touched += lists.remove_mod_everywhere(file);
             folders.forget(file);
             groups.forget(file);
         }
-        meta.save()?;
+        order.save()?;
         lists.save()?;
         if let Err(e) = folders.save() {
             logs::warn("mods", format!("批量删除后清理文件夹归属失败：{e}"));
@@ -2937,7 +2973,7 @@ pub fn mod_delete_many(
     }
 
     let (mut mods, _) = scan_library(&ctx);
-    MetaStore::load(&ctx.mods_dir).apply(&mut mods);
+    ctx.order_store().apply(&mut mods);
     Ok(DeleteManyResult {
         mods,
         deleted: deleted.len(),
@@ -3380,11 +3416,11 @@ pub fn debug_caches(app: AppHandle, state: State<'_, AppState>) -> AppResult<Cac
         &["enabled"],
     );
     probe(
-        "mods",
-        "自定义名称 / 顺序",
-        "重命名、加载优先级、老版本存这里的拆包分析",
-        lib_state.as_ref().map(|d| d.join("mods.json")),
-        &["mods"],
+        "order",
+        "加载顺序",
+        "每个 MOD 排第几位（越靠前越优先）；其余元数据都在各 MOD 自己的 meta.json 里",
+        lib_state.as_ref().map(|d| d.join("order.json")),
+        &["order"],
     );
     probe(
         "scan",
@@ -3559,7 +3595,7 @@ static BACKFILL_CANCEL: AtomicBool = AtomicBool::new(false);
 /// 给「已经下载、但没存标题」的工坊 MOD 补一次标题。
 ///
 /// 早期版本只记了 workshop_id，列表里只能显示 `2396847377.vpk`。
-/// 启动后补一遍，之后标题就跟着 mods.json 走了（网络失败就下次再说）。
+/// 启动后补一遍，之后标题就留在各自 `meta.json` 里了（网络失败就下次再说）。
 #[tauri::command]
 pub async fn mods_backfill_titles(
     state: State<'_, AppState>,
@@ -3570,8 +3606,30 @@ pub async fn mods_backfill_titles(
     let want_cn = settings.mod_text_lang != "original";
     tauri::async_runtime::spawn_blocking(move || -> AppResult<usize> {
         let ctx = libraries::open(&settings, library_id.as_deref())?;
-        let mut store = MetaStore::load(&ctx.mods_dir);
-        let pending = store.workshop_mods_needing_meta();
+        // 待补清单直接从各自 `meta.json` 判断：库级那份只剩加载顺序了。
+        // 平铺的 vpk 没有自己的 meta.json（写下去等于全库共用一份），补了也没处存。
+        let (mods, _) = scan_library(&ctx);
+        let pending: Vec<(String, String)> = mods
+            .into_iter()
+            .filter_map(|m| {
+                let id = m.workshop_id.clone()?;
+                let abs = ctx.mods_dir.join(&m.file_name);
+                if abs
+                    .parent()
+                    .is_some_and(|dir| addons::is_shared_addons_dir(dir, &ctx.mods_dir))
+                {
+                    return None;
+                }
+                let meta = addons::read_folder_meta(&abs).unwrap_or_default();
+                let missing = meta.title.is_none()
+                    || meta.published_at.unwrap_or(0) == 0
+                    || meta.description.is_none()
+                    || meta.tags.is_empty()
+                    // 空串表示「抓过、页面确实没有中文标题」，不算缺
+                    || (want_cn && meta.cn_title.is_none());
+                missing.then_some((m.file_name, id))
+            })
+            .collect();
         if pending.is_empty() {
             return Ok(0);
         }
@@ -3592,56 +3650,30 @@ pub async fn mods_backfill_titles(
             }
             match workshop::fetch(&id, &settings, None) {
                 Ok(item) => {
-                    let title = item.title.trim().to_string();
-                    if !title.is_empty() {
-                        store.set_workshop_title(&name, Some(title));
+                    if !item.title.trim().is_empty() {
                         filled += 1;
                     }
-                    // 顺手把工坊发布时间记下来：列表里「上传于 …」就靠它
-                    if item.time_created > 0 {
-                        store.set_published_at(&name, Some(item.time_created));
-                    }
-                    // vpk 里的 addoninfo 常常是英文，工坊简介才是作者主要维护的那份
-                    if !item.description.trim().is_empty() {
-                        store.set_workshop_description(&name, Some(item.description.clone()));
-                    }
-                    // 标签只能从工坊接口拿：addoninfo 基本不填 addonTags，
-                    // 不补这一份，列表的「标签」列永远是空的
-                    if !item.tags.is_empty() {
-                        store.set_tags(&name, item.tags.clone());
-                    }
-                    // 单条 MOD 的 meta.json 也补一份：整个文件夹搬走时库级记录就找不到了。
-                    // 游戏库是平铺的（`workshop/` 也共用），写进去会让所有 MOD 共用同一个文件，跳过。
+                    // 全部写进 MOD 自己的 meta.json：作者存 SteamID64，其余接口字段
+                    // （filename / file_size / file_url / preview_url / 订阅收藏浏览数）
+                    // 一并补上
                     let abs = ctx.mods_dir.join(&name);
-                    let own_folder = abs
-                        .parent()
-                        .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
-                    if own_folder {
-                        let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
-                        // 作者存 SteamID64，其余接口字段（filename / file_size /
-                        // file_url / preview_url / 订阅收藏浏览数）一并补进 meta.json
-                        folder.fill_workshop(&item);
-                        // 「抓过、页面没有中文标题」也记一笔（空串），省得下次
-                        // 打开详情又抓一次网页——`finish_entry` 不把空串当标题。
-                        if want_cn && item.page_ok && folder.cn_title.is_none() {
-                            folder.cn_title = Some(String::new());
-                        }
-                        if let Err(err) = addons::write_folder_meta(&abs, &folder) {
-                            logs::warn("mods", format!("写 {name} 的 meta.json 失败：{err}"));
-                        }
+                    let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
+                    folder.fill_workshop(&item);
+                    // 「抓过、页面没有中文标题」也记一笔（空串），省得下次
+                    // 打开详情又抓一次网页——`finish_entry` 不把空串当标题。
+                    if want_cn && item.page_ok && folder.cn_title.is_none() {
+                        folder.cn_title = Some(String::new());
+                    }
+                    if let Err(err) = addons::write_folder_meta(&abs, &folder) {
+                        logs::warn("mods", format!("写 {name} 的 meta.json 失败：{err}"));
                     }
                     touched += 1;
-                    // 中途落盘：用户随时可能关程序或点停止，不能只在跑完时存一次
-                    if touched % 50 == 0 {
-                        let _ = store.save();
-                    }
                 }
                 // 没网/被限流就跳过，不影响其它 MOD
                 Err(err) => logs::warn("mods", format!("补标题失败 {name} · {err}")),
             }
         }
         if touched > 0 {
-            store.save()?;
             logs::info(
                 "mods",
                 format!("已补 {touched} 个 MOD 的工坊信息（其中 {filled} 个补到标题）"),
@@ -3960,23 +3992,14 @@ pub async fn mod_verify(
         } else {
             addons::FolderMeta::default()
         };
-        // 合并模式：全库校验有四条线路同时跑，各自持有一份旧快照。保存时只把自己
-        // 动过的条目盖回磁盘，否则最后写完的那条会把另外三条刚记的版本/标签抹掉
-        let mut store = MetaStore::load_shared(&ctx.mods_dir);
-        let mut store_dirty = false;
         let mut notes: Vec<String> = Vec::new();
 
-        // 工坊 id / 版本基线：文件夹 meta 优先，其次库级 mods.json（平铺库只有后者）
+        // 工坊 id / 版本基线都在这一个 MOD 自己的 meta.json 里
         let workshop_id = folder
             .workshop_id
             .clone()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_id.clone()))
             .filter(|s| !s.trim().is_empty());
-        let known = folder
-            .workshop_updated
-            .or_else(|| store.meta(&file_name).and_then(|m| m.workshop_updated))
-            .filter(|v| *v > 0);
+        let known = folder.workshop_updated.filter(|v| *v > 0);
         // 上次记录的预览图地址：③ 靠它判断「图有没有换」，省掉一次跨境请求。
         // 必须在 ② 之前读——`refresh_workshop` 会把 folder 里的地址刷成新值
         let known_preview = folder.preview_url.clone().filter(|u| !u.trim().is_empty());
@@ -4047,16 +4070,6 @@ pub async fn mod_verify(
         /* ② 用工坊最新数据刷新 meta（标题、统计、直链、简介都跟着变） */
         if let Some(it) = &item {
             folder.refresh_workshop(it);
-            store.set_workshop_id(&file_name, Some(it.id.clone()));
-            store.set_workshop_title(&file_name, Some(it.title.clone()));
-            if it.time_created > 0 {
-                store.set_published_at(&file_name, Some(it.time_created));
-            }
-            store.set_tags(&file_name, it.tags.clone());
-            if !it.description.trim().is_empty() {
-                store.set_workshop_description(&file_name, Some(it.description.clone()));
-            }
-            store_dirty = true;
             report.remote_updated = it.time_updated;
         }
         // 网页那份是简体中文文案（接口给的是作者原文）。标题写 `cnTitle`，简介写
@@ -4076,16 +4089,14 @@ pub async fn mod_verify(
                 folder.desc = Some(text.to_string());
                 folder.desc_segs = page.segments.clone();
                 folder.desc_at = Some(addons::now_millis());
-                store.set_workshop_description(&file_name, Some(text.to_string()));
-                store_dirty = true;
             }
         }
 
         // 显示用的标题：自定义名最优先，其次工坊标题，最后才轮到 vpk 里的
         // （此时包还没解析，解析完会再用 addoninfo 里的标题更正一次）
-        report.title = store
-            .meta(&file_name)
-            .and_then(|m| m.custom_title.clone())
+        report.title = folder
+            .custom_title
+            .clone()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
                 item.as_ref()
@@ -4145,8 +4156,6 @@ pub async fn mod_verify(
                     VersionVerdict::Unknown | VersionVerdict::Latest => {}
                     VersionVerdict::Baseline => {
                         folder.workshop_updated = Some(report.remote_updated);
-                        store.set_workshop_updated(&file_name, Some(report.remote_updated));
-                        store_dirty = true;
                         notes.push("第一次校验，已把当前版本记为基线".into());
                     }
                     VersionVerdict::Newer => {
@@ -4195,10 +4204,6 @@ pub async fn mod_verify(
         if let Some(files) = &updated_files {
             report.updated = true;
             folder.workshop_updated = Some(report.remote_updated);
-            store.set_workshop_updated(&file_name, Some(report.remote_updated));
-            if store.clear_analysis(&file_name) {
-                store_dirty = true;
-            }
             // `folder` 马上要写进 meta.json：旧分析是按上一版内容算的，别带过去
             folder.analysis = None;
             folder.analysis_size = None;
@@ -4316,10 +4321,7 @@ pub async fn mod_verify(
                     report.sha1 = Some(hash);
                     if report.content_changed {
                         // 内容真换了：缓存的拆包分析属于上一版，留着会误导
-                        if store.clear_analysis(&file_name) {
-                            store_dirty = true;
-                        }
-                        // 新版 meta.json 里那份一起清（下面统一写盘）
+                        // （下面统一写盘时那份也会被清掉）
                         folder.analysis = None;
                         folder.analysis_size = None;
                         folder.analysis_mtime = None;
@@ -4347,11 +4349,6 @@ pub async fn mod_verify(
             }
         } else {
             notes.push("游戏库平铺存放，没有自己的 meta.json（sha1 不缓存）".into());
-        }
-        if store_dirty {
-            if let Err(err) = store.save() {
-                notes.push(format!("写库内 mods.json 失败：{err}"));
-            }
         }
 
         // 全库校验攒下的新版：到这里本地这份已经读完、meta 也写完了，可以放心交给
@@ -4577,7 +4574,12 @@ pub fn mod_meta_read(
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
     let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
-    if path.parent() == Some(ctx.mods_dir.as_path()) {
+    let shared = path
+        .parent()
+        .is_some_and(|dir| addons::is_shared_addons_dir(dir, &ctx.mods_dir));
+    if shared {
+        // 平铺在库根或 `workshop/`（游戏库）：没有自己的 `meta.json`。
+        // 游戏库连库级记录都不存了，这里如实返回「没有」。
         return Ok(None);
     }
     let Some(meta) = addons::read_folder_meta(&path) else {
@@ -4601,9 +4603,12 @@ pub async fn mod_desc_refresh(
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
     let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
-    if path.parent() == Some(ctx.mods_dir.as_path()) {
+    if path
+        .parent()
+        .is_some_and(|dir| addons::is_shared_addons_dir(dir, &ctx.mods_dir))
+    {
         return Err(AppError::other(
-            "这个 MOD 平铺在库根，没有自己的 meta.json，简介没处存",
+            "这个 MOD 平铺在共用目录（游戏库），没有自己的 meta.json，简介没处存",
         ));
     }
     let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
@@ -5623,7 +5628,7 @@ pub async fn spray_build(
         };
 
         // files：只写 VTF + VMT；vpk + 指定目录：写 .vpk 但不进库；vpk + 默认：进库
-        let (out_path, ctx) = if file_mode {
+        let (out_path, _ctx) = if file_mode {
             (require_dir(custom_dir)?, None)
         } else if let Some(dir) = custom_dir {
             (
@@ -5687,13 +5692,8 @@ pub async fn spray_build(
 
         let bytes = spray::write_spray(&opts, req.width, req.height, &pixel_frames)?;
         let key = format!("{stem}.vpk");
-        // 只有「输出到库」才写元数据；导到自定义目录的 vpk 不进库
-        if let Some(ctx) = ctx {
-            let mut meta = MetaStore::load(&ctx.mods_dir);
-            meta.set_custom_title(&key, Some(title));
-            meta.record_added(&key);
-            meta.save()?;
-        }
+        // 导出的 vpk 是平铺在库根的一个文件，没有自己的 meta.json；库级又只存
+        // 加载顺序，所以标题就跟着 vpk 里的 addoninfo 走，不再单独记一份
 
         Ok(SprayResult {
             path: out_path.to_string_lossy().to_string(),
