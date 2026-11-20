@@ -121,6 +121,12 @@ pub struct WorkshopItem {
     pub screenshots: Vec<String>,
     /// 这件物品被收进了哪些合集（网页底部「在 X 的 N 个合集中」）。
     pub parent_collections: Vec<ParentCollection>,
+    /// 这次是否真的抓到了工坊网页（`cn_title` / `cn_description` 的来源）。
+    ///
+    /// 不传给前端，只给「补全工坊信息」用：页面里**没有**中文标题和**页面压根没
+    /// 抓下来**是两件事，前者该记成「已补过」，后者要留到下次再试。
+    #[serde(skip)]
+    pub page_ok: bool,
 }
 
 /// 物品所属的合集（网页里能直接点进去的那种）。
@@ -1165,6 +1171,7 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
     let mut item = item_from_detail(id, &detail, author_name, state);
 
     if let Some(page) = page {
+        item.page_ok = true;
         item.cn_title = page.cn_title;
         item.cn_description = page.cn_description;
         item.cn_description_segments = page.cn_description_segments;
@@ -2204,14 +2211,26 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 昵称来自网页那份（下载/补全时本来就要抓这一页，顺带就有）。
     // 网页没抓到就查库内缓存，缓存也没有才留空——界面按 id 显示 SteamID。
     // 不再请求 `profiles/<id>/?xml=1`：它 429 得很勤，代价大于收益。
-    let author = language_token(&settings.workshop_language)
-        .and_then(|token| scrape_page(id, token, settings.proxy_url().as_deref()))
-        .and_then(|page| page.author_name)
+    let page = language_token(&settings.workshop_language)
+        .and_then(|token| scrape_page(id, token, settings.proxy_url().as_deref()));
+    let author = page
+        .as_ref()
+        .and_then(|p| p.author_name.clone())
         .or_else(|| crate::authors::name(&creator));
     if let Some(name) = &author {
         crate::authors::remember(&creator, name);
     }
-    Ok(item_from_detail(id, &detail, author, None))
+    let mut item = item_from_detail(id, &detail, author, None);
+    // 网页那份标题/简介是同一页带回来的，不额外请求：接口的 `title` 是作者的
+    // 默认语言（常常是英文），中文标题只在 HTML 里（`workshopItemTitle`）。
+    // 下载收尾写 `meta.json` 时要的正是这一份，见 `downloads::run_task`。
+    if let Some(page) = page {
+        item.page_ok = true;
+        item.cn_title = page.cn_title;
+        item.cn_description = page.cn_description;
+        item.cn_description_segments = page.cn_description_segments;
+    }
+    Ok(item)
 }
 
 /// 只打接口、**不抓网页**的物品详情。
@@ -2556,6 +2575,7 @@ pub fn item_from_detail(
         cn_description_segments: Vec::new(),
         screenshots: Vec::new(),
         parent_collections: Vec::new(),
+        page_ok: false,
     }
 }
 

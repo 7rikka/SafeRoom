@@ -3483,6 +3483,7 @@ pub fn settings_set_ui(
     tag_lang: Option<String>,
     tag_source: Option<String>,
     name_priority: Option<String>,
+    mod_text_lang: Option<String>,
     server_region: Option<String>,
     server_filters: Option<crate::settings::ServerFilters>,
     server_page_size: Option<u32>,
@@ -3502,6 +3503,12 @@ pub fn settings_set_ui(
         if let Some(priority) = &name_priority {
             if priority == "original" || priority == "custom" {
                 s.name_priority = priority.clone();
+            }
+        }
+        if let Some(lang) = &mod_text_lang {
+            // zh = 网页中文那份，original = 接口原文；其余值一律忽略
+            if lang == "zh" || lang == "original" {
+                s.mod_text_lang = lang.clone();
             }
         }
         if let Some(region) = &server_region {
@@ -3559,6 +3566,8 @@ pub async fn mods_backfill_titles(
     library_id: Option<String>,
 ) -> AppResult<usize> {
     let settings = state.settings()?;
+    // 界面选「原文」时不必为了中文标题把整库网页再抓一遍
+    let want_cn = settings.mod_text_lang != "original";
     tauri::async_runtime::spawn_blocking(move || -> AppResult<usize> {
         let ctx = libraries::open(&settings, library_id.as_deref())?;
         let mut store = MetaStore::load(&ctx.mods_dir);
@@ -3612,6 +3621,11 @@ pub async fn mods_backfill_titles(
                         // 作者存 SteamID64，其余接口字段（filename / file_size /
                         // file_url / preview_url / 订阅收藏浏览数）一并补进 meta.json
                         folder.fill_workshop(&item);
+                        // 「抓过、页面没有中文标题」也记一笔（空串），省得下次
+                        // 打开详情又抓一次网页——`finish_entry` 不把空串当标题。
+                        if want_cn && item.page_ok && folder.cn_title.is_none() {
+                            folder.cn_title = Some(String::new());
+                        }
                         if let Err(err) = addons::write_folder_meta(&abs, &folder) {
                             logs::warn("mods", format!("写 {name} 的 meta.json 失败：{err}"));
                         }
@@ -3651,6 +3665,80 @@ pub fn mods_backfill_stop() -> bool {
     true
 }
 
+/// 展开合集时按需补成员的中文标题。
+///
+/// 老版本下载只存了原文标题，`meta.json` 里 `cnTitle` 是 `null`，列表切到
+/// 「中文」时同一个合集里只有补过的那几个显示中文，看着就像坏了。
+///
+/// 这里只抓**工坊网页**（`page_desc`，固定简体中文页）拿标题和简介，
+/// 不打接口、不解析评分截图，比整套 `item_meta` 轻；补过的（`cn_title`
+/// 有值，包括「抓过但页面没有中文」的空串）直接跳过，不会每次展开都联网。
+#[tauri::command]
+pub async fn mods_cn_titles_fill(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_names: Vec<String>,
+) -> AppResult<usize> {
+    let settings = state.settings()?;
+    // 界面选「原文」时这份中文标题用不上，别白白去抓
+    if settings.mod_text_lang == "original" {
+        return Ok(0);
+    }
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<usize> {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        let mut filled = 0usize;
+        for file in &file_names {
+            let Ok(abs) = addons::resolve_inside(&ctx.mods_dir, file) else {
+                continue;
+            };
+            // 平铺的 vpk 没有自己的 meta.json，中文标题没处存，跳过
+            if abs
+                .parent()
+                .is_some_and(|dir| addons::is_shared_addons_dir(dir, &ctx.mods_dir))
+            {
+                continue;
+            }
+            let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
+            // 记过就不再联网（空串 = 抓过、页面没有中文标题）
+            if folder.cn_title.is_some() {
+                continue;
+            }
+            let Some(id) = folder
+                .workshop_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            // 抓不到页面（断网 / 代理不通）就跳过，不写标记，下次展开再试
+            let Some(page) = workshop::page_desc(&id, &settings) else {
+                continue;
+            };
+            folder.cn_title = Some(page.title.as_deref().unwrap_or("").trim().to_string());
+            // 顺手把中文简介也留下：同一页带回来的，不额外花一次请求
+            if folder.desc.as_deref().unwrap_or("").trim().is_empty()
+                && !page.description.trim().is_empty()
+            {
+                folder.desc = Some(page.description.clone());
+                folder.desc_segs = page.segments.clone();
+                folder.desc_at = Some(addons::now_millis());
+            }
+            if let Err(err) = addons::write_folder_meta(&abs, &folder) {
+                logs::warn("mods", format!("写 {file} 的 meta.json 失败：{err}"));
+            }
+            filled += 1;
+        }
+        if filled > 0 {
+            logs::info("mods", format!("已补 {filled} 个 MOD 的中文标题"));
+        }
+        Ok(filled)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("补中文标题任务异常: {e}")))?
+}
+
 /* ---------------- 单个 MOD 的工坊元数据 ---------------- */
 /// 重新解析某个已入库的工坊 MOD，把接口原样字段写回它自己的 `meta.json`。
 ///
@@ -3680,12 +3768,24 @@ pub async fn mod_workshop_refresh(
         let Some(id) = meta.workshop_id.clone().filter(|s| !s.trim().is_empty()) else {
             return Ok(None);
         };
-        // 一套齐全就说明补过了；缺任何一项才去请求（旧版本写下的 meta.json 都没有）
-        if meta.filename.is_some() && meta.file_size.is_some() && meta.subscriptions.is_some() {
+        // 一套齐全就说明补过了；缺任何一项才去请求（旧版本写下的 meta.json 都没有）。
+        // 中文标题也算一项：老 MOD 的 meta.json 里那一项是 `null`，不补的话列表
+        // 切到「中文」也只有一半能显示中文。
+        let want_cn = settings.mod_text_lang != "original";
+        if meta.filename.is_some()
+            && meta.file_size.is_some()
+            && meta.subscriptions.is_some()
+            && (!want_cn || meta.cn_title.is_some())
+        {
             return Ok(None);
         }
         let item = workshop::item_meta(&id, &settings)?;
         meta.fill_workshop(&item);
+        // 页面抓到了但没有中文标题：写个空串当「补过」的标记（`finish_entry` 只认
+        // 非空值，不影响界面），否则每开一次详情面板都要再抓一次网页。
+        if want_cn && item.page_ok && meta.cn_title.is_none() {
+            meta.cn_title = Some(String::new());
+        }
         addons::write_folder_meta(&abs, &meta)?;
         logs::info("mods", format!("已补 {file_name} 的工坊字段（作者 {id}）"));
         Ok(Some(meta))
@@ -3959,12 +4059,23 @@ pub async fn mod_verify(
             store_dirty = true;
             report.remote_updated = it.time_updated;
         }
-        // 网页那份是简体中文文案（接口给的是作者原文），详情面板显示的也是它：
-        // 简介优先存中文，接口那份只在中文抓不到时兜底
+        // 网页那份是简体中文文案（接口给的是作者原文）。标题写 `cnTitle`，简介写
+        // `desc`，接口原文继续留在 `description` / `workshopDescription` 里——两份
+        // 并存，界面按设置挑。校验本来就要抓这一页，顺手补齐，省得用户再点
+        // 「重新获取」；老 MOD 的这两个字段原本是 `null`。
         if let Some(page) = &desc {
+            match page.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(title) => folder.cn_title = Some(title.to_string()),
+                // 页面抓到了但没有中文标题：记空串当「补过」标记，下次别再当成
+                // 「没补过」重来一遍（`finish_entry` 不把空串当标题）
+                None if folder.cn_title.is_none() => folder.cn_title = Some(String::new()),
+                None => {}
+            }
             let text = page.description.trim();
             if !text.is_empty() {
-                folder.description = Some(text.to_string());
+                folder.desc = Some(text.to_string());
+                folder.desc_segs = page.segments.clone();
+                folder.desc_at = Some(addons::now_millis());
                 store.set_workshop_description(&file_name, Some(text.to_string()));
                 store_dirty = true;
             }
@@ -4383,7 +4494,10 @@ pub fn verify_all_cancel(state: State<'_, AppState>) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct ModMetaView {
     pub workshop_id: Option<String>,
+    /// 工坊原文标题（接口语言）
     pub title: Option<String>,
+    /// 工坊网页的中文标题；抓不到为 `None`
+    pub cn_title: Option<String>,
     /// 作者 SteamID64
     pub author: Option<String>,
     /// 抓取那一刻的昵称快照
@@ -4404,6 +4518,11 @@ pub struct ModMetaView {
     pub workshop_updated: Option<u64>,
     /// 包内文件数（校验或拆包分析时数出来的；`None` = 这个包还没打开过）
     pub file_count: Option<usize>,
+    /// 工坊接口的**原文**简介（作者写什么语言就是什么语言）。
+    ///
+    /// 和下面 `desc` 是两份不同的东西：这份是接口给的，`desc` 是工坊简体中文
+    /// 网页上抓的。详情面板按「标题与简介语言」设置挑，缺一份就回落另一份。
+    pub description: Option<String>,
     /// 工坊网页（简体中文）简介：面板直接显示这份，不联网
     pub desc: Option<String>,
     /// 简介的带链接分段版，空表示按 `desc` 平铺
@@ -4421,6 +4540,7 @@ impl ModMetaView {
         Self {
             workshop_id: meta.workshop_id,
             title: meta.title,
+            cn_title: meta.cn_title,
             author: meta.author,
             author_name: meta.author_name,
             published_at: meta.published_at,
@@ -4437,6 +4557,7 @@ impl ModMetaView {
             views: meta.views,
             workshop_updated: meta.workshop_updated,
             file_count,
+            description: meta.description,
             desc: meta.desc,
             desc_segs: meta.desc_segs,
             desc_at: meta.desc_at,
@@ -4514,6 +4635,12 @@ pub async fn mod_desc_refresh(
     meta.desc = Some(page.description.clone());
     meta.desc_segs = page.segments.clone();
     meta.desc_at = Some(at);
+    // 网页标题写进 `cnTitle`：`title` 保留接口原文，两份各有各的用途
+    if let Some(title) = page.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if meta.cn_title.as_deref().map(str::trim) != Some(title) {
+            meta.cn_title = Some(title.to_string());
+        }
+    }
     // 顺带把昵称补上：这次抓的就是作者那一栏，别再单独请求一遍
     if meta.author_name.as_deref().unwrap_or("").trim().is_empty() {
         if let Some(name) = page.author_name.as_deref().map(str::trim) {

@@ -1417,6 +1417,8 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 let path = ctx.mods_dir.join(file);
                 let mut folder = addons::FolderMeta {
                     workshop_id: Some(task.workshop_id.clone()),
+                    // 这里存**原文**标题（接口语言）；中文标题由下面 `fill_workshop`
+                    // 写进 `cnTitle`。两份都留着，界面按设置挑一套显示。
                     title: Some(
                         info.as_ref()
                             .map(|i| i.title.trim().to_string())

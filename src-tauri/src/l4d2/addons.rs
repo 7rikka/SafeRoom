@@ -43,7 +43,15 @@ pub struct FolderMeta {
     /// 工坊物品 id（本地 MOD 为 `None`）
     pub workshop_id: Option<String>,
     /// 工坊上的原始标题（vpk 里不一定有 addoninfo，光看文件名认不出来）
+    ///
+    /// **原文标题**：接口给什么语言就是什么语言（多数作者写英文）。中文标题
+    /// 在 `cn_title` 里，两份都存下来，界面按设置挑一套显示。
     pub title: Option<String>,
+    /// 工坊网页上的中文标题（`workshopItemTitle`，按语言抓的）。
+    ///
+    /// 接口不带本地化标题，中文只存在于 HTML 里；抓不到就保持 `None`，
+    /// 界面回退到 `title`。
+    pub cn_title: Option<String>,
     /// 作者 **SteamID64**（纯数字），不是昵称。
     ///
     /// 存 id 的理由：昵称会改、会重名，id 不会；昵称在库内
@@ -55,7 +63,7 @@ pub struct FolderMeta {
     pub author_name: Option<String>,
     /// 工坊发布时间（毫秒）
     pub published_at: Option<u64>,
-    /// 工坊页简介
+    /// 工坊页简介（接口返回的**原文**，作者写什么语言就是什么语言）
     pub description: Option<String>,
     /// 工坊标签（接口里的英文原始值，界面按 `src/tags.ts` 翻译）。
     /// vpk 里的 addoninfo 常常没有 addonTags，列表的「标签」列只能靠它。
@@ -163,6 +171,14 @@ impl FolderMeta {
         if self.title.as_deref().unwrap_or("").trim().is_empty() && !item.title.trim().is_empty() {
             self.title = Some(item.title.clone());
         }
+        // 中文标题单独存一份：原文和译文都要留着，界面按设置挑
+        if self.cn_title.as_deref().unwrap_or("").trim().is_empty() {
+            if let Some(title) = item.cn_title.as_deref().map(str::trim) {
+                if !title.is_empty() {
+                    self.cn_title = Some(title.to_string());
+                }
+            }
+        }
         // 作者存 id；昵称单独一份，别把昵称写进 author
         if self.author.as_deref().unwrap_or("").trim().is_empty() && !item.author_steam_id.is_empty()
         {
@@ -182,6 +198,20 @@ impl FolderMeta {
             && !item.description.trim().is_empty()
         {
             self.description = Some(item.description.clone());
+        }
+        // 中文简介（网页那份）也一起落盘：`description` 是接口原文，作者常常
+        // 直接写英文；两份并存，界面按设置挑。抓不到网页就跳过，不留空字段。
+        if self.desc.as_deref().unwrap_or("").trim().is_empty() {
+            if let Some(cn) = item
+                .cn_description
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
+                self.desc = Some(cn.to_string());
+                self.desc_segs = item.cn_description_segments.clone();
+                self.desc_at = Some(now_millis());
+            }
         }
         for tag in &item.tags {
             let tag = tag.trim();
@@ -544,8 +574,10 @@ pub struct ModEntry {
     pub custom_title: Option<String>,
     /// 从创意工坊下载时记录的物品 id
     pub workshop_id: Option<String>,
-    /// 工坊上的物品标题（下载时记下来，vpk 里没有这个信息）
+    /// 工坊上的物品标题（原文，下载时记下来，vpk 里没有这个信息）
     pub workshop_title: Option<String>,
+    /// 工坊网页的中文标题（抓不到为 None）。界面按设置挑 `workshopTitle` / 这一份
+    pub cn_title: Option<String>,
     /// 工坊发布时间（毫秒），只有工坊来源的 MOD 才有
     pub published_at: Option<u64>,
     /// 工坊页上的简介（作者主要维护的那份，可能比 addoninfo 里的新）
@@ -985,6 +1017,7 @@ fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> 
         custom_title: None,
         workshop_id: None,
         workshop_title: None,
+        cn_title: None,
         published_at: None,
         workshop_description: None,
         priority_rank: None,
@@ -1067,6 +1100,15 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         {
             entry.workshop_title = Some(title.to_string());
         }
+        // 中文标题单独挂一份：列表/详情选中「中文」时优先用它，选「原文」时不用
+        if let Some(title) = meta
+            .cn_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.cn_title = Some(title.to_string());
+        }
         if entry.author.is_none() {
             entry.author = author_from_meta(meta);
         }
@@ -1135,7 +1177,9 @@ const SCAN_CACHE_FILE: &str = "scan-cache.json";
 /// 7：`contentTags` 前面多了精细主体（`人物 · 教练` / `武器 · AK-47`），老缓存只有大类。
 /// 8：`addoninfo.txt` 的查找位置从写死的 `scripts/` 改成根目录优先。老缓存里
 ///    `title` / `author` / `version` 全是「没读到 addoninfo」的结果，不重扫就永远补不上。
-const SCAN_CACHE_VERSION: u32 = 8;
+/// 9：多了 `cnTitle`（工坊中文标题）。老缓存没有这个字段，不重扫的话「标题语言」
+///    切到中文也只会看到原文，像是设置没生效。
+const SCAN_CACHE_VERSION: u32 = 9;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

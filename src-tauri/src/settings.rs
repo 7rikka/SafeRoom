@@ -339,6 +339,12 @@ pub struct Settings {
     pub tag_source: String,
     /// MOD 列表排序时优先用哪种名称：`original`（原文） / `custom`（自定义）
     pub name_priority: String,
+    /// MOD 标题与简介用哪一套文字：`zh`（中文） / `original`（原文）
+    ///
+    /// 两份都存在 `meta.json` 里（`title`/`description` 是原文，`cnTitle`/`desc`
+    /// 是网页中文那份），这里只决定界面显示哪一套——切回来不需要重新扫描。
+    /// 中文那份缺失时一律回落原文，不会显示空白。
+    pub mod_text_lang: String,
     /// 服务器搜索默认区域：all / asia / eu / us-east / us-west / sa / au / me / af
     pub server_region: String,
     /// 服务器列表一页铺多少台；`0` 表示不分页（一次全挂进 DOM）。
@@ -421,6 +427,8 @@ impl Default for Settings {
             tag_lang: "zh".to_string(),
             tag_source: "workshop".to_string(),
             name_priority: "original".to_string(),
+            // 库里绝大多数是中文玩家，默认看中文那份；没有中文时各处都会回落原文
+            mod_text_lang: "zh".to_string(),
             server_region: "asia".to_string(),
             server_page_size: DEFAULT_SERVER_PAGE_SIZE,
             server_filters: ServerFilters::default(),
