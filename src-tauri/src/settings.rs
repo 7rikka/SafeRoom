@@ -635,16 +635,6 @@ impl Settings {
         self.download_threads.clamp(1, MAX_DOWNLOAD_THREADS)
     }
 
-    /// 小块大小（字节）。只认白名单里的值，手改配置写成 7 也回到默认 8。
-    pub fn download_block_bytes(&self) -> u64 {
-        let mb = if DOWNLOAD_BLOCK_CHOICES.contains(&self.download_block_mb) {
-            self.download_block_mb
-        } else {
-            DEFAULT_DOWNLOAD_BLOCK_MB
-        };
-        mb << 20
-    }
-
     /// 同时下载的任务数，同样做一次夹取。
     pub fn max_concurrent_downloads(&self) -> u32 {
         self.max_concurrent_downloads
