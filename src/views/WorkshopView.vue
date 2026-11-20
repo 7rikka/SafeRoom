@@ -72,6 +72,24 @@ async function copyId(id: string) {
   else toast.error("复制失败，请手动选中编号");
 }
 
+/**
+ * 复制直链（VPK / 封面）。
+ *
+ * 两个地址都是 CDN 上的真实文件地址：VPK 那条可以丢给下载器或命令行，
+ * 封面那条能直接贴进 Markdown；页面上不展开整串 URL（太长，撑破布局），
+ * 所以只给按钮，复制成功再说一句。
+ */
+async function copyDirectUrl(url: string | null | undefined, label: string) {
+  const text = (url ?? "").trim();
+  if (!text) {
+    toast.error(`这条没有${label}`);
+    return;
+  }
+  const ok = await copyText(text);
+  if (ok) toast.success(`已复制${label}`);
+  else toast.error("复制失败，请手动选中链接");
+}
+
 /** 合集子项的一行简介：优先网页中文那份，没有就用接口原文（已是拍平的纯文本） */
 function itemBrief(it: WorkshopItem): string {
   const text = (it.cnDescription || it.description || "").replace(/\s+/g, " ").trim();
@@ -1017,7 +1035,14 @@ function openInSteam(id: string) {
         <div class="item-meta">
           <div class="item-head">
             <h2 class="title">{{ displayTitle }}</h2>
-            <span class="id mono">#{{ item.id }}</span>
+            <button
+              class="id mono copyable"
+              type="button"
+              :title="`复制物品编号 ${item.id}`"
+              @click="copyId(item.id)"
+            >
+              #{{ item.id }}
+            </button>
           </div>
 
           <div class="chips">
@@ -1179,6 +1204,23 @@ function openInSteam(id: string) {
           <button class="btn btn-ghost btn-sm" @click="openInBrowser(item.id)">
             <Icon name="external" :size="14" /> 使用浏览器打开
           </button>
+          <!-- 直链：VPK 可以直接喂下载器，封面能贴进文档 -->
+          <button
+            class="btn btn-ghost btn-sm"
+            :disabled="!item.fileUrl"
+            :title="item.fileUrl || '接口没给这个物品的直链（可能要订阅后才拿得到）'"
+            @click="copyDirectUrl(item.fileUrl, ' VPK 直链')"
+          >
+            <Icon name="copy" :size="13" /> 复制 VPK 直链
+          </button>
+          <button
+            class="btn btn-ghost btn-sm"
+            :disabled="!item.previewUrl"
+            :title="item.previewUrl || '这个物品没有封面图'"
+            @click="copyDirectUrl(item.previewUrl, '封面直链')"
+          >
+            <Icon name="copy" :size="13" /> 复制封面直链
+          </button>
           <span class="faint target-hint">目标：{{ targetLibrary?.name ?? "还没有 MOD 库" }}</span>
         </div>
       </div>
@@ -1337,6 +1379,15 @@ function openInSteam(id: string) {
           @click="openInSteam(collection.id)"
         >
           <Icon name="gamepad" :size="14" /> 在 Steam 中打开
+        </button>
+        <!-- 合集本身不是文件，没有 VPK 直链，只有封面 -->
+        <button
+          class="btn btn-ghost btn-sm"
+          :disabled="!collection.previewUrl"
+          :title="collection.previewUrl || '这个合集没有封面图'"
+          @click="copyDirectUrl(collection.previewUrl, '封面直链')"
+        >
+          <Icon name="copy" :size="13" /> 复制封面直链
         </button>
         <button class="btn btn-ghost btn-sm" @click="openInBrowser(collection.id)">
           <Icon name="external" :size="14" /> 使用浏览器打开
