@@ -166,7 +166,7 @@ function plainText(raw: string): string {
 
 /**
  * **原文**简介：优先读这个 MOD 自己 `meta.json` 里的 `description`，没有再退到
- * 列表那份（库级 `mods.json` 的 `workshopDescription`）。
+ * 列表那份（`ModEntry.workshopDescription`，来自扫描）。
  *
  * 两份简介是分开存的：`description` 是接口原文，`desc` 是工坊简体中文网页上抓的。
  * 以前这里只读库级那份，而下载收尾并不写库级简介 → 自建库里的新 MOD 切到

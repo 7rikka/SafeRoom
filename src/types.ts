@@ -24,7 +24,7 @@ export interface ModEntry {
   fileName: string;
   absPath: string;
   title: string;
-  /** 用户自定义名称（库内 mods.json） */
+  /** 用户自定义名称（存在 MOD 自己的 meta.json 里） */
   customTitle: string | null;
   /** 工坊来源 id */
   workshopId: string | null;

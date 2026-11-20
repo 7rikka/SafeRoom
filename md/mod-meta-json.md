@@ -2,7 +2,7 @@
 
 每个按文件夹存放的 MOD 旁边会有一份 `meta.json`，记的是**这个 MOD 自己的来源信息**。
 它跟文件放在一起，所以把整个文件夹搬到另一个库、或者库目录换位置，工坊 id、标题、标签、
-封面都还在 —— 这正是库级 [`mods.json`](./mods-json.md) 做不到的。
+封面都还在。库级那份 [`order.json`](./order-json.md) 只剩加载顺序。
 
 ```
 I:\MOD\1086464333\
@@ -26,11 +26,16 @@ I:\MOD\1086464333\
 | 字段 | 类型 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `workshopId` | `string \| null` | `null` | 工坊物品 id。本地 MOD 为 `null`。有它 → 列表显示 WORKSHOP 徽章、能回链工坊页；自建库里目录名不是 id 时，这是唯一的来源线索 |
-| `title` | `string \| null` | `null` | 工坊上的**原始标题**（不是用户改的名）。vpk 里不一定有 addoninfo，光看文件名认不出是哪个 MOD。界面「名称」列的副标题与工坊标识靠它 |
+| `customTitle` | `string \| null` | `null` | 用户改的名字（「重命名」写的）。空表示仍用 addoninfo / 工坊标题。跟着文件夹走，换库换机器都还在；平铺的 vpk 没有这份文件，所以那边不支持改名 |
+| `title` | `string \| null` | `null` | 工坊上的**原文标题**（接口给什么语言就是什么语言，多数作者写英文）。vpk 里不一定有 addoninfo，光看文件名认不出是哪个 MOD |
+| `cnTitle` | `string \| null` | `null` | 工坊**网页**上的中文标题（`workshopItemTitle`）。接口不带本地化标题，中文只在 HTML 里。`null` = 还没抓过；空串 = 抓过、页面没有中文（当「补过」的标记，`finish_entry` 不把空串当标题）；非空直接用 |
 | `author` | `string \| null` | `null` | 作者 **SteamID64**（纯数字，如 `76561198006306928`），不是昵称。存 id 是因为昵称会改、会重名；界面显示的昵称由库内 `.saferoom/author-cache.json` 按 id 反查。早期版本这里写的是昵称，读取时按「不是纯数字就当昵称用」兼容 |
 | `authorName` | `string \| null` | `null` | 作者昵称的**快照**（接口当时返回的那份）。缓存没有这个 id 时用它兜底；界面优先用缓存（昵称可能已经改了） |
 | `publishedAt` | `number \| null` | `null` | 工坊发布时间，**毫秒**（接口给秒，取时 ×1000）。`0` 视作没有 |
-| `description` | `string \| null` | `null` | 工坊页简介全文（写入时不截断，读进界面时按 320 字截断）。**只在 addoninfo 没有简介时才用** |
+| `description` | `string \| null` | `null` | 工坊接口给的**原文简介**（写入时不截断，读进界面时按 320 字截断）。和下面的 `desc` 是两份东西，别互相覆盖 |
+| `desc` | `string \| null` | `null` | 工坊**网页**（简体中文）简介。详情面板显示的那段就是它，不联网 |
+| `descSegs` | `Seg[]` | `[]` | 上面那份简介的带链接分段版（`{ text, url? }`），空数组表示按 `desc` 平铺 |
+| `descAt` | `number \| null` | `null` | 抓这份中文简介的时间（毫秒），`mod_desc_refresh` 的「多久前抓的」靠它 |
 | `tags` | `string[]` | `[]` | 工坊标签，**英文原始值**（`Charger`、`Special Infected`…），界面按 `src/tags.ts` 翻中文。addoninfo 基本不填 `addonTags`，「标签」列只能靠这份；与 addoninfo 的标签合并去重（大小写不敏感） |
 | `cover` | `string \| null` | `null` | **封面文件名**（不是路径），默认 `addonimage.jpg`。老 MOD 的 VPK 里常常没有图，这时下载会把工坊缩略图存到 MOD 旁边，并存下真正落盘的名字（可能是 `addonimage.gif`，按图片魔数决定扩展名）。**列表缩略图只认这个字段指向的同目录文件**，为空就不显示——不再去解 VPK（一张 500ms，滚一下几十张） |
 | `addedAt` | `number \| null` | `null` | 下载/入库时间，毫秒 |
@@ -120,7 +125,9 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 | --- | --- | --- |
 | 下载完成（按文件夹存放时） | `downloads.rs` 收尾 | **整份重建**：一次写全 id / 标题 / 作者 id + 昵称快照 / 发布时间 / 简介 / 标签 / 封面 / `addedAt` / `sourceUrl` / 接口原样字段 / `workshopUpdated`；旧的 `sha1*` 三项因此被清空（内容确实换了，重新算才对） |
 | 打开详情面板 | `mod_workshop_refresh` | **补齐**：只在该 MOD 的 `filename` / `file_size` / `subscriptions` 有缺失时才请求一次接口，`read → fill_workshop → write`；已有值一律不覆盖，所以**同一个 MOD 只会联网一次** |
-| 启动后补工坊信息 | `mods_enrich` | **增量 merge**：`read → fill_workshop → write`（同一套补齐规则，绝不覆盖人工改过的值） |
+| 启动后补工坊信息 | `mods_backfill_titles` | **增量 merge**：`read → fill_workshop → write`（同一套补齐规则，绝不覆盖人工改过的值）；界面选「中文」时把 `cnTitle` 也当一项「缺」来判断 |
+| 展开合集补中文标题 | `mods_cn_titles_fill` | 只抓工坊网页那一份（不打接口），`cnTitle` 已有值（含空串标记）就跳过；抓到中文简介时顺手写 `desc` / `descSegs` / `descAt` |
+| 详情面板「重新获取」简介 | `mod_desc_refresh` | 抓网页，覆盖 `desc` 三项，并把网页标题写进 `cnTitle`（`title` 保持接口原文） |
 | 懒算 sha1 | `mods_sha1` | `read → 填 sha1 三项 → write`（其余字段原样保留） |
 | 右键「校验」 | `mod_verify` | **刷新**：`read → refresh_workshop（工坊说了算的字段直接盖，统计数字同步）→ 重算 sha1 → 解包记 files → write`。本地字段（`cover` / `addedAt` / `workshopUpdated` 基线）不动；发现新版时**不推进基线**，新版由下载器落盘后自己写 |
 
@@ -132,14 +139,22 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 - 三个订阅/收藏/访客数（`subscriptions` / `favorited` / `views`）是**抓取那一刻的快照**，不会自动刷新；
   在列表里右键「校验」会重新拉一遍接口并覆盖它们，详情面板的「工坊数据」那一段显示的就是这份值。
 
-## 四、三层信息的合并顺序
+## 四、两层信息的合并顺序
 
-一次扫描里，同一个字段可能三处都有，后一层在值非空时覆盖前一层：
+一次扫描里，同一个字段最多两处有，后一层在值非空时覆盖前一层：
 
 1. VPK 内的 `scripts/addoninfo.txt` → 标题、作者、版本、`addonTags`、简介
-2. **本文件 `meta.json`** → id / 标题 / 作者（仅当 addoninfo 空；`author` 是 id，显示前查库内作者缓存，
-   缓存没有才用 `authorName` 快照）/ 时间 / 简介（仅当 addoninfo 空）/ 标签（合并）/ 封面 / sha1 / 更新基线
-3. 库级 `mods.json` → 非空时覆盖上面两层（`customTitle` 只认那一层）
+2. **本文件 `meta.json`** → `customTitle` / id / 标题 / 作者（`author` 是 id，显示前查库内作者缓存，
+   缓存没有才用 `authorName` 快照）/ 时间 / 简介 / 标签（合并）/ 封面 / sha1 / 更新基线
+
+库级那份 `order.json` 只有顺序，不参与这里的覆盖——所以一个 MOD 的信息永远只在它自己这一个文件里。
+
+### 标题和简介各有两份
+
+`title` / `description` 是接口原文，`cnTitle` / `desc` 是工坊简体中文网页上抓的。两份都留着，
+界面按「设置 → 标题与简介语言」挑一套显示，缺一份就回落另一份（不会显示空白）。
+切换不重扫、不联网。`description` 和 `desc` **不要互相覆盖**——早期版本把网页那段中文直接写进
+`description`，结果「原文」模式下显示的其实是中文。
 
 > 作者名缓存自己的位置：`<库>/.saferoom/author-cache.json`（键是**物品 id**）。
 > 换库就换一份；第一次绑定某个库时，如果库内还没有这个文件，会把配置目录里的旧缓存抄过来
@@ -147,14 +162,13 @@ sha1 != null && sha1Size == 当前文件大小 && sha1Mtime == 当前修改时�
 
 ## 五、已知限制
 
-- **自定义名称（`customTitle`）与拆包分析（`analysis`）不在这里**，只在库级 `mods.json`。
-  把文件夹单独搬走，这两项会丢。
+- **游戏库不存这份文件**：`addons/xxx.vpk` 是平铺的，父目录就是库根（`workshop/` 也共用），
+  写进去等于全库共用一份。所以那边拆包分析每次打开详情重算、`sha1` 不缓存、不能改名。
 - `cover` 存的是文件名，不是路径，也不存图片本身：文件名搬动/改名后这个字段只会变成
   「猜得不对」，实际是否显示封面还看 `cover_path()` 找不找得到（它先认
   `addonimage.{jpg,jpeg,png,gif}`，再认 `<vpk 同名>.{jpg,jpeg,png}`），所以字段过期不会导致图片消失。
 - `tags` 存英文原文，中文翻译在代码里（`src/tags.ts`），这里改中文不会生效。
-- 游戏库不写这个文件，游戏库里 MOD 的来源信息只在库级 `mods.json`（以及库内作者缓存；
-  游戏库平铺时作者缓存仍写在该库的 `.saferoom` 里）。
+- 游戏库平铺时作者缓存仍写在该库的 `.saferoom` 里（`author-cache.json`）。
 
 ## 六、按最新标准重刷整个库
 

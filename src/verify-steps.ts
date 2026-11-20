@@ -71,7 +71,7 @@ export const VERIFY_STEPS: VerifyStepDef[] = [
 
 /** 最后一步不给人取消：算完不写盘，等于白跑一遍 */
 export const VERIFY_ALWAYS =
-  "全部走完才写 meta.json / mods.json；中途哪一步出错，磁盘上还是上一份记录，不会留半份。";
+  "全部走完才写 meta.json；中途哪一步出错，磁盘上还是上一份记录，不会留半份。";
 
 export function allSteps(): VerifySteps {
   return { workshop: true, version: true, cover: true, paths: true, sha1: true };

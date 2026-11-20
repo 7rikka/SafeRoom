@@ -234,7 +234,7 @@ const listFolders = computed(() => (activeFolder.value ? [] : folders.value));
 /**
  * 合集在加载顺序里的位次（0 起）：成员连续，取最靠前的那个 rank。
  *
- * 合集在 `mods.json` 里没有自己的一条记录，它占的位置就是成员占的那几个。
+ * 合集在 `order.json` 里没有自己的一条记录，它占的位置就是成员占的那几个。
  */
 function groupLoadRank(group: ModGroup): number | null {
   let min: number | null = null;

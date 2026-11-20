@@ -415,7 +415,7 @@ const showRank = computed(() => props.priorityMode);
  * 合集在加载顺序里的位次（0 起）。
  *
  * 合集成员在顺序表里是连续的，所以取成员里最靠前的那个 rank 就是整块的位置——
- * 合集在 `mods.json` 里没有自己的一条，它占的就是成员占的那几个位置。
+ * 合集在 `order.json` 里没有自己的一条，它占的就是成员占的那几个位置。
  */
 function groupLoadRank(group: ModGroup): number | null {
   let min: number | null = null;
