@@ -3,6 +3,8 @@ import { computed, ref, watch } from "vue";
 import GroupDetail from "./GroupDetail.vue";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
+import { useLibrary } from "@/composables/useLibrary";
+import { IMPORT_TAG, translateTag } from "@/tags";
 import { formatBytes } from "@/utils";
 import type { ModEntry, ModGroup } from "@/types";
 
@@ -40,6 +42,28 @@ const emit = defineEmits<{
 }>();
 
 const enabledCount = computed(() => props.members.filter((m) => m.enabled).length);
+
+const { tagLang, activeTags } = useLibrary();
+
+/**
+ * 标签：合集自己没有标签，这一列是成员标签的并集——和表格视图里的合集行、
+ * 以及单个 MOD 卡片同一套口径（`activeTags` 跟着设置里的「标签来源」走）。
+ *
+ * 去重按原始值、保持首次出现的顺序；「本地导入」是来源标记，不是内容标签，跳过。
+ * 卡片上只放前 3 个（和 ModCard 一致），悬停能看到全部。
+ */
+const unionTags = computed(() => {
+  const seen = new Set<string>();
+  const out: { raw: string; label: string }[] = [];
+  for (const mod of props.members) {
+    for (const raw of activeTags(mod)) {
+      if (raw === IMPORT_TAG || seen.has(raw)) continue;
+      seen.add(raw);
+      out.push({ raw, label: translateTag(raw, tagLang.value) });
+    }
+  }
+  return out;
+});
 
 /** 封面加载失败（工坊图挂了 / 没网）时退回图标，别在卡片上留一块空白 */
 const coverBroken = ref(false);
@@ -111,6 +135,12 @@ const allEnabled = computed(
           <span>工坊合集</span>
         </template>
       </span>
+      <!-- 标签跟在元信息下面，和 ModCard 的位置一致；卡片宽度不够就折行、超出裁掉 -->
+      <div v-if="unionTags.length" class="content-tags" :title="unionTags.map((t) => t.label).join('、')">
+        <span v-for="tag in unionTags.slice(0, 3)" :key="tag.raw" class="ctag" :title="tag.raw">
+          {{ tag.label }}
+        </span>
+      </div>
     </div>
   </article>
 
@@ -165,10 +195,11 @@ const allEnabled = computed(
   border-color: var(--accent);
 }
 
+/* 封面比例和 ModCard 的 .thumb 一致（16/9）：合集卡片和 MOD 卡片并排时，
+   封面高度不该一个撑满、一个按比例，看着像两种东西 */
 .thumb {
   position: relative;
-  flex: 1;
-  min-height: 96px;
+  aspect-ratio: 16 / 9;
   display: grid;
   place-items: center;
   background: var(--accent-soft);
@@ -297,6 +328,31 @@ const allEnabled = computed(
 
 .dot {
   opacity: 0.5;
+}
+
+/* 成员标签并集：样式照抄 ModCard 的 `.tags` / `.tag`（那边是 scoped，落不到这里，
+   所以类名换成 content-tags / ctag，别和封面角上那个「合集」徽章的 .tag 撞） */
+.content-tags {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  max-height: 20px;
+  overflow: hidden;
+}
+
+.ctag {
+  font-size: 10.5px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+
+/* 缩略图模式一行挤三四个卡，和 ModCard 一样干脆不显示标签 */
+.group-card.sm .content-tags {
+  display: none;
 }
 
 .group-detail-card {

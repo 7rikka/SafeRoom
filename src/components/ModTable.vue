@@ -838,6 +838,8 @@ function onFolderDrop(id: string, event: DragEvent) {
         :drop-target="dropIndex === slotOf(row.key) && dragIndex !== slotOf(row.key)"
         :drop-into="groupDropTarget === row.group.id"
         :picked-count="pickedCountOf(row.group)"
+        :tag-source="tagSource"
+        :tag-lang="tagLang"
         @pick-all="pickGroup(row.group, $event)"
         @drag="(phase, event) => onBlockDrag(row.group, phase, event)"
         @dropped="emit('group-drop', row.group, $event)"

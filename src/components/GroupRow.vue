@@ -4,6 +4,7 @@ import GroupDetail from "./GroupDetail.vue";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { formatBytes } from "@/utils";
+import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModEntry, ModGroup } from "@/types";
 
 /**
@@ -62,6 +63,15 @@ const props = defineProps<{
    * 数到几个就画成全选 / 半选，勾上就是把这几个文件一起加进 selected。
    */
   pickedCount?: number;
+  /**
+   * 标签用哪一套：工坊标签（作者勾的）还是内容标签（按包内目录算的）。
+   *
+   * 合集自己没标签，这一列是成员标签的并集，所以得跟 MOD 行走同一套口径，
+   * 否则用户在设置里一换，合集这边还是老样子。
+   */
+  tagSource?: "workshop" | "content";
+  /** 标签显示语言（中文 / 原文），和 MOD 行一致 */
+  tagLang?: "zh" | "en";
 }>();
 
 /** 合集内文件是否已全被勾上（勾选框的全选态） */
@@ -159,6 +169,28 @@ const stateText = computed(() => {
 
 /** 具体的分子分母只放在悬停提示里，别占着列宽 */
 const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 个文件已启用`);
+
+/**
+ * 合集行的标签 = 所有成员标签的并集（去重，保留第一次出现的顺序）。
+ *
+ * 合集本身没有标签——它是几个 VPK 的组合，能代表它的只有成员各自的分类。
+ * 「本地导入」照旧不在这儿显示：那是「从哪来的」，和 WORKSHOP 一起挂在名字后面。
+ * 去重按原始值，不按翻译后的文字：两套标签里的同义项（比如 `地图` 和 `Campaign`）
+ * 在后端就是两个值，硬合会丢信息。
+ */
+const unionTags = computed(() => {
+  const seen = new Set<string>();
+  const out: { raw: string; label: string }[] = [];
+  for (const mod of props.members) {
+    const source = props.tagSource === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
+    for (const raw of source) {
+      if (raw === IMPORT_TAG || seen.has(raw)) continue;
+      seen.add(raw);
+      out.push({ raw, label: translateTag(raw, props.tagLang ?? "zh") });
+    }
+  }
+  return out;
+});
 </script>
 
 <template>
@@ -231,7 +263,22 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
 
     <div class="cell col-size num">{{ formatBytes(totalBytes) }}</div>
     <div class="cell col-tags">
-      <span class="faint">—</span>
+      <div class="tag-wrap">
+        <span v-for="tag in unionTags.slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+          {{ tag.label }}
+        </span>
+        <span
+          v-if="unionTags.length > 2"
+          class="tag more"
+          :title="unionTags
+            .slice(2)
+            .map((t) => t.label)
+            .join('、')"
+        >
+          +{{ unionTags.length - 2 }}
+        </span>
+        <span v-if="!unionTags.length" class="faint">—</span>
+      </div>
     </div>
     <!-- 和 MOD 行同一套：文字 + 开关。文字说的是整个合集的状态（成员一律跟着走），
          不写「2/3 启用」那种计数——那是合集详情里的事 -->
@@ -594,6 +641,35 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
 }
 
 .faint {
+  color: var(--text-3);
+}
+
+/* 标签列：和 MOD 行（ModTable.vue）同一副样子。那边是 scoped 样式，落不到
+   子组件里，所以这里照抄一份——改一处记得改另一处。 */
+.tag-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tag {
+  flex: 0 1 auto;
+  max-width: 74px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.tag.more {
+  flex: 0 0 auto;
   color: var(--text-3);
 }
 
