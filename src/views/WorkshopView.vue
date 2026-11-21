@@ -242,6 +242,7 @@ function showView(snap: ParsedView) {
   picked.value = [...snap.picked];
   brokenCovers.value = [];
   lightbox.value = null;
+  coverOpen.value = false;
   error.value = null;
   menuOpen.value = false;
   input.value = snap.item
@@ -563,6 +564,8 @@ function bigUrl(s: Shot): string {
 
 /** 大图预览的当前下标；null 表示没打开。原来这里摆一张 16:9 大图，太占地方 */
 const lightbox = ref<number | null>(null);
+/** 合集封面点开看大图（132px 的方框里 cover 会裁掉两边） */
+const coverOpen = ref(false);
 const bigShots = computed(() => slides.value.map(bigUrl));
 
 /**
@@ -648,6 +651,11 @@ onUnmounted(() => {
 });
 
 /** 从「所属合集」直接跳过去解析，不用用户再复制一遍链接 */
+/** 合集子项 -> 单独解析那一件的工坊页（顶栏 ← 能回到合集） */
+function openChild(id: string) {
+  void resolve(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`);
+}
+
 function openCollection(id: string) {
   void resolve(`https://steamcommunity.com/workshop/filedetails/?id=${id}`);
 }
@@ -1058,6 +1066,15 @@ function openInSteam(id: string) {
       @change="lightbox = $event"
     />
 
+    <!-- 合集封面大图 -->
+    <ImageLightbox
+      v-if="coverOpen && collection?.previewUrl"
+      :urls="[collection.previewUrl]"
+      :index="0"
+      :alt="collection.title"
+      @close="coverOpen = false"
+    />
+
     <!-- 解析结果：封面 + 标题/简介 + 右栏统计，和合集卡片一套版式 -->
     <article v-if="item" class="item card">
       <div class="item-top">
@@ -1291,7 +1308,14 @@ function openInSteam(id: string) {
     <!-- 合集：本身不是文件，列子项、勾选后批量入队 -->
     <article v-else-if="collection" class="collection card">
       <div class="col-head">
-        <div class="col-cover-lg">
+        <!-- 132×132 的方框里 object-fit: cover 会裁掉两边，点开看整张 -->
+        <button
+          class="col-cover-lg"
+          :class="{ clickable: !!collection.previewUrl }"
+          type="button"
+          :title="collection.previewUrl ? '点击看大图' : ''"
+          @click="collection.previewUrl && (coverOpen = true)"
+        >
           <img
             v-if="collection.previewUrl && !brokenCovers.includes(collection.id)"
             :src="collection.previewUrl"
@@ -1300,7 +1324,7 @@ function openInSteam(id: string) {
           />
           <div v-else class="thumb-fallback"><Icon name="layers" :size="30" /></div>
           <span class="badge">合集</span>
-        </div>
+        </button>
         <div class="col-meta">
           <div class="item-head">
             <h2 class="title">{{ colTitle }}</h2>
@@ -1401,6 +1425,15 @@ function openInSteam(id: string) {
           </span>
           <span class="col-state" :title="itemState(it).hint">{{ itemState(it).text }}</span>
           <span class="col-size mono">{{ formatBytes(it.fileSize) }}</span>
+          <!-- 合集里一件件看：单独解析它自己的工坊页（←/→ 能回到合集） -->
+          <button
+            class="col-open icon-btn"
+            type="button"
+            title="单独解析这一件的工坊页"
+            @click.prevent.stop="openChild(it.id)"
+          >
+            <Icon name="external" :size="13" />
+          </button>
         </label>
       </div>
 
@@ -2501,10 +2534,21 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
   width: 132px;
   aspect-ratio: 1 / 1;
+  padding: 0;
   border-radius: 10px;
   overflow: hidden;
   background: var(--thumb-bg);
   border: 1px solid var(--border);
+  cursor: default;
+}
+
+/* 封面是 cover 裁切过的，能点开看整张才不至于误会成「图就这样」 */
+.col-cover-lg.clickable {
+  cursor: zoom-in;
+}
+
+.col-cover-lg.clickable:hover {
+  border-color: var(--accent-line);
 }
 
 .col-cover-lg img {
@@ -2658,6 +2702,20 @@ function openInSteam(id: string) {
 
 .col-row:hover {
   background: var(--fill-soft);
+}
+
+/* 行尾那个「单独打开这一件」的小按钮：别跟着整行的勾选块一起变样 */
+.col-open {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+}
+
+.col-open:hover {
+  background: var(--fill);
+  color: var(--text);
 }
 
 .col-row.picked {
