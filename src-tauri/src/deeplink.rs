@@ -418,7 +418,7 @@ fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
 
 /// 单个物品：进队列，标题和封面后台补。
 fn accept_item(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> {
-    let result = crate::downloads::quick_add(app, workshop_id, None, None, None);
+    let result = crate::downloads::quick_add(app, workshop_id, None, None, None, None);
     let notice = match result {
         Ok(outcome) => {
             let task = outcome.task;
@@ -479,6 +479,8 @@ fn accept_collection(
             None,
             Some(item.title.clone()),
             item.preview_url.clone(),
+            // 合集里每一项都有自己的 file_url，但合集接口不返回，这里仍按 id 解析
+            None,
         ) {
             Ok(outcome) if outcome.created => added += 1,
             Ok(_) => reused += 1,

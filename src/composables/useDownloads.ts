@@ -128,6 +128,8 @@ export function useDownloads() {
       libraryId?: string;
       title?: string;
       thumb?: string | null;
+      /** 详情页已经解析好的直链：入队后下载时就不必再解析一次 */
+      directUrl?: string | null;
     },
     // 合集一次入队十几条，逐条弹 toast 会糊满屏幕，调用方自己汇总提示
     options: { silent?: boolean } = {},

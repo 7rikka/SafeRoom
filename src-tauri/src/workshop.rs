@@ -4487,6 +4487,10 @@ pub fn download(
     pause: Option<&PauseFlag>,
     resume: &[u64],
     sub_dir: Option<&str>,
+    // 调用方手里已有的 CDN 直链（工坊详情页解析过的 `file_url`）。
+    // 有它就不必再打一次详情接口——那份接口返回的正是同一个 `file_url`。
+    // 链接过期时下面探测失败会重新解析一次，所以这里可以放心直接用。
+    known_url: Option<&str>,
 ) -> AppResult<DownloadOutcome> {
     let started = Instant::now();
     let library_id = library_id.unwrap_or("").to_string();
@@ -4548,18 +4552,25 @@ pub fn download(
     }
 
     // 2) CDN 直链 + 分块并发
+    //
+    // 详情页已经把 `file_url` 一起给我们了（`known_url`）：同一个接口的同一个字段，
+    // 再问一遍只是让用户多等一次往返。没带（深链 / 合集展开 / 更新下载）才去解析。
+    let known = known_url.filter(|u| u.starts_with("https://"));
     report(
         "resolving",
         None,
-        "正在获取直链…",
+        if known.is_some() { "准备下载…" } else { "正在获取直链…" },
         &ProgressSnapshot::default(),
     );
-    let (url, filename) = direct_url(id, settings)?.ok_or_else(|| {
-        AppError::other(format!(
-            "物品 {id} 没有可用的下载直链。可能是作者设了私有、物品已删除，\
-             或者 Steam 调整了接口。可以稍后重试，或先在浏览器里订阅它。"
-        ))
-    })?;
+    let (mut url, filename) = match known {
+        Some(url) => (url.to_string(), None),
+        None => direct_url(id, settings)?.ok_or_else(|| {
+            AppError::other(format!(
+                "物品 {id} 没有可用的下载直链。可能是作者设了私有、物品已删除，\
+                 或者 Steam 调整了接口。可以稍后重试，或先在浏览器里订阅它。"
+            ))
+        })?,
+    };
     check_cancel(cancel)?;
 
     // 合集在物品接口里同样是 result=1，但 `file_url` 指向的是它的封面图。
@@ -4588,7 +4599,27 @@ pub fn download(
                 .unwrap_or_default()
         ),
     );
-    let (agent, remote, cdn_ip) = probe_with_failover(proxy_url.as_deref(), pool.as_deref(), &url)?;
+    let (agent, remote, cdn_ip) =
+        match probe_with_failover(proxy_url.as_deref(), pool.as_deref(), &url) {
+            Ok(v) => v,
+            // 详情页带下来的直链可能已经过期（同一件内容换过 CDN 地址）。这时别直接把
+            // 「下载失败」甩给用户——重新解析一次，换成新地址再探测，多半就好了。
+            Err(err) if known.is_some() => {
+                report(
+                    "resolving",
+                    None,
+                    "直链已失效，重新解析…",
+                    &ProgressSnapshot::default(),
+                );
+                crate::logs::warn("download", format!("直链探测失败，重新解析：{err}"));
+                let Some((fresh, _)) = direct_url(id, settings)? else {
+                    return Err(err);
+                };
+                url = fresh;
+                probe_with_failover(proxy_url.as_deref(), pool.as_deref(), &url)?
+            }
+            Err(err) => return Err(err),
+        };
     if let Some(ip) = &cdn_ip {
         crate::logs::net("download", format!("CDN 节点：{ip}（优选）"));
     }

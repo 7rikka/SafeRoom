@@ -1575,6 +1575,7 @@ export const mockApi = {
     libraryId?: string;
     title?: string;
     thumb?: string | null;
+    directUrl?: string | null;
   }): Promise<EnqueueResult> {
     await delay(80);
     const lib = libraries.find((l) => l.id === (payloadIn.libraryId ?? activeId)) ?? currentLibrary();

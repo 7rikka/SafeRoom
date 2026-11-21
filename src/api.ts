@@ -1220,6 +1220,8 @@ export const api = {
     libraryId?: string;
     title?: string;
     thumb?: string | null;
+    /** 详情页已经解析好的 CDN 直链；带上就不必在下载时再问一次接口 */
+    directUrl?: string | null;
   }) =>
     call<EnqueueResult>(
       "download_add",
@@ -1228,6 +1230,7 @@ export const api = {
         libraryId: payload.libraryId ?? null,
         title: payload.title ?? null,
         thumb: payload.thumb ?? null,
+        directUrl: payload.directUrl ?? null,
       },
       () => mockApi.downloadAdd(payload),
     ),

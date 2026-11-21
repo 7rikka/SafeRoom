@@ -1132,6 +1132,8 @@ export interface DownloadTask {
   cdnIp?: string | null;
   /** 上面那个节点的归属地（中文国家 / 地区名）；查不到就是 null，只显示 IP */
   cdnGeo?: string | null;
+  /** 入队时从详情页带过来的 CDN 直链（有就不必再解析一次） */
+  directUrl?: string | null;
   files: string[];
   /**
    * 落盘的文件现在还在不在库里。

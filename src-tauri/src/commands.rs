@@ -1728,8 +1728,16 @@ pub fn download_add(
     library_id: Option<String>,
     title: Option<String>,
     thumb: Option<String>,
+    direct_url: Option<String>,
 ) -> AppResult<downloads::EnqueueResult> {
-    downloads::quick_add(&app, &workshop_id, library_id.as_deref(), title, thumb)
+    downloads::quick_add(
+        &app,
+        &workshop_id,
+        library_id.as_deref(),
+        title,
+        thumb,
+        direct_url,
+    )
 }
 
 /// 把一个工坊合集当作「合集」整体下载。

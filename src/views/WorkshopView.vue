@@ -754,6 +754,8 @@ async function enqueue() {
     libraryId,
     title: target.title,
     thumb: target.previewUrl,
+    // 详情页刚解析过直链，直接带进队列：下载时不必再问一次接口
+    directUrl: target.fileUrl,
   });
   if (!added) return;
 

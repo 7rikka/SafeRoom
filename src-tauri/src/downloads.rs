@@ -57,11 +57,17 @@ pub struct DownloadTask {
     #[serde(default)]
     pub cdn_ip: Option<String>,
     /// 上面那个节点的归属地（中文国家 / 地区名，`None` = 当时没查到）。
-    ///
     /// 跟着 `cdn_ip` 一起落进记录：卡片上「节点 美国 · 23.62.100.204」比一串
     /// 数字好认。归属地只在测速缓存里，下载完缓存过期了也还能显示当时那个。
     #[serde(default)]
     pub cdn_geo: Option<String>,
+    /// 入队时从工坊详情页带过来的 CDN 直链。
+    ///
+    /// 详情页本来就已经解析过一次 `file_url`，下载时再调一次接口纯属白等两秒。
+    /// 带上它就直接开始探测；链接过期（UGC 换了 CDN 地址）时下载那边会重新解析。
+    /// 深链、清单批量、更新下载这些拿不到详情的入口留 `None`，行为不变。
+    #[serde(default)]
+    pub direct_url: Option<String>,
     pub files: Vec<String>,
     /// 落盘的文件现在还在不在库里。
     ///
@@ -146,6 +152,7 @@ impl DownloadTask {
             proxy: None,
             cdn_ip: None,
             cdn_geo: None,
+            direct_url: None,
             files: Vec::new(),
             files_present: true,
             error: None,
@@ -1016,6 +1023,7 @@ pub fn quick_add(
     library_id: Option<&str>,
     title: Option<String>,
     thumb: Option<String>,
+    direct_url: Option<String>,
 ) -> AppResult<EnqueueResult> {
     let state = app.state::<AppState>();
     let settings = state.settings()?;
@@ -1028,6 +1036,10 @@ pub fn quick_add(
     }
     if let Some(thumb) = thumb.filter(|t| !t.is_empty()) {
         task.thumb = Some(thumb);
+    }
+    // 详情页已经解析过的直链：这次下载就不必再问一遍 Steam 接口
+    if let Some(url) = direct_url.filter(|u| u.starts_with("https://")) {
+        task.direct_url = Some(url);
     }
 
     enqueue(app, task)
@@ -1434,6 +1446,8 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             Some(&pause),
             &task.resume,
             sub_dir,
+            // 详情页解析过一次的直链：有就直接用，省掉一次接口往返
+            task.direct_url.as_deref(),
         )?;
 
         // 暂停：文件还是半成品，元数据/入库都留到真正下完再做
