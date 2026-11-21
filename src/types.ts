@@ -237,29 +237,11 @@ export interface ModList {
 }
 
 /**
- * 库里的虚拟文件夹（`.saferoom/folders.json`）。
- *
- * 只是分组标签：不移动、不复制 vpk。游戏库是 `left4dead2/addons`，
- * 引擎只扫根目录和 `workshop/`，真建子目录会让 MOD 静默失效。
- */
-export interface ModFolder {
-  id: string;
-  name: string;
-  createdAt: number;
-}
-
-export interface FoldersFile {
-  version: number;
-  folders: ModFolder[];
-  /** 归一化 fileName（小写正斜杠）→ folderId；没有键就是「在根目录」 */
-  assign: Record<string, string>;
-}
-
-/**
  * 库里的「合集」（`.saferoom/groups.json`）。
  *
- * 和文件夹不是一回事：文件夹只是分类标签，合集是「几个 VPK 合起来才算一个 MOD」
- * ——分包地图就是典型，拆开单独加载缺关卡，必须一起启用、一起装、一起进清单。
+ * 合集是「几个 VPK 合起来才算一个 MOD」——分包地图就是典型，拆开单独加载缺关卡，
+ * 必须一起启用、一起装、一起进清单。它和普通 MOD 是**数据层**的差别，不是分类标签：
+ * 成员会从根列表里摘走，只在合集行里出现。
  */
 export interface ModGroup {
   id: string;

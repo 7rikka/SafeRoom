@@ -14,7 +14,6 @@ import type {
   DownloadStrategy,
   DroppedFile,
   EnqueueResult,
-  FoldersFile,
   GroupsFile,
   ImportReport,
   GameLocation,
@@ -297,13 +296,6 @@ let settings: Settings = {
 };
 
 const delay = (ms = 320) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** 演示用的清单（只在浏览器 mock 模式里有） */
-let mockFolders: FoldersFile = {
-  version: 1,
-  folders: [{ id: "f1", name: "常用", createdAt: now - 5 * DAY }],
-  assign: { "hard_rain.vpk": "f1" },
-};
 
 let mockGroups: GroupsFile = {
   version: 1,
@@ -971,58 +963,6 @@ export const mockApi = {
       errors: [],
       mode,
     };
-  },
-
-  async foldersLoad(): Promise<FoldersFile> {
-    await delay(40);
-    return mockFolders;
-  },
-
-  async folderCreate(name: string): Promise<FoldersFile> {
-    await delay(60);
-    mockFolders = {
-      ...mockFolders,
-      folders: [
-        ...mockFolders.folders,
-        { id: `f${Date.now()}`, name: name.trim(), createdAt: Date.now() },
-      ],
-    };
-    return mockFolders;
-  },
-
-  async folderRename(id: string, name: string): Promise<FoldersFile> {
-    await delay(50);
-    mockFolders = {
-      ...mockFolders,
-      folders: mockFolders.folders.map((f) => (f.id === id ? { ...f, name: name.trim() } : f)),
-    };
-    return mockFolders;
-  },
-
-  async folderDelete(id: string): Promise<FoldersFile> {
-    await delay(50);
-    const assign: Record<string, string> = {};
-    for (const [file, folder] of Object.entries(mockFolders.assign)) {
-      if (folder !== id) assign[file] = folder;
-    }
-    mockFolders = {
-      ...mockFolders,
-      folders: mockFolders.folders.filter((f) => f.id !== id),
-      assign,
-    };
-    return mockFolders;
-  },
-
-  async assignFolder(files: string[], folderId: string | null): Promise<FoldersFile> {
-    await delay(50);
-    const assign = { ...mockFolders.assign };
-    for (const file of files) {
-      const key = file.replace(/\\/g, "/").toLowerCase();
-      if (folderId) assign[key] = folderId;
-      else delete assign[key];
-    }
-    mockFolders = { ...mockFolders, assign };
-    return mockFolders;
   },
 
   async checkUpdates(_files?: string[] | null): Promise<ModUpdate[]> {

@@ -270,6 +270,25 @@ impl LibraryContext {
     }
 }
 
+/// 已下线功能遗留在库内 `.saferoom/` 的状态文件，见到就删。
+///
+/// 「文件夹分类」整块移除了，`folders.json` 现在没有任何代码读它；留着只会在状态目录里
+/// 冒充有效配置（用户以为是当前分组，其实早就不生效）。这里只在打开库时清一次，
+/// 删掉之后就不再出现，删失败也只记一条 warn，不影响开库。
+fn purge_stale_state(state: &Path) {
+    const STALE: [&str; 1] = ["folders.json"];
+    for name in STALE {
+        let path = state.join(name);
+        if !path.exists() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::logs::info("library", format!("已清理废弃状态文件：{name}")),
+            Err(e) => crate::logs::warn("library", format!("清理废弃状态文件 {name} 失败：{e}")),
+        }
+    }
+}
+
 /// 打开指定库（`id` 为空时用当前库）。
 pub fn open(settings: &Settings, id: Option<&str>) -> AppResult<LibraryContext> {
     let entry = match id {
@@ -304,7 +323,9 @@ pub fn open(settings: &Settings, id: Option<&str>) -> AppResult<LibraryContext> 
 
     // 作者缓存跟着库走：打开哪个库就把缓存指到它的 `.saferoom`。
     // 扫库、下载、解析工坊都会走这里，所以不用每个命令各自记一遍。
-    crate::authors::bind(&crate::mods_meta::state_dir(&mods_dir));
+    let state = crate::mods_meta::state_dir(&mods_dir);
+    purge_stale_state(&state);
+    crate::authors::bind(&state);
 
     Ok(LibraryContext {
         entry,

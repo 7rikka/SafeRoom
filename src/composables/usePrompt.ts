@@ -4,7 +4,7 @@ import { ref } from "vue";
  * 应用内文本输入框（替代 `window.prompt`）。
  *
  * WebView2 里 `window.prompt` 和 `confirm` 一样：不弹窗、直接返回空值，
- * 所以凡是需要用户输入一个名字的地方（新建文件夹 / 重命名）都走这里。
+ * 所以凡是需要用户输入一个名字的地方（重命名 / 给合集起名 / 清单名）都走这里。
  */
 
 export interface PromptOptions {

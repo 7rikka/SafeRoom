@@ -4,7 +4,6 @@ import { api, IS_TAURI, setDebugTrace, toMessage } from "@/api";
 import type {
   DownloadStrategy,
   FilterKey,
-  FoldersFile,
   GroupsFile,
   ModGroup,
   GameLocation,
@@ -12,7 +11,6 @@ import type {
   Library,
   LibraryPayload,
   ModEntry,
-  ModFolder,
   ScanResult,
   ServerFilters,
   Settings,
@@ -105,11 +103,7 @@ const serverRegion = ref("asia");
 const serverPageSize = ref(200);
 const startView = ref<string>("home");
 
-/** 库内虚拟文件夹（分组）：只是标签，不移动任何文件 */
-const folders = ref<ModFolder[]>([]);
 const groups = ref<ModGroup[]>([]);
-/** 归一化 fileName → folderId；没有键就是「在根目录」 */
-const folderAssign = ref<Record<string, string>>({});
 
 /**
  * 自建库 —— 界面上所有「MOD 库」列表都用这一份。
@@ -375,8 +369,7 @@ export function useLibrary() {
       if (target && result.libraryId !== target) return;
       mods.value = result.mods;
       warnings.value = result.warnings;
-      // 分组是库内另一份文件，失败不该挡住列表：扫完顺手读一次
-      void loadFolders(result.libraryId);
+      // 合集是库内另一份文件，失败不该挡住列表：扫完顺手读一次
       void loadGroups(result.libraryId);
       lastScan.value = result;
       activeId.value = result.libraryId;
@@ -580,11 +573,11 @@ export function useLibrary() {
    */
   function pruneEmptyGroups(gone: string[], remaining: ModEntry[]) {
     if (!groups.value.length) return;
-    const dropped = new Set(gone.map(folderKey));
-    const alive = new Set(remaining.map((m) => folderKey(m.fileName)));
+    const dropped = new Set(gone.map(fileKey));
+    const alive = new Set(remaining.map((m) => fileKey(m.fileName)));
     groups.value = groups.value.filter((group) =>
       group.members.some((file) => {
-        const k = folderKey(file);
+        const k = fileKey(file);
         return !dropped.has(k) && alive.has(k);
       }),
     );
@@ -1150,94 +1143,16 @@ export function useLibrary() {
     }
   }
 
-  /* ---------------- 库内文件夹（虚拟分组） ---------------- */
-
   /** 与后端一致的比对键：正斜杠 + 小写 */
-  function folderKey(fileName: string): string {
+  function fileKey(fileName: string): string {
     return fileName.replace(/\\/g, "/").toLowerCase();
-  }
-
-  function applyFolders(next: FoldersFile) {
-    folders.value = next.folders;
-    folderAssign.value = next.assign;
-  }
-
-  async function loadFolders(libraryId?: string | null) {
-    try {
-      applyFolders(await api.foldersLoad(libraryId ?? activeId.value));
-    } catch {
-      // 读不到就当没有分组，绝不能因此让库列表报错
-      folders.value = [];
-      folderAssign.value = {};
-    }
-  }
-
-  /** 某个 MOD 属于哪个文件夹；null = 根目录 */
-  function folderIdOf(fileName: string): string | null {
-    return folderAssign.value[folderKey(fileName)] ?? null;
-  }
-
-  /** 新建文件夹；成功时返回它，调用方可以直接往里塞 MOD */
-  async function createFolder(name: string): Promise<ModFolder | null> {
-    try {
-      const next = await api.folderCreate(activeId.value, name);
-      applyFolders(next);
-      // 后端是追加写入，最后一个就是刚建的那个
-      const created = next.folders[next.folders.length - 1] ?? null;
-      toast.success(`已新建文件夹「${name.trim()}」`);
-      return created;
-    } catch (err) {
-      toast.error(toMessage(err));
-      return null;
-    }
-  }
-
-  async function renameFolder(id: string, name: string) {
-    try {
-      applyFolders(await api.folderRename(activeId.value, id, name));
-      return true;
-    } catch (err) {
-      toast.error(toMessage(err));
-      return false;
-    }
-  }
-
-  async function deleteFolder(id: string) {
-    try {
-      applyFolders(await api.folderDelete(activeId.value, id));
-      toast.success("文件夹已删除，里面的 MOD 回到根目录（文件没动）");
-      return true;
-    } catch (err) {
-      toast.error(toMessage(err));
-      return false;
-    }
-  }
-
-  /** 批量移动：`folderId` 为 null 表示移回根目录 */
-  async function assignFolder(files: string[], folderId: string | null) {
-    if (!files.length) return 0;
-    try {
-      const before = folderAssign.value;
-      const next = await api.assignFolder(activeId.value, files, folderId);
-      applyFolders(next);
-      const moved = files.filter((f) => (before[folderKey(f)] ?? null) !== folderId).length;
-      if (moved > 0) {
-        const name = folderId ? folders.value.find((f) => f.id === folderId)?.name : null;
-        toast.success(name ? `已把 ${moved} 个 MOD 移到「${name}」` : `已把 ${moved} 个 MOD 移回根目录`);
-      }
-      return moved;
-    } catch (err) {
-      toast.error(toMessage(err));
-      return 0;
-    }
   }
 
   /* ---------------- 库内「合集」（几个 VPK 合起来才算一个 MOD） ---------------- */
 
   /**
-   * 合集和文件夹刻意分成两套数据：文件夹是分类标签，合集是「必须一起用」的整体。
-   * 界面上两者并列（顶部各一条），但归属互不影响——一个 MOD 可以在「地图」
-   * 文件夹里，同时属于「死亡中心（3 部分）」这个合集。
+   * 合集是「必须一起用」的整体，不是分类标签：成员会从根列表里摘走，
+   * 只在合集行展开后的明细里出现（仍然可单独启停、单独进清单）。
    */
   async function loadGroups(libraryId?: string | null) {
     try {
@@ -1254,9 +1169,9 @@ export function useLibrary() {
 
   /** 某个 MOD 属于哪个合集；null = 没归合集 */
   function groupIdOf(fileName: string): string | null {
-    const k = folderKey(fileName);
+    const k = fileKey(fileName);
     for (const group of groups.value) {
-      if (group.members.some((m) => folderKey(m) === k)) return group.id;
+      if (group.members.some((m) => fileKey(m) === k)) return group.id;
     }
     return null;
   }
@@ -1530,15 +1445,7 @@ export function useLibrary() {
     serverRegion,
     serverPageSize,
     startView,
-    folders,
     groups,
-    folderAssign,
-    folderIdOf,
-    loadFolders,
-    createFolder,
-    renameFolder,
-    deleteFolder,
-    assignFolder,
     loadGroups,
     groupIdOf,
     createGroup,

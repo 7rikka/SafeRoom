@@ -6,7 +6,7 @@
 
 - 位置：`<库目录>/.saferoom/order.json`
 - 代码：`src-tauri/src/mods_meta.rs`（结构 `OrderFile`，读写 `OrderStore`）
-- 目录：`<库目录>/.saferoom/` 还放 `state.json`（自建库启停）、`folders.json`（虚拟分组）、
+- 目录：`<库目录>/.saferoom/` 还放 `state.json`（自建库启停）、
   `lists.json`（MOD 清单）、`groups.json`（多 VPK 组）、`author-cache.json`（作者昵称）、
   `path-index.json`（冲突检测的路径索引）、`scan-cache.json`（扫描缓存）。
   旧版本用的是 `.l4d2mm`，`state_dir()` 会整目录改名迁移一次，改不动就继续用旧目录名。

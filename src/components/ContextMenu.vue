@@ -17,7 +17,7 @@ const props = defineProps<{
   x: number;
   y: number;
   items: ContextMenuItem[];
-  /** 子菜单标题（例如「移动到文件夹」列表为空时的占位） */
+  /** 子菜单为空时的占位标题 */
   emptyHint?: string;
 }>();
 
@@ -94,7 +94,7 @@ function openSubmenu(item: ContextMenuItem, event: MouseEvent) {
 function pick(item: ContextMenuItem) {
   if (item.divider || item.disabled) return;
   if (item.children?.length) return;
-  // 先关菜单再干活：有些 action 会当场弹对话框（新建文件夹、重命名…），
+  // 先关菜单再干活：有些 action 会当场弹对话框（重命名、建合集…），
   // 等它 resolve 才关的话菜单会一直挂在对话框后面。原生菜单也是点完就消失。
   emit("close");
   void Promise.resolve(item.action?.()).catch((err) => {

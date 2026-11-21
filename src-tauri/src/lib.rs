@@ -9,7 +9,6 @@ mod update;
 mod deeplink;
 mod downloads;
 mod error;
-mod folders;
 mod groups;
 mod import;
 mod l4d2;
@@ -289,11 +288,6 @@ pub fn run_with(initial: Option<String>) {
             commands::net_cost,
             commands::metered_guard_set,
             commands::lists_load,
-            commands::folders_load,
-            commands::folder_create,
-            commands::folder_rename,
-            commands::folder_delete,
-            commands::mods_assign_folder,
             commands::groups_load,
             commands::group_create,
             commands::group_rename,

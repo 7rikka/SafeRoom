@@ -8,7 +8,6 @@ use trash;
 use crate::debug_window;
 use crate::downloads;
 use crate::error::{AppError, AppResult};
-use crate::folders;
 use crate::groups;
 use crate::import;
 use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
@@ -2157,94 +2156,6 @@ pub fn proxy_detect() -> Option<String> {
     workshop::system_proxy()
 }
 
-/* ---------------- MOD 库文件夹（虚拟分组） ---------------- */
-
-/// 读取库里的文件夹与归属关系。
-#[tauri::command]
-pub fn folders_load(
-    state: State<'_, AppState>,
-    library_id: Option<String>,
-) -> AppResult<folders::FoldersFile> {
-    let settings = state.settings()?;
-    let ctx = libraries::open(&settings, library_id.as_deref())?;
-    Ok(folders::FolderStore::load(&ctx.mods_dir).snapshot())
-}
-
-/// 新建文件夹。返回整份结构，前端直接覆盖，不用自己拼增量。
-#[tauri::command]
-pub fn folder_create(
-    state: State<'_, AppState>,
-    library_id: Option<String>,
-    name: String,
-) -> AppResult<folders::FoldersFile> {
-    let settings = state.settings()?;
-    let ctx = libraries::open(&settings, library_id.as_deref())?;
-    let mut store = folders::FolderStore::load(&ctx.mods_dir);
-    let created = store.create(&name)?;
-    store.save()?;
-    logs::cmd("folders", format!("新建文件夹《{}》", created.name));
-    Ok(store.snapshot())
-}
-
-#[tauri::command]
-pub fn folder_rename(
-    state: State<'_, AppState>,
-    library_id: Option<String>,
-    id: String,
-    name: String,
-) -> AppResult<folders::FoldersFile> {
-    let settings = state.settings()?;
-    let ctx = libraries::open(&settings, library_id.as_deref())?;
-    let mut store = folders::FolderStore::load(&ctx.mods_dir);
-    store.rename(&id, &name)?;
-    store.save()?;
-    Ok(store.snapshot())
-}
-
-/// 删文件夹：只清归属，库里的 vpk 一个都不动。
-#[tauri::command]
-pub fn folder_delete(
-    state: State<'_, AppState>,
-    library_id: Option<String>,
-    id: String,
-) -> AppResult<folders::FoldersFile> {
-    let settings = state.settings()?;
-    let ctx = libraries::open(&settings, library_id.as_deref())?;
-    let mut store = folders::FolderStore::load(&ctx.mods_dir);
-    let released = store.remove(&id)?;
-    store.save()?;
-    logs::cmd(
-        "folders",
-        format!("删除文件夹 {id}，{released} 个 MOD 回到根目录（文件未删除）"),
-    );
-    Ok(store.snapshot())
-}
-
-/// 把一批 MOD 放进某个文件夹；`folder_id` 为 `None` 表示移回根目录。
-#[tauri::command]
-pub fn mods_assign_folder(
-    state: State<'_, AppState>,
-    library_id: Option<String>,
-    files: Vec<String>,
-    folder_id: Option<String>,
-) -> AppResult<folders::FoldersFile> {
-    let settings = state.settings()?;
-    let ctx = libraries::open(&settings, library_id.as_deref())?;
-    let mut store = folders::FolderStore::load(&ctx.mods_dir);
-    let changed = store.assign(&files, folder_id.as_deref())?;
-    if changed > 0 {
-        store.save()?;
-        logs::cmd(
-            "folders",
-            match folder_id {
-                Some(id) => format!("{changed} 个 MOD 移入文件夹 {id}"),
-                None => format!("{changed} 个 MOD 移回根目录"),
-            },
-        );
-    }
-    Ok(store.snapshot())
-}
-
 /* ---------------- MOD 版本 / 检查更新 ---------------- */
 
 /// 一个 MOD 的更新检查结果
@@ -2943,13 +2854,7 @@ pub fn mod_delete(
     let touched = lists.remove_mod_everywhere(&file_name);
     lists.save()?;
 
-    // 第五步：清掉文件夹归属（文件没了还挂着分组就是悬空引用）
-    let mut folders = folders::FolderStore::load(&ctx.mods_dir);
-    if folders.forget(&file_name) {
-        let _ = folders.save();
-    }
-
-    // 第六步：把它从合集里摘掉。分包地图少了某一 Part 整个合集已经不完整了，但合集本身
+    // 第五步：把它从合集里摘掉。分包地图少了某一 Part 整个合集已经不完整了，但合集本身
     // 只要还有别的成员就留着——用户自己决定是补下那个文件还是解散（全摘空才自动解散）
     let mut groups = groups::GroupStore::load(&ctx.mods_dir);
     groups.forget(&file_name);
@@ -3062,20 +2967,15 @@ pub fn mod_delete_many(
 
         let mut order = ctx.order_store();
         let mut lists = lists::ListStore::load(&ctx.mods_dir);
-        let mut folders = folders::FolderStore::load(&ctx.mods_dir);
         let mut groups = groups::GroupStore::load(&ctx.mods_dir);
         let mut touched = 0usize;
         for file in &deleted {
             order.remove(file);
             touched += lists.remove_mod_everywhere(file);
-            folders.forget(file);
             groups.forget(file);
         }
         order.save()?;
         lists.save()?;
-        if let Err(e) = folders.save() {
-            logs::warn("mods", format!("批量删除后清理文件夹归属失败：{e}"));
-        }
         if let Err(e) = groups.save() {
             logs::warn("groups", format!("批量删除后清理合集归属失败：{e}"));
         }
@@ -3566,13 +3466,6 @@ pub fn debug_caches(app: AppHandle, state: State<'_, AppState>) -> AppResult<Cac
         "清单本身和清单里的条目",
         lib_state.as_ref().map(|d| d.join("lists.json")),
         &["lists"],
-    );
-    probe(
-        "folders",
-        "分组",
-        "虚拟分组（不建子目录，只记归属）",
-        lib_state.as_ref().map(|d| d.join("folders.json")),
-        &["folders"],
     );
     probe(
         "groups",

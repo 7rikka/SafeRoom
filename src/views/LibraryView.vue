@@ -5,7 +5,6 @@ import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
 import ModCard from "@/components/ModCard.vue";
 import ModTable from "@/components/ModTable.vue";
-import FolderCard from "@/components/FolderCard.vue";
 import ModListsDialog from "@/components/ModListsDialog.vue";
 import UpdateModsDialog from "@/components/UpdateModsDialog.vue";
 import GroupCard from "@/components/GroupCard.vue";
@@ -19,7 +18,7 @@ import { ask } from "@/composables/useConfirm";
 import { promptText } from "@/composables/usePrompt";
 import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
-import type { FilterKey, ListItem, ModEntry, ModFolder, ModGroup, ModList, ModUpdate } from "@/types";
+import type { FilterKey, ListItem, ModEntry, ModGroup, ModList, ModUpdate } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
 const emit = defineEmits<{
@@ -67,12 +66,6 @@ const {
   setTagFilter,
   displayTitle,
   toggle,
-  folders,
-  folderIdOf,
-  createFolder,
-  renameFolder,
-  deleteFolder,
-  assignFolder,
   groups,
   groupIdOf,
   createGroup,
@@ -116,17 +109,10 @@ async function checkConflicts() {
   await detectConflicts({ libraryId: lib.id });
 }
 
-/* ---------------- 库内文件夹（虚拟分组） ---------------- */
-
-/** 当前正在看的文件夹；null = 全部（含根目录） */
-const activeFolder = ref<string | null>(null);
 /** 多选：右键菜单、拖拽都作用于这一批 */
 const selected = ref<string[]>([]);
 /** 右键菜单内容（null = 不显示） */
 const menu = ref<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
-/** 拖拽经过哪个文件夹（"root" = 根目录区），用于高亮落点 */
-const DROP_ROOT = "root";
-const dropKey = ref<string | null>(null);
 const DRAG_TYPE = "application/x-saferoom-mods";
 
 const lists = ref<ModList[]>([]);
@@ -161,11 +147,9 @@ watch(
     // 换库（删库后新建也算）时，上一份状态一律作废：
     // - `selected` 存的是文件名，新库里根本没有这些文件，留着只会让工具栏显示
     //   「检查选中 4930 个」而列表是空的；
-    // - `activeFolder` 是**上一个库**的文件夹 id，新库里不存在，留着会把列表筛空；
     // - 右键菜单、合集展开、加载顺序编辑态、SHA1 缓存、更新检查结果，全是上一份
     //   列表的快照，新库里要么没有对应条目，要么同名文件对不上，留着只会骗人。
     selected.value = [];
-    activeFolder.value = null;
     menu.value = null;
     expandedGroups.value = [];
     sha1Map.value = {};
@@ -177,59 +161,13 @@ watch(
   },
 );
 
-/** 每个文件夹有几个 MOD（按整库算，不受搜索/筛选影响，数字才稳定） */
-const folderCounts = computed<Record<string, number>>(() => {
-  const map: Record<string, number> = {};
-  for (const mod of mods.value) {
-    const id = folderIdOf(mod.fileName);
-    if (id) map[id] = (map[id] ?? 0) + 1;
-  }
-  return map;
-});
-
-const activeFolderName = computed(
-  () => folders.value.find((f) => f.id === activeFolder.value)?.name ?? null,
-);
-
-/** 既没进文件夹、也没进合集的 MOD 数（顶部分类条的「未归类」计数） */
-const looseCount = computed(
-  () =>
-    mods.value.filter((m) => !folderIdOf(m.fileName) && !groupIdOf(m.fileName)).length,
-);
-
-/** 每个文件夹里 MOD 的总大小（和计数一样按整库算，不受当前筛选影响） */
-const folderSizes = computed<Record<string, number>>(() => {
-  const map: Record<string, number> = {};
-  for (const mod of mods.value) {
-    const id = folderIdOf(mod.fileName);
-    if (id) map[id] = (map[id] ?? 0) + (mod.sizeBytes || 0);
-  }
-  return map;
-});
-
 /**
- * 在搜索/标签/启停筛选之上再叠一层文件夹过滤。
+ * 列表里只画「不属于任何合集」的 MOD。
  *
- * 归进文件夹的 MOD 不再出现在根视图里：一个 MOD 只在一处出现，拖进去就从当前
- * 列表里消失、要看去文件夹里看。否则同一份 MOD 在「未归类」和文件夹里都列一遍，
- * 分类本身就没有意义了。
+ * 一个文件只在一处出现：进了合集就从根列表里消失，成员在合集行展开后的明细里看
+ * （仍然可点开详情、可单独启停）。列表里再来一份只会让人以为它们是独立的 MOD。
  */
-const shownMods = computed(() => {
-  const list = visibleMods.value;
-  if (activeFolder.value) return list.filter((m) => folderIdOf(m.fileName) === activeFolder.value);
-  // 根视图摘掉「归进文件夹的」和「属于某个合集的」：一个文件只在一处出现，
-  // 拖进文件夹/合集里就从列表里消失。合集的成员在合集行展开后的明细里看（仍然是
-  // 可点开详情、可单独启停的），列表里再来一份只会让人以为它们是独立的 MOD。
-  return list.filter((m) => !folderIdOf(m.fileName) && !groupIdOf(m.fileName));
-});
-
-function openFolder(id: string | null) {
-  activeFolder.value = id;
-  selected.value = [];
-}
-
-/** 列表顶部要显示的文件夹行：进到某个文件夹里就不再列（没有嵌套，列了会让人以为能点） */
-const listFolders = computed(() => (activeFolder.value ? [] : folders.value));
+const shownMods = computed(() => visibleMods.value.filter((m) => !groupIdOf(m.fileName)));
 
 /**
  * 合集在加载顺序里的位次（0 起）：成员连续，取最靠前的那个 rank。
@@ -246,9 +184,7 @@ function groupLoadRank(group: ModGroup): number | null {
   return min;
 }
 
-/** 合集同理：进了某个文件夹只看那一类，不再把合集混进来 */
 const listGroups = computed(() => {
-  if (activeFolder.value) return [];
   // 成员文件全都找不到了的合集不画行：它在库里已经没有任何东西，展开也只会说
   // 「这个合集里没有还能找到的文件了」。正常删除时后端会当场解散空合集，这里兜住
   // 的是「在资源管理器里手动删了文件」这类外面发生的删除；文件放回来它就会重新出现。
@@ -260,37 +196,6 @@ const listGroups = computed(() => {
     return left - right || a.name.localeCompare(b.name, "zh-CN");
   });
 });
-
-async function onNewFolder(): Promise<ModFolder | null> {
-  const name = await promptText({
-    title: "新建文件夹",
-    label: "名称",
-    placeholder: "例如：武器、角色、地图…",
-    maxLength: 30,
-  });
-  if (!name) return null;
-  return createFolder(name);
-}
-
-async function onRenameFolder(folder: ModFolder) {
-  const name = await promptText({ title: "重命名文件夹", value: folder.name, maxLength: 30 });
-  if (!name || name === folder.name) return;
-  await renameFolder(folder.id, name);
-}
-
-async function onDeleteFolder(folder: ModFolder) {
-  const count = folderCounts.value[folder.id] ?? 0;
-  const ok = await ask({
-    title: `删除文件夹「${folder.name}」？`,
-    message: count ? `里面 ${count} 个 MOD 会回到根目录。` : "这个文件夹是空的。",
-    detail: "只是取消分组，库里的 vpk 文件一个都不会动。",
-    confirmText: "删除",
-    danger: true,
-  });
-  if (!ok) return;
-  await deleteFolder(folder.id);
-  if (activeFolder.value === folder.id) openFolder(null);
-}
 
 /* ---------------- 库内合集（几个 VPK 合起来才算一个 MOD） ---------------- */
 
@@ -357,14 +262,6 @@ type OrderBlock = {
  * 回填的，塞进看不见的文件会直接让它判定失败、整次调序被静默丢掉。
  */
 const orderBlocks = computed<OrderBlock[]>(() => {
-  // 文件夹视图里不列合集：成员就是普通行，各自调各自的位置
-  if (activeFolder.value) {
-    return shownMods.value.map<OrderBlock>((mod) => ({
-      key: mod.fileName,
-      kind: "mod",
-      files: [mod.fileName],
-    }));
-  }
   // 合集的成员不在根列表里（`shownMods` 摘掉了），所以这里从 `visibleMods` 走：
   // 它按 rank 排好了、也还留着成员，正好用来判断「这一块该落哪」
   const groupOfFile = new Map<string, ModGroup>();
@@ -381,10 +278,9 @@ const orderBlocks = computed<OrderBlock[]>(() => {
       blocks.push({ key: `g:${group.id}`, kind: "group", files: group.members.slice() });
       continue;
     }
-    if (folderIdOf(mod.fileName)) continue;
     blocks.push({ key: mod.fileName, kind: "mod", files: [mod.fileName] });
   }
-  // 成员全被归进文件夹的合集：还要露一行，不然这个合集在列表里凭空消失
+  // 成员全被搜索/标签筛掉的合集：还要露一行，不然切到按加载顺序时它凭空消失
   for (const group of groups.value) {
     if (done.has(group.id)) continue;
     blocks.push({ key: `g:${group.id}`, kind: "group", files: group.members.slice() });
@@ -663,17 +559,11 @@ function dragFiles(event: DragEvent): string[] {
   }
 }
 
-function onFolderDragOver(id: string | null, event: DragEvent) {
-  if (!allowDrop(event)) return;
-  dropKey.value = id ?? DROP_ROOT;
-}
-
 /**
  * 把 MOD 拖到某个合集上：加进这个合集。
  *
- * 合集和文件夹不是一回事——文件夹只是标签，合集是「这几个 VPK 必须一起用」。所以拖进
- * 合集之后成员会从列表里消失、只在合集里出现（一个文件只属于一个合集，重复拖会自动从
- * 原合集摘走，后端 detach 管这个）。
+ * 合集是「这几个 VPK 必须一起用」，所以拖进合集之后成员会从列表里消失、只在合集里
+ * 出现（一个文件只属于一个合集，重复拖会自动从原合集摘走，后端 detach 管这个）。
  */
 async function onGroupDrop(group: ModGroup, event: DragEvent) {
   if (!allowDrop(event)) return;
@@ -683,58 +573,12 @@ async function onGroupDrop(group: ModGroup, event: DragEvent) {
   selected.value = [];
 }
 
-async function onFolderDrop(id: string | null, event: DragEvent) {
-  if (!allowDrop(event)) return;
-  const files = dragFiles(event);
-  dropKey.value = null;
-  if (!files.length) return;
-  await assignFolder(files, id);
-  selected.value = [];
-}
-
 /* ---------------- 右键菜单 ---------------- */
 
 /** 右键的目标：点中已选中的就用整批，否则只有这一行 */
 function targetsOf(mod: ModEntry): ModEntry[] {
   const files = selected.value.includes(mod.fileName) ? selected.value : [mod.fileName];
   return mods.value.filter((m) => files.includes(m.fileName));
-}
-
-function folderItems(targets: ModEntry[]): ContextMenuItem[] {
-  const files = targets.map((m) => m.fileName);
-  const allInRoot = files.every((f) => folderIdOf(f) === null);
-  const items: ContextMenuItem[] = [
-    {
-      key: "move-root",
-      label: "根目录（不归类）",
-      icon: "folder",
-      disabled: allInRoot,
-      action: () => assignFolder(files, null),
-    },
-  ];
-  for (const folder of folders.value) {
-    const allHere = files.every((f) => folderIdOf(f) === folder.id);
-    items.push({
-      key: `move-${folder.id}`,
-      label: folder.name,
-      icon: "folder",
-      hint: String(folderCounts.value[folder.id] ?? 0),
-      disabled: allHere,
-      action: () => assignFolder(files, folder.id),
-    });
-  }
-  items.push({ key: "move-div", divider: true, label: "" });
-  items.push({
-    key: "move-new",
-    label: "新建文件夹…",
-    icon: "plus",
-    action: async () => {
-      const created = await onNewFolder();
-      // 新建完直接把这一批塞进去，省得再拖一次
-      if (created) await assignFolder(files, created.id);
-    },
-  });
-  return items;
 }
 
 async function addToList(list: ModList, targets: ModEntry[]) {
@@ -892,7 +736,6 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
       action: () => void verifyMods(targets),
     },
     { key: "d1", divider: true, label: "" },
-    { key: "move", label: withCount("移动到文件夹"), icon: "folder", children: folderItems(targets) },
     { key: "group", label: withCount("加入合集"), icon: "package", children: groupItems(targets) },
     { key: "list", label: withCount("添加到清单"), icon: "list", children: listItems(targets) },
     { key: "d2", divider: true, label: "" },
@@ -943,21 +786,6 @@ function onCardPick(mod: ModEntry) {
  */
 function dragNamesOf(mod: ModEntry): string[] {
   return selected.value.includes(mod.fileName) ? [...selected.value] : [mod.fileName];
-}
-
-/** 文件夹条的右键：重命名 / 删除 */
-function onFolderMenu(folder: ModFolder, event: MouseEvent) {
-  event.preventDefault();
-  menu.value = {
-    x: event.clientX,
-    y: event.clientY,
-    items: [
-      { key: "f-open", label: "只看这个文件夹", icon: "folder", action: () => openFolder(folder.id) },
-      { key: "f-d1", divider: true, label: "" },
-      { key: "f-rename", label: "重命名", icon: "pencil", action: () => onRenameFolder(folder) },
-      { key: "f-delete", label: "删除文件夹", icon: "trash", danger: true, action: () => onDeleteFolder(folder) },
-    ],
-  };
 }
 
 const filters = computed(() => [
@@ -1106,8 +934,6 @@ function onDragIntent() {
     // 编辑态但不让拖：只有筛选/进文件夹这几种，说清原因，别让人以为坏了
     if (query.value.trim() || filter.value !== "all" || tagFilter.value.length) {
       toast.info("搜索或筛选时不能拖动排序，清掉筛选再拖");
-    } else if (activeFolder.value) {
-      toast.info("文件夹里不能拖动排序，先回到「全部」");
     }
     return;
   }
@@ -1164,7 +990,6 @@ async function onRename(mod: ModEntry, title: string | null) {
 const dragEnabled = computed(
   () =>
     priorityMode.value &&
-    !activeFolder.value &&
     !query.value.trim() &&
     filter.value === "all" &&
     tagFilter.value.length === 0,
@@ -1450,11 +1275,6 @@ function openBatchDelete(event: MouseEvent) {
           加载顺序
         </button>
 
-        <button class="btn btn-sm" title="新建文件夹：把 MOD 分组归类（只记归属，不移动文件）" @click="onNewFolder">
-          <Icon name="folder" :size="13" />
-          新建文件夹
-        </button>
-
         <button
           class="btn btn-sm"
           :class="{ on: selected.length > 0 }"
@@ -1467,13 +1287,7 @@ function openBatchDelete(event: MouseEvent) {
           @click="checkUpdates()"
         >
           <Icon name="update" :size="13" />
-          {{
-            checkingUpdates
-              ? "检查中…"
-              : selected.length > 0
-                ? `检查选中 ${selected.length} 个`
-                : "检查更新"
-          }}
+          {{ checkingUpdates ? "检查中…" : "检查更新" }}
         </button>
 
         <button
@@ -1508,13 +1322,7 @@ function openBatchDelete(event: MouseEvent) {
           @click="checkConflicts()"
         >
           <Icon name="conflict" :size="13" />
-          {{
-            conflictsRunning
-              ? "检测中…"
-              : selected.length > 0
-                ? `检测选中 ${selected.length} 个`
-                : "冲突检测"
-          }}
+          {{ conflictsRunning ? "检测中…" : "冲突检测" }}
         </button>
 
         <button
@@ -1529,7 +1337,7 @@ function openBatchDelete(event: MouseEvent) {
           @click="openBatchDelete"
         >
           <Icon name="trash" :size="13" />
-          {{ selected.length ? `删除选中 ${selected.length} 个` : "删除选中" }}
+          删除选中
         </button>
 
         <div class="view-switch" role="group" aria-label="显示方式">
@@ -1546,36 +1354,6 @@ function openBatchDelete(event: MouseEvent) {
             <Icon :name="mode.icon" :size="15" />
           </button>
         </div>
-      </div>
-
-      <!-- 文件夹条：虚拟分组，拖 MOD 到这上面就是归类（文件不动） -->
-      <div v-if="folders.length" class="folders-bar">
-        <button
-          class="folder-chip"
-          :class="{ active: activeFolder === null }"
-          title="未归类的 MOD（归进文件夹的只在对应文件夹里显示）"
-          @click="openFolder(null)"
-        >
-          <Icon name="layers" :size="13" />
-          未归类
-          <span class="chip-count">{{ looseCount }}</span>
-        </button>
-        <button
-          v-for="f in folders"
-          :key="f.id"
-          class="folder-chip"
-          :class="{ active: activeFolder === f.id, drop: dropKey === f.id }"
-          :title="`${f.name} · 右键可重命名/删除，把 MOD 拖到这里可归类`"
-          @click="openFolder(f.id)"
-          @contextmenu="onFolderMenu(f, $event)"
-          @dragover="onFolderDragOver(f.id, $event)"
-          @dragleave="dropKey = null"
-          @drop="onFolderDrop(f.id, $event)"
-        >
-          <Icon name="folder" :size="13" />
-          <span class="chip-name">{{ f.name }}</span>
-          <span class="chip-count">{{ folderCounts[f.id] ?? 0 }}</span>
-        </button>
       </div>
 
       <!-- 已选标签 / 优先级编辑提示 -->
@@ -1636,18 +1414,13 @@ function openBatchDelete(event: MouseEvent) {
 
         <!-- 表格 / 卡片 -->
         <div
-          v-else-if="shownMods.length || listFolders.length || groups.length"
+          v-else-if="shownMods.length || groups.length"
           class="list-body"
           :class="{ dim: scanning && scanSlow, scrolls: viewMode !== 'list' }"
         >
           <ModTable
-            v-if="
-              viewMode === 'list' && (shownMods.length || listFolders.length || listGroups.length)
-            "
+            v-if="viewMode === 'list' && (shownMods.length || listGroups.length)"
             :mods="shownMods"
-            :folders="listFolders"
-            :folder-counts="folderCounts"
-            :folder-sizes="folderSizes"
             :groups="listGroups"
             :group-members="groupMembers"
             :group-sizes="groupSizes"
@@ -1670,9 +1443,6 @@ function openBatchDelete(event: MouseEvent) {
             @delete="onDelete"
             @update:selected="selected = $event"
             @menu="openRowMenu"
-            @open-folder="openFolder($event.id)"
-            @folder-menu="onFolderMenu"
-            @folder-drop="onFolderDrop"
             @group-toggle="toggleGroup"
             @group-menu="openGroupMenu"
             @group-rename="onRenameGroup"
@@ -1684,20 +1454,6 @@ function openBatchDelete(event: MouseEvent) {
             @copy="copyText"
           />
           <div v-else-if="viewMode !== 'list'" class="grid" :class="{ sm: viewMode === 'thumb' }">
-            <FolderCard
-              v-for="f in listFolders"
-              :key="`folder-${f.id}`"
-              :folder="f"
-              :count="folderCounts[f.id] ?? 0"
-              :size-bytes="folderSizes[f.id] ?? 0"
-              :size="viewMode === 'thumb' ? 'sm' : 'md'"
-              :drop-active="dropKey === f.id"
-              @open="openFolder(f.id)"
-              @menu="onFolderMenu(f, $event)"
-              @dragover="onFolderDragOver(f.id, $event)"
-              @dragleave="dropKey = null"
-              @drop="onFolderDrop(f.id, $event)"
-            />
             <GroupCard
               v-for="group in listGroups"
               :key="`group-${group.id}`"
@@ -1732,7 +1488,6 @@ function openBatchDelete(event: MouseEvent) {
               @delete="onDelete(mod)"
               @menu="onCardMenu"
               @pick="onCardPick"
-              @dragend="dropKey = null"
             />
           </div>
         </div>
@@ -1740,13 +1495,10 @@ function openBatchDelete(event: MouseEvent) {
         <!-- 空列表 -->
         <div v-else class="empty card fade-up">
           <div class="empty-mark subtle"><Icon name="library" :size="26" /></div>
-          <h3>{{ activeFolderName ? `「${activeFolderName}」里还没有 MOD` : emptyTitle }}</h3>
+          <h3>{{ emptyTitle }}</h3>
           <template v-if="query.trim() || tagFilter.length">
             <p class="muted">换个关键词，或清掉标签筛选再试。</p>
             <button v-if="tagFilter.length" class="btn btn-sm" @click="clearTags">清空标签筛选</button>
-          </template>
-          <template v-else-if="activeFolderName">
-            <p class="muted">把 MOD 拖到上面的文件夹按钮上就能归类，或者右键 MOD 选「移动到文件夹」。</p>
           </template>
           <template v-else>
             <p class="muted">
@@ -1940,70 +1692,6 @@ function openBatchDelete(event: MouseEvent) {
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 12px;
-}
-
-/* ---------- 文件夹条（虚拟分组） ---------- */
-
-.folders-bar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-  padding: 5px 8px;
-  border-radius: 9px;
-  background: var(--fill-soft);
-  border: 1px solid var(--border);
-}
-
-
-.folder-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 7px;
-  font-size: 12px;
-  color: var(--text-2);
-  border: 1px solid transparent;
-  transition: background 0.14s, border-color 0.14s, color 0.14s;
-}
-
-.folder-chip:hover {
-  background: var(--hover-strong);
-  color: var(--text);
-}
-
-.folder-chip.active {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-}
-
-/* 拖拽经过：虚线边 + 强调色，明确「松手就归到这里」 */
-.folder-chip.drop {
-  color: var(--accent-text);
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  border-style: dashed;
-}
-
-.chip-name {
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.chip-count {
-  font-size: 10px;
-  color: var(--text-3);
-  font-variant-numeric: tabular-nums;
-}
-
-.folder-chip.active .chip-count {
-  color: var(--accent-text);
 }
 
 .search {

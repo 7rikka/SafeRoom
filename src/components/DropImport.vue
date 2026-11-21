@@ -15,7 +15,7 @@ import Icon from "./Icon.vue";
  * WebView2 里 HTML5 的 `dataTransfer.files` 拿不到真实磁盘路径，没法复制/移动。
  *
  * 注意 `tauri.conf.json` 必须保持 `dragDropEnabled: true`，否则事件根本不会来。
- * 页面内部的 HTML5 拖拽（把 MOD 拖到文件夹上）不受影响，那是 webview 内的行为。
+ * 页面内部的 HTML5 拖拽（把 MOD 拖到合集上）不受影响，那是 webview 内的行为。
  */
 const toast = useToast();
 const { activeLibrary, refresh } = useLibrary();

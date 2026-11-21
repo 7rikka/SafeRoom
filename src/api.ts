@@ -23,7 +23,6 @@ import type {
   GroupDownloadItem,
   DroppedFile,
   EnqueueResult,
-  FoldersFile,
   GameLocation,
   GroupsFile,
   ImportReport,
@@ -275,13 +274,8 @@ const COMMAND_ZH: Record<string, string> = {
   library_list: "读取库列表",
   library_open: "打开库",
   library_remove: "移除库",
-  folder_create: "新建文件夹",
   import_probe: "解析拖入的文件",
   import_vpks: "导入 VPK",
-  folder_delete: "删除文件夹",
-  folder_rename: "重命名文件夹",
-  folders_load: "读取文件夹",
-  mods_assign_folder: "移动 MOD 到文件夹",
   library_rename: "重命名库",
   launch_options_set: "保存启动参数",
   list_add_mods: "清单添加 MOD",
@@ -946,35 +940,6 @@ export const api = {
   /** 搜服务器是否经代理出去 */
   setServerViaProxy: (enabled: boolean) =>
     call<boolean>("server_via_proxy_set", { enabled }, async () => enabled),
-
-  /* ---- MOD 库文件夹（虚拟分组，不动文件） ---- */
-  foldersLoad: (libraryId?: string | null) =>
-    call<FoldersFile>("folders_load", { libraryId: libraryId ?? null }, () =>
-      mockApi.foldersLoad(),
-    ),
-
-  folderCreate: (libraryId: string | null | undefined, name: string) =>
-    call<FoldersFile>("folder_create", { libraryId: libraryId ?? null, name }, () =>
-      mockApi.folderCreate(name),
-    ),
-
-  folderRename: (libraryId: string | null | undefined, id: string, name: string) =>
-    call<FoldersFile>("folder_rename", { libraryId: libraryId ?? null, id, name }, () =>
-      mockApi.folderRename(id, name),
-    ),
-
-  folderDelete: (libraryId: string | null | undefined, id: string) =>
-    call<FoldersFile>("folder_delete", { libraryId: libraryId ?? null, id }, () =>
-      mockApi.folderDelete(id),
-    ),
-
-  /** `folderId` 为 null = 移回根目录 */
-  assignFolder: (libraryId: string | null | undefined, files: string[], folderId: string | null) =>
-    call<FoldersFile>(
-      "mods_assign_folder",
-      { libraryId: libraryId ?? null, files, folderId },
-      () => mockApi.assignFolder(files, folderId),
-    ),
 
   /* ---- MOD 版本 / 检查更新 ---- */
 
