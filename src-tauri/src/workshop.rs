@@ -4843,7 +4843,14 @@ pub fn download(
         let _ = std::fs::remove_file(&dest);
     }
     std::fs::rename(&part, &dest)?;
-    report("done", Some(100.0), "已完成", &ProgressSnapshot::default());
+    // 非 VPK（zip / 7z 这类工具包）照样落盘，但要直说是「压缩包」：
+    // MOD 列表只认 vpk，不说清楚用户会以为没下成功。
+    let done_msg = if ext == "vpk" {
+        "已完成"
+    } else {
+        "已完成（压缩包 / 工具包，需手动解压使用）"
+    };
+    report("done", Some(100.0), done_msg, &ProgressSnapshot::default());
 
     Ok(DownloadOutcome::Done(DownloadReport {
         id: id.to_string(),

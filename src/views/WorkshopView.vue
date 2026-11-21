@@ -376,6 +376,31 @@ const task = computed(() => {
   return found && isLiveTask(found) ? found : null;
 });
 const isActive = computed(() => !!task.value && ACTIVE.includes(task.value.status));
+
+/**
+ * 下下来的不是 vpk（zip / 7z 工具包）。
+ *
+ * MOD 列表只认 vpk，这种包要用户自己解压到 addons 才有用。所以完成状态
+ * 不能跟普通 MOD 一样直接收起来——得把「需手动解压」留在界面上。
+ */
+const needsUnzip = computed(() => {
+  const t = task.value;
+  if (!t || t.status !== "done") return false;
+  return t.files.some((file) => !/\.vpk$/i.test(file));
+});
+
+/**
+ * 还显示下载状态块吗。
+ *
+ * 下完 vpk 之后上面那条绿色的「库「X」里已有 xxx.vpk」已经说明了一切，
+ * 再挂着一条 100% 的「已完成」只是重复占地方，所以完成后就收起来。
+ */
+const showQueue = computed(() => {
+  const t = task.value;
+  if (!t) return false;
+  return !(t.status === "done" && !needsUnzip.value);
+});
+
 const statusLabel = computed(() => {
   const t = task.value;
   if (!t) return "";
@@ -1223,8 +1248,8 @@ function openInSteam(id: string) {
           <span>{{ localNote }}</span>
         </div>
 
-        <!-- 队列状态 -->
-        <div v-if="task" class="queue-box" :class="task.status">
+        <!-- 队列状态：vpk 下完就收起（上面那条「库里已有」已经说明了） -->
+        <div v-if="showQueue && task" class="queue-box" :class="task.status">
           <div class="queue-head">
             <span class="queue-phase">
               <Icon
@@ -1247,6 +1272,9 @@ function openInSteam(id: string) {
           <p v-if="task.error" class="queue-error">{{ task.error }}</p>
           <p v-if="task.status === 'done'" class="queue-done">
             已写入「{{ task.libraryName }}」{{ task.files.length ? `：${task.files.join("、")}` : "" }}
+            <span v-if="needsUnzip" class="queue-hint">
+              压缩包 / 工具包，需手动解压到 addons 才能用（MOD 列表只认 vpk）
+            </span>
           </p>
         </div>
 
@@ -2398,6 +2426,13 @@ function openInSteam(id: string) {
 
 .queue-done {
   color: var(--ok-text);
+}
+
+/* 「下下来的是压缩包」这种提醒不能跟「已完成」一个绿色，不然等于没说 */
+.queue-hint {
+  display: block;
+  margin-top: 3px;
+  color: var(--warn-text, #b45309);
 }
 
 .item-actions {
