@@ -1071,6 +1071,12 @@ export const api = {
       mockApi.listRemoveMod(id, file),
     ),
 
+  /** 整块移除（合集）：一次摘掉多个文件 */
+  listRemoveMods: (libraryId: string | null | undefined, id: string, files: string[]) =>
+    call<ModList[]>("list_remove_mods", { libraryId: libraryId ?? null, id, files }, () =>
+      mockApi.listRemoveMods(id, files),
+    ),
+
   listImport: (libraryId: string | null | undefined, name: string, mods: ListItem[]) =>
     call<ModList>("list_import", { libraryId: libraryId ?? null, name, mods }, () =>
       mockApi.listImport(name, mods),
@@ -1522,6 +1528,10 @@ export const api = {
     call<string>("debug_export", { fileName, content }, () =>
       mockApi.debugExport(fileName, content),
     ),
+
+  /** 把前端生成的图片（二维码）写到用户选的路径，返回该路径 */
+  saveImageBytes: (path: string, bytes: number[]) =>
+    call<string>("save_image", { path, data: bytes }, () => mockApi.saveImageBytes(path)),
 
   /** 程序里所有落盘缓存 / 状态的现状（调试窗口「全部缓存」） */
   debugCaches: () => call<CacheReport>("debug_caches", undefined, () => mockApi.debugCaches()),

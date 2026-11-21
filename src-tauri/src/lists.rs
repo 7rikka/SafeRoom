@@ -23,6 +23,11 @@
 //!
 //! 每条都带 `title` / `workshopId`：分享出去时对方库里没有这些文件，光有文件名
 //! 是没法照着装的，得能显示「缺哪个 MOD」。
+//!
+//! **合集**（分包地图那类）整组进清单时，同组的条目共享 `groupId` / `groupName`，
+//! 并且在 `mods` 里是连续的一段。清单本身仍然是一条条文件引用（应用 / 推送 / 校验
+//! 都按文件名走，不用认识合集），带 group 字段只是让界面能把它们显示成一块、
+//! 整块移动 / 整块移除，不至于把一整套分包地图拆散。
 
 use std::path::{Path, PathBuf};
 
@@ -47,6 +52,10 @@ pub struct ListItem {
     pub title: Option<String>,
     /// 工坊 id，方便「对方库里没有时」直接照着下
     pub workshop_id: Option<String>,
+    /// 所属合集（清单内的归组 id）。`None` = 单独加进来的，不属于任何合集
+    pub group_id: Option<String>,
+    /// 合集名快照：库里那个合集被删了 / 换了名字，清单这边还能显示原来的
+    pub group_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +237,21 @@ impl ListStore {
         Ok(())
     }
 
+    /// 一次摘掉多个文件（整块移除一个合集），返回真正删掉的条数。
+    pub fn remove_mods(&mut self, id: &str, files: &[String]) -> AppResult<usize> {
+        let index = self.position(id)?;
+        let targets: std::collections::BTreeSet<String> = files.iter().map(|f| key(f)).collect();
+        let before = self.data.lists[index].mods.len();
+        self.data.lists[index]
+            .mods
+            .retain(|m| !targets.contains(&key(&m.file)));
+        let removed = before - self.data.lists[index].mods.len();
+        if removed > 0 {
+            self.data.lists[index].updated_at = now_millis();
+        }
+        Ok(removed)
+    }
+
     /// 按给定顺序重排清单内容（清单内的「加载优先级」）。
     ///
     /// `files` 里没提到的条目**不会丢**：按原来的相对顺序补在末尾。
@@ -295,6 +319,15 @@ fn normalize(items: Vec<ListItem>) -> Vec<ListItem> {
                 .workshop_id
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
+            item.group_id = item
+                .group_id
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            // 没有 groupId 就不留孤零零的 groupName，否则界面会以为它属于某个合集
+            item.group_name = match (&item.group_id, item.group_name) {
+                (Some(_), Some(name)) => Some(name.trim().to_string()).filter(|t| !t.is_empty()),
+                _ => None,
+            };
             out.push(item);
         }
     }
@@ -326,8 +359,46 @@ mod tests {
         ListItem {
             file: file.to_string(),
             title: Some(title.to_string()),
-            workshop_id: None,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn keeps_group_fields_and_drops_orphan_names() {
+        let dir = temp_dir("group");
+        let mut store = ListStore::load(&dir);
+        let created = store.create("合集清单").unwrap();
+        let id = created.id.clone();
+
+        let mut a = item("g/1.vpk", "A");
+        a.group_id = Some(" g1 ".to_string());
+        a.group_name = Some("  死亡中心  ".to_string());
+        let mut b = item("g/2.vpk", "B");
+        b.group_id = Some("g1".to_string());
+        b.group_name = Some("死亡中心".to_string());
+        // 只有 groupName 没有 groupId：不认，免得界面以为它属于某个合集
+        let mut orphan = item("c.vpk", "C");
+        orphan.group_name = Some("野合集".to_string());
+
+        store.add_mods(&id, vec![a, b, orphan]).unwrap();
+        let mods = &store.get(&id).unwrap().mods;
+        assert_eq!(mods[0].group_id.as_deref(), Some("g1"));
+        assert_eq!(mods[0].group_name.as_deref(), Some("死亡中心"));
+        assert_eq!(mods[1].group_id.as_deref(), Some("g1"));
+        assert!(mods[2].group_id.is_none() && mods[2].group_name.is_none());
+
+        // 整块移除
+        let removed = store
+            .remove_mods(&id, &["g/1.vpk".to_string(), "g\\2.vpk".to_string()])
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(store.get(&id).unwrap().mods.len(), 1);
+
+        store.save().unwrap();
+        let reloaded = ListStore::load(&dir);
+        assert_eq!(reloaded.get(&id).unwrap().mods[0].file, "c.vpk");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

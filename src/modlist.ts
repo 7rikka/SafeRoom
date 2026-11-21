@@ -35,7 +35,13 @@ function b64urlDecode(code: string): string {
 export function encodeShare(list: Pick<ModList, "name" | "mods">): string {
   const payload = {
     n: list.name,
-    m: list.mods.map((item) => [item.file, item.title ?? "", item.workshopId ?? ""]),
+    // [文件名, 标题, 工坊 id] 是老三样；属于合集的条目再补 [合集 id, 合集名]，
+    // 对方导入后仍然是一整块，不会被拆成几个散装 MOD
+    m: list.mods.map((item) => {
+      const base: string[] = [item.file, item.title ?? "", item.workshopId ?? ""];
+      if (item.groupId) base.push(item.groupId, item.groupName ?? "");
+      return base;
+    }),
   };
   const code = PREFIX + b64urlEncode(JSON.stringify(payload));
   if (code.length > MAX_CODE_LENGTH) {
@@ -68,6 +74,8 @@ export function decodeShare(raw: string): { name: string; mods: ListItem[] } {
       file: row[0],
       title: typeof row[1] === "string" && row[1] ? row[1] : null,
       workshopId: typeof row[2] === "string" && row[2] ? row[2] : null,
+      groupId: typeof row[3] === "string" && row[3] ? row[3] : null,
+      groupName: typeof row[4] === "string" && row[4] ? row[4] : null,
     });
   }
   if (!mods.length) throw new Error("分享码里没有 MOD 条目");

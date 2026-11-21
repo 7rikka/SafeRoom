@@ -1387,6 +1387,17 @@ export const mockApi = {
     return mockLists;
   },
 
+  async listRemoveMods(id: string, files: string[]): Promise<ModList[]> {
+    await delay(60);
+    const drop = new Set(files.map((f) => f.replace(/\\/g, "/").toLowerCase()));
+    mockLists = mockLists.map((l) =>
+      l.id === id
+        ? { ...l, mods: l.mods.filter((m) => !drop.has(m.file.replace(/\\/g, "/").toLowerCase())) }
+        : l,
+    );
+    return mockLists;
+  },
+
   async listImport(name: string, mods: ListItem[]): Promise<ModList> {
     await delay(120);
     const created: ModList = {
@@ -2423,6 +2434,11 @@ export const mockApi = {
   async debugExport(fileName: string, _content: string): Promise<string> {
     await delay(120);
     return `C:\\\\Users\\\\demo\\\\.saferoom\\\\logs\\\\${fileName}`;
+  },
+
+  async saveImageBytes(path: string): Promise<string> {
+    await delay(120);
+    return path;
   },
 
   async probeNetwork(): Promise<ProbeResult> {

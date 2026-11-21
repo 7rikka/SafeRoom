@@ -224,6 +224,10 @@ export interface ListItem {
   title: string | null;
   /** 工坊 id，对方库里没有时可以照着下 */
   workshopId: string | null;
+  /** 清单内的合集归组（整组加进来时才有）；同组的条目在清单里是连续一段 */
+  groupId?: string | null;
+  /** 合集名快照：库里那个合集被删了也能照原样显示 */
+  groupName?: string | null;
 }
 
 /** 一个 MOD 清单（库内 `.saferoom/lists.json`） */

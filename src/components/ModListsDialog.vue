@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import qrcode from "qrcode-generator";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
@@ -12,8 +12,8 @@ import { activeTags, useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { decodeShare, encodeShare } from "@/modlist";
 import { translateTag } from "@/tags";
-import type { ListItem, ModEntry, ModList } from "@/types";
-import { copyText } from "@/utils";
+import type { ListItem, ModEntry, ModGroup, ModList } from "@/types";
+import { copyText, formatBytes } from "@/utils";
 
 const props = defineProps<{
   libraryId: string | null;
@@ -26,7 +26,8 @@ const emit = defineEmits<{ (e: "close"): void }>();
 
 const toast = useToast();
 /** 标签语言跟着设置走（与库页面的筛选浮层同一个来源） */
-const { tagLang, isGameLibrary, installMode, hasGame, activeId, refresh } = useLibrary();
+const { tagLang, isGameLibrary, installMode, hasGame, activeId, refresh, displayTitle, groups } =
+  useLibrary();
 /** 应用清单的进度对话框（单例，挂在 App 上） */
 const { run: runApply } = useApplyList();
 
@@ -134,40 +135,192 @@ function listTagCountOf(list: string[]): number {
   }).length;
 }
 
+/** 库内文件名归一（反斜杠转正斜杠 + 小写），合集成员和 MOD 文件名都走这个 */
+function fileKeyOf(file: string): string {
+  return file.replace(/\\/g, "/").toLowerCase();
+}
+
 /**
- * 清单内容按标签筛出来的条目（没选标签就是全部）。
+ * 清单内容里的「一行」：单个 MOD，或者一整块合集。
  *
- * 带着**清单里的原始下标**一起返回 —— 清单支持拖拽排序，拖拽用的是
- * `selected.mods` 里的位置，筛完再拖要是拿筛选后的下标就会排错位。
+ * 合集是整组加进清单的（同 `groupId`），在 `mods` 里是连续一段，界面上显示成一行：
+ * 显示、上下移动、拖拽、移除都按块来，免得把一套分包地图拆散（拆散了应用清单
+ * 就是一张缺关卡的地图）。历史数据里同一合集被拆成不相邻的两段时按两行如实显示，
+ * 调整一次顺序就会重新并成一块。
  */
-const visibleItems = computed<{ item: ListItem; index: number }[]>(() => {
+type ListRow = {
+  key: string;
+  /** 这一行第一个条目在清单里的下标（0 基） */
+  start: number;
+  /** 行内条目：单个 MOD 就一条，合集是整段 */
+  items: ListItem[];
+  groupId: string | null;
+  groupName: string | null;
+};
+
+function itemMatchesTags(item: ListItem, tags: string[]): boolean {
+  const mod = modOfItem(item);
+  return mod ? tags.some((tag) => activeTags(mod).includes(tag)) : false;
+}
+
+const listRows = computed<ListRow[]>(() => {
   const items = selected.value?.mods ?? [];
-  const tags = listTags.value;
-  return items
-    .map((item, index) => ({ item, index }))
-    .filter(({ item }) => {
-      if (!tags.length) return true;
-      const mod = modOfItem(item);
-      return mod ? tags.some((tag) => activeTags(mod).includes(tag)) : false;
+  const rows: ListRow[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    const gid = item.groupId ?? null;
+    if (gid) {
+      const last = rows[rows.length - 1];
+      if (last && last.groupId === gid) {
+        last.items.push(item);
+        continue;
+      }
+    }
+    rows.push({
+      key: gid ? `g:${gid}:${fileKeyOf(item.file)}` : `m:${fileKeyOf(item.file)}`,
+      start: i,
+      items: [item],
+      groupId: gid,
+      // 合集名优先用库里那份（用户可能改过名），库里的合集没了才用快照
+      groupName: gid
+        ? (groups.value.find((g) => g.id === gid)?.name ?? item.groupName ?? "合集")
+        : null,
     });
+  }
+  return rows;
 });
+
+/**
+ * 清单内容按标签筛出来的行（没选标签就是全部）。
+ *
+ * 带 `listTags` 时只用于**看**：调整顺序要先清掉筛选，否则「上移一位」到底跨过了
+ * 几行是看不见的，挪完界面会跳一下。
+ */
+const visibleRows = computed<ListRow[]>(() => {
+  const tags = listTags.value;
+  if (!tags.length) return listRows.value;
+  return listRows.value.filter((row) => row.items.some((item) => itemMatchesTags(item, tags)));
+});
+
+/** 筛出来的 MOD 条数（合集按成员数算） */
+const visibleCount = computed(() => visibleRows.value.reduce((n, row) => n + row.items.length, 0));
+
+/** 清单里有几个合集块 */
+const groupCount = computed(() => listRows.value.filter((row) => row.groupId).length);
+
+/**
+ * 展开着的合集（按 **合集 id** 记，不是按行 key）。
+ *
+ * 行 key 会随位置变（合集块的第一项、单条的文件名），拿它记展开状态的话，
+ * 点一次 ↑↓ 状态就丢、合集自己收起来，正在调顺序的人会觉得「手没点它自己关了」。
+ * 按合集 id 记就稳定：同一合集被拆成两段（中间夹了别的 MOD）时也会一起展开。
+ */
+const expandedGroups = ref<Set<string>>(new Set());
+
+function isExpanded(groupId: string | null): boolean {
+  return !!groupId && expandedGroups.value.has(groupId);
+}
+
+function toggleExpand(groupId: string | null) {
+  if (!groupId) return;
+  const next = new Set(expandedGroups.value);
+  if (next.has(groupId)) next.delete(groupId);
+  else next.add(groupId);
+  expandedGroups.value = next;
+}
+
+/**
+ * 真正渲染的行：合集头行 + （展开时）紧跟其后的成员子行。
+ *
+ * 展开的成员也放进同一个 TransitionGroup 里、作为**平级**子元素（靠缩进做视觉嵌套），
+ * 这样整块上移时每一行都能各自播位移过渡；真嵌套成子列表就只有头行会滑。
+ */
+type RenderRow =
+  | { key: string; kind: "head"; row: ListRow; pos: number }
+  | { key: string; kind: "member"; row: ListRow; item: ListItem; pos: number };
+
+const displayRows = computed<RenderRow[]>(() => {
+  const out: RenderRow[] = [];
+  for (const row of visibleRows.value) {
+    out.push({ key: row.key, kind: "head", row, pos: row.start + 1 });
+    if (!row.groupId || !expandedGroups.value.has(row.groupId)) continue;
+    row.items.forEach((item, i) => {
+      out.push({
+        key: `${row.key}::${fileKeyOf(item.file)}`,
+        kind: "member",
+        row,
+        item,
+        pos: row.start + i + 1,
+      });
+    });
+  }
+  return out;
+});
+
+/** 行左侧的顺序标：`#3`（单条 / 合集成员）、`#2–5`（合集整块占的区间） */
+function rankLabel(entry: RenderRow): string {
+  if (entry.kind === "head" && entry.row.groupId) {
+    return `#${entry.pos}–${entry.pos + entry.row.items.length - 1}`;
+  }
+  return `#${entry.pos}`;
+}
+
+function rankTitle(entry: RenderRow): string {
+  if (entry.kind === "head" && entry.row.groupId) {
+    return `这一块占第 ${entry.pos}–${entry.pos + entry.row.items.length - 1} 位`;
+  }
+  return `加载顺序 #${entry.pos}`;
+}
+
+/**
+ * 单条 MOD 的副标题：`作者 · 体积`。
+ *
+ * 文件名（多半就是工坊 id）信息量太低，挪到 title 里——真要找文件还能 hover 看。
+ * 作者或体积缺失就只显示有的那个；两样都查不到（库外条目）才退回文件名。
+ */
+function modSubtitle(item: ListItem): string {
+  const mod = modOfItem(item);
+  const parts: string[] = [];
+  const author = (mod?.author ?? "").trim();
+  if (author) parts.push(author);
+  if (mod?.sizeBytes) parts.push(formatBytes(mod.sizeBytes));
+  return parts.join(" · ") || item.file;
+}
+
+/** 合集块的总体积（成员在库里查得到才算），查不到就返回空串 */
+function listRowBytes(row: ListRow): string {
+  const bytes = row.items.reduce((sum, item) => sum + (modOfItem(item)?.sizeBytes ?? 0), 0);
+  return bytes ? formatBytes(bytes) : "";
+}
 
 const missingItems = computed(() => (selected.value?.mods ?? []).filter(isMissing));
 const missingCount = computed(() => missingItems.value.length);
 
-const pickable = computed(() => {
-  const inList = new Set((selected.value?.mods ?? []).map((m) => m.file.toLowerCase()));
+/**
+ * 「添加 MOD」里的一行。
+ *
+ * 合集（分包地图那种）必须整组出现：`map_p1..p4` 拆开单独加进清单，
+ * 应用时就是缺关卡的地图。所以候选列表按合集归并成一行，
+ * 勾选一次把这组里还没进清单的文件一起带上。
+ */
+type PickRow =
+  | { kind: "mod"; key: string; mod: ModEntry }
+  | { kind: "group"; key: string; group: ModGroup; mods: ModEntry[] };
+
+const pickable = computed<PickRow[]>(() => {
+  const inList = new Set((selected.value?.mods ?? []).map((m) => fileKeyOf(m.file)));
   const query = pickQuery.value.trim().toLowerCase();
   const tags = pickTags.value;
-  return props.mods.filter((mod) => {
-    if (inList.has(mod.fileName.toLowerCase())) return false;
-    // 标签判定和库页面共用 activeTags：设置里切到「内容标签」时，
-    // 这里也按内容标签筛，不会跟库页面对不上
-    if (tags.length && !tags.some((tag) => activeTags(mod).includes(tag))) return false;
-    if (!query) return true;
-    // 搜索范围跟库页面一致：名称 / 文件名 / 作者 / 标签都算
-    const hay = [
-      displayName(mod),
+
+  /** 搜索范围跟库页面一致：名称 / 文件名 / 作者 / 标签都算。
+   *  两种语言的标题都放进去——设置里显示中文，不代表搜英文原名就该搜不到。 */
+  const hayOf = (mod: ModEntry) =>
+    [
+      displayTitle(mod),
+      mod.customTitle ?? "",
+      mod.cnTitle ?? "",
+      mod.workshopTitle ?? "",
+      mod.title ?? "",
       mod.fileName,
       mod.author ?? "",
       ...(mod.tags ?? []),
@@ -175,8 +328,78 @@ const pickable = computed(() => {
     ]
       .join(" ")
       .toLowerCase();
-    return hay.includes(query);
-  });
+
+  // 标签判定和库页面共用 activeTags：设置里切到「内容标签」时，
+  // 这里也按内容标签筛，不会跟库页面对不上
+  const tagOk = (list: ModEntry[]) =>
+    !tags.length || list.some((mod) => tags.some((tag) => activeTags(mod).includes(tag)));
+
+  const byFile = new Map(props.mods.map((mod) => [fileKeyOf(mod.fileName), mod]));
+  /** 文件 → 所属合集（一个文件最多属于一个合集，后端保证过） */
+  const groupOf = new Map<string, ModGroup>();
+  for (const group of groups.value) {
+    for (const member of group.members) groupOf.set(fileKeyOf(member), group);
+  }
+
+  const rows: PickRow[] = [];
+  const emitted = new Set<string>();
+  for (const mod of props.mods) {
+    const key = fileKeyOf(mod.fileName);
+    const group = groupOf.get(key);
+
+    if (!group) {
+      if (inList.has(key)) continue;
+      if (!tagOk([mod])) continue;
+      if (query && !hayOf(mod).includes(query)) continue;
+      rows.push({ kind: "mod", key, mod });
+      continue;
+    }
+
+    // 合集：只在第一次遇到成员时出一行，按合集内的加载顺序摆
+    if (emitted.has(group.id)) continue;
+    emitted.add(group.id);
+    const members = group.members
+      .map((file) => byFile.get(fileKeyOf(file)))
+      .filter((m): m is ModEntry => !!m)
+      .filter((m) => !inList.has(fileKeyOf(m.fileName)));
+    // 整组都已经在清单里了，没有可加的
+    if (!members.length) continue;
+    if (!tagOk(members)) continue;
+    if (query) {
+      const hay = [group.name, ...members.map(hayOf)].join(" ").toLowerCase();
+      if (!hay.includes(query)) continue;
+    }
+    rows.push({ kind: "group", key: `g:${group.id}`, group, mods: members });
+  }
+  return rows;
+});
+
+/** 一行代表几个文件（合集是整组） */
+function rowFiles(row: PickRow): ModEntry[] {
+  return row.kind === "group" ? row.mods : [row.mod];
+}
+
+function rowTags(row: PickRow): string[] {
+  const set = new Set<string>();
+  for (const mod of rowFiles(row)) for (const tag of activeTags(mod)) set.add(tag);
+  return [...set];
+}
+
+/** 副标题：单个 MOD 显示文件名，合集显示「N 个文件 · 体积」 */
+function rowFileLine(row: PickRow): string {
+  if (row.kind === "mod") return row.mod.fileName;
+  const bytes = row.mods.reduce((sum, m) => sum + (m.sizeBytes ?? 0), 0);
+  return `${row.mods.length} 个文件 · ${formatBytes(bytes)}`;
+}
+
+/** 勾选了几行，会往清单里加几个文件（合集算整组） */
+const pickedFiles = computed(() => {
+  let total = 0;
+  for (const key of picked.value) {
+    const row = pickable.value.find((r) => r.key === key);
+    if (row) total += rowFiles(row).length;
+  }
+  return total;
 });
 
 /** 库内出现过的全部标签（原始英文值），喂给筛选浮层 */
@@ -235,11 +458,16 @@ function openPick() {
   mode.value = "pick";
 }
 
-function displayName(mod: ModEntry): string {
-  return (mod.customTitle ?? "").trim() || (mod.workshopTitle ?? "").trim() || mod.title;
-}
-
+/**
+ * 清单里的一行显示什么名字。
+ *
+ * 库里还有这个 MOD 就按展示名走（自定义名 → 工坊名，按设置挑中文/原文），
+ * 这样设置里切「中文 / 原文」清单也一起变；MOD 已经不在了才退回当时存下的标题——
+ * 那是加进清单那一刻的快照，没有别的来源可查。
+ */
 function titleOf(item: ListItem): string {
+  const mod = modOfItem(item);
+  if (mod) return displayTitle(mod);
   return (item.title ?? "").trim() || item.file;
 }
 
@@ -434,28 +662,37 @@ async function deleteList() {
 
 /* ---------------- 挑 MOD ---------------- */
 
-function togglePick(file: string) {
+/** `key` 是行 key：单个 MOD 是文件 key，合集是 `g:<合集 id>` */
+function togglePick(key: string) {
   const next = new Set(picked.value);
-  if (next.has(file)) next.delete(file);
-  else next.add(file);
+  if (next.has(key)) next.delete(key);
+  else next.add(key);
   picked.value = next;
 }
 
 function toggleAll() {
   if (picked.value.size >= pickable.value.length) picked.value = new Set();
-  else picked.value = new Set(pickable.value.map((m) => m.fileName));
+  else picked.value = new Set(pickable.value.map((row) => row.key));
 }
 
 async function confirmPick() {
   if (!selected.value || picked.value.size === 0) return;
-  const items: ListItem[] = [...picked.value].map((file) => {
-    const mod = existing.value.get(file.toLowerCase());
-    return {
-      file: mod?.fileName ?? file,
-      title: mod ? displayName(mod) : null,
-      workshopId: mod?.workshopId ?? null,
-    };
-  });
+  const items: ListItem[] = [];
+  // 合集整组进去：每一条都带同一个 groupId，清单里才是连续一块（界面上显示成一行），
+  // 应用 / 推送到游戏时仍然按文件名走，不用认识合集
+  for (const key of picked.value) {
+    const row = pickable.value.find((r) => r.key === key);
+    if (!row) continue;
+    for (const mod of rowFiles(row)) {
+      items.push({
+        file: mod.fileName,
+        title: displayTitle(mod),
+        workshopId: mod.workshopId ?? null,
+        groupId: row.kind === "group" ? row.group.id : null,
+        groupName: row.kind === "group" ? row.group.name : null,
+      });
+    }
+  }
   busy.value = true;
   try {
     lists.value = await api.listAddMods(props.libraryId, selected.value.id, items);
@@ -526,37 +763,213 @@ async function applyCurrent() {
   }
 }
 
-/* ---------------- 清单内拖拽排序 ---------------- */
-const dragIndex = ref<number | null>(null);
-const dragOverIndex = ref<number | null>(null);
+/* ---------------- 清单内排序（加载顺序） ---------------- */
+const dragKey = ref<string | null>(null);
+const dragOverKey = ref<string | null>(null);
+/**
+ * 刚被挪动的那一行。
+ *
+ * 位移动画（TransitionGroup 的 `rows-move`）负责「滑过去」，这里再让落位的那行
+ * 闪一下底色——一行从 #3 跳到 #1 时，光看它是滑过去的，没个落点反馈容易以为没生效。
+ */
+const movedKey = ref<string | null>(null);
+let movedTimer: ReturnType<typeof setTimeout> | undefined;
 
-function onItemDragStart(index: number) {
-  dragIndex.value = index;
+async function flashRow(key: string) {
+  // 先让 class 真的摘掉、下一帧再加回来：同一个元素连点两次也要能重播动画
+  movedKey.value = null;
+  await nextTick();
+  movedKey.value = key;
+  clearTimeout(movedTimer);
+  movedTimer = setTimeout(() => {
+    if (movedKey.value === key) movedKey.value = null;
+  }, 560);
 }
 
-function onItemDragOver(index: number, e: DragEvent) {
-  e.preventDefault();
-  dragOverIndex.value = index;
+/** 调顺序只在没筛选时开放：筛着拖，跨过几行是看不见的 */
+const canReorder = computed(() => listTags.value.length === 0);
+
+/**
+ * 把一行的新顺序落盘。
+ *
+ * 先改本地再请求：拖拽 / 连点上下箭头时界面要立刻跟手，等一次 IO 会有顿感。
+ * 连点时只认最后一次的返回值（`rowSeq`），否则先发的响应回来会把界面拽回去。
+ * 返回是否落盘成功——失败时不播「落位」高亮，免得闪了但实际没动。
+ */
+let rowSeq = 0;
+
+function applyRowsLocally(listId: string, mods: ListItem[]) {
+  lists.value = lists.value.map((l) => (l.id === listId ? { ...l, mods } : l));
 }
 
-async function onItemDrop(index: number) {
-  const from = dragIndex.value;
-  dragOverIndex.value = null;
-  dragIndex.value = null;
-  if (from === null || from === index || !selected.value) return;
+async function persistRows(rows: ListRow[], doneText?: string): Promise<boolean> {
   const list = selected.value;
-  const next = list.mods.slice();
-  const [moved] = next.splice(from, 1);
-  next.splice(index, 0, moved);
-  const files = next.map((m) => m.file);
-  busy.value = true;
+  if (!list) return false;
+  const before = list.mods;
+  const flat = rows.flatMap((row) => row.items);
+  applyRowsLocally(list.id, flat);
+  const seq = ++rowSeq;
   try {
-    lists.value = await api.listReorder(props.libraryId, list.id, files);
-    toast.success("已调整清单顺序（分享时会按这个顺序恢复）");
+    const next = await api.listReorder(
+      props.libraryId,
+      list.id,
+      flat.map((item) => item.file),
+    );
+    if (seq === rowSeq) lists.value = next;
+    if (doneText) toast.success(doneText);
+    return true;
+  } catch (err) {
+    if (seq === rowSeq) {
+      applyRowsLocally(list.id, before);
+      toast.error(toMessage(err));
+    }
+    return false;
+  }
+}
+
+/** 上移 / 下移一行（合集整块移动），`delta` 是 -1 / +1 */
+async function moveRow(key: string, delta: number) {
+  const rows = listRows.value.slice();
+  const from = rows.findIndex((row) => row.key === key);
+  const to = from + delta;
+  if (from < 0 || to < 0 || to >= rows.length) return;
+  const [moved] = rows.splice(from, 1);
+  rows.splice(to, 0, moved);
+  if (await persistRows(rows)) await flashRow(key);
+}
+
+/* ---------------- 拖拽换位（手写指针拖拽） ----------------
+ *
+ * 为什么不用 HTML5 drag：窗口开着 Tauri 的原生文件拖放（`dragDropEnabled: true`，
+ * 往窗口里拖 .vpk 要靠它拿真实路径），而在 Windows 上它会撤销 WebView2 自己的
+ * drop target、换成只认 CF_HDROP 的一个。页面里的 `dragstart` 照常触发，但
+ * `dragover` / `drop` 永远不会来，鼠标一路显示 🚫——表现就是「拖不动」。
+ * 指针事件不走那套 OLE 通道，所以这里自己算「拖到哪一行、前半还是后半」。
+ */
+/**
+ * 落在目标行的前半还是后半。
+ *
+ * 「拖到 B 上」得分成两种意思：插到 B 前面还是 B 后面。只看拖到哪一行的话，
+ * 往下拖永远差一位（想放到 C 后面，松开时却插到了 C 前面）。松手时按这个决定插哪。
+ */
+const dropSide = ref<"before" | "after">("before");
+
+/** 已经越过阈值、真的在拖（按下时还不算，否则点一下就会把行拿起来） */
+const draggingRow = ref(false);
+const DRAG_THRESHOLD = 5;
+
+/** 按下但还没移动：记下起点，用来区分「点击」和「拖动」 */
+let press: { key: string; x: number; y: number; pointerId: number } | null = null;
+/** 按下时的那一行（li）：指针捕获要设在它身上 */
+let pressEl: HTMLElement | null = null;
+
+function onRowPointerDown(key: string, e: PointerEvent) {
+  if (!canReorder.value || e.button !== 0) return;
+  const target = e.target as HTMLElement | null;
+  // 行里的按钮 / 输入框照旧走自己的点击，别被拖拽接管
+  if (target?.closest("button, input, a, textarea, select, label")) return;
+  press = { key, x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+  pressEl = e.currentTarget as HTMLElement;
+}
+
+function releasePress() {
+  if (press && pressEl?.hasPointerCapture?.(press.pointerId)) {
+    pressEl.releasePointerCapture(press.pointerId);
+  }
+  press = null;
+  pressEl = null;
+  draggingRow.value = false;
+  dragKey.value = null;
+  dragOverKey.value = null;
+  document.body.classList.remove("row-dragging");
+}
+
+function onRowPointerMove(e: PointerEvent) {
+  if (!press) return;
+  if (!draggingRow.value) {
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < DRAG_THRESHOLD) return;
+    draggingRow.value = true;
+    dragKey.value = press.key;
+    // 占住指针：拖出行外也照样收 move，不必在每个子元素上挂监听
+    pressEl?.setPointerCapture?.(press.pointerId);
+    document.body.classList.add("row-dragging");
+    window.getSelection()?.removeAllRanges();
+  }
+  // 捕获之后事件都回到源行，目标行只能靠坐标反查（不能信 e.target）
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  const rowEl = under?.closest<HTMLElement>("li.item[data-row-key]");
+  const key = rowEl?.dataset.rowKey ?? null;
+  if (!key || key === dragKey.value) {
+    dragOverKey.value = null;
+    return;
+  }
+  dragOverKey.value = key;
+  // clientY 和 getBoundingClientRect 都是视觉坐标（界面字号走 html{zoom}），
+  // 这里只做中线比较，两边同单位，不用再过 uiZoom 换算
+  const rect = rowEl!.getBoundingClientRect();
+  dropSide.value = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
+}
+
+async function onRowPointerUp(e: PointerEvent) {
+  const targetKey = dragOverKey.value;
+  const side = dropSide.value;
+  const fromKey = press?.key ?? null;
+  const started = draggingRow.value;
+  releasePress();
+  if (!started || !fromKey || !targetKey) return;
+  // 低层捕获后 click 仍会派发到源行；清单行本身没有点击行为，不用额外吞掉
+  e.preventDefault();
+  await dropRow(fromKey, targetKey, side);
+}
+
+/** 拖到一半按 Esc：当成没拖过 */
+function onDragKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && draggingRow.value) releasePress();
+}
+
+async function dropRow(fromKey: string, key: string, side: "before" | "after") {
+  if (!fromKey || fromKey === key) return;
+  const rows = listRows.value.slice();
+  const from = rows.findIndex((row) => row.key === fromKey);
+  if (from < 0) return;
+  const [moved] = rows.splice(from, 1);
+  // 抽走之后重新找目标下标，否则往下拖时会差一位
+  const at = rows.findIndex((row) => row.key === key);
+  if (at < 0) return;
+  rows.splice(side === "after" ? at + 1 : at, 0, moved);
+  const unchanged = rows.every((row, i) => row.key === listRows.value[i].key);
+  if (unchanged) return;
+  if (await persistRows(rows, "已调整清单顺序（应用 / 分享时按这个顺序）")) {
+    await flashRow(fromKey);
+  }
+}
+
+onMounted(() => window.addEventListener("keydown", onDragKeydown));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onDragKeydown);
+  document.body.classList.remove("row-dragging");
+});
+
+/** 整块移除合集；单条走 removeItem */
+async function removeRow(row: ListRow) {
+  const list = selected.value;
+  if (!list) return;
+  if (row.items.length === 1) {
+    await removeItem(row.items[0]);
+    return;
+  }
+  try {
+    lists.value = await api.listRemoveMods(
+      props.libraryId,
+      list.id,
+      row.items.map((item) => item.file),
+    );
+    toast.info(
+      `已从清单移除合集「${row.groupName}」（${row.items.length} 个文件，库内文件保留）`,
+    );
   } catch (err) {
     toast.error(toMessage(err));
   }
-  busy.value = false;
 }
 
 /** 把库里已经不存在的条目清掉（清单只存文件名，文件被删了就成了空引用） */
@@ -605,6 +1018,67 @@ async function copyShareCode() {
   else toast.error("复制失败，可以手动选中下面的分享码复制");
 }
 
+/** 保存中：按钮防连点，也用来显示「保存中…」 */
+const savingQr = ref(false);
+
+/**
+ * 把二维码画成 1024px 的 PNG。
+ *
+ * 屏幕上的二维码是 SVG（`createSvgTag`），直接按矢量重画一遍比截 DOM 清晰：
+ * 截图受界面缩放影响，存出来的图大小不固定，二维码边缘还会被抗锯齿糊掉。
+ * 画布必须铺白底——透明底的二维码不少手机扫描器认不出来。
+ */
+async function renderQrPng(size = 1024): Promise<Uint8Array> {
+  const svg = qrSvg.value;
+  if (!svg) throw new Error("还没有可保存的二维码");
+  const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml;charset=utf-8" }));
+  try {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("二维码渲染失败"));
+      img.src = url;
+    });
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("当前环境不支持 Canvas，没法导出图片");
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, size, size);
+    // 四周留一圈静区：贴边的二维码扫起来容易失败
+    const pad = Math.round(size * 0.06);
+    ctx.drawImage(img, pad, pad, size - pad * 2, size - pad * 2);
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("导出 PNG 失败");
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function saveQrCode() {
+  if (!qrSvg.value || savingQr.value) return;
+  savingQr.value = true;
+  try {
+    const png = await renderQrPng();
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const safeName = (selected.value?.name || "MOD清单").replace(/[\\/:*?"<>|]/g, "_");
+    const path = await save({
+      title: "保存二维码",
+      defaultPath: `${safeName}-分享码.png`,
+      filters: [{ name: "PNG 图片", extensions: ["png"] }],
+    });
+    if (!path) return; // 用户取消了保存框
+    await api.saveImageBytes(path, Array.from(png));
+    toast.success("二维码已保存，可直接发给朋友");
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    savingQr.value = false;
+  }
+}
+
 async function doImport() {
   importError.value = "";
   let payload: { name: string; mods: ListItem[] };
@@ -643,7 +1117,10 @@ onMounted(() => {
   window.addEventListener("keydown", onKey);
 });
 
-onUnmounted(() => window.removeEventListener("keydown", onKey));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
+  clearTimeout(movedTimer);
+});
 </script>
 
 <template>
@@ -709,20 +1186,39 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
             <template v-if="mode === 'edit'">
               <template v-if="selected">
                 <div class="pane-head">
-                  <input
-                    v-if="renaming"
-                    v-model="renameDraft"
-                    class="input name-input"
-                    maxlength="40"
-                    @keydown.enter.prevent="commitRename"
-                    @blur="commitRename"
-                  />
-                  <h3 v-else class="pane-title" @dblclick="startRename">
-                    {{ selected.name }}
-                    <button class="icon-btn tiny" title="重命名" @click="startRename">
-                      <Icon name="pencil" :size="13" />
-                    </button>
-                  </h3>
+                  <div class="pane-lead">
+                    <input
+                      v-if="renaming"
+                      v-model="renameDraft"
+                      class="input name-input"
+                      maxlength="40"
+                      @keydown.enter.prevent="commitRename"
+                      @blur="commitRename"
+                    />
+                    <h3 v-else class="pane-title" @dblclick="startRename">
+                      {{ selected.name }}
+                      <button class="icon-btn tiny" title="重命名" @click="startRename">
+                        <Icon name="pencil" :size="13" />
+                      </button>
+                    </h3>
+
+                    <!-- 标签筛选：与库页面同一个浮层、同一套判定（命中任一即可）。
+                         跟标题同一行，省掉单独那一条空白行 -->
+                    <div v-if="selected.mods.length" class="pick-bar list-bar">
+                      <TagFilterPopover
+                        :tags="listTagSet"
+                        :selected="listTags"
+                        :counts="listTagCounts"
+                        :count-of="listTagCountOf"
+                        :lang="tagLang"
+                        :z-index="90"
+                        @update="(next) => (listTags = next)"
+                      />
+                      <span v-if="listTags.length" class="list-filter-note">
+                        筛出 {{ visibleCount }} / {{ selected.mods.length }} 个
+                      </span>
+                    </div>
+                  </div>
                   <div class="pane-actions">
                     <button
                       class="btn btn-sm primary"
@@ -769,6 +1265,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
                 <div class="meta-line">
                   共 {{ selected.mods.length }} 个 MOD
+                  <template v-if="groupCount"> · {{ groupCount }} 个合集 </template>
                   <template v-if="missingCount">
                     · <span class="warn">{{ missingCount }} 个未下载</span>
                     <button class="link" :disabled="verifying" @click="verifyAndFetch">
@@ -778,23 +1275,6 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   </template>
                   · 清单只是引用，移除条目不会删除库里的文件
                 </div>
-
-                <!-- 标签筛选：与库页面同一个浮层、同一套判定（命中任一即可） -->
-                <div v-if="selected.mods.length" class="pick-bar list-bar">
-                  <TagFilterPopover
-                    :tags="listTagSet"
-                    :selected="listTags"
-                    :counts="listTagCounts"
-                    :count-of="listTagCountOf"
-                    :lang="tagLang"
-                    :z-index="90"
-                    @update="(next) => (listTags = next)"
-                  />
-                  <span v-if="listTags.length" class="list-filter-note">
-                    筛出 {{ visibleItems.length }} / {{ selected.mods.length }} 个
-                  </span>
-                </div>
-
                 <div v-if="listTags.length" class="pick-tags">
                   <span class="pick-tags-label">标签</span>
                   <button
@@ -810,38 +1290,151 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   <button class="link" @click="clearListTags()">清空</button>
                 </div>
 
+                <div v-if="selected.mods.length" class="order-head">
+                  <span class="order-head-label">加载顺序</span>
+                  <span class="order-head-hint">
+                    {{
+                      canReorder
+                        ? "从上到下就是应用清单时的加载顺序 · 拖动整行或点 ↑ ↓ 调整"
+                        : "清掉标签筛选才能调整顺序"
+                    }}
+                  </span>
+                </div>
+
                 <div v-if="!selected.mods.length" class="pane-empty">
                   这个清单还是空的。点右上角「添加 MOD」从当前库里挑几个。
                 </div>
-                <div v-else-if="!visibleItems.length" class="pane-empty">
+                <div v-else-if="!visibleRows.length" class="pane-empty">
                   没有符合标签筛选的条目。
                 </div>
-                <ul v-else class="items">
+                <!-- TransitionGroup 负责「换位动画」：调顺序时两行是滑过去，不是瞬移 -->
+                <TransitionGroup v-else name="rows" tag="ul" class="items">
+                  <!--
+                    头行和（展开后的）合集成员是同一个 `li` 的两种长相，不是两个元素：
+                    TransitionGroup 要求每个直接子元素有唯一 key，嵌套/并列两种标签容易
+                    撞 key 出幽灵行。合集成员靠缩进挂在头行下面，动画照样逐行播。
+                  -->
                   <li
-                    v-for="v in visibleItems"
-                    :key="v.item.file"
+                    v-for="entry in displayRows"
+                    :key="entry.key"
                     class="item"
-                    :class="{ dragging: dragIndex === v.index, 'drop-target': dragOverIndex === v.index }"
-                    draggable="true"
-                    @dragstart="onItemDragStart(v.index)"
-                    @dragover="onItemDragOver(v.index, $event)"
-                    @dragend="dragIndex = null"
-                    @drop="onItemDrop(v.index)"
+                    :data-row-key="entry.kind === 'head' ? entry.row.key : undefined"
+                    :class="{
+                      member: entry.kind === 'member',
+                      dragging: entry.kind === 'head' && dragKey === entry.row.key,
+                      'drop-target': dragOverKey === entry.row.key,
+                      'drop-after': dragOverKey === entry.row.key && dropSide === 'after',
+                      'item-group': entry.kind === 'head' && !!entry.row.groupId,
+                      locked: entry.kind === 'head' && !canReorder,
+                      'just-moved': entry.kind === 'head' && movedKey === entry.row.key,
+                    }"
+                    @pointerdown="onRowPointerDown(entry.row.key, $event)"
+                    @pointermove="onRowPointerMove"
+                    @pointerup="onRowPointerUp"
+                    @pointercancel="releasePress"
                   >
-                    <span class="rank">{{ v.index + 1 }}</span>
-                    <div class="item-main">
-                      <span class="item-title">{{ titleOf(v.item) }}</span>
-                      <span class="item-file">{{ v.item.file }}</span>
-                    </div>
-                    <span v-if="v.item.workshopId" class="chip workshop">WORKSHOP</span>
-                    <span v-if="isMissing(v.item)" class="chip missing" title="库里还没有这个 MOD">
-                      未下载
+                    <span
+                      class="rank"
+                      :class="{
+                        sub: entry.kind === 'member',
+                        range: entry.kind === 'head' && !!entry.row.groupId,
+                      }"
+                      :title="rankTitle(entry)"
+                    >
+                      {{ rankLabel(entry) }}
                     </span>
-                    <button class="icon-btn tiny" title="从清单移除" @click="removeItem(v.item)">
-                      <Icon name="x" :size="14" />
+                    <button
+                      v-if="entry.kind === 'head' && entry.row.groupId"
+                      class="caret"
+                      :class="{ open: isExpanded(entry.row.groupId) }"
+                      :title="isExpanded(entry.row.groupId) ? '收起合集成员' : '展开合集成员'"
+                      @click.stop="toggleExpand(entry.row.groupId)"
+                    >
+                      <Icon name="chevronRight" :size="13" />
+                    </button>
+                    <div class="item-main">
+                      <template v-if="entry.kind === 'head'">
+                        <span class="item-title">
+                          {{ entry.row.groupId ? entry.row.groupName : titleOf(entry.row.items[0]) }}
+                        </span>
+                        <span
+                          class="item-file"
+                          :title="entry.row.items.map((m) => m.file).join('\n')"
+                        >
+                          <template v-if="entry.row.groupId">
+                            {{ entry.row.items.length }} 个文件<template
+                              v-if="listRowBytes(entry.row)"
+                            >
+                              · {{ listRowBytes(entry.row) }}</template>
+                          </template>
+                          <template v-else>{{ modSubtitle(entry.row.items[0]) }}</template>
+                        </span>
+                      </template>
+                      <template v-else>
+                        <span class="item-title">{{ titleOf(entry.item) }}</span>
+                        <span class="item-file" :title="entry.item.file">{{
+                          modSubtitle(entry.item)
+                        }}</span>
+                      </template>
+                    </div>
+                    <template v-if="entry.kind === 'head'">
+                      <span v-if="entry.row.groupId" class="chip group">合集</span>
+                      <span
+                        v-if="entry.row.items.some((m) => m.workshopId)"
+                        class="chip workshop"
+                      >
+                        WORKSHOP
+                      </span>
+                      <span
+                        v-if="entry.row.items.some((m) => isMissing(m))"
+                        class="chip missing"
+                        title="库里还没有这个 MOD"
+                      >
+                        {{
+                          entry.row.items.filter((m) => isMissing(m)).length ===
+                          entry.row.items.length
+                            ? "未下载"
+                            : "部分未下载"
+                        }}
+                      </span>
+                      <span class="reorder">
+                        <button
+                          class="icon-btn tiny"
+                          title="上移一位"
+                          :disabled="!canReorder || entry.row.start === 0"
+                          @click.stop="moveRow(entry.row.key, -1)"
+                        >
+                          <Icon name="arrowUp" :size="12" />
+                        </button>
+                        <button
+                          class="icon-btn tiny"
+                          title="下移一位"
+                          :disabled="
+                            !canReorder ||
+                            entry.row.start + entry.row.items.length >= selected.mods.length
+                          "
+                          @click.stop="moveRow(entry.row.key, 1)"
+                        >
+                          <Icon name="arrowDown" :size="12" />
+                        </button>
+                      </span>
+                    </template>
+                    <span v-else-if="isMissing(entry.item)" class="chip missing">未下载</span>
+                    <button
+                      class="icon-btn tiny"
+                      :title="
+                        entry.kind === 'member'
+                          ? '从清单移除这个文件'
+                          : entry.row.groupId
+                            ? '从清单移除整块合集'
+                            : '从清单移除'
+                      "
+                      @click.stop="entry.kind === 'head' ? removeRow(entry.row) : removeItem(entry.item)"
+                    >
+                      <Icon name="x" :size="13" />
                     </button>
                   </li>
-                </ul>
+                </TransitionGroup>
               </template>
               <div v-else class="pane-empty">
                 <Icon name="lists" :size="26" />
@@ -856,7 +1449,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                 <div class="pane-actions">
                   <button class="btn btn-ghost btn-sm" @click="mode = 'edit'">返回</button>
                   <button class="btn btn-sm primary" :disabled="!picked.size" @click="confirmPick">
-                    加入清单（{{ picked.size }}）
+                    加入清单（{{ pickedFiles }}）
                   </button>
                 </div>
               </div>
@@ -903,26 +1496,33 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
               </div>
               <ul v-else class="items pick">
                 <li
-                  v-for="mod in pickable"
-                  :key="mod.fileName"
+                  v-for="row in pickable"
+                  :key="row.key"
                   class="item pick-item"
-                  :class="{ on: picked.has(mod.fileName) }"
-                  @click="togglePick(mod.fileName)"
+                  :class="{ on: picked.has(row.key) }"
+                  @click="togglePick(row.key)"
                 >
-                  <span class="checkbox" :class="{ on: picked.has(mod.fileName) }">
-                    <Icon v-if="picked.has(mod.fileName)" name="check" :size="11" />
+                  <span class="checkbox" :class="{ on: picked.has(row.key) }">
+                    <Icon v-if="picked.has(row.key)" name="check" :size="11" />
                   </span>
                   <div class="item-main">
-                    <span class="item-title">{{ displayName(mod) }}</span>
-                    <span class="item-file">{{ mod.fileName }}</span>
+                    <span class="item-title">
+                      {{ row.kind === "group" ? row.group.name : displayTitle(row.mod) }}
+                    </span>
+                    <span class="item-file">{{ rowFileLine(row) }}</span>
                   </div>
-                  <span v-for="tag in activeTags(mod).slice(0, 2)" :key="tag" class="chip tag">
+                  <span v-if="row.kind === 'group'" class="chip group">
+                    合集 · {{ row.mods.length }} 个文件
+                  </span>
+                  <span v-for="tag in rowTags(row).slice(0, 2)" :key="tag" class="chip tag">
                     {{ labelOf(tag) }}
                   </span>
-                  <span v-if="activeTags(mod).length > 2" class="chip tag">
-                    +{{ activeTags(mod).length - 2 }}
+                  <span v-if="rowTags(row).length > 2" class="chip tag">
+                    +{{ rowTags(row).length - 2 }}
                   </span>
-                  <span v-if="mod.workshopId" class="chip workshop">WORKSHOP</span>
+                  <span v-if="rowFiles(row).some((m) => m.workshopId)" class="chip workshop">
+                    WORKSHOP
+                  </span>
                 </li>
               </ul>
             </template>
@@ -947,6 +1547,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   <textarea class="code" readonly :value="shareCode" rows="5" />
                   <div class="share-actions">
                     <button class="btn btn-sm primary" @click="copyShareCode">复制分享码</button>
+                    <button class="btn btn-sm" :disabled="savingQr" @click="saveQrCode">
+                      <Icon name="download" :size="13" />
+                      {{ savingQr ? "保存中…" : "保存二维码" }}
+                    </button>
                     <span class="share-count">{{ selected?.mods.length }} 个 MOD</span>
                   </div>
                   <p class="share-note">
@@ -1184,6 +1788,15 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   flex-wrap: wrap;
 }
 
+/* 标题 + 标签筛选挤在同一行：标签原本单独占一行，白白浪费一条高度 */
+.pane-lead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .pane-title {
   display: flex;
   align-items: center;
@@ -1271,6 +1884,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 }
 
 .item {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -1281,9 +1895,27 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   cursor: grab;
 }
 
+/* 合集整块：左边一道强调色，和单个 MOD 区分开 */
+.item.item-group {
+  border-left: 2px solid var(--accent-line);
+}
+
+/* 标签筛选着的时候不允许调顺序，别再给「可拖」的手型 */
+.item.locked {
+  cursor: default;
+}
+
 .item.dragging {
   opacity: 0.45;
   cursor: grabbing;
+}
+
+/* 拖拽期间全窗口一个手势：指针走到别的行、别的按钮上也不会闪回文字光标，
+   顺便禁掉选中文字（手写拖拽没有浏览器原生拖拽那套自动处理） */
+:global(body.row-dragging),
+:global(body.row-dragging *) {
+  cursor: grabbing !important;
+  user-select: none !important;
 }
 
 .item.drop-target {
@@ -1291,19 +1923,203 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   box-shadow: 0 0 0 1px var(--accent-line) inset;
 }
 
+/* 插入位置指示线：落在目标行前半就画在上面，后半画在下面（松手就插到那一侧）。
+   线画在**行内侧**而不是行外面 -3px：`.items` 是 overflow 容器，画到外面会被
+   裁掉——拖到第一行前面时正好落在裁切边上，看起来像什么提示都没有。 */
+.item.drop-target::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent-line);
+  pointer-events: none;
+}
+
+.item.drop-target.drop-after::after {
+  top: auto;
+  bottom: 0;
+}
+
+/*
+ * 换位动画（TransitionGroup 的 FLIP）：
+ * Vue 在调顺序前后各量一次位置，给要挪的行加 `.rows-move` 并临时套上反向 transform，
+ * 再过渡回 0，于是两行是「滑过去」交换，而不是闪一下瞬移。
+ * 只动 transform（合成层），一屏几十行也不会掉帧。
+ */
+.rows-move {
+  transition: transform 0.26s cubic-bezier(0.22, 0.68, 0.35, 1);
+}
+
+/* 落位反馈：被挪动的那行底色亮一下再退回去，和位移动画配着看才知道「是它动了」 */
+.item.just-moved {
+  animation: row-land 0.55s ease-out;
+}
+
+@keyframes row-land {
+  0% {
+    background: var(--accent-soft);
+  }
+  100% {
+    background: var(--bg-elev, var(--panel));
+  }
+}
+
+/* 加载顺序号：`#12` 这种，位数变化时别让整行抖 */
 .rank {
   flex: 0 0 auto;
-  width: 20px;
+  min-width: 30px;
   height: 20px;
+  padding: 0 6px;
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: var(--fill-soft);
+  color: var(--text-dim);
   font-size: 11px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   user-select: none;
+}
+
+/* 合集展开按钮：收起时箭头朝右，展开转 90° */
+.caret {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.caret:hover {
+  background: var(--fill-soft);
+  color: var(--text);
+}
+
+.caret .icon {
+  transition: transform 0.16s ease;
+}
+
+.caret.open .icon {
+  transform: rotate(90deg);
+}
+
+/*
+ * 合集成员行：和头行平级、靠缩进挂在下面。
+ *
+ * 不写成头行的子列表是有原因的——子列表里的行拿不到 TransitionGroup 的位移过渡，
+ * 整块上移时只有头行会滑，成员会瞬移。
+ */
+.item.member {
+  margin-left: 24px;
+  padding: 6px 10px 6px 8px;
+  background: var(--fill-soft);
+  border-style: dashed;
+  cursor: default;
+  animation: member-in 0.18s ease-out;
+}
+
+.item.member .item-title {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.item.member .rank.sub {
+  min-width: 26px;
+  height: 18px;
+  background: transparent;
+  border: 1px solid var(--border);
+  font-weight: 500;
+  font-size: 10.5px;
+}
+
+@keyframes member-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/*
+ * 收起合集 / 删掉一行：和展开（member-in）同向同速的淡出 + 收高。
+ *
+ * 两个坑都踩过：
+ * 1. 不能加 `position: absolute`——一脱流，Vue 的 FLIP 会把这几行算成「从远处飞回来」，
+ *    几个成员叠在列表顶上一起淡出，就是用户看到的残影；
+ * 2. 选择器必须写到 `.item.rows-leave-active` 并且放在 `.item.member` / `.item.just-moved`
+ *    之后——那两条也声明了 animation，同分优先级时后出现的赢，否则 member 上的
+ *    `member-in` 会把收起的动画顶掉（表现是 opacity 瞬间 0、高度却没收）。
+ */
+.item.rows-leave-active {
+  overflow: hidden;
+  animation: row-collapse 0.18s ease-out forwards;
+  pointer-events: none;
+}
+
+@keyframes row-collapse {
+  0% {
+    opacity: 1;
+    max-height: 76px;
+  }
+  100% {
+    opacity: 0;
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-top-width: 0;
+    border-bottom-width: 0;
+  }
+}
+
+/* 合集整块的区间标 `#2–5` 比单条宽一点，留够位置别把标题挤变形 */
+.rank.range {
+  min-width: 46px;
+}
+
+.order-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 0 2px;
+  margin-top: 2px;
+}
+
+.order-head-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.order-head-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+/* 上移 / 下移紧挨着，别和删除按钮混成一排点错 */
+.reorder {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 2px;
+}
+
+/* 第一行的 ↑、最后一行的 ↓ 直接不出现（仍留着占位，否则两行按钮会错位） */
+.reorder button:disabled {
+  visibility: hidden;
 }
 
 .item-main {
@@ -1350,6 +2166,14 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   border-color: var(--danger-line);
 }
 
+/* 合集整组出现：和单个 MOD 区分开，别让人以为只加了第一包 */
+.chip.group {
+  letter-spacing: 0;
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
+}
+
 /* ---- 挑选 ---- */
 .pick-bar {
   display: flex;
@@ -1361,7 +2185,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 /* 清单内容区的筛选条：左边是标签浮层，右边说明筛出几个 */
 .list-bar {
   justify-content: flex-start;
-  margin-top: 10px;
+  /* 已经挪到标题那一行了，不用再压一条上边距 */
+  margin-top: 0;
 }
 
 .list-filter-note {

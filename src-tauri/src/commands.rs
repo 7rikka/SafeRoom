@@ -2804,6 +2804,23 @@ pub fn list_remove_mod(
     Ok(store.all().to_vec())
 }
 
+/// 一次从清单里摘掉多个文件（整块移除一个合集）。
+#[tauri::command]
+pub fn list_remove_mods(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    id: String,
+    files: Vec<String>,
+) -> AppResult<Vec<lists::ModList>> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let mut store = lists::ListStore::load(&ctx.mods_dir);
+    let removed = store.remove_mods(&id, &files)?;
+    store.save()?;
+    logs::cmd("lists", format!("清单 {id} 移除 {removed} 个 MOD"));
+    Ok(store.all().to_vec())
+}
+
 /// 用分享码导入清单：前端解码出名字和条目，这里只负责落盘。
 #[tauri::command]
 pub fn list_import(
@@ -3361,6 +3378,32 @@ pub fn debug_export(app: AppHandle, file_name: String, content: String) -> AppRe
     std::fs::write(&target, content)?;
     logs::info("debug", format!("日志已导出：{}", target.display()));
     Ok(target.to_string_lossy().to_string())
+}
+
+/// 把前端生成的图片写到用户选的路径（清单分享二维码的「保存图片」）。
+///
+/// 路径来自系统保存对话框，但这条命令前端可以任意调，所以仍然只放行图片后缀——
+/// 别让它变成「往任意位置写任意内容」的后门。
+#[tauri::command]
+pub fn save_image(path: String, data: Vec<u8>) -> AppResult<String> {
+    let target = std::path::PathBuf::from(&path);
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "svg" | "jpg" | "jpeg" | "webp") {
+        return Err(AppError::other("只能保存为图片文件（png / svg）"));
+    }
+    if data.is_empty() {
+        return Err(AppError::other("图片内容是空的，没有写入"));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target, &data)?;
+    logs::info("cmd", format!("图片已保存：{}", target.display()));
+    Ok(path)
 }
 
 /* ---------------- 调试：所有缓存 ---------------- */
