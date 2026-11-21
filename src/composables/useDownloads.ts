@@ -3,6 +3,7 @@ import { api, onDownloadUpdate, toMessage } from "@/api";
 import type { DownloadTask } from "@/types";
 import { useToast } from "./useToast";
 import { useLibrary } from "./useLibrary";
+import { confirmMeteredDownload } from "./useMeteredGuard";
 
 /**
  * 下载队列的全局状态。
@@ -131,6 +132,8 @@ export function useDownloads() {
     // 合集一次入队十几条，逐条弹 toast 会糊满屏幕，调用方自己汇总提示
     options: { silent?: boolean } = {},
   ) {
+    // 节流模式：计费网络下先问一句。判不出来 / 没开开关都是直接放行
+    if (!(await confirmMeteredDownload(payload.title ?? null))) return null;
     starting.value = true;
     try {
       const { task, created } = await api.downloadAdd(payload);

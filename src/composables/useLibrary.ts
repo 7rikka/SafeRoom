@@ -42,6 +42,10 @@ const maxConcurrentDownloads = ref<number>(2);
 const verifyDownloads = ref(true);
 /** 下载 MOD 时是否走代理 */
 const downloadViaProxy = ref(true);
+/** Steam CDN 节点优选：自动测速挑最快的 IP（只在下载不走代理时生效） */
+const downloadCdnOptimize = ref(false);
+/** 节流模式：计费网络下开始下载前先确认 */
+const meteredGuard = ref(false);
 /** 下载任务的桌面右下角提醒 */
 const notifications = ref(true);
 /** 侧栏底部的帧率读数（诊断用） */
@@ -314,6 +318,8 @@ export function useLibrary() {
       maxConcurrentDownloads.value = boot.settings.maxConcurrentDownloads ?? 2;
       verifyDownloads.value = boot.settings.verifyDownloads ?? true;
       downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
+      downloadCdnOptimize.value = boot.settings.downloadCdnOptimize ?? false;
+      meteredGuard.value = boot.settings.meteredGuard ?? false;
       notifications.value = boot.settings.notifications ?? true;
       showFps.value = boot.settings.showFps ?? false;
       autoBackfillTitles.value = boot.settings.autoBackfillTitles ?? true;
@@ -561,6 +567,29 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 删完 MOD 之后，把「一个成员都不剩」的合集从界面上摘掉。
+   *
+   * 后端删文件时已经 `groups.forget()`，空合集在 `groups.json` 里当场解散；但这个
+   * 命令只回新的 MOD 列表，不带上合集。不在这里同步的话，界面会一直挂着那行
+   * 「0 个文件」的空合集（删光整库最明显），要等下次刷新才消失。
+   *
+   * 只摘「删完之后真没成员」的：分包地图少一个 Part 时合集还有别的文件，得留着。
+   * 除了这批刚删掉的文件，`remaining` 里查不到的成员也算没了（可能在资源管理器里
+   * 被手动删掉），一并算作空。
+   */
+  function pruneEmptyGroups(gone: string[], remaining: ModEntry[]) {
+    if (!groups.value.length) return;
+    const dropped = new Set(gone.map(folderKey));
+    const alive = new Set(remaining.map((m) => folderKey(m.fileName)));
+    groups.value = groups.value.filter((group) =>
+      group.members.some((file) => {
+        const k = folderKey(file);
+        return !dropped.has(k) && alive.has(k);
+      }),
+    );
+  }
+
   /** 删除 MOD：文件移入回收站，并刷新列表。返回是否成功。 */
   async function deleteMod(mod: ModEntry): Promise<boolean> {
     if (!activeId.value) return false;
@@ -569,6 +598,10 @@ export function useLibrary() {
     try {
       const next = await api.deleteMod(libraryId, fileName);
       mods.value = next;
+      pruneEmptyGroups([fileName], next);
+      // 以盘上的 groups.json 为准再对齐一次：删掉的这个文件可能同时牵动
+      // 好几个合集（历史数据里一个文件挂两个合集的情况）逐个 prune 容易漏
+      void loadGroups(libraryId);
       toast.success(`已删除「${(mod.customTitle ?? mod.workshopTitle ?? mod.title).trim() || fileName}」，文件已移入回收站`);
       return true;
     } catch (err) {
@@ -587,9 +620,12 @@ export function useLibrary() {
     permanent: boolean,
   ): Promise<{ deleted: number; failed: string[] } | null> {
     if (!activeId.value || !files.length) return null;
+    const libraryId = activeId.value;
     try {
-      const res = await api.deleteMods(activeId.value, files, permanent);
+      const res = await api.deleteMods(libraryId, files, permanent);
       mods.value = res.mods;
+      pruneEmptyGroups(files, res.mods);
+      void loadGroups(libraryId);
       return { deleted: res.deleted, failed: res.failed };
     } catch (err) {
       toast.error(`删除失败：${toMessage(err)}`);
@@ -769,6 +805,55 @@ export function useLibrary() {
         settingsRef.value = { ...settingsRef.value, downloadViaProxy: saved };
       }
       toast.success(saved ? "下载将使用代理" : "下载已改为直连（不走代理）");
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /**
+   * CDN 节点优选开关。
+   *
+   * 打开之后后端会在缓存过期时自动测一轮；关掉只是不再钉节点，测速结果留着，
+   * 下次打开不用重新等。
+   */
+  async function setDownloadCdnOptimize(enabled: boolean) {
+    try {
+      const saved = await api.setCdnOptimize(enabled);
+      downloadCdnOptimize.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, downloadCdnOptimize: saved };
+      }
+      toast.success(
+        saved
+          ? "已开启节点优选：会自动测速并挑最快的 CDN 节点"
+          : "已关闭节点优选，下载按系统 DNS 解析",
+      );
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /**
+   * 节流模式开关。
+   *
+   * 只影响「新任务进队」时的确认弹窗，不会暂停已经在跑的任务。
+   */
+  async function setMeteredGuard(enabled: boolean) {
+    try {
+      const saved = await api.setMeteredGuard(enabled);
+      meteredGuard.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, meteredGuard: saved };
+      }
+      toast.success(
+        saved
+          ? "已开启节流模式：计费网络下下载前会先确认"
+          : "已关闭节流模式，下载不再提示计费网络",
+      );
       return saved;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1404,6 +1489,10 @@ export function useLibrary() {
     maxConcurrentDownloads,
     verifyDownloads,
     downloadViaProxy,
+    downloadCdnOptimize,
+    setDownloadCdnOptimize,
+    meteredGuard,
+    setMeteredGuard,
     notifications,
     autoBackfillTitles,
     setAutoBackfill,

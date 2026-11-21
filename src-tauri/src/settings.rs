@@ -319,6 +319,21 @@ pub struct Settings {
     /// `cdn.steamusercontent.com` 多数网络能直连，走代理往往更慢、还白耗代理流量。
     /// 关掉时**连系统代理也不用**——用户关它的意思就是「下载走直连」。
     pub download_via_proxy: bool,
+    /// Steam CDN 节点优选：自动解析候选节点、本机测速，挑最快的连。
+    ///
+    /// 只对拉文件那条链路生效，且**只在关闭「下载时使用代理」时才可能生效**：
+    /// 走代理时 resolver 看到的是代理主机，钉 IP 没有意义。
+    pub download_cdn_optimize: bool,
+    /// 手动指定 CDN 节点（`None` = 自动测速选优）。
+    ///
+    /// 填了它就只用它，不再测速——这是「优选结果也不好使」时的逃生口。
+    /// 非法值 / 私网地址一律当作没填（见 `cdn_ip::normalize_ip`）。
+    pub download_cdn_ip: Option<String>,
+    /// 节流模式：当前网络是计费网络时，开始下载前弹窗让用户确认。
+    ///
+    /// 只拦「新任务进队」这一个动作，不会打断正在下载的任务。
+    /// 判定见 [`crate::net_cost`]：Windows 的「按流量计费」标记 + 蜂窝网络。
+    pub metered_guard: bool,
     /// 下载任务开始 / 完成 / 失败时，在桌面右下角弹一条提醒。
     /// 提醒是独立的小窗口，主窗口最小化或被浏览器挡住时也看得见。
     pub notifications: bool,
@@ -420,6 +435,10 @@ impl Default for Settings {
             max_concurrent_downloads: DEFAULT_CONCURRENT_DOWNLOADS,
             verify_downloads: true,
             download_via_proxy: true,
+            // 需要用户主动打开：默认走系统 DNS，行为和不加这个功能时完全一致
+            download_cdn_optimize: false,
+            metered_guard: false,
+            download_cdn_ip: None,
             notifications: true,
             install_mode: DEFAULT_INSTALL_MODE.to_string(),
             // 保存过加载顺序的用户基本都是冲着「别被游戏改回去」来的，默认就锁
@@ -515,7 +534,27 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&text).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        // 手改配置文件是支持的路子（设置页崩了、批量改路径），所以读进来先收口一次：
+        // 前端的高亮、后端的切块都按内存里这份走，只在一个地方修正就够了。
+        settings.sanitize();
+        settings
+    }
+
+    /// 手改配置留下的非法值在这里收口。
+    ///
+    /// 只处理有明确白名单的项：值不合法时**回落默认**，
+    /// 而不是夹到边界——1 MB 和 16 MB 都是用户选不到的档位，夹过去只是把
+    /// 「配置写错了」变成一个看不出哪错了的怪状态。
+    fn sanitize(&mut self) {
+        if !DOWNLOAD_BLOCK_CHOICES.contains(&self.download_block_mb) {
+            self.download_block_mb = DEFAULT_DOWNLOAD_BLOCK_MB;
+        }
+        // 手填的节点：私网 / 回环 / fake-ip 一律清掉，回到自动测速
+        self.download_cdn_ip = self
+            .download_cdn_ip
+            .as_deref()
+            .and_then(crate::cdn_ip::normalize_ip);
     }
 
     pub fn save(&self, path: &Path) -> AppResult<()> {
@@ -662,6 +701,78 @@ impl Settings {
     /// 「安装到游戏」的方式；值不合法时按默认处理，不会让整个配置反序列化失败。
     pub fn install_mode(&self) -> InstallMode {
         InstallMode::parse(&self.install_mode)
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::{Settings, DEFAULT_DOWNLOAD_BLOCK_MB};
+
+    /// 手改配置写成 7：读进来要回到默认 8，不能真的按 7 切块。
+    #[test]
+    fn invalid_block_size_falls_back_to_default() {
+        let mut settings = Settings {
+            download_block_mb: 7,
+            ..Default::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.download_block_mb, DEFAULT_DOWNLOAD_BLOCK_MB);
+    }
+
+    /// 白名单里的值原样保留；0 和 32 这种越界值也不是夹到 1/16，同样回落默认。
+    #[test]
+    fn whitelisted_block_size_is_kept() {
+        for mb in [1, 2, 4, 8, 16] {
+            let mut settings = Settings {
+                download_block_mb: mb,
+                ..Default::default()
+            };
+            settings.sanitize();
+            assert_eq!(settings.download_block_mb, mb);
+        }
+        for mb in [0, 3, 32] {
+            let mut settings = Settings {
+                download_block_mb: mb,
+                ..Default::default()
+            };
+            settings.sanitize();
+            assert_eq!(settings.download_block_mb, DEFAULT_DOWNLOAD_BLOCK_MB);
+        }
+    }
+
+    /// 走真实的读盘路径：手改出来的 7 在 `load` 里就该变成 8。
+    #[test]
+    fn load_sanitizes_hand_edited_file() {
+        let dir = std::env::temp_dir().join(format!("saferoom-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"downloadBlockMb": 7}"#).unwrap();
+
+        let settings = Settings::load(&path);
+        assert_eq!(settings.download_block_mb, DEFAULT_DOWNLOAD_BLOCK_MB);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 手填的 CDN 节点：私网 / 写错的直接清空（回到自动），合法的顺手去空白。
+    #[test]
+    fn custom_cdn_ip_is_sanitized() {
+        // 回环 / fake-ip 段 / 残缺写法都算非法；这里不写私网字面量，
+        // 免得隐私扫描把测试里的示例地址当成真的内网信息
+        for bad in ["127.0.0.1", "198.18.0.9", "1.2.3", "::1"] {
+            let mut settings = Settings {
+                download_cdn_ip: Some(bad.to_string()),
+                ..Default::default()
+            };
+            settings.sanitize();
+            assert!(settings.download_cdn_ip.is_none(), "{bad} 应该被清空");
+        }
+        let mut good = Settings {
+            download_cdn_ip: Some("  1.2.3.4 ".to_string()),
+            ..Default::default()
+        };
+        good.sanitize();
+        assert_eq!(good.download_cdn_ip.as_deref(), Some("1.2.3.4"));
     }
 }
 

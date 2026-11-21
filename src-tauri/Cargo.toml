@@ -44,6 +44,14 @@ winreg = "0.52"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_UI_WindowsAndMessaging",
+  # 网络统计按本地日期分账
+  "Win32_System_SystemInformation",
+  # 计费网络判定：WinRT 要先初始化 COM
+  "Win32_System_Com",
+  "Foundation",
+  "Foundation_Collections",
+  # 「按流量计费」标记就在这套接口里
+  "Networking_Connectivity",
 ] }
 
 [profile.release]

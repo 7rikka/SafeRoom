@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1265,7 +1264,11 @@ pub async fn image_meta(state: State<'_, AppState>, url: String) -> AppResult<Op
         let agent = workshop::http_agent(proxy.as_deref())?;
         // HEAD 被图床拒掉不算错误：这只是个「顺手显示大小」的附加信息
         let resp = match agent.head(&url).call() {
-            Ok(resp) => resp,
+            Ok(resp) => {
+                // HEAD 没有响应体，只记一次请求
+                crate::netstat::count(crate::netstat::NetKind::Image);
+                resp
+            }
             Err(err) => {
                 logs::net("image", format!("HEAD 拿不到大小 · {err}"));
                 return Ok(None);
@@ -1308,11 +1311,8 @@ pub async fn image_save(
             .get(&url)
             .call()
             .map_err(|e| AppError::other(format!("下载图片失败：{e}")))?;
-        let mut bytes: Vec<u8> = Vec::new();
         // 图片不可能上百 MB，给个上限免得被异常响应写爆内存
-        resp.into_reader()
-            .take(64 * 1024 * 1024)
-            .read_to_end(&mut bytes)?;
+        let bytes = crate::netstat::read_bytes(resp, crate::netstat::NetKind::Image, 64 * 1024 * 1024)?;
         if bytes.is_empty() {
             return Err(AppError::other("下载到的图片是空的"));
         }
@@ -1405,11 +1405,8 @@ pub async fn image_fetch(state: State<'_, AppState>, url: String) -> AppResult<S
             .filter(|v| v.starts_with("image/"))
             .unwrap_or("image/jpeg")
             .to_string();
-        let mut bytes: Vec<u8> = Vec::new();
         // 简介里的配图一般几百 KB，给 8 MB 上限足够，也防着被超大响应拖死
-        resp.into_reader()
-            .take(8 * 1024 * 1024)
-            .read_to_end(&mut bytes)?;
+        let bytes = crate::netstat::read_bytes(resp, crate::netstat::NetKind::Image, 8 * 1024 * 1024)?;
         if bytes.is_empty() {
             return Err(AppError::other("取回来的图片是空的"));
         }
@@ -1709,6 +1706,14 @@ pub fn download_list(state: State<'_, AppState>) -> AppResult<Vec<downloads::Dow
     // 历史记录里的「已完成」要按当前磁盘再核一遍：MOD 库里删掉文件之后
     // 工坊页不该继续显示「已下载 · 已写入」
     downloads::mark_presence(&settings, &mut list);
+    // 老记录的节点归属地补一下（字段是后加的）：只查本地测速缓存，不发请求，
+    // 缓存里没有就维持 None，界面照旧只显示 IP
+    for task in list.iter_mut() {
+        if task.cdn_geo.is_none() {
+            let geo = task.cdn_ip.as_deref().and_then(crate::cdn_ip::geo_of);
+            task.cdn_geo = geo;
+        }
+    }
     Ok(list)
 }
 
@@ -1875,6 +1880,125 @@ pub fn download_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResul
             "下载将使用代理"
         } else {
             "下载改为直连（不走代理）"
+        },
+    );
+    Ok(enabled)
+}
+
+// ---------------------------------------------------------------------------
+// CDN 节点优选
+// ---------------------------------------------------------------------------
+
+/// 打开 / 关闭 CDN 节点优选。
+///
+/// 打开时缓存为空或过期就顺手发起一轮测速；关掉只清池，缓存文件留着，
+/// 下次打开不用重新测。真正生效还要求下载不走代理——代理模式下 resolver
+/// 看到的是代理主机，钉 CDN 的 IP 没有意义。
+#[tauri::command]
+pub fn cdn_optimize_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    state.mutate_settings(|s| s.download_cdn_optimize = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "已开启 CDN 节点优选"
+        } else {
+            "已关闭 CDN 节点优选，下载按系统 DNS"
+        },
+    );
+    if enabled {
+        crate::cdn_ip::start_if_stale(&app);
+    } else {
+        crate::cdn_ip::drop_pool();
+    }
+    Ok(enabled)
+}
+
+/// 设置页首屏状态：开关、当前最快节点、节点列表、缓存是否过期。
+#[tauri::command]
+pub fn cdn_status(state: State<'_, AppState>) -> AppResult<crate::cdn_ip::CdnStatus> {
+    let settings = state.settings()?;
+    Ok(crate::cdn_ip::status(&settings))
+}
+
+/// 手动发起一轮测速（「重新测速」按钮）。
+#[tauri::command]
+pub fn cdn_measure_start(app: AppHandle) -> AppResult<crate::cdn_ip::CdnJobState> {
+    crate::cdn_ip::start(&app)
+}
+
+/// 拉一次当前测速进度：订阅事件晚了两帧时，界面靠它兜底。
+#[tauri::command]
+pub fn cdn_measure_state(state: State<'_, AppState>) -> Option<crate::cdn_ip::CdnJobState> {
+    state.cdn.snapshot()
+}
+
+#[tauri::command]
+pub fn cdn_measure_cancel(state: State<'_, AppState>) -> bool {
+    state.cdn.cancel()
+}
+
+/// 手动指定节点。空串 / 非法值 = 清除（回到自动选优）。
+#[tauri::command]
+pub fn cdn_custom_ip_set(
+    state: State<'_, AppState>,
+    ip: Option<String>,
+) -> AppResult<Option<String>> {
+    let value = ip.as_deref().and_then(crate::cdn_ip::normalize_ip);
+    let saved = value.clone();
+    state.mutate_settings(move |s| s.download_cdn_ip = saved)?;
+    // 换节点就得重建池：旧池还钉在原来的 IP 上
+    crate::cdn_ip::drop_pool();
+    logs::cmd(
+        "settings",
+        match &value {
+            Some(ip) => format!("CDN 节点改为手动指定 {ip}"),
+            None => "CDN 节点回到自动选优".to_string(),
+        },
+    );
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// 网络统计 / 节流模式
+// ---------------------------------------------------------------------------
+
+/// 三份流量账：本次运行 / 今天 / 累计。
+///
+/// 前端在设置页可见时轮询它，所以这里不做事件推送——一份几十字节的快照，
+/// 两秒拉一次比维持一条事件通道省事。
+#[tauri::command]
+pub fn net_stats() -> crate::netstat::Snapshot {
+    crate::netstat::snapshot()
+}
+
+/// 清零流量账（会话 + 今日 + 累计）。
+#[tauri::command]
+pub fn net_stats_reset() -> bool {
+    crate::netstat::reset();
+    logs::cmd("settings", "网络流量统计已清零");
+    true
+}
+
+/// 查当前网络是不是计费网络。设置页显示状态、下载前拦截都用它。
+#[tauri::command]
+pub fn net_cost() -> crate::net_cost::NetCost {
+    crate::net_cost::current()
+}
+
+/// 打开 / 关闭节流模式。
+#[tauri::command]
+pub fn metered_guard_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.metered_guard = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "已开启节流模式：计费网络下下载前会确认"
+        } else {
+            "已关闭节流模式"
         },
     );
     Ok(enabled)

@@ -5,6 +5,7 @@ import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask } from "@/composables/useConfirm";
+import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
 import { useApplyList } from "@/composables/useApplyList";
 import { useConflicts } from "@/composables/useConflicts";
 import { activeTags, useLibrary } from "@/composables/useLibrary";
@@ -302,6 +303,8 @@ async function verifyAndFetch() {
     return;
   }
 
+  // 一批缺失条目会连着入队，只弹一次
+  if (!(await confirmMeteredDownload(null))) return;
   verifying.value = true;
   let enqueued = 0;
   let duplicated = 0;

@@ -4,6 +4,9 @@ import type {
   BrowseItem,
   BrowsePage,
   CacheReport,
+  CdnJobState,
+  CdnNode,
+  CdnStatus,
   Bootstrap,
   ConflictJobState,
   DebugLogLine,
@@ -26,6 +29,9 @@ import type {
   ModEntry,
   ModList,
   ModMetaView,
+  NetCost,
+  NetKindStat,
+  NetStats,
   MetaNormalizeReport,
   ModUpdate,
   ProbeResult,
@@ -215,6 +221,35 @@ function findMockMod(fileName: string): ModEntry | undefined {
   return undefined;
 }
 
+/** 预览用的假节点：第一次点「测速」就有结果 */
+const DEMO_CDN_NODES: CdnNode[] = [
+  { ip: "203.0.113.10", latencyMs: 32, source: "alidns", geo: "中国香港", ok: true },
+  { ip: "203.0.113.11", latencyMs: 78, source: "doh.pub", geo: "日本", ok: true },
+  { ip: "203.0.113.12", latencyMs: 145, source: "系统 DNS", geo: "新加坡", ok: true },
+];
+let cdnNodes: CdnNode[] = [];
+let cdnMeasuredAt = 0;
+let cdnJob: CdnJobState | null = null;
+
+/** 预览用的流量账：数字是编的，但分类齐全，能看出卡片长什么样 */
+function demoStats(factor: number): NetKindStat[] {
+  const rows: [NetKindStat["kind"], number, number][] = [
+    ["download", 1_482_000_000, 86],
+    ["workshop", 3_600_000, 412],
+    ["image", 21_400_000, 168],
+    ["update", 900_000, 12],
+    ["probe", 90_000, 26],
+    ["servers", 1_200_000, 8],
+    ["other", 24_000, 4],
+  ];
+  return rows.map(([kind, bytes, requests]) => ({
+    kind,
+    bytes: Math.round(bytes * factor),
+    requests: Math.round(requests * factor),
+  }));
+}
+let demoSessionTick = 0;
+
 let settings: Settings = {
   gameDir: location.gameDir,
   gameDirSource: "demo",
@@ -227,6 +262,9 @@ let settings: Settings = {
   maxConcurrentDownloads: 2,
   verifyDownloads: true,
   downloadViaProxy: true,
+  downloadCdnOptimize: false,
+  downloadCdnIp: null,
+  meteredGuard: false,
   notifications: true,
   installMode: "hardlink",
   addonlistLock: true,
@@ -589,6 +627,9 @@ function tickDemo(): void {
       task.threads = DEMO_THREADS;
       // 预览里没有系统代理可探测，就按「填了代理且开关打开」推断
       task.proxy = settings.downloadViaProxy ? settings.proxy : null;
+      task.cdnIp =
+        settings.downloadCdnOptimize && !settings.downloadViaProxy ? "203.0.113.10" : null;
+      task.cdnGeo = task.cdnIp ? "日本" : null;
       const len = Math.ceil(task.bytesTotal / DEMO_THREADS);
       task.chunks = Array.from({ length: DEMO_THREADS }, (_, i) => ({
         index: i,
@@ -1614,6 +1655,8 @@ export const mockApi = {
       chunks: [],
       source: null,
       proxy: null,
+      cdnIp: null,
+      cdnGeo: null,
       files: [],
       filesPresent: true,
       error: null,
@@ -1659,6 +1702,8 @@ export const mockApi = {
       chunks: [],
       source: null,
       proxy: null,
+      cdnIp: null,
+      cdnGeo: null,
       files: [],
       filesPresent: true,
       error: null,
@@ -2219,6 +2264,102 @@ export const mockApi = {
     await delay(80);
     settings = { ...settings, downloadViaProxy: enabled };
     return enabled;
+  },
+
+  /* ---------- 网络统计 / 节流模式 ---------- */
+
+  async netStats(): Promise<NetStats> {
+    // 每次多算一点，看起来像在涨
+    demoSessionTick += 1;
+    const grown = 1 + demoSessionTick / 40;
+    return {
+      session: demoStats(grown),
+      today: demoStats(1),
+      total: demoStats(12),
+      day: "2026-11-21",
+      since: "2026-11-01",
+    };
+  },
+
+  async netStatsReset(): Promise<boolean> {
+    demoSessionTick = 0;
+    return true;
+  },
+
+  async netCost(): Promise<NetCost> {
+    return {
+      metered: false,
+      cost: "unrestricted",
+      network: "SafeRoom-Demo",
+      wwan: false,
+      connected: true,
+      error: null,
+    };
+  },
+
+  async setMeteredGuard(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, meteredGuard: enabled };
+    return enabled;
+  },
+
+  /* ---------- CDN 节点优选（预览里给一份假测速结果） ---------- */
+
+  async setCdnOptimize(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, downloadCdnOptimize: enabled };
+    return enabled;
+  },
+
+  async cdnStatus(): Promise<CdnStatus> {
+    return {
+      enabled: settings.downloadCdnOptimize,
+      effective: settings.downloadCdnOptimize && !settings.downloadViaProxy,
+      customIp: settings.downloadCdnIp,
+      host: "cdn.steamusercontent.com",
+      best: cdnNodes[0] ?? null,
+      nodes: cdnNodes,
+      measuredAt: cdnMeasuredAt,
+      stale: cdnNodes.length === 0,
+    };
+  },
+
+  async cdnMeasureStart(): Promise<CdnJobState> {
+    // 预览里没有后台事件，直接等一小会儿再回一份「已完成」，界面照样能看到结果
+    await delay(600);
+    cdnNodes = DEMO_CDN_NODES.map((n) => ({ ...n }));
+    cdnMeasuredAt = Date.now();
+    cdnJob = {
+      status: "done",
+      phase: "done",
+      total: cdnNodes.length,
+      done: cdnNodes.length,
+      percent: 100,
+      message: `已选出 ${cdnNodes.length} 个节点，最快 ${cdnNodes[0].ip} · ${cdnNodes[0].latencyMs} ms`,
+      host: "cdn.steamusercontent.com",
+      nodes: cdnNodes,
+      best: cdnNodes[0],
+      measuredAt: cdnMeasuredAt,
+      elapsedMs: 600,
+      cancelling: false,
+      error: null,
+    };
+    return cdnJob;
+  },
+
+  async cdnMeasureState(): Promise<CdnJobState | null> {
+    return cdnJob;
+  },
+
+  async cdnMeasureCancel(): Promise<boolean> {
+    cdnJob = null;
+    return true;
+  },
+
+  async setCdnCustomIp(ip: string | null): Promise<string | null> {
+    await delay(80);
+    settings = { ...settings, downloadCdnIp: ip };
+    return ip;
   },
 
   async setNotifications(enabled: boolean): Promise<boolean> {

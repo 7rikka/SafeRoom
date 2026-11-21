@@ -52,6 +52,16 @@ pub struct DownloadTask {
     /// 这条任务走 CDN 时实际用的代理地址（`None` = 直连）。
     /// 界面据此在任务名后面挂「代理」标签，让用户知道流量从哪出去的。
     pub proxy: Option<String>,
+    /// 这一轮下载钉住的 CDN 节点（`None` = 按系统 DNS 解析）。
+    /// 和 `proxy` 互斥；界面在任务卡上挂「节点 x.x.x.x」。
+    #[serde(default)]
+    pub cdn_ip: Option<String>,
+    /// 上面那个节点的归属地（中文国家 / 地区名，`None` = 当时没查到）。
+    ///
+    /// 跟着 `cdn_ip` 一起落进记录：卡片上「节点 美国 · 23.62.100.204」比一串
+    /// 数字好认。归属地只在测速缓存里，下载完缓存过期了也还能显示当时那个。
+    #[serde(default)]
+    pub cdn_geo: Option<String>,
     pub files: Vec<String>,
     /// 落盘的文件现在还在不在库里。
     ///
@@ -134,6 +144,8 @@ impl DownloadTask {
             chunks: Vec::new(),
             source: None,
             proxy: None,
+            cdn_ip: None,
+            cdn_geo: None,
             files: Vec::new(),
             files_present: true,
             error: None,
@@ -207,7 +219,23 @@ pub fn mark_presence(settings: &crate::settings::Settings, tasks: &mut [Download
             task.files_present = false;
             continue;
         };
-        task.files_present = task_files_present(Path::new(&lib.path), task);
+        let root = Path::new(&lib.path);
+        // 早一批记录的 `files` 是空的：`done` 是进度回调先写的，收尾那次更新
+        // （补文件名 + finished_at）没落盘（应用正好在那一刻被关掉）。这种记录不能
+        // 因为「没有文件名可核」就当成文件还在——库里早删了，工坊页却一直显示
+        // 「已完成 · 已写入」，正是这个漏判。按下发时的落位规则去盘上找一个。
+        if task.files.is_empty() && task.items.is_empty() {
+            match find_vpk(root, &task.workshop_id) {
+                Some(rel) => {
+                    // 顺手把文件名补进记录，卡片上「已写入」那一串才有东西可说
+                    task.files = vec![rel];
+                    task.files_present = true;
+                }
+                None => task.files_present = false,
+            }
+            continue;
+        }
+        task.files_present = task_files_present(root, task);
     }
 }
 
@@ -241,22 +269,41 @@ fn task_files_present(root: &Path, task: &DownloadTask) -> bool {
     true
 }
 
+/// 按物品 id 在库里找它的 vpk，返回相对库根的路径。
+///
+/// 只用文件名规则（没有 vpk 索引可查），覆盖应用自己会写出来的几种落位：
+/// 自建库 `<id>/<id>.vpk`、`<id>/<id>_v1.vpk`、用户改过名的 `<id>/任意.vpk`；
+/// 游戏库平铺 `<id>.vpk`、`<id>_v1.vpk`。
+fn find_vpk(root: &Path, id: &str) -> Option<String> {
+    let id_lower = id.to_ascii_lowercase();
+    // 自建库：物品自己的文件夹里有任意 vpk 就算（改过名也认得出）
+    if let Ok(entries) = std::fs::read_dir(root.join(id)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.to_ascii_lowercase().ends_with(".vpk") && entry.path().is_file() {
+                return Some(format!("{id}/{name}"));
+            }
+        }
+    }
+    // 游戏库是平铺的：`<id>.vpk` / `<id>_v1.vpk` / `<id>_自定义.vpk`
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let lower = name.to_ascii_lowercase();
+            let hit = lower.ends_with(".vpk")
+                && (lower.starts_with(&format!("{id_lower}."))
+                    || lower.starts_with(&format!("{id_lower}_")));
+            if hit && entry.path().is_file() {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// 库里有没有这件物品：自建库是 `<id>/<id>.vpk`，游戏库是平铺的 `<id>.vpk`。
 fn has_vpk(root: &Path, id: &str) -> bool {
-    let vpk_in = |dir: &Path| {
-        std::fs::read_dir(dir)
-            .map(|it| {
-                it.flatten().any(|e| {
-                    e.file_name()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                        .ends_with(".vpk")
-                        && e.path().is_file()
-                })
-            })
-            .unwrap_or(false)
-    };
-    vpk_in(&root.join(id)) || root.join(format!("{id}.vpk")).is_file()
+    find_vpk(root, id).is_some()
 }
 
 /// 入队结果：`created=false` 表示队列里已经有一条同物品（同一个库），返回的是复用的那条。
@@ -627,8 +674,10 @@ impl DownloadManager {
                 task.chunks.clear();
                 task.error = None;
                 task.files.clear();
-                // 重试时代理可能已经被改了，等新一轮下载再写回来
+                // 重试时代理 / 优选节点可能已经被改了，等新一轮下载再写回来
                 task.proxy = None;
+                task.cdn_ip = None;
+                task.cdn_geo = None;
                 task.message = "排队中…".to_string();
                 task.started_at = None;
                 task.finished_at = None;
@@ -863,19 +912,29 @@ impl DownloadManager {
     }
 
     /// 就地改一条任务并返回改完的副本（进度回调、深链补标题都靠它）。
+    ///
+    /// 只在「值得落盘」的字段变了才写盘：进度回调每 500 ms 一次，每次都写会把
+    /// 磁盘搅烂。但**不能只看 status**——收尾那次更新（补 `files` + `finished_at`）
+    /// 跑之前，进度回调已经把状态写成 `done` 了，只比 status 的话这次更新会被
+    /// 当成「没变化」丢掉，`downloads.json` 里就留下一条「已完成但没有文件名、
+    /// 没有完成时间」的残记录（重启后会被当成文件还在）。
     pub fn update<F>(&self, key: &str, f: F) -> Option<DownloadTask>
     where
         F: FnOnce(&mut DownloadTask),
     {
         let mut tasks = self.tasks.lock().ok()?;
         let task = tasks.iter_mut().find(|t| t.key == key)?;
-        let before = task.status.clone();
+        let before_status = task.status.clone();
+        let before_files = task.files.clone();
+        let before_finished = task.finished_at;
         f(task);
         let out = task.clone();
-        let status_changed = before != out.status;
+        let changed = before_status != out.status
+            || before_files != out.files
+            || before_finished != out.finished_at;
         // 锁放掉再写盘：persist 自己还要拿一次 tasks
         drop(tasks);
-        if status_changed {
+        if changed {
             self.persist();
         }
         Some(out)
@@ -1290,6 +1349,15 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                         // 下载卡片的 tooltip 上，带着密码出去不合适。真正发请求用的是
                         // workshop 那边手里那份完整地址，不靠这个字段。
                         task.proxy = Some(crate::workshop::mask_proxy(proxy));
+                    }
+                    // 优选节点：只在开了优选时才有值，卡片上据此显示「节点 x.x.x.x」。
+                    // 归属地顺手带上（「节点 比利时 · 88.221.83.25」），只查本地缓存；
+                    // 节点换了才重查，同一轮里每次进度回调不必都翻一遍池子。
+                    if let Some(ip) = &snap.cdn_ip {
+                        if task.cdn_ip.as_deref() != Some(ip.as_str()) {
+                            task.cdn_geo = crate::cdn_ip::geo_of(ip);
+                        }
+                        task.cdn_ip = Some(ip.clone());
                     }
                     // 校验读的是本地盘：这时的「已校验字节」不能盖掉「已下载字节」，
                     // 否则合集任务按字节算的进度会从 100% 倒退回 0；速度也要清零，
@@ -1928,6 +1996,31 @@ fn parse_size(raw: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    /// `files` 为空的 done 记录（进度回调先写了 done、收尾更新没落盘）不能一律
+    /// 当成「文件还在」——库里删掉之后工坊页会一直挂着「已完成 · 已写入」。
+    #[test]
+    fn early_done_record_is_judged_by_the_disk() {
+        let dir = std::env::temp_dir().join(format!("sr_present_{}", crate::l4d2::addons::now_millis()));
+        std::fs::create_dir_all(dir.join("111")).unwrap();
+        std::fs::write(dir.join("111").join("111.vpk"), vec![0u8; 16]).unwrap();
+        std::fs::write(dir.join("222.vpk"), vec![0u8; 16]).unwrap();
+        std::fs::write(dir.join("333_改过名.vpk"), vec![0u8; 16]).unwrap();
+
+        // 自建库：<id>/<id>.vpk
+        assert_eq!(find_vpk(&dir, "111").as_deref(), Some("111/111.vpk"));
+        // 游戏库平铺
+        assert_eq!(find_vpk(&dir, "222").as_deref(), Some("222.vpk"));
+        // 用户改过名（平铺布局）也还认得出来
+        assert_eq!(find_vpk(&dir, "333").as_deref(), Some("333_改过名.vpk"));
+        // 删掉了就是删掉了
+        assert_eq!(find_vpk(&dir, "444"), None);
+        // 前缀撞车不能误认：111 不能匹配到 1110.vpk
+        std::fs::write(dir.join("1110.vpk"), vec![0u8; 16]).unwrap();
+        assert_eq!(find_vpk(&dir, "111").as_deref(), Some("111/111.vpk"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn parses_progress_line() {
         assert_eq!(parse_progress("下载中 1.2 MB / 9.0 MB"), Some((1258291, 9437184)));
@@ -2066,6 +2159,40 @@ mod tests {
         // 新任务还能正常入队，不会被上一步的队列暂停卡住
         manager.push(DownloadTask::new("3", "lib", "演示库"));
         assert!(!manager.queue_paused());
+    }
+
+    /// 收尾那次更新只补 `files` / `finished_at`、状态本来就是 `done`（进度回调先写的），
+    /// 这种更新也必须落盘，否则重启后记录里没有文件名，会被当成「文件还在」。
+    #[test]
+    fn finishing_update_persists_even_if_status_already_done() {
+        let dir = std::env::temp_dir().join(format!("saferoom_dl_fin_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let manager = DownloadManager::default();
+        manager.attach_store(path.clone());
+        let mut task = DownloadTask::new("141632373", "mod", "mod");
+        task.status = "done".to_string();
+        task.message = "已完成".to_string();
+        manager.push(task.clone());
+
+        // 进度回调那一步：状态已经是 done，只改了字节数 → 不必落盘
+        manager.update(&task.key, |t| t.bytes_done = t.bytes_total);
+
+        // 收尾：状态还是 done，但补上了文件名和完成时间
+        manager.update(&task.key, |t| {
+            t.files = vec!["141632373/141632373.vpk".to_string()];
+            t.finished_at = Some(now_millis());
+        });
+
+        let again = DownloadManager::default();
+        again.attach_store(path);
+        again.restore();
+        let saved = again.list().into_iter().find(|t| t.key == task.key).unwrap();
+        assert_eq!(saved.files, vec!["141632373/141632373.vpk".to_string()]);
+        assert!(saved.finished_at.is_some(), "完成时间也要落盘");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

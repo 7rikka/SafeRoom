@@ -4,8 +4,10 @@ import { IS_TAURI, api, onMetaNormalize, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import VerifyStepsDialog from "@/components/VerifyStepsDialog.vue";
+import { useCdn } from "@/composables/useCdn";
 import { useLibrary } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
+import { type NetRange, useNetStats } from "@/composables/useNetStats";
 import { usePrefs } from "@/composables/usePrefs";
 import { ask } from "@/composables/useConfirm";
 import { THEMES, useTheme } from "@/composables/useTheme";
@@ -26,7 +28,13 @@ import {
 import { START_VIEW_OPTIONS } from "@/nav";
 import { VERIFY_ALWAYS, VERIFY_STEPS } from "@/verify-steps";
 import { SERVER_REGIONS } from "@/regions";
-import type { DeeplinkStatus, Library, SettingsAnchor, VerifySteps } from "@/types";
+import type {
+  DeeplinkStatus,
+  Library,
+  NetCost,
+  SettingsAnchor,
+  VerifySteps,
+} from "@/types";
 import { DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT } from "@/types";
 import { copyText, formatDate, formatRelative } from "@/utils";
 
@@ -102,6 +110,10 @@ const {
   setVerifyDownloads,
   downloadViaProxy,
   setDownloadProxy,
+  downloadCdnOptimize,
+  setDownloadCdnOptimize,
+  meteredGuard,
+  setMeteredGuard,
   notifications,
   setNotifications,
   showFps,
@@ -531,6 +543,114 @@ async function onToggleDownloadProxy(next: boolean) {
   }
 }
 
+/* ---------- CDN 节点优选 ---------- */
+
+const {
+  job: cdnJob,
+  running: cdnRunning,
+  starting: cdnStarting,
+  nodes: cdnNodes,
+  age: cdnAge,
+  blockedByProxy: cdnBlocked,
+  customIpDraft: cdnCustomDraft,
+  message: cdnMessage,
+  percent: cdnPercent,
+  init: initCdn,
+  measure: measureCdn,
+  cancel: cancelCdn,
+  saveCustomIp,
+} = useCdn();
+
+const savingCdnOptimize = ref(false);
+
+/** 一行状态：正在跑看进度文案，失败看错误，其余显示「上次测速于 …」 */
+const cdnStateText = computed(() => {
+  if (cdnRunning.value) return cdnMessage.value;
+  if (cdnJob.value?.status === "failed") return cdnJob.value.error ?? "测速失败";
+  return cdnAge.value;
+});
+
+/** 手动节点提交：失焦或回车才写盘，后端会再校验一遍 */
+async function onCustomIpCommit() {
+  const saved = await saveCustomIp(cdnCustomDraft.value);
+  if (saved) toast.success(`已固定使用节点 ${saved}`);
+}
+
+const cdnEgress = computed(() => {
+  if (cdnBlocked.value) return "已开启代理，节点优选不生效";
+  const best = cdnNodes.value[0] ?? null;
+  if (!best) return "按系统 DNS 直连";
+  const where = best.geo ? ` · ${best.geo}` : "";
+  return `${best.ip}${where} · ${best.latencyMs} ms`;
+});
+
+async function onToggleCdnOptimize(next: boolean) {
+  savingCdnOptimize.value = true;
+  try {
+    await setDownloadCdnOptimize(next);
+  } finally {
+    savingCdnOptimize.value = false;
+  }
+}
+
+/* ---------- 网络与流量 ---------- */
+
+const {
+  range: netRange,
+  rangeLabel: netRangeLabel,
+  items: netItems,
+  totalText: netTotalText,
+  totalRequests: netTotalRequests,
+  error: netError,
+  start: startNetStats,
+  stop: stopNetStats,
+  reset: resetNetStats,
+} = useNetStats();
+
+const NET_RANGES: NetRange[] = ["session", "today", "total"];
+
+function pickNetRange(next: NetRange) {
+  netRange.value = next;
+}
+
+const savingMetered = ref(false);
+const netCostInfo = ref<NetCost | null>(null);
+
+/** 查一次当前网络的计费状态。失败就显示失败原因，不假装「不计费」 */
+async function refreshNetCost() {
+  try {
+    netCostInfo.value = await api.netCost();
+  } catch {
+    netCostInfo.value = null;
+  }
+}
+
+const netCostText = computed(() => {
+  const cost = netCostInfo.value;
+  if (!cost) return "正在检测…";
+  if (cost.error) return cost.error;
+  const name = cost.network || "未知网络";
+  if (!cost.connected) return `${name} · 未联网`;
+  if (cost.metered) {
+    return `${name} · 计费网络${cost.wwan ? "（蜂窝）" : ""}`;
+  }
+  return `${name} · 不计费`;
+});
+
+const netCostClass = computed(() =>
+  netCostInfo.value?.metered ? "warn" : netCostInfo.value?.error ? "err" : "",
+);
+
+async function onToggleMetered(next: boolean) {
+  savingMetered.value = true;
+  try {
+    await setMeteredGuard(next);
+    if (next) await refreshNetCost();
+  } finally {
+    savingMetered.value = false;
+  }
+}
+
 async function onToggleNotifications(next: boolean) {
   savingNotifications.value = true;
   try {
@@ -583,6 +703,11 @@ onMounted(async () => {
   void loadDeeplink();
   // 校验可能在别的页面就已经开跑了，这里拿一次当前状态，卡片不至于空着
   void initVerify();
+  // 节点优选：读缓存 + 订阅测速事件（开关关着也读，设置页要显示上次结果）
+  void initCdn();
+  // 流量账：进来才开始轮询，离开就停
+  startNetStats();
+  void refreshNetCost();
   try {
     systemProxy.value = await api.detectProxy();
   } catch {
@@ -843,6 +968,7 @@ onBeforeUnmount(() => {
   if (argsDirty.value) void saveArgs();
   // 录制中切走页面会把键盘整个吞掉，务必摘掉监听
   stopRecordShortcut();
+  stopNetStats();
 });
 
 function argsOfGroup(group: LaunchGroup) {
@@ -1971,6 +2097,85 @@ async function onLaunchGame() {
         <div class="field">
           <div class="switch-line">
             <div>
+              <strong>CDN 节点优选</strong>
+              <p class="note">
+                自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
+                <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
+                （再用几组 ECS 问出别的片区的节点），在本机逐个测速
+                （TCP 握手 + 一次真实 HTTPS 校验），留下最快的 12 个，
+                下载时钉住最快的那个。开始下载前还会在最快的两个节点上各拉 256 KB
+                真实数据实测吞吐（赢家那段直接算作文件开头，只有落选那份是额外流量）；
+                某个节点中途断了会自动换下一个，全都不可用就退回系统 DNS，下载不会因此中断。
+              </p>
+              <p class="note">
+                当前节点：<code class="mono">{{ cdnEgress }}</code>
+                <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
+              </p>
+              <p class="note" v-if="cdnBlocked">
+                已经开着「下载时使用代理」：走代理时 resolver 看到的是代理主机，钉 IP 不生效，
+                所以这项要等代理关掉才会真正参与下载。
+              </p>
+            </div>
+            <ToggleSwitch
+              :model-value="downloadCdnOptimize"
+              :busy="savingCdnOptimize"
+              @update:model-value="onToggleCdnOptimize"
+            />
+          </div>
+
+          <div v-if="downloadCdnOptimize" class="cdn-box" :class="{ muted: cdnBlocked }">
+            <div class="cdn-head">
+              <span class="cdn-state" :class="{ err: cdnJob?.status === 'failed' }">
+                {{ cdnStateText }}
+              </span>
+              <button
+                class="btn btn-sm btn-ghost"
+                :disabled="cdnStarting"
+                @click="cdnRunning ? cancelCdn() : measureCdn()"
+              >
+                {{ cdnRunning ? "停止测速" : "重新测速" }}
+              </button>
+            </div>
+            <div v-if="cdnRunning" class="cdn-bar">
+              <i :style="{ width: `${cdnPercent}%` }" />
+            </div>
+            <ul v-if="cdnNodes.length" class="cdn-list">
+              <li
+                v-for="(node, i) in cdnNodes"
+                :key="node.ip"
+                :class="{ best: i === 0 }"
+              >
+                <code class="mono">{{ node.ip }}</code>
+                <span class="geo">{{ node.geo ?? "" }}</span>
+                <span class="ms">{{ node.latencyMs }} ms</span>
+                <span class="src">{{ node.source }}</span>
+                <span v-if="i === 0" class="tag">最快</span>
+              </li>
+            </ul>
+            <p v-else class="note">
+              还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。
+            </p>
+
+            <label class="label cdn-ip-label">手动指定节点（可选）</label>
+            <div class="row">
+              <input
+                v-model="cdnCustomDraft"
+                class="input mono"
+                placeholder="例如 203.0.113.10，留空 = 自动选优"
+                @change="onCustomIpCommit"
+                @keydown.enter="onCustomIpCommit"
+              />
+            </div>
+            <p class="note">
+              填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。
+              内网 / 回环 / 非法地址会被自动清空，回到自动选优。
+            </p>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
               <strong>下载提醒</strong>
               <p class="note">
                 任务开始、完成、失败时在<strong>桌面右下角</strong>弹一条提醒，显示 MOD 标题和状态。
@@ -2003,6 +2208,73 @@ async function onLaunchGame() {
             接口会按这个语言返回**作者做过多语言版本**的标题、标签等字段。
             简介正文是作者手写的，Steam 不做机器翻译——所以中文 MOD 用英文写简介时，
             拿到的仍然是英文原文，这不是取错了字段。
+          </p>
+        </div>
+      </div>
+
+      <!-- 网络与流量 -->
+      <div class="card panel">
+        <div class="panel-head">
+          <div class="panel-title">
+            <Icon name="proxy" :size="16" />
+            <h2>网络与流量</h2>
+          </div>
+          <span class="status">{{ netTotalText }}</span>
+        </div>
+
+        <div class="field">
+          <div class="switch-line">
+            <div>
+              <strong>节流模式</strong>
+              <p class="note">
+                开着的时候，如果当前网络被系统标记为「按流量计费」（或者走的是蜂窝网络），
+                点下载会先弹窗说明大概要花多少流量，确认了才入队。
+                同一网络在本次运行内只提醒一次，换网络会重新提醒。
+              </p>
+              <p class="note" :class="netCostClass">现在：{{ netCostText }}</p>
+            </div>
+            <ToggleSwitch
+              :model-value="meteredGuard"
+              :busy="savingMetered"
+              @update:model-value="onToggleMetered"
+            />
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="net-head">
+            <label class="label">流量统计</label>
+            <div class="net-ranges">
+              <button
+                v-for="r in NET_RANGES"
+                :key="r"
+                :class="{ active: netRange === r }"
+                @click="pickNetRange(r)"
+              >
+                {{ netRangeLabel[r] }}
+              </button>
+            </div>
+            <button class="btn btn-sm btn-ghost" @click="resetNetStats">清零</button>
+          </div>
+
+          <div class="net-total">
+            <strong>{{ netTotalText }}</strong>
+            <span>{{ netTotalRequests }} 次请求</span>
+          </div>
+
+          <ul class="net-list">
+            <li v-for="it in netItems" :key="it.kind">
+              <span class="name" :title="it.hint">{{ it.label }}</span>
+              <span class="bar"><i :style="{ width: `${it.percent}%` }" /></span>
+              <span class="val">{{ it.text }}</span>
+              <span class="req">{{ it.requests }} 次</span>
+            </li>
+          </ul>
+
+          <p class="note">
+            只统计本程序自己发出的请求，算的是下行字节（请求头那几百字节不计）。
+            界面渲染用的本地资源不经过网络，不在其中。
+            <span v-if="netError"> · 读取失败：{{ netError }}</span>
           </p>
         </div>
       </div>
@@ -3133,6 +3405,231 @@ code.mono {
 .field.muted .thread-btn:disabled:hover {
   border-color: var(--border);
   color: var(--text-2);
+}
+
+/* ---------- CDN 节点优选 ---------- */
+
+.cdn-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+
+.cdn-box.muted {
+  opacity: 0.6;
+}
+
+.cdn-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cdn-state {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.cdn-state.err {
+  color: var(--danger, #d9534f);
+}
+
+.cdn-bar {
+  height: 4px;
+  margin: 8px 0 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.cdn-bar i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+.cdn-list {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  /* 最多 12 行：超了就在框里滚，别把整张卡片撑长 */
+  max-height: 216px;
+  overflow-y: auto;
+}
+
+.cdn-list li {
+  /* 每行自己是独立的 grid，列宽只能用固定值：max-content 会按各自内容算，
+     IP 长度不一样就整列错开。五列 = IP / 归属地 / 延迟（右对齐）/ 来源（右对齐）/
+     「最快」徽标（空着也占位，否则带徽标那行的来源会往左缩一格） */
+  display: grid;
+  grid-template-columns: 124px 52px 58px minmax(0, 1fr) 42px;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 8px;
+  /* 预留边框：best 那条加框时不能把整列顶下去 2px */
+  border: 1px solid transparent;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  background: var(--panel);
+}
+
+.cdn-list li.best {
+  color: var(--text);
+  border: 1px solid var(--accent-ring);
+}
+
+.cdn-list .geo {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.cdn-list .ms {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.cdn-list .src {
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-3, var(--text-2));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cdn-list .tag {
+  justify-self: end;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--accent);
+  border: 1px solid var(--accent-ring);
+}
+
+.cdn-ip-label {
+  margin-top: 14px;
+}
+
+/* ---------- 网络与流量 ---------- */
+
+.net-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.net-ranges {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+
+.net-ranges button {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.net-ranges button:hover {
+  color: var(--text);
+}
+
+.net-ranges button.active {
+  background: var(--panel);
+  color: var(--text);
+}
+
+.net-head .btn {
+  margin-left: auto;
+}
+
+.net-total {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+
+.net-total strong {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.net-total span {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.net-list {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.net-list li {
+  display: grid;
+  grid-template-columns: 92px 1fr 78px 52px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.net-list .name {
+  color: var(--text);
+}
+
+.net-list .bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.net-list .bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}
+
+.net-list .val {
+  text-align: right;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.net-list .req {
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-3, var(--text-2));
+}
+
+.note.warn {
+  color: var(--warn-text, #c9891f);
+}
+
+.note.err {
+  color: var(--danger, #d9534f);
 }
 
 .thread-btn.active {

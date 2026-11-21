@@ -947,7 +947,7 @@ pub fn browse(
         }
     };
     let status = resp.status();
-    let text = resp.into_string().unwrap_or_default();
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Servers);
     crate::logs::net(
         "servers",
         format!(

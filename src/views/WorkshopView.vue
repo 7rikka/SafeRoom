@@ -8,6 +8,7 @@ import ImageLightbox from "@/components/ImageLightbox.vue";
 import SteamDesc from "@/components/SteamDesc.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
+import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
 import type { DownloadTask, SettingsAnchor, WorkshopCollection, WorkshopItem } from "@/types";
@@ -799,6 +800,9 @@ async function enqueueAsGroup() {
   const libraryId = requireLibrary();
   if (!libraryId) return;
   const name = (collection.value?.cnTitle || collection.value?.title || "工坊合集").trim();
+  // 一整包十几条，只在开头拦一次；总量按各条 fileSize 加起来
+  const totalBytes = targets.reduce((sum, it) => sum + (it.fileSize ?? 0), 0);
+  if (!(await confirmMeteredDownload(name, totalBytes))) return;
   bulkAdding.value = true;
   try {
     const res = await api.downloadGroupAdd({

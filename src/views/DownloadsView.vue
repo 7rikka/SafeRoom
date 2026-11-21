@@ -979,7 +979,14 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             <div class="task-head">
               <h3 class="task-title">{{ task.title }}</h3>
               <span
-                v-if="task.proxy"
+                v-if="task.cdnIp"
+                class="chip cdn"
+                :title="`这条任务钉在 CDN 节点 ${task.cdnIp}${task.cdnGeo ? `（${task.cdnGeo}）` : ''}（节点优选）`"
+              >
+                节点 {{ task.cdnGeo ? `${task.cdnGeo} · ` : "" }}{{ task.cdnIp }}
+              </span>
+              <span
+                v-else-if="task.proxy"
                 class="chip proxy"
                 :title="`这条任务经代理下载：${task.proxy}`"
               >
@@ -1162,7 +1169,14 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             <div class="task-head">
               <h3 class="task-title">{{ task.title }}</h3>
               <span
-                v-if="task.proxy"
+                v-if="task.cdnIp"
+                class="chip cdn"
+                :title="`这条任务钉在 CDN 节点 ${task.cdnIp}${task.cdnGeo ? `（${task.cdnGeo}）` : ''}（节点优选）`"
+              >
+                节点 {{ task.cdnGeo ? `${task.cdnGeo} · ` : "" }}{{ task.cdnIp }}
+              </span>
+              <span
+                v-else-if="task.proxy"
                 class="chip proxy"
                 :title="`这条任务经代理下载：${task.proxy}`"
               >
@@ -1904,6 +1918,15 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
 
 /* 走代理下载的标记。虚线边框 + 品牌色，和实线的状态标签区分开：
    它说的是「流量从哪出去的」，不是任务成功还是失败。 */
+.chip.cdn {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border: 1px solid var(--ok-line);
+  font-size: 9.5px;
+  letter-spacing: 0.4px;
+  padding: 1px 6px;
+}
+
 .chip.proxy {
   color: var(--accent-text);
   background: var(--accent-soft);

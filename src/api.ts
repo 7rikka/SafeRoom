@@ -9,6 +9,10 @@ import type {
   Bootstrap,
   BrowsePage,
   CacheReport,
+  CdnJobState,
+  CdnStatus,
+  NetCost,
+  NetStats,
   ConflictJobState,
   DebugLogLine,
   DeleteManyResult,
@@ -231,6 +235,16 @@ function briefResult(command: string, result: unknown): string {
  */
 const COMMAND_ZH: Record<string, string> = {
   addons_dir_open: "打开 addons 目录",
+  cdn_optimize_set: "设置 CDN 节点优选",
+  cdn_status: "读取 CDN 节点状态",
+  cdn_measure_start: "测速优选 CDN 节点",
+  cdn_measure_state: "读取测速进度",
+  cdn_measure_cancel: "停止测速",
+  cdn_custom_ip_set: "设置 CDN 节点",
+  net_stats: "读取网络流量统计",
+  net_stats_reset: "清零网络流量统计",
+  net_cost: "查询网络计费状态",
+  metered_guard_set: "设置节流模式",
   game_addons_open: "打开游戏 addons 目录",
   bootstrap: "初始化应用",
   deeplink_open: "打开深链",
@@ -536,6 +550,21 @@ export async function onConflictUpdate(
   if (!IS_TAURI) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<ConflictJobState>("conflict://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅 CDN 节点测速的进度（整份快照，前端直接替换）。
+ * 返回取消订阅函数；浏览器预览模式没有事件，直接空实现。
+ */
+export async function onCdnUpdate(
+  handler: (job: CdnJobState) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<CdnJobState>("cdn://update", (event) => {
     handler(event.payload);
   });
   return unlisten;
@@ -1442,6 +1471,46 @@ export const api = {
     call<boolean>("download_proxy_set", { enabled }, () =>
       mockApi.setDownloadProxy(enabled),
     ),
+
+  /* ---------- CDN 节点优选 ---------- */
+
+  /** 打开 / 关闭节点优选。打开时缓存过期会自动跑一轮测速 */
+  setCdnOptimize: (enabled: boolean) =>
+    call<boolean>("cdn_optimize_set", { enabled }, () => mockApi.setCdnOptimize(enabled)),
+
+  /** 当前节点状态：开关、最快节点、列表、缓存新旧 */
+  cdnStatus: () => call<CdnStatus>("cdn_status", undefined, () => mockApi.cdnStatus()),
+
+  /** 手动发起一轮测速（返回的是起跑时的状态，后续走 `cdn://update`） */
+  cdnMeasureStart: () =>
+    call<CdnJobState>("cdn_measure_start", undefined, () => mockApi.cdnMeasureStart()),
+
+  /** 拉一次测速进度：订阅事件晚了一帧时靠它兜底 */
+  cdnMeasureState: () =>
+    call<CdnJobState | null>("cdn_measure_state", undefined, () => mockApi.cdnMeasureState()),
+
+  cdnMeasureCancel: () =>
+    call<boolean>("cdn_measure_cancel", undefined, () => mockApi.cdnMeasureCancel()),
+
+  /** 手动指定节点；传 null 回到自动选优 */
+  setCdnCustomIp: (ip: string | null) =>
+    call<string | null>("cdn_custom_ip_set", { ip }, () => mockApi.setCdnCustomIp(ip)),
+
+  /* ---------- 网络统计 / 节流模式 ---------- */
+
+  /** 三份流量账；设置页可见时轮询 */
+  netStats: () => call<NetStats>("net_stats", undefined, () => mockApi.netStats()),
+
+  /** 清零（会话 + 今日 + 累计） */
+  netStatsReset: () =>
+    call<boolean>("net_stats_reset", undefined, () => mockApi.netStatsReset()),
+
+  /** 当前网络是不是计费网络 */
+  netCost: () => call<NetCost>("net_cost", undefined, () => mockApi.netCost()),
+
+  /** 打开 / 关闭节流模式 */
+  setMeteredGuard: (enabled: boolean) =>
+    call<boolean>("metered_guard_set", { enabled }, () => mockApi.setMeteredGuard(enabled)),
 
   /** 下载任务状态提醒（桌面右下角小窗） */
   setNotifications: (enabled: boolean) =>

@@ -1,4 +1,5 @@
 mod authors;
+mod cdn_ip;
 mod commands;
 mod conflict_job;
 mod content_tags;
@@ -16,6 +17,8 @@ mod libraries;
 mod lists;
 mod logs;
 mod mods_meta;
+mod net_cost;
+mod netstat;
 mod notify;
 mod one_verify;
 pub mod portable;
@@ -127,6 +130,24 @@ pub fn run_with(initial: Option<String>) {
             // 提醒小窗提前建好并藏着：窗口必须在主线程建，
             // 不能等到下载完成的通知线程上再建
             notify::preload(&handle);
+            // 节点优选：只在用户开着开关、缓存过期时才联网测速。
+            // 延后 5s 再开始，别和启动时的扫描、托盘、更新检查抢带宽。
+            {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    cdn_ip::start_if_stale(&handle);
+                    // 老缓存里的节点没有归属地：开着优选时顺手补一次（只发几个 IP，查不到就算了）
+                    if handle
+                        .try_state::<AppState>()
+                        .and_then(|s| s.settings().ok())
+                        .map(|s| s.download_cdn_optimize && !s.download_via_proxy)
+                        .unwrap_or(false)
+                    {
+                        cdn_ip::backfill_geo();
+                    }
+                });
+            }
             if let Some(link) = initial {
                 match deeplink::handle(&handle, &link) {
                     Ok(notice) => logs::info(
@@ -257,6 +278,16 @@ pub fn run_with(initial: Option<String>) {
             commands::proxy_auth_set,
             commands::proxy_detect,
             commands::download_proxy_set,
+            commands::cdn_optimize_set,
+            commands::cdn_status,
+            commands::cdn_measure_start,
+            commands::cdn_measure_state,
+            commands::cdn_measure_cancel,
+            commands::cdn_custom_ip_set,
+            commands::net_stats,
+            commands::net_stats_reset,
+            commands::net_cost,
+            commands::metered_guard_set,
             commands::lists_load,
             commands::folders_load,
             commands::folder_create,

@@ -3,6 +3,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use tauri::AppHandle;
 
+use crate::cdn_ip::CdnJob;
 use crate::downloads::DownloadManager;
 use crate::error::{AppError, AppResult};
 use crate::settings::Settings;
@@ -21,6 +22,8 @@ pub struct AppState {
     pub verify: VerifyJob,
     /// 包内路径冲突检测的状态机（同一时间只跑一轮）
     pub conflicts: ConflictJob,
+    /// CDN 节点优选测速的状态机（同一时间只跑一轮）
+    pub cdn: CdnJob,
 }
 
 impl AppState {
@@ -31,6 +34,10 @@ impl AppState {
         let config_path = dir.join("settings.json");
         migrate_legacy_config(&config_path, &dir);
         let settings = Settings::load(&config_path);
+        // 节点缓存和配置放一起：换库不影响它。这里只读盘，不联网
+        crate::cdn_ip::init(&dir);
+        // 网络流量账本也放这里，跨启动累计
+        crate::netstat::init(&dir);
         let downloads = DownloadManager::default();
         // 下载记录（含历史）落盘到配置文件旁边：重启后队列不该凭空消失
         downloads.attach_store(dir.join("downloads.json"));
@@ -44,6 +51,7 @@ impl AppState {
             downloads,
             verify: VerifyJob::default(),
             conflicts: ConflictJob::default(),
+            cdn: CdnJob::default(),
         }
     }
 

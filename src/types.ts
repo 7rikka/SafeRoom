@@ -129,6 +129,12 @@ export interface Settings {
   verifyDownloads: boolean;
   /** 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理） */
   downloadViaProxy: boolean;
+  /** Steam CDN 节点优选：自动解析候选节点、本机测速，挑最快的连（只在不走代理时生效） */
+  downloadCdnOptimize: boolean;
+  /** 手动指定的 CDN 节点；null = 自动测速选优 */
+  downloadCdnIp: string | null;
+  /** 节流模式：当前网络按流量计费时，开始下载前先弹窗确认 */
+  meteredGuard: boolean;
   /** 下载任务开始/完成/失败时在桌面右下角弹提醒 */
   notifications: boolean;
   /** 安装到游戏 addons 的方式 */
@@ -464,6 +470,94 @@ export interface VerifyLane {
   done: number;
   /** busy / idle / stopping / done */
   state: string;
+}
+
+/** CDN 节点优选：一个测过的节点 */
+export interface CdnNode {
+  ip: string;
+  /** TCP 握手与 HTTPS 校验的平均值 */
+  latencyMs: number;
+  /** alidns / doh.pub / google / 系统 DNS / 手动 */
+  source: string;
+  /** IP 归属地（中文国家 / 地区名）；查不到为 null */
+  geo: string | null;
+  ok: boolean;
+}
+
+/** 设置页首屏：当前开关、最快节点、节点列表、缓存新旧 */
+export interface CdnStatus {
+  enabled: boolean;
+  /** 真的会生效（开关开着、并且下载没走代理） */
+  effective: boolean;
+  customIp: string | null;
+  host: string;
+  best: CdnNode | null;
+  nodes: CdnNode[];
+  measuredAt: number;
+  /** 缓存为空或超过 24 小时 */
+  stale: boolean;
+}
+
+/** 一轮测速的进度（`cdn://update` 事件的载荷） */
+export interface CdnJobState {
+  /** measuring / done / failed / canceled */
+  status: string;
+  /** resolving / tcp / verify / done */
+  phase: string;
+  total: number;
+  done: number;
+  percent: number;
+  message: string;
+  host: string;
+  nodes: CdnNode[];
+  best: CdnNode | null;
+  measuredAt: number;
+  elapsedMs: number;
+  cancelling: boolean;
+  error: string | null;
+}
+
+/** 网络流量分类（与后端的 `NetKind` 一一对应） */
+export type NetKind =
+  | "download"
+  | "workshop"
+  | "image"
+  | "update"
+  | "probe"
+  | "servers"
+  | "other";
+
+export interface NetKindStat {
+  kind: NetKind;
+  bytes: number;
+  requests: number;
+}
+
+/** 三份流量账：本次运行 / 今天 / 累计 */
+export interface NetStats {
+  session: NetKindStat[];
+  today: NetKindStat[];
+  total: NetKindStat[];
+  /** 今天（YYYY-MM-DD），调试用 */
+  day: string;
+  /** 累计从哪天开始记 */
+  since: string;
+}
+
+/** 当前网络的计费状态 */
+export interface NetCost {
+  /** 计费网络（系统标记按流量计费，或蜂窝网络） */
+  metered: boolean;
+  /** 系统给的计费类型 */
+  cost: "unrestricted" | "fixed" | "variable" | "unknown";
+  /** 网络名：Wi-Fi 是 SSID，有线是连接名 */
+  network: string;
+  /** 蜂窝网络 */
+  wwan: boolean;
+  /** 有网 */
+  connected: boolean;
+  /** 判定失败的原因；此时 metered 一律为 false */
+  error: string | null;
 }
 
 export interface VerifyJobState {
@@ -1035,6 +1129,10 @@ export interface DownloadTask {
   source: string | null;
   /** 这条任务下载时实际用的代理；null 表示直连（游戏缓存复制也一定是 null） */
   proxy: string | null;
+  /** 这一轮下载钉住的 CDN 节点 IP（null = 按系统 DNS 解析） */
+  cdnIp?: string | null;
+  /** 上面那个节点的归属地（中文国家 / 地区名）；查不到就是 null，只显示 IP */
+  cdnGeo?: string | null;
   files: string[];
   /**
    * 落盘的文件现在还在不在库里。

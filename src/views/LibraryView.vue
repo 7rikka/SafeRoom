@@ -249,8 +249,12 @@ function groupLoadRank(group: ModGroup): number | null {
 /** 合集同理：进了某个文件夹只看那一类，不再把合集混进来 */
 const listGroups = computed(() => {
   if (activeFolder.value) return [];
+  // 成员文件全都找不到了的合集不画行：它在库里已经没有任何东西，展开也只会说
+  // 「这个合集里没有还能找到的文件了」。正常删除时后端会当场解散空合集，这里兜住
+  // 的是「在资源管理器里手动删了文件」这类外面发生的删除；文件放回来它就会重新出现。
+  const live = groups.value.filter((g) => (groupMembers.value[g.id]?.length ?? 0) > 0);
   // 合集也排在加载顺序里：列表顶部的这几个合集按各自的位次排，而不是按建合集先后
-  return [...groups.value].sort((a, b) => {
+  return [...live].sort((a, b) => {
     const left = groupLoadRank(a) ?? Number.MAX_SAFE_INTEGER;
     const right = groupLoadRank(b) ?? Number.MAX_SAFE_INTEGER;
     return left - right || a.name.localeCompare(b.name, "zh-CN");

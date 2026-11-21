@@ -163,8 +163,7 @@ pub fn check(url: &str, channel: &str, proxy: Option<&str>, current: &str) -> Ap
             ureq::Error::Status(code, _) => AppError::other(format!("更新服务器返回 HTTP {code}")),
             other => AppError::other(format!("连不上更新服务器：{other}")),
         })?;
-    let text = response
-        .into_string()
+    let text = crate::netstat::try_read_text(response, crate::netstat::NetKind::Update)
         .map_err(|err| AppError::other(format!("读更新信息失败：{err}")))?;
     parse_latest(&text, &channel, current)
 }
@@ -243,7 +242,11 @@ pub fn download(
         return Err(AppError::other("安装包异常大（>1GB），已中止"));
     }
 
-    let mut reader = response.into_reader();
+    crate::netstat::count(crate::netstat::NetKind::Update);
+    let mut reader = crate::netstat::Counting::new(
+        response.into_reader(),
+        crate::netstat::NetKind::Update,
+    );
     let mut file = std::fs::File::create(&target)?;
     let mut hasher = Sha1::new();
     let mut buffer = vec![0u8; 64 * 1024];

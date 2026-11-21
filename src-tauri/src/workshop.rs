@@ -315,6 +315,9 @@ pub struct ProgressSnapshot {
     /// 这条任务走 CDN 时实际用的代理（`None` = 直连）。
     /// 只在开始分块下载那一刻填一次，界面据此在任务名后面挂「代理」标签。
     pub proxy: Option<String>,
+    /// 这一轮下载钉住的 CDN 节点 IP（`None` = 按系统 DNS 解析）。
+    /// 和 `proxy` 互斥：走代理时不可能钉节点。
+    pub cdn_ip: Option<String>,
 }
 
 /// 下载阶段回调：`(阶段, 百分比, 文案, 分线程快照)`。
@@ -741,7 +744,7 @@ pub fn probe(settings: &Settings) -> ProbeResult {
     let outcome = match agent.post(API_URL).send_form(&form) {
         Ok(resp) => {
             let status = resp.status();
-            let text = resp.into_string().unwrap_or_default();
+            let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Probe);
             crate::logs::net(
                 "http",
                 format!(
@@ -910,7 +913,7 @@ fn official_details_json(
         )),
     })?;
     let status = resp.status();
-    let text = resp.into_string().unwrap_or_default();
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
         "http",
         format!(
@@ -1013,7 +1016,7 @@ fn legacy_details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<ser
         match request {
             Ok(resp) => {
                 let status = resp.status();
-                let text = resp.into_string().unwrap_or_default();
+                let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
                 let elapsed = started.elapsed().as_millis();
                 crate::logs::net(
                     "http",
@@ -1232,7 +1235,7 @@ fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Vec<St
         .post(COLLECTION_URL)
         .send_form(&form)
         .map_err(|e| AppError::other(format!("查询合集信息失败：{e}")))?;
-    let text = resp.into_string().unwrap_or_default();
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net("http", format!("← {} 字节", text.len()));
     let json = serde_json::from_str::<serde_json::Value>(&text)
         .map_err(|e| AppError::other(format!("合集信息解析失败：{e}")))?;
@@ -1633,7 +1636,7 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
             "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。",
         ),
         ureq::Error::Status(code, resp) => {
-            let body = resp.into_string().unwrap_or_default();
+            let body = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
             AppError::other(format!(
                 "中转返回 HTTP {code}：{}",
                 preview(&body, 200)
@@ -1645,7 +1648,7 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
     // 命中边缘缓存时 Worker 会标 hit：排查「怎么这么慢」时这是第一个要看的值
     let cached = resp.header("x-saferoom-cache").unwrap_or("-").to_string();
     let status = resp.status();
-    let text = resp.into_string().unwrap_or_default();
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
         "http",
         format!(
@@ -1722,7 +1725,7 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings) -> AppResult<BrowsePage
         })?;
 
     let status = resp.status();
-    let text = resp.into_string().unwrap_or_default();
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
         "http",
         format!(
@@ -2019,13 +2022,12 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         crate::logs::warn("workshop", format!("工坊页面返回 {}", resp.status()));
         return None;
     }
-    let html = match resp.into_string() {
-        Ok(s) => s,
-        Err(e) => {
-            crate::logs::warn("workshop", format!("工坊页面读取失败：{e}"));
-            return None;
-        }
-    };
+    // 读取失败（连接中断 / 超限）当作没采集到，外层退回接口数据
+    let html = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
+    if html.is_empty() {
+        crate::logs::warn("workshop", "工坊页面读取不到内容，跳过采集");
+        return None;
+    }
 
     let title = extract_div_text(&html, "workshopItemTitle")
         .unwrap_or_default()
@@ -2612,8 +2614,28 @@ fn non_empty(value: &serde_json::Value, key: &str) -> Option<String> {
 /// `proxy` 传**已经解析好**的地址（见 [`download_proxy`]）：传 `None` 就是纯直连，
 /// 不会再退回系统代理。
 fn download_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
+    download_agent_at(proxy, None)
+}
+
+/// 同 [`download_agent`]，但可以把 `cdn.steamusercontent.com` 钉到某个 IP。
+///
+/// 只钉「连哪个地址」，TLS 的 SNI 仍然取 URL 里的域名（ureq 从 URL 拿 ServerName），
+/// 所以证书校验照旧。`target` 只在没有代理时才生效：配了代理时 resolver 收到的
+/// netloc 是代理主机，钉 CDN 的 IP 根本轮不到。
+pub(crate) fn download_agent_at(
+    proxy: Option<&str>,
+    target: Option<&crate::cdn_ip::CdnTarget>,
+) -> AppResult<ureq::Agent> {
+    let pinned = target.filter(|_| proxy.is_none());
+    // 钉了 IP 就不需要 DNS 那 12s 的容错窗口：连接失败会立刻换下一个节点，
+    // 慢吞吞地等只会把「这个节点不行」的结论拖后。
+    let connect = if pinned.is_some() {
+        Duration::from_secs(6)
+    } else {
+        Duration::from_secs(12)
+    };
     let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(12))
+        .timeout_connect(connect)
         .timeout_read(Duration::from_secs(45))
         .timeout_write(Duration::from_secs(30))
         .user_agent(USER_AGENT);
@@ -2622,6 +2644,11 @@ fn download_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
         let parsed = ureq::Proxy::new(url)
             .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
         builder = builder.proxy(parsed);
+    }
+    if let Some(target) = pinned {
+        // resolver 要求 'static，所以克隆一份 move 进去
+        let owned = target.clone();
+        builder = builder.resolver(move |netloc: &str| crate::cdn_ip::resolve_with(&owned, netloc));
     }
     Ok(builder.build())
 }
@@ -2670,6 +2697,124 @@ fn probe_remote(agent: &ureq::Agent, url: &str) -> AppResult<Remote> {
         size,
         ranges,
     })
+}
+
+/// 探测直链，节点不通就换下一个。
+///
+/// 返回 `(agent, 直链信息, 用的是哪个 IP)`。第三步是 `None` 表示没钉 IP
+/// （池空 / 全死 / 关了优选），完全按系统 DNS 走。
+///
+/// 这里最多试 3 个节点：探测本身每轮都是一次完整握手，试太多会让「点下载」
+/// 的等待变得明显；剩下的节点留给分块阶段继续轮换。
+fn probe_with_failover(
+    proxy: Option<&str>,
+    pool: Option<&crate::cdn_ip::IpPool>,
+    url: &str,
+) -> AppResult<(ureq::Agent, Remote, Option<String>)> {
+    if let Some(pool) = pool {
+        for _ in 0..3 {
+            let Some((idx, target)) = pool.current() else {
+                break;
+            };
+            let ip = target.ip.to_string();
+            let agent = match download_agent_at(proxy, Some(&target)) {
+                Ok(agent) => agent,
+                Err(err) => {
+                    crate::logs::warn("download", format!("CDN 节点 {ip} 建连失败：{err}"));
+                    pool.mark_bad(idx);
+                    continue;
+                }
+            };
+            match probe_remote(&agent, url) {
+                Ok(remote) => {
+                    pool.mark_good(idx);
+                    return Ok((agent, remote, Some(ip)));
+                }
+                Err(err) => {
+                    crate::logs::net(
+                        "download",
+                        format!("CDN 节点 {ip} 探测失败，换下一个（{err}）"),
+                    );
+                    pool.mark_bad(idx);
+                }
+            }
+        }
+        crate::logs::warn("download", "优选节点全部探测失败，本轮退回系统 DNS");
+    }
+    let agent = download_agent(proxy)?;
+    let remote = probe_remote(&agent, url)?;
+    Ok((agent, remote, None))
+}
+
+/// 实测吞吐时每个节点读多少字节。
+///
+/// 只在「下载真正开始前」用一次，而且赢家这段字节会直接写进半成品当文件开头，
+/// 所以真实浪费只有落选节点那一份。256 KB 足够看出「是不是被限速」，
+/// 又不至于让开始下载多等一秒以上。
+const PREFETCH_BYTES: u64 = 256 * 1024;
+
+/// 在最快的两个节点上各拉一小段**真实文件**，挑吞吐最高的那个。
+///
+/// 为什么不能只看握手：RTT 只反映往返延迟，一个 20ms 但被限速到 200 KB/s 的节点，
+/// 握手比 60ms 能跑满的节点还快。真拉一段数据是唯一靠谱的办法。
+///
+/// 赢家的字节会写进 `dest`（半成品）当文件开头，调用方再把这 `len` 当成第一格的
+/// 已下载量传下去，于是这段流量不算白花；只有落选那个节点的 `len` 是成本。
+///
+/// 返回 `(池内下标, IP, 字节/秒)`；一个都跑不通返回 `None`（调用方按原逻辑走）。
+fn prefetch_best(
+    pool: &crate::cdn_ip::IpPool,
+    proxy: Option<&str>,
+    remote: &Remote,
+    dest: &Path,
+    len: u64,
+) -> Option<(usize, String, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let mut best: Option<(usize, String, u64, Vec<u8>)> = None;
+    for (idx, target) in pool.candidates(2) {
+        let Ok(agent) = download_agent_at(proxy, Some(&target)) else {
+            continue;
+        };
+        let started = Instant::now();
+        let Ok(resp) = agent
+            .get(&remote.url)
+            .set("Range", &format!("bytes=0-{}", len - 1))
+            // 4s 还拉不满这 256 KB（< 64 KB/s）就说明这个节点没救，不值得等
+            .timeout(Duration::from_secs(4))
+            .call()
+        else {
+            continue;
+        };
+        if resp.status() != 206 {
+            continue;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        if resp.into_reader().read_exact(&mut bytes).is_err() {
+            continue;
+        }
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let speed = (len as f64 / elapsed) as u64;
+        if best.as_ref().map_or(true, |(_, _, fastest, _)| speed > *fastest) {
+            best = Some((idx, target.ip.to_string(), speed, bytes));
+        }
+    }
+
+    let (idx, ip, speed, bytes) = best?;
+    // 先把半成品按最终体积占好位，再把赢家这段写进去：后面各线程都是 seek 写，
+    // 这段等于「第一块已经下了 len 字节」，不会被重下。
+    let prepared = File::create(dest)
+        .and_then(|file| file.set_len(remote.size))
+        .and_then(|_| {
+            let mut file = OpenOptions::new().write(true).open(dest)?;
+            file.write_all(&bytes)
+        });
+    if prepared.is_err() {
+        let _ = std::fs::remove_file(dest);
+        return None;
+    }
+    Some((idx, ip, speed))
 }
 
 pub(crate) fn human_bytes(n: u64) -> String {
@@ -2763,8 +2908,88 @@ fn tick(
     }
 }
 
+/// 单线程下载失败的两类结局。
+enum StreamFail {
+    /// 传输层断了：换个节点还能从断点接着下
+    Node { message: String, written: u64 },
+    /// 本地写盘之类的：换哪个节点都一样
+    Fatal(AppError),
+}
+
 /// 单线程整文件下载（服务器不支持 Range，或文件太小不值得分块）。
+///
+/// `proxy` / `pool` 只在换节点时用：连接断了就标死当前节点、重建 agent、
+/// 从已经落盘的字节接着下（服务器本来就认 `Range: bytes=N-`）。
+#[allow(clippy::too_many_arguments)]
 fn fetch_stream(
+    seed: &ureq::Agent,
+    remote: &Remote,
+    dest: &Path,
+    report: &Reporter,
+    cancel: &CancelFlag,
+    pause: Option<&PauseFlag>,
+    done0: u64,
+    proxy: Option<&str>,
+    pool: Option<&crate::cdn_ip::IpPool>,
+) -> AppResult<FetchState> {
+    let attempts = pool.map_or(3, |p| (p.len() + 1).clamp(3, 5));
+    let mut resume = done0;
+    let mut node = pool.and_then(|p| p.current());
+    let mut rebuilt: Option<ureq::Agent> = None;
+
+    for attempt in 0..attempts {
+        let agent = rebuilt.as_ref().unwrap_or(seed);
+        match stream_once(agent, remote, dest, report, cancel, pause, resume) {
+            Ok(state) => return Ok(state),
+            Err(StreamFail::Fatal(err)) => return Err(err),
+            Err(StreamFail::Node { message, written }) => {
+                resume = written;
+                let Some(pool) = pool else {
+                    // 没开优选就没有「换下一个」可言，按原来的重试语义再试
+                    if attempt + 1 == attempts {
+                        return Err(AppError::other(format!("下载中断：{message}")));
+                    }
+                    continue;
+                };
+                if let Some((idx, _)) = node {
+                    pool.mark_bad(idx);
+                }
+                node = pool.current();
+                match node.as_ref() {
+                    Some((_, target)) => {
+                        match download_agent_at(proxy, Some(target)) {
+                            Ok(agent) => {
+                                crate::logs::net(
+                                    "download",
+                                    format!(
+                                        "下载中断，换节点 {} 继续（已下 {}）",
+                                        target.ip,
+                                        human_bytes(resume)
+                                    ),
+                                );
+                                rebuilt = Some(agent);
+                            }
+                            Err(err) => {
+                                if attempt + 1 == attempts {
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // 池子空了：退回系统 DNS，至少让这一轮下载有始有终
+                        crate::logs::warn("download", "优选节点全部失效，改用系统 DNS 继续");
+                        rebuilt = Some(download_agent(proxy)?);
+                    }
+                }
+            }
+        }
+    }
+    Err(AppError::other("下载中断：重试次数已用完".to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_once(
     agent: &ureq::Agent,
     remote: &Remote,
     dest: &Path,
@@ -2772,7 +2997,7 @@ fn fetch_stream(
     cancel: &CancelFlag,
     pause: Option<&PauseFlag>,
     done0: u64,
-) -> AppResult<FetchState> {
+) -> Result<FetchState, StreamFail> {
     // 续传要服务器认 Range；回了 200 全量说明不支持，那这个响应就是从头开始的数据
     let mut offset = 0u64;
     let resp = if done0 > 0 && remote.ranges {
@@ -2780,7 +3005,10 @@ fn fetch_stream(
             .get(&remote.url)
             .set("Range", &format!("bytes={done0}-"))
             .call()
-            .map_err(|e| AppError::other(net_hint(e)))?;
+            .map_err(|e| StreamFail::Node {
+                message: clean_detail(e),
+                written: done0,
+            })?;
         if ranged.status() == 206 {
             offset = done0;
         }
@@ -2789,7 +3017,10 @@ fn fetch_stream(
         agent
             .get(&remote.url)
             .call()
-            .map_err(|e| AppError::other(net_hint(e)))?
+            .map_err(|e| StreamFail::Node {
+                message: clean_detail(e),
+                written: 0,
+            })?
     };
     let total = if remote.size > 0 {
         remote.size
@@ -2800,11 +3031,19 @@ fn fetch_stream(
     };
 
     let mut file = if offset > 0 {
-        OpenOptions::new().append(true).open(dest)?
+        OpenOptions::new()
+            .append(true)
+            .open(dest)
+            .map_err(|e| StreamFail::Fatal(e.into()))?
     } else {
-        File::create(dest)?
+        File::create(dest).map_err(|e| StreamFail::Fatal(e.into()))?
     };
-    let mut reader = resp.into_reader();
+    // 走一层计数：下载是唯一的大流量，每一字节都要入账
+    crate::netstat::count(crate::netstat::NetKind::Download);
+    let mut reader = crate::netstat::Counting::new(
+        resp.into_reader(),
+        crate::netstat::NetKind::Download,
+    );
     let slot = vec![Arc::new(AtomicU64::new(offset))];
     let last = AtomicU32::new(0);
     let last_ms = AtomicU64::new(0);
@@ -2813,24 +3052,26 @@ fn fetch_stream(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(AppError::Canceled);
+            return Err(StreamFail::Fatal(AppError::Canceled));
         }
         if is_paused(pause) {
-            file.flush()?;
+            file.flush().map_err(|e| StreamFail::Fatal(e.into()))?;
             return Ok(FetchState::Paused(vec![offset + written]));
         }
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| AppError::other(format!("下载中断：{}", clean_detail(e))))?;
+        let n = reader.read(&mut buf).map_err(|e| StreamFail::Node {
+            message: format!("下载中断：{}", clean_detail(e)),
+            written: offset + written,
+        })?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n])?;
+        file.write_all(&buf[..n])
+            .map_err(|e| StreamFail::Fatal(e.into()))?;
         written += n as u64;
         slot[0].fetch_add(n as u64, Ordering::Relaxed);
         tick(report, &slot, total, total, 1, false, &last, &last_ms);
     }
-    file.flush()?;
+    file.flush().map_err(|e| StreamFail::Fatal(e.into()))?;
     Ok(FetchState::Complete)
 }
 
@@ -2850,13 +3091,14 @@ fn fetch_parallel(
     cancel: &CancelFlag,
     pause: Option<&PauseFlag>,
     resume: &[u64],
+    pool: Option<Arc<crate::cdn_ip::IpPool>>,
 ) -> AppResult<FetchState> {
     match settings.download_strategy.as_str() {
         "segmented" => fetch_segmented(
-            settings, remote, dest, threads, report, cancel, pause, resume,
+            settings, remote, dest, threads, report, cancel, pause, resume, pool,
         ),
         _ => fetch_queue(
-            settings, remote, dest, threads, report, cancel, pause, resume,
+            settings, remote, dest, threads, report, cancel, pause, resume, pool,
         ),
     }
 }
@@ -2865,6 +3107,9 @@ fn fetch_parallel(
 ///
 /// 块就是界面上进度条的格子。小一点，慢连接只拖住它手上那一小块，队列推进得更均匀；
 /// 但每块一次 HTTP 握手，1 MB 在高速链路上会明显被请求开销吃掉，所以给了范围让用户选。
+///
+/// 白名单已经在 `Settings::load` 里收口（手改配置写成 7 会回落 8），这里的 clamp
+/// 只是兜底，防止别处直接把越界的 MB 值塞进来。
 fn block_size(mb: u64) -> u64 {
     mb.clamp(1, 16) << 20
 }
@@ -2985,6 +3230,7 @@ fn fetch_queue(
     cancel: &CancelFlag,
     pause: Option<&PauseFlag>,
     resume: &[u64],
+    pool: Option<Arc<crate::cdn_ip::IpPool>>,
 ) -> AppResult<FetchState> {
     let total = remote.size;
     let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1);
@@ -3029,12 +3275,15 @@ fn fetch_queue(
     let mut handles = Vec::new();
     // 每条线程一个 agent；代理地址只解析一次（读注册表也不便宜）
     let proxy_url = download_proxy(settings);
+    // 换节点是有上限的：池子里每个节点都给一次机会，但别让一轮下载无限重试
+    let attempts = pool
+        .as_ref()
+        .map_or(3, |p| (p.len() + 1).clamp(3, 5));
     // 界面上的进度条仍然按并发数画几段（块太多画出来是碎渣）
     let view = count as u64;
     for _ in 0..count {
         let url = remote.url.clone();
         let dest = dest.to_path_buf();
-        let agent = download_agent(proxy_url.as_deref())?;
         let report = Arc::clone(report);
         let all_slots = Arc::new(slots.clone());
         let queue = Arc::clone(&queue);
@@ -3044,8 +3293,23 @@ fn fetch_queue(
         let outer_cancel = Arc::clone(cancel);
         let outer_pause = pause.cloned();
         let canceled_ref = Arc::clone(&canceled);
+        let pool = pool.clone();
+        let proxy_ref = proxy_url.clone();
 
         handles.push(std::thread::spawn(move || {
+            // 每条线程自己钉一个节点：同一个 IP 上的多条连接共享同一段线路质量，
+            // 谁断了只标死它手上那个，别的线程继续跑
+            let mut node = pool.as_ref().and_then(|p| p.current());
+            let mut agent = match download_agent_at(
+                proxy_ref.as_deref(),
+                node.as_ref().map(|(_, target)| target),
+            ) {
+                Ok(agent) => agent,
+                Err(err) => {
+                    note_failure(&failure, err.to_string());
+                    return;
+                }
+            };
             loop {
                 if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
                     return;
@@ -3073,7 +3337,7 @@ fn fetch_queue(
                 }
 
                 // 偶发掐连接很常见，重下这一小块比整轮重来便宜得多
-                for attempt in 0..3 {
+                for attempt in 0..attempts {
                     if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
                         return;
                     }
@@ -3116,12 +3380,29 @@ fn fetch_queue(
                                 canceled_ref.store(true, Ordering::Relaxed);
                                 return;
                             }
-                            if attempt == 2 {
-                                if let Ok(mut slot) = failure.lock() {
-                                    if slot.is_none() {
-                                        *slot = Some(err);
-                                    }
+                            // 只有传输层错误才归罪于节点：HTTP 206 / 分块长度不对
+                            // 说明是这一个文件的问题，换节点也一样，别连坐整池
+                            if is_node_err(&err) {
+                                if let (Some(p), Some((idx, _))) = (pool.as_ref(), node.as_ref()) {
+                                    p.mark_bad(*idx);
                                 }
+                                node = pool.as_ref().and_then(|p| p.current());
+                                let next = match node.as_ref() {
+                                    Some((_, target)) => {
+                                        download_agent_at(proxy_ref.as_deref(), Some(target)).ok()
+                                    }
+                                    // 池子空了：退回系统 DNS，别让这一轮卡死
+                                    None => download_agent(proxy_ref.as_deref()).ok(),
+                                };
+                                if let Some(next_agent) = next {
+                                    agent = next_agent;
+                                }
+                            }
+                            if attempt + 1 >= attempts {
+                                note_failure(
+                                    &failure,
+                                    format!("{}（已尝试 {attempts} 次）", err_text(&err)),
+                                );
                                 return;
                             }
                         }
@@ -3167,6 +3448,7 @@ fn fetch_segmented(
     cancel: &CancelFlag,
     pause: Option<&PauseFlag>,
     resume: &[u64],
+    pool: Option<Arc<crate::cdn_ip::IpPool>>,
 ) -> AppResult<FetchState> {
     let total = remote.size;
     let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1) as u64;
@@ -3198,6 +3480,9 @@ fn fetch_segmented(
 
     let mut handles = Vec::new();
     let proxy_url = download_proxy(settings);
+    let attempts = pool
+        .as_ref()
+        .map_or(3, |p| (p.len() + 1).clamp(3, 5));
     for index in 0..count {
         let start = index * seg;
         if start >= total {
@@ -3213,7 +3498,6 @@ fn fetch_segmented(
 
         let url = remote.url.clone();
         let dest = dest.to_path_buf();
-        let agent = download_agent(proxy_url.as_deref())?;
         let report = Arc::clone(report);
         let slot = Arc::clone(&slots[index as usize]);
         let all_slots = Arc::new(slots.clone());
@@ -3223,10 +3507,23 @@ fn fetch_segmented(
         let outer_cancel = Arc::clone(cancel);
         let outer_pause = pause.cloned();
         let canceled_ref = Arc::clone(&canceled);
+        let pool = pool.clone();
+        let proxy_ref = proxy_url.clone();
 
         handles.push(std::thread::spawn(move || {
+            let mut node = pool.as_ref().and_then(|p| p.current());
+            let mut agent = match download_agent_at(
+                proxy_ref.as_deref(),
+                node.as_ref().map(|(_, target)| target),
+            ) {
+                Ok(agent) => agent,
+                Err(err) => {
+                    note_failure(&failure, err.to_string());
+                    return;
+                }
+            };
             // 偶发掐连接很常见，重下这一段比整轮重来便宜得多
-            for attempt in 0..3 {
+            for attempt in 0..attempts {
                 if failure.lock().map(|f| f.is_some()).unwrap_or(false) {
                     return;
                 }
@@ -3269,12 +3566,28 @@ fn fetch_segmented(
                             canceled_ref.store(true, Ordering::Relaxed);
                             return;
                         }
-                        if attempt == 2 {
-                            if let Ok(mut slot) = failure.lock() {
-                                if slot.is_none() {
-                                    *slot = Some(err);
-                                }
+                        // 传输层错误才换节点；HTTP 层的问题换谁都一样
+                        if is_node_err(&err) {
+                            if let (Some(p), Some((idx, _))) = (pool.as_ref(), node.as_ref()) {
+                                p.mark_bad(*idx);
                             }
+                            node = pool.as_ref().and_then(|p| p.current());
+                            let next = match node.as_ref() {
+                                Some((_, target)) => {
+                                    download_agent_at(proxy_ref.as_deref(), Some(target)).ok()
+                                }
+                                None => download_agent(proxy_ref.as_deref()).ok(),
+                            };
+                            if let Some(next_agent) = next {
+                                agent = next_agent;
+                            }
+                        }
+                        if attempt + 1 >= attempts {
+                            note_failure(
+                                &failure,
+                                format!("{}（已尝试 {attempts} 次）", err_text(&err)),
+                            );
+                            return;
                         }
                     }
                 }
@@ -3308,6 +3621,35 @@ fn fetch_segmented(
 const CANCELED: &str = "__canceled__";
 const PAUSED: &str = "__paused__";
 
+/// 「这个节点不行」的前缀。
+///
+/// 只有传输层错误（连不上、握手失败、读到一半断了）才该归罪于节点；
+/// 「HTTP 不是 206」「分块长度不符」是这一个文件 / 这一次请求的问题，
+/// 换节点照样会失败，标死节点只会把整池浪费掉。
+const NODE_ERR: &str = "__node__";
+
+fn node_err(e: impl std::fmt::Display) -> String {
+    format!("{NODE_ERR}{}", clean_detail(e))
+}
+
+fn is_node_err(msg: &str) -> bool {
+    msg.starts_with(NODE_ERR)
+}
+
+/// 给用户看的文案：去掉内部哨兵前缀。
+fn err_text(msg: &str) -> &str {
+    msg.strip_prefix(NODE_ERR).unwrap_or(msg)
+}
+
+/// 记一次失败（只保留第一条：多线程同时失败时，先到的那个最有代表性）。
+fn note_failure(slot: &Mutex<Option<String>>, msg: String) {
+    if let Ok(mut guard) = slot.lock() {
+        if guard.is_none() {
+            *guard = Some(msg);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_chunk(
     agent: &ureq::Agent,
@@ -3337,7 +3679,7 @@ fn fetch_chunk(
         .get(url)
         .set("Range", &format!("bytes={from}-{end}"))
         .call()
-        .map_err(|e| clean_detail(e))?;
+        .map_err(node_err)?;
 
     // 服务器不认 Range 会直接回 200 全量，这种响应绝不能往偏移位置写
     if resp.status() != 206 {
@@ -3350,7 +3692,12 @@ fn fetch_chunk(
         .map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(from)).map_err(|e| e.to_string())?;
 
-    let mut reader = resp.into_reader();
+    // 走一层计数：下载是唯一的大流量，每一字节都要入账
+    crate::netstat::count(crate::netstat::NetKind::Download);
+    let mut reader = crate::netstat::Counting::new(
+        resp.into_reader(),
+        crate::netstat::NetKind::Download,
+    );
     let mut buf = vec![0u8; 64 * 1024];
     let mut written = 0u64;
 
@@ -3372,7 +3719,7 @@ fn fetch_chunk(
                 // 界面就永远显示「下载中 1.3 KB / 1.3 KB · 99%」。
                 tick(report, slots, total, block, view, queue, last, last_ms);
             }
-            Err(err) => return Err(clean_detail(err)),
+            Err(err) => return Err(node_err(err)),
         }
     }
 
@@ -4079,18 +4426,25 @@ pub fn download(
 
     // 只有这条路径会真的碰 CDN；游戏缓存复制那条分支上面已经返回了
     let proxy_url = download_proxy(settings);
+    // 开关开着、没走代理才拿得到池；否则这里就是 None，和加功能前完全一样
+    let pool = crate::cdn_ip::pool(settings);
     crate::logs::net(
         "download",
         format!(
-            "下载链路：{}",
+            "下载链路：{}{}",
             proxy_url
                 .as_deref()
                 .map(|p| format!("经代理 {}", mask_proxy(p)))
-                .unwrap_or_else(|| "直连（不走代理）".to_string())
+                .unwrap_or_else(|| "直连（不走代理）".to_string()),
+            pool.as_ref()
+                .map(|p| format!("，CDN 节点池 {} 个（第 {} 轮）", p.len(), p.generation()))
+                .unwrap_or_default()
         ),
     );
-    let agent = download_agent(proxy_url.as_deref())?;
-    let remote = probe_remote(&agent, &url)?;
+    let (agent, remote, cdn_ip) = probe_with_failover(proxy_url.as_deref(), pool.as_deref(), &url)?;
+    if let Some(ip) = &cdn_ip {
+        crate::logs::net("download", format!("CDN 节点：{ip}（优选）"));
+    }
 
     let ext = filename
         .as_deref()
@@ -4121,7 +4475,7 @@ pub fn download(
     // 续传偏移必须和这一次的分块布局一一对应，对不上就当作从头下。
     // 队列模式按「块数」比长度（不是线程数）——否则暂停恢复会被判成布局不符，
     // 半成品清掉、从 0 重下。
-    let usable_resume: Vec<u64> = if resume_layout_matches(
+    let mut usable_resume: Vec<u64> = if resume_layout_matches(
         remote.size,
         threads,
         &settings.download_strategy,
@@ -4132,8 +4486,49 @@ pub fn download(
     } else {
         Vec::new()
     };
-    if usable_resume.is_empty() {
+    let continuing = !usable_resume.is_empty();
+    if !continuing {
         clear_stale_parts(&work_dir, id);
+    }
+
+    // 握手只量得出延迟，量不出带宽。真开始下载前，在最快的两个候选节点上各拉
+    // 256 KB 真实数据比一比；赢家那段字节直接写进半成品当文件开头，
+    // 所以只有落选节点那一份是白花的（256 KB）。
+    let mut cdn_ip = cdn_ip;
+    if !continuing && threads > 1 {
+        if let Some(pool_ref) = pool.as_deref() {
+            let layout_block = if queue_mode {
+                block
+            } else {
+                (remote.size + threads as u64 - 1) / threads as u64
+            };
+            let probe_len = PREFETCH_BYTES.min(layout_block);
+            if probe_len > 0 && remote.size > probe_len * 2 && pool_ref.candidates(2).len() > 1 {
+                if let Some((idx, ip, speed)) =
+                    prefetch_best(pool_ref, proxy_url.as_deref(), &remote, &part, probe_len)
+                {
+                    pool_ref.mark_good(idx);
+                    cdn_ip = Some(ip.clone());
+                    // 续传偏移的布局必须和 fetch_* 里算的完全一致，
+                    // 否则第一格的对不上，这段字节会被判成脏数据重下
+                    let count = if queue_mode {
+                        ((remote.size + block - 1) / block) as usize
+                    } else {
+                        threads as usize
+                    };
+                    usable_resume = vec![0u64; count];
+                    usable_resume[0] = probe_len;
+                    crate::logs::net(
+                        "download",
+                        format!(
+                            "节点 {ip} 实测吞吐最快（{}/s），前 {} 已写入半成品",
+                            human_bytes(speed),
+                            human_bytes(probe_len)
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     let label = if threads > 1 {
@@ -4142,7 +4537,7 @@ pub fn download(
         "开始下载…".to_string()
     };
     let resumed_bytes: u64 = usable_resume.iter().sum();
-    let label = if resumed_bytes > 0 {
+    let label = if continuing && resumed_bytes > 0 {
         format!("继续下载（已有 {}）…", human_bytes(resumed_bytes))
     } else {
         label
@@ -4184,6 +4579,7 @@ pub fn download(
             bytes_done: resumed_bytes,
             bytes_total: remote.size,
             proxy: proxy_url.clone(),
+            cdn_ip: cdn_ip.clone(),
         },
     );
 
@@ -4192,6 +4588,7 @@ pub fn download(
     let phase = Arc::clone(report);
     let threads_n = threads;
     let proxy_tag = proxy_url.clone();
+    let cdn_tag = cdn_ip.clone();
     let queue_n = queue_mode;
     let block_n = block;
     let ticker: Reporter = Arc::new(move |done: u64, total: u64, slots: &[u64]| {
@@ -4225,6 +4622,7 @@ pub fn download(
                 bytes_done: done,
                 bytes_total: total,
                 proxy: proxy_tag.clone(),
+                cdn_ip: cdn_tag.clone(),
             },
         );
     });
@@ -4239,6 +4637,7 @@ pub fn download(
             cancel,
             pause,
             &usable_resume,
+            pool.clone(),
         )
     } else {
         fetch_stream(
@@ -4249,6 +4648,8 @@ pub fn download(
             cancel,
             pause,
             usable_resume.first().copied().unwrap_or(0),
+            proxy_url.as_deref(),
+            pool.as_deref(),
         )
     };
     let state = match result {
@@ -4902,7 +5303,12 @@ mod tests {
         let url = serve(data.clone());
         let dest = temp_path("parallel.vpk");
 
-        let settings = Settings::default();
+        // 这条测的是「按线程均分、每线程一格」的老路径，queue 下块数由文件大小决定，
+        // 快照里的槽位数不一定是线程数，所以这里必须显式指定 segmented。
+        let settings = Settings {
+            download_strategy: "segmented".to_string(),
+            ..Default::default()
+        };
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");
         assert!(remote.ranges, "本地服务应该回 206");
@@ -4924,7 +5330,7 @@ mod tests {
         });
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let state = fetch_parallel(&settings, &remote, &dest, 4, &report, &cancel, None, &[])
+        let state = fetch_parallel(&settings, &remote, &dest, 4, &report, &cancel, None, &[], None)
             .expect("四线程下载");
         assert!(matches!(state, FetchState::Complete));
         let got = std::fs::read(&dest).expect("读回下载结果");
@@ -4949,13 +5355,17 @@ mod tests {
         let dest = temp_path("queue.vpk");
         let _ = std::fs::remove_file(&dest);
 
-        // Settings::default() 就是 queue
-        let settings = Settings::default();
+        // Settings::default() 就是 queue；块大小显式给 4 MB——20 MB 要切出 5 块以上，
+        // 才能验证「空闲线程会抢下一块」（默认 8 MB 只切得出 3 块，凑不出五条请求）
+        let settings = Settings {
+            download_block_mb: 4,
+            ..Default::default()
+        };
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");
         let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
         let report: Reporter = Arc::new(|_, _, _| {});
-        let state = fetch_parallel(&settings, &remote, &dest, 4, &report, &cancel, None, &[])
+        let state = fetch_parallel(&settings, &remote, &dest, 4, &report, &cancel, None, &[], None)
             .expect("队列下载");
         assert!(matches!(state, FetchState::Complete));
         assert!(std::fs::read(&dest).expect("读回") == data, "块队列拼出来要逐字节一致");
@@ -4984,7 +5394,7 @@ mod tests {
         // 续传偏移长度 = 线程数，说明确实是按段记的
         let resume = vec![1000u64, 0, 0, 0];
         let state = fetch_parallel(
-            &settings, &remote, &dest, 4, &report, &cancel, None, &resume,
+            &settings, &remote, &dest, 4, &report, &cancel, None, &resume, None,
         )
         .expect("均分下载");
         assert!(matches!(state, FetchState::Complete));
@@ -5050,6 +5460,7 @@ mod tests {
             &cancel,
             Some(&pause),
             &[],
+            None,
         )
         .expect("第一轮");
         let FetchState::Paused(offsets) = state else {
@@ -5075,6 +5486,7 @@ mod tests {
             &cancel,
             Some(&pause2),
             &offsets,
+            None,
         )
         .expect("续传");
         assert!(matches!(state, FetchState::Complete));
@@ -5095,7 +5507,7 @@ mod tests {
         let remote = probe_remote(&agent, &url).expect("探测直链");
         let report: Reporter = Arc::new(|_, _, _| {});
         let cancel = Arc::new(AtomicBool::new(false));
-        let state = fetch_stream(&agent, &remote, &dest, &report, &cancel, None, 0)
+        let state = fetch_stream(&agent, &remote, &dest, &report, &cancel, None, 0, None, None)
             .expect("单线程下载");
         assert!(matches!(state, FetchState::Complete));
         assert!(std::fs::read(&dest).expect("读回") == data);
@@ -5431,5 +5843,138 @@ mod tests {
             .is_none());
 
         std::fs::remove_file(&path).ok();
+    }
+
+    /// 池里第一个节点连不上：分块下载要标死它、换下一个节点把文件下完。
+    #[test]
+    fn parallel_download_fails_over_to_next_node() {
+        let data = synthetic_vpk(256 * 1024);
+        let total = data.len() as u64;
+        let url = serve(data.clone());
+        // url 的端口是活的，但池里第一项故意指到一个没人监听的 IP
+        let dead: std::net::Ipv4Addr = "127.0.0.2".parse().unwrap();
+        let live: std::net::Ipv4Addr = "127.0.0.1".parse().unwrap();
+        let pool = Arc::new(crate::cdn_ip::IpPool::new("127.0.0.1", vec![dead, live], 1));
+
+        let dest = temp_path("failover-parallel.vpk");
+        let _ = std::fs::remove_file(&dest);
+        let settings = Settings::default();
+        let agent = download_agent(None).expect("建 agent");
+        let remote = probe_remote(&agent, &url).expect("探测直链");
+        let report: Reporter = Arc::new(|_, _, _| {});
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+
+        let state = fetch_parallel(
+            &settings,
+            &remote,
+            &dest,
+            2,
+            &report,
+            &cancel,
+            None,
+            &[],
+            Some(Arc::clone(&pool)),
+        )
+        .expect("换节点后应该能下完");
+        assert!(matches!(state, FetchState::Complete));
+        assert!(
+            std::fs::read(&dest).expect("读回") == data,
+            "换节点拼出来要逐字节一致"
+        );
+        // 死节点被标掉，游标落在活节点上
+        let (idx, target) = pool.current().expect("还剩一个活节点");
+        assert_eq!(idx, 1);
+        assert_eq!(target.ip.to_string(), "127.0.0.1");
+        assert_eq!(total, data.len() as u64);
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// 单线程也一样：seed agent 钉在死节点上，第一个传输错误就该换到活节点。
+    #[test]
+    fn stream_download_fails_over_to_next_node() {
+        let data = synthetic_vpk(128 * 1024);
+        let url = serve(data.clone());
+        let dead = crate::cdn_ip::CdnTarget {
+            host: "127.0.0.1".to_string(),
+            ip: "127.0.0.2".parse().unwrap(),
+        };
+        let seed = download_agent_at(None, Some(&dead)).expect("建 agent");
+        let pool = crate::cdn_ip::IpPool::new(
+            "127.0.0.1",
+            vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+            1,
+        );
+
+        let dest = temp_path("failover-stream.vpk");
+        let _ = std::fs::remove_file(&dest);
+        let report: Reporter = Arc::new(|_, _, _| {});
+        let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+        let remote = Remote {
+            url: url.clone(),
+            size: data.len() as u64,
+            ranges: true,
+        };
+        let state = fetch_stream(
+            &seed,
+            &remote,
+            &dest,
+            &report,
+            &cancel,
+            None,
+            0,
+            None,
+            Some(&pool),
+        )
+        .expect("换节点后应该能下完");
+        assert!(matches!(state, FetchState::Complete));
+        assert!(std::fs::read(&dest).expect("读回") == data);
+        assert_eq!(pool.current().map(|(i, _)| i), Some(1));
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    /// 下载前的吞吐探测：死节点跳过，赢家那段字节要原样落在半成品开头。
+    #[test]
+    fn prefetch_picks_live_node_and_keeps_bytes() {
+        let data = synthetic_vpk(1024 * 1024);
+        let url = serve(data.clone());
+        let remote = Remote {
+            url,
+            size: data.len() as u64,
+            ranges: true,
+        };
+        let pool = crate::cdn_ip::IpPool::new(
+            "127.0.0.1",
+            vec!["127.0.0.2".parse().unwrap(), "127.0.0.1".parse().unwrap()],
+            1,
+        );
+        let dest = temp_path("prefetch.vpk");
+        let _ = std::fs::remove_file(&dest);
+
+        let probe = 256 * 1024u64;
+        let (idx, ip, speed) =
+            prefetch_best(&pool, None, &remote, &dest, probe).expect("应该挑到那个活节点");
+        assert_eq!(idx, 1, "死节点不能入选");
+        assert_eq!(ip, "127.0.0.1");
+        assert!(speed > 0, "吞吐要算出来");
+
+        let bytes = std::fs::read(&dest).expect("读回半成品");
+        assert_eq!(
+            bytes.len() as u64,
+            remote.size,
+            "半成品要按最终体积占位，续传才能按偏移写"
+        );
+        assert!(
+            bytes[..probe as usize] == data[..probe as usize],
+            "开头这段必须是真的文件内容，不能是占位的零"
+        );
+        let _ = std::fs::remove_file(&dest);
+
+        // 全死的池：返回 None，调用方退回系统 DNS
+        let dead_only = crate::cdn_ip::IpPool::new(
+            "127.0.0.1",
+            vec!["127.0.0.2".parse().unwrap()],
+            1,
+        );
+        assert!(prefetch_best(&dead_only, None, &remote, &dest, probe).is_none());
     }
 }
