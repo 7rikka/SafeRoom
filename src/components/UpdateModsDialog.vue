@@ -52,7 +52,9 @@ function updateAll() {
           <h3>检查更新</h3>
           <p class="sub faint">
             库：{{ libraryName }}<template v-if="scopeNote"> · {{ scopeNote }}</template> ·
-            共检查 {{ okRows.length }} 个工坊 MOD
+            共 {{ rows.length }} 个工坊 MOD<template v-if="failedRows.length">
+              （{{ failedRows.length }} 个没查到）
+            </template>
           </p>
         </div>
         <button class="x" title="关闭" @click="emit('close')"><Icon name="x" :size="14" /></button>
@@ -62,6 +64,11 @@ function updateAll() {
         <span v-if="newerRows.length" class="pill new">
           {{ newerRows.length }} 个有新版
         </span>
+        <!--
+          全都查失败时不能说「都已是最新」：那是把「没问到」当成「问到了、没新版」，
+          和右边「4 个查询失败」自相矛盾，用户会以为更新检查没问题。
+        -->
+        <span v-else-if="!okRows.length" class="pill bad">全部查询失败</span>
         <span v-else class="pill ok">都已是最新</span>
         <span v-if="failedRows.length" class="pill bad">{{ failedRows.length }} 个查询失败</span>
         <button v-if="newerRows.length" class="btn btn-primary btn-sm" :disabled="updating" @click="updateAll">
