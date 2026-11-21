@@ -210,6 +210,146 @@ const LANGUAGES = [
 
 const { theme, setTheme } = useTheme();
 const { motion, setMotion } = useMotion();
+
+/* ---------- 分区快速跳转 ---------- */
+
+/**
+ * 设置页有十五张卡片，一屏放不下：顶部钉一条目录，点一下滚到那块。
+ *
+ * 卡片上挂的是 `data-sec`，不是 id —— 有几张卡片本来就有 `id="set-xxx"`
+ * （别的页面「去设置」直接指着那一项），一个元素不能挂两个 id。
+ *
+ * 标签都压到两三个字：十五个挤一行才放得下，全称留在 title 里。
+ * 名称与卡片标题的对应关系靠顺序，改设置项时跟着改这里。
+ */
+const SECTIONS = [
+  { key: "appearance", label: "外观", full: "外观与字号" },
+  { key: "display", label: "显示", full: "显示与筛选" },
+  { key: "library", label: "MOD 库", full: "MOD 库" },
+  { key: "verify", label: "校验", full: "MOD 校验" },
+  { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
+  { key: "servers", label: "服务器", full: "服务器搜索" },
+  { key: "update", label: "更新", full: "在线更新" },
+  { key: "debug", label: "调试", full: "调试模式" },
+  { key: "download", label: "工坊下载", full: "工坊下载" },
+  { key: "net", label: "流量", full: "网络与流量" },
+  { key: "ext", label: "扩展", full: "浏览器扩展联动" },
+  { key: "gamedir", label: "目录", full: "游戏目录" },
+  { key: "args", label: "参数", full: "游戏启动参数" },
+  { key: "files", label: "文件", full: "文件与数据" },
+  { key: "about", label: "关于", full: "关于" },
+] as const;
+
+const viewEl = ref<HTMLElement | null>(null);
+const navEl = ref<HTMLElement | null>(null);
+/** 当前滚到哪一块，目录里对应的那条高亮 */
+const activeSec = ref<string>(SECTIONS[0].key);
+
+function secEl(key: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(`[data-sec="${key}"]`);
+}
+
+/**
+ * 滚到某一块。
+ *
+ * 用 scrollIntoView 而不是自己算 delta：界面缩放（html 上的 zoom）下
+ * getBoundingClientRect 给的是缩放前的坐标，scrollTop 是缩放后的，两者直接相减
+ * 会差一个系数，跳过去要么过一点要么差一点。留给浏览器算，再用 scroll-margin-top
+ * 把目录条的高度让出来（见样式里那条规则）。
+ */
+function jumpSec(key: string) {
+  const el = secEl(key);
+  if (!el) return;
+  const view = viewEl.value;
+  // 第一块连页面标题一起回到顶：滚到「外观」还留着一条标题在屏幕外，看着像没滚干净
+  if (view && key === SECTIONS[0].key) {
+    view.scrollTo({ top: 0, behavior: motion.value ? "smooth" : "auto" });
+  } else {
+    el.scrollIntoView({ block: "start", behavior: motion.value ? "smooth" : "auto" });
+  }
+  activeSec.value = key;
+}
+
+/**
+ * 滚动的每一帧只算一次。
+ *
+ * 判据是「卡片顶端越过判定线」（线怎么取见下面），取最后一个满足的——比逐个比较
+ * 距离稳，也不会在两个区块之间来回跳。
+ */
+let spyFrame = 0;
+/** 停手后再补算一次的定时器：平滑滚动的最后几像素不一定还有 scroll 事件 */
+let spySettle: number | undefined;
+
+function onScroll() {
+  spyScroll();
+  window.clearTimeout(spySettle);
+  spySettle = window.setTimeout(spyScroll, 160);
+}
+
+function spyScroll() {
+  if (spyFrame) return;
+  spyFrame = requestAnimationFrame(() => {
+    spyFrame = 0;
+    const view = viewEl.value;
+    if (!view) return;
+    /*
+     * 判定线取「目录条下沿再往下一点」和「视口四分之一」里的大的那个：
+     * 只贴目录条的话，卡片刚露头一小截还算上一块，看着像高亮慢了半拍；
+     * 取四分之一，一屏里最先占住视线的那块就算当前。
+     * 高度一律用 rect 量——界面缩放时 offsetHeight 是缩放前的值，和 rect 混着加会差一截。
+     */
+    const box = view.getBoundingClientRect();
+    const line = box.top + Math.max((navEl.value?.getBoundingClientRect().height ?? 0) + 30, box.height * 0.25);
+    let current: string = SECTIONS[0].key;
+    for (const sec of SECTIONS) {
+      const el = secEl(sec.key);
+      // 设置页是 v-show 挂着的：藏起来时所有卡片的 rect 都是 0，会被当成「全都滚过去了」，
+      // 于是高亮停到最后一条。没有布局的块直接跳过。
+      if (!el || !el.offsetHeight) continue;
+      if (el.getBoundingClientRect().top <= line) current = sec.key;
+      else break;
+    }
+    activeSec.value = current;
+  });
+}
+
+/**
+ * 高亮那条被挤到可视区外时（窄窗口或点了靠后的分区），横向把它拉回来看得见。
+ * 只在出界时才动，否则纵向滚动时整条目录会一直左右抖。
+ */
+watch(activeSec, (key) => {
+  const nav = navEl.value;
+  const chip = nav?.querySelector<HTMLElement>(`[data-key="${key}"]`);
+  if (!nav || !chip) return;
+  const box = nav.getBoundingClientRect();
+  const self = chip.getBoundingClientRect();
+  if (self.left < box.left + 6 || self.right > box.right - 6) {
+    nav.scrollLeft += self.left - box.left - 14;
+  }
+});
+
+/** 切回设置页时补算一次：藏着的时候量不到位置，露出那一帧才知道该亮哪条 */
+let seen: IntersectionObserver | null = null;
+
+onMounted(() => {
+  const view = viewEl.value;
+  if (!view) return;
+  view.addEventListener("scroll", onScroll, { passive: true });
+  seen = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) spyScroll();
+  });
+  seen.observe(view);
+  spyScroll();
+});
+
+onBeforeUnmount(() => {
+  viewEl.value?.removeEventListener("scroll", onScroll);
+  seen?.disconnect();
+  seen = null;
+  if (spyFrame) cancelAnimationFrame(spyFrame);
+  window.clearTimeout(spySettle);
+});
+
 /** 更新状态与设置（版本号后缀、频道、自动检查、更新地址） */
 const {
   prefs: updatePrefs,
@@ -1003,6 +1143,23 @@ function onClearArgs() {
   onArgsInput();
 }
 
+/**
+ * 复制参数框里的原文。
+ *
+ * 和下面「复制启动选项」不是一回事：那个复制的是整理过的选项串（引号补齐、
+ * 多余空格去掉），是给 Steam 的启动选项用的；这里复制用户自己写的原文，
+ * 一个字都不动，方便发给别人或存进笔记。
+ */
+async function onCopyArgs() {
+  const text = argsDraft.value.trim();
+  if (!text) return;
+  if (await copyText(text)) {
+    toast.success("参数已复制");
+  } else {
+    toast.error("复制失败，可以手动选中这段参数复制");
+  }
+}
+
 async function onCopyOptions() {
   if (!optionLine.value) return;
   if (await copyText(optionLine.value)) {
@@ -1031,1570 +1188,1596 @@ async function onLaunchGame() {
 </script>
 
 <template>
-  <section class="view">
-    <header class="head">
-      <div>
-        <h1>设置</h1>
-        <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录、启动参数与配置存储</p>
-      </div>
-    </header>
-
-    <div class="stack">
-      <!-- 外观 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="palette" :size="16" />
-            <h2>外观</h2>
-          </div>
-          <span class="chip">{{ currentSkin.label }}</span>
+  <section ref="viewEl" class="view">
+    <div class="view-inner">
+      <header class="head">
+        <div>
+          <h1>设置</h1>
+          <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录、启动参数与配置存储</p>
         </div>
+      </header>
 
-        <div class="skins">
-          <button
-            v-for="item in themes"
-            :key="item.key"
-            class="skin-card"
-            :class="[`preview-${item.key}`, { active: theme === item.key }]"
-            :aria-pressed="theme === item.key"
-            @click="setTheme(item.key, $event)"
-          >
-            <span class="skin-preview" aria-hidden="true">
-              <span class="sp-side">
-                <i class="dot" />
-                <i />
-                <i />
-              </span>
-              <span class="sp-main">
-                <span class="sp-title" />
-                <span class="sp-cards"><i /><i /><i /></span>
-              </span>
-            </span>
-            <span class="skin-meta">
-              <Icon :name="item.key === 'light' ? 'sun' : 'moon'" :size="13" />
-              <strong>{{ item.label }}</strong>
-              <em>{{ item.hint }}</em>
-              <Icon v-if="theme === item.key" name="check" :size="14" class="skin-check" />
-            </span>
-          </button>
-        </div>
+      <!-- 分区目录：钉在顶部，滚到哪儿哪条亮；窗口窄了就横向滚，不占第二行 -->
+      <nav ref="navEl" class="sec-nav" aria-label="设置分区">
+        <button
+          v-for="sec in SECTIONS"
+          :key="sec.key"
+          class="sec-chip"
+          :data-key="sec.key"
+          :class="{ on: activeSec === sec.key }"
+          :title="sec.full"
+          :aria-current="activeSec === sec.key ? 'true' : undefined"
+          @click="jumpSec(sec.key)"
+        >
+          {{ sec.label }}
+        </button>
+      </nav>
 
-        <p class="note">切换立即生效，并会在下次启动时保留。默认使用浅色。</p>
-
-        <div class="field">
-          <label class="label">字号</label>
-          <div class="font-scale">
-            <button
-              v-for="f in fontScales"
-              :key="f.key"
-              class="font-btn"
-              :class="{ active: fontScale === f.key }"
-              :aria-pressed="fontScale === f.key"
-              @click="setFontScale(f.key)"
-            >
-              <span class="font-demo" :style="{ fontSize: `${13 * f.zoom}px` }">Aa</span>
-              <span class="font-label">{{ f.label }}</span>
-              <span class="font-hint">{{ f.hint }}</span>
-            </button>
-          </div>
-          <p class="note">
-            整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
-          </p>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>界面过渡动画</strong>
-              <p class="note">
-                切页淡入、深浅色圆形扩散、侧栏选中块平移这些效果。关掉后界面切换瞬间完成，
-                长列表上手感也更利落。
-              </p>
+      <div class="stack">
+        <!-- 外观 -->
+        <div data-sec="appearance" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="palette" :size="16" />
+              <h2>外观</h2>
             </div>
-            <ToggleSwitch :model-value="motion" @update:model-value="setMotion" />
+            <span class="chip">{{ currentSkin.label }}</span>
           </div>
-        </div>
 
-        <div class="field">
-          <label class="label">MOD 列表显示方式</label>
-          <div class="mode-list">
+          <div class="skins">
             <button
-              v-for="mode in viewModes"
-              :key="mode.key"
-              class="mode-btn"
-              :class="{ active: viewMode === mode.key }"
-              :aria-pressed="viewMode === mode.key"
-              @click="setViewMode(mode.key)"
-            >
-              <Icon :name="mode.icon" :size="16" />
-              <strong>{{ mode.label }}</strong>
-              <em>{{ mode.hint }}</em>
-              <Icon v-if="viewMode === mode.key" name="check" :size="13" class="mode-check" />
-            </button>
-          </div>
-          <p class="note">MOD 库页面的工具栏里也有同一组按钮，可以随时切换。</p>
-        </div>
-      </div>
-
-      <!-- 显示与筛选 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="filter" :size="16" />
-            <h2>显示与筛选</h2>
-          </div>
-          <span class="chip">{{ tagLang === "zh" ? "中文标签" : "原文标签" }}</span>
-        </div>
-
-        <div class="field">
-          <label class="label">标签语言</label>
-          <div class="mode-list">
-            <button
-              v-for="item in TAG_LANGS"
+              v-for="item in themes"
               :key="item.key"
-              class="mode-btn"
-              :class="{ active: tagLang === item.key }"
-              :aria-pressed="tagLang === item.key"
-              @click="saveUiPrefs({ tagLang: item.key })"
+              class="skin-card"
+              :class="[`preview-${item.key}`, { active: theme === item.key }]"
+              :aria-pressed="theme === item.key"
+              @click="setTheme(item.key, $event)"
             >
-              <Icon name="tag" :size="15" />
-              <strong>{{ item.label }}</strong>
-              <em>{{ item.hint }}</em>
-              <Icon v-if="tagLang === item.key" name="check" :size="13" class="mode-check" />
+              <span class="skin-preview" aria-hidden="true">
+                <span class="sp-side">
+                  <i class="dot" />
+                  <i />
+                  <i />
+                </span>
+                <span class="sp-main">
+                  <span class="sp-title" />
+                  <span class="sp-cards"><i /><i /><i /></span>
+                </span>
+              </span>
+              <span class="skin-meta">
+                <Icon :name="item.key === 'light' ? 'sun' : 'moon'" :size="13" />
+                <strong>{{ item.label }}</strong>
+                <em>{{ item.hint }}</em>
+                <Icon v-if="theme === item.key" name="check" :size="14" class="skin-check" />
+              </span>
             </button>
           </div>
-          <p class="note">
-            工坊标签是固定英文枚举（Campaigns / Versus / Textures…），翻成中文更好认；
-            没收录的标签一律原样显示，不会瞎翻。
-          </p>
-        </div>
 
-        <div class="field">
-          <label class="label">标签来源</label>
-          <div class="mode-list">
-            <button
-              v-for="item in TAG_SOURCES"
-              :key="item.key"
-              class="mode-btn"
-              :class="{ active: tagSource === item.key }"
-              :aria-pressed="tagSource === item.key"
-              @click="setTagSource(item.key)"
-            >
-              <Icon :name="item.icon" :size="15" />
-              <strong>{{ item.label }}</strong>
-              <em>{{ item.hint }}</em>
-              <Icon v-if="tagSource === item.key" name="check" :size="13" class="mode-check" />
-            </button>
+          <p class="note">切换立即生效，并会在下次启动时保留。默认使用浅色。</p>
+
+          <div class="field">
+            <label class="label">字号</label>
+            <div class="font-scale">
+              <button
+                v-for="f in fontScales"
+                :key="f.key"
+                class="font-btn"
+                :class="{ active: fontScale === f.key }"
+                :aria-pressed="fontScale === f.key"
+                @click="setFontScale(f.key)"
+              >
+                <span class="font-demo" :style="{ fontSize: `${13 * f.zoom}px` }">Aa</span>
+                <span class="font-label">{{ f.label }}</span>
+                <span class="font-hint">{{ f.hint }}</span>
+              </button>
+            </div>
+            <p class="note">
+              整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
+            </p>
           </div>
-          <p class="note">
-            工坊标签是作者自己勾的，常漏填、有时还被塞进一句广告；
-            「内容分析」只看包里实际装了什么（地图 / 模型 / 音效 / 贴图 / 玩法脚本…），
-            扫描 vpk 目录树时顺手算出来，不联网、不额外读盘。
-          </p>
-          <p class="note">
-            两套标签一直都留着：切换会同时影响列表的标签列、筛选浮层和 MOD 详情里的「标签」；
-            换过来不会「看不见原来那份」，随时可以再切回去。
-          </p>
-        </div>
 
-        <div class="field">
-          <label class="label">名称排序优先</label>
-          <div class="mode-list">
-            <button
-              v-for="item in NAME_PRIORITIES"
-              :key="item.key"
-              class="mode-btn"
-              :class="{ active: namePriority === item.key }"
-              :aria-pressed="namePriority === item.key"
-              @click="saveUiPrefs({ namePriority: item.key })"
-            >
-              <Icon name="pencil" :size="15" />
-              <strong>{{ item.label }}</strong>
-              <em>{{ item.hint }}</em>
-              <Icon v-if="namePriority === item.key" name="check" :size="13" class="mode-check" />
-            </button>
-          </div>
-          <p class="note">
-            下载到库的 MOD 默认显示原始名称，在列表里点铅笔图标可以改成自己的名字；
-            这一项只决定「按名称排序」时用哪个名字比较。MOD 库工具栏里也能随手切换。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label">标题与简介语言</label>
-          <div class="mode-list">
-            <button
-              v-for="item in TEXT_LANGS"
-              :key="item.key"
-              class="mode-btn"
-              :class="{ active: modTextLang === item.key }"
-              :aria-pressed="modTextLang === item.key"
-              @click="saveUiPrefs({ modTextLang: item.key })"
-            >
-              <Icon name="file" :size="15" />
-              <strong>{{ item.label }}</strong>
-              <em>{{ item.hint }}</em>
-              <Icon v-if="modTextLang === item.key" name="check" :size="13" class="mode-check" />
-            </button>
-          </div>
-          <p class="note">
-            工坊物品有两套文字：接口给的原文（多数作者写英文）和工坊网页上的中文标题 / 简介。
-            下载时两份都写进 MOD 自己的
-            <span class="mono">meta.json</span>，这里只决定列表和详情显示哪一套；
-            中文那份缺失时自动回落原文，不会显示空白。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label">启动后默认打开</label>
-          <div class="threads">
-            <button
-              v-for="v in START_VIEW_OPTIONS"
-              :key="v.key"
-              class="thread-btn"
-              :class="{ active: startView === v.key }"
-              :aria-pressed="startView === v.key"
-              @click="saveUiPrefs({ startView: v.key })"
-            >
-              {{ v.label }}
-            </button>
-          </div>
-          <p class="note">下次启动直接落在这一页。</p>
-        </div>
-
-        <div class="field">
-          <label class="label">服务器搜索默认区域</label>
-          <div class="threads">
-            <button
-              v-for="r in SERVER_REGIONS"
-              :key="r.key"
-              class="thread-btn"
-              :class="{ active: serverRegion === r.key }"
-              :aria-pressed="serverRegion === r.key"
-              @click="saveUiPrefs({ serverRegion: r.key })"
-            >
-              {{ r.label }}
-            </button>
-          </div>
-          <p class="note">
-            工具箱里的服务器浏览器打开时先用这个区域拉列表；在那边换区会静默存回这里，
-            所以这里显示的也等于「上次用的区」。「全部」= 不按地区筛。
-            区域只影响列表拉取，不影响手动输入 <code class="mono">ip:port</code> 查询。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label">服务器列表分页大小</label>
-          <div class="threads">
-            <button
-              v-for="c in SERVER_PAGE_CHOICES"
-              :key="c.value"
-              class="thread-btn"
-              :class="{ active: serverPageSize === c.value }"
-              :aria-pressed="serverPageSize === c.value"
-              @click="saveUiPrefs({ serverPageSize: c.value })"
-            >
-              {{ c.label }}
-            </button>
-          </div>
-          <p class="note">
-            一次往列表里铺多少行。中转一次给满一万台，全塞进页面会明显掉帧，所以默认 200，
-            看不够点行尾的「再显示」续一页。「不分页」就一次全部显示——机器较弱时滚动会变钝。
-            无论选哪档，浏览时自动补的那遍延迟都只探前 600 台，其余行显示「—」，可以点行尾 ↻ 单探。
-          </p>
-        </div>
-      </div>
-
-      <!-- MOD 库 -->
-      <div id="set-library" class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="layers" :size="16" />
-            <h2>MOD 库</h2>
-          </div>
-          <button
-            class="btn btn-sm"
-            :disabled="!!folderLibrary"
-            :title="folderLibrary ? '目前只支持一个自建库，先移除现有的' : '新建自建库'"
-            @click="emit('create-library')"
-          >
-            <Icon name="plus" :size="13" /> 新建库
-          </button>
-        </div>
-
-        <div class="lib-rows">
-          <div
-            v-for="lib in modLibraries"
-            :key="lib.id"
-            class="lib-row"
-            :class="{ current: lib.id === activeLibrary?.id }"
-          >
-            <span class="lib-dot folder" />
-            <div class="lib-info">
-              <div class="lib-name">
-                <input
-                  v-if="renamingLib === lib.id"
-                  :ref="(el) => (libNameInput = el as HTMLInputElement | null)"
-                  v-model="libNameDraft"
-                  class="lib-name-input"
-                  maxlength="40"
-                  spellcheck="false"
-                  @keydown.enter.stop.prevent="commitLibRename(lib.id)"
-                  @keydown.esc.stop.prevent="cancelLibRename()"
-                  @blur="commitLibRename(lib.id)"
-                />
-                <strong
-                  v-else
-                  :title="`${lib.name}（双击改名）`"
-                  @dblclick="startLibRename(lib.id, lib.name)"
-                >
-                  {{ lib.name }}
-                </strong>
-                <button
-                  v-if="renamingLib !== lib.id"
-                  class="icon-btn tiny"
-                  title="重命名库"
-                  @click="startLibRename(lib.id, lib.name)"
-                >
-                  <Icon name="pencil" :size="12" />
-                </button>
-                <em>自建库</em>
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>界面过渡动画</strong>
+                <p class="note">
+                  切页淡入、深浅色圆形扩散、侧栏选中块平移这些效果。关掉后界面切换瞬间完成，
+                  长列表上手感也更利落。
+                </p>
               </div>
-              <span class="mono ellipsis" :title="lib.path">{{ lib.path }}</span>
+              <ToggleSwitch :model-value="motion" @update:model-value="setMotion" />
             </div>
-            <span v-if="lib.id === activeLibrary?.id" class="chip on">使用中</span>
-            <button v-else class="link" @click="activateLibrary(lib.id)">切换</button>
-            <button class="link" @click="openLibrary(lib.id)">打开</button>
-            <button
-              class="icon-btn tiny danger"
-              title="从应用里移除（磁盘上的 MOD 不会被删）"
-              @click="onRemoveLibrary(lib)"
-            >
-              <Icon name="trash" :size="12" />
-            </button>
           </div>
-          <p v-if="!modLibraries.length" class="faint small">
-            还没有自建库。点右上角「新建库」选一个目录开始 —— 游戏目录不能直接当 MOD 库用。
-          </p>
+
+          <div class="field">
+            <label class="label">MOD 列表显示方式</label>
+            <div class="mode-list">
+              <button
+                v-for="mode in viewModes"
+                :key="mode.key"
+                class="mode-btn"
+                :class="{ active: viewMode === mode.key }"
+                :aria-pressed="viewMode === mode.key"
+                @click="setViewMode(mode.key)"
+              >
+                <Icon :name="mode.icon" :size="16" />
+                <strong>{{ mode.label }}</strong>
+                <em>{{ mode.hint }}</em>
+                <Icon v-if="viewMode === mode.key" name="check" :size="13" class="mode-check" />
+              </button>
+            </div>
+            <p class="note">MOD 库页面的工具栏里也有同一组按钮，可以随时切换。</p>
+          </div>
         </div>
 
-        <p class="note">
-          MOD 只存在自建库里，启停记在库内的 <code class="mono">.saferoom/state.json</code>；
-          点「安装到游戏」才把文件链接进游戏目录的 <code class="mono">addons</code>，
-          由那一边写 <code class="mono">addonlist.txt</code>。
-          这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着。
-        </p>
+        <!-- 显示与筛选 -->
+        <div data-sec="display" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="filter" :size="16" />
+              <h2>显示与筛选</h2>
+            </div>
+            <span class="chip">{{ tagLang === "zh" ? "中文标签" : "原文标签" }}</span>
+          </div>
 
-        <div class="field">
-          <label class="label">元数据维护</label>
-          <div class="row">
+          <div class="field">
+            <label class="label">标签语言</label>
+            <div class="mode-list">
+              <button
+                v-for="item in TAG_LANGS"
+                :key="item.key"
+                class="mode-btn"
+                :class="{ active: tagLang === item.key }"
+                :aria-pressed="tagLang === item.key"
+                @click="saveUiPrefs({ tagLang: item.key })"
+              >
+                <Icon name="tag" :size="15" />
+                <strong>{{ item.label }}</strong>
+                <em>{{ item.hint }}</em>
+                <Icon v-if="tagLang === item.key" name="check" :size="13" class="mode-check" />
+              </button>
+            </div>
+            <p class="note">
+              工坊标签是固定英文枚举（Campaigns / Versus / Textures…），翻成中文更好认；
+              没收录的标签一律原样显示，不会瞎翻。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">标签来源</label>
+            <div class="mode-list">
+              <button
+                v-for="item in TAG_SOURCES"
+                :key="item.key"
+                class="mode-btn"
+                :class="{ active: tagSource === item.key }"
+                :aria-pressed="tagSource === item.key"
+                @click="setTagSource(item.key)"
+              >
+                <Icon :name="item.icon" :size="15" />
+                <strong>{{ item.label }}</strong>
+                <em>{{ item.hint }}</em>
+                <Icon v-if="tagSource === item.key" name="check" :size="13" class="mode-check" />
+              </button>
+            </div>
+            <p class="note">
+              工坊标签是作者自己勾的，常漏填、有时还被塞进一句广告；
+              「内容分析」只看包里实际装了什么（地图 / 模型 / 音效 / 贴图 / 玩法脚本…），
+              扫描 vpk 目录树时顺手算出来，不联网、不额外读盘。
+            </p>
+            <p class="note">
+              两套标签一直都留着：切换会同时影响列表的标签列、筛选浮层和 MOD 详情里的「标签」；
+              换过来不会「看不见原来那份」，随时可以再切回去。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">名称排序优先</label>
+            <div class="mode-list">
+              <button
+                v-for="item in NAME_PRIORITIES"
+                :key="item.key"
+                class="mode-btn"
+                :class="{ active: namePriority === item.key }"
+                :aria-pressed="namePriority === item.key"
+                @click="saveUiPrefs({ namePriority: item.key })"
+              >
+                <Icon name="pencil" :size="15" />
+                <strong>{{ item.label }}</strong>
+                <em>{{ item.hint }}</em>
+                <Icon v-if="namePriority === item.key" name="check" :size="13" class="mode-check" />
+              </button>
+            </div>
+            <p class="note">
+              下载到库的 MOD 默认显示原始名称，在列表里点铅笔图标可以改成自己的名字；
+              这一项只决定「按名称排序」时用哪个名字比较。MOD 库工具栏里也能随手切换。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">标题与简介语言</label>
+            <div class="mode-list">
+              <button
+                v-for="item in TEXT_LANGS"
+                :key="item.key"
+                class="mode-btn"
+                :class="{ active: modTextLang === item.key }"
+                :aria-pressed="modTextLang === item.key"
+                @click="saveUiPrefs({ modTextLang: item.key })"
+              >
+                <Icon name="file" :size="15" />
+                <strong>{{ item.label }}</strong>
+                <em>{{ item.hint }}</em>
+                <Icon v-if="modTextLang === item.key" name="check" :size="13" class="mode-check" />
+              </button>
+            </div>
+            <p class="note">
+              工坊物品有两套文字：接口给的原文（多数作者写英文）和工坊网页上的中文标题 / 简介。
+              下载时两份都写进 MOD 自己的
+              <span class="mono">meta.json</span>，这里只决定列表和详情显示哪一套；
+              中文那份缺失时自动回落原文，不会显示空白。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">启动后默认打开</label>
+            <div class="threads">
+              <button
+                v-for="v in START_VIEW_OPTIONS"
+                :key="v.key"
+                class="thread-btn"
+                :class="{ active: startView === v.key }"
+                :aria-pressed="startView === v.key"
+                @click="saveUiPrefs({ startView: v.key })"
+              >
+                {{ v.label }}
+              </button>
+            </div>
+            <p class="note">下次启动直接落在这一页。</p>
+          </div>
+
+          <div class="field">
+            <label class="label">服务器搜索默认区域</label>
+            <div class="threads">
+              <button
+                v-for="r in SERVER_REGIONS"
+                :key="r.key"
+                class="thread-btn"
+                :class="{ active: serverRegion === r.key }"
+                :aria-pressed="serverRegion === r.key"
+                @click="saveUiPrefs({ serverRegion: r.key })"
+              >
+                {{ r.label }}
+              </button>
+            </div>
+            <p class="note">
+              工具箱里的服务器浏览器打开时先用这个区域拉列表；在那边换区会静默存回这里，
+              所以这里显示的也等于「上次用的区」。「全部」= 不按地区筛。
+              区域只影响列表拉取，不影响手动输入 <code class="mono">ip:port</code> 查询。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">服务器列表分页大小</label>
+            <div class="threads">
+              <button
+                v-for="c in SERVER_PAGE_CHOICES"
+                :key="c.value"
+                class="thread-btn"
+                :class="{ active: serverPageSize === c.value }"
+                :aria-pressed="serverPageSize === c.value"
+                @click="saveUiPrefs({ serverPageSize: c.value })"
+              >
+                {{ c.label }}
+              </button>
+            </div>
+            <p class="note">
+              一次往列表里铺多少行。中转一次给满一万台，全塞进页面会明显掉帧，所以默认 200，
+              看不够点行尾的「再显示」续一页。「不分页」就一次全部显示——机器较弱时滚动会变钝。
+              无论选哪档，浏览时自动补的那遍延迟都只探前 600 台，其余行显示「—」，可以点行尾 ↻ 单探。
+            </p>
+          </div>
+        </div>
+
+        <!-- MOD 库 -->
+        <div id="set-library" data-sec="library" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="layers" :size="16" />
+              <h2>MOD 库</h2>
+            </div>
             <button
-              class="btn"
-              :disabled="metaBusy || !activeLibrary || activeLibrary.kind === 'game'"
-              @click="onNormalizeMeta"
+              class="btn btn-sm"
+              :disabled="!!folderLibrary"
+              :title="folderLibrary ? '目前只支持一个自建库，先移除现有的' : '新建自建库'"
+              @click="emit('create-library')"
             >
-              <Icon name="wrench" :size="14" :class="{ spin: metaBusy }" />
-              {{ metaBusy ? metaText || '刷写中…' : '按最新标准重刷 meta.json' }}
+              <Icon name="plus" :size="13" /> 新建库
             </button>
           </div>
+
+          <div class="lib-rows">
+            <div
+              v-for="lib in modLibraries"
+              :key="lib.id"
+              class="lib-row"
+              :class="{ current: lib.id === activeLibrary?.id }"
+            >
+              <span class="lib-dot folder" />
+              <div class="lib-info">
+                <div class="lib-name">
+                  <input
+                    v-if="renamingLib === lib.id"
+                    :ref="(el) => (libNameInput = el as HTMLInputElement | null)"
+                    v-model="libNameDraft"
+                    class="lib-name-input"
+                    maxlength="40"
+                    spellcheck="false"
+                    @keydown.enter.stop.prevent="commitLibRename(lib.id)"
+                    @keydown.esc.stop.prevent="cancelLibRename()"
+                    @blur="commitLibRename(lib.id)"
+                  />
+                  <strong
+                    v-else
+                    :title="`${lib.name}（双击改名）`"
+                    @dblclick="startLibRename(lib.id, lib.name)"
+                  >
+                    {{ lib.name }}
+                  </strong>
+                  <button
+                    v-if="renamingLib !== lib.id"
+                    class="icon-btn tiny"
+                    title="重命名库"
+                    @click="startLibRename(lib.id, lib.name)"
+                  >
+                    <Icon name="pencil" :size="12" />
+                  </button>
+                  <em>自建库</em>
+                </div>
+                <span class="mono ellipsis" :title="lib.path">{{ lib.path }}</span>
+              </div>
+              <span v-if="lib.id === activeLibrary?.id" class="chip on">使用中</span>
+              <button v-else class="link" @click="activateLibrary(lib.id)">切换</button>
+              <button class="link" @click="openLibrary(lib.id)">打开</button>
+              <button
+                class="icon-btn tiny danger"
+                title="从应用里移除（磁盘上的 MOD 不会被删）"
+                @click="onRemoveLibrary(lib)"
+              >
+                <Icon name="trash" :size="12" />
+              </button>
+            </div>
+            <p v-if="!modLibraries.length" class="faint small">
+              还没有自建库。点右上角「新建库」选一个目录开始 —— 游戏目录不能直接当 MOD 库用。
+            </p>
+          </div>
+
           <p class="note">
-            给库内每个 MOD 目录重写一份 <code class="mono">meta.json</code>：工坊字段（订阅数、
-            收藏数、直链、更新时间…）按接口原样补齐，<code class="mono">author</code> 统一存成
-            SteamID64，昵称挪到 <code class="mono">authorName</code>。已经是新标准的文件不会重写。
+            MOD 只存在自建库里，启停记在库内的 <code class="mono">.saferoom/state.json</code>；
+            点「安装到游戏」才把文件链接进游戏目录的 <code class="mono">addons</code>，
+            由那一边写 <code class="mono">addonlist.txt</code>。
+            这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着。
           </p>
-          <p v-if="metaResult" class="note">
-            上次结果：{{ metaResult }}
-          </p>
-          <p v-else class="note faint">
-            会联网批量取工坊数据，几千个 MOD 约几十秒；只对自建库有效。
-          </p>
-        </div>
 
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>启动时自动补全工坊数据</strong>
-              <p class="note">
-                给「只有工坊 ID、没有标题/标签」的 MOD 补一遍名称、简介、标签、发布时间。
-                每一条要打两三次网络（物品接口 + 工坊网页 + 作者昵称），新下载几千个 MOD 时
-                这一趟能连着跑几个小时，日志里会一直是请求，也容易撞上 Steam 的限流（429）。
-              </p>
-              <p class="note">
-                关掉后启动不再自动跑，<strong>当前正在跑的也会立刻停</strong>（手上这一条处理完）；
-                之后需要时用右键「校验」或详情面板单独拉。
-              </p>
-            </div>
-            <ToggleSwitch
-              :model-value="autoBackfillTitles"
-              :busy="savingAutoBackfill"
-              @update:model-value="onToggleAutoBackfill"
-            />
-          </div>
-        </div>
-      </div>
-
-      <!-- MOD 校验 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="verify" :size="16" />
-            <h2>MOD 校验</h2>
-          </div>
-          <span v-if="verifyRunning" class="chip on">校验中</span>
-          <span v-else-if="verifyJob" class="chip">
-            {{ verifyJob.status === "canceled" ? "上次已取消" : "上次已完成" }}
-          </span>
-        </div>
-
-        <div class="check-layout">
-          <div class="check-action">
+          <div class="field">
+            <label class="label">元数据维护</label>
             <div class="row">
               <button
                 class="btn"
-                :disabled="verifyStarting || verifyRunning || !activeLibrary"
-                :title="activeLibrary ? `校验「${activeLibrary.name}」里的全部 MOD` : '先选一个库'"
-                @click="onVerifyAll"
+                :disabled="metaBusy || !activeLibrary || activeLibrary.kind === 'game'"
+                @click="onNormalizeMeta"
               >
-                <Icon name="verify" :size="14" />
-                {{ verifyRunning ? "校验中…" : "校验全部 MOD" }}
-              </button>
-              <button
-                v-if="verifyRunning"
-                class="btn btn-ghost"
-                :disabled="verifyCancelling"
-                title="当前这条跑完就停"
-                @click="onVerifyCancel"
-              >
-                <Icon name="x" :size="14" /> 停止
-              </button>
-              <button
-                v-else-if="verifyJob"
-                class="link"
-                title="进度卡片和历史明细在「下载」页"
-                @click="emit('goto', 'downloads')"
-              >
-                查看结果
+                <Icon name="wrench" :size="14" :class="{ spin: metaBusy }" />
+                {{ metaBusy ? metaText || '刷写中…' : '按最新标准重刷 meta.json' }}
               </button>
             </div>
-
-            <div v-if="verifyRunning" class="check-track">
-              <span :style="{ width: `${verifyPercent}%` }" />
-            </div>
-            <p v-if="verifyRunning" class="check-live">
-              <template v-if="verifyJob?.total">
-                {{ verifyJob.done }} / {{ verifyJob.total }}
-              </template>
-              <template v-else>正在清点库里的 MOD…</template>
-              <span v-if="verifyJob?.current" class="ellipsis"> · {{ verifyJob.current }}</span>
-            </p>
-            <p v-else-if="verifyJob" class="note">{{ verifyJob.message }}</p>
-            <p v-else class="note faint">还没跑过。</p>
-          </div>
-
-          <div class="check-detail">
             <p class="note">
-              对<strong>当前库</strong>里的每个 MOD 依次执行下面这些操作（按实际执行顺序，
-              和右键「校验」是同一套逻辑，只是不用一个个点）；点上面的按钮可以只挑其中几项跑：
+              给库内每个 MOD 目录重写一份 <code class="mono">meta.json</code>：工坊字段（订阅数、
+              收藏数、直链、更新时间…）按接口原样补齐，<code class="mono">author</code> 统一存成
+              SteamID64，昵称挪到 <code class="mono">authorName</code>。已经是新标准的文件不会重写。
             </p>
-            <ol class="check-list">
-              <li v-for="step in VERIFY_STEPS" :key="step.key">
-                <b>{{ step.title }}</b> — {{ step.detail }}
-              </li>
-            </ol>
-            <p class="note faint">{{ VERIFY_ALWAYS }}</p>
+            <p v-if="metaResult" class="note">
+              上次结果：{{ metaResult }}
+            </p>
+            <p v-else class="note faint">
+              会联网批量取工坊数据，几千个 MOD 约几十秒；只对自建库有效。
+            </p>
           </div>
-        </div>
 
-        <p class="note faint">
-          含「联网」的项每条都要查一次工坊，几千个 MOD 会连着跑一阵；只勾本地项（包内路径 / sha1）
-          则可以完全离线、快得多。中途可以停止（等手上这条跑完）。
-          进度、失败明细和「发现新版」的下载都显示在「下载」页。
-          游戏库的 MOD 平铺存放、没有各自的 <code class="mono">meta.json</code>，这类库只记 sha1 与封面。
-        </p>
-      </div>
-
-      <!-- 网络代理 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="proxy" :size="16" />
-            <h2>网络代理（工坊解析）</h2>
-          </div>
-          <span class="status" :class="effectiveProxy ? 'ok' : 'bad'">
-            {{ proxy ? "已配置" : systemProxy ? "系统代理" : "直连" }}
-          </span>
-        </div>
-
-        <div class="field">
-          <label class="label">当前代理</label>
-          <div class="path-line">
-            <span class="mono ellipsis" :title="effectiveProxy ?? ''">
-              {{ proxy || (systemProxy ? `${systemProxy}（自动）` : "未配置，直接连接 Steam") }}
-            </span>
-          </div>
-          <p class="note">
-            解析工坊链接、读取物品信息要访问 <code class="mono">api.steampowered.com</code>；
-            作者昵称还要访问 <code class="mono">steamcommunity.com</code>（这条在国内常被墙）。
-            手填为空时会自动跟随 Windows 系统代理（Clash / v2rayN 打开「系统代理」即可），
-            也可以在这里固定一个，例如 <code class="mono">127.0.0.1:7890</code>。
-            <br />
-            这份配置<strong>只负责解析和信息抓取</strong>；下载 MOD 要不要也走它，
-            由下面「工坊下载 → 下载时使用代理」单独决定。
-          </p>
-        </div>
-
-        <div id="set-proxy" class="field">
-          <label class="label">设置代理</label>
-          <div class="row">
-            <input
-              v-model="proxyInput"
-              class="input"
-              placeholder="http://127.0.0.1:7890 或 127.0.0.1:7890"
-              spellcheck="false"
-              @keydown.enter="onSaveProxy()"
-            />
-            <button class="btn" :disabled="!proxyInput.trim() || savingProxy" @click="onSaveProxy()">
-              {{ savingProxy ? "校验中…" : "保存" }}
-            </button>
-            <button v-if="proxy" class="btn btn-ghost" @click="onSaveProxy('')">
-              {{ systemProxy ? "清除（跟随系统）" : "清除（直连）" }}
-            </button>
-          </div>
-          <p class="note">只支持 http / https 代理，且必须带端口（如 127.0.0.1:7890）；保存时会校验。</p>
-        </div>
-
-        <div class="field">
-          <label class="label">代理认证（可选）</label>
-          <div class="row">
-            <input
-              v-model="proxyUserDraft"
-              class="input"
-              placeholder="用户名"
-              spellcheck="false"
-              autocomplete="off"
-              @keydown.enter="onSaveProxyAuth"
-            />
-            <div class="pass-wrap">
-              <input
-                v-model="proxyPassDraft"
-                class="input"
-                :type="showProxyPass ? 'text' : 'password'"
-                placeholder="密码"
-                spellcheck="false"
-                autocomplete="new-password"
-                @keydown.enter="onSaveProxyAuth"
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>启动时自动补全工坊数据</strong>
+                <p class="note">
+                  给「只有工坊 ID、没有标题/标签」的 MOD 补一遍名称、简介、标签、发布时间。
+                  每一条要打两三次网络（物品接口 + 工坊网页 + 作者昵称），新下载几千个 MOD 时
+                  这一趟能连着跑几个小时，日志里会一直是请求，也容易撞上 Steam 的限流（429）。
+                </p>
+                <p class="note">
+                  关掉后启动不再自动跑，<strong>当前正在跑的也会立刻停</strong>（手上这一条处理完）；
+                  之后需要时用右键「校验」或详情面板单独拉。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="autoBackfillTitles"
+                :busy="savingAutoBackfill"
+                @update:model-value="onToggleAutoBackfill"
               />
-              <button
-                class="icon-btn tiny pass-eye"
-                :title="showProxyPass ? '隐藏密码' : '显示密码'"
-                type="button"
-                @click="showProxyPass = !showProxyPass"
-              >
-                <Icon :name="showProxyPass ? 'eye-off' : 'eye'" :size="13" />
-              </button>
             </div>
-            <button
-              class="btn"
-              :disabled="savingProxyAuth || (!proxyUserDraft.trim() && !proxyPassword)"
-              @click="onSaveProxyAuth"
-            >
-              {{ savingProxyAuth ? "保存中…" : "保存" }}
-            </button>
-            <button
-              v-if="proxyUsername"
-              class="btn btn-ghost"
-              :disabled="savingProxyAuth"
-              @click="onSaveProxyAuthClear"
-            >
-              取消认证
-            </button>
           </div>
-          <p class="note">
-            企业 / 校园网代理要账号时填在这里，走 HTTP Basic（<code class="mono">CONNECT</code>
-            带 <code class="mono">Proxy-Authorization</code>）。用户名留空即视为不需要认证。
-          </p>
-          <p class="note faint">
-            当前状态：
-            <template v-if="proxyUsername">
-              已配置账号 <strong>{{ proxyUsername }}</strong
-              >，密码{{ proxyPassword ? "已保存" : "为空" }}
-            </template>
-            <template v-else>未配置账号密码</template>
-            。密码和其它配置一样<strong>明文存在</strong>
-            <code class="mono">settings.json</code> 里，本机没有可用的密钥环，不假装加密。
-          </p>
         </div>
 
-        <div class="field">
-          <label class="label">连通性测试</label>
-          <div class="row">
-            <button class="btn" :disabled="probing" @click="onProbe">
-              <Icon name="refresh" :size="14" :class="{ spin: probing }" />
-              {{ probing ? "测试中…" : "测试 Steam 接口" }}
-            </button>
-            <span v-if="probeResult" class="probe" :class="probeResult.ok ? 'ok' : 'bad'">
-              <Icon :name="probeResult.ok ? 'check' : 'alert'" :size="13" />
-              {{ probeResult.message }}
-              <i v-if="probeResult.latencyMs">{{ probeResult.latencyMs }} ms</i>
+        <!-- MOD 校验 -->
+        <div data-sec="verify" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="verify" :size="16" />
+              <h2>MOD 校验</h2>
+            </div>
+            <span v-if="verifyRunning" class="chip on">校验中</span>
+            <span v-else-if="verifyJob" class="chip">
+              {{ verifyJob.status === "canceled" ? "上次已取消" : "上次已完成" }}
             </span>
           </div>
-        </div>
 
-        <div id="set-steam-key" class="field">
-          <label class="label">Steam Web API Key（可选）</label>
-          <div class="row">
-            <div class="pass-wrap">
-              <input
-                v-model="steamKeyDraft"
-                class="input mono"
-                :type="showSteamKey ? 'text' : 'password'"
-                placeholder="32 位十六进制，留空则用匿名接口"
-                spellcheck="false"
-                autocomplete="off"
-                @input="steamKeyEditing = true"
-                @keydown.enter="onSaveSteamKey()"
-              />
-              <button
-                class="icon-btn tiny pass-eye"
-                type="button"
-                :title="showSteamKey ? '隐藏密钥' : '显示密钥'"
-                @click="showSteamKey = !showSteamKey"
-              >
-                <Icon :name="showSteamKey ? 'eye-off' : 'eye'" :size="13" />
-              </button>
-            </div>
-            <button
-              class="btn"
-              :disabled="savingSteamKey || !steamKeyDraft.trim()"
-              @click="onSaveSteamKey()"
-            >
-              {{ savingSteamKey ? "保存中…" : "保存" }}
-            </button>
-            <button
-              class="btn"
-              :disabled="verifyingSteamKey || !steamKeyDraft.trim()"
-              @click="onVerifySteamKey"
-            >
-              {{ verifyingSteamKey ? "验证中…" : "验证密钥" }}
-            </button>
-            <button
-              v-if="steamApiKey"
-              class="btn btn-ghost"
-              :disabled="savingSteamKey"
-              @click="onSaveSteamKey('')"
-            >
-              清除
-            </button>
-          </div>
-          <p class="note">
-            配了密钥就优先通过 Steam 官方接口读取工坊信息；官方接口暂时不可用时自动退回匿名接口。
-            <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
-              去 Steam 申请密钥
-            </button>
-          </p>
-          <p class="note faint">
-            密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
-            中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
-          </p>
-          <p v-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
-            <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
-            {{ steamKeyResult.message }}
-            <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
-          </p>
-        </div>
+          <div class="check-layout">
+            <div class="check-action">
+              <div class="row">
+                <button
+                  class="btn"
+                  :disabled="verifyStarting || verifyRunning || !activeLibrary"
+                  :title="activeLibrary ? `校验「${activeLibrary.name}」里的全部 MOD` : '先选一个库'"
+                  @click="onVerifyAll"
+                >
+                  <Icon name="verify" :size="14" />
+                  {{ verifyRunning ? "校验中…" : "校验全部 MOD" }}
+                </button>
+                <button
+                  v-if="verifyRunning"
+                  class="btn btn-ghost"
+                  :disabled="verifyCancelling"
+                  title="当前这条跑完就停"
+                  @click="onVerifyCancel"
+                >
+                  <Icon name="x" :size="14" /> 停止
+                </button>
+                <button
+                  v-else-if="verifyJob"
+                  class="link"
+                  title="进度卡片和历史明细在「下载」页"
+                  @click="emit('goto', 'downloads')"
+                >
+                  查看结果
+                </button>
+              </div>
 
-        <div id="set-relay" class="field">
-          <label class="label">工坊浏览中转</label>
-          <div class="row">
-            <input
-              v-model="relayDraft"
-              class="input mono"
-              placeholder="https://xxx.workers.dev"
-              spellcheck="false"
-              autocomplete="off"
-              :disabled="relayDirect"
-              @keydown.enter="onSaveRelay()"
-            />
-            <button
-              class="btn"
-              :disabled="savingRelay || relayDirect"
-              @click="onSaveRelay()"
-            >
-              {{ savingRelay ? "保存中…" : "保存" }}
-            </button>
-            <button
-              v-if="!relayDirect"
-              class="btn btn-ghost"
-              :disabled="savingRelay"
-              @click="onSaveRelay(WORKSHOP_RELAY_DIRECT)"
-            >
-              直连 Steam
-            </button>
-            <button
-              v-else
-              class="btn btn-ghost"
-              :disabled="savingRelay"
-              @click="onSaveRelay('')"
-            >
-              改回内置中转
-            </button>
-          </div>
-          <p v-if="relayDirect" class="probe bad">
-            <Icon name="alert" :size="13" />
-            当前直连 Steam，不经过中转——这时必须配上面的 Steam Web API Key，否则浏览页读不到列表。
-          </p>
-          <p class="note">
-            默认走内置中转
-            <code class="mono">queryfile.l4d2game.workers.dev</code>
-            （代码在 <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的
-            Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，
-            多人共用时不容易撞限流。
-          </p>
-          <p class="note">
-            输入框留空、或者配置里没写这一项，都按「内置中转」处理；想换自己的中转，填地址保存即可。
-          </p>
-          <p class="note faint">
-            「工坊 → 浏览」的标签筛选两种方式都支持——关键是请求要走
-            <code class="mono">input_json</code>，用普通查询参数传标签会被 Steam 静默忽略。
-          </p>
-        </div>
-      </div>
-
-      <!-- 服务器搜索 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="servers" :size="16" />
-            <h2>服务器搜索</h2>
-          </div>
-          <span class="status" :class="serverViaProxy ? 'ok' : ''">
-            {{ serverViaProxy ? '经代理' : '直连' }}
-          </span>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>搜服务器走代理</strong>
-              <p class="note">
-                列表来自自建的中转接口（Steam 的 key 存在那边，这里不用填）。
-                本地打不开这个域名时打开它，请求改走上面「网络代理」里那份配置；
-                没配代理就走系统代理。
+              <div v-if="verifyRunning" class="check-track">
+                <span :style="{ width: `${verifyPercent}%` }" />
+              </div>
+              <p v-if="verifyRunning" class="check-live">
+                <template v-if="verifyJob?.total">
+                  {{ verifyJob.done }} / {{ verifyJob.total }}
+                </template>
+                <template v-else>正在清点库里的 MOD…</template>
+                <span v-if="verifyJob?.current" class="ellipsis"> · {{ verifyJob.current }}</span>
               </p>
+              <p v-else-if="verifyJob" class="note">{{ verifyJob.message }}</p>
+              <p v-else class="note faint">还没跑过。</p>
             </div>
-            <ToggleSwitch
-              :model-value="serverViaProxy"
-              :busy="savingServerProxy"
-              @update:model-value="onToggleServerProxy"
-            />
-          </div>
-        </div>
 
-        <div class="field">
-          <label class="label">屏蔽列表</label>
-          <p class="note">
-            命中的服务器不会出现在搜索结果里，可以按地址、服务器名或地图配规则。
-            入口在「工具箱 → 服务器」顶部那个「屏蔽」按钮里。
+            <div class="check-detail">
+              <p class="note">
+                对<strong>当前库</strong>里的每个 MOD 依次执行下面这些操作（按实际执行顺序，
+                和右键「校验」是同一套逻辑，只是不用一个个点）；点上面的按钮可以只挑其中几项跑：
+              </p>
+              <ol class="check-list">
+                <li v-for="step in VERIFY_STEPS" :key="step.key">
+                  <b>{{ step.title }}</b> — {{ step.detail }}
+                </li>
+              </ol>
+              <p class="note faint">{{ VERIFY_ALWAYS }}</p>
+            </div>
+          </div>
+
+          <p class="note faint">
+            含「联网」的项每条都要查一次工坊，几千个 MOD 会连着跑一阵；只勾本地项（包内路径 / sha1）
+            则可以完全离线、快得多。中途可以停止（等手上这条跑完）。
+            进度、失败明细和「发现新版」的下载都显示在「下载」页。
+            游戏库的 MOD 平铺存放、没有各自的 <code class="mono">meta.json</code>，这类库只记 sha1 与封面。
           </p>
         </div>
-      </div>
 
-      <!-- 在线更新 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="update" :size="16" />
-            <h2>在线更新</h2>
-          </div>
-          <span class="status" :class="updatePrefs.autoCheck ? 'ok' : ''">
-            {{ updatePrefs.autoCheck ? "自动检查" : "手动检查" }}
-          </span>
-        </div>
-
-        <div class="field">
-          <label class="label">接收哪个频道的更新</label>
-          <div class="threads">
-            <button
-              v-for="opt in UPDATE_CHANNELS"
-              :key="opt.key"
-              class="thread-btn"
-              :class="{ active: updatePrefs.channel === opt.key }"
-              :aria-pressed="updatePrefs.channel === opt.key"
-              @click="onPickUpdateChannel(opt.key)"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-          <p class="note">{{ updateChannelHint }}</p>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>启动时自动检查更新</strong>
-              <p class="note">
-                打开后每次启动静默查一次：有新版本才弹窗，没新版本或断网都一声不吭。
-              </p>
+        <!-- 网络代理 -->
+        <div data-sec="proxy" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="proxy" :size="16" />
+              <h2>网络代理（工坊解析）</h2>
             </div>
-            <ToggleSwitch
-              :model-value="updatePrefs.autoCheck"
-              @update:model-value="onToggleAutoCheck"
-            />
-          </div>
-        </div>
-
-        <div class="field">
-          <label class="label">手动检查</label>
-          <div class="shortcut-line">
-            <button class="btn btn-sm" :disabled="updateChecking" @click="checkUpdate(false)">
-              <Icon name="refresh" :size="13" />
-              {{ updateChecking ? "检查中…" : "检查更新" }}
-            </button>
-            <button
-              v-if="updateAvailable && updateAvailable.newer"
-              class="btn btn-sm btn-primary"
-              @click="openUpdateDialog"
-            >
-              有新版本 {{ versionLabel(updateAvailable.latest) }}
-            </button>
-            <span v-else-if="updateAvailable" class="note">
-              已是最新（{{ updateAvailable.current }}）
+            <span class="status" :class="effectiveProxy ? 'ok' : 'bad'">
+              {{ proxy ? "已配置" : systemProxy ? "系统代理" : "直连" }}
             </span>
           </div>
-          <p class="note">
-            查到的版本会跟当前 v{{ appVersion || "0.1.0" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
-            的版本号带 <code class="mono">-beta</code> 后缀。
-          </p>
-        </div>
 
-        <div class="field">
-          <label class="label">更新地址（latest.json）</label>
-          <div class="shortcut-line">
-            <input
-              v-model="updateUrlDraft"
-              class="input"
-              placeholder="留空使用默认地址"
-              spellcheck="false"
-              @focus="editingUpdateUrl = true"
-            />
-            <button class="btn btn-sm" :disabled="!editingUpdateUrl" @click="onSaveUpdateUrl">
-              保存
-            </button>
-          </div>
-          <p class="note">
-            填 latest.json 的完整地址（支持 http / https）。留空就用内置的中转地址。
-          </p>
-        </div>
-      </div>
-
-      <!-- 调试模式 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="bug" :size="16" />
-            <h2>调试模式</h2>
-          </div>
-          <span class="status" :class="debugMode ? 'ok' : ''">
-            {{ debugMode ? "已开启" : "已关闭" }}
-          </span>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>打开后台日志窗口</strong>
-              <p class="note">
-                开启后会额外弹出一个窗口，实时打印后端在做什么：工坊解析、代理选择、
-                下载分块、扫描结果、写 addonlist 的每一步，以及前端每次调用命令的耗时和错误原因。
-                排查问题时把它开着，比翻终端快得多；关掉窗口就等于关闭调试模式。
-              </p>
-            </div>
-            <ToggleSwitch
-              :model-value="debugMode"
-              :busy="savingDebug"
-              @update:model-value="onToggleDebug"
-            />
-          </div>
-        </div>
-
-        <div class="field">
-          <label class="label">打开 / 关闭日志窗口的快捷键</label>
-          <div class="shortcut-line">
-            <button
-              class="shortcut-key"
-              :class="{ recording: recordingShortcut }"
-              :title="recordingShortcut ? '按 Esc 取消录制' : '点一下，再按下新的组合键'"
-              @click="recordingShortcut ? stopRecordShortcut() : startRecordShortcut()"
-            >
-              {{ recordingShortcut ? recordHint || "请按下组合键…" : debugShortcut }}
-            </button>
-            <button class="btn btn-ghost btn-sm" @click="resetDebugShortcut">恢复默认</button>
-          </div>
-          <p class="note">
-            默认 <code class="mono">Ctrl+F12</code>。只在程序窗口处于最前（有焦点）时生效，
-            不会抢游戏或其它软件里的按键。
-          </p>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>显示帧率</strong>
-              <p class="note">
-                侧栏底部常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
-                开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
-                平时不必一直开着——截图、录屏时它也会一起被拍进去。
-              </p>
-            </div>
-            <ToggleSwitch :model-value="showFps" @update:model-value="setShowFps" />
-          </div>
-        </div>
-      </div>
-
-      <!-- 工坊下载 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="download" :size="16" />
-            <h2>工坊下载</h2>
-          </div>
-          <span class="status" :class="downloadThreads > 1 ? 'ok' : ''">
-            {{ downloadThreads > 1 ? `${downloadThreads} 线程` : "单线程" }}
-          </span>
-        </div>
-
-        <div class="field">
-          <label class="label">并发连接数</label>
-          <div class="threads">
-            <button
-              v-for="n in THREAD_CHOICES"
-              :key="n"
-              class="thread-btn"
-              :class="{ active: downloadThreads === n }"
-              :aria-pressed="downloadThreads === n"
-              @click="setDownloadThreads(n)"
-            >
-              {{ n === 1 ? "单线程" : `${n} 线程` }}
-            </button>
-          </div>
-          <p class="note">
-            文件走 Steam CDN 直链（<code class="mono">cdn.steamusercontent.com</code>，详情接口直接给
-            <code class="mono">file_url</code>），匿名可下，不需要 SteamCMD、不用登录 Steam；
-            下载按 <code class="mono">Range</code> 分块并发，游戏缓存里已有这份内容时直接本地复制。
-          </p>
-          <p class="note">
-            实测 4 线程比单线程快 2~3 倍（9 MB 从 30s 降到 12s）；8 线程以上在部分网络下反而更慢。
-            网络不稳或经常断流时，调成单线程更省心。
-          </p>
-        </div>
-        <div class="field">
-          <label class="label">分片方式</label>
-          <div class="strategy">
-            <button
-              v-for="s in STRATEGIES"
-              :key="s.value"
-              class="strategy-btn"
-              :class="{ active: downloadStrategy === s.value }"
-              :aria-pressed="downloadStrategy === s.value"
-              @click="setDownloadStrategy(s.value)"
-            >
-              <span class="strategy-name">{{ s.label }}</span>
-              <span class="strategy-hint">{{ s.hint }}</span>
-            </button>
-          </div>
-          <p class="note">
-            <strong>小块队列</strong>：把文件切成 16 MB 以内的小块排队，谁下完一块谁取下一块。
-            各连接快慢不一时（Steam CDN 常见）不会互相等，整体速度最稳，默认选它。
-            <br />
-            <strong>按线程均分</strong>：开始时就按线程数把文件切成几段，一人一段下到底。
-            界面上每段正好一条线程，续传最直观；但只要有一段的分到的连接慢，其它线程下完就只能干等。
-          </p>
-        </div>
-
-        <div class="field" :class="{ muted: downloadStrategy !== 'queue' }">
-          <label class="label">小块大小</label>
-          <div class="threads">
-            <button
-              v-for="mb in BLOCK_CHOICES"
-              :key="mb"
-              class="thread-btn"
-              :class="{ active: downloadBlockMb === mb }"
-              :aria-pressed="downloadBlockMb === mb"
-              :disabled="downloadStrategy !== 'queue'"
-              @click="setDownloadBlock(mb)"
-            >
-              {{ mb }} MB
-            </button>
-          </div>
-          <p class="note">
-            小块队列每取一块下一次，块越小越不容易被一条慢连接拖住，但每块都要单独握手。
-            默认 8 MB。改完只影响之后开始的任务，正在跑的那条要「重试」才按新大小切。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label">同时下载任务数</label>
-          <div class="threads">
-            <button
-              v-for="n in CONCURRENCY_CHOICES"
-              :key="n"
-              class="thread-btn"
-              :class="{ active: maxConcurrentDownloads === n }"
-              :aria-pressed="maxConcurrentDownloads === n"
-              @click="setMaxConcurrentDownloads(n)"
-            >
-              {{ n }} 个
-            </button>
-          </div>
-          <p class="note">
-            队列里同时跑几条任务。每条任务自己还会开上面那几路连接，所以这个值管的是
-            「几个 MOD 一起下」：一次订阅一堆小 MOD 时调高更省事，下大文件时调回 1~2 更稳。
-          </p>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>下载后校验</strong>
-              <p class="note">
-                下完先核对文件大小和 VPK 结构，再算一遍 SHA1，跟下载直链里带的 SHA1
-                比对（Steam CDN 路径末尾那串 40 位十六进制就是文件指纹）。指纹对不上就删掉文件并报错，
-                不会留一个坏 MOD 在库里；这份 sha1 顺手存进 meta.json，合集详情里能直接看到。
-                拿不到直链指纹时（比如从游戏缓存复制）退回比对 VPK 目录树里的 CRC32。
-                关掉只保留体积和 VPK 魔数检查，校验更快但抓不出内容损坏。
-              </p>
-            </div>
-            <ToggleSwitch
-              :model-value="verifyDownloads"
-              :busy="savingVerify"
-              @update:model-value="onToggleVerify"
-            />
-          </div>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>下载时使用代理</strong>
-              <p class="note">
-                打开后，拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）也走上面「网络代理」里那份配置；
-                关掉则一律直连，<strong>连 Windows 系统代理都不套</strong>。
-                Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量；
-                只有直连经常断流、速度极慢时才需要打开。
-              </p>
-              <p class="note">
-                当前出口：<code class="mono">{{ downloadEgress }}</code>
-              </p>
-            </div>
-            <ToggleSwitch
-              :model-value="downloadViaProxy"
-              :busy="savingDownloadProxy"
-              @update:model-value="onToggleDownloadProxy"
-            />
-          </div>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>CDN 节点优选</strong>
-              <p class="note">
-                自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
-                <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
-                （再用几组 ECS 问出别的片区的节点），在本机逐个测速
-                （TCP 握手 + 一次真实 HTTPS 校验），留下最快的 12 个，
-                下载时钉住最快的那个。开始下载前还会在最快的两个节点上各拉 256 KB
-                真实数据实测吞吐（赢家那段直接算作文件开头，只有落选那份是额外流量）；
-                某个节点中途断了会自动换下一个，全都不可用就退回系统 DNS，下载不会因此中断。
-              </p>
-              <p class="note">
-                当前节点：<code class="mono">{{ cdnEgress }}</code>
-                <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
-              </p>
-              <p class="note" v-if="cdnBlocked">
-                已经开着「下载时使用代理」：走代理时 resolver 看到的是代理主机，钉 IP 不生效，
-                所以这项要等代理关掉才会真正参与下载。
-              </p>
-            </div>
-            <ToggleSwitch
-              :model-value="downloadCdnOptimize"
-              :busy="savingCdnOptimize"
-              @update:model-value="onToggleCdnOptimize"
-            />
-          </div>
-
-          <div v-if="downloadCdnOptimize" class="cdn-box" :class="{ muted: cdnBlocked }">
-            <div class="cdn-head">
-              <span class="cdn-state" :class="{ err: cdnJob?.status === 'failed' }">
-                {{ cdnStateText }}
+          <div class="field">
+            <label class="label">当前代理</label>
+            <div class="path-line">
+              <span class="mono ellipsis" :title="effectiveProxy ?? ''">
+                {{ proxy || (systemProxy ? `${systemProxy}（自动）` : "未配置，直接连接 Steam") }}
               </span>
-              <button
-                class="btn btn-sm btn-ghost"
-                :disabled="cdnStarting"
-                @click="cdnRunning ? cancelCdn() : measureCdn()"
-              >
-                {{ cdnRunning ? "停止测速" : "重新测速" }}
-              </button>
             </div>
-            <div v-if="cdnRunning" class="cdn-bar">
-              <i :style="{ width: `${cdnPercent}%` }" />
-            </div>
-            <ul v-if="cdnNodes.length" class="cdn-list">
-              <li
-                v-for="(node, i) in cdnNodes"
-                :key="node.ip"
-                :class="{ best: i === 0 }"
-              >
-                <code class="mono">{{ node.ip }}</code>
-                <span class="geo">{{ node.geo ?? "" }}</span>
-                <span class="ms">{{ node.latencyMs }} ms</span>
-                <span class="src">{{ node.source }}</span>
-                <span v-if="i === 0" class="tag">最快</span>
-              </li>
-            </ul>
-            <p v-else class="note">
-              还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。
+            <p class="note">
+              解析工坊链接、读取物品信息要访问 <code class="mono">api.steampowered.com</code>；
+              作者昵称还要访问 <code class="mono">steamcommunity.com</code>（这条在国内常被墙）。
+              手填为空时会自动跟随 Windows 系统代理（Clash / v2rayN 打开「系统代理」即可），
+              也可以在这里固定一个，例如 <code class="mono">127.0.0.1:7890</code>。
+              <br />
+              这份配置<strong>只负责解析和信息抓取</strong>；下载 MOD 要不要也走它，
+              由下面「工坊下载 → 下载时使用代理」单独决定。
             </p>
+          </div>
 
-            <label class="label cdn-ip-label">手动指定节点（可选）</label>
+          <div id="set-proxy" class="field">
+            <label class="label">设置代理</label>
             <div class="row">
               <input
-                v-model="cdnCustomDraft"
-                class="input mono"
-                placeholder="例如 203.0.113.10，留空 = 自动选优"
-                @change="onCustomIpCommit"
-                @keydown.enter="onCustomIpCommit"
+                v-model="proxyInput"
+                class="input"
+                placeholder="http://127.0.0.1:7890 或 127.0.0.1:7890"
+                spellcheck="false"
+                @keydown.enter="onSaveProxy()"
               />
+              <button class="btn" :disabled="!proxyInput.trim() || savingProxy" @click="onSaveProxy()">
+                {{ savingProxy ? "校验中…" : "保存" }}
+              </button>
+              <button v-if="proxy" class="btn btn-ghost" @click="onSaveProxy('')">
+                {{ systemProxy ? "清除（跟随系统）" : "清除（直连）" }}
+              </button>
+            </div>
+            <p class="note">只支持 http / https 代理，且必须带端口（如 127.0.0.1:7890）；保存时会校验。</p>
+          </div>
+
+          <div class="field">
+            <label class="label">代理认证（可选）</label>
+            <div class="row">
+              <input
+                v-model="proxyUserDraft"
+                class="input"
+                placeholder="用户名"
+                spellcheck="false"
+                autocomplete="off"
+                @keydown.enter="onSaveProxyAuth"
+              />
+              <div class="pass-wrap">
+                <input
+                  v-model="proxyPassDraft"
+                  class="input"
+                  :type="showProxyPass ? 'text' : 'password'"
+                  placeholder="密码"
+                  spellcheck="false"
+                  autocomplete="new-password"
+                  @keydown.enter="onSaveProxyAuth"
+                />
+                <button
+                  class="icon-btn tiny pass-eye"
+                  :title="showProxyPass ? '隐藏密码' : '显示密码'"
+                  type="button"
+                  @click="showProxyPass = !showProxyPass"
+                >
+                  <Icon :name="showProxyPass ? 'eye-off' : 'eye'" :size="13" />
+                </button>
+              </div>
+              <button
+                class="btn"
+                :disabled="savingProxyAuth || (!proxyUserDraft.trim() && !proxyPassword)"
+                @click="onSaveProxyAuth"
+              >
+                {{ savingProxyAuth ? "保存中…" : "保存" }}
+              </button>
+              <button
+                v-if="proxyUsername"
+                class="btn btn-ghost"
+                :disabled="savingProxyAuth"
+                @click="onSaveProxyAuthClear"
+              >
+                取消认证
+              </button>
             </div>
             <p class="note">
-              填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。
-              内网 / 回环 / 非法地址会被自动清空，回到自动选优。
+              企业 / 校园网代理要账号时填在这里，走 HTTP Basic（<code class="mono">CONNECT</code>
+              带 <code class="mono">Proxy-Authorization</code>）。用户名留空即视为不需要认证。
+            </p>
+            <p class="note faint">
+              当前状态：
+              <template v-if="proxyUsername">
+                已配置账号 <strong>{{ proxyUsername }}</strong
+                >，密码{{ proxyPassword ? "已保存" : "为空" }}
+              </template>
+              <template v-else>未配置账号密码</template>
+              。密码和其它配置一样<strong>明文存在</strong>
+              <code class="mono">settings.json</code> 里，本机没有可用的密钥环，不假装加密。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">连通性测试</label>
+            <div class="row">
+              <button class="btn" :disabled="probing" @click="onProbe">
+                <Icon name="refresh" :size="14" :class="{ spin: probing }" />
+                {{ probing ? "测试中…" : "测试 Steam 接口" }}
+              </button>
+              <span v-if="probeResult" class="probe" :class="probeResult.ok ? 'ok' : 'bad'">
+                <Icon :name="probeResult.ok ? 'check' : 'alert'" :size="13" />
+                {{ probeResult.message }}
+                <i v-if="probeResult.latencyMs">{{ probeResult.latencyMs }} ms</i>
+              </span>
+            </div>
+          </div>
+
+          <div id="set-steam-key" class="field">
+            <label class="label">Steam Web API Key（可选）</label>
+            <div class="row">
+              <div class="pass-wrap">
+                <input
+                  v-model="steamKeyDraft"
+                  class="input mono"
+                  :type="showSteamKey ? 'text' : 'password'"
+                  placeholder="32 位十六进制，留空则用匿名接口"
+                  spellcheck="false"
+                  autocomplete="off"
+                  @input="steamKeyEditing = true"
+                  @keydown.enter="onSaveSteamKey()"
+                />
+                <button
+                  class="icon-btn tiny pass-eye"
+                  type="button"
+                  :title="showSteamKey ? '隐藏密钥' : '显示密钥'"
+                  @click="showSteamKey = !showSteamKey"
+                >
+                  <Icon :name="showSteamKey ? 'eye-off' : 'eye'" :size="13" />
+                </button>
+              </div>
+              <button
+                class="btn"
+                :disabled="savingSteamKey || !steamKeyDraft.trim()"
+                @click="onSaveSteamKey()"
+              >
+                {{ savingSteamKey ? "保存中…" : "保存" }}
+              </button>
+              <button
+                class="btn"
+                :disabled="verifyingSteamKey || !steamKeyDraft.trim()"
+                @click="onVerifySteamKey"
+              >
+                {{ verifyingSteamKey ? "验证中…" : "验证密钥" }}
+              </button>
+              <button
+                v-if="steamApiKey"
+                class="btn btn-ghost"
+                :disabled="savingSteamKey"
+                @click="onSaveSteamKey('')"
+              >
+                清除
+              </button>
+            </div>
+            <p class="note">
+              配了密钥就优先通过 Steam 官方接口读取工坊信息；官方接口暂时不可用时自动退回匿名接口。
+              <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
+                去 Steam 申请密钥
+              </button>
+            </p>
+            <p class="note faint">
+              密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
+              中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
+            </p>
+            <p v-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
+              <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
+              {{ steamKeyResult.message }}
+              <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
+            </p>
+          </div>
+
+          <div id="set-relay" class="field">
+            <label class="label">工坊浏览中转</label>
+            <div class="row">
+              <input
+                v-model="relayDraft"
+                class="input mono"
+                placeholder="https://xxx.workers.dev"
+                spellcheck="false"
+                autocomplete="off"
+                :disabled="relayDirect"
+                @keydown.enter="onSaveRelay()"
+              />
+              <button
+                class="btn"
+                :disabled="savingRelay || relayDirect"
+                @click="onSaveRelay()"
+              >
+                {{ savingRelay ? "保存中…" : "保存" }}
+              </button>
+              <button
+                v-if="!relayDirect"
+                class="btn btn-ghost"
+                :disabled="savingRelay"
+                @click="onSaveRelay(WORKSHOP_RELAY_DIRECT)"
+              >
+                直连 Steam
+              </button>
+              <button
+                v-else
+                class="btn btn-ghost"
+                :disabled="savingRelay"
+                @click="onSaveRelay('')"
+              >
+                改回内置中转
+              </button>
+            </div>
+            <p v-if="relayDirect" class="probe bad">
+              <Icon name="alert" :size="13" />
+              当前直连 Steam，不经过中转——这时必须配上面的 Steam Web API Key，否则浏览页读不到列表。
+            </p>
+            <p class="note">
+              默认走内置中转
+              <code class="mono">queryfile.l4d2game.workers.dev</code>
+              （代码在 <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的
+              Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，
+              多人共用时不容易撞限流。
+            </p>
+            <p class="note">
+              输入框留空、或者配置里没写这一项，都按「内置中转」处理；想换自己的中转，填地址保存即可。
+            </p>
+            <p class="note faint">
+              「工坊 → 浏览」的标签筛选两种方式都支持——关键是请求要走
+              <code class="mono">input_json</code>，用普通查询参数传标签会被 Steam 静默忽略。
             </p>
           </div>
         </div>
 
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>下载提醒</strong>
-              <p class="note">
-                任务开始、完成、失败时在<strong>桌面右下角</strong>弹一条提醒，显示 MOD 标题和状态。
-                提醒是独立的小窗口，主窗口最小化或被浏览器挡住时也看得见，不抢键盘焦点。
-                一次订阅一堆 MOD 时嫌吵就关掉，进度在「下载」页里照样能看。
-              </p>
+        <!-- 服务器搜索 -->
+        <div data-sec="servers" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="servers" :size="16" />
+              <h2>服务器搜索</h2>
             </div>
-            <ToggleSwitch
-              :model-value="notifications"
-              :busy="savingNotifications"
-              @update:model-value="onToggleNotifications"
-            />
+            <span class="status" :class="serverViaProxy ? 'ok' : ''">
+              {{ serverViaProxy ? '经代理' : '直连' }}
+            </span>
           </div>
-        </div>
 
-        <div class="field">
-          <label class="label">工坊接口语言</label>
-          <div class="row">
-            <select
-              class="input select"
-              :value="workshopLanguage"
-              @change="onPickLanguage(($event.target as HTMLSelectElement).value)"
-            >
-              <option v-for="item in LANGUAGES" :key="item.key" :value="item.key">
-                {{ item.label }}
-              </option>
-            </select>
-          </div>
-          <p class="note">
-            接口会按这个语言返回**作者做过多语言版本**的标题、标签等字段。
-            简介正文是作者手写的，Steam 不做机器翻译——所以中文 MOD 用英文写简介时，
-            拿到的仍然是英文原文，这不是取错了字段。
-          </p>
-        </div>
-      </div>
-
-      <!-- 网络与流量 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="proxy" :size="16" />
-            <h2>网络与流量</h2>
-          </div>
-          <span class="status">{{ netTotalText }}</span>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>节流模式</strong>
-              <p class="note">
-                开着的时候，如果当前网络被系统标记为「按流量计费」（或者走的是蜂窝网络），
-                点下载会先弹窗说明大概要花多少流量，确认了才入队。
-                同一网络在本次运行内只提醒一次，换网络会重新提醒。
-              </p>
-              <p class="note" :class="netCostClass">现在：{{ netCostText }}</p>
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>搜服务器走代理</strong>
+                <p class="note">
+                  列表来自自建的中转接口（Steam 的 key 存在那边，这里不用填）。
+                  本地打不开这个域名时打开它，请求改走上面「网络代理」里那份配置；
+                  没配代理就走系统代理。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="serverViaProxy"
+                :busy="savingServerProxy"
+                @update:model-value="onToggleServerProxy"
+              />
             </div>
-            <ToggleSwitch
-              :model-value="meteredGuard"
-              :busy="savingMetered"
-              @update:model-value="onToggleMetered"
-            />
+          </div>
+
+          <div class="field">
+            <label class="label">屏蔽列表</label>
+            <p class="note">
+              命中的服务器不会出现在搜索结果里，可以按地址、服务器名或地图配规则。
+              入口在「工具箱 → 服务器」顶部那个「屏蔽」按钮里。
+            </p>
           </div>
         </div>
 
-        <div class="field">
-          <div class="net-head">
-            <label class="label">流量统计</label>
-            <div class="net-ranges">
+        <!-- 在线更新 -->
+        <div data-sec="update" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="update" :size="16" />
+              <h2>在线更新</h2>
+            </div>
+            <span class="status" :class="updatePrefs.autoCheck ? 'ok' : ''">
+              {{ updatePrefs.autoCheck ? "自动检查" : "手动检查" }}
+            </span>
+          </div>
+
+          <div class="field">
+            <label class="label">接收哪个频道的更新</label>
+            <div class="threads">
               <button
-                v-for="r in NET_RANGES"
-                :key="r"
-                :class="{ active: netRange === r }"
-                @click="pickNetRange(r)"
+                v-for="opt in UPDATE_CHANNELS"
+                :key="opt.key"
+                class="thread-btn"
+                :class="{ active: updatePrefs.channel === opt.key }"
+                :aria-pressed="updatePrefs.channel === opt.key"
+                @click="onPickUpdateChannel(opt.key)"
               >
-                {{ netRangeLabel[r] }}
+                {{ opt.label }}
               </button>
             </div>
-            <button class="btn btn-sm btn-ghost" @click="resetNetStats">清零</button>
+            <p class="note">{{ updateChannelHint }}</p>
           </div>
 
-          <div class="net-total">
-            <strong>{{ netTotalText }}</strong>
-            <span>{{ netTotalRequests }} 次请求</span>
-          </div>
-
-          <ul class="net-list">
-            <li v-for="it in netItems" :key="it.kind">
-              <span class="name" :title="it.hint">{{ it.label }}</span>
-              <span class="bar"><i :style="{ width: `${it.percent}%` }" /></span>
-              <span class="val">{{ it.text }}</span>
-              <span class="req">{{ it.requests }} 次</span>
-            </li>
-          </ul>
-
-          <p class="note">
-            只统计本程序自己发出的请求，算的是下行字节（请求头那几百字节不计）。
-            界面渲染用的本地资源不经过网络，不在其中。
-            <span v-if="netError"> · 读取失败：{{ netError }}</span>
-          </p>
-        </div>
-      </div>
-
-      <!-- 浏览器扩展联动 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="link" :size="16" />
-            <h2>浏览器扩展联动</h2>
-          </div>
-          <span class="status" :class="deeplinkReady ? 'ok' : ''">
-            {{ deeplinkReady ? "已启用" : "未启用" }}
-          </span>
-        </div>
-
-        <div class="rows">
-          <div class="info-row">
-            <span class="label">当前程序</span>
-            <div class="info-value">
-              <span class="mono ellipsis">{{ deeplink?.exe || "—" }}</span>
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>启动时自动检查更新</strong>
+                <p class="note">
+                  打开后每次启动静默查一次：有新版本才弹窗，没新版本或断网都一声不吭。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="updatePrefs.autoCheck"
+                @update:model-value="onToggleAutoCheck"
+              />
             </div>
           </div>
-          <div class="info-row">
-            <span class="label">协议注册</span>
-            <div class="info-value">
-              <span class="mono ellipsis">{{ deeplink?.command || "未注册 saferoom://" }}</span>
-              <button class="link" :disabled="savingDeeplink" @click="registerDeeplink">
-                {{ deeplink?.command ? "重新注册" : "立即注册" }}
+
+          <div class="field">
+            <label class="label">手动检查</label>
+            <div class="shortcut-line">
+              <button class="btn btn-sm" :disabled="updateChecking" @click="checkUpdate(false)">
+                <Icon name="refresh" :size="13" />
+                {{ updateChecking ? "检查中…" : "检查更新" }}
+              </button>
+              <button
+                v-if="updateAvailable && updateAvailable.newer"
+                class="btn btn-sm btn-primary"
+                @click="openUpdateDialog"
+              >
+                有新版本 {{ versionLabel(updateAvailable.latest) }}
+              </button>
+              <span v-else-if="updateAvailable" class="note">
+                已是最新（{{ updateAvailable.current }}）
+              </span>
+            </div>
+            <p class="note">
+              查到的版本会跟当前 v{{ appVersion || "0.1.0" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
+              的版本号带 <code class="mono">-beta</code> 后缀。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">更新地址（latest.json）</label>
+            <div class="shortcut-line">
+              <input
+                v-model="updateUrlDraft"
+                class="input"
+                placeholder="留空使用默认地址"
+                spellcheck="false"
+                @focus="editingUpdateUrl = true"
+              />
+              <button class="btn btn-sm" :disabled="!editingUpdateUrl" @click="onSaveUpdateUrl">
+                保存
               </button>
             </div>
+            <p class="note">
+              填 latest.json 的完整地址（支持 http / https）。留空就用内置的中转地址。
+            </p>
           </div>
         </div>
 
-        <div class="tip">
-          <Icon name="info" :size="14" />
-          <p>
-            装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，
-            点它就通过 <code class="mono">saferoom://item/&lt;物品ID&gt;</code> 把链接交给本程序；
-            合集页的按钮走 <code class="mono">saferoom://list/&lt;合集ID&gt;</code>，本程序会把合集里的物品整包加进队列。
-            首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。
-          </p>
-        </div>
-      </div>
-
-      <!-- 游戏目录 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="gamepad" :size="16" />
-            <h2>游戏目录</h2>
-          </div>
-          <span v-if="location" class="status ok">已定位</span>
-          <span v-else class="status bad">未定位</span>
-        </div>
-
-        <div class="field">
-          <label class="label">当前路径</label>
-          <div class="path-line">
-            <span class="mono ellipsis" :title="location?.gameDir">
-              {{ location?.gameDir || "尚未设置" }}
-            </span>
-            <button v-if="location" class="btn btn-sm" @click="openGameAddonsDir">
-              <Icon name="folder" :size="13" />
-              打开 addons
-            </button>
-          </div>
-          <p class="note">
-            管理器通过注册表 + Steam <code class="mono">libraryfolders.vdf</code> 自动查找，
-            每次启动会校验路径是否仍然有效。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label">自动检测</label>
-          <div class="row">
-            <button class="btn btn-primary" :disabled="detecting" @click="onDetect">
-              <Icon name="crosshair" :size="15" :class="{ spin: detecting }" />
-              {{ detecting ? "检测中…" : "重新检测游戏位置" }}
-            </button>
-            <span v-if="settings?.lastScanAt" class="faint small">
-              上次扫描 {{ formatRelative(settings.lastScanAt) }}
+        <!-- 调试模式 -->
+        <div data-sec="debug" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="bug" :size="16" />
+              <h2>调试模式</h2>
+            </div>
+            <span class="status" :class="debugMode ? 'ok' : ''">
+              {{ debugMode ? "已开启" : "已关闭" }}
             </span>
           </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>打开后台日志窗口</strong>
+                <p class="note">
+                  开启后会额外弹出一个窗口，实时打印后端在做什么：工坊解析、代理选择、
+                  下载分块、扫描结果、写 addonlist 的每一步，以及前端每次调用命令的耗时和错误原因。
+                  排查问题时把它开着，比翻终端快得多；关掉窗口就等于关闭调试模式。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="debugMode"
+                :busy="savingDebug"
+                @update:model-value="onToggleDebug"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label">打开 / 关闭日志窗口的快捷键</label>
+            <div class="shortcut-line">
+              <button
+                class="shortcut-key"
+                :class="{ recording: recordingShortcut }"
+                :title="recordingShortcut ? '按 Esc 取消录制' : '点一下，再按下新的组合键'"
+                @click="recordingShortcut ? stopRecordShortcut() : startRecordShortcut()"
+              >
+                {{ recordingShortcut ? recordHint || "请按下组合键…" : debugShortcut }}
+              </button>
+              <button class="btn btn-ghost btn-sm" @click="resetDebugShortcut">恢复默认</button>
+            </div>
+            <p class="note">
+              默认 <code class="mono">Ctrl+F12</code>。只在程序窗口处于最前（有焦点）时生效，
+              不会抢游戏或其它软件里的按键。
+            </p>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>显示帧率</strong>
+                <p class="note">
+                  侧栏底部常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
+                  开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
+                  平时不必一直开着——截图、录屏时它也会一起被拍进去。
+                </p>
+              </div>
+              <ToggleSwitch :model-value="showFps" @update:model-value="setShowFps" />
+            </div>
+          </div>
         </div>
 
-        <div id="set-game-dir" class="field">
-          <label class="label">手动指定</label>
-          <div class="row">
-            <input
-              v-model="manualPath"
-              class="input"
-              placeholder="例如 D:\SteamLibrary\steamapps\common\Left 4 Dead 2"
+        <!-- 工坊下载 -->
+        <div data-sec="download" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="download" :size="16" />
+              <h2>工坊下载</h2>
+            </div>
+            <span class="status" :class="downloadThreads > 1 ? 'ok' : ''">
+              {{ downloadThreads > 1 ? `${downloadThreads} 线程` : "单线程" }}
+            </span>
+          </div>
+
+          <div class="field">
+            <label class="label">并发连接数</label>
+            <div class="threads">
+              <button
+                v-for="n in THREAD_CHOICES"
+                :key="n"
+                class="thread-btn"
+                :class="{ active: downloadThreads === n }"
+                :aria-pressed="downloadThreads === n"
+                @click="setDownloadThreads(n)"
+              >
+                {{ n === 1 ? "单线程" : `${n} 线程` }}
+              </button>
+            </div>
+            <p class="note">
+              文件走 Steam CDN 直链（<code class="mono">cdn.steamusercontent.com</code>，详情接口直接给
+              <code class="mono">file_url</code>），匿名可下，不需要 SteamCMD、不用登录 Steam；
+              下载按 <code class="mono">Range</code> 分块并发，游戏缓存里已有这份内容时直接本地复制。
+            </p>
+            <p class="note">
+              实测 4 线程比单线程快 2~3 倍（9 MB 从 30s 降到 12s）；8 线程以上在部分网络下反而更慢。
+              网络不稳或经常断流时，调成单线程更省心。
+            </p>
+          </div>
+          <div class="field">
+            <label class="label">分片方式</label>
+            <div class="strategy">
+              <button
+                v-for="s in STRATEGIES"
+                :key="s.value"
+                class="strategy-btn"
+                :class="{ active: downloadStrategy === s.value }"
+                :aria-pressed="downloadStrategy === s.value"
+                @click="setDownloadStrategy(s.value)"
+              >
+                <span class="strategy-name">{{ s.label }}</span>
+                <span class="strategy-hint">{{ s.hint }}</span>
+              </button>
+            </div>
+            <p class="note">
+              <strong>小块队列</strong>：把文件切成 16 MB 以内的小块排队，谁下完一块谁取下一块。
+              各连接快慢不一时（Steam CDN 常见）不会互相等，整体速度最稳，默认选它。
+              <br />
+              <strong>按线程均分</strong>：开始时就按线程数把文件切成几段，一人一段下到底。
+              界面上每段正好一条线程，续传最直观；但只要有一段的分到的连接慢，其它线程下完就只能干等。
+            </p>
+          </div>
+
+          <div class="field" :class="{ muted: downloadStrategy !== 'queue' }">
+            <label class="label">小块大小</label>
+            <div class="threads">
+              <button
+                v-for="mb in BLOCK_CHOICES"
+                :key="mb"
+                class="thread-btn"
+                :class="{ active: downloadBlockMb === mb }"
+                :aria-pressed="downloadBlockMb === mb"
+                :disabled="downloadStrategy !== 'queue'"
+                @click="setDownloadBlock(mb)"
+              >
+                {{ mb }} MB
+              </button>
+            </div>
+            <p class="note">
+              小块队列每取一块下一次，块越小越不容易被一条慢连接拖住，但每块都要单独握手。
+              默认 8 MB。改完只影响之后开始的任务，正在跑的那条要「重试」才按新大小切。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">同时下载任务数</label>
+            <div class="threads">
+              <button
+                v-for="n in CONCURRENCY_CHOICES"
+                :key="n"
+                class="thread-btn"
+                :class="{ active: maxConcurrentDownloads === n }"
+                :aria-pressed="maxConcurrentDownloads === n"
+                @click="setMaxConcurrentDownloads(n)"
+              >
+                {{ n }} 个
+              </button>
+            </div>
+            <p class="note">
+              队列里同时跑几条任务。每条任务自己还会开上面那几路连接，所以这个值管的是
+              「几个 MOD 一起下」：一次订阅一堆小 MOD 时调高更省事，下大文件时调回 1~2 更稳。
+            </p>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>下载后校验</strong>
+                <p class="note">
+                  下完先核对文件大小和 VPK 结构，再算一遍 SHA1，跟下载直链里带的 SHA1
+                  比对（Steam CDN 路径末尾那串 40 位十六进制就是文件指纹）。指纹对不上就删掉文件并报错，
+                  不会留一个坏 MOD 在库里；这份 sha1 顺手存进 meta.json，合集详情里能直接看到。
+                  拿不到直链指纹时（比如从游戏缓存复制）退回比对 VPK 目录树里的 CRC32。
+                  关掉只保留体积和 VPK 魔数检查，校验更快但抓不出内容损坏。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="verifyDownloads"
+                :busy="savingVerify"
+                @update:model-value="onToggleVerify"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>下载时使用代理</strong>
+                <p class="note">
+                  打开后，拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）也走上面「网络代理」里那份配置；
+                  关掉则一律直连，<strong>连 Windows 系统代理都不套</strong>。
+                  Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量；
+                  只有直连经常断流、速度极慢时才需要打开。
+                </p>
+                <p class="note">
+                  当前出口：<code class="mono">{{ downloadEgress }}</code>
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="downloadViaProxy"
+                :busy="savingDownloadProxy"
+                @update:model-value="onToggleDownloadProxy"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>CDN 节点优选</strong>
+                <p class="note">
+                  自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
+                  <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
+                  （再用几组 ECS 问出别的片区的节点），在本机逐个测速
+                  （TCP 握手 + 一次真实 HTTPS 校验），留下最快的 12 个，
+                  下载时钉住最快的那个。开始下载前还会在最快的两个节点上各拉 256 KB
+                  真实数据实测吞吐（赢家那段直接算作文件开头，只有落选那份是额外流量）；
+                  某个节点中途断了会自动换下一个，全都不可用就退回系统 DNS，下载不会因此中断。
+                </p>
+                <p class="note">
+                  当前节点：<code class="mono">{{ cdnEgress }}</code>
+                  <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
+                </p>
+                <p class="note" v-if="cdnBlocked">
+                  已经开着「下载时使用代理」：走代理时 resolver 看到的是代理主机，钉 IP 不生效，
+                  所以这项要等代理关掉才会真正参与下载。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="downloadCdnOptimize"
+                :busy="savingCdnOptimize"
+                @update:model-value="onToggleCdnOptimize"
+              />
+            </div>
+
+            <div v-if="downloadCdnOptimize" class="cdn-box" :class="{ muted: cdnBlocked }">
+              <div class="cdn-head">
+                <span class="cdn-state" :class="{ err: cdnJob?.status === 'failed' }">
+                  {{ cdnStateText }}
+                </span>
+                <button
+                  class="btn btn-sm btn-ghost"
+                  :disabled="cdnStarting"
+                  @click="cdnRunning ? cancelCdn() : measureCdn()"
+                >
+                  {{ cdnRunning ? "停止测速" : "重新测速" }}
+                </button>
+              </div>
+              <div v-if="cdnRunning" class="cdn-bar">
+                <i :style="{ width: `${cdnPercent}%` }" />
+              </div>
+              <ul v-if="cdnNodes.length" class="cdn-list">
+                <li
+                  v-for="(node, i) in cdnNodes"
+                  :key="node.ip"
+                  :class="{ best: i === 0 }"
+                >
+                  <code class="mono">{{ node.ip }}</code>
+                  <span class="geo">{{ node.geo ?? "" }}</span>
+                  <span class="ms">{{ node.latencyMs }} ms</span>
+                  <span class="src">{{ node.source }}</span>
+                  <span v-if="i === 0" class="tag">最快</span>
+                </li>
+              </ul>
+              <p v-else class="note">
+                还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。
+              </p>
+
+              <label class="label cdn-ip-label">手动指定节点（可选）</label>
+              <div class="row">
+                <input
+                  v-model="cdnCustomDraft"
+                  class="input mono"
+                  placeholder="例如 203.0.113.10，留空 = 自动选优"
+                  @change="onCustomIpCommit"
+                  @keydown.enter="onCustomIpCommit"
+                />
+              </div>
+              <p class="note">
+                填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。
+                内网 / 回环 / 非法地址会被自动清空，回到自动选优。
+              </p>
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>下载提醒</strong>
+                <p class="note">
+                  任务开始、完成、失败时在<strong>桌面右下角</strong>弹一条提醒，显示 MOD 标题和状态。
+                  提醒是独立的小窗口，主窗口最小化或被浏览器挡住时也看得见，不抢键盘焦点。
+                  一次订阅一堆 MOD 时嫌吵就关掉，进度在「下载」页里照样能看。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="notifications"
+                :busy="savingNotifications"
+                @update:model-value="onToggleNotifications"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="label">工坊接口语言</label>
+            <div class="row">
+              <select
+                class="input select"
+                :value="workshopLanguage"
+                @change="onPickLanguage(($event.target as HTMLSelectElement).value)"
+              >
+                <option v-for="item in LANGUAGES" :key="item.key" :value="item.key">
+                  {{ item.label }}
+                </option>
+              </select>
+            </div>
+            <p class="note">
+              接口会按这个语言返回**作者做过多语言版本**的标题、标签等字段。
+              简介正文是作者手写的，Steam 不做机器翻译——所以中文 MOD 用英文写简介时，
+              拿到的仍然是英文原文，这不是取错了字段。
+            </p>
+          </div>
+        </div>
+
+        <!-- 网络与流量 -->
+        <div data-sec="net" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="proxy" :size="16" />
+              <h2>网络与流量</h2>
+            </div>
+            <span class="status">{{ netTotalText }}</span>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>节流模式</strong>
+                <p class="note">
+                  开着的时候，如果当前网络被系统标记为「按流量计费」（或者走的是蜂窝网络），
+                  点下载会先弹窗说明大概要花多少流量，确认了才入队。
+                  同一网络在本次运行内只提醒一次，换网络会重新提醒。
+                </p>
+                <p class="note" :class="netCostClass">现在：{{ netCostText }}</p>
+              </div>
+              <ToggleSwitch
+                :model-value="meteredGuard"
+                :busy="savingMetered"
+                @update:model-value="onToggleMetered"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="net-head">
+              <label class="label">流量统计</label>
+              <div class="net-ranges">
+                <button
+                  v-for="r in NET_RANGES"
+                  :key="r"
+                  :class="{ active: netRange === r }"
+                  @click="pickNetRange(r)"
+                >
+                  {{ netRangeLabel[r] }}
+                </button>
+              </div>
+              <button class="btn btn-sm btn-ghost" @click="resetNetStats">清零</button>
+            </div>
+
+            <div class="net-total">
+              <strong>{{ netTotalText }}</strong>
+              <span>{{ netTotalRequests }} 次请求</span>
+            </div>
+
+            <ul class="net-list">
+              <li v-for="it in netItems" :key="it.kind">
+                <span class="name" :title="it.hint">{{ it.label }}</span>
+                <span class="bar"><i :style="{ width: `${it.percent}%` }" /></span>
+                <span class="val">{{ it.text }}</span>
+                <span class="req">{{ it.requests }} 次</span>
+              </li>
+            </ul>
+
+            <p class="note">
+              只统计本程序自己发出的请求，算的是下行字节（请求头那几百字节不计）。
+              界面渲染用的本地资源不经过网络，不在其中。
+              <span v-if="netError"> · 读取失败：{{ netError }}</span>
+            </p>
+          </div>
+        </div>
+
+        <!-- 浏览器扩展联动 -->
+        <div data-sec="ext" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="link" :size="16" />
+              <h2>浏览器扩展联动</h2>
+            </div>
+            <span class="status" :class="deeplinkReady ? 'ok' : ''">
+              {{ deeplinkReady ? "已启用" : "未启用" }}
+            </span>
+          </div>
+
+          <div class="rows">
+            <div class="info-row">
+              <span class="label">当前程序</span>
+              <div class="info-value">
+                <span class="mono ellipsis">{{ deeplink?.exe || "—" }}</span>
+              </div>
+            </div>
+            <div class="info-row">
+              <span class="label">协议注册</span>
+              <div class="info-value">
+                <span class="mono ellipsis">{{ deeplink?.command || "未注册 saferoom://" }}</span>
+                <button class="link" :disabled="savingDeeplink" @click="registerDeeplink">
+                  {{ deeplink?.command ? "重新注册" : "立即注册" }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="tip">
+            <Icon name="info" :size="14" />
+            <p>
+              装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，
+              点它就通过 <code class="mono">saferoom://item/&lt;物品ID&gt;</code> 把链接交给本程序；
+              合集页的按钮走 <code class="mono">saferoom://list/&lt;合集ID&gt;</code>，本程序会把合集里的物品整包加进队列。
+              首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。
+            </p>
+          </div>
+        </div>
+
+        <!-- 游戏目录 -->
+        <div data-sec="gamedir" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="gamepad" :size="16" />
+              <h2>游戏目录</h2>
+            </div>
+            <span v-if="location" class="status ok">已定位</span>
+            <span v-else class="status bad">未定位</span>
+          </div>
+
+          <div class="field">
+            <label class="label">当前路径</label>
+            <div class="path-line">
+              <span class="mono ellipsis" :title="location?.gameDir">
+                {{ location?.gameDir || "尚未设置" }}
+              </span>
+              <button v-if="location" class="btn btn-sm" @click="openGameAddonsDir">
+                <Icon name="folder" :size="13" />
+                打开 addons
+              </button>
+            </div>
+            <p class="note">
+              管理器通过注册表 + Steam <code class="mono">libraryfolders.vdf</code> 自动查找，
+              每次启动会校验路径是否仍然有效。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">自动检测</label>
+            <div class="row">
+              <button class="btn btn-primary" :disabled="detecting" @click="onDetect">
+                <Icon name="crosshair" :size="15" :class="{ spin: detecting }" />
+                {{ detecting ? "检测中…" : "重新检测游戏位置" }}
+              </button>
+              <span v-if="settings?.lastScanAt" class="faint small">
+                上次扫描 {{ formatRelative(settings.lastScanAt) }}
+              </span>
+            </div>
+          </div>
+
+          <div id="set-game-dir" class="field">
+            <label class="label">手动指定</label>
+            <div class="row">
+              <input
+                v-model="manualPath"
+                class="input"
+                placeholder="例如 D:\SteamLibrary\steamapps\common\Left 4 Dead 2"
+                spellcheck="false"
+                @keydown.enter="onSavePath"
+              />
+              <button class="btn" :disabled="!manualPath.trim() || saving" @click="onSavePath">
+                {{ saving ? "校验中…" : "保存" }}
+              </button>
+            </div>
+            <p class="note">选择包含 <code class="mono">left4dead2</code> 文件夹的那一层即可。</p>
+          </div>
+
+          <div class="field">
+            <label class="label">安装到游戏的方式</label>
+            <div class="threads">
+              <button
+                v-for="opt in INSTALL_MODES"
+                :key="opt.key"
+                class="thread-btn"
+                :class="{ active: installMode === opt.key }"
+                :aria-pressed="installMode === opt.key"
+                @click="setInstallMode(opt.key)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+            <p class="note">{{ installModeHint }}</p>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>锁定 addonlist.txt（只读）</strong>
+                <p class="note">
+                  游戏退出时会把 <code class="mono">left4dead2\addonlist.txt</code>
+                  整个重写一遍，在这里调好的加载顺序一关游戏就被冲掉。设成只读后游戏写不进去，
+                  顺序才能留住；本应用自己写之前会临时解锁、写完再锁回去。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="addonlistLock"
+                :busy="lockSaving"
+                @update:model-value="onToggleLock"
+              />
+            </div>
+          </div>
+        </div>
+
+        <!-- 游戏启动参数 -->
+        <div data-sec="args" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="play" :size="16" />
+              <h2>游戏启动参数</h2>
+            </div>
+            <span class="status" :class="argTokens.length ? 'ok' : ''">
+              {{ argsSaving ? "保存中…" : argTokens.length ? `${argTokens.length} 个参数` : "未设置" }}
+            </span>
+          </div>
+
+          <div class="field">
+            <div class="field-head">
+              <label class="label">参数</label>
+              <button
+                class="btn btn-sm btn-ghost args-copy"
+                :disabled="!argsDraft.trim()"
+                title="复制这段参数原文"
+                @click="onCopyArgs"
+              >
+                <Icon name="copy" :size="13" />复制
+              </button>
+            </div>
+            <textarea
+              v-model="argsDraft"
+              class="input args-input mono"
+              rows="2"
               spellcheck="false"
-              @keydown.enter="onSavePath"
+              placeholder="-novid -console -windowed -noborder"
+              @input="onArgsInput"
             />
-            <button class="btn" :disabled="!manualPath.trim() || saving" @click="onSavePath">
-              {{ saving ? "校验中…" : "保存" }}
-            </button>
+            <p class="note">
+              空格分隔，值里带空格就用双引号包住（如 <code class="mono">+exec "my cfg.cfg"</code>）。
+              下面两个按钮对应两种用法：<b>带参数启动</b>会直接执行
+              <code class="mono">left4dead2.exe</code>（需要 Steam 已登录，且不会叠加 Steam 里那串选项）；
+              <b>复制启动选项</b>则是给 Steam 用的，粘到「库 → 右键 Left 4 Dead 2 → 属性 → 启动选项」。
+            </p>
           </div>
-          <p class="note">选择包含 <code class="mono">left4dead2</code> 文件夹的那一层即可。</p>
-        </div>
 
-        <div class="field">
-          <label class="label">安装到游戏的方式</label>
-          <div class="threads">
-            <button
-              v-for="opt in INSTALL_MODES"
-              :key="opt.key"
-              class="thread-btn"
-              :class="{ active: installMode === opt.key }"
-              :aria-pressed="installMode === opt.key"
-              @click="setInstallMode(opt.key)"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-          <p class="note">{{ installModeHint }}</p>
-        </div>
-
-        <div class="field">
-          <div class="switch-line">
-            <div>
-              <strong>锁定 addonlist.txt（只读）</strong>
-              <p class="note">
-                游戏退出时会把 <code class="mono">left4dead2\addonlist.txt</code>
-                整个重写一遍，在这里调好的加载顺序一关游戏就被冲掉。设成只读后游戏写不进去，
-                顺序才能留住；本应用自己写之前会临时解锁、写完再锁回去。
-              </p>
+          <div class="field">
+            <label class="label">常用参数（点一下加入 / 再点移除）</label>
+            <div v-for="group in LAUNCH_GROUPS" :key="group.key" class="arg-group">
+              <span class="arg-group-name">{{ group.label }}</span>
+              <div class="arg-chips">
+                <button
+                  v-for="arg in argsOfGroup(group.key)"
+                  :key="arg.id"
+                  class="arg-chip"
+                  :class="{ active: hasArg(argTokens, arg), caution: arg.level === 'caution' }"
+                  :title="arg.desc"
+                  :aria-pressed="hasArg(argTokens, arg)"
+                  @click="onToggleArg(arg)"
+                >
+                  <span class="mono">{{ arg.insert }}</span>
+                  <span class="arg-chip-name">{{ arg.name }}</span>
+                </button>
+              </div>
             </div>
-            <ToggleSwitch
-              :model-value="addonlistLock"
-              :busy="lockSaving"
-              @update:model-value="onToggleLock"
-            />
           </div>
-        </div>
-      </div>
 
-      <!-- 游戏启动参数 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="play" :size="16" />
-            <h2>游戏启动参数</h2>
-          </div>
-          <span class="status" :class="argTokens.length ? 'ok' : ''">
-            {{ argsSaving ? "保存中…" : argTokens.length ? `${argTokens.length} 个参数` : "未设置" }}
-          </span>
-        </div>
+          <div class="field">
+            <label class="label">预览</label>
+            <div class="args-preview">
+              <div class="args-line">
+                <span class="args-line-label">启动选项</span>
+                <span class="mono" :title="optionLine">{{ optionLine || "（空）" }}</span>
+                <button class="btn btn-sm btn-ghost" :disabled="!optionLine" @click="onCopyOptions">
+                  <Icon name="copy" :size="13" /> 复制
+                </button>
+              </div>
+              <div class="args-line">
+                <span class="args-line-label">命令行</span>
+                <span class="mono" :title="commandLine">{{ commandLine }}</span>
+              </div>
+            </div>
 
-        <div class="field">
-          <label class="label">参数</label>
-          <textarea
-            v-model="argsDraft"
-            class="input args-input mono"
-            rows="2"
-            spellcheck="false"
-            placeholder="-novid -console -windowed -noborder"
-            @input="onArgsInput"
-          />
-          <p class="note">
-            空格分隔，值里带空格就用双引号包住（如 <code class="mono">+exec "my cfg.cfg"</code>）。
-            下面两个按钮对应两种用法：<b>带参数启动</b>会直接执行
-            <code class="mono">left4dead2.exe</code>（需要 Steam 已登录，且不会叠加 Steam 里那串选项）；
-            <b>复制启动选项</b>则是给 Steam 用的，粘到「库 → 右键 Left 4 Dead 2 → 属性 → 启动选项」。
-          </p>
-        </div>
-
-        <div class="field">
-          <label class="label">常用参数（点一下加入 / 再点移除）</label>
-          <div v-for="group in LAUNCH_GROUPS" :key="group.key" class="arg-group">
-            <span class="arg-group-name">{{ group.label }}</span>
-            <div class="arg-chips">
-              <button
-                v-for="arg in argsOfGroup(group.key)"
-                :key="arg.id"
-                class="arg-chip"
-                :class="{ active: hasArg(argTokens, arg), caution: arg.level === 'caution' }"
-                :title="arg.desc"
-                :aria-pressed="hasArg(argTokens, arg)"
-                @click="onToggleArg(arg)"
+            <ul v-if="argRows.length" class="arg-rows">
+              <li
+                v-for="(row, i) in argRows"
+                :key="`${row.flag}-${i}`"
+                class="arg-row"
+                :class="{ unknown: !row.known, secondary: row.secondary }"
               >
-                <span class="mono">{{ arg.insert }}</span>
-                <span class="arg-chip-name">{{ arg.name }}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="field">
-          <label class="label">预览</label>
-          <div class="args-preview">
-            <div class="args-line">
-              <span class="args-line-label">启动选项</span>
-              <span class="mono" :title="optionLine">{{ optionLine || "（空）" }}</span>
-              <button class="btn btn-sm btn-ghost" :disabled="!optionLine" @click="onCopyOptions">
-                <Icon name="copy" :size="13" /> 复制
-              </button>
-            </div>
-            <div class="args-line">
-              <span class="args-line-label">命令行</span>
-              <span class="mono" :title="commandLine">{{ commandLine }}</span>
-            </div>
+                <span class="mono arg-flag">{{ row.flag || "—" }}</span>
+                <span v-if="row.values.length" class="mono arg-values">{{ row.values.join(" ") }}</span>
+                <span class="arg-desc">
+                  <template v-if="row.name"><b>{{ row.name }}</b> · </template>{{ row.desc }}
+                </span>
+              </li>
+            </ul>
+            <p v-else class="note">还没填参数：启动游戏时会按 Steam 里配置的那串走。</p>
           </div>
 
-          <ul v-if="argRows.length" class="arg-rows">
-            <li
-              v-for="(row, i) in argRows"
-              :key="`${row.flag}-${i}`"
-              class="arg-row"
-              :class="{ unknown: !row.known, secondary: row.secondary }"
-            >
-              <span class="mono arg-flag">{{ row.flag || "—" }}</span>
-              <span v-if="row.values.length" class="mono arg-values">{{ row.values.join(" ") }}</span>
-              <span class="arg-desc">
-                <template v-if="row.name"><b>{{ row.name }}</b> · </template>{{ row.desc }}
-              </span>
-            </li>
-          </ul>
-          <p v-else class="note">还没填参数：启动游戏时会按 Steam 里配置的那串走。</p>
-        </div>
-
-        <div class="row">
-          <button class="btn btn-primary" :disabled="launching" @click="onLaunchGame">
-            <Icon name="play" :size="14" />
-            {{ launching ? "启动中…" : argTokens.length ? "带这些参数启动" : "启动游戏" }}
-          </button>
-          <button class="btn" :disabled="!argsDraft.trim()" @click="onClearArgs">清空</button>
-          <span class="faint small">
-            {{ argsSaving ? "保存中…" : argsDirty ? "有改动待保存…" : "参数会写进配置文件" }}
-          </span>
-        </div>
-      </div>
-
-      <!-- 文件与数据 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="file" :size="16" />
-            <h2>文件与数据</h2>
-          </div>
-        </div>
-
-        <div class="rows">
-          <div class="info-row">
-            <span class="label">当前库目录</span>
-            <div class="info-value">
-              <span class="mono ellipsis">{{ activeLibrary?.path || "—" }}</span>
-              <button v-if="activeLibrary" class="link" @click="openLibrary(activeLibrary.id)">
-                打开
-              </button>
-            </div>
-          </div>
-          <div class="info-row">
-            <span class="label">addonlist.txt</span>
-            <div class="info-value">
-              <span class="mono ellipsis">
-                {{ isGameLibrary && location ? location.dataDir + "\\addonlist.txt" : "自建库不写游戏配置" }}
-              </span>
-            </div>
-          </div>
-          <div class="info-row">
-            <span class="label">配置文件</span>
-            <div class="info-value">
-              <span class="mono ellipsis">{{ configPath || "—" }}</span>
-              <button v-if="configPath" class="link" @click="openPath(configPath)">打开</button>
-            </div>
-          </div>
-          <div class="info-row">
-            <span class="label">上次扫描</span>
-            <div class="info-value">
-              <span>{{ lastScan ? `${formatDate(lastScan.scannedAt)} · ${lastScan.elapsedMs} ms` : "—" }}</span>
-            </div>
-          </div>
-          <div class="info-row">
-            <span class="label">统计</span>
-            <div class="info-value">
-              <span>{{ mods.length }} 个 Mod · 已启用 {{ enabledCount }}</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="tip">
-          <Icon name="info" :size="14" />
-          <p>
-            切换启用状态只会改写 <code class="mono">addonlist.txt</code>，每次写入前会备份为
-            <code class="mono">addonlist.txt.bak</code>。请先完全退出游戏再操作，避免游戏退出时覆盖配置。
-          </p>
-        </div>
-      </div>
-
-      <!-- 关于 -->
-      <div class="card panel">
-        <div class="panel-head">
-          <div class="panel-title">
-            <Icon name="info" :size="16" />
-            <h2>关于</h2>
-          </div>
-          <span class="chip">v{{ appVersion || "0.1.0" }}</span>
-        </div>
-
-        <div class="about">
-          <p>
-            L4D2 MOD 管理器 —— Rust + Tauri 2 + Vue 3 桌面应用。后端负责 VPK 解析、
-            addonlist 读写与 Steam 库探测，前端只做展示与交互。
-          </p>
-          <div v-if="!IS_TAURI" class="demo">
-            <Icon name="alert" :size="14" />
-            <span>
-              当前是浏览器预览模式（没有 Tauri 运行时），显示的是演示数据。
-              运行 <code class="mono">npm run desktop</code> 才是真实环境。
+          <div class="row">
+            <button class="btn btn-primary" :disabled="launching" @click="onLaunchGame">
+              <Icon name="play" :size="14" />
+              {{ launching ? "启动中…" : argTokens.length ? "带这些参数启动" : "启动游戏" }}
+            </button>
+            <button class="btn" :disabled="!argsDraft.trim()" @click="onClearArgs">清空</button>
+            <span class="faint small">
+              {{ argsSaving ? "保存中…" : argsDirty ? "有改动待保存…" : "参数会写进配置文件" }}
             </span>
           </div>
-          <div class="stack-tags">
-            <span class="chip">Rust 2021</span>
-            <span class="chip">Tauri 2</span>
-            <span class="chip">Vue 3.5</span>
-            <span class="chip">TypeScript</span>
-            <span class="chip">Vite 6</span>
+        </div>
+
+        <!-- 文件与数据 -->
+        <div data-sec="files" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="file" :size="16" />
+              <h2>文件与数据</h2>
+            </div>
+          </div>
+
+          <div class="rows">
+            <div class="info-row">
+              <span class="label">当前库目录</span>
+              <div class="info-value">
+                <span class="mono ellipsis">{{ activeLibrary?.path || "—" }}</span>
+                <button v-if="activeLibrary" class="link" @click="openLibrary(activeLibrary.id)">
+                  打开
+                </button>
+              </div>
+            </div>
+            <div class="info-row">
+              <span class="label">addonlist.txt</span>
+              <div class="info-value">
+                <span class="mono ellipsis">
+                  {{ isGameLibrary && location ? location.dataDir + "\\addonlist.txt" : "自建库不写游戏配置" }}
+                </span>
+              </div>
+            </div>
+            <div class="info-row">
+              <span class="label">配置文件</span>
+              <div class="info-value">
+                <span class="mono ellipsis">{{ configPath || "—" }}</span>
+                <button v-if="configPath" class="link" @click="openPath(configPath)">打开</button>
+              </div>
+            </div>
+            <div class="info-row">
+              <span class="label">上次扫描</span>
+              <div class="info-value">
+                <span>{{ lastScan ? `${formatDate(lastScan.scannedAt)} · ${lastScan.elapsedMs} ms` : "—" }}</span>
+              </div>
+            </div>
+            <div class="info-row">
+              <span class="label">统计</span>
+              <div class="info-value">
+                <span>{{ mods.length }} 个 Mod · 已启用 {{ enabledCount }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="tip">
+            <Icon name="info" :size="14" />
+            <p>
+              切换启用状态只会改写 <code class="mono">addonlist.txt</code>，每次写入前会备份为
+              <code class="mono">addonlist.txt.bak</code>。请先完全退出游戏再操作，避免游戏退出时覆盖配置。
+            </p>
+          </div>
+        </div>
+
+        <!-- 关于 -->
+        <div data-sec="about" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="info" :size="16" />
+              <h2>关于</h2>
+            </div>
+            <span class="chip">v{{ appVersion || "0.1.0" }}</span>
+          </div>
+
+          <div class="about">
+            <!-- 一句话说清是什么、装了什么活；换行会多出一个空格，所以整句写在一行 -->
+            <p>安全屋 SafeRoom —— L4D2 MOD 管理器，Rust + Tauri 2 + Vue 3 桌面应用。装 MOD 的活都在本机完成：解析 VPK、读写 addonlist、浏览工坊下载、整理合集与加载清单、检测冲突。</p>
+            <div v-if="!IS_TAURI" class="demo">
+              <Icon name="alert" :size="14" />
+              <span>
+                当前是浏览器预览模式（没有 Tauri 运行时），显示的是演示数据。
+                运行 <code class="mono">npm run desktop</code> 才是真实环境。
+              </span>
+            </div>
+            <div class="stack-tags">
+              <span class="chip">Rust 2021</span>
+              <span class="chip">Tauri 2</span>
+              <span class="chip">Vue 3.5</span>
+              <span class="chip">TypeScript</span>
+              <span class="chip">Vite 6</span>
+            </div>
           </div>
         </div>
       </div>
@@ -2612,9 +2795,17 @@ async function onLaunchGame() {
 </template>
 
 <style scoped>
+/*
+ * 滚动容器自己不留内边距：粘性定位算的是滚动容器的内容盒，界面缩放（html 上的
+ * zoom）下浏览器还会把这个原点再乘一次缩放，顶部就会空出一条缝——内容从缝里
+ * 露出来，看起来像目录条浮在页面中间。内边距挪到 .view-inner 上就没这回事。
+ */
 .view {
   height: 100%;
   overflow-y: auto;
+}
+
+.view-inner {
   padding: 22px 26px 30px;
 }
 
@@ -2632,6 +2823,71 @@ async function onLaunchGame() {
   margin-top: 3px;
   font-size: 12px;
   color: var(--text-3);
+}
+
+/* 跳转的落点：让开目录条的高度，卡片标题不会被钉住的那条盖住 */
+[data-sec] {
+  scroll-margin-top: 54px;
+}
+
+/*
+ * 分区目录：sticky 贴在滚动口上。
+ * 左右各出血 26px 抵消 .view-inner 的内边距，滚动时内容从下面过，两侧不会露白缝。
+ */
+.sec-nav {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  /* 不折行：窄窗口宁可横向滚，也别把内容往下顶两行 */
+  flex-wrap: nowrap;
+  gap: 5px;
+  margin: 0 -26px 14px;
+  padding: 7px 26px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  /* 滚动条会多出 10px 高度，横向拖也没人用：藏掉，靠右边缘的截断暗示还能滚 */
+  scrollbar-width: none;
+}
+
+.sec-nav::-webkit-scrollbar {
+  display: none;
+}
+
+.sec-chip {
+  flex: none;
+  height: 23px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    background 0.15s,
+    border-color 0.15s;
+}
+
+.sec-chip:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+/* 当前所在分区：实心强调色，扫一眼就知道自己在哪 */
+.sec-chip.on {
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* 关了过渡动画就别再给这排 chip 留动效 */
+:global(html.no-motion) .sec-chip {
+  transition: none;
 }
 
 .stack {
@@ -3688,6 +3944,32 @@ code.mono {
 }
 
 /* ---------- 游戏启动参数 ---------- */
+
+/* label 与「复制」同一行：复制按钮贴着参数框，找的时候不用往回看 */
+.field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+/* label 自己有 6px 下边距，放在行里会把按钮顶偏 */
+.field-head .label {
+  margin-bottom: 0;
+}
+
+/* 字号缩到 11.5：这一行是辅助操作，不该和上面的标题抢注意力 */
+.field-head .args-copy {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.field-head .args-copy:hover:not(:disabled) {
+  color: var(--text);
+}
 
 /* 用 textarea 而不是 input：参数一多就要换行，横向滚动看不清自己在写什么 */
 .args-input {
