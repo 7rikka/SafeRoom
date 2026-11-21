@@ -1009,6 +1009,16 @@ export interface WorkshopItem {
   screenshots: string[];
   /** 这件物品被收进了哪些合集 */
   parentCollections: ParentCollection[];
+  /** 「必需物品」：用上它之前得先有的东西（工坊页 Required items） */
+  requiredItems: RequiredItem[];
+}
+
+/** 「必需物品」里的一项 */
+export interface RequiredItem {
+  id: string;
+  title: string;
+  /** 那一项的小封面，取不到为 null */
+  previewUrl: string | null;
 }
 
 /** 物品所属的合集（工坊页底部「在 X 的 N 个合集中」那一块） */

@@ -121,6 +121,8 @@ pub struct WorkshopItem {
     pub screenshots: Vec<String>,
     /// 这件物品被收进了哪些合集（网页底部「在 X 的 N 个合集中」）。
     pub parent_collections: Vec<ParentCollection>,
+    /// 「必需物品」区块（网页右栏 Required items）。抓不到为空数组。
+    pub required_items: Vec<RequiredItem>,
     /// 这次是否真的抓到了工坊网页（`cn_title` / `cn_description` 的来源）。
     ///
     /// 不传给前端，只给「补全工坊信息」用：页面里**没有**中文标题和**页面压根没
@@ -139,6 +141,19 @@ pub struct ParentCollection {
     pub item_count: Option<u64>,
     /// 合集星级（1–5），网页没给评分时为 `None`
     pub rating: Option<u8>,
+}
+
+/// 「必需物品」：这件东西要先用上它们（工坊页那个 Required items 区块）。
+///
+/// 有些物品本体是 VPK，但依赖的是工具包（比如 NekoShaders 的 `.zip`），
+/// 所以这一块要单独抓出来给用户看，而不是等下载完发现 MOD 列表里没有。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequiredItem {
+    pub id: String,
+    pub title: String,
+    /// 区块里那张小封面（取不到就是 `None`）
+    pub preview_url: Option<String>,
 }
 
 /// 工坊合集（collection）：一堆物品的收藏夹，本身不是可下载的东西。
@@ -1183,6 +1198,7 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
         item.tag_groups = page.tag_groups;
         item.screenshots = page.screenshots;
         item.parent_collections = page.parent_collections;
+        item.required_items = page.required_items;
         crate::logs::info(
             "workshop",
             format!("抓到工坊中文标题：{}", item.cn_title.as_deref().unwrap_or("-")),
@@ -1856,6 +1872,7 @@ pub struct PageScrape {
     pub tag_groups: Vec<TagGroup>,
     pub screenshots: Vec<String>,
     pub parent_collections: Vec<ParentCollection>,
+    pub required_items: Vec<RequiredItem>,
 }
 
 impl PageScrape {
@@ -1870,6 +1887,7 @@ impl PageScrape {
             && self.tag_groups.is_empty()
             && self.screenshots.is_empty()
             && self.parent_collections.is_empty()
+            && self.required_items.is_empty()
     }
 }
 
@@ -1986,6 +2004,132 @@ fn parse_parent_collections(html: &str) -> Vec<ParentCollection> {
     out
 }
 
+/// 「必需物品」区块（Required items）。
+///
+/// 真实页面有两种写法，都要认：
+/// ```html
+/// <!-- 现在这份（2026-11）：名字直接写在 requiredItem 里，链接包在外层 -->
+/// <div class="requiredItemsContainer" id="RequiredItems">
+///   <a href=".../filedetails/?id=3558049615">
+///     <div class="requiredItem">NekoShaders &amp; L4N</div>
+///   </a>
+/// </div>
+///
+/// <!-- 旧写法：链接和图都在 requiredItem 内部 -->
+/// <div class="requiredItem">
+///   <a href=".../filedetails/?id=3558049615">
+///     <img src="..."> <div class="requiredItemTitle">NekoShaders &amp; L4N</div>
+///   </a>
+/// </div>
+/// ```
+/// 只在容器里找：页面别处（相关物品 / 合集）也有 `filedetails/?id=`，
+/// 全文扫会把整页的推荐都算成依赖。
+fn parse_required_items(html: &str) -> Vec<RequiredItem> {
+    let Some(start) = html
+        .find("class=\"requiredItemsContainer\"")
+        .or_else(|| html.find("id=\"RequiredItems\""))
+        .or_else(|| html.find("id=\"requiredItems\""))
+    else {
+        return Vec::new();
+    };
+    // 容器后面跟着别的区块，没必要扫完整页；给个上限，结构变了也不至于太慢。
+    // 上限必须回退到字符边界，否则中文页面里按字节切会 panic。
+    let mut end = html.len().min(start + 40_000);
+    while end > start && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let region = &html[start..end];
+    const MARK: &str = "class=\"requiredItem\"";
+    let mut out: Vec<RequiredItem> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = region[pos..].find(MARK) {
+        let at = pos + rel;
+        let end = region[at + MARK.len()..]
+            .find(MARK)
+            .map(|e| at + MARK.len() + e)
+            .unwrap_or(region.len());
+        let block = &region[at..end];
+        pos = end.max(at + MARK.len());
+
+        // 只在这一项自己的范围里找 id / 封面。
+        //
+        // block 一直切到下一项（或者容器末尾 40KB），里面还塞着「创建者」等区块：
+        // 往里找 `filedetails/?id=` 会抓到后面某个无关链接（真实踩过：依赖 id 变成
+        // 作者主页的 id、封面变成作者头像）。所以先按 `</a>`（新页面把链接包在外面）
+        // 或第一个 `</div>`（旧页面）把这一项裁出来。
+        let item_end = block
+            .find("</a>")
+            .map(|i| i + 4)
+            .or_else(|| block.find("</div>").map(|i| i + 6))
+            .unwrap_or(block.len().min(600));
+        let item = &block[..item_end];
+
+        // id 有两种位置：新页面把 <a> 包在 requiredItem 外面（在前文），
+        // 旧页面把 <a> 放在 requiredItem 里面。先在项内找，找不到再往前回看。
+        // 往前回看只取最近的一个 —— 每一项的 <a> 就紧贴着自己的 requiredItem。
+        let take_id = |text: &str, at: usize| -> Option<String> {
+            let digits: String = text[at + "filedetails/?id=".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if digits.is_empty() {
+                None
+            } else {
+                Some(digits)
+            }
+        };
+        let id = item
+            .find("filedetails/?id=")
+            .and_then(|i| take_id(item, i))
+            .or_else(|| {
+                region[..at]
+                    .rfind("filedetails/?id=")
+                    .and_then(|i| take_id(&region[..at], i))
+            });
+        let Some(id) = id else {
+            continue;
+        };
+        // 标题：新页面直接写在 requiredItem 里（`<div class="requiredItem">名字</div>`），
+        // 旧页面才有 `requiredItemTitle` 这层。两种都试，文本统一过一遍实体解码。
+        let title = extract_div_text(block, "requiredItemTitle")
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                let body = &block[MARK.len()..];
+                let from = body.find('>')? + 1;
+                let to = body[from..].find("</div>")? + from;
+                let text = html_to_text(&body[from..to]);
+                let text = text.trim();
+                if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                }
+            })
+            .unwrap_or_default();
+        if title.is_empty() {
+            continue;
+        }
+        // 项内第一张图就是这一项的封面（`requiredItemImage` 的 img）；新版页面没有图
+        let preview_url = item.find("<img").and_then(|i| {
+            let seg = &item[i..];
+            let src = seg.find("src=\"")? + 5;
+            let rest = &seg[src..];
+            let e = rest.find('"')?;
+            Some(rest[..e].to_string())
+        });
+        if out.iter().any(|r| r.id == id) {
+            continue;
+        }
+        out.push(RequiredItem {
+            id,
+            title,
+            preview_url,
+        });
+    }
+    out
+}
+
 /// 从工坊网页 HTML 里抠中文标题/简介、星级、评价数和 tag 分组。
 ///
 /// 必须走代理：国内直连 steamcommunity.com 不通。失败一律返回 `None`，不影响主流程。
@@ -2043,6 +2187,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     let tag_groups = parse_tag_groups(&html);
     let screenshots = parse_screenshots(&html);
     let parent_collections = parse_parent_collections(&html);
+    let required_items = parse_required_items(&html);
     let author_name = parse_creator_name(&html);
     let author_id = parse_creator_id(&html);
     let page = PageScrape {
@@ -2056,6 +2201,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         tag_groups,
         screenshots,
         parent_collections,
+        required_items,
     };
     if page.is_empty() {
         crate::logs::warn(
@@ -2577,6 +2723,7 @@ pub fn item_from_detail(
         cn_description_segments: Vec::new(),
         screenshots: Vec::new(),
         parent_collections: Vec::new(),
+        required_items: Vec::new(),
         page_ok: false,
     }
 }
@@ -5725,6 +5872,89 @@ mod tests {
     #[test]
     fn html_to_text_strips_tags_and_entities() {
         assert_eq!(html_to_text("A &amp; B<br/>C <div>x</div>"), "A & B\nC x");
+    }
+
+    /// 「必需物品」：只认 requiredItems 容器里的项，别把页面别处（相关物品 / 合集）
+    /// 的 `filedetails/?id=` 一并算成依赖；标题里的实体要解码。
+    #[test]
+    fn parses_required_items_inside_its_container() {
+        let html = r#"
+<div class="someRecommendation">
+  <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=9999999999">推荐物品</a>
+</div>
+<div class="requiredItemsContainer" id="requiredItems">
+  <div class="requiredItem">
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3558049615">
+      <div class="requiredItemImage"><img src="https://images.steamusercontent.com/ugc/1/thumb.jpg"></div>
+      <div class="requiredItemTitle">NekoShaders &amp; L4N</div>
+    </a>
+  </div>
+  <div class="requiredItem">
+    <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=2927231410">
+      <div class="requiredItemTitle">Silent Hill 1</div>
+    </a>
+  </div>
+</div>
+<div class="workshopItemDescription">正文里的 <a href=".../?id=123">链接</a></div>
+"#;
+        let items = parse_required_items(html);
+        assert_eq!(items.len(), 2, "只该有容器里的两条：{items:?}");
+        assert_eq!(items[0].id, "3558049615");
+        assert_eq!(items[0].title, "NekoShaders & L4N");
+        assert!(items[0]
+            .preview_url
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with("thumb.jpg"));
+        assert_eq!(items[1].id, "2927231410");
+        assert_eq!(items[1].title, "Silent Hill 1");
+        assert!(items[1].preview_url.is_none(), "没有图时不该编一个");
+    }
+
+    /// 页面没有「必需物品」区块时返回空数组，不能把整页的 id 都当依赖。
+    #[test]
+    fn required_items_empty_without_container() {
+        let html = r#"<div class="workshopItemDescription">没有依赖</div>"#;
+        assert!(parse_required_items(html).is_empty());
+    }
+
+    /// 2026-11 抓下来的真实结构：名字直接写在 `requiredItem` 里、`<a>` 包在外面，
+    /// 容器 id 是大写的 `RequiredItems`。
+    ///
+    /// 之前按小写 `id="requiredItems"` + `requiredItemTitle` 去找：容器靠 class 兜住了，
+    /// 标题却永远取不到 → 详情页的「必需物品」一直是空的（用户：没有解析出必需物品）。
+    #[test]
+    fn parses_required_items_in_current_markup() {
+        let html = r#"
+<div id="rightContents">
+  <div class="panel">
+    <div class="rightSectionTopTitle condensed">必需物品</div>
+    <div class="requiredItemsContainer" id="RequiredItems">
+      <a href="https://steamcommunity.com/workshop/filedetails/?id=3558049615" target="_blank" data-subscribed="0">
+        <div class="requiredItem">
+         NekoShaders &amp; L4N                 </div>
+      </a>
+    </div>
+  </div>
+  <!-- 紧跟其后的「创建者」区块：这里也有 filedetails 链接和头像 -->
+  <div class="panel">
+    <div class="creatorsBlock">
+      <a class="friendBlockLinkOverlay" href="https://steamcommunity.com/id/Starfelll"></a>
+      <div class="playerAvatar"><img src="https://avatars.akamai.steamstatic.com/a37d5afad109ece01391e71700dc8f1b04033c31_medium.jpg"></div>
+      <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=3598554549">别的物品</a>
+    </div>
+  </div>
+</div>
+"#;
+        let items = parse_required_items(html);
+        assert_eq!(items.len(), 1, "没解析出依赖：{items:?}");
+        assert_eq!(items[0].id, "3558049615", "抓到了后面区块的 id");
+        assert_eq!(items[0].title, "NekoShaders & L4N");
+        assert!(
+            items[0].preview_url.is_none(),
+            "把作者头像当成了依赖封面：{:?}",
+            items[0].preview_url
+        );
     }
 
     /// 工坊页右栏：星级图 + 评价条数。数字要从图片名与「2,402 个评价」里取干净。

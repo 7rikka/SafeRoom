@@ -562,6 +562,14 @@ const demoWorkshopItem: WorkshopItem = {
   parentCollections: [
     { id: "2927240371", title: "Silent Hill 1 for L4D2", itemCount: 4, rating: 5 },
   ],
+  // 演示「必需物品」：浏览器模式下能看到那块提醒卡片
+  requiredItems: [
+    {
+      id: "3558049615",
+      title: "NekoShaders & L4N",
+      previewUrl: null,
+    },
+  ],
 };
 
 /** 演示合集：浏览器模式下贴 2927240371 就能看到合集长什么样 */

@@ -361,6 +361,14 @@ function isLiveTask(t: DownloadTask): boolean {
   return t.filesPresent !== false;
 }
 
+/**
+ * 「连同依赖一起下载」默认勾上。
+ *
+ * 必需物品是工具包 / 前置材质，少一件装上去就是黑紫格子或报错；
+ * 默认勾选让小白的路径也能走通，不想多下的自己取消。
+ */
+const withDeps = ref(true);
+
 /** 当前物品在下载队列里的那条任务 */
 const task = computed(() => {
   const found = tasks.value.find((t) => t.workshopId === item.value?.id) ?? null;
@@ -644,6 +652,11 @@ function openCollection(id: string) {
   void resolve(`https://steamcommunity.com/workshop/filedetails/?id=${id}`);
 }
 
+/** 「必需物品」点一下：当成普通物品链接解析，详情页会切到那一件 */
+function openRequired(id: string) {
+  void resolve(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`);
+}
+
 
 const samples = [
   { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=3830961032", label: "id=3830961032" },
@@ -709,10 +722,22 @@ async function enqueue() {
     title: target.title,
     thumb: target.previewUrl,
   });
-  if (added) {
-    // 详情页里的「已在库中」提示刷新一下（下载完成后列表也会自己刷）
-    setTimeout(() => void refresh(targetLib.value ?? undefined), 1200);
+  if (!added) return;
+
+  // 必需物品一起入队：少一件前置，装上去就是黑紫格子 / 直接报错
+  const deps = withDeps.value ? (target.requiredItems ?? []) : [];
+  let depAdded = 0;
+  for (const dep of deps) {
+    const already = tasks.value.some((t) => t.workshopId === dep.id && isLiveTask(t));
+    if (already) continue;
+    if (await add({ workshopId: dep.id, libraryId, title: dep.title, thumb: dep.previewUrl })) {
+      depAdded += 1;
+    }
   }
+  if (depAdded) toast.success(`已连同 ${depAdded} 个依赖一起加入下载队列`);
+
+  // 详情页里的「已在库中」提示刷新一下（下载完成后列表也会自己刷）
+  setTimeout(() => void refresh(targetLib.value ?? undefined), 1200);
 }
 
 /* ---------------- 合集 ---------------- */
@@ -1119,6 +1144,39 @@ function openInSteam(id: string) {
       </div>
 
       <div class="item-rest">
+        <!-- 必需物品：作者标了「先有这些才能用」。有些依赖本身不是 VPK（工具包 zip），
+             下载完也不会出现在 MOD 列表里，所以这里要显式列出来 -->
+        <div v-if="item.requiredItems?.length" class="requires">
+          <div class="requires-head">
+            <Icon name="alert" :size="13" />
+            <span>必需物品 · 先装上这 {{ item.requiredItems.length }} 件</span>
+            <label class="requires-toggle" title="下载这个 MOD 时把这几个依赖一起加进队列">
+              <input v-model="withDeps" type="checkbox" />
+              连同依赖一起下载
+            </label>
+          </div>
+          <div class="require-list">
+            <button
+              v-for="r in item.requiredItems"
+              :key="r.id"
+              class="require"
+              :title="`在工坊里打开「${r.title}」（#${r.id}）`"
+              @click="openRequired(r.id)"
+            >
+              <img
+                v-if="r.previewUrl"
+                class="require-thumb"
+                :src="r.previewUrl"
+                alt=""
+                loading="lazy"
+              />
+              <span class="require-name">{{ r.title }}</span>
+              <span class="require-id mono">#{{ r.id }}</span>
+              <span class="require-go">打开 ›</span>
+            </button>
+          </div>
+        </div>
+
         <!-- 所属合集：网页底部「在 N 个合集中」那块，点一下直接解析过去 -->
         <div v-if="item.parentCollections.length" class="parents">
           <div class="parents-head">
@@ -2057,6 +2115,92 @@ function openInSteam(id: string) {
 }
 
 /* ---------- 所属合集 / 全部字段 ---------- */
+
+/* 必需物品：用提醒色边框，和下面「所属合集」区分开（那块是补充信息，这块缺了会出问题） */
+.requires {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+}
+
+.requires-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--warn-text);
+}
+
+/* 复选框推到右上角，跟标题同一行 */
+.requires-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-weight: 500;
+  color: var(--text-2);
+  cursor: pointer;
+  user-select: none;
+}
+
+.requires-toggle input {
+  width: 13px;
+  height: 13px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.require-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.require {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+
+.require:hover {
+  border-color: var(--accent-line);
+}
+
+.require-thumb {
+  width: 28px;
+  height: 28px;
+  border-radius: 5px;
+  object-fit: cover;
+  flex: none;
+}
+
+.require-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.require-id,
+.require-go {
+  font-size: 10.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
 
 .parents {
   margin-top: 14px;
