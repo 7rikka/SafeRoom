@@ -9,6 +9,13 @@ import { formatBytes } from "@/utils";
 const props = defineProps<{
   entry: VpkEntryView | null;
   loading: boolean;
+  /**
+   * 嵌在页面里当预览面板，而不是从右边滑出抽屉。
+   *
+   * 工具箱的 VPK 页右侧本来就空着，点开一个文件再盖住半屏既不必要、也挡住结构树；
+   * 这里只换外层容器和位置，内容渲染完全一样。
+   */
+  inline?: boolean;
 }>();
 
 const emit = defineEmits<{ close: [] }>();
@@ -113,10 +120,14 @@ async function copy() {
 </script>
 
 <template>
-  <div v-if="entry || loading" class="mask" @click="emit('close')" />
-  <transition name="slide">
-    <aside v-if="entry || loading" class="drawer" role="dialog">
-      <header class="head">
+  <div v-if="!inline && (entry || loading)" class="mask" @click="emit('close')" />
+  <transition :name="inline ? 'inline' : 'slide'">
+    <aside
+      v-if="entry || loading"
+      :class="inline ? 'preview-inline' : 'drawer'"
+      :role="inline ? undefined : 'dialog'"
+    >
+      <header v-if="!inline" class="head">
         <div class="title">
           <Icon name="file" :size="15" />
           <strong class="mono">{{ fileName }}</strong>
@@ -257,6 +268,37 @@ async function copy() {
   gap: 10px;
   padding: 13px 14px;
   border-bottom: 1px solid var(--border);
+}
+
+/* 嵌在页面里的预览：没有遮罩、不占整屏，跟着卡片排 */
+.preview-inline {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-height: 0;
+  background: transparent;
+}
+
+.preview-inline .body {
+  flex: none;
+  overflow: visible;
+  padding: 0;
+}
+
+.preview-inline .foot {
+  margin-top: 10px;
+  padding: 10px 0 0;
+  border-top: none;
+}
+
+.inline-enter-active,
+.inline-leave-active {
+  transition: opacity 0.14s ease;
+}
+
+.inline-enter-from,
+.inline-leave-to {
+  opacity: 0;
 }
 
 .title {

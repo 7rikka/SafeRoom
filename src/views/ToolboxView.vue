@@ -16,6 +16,7 @@ import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import SteamIdTool from "@/components/SteamIdTool.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
+import VtfInlinePreview from "@/components/VtfInlinePreview.vue";
 import VtfInspector from "@/components/VtfInspector.vue";
 import type {
   ServerBlockRule,
@@ -1168,7 +1169,13 @@ const packOut = ref("");
 const vpkEntry = ref<VpkEntryView | null>(null);
 const vpkEntryLoading = ref(false);
 
-/** 点树里的文件：读出内容给右侧抽屉（addoninfo.txt 会解析成键值表） */
+/** 点树里的文件：内容读到右侧的预览面板（addoninfo.txt 会解析成键值表） */
+/** 右侧预览区里正在看的 .vtf（不在抽屉里，也不跳页签） */
+const inlineVtfPath = ref<string | null>(null);
+const showingVtf = computed(() => !!inlineVtfPath.value);
+/** 结构树高亮：普通文件看 vpkEntry，.vtf 看它自己的那条 */
+const activePath = computed(() => vpkEntry.value?.path ?? inlineVtfPath.value ?? "");
+
 async function openEntry(node: VpkTreeNode) {
   if (node.kind === "dir") {
     toggle(node.path);
@@ -1176,13 +1183,16 @@ async function openEntry(node: VpkTreeNode) {
   }
   if (!vpk.value) return;
 
-  // .vtf 不弹抽屉：直接切到「VTF 解析」，把这张贴图从头到脚拆开看
+  // .vtf 在右侧预览区里拆：不再跳到「VTF 解析」页签，也不用回头再找回这个包
   if (/\.vtf$/i.test(node.path)) {
+    vpkEntryLoading.value = false;
+    vpkEntry.value = null;
+    inlineVtfPath.value = node.path;
     vtfSource.value = { kind: "vpk", vpk: vpk.value.path, entry: node.path };
-    tab.value = "vtf";
     return;
   }
 
+  inlineVtfPath.value = null;
   vpkEntryLoading.value = true;
   vpkEntry.value = null;
   try {
@@ -1195,9 +1205,16 @@ async function openEntry(node: VpkTreeNode) {
   }
 }
 
+/** 预览区里只画图，想看 mip / 帧 / 标志位就去 VTF 解析页（vtfSource 已经带过去了） */
+function openVtfTab() {
+  if (!showingVtf.value) return;
+  tab.value = "vtf";
+}
+
 function closeEntry() {
   vpkEntry.value = null;
   vpkEntryLoading.value = false;
+  inlineVtfPath.value = null;
 }
 
 /** 结构树每行的图标：图片 / 音效能预览，先在这里给出提示，不用点开才知道 */
@@ -3077,7 +3094,7 @@ function copyXhairAutoexec() {
                 :class="{
                   file: row.node.kind === 'file',
                   expandable: row.expandable,
-                  active: vpkEntry?.path === row.node.path,
+                  active: activePath === row.node.path,
                 }"
                 :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
                 :title="row.node.kind === 'file' ? '点击查看内容' : ''"
@@ -3101,47 +3118,84 @@ function copyXhairAutoexec() {
 
             <p class="note">
               点文件名看内容：<code class="mono">addoninfo.txt</code> 这类键值文件会解析成表格，
-              图片直接显示、音效直接播放，
-              <code class="mono">.vtf</code> 切到「VTF 解析」看头部字段。
+              图片直接显示、音效直接播放，<code class="mono">.vtf</code> 在右侧预览区里拆开看。
             </p>
           </template>
         </div>
 
-        <div class="card panel">
-          <div class="panel-head">
-            <h2>封包</h2>
-          </div>
-          <p class="note">
-            把一个目录打成单文件 vpk（v1，数据内嵌）。适合把散装材质、音效塞进
-            <code class="mono">addons</code>，游戏只认 vpk，不认散文件。
-          </p>
+        <div class="vpk-side">
+          <div class="card panel">
+            <div class="panel-head">
+              <h2>封包</h2>
+            </div>
+            <p class="note">
+              把一个目录打成单文件 vpk（v1，数据内嵌）。适合把散装材质、音效塞进
+              <code class="mono">addons</code>，游戏只认 vpk，不认散文件。
+            </p>
 
-          <div class="field">
-            <label class="label">源目录</label>
-            <div class="path-row">
-              <input v-model="packDir" class="input mono" placeholder="例如 D:\my_mod" />
-              <button class="btn btn-ghost btn-sm" @click="pickPackDir">选择</button>
+            <div class="field">
+              <label class="label">源目录</label>
+              <div class="path-row">
+                <input v-model="packDir" class="input mono" placeholder="例如 D:\my_mod" />
+                <button class="btn btn-ghost btn-sm" @click="pickPackDir">选择</button>
+              </div>
+            </div>
+            <div class="field">
+              <label class="label">输出 VPK</label>
+              <input v-model="packOut" class="input mono" placeholder="D:\my_mod\my_mod.vpk" />
+            </div>
+
+            <button class="btn btn-primary build" :disabled="vpkBusy === 'pack'" @click="packVpk">
+              <Icon name="package" :size="15" />
+              {{ vpkBusy === "pack" ? "封包中…" : "开始封包" }}
+            </button>
+
+            <p class="note">
+              提示：目录里可以放 <code class="mono">materials/</code>、
+              <code class="mono">models/</code>、<code class="mono">scripts/addoninfo.txt</code>
+              等 Valve 标准结构，封出来的包会被 MOD 库正常识别。
+            </p>
+          </div>
+
+          <!-- 预览：点结构树里的文件就在这里显示，不再盖一层抽屉 -->
+          <div class="card panel preview-panel">
+            <div class="panel-head">
+              <h2>预览</h2>
+              <div class="head-actions">
+                <span v-if="activePath" class="preview-path mono" :title="activePath">
+                  {{ activePath }}
+                </span>
+                <button
+                  v-if="showingVtf"
+                  class="btn btn-ghost btn-sm"
+                  title="mip、帧、缩放、标志位这些细活在「VTF 解析」页里做"
+                  @click="openVtfTab"
+                >
+                  <Icon name="external" :size="13" /> VTF 解析
+                </button>
+                <button class="btn btn-ghost btn-sm" :disabled="!activePath" @click="closeEntry">
+                  <Icon name="x" :size="13" /> 清空
+                </button>
+              </div>
+            </div>
+
+            <VtfInlinePreview v-if="showingVtf" :source="vtfSource" />
+            <VpkFileDrawer
+              v-else
+              inline
+              :entry="vpkEntry"
+              :loading="vpkEntryLoading"
+              @close="closeEntry"
+            />
+
+            <div v-if="!showingVtf && !vpkEntry && !vpkEntryLoading" class="empty-mini">
+              <Icon name="file" :size="22" />
+              <p>左边点一个文件看内容</p>
+              <span class="faint">图片、音效、addoninfo.txt、.vtf 都在这里预览</span>
             </div>
           </div>
-          <div class="field">
-            <label class="label">输出 VPK</label>
-            <input v-model="packOut" class="input mono" placeholder="D:\my_mod\my_mod.vpk" />
-          </div>
-
-          <button class="btn btn-primary build" :disabled="vpkBusy === 'pack'" @click="packVpk">
-            <Icon name="package" :size="15" />
-            {{ vpkBusy === "pack" ? "封包中…" : "开始封包" }}
-          </button>
-
-          <p class="note">
-            提示：目录里可以放 <code class="mono">materials/</code>、
-            <code class="mono">models/</code>、<code class="mono">scripts/addoninfo.txt</code>
-            等 Valve 标准结构，封出来的包会被 MOD 库正常识别。
-          </p>
         </div>
       </div>
-
-      <VpkFileDrawer :entry="vpkEntry" :loading="vpkEntryLoading" @close="closeEntry" />
     </div>
 
     <!-- ================= VTF 解析 ================= -->
@@ -3819,6 +3873,33 @@ function copyXhairAutoexec() {
   grid-template-columns: minmax(280px, 1.15fr) minmax(280px, 0.85fr);
   gap: 14px;
   align-items: start;
+}
+
+/* 右栏：封包 + 预览上下排，预览吃掉剩下的高度 */
+.vpk-side {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.preview-panel {
+  min-height: 240px;
+}
+
+/* 预览标题栏里的完整路径：太长就省略，别把「清空」挤下去 */
+.preview-path {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+/* VtfInspector 本来是按整页排的，塞进预览卡里要收掉它自己的间距 */
+.preview-panel :deep(.vtf-pane) {
+  gap: 10px;
 }
 
 .panel {
