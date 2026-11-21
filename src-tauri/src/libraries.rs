@@ -143,12 +143,18 @@ impl EnabledSet {
     /// 把一份清单整份应用下去：`order` 里的启用且排在前面，`all` 里其余的都关掉。
     ///
     /// 游戏库落 `addonlist.txt`（游戏按这个顺序加载），自建库落 `.saferoom/state.json`。
-    /// 返回（启用数, 关闭数）。
-    pub fn apply_preset(&mut self, order: &[String], all: &[String]) -> AppResult<(usize, usize)> {
+    pub fn apply_preset(&mut self, order: &[String], all: &[String]) -> AppResult<PresetOutcome> {
         let wanted: std::collections::HashSet<String> = order
             .iter()
             .map(|name| name.replace('\\', "/").to_ascii_lowercase())
             .collect();
+
+        // 先把文件已经不在 addons 里的死条目清掉：它们永远不会生效，留着只会让
+        // 「启用 N 个」和文件里那串数字对不上（回读校验更会因为「总条数够多」误判成功）。
+        let pruned = match self {
+            Self::Game(list) => list.prune_missing(all).len(),
+            Self::Folder(_) => 0,
+        };
 
         let mut enabled = 0usize;
         for name in order {
@@ -170,7 +176,11 @@ impl EnabledSet {
             Self::Folder(_) => {}
         }
         self.save()?;
-        Ok((enabled, disabled))
+        Ok(PresetOutcome {
+            enabled,
+            disabled,
+            pruned,
+        })
     }
 
     /// 整库顺序写进游戏库的 addonlist.txt（缺的条目补上）。自建库没有这个文件。
@@ -216,6 +226,60 @@ impl EnabledSet {
     }
 }
 
+/// 推送完把「清单顺序」写进游戏的 `addonlist.txt`，顺手清掉失效条目。
+///
+/// 以前推送只有 `enable_in_game()` 的单条 append：条目第一次出现时追加到文件末尾，
+/// 之后再怎么调清单顺序都不会动它（`set` 发现值没变就返回 false，压根不写盘）。
+/// 结果就是「清单里排 #2，游戏里排最后」——加载顺序这个功能形同虚设。
+/// 返回（文件里的条目总数, 清掉的失效条目数）。
+pub fn sync_game_addonlist(game_dir: &Path, order: &[String]) -> AppResult<(usize, usize)> {
+    let addons_dir = game_dir.join("left4dead2").join("addons");
+    let l4d2_dir = addons_dir
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| AppError::other("游戏目录结构异常，找不到 left4dead2"))?;
+    let mut list = AddonList::load(&l4d2_dir)?;
+
+    // 以磁盘上真实存在的 vpk 为准（含 workshop/ 子目录），不认别的来源
+    let existing: Vec<String> = crate::l4d2::addons::list_vpks(&addons_dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let pruned = list.prune_missing(&existing).len();
+    list.sync_order(order);
+    list.save()?;
+    Ok((list.entries().len(), pruned))
+}
+
+/// 游戏 `addonlist.txt` 的当前只读状态（不管当前打开的是哪个库）。
+///
+/// 设置里的「锁定 addonlist」是给游戏看的：游戏退出时会整份重写这个文件，
+/// 不锁的话辛苦调的顺序下次进游戏就散了。自建库也要能查，所以单独留一条。
+pub fn game_addonlist_locked(game_dir: &Path) -> bool {
+    let path = game_dir
+        .join("left4dead2")
+        .join(crate::l4d2::addonlist::ADDONLIST_FILE);
+    std::fs::metadata(&path)
+        .map(|meta| meta.permissions().readonly())
+        .unwrap_or(false)
+}
+
+/// 直接给游戏那份 `addonlist.txt` 上 / 解只读。
+///
+/// 以前只有游戏库能锁（`EnabledSet::lock_addonlist` 对自建库直接返回 Ok），
+/// 于是「设置里开着锁、文件却是可写的」——自建库用户永远等不到那层保护。
+pub fn set_game_addonlist_lock(game_dir: &Path, on: bool) -> AppResult<()> {
+    let l4d2_dir = game_dir.join("left4dead2");
+    if !l4d2_dir
+        .join(crate::l4d2::addonlist::ADDONLIST_FILE)
+        .exists()
+    {
+        // 还没生成：等游戏启动过一次再说，别为此把设置页的开关报成错误
+        return Ok(());
+    }
+    AddonList::load(&l4d2_dir)?.lock(on)
+}
+
 /// `addonlist.txt` 的回读结果。
 #[derive(Debug, Clone, Copy)]
 pub struct AddonListReceipt {
@@ -223,6 +287,17 @@ pub struct AddonListReceipt {
     pub entries: usize,
     /// 其中启用（标记为 "1"）的条数
     pub enabled: usize,
+}
+
+/// 应用一份清单之后的结果。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PresetOutcome {
+    /// 清单里真正启用上的条数
+    pub enabled: usize,
+    /// 为了让清单成为「独立的一份」而关掉的库内其它 MOD 数
+    pub disabled: usize,
+    /// 顺手清掉的失效条目数（文件已经不在 addons 里）
+    pub pruned: usize,
 }
 
 impl EnabledSource for EnabledSet {

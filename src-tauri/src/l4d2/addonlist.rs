@@ -198,6 +198,27 @@ impl AddonList {
         self.entries.len()
     }
 
+    /// 清掉「文件已经不在了」的条目，返回被删掉的名字。
+    ///
+    /// 游戏只认 `addons/` 里真实存在的 vpk，这些条目不生效，但会在文件里越堆越多：
+    /// 装过又删掉的 MOD、Steam 云同步回来的别人家的 addonlist，都会留下来。
+    /// 于是出现「只启用 6 个 vpk、文件里却有 93 条全写着 1」这种看不懂的场面，
+    /// 回读校验也会因为「启用条数够多」而误判成功。
+    pub fn prune_missing(&mut self, existing: &[String]) -> Vec<String> {
+        let alive: std::collections::HashSet<String> =
+            existing.iter().map(|name| normalize_key(name)).collect();
+        let mut removed = Vec::new();
+        self.entries.retain(|entry| {
+            if alive.contains(&entry.key) {
+                true
+            } else {
+                removed.push(entry.name.clone());
+                false
+            }
+        });
+        removed
+    }
+
     /// 删掉某条目（删除 MOD 时调用），返回是否真的删了。
     pub fn remove(&mut self, name: &str) -> bool {
         let key = normalize_key(name);
@@ -332,6 +353,34 @@ mod tests {
         let reloaded = AddonList::load(&dir).unwrap();
         assert_eq!(reloaded.get("a.vpk"), Some(false));
         assert_eq!(reloaded.get("b.vpk"), Some(true));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 文件里堆着装过又删掉的条目：按磁盘上真实存在的 vpk 清一遍。
+    ///
+    /// 现实里用户的 addonlist 有 93 条、addons 里只有 6 个 vpk，
+    /// 界面上「启用 6 个」和文件里 93 条全写 `1` 对不上，就是这么来的。
+    #[test]
+    fn prune_missing_keeps_only_existing_files() {
+        let dir = std::env::temp_dir().join("l4d2_addonlist_prune_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(ADDONLIST_FILE);
+        std::fs::write(
+            &path,
+            "\"AddonList\"\n{\n\t\"a.vpk\"\t\"1\"\n\t\"gone.vpk\"\t\"1\"\n\t\"workshop\\b.vpk\"\t\"1\"\n}\n",
+        )
+        .unwrap();
+
+        let mut list = AddonList::load(&dir).unwrap();
+        let removed = list.prune_missing(&["a.vpk".to_string(), "workshop/b.vpk".to_string()]);
+        assert_eq!(removed, vec!["gone.vpk".to_string()]);
+        assert_eq!(list.entries().len(), 2);
+
+        list.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("gone.vpk"), "失效条目没清掉: {text}");
+        assert!(text.contains("workshop\\b.vpk"), "正常条目被误删: {text}");
 
         std::fs::remove_dir_all(&dir).ok();
     }

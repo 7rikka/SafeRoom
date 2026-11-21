@@ -772,6 +772,10 @@ pub fn addonlist_lock_set(
     let ctx = libraries::open(&settings, library_id.as_deref())?;
     if ctx.is_game() {
         ctx.enabled.lock_addonlist(lock)?;
+    } else if let Some(game_dir) = settings.game_dir.as_deref() {
+        // 自建库里也要管游戏那份：这个开关是给游戏看的，跟当前打开哪个库无关，
+        // 以前对自建库直接跳过，于是「设置里锁着、文件却可写」。
+        libraries::set_game_addonlist_lock(std::path::Path::new(game_dir), lock)?;
     }
     state.mutate_settings(|s| s.addonlist_lock = lock)?;
     Ok(lock)
@@ -807,6 +811,11 @@ pub struct ApplyListResult {
     pub addonlist_ok: Option<bool>,
     /// 回读失败 / 条数不符时的说明，成功时是 None
     pub addonlist_note: Option<String>,
+    /// 这次顺手清掉的失效条目数（文件已经不在 addons 里的那些）。
+    ///
+    /// 老 addonlist 里会堆着装过又删掉的 MOD：条目还在、文件早没了。它们对游戏没影响，
+    /// 但会让「只启用 6 个」和文件里 93 条全写 1 自相矛盾，所以应用清单时一并清掉。
+    pub addonlist_pruned: usize,
     /// 推送前对游戏 addons 的体检结果（没推送 / 没配游戏目录时是 None）。
     ///
     /// `foreign` 非空代表这次**没有推送**：addons 里有不属于本库的文件，
@@ -954,6 +963,8 @@ pub async fn list_apply_push(
 
         let mut pushed = 0usize;
         let mut push_failed = 0usize;
+        // 本次真正装进 addons 的文件（按清单顺序），推送完要拿它重写 addonlist 的顺序
+        let mut pushed_names: Vec<String> = Vec::new();
         // 实际用了什么方式 + 回退原因：跨卷硬链接会自动退成复制，
         // 只报「设置里选的方式」会让用户以为跨卷硬链接成功了
         let mut mode_counts: std::collections::BTreeMap<String, usize> =
@@ -983,6 +994,7 @@ pub async fn list_apply_push(
                     match outcome {
                         Ok(install) => {
                             pushed += 1;
+                            pushed_names.push(install.file_name.clone());
                             note_install(install);
                         }
                         Err(err) => {
@@ -1018,6 +1030,7 @@ pub async fn list_apply_push(
                     match (&installed, failed) {
                         (Some(result), None) => {
                             pushed += 1;
+                            pushed_names.push(result.file_name.clone());
                             note_install(result);
                         }
                         (_, Some(err)) => {
@@ -1034,33 +1047,66 @@ pub async fn list_apply_push(
 
         emit("apply", order.len(), None, bytes_total);
 
-        let (enabled, disabled) = ctx.enabled.apply_preset(&order, &all)?;
+        let outcome = ctx.enabled.apply_preset(&order, &all)?;
         let mut store = ctx.order_store();
         store.reorder(&order);
         store.save()?;
 
+        // 推送进游戏的那批文件：把清单顺序写进**游戏**的 addonlist.txt。
+        // 以前只有 `enable_in_game()` 逐条 append —— 条目第一次出现就钉在文件末尾，
+        // 之后再调清单顺序都不写盘（值没变 → 不 save），清单里排 #2 的游戏里排最后。
+        let mut pruned = outcome.pruned;
+        let mut game_written: Option<usize> = None;
+        if push && !pushed_names.is_empty() {
+            if let Some(game_dir) = settings.game_dir.as_deref() {
+                match libraries::sync_game_addonlist(std::path::Path::new(game_dir), &pushed_names) {
+                    Ok((entries, removed)) => {
+                        pruned += removed;
+                        game_written = Some(entries);
+                        // 写完之后按设置上锁：游戏退出时会整份重写 addonlist，
+                        // 不锁的话刚写进去的顺序下次进游戏就散了。
+                        if lock {
+                            if let Err(err) =
+                                libraries::set_game_addonlist_lock(std::path::Path::new(game_dir), true)
+                            {
+                                logs::warn("library", format!("锁定 addonlist.txt 失败：{err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        logs::warn("library", format!("写游戏 addonlist.txt 失败：{err}"));
+                    }
+                }
+            }
+        }
+
         // 写完立刻回读一次：`save()` 返回 Ok 不代表内容落地了（游戏独占、只读、
         // 安全软件拦写都可能让它悄悄失败）。用户要的「最后写入成功没有」就是这一步。
         let (addonlist_entries, addonlist_ok, addonlist_note) =
-            match ctx.enabled.verify_addonlist() {
-                Ok(Some(receipt)) => {
-                    if receipt.enabled >= enabled {
-                        (Some(receipt.enabled), Some(true), None)
-                    } else {
-                        let note = format!(
+            if let Some(entries) = game_written {
+                // 自建库推送到游戏：刚才是我们自己写的游戏文件，条目数就是回读结果
+                (Some(entries), Some(true), None)
+            } else {
+                match ctx.enabled.verify_addonlist() {
+                    Ok(Some(receipt)) => {
+                        if receipt.enabled >= outcome.enabled {
+                            (Some(receipt.enabled), Some(true), None)
+                        } else {
+                            let note = format!(
                             "addonlist.txt 里只有 {} 条启用（文件共 {} 条），预期 {} 条——文件可能被游戏或安全软件占用，没能写进去",
-                            receipt.enabled, receipt.entries, enabled
+                            receipt.enabled, receipt.entries, outcome.enabled
                         );
-                        logs::warn("library", note.clone());
-                        (Some(receipt.enabled), Some(false), Some(note))
+                            logs::warn("library", note.clone());
+                            (Some(receipt.enabled), Some(false), Some(note))
+                        }
                     }
-                }
-                // 自建库：本来就没有 addonlist.txt，不算失败
-                Ok(None) => (None, None, None),
-                Err(err) => {
-                    let note = format!("addonlist.txt 回读失败：{err}");
-                    logs::warn("library", note.clone());
-                    (None, Some(false), Some(note))
+                    // 自建库：本来就没有 addonlist.txt，不算失败
+                    Ok(None) => (None, None, None),
+                    Err(err) => {
+                        let note = format!("addonlist.txt 回读失败：{err}");
+                        logs::warn("library", note.clone());
+                        (None, Some(false), Some(note))
+                    }
                 }
             };
 
@@ -1081,13 +1127,17 @@ pub async fn list_apply_push(
 
         let result = ApplyListResult {
             name: list.name.clone(),
-            enabled,
-            disabled,
+            enabled: outcome.enabled,
+            disabled: outcome.disabled,
             missing,
             path: ctx
                 .addonlist_path()
                 .map(|path| path.to_string_lossy().to_string()),
-            locked: ctx.enabled.addonlist_locked(),
+            locked: settings
+                .game_dir
+                .as_deref()
+                .map(|dir| libraries::game_addonlist_locked(std::path::Path::new(dir)))
+                .unwrap_or_else(|| ctx.enabled.addonlist_locked()),
             pushed,
             push_failed,
             push_modes: push_modes.clone(),
@@ -1095,6 +1145,7 @@ pub async fn list_apply_push(
             addonlist_entries,
             addonlist_ok,
             addonlist_note,
+            addonlist_pruned: pruned,
             sweep,
         };
 
@@ -1104,14 +1155,20 @@ pub async fn list_apply_push(
             format!(
                 "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}·实际方式 {}）· addonlist {}",
                 result.name,
-                enabled,
-                disabled,
+                outcome.enabled,
+                outcome.disabled,
                 missing,
                 pushed,
                 push_failed,
                 mode_text,
                 match addonlist_entries {
-                    Some(n) if addonlist_ok == Some(true) => format!("写入 {n} 条（回读校验通过）"),
+                    Some(n) if addonlist_ok == Some(true) => {
+                        if pruned > 0 {
+                            format!("写入 {n} 条（回读校验通过，清掉 {pruned} 条失效记录）")
+                        } else {
+                            format!("写入 {n} 条（回读校验通过）")
+                        }
+                    }
                     Some(n) => format!("只回读到 {n} 条（校验未通过）"),
                     None => "不涉及（自建库）".to_string(),
                 }

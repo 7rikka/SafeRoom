@@ -720,6 +720,13 @@ export interface ApplyListResult {
   /** 回读失败 / 条数不符时的说明 */
   addonlistNote: string | null;
   /**
+   * 这次顺手清掉的失效条目数（文件已经不在 addons 里的那些）。
+   *
+   * 老 addonlist 里会堆着装过又删掉的 MOD，留着只会让「只启用 6 个」和文件里
+   * 九十多条全写 1 自相矛盾，所以应用清单时一并清掉。
+   */
+  addonlistPruned: number;
+  /**
    * 推送前对游戏 addons 的体检结果（不推送 / 没配游戏目录时是 `null`）。
    *
    * `foreign` 非空表示这次**没有推送**：addons 里有不属于本库的文件。

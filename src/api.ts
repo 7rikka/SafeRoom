@@ -1112,6 +1112,7 @@ export const api = {
         addonlistEntries: null,
         addonlistOk: null,
         addonlistNote: null,
+        addonlistPruned: 0,
         sweep: null,
       }),
     ),

@@ -65,6 +65,8 @@ const summary = computed(() => {
   const parts = [`启用 ${res.enabled} 个`, `关闭 ${res.disabled} 个`];
   if (res.pushed) parts.push(`推送 ${res.pushed} 个进游戏`);
   if (res.missing) parts.push(`跳过缺失 ${res.missing} 个`);
+  // 老 addonlist 里堆着装过又删掉的条目，这一趟顺手清了，得说一声
+  if (res.addonlistPruned) parts.push(`清理失效记录 ${res.addonlistPruned} 条`);
   return parts.join(" · ");
 });
 
