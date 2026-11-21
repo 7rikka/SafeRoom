@@ -119,6 +119,14 @@ pub struct ConflictMod {
     pub dup: usize,
     /// 有没有拿到路径清单（读不到就是 false，不参与判定）
     pub indexed: bool,
+    /// 所属合集（`groups.json` 里的 id）。不在合集里就是 None
+    pub group_id: Option<String>,
+    /// 合集显示名
+    pub group_name: Option<String>,
+    /// 在合集里的第几个（从 1 起）——合集成员顺序就是加载顺序，界面上写 `3/4`
+    pub group_pos: Option<usize>,
+    /// 合集成员总数
+    pub group_size: Option<usize>,
 }
 
 /// 一组冲突：`winner` 先占了路径，`loser` 后来带的同一路径不生效。
@@ -647,6 +655,7 @@ async fn run(
         notes,
         started,
         &cancel,
+        &mods_dir,
     );
 
     let job = job(&app);
@@ -772,22 +781,55 @@ fn build_report(
     notes: Vec<String>,
     started: Instant,
     cancel: &Arc<AtomicBool>,
+    mods_dir: &std::path::Path,
 ) -> Option<ConflictReport> {
+    // 合集归属：关系图里要把「同属一个合集」的行连起来看，所以随报告一起带出去。
+    // 合集是虚拟的（只存在 `.saferoom/groups.json`），成员顺序就是加载顺序，
+    // 这里顺手算出「第几个 / 共几个」，界面直接写 `3/4`。
+    let groups = crate::groups::GroupStore::load(mods_dir).snapshot();
+    let group_of = |file: &str| -> (Option<String>, Option<String>, Option<usize>, Option<usize>) {
+        let Some(id) = groups.group_of(file) else {
+            return (None, None, None, None);
+        };
+        let Some(g) = groups.groups.iter().find(|g| g.id == id) else {
+            return (None, None, None, None);
+        };
+        let k = file.replace('\\', "/").to_ascii_lowercase();
+        let pos = g
+            .members
+            .iter()
+            .position(|m| m.replace('\\', "/").to_ascii_lowercase() == k)
+            .map(|i| i + 1);
+        (
+            Some(g.id.clone()),
+            Some(g.name.clone()),
+            pos,
+            Some(g.members.len()),
+        )
+    };
+
     let mut mods: Vec<ConflictMod> = metas
         .iter()
         .enumerate()
-        .map(|(i, (file, title))| ConflictMod {
-            file: file.clone(),
-            title: title.clone(),
-            rank: i + 1,
-            files: paths
-                .get(i)
-                .map(|list| list.iter().filter(|(p, _, _)| !is_per_package(p)).count())
-                .unwrap_or(0),
-            lost: 0,
-            won: 0,
-            dup: 0,
-            indexed: paths.get(i).map(|p| !p.is_empty()).unwrap_or(false),
+        .map(|(i, (file, title))| {
+            let (group_id, group_name, group_pos, group_size) = group_of(file);
+            ConflictMod {
+                file: file.clone(),
+                title: title.clone(),
+                rank: i + 1,
+                files: paths
+                    .get(i)
+                    .map(|list| list.iter().filter(|(p, _, _)| !is_per_package(p)).count())
+                    .unwrap_or(0),
+                lost: 0,
+                won: 0,
+                dup: 0,
+                indexed: paths.get(i).map(|p| !p.is_empty()).unwrap_or(false),
+                group_id,
+                group_name,
+                group_pos,
+                group_size,
+            }
         })
         .collect();
 

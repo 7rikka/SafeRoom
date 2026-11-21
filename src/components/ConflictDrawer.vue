@@ -36,6 +36,28 @@ function onKey(e: KeyboardEvent) {
 /** 点一行只看它相关的冲突；再点一次取消 */
 const focus = ref<number | null>(null);
 
+/**
+ * 画图范围：只看冲突相关的行，还是把检测范围内的每个 MOD 都列出来。
+ *
+ * 默认后者会更像一份「清单」——真实库里四千多个包互相撞，全列出来没人看；但勾选
+ * 检测（几个到几十个）时，用户常想确认「我选的这些到底谁跟谁撞」，只看冲突行等于
+ * 把没问题的那些藏了。所以给个开关，选择记在本地，下次打开还是同一口径。
+ */
+const SHOW_ALL_KEY = "l4d2.conflictAll";
+const showAll = ref(localStorage.getItem(SHOW_ALL_KEY) === "1");
+
+function setShowAll(next: boolean) {
+  if (showAll.value === next) return;
+  showAll.value = next;
+  // 切换后原来聚焦的那行可能不在新集合里，留着会让上方结论条指着一行看不见的 MOD
+  focus.value = null;
+  try {
+    localStorage.setItem(SHOW_ALL_KEY, next ? "1" : "0");
+  } catch {
+    /* 无痕模式写不进去，本次会话内照样生效 */
+  }
+}
+
 const scopeLabel = computed(() => {
   const r = report.value;
   if (!r) return "";
@@ -86,6 +108,15 @@ interface BoardRow {
   invalid: boolean;
   /** 这一行被盖掉了多少条路径（文件条目数，不是冲突对数） */
   lost: number;
+  /** 完全没参与冲突（只在「全部 MOD」里出现），画一行说明它干净 */
+  clean: boolean;
+  /** 所属合集（id / 名字 / 第几个 / 共几个），不在合集里则 id 为 null */
+  groupId: string | null;
+  groupName: string;
+  groupPos: number;
+  groupSize: number;
+  /** 合集配色（色相角），同合集的行共用一条色轨 */
+  hue: number;
   /** 横条宽度百分比：越靠后越短，表示权威性越低 */
   width: number;
 }
@@ -106,9 +137,16 @@ function pathsOf(idx: number): string[] {
   return out;
 }
 
-const boardRows = computed<BoardRow[]>(() => {
+/** 参与画图的候选行（还没按上限截断）：两种口径，排序都是加载顺序 */
+const boardIdxs = computed<number[]>(() => {
   const r = report.value;
   if (!r) return [];
+  const byRank = (a: number, b: number) => (r.mods[a]?.rank ?? 0) - (r.mods[b]?.rank ?? 0);
+
+  // 全部 MOD：连一条路径都不撞的也列出来，让「谁跟谁撞」有个背景
+  if (showAll.value) {
+    return r.mods.map((_, i) => i).sort(byRank);
+  }
 
   // 行集合与「有没有聚焦」无关：默认就是全部参与冲突的行。
   // 曾经按「牵涉条数」取前 26 行，又在聚焦时换成「这一行的上下家」——两次换集合
@@ -127,10 +165,15 @@ const boardRows = computed<BoardRow[]>(() => {
   for (const p of r.pairs) {
     if (set.has(p.loser)) set.add(p.winner);
   }
-  const idxs = [...set];
+  return [...set].sort(byRank);
+});
+
+const boardRows = computed<BoardRow[]>(() => {
+  const r = report.value;
+  if (!r) return [];
 
   // 画的顺序就是加载顺序：横条从上到下逐行变短
-  idxs.sort((a, b) => (r.mods[a]?.rank ?? 0) - (r.mods[b]?.rank ?? 0));
+  const idxs = boardIdxs.value.slice(0, MAX_ROWS);
   const n = idxs.length;
   // 只会变短，但别压成小方块：22% 时横条里只剩几个字符，路径看不到。
   // 40% 下限 + 平缓的步进，最长最短都还装得下一段路径。
@@ -141,13 +184,26 @@ const boardRows = computed<BoardRow[]>(() => {
     const mod = modOf(idx);
     const paths = pathsOf(idx);
     const covered = r.pairs.filter((p) => p.loser === idx).length;
+    const clean = mod.lost === 0 && mod.won === 0;
+    const groupId = mod.groupId ?? null;
     return {
       idx,
       rank: mod.rank,
       title: mod.title,
-      note: mod.lost > 0 ? `被 ${covered} 个 MOD 覆盖` : `占住 ${mod.won} 条路径`,
+      note:
+        mod.lost > 0
+          ? `被 ${covered} 个 MOD 覆盖`
+          : clean
+            ? `${mod.files} 条路径 · 无冲突`
+            : `占住 ${mod.won} 条路径`,
       paths,
       invalid: mod.lost > 0,
+      clean,
+      groupId,
+      groupName: mod.groupName ?? "",
+      groupPos: mod.groupPos ?? 0,
+      groupSize: mod.groupSize ?? 0,
+      hue: groupId ? groupHue(groupId) : 0,
       lost: mod.lost,
       width: Math.max(100 - i * step, floor),
     };
@@ -161,6 +217,27 @@ const hiddenRows = computed(() => {
   const shown = boardRows.value.filter((row) => row.invalid).length;
   return Math.max(0, r.conflictedMods - shown);
 });
+
+/** 因行数上限没画出来的（「全部 MOD」在几千个包的库上会撞到这条线） */
+const truncatedRows = computed(() => Math.max(0, boardIdxs.value.length - boardRows.value.length));
+
+/**
+ * 合集配色：同一合集的行共用一条色轨，隔着几行也能认出是一伙的。
+ *
+ * 只取 6 个色相，够区分常用的几个合集；合集特别多时会有重色，但同屏相邻的两组
+ * 撞色概率很低，而且行上还写着合集名，不至于认错。
+ */
+const GROUP_HUES = [212, 158, 32, 280, 348, 96];
+
+function groupHue(id: string): number {
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) % 1000;
+  return GROUP_HUES[h % GROUP_HUES.length];
+}
+
+function groupColor(hue: number, light = 46): string {
+  return `hsl(${hue} 58% ${light}%)`;
+}
 
 /**
  * 聚焦某一行时，与它直接相关的行：它盖住了谁、又被谁盖住。
@@ -860,6 +937,26 @@ watch(visible, (on) => {
             <p class="sub">{{ scopeLabel || "按加载顺序检查各 MOD 的包内路径" }}</p>
           </div>
           <div class="head-actions">
+            <div v-if="report && !running" class="seg" role="group" aria-label="关系图显示范围">
+              <button
+                class="seg-btn"
+                :class="{ on: !showAll }"
+                :aria-pressed="!showAll"
+                title="只画参与冲突的 MOD"
+                @click="setShowAll(false)"
+              >
+                只看冲突相关
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ on: showAll }"
+                :aria-pressed="showAll"
+                title="把这次检测的每个 MOD 都列出来，没冲突的也列"
+                @click="setShowAll(true)"
+              >
+                显示所有 MOD
+              </button>
+            </div>
             <button v-if="running" class="btn btn-sm" :disabled="job?.cancelling" @click="cancel">
               {{ job?.cancelling ? "正在停止…" : "停止" }}
             </button>
@@ -922,8 +1019,8 @@ watch(visible, (on) => {
               <template v-if="report.pairsTruncated"> · 冲突对过多，只统计了前 200 组</template>
             </p>
 
-            <!-- 无冲突 -->
-            <div v-if="!hasConflict" class="clean card">
+            <!-- 无冲突：切到「显示所有 MOD」时这卡片让位给下面的关系图 -->
+            <div v-if="!hasConflict && !showAll" class="clean card">
               <div class="clean-icon"><Icon name="check" :size="26" /></div>
               <h3>没有发现路径冲突</h3>
               <p class="muted">
@@ -931,7 +1028,7 @@ watch(visible, (on) => {
               </p>
             </div>
 
-            <template v-else>
+            <template v-if="hasConflict || showAll">
               <!-- 关系图 -->
               <section class="card board-card">
                 <div class="card-head">
@@ -939,14 +1036,24 @@ watch(visible, (on) => {
                   <div class="legend">
                     <span class="legend-item"><i class="chip solid" />有效（权威）</span>
                     <span class="legend-item"><i class="chip dead" />无效（被覆盖）</span>
+                    <span v-if="showAll" class="legend-item"><i class="chip plain" />无冲突</span>
                     <span class="legend-item"><i class="chip line" />冲突主线</span>
                   </div>
                 </div>
                 <p class="card-hint">
-                  横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
-                  每一行只引出一根主线，接向最先加载、且占了同名路径的那个 MOD；即使被好几个更早的
-                  MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。<br />
-                  点一行＝高亮它相关的冲突：<b>所有行都还在</b>，无关的行只是变淡，图上方那行字写清它和谁冲突。悬浮连线看冲突的文件路径。
+                  <template v-if="hasConflict">
+                    横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
+                    每一行只引出一根主线，接向最先加载、且占了同名路径的那个 MOD；即使被好几个更早的
+                    MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。<br />
+                    点一行＝高亮它相关的冲突：<b>所有行都还在</b>，无关的行只是变淡，图上方那行字写清它和谁冲突。悬浮连线看冲突的文件路径。<br />
+                    左边有彩色竖条、名字下面挂了色片的是<b>同一个合集</b>（同合集同色，<code class="mono">3/4</code>
+                    是它在合集里的位置）——合集内部的覆盖多半是作者分包，判断时得连着一起看。
+                  </template>
+                  <template v-else>
+                    这轮没有冲突，下面按加载顺序把 {{ report.mods.length }} 个 MOD
+                    全列出来，横条上写着它带的包内路径数量。左边同色的竖条表示这几个
+                    MOD 同属一个合集。
+                  </template>
                 </p>
 
                 <!-- 聚焦结论：点一行后，这里直接说清它和谁冲突（不靠压暗别的行来表达） -->
@@ -981,19 +1088,43 @@ watch(visible, (on) => {
                     }"
                     @click="focusRow(row.idx)"
                   >
-                    <div class="ord" :class="{ dead: row.invalid }">#{{ row.rank }}</div>
+                    <!-- 合集色轨：同色的行属于同一个合集，隔着几行也认得出 -->
+                    <i
+                      class="rail"
+                      :class="{ on: !!row.groupId }"
+                      :style="row.groupId ? { background: groupColor(row.hue) } : undefined"
+                      :title="row.groupId ? `合集《${row.groupName}》第 ${row.groupPos}/${row.groupSize} 个` : ''"
+                    />
+                    <div class="ord" :class="{ dead: row.invalid, nc: row.clean }">#{{ row.rank }}</div>
                     <div class="src" :title="row.title">
                       {{ clip(row.title, 26) }}
+                      <small
+                        v-if="row.groupId"
+                        class="gchip"
+                        :style="{
+                          color: groupColor(row.hue, 38),
+                          borderColor: groupColor(row.hue, 68),
+                        }"
+                      >
+                        <span class="gname">{{ row.groupName }}</span>
+                        <span v-if="row.groupSize > 1" class="gpos">{{ row.groupPos }}/{{ row.groupSize }}</span>
+                      </small>
                       <small>{{ row.note }}</small>
                     </div>
                     <div class="barzone">
                       <div
                         class="bar"
-                        :class="row.invalid ? 'dead' : 'alive'"
+                        :class="row.invalid ? 'dead' : row.clean ? 'plain' : 'alive'"
                         :style="{ width: `${row.width}%` }"
-                        :title="row.paths.join('\n')"
+                        :title="
+                          row.clean
+                            ? '这个 MOD 的包内路径没被谁盖住、也没盖住谁'
+                            : row.paths.join('\n')
+                        "
                       >
-                        <span class="paths">{{ row.paths.join(" · ") }}</span>
+                        <span class="paths">
+                          {{ row.paths.join(" · ") || (row.clean ? "无冲突路径" : "") }}
+                        </span>
                         <span v-if="row.invalid" class="badge">无效</span>
                       </div>
                     </div>
@@ -1003,10 +1134,16 @@ watch(visible, (on) => {
                   </p>
                 </div>
 
-                <p v-if="hiddenRows > 0" class="graph-more">
-                  图中列了 {{ boardRows.length }} 行；另外还有
-                  {{ hiddenRows }} 个 MOD 的路径被覆盖，因行数过多未画入（上限
-                  {{ MAX_ROWS }} 行）。
+                <p v-if="truncatedRows > 0 || hiddenRows > 0" class="graph-more">
+                  <template v-if="truncatedRows > 0">
+                    图中列了 {{ boardRows.length }} 行；另外还有 {{ truncatedRows }} 个 MOD
+                    因行数上限（{{ MAX_ROWS }} 行）没画入。
+                  </template>
+                  <template v-else>
+                    图中列了 {{ boardRows.length }} 行；另外还有
+                    {{ hiddenRows }} 个 MOD 的路径被覆盖，因行数过多未画入（上限
+                    {{ MAX_ROWS }} 行）。
+                  </template>
                 </p>
               </section>
 
@@ -1181,6 +1318,38 @@ watch(visible, (on) => {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 显示范围切换：两段式，和「重新检测」并排 */
+.seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.seg-btn {
+  height: 22px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.seg-btn:hover {
+  color: var(--text);
+}
+
+.seg-btn.on {
+  background: var(--panel);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
 }
 
 .icon-btn {
@@ -1425,6 +1594,11 @@ watch(visible, (on) => {
   border: 1px dashed var(--danger-line);
 }
 
+.chip.plain {
+  background: var(--panel-2);
+  border: 1px solid var(--border-strong);
+}
+
 .chip.line {
   height: 2px;
   width: 18px;
@@ -1510,8 +1684,26 @@ watch(visible, (on) => {
   color: var(--text-3);
 }
 
+/* 没参与冲突的行：序号也退成次要色，别跟「被覆盖」的红混在一起。
+   类名别叫 `clean` —— 本组件里 `.clean` 是「没有冲突」那张空状态卡片，会把
+   序号格塞上 28px 内边距，整行横条跟着右移 20px（这个坑踩过一次）。 */
+.ord.nc {
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+/* 合集色轨：3px，行内拉满高度，相邻两行看着就是一条竖线 */
+.rail {
+  flex: 0 0 3px;
+  align-self: stretch;
+  /* 行的 padding 是 6px，色轨上下各多探 6px，相邻两行才能接成一条线。
+     圆角必须去掉：2px 圆角会让每条的两端收进去，连起来看着像虚线。 */
+  margin: -6px 0;
+  background: transparent;
+}
+
 .src {
-  flex: 0 0 170px;
+  flex: 0 0 186px;
   font-size: 12px;
   color: var(--text-2);
   white-space: nowrap;
@@ -1524,6 +1716,38 @@ watch(visible, (on) => {
   margin-top: 1px;
   font-size: 10px;
   color: var(--text-3);
+}
+
+/* 合集标签：色相跟着左边色轨，写着「名字 3/4」（合集里的第几个） */
+.src .gchip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  margin-top: 3px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  font-size: 9.5px;
+  line-height: 14px;
+  font-weight: 600;
+  overflow: hidden;
+}
+
+/* 名字让位给位置：合集名可能很长，「3/4」是判断「这是第几包」的关键，不能被省略号吃掉 */
+.src .gname {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.src .gpos {
+  flex: 0 0 auto;
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
 }
 
 .barzone {
@@ -1563,6 +1787,12 @@ watch(visible, (on) => {
   border: 1.5px dashed var(--danger-line);
 }
 
+/* 无冲突：中性底，不抢红色的注意力 */
+.bar.plain {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+}
+
 .row:hover .bar {
   filter: brightness(1.05);
 }
@@ -1582,6 +1812,10 @@ watch(visible, (on) => {
 
 .bar.dead .paths {
   color: var(--danger-text);
+}
+
+.bar.plain .paths {
+  color: var(--text-3);
 }
 
 .badge {

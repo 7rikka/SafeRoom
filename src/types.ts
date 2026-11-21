@@ -342,6 +342,14 @@ export interface ConflictMod {
   dup: number;
   /** 有没有拿到路径清单（没拿到就不参与判定） */
   indexed: boolean;
+  /** 所属合集 id（不在任何合集里就是 null） */
+  groupId?: string | null;
+  /** 合集名 */
+  groupName?: string | null;
+  /** 在合集里的第几个（从 1 起） */
+  groupPos?: number | null;
+  /** 合集成员总数 */
+  groupSize?: number | null;
 }
 
 /** 一组冲突：`winner` 先占了路径，`loser` 后来带的同一路径不生效 */
