@@ -469,26 +469,57 @@ export function useLibrary() {
    * 子项自己也能单独开关，这里是「全开 / 全关」的批量入口。不做「切一下所有」而是
    * 明确地全部设成 `enabled`：中途失败也能停在「有一半开着」，再点一次能修正。
    */
+  /**
+   * 整个合集一起启用 / 禁用。
+   *
+   * 先把界面上的状态**一次性**翻过去，再逐个落盘。逐个 `await` 之后再改状态的话，
+   * 合集行会依次经过「已启用 → 部分启用 → 已禁用」，开关和那行字在两百毫秒里
+   * 连跳两下，看着就是在闪。失败的文件按原状态回滚（磁盘上是什么，界面就是什么）。
+   */
   async function setGroupEnabled(members: ModEntry[], enabled: boolean) {
     if (!activeId.value) return;
+    const libraryId = activeId.value;
     const targets = members.filter((m) => m.enabled !== enabled);
     if (!targets.length) return;
-    let done = 0;
+
+    const before = new Map<string, boolean>();
     for (const mod of targets) {
-      busy.value = { ...busy.value, [mod.fileName]: true };
+      before.set(mod.fileName, mod.enabled);
+      mod.enabled = enabled;
+      const row = mods.value.find((m) => m.fileName === mod.fileName);
+      if (row) row.enabled = enabled;
+    }
+    const pending: Record<string, boolean> = {};
+    for (const mod of targets) pending[mod.fileName] = true;
+    busy.value = { ...busy.value, ...pending };
+
+    let done = 0;
+    let failure: string | null = null;
+    for (const mod of targets) {
       try {
-        await api.setEnabled(activeId.value, mod.fileName, enabled);
-        mod.enabled = enabled;
-        const target = mods.value.find((m) => m.fileName === mod.fileName);
-        if (target) target.enabled = enabled;
+        await api.setEnabled(libraryId, mod.fileName, enabled);
         done += 1;
       } catch (err) {
-        toast.error(toMessage(err));
+        failure = toMessage(err);
         break;
-      } finally {
-        busy.value = { ...busy.value, [mod.fileName]: false };
       }
     }
+
+    // 没写成功的（含中途失败之后剩下的）退回原状态：界面不能比磁盘更乐观
+    if (done < targets.length) {
+      for (const mod of targets.slice(done)) {
+        const prev = before.get(mod.fileName) ?? !enabled;
+        mod.enabled = prev;
+        const row = mods.value.find((m) => m.fileName === mod.fileName);
+        if (row) row.enabled = prev;
+      }
+    }
+
+    const cleared: Record<string, boolean> = {};
+    for (const mod of targets) cleared[mod.fileName] = false;
+    busy.value = { ...busy.value, ...cleared };
+
+    if (failure) toast.error(failure);
     if (done) toast.success(`已${enabled ? "启用" : "禁用"}合集内 ${done} 个文件`);
   }
 
