@@ -32,12 +32,13 @@ const props = defineProps<{
   canUp?: boolean;
   canDown?: boolean;
   /**
-   * 合集在加载顺序里的位次（0 起），只读。
+   * 合集占住的加载位次区间（0 起、闭区间），只读。
    *
-   * 编辑优先级时用 `rank`（那是块序号，可以上下挪）；其它排序方式下 `rank` 是
-   * null，这一格就显示真正的位次——合集和 MOD 一样排在加载顺序里，不该只写一个「合集」。
+   * 合集在顺序表里占好几个位次（4 个文件就是连续 4 位），所以这一格要写
+   * `#2–5` 而不是起点 `#2`：只写起点的话，排在合集后面的 MOD 编号会和它撞车。
+   * 编辑优先级时用 `rank` 决定箭头能不能按，但那格里的数字照样是这里的真实位次。
    */
-  loadRank?: number | null;
+  loadSpan?: { start: number; end: number } | null;
   /** 整个合集启停正在写盘 */
   busy?: boolean;
   /**
@@ -117,6 +118,21 @@ const emit = defineEmits<{
 function moveMember(mod: ModEntry, delta: number) {
   emit("move-member", mod, delta);
 }
+
+/** 加载顺序那一格的文字：`#2–5`（只占一位时退化成 `#2`，没有位次就写「合集」） */
+const orderText = computed(() => {
+  const span = props.loadSpan;
+  if (!span) return "合集";
+  return span.end > span.start ? `#${span.start + 1}–${span.end + 1}` : `#${span.start + 1}`;
+});
+
+const orderHint = computed(() => {
+  const span = props.loadSpan;
+  if (!span) return `合集内 ${props.members.length} 个文件连续加载`;
+  const range =
+    span.end > span.start ? `#${span.start + 1}–${span.end + 1}` : `#${span.start + 1}`;
+  return `加载顺序 ${range}：整个合集 ${props.members.length} 个文件连续加载`;
+});
 
 /*
  * 展开 / 收起的高度过渡。
@@ -300,7 +316,7 @@ const unionTags = computed(() => {
          合集内成员的先后由展开后的明细里调 -->
     <div class="cell col-rank" @click.stop>
       <div v-if="rank !== null && rank !== undefined" class="rank-ctrl">
-        <span class="rank-num">{{ rank + 1 }}</span>
+        <span class="rank-num" :title="orderHint">{{ orderText }}</span>
         <button
           class="rank-btn"
           title="整个合集上移（提高加载优先级）"
@@ -318,17 +334,7 @@ const unionTags = computed(() => {
           <Icon name="arrowDown" :size="12" />
         </button>
       </div>
-      <span
-        v-else
-        class="rank-plain"
-        :title="
-          loadRank !== null && loadRank !== undefined
-            ? `整个合集从第 ${loadRank + 1} 位开始，${members.length} 个文件连续加载`
-            : `合集内 ${members.length} 个文件连续加载`
-        "
-      >
-        {{ loadRank !== null && loadRank !== undefined ? `#${loadRank + 1}` : "合集" }}
-      </span>
+      <span v-else class="rank-plain" :title="orderHint">{{ orderText }}</span>
     </div>
     <div class="cell col-act" @click.stop>
       <button class="icon-btn always" :title="expanded ? '收起成员' : '展开成员'" @click="emit('toggle')">
@@ -512,6 +518,9 @@ const unionTags = computed(() => {
 .rank-plain {
   font-size: 11px;
   color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  /* `#2–5` 不能被折成两行——这一格只有 78px，折行会把行高顶起来 */
+  white-space: nowrap;
 }
 
 /* 和 MOD 行那套上下箭头一模一样：两处都是「加载顺序」，长得不该有两套 */
@@ -522,11 +531,14 @@ const unionTags = computed(() => {
 }
 
 .rank-num {
-  width: 20px;
+  /* 位次区间的写法 `#2–5` 比单个数字宽，用 min-width 保住单个数字的对齐，
+     又不会被写死成 20px 把范围挤出去 */
+  min-width: 20px;
   font-size: 11.5px;
   font-weight: 600;
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .rank-btn {

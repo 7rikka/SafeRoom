@@ -400,20 +400,26 @@ onBeforeUnmount(() => {
 const showRank = computed(() => props.priorityMode);
 
 /**
- * 合集在加载顺序里的位次（0 起）。
+ * 合集占住的加载位次区间（0 起、闭区间）。
  *
- * 合集成员在顺序表里是连续的，所以取成员里最靠前的那个 rank 就是整块的位置——
+ * 合集成员在顺序表里是连续的，所以首尾两个成员的 rank 就是这个合集覆盖的范围——
  * 合集在 `order.json` 里没有自己的一条，它占的就是成员占的那几个位置。
+ * 界面上要显示 `#2–5` 而不是只写 `#2`：只给起点的话，排在后面的 MOD 编号
+ * 会和它撞车（合集占 2、3、4、5，下一个 MOD 其实是 #6，却标成 #3）。
  */
-function groupLoadRank(group: ModGroup): number | null {
-  let min: number | null = null;
+function groupLoadSpan(group: ModGroup): { start: number; end: number } | null {
+  let start: number | null = null;
+  let end: number | null = null;
   for (const mod of props.groupMembers?.[group.id] ?? []) {
     const rank = mod.priorityRank;
     if (rank === null || rank === undefined) continue;
-    if (min === null || rank < min) min = rank;
+    if (start === null || rank < start) start = rank;
+    if (end === null || rank > end) end = rank;
   }
-  return min;
+  return start === null || end === null ? null : { start, end };
 }
+
+/** 合集那一格要写的文字：`#2–5`（只有一个成员时退化成 `#2`） */
 
 /** 合集里有没有文件正在写（整个合集启停会一个一个写盘） */
 function groupBusy(group: ModGroup): boolean {
@@ -761,7 +767,7 @@ const groupDropTarget = ref<string | null>(null);
         :computing="!!groupComputing && (groupExpanded ?? []).includes(row.group.id)"
         :total-bytes="groupSizes?.[row.group.id] ?? 0"
         :rank="rankOfKey(row.key)"
-        :load-rank="groupLoadRank(row.group)"
+        :load-span="groupLoadSpan(row.group)"
         :busy="groupBusy(row.group)"
         :row-key="row.key"
         :moved="justMoved === row.key"
@@ -932,7 +938,9 @@ const groupDropTarget = ref<string | null>(null);
       <!-- 加载顺序：编辑模式下按「行」算（合集占一行、成员不单独出行） -->
       <div class="cell col-rank" @click.stop>
         <div v-if="showRank" class="rank-ctrl">
-          <span class="rank-num">{{ (rankOfKey(row.key) ?? 0) + 1 }}</span>
+          <!-- 显示真实加载位次而不是块序号：合集占掉好几个位次时，
+               块序号会让后面的 MOD 编号和合集撞车 -->
+          <span class="rank-num">{{ rankOf(row.mod) === null ? "—" : rankOf(row.mod)! + 1 }}</span>
           <button
             class="rank-btn"
             title="提高加载优先级（前移）"

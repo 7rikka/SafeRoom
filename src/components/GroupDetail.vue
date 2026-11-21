@@ -402,8 +402,11 @@ tr.off {
   background: var(--hover);
 }
 
+/* 第一行的「上移」、最后一行的「下移」直接藏起来：那个方向没有位置可换，
+   留一个灰按钮只会让人以为是自己点错了。用 visibility 而不是 display，
+   后面的「下移 / 移出」才不会跟着左移（三颗按钮得对齐同一列）。 */
 .row-act:disabled {
-  opacity: 0.3;
+  visibility: hidden;
   cursor: default;
 }
 
