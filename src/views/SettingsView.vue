@@ -336,7 +336,12 @@ onMounted(() => {
   if (!view) return;
   view.addEventListener("scroll", onScroll, { passive: true });
   seen = new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) spyScroll();
+    if (entries.some((e) => e.isIntersecting)) {
+      spyScroll();
+      // 视图重新露出（= 又一次进到设置页）：顺手把系统代理重探一次，
+      // 用户在 Clash 里开关过「系统代理」，这里显示的就不再是旧地址
+      void refreshSystemProxy();
+    }
   });
   seen.observe(view);
   spyScroll();
@@ -504,6 +509,8 @@ const showProxyPass = ref(false);
 const savingProxyAuth = ref(false);
 /** Windows 系统代理由后端探测，手填为空时应用会用它 */
 const systemProxy = ref<string | null>(null);
+/** 探测进行中：入口可能连着触发两次，别把两个请求叠着发 */
+let proxyProbing = false;
 const probing = ref(false);
 const probeResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 const savingDebug = ref(false);
@@ -839,6 +846,26 @@ const downloadEgress = computed(() =>
     : "直连（已关闭代理）",
 );
 
+/**
+ * 重新读一次 Windows 系统代理。
+ *
+ * Clash / v2rayN 关掉「系统代理」只改注册表 `ProxyEnable`，不会通知任何人。
+ * 进入设置页（视图重新露出）时补一次，用户切回来看到的就是当前状态，不必重启。
+ * 不轮询：读注册表虽然便宜，但每次调用都会在后台日志里留一行，刷起来全是噪音。
+ */
+async function refreshSystemProxy() {
+  if (proxyProbing) return;
+  proxyProbing = true;
+  try {
+    systemProxy.value = await api.detectProxy();
+  } catch {
+    // 探测失败就当没有系统代理：残留一个坏配置不该把界面卡在「系统代理」上
+    systemProxy.value = null;
+  } finally {
+    proxyProbing = false;
+  }
+}
+
 onMounted(async () => {
   void loadDeeplink();
   // 校验可能在别的页面就已经开跑了，这里拿一次当前状态，卡片不至于空着
@@ -848,11 +875,7 @@ onMounted(async () => {
   // 流量账：进来才开始轮询，离开就停
   startNetStats();
   void refreshNetCost();
-  try {
-    systemProxy.value = await api.detectProxy();
-  } catch {
-    systemProxy.value = null;
-  }
+  void refreshSystemProxy();
 });
 
 /* ---------- 服务器搜索：是否走代理 ---------- */
@@ -1716,15 +1739,6 @@ async function onLaunchGame() {
                 {{ proxy || (systemProxy ? `${systemProxy}（自动）` : "未配置，直接连接 Steam") }}
               </span>
             </div>
-            <p class="note">
-              解析工坊链接、读取物品信息要访问 <code class="mono">api.steampowered.com</code>；
-              作者昵称还要访问 <code class="mono">steamcommunity.com</code>（这条在国内常被墙）。
-              手填为空时会自动跟随 Windows 系统代理（Clash / v2rayN 打开「系统代理」即可），
-              也可以在这里固定一个，例如 <code class="mono">127.0.0.1:7890</code>。
-              <br />
-              这份配置<strong>只负责解析和信息抓取</strong>；下载 MOD 要不要也走它，
-              由下面「工坊下载 → 下载时使用代理」单独决定。
-            </p>
           </div>
 
           <div id="set-proxy" class="field">
@@ -1793,20 +1807,6 @@ async function onLaunchGame() {
                 取消认证
               </button>
             </div>
-            <p class="note">
-              企业 / 校园网代理要账号时填在这里，走 HTTP Basic（<code class="mono">CONNECT</code>
-              带 <code class="mono">Proxy-Authorization</code>）。用户名留空即视为不需要认证。
-            </p>
-            <p class="note faint">
-              当前状态：
-              <template v-if="proxyUsername">
-                已配置账号 <strong>{{ proxyUsername }}</strong
-                >，密码{{ proxyPassword ? "已保存" : "为空" }}
-              </template>
-              <template v-else>未配置账号密码</template>
-              。密码和其它配置一样<strong>明文存在</strong>
-              <code class="mono">settings.json</code> 里，本机没有可用的密钥环，不假装加密。
-            </p>
           </div>
 
           <div class="field">
