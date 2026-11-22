@@ -254,7 +254,18 @@ function rememberView() {
   cursor.value = kept.length - 1;
 }
 
-function showView(snap: ParsedView) {
+/**
+ * 解析结果之间切换时给卡片一次进场动画用的计数 / 方向。
+ *
+ * 用 key 让结果卡片重建一次：CSS 动画只在元素挂载时跑，单纯改 item/collection
+ * 不会重播。方向按历史游标走——后退从左边进，前进从右边进，跟侧键的语义一致。
+ */
+const swapSeq = ref(0);
+const swapDir = ref<-1 | 0 | 1>(0);
+
+function showView(snap: ParsedView, dir: -1 | 0 | 1 = 0) {
+  swapDir.value = dir;
+  swapSeq.value += 1;
   item.value = snap.item;
   collection.value = snap.collection;
   picked.value = [...snap.picked];
@@ -273,19 +284,20 @@ function showView(snap: ParsedView) {
 function goBack() {
   if (!canBack.value) return;
   cursor.value -= 1;
-  showView(views.value[cursor.value]);
+  showView(views.value[cursor.value], -1);
 }
 
 function goForward() {
   if (!canForward.value) return;
   cursor.value += 1;
-  showView(views.value[cursor.value]);
+  showView(views.value[cursor.value], 1);
 }
 
 /** 从菜单直接跳到某一条（同样走缓存） */
 function jumpTo(record: ParsedView & { index: number }) {
+  const dir: -1 | 0 | 1 = record.index === cursor.value ? 0 : record.index < cursor.value ? -1 : 1;
   cursor.value = record.index;
-  showView(views.value[record.index]);
+  showView(views.value[record.index], dir);
 }
 
 /** 菜单开着时点外面 / 按 Esc 收起来，别挡着下面的内容 */
@@ -1115,7 +1127,13 @@ function openInSteam(id: string) {
     </div>
 
     <!-- 截图单独一张卡片：以前贴在物品卡片顶部，圆角被父级 overflow 切掉、和正文糊在一起 -->
-    <section v-if="slides.length" class="gallery card" :class="{ collapsed: shotsCollapsed }">
+    <section
+      v-if="slides.length"
+      :key="`gallery:${swapSeq}`"
+      class="gallery card"
+      :class="{ collapsed: shotsCollapsed, 'hist-swap': swapSeq > 0 }"
+      :style="{ '--hist-dir': swapDir }"
+    >
       <div class="gal-head">
         <span class="gal-title"><Icon name="gallery" :size="12" />截图 {{ slides.length }} 张</span>
         <span v-if="!shotsCollapsed" class="faint">点开看大图，← → 切换</span>
@@ -1170,7 +1188,13 @@ function openInSteam(id: string) {
     />
 
     <!-- 解析结果：封面 + 标题/简介 + 右栏统计，和合集卡片一套版式 -->
-    <article v-if="item" class="item card">
+    <article
+      v-if="item"
+      :key="`item:${swapSeq}`"
+      class="item card"
+      :class="{ 'hist-swap': swapSeq > 0 }"
+      :style="{ '--hist-dir': swapDir }"
+    >
       <div class="item-top">
         <div class="item-meta">
           <div class="item-head">
@@ -1412,7 +1436,13 @@ function openInSteam(id: string) {
     </article>
 
     <!-- 合集：本身不是文件，列子项、勾选后批量入队 -->
-    <article v-else-if="collection" class="collection card">
+    <article
+      v-else-if="collection"
+      :key="`collection:${swapSeq}`"
+      class="collection card"
+      :class="{ 'hist-swap': swapSeq > 0 }"
+      :style="{ '--hist-dir': swapDir }"
+    >
       <div class="col-head">
         <!-- 132×132 的方框里 object-fit: cover 会裁掉两边，点开看整张 -->
         <button
@@ -2670,6 +2700,36 @@ function openInSteam(id: string) {
   /* 吃掉页面剩余高度：合集页上面只有搜索条，卡片不该在下面留一大块空白。
      内容比一屏长时仍按内容撑开，由 .view.fit 自己滚。 */
   flex: 1 0 auto;
+}
+
+/*
+ * 解析历史切换（侧键 / 顶部箭头 / 记录菜单）的进场动画：截图条 + 结果卡片一起走，
+ * 只动他们自己、页头搜索栏不动。只动 opacity + transform，纯合成；方向来自
+ * showView 传进来的 --hist-dir：后退从左侧进、前进从右侧进，纯淡入用于菜单点当前那条。
+ */
+@keyframes parsed-swap {
+  from {
+    opacity: 0.15;
+    transform: translate3d(calc(var(--hist-dir, 0) * 36px), 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.gallery.hist-swap,
+.item.hist-swap,
+.collection.hist-swap {
+  animation: parsed-swap 0.3s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gallery.hist-swap,
+  .item.hist-swap,
+  .collection.hist-swap {
+    animation-duration: 0.01ms;
+  }
 }
 
 .col-head {
