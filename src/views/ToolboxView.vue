@@ -2450,7 +2450,7 @@ function copyXhairAutoexec() {
 </script>
 
 <template>
-  <section class="view" :class="{ 'view-fit': tab === 'servers' }">
+  <section class="view" :class="{ 'view-fit': tab === 'servers', 'view-fill': tab === 'vpk' }">
     <header class="head">
       <div>
         <h1>工具箱</h1>
@@ -3146,14 +3146,6 @@ function copyXhairAutoexec() {
                 </span>
               </div>
             </div>
-
-            <p class="note">
-              点文件名看内容：<code class="mono">addoninfo.txt</code> 这类键值文件会解析成表格，
-              图片直接显示、音效直接播放，<code class="mono">.vtf</code> 在右侧预览区里拆开看。
-              文件行右侧第一列那 8 位十六进制是目录树里存的 <code class="mono">CRC32</code>
-              （目录行那里显示的是条目数），显示 <code class="mono">—</code>
-              表示打包时没填（记 0），这种条目没法校验内容。
-            </p>
           </template>
         </div>
 
@@ -3196,9 +3188,6 @@ function copyXhairAutoexec() {
             <div class="panel-head">
               <h2>预览</h2>
               <div class="head-actions">
-                <span v-if="activePath" class="preview-path mono" :title="activePath">
-                  {{ activePath }}
-                </span>
                 <button
                   v-if="showingVtf"
                   class="btn btn-ghost btn-sm"
@@ -3909,6 +3898,91 @@ function copyXhairAutoexec() {
   align-items: start;
 }
 
+/*
+ * VPK 页：整页不滚，高度全分给左右两栏。
+ *
+ * 结构树和预览都是「内容可以无限长」的块，按自然高度排就会把页面撑出纵向滚动条，
+ * 窗口越大越明显（全屏时右边半屏都是用不上的空白）。这里把整页锁成一屏高，
+ * 滚动交给结构树、封包表单、预览框各自内部。
+ */
+.view.view-fill {
+  display: flex;
+  flex-direction: column;
+  /* 窗口矮到装不下两栏时退回整页滚动，不把卡片压成一条 */
+  overflow-y: auto;
+}
+
+/* 标题、页签按自身高度占位，窗口变矮时不跟着挤压 */
+.view-fill > :not(.pane) {
+  flex-shrink: 0;
+}
+
+.view-fill > .pane {
+  flex: 1 1 auto;
+  /* 再矮也不低于这个高度，否则结构树和预览会被压没 */
+  min-height: 460px;
+  display: flex;
+}
+
+.view-fill .vpk-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  /* 两栏都拉到整页高，左卡不再被结构树撑长 */
+  align-items: stretch;
+}
+
+.view-fill .vpk-grid > .card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 卡片里的固定件（标题、统计、说明）不让步，剩下的高度给结构树 */
+.view-fill .vpk-grid > .card > :not(.tree) {
+  flex-shrink: 0;
+}
+
+.view-fill .vpk-grid .tree {
+  /* basis 0：高度只由「剩下多少」决定，不被树里的行数拉高 */
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+}
+
+.view-fill .vpk-side {
+  min-height: 0;
+  /* 窗口矮到放不下「完整封包卡 + 预览下限」时，让右栏整体滚，
+     而不是把封包表单压出内部滚动条——表单得整块看得见 */
+  overflow-y: auto;
+}
+
+/* 封包表单按内容占位，永远完整显示 */
+.view-fill .vpk-side > .card:first-child {
+  flex: 0 0 auto;
+}
+
+.view-fill .preview-panel {
+  /* basis 0 同上：封包卡按内容占位，预览卡吃掉剩下的，不会被内容撑爆 */
+  flex: 1 1 0;
+  min-height: 240px;
+}
+
+/* 卡片定高之后，里面的东西只能在卡片内部滚 */
+.view-fill .preview-panel {
+  overflow: hidden;
+}
+
+.view-fill .preview-panel > :deep(.vtf-inline) {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.view-fill .preview-panel > .empty-mini {
+  flex: 1 1 0;
+}
+
 /* 右栏：封包 + 预览上下排，预览吃掉剩下的高度 */
 .vpk-side {
   display: flex;
@@ -3919,16 +3993,31 @@ function copyXhairAutoexec() {
 
 .preview-panel {
   min-height: 240px;
+  /* 预览卡自己也是个「卡片撑满 + 内部滚动」的容器 */
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
-/* 预览标题栏里的完整路径：太长就省略，别把「清空」挤下去 */
-.preview-path {
-  max-width: 190px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* 标题行在窄面板里会挤：「预览」两个字原来会被压成两行，按钮跟着错位。
+   标题占自己那份不缩，按钮始终完整。 */
+.preview-panel .panel-head {
+  flex: 0 0 auto;
+}
+
+.preview-panel .panel-head > h2 {
+  flex: 0 0 auto;
   white-space: nowrap;
-  font-size: 11px;
-  color: var(--text-3);
+}
+
+.preview-panel .head-actions {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.preview-panel .head-actions .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 /* VtfInspector 本来是按整页排的，塞进预览卡里要收掉它自己的间距 */
