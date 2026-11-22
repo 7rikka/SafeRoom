@@ -17,7 +17,7 @@
 //! 这里只做读取，足够拿到 `addoninfo.txt`（包根目录，老工具也可能放 `scripts/`）与 `addonimage.jpg`。
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
@@ -28,6 +28,81 @@ const DIR_INDEX: u16 = 0x7FFF;
 const MAX_TREE_SIZE: u32 = 64 * 1024 * 1024;
 /// 单个条目读取上限（只用于读文本/图片）
 pub const MAX_ENTRY_READ: usize = 8 * 1024 * 1024;
+
+/// 标准 CRC32（IEEE 802.3），写包时和校验时共用同一份实现。
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, bytes) ^ 0xFFFF_FFFF
+}
+
+/// 官方 `vpk.exe` 把文件名按系统 ANSI 代码页写进目录树（中文 Windows 即 GBK）。
+/// 这里同样走 CP_ACP，避免自己拼一份 GBK 表还跟系统区域设置对不上。
+pub(crate) fn encode_name_bytes(text: &str) -> Vec<u8> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let len = WideCharToMultiByte(
+                CP_ACP,
+                0,
+                &wide,
+                None,
+                windows::core::PCSTR::null(),
+                None,
+            );
+            if len > 0 {
+                let mut out = vec![0u8; len as usize];
+                let written = WideCharToMultiByte(
+                    CP_ACP,
+                    0,
+                    &wide,
+                    Some(&mut out),
+                    windows::core::PCSTR::null(),
+                    None,
+                );
+                if written > 0 {
+                    out.truncate(written as usize);
+                    return out;
+                }
+            }
+        }
+    }
+    text.as_bytes().to_vec()
+}
+
+/// 解包时先按 UTF-8 读（工坊包常见），再退回系统 ANSI 代码页读官方中文名。
+pub(crate) fn decode_name_bytes(raw: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        return text.to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{
+            MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS,
+        };
+        unsafe {
+            let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+            let len = MultiByteToWideChar(CP_ACP, flags, raw, None);
+            if len > 0 {
+                let mut wide = vec![0u16; len as usize];
+                let written = MultiByteToWideChar(CP_ACP, flags, raw, Some(&mut wide));
+                if written > 0 {
+                    return String::from_utf16_lossy(&wide[..written as usize]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(raw).into_owned()
+}
+
+/// 官方对编码后的名字做逐字节小写（含 GBK 字节流里的 ASCII 区间）。
+pub(crate) fn lower_name_bytes(text: &str) -> Vec<u8> {
+    let mut bytes = encode_name_bytes(text);
+    for b in &mut bytes {
+        b.make_ascii_lowercase();
+    }
+    bytes
+}
 
 #[derive(Debug, Clone)]
 pub struct VpkEntry {
@@ -131,14 +206,20 @@ impl VpkArchive {
     }
 
     /// 读取条目内容（preload 段 + 数据段拼接）。
+    ///
+    /// 有 [`MAX_ENTRY_READ`] 上限——这是「预览」用的读法，调用方会拿去做
+    /// 文本解析或 base64，太大会把界面拖死。要整份落盘请用
+    /// [`copy_entry_to`](Self::copy_entry_to)。
     pub fn read_entry(&self, entry: &VpkEntry) -> AppResult<Vec<u8>> {
         let mut out = entry.preload.clone();
 
         if entry.length > 0 {
             if entry.length as usize > MAX_ENTRY_READ {
                 return Err(AppError::parse(format!(
-                    "条目 {} 过大（{} 字节），跳过读取",
-                    entry.path, entry.length
+                    "条目 {} 太大（{} 字节），超过 {} MB 的一次性读取上限",
+                    entry.path,
+                    entry.length,
+                    MAX_ENTRY_READ / 1024 / 1024
                 )));
             }
 
@@ -158,15 +239,45 @@ impl VpkArchive {
         Ok(out)
     }
 
-    /// 解包用：不受 [`MAX_ENTRY_READ`] 限制（那 8MB 是给「读文本/封面」设的）。
+    /// 解包用：把条目内容**流式**写到 `out`，全程 256 KB 缓冲，不把文件读进内存。
     ///
-    /// 仍然保留 1GB 上限，避免损坏的目录树让人一次申请几十 GB。
+    /// 这里不设体积上限——`length` 是 `u32`，本身封顶 4 GiB − 1。
+    /// 「声明的长度超出了包内实际数据」由 [`verify_layout`](Self::verify_layout)
+    /// 提前拦住，调用方应该先过一遍；真到读的时候才发现，说明文件在解包过程中被改了。
+    pub fn copy_entry_to(&self, entry: &VpkEntry, out: &mut dyn Write) -> AppResult<u64> {
+        let mut written = 0u64;
+
+        if !entry.preload.is_empty() {
+            out.write_all(&entry.preload)?;
+            written += entry.preload.len() as u64;
+        }
+        if entry.length == 0 {
+            return Ok(written);
+        }
+
+        let (pak_path, base) = if entry.archive_index == DIR_INDEX {
+            (self.file.clone(), self.header_size + self.tree_size)
+        } else {
+            (self.pak_path(entry.archive_index)?, 0)
+        };
+        let mut f = File::open(&pak_path)?;
+        f.seek(SeekFrom::Start(base + entry.offset as u64))?;
+        written += std::io::copy(&mut f.take(entry.length as u64), out)?;
+        Ok(written)
+    }
+
+    /// 把条目整份读进内存（VTF 解析这类非它不可的场合用）。
+    ///
+    /// 上限 1 GB：一次向系统要几十 GB 会直接把进程打死，还不如报错。
+    /// 消息里不再写「跳过」——调用方拿到的是 `Err`，任务就是停了，没在继续。
     pub fn read_entry_unbounded(&self, entry: &VpkEntry) -> AppResult<Vec<u8>> {
         const HARD_LIMIT: u64 = 1024 * 1024 * 1024;
         if entry.length as u64 > HARD_LIMIT {
             return Err(AppError::parse(format!(
-                "条目 {} 过大（{} 字节），已跳过",
-                entry.path, entry.length
+                "条目 {} 太大（{} 字节），超过 {} MB 的一次性读取上限",
+                entry.path,
+                entry.length,
+                HARD_LIMIT / 1024 / 1024
             )));
         }
         let mut out = Vec::with_capacity(entry.preload.len() + entry.length as usize);
@@ -316,25 +427,29 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
     let mut pos = 0usize;
 
     loop {
-        let ext = match read_cstr(tree, &mut pos)? {
+        let ext_raw = match read_cstr_bytes(tree, &mut pos)? {
             Some(s) => s,
             None => break,
         };
-        if ext.is_empty() {
+        if ext_raw.is_empty() {
             break;
         }
         // 扩展名 `_dir` 表示这是分卷目录文件本身，不含真实文件
-        let skip_ext = ext.eq_ignore_ascii_case("_dir");
+        let skip_ext = bytes_eq_ignore_ascii_case(&ext_raw, b"_dir");
+        let ext = decode_name_bytes(&ext_raw);
+        // 官方把无扩展名写成单个空格，不能当成真的后缀拼回去
+        let has_ext = !ext.trim().is_empty() && !ext.eq_ignore_ascii_case("vpk");
 
         loop {
-            let dir = match read_cstr(tree, &mut pos)? {
+            let dir_raw = match read_cstr_bytes(tree, &mut pos)? {
                 Some(s) => s,
                 None => break,
             };
-            if dir.is_empty() {
+            if dir_raw.is_empty() {
                 break;
             }
             // 根目录既可能是空串，也可能是单个空格
+            let dir = decode_name_bytes(&dir_raw);
             let dir = if dir.trim().is_empty() {
                 String::new()
             } else {
@@ -342,13 +457,14 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
             };
 
             loop {
-                let name = match read_cstr(tree, &mut pos)? {
+                let name_raw = match read_cstr_bytes(tree, &mut pos)? {
                     Some(s) => s,
                     None => break,
                 };
-                if name.is_empty() {
+                if name_raw.is_empty() {
                     break;
                 }
+                let name = decode_name_bytes(&name_raw);
 
                 let crc = read_u32(tree, &mut pos)?;
                 let preload_bytes = read_u16(tree, &mut pos)?;
@@ -376,7 +492,7 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
                 } else {
                     format!("{dir}/{name}")
                 };
-                if !ext.is_empty() && !ext.eq_ignore_ascii_case("vpk") {
+                if has_ext {
                     path.push('.');
                     path.push_str(&ext);
                 }
@@ -396,7 +512,14 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
     Ok(entries)
 }
 
-fn read_cstr(buf: &[u8], pos: &mut usize) -> AppResult<Option<String>> {
+fn bytes_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn read_cstr_bytes(buf: &[u8], pos: &mut usize) -> AppResult<Option<Vec<u8>>> {
     if *pos >= buf.len() {
         return Ok(None);
     }
@@ -404,15 +527,14 @@ fn read_cstr(buf: &[u8], pos: &mut usize) -> AppResult<Option<String>> {
     while *pos < buf.len() && buf[*pos] != 0 {
         *pos += 1;
     }
+    let raw = buf[start..*pos].to_vec();
     if *pos >= buf.len() {
         // 没有结尾 NUL，按到末尾处理
-        let s = String::from_utf8_lossy(&buf[start..]).into_owned();
         *pos = buf.len();
-        return Ok(Some(s));
+        return Ok(Some(raw));
     }
-    let s = String::from_utf8_lossy(&buf[start..*pos]).into_owned();
     *pos += 1;
-    Ok(Some(s))
+    Ok(Some(raw))
 }
 
 fn read_u16(buf: &[u8], pos: &mut usize) -> AppResult<u16> {

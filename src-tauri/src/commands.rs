@@ -5966,6 +5966,8 @@ pub struct ExtractResult {
     pub files: usize,
     pub bytes: u64,
     pub out_dir: String,
+    /// 只差大小写、落到同一个磁盘文件因而被合并的条目（`a ／ b`），空表示没有
+    pub conflicts: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -6020,11 +6022,12 @@ pub async fn vtf_preview(
 #[tauri::command]
 pub async fn vpk_extract(path: String, out_dir: String) -> AppResult<ExtractResult> {
     tauri::async_runtime::spawn_blocking(move || -> AppResult<ExtractResult> {
-        let (files, bytes) = vpk_write::extract(Path::new(&path), Path::new(&out_dir))?;
+        let outcome = vpk_write::extract(Path::new(&path), Path::new(&out_dir))?;
         Ok(ExtractResult {
-            files,
-            bytes,
+            files: outcome.files,
+            bytes: outcome.bytes,
             out_dir,
+            conflicts: outcome.conflicts,
         })
     })
     .await

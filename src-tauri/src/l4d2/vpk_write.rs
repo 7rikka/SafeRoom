@@ -11,13 +11,14 @@
 //!
 //! 每层用空串结束；根目录写成单空格（空串是「目录列表结束」的标记）。
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::l4d2::vpk::VpkArchive;
+use crate::l4d2::vpk::{crc32, lower_name_bytes, VpkArchive, MAX_ENTRY_READ};
 
 const VPK_SIGNATURE: u32 = 0x55AA_1234;
 /// 文件名里不允许出现的字符（Windows 上会写不出来）
@@ -31,6 +32,9 @@ pub struct TreeNode {
     /// `dir` / `file`
     pub kind: String,
     pub size: u64,
+    /// 目录树里记录的 CRC32（只对文件有意义；目录为 0）。
+    /// 0 表示打包时没填——这种条目没法做内容校验，界面显示成 `—`。
+    pub crc: u32,
     pub children: Vec<TreeNode>,
     /// 文件在包里的完整路径
     pub path: String,
@@ -54,6 +58,8 @@ pub struct VpkSummary {
 pub struct VpkEntryView {
     pub path: String,
     pub bytes: u64,
+    /// 目录树里记录的 CRC32；0 表示打包时没填，没法校验
+    pub crc: u32,
     /// `kv`（addoninfo 这类键值文件） / `text` / `image` / `audio` / `binary`
     pub kind: String,
     pub text: Option<String>,
@@ -91,12 +97,13 @@ pub struct EntryMedia {
 
 /// 预览上限：文本超过这个长度就截断（游戏里的 txt/vmt 都远小于它）。
 const TEXT_PREVIEW_MAX: usize = 64 * 1024;
-/// 图片预览上限。base64 会再涨 1/3，8 MB 原图 ≈ 11 MB 字符串；
-/// 工坊封面通常几十 KB，真要大图（几千像素的贴图）解包出来看更合适。
-const IMAGE_PREVIEW_MAX: usize = 8 * 1024 * 1024;
-/// 音频预览上限。L4D2 的音效多在几百 KB，整段语音 wav 也就几 MB；
-/// 再大的一律进不了浏览器解码器，塞进界面只会卡。
-const AUDIO_PREVIEW_MAX: usize = 16 * 1024 * 1024;
+/// 预览读取上限，直接复用 [`MAX_ENTRY_READ`]。
+///
+/// 以前图片、音频各留了一个「太大就只报尺寸」的上限（8 MB / 16 MB），
+/// 但它们都写在读取成功之后，而读取本身 8 MB 就失败了——永远走不到。
+/// 现在只有一道门：先看目录树里的长度，超了就返回一句「太大，解包后看原文件」，
+/// 不再用错误把整个预览打断。
+const PREVIEW_READ_MAX: usize = MAX_ENTRY_READ;
 
 /// 读包里某个文件的内容并按类型整理：键值文件解析成表，文本原样给，
 /// 图片 / 音频给 `data:` URL，其余二进制只报大小。
@@ -105,35 +112,20 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
     let entry = archive
         .find(entry_path)
         .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry_path}")))?;
+    let declared = entry.preload.len() as u64 + entry.length as u64;
+    if entry.length as usize > PREVIEW_READ_MAX {
+        return Ok(oversize_view(&entry.path, declared, entry.crc));
+    }
+
     let bytes = archive.read_entry(entry)?;
     let size = bytes.len();
 
     // 图片 / 音频先走一遍魔数探测：这类文件按文本读只会得到一堆乱码
     if let Some(mime) = sniff_audio(&bytes) {
-        let too_big = size > AUDIO_PREVIEW_MAX;
-        return Ok(media_view(
-            &entry.path,
-            size,
-            "audio",
-            mime,
-            &bytes,
-            None,
-            too_big,
-            AUDIO_PREVIEW_MAX,
-        ));
+        return Ok(media_view(&entry.path, size, "audio", mime, &bytes, None, entry.crc));
     }
     if let Some((mime, dims)) = sniff_image(&bytes) {
-        let too_big = size > IMAGE_PREVIEW_MAX;
-        return Ok(media_view(
-            &entry.path,
-            size,
-            "image",
-            mime,
-            &bytes,
-            dims,
-            too_big,
-            IMAGE_PREVIEW_MAX,
-        ));
+        return Ok(media_view(&entry.path, size, "image", mime, &bytes, dims, entry.crc));
     }
 
     let truncated = size > TEXT_PREVIEW_MAX;
@@ -153,6 +145,7 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         return Ok(VpkEntryView {
             path: entry.path.clone(),
             bytes: size as u64,
+            crc: entry.crc,
             kind: "binary".to_string(),
             text: None,
             truncated: false,
@@ -180,6 +173,7 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
     Ok(VpkEntryView {
         path: entry.path.clone(),
         bytes: size as u64,
+        crc: entry.crc,
         kind: if kv.is_empty() { "text" } else { "kv" }.to_string(),
         text: Some(text),
         truncated,
@@ -189,8 +183,7 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
     })
 }
 
-/// 拼一个图片 / 音频条目的返回结构；超上限时只带尺寸和一句说明，不带数据本体。
-#[allow(clippy::too_many_arguments)]
+/// 拼一个图片 / 音频条目的返回结构。
 fn media_view(
     path: &str,
     size: usize,
@@ -198,31 +191,60 @@ fn media_view(
     mime: &str,
     bytes: &[u8],
     dims: Option<(u32, u32)>,
-    too_big: bool,
-    limit: usize,
+    crc: u32,
 ) -> VpkEntryView {
-    let media = (!too_big).then(|| EntryMedia {
-        mime: mime.to_string(),
-        data_url: data_url(mime, bytes),
-        width: dims.map(|d| d.0),
-        height: dims.map(|d| d.1),
-    });
-    let note = too_big.then(|| {
-        format!(
-            "文件 {} MB，超过 {} MB 预览上限（解包之后可以看原文件）",
-            mb(size),
-            limit / 1024 / 1024
-        )
-    });
     VpkEntryView {
         path: path.to_string(),
         bytes: size as u64,
+        crc,
         kind: kind.to_string(),
         text: None,
         truncated: false,
         kv: Vec::new(),
-        media,
-        note,
+        media: Some(EntryMedia {
+            mime: mime.to_string(),
+            data_url: data_url(mime, bytes),
+            width: dims.map(|d| d.0),
+            height: dims.map(|d| d.1),
+        }),
+        note: None,
+    }
+}
+
+/// 超过预览上限的条目：只给路径、体积和一句说明，数据本体不读、不传。
+///
+/// 按扩展名猜一个 `kind`，界面上仍能显示成「图片 / 音频 / 文本」而不是「二进制」。
+fn oversize_view(path: &str, size: u64, crc: u32) -> VpkEntryView {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let kind = if ["png", "jpg", "jpeg", "gif", "bmp", "webp", "vtf"].contains(&ext.as_str()) {
+        "image"
+    } else if ["wav", "mp3", "ogg", "flac"].contains(&ext.as_str()) {
+        "audio"
+    } else if ["txt", "vmt", "vdf", "cfg", "res", "inf", "nut", "kv", "lua", "md"]
+        .contains(&ext.as_str())
+    {
+        "text"
+    } else {
+        "binary"
+    };
+    VpkEntryView {
+        path: path.to_string(),
+        bytes: size,
+        crc,
+        kind: kind.to_string(),
+        text: None,
+        truncated: false,
+        kv: Vec::new(),
+        media: None,
+        note: Some(format!(
+            "文件 {} MB，超过 {} MB 预览上限（解包之后可以看原文件）",
+            mb(size as usize),
+            PREVIEW_READ_MAX / 1024 / 1024
+        )),
     }
 }
 
@@ -407,16 +429,57 @@ pub struct PackEntry {
     pub data: Vec<u8>,
 }
 
+/// 目录树分组。官方按「首次遇到」建组，写出时再倒序，所以这里用 Vec 保序。
+#[derive(Default)]
+struct ExtGroup {
+    name: Vec<u8>,
+    dirs: Vec<DirGroup>,
+}
+
+#[derive(Default)]
+struct DirGroup {
+    name: Vec<u8>,
+    files: Vec<(Vec<u8>, usize)>,
+}
+
+fn group_index(groups: &[impl HasName], name: &[u8]) -> Option<usize> {
+    groups.iter().position(|g| g.name() == name)
+}
+
+trait HasName {
+    fn name(&self) -> &[u8];
+}
+
+impl HasName for ExtGroup {
+    fn name(&self) -> &[u8] {
+        &self.name
+    }
+}
+
+impl HasName for DirGroup {
+    fn name(&self) -> &[u8] {
+        &self.name
+    }
+}
+
 /// 打包成 VPK 字节流（v1，数据内嵌）。
+///
+/// 与官方 `vpk.exe` 字节一致的四条规则：
+/// 1. 分组按目录扫描时首次遇到的顺序建立，目录树三层都倒序，数据段仍按扫描顺序；
+/// 2. 每条写真实 CRC32；
+/// 3. 扩展名、目录、文件名主干都按系统 ANSI 代码页编码后逐字节小写；
+/// 4. 无扩展名（含结尾的点）写成单个空格。
 pub fn build_vpk(entries: &[PackEntry]) -> AppResult<Vec<u8>> {
     if entries.is_empty() {
         return Err(AppError::other("没有要打包的文件"));
     }
 
-    // ext -> dir -> [(文件名主干, 在 entries 里的下标)]
-    type Files = Vec<(String, usize)>;
-    type Dirs = BTreeMap<String, Files>;
-    let mut exts: BTreeMap<String, Dirs> = BTreeMap::new();
+    let mut groups: Vec<ExtGroup> = Vec::new();
+    // 官方的数据段按扫描顺序追加，目录树才是倒序写，两者不能混在一起。
+    let mut data_order: Vec<usize> = Vec::new();
+    // 目录树里存的是「编码后小写」的三段名字，键相同的两个文件在包里就是同一条，
+    // 只能留下一份——与其产出一个自己都说不清读到谁的有歧义的包，不如直接报错。
+    let mut tree_keys: HashMap<Vec<u8>, usize> = HashMap::new();
 
     for (index, entry) in entries.iter().enumerate() {
         let path = entry.path.replace('\\', "/");
@@ -425,48 +488,95 @@ pub fn build_vpk(entries: &[PackEntry]) -> AppResult<Vec<u8>> {
             continue;
         }
         let (dir, file_name) = match path.rsplit_once('/') {
-            Some((dir, name)) => (dir.to_string(), name.to_string()),
-            None => (String::new(), path.to_string()),
+            Some((dir, name)) => (dir, name),
+            None => ("", path),
         };
         if file_name.is_empty() {
             continue;
         }
         let (stem, ext) = match file_name.rsplit_once('.') {
-            Some((stem, ext)) if !ext.is_empty() => (stem.to_string(), ext.to_ascii_lowercase()),
-            _ => {
-                return Err(AppError::other(format!(
-                    "包内文件必须有扩展名（VPK 用扩展名分组）：{path}"
-                )))
+            Some((stem, ext)) if !ext.is_empty() => (stem, ext),
+            Some((stem, _)) => (stem, " "),
+            None => (file_name, " "),
+        };
+        let ext = lower_name_bytes(ext);
+        let dir = lower_name_bytes(dir);
+        let name = lower_name_bytes(stem);
+        if name.is_empty() {
+            continue;
+        }
+
+        let mut key = Vec::with_capacity(dir.len() + name.len() + ext.len() + 2);
+        key.extend_from_slice(&dir);
+        key.push(0);
+        key.extend_from_slice(&name);
+        key.push(0);
+        key.extend_from_slice(&ext);
+        if let Some(&first) = tree_keys.get(&key) {
+            return Err(AppError::other(format!(
+                "有两个文件在 VPK 里会重名：{} 与 {}。\
+                 文件名只差大小写，或者编码成系统 ANSI 之后变成了同一串，改个名再打包",
+                entries[first].path, entry.path
+            )));
+        }
+        tree_keys.insert(key, index);
+
+        let gi = match group_index(&groups, &ext) {
+            Some(i) => i,
+            None => {
+                groups.push(ExtGroup {
+                    name: ext.clone(),
+                    dirs: Vec::new(),
+                });
+                groups.len() - 1
             }
         };
-        exts.entry(ext)
-            .or_default()
-            .entry(dir)
-            .or_default()
-            .push((stem, index));
+        let dirs = &mut groups[gi].dirs;
+        let di = match group_index(dirs, &dir) {
+            Some(i) => i,
+            None => {
+                dirs.push(DirGroup {
+                    name: dir.clone(),
+                    files: Vec::new(),
+                });
+                dirs.len() - 1
+            }
+        };
+        dirs[di].files.push((name, index));
+        data_order.push(index);
+    }
+
+    if groups.is_empty() {
+        return Err(AppError::other("没有要打包的文件"));
+    }
+
+    let mut offsets = vec![0u32; entries.len()];
+    let mut data: Vec<u8> = Vec::new();
+    for &index in &data_order {
+        offsets[index] = data.len() as u32;
+        data.extend_from_slice(&entries[index].data);
     }
 
     let mut tree: Vec<u8> = Vec::new();
-    let mut data: Vec<u8> = Vec::new();
 
-    for (ext, dirs) in &exts {
-        tree.extend_from_slice(ext.as_bytes());
+    for ext in groups.iter().rev() {
+        tree.extend_from_slice(&ext.name);
         tree.push(0);
-        for (dir, files) in dirs {
-            let token = if dir.is_empty() { " " } else { dir.as_str() };
-            tree.extend_from_slice(token.as_bytes());
+        for dir in ext.dirs.iter().rev() {
+            // 根目录不能写空串（那是目录列表结束标记），官方写单个空格
+            let token: &[u8] = if dir.name.is_empty() { b" " } else { &dir.name };
+            tree.extend_from_slice(token);
             tree.push(0);
-            for (name, index) in files {
+            for (name, index) in dir.files.iter().rev() {
                 let bytes = &entries[*index].data;
-                tree.extend_from_slice(name.as_bytes());
+                tree.extend_from_slice(name);
                 tree.push(0);
-                tree.extend_from_slice(&0u32.to_le_bytes()); // crc（游戏不校验）
+                tree.extend_from_slice(&crc32(bytes).to_le_bytes());
                 tree.extend_from_slice(&0u16.to_le_bytes()); // preload 字节数
                 tree.extend_from_slice(&0x7FFFu16.to_le_bytes()); // archive index = 内嵌
-                tree.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                tree.extend_from_slice(&offsets[*index].to_le_bytes());
                 tree.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 tree.extend_from_slice(&0xFFFFu16.to_le_bytes());
-                data.extend_from_slice(bytes);
             }
             tree.push(0);
         }
@@ -492,28 +602,64 @@ pub fn write_vpk(path: &Path, entries: &[PackEntry]) -> AppResult<u64> {
     Ok(bytes.len() as u64)
 }
 
-/// 把 vpk 解包到目录，返回写出的文件数与字节数。
-pub fn extract(vpk_path: &Path, out_dir: &Path) -> AppResult<(usize, u64)> {
+/// 解包结果。`files` 是**真正写到盘上的文件数**，不是目录树里的条目数——
+/// 只差大小写的两个条目在 Windows 上会落到同一个文件，只能留一份。
+#[derive(Debug, Clone, Default)]
+pub struct ExtractOutcome {
+    pub files: usize,
+    pub bytes: u64,
+    /// 与前面某条只差大小写、因而被合并掉的条目，形如 `scripts/dup.txt ／ scripts/DUP.txt`
+    pub conflicts: Vec<String>,
+}
+
+/// 把 vpk 解包到目录。
+///
+/// 三条硬规矩：
+/// 1. 先 `verify_layout`：条目的 `offset + length` 必须落在数据段内，越界/截断的包
+///    在写第一个文件之前就报错，不留下半成品；
+/// 2. 内容走 [`VpkArchive::copy_entry_to`](crate::l4d2::vpk::VpkArchive::copy_entry_to)
+///    流式落盘，>1 GB 的条目也不会把内存顶爆；
+/// 3. 目录树里只差大小写的重名条目按先出现的那条落盘，其余记进 `conflicts`，
+///    不再静默覆盖（覆盖会让 `files` 和磁盘对不上）。
+pub fn extract(vpk_path: &Path, out_dir: &Path) -> AppResult<ExtractOutcome> {
     let archive = VpkArchive::open(vpk_path)?;
+    archive.verify_layout()?;
+
     std::fs::create_dir_all(out_dir)?;
     let root = out_dir
         .canonicalize()
         .map_err(|e| AppError::InvalidPath(format!("{}: {e}", out_dir.display())))?;
 
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut conflicts = Vec::new();
     let mut count = 0usize;
     let mut bytes = 0u64;
+
     for entry in &archive.entries {
         let rel = safe_rel_path(&entry.path)?;
+        // Windows 文件名大小写不敏感：`scripts/dup.txt` 与 `scripts/DUP.txt`
+        // 是同一个磁盘文件，必须先折叠再判重。
+        let key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if let Some(first) = seen.get(&key) {
+            conflicts.push(format!("{} ／ {}", first, entry.path));
+            continue;
+        }
+        seen.insert(key, entry.path.clone());
+
         let target = root.join(&rel);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let content = archive.read_entry_unbounded(entry)?;
-        bytes += content.len() as u64;
-        std::fs::write(&target, &content)?;
+        let mut file = File::create(&target)?;
+        bytes += archive.copy_entry_to(entry, &mut file)?;
         count += 1;
     }
-    Ok((count, bytes))
+
+    Ok(ExtractOutcome {
+        files: count,
+        bytes,
+        conflicts,
+    })
 }
 
 /// 把目录里的文件打进一个 vpk（递归，跳过隐藏文件与本 vpk 自身）。
@@ -529,7 +675,7 @@ pub fn pack_dir(dir: &Path, out_vpk: &Path) -> AppResult<(usize, u64)> {
         .unwrap_or_else(|_| out_vpk.to_path_buf());
 
     let mut files = Vec::new();
-    collect_files(&root, &root, &mut files, 0)?;
+    collect_files(&root, &root, &mut files)?;
 
     let mut entries = Vec::new();
     for path in files {
@@ -554,15 +700,9 @@ pub fn pack_dir(dir: &Path, out_vpk: &Path) -> AppResult<(usize, u64)> {
     Ok((count, size))
 }
 
-fn collect_files(
-    root: &Path,
-    dir: &Path,
-    out: &mut Vec<PathBuf>,
-    depth: usize,
-) -> AppResult<()> {
-    if depth > 16 {
-        return Err(AppError::other("目录层级过深，已停止扫描"));
-    }
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<()> {
+    // 官方 vpk.exe 没有单独的目录层级上限，只受 Windows MAX_PATH 限制。
+    // 这里不再写死深度阈值，避免 17 层目录就被拒绝、与官方行为不一致。
     let entries = std::fs::read_dir(dir)?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -571,13 +711,70 @@ fn collect_files(
         if name.starts_with('.') {
             continue;
         }
-        if path.is_dir() {
-            collect_files(root, &path, out, depth + 1)?;
-        } else if path.is_file() {
+        // 用 symlink_metadata 看链接本身，不能先用 is_dir()/is_file()：
+        // 那两个会跟随链接，junction 指到父目录时会无限递归。
+        let meta = std::fs::symlink_metadata(&path)?;
+        let shown = path.strip_prefix(root).unwrap_or(&path);
+        if is_link_like(&meta) {
+            return Err(AppError::other(format!(
+                "待打包目录里不能有符号链接或目录联接：{}",
+                shown.display()
+            )));
+        }
+        if meta.is_dir() {
+            collect_files(root, &path, out)?;
+        } else if meta.is_file() {
+            if link_count(&path)? > 1 {
+                return Err(AppError::other(format!(
+                    "待打包目录里不能有硬链接（文件有多个名字）：{}",
+                    shown.display()
+                )));
+            }
             out.push(path);
         }
     }
     Ok(())
+}
+
+/// 符号链接、目录联接（junction）以及其它重解析点都算链接。
+#[cfg(windows)]
+fn is_link_like(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link_like(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// 文件的硬链接数。普通文件是 1，存在另一个名字时大于 1。
+#[cfg(windows)]
+fn link_count(path: &Path) -> AppResult<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+
+    let file = std::fs::File::open(path)?;
+    let handle = HANDLE(file.as_raw_handle() as *mut _);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle, &mut info) }
+        .map_err(|e| AppError::other(format!("读取文件链接数失败：{}: {e}", path.display())))?;
+    Ok(info.nNumberOfLinks)
+}
+
+#[cfg(unix)]
+fn link_count(path: &Path) -> AppResult<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.nlink() as u32)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn link_count(_path: &Path) -> AppResult<u32> {
+    Ok(1)
 }
 
 /// 读目录树，构造结构预览。
@@ -593,6 +790,7 @@ pub fn summary(vpk_path: &Path) -> AppResult<VpkSummary> {
             .to_string(),
         kind: "dir".to_string(),
         size: 0,
+        crc: 0,
         children: Vec::new(),
         path: String::new(),
     };
@@ -601,7 +799,7 @@ pub fn summary(vpk_path: &Path) -> AppResult<VpkSummary> {
     for entry in &archive.entries {
         let size = entry.preload.len() as u64 + entry.length as u64;
         total_bytes += size;
-        insert(&mut root, &entry.path, size);
+        insert(&mut root, &entry.path, size, entry.crc);
     }
     fold_sizes(&mut root);
 
@@ -616,7 +814,7 @@ pub fn summary(vpk_path: &Path) -> AppResult<VpkSummary> {
     })
 }
 
-fn insert(root: &mut TreeNode, path: &str, size: u64) {
+fn insert(root: &mut TreeNode, path: &str, size: u64, crc: u32) {
     let mut node = root;
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     for (index, part) in parts.iter().enumerate() {
@@ -628,6 +826,7 @@ fn insert(root: &mut TreeNode, path: &str, size: u64) {
                     name: (*part).to_string(),
                     kind: if last { "file".to_string() } else { "dir".to_string() },
                     size: if last { size } else { 0 },
+                    crc: if last { crc } else { 0 },
                     children: Vec::new(),
                     path: parts[..=index].join("/"),
                 });
@@ -681,7 +880,7 @@ fn safe_rel_path(raw: &str) -> AppResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l4d2::vpk::decode_text;
+    use crate::l4d2::vpk::{crc32, decode_text};
 
     fn sample() -> Vec<PackEntry> {
         vec![
@@ -717,9 +916,10 @@ mod tests {
         assert!(decode_text(&text).contains("addonTitle"));
 
         let out = dir.join("unpacked");
-        let (count, bytes) = extract(&vpk, &out).unwrap();
-        assert_eq!(count, 3);
-        assert!(bytes > 0);
+        let outcome = extract(&vpk, &out).unwrap();
+        assert_eq!(outcome.files, 3);
+        assert!(outcome.bytes > 0);
+        assert!(outcome.conflicts.is_empty());
         assert!(out.join("materials/spray/logo.vmt").is_file());
 
         // 再打回包，内容应一致
@@ -730,6 +930,37 @@ mod tests {
         assert_eq!(
             again.read_path("materials/spray/logo.vtf").unwrap().unwrap(),
             vec![0x56, 0x54, 0x46, 0x00, 1, 2, 3]
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn packs_deep_directories_like_official() {
+        // 官方 vpk.exe 没有写死的层级上限（只受 Windows MAX_PATH 限制），
+        // 17 层必须能封包，曾因 depth > 16 被误拒绝。
+        let dir = std::env::temp_dir().join("l4d2_vpk_deep_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut deep = dir.join("src");
+        for i in 1..=17 {
+            deep.push(format!("d{i:02}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.txt"), b"deep").unwrap();
+
+        let vpk = dir.join("deep.vpk");
+        let (count, _) = pack_dir(&dir.join("src"), &vpk).unwrap();
+        assert_eq!(count, 1);
+
+        let archive = VpkArchive::open(&vpk).unwrap();
+        assert_eq!(archive.entries.len(), 1);
+        assert!(archive.entries[0].path.ends_with("/d17/deep.txt"));
+        assert_eq!(
+            archive
+                .read_path(&archive.entries[0].path)
+                .unwrap()
+                .unwrap(),
+            b"deep"
         );
 
         std::fs::remove_dir_all(&dir).ok();
@@ -752,6 +983,21 @@ mod tests {
         assert!(names.contains(&"materials"));
         assert!(names.contains(&"scripts"));
         assert_eq!(summary.root.children[0].kind, "dir");
+
+        // 目录不带 CRC；文件必须带上目录树里那条，且和真实内容对得上
+        let scripts = summary
+            .root
+            .children
+            .iter()
+            .find(|c| c.name == "scripts")
+            .unwrap();
+        assert_eq!(scripts.crc, 0, "目录不该有 CRC");
+        let info = scripts.children.iter().find(|c| c.name == "addoninfo.txt").unwrap();
+        assert_eq!(
+            info.crc,
+            crc32(b"\"AddonInfo\" { \"addonTitle\" \"Test\" }"),
+            "文件节点要带目录树里记录的 CRC32"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -794,6 +1040,145 @@ mod tests {
         assert!(safe_rel_path("a/../../b").is_err());
         assert!(safe_rel_path("C:/Windows/x.dll").is_err());
         assert!(safe_rel_path("materials/ok.vtf").is_ok());
+    }
+
+    #[test]
+    fn rejects_hardlinked_files() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_hardlink_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        std::fs::hard_link(dir.join("a.txt"), dir.join("hard.txt")).unwrap();
+
+        let err = pack_dir(&dir, &dir.join("out.vpk")).unwrap_err().to_string();
+        assert!(err.contains("硬链接"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_symlinked_files() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = std::env::temp_dir().join("l4d2_vpk_symlink_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        // 创建符号链接需要开发者模式或管理员权限；跑不了就跳过。
+        if symlink_file(dir.join("a.txt"), dir.join("sym.txt")).is_err() {
+            eprintln!("跳过：当前环境不能创建符号链接");
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+
+        let err = pack_dir(&dir, &dir.join("out.vpk")).unwrap_err().to_string();
+        assert!(err.contains("符号链接") || err.contains("目录联接"), "{err}");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 官方按首次遇到建组、写出时倒序；这里锁住这个顺序，避免回退到字典序。
+    #[test]
+    fn writes_groups_in_official_reverse_order() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_order_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("order.vpk");
+        write_vpk(
+            &vpk,
+            &[
+                PackEntry {
+                    path: "nested/deep.txt".into(),
+                    data: b"deep".to_vec(),
+                },
+                PackEntry {
+                    path: "root.vtf".into(),
+                    data: b"root".to_vec(),
+                },
+                PackEntry {
+                    path: "flat.txt".into(),
+                    data: b"flat".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let archive = VpkArchive::open(&vpk).unwrap();
+        let paths: Vec<&str> = archive.entries.iter().map(|e| e.path.as_str()).collect();
+        // 扩展名首次顺序 txt→vtf，目录首次顺序 nested→root；两层都倒过来写
+        assert_eq!(paths, vec!["root.vtf", "flat.txt", "nested/deep.txt"]);
+        let offsets: std::collections::HashMap<&str, u32> = archive
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.offset))
+            .collect();
+        // 数据段仍按扫描顺序：deep → root → flat，而不是目录树的顺序
+        assert_eq!(offsets["nested/deep.txt"], 0);
+        assert_eq!(offsets["root.vtf"], 4);
+        assert_eq!(offsets["flat.txt"], 8);
+        for entry in &archive.entries {
+            assert_eq!(entry.crc, crc32(&archive.read_entry(entry).unwrap()));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn packs_no_extension_like_official() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_noext_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("noext.vpk");
+        write_vpk(
+            &vpk,
+            &[
+                PackEntry {
+                    path: "noext".into(),
+                    data: b"no extension\n".to_vec(),
+                },
+                PackEntry {
+                    path: "visible.txt".into(),
+                    data: b"visible\n".to_vec(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let bytes = std::fs::read(&vpk).unwrap();
+        let tree_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let tree = &bytes[12..12 + tree_size];
+        // 无扩展名写成一个空格，不是空串（空串是目录分组的结束标记）
+        assert!(tree.windows(10).any(|w| w == b" \0 \0noext\0"));
+
+        let archive = VpkArchive::open(&vpk).unwrap();
+        let paths: Vec<&str> = archive.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["visible.txt", "noext"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lowercases_and_encodes_chinese_names_like_official() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_gbk_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("gbk.vpk");
+        write_vpk(
+            &vpk,
+            &[PackEntry {
+                path: "中文名.TXT".into(),
+                data: b"gbk".to_vec(),
+            }],
+        )
+        .unwrap();
+
+        let bytes = std::fs::read(&vpk).unwrap();
+        // 官方把中文名按 CP_ACP(GBK) 写入目录树，ASCII 后缀逐字节小写
+        let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0xC3, 0xFB];
+        assert!(bytes.windows(gbk.len()).any(|w| w == gbk));
+        let archive = VpkArchive::open(&vpk).unwrap();
+        assert_eq!(archive.entries[0].path, "中文名.txt");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /* ---------------- 图片 / 音频预览 ---------------- */
@@ -899,21 +1284,137 @@ mod tests {
 
     #[test]
     fn flags_oversized_media_instead_of_inlining_it() {
-        // 用假文件头把体积撑过上限：能认出格式，但不该把 8 MB 之后的数据塞进响应
+        // 8 MB + 1 的封面：以前 read_entry 直接报错，界面上只看到「太大」两个字；
+        // 现在要给出一条能照着做的说明，而不是中断预览。
+        let dir = std::env::temp_dir().join("l4d2_vpk_oversize_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
         let mut big = png_head(4096, 4096);
-        big.resize(IMAGE_PREVIEW_MAX + 1, 0);
-        let view = media_view(
-            "addonimage.png",
-            big.len(),
-            "image",
-            "image/png",
-            &big,
-            Some((4096, 4096)),
-            true,
-            IMAGE_PREVIEW_MAX,
-        );
-        assert_eq!(view.kind, "image");
+        big.resize(PREVIEW_READ_MAX + 1, 0);
+        let vpk = dir.join("big.vpk");
+        write_vpk(
+            &vpk,
+            &[PackEntry {
+                path: "addonimage.png".into(),
+                data: big.clone(),
+            }],
+        )
+        .unwrap();
+
+        let view = read_entry_view(&vpk, "addonimage.png").unwrap();
+        assert_eq!(view.kind, "image", "按扩展名猜类型，别退回 binary");
         assert!(view.media.is_none(), "超上限不要内联数据");
-        assert!(view.note.unwrap_or_default().contains("预览上限"));
+        assert_eq!(view.bytes, big.len() as u64);
+        assert!(view
+            .note
+            .unwrap_or_default()
+            .contains("预览上限"));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 手工拼 v1 包：目录树原样写，不走 `build_vpk` 的小写化。
+    /// 用来复现工坊里真出现过的两种怪包——名字只差大小写、声明长度超过实际数据。
+    fn craft_raw_vpk(path: &Path, dir_name: &str, files: &[(&str, u32, u32)], data: &[u8]) {
+        let mut tree = Vec::new();
+        tree.extend_from_slice(b"txt\0");
+        tree.extend_from_slice(dir_name.as_bytes());
+        tree.push(0);
+        for (name, offset, length) in files {
+            tree.extend_from_slice(name.as_bytes());
+            tree.push(0);
+            let slice = data
+                .get(*offset as usize..(*offset + *length) as usize)
+                .unwrap_or(&[]);
+            tree.extend_from_slice(&crc32(slice).to_le_bytes());
+            tree.extend_from_slice(&0u16.to_le_bytes());
+            tree.extend_from_slice(&0x7FFFu16.to_le_bytes());
+            tree.extend_from_slice(&offset.to_le_bytes());
+            tree.extend_from_slice(&length.to_le_bytes());
+            tree.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        tree.extend_from_slice(&[0, 0, 0]);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&VPK_SIGNATURE.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tree);
+        out.extend_from_slice(data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn extract_merges_case_conflicts_and_reports_them() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_case_conflict_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vpk = dir.join("case_conflict.vpk");
+        craft_raw_vpk(
+            &vpk,
+            "scripts",
+            &[("dup", 0, 5), ("DUP", 5, 5)],
+            b"LOWERUPPER",
+        );
+
+        let out = dir.join("out");
+        let outcome = extract(&vpk, &out).unwrap();
+        assert_eq!(outcome.files, 1, "落到同一个磁盘文件，只能算一个");
+        assert_eq!(outcome.bytes, 5);
+        assert_eq!(outcome.conflicts.len(), 1);
+        assert!(outcome.conflicts[0].contains("DUP"));
+        assert_eq!(
+            std::fs::read_to_string(out.join("scripts/dup.txt")).unwrap(),
+            "LOWER",
+            "先出现的那条留下，不许被后一条静默覆盖"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refuses_truncated_archive_before_writing_anything() {
+        // 目录树声明 1 GB，文件里根本没有这段数据：必须在建输出目录之前就报错，
+        // 而不是先写掉几十个文件再半路停下。
+        let dir = std::env::temp_dir().join("l4d2_vpk_truncated_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vpk = dir.join("truncated.vpk");
+        craft_raw_vpk(
+            &vpk,
+            "big",
+            &[("huge.bin.txt", 0, 1024 * 1024 * 1024)],
+            b"only a few bytes",
+        );
+
+        let out = dir.join("out");
+        let err = extract(&vpk, &out).unwrap_err();
+        assert!(
+            err.to_string().contains("不完整"),
+            "要说得清是包被截断：{err}"
+        );
+        assert!(!out.exists(), "校验失败时不该建出输出目录");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_paths_that_only_differ_in_case() {
+        let entries = vec![
+            PackEntry {
+                path: "scripts/dup.txt".into(),
+                data: b"lower".to_vec(),
+            },
+            PackEntry {
+                path: "scripts/DUP.txt".into(),
+                data: b"UPPER".to_vec(),
+            },
+        ];
+        let err = build_vpk(&entries).unwrap_err().to_string();
+        assert!(err.contains("重名"), "{err}");
+        assert!(err.contains("scripts/DUP.txt"), "要点名是哪个文件：{err}");
     }
 }
