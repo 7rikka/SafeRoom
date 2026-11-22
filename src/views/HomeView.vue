@@ -58,8 +58,7 @@ async function commitLibRename(id: string) {
 
 const gameReady = computed(() => !!location.value);
 /** 目前只允许一个自建库。游戏库不在这里 —— 它不是工作库 */
-const folderLibrary = computed(() => modLibraries.value[0] ?? null);
-const canCreate = computed(() => !folderLibrary.value);
+const canCreate = computed(() => modLibraries.value.length === 0);
 const enabledPercent = computed(() =>
   mods.value.length === 0 ? 0 : Math.round((enabledCount.value / mods.value.length) * 100),
 );
@@ -83,9 +82,9 @@ const lastScanLabel = computed(() => {
           重新扫描
         </button>
         <button
+          v-if="canCreate"
           class="btn btn-primary btn-sm"
-          :disabled="!canCreate"
-          :title="canCreate ? '创建一个自建库' : '目前只支持一个自建库，先去设置里移除现有的'"
+          title="创建一个自建库"
           @click="emit('create-library')"
         >
           <Icon name="plus" :size="15" />
@@ -204,16 +203,6 @@ const lastScanLabel = computed(() => {
           <strong>新建 MOD 库</strong>
           <span class="faint">指定任意目录，把 mod 分门别类存放</span>
         </button>
-
-        <div v-else class="lib-card hint-card">
-          <span class="new-icon muted"><Icon name="info" :size="16" /></span>
-          <strong>只能有一个自建库</strong>
-          <span class="faint">
-            已有「{{ folderLibrary?.name }}」。要换目录，先到
-            <button class="hint-link" @click="emit('goto', 'settings', 'library')">设置里移除</button>
-            它（只是从应用里移除，磁盘上的 MOD 一个都不会删）再新建。
-          </span>
-        </div>
       </div>
     </section>
 
@@ -395,8 +384,8 @@ const lastScanLabel = computed(() => {
 .block-head {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: flex-start;
+  gap: 10px;
   margin-bottom: 10px;
 }
 
@@ -537,23 +526,7 @@ const lastScanLabel = computed(() => {
   color: var(--text);
 }
 
-/* 提示卡里的行内跳转：删除入口只在设置页，这里负责把人送过去 */
-.hint-link {
-  padding: 0;
-  border: none;
-  background: none;
-  color: var(--accent-text);
-  font-size: inherit;
-  font-family: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
-.hint-link:hover {
-  color: var(--accent);
-}
-
+/* 新建库的虚线卡片：和右上角按钮同进同出，没有自建库时才出现 */
 .lib-card.new {
   align-items: flex-start;
   justify-content: center;
@@ -587,29 +560,6 @@ const lastScanLabel = computed(() => {
 
 .lib-card.new .faint {
   font-size: 11px;
-}
-
-.lib-card.hint-card {
-  border-style: dashed;
-  border-color: var(--border);
-  background: transparent;
-  cursor: default;
-}
-
-.lib-card.hint-card:hover {
-  border-color: var(--border);
-  box-shadow: none;
-}
-
-.lib-card.hint-card .faint {
-  font-size: 11px;
-  line-height: 1.6;
-}
-
-.new-icon.muted {
-  color: var(--text-3);
-  background: var(--fill);
-  border-color: var(--border);
 }
 
 /* ---------- 快捷操作 ---------- */
