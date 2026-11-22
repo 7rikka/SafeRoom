@@ -18,6 +18,7 @@ import type {
   DeleteManyResult,
   DeeplinkNotice,
   DeeplinkStatus,
+  FavoriteItem,
   DownloadTask,
   DownloadStrategy,
   GroupDownloadItem,
@@ -1219,6 +1220,24 @@ export const api = {
       { ids, limit: limit ?? null },
       () => mockApi.authorsFill(ids),
     ),
+
+  /* ---- 工坊收藏（配置目录 favorites.json，跟库无关） ---- */
+
+  /** 全部收藏，最近收的在前 */
+  favoritesList: () =>
+    call<FavoriteItem[]>("favorites_list", undefined, () => mockApi.favoritesList()),
+
+  /**
+   * 收藏一条，带上当时的标题 / 封面 / 订阅数快照。
+   *
+   * 返回整份列表：前端整体替换即可，同一条点两次也不会变成两行。
+   */
+  favoritesAdd: (item: FavoriteItem) =>
+    call<FavoriteItem[]>("favorites_add", { item }, () => mockApi.favoritesAdd(item)),
+
+  /** 取消收藏（本来就没有也算成功），返回整份列表 */
+  favoritesRemove: (id: string) =>
+    call<FavoriteItem[]>("favorites_remove", { id }, () => mockApi.favoritesRemove(id)),
 
   /* ---- 下载队列 ---- */
   downloadAdd: (payload: {

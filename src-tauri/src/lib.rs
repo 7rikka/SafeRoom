@@ -9,6 +9,7 @@ mod update;
 mod deeplink;
 mod downloads;
 mod error;
+mod favorites;
 mod groups;
 mod import;
 mod l4d2;
@@ -68,6 +69,8 @@ pub fn run_with(initial: Option<String>) {
             // 换库、换游戏目录、重装 MOD 都不该丢
             if let Some(dir) = state.config_path().parent() {
                 authors::init(dir);
+                // 工坊收藏也是「人」的东西，跟着配置走：换库、换游戏目录都不该丢
+                favorites::init(dir);
             }
             let debug_on = state.settings().map(|s| s.debug_mode).unwrap_or(false);
             app.manage(state);
@@ -253,6 +256,9 @@ pub fn run_with(initial: Option<String>) {
             commands::authors_list,
             commands::authors_clear,
             commands::authors_fill,
+            commands::favorites_list,
+            commands::favorites_add,
+            commands::favorites_remove,
             commands::download_add,
             commands::download_group_add,
             commands::download_list,

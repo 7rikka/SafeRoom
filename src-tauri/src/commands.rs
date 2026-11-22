@@ -1642,6 +1642,28 @@ pub fn authors_fill(
     })
 }
 
+/* ---------------- 创意工坊收藏 ---------------- */
+
+/// 全部收藏，最近收的在前。
+#[tauri::command]
+pub fn favorites_list() -> Vec<crate::favorites::FavoriteItem> {
+    crate::favorites::list()
+}
+
+/// 收藏一条（带上当时的标题 / 封面 / 订阅数快照）。
+///
+/// 返回整份列表：前端拿到就整体替换，不用自己 splice，「同一条点两次」也不会出现两行。
+#[tauri::command]
+pub fn favorites_add(item: crate::favorites::FavoriteItem) -> Vec<crate::favorites::FavoriteItem> {
+    crate::favorites::add(item)
+}
+
+/// 取消收藏（本来就没有也算成功），返回整份列表。
+#[tauri::command]
+pub fn favorites_remove(id: String) -> Vec<crate::favorites::FavoriteItem> {
+    crate::favorites::remove(&id)
+}
+
 /* ---------------- 创意工坊 ---------------- */
 
 /// 解析工坊链接并拉取详情。合集返回子项清单，普通物品返回物品本身。

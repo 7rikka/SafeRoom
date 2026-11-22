@@ -944,6 +944,27 @@ export interface AuthorFillResult {
   failed: number;
 }
 
+/**
+ * 一条工坊收藏。
+ *
+ * 存的是**收藏那一刻的快照**（标题、封面、订阅数、标签），不是光存 id：
+ * 只存 id 的话收藏页要么联网逐条重查、离线就白屏，要么只剩一串数字。
+ * 对应的后端文件是配置目录下的 `favorites.json`。
+ */
+export interface FavoriteItem {
+  id: string;
+  title: string;
+  previewUrl: string | null;
+  tags: string[];
+  subscriptions: number;
+  fileSize: number;
+  /** 工坊侧的更新时间（秒），不是收藏时间 */
+  timeUpdated: number;
+  isCollection: boolean;
+  /** 收藏时间（毫秒）：列表按它倒序 */
+  addedAt: number;
+}
+
 /** 调试窗口「全部缓存」里的一行：一个落盘文件 */
 export interface CacheItem {
   key: string;

@@ -14,6 +14,7 @@ import type {
   DownloadStrategy,
   DroppedFile,
   EnqueueResult,
+  FavoriteItem,
   GroupsFile,
   ImportReport,
   GameLocation,
@@ -296,6 +297,21 @@ let settings: Settings = {
 };
 
 const delay = (ms = 320) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 浏览器预览用的工坊收藏：和后端一样是内存里的一份快照，刷新页面就回到初始值 */
+let mockFavorites: FavoriteItem[] = [
+  {
+    id: "2927231410",
+    title: "【Wuthering Waves】Shorekeeper replaces Zoey",
+    previewUrl: null,
+    tags: ["Character", "Zoey"],
+    subscriptions: 17_000,
+    fileSize: 42_000_000,
+    timeUpdated: Math.floor(now / 1000) - 3600,
+    isCollection: false,
+    addedAt: now - 90_000,
+  },
+];
 
 let mockGroups: GroupsFile = {
   version: 1,
@@ -2469,6 +2485,32 @@ export const mockApi = {
   async authorsFill(_ids: string[]): Promise<AuthorFillResult> {
     await delay(80);
     return { requested: 0, filled: [], failed: 0 };
+  },
+
+  /* ---- 工坊收藏：浏览器预览里存在内存里，刷新就没了 ---- */
+
+  async favoritesList(): Promise<FavoriteItem[]> {
+    await delay(30);
+    return [...mockFavorites];
+  },
+
+  async favoritesAdd(item: FavoriteItem): Promise<FavoriteItem[]> {
+    await delay(30);
+    const index = mockFavorites.findIndex((it) => it.id === item.id);
+    if (index >= 0) {
+      // 收藏时间保留：重新点一下不该把它顶到最前
+      mockFavorites[index] = { ...item, addedAt: mockFavorites[index].addedAt };
+    } else {
+      mockFavorites.unshift({ ...item, addedAt: Date.now() });
+    }
+    return [...mockFavorites];
+  },
+
+  async favoritesRemove(id: string): Promise<FavoriteItem[]> {
+    await delay(30);
+    const index = mockFavorites.findIndex((it) => it.id === id);
+    if (index >= 0) mockFavorites.splice(index, 1);
+    return [...mockFavorites];
   },
 
   /** 浏览器预览里的假缓存清单：字段和真实接口一一对应，方便调样式 */
