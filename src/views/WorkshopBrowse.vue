@@ -526,12 +526,10 @@ async function download(item: BrowseItem) {
         </div>
       </div>
 
-      <div v-else-if="!items.length" class="state card">
-        <Icon :name="error ? 'alert' : 'search'" :size="18" />
-        <p v-if="error">加载失败，点上面的「重试」再试一次。</p>
-        <p v-else>
-          没有匹配的内容{{ applied ? `：「${applied}」` : "" }}。换个关键词，或者清掉标签试试。
-        </p>
+      <!-- 出错时不再重复提示：上面的 error-bar 已经带了错误原因和「重试」按钮 -->
+      <div v-else-if="!items.length && !error" class="state card">
+        <Icon name="search" :size="18" />
+        <p>没有匹配的内容{{ applied ? `：「${applied}」` : "" }}。换个关键词，或者清掉标签试试。</p>
       </div>
 
       <div ref="gridEl" v-else class="grid" :class="{ dim: loading }" :style="gridStyle">
@@ -688,9 +686,14 @@ async function download(item: BrowseItem) {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  /* 留一点余量，卡片的阴影 / 边框不被滚动容器裁掉 */
-  padding: 2px 3px 2px 2px;
+  /* both-edges：滚动条槽左右各留一份，否则只有右侧多出一条空白，卡片网格看着不居中 */
+  scrollbar-gutter: stable both-edges;
+  /*
+   * 上下和左右按同一条视觉边走：左右是 3px padding + 10px 滚动条槽 = 13px，
+   * 上下只写 2px 的话第一行卡片会明显贴顶，跟左侧留白对不齐。
+   * 顺带给卡片阴影留余量，不被滚动容器裁掉。
+   */
+  padding: 13px 3px;
 }
 
 /* ---------- 筛选条 ---------- */
@@ -706,10 +709,15 @@ async function download(item: BrowseItem) {
   flex-wrap: wrap;
 }
 
+/* 后面的按钮 / 下拉保持自身宽度，剩下的空间全给搜索框 */
+.row > :not(.search-box) {
+  flex: 0 0 auto;
+}
+
 .search-box {
   position: relative;
-  /* 搜索框固定宽度，别把排序 / 类型挤到下一行 */
-  flex: 0 1 340px;
+  /* 吃掉一行里剩余的宽度；min-width 防止窄窗口下被挤到没法输入 */
+  flex: 1 1 auto;
   min-width: 180px;
   display: flex;
   align-items: center;
