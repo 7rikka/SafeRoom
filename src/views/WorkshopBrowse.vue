@@ -13,7 +13,8 @@ import { formatBytes, formatRelative, hueOf } from "@/utils";
 
 const emit = defineEmits<{
   /** 点卡片：交给解析页看详情（合集则是展开子项） */
-  (e: "resolve", id: string): void;
+  /** 第二参数是「这条是不是合集」：解析页靠它拼 /workshop 链接，才能展开子项列表 */
+  (e: "resolve", id: string, isCollection?: boolean): void;
   /** 显式选了直连又没配 key：把用户送去设置页 */
   (e: "goto-settings"): void;
   /** 没有自建库时点下载：弹出「新建库」对话框 */
@@ -551,9 +552,9 @@ async function download(item: BrowseItem) {
           :key="item.id"
           class="tile card"
           :title="`查看 #${item.id} 的详情`"
-          @click="emit('resolve', item.id)"
+          @click="emit('resolve', item.id, item.isCollection)"
         >
-          <button class="cover-btn" @click.stop="emit('resolve', item.id)">
+          <button class="cover-btn" @click.stop="emit('resolve', item.id, item.isCollection)">
             <div
               v-if="item.previewUrl && !isBroken(item.id)"
               class="cover-frame"
@@ -609,7 +610,7 @@ async function download(item: BrowseItem) {
               <button
                 v-if="item.isCollection"
                 class="btn btn-sm"
-                @click="emit('resolve', item.id)"
+                @click="emit('resolve', item.id, item.isCollection)"
               >
                 <Icon name="layers" :size="13" />
                 查看合集

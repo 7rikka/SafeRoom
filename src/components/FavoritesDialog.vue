@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useFavorites } from "@/composables/useFavorites";
+import type { FavoriteItem } from "@/types";
 import { formatBytes, formatDate, formatRelative } from "@/utils";
 
 /**
@@ -13,7 +14,7 @@ import { formatBytes, formatDate, formatRelative } from "@/utils";
  *
  * 数据全走 `useFavorites` 这份单例，取消收藏后这里立刻少一行，不用再拉一遍盘。
  */
-const emit = defineEmits<{ close: []; resolve: [id: string] }>();
+const emit = defineEmits<{ close: []; resolve: [id: string, isCollection: boolean] }>();
 
 const favorites = useFavorites();
 const keyword = ref("");
@@ -27,8 +28,9 @@ const list = computed(() => {
   );
 });
 
-function pick(id: string) {
-  emit("resolve", id);
+function pick(fav: FavoriteItem) {
+  // 合集标记必须一起传：解析页要靠它拼 /workshop 链接，否则子项列表出不来
+  emit("resolve", fav.id, !!fav.isCollection);
   emit("close");
 }
 
@@ -96,7 +98,7 @@ void favorites.load();
         </div>
 
         <ul v-else class="rows">
-          <li v-for="fav in list" :key="fav.id" class="row" @click="pick(fav.id)">
+          <li v-for="fav in list" :key="fav.id" class="row" @click="pick(fav)">
             <div class="thumb">
               <img v-if="fav.previewUrl" :src="fav.previewUrl" alt="" loading="lazy" />
               <span v-else class="thumb-fallback">{{ fav.title.slice(0, 1) || "?" }}</span>
@@ -119,7 +121,7 @@ void favorites.load();
             </div>
 
             <div class="acts">
-              <button class="icon-btn" title="在工坊页解析这一条" @click.stop="pick(fav.id)">
+              <button class="icon-btn" title="在工坊页解析这一条" @click.stop="pick(fav)">
                 <Icon name="search" :size="14" />
               </button>
               <button

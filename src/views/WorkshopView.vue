@@ -182,9 +182,12 @@ function setTab(next: WorkshopTab) {
  * 只调 `resolve()` 不切 tab 的话，请求已经在跑、界面却还停在列表上，用户会以为
  * 点了没反应——而且解析要 2~5 秒，切过去至少能看到「正在解析」。
  */
-function openFromBrowse(id: string) {
+function openFromBrowse(id: string, isCollection = false) {
   setTab("resolve");
-  void resolve(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`);
+  // 合集必须走 /workshop/filedetails：后端靠这个路径判 LinkKind 才展开子项列表，
+  // 拼成 /sharedfiles 会当成单件解析，页面上看不到「下载选中」那一列。
+  const path = isCollection ? "workshop" : "sharedfiles";
+  void resolve(`https://steamcommunity.com/${path}/filedetails/?id=${id}`);
 }
 
 /* ---------------- 解析历史：后退 / 前进（全部走缓存，不发请求） ---------------- */

@@ -1406,45 +1406,50 @@ fn looks_like_image(filename: Option<&str>) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
-/// 解析入口：网址说合集就按合集展开，否则按单个物品取，
-/// 取回来发现是图片（=其实是合集）再补一次合集展开。
+/// 解析入口：同一个 ID 两种网址都能打开（`/sharedfiles/` 和 `/workshop/`），
+/// 所以不再拿网址形状当判定依据，一律先问接口「是不是合集」。
+/// 网址提示只在探测**失败**时才用：明写 `/workshop/` 却探测不了时不能悄悄
+/// 退化成单件，否则会把合集封面那张 jpg 当 vpk 下进库。
 pub fn lookup(
     id: &str,
     hint: Option<LinkKind>,
     settings: &Settings,
     target: Option<&str>,
 ) -> AppResult<WorkshopLookup> {
-    if hint == Some(LinkKind::Collection) {
-        match collection_children(id, settings)? {
-            Some(children) => {
-                return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
+    let mut probe_failed = false;
+    match collection_children(id, settings) {
+        Ok(Some(children)) => {
+            return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
+        }
+        Ok(None) => {
+            // 接口明确说不是合集，后面直接按单件走，不必再探一次
+            crate::logs::net("http", format!("  {id} 不是合集"));
+        }
+        Err(e) => {
+            if hint == Some(LinkKind::Collection) {
+                return Err(e);
             }
-            // 网址像合集但接口说不是：当作单个物品，别把用户挡在门外
-            None => crate::logs::warn(
-                "workshop",
-                format!("{id} 的网址形如合集，但接口说不是，按单个物品处理"),
-            ),
+            crate::logs::warn("workshop", format!("{id} 合集探测失败，先按单件解析：{e}"));
+            probe_failed = true;
         }
     }
 
     let item = fetch(id, settings, target)?;
 
-    // 兜底：拿回来的要是图片，说明这是合集被当成了物品（会把封面 jpg 存成 vpk）
-    if looks_like_image(item.filename.as_deref()) {
-        let children = collection_children(id, settings).map_err(|e| {
-            AppError::other(format!(
-                "{id} 返回的是图片，看起来是合集，但查询合集信息失败：{e}"
-            ))
-        })?;
-        if let Some(children) = children {
-            crate::logs::info(
-                "workshop",
-                format!(
-                    "{id} 返回的是图片（{}），其实是合集，改按合集展开",
-                    item.filename.as_deref().unwrap_or("-")
-                ),
-            );
-            return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
+    // 探测失败时仍可能从物品接口拿到 file_type=2；filename 像图片也是合集的老特征。
+    // 这两种情况再确认一次，避免把合集封面 jpg 当普通物品下进库。
+    let api_says_collection = num(&item.raw, "file_type") == 2;
+    if probe_failed && (api_says_collection || looks_like_image(item.filename.as_deref())) {
+        match collection_children(id, settings) {
+            Ok(Some(children)) => {
+                crate::logs::info(
+                    "workshop",
+                    format!("{id} 补探测是合集（{} 个子项），改按合集展开", children.len()),
+                );
+                return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
+            }
+            Ok(None) => {}
+            Err(e) => crate::logs::warn("workshop", format!("{id} 补探测合集失败：{e}")),
         }
     }
 
