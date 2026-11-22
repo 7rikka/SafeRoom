@@ -1196,6 +1196,10 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
         item.rating = page.rating;
         item.rating_count = page.rating_count;
         item.tag_groups = page.tag_groups;
+        // 接口没给封面时，用网页上那张大图兜底（否则封面空着、直链也没法复制）
+        if item.preview_url.is_none() {
+            item.preview_url = page.preview_url;
+        }
         item.screenshots = page.screenshots;
         item.parent_collections = page.parent_collections;
         item.required_items = page.required_items;
@@ -1350,7 +1354,8 @@ fn fetch_collection(
             .get("preview_url")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(str::to_string),
+            .map(str::to_string)
+            .or(page.preview_url),
         author_steam_id: head
             .get("creator")
             .and_then(|v| v.as_str())
@@ -1875,6 +1880,8 @@ pub struct PageScrape {
     pub rating: Option<u8>,
     pub rating_count: Option<u64>,
     pub tag_groups: Vec<TagGroup>,
+    /// 封面大图。接口偶尔不给 `preview_url`，这里从网页里兜底抓一份
+    pub preview_url: Option<String>,
     pub screenshots: Vec<String>,
     pub parent_collections: Vec<ParentCollection>,
     pub required_items: Vec<RequiredItem>,
@@ -1890,10 +1897,39 @@ impl PageScrape {
             && self.rating.is_none()
             && self.rating_count.is_none()
             && self.tag_groups.is_empty()
+            && self.preview_url.is_none()
             && self.screenshots.is_empty()
             && self.parent_collections.is_empty()
             && self.required_items.is_empty()
     }
+}
+
+/// 封面大图：页面上是 `<img id="workshopItemPreviewImageMain" src="...">`。
+/// 老版页面把这个 id 挂在 `<div>` 上，背景图写在 `style="background-image:url(...)"`，
+/// 所以两种写法都认。去掉查询串——直链带 `?imw=...` 只是缩略尺寸参数。
+fn parse_preview_image(html: &str) -> Option<String> {
+    const MARKS: [&str; 2] = [
+        "id=\"workshopItemPreviewImageMain\"",
+        "class=\"workshopItemPreviewImage",
+    ];
+    for mark in MARKS {
+        let Some(at) = html.find(mark) else { continue };
+        // 标签可能很长，只在标记后面一小段里找，别抓到别处的图
+        let seg = &html[at..(at + 1200).min(html.len())];
+        for attr in ["src=\"", "url(", "url('"] {
+            let Some(p) = seg.find(attr) else { continue };
+            let rest = &seg[p + attr.len()..];
+            let end = rest
+                .find(if attr == "src=\"" { '"' } else { ')' })
+                .unwrap_or(rest.len());
+            let raw = rest[..end].trim().trim_matches('\'');
+            let base = raw.split('?').next().unwrap_or(raw);
+            if base.starts_with("http") {
+                return Some(base.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// 轮播图地址：网页把真图藏在 `rgFullScreenshotURLs` 数组里（顺序就是轮播顺序），
@@ -2190,6 +2226,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     let desc = segments_text(&desc_segments);
     let (rating, rating_count) = parse_rating(&html);
     let tag_groups = parse_tag_groups(&html);
+    let preview_url = parse_preview_image(&html);
     let screenshots = parse_screenshots(&html);
     let parent_collections = parse_parent_collections(&html);
     let required_items = parse_required_items(&html);
@@ -2204,6 +2241,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         rating,
         rating_count,
         tag_groups,
+        preview_url,
         screenshots,
         parent_collections,
         required_items,
@@ -2218,7 +2256,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     crate::logs::info(
         "workshop",
         format!(
-            "网页抓取：标题={} · 作者={} · 星级={} · 评价={} · 标签组={} · 轮播图={} · 所属合集={}",
+            "网页抓取：标题={} · 作者={} · 星级={} · 评价={} · 标签组={} · 封面={} · 轮播图={} · 所属合集={}",
             page.cn_title.as_deref().unwrap_or("-"),
             page.author_name.as_deref().unwrap_or("-"),
             page.rating.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
@@ -2226,6 +2264,7 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "-".into()),
             page.tag_groups.len(),
+            page.preview_url.as_deref().unwrap_or("-"),
             page.screenshots.len(),
             page.parent_collections.len()
         ),
@@ -5249,6 +5288,22 @@ mod tests {
             parse_creator_id(&html).as_deref(),
             Some("76561198048089766")
         );
+    }
+
+    #[test]
+    fn preview_image_from_page_html() {
+        let html = r#"<img id="workshopItemPreviewImageMain" src="https://images.steamusercontent.com/ugc/123/abc.jpg?imw=637&#38;imh=358">"#;
+        assert_eq!(
+            parse_preview_image(html).as_deref(),
+            Some("https://images.steamusercontent.com/ugc/123/abc.jpg")
+        );
+        // 老版把 id 挂在 div 上，背景图用 url('...')
+        let old = r#"<div class="workshopItemPreviewImage" style="background-image: url('https://images.steamusercontent.com/ugc/456/def.jpg?imw=500')"></div>"#;
+        assert_eq!(
+            parse_preview_image(old).as_deref(),
+            Some("https://images.steamusercontent.com/ugc/456/def.jpg")
+        );
+        assert_eq!(parse_preview_image("<html></html>"), None);
     }
 
     #[test]

@@ -95,6 +95,18 @@ async function copyDirectUrl(url: string | null | undefined, label: string) {
   else toast.error("复制失败，请手动选中链接");
 }
 
+/** 复制封面直链；没抓到封面时退回工坊页链接，别让按钮灰着点不动 */
+async function copyCover(previewUrl: string | null | undefined, pageUrl: string) {
+  const cover = (previewUrl ?? "").trim();
+  if (cover) {
+    await copyDirectUrl(cover, "封面直链");
+    return;
+  }
+  const ok = await copyText(pageUrl);
+  if (ok) toast.info("没抓到封面直链，已复制工坊页链接");
+  else toast.error("复制失败，请手动选中链接");
+}
+
 /** 合集子项的一行简介：优先网页中文那份，没有就用接口原文（已是拍平的纯文本） */
 function itemBrief(it: WorkshopItem): string {
   const text = (it.cnDescription || it.description || "").replace(/\s+/g, " ").trim();
@@ -1426,9 +1438,8 @@ function openInSteam(id: string) {
           </button>
           <button
             class="btn btn-ghost btn-sm"
-            :disabled="!item.previewUrl"
-            :title="item.previewUrl || '这个物品没有封面图'"
-            @click="copyDirectUrl(item.previewUrl, '封面直链')"
+            :title="item.previewUrl || '没抓到封面时复制工坊页链接'"
+            @click="copyCover(item.previewUrl, 'https://steamcommunity.com/sharedfiles/filedetails/?id=' + item.id)"
           >
             <Icon name="copy" :size="13" /> 复制封面直链
           </button>
@@ -1636,9 +1647,8 @@ function openInSteam(id: string) {
         <!-- 合集本身不是文件，没有 VPK 直链，只有封面 -->
         <button
           class="btn btn-ghost btn-sm"
-          :disabled="!collection.previewUrl"
-          :title="collection.previewUrl || '这个合集没有封面图'"
-          @click="copyDirectUrl(collection.previewUrl, '封面直链')"
+          :title="collection.previewUrl || '没抓到封面时复制工坊页链接'"
+          @click="copyCover(collection.previewUrl, 'https://steamcommunity.com/workshop/filedetails/?id=' + collection.id)"
         >
           <Icon name="copy" :size="13" /> 复制封面直链
         </button>
