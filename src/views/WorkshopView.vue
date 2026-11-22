@@ -749,13 +749,6 @@ function openRequired(id: string) {
 }
 
 
-const samples = [
-  { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=3830961032", label: "id=3830961032" },
-  { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=2927231410", label: "id=2927231410" },
-  { url: "https://steamcommunity.com/sharedfiles/filedetails/?id=141632373", label: "id=141632373" },
-  { url: "https://steamcommunity.com/workshop/filedetails/?id=2927240371", label: "合集 id=2927240371" },
-];
-
 async function resolve(text?: string) {
   const value = (text ?? input.value).trim();
   if (!value || loading.value) return;
@@ -1109,14 +1102,8 @@ function openInSteam(id: string) {
           {{ loading ? "解析中…" : "解析" }}
         </button>
       </div>
-      <div class="samples">
-        <span class="faint">试试：</span>
-        <button v-for="s in samples" :key="s.url" class="sample" @click="resolve(s.url)">
-          {{ s.label }}
-        </button>
-        <span v-if="progressText" class="progress-hint">
-          <Icon name="refresh" :size="12" class="spin" />{{ progressText }}
-        </span>
+      <div v-if="progressText" class="progress-hint">
+        <Icon name="refresh" :size="12" class="spin" />{{ progressText }}
       </div>
     </div>
 
@@ -1199,14 +1186,26 @@ function openInSteam(id: string) {
         <div class="item-meta">
           <div class="item-head">
             <h2 class="title">{{ displayTitle }}</h2>
-            <button
-              class="id mono copyable"
-              type="button"
-              :title="`复制物品编号 ${item.id}`"
-              @click="copyId(item.id)"
-            >
-              #{{ item.id }}
-            </button>
+            <div class="head-actions">
+              <button
+                class="id mono copyable"
+                type="button"
+                :title="`复制物品编号 ${item.id}`"
+                @click="copyId(item.id)"
+              >
+                #{{ item.id }}
+              </button>
+              <button
+                class="head-fav"
+                :class="{ on: itemFavorite }"
+                type="button"
+                :title="itemFavorite ? '取消收藏' : '收藏，之后在右上角「收藏列表」里挑'"
+                :aria-label="itemFavorite ? '取消收藏' : '收藏'"
+                @click="toggleItemFavorite()"
+              >
+                <Icon name="star" :size="14" />
+              </button>
+            </div>
           </div>
 
           <div class="chips">
@@ -1430,7 +1429,6 @@ function openInSteam(id: string) {
           >
             <Icon name="copy" :size="13" /> 复制封面直链
           </button>
-          <span class="faint target-hint">目标：{{ targetLibrary?.name ?? "还没有 MOD 库" }}</span>
         </div>
       </div>
     </article>
@@ -1464,14 +1462,26 @@ function openInSteam(id: string) {
         <div class="col-meta">
           <div class="item-head">
             <h2 class="title">{{ colTitle }}</h2>
-            <button
-              class="id mono copyable"
-              type="button"
-              :title="`复制合集编号 ${collection.id}`"
-              @click="copyId(collection.id)"
-            >
-              #{{ collection.id }}
-            </button>
+            <div class="head-actions">
+              <button
+                class="id mono copyable"
+                type="button"
+                :title="`复制合集编号 ${collection.id}`"
+                @click="copyId(collection.id)"
+              >
+                #{{ collection.id }}
+              </button>
+              <button
+                class="head-fav"
+                :class="{ on: collectionFavorite }"
+                type="button"
+                :title="collectionFavorite ? '取消收藏' : '收藏，之后在右上角「收藏列表」里挑'"
+                :aria-label="collectionFavorite ? '取消收藏' : '收藏'"
+                @click="toggleCollectionFavorite()"
+              >
+                <Icon name="star" :size="14" />
+              </button>
+            </div>
           </div>
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
@@ -1632,7 +1642,6 @@ function openInSteam(id: string) {
         <button class="btn btn-ghost btn-sm" @click="openInBrowser(collection.id)">
           <Icon name="external" :size="14" /> 使用浏览器打开
         </button>
-        <span class="faint hint">合集自己不是文件；「下载选中」逐条入队，「作为合集下载」合成一条合集任务</span>
       </div>
     </article>
 
@@ -1990,42 +1999,18 @@ function openInSteam(id: string) {
   color: var(--text-3);
 }
 
-.samples {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px dashed var(--border);
-}
-
-/* 解析进度：贴在「试试：」这一行右边，让人知道后台在跑而不是卡住 */
+/* 解析进度：解析时才出现，让人知道后台在跑而不是卡住 */
 .progress-hint {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-left: auto;
+  margin-top: 8px;
   font-size: 11px;
   color: var(--text-2);
 }
 
 .progress-hint .spin {
   color: var(--accent);
-}
-
-.sample {
-  font-size: 11px;
-  color: var(--text-2);
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--fill);
-  border: 1px solid var(--border);
-}
-
-.sample:hover {
-  color: var(--accent-text);
-  border-color: var(--accent-line);
 }
 
 /* ---------- 结果卡片 ---------- */
@@ -2251,6 +2236,45 @@ function openInSteam(id: string) {
   align-items: baseline;
   justify-content: space-between;
   gap: 10px;
+}
+
+/* 标题右侧：编号 + 收藏星。星标放在标题行，不用滚到卡片底部才找得到 */
+.head-actions {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.head-fav {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--fill);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s, border-color 0.15s;
+}
+
+.head-fav:hover {
+  color: #b8791a;
+  border-color: rgba(255, 196, 83, 0.42);
+}
+
+.head-fav.on {
+  color: #b8791a;
+  background: rgba(255, 196, 83, 0.14);
+  border-color: rgba(255, 196, 83, 0.42);
+}
+
+.head-fav.on :deep(svg) {
+  fill: currentColor;
 }
 
 .title {
@@ -2619,16 +2643,6 @@ function openInSteam(id: string) {
   flex-wrap: wrap;
 }
 
-.hint {
-  font-size: 11px;
-}
-
-/* 「目标：xx 库」跟左边那排按钮同字号（12.5px，见 .btn-sm）：
-   它说的是「这些按钮会下载到哪个库」，属于同一行信息，比按钮小一号看着像脚注 */
-.target-hint {
-  font-size: 12.5px;
-}
-
 /* ---------- 空状态 ---------- */
 
 .empty {
@@ -2950,6 +2964,9 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
   width: 22px;
   height: 22px;
+  /* 全局 button 是 display:block，svg 按基线排会偏上；这里显式居中 */
+  display: grid;
+  place-items: center;
   border-radius: 6px;
   color: var(--text-3);
 }
