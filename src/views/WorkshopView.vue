@@ -2029,11 +2029,10 @@ function openInSteam(id: string) {
 /* ---------- 结果卡片 ---------- */
 
 .item {
-  /* 撑满剩余高度：窗口高时由 flex-grow 吃掉空余；窗口矮时停在 470px，
-     让整页滚动——再压下去标题、标签和简介会糊成一团，右栏统计卡也会被裁掉底边。
-     470 是「标题 + 标签 + 至少几行简介 + 四段统计 + 底部按钮」都放得下的大致界线。 */
-  flex: 1 1 auto;
-  min-height: 470px;
+  /* 撑满剩余高度；不写死最小高度——由右侧统计卡和简介内容自己撑出下限，
+     内容多时整页滚动，不被裁在卡片里。 */
+  flex: 1 0 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -2041,12 +2040,16 @@ function openInSteam(id: string) {
   margin-bottom: 16px;
 }
 
-/* 简介正文：把卡片多出来的高度都给它。
-   长简介在框内滚动，右侧「下载到库」始终可见；窗口矮时至少留 160px 再整体滚动。 */
-.item :deep(.bb) {
+/* 简介正文：高度跟着右栏统计卡走，内容多时在框内滚动。
+   卡片高度不随简介增长，窗口矮时整页也不用为长简介拉长。 */
+.item :deep(.bb),
+.item :deep(.desc) {
   flex: 1 1 auto;
   max-height: none;
-  min-height: 160px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 /* ---------- 截图缩略图带（独立卡片） ---------- */
@@ -2199,21 +2202,23 @@ function openInSteam(id: string) {
 .item-top {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(186px, 228px);
-  /* 行高必须可收缩（minmax(0,1fr)）：不加的话行按内容撑，简介压不下去，
-     会盖到下面的合集块上——之前就是这里露出来的 */
-  grid-template-rows: minmax(0, 1fr);
+  /* 行高下限是右栏统计卡（左栏 .item-meta 用 contain:size 不参与 min-content），
+     窗口够高时 1fr 让简介吃到剩余高度；窗口矮时回落到统计卡高度，简介在框内滚。 */
+  grid-template-rows: minmax(min-content, 1fr);
   gap: 18px;
   align-items: start;
   padding: 16px 20px 0;
-  /* 卡片多出来的高度先给上排，再由 .item-meta 转给简介 */
-  flex: 1 1 auto;
+  /* 卡片多出来的高度先给上排；上排按内容撑开，不压缩 */
+  flex: 1 0 auto;
   min-height: 0;
-  /* 兜底：万一被压得比右栏还矮，别让统计框溢到下面的合集块上 */
   overflow: hidden;
 }
 
 .item-meta {
   min-width: 0;
+  /* 让栅格行高只按右栏统计卡算：左栏不拿长简介参与 min-content，
+     自身高度由栅格行给，简介再在自己框里滚。 */
+  contain: size;
   /* grid 的 align-items:start 会把它压成内容高，简介就没地方长了 */
   align-self: stretch;
   display: flex;
@@ -2237,11 +2242,10 @@ function openInSteam(id: string) {
 }
 
 /* 右栏只包住自己的内容：简介撑满或合集简介变长时，别把统计框跟着拉成一条长条。
-   但窗口矮到行高比它还小的时候，卡片会被外层 overflow 裁掉底边——
-   加 max-height: 100% 让它改为在自己框内滚动，边框和最后一行都还在。 */
+   高度完全按内容走，不再限高/内部滚动——评分、访客、收藏、分组、日期都要完整可见。 */
 .item .col-stats {
-  max-height: 100%;
-  overflow-y: auto;
+  max-height: none;
+  overflow: visible;
 }
 
 .item-head {
