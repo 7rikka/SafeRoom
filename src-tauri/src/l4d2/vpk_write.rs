@@ -824,6 +824,16 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<(
         if meta.is_dir() {
             collect_files(root, &path, out)?;
         } else if meta.is_file() {
+            // 官方 vpk.exe 走 ANSI 路径 API，完整路径超过 MAX_PATH 的文件会被静默漏掉，
+            // 产出看起来「打包成功」但少了文件。这里直接报错，把问题摆到用户面前。
+            if path_units(&path) >= MAX_PATH_UNITS {
+                return Err(AppError::other(format!(
+                    "路径太长，超过 Windows 的 {} 个字符上限（含完整路径）：{}\n\
+                     把待打包目录挪到更靠前的层级，或缩短文件名后再试",
+                    MAX_PATH_UNITS - 1,
+                    shown.display()
+                )));
+            }
             if link_count(&path)? > 1 {
                 return Err(AppError::other(format!(
                     "待打包目录里不能有硬链接（文件有多个名字）：{}",
@@ -834,6 +844,37 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> AppResult<(
         }
     }
     Ok(())
+}
+
+/// Windows 完整路径上限，含结尾的 NUL 一共 260，能写的字符是 259。
+const MAX_PATH_UNITS: usize = 260;
+
+/// 路径按 Windows 眼里的长度算（UTF-16 码元个数）。
+///
+/// `canonicalize()` 会给绝对路径套一层 `\\?\`（UNC 是 `\\?\UNC\`），那是 Rust 为了让
+/// 长路径能用自己加的前缀，用户和官方 vpk.exe 都看不到它，量长度时必须减掉，
+/// 否则阈值会比官方严 4 个字符。
+#[cfg(windows)]
+fn path_units(path: &Path) -> usize {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let sep = b'\\' as u16;
+    let unc = [sep, sep, b'?' as u16, sep, b'U' as u16, b'N' as u16, b'C' as u16, sep];
+    let verbatim = [sep, sep, b'?' as u16, sep];
+    // `\\?\UNC\` 换成 `\\` 少 6 个字符，`\\?\` 直接去掉少 4 个
+    let prefix_len = if wide.starts_with(&unc) {
+        6
+    } else if wide.starts_with(&verbatim) {
+        4
+    } else {
+        0
+    };
+    wide.len().saturating_sub(prefix_len)
+}
+
+#[cfg(not(windows))]
+fn path_units(path: &Path) -> usize {
+    path.to_string_lossy().chars().count()
 }
 
 /// 符号链接、目录联接（junction）以及其它重解析点都算链接。
@@ -1559,5 +1600,22 @@ mod tests {
         let json = kv_json(&obj, 0);
         assert!(json.contains("\"AddonInfo\": {"), "{json}");
         assert!(json.contains("\"title\": \"Test\""), "{json}");
+    }
+
+    /// 长度要按「用户看到的路径」算：`canonicalize()` 加的 `\\?\` 前缀不算。
+    #[test]
+    #[cfg(windows)]
+    fn counts_path_length_without_verbatim_prefix() {
+        assert_eq!(path_units(Path::new(r"\\?\C:\a\b")), r"C:\a\b".len());
+        assert_eq!(
+            path_units(Path::new(r"\\?\UNC\srv\share\x")),
+            r"\\srv\share\x".len()
+        );
+        // 259 是官方还能处理的极限，260 就该被拦下来
+        let ok = format!(r"C:\{}", "a".repeat(256));
+        assert_eq!(path_units(Path::new(&ok)), 259);
+        let bad = format!(r"C:\{}", "a".repeat(257));
+        assert_eq!(path_units(Path::new(&bad)), 260);
+        assert!(path_units(Path::new(&bad)) >= MAX_PATH_UNITS);
     }
 }
