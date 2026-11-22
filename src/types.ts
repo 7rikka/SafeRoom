@@ -1306,6 +1306,13 @@ export interface VpkEntryView {
   text: string | null;
   truncated: boolean;
   kv: KvPair[];
+  /**
+   * 键值文件按原文结构转成的 JSON 文本（保留嵌套与同名重复键）。
+   *
+   * 有嵌套块或同名块时 `kv` 为空、只给这个：扁平成 `组.键` 的表会丢结构，
+   * soundscapes 这类文件必须看嵌套 JSON 才对得上原意。
+   */
+  json: string | null;
   /** 图片 / 音频的预览数据（`data:` URL）；超过上限或格式不认识时为 null */
   media: EntryMedia | null;
   /** 需要额外告诉用户的一句话（例如「文件太大，没生成预览」） */

@@ -76,27 +76,57 @@ function label(key: string): string {
   return LABELS[short] ? `${LABELS[short]}（${short}）` : short;
 }
 
-/** 原文 / JSON 两种显示方式，JSON 由扁平键值还原成嵌套结构 */
-const rawMode = ref<"text" | "json">("text");
+/**
+ * 解析结果只有一个框，用分段按钮在几种视图之间切。
+ *
+ * 键值文件三种视图：表格（扁平、信息不丢时才有）、原文、JSON（后端按 KeyValues
+ * 原文结构生成）。以前是「解析结果」+「原始内容」两块并排堆着，同一个文件的两种
+ * 表示各占一屏，来回对照还得上下滚。
+ */
+type ViewId = "table" | "text" | "json";
 
-/** `AddonInfo.title` → `{ AddonInfo: { title: ... } }` */
-const jsonText = computed(() => {
-  const root: Record<string, unknown> = {};
-  for (const pair of props.entry?.kv ?? []) {
-    const parts = pair.key.split(".");
-    let node = root;
-    for (const part of parts.slice(0, -1)) {
-      if (typeof node[part] !== "object" || node[part] === null) node[part] = {};
-      node = node[part] as Record<string, unknown>;
-    }
-    node[parts[parts.length - 1]] = pair.value;
-  }
-  return JSON.stringify(root, null, 2);
+const view = ref<ViewId>("table");
+
+const views = computed<{ id: ViewId; label: string }[]>(() => {
+  const e = props.entry;
+  if (!e) return [];
+  const list: { id: ViewId; label: string }[] = [];
+  if (e.kv.length) list.push({ id: "table", label: "表格" });
+  if (e.text) list.push({ id: "text", label: "原文" });
+  if (e.json) list.push({ id: "json", label: "JSON" });
+  return list;
 });
 
-const shownText = computed(() =>
-  rawMode.value === "json" ? jsonText.value : (props.entry?.text ?? ""),
+/** 视图可能比数据晚一步（切换文件时），落回第一个可用项 */
+const activeView = computed<ViewId>(() => {
+  const ids = views.value.map((v) => v.id);
+  if (ids.includes(view.value)) return view.value;
+  if (ids.includes("table")) return "table";
+  return ids.includes("json") ? "json" : "text";
+});
+
+/** 默认停在解析结果上；解析不出结构（比如语法错）才退回原文 */
+watch(
+  () => props.entry,
+  (e) => {
+    if (!e) return;
+    view.value = e.kv.length ? "table" : e.json ? "json" : "text";
+  },
+  { immediate: true },
 );
+
+const jsonText = computed(() => props.entry?.json ?? "");
+
+/** 解析出东西了才叫「解析结果」，普通文本（或键值语法错）就是文件内容 */
+const panelTitle = computed(() =>
+  props.entry?.kv.length || props.entry?.json ? "解析结果" : "文件内容",
+);
+
+/** 框里的内容：表格走 entry.kv，其余两种都是纯文本 */
+const shownText = computed(() => {
+  if (activeView.value === "json") return jsonText.value;
+  return props.entry?.text ?? "";
+});
 
 async function copyJson() {
   try {
@@ -112,7 +142,7 @@ async function copy() {
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
-    toast.success("已复制文件内容");
+    toast.success("已复制原文");
   } catch {
     toast.error("复制失败：当前窗口没有剪贴板权限");
   }
@@ -185,41 +215,39 @@ async function copy() {
           </div>
         </template>
 
-        <template v-else-if="entry.kind === 'kv' && entry.kv.length">
-          <h3 class="sec">解析结果</h3>
-          <table class="kv">
-            <tbody>
-              <tr v-for="pair in entry.kv" :key="pair.key">
-                <th>{{ label(pair.key) }}</th>
-                <td>{{ pair.value }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </template>
-
         <template v-if="entry.text">
-          <div class="sec-row">
-            <h3 class="sec">{{ rawMode === "json" ? "JSON" : entry.kind === "kv" ? "原始内容" : "文件内容" }}</h3>
-            <div v-if="entry.kind === 'kv' && entry.kv.length" class="seg">
-              <SlideThumb />
-              <button
-                class="seg-btn"
-                :class="{ active: rawMode === 'text' }"
-                @click="rawMode = 'text'"
-              >
-                原文
-              </button>
-              <button
-                class="seg-btn"
-                :class="{ active: rawMode === 'json' }"
-                @click="rawMode = 'json'"
-              >
-                转成 JSON
-              </button>
+          <div class="text-box">
+            <div class="sec-row">
+              <h3 class="sec">{{ panelTitle }}</h3>
+              <div v-if="views.length > 1" class="seg">
+                <SlideThumb />
+                <button
+                  v-for="v in views"
+                  :key="v.id"
+                  class="seg-btn"
+                  :class="{ active: activeView === v.id }"
+                  @click="view = v.id"
+                >
+                  {{ v.label }}
+                </button>
+              </div>
             </div>
+
+            <div class="panel">
+              <div v-if="activeView === 'table'" class="panel-scroll">
+                <table class="kv">
+                  <tbody>
+                    <tr v-for="pair in entry.kv" :key="pair.key">
+                      <th>{{ label(pair.key) }}</th>
+                      <td>{{ pair.value }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <pre v-else class="code">{{ shownText }}</pre>
+            </div>
+            <p v-if="entry.truncated" class="note">文件较大，只显示了前 64 KB</p>
           </div>
-          <pre class="code">{{ shownText }}</pre>
-          <p v-if="entry.truncated" class="note">文件较大，只显示了前 64 KB</p>
         </template>
 
         <div v-else-if="entry.kind === 'binary'" class="binary">
@@ -231,10 +259,10 @@ async function copy() {
 
       <footer v-if="entry?.text" class="foot">
         <button class="btn btn-ghost btn-sm" @click="copy">
-          <Icon name="copy" :size="13" /> 复制内容
+          <Icon name="copy" :size="13" /> 复制原文
         </button>
         <button
-          v-if="entry.kind === 'kv' && entry.kv.length"
+          v-if="entry.json"
           class="btn btn-ghost btn-sm"
           @click="copyJson"
         >
@@ -281,18 +309,67 @@ async function copy() {
 .preview-inline {
   display: flex;
   flex-direction: column;
+  /* basis 0：内容多长都不参与分高度，只吃卡片给的那块 */
+  flex: 1 1 0;
   width: 100%;
   min-height: 0;
   background: transparent;
 }
 
+/*
+ * 高度由卡片给：内容比剩下的一屏还长时，滚动条落在预览框内部，
+ * 而不是把整页顶出一条纵向滚动条。
+ */
 .preview-inline .body {
-  flex: none;
-  overflow: visible;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   padding: 0;
 }
 
+/* 文本类预览：说明行固定，框吃掉剩下的高度，框里的代码自己滚 */
+.preview-inline .text-box {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-inline .text-box > .sec-row,
+.preview-inline .text-box > .note {
+  flex: 0 0 auto;
+}
+
+.preview-inline .panel {
+  flex: 1 1 0;
+  /* 留个下限：这样窗口再矮也能看到两三行，不会缩成一条线 */
+  min-height: 96px;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-inline .panel > .panel-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.preview-inline .panel > .code {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+}
+
+/* 图片 / 音频：别被 flex 压扁，超高了交给 .body 滚 */
+.preview-inline .media-box,
+.preview-inline .binary,
+.preview-inline .note {
+  flex: 0 0 auto;
+}
+
 .preview-inline .foot {
+  flex: 0 0 auto;
   margin-top: 10px;
   padding: 10px 0 0;
   border-top: none;
@@ -421,13 +498,23 @@ async function copy() {
   color: var(--text-3);
 }
 
+/* 解析结果 / 原文 / JSON 共用的外框：换视图只换里面的内容，框本身不动 */
+.panel {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+/* 条目多的时候在框里滚：给表格一层可滚动容器，别指望 table 自己滚 */
+.panel-scroll {
+  overflow: auto;
+}
+
 .kv {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  overflow: hidden;
 }
 
 .kv th,
@@ -447,7 +534,8 @@ async function copy() {
   width: 42%;
   font-weight: 500;
   color: var(--text-3);
-  background: var(--fill);
+  /* 外框已经是 --fill，表头要再压一档才分得出来 */
+  background: var(--panel);
   white-space: nowrap;
 }
 
@@ -456,12 +544,10 @@ async function copy() {
   word-break: break-word;
 }
 
+/* 滚动条留给代码块自己，边框/底色归 .panel，不然框里套框 */
 .code {
   margin: 0;
   padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--fill);
   color: var(--text-2);
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 11.5px;

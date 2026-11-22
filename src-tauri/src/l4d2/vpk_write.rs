@@ -65,8 +65,16 @@ pub struct VpkEntryView {
     pub text: Option<String>,
     /// 超过预览上限被截断
     pub truncated: bool,
-    /// 键值文件扁平化后的结果（分组用 `组.键` 表示）
+    /// 键值文件扁平化后的结果（分组用 `组.键` 表示）。
+    ///
+    /// 只在**扁平化不丢信息**时才给（addoninfo 这种一层分组 + 不重名）；
+    /// 嵌套块、同名重复键的（soundscapes 之类）留空，改看 [`json`](Self::json)。
     pub kv: Vec<KvPair>,
+    /// 键值文件按原文结构转成的 JSON 文本（保留嵌套与同名重复键）。
+    ///
+    /// 前端直接显示这段字符串：`soundscapes` 这类文件里同名块成对出现，
+    /// 扁平成 `组.键` 之后分不清哪个值属于哪个块，只有嵌套结构才是对的。
+    pub json: Option<String>,
     /// 图片 / 音频的预览数据（`data:` URL）；太大或不认识这个格式时为 `None`
     pub media: Option<EntryMedia>,
     /// 有一句话要额外告诉用户（比如「超过预览上限」）
@@ -150,6 +158,7 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
             text: None,
             truncated: false,
             kv: Vec::new(),
+            json: None,
             media: None,
             note: None,
         });
@@ -157,27 +166,31 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
 
     let text = crate::l4d2::vpk::decode_text(slice);
     let is_kv = ext == "txt" || ext == "vdf" || ext == "kv";
-    let kv = if is_kv {
+    let (kv, json) = if is_kv {
         match crate::l4d2::keyvalues::parse(&text) {
             Ok(obj) => {
-                let mut out = Vec::new();
-                flatten_kv(&obj, "", &mut out);
-                out
+                // 扁平表只在信息不丢的时候给；嵌套/重名的文件交给 JSON
+                let mut flat = Vec::new();
+                if !kv_is_lossy(&obj, 0) {
+                    flatten_kv(&obj, "", &mut flat);
+                }
+                (flat, Some(kv_json(&obj, 0)))
             }
-            Err(_) => Vec::new(),
+            Err(_) => (Vec::new(), None),
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     Ok(VpkEntryView {
         path: entry.path.clone(),
         bytes: size as u64,
         crc: entry.crc,
-        kind: if kv.is_empty() { "text" } else { "kv" }.to_string(),
+        kind: if json.is_some() { "kv" } else { "text" }.to_string(),
         text: Some(text),
         truncated,
         kv,
+        json,
         media: None,
         note: None,
     })
@@ -201,6 +214,7 @@ fn media_view(
         text: None,
         truncated: false,
         kv: Vec::new(),
+        json: None,
         media: Some(EntryMedia {
             mime: mime.to_string(),
             data_url: data_url(mime, bytes),
@@ -239,6 +253,7 @@ fn oversize_view(path: &str, size: u64, crc: u32) -> VpkEntryView {
         text: None,
         truncated: false,
         kv: Vec::new(),
+        json: None,
         media: None,
         note: Some(format!(
             "文件 {} MB，超过 {} MB 预览上限（解包之后可以看原文件）",
@@ -420,6 +435,91 @@ fn flatten_kv(obj: &crate::l4d2::keyvalues::KvObject, prefix: &str, out: &mut Ve
             KvValue::Obj(child) => flatten_kv(child, &full, out),
         }
     }
+}
+
+/// 扁平化会不会丢信息。
+///
+/// 两种情况会丢：同一层出现重名键（`soundscapes` 里成对的 `playlooping` 块，
+/// 平铺后分不清哪个值属于哪个块），或者块里还套块（第二层起的层级前缀没有
+/// 语义，`a.b.c` 读不出结构）。一层分组是安全的，addoninfo 就是这种。
+fn kv_is_lossy(obj: &crate::l4d2::keyvalues::KvObject, depth: usize) -> bool {
+    use crate::l4d2::keyvalues::KvValue;
+    let mut seen: Vec<&str> = Vec::with_capacity(obj.len());
+    for (key, value) in obj {
+        if seen.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+            return true;
+        }
+        seen.push(key);
+        if let KvValue::Obj(child) = value {
+            if depth >= 1 || kv_is_lossy(child, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 按原文结构转成 JSON 文本。
+///
+/// - 顺序按键第一次出现的位置，不排字典序（文件里的顺序本身有含义）；
+/// - 同一层重名的键在 JSON 对象里没法重复，合并成数组，仍按原顺序排。
+fn kv_json(obj: &crate::l4d2::keyvalues::KvObject, indent: usize) -> String {
+    use crate::l4d2::keyvalues::KvValue;
+    let pad = "  ".repeat(indent);
+    if obj.is_empty() {
+        return "{}".to_string();
+    }
+
+    // 分组：同名（大小写不敏感，Source 引擎不区分）的键收在一起
+    let mut groups: Vec<(&str, Vec<&KvValue>)> = Vec::with_capacity(obj.len());
+    for (key, value) in obj {
+        match groups.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            Some((_, vals)) => vals.push(value),
+            None => groups.push((key.as_str(), vec![value])),
+        }
+    }
+
+    let inner = "  ".repeat(indent + 1);
+    let mut out = String::from("{\n");
+    for (index, (key, vals)) in groups.iter().enumerate() {
+        out.push_str(&inner);
+        out.push_str(&json_quote(key));
+        out.push_str(": ");
+        if let [only] = vals.as_slice() {
+            out.push_str(&kv_json_value(only, indent + 1));
+        } else {
+            out.push_str("[\n");
+            for (i, val) in vals.iter().enumerate() {
+                out.push_str(&"  ".repeat(indent + 2));
+                out.push_str(&kv_json_value(val, indent + 2));
+                if i + 1 < vals.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&inner);
+            out.push(']');
+        }
+        if index + 1 < groups.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(&pad);
+    out.push('}');
+    out
+}
+
+fn kv_json_value(value: &crate::l4d2::keyvalues::KvValue, indent: usize) -> String {
+    match value {
+        crate::l4d2::keyvalues::KvValue::Str(s) => json_quote(s),
+        crate::l4d2::keyvalues::KvValue::Obj(child) => kv_json(child, indent),
+    }
+}
+
+/// JSON 字符串字面量：转义交给 serde，别自己拼引号。
+fn json_quote(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
 }
 
 /// 一个待打包的条目。
@@ -1416,5 +1516,48 @@ mod tests {
         let err = build_vpk(&entries).unwrap_err().to_string();
         assert!(err.contains("重名"), "{err}");
         assert!(err.contains("scripts/DUP.txt"), "要点名是哪个文件：{err}");
+    }
+
+    /// 嵌套 / 重名块必须走 JSON：扁平表看不出哪个值属于哪个块。
+    #[test]
+    fn nested_kv_goes_to_json_and_keeps_repeated_blocks() {
+        let src = r#"
+"sc_test"
+{
+    "dsp" "1"
+    "playlooping"
+    {
+        "volume" "1.0"
+        "wave" "sh1/cliff2.wav"
+    }
+    "playlooping"
+    {
+        "volume" "0.5"
+        "wave" "sh1/buildup0.wav"
+    }
+}
+"#;
+        let obj = crate::l4d2::keyvalues::parse(src).unwrap();
+        assert!(kv_is_lossy(&obj, 0), "重名块要判成会丢信息");
+
+        let json = kv_json(&obj, 0);
+        assert!(json.contains("\"playlooping\": ["), "{json}");
+        assert!(json.contains("sh1/cliff2.wav"), "{json}");
+        assert!(json.contains("sh1/buildup0.wav"), "{json}");
+        // 键顺序按原文，不排字典序：dsp 在 playlooping 前面
+        let dsp = json.find("\"dsp\"").unwrap();
+        let loop_at = json.find("\"playlooping\"").unwrap();
+        assert!(dsp < loop_at, "{json}");
+    }
+
+    /// addoninfo 这种一层分组不丢信息，仍然走表格。
+    #[test]
+    fn flat_kv_keeps_the_table_view() {
+        let src = "\"AddonInfo\"\n{\n\t\"title\" \"Test\"\n\t\"addonversion\" \"3\"\n}\n";
+        let obj = crate::l4d2::keyvalues::parse(src).unwrap();
+        assert!(!kv_is_lossy(&obj, 0));
+        let json = kv_json(&obj, 0);
+        assert!(json.contains("\"AddonInfo\": {"), "{json}");
+        assert!(json.contains("\"title\": \"Test\""), "{json}");
     }
 }

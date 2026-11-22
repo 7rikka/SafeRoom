@@ -1948,6 +1948,7 @@ export const mockApi = {
         text: null,
         truncated: false,
         kv: [],
+        json: null,
         media: {
           mime: "image/svg+xml",
           dataUrl: `data:image/svg+xml,${encodeURIComponent(svg)}`,
@@ -1966,6 +1967,7 @@ export const mockApi = {
         text: null,
         truncated: false,
         kv: [],
+        json: null,
         media: { mime: "audio/wav", dataUrl: demoWav(), width: null, height: null },
         note: null,
       };
@@ -1989,6 +1991,19 @@ export const mockApi = {
             { key: "AddonInfo.description", value: "浏览器预览模式下的假数据" },
           ]
         : [],
+      json: isAddon
+        ? JSON.stringify(
+            {
+              AddonInfo: {
+                addonSteamAppID: "550",
+                title: "演示 Mod",
+                description: "浏览器预览模式下的假数据",
+              },
+            },
+            null,
+            2,
+          )
+        : null,
       media: null,
       note: null,
     };
