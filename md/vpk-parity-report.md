@@ -320,3 +320,71 @@ VPK 目录树里每条文件元数据是 18 字节：`crc32(4) + preload(2) + ar
 验证：`vue-tsc` 通过、`cargo test l4d2::vpk` 18/18（`builds_tree_summary` 增加 CRC 断言）、应用重编启动后 CDP 实测、`verify.mjs` 四页巡检 exit 0。以上改动未提交。
 
 
+
+### 13. 路径超 MAX_PATH 改为报错（2026-11-23 00:00–00:05）
+
+此前本程序能封 261 字符路径的包，官方 `vpk.exe` 会静默漏掉文件、产出 13 B 空包（见 10.1 的 T123）。
+按「与官方一致、且不产出看起来成功实则缺文件的包」的要求，封包前显式检查：
+
+- `collect_files` 对每个待打包文件量**完整路径**长度，`>= 260` 直接报错，文案带上相对路径并提示「把目录挪浅一点或缩短文件名」；
+- 长度按 Windows 眼里的字符数算：`canonicalize()` 会加 `\\?\`（UNC 是 `\\?\UNC\`）前缀，测量时减掉，否则阈值比官方严 4 个字符；
+- 259 字符仍然放行（官方实测的上限），260 起拒绝。
+
+实测（同一台机器，`vpk_pack` 直调）：
+
+| 样本 | 完整路径 | 结果 |
+| ---- | ---- | ---- |
+| `maxpath-ok` | 259 字符 | 打包成功，1 文件 / 235 B |
+| `maxpath-too` | 260 字符 | 报错：`路径太长，超过 Windows 的 259 个字符上限（含完整路径）：aaaa….txt` + 处理建议 |
+
+单测 `counts_path_length_without_verbatim_prefix` 覆盖前缀剥离与 259/260 边界。
+
+### 14. 打包 > 1 GiB 单文件（2026-11-23 00:00–00:07）
+
+样本：`big1g\huge.bin` = 1,073,741,825 字节（1 GiB + 1，首尾各写 4 字节标记，中间为 0）。
+
+| 项 | 本程序 `vpk_pack` | 官方 `vpk.exe big1g` |
+| ---- | ---- | ---- |
+| 结果 | 成功 | **失败**：rc=3，无任何输出、不产出 `.vpk` |
+| 耗时 | 11.1 s | — |
+| 产物 | 1,073,741,869 B（比数据段多 44 B 结构开销） | 无 |
+| 目录树 CRC | `f7aa9ebf` | — |
+| 源文件 CRC（Python `zlib.crc32`） | `f7aa9ebf` | — |
+
+- 官方侧失败原因：`vpk.exe` 是 32 位进程（L4D2 2009 年的工具），装不下 1 GiB 级缓冲；退出码 3、零输出，属于静默失败。
+- 交叉兼容：官方 `vpk.exe l dump.vpk` 能正常列出 `huge.bin`（rc=0），说明本程序产出的大包格式合法。
+- **内存代价**：打包期间 `PeakWorkingSet64` 实测 **3119 MB**（约 3× 文件体积）——`collect_files` 之后 `std::fs::read` 整份读入、`build_vpk` 再复制一份输出、CRC 再扫一遍。解包侧早已流式（1 GiB 峰值 51 MB），打包侧还没改；真要封 >1 GiB 的包，建议后续改成「边读边算 CRC + 直接写盘」。
+
+验证：`cargo test l4d2::vpk` 20/20、`vue-tsc` 通过、应用重编启动后 CDP 实测，产物已删除（样本可用 `%TEMP%\saferoom-commit\make-maxpath-big.py` 复现）。
+
+### 15. 键值文件按原文结构转 JSON（2026-11-23 00:08–00:20）
+
+问题：`scripts/soundscapes_*.txt` 这类文件的「解析结果」是一长串重复的 `dsp` / `playlooping.volume` / `playlooping.wave`，
+看不出哪个值属于哪个块——`flatten_kv` 把嵌套块拍平成 `组.键`，同名块（`playlooping` 成对出现）直接被并到一串里。
+
+改法（后端出结构、前端只负责显示）：
+
+| 位置 | 改动 |
+| ---- | ---- |
+| `l4d2/vpk_write.rs` | 新增 `kv_is_lossy()`：同层重名键、或块内再套块 → 扁平化会丢信息；新增 `kv_json()`：按原文结构输出 JSON，键序按首次出现，重名键合并成**数组** |
+| `VpkEntryView` | 新增 `json: Option<String>`；`kv` 只在**不丢信息**时返回（addoninfo 这种一层分组），此时 `kind` 仍为 `kv` |
+| `VpkFileDrawer.vue` | 有 `kv` → 表格（原样）；只有 `json` → 「解析结果」直接显示 JSON 代码块；「复制 JSON」条件改成 `entry.json`；删掉前端自己按点号还原嵌套的 `jsonText` 逻辑 |
+
+实测 `2927234358.vpk` → `scripts/soundscapes_l4d_sh05_hospital.txt`（13.8 KB，CRC `F03108BB`）：
+
+```json
+{
+  "fallingapart": {
+    "dsp": "1",
+    "playlooping": [
+      { "volume": "1.0", "wave": "sh1/cliff2.wav", "pitch": "100", "attenuation": "ATTN_NONE" },
+      { "volume": "1.0", "wave": "sh1/buildup0.wav", "pitch": "100", "attenuation": "ATTN_NONE" }
+    ]
+  },
+  "suspense0": { "dsp": "1", "playlooping": { … } }
+}
+```
+
+（`fallingapart` 下两个 `playlooping` 块 → 数组；`suspense0` 只有一个 → 对象。）
+
+单测：`nested_kv_goes_to_json_and_keeps_repeated_blocks`（重名块判 lossy、JSON 里成数组、键序保留）、`flat_kv_keeps_the_table_view`（addoninfo 仍走表格）。
