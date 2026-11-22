@@ -2667,8 +2667,9 @@ function openInSteam(id: string) {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  /* 按内容撑开，别为了塞进一屏把列表压没 */
-  flex: 0 0 auto;
+  /* 吃掉页面剩余高度：合集页上面只有搜索条，卡片不该在下面留一大块空白。
+     内容比一屏长时仍按内容撑开，由 .view.fit 自己滚。 */
+  flex: 1 0 auto;
 }
 
 .col-head {
@@ -2858,11 +2859,10 @@ function openInSteam(id: string) {
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 10px;
-  /* 至少这么高（再长的简介也抢不走），再长就在框里自己滚，
-     不至于把整页拉到几百条的长度 */
-  flex: 0 0 auto;
-  min-height: 360px;
-  max-height: 62vh;
+  /* 跟着卡片一起长高：卡片撑满一屏时列表占掉多出来的空间；
+     内容比空间长就保持 min-height 并在框内滚，不把整页拉到几百条长。 */
+  flex: 1 1 auto;
+  min-height: 240px;
   overflow-y: auto;
   overflow-x: hidden;
 }
