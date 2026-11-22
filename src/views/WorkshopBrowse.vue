@@ -133,6 +133,11 @@ watch(
 const addingId = ref<string | null>(null);
 /** 封面 404 的 id：Steam 缩略图偶尔挂，别留一个空洞 */
 const brokenCovers = ref<string[]>([]);
+/**
+ * 方图封面的 id：Steam 有些预览图是 1:1，16:9 容器用 cover 会把上下裁掉。
+ * 加载后按比例判定，方图改用 contain 完整显示（宽图仍铺满）。
+ */
+const squareCovers = ref<string[]>([]);
 
 /**
  * 只有「显式直连且没配 key」才会读不到列表：空串 / 漏配都走内置中转。
@@ -253,6 +258,8 @@ async function load(nextPage = page.value) {
     total.value = res.total;
     items.value = res.items;
     page.value = res.page;
+    brokenCovers.value = [];
+    squareCovers.value = [];
     // 等新卡片进 DOM 再量一次真实行高（列数已经由容器宽度定好）
     await nextTick();
     measureGrid();
@@ -365,6 +372,24 @@ function markBroken(id: string) {
 
 function isBroken(id: string) {
   return brokenCovers.value.includes(id);
+}
+
+/** 图片加载完读原始比例：接近正方形就用 contain，别把方图上下裁掉 */
+function onCoverLoad(e: Event, id: string) {
+  const img = e.target as HTMLImageElement;
+  const ratio = img.naturalWidth / img.naturalHeight;
+  if (ratio > 0.8 && ratio < 1.25 && !squareCovers.value.includes(id)) {
+    squareCovers.value.push(id);
+  }
+}
+
+function isSquare(id: string) {
+  return squareCovers.value.includes(id);
+}
+
+/** 塞进 CSS 变量当 url("…") 用，先转义引号和反斜杠，免得样式值被截断 */
+function cssUrl(url: string) {
+  return `url("${url.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")`;
 }
 
 /* ---------------- 下载 ---------------- */
@@ -520,14 +545,22 @@ async function download(item: BrowseItem) {
           @click="emit('resolve', item.id)"
         >
           <button class="cover-btn" @click.stop="emit('resolve', item.id)">
-            <img
+            <div
               v-if="item.previewUrl && !isBroken(item.id)"
-              class="cover"
-              :src="item.previewUrl"
-              alt=""
-              loading="lazy"
-              @error="markBroken(item.id)"
-            />
+              class="cover-frame"
+              :class="{ square: isSquare(item.id) }"
+              :style="{ '--cover-url': cssUrl(item.previewUrl) }"
+            >
+              <img
+                class="cover"
+                :src="item.previewUrl"
+                alt=""
+                loading="lazy"
+                decoding="async"
+                @load="onCoverLoad($event, item.id)"
+                @error="markBroken(item.id)"
+              />
+            </div>
             <div v-else class="cover cover-fallback" :style="coverStyle(item)">
               {{ item.title.slice(0, 1) }}
             </div>
@@ -948,14 +981,44 @@ async function download(item: BrowseItem) {
   cursor: pointer;
 }
 
-.cover {
-  display: block;
+/* 封面容器固定 16:9，不撑高卡片（虚拟滚动行高固定） */
+.cover-frame {
+  position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: var(--panel-3);
+}
+
+.cover {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
   object-fit: cover;
 }
 
+/*
+ * 方图：正图 contain 完整显示，两侧空白用同一张图放大模糊垫底，
+ * 这样左右不再是大块纯色空白、又不会裁掉内容。容器高度不变。
+ */
+.cover-frame.square::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--cover-url);
+  background-size: cover;
+  background-position: center;
+  filter: blur(14px) brightness(0.68);
+  transform: scale(1.1);
+}
+
+.cover-frame.square .cover {
+  object-fit: contain;
+}
+
 .cover-fallback {
+  aspect-ratio: 16 / 9;
   display: flex;
   align-items: center;
   justify-content: center;
