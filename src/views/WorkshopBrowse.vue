@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
@@ -73,6 +73,28 @@ const error = ref<string | null>(null);
 /** 根节点：翻页后要拿它找到外层的滚动容器 */
 const root = ref<HTMLElement | null>(null);
 
+/* ---------------- 虚拟滚动 ----------------
+ * 一页 100 张卡片全挂在 DOM 上是滚动卡顿的主因（每张还有 backdrop-filter 和 3 个标签）。
+ * 卡片等高（标题固定两行、封面固定 16:9），所以按行虚拟：只渲染视口前后各 2 行，
+ * 上下用占位撑出总高度，滚动条位置和亲手拖到底部的行为都保持原样。
+ */
+const GAP = 12;
+const MIN_COL = 212;
+/** 视口上下各多渲染几行，快速拖动时不露白 */
+const OVERSCAN = 2;
+/** 卡片布局高度 + gap 的实测兜底值；真实值在卡片渲染后由 ResizeObserver 覆盖 */
+const ROW_FALLBACK = 286;
+const resultsEl = ref<HTMLElement | null>(null);
+const gridEl = ref<HTMLElement | null>(null);
+const scrollY = ref(0);
+const viewportH = ref(600);
+const colCount = ref(1);
+const rowHeight = ref(ROW_FALLBACK);
+/** 正在滚动：滚动期间掐掉 hover 动效，避免鼠标划过一排卡片时连续重绘 */
+const scrolling = ref(false);
+let scrollIdle: ReturnType<typeof setTimeout> | undefined;
+let resizeObserver: ResizeObserver | undefined;
+
 const sort = ref("recent_updated");
 const filetype = ref(0);
 /** 输入框里的字（还没提交） */
@@ -132,6 +154,60 @@ const ownedIds = computed(() => {
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / 100)));
 
+/**
+ * 虚拟窗口：按行算出这一段该渲染哪些卡片。
+ * startRow/endRow 用 scrollY 推，上下留 OVERSCAN 行缓冲；padding 用真实行高撑出
+ * 完整滚动高度，滚动条长度和拖动感觉跟全量渲染时一致。
+ */
+const totalRows = computed(() => Math.ceil(items.value.length / colCount.value));
+const startRow = computed(() =>
+  Math.max(0, Math.floor(scrollY.value / rowHeight.value) - OVERSCAN),
+);
+const endRow = computed(() =>
+  Math.min(
+    totalRows.value,
+    Math.ceil((scrollY.value + viewportH.value) / rowHeight.value) + OVERSCAN,
+  ),
+);
+const visibleItems = computed(() =>
+  items.value.slice(startRow.value * colCount.value, endRow.value * colCount.value),
+);
+const paddingTop = computed(() => startRow.value * rowHeight.value);
+const paddingBottom = computed(() =>
+  Math.max(0, (totalRows.value - endRow.value) * rowHeight.value),
+);
+/** 网格用固定列数（列宽 1fr 平分），不再 auto-fill——虚拟窗口的行数要跟列数对得上 */
+const gridStyle = computed(() => ({
+  gridTemplateColumns: `repeat(${colCount.value}, minmax(0, 1fr))`,
+  paddingTop: `${paddingTop.value}px`,
+  paddingBottom: `${paddingBottom.value}px`,
+}));
+
+/** 容器尺寸变化（窗口缩放、字号切换）时重算列数和行高 */
+function measureGrid() {
+  const results = resultsEl.value;
+  const grid = gridEl.value;
+  if (!results || !grid) return;
+  viewportH.value = results.clientHeight;
+  // 用 results 的宽度算列数（减掉左右 padding），和 auto-fill 的规则一致
+  const inner = results.clientWidth - 6;
+  colCount.value = Math.max(1, Math.floor((inner + GAP) / (MIN_COL + GAP)));
+  const tile = grid.querySelector<HTMLElement>(".tile");
+  if (tile) rowHeight.value = tile.offsetHeight + GAP;
+}
+
+/** 滚动事件：更新虚拟窗口，滚动期间标记 scrolling 关掉 hover 动效 */
+function onScroll() {
+  const el = resultsEl.value;
+  if (!el) return;
+  scrollY.value = el.scrollTop;
+  scrolling.value = true;
+  if (scrollIdle) clearTimeout(scrollIdle);
+  scrollIdle = setTimeout(() => {
+    scrolling.value = false;
+  }, 120);
+}
+
 /* ---------------- 加载 ---------------- */
 
 /**
@@ -147,8 +223,16 @@ let seq = 0;
  * 用户翻到一半点「下一页」，不回去就会停在新一页的中间，还以为漏了几十条。
  */
 function scrollTop() {
-  const scroller = root.value?.querySelector<HTMLElement>(".results");
-  scroller?.scrollTo({ top: 0, behavior: "smooth" });
+  const scroller = resultsEl.value;
+  if (!scroller) return;
+  scroller.scrollTop = 0;
+  scrollY.value = 0;
+  // 浏览器可能在 reload 后异步恢复旧滚动位置（且不触发 scroll 事件），
+  // 下一帧再归零一次，避免虚拟窗口停在顶部而容器 Actual 滚到中间、露出空白。
+  requestAnimationFrame(() => {
+    if (scroller.scrollTop !== 0) scroller.scrollTop = 0;
+    scrollY.value = scroller.scrollTop;
+  });
 }
 
 async function load(nextPage = page.value) {
@@ -169,6 +253,9 @@ async function load(nextPage = page.value) {
     total.value = res.total;
     items.value = res.items;
     page.value = res.page;
+    // 等新卡片进 DOM 再量一次真实行高（列数已经由容器宽度定好）
+    await nextTick();
+    measureGrid();
     scrollTop();
   } catch (err) {
     if (mine !== seq) return;
@@ -179,6 +266,10 @@ async function load(nextPage = page.value) {
 }
 
 onMounted(() => {
+  if (resultsEl.value) {
+    resizeObserver = new ResizeObserver(() => measureGrid());
+    resizeObserver.observe(resultsEl.value);
+  }
   void load(1);
   // 星标要点亮得先知道哪些已经收过：这里顺手读一次（内部只读一次盘）
   void favorites.load();
@@ -187,6 +278,8 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", onKeydown);
+  resizeObserver?.disconnect();
+  if (scrollIdle) clearTimeout(scrollIdle);
 });
 
 /**
@@ -195,7 +288,6 @@ onUnmounted(() => {
  * 输入框 / 文本域 / 可编辑区里放行，免得打字时按 PageDown 把列表翻走。
  */
 function onKeydown(e: KeyboardEvent) {
-  if (e.key !== "PageUp" && e.key !== "PageDown") return;
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
   if (root.value?.offsetParent == null) return;
   const t = e.target as HTMLElement | null;
@@ -378,7 +470,12 @@ async function download(item: BrowseItem) {
       </div>
 
       <!-- 卡片区：筛选 / 标签 / 统计固定在上面，只有这一块在容器里滚 -->
-      <div class="results">
+      <div
+        ref="resultsEl"
+        class="results"
+        :class="{ scrolling }"
+        @scroll.passive="onScroll"
+      >
         <!-- 没配任何通道 -->
       <div v-if="!configured" class="state card gate">
       <Icon name="workshop" :size="22" />
@@ -412,11 +509,11 @@ async function download(item: BrowseItem) {
         </p>
       </div>
 
-      <div v-else class="grid" :class="{ dim: loading }">
+      <div ref="gridEl" v-else class="grid" :class="{ dim: loading }" :style="gridStyle">
         <!-- 整张卡片可点：只看封面和标题能点的话，用户点在空白处会以为坏了。
              「下载」那颗按钮必须 stop：不拦的话点一下既入队又去解析，白跑一趟 -->
         <article
-          v-for="item in items"
+          v-for="item in visibleItems"
           :key="item.id"
           class="tile card"
           :title="`查看 #${item.id} 的详情`"
@@ -784,6 +881,16 @@ async function download(item: BrowseItem) {
   /* 整张卡片可点（跳解析页看详情），所以整块都要给手型 */
   cursor: pointer;
   transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+  /* 视口外的卡片跳过布局/绘制；高度写死成实测值，滚动位置不会跳 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 273px;
+}
+
+/* 滚动期间掐掉 hover 动效：鼠标划过一排卡片时不再连续重绘阴影 / 位移 */
+.results.scrolling .tile:hover {
+  border-color: var(--border);
+  transform: none;
+  box-shadow: none;
 }
 
 /*
@@ -805,8 +912,8 @@ async function download(item: BrowseItem) {
   border-radius: 8px;
   padding: 0;
   color: #fff;
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(2px);
+  /* 不用 backdrop-filter：100 张卡各一个模糊层是滚动掉帧的主因 */
+  background: rgba(0, 0, 0, 0.55);
   cursor: pointer;
   transition: background 0.15s, color 0.15s, transform 0.15s;
 }
