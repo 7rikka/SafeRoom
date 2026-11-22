@@ -431,23 +431,11 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 }
 
 /*
- * 角标收成右上角一个点。不做「图标上叠数字」：17px 的图标里塞两位数是看不清的，
- * 具体条数留在 title 里。
+ * 收起态不画角标：17px 图标上叠数字/红点都看不清，还容易误会成未读提醒。
+ * 具体条数依然写在 title 里，悬停就能看到；展开侧栏后照常显示数字胶囊。
  */
 .sidebar.collapsed .nav-item .count {
-  position: absolute;
-  top: 5px;
-  right: 6px;
-  width: 7px;
-  height: 7px;
-  min-width: 0;
-  padding: 0;
-  border-radius: 50%;
-  background: var(--accent);
-  color: transparent;
-  font-size: 0;
-  line-height: 0;
-  overflow: hidden;
+  display: none;
 }
 
 .spacer {
