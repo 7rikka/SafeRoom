@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { IS_TAURI, api, onMetaNormalize, toMessage } from "@/api";
+import { IS_TAURI, api, onMetaNormalize, pickDirectory, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import VerifyStepsDialog from "@/components/VerifyStepsDialog.vue";
@@ -932,6 +932,16 @@ async function onDetect() {
   detecting.value = true;
   await detectGame();
   detecting.value = false;
+}
+
+/** 选游戏目录：只把路径填进输入框，仍然要点「保存」才校验 / 写盘 */
+async function onBrowsePath() {
+  try {
+    const picked = await pickDirectory("选择 Left 4 Dead 2 游戏目录");
+    if (picked) manualPath.value = picked;
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
 }
 
 async function onSavePath() {
@@ -2545,6 +2555,10 @@ async function onLaunchGame() {
                 spellcheck="false"
                 @keydown.enter="onSavePath"
               />
+              <button class="btn" @click="onBrowsePath">
+                <Icon name="folder" :size="14" />
+                浏览
+              </button>
               <button class="btn" :disabled="!manualPath.trim() || saving" @click="onSavePath">
                 {{ saving ? "校验中…" : "保存" }}
               </button>
