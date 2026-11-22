@@ -290,13 +290,24 @@ onUnmounted(() => {
 });
 
 /**
- * PageUp / PageDown 翻页：这两个键浏览器默认是整页滚动，这里接管成翻页。
+ * F5 刷新 + PageUp / PageDown 翻页。
+ * 全局（main.ts）已在捕获阶段吃掉 F5 的浏览器默认刷新，这里只负责业务动作：
+ * F5 重新拉取当前页（保留页码与筛选条件），PageUp/PageDown 接管成翻页。
+ *
  * 组件是 v-show 常驻的（解析页也在 DOM 里），所以先用 offsetParent 确认浏览页可见；
- * 输入框 / 文本域 / 可编辑区里放行，免得打字时按 PageDown 把列表翻走。
+ * 输入框 / 文本域 / 可编辑区里对翻页放行，免得打字时按 PageDown 把列表翻走。
  */
 function onKeydown(e: KeyboardEvent) {
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
   if (root.value?.offsetParent == null) return;
+
+  if (e.key === "F5") {
+    e.preventDefault();
+    void load(page.value);
+    return;
+  }
+
+  if (e.key !== "PageUp" && e.key !== "PageDown") return;
   const t = e.target as HTMLElement | null;
   if (
     t &&
