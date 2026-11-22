@@ -10,7 +10,7 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
 import { useToast } from "@/composables/useToast";
-import { translateTags } from "@/tags";
+import { translateTagGroup, translateTags } from "@/tags";
 import type { DownloadTask, SettingsAnchor, WorkshopCollection, WorkshopItem } from "@/types";
 import { copyText, formatBytes, formatDate, formatRelative } from "@/utils";
 import WorkshopBrowse from "./WorkshopBrowse.vue";
@@ -437,19 +437,13 @@ const localNote = computed(() => {
   return it.localState;
 });
 
-/** 工坊网页的 tag 分组标题没有中文版（`Game Content` / `Game Modes` 恒为英文） */
-const TAG_GROUP_ZH: Record<string, string> = {
-  "Game Content": "游戏内容",
-  "Game Modes": "游戏模式",
-};
-
 /** 单个物品右栏的标签分组：和合集同一套逻辑，网页分组优先、接口扁平标签兜底 */
 const itemTagGroups = computed(() => {
   const it = item.value;
   if (!it) return [];
   if (it.tagGroups.length) {
     return it.tagGroups.map((g) => ({
-      label: TAG_GROUP_ZH[g.label] ?? g.label,
+      label: translateTagGroup(g.label, tagLang.value),
       tags: translateTags(g.tags, tagLang.value),
     }));
   }
@@ -485,7 +479,7 @@ const collectionTagGroups = computed(() => {
   if (!c) return [];
   if (c.tagGroups.length) {
     return c.tagGroups.map((g) => ({
-      label: TAG_GROUP_ZH[g.label] ?? g.label,
+      label: translateTagGroup(g.label, tagLang.value),
       tags: translateTags(g.tags, tagLang.value),
     }));
   }

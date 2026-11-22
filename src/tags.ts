@@ -293,6 +293,41 @@ export function translateTags(tags: string[], lang: "zh" | "en"): string[] {
   return sortTags(out);
 }
 
+/**
+ * 工坊页右侧标签的**分组标题**中英对照（`workshopTagsTitle`）。
+ *
+ * Steam 的简体中文页面只翻了 `Game Content` / `Game Modes` 这两条通用标题，
+ * 游戏自己的分栏（`Infected` / `Weapons` / `Items` …）永远是英文，只能自己补。
+ * 认不出的原样显示——宁可留英文，也别塞一个猜出来的词。
+ */
+export const TAG_GROUP_ZH: Record<string, string> = {
+  "Game Content": "游戏内容",
+  "Game Modes": "游戏模式",
+  Infected: "感染者",
+  Survivors: "幸存者",
+  Weapons: "武器",
+  Items: "物品",
+  Maps: "地图",
+  Media: "媒体",
+  Miscellaneous: "杂项",
+  Other: "其它",
+  Tools: "工具",
+};
+
+/** 反向表：网页被抓成中文时（`游戏内容`）在「原文」模式下换回英文 */
+const TAG_GROUP_EN: Record<string, string> = {};
+for (const [en, zh] of Object.entries(TAG_GROUP_ZH)) {
+  // 多个英文共用一个中文时保留先出现的（表里 `Maps` 在前），避免来回翻不稳定
+  if (!(zh in TAG_GROUP_EN)) TAG_GROUP_EN[zh] = en;
+}
+
+/** 分组标题按设置里的标签语言显示，和标签本身保持一致 */
+export function translateTagGroup(label: string, lang: "zh" | "en"): string {
+  return lang === "en"
+    ? TAG_GROUP_EN[label] ?? label
+    : TAG_GROUP_ZH[label] ?? label;
+}
+
 /** 常用标签排前面，其余按长度/字典序，界面更整齐 */
 export function sortTags(tags: string[]): string[] {
   // 精细标签（`武器 · AK-47`）永远排最前：认出「这是哪把枪」比「这是个武器包」有用得多
