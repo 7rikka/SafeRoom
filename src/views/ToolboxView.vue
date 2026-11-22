@@ -2480,7 +2480,7 @@ function copyXhairAutoexec() {
             </div>
 
             <div
-              class="preview"
+              class="preview checker"
               :class="{ empty: !imageName, dragging: dragActive }"
               @click="onPickFile"
               @dragenter="onDragEnter"
@@ -2850,7 +2850,7 @@ function copyXhairAutoexec() {
             </div>
             <div class="mip-grid">
               <div v-for="(lv, i) in mipLevels" :key="`${lv.w}x${lv.h}`" class="mip-item">
-                <div class="mip-thumb">
+                <div class="mip-thumb checker-strong">
                   <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
                   <span v-else class="faint">—</span>
                 </div>
@@ -3933,13 +3933,6 @@ function copyXhairAutoexec() {
   border-radius: 10px;
   border: 1px dashed var(--border-strong);
   background-color: var(--panel-2);
-  background-image:
-    linear-gradient(45deg, var(--fill) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--fill) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--fill) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--fill) 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
   display: grid;
   place-items: center;
   overflow: hidden;
@@ -4210,12 +4203,8 @@ function copyXhairAutoexec() {
   border-radius: 5px;
   border: 1px solid var(--line-soft);
   background-color: var(--panel-2);
-  background-image: linear-gradient(45deg, var(--line-soft) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--line-soft) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--line-soft) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--line-soft) 75%);
+  /* 缩略图只有 44px，格子跟着缩小一半，不然一格就占满半张 */
   background-size: 8px 8px;
-  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
 }
 
 .mip-thumb img {

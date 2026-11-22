@@ -65,7 +65,7 @@ watch(
 
     <template v-else-if="url">
       <!-- 棋盘格底：带 alpha 的贴图贴在浅色面板上会看不出边界 -->
-      <div class="canvas">
+      <div class="canvas checker-strong">
         <img :src="url" alt="" />
       </div>
       <div v-if="info" class="facts">
@@ -95,13 +95,6 @@ watch(
   border: 1px solid var(--border);
   border-radius: 10px;
   background-color: var(--fill);
-  background-image:
-    linear-gradient(45deg, var(--border) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--border) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--border) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--border) 75%);
-  background-size: 14px 14px;
-  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
 }
 
 .canvas img {

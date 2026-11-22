@@ -668,7 +668,7 @@ async function copySummary() {
 
           <!-- 预览框固定高度：滚轮缩放、放大后拖动平移、双击还原 -->
           <div
-            class="preview-area"
+            class="preview-area checker"
             :class="{ failed: !previewUrl, grabbing: dragging }"
             @wheel.prevent="onWheel"
             @pointerdown="onPanStart"
@@ -1138,18 +1138,8 @@ async function copySummary() {
   border: 1px solid var(--border);
   border-radius: 10px;
   background-color: var(--panel-2);
-  /* 透明区用棋盘格衬底，跟图像编辑器的习惯一致 */
-  background-image:
-    linear-gradient(45deg, var(--fill) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--fill) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--fill) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--fill) 75%);
-  background-size: 16px 16px;
-  background-position:
-    0 0,
-    0 8px,
-    8px -8px,
-    -8px 0;
+  /* 棋盘格底走全局 `.checker`（纯色 SVG 瓦片）：老的四层渐变拼法在
+     字号 zoom / 系统缩放下会漏出 1px 竖线，看着像图里多了一条黑线 */
   /* 固定高度：切 mip / 帧时框不跟着跳，放大后靠平移看局部 */
   height: 360px;
   position: relative;

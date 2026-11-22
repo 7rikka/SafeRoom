@@ -471,6 +471,43 @@ select {
   border-radius: var(--radius);
 }
 
+/* ---------- 透明底棋盘格 ---------- */
+
+/*
+ * 预览带 alpha 的贴图 / 图片时垫一层棋盘格（图像编辑器的老习惯），
+ * 不然全透明的区域看着就是一块死白/死黑，分不出「图到这里就没了」还是「没加载」。
+ *
+ * 这里用的是**一块 16px 的 SVG 瓦片**（两个交错摆放的半透明矩形），
+ * 不是网上常见的「4 层 45° 线性渐变」拼法：
+ * 那个写法每一层自己的瓦片边界都是一条直线，四层再互相错开半格之后，
+ * 这些接缝正好落在方块中间；界面有 `zoom`（字号缩放 0.9~1.25）、系统还有
+ * 125%/150% 缩放，瓦片边界被重采样成 1px 的竖线，图里明明没有线，屏上却有一条。
+ * 纯色 SVG 瓦片没有渐变插值，接缝就是色块交界，怎么缩放都不会漏线。
+ *
+ * 颜色用半透明黑/白叠加在 `background-color` 上，深浅两套皮肤各一条规则，
+ * 组件里只写底色和 `background-size` 就行。
+ */
+.checker {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='8' height='8' fill='%23000' fill-opacity='0.045'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23000' fill-opacity='0.045'/%3E%3C/svg%3E");
+  background-size: 16px 16px;
+  background-position: 0 0;
+}
+
+/* 对比度更高的一档：给抽屉 / 小缩略图那种底色本来就浅的框 */
+.checker-strong {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='8' height='8' fill='%23000' fill-opacity='0.075'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23000' fill-opacity='0.075'/%3E%3C/svg%3E");
+  background-size: 16px 16px;
+  background-position: 0 0;
+}
+
+[data-theme="dark"] .checker {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='8' height='8' fill='%23fff' fill-opacity='0.05'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23fff' fill-opacity='0.05'/%3E%3C/svg%3E");
+}
+
+[data-theme="dark"] .checker-strong {
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16'%3E%3Crect width='8' height='8' fill='%23fff' fill-opacity='0.085'/%3E%3Crect x='8' y='8' width='8' height='8' fill='%23fff' fill-opacity='0.085'/%3E%3C/svg%3E");
+}
+
 /* ---------- 动画 ---------- */
 
 @keyframes fade-up {

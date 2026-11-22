@@ -155,7 +155,7 @@ async function copy() {
           <template v-if="entry.media">
             <div
               v-if="entry.kind === 'image'"
-              class="media-box"
+              class="media-box checker-strong"
               :class="{ zoomed }"
               :title="zoomed ? '点击还原' : '点击看原尺寸'"
               @click="zoomed = !zoomed"
@@ -475,13 +475,6 @@ async function copy() {
   border: 1px solid var(--border);
   border-radius: 10px;
   background-color: var(--fill);
-  background-image:
-    linear-gradient(45deg, var(--border) 25%, transparent 25%),
-    linear-gradient(-45deg, var(--border) 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, var(--border) 75%),
-    linear-gradient(-45deg, transparent 75%, var(--border) 75%);
-  background-size: 14px 14px;
-  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
   overflow: auto;
   cursor: zoom-in;
 }
