@@ -1066,9 +1066,10 @@ async function download(item: BrowseItem) {
 
 .badge.owned {
   left: auto;
-  right: 8px;
-  /* 右上角让给收藏星标，状态标签往下挪一行 */
-  top: 38px;
+  /* 和右上角的收藏星标排一行：星标 26px 宽 + 8px 边距，这里让开 40px */
+  right: 40px;
+  /* 星标中心在 8 + 13 = 21px，标签按自身高度（约 17px）对齐到同一中线 */
+  top: 12px;
   background: var(--ok);
 }
 
