@@ -3,10 +3,12 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { api, toMessage } from "@/api";
 import DescText from "@/components/DescText.vue";
+import FavoritesDialog from "@/components/FavoritesDialog.vue";
 import Icon from "@/components/Icon.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
 import SteamDesc from "@/components/SteamDesc.vue";
 import { useDownloads } from "@/composables/useDownloads";
+import { useFavorites } from "@/composables/useFavorites";
 import { useLibrary } from "@/composables/useLibrary";
 import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
 import { useToast } from "@/composables/useToast";
@@ -41,6 +43,8 @@ watch(
 const toast = useToast();
 const { mods, modLibraries, activeId, refresh, tagLang } = useLibrary();
 const { tasks, add, starting, refresh: refreshTasks } = useDownloads();
+const favorites = useFavorites();
+
 
 /**
  * MOD 库里的文件变了（下载完成自动重扫、删掉某个 MOD）就重拉一次任务列表。
@@ -99,10 +103,14 @@ function itemBrief(it: WorkshopItem): string {
 const bulkAdding = ref(false);
 const loading = ref(false);
 const error = ref<string | null>(null);
-const targetLib = ref<string | null>(activeId.value);
+const targetLib = ref<string | null>(null);
 
 /**
- * 顶部两个页签：解析（按链接查一条）/ 浏览（按排序和标签翻列表）。
+ * 顶部两个页签：浏览（按排序和标签翻列表）/ 解析（按链接查一条）。
+ *
+ * 收藏不在这里：它是一份跨页面的书签，塞进页签会把分段控件撑成三格、
+ * 滑块也跟着对不齐（而且从别处想看还得先切到工坊页）。现在它是右上角
+ * 一个按钮，点开就是一个独立的收藏弹窗。
  *
  * 记在 localStorage 而不是 settings.json：这是纯界面偏好，和主题、动效一个级别，
  * 没必要为它多一个后端字段、多一次写盘。
@@ -111,6 +119,7 @@ type WorkshopTab = "resolve" | "browse";
 
 function readTab(): WorkshopTab {
   try {
+    // 老版本存过 "fav"：那个页签已经没了，落到默认的「浏览」
     return localStorage.getItem("l4d2.workshopTab") === "browse" ? "browse" : "resolve";
   } catch {
     // 隐私模式 / 存储被禁：不支持就别记，默认解析
@@ -119,6 +128,15 @@ function readTab(): WorkshopTab {
 }
 
 const tab = ref<WorkshopTab>(readTab());
+/** 收藏弹窗开着没有：右上角那个按钮管它 */
+const favOpen = ref(false);
+/**
+ * 滑块停在第几个：页签等宽，位移就是「格子宽 × 序号」。
+ *
+ * 序号必须**跟模板里的顺序一致**（浏览 0 / 解析 1）。之前三页签时写成了
+ * browse=1，白色底块就比选中文字右移一格，看着像选错了页签。
+ */
+const tabIndex = computed(() => (tab.value === "browse" ? 0 : 1));
 
 /**
  * 浏览页是否已经挂载过。
@@ -292,6 +310,8 @@ defineExpose({ goBack, goForward, canBack, canForward });
 onMounted(() => {
   document.addEventListener("mousedown", onDocMouseDown);
   document.addEventListener("keydown", onDocKeydown);
+  // 星标状态、收藏弹窗都要这份数据；内部只读一次盘，重复调用无副作用
+  void favorites.load();
 });
 onUnmounted(() => {
   document.removeEventListener("mousedown", onDocMouseDown);
@@ -328,13 +348,16 @@ function authorHint(w: WorkshopItem): string {
 // 只在**自建库**里挑：游戏目录不是工作库，下载落到 addons 会让「原版」和
 // 「下载的」彻底混在一起（后端 quick_add 也会拒）。一个自建库都没有时留空，
 // 由模板把按钮换成「先建 MOD 库」。
+//
+// 注意 `activeId` 可能是游戏库（`left4dead2/addons`）——它不在 `modLibraries` 里，
+// 不能直接拿来当下载目标，否则会「明明有自建库却一直提示先建库」。
 watch(
   () => [modLibraries.value.length, activeId.value] as const,
   () => {
     const ids = modLibraries.value.map((l) => l.id);
-    if (!targetLib.value || !ids.includes(targetLib.value)) {
-      targetLib.value = activeId.value ?? ids[0] ?? null;
-    }
+    if (targetLib.value && ids.includes(targetLib.value)) return;
+    const active = activeId.value;
+    targetLib.value = active && ids.includes(active) ? active : (ids[0] ?? null);
   },
   { immediate: true },
 );
@@ -626,6 +649,35 @@ watch(slides, () => {
 const cnTitle = computed(() => item.value?.cnTitle?.trim() ?? "");
 const cnDesc = computed(() => item.value?.cnDescription?.trim() ?? "");
 const displayTitle = computed(() => cnTitle.value || item.value?.title || "");
+
+/* ---------------- 收藏 ---------------- */
+
+/** 当前这条解析结果是不是已经收藏了（星标点亮） */
+const itemFavorite = computed(() => (item.value ? favorites.has(item.value.id) : false));
+
+/**
+ * 收藏 / 取消收藏当前这条。
+ *
+ * 解析页拿到的字段比浏览列表全（带 tags / subscriptions / timeUpdated），
+ * 所以存下来的快照比从列表里收的更新——两边都点过时，以后点的这份为准。
+ */
+async function toggleItemFavorite() {
+  const it = item.value;
+  if (!it) return;
+  const now = await favorites.toggle(it);
+  toast.success(now ? "已收藏，右上角「收藏」里找得回来" : "已取消收藏");
+}
+
+/** 合集详情页的星标：合集也能收藏，回头从收藏弹窗一次点进去 */
+const collectionFavorite = computed(() => (collection.value ? favorites.has(collection.value.id) : false));
+
+async function toggleCollectionFavorite() {
+  const col = collection.value;
+  if (!col) return;
+  // 合集没有「下载体积」这个概念，fileSize / subscriptions 留空即可
+  const now = await favorites.toggle({ ...col, isCollection: true });
+  toast.success(now ? "合集已收藏" : "已取消收藏");
+}
 const displayDesc = computed(() => {
   if (cnDesc.value) return cnDesc.value;
   return item.value?.description || "作者没有填写简介。";
@@ -908,16 +960,24 @@ function openInSteam(id: string) {
 </script>
 
 <template>
-  <section ref="viewEl" class="view" :class="{ fit: !!collection }">
+  <section
+    ref="viewEl"
+    class="view"
+    :class="{ fit: !!collection, 'browse-fit': tab === 'browse' }"
+  >
     <header class="head">
       <div>
         <!-- 页签和标题同一行：单独占一行太浪费，而且这页本来就不高 -->
         <div class="title-row">
           <h1>工坊</h1>
-          <!-- 顺序：浏览在左、解析在右。滑块默认停在左边（浏览），选中解析时才滑过去 -->
-          <div class="tabs" :class="{ right: tab === 'resolve' }">
+          <!-- 顺序：浏览 / 解析。滑块按序号平移，两块等宽 -->
+          <div class="tabs">
             <!-- 滑动的白色底块：两个页签等宽，用 translateX 平移，纯合成不重绘 -->
-            <span class="tab-glider" aria-hidden="true" />
+            <span
+              class="tab-glider"
+              aria-hidden="true"
+              :style="{ transform: `translateX(${tabIndex * 100}%)` }"
+            />
             <button class="tab" :class="{ on: tab === 'browse' }" @click="setTab('browse')">
               <Icon name="grid" :size="14" />
               浏览工坊
@@ -931,23 +991,34 @@ function openInSteam(id: string) {
         <p class="sub">
           {{
             tab === "browse"
-              ? "按排序和标签翻工坊列表，看中就下载"
-              : "粘贴 Steam 创意工坊链接，加入下载队列并直接落到 MOD 库"
+              ? "搜索、筛选并下载工坊 MOD，点卡片查看详情"
+              : "粘贴 Steam 创意工坊链接，解析后加入下载队列"
           }}
         </p>
       </div>
-      <!-- 浏览页自己带「下载到」下拉，这里只管解析模式，免得两处选择不一致 -->
-      <div v-if="tab === 'resolve'" class="target">
-        <span class="target-label">下载到</span>
-        <!-- 没有自建库时不给下拉：列表里只剩游戏目录，选了就是往 addons 里写 -->
-        <select v-if="modLibraries.length" v-model="targetLib" class="select">
-          <option v-for="lib in modLibraries" :key="lib.id" :value="lib.id">
-            {{ lib.name }}
-          </option>
-        </select>
-        <button v-else class="btn btn-sm" @click="emit('create-library')">
-          <Icon name="plus" :size="14" />
+
+      <div class="head-actions">
+        <!--
+          只有一个自建库，所以不再给「下载到」下拉：目标库由 activeId 兜底决定，
+          多一个只剩一项的 select 只是占地方。
+        -->
+        <button v-if="!modLibraries.length" class="btn" @click="emit('create-library')">
+          <Icon name="plus" :size="15" />
           新建 MOD 库
+        </button>
+
+        <!-- 收藏是跨页面的书签，常驻在这里：翻列表 / 解析时都能一眼看到攒了多少 -->
+        <button
+          class="btn fav-entry"
+          :class="{ on: favOpen }"
+          title="打开收藏列表"
+          @click="favOpen = true"
+        >
+          <Icon name="star" :size="15" />
+          收藏列表
+          <span v-if="favorites.count.value" class="fav-entry-count">
+            {{ favorites.count.value }}
+          </span>
         </button>
       </div>
     </header>
@@ -961,6 +1032,8 @@ function openInSteam(id: string) {
         @create-library="emit('create-library')"
       />
     </div>
+
+    <!-- 收藏是一个独立弹窗（右上角入口），不在页签里：见文件末尾的 FavoritesDialog -->
 
     <!-- 这里不能写 v-else：上面那个容器是 v-show，而 v-else 只认 v-if / v-else-if，
          写在 v-show 后面会被编译器当成孤立分支，整个模板都解析不出来。 -->
@@ -1299,6 +1372,15 @@ function openInSteam(id: string) {
           </button>
           <button
             class="btn btn-ghost btn-sm"
+            :class="{ 'fav-on': itemFavorite }"
+            :title="itemFavorite ? '取消收藏' : '先收藏，之后在右上角「收藏」里挑'"
+            @click="toggleItemFavorite()"
+          >
+            <Icon name="star" :size="14" />
+            {{ itemFavorite ? "已收藏" : "收藏" }}
+          </button>
+          <button
+            class="btn btn-ghost btn-sm"
             title="在 Steam 客户端里打开这个工坊页，可以直接订阅"
             @click="openInSteam(item.id)"
           >
@@ -1494,6 +1576,15 @@ function openInSteam(id: string) {
         </button>
         <button
           class="btn btn-ghost btn-sm"
+          :class="{ 'fav-on': collectionFavorite }"
+          :title="collectionFavorite ? '取消收藏' : '先收藏，之后在「收藏」页挑'"
+          @click="toggleCollectionFavorite()"
+        >
+          <Icon name="star" :size="14" />
+          {{ collectionFavorite ? "已收藏" : "收藏" }}
+        </button>
+        <button
+          class="btn btn-ghost btn-sm"
           title="在 Steam 客户端里打开这个合集页，可以直接订阅全部"
           @click="openInSteam(collection.id)"
         >
@@ -1522,6 +1613,13 @@ function openInSteam(id: string) {
       <span class="faint">支持 sharedfiles / workshop / steam:// 以及纯物品 id</span>
     </div>
     </template>
+
+    <!-- 收藏列表：右上角按钮打开，独立弹窗。选一条就切到解析页看详情 -->
+    <FavoritesDialog
+      v-if="favOpen"
+      @close="favOpen = false"
+      @resolve="openFromBrowse"
+    />
   </section>
 </template>
 
@@ -1547,6 +1645,25 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
 }
 
+/* 浏览页签：整页不滚，页头与筛选条固定，只有卡片区（.results）滚 */
+.view.browse-fit {
+  overflow: hidden;
+  /* 分页条贴近窗口底边，别在它下面留一大片空白 */
+  padding-bottom: 10px;
+}
+
+.view.browse-fit > .browse-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.view > .head {
+  flex-shrink: 0;
+}
+
 /* 标题和页签同一行（页签单独占一行太占地方）。窄窗口下换行，不影响对齐 */
 .title-row {
   display: flex;
@@ -1568,26 +1685,26 @@ function openInSteam(id: string) {
 /*
  * 白色底块跟着选中项滑过去。
  *
- * 不做成「两个按钮各自换背景」：那样切换是左边瞬间变白、右边瞬间变灰，眼睛跟不上
- * 当前在哪个页签。一块底滑过去，动势就是「选中了右边那个」。两个页签等宽，
- * 所以位移正好是一整块（translateX(100%)），不用去量 DOM。
+ * 不做成「每个按钮各自换背景」：那样切换是左边瞬间变白、右边瞬间变灰，眼睛跟不上
+ * 当前在哪个页签。一块底滑过去，动势就是「选中了那个」。两个页签等宽，
+ * 所以位移就是「自身宽度 × 序号」，模板里按序号算 translateX，不用量 DOM。
+ *
+ * 宽度必须和页签实际宽度一致：`100%` 是撑满 `.tabs` 的内边距盒，
+ * 减掉左右各 3px 再除以 2（页签数）。改成三页签时代漏了这一处，
+ * 底块比格子窄一截，translateX 越走越偏，就成了「选浏览、底块停在收藏」。
  */
 .tab-glider {
   position: absolute;
   top: 3px;
   bottom: 3px;
   left: 3px;
-  width: calc(50% - 3px);
+  width: calc((100% - 6px) / 2);
   border-radius: calc(var(--radius-sm) - 2px);
   background: var(--panel);
   box-shadow: 0 1px 3px rgba(20, 24, 33, 0.08);
   /* 只动 transform：纯合成层，不触发布局重算 */
   transition: transform 0.24s cubic-bezier(0.34, 0.16, 0.24, 1);
   pointer-events: none;
-}
-
-.tabs.right .tab-glider {
-  transform: translateX(100%);
 }
 
 .tab {
@@ -1624,12 +1741,65 @@ function openInSteam(id: string) {
   flex: 0 0 auto;
 }
 
+/* ---------- 右上角：收藏入口 ---------- */
+
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 解析页有「下载到」下拉时会占宽，靠右对齐让两块一起贴边 */
+  flex-shrink: 0;
+}
+
+/*
+ * 收藏入口：尺寸完全交给全局 `.btn`（高 34、内边距 14），和 MOD 库页的
+ * 「重新扫描」那颗一样大——两个页面右上角按钮高度不一致，切页时会明显跳一下。
+ * 这里只补「亮着的时候」和星标颜色，别再自己写 height / padding。
+ */
+.fav-entry.on {
+  border-color: var(--border-strong);
+  background: var(--panel-3);
+}
+
+/* 星标点亮成琥珀色：和卡片星标、已收藏按钮同一套颜色语义 */
+.fav-entry :deep(svg) {
+  color: #b8791a;
+  fill: #b8791a;
+}
+
+.fav-entry-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  color: #b8791a;
+  background: rgba(255, 196, 83, 0.18);
+}
+
+/* 已收藏的按钮：星点亮成琥珀色，和浏览页的星标同一套颜色语义 */
+.btn.fav-on {
+  color: #b8791a;
+  background: rgba(255, 196, 83, 0.14);
+  border-color: rgba(255, 196, 83, 0.42);
+}
+
+.btn.fav-on :deep(svg) {
+  fill: currentColor;
+}
+
+
 .head {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 16px;
+  /* 和 .sub 的上边距一致，副标题上下留白对称 */
+  margin-bottom: 10px;
 }
 
 .head h1 {
@@ -1639,31 +1809,11 @@ function openInSteam(id: string) {
 }
 
 .sub {
-  margin-top: 3px;
+  /* 上下留白对称：原来只有 margin-top 3px、下方靠 .head 的 16px，上紧下松 */
+  margin: 10px 0 0;
   font-size: 12px;
+  line-height: 1.4;
   color: var(--text-3);
-}
-
-.target {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.target-label {
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.select {
-  height: 30px;
-  padding: 0 8px;
-  border-radius: 7px;
-  background: var(--input-bg);
-  border: 1px solid var(--border);
-  color: var(--text);
-  font-size: 12px;
-  max-width: 220px;
 }
 
 /* ---------- 搜索框 ---------- */

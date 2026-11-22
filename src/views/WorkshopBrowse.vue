@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
+import { useFavorites } from "@/composables/useFavorites";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
@@ -60,6 +61,7 @@ const QUICK_TAGS = [
 const toast = useToast();
 const { mods, modLibraries, activeId, tagLang, workshopRelay, steamApiKey } = useLibrary();
 const { add, starting } = useDownloads();
+const favorites = useFavorites();
 
 /* ---------------- 状态 ---------------- */
 
@@ -80,7 +82,7 @@ const applied = ref("");
 const tags = ref<string[]>([]);
 const matchAll = ref(false);
 
-const targetLib = ref<string | null>(activeId.value);
+const targetLib = ref<string | null>(null);
 /**
  * 真正能当下载目标的库：只认自建库。
  *
@@ -89,6 +91,22 @@ const targetLib = ref<string | null>(activeId.value);
  */
 const targetLibrary = computed(
   () => modLibraries.value.find((lib) => lib.id === targetLib.value) ?? null,
+);
+
+// 库是异步加载的：首次进这个页面时 activeId 还是 null，一上来就快照会留空，
+// 于是一整页卡片全变成「先建 MOD 库」。库列表到位后把目标库补上，
+// 同时兜底处理库被移除（或当前选中项已不存在）的情况。
+//
+// `activeId` 可能是游戏库 id，它不在 `modLibraries` 里，不能直接当目标库用。
+watch(
+  () => [modLibraries.value.length, activeId.value] as const,
+  () => {
+    const ids = modLibraries.value.map((l) => l.id);
+    if (targetLib.value && ids.includes(targetLib.value)) return;
+    const active = activeId.value;
+    targetLib.value = active && ids.includes(active) ? active : (ids[0] ?? null);
+  },
+  { immediate: true },
 );
 const addingId = ref<string | null>(null);
 /** 封面 404 的 id：Steam 缩略图偶尔挂，别留一个空洞 */
@@ -123,13 +141,13 @@ const totalPages = computed(() => Math.max(1, Math.ceil(total.value / 100)));
 let seq = 0;
 
 /**
- * 翻页 / 换筛选后回到页首。
+ * 翻页 / 换筛选后回到卡片区顶部。
  *
- * 滚动容器是外层的 `.view`（整页滚，不只是卡片区）：一页 100 张卡片，用户翻到
- * 一半点「下一页」，不回去就会停在新一页的中间，还以为漏了几十条。
+ * 滚动容器是 `.results`（只有卡片区滚，页头和筛选条固定在原位）：一页 100 张卡片，
+ * 用户翻到一半点「下一页」，不回去就会停在新一页的中间，还以为漏了几十条。
  */
 function scrollTop() {
-  const scroller = root.value?.closest(".view");
+  const scroller = root.value?.querySelector<HTMLElement>(".results");
   scroller?.scrollTo({ top: 0, behavior: "smooth" });
 }
 
@@ -162,7 +180,39 @@ async function load(nextPage = page.value) {
 
 onMounted(() => {
   void load(1);
+  // 星标要点亮得先知道哪些已经收过：这里顺手读一次（内部只读一次盘）
+  void favorites.load();
+  window.addEventListener("keydown", onKeydown);
 });
+
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKeydown);
+});
+
+/**
+ * PageUp / PageDown 翻页：这两个键浏览器默认是整页滚动，这里接管成翻页。
+ * 组件是 v-show 常驻的（解析页也在 DOM 里），所以先用 offsetParent 确认浏览页可见；
+ * 输入框 / 文本域 / 可编辑区里放行，免得打字时按 PageDown 把列表翻走。
+ */
+function onKeydown(e: KeyboardEvent) {
+  if (e.key !== "PageUp" && e.key !== "PageDown") return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  if (root.value?.offsetParent == null) return;
+  const t = e.target as HTMLElement | null;
+  if (
+    t &&
+    (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT")
+  ) {
+    return;
+  }
+  e.preventDefault();
+  goPage(e.key === "PageUp" ? page.value - 1 : page.value + 1);
+}
+
+/** 卡片右上角的星标：收藏 / 取消收藏，不跳解析页 */
+async function toggleFavorite(item: BrowseItem) {
+  await favorites.toggle(item);
+}
 
 // 换排序 / 换类型 / 换匹配方式都是「重新从第一页开始」
 watch([sort, filetype, matchAll], () => {
@@ -252,7 +302,7 @@ async function download(item: BrowseItem) {
 
 <template>
   <div ref="root" class="browse">
-    <!-- 筛选 -->
+    <!-- 筛选：搜索框 + 搜索 + 排序 + 类型同一行；刷新放到标签行右侧 -->
     <div class="filters card">
       <div class="row">
         <div class="search-box">
@@ -268,9 +318,6 @@ async function download(item: BrowseItem) {
           </button>
         </div>
         <button class="btn btn-primary" :disabled="loading" @click="submitSearch">搜索</button>
-      </div>
-
-      <div class="row">
         <label class="field">
           <span>排序</span>
           <select v-model="sort" class="select">
@@ -286,18 +333,6 @@ async function download(item: BrowseItem) {
             <option :value="1">合集</option>
           </select>
         </label>
-        <label v-if="modLibraries.length" class="field">
-          <span>下载到</span>
-          <select v-model="targetLib" class="select">
-            <option v-for="lib in modLibraries" :key="lib.id" :value="lib.id">
-              {{ lib.name }}
-            </option>
-          </select>
-        </label>
-        <button class="btn btn-ghost btn-sm refresh" :disabled="loading" @click="load(page)">
-          <Icon name="refresh" :size="14" />
-          刷新
-        </button>
       </div>
     </div>
 
@@ -318,10 +353,34 @@ async function download(item: BrowseItem) {
         全部命中
       </label>
       <button v-if="tags.length" class="tag-chip reset" @click="tags = []">清空标签</button>
+      <button class="btn btn-ghost btn-sm refresh" :disabled="loading" @click="load(page)">
+        <Icon name="refresh" :size="14" />
+        刷新
+      </button>
     </div>
 
-    <!-- 没配任何通道 -->
-    <div v-if="!configured" class="state card gate">
+    <!-- 统计行固定在卡片区上方：放进 .results 会跟着卡片滚走，还会被第一行卡片顶掉 -->
+    <div v-if="configured && !error" class="summary">
+      <span v-if="loading" class="faint">正在加载…</span>
+      <span v-else class="faint">
+        共 <b>{{ total.toLocaleString() }}</b> 个{{ filetype === 1 ? "合集" : "物品" }} · 第
+        {{ page }} / {{ totalPages }} 页
+      </span>
+    </div>
+
+    <!-- 列表卡片：卡片区和分页条同一个卡，分页贴在卡片底部 -->
+    <div class="list-card card">
+      <!-- 错误提示贴在卡片区顶部：只提示，不清空上一次的列表 -->
+      <div v-if="error" class="error-bar">
+        <Icon name="alert" :size="16" />
+        <span>{{ error }}</span>
+        <button class="btn btn-sm" :disabled="loading" @click="load(page)">重试</button>
+      </div>
+
+      <!-- 卡片区：筛选 / 标签 / 统计固定在上面，只有这一块在容器里滚 -->
+      <div class="results">
+        <!-- 没配任何通道 -->
+      <div v-if="!configured" class="state card gate">
       <Icon name="workshop" :size="22" />
       <div class="gate-body">
         <h3>还读不到工坊列表</h3>
@@ -333,24 +392,7 @@ async function download(item: BrowseItem) {
       </div>
     </div>
 
-    <!-- 出错 -->
-    <div v-else-if="error" class="state card error">
-      <Icon name="alert" :size="18" />
-      <div class="gate-body">
-        <p>{{ error }}</p>
-        <button class="btn btn-sm" @click="load(page)">重试</button>
-      </div>
-    </div>
-
     <template v-else>
-      <div class="summary">
-        <span v-if="loading" class="faint">正在加载…</span>
-        <span v-else class="faint">
-          共 <b>{{ total.toLocaleString() }}</b> 个{{ filetype === 1 ? "合集" : "物品" }} · 第
-          {{ page }} / {{ totalPages }} 页
-        </span>
-      </div>
-
       <!-- 首屏骨架：有内容时不清空，只压低透明度，避免翻页闪烁 -->
       <div v-if="loading && !items.length" class="grid">
         <div v-for="index in 8" :key="index" class="tile card">
@@ -363,8 +405,9 @@ async function download(item: BrowseItem) {
       </div>
 
       <div v-else-if="!items.length" class="state card">
-        <Icon name="search" :size="18" />
-        <p>
+        <Icon :name="error ? 'alert' : 'search'" :size="18" />
+        <p v-if="error">加载失败，点上面的「重试」再试一次。</p>
+        <p v-else>
           没有匹配的内容{{ applied ? `：「${applied}」` : "" }}。换个关键词，或者清掉标签试试。
         </p>
       </div>
@@ -393,6 +436,17 @@ async function download(item: BrowseItem) {
             </div>
             <span v-if="item.isCollection" class="badge">合集</span>
             <span v-if="ownedIds.has(item.id)" class="badge owned">已入库</span>
+          </button>
+
+          <!-- 收藏：压在封面右上角。放在 cover-btn 外面——button 里再套 button
+               在 HTML 里是非法的，点了也会被外层按钮的点击吞掉 -->
+          <button
+            class="fav-btn"
+            :class="{ on: favorites.has(item.id) }"
+            :title="favorites.has(item.id) ? '取消收藏' : '收藏，之后去「收藏」页挑'"
+            @click.stop="toggleFavorite(item)"
+          >
+            <Icon name="star" :size="15" />
           </button>
 
           <div class="tile-body">
@@ -444,22 +498,32 @@ async function download(item: BrowseItem) {
         </article>
       </div>
 
-      <div v-if="totalPages > 1" class="pager">
-        <button class="btn btn-sm" :disabled="page <= 1 || loading" @click="goPage(page - 1)">
-          <Icon name="chevronLeft" :size="14" />
-          上一页
-        </button>
-        <span class="faint">{{ page }} / {{ totalPages }}</span>
-        <button
-          class="btn btn-sm"
-          :disabled="page >= totalPages || loading"
-          @click="goPage(page + 1)"
-        >
-          下一页
-          <Icon name="chevronRight" :size="14" />
-        </button>
+      </template>
       </div>
-    </template>
+
+      <!-- 分页条贴在卡片底部：和 MOD 区同一个卡，翻页不用滚到 100 张卡片末尾 -->
+      <div v-if="configured && !error && totalPages > 1" class="pager">
+      <button
+        class="btn btn-sm"
+        title="上一页（PageUp）"
+        :disabled="page <= 1 || loading"
+        @click="goPage(page - 1)"
+      >
+        <Icon name="chevronLeft" :size="14" />
+        上一页
+      </button>
+      <span class="faint">{{ page }} / {{ totalPages }}</span>
+      <button
+        class="btn btn-sm"
+        title="下一页（PageDown）"
+        :disabled="page >= totalPages || loading"
+        @click="goPage(page + 1)"
+      >
+        下一页
+        <Icon name="chevronRight" :size="14" />
+      </button>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -468,17 +532,41 @@ async function download(item: BrowseItem) {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  /* 内容按自然高度撑开，由外层 .view 负责滚动 */
+  /* 占满浏览页签：筛选条和分页固定，卡片区自己在 .results 里滚 */
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.filters {
   flex: 0 0 auto;
+}
+
+/* 列表卡片：卡片区 + 分页条同一个卡。卡片区吃剩余高度自己滚，分页条贴底不动。 */
+.list-card {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* 卡片区是唯一的滚动容器。整页不滚，翻页 / 换筛选时页头始终留在原位。 */
+.results {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  /* 留一点余量，卡片的阴影 / 边框不被滚动容器裁掉 */
+  padding: 2px 3px 2px 2px;
 }
 
 /* ---------- 筛选条 ---------- */
 
 .filters {
   padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
 }
 
 .row {
@@ -490,8 +578,9 @@ async function download(item: BrowseItem) {
 
 .search-box {
   position: relative;
-  flex: 1;
-  min-width: 220px;
+  /* 搜索框固定宽度，别把排序 / 类型挤到下一行 */
+  flex: 0 1 340px;
+  min-width: 180px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -568,6 +657,7 @@ async function download(item: BrowseItem) {
 /* ---------- 标签快筛 ---------- */
 
 .tags {
+  flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
@@ -644,6 +734,24 @@ async function download(item: BrowseItem) {
   color: var(--danger-text);
 }
 
+/* 错误条：卡片区顶部的一条，不清空下面已经加载出来的 MOD 卡片 */
+.error-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 12.5px;
+}
+
+.error-bar span {
+  flex: 1;
+  line-height: 1.5;
+}
+
 .gate {
   border-style: dashed;
 }
@@ -669,12 +777,52 @@ async function download(item: BrowseItem) {
 }
 
 .tile {
+  position: relative;
   display: flex;
   flex-direction: column;
   overflow: hidden;
   /* 整张卡片可点（跳解析页看详情），所以整块都要给手型 */
   cursor: pointer;
   transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+}
+
+/*
+ * 收藏星标：浮在封面右上角。
+ *
+ * 底色用半透明黑而不是面板色——封面深浅不一，浅色封面上白底按钮会糊掉。
+ * 未收藏是空心描边星（`stroke`），收藏后填成琥珀色，一眼能看出状态。
+ */
+.fav-btn {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 8px;
+  padding: 0;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(2px);
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, transform 0.15s;
+}
+
+.fav-btn:hover {
+  background: rgba(0, 0, 0, 0.62);
+  transform: scale(1.06);
+}
+
+/* 已收藏：填满的琥珀色星，和工坊自己的「收藏」用同一个颜色语义 */
+.fav-btn.on {
+  color: #ffc453;
+}
+
+.fav-btn.on :deep(svg) {
+  fill: #ffc453;
 }
 
 .tile:hover {
@@ -729,6 +877,8 @@ async function download(item: BrowseItem) {
 .badge.owned {
   left: auto;
   right: 8px;
+  /* 右上角让给收藏星标，状态标签往下挪一行 */
+  top: 38px;
   background: var(--ok);
 }
 
@@ -787,12 +937,16 @@ async function download(item: BrowseItem) {
 
 /* ---------- 分页 ---------- */
 
+/* 分页条：列表卡片底部的一条，顶边一条分隔线和 MOD 区隔开。 */
 .pager {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 12px;
-  padding: 6px 0 2px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
   font-size: 12.5px;
 }
 
