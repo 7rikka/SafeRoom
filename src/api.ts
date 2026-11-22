@@ -399,10 +399,12 @@ function passesPollFilter(command: string, message: string): boolean {
  * 不记成功的命令。
  *
  * `mod_image` 是一屏几十次、滚一下几百次的取图命令，成功那次除了耗时没有别的
- * 信息量（返回值是整张 base64，还得再截断），记下来只会把日志刷成封面瀑布，
- * 把限流、下载、校验这些真正要看的东西全挤出去。失败仍然照记。
+ * 信息量（返回值是整张 base64，还得再截断），记下来只会把日志刷成封面瀑布。
+ * `net_stats` 是设置页每 2 秒一次的轮询，读的是同一份内存账本，成功行里除了
+ * 耗时也没有新信息，留在日志里只会把限流、下载、校验这些真正要看的东西挤出去。
+ * 失败仍然照记；「清零」是另一条命令，照常留痕。
  */
-const SILENT_COMMANDS = new Set(["mod_image"]);
+const SILENT_COMMANDS = new Set(["mod_image", "net_stats"]);
 
 /** 命令调用追踪：只上报，不等待、不影响主流程 */
 function trace(level: "cmd" | "error", command: string, ms: number, detail = "") {
