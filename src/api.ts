@@ -1400,7 +1400,7 @@ export const api = {
     ),
 
   vpkExtract: (path: string, outDir: string) =>
-    call<{ files: number; bytes: number; outDir: string }>(
+    call<{ files: number; bytes: number; outDir: string; conflicts: string[] }>(
       "vpk_extract",
       { path, outDir },
       () => mockApi.vpkExtract(path, outDir),

@@ -4,7 +4,7 @@ import Icon from "@/components/Icon.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import { useToast } from "@/composables/useToast";
 import type { VpkEntryView } from "@/types";
-import { formatBytes } from "@/utils";
+import { formatBytes, formatCrc } from "@/utils";
 
 const props = defineProps<{
   entry: VpkEntryView | null;
@@ -146,6 +146,13 @@ async function copy() {
         <div class="meta">
           <span class="mono ellipsis" :title="entry.path">{{ entry.path }}</span>
           <span class="chip">{{ formatBytes(entry.bytes) }}</span>
+          <span
+            v-if="entry.crc"
+            class="chip mono"
+            title="目录树里记录的 CRC32（不校验 preload 段）"
+          >
+            CRC {{ formatCrc(entry.crc) }}
+          </span>
           <span class="chip">{{ KIND_LABEL[entry.kind] ?? entry.kind }}</span>
           <span v-if="entry.media && mediaSize" class="chip">{{ mediaSize }}</span>
         </div>

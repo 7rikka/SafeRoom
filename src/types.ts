@@ -1275,6 +1275,8 @@ export interface VpkTreeNode {
   name: string;
   kind: "dir" | "file";
   size: number;
+  /** 目录树里的 CRC32；0 表示打包时没填，界面显示成 — */
+  crc: number;
   path: string;
   children: VpkTreeNode[];
 }
@@ -1298,6 +1300,8 @@ export interface KvPair {
 export interface VpkEntryView {
   path: string;
   bytes: number;
+  /** 目录树里记录的 CRC32；0 表示打包时没填 */
+  crc: number;
   kind: "kv" | "text" | "image" | "audio" | "binary";
   text: string | null;
   truncated: boolean;

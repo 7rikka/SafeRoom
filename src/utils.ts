@@ -6,6 +6,17 @@ export function formatBytes(bytes: number): string {
   return `${value >= 100 || exp === 0 ? Math.round(value) : value.toFixed(1)} ${units[exp]}`;
 }
 
+/**
+ * VPK 目录树里的 CRC32：8 位大写十六进制。
+ *
+ * 0 是「打包时没填」，不是真的校验值，统一显示成 `—`，
+ * 免得有人拿 00000000 去对 CRC。
+ */
+export function formatCrc(crc: number | null | undefined): string {
+  if (!crc) return "—";
+  return (crc >>> 0).toString(16).toUpperCase().padStart(8, "0");
+}
+
 export function formatDate(ms: number | null | undefined): string {
   if (!ms) return "—";
   const d = new Date(ms);

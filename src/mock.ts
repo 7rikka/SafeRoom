@@ -1888,23 +1888,26 @@ export const mockApi = {
       root: {
         name: path.split(/[\\/]/).pop() ?? "demo.vpk",
         kind: "dir",
+        crc: 0,
         size: 1_240_000,
         path: "",
         children: [
           {
             name: "materials",
             kind: "dir",
+            crc: 0,
             size: 1_100_000,
             path: "materials",
             children: [
               {
                 name: "spray",
                 kind: "dir",
+                crc: 0,
                 size: 1_100_000,
                 path: "materials/spray",
                 children: [
-                  { name: "logo.vtf", kind: "file", size: 1_050_000, path: "materials/spray/logo.vtf", children: [] },
-                  { name: "logo.vmt", kind: "file", size: 180, path: "materials/spray/logo.vmt", children: [] },
+                  { name: "logo.vtf", crc: 0xC3A1B2D4, kind: "file", size: 1_050_000, path: "materials/spray/logo.vtf", children: [] },
+                  { name: "logo.vmt", crc: 0x1A2B3C4D, kind: "file", size: 180, path: "materials/spray/logo.vmt", children: [] },
                 ],
               },
             ],
@@ -1912,10 +1915,11 @@ export const mockApi = {
           {
             name: "scripts",
             kind: "dir",
+            crc: 0,
             size: 140_000,
             path: "scripts",
             children: [
-              { name: "addoninfo.txt", kind: "file", size: 140_000, path: "scripts/addoninfo.txt", children: [] },
+              { name: "addoninfo.txt", crc: 0x9F8E7D6C, kind: "file", size: 140_000, path: "scripts/addoninfo.txt", children: [] },
             ],
           },
         ],
@@ -1939,6 +1943,7 @@ export const mockApi = {
       return {
         path: entry,
         bytes: 240_640,
+        crc: 0xC3A1B2D4,
         kind: "image",
         text: null,
         truncated: false,
@@ -1956,6 +1961,7 @@ export const mockApi = {
       return {
         path: entry,
         bytes: 96_256,
+        crc: 0x55667788,
         kind: "audio",
         text: null,
         truncated: false,
@@ -1972,6 +1978,7 @@ export const mockApi = {
     return {
       path: entry,
       bytes: text.length,
+      crc: isAddon ? 0x9F8E7D6C : 0x0BADF00D,
       kind: isAddon ? "kv" : "text",
       text,
       truncated: false,
@@ -1987,9 +1994,12 @@ export const mockApi = {
     };
   },
 
-  async vpkExtract(_path: string, outDir: string): Promise<{ files: number; bytes: number; outDir: string }> {
+  async vpkExtract(
+    _path: string,
+    outDir: string,
+  ): Promise<{ files: number; bytes: number; outDir: string; conflicts: string[] }> {
     await delay(600);
-    return { files: 3, bytes: 1_240_000, outDir };
+    return { files: 3, bytes: 1_240_000, outDir, conflicts: [] };
   },
 
   async vpkPack(dir: string, outPath: string): Promise<{ files: number; bytes: number; outPath: string }> {

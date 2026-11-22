@@ -28,7 +28,7 @@ import type {
   VpkTreeNode,
   VtfSource,
 } from "@/types";
-import { copyText, formatBytes } from "@/utils";
+import { copyText, formatBytes, formatCrc } from "@/utils";
 
 const toast = useToast();
 const { libraries, activeId, refresh, settings, saveUiPrefs } = useLibrary();
@@ -1257,6 +1257,13 @@ async function extractVpk() {
   try {
     const result = await api.vpkExtract(vpk.value.path, dir);
     toast.success(`已解包 ${result.files} 个文件（${formatBytes(result.bytes)}）到 ${dir}`);
+    if (result.conflicts.length) {
+      const head = result.conflicts.slice(0, 3).join("、");
+      const more = result.conflicts.length > 3 ? " …" : "";
+      toast.error(
+        `有 ${result.conflicts.length} 个条目与前面的只差大小写，磁盘上是同一个文件，只保留了先出现的那份：${head}${more}`,
+      );
+    }
   } catch (err) {
     toast.error(toMessage(err));
   } finally {
@@ -3107,11 +3114,35 @@ function copyXhairAutoexec() {
                   :class="{ folded: row.node.kind === 'dir' && !expanded[row.node.path] }"
                 />
                 <span class="tree-name">{{ row.node.name }}</span>
-                <span v-if="row.node.kind === 'file'" class="tree-size">
-                  {{ formatBytes(row.node.size) }}
-                </span>
-                <span v-else class="tree-size">
-                  {{ row.node.children.length }} 项 · {{ formatBytes(dirBytes.get(row.node.path) ?? 0) }}
+                <!-- 右侧两列定宽：文件行「CRC + 大小」，目录行「N 项 + 大小」，
+                     列宽一致才能上下对齐着看 -->
+                <span class="tree-tail">
+                  <span
+                    class="tree-crc"
+                    :class="{ dir: row.node.kind !== 'file', empty: row.node.kind === 'file' && !row.node.crc }"
+                    :title="
+                      row.node.kind !== 'file'
+                        ? ''
+                        : row.node.crc
+                          ? '目录树里记录的 CRC32（不校验 preload 段）'
+                          : '打包时没填 CRC（目录树里记 0），这一条没法做内容校验'
+                    "
+                  >
+                    {{
+                      row.node.kind === "file"
+                        ? formatCrc(row.node.crc)
+                        : `${row.node.children.length} 项`
+                    }}
+                  </span>
+                  <span class="tree-size">
+                    {{
+                      formatBytes(
+                        row.node.kind === "file"
+                          ? row.node.size
+                          : (dirBytes.get(row.node.path) ?? 0),
+                      )
+                    }}
+                  </span>
                 </span>
               </div>
             </div>
@@ -3119,6 +3150,9 @@ function copyXhairAutoexec() {
             <p class="note">
               点文件名看内容：<code class="mono">addoninfo.txt</code> 这类键值文件会解析成表格，
               图片直接显示、音效直接播放，<code class="mono">.vtf</code> 在右侧预览区里拆开看。
+              文件行右侧第一列那 8 位十六进制是目录树里存的 <code class="mono">CRC32</code>
+              （目录行那里显示的是条目数），显示 <code class="mono">—</code>
+              表示打包时没填（记 0），这种条目没法校验内容。
             </p>
           </template>
         </div>
@@ -4533,6 +4567,10 @@ function copyXhairAutoexec() {
 }
 
 .tree-name {
+  /* 名字让位给右侧两列：不写 min-width:0 的话 flex 不肯缩到内容宽度以下，
+     窄面板下长文件名会把整行顶出横向滚动条 */
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4543,6 +4581,44 @@ function copyXhairAutoexec() {
   font-size: 10px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* 名字右边固定两列：CRC（目录行放「N 项」）和大小。
+   两列都给死宽度、各自右对齐，文件行和目录行的数字就能竖着对齐。 */
+.tree-tail {
+  display: inline-grid;
+  grid-template-columns: 62px 56px;
+  column-gap: 12px;
+  justify-items: end;
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+.tree-tail .tree-size {
+  margin-left: 0;
+  width: 100%;
+}
+
+.tree-crc {
+  width: 100%;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* 目录行的「N 项」比 CRC 弱一档，别抢文件校验值的注意力 */
+.tree-crc.dir {
+  opacity: 0.72;
+}
+
+/* 目录树里记 0（打包时没填）比对不上任何东西，压暗一档 */
+.tree-crc.empty {
+  opacity: 0.45;
 }
 
 .path-row {
