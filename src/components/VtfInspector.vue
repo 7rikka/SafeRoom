@@ -21,6 +21,18 @@ const preview = ref<VtfPreview | null>(null);
 const previewUrl = ref("");
 const previewLoading = ref(false);
 
+/* ---------------- 动图播放 ----------------
+   播放必须先把当前 mip 的每一帧都取回来：逐帧走 IPC 的话，一次往返就是十几毫秒，
+   10fps 下会明显卡顿甚至跳帧。预取成 dataURL 数组后，播放只是换 img 的 src。 */
+const playing = ref(false);
+const fps = ref(10);
+/** 常用帧率档位。VTF 本身不存帧率（那是 VMT 里的 animatedTextureFrameRate），所以这里只是播放观赏用 */
+const FPS_CHOICES = [5, 8, 10, 12, 15, 20, 24, 30];
+/** 当前 mip 层所有帧的预览 dataURL，索引 = 帧号 */
+const frameUrls = ref<string[]>([]);
+const preparing = ref(false);
+let playTimer: ReturnType<typeof setInterval> | null = null;
+
 const thumbUrl = ref("");
 
 /* 预览缩放状态：必须声明在 load 之前 —— 下面 immediate watch 会在 setup 阶段就调 load()，
@@ -59,6 +71,8 @@ function rgbaToUrl(p: VtfPreview | null): string {
 async function load(src: VtfSource) {
   current.value = src;
   emit("loaded", src);
+  stopPlay();
+  frameUrls.value = [];
   loading.value = true;
   info.value = null;
   preview.value = null;
@@ -96,6 +110,9 @@ async function refreshPreview() {
   const src = current.value;
   const data = info.value;
   if (!src || !data) return;
+  // 换了 mip / 帧，播放中的缓存整批作废
+  stopPlay();
+  frameUrls.value = [];
   // 换了 mip / 帧，尺寸和内容都变了，缩放到上一张的倍数没有意义
   resetZoom();
   if (level.value === 0 && frame.value === 0) {
@@ -119,6 +136,169 @@ function pickLevel(next: number) {
   if (level.value === next) return;
   level.value = next;
   void refreshPreview();
+}
+
+/* ---------------- 动图播放 ---------------- */
+
+/** 把当前 mip 的每一帧都取成 dataURL（已有完整缓存就直接复用） */
+async function ensureFrameUrls(): Promise<string[]> {
+  const src = current.value;
+  const data = info.value;
+  if (!src || !data) return [];
+  if (frameUrls.value.length === data.frames) return frameUrls.value;
+  const urls: string[] = [];
+  for (let f = 0; f < data.frames; f += 1) {
+    const p = await api.vtfPreview(src, level.value, f);
+    urls.push(rgbaToUrl(p));
+  }
+  frameUrls.value = urls;
+  return urls;
+}
+
+function startTimer() {
+  if (playTimer) clearInterval(playTimer);
+  playTimer = setInterval(() => {
+    const total = info.value?.frames ?? 0;
+    if (total <= 1) return;
+    const next = (frame.value + 1) % total;
+    frame.value = next;
+    previewUrl.value = frameUrls.value[next] ?? previewUrl.value;
+  }, Math.max(20, Math.round(1000 / fps.value)));
+}
+
+function stopPlay() {
+  if (playTimer) {
+    clearInterval(playTimer);
+    playTimer = null;
+  }
+  playing.value = false;
+}
+
+async function togglePlay() {
+  if (playing.value) {
+    stopPlay();
+    return;
+  }
+  const data = info.value;
+  if (!data || data.frames <= 1) return;
+  preparing.value = true;
+  try {
+    const urls = await ensureFrameUrls();
+    if (!urls.some(Boolean)) {
+      toast.error("这个格式解不出像素，没法播放");
+      return;
+    }
+    playing.value = true;
+    startTimer();
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    preparing.value = false;
+  }
+}
+
+// 播放中改帧率：按新间隔重启定时器，不算暂停
+watch(fps, () => {
+  if (playing.value) startTimer();
+});
+
+/* ---------------- 导出 PNG ---------------- */
+
+const exporting = ref(false);
+const exportProgress = ref("");
+
+/** 源文件名（去掉 .vtf），给导出的 PNG 当前缀 */
+function exportBaseName(): string {
+  const src = current.value;
+  let name = "texture";
+  if (src?.kind === "file") name = src.path.split(/[\\/]/).pop() ?? name;
+  else if (src?.kind === "vpk") name = src.entry.split("/").pop() ?? name;
+  return name.replace(/\.vtf$/i, "").replace(/[\\/:*?"<>|]/g, "_") || "texture";
+}
+
+/** RGBA 帧 → PNG 字节（尺寸用后端给的原始尺寸，不是预览的 384px） */
+async function frameToPng(frame: {
+  width: number;
+  height: number;
+  pixels: string;
+}): Promise<Uint8Array> {
+  const raw = atob(frame.pixels);
+  const bytes = new Uint8ClampedArray(raw.length);
+  for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+  const canvas = document.createElement("canvas");
+  canvas.width = frame.width;
+  canvas.height = frame.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("创建画布失败，导不出 PNG");
+  ctx.putImageData(new ImageData(bytes, frame.width, frame.height), 0, 0);
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, "image/png"),
+  );
+  if (!blob) throw new Error("PNG 编码失败");
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+function frameSuffix(): string {
+  const total = info.value?.frames ?? 1;
+  return total > 1 ? `-mip${level.value}-f${frame.value + 1}` : `-mip${level.value}`;
+}
+
+/** 导出当前选中的那一帧（原始分辨率） */
+async function exportFrame() {
+  const src = current.value;
+  if (!src || !info.value || exporting.value) return;
+  exporting.value = true;
+  try {
+    const f = await api.vtfFrameRgba(src, level.value, frame.value);
+    const png = await frameToPng(f);
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const path = await save({
+      title: "导出 PNG",
+      defaultPath: `${exportBaseName()}${frameSuffix()}.png`,
+      filters: [{ name: "PNG 图片", extensions: ["png"] }],
+    });
+    if (!path) return;
+    await api.saveImageBytes(path, Array.from(png));
+    toast.success(`已导出 ${f.width}×${f.height} 的 PNG`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    exporting.value = false;
+  }
+}
+
+/** 把当前 mip 的所有帧导成一个目录里的一组 PNG（帧号补零，文件名能直接排序） */
+async function exportAllFrames() {
+  const src = current.value;
+  const data = info.value;
+  if (!src || !data || exporting.value) return;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    title: `选择导出目录（${data.frames} 帧）`,
+    directory: true,
+    multiple: false,
+  });
+  const dir = typeof picked === "string" ? picked : Array.isArray(picked) ? picked[0] : null;
+  if (!dir) return;
+
+  exporting.value = true;
+  const pad = String(data.frames).length;
+  const sep = dir.includes("\\") ? "\\" : "/";
+  try {
+    for (let f = 0; f < data.frames; f += 1) {
+      exportProgress.value = `${f + 1}/${data.frames}`;
+      const raw = await api.vtfFrameRgba(src, level.value, f);
+      const png = await frameToPng(raw);
+      const name = `${exportBaseName()}-mip${level.value}-f${String(f + 1).padStart(pad, "0")}.png`;
+      await api.saveImageBytes(`${dir}${sep}${name}`, Array.from(png));
+    }
+    toast.success(`已导出 ${data.frames} 帧到所选目录`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    exporting.value = false;
+    exportProgress.value = "";
+  }
 }
 
 /* ---------------- 预览缩放 / 平移 ---------------- */
@@ -571,6 +751,7 @@ watch(dumpEl, (el) => {
 
 onBeforeUnmount(() => {
   dumpRO?.disconnect();
+  stopPlay();
 });
 
 const dumpRows = computed(() => {
@@ -661,6 +842,43 @@ async function copySummary() {
           <div class="panel-head">
             <h2>预览</h2>
             <div class="head-actions">
+              <template v-if="info.frames > 1">
+                <button
+                  class="btn btn-ghost btn-sm"
+                  :disabled="preparing"
+                  :title="playing ? '暂停播放' : '按所选帧率循环播放'"
+                  @click="togglePlay"
+                >
+                  <Icon :name="playing ? 'pause' : 'play'" :size="13" />
+                  {{ preparing ? "准备中…" : playing ? "暂停" : "播放" }}
+                </button>
+                <select
+                  v-model.number="fps"
+                  class="input fps-select"
+                  title="播放帧率"
+                >
+                  <option v-for="v in FPS_CHOICES" :key="v" :value="v">{{ v }} fps</option>
+                </select>
+              </template>
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="exporting"
+                title="把当前选中的这一帧按原始分辨率导出成 PNG"
+                @click="exportFrame"
+              >
+                <Icon name="download" :size="13" />
+                导出帧
+              </button>
+              <button
+                v-if="info.frames > 1"
+                class="btn btn-ghost btn-sm"
+                :disabled="exporting"
+                title="把当前 mip 的每一帧各导出一张 PNG"
+                @click="exportAllFrames"
+              >
+                <Icon name="image" :size="13" />
+                {{ exporting && exportProgress ? `导出 ${exportProgress}` : `全部 ${info.frames} 帧` }}
+              </button>
               <span class="chip mono">{{ info.imageFormatName }}</span>
               <span class="chip mono">{{ previewDims }}</span>
             </div>
@@ -1003,6 +1221,19 @@ async function copySummary() {
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  /* 标题在左、操作在右；挤的时候操作整体换到第二行，不压缩标题 */
+  row-gap: 6px;
+}
+
+/* 帧率下拉：跟 28px 的小按钮同高，别用 .select 的 150px 最小宽 */
+.fps-select {
+  height: 28px;
+  width: auto;
+  min-width: 0;
+  padding: 0 4px 0 8px;
+  font-size: 12px;
 }
 
 .link {

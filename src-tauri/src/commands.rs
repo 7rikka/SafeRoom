@@ -6020,6 +6020,18 @@ pub async fn vtf_preview(
         .map_err(|e| AppError::other(format!("VTF 预览任务异常: {e}")))?
 }
 
+/// 取原始尺寸的一帧，给「导出 PNG」用（预览那条会缩到 384px）。
+#[tauri::command]
+pub async fn vtf_frame_rgba(
+    source: vtf::VtfSource,
+    level: u32,
+    frame: u32,
+) -> AppResult<vtf::FrameRgba> {
+    tauri::async_runtime::spawn_blocking(move || vtf::frame_rgba(&source, level, frame))
+        .await
+        .map_err(|e| AppError::other(format!("VTF 取帧任务异常: {e}")))?
+}
+
 #[tauri::command]
 pub async fn vpk_extract(path: String, out_dir: String) -> AppResult<ExtractResult> {
     tauri::async_runtime::spawn_blocking(move || -> AppResult<ExtractResult> {

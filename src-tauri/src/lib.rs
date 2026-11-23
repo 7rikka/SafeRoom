@@ -250,6 +250,7 @@ pub fn run_with(initial: Option<String>) {
             commands::vpk_entry_read,
             commands::vtf_inspect,
             commands::vtf_preview,
+            commands::vtf_frame_rgba,
             commands::workshop_resolve,
             commands::workshop_browse,
             commands::workshop_relay_set,

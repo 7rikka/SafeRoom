@@ -1389,6 +1389,15 @@ export interface VtfPreview {
   pixels: string;
 }
 
+/** 导出用的整帧原始像素：width/height 是这一级 mip 的真实尺寸，不是预览缩放后的 */
+export interface VtfFrameRgba {
+  width: number;
+  height: number;
+  level: number;
+  frame: number;
+  pixels: string;
+}
+
 export interface VtfFlag {
   bit: number;
   name: string;

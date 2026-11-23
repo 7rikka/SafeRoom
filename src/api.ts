@@ -57,6 +57,7 @@ import type {
   VpkEntryView,
   VpkSummary,
   VtfInfo,
+  VtfFrameRgba,
   VtfPreview,
   VtfSource,
   VerifyReport,
@@ -1398,6 +1399,20 @@ export const api = {
     call<VtfPreview>("vtf_preview", { source, level, frame }, () =>
       mockApi.vtfPreview(source, level, frame),
     ),
+
+  /** 取某一帧的原始尺寸像素（导出 PNG 用；预览那条会缩到 384px） */
+  vtfFrameRgba: (source: VtfSource, level: number, frame: number) =>
+    call<VtfFrameRgba>("vtf_frame_rgba", { source, level, frame }, async () => {
+      // mock 只在浏览器里跑，退回预览那张图，尺寸标成源尺寸即可
+      const p = await mockApi.vtfPreview(source, level, frame);
+      return {
+        width: p.sourceWidth,
+        height: p.sourceHeight,
+        level,
+        frame,
+        pixels: p.pixels,
+      };
+    }),
 
   vpkExtract: (path: string, outDir: string) =>
     call<{ files: number; bytes: number; outDir: string; conflicts: string[] }>(

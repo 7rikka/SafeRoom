@@ -181,6 +181,21 @@ pub struct Preview {
 /// 前端按这个名字取类型（对外导出别名，避免 clippy 抱怨名字太泛）
 pub type VtfPreview = Preview;
 
+/// 导出 PNG 用的一整帧：**不缩放**，尺寸就是这一级 mip 的真实尺寸。
+///
+/// 预览走 [`PREVIEW_MAX`] 缩小是为了显示快，但导出要的是原图——
+/// 拿预览那张 384px 的图存盘，512² 的喷漆就变成 384² 了。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameRgba {
+    pub width: u32,
+    pub height: u32,
+    pub level: u32,
+    pub frame: u32,
+    /// RGBA8888 字节的 base64，前端用 canvas 编成 PNG（后端不引 PNG 编码器）
+    pub pixels: String,
+}
+
 impl Preview {
     fn failed(level: u32, frame: u32, w: u32, h: u32, message: impl Into<String>) -> Preview {
         Preview {
@@ -685,6 +700,41 @@ impl Parsed {
         let stride = row.bytes / self.header.frames.max(1) as u64;
         let offset = row.offset + frame as u64 * stride;
         preview_at(self.fmt, bytes, offset, row.width, row.height, level, frame)
+    }
+
+    /// 取某一级某一帧的**原始尺寸** RGBA，不缩放。给「导出 PNG」用。
+    fn raw_frame(&self, bytes: &[u8], level: u32, frame: u32) -> AppResult<FrameRgba> {
+        let level = level.min(self.mips.saturating_sub(1));
+        let frame = frame.min(self.header.frames.saturating_sub(1));
+        if !self.fmt.valid() {
+            return Err(AppError::other(format!(
+                "图像格式 {} 暂不支持解码，导不出 PNG",
+                self.fmt.0
+            )));
+        }
+        let row = self
+            .mip_rows
+            .get(level as usize)
+            .ok_or_else(|| AppError::other(format!("mip {level} 不存在")))?;
+        let need = level_bytes(self.fmt, row.width, row.height) as usize;
+        // 与 preview 同一套偏移：同一级里帧连续，级与级之间才是 mip 边界
+        let stride = row.bytes / self.header.frames.max(1) as u64;
+        let start = (row.offset + frame as u64 * stride) as usize;
+        let end = start.saturating_add(need);
+        if end > bytes.len() {
+            return Err(AppError::other(format!(
+                "像素数据不完整：需要到第 {end} 字节，文件只有 {} 字节",
+                bytes.len()
+            )));
+        }
+        let rgba = decode(self.fmt, &bytes[start..end], row.width, row.height)?;
+        Ok(FrameRgba {
+            width: row.width,
+            height: row.height,
+            level,
+            frame,
+            pixels: base64::engine::general_purpose::STANDARD.encode(&rgba),
+        })
     }
 }
 
@@ -1301,6 +1351,13 @@ pub fn preview(src: &VtfSource, level: u32, frame: u32) -> AppResult<VtfPreview>
     let loaded = load(src)?;
     let p = Parsed::build(&loaded.bytes)?;
     Ok(p.preview(&loaded.bytes, level, frame))
+}
+
+/// 取某一级某一帧的原始像素，给「导出 PNG」用。
+pub fn frame_rgba(src: &VtfSource, level: u32, frame: u32) -> AppResult<FrameRgba> {
+    let loaded = load(src)?;
+    let p = Parsed::build(&loaded.bytes)?;
+    p.raw_frame(&loaded.bytes, level, frame)
 }
 
 #[cfg(test)]
