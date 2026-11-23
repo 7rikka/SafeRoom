@@ -909,7 +909,12 @@ pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> Mo
     let mut entry = entry_skeleton(rel_name, abs_path, list);
     match VpkArchive::open(abs_path) {
         Ok(vpk) => fill_from_vpk(&mut entry, abs_path, meta.as_ref(), &vpk),
-        Err(err) => entry.parse_error = Some(err.to_string()),
+        Err(err) => {
+            entry.parse_error = Some(err.to_string());
+            // 包解析失败也照样认封面：磁盘上那张图和包能不能解析没关系，
+            // 漏掉这一步的结果是「坏包补了封面」要等包修好才看得见。
+            entry.has_image = cover_path_with(abs_path, meta.as_ref()).is_some();
+        }
     }
     finish_entry(entry, meta.as_ref())
 }
