@@ -278,10 +278,11 @@ pub async fn mods_scan(
         );
         // 库级只剩加载顺序：标题、工坊来源、拆包统计扫描时已从各自的 meta.json 读进来
         let mut order = ctx.order_store();
-        // 新进来的 MOD（导入 / 下载 / 第一次扫描）在顺序表里没有位置，界面那一列
-        // 就显示「默认」、addonlist.txt 里也排不出来。扫完补全一次，全库就是 1..N。
+        // 把顺序表和磁盘对账：新进来的 MOD 补到末尾，文件已经不在的条目删掉。
+        // 后者管的是「在资源管理器里直接删了文件」——没走应用的删除按钮，
+        // order.json 里的旧位置不会自己消失，下面那个 MOD 才会库里只剩 1 个却显示 #6。
         let names: Vec<String> = mods.iter().map(|m| m.file_name.clone()).collect();
-        let mut order_changed = order.complete_order(&names);
+        let mut order_changed = order.reconcile(&names);
         // 合集的归属和文件夹不一样，没并进 MetaStore：合集是「必须一起用」的整体，
         // 单独一份 groups.json 管，扫描完按文件回填到条目上即可
         let groups = groups::GroupStore::load(&ctx.mods_dir).snapshot();

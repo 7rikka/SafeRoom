@@ -65,6 +65,11 @@ pub struct OrderStore {
     path: PathBuf,
     order: Vec<String>,
     dirty: bool,
+    /// 本轮明确删掉的名字（统一 key）。
+    ///
+    /// `save()` 为了并发安全会把磁盘上「内存里没见过」的名字补回来——但那些名字
+    /// 可能正是我们刚删的。删过就记一笔，合并时跳过，否则删 MOD / 清残留全白干。
+    removed: BTreeSet<String>,
     /// 空壳模式：读出来永远是空的，`save()` 直接返回。
     ///
     /// 游戏库（`left4dead2/addons`）的加载顺序本来就由 `addonlist.txt` 说了算
@@ -147,6 +152,7 @@ impl OrderStore {
             path,
             order,
             dirty: false,
+            removed: BTreeSet::new(),
             disabled: false,
         }
     }
@@ -157,6 +163,7 @@ impl OrderStore {
             path: PathBuf::new(),
             order: Vec::new(),
             dirty: false,
+            removed: BTreeSet::new(),
             disabled: true,
         }
     }
@@ -171,10 +178,15 @@ impl OrderStore {
         // 盘上那份可能刚被别的线程改过（新 MOD 补了位置）。顺序表整份合并没有
         // 意义——以自己这份为准，但把对方新加、自己没见过的名字按原顺序补在后面，
         // 免得两条线同时扫描时把对方的条目弄丢。
+        //
+        // 但「自己没见过」不等于「对方新加」：删 MOD / 清残留时，那个名字在自己这份
+        // 里已经没了，在盘上却还在，会被当成新条目补回来——删了等于没删。所以
+        // `remove()` / `reconcile()` 删过的名字单独记着，这里跳过。
         let mut order = self.order.clone();
         let mut seen: BTreeSet<String> = order.iter().map(|n| key(n)).collect();
         for name in read_file(&self.path).order {
-            if seen.insert(key(&name)) {
+            let k = key(&name);
+            if !self.removed.contains(&k) && seen.insert(k) {
                 order.push(name);
             }
         }
@@ -249,14 +261,33 @@ impl OrderStore {
         ranked.into_iter().map(|(_, n)| n).collect()
     }
 
-    /// 给还没排过位置的条目补一个（追加到末尾），返回有没有改动。
+    /// 把顺序表和磁盘上的 MOD 对账：补上还没登记的，清掉文件已经不在的，返回有没有改动。
     ///
     /// 顺序表是「按需生成」的历史遗留：老库里只有用户动过的那几个有 rank，
     /// 其余全是 None——界面那一列就一堆「默认」，`addonlist.txt` 里也排不出来。
-    /// 扫描时补全一次，从此全库都是 1..N 的完整顺序。
-    pub fn complete_order(&mut self, names: &[String]) -> bool {
+    /// 扫描时对账一次，从此全库都是 1..N 的完整顺序。
+    ///
+    /// 「清掉文件已经不在的」这一半不能省：MOD 若是在资源管理器里直接删 / 移走
+    /// （没走应用里的删除按钮），这里就没人 `remove`，条目会一直挂着。库里只剩
+    /// 1 个文件、它却排在第 6 位就是这么来的——`rank()` 数的是位置，不是存活数。
+    /// 只有扫描能拿到「磁盘上现在到底有哪些文件」这份权威名单，所以放在这里对齐。
+    pub fn reconcile(&mut self, names: &[String]) -> bool {
+        let live: BTreeSet<String> = names.iter().map(|n| key(n)).collect();
+        let before = self.order.len();
+        let mut dropped: Vec<String> = Vec::new();
+        self.order.retain(|n| {
+            let keep = live.contains(&key(n));
+            if !keep {
+                dropped.push(key(n));
+            }
+            keep
+        });
+        let mut changed = self.order.len() != before;
+        for k in dropped {
+            self.removed.insert(k);
+        }
+
         let mut seen: BTreeSet<String> = self.order.iter().map(|n| key(n)).collect();
-        let mut changed = false;
         for name in names {
             if seen.insert(key(name)) {
                 self.order.push(name.clone());
@@ -329,6 +360,8 @@ impl OrderStore {
         self.order.retain(|n| key(n) != k);
         let hit = self.order.len() != before;
         if hit {
+            // 记下来，免得 save() 把盘上那条「自己没见过」的名字又合并回来
+            self.removed.insert(k);
             self.mark_dirty();
         }
         hit
@@ -375,6 +408,74 @@ mod tests {
         let reloaded = OrderStore::load(&dir);
         assert_eq!(reloaded.rank("b.vpk"), Some(0));
         assert_eq!(reloaded.rank("workshop/1.vpk"), Some(1));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reconcile_drops_entries_whose_file_is_gone() {
+        let dir = std::env::temp_dir().join("l4d2_order_reconcile_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = OrderStore::load(&dir);
+
+        // 库里原有 6 个，磁盘上只剩最后 1 个（前 5 个在资源管理器里被直接删了）
+        store.reorder(
+            &[
+                "a.vpk",
+                "b.vpk",
+                "c.vpk",
+                "d.vpk",
+                "e.vpk",
+                "141632373/141632373.vpk",
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        let live = vec!["141632373/141632373.vpk".to_string()];
+        assert!(store.reconcile(&live));
+        // 残留清掉后它排到 0 位，界面显示 #1 而不是 #6
+        assert_eq!(store.rank("141632373/141632373.vpk"), Some(0));
+        assert_eq!(store.rank("a.vpk"), None);
+        // 已经对齐了就不该再写盘
+        assert!(!store.reconcile(&live));
+
+        // 关键：save() 会把盘上「内存里没见过」的名字合并回来，删过的必须跳过，
+        // 否则这里的清理在落盘那一刻就被撤销了。
+        store.save().unwrap();
+        let reloaded = OrderStore::load(&dir);
+        assert_eq!(reloaded.rank("141632373/141632373.vpk"), Some(0));
+        assert_eq!(reloaded.rank("a.vpk"), None);
+        assert_eq!(reloaded.rank("b.vpk"), None);
+
+        // 新出现的 MOD 追加到末尾，和清理一起完成
+        let mut store2 = OrderStore::load(&dir);
+        let with_new = vec![
+            "141632373/141632373.vpk".to_string(),
+            "new.vpk".to_string(),
+        ];
+        assert!(store2.reconcile(&with_new));
+        store2.save().unwrap();
+        assert_eq!(store2.rank("new.vpk"), Some(1));
+        assert_eq!(OrderStore::load(&dir).rank("a.vpk"), None);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn remove_survives_save_merge() {
+        let dir = std::env::temp_dir().join("l4d2_order_remove_merge_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = OrderStore::load(&dir);
+        store.reorder(&["a.vpk".to_string(), "b.vpk".to_string()]);
+        store.save().unwrap();
+
+        // 应用内删除：remove 之后 save 不该从盘上把 b.vpk 合并回来
+        let mut store = OrderStore::load(&dir);
+        assert!(store.remove("b.vpk"));
+        store.save().unwrap();
+        let reloaded = OrderStore::load(&dir);
+        assert_eq!(reloaded.rank("a.vpk"), Some(0));
+        assert_eq!(reloaded.rank("b.vpk"), None);
 
         std::fs::remove_dir_all(&dir).ok();
     }
