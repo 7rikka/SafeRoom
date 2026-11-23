@@ -672,11 +672,6 @@ impl Parsed {
         })
     }
 
-    fn frame_stride(&self) -> u64 {
-        let frames = self.header.frames.max(1) as u64;
-        self.image_bytes / frames
-    }
-
     /// 取某一级（某一帧）的像素，缩到预览尺寸后返回 RGBA。
     fn preview(&self, bytes: &[u8], level: u32, frame: u32) -> Preview {
         let level = level.min(self.mips.saturating_sub(1));
@@ -684,7 +679,11 @@ impl Parsed {
         let Some(row) = self.mip_rows.get(level as usize) else {
             return Preview::failed(level, frame, self.header.width, self.header.height, "mip 数据越界");
         };
-        let offset = row.offset + frame as u64 * self.frame_stride();
+        // 帧偏移必须按「当前这一级」的体积算：同一级里帧是连续的，级与级之间
+        // 才是 mip 边界。早先这里用的是 image_bytes / frames（整条链除以帧数），
+        // 只有单级 mip 时才凑巧正确；一旦带 mip，第 1 帧就会读到别的层上。
+        let stride = row.bytes / self.header.frames.max(1) as u64;
+        let offset = row.offset + frame as u64 * stride;
         preview_at(self.fmt, bytes, offset, row.width, row.height, level, frame)
     }
 }
@@ -1307,7 +1306,7 @@ pub fn preview(src: &VtfSource, level: u32, frame: u32) -> AppResult<VtfPreview>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spray::{build_vtf, PixelFormat, VtfVersion};
+    use crate::spray::{build_vtf, build_vtf_with_frames, PixelFormat, VtfVersion};
 
     fn temp_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1350,12 +1349,13 @@ mod tests {
         assert_eq!(info.version, "7.2");
         assert_eq!((info.width, info.height), (64, 64));
         assert_eq!(info.image_format_name, "DXT5");
-        assert_eq!(info.mip_count, 5); // 64→32→16→8→4
-        assert_eq!(info.mips.len(), 5);
-        assert_eq!(info.image_offset, 80);
+        assert_eq!(info.mip_count, 7); // 64→32→16→8→4→2→1
+        assert_eq!(info.mips.len(), 7);
+        // 7.2 没有资源目录：头之后是 16x16 DXT1 缩略图（128 B），再是 mip 链
+        assert_eq!(info.image_offset, 80 + 128);
         // 最小层紧跟数据区，mip0 在最后
-        assert_eq!(info.mips[4].offset, 80);
-        assert!(info.mips[0].offset > info.mips[4].offset);
+        assert_eq!(info.mips[6].offset, 80 + 128);
+        assert!(info.mips[0].offset > info.mips[6].offset);
         assert_eq!(
             info.image_bytes,
             info.mips.iter().map(|m| m.bytes).sum::<u64>()
@@ -1364,6 +1364,157 @@ mod tests {
         assert_eq!((info.preview.width, info.preview.height), (64, 64));
 
         std::fs::remove_file(&path).ok();
+    }
+
+    /// 动图的帧在同一 mip 级里是连续存放的，所以帧偏移必须按「当前这一级」的体积算。
+    ///
+    /// 这条回归是给 `Parsed::preview` 的旧实现留的：它用 `image_bytes / frames`
+    /// （整条链除以帧数）当帧步长，单级 mip 时凑巧对，带 mip 时第 1 帧起全部错位。
+    #[test]
+    fn reads_animated_frames_in_order() {
+        let colors = [
+            [220, 30, 20, 255],
+            [20, 200, 90, 128],
+            [40, 60, 210, 255],
+            [250, 240, 10, 0],
+        ];
+        let frames: Vec<Vec<u8>> = colors.iter().map(|c| solid(16, 16, *c)).collect();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+
+        for mips in [false, true] {
+            let bytes = build_vtf_with_frames(
+                16,
+                16,
+                &refs,
+                PixelFormat::Rgba8888,
+                mips,
+                VtfVersion::V7_2,
+            )
+            .unwrap();
+            let path = temp_path("anim");
+            std::fs::write(&path, &bytes).unwrap();
+            let src = VtfSource::File {
+                path: path.to_string_lossy().to_string(),
+            };
+            let info = inspect(&src).unwrap();
+
+            assert_eq!(info.frames, 4, "帧数要写进头部");
+            assert_eq!(info.mip_count, if mips { 5 } else { 1 }, "16×16 到 1×1 是 5 级");
+            // 每级体积 = 该级像素 × 帧数
+            for m in &info.mips {
+                assert_eq!(
+                    m.bytes,
+                    m.width as u64 * m.height as u64 * 4 * 4,
+                    "mip{} 体积里要含 4 帧",
+                    m.level
+                );
+            }
+
+            for (k, want) in colors.iter().enumerate() {
+                let pv = preview(&src, 0, k as u32).unwrap();
+                assert!(pv.ok, "第 {k} 帧解不出来：{:?}", pv.message);
+                let px = base64::engine::general_purpose::STANDARD
+                    .decode(&pv.pixels)
+                    .unwrap();
+                assert_eq!(&px[0..4], want, "第 {k} 帧颜色不对（帧偏移算错了？）");
+            }
+
+            if mips {
+                // 最小那级（1×1）也要能按帧取到，且落在该级自己的帧区里
+                let pv = preview(&src, 4, 3).unwrap();
+                assert!(pv.ok, "1×1 级第 3 帧解不出来：{:?}", pv.message);
+                let px = base64::engine::general_purpose::STANDARD
+                    .decode(&pv.pixels)
+                    .unwrap();
+                assert_eq!(px[3], 0, "第 3 帧 alpha 是 0，解出来也该是 0");
+            }
+
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// 用 VTFLib 生成的真实动图夹具走一遍解析：帧数、每级体积、无损格式逐帧像素。
+    ///
+    /// 夹具不在仓库里，默认 `#[ignore]`；生成方式见 `spray.rs::matches_vtflib_reference`。
+    #[test]
+    #[ignore = "需要 report/vtf-test/ref_cmp 下的 VTFLib 夹具"]
+    fn parses_vtflib_animated_fixtures() {
+        let dir = std::path::Path::new("D:/s/report/vtf-test/ref_cmp");
+        let cases = std::fs::read_to_string(dir.join("cases.txt")).unwrap();
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut files = 0usize;
+        let mut frames_checked = 0usize;
+
+        for line in cases.lines() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            // 只跑 6 列（多帧）的行，单帧那批由 spray 的字节对照负责
+            if p.len() != 6 {
+                continue;
+            }
+            let (fmt_name, w, h, frames) = (
+                p[0],
+                p[3].parse::<u32>().unwrap(),
+                p[4].parse::<u32>().unwrap(),
+                p[5].parse::<u32>().unwrap(),
+            );
+            let name = format!("m_{}_{}_{}_{}x{}_f{}.vtf", p[0], p[1], p[2], w, h, frames);
+            let path = dir.join(&name);
+            let src = VtfSource::File {
+                path: path.to_string_lossy().to_string(),
+            };
+            let info = inspect(&src).unwrap();
+
+            assert_eq!(info.frames, frames, "{name}: 帧数");
+            assert!(info.warnings.is_empty(), "{name}: 有警告 {:?}", info.warnings);
+            assert_eq!(info.trailing_bytes, 0, "{name}: 尾部有未识别字节");
+            assert_eq!(
+                info.image_bytes,
+                info.mips.iter().map(|m| m.bytes).sum::<u64>(),
+                "{name}: 图像区体积和各 mip 之和对不上"
+            );
+            for m in &info.mips {
+                assert_eq!(
+                    m.bytes % frames as u64,
+                    0,
+                    "{name}: mip{} 体积不是帧数的整数倍",
+                    m.level
+                );
+            }
+
+            // 无损格式：逐帧解出来的像素必须和源图完全一致（BGR888 的 alpha 由 VTFLib 补 255）
+            if fmt_name == "rgba8888" || fmt_name == "bgr888" {
+                let raw = std::fs::read(dir.join(format!("src_{w}x{h}_f{frames}.bin"))).unwrap();
+                let stride = (w * h * 4) as usize;
+                for f in 0..frames {
+                    let pv = preview(&src, 0, f).unwrap();
+                    assert!(pv.ok, "{name}: 第 {f} 帧解不出来 {:?}", pv.message);
+                    let got = engine.decode(&pv.pixels).unwrap();
+                    let want = &raw[f as usize * stride..][..stride];
+                    for i in 0..(w * h) as usize {
+                        assert_eq!(
+                            &got[i * 4..i * 4 + 3],
+                            &want[i * 4..i * 4 + 3],
+                            "{name}: 第 {f} 帧第 ({}, {}) 个像素颜色",
+                            i as u32 % w,
+                            i as u32 / w
+                        );
+                        let want_a = if fmt_name == "rgba8888" { want[i * 4 + 3] } else { 255 };
+                        assert_eq!(
+                            got[i * 4 + 3],
+                            want_a,
+                            "{name}: 第 {f} 帧第 ({}, {}) 个像素 alpha",
+                            i as u32 % w,
+                            i as u32 / w
+                        );
+                    }
+                    frames_checked += 1;
+                }
+            }
+            files += 1;
+        }
+
+        println!("animated fixtures: {files} 个文件解析通过，{frames_checked} 帧逐像素对照源图一致");
+        assert!(files >= 100, "夹具数量不对：{files}");
     }
 
     #[test]
@@ -1417,10 +1568,13 @@ mod tests {
         })
         .unwrap();
         assert_eq!(info.version, "7.4");
-        assert_eq!(info.header_size, 88);
-        assert_eq!(info.resources.len(), 1);
-        assert_eq!(info.resources[0].type_id, 0x30);
-        assert_eq!(info.image_offset, 88);
+        // 两条资源：低分辨率缩略图 + 主图像
+        assert_eq!(info.header_size, 96);
+        assert_eq!(info.resources.len(), 2);
+        assert_eq!(info.resources[0].type_id, 0x01);
+        assert_eq!(info.resources[1].type_id, 0x30);
+        // 缩略图 16x16 DXT1 = 128 B
+        assert_eq!(info.image_offset, 96 + 128);
         assert!(info.preview.ok);
 
         std::fs::remove_file(&path).ok();

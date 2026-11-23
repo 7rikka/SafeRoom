@@ -2,6 +2,7 @@ mod authors;
 mod cdn_ip;
 mod commands;
 mod conflict_job;
+mod compressonator;
 mod content_tags;
 mod debug_window;
 mod link_helper;

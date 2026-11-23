@@ -3,11 +3,15 @@
 //! 为什么不解析 PNG/JPG：解码图片是另一件事，前端 `<canvas>` 本来就拿得到
 //! RGBA 像素，直接传 `w*h*4` 字节过来最省事，也避免为此引入图片解码依赖。
 //!
-//! VTF 头基础长度 80 字节。7.2 版数据紧随其后；7.3/7.4 版在 80 字节基础头之后
-//! 追加一个 8 字节的「资源目录」条目（tag=0x30 主图像数据），把图像数据段显式
-//! 标出来，`headerSize` 字段相应变成 88。像素按「最小 mip 在前、mip0 在最后」排列。
+//! VTF 头基础长度 80 字节。7.2 版数据紧随其后（缩略图在前、主图像在后）；
+//! 7.3/7.4 版在 80 字节基础头之后追加资源目录，每条 8 字节：带缩略图时两条
+//! （tag=0x01 缩略图、tag=0x30 主图像），`headerSize` 为 96；不带缩略图时一条，
+//! `headerSize` 为 88。像素按「最小 mip 在前、mip0 在最后」排列。
 //! 动图（多帧）时，布局为 mip-major / frame-minor：先某一个 mip 层级的所有帧，
 //! 再下一个 mip 层级，依此类推。
+//!
+//! 这里的目标是与 VTFEdit（VTFLib）的产物逐字节一致，所以 mip、缩略图、
+//! reflectivity、flags 都按 VTFLib 的默认行为实现，而不是按「看起来合理」的做法。
 
 use crate::error::{AppError, AppResult};
 use crate::l4d2::vpk_write::{write_vpk, PackEntry};
@@ -20,17 +24,23 @@ const IMAGE_FORMAT_BGR888: u32 = 3;
 const IMAGE_FORMAT_BGRA8888: u32 = 12;
 /// GPU 块压缩格式（VTF 的 imageFormat 枚举值，跨引擎分支稳定）
 const IMAGE_FORMAT_DXT1: u32 = 13;
+const IMAGE_FORMAT_DXT1_ONEBITALPHA: u32 = 20;
 const IMAGE_FORMAT_DXT5: u32 = 15;
 /// TEXTUREFLAGS_EIGHTBITALPHA
 const FLAG_EIGHT_BIT_ALPHA: u32 = 0x2000;
-/// TEXTUREFLAGS_ONEBITALPHA
+/// TEXTUREFLAGS_ONEBITALPHA：DXT1 单比特透明
 const FLAG_ONE_BIT_ALPHA: u32 = 0x1000;
+/// TEXTUREFLAGS_NOMIP / NOLOD：VTFLib 在不生成 mip 时会同时置这两位
+const FLAG_NO_MIP: u32 = 0x0100;
+const FLAG_NO_LOD: u32 = 0x0200;
 /// VTF 规范：宽高为 2 的幂， Source 引擎分支常规上限 4096
 const MAX_VTF_SIZE: usize = 4096;
 /// 块压缩按 4x4 编码，宽高必须是 4 的倍数
 const BLOCK_SIZE: usize = 4;
-/// 7.3+ 资源目录里「主图像数据」资源的 tag（3 字节，小端 u24）
-const RSRC_TAG_IMAGE: [u8; 3] = [0x30, 0x00, 0x00];
+/// 7.3+ 资源目录：「主图像数据」资源 tag（小端 u32）
+const RSRC_TAG_IMAGE: u32 = 0x30;
+/// 7.3+ 资源目录：「缩略图」资源 tag
+const RSRC_TAG_LOW_RES: u32 = 0x01;
 /// L4D2 喷漆 VTF 的实际上限（超出游戏不会加载）；UI 用它给警告
 pub const L4D2_SPRAY_LIMIT: usize = 512 * 1024;
 
@@ -76,15 +86,18 @@ impl VtfVersion {
         }
     }
 
-    /// 7.3+ 在 80 字节基础头之后写资源目录（我们只写一条主图像数据，8 字节）
+    /// 7.3+ 在 80 字节基础头之后写资源目录
     pub fn has_resource_dir(self) -> bool {
         matches!(self, Self::V7_3 | Self::V7_4)
     }
 
-    /// 完整头大小（基础 80 + 资源目录），写进 VTF 的 headerSize 字段
-    pub fn header_size(self) -> u32 {
+    /// 完整头大小（基础 80 + 每资源 8 字节），写进 VTF 的 headerSize 字段。
+    ///
+    /// 7.2 没有资源目录，恒为 80；7.3/7.4 由调用方按资源条数传入
+    /// （带缩略图 2 条 → 96，不带 1 条 → 88）。
+    pub fn header_size(self, num_resources: u32) -> u32 {
         if self.has_resource_dir() {
-            VTF_HEADER_SIZE + 8
+            VTF_HEADER_SIZE + num_resources * 8
         } else {
             VTF_HEADER_SIZE
         }
@@ -98,6 +111,11 @@ pub enum PixelFormat {
     Rgba8888,
     /// BC1，8 字节/4x4 块，不带 8-bit 通道（适合不透明喷漆）
     Dxt1,
+    /// BC1 + 单比特透明（`IMAGE_FORMAT_DXT1_ONEBITALPHA`）。
+    ///
+    /// 压缩数据与 `Dxt1` 完全相同，只是 ImageFormat 与 `ONEBITALPHA` 标志不同——
+    /// VTFLib 用 `nAlphaThreshold = 0` 建图时单比特透明等于「全部不透明」。
+    Dxt1OneBitAlpha,
     /// BC3，16 字节/4x4 块，带插值 alpha（适合透明喷漆）
     Dxt5,
 }
@@ -109,6 +127,7 @@ impl PixelFormat {
             "bgr888" => Ok(Self::Bgr888),
             "rgba8888" => Ok(Self::Rgba8888),
             "dxt1" | "bc1" => Ok(Self::Dxt1),
+            "dxt1a" | "bc1a" | "dxt1_onebitalpha" => Ok(Self::Dxt1OneBitAlpha),
             "dxt5" | "bc3" => Ok(Self::Dxt5),
             other => Err(AppError::other(format!("不支持的像素格式: {other}"))),
         }
@@ -120,6 +139,7 @@ impl PixelFormat {
             Self::Bgr888 => IMAGE_FORMAT_BGR888,
             Self::Rgba8888 => IMAGE_FORMAT_RGBA8888,
             Self::Dxt1 => IMAGE_FORMAT_DXT1,
+            Self::Dxt1OneBitAlpha => IMAGE_FORMAT_DXT1_ONEBITALPHA,
             Self::Dxt5 => IMAGE_FORMAT_DXT5,
         }
     }
@@ -129,13 +149,13 @@ impl PixelFormat {
     }
 
     fn is_compressed(self) -> bool {
-        matches!(self, Self::Dxt1 | Self::Dxt5)
+        matches!(self, Self::Dxt1 | Self::Dxt1OneBitAlpha | Self::Dxt5)
     }
 
     /// 每个 4x4 块的字节数（DXT1=8，DXT5=16）
     fn block_bytes(self) -> usize {
         match self {
-            Self::Dxt1 => 8,
+            Self::Dxt1 | Self::Dxt1OneBitAlpha => 8,
             Self::Dxt5 => 16,
             _ => 0,
         }
@@ -158,15 +178,6 @@ impl PixelFormat {
             bw * bh * self.block_bytes()
         } else {
             w * h * self.bytes_per_pixel()
-        }
-    }
-
-    /// 块压缩格式的 mip 链最小到 4x4（更小仍要按整块存，没意义）
-    fn min_mip(self) -> usize {
-        if self.is_compressed() {
-            BLOCK_SIZE
-        } else {
-            1
         }
     }
 }
@@ -227,7 +238,7 @@ pub fn build_vtf(
 /// 代价是纹理过滤会坏、alpha 只有 1 位，所以只在 DXT1 + 无 mipmap 时放行：
 /// 非 2 的幂没法逐级减半（1020→510→255→127.5），mip 链根本建不起来。
 fn non_pot_allowed(w: usize, h: usize, format: PixelFormat, mipmaps: bool) -> bool {
-    format == PixelFormat::Dxt1
+    matches!(format, PixelFormat::Dxt1 | PixelFormat::Dxt1OneBitAlpha)
         && !mipmaps
         && w % BLOCK_SIZE == 0
         && h % BLOCK_SIZE == 0
@@ -288,6 +299,15 @@ pub fn build_vtf_with_frames(
     if frames.is_empty() {
         return Err(AppError::other("至少需要一帧图像"));
     }
+    // Frames 是头部里的 u16：超了会被 `as u16` 静默截断，写出一份「帧数和数据对不上」
+    // 的贴图，解析端只会报体积不符，很难倒推到这里
+    if frames.len() > u16::MAX as usize {
+        return Err(AppError::other(format!(
+            "帧数太多：VTF 头部只能用 u16 存帧数，最多 {} 帧（现在是 {}）",
+            u16::MAX,
+            frames.len()
+        )));
+    }
     // 非 2 的幂只有「高清喷漆」这一个理由，超了 512 KB 游戏直接不加载，
     // 与其生成一个装不进游戏的 vpk，不如当场拒绝
     if !(w.is_power_of_two() && h.is_power_of_two()) {
@@ -310,66 +330,109 @@ pub fn build_vtf_with_frames(
         }
     }
 
-    // 逐帧的 mip 链（最小 mip 在前，mip0 最后）
-    let mut frame_chains: Vec<Vec<(usize, usize, Vec<u8>)>> = Vec::with_capacity(frames.len());
-    for f in frames {
-        let mut levels: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-        if mipmaps {
-            let mut cur_w = w;
-            let mut cur_h = h;
-            let mut cur: Vec<u8> = f.to_vec();
-            let min_mip = format.min_mip();
-            while cur_w > min_mip || cur_h > min_mip {
-                let (nw, nh, next) = halve(&cur, cur_w, cur_h);
-                levels.push((nw, nh, next.clone()));
-                cur = next;
-                cur_w = nw;
-                cur_h = nh;
-            }
-            // VTF 要求最小 mip 在前
-            levels.reverse();
-        }
-        levels.push((w, h, f.to_vec()));
-        frame_chains.push(levels);
-    }
-    // 所有帧的 mip 级数相同
-    let level_count = frame_chains[0].len();
-
-    let mip_count = level_count as u8;
-    // 全不透明的图不需要 alpha 标记，否则引擎会走半透明通道，喷漆会偏暗
-    let has_transparency = frames[0].chunks_exact(4).any(|px| px[3] < 255);
-    let flags = if !format.has_alpha() || !has_transparency {
-        0
-    } else if mip_alpha_is_binary(frames[0]) {
-        FLAG_ONE_BIT_ALPHA
+    // mip 级数：VTFLib 的 ComputeMipmapCount 一路算到 1×1（不是只到 4×4）
+    let mip_count: usize = if mipmaps {
+        (w.max(h).ilog2() as usize) + 1
     } else {
-        FLAG_EIGHT_BIT_ALPHA
+        1
     };
 
-    // 平均色作为 reflectivity，引擎拿它做着色/光照估计（所有帧求平均）
-    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
-    let mut total_px = 0u64;
+    // 逐帧的 mip 链，mip0 在最前。每一级都从 mip0 直接重采样，而不是逐级减半——
+    // VTFLib 的 Create() 就是这么做的（`stbir_resize` 从 pSource 到 w>>m）。
+    let mut frame_chains: Vec<Vec<(usize, usize, Vec<u8>)>> = Vec::with_capacity(frames.len());
     for f in frames {
-        for px in f.chunks_exact(4) {
-            sr += px[0] as u64;
-            sg += px[1] as u64;
-            sb += px[2] as u64;
+        let mut chain = Vec::with_capacity(mip_count);
+        chain.push((w, h, f.to_vec()));
+        for m in 1..mip_count {
+            let lw = (w >> m).max(1);
+            let lh = (h >> m).max(1);
+            chain.push((lw, lh, resize_stb(f, w, h, lw, lh, StbFilter::Box)));
         }
-        total_px += (w * h) as u64;
+        frame_chains.push(chain);
     }
-    let count = total_px.max(1) as f32;
-    let reflectivity = [
-        sr as f32 / count / 255.0,
-        sg as f32 / count / 255.0,
-        sb as f32 / count / 255.0,
-    ];
 
-    let header_size = version.header_size();
-    // 7.3+ 在 80 字节基础头之后追加一条「主图像数据」资源条目，numResources=1；
-    // 7.2 没有资源目录，numResources=0，数据紧随 80 字节头
-    let num_resources: u32 = if version.has_resource_dir() { 1 } else { 0 };
+    // 缩略图：固定 DXT1，边长取「逐次减半后第一个 ≤16」。有同尺寸 mip 就解那一级，
+    // 没有就从 mip0 解出来再按 catmull-rom 缩小 —— 对应 VTFLib 的 GenerateThumbnail()。
+    // 关键点：主格式是 DXT 时，VTFLib 不是拿原始 RGBA 生成缩略图，而是把已压好的
+    // 块数据解回 RGBA 再压一遍，所以这里必须跟着解码，否则二进制对不上。
+    let (thumb_w, thumb_h) = {
+        let (mut tw, mut th) = (w, h);
+        while tw > 16 || th > 16 {
+            tw = (tw / 2).max(1);
+            th = (th / 2).max(1);
+        }
+        (tw, th)
+    };
+    let match_idx = frame_chains[0]
+        .iter()
+        .position(|(lw, lh, _)| *lw == thumb_w && *lh == thumb_h);
+    // VTFLib 手里只有已经转换/压缩过的数据，它把存好的字节解回 RGBA 再处理。
+    // 所以这里也要「存一遍再解一遍」，否则 alpha 语义（BGR 的 255、DXT 的量化值）
+    // 就和它不一样。
+    let decode_compressed = |rgba: &[u8], lw: usize, lh: usize| -> Vec<u8> {
+        let mut enc = Vec::new();
+        write_level(&mut enc, rgba, lw, lh, format);
+        decode_level(&enc, lw, lh, format)
+    };
+    let mut thumb_data = Vec::new();
+    match match_idx {
+        Some(i) => {
+            let (lw, lh, rgba) = &frame_chains[0][i];
+            // 只有主格式与低分辨率格式（恒为 DXT1）相同时，VTFLib 才直接拷这一级的
+            // 块数据；Dxt1a 的 ImageFormat 是 20、低分辨率格式是 13，走的是 Convert 分支，
+            // 也就是「解码成 RGBA 再按 DXT1 压一遍」，不能直接拷。
+            let src = if format == PixelFormat::Dxt1 {
+                rgba.clone()
+            } else {
+                decode_compressed(rgba, *lw, *lh)
+            };
+            write_level(&mut thumb_data, &src, thumb_w, thumb_h, PixelFormat::Dxt1);
+        }
+        None => {
+            let base = decode_compressed(frames[0], w, h);
+            // 注意：VTFLib 的 CVTFFile::Resize 把滤波参数写死成了 STBIR_FILTER_BOX，
+            // 调用处传的 MIPMAP_FILTER_CATROM 实际不生效。
+            let src = resize_stb(&base, w, h, thumb_w, thumb_h, StbFilter::Box);
+            write_level(&mut thumb_data, &src, thumb_w, thumb_h, PixelFormat::Dxt1);
+        }
+    }
 
-    let mut out = Vec::with_capacity(header_size as usize + w * h * 4 * frames.len());
+    // flags 只由「格式」的 alpha 位数决定（VTFLib 不检查像素内容），
+    // 关掉 mip 时额外置 NOMIP/NOLOD
+    let mut flags = match format {
+        PixelFormat::Dxt5 | PixelFormat::Bgra8888 | PixelFormat::Rgba8888 => FLAG_EIGHT_BIT_ALPHA,
+        PixelFormat::Dxt1OneBitAlpha => FLAG_ONE_BIT_ALPHA,
+        PixelFormat::Dxt1 | PixelFormat::Bgr888 => 0,
+    };
+    if !mipmaps {
+        flags |= FLAG_NO_MIP | FLAG_NO_LOD;
+    }
+
+    // reflectivity：VTFLib 用 pow(v/255, 2.2) 查表，再按「行内求和 → 除以宽 →
+    // 纵向累加 → 除以高」两级平均。顺序不能改，浮点结果会变。
+    let mut reflectivity = [0.0f32; 3];
+    for f in frames {
+        let [rx, ry, rz] = compute_image_reflectivity(f, w, h);
+        reflectivity[0] += rx;
+        reflectivity[1] += ry;
+        reflectivity[2] += rz;
+    }
+    let inv_frames = 1.0f32 / frames.len() as f32;
+    for v in &mut reflectivity {
+        *v *= inv_frames;
+    }
+
+    // 带缩略图时 7.3/7.4 有两条资源（缩略图 + 主图像），7.2 没有资源目录
+    let has_thumb = true;
+    let num_resources: u32 = if version.has_resource_dir() {
+        if has_thumb { 2 } else { 1 }
+    } else {
+        0
+    };
+    let header_size = version.header_size(num_resources);
+    let image_off = header_size as usize + thumb_data.len();
+
+    let mut out = Vec::with_capacity(image_off + w * h * 4 * frames.len());
     out.extend_from_slice(VTF_SIGNATURE);
     out.extend_from_slice(&version.major().to_le_bytes());
     out.extend_from_slice(&version.minor().to_le_bytes());
@@ -386,10 +449,16 @@ pub fn build_vtf_with_frames(
     out.extend_from_slice(&[0u8; 4]); // padding1
     out.extend_from_slice(&1.0f32.to_le_bytes()); // bumpScale
     out.extend_from_slice(&format.code().to_le_bytes());
-    out.push(mip_count);
-    out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // lowResFormat = none
-    out.push(0); // lowResWidth
-    out.push(0); // lowResHeight
+    out.push(mip_count as u8);
+    if has_thumb {
+        out.extend_from_slice(&IMAGE_FORMAT_DXT1.to_le_bytes());
+        out.push(thumb_w as u8);
+        out.push(thumb_h as u8);
+    } else {
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // lowResFormat = none
+        out.push(0); // lowResWidth
+        out.push(0); // lowResHeight
+    }
     out.extend_from_slice(&1u16.to_le_bytes()); // depth
     out.extend_from_slice(&[0u8; 3]); // padding2
     out.extend_from_slice(&num_resources.to_le_bytes()); // numResources
@@ -397,48 +466,87 @@ pub fn build_vtf_with_frames(
 
     debug_assert_eq!(out.len(), VTF_HEADER_SIZE as usize);
 
-    // 7.3+ 资源目录：一条主图像数据（tag=0x30），offset 指向紧随其后的像素段
+    // 7.3+ 资源目录。偏移是绝对位置：缩略图紧跟头，主图像在缩略图之后
     if version.has_resource_dir() {
-        out.extend_from_slice(&RSRC_TAG_IMAGE); // tag[3]
-        out.push(0); // flags
-        // 绝对偏移 = header_size（数据段紧跟在完整头之后）
-        out.extend_from_slice(&header_size.to_le_bytes());
+        if has_thumb {
+            out.extend_from_slice(&RSRC_TAG_LOW_RES.to_le_bytes());
+            out.extend_from_slice(&header_size.to_le_bytes());
+        }
+        out.extend_from_slice(&RSRC_TAG_IMAGE.to_le_bytes());
+        out.extend_from_slice(&(image_off as u32).to_le_bytes());
     }
     debug_assert_eq!(out.len(), header_size as usize);
 
-    // mip 链：先 mip 层级，再帧（VTF 7.x 布局：mip-major, frame-minor）
-    for level in 0..level_count {
+    // 缩略图在前（7.2 无资源目录时同样如此）
+    out.extend_from_slice(&thumb_data);
+
+    // mip 链：先最小 mip，再逐级到 mip0；每级内按帧排列
+    for level in (0..mip_count).rev() {
         for chain in &frame_chains {
             let (lw, lh, pixels) = &chain[level];
-            let expected = lw * lh * 4;
-            let src = &pixels[..expected.min(pixels.len())];
-            write_level(&mut out, src, *lw, *lh, format);
+            write_level(&mut out, pixels, *lw, *lh, format);
         }
     }
 
     Ok(out)
 }
 
+/// Compressonator 的 `PadLine` / `PadBlock` 语义：把小图的已有像素按 2 的幂
+/// **平铺**补齐到 4 个，而不是复制边缘像素。
+///
+/// 2×2 的块补成
+/// `p0 p1 p0 p1 / p2 p3 p2 p3 / p0 p1 p0 p1 / p2 p3 p2 p3`，
+/// 1×1 补成整块同色。1×1、2×2 这两个 mip 级只有 1 个块，块内像素排布会直接
+/// 影响 BC1 的索引位，所以必须照抄。
+fn pad_tail<T: Copy>(items: &mut [T], filled: usize, width: usize) {
+    let mut i = filled;
+    let w = width;
+    if w > i && w - i > i {
+        pad_tail(items, i, w >> 1);
+        i = w >> 1;
+    }
+    let pad = w - i;
+    if pad > 0 {
+        let head: Vec<T> = items[..pad].to_vec();
+        items[i..i + pad].copy_from_slice(&head);
+    }
+}
+
 fn write_level(out: &mut Vec<u8>, rgba: &[u8], w: usize, h: usize, format: PixelFormat) {
     if format.is_compressed() {
         for by in (0..h).step_by(BLOCK_SIZE) {
             for bx in (0..w).step_by(BLOCK_SIZE) {
-                let mut block = [[0u8; 4]; 16];
+                let bw = BLOCK_SIZE.min(w - bx);
+                let bh = BLOCK_SIZE.min(h - by);
+                let mut rows = [[[0u8; 4]; BLOCK_SIZE]; BLOCK_SIZE];
+                for dy in 0..bh {
+                    for dx in 0..bw {
+                        let i = ((by + dy) * w + bx + dx) * 4;
+                        rows[dy][dx] = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+                    }
+                    pad_tail(&mut rows[dy], bw, BLOCK_SIZE);
+                }
+                pad_tail(&mut rows, bh, BLOCK_SIZE);
+                // Compressonator 内部按 BGRA_8888 字节读取，等价于 0xAARRGGBB DWORD。
+                let mut block = [0u32; 16];
                 for dy in 0..BLOCK_SIZE {
                     for dx in 0..BLOCK_SIZE {
-                        let sx = (bx + dx).min(w - 1);
-                        let sy = (by + dy).min(h - 1);
-                        let i = (sy * w + sx) * 4;
-                        if i + 3 < rgba.len() {
-                            block[dy * BLOCK_SIZE + dx]
-                                .copy_from_slice(&rgba[i..i + 4]);
-                        }
+                        let px = rows[dy][dx];
+                        block[dy * BLOCK_SIZE + dx] = ((px[3] as u32) << 24)
+                            | ((px[0] as u32) << 16)
+                            | ((px[1] as u32) << 8)
+                            | (px[2] as u32);
                     }
                 }
                 if format == PixelFormat::Dxt5 {
-                    encode_bc3_alpha(out, &block);
+                    out.extend_from_slice(&crate::compressonator::compress_bc3_block(&block));
+                } else if format == PixelFormat::Dxt1OneBitAlpha {
+                    // VTFLib 对 DXT1 单比特透明传 bDXT1UseAlpha=true、nAlphaThreshold=0。
+                    // 阈值 0 等于「所有像素都不透明」，所以产出与 Dxt1 完全一致。
+                    out.extend_from_slice(&crate::compressonator::compress_bc1_block(&block, true, 0));
+                } else {
+                    out.extend_from_slice(&crate::compressonator::compress_bc1_block(&block, false, 0));
                 }
-                encode_bc1_color(out, &block);
             }
         }
         return;
@@ -459,182 +567,332 @@ fn write_level(out: &mut Vec<u8>, rgba: &[u8], w: usize, h: usize, format: Pixel
                 out.extend_from_slice(&[px[2], px[1], px[0]]);
             }
         }
-        PixelFormat::Dxt1 | PixelFormat::Dxt5 => unreachable!("上面已处理块压缩"),
-    }
-}
-
-/* ---------------- BC1 / BC3 块压缩 ---------------- */
-
-fn rgb565(r: u8, g: u8, b: u8) -> u16 {
-    ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
-}
-
-fn unpack565(v: u16) -> [u8; 3] {
-    let r = ((v >> 11) & 0x1f) as u8;
-    let g = ((v >> 5) & 0x3f) as u8;
-    let b = (v & 0x1f) as u8;
-    // 5/6 位还原到 8 位：高位左移 + 补低位，避免整体偏暗
-    [
-        (r << 3) | (r >> 2),
-        (g << 2) | (g >> 4),
-        (b << 3) | (b >> 2),
-    ]
-}
-
-fn color_dist(px: &[u8; 4], c: &[u8; 3]) -> u32 {
-    let dr = px[0] as i32 - c[0] as i32;
-    let dg = px[1] as i32 - c[1] as i32;
-    let db = px[2] as i32 - c[2] as i32;
-    (dr * dr + dg * dg + db * db) as u32
-}
-
-/// BC1 颜色块（8 字节）。端点取块内最远的两点（PCA 的简化版），
-/// 再按 4 色调色板给 16 个像素各选 2-bit 索引。
-fn encode_bc1_color(out: &mut Vec<u8>, block: &[[u8; 4]; 16]) {
-    let mut a = block[0];
-    let mut best = 0u32;
-    for p in block.iter().skip(1) {
-        let d = color_dist(p, &[a[0], a[1], a[2]]);
-        if d > best {
-            best = d;
-            a = *p;
+        PixelFormat::Dxt1 | PixelFormat::Dxt1OneBitAlpha | PixelFormat::Dxt5 => {
+            unreachable!("上面已处理块压缩")
         }
     }
-    let mut b = a;
-    best = 0;
-    for p in block {
-        let d = color_dist(p, &[a[0], a[1], a[2]]);
-        if d > best {
-            best = d;
-            b = *p;
-        }
-    }
-    let mut c0 = rgb565(a[0], a[1], a[2]);
-    let mut c1 = rgb565(b[0], b[1], b[2]);
-    // BC1 用 c0 > c1 表示 4 色模式；相等时退化成单色
-    if c0 < c1 {
-        std::mem::swap(&mut c0, &mut c1);
-    }
-    let p0 = unpack565(c0);
-    let p1 = unpack565(c1);
-    let palette: [[u8; 3]; 4] = if c0 > c1 {
-        [
-            p0,
-            p1,
-            [
-                ((2 * p0[0] as u16 + p1[0] as u16) / 3) as u8,
-                ((2 * p0[1] as u16 + p1[1] as u16) / 3) as u8,
-                ((2 * p0[2] as u16 + p1[2] as u16) / 3) as u8,
-            ],
-            [
-                ((p0[0] as u16 + 2 * p1[0] as u16) / 3) as u8,
-                ((p0[1] as u16 + 2 * p1[1] as u16) / 3) as u8,
-                ((p0[2] as u16 + 2 * p1[2] as u16) / 3) as u8,
-            ],
-        ]
-    } else {
-        [p0, p0, p0, p0]
-    };
+}
 
-    let mut indices = 0u32;
-    for (i, px) in block.iter().enumerate() {
-        let mut pick = 0usize;
-        let mut nearest = u32::MAX;
-        for (k, c) in palette.iter().enumerate() {
-            let d = color_dist(px, c);
-            if d < nearest {
-                nearest = d;
-                pick = k;
+/// 把「按目标格式存好的字节」还原成 RGBA8888。
+///
+/// VTFLib 生成缩略图时手里只有已经转换/压缩过的数据（`ConvertToRGBA8888`），
+/// 所以 BGR888 解出来的 alpha 是 255、DXT1/DXT5 解出来的是量化后的值。缩略图
+/// 的降采样又按 alpha 加权，这一步不还原就会和 VTFEdit 的产物对不上。
+fn decode_level(data: &[u8], w: usize, h: usize, format: PixelFormat) -> Vec<u8> {
+    match format {
+        PixelFormat::Rgba8888 => data.to_vec(),
+        PixelFormat::Bgra8888 => {
+            let mut out = Vec::with_capacity(data.len());
+            for px in data.chunks_exact(4) {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
             }
+            out
         }
-        indices |= (pick as u32) << (2 * i);
-    }
-    out.extend_from_slice(&c0.to_le_bytes());
-    out.extend_from_slice(&c1.to_le_bytes());
-    out.extend_from_slice(&indices.to_le_bytes());
-}
-
-/// BC3 alpha 块（8 字节，位于颜色块之前）。
-fn encode_bc3_alpha(out: &mut Vec<u8>, block: &[[u8; 4]; 16]) {
-    let mut lo = 255u8;
-    let mut hi = 0u8;
-    for px in block {
-        lo = lo.min(px[3]);
-        hi = hi.max(px[3]);
-    }
-    // a0 > a1 走 8 色插值；完全相同时把 a1 减 1，避免误入 6 色模式
-    let a0 = hi;
-    let a1 = if hi > lo { lo } else { hi.saturating_sub(1) };
-    let mut palette = [0u8; 8];
-    palette[0] = a0;
-    palette[1] = a1;
-    if a0 > a1 {
-        for i in 2..8 {
-            let n = (8 - i) as u16;
-            let m = (i - 1) as u16;
-            palette[i] = ((n * a0 as u16 + m * a1 as u16) / 7) as u8;
-        }
-    } else {
-        for i in 2..6 {
-            let n = (6 - i) as u16;
-            let m = (i - 1) as u16;
-            palette[i] = ((n * a0 as u16 + m * a1 as u16) / 5) as u8;
-        }
-        palette[6] = 0;
-        palette[7] = 255;
-    }
-
-    let mut bits = 0u64;
-    for (i, px) in block.iter().enumerate() {
-        let mut pick = 0usize;
-        let mut nearest = i32::MAX;
-        for (k, a) in palette.iter().enumerate() {
-            let d = (px[3] as i32 - *a as i32).abs();
-            if d < nearest {
-                nearest = d;
-                pick = k;
+        PixelFormat::Bgr888 => {
+            let mut out = Vec::with_capacity(w * h * 4);
+            for px in data.chunks_exact(3) {
+                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
+            out
         }
-        bits |= (pick as u64) << (3 * i);
-    }
-    out.push(a0);
-    out.push(a1);
-    out.extend_from_slice(&bits.to_le_bytes()[..6]);
-}
-
-fn mip_alpha_is_binary(rgba: &[u8]) -> bool {
-    rgba.chunks_exact(4).all(|px| px[3] == 0 || px[3] == 255)
-}
-
-/// 2x2 平均缩小一级。
-fn halve(src: &[u8], w: usize, h: usize) -> (usize, usize, Vec<u8>) {
-    let nw = (w / 2).max(1);
-    let nh = (h / 2).max(1);
-    let mut out = vec![0u8; nw * nh * 4];
-    for y in 0..nh {
-        for x in 0..nw {
-            let mut acc = [0u32; 4];
-            let mut n = 0u32;
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let sx = (x * 2 + dx).min(w - 1);
-                    let sy = (y * 2 + dy).min(h - 1);
-                    let i = (sy * w + sx) * 4;
-                    if i + 3 < src.len() {
-                        for c in 0..4 {
-                            acc[c] += src[i + c] as u32;
+        PixelFormat::Dxt1 | PixelFormat::Dxt1OneBitAlpha | PixelFormat::Dxt5 => {
+            let bw = w.div_ceil(BLOCK_SIZE);
+            let bh = h.div_ceil(BLOCK_SIZE);
+            let bpb = format.block_bytes();
+            let mut out = vec![0u8; w * h * 4];
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let off = (by * bw + bx) * bpb;
+                    let px: [u32; 16] = if format == PixelFormat::Dxt5 {
+                        let mut blk = [0u8; 16];
+                        blk.copy_from_slice(&data[off..off + 16]);
+                        crate::compressonator::decompress_bc3_block(&blk)
+                    } else {
+                        let mut blk = [0u8; 8];
+                        blk.copy_from_slice(&data[off..off + 8]);
+                        crate::compressonator::decompress_bc1_block(&blk)
+                    };
+                    for dy in 0..BLOCK_SIZE {
+                        for dx in 0..BLOCK_SIZE {
+                            let x = bx * BLOCK_SIZE + dx;
+                            let y = by * BLOCK_SIZE + dy;
+                            if x >= w || y >= h {
+                                continue;
+                            }
+                            let p = px[dy * BLOCK_SIZE + dx];
+                            let o = (y * w + x) * 4;
+                            out[o] = (p >> 16) as u8;
+                            out[o + 1] = (p >> 8) as u8;
+                            out[o + 2] = p as u8;
+                            out[o + 3] = (p >> 24) as u8;
                         }
-                        n += 1;
                     }
                 }
             }
-            let o = (y * nw + x) * 4;
-            for c in 0..4 {
-                out[o + c] = if n == 0 { 0 } else { (acc[c] / n) as u8 };
+            out
+        }
+    }
+}
+
+/* ---------------- reflectivity（VTFLib 算法） ---------------- */
+
+/// VTFLib 的 `CVTFFile::ComputeImageReflectivity`。
+///
+/// 先用 `pow(v/255, 2.2)` 建 256 项查表，然后**分行**累加、每行除以宽度累加到
+/// 列总和，最后除以高度。这种两级平均是为了避免大图在 f32 上累加丢精度，
+/// 但也意味着加法顺序会影响最后一位——要和 VTFEdit 对齐就必须照抄。
+fn compute_image_reflectivity(rgba: &[u8], w: usize, h: usize) -> [f32; 3] {
+    let mut table = [0.0f32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        *slot = (i as f32 / 255.0).powf(2.2);
+    }
+    let mut sums = [0.0f32; 3];
+    let row_inv = 1.0f32 / w as f32;
+    for y in 0..h {
+        let mut row = [0.0f32; 3];
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            row[0] += table[rgba[i] as usize];
+            row[1] += table[rgba[i + 1] as usize];
+            row[2] += table[rgba[i + 2] as usize];
+        }
+        sums[0] += row[0] * row_inv;
+        sums[1] += row[1] * row_inv;
+        sums[2] += row[2] * row_inv;
+    }
+    let col_inv = 1.0f32 / h as f32;
+    [
+        sums[0] * col_inv,
+        sums[1] * col_inv,
+        sums[2] * col_inv,
+    ]
+}
+
+/* ---------------- stb_image_resize 迁移（VTFLib 生成 mip / 缩略图就用它） ---------------- */
+
+/// VTFLib 调 `stbir_resize_uint8_generic` 时参数是固定的：4 通道、alpha 是第 3 个
+/// 通道、边缘 clamp、线性色彩空间。它先把颜色按 alpha 预乘（再给 alpha 加一个极小
+/// 的 epsilon，避免 alpha=0 把颜色抹掉），做水平、垂直两趟一维滤波，最后反预乘并
+/// 四舍五入回 8 位。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StbFilter {
+    /// `STBIR_FILTER_BOX`：生成 mip 和缩略图都用它（源码里 box 实际是 trapezoid 核）
+    Box,
+    /// `STBIR_FILTER_CATMULLROM`。
+    ///
+    /// VTFLib 的调用处写的是 `MIPMAP_FILTER_CATROM`，但 `CVTFFile::Resize` 内部把
+    /// 滤波写死成了 `STBIR_FILTER_BOX`，所以这条分支实际走不到；保留实现是为了
+    /// 对照源码，也方便将来 VTFLib 改回来时直接切换。
+    #[allow(dead_code)]
+    CatmullRom,
+}
+
+/// stb 给整型像素 alpha 加的量：2^-80。四次除以 2^20 在 f32 里都是精确的。
+const STBIR_ALPHA_EPSILON: f32 = 1.0 / 1048576.0 / 1048576.0 / 1048576.0 / 1048576.0;
+
+fn stbir_support(filter: StbFilter, scale: f32) -> f32 {
+    match filter {
+        // trapezoid：support = 0.5 + scale/2
+        StbFilter::Box => 0.5 + scale / 2.0,
+        StbFilter::CatmullRom => 2.0,
+    }
+}
+
+fn stbir_kernel(filter: StbFilter, x: f32, scale: f32) -> f32 {
+    let x = x.abs();
+    match filter {
+        StbFilter::Box => {
+            let halfscale = scale / 2.0;
+            let t = 0.5 + halfscale;
+            if x >= t {
+                0.0
+            } else {
+                let r = 0.5 - halfscale;
+                if x <= r {
+                    1.0
+                } else {
+                    (t - x) / scale
+                }
+            }
+        }
+        StbFilter::CatmullRom => {
+            if x < 1.0 {
+                1.0 - x * x * (2.5 - 1.5 * x)
+            } else if x < 2.0 {
+                2.0 - x * (4.0 + x * (0.5 * x - 2.5))
+            } else {
+                0.0
             }
         }
     }
-    (nw, nh, out)
+}
+
+/// 一个输入像素对哪些输出像素有贡献、各占多少权重
+struct StbContributor {
+    n0: i32,
+    n1: i32,
+    coef: Vec<f32>,
+}
+
+/// 按 stb 的降采样规则算一维权重：先遍历输入像素收集贡献，再逐个输出像素归一化。
+///
+/// 归一化是必须的——trapezoid / catmull-rom 在边界处的权重和不是 1，不归一化
+/// 会让边缘变暗。
+fn stbir_axis_weights(n_in: usize, n_out: usize, filter: StbFilter) -> (i32, Vec<StbContributor>) {
+    let scale = n_out as f32 / n_in as f32;
+    let support = stbir_support(filter, scale);
+    let pixel_width = (support * 2.0 / scale).ceil() as i32;
+    let margin = pixel_width / 2;
+    let num_contrib = n_in as i32 + margin * 2;
+    let in_radius = support / scale;
+
+    let mut groups: Vec<StbContributor> = Vec::with_capacity(num_contrib as usize);
+    for n in 0..num_contrib {
+        let in_center = (n - margin) as f32 + 0.5;
+        let lower = (in_center - in_radius) * scale;
+        let upper = (in_center + in_radius) * scale;
+        let out_center = in_center * scale;
+        let first = (lower + 0.5).floor() as i32;
+        let mut last = (upper - 0.5).floor() as i32;
+        let mut coef = Vec::with_capacity((last - first + 1).max(1) as usize);
+        for i in 0..=(last - first) {
+            let out_pixel_center = (i + first) as f32 + 0.5;
+            coef.push(stbir_kernel(filter, out_pixel_center - out_center, scale) * scale);
+        }
+        // 尾部权重为 0 的项直接丢掉，n1 跟着缩
+        while coef.len() > 1 && coef[coef.len() - 1] == 0.0 {
+            coef.pop();
+            last -= 1;
+        }
+        groups.push(StbContributor {
+            n0: first,
+            n1: last,
+            coef,
+        });
+    }
+
+    // 逐输出归一化：同一个输出可能被多个输入覆盖，按输入顺序累加
+    for i in 0..n_out as i32 {
+        let mut total = 0.0f32;
+        for g in &groups {
+            if i < g.n0 {
+                break;
+            }
+            if i <= g.n1 {
+                total += g.coef[(i - g.n0) as usize];
+            }
+        }
+        let inv = 1.0 / total;
+        for g in &mut groups {
+            if i < g.n0 {
+                break;
+            }
+            if i <= g.n1 {
+                g.coef[(i - g.n0) as usize] *= inv;
+            }
+        }
+    }
+
+    for g in &mut groups {
+        g.n1 = g.n1.min(n_out as i32 - 1);
+    }
+    (margin, groups)
+}
+
+/// 一趟一维滤波。`horizontal` 为真时按行横向重采样，否则按列纵向。
+///
+/// 累加顺序必须与 stb 一致：它遍历输入像素、把贡献散播到输出上，所以对同一个
+/// 输出像素来说，贡献是按输入下标升序叠加的。
+fn stbir_filter_axis(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    n_out: usize,
+    filter: StbFilter,
+    horizontal: bool,
+) -> Vec<f32> {
+    if horizontal {
+        let (margin, groups) = stbir_axis_weights(w, n_out, filter);
+        let mut out = vec![0.0f32; h * n_out * 4];
+        for y in 0..h {
+            for (gi, g) in groups.iter().enumerate() {
+                let xin = (gi as i32 - margin).clamp(0, w as i32 - 1) as usize;
+                let src_off = (y * w + xin) * 4;
+                let k0 = g.n0.max(0);
+                let k1 = g.n1.min(n_out as i32 - 1);
+                for k in k0..=k1 {
+                    let c = g.coef[(k - g.n0) as usize];
+                    let off = (y * n_out + k as usize) * 4;
+                    for ch in 0..4 {
+                        out[off + ch] += src[src_off + ch] * c;
+                    }
+                }
+            }
+        }
+        out
+    } else {
+        let (margin, groups) = stbir_axis_weights(h, n_out, filter);
+        let mut out = vec![0.0f32; n_out * w * 4];
+        for (gi, g) in groups.iter().enumerate() {
+            let yin = (gi as i32 - margin).clamp(0, h as i32 - 1) as usize;
+            let src_row = yin * w * 4;
+            let k0 = g.n0.max(0);
+            let k1 = g.n1.min(n_out as i32 - 1);
+            for k in k0..=k1 {
+                let c = g.coef[(k - g.n0) as usize];
+                let off = k as usize * w * 4;
+                for x in 0..w {
+                    for ch in 0..4 {
+                        out[off + x * 4 + ch] += src[src_row + x * 4 + ch] * c;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// 把浮点值写回 8 位：先夹到 [0,1]，再 `(int)(v*255 + 0.5)`（C 的截断，不是四舍六入）
+fn stbir_encode_u8(v: f32) -> u8 {
+    let clamped = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    };
+    (clamped * 255.0 + 0.5) as u8
+}
+
+/// 等价于 VTFLib 里那次 `stbir_resize_uint8_generic` 调用的降采样。
+fn resize_stb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, filter: StbFilter) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src.to_vec();
+    }
+    // 解码：归一化到 0..1，alpha 加 epsilon，颜色按 alpha 预乘
+    let mut dec = vec![0.0f32; sw * sh * 4];
+    for i in 0..sw * sh {
+        let o = i * 4;
+        let a = src[o + 3] as f32 / 255.0 + STBIR_ALPHA_EPSILON;
+        dec[o] = src[o] as f32 / 255.0 * a;
+        dec[o + 1] = src[o + 1] as f32 / 255.0 * a;
+        dec[o + 2] = src[o + 2] as f32 / 255.0 * a;
+        dec[o + 3] = a;
+    }
+    let hbuf = stbir_filter_axis(&dec, sw, sh, dw, filter, true);
+    let vbuf = stbir_filter_axis(&hbuf, dw, sh, dh, filter, false);
+    // 编码：反预乘、夹紧、四舍五入
+    let mut out = vec![0u8; dw * dh * 4];
+    for i in 0..dw * dh {
+        let o = i * 4;
+        let a = vbuf[o + 3];
+        let inv = if a != 0.0 { 1.0 / a } else { 0.0 };
+        out[o] = stbir_encode_u8(vbuf[o] * inv);
+        out[o + 1] = stbir_encode_u8(vbuf[o + 1] * inv);
+        out[o + 2] = stbir_encode_u8(vbuf[o + 2] * inv);
+        out[o + 3] = stbir_encode_u8(a);
+    }
+    out
 }
 
 /// 生成 VMT 文本。
@@ -695,24 +953,39 @@ pub fn vtf_size_estimate(
     mipmaps: bool,
     version: VtfVersion,
 ) -> usize {
-    let header = version.header_size() as usize;
+    // 与 build_vtf 保持一致：缩略图固定带，7.3/7.4 因此有两条资源
+    let has_thumb = true;
+    let num_resources: u32 = if version.has_resource_dir() {
+        if has_thumb { 2 } else { 1 }
+    } else {
+        0
+    };
+    let header = version.header_size(num_resources) as usize;
     let w = width as usize;
     let h = height as usize;
     if w == 0 || h == 0 {
         return header;
     }
-    let mut total = format.level_bytes(w, h);
+    // 单帧的 mip 链体积：帧数只乘这一份，缩略图是整张贴图共用一张
+    let mut per_frame = format.level_bytes(w, h);
     if mipmaps {
-        let min_mip = format.min_mip();
-        let mut cw = w;
-        let mut ch = h;
-        while cw > min_mip || ch > min_mip {
-            cw = (cw / 2).max(1);
-            ch = (ch / 2).max(1);
-            total += format.level_bytes(cw, ch);
+        // 一路降到 1×1，与 build_vtf 的 mip 链一致
+        let mip_count = (w.max(h).ilog2() as usize) + 1;
+        for m in 1..mip_count {
+            per_frame += format.level_bytes((w >> m).max(1), (h >> m).max(1));
         }
     }
-    header + total * frame_count.max(1) as usize
+    let mut thumb = 0;
+    if has_thumb {
+        let (mut tw, mut th) = (w, h);
+        while tw > 16 || th > 16 {
+            tw = (tw / 2).max(1);
+            th = (th / 2).max(1);
+        }
+        let blocks = tw.div_ceil(BLOCK_SIZE) * th.div_ceil(BLOCK_SIZE);
+        thumb = blocks * PixelFormat::Dxt1.block_bytes();
+    }
+    header + per_frame * frame_count.max(1) as usize + thumb
 }
 
 /// 喷漆计划：VMT 文本 + 各文件预估字节数（无需真实像素）。
@@ -747,17 +1020,13 @@ pub fn plan(
     let cover_bytes = opts.cover.as_ref().map(|c| c.len()).unwrap_or(0);
     let vpk_bytes = vtf_bytes + vmt_bytes + addon_info_bytes + cover_bytes;
 
-    let mut mip_count = 1u8;
-    if mipmaps {
-        let min_mip = opts.format.min_mip();
-        let mut cw = width as usize;
-        let mut ch = height as usize;
-        while cw > min_mip || ch > min_mip {
-            cw = (cw / 2).max(1);
-            ch = (ch / 2).max(1);
-            mip_count += 1;
-        }
-    }
+    let mip_count = if mipmaps {
+        let w = (width as usize).max(1);
+        let h = (height as usize).max(1);
+        ((w.max(h).ilog2() as usize) + 1) as u8
+    } else {
+        1
+    };
 
     SprayPlanInfo {
         vmt,
@@ -921,6 +1190,112 @@ mod tests {
         }
     }
 
+    /// 与 VTFLib 参考程序做全矩阵逐字节对照（尺寸 × 格式 × 版本 × mip 开关 × 帧数）。
+    ///
+    /// 需要外部夹具（不在仓库里），所以默认 `#[ignore]`。夹具由
+    /// `report/vtf-test/ref_cmp/vtf_reference.exe` 用 VTFLib 自带 lib 生成：
+    ///
+    /// ```text
+    /// # 夹具目录结构：D:/s/report/vtf-test/ref_cmp/
+    /// #   cases.txt             每行 "<format> <mips 0|1> <minor> <w> <h> [frames]"
+    /// #   src_<w>x<h>.bin       该尺寸的 RGBA8888 源图（单帧）
+    /// #   src_<w>x<h>_f<N>.bin  多帧源图（N 帧按序拼接）
+    /// #   m_<format>_<mips>_<minor>_<w>x<h>[_f<N>].vtf   VTFLib 产物
+    /// python gen_anim.py    # 重新生成多帧源图与产物
+    /// cargo test --release matches_vtflib_reference -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "需要 report/vtf-test/ref_cmp 下的 VTFLib 夹具"]
+    fn matches_vtflib_reference() {
+        let dir = std::path::Path::new("D:/s/report/vtf-test/ref_cmp");
+        let cases = std::fs::read_to_string(dir.join("cases.txt")).unwrap();
+        let mut total = 0usize;
+        let mut bad = 0usize;
+        let mut animated = 0usize;
+        for line in cases.lines() {
+            let p: Vec<&str> = line.split_whitespace().collect();
+            if p.len() < 5 {
+                continue;
+            }
+            let fmt = match p[0] {
+                "rgba8888" => PixelFormat::Rgba8888,
+                "bgr888" => PixelFormat::Bgr888,
+                "bgra8888" => PixelFormat::Bgra8888,
+                "dxt1" => PixelFormat::Dxt1,
+                "dxt1a" => PixelFormat::Dxt1OneBitAlpha,
+                "dxt5" => PixelFormat::Dxt5,
+                _ => continue,
+            };
+            let mips = p[1] == "1";
+            let ver = match p[2] {
+                "2" => VtfVersion::V7_2,
+                "3" => VtfVersion::V7_3,
+                _ => VtfVersion::V7_4,
+            };
+            let w: u32 = p[3].parse().unwrap();
+            let h: u32 = p[4].parse().unwrap();
+            let frames: usize = p.get(5).map(|s| s.parse().unwrap()).unwrap_or(1);
+            let (src_path, name) = if frames > 1 {
+                animated += 1;
+                (
+                    format!("src_{w}x{h}_f{frames}.bin"),
+                    format!("m_{}_{}_{}_{}x{}_f{frames}.vtf", p[0], p[1], p[2], w, h),
+                )
+            } else {
+                (
+                    format!("src_{w}x{h}.bin"),
+                    format!("m_{}_{}_{}_{}x{}.vtf", p[0], p[1], p[2], w, h),
+                )
+            };
+            let src = std::fs::read(dir.join(src_path)).unwrap();
+            let n = w as usize * h as usize * 4;
+            let refs: Vec<&[u8]> = src.chunks_exact(n).take(frames).collect();
+            assert_eq!(refs.len(), frames, "{name}: 源图不够 {frames} 帧");
+            let ours = build_vtf_with_frames(w, h, &refs, fmt, mips, ver).unwrap();
+            let want = std::fs::read(dir.join(&name)).unwrap();
+            total += 1;
+            if ours != want {
+                bad += 1;
+                let at = ours
+                    .iter()
+                    .zip(want.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(usize::MAX);
+                println!(
+                    "MISMATCH {name}: len {} vs {} first_diff={at}",
+                    ours.len(),
+                    want.len()
+                );
+            }
+        }
+        println!(
+            "vtflib reference: {}/{} cases byte-identical（其中动图 {} 例）",
+            total - bad,
+            total,
+            animated
+        );
+        assert_eq!(bad, 0, "{bad} cases differ from VTFLib");
+    }
+
+    /// 从产物里读出实际布局：`(缩略图偏移, 缩略图字节数, 主图像偏移)`。
+    ///
+    /// 7.2 里缩略图紧跟在头后面；7.3+ 在资源目录里有两条 entry（先低分辨率、后主图像），
+    /// 断言一律走这个函数，避免把偏移写死在测试里。
+    fn layout_of(vtf: &[u8]) -> (usize, usize, usize) {
+        let minor = u32::from_le_bytes([vtf[8], vtf[9], vtf[10], vtf[11]]);
+        let tw = vtf[61] as usize;
+        let th = vtf[62] as usize;
+        let thumb_len = PixelFormat::Dxt1.level_bytes(tw, th);
+        if minor >= 3 {
+            let low_off = u32::from_le_bytes([vtf[84], vtf[85], vtf[86], vtf[87]]) as usize;
+            let img_off = u32::from_le_bytes([vtf[92], vtf[93], vtf[94], vtf[95]]) as usize;
+            (low_off, thumb_len, img_off)
+        } else {
+            let hsize = u32::from_le_bytes([vtf[12], vtf[13], vtf[14], vtf[15]]) as usize;
+            (hsize, thumb_len, hsize + thumb_len)
+        }
+    }
+
     #[test]
     fn builds_valid_vtf_header() {
         let data = solid(4, 4, [255, 0, 0, 255]);
@@ -933,50 +1308,62 @@ mod tests {
             VTF_HEADER_SIZE
         );
         assert_eq!(u16::from_le_bytes([vtf[16], vtf[17]]), 4);
-        // mipCount 在头部第 56 字节；4x4 的 mip 链是 4,2,1 → 3 级
+        // mipCount 在头部第 56 字节；mip 链一路算到 1x1，4x4 → 3 级
         assert_eq!(vtf[56], 3);
-        // 数据段 = 1*1 + 2*2 + 4*4 像素 × 4 字节
-        assert_eq!(vtf.len(), 80 + (1 + 4 + 16) * 4);
+        // 4x4 已 <= 16，缩略图就是 4x4（和 mip0 同尺寸，但格式固定为 DXT1）
+        assert_eq!(vtf[57], IMAGE_FORMAT_DXT1 as u8, "低分辨率格式恒为 DXT1");
+        assert_eq!((vtf[61], vtf[62]), (4, 4), "缩略图尺寸");
+        let (thumb_off, thumb_len, img_off) = layout_of(&vtf);
+        assert_eq!(thumb_off, VTF_HEADER_SIZE as usize);
+        assert_eq!(thumb_len, 1 * 1 * 8, "4x4 是一块 DXT1");
+        assert_eq!(img_off, VTF_HEADER_SIZE as usize + thumb_len);
+        // 数据段 = 缩略图 + 1*1 + 2*2 + 4*4 像素 × 4 字节
+        assert_eq!(vtf.len(), img_off + (1 + 4 + 16) * 4);
     }
 
-    /// 7.3/7.4 在 80 字节基础头之后追加一条「主图像数据」资源条目（8 字节），
-    /// headerSize 字段变成 88，numResources=1，资源 offset 指向 88 处的像素段。
+    /// 7.3/7.4 在 80 字节基础头之后追加资源条目（每条 8 字节）。
+    /// 带缩略图时是两条：低分辨率(tag=0x01) + 主图像(tag=0x30)，headerSize=96。
     #[test]
     fn vtf_74_writes_resource_directory() {
         let data = solid(4, 4, [255, 0, 0, 255]);
-        // 无 mip：每帧 64 字节
         for v in [VtfVersion::V7_3, VtfVersion::V7_4] {
             let vtf = build_vtf(4, 4, &data, PixelFormat::Bgra8888, false, v).unwrap();
             assert_eq!(&vtf[0..4], b"VTF\0", "{v:?} 签名");
-            // major=7, minor=3/4
             assert_eq!(u32::from_le_bytes([vtf[4], vtf[5], vtf[6], vtf[7]]), 7);
             assert_eq!(u32::from_le_bytes([vtf[8], vtf[9], vtf[10], vtf[11]]), v.minor());
-            // headerSize = 88
-            assert_eq!(u32::from_le_bytes([vtf[12], vtf[13], vtf[14], vtf[15]]), 88);
+            // headerSize = 80 + 2*8
+            assert_eq!(u32::from_le_bytes([vtf[12], vtf[13], vtf[14], vtf[15]]), 96);
             // numResources 在偏移 68（其后 72-79 是 padding3）
-            assert_eq!(u32::from_le_bytes([vtf[68], vtf[69], vtf[70], vtf[71]]), 1);
-            // 资源条目从偏移 80 开始：tag=0x30, flags=0, offset=88（绝对）
-            assert_eq!(&vtf[80..83], &[0x30, 0x00, 0x00], "{v:?} 资源 tag");
-            assert_eq!(vtf[83], 0, "{v:?} 资源 flags");
+            assert_eq!(u32::from_le_bytes([vtf[68], vtf[69], vtf[70], vtf[71]]), 2);
+            // 第一条：低分辨率缩略图
+            assert_eq!(vtf[80], RSRC_TAG_LOW_RES as u8, "{v:?} 第 1 条 tag");
             assert_eq!(
                 u32::from_le_bytes([vtf[84], vtf[85], vtf[86], vtf[87]]),
-                88,
-                "{v:?} 资源 offset"
+                96,
+                "{v:?} 第 1 条 offset"
             );
-            // 像素段紧跟在完整头（88）之后
-            assert_eq!(vtf.len(), 88 + 4 * 4 * 4);
+            // 第二条：主图像，紧跟缩略图之后
+            assert_eq!(vtf[88], RSRC_TAG_IMAGE as u8, "{v:?} 第 2 条 tag");
+            let thumb_len = 1 * 1 * 8;
+            assert_eq!(
+                u32::from_le_bytes([vtf[92], vtf[93], vtf[94], vtf[95]]),
+                (96 + thumb_len) as u32,
+                "{v:?} 第 2 条 offset"
+            );
+            // 像素段紧跟完整头之后
+            assert_eq!(vtf.len(), 96 + thumb_len + 4 * 4 * 4);
             // 第一像素落盘为 BGRA：红 [255,0,0,255] → [0,0,255,255]
-            assert_eq!(&vtf[88..92], &[0, 0, 255, 255]);
+            assert_eq!(&vtf[96 + thumb_len..100 + thumb_len], &[0, 0, 255, 255]);
         }
 
-        // 同一张图切到 7.4 只比 7.2 多 8 字节（资源条目本身）
+        // 同一张图切到 7.4 只比 7.2 多 16 字节（两条资源条目本身）
         let v72 = build_vtf(4, 4, &data, PixelFormat::Bgra8888, false, VtfVersion::V7_2).unwrap();
         let v74 = build_vtf(4, 4, &data, PixelFormat::Bgra8888, false, VtfVersion::V7_4).unwrap();
-        assert_eq!(v74.len(), v72.len() + 8);
-        // 预估也要同步反映这 8 字节差异
+        assert_eq!(v74.len(), v72.len() + 16);
+        // 预估也要同步反映这 16 字节差异
         let e72 = vtf_size_estimate(4, 4, 1, PixelFormat::Bgra8888, false, VtfVersion::V7_2);
         let e74 = vtf_size_estimate(4, 4, 1, PixelFormat::Bgra8888, false, VtfVersion::V7_4);
-        assert_eq!(e74, e72 + 8);
+        assert_eq!(e74, e72 + 16);
         assert_eq!(e74, v74.len());
     }
 
@@ -986,14 +1373,15 @@ mod tests {
         assert!(build_vtf(3, 3, &data, PixelFormat::Bgra8888, false, VtfVersion::V7_2).is_err());
     }
 
-    /// 社区「高清喷漆」尺寸：1024×1020 DXT1 无 mip = 80 + 65280×8 = 522320 B。
-    /// 比 1024×1024 少了 4 行，正好从 524368 B（超 512 KB）降到 510 KB。
+    /// 社区「高清喷漆」尺寸：1024×1020 DXT1 无 mip。
+    /// 缩略图 15×15 → 4×4 块 × 8 B = 128 B，加 80 B 头 + 255×255×8 B，
+    /// 合计 520408 B，仍在 512 KB 以内；1024×1024 就会超。
     #[test]
     fn hires_1020x1020_dxt1_without_mips_fits_spray_limit() {
         let est = vtf_size_estimate(1020, 1020, 1, PixelFormat::Dxt1, false, VtfVersion::V7_2);
-        // 255×255 个块 × 8 B + 80 B 头
-        assert_eq!(est, 520_280);
-        assert_eq!(est, 80 + 65_025 * 8);
+        // 255×255 个块 × 8 B + 15×15 缩略图（4×4 块 × 8 B）+ 80 B 头
+        assert_eq!(est, 80 + 128 + 65_025 * 8);
+        assert_eq!(est, 520_408);
         assert!(est <= L4D2_SPRAY_LIMIT);
 
         // 反过来：1024 见方连文件头都塞不进去，这就是为什么是 1020
@@ -1004,11 +1392,13 @@ mod tests {
 
         let data = solid(1020, 1020, [200, 40, 40, 255]);
         let vtf = build_vtf(1020, 1020, &data, PixelFormat::Dxt1, false, VtfVersion::V7_2).unwrap();
-        assert_eq!(vtf.len(), 520_280);
+        assert_eq!(vtf.len(), 520_408);
         assert_eq!(u16::from_le_bytes([vtf[16], vtf[17]]), 1020);
         assert_eq!(u16::from_le_bytes([vtf[18], vtf[19]]), 1020);
         // 无 mipmap → 只写 mip0
         assert_eq!(vtf[56], 1);
+        // 1020 逐次减半到 15，缩略图就取 15x15
+        assert_eq!((vtf[61], vtf[62]), (15, 15));
     }
 
     #[test]
@@ -1072,19 +1462,22 @@ mod tests {
         let f0 = solid(4, 4, [255, 0, 0, 255]);
         let f1 = solid(4, 4, [0, 255, 0, 255]);
         let f2 = solid(4, 4, [0, 0, 255, 255]);
-        // 无 mip：每帧 4x4*4 = 64 字节，3 帧共 192，加 80 头
+        // 无 mip：每帧 4x4*4 = 64 字节，3 帧共 192，加 80 头 + 缩略图
         let vtf = build_vtf_with_frames(4, 4, &[&f0, &f1, &f2], PixelFormat::Bgra8888, false, VtfVersion::V7_2).unwrap();
         assert_eq!(u16::from_le_bytes([vtf[24], vtf[25]]), 3);
         assert_eq!(vtf[56], 1); // mipCount
-        assert_eq!(vtf.len(), 80 + 3 * 4 * 4 * 4);
+        let (_, thumb_len, img_off) = layout_of(&vtf);
+        assert_eq!(vtf.len(), img_off + 3 * 4 * 4 * 4);
 
         // 校验数据段布局：mip-major、frame-minor —— 第一块应是 f0 全红。
         // 注意 VTF 存的是 BGRA：红 [255,0,0,255] 落盘为 [0,0,255,255]。
-        let body = &vtf[80..];
+        let body = &vtf[img_off..];
+        assert_eq!(body.len(), 3 * 4 * 4 * 4);
         let first_frame = &body[..64];
         assert!(first_frame.chunks_exact(4).all(|px| px[2] == 255 && px[0] == 0 && px[1] == 0));
         let second_frame = &body[64..128];
         assert!(second_frame.chunks_exact(4).all(|px| px[1] == 255 && px[0] == 0 && px[2] == 0));
+        let _ = thumb_len;
     }
 
     #[test]
@@ -1102,41 +1495,54 @@ mod tests {
     #[test]
     fn dxt1_and_dxt5_write_correct_block_layout() {
         let data = solid(8, 8, [255, 0, 0, 255]);
+        // 8x8 缩略图就是 8x8（<=16），一块 4x4 的... 实际是 2x2=4 个块
         let dxt1 = build_vtf(8, 8, &data, PixelFormat::Dxt1, false, VtfVersion::V7_2).unwrap();
+        let (thumb_off, thumb_len, img_off) = layout_of(&dxt1);
+        let blocks = 4; // 8x8 / (4x4) = 2x2
+        assert_eq!(thumb_len, blocks * 8);
         // 8x8 = 4 个 4x4 块，BC1 每块 8 字节
-        assert_eq!(dxt1.len(), 80 + 4 * 8);
+        assert_eq!(dxt1.len(), img_off + blocks * 8);
         let fmt = u32::from_le_bytes([dxt1[52], dxt1[53], dxt1[54], dxt1[55]]);
         assert_eq!(fmt, IMAGE_FORMAT_DXT1);
         // 纯红端点：RGB565 = 0xF800
-        let c0 = u16::from_le_bytes([dxt1[80], dxt1[81]]);
+        let c0 = u16::from_le_bytes([dxt1[img_off], dxt1[img_off + 1]]);
         assert_eq!(c0, 0xF800);
-        assert_eq!(u32::from_le_bytes([dxt1[84], dxt1[85], dxt1[86], dxt1[87]]), 0);
+        assert_eq!(
+            u32::from_le_bytes([
+                dxt1[img_off + 4], dxt1[img_off + 5], dxt1[img_off + 6], dxt1[img_off + 7]
+            ]),
+            0
+        );
+        let _ = thumb_off;
 
         let dxt5 = build_vtf(8, 8, &data, PixelFormat::Dxt5, false, VtfVersion::V7_2).unwrap();
+        let (_, _, img_off) = layout_of(&dxt5);
         // BC3 每块 16 字节 = alpha 8 + color 8
-        assert_eq!(dxt5.len(), 80 + 4 * 16);
+        assert_eq!(dxt5.len(), img_off + blocks * 16);
         let fmt = u32::from_le_bytes([dxt5[52], dxt5[53], dxt5[54], dxt5[55]]);
         assert_eq!(fmt, IMAGE_FORMAT_DXT5);
-        assert_eq!(dxt5[80], 255, "alpha 端点 a0 = 最大 alpha");
-        assert_eq!(dxt5[81], 254, "全不透明时 a1 退一档，保持 8 色插值模式");
-        let c0 = u16::from_le_bytes([dxt5[88], dxt5[89]]);
+        // Compressonator 的 8 点 alpha ramp 会把 [255,256] 原地交换，
+        // 最终写入的字节是 a0=0、a1=255（与 VTFLib 自带 lib 一致）。
+        assert_eq!(dxt5[img_off], 0, "alpha 端点 a0");
+        assert_eq!(dxt5[img_off + 1], 255, "alpha 端点 a1");
+        let c0 = u16::from_le_bytes([dxt5[img_off + 8], dxt5[img_off + 9]]);
         assert_eq!(c0, 0xF800, "颜色块紧跟在 alpha 块之后");
     }
 
     #[test]
-    fn dxt_mip_chain_stops_at_4x4_and_estimate_matches() {
+    fn mip_chain_runs_to_one_by_one_and_estimate_matches() {
         let data = solid(64, 64, [10, 20, 30, 255]);
         for fmt in [PixelFormat::Dxt1, PixelFormat::Dxt5] {
             let vtf = build_vtf(64, 64, &data, fmt, true, VtfVersion::V7_2).unwrap();
-            // 块压缩最小 mip 是 4x4：64/32/16/8/4 共 5 级
-            assert_eq!(vtf[56], 5, "{fmt:?} 的 mip 级数");
+            // mip 链一路算到 1x1：64/32/16/8/4/2/1 共 7 级
+            assert_eq!(vtf[56], 7, "{fmt:?} 的 mip 级数");
             assert_eq!(vtf.len(), vtf_size_estimate(64, 64, 1, fmt, true, VtfVersion::V7_2));
-            // 同尺寸同 mip 链下，压缩产物必须明显小于未压缩（64x64 全链 21824 字节）
+            // 同尺寸同 mip 链下，压缩产物必须明显小于未压缩
             let raw = vtf_size_estimate(64, 64, 1, PixelFormat::Bgra8888, true, VtfVersion::V7_2);
             assert!(vtf.len() < raw / 3, "{fmt:?} 压缩后应远小于未压缩");
         }
         let raw = build_vtf(64, 64, &data, PixelFormat::Bgra8888, true, VtfVersion::V7_2).unwrap();
-        assert_eq!(raw[56], 7, "未压缩一直降到 1x1");
+        assert_eq!(raw[56], 7, "未压缩也是 7 级");
     }
 
     #[test]
@@ -1279,34 +1685,130 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 动图端到端：多帧写进 VPK 再读回来，帧数、体积、VMT 代理都得对。
+    /// 动图端到端：多帧写进 VPK，再用解析器从包里读回来。
+    ///
+    /// 覆盖三件事：
+    ///   1. 头部帧数、mip 级数、总体积（缩略图是整张贴图共用一张，不能乘帧数）；
+    ///   2. 体积估算与实际字节数一致——估算偏了，界面上的「成品大小」和
+    ///      512 KB 上限判断就都跟着偏；
+    ///   3. 逐帧预览取到的是自己那一帧（帧偏移要按当前 mip 级算，不是整条链除以帧数）。
     #[test]
     fn animated_spray_vpk_roundtrips_with_frame_count_and_proxy() {
+        use crate::vtf::{inspect, preview, VtfSource};
+        use base64::Engine as _;
+
         let dir = std::env::temp_dir().join(format!("saferoom-spray-anim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("anim.vpk");
+        let entry = "materials/spray/logo.vtf".to_string();
+        let as_src = || VtfSource::Vpk {
+            vpk: out.to_string_lossy().to_string(),
+            entry: entry.clone(),
+        };
 
+        // ① 无 mipmap：帧数进头部，缩略图只一张
+        let colors = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 200],
+        ];
         let mut opts = base_opts();
         opts.animated = true;
         opts.frame_rate = 12;
         opts.mipmaps = false;
         opts.out_path = out.clone();
-        let f0 = solid(8, 8, [255, 0, 0, 255]);
-        let f1 = solid(8, 8, [0, 255, 0, 255]);
-        write_spray(&opts, 8, 8, &[f0, f1]).unwrap();
+        let frames: Vec<Vec<u8>> = colors.iter().map(|c| solid(8, 8, *c)).collect();
+        write_spray(&opts, 8, 8, &frames).unwrap();
 
         let archive = crate::l4d2::vpk::VpkArchive::open(&out).unwrap();
-        let vtf = archive.read_path("materials/spray/logo.vtf").unwrap().unwrap();
+        let vtf = archive.read_path(&entry).unwrap().unwrap();
         assert_eq!(&vtf[0..4], b"VTF\0");
-        assert_eq!(u16::from_le_bytes([vtf[24], vtf[25]]), 2, "VTF 头帧数");
+        assert_eq!(u16::from_le_bytes([vtf[24], vtf[25]]), 3, "VTF 头帧数");
         assert_eq!(vtf[56], 1, "关掉 mipmap 只有 1 级");
-        assert_eq!(vtf.len(), 80 + 2 * 8 * 8 * 4);
-        let vmt = String::from_utf8(
-            archive.read_path("materials/spray/logo.vmt").unwrap().unwrap(),
-        )
-        .unwrap();
+        // 8x8 缩略图 = 4 块 DXT1 = 32 B，紧跟头之后；后面是 3 帧 × 8×8×4
+        assert_eq!(vtf.len(), 80 + 4 * 8 + 3 * 8 * 8 * 4);
+        assert_eq!(
+            vtf.len(),
+            vtf_size_estimate(8, 8, 3, opts.format, false, opts.version),
+            "估算体积要等于实际字节数"
+        );
+
+        let info = inspect(&as_src()).unwrap();
+        assert_eq!(info.frames, 3);
+        assert_eq!(info.mip_count, 1);
+        for (k, want) in colors.iter().enumerate() {
+            let pv = preview(&as_src(), 0, k as u32).unwrap();
+            assert!(pv.ok, "第 {k} 帧解不出来：{:?}", pv.message);
+            let px = base64::engine::general_purpose::STANDARD
+                .decode(&pv.pixels)
+                .unwrap();
+            assert_eq!(&px[0..4], want, "第 {k} 帧取错了");
+        }
+
+        let vmt = String::from_utf8(archive.read_path("materials/spray/logo.vmt").unwrap().unwrap())
+            .unwrap();
         assert!(vmt.contains("\"AnimatedTexture\""));
         assert!(vmt.contains("\"animatedTextureFrameRate\" \"12\""));
+        drop(archive);
+
+        // ② 带 mipmap + DXT5：每帧自己的整条 mip 链都要能按帧取到
+        let out2 = dir.join("anim_mips.vpk");
+        let mut opts2 = base_opts();
+        opts2.animated = true;
+        opts2.format = PixelFormat::Dxt5;
+        opts2.mipmaps = true;
+        opts2.out_path = out2.clone();
+        let colors2 = [
+            [200, 30, 20, 255],
+            [20, 200, 90, 255],
+            [40, 60, 210, 255],
+        ];
+        let frames2: Vec<Vec<u8>> = colors2.iter().map(|c| solid(16, 16, *c)).collect();
+        write_spray(&opts2, 16, 16, &frames2).unwrap();
+
+        let info2 = inspect(&VtfSource::Vpk {
+            vpk: out2.to_string_lossy().to_string(),
+            entry: entry.clone(),
+        })
+        .unwrap();
+        assert_eq!(info2.frames, 3);
+        assert_eq!(info2.mip_count, 5, "16×16 一路到 1×1");
+        for k in 0..3u32 {
+            for level in [0u32, 4] {
+                let pv = preview(
+                    &VtfSource::Vpk {
+                        vpk: out2.to_string_lossy().to_string(),
+                        entry: entry.clone(),
+                    },
+                    level,
+                    k,
+                )
+                .unwrap();
+                assert!(
+                    pv.ok,
+                    "第 {k} 帧 mip{level} 解不出来：{:?}",
+                    pv.message
+                );
+            }
+        }
+        let px = base64::engine::general_purpose::STANDARD
+            .decode(
+                &preview(
+                    &VtfSource::Vpk {
+                        vpk: out2.to_string_lossy().to_string(),
+                        entry: entry.clone(),
+                    },
+                    0,
+                    1,
+                )
+                .unwrap()
+                .pixels,
+            )
+            .unwrap();
+        // 第 1 帧是 (20,200,90)，DXT5 量化后允许几级误差
+        assert!((px[0] as i32 - 20).abs() <= 6, "R={}", px[0]);
+        assert!((px[1] as i32 - 200).abs() <= 6, "G={}", px[1]);
+        assert!((px[2] as i32 - 90).abs() <= 8, "B={}", px[2]);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1399,5 +1901,72 @@ mod tests {
         }
         println!("[determinism] cases={cases} fnv1a64={digest:016x}");
         assert!(cases >= 200, "覆盖不足：只跑了 {cases} 个组合");
+    }
+
+    /// 帧数超过 u16 时必须在生成前拒绝：`as u16` 会静默截断，
+    /// 写出来的贴图帧数与数据长度对不上，解析端只会报「体积不符」。
+    #[test]
+    fn rejects_frame_count_beyond_u16() {
+        let one = vec![0u8, 0, 0, 255];
+        let frames: Vec<Vec<u8>> = (0..=u16::MAX as usize).map(|_| one.clone()).collect();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let err = build_vtf_with_frames(
+            1,
+            1,
+            &refs,
+            PixelFormat::Bgra8888,
+            false,
+            VtfVersion::V7_2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("帧数太多"), "{err}");
+    }
+
+    /// 动图版的二进制确定性：同一批帧、同一套参数，两次生成必须逐字节相同。
+    ///
+    /// 单帧测不出「帧顺序 / 逐帧 mip / 帧数参与 reflectivity 平均」这些多帧特有的
+    /// 非确定性来源，比如 HashMap 迭代帧、或按帧并行时累加顺序不定。
+    #[test]
+    fn animated_vtf_is_byte_identical_across_builds() {
+        /// 第 k 帧：有区分度的渐变 + 每帧不同的 alpha 台阶
+        fn frame(w: usize, h: usize, k: usize) -> Vec<u8> {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    out[i] = ((x * 7 + k * 31) & 0xFF) as u8;
+                    out[i + 1] = ((y * 11 + k * 17) & 0xFF) as u8;
+                    out[i + 2] = ((x * y + k * 5) & 0xFF) as u8;
+                    out[i + 3] = if (x + y + k) % 5 == 0 { 0 } else { 255 };
+                }
+            }
+            out
+        }
+
+        let mut cases = 0usize;
+        for fmt in [
+            PixelFormat::Dxt1,
+            PixelFormat::Dxt1OneBitAlpha,
+            PixelFormat::Dxt5,
+            PixelFormat::Bgra8888,
+        ] {
+            for mipmaps in [false, true] {
+                for ver in [VtfVersion::V7_2, VtfVersion::V7_3, VtfVersion::V7_4] {
+                    let fs: Vec<Vec<u8>> = (0..4).map(|k| frame(32, 32, k)).collect();
+                    let refs: Vec<&[u8]> = fs.iter().map(|f| f.as_slice()).collect();
+                    let a = build_vtf_with_frames(32, 32, &refs, fmt, mipmaps, ver).unwrap();
+                    let b = build_vtf_with_frames(32, 32, &refs, fmt, mipmaps, ver).unwrap();
+                    assert_eq!(
+                        a, b,
+                        "同帧同参却不是逐字节相同：{fmt:?} mip={mipmaps} {ver:?}"
+                    );
+                    // 帧数必须真的写进产物里（否则「两次相同」可能只是都漏了帧）
+                    let three = build_vtf_with_frames(32, 32, &refs[..3], fmt, mipmaps, ver).unwrap();
+                    assert_ne!(a, three, "{fmt:?}: 3 帧和 4 帧的产物居然一样");
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 24, "组合数不对");
     }
 }
