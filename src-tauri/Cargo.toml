@@ -58,6 +58,15 @@ windows = { version = "0.62", features = [
   "Networking_Connectivity",
 ] }
 
+[features]
+# 生产构建开关。tauri 的 build.rs 用 `custom_protocol` feature 判定 dev/prod：
+#   let dev = !has_feature("custom-protocol");
+# 不开这个 feature，release 二进制照样去连 devUrl(1420)，dev server 没起就是
+# 「localhost 拒绝连接」空白页。裸 `cargo build --release` 不会自动带上它，
+# 所以必须在这里显式定义，构建时加 `--features custom-protocol`
+# （`tauri build` 会自动加）。
+custom-protocol = ["tauri/custom-protocol"]
+
 [profile.release]
 codegen-units = 1
 lto = true
