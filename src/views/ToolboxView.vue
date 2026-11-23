@@ -555,7 +555,7 @@ function base64Bytes(b64: string): number {
 async function pickOutDir(): Promise<boolean> {
   const title = vpkToFolder.value
     ? "选择 VPK 保存目录（只导出文件，不加入库）"
-    : "选择导出目录（会生成 materials/spray/...）";
+    : "选择导出目录（会生成 materials/vgui/logos/...）";
   const dir = await pickDirectory(title);
   if (!dir) return false;
   SPRAY.outDir = dir;
@@ -2559,6 +2559,7 @@ function copyXhairAutoexec() {
                 <div><span>像素格式</span><b class="mono">{{ SPRAY.format.toUpperCase() }}</b></div>
                 <div><span>材质 VMT</span><b class="mono">{{ vmtSizeLabel }}</b></div>
                 <div><span>addoninfo.txt</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.addonInfoBytes) : "—" }}</b></div>
+                <div><span>喷漆清单 manifest</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.manifestBytes) : "—" }}</b></div>
                 <div><span>封面 addonimage</span><b class="mono">{{ filesMode || !plan?.coverBytes ? "不生成" : formatBytes(plan.coverBytes) }}</b></div>
                 <div><span>动画帧数</span><b class="mono">{{ plan ? plan.frames : "—" }}</b></div>
                 <div><span>mipmap 级数</span><b class="mono">{{ plan ? plan.mipCount : "—" }}</b></div>
@@ -2587,7 +2588,7 @@ function copyXhairAutoexec() {
           <div class="card panel plan-panel">
             <div class="panel-head">
               <h2>VMT 预览</h2>
-              <span v-if="SPRAY.vmt" class="chip mono" :title="`materials/spray/${SPRAY.name || 'my_spray'}.vmt`">
+              <span v-if="SPRAY.vmt" class="chip mono" :title="`materials/vgui/logos/${SPRAY.name || 'my_spray'}.vmt`">
                 {{ SPRAY.name || "my_spray" }}.vmt
               </span>
             </div>
@@ -2596,7 +2597,7 @@ function copyXhairAutoexec() {
             <p v-else class="hint">
               已关闭「生成材质 VMT」，只会输出贴图 <code class="mono">.vtf</code>。
             </p>
-            <p v-if="SPRAY.vmt" class="hint">写进 materials/spray/，内容与最终 VPK 里的完全一致</p>
+            <p v-if="SPRAY.vmt" class="hint">写进 materials/vgui/logos/，内容与最终 VPK 里的完全一致</p>
           </div>
         </div>
 
@@ -2937,8 +2938,8 @@ function copyXhairAutoexec() {
                 :class="{ active: SPRAY.output === 'files' }"
                 :title="
                   SPRAY.vmt
-                    ? '只写 materials/spray/xxx.vtf 和 .vmt 两个文件'
-                    : '只写 materials/spray/xxx.vtf 一个文件'
+                    ? '只写 materials/vgui/logos/xxx.vtf 和 .vmt 两个文件'
+                    : '只写 materials/vgui/logos/xxx.vtf 一个文件'
                 "
                 @click="SPRAY.output = 'files'"
               >
@@ -2946,9 +2947,11 @@ function copyXhairAutoexec() {
               </button>
             </div>
             <p class="hint">
-              打成 VPK 会多带 addoninfo.txt（可选封面），直接丢进 addons 就能用；
-              只要文件适合自己塞进别的 addon 或手动放进
-              <code class="mono">left4dead2/materials/spray/</code>。
+              打成 VPK 按工坊喷漆包的规范来：贴图与 VMT 放
+              <code class="mono">materials/vgui/logos/</code>，另带
+              <code class="mono">scripts/sprays_manifest.txt</code>（喷漆菜单登记）和根目录
+              <code class="mono">addoninfo.txt</code>（可选封面），丢进 addons 就能用；
+              只要文件适合自己塞进别的 addon 或手动放进游戏目录。
             </p>
           </div>
 
@@ -2970,14 +2973,14 @@ function copyXhairAutoexec() {
               <input
                 v-model="SPRAY.outDir"
                 class="input mono"
-                placeholder="选一个目录，会生成 materials/spray/…"
+                placeholder="选一个目录，会生成 materials/vgui/logos/…"
                 spellcheck="false"
               />
               <button class="btn btn-ghost btn-sm" @click="pickOutDir">
                 <Icon name="folder" :size="14" /> 选择
               </button>
             </div>
-            <p class="hint">导出后目录结构是 materials/spray/&lt;贴图名&gt;.vtf 与 .vmt，可直接拷进游戏。</p>
+            <p class="hint">导出后目录结构是 materials/vgui/logos/&lt;贴图名&gt;.vtf 与 .vmt，可直接拷进游戏。</p>
           </div>
 
           <template v-else>
@@ -3093,7 +3096,13 @@ function copyXhairAutoexec() {
               </span>
             </div>
 
-            <div class="tree">
+            <!-- 行数很多的包（几千个文件）不做过渡：几百个元素同时 FLIP 会明显掉帧，
+                 这时 View 是「一眼扫完」，动画反而碍事 -->
+            <TransitionGroup
+              :name="treeRows.length > 300 ? 'tree-off' : 'tree'"
+              tag="div"
+              class="tree"
+            >
               <div
                 v-for="row in treeRows"
                 :key="row.node.path + row.depth"
@@ -3145,7 +3154,7 @@ function copyXhairAutoexec() {
                   </span>
                 </span>
               </div>
-            </div>
+            </TransitionGroup>
           </template>
         </div>
 
@@ -4605,6 +4614,33 @@ function copyXhairAutoexec() {
   border-radius: 9px;
   background: var(--panel-2);
   padding: 5px 0;
+}
+
+/* 展开：子行从父行下方淡淡滑出；收起：淡出后其余行 FLIP 让位。
+   行是拍平渲染的，所以用 TransitionGroup 做进入/离开 + move 三段过渡 */
+.tree-enter-active,
+.tree-leave-active {
+  transition:
+    opacity 0.14s ease,
+    transform 0.16s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.tree-enter-from,
+.tree-leave-to {
+  opacity: 0;
+  transform: translate(-4px, -6px);
+}
+
+.tree-move {
+  transition: transform 0.18s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tree-enter-active,
+  .tree-leave-active,
+  .tree-move {
+    transition: none;
+  }
 }
 
 .tree-row {

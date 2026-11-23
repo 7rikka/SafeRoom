@@ -5900,6 +5900,8 @@ pub struct SprayPlanResult {
     pub vtf_bytes: usize,
     pub vmt_bytes: usize,
     pub addon_info_bytes: usize,
+    /// `scripts/sprays_manifest.txt` 的字节数
+    pub manifest_bytes: usize,
     pub vpk_bytes: usize,
     pub mip_count: u8,
     pub frames: u32,
@@ -5951,6 +5953,7 @@ pub async fn spray_plan(req: SprayPlanRequest) -> AppResult<SprayPlanResult> {
         vtf_bytes: info.vtf_bytes,
         vmt_bytes: info.vmt_bytes,
         addon_info_bytes: info.addon_info_bytes,
+        manifest_bytes: info.manifest_bytes,
         vpk_bytes: info.vpk_bytes,
         mip_count: info.mip_count,
         frames: info.frames,

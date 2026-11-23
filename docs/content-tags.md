@@ -52,20 +52,21 @@ SafeRoom 里每个 MOD 有两套标签，互不相干：
 | 11 | `materials/models/infected/` | 感染者贴图 |
 | 12 | `materials/models/weapons/` | 武器贴图 |
 | 13 | `materials/models/` | 模型贴图 |
-| 14 | `materials/vgui/` | 界面 HUD |
-| 15 | `materials/spray/` | 喷漆 |
-| 16 | `materials/particle/` | 粒子特效 |
-| 17 | `materials/` | 材质贴图 |
-| 18 | `sound/music/` | 音乐 |
-| 19 | `sound/` | 音效 |
-| 20 | `particles/` | 粒子特效 |
-| 21 | `scripts/vscripts/` | 玩法脚本 |
-| 22 | `scripts/` | 数值调整 |
-| 23 | `resource/closecaption` | 字幕文本 |
-| 24 | `resource/` | 界面 HUD |
-| 25 | `scenes/` | 角色语音 |
-| 26 | `cfg/` | 配置 |
-| 27 | `survivors/` | 配置 |
+| 14 | `materials/vgui/logos/` | 喷漆 |
+| 15 | `materials/vgui/` | 界面 HUD |
+| 16 | `materials/spray/` | 喷漆（旧版工具目录，兼容保留） |
+| 17 | `materials/particle/` | 粒子特效 |
+| 18 | `materials/` | 材质贴图 |
+| 19 | `sound/music/` | 音乐 |
+| 20 | `sound/` | 音效 |
+| 21 | `particles/` | 粒子特效 |
+| 22 | `scripts/vscripts/` | 玩法脚本 |
+| 23 | `scripts/` | 数值调整 |
+| 24 | `resource/closecaption` | 字幕文本 |
+| 25 | `resource/` | 界面 HUD |
+| 26 | `scenes/` | 角色语音 |
+| 27 | `cfg/` | 配置 |
+| 28 | `survivors/` | 配置 |
 
 匹配是 ASCII 大小写不敏感的（`starts()`），不区分 `Models/` 和 `models/`。
 

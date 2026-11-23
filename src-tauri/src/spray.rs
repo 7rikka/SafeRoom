@@ -904,7 +904,10 @@ pub fn build_vmt(opts: &SprayOptions) -> String {
     };
 
     let mut out = format!("\"{shader}\"\n{{\n");
-    out.push_str(&format!("\t\"$basetexture\" \"spray/{}\"\n", opts.name));
+    out.push_str(&format!(
+        "\t\"$basetexture\" \"vgui/logos/{}\"\n",
+        opts.name
+    ));
     if opts.translucent {
         out.push_str("\t\"$translucent\" \"1\"\n");
         out.push_str("\t\"$vertexalpha\" \"1\"\n");
@@ -930,6 +933,20 @@ pub fn build_vmt(opts: &SprayOptions) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+/// 生成 `scripts/sprays_manifest.txt`。
+///
+/// 键是喷漆菜单里的显示名，值是对应的 vtf 文件名（只写文件名，不带目录）。
+/// 排版照工坊喷漆包来的：块名不加引号，条目是「8 空格 + 两个制表符 + 8 空格」对齐。
+fn build_sprays_manifest(opts: &SprayOptions) -> String {
+    let name = sanitize_name(&opts.name).unwrap_or_else(|_| "spray".to_string());
+    let title = opts.title.trim();
+    let label = if title.is_empty() { name.as_str() } else { title };
+    format!(
+        "sprays_manifest\n{{\n\n        \"{}\"\t\t        \"{name}.vtf\"\n\n}}\n",
+        escape_kv(label),
+    )
 }
 
 fn build_addoninfo(opts: &SprayOptions) -> String {
@@ -994,6 +1011,8 @@ pub struct SprayPlanInfo {
     pub vtf_bytes: usize,
     pub vmt_bytes: usize,
     pub addon_info_bytes: usize,
+    /// `scripts/sprays_manifest.txt` 的字节数（喷漆清单，files 模式不写）
+    pub manifest_bytes: usize,
     pub vpk_bytes: usize,
     pub mip_count: u8,
     pub frames: u32,
@@ -1016,9 +1035,10 @@ pub fn plan(
     let vtf_bytes = vtf_size_estimate(width, height, frame_count, opts.format, mipmaps, opts.version);
     let vmt_bytes = vmt.as_bytes().len();
     let addon_info_bytes = build_addoninfo(opts).as_bytes().len();
+    let manifest_bytes = build_sprays_manifest(opts).as_bytes().len();
     // 封面只在 VPK 里有意义，估算时算进总量，单独也给一份给界面显示
     let cover_bytes = opts.cover.as_ref().map(|c| c.len()).unwrap_or(0);
-    let vpk_bytes = vtf_bytes + vmt_bytes + addon_info_bytes + cover_bytes;
+    let vpk_bytes = vtf_bytes + vmt_bytes + addon_info_bytes + manifest_bytes + cover_bytes;
 
     let mip_count = if mipmaps {
         let w = (width as usize).max(1);
@@ -1033,6 +1053,7 @@ pub fn plan(
         vtf_bytes,
         vmt_bytes,
         addon_info_bytes,
+        manifest_bytes,
         vpk_bytes,
         mip_count,
         frames: frame_count,
@@ -1041,7 +1062,8 @@ pub fn plan(
     }
 }
 
-/// 生成整个喷漆 vpk（vtf + vmt + addoninfo）。
+/// 生成整个喷漆 vpk：贴图 + 材质 + 喷漆清单 + addoninfo（+ 可选封面），
+/// 目录结构照工坊喷漆包（`materials/vgui/logos/`、`scripts/sprays_manifest.txt`）。
 /// `frames` 每项都是 `w*h*4` 的 RGBA；长度为 1 即静态喷漆。
 pub fn build_spray_vpk(
     opts: &SprayOptions,
@@ -1071,18 +1093,26 @@ pub fn build_spray_vpk(
         );
     }
     let mut entries = vec![PackEntry {
-        path: format!("materials/spray/{name}.vtf"),
+        path: format!("materials/vgui/logos/{name}.vtf"),
         data: vtf,
     }];
     // 材质定义可选：关掉时包里只有贴图，游戏不会自己加载这张喷漆
     if opts.write_vmt {
         entries.push(PackEntry {
-            path: format!("materials/spray/{name}.vmt"),
+            path: format!("materials/vgui/logos/{name}.vmt"),
             data: build_vmt(opts).into_bytes(),
         });
     }
+    // 喷漆清单：游戏靠它把 vgui/logos 下的贴图登记进「喷漆」菜单，
+    // 工坊里的喷漆包都带这一份，缺了包里就算有图也选不到
     entries.push(PackEntry {
-        path: "scripts/addoninfo.txt".to_string(),
+        path: "scripts/sprays_manifest.txt".to_string(),
+        data: build_sprays_manifest(opts).into_bytes(),
+    });
+    // addoninfo 放包根：L4D2 认的是根目录（见 l4d2/addons.rs::addoninfo_entry），
+    // MOD 库也按同一顺序找，才有标题/作者
+    entries.push(PackEntry {
+        path: "addoninfo.txt".to_string(),
         data: build_addoninfo(opts).into_bytes(),
     });
     // 封面必须放在 VPK 根目录的 addonimage.jpg，L4D2 和本工具的 MOD 卡片都按这个路径找
@@ -1106,10 +1136,11 @@ pub fn write_spray(
     write_vpk(&opts.out_path, &entries)
 }
 
-/// 不打包，直接把 `materials/spray/<name>.vtf` 与 `.vmt` 两个文件写到指定目录。
+/// 不打包，直接把 `materials/vgui/logos/<name>.vtf` 与 `.vmt` 两个文件写到指定目录。
 ///
 /// 给「我要自己塞进别的 addon / 手动测试」的用户用。目录结构保持
-/// `materials/spray/...`，这样拷进游戏目录就是对的。封面只在 VPK 里生效，这里不写。
+/// `materials/vgui/logos/...`，这样拷进游戏目录就是对的。
+/// 喷漆清单和 addoninfo 属于「打成 mod」的范畴，这里不写。
 pub fn write_spray_files(
     opts: &SprayOptions,
     width: u32,
@@ -1120,7 +1151,7 @@ pub fn write_spray_files(
     let (entries, _) = build_spray_vpk(opts, width, height, frames)?;
     let mut total = 0u64;
     for entry in &entries {
-        // 只要贴图和材质，addoninfo / 封面属于「打成 mod」的范畴
+        // 只要贴图和材质，清单 / addoninfo / 封面属于「打成 mod」的范畴
         if !(entry.path.ends_with(".vtf") || entry.path.ends_with(".vmt")) {
             continue;
         }
@@ -1235,12 +1266,28 @@ mod tests {
             let w: u32 = p[3].parse().unwrap();
             let h: u32 = p[4].parse().unwrap();
             let frames: usize = p.get(5).map(|s| s.parse().unwrap()).unwrap_or(1);
+            // 第 7 列是逗号分隔的额外标记：a = 每帧 alpha 不同，s3 = StartFrame=3
+            let extra = p.get(6).copied().unwrap_or("");
+            let alpha_var = extra.split(',').any(|t| t == "a");
+            let start_frame: u16 = extra
+                .split(',')
+                .find_map(|t| t.strip_prefix('s'))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let (src_path, name) = if frames > 1 {
                 animated += 1;
-                (
-                    format!("src_{w}x{h}_f{frames}.bin"),
-                    format!("m_{}_{}_{}_{}x{}_f{frames}.vtf", p[0], p[1], p[2], w, h),
-                )
+                let suffix = if alpha_var {
+                    format!("_fa{frames}")
+                } else {
+                    format!("_f{frames}")
+                };
+                let mut name =
+                    format!("m_{}_{}_{}_{}x{}{}", p[0], p[1], p[2], w, h, suffix);
+                if start_frame > 0 {
+                    name.push_str(&format!("_s{start_frame}"));
+                }
+                name.push_str(".vtf");
+                (format!("src_{w}x{h}{suffix}.bin"), name)
             } else {
                 (
                     format!("src_{w}x{h}.bin"),
@@ -1251,7 +1298,13 @@ mod tests {
             let n = w as usize * h as usize * 4;
             let refs: Vec<&[u8]> = src.chunks_exact(n).take(frames).collect();
             assert_eq!(refs.len(), frames, "{name}: 源图不够 {frames} 帧");
-            let ours = build_vtf_with_frames(w, h, &refs, fmt, mips, ver).unwrap();
+            let mut ours = build_vtf_with_frames(w, h, &refs, fmt, mips, ver).unwrap();
+            if start_frame > 0 {
+                // build_vtf 把 StartFrame 写死 0（与 VTFLib 的默认一致）。这批夹具是
+                // SetStartFrame 的产物，差异理应只有 0x1A 那两个字节——补上再比，
+                // 这样后面头布局、缩略图、mip 链仍然全部过字节校验。
+                ours[0x1A..0x1C].copy_from_slice(&start_frame.to_le_bytes());
+            }
             let want = std::fs::read(dir.join(&name)).unwrap();
             total += 1;
             if ours != want {
@@ -1426,13 +1479,14 @@ mod tests {
     fn vmt_quotes_and_paths() {
         let opts = base_opts();
         let vmt = build_vmt(&opts);
-        assert!(vmt.contains("\"$basetexture\" \"spray/logo\""));
+        assert!(vmt.contains("\"$basetexture\" \"vgui/logos/logo\""));
         assert!(vmt.contains("\"$translucent\" \"1\""));
         assert!(!vmt.contains("$ignorez"));
         assert!(!vmt.contains("AnimatedTexture"));
 
         let (entries, _) = build_spray_vpk(&opts, 4, 4, &[solid(4, 4, [9, 9, 9, 255])]).unwrap();
-        assert_eq!(entries.len(), 3);
+        // vtf + vmt + sprays_manifest + addoninfo
+        assert_eq!(entries.len(), 4);
         let info = String::from_utf8(
             entries
                 .iter()
@@ -1486,10 +1540,13 @@ mod tests {
         let p = plan(&opts, 64, 64, 1, true);
         assert_eq!(p.mip_count, 7);
         assert_eq!(p.frames, 1);
-        // 直接 build 一次，字节数应当一致（VTF + VMT + addoninfo）
+        // 直接 build 一次，字节数应当一致（VTF + VMT + 喷漆清单 + addoninfo）
         let vtf = build_vtf(64, 64, &solid(64, 64, [10, 20, 30, 255]), PixelFormat::Bgra8888, true, VtfVersion::V7_2).unwrap();
         assert_eq!(p.vtf_bytes, vtf.len());
-        assert_eq!(p.vpk_bytes, vtf.len() + p.vmt_bytes + p.addon_info_bytes);
+        assert_eq!(
+            p.vpk_bytes,
+            vtf.len() + p.vmt_bytes + p.addon_info_bytes + p.manifest_bytes
+        );
     }
 
     #[test]
@@ -1577,11 +1634,18 @@ mod tests {
         write_spray(&opts, 8, 8, &[solid(8, 8, [10, 20, 30, 255])]).unwrap();
 
         let archive = crate::l4d2::vpk::VpkArchive::open(&out).unwrap();
-        assert_eq!(archive.entries.len(), 3);
-        let vtf = archive.read_path("materials/spray/logo.vtf").unwrap().unwrap();
+        // vtf + vmt + 喷漆清单 + addoninfo
+        assert_eq!(archive.entries.len(), 4);
+        let vtf = archive.read_path("materials/vgui/logos/logo.vtf").unwrap().unwrap();
         assert_eq!(&vtf[0..4], b"VTF\0");
-        let vmt = archive.read_path("materials/spray/logo.vmt").unwrap().unwrap();
+        let vmt = archive.read_path("materials/vgui/logos/logo.vmt").unwrap().unwrap();
         assert!(String::from_utf8_lossy(&vmt).contains("$basetexture"));
+        let manifest = archive
+            .read_path("scripts/sprays_manifest.txt")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&manifest).contains("\"logo.vtf\""));
+        assert!(archive.read_path("addoninfo.txt").unwrap().is_some());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1605,7 +1669,7 @@ mod tests {
             "关掉 VMT 后不该再写 .vmt：{:?}",
             entries.iter().map(|e| &e.path).collect::<Vec<_>>()
         );
-        assert_eq!(entries.len(), 2); // vtf + addoninfo
+        assert_eq!(entries.len(), 3); // vtf + sprays_manifest + addoninfo
         assert_eq!(size, entries.iter().map(|e| e.data.len()).sum::<usize>());
 
         // 预估同步归零，不然界面上「材质 VMT」还显示一坨体积
@@ -1614,13 +1678,13 @@ mod tests {
         assert!(p.vmt.is_empty());
         assert_eq!(
             p.vpk_bytes,
-            p.vtf_bytes + p.addon_info_bytes + p.cover_bytes
+            p.vtf_bytes + p.addon_info_bytes + p.manifest_bytes + p.cover_bytes
         );
 
         // files 模式：只落一个 .vtf
         let out_dir = dir.join("files");
         let bytes = write_spray_files(&opts, 8, 8, &[solid(8, 8, [1, 2, 3, 255])], &out_dir).unwrap();
-        let written: Vec<String> = std::fs::read_dir(out_dir.join("materials/spray"))
+        let written: Vec<String> = std::fs::read_dir(out_dir.join("materials/vgui/logos"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
@@ -1640,7 +1704,8 @@ mod tests {
         opts.cover = Some(jpeg.clone());
 
         let (entries, _) = build_spray_vpk(&opts, 8, 8, &[solid(8, 8, [1, 2, 3, 255])]).unwrap();
-        assert_eq!(entries.len(), 4);
+        // vtf + vmt + sprays_manifest + addoninfo + 封面
+        assert_eq!(entries.len(), 5);
         let cover = entries.iter().find(|e| e.path == "addonimage.jpg").unwrap();
         assert_eq!(cover.data, jpeg);
 
@@ -1648,17 +1713,17 @@ mod tests {
         assert_eq!(p.cover_bytes, jpeg.len());
         assert_eq!(
             p.vpk_bytes,
-            p.vtf_bytes + p.vmt_bytes + p.addon_info_bytes + jpeg.len()
+            p.vtf_bytes + p.vmt_bytes + p.addon_info_bytes + p.manifest_bytes + jpeg.len()
         );
 
         // 不生成封面时保持原样（不多出空文件）
         let mut no_cover = base_opts();
         no_cover.cover = None;
         let (entries2, _) = build_spray_vpk(&no_cover, 8, 8, &[solid(8, 8, [1, 2, 3, 255])]).unwrap();
-        assert_eq!(entries2.len(), 3);
+        assert_eq!(entries2.len(), 4);
     }
 
-    /// 「只出 VTF + VMT」：目录结构必须是 materials/spray/，且不写 addoninfo / 封面。
+    /// 「只出 VTF + VMT」：目录结构必须是 materials/vgui/logos/，且不写 addoninfo / 封面。
     #[test]
     fn write_spray_files_exports_only_texture_and_material() {
         let dir = std::env::temp_dir().join(format!("saferoom-spray-files-{}", std::process::id()));
@@ -1668,12 +1733,16 @@ mod tests {
         opts.cover = Some(vec![0xFF, 0xD8, 0xFF, 0xD9]);
         let bytes = write_spray_files(&opts, 8, 8, &[solid(8, 8, [9, 8, 7, 255])], &dir).unwrap();
 
-        let vtf_path = dir.join("materials/spray/logo.vtf");
-        let vmt_path = dir.join("materials/spray/logo.vmt");
+        let vtf_path = dir.join("materials/vgui/logos/logo.vtf");
+        let vmt_path = dir.join("materials/vgui/logos/logo.vmt");
         assert!(vtf_path.exists(), "VTF 没写出来");
         assert!(vmt_path.exists(), "VMT 没写出来");
         assert!(!dir.join("addonimage.jpg").exists(), "files 模式不该写封面");
-        assert!(!dir.join("scripts/addoninfo.txt").exists(), "files 模式不该写 addoninfo");
+        assert!(!dir.join("addoninfo.txt").exists(), "files 模式不该写 addoninfo");
+        assert!(
+            !dir.join("scripts/sprays_manifest.txt").exists(),
+            "files 模式不该写喷漆清单"
+        );
 
         let vtf = std::fs::read(&vtf_path).unwrap();
         assert_eq!(&vtf[0..4], b"VTF\0");
@@ -1700,7 +1769,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("saferoom-spray-anim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("anim.vpk");
-        let entry = "materials/spray/logo.vtf".to_string();
+        let entry = "materials/vgui/logos/logo.vtf".to_string();
         let as_src = || VtfSource::Vpk {
             vpk: out.to_string_lossy().to_string(),
             entry: entry.clone(),
@@ -1745,7 +1814,7 @@ mod tests {
             assert_eq!(&px[0..4], want, "第 {k} 帧取错了");
         }
 
-        let vmt = String::from_utf8(archive.read_path("materials/spray/logo.vmt").unwrap().unwrap())
+        let vmt = String::from_utf8(archive.read_path("materials/vgui/logos/logo.vmt").unwrap().unwrap())
             .unwrap();
         assert!(vmt.contains("\"AnimatedTexture\""));
         assert!(vmt.contains("\"animatedTextureFrameRate\" \"12\""));
@@ -1920,6 +1989,181 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("帧数太多"), "{err}");
+    }
+
+    /// 非 2 的幂的动图。
+    ///
+    /// VTFLib 的 `Create` 会直接拒绝非 2 幂（`Invalid image width 68`），所以这批
+    /// 没有参考产物可对；能验证的是我方产物的结构与逐帧解码。L4D2 的「高清喷漆」
+    /// 正是靠非 2 幂尺寸把画面塞进 512 KB，所以这条路必须真的能走通。
+    #[test]
+    fn non_pot_animated_vtf_roundtrips() {
+        use crate::vtf::{inspect, preview, VtfSource};
+        use base64::Engine as _;
+
+        let (w, h) = (68u32, 68u32);
+        // DXT1 的端点走 RGB565，只有 0/255 这类值量化后能原样还原；
+        // 用 220 会在解码时变成 222，断言颜色就没有意义了
+        let colors = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let frames: Vec<Vec<u8>> = colors
+            .iter()
+            .map(|c| solid(w as usize, h as usize, *c))
+            .collect();
+        let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let bytes = build_vtf_with_frames(
+            w,
+            h,
+            &refs,
+            PixelFormat::Dxt1,
+            false,
+            VtfVersion::V7_4,
+        )
+        .unwrap();
+
+        // 缩略图：68 → 34 → 17 → 8，8×8 DXT1 = 4 块 = 32 B
+        assert_eq!((bytes[61], bytes[62]), (8, 8), "缩略图尺寸");
+        assert_eq!(u16::from_le_bytes([bytes[24], bytes[25]]), 3, "帧数");
+        assert_eq!(bytes[56], 1, "非 2 幂只允许无 mip");
+        // 68×68 = 17×17 个 4×4 块，每块 8 B
+        let per_frame = 17 * 17 * 8;
+        assert_eq!(bytes.len(), 96 + 32 + per_frame * 3, "7.4 布局");
+
+        let dir = std::env::temp_dir().join(format!("saferoom-nonpot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("np.vtf");
+        std::fs::write(&path, &bytes).unwrap();
+        let src = VtfSource::File {
+            path: path.to_string_lossy().to_string(),
+        };
+        let info = inspect(&src).unwrap();
+        assert_eq!(info.frames, 3);
+        assert_eq!((info.width, info.height), (w, h));
+        assert!(info.warnings.is_empty(), "{:?}", info.warnings);
+        assert_eq!(info.trailing_bytes, 0);
+        assert_eq!(
+            info.image_bytes,
+            per_frame as u64 * 3,
+            "每帧体积应等于块数×8"
+        );
+        // 纯色块在 DXT1 里是精确的（端点同色，4 个索引同色），可逐帧断言
+        for (k, want) in colors.iter().enumerate() {
+            let pv = preview(&src, 0, k as u32).unwrap();
+            assert!(pv.ok, "第 {k} 帧解不出来：{:?}", pv.message);
+            let px = base64::engine::general_purpose::STANDARD
+                .decode(&pv.pixels)
+                .unwrap();
+            assert_eq!(&px[0..4], want, "第 {k} 帧取错了");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 1020×1020 的动图必须被拒：单帧 520 KB 已经贴住 512 KB 上限，
+    /// 两帧就是 1.04 MB，游戏根本不会加载。与其产出一个装不进去的 vpk，
+    /// 不如在生成前说清楚。
+    #[test]
+    fn rejects_hires_1020x1020_animated() {
+        let (w, h) = (1020u32, 1020u32);
+        let one = solid(w as usize, h as usize, [10, 20, 30, 255]);
+        let two = solid(w as usize, h as usize, [30, 20, 10, 255]);
+        let err = build_vtf_with_frames(
+            w,
+            h,
+            &[&one, &two],
+            PixelFormat::Dxt1,
+            false,
+            VtfVersion::V7_4,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("512 KB"), "{err}");
+        // 单帧本身是合法的，别把边界一起关掉
+        let ok = build_vtf_with_frames(
+            w,
+            h,
+            &[&one],
+            PixelFormat::Dxt1,
+            false,
+            VtfVersion::V7_4,
+        );
+        assert!(ok.is_ok(), "1020×1020 单帧应该能生成：{:?}", ok.err());
+    }
+
+    /// 非 2 幂的动图：VTFLib 的 `Create` 硬性要求 2 的幂，造不出参考产物，
+    /// 但它自己的 `Load` **不检查尺寸**。所以走单向交叉验证：我方生成，
+    /// 交给 `vtf_decode.exe`（VTFLib）解成 RGBA，再和我方解码比对。
+    #[test]
+    #[ignore = "需要 report/vtf-test/ref_cmp 下的 vtf_decode.exe"]
+    fn vtflib_decodes_our_non_pot_animated() {
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("saferoom-nonpot-x-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = "D:/s/report/vtf-test/ref_cmp/vtf_decode.exe";
+
+        // 1020×8 顺带压到「缩略图 15×1」这条最窄的分支
+        let cases: [(u32, u32, usize); 3] = [(68, 68, 2), (100, 100, 3), (1020, 8, 2)];
+        for (w, h, n) in cases {
+            // 同上：只用 RGB565 能精确还原的 0/255
+            let palette = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+            let colors: Vec<[u8; 4]> = (0..n).map(|k| palette[k % 3]).collect();
+            let frames: Vec<Vec<u8>> = colors
+                .iter()
+                .map(|c| solid(w as usize, h as usize, *c))
+                .collect();
+            let refs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+            let bytes = build_vtf_with_frames(
+                w,
+                h,
+                &refs,
+                PixelFormat::Dxt1,
+                false,
+                VtfVersion::V7_4,
+            )
+            .unwrap();
+            let vtf = dir.join(format!("np_{w}x{h}.vtf"));
+            std::fs::write(&vtf, &bytes).unwrap();
+
+            let prefix = dir.join(format!("np_{w}x{h}"));
+            let out = std::process::Command::new(exe)
+                .arg(&vtf)
+                .arg(&prefix)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{w}x{h}: vtf_decode 失败 {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let head = String::from_utf8_lossy(&out.stdout);
+            let f: Vec<&str> = head.split_whitespace().collect();
+            assert_eq!(f[0].parse::<u32>().unwrap(), w, "VTFLib 读到的宽");
+            assert_eq!(f[1].parse::<u32>().unwrap(), h, "VTFLib 读到的高");
+            assert_eq!(f[2].parse::<u32>().unwrap(), n as u32, "VTFLib 读到的帧数");
+
+            let src = crate::vtf::VtfSource::File {
+                path: vtf.to_string_lossy().to_string(),
+            };
+            for (k, want) in colors.iter().enumerate() {
+                let raw = std::fs::read(format!("{}.f{k}.rgba", prefix.to_string_lossy())).unwrap();
+                assert_eq!(raw.len(), w as usize * h as usize * 4, "解码缓冲大小");
+                for i in 0..(w * h) as usize {
+                    assert_eq!(
+                        &raw[i * 4..i * 4 + 4],
+                        want,
+                        "{w}x{h} 第 {k} 帧第 ({}, {}) 个像素，VTFLib 解出来的不对",
+                        i as u32 % w,
+                        i as u32 / w
+                    );
+                }
+                // 我方解码也得一致，否则只是「两边都错得一样」
+                let pv = crate::vtf::preview(&src, 0, k as u32).unwrap();
+                assert!(pv.ok, "{w}x{h} 第 {k} 帧我方解不出来：{:?}", pv.message);
+                let px = base64::engine::general_purpose::STANDARD
+                    .decode(&pv.pixels)
+                    .unwrap();
+                assert_eq!(&px[0..4], want, "{w}x{h} 第 {k} 帧我方解码");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// 动图版的二进制确定性：同一批帧、同一套参数，两次生成必须逐字节相同。

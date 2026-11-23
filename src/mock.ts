@@ -1857,18 +1857,20 @@ export const mockApi = {
     const vtfBytes = 80 + px * frames;
     const vmtBytes = withVmt ? 220 : 0;
     const addonInfoBytes = 180;
+    const manifestBytes = 96;
     const mipCount = payloadIn.mipmaps
       ? Math.max(1, Math.round(Math.log2(Math.max(w, h))) + 1)
       : 1;
     const coverBytes = payloadIn.coverBytes ?? 0;
     return {
       vmt: withVmt
-        ? `"UnlitGeneric"\n{\n\t"$basetexture" "spray/${payloadIn.name}"\n\t"$translucent" "1"\n\t"$vertexalpha" "1"\n\t"$nolod" "1"${payloadIn.animated && frames > 1 ? '\n\t"Proxies"\n\t{\n\t\t"AnimatedTexture"\n\t\t{\n\t\t\t"animatedTextureVar" "$basetexture"\n\t\t}\n\t}' : ""}\n}\n`
+        ? `"UnlitGeneric"\n{\n\t"$basetexture" "vgui/logos/${payloadIn.name}"\n\t"$translucent" "1"\n\t"$vertexalpha" "1"\n\t"$nolod" "1"${payloadIn.animated && frames > 1 ? '\n\t"Proxies"\n\t{\n\t\t"AnimatedTexture"\n\t\t{\n\t\t\t"animatedTextureVar" "$basetexture"\n\t\t}\n\t}' : ""}\n}\n`
         : "",
       vtfBytes,
       vmtBytes,
       addonInfoBytes,
-      vpkBytes: vtfBytes + vmtBytes + addonInfoBytes + coverBytes,
+      manifestBytes,
+      vpkBytes: vtfBytes + vmtBytes + addonInfoBytes + manifestBytes + coverBytes,
       mipCount,
       frames,
       coverBytes,
@@ -1900,14 +1902,23 @@ export const mockApi = {
             path: "materials",
             children: [
               {
-                name: "spray",
+                name: "vgui",
                 kind: "dir",
                 crc: 0,
                 size: 1_100_000,
-                path: "materials/spray",
+                path: "materials/vgui",
                 children: [
-                  { name: "logo.vtf", crc: 0xC3A1B2D4, kind: "file", size: 1_050_000, path: "materials/spray/logo.vtf", children: [] },
-                  { name: "logo.vmt", crc: 0x1A2B3C4D, kind: "file", size: 180, path: "materials/spray/logo.vmt", children: [] },
+                  {
+                    name: "logos",
+                    kind: "dir",
+                    crc: 0,
+                    size: 1_100_000,
+                    path: "materials/vgui/logos",
+                    children: [
+                      { name: "logo.vtf", crc: 0xC3A1B2D4, kind: "file", size: 1_050_000, path: "materials/vgui/logos/logo.vtf", children: [] },
+                      { name: "logo.vmt", crc: 0x1A2B3C4D, kind: "file", size: 180, path: "materials/vgui/logos/logo.vmt", children: [] },
+                    ],
+                  },
                 ],
               },
             ],
@@ -1916,12 +1927,13 @@ export const mockApi = {
             name: "scripts",
             kind: "dir",
             crc: 0,
-            size: 140_000,
+            size: 200,
             path: "scripts",
             children: [
-              { name: "addoninfo.txt", crc: 0x9F8E7D6C, kind: "file", size: 140_000, path: "scripts/addoninfo.txt", children: [] },
+              { name: "sprays_manifest.txt", crc: 0x5E1F0B22, kind: "file", size: 96, path: "scripts/sprays_manifest.txt", children: [] },
             ],
           },
+          { name: "addoninfo.txt", crc: 0x9F8E7D6C, kind: "file", size: 180, path: "addoninfo.txt", children: [] },
         ],
       },
     };

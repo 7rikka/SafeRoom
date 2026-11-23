@@ -1341,6 +1341,8 @@ export interface SprayPlan {
   vtfBytes: number;
   vmtBytes: number;
   addonInfoBytes: number;
+  /** scripts/sprays_manifest.txt 的字节数（喷漆清单） */
+  manifestBytes: number;
   vpkBytes: number;
   mipCount: number;
   frames: number;
@@ -1441,6 +1443,8 @@ export interface VtfCheck {
   key: string;
   label: string;
   ok: boolean;
+  /** 只是提示，不算「不满足」：例如没有 alpha 只影响透明喷漆 */
+  hint?: boolean;
   detail: string;
 }
 

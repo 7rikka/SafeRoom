@@ -39,7 +39,10 @@ const RULES: &[(&str, &str)] = &[
     ("materials/models/weapons/", "武器贴图"),
     ("materials/models/", "模型贴图"),
     // 界面 / 喷漆 / 特效 / 通用材质
+    // vgui/logos 是喷漆的规范目录，必须排在 vgui/ 前面，否则先被认成「界面 HUD」
+    ("materials/vgui/logos/", "喷漆"),
     ("materials/vgui/", "界面 HUD"),
+    // 老版本喷漆工具写的自有目录，留着别让老包掉分类
     ("materials/spray/", "喷漆"),
     ("materials/particle/", "粒子特效"),
     ("materials/", "材质贴图"),

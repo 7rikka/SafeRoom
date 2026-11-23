@@ -1,10 +1,13 @@
 // VTFLib reference VTF generator (for byte-exact comparison with our Rust writer).
 //
-// usage: vtf_reference.exe <format> <mips 0/1> <minor> <src.bin> <w> <h> <out.vtf> [frames]
+// usage: vtf_reference.exe <format> <mips 0/1> <minor> <src.bin> <w> <h> <out.vtf> [frames] [startFrame]
 //
 // src.bin 里放着 frames 帧 RGBA8888（每帧 w*h*4 字节，帧间无间隔）。
 // frames 省略或为 1 时走 vlImageCreateSingle，>1 走 vlImageCreateMultiple——
 // 后者是 VTFLib 唯一的多帧入口，逐帧按自己的 mip0 生成 mip 链。
+//
+// startFrame 走 SVTFCreateOptions.uiStartFrame → SetStartFrame，注意 VTFLib 会把
+// >= frames 的值钳到 frames-1，所以想验证 3 至少要 4 帧。
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,7 +18,7 @@
 
 int main(int argc, char** argv) {
     if (argc < 8) {
-        printf("usage: vtf_reference.exe <format> <mips> <minor> <src.bin> <w> <h> <out.vtf> [frames]\n");
+        printf("usage: vtf_reference.exe <format> <mips> <minor> <src.bin> <w> <h> <out.vtf> [frames] [startFrame]\n");
         printf("format: rgba8888|bgr888|bgra8888|dxt1|dxt5|dxt1a\n");
         return 2;
     }
@@ -28,6 +31,7 @@ int main(int argc, char** argv) {
     const char* outPath = argv[7];
     unsigned int frames = argc > 8 ? (unsigned int)atoi(argv[8]) : 1u;
     if (frames == 0) frames = 1;
+    unsigned int startFrame = argc > 9 ? (unsigned int)atoi(argv[9]) : 0u;
 
     VTFImageFormat fmt;
     if (!strcmp(fmtName, "rgba8888")) fmt = IMAGE_FORMAT_RGBA8888;
@@ -60,6 +64,7 @@ int main(int argc, char** argv) {
     opt.bThumbnail = vlTrue;
     opt.bReflectivity = vlTrue;
     opt.bSRGB = vlFalse;
+    opt.uiStartFrame = startFrame; // SetStartFrame 会把 >= frames 的值钳到 frames-1
 
     vlBool ok;
     std::vector<vlByte*> ptrs(frames);

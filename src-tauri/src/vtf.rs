@@ -269,6 +269,9 @@ pub struct Check {
     pub key: String,
     pub label: String,
     pub ok: bool,
+    /// 只是提示，不算「不满足」：比如没有 alpha 通道，只影响能不能做透明喷漆，
+    /// 不影响这张贴图能不能当喷漆用
+    pub hint: bool,
     pub detail: String,
 }
 
@@ -812,7 +815,12 @@ fn rgb565(v: u16) -> (u8, u8, u8) {
 ///
 /// `force_four` 给 DXT3/DXT5 用：这两种格式的 alpha 单独存，颜色块永远走
 /// 四色插值，不看 `c0 > c1`。
-fn decode_bc1_color(block: &[u8], out: &mut [[u8; 4]; 16], force_four: bool) {
+/// 解 BC1 颜色块，**只写 RGB**，alpha 交给调用方。
+///
+/// 返回每个像素在 BC1 语义下的 alpha（4 色模式全 255，3 色模式索引 3 为 0）。
+/// 这里不能顺手把 alpha 写进 `out`：DXT3/DXT5 的 alpha 在另外 8 字节里，
+/// 颜色块直接覆盖会把真正的透明信息抹掉——DXT5 贴图会整张变成不透明。
+fn decode_bc1_color(block: &[u8], out: &mut [[u8; 4]; 16], force_four: bool) -> [u8; 16] {
     let c0 = u16::from_le_bytes([block[0], block[1]]);
     let c1 = u16::from_le_bytes([block[2], block[3]]);
     let (r0, g0, b0) = rgb565(c0);
@@ -846,10 +854,17 @@ fn decode_bc1_color(block: &[u8], out: &mut [[u8; 4]; 16], force_four: bool) {
     }
 
     let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let mut alpha = [255u8; 16];
     for (i, px) in out.iter_mut().enumerate() {
         let idx = ((bits >> (2 * i)) & 0x3) as usize;
-        *px = pal[idx];
+        px[0] = pal[idx][0];
+        px[1] = pal[idx][1];
+        px[2] = pal[idx][2];
+        if !force_four && c0 <= c1 && idx == 3 {
+            alpha[i] = 0;
+        }
     }
+    alpha
 }
 
 /// BC3（DXT5）的插值 alpha：8 字节一块。
@@ -901,7 +916,13 @@ fn decode(fmt: Format, data: &[u8], w: u32, h: u32) -> AppResult<Vec<u8>> {
                 let src = &data[base..base + block_bytes as usize];
                 block = [[0u8; 4]; 16];
                 match fmt.0 {
-                    13 | 20 => decode_bc1_color(src, &mut block, false),
+                    13 | 20 => {
+                        // DXT1 / DXT1a：alpha 由颜色块的三色模式决定
+                        let alpha = decode_bc1_color(src, &mut block, false);
+                        for (i, px) in block.iter_mut().enumerate() {
+                            px[3] = alpha[i];
+                        }
+                    }
                     14 => {
                         // DXT3：8 字节显式 4bit alpha + 8 字节颜色
                         for i in 0..16 {
@@ -912,6 +933,7 @@ fn decode(fmt: Format, data: &[u8], w: u32, h: u32) -> AppResult<Vec<u8>> {
                         decode_bc1_color(&src[8..16], &mut block, true);
                     }
                     15 => {
+                        // DXT5：alpha 在 alpha 块里，颜色块不能动它
                         decode_bc3_alpha(src, &mut block);
                         decode_bc1_color(&src[8..16], &mut block, true);
                     }
@@ -1145,6 +1167,7 @@ fn checks(p: &Parsed, file_bytes: u64) -> Vec<Check> {
             key: "pot".to_string(),
             label: "宽高是 2 的幂".to_string(),
             ok: pot,
+            hint: false,
             detail: if pot {
                 "引擎按 POT 采样，没问题".to_string()
             } else {
@@ -1155,6 +1178,7 @@ fn checks(p: &Parsed, file_bytes: u64) -> Vec<Check> {
             key: "size".to_string(),
             label: "边长 ≤ 512".to_string(),
             ok: within,
+            hint: false,
             detail: if within {
                 format!("{}×{} 在喷漆上限内", h.width, h.height)
             } else {
@@ -1165,6 +1189,7 @@ fn checks(p: &Parsed, file_bytes: u64) -> Vec<Check> {
             key: "limit".to_string(),
             label: "体积 < 512 KB".to_string(),
             ok: limit,
+            hint: false,
             detail: format!(
                 "当前 {}{}",
                 human(file_bytes),
@@ -1175,16 +1200,19 @@ fn checks(p: &Parsed, file_bytes: u64) -> Vec<Check> {
             key: "alpha".to_string(),
             label: "带 alpha".to_string(),
             ok: alpha,
+            // 没有 alpha 只是做不了透明喷漆，不透明喷漆照样能用，所以只算提示
+            hint: !alpha,
             detail: if alpha {
                 format!("{} + flags 里 alpha 位正常", p.fmt.name())
             } else {
-                "不透明贴图可以当喷漆，但做透明喷漆会露黑边".to_string()
+                "没有 alpha 通道：只能做不透明喷漆；要镂空透明背景请改用 DXT5".to_string()
             },
         },
         Check {
             key: "square".to_string(),
             label: "正方形".to_string(),
             ok: h.width == h.height,
+            hint: false,
             detail: if h.width == h.height {
                 "喷漆按正方形投影，比例正确".to_string()
             } else {
@@ -1195,6 +1223,7 @@ fn checks(p: &Parsed, file_bytes: u64) -> Vec<Check> {
             key: "mips".to_string(),
             label: "完整 mip 链".to_string(),
             ok: mip_chain_ok(p),
+            hint: false,
             detail: match p.mip_rows.last() {
                 Some(_) if p.mips <= 1 => "没有 mipmap，远处采样会闪".to_string(),
                 Some(last) => format!("{} 级，最小 {}×{}", p.mips, last.width, last.height),
@@ -1209,6 +1238,7 @@ fn checks(p: &Parsed, file_bytes: u64) -> Vec<Check> {
         key: "version".to_string(),
         label: "L4D2 能吃这个版本".to_string(),
         ok: version_ok,
+        hint: false,
         detail: format!(
             "{}.{}{}",
             h.major,
@@ -1504,8 +1534,8 @@ mod tests {
 
         for line in cases.lines() {
             let p: Vec<&str> = line.split_whitespace().collect();
-            // 只跑 6 列（多帧）的行，单帧那批由 spray 的字节对照负责
-            if p.len() != 6 {
+            // 只跑带帧数的行（6 列或 6 列 + 额外标记），单帧那批由 spray 的字节对照负责
+            if p.len() < 6 {
                 continue;
             }
             let (fmt_name, w, h, frames) = (
@@ -1514,7 +1544,24 @@ mod tests {
                 p[4].parse::<u32>().unwrap(),
                 p[5].parse::<u32>().unwrap(),
             );
-            let name = format!("m_{}_{}_{}_{}x{}_f{}.vtf", p[0], p[1], p[2], w, h, frames);
+            // 第 7 列：a = 每帧 alpha 不同（源图 _fa 后缀），s3 = StartFrame=3
+            let extra = p.get(6).copied().unwrap_or("");
+            let alpha_var = extra.split(',').any(|t| t == "a");
+            let start_frame: u32 = extra
+                .split(',')
+                .find_map(|t| t.strip_prefix('s'))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let suffix = if alpha_var {
+                format!("_fa{frames}")
+            } else {
+                format!("_f{frames}")
+            };
+            let mut name = format!("m_{}_{}_{}_{}x{}{}", p[0], p[1], p[2], w, h, suffix);
+            if start_frame > 0 {
+                name.push_str(&format!("_s{start_frame}"));
+            }
+            name.push_str(".vtf");
             let path = dir.join(&name);
             let src = VtfSource::File {
                 path: path.to_string_lossy().to_string(),
@@ -1522,6 +1569,7 @@ mod tests {
             let info = inspect(&src).unwrap();
 
             assert_eq!(info.frames, frames, "{name}: 帧数");
+            assert_eq!(info.start_frame, start_frame, "{name}: StartFrame");
             assert!(info.warnings.is_empty(), "{name}: 有警告 {:?}", info.warnings);
             assert_eq!(info.trailing_bytes, 0, "{name}: 尾部有未识别字节");
             assert_eq!(
@@ -1538,9 +1586,18 @@ mod tests {
                 );
             }
 
-            // 无损格式：逐帧解出来的像素必须和源图完全一致（BGR888 的 alpha 由 VTFLib 补 255）
-            if fmt_name == "rgba8888" || fmt_name == "bgr888" {
-                let raw = std::fs::read(dir.join(format!("src_{w}x{h}_f{frames}.bin"))).unwrap();
+            // 无损格式（含 alpha）：逐帧逐像素必须和源图完全一致。
+            // BGR888 没有 alpha 通道，VTFLib 会补 255。
+            let lossless = matches!(fmt_name, "rgba8888" | "bgra8888" | "bgr888");
+            // DXT5 的 alpha 遮罩是块内恒定的 0/255，8 档插值能精确表示，可以逐像素断言。
+            // DXT1a 不行：VTFLib 的 CompressDXTn 只设了 bDXT1UseAlpha，没设
+            // nAlphaThreshold（结构体零初始化 → 0），Compressonator 里判断的是
+            // `alpha < threshold`，永假，所以压缩产物里根本没有透明块；
+            // 用 vtf_decode.exe 解同一文件，alpha 全是 255。这是参考实现的实际行为，
+            // 不是我们解错了。
+            let alpha_exact = lossless || fmt_name == "dxt5";
+            if lossless || alpha_var {
+                let raw = std::fs::read(dir.join(format!("src_{w}x{h}{suffix}.bin"))).unwrap();
                 let stride = (w * h * 4) as usize;
                 for f in 0..frames {
                     let pv = preview(&src, 0, f).unwrap();
@@ -1548,21 +1605,27 @@ mod tests {
                     let got = engine.decode(&pv.pixels).unwrap();
                     let want = &raw[f as usize * stride..][..stride];
                     for i in 0..(w * h) as usize {
-                        assert_eq!(
-                            &got[i * 4..i * 4 + 3],
-                            &want[i * 4..i * 4 + 3],
-                            "{name}: 第 {f} 帧第 ({}, {}) 个像素颜色",
-                            i as u32 % w,
-                            i as u32 / w
-                        );
-                        let want_a = if fmt_name == "rgba8888" { want[i * 4 + 3] } else { 255 };
-                        assert_eq!(
-                            got[i * 4 + 3],
-                            want_a,
-                            "{name}: 第 {f} 帧第 ({}, {}) 个像素 alpha",
-                            i as u32 % w,
-                            i as u32 / w
-                        );
+                        // dxt1a 的颜色在透明块里不可靠（3 色模式），只保证不透明处；
+                        // alpha 变体里透明块占一半，所以颜色对照只对无损格式做
+                        if lossless {
+                            assert_eq!(
+                                &got[i * 4..i * 4 + 3],
+                                &want[i * 4..i * 4 + 3],
+                                "{name}: 第 {f} 帧第 ({}, {}) 个像素颜色",
+                                i as u32 % w,
+                                i as u32 / w
+                            );
+                        }
+                        if alpha_exact {
+                            let want_a = if fmt_name == "bgr888" { 255 } else { want[i * 4 + 3] };
+                            assert_eq!(
+                                got[i * 4 + 3],
+                                want_a,
+                                "{name}: 第 {f} 帧第 ({}, {}) 个像素 alpha",
+                                i as u32 % w,
+                                i as u32 / w
+                            );
+                        }
                     }
                     frames_checked += 1;
                 }
@@ -1571,7 +1634,7 @@ mod tests {
         }
 
         println!("animated fixtures: {files} 个文件解析通过，{frames_checked} 帧逐像素对照源图一致");
-        assert!(files >= 100, "夹具数量不对：{files}");
+        assert!(files >= 200, "夹具数量不对：{files}");
     }
 
     #[test]

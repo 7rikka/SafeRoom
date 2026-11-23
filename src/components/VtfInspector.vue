@@ -30,6 +30,8 @@ const fps = ref(10);
 const FPS_CHOICES = [5, 8, 10, 12, 15, 20, 24, 30];
 /** 当前 mip 层所有帧的预览 dataURL，索引 = 帧号 */
 const frameUrls = ref<string[]>([]);
+/** 上面这份缓存是为哪个文件、哪层 mip 取的；换文件或换 mip 才算作废 */
+let cachedFor: { src: VtfSource; level: number } | null = null;
 const preparing = ref(false);
 let playTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -73,6 +75,7 @@ async function load(src: VtfSource) {
   emit("loaded", src);
   stopPlay();
   frameUrls.value = [];
+  cachedFor = null;
   loading.value = true;
   info.value = null;
   preview.value = null;
@@ -110,11 +113,15 @@ async function refreshPreview() {
   const src = current.value;
   const data = info.value;
   if (!src || !data) return;
-  // 换了 mip / 帧，播放中的缓存整批作废
+  // 手动换 mip / 帧就停播：否则下一次 tick 会把用户刚选的那帧顶掉
   stopPlay();
-  frameUrls.value = [];
-  // 换了 mip / 帧，尺寸和内容都变了，缩放到上一张的倍数没有意义
-  resetZoom();
+  // 只换帧时整批帧缓存还能用（同一 mip 各帧尺寸完全一样），换 mip 才作废
+  if (!cachedFor || cachedFor.src !== src || cachedFor.level !== level.value) {
+    frameUrls.value = [];
+    cachedFor = null;
+  }
+  // 缩放和平移故意不重置：相邻帧 / 相邻 mip 看的就是同一处细节，
+  // 一切帧就跳回 100% 得重新对位，没法逐帧比对
   if (level.value === 0 && frame.value === 0) {
     preview.value = data.preview;
     previewUrl.value = rgbaToUrl(data.preview);
@@ -140,18 +147,29 @@ function pickLevel(next: number) {
 
 /* ---------------- 动图播放 ---------------- */
 
-/** 把当前 mip 的每一帧都取成 dataURL（已有完整缓存就直接复用） */
+/** 把当前 mip 的每一帧都取成 dataURL（同一文件同一层的完整缓存直接复用） */
 async function ensureFrameUrls(): Promise<string[]> {
   const src = current.value;
   const data = info.value;
   if (!src || !data) return [];
-  if (frameUrls.value.length === data.frames) return frameUrls.value;
+  const lv = level.value;
+  if (
+    frameUrls.value.length === data.frames &&
+    cachedFor?.src === src &&
+    cachedFor.level === lv
+  ) {
+    return frameUrls.value;
+  }
   const urls: string[] = [];
   for (let f = 0; f < data.frames; f += 1) {
-    const p = await api.vtfPreview(src, level.value, f);
+    const p = await api.vtfPreview(src, lv, f);
     urls.push(rgbaToUrl(p));
   }
-  frameUrls.value = urls;
+  // 预取期间用户可能已经切了 mip 或换了文件，这批数据就别写进缓存了
+  if (current.value === src && level.value === lv) {
+    frameUrls.value = urls;
+    cachedFor = { src, level: lv };
+  }
   return urls;
 }
 
@@ -181,9 +199,12 @@ async function togglePlay() {
   }
   const data = info.value;
   if (!data || data.frames <= 1) return;
+  const lv = level.value;
   preparing.value = true;
   try {
     const urls = await ensureFrameUrls();
+    // 预取这几百毫秒里可能已经切了 mip，那这批帧就不属于当前画面了
+    if (level.value !== lv) return;
     if (!urls.some(Boolean)) {
       toast.error("这个格式解不出像素，没法播放");
       return;
@@ -320,9 +341,10 @@ function onWheel(e: WheelEvent) {
   zoom.value = next;
 }
 
-/** 放大之后可以按住拖动平移（1 倍以下没得拖，直接忽略） */
+/** 任何缩放比例下都能按住拖动。缩小时图比框小，拖动用来把图挪到方便对比的位置；
+ *  放大时用来平移看局部。两种情况下都不做边界吸附，双击一次性还原。 */
 function onPanStart(e: PointerEvent) {
-  if (zoom.value <= 1 || !previewUrl.value) return;
+  if (!previewUrl.value) return;
   dragging.value = true;
   dragFrom = { x: e.clientX, y: e.clientY, px: pan.value.x, py: pan.value.y };
   (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -459,7 +481,11 @@ function segGrow(bytes: number): number {
   return Math.max(bytes, layoutTotal.value * 0.012);
 }
 
-const failedChecks = computed(() => (info.value?.checks ?? []).filter((c) => !c.ok));
+const failedChecks = computed(() =>
+  (info.value?.checks ?? []).filter((c) => !c.ok && !c.hint),
+);
+/** 不阻断生成的提示项（例如没有 alpha：只能做不透明喷漆） */
+const hintChecks = computed(() => (info.value?.checks ?? []).filter((c) => c.hint));
 
 /**
  * 头部字段表。`start` / `len` 是这段字段在文件里的真实位置，
@@ -884,7 +910,7 @@ async function copySummary() {
             </div>
           </div>
 
-          <!-- 预览框固定高度：滚轮缩放、放大后拖动平移、双击还原 -->
+          <!-- 预览框固定高度：滚轮缩放、任意比例下都可拖动平移、双击还原 -->
           <div
             class="preview-area checker"
             :class="{ failed: !previewUrl, grabbing: dragging }"
@@ -935,7 +961,7 @@ async function copySummary() {
 
             <span v-if="previewLoading" class="faint mini">解析中…</span>
 
-            <span class="faint mini">滚轮缩放 · 放大后可拖动 · 双击还原</span>
+            <span class="faint mini">滚轮缩放 · 拖动平移 · 双击还原</span>
 
             <span v-if="thumbUrl" class="thumb">
               <img :src="thumbUrl" alt="缩略图" />
@@ -1047,13 +1073,23 @@ async function copySummary() {
         <div class="card panel">
           <div class="panel-head">
             <h2>喷漆适用性</h2>
-            <span class="chip" :class="{ bad: failedChecks.length > 0 }">
-              {{ failedChecks.length ? `${failedChecks.length} 项不满足` : "全部满足" }}
+            <span class="chip" :class="{ bad: failedChecks.length > 0, warn: !failedChecks.length && hintChecks.length > 0 }">
+              {{
+                failedChecks.length
+                  ? `${failedChecks.length} 项不满足`
+                  : hintChecks.length
+                    ? `${hintChecks.length} 项提示`
+                    : "全部满足"
+              }}
             </span>
           </div>
           <ul class="checks">
-            <li v-for="c in info.checks" :key="c.key" :class="c.ok ? 'ok' : 'bad'">
-              <Icon :name="c.ok ? 'check' : 'x'" :size="11" />
+            <li
+              v-for="c in info.checks"
+              :key="c.key"
+              :class="c.hint ? 'hint' : c.ok ? 'ok' : 'bad'"
+            >
+              <Icon :name="c.hint ? 'info' : c.ok ? 'check' : 'x'" :size="11" />
               <span class="check-label">{{ c.label }}</span>
               <span class="check-detail">{{ c.detail }}</span>
             </li>
@@ -1378,7 +1414,7 @@ async function copySummary() {
   place-items: center;
   padding: 12px;
   overflow: hidden;
-  cursor: zoom-in;
+  cursor: grab;
 }
 
 .preview-area.grabbing {
@@ -1764,6 +1800,12 @@ async function copySummary() {
   color: var(--danger-text);
 }
 
+/* 提示项：不阻断生成，别用红色吓人 */
+.checks li.hint {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+
 .check-label {
   flex: 0 0 auto;
   font-weight: 550;
@@ -1779,7 +1821,8 @@ async function copySummary() {
 }
 
 .checks li.ok .check-detail,
-.checks li.bad .check-detail {
+.checks li.bad .check-detail,
+.checks li.hint .check-detail {
   color: inherit;
   opacity: 0.72;
 }
@@ -1788,6 +1831,12 @@ async function copySummary() {
   color: var(--danger-text);
   background: var(--danger-soft);
   border-color: var(--danger-line);
+}
+
+.chip.warn {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-line);
 }
 
 /* ---------- flags ---------- */
