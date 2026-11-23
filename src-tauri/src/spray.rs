@@ -1310,4 +1310,94 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// 二进制可复现性：同一张图、同一套参数，生成出来的 VTF 必须逐字节相同。
+    ///
+    /// 只测单帧（本阶段范围）。分辨率铺开到 1×1 / 2×2 边界、非方形、1024²、
+    /// 以及 1020×1020 高清例外；格式覆盖全部 5 种，版本覆盖 7.2/7.3/7.4，
+    /// mipmap 开/关都测。每组合连生成两次比对，任何随机数、时间戳、HashMap
+    /// 迭代顺序或未初始化 padding 都会在这里现形。
+    ///
+    /// 末尾打印 FNV-1a 摘要：连续两次 `cargo test -- --nocapture` 的摘要若一致，
+    /// 就证明跨进程也确定（HashMap 的随机种子正是跨进程才不同）。
+    #[test]
+    fn single_frame_vtf_is_byte_identical_across_builds() {
+        /// 固定种子的伪随机图，比纯色更容易触发 DXT 调色板的不同分支；
+        /// alpha 铺满 0..=255，顺带覆盖 flags 的判定路径。
+        fn image(w: usize, h: usize) -> Vec<u8> {
+            let mut seed = 0x1234_5678u32;
+            let mut out = vec![0u8; w * h * 4];
+            for px in out.chunks_exact_mut(4) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                px[0] = (seed >> 16) as u8;
+                px[1] = (seed >> 8) as u8;
+                px[2] = seed as u8;
+                px[3] = (seed >> 24) as u8;
+            }
+            out
+        }
+
+        fn mix(d: &mut u64, bytes: &[u8]) {
+            for b in bytes {
+                *d = (*d ^ (*b as u64)).wrapping_mul(0x100000001b3);
+            }
+        }
+
+        // 小尺寸 1/2 只有未压缩格式合法，DXT 会自动被 check_dimensions 跳过；
+        // 1020×1020 是「非 POT 仅供 DXT1 无 mip」的高清喷漆例外。
+        let sizes: &[(u32, u32)] = &[
+            (1, 1),
+            (2, 2),
+            (4, 4),
+            (8, 8),
+            (16, 16),
+            (32, 32),
+            (64, 64),
+            (128, 128),
+            (256, 256),
+            (512, 512),
+            (1024, 1024),
+            (64, 32),
+            (128, 64),
+            (256, 128),
+            (32, 64),
+            (1020, 1020),
+        ];
+        let formats = [
+            PixelFormat::Bgra8888,
+            PixelFormat::Bgr888,
+            PixelFormat::Rgba8888,
+            PixelFormat::Dxt1,
+            PixelFormat::Dxt5,
+        ];
+        let versions = [VtfVersion::V7_2, VtfVersion::V7_3, VtfVersion::V7_4];
+
+        let mut digest = 0xcbf29ce484222325u64;
+        let mut cases = 0usize;
+        for &(w, h) in sizes {
+            let px = image(w as usize, h as usize);
+            for fmt in formats {
+                for mipmaps in [false, true] {
+                    if check_dimensions(w as usize, h as usize, fmt, mipmaps).is_err() {
+                        continue;
+                    }
+                    for ver in versions {
+                        let a = build_vtf_with_frames(w, h, &[&px], fmt, mipmaps, ver).unwrap();
+                        let b = build_vtf_with_frames(w, h, &[&px], fmt, mipmaps, ver).unwrap();
+                        assert_eq!(
+                            a, b,
+                            "同图同参却不是逐字节相同：{w}x{h} {fmt:?} mip={mipmaps} {ver:?}"
+                        );
+                        for v in [w, h, fmt.code(), mipmaps as u32, ver.major(), ver.minor()] {
+                            mix(&mut digest, &v.to_le_bytes());
+                        }
+                        mix(&mut digest, &a);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        println!("[determinism] cases={cases} fnv1a64={digest:016x}");
+        assert!(cases >= 200, "覆盖不足：只跑了 {cases} 个组合");
+    }
 }
