@@ -14,8 +14,10 @@ const preScript = process.argv[4] ?? "";
 const waitMs = Number(process.argv[5] ?? 1200);
 const probe = process.argv[6] ?? "";
 
+// 调试端口可能只绑在 ::1（见 verify.mjs 的说明），CDP_HOST="[::1]" 可覆盖
+const host = process.env.CDP_HOST ?? "127.0.0.1";
 async function targets() {
-  const res = await fetch(`http://127.0.0.1:${port}/json/list`);
+  const res = await fetch(`http://${host}:${port}/json/list`);
   return res.json();
 }
 

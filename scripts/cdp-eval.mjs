@@ -10,7 +10,9 @@ const match = process.argv[3] ?? "tauri.localhost/";
 const expression = process.argv[4] ?? "document.title";
 const waitMs = Number(process.argv[5] ?? 1500);
 
-const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+// 调试端口可能只绑在 ::1（见 verify.mjs 的说明），CDP_HOST="[::1]" 可覆盖
+const host = process.env.CDP_HOST ?? "127.0.0.1";
+const list = await (await fetch(`http://${host}:${port}/json/list`)).json();
 const pages = list.filter((t) => t.type === "page");
 // `=url` 表示精确匹配（主窗口和调试窗口的 URL 有包含关系，用 includes 会撞车）
 const exact = match.startsWith("=");

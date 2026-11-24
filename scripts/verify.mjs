@@ -17,7 +17,10 @@ mkdirSync(outDir, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+// WebView2 有时只把调试端口绑在 ::1 上（IPv4 那头还在 TIME_WAIT 就会这样），
+// 所以主机名留个口子：CDP_HOST="[::1]" node scripts/verify.mjs
+const host = process.env.CDP_HOST ?? "127.0.0.1";
+const targets = await (await fetch(`http://${host}:${port}/json/list`)).json();
 // 多窗口时默认挑主窗口：提醒窗口 / 调试窗口也在 target 列表里，
 // 取「第一个 page」会落到 notify.html，后面所有导航点击都报 nav not found。
 const pages = targets.filter((t) => t.type === "page");
