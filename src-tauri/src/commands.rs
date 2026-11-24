@@ -871,13 +871,25 @@ pub struct ApplyListResult {
     pub pushed: usize,
     /// 推送失败的个数
     pub push_failed: usize,
+    /// 清单里的、addons 里本来就有的文件（这次跳过、没有重复搬）。
+    ///
+    /// 和 `pushed` 分开记：跳过多少要能说清楚，不然用户看到「推送 0 个」会以为
+    /// 什么都没干，实际上 addonlist 已经按清单重排过了。
+    pub reused: Vec<String>,
     /// **实际**用的安装方式统计：方式 → 个数。
     ///
     /// 不能只报「设置里选的方式」—— 硬链接跨卷建不起来时会自动回退复制，
     /// 界面上还写着「硬链接」就成了误导。
     pub push_modes: Vec<(String, usize)>,
     /// 回退成别的方式的说明（最多几条，够用户看懂就行）
+    ///
+    /// 只放**文件名**，原因在 `push_fallback_reason`：同一批文件往往是同一个原因
+    /// （没权限建符号链接），逐条重复一遍既啰嗦又占满弹窗。
     pub push_fallbacks: Vec<String>,
+    /// 回退过方式的文件数（可能比 `push_fallbacks` 长，那边封顶几个）
+    pub push_fallback_count: usize,
+    /// 回退原因（去重，多条用「；」连）；没回退是 None
+    pub push_fallback_reason: Option<String>,
     /// addonlist.txt 写完回读到的启用条数（自建库没有这个文件 → None）
     pub addonlist_entries: Option<usize>,
     /// 回读结果是否与预期一致（自建库 → None）
@@ -979,7 +991,14 @@ pub async fn list_apply_push(
         // 碰上库里没有的文件就整单中止 —— 那既不是我们能删的，也不能让它被清单挤掉
         let mut sweep: Option<libraries::AddonsSweep> = None;
         if push {
-            let outcome = libraries::sweep_game_addons(&settings, &ctx, &all)?;
+            // 「这次要留的」按清单原文算，而不是 order：清单里引用了、但库里已经
+            // 找不到的条目，addons 里那份也别顺手删掉（那可能是唯一一份）
+            let keep: Vec<String> = list
+                .mods
+                .iter()
+                .map(|item| item.file.replace('\\', "/"))
+                .collect();
+            let outcome = libraries::sweep_game_addons(&settings, &ctx, &all, Some(&keep))?;
             if outcome.blocked() {
                 let preview = outcome
                     .foreign
@@ -1017,8 +1036,33 @@ pub async fn list_apply_push(
             sweep = Some(outcome);
         }
 
+        // 清单里已经在 addons 里就位的那批：这次不重复搬，但 addonlist 仍要写它们。
+        //
+        // 判定来自刚才那次体检（同一个文件 / 体积一致），不是又比一遍。真去复制
+        // 一遍 300 MB 的包、或者重建一条本来就对的链接，都是白干活；而跳过之后
+        // addonlist 少写它们，才会真的把「本来就在的 MOD」从游戏里关掉。
+        let reused_lower: std::collections::HashSet<String> = sweep
+            .as_ref()
+            .map(|s| {
+                s.reused
+                    .iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let base_of = |file: &str| -> String {
+            file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase()
+        };
+        // 这次要真的落地的（清单顺序不变）
+        let pending: Vec<String> = order
+            .iter()
+            .filter(|file| !reused_lower.contains(&base_of(file)))
+            .cloned()
+            .collect();
+        let skipped = order.len().saturating_sub(pending.len());
+
         let bytes_total: u64 = if push && mode == "copy" {
-            order
+            pending
                 .iter()
                 .filter_map(|file| addons::resolve_inside(&ctx.mods_dir, file).ok())
                 .filter_map(|path| std::fs::metadata(path).ok())
@@ -1046,18 +1090,32 @@ pub async fn list_apply_push(
 
         let mut pushed = 0usize;
         let mut push_failed = 0usize;
-        // 本次真正装进 addons 的文件（按清单顺序），推送完要拿它重写 addonlist 的顺序
-        let mut pushed_names: Vec<String> = Vec::new();
+        // 清单里的文件 → addons 里的实际文件名（含这次跳过的）。
+        //
+        // addonlist 必须写全：跳过一个「本来就在」的文件却没写进 addonlist，
+        // 等于在游戏里把它关掉了，正好和「只跳过复制」的意图相反。
+        let mut landed: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         // 实际用了什么方式 + 回退原因：跨卷硬链接会自动退成复制，
-        // 只报「设置里选的方式」会让用户以为跨卷硬链接成功了
+        // 只报「设置里选的方式」会让用户以为跨卷硬链接成功了。
+        //
+        // 回退说明拆成「哪几个文件」+「一个原因」：同一个原因（比如没权限建符号
+        // 链接）会命中整批文件，以前每条都拼一段「文件名：完整报错」，五条就能把
+        // 结果弹窗糊成一屏路径，用户只想知道「为什么不是链接、要不要改设置」。
         let mut mode_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        let mut fallbacks: Vec<String> = Vec::new();
+        let mut fallback_files: Vec<String> = Vec::new();
+        let mut fallback_reasons: Vec<String> = Vec::new();
+        let mut fallback_total = 0usize;
         let mut note_install = |install: &libraries::InstallResult| {
             *mode_counts.entry(install.mode.clone()).or_insert(0) += 1;
             if let Some(reason) = &install.fallback {
-                if fallbacks.len() < 5 {
-                    fallbacks.push(format!("{}：{reason}", install.file_name));
+                fallback_total += 1;
+                if fallback_files.len() < 6 {
+                    fallback_files.push(install.file_name.clone());
+                }
+                if !fallback_reasons.iter().any(|seen| seen == reason) {
+                    fallback_reasons.push(reason.clone());
                 }
             }
         };
@@ -1067,17 +1125,28 @@ pub async fn list_apply_push(
         emit("start", 0, None, 0);
 
         if push {
+            // 已就位的先记进 landed，后面的进度从它们之后开始算
+            for file in &order {
+                let base = base_of(file);
+                if reused_lower.contains(&base) {
+                    landed.insert(
+                        base,
+                        file.rsplit('/').next().unwrap_or(file).to_string(),
+                    );
+                }
+            }
+
             if mode == "symlink" {
                 // 符号链接：整批交给子程序，只启动一次进程
                 // （以前每个文件都拉起一次 SafeRoomLink，装几十个就是几十次启动）
-                emit("push", 0, order.first().cloned(), 0);
+                emit("push", skipped, pending.first().cloned(), 0);
                 let results =
-                    libraries::install_many_to_game_with(&settings, &ctx, &order, &mut |_| {});
+                    libraries::install_many_to_game_with(&settings, &ctx, &pending, &mut |_| {});
                 for (index, (file, outcome)) in results.iter().enumerate() {
                     match outcome {
                         Ok(install) => {
                             pushed += 1;
-                            pushed_names.push(install.file_name.clone());
+                            landed.insert(base_of(file), install.file_name.clone());
                             note_install(install);
                         }
                         Err(err) => {
@@ -1085,12 +1154,12 @@ pub async fn list_apply_push(
                             logs::warn("library", format!("推送 {file} 失败：{err}"));
                         }
                     }
-                    emit("push", index + 1, Some(file.clone()), 0);
+                    emit("push", skipped + index + 1, Some(file.clone()), 0);
                 }
             } else {
                 let mut carried = 0u64;
-                for (index, file) in order.iter().enumerate() {
-                    emit("push", index, Some(file.clone()), carried);
+                for (index, file) in pending.iter().enumerate() {
+                    emit("push", skipped + index, Some(file.clone()), carried);
                     let mut block_total = 0u64;
                     let mut last_emit = std::time::Instant::now();
                     let mut failed: Option<AppError> = None;
@@ -1101,7 +1170,12 @@ pub async fn list_apply_push(
                             block_total = chunk;
                             if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
                                 last_emit = std::time::Instant::now();
-                                emit("push", index, Some(file.clone()), carried + chunk);
+                                emit(
+                                    "push",
+                                    skipped + index,
+                                    Some(file.clone()),
+                                    carried + chunk,
+                                );
                             }
                         };
                         match libraries::install_to_game_with(&settings, &ctx, file, &mut on_bytes)
@@ -1113,7 +1187,7 @@ pub async fn list_apply_push(
                     match (&installed, failed) {
                         (Some(result), None) => {
                             pushed += 1;
-                            pushed_names.push(result.file_name.clone());
+                            landed.insert(base_of(file), result.file_name.clone());
                             note_install(result);
                         }
                         (_, Some(err)) => {
@@ -1123,10 +1197,22 @@ pub async fn list_apply_push(
                         (None, None) => {}
                     }
                     carried += block_total;
-                    emit("push", index + 1, Some(file.clone()), carried);
+                    emit("push", skipped + index + 1, Some(file.clone()), carried);
                 }
             }
         }
+
+        // 按清单顺序排出这次 addons 里确实可用的文件（跳过的 + 刚装上的）
+        let ready_names: Vec<String> = order
+            .iter()
+            .filter_map(|file| landed.get(&base_of(file)).cloned())
+            .collect();
+        // 其中「本来就在、这次没重复搬」的那批（前端要报给用户，别让 0 个推送看着像没干活）
+        let reused_names: Vec<String> = order
+            .iter()
+            .filter(|file| reused_lower.contains(&base_of(file)))
+            .map(|file| file.rsplit('/').next().unwrap_or(file).to_string())
+            .collect();
 
         emit("apply", order.len(), None, bytes_total);
 
@@ -1135,14 +1221,15 @@ pub async fn list_apply_push(
         store.reorder(&order);
         store.save()?;
 
-        // 推送进游戏的那批文件：把清单顺序写进**游戏**的 addonlist.txt。
+        // 推送进游戏的那批文件（含这次跳过的、本来就在的）：把清单顺序写进
+        // **游戏**的 addonlist.txt。
         // 以前只有 `enable_in_game()` 逐条 append —— 条目第一次出现就钉在文件末尾，
         // 之后再调清单顺序都不写盘（值没变 → 不 save），清单里排 #2 的游戏里排最后。
         let mut pruned = outcome.pruned;
         let mut game_written: Option<usize> = None;
-        if push && !pushed_names.is_empty() {
+        if push && !ready_names.is_empty() {
             if let Some(game_dir) = settings.game_dir.as_deref() {
-                match libraries::sync_game_addonlist(std::path::Path::new(game_dir), &pushed_names) {
+                match libraries::sync_game_addonlist(std::path::Path::new(game_dir), &ready_names) {
                     Ok((entries, removed)) => {
                         pruned += removed;
                         game_written = Some(entries);
@@ -1223,8 +1310,15 @@ pub async fn list_apply_push(
                 .unwrap_or_else(|| ctx.enabled.addonlist_locked()),
             pushed,
             push_failed,
+            reused: reused_names.clone(),
             push_modes: push_modes.clone(),
-            push_fallbacks: fallbacks.clone(),
+            push_fallback_count: fallback_total,
+            push_fallbacks: fallback_files.clone(),
+            push_fallback_reason: if fallback_reasons.is_empty() {
+                None
+            } else {
+                Some(fallback_reasons.join("；"))
+            },
             addonlist_entries,
             addonlist_ok,
             addonlist_note,
@@ -1233,15 +1327,21 @@ pub async fn list_apply_push(
         };
 
         emit("done", order.len(), None, bytes_total);
+        // 日志多带一句回退原因：弹窗里只留摘要，事后翻日志能知道到底为什么没建成链接
+        let fallback_note = match &result.push_fallback_reason {
+            Some(reason) => format!(" · 回退 {} 个（{reason}）", result.push_fallback_count),
+            None => String::new(),
+        };
         logs::cmd(
             "library",
             format!(
-                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（失败 {}·实际方式 {}）· addonlist {}",
+                "应用清单《{}》· 启用 {} · 关闭 {} · 缺失 {} · 推送 {}（跳过 {} 个已在 addons·失败 {}·实际方式 {}{fallback_note}）· addonlist {}",
                 result.name,
                 outcome.enabled,
                 outcome.disabled,
                 missing,
                 pushed,
+                skipped,
                 push_failed,
                 mode_text,
                 match addonlist_entries {

@@ -765,14 +765,25 @@ export interface ApplyListResult {
   /** 推送失败的个数 */
   pushFailed: number;
   /**
+   * 清单里的、addons 里本来就有的文件（这次跳过、没有重复复制或重建链接）。
+   *
+   * 和 `pushed` 分开记：跳过多少要说清楚，不然「推送 0 个」看着像什么都没干，
+   * 实际上 addonlist 已经按清单重排过了。
+   */
+  reused: string[];
+  /**
    * **实际**用的安装方式统计：方式 → 个数。
    *
    * 不能只报「设置里选的方式」—— 硬链接跨卷建不起来时会自动回退复制，
    * 界面上还写着「硬链接」就成了误导。
    */
   pushModes: [string, number][];
-  /** 回退成别的方式的说明（最多几条） */
+  /** 回退成别的方式的**文件名**（最多几个，原因见 pushFallbackReason） */
   pushFallbacks: string[];
+  /** 回退过方式的文件数（可能比 pushFallbacks 多，那边封顶） */
+  pushFallbackCount: number;
+  /** 回退原因（去重）；没回退是 null */
+  pushFallbackReason: string | null;
   /**
    * 写完 addonlist.txt 后回读到的启用条数。
    *

@@ -64,6 +64,7 @@ const summary = computed(() => {
   if (!res) return "";
   const parts = [`启用 ${res.enabled} 个`, `关闭 ${res.disabled} 个`];
   if (res.pushed) parts.push(`推送 ${res.pushed} 个进游戏`);
+  if (res.reused.length) parts.push(`复用已有 ${res.reused.length} 个`);
   if (res.missing) parts.push(`跳过缺失 ${res.missing} 个`);
   // 老 addonlist 里堆着装过又删掉的条目，这一趟顺手清了，得说一声
   if (res.addonlistPruned) parts.push(`清理失效记录 ${res.addonlistPruned} 条`);
@@ -278,9 +279,17 @@ function onKey(e: KeyboardEvent) {
             <Icon name="alert" :size="13" />
             {{ result.pushFailed }} 个推送失败，可在下载/日志窗口查看原因
           </p>
+          <p v-if="result?.reused.length" class="done-file">
+            <Icon name="check" :size="13" />
+            <span>
+              {{ result.reused.length }} 个已经在 addons 里且内容一致，这次跳过没有重复复制<template
+                v-if="result.reused.length <= 3"
+              >：{{ result.reused.join("、") }}</template>
+            </span>
+          </p>
           <p v-if="sweptCount" class="done-file">
             <Icon name="trash" :size="13" />
-            <span>推送前清掉了 {{ sweptCount }} 个 addons 里的旧副本（已移入回收站）</span>
+            <span>推送前清掉了 {{ sweptCount }} 个不在清单里的旧 MOD（已移入回收站）</span>
           </p>
           <p v-if="sweepFailed.length" class="done-warn">
             <Icon name="alert" :size="13" />
