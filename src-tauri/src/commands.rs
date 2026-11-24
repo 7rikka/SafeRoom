@@ -14,6 +14,7 @@ use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
 use crate::l4d2::locator::{self, GameLocation};
 use crate::l4d2::vpk_write;
 use crate::libraries::{self, LibraryContext};
+use crate::library_migrate;
 use crate::lists;
 use crate::logs;
 use crate::servers::{self, ServerInfo};
@@ -182,6 +183,77 @@ pub fn library_open(state: State<'_, AppState>, id: Option<String>) -> AppResult
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, id.as_deref())?;
     open_in_file_manager(&ctx.mods_dir)
+}
+
+/// 整库迁移预检：只读。给出文件数 / 体积 / 是否同卷 / 有多少已装进游戏。
+///
+/// 前端先拿这份数据把话说明白（尤其「跨卷要复制、空间够不够、软链接会失效」），
+/// 用户确认了才真的动文件。
+#[tauri::command]
+pub fn library_migrate_probe(
+    state: State<'_, AppState>,
+    id: String,
+    target: String,
+) -> AppResult<library_migrate::MigratePlan> {
+    let settings = state.settings()?;
+    library_migrate::probe(&settings, &id, &target)
+}
+
+/// 把整个库迁移到另一个目录，成功后把配置里的库路径换过去。
+///
+/// 进度走 `library://migrate`（copy / verify / done）。跨卷是「复制 → 校验 →
+/// 改配置 → 删旧目录」，中途任何一步失败都不会让配置指向一个空目录。
+#[tauri::command]
+pub async fn library_migrate(
+    app: AppHandle,
+    id: String,
+    target: String,
+) -> AppResult<library_migrate::MigrateOutcome> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<AppState>();
+        let settings = state.settings()?;
+
+        // 进度节流：复制时每 120ms 一帧，比逐块刷事件省事得多
+        let mut last = std::time::Instant::now();
+        let mut outcome = library_migrate::run(&settings, &id, &target, &mut |progress| {
+            let important = matches!(progress.phase.as_str(), "verify" | "done");
+            if important || last.elapsed() >= std::time::Duration::from_millis(120) {
+                last = std::time::Instant::now();
+                let _ = handle.emit("library://migrate", progress);
+            }
+        })?;
+
+        let new_path = outcome.plan.target.clone();
+        let saved = state.mutate_settings(|next| {
+            if let Some(entry) = next.libraries.iter_mut().find(|l| l.id == id) {
+                entry.path = new_path.clone();
+            }
+        });
+
+        match saved {
+            Ok(_) => {
+                // 配置已经指向新目录，这时才删旧目录：反过来的话，写配置失败就会
+                // 留下一个「库路径指着空目录」的状态。
+                library_migrate::finalize(&mut outcome);
+                logs::cmd(
+                    "library",
+                    format!(
+                        "库已迁移：{} → {}（{} 个文件）",
+                        outcome.plan.source, outcome.plan.target, outcome.plan.files
+                    ),
+                );
+                Ok(outcome)
+            }
+            Err(err) => {
+                // 配置没写成：把文件搬回去，别让库路径和磁盘对不上
+                library_migrate::undo(&outcome);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::other(format!("迁移任务异常: {e}")))?
 }
 
 /// 手动指定游戏目录（会同步更新游戏库指向）。

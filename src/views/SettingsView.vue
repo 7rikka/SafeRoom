@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { IS_TAURI, api, onMetaNormalize, pickDirectory, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
+import MigrateLibraryDialog from "@/components/MigrateLibraryDialog.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import VerifyStepsDialog from "@/components/VerifyStepsDialog.vue";
 import { useCdn } from "@/composables/useCdn";
@@ -31,6 +32,7 @@ import { SERVER_REGIONS } from "@/regions";
 import type {
   DeeplinkStatus,
   Library,
+  MigrateOutcome,
   NetCost,
   SettingsAnchor,
   VerifySteps,
@@ -98,6 +100,8 @@ const {
   modLibraries,
   activeLibrary,
   isGameLibrary,
+  refresh,
+  refreshLibraries,
   downloadThreads,
   setDownloadThreads,
   downloadStrategy,
@@ -938,6 +942,30 @@ async function onRemoveLibrary(lib: Library) {
   if (ok) await removeLibrary(lib.id);
 }
 
+/* ---------- 整库迁移 ---------- */
+
+/** 正在迁移的库：非空时挂载迁移对话框 */
+const migratingLib = ref<Library | null>(null);
+
+/**
+ * 迁移完成：库路径已经换了，这里要把库表与 MOD 列表都重新拉一遍。
+ *
+ * 不刷新的话，侧栏和首页还显示旧路径，MOD 列表也还指着旧目录（已经被删掉），
+ * 用户一操作就是「文件不存在」。
+ */
+async function onLibraryMigrated(outcome: MigrateOutcome) {
+  const wasActive = activeLibrary.value?.id === migratingLib.value?.id;
+  await refreshLibraries();
+  if (wasActive) await refresh();
+  const how = outcome.mode === "rename" ? "已移动" : "已复制并校验";
+  toast.success(`${how}到 ${outcome.plan.target}`);
+  if (outcome.plan.linked) {
+    toast.error(
+      `有 ${outcome.plan.linked} 个 MOD 的符号链接已失效，去 MOD 库重新应用一次清单`,
+    );
+  }
+}
+
 /* ---------- 工坊接口语言 ---------- */
 
 const workshopLanguage = computed(() => settings.value?.workshopLanguage ?? "schinese");
@@ -1560,6 +1588,13 @@ async function onLaunchGame() {
               <button v-else class="link" @click="activateLibrary(lib.id)">切换</button>
               <button class="link" @click="openLibrary(lib.id)">打开</button>
               <button
+                class="link"
+                title="把整个库搬到另一个目录（MOD、启用状态、加载顺序一起走）"
+                @click="migratingLib = lib"
+              >
+                迁移
+              </button>
+              <button
                 class="icon-btn tiny danger"
                 title="从应用里移除（磁盘上的 MOD 不会被删）"
                 @click="onRemoveLibrary(lib)"
@@ -1577,6 +1612,7 @@ async function onLaunchGame() {
             点「安装到游戏」才把文件链接进游戏目录的 <code class="mono">addons</code>，
             由那一边写 <code class="mono">addonlist.txt</code>。
             这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着。
+            「迁移」会把整个目录（含启用状态和加载顺序）搬到新位置，并同步改掉库路径。
           </p>
 
           <div class="field">
@@ -2792,6 +2828,14 @@ async function onLaunchGame() {
     :count="mods.length"
     @close="verifyDialog = false"
     @start="onVerifyStart"
+  />
+
+  <!-- 整库迁移：预检 → 复制/移动 → 换库路径 -->
+  <MigrateLibraryDialog
+    v-if="migratingLib"
+    :library="migratingLib"
+    @close="migratingLib = null"
+    @done="onLibraryMigrated"
   />
 </template>
 

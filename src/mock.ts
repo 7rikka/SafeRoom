@@ -24,6 +24,8 @@ import type {
   Library,
   LibraryPayload,
   ListItem,
+  MigrateOutcome,
+  MigratePlan,
   ModAnalysis,
   ModDetail,
   ModEntry,
@@ -823,6 +825,38 @@ export const mockApi = {
     }
     activeId = id;
     return payload();
+  },
+
+  /** 演示环境：只把库路径换过去，磁盘上没有真的搬 */
+  async migrateProbe(id: string, target: string): Promise<MigratePlan> {
+    await delay(200);
+    const lib = libraries.find((l) => l.id === id);
+    if (!lib) throw new Error(`库不存在: ${id}`);
+    if (lib.kind !== "folder") throw new Error("游戏库就是游戏的 addons 目录，不能迁移");
+    const mods = modsByLibrary[id] ?? [];
+    const bytes = mods.reduce((sum, m) => sum + (m.sizeBytes ?? 0), 0);
+    return {
+      source: lib.path,
+      target,
+      files: mods.length * 2,
+      bytes,
+      sameVolume: lib.path.slice(0, 2).toLowerCase() === target.slice(0, 2).toLowerCase(),
+      freeBytes: null,
+      linked: 0,
+    };
+  },
+
+  async migrateLibrary(id: string, target: string): Promise<MigrateOutcome> {
+    await delay(700);
+    const plan = await this.migrateProbe(id, target);
+    const lib = libraries.find((l) => l.id === id);
+    if (lib) lib.path = target;
+    return {
+      plan,
+      mode: plan.sameVolume ? "rename" : "copy",
+      sourceRemoved: true,
+      note: null,
+    };
   },
 
   async openLibrary(): Promise<void> {

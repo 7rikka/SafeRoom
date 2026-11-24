@@ -33,6 +33,9 @@ import type {
   LaunchReport,
   LibraryPayload,
   ListItem,
+  MigrateOutcome,
+  MigratePlan,
+  MigrateProgress,
   ModAnalysis,
   ModEntry,
   ModDetail,
@@ -512,6 +515,20 @@ export async function onMetaNormalize(
 }
 
 /**
+ * 订阅整库迁移的进度（复制 / 校验 / 完成）。返回取消订阅函数。
+ */
+export async function onLibraryMigrate(
+  handler: (progress: MigrateProgress) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<MigrateProgress>("library://migrate", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
  * 订阅全库校验的进度。载荷是整份状态快照（前端直接替换，不做增量合并）。
  * 返回取消订阅函数。
  */
@@ -645,6 +662,27 @@ export const api = {
 
   openLibrary: (id?: string) =>
     call<void>("library_open", { id: id ?? null }, () => mockApi.openLibrary()),
+
+  /** 迁移前预检：文件数 / 体积 / 是否同卷 / 有多少软链接会失效。只读 */
+  migrateProbe: (id: string, target: string) =>
+    call<MigratePlan>(
+      "library_migrate_probe",
+      { id, target },
+      () => mockApi.migrateProbe(id, target),
+    ),
+
+  /**
+   * 整库迁移到 `target`。
+   *
+   * 进度通过 `library://migrate` 事件流式回报，所以调用方要先把进度界面画出来；
+   * 这是长命令（几十 GB 的库要复制几分钟），不能用普通同步调用。
+   */
+  migrateLibrary: (id: string, target: string) =>
+    call<MigrateOutcome>(
+      "library_migrate",
+      { id, target },
+      () => mockApi.migrateLibrary(id, target),
+    ),
 
   /* ---- mod ---- */
   scan: (libraryId?: string) =>

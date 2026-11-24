@@ -88,6 +88,42 @@ export interface LibraryPayload {
   activeId: string | null;
 }
 
+/** 整库迁移的预检结果（只读，不动文件） */
+export interface MigratePlan {
+  source: string;
+  target: string;
+  /** 要搬的文件数（不含目录） */
+  files: number;
+  bytes: number;
+  /** 同一个卷：直接 rename，瞬时完成、不占额外空间 */
+  sameVolume: boolean;
+  /** 目标盘可用字节；取不到就是 null */
+  freeBytes: number | null;
+  /** 通过符号链接装进游戏的个数：迁移后会断链，要重新应用清单 */
+  linked: number;
+}
+
+/** 迁移进度（`library://migrate`） */
+export interface MigrateProgress {
+  phase: "copy" | "verify" | "done";
+  doneFiles: number;
+  totalFiles: number;
+  doneBytes: number;
+  totalBytes: number;
+  current: string | null;
+}
+
+/** 迁移结果 */
+export interface MigrateOutcome {
+  plan: MigratePlan;
+  /** `rename` = 同卷直接移动；`copy` = 跨卷复制 */
+  mode: "rename" | "copy";
+  /** 旧目录删掉了吗（`null` = 不涉及） */
+  sourceRemoved: boolean | null;
+  /** 补充说明（旧目录没删掉之类） */
+  note: string | null;
+}
+
 /** 「安装到游戏」用的方式 */
 export type InstallMode = "copy" | "hardlink" | "symlink";
 

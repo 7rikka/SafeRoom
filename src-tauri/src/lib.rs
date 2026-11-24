@@ -15,6 +15,7 @@ mod groups;
 mod import;
 mod l4d2;
 mod libraries;
+mod library_migrate;
 mod lists;
 mod logs;
 mod mods_meta;
@@ -200,6 +201,8 @@ pub fn run_with(initial: Option<String>) {
             commands::library_rename,
             commands::library_activate,
             commands::library_open,
+            commands::library_migrate_probe,
+            commands::library_migrate,
             commands::mods_scan,
             commands::cleanup_parts,
             commands::mod_set_enabled,
