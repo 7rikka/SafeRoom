@@ -1608,9 +1608,11 @@ async function onLaunchGame() {
           </div>
 
           <p class="note">
-            MOD 只存在自建库里，启停记在库内的 <code class="mono">.saferoom/state.json</code>；
-            点「安装到游戏」才把文件链接进游戏目录的 <code class="mono">addons</code>，
-            由那一边写 <code class="mono">addonlist.txt</code>。
+            MOD 原文件只存在自建库里，游戏目录的 <code class="mono">addons</code> 里放的是它的
+            链接或副本。<b>MOD 列表就是唯一真值</b>：在列表里启用一份，就把它装进
+            <code class="mono">addons</code> 并按库内顺序写进 <code class="mono">addonlist.txt</code>；
+            禁用一份，就把 <code class="mono">addons</code> 里那份撤掉、连同清单里那条一起删掉
+            （清单只留启用项，作用只是加载顺序）。所以列表上的开关状态 = 游戏目录里真实的样子。
             这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着。
             「迁移」会把整个目录（含启用状态和加载顺序）搬到新位置，并同步改掉库路径。
           </p>

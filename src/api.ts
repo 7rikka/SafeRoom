@@ -58,7 +58,7 @@ import type {
   SprayResult,
   SprayPlan,
   SprayStageResult,
-  ToggleResult,
+  ToggleReport,
   VpkEntryView,
   VpkSummary,
   VtfInfo,
@@ -298,6 +298,7 @@ const COMMAND_ZH: Record<string, string> = {
   mod_analyze: "分析 MOD",
   mod_delete: "删除 MOD",
   mod_delete_many: "批量删除 MOD",
+  mod_set_enabled_many: "启用 / 禁用 MOD",
   mod_detail: "读取 MOD 详情",
   mod_cover_fetch: "补下工坊封面",
   mod_image: "读取 MOD 封面",
@@ -690,11 +691,16 @@ export const api = {
       mockApi.scan(libraryId),
     ),
 
-  setEnabled: (libraryId: string, fileName: string, enabled: boolean) =>
-    call<ToggleResult>(
-      "mod_set_enabled",
-      { libraryId, fileName, enabled },
-      () => mockApi.setEnabled(libraryId, fileName, enabled),
+  /**
+   * 启用 / 禁用一批 MOD —— 自建库是真的装进游戏 / 从游戏里撤掉。
+   *
+   * 进度走 `mods://toggle` 事件（复制模式下这是几百 MB 的搬运）。
+   */
+  setEnabledMany: (libraryId: string, files: string[], enabled: boolean) =>
+    call<ToggleReport>(
+      "mod_set_enabled_many",
+      { libraryId, files, enabled },
+      () => mockApi.setEnabledMany(files, enabled),
     ),
 
   image: (libraryId: string, fileName: string) =>

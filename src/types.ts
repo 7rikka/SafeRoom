@@ -926,10 +926,51 @@ export interface Bootstrap {
   configPath: string;
 }
 
-export interface ToggleResult {
-  changed: boolean;
-  enabled: boolean;
+/** 一个 MOD 没切成。 */
+export interface ToggleFailure {
+  /** 库内相对名 */
   fileName: string;
+  message: string;
+}
+
+/**
+ * 一次启用 / 禁用的结果。
+ *
+ * 自建库的开关是**真的装进游戏 / 真的从游戏里撤掉**，所以这里除了「成了几个」，
+ * 还要交代搬了几个、复用了几个、撤掉了哪些、addonlist 写没写进去。
+ */
+export interface ToggleReport {
+  /** 要求启用、现在确实在 addons 里的 */
+  enabled: string[];
+  /** 要求禁用、现在确实撤掉了的 */
+  disabled: string[];
+  failed: ToggleFailure[];
+  /** 这次真正搬进 addons 的个数 */
+  installed: number;
+  /** 已经就位、没重复搬的个数 */
+  reused: number;
+  /** 这次从 addons 撤掉的文件名 */
+  removed: string[];
+  /** addons 里不属于本库的文件（没动，只提示） */
+  foreign: string[];
+  addonlistEntries: number | null;
+  addonlistOk: boolean | null;
+  addonlistNote: string | null;
+  /** 实际用到的落盘方式，例如 [["copy", 3]] */
+  modes: [string, number][];
+  fallbackCount: number;
+  fallbacks: string[];
+  fallbackReason: string | null;
+}
+
+/** 启用 / 禁用的实时进度（事件 `mods://toggle` 的负载）。 */
+export interface ToggleProgress {
+  done: number;
+  total: number;
+  current: string | null;
+  /** 复制模式的累计字节 / 总字节（链接模式都是 0） */
+  bytesDone: number;
+  bytesTotal: number;
 }
 
 /* ---------------- 创意工坊 ---------------- */

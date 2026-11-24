@@ -50,7 +50,7 @@ import type {
   SprayStageResult,
   UpdateCheck,
   UpdatePrefs,
-  ToggleResult,
+  ToggleReport,
   VpkEntryView,
   VpkSummary,
   VtfInfo,
@@ -884,13 +884,36 @@ export const mockApi = {
     return scanResult(libraryId);
   },
 
-  async setEnabled(libraryId: string, fileName: string, enabled: boolean): Promise<ToggleResult> {
+  /**
+   * 演示模式没有真 addons 可搬：只把标记翻过去，并装成「搬了几个」的样子。
+   * 真实路径下这一步是复制 / 建链接 + 重写 addonlist。
+   */
+  async setEnabledMany(files: string[], enabled: boolean): Promise<ToggleReport> {
     await delay(160);
-    const list = modsByLibrary[libraryId] ?? [];
-    const target = list.find((m) => m.fileName === fileName);
-    const changed = !!target && target.enabled !== enabled;
-    if (target) target.enabled = enabled;
-    return { changed, enabled, fileName };
+    const touched: string[] = [];
+    for (const list of Object.values(modsByLibrary)) {
+      for (const mod of list) {
+        if (!files.includes(mod.fileName)) continue;
+        mod.enabled = enabled;
+        touched.push(mod.fileName);
+      }
+    }
+    return {
+      enabled: enabled ? touched : [],
+      disabled: enabled ? [] : touched,
+      failed: [],
+      installed: touched.length,
+      reused: 0,
+      removed: [],
+      foreign: [],
+      addonlistEntries: enabled ? touched.length : null,
+      addonlistOk: null,
+      addonlistNote: null,
+      modes: [["copy", touched.length]],
+      fallbackCount: 0,
+      fallbacks: [],
+      fallbackReason: null,
+    };
   },
 
   async image(): Promise<string | null> {

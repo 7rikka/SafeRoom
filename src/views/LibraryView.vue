@@ -39,6 +39,7 @@ const {
   sort,
   scanning,
   scanProgress,
+  toggleProgress,
   firstLoad,
   location,
   warnings,
@@ -824,7 +825,38 @@ watch(scanning, (on) => {
 
 onBeforeUnmount(() => window.clearTimeout(scanSlowTimer));
 
+/**
+ * 启用 / 禁用的进度值不值得画条子。
+ *
+ * 建一条软连接是瞬间的事，为它闪一条进度条只会让人以为界面在抖；
+ * 真正要等的是复制（按字节算）和批量（按个数算）。
+ */
+const toggleBusy = computed(() => {
+  const progress = toggleProgress.value;
+  if (!progress) return false;
+  return progress.total > 1 || progress.bytesTotal > 0;
+});
+
+const togglePercent = computed(() => {
+  const progress = toggleProgress.value;
+  if (!progress) return 0;
+  if (progress.bytesTotal > 0) {
+    return Math.min(100, Math.round((progress.bytesDone / progress.bytesTotal) * 100));
+  }
+  if (progress.total <= 0) return 0;
+  return Math.min(100, Math.round((progress.done / progress.total) * 100));
+});
+
 const summary = computed(() => {
+  const toggle = toggleProgress.value;
+  if (toggleBusy.value && toggle) {
+    // 复制模式下按字节报更有用（「搬了 180 / 320 MB」），链接模式只有个数
+    const size =
+      toggle.bytesTotal > 0
+        ? ` · ${formatBytes(toggle.bytesDone)} / ${formatBytes(toggle.bytesTotal)}`
+        : "";
+    return `正在写入游戏 addons ${toggle.done} / ${toggle.total}${size}`;
+  }
   if (firstLoad.value || scanSlow.value) {
     const progress = scanProgress.value;
     // 带数字：几千个文件的库首次扫描要十几秒，只转圈会被当成程序卡死
@@ -1196,6 +1228,20 @@ function openBatchDelete(event: MouseEvent) {
       </div>
     </div>
 
+    <!-- 启用 / 禁用：真的在搬文件（复制模式下单个包就有几百 MB，批量更是几分钟），
+         和扫描进度共用那条悬空细条，只是取值来自 `mods://toggle` -->
+    <div v-if="toggleBusy" class="scan-slot">
+      <div
+        class="scan-bar"
+        role="progressbar"
+        :aria-valuenow="togglePercent"
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <i class="scan-bar-fill" :style="{ width: `${togglePercent}%` }" />
+      </div>
+    </div>
+
     <!-- 一个库都没有 -->
     <div v-if="!activeLibrary" class="empty big card fade-up">
       <div class="empty-mark"><Icon name="layers" :size="30" /></div>
@@ -1411,7 +1457,9 @@ function openBatchDelete(event: MouseEvent) {
         </template>
         <span v-if="priorityMode" class="sub-tip">
           <Icon name="arrowUp" :size="12" />
-          调整加载顺序：靠上的先加载{{ isGameLibrary ? "，会同步写入 addonlist.txt" : "，仅影响安装到游戏时的顺序" }}
+          调整加载顺序：靠上的先加载{{
+            isGameLibrary ? "，会同步写入 addonlist.txt" : "，已装进游戏的那批按这个顺序写进游戏 addonlist.txt"
+          }}
         </span>
         <button
           v-if="priorityMode"

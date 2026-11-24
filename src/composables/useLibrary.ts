@@ -15,6 +15,7 @@ import type {
   ServerFilters,
   Settings,
   SortKey,
+  ToggleReport,
 } from "@/types";
 import { DEFAULT_WORKSHOP_RELAY } from "@/types";
 import { useToast } from "./useToast";
@@ -77,6 +78,15 @@ const warnings = ref<string[]>([]);
 const scanning = ref(false);
 /** 扫描进度：`null` 表示没有在扫或还没收到第一帧 */
 const scanProgress = ref<{ done: number; total: number } | null>(null);
+/**
+ * 启用 / 禁用的进度。
+ *
+ * 自建库的一次开关是**真的在搬文件**（复制模式下几百 MB），光转个圈会被当成卡死；
+ * 批量启用几十个更是要几分钟，所以后端每处理完一个、每搬 1MB 都报一次。
+ */
+const toggleProgress = ref<{ done: number; total: number; bytesDone: number; bytesTotal: number } | null>(
+  null,
+);
 const initialized = ref(false);
 const firstLoad = ref(true);
 const busy = ref<Record<string, boolean>>({});
@@ -331,6 +341,7 @@ export function useLibrary() {
       setDebugTrace(debugMode.value);
       watchDebugWindow();
       watchScanProgress();
+      watchToggleProgress();
       appVersion.value = boot.appVersion;
       configPath.value = boot.configPath;
       initialized.value = true;
@@ -445,46 +456,78 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 把一次启停的结果落到界面上。
+   *
+   * 刻意**不整库重扫**：默认排序是「启用优先 + 标题」，一重扫整张表就会跳 ——
+   * 拨一个开关，行跑到顶上；批量启用更是把整个列表洗一遍。后端返回的
+   * `enabled` / `disabled` 是按磁盘真实情况算出来的（文件在不在 addons、
+   * addonlist 里是不是 "1"），所以直接照它改就够了。`revert` 是没成功的那几个
+   * 该退回的状态 —— 界面不能比磁盘更乐观。
+   */
+  function applyToggleReport(report: ToggleReport, revert: boolean) {
+    const mark = (file: string, on: boolean) => {
+      const row = mods.value.find((m) => m.fileName === file);
+      if (row) row.enabled = on;
+    };
+    for (const file of report.enabled) mark(file, true);
+    for (const file of report.disabled) mark(file, false);
+    for (const failure of report.failed) mark(failure.fileName, revert);
+  }
+
+  /**
+   * 单个开关 = 把这一条装进游戏 / 从游戏里撤掉。
+   *
+   * 不再只是改一个标记：启用会按设置的方式把文件放进 addons（就位的跳过、失败回退
+   * 复制），禁用会把 addons 里那份移进回收站；最后按库内顺序重写 addonlist。
+   */
   async function toggle(mod: ModEntry) {
     if (busy.value[mod.fileName] || !activeId.value) return;
     const next = !mod.enabled;
     busy.value = { ...busy.value, [mod.fileName]: true };
-    mod.enabled = next; // 乐观更新
+    mod.enabled = next; // 乐观更新，结果回来时按报告纠正
     try {
-      await api.setEnabled(activeId.value, mod.fileName, next);
-      const target = mods.value.find((m) => m.fileName === mod.fileName);
-      if (target) target.enabled = next;
-      toast.success(`已${next ? "启用" : "禁用"}「${displayTitle(mod)}」`);
+      const report = await api.setEnabledMany(activeId.value, [mod.fileName], next);
+      applyToggleReport(report, !next);
+      if (report.failed.length) {
+        toast.error(report.failed[0].message);
+      } else if (next && report.fallbackReason) {
+        toast.success(`已启用「${displayTitle(mod)}」（${report.fallbackReason}，已改用复制）`);
+      } else {
+        toast.success(`已${next ? "启用" : "禁用"}「${displayTitle(mod)}」`);
+      }
+      if (report.addonlistOk === false) {
+        toast.error(report.addonlistNote ?? "addonlist.txt 没写进去，游戏里的加载列表可能没变");
+      }
     } catch (err) {
-      mod.enabled = !next; // 回滚
+      mod.enabled = !next; // 整个请求都没成
       toast.error(toMessage(err));
     } finally {
       busy.value = { ...busy.value, [mod.fileName]: false };
+      toggleProgress.value = null;
     }
   }
 
   /**
-   * 整个合集启用 / 禁用：把合集里每个文件都设成同一个状态。
+   * 批量启用 / 禁用（合集全开全关、勾选批量、整库批量都走这里）。
    *
-   * 子项自己也能单独开关，这里是「全开 / 全关」的批量入口。不做「切一下所有」而是
-   * 明确地全部设成 `enabled`：中途失败也能停在「有一半开着」，再点一次能修正。
-   */
-  /**
-   * 整个合集一起启用 / 禁用。
+   * 一次 IPC 交给后端整批处理：文件只搬一遍、addonlist 只重写一次 ——
+   * 以前逐个发 N 次，每次都要把 addonlist 整份重写并备份一遍，勾 100 个就是 100 次。
    *
-   * 先把界面上的状态**一次性**翻过去，再逐个落盘。逐个 `await` 之后再改状态的话，
-   * 合集行会依次经过「已启用 → 部分启用 → 已禁用」，开关和那行字在两百毫秒里
-   * 连跳两下，看着就是在闪。失败的文件按原状态回滚（磁盘上是什么，界面就是什么）。
+   * 界面上的状态**一次性**翻过去（不然合集行会在两百毫秒里连跳两三下），
+   * 结果回来后再按真实情况把没成功的改回去。
    */
   async function setGroupEnabled(members: ModEntry[], enabled: boolean, scopeLabel = "合集内 ") {
     if (!activeId.value) return;
     const libraryId = activeId.value;
     const targets = members.filter((m) => m.enabled !== enabled);
     if (!targets.length) return;
+    if (!hasGame.value) {
+      toast.error("还没有设置游戏目录：启用 / 禁用要真的把文件放进游戏 addons，先到设置里选一次安装目录");
+      return;
+    }
 
-    const before = new Map<string, boolean>();
     for (const mod of targets) {
-      before.set(mod.fileName, mod.enabled);
       mod.enabled = enabled;
       const row = mods.value.find((m) => m.fileName === mod.fileName);
       if (row) row.enabled = enabled;
@@ -495,32 +538,42 @@ export function useLibrary() {
 
     let done = 0;
     let failure: string | null = null;
-    for (const mod of targets) {
-      try {
-        await api.setEnabled(libraryId, mod.fileName, enabled);
-        done += 1;
-      } catch (err) {
-        failure = toMessage(err);
-        break;
+    let fallback: string | null = null;
+    try {
+      const report = await api.setEnabledMany(
+        libraryId,
+        targets.map((mod) => mod.fileName),
+        enabled,
+      );
+      applyToggleReport(report, !enabled);
+      done = enabled ? report.enabled.length : report.disabled.length;
+      fallback = report.fallbackReason;
+      if (report.failed.length) {
+        failure = `${report.failed.length} 个没成功：${report.failed[0].message}`;
       }
-    }
-
-    // 没写成功的（含中途失败之后剩下的）退回原状态：界面不能比磁盘更乐观
-    if (done < targets.length) {
-      for (const mod of targets.slice(done)) {
-        const prev = before.get(mod.fileName) ?? !enabled;
-        mod.enabled = prev;
+      if (report.addonlistOk === false) {
+        toast.error(report.addonlistNote ?? "addonlist.txt 没写进去，游戏里的加载列表可能没变");
+      }
+    } catch (err) {
+      // 整批都没成：界面全部退回原状态
+      for (const mod of targets) {
+        mod.enabled = !enabled;
         const row = mods.value.find((m) => m.fileName === mod.fileName);
-        if (row) row.enabled = prev;
+        if (row) row.enabled = !enabled;
       }
+      failure = toMessage(err);
     }
 
     const cleared: Record<string, boolean> = {};
     for (const mod of targets) cleared[mod.fileName] = false;
     busy.value = { ...busy.value, ...cleared };
+    toggleProgress.value = null;
 
     if (failure) toast.error(failure);
-    if (done) toast.success(`已${enabled ? "启用" : "禁用"}${scopeLabel}${done} 个文件`);
+    if (done) {
+      const extra = fallback ? `（${fallback}，已改用复制）` : "";
+      toast.success(`已${enabled ? "启用" : "禁用"}${scopeLabel}${done} 个文件${extra}`);
+    }
   }
 
   async function installToGame(mod: ModEntry) {
@@ -1144,6 +1197,24 @@ export function useLibrary() {
    * 扫描进度：大库（几千个 MOD）首次扫描要十几秒，只有一句「扫描中…」会被
    * 当成卡死。后端每 1% 报一次，这里只留最新一条。
    */
+  /**
+   * 启用 / 禁用的进度。自建库的一次开关是在搬文件，批量更是要几分钟，
+   * 没有数字反馈就只能看着转圈猜。
+   */
+  function watchToggleProgress() {
+    if (!IS_TAURI) return;
+    void listen<{ done: number; total: number; bytesDone: number; bytesTotal: number }>(
+      "mods://toggle",
+      (event) => {
+        const { done, total, bytesDone, bytesTotal } = event.payload;
+        toggleProgress.value = { done, total, bytesDone, bytesTotal };
+        if (total > 0 && done >= total) toggleProgress.value = null;
+      },
+    ).catch(() => {
+      /* 事件通道不可用不影响开关本身 */
+    });
+  }
+
   function watchScanProgress() {
     if (!IS_TAURI) return;
     void listen<{ libraryId: string; done: number; total: number }>(
@@ -1460,6 +1531,7 @@ export function useLibrary() {
     warnings,
     scanning,
     scanProgress,
+    toggleProgress,
     initialized,
     firstLoad,
     lastScan,

@@ -119,8 +119,8 @@ onUnmounted(() => {
             <Icon name="info" :size="14" />
             <span>
               游戏自带的 <code class="mono">addons</code> 不能当 MOD 库用——那里只放游戏自己的内容。
-              这个库里存 MOD 原件，启用状态单独记；想让某几个生效，在 mod 详情里点「安装到游戏」，
-              再链接进 addons。
+              这个库里存 MOD 原件；列表里的开关直接对应游戏 addons 的真实状态：
+              启用就链接（或复制）进去并写上 addonlist.txt，禁用再撤掉。
             </span>
           </div>
         </div>
