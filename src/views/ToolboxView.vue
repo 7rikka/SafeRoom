@@ -8,6 +8,7 @@ import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
+import { ask } from "@/composables/useConfirm";
 import { SERVER_REGIONS } from "@/regions";
 import { CAMPAIGNS, normalizeMapName, officialMapOf } from "@/l4d2-maps";
 import { TOOLBOX_TABS } from "@/nav";
@@ -76,6 +77,7 @@ watch(
 );
 
 onMounted(async () => {
+  window.addEventListener("keydown", onDragKeydown);
   void initDownloads();
   void loadPlan();
 
@@ -118,13 +120,13 @@ watch(
 
 /* ===================== 喷漆 ===================== */
 
-const SPRAY = reactive({
+/** 喷漆设置的出厂值：重置按钮和首次初始化都用它，避免两处默认值各写一份 */
+const SPRAY_DEFAULTS = {
   name: "my_spray",
   title: "我的喷漆",
   author: "",
   width: 256,
   height: 256,
-  /// VTF 文件格式版本：7.2（默认，所有引擎分支都吃）/ 7.3 / 7.4（Source 2013+）
   version: "7.2" as "7.2" | "7.3" | "7.4",
   format: "dxt5",
   mipmaps: true,
@@ -132,19 +134,22 @@ const SPRAY = reactive({
   translucent: true,
   ignoreZ: false,
   fit: "cover" as "cover" | "contain" | "stretch",
-  /// 生成封面 addonimage.jpg（进 VPK 根目录，MOD 卡片和游戏 addons 列表都读它）
   cover: true,
-  /// 生成材质 .vmt（关掉只出 .vtf：适合手写 VMT 或复用已有材质，游戏不会自己加载）
   vmt: true,
-  /// 输出方式：vpk = 打成 mod 进库；files = 只写 VTF + VMT 两个文件
   output: "vpk" as "vpk" | "files",
-  /// 打成 VPK 时的落点：library = 进库（写元数据）；folder = 只导出到指定目录，不进库
   vpkTarget: "library" as "library" | "folder",
-  /// 导出目录（绝对路径），files 模式与 vpk+folder 共用
   outDir: "",
-  libraryId: "" as string,
+  libraryId: "",
   fileName: "",
-});
+};
+const SPRAY = reactive({ ...SPRAY_DEFAULTS });
+
+/**
+ * 本次制作是单张还是多张。
+ * 单张模式不显示列表（只有一张，列表是多余的），多张模式才列出、排序、逐张命名。
+ * 两种模式共用同一份 sprayItems 数据，切模式不会丢图。
+ */
+const sprayBatch = ref(false);
 
 /* ---------- 喷漆设置持久化 ---------- */
 
@@ -398,10 +403,25 @@ function uniqueSprayName(base: string, selfId = 0): string {
   return cand;
 }
 
-/** 行内校验：空名 / 重名，返回错误文案（空串表示没问题） */
+/** 贴图名输入框失焦：清洗成合法名；纯中文等清洗后为空时按序号补一个，别把非法名留回去 */
+function onNameBlur(it: SprayItem) {
+  const cleaned = sprayNameOf(it.name);
+  if (cleaned) {
+    it.name = cleaned;
+  } else if (it.name.trim()) {
+    it.name = `spray_${it.id}`;
+  }
+}
+
+/** 行内校验：空名 / 中文或非法字符 / 重名，返回错误文案（空串表示没问题） */
 function itemNameError(it: SprayItem): string {
-  const name = sprayNameOf(it.name);
-  if (!name) return "贴图名不能为空";
+  const raw = it.name.trim();
+  if (!raw) return "贴图名不能为空";
+  // Source 引擎的贴图文件名只认 ASCII：中文会被后端清洗成下划线甚至整段丢掉，
+  // 所以在行内就挡下来，并把原因说清楚，别等打包时才报一个含糊的错。
+  if (/[^\x20-\x7E]/.test(raw)) return "VTF 文件名不能用中文，只能用英文、数字、下划线";
+  const name = sprayNameOf(raw);
+  if (!name) return "贴图名只能用英文、数字、下划线或连字符";
   const dup = sprayItems.value.some(
     (o) => o.id !== it.id && sprayNameOf(o.name) === name,
   );
@@ -575,15 +595,6 @@ function moveItem(index: number, delta: number) {
   void loadPlan();
 }
 
-/** 拖拽排序：把 from 挪到 to */
-function moveItemTo(from: number, to: number) {
-  const list = sprayItems.value;
-  if (from === to || from < 0 || from >= list.length || to < 0 || to >= list.length) return;
-  const [it] = list.splice(from, 1);
-  list.splice(to, 0, it);
-  void loadPlan();
-}
-
 function removeItem(id: number) {
   const index = sprayItems.value.findIndex((i) => i.id === id);
   if (index < 0) return;
@@ -609,28 +620,132 @@ async function clearItems() {
   await loadPlan();
 }
 
-/* 拖拽排序状态：拖动中的行下标 + 当前悬停的行下标 */
-const dragFromIndex = ref(-1);
-const dragOverIndex = ref(-1);
+/**
+ * 重置整个喷漆工作区：清空图片与暂存、把设置恢复出厂值。
+ * 会弹二次确认——重置不可撤销，别让误点把调好的一套参数清掉。
+ */
+async function resetSprayWorkspace() {
+  const ok = await ask({
+    title: "重置喷漆工作区？",
+    message: "会清空当前所有图片和列表，并把尺寸、格式、输出方式等设置恢复为默认值。",
+    detail: "图片只存在内存里，重置后需要重新选择；本机已保存的设置也会一并覆盖。此操作不可撤销。",
+    confirmText: "重置",
+    danger: true,
+  });
+  if (!ok) return;
 
-function onRowDragStart(index: number, e: DragEvent) {
-  dragFromIndex.value = index;
-  if (e.dataTransfer) {
-    e.dataTransfer.effectAllowed = "move";
-    // Firefox 不 setData 就不给拖
-    e.dataTransfer.setData("text/plain", String(index));
+  await clearItems();
+  Object.assign(SPRAY, SPRAY_DEFAULTS);
+  sprayBatch.value = false;
+  frameRate.value = 5;
+  rateDirty.value = false;
+  buildProgress.value = "";
+  await loadPlan();
+  toast.success("喷漆工作区已重置");
+}
+
+/* ---------------- 拖拽排序（手写指针拖拽） ----------------
+ *
+ * 为什么不用 HTML5 drag：窗口开着 Tauri 的原生文件拖放（dragDropEnabled: true），
+ * Windows 上它会把 WebView2 的 drop target 换成只认 CF_HDROP 的那个，页面里的
+ * dragstart 照常触发，但 dragover / drop 永远不会来 —— 一路红色禁止图标，拖不动。
+ * 指针事件不走那套 OLE 通道，所以这里自己算「拖到哪一行、前半还是后半」。
+ */
+const dragFromIndex = ref<number | null>(null);
+const dragOverIndex = ref<number | null>(null);
+/** 落在目标行的前半还是后半 */
+const dropSide = ref<"before" | "after">("before");
+/** 刚挪动的那一行，用来播落位闪烁 */
+const movedIndex = ref<number | null>(null);
+let movedTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 越过阈值才算真的在拖（否则点一下手柄也会挪） */
+const draggingRow = ref(false);
+const DRAG_THRESHOLD = 5;
+let press: { index: number; x: number; y: number; pointerId: number } | null = null;
+let pressEl: HTMLElement | null = null;
+
+function flashRow(index: number) {
+  movedIndex.value = null;
+  void nextTick(() => {
+    movedIndex.value = index;
+    clearTimeout(movedTimer);
+    movedTimer = setTimeout(() => {
+      if (movedIndex.value === index) movedIndex.value = null;
+    }, 560);
+  });
+}
+
+function onRowPointerDown(index: number, e: PointerEvent) {
+  if (e.button !== 0) return;
+  const target = e.target as HTMLElement | null;
+  // 行里的按钮 / 输入框照旧走自己的点击，别被拖拽接管
+  if (target?.closest("button, input, a, textarea, select, label")) return;
+  press = { index, x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+  pressEl = e.currentTarget as HTMLElement;
+}
+
+function releasePress() {
+  if (press && pressEl?.hasPointerCapture?.(press.pointerId)) {
+    pressEl.releasePointerCapture(press.pointerId);
   }
+  press = null;
+  pressEl = null;
+  draggingRow.value = false;
+  dragFromIndex.value = null;
+  dragOverIndex.value = null;
+  document.body.classList.remove("row-dragging");
 }
 
-function onRowDragEnd() {
-  dragFromIndex.value = -1;
-  dragOverIndex.value = -1;
+function onRowPointerMove(e: PointerEvent) {
+  if (!press) return;
+  if (!draggingRow.value) {
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) < DRAG_THRESHOLD) return;
+    draggingRow.value = true;
+    dragFromIndex.value = press.index;
+    pressEl?.setPointerCapture?.(press.pointerId);
+    document.body.classList.add("row-dragging");
+    window.getSelection()?.removeAllRanges();
+  }
+  // 捕获之后事件都回到源行，目标行只能靠坐标反查
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  const rowEl = under?.closest<HTMLElement>(".spray-row[data-row-index]");
+  if (!rowEl) {
+    dragOverIndex.value = null;
+    return;
+  }
+  const index = Number(rowEl.dataset.rowIndex);
+  if (index === dragFromIndex.value) {
+    dragOverIndex.value = null;
+    return;
+  }
+  dragOverIndex.value = index;
+  const rect = rowEl.getBoundingClientRect();
+  dropSide.value = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
 }
 
-function onRowDrop(index: number) {
-  const from = dragFromIndex.value;
-  onRowDragEnd();
-  if (from >= 0) moveItemTo(from, index);
+function onRowPointerUp(e: PointerEvent) {
+  const target = dragOverIndex.value;
+  const side = dropSide.value;
+  const from = press?.index ?? null;
+  const started = draggingRow.value;
+  releasePress();
+  if (!started || from === null || target === null || from === target) return;
+  e.preventDefault();
+  const list = sprayItems.value.slice();
+  const [moved] = list.splice(from, 1);
+  // 抽走源行后，目标在它后面就左移一位；再按落点前半/后半决定插到目标前还是后
+  const at = target > from ? target - 1 : target;
+  const insertAt = side === "after" ? at + 1 : at;
+  list.splice(insertAt, 0, moved);
+  if (list.every((it, i) => it.id === sprayItems.value[i].id)) return;
+  sprayItems.value = list;
+  flashRow(insertAt);
+  void loadPlan();
+}
+
+function onDragKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && draggingRow.value) releasePress();
 }
 
 /**
@@ -644,14 +759,24 @@ async function addFiles(files: File[]) {
     toast.error("这些文件里没有图片，喷漆只支持 PNG / JPG / WebP / GIF / BMP");
     return;
   }
-  const room = MAX_SPRAY_ITEMS - sprayItems.value.length;
+  // 单张模式：只保留最后选的那张（多选时提示），先清掉旧图再走同一套建条目流程
+  if (!sprayBatch.value && sprayItems.value.length) {
+    await clearItems();
+  }
+  const limit = sprayBatch.value ? MAX_SPRAY_ITEMS : 1;
+  const room = limit - sprayItems.value.length;
   if (room <= 0) {
     toast.error(`一个包最多 ${MAX_SPRAY_ITEMS} 张喷漆，先删掉几张再加`);
     return;
   }
-  const take = images.slice(0, room);
+  // 多张取最前 room 张；单张只留最后选的那张（跟文件对话框里最后点中的一致）
+  const take = sprayBatch.value ? images.slice(0, room) : images.slice(-1);
   if (take.length < images.length) {
-    toast.info(`最多 ${MAX_SPRAY_ITEMS} 张，多出来的 ${images.length - take.length} 张没有加进来`);
+    toast.info(
+      sprayBatch.value
+        ? `最多 ${MAX_SPRAY_ITEMS} 张，多出来的 ${images.length - take.length} 张没有加进来`
+        : "单个喷漆只取最后选的这张",
+    );
   }
   const wasEmpty = sprayItems.value.length === 0;
 
@@ -1371,6 +1496,9 @@ watch(
 
 /** 关掉工具箱时如果还有半成品暂存，顺手清掉 */
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onDragKeydown);
+  document.body.classList.remove("row-dragging");
+  clearTimeout(movedTimer);
   if (!spraySession.value) return;
   const session = spraySession.value;
   spraySession.value = "";
@@ -2980,6 +3108,39 @@ function copyXhairAutoexec() {
             <div class="panel-head">
               <h2>喷漆列表</h2>
               <div class="head-actions">
+                <button class="btn btn-ghost btn-sm" title="重置整个工作区" @click="resetSprayWorkspace">
+                  <Icon name="refresh" :size="13" /> 重置
+                </button>
+              </div>
+            </div>
+
+            <!-- 单张 / 多张模式：多张才显示下面的列表 -->
+            <div class="spray-mode">
+              <button
+                class="seg-btn"
+                :class="{ active: !sprayBatch }"
+                @click="sprayBatch = false"
+              >
+                单个喷漆
+              </button>
+              <button
+                class="seg-btn"
+                :class="{ active: sprayBatch }"
+                @click="sprayBatch = true"
+              >
+                多个喷漆（打包）
+              </button>
+            </div>
+            <p class="hint spray-mode-hint">
+              {{
+                sprayBatch
+                  ? `一次打包最多 ${MAX_SPRAY_ITEMS} 张，列表顺序就是游戏喷漆菜单里的顺序。`
+                  : "本次只做一个喷漆；再选图会替换当前这张。想一次打包多张请切到「多个喷漆」。"
+              }}
+            </p>
+
+            <template v-if="sprayBatch">
+              <div class="spray-list-bar">
                 <span class="chip mono">{{ sprayItems.length }} / {{ MAX_SPRAY_ITEMS }} 张</span>
                 <button class="btn btn-ghost btn-sm" @click="onPickFile">
                   <Icon name="plus" :size="13" /> 添加图片
@@ -2993,28 +3154,29 @@ function copyXhairAutoexec() {
                   清空
                 </button>
               </div>
-            </div>
+            </template>
 
-            <ul v-if="sprayItems.length" class="spray-list">
+            <TransitionGroup v-if="sprayBatch && sprayItems.length" name="rows" tag="ul" class="spray-list">
               <li
                 v-for="(it, i) in sprayItems"
                 :key="it.id"
+                :data-row-index="i"
                 class="spray-row"
-                :class="{ active: it.id === activeSprayId, over: dragOverIndex === i }"
+                :class="{
+                  active: it.id === activeSprayId,
+                  dragging: dragFromIndex === i,
+                  'drop-target': dragOverIndex === i,
+                  'drop-after': dragOverIndex === i && dropSide === 'after',
+                  'just-moved': movedIndex === i,
+                }"
                 @click="selectItem(it.id)"
-                @dragover.prevent="dragOverIndex = i"
-                @dragleave="dragOverIndex === i && (dragOverIndex = -1)"
-                @drop.prevent="onRowDrop(i)"
+                @pointerdown="onRowPointerDown(i, $event)"
+                @pointermove="onRowPointerMove"
+                @pointerup="onRowPointerUp"
+                @pointercancel="releasePress"
               >
                 <span class="row-index mono">{{ i + 1 }}</span>
-                <span
-                  class="drag-handle"
-                  draggable="true"
-                  title="按住拖动调整顺序"
-                  @dragstart="onRowDragStart(i, $event)"
-                  @dragend="onRowDragEnd"
-                  @click.stop
-                >
+                <span class="drag-handle" title="按住拖动调整顺序" @click.stop>
                   ⠿
                 </span>
                 <img v-if="it.thumb" class="row-thumb" :src="it.thumb" alt="" />
@@ -3038,7 +3200,7 @@ function copyXhairAutoexec() {
                       spellcheck="false"
                       @input="it.nameTouched = true"
                       @click.stop
-                      @blur="it.name = sprayNameOf(it.name) || it.name"
+                      @blur="onNameBlur(it)"
                     />
                     <span class="faint mono">.vtf</span>
                   </div>
@@ -3057,16 +3219,16 @@ function copyXhairAutoexec() {
 
                 <div class="row-actions">
                   <button
+                    v-if="i > 0"
                     class="icon-btn"
-                    :disabled="i === 0"
                     title="上移"
                     @click.stop="moveItem(i, -1)"
                   >
                     <Icon name="arrowUp" :size="13" />
                   </button>
                   <button
+                    v-if="i < sprayItems.length - 1"
                     class="icon-btn"
-                    :disabled="i === sprayItems.length - 1"
                     title="下移"
                     @click.stop="moveItem(i, 1)"
                   >
@@ -3081,8 +3243,8 @@ function copyXhairAutoexec() {
                   </button>
                 </div>
               </li>
-            </ul>
-            <div v-else class="spray-list-empty">
+            </TransitionGroup>
+            <div v-else-if="sprayBatch" class="spray-list-empty">
               <Icon name="image" :size="20" />
               <p>还没加图片</p>
               <span class="faint">
@@ -3541,36 +3703,37 @@ function copyXhairAutoexec() {
             <ToggleSwitch :model-value="SPRAY.vmt" @update:model-value="SPRAY.vmt = $event" />
           </div>
 
-          <p v-if="!SPRAY.vmt" class="warn-note">
-            没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。
-            只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。
-          </p>
-
-          <!-- VMT 相关选项：都写进 .vmt，关掉「生成材质 VMT」这组就没有落点了 -->
-          <div v-if="SPRAY.vmt" class="subpanel">
-            <div class="subpanel-head">
-              <strong>VMT 相关设置</strong>
-              <span class="faint">写进材质参数</span>
-            </div>
-
-            <div class="switch-row">
-              <div>
-                <strong>半透明</strong>
-                <i>写入 $translucent / $vertexalpha</i>
+          <!-- 开关下面两块内容互斥：开→VMT 设置，关→警告。用 Transition 做收起/展开 -->
+          <Transition name="fold" mode="out-in">
+            <div v-if="SPRAY.vmt" key="vmt-on" class="subpanel">
+              <div class="subpanel-head">
+                <strong>VMT 相关设置</strong>
+                <span class="faint">写进材质参数</span>
               </div>
-              <ToggleSwitch
-                :model-value="SPRAY.translucent"
-                @update:model-value="SPRAY.translucent = $event"
-              />
-            </div>
-            <div class="switch-row">
-              <div>
-                <strong>穿透显示</strong>
-                <i>加 $ignorez，隔墙也能看到</i>
+
+              <div class="switch-row">
+                <div>
+                  <strong>半透明</strong>
+                  <i>写入 $translucent / $vertexalpha</i>
+                </div>
+                <ToggleSwitch
+                  :model-value="SPRAY.translucent"
+                  @update:model-value="SPRAY.translucent = $event"
+                />
               </div>
-              <ToggleSwitch :model-value="SPRAY.ignoreZ" @update:model-value="SPRAY.ignoreZ = $event" />
+              <div class="switch-row">
+                <div>
+                  <strong>穿透显示</strong>
+                  <i>加 $ignorez，隔墙也能看到</i>
+                </div>
+                <ToggleSwitch :model-value="SPRAY.ignoreZ" @update:model-value="SPRAY.ignoreZ = $event" />
+              </div>
             </div>
-          </div>
+            <p v-else key="vmt-off" class="warn-note">
+              没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。
+              只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。
+            </p>
+          </Transition>
 
           <div class="field">
             <label class="label">输出方式</label>
@@ -4560,6 +4723,33 @@ function copyXhairAutoexec() {
 
 /* ---------- 喷漆列表（多张打包） ---------- */
 
+/* 单张 / 多张模式切换 */
+.spray-mode {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+
+.spray-mode .seg-btn {
+  padding: 5px 12px;
+  font-size: 12px;
+}
+
+.spray-mode-hint {
+  margin: 0 0 12px;
+}
+
+.spray-list-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+
 .spray-list {
   list-style: none;
   margin: 0;
@@ -4572,6 +4762,7 @@ function copyXhairAutoexec() {
 }
 
 .spray-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4579,8 +4770,9 @@ function copyXhairAutoexec() {
   border: 1px solid var(--border);
   border-radius: 9px;
   background: var(--panel-2);
-  cursor: pointer;
-  transition: border-color 0.12s ease, background 0.12s ease;
+  cursor: grab;
+  user-select: none;
+  transition: border-color 0.12s ease, background 0.12s ease, transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
 .spray-row:hover {
@@ -4592,9 +4784,67 @@ function copyXhairAutoexec() {
   background: var(--accent-soft, var(--panel-2));
 }
 
-/* 拖动时经过的那一行：给一条上边线，指明会插到它上面 */
-.spray-row.over {
-  box-shadow: inset 0 2px 0 0 var(--accent);
+/* 拖动中的源行：半透明 */
+.spray-row.dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}
+
+/* 拖拽期间全窗口一个手势，别在别的行/按钮上闪回文字光标 */
+:global(body.row-dragging),
+:global(body.row-dragging *) {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+/* 目标行：强调描边 */
+.spray-row.drop-target {
+  border-color: var(--accent-line, var(--accent));
+  box-shadow: 0 0 0 1px var(--accent-line, var(--accent)) inset;
+}
+
+/* 插入指示线：前半画上沿、后半画下沿。画在行内侧，免得被列表的 overflow 裁掉 */
+.spray-row.drop-target::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 0;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent-line, var(--accent));
+  pointer-events: none;
+}
+
+.spray-row.drop-target.drop-after::after {
+  top: auto;
+  bottom: 0;
+}
+
+/* 换位动画：TransitionGroup 的 FLIP，让两行滑过去而不是瞬移 */
+.rows-move {
+  transition: transform 0.26s cubic-bezier(0.22, 0.68, 0.35, 1);
+}
+
+/* 落位反馈：被挪的那行底色亮一下 */
+.spray-row.just-moved {
+  animation: spray-row-land 0.55s ease-out;
+}
+
+@keyframes spray-row-land {
+  0% { background: var(--accent-soft); }
+  100% { background: var(--panel-2); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rows-move,
+  .spray-row {
+    transition: none;
+  }
+  .spray-row.just-moved {
+    animation: none;
+  }
 }
 
 .row-index {
@@ -5181,6 +5431,31 @@ function copyXhairAutoexec() {
 .subpanel .field:last-child,
 .subpanel .switch-row:last-child {
   margin-bottom: 0;
+}
+
+/* VMT 开关下面的收起 / 展开：淡入 + 轻微下滑，两个状态之间平滑过渡 */
+.fold-enter-active,
+.fold-leave-active {
+  transition:
+    opacity 0.18s ease,
+    transform 0.2s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.fold-enter-from {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+
+.fold-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fold-enter-active,
+  .fold-leave-active {
+    transition: none;
+  }
 }
 
 .mip-grid {

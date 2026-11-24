@@ -1,55 +1,33 @@
 import { readonly, ref } from "vue";
 
 /**
- * 界面动画总开关（设置 → 外观 → 界面过渡动画）。
+ * 界面动画是否可用。
  *
- * 关掉之后 `<html>` 挂 `no-motion`，global.css 把全站的 transition / animation
- * 压到 0.01ms（不是 0：`transitionend` 还得照常触发，否则 Vue 的 `<Transition>`
- * 会等不到结束事件、把元素卡在过渡态）。主题切换的色幕是 JS 驱动的，另外判断。
+ * 原先设置里有「界面过渡动画」开关，后来去掉了：动画统一开着，
+ * 唯一还会关掉它的是系统的「减少动态效果」（prefers-reduced-motion）。
  *
- * 存在 localStorage 而不是 settings.json：它和皮肤一样纯属这台机器的观感偏好，
- * 不值得为它加一趟 IPC 往返。
+ * 保留这个 composable 是因为很多地方要问「现在能不能播」——切页 `<Transition>`
+ * 的 :css、主题色幕、列表滚动的 smooth、抽屉动画都读这里，
+ * 所以对外接口不变，只是 enabled 恒为 true。
  */
-export const MOTION_STORAGE_KEY = "l4d2.motion";
+const enabled = ref(true);
 
-function read(): boolean {
-  try {
-    return localStorage.getItem(MOTION_STORAGE_KEY) !== "off";
-  } catch {
-    return true;
-  }
-}
-
-const enabled = ref(read());
-
-/** 只动 DOM，不碰存储（启动时用） */
-function apply() {
-  document.documentElement.classList.toggle("no-motion", !enabled.value);
-}
-
-export function setMotion(next: boolean) {
-  enabled.value = next;
-  try {
-    localStorage.setItem(MOTION_STORAGE_KEY, next ? "on" : "off");
-  } catch {
-    /* 隐私模式禁用存储时忽略 */
-  }
-  apply();
+/** 兼容旧调用：设置项已移除，这里不再改状态 */
+export function setMotion(_next: boolean) {
+  void _next;
 }
 
 /**
- * 现在能不能播动画：用户开关放行 **且** 系统没要求减少动态效果。
+ * 现在能不能播动画：只看系统有没有要求减少动态效果。
  * 主题色幕、以及需要 JS 决定「播不播」的地方都问这里。
  */
 export function motionAllowed(): boolean {
-  if (!enabled.value) return false;
   return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-/** 启动时调用一次，把持久化的偏好写进 DOM */
+/** 保留空实现，main.ts 启动仍会调用 */
 export function initMotion() {
-  enabled.value = read();
-  apply();
+  document.documentElement.classList.remove("no-motion");
 }
 
 export function useMotion() {

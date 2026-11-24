@@ -209,7 +209,7 @@ const LANGUAGES = [
 ];
 
 const { theme, setTheme } = useTheme();
-const { motion, setMotion } = useMotion();
+const { motion } = useMotion();
 
 /* ---------- 分区快速跳转 ---------- */
 
@@ -1307,19 +1307,6 @@ async function onLaunchGame() {
             <p class="note">
               整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
             </p>
-          </div>
-
-          <div class="field">
-            <div class="switch-line">
-              <div>
-                <strong>界面过渡动画</strong>
-                <p class="note">
-                  切页淡入、深浅色圆形扩散、侧栏选中块平移这些效果。关掉后界面切换瞬间完成，
-                  长列表上手感也更利落。
-                </p>
-              </div>
-              <ToggleSwitch :model-value="motion" @update:model-value="setMotion" />
-            </div>
           </div>
 
           <div class="field">
