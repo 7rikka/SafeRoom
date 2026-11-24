@@ -28,6 +28,7 @@ import type {
   GroupsFile,
   ImportReport,
   InstallMode,
+  InstallProbe,
   InstallResult,
   LaunchReport,
   LibraryPayload,
@@ -272,6 +273,7 @@ const COMMAND_ZH: Record<string, string> = {
   game_launch: "启动游戏",
   game_set_dir: "设置游戏目录",
   install_mode_set: "设置安装方式",
+  install_probe: "检查推送方式",
   library_activate: "切换库",
   library_create: "新建库",
   library_list: "读取库列表",
@@ -698,6 +700,20 @@ export const api = {
   setInstallMode: (mode: InstallMode) =>
     call<InstallMode>("install_mode_set", { mode }, () => mockApi.setInstallMode(mode)),
 
+  /** 推送前预检：探测当前库到游戏 addons 之间各安装方式能不能用 */
+  installProbe: (libraryId: string | null | undefined) =>
+    call<InstallProbe>("install_probe", { libraryId: libraryId ?? null }, async () => ({
+      configured: "hardlink",
+      hardlinkOk: false,
+      symlinkOk: false,
+      copyOk: true,
+      reasons: {
+        hardlink: "跨卷或权限不足（mock）",
+        symlink: "需要管理员或开发者模式（mock）",
+      },
+      recommended: "copy",
+    })),
+
   reveal: (libraryId: string, fileName: string) =>
     call<void>("mod_reveal", { libraryId, fileName }, () => mockApi.reveal()),
 
@@ -1105,10 +1121,16 @@ export const api = {
    * 推送进度通过 `list://push` 事件流式回报，所以调用方要先把进度对话框
    * 画出来再等结果——不能像普通命令那样只看返回值。
    */
-  listApplyPush: (libraryId: string | null | undefined, id: string, install: boolean) =>
+  listApplyPush: (
+    libraryId: string | null | undefined,
+    id: string,
+    install: boolean,
+    /** 预检后用户确认改用的方式；不传则用设置里的方式 */
+    mode?: InstallMode,
+  ) =>
     call<ApplyListResult>(
       "list_apply_push",
-      { libraryId: libraryId ?? null, id, install },
+      { libraryId: libraryId ?? null, id, install, mode: mode ?? null },
       async () => ({
         name: "演示清单",
         enabled: 3,

@@ -558,6 +558,190 @@ pub fn activate(settings: &mut Settings, id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// 推送方式探测结果：当前环境里每种「安装到游戏」的方式能不能用。
+///
+/// 前端在应用清单推送前调一次，用来在真正动手之前告诉用户「设置里选的硬链接
+/// 跨卷用不了，建议改成复制」，而不是等几百个文件逐个回退完再甩一屏警告。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallProbe {
+    /// 设置里当前选的方式（copy / hardlink / symlink）
+    pub configured: String,
+    /// 硬链接能不能用（源库与目标 addons 同卷）
+    pub hardlink_ok: bool,
+    /// 符号链接「可以尝试」（子程序在）。**不代表一定能建**：没权限时得等真推送
+    /// 才知道，预检不试建，也不该在弹窗之前申请授权。
+    pub symlink_ok: bool,
+    /// 复制永远可用，留这个字段是为了让前端别写死三种
+    pub copy_ok: bool,
+    /// 每种方式不可用的原因（能用的方式没有这一项）
+    pub reasons: std::collections::BTreeMap<String, String>,
+    /// 推荐改用哪种方式：设置里选的可用就按它；不可用则在软连接、硬链接里挑一个
+    /// 真能用的（软连接优先——能跨盘且不占额外空间）；都不行才退到复制
+    pub recommended: String,
+}
+
+/// 探测三种安装方式在当前「库 → 游戏 addons」之间能不能真的用。
+///
+/// 不做盘符字符串比较那样的小聪明：硬链接能不能建只有真去 `hard_link` 一次才知道
+/// （挂载点、网络盘、大小写都可能是坑）。做法是建一个隐藏的临时源文件，
+/// 分别试着硬链/软链到游戏 addons，成功就当场删掉，全程不留垃圾。
+///
+/// **只真测硬链接**（建一次再删），软链接只确认子程序在不在、不做试建：
+/// 试建要么可能撞上权限提示、要么在用户还没选之前就动了文件系统。
+/// 硬链接必须实测——跨卷只有真去 `hard_link` 一次才知道。
+/// 预检要能安静地跑完：不拉起任何外部程序，也不求任何授权。
+///
+/// 游戏库（本身就是 addons）或没配游戏目录时不需要推送，直接标记三种都可用，
+/// 免得前端为一次不存在的推送弹确认框。
+pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> InstallProbe {
+    let configured = settings.install_mode().as_str().to_string();
+    let mut reasons = std::collections::BTreeMap::new();
+    let mut hardlink_ok = false;
+    let mut symlink_ok = false;
+
+    let game_dir = match settings.game_dir.as_deref() {
+        Some(dir) if !ctx.is_game() => PathBuf::from(dir),
+        _ => {
+            return InstallProbe {
+                recommended: configured.clone(),
+                configured,
+                hardlink_ok: true,
+                symlink_ok: true,
+                copy_ok: true,
+                reasons,
+            }
+        }
+    };
+
+    let loc = locator::validate(&game_dir);
+    let addons = match loc {
+        Some(loc) => PathBuf::from(&loc.addons_dir),
+        None => {
+            reasons.insert("game".to_string(), "游戏目录已失效，请重新设置".to_string());
+            return InstallProbe {
+                configured,
+                hardlink_ok: false,
+                symlink_ok: false,
+                copy_ok: false,
+                reasons,
+                recommended: "copy".to_string(),
+            };
+        }
+    };
+
+    if let Err(err) = std::fs::create_dir_all(&addons) {
+        reasons.insert("game".to_string(), format!("游戏 addons 目录不可用：{err}"));
+        return InstallProbe {
+            configured,
+            hardlink_ok: false,
+            symlink_ok: false,
+            copy_ok: false,
+            reasons,
+            recommended: "copy".to_string(),
+        };
+    }
+
+    // 隐藏文件开头带点：addons 扫描和清单都会跳过，探测中途被扫到也不会被当成 MOD
+    let stamp = now_millis();
+    let pid = std::process::id();
+    let src = ctx.mods_dir.join(format!(".saferoom_probe_src_{pid}_{stamp}"));
+    let hard_dst = addons.join(format!(".saferoom_probe_hard_{pid}_{stamp}"));
+
+    if let Err(err) = std::fs::write(&src, b"saferoom install probe") {
+        reasons.insert("game".to_string(), format!("无法在库目录建探测文件：{err}"));
+        return InstallProbe {
+            configured,
+            hardlink_ok: false,
+            symlink_ok: false,
+            copy_ok: false,
+            reasons,
+            recommended: "copy".to_string(),
+        };
+    }
+
+    // 硬链接：跨卷会直接报错，这里最真实
+    match std::fs::hard_link(&src, &hard_dst) {
+        Ok(()) => {
+            hardlink_ok = true;
+            let _ = std::fs::remove_file(&hard_dst);
+        }
+        Err(err) => {
+            reasons.insert("hardlink".to_string(), hardlink_reason(&err));
+        }
+    }
+
+    // 软链接**不做可用性探测**。真建一次要么可能撞上权限、要么在用户还没决定之前
+    // 就动了文件系统——都不该发生在「弹窗之前」。这里只确认子程序在不在（纯读），
+    // 到底能不能建，交给用户选定后的那次推送本身：失败时后端会按文件回退，并在
+    // 结果里说清楚。
+    if crate::link_helper::helper_path().is_some() {
+        symlink_ok = true;
+    } else {
+        reasons.insert(
+            "symlink".to_string(),
+            "软链接子程序缺失（程序目录里没有 SafeRoomLink），请重新安装".to_string(),
+        );
+    }
+
+    // 收尾：源文件一定要删掉；万一某个目标链接没删掉也补一刀
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&hard_dst);
+
+    let configured_ok = match configured.as_str() {
+        "hardlink" => hardlink_ok,
+        "symlink" => symlink_ok,
+        _ => true, // copy 永远可用
+    };
+    let recommended = pick_recommended(&configured, configured_ok, hardlink_ok, symlink_ok);
+
+    InstallProbe {
+        configured,
+        hardlink_ok,
+        symlink_ok,
+        copy_ok: true,
+        reasons,
+        recommended,
+    }
+}
+
+/// 设置的方式不可用时推荐哪一种。
+///
+/// 软连接排在硬链接前面：硬链接跨卷天生失败，而软连接既能跨盘、又不占额外空间，
+/// 正是「同盘才行的硬链接用不了」时最该给的替代。两个都不行才退到复制。
+fn pick_recommended(
+    configured: &str,
+    configured_ok: bool,
+    hardlink_ok: bool,
+    symlink_ok: bool,
+) -> String {
+    if configured_ok {
+        return configured.to_string();
+    }
+    if symlink_ok {
+        return "symlink".to_string();
+    }
+    if hardlink_ok {
+        return "hardlink".to_string();
+    }
+    "copy".to_string()
+}
+
+/// 硬链接失败的人话原因。
+///
+/// `ERROR_NOT_SAME_DEVICE (17)` 是最常见的：库在 D 盘、游戏在 C 盘，硬链接天生
+/// 跨不过去。直接把系统原文「系统无法将文件移动到不同的磁盘驱动器」摆给用户，
+/// 看着像程序出了故障；其实它只是「这种链接方式做不到」。
+fn hardlink_reason(err: &std::io::Error) -> String {
+    #[cfg(windows)]
+    {
+        if err.raw_os_error() == Some(17) {
+            return "跨盘（库和游戏 addons 不在同一个磁盘），硬链接天生跨不过去".to_string();
+        }
+    }
+    format!("权限不足或文件系统不支持（{err}）")
+}
+
 /// 安装结果：实际用了哪种方式，有没有因为不支持而回退。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1489,5 +1673,80 @@ mod tests {
 
         remove(&mut settings, "mine").unwrap();
         assert_eq!(settings.active_library_id, None);
+    }
+
+    #[test]
+    fn probe_same_volume_hardlink_ok_and_leaves_no_temp_files() {
+        let (dir, addons, mut settings, ctx) = fake_library("probe_same");
+        settings.install_mode = "hardlink".to_string();
+        // 两处各放一个无关文件，用来数探测前后的目录项
+        std::fs::write(ctx.mods_dir.join("real.vpk"), b"x").unwrap();
+        std::fs::write(addons.join("keep.vpk"), b"y").unwrap();
+
+        let probe = probe_install_modes(&settings, &ctx);
+
+        assert_eq!(probe.configured, "hardlink");
+        assert!(probe.hardlink_ok, "同卷临时目录之间硬链接应当可用");
+        assert!(probe.copy_ok);
+        assert_eq!(probe.recommended, "hardlink", "选的方式可用时不该改推荐");
+        assert!(
+            probe.reasons.get("hardlink").is_none(),
+            "可用方式不该带失败原因"
+        );
+        // 临时文件（源 + 两个目标）都必须清掉，不能污染扫描
+        let src_left: Vec<_> = std::fs::read_dir(&ctx.mods_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("saferoom_probe"))
+            .collect();
+        let dst_left: Vec<_> = std::fs::read_dir(&addons)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("saferoom_probe"))
+            .collect();
+        assert!(src_left.is_empty(), "库目录里残留了探测临时文件");
+        assert!(dst_left.is_empty(), "addons 里残留了探测临时链接");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recommendation_prefers_symlink_then_copy() {
+        // 设置里选的硬链接跨盘失败：能建软链接就推荐软链接（跨盘可用、不占空间）
+        assert_eq!(
+            pick_recommended("hardlink", false, false, true),
+            "symlink".to_string()
+        );
+        // 软链接也没权限：同盘硬链接还能用就推荐硬链接
+        assert_eq!(
+            pick_recommended("symlink", false, true, false),
+            "hardlink".to_string()
+        );
+        // 两种链接都不行：复制兜底
+        assert_eq!(
+            pick_recommended("hardlink", false, false, false),
+            "copy".to_string()
+        );
+        // 设置的方式本身可用：不要多事去改
+        assert_eq!(
+            pick_recommended("hardlink", true, true, true),
+            "hardlink".to_string()
+        );
+        assert_eq!(pick_recommended("copy", true, false, false), "copy".to_string());
+    }
+
+    #[test]
+    fn probe_game_library_skips_checks() {
+        let (dir, _addons, mut settings, mut ctx) = fake_library("probe_game");
+        settings.install_mode = "hardlink".to_string();
+        ctx.entry.kind = LibraryKind::Game;
+
+        let probe = probe_install_modes(&settings, &ctx);
+
+        assert!(probe.hardlink_ok && probe.symlink_ok && probe.copy_ok);
+        assert_eq!(probe.recommended, "hardlink");
+        assert!(probe.reasons.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

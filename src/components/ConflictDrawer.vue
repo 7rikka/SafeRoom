@@ -974,13 +974,25 @@ watch(visible, (on) => {
           <!-- 进度 -->
           <section v-if="running" class="card progress-card">
             <div class="progress-top">
-              <span class="phase">{{ job?.phase === "comparing" ? "比对冲突" : "读取包内路径" }}</span>
+              <span class="phase">
+                {{
+                  job?.phase === "comparing"
+                    ? "比对冲突"
+                    : !job?.total
+                      ? "清点 MOD"
+                      : "读取包内路径"
+                }}
+              </span>
               <span class="count">{{ job?.done ?? 0 }} / {{ job?.total ?? 0 }}</span>
             </div>
             <div class="track">
               <i class="track-fill" :style="{ width: `${job?.percent ?? 0}%` }" />
             </div>
             <p class="progress-msg">{{ job?.message }}</p>
+            <!-- 清点阶段要先把库扫一遍（几千个包十几秒到几十秒），这期间停止只能排队 -->
+            <p v-if="!job?.total && job?.phase !== 'comparing'" class="progress-hint">
+              正在按加载顺序清点要检测的 MOD，扫完才会开始逐个读包内路径；这一步停不下来，点「停止」会在清点结束后生效
+            </p>
             <p v-if="(job?.indexed ?? 0) > 0" class="progress-hint">
               已现读 {{ job?.indexed }} 个包的目录树（首次检测会慢一些，结果写进库内路径索引，下次直接命中）
             </p>

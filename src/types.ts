@@ -91,6 +91,22 @@ export interface LibraryPayload {
 /** 「安装到游戏」用的方式 */
 export type InstallMode = "copy" | "hardlink" | "symlink";
 
+/** 推送前预检结果：当前库到游戏 addons 之间，每种安装方式能不能用 */
+export interface InstallProbe {
+  /** 设置里当前选的方式 */
+  configured: InstallMode;
+  /** 硬链接能不能用（同卷） */
+  hardlinkOk: boolean;
+  /** 符号链接能不能用（子程序在 + 有权限） */
+  symlinkOk: boolean;
+  /** 复制永远可用 */
+  copyOk: boolean;
+  /** 每种方式不可用的原因（能用的方式没有这一项） */
+  reasons: Record<string, string>;
+  /** 推荐方式：设置选的可用就用它，否则复制兜底 */
+  recommended: InstallMode;
+}
+
 /**
  * 分片策略。
  *

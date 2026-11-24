@@ -1621,6 +1621,10 @@ function openBatchDelete(event: MouseEvent) {
   min-height: 0;
   display: flex;
   flex-direction: column;
+  /* 表格的响应式列宽按**这里**的实际宽度算，不看视口：
+     侧栏固定 270px，1280 的窗口里表格只有 900 出头，按视口判断永远慢半拍
+     （名称被挤成一串省略号，右边几列还留着大把空地）。 */
+  container: modlist / inline-size;
 }
 
 /* 卡片视图整块滚；表格视图由 .table 内部滚（表头才能吸顶） */

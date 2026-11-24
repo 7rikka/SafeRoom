@@ -1,15 +1,25 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from "vue";
-import { settle, useConfirm } from "@/composables/useConfirm";
+import { settle, settleChoice, useConfirm } from "@/composables/useConfirm";
 
 const { state } = useConfirm();
 const cancelBtn = ref<HTMLButtonElement | null>(null);
+const boxEl = ref<HTMLElement | null>(null);
+
+/** 多选一的主按钮（没标 primary 就取第一个） */
+const primaryAction = () =>
+  state.value.actions?.find((a) => a.primary) ?? state.value.actions?.[0];
 
 watch(
   () => state.value.open,
   async (open) => {
     if (!open) return;
     await nextTick();
+    if (state.value.actions?.length) {
+      // 多选一：焦点落在主按钮上，回车即选它
+      boxEl.value?.querySelector<HTMLButtonElement>(".confirm-actions .btn.primary")?.focus();
+      return;
+    }
     // 默认焦点给「取消」：手一抖敲回车也不会删东西
     cancelBtn.value?.focus();
   },
@@ -20,10 +30,16 @@ function onKey(e: KeyboardEvent) {
   e.stopPropagation();
   if (e.key === "Escape") {
     e.preventDefault();
-    settle(false);
+    if (state.value.actions?.length) settleChoice(null);
+    else settle(false);
   } else if (e.key === "Enter") {
     e.preventDefault();
-    settle(true);
+    if (state.value.actions?.length) {
+      const action = primaryAction();
+      settleChoice(action ? action.value : null);
+    } else {
+      settle(true);
+    }
   }
 }
 </script>
@@ -37,6 +53,7 @@ function onKey(e: KeyboardEvent) {
       @keydown="onKey"
     >
       <div
+        ref="boxEl"
         class="confirm-box"
         role="alertdialog"
         aria-modal="true"
@@ -47,16 +64,29 @@ function onKey(e: KeyboardEvent) {
         <p v-if="state.message" class="confirm-msg">{{ state.message }}</p>
         <p v-if="state.detail" class="confirm-detail">{{ state.detail }}</p>
         <div class="confirm-actions">
-          <button ref="cancelBtn" class="btn" @click="settle(false)">
-            {{ state.cancelText || "取消" }}
-          </button>
-          <button
-            class="btn"
-            :class="state.danger ? 'danger' : 'primary'"
-            @click="settle(true)"
-          >
-            {{ state.confirmText || "确定" }}
-          </button>
+          <template v-if="state.actions?.length">
+            <button
+              v-for="action in state.actions"
+              :key="action.value"
+              class="btn"
+              :class="action.primary ? 'primary' : ''"
+              @click="settleChoice(action.value)"
+            >
+              {{ action.label }}
+            </button>
+          </template>
+          <template v-else>
+            <button ref="cancelBtn" class="btn" @click="settle(false)">
+              {{ state.cancelText || "取消" }}
+            </button>
+            <button
+              class="btn"
+              :class="state.danger ? 'danger' : 'primary'"
+              @click="settle(true)"
+            >
+              {{ state.confirmText || "确定" }}
+            </button>
+          </template>
         </div>
       </div>
     </div>

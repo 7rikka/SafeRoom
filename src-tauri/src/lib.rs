@@ -341,6 +341,8 @@ pub fn run_with(initial: Option<String>) {
             commands::download_concurrency_set,
             commands::download_verify_set,
             commands::install_mode_set,
+            commands::install_probe,
+            commands::client_error,
             commands::network_probe,
             commands::deeplink_status,
             commands::deeplink_register,

@@ -4,15 +4,15 @@ import qrcode from "qrcode-generator";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
-import { ask } from "@/composables/useConfirm";
+import { ask, askChoice } from "@/composables/useConfirm";
 import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
-import { useApplyList } from "@/composables/useApplyList";
+import { INSTALL_MODE_LABEL, useApplyList } from "@/composables/useApplyList";
 import { useConflicts } from "@/composables/useConflicts";
 import { activeTags, useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { decodeShare, encodeShare } from "@/modlist";
 import { translateTag } from "@/tags";
-import type { ListItem, ModEntry, ModGroup, ModList } from "@/types";
+import type { InstallMode, ListItem, ModEntry, ModGroup, ModList } from "@/types";
 import { copyText, formatBytes } from "@/utils";
 
 const props = defineProps<{
@@ -742,6 +742,12 @@ async function checkListConflicts() {
  *
  * 一份清单 = 一套独立的加载列表，所以必须把清单外的关掉，否则「切换清单」只是叠加。
  */
+/** 弹窗里的方式名：符号链接补一句「软连接」，用户平时就这么叫 */
+function modeName(mode: string): string {
+  if (mode === "symlink") return "符号链接（软连接）";
+  return INSTALL_MODE_LABEL[mode] ?? mode;
+}
+
 async function applyCurrent() {
   const list = selected.value;
   if (!list || !list.mods.length || applying.value) return;
@@ -749,15 +755,55 @@ async function applyCurrent() {
   try {
     // 自建库 + 配了游戏目录时，应用清单顺带把文件推进 addons（链接 / 复制按设置走）
     const install = !isGameLibrary.value && hasGame.value;
+    const libraryId = props.libraryId ?? activeId.value;
+
+    // 推送前先预检：设置里选的链接方式（硬链接跨卷）用不了时，别等几百个文件
+    // 逐个回退完才甩一屏警告——先让用户挑这次用软连接还是复制，或者干脆取消。
+    let overrideMode: InstallMode | undefined;
+    if (install) {
+      const probe = await api.installProbe(libraryId);
+      const configured = probe.configured;
+      const configuredOk =
+        configured === "copy" ||
+        (configured === "hardlink" && probe.hardlinkOk) ||
+        (configured === "symlink" && probe.symlinkOk);
+      if (!configuredOk) {
+        const why = probe.reasons[configured] ?? "当前环境不可用";
+        const name = modeName;
+        // 软链接不做可用性探测（试建会碰权限、也算动文件系统），所以这里不替用户
+        // 判断「软链接行不行」，只把三个去处摆出来让用户自己点。
+        const symlinkFirst = probe.symlinkOk;
+        const chosen = await askChoice({
+          title: "这次怎么推送",
+          message: `设置里选的是「${name(configured)}」，但当前用不了：${why}。`,
+          detail:
+            "选一种方式推送这次清单（只作用于这一次，不会改设置）。\n" +
+            "「软连接」在 addons 里只放指向库内文件的链接，能跨盘、不占额外空间；" +
+            "「复制」会真的复制一份文件过去。",
+          actions: [
+            { label: "软连接", value: "symlink", primary: symlinkFirst },
+            { label: "复制", value: "copy", primary: !symlinkFirst },
+            { label: "取消", value: "cancel" },
+          ],
+        });
+        // 关窗 / Esc / 点「取消」都是不想弄了：整次推送都别做（finally 会收 applying）
+        if (!chosen || chosen === "cancel") return;
+        overrideMode = chosen as InstallMode;
+      }
+    }
+
     const result = await runApply({
-      libraryId: props.libraryId ?? activeId.value,
+      libraryId,
       listId: list.id,
       listName: list.name,
       install,
       expectPush: install,
       mode: installMode.value,
+      overrideMode,
     });
     if (result) await refresh();
+  } catch (err) {
+    toast.error(toMessage(err));
   } finally {
     applying.value = false;
   }
@@ -987,29 +1033,75 @@ async function pruneMissing() {
 
 const shareCode = ref("");
 const shareError = ref("");
+/** 本次分享被排除掉的本地 MOD 名字（没有工坊 id，进不了分享码） */
+const shareLocalNames = ref<string[]>([]);
 
-function openShare() {
-  if (!selected.value) return;
+/** 本地导入的 MOD：没有工坊 id，分享码里放不进去 */
+function localOnlyMods(list: ModList): ListItem[] {
+  return list.mods.filter((item) => !item.workshopId);
+}
+
+async function openShare() {
+  const list = selected.value;
+  if (!list) return;
+
+  // 分享码里只放工坊 id + 名称，本地导入的 MOD（没有 id）会被排除在外。
+  // 这件事必须当面说清楚：用户以为「整份清单都发出去了」，对方却少了一截。
+  const locals = localOnlyMods(list);
+  const shareable = list.mods.length - locals.length;
+  if (locals.length && shareable === 0) {
+    toast.error(
+      `《${list.name}》里的 ${locals.length} 个 MOD 全是本地导入的（没有工坊 id），没有可分享的内容`,
+    );
+    return;
+  }
+  if (locals.length) {
+    const names = locals.slice(0, 3).map((item) => item.title || item.file);
+    const tail = locals.length > names.length ? ` 等 ${locals.length} 个` : "";
+    const ok = await ask({
+      title: "有本地导入的 MOD 不会被分享",
+      message: `《${list.name}》里的 ${locals.length} 个 MOD 是本地导入的（没有工坊 id）：${names.join("、")}${tail}。`,
+      detail:
+        `分享码只记工坊 id 和名称，这 ${locals.length} 个不会出现在分享内容里；` +
+        `其余 ${shareable} 个照常分享。`,
+      confirmText: "继续分享",
+    });
+    if (!ok) return;
+  }
+  shareLocalNames.value = locals.map((item) => item.title || item.file);
+
   shareError.value = "";
+  shareCode.value = "";
+  mode.value = "share";
   try {
-    shareCode.value = encodeShare(selected.value);
+    // SR1：清单名 + 每个 MOD 的名称 / 工坊 id，明文 JSON（数组顺序即加载顺序）
+    shareCode.value = await encodeShare(list);
   } catch (err) {
     shareCode.value = "";
     shareError.value = toMessage(err);
   }
-  mode.value = "share";
 }
 
+/**
+ * 二维码容错等级：先用 M，码太长塞不下再退到 L。
+ *
+ * L 能多装约 30% 的数据（v40 约 2.9KB），代价是脏一点就扫不出来；所以只在
+ * 大清单上用——小清单没必要牺牲容错。
+ */
 const qrSvg = computed(() => {
-  if (!shareCode.value) return "";
-  try {
-    const qr = qrcode(0, "M");
-    qr.addData(shareCode.value);
-    qr.make();
-    return qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
-  } catch {
-    return "";
+  const code = shareCode.value;
+  if (!code) return "";
+  for (const level of ["M", "L"] as const) {
+    try {
+      const qr = qrcode(0, level);
+      qr.addData(code);
+      qr.make();
+      return qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+    } catch {
+      // 这一级装不下，试下一级
+    }
   }
+  return "";
 });
 
 async function copyShareCode() {
@@ -1083,7 +1175,7 @@ async function doImport() {
   importError.value = "";
   let payload: { name: string; mods: ListItem[] };
   try {
-    payload = decodeShare(importCode.value);
+    payload = await decodeShare(importCode.value);
   } catch (err) {
     importError.value = toMessage(err);
     return;
@@ -1541,7 +1633,11 @@ onUnmounted(() => {
                 <p>{{ shareError }}</p>
               </div>
               <div v-else class="share">
-                <div class="qr" v-html="qrSvg" />
+                <div v-if="qrSvg" class="qr" v-html="qrSvg" />
+                <div v-else class="qr qr-empty">
+                  <Icon name="alert" :size="20" />
+                  <span>分享码太长，一屏二维码放不下<br />直接复制发对方即可</span>
+                </div>
                 <div class="share-info">
                   <p class="share-hint">用手机扫一扫，或把这串分享码发给朋友：</p>
                   <textarea class="code" readonly :value="shareCode" rows="5" />
@@ -1551,11 +1647,20 @@ onUnmounted(() => {
                       <Icon name="download" :size="13" />
                       {{ savingQr ? "保存中…" : "保存二维码" }}
                     </button>
-                    <span class="share-count">{{ selected?.mods.length }} 个 MOD</span>
+                    <span class="share-count">
+                      {{ selected?.mods.length }} 个 MOD · 分享码 {{ shareCode.length }} 字符
+                    </span>
                   </div>
+                  <p v-if="shareLocalNames.length" class="share-warn">
+                    <Icon name="alert" :size="13" />
+                    已排除 {{ shareLocalNames.length }} 个本地导入的 MOD（没有工坊 id）：
+                    {{ shareLocalNames.slice(0, 3).join("、") }}
+                    <template v-if="shareLocalNames.length > 3"> 等</template>
+                  </p>
                   <p class="share-note">
                     对方在「MOD 库 → 清单 → 导入分享码」里粘贴即可。<br />
-                    分享码只包含文件名、标题和工坊 id，不包含 MOD 本体。
+                    分享码只包含清单名称、每个 MOD 的名称和工坊 id（数组顺序即加载顺序），<br />
+                    不包含 MOD 本体；本地导入的 MOD 没有工坊 id，不会出现在分享内容里。
                   </p>
                 </div>
               </div>
@@ -1609,7 +1714,7 @@ onUnmounted(() => {
                   v-model="importCode"
                   class="code big"
                   rows="4"
-                  placeholder="SR1:eyJuIjoi..."
+                  placeholder='SR1:{"name":"清单名","mods":[{"name":"MOD 名","id":"2235066594"}]}'
                 />
                 <p v-if="importError" class="error-line">{{ importError }}</p>
                 <div class="import-actions">
@@ -2300,6 +2405,21 @@ onUnmounted(() => {
   border: 1px solid var(--border);
 }
 
+.qr-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px;
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+  background: var(--surface-2, #f7f7f8);
+  border-style: dashed;
+}
+
 .qr :deep(svg) {
   width: 100%;
   height: 100%;
@@ -2325,6 +2445,28 @@ onUnmounted(() => {
   font-size: 11.5px;
   line-height: 1.7;
   color: var(--text-dim);
+}
+
+/* 「其中 N 个是本地导入」：分享面板里也留一条，因为码可能被截图/转发出去，
+   看的人未必是你自己——确认框点过一次就过去了，这里得一直挂着。 */
+.share-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--warn-line);
+  background: var(--warn-soft);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--warn-text);
+}
+
+.share-warn svg {
+  flex: none;
+  margin-top: 2px;
 }
 
 .code {

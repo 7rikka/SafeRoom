@@ -24,6 +24,11 @@ export interface ApplyOptions {
   expectPush: boolean;
   /** 设置里的安装方式，同上 */
   mode: InstallMode;
+  /**
+   * 预检后用户确认改用的方式；不传则用设置里的 mode。
+   * 只作用于这一次推送，不写回设置。
+   */
+  overrideMode?: InstallMode;
 }
 
 /** MOD 安装方式的界面文案（跟设置页保持一致） */
@@ -235,6 +240,7 @@ export function useApplyList() {
         options.libraryId,
         options.listId,
         options.install,
+        options.overrideMode,
       );
       result.value = res;
       // 后端的 done 事件可能比返回值晚到，这里直接按结果收尾，别让条卡在 99%

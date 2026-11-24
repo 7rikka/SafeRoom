@@ -58,4 +58,25 @@ initMotion();
 blockNativeContextMenu();
 blockF5Refresh();
 
-createApp(App).mount("#app");
+/**
+ * 兜底：把启动 / 渲染阶段的错误画到页面上，而不是留一个白窗口。
+ *
+ * 窗口白着是最难反馈的一种故障——用户只能说「打不开」，我们连是哪一步断的都
+ * 不知道。`index.html` 里那段最早执行的脚本已经备好了一个 `__srFatal`，这里
+ * 只是把 Vue 自己 catch 掉的渲染错误也交给它（Vue 的 errorHandler 会吃掉异常，
+ * window 的 error 事件收不到）。挂载成功后 `__srMounted` 置位，之后运行期的
+ * 错误照旧交给应用自己的 toast，不再接管整屏。
+ */
+type FatalPaint = (text: string, detail?: string) => void;
+const fatal = (window as unknown as { __srFatal?: FatalPaint }).__srFatal;
+
+const app = createApp(App);
+app.config.errorHandler = (err, _instance, info) => {
+  const detail = `${String((err as Error)?.stack ?? err)}\n\n[${info}]`;
+  if (fatal) fatal("界面渲染出错了，请把这个窗口截图发给开发者。", detail);
+  console.error("[saferoom] 渲染错误", err, info);
+};
+
+app.mount("#app");
+(window as unknown as { __srMounted?: boolean }).__srMounted = true;
+

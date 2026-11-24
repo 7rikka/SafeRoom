@@ -278,34 +278,93 @@ pub struct ConflictJob {
 }
 
 impl ConflictJob {
+    /// 拿状态锁。**不理会 poisoning**：锁中毒说明有别的线程在持锁时 panic 了，
+    /// 这时若跟着返回 None，之后所有进度更新都会静默失效 —— 界面会永远停在
+    /// 「0 / 0 正在清点」的起手画面，点停止又说「没有正在进行的检测」。
+    /// 宁可拿到一份可能撕裂的状态，也要让它能继续往前走。
+    fn state(&self) -> std::sync::MutexGuard<'_, Option<ConflictJobState>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cancel_slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.cancel.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// 最近一次任务的状态（没跑过就是 None）。抽屉打开时先拉一次，
     /// 免得事件订阅晚了两帧、界面一开始是空的。
+    ///
+    /// 顺手把「旗标说没在跑、状态却还写着 running」的残留收尾掉：这种状态一旦
+    /// 存在，界面会一直转圈，而点停止又只会得到「没有正在进行的检测」。
     pub fn snapshot(&self) -> Option<ConflictJobState> {
-        self.state.lock().ok().and_then(|s| s.clone())
+        self.settle(None);
+        self.state().clone()
     }
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// 取消：只置标志。读目录树那一步随时能停；索引只在最后统一落盘一次，
-    /// 半途停掉不会留下半份索引。
-    pub fn cancel(&self) -> bool {
+    /// 当前状态属于哪一轮任务（没有状态就是 None）
+    fn current_id(&self) -> Option<String> {
+        self.state().as_ref().map(|st| st.id.clone())
+    }
+
+    /// 取消：只置标志。清点（扫库）那一步停不下来，会等它扫完再停；
+    /// 读目录树那一步随时能停；索引只在最后统一落盘一次，半途停掉不会留半份索引。
+    ///
+    /// 返回 `false` 表示后端确实没在跑，同时会把残留的 running 状态收尾（见 `settle`）。
+    pub fn cancel(&self, app: Option<&AppHandle>) -> bool {
         if !self.is_running() {
+            self.settle(app);
             return false;
         }
-        if let Ok(slot) = self.cancel.lock() {
-            if let Some(flag) = slot.as_ref() {
-                flag.store(true, Ordering::SeqCst);
-            }
+        if let Some(flag) = self.cancel_slot().as_ref() {
+            flag.store(true, Ordering::SeqCst);
         }
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(st) = guard.as_mut() {
+        let snap = {
+            let mut guard = self.state();
+            guard.as_mut().map(|st| {
                 if !st.cancelling {
                     st.cancelling = true;
                     st.message = format!("正在停止…（已读 {}/{} 个包的路径）", st.done, st.total);
                 }
+                st.clone()
+            })
+        };
+        // 立刻推一次，别等下一个进度点：清点阶段可能几十秒没有新进度，
+        // 界面不刷新就看不出来「停止」已经生效。
+        if let (Some(app), Some(snap)) = (app, snap) {
+            let _ = app.emit(EVENT, &snap);
+        }
+        true
+    }
+
+    /// 收尾残留状态：旗标已经落下（`running = false`），状态却还是 running。
+    /// 正常流程不会走到这里，出现即说明那次任务没能写完终态（读盘出错、任务
+    /// 被中断、锁中毒……）。返回是否真的改了状态。
+    fn settle(&self, app: Option<&AppHandle>) -> bool {
+        if self.is_running() {
+            return false;
+        }
+        let snap = {
+            let mut guard = self.state();
+            let Some(st) = guard.as_mut() else {
+                return false;
+            };
+            if st.status != "running" {
+                return false;
             }
+            st.status = "canceled".into();
+            st.phase = "done".into();
+            st.cancelling = false;
+            st.current.clear();
+            st.finished_at = Some(libraries::now_millis());
+            st.message = "检测已结束（状态已同步）".into();
+            st.clone()
+        };
+        logs::warn("conflict", "任务已结束但状态停在 running，已收尾同步");
+        if let Some(app) = app {
+            let _ = app.emit(EVENT, &snap);
         }
         true
     }
@@ -314,7 +373,7 @@ impl ConflictJob {
     where
         F: FnOnce(&mut ConflictJobState),
     {
-        let mut guard = self.state.lock().ok()?;
+        let mut guard = self.state();
         let st = guard.as_mut()?;
         f(st);
         let snap = st.clone();
@@ -351,13 +410,9 @@ pub fn start(app: &AppHandle, library_id: Option<&str>, scope: Scope) -> AppResu
         started_at: stamp,
         ..Default::default()
     };
-    if let Ok(mut slot) = job.state.lock() {
-        *slot = Some(initial.clone());
-    }
+    *job.state() = Some(initial.clone());
     let flag: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
-    if let Ok(mut slot) = job.cancel.lock() {
-        *slot = Some(Arc::clone(&flag));
-    }
+    *job.cancel_slot() = Some(Arc::clone(&flag));
     job.running.store(true, Ordering::SeqCst);
     let _ = app.emit(EVENT, &initial);
 
@@ -377,8 +432,17 @@ pub fn start(app: &AppHandle, library_id: Option<&str>, scope: Scope) -> AppResu
             }
         ),
     );
+    let job_id = initial.id.clone();
     tauri::async_runtime::spawn(async move {
-        run(handle, lib_id, lib_name, scope, flag).await;
+        run(handle.clone(), lib_id, lib_name, scope, flag).await;
+        // 兜底：`run` 已经返回，旗标却还立着/状态还停在 running（异常分支漏了收尾）。
+        // 不兜的话界面会永远转圈，点停止又被告知「没有正在进行的检测」。
+        // 先认一下状态是不是本轮任务的：这中间用户可能已经起了新一轮，别误伤。
+        let leftover = &handle.state::<AppState>().inner().conflicts;
+        if leftover.is_running() && leftover.current_id().as_deref() == Some(job_id.as_str()) {
+            leftover.running.store(false, Ordering::SeqCst);
+            leftover.settle(Some(&handle));
+        }
     });
 
     Ok(initial)
@@ -607,9 +671,7 @@ async fn run(
             );
         });
         job.running.store(false, Ordering::SeqCst);
-        if let Ok(mut slot) = job.cancel.lock() {
-            *slot = None;
-        }
+        *job.cancel_slot() = None;
         return;
     }
 
@@ -668,9 +730,7 @@ async fn run(
             st.message = "已取消 · 比对中途停止，没有出结论".into();
         });
         job.running.store(false, Ordering::SeqCst);
-        if let Ok(mut slot) = job.cancel.lock() {
-            *slot = None;
-        }
+        *job.cancel_slot() = None;
         return;
     };
 
@@ -718,9 +778,7 @@ async fn run(
         st.report = Some(report);
     });
     job.running.store(false, Ordering::SeqCst);
-    if let Ok(mut slot) = job.cancel.lock() {
-        *slot = None;
-    }
+    *job.cancel_slot() = None;
 }
 
 /// 读一个包的目录树，返回 `(路径, CRC32, 字节数)`（按路径排序、去重）。
@@ -961,11 +1019,69 @@ fn finish_with_error(app: &AppHandle, message: String) {
         st.finished_at = Some(libraries::now_millis());
     });
     job.running.store(false, Ordering::SeqCst);
-    if let Ok(mut slot) = job.cancel.lock() {
-        *slot = None;
-    }
+    *job.cancel_slot() = None;
 }
 
 fn job<'a>(app: &'a AppHandle) -> &'a ConflictJob {
     &app.state::<AppState>().inner().conflicts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stuck_job() -> ConflictJob {
+        let job = ConflictJob::default();
+        *job.state() = Some(ConflictJobState {
+            id: "conflict-1".into(),
+            status: "running".into(),
+            phase: "indexing".into(),
+            message: "正在清点参与检测的 MOD…".into(),
+            ..Default::default()
+        });
+        // 旗标没立起来：模拟「任务已经没了、状态却还写着 running」的残留
+        job
+    }
+
+    #[test]
+    fn snapshot_settles_leftover_running_state() {
+        let job = stuck_job();
+        let snap = job.snapshot().expect("有状态");
+        assert_eq!(snap.status, "canceled");
+        assert_eq!(snap.phase, "done");
+        assert!(!snap.cancelling);
+        assert!(snap.message.contains("已结束"));
+    }
+
+    #[test]
+    fn cancel_reports_false_and_settles_when_idle() {
+        let job = stuck_job();
+        assert!(!job.cancel(None));
+        assert_eq!(job.snapshot().expect("有状态").status, "canceled");
+    }
+
+    #[test]
+    fn cancel_marks_cancelling_while_running() {
+        let job = ConflictJob::default();
+        *job.state() = Some(ConflictJobState {
+            id: "conflict-2".into(),
+            status: "running".into(),
+            total: 10,
+            done: 3,
+            ..Default::default()
+        });
+        job.running.store(true, Ordering::SeqCst);
+        *job.cancel_slot() = Some(Arc::new(AtomicBool::new(false)));
+
+        assert!(job.cancel(None));
+        let snap = job.snapshot().expect("有状态");
+        assert_eq!(snap.status, "running");
+        assert!(snap.cancelling);
+        assert!(snap.message.contains("3/10"));
+        assert!(job
+            .cancel_slot()
+            .as_ref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false));
+    }
 }

@@ -3,81 +3,230 @@ import type { ListItem, ModList } from "./types";
 /**
  * 清单分享码。
  *
- * 格式：`SR1:<base64url(JSON)>`
+ * 当前发出去的是 **SR1: 后面直接跟一段 JSON**——不压缩、不 base64，肉眼就能看懂：
  *
- * - 前缀是版本号，以后要改格式可以靠它区分；
- * - 内容用 base64url（只有 A-Z a-z 0-9 - _），二维码的字节模式能稳定编码，
- *   不会被中文/换行搞乱；
- * - JSON 用短键名 `n`/`m`，条目用数组而不是对象，省出来的字节直接换成二维码
- *   更低的容错等级（更宽松的像素容错）。
+ * ```json
+ * SR1:{"name":"mod","mods":[{"name":"MOD 名称","id":"2235066594"}]}
+ * ```
+ *
+ * 里面只有清单名称、每个 MOD 的 `name` / `id`，**不含文件本体**。
+ * 没有顺序字段：`mods` 数组的次序就是加载顺序，第几个就是第几。
+ * **本地导入的 MOD（没有工坊 id）不进分享码**——对方那端根本没有这个文件可找，
+ * 写进去只会变成一个指向空处的条目。
+ * 之所以回到明文 JSON：先要能一眼看清分享码里到底装了什么，出问题好核对；
+ * 压缩（SR2）留作后续再上，解码这边一直认。
+ *
+ * 老码两种都还能导：
+ * - `SR1:<base64url(JSON)>` ：早期版本发的；
+ * - `SR2:<base64url(deflate-raw(JSON))>`：上一版压过的，条目是短键名数组。
  */
-const PREFIX = "SR1:";
-/** 二维码放不下就别硬塞了（v40 字节模式约 2.9KB，留点余量） */
-const MAX_CODE_LENGTH = 2600;
+const PREFIX_V1 = "SR1:";
+const PREFIX_V2 = "SR2:";
+/**
+ * 二维码放不下就别硬塞（v40 字节模式约 2.9KB）。
+ * 明文 JSON 比压缩版长得多，这里只拦「长到明显不合理」的，正常清单交给
+ * 界面上那句「太长，直接复制发对方」兜底。
+ */
+const MAX_CODE_LENGTH = 12000;
 
-function b64urlEncode(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+/**
+ * 分享码里的一条：只有 `name` 和 `id`。
+ *
+ * 不带顺序字段——数组位置即顺序，写 `order` 等于把同一个信息存两遍，
+ * 还给了「数组顺序和 order 打架」这种自相矛盾的可能。
+ */
+interface ShareModRow {
+  name: string;
+  id: string;
 }
 
 function b64urlDecode(code: string): string {
+  return new TextDecoder().decode(b64urlToBytes(code));
+}
+
+function b64urlToBytes(code: string): Uint8Array {
   const normalized = code.replace(/-/g, "+").replace(/_/g, "/");
   const pad = normalized.length % 4 ? "=".repeat(4 - (normalized.length % 4)) : "";
   const binary = atob(normalized + pad);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
+  return bytes;
 }
 
-/** 清单 → 分享码 */
-export function encodeShare(list: Pick<ModList, "name" | "mods">): string {
-  const payload = {
-    n: list.name,
-    // [文件名, 标题, 工坊 id] 是老三样；属于合集的条目再补 [合集 id, 合集名]，
-    // 对方导入后仍然是一整块，不会被拆成几个散装 MOD
-    m: list.mods.map((item) => {
-      const base: string[] = [item.file, item.title ?? "", item.workshopId ?? ""];
-      if (item.groupId) base.push(item.groupId, item.groupName ?? "");
-      return base;
-    }),
-  };
-  const code = PREFIX + b64urlEncode(JSON.stringify(payload));
+function decompressionStreamCtor(): (new (format: string) => TransformStream<Uint8Array, Uint8Array>) | null {
+  const ctor = (globalThis as { DecompressionStream?: unknown }).DecompressionStream;
+  return typeof ctor === "function"
+    ? (ctor as new (format: string) => TransformStream<Uint8Array, Uint8Array>)
+    : null;
+}
+
+async function pipeThroughBytes(
+  bytes: Uint8Array,
+  stream: TransformStream<Uint8Array, Uint8Array>,
+): Promise<Uint8Array> {
+  const piped = new Blob([bytes]).stream().pipeThrough(stream);
+  return new Uint8Array(await new Response(piped).arrayBuffer());
+}
+
+async function inflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
+  const Ctor = decompressionStreamCtor();
+  if (!Ctor) throw new Error("当前环境不支持解压这版分享码，请升级到最新版本");
+  return pipeThroughBytes(bytes, new Ctor("deflate-raw"));
+}
+
+/**
+ * 工坊包的文件名是固定套路：库里存成 `<工坊 id>/<工坊 id>.vpk`。
+ *
+ * 所以有 id 就能还原出文件名，不必把路径也塞进分享码。
+ */
+function fileFromWorkshop(id: string): string {
+  return `${id}/${id}.vpk`;
+}
+
+/** 清单 → 分享码：`SR1:` + 明文 JSON */
+export async function encodeShare(list: Pick<ModList, "name" | "mods">): Promise<string> {
+  const rows: ShareModRow[] = [];
+  for (const item of list.mods) {
+    // 本地导入的 MOD 没有工坊 id：对方没有这个文件、也没地方去下，
+    // 塞进分享码只会变成一个指向空处的条目。直接跳过。
+    if (!item.workshopId) continue;
+    rows.push({ name: item.title ?? "", id: item.workshopId });
+  }
+  if (!rows.length) {
+    throw new Error("清单里的 MOD 全是本地导入的（没有工坊 id），分享不出去");
+  }
+
+  const code = PREFIX_V1 + JSON.stringify({ name: list.name, mods: rows });
   if (code.length > MAX_CODE_LENGTH) {
     throw new Error(
-      `清单太大（${list.mods.length} 个 MOD），分享码 ${code.length} 字符放不进二维码。可以先拆成两个清单再分享。`,
+      `清单太大（${list.mods.length} 个 MOD），分享码 ${code.length} 字符。可以先拆成两个清单再分享。`,
     );
   }
   return code;
 }
 
-/** 分享码 → 清单内容；格式不对就抛出能直接展示的中文错误 */
-export function decodeShare(raw: string): { name: string; mods: ListItem[] } {
-  const text = raw.trim().replace(/\s+/g, "");
-  if (!text) throw new Error("分享码是空的");
-  if (!text.startsWith(PREFIX)) {
-    throw new Error("这串内容不是安全屋的清单分享码（应以 SR1: 开头）");
-  }
-  let parsed: { n?: unknown; m?: unknown };
+function tryParseJson(text: string): unknown | null {
   try {
-    parsed = JSON.parse(b64urlDecode(text.slice(PREFIX.length)));
+    return JSON.parse(text) as unknown;
   } catch {
-    throw new Error("分享码已损坏，可能复制时少了几个字符");
+    return null;
   }
-  const name = typeof parsed.n === "string" ? parsed.n.trim() : "";
-  const rows = Array.isArray(parsed.m) ? parsed.m : [];
+}
+
+/**
+ * 新格式条目 → ListItem。数组位置即加载顺序，这里不看任何顺序字段
+ * （老码里可能还留着 `order`，忽略即可，顺序本来就和数组一致）。
+ * 文件名优先用显式 `file`。
+ */
+function rowFromObject(raw: Record<string, unknown>): ListItem | null {
+  const id = typeof raw.id === "string" ? raw.id.trim() : typeof raw.id === "number" ? String(raw.id) : "";
+  const file = typeof raw.file === "string" && raw.file ? raw.file : id ? fileFromWorkshop(id) : "";
+  if (!file) return null;
+  return {
+    file,
+    title: typeof raw.name === "string" && raw.name ? raw.name : null,
+    workshopId: id || null,
+    groupId: null,
+    groupName: null,
+  };
+}
+
+/** 上一版（SR2 与老 SR1）的条目是数组：`[文件名, 标题, 工坊 id, 合集 id, 合集名]` */
+function rowFromArray(row: unknown[]): ListItem | null {
+  let file: string | null = null;
+  if (typeof row[0] === "number" && Number.isFinite(row[0]) && row[0] > 0) {
+    file = fileFromWorkshop(String(Math.trunc(row[0])));
+  } else if (typeof row[0] === "string" && row[0]) {
+    file = row[0];
+  }
+  if (!file) return null;
+
+  let id: string | null = null;
+  if (typeof row[2] === "number" && Number.isFinite(row[2]) && row[2] > 0) {
+    id = String(Math.trunc(row[2]));
+  } else if (typeof row[2] === "string" && row[2]) {
+    id = row[2];
+  } else if (typeof row[0] === "number" && Number.isFinite(row[0]) && row[0] > 0) {
+    id = String(Math.trunc(row[0]));
+  }
+
+  return {
+    file,
+    title: typeof row[1] === "string" && row[1] ? row[1] : null,
+    workshopId: id,
+    groupId: typeof row[3] === "string" && row[3] ? row[3] : null,
+    groupName: typeof row[4] === "string" && row[4] ? row[4] : null,
+  };
+}
+
+/** 两种 payload 形状都收：新的 `{name, mods:[对象]}`、旧的 `{n, m:[数组]}` */
+function readPayload(parsed: unknown): { name: string; mods: ListItem[] } {
+  if (!parsed || typeof parsed !== "object") throw new Error("分享码里的内容不是清单");
+  const obj = parsed as { name?: unknown; n?: unknown; mods?: unknown; m?: unknown };
+
+  const name =
+    typeof obj.name === "string" && obj.name.trim()
+      ? obj.name.trim()
+      : typeof obj.n === "string" && obj.n.trim()
+        ? obj.n.trim()
+        : "";
+
   const mods: ListItem[] = [];
-  for (const row of rows) {
-    if (!Array.isArray(row) || typeof row[0] !== "string" || !row[0]) continue;
-    mods.push({
-      file: row[0],
-      title: typeof row[1] === "string" && row[1] ? row[1] : null,
-      workshopId: typeof row[2] === "string" && row[2] ? row[2] : null,
-      groupId: typeof row[3] === "string" && row[3] ? row[3] : null,
-      groupName: typeof row[4] === "string" && row[4] ? row[4] : null,
-    });
+  if (Array.isArray(obj.mods)) {
+    // 不排序：数组次序就是加载顺序，原样收下
+    for (const raw of obj.mods) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = rowFromObject(raw as Record<string, unknown>);
+      if (item) mods.push(item);
+    }
+  } else if (Array.isArray(obj.m)) {
+    for (const raw of obj.m) {
+      if (!Array.isArray(raw)) continue;
+      const item = rowFromArray(raw);
+      if (item) mods.push(item);
+    }
   }
+
   if (!mods.length) throw new Error("分享码里没有 MOD 条目");
   return { name: name || "朋友分享的清单", mods };
+}
+
+/** 分享码 → 清单内容；格式不对就抛出能直接展示的中文错误 */
+export async function decodeShare(raw: string): Promise<{ name: string; mods: ListItem[] }> {
+  const text = raw.trim();
+  if (!text) throw new Error("分享码是空的");
+
+  // 新格式：本体就是 JSON，**不要动里面的空白**——清单名和标题里可能就有空格
+  if (text.startsWith(PREFIX_V1)) {
+    const body = text.slice(PREFIX_V1.length).trim();
+    const direct = tryParseJson(body);
+    if (direct !== null) return readPayload(direct);
+    // 老格式：base64 过的 JSON
+    const compact = body.replace(/\s+/g, "");
+    const parsed = tryParseJson(b64urlDecode(compact));
+    if (parsed === null) throw new Error("分享码已损坏，可能复制时少了几个字符");
+    return readPayload(parsed);
+  }
+
+  // 上一版压缩格式
+  if (text.startsWith(PREFIX_V2)) {
+    const bytes = b64urlToBytes(text.slice(PREFIX_V2.length).replace(/\s+/g, ""));
+    let json: string;
+    try {
+      json = new TextDecoder().decode(await inflateRaw(bytes));
+    } catch (err) {
+      throw new Error(`分享码解不开，可能复制时少了几个字符（${(err as Error).message}）`);
+    }
+    const parsed = tryParseJson(json);
+    if (parsed === null) throw new Error("分享码已损坏，可能复制时少了几个字符");
+    return readPayload(parsed);
+  }
+
+  // 有人只把 JSON 部分粘过来
+  if (text.startsWith("{")) {
+    const parsed = tryParseJson(text);
+    if (parsed !== null) return readPayload(parsed);
+  }
+
+  throw new Error("这串内容不是安全屋的清单分享码（应以 SR1: 开头）");
 }

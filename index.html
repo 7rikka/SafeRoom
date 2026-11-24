@@ -29,6 +29,80 @@
         document.documentElement.style.zoom = zoom[font];
       })();
     </script>
+    <script>
+      // 白屏兜底：脚本加载或初始化一旦出错，Vue 就挂不上，窗口只剩一片空白——
+      // 用户看不出是哪里坏了，我们也没法远程连调试端口去猜。这里在任何模块执行
+      // 之前就注册好，把错误原文直接画进 #app，至少能截个图说清楚。
+      //
+      // 只在 #app 还空着时接管：正常渲染完之后的报错交给应用自己的 toast。
+      (function () {
+        var shown = false;
+        function paint(text, detail) {
+          if (shown || window.__srMounted) return;
+          var root = document.getElementById("app");
+          if (!root || root.childElementCount > 0) return;
+          shown = true;
+          root.innerHTML = "";
+          var box = document.createElement("div");
+          box.style.cssText =
+            "max-width:720px;margin:14vh auto 0;padding:20px 22px;border:1px solid #f0c2c0;" +
+            "border-radius:12px;background:#fdf3f2;color:#7a2622;font:13px/1.7 system-ui,sans-serif;";
+          var h = document.createElement("div");
+          h.style.cssText = "font-size:15px;font-weight:600;margin-bottom:8px;";
+          h.textContent = "界面没能加载出来";
+          var p = document.createElement("div");
+          p.textContent = text;
+          box.appendChild(h);
+          box.appendChild(p);
+          if (detail) {
+            var pre = document.createElement("pre");
+            pre.style.cssText =
+              "margin:12px 0 0;padding:10px;border-radius:8px;background:#fff;color:#5a3b39;" +
+              "font:11.5px/1.6 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;";
+            pre.textContent = detail;
+            box.appendChild(pre);
+          }
+          root.appendChild(box);
+          report(text, detail);
+        }
+        // 落盘：窗口白着的时候用户没法描述、控制台也拿不到，把原文写进
+        // %LOCALAPPDATA%\SafeRoom\frontend-error.log，事后能直接看到断在哪一步。
+        function report(text, detail) {
+          try {
+            var tauri = window.__TAURI_INTERNALS__;
+            if (tauri && typeof tauri.invoke === "function") {
+              tauri.invoke("client_error", { message: text, detail: detail || "" });
+            }
+          } catch (e) {
+            /* 上报失败就算了，不能因为它再抛一次 */
+          }
+        }
+
+        function describe(err) {
+          if (!err) return "";
+          if (typeof err === "string") return err;
+          return (err.stack || err.message || String(err)) + "";
+        }
+        // 给 main.ts 用：Vue 渲染期出错时它自己会 catch 掉再 console.error，
+        // window 的 error 事件收不到。那边通过这个钩子把错误交回来。
+        window.__srFatal = paint;
+        window.addEventListener("error", function (event) {
+          // 资源（脚本/样式）加载失败不会有 error 对象，只有 target
+          var detail = describe(event.error);
+          if (!detail && event.target && event.target !== window) {
+            var el = event.target;
+            detail = "无法加载 " + (el.src || el.href || el.tagName);
+          }
+          paint(
+            "启动时出错了，请把这个窗口截图发给开发者。",
+            detail || event.message || "",
+          );
+        });
+        window.addEventListener("unhandledrejection", function (event) {
+          paint("启动时出错了，请把这个窗口截图发给开发者。", describe(event.reason));
+        });
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

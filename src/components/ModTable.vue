@@ -982,7 +982,10 @@ const groupDropTarget = ref<string | null>(null);
 
 <style scoped>
 .table {
-  --cols: 22px minmax(0, 1fr) 74px 150px 102px 78px 96px;
+  /* 选择 / 名称 / 体积 / 标签 / 状态 / 加载顺序 / 操作
+     加载顺序只放「#12」这种短数字，给 54 就够——以前给 78，右边空出一大片，
+     看着像是这一列特别宽。数字右对齐，紧挨着操作列。 */
+  --cols: 22px minmax(0, 1fr) 74px 150px 102px 54px 96px;
   border: 1px solid var(--border);
   border-radius: 11px;
   background: var(--panel);
@@ -999,6 +1002,11 @@ const groupDropTarget = ref<string | null>(null);
    溢出时提前留好，列宽不跳；没溢出就占满整宽，右边不会凭空少一块 */
 .table.scrolls {
   scrollbar-gutter: stable;
+}
+
+/* 编辑态多了序号和两个箭头按钮（20 + 3 + 20 + 3 + 20），加载顺序列得让到 68 */
+.table.prio-mode {
+  --cols: 22px minmax(0, 1fr) 74px 150px 102px 68px 96px;
 }
 
 .head-row,
@@ -1313,6 +1321,17 @@ const groupDropTarget = ref<string | null>(null);
   cursor: default;
 }
 
+/* 走 :deep()：合集行是子组件（GroupRow.vue）渲染的，scoped 选择器带的是本组件
+   的 data-v，选不中它里面的格子——那样合集行的位次会左对齐、MOD 行右对齐，两种
+   行在同一列里错开。 */
+.table :deep(.col-rank) {
+  display: flex;
+  align-items: center;
+  /* 左对齐：跟表头「加载顺序」的文字同一起点，一眼扫下来是齐的。
+     右对齐看着像数字贴着操作列，但和表头错开，反而更乱。 */
+  justify-content: flex-start;
+}
+
 .rank-plain {
   font-size: 11px;
   color: var(--text-3);
@@ -1415,41 +1434,83 @@ const groupDropTarget = ref<string | null>(null);
   min-width: 0;
 }
 
-/* 窄窗口先砍标签列，再砍加载顺序列，保证名称不被挤没。
-   注意这里重写的是**整套**列宽：`--cols` 里少写一档，格子就会整体错位一列
+/* 窄的时候先收紧右侧几列，再砍标签列，最后才砍加载顺序——保证名称不被挤没。
+
+   判断的是**表格容器**的宽度（`.list-body` 上开了 container），不是视口：
+   侧栏固定 270px，1280 的窗口里表格只有 900 出头，按视口写断点会慢一整档，
+   结果名字全成了省略号、右边「加载顺序」还空着一大片。
+
+   注意每档重写的都是**整套**列宽：`--cols` 里少写一档，格子就会整体错位一列
    （每行固定 7 个 cell，缺选择列那 22px 的话，全行都往右串一格，名称被压到
    70px 宽、勾选框跑到 1fr 的大格子里居中）。 */
-@media (max-width: 1180px) {
+@container modlist (max-width: 1020px) {
   .table {
-    --cols: 22px minmax(0, 1fr) 70px 88px 92px 78px 96px;
+    --cols: 22px minmax(0, 1fr) 70px 116px 96px 50px 88px;
+  }
+
+  .table.prio-mode {
+    --cols: 22px minmax(0, 1fr) 70px 116px 96px 66px 88px;
   }
 
   .row .col-tags .tag:nth-child(2) {
     display: none;
   }
+
+  /* 操作按钮跟着缩一档，给名称多让几个像素 */
+  .icon-btn {
+    width: 24px;
+    height: 24px;
+  }
 }
 
-/* 再窄一档先砍「加载顺序」：1100 左右名称列只剩一百多像素，
-   会被 WORKSHOP 徽章吃光，标题显示成一个字母。
-
-   隐藏走 :deep()：合集行是子组件（GroupRow.vue）渲染的，scoped 的 `.col-rank`
-   带的是本组件的 data-v 属性，选不中它内部那几个 cell —— 合集行会比别人多出
-   一格，整格被挤到下一行去（编辑/删除按钮跑到行尾另起一行）。 */
-@media (max-width: 1160px) {
+@container modlist (max-width: 860px) {
   .table {
-    /* 加载顺序列已隐藏 → 少一档（选择 / 名称 / 体积 / 标签 / 状态 / 操作） */
-    --cols: 22px minmax(0, 1fr) 70px 88px 78px 96px;
+    --cols: 22px minmax(0, 1fr) 66px 96px 90px 48px 84px;
   }
 
-  .table :deep(.col-rank) {
+  .table.prio-mode {
+    /* 箭头按钮缩到 18：序号 14 + 2 + 18 + 2 + 18 = 54，60 塞得下 */
+    --cols: 22px minmax(0, 1fr) 66px 96px 90px 60px 84px;
+  }
+
+  /* 同上：合集行的序号 / 箭头按钮在 GroupRow 里，必须 :deep() 才收得到 */
+  .table :deep(.col-rank .rank-num) {
+    width: 14px;
+  }
+
+  .table :deep(.col-rank .rank-ctrl) {
+    gap: 2px;
+  }
+
+  .table :deep(.col-rank .rank-btn) {
+    width: 18px;
+    height: 18px;
+  }
+}
+
+/* 再窄就把标签列收掉（加载顺序仍然留着：它是这个界面的核心信息，
+   藏起来比挤一点更难受；真窄到 <560 才连它一起收）。 */
+@container modlist (max-width: 700px) {
+  .table {
+    --cols: 22px minmax(0, 1fr) 62px 90px 48px 84px;
+  }
+
+  .table.prio-mode {
+    --cols: 22px minmax(0, 1fr) 62px 90px 60px 84px;
+  }
+
+  /* 隐藏走 :deep()：合集行是子组件（GroupRow.vue）渲染的，scoped 的 `.col-tags`
+     带的是本组件的 data-v 属性，选不中它内部那几个 cell —— 合集行会比别人多出
+     一格，整格被挤到下一行去（编辑/删除按钮跑到行尾另起一行）。 */
+  .table :deep(.col-tags) {
     display: none;
   }
 }
 
-@media (max-width: 1040px) {
-  .table {
-    /* 标签 + 加载顺序都隐藏 → 选择 / 名称 / 体积 / 状态 / 操作 */
-    --cols: 22px minmax(0, 1fr) 70px 92px 96px;
+@container modlist (max-width: 560px) {
+  .table,
+  .table.prio-mode {
+    --cols: 22px minmax(0, 1fr) 62px 90px 84px;
   }
 
   .table :deep(.col-tags),
@@ -1457,4 +1518,5 @@ const groupDropTarget = ref<string | null>(null);
     display: none;
   }
 }
+
 </style>

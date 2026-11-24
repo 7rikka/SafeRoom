@@ -853,11 +853,21 @@ pub async fn list_apply_push(
     library_id: Option<String>,
     id: String,
     install: bool,
+    // 推送前预检后用户确认改用的方式；不传则用设置里的方式。
+    // 只作用于本次推送，不写回设置文件。
+    mode: Option<String>,
 ) -> AppResult<ApplyListResult> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let state = handle.state::<AppState>();
-        let settings = state.settings()?;
+        let mut settings = state.settings()?;
+        // 用户确认改用推荐方式时覆盖本次推送；无效值忽略，仍用设置里的
+        if let Some(wanted) = mode.as_deref() {
+            let parsed = InstallMode::parse(wanted);
+            if parsed.as_str() == wanted.trim().to_ascii_lowercase() {
+                settings.install_mode = parsed.as_str().to_string();
+            }
+        }
         let lock = settings.addonlist_lock;
         let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
@@ -1206,6 +1216,56 @@ pub fn install_mode_set(state: State<'_, AppState>, mode: String) -> AppResult<S
     let value = InstallMode::parse(&mode).as_str().to_string();
     state.mutate_settings(|s| s.install_mode = value.clone())?;
     Ok(value)
+}
+
+/// 推送前预检：探测当前库到游戏 addons 之间，硬链接/符号链接到底能不能用。
+///
+/// 前端据此在真正推送前弹确认框（指定方式不可用时推荐复制），而不是等几百个
+/// 文件逐个回退完再甩一屏警告。探测本身只是建/删临时文件，不改任何设置。
+#[tauri::command]
+pub fn install_probe(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+) -> AppResult<libraries::InstallProbe> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    Ok(libraries::probe_install_modes(&settings, &ctx))
+}
+
+/// 前端崩了就把原因落盘。
+///
+/// 白屏是用户最难描述、我们最难复现的一类故障：窗口一片空白，控制台又拿不到
+/// （WebView2 的远程调试端口在这个环境里不开放）。前端在启动兜底里把错误原文
+/// 发过来，这里追加到 `%LOCALAPPDATA%\SafeRoom\frontend-error.log`，
+/// 事后直接看文件就知道断在哪一步。
+///
+/// 刻意用「追加」而不是「覆盖」：连着崩几次时，第一次的现场最完整。
+#[tauri::command]
+pub fn client_error(message: String, detail: Option<String>) -> AppResult<()> {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("SafeRoom");
+    let _ = std::fs::create_dir_all(&dir);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_default();
+    let line = format!(
+        "[{stamp}] {message}\n{}\n\n",
+        detail.unwrap_or_default()
+    );
+
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("frontend-error.log"))
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+    Ok(())
 }
 
 /// 在资源管理器里定位 vpk 文件。
@@ -4597,8 +4657,8 @@ pub fn conflict_state(
 
 /// 取消冲突检测：读路径的过程中随时停；没读全就不出结论（缺几个包必然少报）。
 #[tauri::command]
-pub fn conflict_cancel(state: State<'_, AppState>) -> bool {
-    state.conflicts.cancel()
+pub fn conflict_cancel(app: AppHandle, state: State<'_, AppState>) -> bool {
+    state.conflicts.cancel(Some(&app))
 }
 
 /* ---------------- 全库校验（后台任务） ---------------- */

@@ -114,16 +114,21 @@ function disableAll() {
       <tbody>
         <tr v-for="(mod, index) in members" :key="mod.fileName" :class="{ off: !mod.enabled }">
           <td class="c-name">
-            <!-- 合集内顺序 = 合集内加载顺序：分包地图的 part 先后就靠这一列 -->
-            <span class="g-rank" :title="`合集内第 ${index + 1} 个加载`">{{ index + 1 }}</span>
-            <button class="link" :title="nameOf(mod)" @click="emit('open', mod)">{{ nameOf(mod) }}</button>
-            <span
-              v-if="mod.versions > 1"
-              class="mini many"
-              :title="`库里还有同名的其它版本（共 ${mod.versions} 份）`"
-            >
-              多版本
-            </span>
+            <!-- 这一格必须是 flex 行：名字是行内块，长中文名在表格里会被当成一个
+                 不可拆的原子块，撑破单元格后整块被裁掉，只剩一个省略号接在序号后面
+                 （名字看着像没了）。交给 flex 分配宽度，名字才能按剩余空间正常截断 -->
+            <div class="n-wrap">
+              <!-- 合集内顺序 = 合集内加载顺序：分包地图的 part 先后就靠这一列 -->
+              <span class="g-rank" :title="`合集内第 ${index + 1} 个加载`">{{ index + 1 }}</span>
+              <button class="link" :title="nameOf(mod)" @click="emit('open', mod)">{{ nameOf(mod) }}</button>
+              <span
+                v-if="mod.versions > 1"
+                class="mini many"
+                :title="`库里还有同名的其它版本（共 ${mod.versions} 份）`"
+              >
+                多版本
+              </span>
+            </div>
           </td>
           <td class="c-file">
             <span class="mono" :title="mod.fileName">{{ mod.fileName }}</span>
@@ -189,6 +194,8 @@ function disableAll() {
 <style scoped>
 .g-detail {
   width: 100%;
+  /* 明细表自己的宽度档位：它比主表窄（缩在合集行下面），按视口算会算错 */
+  container: gdetail / inline-size;
 }
 
 .g-hint {
@@ -267,39 +274,60 @@ function disableAll() {
   border-bottom: 0;
 }
 
+/* 列宽：名称列**不写宽度**，让它吃掉所有剩下的宽度。
+   其余几列按内容定死——「启用」只放一个 30px 的开关（44px 够），「操作」只放
+   三颗 20px 的小按钮（66px 排下来 + 内边距 = 76px）。
+   从前这几列也是百分比，窗口一变它们就跟着变：宽了开关和按钮之间空出一大片，
+   窄了按钮被挤出格子、末尾那个只剩省略号（表格单元格是 overflow: hidden）。
+   留一列 auto 就彻底没有这个换算问题，多宽多窄都按内容给窄列、剩下的全给名称。
+   注：fixed 布局里百分比 + px 混用、总和又不到 100% 时，浏览器会把余量按比例
+   摊回那几列，所以窄列一律用 px、别再掺百分比。 */
 .c-name {
-  width: 24%;
+  width: auto;
 }
 
 .c-file {
   width: 19%;
 }
 
+/* 版本就写 1.0 这种两三个字符，52px 够放下，表头「版本」也不会折行 */
 .c-ver {
-  width: 8%;
+  width: 52px;
 }
 
+/* 日期是 `2022-11-04 12:10` 这种十六个字符，116px 里正好不截断 */
 .c-date {
-  width: 12%;
+  width: 116px;
 }
 
 .c-sha {
   width: 15%;
 }
 
-/* 单行开关那一列：开关本身 30px 宽，给 8% 刚好放下。
+/* 单行开关那一列：开关本身 30px 宽，左右各留 2px 就够。
    选择器带上 .g-table：`.g-table th` 那条把 text-align 固定成 left，单靠 .c-on
    压不住它，表头就会和下面居中的开关错开半格 */
 .g-table .c-on {
-  width: 8%;
+  width: 44px;
+  padding: 5px 2px;
   text-align: center;
 }
 
-/* 三个小按钮（合集内上移/下移、移出）并排，7% 放不下会把名字挤没 */
+/* 三颗小按钮（合集内上移/下移、移出）并排：3×20 + 2×3 的间距 = 66px，
+   加右边 4px 内边距，76px 刚好，一颗都不会被裁 */
 .c-act {
-  width: 14%;
+  width: 76px;
+  padding-left: 0;
+  padding-right: 4px;
   text-align: right;
   white-space: nowrap;
+}
+
+/* 窄到 850 以下就别摆 sha1 了：这一列又长又没人看，砍掉换出来的宽度留给名称 */
+@container gdetail (max-width: 850px) {
+  .c-sha {
+    display: none;
+  }
 }
 
 /* 明细里的开关比表格行那个小一号：这里一行只有 11.5px 字号，40px 的开关太抢眼。
@@ -327,7 +355,20 @@ tr.off {
   opacity: 0.55;
 }
 
+/* 名称格内的一行：序号 + 名字 + 「多版本」。名字占住剩下所有宽度，
+   宽度不够时在格子右沿截断——不能让名字自己按内容撑开（长中文会整块被裁） */
+.n-wrap {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
 .link {
+  /* 0 1 auto：名字按内容宽度排，宽度不够时才收缩（收缩了才有省略号）。
+     写成 1 1 auto 的话名字会把整格撑满，「多版本」标签被推到格子最右边、
+     跟名字隔着一大片空白，看着像另一个字段 */
+  flex: 0 1 auto;
+  min-width: 0;
   padding: 0;
   border: 0;
   background: transparent;
@@ -335,10 +376,14 @@ tr.off {
   font-size: 11.5px;
   cursor: pointer;
   text-align: left;
-  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
-  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+/* 「多版本」小标签不参与收缩，被挤掉的应该是名字而不是它 */
+.n-wrap .mini {
+  flex: 0 0 auto;
 }
 
 .link:hover {
