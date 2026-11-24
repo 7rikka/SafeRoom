@@ -3,14 +3,19 @@ import { computed } from "vue";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { useLibrary } from "@/composables/useLibrary";
-import { formatDate } from "@/utils";
+import { IMPORT_TAG, translateTag } from "@/tags";
+import { formatBytes, formatDate } from "@/utils";
 import type { ModEntry, ModGroup } from "@/types";
 
 /**
- * 合集的成员明细：名称、文件名、版本、工坊发布日期、sha1。
+ * 合集的成员明细：合集内加载顺序、名称、标签、大小、来源、版本、发布、sha1。
  *
  * 表格视图和卡片视图都展开这块，所以单独抽出来——两边的合集外壳长得不一样，
- * 但「合集里到底有哪几个文件」这件事必须显示得一模一样。
+ * 但「合集里到底有哪几个文件、谁先加载」这件事必须显示得一模一样。
+ *
+ * 以前这里有一列「文件名」（`2927231410/2927231410.vpk`）：一串数字 ID 又长又
+ * 占地方，把右边的操作按钮挤出了格子。文件名在详情面板里能看到，这一列改成
+ * 更有用的标签。
  */
 const props = defineProps<{
   group: ModGroup;
@@ -46,12 +51,13 @@ function shortSha1(mod: ModEntry): string {
 }
 
 /*
- * 子项自己就是一条 MOD 记录，启停走的是同一套（`addonlist.txt` 里按文件写一行）。
+ * 子项自己就是一条 MOD 记录，启停走的是同一套（启用 = 装进游戏 addons，
+ * 禁用 = 从 addons 撤掉并删掉 addonlist 里那条）。
  * 从前这里禁止单独开关，理由是「分包地图缺一块会报错」——但库外的工具（游戏内
  * 菜单、别的管理器）本来就改得动，界面上锁着只会让人以为坏了。现在照实给，
  * 缺部件的风险由用户自己判断，「全部启用 / 全部禁用」就在表头上。
  */
-const { isBusy, toggle, setGroupEnabled, displayTitle } = useLibrary();
+const { isBusy, toggle, setGroupEnabled, displayTitle, tagLang, tagSource } = useLibrary();
 
 const canEnableAll = computed(() => props.members.some((mod) => !mod.enabled));
 const canDisableAll = computed(() => props.members.some((mod) => mod.enabled));
@@ -65,6 +71,23 @@ function enableAll() {
 function disableAll() {
   void setGroupEnabled(props.members, false);
 }
+
+/**
+ * 这一行显示哪些标签：跟主表同一口径，只挑设置里选的那一套（工坊 / 内容）。
+ *
+ * 「本地导入」不在这儿——它是「这 MOD 从哪来的」，和 WORKSHOP 同级，放「来源」列。
+ */
+function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
+  const source = tagSource.value === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
+  return source
+    .filter((raw) => raw !== IMPORT_TAG)
+    .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) }));
+}
+
+/** 来源：工坊下载的标 WORKSHOP，其余（本地文件、早期导入）标本地 */
+function sourceLabel(mod: ModEntry): string {
+  return mod.isWorkshop ? "WORKSHOP" : "本地";
+}
 </script>
 
 <template>
@@ -77,7 +100,7 @@ function disableAll() {
     <div class="g-bar">
       <p class="g-hint">
         <Icon name="info" :size="12" />
-        合集的子项可以单独启用 / 禁用；整套一起用（分包地图）时要全开。
+        合集的子项可以单独启用 / 禁用；整套一起用（分包地图）时要全开。顺序即加载先后。
       </p>
       <div class="g-bulk">
         <button
@@ -102,10 +125,13 @@ function disableAll() {
     <table class="g-table">
       <thead>
         <tr>
+          <th class="c-rank" title="合集内的加载顺序：数字小的先加载">顺序</th>
           <th class="c-name">名称</th>
-          <th class="c-file">文件名</th>
+          <th class="c-tags">标签</th>
+          <th class="c-size">大小</th>
+          <th class="c-src">来源</th>
           <th class="c-ver">版本</th>
-          <th class="c-date">工坊发布日期</th>
+          <th class="c-date">发布</th>
           <th class="c-sha">sha1</th>
           <th class="c-on">启用</th>
           <th class="c-act"></th>
@@ -113,14 +139,18 @@ function disableAll() {
       </thead>
       <tbody>
         <tr v-for="(mod, index) in members" :key="mod.fileName" :class="{ off: !mod.enabled }">
+          <!-- 合集内顺序 = 合集内加载顺序：分包地图的 part 先后就靠这一列 -->
+          <td class="c-rank">
+            <span class="g-rank" :title="`合集内第 ${index + 1} 个加载`">{{ index + 1 }}</span>
+          </td>
           <td class="c-name">
             <!-- 这一格必须是 flex 行：名字是行内块，长中文名在表格里会被当成一个
                  不可拆的原子块，撑破单元格后整块被裁掉，只剩一个省略号接在序号后面
                  （名字看着像没了）。交给 flex 分配宽度，名字才能按剩余空间正常截断 -->
             <div class="n-wrap">
-              <!-- 合集内顺序 = 合集内加载顺序：分包地图的 part 先后就靠这一列 -->
-              <span class="g-rank" :title="`合集内第 ${index + 1} 个加载`">{{ index + 1 }}</span>
-              <button class="link" :title="nameOf(mod)" @click="emit('open', mod)">{{ nameOf(mod) }}</button>
+              <button class="link" :title="nameOf(mod)" @click="emit('open', mod)">
+                {{ nameOf(mod) }}
+              </button>
               <span
                 v-if="mod.versions > 1"
                 class="mini many"
@@ -130,8 +160,30 @@ function disableAll() {
               </span>
             </div>
           </td>
-          <td class="c-file">
-            <span class="mono" :title="mod.fileName">{{ mod.fileName }}</span>
+          <td class="c-tags">
+            <div class="tag-wrap">
+              <span v-for="tag in tagsOf(mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+                {{ tag.label }}
+              </span>
+              <span
+                v-if="tagsOf(mod).length > 2"
+                class="tag more"
+                :title="tagsOf(mod).slice(2).map((t) => t.label).join('、')"
+              >
+                +{{ tagsOf(mod).length - 2 }}
+              </span>
+              <span v-if="!tagsOf(mod).length" class="faint">—</span>
+            </div>
+          </td>
+          <td class="c-size num">{{ formatBytes(mod.sizeBytes) }}</td>
+          <td class="c-src">
+            <span
+              class="mini"
+              :class="mod.isWorkshop ? 'workshop' : 'local'"
+              :title="mod.isWorkshop ? '从创意工坊下载' : '本地文件（导入或手动放入）'"
+            >
+              {{ sourceLabel(mod) }}
+            </span>
           </td>
           <td class="c-ver">
             <span v-if="mod.version" class="mono">{{ mod.version }}</span>
@@ -184,7 +236,7 @@ function disableAll() {
           </td>
         </tr>
         <tr v-if="!members.length">
-          <td colspan="7" class="g-empty">这个合集里没有还能找到的文件了。</td>
+          <td colspan="10" class="g-empty">这个合集里没有还能找到的文件了。</td>
         </tr>
       </tbody>
     </table>
@@ -274,25 +326,54 @@ function disableAll() {
   border-bottom: 0;
 }
 
-/* 列宽：名称列**不写宽度**，让它吃掉所有剩下的宽度。
-   其余几列按内容定死——「启用」只放一个 30px 的开关（44px 够），「操作」只放
-   三颗 20px 的小按钮（66px 排下来 + 内边距 = 76px）。
-   从前这几列也是百分比，窗口一变它们就跟着变：宽了开关和按钮之间空出一大片，
-   窄了按钮被挤出格子、末尾那个只剩省略号（表格单元格是 overflow: hidden）。
-   留一列 auto 就彻底没有这个换算问题，多宽多窄都按内容给窄列、剩下的全给名称。
-   注：fixed 布局里百分比 + px 混用、总和又不到 100% 时，浏览器会把余量按比例
-   摊回那几列，所以窄列一律用 px、别再掺百分比。 */
+/* 列宽：名称列**不写宽度**，让它吃掉所有剩下的宽度。其余几列按内容定死，
+   全部用 px —— fixed 布局里百分比 + px 混用、总和又不到 100% 时，浏览器会把
+   余量按比例摊回那几列，宽度就不受控了。
+
+   从前「操作」列也是这样算出来 76px 的，但整张表比容器宽，右边那三颗按钮被
+   挤到格子外、被 overflow: hidden 裁掉——所以合集行的明细块要跨满整行
+   （见 GroupRow.vue 的 .group-expand），列宽也一律按内容给。
+
+   下面每条都带 `.g-table ` 前缀：`.g-table td { padding: 5px 6px }` 是 (0,1,1)，
+   单个类名 (0,1,0) 压不动它，内边距的调整会整条失效（操作列因此多出 12px，
+   三颗按钮正好被挤出格子）。 */
+.g-table .c-rank {
+  width: 38px;
+  padding-right: 0;
+}
+
 .c-name {
   width: auto;
 }
 
-.c-file {
-  width: 19%;
+/* 标签列：两个胶囊 + 「+N」，132px 够两三个字的中文标签 */
+.g-table .c-tags {
+  width: 132px;
+  padding-left: 4px;
 }
 
-/* 版本就写 1.0 这种两三个字符，52px 够放下，表头「版本」也不会折行 */
-.c-ver {
-  width: 52px;
+/* 「1.8 MB」这种：62px 够放，右对齐让数字竖着能对上。
+   表头也跟着右对齐（`.g-table th` 那条把 text-align 固定成 left，所以要带 th 提优先级），
+   否则「大小」两个字贴在左沿、数字贴右沿，看着像两列 */
+.g-table .c-size {
+  width: 66px;
+  padding-left: 2px;
+  padding-right: 4px;
+  text-align: right;
+}
+
+/* WORKSHOP 是七个字母，9px 字号 + 左右 5px 内边距 ≈ 66px，给 76 不至于贴边 */
+.g-table .c-src {
+  width: 78px;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+/* 版本就写 1.0 这种两三个字符，48px 够放下，表头「版本」也不会折行 */
+.g-table .c-ver {
+  width: 48px;
+  padding-left: 4px;
+  padding-right: 4px;
 }
 
 /* 日期是 `2022-11-04 12:10` 这种十六个字符，116px 里正好不截断 */
@@ -301,7 +382,7 @@ function disableAll() {
 }
 
 .c-sha {
-  width: 15%;
+  width: 104px;
 }
 
 /* 单行开关那一列：开关本身 30px 宽，左右各留 2px 就够。
@@ -314,8 +395,8 @@ function disableAll() {
 }
 
 /* 三颗小按钮（合集内上移/下移、移出）并排：3×20 + 2×3 的间距 = 66px，
-   加右边 4px 内边距，76px 刚好，一颗都不会被裁 */
-.c-act {
+   加右边 4px 内边距，72px 就够，76px 的格子还有富余 */
+.g-table .c-act {
   width: 76px;
   padding-left: 0;
   padding-right: 4px;
@@ -323,9 +404,33 @@ function disableAll() {
   white-space: nowrap;
 }
 
-/* 窄到 850 以下就别摆 sha1 了：这一列又长又没人看，砍掉换出来的宽度留给名称 */
-@container gdetail (max-width: 850px) {
+/* 窄下来先砍最没人看的：发布日期 → sha1 → 版本。标签、大小、来源、顺序这些都留着 ——
+   它们才是「这一份是干什么的、装没装、多大」的答案。
+
+   这三个数不是拍脑袋来的，是按「名称列至少留 190px」反推的：
+   - 定宽列合计 482px（顺序 38 + 标签 132 + 大小 66 + 来源 78 + 版本 48 + 启用 44 + 操作 76）
+   - 加发布日期 116 → 598；再加 sha1 104 → 702
+   于是全放得下的最低宽度是 702 + 190 = 892，藏掉日期是 598 + 190 = 788，
+   再藏掉 sha1 是 482 + 190 = 672，取整成 890 / 780 / 670。
+
+   ⚠️ 这里的 px 是**布局**尺寸，不是视觉尺寸：界面字号是 `html { zoom: 1.25 }`
+   （见 utils.uiZoom），1320px 的窗口下这块明细的 offsetWidth 只有 719，而
+   `getBoundingClientRect().width` 会乘上 zoom 报 899。断点按布局尺寸写才对得上
+   CSS 里的列宽，按 rect 的数值写会把三列全藏掉。 */
+@container gdetail (max-width: 890px) {
+  .c-date {
+    display: none;
+  }
+}
+
+@container gdetail (max-width: 780px) {
   .c-sha {
+    display: none;
+  }
+}
+
+@container gdetail (max-width: 670px) {
+  .c-ver {
     display: none;
   }
 }
@@ -355,7 +460,7 @@ tr.off {
   opacity: 0.55;
 }
 
-/* 名称格内的一行：序号 + 名字 + 「多版本」。名字占住剩下所有宽度，
+/* 名称格内的一行：名字 + 「多版本」。名字占住剩下所有宽度，
    宽度不够时在格子右沿截断——不能让名字自己按内容撑开（长中文会整块被裁） */
 .n-wrap {
   display: flex;
@@ -390,28 +495,79 @@ tr.off {
   color: var(--accent);
 }
 
-.mini {
-  margin-left: 4px;
+/* 标签胶囊：和主表（ModTable.vue）同一副样子。那边是 scoped 样式，落不到子组件里，
+   所以这里照抄一份——改一处记得改另一处。 */
+.tag-wrap {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tag {
+  flex: 0 1 auto;
+  max-width: 58px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 9.5px;
-  padding: 1px 4px;
-  border-radius: 3px;
-  border: 1px solid var(--border-strong);
+  padding: 1px 5px;
+  border-radius: 4px;
   color: var(--text-2);
-  background: var(--fill-soft);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.tag.more {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
+/* 来源 / 多版本的小胶囊，同样是主表那副样子 */
+.mini {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 15px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  border: 1px solid transparent;
+  white-space: nowrap;
 }
 
 .mini.many {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
+  margin-left: 4px;
+  color: var(--text-2);
+  background: var(--fill-soft);
+  border-color: var(--border-strong);
+  letter-spacing: 0;
+}
+
+.mini.workshop {
+  color: var(--info-text);
+  background: var(--info-soft);
+  border-color: var(--info-line);
+}
+
+.mini.local {
+  color: var(--text-2);
+  background: var(--fill-soft);
+  border-color: var(--border-strong);
+  letter-spacing: 0;
 }
 
 .mono {
   font-size: 10.5px;
 }
 
-.c-file .mono {
+.num {
+  font-size: 11.5px;
   color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 
 .sha {
@@ -459,9 +615,8 @@ tr.off {
 .g-rank {
   display: inline-grid;
   place-items: center;
-  min-width: 15px;
-  height: 15px;
-  margin-right: 5px;
+  min-width: 16px;
+  height: 16px;
   padding: 0 3px;
   border-radius: 4px;
   background: var(--fill-soft);

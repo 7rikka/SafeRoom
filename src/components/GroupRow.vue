@@ -632,6 +632,9 @@ const unionTags = computed(() => {
    也还剩二十几像素，收起时那一条细缝一直在 */
 .group-expand {
   display: block;
+  /* 外层 .row 是 7 列的 grid，明细块必须跨满整行：只占第一列（22px）时，
+     它会按内容的最小宽度往右溢出，右边那几颗操作按钮就被父级的 overflow 裁掉了 */
+  grid-column: 1 / -1;
   min-height: 0;
   padding: 0;
   overflow: hidden;
