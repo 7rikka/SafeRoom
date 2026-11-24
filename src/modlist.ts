@@ -13,6 +13,16 @@ import type { ListItem, ModList } from "./types";
  * 没有顺序字段：`mods` 数组的次序就是加载顺序，第几个就是第几。
  * **本地导入的 MOD（没有工坊 id）不进分享码**——对方那端根本没有这个文件可找，
  * 写进去只会变成一个指向空处的条目。
+ *
+ * 合集归组单独放一张 `groups` 表，成员行只记 `group` 引用：
+ *
+ * ```json
+ * SR1:{"name":"mod","groups":[{"id":"g1","name":"Silent Hill"}],
+ *      "mods":[{"name":"寂静岭 (1/4)","id":"111","group":"g1"}]}
+ * ```
+ *
+ * 不把合集名摊在每条成员上——一个 30 段的分包地图会把名字重复 30 遍，
+ * 分享码白白长一截，还容易超过二维码容量。
  * 之所以回到明文 JSON：先要能一眼看清分享码里到底装了什么，出问题好核对；
  * 压缩（SR2）留作后续再上，解码这边一直认。
  *
@@ -30,7 +40,7 @@ const PREFIX_V2 = "SR2:";
 const MAX_CODE_LENGTH = 12000;
 
 /**
- * 分享码里的一条：只有 `name` 和 `id`。
+ * 分享码里的一条：只有 `name` 和 `id`（外加可选的合集引用 `group`）。
  *
  * 不带顺序字段——数组位置即顺序，写 `order` 等于把同一个信息存两遍，
  * 还给了「数组顺序和 order 打架」这种自相矛盾的可能。
@@ -38,6 +48,21 @@ const MAX_CODE_LENGTH = 12000;
 interface ShareModRow {
   name: string;
   id: string;
+  /** 所属合集：指向 `groups[].id`；没有这个字段就是单独加进来的一条 */
+  group?: string;
+}
+
+/** 分享码里的一个合集：id 只在本次分享里有意义，name 是发出去时的快照 */
+interface ShareGroupRow {
+  id: string;
+  name: string;
+}
+
+interface SharePayload {
+  name: string;
+  /** 只有清单里真的有合集时才写这一节，老码没有它也能照常解 */
+  groups?: ShareGroupRow[];
+  mods: ShareModRow[];
 }
 
 function b64urlDecode(code: string): string {
@@ -86,17 +111,33 @@ function fileFromWorkshop(id: string): string {
 /** 清单 → 分享码：`SR1:` + 明文 JSON */
 export async function encodeShare(list: Pick<ModList, "name" | "mods">): Promise<string> {
   const rows: ShareModRow[] = [];
+  const groups: ShareGroupRow[] = [];
+  const groupNames = new Map<string, string>();
   for (const item of list.mods) {
     // 本地导入的 MOD 没有工坊 id：对方没有这个文件、也没地方去下，
     // 塞进分享码只会变成一个指向空处的条目。直接跳过。
     if (!item.workshopId) continue;
-    rows.push({ name: item.title ?? "", id: item.workshopId });
+    const row: ShareModRow = { name: item.title ?? "", id: item.workshopId };
+    // 合集成员在清单里是连续一段，带上同一个 groupId；名字只记一次。
+    const gid = item.groupId?.trim();
+    if (gid) {
+      row.group = gid;
+      if (!groupNames.has(gid)) {
+        const name = item.groupName?.trim() || "合集";
+        groupNames.set(gid, name);
+        groups.push({ id: gid, name });
+      }
+    }
+    rows.push(row);
   }
   if (!rows.length) {
     throw new Error("清单里的 MOD 全是本地导入的（没有工坊 id），分享不出去");
   }
 
-  const code = PREFIX_V1 + JSON.stringify({ name: list.name, mods: rows });
+  const payload: SharePayload = groups.length
+    ? { name: list.name, groups, mods: rows }
+    : { name: list.name, mods: rows };
+  const code = PREFIX_V1 + JSON.stringify(payload);
   if (code.length > MAX_CODE_LENGTH) {
     throw new Error(
       `清单太大（${list.mods.length} 个 MOD），分享码 ${code.length} 字符。可以先拆成两个清单再分享。`,
@@ -116,18 +157,29 @@ function tryParseJson(text: string): unknown | null {
 /**
  * 新格式条目 → ListItem。数组位置即加载顺序，这里不看任何顺序字段
  * （老码里可能还留着 `order`，忽略即可，顺序本来就和数组一致）。
- * 文件名优先用显式 `file`。
+ * 文件名优先用显式 `file`；合集名从顶层 `groups` 表里查，查不到再用行内的。
  */
-function rowFromObject(raw: Record<string, unknown>): ListItem | null {
+function rowFromObject(raw: Record<string, unknown>, groups: Map<string, string>): ListItem | null {
   const id = typeof raw.id === "string" ? raw.id.trim() : typeof raw.id === "number" ? String(raw.id) : "";
   const file = typeof raw.file === "string" && raw.file ? raw.file : id ? fileFromWorkshop(id) : "";
   if (!file) return null;
+
+  // 新码写 `group`；也认行内直接给 `groupId` / `groupName` 的写法，省得以后再改一次
+  const groupId =
+    typeof raw.group === "string" && raw.group.trim()
+      ? raw.group.trim()
+      : typeof raw.groupId === "string" && raw.groupId.trim()
+        ? raw.groupId.trim()
+        : null;
+  const inlineName =
+    typeof raw.groupName === "string" && raw.groupName.trim() ? raw.groupName.trim() : null;
+
   return {
     file,
     title: typeof raw.name === "string" && raw.name ? raw.name : null,
     workshopId: id || null,
-    groupId: null,
-    groupName: null,
+    groupId,
+    groupName: groupId ? (groups.get(groupId) ?? inlineName ?? "合集") : null,
   };
 }
 
@@ -159,10 +211,16 @@ function rowFromArray(row: unknown[]): ListItem | null {
   };
 }
 
-/** 两种 payload 形状都收：新的 `{name, mods:[对象]}`、旧的 `{n, m:[数组]}` */
+/** 两种 payload 形状都收：新的 `{name, groups, mods:[对象]}`、旧的 `{n, m:[数组]}` */
 function readPayload(parsed: unknown): { name: string; mods: ListItem[] } {
   if (!parsed || typeof parsed !== "object") throw new Error("分享码里的内容不是清单");
-  const obj = parsed as { name?: unknown; n?: unknown; mods?: unknown; m?: unknown };
+  const obj = parsed as {
+    name?: unknown;
+    n?: unknown;
+    groups?: unknown;
+    mods?: unknown;
+    m?: unknown;
+  };
 
   const name =
     typeof obj.name === "string" && obj.name.trim()
@@ -171,12 +229,25 @@ function readPayload(parsed: unknown): { name: string; mods: ListItem[] } {
         ? obj.n.trim()
         : "";
 
+  // 合集 id → 名称；没有这一节的（老码）就当全是散装条目
+  const groups = new Map<string, string>();
+  if (Array.isArray(obj.groups)) {
+    for (const raw of obj.groups) {
+      if (!raw || typeof raw !== "object") continue;
+      const row = raw as Record<string, unknown>;
+      const gid = typeof row.id === "string" ? row.id.trim() : "";
+      if (!gid || groups.has(gid)) continue;
+      const gname = typeof row.name === "string" && row.name.trim() ? row.name.trim() : "合集";
+      groups.set(gid, gname);
+    }
+  }
+
   const mods: ListItem[] = [];
   if (Array.isArray(obj.mods)) {
     // 不排序：数组次序就是加载顺序，原样收下
     for (const raw of obj.mods) {
       if (!raw || typeof raw !== "object") continue;
-      const item = rowFromObject(raw as Record<string, unknown>);
+      const item = rowFromObject(raw as Record<string, unknown>, groups);
       if (item) mods.push(item);
     }
   } else if (Array.isArray(obj.m)) {

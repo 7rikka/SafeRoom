@@ -1036,6 +1036,76 @@ const shareError = ref("");
 /** 本次分享被排除掉的本地 MOD 名字（没有工坊 id，进不了分享码） */
 const shareLocalNames = ref<string[]>([]);
 
+/** 分享面板里的一行：合集头或成员（成员缩进一级） */
+interface SharePreviewRow {
+  key: string;
+  kind: "group" | "mod";
+  title: string;
+  /** 左侧的序号，和编辑视图里的 #n 对得上 */
+  label: string;
+  depth: number;
+  /** 合集成员数（只有合集行有） */
+  count?: number;
+}
+
+/**
+ * 分享内容预览：合集按「一行头 + 缩进成员」排，和编辑视图的层级一致。
+ *
+ * 只列真正会进分享码的条目（本地导入的没有工坊 id，跳过）；合集整组都被跳过时
+ * 连头也不显示——不然会看到一个空合集。
+ */
+const sharePreview = computed<SharePreviewRow[]>(() => {
+  const mods = selected.value?.mods ?? [];
+  const out: SharePreviewRow[] = [];
+  let i = 0;
+  while (i < mods.length) {
+    const item = mods[i];
+    const gid = item.groupId?.trim() ?? "";
+    if (gid) {
+      let end = i;
+      while (end + 1 < mods.length && (mods[end + 1].groupId?.trim() ?? "") === gid) end += 1;
+      const members = mods
+        .slice(i, end + 1)
+        .map((mod, offset) => ({ mod, pos: i + offset }))
+        .filter((m) => !!m.mod.workshopId);
+      if (members.length) {
+        out.push({
+          key: `g:${gid}:${i}`,
+          kind: "group",
+          title: item.groupName?.trim() || "合集",
+          label: `#${i + 1}–${end + 1}`,
+          depth: 0,
+          count: members.length,
+        });
+        for (const m of members) {
+          out.push({
+            key: m.mod.file,
+            kind: "mod",
+            title: m.mod.title || m.mod.file,
+            label: `#${m.pos + 1}`,
+            depth: 1,
+          });
+        }
+      }
+      i = end + 1;
+      continue;
+    }
+    if (item.workshopId) {
+      out.push({
+        key: item.file,
+        kind: "mod",
+        title: item.title || item.file,
+        label: `#${i + 1}`,
+        depth: 0,
+      });
+    }
+    i += 1;
+  }
+  return out;
+});
+
+const shareGroupCount = computed(() => sharePreview.value.filter((row) => row.kind === "group").length);
+
 /** 本地导入的 MOD：没有工坊 id，分享码里放不进去 */
 function localOnlyMods(list: ModList): ListItem[] {
   return list.mods.filter((item) => !item.workshopId);
@@ -1062,7 +1132,7 @@ async function openShare() {
       title: "有本地导入的 MOD 不会被分享",
       message: `《${list.name}》里的 ${locals.length} 个 MOD 是本地导入的（没有工坊 id）：${names.join("、")}${tail}。`,
       detail:
-        `分享码只记工坊 id 和名称，这 ${locals.length} 个不会出现在分享内容里；` +
+        `分享码只记工坊 id、名称和合集归组，这 ${locals.length} 个不会出现在分享内容里；` +
         `其余 ${shareable} 个照常分享。`,
       confirmText: "继续分享",
     });
@@ -1648,9 +1718,29 @@ onUnmounted(() => {
                       {{ savingQr ? "保存中…" : "保存二维码" }}
                     </button>
                     <span class="share-count">
-                      {{ selected?.mods.length }} 个 MOD · 分享码 {{ shareCode.length }} 字符
+                      {{ selected?.mods.length }} 个 MOD<template v-if="shareGroupCount">（{{ shareGroupCount }} 个合集）</template>
+                      · 分享码 {{ shareCode.length }} 字符
                     </span>
                   </div>
+
+                  <div v-if="sharePreview.length" class="share-tree">
+                    <div class="share-tree-head">
+                      <span>分享内容</span>
+                      <span class="share-tree-tip">合集一行、成员缩进，对方导入后也是这个层级</span>
+                    </div>
+                    <ul>
+                      <li
+                        v-for="row in sharePreview"
+                        :key="row.key"
+                        :class="[`t-${row.kind}`, { child: row.depth > 0 }]"
+                      >
+                        <span class="t-label mono">{{ row.label }}</span>
+                        <span class="t-title" :title="row.title">{{ row.title }}</span>
+                        <span v-if="row.kind === 'group'" class="t-chip">合集 {{ row.count }}</span>
+                      </li>
+                    </ul>
+                  </div>
+
                   <p v-if="shareLocalNames.length" class="share-warn">
                     <Icon name="alert" :size="13" />
                     已排除 {{ shareLocalNames.length }} 个本地导入的 MOD（没有工坊 id）：
@@ -1659,8 +1749,9 @@ onUnmounted(() => {
                   </p>
                   <p class="share-note">
                     对方在「MOD 库 → 清单 → 导入分享码」里粘贴即可。<br />
-                    分享码只包含清单名称、每个 MOD 的名称和工坊 id（数组顺序即加载顺序），<br />
-                    不包含 MOD 本体；本地导入的 MOD 没有工坊 id，不会出现在分享内容里。
+                    分享码只包含清单名称、每个 MOD 的名称和工坊 id（数组顺序即加载顺序），
+                    合集以归组的形式带上；不包含 MOD 本体。<br />
+                    本地导入的 MOD 没有工坊 id，不会出现在分享内容里。
                   </p>
                 </div>
               </div>
@@ -2495,6 +2586,86 @@ onUnmounted(() => {
 
 .share-count {
   font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+/* 分享内容预览：合集头一行、成员缩进，先让人看清发出去的是什么结构 */
+.share-tree {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  overflow: hidden;
+  background: var(--panel);
+}
+
+.share-tree-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--fill);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.share-tree-tip {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.share-tree ul {
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  max-height: 176px;
+  overflow-y: auto;
+}
+
+.share-tree li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.share-tree li.t-group {
+  background: var(--fill);
+  font-weight: 500;
+}
+
+/* 成员缩进一级：只靠左内边距，不改字体，长标题还能占满宽度 */
+.share-tree li.child {
+  padding-left: 28px;
+}
+
+.t-label {
+  flex: none;
+  width: 54px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.t-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t-chip {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 10.5px;
   color: var(--text-dim);
 }
 
