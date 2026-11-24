@@ -53,6 +53,7 @@ import type {
   Settings,
   SprayResult,
   SprayPlan,
+  SprayStageResult,
   ToggleResult,
   VpkEntryView,
   VpkSummary,
@@ -1379,7 +1380,53 @@ export const api = {
     coverBytes: number;
     /** 是否生成材质 .vmt；false 时 vmtBytes 为 0 */
     vmt: boolean;
+    /** 多张喷漆：逐张的贴图名 / 显示名 / 帧数；空数组则按单张字段算 */
+    items?: {
+      name: string;
+      label: string;
+      frameCount: number;
+      animated: boolean;
+      frameRate: number;
+    }[];
   }) => call<SprayPlan>("spray_plan", { req: payload }, () => mockApi.sprayPlan(payload)),
+
+  /** 批量打包第 1 步：把一张喷漆编码好落到临时目录（每次只传一张的像素） */
+  sprayStageItem: (payload: {
+    /** 空串表示新建会话，返回值里带回 */
+    session: string;
+    name: string;
+    width: number;
+    height: number;
+    /** 每帧 RGBA 的 base64 */
+    frames: string[];
+    format: string;
+    version: string;
+    mipmaps: boolean;
+    shader: string;
+    translucent: boolean;
+    ignoreZ: boolean;
+    animated: boolean;
+    frameRate: number;
+    vmt: boolean;
+  }) => call<SprayStageResult>("spray_stage_item", { req: payload }, () => mockApi.sprayStageItem(payload)),
+
+  /** 批量打包第 2 步：按最终顺序拼清单并成包 */
+  sprayPackFinish: (payload: {
+    session: string;
+    title: string;
+    author: string;
+    /** 顺序即喷漆菜单顺序 */
+    items: { name: string; label: string }[];
+    cover: string;
+    mode: "vpk" | "files";
+    outDir: string | null;
+    libraryId?: string | null;
+    fileName: string;
+  }) => call<SprayResult>("spray_pack_finish", { req: payload }, () => mockApi.sprayPackFinish(payload)),
+
+  /** 放弃这次批量打包，清掉暂存目录 */
+  sprayAbort: (session: string) =>
+    call<void>("spray_abort", { session }, () => mockApi.sprayAbort()),
 
   vpkSummary: (path: string) =>
     call<VpkSummary>("vpk_summary", { path }, () => mockApi.vpkSummary(path)),

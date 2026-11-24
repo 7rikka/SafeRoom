@@ -44,6 +44,8 @@ import type {
   Settings,
   SprayResult,
   SprayPlan,
+  SprayPlanItem,
+  SprayStageResult,
   UpdateCheck,
   UpdatePrefs,
   ToggleResult,
@@ -1816,7 +1818,48 @@ export const mockApi = {
       fileName: `${payloadIn.name}.vpk`,
       bytes: 420_000 + (payloadIn.frames?.length ?? 1) * 12_000,
       textureName: payloadIn.name,
+      count: 1,
     };
+  },
+
+  async sprayStageItem(payloadIn: {
+    session: string;
+    name: string;
+    frames: string[];
+    animated: boolean;
+    vmt?: boolean;
+  }): Promise<SprayStageResult> {
+    await delay(120);
+    const vtfBytes = 48_000 + Math.max(1, payloadIn.frames.length) * 8_000;
+    return {
+      session: payloadIn.session || "mock-session",
+      name: payloadIn.name,
+      vtfBytes,
+      vmtBytes: payloadIn.vmt === false ? 0 : 220,
+      frames: Math.max(1, payloadIn.frames.length),
+      overLimit: vtfBytes > 512 * 1024,
+    };
+  },
+
+  async sprayPackFinish(payloadIn: {
+    items: { name: string; label: string }[];
+    mode?: "vpk" | "files";
+    fileName?: string;
+  }): Promise<SprayResult> {
+    await delay(500);
+    const stem = payloadIn.fileName || payloadIn.items[0]?.name || "spray";
+    const count = payloadIn.items.length;
+    return {
+      path: `E:\\L4D2-MODS\\${stem}.vpk`,
+      fileName: `${stem}.vpk`,
+      bytes: 300_000 + count * 90_000,
+      textureName: payloadIn.items[0]?.name ?? stem,
+      count,
+    };
+  },
+
+  async sprayAbort(): Promise<void> {
+    await delay(20);
   },
 
   async sprayPlan(payloadIn: {
@@ -1831,6 +1874,7 @@ export const mockApi = {
     coverBytes?: number;
     /** 关掉 VMT 时只算 vtf + addoninfo（+ 封面） */
     vmt?: boolean;
+    items?: { name: string; label: string; frameCount: number; animated: boolean }[];
   }): Promise<SprayPlan> {
     await delay(60);
     const w = payloadIn.width;
@@ -1852,20 +1896,58 @@ export const mockApi = {
         px += blockBytes(cw, ch);
       }
     }
-    const frames = Math.max(1, payloadIn.frameCount);
     const withVmt = payloadIn.vmt !== false;
-    const vtfBytes = 80 + px * frames;
-    const vmtBytes = withVmt ? 220 : 0;
     const addonInfoBytes = 180;
-    const manifestBytes = 96;
     const mipCount = payloadIn.mipmaps
       ? Math.max(1, Math.round(Math.log2(Math.max(w, h))) + 1)
       : 1;
     const coverBytes = payloadIn.coverBytes ?? 0;
+    const vmtFor = (name: string, animated: boolean, frames: number) =>
+      withVmt
+        ? `"UnlitGeneric"\n{\n\t"$basetexture" "vgui/logos/${name}"\n\t"$translucent" "1"\n\t"$vertexalpha" "1"\n\t"$nolod" "1"${animated && frames > 1 ? '\n\t"Proxies"\n\t{\n\t\t"AnimatedTexture"\n\t\t{\n\t\t\t"animatedTextureVar" "$basetexture"\n\t\t}\n\t}' : ""}\n}\n`
+        : "";
+
+    // 多张：逐张算，总量是各张之和（清单按行数增长）
+    if (payloadIn.items?.length) {
+      const plans: SprayPlanItem[] = payloadIn.items.map((it) => {
+        const frames = Math.max(1, it.frameCount);
+        const vtfBytes = 80 + px * frames;
+        const vmtBytes = withVmt ? 220 : 0;
+        return {
+          name: it.name,
+          label: it.label || it.name,
+          vtfBytes,
+          vmtBytes,
+          frames,
+          overLimit: vtfBytes > 512 * 1024,
+          vmt: vmtFor(it.name, it.animated, frames),
+        };
+      });
+      const vtfBytes = plans.reduce((s, p) => s + p.vtfBytes, 0);
+      const vmtBytes = plans.reduce((s, p) => s + p.vmtBytes, 0);
+      const frames = plans.reduce((s, p) => s + p.frames, 0);
+      const manifestBytes = 96 + (plans.length - 1) * 48;
+      return {
+        vmt: plans[0]?.vmt ?? "",
+        vtfBytes,
+        vmtBytes,
+        addonInfoBytes,
+        manifestBytes,
+        vpkBytes: vtfBytes + vmtBytes + addonInfoBytes + manifestBytes + coverBytes,
+        mipCount,
+        frames,
+        coverBytes,
+        l4d2Limit: 512 * 1024,
+        items: plans,
+      };
+    }
+
+    const frames = Math.max(1, payloadIn.frameCount);
+    const vtfBytes = 80 + px * frames;
+    const vmtBytes = withVmt ? 220 : 0;
+    const manifestBytes = 96;
     return {
-      vmt: withVmt
-        ? `"UnlitGeneric"\n{\n\t"$basetexture" "vgui/logos/${payloadIn.name}"\n\t"$translucent" "1"\n\t"$vertexalpha" "1"\n\t"$nolod" "1"${payloadIn.animated && frames > 1 ? '\n\t"Proxies"\n\t{\n\t\t"AnimatedTexture"\n\t\t{\n\t\t\t"animatedTextureVar" "$basetexture"\n\t\t}\n\t}' : ""}\n}\n`
-        : "",
+      vmt: vmtFor(payloadIn.name, payloadIn.animated, frames),
       vtfBytes,
       vmtBytes,
       addonInfoBytes,
@@ -1875,6 +1957,17 @@ export const mockApi = {
       frames,
       coverBytes,
       l4d2Limit: 512 * 1024,
+      items: [
+        {
+          name: payloadIn.name,
+          label: payloadIn.title || payloadIn.name,
+          vtfBytes,
+          vmtBytes,
+          frames,
+          overLimit: vtfBytes > 512 * 1024,
+          vmt: vmtFor(payloadIn.name, payloadIn.animated, frames),
+        },
+      ],
     };
   },
 

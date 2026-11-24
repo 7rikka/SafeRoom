@@ -5721,6 +5721,8 @@ pub struct SprayResult {
     pub file_name: String,
     pub bytes: u64,
     pub texture_name: String,
+    /// 这次打进去几张喷漆（单张路径恒为 1）
+    pub count: usize,
 }
 
 #[tauri::command]
@@ -5835,6 +5837,7 @@ pub async fn spray_build(
                 file_name: format!("{texture}.vtf"),
                 bytes,
                 texture_name: texture,
+                count: 1,
             });
         }
 
@@ -5848,6 +5851,7 @@ pub async fn spray_build(
             file_name: key,
             bytes,
             texture_name: texture,
+            count: 1,
         })
     })
     .await
@@ -5891,6 +5895,36 @@ pub struct SprayPlanRequest {
     /// 是否生成材质 `.vmt`；关掉后预估里的 vmtBytes 为 0、VMT 预览为空
     #[serde(default = "default_true")]
     pub vmt: bool,
+    /// 多张喷漆：每张的贴图名 / 显示名 / 帧数。给空数组时退回单张字段
+    #[serde(default)]
+    pub items: Vec<SprayPlanItemReq>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayPlanItemReq {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub frame_count: u32,
+    #[serde(default)]
+    pub animated: bool,
+    #[serde(default)]
+    pub frame_rate: u32,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayPlanItemRes {
+    pub name: String,
+    pub label: String,
+    pub vtf_bytes: usize,
+    pub vmt_bytes: usize,
+    pub frames: u32,
+    pub over_limit: bool,
+    /// 这张的 VMT 文本（关掉 VMT 时为空串）
+    pub vmt: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -5907,6 +5941,8 @@ pub struct SprayPlanResult {
     pub frames: u32,
     pub cover_bytes: usize,
     pub l4d2_limit: usize,
+    /// 逐张明细（顺序同请求里的 items）
+    pub items: Vec<SprayPlanItemRes>,
 }
 
 #[tauri::command]
@@ -5947,7 +5983,22 @@ pub async fn spray_plan(req: SprayPlanRequest) -> AppResult<SprayPlanResult> {
         opts.format,
         req.mipmaps,
     )?;
-    let info = spray::plan(&opts, req.width, req.height, req.frame_count, req.mipmaps);
+    let info = if req.items.is_empty() {
+        spray::plan(&opts, req.width, req.height, req.frame_count, req.mipmaps)
+    } else {
+        let metas: Vec<spray::SprayItemMeta> = req
+            .items
+            .iter()
+            .map(|it| spray::SprayItemMeta {
+                name: spray::sanitize_name(&it.name).unwrap_or_else(|_| "spray".to_string()),
+                label: it.label.trim().to_string(),
+                frames: it.frame_count.max(1),
+                animated: it.animated,
+                frame_rate: if it.frame_rate == 0 { 10 } else { it.frame_rate },
+            })
+            .collect();
+        spray::plan_pack(&opts, req.width, req.height, &metas, req.mipmaps)
+    };
     Ok(SprayPlanResult {
         vmt: info.vmt,
         vtf_bytes: info.vtf_bytes,
@@ -5959,7 +6010,439 @@ pub async fn spray_plan(req: SprayPlanRequest) -> AppResult<SprayPlanResult> {
         frames: info.frames,
         cover_bytes: info.cover_bytes,
         l4d2_limit: info.l4d2_limit,
+        items: info
+            .items
+            .into_iter()
+            .map(|it| SprayPlanItemRes {
+                name: it.name,
+                label: it.label,
+                vtf_bytes: it.vtf_bytes,
+                vmt_bytes: it.vmt_bytes,
+                frames: it.frames,
+                over_limit: it.over_limit,
+                vmt: it.vmt,
+            })
+            .collect(),
     })
+}
+
+/* ---------------- 工具箱：多张喷漆（逐张暂存 → 一次成包） ---------------- */
+
+/// 暂存根目录：`%TEMP%/saferoom-spray/<session>/items/<name>.vtf`。
+///
+/// 为什么不把 16 张的像素塞进一个请求：单张 512×512×30 帧 base64 就有 31 MB，
+/// 16 张一次性过 IPC 会直接卡死。逐张暂存后，每次只传一张，失败也能只重试那一张。
+fn spray_sessions_root() -> PathBuf {
+    std::env::temp_dir().join("saferoom-spray")
+}
+
+/// session 名只允许 ASCII 字母数字与 `-`，杜绝 `..` 之类的路径穿越
+fn spray_session_dir(session: &str) -> AppResult<PathBuf> {
+    let ok = !session.is_empty()
+        && session.len() <= 48
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !ok {
+        return Err(AppError::other("暂存会话无效，请重新生成"));
+    }
+    Ok(spray_sessions_root().join(session))
+}
+
+fn new_spray_session() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}", nanos)
+}
+
+/// 清掉 12 小时前留下的暂存目录（程序被杀掉时来不及删的那种）
+fn prune_spray_sessions() {
+    let root = spray_sessions_root();
+    let Ok(read) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .map(|d| d.as_secs() > 12 * 3600)
+            .unwrap_or(false);
+        if stale {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayStageRequest {
+    /// 空串表示新建一个会话，返回值里带回
+    #[serde(default)]
+    pub session: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// 每帧 RGBA 的 base64（w*h*4）
+    #[serde(default)]
+    pub frames: Vec<String>,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub mipmaps: bool,
+    #[serde(default)]
+    pub shader: String,
+    #[serde(default)]
+    pub translucent: bool,
+    #[serde(default)]
+    pub ignore_z: bool,
+    #[serde(default)]
+    pub animated: bool,
+    #[serde(default)]
+    pub frame_rate: u32,
+    #[serde(default = "default_true")]
+    pub vmt: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayStageResult {
+    pub session: String,
+    pub name: String,
+    pub vtf_bytes: usize,
+    pub vmt_bytes: usize,
+    pub frames: u32,
+    pub over_limit: bool,
+}
+
+#[tauri::command]
+pub async fn spray_stage_item(req: SprayStageRequest) -> AppResult<SprayStageResult> {
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<SprayStageResult> {
+        use base64::Engine;
+
+        let format = PixelFormat::parse(&req.format)?;
+        let version = spray::VtfVersion::parse(&req.version)?;
+        spray::check_dimensions(
+            req.width as usize,
+            req.height as usize,
+            format,
+            req.mipmaps,
+        )?;
+
+        let session = if req.session.trim().is_empty() {
+            prune_spray_sessions();
+            new_spray_session()
+        } else {
+            req.session.trim().to_string()
+        };
+        let dir = spray_session_dir(&session)?;
+        let items_dir = dir.join("items");
+        std::fs::create_dir_all(&items_dir)
+            .map_err(|e| AppError::other(format!("创建暂存目录失败：{e}")))?;
+
+        let expect = req.width as usize * req.height as usize * 4;
+        let mut frames: Vec<Vec<u8>> = Vec::with_capacity(req.frames.len());
+        for (i, s) in req.frames.iter().enumerate() {
+            if s.trim().is_empty() {
+                continue;
+            }
+            let d = base64::engine::general_purpose::STANDARD
+                .decode(s.trim())
+                .map_err(|e| AppError::other(format!("第 {} 帧数据解码失败：{e}", i + 1)))?;
+            if d.len() != expect {
+                return Err(AppError::other(format!(
+                    "第 {} 帧的像素长度不对（{} 字节，应为 {}）",
+                    i + 1,
+                    d.len(),
+                    expect
+                )));
+            }
+            frames.push(d);
+        }
+        if frames.is_empty() {
+            return Err(AppError::other("这张还没有图像数据"));
+        }
+
+        let name = spray::sanitize_name(&req.name)?;
+        let opts = SprayOptions {
+            name: name.clone(),
+            title: String::new(),
+            author: String::new(),
+            format,
+            version,
+            mipmaps: req.mipmaps,
+            shader: req.shader.clone(),
+            translucent: req.translucent,
+            ignore_z: req.ignore_z,
+            // 只有一帧就按静态写，避免带代理却只有 1 帧的异常贴图
+            animated: req.animated && frames.len() > 1,
+            frame_rate: if req.frame_rate == 0 {
+                10
+            } else {
+                req.frame_rate
+            },
+            cover: None,
+            write_vmt: req.vmt,
+            out_path: dir.join("stage.vpk"),
+        };
+
+        let frefs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let vtf =
+            spray::build_vtf_with_frames(req.width, req.height, &frefs, format, req.mipmaps, version)?;
+        std::fs::write(items_dir.join(format!("{name}.vtf")), &vtf)
+            .map_err(|e| AppError::other(format!("写入暂存贴图失败：{e}")))?;
+
+        let mut vmt_bytes = 0usize;
+        if req.vmt {
+            let vmt = spray::build_vmt(&opts).into_bytes();
+            vmt_bytes = vmt.len();
+            std::fs::write(items_dir.join(format!("{name}.vmt")), &vmt)
+                .map_err(|e| AppError::other(format!("写入暂存材质失败：{e}")))?;
+        }
+
+        Ok(SprayStageResult {
+            session,
+            name,
+            vtf_bytes: vtf.len(),
+            vmt_bytes,
+            frames: frames.len() as u32,
+            over_limit: vtf.len() > spray::L4D2_SPRAY_LIMIT,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("暂存喷漆异常: {e}")))?
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayPackItem {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SprayPackRequest {
+    pub session: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    /// 顺序就是喷漆菜单顺序
+    pub items: Vec<SprayPackItem>,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub out_dir: Option<String>,
+    #[serde(default)]
+    pub library_id: Option<String>,
+    #[serde(default)]
+    pub file_name: String,
+}
+
+#[tauri::command]
+pub async fn spray_pack_finish(
+    state: State<'_, AppState>,
+    req: SprayPackRequest,
+) -> AppResult<SprayResult> {
+    let settings = state.settings()?;
+
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<SprayResult> {
+        use base64::Engine;
+
+        if req.items.is_empty() {
+            return Err(AppError::other("至少需要一张喷漆"));
+        }
+        if req.items.len() > spray::MAX_SPRAY_ITEMS {
+            return Err(AppError::other(format!(
+                "一个包最多 {} 张喷漆（现在 {} 张）",
+                spray::MAX_SPRAY_ITEMS,
+                req.items.len()
+            )));
+        }
+
+        let dir = spray_session_dir(req.session.trim())?;
+        let items_dir = dir.join("items");
+        if !items_dir.is_dir() {
+            return Err(AppError::other("暂存目录不见了，请重新生成"));
+        }
+
+        // 名字先去重：重名会在包里互相覆盖
+        let mut names: Vec<String> = Vec::with_capacity(req.items.len());
+        for (i, it) in req.items.iter().enumerate() {
+            let name = spray::sanitize_name(&it.name).map_err(|e| {
+                AppError::other(format!("第 {} 张的贴图名有问题：{e}", i + 1))
+            })?;
+            if names.iter().any(|n| *n == name) {
+                return Err(AppError::other(format!(
+                    "第 {} 张的贴图名「{name}」和前面重复了",
+                    i + 1
+                )));
+            }
+            names.push(name);
+        }
+
+        let mut entries: Vec<vpk_write::PackEntry> =
+            Vec::with_capacity(req.items.len() * 2 + 3);
+        let mut pairs: Vec<(String, String)> = Vec::with_capacity(req.items.len());
+        for (i, it) in req.items.iter().enumerate() {
+            let name = &names[i];
+            let vtf_path = items_dir.join(format!("{name}.vtf"));
+            let vtf = std::fs::read(&vtf_path).map_err(|_| {
+                AppError::other(format!("第 {} 张（{name}）还没暂存好，请重新生成", i + 1))
+            })?;
+            entries.push(vpk_write::PackEntry {
+                path: format!("materials/vgui/logos/{name}.vtf"),
+                data: vtf,
+            });
+            // 材质在暂存时就写好了（是动图、帧率都在里面），有就读回来
+            let vmt_path = items_dir.join(format!("{name}.vmt"));
+            if vmt_path.is_file() {
+                let vmt = std::fs::read(&vmt_path)
+                    .map_err(|e| AppError::other(format!("读取暂存材质失败：{e}")))?;
+                entries.push(vpk_write::PackEntry {
+                    path: format!("materials/vgui/logos/{name}.vmt"),
+                    data: vmt,
+                });
+            }
+            let label = if it.label.trim().is_empty() {
+                name.clone()
+            } else {
+                it.label.trim().to_string()
+            };
+            pairs.push((label, name.clone()));
+        }
+
+        let stem = if req.file_name.trim().is_empty() {
+            names[0].clone()
+        } else {
+            safe_stem(&req.file_name)?
+        };
+        let title = if req.title.trim().is_empty() {
+            stem.clone()
+        } else {
+            req.title.trim().to_string()
+        };
+        let cover = if req.cover.trim().is_empty() {
+            None
+        } else {
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(req.cover.trim())
+                    .map_err(|e| AppError::other(format!("封面数据解码失败: {e}")))?,
+            )
+        };
+
+        // 只用到 title / author / cover，格式类字段已在暂存阶段落盘
+        let meta_opts = SprayOptions {
+            name: names[0].clone(),
+            title: title.clone(),
+            author: if req.author.trim().is_empty() {
+                "安全屋 SafeRoom".to_string()
+            } else {
+                req.author.trim().to_string()
+            },
+            format: PixelFormat::Dxt5,
+            version: spray::VtfVersion::V7_2,
+            mipmaps: true,
+            shader: String::new(),
+            translucent: false,
+            ignore_z: false,
+            animated: false,
+            frame_rate: 10,
+            cover,
+            write_vmt: true,
+            out_path: dir.join("pack.vpk"),
+        };
+        entries.extend(spray::build_pack_meta(&meta_opts, &pairs));
+
+        let file_mode = req.mode.trim().eq_ignore_ascii_case("files");
+        let custom_dir = req
+            .out_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let require_dir = |dir: Option<PathBuf>| -> AppResult<PathBuf> {
+            let dir = dir.ok_or_else(|| AppError::other("请先选择导出目录"))?;
+            if !dir.is_absolute() {
+                return Err(AppError::other("导出目录必须是绝对路径"));
+            }
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| AppError::other(format!("创建导出目录失败：{e}")))?;
+            Ok(dir)
+        };
+
+        let (out_path, file_name, bytes) = if file_mode {
+            let out = require_dir(custom_dir)?;
+            let mut total = 0u64;
+            for entry in &entries {
+                // 只要贴图和材质，清单 / addoninfo / 封面属于「打成 mod」的范畴
+                if !(entry.path.ends_with(".vtf") || entry.path.ends_with(".vmt")) {
+                    continue;
+                }
+                let dest = out.join(&entry.path);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        AppError::other(format!("创建目录失败 {}: {e}", parent.display()))
+                    })?;
+                }
+                std::fs::write(&dest, &entry.data).map_err(|e| {
+                    AppError::other(format!("写入失败 {}: {e}", dest.display()))
+                })?;
+                total += entry.data.len() as u64;
+            }
+            let label = if names.len() > 1 {
+                format!("{} 张喷漆", names.len())
+            } else {
+                format!("{}.vtf", names[0])
+            };
+            (out, label, total)
+        } else {
+            let out = if let Some(dir) = custom_dir {
+                require_dir(Some(dir))?.join(format!("{stem}.vpk"))
+            } else {
+                let ctx = libraries::open(&settings, req.library_id.as_deref())?;
+                ctx.mods_dir.join(format!("{stem}.vpk"))
+            };
+            let written = vpk_write::write_vpk(&out, &entries)?;
+            (out, format!("{stem}.vpk"), written)
+        };
+
+        // 成包就清掉暂存，失败也不留垃圾（下一次成功或 12 小时后自动清）
+        let _ = std::fs::remove_dir_all(&dir);
+
+        Ok(SprayResult {
+            path: out_path.to_string_lossy().to_string(),
+            file_name,
+            bytes,
+            texture_name: names[0].clone(),
+            count: names.len(),
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("喷漆打包异常: {e}")))?
+}
+
+/// 放弃这次批量打包（用户关掉页面 / 清空列表时调用），删掉暂存目录
+#[tauri::command]
+pub async fn spray_abort(session: String) -> AppResult<()> {
+    let dir = spray_session_dir(session.trim())?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
 }
 
 /* ---------------- 工具箱：VPK ---------------- */

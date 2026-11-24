@@ -44,6 +44,12 @@ const RSRC_TAG_LOW_RES: u32 = 0x01;
 /// L4D2 喷漆 VTF 的实际上限（超出游戏不会加载）；UI 用它给警告
 pub const L4D2_SPRAY_LIMIT: usize = 512 * 1024;
 
+/// 一个喷漆包最多放多少张。
+///
+/// 上限不是引擎限制，而是实用限制：喷漆菜单是一列竖排，张数再多就得滚很久，
+/// 而且每张都要占内存和加载时间。工坊上的喷漆包普遍 10 张左右。
+pub const MAX_SPRAY_ITEMS: usize = 16;
+
 /// VTF 文件格式版本。
 ///
 /// - 7.2：Source 早期分支（含 L4D2）最稳妥的选择，80 字节头 + 数据紧随其后。
@@ -897,6 +903,14 @@ fn resize_stb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize, filter: St
 
 /// 生成 VMT 文本。
 pub fn build_vmt(opts: &SprayOptions) -> String {
+    build_vmt_for(opts, &opts.name, opts.animated, opts.frame_rate)
+}
+
+/// 生成某一张喷漆的 VMT。
+///
+/// 多张打包时每张的贴图名、是否动图、帧率都可能不同，所以这三项由调用方给，
+/// 其余材质参数（shader / 透明 / 忽略Z）整包共用。
+fn build_vmt_for(opts: &SprayOptions, name: &str, animated: bool, frame_rate: u32) -> String {
     let shader = match opts.shader.as_str() {
         "DecalModulate" => "DecalModulate",
         "LightmappedGeneric" => "LightmappedGeneric",
@@ -904,10 +918,7 @@ pub fn build_vmt(opts: &SprayOptions) -> String {
     };
 
     let mut out = format!("\"{shader}\"\n{{\n");
-    out.push_str(&format!(
-        "\t\"$basetexture\" \"vgui/logos/{}\"\n",
-        opts.name
-    ));
+    out.push_str(&format!("\t\"$basetexture\" \"vgui/logos/{name}\"\n"));
     if opts.translucent {
         out.push_str("\t\"$translucent\" \"1\"\n");
         out.push_str("\t\"$vertexalpha\" \"1\"\n");
@@ -920,8 +931,8 @@ pub fn build_vmt(opts: &SprayOptions) -> String {
     if shader == "UnlitGeneric" {
         out.push_str("\t\"$nolod\" \"1\"\n");
     }
-    if opts.animated {
-        let rate = if opts.frame_rate == 0 { 10 } else { opts.frame_rate };
+    if animated {
+        let rate = if frame_rate == 0 { 10 } else { frame_rate };
         out.push_str("\t\"Proxies\"\n\t{\n");
         out.push_str("\t\t\"AnimatedTexture\"\n\t\t{\n");
         out.push_str("\t\t\t\"animatedTextureVar\" \"$basetexture\"\n");
@@ -939,14 +950,17 @@ pub fn build_vmt(opts: &SprayOptions) -> String {
 ///
 /// 键是喷漆菜单里的显示名，值是对应的 vtf 文件名（只写文件名，不带目录）。
 /// 排版照工坊喷漆包来的：块名不加引号，条目是「8 空格 + 两个制表符 + 8 空格」对齐。
-fn build_sprays_manifest(opts: &SprayOptions) -> String {
-    let name = sanitize_name(&opts.name).unwrap_or_else(|_| "spray".to_string());
-    let title = opts.title.trim();
-    let label = if title.is_empty() { name.as_str() } else { title };
-    format!(
-        "sprays_manifest\n{{\n\n        \"{}\"\t\t        \"{name}.vtf\"\n\n}}\n",
-        escape_kv(label),
-    )
+/// **行序就是菜单顺序**，所以顺序由调用方（用户拖出来的列表顺序）决定。
+fn build_manifest(items: &[(String, String)]) -> String {
+    let mut out = String::from("sprays_manifest\n{\n\n");
+    for (label, name) in items {
+        out.push_str(&format!(
+            "        \"{}\"\t\t        \"{name}.vtf\"\n",
+            escape_kv(label)
+        ));
+    }
+    out.push_str("\n}\n");
+    out
 }
 
 fn build_addoninfo(opts: &SprayOptions) -> String {
@@ -1005,9 +1019,32 @@ pub fn vtf_size_estimate(
     header + per_frame * frame_count.max(1) as usize + thumb
 }
 
+/// 计划里的一张：只描述「叫什么、几帧」，不含像素。
+pub struct SprayItemMeta {
+    pub name: String,
+    pub label: String,
+    pub frames: u32,
+    pub animated: bool,
+    pub frame_rate: u32,
+}
+
+/// 计划里的一张的估算结果。
+pub struct SprayItemPlan {
+    pub name: String,
+    pub label: String,
+    pub vtf_bytes: usize,
+    pub vmt_bytes: usize,
+    pub frames: u32,
+    pub over_limit: bool,
+    /// 这张的 VMT 文本（关掉 VMT 时为空）
+    pub vmt: String,
+}
+
 /// 喷漆计划：VMT 文本 + 各文件预估字节数（无需真实像素）。
 pub struct SprayPlanInfo {
+    /// 第一张的 VMT（单张时的旧字段，多张请用 `items[i].vmt`）
     pub vmt: String,
+    /// 各张之和
     pub vtf_bytes: usize,
     pub vmt_bytes: usize,
     pub addon_info_bytes: usize,
@@ -1015,11 +1052,13 @@ pub struct SprayPlanInfo {
     pub manifest_bytes: usize,
     pub vpk_bytes: usize,
     pub mip_count: u8,
+    /// 所有张的帧数之和
     pub frames: u32,
     /// 封面（addonimage.jpg）字节数，0 表示不生成
     pub cover_bytes: usize,
     /// L4D2 喷漆 VTF 的实际上限，前端用来提示「超出游戏不加载」
     pub l4d2_limit: usize,
+    pub items: Vec<SprayItemPlan>,
 }
 
 pub fn plan(
@@ -1029,16 +1068,71 @@ pub fn plan(
     frame_count: u32,
     mipmaps: bool,
 ) -> SprayPlanInfo {
-    let frame_count = frame_count.max(1);
-    // 关掉 VMT 时预览与体积都按「不生成」算，避免界面显示一个不会写进包的文件
-    let vmt = if opts.write_vmt { build_vmt(opts) } else { String::new() };
-    let vtf_bytes = vtf_size_estimate(width, height, frame_count, opts.format, mipmaps, opts.version);
-    let vmt_bytes = vmt.as_bytes().len();
+    plan_pack(
+        opts,
+        width,
+        height,
+        &[SprayItemMeta {
+            name: opts.name.clone(),
+            label: opts.title.trim().to_string(),
+            frames: frame_count,
+            animated: opts.animated,
+            frame_rate: opts.frame_rate,
+        }],
+        mipmaps,
+    )
+}
+
+/// 多张喷漆的预估。每张的 VTF 体积单独算，manifest 按最终顺序拼接，
+/// 所以「哪一张超了 512 KB」能精确指到具体那一张。
+pub fn plan_pack(
+    opts: &SprayOptions,
+    width: u32,
+    height: u32,
+    items: &[SprayItemMeta],
+    mipmaps: bool,
+) -> SprayPlanInfo {
+    let mut plans: Vec<SprayItemPlan> = Vec::with_capacity(items.len());
+    let mut total_vtf = 0usize;
+    let mut total_vmt = 0usize;
+    let mut total_frames = 0u32;
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(items.len());
+
+    for it in items {
+        let frames = it.frames.max(1);
+        // 关掉 VMT 时预览与体积都按「不生成」算，避免界面显示一个不会写进包的文件
+        let vmt = if opts.write_vmt {
+            build_vmt_for(opts, &it.name, it.animated && frames > 1, it.frame_rate)
+        } else {
+            String::new()
+        };
+        let vtf_bytes = vtf_size_estimate(width, height, frames, opts.format, mipmaps, opts.version);
+        total_vtf += vtf_bytes;
+        total_vmt += vmt.as_bytes().len();
+        total_frames += frames;
+        let label = if it.label.trim().is_empty() {
+            it.name.clone()
+        } else {
+            it.label.trim().to_string()
+        };
+        plans.push(SprayItemPlan {
+            name: it.name.clone(),
+            label: label.clone(),
+            vtf_bytes,
+            vmt_bytes: vmt.as_bytes().len(),
+            frames,
+            over_limit: vtf_bytes > L4D2_SPRAY_LIMIT,
+            vmt,
+        });
+        pairs.push((label, it.name.clone()));
+    }
+
+    let manifest_bytes = build_manifest(&pairs).as_bytes().len();
     let addon_info_bytes = build_addoninfo(opts).as_bytes().len();
-    let manifest_bytes = build_sprays_manifest(opts).as_bytes().len();
     // 封面只在 VPK 里有意义，估算时算进总量，单独也给一份给界面显示
     let cover_bytes = opts.cover.as_ref().map(|c| c.len()).unwrap_or(0);
-    let vpk_bytes = vtf_bytes + vmt_bytes + addon_info_bytes + manifest_bytes + cover_bytes;
+    let vpk_bytes =
+        total_vtf + total_vmt + addon_info_bytes + manifest_bytes + cover_bytes;
 
     let mip_count = if mipmaps {
         let w = (width as usize).max(1);
@@ -1048,23 +1142,153 @@ pub fn plan(
         1
     };
 
+    let vmt = plans.first().map(|p| p.vmt.clone()).unwrap_or_default();
+
     SprayPlanInfo {
         vmt,
-        vtf_bytes,
-        vmt_bytes,
+        vtf_bytes: total_vtf,
+        vmt_bytes: total_vmt,
         addon_info_bytes,
         manifest_bytes,
         vpk_bytes,
         mip_count,
-        frames: frame_count,
+        frames: total_frames,
         cover_bytes,
         l4d2_limit: L4D2_SPRAY_LIMIT,
+        items: plans,
     }
 }
 
-/// 生成整个喷漆 vpk：贴图 + 材质 + 喷漆清单 + addoninfo（+ 可选封面），
+/// 打包里的一张喷漆：贴图名（未 sanitize）、菜单显示名、逐帧像素。
+pub struct SprayItem {
+    pub name: String,
+    pub label: String,
+    /// 每帧 `w*h*4` 的 RGBA；长度为 1 即静态
+    pub frames: Vec<Vec<u8>>,
+    pub animated: bool,
+    pub frame_rate: u32,
+}
+
+/// 生成整个喷漆 vpk：N 张贴图 + N 份材质 + 一份喷漆清单 + addoninfo（+ 可选封面）。
+///
 /// 目录结构照工坊喷漆包（`materials/vgui/logos/`、`scripts/sprays_manifest.txt`）。
-/// `frames` 每项都是 `w*h*4` 的 RGBA；长度为 1 即静态喷漆。
+/// 顺序即 `items` 顺序，也就是游戏喷漆菜单里的排列顺序。
+pub fn build_spray_pack(
+    opts: &SprayOptions,
+    width: u32,
+    height: u32,
+    items: &[SprayItem],
+) -> AppResult<(Vec<PackEntry>, usize)> {
+    if items.is_empty() {
+        return Err(AppError::other("至少需要一张喷漆"));
+    }
+    if items.len() > MAX_SPRAY_ITEMS {
+        return Err(AppError::other(format!(
+            "一个包最多 {MAX_SPRAY_ITEMS} 张喷漆（现在 {} 张）",
+            items.len()
+        )));
+    }
+
+    // 先把所有名字定下来：重名会互相覆盖文件，必须在编码前拦掉
+    let mut names: Vec<String> = Vec::with_capacity(items.len());
+    for (i, it) in items.iter().enumerate() {
+        let name = sanitize_name(&it.name).map_err(|e| {
+            AppError::other(format!(
+                "第 {} 张的贴图名有问题：{e}",
+                i + 1
+            ))
+        })?;
+        if names.iter().any(|n| *n == name) {
+            return Err(AppError::other(format!(
+                "第 {} 张的贴图名「{name}」和前面重复了，文件名会撞车",
+                i + 1
+            )));
+        }
+        names.push(name);
+    }
+
+    let mut entries: Vec<PackEntry> = Vec::with_capacity(items.len() * 2 + 3);
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(items.len());
+
+    for (i, it) in items.iter().enumerate() {
+        if it.frames.is_empty() {
+            return Err(AppError::other(format!("第 {} 张没有图像数据", i + 1)));
+        }
+        let name = &names[i];
+        let frefs: Vec<&[u8]> = it.frames.iter().map(|f| f.as_slice()).collect();
+        let vtf = build_vtf_with_frames(
+            width,
+            height,
+            &frefs,
+            opts.format,
+            opts.mipmaps,
+            opts.version,
+        )?;
+        if vtf.len() > L4D2_SPRAY_LIMIT {
+            crate::logs::warn(
+                "spray",
+                format!(
+                    "第 {} 张（{name}）的 VTF 有 {} KB，超过 L4D2 喷漆上限 512 KB，游戏可能不加载；建议改用 DXT1/DXT5 压缩或降低尺寸/帧数",
+                    i + 1,
+                    vtf.len() / 1024
+                ),
+            );
+        }
+        entries.push(PackEntry {
+            path: format!("materials/vgui/logos/{name}.vtf"),
+            data: vtf,
+        });
+        // 标了动图但只给一帧时按静态写，避免写出带代理却只有 1 帧的异常贴图
+        let animated = it.animated && it.frames.len() > 1;
+        // 材质定义可选：关掉时包里只有贴图，游戏不会自己加载这张喷漆
+        if opts.write_vmt {
+            entries.push(PackEntry {
+                path: format!("materials/vgui/logos/{name}.vmt"),
+                data: build_vmt_for(opts, name, animated, it.frame_rate).into_bytes(),
+            });
+        }
+        let label = if it.label.trim().is_empty() {
+            name.clone()
+        } else {
+            it.label.trim().to_string()
+        };
+        pairs.push((label, name.clone()));
+    }
+
+    // 喷漆清单 / addoninfo / 封面：三份公共文件，与暂存打包共用同一段生成逻辑
+    entries.extend(build_pack_meta(opts, &pairs));
+    let size = entries.iter().map(|e| e.data.len()).sum();
+    Ok((entries, size))
+}
+
+/// 生成一个喷漆包里的三份公共文件：`sprays_manifest.txt`、`addoninfo.txt`、封面。
+///
+/// 贴图与材质由调用方提供（打包时现编码，多张暂存时从临时目录读回），
+/// 这样「整包字节」不会因为走哪条路径而不同。
+pub fn build_pack_meta(opts: &SprayOptions, pairs: &[(String, String)]) -> Vec<PackEntry> {
+    // 喷漆清单：游戏靠它把 vgui/logos 下的贴图登记进「喷漆」菜单，
+    // 工坊里的喷漆包都带这一份，缺了包里就算有图也选不到
+    let mut out = vec![PackEntry {
+        path: "scripts/sprays_manifest.txt".to_string(),
+        data: build_manifest(pairs).into_bytes(),
+    }];
+    // addoninfo 放包根：L4D2 认的是根目录（见 l4d2/addons.rs::addoninfo_entry），
+    // MOD 库也按同一顺序找，才有标题/作者
+    out.push(PackEntry {
+        path: "addoninfo.txt".to_string(),
+        data: build_addoninfo(opts).into_bytes(),
+    });
+    // 封面必须放在 VPK 根目录的 addonimage.jpg，L4D2 和本工具的 MOD 卡片都按这个路径找
+    if let Some(cover) = &opts.cover {
+        out.push(PackEntry {
+            path: "addonimage.jpg".to_string(),
+            data: cover.clone(),
+        });
+    }
+    out
+}
+
+/// 单张入口，保留原签名（大量既有测试与调用点都按它写）。
 pub fn build_spray_vpk(
     opts: &SprayOptions,
     width: u32,
@@ -1074,56 +1298,14 @@ pub fn build_spray_vpk(
     if frames.is_empty() {
         return Err(AppError::other("至少需要一帧图像"));
     }
-    if frames.len() == 1 && opts.animated {
-        // 标了动图但只给了一帧，退化为静态，避免写出带代理却只有 1 帧的异常贴图
-        let mut single = opts.clone();
-        single.animated = false;
-        return build_spray_vpk(&single, width, height, frames);
-    }
-    let name = sanitize_name(&opts.name)?;
-    let frefs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
-    let vtf = build_vtf_with_frames(width, height, &frefs, opts.format, opts.mipmaps, opts.version)?;
-    if vtf.len() > L4D2_SPRAY_LIMIT {
-        crate::logs::warn(
-            "spray",
-            format!(
-                "VTF 有 {} KB，超过 L4D2 喷漆上限 512 KB，游戏可能不加载；建议改用 DXT1/DXT5 压缩或降低尺寸/帧数",
-                vtf.len() / 1024
-            ),
-        );
-    }
-    let mut entries = vec![PackEntry {
-        path: format!("materials/vgui/logos/{name}.vtf"),
-        data: vtf,
-    }];
-    // 材质定义可选：关掉时包里只有贴图，游戏不会自己加载这张喷漆
-    if opts.write_vmt {
-        entries.push(PackEntry {
-            path: format!("materials/vgui/logos/{name}.vmt"),
-            data: build_vmt(opts).into_bytes(),
-        });
-    }
-    // 喷漆清单：游戏靠它把 vgui/logos 下的贴图登记进「喷漆」菜单，
-    // 工坊里的喷漆包都带这一份，缺了包里就算有图也选不到
-    entries.push(PackEntry {
-        path: "scripts/sprays_manifest.txt".to_string(),
-        data: build_sprays_manifest(opts).into_bytes(),
-    });
-    // addoninfo 放包根：L4D2 认的是根目录（见 l4d2/addons.rs::addoninfo_entry），
-    // MOD 库也按同一顺序找，才有标题/作者
-    entries.push(PackEntry {
-        path: "addoninfo.txt".to_string(),
-        data: build_addoninfo(opts).into_bytes(),
-    });
-    // 封面必须放在 VPK 根目录的 addonimage.jpg，L4D2 和本工具的 MOD 卡片都按这个路径找
-    if let Some(cover) = &opts.cover {
-        entries.push(PackEntry {
-            path: "addonimage.jpg".to_string(),
-            data: cover.clone(),
-        });
-    }
-    let size = entries.iter().map(|e| e.data.len()).sum();
-    Ok((entries, size))
+    let item = SprayItem {
+        name: opts.name.clone(),
+        label: opts.title.trim().to_string(),
+        frames: frames.to_vec(),
+        animated: opts.animated,
+        frame_rate: opts.frame_rate,
+    };
+    build_spray_pack(opts, width, height, &[item])
 }
 
 pub fn write_spray(
@@ -2212,5 +2394,255 @@ mod tests {
             }
         }
         assert_eq!(cases, 24, "组合数不对");
+    }
+
+    fn item(name: &str, label: &str, frames: Vec<Vec<u8>>, animated: bool) -> SprayItem {
+        SprayItem {
+            name: name.into(),
+            label: label.into(),
+            frames,
+            animated,
+            frame_rate: 12,
+        }
+    }
+
+    #[test]
+    fn packs_many_sprays_in_list_order() {
+        let mut opts = base_opts();
+        opts.animated = false;
+        let items: Vec<SprayItem> = (1..=16)
+            .map(|i| {
+                item(
+                    &format!("spray_{i:02}"),
+                    &format!("喷漆 {i}"),
+                    vec![solid(8, 8, [i as u8, 2, 3, 255])],
+                    false,
+                )
+            })
+            .collect();
+        let (entries, size) = build_spray_pack(&opts, 8, 8, &items).unwrap();
+        // 16 张 × (vtf + vmt) + manifest + addoninfo
+        assert_eq!(entries.len(), 16 * 2 + 2);
+        assert_eq!(
+            size,
+            entries.iter().map(|e| e.data.len()).sum::<usize>()
+        );
+
+        let manifest = entries
+            .iter()
+            .find(|e| e.path == "scripts/sprays_manifest.txt")
+            .unwrap();
+        let text = String::from_utf8(manifest.data.clone()).unwrap();
+        // 行序必须跟列表顺序一致（这就是游戏菜单里的顺序）
+        let mut cursor = 0;
+        for i in 1..=16 {
+            let needle = format!("\"喷漆 {i}\"\t\t        \"spray_{i:02}.vtf\"");
+            let at = text[cursor..]
+                .find(&needle)
+                .unwrap_or_else(|| panic!("第 {i} 行顺序不对：\n{text}"));
+            cursor += at + needle.len();
+        }
+        // 每张各自一对贴图/材质，路径都在 vgui/logos 下
+        for i in 1..=16 {
+            assert!(entries
+                .iter()
+                .any(|e| e.path == format!("materials/vgui/logos/spray_{i:02}.vtf")));
+            assert!(entries
+                .iter()
+                .any(|e| e.path == format!("materials/vgui/logos/spray_{i:02}.vmt")));
+        }
+    }
+
+    #[test]
+    fn reorder_changes_manifest_rows_only() {
+        let opts = base_opts();
+        let a = item("a", "甲", vec![solid(8, 8, [1, 0, 0, 255])], false);
+        let b = item("b", "乙", vec![solid(8, 8, [2, 0, 0, 255])], false);
+        let (ab, _) = build_spray_pack(&opts, 8, 8, &[a, b]).unwrap();
+        let a2 = item("a", "甲", vec![solid(8, 8, [1, 0, 0, 255])], false);
+        let b2 = item("b", "乙", vec![solid(8, 8, [2, 0, 0, 255])], false);
+        let (ba, _) = build_spray_pack(&opts, 8, 8, &[b2, a2]).unwrap();
+        let rows = |entries: &[PackEntry]| {
+            let m = entries
+                .iter()
+                .find(|e| e.path == "scripts/sprays_manifest.txt")
+                .unwrap();
+            String::from_utf8(m.data.clone()).unwrap()
+        };
+        let first = rows(&ab);
+        let second = rows(&ba);
+        assert_ne!(first, second, "换顺序后清单居然一样");
+        assert!(first.find("甲").unwrap() < first.find("乙").unwrap());
+        assert!(second.find("乙").unwrap() < second.find("甲").unwrap());
+        // 贴图字节本身与顺序无关
+        let vtf = |entries: &[PackEntry], p: &str| {
+            entries
+                .iter()
+                .find(|e| e.path == p)
+                .unwrap()
+                .data
+                .clone()
+        };
+        assert_eq!(
+            vtf(&ab, "materials/vgui/logos/a.vtf"),
+            vtf(&ba, "materials/vgui/logos/a.vtf")
+        );
+    }
+
+    #[test]
+    fn mixed_static_and_animated_write_proxy_per_item() {
+        let mut opts = base_opts();
+        opts.animated = false; // 整包开关不再决定单张：每张自己带
+        let stat = item("still", "静态", vec![solid(8, 8, [9, 9, 9, 255])], false);
+        let anim = item(
+            "moving",
+            "动图",
+            vec![
+                solid(8, 8, [1, 1, 1, 255]),
+                solid(8, 8, [2, 2, 2, 255]),
+                solid(8, 8, [3, 3, 3, 255]),
+            ],
+            true,
+        );
+        let (entries, _) = build_spray_pack(&opts, 8, 8, &[stat, anim]).unwrap();
+        let vmt = |name: &str| {
+            let p = format!("materials/vgui/logos/{name}.vmt");
+            String::from_utf8(
+                entries
+                    .iter()
+                    .find(|e| e.path == p)
+                    .unwrap()
+                    .data
+                    .clone(),
+            )
+            .unwrap()
+        };
+        assert!(!vmt("still").contains("AnimatedTexture"));
+        let moving = vmt("moving");
+        assert!(moving.contains("AnimatedTexture"));
+        assert!(moving.contains("\"animatedTextureFrameRate\" \"12\""));
+        // 动图那张的 VTF 头里帧数应当是 3
+        let vtf = &entries
+            .iter()
+            .find(|e| e.path == "materials/vgui/logos/moving.vtf")
+            .unwrap()
+            .data;
+        let frames = u16::from_le_bytes([vtf[24], vtf[25]]);
+        assert_eq!(frames, 3);
+    }
+
+    #[test]
+    fn rejects_duplicate_names_in_pack() {
+        let opts = base_opts();
+        let a = item("dup", "甲", vec![solid(8, 8, [1, 1, 1, 255])], false);
+        let b = item("DUP", "乙", vec![solid(8, 8, [2, 2, 2, 255])], false);
+        let err = match build_spray_pack(&opts, 8, 8, &[a, b]) {
+            Ok(_) => panic!("重名的包应当被拒绝"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("重复"), "错误信息里该指出重名：{err}");
+        assert!(err.contains("第 2 张"), "错误信息里该指出是第几张：{err}");
+    }
+
+    #[test]
+    fn rejects_more_than_sixteen() {
+        let opts = base_opts();
+        let items: Vec<SprayItem> = (0..17)
+            .map(|i| {
+                item(
+                    &format!("s{i}"),
+                    "",
+                    vec![solid(8, 8, [i as u8, 0, 0, 255])],
+                    false,
+                )
+            })
+            .collect();
+        let err = match build_spray_pack(&opts, 8, 8, &items) {
+            Ok(_) => panic!("超过 16 张应当被拒绝"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("16"), "{err}");
+    }
+
+    #[test]
+    fn pack_of_three_writes_readable_vpk() {
+        let opts = base_opts();
+        let items = vec![
+            item("first", "第一张", vec![solid(16, 16, [10, 0, 0, 255])], false),
+            item(
+                "gif_one",
+                "动图喷漆",
+                vec![
+                    solid(16, 16, [0, 10, 0, 255]),
+                    solid(16, 16, [0, 20, 0, 255]),
+                ],
+                true,
+            ),
+            item("third", "第三张", vec![solid(16, 16, [0, 0, 10, 255])], false),
+        ];
+        let (entries, size) = build_spray_pack(&opts, 16, 16, &items).unwrap();
+        let dir = std::env::temp_dir().join("saferoom-spray-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("pack-three.vpk");
+        let written = crate::l4d2::vpk_write::write_vpk(&out, &entries).unwrap();
+        // size 只统计包内文件的数据字节（与 plan().vpk_bytes 同口径，供前端估算）；
+        // 落盘的 VPK 还要写容器头和目录区，所以真实文件一定更大。
+        assert!(
+            written > size as u64,
+            "VPK 应含头与目录开销：written={written}, data={size}"
+        );
+
+        let archive = crate::l4d2::vpk::VpkArchive::open(&out).unwrap();
+        // 3 张 × (vtf + vmt) + manifest + addoninfo
+        assert_eq!(archive.entries.len(), 8);
+        let read = |path: &str| archive.read_path(path).unwrap().unwrap();
+        assert_eq!(&read("materials/vgui/logos/first.vtf")[0..4], b"VTF\0");
+        let manifest = String::from_utf8(read("scripts/sprays_manifest.txt")).unwrap();
+        let first = manifest.find("第一张").unwrap();
+        let second = manifest.find("动图喷漆").unwrap();
+        let third = manifest.find("第三张").unwrap();
+        assert!(first < second && second < third, "清单顺序应与列表一致：\n{manifest}");
+        // 动图那张的 VMT 带代理，静态那张不带
+        assert!(String::from_utf8(read("materials/vgui/logos/gif_one.vmt"))
+            .unwrap()
+            .contains("AnimatedTexture"));
+        assert!(!String::from_utf8(read("materials/vgui/logos/first.vmt"))
+            .unwrap()
+            .contains("AnimatedTexture"));
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn plan_pack_totals_match_per_item_sum() {
+        let opts = base_opts();
+        let metas = vec![
+            SprayItemMeta {
+                name: "a".into(),
+                label: "甲".into(),
+                frames: 1,
+                animated: false,
+                frame_rate: 10,
+            },
+            SprayItemMeta {
+                name: "b".into(),
+                label: "乙".into(),
+                frames: 4,
+                animated: true,
+                frame_rate: 8,
+            },
+        ];
+        let info = plan_pack(&opts, 64, 64, &metas, true);
+        assert_eq!(info.items.len(), 2);
+        assert_eq!(info.vtf_bytes, info.items.iter().map(|i| i.vtf_bytes).sum::<usize>());
+        assert_eq!(info.vmt_bytes, info.items.iter().map(|i| i.vmt_bytes).sum::<usize>());
+        assert_eq!(info.frames, 5);
+        assert!(!info.items[0].over_limit);
+        // 4 帧的 VTF 必须比单帧大（否则帧数没算进去）
+        assert!(info.items[1].vtf_bytes > info.items[0].vtf_bytes);
+        assert!(info.items[1].vmt.contains("AnimatedTexture"));
+        assert!(!info.items[0].vmt.contains("AnimatedTexture"));
+        // 清单是按行算的：两张就是两行
+        let manifest = build_manifest(&[("甲".into(), "a".into()), ("乙".into(), "b".into())]);
+        assert_eq!(info.manifest_bytes, manifest.as_bytes().len());
     }
 }

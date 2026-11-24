@@ -1333,6 +1333,31 @@ export interface SprayResult {
   fileName: string;
   bytes: number;
   textureName: string;
+  /** 这次打进去几张喷漆（单张恒为 1） */
+  count: number;
+}
+
+/** 批量打包的一步：把单张编码好落到临时目录，返回体积 */
+export interface SprayStageResult {
+  session: string;
+  name: string;
+  vtfBytes: number;
+  vmtBytes: number;
+  frames: number;
+  /** 这张的 VTF 超过 512 KB，游戏可能不加载 */
+  overLimit: boolean;
+}
+
+/** 计划里的一张喷漆 */
+export interface SprayPlanItem {
+  name: string;
+  label: string;
+  vtfBytes: number;
+  vmtBytes: number;
+  frames: number;
+  overLimit: boolean;
+  /** 这张的 VMT 文本（关掉 VMT 时为空串） */
+  vmt: string;
 }
 
 /** 喷漆计划：VMT 预览文本 + 各文件预估字节数（无需真实像素） */
@@ -1350,6 +1375,8 @@ export interface SprayPlan {
   coverBytes: number;
   /** L4D2 喷漆 VTF 的实际上限（字节），超出后游戏可能不加载 */
   l4d2Limit: number;
+  /** 逐张明细，顺序同请求里的 items */
+  items: SprayPlanItem[];
 }
 
 export interface DownloadProgress {
