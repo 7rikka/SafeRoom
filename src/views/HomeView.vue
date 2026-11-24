@@ -24,9 +24,15 @@ const {
   activateLibrary,
   renameLibrary,
   openLibrary,
-  openAddonsDir,
+  openPath,
   refresh,
 } = useLibrary();
+
+/** 游戏状态卡的「打开目录」：打开卡片上显示的游戏安装目录，不是 MOD 库 */
+function openGameDir() {
+  const dir = location.value?.gameDir;
+  if (dir) void openPath(dir);
+}
 
 /* ---------- 库改名 ---------- */
 
@@ -111,7 +117,12 @@ const lastScanLabel = computed(() => {
           <button class="btn btn-ghost btn-sm" @click="emit('goto', 'settings', 'game-dir')">
             <Icon name="sliders" :size="14" /> 手动指定
           </button>
-          <button class="btn btn-ghost btn-sm" @click="openAddonsDir()">
+          <button
+            class="btn btn-ghost btn-sm"
+            :disabled="!location?.gameDir"
+            :title="location?.gameDir ? `打开游戏安装目录：${location.gameDir}` : '还没有定位到游戏目录'"
+            @click="openGameDir()"
+          >
             <Icon name="folder" :size="14" /> 打开目录
           </button>
         </div>

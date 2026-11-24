@@ -1875,12 +1875,22 @@ async function loadVpk(path: string) {
 
 async function extractVpk() {
   if (!vpk.value) return;
-  const dir = await pickDirectory("选择解包输出目录");
+  const dir = await pickDirectory("选择解包位置（会在其中新建一个以 VPK 命名的文件夹）");
   if (!dir) return;
+
+  // 在用户选中的目录下再建一层以 VPK 文件名命名的文件夹，
+  // 这样解包出来的 materials/、scripts/ 不会和目录里原有的东西混在一起。
+  const vpkPath = vpk.value.path;
+  const stem = vpkPath.split(/[\\/]/).pop()?.replace(/\.vpk$/i, "") || "vpk_extract";
+  const sep = dir.includes("\\") ? "\\" : "/";
+  const outDir = dir.replace(/[\\/]+$/, "") + sep + stem;
+
   vpkBusy.value = "extract";
   try {
-    const result = await api.vpkExtract(vpk.value.path, dir);
-    toast.success(`已解包 ${result.files} 个文件（${formatBytes(result.bytes)}）到 ${dir}`);
+    const result = await api.vpkExtract(vpkPath, outDir);
+    // 右下角明确告知解包落点，并在资源管理器里弹出这个文件夹
+    toast.success(`已解包 ${result.files} 个文件（${formatBytes(result.bytes)}）\n路径：${outDir}`);
+    void api.openPath(outDir).catch(() => {});
     if (result.conflicts.length) {
       const head = result.conflicts.slice(0, 3).join("、");
       const more = result.conflicts.length > 3 ? " …" : "";
@@ -2867,6 +2877,19 @@ const CROSSHAIR_DEFAULTS: CrosshairState = {
 
 const xhair = reactive<CrosshairState>({ ...CROSSHAIR_DEFAULTS });
 
+/**
+ * 预览背景：不同底色的用途是检验准星在各种明暗环境下的可见度
+ * （亮墙上看清浅色准星、草地绿上看清绿色准星……），不是单纯好看。
+ */
+const XH_BACKGROUNDS = [
+  { key: "scene", label: "游戏场景", note: "模拟 L4D2 昏暗走廊" },
+  { key: "bright", label: "亮墙", note: "浅色墙面，检验浅色准星是否消失" },
+  { key: "dark", label: "暗处", note: "近黑背景，检验深色准星" },
+  { key: "grass", label: "草地", note: "绿色背景，检验绿色准星" },
+] as const;
+type XhBackground = (typeof XH_BACKGROUNDS)[number]["key"];
+const xhBackground = ref<XhBackground>("scene");
+
 /** 复原官方默认值 */
 function resetCrosshair() {
   Object.assign(xhair, CROSSHAIR_DEFAULTS);
@@ -3107,11 +3130,6 @@ function copyXhairAutoexec() {
           <div class="card panel">
             <div class="panel-head">
               <h2>喷漆列表</h2>
-              <div class="head-actions">
-                <button class="btn btn-ghost btn-sm" title="重置整个工作区" @click="resetSprayWorkspace">
-                  <Icon name="refresh" :size="13" /> 重置
-                </button>
-              </div>
             </div>
 
             <!-- 单张 / 多张模式：多张才显示下面的列表 -->
@@ -3418,6 +3436,11 @@ function copyXhairAutoexec() {
         <div class="card panel">
           <div class="panel-head">
             <h2>设置</h2>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" title="重置整个工作区" @click="resetSprayWorkspace">
+                <Icon name="refresh" :size="13" /> 重置
+              </button>
+            </div>
           </div>
 
 
@@ -3992,20 +4015,15 @@ function copyXhairAutoexec() {
             <div class="panel-head">
               <h2>封包</h2>
             </div>
-            <p class="note">
-              把一个目录打成单文件 vpk（v1，数据内嵌）。适合把散装材质、音效塞进
-              <code class="mono">addons</code>，游戏只认 vpk，不认散文件。
-            </p>
-
             <div class="field">
               <label class="label">源目录</label>
               <div class="path-row">
                 <input v-model="packDir" class="input mono" placeholder="例如 D:\my_mod" />
-                <button class="btn btn-ghost btn-sm" @click="pickPackDir">选择</button>
+                <button class="btn btn-ghost btn-sm btn-bordered" @click="pickPackDir">选择</button>
               </div>
             </div>
             <div class="field">
-              <label class="label">输出 VPK</label>
+              <label class="label">输出 VPK 目录</label>
               <input v-model="packOut" class="input mono" placeholder="D:\my_mod\my_mod.vpk" />
             </div>
 
@@ -4014,11 +4032,6 @@ function copyXhairAutoexec() {
               {{ vpkBusy === "pack" ? "封包中…" : "开始封包" }}
             </button>
 
-            <p class="note">
-              提示：目录里可以放 <code class="mono">materials/</code>、
-              <code class="mono">models/</code>、<code class="mono">scripts/addoninfo.txt</code>
-              等 Valve 标准结构，封出来的包会被 MOD 库正常识别。
-            </p>
           </div>
 
           <!-- 预览：点结构树里的文件就在这里显示，不再盖一层抽屉 -->
@@ -4078,7 +4091,20 @@ function copyXhairAutoexec() {
             </div>
           </div>
 
-          <div class="xh-stage">
+          <div class="xh-stage" :class="`xh-bg-${xhBackground}`">
+            <!-- 背景切换：不同底色检验准星在各种明暗环境下的可见度 -->
+            <div class="xh-bg-switch" role="group" aria-label="切换预览背景">
+              <button
+                v-for="bg in XH_BACKGROUNDS"
+                :key="bg.key"
+                class="xh-bg-dot"
+                :class="[`dot-${bg.key}`, { active: xhBackground === bg.key }]"
+                :aria-label="bg.label"
+                :aria-pressed="xhBackground === bg.key"
+                @click="xhBackground = bg.key"
+              ></button>
+            </div>
+
             <!-- 准星层：正方形，准星精确居中 -->
             <div class="xh-viewport">
               <!-- 准星四臂 -->
@@ -4101,10 +4127,6 @@ function copyXhairAutoexec() {
             <template v-else>
               静态准星永远是固定大小（竞技玩家常用）。
             </template>
-          </p>
-          <p class="hint faint">
-            按 2560×1440 实拍比例绘制：臂长 20px、中心空隙直径 20px、总跨度 60px
-            ——虚线框代表屏幕中心 120×120 像素的区域。
           </p>
 
           <!-- 配色预设 -->
@@ -4665,6 +4687,8 @@ function copyXhairAutoexec() {
 
 .tabs {
   display: inline-flex;
+  /* VPK 页的 .view 是纵向 flex，子项默认被拉伸到整行——这里按内容宽度收紧 */
+  align-self: flex-start;
   gap: 3px;
   padding: 3px;
   border-radius: 10px;
@@ -5899,7 +5923,13 @@ function copyXhairAutoexec() {
 
 .path-row {
   display: flex;
+  align-items: center;
   gap: 7px;
+}
+
+/* 封包的「选择」按钮：ghost 默认无边框，这里单独补一条 */
+.path-row .btn-bordered {
+  border-color: var(--border-strong, var(--border));
 }
 
 /* ---------- 服务器 ---------- */
@@ -6460,18 +6490,73 @@ function copyXhairAutoexec() {
   }
 }
 
-/* 预览舞台：中性上浅下深，够看出准星在明暗底色上的对比，也不假装是游戏截图 */
+/* 预览舞台：底色可切换，用来检验准星在不同明暗环境下的可见度。
+   默认场景 = 纯 CSS 模拟 L4D2 昏暗走廊；其余三种是对比用的纯色底。 */
 .xh-stage {
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
   border-radius: 8px;
   overflow: hidden;
-  background:
-    radial-gradient(120% 88% at 50% 42%, rgba(158, 176, 198, 0.16) 0%, rgba(158, 176, 198, 0) 62%),
-    linear-gradient(180deg, #3f4854 0%, #2b323a 48%, #191c21 100%);
   border: 1px solid var(--border);
+  /* 默认：游戏场景 */
+  background:
+    radial-gradient(ellipse 92% 82% at 50% 46%, transparent 42%, rgba(0, 0, 0, 0.55) 100%),
+    radial-gradient(ellipse 46% 40% at 50% 45%, rgba(216, 186, 135, 0.24) 0%, rgba(216, 186, 135, 0) 100%),
+    linear-gradient(180deg, #4a4438 0%, #3d382f 44%, #322e27 52%, #26231e 72%, #161512 100%);
 }
+
+/* 亮墙：浅灰白，检验浅色准星是否会消失在亮背景上 */
+.xh-stage.xh-bg-bright {
+  background: linear-gradient(180deg, #f2f3f5 0%, #dfe2e6 55%, #cdd1d7 100%);
+}
+
+/* 暗处：近黑，检验深色准星 */
+.xh-stage.xh-bg-dark {
+  background: linear-gradient(180deg, #1a1c1f 0%, #101113 60%, #08090a 100%);
+}
+
+/* 草地：军绿，L4D2 户外场景，检验绿色准星 */
+.xh-stage.xh-bg-grass {
+  background:
+    radial-gradient(ellipse 90% 80% at 50% 46%, transparent 45%, rgba(0, 0, 0, 0.32) 100%),
+    linear-gradient(180deg, #4a6b32 0%, #3b5728 55%, #2c4320 100%);
+}
+
+/* 背景切换：舞台右上角一组小圆点，颜色即背景色 */
+.xh-bg-switch {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+  display: flex;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.28);
+  backdrop-filter: blur(6px);
+}
+.xh-bg-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  padding: 0;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.xh-bg-dot:hover {
+  transform: scale(1.18);
+}
+.xh-bg-dot.active {
+  border-color: #fff;
+  transform: scale(1.15);
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.25);
+}
+.dot-scene { background: linear-gradient(180deg, #4a4438, #161512); }
+.dot-bright { background: linear-gradient(180deg, #f2f3f5, #cdd1d7); }
+.dot-dark { background: linear-gradient(180deg, #1a1c1f, #08090a); }
+.dot-grass { background: linear-gradient(180deg, #4a6b32, #2c4320); }
 
 /* 准星层：正方形居中，四臂用绝对百分比定位，所以基准必须正方形。
    用 aspect-ratio 锁住，别让它被 flex 拉扁 */
@@ -6484,8 +6569,6 @@ function copyXhairAutoexec() {
   aspect-ratio: 1 / 1;
   transform: translate(-50%, -50%);
   pointer-events: none;
-  /* 极淡的虚线框，提示这是屏幕中心的取景区域 */
-  border: 1px dashed rgba(255, 255, 255, 0.12);
 }
 
 /* 四条臂的容器，中心对齐用 flex */
@@ -6628,7 +6711,7 @@ function copyXhairAutoexec() {
 
 /* 代码块 */
 .xh-code {
-  margin: 0 0 14px;
+  margin: 10px 0 14px;
   padding: 12px 14px;
   border-radius: 8px;
   background: var(--panel-2);

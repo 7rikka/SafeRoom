@@ -352,6 +352,15 @@ function groupedIn(files: string[]): number {
  */
 const selectionGrouped = computed(() => groupedIn(selected.value) > 0);
 
+/** 批量开关的作用范围：勾中了就只动这批，没勾就动整个库 */
+const bulkTargets = computed(() =>
+  selected.value.length
+    ? mods.value.filter((m) => selected.value.includes(m.fileName))
+    : mods.value,
+);
+const bulkEnabledCount = computed(() => bulkTargets.value.filter((m) => m.enabled).length);
+const bulkDisabledCount = computed(() => bulkTargets.value.length - bulkEnabledCount.value);
+
 /** 建合集：没选中就直接说清楚，别弹一个空合集的输入框 */
 async function onNewGroup(files?: string[]): Promise<ModGroup | null> {
   const list = files ?? selected.value;
@@ -1053,6 +1062,11 @@ async function onToggleGroupAll(group: ModGroup, enabled: boolean) {
   await setGroupEnabled(groupMembers.value[group.id] ?? [], enabled);
 }
 
+/** 批量启用 / 禁用：勾中了只改选中项，没勾则改整个库（复用合集批量逻辑） */
+function setBulkEnabled(enabled: boolean) {
+  void setGroupEnabled(bulkTargets.value, enabled, selected.value.length ? "选中 " : "库内 ");
+}
+
 /** 删除 MOD：二次确认（确认框是自建的，window.confirm 在 WebView2 下不弹窗） */
 async function onDelete(mod: ModEntry) {
   const ok = await ask({
@@ -1338,6 +1352,35 @@ function openBatchDelete(event: MouseEvent) {
         >
           <Icon name="trash" :size="13" />
           删除选中
+        </button>
+
+        <button
+          class="btn btn-sm"
+          :class="{ on: selected.length > 0 }"
+          :disabled="!activeLibrary || !bulkDisabledCount"
+          :title="
+            selected.length
+              ? `启用勾中的 ${selected.length} 个 MOD`
+              : `启用库内全部 ${mods.length} 个 MOD（当前已启用 ${enabledCount} 个）`
+          "
+          @click="setBulkEnabled(true)"
+        >
+          <Icon name="check" :size="13" />
+          {{ selected.length ? "启用选中" : "全部启用" }}
+        </button>
+        <button
+          class="btn btn-sm"
+          :class="{ on: selected.length > 0 }"
+          :disabled="!activeLibrary || !bulkEnabledCount"
+          :title="
+            selected.length
+              ? `禁用勾中的 ${selected.length} 个 MOD`
+              : `禁用库内全部 ${mods.length} 个 MOD（当前已禁用 ${disabledCount} 个）`
+          "
+          @click="setBulkEnabled(false)"
+        >
+          <Icon name="x" :size="13" />
+          {{ selected.length ? "禁用选中" : "全部禁用" }}
         </button>
 
         <div class="view-switch" role="group" aria-label="显示方式">

@@ -454,7 +454,7 @@ export function useLibrary() {
       await api.setEnabled(activeId.value, mod.fileName, next);
       const target = mods.value.find((m) => m.fileName === mod.fileName);
       if (target) target.enabled = next;
-      toast.success(`已${next ? "启用" : "禁用"}「${mod.title}」`);
+      toast.success(`已${next ? "启用" : "禁用"}「${displayTitle(mod)}」`);
     } catch (err) {
       mod.enabled = !next; // 回滚
       toast.error(toMessage(err));
@@ -476,7 +476,7 @@ export function useLibrary() {
    * 合集行会依次经过「已启用 → 部分启用 → 已禁用」，开关和那行字在两百毫秒里
    * 连跳两下，看着就是在闪。失败的文件按原状态回滚（磁盘上是什么，界面就是什么）。
    */
-  async function setGroupEnabled(members: ModEntry[], enabled: boolean) {
+  async function setGroupEnabled(members: ModEntry[], enabled: boolean, scopeLabel = "合集内 ") {
     if (!activeId.value) return;
     const libraryId = activeId.value;
     const targets = members.filter((m) => m.enabled !== enabled);
@@ -520,7 +520,7 @@ export function useLibrary() {
     busy.value = { ...busy.value, ...cleared };
 
     if (failure) toast.error(failure);
-    if (done) toast.success(`已${enabled ? "启用" : "禁用"}合集内 ${done} 个文件`);
+    if (done) toast.success(`已${enabled ? "启用" : "禁用"}${scopeLabel}${done} 个文件`);
   }
 
   async function installToGame(mod: ModEntry) {
