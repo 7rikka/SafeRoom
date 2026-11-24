@@ -8,7 +8,7 @@ import { formatBytes } from "@/utils";
 
 const props = defineProps<{ source: VtfSource | null }>();
 /** 自己导入文件时把来源回传，切到别的页签再回来才不会丢 */
-const emit = defineEmits<{ loaded: [payload: VtfSource] }>();
+const emit = defineEmits<{ loaded: [payload: VtfSource]; close: [] }>();
 const toast = useToast();
 
 const info = ref<VtfInfo | null>(null);
@@ -43,6 +43,8 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 8;
 const zoom = ref(1);
 const pan = ref({ x: 0, y: 0 });
+/** 当前缩放/平移是按哪一级 mip 调好的：切帧沿用，换 mip 归零 */
+const zoomedLevel = ref(0);
 const dragging = ref(false);
 let dragFrom = { x: 0, y: 0, px: 0, py: 0 };
 
@@ -84,6 +86,7 @@ async function load(src: VtfSource) {
   level.value = 0;
   frame.value = 0;
   resetZoom();
+  zoomedLevel.value = 0;
   try {
     const data = await api.vtfInspect(src);
     info.value = data;
@@ -99,6 +102,26 @@ async function load(src: VtfSource) {
 
 function reload() {
   if (current.value) void load(current.value);
+}
+
+/** 关掉当前文件，回到「还没有导入贴图」的初始态（父组件的 vtfSource 也一并清空） */
+function closeFile() {
+  if (!current.value && !info.value) return;
+  stopPlay();
+  frameUrls.value = [];
+  cachedFor = null;
+  current.value = null;
+  info.value = null;
+  preview.value = null;
+  previewUrl.value = "";
+  thumbUrl.value = "";
+  level.value = 0;
+  frame.value = 0;
+  loading.value = false;
+  previewLoading.value = false;
+  resetZoom();
+  zoomedLevel.value = 0;
+  emit("close");
 }
 
 async function openFile() {
@@ -120,8 +143,12 @@ async function refreshPreview() {
     frameUrls.value = [];
     cachedFor = null;
   }
-  // 缩放和平移故意不重置：相邻帧 / 相邻 mip 看的就是同一处细节，
-  // 一切帧就跳回 100% 得重新对位，没法逐帧比对
+  // 换层就回到 100% 居中：mip 尺寸本来就变了，上一层的倍数和位置没有可比性。
+  // 切帧则保留缩放 —— 同一层各帧尺寸完全一样，看的就是同一处细节，跳回 100% 得重新对位。
+  if (zoomedLevel.value !== level.value) {
+    resetZoom();
+    zoomedLevel.value = level.value;
+  }
   if (level.value === 0 && frame.value === 0) {
     preview.value = data.preview;
     previewUrl.value = rgbaToUrl(data.preview);
@@ -848,6 +875,14 @@ async function copySummary() {
       <span v-else class="faint hint">
         选一个 <code class="mono">.vtf</code>，或从 VPK 结构预览里点一下里面的 .vtf
       </span>
+      <button
+        v-if="current"
+        class="btn btn-ghost btn-sm close-file"
+        title="关闭当前文件，回到未打开状态"
+        @click="closeFile"
+      >
+        <Icon name="x" :size="13" /> 关闭
+      </button>
     </div>
 
     <div v-if="loading" class="card panel loading">
@@ -1349,6 +1384,12 @@ async function copySummary() {
 
 .hint {
   font-size: 12px;
+}
+
+/* 文件行 flex:1 已经把它顶到最右；解析中（还没有 info）时靠这条兜底 */
+.close-file {
+  margin-left: auto;
+  flex: 0 0 auto;
 }
 
 .loading {

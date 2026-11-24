@@ -1211,6 +1211,12 @@ function openVtfTab() {
   tab.value = "vtf";
 }
 
+/** 「VTF 解析」里点关闭：来源清空，右侧那栏内联预览也收掉，两边一起回到未打开状态 */
+function closeVtf() {
+  vtfSource.value = null;
+  inlineVtfPath.value = null;
+}
+
 function closeEntry() {
   vpkEntry.value = null;
   vpkEntryLoading.value = false;
@@ -3232,7 +3238,7 @@ function copyXhairAutoexec() {
 
     <!-- ================= VTF 解析 ================= -->
     <div v-else-if="tab === 'vtf'" class="pane">
-      <VtfInspector :source="vtfSource" @loaded="vtfSource = $event" />
+      <VtfInspector :source="vtfSource" @loaded="vtfSource = $event" @close="closeVtf" />
     </div>
 
     <!-- ================= 自定义准星 ================= -->
