@@ -55,7 +55,10 @@ const ordinal = computed(() => Math.min(done.value + (running.value ? 1 : 0), to
 /** 复制模式才显示字节 / 速度 / 剩余时间 */
 const showBytes = computed(() => push.value && mode.value === "copy" && bytesTotal.value > 0);
 
-/** 软连接要管理员授权，得提前讲清楚，不然用户一脸懵地看着权限被拒 */
+/**
+ * 软连接这张说明只在推送前露一下：普通账号没有「创建符号链接」权限（1314），
+ * 建不出来会自动回退复制，所以不是错误，只是要让人知道前提是什么。
+ */
 const showSymlinkHint = computed(() => push.value && mode.value === "symlink");
 
 /** 完成后的统计行 */
@@ -90,6 +93,30 @@ const fellBack = computed(() => {
   if (!res || !res.pushModes.length) return false;
   const expected = mode.value;
   return res.pushModes.some(([m]) => m !== expected);
+});
+
+/**
+ * 回退后实际用的方式。
+ *
+ * 只取第一个和设置不同的：一次推送里出现两种以上回退目标的概率极低
+ * （硬链接跨卷 / 软链接没权限，都是整批同一个原因），真出现时按「复制」说，
+ * 反正都是「不如预期的那个」。
+ */
+const fallbackTarget = computed(() => {
+  const res = result.value;
+  const other = res?.pushModes.find(([m]) => m !== mode.value);
+  if (!other) return "别的方式";
+  return INSTALL_MODE_LABEL[other[0]] ?? other[0];
+});
+
+/** 回退的文件数：后端给的总数，老数据里没有就按方式统计兜一层 */
+const fallbackCount = computed(() => {
+  const res = result.value;
+  if (!res) return 0;
+  if (res.pushFallbackCount) return res.pushFallbackCount;
+  return res.pushModes
+    .filter(([m]) => m !== mode.value)
+    .reduce((sum, [, count]) => sum + count, 0);
 });
 
 /** 顶部的模式标签：回退发生后就换成实际方式，别让标签继续骗人 */
@@ -177,11 +204,12 @@ function onKey(e: KeyboardEvent) {
           </button>
         </header>
 
-        <p v-if="showSymlinkHint && phase !== 'done' && phase !== 'blocked'" class="apply-note warn">
+        <p v-if="showSymlinkHint && phase !== 'done' && phase !== 'blocked'" class="apply-note info">
           <Icon name="shield" :size="14" />
           <span>
-            符号链接（软连接）需要管理员权限，Windows 会弹出「用户账户控制」授权框，请点<strong>允许</strong>；
-            拒绝了推送会失败（可在设置里换成硬链接或复制）。
+            addons 里只放指向库文件的快捷方式，不占第二份空间。建链接要<strong>管理员权限</strong>：
+            当前没权限时会弹一次「用户账户控制」，点「是」就好；点了「否」的条目会自动改用复制。
+            不想每次都授权，可在 Windows 设置里开启「开发者模式」。
           </span>
         </p>
 
@@ -266,13 +294,20 @@ function onKey(e: KeyboardEvent) {
             <Icon name="info" :size="13" />
             <span>实际方式：{{ actualModes }}</span>
           </p>
-          <p v-if="fellBack" class="done-warn">
+          <p v-if="fellBack" class="done-warn done-warn-block">
             <Icon name="alert" :size="13" />
-            <span>
-              没能用{{ modeLabel }}，已自动改用别的方式
-              <template v-if="result?.pushFallbacks.length">
-                ：{{ result.pushFallbacks.join("；") }}
-              </template>
+            <span class="warn-body">
+              <span>没能用{{ modeLabel }}，{{ fallbackCount }} 个文件改用{{ fallbackTarget }}</span>
+              <span v-if="result?.pushFallbackReason" class="warn-why">
+                {{ result.pushFallbackReason }}
+              </span>
+              <span v-if="result?.pushFallbacks.length" class="warn-files" :title="result.pushFallbacks.join('、')">
+                {{ result.pushFallbacks.join("、")
+                }}<template v-if="fallbackCount > result.pushFallbacks.length"> 等</template>
+              </span>
+              <span class="warn-tip">
+                不用每次都先试一遍：到「设置 → 安装方式」把方式改成「{{ fallbackTarget }}」。
+              </span>
             </span>
           </p>
           <p v-if="result && result.pushFailed" class="done-warn">
@@ -579,6 +614,40 @@ function onKey(e: KeyboardEvent) {
   margin: 6px 0 0;
   font-size: 11.5px;
   color: var(--warn-text);
+}
+
+/* 图标按首行文字顶上对齐；正文是多行小字，别跟着拉成一行 */
+.done-warn-block > svg {
+  margin-top: 2px;
+  flex: none;
+}
+
+.warn-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  line-height: 1.55;
+}
+
+/* 原因那行压暗一档：主句已经说了「改用什么」，这里是解释 */
+.warn-why {
+  color: var(--text-2);
+}
+
+/* 文件名列表：多了就截断成两行，别把弹窗撑高 */
+.warn-files {
+  color: var(--text-3);
+  font-size: 11px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+
+.warn-tip {
+  color: var(--text-3);
 }
 
 /* addonlist.txt 的写入回执：成功是灰色事实陈述，失败才抢眼（用警示色） */

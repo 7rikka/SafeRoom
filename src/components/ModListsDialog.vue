@@ -763,28 +763,41 @@ async function applyCurrent() {
     if (install) {
       const probe = await api.installProbe(libraryId);
       const configured = probe.configured;
+      // 「要提权」也算可用：子程序会弹一次 UAC 自己提权去建链接
+      const symlinkUsable = probe.symlinkOk || probe.symlinkNeedsElevation;
       const configuredOk =
         configured === "copy" ||
         (configured === "hardlink" && probe.hardlinkOk) ||
-        (configured === "symlink" && probe.symlinkOk);
+        (configured === "symlink" && symlinkUsable);
       if (!configuredOk) {
         const why = probe.reasons[configured] ?? "当前环境不可用";
         const name = modeName;
-        // 软链接不做可用性探测（试建会碰权限、也算动文件系统），所以这里不替用户
-        // 判断「软链接行不行」，只把三个去处摆出来让用户自己点。
-        const symlinkFirst = probe.symlinkOk;
+        // 预检会真试建一次：连提权都救不了的方式干脆不摆出来，点了也只是白跑一遍再逐条回退。
+        const actions: { label: string; value: string; primary?: boolean }[] = [];
+        if (symlinkUsable) {
+          actions.push({
+            label: probe.symlinkNeedsElevation ? "软连接（会请求管理员授权）" : "软连接",
+            value: "symlink",
+            primary: probe.recommended === "symlink",
+          });
+        }
+        actions.push({ label: "复制", value: "copy", primary: probe.recommended !== "symlink" });
+        actions.push({ label: "取消", value: "cancel" });
+
         const chosen = await askChoice({
           title: "这次怎么推送",
           message: `设置里选的是「${name(configured)}」，但当前用不了：${why}。`,
-          detail:
-            "选一种方式推送这次清单（只作用于这一次，不会改设置）。\n" +
-            "「软连接」在 addons 里只放指向库内文件的链接，能跨盘、不占额外空间；" +
-            "「复制」会真的复制一份文件过去。",
-          actions: [
-            { label: "软连接", value: "symlink", primary: symlinkFirst },
-            { label: "复制", value: "copy", primary: !symlinkFirst },
-            { label: "取消", value: "cancel" },
-          ],
+          detail: symlinkUsable
+            ? "选一种方式推送这次清单（只作用于这一次，不会改设置）。\n" +
+              "「软连接」在 addons 里只放指向库内文件的链接，能跨盘、不占额外空间；" +
+              "「复制」会真的复制一份文件过去。" +
+              (probe.symlinkNeedsElevation
+                ? "\n第一次建链接时 Windows 会弹「用户账户控制」，点「是」就会继续；点了「否」的条目改用复制。"
+                : "")
+            : "「复制」会把文件真的搬一份进 addons，占双份空间。\n" +
+              "想用软连接：在 Windows 设置里开启「开发者模式」，或确认程序目录里没有缺失 SafeRoomLink；\n" +
+              "也可以到「设置 → 安装方式」把方式固定成「复制」，这样每次推送都不会先试一遍再回退。",
+          actions,
         });
         // 关窗 / Esc / 点「取消」都是不想弄了：整次推送都别做（finally 会收 applying）
         if (!chosen || chosen === "cancel") return;

@@ -133,8 +133,10 @@ export interface InstallProbe {
   configured: InstallMode;
   /** 硬链接能不能用（同卷） */
   hardlinkOk: boolean;
-  /** 符号链接能不能用（子程序在 + 有权限） */
+  /** 符号链接本进程直接就能建（有权限：管理员运行或已开「开发者模式」） */
   symlinkOk: boolean;
+  /** 本进程没权限，但子程序会弹一次 UAC 提权去建——方式可用，代价是一次授权 */
+  symlinkNeedsElevation: boolean;
   /** 复制永远可用 */
   copyOk: boolean;
   /** 每种方式不可用的原因（能用的方式没有这一项） */

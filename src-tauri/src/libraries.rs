@@ -569,9 +569,13 @@ pub struct InstallProbe {
     pub configured: String,
     /// 硬链接能不能用（源库与目标 addons 同卷）
     pub hardlink_ok: bool,
-    /// 符号链接「可以尝试」（子程序在）。**不代表一定能建**：没权限时得等真推送
-    /// 才知道，预检不试建，也不该在弹窗之前申请授权。
+    /// 本进程**直接就能**建符号链接（有权限：管理员运行，或已开启「开发者模式」）
     pub symlink_ok: bool,
+    /// 本进程没权限，但子程序会自己弹 UAC 提权去建。
+    ///
+    /// 这种情况方式**是可用的**，代价是推送时多一次管理员授权；预检不弹 UAC
+    /// （只在弹窗之前点一下的话太吓人），所以把结论留到这个字段里。
+    pub symlink_needs_elevation: bool,
     /// 复制永远可用，留这个字段是为了让前端别写死三种
     pub copy_ok: bool,
     /// 每种方式不可用的原因（能用的方式没有这一项）
@@ -587,10 +591,10 @@ pub struct InstallProbe {
 /// （挂载点、网络盘、大小写都可能是坑）。做法是建一个隐藏的临时源文件，
 /// 分别试着硬链/软链到游戏 addons，成功就当场删掉，全程不留垃圾。
 ///
-/// **只真测硬链接**（建一次再删），软链接只确认子程序在不在、不做试建：
-/// 试建要么可能撞上权限提示、要么在用户还没选之前就动了文件系统。
-/// 硬链接必须实测——跨卷只有真去 `hard_link` 一次才知道。
-/// 预检要能安静地跑完：不拉起任何外部程序，也不求任何授权。
+/// 两种都实测：硬链接建一次再删（跨卷只有真建一次才知道），软链接也建一次再删。
+/// 软链接报 1314 时**不是「不可用」**：子程序会弹一次 UAC 自己提权去建，所以只记进
+/// `symlink_needs_elevation`，把「到底行不行」留到推送那一步。
+/// 预检本身必须安静：不拉起外部程序、不求授权——只为探个路就弹 UAC，太吓人。
 ///
 /// 游戏库（本身就是 addons）或没配游戏目录时不需要推送，直接标记三种都可用，
 /// 免得前端为一次不存在的推送弹确认框。
@@ -599,6 +603,7 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
     let mut reasons = std::collections::BTreeMap::new();
     let mut hardlink_ok = false;
     let mut symlink_ok = false;
+    let mut symlink_needs_elevation = false;
 
     let game_dir = match settings.game_dir.as_deref() {
         Some(dir) if !ctx.is_game() => PathBuf::from(dir),
@@ -608,6 +613,7 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
                 configured,
                 hardlink_ok: true,
                 symlink_ok: true,
+                symlink_needs_elevation: false,
                 copy_ok: true,
                 reasons,
             }
@@ -623,6 +629,7 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
                 configured,
                 hardlink_ok: false,
                 symlink_ok: false,
+                symlink_needs_elevation: false,
                 copy_ok: false,
                 reasons,
                 recommended: "copy".to_string(),
@@ -636,6 +643,7 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
             configured,
             hardlink_ok: false,
             symlink_ok: false,
+            symlink_needs_elevation: false,
             copy_ok: false,
             reasons,
             recommended: "copy".to_string(),
@@ -654,6 +662,7 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
             configured,
             hardlink_ok: false,
             symlink_ok: false,
+            symlink_needs_elevation: false,
             copy_ok: false,
             reasons,
             recommended: "copy".to_string(),
@@ -671,34 +680,55 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
         }
     }
 
-    // 软链接**不做可用性探测**。真建一次要么可能撞上权限、要么在用户还没决定之前
-    // 就动了文件系统——都不该发生在「弹窗之前」。这里只确认子程序在不在（纯读），
-    // 到底能不能建，交给用户选定后的那次推送本身：失败时后端会按文件回退，并在
-    // 结果里说清楚。
-    if crate::link_helper::helper_path().is_some() {
-        symlink_ok = true;
-    } else {
+    // 软链接：真要建一次才知道行不行。
+    //
+    // Windows 建符号链接要「创建符号链接」权限，普通账号默认没有（要么管理员运行，
+    // 要么开「开发者模式」）。以前这里只看子程序在不在，于是每次推送都按链接装、
+    // 每个文件都失败一次再回退复制——推完给用户看一屏「客户端没有所需的特权」。
+    // 探测就在 addons 里建一个点开头的临时链接，随即删掉，和硬链接探测一个性质。
+    let sym_dst = addons.join(format!(".saferoom_probe_sym_{pid}_{stamp}"));
+    if crate::link_helper::helper_path().is_none() {
         reasons.insert(
             "symlink".to_string(),
             "软链接子程序缺失（程序目录里没有 SafeRoomLink），请重新安装".to_string(),
         );
+    } else {
+        match symlink_probe(&src, &sym_dst) {
+            Ok(()) => {
+                symlink_ok = true;
+                let _ = std::fs::remove_file(&sym_dst);
+            }
+            // 1314 不算「不能用」：子程序会弹一次 UAC 自己提权去建。
+            // 这里**故意不试建提权**——只为探个路就弹授权框太吓人，
+            // 结论留给推送那一步，界面按「可用，但会请求授权」呈现。
+            Err(err) if err.raw_os_error() == Some(1314) => {
+                symlink_needs_elevation = true;
+            }
+            Err(err) => {
+                reasons.insert("symlink".to_string(), symlink_reason(&err));
+            }
+        }
     }
 
     // 收尾：源文件一定要删掉；万一某个目标链接没删掉也补一刀
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&hard_dst);
+    let _ = std::fs::remove_file(&sym_dst);
 
+    // 「需要提权」也是可用：软链接最终建得出来，只是多一次 UAC
+    let symlink_usable = symlink_ok || symlink_needs_elevation;
     let configured_ok = match configured.as_str() {
         "hardlink" => hardlink_ok,
-        "symlink" => symlink_ok,
+        "symlink" => symlink_usable,
         _ => true, // copy 永远可用
     };
-    let recommended = pick_recommended(&configured, configured_ok, hardlink_ok, symlink_ok);
+    let recommended = pick_recommended(&configured, configured_ok, hardlink_ok, symlink_usable);
 
     InstallProbe {
         configured,
         hardlink_ok,
         symlink_ok,
+        symlink_needs_elevation,
         copy_ok: true,
         reasons,
         recommended,
@@ -709,22 +739,67 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
 ///
 /// 软连接排在硬链接前面：硬链接跨卷天生失败，而软连接既能跨盘、又不占额外空间，
 /// 正是「同盘才行的硬链接用不了」时最该给的替代。两个都不行才退到复制。
+///
+/// 这里的 `symlink_usable` 含「要提权才建得出来」那种：它确实能用，代价是一次 UAC，
+/// 比复制占双份空间强。
 fn pick_recommended(
     configured: &str,
     configured_ok: bool,
     hardlink_ok: bool,
-    symlink_ok: bool,
+    symlink_usable: bool,
 ) -> String {
     if configured_ok {
         return configured.to_string();
     }
-    if symlink_ok {
+    if symlink_usable {
         return "symlink".to_string();
     }
     if hardlink_ok {
         return "hardlink".to_string();
     }
     "copy".to_string()
+}
+
+/// 试建一条符号链接（探测用，调用方负责删掉）。
+fn symlink_probe(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+}
+
+/// 符号链接建不起来的人话原因。
+///
+/// `ERROR_PRIVILEGE_NOT_HELD (1314)` 是绝对主力：普通账号没有「创建符号链接」权限。
+/// 系统原文「客户端没有所需的特权」连是什么特权都没说，更别说怎么解决。
+fn symlink_reason(err: &std::io::Error) -> String {
+    #[cfg(windows)]
+    {
+        if err.raw_os_error() == Some(1314) {
+            return "当前账号没有创建符号链接的权限（要用管理员身份运行，或在 Windows 设置里开启「开发者模式」）".to_string();
+        }
+    }
+    format!("建不出符号链接（{err}）")
+}
+
+/// 子程序回报的失败原文 → 人话。
+///
+/// 子程序已经把它能翻的翻好了；这里再兜一层，是因为老版本的子程序（用户升级了
+/// 主程序、`SafeRoomLink.exe` 还是旧的）会把「… 失败：客户端没有所需的特权。
+/// (os error 1314)」连同两个完整路径一起塞回来。
+fn symlink_reason_text(raw: &str) -> String {
+    if raw.contains("1314") || raw.contains("所需的特权") {
+        return "当前账号没有创建符号链接的权限（要用管理员身份运行，或在 Windows 设置里开启「开发者模式」）".to_string();
+    }
+    // 老版本的原文形如「<src> → <dst> 失败：<原因>」：路径对用户没意义，只留原因
+    match raw.split_once("失败：") {
+        Some((_, tail)) => tail.trim().to_string(),
+        None => raw.to_string(),
+    }
 }
 
 /// 硬链接失败的人话原因。
@@ -783,7 +858,7 @@ pub fn place_file_with(
             Ok(()) => Ok((InstallMode::Hardlink, None)),
             Err(err) => {
                 copy_stream(src, target, on_bytes)?;
-                Ok((InstallMode::Copy, Some(format!("硬链接不可用（{err}）"))))
+                Ok((InstallMode::Copy, Some(hardlink_reason(&err))))
             }
         },
         // 符号链接走子程序来建：它只认「建软链接」这一件事，越界路径一律拒绝，
@@ -799,17 +874,14 @@ pub fn place_file_with(
                     let reason = outcome
                         .failed
                         .first()
-                        .map(|(_, message)| message.clone())
+                        .map(|(_, message)| symlink_reason_text(message))
                         .unwrap_or_else(|| "符号链接失败".to_string());
                     copy_stream(src, target, on_bytes)?;
-                    Ok((InstallMode::Copy, Some(format!("符号链接不可用（{reason}）"))))
+                    Ok((InstallMode::Copy, Some(reason)))
                 }
                 Err(err) => {
                     copy_stream(src, target, on_bytes)?;
-                    Ok((
-                        InstallMode::Copy,
-                        Some(format!("符号链接不可用（{err}）")),
-                    ))
+                    Ok((InstallMode::Copy, Some(err.to_string())))
                 }
             }
         }
@@ -1264,6 +1336,7 @@ pub fn install_many_to_game_with(
                     .unwrap_or(&plan.file_name)
                     .to_string();
                 if let Some(reason) = failed.get(&position) {
+                    let reason = symlink_reason_text(reason);
                     // 这一条建不出来：回退复制（和单个安装时的行为一样）
                     match copy_stream(&plan.src, &plan.target, on_bytes) {
                         Ok(()) => {
@@ -1273,7 +1346,7 @@ pub fn install_many_to_game_with(
                             }
                             crate::logs::warn(
                                 "library",
-                                format!("安装 {} 时改用复制：符号链接不可用（{reason}）", name),
+                                format!("安装 {} 时改用复制：{reason}", name),
                             );
                             results.push((
                                 *index,
@@ -1282,7 +1355,7 @@ pub fn install_many_to_game_with(
                                     file_name: name,
                                     mode: "copy".to_string(),
                                     requested: "symlink".to_string(),
-                                    fallback: Some(format!("符号链接不可用（{reason}）")),
+                                    fallback: Some(reason),
                                 }),
                             ));
                         }
@@ -1333,7 +1406,7 @@ pub fn install_many_to_game_with(
                                 file_name: name,
                                 mode: "copy".to_string(),
                                 requested: "symlink".to_string(),
-                                fallback: Some(format!("符号链接不可用（{err}）")),
+                                fallback: Some(err.to_string()),
                             }),
                         ));
                     }
@@ -1795,6 +1868,24 @@ mod tests {
         assert!(dst_left.is_empty(), "addons 里残留了探测临时链接");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 子程序的原始报错要能翻成人话：老版本会把「两个完整路径 + os error 1314」整段塞回来，
+    /// 原样摆到结果弹窗里就是一屏看不懂的东西。
+    #[test]
+    fn symlink_reason_text_translates_and_strips_paths() {
+        let legacy = r"\\?\D:\MOD\111\111.vpk → \\?\C:\Games\addons\111.vpk 失败：客户端没有所需的特权。 (os error 1314)";
+        let text = symlink_reason_text(legacy);
+        assert!(text.contains("没有创建符号链接的权限"), "{text}");
+        assert!(!text.contains(r"\\?\"), "不该把 Win32 前缀留给用户：{text}");
+        assert!(!text.contains(" → "), "不该把两个路径都塞进提示：{text}");
+
+        // 别的失败只剥掉路径那一段，原因照原样留着
+        let other = r"\\?\D:\MOD\a.vpk → \\?\C:\Games\addons\a.vpk 失败：文件名太长。";
+        assert_eq!(symlink_reason_text(other), "文件名太长。");
+
+        // 已经是人话（新子程序）就不要再动
+        assert_eq!(symlink_reason_text("建不出符号链接（磁盘已满）"), "建不出符号链接（磁盘已满）");
     }
 
     #[test]

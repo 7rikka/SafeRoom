@@ -52,6 +52,9 @@ windows = { version = "0.62", features = [
   "Win32_System_SystemInformation",
   # 计费网络判定：WinRT 要先初始化 COM
   "Win32_System_Com",
+  # 软链接子程序自提权：ShellExecuteExW(runas) 拉起提权实例，再等它收工
+  "Win32_UI_Shell",
+  "Win32_System_Threading",
   "Foundation",
   "Foundation_Collections",
   # 「按流量计费」标记就在这套接口里

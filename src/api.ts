@@ -744,6 +744,7 @@ export const api = {
       configured: "hardlink",
       hardlinkOk: false,
       symlinkOk: false,
+      symlinkNeedsElevation: true,
       copyOk: true,
       reasons: {
         hardlink: "跨卷或权限不足（mock）",
