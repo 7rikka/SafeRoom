@@ -16,6 +16,7 @@ mod import;
 mod l4d2;
 mod libraries;
 mod library_migrate;
+mod library_toggle;
 mod lists;
 mod logs;
 mod mods_meta;
@@ -205,7 +206,7 @@ pub fn run_with(initial: Option<String>) {
             commands::library_migrate,
             commands::mods_scan,
             commands::cleanup_parts,
-            commands::mod_set_enabled,
+            commands::mod_set_enabled_many,
             commands::mod_image,
             commands::mod_cover_fetch,
             commands::mod_detail,

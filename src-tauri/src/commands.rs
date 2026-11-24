@@ -11,10 +11,12 @@ use crate::error::{AppError, AppResult};
 use crate::groups;
 use crate::import;
 use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
+use crate::l4d2::addonlist::EnabledSource;
 use crate::l4d2::locator::{self, GameLocation};
 use crate::l4d2::vpk_write;
 use crate::libraries::{self, LibraryContext};
 use crate::library_migrate;
+use crate::library_toggle;
 use crate::lists;
 use crate::logs;
 use crate::servers::{self, ServerInfo};
@@ -45,14 +47,6 @@ pub struct Bootstrap {
 pub struct LibraryPayload {
     pub libraries: Vec<LibraryEntry>,
     pub active_id: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToggleResult {
-    pub changed: bool,
-    pub enabled: bool,
-    pub file_name: String,
 }
 
 /// 前端启动时调用：返回配置 + 场景信息（必要时自动探测游戏目录并注册游戏库）。
@@ -324,7 +318,8 @@ pub async fn mods_scan(
         let mut last_emit = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let (mut mods, warnings) = addons::scan_with(
             &ctx.mods_dir,
-            &ctx.enabled,
+            // 自建库的启用状态看 addons 里的实际文件，游戏库看 addonlist.txt
+            ctx.source(),
             Some(&mut cache),
             |done, total| {
                 if done == total || last_emit.elapsed() >= std::time::Duration::from_millis(120) {
@@ -422,7 +417,7 @@ pub async fn mods_scan(
 /// 和 `mods_scan` 用的是同一份缓存，所以点完立即就有一份清单。
 pub(crate) fn scan_library(ctx: &LibraryContext) -> (Vec<ModEntry>, Vec<String>) {
     let mut cache = addons::ScanCache::load(&ctx.mods_dir);
-    let result = addons::scan_with(&ctx.mods_dir, &ctx.enabled, Some(&mut cache), |_, _| {});
+    let result = addons::scan_with(&ctx.mods_dir, ctx.source(), Some(&mut cache), |_, _| {});
     if let Err(e) = cache.save() {
         logs::warn("scan", format!("写扫描缓存失败：{e}"));
     }
@@ -440,44 +435,103 @@ pub fn cleanup_parts(
     Ok(downloads::sweep_parts(&state, &ctx.mods_dir, &ctx.entry.id))
 }
 
-/// 启用 / 禁用某个 addon。游戏库写 `addonlist.txt`，自建库写库内清单。
+/// 启用 / 禁用一批 MOD —— **真的装进游戏 / 真的从游戏里撤掉**。
+///
+/// 自建库的 MOD 列表是唯一真值：启用 = 走清单推送那条路把文件放进 addons
+/// （按设置的方式，失败回退复制）并按库内顺序写进 `addonlist.txt`；禁用 = 把
+/// addons 里那份移进回收站、连同 `addonlist.txt` 里那条一起删掉。批量就是同一套
+/// 流程跑一遍：文件只搬一次、`addonlist.txt` 只重写一次。
+///
+/// 进度走 `mods://toggle` 事件：复制模式下这是几百 MB 的搬运，光转个圈会被当成卡死。
+///
+/// 游戏库本身**就是** addons，文件不能为了「禁用」而删掉（那等于删 MOD），
+/// 所以那一支只改 `addonlist.txt` 的 `0` / `1`，和游戏内菜单的语义一致。
 #[tauri::command]
-pub async fn mod_set_enabled(
-    state: State<'_, AppState>,
+pub async fn mod_set_enabled_many(
+    app: AppHandle,
     library_id: Option<String>,
-    file_name: String,
+    files: Vec<String>,
     enabled: bool,
-) -> AppResult<ToggleResult> {
-    let settings = state.settings()?;
-    let key = file_name.clone();
-
-    let changed = tauri::async_runtime::spawn_blocking(move || -> AppResult<bool> {
+) -> AppResult<library_toggle::ToggleReport> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<library_toggle::ToggleReport> {
+        let state = handle.state::<AppState>();
+        let settings = state.settings()?;
         let mut ctx = libraries::open(&settings, library_id.as_deref())?;
-        addons::resolve_inside(&ctx.mods_dir, &key)?;
-        if ctx.enabled.set(&key, enabled) {
-            ctx.enabled.save()?;
-            return Ok(true);
+
+        if ctx.is_game() {
+            return toggle_in_game(&mut ctx, &files, enabled);
         }
-        Ok(false)
+
+        let ops: Vec<(String, bool)> = files
+            .iter()
+            .map(|file| (file.clone(), enabled))
+            .collect();
+        let mut emit = |progress: &library_toggle::ToggleProgress| {
+            let _ = handle.emit("mods://toggle", progress);
+        };
+        library_toggle::apply(&settings, &mut ctx, &ops, &mut emit)
     })
     .await
-    .map_err(|e| AppError::other(format!("写入任务异常: {e}")))??;
+    .map_err(|e| AppError::other(format!("写入任务异常: {e}")))?
+}
 
-    if changed {
-        logs::cmd(
-            "library",
-            format!(
-                "{} {file_name}",
-                if enabled { "启用" } else { "禁用" }
-            ),
-        );
+/// 游戏库的开关：只改 `addonlist.txt`。
+///
+/// 这一支没有物理搬运可言（库目录就是 addons），禁用一个 MOD 不能把文件删掉，
+/// 否则等于从库里删掉它。所以这里写 `0`，文件留着。
+fn toggle_in_game(
+    ctx: &mut LibraryContext,
+    files: &[String],
+    enabled: bool,
+) -> AppResult<library_toggle::ToggleReport> {
+    let mut report = library_toggle::ToggleReport::default();
+    for file in files {
+        addons::resolve_inside(&ctx.mods_dir, file)?;
+        if !ctx.enabled.set(file, enabled) {
+            // 已经是这个值：不写盘，但结果里照样算它到位了
+            continue;
+        }
+    }
+    ctx.enabled.save()?;
+
+    for file in files {
+        if ctx.enabled.is_enabled(file, true) == enabled {
+            if enabled {
+                report.enabled.push(file.clone());
+            } else {
+                report.disabled.push(file.clone());
+            }
+        } else {
+            report.failed.push(library_toggle::ToggleFailure {
+                file_name: file.clone(),
+                message: "addonlist.txt 没写进去（文件可能被游戏或安全软件占着）".to_string(),
+            });
+        }
     }
 
-    Ok(ToggleResult {
-        changed,
-        enabled,
-        file_name,
-    })
+    // 回读校验：save() 返回 Ok 不代表内容落地了
+    match ctx.enabled.verify_addonlist() {
+        Ok(Some(receipt)) => {
+            report.addonlist_entries = Some(receipt.entries);
+            report.addonlist_ok = Some(true);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            report.addonlist_ok = Some(false);
+            report.addonlist_note = Some(format!("addonlist.txt 回读失败：{err}"));
+        }
+    }
+
+    crate::logs::cmd(
+        "library",
+        format!(
+            "游戏库启停：{} {} 个文件",
+            if enabled { "启用" } else { "禁用" },
+            files.len()
+        ),
+    );
+    Ok(report)
 }
 
 /// 懒加载封面图（data URI）。
@@ -769,6 +823,10 @@ pub fn mods_reorder(
 
     if ctx.is_game() {
         ctx.enabled.reorder(&order)?;
+    } else {
+        // 自建库：顺序真正的去处是游戏目录那份 addonlist.txt。拖完就对齐一遍，
+        // 否则新顺序得等下一次启用 / 禁用写盘时才生效，中间进游戏还是老顺序。
+        library_toggle::align_addonlist(&settings, &ctx);
     }
     Ok(order)
 }
@@ -806,19 +864,48 @@ pub fn mods_order_save(
     store.coalesce_blocks(&group_blocks(&ctx.mods_dir));
     let order = store.sort_names(&order);
     store.save()?;
-    let count = ctx.enabled.sync_order(&order)?;
 
-    // 只读是给游戏看的：不锁，退出游戏时它会把 addonlist.txt 整个重写回自己的顺序
-    if ctx.is_game() && lock {
-        ctx.enabled.lock_addonlist(true)?;
-    }
+    // 写哪儿：游戏库就是自己的 addonlist.txt；自建库的本体在库内 order.json，
+    // 但游戏读的是游戏目录那一份，所以顺手按新顺序对齐一遍并把条目数报回去，
+    // 界面上「已写入 addonlist.txt（N 条）」才对得上真正落盘的东西。
+    let (path, count) = if ctx.is_game() {
+        let count = ctx.enabled.sync_order(&order)?;
+        // 只读是给游戏看的：不锁，退出游戏时它会把 addonlist.txt 整个重写回自己的顺序
+        if lock {
+            ctx.enabled.lock_addonlist(true)?;
+        }
+        (
+            ctx.addonlist_path()
+                .map(|path| path.to_string_lossy().to_string()),
+            count,
+        )
+    } else {
+        let count = library_toggle::align_addonlist(&settings, &ctx).unwrap_or(0);
+        if lock {
+            if let Some(game_dir) = settings.game_dir.as_deref() {
+                if let Err(err) = libraries::set_game_addonlist_lock(std::path::Path::new(game_dir), true)
+                {
+                    logs::warn("library", format!("锁定 addonlist.txt 失败：{err}"));
+                }
+            }
+        }
+        (
+            library_toggle::game_addonlist_path(&settings)
+                .map(|path| path.to_string_lossy().to_string()),
+            count,
+        )
+    };
 
     let result = OrderSaveResult {
-        path: ctx
-            .addonlist_path()
-            .map(|path| path.to_string_lossy().to_string()),
+        path,
         count,
-        locked: ctx.enabled.addonlist_locked(),
+        locked: if ctx.is_game() {
+            ctx.enabled.addonlist_locked()
+        } else {
+            settings.game_dir.as_deref().map_or(false, |dir| {
+                libraries::game_addonlist_locked(std::path::Path::new(dir))
+            })
+        },
     };
     logs::cmd(
         "library",
@@ -1374,7 +1461,11 @@ pub async fn mod_install_to_game(
 
     let installed = tauri::async_runtime::spawn_blocking(move || -> AppResult<libraries::InstallResult> {
         let ctx = libraries::open(&settings, library_id.as_deref())?;
-        libraries::install_to_game(&settings, &ctx, &file_name)
+        let installed = libraries::install_to_game(&settings, &ctx, &file_name)?;
+        // 装完把 addonlist 对齐成「库内已装的那些，按加载顺序」：只 `enable_in_game`
+        // 追加一条的话，它会永远钉在文件末尾，和列表里的顺序对不上
+        library_toggle::align_addonlist(&settings, &ctx);
+        Ok(installed)
     })
     .await
     .map_err(|e| AppError::other(format!("安装任务异常: {e}")))??;
@@ -3186,6 +3277,10 @@ pub fn mod_delete(
     order.remove(&file_name);
     order.save()?;
 
+    // 第三点五步：addons 里那份副本也撤掉。不撤的话文件从列表里消失了、游戏却还在
+    // 加载它，用户再也看不到、也关不掉，只能去 addons 目录里手动找。
+    library_toggle::detach(&settings, &ctx, std::slice::from_ref(&file_name));
+
     // 第四步：从所有清单里摘掉这个文件的引用
     let mut lists = lists::ListStore::load(&ctx.mods_dir);
     let touched = lists.remove_mod_everywhere(&file_name);
@@ -3316,6 +3411,9 @@ pub fn mod_delete_many(
         if let Err(e) = groups.save() {
             logs::warn("groups", format!("批量删除后清理合集归属失败：{e}"));
         }
+
+        // addons 里那些副本一起撤掉（和单个删除同一套）
+        library_toggle::detach(&settings, &ctx, &deleted);
 
         logs::cmd(
             "mods",

@@ -142,6 +142,18 @@ impl AddonList {
         self.get(name).unwrap_or(default)
     }
 
+    /// 文件里**明确**写着 `"0"` 的那些名字（归一化后的小写键）。
+    ///
+    /// 「文件在 addons 里」不等于「游戏会加载它」：条目写 0 一样不加载。自建库按
+    /// addons 的实际内容推算启用状态时，要用这份名单把这些文件排除掉。
+    pub fn disabled_names(&self) -> std::collections::HashSet<String> {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.enabled)
+            .map(|entry| entry.key.clone())
+            .collect()
+    }
+
     /// 设置启用状态，返回是否有实际变化。
     pub fn set(&mut self, name: &str, enabled: bool) -> bool {
         let key = normalize_key(name);

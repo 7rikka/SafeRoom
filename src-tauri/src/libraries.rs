@@ -2,8 +2,10 @@
 //!
 //! 一个「库」就是一个装着 .vpk 的目录。两种来源：
 //! - 游戏库：`<game>/left4dead2/addons`，启用状态就是游戏的 `addonlist.txt`
-//! - 自建库：用户指定的任意目录，启用状态存在库内 `.saferoom/state.json`，不影响游戏，
-//!   需要时可「安装到游戏」（复制 vpk 进 addons 并写入 addonlist）。
+//! - 自建库：用户指定的任意目录。**启用状态看游戏 addons 里有没有这份文件**
+//!   （见 `InstalledAddons`）：列表里写「启用」，addons 里就得有它、`addonlist.txt`
+//!   里就得有那条 `"1"`；禁用则两样都不存在。没配游戏目录时退回库内
+//!   `.saferoom/state.json` 的记录，只当一份念想。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -97,6 +99,102 @@ impl EnabledSource for FolderState {
 
 fn normalize(name: &str) -> String {
     name.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// 相对名里最后一段（addons 里是平铺的，比对只能按文件名）。
+fn base_name(rel: &str) -> String {
+    rel.rsplit(['/', '\\']).next().unwrap_or(rel).to_string()
+}
+
+/// 自建库的「装进游戏了吗」——直接看游戏 `addons` 里有没有这份文件。
+///
+/// 启用状态不再以库内 `.saferoom/state.json` 为准：那份记录会和磁盘脱节
+/// （在资源管理器里删掉 addons 里的文件、游戏自己重写 addonlist、复制到一半失败），
+/// 界面还照样写着「已启用」。自建库的原件都在库目录里，addons 里那一份才是
+/// 「游戏会加载它」的唯一证据，所以每次开库时按 addons 的实际内容算一遍。
+///
+/// 判定要求**名字和字节数都对得上**：同名但体积不同是旧版本或别人的文件，
+/// 按「没装」算 —— 与推送前体检（`sweep_game_addons`）、落点计算
+/// （`prepare_install` 的 `same_file` / `same_size`）用的是同一把尺子。
+pub struct InstalledAddons {
+    mods_dir: PathBuf,
+    /// addons 顶层：小写文件名 → 字节数
+    files: BTreeMap<String, u64>,
+    /// `addonlist.txt` 里明确写着 "0" 的：文件在、但游戏不加载它
+    off: std::collections::HashSet<String>,
+}
+
+impl InstalledAddons {
+    /// addons 里有没有这份文件（名字和字节数都对得上）。
+    ///
+    /// 只看文件本身，不管 `addonlist.txt` 里写的是 0 还是 1 —— 重写 addonlist 时
+    /// 要的正是这个口径（旧文件里残留的 "0" 马上就要被覆盖掉）。
+    pub fn has_file(&self, rel_name: &str) -> bool {
+        let name = base_name(rel_name).to_ascii_lowercase();
+        let Some(size) = self.files.get(&name) else {
+            return false;
+        };
+        match std::fs::metadata(self.mods_dir.join(rel_name)) {
+            Ok(meta) => meta.len() == *size,
+            // 库里的原件读不到（刚被删、权限不足）：addons 里那份还在就算装着
+            Err(_) => true,
+        }
+    }
+}
+
+impl EnabledSource for InstalledAddons {
+    fn is_enabled(&self, rel_name: &str, _default: bool) -> bool {
+        let name = base_name(rel_name).to_ascii_lowercase();
+        !self.off.contains(&name) && self.has_file(rel_name)
+    }
+}
+
+/// 算一遍「游戏 addons 里现在装着什么」。
+///
+/// 没配游戏目录时返回 `None`：这种情况下没有「装进游戏」可言，调用方回落到库内
+/// 那份启停记录（`.saferoom/state.json`），至少还能浏览、还能先攒着。
+pub fn installed_addons(settings: &Settings, mods_dir: &Path) -> Option<InstalledAddons> {
+    let game_dir = settings.game_dir.as_deref()?;
+    let loc = locator::validate(Path::new(game_dir))?;
+    let addons_dir = PathBuf::from(&loc.addons_dir);
+
+    let mut files = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(&addons_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("vpk"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            // 符号链接要读到目标的大小（`metadata` 会跟随），和库内原件比得了
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            files.insert(name.to_ascii_lowercase(), meta.len());
+        }
+    }
+
+    let off = addons_dir
+        .parent()
+        .and_then(|dir| AddonList::load(dir).ok())
+        .map(|list| list.disabled_names())
+        .unwrap_or_default();
+
+    Some(InstalledAddons {
+        mods_dir: mods_dir.to_path_buf(),
+        files,
+        off,
+    })
 }
 
 /// 统一「启用状态来源」，扫描与切换都不用关心是哪种库。
@@ -226,11 +324,18 @@ impl EnabledSet {
     }
 }
 
-/// 推送完把「清单顺序」写进游戏的 `addonlist.txt`，顺手清掉失效条目。
+/// 把游戏那份 `addonlist.txt` 写成「正好等于这批启用的文件」，顺序也按这批来。
 ///
-/// 以前推送只有 `enable_in_game()` 的单条 append：条目第一次出现时追加到文件末尾，
-/// 之后再怎么调清单顺序都不会动它（`set` 发现值没变就返回 false，压根不写盘）。
-/// 结果就是「清单里排 #2，游戏里排最后」——加载顺序这个功能形同虚设。
+/// 三条规则：
+/// 1. **只留启用的**：禁用的文件已经从 addons 里撤走了，它们的条目是死条目，
+///    顺手清掉（`prune_missing`）。文件都不在了，留着条目只会让「装了几个」对不上。
+/// 2. **显式写 `"1"`**：以前只有 `enable_in_game()` 的单条 append，条目第一次出现
+///    时就钉在文件末尾，之后再怎么调顺序都不会动它（值没变就不写盘）。现在按这批
+///    的顺序整份排，并且把值强行写成 `1` —— 文件里残留的 `"0"`（用户在游戏内菜单
+///    里关过、或旧版本写下的）也一并纠正，否则「列表里已启用、游戏里关着」。
+/// 3. **别人家的条目原样留着**：addons 里不属于本库的文件（手动丢进去的、Steam
+///    自己下的）不在这一批里，它们的条目和值一个字节都不动。
+///
 /// 返回（文件里的条目总数, 清掉的失效条目数）。
 pub fn sync_game_addonlist(game_dir: &Path, order: &[String]) -> AppResult<(usize, usize)> {
     let addons_dir = game_dir.join("left4dead2").join("addons");
@@ -246,6 +351,9 @@ pub fn sync_game_addonlist(game_dir: &Path, order: &[String]) -> AppResult<(usiz
         .map(|(name, _)| name)
         .collect();
     let pruned = list.prune_missing(&existing).len();
+    for name in order {
+        list.set(name, true);
+    }
     list.sync_order(order);
     list.save()?;
     Ok((list.entries().len(), pruned))
@@ -314,11 +422,24 @@ pub struct LibraryContext {
     pub entry: LibraryEntry,
     pub mods_dir: PathBuf,
     pub enabled: EnabledSet,
+    /// 自建库「游戏 addons 里现在装着什么」的快照（游戏库 / 没配游戏目录时为 None）。
+    installed: Option<InstalledAddons>,
 }
 
 impl LibraryContext {
     pub fn is_game(&self) -> bool {
         self.entry.kind == LibraryKind::Game
+    }
+
+    /// 扫描时用哪份「启用状态」。
+    ///
+    /// 自建库以 addons 里的实际文件为准（`InstalledAddons`）；没配游戏目录时退回
+    /// 库内记录。游戏库本身就是 addons，直接读 `addonlist.txt`。
+    pub fn source(&self) -> &dyn EnabledSource {
+        match &self.installed {
+            Some(installed) => installed,
+            None => &self.enabled,
+        }
     }
 
     /// 游戏库才有 `addonlist.txt`（自建库返回 None）。
@@ -396,6 +517,13 @@ pub fn open(settings: &Settings, id: Option<&str>) -> AppResult<LibraryContext> 
         LibraryKind::Folder => EnabledSet::Folder(FolderState::load(&mods_dir)),
     };
 
+    // 自建库的启用状态看 addons 里的实际文件（见 `InstalledAddons`）；
+    // 游戏库本身就是 addons，不需要这份快照
+    let installed = match entry.kind {
+        LibraryKind::Game => None,
+        LibraryKind::Folder => installed_addons(settings, &mods_dir),
+    };
+
     // 作者缓存跟着库走：打开哪个库就把缓存指到它的 `.saferoom`。
     // 扫库、下载、解析工坊都会走这里，所以不用每个命令各自记一遍。
     let state = crate::mods_meta::state_dir(&mods_dir);
@@ -406,6 +534,7 @@ pub fn open(settings: &Settings, id: Option<&str>) -> AppResult<LibraryContext> 
         entry,
         mods_dir,
         enabled,
+        installed,
     })
 }
 
@@ -1577,6 +1706,7 @@ mod tests {
             },
             mods_dir: lib.clone(),
             enabled: EnabledSet::Folder(FolderState::load(&lib)),
+            installed: None,
         };
         (dir, addons, settings, ctx)
     }
