@@ -8,6 +8,7 @@ import DropImport from "@/components/DropImport.vue";
 import PromptDialog from "@/components/PromptDialog.vue";
 import CreateLibraryDialog from "@/components/CreateLibraryDialog.vue";
 import ModDetailDrawer from "@/components/ModDetailDrawer.vue";
+import TitleBar from "@/components/TitleBar.vue";
 import ToastHost from "@/components/ToastHost.vue";
 import UpdateBanner from "@/components/UpdateBanner.vue";
 import UpdateDialog from "@/components/UpdateDialog.vue";
@@ -326,109 +327,126 @@ function openVpkFromDetail(path: string) {
 </script>
 
 <template>
-  <div class="shell" :class="{ 'no-page-anim': noPageAnim }">
-    <AppSidebar
-      :view="view"
-      @navigate="navigate"
-      @open-addons="lib.openAddonsDir()"
-      @create-library="showCreateLibrary = true"
-    />
+  <div class="frame">
+    <TitleBar />
+    <div class="shell" :class="{ 'no-page-anim': noPageAnim }">
+      <AppSidebar
+        :view="view"
+        @navigate="navigate"
+        @open-addons="lib.openAddonsDir()"
+        @create-library="showCreateLibrary = true"
+      />
 
-    <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
-      <!--
-        每个页面常驻（v-show），切页是「新页整块盖上来 + 旧页原位淡出」。
-        没有换成 v-if / 动态组件：六个视图都带着自己的一次性状态（滚动位置、
-        筛选、正在解析的结果），重建一次就得重新扫库、重新请求，代价比动画本身大得多。
+      <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
+        <!--
+          每个页面常驻（v-show），切页是「新页整块盖上来 + 旧页原位淡出」。
+          没有换成 v-if / 动态组件：六个视图都带着自己的一次性状态（滚动位置、
+          筛选、正在解析的结果），重建一次就得重新扫库、重新请求，代价比动画本身大得多。
 
-        v-show 必须落在这一层普通 div 上，不能直接挂在视图组件根节点：
-        挂在组件上时 BaseTransition 只把 hooks 塞进 `vnode.component.subTree`，
-        v-show 的 enter 分支拿不到 transition（leave 却能拿到），结果就是
-        退场有动画、进场没有——新页「啪」地出现，旧页还在下面慢慢淡出。
-      -->
-      <Transition name="page" :css="motion">
-        <div v-show="view === 'home'" class="page">
-          <HomeView @create-library="showCreateLibrary = true" @goto="onGoto" />
-        </div>
-      </Transition>
-      <Transition name="page" :css="motion">
-        <div v-show="view === 'library'" class="page">
-          <LibraryView
-            @open-detail="openDetail"
-            @toggle="handleToggle"
-            @create-library="showCreateLibrary = true"
-          />
-        </div>
-      </Transition>
-      <Transition name="page" :css="motion">
-        <div v-show="view === 'workshop'" class="page">
-          <WorkshopView
-            ref="workshopRef"
-            :preset="workshopPreset"
-            @goto="onGoto"
-            @create-library="showCreateLibrary = true"
-          />
-        </div>
-      </Transition>
-      <Transition name="page" :css="motion">
-        <div v-show="view === 'downloads'" class="page">
-          <DownloadsView @goto="onGoto" @open-workshop="openWorkshopItem" />
-        </div>
-      </Transition>
-      <Transition name="page" :css="motion">
-        <div v-show="view === 'toolbox'" class="page">
-          <ToolboxView
-            :active="view === 'toolbox'"
-            :vpk-preset="vpkPreset"
-            :start-tab="toolboxStartTab"
-          />
-        </div>
-      </Transition>
-      <Transition name="page" :css="motion">
-        <div v-show="view === 'settings'" class="page">
-          <SettingsView
-            :target="settingsTarget"
-            @create-library="showCreateLibrary = true"
-            @goto="onGoto"
-          />
-        </div>
-      </Transition>
-    </main>
+          v-show 必须落在这一层普通 div 上，不能直接挂在视图组件根节点：
+          挂在组件上时 BaseTransition 只把 hooks 塞进 `vnode.component.subTree`，
+          v-show 的 enter 分支拿不到 transition（leave 却能拿到），结果就是
+          退场有动画、进场没有——新页「啪」地出现，旧页还在下面慢慢淡出。
+        -->
+        <Transition name="page" :css="motion">
+          <div v-show="view === 'home'" class="page">
+            <HomeView @create-library="showCreateLibrary = true" @goto="onGoto" />
+          </div>
+        </Transition>
+        <Transition name="page" :css="motion">
+          <div v-show="view === 'library'" class="page">
+            <LibraryView
+              @open-detail="openDetail"
+              @toggle="handleToggle"
+              @create-library="showCreateLibrary = true"
+            />
+          </div>
+        </Transition>
+        <Transition name="page" :css="motion">
+          <div v-show="view === 'workshop'" class="page">
+            <WorkshopView
+              ref="workshopRef"
+              :preset="workshopPreset"
+              @goto="onGoto"
+              @create-library="showCreateLibrary = true"
+            />
+          </div>
+        </Transition>
+        <Transition name="page" :css="motion">
+          <div v-show="view === 'downloads'" class="page">
+            <DownloadsView @goto="onGoto" @open-workshop="openWorkshopItem" />
+          </div>
+        </Transition>
+        <Transition name="page" :css="motion">
+          <div v-show="view === 'toolbox'" class="page">
+            <ToolboxView
+              :active="view === 'toolbox'"
+              :vpk-preset="vpkPreset"
+              :start-tab="toolboxStartTab"
+            />
+          </div>
+        </Transition>
+        <Transition name="page" :css="motion">
+          <div v-show="view === 'settings'" class="page">
+            <SettingsView
+              :target="settingsTarget"
+              @create-library="showCreateLibrary = true"
+              @goto="onGoto"
+            />
+          </div>
+        </Transition>
+      </main>
 
-    <ModDetailDrawer
-      v-if="selected"
-      :mod="selected"
-      @close="selectedName = null"
-      @toggle="handleToggle(selected)"
-      @open-workshop="openWorkshopItem"
-      @open-vpk="openVpkFromDetail"
-    />
+      <ModDetailDrawer
+        v-if="selected"
+        :mod="selected"
+        @close="selectedName = null"
+        @toggle="handleToggle(selected)"
+        @open-workshop="openWorkshopItem"
+        @open-vpk="openVpkFromDetail"
+      />
 
-    <CreateLibraryDialog
-      v-if="showCreateLibrary"
-      @close="showCreateLibrary = false"
-      @created="onLibraryCreated"
-    />
+      <CreateLibraryDialog
+        v-if="showCreateLibrary"
+        @close="showCreateLibrary = false"
+        @created="onLibraryCreated"
+      />
 
-    <DropImport />
-    <ApplyListDialog />
-    <!-- 冲突检测抽屉：库页和清单对话框共用一份状态，所以挂在这里 -->
-    <ConflictDrawer />
-    <UpdateDialog />
-    <UpdateBanner />
-    <ConfirmDialog />
-    <PromptDialog />
-    <!-- 单条校验的阶段性进度：右下角浮层，任何页面都看得到 -->
-    <VerifyHud />
-    <ToastHost />
+      <DropImport />
+      <ApplyListDialog />
+      <!-- 冲突检测抽屉：库页和清单对话框共用一份状态，所以挂在这里 -->
+      <ConflictDrawer />
+      <UpdateDialog />
+      <UpdateBanner />
+      <ConfirmDialog />
+      <PromptDialog />
+      <!-- 单条校验的阶段性进度：右下角浮层，任何页面都看得到 -->
+      <VerifyHud />
+      <ToastHost />
+    </div>
   </div>
 </template>
 
 <style scoped>
-.shell {
+/*
+ * 窗口 = 自绘标题栏 + 内容。标题栏按 40px 固定高度占一行，
+ * 高度和 TitleBar.vue 里的 .titlebar 是同一个数，改一处要同时改另一处。
+ */
+.frame {
   position: relative;
   z-index: 1;
   display: flex;
+  flex-direction: column;
   height: 100%;
+  overflow: hidden;
+}
+
+.shell {
+  position: relative;
+  display: flex;
+  /* 标题栏吃掉 40px 之后，剩下的全给内容；min-height:0 让内部滚动区能正常收缩 */
+  flex: 1;
+  min-height: 0;
   overflow: hidden;
 }
 

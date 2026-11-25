@@ -5,7 +5,6 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useTheme } from "@/composables/useTheme";
 import type { ViewKey } from "@/types";
 import { NAV_ITEMS } from "@/nav";
-import BrandMark from "./BrandMark.vue";
 import FpsMeter from "./FpsMeter.vue";
 import Icon from "./Icon.vue";
 
@@ -16,16 +15,6 @@ defineEmits<{
   /** 没有自建库时，底部那块就是「新建」入口 */
   (e: "create-library"): void;
 }>();
-
-/** 版本号在构建时由 vite 从 package.json 注入（见 vite.config.ts） */
-/**
- * 构建时的版本号，**和「接收哪个频道的更新」无关**。
- *
- * 那个频道只是「以后拉哪个 feed」的偏好：今天换成测试版，手上跑的仍然是同一个
- * 编译产物，版本号不该跟着变成 `0.0.1-beta`。`-beta` 后缀只用在 feed 回报的
- * 版本上（见 useUpdate 的 versionLabel）。
- */
-const APP_VERSION = __APP_VERSION__;
 
 const { mods, activeLibrary } = useLibrary();
 /** 只为了版本号后缀：beta 频道显示 `x.y.z-beta` */
@@ -126,22 +115,11 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 
 <template>
   <aside class="sidebar" :class="{ collapsed }">
-    <div class="brand">
-      <div class="mark">
-        <BrandMark :size="36" />
-      </div>
-      <div class="brand-text">
-        <strong>安全屋</strong>
-        <span class="brand-sub"
-          >SAFEROOM<span
-            class="ver"
-            :title="`当前版本 v${APP_VERSION}`"
-            >v{{ APP_VERSION }}</span
-          ></span
-        >
-      </div>
-    </div>
-
+    <!--
+      品牌位搬到了窗口标题栏（components/TitleBar.vue）。
+      原生标题栏已经不要了，品牌放那儿才是「一个窗口一个头」，侧栏这里再放一份
+      就是同一个 logo 上下叠两次，还白占掉 54px 的导航高度。
+    -->
     <nav ref="navEl" class="nav">
       <span
         class="nav-thumb"
@@ -233,7 +211,8 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   display: flex;
   flex-direction: column;
   gap: 18px;
-  padding: 18px 14px 14px;
+  /* 品牌位搬到标题栏之后，这里就是导航的第一行，上边距收到和左右一样的 14 */
+  padding: 14px 14px 14px;
   background: var(--sidebar-bg);
   border-right: 1px solid var(--border);
   /*
@@ -252,63 +231,6 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   flex-basis: 64px;
   padding-left: 9px;
   padding-right: 9px;
-}
-
-.sidebar.collapsed .brand {
-  justify-content: center;
-  padding-left: 0;
-  padding-right: 0;
-}
-
-.sidebar.collapsed .brand-text {
-  display: none;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 6px 4px;
-}
-
-/* 品牌位直接用应用图标本体（深色底 36px），不再另外套一层主题色底板 */
-.mark {
-  display: grid;
-  place-items: center;
-  border-radius: 8px;
-  overflow: hidden;
-  box-shadow: 0 2px 8px rgba(10, 14, 20, 0.18);
-}
-
-.brand-text {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.15;
-}
-
-.brand-text strong {
-  font-size: 16px;
-  letter-spacing: 1.4px;
-}
-
-.brand-text span {
-  font-size: 9.5px;
-  letter-spacing: 2.2px;
-  color: var(--text-3);
-}
-
-/* 版本号：跟在 SAFEROOM 后面，弱化成标签而不是正文 */
-.brand-text .ver {
-  margin-left: 5px;
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--fill-soft);
-  color: var(--text-2);
-  font-size: 9px;
-  letter-spacing: 0.2px;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .nav {
