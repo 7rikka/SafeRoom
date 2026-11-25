@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { IS_TAURI, api, onMetaNormalize, pickDirectory, toMessage } from "@/api";
+import AccentPicker from "@/components/AccentPicker.vue";
+import ConfigBundleDialog from "@/components/ConfigBundleDialog.vue";
 import Icon from "@/components/Icon.vue";
 import MigrateLibraryDialog from "@/components/MigrateLibraryDialog.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import VerifyStepsDialog from "@/components/VerifyStepsDialog.vue";
+import { ACCENTS, useAccent } from "@/composables/useAccent";
 import { useCdn } from "@/composables/useCdn";
 import { useLibrary } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
 import { type NetRange, useNetStats } from "@/composables/useNetStats";
 import { usePrefs } from "@/composables/usePrefs";
 import { ask } from "@/composables/useConfirm";
+import { SKINS, useSkin } from "@/composables/useSkin";
 import { THEMES, useTheme } from "@/composables/useTheme";
 import { useToast } from "@/composables/useToast";
 import { useUpdate } from "@/composables/useUpdate";
@@ -97,9 +101,9 @@ const {
   setGameDir,
   openGameAddonsDir,
   openPath,
+  revealPath,
   modLibraries,
   activeLibrary,
-  isGameLibrary,
   refresh,
   refreshLibraries,
   downloadThreads,
@@ -213,6 +217,8 @@ const LANGUAGES = [
 ];
 
 const { theme, setTheme } = useTheme();
+const { skin, setSkin } = useSkin();
+const { accent, custom, setAccent, setCustomPair, resetCustomPair } = useAccent();
 const { motion } = useMotion();
 
 /* ---------- 分区快速跳转 ---------- */
@@ -485,7 +491,19 @@ async function onToggleLock(value: boolean) {
   }
 }
 const themes = THEMES;
-const currentSkin = computed(() => themes.find((t) => t.key === theme.value) ?? themes[0]);
+const currentTheme = computed(() => themes.find((t) => t.key === theme.value) ?? themes[0]);
+const skins = SKINS;
+const accents = ACCENTS;
+const currentSkin = computed(() => skins.find((s) => s.key === skin.value) ?? skins[0]);
+
+/** 调色板改了哪一端，就用当前值补齐另一端——读完再写，不会互相覆盖 */
+function applyCustomA(a: string) {
+  setCustomPair(a, custom.value.b);
+}
+
+function applyCustomB(b: string) {
+  setCustomPair(custom.value.a, b);
+}
 
 const manualPath = ref("");
 const saving = ref(false);
@@ -703,6 +721,7 @@ const {
   nodes: cdnNodes,
   age: cdnAge,
   blockedByProxy: cdnBlocked,
+  customIp: cdnCustomIp,
   customIpDraft: cdnCustomDraft,
   message: cdnMessage,
   percent: cdnPercent,
@@ -727,8 +746,32 @@ async function onCustomIpCommit() {
   if (saved) toast.success(`已固定使用节点 ${saved}`);
 }
 
+/**
+ * 当前真正在用的节点：手动指定优先，没指定就是测速排第一的那个。
+ * 下载时后端也是这个顺序（`custom_ip` 压过 `best`），界面得说同一件事。
+ */
+const cdnUsingIp = computed(() => cdnCustomIp.value || cdnNodes.value[0]?.ip || "");
+
+/** 点一下 IP 就复制：这一栏平时就是拿来贴进别处的 */
+async function copyIp(ip: string) {
+  if (await copyText(ip)) toast.success(`已复制 ${ip}`);
+  else toast.error("复制失败，手动选中试试");
+}
+
+/** 行尾「指定」：把这颗 IP 固定下来；再点一次「取消」回到自动选优 */
+async function specifyIp(ip: string) {
+  if (cdnCustomIp.value === ip) {
+    await saveCustomIp("");
+    toast.success("已取消指定，回到自动选优");
+    return;
+  }
+  const saved = await saveCustomIp(ip);
+  if (saved) toast.success(`已指定使用节点 ${saved}`);
+}
+
 const cdnEgress = computed(() => {
   if (cdnBlocked.value) return "已开启代理，节点优选不生效";
+  if (cdnCustomIp.value) return `${cdnCustomIp.value} · 手动指定`;
   const best = cdnNodes.value[0] ?? null;
   if (!best) return "按系统 DNS 直连";
   const where = best.geo ? ` · ${best.geo}` : "";
@@ -947,6 +990,23 @@ async function onRemoveLibrary(lib: Library) {
 /** 正在迁移的库：非空时挂载迁移对话框 */
 const migratingLib = ref<Library | null>(null);
 
+/* ---------- 配置备份 ---------- */
+
+/** 非空时挂载配置备份对话框（export / import 决定默认页签） */
+const bundleMode = ref<"export" | "import" | null>(null);
+
+function openBundle(mode: "export" | "import") {
+  bundleMode.value = mode;
+}
+
+/**
+ * 导入可能换了库列表、游戏目录甚至安装方式，导完把库和 MOD 列表都重拉一遍，
+ * 别让人对着还在显示旧路径的界面点来点去。
+ */
+async function onBundleDone() {
+  await refreshLibraries();
+  void refresh();
+}
 /**
  * 迁移完成：库路径已经换了，这里要把库表与 MOD 列表都重新拉一遍。
  *
@@ -1119,6 +1179,11 @@ const optionLine = computed(() => joinArgs(argTokens.value));
 const exePath = computed(() =>
   location.value?.gameDir ? `${location.value.gameDir}\\left4dead2.exe` : "left4dead2.exe",
 );
+/** 文件与数据里的两条绝对路径：都挂在游戏目录上，跟当前是哪个库无关 */
+const addonsPath = computed(() => location.value?.addonsDir ?? "");
+const addonlistPath = computed(() =>
+  location.value?.dataDir ? `${location.value.dataDir}\\addonlist.txt` : "",
+);
 const commandLine = computed(() =>
   optionLine.value ? `${exePath.value} ${optionLine.value}` : exePath.value,
 );
@@ -1282,39 +1347,122 @@ async function onLaunchGame() {
               <Icon name="palette" :size="16" />
               <h2>外观</h2>
             </div>
-            <span class="chip">{{ currentSkin.label }}</span>
+            <span class="chip">{{ currentSkin.label }} · {{ currentTheme.label }}</span>
           </div>
 
-          <div class="skins">
-            <button
-              v-for="item in themes"
-              :key="item.key"
-              class="skin-card"
-              :class="[`preview-${item.key}`, { active: theme === item.key }]"
-              :aria-pressed="theme === item.key"
-              @click="setTheme(item.key, $event)"
-            >
-              <span class="skin-preview" aria-hidden="true">
-                <span class="sp-side">
-                  <i class="dot" />
-                  <i />
-                  <i />
+          <!-- 明暗：同一套皮肤下的浅色 / 深色两版 -->
+          <div class="field">
+            <label class="label">明暗</label>
+            <div class="skins">
+              <button
+                v-for="item in themes"
+                :key="item.key"
+                class="skin-card"
+                :class="[`preview-${item.key}`, { active: theme === item.key }]"
+                :aria-pressed="theme === item.key"
+                @click="setTheme(item.key, $event)"
+              >
+                <span class="skin-preview" aria-hidden="true">
+                  <span class="sp-side">
+                    <i class="dot" />
+                    <i />
+                    <i />
+                  </span>
+                  <span class="sp-main">
+                    <span class="sp-title" />
+                    <span class="sp-cards"><i /><i /><i /></span>
+                  </span>
                 </span>
-                <span class="sp-main">
-                  <span class="sp-title" />
-                  <span class="sp-cards"><i /><i /><i /></span>
+                <span class="skin-meta">
+                  <Icon :name="item.key === 'light' ? 'sun' : 'moon'" :size="13" />
+                  <strong>{{ item.label }}</strong>
+                  <em>{{ item.hint }}</em>
+                  <Icon v-if="theme === item.key" name="check" :size="14" class="skin-check" />
                 </span>
-              </span>
-              <span class="skin-meta">
-                <Icon :name="item.key === 'light' ? 'sun' : 'moon'" :size="13" />
-                <strong>{{ item.label }}</strong>
-                <em>{{ item.hint }}</em>
-                <Icon v-if="theme === item.key" name="check" :size="14" class="skin-check" />
-              </span>
-            </button>
+              </button>
+            </div>
+            <p class="note">切换立即生效，并会在下次启动时保留。默认使用浅色。</p>
           </div>
 
-          <p class="note">切换立即生效，并会在下次启动时保留。默认使用浅色。</p>
+          <!-- 皮肤：表面质感，和明暗互不影响 -->
+          <div class="field">
+            <label class="label">皮肤</label>
+            <div class="skins">
+              <button
+                v-for="item in skins"
+                :key="item.key"
+                class="skin-card"
+                :class="[`preview-${item.key}`, { active: skin === item.key }]"
+                :aria-pressed="skin === item.key"
+                @click="setSkin(item.key)"
+              >
+                <span class="skin-preview" aria-hidden="true">
+                  <span class="sp-side">
+                    <i class="dot" />
+                    <i />
+                    <i />
+                  </span>
+                  <span class="sp-main">
+                    <span class="sp-title" />
+                    <span class="sp-cards"><i /><i /><i /></span>
+                  </span>
+                </span>
+                <span class="skin-meta">
+                  <Icon :name="item.key === 'wuli' ? 'layers' : 'box'" :size="13" />
+                  <strong>{{ item.label }}</strong>
+                  <em>{{ item.hint }}</em>
+                  <Icon v-if="skin === item.key" name="check" :size="14" class="skin-check" />
+                </span>
+              </button>
+            </div>
+            <p class="note">{{ currentSkin.desc }}只换表面，布局和功能不动。</p>
+          </div>
+
+          <!-- 配色只属于雾璃：留白是固定砖红的素面皮肤，没有可调的东西 -->
+          <div v-if="skin === 'wuli'" class="field">
+            <label class="label">配色</label>
+            <div class="accents">
+              <button
+                v-for="a in accents"
+                :key="a.key"
+                class="accent-btn"
+                :class="{ active: accent === a.key }"
+                :aria-pressed="accent === a.key"
+                :title="a.hint"
+                @click="setAccent(a.key)"
+              >
+                <span
+                  class="accent-dot"
+                  :class="{ custom: a.key === 'custom' }"
+                  aria-hidden="true"
+                  :style="
+                    a.key === 'custom'
+                      ? undefined
+                      : { background: `linear-gradient(135deg, ${a.from}, ${a.to})` }
+                  "
+                />
+                <span class="accent-name">{{ a.label }}</span>
+                <Icon v-if="accent === a.key" name="check" :size="12" class="accent-check" />
+              </button>
+            </div>
+
+            <AccentPicker
+              v-if="accent === 'custom'"
+              :a="custom.a"
+              :b="custom.b"
+              @update:a="applyCustomA"
+              @update:b="applyCustomB"
+            />
+
+            <p v-if="accent === 'custom'" class="note">
+              调色板里拖一下就立刻生效，改坏了可以
+              <button type="button" class="reset-link" @click="resetCustomPair()">恢复默认</button>
+              。深色下亮的那一档会自动提亮，暗底上也看得清。
+            </p>
+            <p v-else class="note">
+              只换主色和背景光斑，玻璃质感、圆角、阴影都不动；切到深色会自动换成更亮的一档。
+            </p>
+          </div>
 
           <div class="field">
             <label class="label">字号</label>
@@ -2352,13 +2500,35 @@ async function onLaunchGame() {
                 <li
                   v-for="(node, i) in cdnNodes"
                   :key="node.ip"
-                  :class="{ best: i === 0 }"
+                  :class="{ best: i === 0, using: cdnUsingIp === node.ip }"
                 >
-                  <code class="mono">{{ node.ip }}</code>
+                  <button
+                    class="ip"
+                    type="button"
+                    :title="`点击复制 ${node.ip}`"
+                    @click="copyIp(node.ip)"
+                  >
+                    <code class="mono">{{ node.ip }}</code>
+                  </button>
                   <span class="geo">{{ node.geo ?? "" }}</span>
                   <span class="ms">{{ node.latencyMs }} ms</span>
                   <span class="src">{{ node.source }}</span>
-                  <span v-if="i === 0" class="tag">最快</span>
+                  <span v-if="cdnUsingIp === node.ip" class="tag">使用中</span>
+                  <span v-else-if="i === 0" class="tag">最快</span>
+                  <span v-else class="tag-slot" aria-hidden="true" />
+                  <button
+                    class="spec"
+                    type="button"
+                    :class="{ on: cdnCustomIp === node.ip }"
+                    :title="
+                      cdnCustomIp === node.ip
+                        ? '取消指定，回到自动选优'
+                        : `固定使用 ${node.ip}`
+                    "
+                    @click="specifyIp(node.ip)"
+                  >
+                    {{ cdnCustomIp === node.ip ? "取消" : "指定" }}
+                  </button>
                 </li>
               </ul>
               <p v-else class="note">
@@ -2376,6 +2546,7 @@ async function onLaunchGame() {
                 />
               </div>
               <p class="note">
+                不填就用测速最快的那一个；列表行尾的「指定」是同一个开关，点一次固定、再点一次取消。
                 填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。
                 内网 / 回环 / 非法地址会被自动清空，回到自动选优。
               </p>
@@ -2724,7 +2895,7 @@ async function onLaunchGame() {
           <div class="row">
             <button class="btn btn-primary" :disabled="launching" @click="onLaunchGame">
               <Icon name="play" :size="14" />
-              {{ launching ? "启动中…" : argTokens.length ? "带这些参数启动" : "启动游戏" }}
+              {{ launching ? "启动中…" : argTokens.length ? "使用以上参数启动" : "启动游戏" }}
             </button>
             <button class="btn" :disabled="!argsDraft.trim()" @click="onClearArgs">清空</button>
             <span class="faint small">
@@ -2740,6 +2911,16 @@ async function onLaunchGame() {
               <Icon name="file" :size="16" />
               <h2>文件与数据</h2>
             </div>
+            <div class="panel-actions">
+              <button class="btn btn-sm" @click="openBundle('export')">
+                <Icon name="package" :size="13" />
+                导出配置
+              </button>
+              <button class="btn btn-sm" @click="openBundle('import')">
+                <Icon name="import" :size="13" />
+                导入配置
+              </button>
+            </div>
           </div>
 
           <div class="rows">
@@ -2753,11 +2934,21 @@ async function onLaunchGame() {
               </div>
             </div>
             <div class="info-row">
+              <span class="label">addons 目录</span>
+              <div class="info-value">
+                <span class="mono ellipsis" :title="addonsPath">{{ addonsPath || "尚未设置游戏目录" }}</span>
+                <button v-if="addonsPath" class="link" @click="openGameAddonsDir">打开</button>
+              </div>
+            </div>
+            <div class="info-row">
               <span class="label">addonlist.txt</span>
               <div class="info-value">
-                <span class="mono ellipsis">
-                  {{ isGameLibrary && location ? location.dataDir + "\\addonlist.txt" : "自建库不写游戏配置" }}
+                <span class="mono ellipsis" :title="addonlistPath">
+                  {{ addonlistPath || "尚未设置游戏目录" }}
                 </span>
+                <button v-if="addonlistPath" class="link" @click="revealPath(addonlistPath)">
+                  定位
+                </button>
               </div>
             </div>
             <div class="info-row">
@@ -2779,14 +2970,6 @@ async function onLaunchGame() {
                 <span>{{ mods.length }} 个 Mod · 已启用 {{ enabledCount }}</span>
               </div>
             </div>
-          </div>
-
-          <div class="tip">
-            <Icon name="info" :size="14" />
-            <p>
-              切换启用状态只会改写 <code class="mono">addonlist.txt</code>，每次写入前会备份为
-              <code class="mono">addonlist.txt.bak</code>。请先完全退出游戏再操作，避免游戏退出时覆盖配置。
-            </p>
           </div>
         </div>
 
@@ -2839,6 +3022,14 @@ async function onLaunchGame() {
     @close="migratingLib = null"
     @done="onLibraryMigrated"
   />
+
+  <!-- 配置备份：勾几项打成 zip，或从 zip 里挑几项恢复 -->
+  <ConfigBundleDialog
+    v-if="bundleMode"
+    :mode="bundleMode"
+    @close="bundleMode = null"
+    @done="onBundleDone"
+  />
 </template>
 
 <style scoped>
@@ -2879,7 +3070,8 @@ async function onLaunchGame() {
 
 /*
  * 分区目录：sticky 贴在滚动口上。
- * 左右各出血 26px 抵消 .view-inner 的内边距，滚动时内容从下面过，两侧不会露白缝。
+ * 无底色、无分隔线——它只是浮在内容上的一排 chip，不切一刀出来。
+ * 宽度就是下面卡片的宽度（不再左右出血），整排以卡片为基准居中。
  */
 .sec-nav {
   position: sticky;
@@ -2888,13 +3080,16 @@ async function onLaunchGame() {
   display: flex;
   /* 不折行：窄窗口宁可横向滚，也别把内容往下顶两行 */
   flex-wrap: nowrap;
-  gap: 5px;
-  margin: 0 -26px 14px;
-  padding: 7px 26px;
+  gap: 4px;
+  margin: 0 0 14px;
+  padding: 7px 0;
   overflow-x: auto;
   overflow-y: hidden;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
+  background: transparent;
+  border-bottom: none;
+  /* 透明底 + sticky：滚动时靠一层很轻的模糊垫住，免得卡片文字从 chip 中间穿过 */
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   /* 滚动条会多出 10px 高度，横向拖也没人用：藏掉，靠右边缘的截断暗示还能滚 */
   scrollbar-width: none;
 }
@@ -2903,10 +3098,24 @@ async function onLaunchGame() {
   display: none;
 }
 
+/*
+ * 居中：以下方卡片（.view-inner 的内宽）为基准。
+ * 不用 justify-content: center —— 溢出时居中会把左侧几颗挤到滚不到的地方；
+ * 首尾各吃一份剩余空白，装得下就居中、装不下就退回左对齐可滚动。
+ */
+.sec-chip:first-child {
+  margin-left: auto;
+}
+
+.sec-chip:last-child {
+  margin-right: auto;
+}
+
 .sec-chip {
   flex: none;
   height: 23px;
-  padding: 0 8px;
+  /* 7px 是压出来的：15 颗 chip 要在 1020 宽的窗口里正好落进卡片内宽 */
+  padding: 0 7px;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--panel);
@@ -2963,6 +3172,13 @@ async function onLaunchGame() {
   align-items: center;
   gap: 9px;
   color: var(--text-2);
+}
+
+/* 面板标题右侧的动作（导出 / 导入配置）：按钮小一号，别抢标题的注意力 */
+.panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .panel-title h2 {
@@ -3123,6 +3339,73 @@ async function onLaunchGame() {
 .preview-dark .sp-cards i {
   background: #171b22;
   box-shadow: inset 0 0 0 1px #262d36;
+}
+
+/* ---------- 皮肤缩略图：留白（实色）/ 雾璃（玻璃） ---------- */
+/* 同样固定展示该皮肤自己的样子，不跟当前这套走 */
+
+.preview-liubai .skin-preview {
+  background: #eef1f5;
+}
+
+.preview-liubai .sp-side {
+  background: #ffffff;
+  border-right: 1px solid #e4e7ec;
+}
+
+.preview-liubai .sp-side i {
+  background: #dfe3ea;
+}
+
+.preview-liubai .sp-side i.dot {
+  background: #c62f24;
+  width: 62%;
+}
+
+.preview-liubai .sp-title {
+  background: #c8ced8;
+}
+
+.preview-liubai .sp-cards i {
+  background: #ffffff;
+  box-shadow: inset 0 0 0 1px #e5e8ee;
+}
+
+/* 雾璃：两团光斑 + 浮起的侧栏 + 带白边的卡片，一眼看得出是「玻璃」 */
+.preview-wuli .skin-preview {
+  background:
+    radial-gradient(70% 92% at 16% 0%, rgba(124, 58, 237, 0.22), transparent 70%),
+    radial-gradient(72% 92% at 94% 100%, rgba(236, 72, 153, 0.2), transparent 70%),
+    #f6f4fb;
+}
+
+.preview-wuli .sp-side {
+  margin: 5px 0 5px 5px;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.7);
+  box-shadow: 0 1px 5px rgba(80, 50, 140, 0.14);
+}
+
+.preview-wuli .sp-side i {
+  background: rgba(124, 58, 237, 0.16);
+}
+
+.preview-wuli .sp-side i.dot {
+  background: linear-gradient(135deg, #7c3aed, #ec4899);
+  width: 62%;
+}
+
+.preview-wuli .sp-title {
+  background: rgba(124, 58, 237, 0.22);
+}
+
+.preview-wuli .sp-cards i {
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow:
+    0 2px 6px rgba(80, 50, 140, 0.12),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.95);
 }
 
 .skin-meta {
@@ -3568,6 +3851,92 @@ code.mono {
   opacity: 0.7;
 }
 /* ---------- 字号 / 显示方式 / 下载并发 ---------- */
+/* ---------- 外观：配色（只属于雾璃） ---------- */
+
+.accents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* 一行色卡：左边一个渐变色点，右边名字，选中时描边加勾 */
+.accent-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 12px;
+  transition:
+    border-color 0.15s,
+    background 0.15s,
+    color 0.15s,
+    box-shadow 0.15s;
+}
+
+.accent-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.accent-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+/* 色点用该套配色的两个端点做 135° 渐变，跟主按钮是同一条渐变的方向 */
+.accent-dot {
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 1px 3px rgba(24, 20, 34, 0.18);
+}
+
+/* 自定义那格：一圈彩虹，暗示「这个可以自己调」 */
+.accent-dot.custom {
+  background: conic-gradient(
+    from 200deg,
+    #7c3aed,
+    #2563eb,
+    #10b981,
+    #f59e0b,
+    #e11d48,
+    #7c3aed
+  );
+}
+
+.accent-name {
+  font-weight: 500;
+}
+
+.accent-check {
+  color: var(--accent-text);
+}
+
+/* 说明文字里的「恢复默认」：当链接用，不要做成第二个按钮 */
+.reset-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent-text);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.reset-link:hover {
+  text-decoration-thickness: 2px;
+}
+
 .font-scale {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
@@ -3769,10 +4138,10 @@ code.mono {
 
 .cdn-list li {
   /* 每行自己是独立的 grid，列宽只能用固定值：max-content 会按各自内容算，
-     IP 长度不一样就整列错开。五列 = IP / 归属地 / 延迟（右对齐）/ 来源（右对齐）/
-     「最快」徽标（空着也占位，否则带徽标那行的来源会往左缩一格） */
+     IP 长度不一样就整列错开。六列 = IP / 归属地 / 延迟（右对齐）/ 来源（右对齐）/
+     徽标（空着也占位）/ 「指定」按钮 */
   display: grid;
-  grid-template-columns: 124px 52px 58px minmax(0, 1fr) 42px;
+  grid-template-columns: 124px 52px 58px minmax(0, 1fr) 52px 44px;
   align-items: center;
   gap: 12px;
   padding: 5px 8px;
@@ -3787,6 +4156,57 @@ code.mono {
 .cdn-list li.best {
   color: var(--text);
   border: 1px solid var(--accent-ring);
+}
+
+/* 正在用的那颗单独标出来：自动选优时它就是最快的，手动指定时是用户挑的那颗 */
+.cdn-list li.using {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+/* IP 本身就是复制按钮：看起来是文本，指上去才知道能点 */
+.cdn-list .ip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cdn-list .ip:hover .mono {
+  color: var(--accent-text);
+  text-decoration: underline;
+}
+
+.cdn-list .spec {
+  justify-self: end;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+
+.cdn-list .spec:hover {
+  color: var(--accent-text);
+  border-color: var(--accent-ring);
+}
+
+.cdn-list .spec.on {
+  color: var(--accent-text);
+  border-color: var(--accent-ring);
+  background: var(--accent-soft);
 }
 
 .cdn-list .geo {
@@ -3813,6 +4233,7 @@ code.mono {
   padding: 1px 6px;
   border-radius: 999px;
   font-size: 11px;
+  white-space: nowrap;
   color: var(--accent);
   border: 1px solid var(--accent-ring);
 }
