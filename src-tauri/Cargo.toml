@@ -57,6 +57,8 @@ windows = { version = "0.62", features = [
   # 软链接子程序自提权：ShellExecuteExW(runas) 拉起提权实例，再等它收工
   "Win32_UI_Shell",
   "Win32_System_Threading",
+  # 自绘窗口仍被 DWM 描 1px 边框：拿 DwmSetWindowAttribute 把它关掉
+  "Win32_Graphics_Dwm",
   "Foundation",
   "Foundation_Collections",
   # 「按流量计费」标记就在这套接口里

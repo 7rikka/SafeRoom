@@ -34,6 +34,8 @@ mod tray;
 mod ua;
 mod vtf;
 mod verify_job;
+#[cfg(windows)]
+mod window_chrome;
 mod workshop;
 
 pub use error::{AppError, AppResult};
@@ -81,6 +83,12 @@ pub fn run_with(initial: Option<String>) {
 
             logs::attach(handle.clone());
             logs::set_enabled(debug_on);
+            // 自绘标题栏的窗口仍会被 DWM 描一圈 1px 边框（深色主题下是黑线），
+            // 它在客户区外面，CSS 盖不住，只能把 DWM 的边框颜色关掉。
+            #[cfg(windows)]
+            if let Some(win) = app.get_webview_window("main") {
+                window_chrome::strip_border(&win);
+            }
             if debug_on {
                 // 上次退出时调试模式是开着的，这次直接把它恢复出来
                 logs::info("debug", "调试模式已恢复（上次退出时处于开启状态）");
