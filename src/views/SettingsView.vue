@@ -807,6 +807,20 @@ function pickNetRange(next: NetRange) {
   netRange.value = next;
 }
 
+/**
+ * 清零：后端一次把「本次运行 / 今天 / 累计」三档全抹掉，清完无法恢复，
+ * 所以要点一次确认——这按钮就贴在统计数字右边，误点概率不低。
+ */
+async function onResetNetStats() {
+  const ok = await ask({
+    title: "清零流量统计？",
+    detail: "「本次运行」「今天」「累计」三档会一起归零，已经记下的数据没法恢复。",
+    confirmText: "清零",
+    danger: true,
+  });
+  if (ok) await resetNetStats();
+}
+
 const savingMetered = ref(false);
 const netCostInfo = ref<NetCost | null>(null);
 
@@ -2146,14 +2160,6 @@ async function onLaunchGame() {
               />
             </div>
           </div>
-
-          <div class="field">
-            <label class="label">屏蔽列表</label>
-            <p class="note">
-              命中的服务器不会出现在搜索结果里，可以按地址、服务器名或地图配规则。
-              入口在「工具箱 → 服务器」顶部那个「屏蔽」按钮里。
-            </p>
-          </div>
         </div>
 
         <!-- 在线更新 -->
@@ -2634,7 +2640,7 @@ async function onLaunchGame() {
                   {{ netRangeLabel[r] }}
                 </button>
               </div>
-              <button class="btn btn-sm btn-ghost" @click="resetNetStats">清零</button>
+              <button class="btn btn-sm btn-ghost" @click="onResetNetStats">清零</button>
             </div>
 
             <div class="net-total">
