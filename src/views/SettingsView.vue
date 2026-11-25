@@ -42,7 +42,7 @@ import type {
   VerifySteps,
 } from "@/types";
 import { DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT } from "@/types";
-import { copyText, formatDate, formatRelative } from "@/utils";
+import { copyText, formatDate, formatRelative, uiZoom } from "@/utils";
 
 const emit = defineEmits<{
   (e: "create-library"): void;
@@ -81,7 +81,7 @@ watch(
     requestAnimationFrame(() => {
       const el = document.getElementById(`set-${want.anchor}`);
       if (!el) return;
-      el.scrollIntoView({ block: "center", behavior: motion.value ? "smooth" : "auto" });
+      scrollToEl(el, "center");
       flash(el);
     });
   },
@@ -254,29 +254,69 @@ const viewEl = ref<HTMLElement | null>(null);
 const navEl = ref<HTMLElement | null>(null);
 /** 当前滚到哪一块，目录里对应的那条高亮 */
 const activeSec = ref<string>(SECTIONS[0].key);
+/** 刚从目录点过来、还没被手动滚动打断的分区（为什么需要它见 jumpSec） */
+let jumpedTo: string | null = null;
+/** 跳转引起的那段平滑滚动还在飞：这期间不看位置，只认点的那一块 */
+let jumpFlying = false;
+/** 目录条装不下时两侧渐隐，替掉「最后一颗被硬切一半」的观感 */
+const navFadeLeft = ref(false);
+const navFadeRight = ref(false);
+
+function syncNavFade(): void {
+  const nav = navEl.value;
+  if (!nav) return;
+  const max = nav.scrollWidth - nav.clientWidth;
+  navFadeLeft.value = nav.scrollLeft > 1;
+  navFadeRight.value = max > 1 && nav.scrollLeft < max - 1;
+}
 
 function secEl(key: string): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-sec="${key}"]`);
 }
 
 /**
- * 滚到某一块。
+ * 把元素滚到视口里（start = 顶到目录条下沿，center = 居中）。
  *
- * 用 scrollIntoView 而不是自己算 delta：界面缩放（html 上的 zoom）下
- * getBoundingClientRect 给的是缩放前的坐标，scrollTop 是缩放后的，两者直接相减
- * 会差一个系数，跳过去要么过一点要么差一点。留给浏览器算，再用 scroll-margin-top
- * 把目录条的高度让出来（见样式里那条规则）。
+ * 不用 scrollIntoView：卡片挂在 CSS 多列（.stack { columns: 2 }）里，这个 WebView2 下
+ * 对多列容器中的元素，`scrollIntoView({ block: "start" })` 有一半情况是空操作——
+ * 点「MOD库」页面纹丝不动、点「校验」却能滚，行为还随元素变化，没法依赖。
+ * 自己算：rect 是缩放后的视觉像素（zoom 1.25 时是布局值的 1.25 倍），scrollTop 是布局像素，
+ * 先除掉 zoom，再减掉 scroll-margin-top，才是该补的那段距离。
+ */
+function scrollToEl(el: HTMLElement, block: "start" | "center") {
+  const view = viewEl.value;
+  if (!view) return;
+  const zoom = uiZoom();
+  const box = view.getBoundingClientRect();
+  const rect = el.getBoundingClientRect();
+  const delta =
+    block === "center"
+      ? (rect.top + rect.height / 2 - (box.top + box.height / 2)) / zoom
+      : (rect.top - box.top) / zoom - (Number.parseFloat(getComputedStyle(el).scrollMarginTop) || 0);
+  view.scrollTo({ top: view.scrollTop + delta, behavior: motion.value ? "smooth" : "auto" });
+}
+
+/**
+ * 滚到某一块。
  */
 function jumpSec(key: string) {
   const el = secEl(key);
-  if (!el) return;
   const view = viewEl.value;
-  // 第一块连页面标题一起回到顶：滚到「外观」还留着一条标题在屏幕外，看着像没滚干净
-  if (view && key === SECTIONS[0].key) {
+  if (!el || !view) return;
+  if (key === SECTIONS[0].key) {
+    // 第一块连页面标题一起回到顶：滚到「外观」还留着一条标题在屏幕外，看着像没滚干净
     view.scrollTo({ top: 0, behavior: motion.value ? "smooth" : "auto" });
   } else {
-    el.scrollIntoView({ block: "start", behavior: motion.value ? "smooth" : "auto" });
+    scrollToEl(el, "start");
   }
+  /*
+   * 记住这次是点哪儿跳的。两列布局里同一行的两张卡（比如「外观」和「工坊下载」，
+   * 右列第一张和左列第一张都贴在内容顶部）top 完全相等，光看位置分不出该亮谁；
+   * 落在文末的几张又根本滚不到判定线上（滚到底了）。两种情况都靠这个记号压住，
+   * 只要那张卡还在屏幕里就一直亮它。
+   */
+  jumpedTo = key;
+  jumpFlying = true;
   activeSec.value = key;
 }
 
@@ -293,7 +333,17 @@ let spySettle: number | undefined;
 function onScroll() {
   spyScroll();
   window.clearTimeout(spySettle);
-  spySettle = window.setTimeout(spyScroll, 160);
+  spySettle = window.setTimeout(() => {
+    // 160ms 没再有滚动事件 = 这段滚动停下来了，跳转的「在飞」状态到此为止
+    jumpFlying = false;
+    spyScroll();
+  }, 160);
+}
+
+/** 用户自己动了滚动：把「刚点过目录」的记号丢掉，高亮交回位置判定 */
+function dropJump() {
+  jumpedTo = null;
+  jumpFlying = false;
 }
 
 function spyScroll() {
@@ -303,21 +353,51 @@ function spyScroll() {
     const view = viewEl.value;
     if (!view) return;
     /*
-     * 判定线取「目录条下沿再往下一点」和「视口四分之一」里的大的那个：
-     * 只贴目录条的话，卡片刚露头一小截还算上一块，看着像高亮慢了半拍；
-     * 取四分之一，一屏里最先占住视线的那块就算当前。
+     * 判定线贴着目录条下沿，再多让 34px：越过这条线的卡片才算「正在看的那块」。
+     *
+     * 不能取「视口四分之一」——两列布局下会误判。点「校验」跳过去以后，校验卡片停在
+     * 目录条下面，而右列某张卡（比如「目录」）正好从屏幕上方四分之一处冒头，它的 top
+     * 比校验更靠下，按「取最靠下的」规则就抢走了高亮。线收到目录条底下，只从半腰露头
+     * 的卡片就进不了候选。
+     * 34px 的余量是给 scroll-margin-top（54px）留的：跳转落点在线下面一点，落地那张
+     * 自己必须算进来，否则刚点完就会亮到上一块去。
      * 高度一律用 rect 量——界面缩放时 offsetHeight 是缩放前的值，和 rect 混着加会差一截。
      */
     const box = view.getBoundingClientRect();
-    const line = box.top + Math.max((navEl.value?.getBoundingClientRect().height ?? 0) + 30, box.height * 0.25);
+    const line = box.top + (navEl.value?.getBoundingClientRect().height ?? 0) + 34;
+    /*
+     * 点目录跳过来的那一块：滚动还在飞的时候只认它；落地后只要那张卡还在屏幕里，
+     * 也继续亮它。纯靠位置在多列布局里有两个死角——同一行的两张卡 top 相等（分不出）、
+     * 文末几张滚到底也对不上判定线（点「调试」会亮到「关于」）。「用户刚点了它」比位置
+     * 可靠；手动滚轮/按键会把这个记号清掉，之后交回位置判定。
+     */
+    if (jumpedTo) {
+      const target = secEl(jumpedTo);
+      const rect = target && target.offsetHeight ? target.getBoundingClientRect() : null;
+      const stillThere = !!rect && rect.bottom > line && rect.top < box.bottom;
+      if (jumpFlying || stillThere) {
+        activeSec.value = jumpedTo;
+        return;
+      }
+      jumpedTo = null;
+    }
+    /*
+     * 两列布局里同一行的两张卡 top 完全相等，顺序也不再单调递增，
+     * 不能再用「遇到不满足就 break」——那会在第一行右列就断掉，高亮卡住不动。
+     * 改成整表扫一遍，取「已经越过判定线、且最靠下」的那块。
+     */
     let current: string = SECTIONS[0].key;
+    let best = -Infinity;
     for (const sec of SECTIONS) {
       const el = secEl(sec.key);
       // 设置页是 v-show 挂着的：藏起来时所有卡片的 rect 都是 0，会被当成「全都滚过去了」，
       // 于是高亮停到最后一条。没有布局的块直接跳过。
       if (!el || !el.offsetHeight) continue;
-      if (el.getBoundingClientRect().top <= line) current = sec.key;
-      else break;
+      const top = el.getBoundingClientRect().top;
+      if (top <= line && top > best) {
+        best = top;
+        current = sec.key;
+      }
     }
     activeSec.value = current;
   });
@@ -335,16 +415,45 @@ watch(activeSec, (key) => {
   const self = chip.getBoundingClientRect();
   if (self.left < box.left + 6 || self.right > box.right - 6) {
     nav.scrollLeft += self.left - box.left - 14;
+    syncNavFade();
   }
 });
 
 /** 切回设置页时补算一次：藏着的时候量不到位置，露出那一帧才知道该亮哪条 */
 let seen: IntersectionObserver | null = null;
 
+/**
+ * 两列只在够宽的时候开。
+ *
+ * 判定用容器自己的布局宽度（ResizeObserver 的 contentRect 是 CSS 布局单位，不受 html 上的
+ * zoom 影响）。按「每列至少 360px」反推：内容区不足 740 就退回单列。
+ * 默认 1320 的窗口刚好卡在线上（内容区 742），再窄就单列。
+ * 不用 media query —— 界面缩放 125% 时视口只有 1056 布局像素，断点会整体错位，
+ * 缩放档位一换、同一台机器上的两列就时有时无。
+ */
+const twoCol = ref(false);
+let colObs: ResizeObserver | null = null;
+
 onMounted(() => {
   const view = viewEl.value;
   if (!view) return;
   view.addEventListener("scroll", onScroll, { passive: true });
+  // 滚轮 / 触控 / 翻页键都算「用户自己滚了」，清掉跳转记号
+  for (const name of ["wheel", "touchstart", "keydown"] as const) {
+    view.addEventListener(name, dropJump, { passive: true });
+  }
+  navEl.value?.addEventListener("scroll", syncNavFade, { passive: true });
+
+  const inner = view.querySelector<HTMLElement>(".view-inner");
+  if (inner) {
+    colObs = new ResizeObserver(([entry]) => {
+      twoCol.value = entry.contentRect.width >= 740;
+      // 列数一变 chip 的宽度基准也变，顺带重算渐隐
+      syncNavFade();
+    });
+    colObs.observe(inner);
+  }
+
   seen = new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting)) {
       spyScroll();
@@ -355,12 +464,19 @@ onMounted(() => {
   });
   seen.observe(view);
   spyScroll();
+  syncNavFade();
 });
 
 onBeforeUnmount(() => {
   viewEl.value?.removeEventListener("scroll", onScroll);
+  for (const name of ["wheel", "touchstart", "keydown"] as const) {
+    viewEl.value?.removeEventListener(name, dropJump);
+  }
+  navEl.value?.removeEventListener("scroll", syncNavFade);
   seen?.disconnect();
   seen = null;
+  colObs?.disconnect();
+  colObs = null;
   if (spyFrame) cancelAnimationFrame(spyFrame);
   window.clearTimeout(spySettle);
 });
@@ -1338,7 +1454,12 @@ async function onLaunchGame() {
       </header>
 
       <!-- 分区目录：钉在顶部，滚到哪儿哪条亮；窗口窄了就横向滚，不占第二行 -->
-      <nav ref="navEl" class="sec-nav" aria-label="设置分区">
+      <nav
+        ref="navEl"
+        class="sec-nav"
+        :class="{ 'fade-l': navFadeLeft, 'fade-r': navFadeRight }"
+        aria-label="设置分区"
+      >
         <button
           v-for="sec in SECTIONS"
           :key="sec.key"
@@ -1353,7 +1474,7 @@ async function onLaunchGame() {
         </button>
       </nav>
 
-      <div class="stack">
+      <div class="stack" :class="{ 'two-col': twoCol }">
         <!-- 外观 -->
         <div data-sec="appearance" class="card panel">
           <div class="panel-head">
@@ -3051,6 +3172,9 @@ async function onLaunchGame() {
 
 .view-inner {
   padding: 22px 26px 30px;
+  /* 目录条和两列卡片共用一个居中容器，宽窗口下不会一个居中、一个贴左 */
+  max-width: 1232px;
+  margin-inline: auto;
 }
 
 .head {
@@ -3086,7 +3210,8 @@ async function onLaunchGame() {
   display: flex;
   /* 不折行：窄窗口宁可横向滚，也别把内容往下顶两行 */
   flex-wrap: nowrap;
-  gap: 4px;
+  /* 3px：15 颗 chip 摊满内容宽后，1240 的窗口刚好不溢出（4px 会差 9px，最后一颗被切掉） */
+  gap: 3px;
   margin: 0 0 14px;
   padding: 7px 0;
   overflow-x: auto;
@@ -3105,20 +3230,43 @@ async function onLaunchGame() {
 }
 
 /*
- * 居中：以下方卡片（.view-inner 的内宽）为基准。
- * 不用 justify-content: center —— 溢出时居中会把左侧几颗挤到滚不到的地方；
- * 首尾各吃一份剩余空白，装得下就居中、装不下就退回左对齐可滚动。
+ * 装不下时（窗口很窄）用两侧渐隐代替硬切：不加遮罩的话最后一颗 chip 会被切掉半个字，
+ * 看着像界面坏了。滚到哪一侧的尽头就撤掉那一侧的遮罩，尽头那颗才是完整的。
  */
-.sec-chip:first-child {
-  margin-left: auto;
+.sec-nav.fade-l {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px);
+  mask-image: linear-gradient(to right, transparent 0, #000 14px);
 }
 
-.sec-chip:last-child {
-  margin-right: auto;
+.sec-nav.fade-r {
+  -webkit-mask-image: linear-gradient(to left, transparent 0, #000 14px);
+  mask-image: linear-gradient(to left, transparent 0, #000 14px);
 }
 
+.sec-nav.fade-l.fade-r {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent 100%
+  );
+}
+
+/*
+ * 铺满内容宽：宽窗口下每颗 chip 等分整行，读起来是一条分段控件，和下面卡片的
+ * 左右边缘对齐；窄窗口装不下就按自然宽度排、横向滚动（shrink: 0 保证文字不被压扁）。
+ * 不再用首尾 auto 外边距做居中 —— 全屏时那排按钮会悬在内容中间，两边空一大块。
+ */
 .sec-chip {
-  flex: none;
+  flex: 1 0 auto;
   height: 23px;
   /* 7px 是压出来的：15 颗 chip 要在 1020 宽的窗口里正好落进卡片内宽 */
   padding: 0 7px;
@@ -3152,11 +3300,26 @@ async function onLaunchGame() {
   transition: none;
 }
 
+/*
+ * 分区两列：用多列而不是 grid。
+ * grid 按行铺，一张 1300px 高的卡会把整行顶起来，旁边 180px 的矮卡下面就是
+ * 一条一千多像素的死白——设置页卡片高度差三倍，洞会特别刺眼。
+ * 多列是列优先填充、浏览器自己平衡两列高度，不会留洞；卡片宽度也自动等于列宽。
+ * break-inside: avoid 保证一张卡不会被劈到两列。
+ * 列数由 .two-col 控制（内容区够宽才加），单列时 columns:1 就是普通块流。
+ */
 .stack {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  max-width: 820px;
+  columns: 1;
+  column-gap: 16px;
+}
+
+.stack.two-col {
+  columns: 2;
+}
+
+.stack > * {
+  break-inside: avoid;
+  margin-bottom: 16px;
 }
 
 .panel {
@@ -3214,15 +3377,23 @@ async function onLaunchGame() {
 
 /* ---------- 外观：皮肤选择 ---------- */
 
+/*
+ * 两张皮肤卡永远并排一行。设置页切成两列后卡片内宽只剩 300 出头，
+ * 按 flex-basis 210px + wrap 排会直接换行、上下各一张，明暗/皮肤这两组
+ * 左右对比就看不出「一选一」的关系了。
+ * 改成 nowrap + 等分，窄到极限时由下面 .skin-meta 的省略号兜住文字。
+ */
 .skins {
   display: flex;
   gap: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  /* 给下面那条 @container 做尺寸基准：卡片行窄到放不下一行字时，副标题换到第二行 */
+  container-type: inline-size;
 }
 
 .skin-card {
-  flex: 1 1 210px;
-  max-width: 272px;
+  flex: 1 1 0;
+  min-width: 0;
   text-align: left;
   padding: 7px 7px 9px;
   border-radius: 10px;
@@ -3418,9 +3589,16 @@ async function onLaunchGame() {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   padding: 8px 4px 0;
   color: var(--text-2);
   font-size: 12px;
+}
+
+/* 图标、标题、勾都不能被文字挤走，只有副标题让步 */
+.skin-meta > svg:first-child,
+.skin-meta strong {
+  flex: 0 0 auto;
 }
 
 .skin-meta strong {
@@ -3429,14 +3607,41 @@ async function onLaunchGame() {
 }
 
 .skin-meta em {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   font-style: normal;
   font-size: 11px;
   color: var(--text-3);
 }
 
 .skin-check {
+  flex: 0 0 auto;
   margin-left: auto;
   color: var(--accent-text);
+}
+
+/*
+ * 卡片行窄（设置页两列时每张卡只剩 150 出头）一行塞不下「图标 + 名字 + 副标题 + 勾」，
+ * 让副标题整体落到第二行、缩进对齐名字，比压成省略号好看，也不会再把卡撑高不同步。
+ */
+@container (max-width: 430px) {
+  .skin-meta {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .skin-meta em {
+    order: 2;
+    flex: 0 0 100%;
+    padding-left: 19px;
+  }
+
+  .skin-check {
+    order: 1;
+  }
 }
 
 /* 快捷键录制：看着像输入框，其实是个按钮 */
