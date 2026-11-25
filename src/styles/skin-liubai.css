@@ -29,7 +29,8 @@
   --sidebar-bg: linear-gradient(180deg, #ffffff 0%, #fafbfd 100%);
   --drawer-bg: #ffffff;
   --toast-bg: rgba(255, 255, 255, 0.97);
-  --overlay: rgba(26, 31, 40, 0.34);
+  /* 和雾璃对齐：浅色下只做很淡的一层压暗，主要靠背景模糊分层 */
+  --overlay: rgba(26, 31, 40, 0.10);
 
   /* 边框 */
   --border: #e2e5eb;

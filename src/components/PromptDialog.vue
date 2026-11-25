@@ -58,8 +58,9 @@ function onKey(event: KeyboardEvent) {
 
 <template>
   <Teleport to="body">
-    <div v-if="state.open" class="prompt-overlay" @click.self="cancel">
-      <div class="prompt-box" role="dialog" aria-modal="true" :aria-label="state.title">
+    <!-- overlay / dialog 这两个类名是皮肤钩子：雾璃只认它们（glass + 22px 圆角） -->
+    <div v-if="state.open" class="prompt-overlay overlay" @click.self="cancel">
+      <div class="prompt-box dialog" role="dialog" aria-modal="true" :aria-label="state.title">
         <h3 class="prompt-title">{{ state.title }}</h3>
         <p v-if="state.message" class="prompt-msg">{{ state.message }}</p>
         <label v-if="state.label" class="prompt-label">{{ state.label }}</label>
@@ -97,8 +98,9 @@ function onKey(event: KeyboardEvent) {
   align-items: center;
   justify-content: center;
   padding: 24px;
+  /* 皮肤给的遮罩已经很淡（浅色下 8%），这里直接用；分层主要靠模糊，3px 和其余弹窗一致 */
   background: var(--overlay);
-  backdrop-filter: blur(2px);
+  backdrop-filter: blur(3px);
 }
 
 .prompt-box {

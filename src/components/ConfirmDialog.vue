@@ -2,6 +2,13 @@
 import { nextTick, ref, watch } from "vue";
 import { settle, settleChoice, useConfirm } from "@/composables/useConfirm";
 
+/**
+ * 全局确认框。
+ *
+ * 外壳带 `.overlay` / `.dialog` 两个类名：雾璃皮肤只认这两个钩子
+ * （skin-wuli.css 里 `body .overlay .dialog` 那条），玻璃、圆角和背景模糊靠它生效。
+ * 遮罩直接用皮肤的 `--overlay`（浅色下 8%），页面退后一层靠模糊而不是压暗。
+ */
 const { state } = useConfirm();
 const cancelBtn = ref<HTMLButtonElement | null>(null);
 const boxEl = ref<HTMLElement | null>(null);
@@ -17,7 +24,7 @@ watch(
     await nextTick();
     if (state.value.actions?.length) {
       // 多选一：焦点落在主按钮上，回车即选它
-      boxEl.value?.querySelector<HTMLButtonElement>(".confirm-actions .btn.primary")?.focus();
+      boxEl.value?.querySelector<HTMLButtonElement>(".confirm-actions .btn-primary")?.focus();
       return;
     }
     // 默认焦点给「取消」：手一抖敲回车也不会删东西
@@ -48,13 +55,13 @@ function onKey(e: KeyboardEvent) {
   <Teleport to="body">
     <div
       v-if="state.open"
-      class="confirm-overlay"
+      class="confirm-overlay overlay"
       @click.self="settle(false)"
       @keydown="onKey"
     >
       <div
         ref="boxEl"
-        class="confirm-box"
+        class="confirm-box dialog"
         role="alertdialog"
         aria-modal="true"
         :aria-label="state.title"
@@ -69,7 +76,7 @@ function onKey(e: KeyboardEvent) {
               v-for="action in state.actions"
               :key="action.value"
               class="btn"
-              :class="action.primary ? 'primary' : ''"
+              :class="action.primary ? 'btn-primary' : ''"
               @click="settleChoice(action.value)"
             >
               {{ action.label }}
@@ -81,7 +88,7 @@ function onKey(e: KeyboardEvent) {
             </button>
             <button
               class="btn"
-              :class="state.danger ? 'danger' : 'primary'"
+              :class="state.danger ? 'cf-danger' : 'btn-primary'"
               @click="settle(true)"
             >
               {{ state.confirmText || "确定" }}
@@ -103,10 +110,14 @@ function onKey(e: KeyboardEvent) {
   align-items: center;
   justify-content: center;
   padding: 24px;
+  /* 遮罩走皮肤的 --overlay（浅色下是很淡的一层主色雾）。
+     页面「退后一层」靠的是下面的模糊，不是压暗 —— 把颜色加重只会让整页发灰。
+     模糊 3px 和新建库、迁移库那些弹窗一致：再大标题栏和侧栏就糊成一片了。 */
   background: var(--overlay);
-  backdrop-filter: blur(2px);
+  backdrop-filter: blur(3px);
 }
 
+/* 圆角 14 是留白皮肤的基准，雾璃那份皮肤规则会把它抬到 22（权重更高） */
 .confirm-box {
   width: min(420px, 100%);
   padding: 18px 20px 16px;
@@ -147,13 +158,16 @@ function onKey(e: KeyboardEvent) {
   margin-top: 16px;
 }
 
-.btn.danger {
-  background: var(--danger, #c0392b);
-  border-color: var(--danger, #c0392b);
+/* 危险动作：实心 --danger，阴影也用它自己的色，别拿主色那套 */
+.btn.cf-danger {
+  background: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 76%, #000);
   color: #fff;
+  box-shadow: 0 6px 16px -10px color-mix(in srgb, var(--danger) 90%, transparent);
 }
 
-.btn.danger:hover:not(:disabled) {
-  filter: brightness(1.06);
+.btn.cf-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, #000);
+  border-color: color-mix(in srgb, var(--danger) 70%, #000);
 }
 </style>

@@ -211,9 +211,17 @@ select {
   color: var(--text);
 }
 
+/* 键盘焦点环：浏览器默认那圈纯黑 outline 在 1.25 倍缩放下又粗又硬，
+   弹窗里默认焦点落在按钮上时，看着像给按钮描了一道黑边。换成主色的淡环。 */
+.btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  outline-offset: 2px;
+}
+
 .btn-sm {
   height: 28px;
   padding: 0 10px;
+
   font-size: 12.5px;
 }
 

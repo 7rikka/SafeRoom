@@ -45,7 +45,10 @@
   --sidebar-bg: rgba(255, 255, 255, 0.66);
   --drawer-bg: rgba(255, 255, 255, 0.95);
   --toast-bg: rgba(255, 255, 255, 0.94);
-  --overlay: color-mix(in srgb, var(--accent-deep) 26%, transparent);
+  /* 遮罩：只铺一层极淡的主色雾，靠背景模糊把页面推远。
+     主色换成暖色后 accent-deep（#92400e 这类深橙褐）染到 20% 以上，米色底会整片发灰发脏，
+     所以压到 8% —— 看上去是「后面那层退了半步」，而不是「整页被压暗」。 */
+  --overlay: color-mix(in srgb, var(--accent-deep) 8%, transparent);
 
   /* 边框：极浅的一根，另配一条白边当「玻璃厚度」 */
   --border: rgba(31, 36, 48, 0.08);
