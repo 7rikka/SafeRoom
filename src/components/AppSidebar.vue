@@ -185,15 +185,15 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
     <!-- 帧率读数：只在设置里打开时出现，夹在「当前库」和皮肤切换之间，关掉整块收起 -->
     <FpsMeter />
 
-    <!-- 皮肤：展开时两档并排；收起后只留当前这套的图标，点一下就换另一套 -->
-    <div v-if="!collapsed" class="skin" role="group" aria-label="界面皮肤">
+    <!-- 明暗：展开时两档并排；收起后只留当前这档的图标，点一下就换另一档 -->
+    <div v-if="!collapsed" class="skin" role="group" aria-label="界面明暗">
       <span class="skin-thumb" :class="{ dark: theme === 'dark' }" aria-hidden="true" />
       <button
         v-for="item in themes"
         :key="item.key"
         class="skin-btn"
         :class="{ active: theme === item.key }"
-        :title="`${item.label}皮肤 · ${item.hint}`"
+        :title="`${item.label} · ${item.hint}`"
         :aria-pressed="theme === item.key"
         @click="setTheme(item.key, $event)"
       >
@@ -204,7 +204,7 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
     <button
       v-else
       class="skin-toggle"
-      :title="theme === 'light' ? '切换到深色皮肤' : '切换到浅色皮肤'"
+      :title="theme === 'light' ? '切换到深色' : '切换到浅色'"
       @click="setTheme(theme === 'light' ? 'dark' : 'light', $event)"
     >
       <Icon :name="theme === 'light' ? 'sun' : 'moon'" :size="14" />

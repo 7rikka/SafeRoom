@@ -1,9 +1,14 @@
 import { createApp } from "vue";
 import App from "./App.vue";
+import { initAccent } from "./composables/useAccent";
 import { initMotion } from "./composables/useMotion";
 import { initPrefs } from "./composables/usePrefs";
+import { initSkin } from "./composables/useSkin";
 import { initTheme } from "./composables/useTheme";
 import "./styles/global.css";
+// 皮肤：结构在 global.css，颜色和质感按皮肤分文件，顺序决定谁覆盖谁（留白铺底，雾璃在上）
+import "./styles/skin-liubai.css";
+import "./styles/skin-wuli.css";
 
 /**
  * 屏蔽 WebView 自带的右键菜单。
@@ -51,8 +56,10 @@ function blockF5Refresh(): void {
   );
 }
 
-// 先把持久化的皮肤 / 字号 / 动效开关写进 <html>，再挂载，避免首帧颜色和字号跳变
+// 先把持久化的皮肤 / 明暗 / 配色 / 字号 / 动效开关写进 <html>，再挂载，避免首帧跳变
+initSkin();
 initTheme();
+initAccent();
 initPrefs();
 initMotion();
 blockNativeContextMenu();

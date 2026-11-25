@@ -1,20 +1,29 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-skin="liubai">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <title>安全屋 SafeRoom — L4D2 MOD 管理器</title>
     <script>
-      // 首屏前套用已保存的皮肤（默认浅色）和字号，避免深色闪一下 / 字号跳一下
+      // 首屏前套用已保存的皮肤 / 明暗 / 配色 / 字号，避免闪一下、跳一下
       (function () {
         var theme = "light";
+        var skin = "liubai";
+        var accent = "violet";
         var zoom = { sm: "0.9", md: "1", lg: "1.12", xl: "1.25" };
         try {
           var saved = localStorage.getItem("l4d2.theme");
           if (saved === "dark" || saved === "light") theme = saved;
         } catch (e) {
           /* 存储不可用时用默认值 */
+        }
+        // 皮肤只认这两套，别的值（旧版本写坏的、手改的）一律退回留白
+        try {
+          var sk = localStorage.getItem("l4d2.skin");
+          if (sk === "liubai" || sk === "wuli") skin = sk;
+        } catch (e) {
+          /* 同上 */
         }
         var font = "md";
         try {
@@ -23,10 +32,51 @@
         } catch (e) {
           /* 同上 */
         }
+        // 配色：只对雾璃有效，留白不读它
+        try {
+          var a = localStorage.getItem("l4d2.accent");
+          if (
+            ["violet", "ocean", "mint", "amber", "rose", "graphite", "custom"].indexOf(a) >= 0
+          ) {
+            accent = a;
+          }
+        } catch (e) {
+          /* 同上 */
+        }
         document.documentElement.dataset.theme = theme;
+        document.documentElement.dataset.skin = skin;
+        document.documentElement.dataset.accent = accent;
         document.documentElement.dataset.font = font;
         document.documentElement.style.colorScheme = theme;
         document.documentElement.style.zoom = zoom[font];
+
+        // 自定义配色：两个端点要赶在首帧之前写进去，否则会先闪一下默认紫。
+        // 作用域跟 useAccent 注入的那段一致——内联变量权重最高，会连留白的
+        // 砖红一起改掉，所以不能用 el.style.setProperty。
+        if (skin === "wuli" && accent === "custom") {
+          try {
+            var pair = JSON.parse(localStorage.getItem("l4d2.accentCustom") || "null");
+            var isHex = function (v) {
+              return typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v);
+            };
+            if (pair && isHex(pair.a) && isHex(pair.b)) {
+              var st = document.createElement("style");
+              st.id = "sr-accent-custom";
+              // 深色那条带上 data-theme：皮肤自己的深色块是 2 个属性，
+              // 不带就跟它打平，输给后加载的样式表。
+              st.textContent =
+                '[data-theme="dark"][data-skin="wuli"][data-accent="custom"],' +
+                '[data-skin="wuli"][data-accent="custom"]{--accent:' +
+                pair.a +
+                ";--accent-2:" +
+                pair.b +
+                "}";
+              document.head.appendChild(st);
+            }
+          } catch (e) {
+            /* 同上 */
+          }
+        }
       })();
     </script>
     <script>

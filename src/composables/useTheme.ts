@@ -3,11 +3,16 @@ import { IS_TAURI } from "@/api";
 import { motionAllowed } from "./useMotion";
 
 /**
- * 皮肤 / 主题。
+ * 明暗（浅色 / 深色）。
  *
- * 颜色全部在 `styles/global.css` 里以 `[data-theme="..."]` 定义，
+ * 和「皮肤」（留白 / 雾璃，见 useSkin）是两个正交的维度：皮肤决定表面质感，
+ * 这里决定同一套皮肤下的深色那版。颜色定义在各自的皮肤文件里：
+ *
+ *   styles/skin-liubai.css   `:root` / `[data-theme="dark"]`
+ *   styles/skin-wuli.css     `[data-skin="wuli"]` / `[data-theme="dark"][data-skin="wuli"]`
+ *
  * 这里只负责切换 `<html data-theme>`、持久化到 localStorage，
- * 并同步原生窗口的标题栏配色（Windows / macOS 的边框跟主题走）。
+ * 并同步原生窗口的标题栏配色（Windows / macOS 的边框跟明暗走）。
  *
  * 默认浅色：`index.html` 里有一段内联脚本在首屏渲染前先套用，
  * 避免 Vue 挂载前出现深色闪屏。
@@ -151,8 +156,10 @@ function revealTo(next: ThemeName, origin?: ThemeOrigin) {
   const { x, y, r } = revealGeometry(origin);
   const el = document.createElement("div");
   el.className = "theme-veil";
-  // 色幕自己带上目标皮肤，才能拿到目标皮肤的 --bg（也就是铺满后界面该有的底色）
+  // 色幕自己带上目标皮肤，才能拿到目标皮肤的 --bg（也就是铺满后界面该有的底色）。
+  // 皮肤也要一并带上：雾璃深色的底是墨紫，不写就退回留白的深色近黑，交界处会闪一下。
   el.dataset.theme = next;
+  el.dataset.skin = document.documentElement.dataset.skin ?? "liubai";
   el.style.setProperty("--veil-x", `${x}px`);
   el.style.setProperty("--veil-y", `${y}px`);
   el.style.setProperty("--veil-r", `${r}px`);
