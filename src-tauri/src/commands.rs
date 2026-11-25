@@ -1638,11 +1638,17 @@ pub fn config_bundle_import(
     path: String,
     items: Vec<String>,
 ) -> AppResult<crate::config_bundle::ImportReport> {
-    crate::config_bundle::import(
+    let report = crate::config_bundle::import(
         &crate::portable::config_dir(&app),
         Path::new(&path),
         &items,
-    )
+    )?;
+    // 收藏是启动时读进内存的（OnceLock），文件被覆盖后必须重读一遍，
+    // 否则收藏页和列表里的星标还是导入前那份。settings 由前端另外调 settings_reload。
+    if report.restored.iter().any(|name| name == "favorites.json") {
+        crate::favorites::reload();
+    }
+    Ok(report)
 }
 
 /// 重读磁盘上的 settings.json（导入备份之后调，省得让人重启）。

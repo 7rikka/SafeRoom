@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { api, pickFile, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
+import { useFavorites } from "@/composables/useFavorites";
 import { useToast } from "@/composables/useToast";
 import type { ConfigBundleFile } from "@/types";
 
@@ -9,6 +10,7 @@ const props = defineProps<{ mode: "export" | "import" }>();
 const emit = defineEmits<{ (e: "close"): void; (e: "done"): void }>();
 
 const toast = useToast();
+const favorites = useFavorites();
 
 type Tab = "export" | "import";
 const tab = ref<Tab>(props.mode);
@@ -161,6 +163,8 @@ async function doImport() {
     // 设置那份额外把内存里的配置也换掉，不然界面还是旧主题、旧库
     const withSettings = report.restored.includes("settings.json");
     if (withSettings) await api.settingsReload();
+    // 收藏同理：后端重读了磁盘，前端这份全局单例也得强制拉一遍
+    if (report.restored.includes("favorites.json")) await favorites.load(true);
     imported.value = {
       count: report.restored.length,
       backup: report.backup.length,

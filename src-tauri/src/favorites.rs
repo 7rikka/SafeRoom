@@ -108,6 +108,19 @@ fn ordered(items: &mut [FavoriteItem]) {
     items.sort_by(|a, b| b.added_at.cmp(&a.added_at));
 }
 
+/// 重新从磁盘读一遍。
+///
+/// 导入配置备份之后调用：内存里那份还是导入前的，不重读的话界面上的星标
+/// 要等到下次启动才对得上（文件已经被覆盖了，两处状态是矛盾的）。
+pub fn reload() {
+    let Some(mut guard) = lock() else {
+        return;
+    };
+    if let Some(path) = guard.path.clone() {
+        guard.file = load(&path);
+    }
+}
+
 /// 全部收藏，最近收的在前。
 pub fn list() -> Vec<FavoriteItem> {
     let Some(guard) = lock() else {

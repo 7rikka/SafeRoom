@@ -1,6 +1,6 @@
 //! 配置备份包：把配置目录里的几份 JSON 打成一个 zip，或者反过来从 zip 里还原。
 //!
-//! 只认 [`ENTRIES`] 里那五份文件——导入的是外部 zip，不能让它决定往磁盘哪儿写。
+//! 只认 [`ENTRIES`] 里那六份文件——导入的是外部 zip，不能让它决定往磁盘哪儿写。
 //! 打出来的是普通 zip（deflate），用系统自带的解压工具也能直接看。
 
 use std::fs::File;
@@ -27,6 +27,11 @@ pub const ENTRIES: &[(&str, &str, &str)] = &[
         "downloads.json",
         "下载记录",
         "排队中和已完成的工坊任务。恢复后不用重新订阅一遍，历史也还在",
+    ),
+    (
+        "favorites.json",
+        "工坊收藏",
+        "收藏时抄下的标题、封面与订阅数快照，和库无关。换机器不带上就得重新翻工坊",
     ),
     (
         "author-cache.json",
@@ -78,7 +83,7 @@ fn describe(dir: &Path, name: &str, title: &str, note: &str) -> BundleFile {
     }
 }
 
-/// 列出可导出的五份文件（本地现状）。
+/// 列出可导出的六份文件（本地现状）。
 pub fn list(dir: &Path) -> Vec<BundleFile> {
     ENTRIES
         .iter()
@@ -342,6 +347,34 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(target.join("settings.json.bak")).unwrap(),
             r#"{"theme":"light"}"#
+        );
+
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn favorites_travel_with_the_bundle() {
+        let work = scratch("favorites");
+        let cfg = work.join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(cfg.join("favorites.json"), r#"{"items":[{"id":"1"}]}"#).unwrap();
+
+        let listed = list(&cfg);
+        assert!(
+            listed.iter().any(|f| f.name == "favorites.json" && f.exists),
+            "收藏必须在可导出列表里"
+        );
+
+        let zip_path = work.join("favorites.zip");
+        let report = export(&cfg, &["favorites.json".into()], &zip_path).unwrap();
+        assert_eq!(report.count, 1);
+
+        let target = work.join("target");
+        let imported = import(&target, &zip_path, &["favorites.json".into()]).unwrap();
+        assert_eq!(imported.restored, vec!["favorites.json".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(target.join("favorites.json")).unwrap(),
+            r#"{"items":[{"id":"1"}]}"#
         );
 
         let _ = std::fs::remove_dir_all(&work);
