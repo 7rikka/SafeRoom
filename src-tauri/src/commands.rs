@@ -1580,6 +1580,77 @@ pub fn path_open(path: String) -> AppResult<()> {
     open_in_file_manager(&p)
 }
 
+/// 在资源管理器里**定位**任意路径：文件会被选中。
+///
+/// 与 `path_open` 的区别是文件不在时不算失败——退回最近一层存在的父目录就好，
+/// 返回值说明到底选中了没有（`addonlist.txt` 在自建库 / 没启用过 MOD 时可能还没生成）。
+#[tauri::command]
+pub fn path_reveal(path: String) -> AppResult<bool> {
+    let p = PathBuf::from(&path);
+    if p.exists() {
+        open_in_file_manager(&p)?;
+        return Ok(true);
+    }
+
+    let mut dir = p.parent().map(|d| d.to_path_buf());
+    while let Some(d) = dir {
+        if d.is_dir() {
+            open_in_file_manager(&d)?;
+            return Ok(false);
+        }
+        dir = d.parent().map(|x| x.to_path_buf());
+    }
+    Err(AppError::InvalidPath(path))
+}
+
+/* ---------------- 配置备份包：导出 / 导入 ---------------- */
+
+/// 配置目录里可导出的那几份文件（含大小与是否存在）。
+#[tauri::command]
+pub fn config_bundle_list(app: AppHandle) -> AppResult<Vec<crate::config_bundle::BundleFile>> {
+    Ok(crate::config_bundle::list(&crate::portable::config_dir(&app)))
+}
+
+/// 把选中的几份文件打成 zip 写到 `dest`。
+#[tauri::command]
+pub fn config_bundle_export(
+    app: AppHandle,
+    items: Vec<String>,
+    dest: String,
+) -> AppResult<crate::config_bundle::ExportReport> {
+    crate::config_bundle::export(
+        &crate::portable::config_dir(&app),
+        &items,
+        Path::new(&dest),
+    )
+}
+
+/// 看一眼 zip 里有什么（导入前先把可选项列给用户）。
+#[tauri::command]
+pub fn config_bundle_inspect(path: String) -> AppResult<crate::config_bundle::InspectReport> {
+    crate::config_bundle::inspect(Path::new(&path))
+}
+
+/// 从 zip 还原选中的几份文件，旧文件先备份成 `.bak`。
+#[tauri::command]
+pub fn config_bundle_import(
+    app: AppHandle,
+    path: String,
+    items: Vec<String>,
+) -> AppResult<crate::config_bundle::ImportReport> {
+    crate::config_bundle::import(
+        &crate::portable::config_dir(&app),
+        Path::new(&path),
+        &items,
+    )
+}
+
+/// 重读磁盘上的 settings.json（导入备份之后调，省得让人重启）。
+#[tauri::command]
+pub fn settings_reload(state: State<'_, AppState>) -> AppResult<Settings> {
+    state.reload_settings()
+}
+
 /* ---------------- 工坊图片：大小探测 / 保存到本地 ---------------- */
 
 /// 只放行 Steam 图床：URL 来自工坊数据，别让这两个命令变成通用下载器。
@@ -6940,19 +7011,16 @@ fn open_in_file_manager(path: &Path) -> AppResult<()> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+        let mut cmd = std::process::Command::new("explorer");
         if path.is_dir() {
-            std::process::Command::new("explorer")
-                .arg(path)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()?;
+            cmd.arg(path);
         } else {
-            let mut arg = std::ffi::OsString::from("/select,");
-            arg.push(path);
-            std::process::Command::new("explorer")
-                .arg(arg)
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()?;
+            // explorer 只认 `/select,<带引号的路径>` 这一种写法。交给 Rust 拼参数的话，
+            // 含空格的路径会被整串包成 `"/select,C:\A B\c.txt"`，explorer 把这一坨当成
+            // 一个路径直接不认（点了没反应 / 打开「文档」），所以这里用 raw_arg 自己带引号。
+            cmd.raw_arg(format!("/select,\"{}\"", path.display()));
         }
+        cmd.creation_flags(CREATE_NO_WINDOW).spawn()?;
         Ok(())
     }
 

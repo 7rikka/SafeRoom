@@ -36,6 +36,8 @@ base64 = "0.22"
 ureq = { version = "2", features = ["json", "socks-proxy"] }
 # 删除 MOD 走系统回收站，保证可恢复
 trash = "5"
+# 配置备份包：把几份 JSON 打成 zip / 再解开还原（deflate 让包小一半）
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

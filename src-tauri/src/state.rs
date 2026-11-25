@@ -89,6 +89,13 @@ impl AppState {
         next.save(&self.config_path)?;
         Ok(next)
     }
+
+    /// 从磁盘重读配置（导入备份后用）：库列表、代理、下载参数立刻按新配置走。
+    pub fn reload_settings(&self) -> AppResult<Settings> {
+        let fresh = Settings::load(&self.config_path);
+        *self.lock()? = fresh.clone();
+        Ok(fresh)
+    }
 }
 
 /// 应用标识改成 `com.saferoom.app` 后配置目录跟着变了。

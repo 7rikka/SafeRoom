@@ -1101,6 +1101,40 @@ export interface CacheReport {
   memory: MemoryCache[];
 }
 
+/** 配置备份包里的一份文件 */
+export interface ConfigBundleFile {
+  name: string;
+  title: string;
+  note: string;
+  /** 本地 / 包里有没有这份 */
+  exists: boolean;
+  size: number;
+  /** 修改时间（毫秒，0 = 不知道或不存在） */
+  mtime: number;
+}
+
+export interface ConfigBundleExport {
+  path: string;
+  count: number;
+  bytes: number;
+  /** 勾了但本地没有的 */
+  missing: string[];
+}
+
+export interface ConfigBundleInspect {
+  path: string;
+  entries: ConfigBundleFile[];
+  /** 包里认不得的条目，导入时忽略 */
+  others: string[];
+}
+
+export interface ConfigBundleImport {
+  restored: string[];
+  missing: string[];
+  /** 被覆盖、已备份成 `<名字>.bak` 的 */
+  backup: string[];
+}
+
 export interface WorkshopItem {
   id: string;
   title: string;

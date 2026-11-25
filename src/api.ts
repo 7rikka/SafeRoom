@@ -11,6 +11,10 @@ import type {
   CacheReport,
   CdnJobState,
   CdnStatus,
+  ConfigBundleExport,
+  ConfigBundleFile,
+  ConfigBundleImport,
+  ConfigBundleInspect,
   NetCost,
   NetStats,
   ConflictJobState,
@@ -795,6 +799,10 @@ export const api = {
     call<void>("game_addons_open", undefined, () => mockApi.openGameAddons()),
 
   openPath: (path: string) => call<void>("path_open", { path }, () => mockApi.openPath()),
+
+  /** 在资源管理器里定位文件（选中它）；文件不在时后端会退回父目录，返回 false */
+  revealPath: (path: string) =>
+    call<boolean>("path_reveal", { path }, () => mockApi.revealPath()),
 
   openUrl: (url: string) =>
     call<void>("url_open", { url }, async () => {
@@ -1688,6 +1696,32 @@ export const api = {
 
   /** 程序里所有落盘缓存 / 状态的现状（调试窗口「全部缓存」） */
   debugCaches: () => call<CacheReport>("debug_caches", undefined, () => mockApi.debugCaches()),
+
+  /* ---- 配置备份包 ---- */
+  /** 可导出的几份配置文件（含本地是否存在、多大） */
+  configBundleList: () =>
+    call<ConfigBundleFile[]>("config_bundle_list", undefined, () => mockApi.configBundleList()),
+
+  /** 把选中的几份打成 zip 写到 dest */
+  configBundleExport: (items: string[], dest: string) =>
+    call<ConfigBundleExport>("config_bundle_export", { items, dest }, () =>
+      mockApi.configBundleExport(items, dest),
+    ),
+
+  /** 打开 zip 看里面有什么（导入前先列给用户挑） */
+  configBundleInspect: (path: string) =>
+    call<ConfigBundleInspect>("config_bundle_inspect", { path }, () =>
+      mockApi.configBundleInspect(path),
+    ),
+
+  /** 从 zip 还原选中的几份；被覆盖的旧文件会留一份 .bak */
+  configBundleImport: (path: string, items: string[]) =>
+    call<ConfigBundleImport>("config_bundle_import", { path, items }, () =>
+      mockApi.configBundleImport(path, items),
+    ),
+
+  /** 重读磁盘上的 settings.json（导入备份后用） */
+  settingsReload: () => call<Settings>("settings_reload", undefined, () => mockApi.settingsReload()),
 
   probeNetwork: () =>
     call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),

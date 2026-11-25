@@ -8,6 +8,10 @@ import type {
   CdnNode,
   CdnStatus,
   Bootstrap,
+  ConfigBundleExport,
+  ConfigBundleFile,
+  ConfigBundleImport,
+  ConfigBundleInspect,
   ConflictJobState,
   DebugLogLine,
   DownloadTask,
@@ -877,6 +881,11 @@ export const mockApi = {
 
   async openPath(): Promise<void> {
     await delay(60);
+  },
+
+  async revealPath(): Promise<boolean> {
+    await delay(60);
+    return true;
   },
 
   async scan(libraryId?: string | null): Promise<ScanResult> {
@@ -2750,5 +2759,78 @@ export const mockApi = {
         { label: "后台日志", value: "18 / 2000 条（环形缓冲）" },
       ],
     };
+  },
+
+  /* ---- 配置备份包：预览模式下只摆样子，不落盘 ---- */
+  async configBundleList(): Promise<ConfigBundleFile[]> {
+    await delay(80);
+    const now = Date.now();
+    return [
+      {
+        name: "settings.json",
+        title: "设置",
+        note: "外观与皮肤、字号、库列表、代理、下载参数、启动参数——换机器时最要紧的就是这一份",
+        exists: true,
+        size: 1_822,
+        mtime: now - 420_000,
+      },
+      {
+        name: "downloads.json",
+        title: "下载记录",
+        note: "排队中和已完成的工坊任务。恢复后不用重新订阅一遍，历史也还在",
+        exists: true,
+        size: 25_305,
+        mtime: now - 3_600_000,
+      },
+      {
+        name: "author-cache.json",
+        title: "作者昵称缓存",
+        note: "作者 SteamID64 → 昵称。丢了也能用，只是要重新去工坊网页抓一遍",
+        exists: true,
+        size: 381,
+        mtime: now - 86_400_000,
+      },
+      {
+        name: "cdn-ips.json",
+        title: "CDN 优选 IP",
+        note: "上次测速挑出来的下载节点。丢了会在下次下载前重新测速",
+        exists: true,
+        size: 1_640,
+        mtime: now - 172_800_000,
+      },
+      {
+        name: "netstat.json",
+        title: "流量统计",
+        note: "按日累计的下载流量。纯记录，不影响任何功能",
+        exists: false,
+        size: 0,
+        mtime: 0,
+      },
+    ];
+  },
+
+  async configBundleExport(items: string[], dest: string): Promise<ConfigBundleExport> {
+    await delay(240);
+    return { path: dest, count: items.length, bytes: 6_842, missing: [] };
+  },
+
+  async configBundleInspect(path: string): Promise<ConfigBundleInspect> {
+    await delay(160);
+    const list = await this.configBundleList();
+    return {
+      path,
+      entries: list.filter((f) => f.name !== "netstat.json").map((f) => ({ ...f, exists: true })),
+      others: [],
+    };
+  },
+
+  async configBundleImport(_path: string, items: string[]): Promise<ConfigBundleImport> {
+    await delay(240);
+    return { restored: items, missing: [], backup: items };
+  },
+
+  async settingsReload(): Promise<Settings> {
+    await delay(80);
+    return settings;
   },
 };

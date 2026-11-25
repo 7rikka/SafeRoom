@@ -1,6 +1,7 @@
 mod authors;
 mod cdn_ip;
 mod commands;
+mod config_bundle;
 mod conflict_job;
 mod compressonator;
 mod content_tags;
@@ -222,6 +223,12 @@ pub fn run_with(initial: Option<String>) {
             commands::addons_dir_open,
             commands::game_addons_open,
             commands::path_open,
+            commands::path_reveal,
+            commands::config_bundle_list,
+            commands::config_bundle_export,
+            commands::config_bundle_inspect,
+            commands::config_bundle_import,
+            commands::settings_reload,
             commands::image_meta,
             commands::image_save,
             commands::image_fetch,

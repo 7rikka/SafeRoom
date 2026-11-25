@@ -1245,6 +1245,16 @@ export function useLibrary() {
     }
   }
 
+  /** 定位文件：资源管理器里选中它；文件还没生成时退回所在目录并说明一句 */
+  async function revealPath(path: string) {
+    try {
+      const found = await api.revealPath(path);
+      if (!found) toast.info("这个文件还没生成，已打开它所在的目录");
+    } catch (err) {
+      toast.error(toMessage(err));
+    }
+  }
+
   /** 与后端一致的比对键：正斜杠 + 小写 */
   function fileKey(fileName: string): string {
     return fileName.replace(/\\/g, "/").toLowerCase();
@@ -1602,6 +1612,7 @@ export function useLibrary() {
     openGameAddonsDir,
     openLibrary,
     openPath,
+    revealPath,
     isBusy,
     saveUiPrefs,
     rename,
