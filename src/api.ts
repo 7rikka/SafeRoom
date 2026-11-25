@@ -608,6 +608,23 @@ export async function onDeeplink(
   return unlisten;
 }
 
+/**
+ * 订阅托盘菜单的「打开 MOD 库」。
+ *
+ * 后端点完菜单项会先把主窗口叫回来，再发这个事件；主界面收到就切页。
+ * 载荷是页面 key（目前只有 `library`），留成字符串是为了以后加别的跳转不用改签名。
+ */
+export async function onTrayNav(
+  handler: (view: string) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<string>("tray://nav", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
 export const api = {
   bootstrap: () => call<Bootstrap>("bootstrap", undefined, mockApi.bootstrap),
 

@@ -166,6 +166,14 @@ pub fn run_with(initial: Option<String>) {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // 托盘菜单开着的时候点回主窗口：顺手把菜单收掉。
+            // 菜单窗口拿不到焦点时收不到 blur（Windows 会拒绝后台进程抢前台桌面），
+            // 这里的焦点事件是兜底，不然菜单会一直挂在那儿。
+            if window.label() == tray::MAIN {
+                if let tauri::WindowEvent::Focused(true) = event {
+                    tray::hide_menu(window.app_handle());
+                }
+            }
             // 主窗口点 X：藏到托盘不退出。下载队列、深链监听、清扫线程都不受影响，
             // 真正的退出在托盘右键菜单里（`tray::exit`，那时 QUITTING 是 true）。
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -224,6 +232,8 @@ pub fn run_with(initial: Option<String>) {
             commands::game_addons_open,
             commands::path_open,
             commands::path_reveal,
+            tray::tray_menu_hide,
+            tray::tray_menu_action,
             commands::config_bundle_list,
             commands::config_bundle_export,
             commands::config_bundle_inspect,

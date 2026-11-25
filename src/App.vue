@@ -12,7 +12,7 @@ import ToastHost from "@/components/ToastHost.vue";
 import UpdateBanner from "@/components/UpdateBanner.vue";
 import UpdateDialog from "@/components/UpdateDialog.vue";
 import VerifyHud from "@/components/VerifyHud.vue";
-import { api, onDeeplink } from "@/api";
+import { api, onDeeplink, onTrayNav } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
@@ -141,6 +141,7 @@ onMounted(() => {
   // 队列要在启动时就订阅，这样在别的页面也能看到下载角标
   void downloads.init();
   void bindDeeplink();
+  void bindTrayNav();
   window.addEventListener("keydown", onDebugShortcut);
   window.addEventListener("mousedown", onMouseNavDown);
   window.addEventListener("mouseup", onMouseNavUp);
@@ -210,6 +211,18 @@ async function handleDeeplink(notice: DeeplinkNotice | null) {
 }
 
 let deeplinkBound = false;
+
+/**
+ * 托盘菜单的「打开 MOD 库」。
+ *
+ * 后端已经先把窗口从托盘里叫回来了，这里只负责切页；载荷是页面 key，
+ * 认不出来就当没收到（以后要加别的跳转，后端直接发 key 即可）。
+ */
+async function bindTrayNav() {
+  await onTrayNav((target) => {
+    if (isViewKey(target) && target !== "settings") switchView(target);
+  });
+}
 
 async function bindDeeplink() {
   if (deeplinkBound) return;

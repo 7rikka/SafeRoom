@@ -44,12 +44,13 @@ export default defineConfig({
     target: "chrome110",
     minify: "esbuild",
     sourcemap: false,
-    // 三个入口：主界面 + 调试日志窗口 + 桌面提醒小窗
+    // 四个入口：主界面 + 调试日志窗口 + 桌面提醒小窗 + 托盘右键菜单
     rollupOptions: {
       input: {
         main: resolve(__dirname, "index.html"),
         debug: resolve(__dirname, "debug.html"),
         notify: resolve(__dirname, "notify.html"),
+        tray: resolve(__dirname, "tray.html"),
       },
     },
   },

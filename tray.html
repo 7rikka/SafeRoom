@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-skin="liubai">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>SafeRoom 托盘菜单</title>
+    <script>
+      // 托盘菜单是独立窗口，跟着主界面的皮肤 / 明暗 / 配色走。
+      // 这里先套一遍（窗口是启动时就建好藏着的，首帧不能闪），
+      // 之后每次右键都由 `tray://open` 事件重新读一次 localStorage，
+      // 所以中途换了皮肤再点托盘，菜单也是新的。
+      (function () {
+        var theme = "light";
+        var skin = "liubai";
+        var accent = "violet";
+        var accents = ["violet", "ocean", "mint", "amber", "rose", "graphite", "custom"];
+        try {
+          var t = localStorage.getItem("l4d2.theme");
+          if (t === "dark" || t === "light") theme = t;
+          var sk = localStorage.getItem("l4d2.skin");
+          if (sk === "liubai" || sk === "wuli") skin = sk;
+          var a = localStorage.getItem("l4d2.accent");
+          if (accents.indexOf(a) >= 0) accent = a;
+        } catch (e) {
+          /* 存储不可用时用默认值 */
+        }
+        var root = document.documentElement;
+        root.dataset.theme = theme;
+        root.dataset.skin = skin;
+        root.dataset.accent = accent;
+        root.style.colorScheme = theme;
+
+        // 自定义配色：和主界面同一段注入逻辑（内联变量会污染留白，所以走 style 标签）
+        if (skin === "wuli" && accent === "custom") {
+          try {
+            var pair = JSON.parse(localStorage.getItem("l4d2.accentCustom") || "null");
+            var isHex = function (v) {
+              return typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v);
+            };
+            if (pair && isHex(pair.a) && isHex(pair.b)) {
+              var st = document.createElement("style");
+              st.id = "sr-accent-custom";
+              st.textContent =
+                '[data-theme="dark"][data-skin="wuli"][data-accent="custom"],' +
+                '[data-skin="wuli"][data-accent="custom"]{--accent:' +
+                pair.a +
+                ";--accent-2:" +
+                pair.b +
+                "}";
+              document.head.appendChild(st);
+            }
+          } catch (e) {
+            /* 同上 */
+          }
+        }
+      })();
+    </script>
+  </head>
+  <body class="tray-body">
+    <div id="app"></div>
+    <script type="module" src="/src/tray-main.ts"></script>
+  </body>
+</html>
