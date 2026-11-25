@@ -995,10 +995,17 @@ fn measure_blocking(app: &AppHandle, cancel: Arc<AtomicBool>, custom: Option<Ipv
     let job = &state.cdn;
     let started = Instant::now();
 
-    let candidates: Vec<(Ipv4Addr, String)> = match custom {
-        Some(ip) => vec![(ip, "手动".to_string())],
-        None => collect_candidates(&cancel),
-    };
+    // 手填的 IP 也要照常测满整池：指定只是「下载用哪个」，不是「只看这一个」。
+    // 原来这里在手填时直接把候选换成单条，重测一次就只剩那一行，别的节点全被覆盖掉，
+    // 想反悔都没有可比的数据了。现在把它并进候选（标成「手动」，能看出为什么它在列表里），
+    // 测完仍然按延迟排序、最优可选，界面上的「使用中」由 settings 里那份指定值决定。
+    let mut candidates: Vec<(Ipv4Addr, String)> = collect_candidates(&cancel);
+    if let Some(ip) = custom {
+        match candidates.iter_mut().find(|(c, _)| *c == ip) {
+            Some(entry) => entry.1 = "手动".to_string(),
+            None => candidates.push((ip, "手动".to_string())),
+        }
+    }
     if cancel.load(Ordering::Relaxed) {
         job.update(app, |st| {
             st.status = "canceled".into();
@@ -1196,7 +1203,8 @@ pub fn start(app: &AppHandle) -> AppResult<CdnJobState> {
         status: "measuring".into(),
         phase: "resolving".into(),
         message: match custom {
-            Some(ip) => format!("正在测试手动指定的节点 {ip}…"),
+            // 指定的 IP 只是「额外加测一条」，整池照常测，措辞别让人以为只测它
+            Some(ip) => format!("正在解析候选节点，并加测手动指定的 {ip}…"),
             None => "正在解析 CDN 候选节点…".to_string(),
         },
         host: CDN_HOST.to_string(),
