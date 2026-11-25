@@ -441,20 +441,20 @@ function openVpkFromDetail(path: string) {
  * 再开始淡入 —— 那是布局在动，不是动画。
  * inset:0 铺满主区，宽高与 static 时一致（各视图根节点都是 height:100%）。
  *
- * 进入的那屏要自带一层不透明底，而且**不做透明度渐变**：
- * 视图下面是透明的（背景在 body::before 那层），只要让它从 opacity:0 淡入，
- * 旧页的文字就会从新页身下透出来，一屏里同时读到两段互不相干的正文，
- * 谁的都看不清（工坊 → 设置那次尤其明显）。
- * 所以改成「整块盖上来 + 轻微横移」：新页第一帧就是不透明的，直接把旧页遮住，
- * 只留边缘一条缝让它顺势退出。
- * 底色用 var(--bg-layer) 而非 var(--bg)：它和 body::before 是同一套渐变
- * （最后一层是不透明的 linear-gradient），过渡结束撤掉这个类时不会闪色差。
+ * 这里**不再给过渡层画底色**。曾经给的是 var(--bg-layer)，看着和 body::before 一样，
+ * 但渐变的定位是相对自身盒子算的：页面盒子只盖住主区（左边还有一列侧栏的宽度），
+ * 相位和窗口那层对不上。新页横移 28px 时，左边露出的那 28px 由旧页 / 窗口的渐变填，
+ * 和新页自己的渐变接在一起就是一条颜色断层 —— 切页时左侧那条竖带。
+ *
+ * 现在的做法：底色交给 body::before（固定铺满窗口，永远连续），
+ * 旧页**立刻隐藏**（不做淡出，否则新页的透明区域会把旧页文字透出来，一屏两套正文），
+ * 新页只做横移 + 整块盖上来。没有露出的缝，也就没有断层。
  */
 .main :deep(.page-enter-active),
 .main :deep(.page-leave-active) {
   position: absolute;
   inset: 0;
-  background: var(--bg-layer);
+  background: transparent;
 }
 
 .main :deep(.page-enter-active) {
@@ -465,22 +465,15 @@ function openVpkFromDetail(path: string) {
 
 .main :deep(.page-leave-active) {
   z-index: 1;
-  will-change: opacity, transform;
-  transition:
-    opacity 0.14s ease-in,
-    transform 0.18s ease-in;
-  /* 淡出中的那屏盖在下面，不该再吃鼠标事件 */
+  /* 旧页当场退场：不淡出、不位移，眼睛跟着新页那 28px 走 */
+  opacity: 0;
+  transition: none;
   pointer-events: none;
 }
 
-/* 位移只发生在 enter 上：旧页原地淡出，眼睛跟的是新页那 28px */
+/* 位移只发生在 enter 上 */
 .main :deep(.page-enter-from) {
   transform: translate3d(calc(var(--page-dir, 0) * 28px), 0, 0);
-}
-
-.main :deep(.page-leave-to) {
-  opacity: 0;
-  transform: translate3d(calc(var(--page-dir, 0) * -12px), 0, 0);
 }
 
 /* 启动落点、以及系统开了「减少动态效果」时：直接到位 */
