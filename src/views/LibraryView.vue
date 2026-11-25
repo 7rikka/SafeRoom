@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { api } from "@/api";
+import { api, toMessage } from "@/api";
 import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
 import ModCard from "@/components/ModCard.vue";
@@ -50,6 +50,7 @@ const {
   refresh,
   detectGame,
   openAddonsDir,
+  settings,
   isBusy,
   activeLibrary,
   isGameLibrary,
@@ -85,6 +86,27 @@ const { detect: detectConflicts, running: conflictsRunning } = useConflicts();
 const showWarnings = ref(false);
 /** MOD 清单弹窗（多套清单 + 二维码分享） */
 const showLists = ref(false);
+
+/**
+ * 启动游戏：跟工具箱右上角那颗是同一件事。
+ *
+ * 设置里配了启动参数就一起带上（后端会改用「直接执行 left4dead2.exe」那条路，
+ * Steam 协议传不了参数）。不挂 loading 态的话，Steam 拉起慢的时候会以为没点上，
+ * 所以按钮期间禁用并改文案。
+ */
+const launching = ref(false);
+async function launchGame() {
+  if (launching.value) return;
+  launching.value = true;
+  try {
+    const report = await api.launchGame(settings.value?.launchOptions ?? "");
+    toast.success(report.via === "exe" ? "已带启动参数启动游戏" : "正在启动 Left 4 Dead 2…");
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    launching.value = false;
+  }
+}
 
 /**
  * 按加载优先级检测路径冲突：抽屉挂在 `App.vue` 上（库页和清单对话框共用一份状态）。
@@ -1202,6 +1224,10 @@ function openBatchDelete(event: MouseEvent) {
         <p class="sub">{{ summary }}</p>
       </div>
       <div class="head-right">
+        <button class="btn btn-ghost" :disabled="launching" @click="launchGame">
+          <Icon name="play" :size="15" />
+          {{ launching ? "启动中…" : "启动游戏" }}
+        </button>
         <button class="btn btn-ghost" :disabled="!activeLibrary" @click="openAddonsDir">
           <Icon name="folder" :size="15" />
           打开库目录
