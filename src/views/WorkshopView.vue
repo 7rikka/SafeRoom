@@ -1117,7 +1117,10 @@ function openInSteam(id: string) {
           {{ loading ? "解析中…" : "解析" }}
         </button>
       </div>
-      <div v-if="progressText" class="progress-hint">
+      <!-- 只在「自己点的这次解析」进行中才显示：深链（网页上点「下载合集」）也在后台
+           走同一套进度事件，但那不是用户在这页发起的事，结束后也没人来清，
+           留着这行字就会被当成页面卡住 -->
+      <div v-if="loading && progressText" class="progress-hint">
         <Icon name="refresh" :size="12" class="spin" />{{ progressText }}
       </div>
     </div>

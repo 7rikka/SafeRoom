@@ -1624,8 +1624,12 @@ pub struct QueueItem {
 /// 合集自己的详情和子项的详情是同一个接口、同一个批量，把合集 id 一起塞进这
 /// 一批里问，就省掉单独一次「合集头」请求（那一次约 1.5 秒）。顺带还能拿到
 /// 合集封面和英文名，队列里立刻就有像样的标题，不用等网页抓取。
+///
+/// 不推 `workshop://progress`：这条跑在深链的后台线程里，工坊页那句提示只在
+/// **用户自己点解析**时才该出现。之前这里报了「正在获取合集子项详情 0/N…」，
+/// 而解析结束后没人清（清除只发生在界面的 `resolve()` 结束处），于是从网页点
+/// 「下载合集」之后，工坊页就永久挂着这行字，看着像卡死了。
 pub fn collection_for_queue(id: &str, settings: &Settings) -> AppResult<Option<QueueCollection>> {
-    crate::logs::progress("正在获取合集子项…");
     let Some(children) = collection_children(id, settings)? else {
         return Ok(None);
     };
@@ -1647,10 +1651,14 @@ pub fn collection_for_queue(id: &str, settings: &Settings) -> AppResult<Option<Q
     let mut items = Vec::with_capacity(children.items.len());
     let mut loaded = 0usize;
     for batch in ids.chunks(DETAILS_PER_CALL) {
-        crate::logs::progress(format!(
-            "正在获取合集子项详情 {loaded}/{}…",
-            children.items.len()
-        ));
+        crate::logs::net(
+            "http",
+            format!(
+                "  合集 {id}：取 {}/{} 条详情（含合集头）",
+                loaded,
+                children.items.len()
+            ),
+        );
         let details = details_json(batch, settings)?;
         for want in batch {
             let matched = details
