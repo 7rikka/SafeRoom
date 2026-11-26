@@ -2158,7 +2158,10 @@ fn settle_group(app: &AppHandle, parent_key: &str) {
     // 比对的是「子任务 + 库里已有」的总数：合集里本来就有一半在库时（补缺下载），
     // 只跟 children.len() 比会永远相等不了，合集照样建不出来。
     if settled && failed == 0 && finished == children.len() + reused.len() && finished > 0 {
-        create_group_from_download(app, &parent, &children);
+        // 用刚回写的那份快照：`items[].file` 是上面那个闭包才填的，
+        // 函数开头拿到的 `parent` 里还全是 None（库里已有、没子任务的成员要靠它）
+        let latest = updated.clone().unwrap_or_else(|| parent.clone());
+        create_group_from_download(app, &latest, &children);
     }
     if let Some(task) = updated {
         emit_task(app, &task);
@@ -2175,13 +2178,34 @@ fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: 
     let Ok(ctx) = libraries::open(&settings, Some(&parent.library_id)) else {
         return;
     };
-    let mut files: Vec<String> = children.iter().flat_map(|c| c.files.clone()).collect();
-    // 入库时就因为「库里已有」被标完成的子项没有子任务，成员只能从 items 上取。
-    // 漏掉它们的话，合集里会只剩这次新下的那几个 Part。
+    // 成员顺序 = 合集里的原始顺序，也就是 `parent.items` 的顺序。
+    // **不能**直接拿 `children` 的先后：`Downloads::list()` 是倒序（任务列表新在上），
+    // 照它建组，Ch1 会排到最后、封面那件跑到第一个，界面上整个合集反着加载。
+    // 顺便也修好了「库里已有」那几个：它们以前被追加到末尾，现在待在原来的位次上。
+    let mut files: Vec<String> = Vec::with_capacity(parent.items.len());
     for item in parent.items.iter() {
-        if item.task_key.is_none() && item.status == "done" {
-            if let Some(file) = item.file.as_deref().filter(|f| !f.trim().is_empty()) {
-                files.push(file.to_string());
+        if item.status != "done" {
+            continue;
+        }
+        let child_files: Vec<String> = item
+            .task_key
+            .as_deref()
+            .and_then(|key| children.iter().find(|c| c.key == key))
+            .map(|c| c.files.clone())
+            .unwrap_or_default();
+        if !child_files.is_empty() {
+            files.extend(child_files);
+        } else if let Some(file) = item.file.as_deref().filter(|f| !f.trim().is_empty()) {
+            // 入库时就因为「库里已有」被标完成的子项没有子任务，文件名只记在 items 上
+            files.push(file.to_string());
+        }
+    }
+    // 兜底：老记录里 items 可能没记全，剩下的文件补在末尾 —— 顺序不完美，
+    // 总比合集少几个成员强。重复的会由 `GroupStore::create` 去重。
+    for child in children {
+        for file in &child.files {
+            if !files.iter().any(|have| have == file) {
+                files.push(file.clone());
             }
         }
     }
