@@ -1615,8 +1615,10 @@ function openBatchDelete(event: MouseEvent) {
           </div>
         </div>
 
-        <!-- 空列表 -->
-        <div v-else class="empty card fade-up">
+        <!-- 空列表：不要卡片底。列表区本来就快半屏高，一张横贯整页的白板
+             只剩中间一小撮内容，看着像条白带；底色去掉，图标文字直接落在
+             页面空白里居中。 -->
+        <div v-else class="empty fade-up">
           <div class="empty-mark subtle"><Icon name="library" :size="26" /></div>
           <h3>{{ emptyTitle }}</h3>
           <template v-if="query.trim() || tagFilter.length">

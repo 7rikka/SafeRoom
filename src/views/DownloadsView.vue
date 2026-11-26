@@ -1606,22 +1606,31 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   padding: 0 max(0px, calc(26px - var(--sb-gutter, 0px))) 30px 26px;
 }
 
+/*
+ * 数字列按内容宽度站定，不跟着容器一起收。
+ * flex 子项默认可收缩，`min-width: 62px` 又比「77.1 MB」窄一点，
+ * 于是「累计下载」在空格处折成「77.1 / MB」两行，整条概况卡被撑高。
+ * 该收的是右边那句实时信息——它本来就有省略号。
+ */
 .sum-item {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 62px;
+  flex: 0 0 auto;
 }
 
 .sum-label {
   font-size: 10.5px;
   color: var(--text-3);
   letter-spacing: 0.4px;
+  white-space: nowrap;
 }
 
 .sum-item strong {
   font-size: 17px;
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .sum-item strong.danger {
@@ -2456,10 +2465,27 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
    曾经试过两种一行摆法，都被否了：横排挤在标题行右边，窄窗下要多占约 160px，
    把标题行的徽标压成竖排字（「直」「连」上下摞着）；让它独占一行贴右下角，
    按钮又跑到卡片底部，和上面对不齐。
-   竖排的代价：3 枚按钮纵排比「封面 + 两行字」高，卡片大概撑到 130px，
-   文字块居中 —— 就这样。 */
+
+   竖排的代价：3 枚按钮纵排比「封面 + 两行字」高，卡片被撑到 130px 左右。
+   这时 `.task` 的 `align-items: center` 会把整块文字按卡片高度居中 ——
+   标题就掉到「重试」那一行去了。所以历史卡整体改成上对齐：
+   标题行跟第一枚按钮「在工坊打开」同起一行，下面一行行往下排。 */
+.task.hist {
+  align-items: flex-start;
+}
+
 .task.hist .task-actions {
   gap: 4px;
+}
+
+/* 历史卡里「看每个文件」跟着元信息走，不顶到最右边。
+   这张卡只有两行字，按钮一收，`margin-left: auto` 就把它推到卡片右半截，
+   中间空出一大片，还正好落在操作按钮旁边——看着像第四枚按钮悬在卡片中间。
+   跟在一行字后面（留 8px）就自然多了。 */
+.task.hist .items-toggle {
+  margin-left: 8px;
+  /* 元信息那行是 nowrap + overflow:hidden，按钮别参与收缩，否则长标题下会被压没 */
+  flex: 0 0 auto;
 }
 
 .error-text {
