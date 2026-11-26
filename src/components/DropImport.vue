@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, IS_TAURI, toMessage } from "@/api";
+import { api, IS_TAURI, onImportVerify, toMessage } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
-import type { DroppedFile } from "@/types";
+import type { DroppedFile, ImportVerifyUpdate } from "@/types";
 import { formatBytes } from "@/utils";
 import Icon from "./Icon.vue";
 
@@ -28,7 +28,63 @@ const picked = ref<Set<string>>(new Set());
 const mode = ref<"copy" | "move">("copy");
 const busy = ref(false);
 
+/**
+ * 「核对」——弹窗一露头就开始，不等用户点入库。
+ *
+ * 文件名像工坊 id 的那几个要问一次接口 + 读一遍盘算 sha1，190 MB 的包就是一两秒；
+ * 以前这些活儿全闷在「复制入库」里，界面只显示「导入中…」，看着像卡死。
+ * 现在结论按文件推过来，行上直接标「工坊物品 / 本地文件 / 库里已有」，
+ * 后端同时把结论缓存住，点入库时不会再核一遍。
+ */
+const verdicts = ref(new Map<string, ImportVerifyUpdate>());
+const verifyDone = ref(0);
+const verifyTotal = ref(0);
+const verifying = ref(false);
+
+/** 本轮核对涉及哪些路径：上一批的迟到事件直接丢掉 */
+let verifyPaths = new Set<string>();
+let unlistenVerify: (() => void) | null = null;
+let verifyGuard: ReturnType<typeof setTimeout> | null = null;
+
 let unlisten: (() => void) | null = null;
+
+function finishVerify() {
+  verifying.value = false;
+  if (verifyGuard) {
+    clearTimeout(verifyGuard);
+    verifyGuard = null;
+  }
+}
+
+function applyVerify(update: ImportVerifyUpdate) {
+  if (!verifyPaths.has(update.path)) return;
+  verifyTotal.value = update.total;
+  verifyDone.value = update.done;
+  if (update.verdict === "checking") return;
+  verdicts.value.set(update.path, update);
+  if (update.done >= update.total) finishVerify();
+}
+
+function startVerify(paths: string[]) {
+  verifyPaths = new Set(paths);
+  verdicts.value = new Map();
+  verifyDone.value = 0;
+  verifyTotal.value = paths.length;
+  if (verifyGuard) clearTimeout(verifyGuard);
+  verifyGuard = null;
+  // 演示模式（浏览器里跑 mock）没有后端事件，别把按钮永久禁在这儿
+  if (!paths.length || !IS_TAURI) {
+    verifying.value = false;
+    return;
+  }
+  verifying.value = true;
+  // 后端线程万一中途没了（换库、进程被杀），不能让「入库」一直灰着
+  verifyGuard = setTimeout(finishVerify, 180_000);
+  api.importVerify(activeLibrary.value?.id ?? null, paths).catch((err) => {
+    finishVerify();
+    toast.error(toMessage(err));
+  });
+}
 
 async function handleDrop(paths: string[]) {
   dragging.value = false;
@@ -41,6 +97,7 @@ async function handleDrop(paths: string[]) {
     const found = await api.importProbe(activeLibrary.value.id, paths);
     candidates.value = found;
     picked.value = new Set(found.map((f) => f.path));
+    startVerify(found.map((f) => f.path));
   } catch (err) {
     toast.error(toMessage(err));
   }
@@ -48,6 +105,11 @@ async function handleDrop(paths: string[]) {
 
 onMounted(async () => {
   if (!IS_TAURI) return;
+  try {
+    unlistenVerify = await onImportVerify(applyVerify);
+  } catch {
+    // 事件订阅不上就退化成「不显示核对进度」，不挡导入
+  }
   try {
     unlisten = await getCurrentWebview().onDragDropEvent(async (event) => {
       const payload = event.payload;
@@ -72,12 +134,55 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   unlisten?.();
   unlisten = null;
+  unlistenVerify?.();
+  unlistenVerify = null;
+  if (verifyGuard) {
+    clearTimeout(verifyGuard);
+    verifyGuard = null;
+  }
 });
 
 const pickedFiles = computed(() => (candidates.value ?? []).filter((f) => picked.value.has(f.path)));
 const pickedBytes = computed(() => pickedFiles.value.reduce((sum, f) => sum + f.size, 0));
 const allPicked = computed(
   () => !!candidates.value?.length && candidates.value.every((f) => picked.value.has(f.path)),
+);
+
+const recognizedCount = computed(
+  () => [...verdicts.value.values()].filter((v) => v.verdict === "workshop").length,
+);
+const verifyPercent = computed(() =>
+  verifyTotal.value ? Math.round((verifyDone.value / verifyTotal.value) * 100) : 0,
+);
+/** 「正在核对第几个」：开头前一个文件都没核完时显示 1，别显示 0 */
+const verifyCurrent = computed(() => Math.min(verifyDone.value + 1, verifyTotal.value));
+
+/** 行尾那枚小徽标：核对中 / 工坊物品 / 本地文件 / 库里已有 / 核对失败 */
+function badgeOf(file: DroppedFile): { cls: string; text: string; tip: string } {
+  const v = verdicts.value.get(file.path);
+  if (!v) {
+    if (!verifying.value) return { cls: "", text: "", tip: "" };
+    return { cls: "checking", text: "核对中", tip: "正在问工坊接口、比对内容指纹…" };
+  }
+  switch (v.verdict) {
+    case "workshop":
+      return {
+        cls: "ws",
+        text: "工坊物品",
+        tip: `#${v.workshopId} ${v.title ?? ""} · 内容指纹对上了，入库不用重下`,
+      };
+    case "skip":
+      return { cls: "skip", text: "库里已有", tip: v.note ?? "库里已经有这个工坊物品" };
+    case "error":
+      return { cls: "err", text: "核对失败", tip: v.note ?? "读盘失败" };
+    default:
+      return { cls: "plain", text: "本地文件", tip: v.note ?? "按普通 vpk 平铺导入" };
+  }
+}
+
+/** 列表行 = 候选文件 + 它当前的核对结论（模板里不用反复查表） */
+const rows = computed(() =>
+  (candidates.value ?? []).map((file) => ({ file, badge: badgeOf(file) })),
 );
 
 function toggle(file: DroppedFile) {
@@ -96,6 +201,12 @@ function close() {
   if (busy.value) return;
   candidates.value = null;
   picked.value = new Set();
+  // 关弹窗就不再关心后台那轮核对了：迟到的结果按路径过滤掉
+  verifyPaths = new Set();
+  verdicts.value = new Map();
+  verifyDone.value = 0;
+  verifyTotal.value = 0;
+  finishVerify();
 }
 
 async function confirmImport() {
@@ -109,8 +220,13 @@ async function confirmImport() {
       mode.value,
     );
     if (report.imported.length) {
+      // 文件名就是工坊 id、内容 sha1 也对得上的那几个，是按工坊 MOD 入库的：
+      // 标题/作者/封面/标签都补齐了，不用重下。这一句得说出来，
+      // 否则用户会奇怪「我明明拖的是本地文件，怎么变成工坊物品了」
+      const asWorkshop = report.recognized?.length ?? 0;
+      const extra = asWorkshop ? `，其中 ${asWorkshop} 个认成工坊物品` : "";
       toast.success(
-        `已导入 ${report.imported.length} 个 VPK${report.mode === "move" ? "（源文件已移走）" : ""}`,
+        `已导入 ${report.imported.length} 个 VPK${extra}${report.mode === "move" ? "（源文件已移走）" : ""}`,
       );
       await refresh();
     }
@@ -152,11 +268,28 @@ async function confirmImport() {
           <div class="head-text">
             <h3>导入 {{ candidates.length }} 个 VPK</h3>
             <p class="faint">
-              导入后放到库根目录，并标记为「本地导入」
+              文件名是工坊 id 的会按工坊物品认一遍（内容对得上就不用重下），其余放进库根目录
             </p>
           </div>
           <button class="icon-close" title="关闭" @click="close"><Icon name="x" :size="14" /></button>
         </header>
+
+        <!-- 弹窗一露头就开始核对，进度明写在这儿：哪些认成工坊物品、核到第几个 -->
+        <div v-if="verifyTotal" class="verify-strip">
+          <div class="verify-line">
+            <span v-if="verifying" class="verify-dot" aria-hidden="true"></span>
+            <span v-if="verifying">正在核对 {{ verifyCurrent }} / {{ verifyTotal }}</span>
+            <span v-else class="verify-done">
+              核对完成 · {{ verifyTotal }} 个文件<template v-if="recognizedCount"
+                >，<b>{{ recognizedCount }}</b> 个认出工坊物品</template
+              >
+            </span>
+          </div>
+          <!-- 核对完了就把进度条撤掉，只留一句结论；留着一条满格色带反倒像分隔线 -->
+          <div v-if="verifying" class="verify-bar">
+            <i :style="{ width: `${verifyPercent}%` }"></i>
+          </div>
+        </div>
 
         <div class="import-list">
           <label class="list-head">
@@ -164,19 +297,27 @@ async function confirmImport() {
             <span>全选</span>
             <span class="faint">{{ pickedFiles.length }} / {{ candidates.length }}</span>
           </label>
-          <label v-for="file in candidates" :key="file.path" class="list-row">
+          <label v-for="row in rows" :key="row.file.path" class="list-row">
             <input
               type="checkbox"
               class="pick"
-              :checked="picked.has(file.path)"
-              @change="toggle(file)"
+              :checked="picked.has(row.file.path)"
+              @change="toggle(row.file)"
             />
             <Icon name="package" :size="14" class="row-icon" />
-            <span class="row-name" :title="file.path">{{ file.fileName }}</span>
-            <span v-if="file.exists" class="row-warn" title="库里已有同名文件，导入时会自动改名">
+            <span class="row-name" :title="row.file.path">{{ row.file.fileName }}</span>
+            <span
+              v-if="row.badge.text"
+              class="row-badge"
+              :class="`rb-${row.badge.cls}`"
+              :title="row.badge.tip"
+            >
+              {{ row.badge.text }}
+            </span>
+            <span v-if="row.file.exists" class="row-warn" title="库里已有同名文件，导入时会自动改名">
               重名
             </span>
-            <span class="row-size">{{ formatBytes(file.size) }}</span>
+            <span class="row-size">{{ formatBytes(row.file.size) }}</span>
           </label>
         </div>
 
@@ -215,11 +356,19 @@ async function confirmImport() {
             <button class="btn" :disabled="busy" @click="close">取消</button>
             <button
               class="btn btn-primary"
-              :disabled="busy || !pickedFiles.length"
+              :disabled="busy || verifying || !pickedFiles.length"
               @click="confirmImport"
             >
               <Icon :name="mode === 'move' ? 'import' : 'copy'" :size="14" />
-              {{ busy ? "导入中…" : mode === "move" ? "移动入库" : "复制入库" }}
+              {{
+                busy
+                  ? "导入中…"
+                  : verifying
+                    ? `核对中 ${verifyDone}/${verifyTotal}…`
+                    : mode === "move"
+                      ? "移动入库"
+                      : "复制入库"
+              }}
             </button>
           </span>
         </footer>
@@ -354,6 +503,107 @@ async function confirmImport() {
 .icon-close:hover {
   color: var(--text);
   background: var(--hover-strong);
+}
+
+/* ---------- 核对进度 ---------- */
+
+.verify-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: -2px 0 10px;
+}
+
+.verify-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.verify-done b {
+  color: var(--ok-text);
+  font-weight: 620;
+}
+
+.verify-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: verify-pulse 1.1s ease-in-out infinite;
+}
+
+.verify-bar {
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.verify-bar i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.24s ease;
+}
+
+@keyframes verify-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+/* 行尾的核对徽标 */
+.row-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  color: var(--text-3);
+  background: var(--fill);
+  white-space: nowrap;
+}
+
+.row-badge.rb-ws {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.row-badge.rb-skip {
+  background: transparent;
+  border-style: dashed;
+}
+
+.row-badge.rb-err {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
+
+.row-badge.rb-checking {
+  animation: verify-fade 1.2s ease-in-out infinite;
+}
+
+@keyframes verify-fade {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
 }
 
 .import-list {
