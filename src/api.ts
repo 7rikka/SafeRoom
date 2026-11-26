@@ -31,6 +31,7 @@ import type {
   GameLocation,
   GroupsFile,
   ImportReport,
+  ImportVerifyUpdate,
   InstallMode,
   InstallProbe,
   InstallResult,
@@ -503,6 +504,21 @@ export async function onDownloadUpdate(
   if (!IS_TAURI) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<DownloadTask>("downloads://update", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅「拖进来就核对」的进度：每核完一个 vpk 推一条，界面按路径归并。
+ * 返回取消订阅函数。
+ */
+export async function onImportVerify(
+  handler: (update: ImportVerifyUpdate) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ImportVerifyUpdate>("import://verify", (event) => {
     handler(event.payload);
   });
   return unlisten;
@@ -1146,6 +1162,12 @@ export const api = {
   importVpks: (libraryId: string | null | undefined, paths: string[], mode: "copy" | "move") =>
     call<ImportReport>("import_vpks", { libraryId: libraryId ?? null, paths, mode }, () =>
       mockApi.importVpks(paths, mode),
+    ),
+
+  /** 弹窗一开就开始核对（结果走 `import://verify` 事件），这里只负责把活儿发出去 */
+  importVerify: (libraryId: string | null | undefined, paths: string[]) =>
+    call<void>("import_verify", { libraryId: libraryId ?? null, paths }, () =>
+      mockApi.importVerify(paths),
     ),
 
   /* ---- MOD 清单 ---- */

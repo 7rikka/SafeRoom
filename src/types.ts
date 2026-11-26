@@ -1759,6 +1759,33 @@ export interface ImportReport {
   errors: string[];
   /** copy / move */
   mode: string;
+  /** 文件名就是工坊 id、且本地 sha1 和工坊直链指纹对得上，按工坊 MOD 入库的那几个 */
+  recognized: RecognizedImport[];
+}
+
+/** 拖入的 vpk 被认成工坊物品的那一条 */
+export interface RecognizedImport {
+  /** 库内相对路径（`<id>/<id>.vpk`） */
+  file: string;
+  workshopId: string;
+  title: string;
+}
+
+/**
+ * 拖进来那一刻的「核对」进度（`import://verify` 载荷）。
+ * 每个文件两条：先 `checking`，再 workshop / plain / skip / error 之一。
+ */
+export interface ImportVerifyUpdate {
+  path: string;
+  verdict: "checking" | "workshop" | "plain" | "skip" | "error";
+  workshopId: string | null;
+  /** 认成工坊物品时的标题，其余为 null */
+  title: string | null;
+  /** 没认成的原因（体积不符 / 指纹不符 / 接口查不到…），给悬浮提示用 */
+  note: string | null;
+  /** 已核完几个；`checking` 时是「前面已核完的」 */
+  done: number;
+  total: number;
 }
 
 /** 另存图片的结果（用户取消时整条为 null） */

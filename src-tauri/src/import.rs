@@ -14,6 +14,10 @@
 
 use std::path::{Path, PathBuf};
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
@@ -43,6 +47,31 @@ pub struct ImportReport {
     pub skipped: Vec<String>,
     pub errors: Vec<String>,
     pub mode: String,
+    /// 按「文件名 = 工坊 id + 内容 sha1 对得上」认出来的那几个
+    pub recognized: Vec<Recognized>,
+}
+
+/// 一个被认成工坊物品的导入结果。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recognized {
+    /// 库内相对路径（`<id>/<id>.vpk`）
+    pub file: String,
+    pub workshop_id: String,
+    pub title: String,
+}
+
+/// 文件名是不是「就是工坊 id」：`3606059466.vpk`。
+///
+/// 只认纯数字主干，而且不认 `3606059466_1.vpk` —— 那是同名文件自动避让出来的
+/// 副本（见 [`unique_target`]），拿它当 id 只会把同一份内容再认一遍。
+/// 位数限制在 6~20 位：`1.vpk`、`2.vpk` 这种短名字多半不是 id，别去接口瞎问。
+pub fn workshop_id_of(file_name: &str) -> Option<String> {
+    let stem = Path::new(file_name).file_stem()?.to_str()?;
+    if !(6..=20).contains(&stem.len()) || !stem.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(stem.to_string())
 }
 
 /// 是 `.vpk` 吗（大小写不敏感）
@@ -217,6 +246,393 @@ pub fn import_into(paths: &[String], mode: ImportMode, mods_dir: &Path) -> Impor
     report
 }
 
+/// 一个 vpk 的「体检」结论。
+#[derive(Debug, Clone)]
+pub enum Verdict {
+    /// 认成功：文件名主干就是工坊 id，内容指纹也对得上
+    Workshop {
+        id: String,
+        item: Box<crate::workshop::WorkshopItem>,
+        sha1: String,
+    },
+    /// 当普通 vpk 平铺导入（名字不是 id / 接口查不到 / 体积或指纹不符）
+    Plain { note: String },
+    /// 不用导：库里已经有这个工坊物品了
+    Skip { note: String },
+    /// 读盘失败之类，得让用户看见
+    Error { note: String },
+}
+
+/// 核对结果的缓存：`(文件, 库目录)` → 结论。
+///
+/// 拖进窗口的那一刻就核对一遍，用户点「入库」时同一批文件会再走一次
+/// [`verify_one`]。不缓存的话，190 MB 的包要被读两遍、同一个 id 要被接口问两遍。
+/// 只留 10 分钟：拖进来当时代理是断的，修好代理再拖一次时不该还拿旧结论。
+struct Cached {
+    size: u64,
+    mtime: u64,
+    at: Instant,
+    verdict: Verdict,
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, Cached>>> = OnceLock::new();
+const CACHE_TTL: Duration = Duration::from_secs(600);
+const CACHE_MAX: usize = 256;
+
+fn cache_slot() -> &'static Mutex<HashMap<String, Cached>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(path: &Path, mods_dir: &Path) -> String {
+    let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    format!(
+        "{}|{}",
+        abs.to_string_lossy().to_ascii_lowercase(),
+        mods_dir.to_string_lossy().to_ascii_lowercase()
+    )
+}
+
+/// 核对一个待导入的 vpk：名字 → 工坊 id → 接口 → 直链指纹 → 本地 sha1。
+///
+/// 判据是**两条都要对上**：
+/// 1. 文件名主干就是工坊 id（`3606059466.vpk`），拿它去问工坊接口；
+/// 2. 本地文件的 sha1 和接口给的直链指纹（`file_url` 里那串 sha1）一致。
+///
+/// 只对上了 id、内容却不是那一份（作者更新过、别人改过包）就不算 —— 按普通本地
+/// 文件导入，别给一个错的来源标签。
+/// 体积先粗筛再算 sha1：几百 MB 的包算一遍要一两秒，体积都不一样就根本没必要读。
+pub fn verify_one(path: &Path, settings: &crate::settings::Settings, mods_dir: &Path) -> Verdict {
+    use crate::l4d2::addons;
+
+    let (size, mtime) = addons::file_stamp(path);
+    let key = cache_key(path, mods_dir);
+    if let Ok(map) = cache_slot().lock() {
+        if let Some(hit) = map.get(&key) {
+            if hit.size == size && hit.mtime == mtime && hit.at.elapsed() < CACHE_TTL {
+                // 缓存靠文件指纹认人，认不出「库里刚装好这一份」。同一批再拖一次时
+                // 得在这里拦一下，否则会把已经装好的 `<id>/<id>.vpk` 又覆盖一遍。
+                if let Verdict::Workshop { id, .. } = &hit.verdict {
+                    if installed_vpk(mods_dir, id).is_some() {
+                        let label = path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(id.as_str());
+                        return Verdict::Skip {
+                            note: format!("{label}（库里已经有 #{id} 了）"),
+                        };
+                    }
+                }
+                return hit.verdict.clone();
+            }
+        }
+    }
+
+    let verdict = check_one(path, settings, mods_dir, size);
+    if matches!(verdict, Verdict::Workshop { .. } | Verdict::Plain { .. }) {
+        if let Ok(mut map) = cache_slot().lock() {
+            if map.len() >= CACHE_MAX {
+                map.clear();
+            }
+            map.insert(
+                key,
+                Cached {
+                    size,
+                    mtime,
+                    at: Instant::now(),
+                    verdict: verdict.clone(),
+                },
+            );
+        }
+    }
+    verdict
+}
+
+fn check_one(
+    path: &Path,
+    settings: &crate::settings::Settings,
+    mods_dir: &Path,
+    size: u64,
+) -> Verdict {
+    use crate::l4d2::addons;
+
+    let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+        return Verdict::Plain {
+            note: "文件名不是有效文本".into(),
+        };
+    };
+    let Some(id) = workshop_id_of(file_name) else {
+        return Verdict::Plain {
+            note: "文件名不是工坊 id".into(),
+        };
+    };
+    if !path.is_file() {
+        return Verdict::Plain {
+            note: "源文件不在了".into(),
+        };
+    }
+    // 库里已经有这个工坊物品：再搬一份只会变成「同一个 id 两个文件夹」
+    if installed_vpk(mods_dir, &id).is_some() {
+        return Verdict::Skip {
+            note: format!("{file_name}（库里已经有 #{id} 了）"),
+        };
+    }
+
+    let item = match crate::workshop::item_meta(&id, settings) {
+        Ok(item) => item,
+        Err(err) => {
+            // id 不存在 / 断网 / 代理挂了：当普通 vpk 导入，别把人挡在门外
+            crate::logs::warn(
+                "import",
+                format!("{file_name} 按工坊 #{id} 解析失败，按本地文件导入：{err}"),
+            );
+            return Verdict::Plain {
+                note: format!("工坊接口查不到 #{id}"),
+            };
+        }
+    };
+    // 直链里那串 sha1 才是这份内容的指纹；接口只给 UGC 数字 id 的不算
+    let Some(expected) = item
+        .file_url
+        .as_deref()
+        .and_then(crate::workshop::url_sha1)
+    else {
+        return Verdict::Plain {
+            note: "工坊没给文件指纹".into(),
+        };
+    };
+    if item.file_size > 0 && item.file_size != size {
+        crate::logs::info(
+            "import",
+            format!(
+                "{file_name} 体积和工坊 #{id} 对不上（本地 {size} / 工坊 {}），按本地文件导入",
+                item.file_size
+            ),
+        );
+        return Verdict::Plain {
+            note: "体积和工坊不一致".into(),
+        };
+    }
+    match addons::file_sha1(path) {
+        Ok(actual) if actual == expected => Verdict::Workshop {
+            id,
+            item: Box::new(item),
+            sha1: actual,
+        },
+        Ok(_) => {
+            crate::logs::info(
+                "import",
+                format!("{file_name} 内容指纹和工坊 #{id} 不一致，按本地文件导入"),
+            );
+            Verdict::Plain {
+                note: "内容指纹和工坊不一致".into(),
+            }
+        }
+        Err(err) => Verdict::Error {
+            note: format!("算 sha1 失败（{err}）"),
+        },
+    }
+}
+
+/// 核对进度事件。载荷按**文件**推，界面按路径归并，最后一条 `done == total` 即收尾。
+pub const VERIFY_EVENT: &str = "import://verify";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyUpdate {
+    pub path: String,
+    /// `checking` / `workshop` / `plain` / `skip` / `error`
+    pub verdict: String,
+    pub workshop_id: Option<String>,
+    pub title: Option<String>,
+    pub note: Option<String>,
+    /// 已完成几个（`checking` 时是「前面已核完的」，界面显示 `done + 1`）
+    pub done: usize,
+    pub total: usize,
+}
+
+fn emit_update(app: &tauri::AppHandle, update: VerifyUpdate) {
+    use tauri::Emitter;
+    let _ = app.emit(VERIFY_EVENT, &update);
+}
+
+fn update_of(raw: &str, verdict: &Verdict, done: usize, total: usize) -> VerifyUpdate {
+    let (kind, id, title, note) = match verdict {
+        Verdict::Workshop { id, item, .. } => (
+            "workshop",
+            Some(id.clone()),
+            Some(item.title.trim().to_string()),
+            None,
+        ),
+        Verdict::Plain { note } => ("plain", None, None, Some(note.clone())),
+        Verdict::Skip { note } => ("skip", None, None, Some(note.clone())),
+        Verdict::Error { note } => ("error", None, None, Some(note.clone())),
+    };
+    VerifyUpdate {
+        path: raw.to_string(),
+        verdict: kind.to_string(),
+        workshop_id: id,
+        title,
+        note,
+        done,
+        total,
+    }
+}
+
+/// 拖进来就开核对：逐个问接口 + 比指纹，进度通过 [`VERIFY_EVENT`] 推给界面。
+///
+/// 放后台线程里跑，界面该弹弹窗该勾勾选，不会被这串网络 + 读盘卡住。
+pub fn verify_in_background(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+    settings: crate::settings::Settings,
+    mods_dir: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let total = paths.len();
+        for (index, raw) in paths.iter().enumerate() {
+            emit_update(
+                &app,
+                VerifyUpdate {
+                    path: raw.clone(),
+                    verdict: "checking".into(),
+                    workshop_id: None,
+                    title: None,
+                    note: None,
+                    done: index,
+                    total,
+                },
+            );
+            let verdict = verify_one(Path::new(raw), &settings, &mods_dir);
+            emit_update(&app, update_of(raw, &verdict, index + 1, total));
+        }
+    });
+}
+
+/// 不该核对的场合（游戏库是平铺的）：直接回「普通文件」，别让界面一直转圈。
+pub fn verify_none(app: &tauri::AppHandle, paths: &[String]) {
+    let total = paths.len();
+    for (index, raw) in paths.iter().enumerate() {
+        let verdict = Verdict::Plain {
+            note: "游戏库是平铺的，不做工坊识别".into(),
+        };
+        emit_update(app, update_of(raw, &verdict, index + 1, total));
+    }
+}
+
+/// 先按工坊物品认一遍，认出来的直接入成「工坊 MOD」；返回没认出来、该走平铺导入的路径。
+///
+/// 结论来自 [`verify_one`]：界面在弹窗打开时已经核对过一次，这里是缓存命中，
+/// 不会再问一遍接口、也不会重算 sha1。
+pub fn adopt_workshop_items(
+    paths: &[String],
+    mode: ImportMode,
+    settings: &crate::settings::Settings,
+    mods_dir: &Path,
+    report: &mut ImportReport,
+) -> Vec<String> {
+    let mut rest: Vec<String> = Vec::new();
+    for raw in paths.iter().take(MAX_FILES) {
+        let src = PathBuf::from(raw);
+        let label = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(raw.as_str())
+            .to_string();
+        match verify_one(&src, settings, mods_dir) {
+            Verdict::Workshop { id, item, sha1 } => {
+                match install_as_workshop(&src, &id, &item, &sha1, mode, settings, mods_dir) {
+                    Ok(rel) => {
+                        crate::logs::info(
+                            "import",
+                            format!(
+                                "{label} 认成工坊 #{id}「{}」，不用重下",
+                                item.title.trim()
+                            ),
+                        );
+                        report.imported.push(rel.clone());
+                        report.recognized.push(Recognized {
+                            file: rel,
+                            workshop_id: id,
+                            title: item.title.trim().to_string(),
+                        });
+                    }
+                    Err(err) => report.errors.push(format!("{label}: {err}")),
+                }
+            }
+            Verdict::Plain { .. } => rest.push(raw.clone()),
+            Verdict::Skip { note } => report.skipped.push(note),
+            Verdict::Error { note } => report.errors.push(format!("{label}: {note}")),
+        }
+    }
+    rest
+}
+
+/// 库内这个工坊 id 已经装好的那份 vpk（`<id>/<id>.vpk`，也认别的文件名）。
+fn installed_vpk(mods_dir: &Path, id: &str) -> Option<PathBuf> {
+    let dir = mods_dir.join(id);
+    let entries = std::fs::read_dir(&dir).ok()?;
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_file() && is_vpk(p))
+}
+
+/// 把一份「内容确认过是工坊物品」的 vpk 按工坊 MOD 的布局入库：
+/// `<mods>/<id>/<id>.vpk` + 封面 `<id>.<ext>` + `meta.json`（标题/作者/简介/标签/
+/// 订阅数/直链指纹全补上，跟下载下来的那份长得一样，只是没走网络）。
+fn install_as_workshop(
+    src: &Path,
+    id: &str,
+    item: &crate::workshop::WorkshopItem,
+    sha1: &str,
+    mode: ImportMode,
+    settings: &crate::settings::Settings,
+    mods_dir: &Path,
+) -> AppResult<String> {
+    use crate::l4d2::addons;
+
+    let dir = mods_dir.join(id);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| AppError::other(format!("建目录失败（{}）：{e}", dir.display())))?;
+    let target = dir.join(format!("{id}.vpk"));
+    match mode {
+        ImportMode::Copy => {
+            std::fs::copy(src, &target)
+                .map_err(|e| AppError::other(format!("复制失败（{}）：{e}", target.display())))?;
+        }
+        ImportMode::Move => {
+            move_file(src, &target)
+                .map_err(|e| AppError::other(format!("移动失败（{}）：{e}", target.display())))?;
+        }
+    }
+
+    // 封面：工坊缩略图存一份到 MOD 旁边，跟下载路径同一个命名（`<id>.<ext>`）
+    let cover = item
+        .preview_url
+        .as_deref()
+        .and_then(|url| crate::workshop::save_cover(settings, url, &dir, id, false).ok())
+        .flatten();
+
+    let mut meta = addons::FolderMeta {
+        workshop_id: Some(id.to_string()),
+        title: Some(item.title.trim().to_string()).filter(|t| !t.is_empty()),
+        cover: cover.clone(),
+        added_at: Some(crate::l4d2::addons::now_millis()),
+        source_url: Some(format!(
+            "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
+        )),
+        ..Default::default()
+    };
+    // 作者 / 中文标题 / 简介 / 标签 / 体积 / 直链 / 订阅收藏浏览数，接口给什么补什么
+    meta.fill_workshop(item);
+    let (size, mtime) = addons::file_stamp(&target);
+    meta.sha1 = Some(sha1.to_string());
+    meta.sha1_size = Some(size);
+    meta.sha1_mtime = Some(mtime);
+    addons::write_folder_meta(&target, &meta)?;
+    Ok(format!("{id}/{id}.vpk"))
+}
+
 /// 优先 rename（同卷瞬间完成），跨卷时退回复制 + 删源文件。
 fn move_file(src: &Path, target: &Path) -> std::io::Result<()> {
     match std::fs::rename(src, target) {
@@ -290,6 +706,21 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn only_plain_digit_names_count_as_workshop_ids() {
+        assert_eq!(
+            workshop_id_of("3606059466.vpk").as_deref(),
+            Some("3606059466")
+        );
+        // 同名避让出来的副本不认：它是同一份内容的第 2 份，不是另一个 id
+        assert_eq!(workshop_id_of("3606059466_1.vpk"), None);
+        // 太短的别去接口瞎问
+        assert_eq!(workshop_id_of("123.vpk"), None);
+        // 有字母就不是 id
+        assert_eq!(workshop_id_of("my_mod.vpk"), None);
+        assert_eq!(workshop_id_of("3606059466a.vpk"), None);
     }
 
     #[test]

@@ -346,6 +346,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mods_check_updates,
             commands::mod_update_download,
             commands::import_probe,
+            commands::import_verify,
             commands::import_vpks,
             commands::list_create,
             commands::list_rename,

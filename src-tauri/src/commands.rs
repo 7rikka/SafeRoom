@@ -3196,6 +3196,30 @@ pub fn import_probe(
     import::probe(&paths, &ctx.mods_dir)
 }
 
+/// 弹窗一露头就开始核对拖进来的那批 vpk：文件名主干是不是工坊 id、内容对不对得上。
+///
+/// 不在这里等结果：一个 190 MB 的包要问接口 + 读盘算 sha1，跑完才返回的话
+/// 界面就卡在「调用中」。改成起线程，结论按文件通过 `import://verify` 推给界面，
+/// 顺带把结论缓存下来给真正的入库用 —— 用户点「复制入库」时不必再核一遍。
+#[tauri::command]
+pub fn import_verify(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    paths: Vec<String>,
+) -> AppResult<()> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    if ctx.is_game() {
+        // 游戏库是平铺的：所有 vpk 都在 addons 根目录，建 `<id>/` 子目录游戏不扫，
+        // 那边不做工坊识别，直接回「普通文件」让界面收尾。
+        import::verify_none(&app, &paths);
+        return Ok(());
+    }
+    import::verify_in_background(app, paths, settings, ctx.mods_dir.clone());
+    Ok(())
+}
+
 /// 真正把选中的文件搬进库根目录，并打上「本地导入」标签。
 #[tauri::command]
 pub fn import_vpks(
@@ -3213,7 +3237,24 @@ pub fn import_vpks(
         logs::warn("import", "库里有下载任务在进行，导入仍继续（目标文件名带后缀避让）");
     }
 
-    let report = import::import_into(&paths, picking, &ctx.mods_dir);
+    // 文件名就是工坊 id 的（`3606059466.vpk`）先按工坊物品认一遍：
+    // 拿 id 去问接口、算本地 sha1 和直链指纹比，对上了就以工坊 MOD 的身份入库
+    // （文件夹 + 封面 + meta.json 一次补齐，不用重下）。没对上的照旧平铺导入。
+    let mut report = import::ImportReport {
+        mode: picking.as_str().to_string(),
+        ..import::ImportReport::default()
+    };
+    let rest = if ctx.is_game() {
+        // 游戏库是平铺的：所有 vpk 都在 addons 根目录，建 `<id>/` 子目录游戏根本不扫。
+        // 那边不做工坊识别，照旧平铺导入。
+        paths.clone()
+    } else {
+        import::adopt_workshop_items(&paths, picking, &settings, &ctx.mods_dir, &mut report)
+    };
+    let flat = import::import_into(&rest, picking, &ctx.mods_dir);
+    report.imported.extend(flat.imported);
+    report.skipped.extend(flat.skipped);
+    report.errors.extend(flat.errors);
 
     // 库级只存加载顺序了：导入的标记不再落盘。列表靠「有没有工坊 id /
     // addoninfo 来源」区分是不是本地文件，`IMPORT_TAG` 只留给老数据。
@@ -3221,9 +3262,10 @@ pub fn import_vpks(
     logs::cmd(
         "import",
         format!(
-            "导入 {} 个 VPK（{}，跳过 {}，失败 {}）",
+            "导入 {} 个 VPK（{}，认成工坊物品 {} 个，跳过 {}，失败 {}）",
             report.imported.len(),
             report.mode,
+            report.recognized.len(),
             report.skipped.len(),
             report.errors.len()
         ),

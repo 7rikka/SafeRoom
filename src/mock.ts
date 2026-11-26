@@ -1083,7 +1083,13 @@ export const mockApi = {
       skipped: [],
       errors: [],
       mode,
+      recognized: [],
     };
+  },
+
+  /** 演示模式没有后端事件，核对直接当「不用核」处理 */
+  async importVerify(_paths: string[]): Promise<void> {
+    await delay(40);
   },
 
   async checkUpdates(_files?: string[] | null): Promise<ModUpdate[]> {
