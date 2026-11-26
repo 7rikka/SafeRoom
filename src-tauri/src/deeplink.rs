@@ -451,7 +451,12 @@ fn accept_item(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> 
     finish(app, notice)
 }
 
-/// 合集深链：每个子项各入一条队，详情（标题/封面）已经拿到了，不用再补。
+/// 合集深链：整包入队，队列里只多**一条合集任务**。
+///
+/// 以前是每个子项各入一条队，界面上一堆散任务、看不出它们是一套；
+/// 分包地图漏了哪个 Part 也发现不了。现在和「下整个合集」按钮走同一条路
+/// （`downloads::enqueue_group`）：一条任务带 N 个文件，库里已有的那几件
+/// 直接标完成，只补缺的。
 fn accept_collection(
     app: &AppHandle,
     collection: &crate::workshop::WorkshopCollection,
@@ -478,43 +483,52 @@ fn accept_collection(
         );
     }
 
-    let mut added = 0usize;
-    let mut reused = 0usize;
-    let mut last_error: Option<String> = None;
-    for item in &collection.items {
-        match crate::downloads::quick_add(
-            app,
-            &item.id,
-            None,
-            Some(item.title.clone()),
-            item.preview_url.clone(),
-            // 合集里每一项都有自己的 file_url，但合集接口不返回，这里仍按 id 解析
-            None,
-        ) {
-            Ok(outcome) if outcome.created => added += 1,
-            Ok(_) => reused += 1,
-            Err(e) => last_error = Some(e.to_string()),
-        }
-    }
+    // 和工坊页「下整个合集」同名：中文名优先，和下载列表、落库后的合集名对得上
+    let name = collection
+        .cn_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(collection.title.trim())
+        .to_string();
+    let count = collection.items.len();
+    let items: Vec<crate::downloads::GroupItem> = collection
+        .items
+        .iter()
+        .map(|item| crate::downloads::GroupItem {
+            workshop_id: item.id.clone(),
+            title: item.title.clone(),
+            thumb: item.preview_url.clone(),
+            bytes_total: item.file_size,
+        })
+        .collect();
 
-    let notice = DeeplinkNotice {
-        workshop_id: collection.id.clone(),
-        ok: added > 0 || reused > 0,
-        title: Some(format!(
-            "合集「{}」：{}/{} 个物品{}",
-            collection.title,
-            added,
-            collection.items.len(),
-            // 重复点同一个合集时，全都在队列里了，得说清楚不是失败
-            if reused > 0 {
-                format!("（{reused} 个已在队列中）")
+    let notice = match crate::downloads::enqueue_group(
+        app,
+        &name,
+        Some(collection.id.as_str()),
+        None,
+        collection.preview_url.as_deref(),
+        items,
+    ) {
+        Ok(outcome) => DeeplinkNotice {
+            workshop_id: collection.id.clone(),
+            ok: true,
+            title: Some(if outcome.created {
+                format!("合集「{name}」已加入下载队列（{count} 个文件）")
             } else {
-                String::new()
-            }
-        )),
-        error: if added + reused > 0 { None } else { last_error },
-        // 一条都没新建（全在队列里）才算重复；部分新增的仍按「新增」提示
-        duplicate: added == 0 && reused > 0,
+                format!("合集「{name}」已经在下载队列里了")
+            }),
+            error: None,
+            duplicate: !outcome.created,
+        },
+        Err(e) => DeeplinkNotice {
+            workshop_id: collection.id.clone(),
+            ok: false,
+            title: Some(format!("合集「{name}」")),
+            error: Some(e.to_string()),
+            duplicate: false,
+        },
     };
     finish(app, notice)
 }
