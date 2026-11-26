@@ -5,6 +5,7 @@ import SlideThumb from "@/components/SlideThumb.vue";
 import type { IconName } from "@/components/icon-paths";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
+import type { EgressMode } from "@/composables/useLibrary";
 import { useVerify } from "@/composables/useVerify";
 import { ask } from "@/composables/useConfirm";
 import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
@@ -34,42 +35,99 @@ const {
   remove,
   clearFinished,
 } = useDownloads();
-const { openAddonsDir, activeLibrary, downloadViaProxy, proxy, setDownloadProxy, downloadStrategy } =
-  useLibrary();
+const {
+  openAddonsDir,
+  activeLibrary,
+  proxy,
+  egressMode,
+  setEgress,
+  downloadStrategy,
+} = useLibrary();
 
 /**
- * 下载方式（直连 / 代理）。
+ * 下载出口（直连 / 代理 / IP 优选）。
  *
- * 这就是设置页那个 `download_via_proxy`，只是把它挪到最常用的地方：想换出口的人
- * 通常在下载页看着速度发愁，不该再切到设置里翻两屏。
+ * 就是设置页那两项开关，只是挪到最常用的地方：想换出口的人通常在下载页看着速度
+ * 发愁，不该再切到设置里翻两屏。三档一次只有一个成立（代理和优选互斥：走代理时
+ * resolver 看到的是代理主机，钉 IP 不生效）。
  *
- * 「立即生效」的边界：后端在每条任务真正开始连 CDN 时才读一次这个开关，所以
- * 排队中的、以及合集任务里还没开始的那些文件马上按新方式走；已经连上的那条不会
- * 半路换出口（换就得断掉重下），要按「重试」才会用新设置。
+ * 「立即生效」的边界：后端下载线程每取一块前都会看一眼当前出口，所以正在下载的、
+ * 排队中的、合集里还没开始的那些文件都会按新方式走——不用暂停再开始。
  */
 const savingEgress = ref(false);
 
 /**
- * 两种方式的真实含义（后端 `download_proxy()` 的逻辑）：
- * 直连 = 一个代理都不套，连 Windows 系统代理也不看；代理 = 填了地址就用填的，
- * 没填就跟着 Windows 系统代理走（Clash / v2rayN 开「系统代理」时就是这条路）。
+ * 三种走法的真实含义（后端 `download_proxy()` / `cdn_ip::pool()` 的逻辑）：
+ *
+ * * 直连 —— 一个代理都不套，连 Windows 系统代理也不看，按系统 DNS 解析；
+ * * 代理 —— 填了地址就用填的，没填就跟着 Windows 系统代理走（Clash / v2rayN
+ *   开「系统代理」时就是这条路）；
+ * * IP 优选 —— 不套代理，把 `cdn.steamusercontent.com` 钉到本机测速最快的节点。
  */
 const egressNote = computed(() => {
-  if (!downloadViaProxy.value) return "直连：不套任何代理，也不看 Windows 系统代理";
-  if (proxy.value) return `代理：${proxy.value}`;
-  return "代理：还没填地址，跟着 Windows 系统代理走";
+  if (egressMode.value === "cdn") return "IP 优选：钉住测速最快的 CDN 节点，不套代理";
+  if (egressMode.value === "proxy") {
+    return proxy.value ? `代理：${proxy.value}` : "代理：还没填地址，跟着 Windows 系统代理走";
+  }
+  return "直连：不套任何代理，也不看 Windows 系统代理";
 });
 
-async function onEgress(mode: "direct" | "proxy") {
-  const want = mode === "proxy";
-  if (want === downloadViaProxy.value) return;
+async function onEgress(mode: EgressMode) {
+  if (mode === egressMode.value) return;
   savingEgress.value = true;
   try {
-    // setDownloadProxy 自己会 toast 结果，这里不再补一条
-    await setDownloadProxy(want);
+    // setEgress 自己会 toast 结果，这里不再补一条
+    await setEgress(mode);
   } finally {
     savingEgress.value = false;
   }
+}
+
+/**
+ * 任务卡上的出口徽标（直连 / 代理 / IP 优选）。
+ *
+ * 优先级：真的钉过节点 → 真的走过代理 → 按当前开关给出「预告」。
+ * 最后一档是给还没连网的任务（排队中 / 暂停）用的：用户刚把开关拨到 IP 优选，
+ * 卡片却一律写着「直连」，会以为没生效。已经下完的历史按当时留下的痕迹说。
+ */
+function egressChip(task: DownloadTask): { cls: string; text: string; title: string } {
+  // 合集壳只说「IP 优选」，不报具体节点：合集里几个文件各自钉的节点常常不是同一个，
+  // 卡片上写某个 IP 反而像「全都走这个节点」。要看具体节点，展开子项那一行有。
+  const isGroup = !task.parent && task.items.length > 0;
+  if (task.cdnIp) {
+    if (isGroup) {
+      return {
+        cls: "cdn",
+        text: "IP 优选",
+        title: `这个合集走 IP 优选：${task.items.length} 个文件各自钉在测速最快的节点上，展开可以看每个文件的节点`,
+      };
+    }
+    return {
+      cls: "cdn",
+      text: `节点 ${task.cdnGeo ? `${task.cdnGeo} · ` : ""}${task.cdnIp}`,
+      title: `这条任务钉在 CDN 节点 ${task.cdnIp}（IP 优选）`,
+    };
+  }
+  const pending = task.status === "queued" || task.status === "paused";
+  if (task.proxy) {
+    return {
+      cls: "proxy",
+      text: "代理",
+      title: `${pending ? "轮到这条任务时会经代理下载" : "这条任务经代理下载"}：${task.proxy}`,
+    };
+  }
+  if (pending && egressMode.value === "cdn") {
+    return {
+      cls: "cdn",
+      text: "IP 优选",
+      title: "轮到这条任务时钉最快的 CDN 节点（IP 优选）",
+    };
+  }
+  return {
+    cls: "direct",
+    text: "直连",
+    title: pending ? "轮到这条任务时直连（不走代理）" : "这条任务不走代理，直接连 Steam 下载",
+  };
 }
 
 /**
@@ -289,6 +347,45 @@ const childByKey = computed(() => {
 
 function childOf(item: DownloadItem): DownloadTask | null {
   return item.taskKey ? (childByKey.value.get(item.taskKey) ?? null) : null;
+}
+
+/**
+ * 子项这一行的出口徽标（代理 / 直连 / 优选节点）。
+ *
+ * 出口只有子任务身上才有（合集壳自己不联网），跟单件下载的卡片是同一套语义：
+ * 用户在合集里展开「看每个文件」看到的「代理」，和单独下一条时看到的那枚徽标
+ * 必须是同一个意思，否则「这条到底走哪条路」还是得靠猜。
+ *
+ * 库里已有、直接跳过的文件没有子任务，这里不返回内容，模板不挂徽标——
+ * 没发生过下载，标个「直连」反而是假信息。
+ */
+function itemEgress(item: DownloadItem): { cls: string; text: string; title: string } | null {
+  const child = childOf(item);
+  if (!child) return null;
+  if (child.cdnIp) {
+    return {
+      cls: "cdn",
+      text: `节点 ${child.cdnGeo ? `${child.cdnGeo} · ` : ""}${child.cdnIp}`,
+      title: `这个文件钉在 CDN 节点 ${child.cdnIp}（节点优选）`,
+    };
+  }
+  if (child.proxy) {
+    const pending = child.status === "queued" || child.status === "paused";
+    return {
+      cls: "proxy",
+      text: "代理",
+      title: `${pending ? "轮到这个文件时会经代理下载" : "这个文件经代理下载"}：${child.proxy}`,
+    };
+  }
+  const pending = child.status === "queued" || child.status === "paused";
+  if (pending && egressMode.value === "cdn") {
+    return {
+      cls: "cdn",
+      text: "IP 优选",
+      title: "轮到这个文件时钉最快的 CDN 节点（IP 优选）",
+    };
+  }
+  return { cls: "direct", text: "直连", title: "这个文件不走代理，直接连 Steam 下载" };
 }
 
 /**
@@ -752,12 +849,12 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
         <div
           class="seg egress"
           :class="{ busy: savingEgress }"
-          :title="`下载方式 · ${egressNote}（切换后下一条开始连的任务立即按新方式走）`"
+          :title="`下载出口 · ${egressNote}（排队中的和正在下载的任务都会按新方式走）`"
         >
           <SlideThumb />
           <button
             class="seg-btn"
-            :class="{ active: !downloadViaProxy }"
+            :class="{ active: egressMode === 'direct' }"
             :disabled="savingEgress"
             title="不走代理，直接连 Steam CDN"
             @click="onEgress('direct')"
@@ -766,12 +863,21 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
           </button>
           <button
             class="seg-btn"
-            :class="{ active: downloadViaProxy }"
+            :class="{ active: egressMode === 'proxy' }"
             :disabled="savingEgress"
             title="走「设置 → 网络代理」里那份配置"
             @click="onEgress('proxy')"
           >
             代理
+          </button>
+          <button
+            class="seg-btn"
+            :class="{ active: egressMode === 'cdn' }"
+            :disabled="savingEgress"
+            title="不套代理，钉住测速最快的 CDN 节点"
+            @click="onEgress('cdn')"
+          >
+            IP 优选
           </button>
         </div>
         <span class="head-sep" />
@@ -981,19 +1087,17 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
               <span
                 v-if="task.cdnIp"
                 class="chip cdn"
-                :title="`这条任务钉在 CDN 节点 ${task.cdnIp}${task.cdnGeo ? `（${task.cdnGeo}）` : ''}（节点优选）`"
+                :title="egressChip(task).title"
               >
                 节点 {{ task.cdnGeo ? `${task.cdnGeo} · ` : "" }}{{ task.cdnIp }}
               </span>
               <span
-                v-else-if="task.proxy"
-                class="chip proxy"
-                :title="`这条任务经代理下载：${task.proxy}`"
+                v-else
+                class="chip"
+                :class="egressChip(task).cls"
+                :title="egressChip(task).title"
               >
-                代理
-              </span>
-              <span v-else class="chip direct" title="这条任务不走代理，直接连 Steam 下载">
-                直连
+                {{ egressChip(task).text }}
               </span>
               <template v-if="task.items.length">
                 <span class="chip group" title="合集：这几个文件合起来才算一个 MOD">
@@ -1089,6 +1193,15 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
                   {{ itemStateText(itemStatus(item)) }}
                 </span>
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
+                <!-- 出口徽标跟单件任务同一套：代理 / 直连 / 优选节点 -->
+                <span
+                  v-if="itemEgress(item)"
+                  class="chip gi-chip"
+                  :class="itemEgress(item)!.cls"
+                  :title="itemEgress(item)!.title"
+                >
+                  {{ itemEgress(item)!.text }}
+                </span>
                 <span
                   class="gi-track"
                   :class="{ segmented: itemLanes(item).length }"
@@ -1171,19 +1284,17 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
               <span
                 v-if="task.cdnIp"
                 class="chip cdn"
-                :title="`这条任务钉在 CDN 节点 ${task.cdnIp}${task.cdnGeo ? `（${task.cdnGeo}）` : ''}（节点优选）`"
+                :title="egressChip(task).title"
               >
                 节点 {{ task.cdnGeo ? `${task.cdnGeo} · ` : "" }}{{ task.cdnIp }}
               </span>
               <span
-                v-else-if="task.proxy"
-                class="chip proxy"
-                :title="`这条任务经代理下载：${task.proxy}`"
+                v-else
+                class="chip"
+                :class="egressChip(task).cls"
+                :title="egressChip(task).title"
               >
-                代理
-              </span>
-              <span v-else class="chip direct" title="这条任务不走代理，直接连 Steam 下载">
-                直连
+                {{ egressChip(task).text }}
               </span>
               <span v-if="task.items.length" class="chip group">
                 合集 · {{ task.items.length }} 个文件
@@ -1265,6 +1376,15 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
                   {{ itemStateText(itemStatus(item)) }}
                 </span>
                 <span class="gi-title" :title="item.title">{{ item.title }}</span>
+                <!-- 出口徽标跟单件任务同一套：代理 / 直连 / 优选节点 -->
+                <span
+                  v-if="itemEgress(item)"
+                  class="chip gi-chip"
+                  :class="itemEgress(item)!.cls"
+                  :title="itemEgress(item)!.title"
+                >
+                  {{ itemEgress(item)!.text }}
+                </span>
                 <span
                   class="gi-track"
                   :class="{ segmented: itemLanes(item).length }"
@@ -1605,6 +1725,10 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
 .thumb {
   position: relative;
   flex: 0 0 auto;
+  /* 贴着卡片上沿，和标题同一行起头。
+     合集任务展开文件列表后卡片能长到 300px 高，跟着 .task 的 align-items:center
+     居中，封面就会漂到卡片腰上，看着像一块脱队的东西。 */
+  align-self: flex-start;
   width: 64px;
   height: 64px;
   border-radius: 9px;
@@ -1803,6 +1927,17 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
 
 .gi.error .gi-title {
   color: var(--danger-text);
+}
+
+/* 子项行里的出口徽标：跟任务卡上那套同形同色，只把尺寸收小一圈——
+   24px 的行高塞不下 22px 的标准 chip，会把标题挤成省略号 */
+.gi-chip {
+  flex: none;
+  height: 15px;
+  padding: 0 5px;
+  gap: 0;
+  font-size: 9px;
+  letter-spacing: 0.3px;
 }
 
 /* 细进度条：只做「大概走到哪」的提示，精确数字在旁边 */

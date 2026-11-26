@@ -116,6 +116,18 @@ fn default_update_url() -> String {
     crate::update::DEFAULT_UPDATE_URL.to_string()
 }
 
+fn default_page_motion() -> String {
+    DEFAULT_PAGE_MOTION.to_string()
+}
+
+fn default_page_motion_ms() -> u32 {
+    DEFAULT_PAGE_MOTION_MS
+}
+
+fn default_page_motion_ease() -> String {
+    DEFAULT_PAGE_MOTION_EASE.to_string()
+}
+
 /// 把用户输入的快捷键收敛成统一写法（`Ctrl+Shift+F12`）。
 ///
 /// 为什么存字符串而不是枚举：前端录制出来的组合太杂（F1..F12 加几个修饰键，
@@ -389,6 +401,18 @@ pub struct Settings {
     /// 纯诊断开关：它自己每 250ms 才结算一次，开销可以忽略；但会跟着截图、
     /// 录屏一起被拍进去，平时没必要一直挂着，所以默认关。
     pub show_fps: bool,
+    /// 切页动画效果：`parallax` / `rise` / `scale` / `blur` / `wipe`
+    ///
+    /// 存 String 不存 enum：枚举反序列化失败会让整份配置落回默认，
+    /// 手改坏一个字段不该把库列表一起清掉。非法值在 `sanitize` 里回落默认。
+    #[serde(default = "default_page_motion")]
+    pub page_motion: String,
+    /// 切页动画时长（毫秒）。只影响新页那一段，旧页一直是当场隐藏。
+    #[serde(default = "default_page_motion_ms")]
+    pub page_motion_ms: u32,
+    /// 切页动画缓动：`standard` / `soft` / `decel` / `spring`
+    #[serde(default = "default_page_motion_ease")]
+    pub page_motion_ease: String,
     /// 启动后是否自动给「缺标题/标签」的工坊 MOD 补一遍工坊数据。
     ///
     /// 补一条要打两三次网络（物品接口 + 工坊网页 + 可能的作者 XML），
@@ -457,6 +481,9 @@ impl Default for Settings {
             favorite_servers: Vec::new(),
             debug_mode: false,
             show_fps: false,
+            page_motion: DEFAULT_PAGE_MOTION.to_string(),
+            page_motion_ms: DEFAULT_PAGE_MOTION_MS,
+            page_motion_ease: DEFAULT_PAGE_MOTION_EASE.to_string(),
             auto_backfill_titles: true,
             debug_shortcut: default_debug_shortcut(),
             update_channel: default_update_channel(),
@@ -472,6 +499,23 @@ impl Default for Settings {
 /// 单连接限速和握手开销略微变慢，所以默认 4。
 pub const DEFAULT_DOWNLOAD_THREADS: u32 = 4;
 pub const MAX_DOWNLOAD_THREADS: u32 = 16;
+
+/// 切页动画的可选效果。取值同时也是前端 `data-page-motion` 的属性值，
+/// 所以两边拼错一个字母就是「动画不播」，改动时记得一起改。
+///
+/// - `parallax` 视差推进：新页从侧面推进，纵向不动
+/// - `rise` 上浮淡入：12px 往上浮，最轻
+/// - `scale` 缩放落定：0.982 → 1，像一张纸落到桌上（默认）
+/// - `blur` 模糊消散：从 10px 模糊里对出来，质感强但每帧重绘
+/// - `wipe` 遮罩擦入：clip-path 从左往右摆出来
+pub const PAGE_MOTION_EFFECTS: [&str; 5] = ["parallax", "rise", "scale", "blur", "wipe"];
+pub const DEFAULT_PAGE_MOTION: &str = "scale";
+pub const DEFAULT_PAGE_MOTION_MS: u32 = 260;
+/// 时长是连续量，手改配置时夹到边界就行（不像块大小那样有固定档位）
+pub const PAGE_MOTION_MS_MIN: u32 = 100;
+pub const PAGE_MOTION_MS_MAX: u32 = 600;
+pub const PAGE_MOTION_EASES: [&str; 4] = ["standard", "soft", "decel", "spring"];
+pub const DEFAULT_PAGE_MOTION_EASE: &str = "standard";
 
 /// 分片策略默认值：小块队列。
 ///
@@ -555,6 +599,17 @@ impl Settings {
             .download_cdn_ip
             .as_deref()
             .and_then(crate::cdn_ip::normalize_ip);
+
+        // 切页动画：效果和缓动是白名单（认不出来回落默认），时长是连续量（夹到边界）
+        if !PAGE_MOTION_EFFECTS.contains(&self.page_motion.as_str()) {
+            self.page_motion = DEFAULT_PAGE_MOTION.to_string();
+        }
+        if !PAGE_MOTION_EASES.contains(&self.page_motion_ease.as_str()) {
+            self.page_motion_ease = DEFAULT_PAGE_MOTION_EASE.to_string();
+        }
+        self.page_motion_ms = self
+            .page_motion_ms
+            .clamp(PAGE_MOTION_MS_MIN, PAGE_MOTION_MS_MAX);
     }
 
     pub fn save(&self, path: &Path) -> AppResult<()> {

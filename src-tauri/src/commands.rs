@@ -2219,6 +2219,12 @@ pub fn download_cancel(app: AppHandle, state: State<'_, AppState>, key: String) 
 pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
     let ok = state.downloads.retry(&key);
     if ok {
+        // 重试清掉了上一轮的出口标记，这里立刻按当前设置补回去：卡片不用等到
+        // worker 取到它才从「直连」跳成「代理」
+        if let Ok(settings) = state.settings() {
+            let egress = workshop::download_proxy(&settings);
+            state.downloads.mark_egress(&key, egress.as_deref());
+        }
         // 重试的若是合集内子项，父合集任务此刻刚被拉回 grouping —— 一起广播，
         // 否则界面要等这个子任务第一次进度回调才会把它从「已完成」挪回「进行中」
         let all = state.downloads.list();
@@ -2238,9 +2244,9 @@ pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -
 pub fn download_pause(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
     let ok = state.downloads.pause(&key);
     if ok {
-        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
-            let _ = app.emit(downloads::EVENT, &task);
-        }
+        // 合集任务是级联暂停的：子任务的状态、以及父任务汇总的 items 都变了，
+        // 只推父任务那一条的话，展开列表里还挂着「排队」。
+        emit_all_tasks(&app, &state);
     }
     Ok(ok)
 }
@@ -2250,9 +2256,8 @@ pub fn download_pause(app: AppHandle, state: State<'_, AppState>, key: String) -
 pub fn download_resume(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {
     let ok = state.downloads.resume(&key);
     if ok {
-        if let Some(task) = state.downloads.list().into_iter().find(|t| t.key == key) {
-            let _ = app.emit(downloads::EVENT, &task);
-        }
+        // 同 pause：合集是级联恢复的，子任务也刚从 paused 回到 queued
+        emit_all_tasks(&app, &state);
         downloads::ensure_worker(&app);
     }
     Ok(ok)
@@ -2358,9 +2363,16 @@ pub fn download_verify_set(state: State<'_, AppState>, enabled: bool) -> AppResu
 /// 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理）。
 ///
 /// 只影响拉文件那一段：解析直链、读物品信息仍然按「网络代理」里那份配置走。
+///
+/// 排队中 / 已暂停的任务还没连网，顺手把卡片上的出口标记改成新值——用户在这一页
+/// 拨开关，看到的就是「接下来会怎么走」；真正发请求仍然等轮到它们时再读一次设置。
 #[tauri::command]
-pub fn download_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
-    state.mutate_settings(|s| s.download_via_proxy = enabled)?;
+pub fn download_proxy_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    let settings = state.mutate_settings(|s| s.download_via_proxy = enabled)?;
     logs::cmd(
         "settings",
         if enabled {
@@ -2369,7 +2381,61 @@ pub fn download_proxy_set(state: State<'_, AppState>, enabled: bool) -> AppResul
             "下载改为直连（不走代理）"
         },
     );
+    let egress = workshop::download_proxy(&settings);
+    for task in state.downloads.refresh_pending_egress(egress.as_deref()) {
+        downloads::emit_task(&app, &task);
+    }
     Ok(enabled)
+}
+
+/// 下载出口三选一：直连 / 代理 / IP 优选。
+///
+/// 以前是两个独立开关（「下载时使用代理」+「CDN 节点优选」），互斥关系只写在说明
+/// 文字里，界面上能同时打开——于是「我明明开了优选」和「怎么还在走代理」轮流出现。
+/// 三档一次只有一个成立：这里一次写两个字段，不会停在中间态。
+///
+/// 正在下载的任务也会换：下载线程每取一块前看一眼全局出口（见 `egress` 模块），
+/// 变了就重建连接，不用整轮重来，也不用用户手动暂停再开始。
+#[tauri::command]
+pub fn download_egress_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> AppResult<String> {
+    let (via_proxy, optimize) = match mode.as_str() {
+        "direct" => (false, false),
+        "proxy" => (true, false),
+        "cdn" => (false, true),
+        other => {
+            return Err(AppError::other(format!("未知的下载出口：{other}")));
+        }
+    };
+    let settings = state.mutate_settings(|s| {
+        s.download_via_proxy = via_proxy;
+        s.download_cdn_optimize = optimize;
+    })?;
+    logs::cmd(
+        "settings",
+        match mode.as_str() {
+            "proxy" => "下载出口：代理",
+            "cdn" => "下载出口：IP 优选",
+            _ => "下载出口：直连",
+        },
+    );
+    // 优选要先把池子建起来（缓存为空就顺手测一轮），否则线程切过去也没有节点可用；
+    // 离开优选就把池清掉，免得还拿着旧节点
+    if optimize {
+        crate::cdn_ip::pool(&settings);
+        crate::cdn_ip::start_if_stale(&app);
+    } else {
+        crate::cdn_ip::drop_pool();
+    }
+    // 排队 / 暂停的任务还没连网：先把卡片上的徽标改成新出口
+    let egress = workshop::download_proxy(&settings);
+    for task in state.downloads.refresh_pending_egress(egress.as_deref()) {
+        downloads::emit_task(&app, &task);
+    }
+    Ok(mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -2400,6 +2466,12 @@ pub fn cdn_optimize_set(
         crate::cdn_ip::start_if_stale(&app);
     } else {
         crate::cdn_ip::drop_pool();
+    }
+    // 关掉优选后排队任务的「节点」徽标已经不作数了：清掉，让卡片落回直连 / 代理
+    let settings = state.settings()?;
+    let egress = workshop::download_proxy(&settings);
+    for task in state.downloads.refresh_pending_egress(egress.as_deref()) {
+        downloads::emit_task(&app, &task);
     }
     Ok(enabled)
 }
@@ -5746,51 +5818,68 @@ pub fn launch_options_set(state: State<'_, AppState>, options: String) -> AppRes
     Ok(saved)
 }
 
+/// 把「启动选项」写进 Steam 账号配置（`localconfig.vdf`）。
+///
+/// 和 `launch_options_set` 不是一回事：那个只改本应用自己的设置文件，
+/// 这个改的是 Steam 里那份，Effect 是「从 Steam 客户端启动也带同样的参数」。
+/// Steam 必须完全退出，否则它退出时会把内存里的旧值写回去。
+#[tauri::command]
+pub fn steam_launch_options_sync(options: String) -> AppResult<crate::steam_config::SyncReport> {
+    crate::steam_config::sync_launch_options(&options)
+}
+
 /// 一次启动的结果，前端据此说明「走的是哪条路」。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchReport {
-    /// `steam` = 走 Steam 协议；`exe` = 直接带参数执行 left4dead2.exe
+    /// `steam` = 走 Steam 协议；`exe` = 直接执行 left4dead2.exe
     pub via: String,
     pub args: Vec<String>,
+    /// 退回 Steam 协议时的说明（比如 Steam 没在跑），正常为 `None`
+    pub note: Option<String>,
 }
 
 /// 启动 L4D2。
 ///
-/// - 不带参数：走 `steam://rungameid/550`，由 Steam 拉起（用的就是 Steam 里配的那串启动选项）。
-/// - 带了参数：Steam 协议没法顺带传参数，只能直接执行 `left4dead2.exe`。
-///   这条路要求 Steam 客户端已登录在跑，而且**不会叠加** Steam 属性里的启动选项
-///   （两处都配，只有这里生效）——所以设置页把两种用法分开写了。
+/// **不管有没有参数，都优先直接执行 `left4dead2.exe`**：走 `steam://rungameid/550`
+/// 时 Steam 会把它自己「启动选项」里那串塞进来，用户在应用里清空参数、期望的
+/// 就是「一个参数都不带」，所以不能再借 Steam 的手。
+///
+/// 直接执行这条路要求 Steam 客户端已登录在跑。没填参数时可以退回 Steam 协议
+/// （游戏照样能起来，但 Steam 里的启动选项会生效）；带了参数就只能报错，
+/// 否则参数会被悄悄丢掉。
 #[tauri::command]
 pub fn game_launch(state: State<'_, AppState>, options: Option<String>) -> AppResult<LaunchReport> {
     let raw = options.unwrap_or_default();
     let args = split_launch_args(&raw);
-    if args.is_empty() {
-        open_external(GAME_URL)?;
-        logs::info("steam", "启动游戏（Steam 协议，未附加参数）");
-        return Ok(LaunchReport {
-            via: "steam".to_string(),
-            args,
-        });
-    }
-
+    let with_args = !args.is_empty();
     let settings = state.settings()?;
-    let dir = settings
-        .game_dir
-        .clone()
-        .ok_or_else(|| AppError::other("还没设置游戏目录，没法带参数启动"))?;
+
+    let Some(dir) = settings.game_dir.clone() else {
+        return fallback_or_error(
+            args,
+            "还没设置游戏目录，没法带参数启动",
+            "还没设置游戏目录",
+        );
+    };
     let exe = Path::new(&dir).join("left4dead2.exe");
     if !exe.is_file() {
-        return Err(AppError::other(format!(
-            "{} 下没找到 left4dead2.exe，请先在「游戏目录」里重新检测",
-            dir
-        )));
+        return fallback_or_error(
+            args,
+            &format!(
+                "{} 下没找到 left4dead2.exe，请先在「游戏目录」里重新检测",
+                dir
+            ),
+            "游戏目录里找不到 left4dead2.exe",
+        );
     }
     if !steam_client_running() {
-        return Err(AppError::other(
+        return fallback_or_error(
+            args,
             "Steam 客户端没在运行（游戏启动时要连它）。先打开 Steam 并登录，\
              或者改用「复制启动选项」粘贴进 Steam 的启动选项。",
-        ));
+            "Steam 客户端没在运行",
+        );
     }
 
     let mut command = std::process::Command::new(&exe);
@@ -5809,10 +5898,36 @@ pub fn game_launch(state: State<'_, AppState>, options: Option<String>) -> AppRe
     command
         .spawn()
         .map_err(|err| AppError::other(format!("启动 left4dead2.exe 失败：{err}")))?;
-    logs::info("steam", format!("已带参数启动游戏：{}", args.join(" ")));
+    if with_args {
+        logs::info("steam", format!("已带参数启动游戏：{}", args.join(" ")));
+    } else {
+        logs::info("steam", "已直接启动游戏（未附加参数）");
+    }
     Ok(LaunchReport {
         via: "exe".to_string(),
         args,
+        note: None,
+    })
+}
+
+/// 直接执行走不通时的两条路：没参数就退回 Steam 协议（并说明原因），
+/// 有参数就报错——**绝不能把参数悄悄吞掉**。
+fn fallback_or_error(
+    args: Vec<String>,
+    error: &str,
+    reason: &str,
+) -> AppResult<LaunchReport> {
+    if !args.is_empty() {
+        return Err(AppError::other(error));
+    }
+    open_external(GAME_URL)?;
+    logs::warn("steam", format!("{reason}，无参数启动退回 Steam 协议"));
+    Ok(LaunchReport {
+        via: "steam".to_string(),
+        args,
+        note: Some(format!(
+            "{reason}，这次交给 Steam 启动：Steam 里配的启动选项会生效"
+        )),
     })
 }
 
@@ -7135,11 +7250,37 @@ pub fn fps_meter_set(state: State<'_, AppState>, enabled: bool) -> AppResult<boo
     Ok(enabled)
 }
 
+/// 切页动画：效果 + 时长 + 缓动，一次写完。
+///
+/// 三项一起提交而不是拆成三个命令：界面上的「预览」要的是这一组值的组合效果，
+/// 分三次落盘会出现「时长改了、缓动还是旧的」那么几帧。参数一律在
+/// `Settings::sanitize` 里收口（白名单 + 夹边界），这里只负责存和记账。
+#[tauri::command]
+pub fn page_motion_set(
+    state: State<'_, AppState>,
+    effect: String,
+    ms: u32,
+    ease: String,
+) -> AppResult<bool> {
+    let settings = state.mutate_settings(|s| {
+        s.page_motion = effect.clone();
+        s.page_motion_ms = ms;
+        s.page_motion_ease = ease.clone();
+    })?;
+    logs::cmd(
+        "settings",
+        format!(
+            "切页动画：{} · {}ms · {}",
+            settings.page_motion, settings.page_motion_ms, settings.page_motion_ease
+        ),
+    );
+    Ok(true)
+}
+
 #[tauri::command]
 pub fn deeplink_status() -> DeeplinkStatus {
     deeplink_status_now()
 }
-
 /// 重新把 `saferoom://` 指到当前 exe（应用启动时已经自动做过一次，这里是手动兜底）。
 #[tauri::command]
 pub fn deeplink_register() -> AppResult<DeeplinkStatus> {

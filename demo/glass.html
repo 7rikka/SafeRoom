@@ -1,0 +1,2289 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SafeRoom · Glass Dashboard</title>
+    <link rel="preconnect" href="https://api.fontshare.com" />
+    <link rel="preconnect" href="https://cdn.fontshare.com" crossorigin />
+    <link
+      href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@800,700&f[]=satoshi@400,500,700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      /* ==================================================================
+         SafeRoom · Glass
+         冷暖对冲的柔和底 + 高透明玻璃卡 + 一个敢用的渐变
+         - 底：#f1f5f9 上铺 indigo / violet / pink / emerald / amber 的网状光斑
+         - 卡：白 72% + 28px backdrop-blur + 1px 白边 + 32px 圆角
+         - 字：Cabinet Grotesk 做标题，Satoshi 做正文
+         ================================================================== */
+
+      :root {
+        --bg: #f1f5f9;
+        --ink: #0f172a;
+        --ink-2: #475569;
+        --ink-3: #7b8798;
+        --ink-4: #a3aebd;
+
+        --indigo: #4f46e2;
+        --indigo-deep: #4338ca;
+        --violet: #7c3aed;
+        --pink: #ec4899;
+        --rose: #f43f5e;
+        --emerald: #10b981;
+        --amber: #f59e0b;
+        --orange: #fb923c;
+
+        --glass: rgba(255, 255, 255, 0.72);
+        --glass-top: rgba(255, 255, 255, 0.86);
+        --glass-line: rgba(255, 255, 255, 0.5);
+        --hair: rgba(15, 23, 42, 0.07);
+
+        --r-card: 32px;
+        --r-mid: 20px;
+        --r-sm: 16px;
+
+        --ease: cubic-bezier(0.4, 0, 0.2, 1);
+        --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.03), 0 18px 40px -28px rgba(30, 41, 59, 0.35),
+          inset 0 1px 0 rgba(255, 255, 255, 0.6);
+        --shadow-lift: 0 2px 4px rgba(15, 23, 42, 0.04), 0 34px 64px -34px rgba(30, 41, 59, 0.42),
+          inset 0 1px 0 rgba(255, 255, 255, 0.7);
+        --shadow-indigo: 0 14px 30px -12px rgba(79, 70, 226, 0.55);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+      }
+
+      body {
+        font-family: "Satoshi", "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei", system-ui,
+          sans-serif;
+        color: var(--ink);
+        background: var(--bg);
+        -webkit-font-smoothing: antialiased;
+        font-size: 14px;
+      }
+
+      h1,
+      h2,
+      h3 {
+        margin: 0;
+        font-family: "Cabinet Grotesk", "Satoshi", "PingFang SC", sans-serif;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.05;
+      }
+
+      p {
+        margin: 0;
+      }
+
+      :focus-visible {
+        outline: 2px solid rgba(79, 70, 226, 0.55);
+        outline-offset: 3px;
+        border-radius: 10px;
+      }
+
+      button {
+        font: inherit;
+        color: inherit;
+        border: 0;
+        background: none;
+        cursor: pointer;
+      }
+
+      /* ---------------- 背景：网状的彩色光斑 ---------------- */
+      .mesh {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        overflow: hidden;
+        background: #f1f5f9;
+        pointer-events: none;
+      }
+
+      .mesh::before {
+        content: "";
+        position: absolute;
+        inset: -12%;
+        background: radial-gradient(960px 720px at 4% 0%, rgba(79, 70, 226, 0.3), transparent 60%),
+          radial-gradient(820px 640px at 96% 4%, rgba(124, 58, 237, 0.24), transparent 62%),
+          radial-gradient(780px 660px at 86% 98%, rgba(236, 72, 153, 0.2), transparent 60%),
+          radial-gradient(760px 600px at 4% 96%, rgba(16, 185, 129, 0.16), transparent 62%),
+          radial-gradient(700px 540px at 32% 42%, rgba(99, 102, 241, 0.22), transparent 66%),
+          radial-gradient(600px 500px at 62% 60%, rgba(236, 72, 153, 0.16), transparent 66%),
+          radial-gradient(520px 420px at 48% 84%, rgba(16, 185, 129, 0.12), transparent 68%),
+          radial-gradient(620px 480px at 72% 30%, rgba(245, 158, 11, 0.11), transparent 66%);
+        animation: drift 26s ease-in-out infinite alternate;
+      }
+
+      @keyframes drift {
+        from {
+          transform: translate3d(-1.5%, -1%, 0) scale(1.02);
+        }
+        to {
+          transform: translate3d(2%, 1.5%, 0) scale(1.06);
+        }
+      }
+
+      /* 一层极淡的噪点，压掉大块渐变的塑料感 */
+      .mesh::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        opacity: 0.035;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+      }
+
+      /* ---------------- 骨架 ---------------- */
+      .shell {
+        position: relative;
+        z-index: 1;
+        display: grid;
+        grid-template-columns: 96px minmax(0, 1fr);
+        min-height: 100vh;
+      }
+
+      /* ---------------- 侧栏 ---------------- */
+      .rail {
+        position: sticky;
+        top: 0;
+        align-self: start;
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+        padding: 26px 0 24px;
+        background: rgba(255, 255, 255, 0.55);
+        backdrop-filter: blur(20px) saturate(140%);
+        -webkit-backdrop-filter: blur(20px) saturate(140%);
+        border-right: 1px solid rgba(255, 255, 255, 0.65);
+      }
+
+      .logo {
+        width: 48px;
+        height: 48px;
+        border-radius: 17px;
+        display: grid;
+        place-items: center;
+        background: linear-gradient(145deg, var(--indigo) 0%, var(--violet) 100%);
+        box-shadow: 0 16px 30px -14px rgba(79, 70, 226, 0.75),
+          inset 0 1px 0 rgba(255, 255, 255, 0.4);
+        animation: float 3s var(--ease) infinite;
+      }
+
+      .logo svg {
+        width: 23px;
+        height: 23px;
+        color: #fff;
+      }
+
+      @keyframes float {
+        0%,
+        100% {
+          transform: translateY(0);
+        }
+        50% {
+          transform: translateY(-5px);
+        }
+      }
+
+      .rail-sep {
+        width: 26px;
+        height: 1px;
+        margin: 14px 0 10px;
+        background: rgba(15, 23, 42, 0.09);
+      }
+
+      .nav {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .nav button {
+        position: relative;
+        width: 48px;
+        height: 48px;
+        display: grid;
+        place-items: center;
+        border-radius: var(--r-sm);
+        color: #94a3b8;
+        transition: color 0.2s var(--ease), background 0.2s var(--ease),
+          transform 0.28s var(--ease), box-shadow 0.28s var(--ease);
+      }
+
+      .nav button svg {
+        width: 21px;
+        height: 21px;
+      }
+
+      .nav button:hover {
+        color: var(--ink-2);
+        background: rgba(255, 255, 255, 0.8);
+        transform: translateY(-2px);
+      }
+
+      .nav button.on {
+        color: #fff;
+        background: linear-gradient(145deg, var(--indigo) 0%, var(--indigo-deep) 100%);
+        box-shadow: var(--shadow-indigo), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+      }
+
+      .nav button::after {
+        content: attr(data-label);
+        position: absolute;
+        left: 56px;
+        padding: 6px 10px;
+        white-space: nowrap;
+        font-size: 11.5px;
+        border-radius: 9px;
+        color: #fff;
+        background: rgba(15, 23, 42, 0.9);
+        opacity: 0;
+        transform: translateX(-4px);
+        pointer-events: none;
+        transition: 0.18s var(--ease);
+        z-index: 20;
+      }
+
+      .nav button:hover::after {
+        opacity: 1;
+        transform: translateX(0);
+      }
+
+      .rail-foot {
+        margin-top: auto;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .rail-foot .dotbtn {
+        width: 40px;
+        height: 40px;
+        display: grid;
+        place-items: center;
+        border-radius: 13px;
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .rail-foot .dotbtn:hover {
+        background: rgba(255, 255, 255, 0.8);
+        color: var(--ink);
+      }
+
+      .avatar {
+        width: 42px;
+        height: 42px;
+        border-radius: 50%;
+        display: grid;
+        place-items: center;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-weight: 800;
+        font-size: 14px;
+        color: #fff;
+        background: linear-gradient(140deg, #64748b, #1e293b);
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9), 0 0 0 3.5px rgba(79, 70, 226, 0.55),
+          0 12px 22px -12px rgba(15, 23, 42, 0.6);
+      }
+
+      /* ---------------- 主区 ---------------- */
+      main {
+        padding: 34px 40px 60px;
+        min-width: 0;
+      }
+
+      .head {
+        display: flex;
+        align-items: flex-start;
+        gap: 28px;
+        flex-wrap: wrap;
+        margin-bottom: 28px;
+      }
+
+      .eyebrow {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: var(--indigo);
+      }
+
+      .head h1 {
+        margin-top: 9px;
+        font-size: clamp(34px, 3.1vw, 46px);
+        background: linear-gradient(120deg, #0f172a 18%, #3b3f8f 62%, #7c3aed 100%);
+        -webkit-background-clip: text;
+        background-clip: text;
+        color: transparent;
+      }
+
+      .head .sub {
+        margin-top: 12px;
+        font-size: 13.5px;
+        color: var(--ink-2);
+      }
+
+      .head .sub b {
+        color: var(--ink);
+        font-weight: 700;
+      }
+
+      .head-right {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+
+      .search {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        width: 320px;
+        height: 48px;
+        padding: 0 16px;
+        border-radius: var(--r-sm);
+        background: rgba(255, 255, 255, 0.7);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border: 1px solid rgba(255, 255, 255, 0.7);
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+        color: var(--ink-3);
+        transition: 0.22s var(--ease);
+      }
+
+      .search:focus-within {
+        width: 340px;
+        background: rgba(255, 255, 255, 0.92);
+        box-shadow: 0 0 0 4px rgba(79, 70, 226, 0.14), 0 16px 30px -22px rgba(30, 41, 59, 0.5);
+      }
+
+      .search svg {
+        width: 17px;
+        height: 17px;
+        flex: none;
+      }
+
+      .search input {
+        flex: 1;
+        min-width: 0;
+        border: 0;
+        outline: 0;
+        background: none;
+        font: inherit;
+        font-size: 13px;
+        color: var(--ink);
+      }
+
+      .search input::placeholder {
+        color: var(--ink-4);
+      }
+
+      .search kbd {
+        font-family: "Satoshi", monospace;
+        font-size: 10.5px;
+        padding: 3px 6px;
+        border-radius: 7px;
+        color: var(--ink-3);
+        background: rgba(15, 23, 42, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+      }
+
+      .sq {
+        position: relative;
+        width: 48px;
+        height: 48px;
+        display: grid;
+        place-items: center;
+        border-radius: var(--r-sm);
+        color: var(--ink-2);
+        background: rgba(255, 255, 255, 0.7);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        border: 1px solid rgba(255, 255, 255, 0.72);
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), inset 0 1px 0 rgba(255, 255, 255, 0.7);
+        transition: 0.22s var(--ease);
+      }
+
+      .sq:hover {
+        color: var(--ink);
+        transform: translateY(-2px);
+        box-shadow: 0 18px 30px -22px rgba(30, 41, 59, 0.55);
+      }
+
+      .sq svg {
+        width: 19px;
+        height: 19px;
+      }
+
+      .sq .badge {
+        position: absolute;
+        top: 11px;
+        right: 12px;
+        width: 7px;
+        height: 7px;
+        border-radius: 99px;
+        background: var(--rose);
+        box-shadow: 0 0 0 2.5px rgba(255, 255, 255, 0.95);
+      }
+
+      /* ---------------- 卡片 ---------------- */
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 22px;
+        align-items: stretch;
+      }
+
+      .card {
+        position: relative;
+        padding: 26px;
+        border-radius: var(--r-card);
+        background: var(--glass);
+        backdrop-filter: blur(28px) saturate(150%);
+        -webkit-backdrop-filter: blur(28px) saturate(150%);
+        border: 1px solid var(--glass-line);
+        box-shadow: var(--shadow-card);
+        transition: transform 0.34s var(--ease), box-shadow 0.34s var(--ease);
+        overflow: hidden;
+      }
+
+      .card:hover {
+        transform: translateY(-6px) scale(1.005);
+        box-shadow: var(--shadow-lift);
+      }
+
+      /* 卡片顶部那道内高光 */
+      .card::after {
+        content: "";
+        position: absolute;
+        inset: 0 0 auto;
+        height: 1px;
+        background: linear-gradient(
+          90deg,
+          transparent,
+          rgba(255, 255, 255, 0.95) 22%,
+          rgba(255, 255, 255, 0.95) 78%,
+          transparent
+        );
+        pointer-events: none;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+
+      .card-head h2 {
+        margin-top: 7px;
+        font-size: 21px;
+        font-weight: 800;
+        letter-spacing: -0.02em;
+      }
+
+      .card-head .eyebrow {
+        font-size: 10px;
+      }
+
+      .card-head .push {
+        margin-left: auto;
+      }
+
+      .ghost-sq {
+        width: 34px;
+        height: 34px;
+        display: grid;
+        place-items: center;
+        border-radius: 11px;
+        color: var(--ink-3);
+        background: rgba(255, 255, 255, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        transition: 0.2s var(--ease);
+      }
+
+      .ghost-sq:hover {
+        color: var(--indigo);
+        background: rgba(255, 255, 255, 0.95);
+        transform: translateY(-2px);
+      }
+
+      .ghost-sq svg {
+        width: 15px;
+        height: 15px;
+      }
+
+      /* ---------------- 1. 清单进度 ---------------- */
+      .projects {
+        grid-column: span 3;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .plist {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        flex: 1;
+      }
+
+      .pitem {
+        display: flex;
+        gap: 12px;
+        padding: 11px 10px;
+        margin: 0 -10px;
+        border-radius: 18px;
+        cursor: pointer;
+        transition: background 0.2s var(--ease), transform 0.2s var(--ease);
+      }
+
+      .pitem:hover {
+        background: rgba(255, 255, 255, 0.68);
+        transform: translateX(2px);
+      }
+
+      .picon {
+        flex: none;
+        width: 40px;
+        height: 40px;
+        display: grid;
+        place-items: center;
+        border-radius: 13px;
+        color: #fff;
+        background: linear-gradient(145deg, var(--c1), var(--c2));
+        box-shadow: 0 10px 18px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+      }
+
+      .picon svg {
+        width: 19px;
+        height: 19px;
+      }
+
+      .pbody {
+        flex: 1;
+        min-width: 0;
+      }
+
+      .prow {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+      }
+
+      .prow b {
+        font-size: 13.5px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .prow .pct {
+        margin-left: auto;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: var(--ink-2);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .pbody small {
+        display: block;
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--ink-3);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .bar {
+        height: 6px;
+        margin-top: 9px;
+        border-radius: 99px;
+        background: rgba(15, 23, 42, 0.06);
+        overflow: hidden;
+      }
+
+      .bar i {
+        display: block;
+        height: 100%;
+        border-radius: 99px;
+        background: linear-gradient(90deg, var(--c1), var(--c2));
+        box-shadow: 0 0 12px var(--glow), 0 2px 6px var(--glow);
+      }
+
+      .projects .card-foot {
+        margin-top: auto;
+      }
+
+      .storage {
+        margin-top: 14px;
+        margin-bottom: 4px;
+        padding: 14px;
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+      }
+
+      .srow {
+        display: flex;
+        align-items: baseline;
+        font-size: 11.5px;
+        color: var(--ink-3);
+      }
+
+      .srow b {
+        margin-left: auto;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 13px;
+        color: var(--ink);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .srow b em {
+        font-style: normal;
+        font-size: 11px;
+        font-weight: 500;
+        color: var(--ink-4);
+      }
+
+      .strack {
+        height: 6px;
+        margin-top: 9px;
+        border-radius: 99px;
+        background: rgba(15, 23, 42, 0.07);
+        overflow: hidden;
+      }
+
+      .strack i {
+        display: block;
+        height: 100%;
+        border-radius: 99px;
+        background: linear-gradient(90deg, var(--indigo), var(--violet));
+        box-shadow: 0 2px 10px rgba(79, 70, 226, 0.4);
+      }
+
+      .spath {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        margin-top: 9px;
+        font-size: 10.5px;
+        font-family: "Satoshi", monospace;
+        color: var(--ink-4);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .spath svg {
+        width: 12px;
+        height: 12px;
+        flex: none;
+      }
+
+      .card-foot {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-top: 16px;
+        padding-top: 15px;
+        border-top: 1px solid var(--hair);
+        font-size: 11.5px;
+        color: var(--ink-3);
+      }
+
+      .card-foot a {
+        margin-left: auto;
+        color: var(--indigo);
+        font-weight: 600;
+        text-decoration: none;
+        cursor: pointer;
+      }
+
+      /* ---------------- 右列容器 ---------------- */
+      .col-a {
+        grid-column: span 9;
+        display: grid;
+        grid-template-columns: repeat(9, minmax(0, 1fr));
+        gap: 22px;
+        align-content: start;
+      }
+
+      /* ---------------- 2. 启用分布（横向柱） ---------------- */
+      .kpi-bars {
+        grid-column: span 4;
+      }
+
+      .hbars {
+        display: flex;
+        flex-direction: column;
+        gap: 15px;
+        margin-top: 2px;
+      }
+
+      .hbar .hrow {
+        display: flex;
+        align-items: baseline;
+        font-size: 12px;
+        color: var(--ink-2);
+      }
+
+      .hbar .hrow b {
+        margin-left: auto;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 12.5px;
+        color: var(--ink);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .hbar .track {
+        height: 10px;
+        margin-top: 7px;
+        border-radius: 99px;
+        background: rgba(79, 70, 226, 0.07);
+        overflow: hidden;
+      }
+
+      .hbar .track i {
+        display: block;
+        height: 100%;
+        border-radius: 99px;
+        background: linear-gradient(90deg, var(--indigo), var(--violet));
+        box-shadow: 0 2px 10px rgba(79, 70, 226, 0.4);
+        width: 0;
+        animation: grow 1.1s var(--ease) forwards;
+      }
+
+      @keyframes grow {
+        to {
+          width: var(--w);
+        }
+      }
+
+      .kpi-bars .note {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 20px;
+        padding-top: 15px;
+        border-top: 1px solid var(--hair);
+        font-size: 11.5px;
+        color: var(--ink-3);
+      }
+
+      .dot-live {
+        width: 6px;
+        height: 6px;
+        border-radius: 99px;
+        background: var(--emerald);
+        box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+      }
+
+      /* ---------------- 3. 推送流量（边缘到边缘曲线） ---------------- */
+      .kpi-curve {
+        grid-column: span 5;
+        padding-bottom: 0;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .curve-top {
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+      }
+
+      .big-num {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 40px;
+        font-weight: 800;
+        letter-spacing: -0.04em;
+        line-height: 1;
+        margin-top: 4px;
+      }
+
+      .big-num span {
+        font-size: 17px;
+        font-weight: 700;
+        color: var(--ink-3);
+        letter-spacing: 0;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        margin-left: auto;
+        padding: 6px 10px;
+        border-radius: 99px;
+        font-size: 11.5px;
+        font-weight: 700;
+        color: #0b7a55;
+        background: rgba(16, 185, 129, 0.12);
+        border: 1px solid rgba(16, 185, 129, 0.18);
+      }
+
+      .pill svg {
+        width: 11px;
+        height: 11px;
+      }
+
+      .curve-sub {
+        margin-top: 8px;
+        font-size: 11.5px;
+        color: var(--ink-3);
+      }
+
+      .curve-svg {
+        display: block;
+        width: 100%;
+        height: 138px;
+        margin-top: auto;
+      }
+
+      /* ---------------- 4. 本周用量 ---------------- */
+      .reports {
+        grid-column: span 9;
+      }
+
+      .rep-head {
+        display: flex;
+        align-items: flex-start;
+        gap: 14px;
+        margin-bottom: 20px;
+      }
+
+      .seg {
+        display: inline-flex;
+        margin-left: auto;
+        padding: 3px;
+        border-radius: 12px;
+        background: rgba(15, 23, 42, 0.045);
+        border: 1px solid rgba(255, 255, 255, 0.7);
+      }
+
+      .seg button {
+        height: 28px;
+        padding: 0 12px;
+        border-radius: 9px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .seg button.on {
+        color: var(--ink);
+        background: #fff;
+        box-shadow: 0 2px 6px -2px rgba(15, 23, 42, 0.2);
+      }
+
+      .rep-body {
+        display: grid;
+        grid-template-columns: 268px minmax(0, 1fr);
+        gap: 28px;
+        align-items: stretch;
+      }
+
+      .stats {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .stat {
+        flex: 1;
+      }
+
+      .stat {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 14px 16px;
+        border-radius: var(--r-mid);
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+      }
+
+      .stat-icon {
+        flex: none;
+        width: 56px;
+        height: 56px;
+        display: grid;
+        place-items: center;
+        border-radius: var(--r-mid);
+        color: #fff;
+        background: linear-gradient(145deg, var(--c1), var(--c2));
+        box-shadow: 0 14px 26px -16px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+      }
+
+      .stat-icon svg {
+        width: 24px;
+        height: 24px;
+      }
+
+      .stat small {
+        display: block;
+        font-size: 11px;
+        color: var(--ink-3);
+      }
+
+      .stat b {
+        display: block;
+        margin-top: 2px;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 25px;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.1;
+      }
+
+      .stat em {
+        position: absolute;
+        top: 15px;
+        right: 15px;
+        font-style: normal;
+        font-size: 10.5px;
+        font-weight: 700;
+        color: #0b7a55;
+      }
+
+      .stat .spark-mini {
+        position: absolute;
+        right: 14px;
+        bottom: 15px;
+        width: 64px;
+        height: 22px;
+        opacity: 0.8;
+      }
+
+      .week-wrap {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+      }
+
+      .week-legend {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-bottom: 4px;
+        font-size: 11px;
+        color: var(--ink-3);
+      }
+
+      .week-legend .k {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .week-legend .k i {
+        width: 7px;
+        height: 7px;
+        border-radius: 3px;
+        background: linear-gradient(145deg, var(--indigo), var(--violet));
+      }
+
+      .week-legend .k.mute i {
+        background: rgba(79, 70, 226, 0.18);
+      }
+
+      .week {
+        display: grid;
+        grid-template-columns: repeat(7, minmax(0, 1fr));
+        align-items: end;
+        gap: 10px;
+        height: 184px;
+        margin-top: auto;
+        padding-top: 18px;
+        border-bottom: 1px solid rgba(15, 23, 42, 0.07);
+        background-image: repeating-linear-gradient(
+          to top,
+          transparent 0,
+          transparent 45px,
+          rgba(15, 23, 42, 0.055) 45px,
+          rgba(15, 23, 42, 0.055) 46px
+        );
+      }
+
+      .day {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: flex-end;
+        height: 100%;
+        cursor: pointer;
+      }
+
+      .day .col {
+        position: relative;
+        width: 28px;
+        height: var(--h);
+        border-radius: 12px;
+        background: rgba(79, 70, 226, 0.14);
+        transition: 0.28s var(--ease);
+      }
+
+      .day:hover .col {
+        background: rgba(79, 70, 226, 0.26);
+        transform: scaleY(1.02);
+      }
+
+      .day.on .col {
+        width: 40px;
+        background: linear-gradient(180deg, #6366f1, var(--indigo) 55%, var(--indigo-deep));
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.5) inset,
+          0 16px 30px -12px rgba(79, 70, 226, 0.8), 0 0 26px rgba(99, 102, 241, 0.42);
+      }
+
+      .day .val {
+        position: absolute;
+        bottom: calc(var(--h) + 9px);
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 11.5px;
+        font-weight: 700;
+        color: var(--indigo);
+        padding: 3px 7px;
+        border-radius: 8px;
+        background: rgba(255, 255, 255, 0.92);
+        box-shadow: 0 6px 14px -8px rgba(15, 23, 42, 0.4);
+        opacity: 0;
+        transform: translateY(4px);
+        transition: 0.22s var(--ease);
+        white-space: nowrap;
+      }
+
+      .day.on .val,
+      .day:hover .val {
+        opacity: 1;
+        transform: translateY(0);
+      }
+
+      .week-x {
+        display: grid;
+        grid-template-columns: repeat(7, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 11px;
+      }
+
+      .week-x span {
+        text-align: center;
+        font-size: 11px;
+        color: var(--ink-4);
+      }
+
+      .week-x span.on {
+        color: var(--indigo);
+        font-weight: 700;
+      }
+
+      /* ---------------- 5. 启用率（环形） ---------------- */
+      .gauge {
+        grid-column: span 3;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+      }
+
+      .gauge .card-head {
+        width: 100%;
+      }
+
+      .gauge-ring {
+        position: relative;
+        width: 160px;
+        height: 160px;
+        margin: 2px auto 6px;
+      }
+
+      .gauge-ring svg {
+        width: 100%;
+        height: 100%;
+        transform: rotate(-90deg);
+      }
+
+      .gauge-ring .track {
+        fill: none;
+        stroke: rgba(15, 23, 42, 0.07);
+        stroke-width: 10;
+      }
+
+      .gauge-ring .val {
+        fill: none;
+        stroke: url(#amberGrad);
+        stroke-width: 10;
+        stroke-linecap: round;
+        stroke-dasharray: 314;
+        stroke-dashoffset: 69;
+        filter: drop-shadow(0 6px 10px rgba(245, 158, 11, 0.45));
+        animation: ring 1.4s var(--ease) forwards;
+      }
+
+      @keyframes ring {
+        from {
+          stroke-dashoffset: 314;
+        }
+        to {
+          stroke-dashoffset: 69;
+        }
+      }
+
+      .gauge-ring .mid {
+        position: absolute;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 1px;
+      }
+
+      .gauge-ring .mid b {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 32px;
+        font-weight: 800;
+        letter-spacing: -0.04em;
+        line-height: 1;
+      }
+
+      .gauge-ring .mid b i {
+        font-style: normal;
+        font-size: 15px;
+        color: var(--ink-3);
+      }
+
+      .gauge-ring .mid span {
+        font-size: 10.5px;
+        color: var(--ink-3);
+      }
+
+      .g-legend {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        margin-top: 14px;
+        font-size: 11px;
+        color: var(--ink-3);
+      }
+
+      .g-legend span {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+
+      .g-legend i {
+        width: 6px;
+        height: 6px;
+        border-radius: 99px;
+        background: rgba(15, 23, 42, 0.18);
+      }
+
+      .g-legend i.on {
+        background: var(--amber);
+        box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.16);
+      }
+
+      .gauge p {
+        margin-top: 4px;
+        font-size: 12px;
+        color: var(--ink-2);
+      }
+
+      .btn-soft {
+        width: 100%;
+        height: 42px;
+        margin-top: 16px;
+        border-radius: 14px;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: var(--indigo);
+        background: rgba(79, 70, 226, 0.08);
+        border: 1px solid rgba(79, 70, 226, 0.14);
+        transition: 0.22s var(--ease);
+      }
+
+      .btn-soft:hover {
+        background: rgba(79, 70, 226, 0.14);
+        transform: translateY(-2px);
+      }
+
+      /* ---------------- 6. Hero ---------------- */
+      .hero {
+        grid-column: span 6;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        background: rgba(255, 255, 255, 0.75);
+      }
+
+      .hero-top {
+        position: relative;
+        height: 168px;
+        display: grid;
+        place-items: center;
+        background: linear-gradient(105deg, #4f46e2 0%, #5b46e8 42%, #7c3aed 100%);
+        overflow: hidden;
+      }
+
+      .hero-top::before {
+        content: "";
+        position: absolute;
+        inset: -40%;
+        background: radial-gradient(320px 200px at 22% 18%, rgba(255, 255, 255, 0.34), transparent 62%),
+          radial-gradient(280px 220px at 82% 88%, rgba(236, 72, 153, 0.42), transparent 64%);
+        animation: drift 18s ease-in-out infinite alternate;
+      }
+
+      .hero-tag {
+        position: absolute;
+        top: 18px;
+        left: 22px;
+        padding: 5px 10px;
+        border-radius: 99px;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.18em;
+        text-transform: uppercase;
+        color: #fff;
+        background: rgba(255, 255, 255, 0.18);
+        border: 1px solid rgba(255, 255, 255, 0.32);
+        backdrop-filter: blur(10px);
+      }
+
+      .hero-cap {
+        position: absolute;
+        left: 22px;
+        bottom: 16px;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+        color: rgba(255, 255, 255, 0.82);
+      }
+
+      .play {
+        position: relative;
+        width: 80px;
+        height: 80px;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        color: #fff;
+        background: rgba(255, 255, 255, 0.2);
+        border: 1px solid rgba(255, 255, 255, 0.55);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        box-shadow: 0 20px 40px -18px rgba(15, 23, 42, 0.5);
+        animation: float 3s var(--ease) infinite;
+        transition: 0.28s var(--ease);
+      }
+
+      .play:hover {
+        background: rgba(255, 255, 255, 0.32);
+        transform: scale(1.06);
+      }
+
+      .play svg {
+        width: 26px;
+        height: 26px;
+        margin-left: 4px;
+      }
+
+      .hero-body {
+        padding: 24px 26px 26px;
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+      }
+
+      .hero-body h2 {
+        font-size: 23px;
+        font-weight: 800;
+      }
+
+      .hero-body p {
+        margin-top: 9px;
+        font-size: 12.5px;
+        line-height: 1.62;
+        color: var(--ink-2);
+      }
+
+      .hero-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 14px;
+        font-size: 11px;
+        color: var(--ink-3);
+      }
+
+      .hero-meta span {
+        padding: 4px 9px;
+        border-radius: 99px;
+        background: rgba(255, 255, 255, 0.65);
+        border: 1px solid rgba(255, 255, 255, 0.9);
+      }
+
+      .btn-primary {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        width: 100%;
+        height: 46px;
+        margin-top: 18px;
+        border-radius: var(--r-sm);
+        font-size: 13px;
+        font-weight: 700;
+        color: #fff;
+        background: linear-gradient(100deg, var(--indigo) 0%, var(--violet) 100%);
+        box-shadow: 0 14px 28px -12px rgba(79, 70, 226, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+        transition: 0.24s var(--ease);
+      }
+
+      .btn-primary:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 20px 36px -14px rgba(79, 70, 226, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+      }
+
+      .btn-primary svg {
+        width: 15px;
+        height: 15px;
+      }
+
+      /* ---------------- 7. 最近推送 ---------------- */
+      .activity {
+        grid-column: span 3;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .feed {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        flex: 1;
+      }
+
+      .feed li {
+        display: flex;
+        gap: 11px;
+        padding: 10px 8px;
+        margin: 0 -8px;
+        border-radius: 14px;
+        transition: background 0.2s var(--ease);
+      }
+
+      .feed li:hover {
+        background: rgba(255, 255, 255, 0.62);
+      }
+
+      .feed .tick {
+        flex: none;
+        width: 22px;
+        height: 22px;
+        margin-top: 1px;
+        display: grid;
+        place-items: center;
+        border-radius: 99px;
+        color: var(--c);
+        background: color-mix(in srgb, var(--c) 12%, transparent);
+      }
+
+      .feed .tick svg {
+        width: 12px;
+        height: 12px;
+      }
+
+      .feed b {
+        display: block;
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.35;
+      }
+
+      .feed small {
+        display: block;
+        margin-top: 3px;
+        font-size: 10.5px;
+        color: var(--ink-3);
+      }
+
+      .feed .time {
+        margin-left: auto;
+        flex: none;
+        font-size: 10.5px;
+        color: var(--ink-4);
+      }
+
+      /* ---------------- 设计说明 ---------------- */
+      .sq.hint {
+        color: var(--indigo);
+        background: rgba(255, 255, 255, 0.62);
+      }
+
+      .sq.hint:hover {
+        color: var(--indigo-deep);
+      }
+
+      .notes {
+        position: fixed;
+        top: 96px;
+        right: 40px;
+        z-index: 30;
+        width: 372px;
+        padding: 20px;
+        border-radius: 24px;
+        background: rgba(255, 255, 255, 0.86);
+        backdrop-filter: blur(26px);
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        box-shadow: 0 30px 60px -30px rgba(15, 23, 42, 0.5);
+        animation: pop 0.22s var(--ease);
+      }
+
+      @keyframes pop {
+        from {
+          opacity: 0;
+          transform: translateY(8px) scale(0.98);
+        }
+      }
+
+      .notes h4 {
+        margin: 0 0 12px;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 13px;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+      }
+
+      .notes ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .notes li {
+        position: relative;
+        padding-left: 13px;
+        font-size: 12px;
+        line-height: 1.62;
+        color: #3f4a5c;
+      }
+
+      .notes li::before {
+        content: "";
+        position: absolute;
+        left: 1px;
+        top: 8px;
+        width: 3px;
+        height: 3px;
+        border-radius: 99px;
+        background: var(--ink-4);
+      }
+
+      .notes li b {
+        color: var(--ink);
+        font-weight: 700;
+      }
+
+      .swatches {
+        display: flex;
+        gap: 6px;
+        margin-top: 14px;
+      }
+
+      .sw {
+        width: 22px;
+        height: 22px;
+        border-radius: 8px;
+        box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.6);
+      }
+
+      /* ---------------- 自适应 ---------------- */
+      @media (max-width: 1280px) {
+        main {
+          padding: 30px 28px 52px;
+        }
+
+        .grid {
+          grid-template-columns: repeat(6, minmax(0, 1fr));
+          gap: 20px;
+        }
+
+        /* 中屏保留「左清单 / 右指标」的结构，只把两栏的宽度重算一遍 */
+        .projects {
+          grid-column: 1 / span 2;
+        }
+
+        .col-a {
+          grid-column: 3 / span 4;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 20px;
+        }
+
+        .kpi-bars,
+        .kpi-curve {
+          grid-column: span 2;
+        }
+
+        .reports {
+          grid-column: span 4;
+        }
+
+        .gauge {
+          grid-column: 1 / span 2;
+        }
+
+        .hero {
+          grid-column: 3 / span 4;
+        }
+
+        .activity {
+          grid-column: 1 / span 6;
+        }
+
+        .rep-body {
+          grid-template-columns: 220px minmax(0, 1fr);
+          gap: 22px;
+        }
+
+        /* 这一行在中屏是整幅宽，列表改成两栏才不空 */
+        .feed {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 2px 26px;
+        }
+
+        .stat {
+          padding: 12px 14px;
+        }
+      }
+
+      @media (max-width: 900px) {
+        .shell {
+          grid-template-columns: 1fr;
+        }
+
+        .rail {
+          position: static;
+          height: auto;
+          flex-direction: row;
+          justify-content: flex-start;
+          gap: 6px;
+          padding: 14px 18px;
+          border-right: 0;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.7);
+        }
+
+        .rail-sep {
+          display: none;
+        }
+
+        .nav {
+          flex-direction: row;
+          overflow-x: auto;
+        }
+
+        .rail-foot {
+          margin-left: auto;
+          flex-direction: row;
+        }
+
+        .rail-foot .dotbtn {
+          display: none;
+        }
+
+        .head-right {
+          width: 100%;
+          margin-left: 0;
+        }
+
+        .search {
+          flex: 1;
+          width: auto;
+        }
+
+        .search:focus-within {
+          width: auto;
+        }
+
+        .projects,
+        .kpi-bars,
+        .kpi-curve,
+        .reports,
+        .gauge,
+        .hero,
+        .activity {
+          grid-column: 1 / span 6;
+        }
+
+        .col-a {
+          grid-column: 1 / span 6;
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .feed {
+          display: flex;
+        }
+
+        .rep-body {
+          grid-template-columns: 1fr;
+        }
+
+        .notes {
+          top: 110px;
+          right: 20px;
+          left: 20px;
+          width: auto;
+          max-width: none;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+
+  <body>
+    <div class="mesh" aria-hidden="true"></div>
+
+    <div class="shell">
+      <!-- ============ 侧栏 ============ -->
+      <aside class="rail">
+        <div class="logo" title="SafeRoom">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+            <path d="M12 3 4.6 6.3v5.4c0 4.4 3.1 8.2 7.4 9.3 4.3-1.1 7.4-4.9 7.4-9.3V6.3L12 3Z" />
+          </svg>
+        </div>
+
+        <div class="rail-sep"></div>
+
+        <nav class="nav">
+          <button class="on" data-label="总览">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <rect x="3.5" y="3.5" width="7" height="7" rx="2.2" />
+              <rect x="13.5" y="3.5" width="7" height="7" rx="2.2" />
+              <rect x="3.5" y="13.5" width="7" height="7" rx="2.2" />
+              <rect x="13.5" y="13.5" width="7" height="7" rx="2.2" />
+            </svg>
+          </button>
+          <button data-label="我的库">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 8.5 12 4l8 4.5-8 4.5-8-4.5Z" />
+              <path d="m4 12.6 8 4.5 8-4.5" />
+              <path d="m4 16.7 8 4.5 8-4.5" />
+            </svg>
+          </button>
+          <button data-label="工坊">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.6 8.4h16.8v11a1.6 1.6 0 0 1-1.6 1.6H5.2a1.6 1.6 0 0 1-1.6-1.6v-11Z" />
+              <path d="M8.6 8.4V6a3.4 3.4 0 0 1 6.8 0v2.4" />
+            </svg>
+          </button>
+          <button data-label="下载">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v10.2m0 0 3.5-3.6M12 14.2l-3.5-3.6" />
+              <path d="M4.6 16.4v2.2a1.6 1.6 0 0 0 1.6 1.6h11.6a1.6 1.6 0 0 0 1.6-1.6v-2.2" />
+            </svg>
+          </button>
+          <button data-label="工具箱">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m14.4 4.4 5.2 5.2-2.3 2.3-5.2-5.2 2.3-2.3Z" />
+              <path d="M10.5 8.3 4.6 14.2a2 2 0 0 0 0 2.8l2.4 2.4a2 2 0 0 0 2.8 0l5.9-5.9" />
+            </svg>
+          </button>
+        </nav>
+
+        <div class="rail-foot">
+          <button class="dotbtn" data-label="设置" title="设置">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <circle cx="12" cy="12" r="3.1" />
+              <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-2.87 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.87-1.2l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.2-2.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 11 5a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.87 1.2l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 20 11a2 2 0 1 1 0 4Z" />
+            </svg>
+          </button>
+          <div class="avatar" title="杜丰老匠">杜</div>
+        </div>
+      </aside>
+
+      <!-- ============ 主区 ============ -->
+      <main>
+        <header class="head">
+          <div>
+            <p class="eyebrow">SafeRoom · Dashboard</p>
+            <h1>Library Overview</h1>
+            <p class="sub">
+              上午好，杜丰 —— 库里有 <b>24</b> 个 MOD、<b>5</b> 个清单，<b>18</b> 个已启用。
+            </p>
+          </div>
+
+          <div class="head-right">
+            <button class="sq hint" id="fab" title="设计说明" aria-label="设计说明">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <circle cx="12" cy="12" r="8.4" />
+                <path d="M12 11v5.4M12 8.1v1.1" stroke-linecap="round" />
+              </svg>
+            </button>
+            <label class="search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <circle cx="11" cy="11" r="6.6" />
+                <path d="m16 16 4.4 4.4" />
+              </svg>
+              <input id="q" placeholder="搜索 MOD、清单或工坊 id" />
+              <kbd>/</kbd>
+            </label>
+            <button class="sq" title="通知">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M18 8.6a6 6 0 1 0-12 0c0 5-2 6.4-2 6.4h16s-2-1.4-2-6.4Z" />
+                <path d="M13.7 19a2 2 0 0 1-3.4 0" />
+              </svg>
+              <i class="badge"></i>
+            </button>
+          </div>
+        </header>
+
+        <section class="grid">
+          <!-- 1. 清单进度 -->
+          <article class="card projects">
+            <div class="card-head">
+              <div>
+                <p class="eyebrow">Playlists</p>
+                <h2>清单进度</h2>
+              </div>
+              <button class="ghost-sq push" title="新建清单">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+            </div>
+
+            <ul class="plist">
+              <li class="pitem" style="--c1: #6366f1; --c2: #8b5cf6; --glow: rgba(99, 102, 241, 0.5)">
+                <div class="picon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                    <path d="M9 4.6 3.8 7.2 9 9.8l5.2-2.6L9 4.6Z" />
+                    <path d="M3.8 12 9 14.6 14.2 12M3.8 16.8 9 19.4l5.2-2.6" />
+                    <path d="M15.4 9.2 20.2 12l-4.8 2.8" />
+                  </svg>
+                </div>
+                <div class="pbody">
+                  <div class="prow"><b>死亡中心 Dead Air</b><span class="pct">100%</span></div>
+                  <small>地图 · 5 关 · 5 个 MOD</small>
+                  <div class="bar"><i style="width: 100%"></i></div>
+                </div>
+              </li>
+
+              <li class="pitem" style="--c1: #fb923c; --c2: #f97316; --glow: rgba(251, 146, 60, 0.55)">
+                <div class="picon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                    <path d="M18.5 3.8v13.4a2.6 2.6 0 1 1-2.6-2.6c.4 0 .8.1 1.1.2V7.4L9 8.9v9.6" />
+                    <circle cx="6.4" cy="18.7" r="2.6" />
+                  </svg>
+                </div>
+                <div class="pbody">
+                  <div class="prow"><b>高清武器合集</b><span class="pct">75%</span></div>
+                  <small>武器 · 12 个 MOD</small>
+                  <div class="bar"><i style="width: 75%"></i></div>
+                </div>
+              </li>
+
+              <li class="pitem" style="--c1: #10b981; --c2: #059669; --glow: rgba(16, 185, 129, 0.5)">
+                <div class="picon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                    <rect x="3.4" y="4.4" width="17.2" height="15.2" rx="3" />
+                    <path d="M3.4 9.2h17.2M7.2 13.4h4.4" />
+                  </svg>
+                </div>
+                <div class="pbody">
+                  <div class="prow"><b>极简 HUD 套装</b><span class="pct">40%</span></div>
+                  <small>界面 · 5 个 MOD</small>
+                  <div class="bar"><i style="width: 40%"></i></div>
+                </div>
+              </li>
+
+              <li class="pitem" style="--c1: #ec4899; --c2: #db2777; --glow: rgba(236, 72, 153, 0.5)">
+                <div class="picon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                    <circle cx="9" cy="8.4" r="3.2" />
+                    <path d="M3.4 19.4c0-3.1 2.5-5.6 5.6-5.6s5.6 2.5 5.6 5.6" />
+                    <path d="M16.2 5.6a3.2 3.2 0 0 1 0 5.9M17.4 19.4c0-2.2-.7-3.9-1.9-4.9" />
+                  </svg>
+                </div>
+                <div class="pbody">
+                  <div class="prow"><b>联机常用</b><span class="pct">100%</span></div>
+                  <small>杂项 · 8 个 MOD</small>
+                  <div class="bar"><i style="width: 100%"></i></div>
+                </div>
+              </li>
+
+              <li class="pitem" style="--c1: #22d3ee; --c2: #0ea5e9; --glow: rgba(34, 211, 238, 0.5)">
+                <div class="picon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3.6 7.2h16.8v3.4a2 2 0 0 0 0 3.8v3.4H3.6v-3.4a2 2 0 0 0 0-3.8V7.2Z" />
+                    <path d="M9.4 7.2v10.6" stroke-dasharray="1.6 2.2" />
+                  </svg>
+                </div>
+                <div class="pbody">
+                  <div class="prow"><b>周末战役</b><span class="pct">20%</span></div>
+                  <small>战役 · 5 个 MOD</small>
+                  <div class="bar"><i style="width: 20%"></i></div>
+                </div>
+              </li>
+            </ul>
+
+            <div class="storage">
+              <div class="srow">
+                <span>库占用</span>
+                <b>8.7 <em>/ 25 GB</em></b>
+              </div>
+              <div class="strack"><i style="width: 35%"></i></div>
+              <small class="spath">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3.6 7.4h6l1.8 2.2h9v9.8a1.6 1.6 0 0 1-1.6 1.6H3.6V7.4Z" />
+                </svg>
+                D:\L4D2\left4dead2\addons
+              </small>
+            </div>
+
+            <div class="card-foot">
+              <span>5 个清单 · 35 个条目</span>
+              <a>管理 →</a>
+            </div>
+          </article>
+
+          <!-- 右列 -->
+          <div class="col-a">
+            <!-- 2. 启用分布 -->
+            <article class="card kpi-bars">
+              <div class="card-head">
+                <div>
+                  <p class="eyebrow">Breakdown</p>
+                  <h2>启用分布</h2>
+                </div>
+              </div>
+
+              <div class="hbars">
+                <div class="hbar">
+                  <div class="hrow"><span>武器</span><b>10 / 12</b></div>
+                  <div class="track"><i style="--w: 83%; animation-delay: 0.05s"></i></div>
+                </div>
+                <div class="hbar">
+                  <div class="hrow"><span>角色</span><b>5 / 6</b></div>
+                  <div class="track"><i style="--w: 62%; animation-delay: 0.12s"></i></div>
+                </div>
+                <div class="hbar">
+                  <div class="hrow"><span>地图</span><b>3 / 4</b></div>
+                  <div class="track"><i style="--w: 44%; animation-delay: 0.19s"></i></div>
+                </div>
+                <div class="hbar">
+                  <div class="hrow"><span>界面 / HUD</span><b>0 / 2</b></div>
+                  <div class="track"><i style="--w: 8%; animation-delay: 0.26s"></i></div>
+                </div>
+              </div>
+
+              <div class="note">
+                <span class="dot-live"></span>
+                硬链接已就位 · 推送不需要管理员权限
+              </div>
+            </article>
+
+            <!-- 3. 推送流量 -->
+            <article class="card kpi-curve">
+              <div class="card-head">
+                <div>
+                  <p class="eyebrow">Transfer</p>
+                  <h2>推送流量</h2>
+                </div>
+              </div>
+
+              <div class="curve-top">
+                <div class="big-num">2.4<span>GB</span></div>
+                <span class="pill">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 15.5 12 8.5l7 7" />
+                  </svg>
+                  18.2%
+                </span>
+              </div>
+              <p class="curve-sub">近 7 天写进游戏目录的体积，符号链接模式不计入</p>
+
+              <svg class="curve-svg" viewBox="0 0 400 104" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="roseFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.3" />
+                    <stop offset="100%" stop-color="#f43f5e" stop-opacity="0" />
+                  </linearGradient>
+                  <filter id="roseAura" x="-20%" y="-60%" width="140%" height="240%">
+                    <feGaussianBlur stdDeviation="7" />
+                  </filter>
+                </defs>
+
+                <g stroke="rgba(15,23,42,0.07)" stroke-width="1" stroke-dasharray="3 6">
+                  <line x1="0" y1="34" x2="400" y2="34" vector-effect="non-scaling-stroke" />
+                  <line x1="0" y1="70" x2="400" y2="70" vector-effect="non-scaling-stroke" />
+                  <line x1="0" y1="106" x2="400" y2="106" vector-effect="non-scaling-stroke" />
+                </g>
+
+                <path
+                  d="M0 82 C30 58 52 92 82 68 S132 26 168 50 S214 88 246 58 S286 30 320 44 S374 58 400 28"
+                  fill="none"
+                  stroke="#f43f5e"
+                  stroke-width="9"
+                  stroke-linecap="round"
+                  opacity="0.35"
+                  filter="url(#roseAura)"
+                  vector-effect="non-scaling-stroke"
+                />
+                <path
+                  d="M0 82 C30 58 52 92 82 68 S132 26 168 50 S214 88 246 58 S286 30 320 44 S374 58 400 28 L400 104 L0 104 Z"
+                  fill="url(#roseFill)"
+                />
+                <path
+                  d="M0 82 C30 58 52 92 82 68 S132 26 168 50 S214 88 246 58 S286 30 320 44 S374 58 400 28"
+                  fill="none"
+                  stroke="#f43f5e"
+                  stroke-width="4"
+                  stroke-linecap="round"
+                  vector-effect="non-scaling-stroke"
+                />
+              </svg>
+            </article>
+
+            <!-- 4. 本周用量 -->
+            <article class="card reports">
+              <div class="rep-head">
+                <div>
+                  <p class="eyebrow">Weekly report</p>
+                  <h2>本周用量</h2>
+                </div>
+                <div class="seg">
+                  <button class="on">7 天</button>
+                  <button>30 天</button>
+                </div>
+              </div>
+
+              <div class="rep-body">
+                <div class="stats">
+                  <div class="stat" style="--c1: #6366f1; --c2: #4f46e5; --glow: rgba(99, 102, 241, 0.55)">
+                    <div class="stat-icon">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round">
+                        <path d="M4 8.5 12 4l8 4.5-8 4.5-8-4.5Z" />
+                        <path d="m4 12.6 8 4.5 8-4.5" />
+                        <path d="m4 16.7 8 4.5 8-4.5" />
+                      </svg>
+                    </div>
+                    <div>
+                      <small>库体积</small>
+                      <b>8.7 <span style="font-size: 15px; color: #7b8798">GB</span></b>
+                    </div>
+                    <em>+0.6 GB</em>
+                    <svg class="spark-mini" viewBox="0 0 64 22" fill="none">
+                      <path d="M1 17 10 13 19 15 28 9 37 12 46 6 55 8 63 4" stroke="#6366f1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </div>
+
+                  <div class="stat" style="--c1: #10b981; --c2: #059669; --glow: rgba(16, 185, 129, 0.55)">
+                    <div class="stat-icon">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="18" cy="5.6" r="2.6" />
+                        <circle cx="6" cy="12" r="2.6" />
+                        <circle cx="18" cy="18.4" r="2.6" />
+                        <path d="m8.4 10.7 7.2-3.8M8.4 13.3l7.2 3.8" />
+                      </svg>
+                    </div>
+                    <div>
+                      <small>分享码</small>
+                      <b>24 <span style="font-size: 15px; color: #7b8798">次</span></b>
+                    </div>
+                    <em>+9</em>
+                    <svg class="spark-mini" viewBox="0 0 64 22" fill="none">
+                      <path d="M1 15 10 16 19 11 28 13 37 7 46 10 55 5 63 6" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                  </div>
+                </div>
+
+                <div class="week-wrap">
+                  <div class="week-legend">
+                    <span class="k"><i></i>推送</span>
+                    <span class="k mute"><i></i>其他日子</span>
+                  </div>
+                  <div class="week" id="week">
+                    <div class="day" style="--h: 42%"><span class="val">1.2 GB</span><span class="col"></span></div>
+                    <div class="day" style="--h: 56%"><span class="val">1.6 GB</span><span class="col"></span></div>
+                    <div class="day" style="--h: 38%"><span class="val">1.1 GB</span><span class="col"></span></div>
+                    <div class="day" style="--h: 66%"><span class="val">1.9 GB</span><span class="col"></span></div>
+                    <div class="day" style="--h: 52%"><span class="val">1.5 GB</span><span class="col"></span></div>
+                    <div class="day on" style="--h: 88%"><span class="val">2.4 GB</span><span class="col"></span></div>
+                    <div class="day" style="--h: 30%"><span class="val">0.8 GB</span><span class="col"></span></div>
+                  </div>
+                  <div class="week-x" id="weekX">
+                    <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span class="on">六</span><span>日</span>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <!-- 5. 启用率 -->
+          <article class="card gauge">
+            <div class="card-head">
+              <div>
+                <p class="eyebrow">Coverage</p>
+                <h2>启用率</h2>
+              </div>
+            </div>
+
+            <div class="gauge-ring">
+              <svg viewBox="0 0 120 120">
+                <defs>
+                  <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0%" stop-color="#fbbf24" />
+                    <stop offset="100%" stop-color="#f59e0b" />
+                  </linearGradient>
+                </defs>
+                <circle class="track" cx="60" cy="60" r="50" />
+                <circle class="val" cx="60" cy="60" r="50" />
+              </svg>
+              <div class="mid">
+                <b>78<i>%</i></b>
+                <span>18 / 24 已启用</span>
+              </div>
+            </div>
+
+            <div class="g-legend">
+              <span><i class="on"></i>已启用 18</span>
+              <span><i></i>未启用 6</span>
+            </div>
+            <p>其中 2 个和当前清单冲突</p>
+            <button class="btn-soft">查看未启用项</button>
+          </article>
+
+          <!-- 6. Hero -->
+          <article class="card hero">
+            <div class="hero-top">
+              <span class="hero-tag">Share</span>
+              <button class="play" title="预览分享码">
+                <svg viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M8.4 5.6a1 1 0 0 1 1.52-.85l8.4 5.4a1 1 0 0 1 0 1.7l-8.4 5.4a1 1 0 0 1-1.52-.85V5.6Z" />
+                </svg>
+              </button>
+              <span class="hero-cap">SR1 · 一条链接装下整个清单</span>
+            </div>
+
+            <div class="hero-body">
+              <h2>分享「死亡中心 Dead Air」</h2>
+              <p>5 个 MOD 的工坊 id 与加载顺序一起打包，对方粘贴就能复原。本地导入的文件会自动跳过，不会生成空码。</p>
+              <div class="hero-meta">
+                <span>5 个 MOD</span>
+                <span>1.8 GB</span>
+                <span>工坊条目全部在线</span>
+              </div>
+              <button class="btn-primary">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10 13.4a3.6 3.6 0 0 0 5.1 0l2.6-2.6a3.6 3.6 0 0 0-5.1-5.1L11.4 7" />
+                  <path d="M13.9 10.6a3.6 3.6 0 0 0-5.1 0l-2.6 2.6a3.6 3.6 0 0 0 5.1 5.1L12.6 17" />
+                </svg>
+                生成分享码
+              </button>
+            </div>
+          </article>
+
+          <!-- 7. 最近推送 -->
+          <article class="card activity">
+            <div class="card-head">
+              <div>
+                <p class="eyebrow">Activity</p>
+                <h2>最近推送</h2>
+              </div>
+            </div>
+
+            <ul class="feed">
+              <li style="--c: #4f46e2">
+                <span class="tick">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m5 12.6 4.3 4.3L19 7.3" />
+                  </svg>
+                </span>
+                <div>
+                  <b>AK47 换弹动作重制</b>
+                  <small>符号链接 → addons</small>
+                </div>
+                <span class="time">09:41</span>
+              </li>
+
+              <li style="--c: #10b981">
+                <span class="tick">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 4v10m0 0 3.4-3.4M12 14l-3.4-3.4" />
+                    <path d="M5 17.4V19h14v-1.6" />
+                  </svg>
+                </span>
+                <div>
+                  <b>Zoey 高清单色重绘</b>
+                  <small>硬链接 · 1.2 GB</small>
+                </div>
+                <span class="time">08:12</span>
+              </li>
+
+              <li style="--c: #f59e0b">
+                <span class="tick">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 7.5v5.2" />
+                    <circle cx="12" cy="16.6" r="0.9" fill="currentColor" stroke="none" />
+                    <path d="M10.3 4.6 3.6 16.4A2 2 0 0 0 5.3 19.4h13.4a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0Z" />
+                  </svg>
+                </span>
+                <div>
+                  <b>极简 HUD 冲突</b>
+                  <small>与「联机常用」重名</small>
+                </div>
+                <span class="time">昨天</span>
+              </li>
+
+              <li style="--c: #ec4899">
+                <span class="tick">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 13.4a3.6 3.6 0 0 0 5.1 0l2.6-2.6a3.6 3.6 0 0 0-5.1-5.1L11.4 7" />
+                    <path d="M13.9 10.6a3.6 3.6 0 0 0-5.1 0l-2.6 2.6a3.6 3.6 0 0 0 5.1 5.1L12.6 17" />
+                  </svg>
+                </span>
+                <div>
+                  <b>分享「联机常用」</b>
+                  <small>8 个条目 · 无本地文件</small>
+                </div>
+                <span class="time">昨天</span>
+              </li>
+
+              <li style="--c: #8b5cf6">
+                <span class="tick">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 3.6v6.2M12 3.6 9.2 6.4M12 3.6l2.8 2.8" />
+                    <path d="M4.6 12.4v6a2 2 0 0 0 2 2h10.8a2 2 0 0 0 2-2v-6" />
+                  </svg>
+                </span>
+                <div>
+                  <b>工坊同步完成</b>
+                  <small>新增 3 个条目</small>
+                </div>
+                <span class="time">周一</span>
+              </li>
+            </ul>
+
+            <div class="card-foot">
+              <span>最近 24 小时</span>
+              <a>全部记录 →</a>
+            </div>
+          </article>
+        </section>
+      </main>
+    </div>
+
+    <!-- ============ 设计说明 ============ -->
+    <div class="notes" id="notes" hidden>
+      <h4>Glass 这一版的规则</h4>
+      <ul>
+        <li><b>底</b>#f1f5f9 上铺五团径向光斑（indigo / violet / pink / emerald / amber，最高 24%），26s 缓慢漂移。</li>
+        <li><b>玻璃</b>白 72% + <b>28px</b> backdrop-blur + 1px 白边，圆角统一 32px；阴影只做「浮起来」，不做「凹下去」。</li>
+        <li><b>字</b>标题 Cabinet Grotesk 800、字距 -0.03em；正文 Satoshi；小标签 10px 全大写 + 0.2em 字距。</li>
+        <li><b>色</b>渐变色只给主操作、进度条和图表；其余状态一律 slate 灰阶。</li>
+        <li><b>曲线</b>SVG 直接铺满卡片宽（preserveAspectRatio=none + 非缩放描边），线一定贴到左右边界。</li>
+      </ul>
+      <div class="swatches">
+        <span class="sw" style="background: #4f46e2"></span>
+        <span class="sw" style="background: #7c3aed"></span>
+        <span class="sw" style="background: #f43f5e"></span>
+        <span class="sw" style="background: #f59e0b"></span>
+        <span class="sw" style="background: #10b981"></span>
+        <span class="sw" style="background: #f1f5f9"></span>
+      </div>
+    </div>
+
+    <script>
+      /* 侧栏 */
+      document.querySelectorAll(".nav button").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.querySelectorAll(".nav button").forEach((x) => x.classList.remove("on"));
+          b.classList.add("on");
+        });
+      });
+
+      /* 搜索：按 / 聚焦 */
+      const q = document.getElementById("q");
+      addEventListener("keydown", (e) => {
+        if (e.key === "/" && document.activeElement !== q) {
+          e.preventDefault();
+          q.focus();
+        }
+        if (e.key === "Escape") q.blur();
+      });
+
+      /* 7 天柱：点哪天哪天亮 */
+      const week = document.getElementById("week");
+      const weekX = document.getElementById("weekX");
+      week.addEventListener("click", (e) => {
+        const day = e.target.closest(".day");
+        if (!day) return;
+        [...week.children].forEach((d) => d.classList.toggle("on", d === day));
+        const i = [...week.children].indexOf(day);
+        [...weekX.children].forEach((s, j) => s.classList.toggle("on", i === j));
+      });
+
+      /* 说明浮层 */
+      const fab = document.getElementById("fab");
+      const notes = document.getElementById("notes");
+      fab.addEventListener("click", () => (notes.hidden = !notes.hidden));
+
+      /* 主操作给点反馈 */
+      document.querySelector(".btn-primary").addEventListener("click", (e) => {
+        const b = e.currentTarget;
+        const old = b.textContent;
+        b.textContent = "已生成 · 粘贴即可用";
+        b.style.filter = "saturate(0.7)";
+        setTimeout(() => {
+          b.textContent = old;
+          b.style.filter = "";
+        }, 1800);
+      });
+    </script>
+  </body>
+</html>

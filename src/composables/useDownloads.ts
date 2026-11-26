@@ -265,11 +265,17 @@ export function useDownloads() {
   );
   const history = computed(() => topLevel.value.filter((t) => !activeStatus.includes(t.status)));
   const paused = computed(() => topLevel.value.filter((t) => t.status === "paused"));
-  /** 真正在动（排队/解析/下载/复制）的条数，用来决定「全部暂停」能不能点 */
+  /**
+   * 还有活儿没干完的条数，用来决定「全部暂停」能不能点。
+   *
+   * 不能只看 queued/downloading 这几个：合集任务是「壳」，它自己不下载，
+   * 从头到尾状态都是 grouping，按状态白名单数就会数出 0，按钮永远是灰的。
+   * 这里改成「还在队列里、且不是暂停态」，壳子也算——它下面还有子任务在跑。
+   */
   const moving = computed(
     () =>
-      topLevel.value.filter((t) =>
-        ["queued", "resolving", "downloading", "copying", "verifying"].includes(t.status),
+      topLevel.value.filter(
+        (t) => t.status !== "paused" && activeStatus.includes(t.status),
       ).length,
   );
 

@@ -164,6 +164,12 @@ export interface InstallResult {
   fallback: string | null;
 }
 
+/** 切页动画效果。取值和后端 `settings::PAGE_MOTION_EFFECTS` 一一对应 */
+export type PageMotionEffect = "parallax" | "rise" | "scale" | "blur" | "wipe";
+
+/** 切页动画缓动。取值和后端 `settings::PAGE_MOTION_EASES` 一一对应 */
+export type PageMotionEase = "standard" | "soft" | "decel" | "spring";
+
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
@@ -238,6 +244,12 @@ export interface Settings {
   debugMode: boolean;
   /** 侧栏底部是否常驻一枚帧率读数（诊断用，默认关） */
   showFps: boolean;
+  /** 切页动画效果：parallax / rise / scale / blur / wipe */
+  pageMotion: PageMotionEffect;
+  /** 切页动画时长（毫秒，100–600） */
+  pageMotionMs: number;
+  /** 切页动画缓动：standard / soft / decel / spring */
+  pageMotionEase: PageMotionEase;
   /** 启动后自动给缺标题/标签的工坊 MOD 补一遍工坊数据（几千条时会跑很久） */
   autoBackfillTitles: boolean;
   /** 打开 / 关闭日志窗口的快捷键，例如 `Ctrl+F12` */
@@ -263,11 +275,27 @@ export interface ServerBlockRule {
   enabled: boolean;
 }
 
-/** 一次「启动游戏」走了哪条路：steam = Steam 协议，exe = 带参数直接执行 */
+/** 一次「启动游戏」走了哪条路：steam = Steam 协议，exe = 直接执行 */
 export interface LaunchReport {
   via: "steam" | "exe";
   /** 实际传到游戏进程的参数（走 Steam 协议时为空） */
   args: string[];
+  /** 退回 Steam 协议时的说明（比如 Steam 没在跑），正常为 null */
+  note: string | null;
+}
+
+/** 把启动选项写进 Steam 的结果 */
+export interface SteamLaunchOptionsSync {
+  /** 实际写入的 localconfig.vdf */
+  path: string;
+  /** 改的是哪个账号（userdata 下的数字目录） */
+  accountId: string;
+  /** 备份文件；值没变化时为 null */
+  backup: string | null;
+  /** 改之前 Steam 里的那串 */
+  previous: string | null;
+  /** 这次是否真的改了文件 */
+  changed: boolean;
 }
 
 /** MOD 清单里的一项：只记引用，删掉不影响库里的文件 */
@@ -1231,8 +1259,25 @@ export interface WorkshopCollection {
   cnDescriptionSegments: DescSeg[];
   /** 工坊页顶部轮播的截图地址（合集页通常只有封面，可能为空） */
   screenshots: string[];
+  /** 已链接的合集：合集里 `filetype = 2` 的子项，指向另一个合集，单独一块列出 */
+  linkedCollections: LinkedCollection[];
   /** 按作者排好的子项 */
   items: WorkshopItem[];
+}
+
+/**
+ * 合集里「已链接的合集」的卡片信息。
+ *
+ * 它不是一个可下载的物品：点开要重新解析那个合集，才会拿到它自己的物品清单。
+ */
+export interface LinkedCollection {
+  id: string;
+  title: string;
+  previewUrl: string | null;
+  /** 那个合集直接包含多少件东西 */
+  itemCount: number;
+  views: number;
+  favorited: number;
 }
 
 /** `workshop_resolve` 的返回：单个物品，或者一个合集 */

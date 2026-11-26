@@ -1,0 +1,1978 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SafeRoom · Steam 接口调试台</title>
+<style>
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  :root {
+    color-scheme: dark;
+    --bg: #0b0e13;
+    --bg-elev: #11151d;
+    --panel: #141924;
+    --panel2: #0f141c;
+    --line: #232b3a;
+    --line-soft: #1a2130;
+    --text: #e8edf7;
+    --dim: #8e9ab1;
+    --dim2: #67718a;
+    --accent: #5aa9e6;
+    --accent-soft: #1d3348;
+    --accent-ink: #07121c;
+    --ok: #54d39b;
+    --ok-soft: #14352a;
+    --warn: #e9b35c;
+    --warn-soft: #3a2c14;
+    --err: #f0736f;
+    --err-soft: #3a1c1d;
+    --mono: ui-monospace, SFMono-Regular, "Cascadia Mono", Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --r: 10px;
+  }
+  html[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f2f5fa;
+    --bg-elev: #ffffff;
+    --panel: #ffffff;
+    --panel2: #f7f9fc;
+    --line: #dde4ef;
+    --line-soft: #e9eef6;
+    --text: #1a2230;
+    --dim: #5d6b82;
+    --dim2: #8693a8;
+    --accent: #1f7ac0;
+    --accent-soft: #e6f1fb;
+    --accent-ink: #ffffff;
+    --ok: #14855c;
+    --ok-soft: #e3f6ee;
+    --warn: #9a6410;
+    --warn-soft: #fbf0da;
+    --err: #c2382f;
+    --err-soft: #fbe7e5;
+  }
+  html, body { margin: 0; }
+  body {
+    min-height: 100vh;
+    background:
+      radial-gradient(1100px 460px at 8% -12%, rgba(90,169,230,.13), transparent 62%),
+      radial-gradient(900px 420px at 96% 0%, rgba(140,110,230,.10), transparent 58%),
+      var(--bg);
+    color: var(--text);
+    font: 13.5px/1.55 var(--sans);
+    -webkit-font-smoothing: antialiased;
+  }
+  code, .mono { font-family: var(--mono); }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  /* ---------- 顶部 ---------- */
+  .top {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding: 12px 20px;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
+    backdrop-filter: blur(10px);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 11px; min-width: 0; }
+  .mark {
+    width: 32px; height: 32px; border-radius: 9px; flex: none;
+    display: grid; place-items: center;
+    font: 700 11.5px/1 var(--mono); letter-spacing: .5px;
+    color: #04121c;
+    background: linear-gradient(145deg, #8fd0ff, #4b9edd 55%, #2f7cbb);
+    box-shadow: 0 2px 10px rgba(90,169,230,.35), inset 0 1px 0 rgba(255,255,255,.5);
+  }
+  .brand h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: .2px; }
+  .brand p { margin: 1px 0 0; font-size: 11.5px; color: var(--dim); }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .kbd-hint { font-size: 11px; color: var(--dim2); margin-right: 2px; }
+  @media (max-width: 780px) { .kbd-hint { display: none; } }
+
+  /* ---------- 通用控件 ---------- */
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 12px; border-radius: 8px; cursor: pointer;
+    border: 1px solid var(--line);
+    background: var(--panel2); color: var(--text);
+    font-size: 12.5px; font-weight: 550; white-space: nowrap;
+    transition: border-color .15s, background .15s, transform .06s;
+  }
+  .btn:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .btn:active { transform: translateY(1px); }
+  .btn:focus-visible, .tab:focus-visible, .mini:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn.primary {
+    background: linear-gradient(180deg, #6fb7ec, #4b9cd9);
+    border-color: #3f8fcb; color: #04121c; font-weight: 650;
+    box-shadow: 0 1px 0 rgba(255,255,255,.35) inset;
+  }
+  .btn.primary:hover { background: linear-gradient(180deg, #7cc0f2, #54a5e2); }
+  .btn.ghost { background: transparent; }
+  .btn.icon { padding: 7px 9px; }
+  .btn[disabled] { opacity: .45; cursor: not-allowed; transform: none; }
+
+  .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .field > label { font-size: 11.5px; font-weight: 600; color: var(--dim); letter-spacing: .2px; }
+  .field > label .dim { font-weight: 400; }
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    width: 100%; padding: 7px 10px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--text);
+    font-size: 13px; transition: border-color .15s, box-shadow .15s;
+  }
+  input:focus, select:focus, textarea:focus {
+    outline: none; border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+  }
+  textarea { resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
+  input::placeholder, textarea::placeholder { color: var(--dim2); }
+  input[readonly] { color: var(--dim); background: color-mix(in srgb, var(--panel2) 60%, var(--bg)); }
+  .input-row { display: flex; gap: 6px; align-items: center; }
+  .input-row input { flex: 1; }
+  .unit { font-size: 11.5px; color: var(--dim); }
+
+  /* ---------- 全局参数 ---------- */
+  .globals {
+    display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end;
+    padding: 12px 20px 13px;
+    border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-elev) 70%, transparent);
+  }
+  .globals .grow { flex: 1 1 320px; }
+  .globals .w-lang { flex: 0 0 132px; }
+  .globals .w-timeout { flex: 0 0 96px; }
+  .tag {
+    display: inline-block; padding: 1px 6px; border-radius: 5px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: .2px;
+    background: var(--accent-soft); color: var(--accent);
+    border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  }
+  .tag.muted { background: var(--panel2); color: var(--dim); border-color: var(--line); }
+  .privacy { font-size: 11px; color: var(--dim2); }
+
+  .adv { padding: 12px 20px 14px; border-bottom: 1px solid var(--line); background: var(--panel2); }
+  .adv .adv-grid { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .adv .adv-grid .field { flex: 1 1 300px; }
+  details.cors {
+    border: 1px solid var(--line); border-radius: var(--r);
+    background: var(--panel); padding: 10px 12px;
+  }
+  details.cors > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--accent); }
+  details.cors p { color: var(--dim); font-size: 12px; }
+  details.cors pre {
+    margin: 8px 0; padding: 10px 12px; border-radius: 8px; overflow: auto;
+    background: var(--panel2); border: 1px solid var(--line-soft);
+    font: 11.5px/1.6 var(--mono); color: var(--text); max-height: 260px;
+  }
+  details.cors ol { color: var(--dim); font-size: 12px; padding-left: 18px; margin: 6px 0; }
+  details.cors li { margin: 3px 0; }
+
+  /* ---------- 主区 ---------- */
+  main {
+    display: grid; grid-template-columns: minmax(380px, 470px) minmax(0, 1fr);
+    gap: 16px; padding: 16px 20px 24px; align-items: start;
+    max-width: 1560px; margin: 0 auto;
+  }
+  @media (max-width: 1120px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    .right { position: static !important; }
+  }
+
+  .tabs { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 6px 10px 6px 7px; border-radius: 8px; cursor: pointer;
+    border: 1px solid transparent; background: transparent; color: var(--dim);
+    font-size: 12.5px; font-weight: 550;
+  }
+  .tab:hover { color: var(--text); background: color-mix(in srgb, var(--panel) 70%, transparent); }
+  .tab .n {
+    display: grid; place-items: center; width: 17px; height: 17px; border-radius: 5px;
+    font: 600 10px/1 var(--mono); background: var(--panel2); color: var(--dim2);
+    border: 1px solid var(--line-soft);
+  }
+  .tab[aria-selected="true"] {
+    color: var(--text); background: var(--panel); border-color: var(--line);
+    box-shadow: 0 1px 0 rgba(255,255,255,.03) inset;
+  }
+  .tab[aria-selected="true"] .n { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+
+  .panel {
+    display: none;
+    border: 1px solid var(--line); border-radius: 12px;
+    background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 96%, white 4%), var(--panel));
+    padding: 15px 16px 16px;
+    box-shadow: 0 1px 2px rgba(0,0,0,.12);
+  }
+  .panel.active { display: block; animation: fade .16s ease-out; }
+  @keyframes fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+  .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .panel-head h2 { margin: 0; font-size: 13.5px; font-weight: 650; display: flex; align-items: center; gap: 7px; }
+  .panel-head h2 .num {
+    display: grid; place-items: center; width: 19px; height: 19px; border-radius: 6px;
+    font: 700 10.5px/1 var(--mono); color: var(--accent); background: var(--accent-soft);
+  }
+  .ep { font-size: 10.5px; color: var(--dim2); font-family: var(--mono); }
+  .hint {
+    margin: 9px 0 13px; padding: 8px 10px; border-radius: 8px;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    color: var(--dim); font-size: 11.8px; line-height: 1.6;
+  }
+  .hint b { color: var(--text); font-weight: 600; }
+  .hint code { color: var(--accent); font-size: 11px; }
+
+  .chips { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; }
+  .mini {
+    padding: 3px 7px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--panel2); color: var(--dim);
+    font-size: 11px; font-family: var(--mono);
+  }
+  .mini:hover { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .mini.on { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: var(--accent-soft); }
+
+  .checks { display: flex; gap: 14px; flex-wrap: wrap; margin: 11px 0 3px; }
+  .checks label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); cursor: pointer; }
+  .checks input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px; }
+
+  .row-end { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; }
+  .row-end .dim { font-size: 11.5px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .stack { display: flex; flex-direction: column; gap: 11px; }
+  .key-warn { display: none; margin-top: 10px; padding: 7px 10px; border-radius: 8px; font-size: 11.5px; color: var(--warn); background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); }
+  .key-warn.on { display: block; }
+
+  details.paste { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 11px; }
+  details.paste > summary { cursor: pointer; font-size: 11.5px; color: var(--dim); }
+  details.paste > summary:hover { color: var(--accent); }
+  details.paste textarea { margin-top: 8px; }
+
+  /* ---------- 右侧响应 ---------- */
+  .right { display: flex; flex-direction: column; gap: 10px; position: sticky; top: 66px; min-width: 0; }
+  .resp-card {
+    border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+    background: var(--panel); min-height: 420px; display: flex; flex-direction: column;
+  }
+  .resp-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    padding: 10px 13px; border-bottom: 1px solid var(--line);
+    background: color-mix(in srgb, var(--bg-elev) 55%, var(--panel));
+  }
+  .rh-main { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+  .rh-main b { font-size: 12.5px; font-weight: 650; }
+  .rh-meta { display: flex; align-items: center; gap: 10px; font-size: 11px; color: var(--dim2); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 8px; border-radius: 999px;
+    font: 650 11px/1.6 var(--mono); letter-spacing: .3px;
+  }
+  .pill.ok { color: var(--ok); background: var(--ok-soft); border: 1px solid color-mix(in srgb, var(--ok) 32%, transparent); }
+  .pill.bad { color: var(--err); background: var(--err-soft); border: 1px solid color-mix(in srgb, var(--err) 32%, transparent); }
+  .pill.warn { color: var(--warn); background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent); }
+  .pill.idle { color: var(--dim); background: var(--panel2); border: 1px solid var(--line); }
+  .rh-url {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 13px; border-bottom: 1px solid var(--line-soft);
+    font: 11px/1.5 var(--mono); color: var(--dim2);
+    background: color-mix(in srgb, var(--panel2) 65%, transparent);
+  }
+  .rh-url .u { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .resp-tabs { display: flex; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  .rtab {
+    padding: 6px 10px; border: none; background: transparent; color: var(--dim);
+    font-size: 12px; font-weight: 550; cursor: pointer;
+    border-bottom: 2px solid transparent; border-radius: 6px 6px 0 0;
+  }
+  .rtab:hover { color: var(--text); background: color-mix(in srgb, var(--panel2) 70%, transparent); }
+  .rtab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+  .rtab[disabled] { opacity: .35; cursor: not-allowed; }
+
+  .resp-body { flex: 1; overflow: auto; max-height: calc(100vh - 318px); min-height: 320px; }
+  @media (max-width: 1120px) { .resp-body { max-height: 62vh; } }
+  .resp-body > .pad { padding: 13px 14px; }
+  pre.code {
+    margin: 0; padding: 13px 14px; overflow: auto;
+    font: 12px/1.62 var(--mono); color: var(--text);
+    white-space: pre; tab-size: 2;
+  }
+  .j-key { color: #8fb8ff; }
+  .j-str { color: #a5dfa0; }
+  .j-num { color: #e9b35c; }
+  .j-bool { color: #c79bf5; }
+  .j-null { color: var(--dim2); }
+  html[data-theme="light"] .j-key { color: #1b5fbf; }
+  html[data-theme="light"] .j-str { color: #1a7a3d; }
+  html[data-theme="light"] .j-num { color: #9a5b00; }
+  html[data-theme="light"] .j-bool { color: #7135b8; }
+
+  .empty { padding: 46px 24px; text-align: center; color: var(--dim); }
+  .empty .mark2 { font-size: 26px; color: var(--accent); opacity: .6; }
+  .empty h3 { margin: 8px 0 4px; font-size: 13.5px; color: var(--text); font-weight: 600; }
+  .empty p { margin: 0 auto; max-width: 460px; font-size: 12px; line-height: 1.7; }
+  .empty ul { display: inline-block; text-align: left; margin: 12px 0 0; padding-left: 18px; font-size: 11.5px; }
+  .empty li { margin: 3px 0; }
+
+  .note { padding: 11px 13px; border-radius: 9px; font-size: 12px; line-height: 1.7; }
+  .note.warn { background: var(--warn-soft); border: 1px solid color-mix(in srgb, var(--warn) 26%, transparent); color: var(--text); }
+  .note.err { background: var(--err-soft); border: 1px solid color-mix(in srgb, var(--err) 26%, transparent); }
+  .note.err strong { color: var(--err); }
+  .note ul { margin: 6px 0 0; padding-left: 18px; color: var(--dim); }
+  .note li { margin: 3px 0; }
+
+  .tbl { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .tbl th {
+    text-align: left; font-size: 10.5px; letter-spacing: .4px; text-transform: uppercase;
+    color: var(--dim2); font-weight: 600; padding: 7px 9px; border-bottom: 1px solid var(--line);
+    white-space: nowrap; background: color-mix(in srgb, var(--panel2) 55%, transparent);
+    position: sticky; top: 0; backdrop-filter: blur(4px);
+  }
+  .tbl td { padding: 7px 9px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+  .tbl tr:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+  .tbl td.mono, .tbl th.mono { font-family: var(--mono); font-size: 11.5px; white-space: nowrap; }
+  .tbl .id { color: var(--dim); }
+  .clamp1 { display: inline-block; max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+  .clamp2 { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; max-width: 260px; font-size: 11.5px; color: var(--dim); }
+
+  .stat-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 11px; }
+  .stat {
+    padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line);
+    background: var(--panel2); min-width: 92px;
+  }
+  .stat .k { font-size: 10px; color: var(--dim2); letter-spacing: .3px; }
+  .stat .v { font: 600 14px/1.4 var(--mono); color: var(--text); }
+  .stat .v.small { font-size: 12px; }
+  .stat .v.warn { color: var(--warn); }
+
+  .taglist { display: flex; gap: 4px; flex-wrap: wrap; max-width: 300px; }
+  .taglist span {
+    padding: 1px 6px; border-radius: 5px; font-size: 10.5px;
+    background: var(--panel2); border: 1px solid var(--line-soft); color: var(--dim);
+  }
+
+  /* 历史 */
+  .hist-wrap { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); overflow: hidden; }
+  .hist-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 7px 11px; border-bottom: 1px solid var(--line-soft);
+    font-size: 11px; color: var(--dim2); letter-spacing: .3px;
+  }
+  .hist { display: flex; flex-direction: column; max-height: 168px; overflow: auto; }
+  .hitem {
+    display: flex; align-items: center; gap: 9px; width: 100%;
+    padding: 6px 11px; border: none; border-bottom: 1px solid var(--line-soft);
+    background: transparent; color: var(--text); cursor: pointer; text-align: left;
+    font-size: 11.5px;
+  }
+  .hitem:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .hitem[aria-current="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .hdot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--dim2); }
+  .hdot.ok { background: var(--ok); }
+  .hdot.bad { background: var(--err); }
+  .hlabel { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hms { font-family: var(--mono); color: var(--dim2); font-size: 10.5px; }
+  .htime { font-family: var(--mono); color: var(--dim2); font-size: 10.5px; width: 54px; text-align: right; }
+  .hist-empty { padding: 14px 11px; font-size: 11.5px; color: var(--dim2); }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 14px);
+    padding: 8px 14px; border-radius: 9px; z-index: 60;
+    background: #0a1220; color: #eaf2fb; border: 1px solid #2a3a52;
+    font-size: 12.5px; box-shadow: 0 8px 26px rgba(0,0,0,.4);
+    opacity: 0; pointer-events: none; transition: opacity .18s, transform .18s;
+  }
+  html[data-theme="light"] .toast { background: #1a2433; }
+  .toast.on { opacity: 1; transform: translate(-50%, 0); }
+
+  footer { padding: 0 20px 26px; max-width: 1560px; margin: 0 auto; }
+  .foot-inner {
+    border-top: 1px solid var(--line); padding-top: 11px;
+    font-size: 11px; color: var(--dim2); display: flex; gap: 14px; flex-wrap: wrap;
+  }
+  .foot-inner code { color: var(--dim); font-size: 10.5px; }
+
+  body.busy .btn.primary { opacity: .6; }
+  .spin { display: inline-block; width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid currentColor; border-right-color: transparent; animation: spin .7s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="mark">SR</div>
+    <div>
+      <h1>Steam 接口调试台</h1>
+      <p>官方端点直连 · 不用任何中转</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span class="kbd-hint">Ctrl / ⌘ + Enter 发送</span>
+    <button class="btn" id="sweepBtn" title="依次请求全部接口，给一张通过/失败表">跑一遍全部</button>
+    <button class="btn ghost" id="exportBtn">导出报告</button>
+    <button class="btn icon ghost" id="themeBtn" title="切换明暗">◐</button>
+  </div>
+</header>
+
+<section class="globals">
+  <div class="field grow">
+    <label for="apiKey">Steam Web API Key <span class="tag">官方详情 / 浏览列表</span></label>
+    <div class="input-row">
+      <input id="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="32 位十六进制；留空则只用匿名接口">
+      <button class="btn ghost" id="keyEye" type="button" title="显示 / 隐藏">显示</button>
+      <a class="btn ghost" href="https://steamcommunity.com/dev/apikey" target="_blank" rel="noreferrer">申请</a>
+    </div>
+  </div>
+  <div class="field w-lang">
+    <label for="lang">语言</label>
+    <select id="lang"></select>
+  </div>
+  <div class="field w-timeout">
+    <label for="timeout">超时</label>
+    <div class="input-row">
+      <input id="timeout" type="number" min="1000" step="1000">
+      <span class="unit">ms</span>
+    </div>
+  </div>
+  <button class="btn ghost" id="advToggle" type="button" aria-expanded="false">高级</button>
+</section>
+
+<section class="adv" id="adv" hidden>
+  <div class="adv-grid">
+    <div class="field">
+      <label for="apiBase">接口前缀（默认官方 api.steampowered.com）</label>
+      <input id="apiBase" type="text" spellcheck="false" placeholder="留空 = https://api.steampowered.com">
+    </div>
+    <div class="field">
+      <label for="webBase">网页前缀（默认官方 steamcommunity.com）</label>
+      <input id="webBase" type="text" spellcheck="false" placeholder="留空 = https://steamcommunity.com">
+    </div>
+  </div>
+  <p class="privacy" style="margin:0 0 10px">
+    页面不预置任何中转地址。这两项只在你自己起了本机反代（例如 <code>node proxy.mjs</code>）时才需要改。
+  </p>
+  <details class="cors">
+    <summary>浏览器被 CORS 拦住时怎么办</summary>
+    <ol>
+      <li>先切到响应的「cURL」页，把命令贴到终端跑。能通就说明网络没问题，是浏览器的同源策略拦的。</li>
+      <li>「工坊网页」面板支持直接粘贴页面源码做结构检查，不需要联网。</li>
+      <li>或者在本机起下面这个零依赖反代，再把「接口前缀」改成 <code>http://127.0.0.1:8787</code>。</li>
+    </ol>
+    <pre id="proxyScript">// proxy.mjs — 本机反代，只转发到官方 api.steampowered.com
+// 用法: node proxy.mjs
+import http from "node:http";
+
+const TARGET = "https://api.steampowered.com";
+const PORT = 8787;
+
+http.createServer(async (req, res) => {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  try {
+    const upstream = await fetch(TARGET + req.url, {
+      method: req.method,
+      headers: {
+        "content-type": req.headers["content-type"] || "application/x-www-form-urlencoded",
+      },
+      body: req.method === "GET" || req.method === "HEAD" ? undefined : Buffer.concat(chunks),
+    });
+    const body = Buffer.from(await upstream.arrayBuffer());
+    res.writeHead(upstream.status, {
+      "content-type": upstream.headers.get("content-type") || "application/json",
+      "access-control-allow-origin": "*",
+      "cache-control": "no-store",
+    });
+    res.end(body);
+  } catch (e) {
+    res.writeHead(502, { "access-control-allow-origin": "*" });
+    res.end(String(e));
+  }
+}).listen(PORT, "127.0.0.1", () => console.log("proxy ready: http://127.0.0.1:" + PORT));</pre>
+    <button class="btn ghost" id="copyProxy" type="button">复制脚本</button>
+  </details>
+</section>
+
+<main>
+  <section class="left">
+    <nav class="tabs" id="tabs" role="tablist">
+      <button class="tab" role="tab" data-tab="details" aria-selected="true" title="ISteamRemoteStorage/GetPublishedFileDetails"><span class="n">1</span>匿名</button>
+      <button class="tab" role="tab" data-tab="official" aria-selected="false" title="IPublishedFileService/GetDetails"><span class="n">2</span>官方</button>
+      <button class="tab" role="tab" data-tab="collection" aria-selected="false" title="ISteamRemoteStorage/GetCollectionDetails"><span class="n">3</span>合集</button>
+      <button class="tab" role="tab" data-tab="query" aria-selected="false" title="IPublishedFileService/QueryFiles"><span class="n">4</span>浏览</button>
+      <button class="tab" role="tab" data-tab="page" aria-selected="false" title="steamcommunity.com 工坊页面"><span class="n">5</span>网页</button>
+      <button class="tab" role="tab" data-tab="probe" aria-selected="false" title="匿名详情探测"><span class="n">6</span>探测</button>
+    </nav>
+
+    <!-- 1 匿名详情 -->
+    <div class="panel active" data-panel="details">
+      <div class="panel-head">
+        <h2><span class="num">1</span>匿名详情</h2>
+        <code class="ep">POST /ISteamRemoteStorage/GetPublishedFileDetails/v1/</code>
+      </div>
+      <p class="hint">
+        程序里用来拉物品详情、以及设置页的连通性探测。不需要 key，但 <b>国内多数网络要代理</b>。
+        参数：<code>itemcount</code> + <code>publishedfileids[n]</code> + <code>language</code>。
+      </p>
+      <div class="field">
+        <label>物品 ID <span class="dim">（每行一个或用逗号分隔，超过 100 个自动分批）</span></label>
+        <textarea data-ids rows="4" spellcheck="false"></textarea>
+        <div class="chips" data-presets="ids"></div>
+      </div>
+      <div class="row-end">
+        <span class="dim" data-count></span>
+        <button class="btn primary" data-send="details" type="button">发送请求</button>
+      </div>
+    </div>
+
+    <!-- 2 官方详情 -->
+    <div class="panel" data-panel="official">
+      <div class="panel-head">
+        <h2><span class="num">2</span>官方详情</h2>
+        <code class="ep">GET /IPublishedFileService/GetDetails/v1/?key=…</code>
+      </div>
+      <p class="hint">
+        配了 key 时程序<b>优先</b>走这条，失败再静默回退到匿名接口。
+        注意它的字段和匿名接口不一样：<code>description</code> / <code>file_description</code>、
+        <code>banned</code> 是布尔、而且 <b>不给 file_url</b>。
+      </p>
+      <div class="field">
+        <label>物品 ID <span class="dim">（每行一个或用逗号分隔，超过 100 个自动分批）</span></label>
+        <textarea data-ids rows="4" spellcheck="false"></textarea>
+        <div class="chips" data-presets="ids"></div>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="optTags" checked> includetags=true</label>
+        <label><input type="checkbox" id="optChildren" checked> includechildren=true</label>
+      </div>
+      <div class="key-warn" data-keywarn>官方接口需要先在顶部填 Steam Web API Key。</div>
+      <div class="row-end">
+        <span class="dim" data-count></span>
+        <button class="btn primary" data-send="official" type="button">发送请求</button>
+      </div>
+    </div>
+
+    <!-- 3 合集 -->
+    <div class="panel" data-panel="collection">
+      <div class="panel-head">
+        <h2><span class="num">3</span>合集探测</h2>
+        <code class="ep">POST /ISteamRemoteStorage/GetCollectionDetails/v1/</code>
+      </div>
+      <p class="hint">
+        程序靠它判断「这个 id 是不是合集」。<b>result=1 才是合集</b>（带 <code>children[]</code>），
+        <code>result=9</code> 表示不是合集或不可见。合集绝不能当普通物品下载——那只会下到一张封面 jpg。
+      </p>
+      <div class="stack">
+        <div class="field">
+          <label>合集 / 物品 ID</label>
+          <input id="collectionId" type="text" spellcheck="false" placeholder="例如 2927240371">
+          <div class="chips" data-presets="collection"></div>
+        </div>
+      </div>
+      <div class="row-end">
+        <span class="dim">参数：collectioncount=1 · publishedfileids[0]</span>
+        <button class="btn primary" data-send="collection" type="button">发送请求</button>
+      </div>
+    </div>
+
+    <!-- 4 浏览列表 -->
+    <div class="panel" data-panel="query">
+      <div class="panel-head">
+        <h2><span class="num">4</span>浏览列表</h2>
+        <code class="ep">GET /IPublishedFileService/QueryFiles/v1/?key=…&amp;input_json=…</code>
+      </div>
+      <p class="hint">
+        程序「直连 Steam」时翻工坊用这条。所有筛选都塞进 <code>input_json</code>——
+        实测用普通 query 参数传 <code>requiredtags</code> 会被<b>静默忽略</b>，返回全库。
+      </p>
+      <div class="stack">
+        <div class="grid2">
+          <div class="field">
+            <label>排序</label>
+            <select id="bSort">
+              <option value="recent_updated">recent_updated · 最近更新</option>
+              <option value="trend">trend · 热门</option>
+              <option value="newest">newest · 最新</option>
+              <option value="top_rated">top_rated · 评分最高</option>
+              <option value="most_subscribed">most_subscribed · 订阅最多</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>页码</label>
+            <input id="bPage" type="number" min="1" max="100" value="1">
+          </div>
+        </div>
+        <div class="field">
+          <label>搜索词</label>
+          <input id="bSearch" type="text" placeholder="留空 = 按排序浏览" spellcheck="false">
+        </div>
+        <div class="field">
+          <label>标签 <span class="dim">（逗号分隔，作为 requiredtags 数组）</span></label>
+          <input id="bTags" type="text" placeholder="Campaigns, Co-op" spellcheck="false">
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label>filetype</label>
+            <select id="bFiletype">
+              <option value="0">0 · 物品</option>
+              <option value="1">1 · 合集</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>query_type（自动）</label>
+            <input id="bQtype" type="text" readonly>
+          </div>
+        </div>
+        <div class="checks">
+          <label><input type="checkbox" id="bMatch"> match_all_tags</label>
+          <label><input type="checkbox" id="bMimic" checked> 有搜索词时强制 query_type=12（程序行为）</label>
+        </div>
+      </div>
+      <div class="key-warn" data-keywarn>浏览列表需要先在顶部填 Steam Web API Key。</div>
+      <div class="row-end">
+        <span class="dim">numperpage=100 · appid=550 · cache_max_age_seconds=120</span>
+        <button class="btn primary" data-send="query" type="button">发送请求</button>
+      </div>
+    </div>
+
+    <!-- 5 工坊网页 -->
+    <div class="panel" data-panel="page">
+      <div class="panel-head">
+        <h2><span class="num">5</span>工坊网页</h2>
+        <code class="ep">GET steamcommunity.com/sharedfiles/filedetails/</code>
+      </div>
+      <p class="hint">
+        接口不给的字段只能从网页抓：<b>中文标题 / 中文简介 / 星级 / 评价数 / 标签分组 / 截图</b>。
+        程序会带 <code>Accept-Language: zh-CN</code> 和 <code>l=&lt;语言&gt;</code>。
+        浏览器一般会因 CORS 拦掉这条（见下方兜底）。
+      </p>
+      <div class="stack">
+        <div class="field">
+          <label>物品 / 合集 ID</label>
+          <input id="pageId" type="text" spellcheck="false" placeholder="例如 2927231410">
+          <div class="chips" data-presets="page"></div>
+        </div>
+        <div class="field">
+          <label>语言参数 l=</label>
+          <input id="pageToken" type="text" readonly>
+        </div>
+      </div>
+      <div class="row-end">
+        <span class="dim mono" id="pageUrlHint"></span>
+        <button class="btn primary" data-send="page" type="button">发送请求</button>
+      </div>
+      <details class="paste">
+        <summary>拿不到页面？把源码粘进来做结构检查</summary>
+        <textarea id="pagePaste" rows="5" spellcheck="false" placeholder="浏览器里 Ctrl+U 打开页面源码，全选复制粘贴到这里"></textarea>
+        <div class="row-end" style="margin-top:8px">
+          <span class="dim">只做粗略检查，不联网</span>
+          <button class="btn" id="parsePaste" type="button">解析粘贴内容</button>
+        </div>
+      </details>
+    </div>
+
+    <!-- 6 连通性 -->
+    <div class="panel" data-panel="probe">
+      <div class="panel-head">
+        <h2><span class="num">6</span>连通性探测</h2>
+        <code class="ep">POST /ISteamRemoteStorage/GetPublishedFileDetails/v1/</code>
+      </div>
+      <p class="hint">
+        和设置页「测试连接」同一套逻辑：拿一个真实物品打一次匿名详情。
+        <b>只要 HTTP 200 就算可达</b>；<code>result=1</code> 说明物品查询也正常，
+        其它 result 只代表这个 id 取不到，不代表网络坏。
+      </p>
+      <div class="stack">
+        <div class="field">
+          <label>探测用物品 ID</label>
+          <input id="probeId" type="text" spellcheck="false">
+          <div class="chips" data-presets="probe"></div>
+        </div>
+      </div>
+      <div class="row-end">
+        <span class="dim">程序默认用 3727233094</span>
+        <button class="btn primary" data-send="probe" type="button">开始探测</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="right">
+    <div class="resp-card">
+      <div class="resp-head" id="respHead"></div>
+      <div class="rh-url" id="respUrl" hidden></div>
+      <div class="resp-tabs" id="respTabs"></div>
+      <div class="resp-body" id="respBody"></div>
+    </div>
+    <div class="hist-wrap">
+      <div class="hist-head">
+        <span>历史（本次会话）</span>
+        <button class="mini" id="clearHist" type="button">清空</button>
+      </div>
+      <div class="hist" id="hist"></div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="foot-inner">
+    <span>只打这 5 个官方端点：</span>
+    <code>api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/</code>
+    <code>api.steampowered.com/IPublishedFileService/GetDetails/v1/</code>
+    <code>api.steampowered.com/ISteamRemoteStorage/GetCollectionDetails/v1/</code>
+    <code>api.steampowered.com/IPublishedFileService/QueryFiles/v1/</code>
+    <code>steamcommunity.com/sharedfiles/filedetails/</code>
+  </div>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<noscript><p style="padding:20px">这个页面要跑 JavaScript。</p></noscript>
+
+<script>
+(() => {
+  'use strict';
+
+  const API = 'https://api.steampowered.com';
+  const WEB = 'https://steamcommunity.com';
+
+  // [key, 显示名, API 数字 code, 网页 l= token]
+  const LANGS = [
+    ['schinese', '简体中文', 7, 'schinese'],
+    ['tchinese', '繁體中文', 8, 'tchinese'],
+    ['english', 'English', 1, 'english'],
+    ['japanese', '日本語', 11, 'japanese'],
+    ['koreana', '한국어', 5, 'koreana'],
+    ['russian', 'Русский', 9, 'russian'],
+    ['german', 'Deutsch', 2, 'german'],
+    ['french', 'Français', 3, 'french'],
+    ['spanish', 'Español', 6, 'spanish'],
+    ['portuguese', 'Português', 12, 'portuguese'],
+    ['brazilian', 'Português-BR', 23, 'brazilian'],
+    ['polish', 'Polski', 13, 'polish'],
+    ['thai', 'ไทย', 10, 'thai'],
+    ['vietnamese', 'Tiếng Việt', 28, 'vietnamese'],
+    ['italian', 'Italiano', 4, 'italian'],
+  ];
+  const LANG = Object.fromEntries(LANGS.map(([k, label, code, token]) => [k, { label, code, token }]));
+
+  const EP = {
+    details: '匿名详情',
+    official: '官方详情',
+    collection: '合集探测',
+    query: '浏览列表',
+    page: '工坊网页',
+    probe: '连通性',
+  };
+
+  const SORTS = { trend: 3, newest: 1, top_rated: 0, most_subscribed: 9, recent_updated: 21 };
+
+  const PRESETS = {
+    ids: [
+      ['探测物品 3727233094', '3727233094'],
+      ['物品 2927231410', '2927231410'],
+      ['合集 2927240371', '2927240371'],
+    ],
+    collection: [['合集 2927240371', '2927240371'], ['物品 2927231410', '2927231410']],
+    page: [['物品 2927231410', '2927231410'], ['合集 2927240371', '2927240371']],
+    probe: [['默认 3727233094', '3727233094']],
+  };
+
+  const LS = 'safesteam.apiTester.v1';
+  const DEFAULTS = {
+    panel: 'details',
+    ids: '3727233094\n2927231410',
+    key: '',
+    lang: 'schinese',
+    timeout: 15000,
+    apiBase: '',
+    webBase: '',
+    showKey: false,
+    officialTags: true,
+    officialChildren: true,
+    collectionId: '2927240371',
+    pageId: '2927231410',
+    probeId: '3727233094',
+    browse: { sort: 'recent_updated', page: 1, search: '', tags: '', match: false, filetype: 0, mimic: true },
+    theme: '',
+    rtab: 'overview',
+  };
+
+  const state = { ...DEFAULTS, browse: { ...DEFAULTS.browse }, rbatch: 0 };
+  try {
+    const saved = JSON.parse(localStorage.getItem(LS) || '{}');
+    Object.assign(state, saved);
+    state.browse = { ...DEFAULTS.browse, ...(saved.browse || {}) };
+  } catch (_) { /* 忽略坏存档 */ }
+
+  const $ = (sel, el = document) => el.querySelector(sel);
+  const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+
+  let seq = 0;
+  let history = [];
+  let current = null;
+
+  /* ---------------- 工具 ---------------- */
+
+  const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const attr = (s) => esc(s).replace(/"/g, '&quot;');
+
+  function fmtBytes(n) {
+    if (!n && n !== 0) return '—';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1024 / 1024).toFixed(2) + ' MB';
+  }
+
+  function fmtTime(sec) {
+    const n = Number(sec);
+    if (!n) return '—';
+    const d = new Date(n * 1000);
+    if (Number.isNaN(d.getTime())) return '—';
+    const p = (x) => String(x).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function clock(ts) {
+    const d = new Date(ts);
+    const p = (x) => String(x).padStart(2, '0');
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+
+  function langCode() { return (LANG[state.lang] || LANG.schinese).code; }
+  function langToken() { return (LANG[state.lang] || LANG.schinese).token; }
+
+  function parseIds(raw) {
+    const out = [];
+    const seen = new Set();
+    const text = String(raw || '');
+    const re = /(?:[?&]id=)(\d{4,})|(\d{4,})/g;
+    let m;
+    while ((m = re.exec(text))) {
+      const id = m[1] || m[2];
+      if (!seen.has(id)) { seen.add(id); out.push(id); }
+    }
+    return out;
+  }
+
+  function chunk(arr, n) {
+    const out = [];
+    for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+    return out;
+  }
+
+  function apiOrigin() { return (state.apiBase || API).replace(/\/+$/, ''); }
+  function webOrigin() { return (state.webBase || WEB).replace(/\/+$/, ''); }
+
+  function maskKey(s) {
+    if (state.showKey) return s;
+    return String(s)
+      .replace(/([?&]key=)([0-9a-fA-F]{4})[0-9a-fA-F]*/g, '$1$2…')
+      .replace(/(&quot;?key&quot;?\s*[:=]\s*&quot;?)([0-9a-fA-F]{4})[0-9a-fA-F]*/g, '$1$2…');
+  }
+
+  function toast(msg) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.classList.add('on');
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => el.classList.remove('on'), 2000);
+  }
+
+  function save() {
+    try {
+      localStorage.setItem(LS, JSON.stringify({
+        panel: state.panel, ids: state.ids, key: state.key, lang: state.lang,
+        timeout: state.timeout, apiBase: state.apiBase, webBase: state.webBase,
+        showKey: state.showKey, officialTags: state.officialTags, officialChildren: state.officialChildren,
+        collectionId: state.collectionId, pageId: state.pageId, probeId: state.probeId,
+        browse: state.browse, theme: state.theme, rtab: state.rtab,
+      }));
+    } catch (_) { /* 隐私模式忽略 */ }
+  }
+
+  async function copy(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast('已复制');
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); toast('已复制'); }
+      catch (e) { toast('复制失败，请手动选择'); }
+      ta.remove();
+    }
+  }
+
+  /* ---------------- 请求构造 ---------------- */
+
+  function detailSpec(ids, official, batchLabel) {
+    const common = { label: (official ? '官方详情' : '匿名详情') + (batchLabel ? ' · ' + batchLabel : ''), ep: official ? 'official' : 'details' };
+    if (official) {
+      const u = new URL(apiOrigin() + '/IPublishedFileService/GetDetails/v1/');
+      u.searchParams.set('key', state.key.trim());
+      ids.forEach((id, i) => u.searchParams.append('publishedfileids[' + i + ']', id));
+      u.searchParams.set('language', String(langCode()));
+      if (state.officialTags) u.searchParams.set('includetags', 'true');
+      if (state.officialChildren) u.searchParams.set('includechildren', 'true');
+      return { ...common, method: 'GET', url: u.toString(), headers: {}, body: '' };
+    }
+    const p = new URLSearchParams();
+    p.set('itemcount', String(ids.length));
+    ids.forEach((id, i) => p.set('publishedfileids[' + i + ']', id));
+    p.set('language', String(langCode()));
+    return {
+      ...common,
+      method: 'POST',
+      url: apiOrigin() + '/ISteamRemoteStorage/GetPublishedFileDetails/v1/',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: p.toString(),
+    };
+  }
+
+  function collectionSpec(id) {
+    const p = new URLSearchParams();
+    p.set('collectioncount', '1');
+    p.set('publishedfileids[0]', id);
+    return {
+      label: '合集探测 · ' + id,
+      ep: 'collection',
+      method: 'POST',
+      url: apiOrigin() + '/ISteamRemoteStorage/GetCollectionDetails/v1/',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: p.toString(),
+    };
+  }
+
+  function queryType() {
+    const b = state.browse;
+    if (b.search.trim() && b.mimic) return 12;
+    return SORTS[b.sort] ?? 21;
+  }
+
+  function querySpec() {
+    const b = state.browse;
+    const input = {
+      appid: 550,
+      creator_appid: 550,
+      query_type: queryType(),
+      numperpage: 100,
+      filetype: Number(b.filetype) === 1 ? 1 : 0,
+      page: Math.max(1, Number(b.page) || 1),
+      cache_max_age_seconds: 120,
+      return_vote_data: true,
+      return_tags: true,
+      return_previews: true,
+      return_short_description: true,
+    };
+    if (b.search.trim()) input.search_text = b.search.trim();
+    const tags = b.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    if (tags.length) {
+      input.requiredtags = tags;
+      input.match_all_tags = !!b.match;
+    }
+    const u = new URL(apiOrigin() + '/IPublishedFileService/QueryFiles/v1/');
+    u.searchParams.set('key', state.key.trim());
+    u.searchParams.set('input_json', JSON.stringify(input));
+    return {
+      label: '浏览列表 · p' + input.page + ' · qt=' + input.query_type,
+      ep: 'query',
+      method: 'GET',
+      url: u.toString(),
+      headers: {},
+      body: '',
+      input,
+    };
+  }
+
+  function pageSpec(id) {
+    const u = new URL(webOrigin() + '/sharedfiles/filedetails/');
+    u.searchParams.set('id', id);
+    u.searchParams.set('l', langToken());
+    return {
+      label: '工坊网页 · ' + id,
+      ep: 'page',
+      method: 'GET',
+      url: u.toString(),
+      headers: { 'Accept-Language': 'zh-CN,zh;q=0.9' },
+      body: '',
+    };
+  }
+
+  /* ---------------- 执行 ---------------- */
+
+  async function perform(spec) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.max(1000, Number(state.timeout) || 15000));
+    const started = performance.now();
+    const base = {
+      method: spec.method,
+      url: spec.url,
+      headers: spec.headers || {},
+      body: spec.body || '',
+      status: 0,
+      statusText: '',
+      ms: 0,
+      bytes: 0,
+      text: '',
+      contentType: '',
+      error: null,
+    };
+    try {
+      const res = await fetch(spec.url, {
+        method: spec.method,
+        headers: spec.headers,
+        body: spec.method === 'GET' || spec.method === 'HEAD' ? undefined : spec.body,
+        signal: ctrl.signal,
+        mode: 'cors',
+        credentials: 'omit',
+        cache: 'no-store',
+        redirect: 'follow',
+      });
+      const buf = await res.arrayBuffer();
+      const ms = Math.round(performance.now() - started);
+      let text = '';
+      try { text = new TextDecoder('utf-8').decode(buf); } catch (_) { text = ''; }
+      return {
+        ...base,
+        status: res.status,
+        statusText: res.statusText,
+        ms,
+        bytes: buf.byteLength,
+        text,
+        contentType: res.headers.get('content-type') || '',
+        finalUrl: res.url || spec.url,
+      };
+    } catch (err) {
+      const ms = Math.round(performance.now() - started);
+      let error;
+      if (err && err.name === 'AbortError') {
+        error = '超时：' + (Number(state.timeout) || 15000) + ' ms 内没有拿到响应';
+      } else if (err instanceof TypeError) {
+        error = '请求被浏览器拦下：CORS 不放行，或网络根本不通（DNS / 代理 / 防火墙）';
+      } else {
+        error = (err && err.message) || String(err);
+      }
+      return { ...base, ms, error };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function execute(ep) {
+    let specs = [];
+    if (ep === 'details' || ep === 'official') {
+      if (ep === 'official' && !state.key.trim()) { toast('官方详情需要 API Key'); return null; }
+      const ids = parseIds(state.ids);
+      if (!ids.length) { toast('先填一个物品 ID'); return null; }
+      const chunks = chunk(ids, 100);
+      specs = chunks.map((c, i) => detailSpec(c, ep === 'official', chunks.length > 1 ? '第 ' + (i + 1) + '/' + chunks.length + ' 批' : ''));
+    } else if (ep === 'probe') {
+      const id = parseIds(state.probeId)[0];
+      if (!id) { toast('填一个探测用 ID'); return null; }
+      const s = detailSpec([id], false, '');
+      s.ep = 'probe';
+      s.label = '连通性 · ' + id;
+      specs = [s];
+    } else if (ep === 'collection') {
+      const id = parseIds(state.collectionId)[0];
+      if (!id) { toast('填一个合集 ID'); return null; }
+      specs = [collectionSpec(id)];
+    } else if (ep === 'query') {
+      if (!state.key.trim()) { toast('浏览列表需要 API Key'); return null; }
+      specs = [querySpec()];
+    } else if (ep === 'page') {
+      const id = parseIds(state.pageId)[0];
+      if (!id) { toast('填一个物品 ID'); return null; }
+      specs = [pageSpec(id)];
+    }
+    if (!specs.length) return null;
+
+    document.body.classList.add('busy');
+    setSending(true);
+    const entry = { key: ++seq, ep, at: Date.now(), batches: [], kind: 'run' };
+    try {
+      for (const s of specs) {
+        entry.batches.push({ spec: s, res: await perform(s) });
+      }
+    } finally {
+      setSending(false);
+      document.body.classList.remove('busy');
+    }
+
+    const bad = entry.batches.find((b) => b.res.error);
+    entry.error = bad ? bad.res.error : null;
+    entry.status = entry.batches.length ? entry.batches[entry.batches.length - 1].res.status : 0;
+    entry.ms = entry.batches.reduce((a, b) => a + (b.res.ms || 0), 0);
+    entry.bytes = entry.batches.reduce((a, b) => a + (b.res.bytes || 0), 0);
+    entry.ok = !entry.error && entry.batches.every((b) => b.res.status >= 200 && b.res.status < 300);
+    entry.label = EP[ep];
+    entry.note = summarize(entry);
+    return entry;
+  }
+
+  function setSending(on) {
+    $$('[data-send]').forEach((b) => { b.disabled = on || (b.dataset.send === 'official' || b.dataset.send === 'query') && !state.key.trim(); });
+    $('#sweepBtn').disabled = on;
+    if (on) {
+      const btn = $('[data-send="' + state.panel + '"]');
+      if (btn) btn.innerHTML = '<span class="spin"></span> 请求中…';
+    } else {
+      $$('[data-send]').forEach((b) => { b.textContent = sendLabel(b.dataset.send); });
+    }
+  }
+
+  function sendLabel(ep) {
+    return ep === 'probe' ? '开始探测' : '发送请求';
+  }
+
+  function summarize(entry) {
+    if (entry.error) return entry.error;
+    const ep = entry.ep;
+    const text = entry.batches[0] && entry.batches[0].res.text || '';
+    if (ep === 'details' || ep === 'official' || ep === 'probe') {
+      const j = tryJson(text);
+      const list = j && j.response && j.response.publishedfiledetails || [];
+      if (!list.length) return 'HTTP ' + entry.status + ' · 没有 publishedfiledetails';
+      const okCount = list.filter((d) => Number(d.result) === 1).length;
+      return list.length + ' 条 · result=1 的 ' + okCount + ' 条';
+    }
+    if (ep === 'collection') {
+      const j = tryJson(text);
+      const node = j && j.response && j.response.collectiondetails && j.response.collectiondetails[0];
+      if (!node) return 'HTTP ' + entry.status + ' · 响应里没有 collectiondetails';
+      if (Number(node.result) === 1) {
+        const kids = node.children || [];
+        const linked = kids.filter((c) => Number(c.filetype) === 2).length;
+        return '是合集 · ' + (kids.length - linked) + ' 个物品' + (linked ? ' + ' + linked + ' 个链接合集' : '');
+      }
+      return '不是合集（result=' + node.result + '）';
+    }
+    if (ep === 'query') {
+      const j = tryJson(text);
+      const r = j && j.response;
+      if (!r) return 'HTTP ' + entry.status + ' · 响应里没有 response';
+      return 'total=' + (r.total ?? '?') + ' · 本页 ' + ((r.publishedfiledetails || []).length) + ' 条';
+    }
+    if (ep === 'page') {
+      const html = text || '';
+      if (html.indexOf('workshopItemTitle') >= 0) return 'HTML ' + fmtBytes(entry.bytes) + ' · 关键结构命中';
+      return 'HTML ' + fmtBytes(entry.bytes) + ' · 没找到 workshopItemTitle';
+    }
+    return 'HTTP ' + entry.status;
+  }
+
+  function tryJson(text) {
+    try { return JSON.parse(text); } catch (_) { return null; }
+  }
+
+  /* ---------------- 发送 / 历史 ---------------- */
+
+  async function send(ep) {
+    const entry = await execute(ep);
+    if (!entry) return null;
+    pushHistory(entry);
+    select(entry);
+    return entry;
+  }
+
+  function pushHistory(entry) {
+    history.unshift(entry);
+    if (history.length > 60) history.pop();
+    renderHistory();
+  }
+
+  function select(entry) {
+    current = entry;
+    state.rbatch = 0;
+    renderResp();
+    renderHistory();
+    if (window.matchMedia('(max-width: 1120px)').matches) {
+      $('.right').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }
+  }
+
+  /* ---------------- 渲染：响应 ---------------- */
+
+  function renderEmpty() {
+    $('#respHead').innerHTML = '<div class="rh-main"><span class="pill idle">待命</span><b>还没有请求</b></div>';
+    $('#respUrl').hidden = true;
+    $('#respTabs').innerHTML = '';
+    $('#respBody').innerHTML = [
+      '<div class="empty">',
+      '<div class="mark2">⇄</div>',
+      '<h3>左边选一个接口，填好参数就发</h3>',
+      '<p>所有请求只发往官方域名，不经过任何中转服务。</p>',
+      '<p class="mono" style="font-size:11px;opacity:.75;margin-top:2px">api.steampowered.com · steamcommunity.com</p>',
+      '<ul>',
+      '<li>只想确认网络通不通 → 「6 连通性」</li>',
+      '<li>想看接口完整字段 → 「1 匿名详情」，再切到 JSON 页</li>',
+      '<li>一次过一遍全部 → 右上角「跑一遍全部」</li>',
+      '</ul>',
+      '</div>',
+    ].join('');
+  }
+
+  function renderResp() {
+    if (!current) { renderEmpty(); return; }
+    const e = current;
+
+    if (e.kind === 'sweep') {
+      $('#respHead').innerHTML = '<div class="rh-main"><span class="pill ' + (e.fail ? 'bad' : 'ok') + '">' +
+        (e.fail ? e.fail + ' 个失败' : '全部通过') + '</span><b>全接口巡检</b>' +
+        '<span class="dim">' + e.rows.length + ' 个接口 · ' + e.ms + ' ms</span></div>';
+      $('#respUrl').hidden = true;
+      $('#respTabs').innerHTML = '';
+      $('#respBody').innerHTML = sweepHtml(e);
+      return;
+    }
+
+    const pill = e.error ? 'bad' : (e.ok ? 'ok' : (e.status >= 400 ? 'bad' : 'warn'));
+    const pillText = e.error ? 'FAIL' : (e.status || '—');
+    $('#respHead').innerHTML =
+      '<div class="rh-main"><span class="pill ' + pill + '">' + pillText + '</span>' +
+      '<b>' + esc(EP[e.ep] || e.ep) + '</b>' +
+      '<span class="dim">' + esc(e.note || '') + '</span></div>' +
+      '<div class="rh-meta"><span class="mono">' + e.ms + ' ms</span><span class="mono">' + fmtBytes(e.bytes) + '</span>' +
+      (e.batches.length > 1 ? '<span class="tag muted">' + e.batches.length + ' 批</span>' : '') + '</div>';
+
+    const first = e.batches[0];
+    const urlEl = $('#respUrl');
+    urlEl.hidden = false;
+    const pasted = first.spec.method === 'PASTE';
+    urlEl.innerHTML = '<span class="u" title="' + attr(maskKey(first.spec.url)) + '">' + esc(first.spec.method) + ' ' +
+      esc(maskKey(first.spec.url)) + '</span>' +
+      (pasted ? '' : '<button class="mini" type="button" data-copy-url>复制 URL</button>');
+
+    const tabs = [
+      ['overview', '概览', false],
+      ['json', 'JSON', e.ep === 'page'],
+      ['raw', '原始', false],
+      ['req', '请求', false],
+      ['curl', 'cURL', first.spec.method === 'PASTE'],
+    ];
+    if (!tabs.some((t) => t[0] === state.rtab)) state.rtab = 'overview';
+    if (e.ep === 'page' && state.rtab === 'json') state.rtab = 'overview';
+    if (first.spec.method === 'PASTE' && state.rtab === 'curl') state.rtab = 'overview';
+    $('#respTabs').innerHTML = tabs.map(([k, label, off]) =>
+      '<button class="rtab" type="button" data-rtab="' + k + '" aria-selected="' + (state.rtab === k) + '"' + (off ? ' disabled' : '') + '>' + label + '</button>'
+    ).join('');
+
+    $('#respBody').innerHTML = renderTab(e);
+  }
+
+  function renderTab(e) {
+    if (state.rtab === 'overview') return overviewHtml(e);
+    if (state.rtab === 'json') return jsonHtml(e);
+    if (state.rtab === 'raw') return rawHtml(e);
+    if (state.rtab === 'req') return reqHtml(e);
+    if (state.rtab === 'curl') return curlHtml(e);
+    return '';
+  }
+
+  function batchBar(e) {
+    if (e.batches.length < 2) return '';
+    return '<div class="pad" style="padding-bottom:0"><div class="chips" style="margin:0">' +
+      e.batches.map((b, i) => '<button class="mini' + (i === state.rbatch ? ' on' : '') + '" type="button" data-batch="' + i + '">' +
+        '第 ' + (i + 1) + ' 批 · ' + b.res.status + ' · ' + b.res.ms + 'ms</button>').join('') +
+      '</div></div>';
+  }
+
+  function jsonHtml(e) {
+    const b = e.batches[state.rbatch] || e.batches[0];
+    if (b.res.error) return errorHtml(b.res.error);
+    const txt = b.res.text || '';
+    const j = tryJson(txt);
+    if (!j) return '<div class="pad"><div class="note warn">响应不是 JSON：</div><pre class="code">' + esc(txt.slice(0, 4000)) + '</pre></div>';
+    const pretty = JSON.stringify(j, null, 2);
+    return batchBar(e) +
+      '<div class="pad" style="padding-bottom:0"><div class="row-end" style="margin:0 0 8px">' +
+      '<span class="dim">' + pretty.split('\n').length + ' 行 · ' + fmtBytes(pretty.length) + '</span>' +
+      '<button class="mini" type="button" data-copy-json>复制 JSON</button></div></div>' +
+      '<pre class="code">' + hlJson(pretty) + '</pre>';
+  }
+
+  function rawHtml(e) {
+    const b = e.batches[state.rbatch] || e.batches[0];
+    if (b.res.error) return errorHtml(b.res.error);
+    return batchBar(e) +
+      '<div class="pad" style="padding-bottom:0"><div class="row-end" style="margin:0 0 8px">' +
+      '<span class="dim">' + fmtBytes(b.res.bytes) + '</span>' +
+      '<button class="mini" type="button" data-copy-raw>复制原始响应</button></div></div>' +
+      '<pre class="code">' + esc(b.res.text || '（空响应体）') + '</pre>';
+  }
+
+  function reqHtml(e) {
+    const b = e.batches[state.rbatch] || e.batches[0];
+    const s = b.spec;
+    const rows = [
+      ['Method', s.method],
+      ['URL', maskKey(s.url)],
+      ['状态', b.res.error ? '失败' : (b.res.status + ' ' + (b.res.statusText || ''))],
+      ['耗时', b.res.ms + ' ms'],
+      ['大小', fmtBytes(b.res.bytes)],
+      ['Content-Type', b.res.contentType || '—'],
+      ['响应头', '浏览器只暴露 content-type 等安全头'],
+      ['User-Agent', '由浏览器决定，页面改不了（程序用的是 SafeRoom/<version>）'],
+    ];
+    const head = s.headers && Object.keys(s.headers).length
+      ? Object.entries(s.headers).map(([k, v]) => k + ': ' + v).join('\n')
+      : '（无自定义请求头）';
+    return '<div class="pad">' +
+      '<table class="tbl"><tbody>' +
+      rows.map(([k, v]) => '<tr><th style="width:130px;position:static">' + esc(k) + '</th><td class="mono" style="word-break:break-all">' + esc(v) + '</td></tr>').join('') +
+      '</tbody></table>' +
+      '<div class="field" style="margin-top:12px"><label>请求头</label><pre class="code" style="border:1px solid var(--line);border-radius:8px">' + esc(head) + '</pre></div>' +
+      (s.body ? '<div class="field" style="margin-top:10px"><label>请求体（' + (s.method === 'POST' ? 'form-urlencoded' : '') + '）</label><pre class="code" style="border:1px solid var(--line);border-radius:8px;white-space:pre-wrap">' + esc(s.body) + '</pre></div>' : '') +
+      '</div>';
+  }
+
+  function curlHtml(e) {
+    const parts = e.batches.map((b) => curlOf(b.spec));
+    const tip = state.showKey ? '注意：下面包含真实 key，别外发。' : 'key 已打码；要实际跑请点顶部「显示」或直接复制后用真实 key 替换。';
+    return '<div class="pad"><div class="note warn" style="margin-bottom:10px">' + esc(tip) + '</div>' +
+      '<pre class="code" style="border:1px solid var(--line);border-radius:8px;white-space:pre-wrap">' + esc(parts.join('\n\n')) + '</pre>' +
+      '<div class="row-end"><span class="dim">终端里跑得通 = 网络没问题，是浏览器拦的</span>' +
+      '<button class="mini" type="button" data-copy-curl>复制全部</button></div></div>';
+  }
+
+  function curlOf(s) {
+    const url = state.showKey ? s.url : maskKey(s.url);
+    let out = 'curl -sS ' + (s.method === 'POST' ? '-X POST ' : '') + "'" + url.replace(/'/g, "'\\''") + "'";
+    for (const [k, v] of Object.entries(s.headers || {})) {
+      out += ' \\\n  -H ' + "'" + (k + ': ' + v).replace(/'/g, "'\\''") + "'";
+    }
+    if (s.body) out += ' \\\n  --data ' + "'" + s.body.replace(/'/g, "'\\''") + "'";
+    return out;
+  }
+
+  function errorHtml(msg) {
+    return '<div class="pad"><div class="note err"><strong>请求失败</strong><div style="margin-top:5px">' + esc(msg) + '</div>' +
+      '<ul>' +
+      '<li>确认系统代理 / 浏览器代理已开（Steam 接口在国内常需要）。</li>' +
+      '<li>切到「cURL」页，把命令贴到终端跑一次：能通就是浏览器的同源策略，不是网络。</li>' +
+      '<li>「工坊网页」这类 HTML 页面基本没有 CORS 头，浏览器直连一定失败，用 curl 或粘贴源码。</li>' +
+      '<li>API Key 失效会返回 HTTP 403；请求太密会返回 429。</li>' +
+      '</ul></div></div>';
+  }
+
+  /* ---------------- 渲染：各接口概览 ---------------- */
+
+  function overviewHtml(e) {
+    if (e.error) return errorHtml(e.error);
+    if (e.ep === 'page') return pageOverview(e.batches[0].res.text || '', e.batches[0].res);
+    const j = mergedJson(e);
+    if (!j) {
+      return '<div class="pad"><div class="note warn">响应不是 JSON（可能被代理或网关改写）：</div>' +
+        '<pre class="code" style="margin-top:8px">' + esc((e.batches[0].res.text || '').slice(0, 2000)) + '</pre></div>';
+    }
+    if (e.ep === 'query') return queryOverview(j);
+    if (e.ep === 'collection') return collectionOverview(j);
+    return detailOverview(j, e.ep === 'official');
+  }
+
+  function parsedBatches(e) {
+    return e.batches.map((b) => (b.res.error ? null : tryJson(b.res.text || '')));
+  }
+
+  function mergedJson(e) {
+    const arr = parsedBatches(e);
+    const first = arr.find(Boolean);
+    if (!first) return null;
+    if (e.ep === 'details' || e.ep === 'official' || e.ep === 'probe') {
+      const list = [];
+      for (const j of arr) {
+        if (j && j.response && Array.isArray(j.response.publishedfiledetails)) list.push(...j.response.publishedfiledetails);
+      }
+      return { response: { result: first.response && first.response.result, publishedfiledetails: list } };
+    }
+    return first;
+  }
+
+  function detailOverview(j, official) {
+    const list = (j.response && j.response.publishedfiledetails) || [];
+    if (!list.length) {
+      return '<div class="pad"><div class="note warn">HTTP 通了，但 <code>response.publishedfiledetails</code> 是空的。' +
+        '常见原因：id 不存在 / 已被删除 / 被隐藏 / 区域限制。</div></div>';
+    }
+    const okCount = list.filter((d) => Number(d.result) === 1).length;
+    const totalSize = list.reduce((a, d) => a + (Number(d.file_size) || 0), 0);
+    let html = '<div class="pad"><div class="stat-row">' +
+      stat('条数', list.length) +
+      stat('result=1', okCount, okCount === list.length ? 'ok' : 'warn') +
+      stat('合计大小', fmtBytes(totalSize), '', true) +
+      (official ? stat('file_url', '不返回', 'warn', true) : '') +
+      '</div>';
+
+    html += '<table class="tbl"><thead><tr>' +
+      '<th class="mono">ID</th><th style="width:56px">result</th><th>标题</th><th style="width:86px">大小</th>' +
+      '<th style="width:118px">更新</th><th style="width:118px">直链</th></tr></thead><tbody>';
+
+    for (const d of list) {
+      const result = Number(d.result);
+      const id = d.publishedfileid || '—';
+      const title = d.title || '（无标题）';
+      const size = Number(d.file_size) || 0;
+      const link = d.file_url
+        ? '<button class="mini" type="button" data-copy="' + attr(d.file_url) + '">复制</button>'
+        : (official ? '<span class="dim2">—</span>' : '<span class="dim2">无</span>');
+      const tags = Array.isArray(d.tags)
+        ? '<div class="taglist" style="margin-top:4px">' + d.tags.slice(0, 8).map((t) => '<span>' + esc(t.tag || '') + '</span>').join('') + '</div>'
+        : '';
+      html += '<tr>' +
+        '<td class="mono id">' + esc(id) + '</td>' +
+        '<td><span class="pill ' + (result === 1 ? 'ok' : 'bad') + '">' + (Number.isFinite(result) ? result : '?') + '</span></td>' +
+        '<td><span class="clamp1" title="' + attr(title) + '">' + esc(title) + '</span>' +
+        (d.filename ? '<div class="clamp2">' + esc(d.filename) + '</div>' : '') + tags + '</td>' +
+        '<td class="mono">' + fmtBytes(size) + '</td>' +
+        '<td class="mono">' + fmtTime(d.time_updated) + '</td>' +
+        '<td>' + link + '</td>' +
+        '</tr>';
+    }
+    html += '</tbody></table>';
+
+    if (official) {
+      html += '<div class="note warn" style="margin-top:12px">官方接口不返回 <code>file_url</code>。程序的做法是：元数据用这条，' +
+        '下载主流程仍走匿名接口拿直链。</div>';
+    }
+    const sample = list.find((d) => Number(d.result) === 1);
+    if (sample) {
+      html += '<div class="field" style="margin-top:14px"><label>第一条的关键字段</label>' +
+        '<pre class="code" style="border:1px solid var(--line);border-radius:8px;white-space:pre-wrap">' +
+        esc(JSON.stringify(pickKeys(sample), null, 2)) + '</pre></div>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function pickKeys(d) {
+    const keys = ['publishedfileid', 'result', 'title', 'file_size', 'time_created', 'time_updated',
+      'creator', 'creator_appid', 'consumer_appid', 'filename', 'file_url', 'hcontent_file',
+      'preview_url', 'hcontent_preview', 'subscriptions', 'favorited', 'views', 'banned', 'visibility'];
+    const out = {};
+    for (const k of keys) if (k in d) out[k] = d[k];
+    if (Array.isArray(d.tags)) out.tags = d.tags.map((t) => t.tag);
+    return out;
+  }
+
+  function collectionOverview(j) {
+    const node = j.response && j.response.collectiondetails && j.response.collectiondetails[0];
+    if (!node) return '<div class="pad"><div class="note warn">响应里没有 <code>collectiondetails</code>。</div></div>';
+    const result = Number(node.result);
+    const children = Array.isArray(node.children) ? node.children : [];
+    if (result !== 1) {
+      return '<div class="pad"><div class="stat-row">' + stat('result', result, 'warn') + '</div>' +
+        '<div class="note warn">这不是合集（或该 id 不可见）。普通物品走接口 1/2 拉详情，别用合集接口下。</div></div>';
+    }
+    let html = '<div class="pad"><div class="stat-row">' +
+      stat('result', 1, 'ok') +
+      stat('物品', children.filter((c) => Number(c.filetype) !== 2).length) +
+      stat('链接合集', children.filter((c) => Number(c.filetype) === 2).length) +
+      '</div>';
+    html += '<div class="note">' +
+      '<code>filetype=2</code> 的是<b>已链接的合集</b>：它指向另一个合集，本身没有可下载的文件。' +
+      '程序里不把它当子项塞进物品清单，而是单独列一块、点开再解析。</div>';
+    html += '<div class="row-end" style="margin:0 0 10px"><span class="dim">子项顺序就是工坊里的 sortorder</span>' +
+      '<button class="mini" type="button" data-fill-children>把这些 ID 填到输入框</button></div>';
+    html += '<table class="tbl"><thead><tr><th style="width:36px">#</th><th class="mono">ID</th><th style="width:120px">filetype</th><th style="width:74px">result</th></tr></thead><tbody>';
+    children.forEach((c, i) => {
+      const ft = Number(c.filetype);
+      const ftCell = ft === 2
+        ? '2 <span class="pill warn">链接合集</span>'
+        : esc(c.filetype ?? '—') + ' <span class="dim">物品</span>';
+      html += '<tr><td class="mono id">' + (i + 1) + '</td><td class="mono">' + esc(c.publishedfileid || '') +
+        '</td><td class="mono">' + ftCell + '</td><td><span class="pill ' + (Number(c.result) === 1 ? 'ok' : 'bad') + '">' +
+        esc(c.result ?? '?') + '</span></td></tr>';
+    });
+    html += '</tbody></table></div>';
+    collectionOverview.lastIds = children.map((c) => c.publishedfileid).filter(Boolean);
+    return html;
+  }
+
+  function queryOverview(j) {
+    const r = j.response || {};
+    const list = Array.isArray(r.publishedfiledetails) ? r.publishedfiledetails : [];
+    let html = '<div class="pad"><div class="stat-row">' +
+      stat('total', r.total ?? '—') +
+      stat('本页', list.length) +
+      stat('页码', state.browse.page) +
+      stat('query_type', queryType()) +
+      '</div>';
+    if (!list.length) {
+      html += '<div class="note warn">本页 0 条。可能有搜索词但 <code>query_type</code> 不是 12，' +
+        '或者标签太窄、页码越界。Steam 在参数不对时经常是静默给空。</div></div>';
+      return html;
+    }
+    html += '<table class="tbl"><thead><tr><th class="mono">ID</th><th>标题</th><th style="width:96px">订阅</th>' +
+      '<th style="width:96px">收藏</th><th style="width:86px">大小</th><th style="width:72px">标签</th></tr></thead><tbody>';
+    for (const d of list) {
+      const tags = Array.isArray(d.tags) ? d.tags.length : 0;
+      html += '<tr><td class="mono id">' + esc(d.publishedfileid || '') + '</td>' +
+        '<td><span class="clamp1" title="' + attr(d.title || '') + '">' + esc(d.title || '（无标题）') + '</span>' +
+        (d.short_description ? '<div class="clamp2">' + esc(d.short_description) + '</div>' : '') + '</td>' +
+        '<td class="mono">' + (d.subscriptions ?? '—') + '</td>' +
+        '<td class="mono">' + (d.favorited ?? '—') + '</td>' +
+        '<td class="mono">' + fmtBytes(Number(d.file_size) || 0) + '</td>' +
+        '<td class="mono">' + tags + '</td></tr>';
+    }
+    html += '</tbody></table>' +
+      '<div class="note" style="margin-top:12px;border:1px solid var(--line)">列表里只看得到 id / 标题 / 预览图；' +
+      '要 <code>file_url</code> 还得再按 id 打一次详情接口（程序也是这么做的）。</div></div>';
+    return html;
+  }
+
+  function pageOverview(html, res) {
+    if (!html) return '<div class="pad"><div class="note warn">响应体是空的。</div></div>';
+    const looksJson = html.trim().startsWith('{');
+    if (looksJson) {
+      return '<div class="pad"><div class="note warn">返回的是 JSON，不像工坊页面（可能是代理/网关的错误页）：</div>' +
+        '<pre class="code" style="margin-top:8px">' + esc(html.slice(0, 1500)) + '</pre></div>';
+    }
+    const title = pickDiv(html, 'workshopItemTitle');
+    const desc = pickDiv(html, 'workshopItemDescription');
+    const numRatings = pickDiv(html, 'numRatings');
+    const tagsCount = countOf(html, 'class="workshopTags"');
+    const shots = countOf(html, 'images.steamusercontent.com/ugc/');
+    const ratingMark = html.indexOf('fileRatingDetails') >= 0;
+    const coverMark = html.indexOf('workshopItemPreviewImageMain') >= 0 || html.indexOf('class="workshopItemPreviewImage') >= 0;
+
+    const checks = [
+      ['workshopItemTitle', !!title, title ? stripTags(title).slice(0, 90) : '没命中'],
+      ['workshopItemDescription', !!desc, desc ? stripTags(desc).slice(0, 90) : '没命中'],
+      ['fileRatingDetails（星级）', ratingMark, ratingMark ? '命中' : '没命中'],
+      ['numRatings（评价数）', !!numRatings, numRatings ? stripTags(numRatings) : '没命中'],
+      ['class="workshopTags"（标签分组）', tagsCount > 0, tagsCount + ' 组'],
+      ['workshopItemPreviewImage（封面）', coverMark, coverMark ? '命中' : '没命中'],
+      ['images.steamusercontent.com（截图）', shots > 0, shots + ' 处'],
+    ];
+    const hit = checks.filter((c) => c[1]).length;
+
+    let out = '<div class="pad"><div class="stat-row">' +
+      stat('结构命中', hit + ' / ' + checks.length, hit === checks.length ? 'ok' : 'warn') +
+      stat('大小', fmtBytes(res ? res.bytes : html.length), '', true) +
+      stat('l=', langToken(), '', true) +
+      '</div>';
+
+    out += '<table class="tbl"><thead><tr><th>程序依赖的结构</th><th style="width:64px">命中</th><th>抓到的值</th></tr></thead><tbody>';
+    for (const [name, ok, val] of checks) {
+      out += '<tr><td class="mono" style="font-size:11px">' + esc(name) + '</td>' +
+        '<td><span class="pill ' + (ok ? 'ok' : 'bad') + '">' + (ok ? 'YES' : 'NO') + '</span></td>' +
+        '<td class="mono" style="font-size:11px;word-break:break-all">' + esc(val) + '</td></tr>';
+    }
+    out += '</tbody></table>';
+
+    out += '<div class="note" style="margin-top:12px;border:1px solid var(--line)">' +
+      '这里是页面的<b>粗略</b>检查（正则取第一个 <code>&lt;div class="…"&gt;</code>），只用来判断「网页结构有没有变」。' +
+      '程序里的解析是配平 div 的，比这个准。</div>';
+
+    if (title) {
+      out += '<div class="field" style="margin-top:12px"><label>页面标题</label>' +
+        '<div style="padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel2)">' +
+        esc(stripTags(title)) + '</div></div>';
+    }
+    out += '<div class="row-end" style="margin-top:12px"><span class="dim">离线也能看：把源码粘到左边「解析粘贴内容」</span></div>';
+    out += '</div>';
+    return out;
+  }
+
+  function pickDiv(html, cls) {
+    const re = new RegExp('class="' + cls + '"[^>]*>');
+    const m = re.exec(html);
+    if (!m) return null;
+    const start = m.index + m[0].length;
+    const end = html.indexOf('</div>', start);
+    if (end < 0) return null;
+    return html.slice(start, end);
+  }
+
+  function countOf(html, needle) {
+    let n = 0;
+    let pos = 0;
+    while ((pos = html.indexOf(needle, pos)) >= 0) { n += 1; pos += needle.length; }
+    return n;
+  }
+
+  function stripTags(s) {
+    return String(s)
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/\s+\n/g, '\n')
+      .trim();
+  }
+
+  function stat(k, v, cls, small) {
+    return '<div class="stat"><div class="k">' + esc(k) + '</div><div class="v' + (small ? ' small' : '') + (cls === 'warn' ? ' warn' : '') + '">' + esc(v) + '</div></div>';
+  }
+
+  /* ---------------- 巡检 ---------------- */
+
+  async function sweep() {
+    const btn = $('#sweepBtn');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spin"></span> 巡检中…';
+    const plan = ['probe', 'details', 'collection', 'official', 'query', 'page'];
+    const rows = [];
+    let ms = 0;
+    let fail = 0;
+    try {
+      for (const ep of plan) {
+        if ((ep === 'official' || ep === 'query') && !state.key.trim()) {
+          rows.push({ ep, ok: false, skipped: true, status: '—', ms: 0, note: '跳过：没填 API Key', entry: null });
+          continue;
+        }
+        const entry = await execute(ep);
+        if (!entry) { rows.push({ ep, ok: false, skipped: true, status: '—', ms: 0, note: '没有可用的参数', entry: null }); continue; }
+        pushHistory(entry);
+        ms += entry.ms;
+        if (!entry.ok) fail += 1;
+        rows.push({ ep, ok: entry.ok, skipped: false, status: entry.error ? 'FAIL' : entry.status, ms: entry.ms, note: entry.note, entry });
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '跑一遍全部';
+    }
+    const entry = { key: ++seq, kind: 'sweep', ep: 'sweep', at: Date.now(), rows, ms, fail };
+    pushHistory(entry);
+    select(entry);
+  }
+
+  function sweepHtml(e) {
+    let html = '<div class="pad"><div class="note" style="margin-bottom:11px;border:1px solid var(--line)">' +
+      '按程序里的调用顺序各打一次：探测 → 匿名详情 → 合集 → 官方详情 → 浏览 → 网页。' +
+      '失败不代表接口挂了，先看备注，再点「cURL」确认是不是浏览器拦的。</div>';
+    html += '<table class="tbl"><thead><tr><th>接口</th><th style="width:70px">结果</th><th style="width:80px">耗时</th><th>备注</th><th style="width:62px"></th></tr></thead><tbody>';
+    for (const r of e.rows) {
+      html += '<tr><td>' + esc(EP[r.ep] || r.ep) + '</td>' +
+        '<td><span class="pill ' + (r.skipped ? 'idle' : (r.ok ? 'ok' : 'bad')) + '">' + esc(r.status) + '</span></td>' +
+        '<td class="mono">' + (r.ms || '—') + '</td>' +
+        '<td style="font-size:11.5px;color:var(--dim)">' + esc(r.note) + '</td>' +
+        '<td>' + (r.entry ? '<button class="mini" type="button" data-entry="' + r.entry.key + '">查看</button>' : '') + '</td></tr>';
+    }
+    html += '</tbody></table></div>';
+    return html;
+  }
+
+  /* ---------------- 渲染：历史 ---------------- */
+
+  function renderHistory() {
+    const box = $('#hist');
+    if (!history.length) { box.innerHTML = '<div class="hist-empty">发一次请求就会出现在这里。</div>'; return; }
+    box.innerHTML = history.map((e) => {
+      if (e.kind === 'sweep') {
+        return '<button class="hitem" type="button" data-entry="' + e.key + '" aria-current="' + (current && current.key === e.key) + '">' +
+          '<span class="hdot ' + (e.fail ? 'bad' : 'ok') + '"></span>' +
+          '<span class="hlabel">全接口巡检 · ' + (e.fail ? e.fail + ' 失败' : '全部通过') + '</span>' +
+          '<span class="hms">' + e.ms + 'ms</span><span class="htime">' + clock(e.at) + '</span></button>';
+      }
+      return '<button class="hitem" type="button" data-entry="' + e.key + '" aria-current="' + (current && current.key === e.key) + '">' +
+        '<span class="hdot ' + (e.error ? 'bad' : (e.ok ? 'ok' : 'bad')) + '"></span>' +
+        '<span class="hlabel">' + esc(EP[e.ep] || e.ep) + (e.batches.length > 1 ? ' · ' + e.batches.length + ' 批' : '') + '</span>' +
+        '<span class="hms">' + e.ms + 'ms</span><span class="htime">' + clock(e.at) + '</span></button>';
+    }).join('');
+  }
+
+  function findEntry(key) {
+    return history.find((e) => e.key === Number(key)) || null;
+  }
+
+  /* ---------------- 导出 ---------------- */
+
+  function exportReport() {
+    if (!current && !history.length) { toast('还没有请求可以导出'); return; }
+    const payload = {
+      tool: 'SafeRoom Steam API Tester',
+      generatedAt: new Date().toISOString(),
+      endpoints: {
+        anonymousDetails: apiOrigin() + '/ISteamRemoteStorage/GetPublishedFileDetails/v1/',
+        officialDetails: apiOrigin() + '/IPublishedFileService/GetDetails/v1/',
+        collection: apiOrigin() + '/ISteamRemoteStorage/GetCollectionDetails/v1/',
+        queryFiles: apiOrigin() + '/IPublishedFileService/QueryFiles/v1/',
+        page: webOrigin() + '/sharedfiles/filedetails/',
+      },
+      params: {
+        lang: state.lang,
+        langCode: langCode(),
+        langToken: langToken(),
+        timeoutMs: state.timeout,
+        hasKey: !!state.key.trim(),
+        apiBase: state.apiBase || null,
+        webBase: state.webBase || null,
+      },
+      entries: history.slice().reverse().map((e) => e.kind === 'sweep'
+        ? { kind: 'sweep', at: new Date(e.at).toISOString(), ms: e.ms, rows: e.rows.map((r) => ({ ep: r.ep, ok: r.ok, status: r.status, ms: r.ms, note: r.note })) }
+        : {
+          ep: e.ep,
+          at: new Date(e.at).toISOString(),
+          ok: e.ok,
+          error: e.error,
+          ms: e.ms,
+          bytes: e.bytes,
+          request: { method: e.batches[0].spec.method, url: maskKey(e.batches[0].spec.url), body: e.batches[0].spec.body },
+          batches: e.batches.map((b) => ({ status: b.res.status, ms: b.res.ms, bytes: b.res.bytes, text: (b.res.text || '').slice(0, 200000) })),
+        }),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'steam-api-report-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast('报告已导出');
+  }
+
+  /* ---------------- 初始化 / 事件 ---------------- */
+
+  function applyTheme(theme) {
+    const t = theme || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+    document.documentElement.setAttribute('data-theme', t);
+    state.theme = theme || '';
+    $('#themeBtn').textContent = t === 'dark' ? '☀' : '☾';
+    $('#themeBtn').title = t === 'dark' ? '切到亮色' : '切到暗色';
+  }
+
+  function syncIds() {
+    $$('[data-ids]').forEach((t) => { if (t.value !== state.ids) t.value = state.ids; });
+    const n = parseIds(state.ids).length;
+    $$('[data-count]').forEach((el) => { el.textContent = n ? n + ' 个 ID' : '还没填 ID'; });
+  }
+
+  function syncKeyState() {
+    const has = !!state.key.trim();
+    $$('[data-keywarn]').forEach((el) => el.classList.toggle('on', !has));
+    $$('[data-send="official"],[data-send="query"]').forEach((b) => { b.disabled = !has; });
+    const input = $('#apiKey');
+    input.type = state.showKey ? 'text' : 'password';
+    $('#keyEye').textContent = state.showKey ? '隐藏' : '显示';
+  }
+
+  function syncPage() {
+    $('#pageToken').value = langToken();
+    $('#pageId').value = state.pageId;
+    $('#collectionId').value = state.collectionId;
+    $('#probeId').value = state.probeId;
+    $('#pageUrlHint').textContent = 'l=' + langToken() + ' · id=' + (parseIds(state.pageId)[0] || '—');
+  }
+
+  function syncBrowse() {
+    const b = state.browse;
+    $('#bSort').value = b.sort;
+    $('#bPage').value = b.page;
+    $('#bSearch').value = b.search;
+    $('#bTags').value = b.tags;
+    $('#bMatch').checked = !!b.match;
+    $('#bMimic').checked = !!b.mimic;
+    $('#bFiletype').value = String(b.filetype);
+    $('#bQtype').value = String(queryType());
+  }
+
+  function showPanel(ep) {
+    state.panel = ep;
+    $$('.tab').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === ep)));
+    $$('.panel').forEach((p) => p.classList.toggle('active', p.dataset.panel === ep));
+    save();
+  }
+
+  function init() {
+    applyTheme(state.theme || null);
+
+    // 语言
+    $('#lang').innerHTML = LANGS.map(([k, label, code]) => '<option value="' + k + '">' + label + ' · ' + code + '</option>').join('');
+    $('#lang').value = state.lang;
+
+    // 预设 chips
+    $$('[data-presets]').forEach((box) => {
+      const kind = box.dataset.presets;
+      box.innerHTML = (PRESETS[kind] || []).map(([label, id]) => '<button class="mini" type="button" data-preset="' + id + '" data-target="' + kind + '">' + label + '</button>').join('');
+    });
+
+    $('#apiKey').value = state.key;
+    $('#timeout').value = state.timeout;
+    $('#apiBase').value = state.apiBase;
+    $('#webBase').value = state.webBase;
+    $('#optTags').checked = !!state.officialTags;
+    $('#optChildren').checked = !!state.officialChildren;
+    if (state.apiBase || state.webBase) { $('#adv').hidden = false; $('#advToggle').setAttribute('aria-expanded', 'true'); }
+
+    syncIds();
+    syncKeyState();
+    syncPage();
+    syncBrowse();
+    showPanel(state.panel);
+    renderHistory();
+    renderResp();
+
+    // 顶部参数
+    $('#apiKey').addEventListener('input', (ev) => { state.key = ev.target.value; syncKeyState(); save(); });
+    $('#keyEye').addEventListener('click', () => { state.showKey = !state.showKey; syncKeyState(); save(); if (current) renderResp(); });
+    $('#lang').addEventListener('change', (ev) => { state.lang = ev.target.value; syncPage(); save(); if (current) renderResp(); });
+    $('#timeout').addEventListener('change', (ev) => { state.timeout = Math.max(1000, Number(ev.target.value) || 15000); ev.target.value = state.timeout; save(); });
+    $('#advToggle').addEventListener('click', () => {
+      const open = $('#adv').hidden;
+      $('#adv').hidden = !open;
+      $('#advToggle').setAttribute('aria-expanded', String(open));
+    });
+    $('#apiBase').addEventListener('change', (ev) => {
+      state.apiBase = ev.target.value.trim().replace(/\/+$/, '');
+      ev.target.value = state.apiBase; save();
+    });
+    $('#webBase').addEventListener('change', (ev) => {
+      state.webBase = ev.target.value.trim().replace(/\/+$/, '');
+      ev.target.value = state.webBase; save();
+    });
+    $('#copyProxy').addEventListener('click', () => copy($('#proxyScript').textContent));
+    $('#themeBtn').addEventListener('click', () => {
+      const now = document.documentElement.getAttribute('data-theme');
+      const next = now === 'dark' ? 'light' : 'dark';
+      state.theme = next; applyTheme(next); save();
+    });
+
+    // tabs
+    $$('.tab').forEach((t) => t.addEventListener('click', () => showPanel(t.dataset.tab)));
+
+    // ID 输入
+    $$('[data-ids]').forEach((t) => t.addEventListener('input', () => {
+      state.ids = t.value;
+      syncIds(); save();
+    }));
+
+    // 预设
+    document.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-preset]');
+      if (!btn) return;
+      const id = btn.dataset.preset;
+      const kind = btn.dataset.target;
+      if (kind === 'ids') {
+        if (!parseIds(state.ids).includes(id)) state.ids = (state.ids.trim() ? state.ids.trim() + '\n' : '') + id;
+        syncIds();
+      } else if (kind === 'collection') {
+        state.collectionId = id; $('#collectionId').value = id;
+      } else if (kind === 'page') {
+        state.pageId = id; syncPage();
+      } else if (kind === 'probe') {
+        state.probeId = id; $('#probeId').value = id;
+      }
+      save();
+    });
+
+    // 单 id 输入
+    $('#collectionId').addEventListener('input', (ev) => { state.collectionId = ev.target.value; save(); });
+    $('#pageId').addEventListener('input', (ev) => { state.pageId = ev.target.value; syncPage(); save(); });
+    $('#probeId').addEventListener('input', (ev) => { state.probeId = ev.target.value; save(); });
+
+    // 官方详情开关
+    $('#optTags').addEventListener('change', (ev) => { state.officialTags = ev.target.checked; save(); });
+    $('#optChildren').addEventListener('change', (ev) => { state.officialChildren = ev.target.checked; save(); });
+
+    // 浏览参数
+    const bindBrowse = (sel, key, cast) => {
+      const el = $(sel);
+      el.addEventListener(el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input', () => {
+        state.browse[key] = cast ? cast(el.type === 'checkbox' ? el.checked : el.value) : (el.type === 'checkbox' ? el.checked : el.value);
+        $('#bQtype').value = String(queryType());
+        save();
+      });
+    };
+    bindBrowse('#bSort', 'sort');
+    bindBrowse('#bPage', 'page', (v) => Math.max(1, Number(v) || 1));
+    bindBrowse('#bSearch', 'search');
+    bindBrowse('#bTags', 'tags');
+    bindBrowse('#bMatch', 'match');
+    bindBrowse('#bMimic', 'mimic');
+    bindBrowse('#bFiletype', 'filetype', (v) => Number(v) === 1 ? 1 : 0);
+
+    // 发送
+    $$('[data-send]').forEach((b) => b.addEventListener('click', () => send(b.dataset.send)));
+    $('#sweepBtn').addEventListener('click', sweep);
+    $('#exportBtn').addEventListener('click', exportReport);
+    $('#clearHist').addEventListener('click', () => {
+      history = []; current = null; renderHistory(); renderResp(); toast('历史已清空');
+    });
+
+    // 粘贴 HTML 解析
+    $('#parsePaste').addEventListener('click', () => {
+      const html = $('#pagePaste').value;
+      if (!html.trim()) { toast('先粘贴一段 HTML'); return; }
+      const entry = {
+        key: ++seq, ep: 'page', kind: 'run', at: Date.now(),
+        batches: [{ spec: { method: 'PASTE', url: '（粘贴的源码，未联网）', headers: {}, body: '' }, res: { status: 200, statusText: 'PASTE', ms: 0, bytes: new Blob([html]).size, text: html, error: null, contentType: 'text/html' } }],
+        error: null, status: 200, ms: 0, bytes: new Blob([html]).size, ok: true, label: '工坊网页', note: '粘贴源码 · ' + fmtBytes(new Blob([html]).size),
+      };
+      pushHistory(entry); select(entry);
+    });
+
+    // 响应 tab / 批次 / 历史 / 复制
+    document.addEventListener('click', (ev) => {
+      const rt = ev.target.closest('[data-rtab]');
+      if (rt) { state.rtab = rt.dataset.rtab; save(); if (current) renderResp(); return; }
+
+      const bt = ev.target.closest('[data-batch]');
+      if (bt) { state.rbatch = Number(bt.dataset.batch); renderResp(); return; }
+
+      const he = ev.target.closest('[data-entry]');
+      if (he) { const e = findEntry(he.dataset.entry); if (e) select(e); return; }
+
+      const cp = ev.target.closest('[data-copy]');
+      if (cp) { copy(cp.dataset.copy); return; }
+
+      if (ev.target.closest('[data-copy-url]')) { copy(maskKey(current.batches[0].spec.url)); return; }
+      if (ev.target.closest('[data-copy-curl]')) { copy(current.batches.map((b) => curlOf(b.spec)).join('\n\n')); return; }
+      if (ev.target.closest('[data-copy-json]')) {
+        const b = current.batches[state.rbatch] || current.batches[0];
+        const j = tryJson(b.res.text || '');
+        if (j) copy(JSON.stringify(j, null, 2)); else toast('这段响应不是 JSON');
+        return;
+      }
+      if (ev.target.closest('[data-copy-raw]')) {
+        const b = current.batches[state.rbatch] || current.batches[0];
+        copy(b.res.text || '');
+        return;
+      }
+
+      if (ev.target.closest('[data-fill-children]')) {
+        const ids = collectionOverview.lastIds || [];
+        if (!ids.length) { toast('没有子项'); return; }
+        state.ids = ids.join('\n'); syncIds(); save();
+        showPanel('details');
+        toast('已填入 ' + ids.length + ' 个子项');
+      }
+    });
+
+    // 快捷键
+    document.addEventListener('keydown', (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        send(state.panel);
+      }
+    });
+  }
+
+  /* ---------------- JSON 高亮 ---------------- */
+
+  function hlJson(text) {
+    // 先转义 & < >（保留引号，正则要用）
+    const safe = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return safe.replace(
+      /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g,
+      (m, str, colon, lit) => {
+        if (str) return '<span class="' + (colon ? 'j-key' : 'j-str') + '">' + str + '</span>' + (colon || '');
+        if (lit) return '<span class="j-' + (lit === 'null' ? 'null' : 'bool') + '">' + lit + '</span>';
+        return '<span class="j-num">' + m + '</span>';
+      }
+    );
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

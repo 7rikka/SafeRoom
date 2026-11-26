@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>切页动画 · 方案演示</title>
+<style>
+  :root {
+    --bg: #edf3f0;
+    --panel: #ffffff;
+    --panel-2: #f6faf8;
+    --text: #18221f;
+    --text-2: #5a6b65;
+    --text-3: #8d9d97;
+    --line: #dde7e2;
+    --line-strong: #c7d5ce;
+    --accent: #1f8a70;
+    --accent-soft: #e3f3ed;
+    --accent-line: #b9dfd2;
+    --shadow: 0 18px 46px rgba(24, 50, 42, 0.14), 0 2px 6px rgba(24, 50, 42, 0.06);
+    --radius: 14px;
+    --mono: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+  }
+  [data-theme="dark"] {
+    --bg: #0e1417;
+    --panel: #161e22;
+    --panel-2: #1b252a;
+    --text: #e8f0ec;
+    --text-2: #a6b6b0;
+    --text-3: #788a84;
+    --line: #26333a;
+    --line-strong: #35454d;
+    --accent: #3fc09b;
+    --accent-soft: #123129;
+    --accent-line: #1f5748;
+    --shadow: 0 22px 60px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    max-width: 1480px;
+    margin: 0 auto;
+    max-width: 1480px;
+    margin: 0 auto;
+    font: 14px/1.6 "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; }
+
+  .top {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 24px;
+    padding: 28px 32px 18px;
+  }
+  .top h1 { margin: 0; font-size: 21px; letter-spacing: 0.2px; }
+  .top p { margin: 6px 0 0; color: var(--text-2); font-size: 13px; max-width: 640px; }
+  .top p code { font-family: var(--mono); font-size: 12px; background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  .ghost {
+    height: 32px; padding: 0 14px; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text-2);
+    font-size: 12.5px; transition: border-color .15s, color .15s, background .15s;
+  }
+  .ghost:hover { border-color: var(--line-strong); color: var(--text); }
+  .ghost.on { background: var(--accent-soft); border-color: var(--accent-line); color: var(--accent); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 292px minmax(0, 1fr);
+    gap: 24px;
+    padding: 0 32px 32px;
+    align-items: start;
+  }
+
+  /* ---------- 方案列表 ---------- */
+  .plans { display: flex; flex-direction: column; gap: 8px; }
+  .plan {
+    display: grid;
+    grid-template-columns: 26px 1fr;
+    gap: 10px;
+    align-items: start;
+    width: 100%;
+    text-align: left;
+    padding: 12px 14px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    transition: border-color .15s, background .15s, transform .15s;
+  }
+  .plan:hover { border-color: var(--line-strong); }
+  .plan.active {
+    border-color: var(--accent-line);
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+  }
+  .plan .no {
+    width: 26px; height: 26px; border-radius: 8px;
+    display: grid; place-items: center;
+    font-size: 11.5px; font-weight: 600;
+    background: var(--panel-2); color: var(--text-3);
+  }
+  .plan.active .no { background: var(--accent); color: #fff; }
+  .plan strong { display: block; font-size: 13.5px; font-weight: 600; }
+  .plan span { display: block; margin-top: 3px; font-size: 11.5px; color: var(--text-2); line-height: 1.5; }
+  .plan em { font-style: normal; font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+
+  /* ---------- 舞台 ---------- */
+  .stage { min-width: 0; }
+  .window {
+    border-radius: var(--radius);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .titlebar {
+    height: 42px;
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--line);
+    background: var(--panel-2);
+  }
+  .dots { display: flex; gap: 6px; }
+  .dots i { width: 9px; height: 9px; border-radius: 50%; background: var(--line-strong); }
+  .titlebar b { font-size: 11.5px; font-weight: 600; letter-spacing: .3px; color: var(--text-2); }
+  .titlebar .ver {
+    font-family: var(--mono); font-size: 9.5px; padding: 1px 5px;
+    border-radius: 5px; border: 1px solid var(--line); color: var(--text-3);
+  }
+
+  .win-body { display: flex; height: 396px; }
+
+  .side {
+    width: 168px; flex: none;
+    border-right: 1px solid var(--line);
+    padding: 12px 10px;
+    background: var(--panel-2);
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .side .item {
+    height: 30px; border-radius: 8px;
+    display: flex; align-items: center; gap: 9px;
+    padding: 0 9px; font-size: 12px; color: var(--text-2);
+  }
+  .side .item.on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+  .side .ico { width: 14px; height: 14px; border-radius: 4px; background: var(--line-strong); opacity: .8; }
+  .side .item.on .ico { background: var(--accent); }
+
+  .viewport { position: relative; flex: 1; min-width: 0; overflow: hidden; }
+  .screen {
+    position: absolute; inset: 0;
+    padding: 22px 24px;
+    background: var(--panel);
+    will-change: transform, opacity, filter, clip-path;
+    transform-origin: 50% 45%;
+  }
+  .screen[hidden] { display: none; }
+
+  .screen h2 { margin: 0 0 3px; font-size: 17px; letter-spacing: .2px; }
+  .screen .sub { margin: 0 0 18px; font-size: 12px; color: var(--text-3); }
+
+  .cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .card {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 12px 13px;
+    background: var(--panel-2);
+  }
+  .card .thumb {
+    height: 62px; border-radius: 7px; margin-bottom: 10px;
+    background: linear-gradient(135deg, var(--accent-soft), color-mix(in srgb, var(--accent) 14%, transparent));
+    border: 1px solid var(--accent-line);
+  }
+  .card b { display: block; font-size: 12.5px; font-weight: 600; }
+  .card span { font-size: 11px; color: var(--text-3); }
+
+  .rows { display: flex; flex-direction: column; gap: 10px; }
+  .row {
+    display: flex; align-items: center; gap: 12px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 11px 13px;
+    background: var(--panel-2);
+  }
+  .row .cover { width: 38px; height: 38px; border-radius: 7px; background: linear-gradient(135deg, #2b3a3f, #16202a); flex: none; }
+  .row .meta { flex: 1; min-width: 0; }
+  .row .meta b { display: block; font-size: 12.5px; font-weight: 600; }
+  .row .meta span { font-size: 11px; color: var(--text-3); }
+  .bar { width: 132px; height: 5px; border-radius: 999px; background: var(--line); overflow: hidden; flex: none; }
+  .bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+  .pct { font-family: var(--mono); font-size: 11px; color: var(--text-3); width: 34px; text-align: right; }
+
+  /* ---------- 控制条 ---------- */
+  .controls {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 14px;
+    margin-top: 16px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: var(--panel);
+  }
+  .controls label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
+  .controls input[type="range"] { width: 132px; accent-color: var(--accent); }
+  .controls select {
+    height: 28px; border-radius: 7px; border: 1px solid var(--line);
+    background: var(--panel-2); color: var(--text); font: inherit; font-size: 12px; padding: 0 6px;
+  }
+  .controls .val { font-family: var(--mono); font-size: 11.5px; color: var(--text-3); width: 48px; }
+  .play {
+    height: 32px; padding: 0 16px; border: none; border-radius: 8px;
+    background: var(--accent); color: #fff; font-size: 12.5px; font-weight: 600;
+  }
+  .play:disabled { opacity: .55; cursor: default; }
+  .spacer { flex: 1; }
+
+  /* ---------- 代码 ---------- */
+  .code-wrap { margin-top: 14px; }
+  .code-head {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; color: var(--text-2); margin-bottom: 6px;
+  }
+  pre {
+    margin: 0;
+    padding: 14px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    line-height: 1.65;
+    color: var(--text-2);
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .hint {
+    margin: 14px 0 0;
+    font-size: 11.5px;
+    color: var(--text-3);
+    line-height: 1.7;
+  }
+  .hint b { color: var(--text-2); font-weight: 600; }
+
+  @media (max-width: 1080px) {
+    .layout { grid-template-columns: 1fr; }
+    .plans { flex-direction: row; overflow-x: auto; padding-bottom: 4px; }
+    .plan { min-width: 240px; }
+  }
+</style>
+</head>
+<body>
+
+<div class="top">
+  <div>
+    <h1>切页动画 · 七种方案</h1>
+    <p>
+      现在应用里是「新页从侧栏方向横移 <code>28px</code> 盖上来，旧页瞬隐」（方案 1）。
+      点左侧方案直接预览，底下给出对应 CSS —— 挑中哪个，我照那个改 <code>App.vue</code> 里的
+      <code>.page-enter-*</code> 就行。
+    </p>
+  </div>
+  <button class="ghost" id="theme">切换明暗</button>
+</div>
+
+<div class="layout">
+  <div class="plans" id="plans"></div>
+
+  <div class="stage">
+    <div class="window">
+      <div class="titlebar">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <b>安全屋</b>
+        <span class="ver">v0.0.1</span>
+      </div>
+      <div class="win-body">
+        <div class="side">
+          <div class="item"><span class="ico"></span>首页</div>
+          <div class="item on"><span class="ico"></span>MOD 库</div>
+          <div class="item"><span class="ico"></span>工坊</div>
+          <div class="item"><span class="ico"></span>下载</div>
+          <div class="item"><span class="ico"></span>工具箱</div>
+          <div class="item"><span class="ico"></span>设置</div>
+        </div>
+
+        <div class="viewport" id="viewport">
+          <!-- 两层页：交替显示，切一次换一层，内容也跟着换，看得出「换页」 -->
+          <section class="screen" id="pageA">
+            <h2>MOD 库</h2>
+            <p class="sub">当前库：mod · 17 个 MOD · 41 ms</p>
+            <div class="cards">
+              <div class="card"><div class="thumb"></div><b>Back To School</b><span>合集 · 8 个文件</span></div>
+              <div class="card"><div class="thumb"></div><b>Silent Hill 1</b><span>vpk · 183 MB</span></div>
+              <div class="card"><div class="thumb"></div><b>BTS related add-ons</b><span>vpk · 632 KB</span></div>
+            </div>
+          </section>
+
+          <section class="screen" id="pageB" hidden>
+            <h2>下载</h2>
+            <p class="sub">队列里的任务会按顺序下载到当前库（mod）</p>
+            <div class="rows">
+              <div class="row">
+                <div class="cover"></div>
+                <div class="meta"><b>Back To School (Chapter 1)</b><span>91% · 2.4 MB/s · 剩余 12 秒</span></div>
+                <div class="bar"><i style="width:91%"></i></div>
+                <div class="pct">91%</div>
+              </div>
+              <div class="row">
+                <div class="cover"></div>
+                <div class="meta"><b>Back To School (Chapter 2)</b><span>排队中…</span></div>
+                <div class="bar"><i style="width:0"></i></div>
+                <div class="pct">—</div>
+              </div>
+              <div class="row">
+                <div class="cover"></div>
+                <div class="meta"><b>Back To School (Models, Textures…)</b><span>已完成 · 已写入 mod</span></div>
+                <div class="bar"><i style="width:100%"></i></div>
+                <div class="pct">100%</div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button class="play" id="play">重播</button>
+      <label>时长 <input type="range" id="dur" min="120" max="520" step="20" value="260" /><span class="val" id="durVal">260 ms</span></label>
+      <label>缓动
+        <select id="ease">
+          <option value="cubic-bezier(0.22,0.61,0.36,1)">标准（现在用的）</option>
+          <option value="cubic-bezier(0.4,0,0.2,1)">柔和</option>
+          <option value="cubic-bezier(0.16,1,0.3,1)">快出慢收</option>
+          <option value="cubic-bezier(0.34,1.4,0.64,1)">轻微回弹</option>
+        </select>
+      </label>
+      <span class="spacer"></span>
+      <button class="ghost" id="loop">循环播放</button>
+      <button class="ghost" id="tour">逐个对比</button>
+    </div>
+
+    <div class="code-wrap">
+      <div class="code-head">
+        <span id="codeTitle">方案 1 · 现状 · 微推</span>
+        <button class="ghost" id="copy">复制 CSS</button>
+      </div>
+      <pre id="code"></pre>
+      <p class="hint" id="hint"></p>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const viewport = document.getElementById("viewport");
+  const sideItems = [...document.querySelectorAll(".side .item")];
+  /** 侧栏高亮跟着当前露出的那页走，否则「内容写着下载、侧栏选着 MOD 库」看着别扭 */
+  const markSide = (name) =>
+    sideItems.forEach((el) => el.classList.toggle("on", el.textContent.trim() === name));
+  let pageA = document.getElementById("pageA");
+  let pageB = document.getElementById("pageB");
+  let current = pageA;   // 当前露出来的那一层
+
+  const plans = [
+    {
+      id: "push",
+      name: "现状 · 微推",
+      summary: "新页横移 28px 盖上来，旧页瞬隐。",
+      meta: "0.26s · 位移 28px",
+      enter: (dx) => [{ transform: `translate3d(${dx}px,0,0)` }, { transform: "none" }],
+      leave: "cut",
+      css: `.page-enter-from { transform: translate3d(calc(var(--page-dir) * 28px), 0, 0); }
+.page-enter-active { transition: transform .26s cubic-bezier(.22,.61,.36,1); }
+.page-leave-active { opacity: 0; transition: none; }`,
+      hint: "<b>成本最低</b>：只改位移距离和时长，构架不用动（旧页照旧瞬隐，不会透出两套正文）。位移再大一点就得让旧页参与，否则像贴纸平移。",
+    },
+    {
+      id: "parallax",
+      name: "视差推进",
+      summary: "新页推进 44px，旧页同时后退并淡出。",
+      meta: "0.30s · 两层同时动",
+      enter: (dx) => [{ transform: `translate3d(${dx}px,0,0)` }, { transform: "none" }],
+      leave: "shift",
+      css: `.page-enter-from { transform: translate3d(calc(var(--page-dir) * 44px), 0, 0); }
+.page-enter-active { transition: transform .3s cubic-bezier(.22,.61,.36,1); }
+.page-leave-active { transition: transform .3s, opacity .3s; }
+.page-leave-to { transform: translate3d(calc(var(--page-dir) * -14px), 0, 0); opacity: 0; }`,
+      hint: "深度感最强，代价是<b>旧页得在场</b>：现在旧页是 opacity:0 瞬隐，要改成保留半透明一帧。旧页不能整页半透明（会透出新页字），只退 14px + 尾部淡出才安全。",
+    },
+    {
+      id: "rise",
+      name: "上浮淡入",
+      summary: "新页从下方 12px 升起并淡入，没有横向位移。",
+      meta: "0.24s · 位移 12px",
+      enter: () => [{ transform: "translate3d(0,12px,0)", opacity: 0 }, { transform: "none", opacity: 1 }],
+      leave: "cut",
+      css: `.page-enter-from { transform: translate3d(0, 12px, 0); opacity: 0; }
+.page-enter-active { transition: transform .24s cubic-bezier(.22,.61,.36,1), opacity .2s ease; }
+.page-leave-active { opacity: 0; transition: none; }`,
+      hint: "最「安静」的一档：没有方向，左右切页看起来一样，适合六个平级页签。上浮距离别超过 16px，多了会像弹窗。",
+    },
+    {
+      id: "scale",
+      name: "缩放落定",
+      summary: "新页从 0.982 放到 1，配淡入。",
+      meta: "0.26s · scale 0.982→1",
+      enter: () => [{ transform: "scale(0.982)", opacity: 0 }, { transform: "scale(1)", opacity: 1 }],
+      leave: "cut",
+      css: `.page-enter-from { transform: scale(0.982); opacity: 0; }
+.page-enter-active { transition: transform .26s cubic-bezier(.22,.61,.36,1), opacity .22s ease; }
+.page-leave-active { opacity: 0; transition: none; }`,
+      hint: "卡片感强，像是「一张纸落到桌面上」。缩到 0.97 以下会露出后面的背景、显得页面在跳；0.98 左右刚好只有体感。",
+    },
+    {
+      id: "blur",
+      name: "模糊消散",
+      summary: "新页从 10px 模糊里对焦出来。",
+      meta: "0.30s · blur 10px→0",
+      enter: () => [{ filter: "blur(10px)", opacity: 0 }, { filter: "blur(0)", opacity: 1 }],
+      leave: "cut",
+      css: `.page-enter-from { filter: blur(10px); opacity: 0; }
+.page-enter-active { transition: filter .3s ease, opacity .26s ease; }
+.page-leave-active { opacity: 0; transition: none; }`,
+      hint: "质感最像「雾璃」皮肤。代价是 <b>filter 每帧重绘整页</b>，MOD 库几千行时可能掉帧——建议只在页面内容不多时用，或者把模糊层限制在标题区。",
+    },
+    {
+      id: "wipe",
+      name: "遮罩擦入",
+      summary: "新页用 clip-path 从左向右擦出来。",
+      meta: "0.32s · 从左擦开",
+      enter: () => [{ clipPath: "inset(0 0 0 100%)" }, { clipPath: "inset(0 0 0 0)" }],
+      leave: "cut",
+      css: `.page-enter-from { clip-path: inset(0 0 0 100%); }
+.page-enter-active { transition: clip-path .32s cubic-bezier(.4,0,.2,1); }
+.page-leave-active { opacity: 0; transition: none; }`,
+      hint: "方向感最明确，像翻页。但 <code>clip-path</code> 是非合成属性，全屏每帧重绘——<b>主题切换时就因为这个换成 scale 圆形色幕</b>。列表页慎用。",
+    },
+    {
+      id: "none",
+      name: "瞬时（对照）",
+      summary: "没有动画，切换即到位。",
+      meta: "0s",
+      enter: () => [{}, {}],
+      leave: "cut",
+      css: `.page-enter-active, .page-leave-active { transition: none; }`,
+      hint: "拿它当基线：如果上面几种都觉得「多了」，就保持瞬切——切页动画最容易变成「每次点导航都等 0.3 秒」。",
+    },
+  ];
+
+  /* ---------- 列表 ---------- */
+  const plansEl = document.getElementById("plans");
+  let active = 0;
+  plans.forEach((p, i) => {
+    const btn = document.createElement("button");
+    btn.className = "plan" + (i === 0 ? " active" : "");
+    btn.innerHTML =
+      '<span class="no">' + (i + 1) + "</span>" +
+      "<span><strong>" + p.name + "</strong>" +
+      "<span>" + p.summary + "</span>" +
+      "<em>" + p.meta + "</em></span>";
+    btn.addEventListener("click", () => select(i, true));
+    plansEl.appendChild(btn);
+  });
+
+  const codeEl = document.getElementById("code");
+  const codeTitle = document.getElementById("codeTitle");
+  const hintEl = document.getElementById("hint");
+  const durEl = document.getElementById("dur");
+  const durVal = document.getElementById("durVal");
+  const easeEl = document.getElementById("ease");
+  const playBtn = document.getElementById("play");
+  const loopBtn = document.getElementById("loop");
+  const tourBtn = document.getElementById("tour");
+
+  function select(i, play) {
+    active = i;
+    [...plansEl.children].forEach((el, k) => el.classList.toggle("active", k === i));
+    const p = plans[i];
+    codeTitle.textContent = "方案 " + (i + 1) + " · " + p.name;
+    codeEl.textContent = p.css;
+    hintEl.innerHTML = p.hint;
+    if (play) run(p);
+  }
+
+  /* ---------- 播放 ---------- */
+  let busy = false;
+  let timer = 0;
+  let dir = 1;
+
+  const reset = (el) => {
+    el.style.transform = "";
+    el.style.opacity = "";
+    el.style.filter = "";
+    el.style.clipPath = "";
+  };
+
+  async function run(plan) {
+    if (busy) return;
+    busy = true;
+    playBtn.disabled = true;
+    clearTimeout(timer);
+
+    const target = current === pageA ? pageB : pageA;
+    const dur = Number(durEl.value);
+    const ease = easeEl.value;
+
+    target.hidden = false;
+    target.style.zIndex = "2";
+    current.style.zIndex = "1";
+    reset(target);
+    reset(current);
+
+    // 方向：模拟「点右侧导航」= 从右进
+    const dx = 28 * dir;
+    const enter = target.animate(plan.enter(dx), { duration: dur, easing: ease, fill: "both" });
+
+    if (plan.leave === "shift") {
+      current.animate(
+        [
+          { transform: "none", opacity: 1 },
+          { transform: `translate3d(${dx * -0.35}px,0,0)`, opacity: 0 },
+        ],
+        { duration: dur, easing: ease, fill: "both" }
+      );
+    } else if (plan.leave === "fade") {
+      current.animate([{ opacity: 1 }, { opacity: 0 }], { duration: dur * 0.7, easing: "ease", fill: "both" });
+    }
+
+    try {
+      await enter.finished;
+    } catch {}
+
+    current.hidden = true;
+    reset(current);
+    current = target;
+    current.style.zIndex = "";
+
+    markSide(current === pageB ? "下载" : "MOD 库");
+    busy = false;
+    playBtn.disabled = false;
+
+    if (loopBtn.classList.contains("on")) {
+      timer = setTimeout(() => run(plan), 620);
+    }
+  }
+
+  playBtn.addEventListener("click", () => run(plans[active]));
+  durEl.addEventListener("input", () => {
+    durVal.textContent = durEl.value + " ms";
+  });
+  loopBtn.addEventListener("click", () => {
+    loopBtn.classList.toggle("on");
+    if (loopBtn.classList.contains("on")) run(plans[active]);
+    else clearTimeout(timer);
+  });
+
+  /* 逐个对比：七个方案连着放一遍，每个之间停一下 */
+  tourBtn.addEventListener("click", async () => {
+    if (busy) return;
+    loopBtn.classList.remove("on");
+    tourBtn.disabled = true;
+    for (let i = 0; i < plans.length; i++) {
+      select(i, false);
+      await run(plans[i]);
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    tourBtn.disabled = false;
+  });
+
+  document.getElementById("copy").addEventListener("click", async (e) => {
+    try {
+      await navigator.clipboard.writeText(codeEl.textContent);
+      e.target.textContent = "已复制";
+    } catch {
+      e.target.textContent = "复制失败";
+    }
+    setTimeout(() => (e.target.textContent = "复制 CSS"), 1200);
+  });
+
+  document.getElementById("theme").addEventListener("click", () => {
+    const root = document.documentElement;
+    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+  });
+
+  select(0, false);
+  markSide("MOD 库");
+  // 先自己播一遍，打开页面就能看到「现在是长什么样」
+  setTimeout(() => run(plans[0]), 500);
+})();
+</script>
+</body>
+</html>

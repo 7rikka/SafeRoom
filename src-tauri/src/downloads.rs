@@ -710,8 +710,38 @@ impl DownloadManager {
         false
     }
 
+    /// 合集任务拆出去的子任务 key。
+    ///
+    /// 合集任务的壳自己不开线程（真正下载的是 `parent == key` 的那些子任务），
+    /// 所以对壳做的暂停 / 恢复都必须落到子任务上，否则界面点了没反应。
+    fn children_of(&self, key: &str) -> Vec<String> {
+        self.tasks
+            .lock()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .filter(|t| t.parent.as_deref() == Some(key))
+                    .map(|t| t.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// 暂停。正在跑的立旗子让线程收手（半成品留着），排队中的直接改状态。
+    ///
+    /// 合集任务级联到它的每一个子任务：只停壳子不停子任务的话，列表里写着「已暂停」，
+    /// 后台还在哗哗下。
     pub fn pause(&self, key: &str) -> bool {
+        let children = self.children_of(key);
+        let mut any = false;
+        for child in &children {
+            any |= self.pause_one(child);
+        }
+        any |= self.pause_one(key);
+        any
+    }
+
+    fn pause_one(&self, key: &str) -> bool {
         if let Ok(pauses) = self.pauses.lock() {
             if let Some(flag) = pauses.get(key) {
                 flag.store(true, Ordering::Relaxed);
@@ -719,9 +749,13 @@ impl DownloadManager {
             }
         }
         if let Ok(mut tasks) = self.tasks.lock() {
-            if let Some(task) = tasks.iter_mut().find(|t| t.key == key && t.status == "queued") {
+            if let Some(task) = tasks.iter_mut().find(|t| {
+                t.key == key
+                    && matches!(t.status.as_str(), "queued" | "grouping")
+            }) {
                 task.status = "paused".to_string();
                 task.message = "已暂停".to_string();
+                task.speed = 0;
                 return true;
             }
         }
@@ -732,21 +766,41 @@ impl DownloadManager {
     ///
     /// 顺带解除「队列暂停」——用户明确点了「开始」，队列就得放行；
     /// 其他暂停的任务仍是 paused 状态，不会跟着一起跑。
+    ///
+    /// 合集任务同样级联：子任务不一起放回排队，壳子会一直停在「已暂停」等一个
+    /// 永远不会来的收尾。
     pub fn resume(&self, key: &str) -> bool {
+        let children = self.children_of(key);
+        let mut any = false;
+        for child in &children {
+            any |= self.resume_one(child);
+        }
+        any |= self.resume_one(key);
+        if any {
+            self.queue_paused.store(false, Ordering::Relaxed);
+        }
+        any
+    }
+
+    fn resume_one(&self, key: &str) -> bool {
         if let Ok(mut tasks) = self.tasks.lock() {
             if let Some(task) = tasks.iter_mut().find(|t| t.key == key) {
                 if task.status != "paused" {
                     return false;
                 }
-                task.status = "queued".to_string();
-                task.message = if task.bytes_done > 0 {
+                // 合集壳不能回 "queued"：那是「取牌队列」的状态，worker 会把它当普通
+                // 物品去解析下载。壳只负责汇总，回到 grouping 等着子任务就行。
+                let group = task.is_group();
+                task.status = if group { "grouping" } else { "queued" }.to_string();
+                task.message = if group {
+                    "准备下载…".to_string()
+                } else if task.bytes_done > 0 {
                     "排队中…（接着上次进度）".to_string()
                 } else {
                     "排队中…".to_string()
                 };
                 task.speed = 0;
                 task.finished_at = None;
-                self.queue_paused.store(false, Ordering::Relaxed);
                 return true;
             }
         }
@@ -754,6 +808,9 @@ impl DownloadManager {
     }
 
     /// 全部暂停：连队列一起停，不再取新任务。
+    ///
+    /// 计的是**顶层任务**：合集拆出来的子任务界面上不显示，把它们数进去，
+    /// 一个 8 文件的合集就会提示「已暂停 9 个任务」。
     pub fn pause_all(&self) -> usize {
         self.queue_paused.store(true, Ordering::Relaxed);
         if let Ok(pauses) = self.pauses.lock() {
@@ -764,13 +821,24 @@ impl DownloadManager {
         let mut paused = 0;
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.iter_mut() {
-                if task.status == "queued" {
-                    task.status = "paused".to_string();
-                    task.message = "已暂停".to_string();
-                    task.speed = 0;
-                    paused += 1;
-                } else if task.status == "paused" {
-                    paused += 1;
+                match task.status.as_str() {
+                    // 合集壳：子任务被上面那轮旗子拦住之后才真正停下，先把壳标成暂停，
+                    // 卡片才不会一直写着「下载中」；子任务收尾时 settle_group 不会再动状态。
+                    "grouping" | "queued" => {
+                        task.status = "paused".to_string();
+                        task.message = "已暂停".to_string();
+                        task.speed = 0;
+                        if task.parent.is_none() {
+                            paused += 1;
+                        }
+                    }
+                    "paused" => {
+                        if task.parent.is_none() {
+                            paused += 1;
+                        }
+                    }
+                    // 正在跑的任务由上面那轮旗子收手，自己会落成 paused
+                    _ => {}
                 }
             }
         }
@@ -783,15 +851,21 @@ impl DownloadManager {
         let mut resumed = 0;
         if let Ok(mut tasks) = self.tasks.lock() {
             for task in tasks.iter_mut() {
-                if task.status == "paused" {
-                    task.status = "queued".to_string();
-                    task.message = if task.bytes_done > 0 {
-                        "排队中…（接着上次进度）".to_string()
-                    } else {
-                        "排队中…".to_string()
-                    };
-                    task.speed = 0;
-                    task.finished_at = None;
+                if task.status != "paused" {
+                    continue;
+                }
+                let group = task.is_group();
+                task.status = if group { "grouping" } else { "queued" }.to_string();
+                task.message = if group {
+                    "准备下载…".to_string()
+                } else if task.bytes_done > 0 {
+                    "排队中…（接着上次进度）".to_string()
+                } else {
+                    "排队中…".to_string()
+                };
+                task.speed = 0;
+                task.finished_at = None;
+                if task.parent.is_none() {
                     resumed += 1;
                 }
             }
@@ -947,6 +1021,77 @@ impl DownloadManager {
         Some(out)
     }
 
+    /// 把子任务的出口标记镜像到合集壳上。
+    ///
+    /// 合集任务自己不联网（`cdn_ip` / `proxy` 永远只有子任务有），不镜像的话卡片
+    /// 那枚徽标只能落到 else 分支——明明走的是优选节点，还写着「直连」。
+    ///
+    /// 以**最近一个在跑的子任务**为准，而不是「只填空值」：用户会在合集下到一半时
+    /// 把出口从代理切成直连，只填空的话壳会一直停在第一个子任务的值上，卡片和顶部
+    /// 开关长期对不上。子任务自己每次进度回调都带着本轮出口，覆盖过去就是实况。
+    pub fn mirror_egress(&self, parent_key: &str, child: &DownloadTask) -> Option<DownloadTask> {
+        let mut tasks = self.tasks.lock().ok()?;
+        let task = tasks.iter_mut().find(|t| t.key == parent_key)?;
+        if task.proxy == child.proxy
+            && task.cdn_ip == child.cdn_ip
+            && task.cdn_geo == child.cdn_geo
+        {
+            return None;
+        }
+        task.proxy = child.proxy.clone();
+        task.cdn_ip = child.cdn_ip.clone();
+        task.cdn_geo = child.cdn_geo.clone();
+        Some(task.clone())
+    }
+
+    /// 把「这一轮会走哪条路」写到任务上（`proxy = None` 表示直连）。
+    ///
+    /// 出口不是入队时定死的：用户可以在排队 / 暂停期间在下拉页切「直连 / 代理」，
+    /// 每条任务真正开跑时都要按**当时**的设置重新决定。记录里那份是上一轮的值，
+    /// 不覆盖的话卡片会一直挂着旧的「代理」徽标，顶部开关写着直连、卡片写着代理，
+    /// 用户根本判断不出流量到底从哪出去。
+    ///
+    /// 顺手清掉上一轮钉的节点：这轮优选如果还生效，进度回调会把新节点填回来。
+    pub fn mark_egress(&self, key: &str, proxy: Option<&str>) -> Option<DownloadTask> {
+        let mut tasks = self.tasks.lock().ok()?;
+        let task = tasks.iter_mut().find(|t| t.key == key)?;
+        // 出口没变就当没这回事：恢复暂停的任务时出口一般不变，别把上一轮钉的节点
+        // 也顺手清了，卡片会闪一下「直连」再跳回「节点」。
+        if task.proxy.as_deref() == proxy {
+            return None;
+        }
+        task.proxy = proxy.map(str::to_string);
+        task.cdn_ip = None;
+        task.cdn_geo = None;
+        Some(task.clone())
+    }
+
+    /// 还没连网的任务（排队中 / 已暂停 / 没落定的合集壳）：按当前出口改写标记。
+    ///
+    /// 下载页切开关时立刻调一次，卡片上的「直连 / 代理」马上跟着变；真正连哪条路
+    /// 仍然等到轮到它们时由 `run_task` 再读一次设置，这里只管显示。
+    pub fn refresh_pending_egress(&self, proxy: Option<&str>) -> Vec<DownloadTask> {
+        let Ok(mut tasks) = self.tasks.lock() else {
+            return Vec::new();
+        };
+        let mut changed = Vec::new();
+        for task in tasks.iter_mut() {
+            let pending = matches!(task.status.as_str(), "queued" | "paused")
+                || (task.is_group() && task.finished_at.is_none());
+            if !pending {
+                continue;
+            }
+            if task.proxy.as_deref() == proxy && task.cdn_ip.is_none() && task.cdn_geo.is_none() {
+                continue;
+            }
+            task.proxy = proxy.map(str::to_string);
+            task.cdn_ip = None;
+            task.cdn_geo = None;
+            changed.push(task.clone());
+        }
+        changed
+    }
+
     fn take_next(&self) -> Option<DownloadTask> {
         let mut tasks = self.tasks.lock().ok()?;
         let task = tasks.iter_mut().find(|t| t.status == "queued")?;
@@ -991,7 +1136,7 @@ impl DownloadManager {
     }
 }
 
-fn emit_task(app: &AppHandle, task: &DownloadTask) {
+pub(crate) fn emit_task(app: &AppHandle, task: &DownloadTask) {
     let _ = app.emit(EVENT, task);
     // 顺手判断要不要弹桌面提醒（开始 / 完成 / 失败三种状态变化）
     crate::notify::on_task(app, task);
@@ -1049,6 +1194,12 @@ pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<EnqueueResu
     let state = app.state::<AppState>();
     if task.title.trim().is_empty() {
         task.title = format!("工坊物品 {}", task.workshop_id);
+    }
+    // 入队就把出口标出来：卡片第一眼就该显示「这条会走直连 / 代理」，而不是等
+    // worker 取到它才纠正（排队时写着直连、其实设置是代理，最容易被当成 bug）。
+    // 真正连哪条路仍以 run_task 开跑时读到的设置为准——排队期间还可能被改。
+    if let Ok(settings) = state.settings() {
+        task.proxy = workshop::download_proxy(&settings).map(|p| workshop::mask_proxy(&p));
     }
     let outcome = state.downloads.push(task);
     // 复用的那条也可能刚补上真名/封面，一并推给前端；按 key 合并，不会多出一行
@@ -1169,6 +1320,11 @@ pub fn enqueue_group(
         .collect();
 
     let mut parent = DownloadTask::new_group(&name, collection_id, &ctx.entry.id, &ctx.entry.name, children);
+    // 合集壳和每个子项入队时都按当前设置标一次出口：展开「看每个文件」时每行
+    // 都该跟单件下载一样，一眼看出走的是代理还是直连。开跑后子任务自己会覆盖成
+    // 实际用的那条路，壳再跟着最近一个子任务镜像。
+    let egress = workshop::download_proxy(&settings).map(|p| workshop::mask_proxy(&p));
+    parent.proxy = egress.clone();
     // 合集封面挂在合集任务上：下载列表里认得出是哪个合集，建合集时也顺手带过去
     parent.thumb = cover
         .map(|s| s.trim().to_string())
@@ -1194,6 +1350,7 @@ pub fn enqueue_group(
         child.thumb = item.thumb.clone();
         child.bytes_total = item.bytes_total;
         child.parent = Some(parent.key.clone());
+        child.proxy = egress.clone();
         children_tasks.push((index, child));
     }
     for (index, child) in &children_tasks {
@@ -1323,11 +1480,23 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
 
     let result = (|| -> AppResult<DownloadOutcome> {
         let settings = state.settings()?;
+        // 真正开跑这一刻才定的出口：用户可能在排队期间把「直连 / 代理」拨过了，
+        // 记录里那份是上一轮的，先按当前设置改写，卡片才不会挂着旧徽标。
+        if let Some(fresh) =
+            state
+                .downloads
+                .mark_egress(&task.key, workshop::download_proxy(&settings).as_deref())
+        {
+            emit_task(app, &fresh);
+        }
         let ctx = libraries::open(&settings, Some(&task.library_id))?;
 
         // 进度回调：更新任务 + 算速度，只在整数百分比变化时触发
         let app_ref = app.clone();
         let key = task.key.clone();
+        // 合集子任务：出口标记（节点 / 代理）得顺手镜像到父任务上，否则合集卡片
+        // 永远显示「直连」——真正连网的是子任务，壳子自己没这些字段。
+        let parent_key = task.parent.clone();
         let mark = Arc::new(Mutex::new((0u64, Instant::now())));
         let report: PhaseReporter = Arc::new(
             move |phase: &str, percent: Option<f32>, msg: &str, snap: &ProgressSnapshot| {
@@ -1355,14 +1524,12 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                     if !snap.chunks.is_empty() {
                         task.chunks = snap.chunks.clone();
                     }
-                    // 走 CDN 才会带上代理；游戏缓存复制那条路径一直是 None
-                    if let Some(proxy) = &snap.proxy {
-                        // 打码后再落进任务记录：这份会写进 downloads.json、还会显示在
-                        // 下载卡片的 tooltip 上，带着密码出去不合适。真正发请求用的是
-                        // workshop 那边手里那份完整地址，不靠这个字段。
-                        task.proxy = Some(crate::workshop::mask_proxy(proxy));
-                    }
-                    // 优选节点：只在开了优选时才有值，卡片上据此显示「节点 x.x.x.x」。
+                    // 走 CDN 才会带上出口；游戏缓存复制那条路径一直是 None。
+                    // 按本轮快照**覆盖**（不是只填空）：用户可能在下到一半时把出口
+                    // 从代理切成直连，旧值留着卡片就会一直挂着「代理」。
+                    task.proxy = snap.proxy.as_deref().map(crate::workshop::mask_proxy);
+                    // 优选节点：只在开了优选时才有值。本轮没有节点（切了代理 / 直连）
+                    // 就把上一轮那个清掉，免得写着「节点 x.x.x.x」其实早就没在用了。
                     // 归属地顺手带上（「节点 比利时 · 88.221.83.25」），只查本地缓存；
                     // 节点换了才重查，同一轮里每次进度回调不必都翻一遍池子。
                     if let Some(ip) = &snap.cdn_ip {
@@ -1370,6 +1537,9 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                             task.cdn_geo = crate::cdn_ip::geo_of(ip);
                         }
                         task.cdn_ip = Some(ip.clone());
+                    } else if task.cdn_ip.is_some() {
+                        task.cdn_ip = None;
+                        task.cdn_geo = None;
                     }
                     // 校验读的是本地盘：这时的「已校验字节」不能盖掉「已下载字节」，
                     // 否则合集任务按字节算的进度会从 100% 倒退回 0；速度也要清零，
@@ -1402,6 +1572,11 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 });
                 if let Some(updated) = updated {
                     emit_task(&app, &updated);
+                    if let Some(parent) = parent_key.as_deref() {
+                        if let Some(parent_task) = state.downloads.mirror_egress(parent, &updated) {
+                            emit_task(&app, &parent_task);
+                        }
+                    }
                 }
             },
         );
@@ -2159,6 +2334,54 @@ mod tests {
         assert_eq!(status_of(&manager, &b.key), "queued");
     }
 
+    /// 合集任务是个「壳」，点它的暂停 / 开始必须级联到子任务。
+    ///
+    /// 之前 pause 只认 `pauses` 里的旗子和 `queued` 状态，而壳从头到尾都是
+    /// `grouping`、自己也从没注册过旗子 —— 界面上点「暂停」没有任何反应。
+    #[test]
+    fn pausing_a_group_pauses_its_children() {
+        let manager = DownloadManager::default();
+        let items = ["1", "2"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| DownloadItem {
+                workshop_id: id.to_string(),
+                title: format!("Part {}", i + 1),
+                status: "queued".to_string(),
+                bytes_total: 10,
+                file: None,
+                error: None,
+                task_key: Some(format!("k{i}")),
+            })
+            .collect();
+        let parent = DownloadTask::new_group("合集", None, "lib", "演示库", items);
+        manager.push_child(parent.clone());
+        for (i, id) in ["1", "2"].iter().enumerate() {
+            let mut child = DownloadTask::new(id, "lib", "演示库");
+            child.key = format!("k{i}");
+            child.parent = Some(parent.key.clone());
+            manager.push_child(child);
+        }
+
+        assert!(manager.pause(&parent.key));
+        assert_eq!(status_of(&manager, &parent.key), "paused");
+        assert_eq!(status_of(&manager, "k0"), "paused");
+        assert_eq!(status_of(&manager, "k1"), "paused");
+
+        // 全部开始：壳回到 grouping（不能回 queued，否则会被 worker 当普通物品取走），
+        // 计数只算顶层任务，不能报成 3 个
+        assert_eq!(manager.resume_all(), 1);
+        assert_eq!(status_of(&manager, &parent.key), "grouping");
+        assert_eq!(status_of(&manager, "k0"), "queued");
+        assert_eq!(status_of(&manager, "k1"), "queued");
+
+        // 单条「开始」同样级联
+        assert!(manager.pause(&parent.key));
+        assert!(manager.resume(&parent.key));
+        assert_eq!(status_of(&manager, &parent.key), "grouping");
+        assert_eq!(status_of(&manager, "k0"), "queued");
+    }
+
     #[test]
     fn cancel_all_clears_queue_and_pause() {
         let manager = DownloadManager::default();
@@ -2243,6 +2466,56 @@ mod tests {
         assert!(broken.message.contains("中断"));
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 切出口时只动「还没连网」的任务：排队 / 暂停 / 没落定的合集壳。
+    /// 正在下载的和已结束的一律不碰——前者的徽标由进度回调跟着本轮出口刷新，
+    /// 后者是历史，按当时留下的痕迹说。
+    #[test]
+    fn egress_hint_only_touches_pending_tasks() {
+        let mgr = DownloadManager::default();
+        let mut queued = DownloadTask::new("111", "lib", "库");
+        queued.key = "q".to_string();
+        let mut running = DownloadTask::new("222", "lib", "库");
+        running.key = "r".to_string();
+        running.status = "downloading".to_string();
+        let mut done = DownloadTask::new("333", "lib", "库");
+        done.key = "d".to_string();
+        done.status = "done".to_string();
+        done.proxy = Some("http://old:1".to_string());
+        mgr.push(queued);
+        mgr.push(running);
+        mgr.push(done);
+
+        let changed = mgr.refresh_pending_egress(Some("http://new:2"));
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].key, "q");
+        assert_eq!(changed[0].proxy.as_deref(), Some("http://new:2"));
+
+        let list = mgr.list();
+        let r = list.iter().find(|t| t.key == "r").unwrap();
+        assert_eq!(r.proxy, None, "正在下载的那条不该被直接改写");
+        let d = list.iter().find(|t| t.key == "d").unwrap();
+        assert_eq!(d.proxy.as_deref(), Some("http://old:1"), "历史按当时的口径");
+    }
+
+    /// 开跑前把出口写到任务上：要覆盖上一轮的「代理」，并把旧节点清掉；
+    /// 出口没变就不推更新（免得恢复暂停任务时卡片闪一下）。
+    #[test]
+    fn mark_egress_overwrites_previous_outlet() {
+        let mgr = DownloadManager::default();
+        let mut task = DownloadTask::new("444", "lib", "库");
+        task.key = "t".to_string();
+        task.proxy = Some("http://old:1".to_string());
+        task.cdn_ip = Some("1.1.1.1".to_string());
+        task.cdn_geo = Some("美国".to_string());
+        mgr.push(task);
+
+        let fresh = mgr.mark_egress("t", None).expect("出口变了应该有更新");
+        assert_eq!(fresh.proxy, None);
+        assert_eq!(fresh.cdn_ip, None);
+        assert_eq!(fresh.cdn_geo, None);
+        assert!(mgr.mark_egress("t", None).is_none(), "出口没变不该再推");
     }
 
     #[test]

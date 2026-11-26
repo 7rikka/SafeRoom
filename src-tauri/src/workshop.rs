@@ -187,8 +187,26 @@ pub struct WorkshopCollection {
     pub cn_description_segments: Vec<DescSeg>,
     /// 工坊页顶部轮播的预览图（合集页通常只有封面，可能为空）
     pub screenshots: Vec<String>,
+    /// 已链接的合集（`children[].filetype = 2`）：指向另一个合集，单独一块列出来
+    pub linked_collections: Vec<LinkedCollection>,
     /// 按作者排的顺序（`sortorder`）
     pub items: Vec<WorkshopItem>,
+}
+
+/// 合集里「已链接的合集」的卡片信息。
+///
+/// 只存卡片要用的几个字段：标题、封面、件数。要真看内容就点开它，
+/// 走一次完整解析——那样才拿得到星级、标签、子项清单。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedCollection {
+    pub id: String,
+    pub title: String,
+    pub preview_url: Option<String>,
+    /// 那个合集直接包含多少件东西（再往里嵌套的链接合集只算一件）
+    pub item_count: u32,
+    pub views: u64,
+    pub favorited: u64,
 }
 
 /// `workshop_resolve` 的返回：要么单个物品，要么合集。
@@ -1214,39 +1232,58 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
 
 /* ---------------- 合集（collection） ---------------- */
 
+/// 合集 `children[]` 的拆解结果。
+///
+/// `filetype` 为 2 的是「已链接的合集」（`EWorkshopFileType::Collection`）：
+/// 它指向另一个合集，自己没有可下载的文件。以前把它当普通子项塞进物品清单，
+/// 物品接口会回一张合集封面 jpg，解析页上就多出一条「文件大小 600 KB、
+/// 下下来是图片」的假物品。这里按 Steam 网页的做法拆成两拨。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectionChildren {
+    /// 真正可下载的物品，按 `sortorder`
+    pub items: Vec<String>,
+    /// 已链接的合集：单独列出来，点开才去解析那个合集
+    pub collections: Vec<String>,
+}
+
 /// 从 `GetCollectionDetails` 的响应里抠出子项 id（纯函数，方便离线测）。
 ///
 /// 合集：`collectiondetails[0].result = 1` + `children[]`；
 /// 普通物品：`result = 9`，返回 `None` 表示「这不是合集」。
-fn parse_collection_children(json: &serde_json::Value) -> Option<Vec<String>> {
+fn parse_collection_children(json: &serde_json::Value) -> Option<CollectionChildren> {
     let entry = json.pointer("/response/collectiondetails/0")?;
     if entry.get("result").and_then(|v| v.as_i64()) != Some(1) {
         return None;
     }
-    Some(
-        entry
-            .get("children")
-            .and_then(|v| v.as_array())
-            .map(|children| {
-                children
-                    .iter()
-                    .filter_map(|c| c.get("publishedfileid").and_then(|v| v.as_str()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
+    let mut out = CollectionChildren::default();
+    for child in entry
+        .get("children")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = child.get("publishedfileid").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        // 接口按 sortorder 排好返回，这里保持原顺序，只按类型分桶
+        if child.get("filetype").and_then(|v| v.as_i64()) == Some(2) {
+            out.collections.push(id.to_string());
+        } else {
+            out.items.push(id.to_string());
+        }
+    }
+    Some(out)
 }
 
 /// 问一次「这个 id 是不是合集」。
 ///
-/// - `Ok(Some(ids))`：是合集；
+/// - `Ok(Some(children))`：是合集；
 /// - `Ok(None)`：接口明确说不是合集；
 /// - `Err(..)`：探测本身失败（断网、代理挂了）。
 ///
 /// 最后一种必须和「不是合集」区分开：链接明说了是 list 的时候，
 /// 把网络故障当成「不是合集」会退化成去下合集封面那张 jpg。
-fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Vec<String>>> {
+fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<CollectionChildren>> {
     let form = [("collectioncount", "1"), ("publishedfileids[0]", id)];
     let agent = agent(settings.proxy_url().as_deref())
         .map_err(|e| AppError::other(format!("连接 Steam 失败：{e}")))?;
@@ -1261,10 +1298,68 @@ fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Vec<St
         .map_err(|e| AppError::other(format!("合集信息解析失败：{e}")))?;
     let children = parse_collection_children(&json);
     match &children {
-        Some(ids) => crate::logs::info("workshop", format!("{id} 是合集：{} 个子项", ids.len())),
+        Some(c) => crate::logs::info(
+            "workshop",
+            format!(
+                "{id} 是合集：{} 个物品，{} 个链接合集",
+                c.items.len(),
+                c.collections.len()
+            ),
+        ),
         None => crate::logs::net("http", format!("  {id} 不是合集")),
     }
     Ok(children)
+}
+
+/// 拉「已链接的合集」的卡片信息：标题 / 封面 / 件数。
+///
+/// 标题和封面走详情接口，一次能问 100 个，所以不管有几个链接合集都只多一条请求；
+/// 件数只能问合集接口，一个链接合集一条 POST。这两个通常只有一两个，代价可以接受。
+/// 全失败也要返回占位卡片：至少让人知道「这里还挂着一个合集」，别静默吞掉。
+fn fetch_linked_collections(ids: &[String], settings: &Settings) -> Vec<LinkedCollection> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let details = match details_json(ids, settings) {
+        Ok(rows) => rows,
+        Err(e) => {
+            crate::logs::warn("workshop", format!("链接合集的详情获取失败（只列编号）：{e}"));
+            Vec::new()
+        }
+    };
+    ids.iter()
+        .map(|id| {
+            let detail = details
+                .iter()
+                .find(|d| d.get("publishedfileid").and_then(|v| v.as_str()) == Some(id.as_str()));
+            let item_count = match collection_children(id, settings) {
+                // 嵌套的链接合集只算一件：这一块显示的是「直接包含几件东西」
+                Ok(Some(c)) => (c.items.len() + c.collections.len()) as u32,
+                Ok(None) => 0,
+                Err(e) => {
+                    crate::logs::warn("workshop", format!("链接合集 {id} 的件数取不到：{e}"));
+                    0
+                }
+            };
+            LinkedCollection {
+                id: id.clone(),
+                title: detail
+                    .and_then(|d| d.get("title"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名合集")
+                    .to_string(),
+                preview_url: detail
+                    .and_then(|d| d.get("preview_url"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                item_count,
+                views: detail.map(|d| num(d, "views")).unwrap_or(0),
+                favorited: detail.map(|d| num(d, "favorited")).unwrap_or(0),
+            }
+        })
+        .collect()
 }
 
 /// 拉合集：先拿合集自身（标题/简介/封面），再批量拿所有子项。
@@ -1273,7 +1368,7 @@ fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Vec<St
 /// 所以绝不能把合集当成普通物品丢进下载队列——那会往库里塞一张 60 KB 的图片。
 fn fetch_collection(
     id: &str,
-    children: &[String],
+    children: &CollectionChildren,
     settings: &Settings,
     target: Option<&str>,
 ) -> AppResult<WorkshopCollection> {
@@ -1284,14 +1379,21 @@ fn fetch_collection(
         .and_then(|v| v.as_str())
         .unwrap_or("未命名合集")
         .to_string();
-    crate::logs::info("workshop", format!("合集「{title}」共 {} 个物品", children.len()));
+    crate::logs::info(
+        "workshop",
+        format!(
+            "合集「{title}」共 {} 个物品，{} 个链接合集",
+            children.items.len(),
+            children.collections.len()
+        ),
+    );
 
-    let mut items = Vec::with_capacity(children.len());
+    let mut items = Vec::with_capacity(children.items.len());
     let mut loaded = 0;
-    for batch in children.chunks(DETAILS_PER_CALL) {
+    for batch in children.items.chunks(DETAILS_PER_CALL) {
         crate::logs::progress(format!(
             "正在获取合集子项详情 {loaded}/{}…",
-            children.len()
+            children.items.len()
         ));
         let details = details_json(batch, settings)?;
         for child in batch {
@@ -1315,6 +1417,9 @@ fn fetch_collection(
             items.push(item_from_detail(child, detail, None, local_state(child, settings, target)));
         }
     }
+
+    // 已链接的合集不进物品清单：它们自己就是合集，得单独列一块
+    let linked_collections = fetch_linked_collections(&children.collections, settings);
 
     let description = head
         .get("description")
@@ -1375,6 +1480,7 @@ fn fetch_collection(
         cn_description: page.cn_description,
         cn_description_segments: page.cn_description_segments,
         screenshots: page.screenshots,
+        linked_collections,
         items,
     })
 }
@@ -1449,7 +1555,11 @@ pub fn lookup(
             Ok(Some(children)) => {
                 crate::logs::info(
                     "workshop",
-                    format!("{id} 补探测是合集（{} 个子项），改按合集展开", children.len()),
+                    format!(
+                        "{id} 补探测是合集（{} 个物品 + {} 个链接合集），改按合集展开",
+                        children.items.len(),
+                        children.collections.len()
+                    ),
                 );
                 return fetch_collection(id, &children, settings, target).map(WorkshopLookup::Collection);
             }
@@ -2856,6 +2966,19 @@ pub fn download_proxy(settings: &Settings) -> Option<String> {
     resolve_proxy(settings.proxy_url().as_deref()).ok().flatten()
 }
 
+/// 进度快照里的出口：按「此刻」读，而不是下载开始时定死。
+///
+/// 用户可能在下到一半时把出口从代理切成直连，线程下一块就换路；卡片上的徽标
+/// 也得跟着换，否则明明已经直连了，任务卡还挂着「代理」。
+///
+/// 全局快照还没建起来时（单测直接调下载函数）退回调用方手里的初始值。
+fn live_egress(proxy_fallback: &Option<String>, cdn_seeded: bool) -> (Option<String>, bool) {
+    match crate::egress::get() {
+        Some(e) => (e.proxy, if e.cdn { cdn_seeded } else { false }),
+        None => (proxy_fallback.clone(), cdn_seeded),
+    }
+}
+
 /// 直链信息：地址 + 总长度 + 是否支持分块。
 struct Remote {
     url: String,
@@ -3464,8 +3587,11 @@ fn fetch_queue(
     let canceled = Arc::new(AtomicBool::new(false));
 
     let mut handles = Vec::new();
-    // 每条线程一个 agent；代理地址只解析一次（读注册表也不便宜）
-    let proxy_url = download_proxy(settings);
+    // 开跑这一刻的出口：之后线程每取一块都会再看一眼全局的，跟着变
+    let initial = crate::egress::get_or(settings);
+    // 出口中途被换掉时只留一行日志：几条线程都会在同一块边界上撞见这件事，
+    // 报四遍没意义，但一行也不能没有——用户点了切换，得能看见「连接真的重开了」
+    let swapped = Arc::new(AtomicU32::new(0));
     // 换节点是有上限的：池子里每个节点都给一次机会，但别让一轮下载无限重试
     let attempts = pool
         .as_ref()
@@ -3485,9 +3611,21 @@ fn fetch_queue(
         let outer_pause = pause.cloned();
         let canceled_ref = Arc::clone(&canceled);
         let pool = pool.clone();
-        let proxy_ref = proxy_url.clone();
+        let initial = initial.clone();
+        let swapped = Arc::clone(&swapped);
 
         handles.push(std::thread::spawn(move || {
+            // 出口是活的：用户可以在下载页随时切「直连 / 代理 / IP 优选」，
+            // 正在跑的这条不必整轮重来——每个分块都是独立的 Range 请求，
+            // 下一块用新出口连就行（见循环顶部那段）。
+            let mut egress = initial;
+            let mut proxy_ref = egress.proxy.clone();
+            let mut pool = pool;
+            if !egress.cdn {
+                pool = None;
+            } else if pool.is_none() {
+                pool = crate::cdn_ip::current_pool();
+            }
             // 每条线程自己钉一个节点：同一个 IP 上的多条连接共享同一段线路质量，
             // 谁断了只标死它手上那个，别的线程继续跑
             let mut node = pool.as_ref().and_then(|p| p.current());
@@ -3511,6 +3649,57 @@ fn fetch_queue(
                 }
                 if is_paused(outer_pause.as_ref()) {
                     return;
+                }
+                // 出口被改了（直连 ↔ 代理 ↔ 优选）：手里还没开始的这一块用新路连。
+                // 建连失败就先留着旧 agent 继续下，下一块再试——总比整轮停下来强。
+                if let Some(now) = crate::egress::get() {
+                    if now != egress {
+                        let next_pool = if now.cdn {
+                            crate::cdn_ip::current_pool().or_else(|| pool.clone())
+                        } else {
+                            None
+                        };
+                        let next_node = next_pool.as_ref().and_then(|p| p.current());
+                        if let Ok(next_agent) = download_agent_at(
+                            now.proxy.as_deref(),
+                            next_node.as_ref().map(|(_, target)| target),
+                        ) {
+                            if swapped.fetch_add(1, Ordering::Relaxed) == 0 {
+                                // 这一行就是「真的重连了」的证据：agent 是新的，
+                                // 连接池是空的，下一块必然重新握手（新代理 / 新节点）。
+                                crate::logs::net(
+                                    "download",
+                                    format!(
+                                        "{} 换出口：{} → {}（后续分块重新建连）",
+                                        dest.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| url.clone()),
+                                        egress.describe(),
+                                        now.describe(),
+                                    ),
+                                );
+                            }
+                            pool = next_pool;
+                            node = next_node;
+                            proxy_ref = now.proxy.clone();
+                            agent = next_agent;
+                            egress = now;
+                        }
+                    }
+                }
+                // 优选模式下池子可能还在测速：建好之前按系统 DNS 走，建好就换上
+                if egress.cdn && pool.is_none() {
+                    if let Some(fresh) = crate::cdn_ip::current_pool() {
+                        let fresh_node = fresh.current();
+                        if let Ok(next_agent) = download_agent_at(
+                            proxy_ref.as_deref(),
+                            fresh_node.as_ref().map(|(_, target)| target),
+                        ) {
+                            pool = Some(fresh);
+                            node = fresh_node;
+                            agent = next_agent;
+                        }
+                    }
                 }
                 // 取下一块：取块游标只增不减，取完就没了
                 let idx = queue.fetch_add(1, Ordering::Relaxed);
@@ -3670,7 +3859,9 @@ fn fetch_segmented(
     let canceled = Arc::new(AtomicBool::new(false));
 
     let mut handles = Vec::new();
-    let proxy_url = download_proxy(settings);
+    // 分段策略一条线程一段下到底：出口在这一段开始那一刻定，中途不换
+    // （队列策略才会在每块之间重新看出口）
+    let initial = crate::egress::get_or(settings);
     let attempts = pool
         .as_ref()
         .map_or(3, |p| (p.len() + 1).clamp(3, 5));
@@ -3699,9 +3890,11 @@ fn fetch_segmented(
         let outer_pause = pause.cloned();
         let canceled_ref = Arc::clone(&canceled);
         let pool = pool.clone();
-        let proxy_ref = proxy_url.clone();
+        let proxy_ref = initial.proxy.clone();
+        let pin = initial.cdn;
 
         handles.push(std::thread::spawn(move || {
+            let pool = if pin { pool.or_else(crate::cdn_ip::current_pool) } else { None };
             let mut node = pool.as_ref().and_then(|p| p.current());
             let mut agent = match download_agent_at(
                 proxy_ref.as_deref(),
@@ -4791,6 +4984,7 @@ pub fn download(
             })
             .collect()
     };
+    let (proxy_first, cdn_first) = live_egress(&proxy_url, cdn_ip.is_some());
     report(
         "downloading",
         Some(0.0),
@@ -4800,8 +4994,8 @@ pub fn download(
             chunks: initial_chunks,
             bytes_done: resumed_bytes,
             bytes_total: remote.size,
-            proxy: proxy_url.clone(),
-            cdn_ip: cdn_ip.clone(),
+            proxy: proxy_first,
+            cdn_ip: if cdn_first { cdn_ip.clone() } else { None },
         },
     );
 
@@ -4811,6 +5005,7 @@ pub fn download(
     let threads_n = threads;
     let proxy_tag = proxy_url.clone();
     let cdn_tag = cdn_ip.clone();
+    let cdn_seeded = cdn_ip.is_some();
     let queue_n = queue_mode;
     let block_n = block;
     let ticker: Reporter = Arc::new(move |done: u64, total: u64, slots: &[u64]| {
@@ -4834,6 +5029,7 @@ pub fn download(
         let pct = ((done as f64 / total.max(1) as f64) * 100.0)
             .floor()
             .min(99.0) as f32;
+        let (proxy_now, cdn_now) = live_egress(&proxy_tag, cdn_seeded);
         phase(
             "downloading",
             Some(pct),
@@ -4843,8 +5039,8 @@ pub fn download(
                 chunks,
                 bytes_done: done,
                 bytes_total: total,
-                proxy: proxy_tag.clone(),
-                cdn_ip: cdn_tag.clone(),
+                proxy: proxy_now,
+                cdn_ip: if cdn_now { cdn_tag.clone() } else { None },
             },
         );
     });
@@ -5377,11 +5573,29 @@ mod tests {
                 {"publishedfileid":"2927237718","sortorder":4,"filetype":0}]}]}}"#,
         )
         .unwrap();
-        let ids = parse_collection_children(&json).expect("这是合集");
+        let children = parse_collection_children(&json).expect("这是合集");
         assert_eq!(
-            ids,
+            children.items,
             vec!["2927231410", "2927233120", "2927234358", "2927237718"]
         );
+        assert!(children.collections.is_empty());
+    }
+
+    #[test]
+    fn collection_children_split_linked_collections() {
+        // 真实响应的片段：121115793 的最后一个子项 filetype = 2，指向合集 122690674
+        let json: serde_json::Value = serde_json::from_str(
+            r#"{"response":{"result":1,"resultcount":1,"collectiondetails":[{"publishedfileid":"121115793","result":1,"children":[
+                {"publishedfileid":"122444796","sortorder":11,"filetype":0},
+                {"publishedfileid":"122451125","sortorder":15,"filetype":0},
+                {"publishedfileid":"122690674","sortorder":18,"filetype":2},
+                {"publishedfileid":"122453134","sortorder":19,"filetype":0}]}]}}"#,
+        )
+        .unwrap();
+        let children = parse_collection_children(&json).expect("这是合集");
+        // 链接的合集不能混进物品清单：否则会被当成一个 600 KB 的 jpg 去下
+        assert_eq!(children.items, vec!["122444796", "122451125", "122453134"]);
+        assert_eq!(children.collections, vec!["122690674"]);
     }
 
     #[test]
@@ -5401,7 +5615,10 @@ mod tests {
             r#"{"response":{"result":1,"resultcount":1,"collectiondetails":[{"publishedfileid":"1","result":1,"children":[]}]}}"#,
         )
         .unwrap();
-        assert_eq!(parse_collection_children(&json), Some(Vec::new()));
+        assert_eq!(
+            parse_collection_children(&json),
+            Some(CollectionChildren::default())
+        );
     }
 
     #[test]

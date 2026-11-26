@@ -6,6 +6,8 @@ import { initPrefs } from "./composables/usePrefs";
 import { initSkin } from "./composables/useSkin";
 import { initTheme } from "./composables/useTheme";
 import "./styles/global.css";
+// 切页动画：五套效果 + 用户可调的时长/曲线。放全局是因为设置页的预览要复用同一套规则
+import "./styles/page-motion.css";
 // 皮肤：结构在 global.css，颜色和质感按皮肤分文件，顺序决定谁覆盖谁（留白铺底，雾璃在上）
 import "./styles/skin-liubai.css";
 import "./styles/skin-wuli.css";

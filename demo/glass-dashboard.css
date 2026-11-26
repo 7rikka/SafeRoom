@@ -1,0 +1,139 @@
+/*!
+ * glass-dashboard.css
+ * 可复用的玻璃拟态数据看板基础样式。
+ *
+ * 使用示例：
+ * <link rel="stylesheet" href="glass-dashboard.css">
+ *
+ * <section class="gd-card">
+ *   <h1 class="gd-gradient-text">61.2%</h1>
+ *   <div class="gd-progress" style="--gd-progress-value: 61.2%">
+ *     <div class="gd-progress__fill"></div>
+ *   </div>
+ * </section>
+ */
+
+:root {
+  /* 颜色 */
+  --gd-color-primary: #7c3aed;
+  --gd-color-accent: #ec4899;
+  --gd-color-text: #1f2430;
+  --gd-color-text-muted: #6b7280;
+  --gd-color-track: rgba(124, 58, 237, 0.1);
+
+  /* 表面 */
+  --gd-surface: rgba(255, 255, 255, 0.78);
+  --gd-surface-strong: rgba(255, 255, 255, 0.92);
+  --gd-surface-border: rgba(255, 255, 255, 0.6);
+
+  /* 圆角、模糊与阴影 */
+  --gd-radius-lg: 24px;
+  --gd-radius-md: 16px;
+  --gd-radius-sm: 12px;
+  --gd-blur: 16px;
+  --gd-shadow:
+    0 20px 50px rgba(60, 30, 90, 0.12),
+    0 2px 8px rgba(60, 30, 90, 0.04);
+  --gd-shadow-sm: 0 6px 18px rgba(60, 30, 90, 0.08);
+
+  /* 渐变与动效 */
+  --gd-gradient: linear-gradient(90deg, var(--gd-color-primary), var(--gd-color-accent));
+  --gd-transition: 200ms ease;
+}
+
+/* 玻璃质感基础层：卡片与独立玻璃容器共用 */
+.gd-glass,
+.gd-card {
+  background: var(--gd-surface);
+  border: 1px solid var(--gd-surface-border);
+  border-radius: var(--gd-radius-lg);
+  box-shadow: var(--gd-shadow);
+  -webkit-backdrop-filter: blur(var(--gd-blur)) saturate(1.2);
+  backdrop-filter: blur(var(--gd-blur)) saturate(1.2);
+}
+
+/* 卡片内容区 */
+.gd-card {
+  padding: 32px;
+  color: var(--gd-color-text);
+}
+
+.gd-card--compact {
+  padding: 20px;
+  border-radius: var(--gd-radius-md);
+  box-shadow: var(--gd-shadow-sm);
+}
+
+.gd-card--solid {
+  background: var(--gd-surface-strong);
+}
+
+/* 渐变文字：紫 -> 粉 */
+.gd-gradient-text {
+  color: var(--gd-color-primary); /* 不支持 background-clip 时的回退色 */
+  background: var(--gd-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* 进度条：用 --gd-progress-value 控制进度 */
+.gd-progress {
+  --gd-progress-value: 0%;
+  position: relative;
+  height: 12px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--gd-color-track);
+}
+
+.gd-progress__fill {
+  width: var(--gd-progress-value);
+  height: 100%;
+  border-radius: inherit;
+  background: var(--gd-gradient);
+  transition: width var(--gd-transition);
+}
+
+/* 分段进度条：每 10% 增加一道浅色分隔 */
+.gd-progress--segmented .gd-progress__fill {
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      transparent 0,
+      transparent calc(10% - 2px),
+      var(--gd-surface-strong) calc(10% - 2px),
+      var(--gd-surface-strong) 10%
+    ),
+    var(--gd-gradient);
+}
+
+/* KPI 小卡 */
+.gd-kpi {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 120px;
+  padding: 16px 20px;
+  border-radius: var(--gd-radius-sm);
+  background: var(--gd-surface-strong);
+  box-shadow: var(--gd-shadow-sm);
+}
+
+.gd-kpi__value {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--gd-color-text);
+}
+
+.gd-kpi__label {
+  font-size: 12px;
+  color: var(--gd-color-text-muted);
+}
+
+/* 尊重系统的减少动画偏好 */
+@media (prefers-reduced-motion: reduce) {
+  .gd-progress__fill {
+    transition: none;
+  }
+}

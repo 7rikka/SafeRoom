@@ -457,13 +457,22 @@ fn accept_collection(
     collection: &crate::workshop::WorkshopCollection,
 ) -> AppResult<DeeplinkNotice> {
     if collection.items.is_empty() {
+        // 只有链接合集的壳：里面确实没东西可下，得先点进那个合集
+        let error = if collection.linked_collections.is_empty() {
+            "这个合集里没有物品".to_string()
+        } else {
+            format!(
+                "这个合集里只有 {} 个链接合集，没有可直接下载的物品，请在应用里逐个解析",
+                collection.linked_collections.len()
+            )
+        };
         return finish(
             app,
             DeeplinkNotice {
                 workshop_id: collection.id.clone(),
                 ok: false,
                 title: Some(collection.title.clone()),
-                error: Some("这个合集里没有物品".to_string()),
+                error: Some(error),
                 duplicate: false,
             },
         );

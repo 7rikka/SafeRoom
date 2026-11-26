@@ -35,6 +35,7 @@ import type {
   InstallProbe,
   InstallResult,
   LaunchReport,
+  SteamLaunchOptionsSync,
   LibraryPayload,
   ListItem,
   MigrateOutcome,
@@ -74,6 +75,8 @@ import type {
   VerifySteps,
   OneVerifyState,
   WorkshopLookup,
+  PageMotionEffect,
+  PageMotionEase,
 } from "./types";
 
 /**
@@ -839,12 +842,24 @@ export const api = {
 
   detectGame: () => call<GameLocation | null>("game_detect", undefined, mockApi.detect),
 
-  /** 启动游戏：不带参数走 Steam 协议；带了参数就直接执行 left4dead2.exe（Steam 协议传不了参数） */
+  /**
+   * 启动游戏：不管有没有参数都直接执行 left4dead2.exe。
+   * 走 Steam 协议时 Steam 会把它自己的启动选项塞进来，所以只有在直接执行走不通
+   * （没设游戏目录 / 找不到 exe / Steam 没在跑）且没填参数时才退回协议。
+   */
   launchGame: (options?: string) =>
     call<LaunchReport>(
       "game_launch",
       { options: options?.trim() ? options : null },
       () => mockApi.launchGame(options),
+    ),
+
+  /** 把启动选项写进 Steam 的 localconfig.vdf（要求 Steam 已完全退出） */
+  syncSteamLaunchOptions: (options: string) =>
+    call<SteamLaunchOptionsSync>(
+      "steam_launch_options_sync",
+      { options: options.trim() },
+      () => mockApi.syncSteamLaunchOptions(options),
     ),
 
   connectServer: (addr: string) =>
@@ -1625,6 +1640,20 @@ export const api = {
       mockApi.setDownloadProxy(enabled),
     ),
 
+  /**
+   * 下载出口三选一：直连 / 代理 / IP 优选。
+   *
+   * 一次命令写两个开关，避免「先关代理再开优选」中间那一瞬按错配置连出去；
+   * 正在下载的任务下一块就换出口，不用暂停再开始。
+   */
+  setDownloadEgress: (mode: "direct" | "proxy" | "cdn") =>
+    call<string>("download_egress_set", { mode }, async () => {
+      // 浏览器预览：按三档语义同步两个开关，预览里也看不出差别
+      await mockApi.setDownloadProxy(mode === "proxy");
+      await mockApi.setCdnOptimize(mode === "cdn");
+      return mode;
+    }),
+
   /* ---------- CDN 节点优选 ---------- */
 
   /** 打开 / 关闭节点优选。打开时缓存过期会自动跑一轮测速 */
@@ -1674,6 +1703,12 @@ export const api = {
   /** 侧栏底部的帧率读数（诊断用，默认关） */
   setFpsMeter: (enabled: boolean) =>
     call<boolean>("fps_meter_set", { enabled }, () => mockApi.setFpsMeter(enabled)),
+
+  /** 切页动画：效果 + 时长（ms）+ 缓动，一次写完 */
+  setPageMotion: (effect: PageMotionEffect, ms: number, ease: PageMotionEase) =>
+    call<boolean>("page_motion_set", { effect, ms, ease }, () =>
+      mockApi.setPageMotion(effect, ms, ease),
+    ),
 
   /** 启动时是否自动补工坊标题/标签；关掉会立刻中止正在跑的那一趟 */
   setAutoBackfill: (enabled: boolean) =>

@@ -1,0 +1,96 @@
+/*
+ * 切页过渡：五种效果，用户可在「设置 → 外观 → 切页动画」里选。
+ *
+ * 这里定义的是**全局**类名（`page-enter-from` 这些由 `<Transition name="page">` 生成），
+ * 而不是写在 App.vue 的 scoped 里：设置页那个「预览」小窗口要复用同一套规则，
+ * 否则调好的参数和真正切页时的效果会各写一份、迟早对不上。
+ *
+ * 三条硬约束，改之前先看：
+ *
+ * 1. **过渡层不画底色**。页面盒子只盖住主区（左边还有一列侧栏），
+ *    在它上面画的渐变相位和窗口那层（body::before，fixed 铺满）对不上，
+ *    一挪一动就是一条颜色断层。底色统一交给 body::before。
+ * 2. **旧页当场隐藏**（opacity:0 + transition:none）。让它淡出的话，
+ *    新页半透明时会把旧页文字透出来，一屏两套正文。
+ * 3. 起点只写在 `page-enter-from` 上，`page-enter-active` 只负责时长和曲线，
+ *    这样五套效果可以共用一条 active 规则。
+ */
+
+:root {
+  /* 默认值：后端的 settings 里有两份一样的，这里只是「没读到配置时」的兜底 */
+  --page-ms: 260ms;
+  --page-ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --page-dir: 1;
+}
+
+/* 过渡期间两屏都脱离文档流。否则新页一进来就把旧页顶下去，窗口先抖一下再开始动 */
+.page-enter-active,
+.page-leave-active {
+  position: absolute;
+  inset: 0;
+  background: transparent;
+}
+
+.page-leave-active {
+  z-index: 1;
+  opacity: 0;
+  transition: none;
+  pointer-events: none;
+}
+
+.page-enter-active {
+  z-index: 2;
+  will-change: transform, opacity, filter;
+  transition-property: transform, opacity, filter, clip-path;
+  transition-duration: var(--page-ms);
+  /* `linear` 这种「机械」曲线留给用户自己选的时候用不上，这里的四档都是贝塞尔 */
+  transition-timing-function: var(--page-ease);
+}
+
+/* ---------- 五套起点 ---------- */
+
+/* 视差推进：从侧栏的「另一边」推进来，方向跟页签顺序一致 */
+:root[data-page-motion="parallax"] .page-enter-from {
+  transform: translate3d(calc(var(--page-dir, 1) * 44px), 0, 0);
+  opacity: 0.35;
+}
+
+/* 上浮淡入：纵向 12px，横向不动，和侧栏的横向高亮不打架 */
+:root[data-page-motion="rise"] .page-enter-from {
+  transform: translate3d(0, 12px, 0);
+  opacity: 0;
+}
+
+/* 缩放落定：像一张纸落到桌面上。再小（0.97 以下）就能看见四周背景在跳 */
+:root[data-page-motion="scale"] .page-enter-from {
+  transform: scale(0.982);
+  opacity: 0;
+}
+
+/* 模糊消散：质感最强，但 filter 是每帧重绘，大列表页会掉帧——这是用户自己选的 */
+:root[data-page-motion="blur"] .page-enter-from {
+  filter: blur(10px);
+  opacity: 0;
+}
+
+/* 遮罩擦入：clip-path 从左往右摆出来，像翻页 */
+:root[data-page-motion="wipe"] .page-enter-from {
+  clip-path: inset(0 100% 0 0);
+}
+
+/* ---------- 例外 ---------- */
+
+/* 启动落点、以及系统开了「减少动态效果」时：直接到位。
+   只认真正的页面层（`.main > .page`）：设置页那个预览框也住在 main 里，
+   不能连它一起静音，否则启动那两帧里点「预览」什么都不会发生。 */
+.main.no-page-anim > .page.page-enter-active,
+.main.no-page-anim > .page.page-leave-active {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter-active,
+  .page-leave-active {
+    transition-duration: 0.01ms;
+  }
+}

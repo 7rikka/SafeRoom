@@ -2103,9 +2103,15 @@ async function connect(addr: string) {
 
 async function launch() {
   try {
-    // 设置页里配了启动参数就一起带上（后端会自动改用「直接执行 exe」那条路）
+    // 后端不管有没有参数都直接执行 exe；只有走不通时才退回 Steam 协议（note 说明原因）
     const report = await api.launchGame(settings.value?.launchOptions ?? "");
-    toast.success(report.via === "exe" ? "已带启动参数启动游戏" : "正在启动 Left 4 Dead 2…");
+    if (report.note) {
+      toast.info(report.note);
+    } else {
+      toast.success(
+        report.args.length ? `已带 ${report.args.length} 个参数启动游戏` : "已启动 Left 4 Dead 2",
+      );
+    }
   } catch (err) {
     toast.error(toMessage(err));
   }

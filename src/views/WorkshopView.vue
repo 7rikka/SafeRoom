@@ -1499,6 +1499,9 @@ function openInSteam(id: string) {
           </div>
           <div class="chips">
             <span class="chip"><Icon name="layers" :size="11" />{{ collection.items.length }} 个物品</span>
+            <span v-if="collection.linkedCollections.length" class="chip">
+              <Icon name="link" :size="11" />{{ collection.linkedCollections.length }} 个链接合集
+            </span>
             <span class="chip"><Icon name="vpk" :size="11" />共 {{ formatBytes(collectionSize) }}</span>
             <span class="chip">目标：{{ targetLibrary?.name ?? "还没有 MOD 库" }}</span>
           </div>
@@ -1561,7 +1564,57 @@ function openInSteam(id: string) {
         </aside>
       </div>
 
+      <!--
+        已链接的合集：`children[].filetype = 2`，指向另一个合集。
+        和 Steam 合集页一样单独列一块——它们不是本合集的物品，混进下面那张表会变成
+        「几百 KB、下下来是封面图」的假物品。点开才去完整解析那个合集。
+      -->
+      <div v-if="collection.linkedCollections.length" class="col-linked">
+        <div class="col-linked-head">
+          <span class="col-linked-name">已链接的合集</span>
+          <span class="col-linked-count">{{ collection.linkedCollections.length }}</span>
+          <span class="col-linked-hint">
+            指向另一个合集，不计入上面的 {{ collection.items.length }} 个物品
+          </span>
+        </div>
+        <div class="col-linked-grid">
+          <button
+            v-for="lc in collection.linkedCollections"
+            :key="lc.id"
+            class="linked-card"
+            type="button"
+            :title="`解析合集「${lc.title}」`"
+            @click="openCollection(lc.id)"
+          >
+            <span class="linked-cover">
+              <img
+                v-if="lc.previewUrl && !brokenCovers.includes(lc.id)"
+                :src="lc.previewUrl"
+                :alt="lc.title"
+                @error="markBroken(lc.id)"
+              />
+              <span v-else class="thumb-fallback"><Icon name="layers" :size="18" /></span>
+            </span>
+            <span class="linked-body">
+              <span class="linked-title">{{ lc.title }}</span>
+              <span class="linked-meta">
+                包含 {{ lc.itemCount }} 件物品<template v-if="lc.views"> ·
+                  {{ formatCount(lc.views) }} 访客</template>
+              </span>
+              <span class="linked-id mono">#{{ lc.id }}</span>
+            </span>
+            <Icon class="linked-go" name="external" :size="12" />
+          </button>
+        </div>
+      </div>
+
       <div class="col-list">
+        <!-- 空壳合集：内容全在链接合集里（或作者清空了），别留一个没有任何解释的空框 -->
+        <div v-if="!collection.items.length" class="col-empty">
+          这个合集没有直接包含可下载的物品{{
+            collection.linkedCollections.length ? "，内容都在上面的链接合集里" : ""
+          }}
+        </div>
         <label
           v-for="it in collection.items"
           :key="it.id"
@@ -2945,6 +2998,129 @@ function openInSteam(id: string) {
   gap: 5px;
 }
 
+/* 已链接的合集：横向小卡片，位置和 Steam 合集页一致（物品清单上方）。
+   固定高度，不跟列表抢空间——列表才是这块页面的主角 */
+.col-linked {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.col-linked-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.col-linked-name {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.col-linked-count {
+  flex: 0 0 auto;
+  min-width: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--fill);
+  color: var(--text-3);
+  font-size: 10.5px;
+  line-height: 17px;
+  text-align: center;
+}
+
+.col-linked-hint {
+  min-width: 0;
+  color: var(--text-3);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.col-linked-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.linked-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 8px 10px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.linked-card:hover {
+  background: var(--fill-soft);
+  border-color: var(--border-strong);
+}
+
+.linked-cover {
+  flex: 0 0 auto;
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--thumb-bg);
+  color: var(--thumb-mark);
+}
+
+.linked-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.linked-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.linked-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow: hidden;
+  /* 卡片只有 240px 宽，长标题一行放不下：给两行，别一上来就省略成「BTS relat…」 */
+  white-space: normal;
+}
+
+.linked-meta {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.linked-id {
+  font-size: 10.5px;
+  color: var(--text-3);
+  opacity: 0.8;
+}
+
+.linked-go {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+
 .col-list {
   display: flex;
   flex-direction: column;
@@ -2956,6 +3132,13 @@ function openInSteam(id: string) {
   min-height: 240px;
   overflow-y: auto;
   overflow-x: hidden;
+}
+
+.col-empty {
+  padding: 22px 14px;
+  color: var(--text-3);
+  font-size: 12px;
+  text-align: center;
 }
 
 .col-row {

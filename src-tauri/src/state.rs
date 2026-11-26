@@ -38,6 +38,8 @@ impl AppState {
         crate::cdn_ip::init(&dir);
         // 网络流量账本也放这里，跨启动累计
         crate::netstat::init(&dir);
+        // 下载出口（直连 / 代理 / IP 优选）：正在跑的下载线程读的就是这份
+        crate::egress::sync(&settings);
         let downloads = DownloadManager::default();
         // 下载记录（含历史）落盘到配置文件旁边：重启后队列不该凭空消失
         downloads.attach_store(dir.join("downloads.json"));
@@ -87,6 +89,9 @@ impl AppState {
             guard.clone()
         };
         next.save(&self.config_path)?;
+        // 下载出口是全局的、被正在跑的线程读取：任何改设置的路径都顺手同步一次，
+        // 不然从设置页 / 深链 / 导入备份改的出口，跑着的下载线程看不到
+        crate::egress::sync(&next);
         Ok(next)
     }
 
@@ -94,6 +99,7 @@ impl AppState {
     pub fn reload_settings(&self) -> AppResult<Settings> {
         let fresh = Settings::load(&self.config_path);
         *self.lock()? = fresh.clone();
+        crate::egress::sync(&fresh);
         Ok(fresh)
     }
 }

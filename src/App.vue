@@ -37,13 +37,13 @@ const { motion } = useMotion();
 
 const view = ref<ViewKey>("home");
 /**
- * 切页方向：1 = 往后翻（新页从右侧进），-1 = 往前翻，0 = 没有方向感（纯淡入）。
+ * 切页方向：1 = 往后翻（新页从右侧进），-1 = 往前翻，0 = 没有方向感。
  *
- * 侧栏的六项本身是竖向排列的，用户点「下载」时心里是按「往下走」理解的，
- * 所以方向只取**侧栏顺序的先后**，不跟着视觉上的上下走 —— 上下滑动的大块内容
- * 反而更像在拖抽屉，不像翻页。
+ * 只有「视差推进」这一套效果会用它（见 `styles/page-motion.css` 里的 `--page-dir`），
+ * 缩放 / 上浮 / 模糊 / 擦入都不需要知道从哪来。方向只取**侧栏顺序的先后**，
+ * 不跟视觉上的上下走——侧栏是竖排的，按「往下走」理解反而像拖抽屉，不像翻页。
  */
-const pageDir = ref(0);
+const pageDir = ref(1);
 /** 启动落点是「瞬间到位」：给 main 挂上这个类，首屏显示时就不播过渡 */
 const noPageAnim = ref(false);
 const pageStyle = computed(() => `--page-dir:${pageDir.value}`);
@@ -89,17 +89,17 @@ let deeplinkSeen = false;
 const toolboxStartTab = ref<ToolboxTab>("spray");
 
 /**
- * 切到某一页，顺便定好过渡方向。
+ * 切到某一页，顺便定好过渡方向（只有视差推进用得上）。
  *
  * 全应用只有这一个入口改 `view`（启动落点例外，走 `jumpTo`），
- * 否则总会漏掉 direction，动画一半有方向一半没有，看着像坏了。
+ * 否则总会漏掉方向，动画一半从右进一半从左进，看着像坏了。
  */
 function switchView(next: ViewKey) {
   selectedName.value = null;
   if (view.value === next) return;
   const from = NAV_ITEMS.findIndex((item) => item.key === view.value);
   const to = NAV_ITEMS.findIndex((item) => item.key === next);
-  pageDir.value = from < 0 || to < 0 || from === to ? 0 : to > from ? 1 : -1;
+  pageDir.value = from < 0 || to < 0 || from === to ? 1 : to > from ? 1 : -1;
   view.value = next;
 }
 
@@ -107,12 +107,16 @@ function switchView(next: ViewKey) {
 function jumpTo(next: ViewKey) {
   noPageAnim.value = true;
   switchView(next);
-  // 两帧后再放开：Transition 的 enter-from / enter-active 类都在这两帧内结算完
+  // 两帧后放开：Transition 的 enter-from / enter-active 类都在这两帧内结算完。
+  // 但窗口最小化到托盘 / 被遮挡时 rAF 会暂停，光靠它会让这个类永久留在 main 上，
+  // 之后所有切页都变成「瞬间到位」——再兜一个定时器，谁先到算谁。
+  const clear = () => {
+    noPageAnim.value = false;
+  };
   requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      noPageAnim.value = false;
-    });
+    requestAnimationFrame(clear);
   });
+  window.setTimeout(clear, 150);
 }
 
 function applyStartView() {
@@ -456,8 +460,6 @@ function openVpkFromDetail(path: string) {
   height: 100%;
   position: relative;
   overflow: hidden;
-  /* 兜底：还没切过一次页时方向是 0，等价于纯淡入 */
-  --page-dir: 0;
 }
 
 /* ---------- 页面切换过渡 ---------- */
@@ -468,50 +470,12 @@ function openVpkFromDetail(path: string) {
 }
 
 /*
- * 过渡期间两屏都脱离文档流。否则新页一进来就把旧页顶下去，整个窗口先抖一下
- * 再开始淡入 —— 那是布局在动，不是动画。
- * inset:0 铺满主区，宽高与 static 时一致（各视图根节点都是 height:100%）。
+ * 过渡本身（五套效果、时长、曲线）全在 `src/styles/page-motion.css`：
+ * 设置页的预览框要复用同一套类名，写在这里的 scoped 样式它吃不到。
  *
- * 这里**不再给过渡层画底色**。曾经给的是 var(--bg-layer)，看着和 body::before 一样，
- * 但渐变的定位是相对自身盒子算的：页面盒子只盖住主区（左边还有一列侧栏的宽度），
- * 相位和窗口那层对不上。新页横移 28px 时，左边露出的那 28px 由旧页 / 窗口的渐变填，
- * 和新页自己的渐变接在一起就是一条颜色断层 —— 切页时左侧那条竖带。
- *
- * 现在的做法：底色交给 body::before（固定铺满窗口，永远连续），
- * 旧页**立刻隐藏**（不做淡出，否则新页的透明区域会把旧页文字透出来，一屏两套正文），
- * 新页只做横移 + 整块盖上来。没有露出的缝，也就没有断层。
+ * 「启动落点直接到位」那条也搬过去了，而且在那儿只认 `.main > .page`——
+ * 写在这里的 `:deep()` 会连预览框一起静音（它也在 main 里）。
  */
-.main :deep(.page-enter-active),
-.main :deep(.page-leave-active) {
-  position: absolute;
-  inset: 0;
-  background: transparent;
-}
-
-.main :deep(.page-enter-active) {
-  z-index: 2;
-  will-change: transform;
-  transition: transform 0.26s cubic-bezier(0.22, 0.61, 0.36, 1);
-}
-
-.main :deep(.page-leave-active) {
-  z-index: 1;
-  /* 旧页当场退场：不淡出、不位移，眼睛跟着新页那 28px 走 */
-  opacity: 0;
-  transition: none;
-  pointer-events: none;
-}
-
-/* 位移只发生在 enter 上 */
-.main :deep(.page-enter-from) {
-  transform: translate3d(calc(var(--page-dir, 0) * 28px), 0, 0);
-}
-
-/* 启动落点、以及系统开了「减少动态效果」时：直接到位 */
-.main.no-page-anim :deep(.page-enter-active),
-.main.no-page-anim :deep(.page-leave-active) {
-  transition: none;
-}
 
 /*
  * 启动时侧栏滑块也得跟着「瞬移」：落点是「工具箱」的话，
@@ -520,12 +484,5 @@ function openVpkFromDetail(path: string) {
  */
 .shell.no-page-anim :deep(.nav-thumb) {
   transition: none;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .main :deep(.page-enter-active),
-  .main :deep(.page-leave-active) {
-    transition-duration: 0.01ms;
-  }
 }
 </style>

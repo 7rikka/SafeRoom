@@ -90,9 +90,9 @@ const showLists = ref(false);
 /**
  * 启动游戏：跟工具箱右上角那颗是同一件事。
  *
- * 设置里配了启动参数就一起带上（后端会改用「直接执行 left4dead2.exe」那条路，
- * Steam 协议传不了参数）。不挂 loading 态的话，Steam 拉起慢的时候会以为没点上，
- * 所以按钮期间禁用并改文案。
+ * 后端不管有没有参数都直接执行 left4dead2.exe（走 Steam 协议会把 Steam 里的
+ * 启动选项也带上，清空参数就该是一个参数都不带）。只有直接执行走不通时才退回协议，
+ * 那时 report.note 会说明原因。
  */
 const launching = ref(false);
 async function launchGame() {
@@ -100,7 +100,13 @@ async function launchGame() {
   launching.value = true;
   try {
     const report = await api.launchGame(settings.value?.launchOptions ?? "");
-    toast.success(report.via === "exe" ? "已带启动参数启动游戏" : "正在启动 Left 4 Dead 2…");
+    if (report.note) {
+      toast.info(report.note);
+    } else {
+      toast.success(
+        report.args.length ? `已带 ${report.args.length} 个参数启动游戏` : "已启动 Left 4 Dead 2",
+      );
+    }
   } catch (err) {
     toast.error(toMessage(err));
   } finally {

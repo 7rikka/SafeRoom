@@ -1,0 +1,2297 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SafeRoom · MOD 库 · Glass</title>
+    <link rel="preconnect" href="https://api.fontshare.com" />
+    <link
+      href="https://api.fontshare.com/v2/css?f[]=cabinet-grotesk@800,700&f[]=satoshi@400,500,700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      /* ==================================================================
+         SafeRoom · MOD 库（玻璃版）
+         结构与当前程序一致：侧栏 → 库页头 → 工具条 → MOD 表 → 详情抽屉
+         只换视觉层：柔和网状底、玻璃卡、渐变主操作
+         ================================================================== */
+
+      :root {
+        --ink: #0e1726;
+        --ink-2: #45536b;
+        --ink-3: #78869c;
+        --ink-4: #a6b1c2;
+
+        --indigo: #4f46e2;
+        --indigo-deep: #4338ca;
+        --violet: #7c3aed;
+        --pink: #ec4899;
+        --emerald: #10b981;
+        --amber: #f59e0b;
+
+        --glass: rgba(255, 255, 255, 0.72);
+        --glass-soft: rgba(255, 255, 255, 0.56);
+        --glass-line: rgba(255, 255, 255, 0.62);
+        --hair: rgba(15, 23, 42, 0.075);
+
+        --r-xl: 30px;
+        --r-lg: 22px;
+        --r-md: 16px;
+        --r-sm: 12px;
+        --ease: cubic-bezier(0.4, 0, 0.2, 1);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        min-height: 100%;
+      }
+
+      body {
+        font-family: "Satoshi", "Plus Jakarta Sans", "Noto Sans SC", "PingFang SC",
+          "Microsoft YaHei", system-ui, sans-serif;
+        font-size: 13px;
+        color: var(--ink);
+        background: #f1f5f9;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      h1,
+      h2,
+      h3 {
+        margin: 0;
+        font-family: "Cabinet Grotesk", "Satoshi", "Noto Sans SC", sans-serif;
+        font-weight: 800;
+        letter-spacing: -0.028em;
+        line-height: 1.08;
+      }
+
+      p {
+        margin: 0;
+      }
+
+      button,
+      input,
+      select {
+        font: inherit;
+        color: inherit;
+      }
+
+      button {
+        border: 0;
+        background: none;
+        cursor: pointer;
+      }
+
+      :focus-visible {
+        outline: 2px solid rgba(79, 70, 226, 0.55);
+        outline-offset: 2px;
+      }
+
+      .mono {
+        font-family: "SFMono-Regular", "Cascadia Mono", Consolas, monospace;
+      }
+
+      /* ---------------- 背景 ---------------- */
+      .mesh {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        overflow: hidden;
+        background: #f1f5f9;
+        pointer-events: none;
+      }
+
+      .mesh::before {
+        content: "";
+        position: absolute;
+        inset: -12%;
+        background: radial-gradient(900px 700px at 2% 0%, rgba(79, 70, 226, 0.3), transparent 60%),
+          radial-gradient(760px 620px at 98% 2%, rgba(124, 58, 237, 0.22), transparent 62%),
+          radial-gradient(780px 660px at 88% 98%, rgba(236, 72, 153, 0.18), transparent 60%),
+          radial-gradient(760px 600px at 0% 96%, rgba(16, 185, 129, 0.15), transparent 62%),
+          radial-gradient(700px 540px at 40% 46%, rgba(99, 102, 241, 0.16), transparent 66%),
+          radial-gradient(560px 460px at 66% 68%, rgba(236, 72, 153, 0.1), transparent 68%);
+        animation: drift 28s ease-in-out infinite alternate;
+      }
+
+      .mesh::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        opacity: 0.03;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='3'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)'/%3E%3C/svg%3E");
+      }
+
+      @keyframes drift {
+        from {
+          transform: translate3d(-1.2%, -0.8%, 0) scale(1.02);
+        }
+        to {
+          transform: translate3d(1.6%, 1.2%, 0) scale(1.05);
+        }
+      }
+
+      /* ---------------- 骨架 ---------------- */
+      .app {
+        position: relative;
+        z-index: 1;
+        display: grid;
+        grid-template-columns: 238px minmax(0, 1fr);
+        min-height: 100vh;
+      }
+
+      /* ---------------- 侧栏 ---------------- */
+      .side {
+        position: sticky;
+        top: 0;
+        align-self: start;
+        height: 100vh;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 22px 14px 18px;
+        background: rgba(255, 255, 255, 0.58);
+        backdrop-filter: blur(22px) saturate(150%);
+        -webkit-backdrop-filter: blur(22px) saturate(150%);
+        border-right: 1px solid rgba(255, 255, 255, 0.7);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 2px 6px 16px;
+      }
+
+      .mark {
+        width: 38px;
+        height: 38px;
+        flex: none;
+        display: grid;
+        place-items: center;
+        border-radius: 13px;
+        color: #fff;
+        background: linear-gradient(145deg, var(--indigo), var(--violet));
+        box-shadow: 0 14px 26px -14px rgba(79, 70, 226, 0.8),
+          inset 0 1px 0 rgba(255, 255, 255, 0.35);
+        animation: float 3s var(--ease) infinite;
+      }
+
+      .mark svg {
+        width: 19px;
+        height: 19px;
+      }
+
+      @keyframes float {
+        0%,
+        100% {
+          transform: translateY(0);
+        }
+        50% {
+          transform: translateY(-3px);
+        }
+      }
+
+      .brand-text {
+        min-width: 0;
+      }
+
+      .brand-text b {
+        display: block;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 15px;
+        font-weight: 800;
+        letter-spacing: -0.01em;
+      }
+
+      .brand-text span {
+        display: block;
+        margin-top: 1px;
+        font-size: 10px;
+        letter-spacing: 0.06em;
+        color: var(--ink-4);
+      }
+
+      .nav {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      .nav button {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        height: 40px;
+        padding: 0 11px;
+        border-radius: 13px;
+        color: var(--ink-2);
+        font-size: 13px;
+        font-weight: 500;
+        text-align: left;
+        transition: 0.2s var(--ease);
+      }
+
+      .nav button svg {
+        width: 17px;
+        height: 17px;
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .nav button:hover {
+        background: rgba(255, 255, 255, 0.72);
+        color: var(--ink);
+      }
+
+      .nav button.on {
+        color: #fff;
+        font-weight: 700;
+        background: linear-gradient(120deg, var(--indigo), var(--violet));
+        box-shadow: 0 14px 26px -16px rgba(79, 70, 226, 0.9),
+          inset 0 1px 0 rgba(255, 255, 255, 0.28);
+      }
+
+      .nav button.on svg {
+        color: #fff;
+      }
+
+      .nav .count {
+        margin-left: auto;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 11px;
+        color: var(--ink-4);
+      }
+
+      .nav button.on .count {
+        color: rgba(255, 255, 255, 0.78);
+      }
+
+      .side-foot {
+        margin-top: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .lib-card {
+        padding: 12px;
+        border-radius: var(--r-md);
+        background: rgba(255, 255, 255, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.85);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+      }
+
+      .lib-card small {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 10px;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--ink-4);
+      }
+
+      .lib-card b {
+        display: block;
+        margin-top: 5px;
+        font-size: 12.5px;
+        font-weight: 700;
+      }
+
+      .lib-card span {
+        display: block;
+        margin-top: 3px;
+        font-size: 10.5px;
+        color: var(--ink-3);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        direction: rtl;
+        text-align: left;
+      }
+
+      .skin {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 4px;
+        border-radius: 13px;
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.8);
+      }
+
+      .skin button {
+        flex: 1;
+        height: 28px;
+        border-radius: 9px;
+        font-size: 11.5px;
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .skin button.on {
+        color: var(--ink);
+        background: #fff;
+        box-shadow: 0 3px 8px -4px rgba(15, 23, 42, 0.35);
+        font-weight: 600;
+      }
+
+      /* ---------------- 主区 ---------------- */
+      main {
+        min-width: 0;
+        height: 100vh;
+        overflow: hidden;
+        padding: 26px 30px 82px;
+        display: flex;
+        flex-direction: column;
+      }
+
+      .head {
+        display: flex;
+        align-items: flex-end;
+        gap: 20px;
+        flex-wrap: wrap;
+        margin-bottom: 20px;
+      }
+
+      .eyebrow {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.2em;
+        text-transform: uppercase;
+        color: var(--indigo);
+      }
+
+      .head h1 {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin-top: 8px;
+        font-size: 32px;
+      }
+
+      .badge-kind {
+        padding: 4px 9px;
+        border-radius: 99px;
+        font-family: "Satoshi", sans-serif;
+        font-size: 10.5px;
+        font-weight: 600;
+        letter-spacing: 0;
+        color: #0b7a55;
+        background: rgba(16, 185, 129, 0.13);
+        border: 1px solid rgba(16, 185, 129, 0.2);
+      }
+
+      .summary {
+        margin-top: 8px;
+        font-size: 12.5px;
+        color: var(--ink-2);
+      }
+
+      .summary b {
+        color: var(--ink);
+      }
+
+      .summary .sep {
+        margin: 0 7px;
+        color: var(--ink-4);
+      }
+
+      .head-right {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 38px;
+        padding: 0 14px;
+        border-radius: var(--r-sm);
+        font-size: 12.5px;
+        font-weight: 600;
+        color: var(--ink-2);
+        background: rgba(255, 255, 255, 0.66);
+        border: 1px solid rgba(255, 255, 255, 0.85);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
+        white-space: nowrap;
+        transition: 0.2s var(--ease);
+      }
+
+      .btn svg {
+        width: 14px;
+        height: 14px;
+      }
+
+      .btn:hover {
+        color: var(--ink);
+        transform: translateY(-1px);
+        box-shadow: 0 12px 22px -18px rgba(15, 23, 42, 0.7);
+      }
+
+      .btn.primary {
+        color: #fff;
+        border-color: transparent;
+        background: linear-gradient(105deg, var(--indigo), var(--violet));
+        box-shadow: 0 14px 26px -14px rgba(79, 70, 226, 0.75),
+          inset 0 1px 0 rgba(255, 255, 255, 0.25);
+      }
+
+      .btn.primary:hover {
+        box-shadow: 0 18px 32px -14px rgba(79, 70, 226, 0.85);
+      }
+
+      .btn.sm {
+        height: 32px;
+        padding: 0 10px;
+        font-size: 11.5px;
+        font-weight: 500;
+        border-radius: 10px;
+      }
+
+      .btn.sm svg {
+        width: 13px;
+        height: 13px;
+      }
+
+      .btn.sm.on {
+        color: var(--indigo);
+        background: rgba(79, 70, 226, 0.1);
+        border-color: rgba(79, 70, 226, 0.22);
+      }
+
+      /* ---------------- 工具条 ---------------- */
+      .toolbar {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 12px;
+        margin-bottom: 16px;
+        border-radius: var(--r-lg);
+        background: var(--glass);
+        backdrop-filter: blur(24px) saturate(150%);
+        -webkit-backdrop-filter: blur(24px) saturate(150%);
+        border: 1px solid var(--glass-line);
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 18px 36px -30px rgba(30, 41, 59, 0.5);
+      }
+
+      .tb-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .search {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: 0 1 268px;
+        min-width: 180px;
+        height: 34px;
+        padding: 0 11px;
+        border-radius: 10px;
+        background: rgba(255, 255, 255, 0.78);
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .search:focus-within {
+        background: #fff;
+        box-shadow: 0 0 0 4px rgba(79, 70, 226, 0.13);
+      }
+
+      .search svg {
+        width: 15px;
+        height: 15px;
+        flex: none;
+      }
+
+      .search input {
+        flex: 1;
+        min-width: 0;
+        border: 0;
+        outline: 0;
+        background: none;
+        font-size: 12px;
+      }
+
+      .search input::placeholder {
+        color: var(--ink-4);
+      }
+
+      .search kbd {
+        font-family: "Satoshi", monospace;
+        font-size: 10px;
+        padding: 2px 5px;
+        border-radius: 6px;
+        color: var(--ink-4);
+        background: rgba(15, 23, 42, 0.05);
+      }
+
+      .seg {
+        display: inline-flex;
+        padding: 3px;
+        border-radius: 11px;
+        background: rgba(15, 23, 42, 0.045);
+        border: 1px solid rgba(255, 255, 255, 0.6);
+      }
+
+      .seg button {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        height: 28px;
+        padding: 0 11px;
+        border-radius: 8px;
+        font-size: 11.5px;
+        font-weight: 500;
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .seg button .n {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 10.5px;
+        color: var(--ink-4);
+      }
+
+      .seg button.on {
+        color: var(--ink);
+        background: #fff;
+        font-weight: 700;
+        box-shadow: 0 3px 8px -4px rgba(15, 23, 42, 0.3);
+      }
+
+      .seg button.on .n {
+        color: var(--indigo);
+      }
+
+      .select {
+        height: 34px;
+        padding: 0 26px 0 10px;
+        border-radius: 10px;
+        font-size: 11.5px;
+        color: var(--ink-2);
+        background: rgba(255, 255, 255, 0.7)
+          url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2378869c' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")
+          no-repeat right 9px center;
+        border: 1px solid rgba(255, 255, 255, 0.85);
+        appearance: none;
+        -webkit-appearance: none;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+      }
+
+      .spacer {
+        flex: 1;
+      }
+
+      .vrule {
+        width: 1px;
+        height: 20px;
+        background: rgba(15, 23, 42, 0.09);
+        margin: 0 2px;
+      }
+
+      .view-switch {
+        display: inline-flex;
+        padding: 3px;
+        border-radius: 10px;
+        background: rgba(15, 23, 42, 0.045);
+        border: 1px solid rgba(255, 255, 255, 0.6);
+      }
+
+      .view-switch button {
+        width: 28px;
+        height: 28px;
+        display: grid;
+        place-items: center;
+        border-radius: 8px;
+        color: var(--ink-3);
+        transition: 0.2s var(--ease);
+      }
+
+      .view-switch button svg {
+        width: 15px;
+        height: 15px;
+      }
+
+      .view-switch button.on {
+        color: var(--indigo);
+        background: #fff;
+        box-shadow: 0 3px 8px -4px rgba(15, 23, 42, 0.3);
+      }
+
+      /* ---------------- 表格卡 ---------------- */
+      .list-wrap {
+        flex: 1;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 348px;
+        gap: 16px;
+        align-items: stretch;
+      }
+
+      .list-wrap.no-detail {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .list-wrap.no-detail .drawer {
+        display: none;
+      }
+
+      .card-list {
+        flex: 1;
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        border-radius: var(--r-xl);
+        background: var(--glass);
+        backdrop-filter: blur(28px) saturate(150%);
+        -webkit-backdrop-filter: blur(28px) saturate(150%);
+        border: 1px solid var(--glass-line);
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 26px 50px -34px rgba(30, 41, 59, 0.45),
+          inset 0 1px 0 rgba(255, 255, 255, 0.65);
+        overflow: hidden;
+      }
+
+      .thead,
+      .row {
+        display: grid;
+        grid-template-columns: 20px minmax(0, 1fr) 78px 196px 104px 88px 82px;
+        align-items: center;
+        gap: 16px;
+        padding: 0 22px;
+      }
+
+      .thead {
+        position: sticky;
+        top: 0;
+        z-index: 3;
+        height: 40px;
+        background: rgba(255, 255, 255, 0.86);
+        backdrop-filter: blur(16px) saturate(150%);
+        -webkit-backdrop-filter: blur(16px) saturate(150%);
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--ink-4);
+        border-bottom: 1px solid var(--hair);
+        background: rgba(255, 255, 255, 0.32);
+      }
+
+      .thead .right {
+        text-align: right;
+      }
+
+      .tbody {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+      }
+
+      .row {
+        height: 62px;
+        border-bottom: 1px solid var(--hair);
+        cursor: pointer;
+        transition: background 0.16s var(--ease);
+      }
+
+      .row:last-child {
+        border-bottom: 0;
+      }
+
+      .row:hover {
+        background: rgba(255, 255, 255, 0.55);
+      }
+
+      .row.picked {
+        background: rgba(79, 70, 226, 0.075);
+        box-shadow: inset 3px 0 0 var(--indigo);
+      }
+
+      .row.off .nm,
+      .row.off .size,
+      .row.off .tags {
+        opacity: 0.55;
+      }
+
+      /* 勾选框 */
+      .cbx {
+        width: 17px;
+        height: 17px;
+        display: grid;
+        place-items: center;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.85);
+        border: 1.5px solid rgba(15, 23, 42, 0.18);
+        transition: 0.16s var(--ease);
+      }
+
+      .cbx svg {
+        width: 11px;
+        height: 11px;
+        color: #fff;
+        opacity: 0;
+        transform: scale(0.6);
+        transition: 0.16s var(--ease);
+      }
+
+      .cbx:hover {
+        border-color: var(--indigo);
+      }
+
+      .picked .cbx,
+      .cbx.on {
+        background: linear-gradient(140deg, var(--indigo), var(--violet));
+        border-color: transparent;
+        box-shadow: 0 4px 10px -4px rgba(79, 70, 226, 0.7);
+      }
+
+      .picked .cbx svg,
+      .cbx.on svg {
+        opacity: 1;
+        transform: scale(1);
+      }
+
+      /* 名称 */
+      .name-cell {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        min-width: 0;
+      }
+
+      .cover {
+        flex: none;
+        width: 32px;
+        height: 32px;
+        border-radius: 10px;
+        background: var(--cov, linear-gradient(145deg, #3b2a24, #6d3a2c));
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 6px 12px -8px rgba(15, 23, 42, 0.7);
+      }
+
+      .name-stack {
+        min-width: 0;
+        flex: 1;
+      }
+
+      .nm {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 100%;
+        padding: 0;
+        font-size: 13px;
+        font-weight: 600;
+        text-align: left;
+        color: var(--ink);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .nm-text {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .nm .chip {
+        flex: none;
+      }
+
+      .nm:hover {
+        color: var(--indigo);
+      }
+
+      .nm-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 2px;
+        font-size: 10.5px;
+        color: var(--ink-4);
+        white-space: nowrap;
+      }
+
+      .nm-meta .id {
+        color: var(--ink-3);
+      }
+
+      .chip {
+        padding: 1px 5px;
+        border-radius: 5px;
+        font-size: 9.5px;
+        font-weight: 600;
+        color: var(--indigo);
+        background: rgba(79, 70, 226, 0.1);
+        border: 1px solid rgba(79, 70, 226, 0.14);
+      }
+
+      .chip.warn {
+        color: #a35b00;
+        background: rgba(245, 158, 11, 0.14);
+        border-color: rgba(245, 158, 11, 0.24);
+      }
+
+      .size {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 12.5px;
+        color: var(--ink-2);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .tags {
+        display: flex;
+        gap: 5px;
+        min-width: 0;
+        overflow: hidden;
+      }
+
+      .tag {
+        padding: 2px 7px;
+        border-radius: 6px;
+        font-size: 10px;
+        color: var(--ink-3);
+        background: rgba(255, 255, 255, 0.72);
+        border: 1px solid rgba(15, 23, 42, 0.06);
+        white-space: nowrap;
+      }
+
+      /* 状态开关 */
+      .state {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11px;
+        color: var(--ink-3);
+      }
+
+      .switch {
+        position: relative;
+        width: 34px;
+        height: 20px;
+        flex: none;
+        border-radius: 99px;
+        background: rgba(15, 23, 42, 0.14);
+        transition: 0.24s var(--ease);
+      }
+
+      .switch::after {
+        content: "";
+        position: absolute;
+        top: 3px;
+        left: 3px;
+        width: 14px;
+        height: 14px;
+        border-radius: 50%;
+        background: #fff;
+        box-shadow: 0 2px 4px rgba(15, 23, 42, 0.25);
+        transition: 0.24s var(--ease);
+      }
+
+      .switch.on {
+        background: linear-gradient(120deg, var(--indigo), var(--violet));
+        box-shadow: 0 4px 12px -4px rgba(79, 70, 226, 0.7);
+      }
+
+      .switch.on::after {
+        left: 17px;
+      }
+
+      /* 加载顺序 */
+      .order {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--ink-2);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .order .num {
+        width: 18px;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 12.5px;
+        font-weight: 700;
+      }
+
+      .order .ctrl {
+        display: flex;
+        gap: 2px;
+        opacity: 0;
+        transition: 0.16s var(--ease);
+      }
+
+      .row:hover .ctrl {
+        opacity: 1;
+      }
+
+      .order .ctrl button {
+        width: 18px;
+        height: 18px;
+        display: grid;
+        place-items: center;
+        border-radius: 5px;
+        color: var(--ink-3);
+        background: rgba(255, 255, 255, 0.8);
+        border: 1px solid rgba(15, 23, 42, 0.07);
+      }
+
+      .order .ctrl button:hover {
+        color: var(--indigo);
+      }
+
+      .order .ctrl svg {
+        width: 10px;
+        height: 10px;
+      }
+
+      .acts {
+        display: flex;
+        justify-content: flex-end;
+        gap: 3px;
+      }
+
+      .acts button {
+        width: 26px;
+        height: 26px;
+        display: grid;
+        place-items: center;
+        border-radius: 8px;
+        color: var(--ink-4);
+        transition: 0.16s var(--ease);
+      }
+
+      .acts button:hover {
+        color: var(--ink);
+        background: rgba(255, 255, 255, 0.9);
+      }
+
+      .acts svg {
+        width: 14px;
+        height: 14px;
+      }
+
+      /* 合集展开的明细 */
+      .group-open .row.sub {
+        height: 46px;
+        background: rgba(255, 255, 255, 0.34);
+      }
+
+      .row.sub .name-cell {
+        padding-left: 43px;
+      }
+
+      .row.sub .cover {
+        width: 22px;
+        height: 22px;
+        border-radius: 7px;
+        opacity: 0.85;
+      }
+
+      .row.sub .nm {
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--ink-2);
+      }
+
+      /* 抽屉占掉右侧一栏后，表格收一列「标签」（详情里还有），保证名称不被挤没 */
+      .with-detail .thead,
+      .with-detail .row {
+        grid-template-columns: 20px minmax(0, 1fr) 72px 96px 76px 72px;
+      }
+
+      .with-detail .c-tags,
+      .with-detail .tags {
+        display: none;
+      }
+
+      .row.sub .order .num {
+        font-size: 11.5px;
+        color: var(--ink-4);
+      }
+
+      .list-foot {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        height: 44px;
+        padding: 0 22px;
+        border-top: 1px solid var(--hair);
+        font-size: 11px;
+        color: var(--ink-3);
+        background: rgba(255, 255, 255, 0.3);
+      }
+
+      .list-foot .right {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .dot-ok {
+        width: 6px;
+        height: 6px;
+        border-radius: 99px;
+        background: var(--emerald);
+        box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+      }
+
+      /* ---------------- 详情抽屉 ---------------- */
+      .drawer {
+        position: sticky;
+        top: 16px;
+        z-index: 20;
+        width: 348px;
+        min-height: 0;
+        align-self: stretch;
+        display: flex;
+        flex-direction: column;
+        border-radius: 26px;
+        background: rgba(255, 255, 255, 0.82);
+        backdrop-filter: blur(30px) saturate(160%);
+        -webkit-backdrop-filter: blur(30px) saturate(160%);
+        border: 1px solid rgba(255, 255, 255, 0.9);
+        box-shadow: 0 40px 70px -36px rgba(15, 23, 42, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+        overflow: hidden;
+      }
+
+      .drawer-cover {
+        position: relative;
+        height: 148px;
+        background: var(--cov, linear-gradient(145deg, #3b2a24, #6d3a2c));
+        flex: none;
+      }
+
+      .drawer-cover::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(180deg, rgba(15, 23, 42, 0) 30%, rgba(15, 23, 42, 0.55) 100%);
+      }
+
+      .drawer-cover .close {
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        z-index: 2;
+        width: 30px;
+        height: 30px;
+        display: grid;
+        place-items: center;
+        border-radius: 10px;
+        color: #fff;
+        background: rgba(255, 255, 255, 0.22);
+        border: 1px solid rgba(255, 255, 255, 0.4);
+        backdrop-filter: blur(10px);
+      }
+
+      .drawer-cover .close svg {
+        width: 14px;
+        height: 14px;
+      }
+
+      .drawer-cover .kind {
+        position: absolute;
+        left: 16px;
+        bottom: 14px;
+        z-index: 2;
+        padding: 3px 8px;
+        border-radius: 99px;
+        font-size: 10px;
+        font-weight: 600;
+        color: #fff;
+        background: rgba(255, 255, 255, 0.2);
+        border: 1px solid rgba(255, 255, 255, 0.32);
+        backdrop-filter: blur(8px);
+      }
+
+      .drawer-body {
+        padding: 18px 20px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        min-height: 0;
+        overflow: auto;
+      }
+
+      .drawer-body h2 {
+        font-size: 18px;
+        line-height: 1.25;
+      }
+
+      .d-sub {
+        margin-top: 5px;
+        font-size: 11.5px;
+        color: var(--ink-3);
+      }
+
+      .d-kv {
+        display: grid;
+        grid-template-columns: 76px minmax(0, 1fr);
+        gap: 9px 10px;
+        padding: 14px;
+        border-radius: var(--r-md);
+        background: rgba(255, 255, 255, 0.55);
+        border: 1px solid rgba(255, 255, 255, 0.85);
+      }
+
+      .d-kv dt {
+        font-size: 11px;
+        color: var(--ink-4);
+      }
+
+      .d-kv dd {
+        margin: 0;
+        font-size: 11.5px;
+        color: var(--ink);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .d-kv dd.link {
+        color: var(--indigo);
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      .d-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+      }
+
+      .d-tags .tag {
+        background: rgba(255, 255, 255, 0.85);
+      }
+
+      .d-order {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 12px 14px;
+        border-radius: var(--r-md);
+        background: rgba(79, 70, 226, 0.07);
+        border: 1px solid rgba(79, 70, 226, 0.12);
+      }
+
+      .d-order b {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 17px;
+        color: var(--indigo);
+      }
+
+      .d-order span {
+        font-size: 11px;
+        color: var(--ink-2);
+      }
+
+      .d-order .acts {
+        margin-left: auto;
+        gap: 4px;
+      }
+
+      .d-order .acts button {
+        width: 26px;
+        height: 26px;
+        border-radius: 7px;
+        background: rgba(255, 255, 255, 0.9);
+        border: 1px solid rgba(79, 70, 226, 0.14);
+        color: var(--indigo);
+      }
+
+      .d-sec {
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--ink-4);
+        margin-bottom: 8px;
+      }
+
+      .d-recent {
+        padding: 13px 14px;
+        border-radius: var(--r-md);
+        background: rgba(255, 255, 255, 0.5);
+        border: 1px solid rgba(255, 255, 255, 0.85);
+      }
+
+      .d-line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11px;
+        color: var(--ink-2);
+        padding: 3px 0;
+      }
+
+      .d-line i {
+        width: 5px;
+        height: 5px;
+        border-radius: 99px;
+        background: rgba(15, 23, 42, 0.2);
+      }
+
+      .d-line em {
+        margin-left: auto;
+        font-style: normal;
+        color: var(--ink-3);
+      }
+
+      .drawer-foot {
+        margin-top: auto;
+        padding: 14px 20px 18px;
+        display: flex;
+        gap: 8px;
+        border-top: 1px solid var(--hair);
+      }
+
+      .drawer-foot .btn {
+        flex: 1;
+      }
+
+      /* ---------------- 批量条 ---------------- */
+      .dock {
+        position: fixed;
+        left: 238px;
+        right: 366px;
+        bottom: 22px;
+        width: fit-content;
+        margin: 0 auto;
+        z-index: 35;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 7px 8px 7px 16px;
+        border-radius: 99px;
+        background: rgba(255, 255, 255, 0.84);
+        backdrop-filter: blur(26px) saturate(160%);
+        -webkit-backdrop-filter: blur(26px) saturate(160%);
+        border: 1px solid rgba(255, 255, 255, 0.95);
+        box-shadow: 0 26px 50px -22px rgba(15, 23, 42, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+        transform: translateY(16px);
+        opacity: 0;
+        pointer-events: none;
+        transition: 0.26s var(--ease);
+      }
+
+      .dock.show {
+        transform: none;
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      .dock .n {
+        font-size: 12px;
+        color: var(--ink-2);
+        margin-right: 6px;
+      }
+
+      .dock .n b {
+        font-family: "Cabinet Grotesk", sans-serif;
+        color: var(--indigo);
+      }
+
+      .dock button {
+        height: 32px;
+        padding: 0 12px;
+        border-radius: 99px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--ink-2);
+        transition: 0.18s var(--ease);
+      }
+
+      .dock button:hover {
+        background: rgba(15, 23, 42, 0.05);
+        color: var(--ink);
+      }
+
+      .dock button.solid {
+        color: #fff;
+        background: linear-gradient(105deg, var(--indigo), var(--violet));
+        box-shadow: 0 10px 20px -10px rgba(79, 70, 226, 0.8);
+      }
+
+      .dock button.danger:hover {
+        color: #c02c2c;
+        background: rgba(192, 44, 44, 0.08);
+      }
+
+      .dock .x {
+        width: 30px;
+        height: 30px;
+        padding: 0;
+        display: grid;
+        place-items: center;
+        border-radius: 50%;
+        color: var(--ink-4);
+      }
+
+      /* ---------------- 说明 ---------------- */
+      .notes {
+        position: fixed;
+        left: 268px;
+        bottom: 76px;
+        z-index: 38;
+        width: 376px;
+        padding: 18px 20px;
+        border-radius: 22px;
+        background: rgba(255, 255, 255, 0.88);
+        backdrop-filter: blur(26px);
+        border: 1px solid rgba(255, 255, 255, 0.95);
+        box-shadow: 0 30px 60px -30px rgba(15, 23, 42, 0.5);
+      }
+
+      .notes h4 {
+        margin: 0 0 10px;
+        font-family: "Cabinet Grotesk", sans-serif;
+        font-size: 12.5px;
+        font-weight: 800;
+      }
+
+      .notes ul {
+        margin: 0;
+        padding: 0;
+        list-style: none;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+
+      .notes li {
+        position: relative;
+        padding-left: 12px;
+        font-size: 11.5px;
+        line-height: 1.6;
+        color: #3f4a5c;
+      }
+
+      .notes li::before {
+        content: "";
+        position: absolute;
+        left: 1px;
+        top: 8px;
+        width: 3px;
+        height: 3px;
+        border-radius: 99px;
+        background: var(--ink-4);
+      }
+
+      .notes li b {
+        color: var(--ink);
+      }
+
+      /* ---------------- 自适应 ---------------- */
+      /* 抽屉占一栏后表格要收一列，所以带 .with-detail 的规则必须比基础规则更具体，
+         每一档断点里也要跟着重写一遍，否则媒体查询压不住它 */
+      @media (max-width: 1400px) {
+        .with-detail .thead,
+        .with-detail .row {
+          grid-template-columns: 20px minmax(0, 1fr) 68px 90px 72px 68px;
+          gap: 12px;
+        }
+      }
+
+      @media (max-width: 1320px) {
+        .thead,
+        .row {
+          grid-template-columns: 20px minmax(0, 1fr) 76px 152px 96px 74px 78px;
+          gap: 12px;
+        }
+      }
+
+      @media (max-width: 1180px) {
+        .app {
+          grid-template-columns: 84px minmax(0, 1fr);
+        }
+
+        .side {
+          padding: 18px 10px;
+          align-items: center;
+        }
+
+        .brand {
+          padding: 0 0 14px;
+        }
+
+        .brand-text,
+        .nav button span.label,
+        .nav .count,
+        .lib-card,
+        .skin {
+          display: none;
+        }
+
+        .nav button {
+          width: 44px;
+          height: 44px;
+          justify-content: center;
+          padding: 0;
+        }
+
+        .thead,
+        .row {
+          grid-template-columns: 20px minmax(0, 1fr) 70px 132px 92px 76px;
+        }
+
+        .with-detail .thead,
+        .with-detail .row {
+          grid-template-columns: 20px minmax(0, 1fr) 64px 86px 68px 64px;
+        }
+
+        .thead .c-act,
+        .row .acts {
+          display: none;
+        }
+
+        .list-wrap {
+          grid-template-columns: minmax(0, 1fr) 312px;
+          gap: 14px;
+        }
+
+        .drawer {
+          width: 312px;
+        }
+
+        .drawer-cover {
+          height: 116px;
+        }
+
+        .drawer-body {
+          gap: 12px;
+          padding: 14px 16px 16px;
+        }
+
+        .d-kv {
+          gap: 7px 10px;
+          padding: 12px;
+        }
+
+        .notes {
+          left: 100px;
+        }
+
+        .dock {
+          left: 84px;
+          right: 16px;
+        }
+      }
+
+      @media (max-width: 900px) {
+        main {
+          height: auto;
+          overflow: visible;
+          padding: 20px 16px 30px;
+        }
+
+        .head h1 {
+          font-size: 26px;
+        }
+
+        .head-right {
+          margin-left: 0;
+          width: 100%;
+        }
+
+        .list-wrap,
+        .list-wrap.no-detail {
+          grid-template-columns: minmax(0, 1fr);
+        }
+
+        .thead,
+        .row,
+        .with-detail .thead,
+        .with-detail .row {
+          grid-template-columns: 20px minmax(0, 1fr) 70px 88px;
+          padding: 0 14px;
+        }
+
+        .thead .c-tags,
+        .row .tags,
+        .thead .c-size,
+        .row .size {
+          display: none;
+        }
+
+        /* 窄屏抽屉改回浮层，盖住列表也不算挤 */
+        .drawer,
+        .list-wrap.no-detail .drawer {
+          position: fixed;
+          top: auto;
+          left: 12px;
+          right: 12px;
+          bottom: 72px;
+          width: auto;
+          height: auto;
+          max-height: 62vh;
+          z-index: 34;
+        }
+
+        .drawer-cover {
+          height: 104px;
+        }
+
+        /* 状态只留开关：文案在窄列里会折成两行 */
+        .row .state {
+          font-size: 0;
+        }
+
+        /* 第二排动作按钮横向滚动，不占三行 */
+        .tb-row + .tb-row {
+          flex-wrap: nowrap;
+          overflow-x: auto;
+          padding-bottom: 2px;
+        }
+
+        .tb-row + .tb-row .vrule,
+        .tb-row + .tb-row .summary {
+          display: none;
+        }
+
+        .dock {
+          left: 12px;
+          right: 12px;
+          bottom: 12px;
+          border-radius: 20px;
+          overflow-x: auto;
+        }
+
+        .notes {
+          left: 16px;
+          right: 16px;
+          width: auto;
+          bottom: 60px;
+        }
+      }
+
+    </style>
+  </head>
+
+  <body>
+    <div class="mesh" aria-hidden="true"></div>
+
+    <div class="app">
+      <!-- ================= 侧栏 ================= -->
+      <aside class="side">
+        <div class="brand">
+          <div class="mark">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+              <path d="M12 3 4.6 6.3v5.4c0 4.4 3.1 8.2 7.4 9.3 4.3-1.1 7.4-4.9 7.4-9.3V6.3L12 3Z" />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <b>SafeRoom</b>
+            <span>v0.9.12</span>
+          </div>
+        </div>
+
+        <nav class="nav">
+          <button data-label="首页">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 10.6 12 4l8 6.6V19a1.6 1.6 0 0 1-1.6 1.6H5.6A1.6 1.6 0 0 1 4 19v-8.4Z" />
+              <path d="M9.6 20.6v-6.2h4.8v6.2" />
+            </svg>
+            <span class="label">首页</span>
+          </button>
+          <button class="on" data-label="MOD 库">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 8.5 12 4l8 4.5-8 4.5-8-4.5Z" />
+              <path d="m4 12.6 8 4.5 8-4.5" />
+              <path d="m4 16.7 8 4.5 8-4.5" />
+            </svg>
+            <span class="label">MOD 库</span>
+            <span class="count">24</span>
+          </button>
+          <button data-label="工坊">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3.6 8.4h16.8v11a1.6 1.6 0 0 1-1.6 1.6H5.2a1.6 1.6 0 0 1-1.6-1.6v-11Z" />
+              <path d="M8.6 8.4V6a3.4 3.4 0 0 1 6.8 0v2.4" />
+            </svg>
+            <span class="label">工坊</span>
+          </button>
+          <button data-label="下载">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v10.2m0 0 3.5-3.6M12 14.2l-3.5-3.6" />
+              <path d="M4.6 16.4v2.2a1.6 1.6 0 0 0 1.6 1.6h11.6a1.6 1.6 0 0 0 1.6-1.6v-2.2" />
+            </svg>
+            <span class="label">下载</span>
+            <span class="count">3</span>
+          </button>
+          <button data-label="工具箱">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m14.4 4.4 5.2 5.2-2.3 2.3-5.2-5.2 2.3-2.3Z" />
+              <path d="M10.5 8.3 4.6 14.2a2 2 0 0 0 0 2.8l2.4 2.4a2 2 0 0 0 2.8 0l5.9-5.9" />
+            </svg>
+            <span class="label">工具箱</span>
+          </button>
+          <button data-label="设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+              <path d="M5 7h14M5 12h14M5 17h9" />
+              <circle cx="9" cy="7" r="1.9" fill="#fff" />
+              <circle cx="15" cy="12" r="1.9" fill="#fff" />
+              <circle cx="8" cy="17" r="1.9" fill="#fff" />
+            </svg>
+            <span class="label">设置</span>
+          </button>
+        </nav>
+
+        <div class="side-foot">
+          <div class="lib-card">
+            <small>当前库 · 游戏库</small>
+            <b>L4D2 游戏库</b>
+            <span>D:\L4D2\left4dead2\addons</span>
+          </div>
+
+          <div class="skin" role="group" aria-label="界面皮肤">
+            <button class="on">浅色</button>
+            <button>深色</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- ================= 主区 ================= -->
+      <main>
+        <!-- 页头 -->
+        <header class="head">
+          <div>
+            <p class="eyebrow">MOD Library</p>
+            <h1>
+              L4D2 游戏库
+              <span class="badge-kind">游戏库</span>
+            </h1>
+            <p class="summary">
+              <b>24</b> 个 MOD<span class="sep">·</span><b>18</b> 个已启用<span class="sep">·</span
+              ><b>6</b> 个已禁用<span class="sep">·</span>共 8.7 GB
+            </p>
+          </div>
+
+          <div class="head-right">
+            <button class="btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.8 7.4h6l1.8 2.2h8.6v9.4a1.6 1.6 0 0 1-1.6 1.6H5.4a1.6 1.6 0 0 1-1.6-1.6V7.4Z" />
+              </svg>
+              打开库目录
+            </button>
+            <button class="btn primary">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 12a8 8 0 1 1-2.6-5.9" />
+                <path d="M20 4.4V10h-5.4" />
+              </svg>
+              重新扫描
+            </button>
+          </div>
+        </header>
+
+        <!-- 工具条 -->
+        <div class="toolbar">
+          <div class="tb-row">
+            <label class="search">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <circle cx="11" cy="11" r="6.6" />
+                <path d="m16 16 4.4 4.4" />
+              </svg>
+              <input id="q" placeholder="搜索名称、文件名、工坊 id" />
+              <kbd>/</kbd>
+            </label>
+
+            <div class="seg" id="filters">
+              <button class="on">全部 <span class="n">24</span></button>
+              <button>已启用 <span class="n">18</span></button>
+              <button>已禁用 <span class="n">6</span></button>
+            </div>
+
+            <button class="btn sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 6.6h16M7 12h10M10 17.4h4" />
+              </svg>
+              标签
+            </button>
+
+            <select class="select">
+              <option>默认排序</option>
+              <option>按名称</option>
+              <option>按体积</option>
+              <option>按安装时间</option>
+              <option>按加载优先级</option>
+            </select>
+
+            <span class="spacer"></span>
+
+            <button class="btn sm" id="noteBtn" title="这一版改了什么">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9">
+                <circle cx="12" cy="12" r="8.4" />
+                <path d="M12 11v5.4M12 8.1v1.1" stroke-linecap="round" />
+              </svg>
+              设计说明
+            </button>
+
+            <div class="view-switch" role="group" aria-label="显示方式">
+              <button class="on" title="表格">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                  <path d="M4 7h16M4 12h16M4 17h16" />
+                </svg>
+              </button>
+              <button title="网格">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <rect x="4" y="4" width="6.6" height="6.6" rx="1.6" />
+                  <rect x="13.4" y="4" width="6.6" height="6.6" rx="1.6" />
+                  <rect x="4" y="13.4" width="6.6" height="6.6" rx="1.6" />
+                  <rect x="13.4" y="13.4" width="6.6" height="6.6" rx="1.6" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="tb-row">
+            <button class="btn sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M7 9.4 12 4.6l5 4.8M7 14.6l5 4.8 5-4.8" />
+              </svg>
+              加载顺序
+            </button>
+            <button class="btn sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 12a8 8 0 1 1-2.6-5.9" />
+                <path d="M20 4.4V10h-5.4" />
+              </svg>
+              检查更新
+            </button>
+            <button class="btn sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3.6 20 8v8l-8 4.4L4 16V8l8-4.4Z" />
+                <path d="M12 12.2 20 8M12 12.2 4 8M12 12.2v8.2" />
+              </svg>
+              新建合集
+            </button>
+            <button class="btn sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 6.4h16M4 12h10M4 17.6h7" />
+                <circle cx="18" cy="16.4" r="2.4" />
+              </svg>
+              清单
+            </button>
+            <button class="btn sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 4.4v11.2M12 15.6l3.6-3.6M12 15.6 8.4 12" />
+                <path d="M5 18.6h14" />
+              </svg>
+              冲突检测
+            </button>
+
+            <span class="vrule"></span>
+
+            <span class="summary" style="margin: 0; font-size: 11px">
+              按加载顺序生效：靠上的先占用包内路径
+            </span>
+
+            <span class="spacer"></span>
+
+            <button class="btn sm" style="color: #c02c2c">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" />
+              </svg>
+              删除选中
+            </button>
+          </div>
+        </div>
+
+        <!-- 列表 -->
+        <div class="list-wrap with-detail" id="listWrap">
+          <section class="card-list">
+            <div class="tbody" id="tbody">
+            <div class="thead">
+              <span class="cbx" id="all"></span>
+              <span>名称</span>
+              <span class="c-size">体积</span>
+              <span class="c-tags">标签</span>
+              <span>状态</span>
+              <span class="c-order">加载顺序</span>
+              <span class="c-act right"></span>
+            </div>
+
+              <!-- 1 -->
+              <div class="row picked" data-id="1" style="--cov: linear-gradient(145deg, #3b2a24, #6d3a2c)">
+                <span class="cbx on">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm">AK47 换弹动作重制</button>
+                    <span class="nm-meta"><span class="id mono">#2235066594</span> · 2024-03-18</span>
+                  </span>
+                </div>
+                <span class="size">11.8 KB</span>
+                <span class="tags"><span class="tag">武器</span><span class="tag">动作</span><span class="tag">音效</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order">
+                  <span class="num">1</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="启用 / 禁用"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 4v8" /><path d="M7.4 7.2a6.6 6.6 0 1 0 9.2 0" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+
+              <!-- 2 -->
+              <div class="row" data-id="2" style="--cov: linear-gradient(145deg, #2b3440, #4a5f72)">
+                <span class="cbx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm">Bill - 军人重制</button>
+                    <span class="nm-meta"><span class="id mono">#2418571788</span> · 2023-11-02</span>
+                  </span>
+                </div>
+                <span class="size">17.1 MB</span>
+                <span class="tags"><span class="tag">角色</span><span class="tag">替换模型</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order">
+                  <span class="num">2</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="启用 / 禁用"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 4v8" /><path d="M7.4 7.2a6.6 6.6 0 1 0 9.2 0" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+
+              <!-- 3 合集 -->
+              <div class="row" data-id="g1" style="--cov: linear-gradient(145deg, #24303c, #3f6272)">
+                <span class="cbx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm"><span class="nm-text">死亡中心 Dead Air 重制</span><span class="chip">合集 · 3 文件</span></button>
+                    <span class="nm-meta">MapCrew · 整套一起启用</span>
+                  </span>
+                </div>
+                <span class="size">15.1 MB</span>
+                <span class="tags"><span class="tag">地图</span><span class="tag">战役</span><span class="tag">5 关</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order">
+                  <span class="num">3</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="展开子项"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+
+              <!-- 3a/3b/3c 合集明细 -->
+              <div class="row sub" data-id="g1-1" style="--cov: linear-gradient(145deg, #2b3b46, #46606f)">
+                <span class="cbx"></span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack"><button class="nm">c1m1_hotel.vpk</button></span>
+                </div>
+                <span class="size">6.2 MB</span>
+                <span class="tags"><span class="tag">分包 1 / 3</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order"><span class="num">3.1</span></span>
+                <span class="acts"></span>
+              </div>
+              <div class="row sub" data-id="g1-2" style="--cov: linear-gradient(145deg, #2b3b46, #46606f)">
+                <span class="cbx"></span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack"><button class="nm">c1m2_streets.vpk</button></span>
+                </div>
+                <span class="size">5.4 MB</span>
+                <span class="tags"><span class="tag">分包 2 / 3</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order"><span class="num">3.2</span></span>
+                <span class="acts"></span>
+              </div>
+              <div class="row sub" data-id="g1-3" style="--cov: linear-gradient(145deg, #2b3b46, #46606f)">
+                <span class="cbx"></span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack"><button class="nm">c1m3_mall.vpk</button></span>
+                </div>
+                <span class="size">3.5 MB</span>
+                <span class="tags"><span class="tag">分包 3 / 3</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order"><span class="num">3.3</span></span>
+                <span class="acts"></span>
+              </div>
+
+              <!-- 4 -->
+              <div class="row" data-id="4" style="--cov: linear-gradient(145deg, #3a2430, #7a3b52)">
+                <span class="cbx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm">Zoey 高清单色重绘</button>
+                    <span class="nm-meta"><span class="id mono">#2845712909</span> · 2025-01-26</span>
+                  </span>
+                </div>
+                <span class="size">21.0 MB</span>
+                <span class="tags"><span class="tag">角色</span><span class="tag">重绘</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order">
+                  <span class="num">4</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="启用 / 禁用"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 4v8" /><path d="M7.4 7.2a6.6 6.6 0 1 0 9.2 0" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+
+              <!-- 5 禁用 -->
+              <div class="row off" data-id="5" style="--cov: linear-gradient(145deg, #242a26, #4d5a4f)">
+                <span class="cbx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm">极简 HUD</button>
+                    <span class="nm-meta"><span class="id mono">#3295519579</span> · 2022-08-09 · <span class="chip warn">有冲突</span></span>
+                  </span>
+                </div>
+                <span class="size">13.7 MB</span>
+                <span class="tags"><span class="tag">界面</span><span class="tag">HUD</span></span>
+                <span class="state"><span class="switch"></span>已禁用</span>
+                <span class="order">
+                  <span class="num">5</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="启用 / 禁用"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 4v8" /><path d="M7.4 7.2a6.6 6.6 0 1 0 9.2 0" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+
+              <!-- 6 -->
+              <div class="row" data-id="6" style="--cov: linear-gradient(145deg, #2e2440, #5b3f7a)">
+                <span class="cbx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm"><span class="nm-text">Miss Neko 2 · 动画猫咪喷漆</span><span class="chip">本地</span></button>
+                    <span class="nm-meta">本地导入 · 2026-11-20</span>
+                  </span>
+                </div>
+                <span class="size">2.4 MB</span>
+                <span class="tags"><span class="tag">喷漆</span><span class="tag">动画</span></span>
+                <span class="state"><span class="switch on"></span>已启用</span>
+                <span class="order">
+                  <span class="num">6</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="启用 / 禁用"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 4v8" /><path d="M7.4 7.2a6.6 6.6 0 1 0 9.2 0" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+
+              <!-- 7 禁用 -->
+              <div class="row off" data-id="7" style="--cov: linear-gradient(145deg, #2b2b33, #4c4c5c)">
+                <span class="cbx">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.8 4.4 4.4L19 7" /></svg>
+                </span>
+                <div class="name-cell">
+                  <span class="cover"></span>
+                  <span class="name-stack">
+                    <button class="nm">No spray cooldown</button>
+                    <span class="nm-meta"><span class="id mono">#3295519579</span> · 2024-07-24</span>
+                  </span>
+                </div>
+                <span class="size">1.1 MB</span>
+                <span class="tags"><span class="tag">插件</span><span class="tag">喷漆</span></span>
+                <span class="state"><span class="switch"></span>已禁用</span>
+                <span class="order">
+                  <span class="num">7</span>
+                  <span class="ctrl">
+                    <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                    <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                  </span>
+                </span>
+                <span class="acts">
+                  <button title="启用 / 禁用"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 4v8" /><path d="M7.4 7.2a6.6 6.6 0 1 0 9.2 0" /></svg></button>
+                  <button title="移入回收站"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 7.4h12.8M9.6 7.4V5.6h4.8v1.8M7.4 7.4l.8 12h7.6l.8-12" /></svg></button>
+                </span>
+              </div>
+            </div>
+
+            <div class="list-foot">
+              <span class="dot-ok"></span>
+              <span>硬链接推送 · 无需管理员权限</span>
+              <span class="right">
+                <span>显示 7 / 24 个条目</span>
+                <span style="color: var(--ink-4)">·</span>
+                <span>8.7 GB</span>
+              </span>
+            </div>
+          </section>
+
+          <!-- ================= 详情抽屉 ================= -->
+          <aside class="drawer" id="drawer" style="--cov: linear-gradient(145deg, #3b2a24, #6d3a2c)">
+            <div class="drawer-cover">
+              <button class="close" id="drawerClose" title="关闭">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg>
+              </button>
+              <span class="kind">单文件 · VPK</span>
+            </div>
+
+            <div class="drawer-body">
+              <div>
+                <h2>AK47 换弹动作重制</h2>
+                <p class="d-sub">杜丰老匠 · 更新于 2024-03-18</p>
+              </div>
+
+              <div class="d-tags">
+                <span class="tag">武器</span>
+                <span class="tag">动作</span>
+                <span class="tag">音效</span>
+              </div>
+
+              <div class="d-order">
+                <b>1</b>
+                <span>加载顺序<br />靠上的先占用包内路径</span>
+                <span class="acts">
+                  <button title="上移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m6 15 6-6 6 6" /></svg></button>
+                  <button title="下移"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m6 9 6 6 6-6" /></svg></button>
+                </span>
+              </div>
+
+              <dl class="d-kv">
+                <dt>文件名</dt>
+                <dd class="mono">ak47_reload.vpk</dd>
+                <dt>体积</dt>
+                <dd>11.8 KB</dd>
+                <dt>工坊 id</dt>
+                <dd class="link">#2235066594</dd>
+                <dt>sha1</dt>
+                <dd class="mono">a3f9c2b1d4e8…</dd>
+                <dt>库内路径</dt>
+                <dd class="mono">D:\Mods\ak47_reload.vpk</dd>
+                <dt>游戏内</dt>
+                <dd>已建立硬链接</dd>
+              </dl>
+
+              <div class="d-recent">
+                <p class="d-sec">最近推送</p>
+                <div class="d-line"><i></i><span>2026-11-24 09:41</span><em>硬链接 → addons</em></div>
+                <div class="d-line"><i></i><span>2026-11-18 21:07</span><em>复制 · 11.8 KB</em></div>
+              </div>
+            </div>
+
+            <div class="drawer-foot">
+              <button class="btn">在 VPK 工具里打开</button>
+              <button class="btn primary" id="drawerToggle">禁用</button>
+            </div>
+          </aside>
+        </div>
+      </main>
+    </div>
+
+    <!-- ================= 批量操作条 ================= -->
+    <div class="dock" id="dock">
+      <span class="n">已选 <b id="dockN">1</b> 项</span>
+      <button>启用</button>
+      <button>禁用</button>
+      <button>加入清单</button>
+      <button class="danger">删除</button>
+      <button class="solid">推送</button>
+      <button class="x" id="dockX" title="清除选择">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="m6 6 12 12M18 6 6 18" /></svg>
+      </button>
+    </div>
+
+    <!-- ================= 设计说明 ================= -->
+    <div class="notes" id="notes" hidden>
+      <h4>这一版动了哪里</h4>
+      <ul>
+        <li><b>结构不动</b>：侧栏 6 项、库页头（库名 / 汇总 / 扫描）、工具条、MOD 表（勾选 · 名称 · 体积 · 标签 · 状态 · 加载顺序 · 操作）、详情抽屉，全部沿用现在的逻辑。</li>
+        <li><b>玻璃卡</b>：白 72% + 28px backdrop-blur + 1px 白边 + 30px 圆角，底下铺 indigo / violet / pink 网光。</li>
+        <li><b>渐变只给</b>主操作（重新扫描 / 推送）与开启中的开关，其余走墨色灰阶。</li>
+        <li><b>行高 62</b>：加载顺序的上移 / 下移悬停才出现，平时只留一个数字，列表不吵。</li>
+        <li><b>选中两态</b>：勾选是淡靛底 + 左侧 3px 竖条；看详情只是右侧抽屉换内容。</li>
+      </ul>
+    </div>
+
+    <script>
+      /* ---------- 勾选 ---------- */
+      const rows = [...document.querySelectorAll(".row:not(.sub)")];
+      const dock = document.getElementById("dock");
+      const dockN = document.getElementById("dockN");
+      const all = document.getElementById("all");
+
+      function sync() {
+        const n = rows.filter((r) => r.classList.contains("picked")).length;
+        dockN.textContent = n;
+        dock.classList.toggle("show", n > 0);
+        all.classList.toggle("on", n > 0 && n === rows.length);
+      }
+
+      rows.forEach((row) => {
+        row.querySelector(".cbx").addEventListener("click", (e) => {
+          e.stopPropagation();
+          row.classList.toggle("picked");
+          row.querySelector(".cbx").classList.toggle("on", row.classList.contains("picked"));
+          sync();
+        });
+      });
+
+      all.addEventListener("click", () => {
+        const on = !(rows.filter((r) => r.classList.contains("picked")).length === rows.length);
+        rows.forEach((r) => {
+          r.classList.toggle("picked", on);
+          r.querySelector(".cbx").classList.toggle("on", on);
+        });
+        sync();
+      });
+
+      document.getElementById("dockX").addEventListener("click", () => {
+        rows.forEach((r) => {
+          r.classList.remove("picked");
+          r.querySelector(".cbx").classList.remove("on");
+        });
+        sync();
+      });
+
+      /* ---------- 开关 ---------- */
+      document.querySelectorAll(".switch").forEach((sw) => {
+        sw.addEventListener("click", (e) => {
+          e.stopPropagation();
+          sw.classList.toggle("on");
+          const row = sw.closest(".row");
+          if (row) row.classList.toggle("off", !sw.classList.contains("on"));
+        });
+      });
+
+      /* ---------- 详情抽屉 ---------- */
+      const drawer = document.getElementById("drawer");
+      const listWrap = document.getElementById("listWrap");
+      const toggle = document.getElementById("drawerToggle");
+      const TITLES = {
+        1: "AK47 换弹动作重制",
+        2: "Bill - 军人重制",
+        g1: "死亡中心 Dead Air 重制",
+        4: "Zoey 高清单色重绘",
+        5: "极简 HUD",
+        6: "Miss Neko 2 · 动画猫咪喷漆",
+        7: "No spray cooldown",
+      };
+
+      document.querySelectorAll(".row").forEach((row) => {
+        row.addEventListener("click", (e) => {
+          if (e.target.closest(".cbx") || e.target.closest(".switch") || e.target.closest(".acts")) return;
+          const id = row.dataset.id;
+          document.querySelectorAll(".row").forEach((r) => r.style.removeProperty("--ring"));
+          drawer.style.setProperty("--cov", getComputedStyle(row).getPropertyValue("--cov"));
+          drawer.querySelector("h2").textContent = TITLES[id.split("-")[0]] || "合集子项";
+          listWrap.classList.remove("no-detail");
+          const off = row.classList.contains("off");
+          toggle.textContent = off ? "启用" : "禁用";
+        });
+      });
+
+      document.getElementById("drawerClose").addEventListener("click", () => {
+        listWrap.classList.add("no-detail");
+      });
+
+      toggle.addEventListener("click", () => {
+        toggle.textContent = toggle.textContent === "禁用" ? "启用" : "禁用";
+      });
+
+      /* ---------- 筛选 / 视图切换 ---------- */
+      document.querySelectorAll("#filters button").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.querySelectorAll("#filters button").forEach((x) => x.classList.remove("on"));
+          b.classList.add("on");
+        });
+      });
+
+      document.querySelectorAll(".view-switch button").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.querySelectorAll(".view-switch button").forEach((x) => x.classList.remove("on"));
+          b.classList.add("on");
+        });
+      });
+
+      document.querySelectorAll(".nav button").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.querySelectorAll(".nav button").forEach((x) => x.classList.remove("on"));
+          b.classList.add("on");
+        });
+      });
+
+      /* ---------- 搜索 ---------- */
+      const q = document.getElementById("q");
+      addEventListener("keydown", (e) => {
+        if (e.key === "/" && document.activeElement !== q) {
+          e.preventDefault();
+          q.focus();
+        }
+      });
+
+      /* ---------- 说明 ---------- */
+      const notes = document.getElementById("notes");
+      document.getElementById("noteBtn").addEventListener("click", () => {
+        notes.hidden = !notes.hidden;
+      });
+
+      sync();
+
+      /* 窄屏上详情默认收起：一进来就盖住列表没法用 */
+      if (innerWidth <= 900) document.getElementById("listWrap").classList.add("no-detail");
+    </script>
+  </body>
+</html>

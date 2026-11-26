@@ -10,6 +10,7 @@ mod link_helper;
 mod update;
 mod deeplink;
 mod downloads;
+mod egress;
 mod error;
 mod favorites;
 mod groups;
@@ -30,6 +31,7 @@ mod servers;
 mod settings;
 mod spray;
 mod state;
+mod steam_config;
 mod tray;
 mod ua;
 mod vtf;
@@ -253,6 +255,7 @@ pub fn run_with(initial: Option<String>) {
             commands::url_open,
             commands::workshop_open_in_steam,
             commands::game_launch,
+            commands::steam_launch_options_sync,
             commands::server_connect,
             commands::servers_browse,
             commands::servers_query,
@@ -317,6 +320,7 @@ pub fn run_with(initial: Option<String>) {
             commands::proxy_auth_set,
             commands::proxy_detect,
             commands::download_proxy_set,
+            commands::download_egress_set,
             commands::cdn_optimize_set,
             commands::cdn_status,
             commands::cdn_measure_start,
@@ -382,6 +386,7 @@ pub fn run_with(initial: Option<String>) {
             notify::window_focus_state,
             commands::notifications_set,
             commands::fps_meter_set,
+            commands::page_motion_set,
             commands::app_info,
         ])
         .run(tauri::generate_context!())

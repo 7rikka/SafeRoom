@@ -19,11 +19,15 @@ import type {
 } from "@/types";
 import { DEFAULT_WORKSHOP_RELAY } from "@/types";
 import { useToast } from "./useToast";
+import { initPageMotion } from "./usePageMotion";
 
 /**
  * 全局状态：库列表 + 当前库的 mod 列表。
  * 模块级单例，任何组件 `useLibrary()` 拿到的都是同一份数据。
  */
+
+/** 下载出口三档：直连 / 代理 / IP 优选（同一时间只有一档成立） */
+export type EgressMode = "direct" | "proxy" | "cdn";
 
 const mods = ref<ModEntry[]>([]);
 const location = ref<GameLocation | null>(null);
@@ -247,6 +251,9 @@ export function useLibrary() {
 
   function applySettings(next: Settings) {
     settingsRef.value = next;
+    // 切页动画的「效果 / 时长 / 曲线」存在配置里，读到就立刻按它刷 <html> 上的标记，
+    // 不然要等用户再去设置页点一下才生效
+    initPageMotion(next);
     if (Array.isArray(next.libraries)) libraries.value = next.libraries;
     activeId.value = next.activeLibraryId;
     tagLang.value = next.tagLang ?? "zh";
@@ -873,15 +880,45 @@ export function useLibrary() {
     }
   }
 
-  /** 下载 MOD 时是否走代理（关掉 = CDN 直连） */
-  async function setDownloadProxy(enabled: boolean) {
+  /**
+   * 下载出口三档。
+   *
+   * 配置里存的是两个布尔（老的 `settings.json` 得能直接读），但界面上只有一档成立：
+   * * `cdn`    —— 不套代理，把 `cdn.steamusercontent.com` 钉到测速最快的节点
+   * * `proxy`  —— 走「网络代理」里那份地址，没填就跟着 Windows 系统代理
+   * * `direct` —— 一个代理都不套，连系统代理也不看
+   *
+   * 老配置里两个开关同开时按「代理」算：走代理时钉 IP 本来就不生效。
+   */
+  const egressMode = computed<EgressMode>(() => {
+    if (downloadCdnOptimize.value && !downloadViaProxy.value) return "cdn";
+    if (downloadViaProxy.value) return "proxy";
+    return "direct";
+  });
+
+  /**
+   * 切换下载出口。后端一次写两个开关，不会停在「代理和优选都开着」的中间态；
+   * 正在下载的任务下一块就换出口，排队中的任务卡片立刻变。
+   */
+  async function setEgress(mode: EgressMode) {
     try {
-      const saved = await api.setDownloadProxy(enabled);
-      downloadViaProxy.value = saved;
+      const saved = (await api.setDownloadEgress(mode)) as EgressMode;
+      downloadViaProxy.value = saved === "proxy";
+      downloadCdnOptimize.value = saved === "cdn";
       if (settingsRef.value) {
-        settingsRef.value = { ...settingsRef.value, downloadViaProxy: saved };
+        settingsRef.value = {
+          ...settingsRef.value,
+          downloadViaProxy: downloadViaProxy.value,
+          downloadCdnOptimize: downloadCdnOptimize.value,
+        };
       }
-      toast.success(saved ? "下载将使用代理" : "下载已改为直连（不走代理）");
+      toast.success(
+        saved === "cdn"
+          ? "下载出口：IP 优选（钉最快的 CDN 节点）"
+          : saved === "proxy"
+            ? "下载出口：代理"
+            : "下载出口：直连（不走任何代理）",
+      );
       return saved;
     } catch (err) {
       toast.error(toMessage(err));
@@ -889,29 +926,22 @@ export function useLibrary() {
     }
   }
 
+  /** 下载 MOD 时是否走代理（关掉 = CDN 直连） */
+  async function setDownloadProxy(enabled: boolean) {
+    // 出口是三档互斥的：打开代理就是「代理」那档，关掉则回直连
+    await setEgress(enabled ? "proxy" : "direct");
+  }
+
   /**
    * CDN 节点优选开关。
    *
    * 打开之后后端会在缓存过期时自动测一轮；关掉只是不再钉节点，测速结果留着，
    * 下次打开不用重新等。
+   *
+   * 出口是三档互斥的：打开优选就是「IP 优选」那档（代理会被关掉），关掉则回直连。
    */
   async function setDownloadCdnOptimize(enabled: boolean) {
-    try {
-      const saved = await api.setCdnOptimize(enabled);
-      downloadCdnOptimize.value = saved;
-      if (settingsRef.value) {
-        settingsRef.value = { ...settingsRef.value, downloadCdnOptimize: saved };
-      }
-      toast.success(
-        saved
-          ? "已开启节点优选：会自动测速并挑最快的 CDN 节点"
-          : "已关闭节点优选，下载按系统 DNS 解析",
-      );
-      return saved;
-    } catch (err) {
-      toast.error(toMessage(err));
-      return null;
-    }
+    await setEgress(enabled ? "cdn" : "direct");
   }
 
   /**
@@ -1517,6 +1547,8 @@ export function useLibrary() {
     verifyDownloads,
     downloadViaProxy,
     downloadCdnOptimize,
+    egressMode,
+    setEgress,
     setDownloadCdnOptimize,
     meteredGuard,
     setMeteredGuard,

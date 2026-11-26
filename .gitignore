@@ -69,3 +69,6 @@ report/vtf-test/*.bc1
 report/vtf-test/*.bc3
 report/vtf-test/matrix_*.txt
 report/vtf-test/*.dxt1
+
+# 设计演示的验证截图（按界面截图存档，体积大；只保留 html 原型）
+demo/skins/

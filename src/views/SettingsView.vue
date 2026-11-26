@@ -10,7 +10,15 @@ import VerifyStepsDialog from "@/components/VerifyStepsDialog.vue";
 import { ACCENTS, useAccent } from "@/composables/useAccent";
 import { useCdn } from "@/composables/useCdn";
 import { useLibrary } from "@/composables/useLibrary";
+import type { EgressMode } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
+import {
+  MOTION_EASES,
+  MOTION_EFFECTS,
+  MOTION_MS_MAX,
+  MOTION_MS_MIN,
+  usePageMotion,
+} from "@/composables/usePageMotion";
 import { type NetRange, useNetStats } from "@/composables/useNetStats";
 import { usePrefs } from "@/composables/usePrefs";
 import { ask } from "@/composables/useConfirm";
@@ -116,10 +124,8 @@ const {
   setMaxConcurrentDownloads,
   verifyDownloads,
   setVerifyDownloads,
-  downloadViaProxy,
-  setDownloadProxy,
-  downloadCdnOptimize,
-  setDownloadCdnOptimize,
+  egressMode,
+  setEgress,
   meteredGuard,
   setMeteredGuard,
   notifications,
@@ -492,6 +498,42 @@ const {
   savePrefs: saveUpdatePrefs,
 } = useUpdate();
 const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
+
+/* ---------- 切页动画 ---------- */
+
+const {
+  effect: pageMotionEffect,
+  ms: pageMotionMs,
+  ease: pageMotionEase,
+  setEffect: setPageMotionEffect,
+  setEase: setPageMotionEase,
+  previewMs: previewPageMotionMs,
+  saveMs: savePageMotionMs,
+  replay: replayPageMotion,
+} = usePageMotion();
+
+/** 预览小窗：点「预览」或换效果时在里面把「新页进场」播一遍 */
+const motionBox = ref<HTMLElement | null>(null);
+
+function playMotionPreview() {
+  if (!motion.value) return;
+  replayPageMotion(motionBox.value);
+}
+
+function onMotionMsInput(event: Event) {
+  previewPageMotionMs(Number((event.target as HTMLInputElement).value));
+}
+
+/** 松手才存盘：拖动过程中一次几十个事件，顺带把预览按最终时长再播一遍 */
+function onMotionMsCommit() {
+  void savePageMotionMs();
+  playMotionPreview();
+}
+
+/** 换效果 / 换曲线之后自动播一次，省一次点击 */
+watch([pageMotionEffect, pageMotionEase], () => {
+  nextTick(playMotionPreview);
+});
 const THREAD_CHOICES = [1, 2, 4, 8, 16];
 
 /** 小块队列的块大小（MB） */
@@ -702,7 +744,8 @@ function resetDebugShortcut() {
 }
 const savingVerify = ref(false);
 const savingAutoBackfill = ref(false);
-const savingDownloadProxy = ref(false);
+/** 下载出口三档在切换在读盘 / 写配置的几十毫秒里禁用整组，免得连点 */
+const savingEgress = ref(false);
 const savingNotifications = ref(false);
 
 /* 按最新标准重刷 meta：几千个文件要几十秒，中间靠后端事件报进度 */
@@ -819,12 +862,19 @@ async function onToggleAutoBackfill(next: boolean) {
   }
 }
 
-async function onToggleDownloadProxy(next: boolean) {
-  savingDownloadProxy.value = true;
+/**
+ * 切换下载出口（直连 / 代理 / IP 优选）。
+ *
+ * 一次只有一个成立：走代理时钉 IP 不生效（resolver 看到的是代理主机），所以
+ * 代理和优选必须互斥。后端一次写两个开关，不会停在中间态；下载线程下一块就换。
+ */
+async function onEgress(mode: EgressMode) {
+  if (mode === egressMode.value) return;
+  savingEgress.value = true;
   try {
-    await setDownloadProxy(next);
+    await setEgress(mode);
   } finally {
-    savingDownloadProxy.value = false;
+    savingEgress.value = false;
   }
 }
 
@@ -836,7 +886,6 @@ const {
   starting: cdnStarting,
   nodes: cdnNodes,
   age: cdnAge,
-  blockedByProxy: cdnBlocked,
   customIp: cdnCustomIp,
   customIpDraft: cdnCustomDraft,
   message: cdnMessage,
@@ -846,8 +895,6 @@ const {
   cancel: cancelCdn,
   saveCustomIp,
 } = useCdn();
-
-const savingCdnOptimize = ref(false);
 
 /** 一行状态：正在跑看进度文案，失败看错误，其余显示「上次测速于 …」 */
 const cdnStateText = computed(() => {
@@ -886,22 +933,12 @@ async function specifyIp(ip: string) {
 }
 
 const cdnEgress = computed(() => {
-  if (cdnBlocked.value) return "已开启代理，节点优选不生效";
   if (cdnCustomIp.value) return `${cdnCustomIp.value} · 手动指定`;
   const best = cdnNodes.value[0] ?? null;
-  if (!best) return "按系统 DNS 直连";
+  if (!best) return "还没测过速";
   const where = best.geo ? ` · ${best.geo}` : "";
   return `${best.ip}${where} · ${best.latencyMs} ms`;
 });
-
-async function onToggleCdnOptimize(next: boolean) {
-  savingCdnOptimize.value = true;
-  try {
-    await setDownloadCdnOptimize(next);
-  } finally {
-    savingCdnOptimize.value = false;
-  }
-}
 
 /* ---------- 网络与流量 ---------- */
 
@@ -1015,13 +1052,16 @@ async function registerDeeplink() {
   }
 }
 
-const downloadEgress = computed(() =>
-  downloadViaProxy.value
-    ? effectiveProxy.value
-      ? `经代理 ${effectiveProxy.value}`
-      : "直连（未配置代理）"
-    : "直连（已关闭代理）",
-);
+/** 一行「当前出口」：三档各自的真实含义，跟下载页那段 tooltip 说的是同一件事 */
+const downloadEgress = computed(() => {
+  if (egressMode.value === "cdn") {
+    return cdnUsingIp.value ? `IP 优选 · 节点 ${cdnUsingIp.value}` : "IP 优选（按系统 DNS）";
+  }
+  if (egressMode.value === "proxy") {
+    return effectiveProxy.value ? `经代理 ${effectiveProxy.value}` : "代理（未配置，跟系统代理走）";
+  }
+  return "直连（不走任何代理）";
+});
 
 /**
  * 重新读一次 Windows 系统代理。
@@ -1299,6 +1339,8 @@ const argsDraft = ref("");
 const argsSaving = ref(false);
 const argsDirty = ref(false);
 const launching = ref(false);
+/** 正在把启动选项写进 Steam 的 localconfig.vdf */
+const syncingSteam = ref(false);
 /** 防抖句柄：连续敲字只在停手 600ms 后写一次配置 */
 let argsTimer: number | null = null;
 
@@ -1428,17 +1470,62 @@ async function onCopyOptions() {
 async function onLaunchGame() {
   launching.value = true;
   try {
-    // 带了参数就只能直接起进程（Steam 协议没法传参数），后端会自己判断
+    // 不管有没有参数都直接起 exe；只有直接起走不通时才退回 Steam 协议
     const report = await api.launchGame(argsDraft.value);
-    toast.success(
-      report.via === "exe"
-        ? `已用 ${report.args.length} 个参数启动游戏`
-        : "已通过 Steam 启动游戏",
-    );
+    if (report.note) {
+      toast.info(report.note);
+    } else if (report.via === "exe") {
+      toast.success(
+        report.args.length ? `已用 ${report.args.length} 个参数启动游戏` : "已启动游戏（未附加参数）",
+      );
+    } else {
+      toast.success("已通过 Steam 启动游戏");
+    }
   } catch (err) {
     toast.error(toMessage(err));
   } finally {
     launching.value = false;
+  }
+}
+
+/**
+ * 把当前这串写进 Steam 的启动选项。
+ *
+ * 不是改本应用的设置（那个是自动保存的），而是直接动 Steam 账号下的
+ * `localconfig.vdf`：这样从 Steam 客户端启动也带同样的参数。Steam 必须完全退出，
+ * 否则它退出时会把内存里的旧值写回去——这点在确认框里先说清楚。
+ */
+async function onSyncToSteam() {
+  const line = optionLine.value;
+  const ok = await ask({
+    title: "写入 Steam 启动选项？",
+    message: line
+      ? `把这一串写进 Steam：\n${line}`
+      : "当前没填参数：会把 Steam 里现有的启动选项清空。",
+    detail:
+      "会修改 Steam 账号下的 localconfig.vdf，写入前自动备份。" +
+      "Steam 必须完全退出（托盘 → 退出），否则它退出时会把旧值写回去。",
+    confirmText: "写入",
+  });
+  if (!ok) return;
+  syncingSteam.value = true;
+  try {
+    const report = await api.syncSteamLaunchOptions(line);
+    if (!report.changed) {
+      toast.info("Steam 里本来就是这串，不用改");
+    } else {
+      const overwritten =
+        report.previous && report.previous !== line ? `（原来：${report.previous}）` : "";
+      toast.success(
+        line
+          ? `已写入 Steam 启动选项，下次从 Steam 启动就生效${overwritten}`
+          : `已清空 Steam 里的启动选项${overwritten}`,
+      );
+    }
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    syncingSteam.value = false;
   }
 }
 </script>
@@ -1618,6 +1705,74 @@ async function onLaunchGame() {
             <p class="note">
               整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
             </p>
+          </div>
+
+          <!-- 切页动画：五种效果，时长和曲线都能调；预览框复用真实切页的那套 CSS -->
+          <div class="field">
+            <label class="label">切页动画</label>
+            <div class="pm-effects">
+              <button
+                v-for="m in MOTION_EFFECTS"
+                :key="m.key"
+                class="pm-effect"
+                :class="{ active: pageMotionEffect === m.key }"
+                :aria-pressed="pageMotionEffect === m.key"
+                :title="m.hint"
+                @click="setPageMotionEffect(m.key)"
+              >
+                <strong>{{ m.label }}</strong>
+                <em>{{ m.hint }}</em>
+              </button>
+            </div>
+
+            <div class="pm-tune">
+              <label class="pm-tune-row">
+                <span class="pm-key">时长</span>
+                <input
+                  class="pm-range"
+                  type="range"
+                  :min="MOTION_MS_MIN"
+                  :max="MOTION_MS_MAX"
+                  step="20"
+                  :value="pageMotionMs"
+                  @input="onMotionMsInput"
+                  @change="onMotionMsCommit"
+                />
+                <span class="mono pm-val">{{ pageMotionMs }} ms</span>
+              </label>
+              <div class="pm-tune-row">
+                <span class="pm-key">缓动</span>
+                <div class="pm-eases">
+                  <button
+                    v-for="e in MOTION_EASES"
+                    :key="e.key"
+                    class="pm-ease"
+                    :class="{ active: pageMotionEase === e.key }"
+                    :aria-pressed="pageMotionEase === e.key"
+                    :title="e.hint"
+                    @click="setPageMotionEase(e.key)"
+                  >
+                    {{ e.label }}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div ref="motionBox" class="pm-demo" aria-hidden="true">
+              <div class="pm-demo-page">
+                <span class="pm-demo-bar"><i /><i /><i /></span>
+                <span class="pm-demo-title" />
+                <span class="pm-demo-line" />
+                <span class="pm-demo-line short" />
+              </div>
+            </div>
+            <div class="pm-demo-foot">
+              <p class="note">
+                预览和真正切页用的是同一套规则。视差 / 擦入的方向跟着侧栏顺序走；
+                模糊是每帧重绘，MOD 库那种长列表切过去可能会掉一帧。
+              </p>
+              <button class="pm-play" type="button" @click="playMotionPreview">预览</button>
+            </div>
           </div>
 
           <div class="field">
@@ -2557,57 +2712,72 @@ async function onLaunchGame() {
           </div>
 
           <div class="field">
-            <div class="switch-line">
-              <div>
-                <strong>下载时使用代理</strong>
-                <p class="note">
-                  打开后，拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）也走上面「网络代理」里那份配置；
-                  关掉则一律直连，<strong>连 Windows 系统代理都不套</strong>。
-                  Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量；
-                  只有直连经常断流、速度极慢时才需要打开。
-                </p>
-                <p class="note">
-                  当前出口：<code class="mono">{{ downloadEgress }}</code>
-                </p>
-              </div>
-              <ToggleSwitch
-                :model-value="downloadViaProxy"
-                :busy="savingDownloadProxy"
-                @update:model-value="onToggleDownloadProxy"
-              />
+            <label class="label">下载出口</label>
+            <div class="threads">
+              <button
+                class="thread-btn"
+                :class="{ active: egressMode === 'direct' }"
+                :aria-pressed="egressMode === 'direct'"
+                :disabled="savingEgress"
+                @click="onEgress('direct')"
+              >
+                直连
+              </button>
+              <button
+                class="thread-btn"
+                :class="{ active: egressMode === 'proxy' }"
+                :aria-pressed="egressMode === 'proxy'"
+                :disabled="savingEgress"
+                @click="onEgress('proxy')"
+              >
+                代理
+              </button>
+              <button
+                class="thread-btn"
+                :class="{ active: egressMode === 'cdn' }"
+                :aria-pressed="egressMode === 'cdn'"
+                :disabled="savingEgress"
+                @click="onEgress('cdn')"
+              >
+                IP 优选
+              </button>
             </div>
+            <p class="note">
+              拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）走哪条路，三选一：
+              <strong>直连</strong>不套任何代理，连 Windows 系统代理也不看；
+              <strong>代理</strong>用上面「网络代理」那份配置，没填就跟系统代理走；
+              <strong>IP 优选</strong>不套代理，把这个域名钉到本机测速最快的 CDN 节点上。
+              Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量。
+              切换后排队中的、以及正在下载的任务都会按新方式走。
+            </p>
+            <p class="note">
+              当前出口：<code class="mono">{{ downloadEgress }}</code>
+            </p>
           </div>
 
           <div class="field">
-            <div class="switch-line">
-              <div>
-                <strong>CDN 节点优选</strong>
-                <p class="note">
-                  自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
-                  <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
-                  （再用几组 ECS 问出别的片区的节点），在本机逐个测速
-                  （TCP 握手 + 一次真实 HTTPS 校验），留下最快的 12 个，
-                  下载时钉住最快的那个。开始下载前还会在最快的两个节点上各拉 256 KB
-                  真实数据实测吞吐（赢家那段直接算作文件开头，只有落选那份是额外流量）；
-                  某个节点中途断了会自动换下一个，全都不可用就退回系统 DNS，下载不会因此中断。
-                </p>
-                <p class="note">
-                  当前节点：<code class="mono">{{ cdnEgress }}</code>
-                  <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
-                </p>
-                <p class="note" v-if="cdnBlocked">
-                  已经开着「下载时使用代理」：走代理时 resolver 看到的是代理主机，钉 IP 不生效，
-                  所以这项要等代理关掉才会真正参与下载。
-                </p>
-              </div>
-              <ToggleSwitch
-                :model-value="downloadCdnOptimize"
-                :busy="savingCdnOptimize"
-                @update:model-value="onToggleCdnOptimize"
-              />
-            </div>
+            <label class="label">IP 优选节点</label>
+            <p class="note">
+              自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
+              <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
+              （再用几组 ECS 问出别的片区的节点），在本机逐个测速
+              （TCP 握手 + 一次真实 HTTPS 校验），留下最快的 12 个，
+              下载时钉住最快的那个。开始下载前还会在最快的两个节点上各拉 256 KB
+              真实数据实测吞吐（赢家那段直接算作文件开头，只有落选那份是额外流量）；
+              某个节点中途断了会自动换下一个，全都不可用就退回系统 DNS，下载不会因此中断。
+            </p>
+            <p class="note">
+              当前节点：<code class="mono">{{ cdnEgress }}</code>
+              <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
+            </p>
+            <p class="note" v-if="egressMode !== 'cdn'">
+              现在下载出口不是「IP 优选」：这里测出的节点不参与下载，测速结果留着，切过去就能直接用。
+              <button class="link" :disabled="savingEgress" @click="onEgress('cdn')">
+                改用 IP 优选
+              </button>
+            </p>
 
-            <div v-if="downloadCdnOptimize" class="cdn-box" :class="{ muted: cdnBlocked }">
+            <div class="cdn-box" :class="{ muted: egressMode !== 'cdn' }">
               <div class="cdn-head">
                 <span class="cdn-state" :class="{ err: cdnJob?.status === 'failed' }">
                   {{ cdnStateText }}
@@ -2995,6 +3165,14 @@ async function onLaunchGame() {
                 <button class="btn btn-sm btn-ghost" :disabled="!optionLine" @click="onCopyOptions">
                   <Icon name="copy" :size="13" /> 复制
                 </button>
+                <button
+                  class="btn btn-sm btn-ghost"
+                  :disabled="syncingSteam"
+                  :title="'直接把这一串写进 Steam 的启动选项（会先备份配置文件，要求 Steam 已完全退出）'"
+                  @click="onSyncToSteam"
+                >
+                  <Icon name="steamid" :size="13" /> {{ syncingSteam ? "写入中…" : "写入 Steam" }}
+                </button>
               </div>
               <div class="args-line">
                 <span class="args-line-label">命令行</span>
@@ -3016,7 +3194,9 @@ async function onLaunchGame() {
                 </span>
               </li>
             </ul>
-            <p v-else class="note">还没填参数：启动游戏时会按 Steam 里配置的那串走。</p>
+            <p v-else class="note">
+              还没填参数：启动游戏时直接跑 left4dead2.exe，<b>不会</b>带上 Steam 里配置的那串。
+            </p>
           </div>
 
           <div class="row">
@@ -3026,7 +3206,7 @@ async function onLaunchGame() {
             </button>
             <button class="btn" :disabled="!argsDraft.trim()" @click="onClearArgs">清空</button>
             <span class="faint small">
-              {{ argsSaving ? "保存中…" : argsDirty ? "有改动待保存…" : "参数会写进配置文件" }}
+              {{ argsSaving ? "保存中…" : argsDirty ? "有改动待保存…" : "只存在本应用里；要 Steam 也带上就点「写入 Steam」" }}
             </span>
           </div>
         </div>
@@ -4201,6 +4381,206 @@ code.mono {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------- 切页动画 ---------- */
+
+.pm-effects {
+  display: grid;
+  /* 五档：3 + 2 两行，比 auto-fit 挤成 4 + 1 好看；窄栏宽栏都不至于把字压断 */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pm-effect {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 8px 9px 7px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.pm-effect:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.pm-effect.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.pm-effect strong {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.pm-effect em {
+  font-size: 10.5px;
+  font-style: normal;
+  color: var(--text-3);
+}
+
+.pm-effect.active em {
+  color: inherit;
+  opacity: 0.72;
+}
+
+.pm-tune {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.pm-tune-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.pm-key {
+  flex: none;
+  width: 30px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* 滑杆用原生控件 + accent-color：WebView2 的轨道画得比盒子宽，
+   这里给 min-width:0 让它能在 flex 里正常收缩 */
+.pm-range {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.pm-val {
+  flex: none;
+  width: 58px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-eases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pm-ease {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 12px;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.pm-ease:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.pm-ease.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+/* 预览小窗：和主区一样是「一块能进场的板」——外层 overflow:hidden 负责裁掉
+   位移/缩放出框的部分，里层绝对定位铺满，正好接住 .page-enter-* 那套类名 */
+.pm-demo {
+  position: relative;
+  overflow: hidden;
+  height: 104px;
+  margin-top: 10px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  background: var(--fill-soft);
+}
+
+.pm-demo-page {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+}
+
+.pm-demo-bar {
+  display: flex;
+  gap: 4px;
+}
+
+.pm-demo-bar i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+}
+
+.pm-demo-title {
+  width: 34%;
+  height: 8px;
+  border-radius: 4px;
+  background: var(--accent-line);
+  opacity: 0.85;
+}
+
+.pm-demo-line {
+  width: 78%;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--border);
+}
+
+.pm-demo-line.short {
+  width: 52%;
+}
+
+.pm-demo-foot {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 8px;
+}
+
+.pm-demo-foot .note {
+  margin: 0;
+}
+
+.pm-play {
+  flex: none;
+  padding: 5px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pm-play:hover {
+  filter: brightness(1.04);
+}
+
 /* 一行排开：三个选项叠成三行太占地方，设置页本来就一屏看不完。
    窗口收窄时 flex 会把各自的说明省略成「…」，文字不至于把按钮挤变形。 */
 .mode-list {
@@ -4345,16 +4725,22 @@ code.mono {
   /* 最多 12 行：超了就在框里滚，别把整张卡片撑长 */
   max-height: 216px;
   overflow-y: auto;
+  /* 滚动条常驻占位：不许它压在最后一列按钮上，否则「使用中」那行的底色
+     在滚动条左边就被切断，看着像背景缺了一块 */
+  scrollbar-gutter: stable;
 }
 
 .cdn-list li {
   /* 每行自己是独立的 grid，列宽只能用固定值：max-content 会按各自内容算，
      IP 长度不一样就整列错开。六列 = IP / 归属地 / 延迟（右对齐）/ 来源（右对齐）/
-     徽标（空着也占位）/ 「指定」按钮 */
+     徽标（空着也占位）/ 「指定」按钮。
+     固定列 + gap 的总和必须留在右侧这一栏的宽度里：设置页是两列布局，右栏只有
+     四百多 CSS 像素，列给大了整行会横向溢出——行背景（`使用中` 那层绿）只画到
+     li 的盒子为止，溢出去的那截按钮就没有底色，看着像背景缺了一块。 */
   display: grid;
-  grid-template-columns: 124px 52px 58px minmax(0, 1fr) 52px 44px;
+  grid-template-columns: 104px 42px 52px minmax(0, 1fr) 52px auto;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 5px 8px;
   /* 预留边框：best 那条加框时不能把整列顶下去 2px */
   border: 1px solid transparent;

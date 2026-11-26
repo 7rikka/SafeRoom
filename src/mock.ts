@@ -25,6 +25,7 @@ import type {
   InstallMode,
   InstallResult,
   LaunchReport,
+  SteamLaunchOptionsSync,
   Library,
   LibraryPayload,
   ListItem,
@@ -297,6 +298,9 @@ let settings: Settings = {
   lastScanCount: gameMods.length,
   debugMode: false,
   showFps: false,
+  pageMotion: "scale",
+  pageMotionMs: 260,
+  pageMotionEase: "standard",
   debugShortcut: "Ctrl+F12",
   autoBackfillTitles: true,
   updateChannel: "stable",
@@ -622,6 +626,16 @@ const demoCollection: WorkshopCollection = {
   cnDescription: null,
   cnDescriptionSegments: [],
   screenshots: [],
+  linkedCollections: [
+    {
+      id: "121115793",
+      title: "BTS related add-ons（演示链接合集）",
+      previewUrl: null,
+      itemCount: 3,
+      views: 12_480,
+      favorited: 96,
+    },
+  ],
   items: ["第 1 部分", "第 2 部分", "第 3 部分", "第 4 部分"].map((part, index) => ({
     ...demoWorkshopItem,
     id: `29272314${10 + index}`,
@@ -1006,9 +1020,24 @@ export const mockApi = {
   async launchGame(options?: string): Promise<LaunchReport> {
     await delay(120);
     // 浏览器里只做界面演示：不真的起进程，按有没有参数回一个形状
-    return options?.trim()
-      ? { via: "exe", args: options.trim().split(/\s+/) }
-      : { via: "steam", args: [] };
+    return {
+      via: "exe",
+      args: options?.trim() ? options.trim().split(/\s+/) : [],
+      note: null,
+    };
+  },
+
+  async syncSteamLaunchOptions(options: string): Promise<SteamLaunchOptionsSync> {
+    await delay(300);
+    // 演示：浏览器里没有 Steam 配置文件，回一个形状让界面能走完
+    const dir = "C:\\Program Files (x86)\\Steam\\userdata\\12345678\\config";
+    return {
+      path: `${dir}\\localconfig.vdf`,
+      accountId: "12345678",
+      backup: `${dir}\\localconfig.vdf.saferoom-0.bak`,
+      previous: options.trim() ? null : settings.launchOptions || null,
+      changed: true,
+    };
   },
 
   async connectServer(_addr?: string): Promise<void> {
@@ -2544,6 +2573,16 @@ export const mockApi = {
     await delay(80);
     settings = { ...settings, showFps: enabled };
     return enabled;
+  },
+
+  async setPageMotion(
+    effect: Settings["pageMotion"],
+    ms: number,
+    ease: Settings["pageMotionEase"],
+  ): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, pageMotion: effect, pageMotionMs: ms, pageMotionEase: ease };
+    return true;
   },
 
   async setAutoBackfill(enabled: boolean): Promise<boolean> {
