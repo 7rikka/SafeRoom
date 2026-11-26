@@ -1593,15 +1593,137 @@ pub fn lookup(
     Ok(WorkshopLookup::Item(item))
 }
 
-/// 深链 / 快捷入口用：是合集就整包展开，不是就 `None`。
-pub fn expand_collection(
-    id: &str,
-    settings: &Settings,
-) -> AppResult<Option<WorkshopCollection>> {
-    match collection_children(id, settings)? {
-        Some(children) => fetch_collection(id, &children, settings, None).map(Some),
-        None => Ok(None),
+/// 「把整个合集塞进下载队列」只需要的那点信息：有哪些子项、各自叫什么、多大。
+///
+/// 和工坊详情页那份完整解析（[`fetch_collection`]）的差别只在**不做什么**：
+/// 不抓工坊网页（中文标题 / 评分 / 截图）、也不逐个探测链接合集。那两样只有
+/// 工坊详情页用得上，却占了整包解析的一大半时间（实测 8.1 秒里约 4.5 秒）；
+/// 而浏览器里点「使用 SafeRoom 下载合集」时，用户要的就一件事——赶紧进队列。
+#[derive(Debug, Clone)]
+pub struct QueueCollection {
+    pub id: String,
+    /// 接口里的原名（多半是英文）；中文标题由后台补
+    pub title: String,
+    pub preview_url: Option<String>,
+    /// 这个合集挂了几个链接合集。子项为空时用来给一句像样的提示，不用再发请求
+    pub linked_count: usize,
+    pub items: Vec<QueueItem>,
+}
+
+/// 入队用的子项：只留建任务要用的四样东西。
+#[derive(Debug, Clone)]
+pub struct QueueItem {
+    pub id: String,
+    pub title: String,
+    pub preview_url: Option<String>,
+    pub bytes_total: u64,
+}
+
+/// 两条请求就够建任务：合集子项列表 + 一份详情。
+///
+/// 合集自己的详情和子项的详情是同一个接口、同一个批量，把合集 id 一起塞进这
+/// 一批里问，就省掉单独一次「合集头」请求（那一次约 1.5 秒）。顺带还能拿到
+/// 合集封面和英文名，队列里立刻就有像样的标题，不用等网页抓取。
+pub fn collection_for_queue(id: &str, settings: &Settings) -> AppResult<Option<QueueCollection>> {
+    crate::logs::progress("正在获取合集子项…");
+    let Some(children) = collection_children(id, settings)? else {
+        return Ok(None);
+    };
+    crate::logs::net(
+        "http",
+        format!(
+            "  合集 {id}：{} 个物品，{} 个链接合集（入队不等网页抓取）",
+            children.items.len(),
+            children.collections.len()
+        ),
+    );
+
+    let mut ids = Vec::with_capacity(children.items.len() + 1);
+    ids.push(id.to_string());
+    ids.extend(children.items.iter().cloned());
+
+    let mut title = String::new();
+    let mut preview_url: Option<String> = None;
+    let mut items = Vec::with_capacity(children.items.len());
+    let mut loaded = 0usize;
+    for batch in ids.chunks(DETAILS_PER_CALL) {
+        crate::logs::progress(format!(
+            "正在获取合集子项详情 {loaded}/{}…",
+            children.items.len()
+        ));
+        let details = details_json(batch, settings)?;
+        for want in batch {
+            let matched = details
+                .iter()
+                .find(|d| d.get("publishedfileid").and_then(|v| v.as_str()) == Some(want.as_str()));
+            let Some(detail) = matched else {
+                if want != id {
+                    crate::logs::warn("workshop", format!("合集里的 {want} 没返回，跳过"));
+                }
+                continue;
+            };
+            if detail.get("result").and_then(|v| v.as_i64()).unwrap_or(0) != 1 {
+                // 合集头取不到不是致命：标题先空着，后台补网页那份
+                if want != id {
+                    crate::logs::warn("workshop", format!("合集里的 {want} 取不到，跳过"));
+                }
+                continue;
+            }
+            if want == id {
+                title = detail
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                preview_url = detail
+                    .get("preview_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                continue;
+            }
+            loaded += 1;
+            items.push(QueueItem {
+                id: want.clone(),
+                title: detail
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名物品")
+                    .to_string(),
+                preview_url: detail
+                    .get("preview_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                bytes_total: num(detail, "file_size"),
+            });
+        }
     }
+
+    Ok(Some(QueueCollection {
+        id: id.to_string(),
+        title,
+        preview_url,
+        linked_count: children.collections.len(),
+        items,
+    }))
+}
+
+/// 后台补合集的中文标题（顺便拿网页上的封面兜底）。
+///
+/// 就一条 GET，是整包解析里最慢也最不着急的一步：入队不等它，回来了再把队列里
+/// 那条任务的名字换成中文。抓不到（没代理 / 页面结构变了）就保持英文名。
+///
+/// 不推 `workshop://progress`：这条跑在后台，任务早进队列了，这时候在工坊页
+/// 顶部闪一句「正在抓取…」只会让人以为解析还没完。
+pub fn collection_cn_meta(id: &str, settings: &Settings) -> Option<(String, Option<String>)> {
+    let token = language_token(&settings.workshop_language)?;
+    let page = scrape_page(id, token, settings.proxy_url().as_deref())?;
+    let title = page.cn_title.filter(|t| !t.trim().is_empty())?;
+    Some((title, page.preview_url))
 }
 
 /* ---------------- 工坊浏览（QueryFiles） ---------------- */

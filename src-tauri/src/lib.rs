@@ -165,13 +165,16 @@ pub fn run_with(initial: Option<String>) {
                 });
             }
             if let Some(link) = initial {
-                match deeplink::handle(&handle, &link) {
+                // 别在 setup 里同步跑：这时候事件循环还没转起来，窗口画不出来，
+                // 冷启动点「用 SafeRoom 下载」会先干等解析的几秒。解析完的提示
+                // 存在 PENDING 里，前端挂载后自己会取走，早跑晚跑都不会丢。
+                std::thread::spawn(move || match deeplink::handle(&handle, &link) {
                     Ok(notice) => logs::info(
                         "deeplink",
                         format!("启动参数里的深链已入队: 工坊 {}", notice.workshop_id),
                     ),
                     Err(e) => logs::warn("deeplink", format!("启动参数里的深链处理失败: {e}")),
-                }
+                });
             }
             Ok(())
         })
