@@ -3468,7 +3468,8 @@ pub fn list_reorder(
 /// 删除某个 MOD。
 ///
 /// 文件丢进**系统回收站**（可恢复），同时清掉：启停状态（`addonlist.txt` / `.saferoom/state.json`）、
-/// 加载顺序（`.saferoom/order.json`）、所有清单里的引用。返回删除后的最新 MOD 列表。
+/// 加载顺序（`.saferoom/order.json`）、合集归属。**清单不动** —— 清单是用户自己
+/// 排的「这一套一起进游戏」的配置，删个文件不代表想改它。返回删除后的最新 MOD 列表。
 #[tauri::command]
 pub fn mod_delete(
     state: State<'_, AppState>,
@@ -3515,13 +3516,10 @@ pub fn mod_delete(
     // 加载它，用户再也看不到、也关不掉，只能去 addons 目录里手动找。
     library_toggle::detach(&settings, &ctx, std::slice::from_ref(&file_name));
 
-    // 第四步：从所有清单里摘掉这个文件的引用
-    let mut lists = lists::ListStore::load(&ctx.mods_dir);
-    let touched = lists.remove_mod_everywhere(&file_name);
-    lists.save()?;
-
-    // 第五步：把它从合集里摘掉。分包地图少了某一 Part 整个合集已经不完整了，但合集本身
-    // 只要还有别的成员就留着——用户自己决定是补下那个文件还是解散（全摘空才自动解散）
+    // 第四步：清单**不动**。删 MOD 只动库，不替用户改清单——清单是「这一套要
+    // 一起进游戏」的配置，少一个文件由用户在清单页自己看着办。真正应用清单时
+    // 找不到的文件会自动跳过（`list_apply_push` 里的 missing），不会报错。
+    // 合集归属照旧要摘：合集是库内结构，成员没了还挂着只会变成多余的占位。
     let mut groups = groups::GroupStore::load(&ctx.mods_dir);
     groups.forget(&file_name);
     if let Err(e) = groups.save() {
@@ -3530,15 +3528,7 @@ pub fn mod_delete(
 
     logs::cmd(
         "mods",
-        format!(
-            "删除 MOD {}（已移入回收站{}）",
-            file_name,
-            if touched > 0 {
-                format!("，从 {touched} 个清单移除引用")
-            } else {
-                String::new()
-            }
-        ),
+        format!("删除 MOD {file_name}（已移入回收站，清单未改动）"),
     );
 
     let (mut mods, _) = scan_library(&ctx);
@@ -3565,8 +3555,8 @@ pub struct DeleteManyResult {
 /// 二次确认）；为假时和单个删除一样丢进系统回收站。
 ///
 /// 删不掉的（文件被别的程序占着、路径不合法）收集进 `failed` 里，**不回滚整批**：
-/// 勾了 20 个，删掉 19 个也比一个都不动强。元数据（启停状态 / order.json / 清单 /
-/// 文件夹 / 合集归属）最后统一收尾一次，不用每个文件都落一遍盘。
+/// 勾了 20 个，删掉 19 个也比一个都不动强。元数据（启停状态 / order.json /
+/// 合集归属）最后统一收尾一次，不用每个文件都落一遍盘。清单不动。
 #[tauri::command]
 pub fn mod_delete_many(
     state: State<'_, AppState>,
@@ -3632,16 +3622,14 @@ pub fn mod_delete_many(
         }
 
         let mut order = ctx.order_store();
-        let mut lists = lists::ListStore::load(&ctx.mods_dir);
         let mut groups = groups::GroupStore::load(&ctx.mods_dir);
-        let mut touched = 0usize;
         for file in &deleted {
             order.remove(file);
-            touched += lists.remove_mod_everywhere(file);
             groups.forget(file);
         }
         order.save()?;
-        lists.save()?;
+        // 清单不动：批量删除也只清库内结构，清单里的引用留给用户自己处理
+        // （应用清单时找不到的文件会自动跳过，见 `list_apply_push`）
         if let Err(e) = groups.save() {
             logs::warn("groups", format!("批量删除后清理合集归属失败：{e}"));
         }
@@ -3652,15 +3640,10 @@ pub fn mod_delete_many(
         logs::cmd(
             "mods",
             format!(
-                "批量删除 {} 个 MOD（{}，{} 个失败{}）",
+                "批量删除 {} 个 MOD（{}，{} 个失败，清单未改动）",
                 deleted.len(),
                 if permanent { "彻底删除" } else { "已移入回收站" },
-                failed.len(),
-                if touched > 0 {
-                    format!("，从 {touched} 个清单移除引用")
-                } else {
-                    String::new()
-                }
+                failed.len()
             ),
         );
     }

@@ -283,22 +283,6 @@ impl ListStore {
         self.data.lists[index].updated_at = now_millis();
         Ok(())
     }
-
-    /// 把某个文件从**所有**清单里摘掉（删除 MOD 时调用），返回受影响的清单数。
-    pub fn remove_mod_everywhere(&mut self, file: &str) -> usize {
-        let target = key(file);
-        let mut touched = 0usize;
-        let at = now_millis();
-        for list in &mut self.data.lists {
-            let before = list.mods.len();
-            list.mods.retain(|m| key(&m.file) != target);
-            if list.mods.len() != before {
-                list.updated_at = at;
-                touched += 1;
-            }
-        }
-        touched
-    }
 }
 
 /// 去掉空文件名、按文件名去重，保持首次出现的顺序。
@@ -507,24 +491,6 @@ mod tests {
             .map(|m| m.file.clone())
             .collect();
         assert_eq!(files, vec!["b.vpk", "a.vpk", "c.vpk"]);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn remove_mod_everywhere_touches_all_lists() {
-        let dir = temp_dir("everywhere");
-        let mut store = ListStore::load(&dir);
-        let one = store.create("一").unwrap();
-        let two = store.create("二").unwrap();
-        store.add_mods(&one.id, vec![item("a.vpk", "A"), item("b.vpk", "B")]).unwrap();
-        store.add_mods(&two.id, vec![item("A.vpk", "A")]).unwrap();
-
-        assert_eq!(store.remove_mod_everywhere("a.vpk"), 2);
-        assert_eq!(store.get(&one.id).unwrap().mods.len(), 1);
-        assert!(store.get(&two.id).unwrap().mods.is_empty());
-        // 再删一次没有命中的
-        assert_eq!(store.remove_mod_everywhere("a.vpk"), 0);
 
         std::fs::remove_dir_all(&dir).ok();
     }

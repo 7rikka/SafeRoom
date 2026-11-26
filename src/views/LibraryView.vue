@@ -1149,7 +1149,7 @@ async function onDelete(mod: ModEntry) {
   const ok = await ask({
     title: "删除这个 MOD？",
     message: (mod.customTitle ?? mod.workshopTitle ?? mod.title).trim() || mod.fileName,
-    detail: "文件移入系统回收站（可找回），并取消启用、移出清单。",
+    detail: "文件移入系统回收站（可找回），并取消启用；清单和合集不动。",
     confirmText: "删除",
     danger: true,
   });
@@ -1181,7 +1181,7 @@ async function deleteFiles(files: string[], permanent: boolean) {
         }
       : {
           title: `删除选中的 ${n} 个 MOD？`,
-          message: "文件移入系统回收站（可找回），同时取消启用、移出清单和合集。",
+          message: "文件移入系统回收站（可找回），同时取消启用；清单不动、合集只摘成员。",
           detail: "库里的 MOD 文件可能有好几个 GB，删完记得清空回收站才真正腾出空间。",
           confirmText: "移入回收站",
           danger: true,
