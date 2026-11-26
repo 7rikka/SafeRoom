@@ -363,7 +363,9 @@ pub struct EnqueueResult {
 
 /// 标题还是深链刚入队时的占位（`工坊物品 123`），没拿到真名。
 fn is_placeholder_title(title: &str) -> bool {
-    title.trim().starts_with("工坊物品 ")
+    let t = title.trim();
+    // 「工坊合集 x」是合集的占位名（先入队、子项后台解析），真名到了要顶掉它
+    t.starts_with("工坊物品 ") || t.starts_with("工坊合集 ")
 }
 
 /// 磁盘上的下载记录：就一张任务表，顺序即入队顺序。
@@ -1365,7 +1367,142 @@ pub fn enqueue_group(
         });
     }
 
-    let children: Vec<DownloadItem> = items
+    let mut parent = DownloadTask::new_group(
+        name,
+        collection_id,
+        &ctx.entry.id,
+        &ctx.entry.name,
+        Vec::new(),
+    );
+    // 合集封面挂在合集任务上：下载列表里认得出是哪个合集，建合集时也顺手带过去
+    parent.thumb = cover
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let proxy = egress_now(&settings);
+    Ok(launch_group(app, parent, &ctx.mods_dir, proxy, items))
+}
+
+/// 先占位：合集还没解析出来，队列里先躺一条「工坊合集 <id> 正在解析」。
+///
+/// 浏览器里点「下载合集」时最怕的是「点了没反应」：解析要发两条跨境请求
+/// （合集子项 + 一份详情，实测 1–2 秒，冷启动更久），这段时间列表里什么都不长。
+/// 单件的 `quick_add` 一直是「先建一条 `工坊物品 <id>` 再去解析」，合集照同一套来：
+/// 先把壳放进去，子项和真名由 [`fill_group`] 补。
+pub fn enqueue_group_placeholder(
+    app: &AppHandle,
+    collection_id: &str,
+    library_id: Option<&str>,
+) -> AppResult<EnqueueResult> {
+    let state = app.state::<AppState>();
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id)?;
+    ensure_folder(&ctx)?;
+
+    let placeholder = format!("工坊合集 {collection_id}");
+    // 同一个合集还在解析 / 还在下：别再放第二个壳。
+    // 有 collection_id 时按 id 认，占位名只是给人看的。
+    if let Some(existing) =
+        state
+            .downloads
+            .find_active_group(&ctx.entry.id, Some(collection_id), &placeholder)
+    {
+        return Ok(EnqueueResult {
+            task: existing,
+            created: false,
+        });
+    }
+
+    let mut parent = DownloadTask::new_group(
+        &placeholder,
+        Some(collection_id),
+        &ctx.entry.id,
+        &ctx.entry.name,
+        Vec::new(),
+    );
+    // 一条请求都还没发，先告诉用户「在解析」——不是卡住
+    parent.message = "正在解析合集子项…".to_string();
+    parent.proxy = egress_now(&settings);
+    state.downloads.push_child(parent.clone());
+    emit_task(app, &parent);
+    Ok(EnqueueResult {
+        task: parent,
+        created: true,
+    })
+}
+
+/// 解析完了：把占位那条壳补成真的（改名 / 封面 / 子项），然后派子任务。
+///
+/// 返回 `false` 表示这条壳已经不需要填了（用户中途取消、或已经被上一次解析填过），
+/// 调用方据此决定要不要再补中文标题。
+pub fn fill_group(
+    app: &AppHandle,
+    key: &str,
+    name: &str,
+    cover: Option<&str>,
+    items: Vec<GroupItem>,
+) -> AppResult<bool> {
+    let state = app.state::<AppState>();
+    let Some(mut parent) = state.downloads.get(key) else {
+        return Ok(false);
+    };
+    // 只填还空着的占位：取消之后壳已经不在「grouping」，再塞子任务会变成
+    // 「列表里已取消、后台还在下」那种错位。
+    if parent.status != "grouping" || !parent.items.is_empty() {
+        return Ok(false);
+    }
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, Some(parent.library_id.as_str()))?;
+    ensure_folder(&ctx)?;
+
+    parent.title = name.to_string();
+    parent.group_name = Some(name.to_string());
+    if let Some(url) = cover.map(str::trim).filter(|s| !s.is_empty()) {
+        parent.thumb = Some(url.to_string());
+    }
+    let proxy = egress_now(&settings);
+    launch_group(app, parent, &ctx.mods_dir, proxy, items);
+    Ok(true)
+}
+
+/// 占位那条没能变成真合集（不是合集 / 空合集 / 网络挂了）：标成出错，
+/// 别让它在队列里永远「正在解析」，也别静默消失——用户会以为哪都没发生。
+pub fn fail_group(app: &AppHandle, key: &str, message: &str) {
+    let state = app.state::<AppState>();
+    let updated = state.downloads.update(key, |task| {
+        if task.status != "grouping" {
+            return;
+        }
+        task.status = "error".to_string();
+        task.message = message.to_string();
+        task.error = Some(message.to_string());
+        task.finished_at = Some(crate::l4d2::addons::now_millis());
+    });
+    if let Some(task) = updated {
+        emit_task(app, &task);
+    }
+}
+
+/// 按当前设置给任务预标一次出口（代理 / 优选 / 直连）。
+fn egress_now(settings: &crate::settings::Settings) -> Option<String> {
+    workshop::download_proxy(settings).map(|p| workshop::mask_proxy(&p))
+}
+/// 把合集壳补上子项、拆出子任务、推进队列。
+///
+/// `enqueue_group`（解析完了才入队）和 `fill_group`（先占位后补）都走这里，
+/// 免得两条路径的子任务命名 / 「库里已有就跳过」的判定各写一遍、慢慢走偏。
+fn launch_group(
+    app: &AppHandle,
+    mut parent: DownloadTask,
+    mods_dir: &std::path::Path,
+    proxy: Option<String>,
+    items: Vec<GroupItem>,
+) -> EnqueueResult {
+    let state = app.state::<AppState>();
+    let parent_key = parent.key.clone();
+    let library_id = parent.library_id.clone();
+    let library_name = parent.library_name.clone();
+
+    parent.items = items
         .iter()
         .map(|item| DownloadItem {
             workshop_id: item.workshop_id.clone(),
@@ -1377,24 +1514,20 @@ pub fn enqueue_group(
             task_key: None,
         })
         .collect();
-
-    let mut parent = DownloadTask::new_group(&name, collection_id, &ctx.entry.id, &ctx.entry.name, children);
+    parent.bytes_total = items.iter().map(|i| i.bytes_total).sum();
+    parent.status = "grouping".to_string();
+    parent.message = "准备下载…".to_string();
     // 合集壳和每个子项入队时都按当前设置标一次出口：展开「看每个文件」时每行
     // 都该跟单件下载一样，一眼看出走的是代理还是直连。开跑后子任务自己会覆盖成
     // 实际用的那条路，壳再跟着最近一个子任务镜像。
-    let egress = workshop::download_proxy(&settings).map(|p| workshop::mask_proxy(&p));
-    parent.proxy = egress.clone();
-    // 合集封面挂在合集任务上：下载列表里认得出是哪个合集，建合集时也顺手带过去
-    parent.thumb = cover
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    parent.proxy = proxy.clone();
 
     // 子任务：顺序入队，key 带上父任务前后缀，保证同一个物品在同一组里不撞。
     // 库里已经有完整一份的直接标完成——合集下载是用来补缺的，不是整个合集重下。
     let mut children_tasks = Vec::with_capacity(items.len());
     let mut reused = 0;
     for (index, item) in items.iter().enumerate() {
-        if let Some(existing) = existing_download_file(&ctx.mods_dir, &item.workshop_id, item.bytes_total) {
+        if let Some(existing) = existing_download_file(mods_dir, &item.workshop_id, item.bytes_total) {
             if let Some(slot) = parent.items.get_mut(index) {
                 slot.status = "done".to_string();
                 // 文件名要留下来：合集成员里得包含这些「库里已有」的
@@ -1403,13 +1536,13 @@ pub fn enqueue_group(
             }
             continue;
         }
-        let mut child = DownloadTask::new(&item.workshop_id, &ctx.entry.id, &ctx.entry.name);
-        child.key = format!("{}-p{index}", parent.key);
+        let mut child = DownloadTask::new(&item.workshop_id, &library_id, &library_name);
+        child.key = format!("{parent_key}-p{index}");
         child.title = item.title.clone();
         child.thumb = item.thumb.clone();
         child.bytes_total = item.bytes_total;
-        child.parent = Some(parent.key.clone());
-        child.proxy = egress.clone();
+        child.parent = Some(parent_key.clone());
+        child.proxy = proxy.clone();
         children_tasks.push((index, child));
     }
     for (index, child) in &children_tasks {
@@ -1420,7 +1553,10 @@ pub fn enqueue_group(
     if reused > 0 {
         crate::logs::info(
             "download",
-            format!("合集「{name}」里有 {reused} 个文件库里已有，跳过下载"),
+            format!(
+                "合集「{}」里有 {reused} 个文件库里已有，跳过下载",
+                parent.title
+            ),
         );
     }
 
@@ -1437,10 +1573,10 @@ pub fn enqueue_group(
         // 前端收到 done 就重扫，那一屏才带得上合集。
         create_group_from_download(app, &parent, &[]);
         emit_task(app, &parent);
-        return Ok(EnqueueResult {
+        return EnqueueResult {
             task: parent,
             created: true,
-        });
+        };
     }
 
     // 父任务先进表，前端第一眼看到的就是「一个合集任务」
@@ -1450,10 +1586,10 @@ pub fn enqueue_group(
     }
     emit_task(app, &parent);
     ensure_worker(app);
-    Ok(EnqueueResult {
+    EnqueueResult {
         task: parent,
         created: true,
-    })
+    }
 }
 
 pub fn ensure_worker(app: &AppHandle) {

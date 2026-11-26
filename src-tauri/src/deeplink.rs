@@ -375,7 +375,7 @@ fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
     let settings = app.state::<crate::state::AppState>().settings().ok();
 
     match link.kind {
-        // 链接说是合集：先把「有哪些子项」问清楚就入队，中文标题 / 链接合集后台补
+        // 链接说是合集：先占位入队，再解析子项；中文标题更晚一步后台补
         LinkKind::Collection => {
             let Some(settings) = settings else {
                 return finish(
@@ -389,27 +389,7 @@ fn accept(app: &AppHandle, link: &DeepLink) -> AppResult<DeeplinkNotice> {
                     },
                 );
             };
-            match crate::workshop::collection_for_queue(workshop_id, &settings) {
-                Ok(Some(collection)) => accept_collection(app, &collection),
-                // 链接写着 list、接口说不是合集：别把人挡在门外，按单个物品下
-                Ok(None) => {
-                    crate::logs::warn(
-                        "deeplink",
-                        format!("{workshop_id} 用了 list 链接，但接口说不是合集，按单个物品处理"),
-                    );
-                    accept_item(app, workshop_id)
-                }
-                Err(e) => finish(
-                    app,
-                    DeeplinkNotice {
-                        workshop_id: workshop_id.to_string(),
-                        ok: false,
-                        title: None,
-                        error: Some(format!("展开合集失败：{e}")),
-                        duplicate: false,
-                    },
-                ),
-            }
+            accept_collection(app, workshop_id, &settings)
         }
         // 链接说是单个物品：直接入队，不做任何探测
         LinkKind::Item => accept_item(app, workshop_id),
@@ -451,95 +431,171 @@ fn accept_item(app: &AppHandle, workshop_id: &str) -> AppResult<DeeplinkNotice> 
     finish(app, notice)
 }
 
-/// 合集深链：整包入队，队列里只多**一条合集任务**。
+/// 合集深链：**先占位，后解析**，队列里只多一条合集任务。
 ///
-/// 以前是每个子项各入一条队，界面上一堆散任务、看不出它们是一套；
-/// 分包地图漏了哪个 Part 也发现不了。现在和「下整个合集」按钮走同一条路
-/// （`downloads::enqueue_group`）：一条任务带 N 个文件，库里已有的那几件
-/// 直接标完成，只补缺的。
+/// 顺序很重要。解析要发两条跨境请求（合集子项 + 一份详情），以前是先解析完再
+/// 入队，这 1–2 秒里队列里什么都不长，用户以为没点上，接着又点一次。所以现在
+/// 第一步就把壳放进去（`工坊合集 <id>` + 「正在解析合集子项…」），解析回来再
+/// 用 `fill_group` 把名字、封面、子项补上，然后照常派子任务。
+///
+/// 解析失败 / 不是合集 / 空合集：那条壳标成出错（`fail_group`），不留在队列里
+/// 假装修行，也不静默消失——不然用户不知道刚才那一下去哪了。
 fn accept_collection(
     app: &AppHandle,
-    collection: &crate::workshop::QueueCollection,
+    workshop_id: &str,
+    settings: &crate::settings::Settings,
 ) -> AppResult<DeeplinkNotice> {
-    // 接口给的原名先顶上（多半是英文），中文名由后台那条 scrape 补
-    let name = if collection.title.trim().is_empty() {
-        format!("工坊合集 {}", collection.id)
-    } else {
-        collection.title.trim().to_string()
+    // 第一步：占位。失败（读不到库 / 建不了目录）就没得谈，直接报错
+    let placeholder = match crate::downloads::enqueue_group_placeholder(app, workshop_id, None) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            return finish(
+                app,
+                DeeplinkNotice {
+                    workshop_id: workshop_id.to_string(),
+                    ok: false,
+                    title: None,
+                    error: Some(format!("加入下载队列失败：{e}")),
+                    duplicate: false,
+                },
+            );
+        }
     };
-    if collection.items.is_empty() {
-        // 只有链接合集的壳：里面确实没东西可下，得先点进那个合集
-        let error = if collection.linked_count == 0 {
-            "这个合集里没有物品".to_string()
-        } else {
-            format!(
-                "这个合集里只有 {} 个链接合集，没有可直接下载的物品，请在应用里逐个解析",
-                collection.linked_count
-            )
-        };
+    let key = placeholder.task.key.clone();
+    if !placeholder.created {
+        // 上一次点的那条还在解析 / 还在下：不重复入队，也不重复解析
+        crate::logs::info(
+            "deeplink",
+            format!("合集 {workshop_id} 已经在队列里了（{key}），复用那条任务"),
+        );
         return finish(
             app,
             DeeplinkNotice {
-                workshop_id: collection.id.clone(),
-                ok: false,
-                title: Some(name),
-                error: Some(error),
-                duplicate: false,
+                workshop_id: workshop_id.to_string(),
+                ok: true,
+                title: Some(placeholder.task.title),
+                error: None,
+                duplicate: true,
             },
         );
     }
 
-    let count = collection.items.len();
-    let items: Vec<crate::downloads::GroupItem> = collection
-        .items
-        .iter()
-        .map(|item| crate::downloads::GroupItem {
-            workshop_id: item.id.clone(),
-            title: item.title.clone(),
-            thumb: item.preview_url.clone(),
-            bytes_total: item.bytes_total,
-        })
-        .collect();
+    // 第二步：解析子项（两条请求），回来把壳补成真的
+    match crate::workshop::collection_for_queue(workshop_id, settings) {
+        Ok(Some(collection)) => {
+            let name = if collection.title.trim().is_empty() {
+                // 接口没给名字：保持占位名，中文名后台补
+                placeholder.task.title.clone()
+            } else {
+                collection.title.trim().to_string()
+            };
+            if collection.items.is_empty() {
+                // 只有链接合集的壳：里面确实没东西可下，得先点进那个合集
+                let error = if collection.linked_count == 0 {
+                    "这个合集里没有物品".to_string()
+                } else {
+                    format!(
+                        "这个合集里只有 {} 个链接合集，没有可直接下载的物品，请在应用里逐个解析",
+                        collection.linked_count
+                    )
+                };
+                crate::downloads::fail_group(app, &key, &error);
+                return finish(
+                    app,
+                    DeeplinkNotice {
+                        workshop_id: collection.id.clone(),
+                        ok: false,
+                        title: Some(name),
+                        error: Some(error),
+                        duplicate: false,
+                    },
+                );
+            }
 
-    let notice = match crate::downloads::enqueue_group(
-        app,
-        &name,
-        Some(collection.id.as_str()),
-        None,
-        collection.preview_url.as_deref(),
-        items,
-    ) {
-        Ok(outcome) => {
-            // 队列里已经有这条了就别再补一次（重复点击很常见）
-            if outcome.created {
+            let count = collection.items.len();
+            let items: Vec<crate::downloads::GroupItem> = collection
+                .items
+                .iter()
+                .map(|item| crate::downloads::GroupItem {
+                    workshop_id: item.id.clone(),
+                    title: item.title.clone(),
+                    thumb: item.preview_url.clone(),
+                    bytes_total: item.bytes_total,
+                })
+                .collect();
+            let filled = match crate::downloads::fill_group(
+                app,
+                &key,
+                &name,
+                collection.preview_url.as_deref(),
+                items,
+            ) {
+                Ok(filled) => filled,
+                Err(e) => {
+                    crate::downloads::fail_group(app, &key, &format!("补全合集失败：{e}"));
+                    return finish(
+                        app,
+                        DeeplinkNotice {
+                            workshop_id: collection.id.clone(),
+                            ok: false,
+                            title: Some(name),
+                            error: Some(format!("补全合集失败：{e}")),
+                            duplicate: false,
+                        },
+                    );
+                }
+            };
+
+            if filled {
+                // 第三步（后台）：抓工坊网页换中文名，顺带补个更正式的封面
                 spawn_collection_title_fill(
                     app.clone(),
-                    outcome.task.key.clone(),
+                    key,
                     collection.id.clone(),
                     name.clone(),
                 );
             }
-            DeeplinkNotice {
-                workshop_id: collection.id.clone(),
-                ok: true,
-                title: Some(if outcome.created {
-                    format!("合集「{name}」已加入下载队列（{count} 个文件）")
-                } else {
-                    format!("合集「{name}」已经在下载队列里了")
-                }),
-                error: None,
-                duplicate: !outcome.created,
-            }
+            finish(
+                app,
+                DeeplinkNotice {
+                    workshop_id: collection.id.clone(),
+                    ok: true,
+                    title: Some(if filled {
+                        format!("合集「{name}」已加入下载队列（{count} 个文件）")
+                    } else {
+                        // 解析跑回来时占位那条已经被取消 / 移除了：子项不再派下去
+                        format!("合集「{name}」的占位已不在队列里，未继续下载")
+                    }),
+                    error: None,
+                    duplicate: !filled,
+                },
+            )
         }
-        Err(e) => DeeplinkNotice {
-            workshop_id: collection.id.clone(),
-            ok: false,
-            title: Some(format!("合集「{name}」")),
-            error: Some(e.to_string()),
-            duplicate: false,
-        },
-    };
-    finish(app, notice)
+        // 链接写着 list、接口说不是合集：别把人挡在门外，把占位的壳撤掉、按单件下
+        Ok(None) => {
+            crate::logs::warn(
+                "deeplink",
+                format!("{workshop_id} 用了 list 链接，但接口说不是合集，按单个物品处理"),
+            );
+            app.state::<crate::state::AppState>()
+                .downloads
+                .remove(&key);
+            accept_item(app, workshop_id)
+        }
+        Err(e) => {
+            crate::downloads::fail_group(app, &key, &format!("解析合集失败：{e}"));
+            finish(
+                app,
+                DeeplinkNotice {
+                    workshop_id: workshop_id.to_string(),
+                    ok: false,
+                    title: None,
+                    error: Some(format!("解析合集失败：{e}")),
+                    duplicate: false,
+                },
+            )
+        }
+    }
 }
 
 /// 后台把合集任务的名字换成中文（再顺手补个网页上的封面）。
