@@ -3068,6 +3068,10 @@ function openInSteam(id: string) {
 }
 
 .linked-cover {
+  /* 必须自成包含块：里面的 .thumb-fallback 是 absolute + inset:0，
+     没有这句它会一路找上去钉在整张合集卡上，铺成一层 2000px 宽的占位渐变，
+     把标题、条目列表全盖住（解析完看着像一张空白页）。 */
+  position: relative;
   flex: 0 0 auto;
   width: 56px;
   height: 56px;
