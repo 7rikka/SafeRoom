@@ -58,8 +58,8 @@ function show(next: Notice) {
 }
 
 /**
- * 提醒窗口是独立页面，启动时套过一次主题；主界面后来切了深色/浅色，
- * 这里每次弹之前再对齐一次，免得半夜弹出一张白卡片。
+ * 提醒窗口是独立页面，启动时套过一次主题；主界面后来切了深色/浅色、换了皮肤，
+ * 这里每次弹之前再对齐一次，免得半夜弹出一张白卡片、或者雾璃下弹出一张实色卡。
  */
 function syncTheme() {
   try {
@@ -68,6 +68,46 @@ function syncTheme() {
       document.documentElement.dataset.theme = saved;
       document.documentElement.style.colorScheme = saved;
     }
+    const skin = localStorage.getItem("l4d2.skin");
+    if (skin === "liubai" || skin === "wuli") {
+      document.documentElement.dataset.skin = skin;
+    }
+    const accent = localStorage.getItem("l4d2.accent");
+    if (accent) document.documentElement.dataset.accent = accent;
+  } catch {
+    /* 存储不可用时保持现状 */
+  }
+  syncCustomAccent();
+}
+
+/**
+ * 自定义配色的两个端点在 localStorage 里，靠一段动态样式落到
+ * `[data-skin="wuli"][data-accent="custom"]` 上（和主界面、托盘菜单同一套写法）。
+ * 注意不能把这两个值写成内联变量：内联权重比任何选择器都高，切回留白皮肤
+ * 时会把留白的固定色也一起改掉。
+ */
+function syncCustomAccent() {
+  try {
+    const style = document.getElementById("sr-accent-custom");
+    if (localStorage.getItem("l4d2.accent") !== "custom") {
+      style?.remove();
+      return;
+    }
+    const pair = JSON.parse(localStorage.getItem("l4d2.accentCustom") || "null") as
+      | { a?: string; b?: string }
+      | null;
+    const isHex = (v: unknown): v is string =>
+      typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v);
+    if (!pair || !isHex(pair.a) || !isHex(pair.b)) return;
+    const css = `[data-skin="wuli"][data-accent="custom"]{--accent:${pair.a};--accent-2:${pair.b}}`;
+    if (style) {
+      if (style.textContent !== css) style.textContent = css;
+      return;
+    }
+    const created = document.createElement("style");
+    created.id = "sr-accent-custom";
+    created.textContent = css;
+    document.head.appendChild(created);
   } catch {
     /* 存储不可用时保持现状 */
   }
@@ -169,7 +209,12 @@ body.notify-body {
   padding: 10px 13px;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--panel);
+  /* 这是悬在桌面上的透明小窗，卡片底下没有页面底色垫着：雾璃的 `--panel` 是
+     `.72` 的白玻璃，直接用会连桌面壁纸一起透出来（看着像半透明贴纸），
+     `backdrop-filter` 也糊不到窗口外面的东西。这里改用各皮肤的不透明面板
+     `--panel-solid`（雾璃那格掺了 accent，卡片的暖色调和主窗口一致），
+     留白没定义这一格就退回本来就是实色的 `--panel`。 */
+  background: var(--panel-solid, var(--panel));
   box-shadow: var(--shadow-md);
   cursor: pointer;
   overflow: hidden;

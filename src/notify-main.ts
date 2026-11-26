@@ -1,6 +1,11 @@
 import { createApp } from "vue";
 import NotifyHost from "./NotifyHost.vue";
 import "./styles/global.css";
+// 颜色 / 质感全在皮肤文件里（global.css 只有结构和控件），这里必须一并引入：
+// 少一个，提醒卡片的 --panel / --border / --shadow-md 全是空值，弹出来是个透明框。
+// 顺序和 main.ts 一致：留白铺底，雾璃在上。
+import "./styles/skin-liubai.css";
+import "./styles/skin-wuli.css";
 
 /**
  * 桌面提醒窗口的入口（`notify.html`）。
