@@ -261,8 +261,9 @@ async function confirmImport() {
       </div>
     </div>
 
-    <!-- 松开后的确认弹窗：勾选 + 复制/移动 -->
-    <div v-if="candidates" class="import-overlay" @click.self="close">
+    <!-- 松开后的确认弹窗：勾选 + 复制/移动。点窗口外面**不关**：这里面装的是刚拖进来的
+         一批文件，误点一下就全没了，只能重新拖一次。要关走右上角 × 或「取消」。 -->
+    <div v-if="candidates" class="import-overlay">
       <div class="import-box" role="dialog" aria-modal="true" aria-label="导入 VPK">
         <header class="import-head">
           <div class="head-text">
@@ -455,8 +456,14 @@ async function confirmImport() {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  background: var(--overlay);
-  backdrop-filter: blur(2px);
+  /* 浅色主题的 `--overlay` 只有 10% 黑，压不住底下的列表；雾璃皮肤的面板本身
+     也是 72% 白，字会直接透过来。这里单独压一层，弹窗后面只留个轮廓。 */
+  background: rgba(20, 24, 32, 0.34);
+  backdrop-filter: blur(3px);
+}
+
+:global([data-theme="dark"]) .import-overlay {
+  background: rgba(2, 4, 8, 0.62);
 }
 
 .import-box {
@@ -466,7 +473,8 @@ async function confirmImport() {
   flex-direction: column;
   padding: 16px 18px 14px;
   border-radius: 14px;
-  background: var(--panel);
+  /* 实底：`--panel` 在雾璃皮肤下是 72% 白的玻璃，文字会透出底下的列表 */
+  background: var(--panel-solid, var(--panel));
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
 }
@@ -629,7 +637,8 @@ async function confirmImport() {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--panel-2);
+  /* 吸顶那行必须是实底，否则滚上来的文件名会从它后面透出来 */
+  background: var(--panel-solid, var(--panel-2));
   border-bottom: 1px solid var(--border);
   font-size: 11px;
   color: var(--text-3);
