@@ -2334,7 +2334,69 @@ pub fn sweep_parts(state: &AppState, mods_dir: &std::path::Path, library_id: &st
             ),
         );
     }
+    // 半成品删掉之后，目录往往就空了：这些 `<id>/` 是入队时先建好的，
+    // 任务在第一条字节落地之前被取消 / 失败，就只剩一个空文件夹留在库里。
+    let empty_dirs = sweep_empty_dirs(state, mods_dir);
+    if !empty_dirs.is_empty() {
+        crate::logs::info(
+            "download",
+            format!(
+                "清理空 MOD 目录 {} 个：{}",
+                empty_dirs.len(),
+                empty_dirs.join("、")
+            ),
+        );
+    }
     report
+}
+
+/// 收掉库里「一个文件都没有」的工坊 id 目录，返回删掉的目录名。
+///
+/// 下载一开始就给每个 MOD 建好 `<mods>/<id>/`（封面、meta.json、vpk 随后陆续写进去）。
+/// 任务在写第一个字节之前被取消（网页上点了「下载合集」又反悔、排队时点了全部取消），
+/// 这个目录就空着留在库里：MOD 列表里当然看不到它，资源管理器里却是一堆
+/// 「122690674」这样的空文件夹，看着像程序在乱拉屎。
+///
+/// 三条界限，宁可不删也不误删：
+/// - 只认**纯数字**目录名（工坊 id）。用户自己建的 `MyMod` 之类一个都不碰；
+/// - 只删**真·空**目录。有 meta.json / 封面 jpg 的说明这活儿干过一半，留着；
+/// - 队列里还活着的 id 一律跳过（刚建完目录、还没开始写的那几百毫秒）。
+pub fn sweep_empty_dirs(state: &AppState, mods_dir: &std::path::Path) -> Vec<String> {
+    sweep_empty_dirs_in(mods_dir, &state.downloads.active_workshop_ids())
+}
+
+fn sweep_empty_dirs_in(mods_dir: &std::path::Path, protected: &[String]) -> Vec<String> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if protected.iter().any(|id| id == &name) {
+            continue;
+        }
+        let empty = std::fs::read_dir(&path)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            continue;
+        }
+        match std::fs::remove_dir(&path) {
+            Ok(()) => removed.push(name),
+            Err(err) => crate::logs::warn(
+                "download",
+                format!("清理空 MOD 目录失败：{}（{err}）", path.display()),
+            ),
+        }
+    }
+    removed
 }
 
 /// 库里所有 `*.part`，最多下两层：游戏库是平铺的，自建库是 `<id>/xxx.vpk.part`。
@@ -2391,6 +2453,38 @@ fn parse_size(raw: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 空目录清扫只动「纯数字 + 真·空 + 不在队列里」的那种。
+    ///
+    /// 别的地方踩过：一次取消留下了十来个 `122690674/` 这样的空文件夹，
+    /// 库里看不见、资源管理器里一堆。清扫宁可少删，也不能碰到还在下载的、
+    /// 干过一半（有 meta.json）的、以及用户自己起名的目录。
+    #[test]
+    fn empty_mod_dirs_are_swept_but_only_the_junk() {
+        let dir = std::env::temp_dir().join(format!("sr_emptydirs_{}", now_millis()));
+        std::fs::create_dir_all(dir.join("111")).unwrap();
+        // 有文件：留着
+        std::fs::create_dir_all(dir.join("222")).unwrap();
+        std::fs::write(dir.join("222").join("222.vpk"), b"vpk").unwrap();
+        // 队列里还在跑：留着
+        std::fs::create_dir_all(dir.join("333")).unwrap();
+        // 用户自己起的名字：一个都不碰
+        std::fs::create_dir_all(dir.join("MyMod")).unwrap();
+        // 干过一半（写过 meta.json）：留着
+        std::fs::create_dir_all(dir.join("444")).unwrap();
+        std::fs::write(dir.join("444").join("meta.json"), b"{}").unwrap();
+
+        let gone = sweep_empty_dirs_in(&dir, &["333".to_string()]);
+
+        assert_eq!(gone, vec!["111".to_string()]);
+        assert!(!dir.join("111").exists(), "真空目录应该被删掉");
+        assert!(dir.join("222").exists());
+        assert!(dir.join("333").exists());
+        assert!(dir.join("444").exists());
+        assert!(dir.join("MyMod").exists());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// `files` 为空的 done 记录（进度回调先写了 done、收尾更新没落盘）不能一律
     /// 当成「文件还在」——库里删掉之后工坊页会一直挂着「已完成 · 已写入」。

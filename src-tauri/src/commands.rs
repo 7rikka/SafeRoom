@@ -306,6 +306,19 @@ pub async fn mods_scan(
 ) -> AppResult<ScanResult> {
     let settings = state.settings()?;
 
+    // 扫之前先把「空目录」收掉。下载入队时就会建 `<mods>/<id>/`，任务在写第一个
+    // 字节前被取消，那个目录就空着留在库里：列表里看不见，资源管理器里却是一堆数字
+    // 文件夹。纯数字 + 真空 + 队列里没在跑，三条都满足才删（见 sweep_empty_dirs）。
+    if let Ok(ctx) = libraries::open(&settings, library_id.as_deref()) {
+        let gone = downloads::sweep_empty_dirs(&state, &ctx.mods_dir);
+        if !gone.is_empty() {
+            crate::logs::info(
+                "download",
+                format!("清理空 MOD 目录 {} 个：{}", gone.len(), gone.join("、")),
+            );
+        }
+    }
+
     let scan_result = tauri::async_runtime::spawn_blocking(move || -> AppResult<ScanResult> {
         let ctx = libraries::open(&settings, library_id.as_deref())?;
         let started = std::time::Instant::now();
