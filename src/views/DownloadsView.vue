@@ -2450,29 +2450,16 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   align-self: flex-start;
 }
 
-/* 历史卡是「已收尾」的短卡，最多三个按钮（在工坊打开 / 重试 / 移除）。
-   试过两种一行摆法都不行：
-   - 竖排：这一列有 120px 高，比「封面 + 两行字」还高，卡片被撑到 155px，
-     文字被 align-items:center 推到中间、右下角空一大条；
-   - 挤在标题行右边：窄窗口下横向要多占 ~160px，徽标被压成竖排字（「直/连」）。
-   所以让它自己占一行、贴右下角：标题和徽标拿满整行宽度，按钮也不再撑高卡片。 */
-.task.hist {
-  flex-wrap: wrap;
-  row-gap: 6px;
-}
-
+/* 历史卡（已取消 / 已完成 / 出错）最多三个按钮（在工坊打开 / 重试 / 移除），
+   和「进行中」那两枚一样**竖排贴在右上角** —— 两个区块的按钮位置要一致，
+   不然看着像两套卡片。
+   曾经试过两种一行摆法，都被否了：横排挤在标题行右边，窄窗下要多占约 160px，
+   把标题行的徽标压成竖排字（「直」「连」上下摞着）；让它独占一行贴右下角，
+   按钮又跑到卡片底部，和上面对不齐。
+   竖排的代价：3 枚按钮纵排比「封面 + 两行字」高，卡片大概撑到 130px，
+   文字块居中 —— 就这样。 */
 .task.hist .task-actions {
-  flex-direction: row;
-  align-items: center;
-  justify-content: flex-end;
   gap: 4px;
-  width: 100%;
-}
-
-/* 「看每个文件」跟在元信息后面，不用 margin-left:auto 顶到最右边——
-   那样它正好落在操作按钮旁边，看着像第四个按钮（换行后还会被挤成孤零零一个） */
-.task.hist .items-toggle {
-  margin-left: 8px;
 }
 
 .error-text {
