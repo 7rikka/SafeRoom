@@ -1788,6 +1788,24 @@ export interface ImportVerifyUpdate {
   total: number;
 }
 
+/**
+ * 真正入库（复制 / 移动）时的进度（`import://progress` 载荷）。
+ * 复制几百 MB 要十几秒，靠这条事件画进度条，别让界面只说一句「导入中…」。
+ */
+export interface ImportProgress {
+  /** 已处理字节（跨文件累计，到 `total` 就是全部搬完） */
+  done: number;
+  /** 这批文件的总体积 */
+  total: number;
+  /** 正在搬的文件名 */
+  file: string;
+  /** 第几个（1 基） */
+  index: number;
+  files: number;
+  /** copy / move */
+  mode: string;
+}
+
 /** 另存图片的结果（用户取消时整条为 null） */
 export interface SavedImage {
   path: string;

@@ -30,6 +30,7 @@ import type {
   EnqueueResult,
   GameLocation,
   GroupsFile,
+  ImportProgress,
   ImportReport,
   ImportVerifyUpdate,
   InstallMode,
@@ -519,6 +520,21 @@ export async function onImportVerify(
   if (!IS_TAURI) return () => {};
   const { listen } = await import("@tauri-apps/api/event");
   const unlisten = await listen<ImportVerifyUpdate>("import://verify", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
+ * 订阅「真正入库」的进度：复制 / 移动时按字节推，界面拿来画进度条。
+ * 返回取消订阅函数。
+ */
+export async function onImportProgress(
+  handler: (progress: ImportProgress) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ImportProgress>("import://progress", (event) => {
     handler(event.payload);
   });
   return unlisten;

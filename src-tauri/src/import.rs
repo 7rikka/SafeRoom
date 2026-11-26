@@ -186,7 +186,12 @@ impl ImportMode {
 /// 把选中的文件搬进库根目录。
 ///
 /// 单个文件失败不影响其余的：拖 50 个进来，其中 1 个被占用不该让另外 49 个白等。
-pub fn import_into(paths: &[String], mode: ImportMode, mods_dir: &Path) -> ImportReport {
+pub fn import_into(
+    paths: &[String],
+    mode: ImportMode,
+    mods_dir: &Path,
+    meter: &mut ImportMeter<'_>,
+) -> ImportReport {
     let mut report = ImportReport {
         mode: mode.as_str().to_string(),
         ..ImportReport::default()
@@ -202,18 +207,25 @@ pub fn import_into(paths: &[String], mode: ImportMode, mods_dir: &Path) -> Impor
             .and_then(|s| s.to_str())
             .unwrap_or(raw.as_str())
             .to_string();
+        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+        // 靠不住的（不是文件 / 不是 vpk / 已经在库里）也要占一格进度，
+        // 否则 10 个里 4 个被跳过时，进度条永远停在 60%
+        meter.begin(&label, size);
 
         if !src.is_file() {
             report.skipped.push(format!("{label}（源文件不存在）"));
+            meter.complete_file();
             continue;
         }
         if !is_vpk(&src) {
             report.skipped.push(format!("{label}（不是 vpk）"));
+            meter.complete_file();
             continue;
         }
         // 已经在库里的源文件（拖库目录自己进来）直接跳过，否则会复制出一堆副本
         if same_dir(&src, mods_dir) {
             report.skipped.push(format!("{label}（已经在这个库里）"));
+            meter.complete_file();
             continue;
         }
 
@@ -226,24 +238,171 @@ pub fn import_into(paths: &[String], mode: ImportMode, mods_dir: &Path) -> Impor
 
         match mode {
             ImportMode::Copy => {
-                if let Err(err) = std::fs::copy(&src, &target) {
+                if let Err(err) = copy_with_meter(&src, &target, meter) {
+                    let _ = std::fs::remove_file(&target);
                     report.errors.push(format!("{label}: {err}"));
+                    meter.complete_file();
                     continue;
                 }
             }
             ImportMode::Move => {
-                if let Err(err) = move_file(&src, &target) {
+                if let Err(err) = move_file(&src, &target, meter) {
+                    let _ = std::fs::remove_file(&target);
                     report.errors.push(format!("{label}: {err}"));
+                    meter.complete_file();
                     continue;
                 }
             }
         }
 
+        meter.complete_file();
         used.insert(target_name.to_ascii_lowercase());
         report.imported.push(target_name);
     }
 
     report
+}
+
+/// 入库进度事件：`{ done, total, file, index, files, mode }`，前端拿来画进度条。
+pub const PROGRESS_EVENT: &str = "import://progress";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportProgress {
+    /// 已处理字节（跨文件累计，到 `total` 就是全部搬完）
+    pub done: u64,
+    /// 这批文件的总体积
+    pub total: u64,
+    /// 正在搬的文件名
+    pub file: String,
+    /// 第几个（1 基）
+    pub index: usize,
+    pub files: usize,
+    /// copy / move
+    pub mode: String,
+}
+
+/// 入库进度表：一个 190 MB 的包复制要十几秒，以前界面上只有一句「导入中…」，
+/// 看着像卡死。这里按 1 MB 一块读、累计到 120ms 才推一次 —— 既不闷着，
+/// 也不会因为每个 4 KB 块都发事件把 WebView 的队列灌满。
+///
+/// 认成工坊物品的那几个（`adopt_workshop_items`）和平铺导入（`import_into`）
+/// 共用**同一个** meter：进度条从 0 一路走到 100%，不会中途重置。
+pub struct ImportMeter<'a> {
+    app: Option<&'a tauri::AppHandle>,
+    mode: String,
+    total: u64,
+    done: u64,
+    index: usize,
+    files: usize,
+    file: String,
+    /// 当前这个文件多大、已经搬了多少
+    file_size: u64,
+    file_done: u64,
+    last: Option<Instant>,
+}
+
+impl<'a> ImportMeter<'a> {
+    pub fn new(
+        app: Option<&'a tauri::AppHandle>,
+        mode: ImportMode,
+        total: u64,
+        files: usize,
+    ) -> Self {
+        Self {
+            app,
+            mode: mode.as_str().to_string(),
+            total,
+            done: 0,
+            index: 0,
+            files,
+            file: String::new(),
+            file_size: 0,
+            file_done: 0,
+            last: None,
+        }
+    }
+
+    /// 没有界面的时候用（单测、内部调用）：所有方法都算数，只是不发事件
+    #[cfg(test)]
+    pub fn detached(mode: ImportMode) -> Self {
+        Self::new(None, mode, 0, 0)
+    }
+
+    /// 开始搬下一个文件
+    pub fn begin(&mut self, label: &str, size: u64) {
+        self.index += 1;
+        self.file = label.to_string();
+        self.file_size = size;
+        self.file_done = 0;
+        self.emit(false);
+    }
+
+    /// 搬了 `bytes` 个字节
+    pub fn advance(&mut self, bytes: u64) {
+        self.file_done += bytes;
+        self.done += bytes;
+        self.emit(false);
+    }
+
+    /// 这个文件到此为止（复制成功、跳过、失败都算）：
+    /// 把没搬的差额补齐，进度条才不会被跳过的那几个卡在半路。
+    pub fn complete_file(&mut self) {
+        if self.file_size > self.file_done {
+            self.done += self.file_size - self.file_done;
+        }
+        self.file_done = self.file_size;
+        self.emit(true);
+    }
+
+    fn emit(&mut self, force: bool) {
+        let Some(app) = self.app else { return };
+        if !force {
+            if let Some(last) = self.last {
+                if last.elapsed() < Duration::from_millis(120) {
+                    return;
+                }
+            }
+        }
+        self.last = Some(Instant::now());
+        use tauri::Emitter;
+        let _ = app.emit(
+            PROGRESS_EVENT,
+            ImportProgress {
+                done: self.done,
+                total: self.total,
+                file: self.file.clone(),
+                index: self.index,
+                files: self.files,
+                mode: self.mode.clone(),
+            },
+        );
+    }
+}
+
+/// 按块复制，边写边报进度。`std::fs::copy` 是黑盒，几百 MB 的包复制期间
+/// 一个像素都不会动，所以只能自己读自己写。
+fn copy_with_meter(src: &Path, target: &Path, meter: &mut ImportMeter<'_>) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+
+    let mut input = std::fs::File::open(src)?;
+    let mut output = std::fs::File::create(target)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n])?;
+        meter.advance(n as u64);
+    }
+    output.flush()?;
+    drop(output);
+    // std::fs::copy 会带上权限位，自己写的这个不能少
+    if let Ok(meta) = std::fs::metadata(src) {
+        let _ = std::fs::set_permissions(target, meta.permissions());
+    }
+    Ok(())
 }
 
 /// 一个 vpk 的「体检」结论。
@@ -529,6 +688,7 @@ pub fn adopt_workshop_items(
     settings: &crate::settings::Settings,
     mods_dir: &Path,
     report: &mut ImportReport,
+    meter: &mut ImportMeter<'_>,
 ) -> Vec<String> {
     let mut rest: Vec<String> = Vec::new();
     for raw in paths.iter().take(MAX_FILES) {
@@ -540,7 +700,9 @@ pub fn adopt_workshop_items(
             .to_string();
         match verify_one(&src, settings, mods_dir) {
             Verdict::Workshop { id, item, sha1 } => {
-                match install_as_workshop(&src, &id, &item, &sha1, mode, settings, mods_dir) {
+                match install_as_workshop(
+                    &src, &id, &item, &sha1, mode, settings, mods_dir, meter,
+                ) {
                     Ok(rel) => {
                         crate::logs::info(
                             "import",
@@ -560,8 +722,19 @@ pub fn adopt_workshop_items(
                 }
             }
             Verdict::Plain { .. } => rest.push(raw.clone()),
-            Verdict::Skip { note } => report.skipped.push(note),
-            Verdict::Error { note } => report.errors.push(format!("{label}: {note}")),
+            Verdict::Skip { note } => {
+                // 不搬文件：进度条也得走完这一格
+                let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+                meter.begin(&label, size);
+                meter.complete_file();
+                report.skipped.push(note);
+            }
+            Verdict::Error { note } => {
+                let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+                meter.begin(&label, size);
+                meter.complete_file();
+                report.errors.push(format!("{label}: {note}"));
+            }
         }
     }
     rest
@@ -588,6 +761,7 @@ fn install_as_workshop(
     mode: ImportMode,
     settings: &crate::settings::Settings,
     mods_dir: &Path,
+    meter: &mut ImportMeter<'_>,
 ) -> AppResult<String> {
     use crate::l4d2::addons;
 
@@ -595,16 +769,21 @@ fn install_as_workshop(
     std::fs::create_dir_all(&dir)
         .map_err(|e| AppError::other(format!("建目录失败（{}）：{e}", dir.display())))?;
     let target = dir.join(format!("{id}.vpk"));
-    match mode {
-        ImportMode::Copy => {
-            std::fs::copy(src, &target)
-                .map_err(|e| AppError::other(format!("复制失败（{}）：{e}", target.display())))?;
-        }
-        ImportMode::Move => {
-            move_file(src, &target)
-                .map_err(|e| AppError::other(format!("移动失败（{}）：{e}", target.display())))?;
-        }
-    }
+    let label = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(id)
+        .to_string();
+    let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+    meter.begin(&label, size);
+    let moved = match mode {
+        ImportMode::Copy => copy_with_meter(src, &target, meter)
+            .map_err(|e| AppError::other(format!("复制失败（{}）：{e}", target.display()))),
+        ImportMode::Move => move_file(src, &target, meter)
+            .map_err(|e| AppError::other(format!("移动失败（{}）：{e}", target.display()))),
+    };
+    meter.complete_file();
+    moved?;
 
     // 封面：工坊缩略图存一份到 MOD 旁边，跟下载路径同一个命名（`<id>.<ext>`）
     let cover = item
@@ -634,11 +813,17 @@ fn install_as_workshop(
 }
 
 /// 优先 rename（同卷瞬间完成），跨卷时退回复制 + 删源文件。
-fn move_file(src: &Path, target: &Path) -> std::io::Result<()> {
+///
+/// 同卷改名一个字节都不用搬，但进度条得往前走：直接把这个文件记成做完。
+fn move_file(src: &Path, target: &Path, meter: &mut ImportMeter<'_>) -> std::io::Result<()> {
     match std::fs::rename(src, target) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            let size = std::fs::metadata(target).map(|m| m.len()).unwrap_or(0);
+            meter.advance(size);
+            Ok(())
+        }
         Err(_) => {
-            std::fs::copy(src, target)?;
+            copy_with_meter(src, target, meter)?;
             // 复制成功了但删不掉源文件（被占用）不算失败，文件已经进库了
             let _ = std::fs::remove_file(src);
             Ok(())
@@ -759,6 +944,7 @@ mod tests {
             &[file.to_string_lossy().to_string()],
             ImportMode::Copy,
             &lib,
+            &mut ImportMeter::detached(ImportMode::Copy),
         );
         assert_eq!(report.imported, vec!["a_1.vpk".to_string()]);
         assert!(file.exists(), "复制模式源文件必须还在");
@@ -780,6 +966,7 @@ mod tests {
             &[file.to_string_lossy().to_string()],
             ImportMode::Move,
             &lib,
+            &mut ImportMeter::detached(ImportMode::Move),
         );
         assert_eq!(report.imported, vec!["b.vpk".to_string()]);
         assert!(!file.exists(), "移动模式源文件要消失");
@@ -804,6 +991,7 @@ mod tests {
             ],
             ImportMode::Copy,
             &lib,
+            &mut ImportMeter::detached(ImportMode::Copy),
         );
         assert_eq!(report.imported.len(), 2);
         assert_ne!(report.imported[0], report.imported[1], "同名要自动改名");

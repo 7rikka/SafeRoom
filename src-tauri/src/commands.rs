@@ -3223,6 +3223,7 @@ pub fn import_verify(
 /// 真正把选中的文件搬进库根目录，并打上「本地导入」标签。
 #[tauri::command]
 pub fn import_vpks(
+    app: AppHandle,
     state: State<'_, AppState>,
     library_id: Option<String>,
     paths: Vec<String>,
@@ -3237,6 +3238,17 @@ pub fn import_vpks(
         logs::warn("import", "库里有下载任务在进行，导入仍继续（目标文件名带后缀避让）");
     }
 
+    // 复制/移动一个几百 MB 的包要十几秒，中途界面得看得见进展：总体积按选中的
+    // 文件先算好，进度条从 0 走到 100%（认成工坊物品的和平铺导入共用这一个 meter）。
+    let total_bytes: u64 = paths
+        .iter()
+        .take(import::MAX_FILES)
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    let files = paths.len().min(import::MAX_FILES);
+    let mut meter = import::ImportMeter::new(Some(&app), picking, total_bytes, files);
+
     // 文件名就是工坊 id 的（`3606059466.vpk`）先按工坊物品认一遍：
     // 拿 id 去问接口、算本地 sha1 和直链指纹比，对上了就以工坊 MOD 的身份入库
     // （文件夹 + 封面 + meta.json 一次补齐，不用重下）。没对上的照旧平铺导入。
@@ -3249,9 +3261,16 @@ pub fn import_vpks(
         // 那边不做工坊识别，照旧平铺导入。
         paths.clone()
     } else {
-        import::adopt_workshop_items(&paths, picking, &settings, &ctx.mods_dir, &mut report)
+        import::adopt_workshop_items(
+            &paths,
+            picking,
+            &settings,
+            &ctx.mods_dir,
+            &mut report,
+            &mut meter,
+        )
     };
-    let flat = import::import_into(&rest, picking, &ctx.mods_dir);
+    let flat = import::import_into(&rest, picking, &ctx.mods_dir, &mut meter);
     report.imported.extend(flat.imported);
     report.skipped.extend(flat.skipped);
     report.errors.extend(flat.errors);

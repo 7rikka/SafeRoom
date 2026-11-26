@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { api, IS_TAURI, onImportVerify, toMessage } from "@/api";
+import { api, IS_TAURI, onImportProgress, onImportVerify, toMessage } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import type { DroppedFile, ImportVerifyUpdate } from "@/types";
@@ -44,7 +44,26 @@ const verifying = ref(false);
 /** 本轮核对涉及哪些路径：上一批的迟到事件直接丢掉 */
 let verifyPaths = new Set<string>();
 let unlistenVerify: (() => void) | null = null;
+/** 核对期间的兜底计时器：后端线程万一中途没了，别把「入库」永久禁在这儿 */
 let verifyGuard: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * 真正入库（复制 / 移动）的进度。
+ *
+ * 一个 190 MB 的包从 C: 复制到 D: 要十几秒，以前界面只有一句「导入中…」，
+ * 和后端在干嘛完全看不出来。后端按 1 MB 一块读、每 120ms 推一次字节数，
+ * 这里画条进度条 + 正在搬的文件名。
+ */
+const importDone = ref(0);
+const importTotal = ref(0);
+const importFile = ref("");
+let unlistenProgress: (() => void) | null = null;
+
+const importPercent = computed(() =>
+  importTotal.value
+    ? Math.min(100, Math.round((importDone.value / importTotal.value) * 100))
+    : 0,
+);
 
 let unlisten: (() => void) | null = null;
 
@@ -111,6 +130,15 @@ onMounted(async () => {
     // 事件订阅不上就退化成「不显示核对进度」，不挡导入
   }
   try {
+    unlistenProgress = await onImportProgress((p) => {
+      importDone.value = p.done;
+      importTotal.value = p.total;
+      importFile.value = p.file;
+    });
+  } catch {
+    // 同上：没有进度条也还能导入
+  }
+  try {
     unlisten = await getCurrentWebview().onDragDropEvent(async (event) => {
       const payload = event.payload;
       if (payload.type === "enter" || payload.type === "over") {
@@ -136,6 +164,8 @@ onBeforeUnmount(() => {
   unlisten = null;
   unlistenVerify?.();
   unlistenVerify = null;
+  unlistenProgress?.();
+  unlistenProgress = null;
   if (verifyGuard) {
     clearTimeout(verifyGuard);
     verifyGuard = null;
@@ -206,6 +236,9 @@ function close() {
   verdicts.value = new Map();
   verifyDone.value = 0;
   verifyTotal.value = 0;
+  importDone.value = 0;
+  importTotal.value = 0;
+  importFile.value = "";
   finishVerify();
 }
 
@@ -213,6 +246,10 @@ async function confirmImport() {
   const list = pickedFiles.value;
   if (!list.length || busy.value) return;
   busy.value = true;
+  // 上一轮的进度别残留：后端第一条事件到之前先显示 0%
+  importDone.value = 0;
+  importTotal.value = list.reduce((sum, f) => sum + f.size, 0);
+  importFile.value = list[0]?.fileName ?? "";
   try {
     const report = await api.importVpks(
       activeLibrary.value?.id,
@@ -349,6 +386,20 @@ async function confirmImport() {
           </p>
         </div>
 
+        <!-- 真正入库的进度：复制 / 移动大包要十几秒，光转「导入中…」像卡死 -->
+        <div v-if="busy && importTotal" class="import-strip">
+          <div class="verify-line">
+            <span class="verify-dot" aria-hidden="true"></span>
+            <span>
+              {{ mode === "move" ? "正在移动到库" : "正在复制到库" }} {{ importPercent }}%
+            </span>
+            <span class="import-file" :title="importFile">{{ importFile }}</span>
+          </div>
+          <div class="verify-bar">
+            <i :style="{ width: `${Math.max(importPercent, 2)}%` }"></i>
+          </div>
+        </div>
+
         <footer class="import-foot">
           <span class="faint">
             已选 {{ pickedFiles.length }} 个 · {{ formatBytes(pickedBytes) }}
@@ -363,7 +414,9 @@ async function confirmImport() {
               <Icon :name="mode === 'move' ? 'import' : 'copy'" :size="14" />
               {{
                 busy
-                  ? "导入中…"
+                  ? importTotal
+                    ? `导入中 ${importPercent}%`
+                    : "导入中…"
                   : verifying
                     ? `核对中 ${verifyDone}/${verifyTotal}…`
                     : mode === "move"
@@ -612,6 +665,22 @@ async function confirmImport() {
   50% {
     opacity: 0.45;
   }
+}
+
+/* 入库进度：和核对那条同一个长相，位置贴在按钮上方 */
+.import-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.import-file {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
 }
 
 .import-list {
