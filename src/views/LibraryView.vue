@@ -509,10 +509,15 @@ async function updateOne(row: ModUpdate) {
   }
 }
 
-/** 合集右键菜单：展开、校验全部子项、加入清单、重命名、解散 */
+/** 合集右键菜单：展开、校验全部子项、加入清单、重命名、删除选中、解散 */
 function openGroupMenu(group: ModGroup, event: MouseEvent) {
   event.preventDefault();
   const members = groupMembers.value[group.id] ?? [];
+  // 「删除选中」动的是文件，跟工具栏那枚一致：勾了谁就删谁；一个都没勾时
+  // 把右键的这个合集的成员当作目标（成员已经不在盘上的不列进来，删了只会报错）
+  const filesToDelete = selected.value.length
+    ? [...selected.value]
+    : members.map((m) => m.fileName);
   const items: ContextMenuItem[] = [
     {
       key: "g-toggle",
@@ -539,10 +544,22 @@ function openGroupMenu(group: ModGroup, event: MouseEvent) {
     { key: "g-d1", divider: true, label: "" },
     { key: "g-rename", label: "重命名", icon: "pencil", action: () => void onRenameGroup(group) },
     {
-      key: "g-delete",
-      label: "解散合集",
+      // 和工具栏那枚「删除选中」同一套：勾中了就删勾中的（可能跨合集、跨单个 MOD），
+      // 一个都没勾时退化成删这个合集的成员 —— 否则右键点开它什么也不会发生，
+      // 看着像坏掉了。二级菜单、确认框、回收站/彻底删除的文案都和 MOD 行上那枚
+      // 「删除 ▸」一模一样（同一个 `deleteMenuItems`）；灭红是因为它真删文件。
+      key: "g-del-files",
+      label: filesToDelete.length ? `删除选中（${filesToDelete.length} 个）` : "删除选中",
       icon: "trash",
       danger: true,
+      disabled: !filesToDelete.length,
+      children: deleteMenuItems(filesToDelete),
+    },
+    {
+      // 解散只是取消「它们是一套」的记录，一个文件都不动，所以不标红
+      key: "g-delete",
+      label: "解散合集",
+      icon: "x",
       action: () => void onDeleteGroup(group),
     },
   ];
@@ -1188,6 +1205,32 @@ async function deleteFiles(files: string[], permanent: boolean) {
   }
 }
 
+/**
+ * 「删除」那两档的菜单项：移入回收站 / 彻底删除。
+ *
+ * 工具栏的「删除选中」和合集右键里的「删除选中」必须完全一样 —— 两处各写一遍
+ * 迟早会分叉（一边加了提示、另一边忘了），所以只留这一份。
+ */
+function deleteMenuItems(files: string[]): ContextMenuItem[] {
+  return [
+    {
+      key: "del-trash",
+      label: `移入回收站（${files.length} 个）`,
+      hint: "可找回",
+      icon: "trash",
+      action: () => void deleteFiles(files, false),
+    },
+    {
+      key: "del-forever",
+      label: `彻底删除（${files.length} 个）`,
+      hint: "不可恢复",
+      icon: "trash",
+      danger: true,
+      action: () => void deleteFiles(files, true),
+    },
+  ];
+}
+
 /** 工具栏「删除选中」：先选回收站还是彻底删除，选择落在按钮下方 */
 function openBatchDelete(event: MouseEvent) {
   const files = [...selected.value];
@@ -1196,23 +1239,7 @@ function openBatchDelete(event: MouseEvent) {
   menu.value = {
     x: rect.left,
     y: rect.bottom + 6,
-    items: [
-      {
-        key: "del-trash",
-        label: `移入回收站（${files.length} 个）`,
-        hint: "可找回",
-        icon: "trash",
-        action: () => void deleteFiles(files, false),
-      },
-      {
-        key: "del-forever",
-        label: `彻底删除（${files.length} 个）`,
-        hint: "不可恢复",
-        icon: "trash",
-        danger: true,
-        action: () => void deleteFiles(files, true),
-      },
-    ],
+    items: deleteMenuItems(files),
   };
 }
 </script>
