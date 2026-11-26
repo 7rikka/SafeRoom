@@ -78,7 +78,8 @@ function finishVerify() {
 function applyVerify(update: ImportVerifyUpdate) {
   if (!verifyPaths.has(update.path)) return;
   verifyTotal.value = update.total;
-  verifyDone.value = update.done;
+  // 多线程核对的完成顺序是乱的，进度只许往前 —— 否则条子会来回跳
+  verifyDone.value = Math.max(verifyDone.value, update.done);
   if (update.verdict === "checking") return;
   verdicts.value.set(update.path, update);
   if (update.done >= update.total) finishVerify();
@@ -184,8 +185,6 @@ const recognizedCount = computed(
 const verifyPercent = computed(() =>
   verifyTotal.value ? Math.round((verifyDone.value / verifyTotal.value) * 100) : 0,
 );
-/** 「正在核对第几个」：开头前一个文件都没核完时显示 1，别显示 0 */
-const verifyCurrent = computed(() => Math.min(verifyDone.value + 1, verifyTotal.value));
 
 /** 行尾那枚小徽标：核对中 / 工坊物品 / 本地文件 / 库里已有 / 核对失败 */
 function badgeOf(file: DroppedFile): { cls: string; text: string; tip: string } {
@@ -316,7 +315,7 @@ async function confirmImport() {
         <div v-if="verifyTotal" class="verify-strip">
           <div class="verify-line">
             <span v-if="verifying" class="verify-dot" aria-hidden="true"></span>
-            <span v-if="verifying">正在核对 {{ verifyCurrent }} / {{ verifyTotal }}</span>
+            <span v-if="verifying">正在核对 {{ verifyDone }} / {{ verifyTotal }}</span>
             <span v-else class="verify-done">
               核对完成 · {{ verifyTotal }} 个文件<template v-if="recognizedCount"
                 >，<b>{{ recognizedCount }}</b> 个认出工坊物品</template

@@ -637,6 +637,16 @@ fn update_of(raw: &str, verdict: &Verdict, done: usize, total: usize) -> VerifyU
     }
 }
 
+/// 同时核对几个文件。
+///
+/// 串行核对时，每个像工坊 id 的文件都要排队等：问一次接口（跨境 TLS + JSON，
+/// 几百毫秒到两秒）→ 读盘算 sha1（几百 MB 的包要一两秒）。拖 7 个进来就是十几秒，
+/// 期间用户只能盯着「核对中」。这些活儿彼此独立，开几个线程一起干就行。
+///
+/// 4 个是拍出来的：再多 sha1 会把磁盘读满、接口也容易被限流，
+/// 而 4 个线程已经能把 7 个文件的耗时压到「最慢那两个」的量级。
+const VERIFY_WORKERS: usize = 4;
+
 /// 拖进来就开核对：逐个问接口 + 比指纹，进度通过 [`VERIFY_EVENT`] 推给界面。
 ///
 /// 放后台线程里跑，界面该弹弹窗该勾勾选，不会被这串网络 + 读盘卡住。
@@ -647,23 +657,42 @@ pub fn verify_in_background(
     mods_dir: PathBuf,
 ) {
     std::thread::spawn(move || {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let total = paths.len();
-        for (index, raw) in paths.iter().enumerate() {
-            emit_update(
-                &app,
-                VerifyUpdate {
-                    path: raw.clone(),
-                    verdict: "checking".into(),
-                    workshop_id: None,
-                    title: None,
-                    note: None,
-                    done: index,
-                    total,
-                },
-            );
-            let verdict = verify_one(Path::new(raw), &settings, &mods_dir);
-            emit_update(&app, update_of(raw, &verdict, index + 1, total));
+        if total == 0 {
+            return;
         }
+        let next = AtomicUsize::new(0);
+        let done = AtomicUsize::new(0);
+        let workers = VERIFY_WORKERS.min(total);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= total {
+                        break;
+                    }
+                    let raw = &paths[index];
+                    emit_update(
+                        &app,
+                        VerifyUpdate {
+                            path: raw.clone(),
+                            verdict: "checking".into(),
+                            workshop_id: None,
+                            title: None,
+                            note: None,
+                            // 并行下这个数只是「此刻已完成的」，界面只用它推进度
+                            done: done.load(Ordering::Relaxed),
+                            total,
+                        },
+                    );
+                    let verdict = verify_one(Path::new(raw), &settings, &mods_dir);
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    emit_update(&app, update_of(raw, &verdict, finished, total));
+                });
+            }
+        });
     });
 }
 
