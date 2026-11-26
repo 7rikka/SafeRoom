@@ -1288,7 +1288,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
         <article
           v-for="task in history"
           :key="task.key"
-          class="task card"
+          class="task card hist"
           :class="task.status"
         >
           <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
@@ -1817,7 +1817,15 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   display: flex;
   align-items: center;
   gap: 7px;
+  /* 窄窗口下宁可整枚徽标换到下一行，也别让它们各自缩成一列竖排字
+     （「直」「连」上下摞着那种），那比多一行难看得多 */
+  flex-wrap: wrap;
+  row-gap: 4px;
   min-width: 0;
+}
+
+.task-head > .chip {
+  flex: 0 0 auto;
 }
 
 .task-title {
@@ -2440,6 +2448,31 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   /* 钉在卡片右上角，不跟着卡片高度居中：展开文件列表、进度条出现或换行时，
      这两个按钮会一直上下漂，点了几次都点不中 */
   align-self: flex-start;
+}
+
+/* 历史卡是「已收尾」的短卡，最多三个按钮（在工坊打开 / 重试 / 移除）。
+   试过两种一行摆法都不行：
+   - 竖排：这一列有 120px 高，比「封面 + 两行字」还高，卡片被撑到 155px，
+     文字被 align-items:center 推到中间、右下角空一大条；
+   - 挤在标题行右边：窄窗口下横向要多占 ~160px，徽标被压成竖排字（「直/连」）。
+   所以让它自己占一行、贴右下角：标题和徽标拿满整行宽度，按钮也不再撑高卡片。 */
+.task.hist {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.task.hist .task-actions {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 100%;
+}
+
+/* 「看每个文件」跟在元信息后面，不用 margin-left:auto 顶到最右边——
+   那样它正好落在操作按钮旁边，看着像第四个按钮（换行后还会被挤成孤零零一个） */
+.task.hist .items-toggle {
+  margin-left: 8px;
 }
 
 .error-text {
