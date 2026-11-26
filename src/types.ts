@@ -1346,10 +1346,17 @@ export interface DownloadTask {
   source: string | null;
   /** 这条任务下载时实际用的代理；null 表示直连（游戏缓存复制也一定是 null） */
   proxy: string | null;
-  /** 这一轮下载钉住的 CDN 节点 IP（null = 按系统 DNS 解析） */
+  /** 这一轮下载钉住的 CDN 节点 IP（null = 还没钉上，按系统 DNS 解析） */
   cdnIp?: string | null;
   /** 上面那个节点的归属地（中文国家 / 地区名）；查不到就是 null，只显示 IP */
   cdnGeo?: string | null;
+  /**
+   * 这一轮是不是走「IP 优选」。
+   *
+   * 和 `cdnIp` 分开：出口切到优选后、池子还没测出节点时 `cdnIp` 是空的，
+   * 但流量确实按优选走。只看 `cdnIp` 会把这种卡片写成「直连」，看着像开关没生效。
+   */
+  cdn?: boolean;
   /** 入队时从详情页带过来的 CDN 直链（有就不必再解析一次） */
   directUrl?: string | null;
   files: string[];

@@ -61,6 +61,13 @@ pub struct DownloadTask {
     /// 数字好认。归属地只在测速缓存里，下载完缓存过期了也还能显示当时那个。
     #[serde(default)]
     pub cdn_geo: Option<String>,
+    /// 这一轮是否走「IP 优选」。
+    ///
+    /// 和 `cdn_ip` 分开：出口切到优选后、池子还没测出节点（或者连接刚好在重建），
+    /// `cdn_ip` 是空的但流量确实按优选走。只看 `cdn_ip` 的界面会把这时的卡片写成
+    /// 「直连」，用户以为开关没生效——正是这一格存在的理由。
+    #[serde(default)]
+    pub cdn: bool,
     /// 入队时从工坊详情页带过来的 CDN 直链。
     ///
     /// 详情页本来就已经解析过一次 `file_url`，下载时再调一次接口纯属白等两秒。
@@ -130,6 +137,38 @@ fn present_by_default() -> bool {
     true
 }
 
+/// 把这一拍的出口信息写进任务。
+///
+/// 只有 `downloading` 阶段带真实出口：解析、校验、缓存复制、收尾这几步上报的是
+/// `ProgressSnapshot::default()`（出口三格全空）。照着一律覆盖，文件刚下完、
+/// 一进校验就会从「节点 x.x.x.x」变回「直连」，合集壳又被镜像成直连——
+/// 卡片在「优选 / 直连」之间一秒闪好几下，看着像开关没生效。
+///
+/// 下载中仍然是**覆盖**而不是只填空：用户可能下到一半把出口从代理切成直连，
+/// 旧值留着卡片会一直挂着「代理」。
+fn apply_egress(task: &mut DownloadTask, phase: &str, snap: &ProgressSnapshot) {
+    if phase != "downloading" {
+        return;
+    }
+    task.proxy = snap.proxy.as_deref().map(crate::workshop::mask_proxy);
+    // 出口是不是优选（和有没有钉到节点无关）：切了出口的下一块就会变成新值，
+    // 界面据此决定写「IP 优选」还是「直连」。
+    task.cdn = snap.cdn;
+    // 优选节点：只在开了优选时才有值。本轮没有节点（切了代理 / 直连）就把上一轮
+    // 那个清掉，免得写着「节点 x.x.x.x」其实早就没在用了。归属地顺手带上
+    // （「节点 比利时 · 88.221.83.25」），只查本地缓存；节点换了才重查，
+    // 不必每次回调都翻一遍池子。
+    if let Some(ip) = &snap.cdn_ip {
+        if task.cdn_ip.as_deref() != Some(ip.as_str()) {
+            task.cdn_geo = crate::cdn_ip::geo_of(ip);
+        }
+        task.cdn_ip = Some(ip.clone());
+    } else if task.cdn_ip.is_some() {
+        task.cdn_ip = None;
+        task.cdn_geo = None;
+    }
+}
+
 impl DownloadTask {
     pub fn new(workshop_id: &str, library_id: &str, library_name: &str) -> Self {
         let stamp = now_millis();
@@ -152,6 +191,7 @@ impl DownloadTask {
             proxy: None,
             cdn_ip: None,
             cdn_geo: None,
+            cdn: false,
             direct_url: None,
             files: Vec::new(),
             files_present: true,
@@ -683,6 +723,7 @@ impl DownloadManager {
                 task.files.clear();
                 // 重试时代理 / 优选节点可能已经被改了，等新一轮下载再写回来
                 task.proxy = None;
+                task.cdn = false;
                 task.cdn_ip = None;
                 task.cdn_geo = None;
                 task.message = "排队中…".to_string();
@@ -1033,14 +1074,23 @@ impl DownloadManager {
         let mut tasks = self.tasks.lock().ok()?;
         let task = tasks.iter_mut().find(|t| t.key == parent_key)?;
         if task.proxy == child.proxy
+            && task.cdn == child.cdn
             && task.cdn_ip == child.cdn_ip
             && task.cdn_geo == child.cdn_geo
         {
             return None;
         }
         task.proxy = child.proxy.clone();
-        task.cdn_ip = child.cdn_ip.clone();
-        task.cdn_geo = child.cdn_geo.clone();
+        // 出口（优选 / 直连）按最后一个报上来的子任务对齐：这一格在几个子任务之间
+        // 是一致的，切换出口后它们会在同一轮里全部改成新值，卡片不会来回跳。
+        task.cdn = child.cdn;
+        // 节点只在「这个子项真的钉了」或者「这个子项不走优选了」时才写：
+        // 合集里几个文件同时在跑，刚开跑的那个还没钉节点，照着它把节点清掉
+        // 会让卡片上的「节点 x.x.x.x」一闪一闪（看起来像在直连和优选之间来回切）。
+        if child.cdn_ip.is_some() || !child.cdn {
+            task.cdn_ip = child.cdn_ip.clone();
+            task.cdn_geo = child.cdn_geo.clone();
+        }
         Some(task.clone())
     }
 
@@ -1052,17 +1102,21 @@ impl DownloadManager {
     /// 用户根本判断不出流量到底从哪出去。
     ///
     /// 顺手清掉上一轮钉的节点：这轮优选如果还生效，进度回调会把新节点填回来。
-    pub fn mark_egress(&self, key: &str, proxy: Option<&str>) -> Option<DownloadTask> {
+    pub fn mark_egress(&self, key: &str, proxy: Option<&str>, cdn: bool) -> Option<DownloadTask> {
         let mut tasks = self.tasks.lock().ok()?;
         let task = tasks.iter_mut().find(|t| t.key == key)?;
+        let proxy_changed = task.proxy.as_deref() != proxy;
         // 出口没变就当没这回事：恢复暂停的任务时出口一般不变，别把上一轮钉的节点
         // 也顺手清了，卡片会闪一下「直连」再跳回「节点」。
-        if task.proxy.as_deref() == proxy {
+        if !proxy_changed && task.cdn == cdn {
             return None;
         }
         task.proxy = proxy.map(str::to_string);
-        task.cdn_ip = None;
-        task.cdn_geo = None;
+        task.cdn = cdn;
+        if proxy_changed || !cdn {
+            task.cdn_ip = None;
+            task.cdn_geo = None;
+        }
         Some(task.clone())
     }
 
@@ -1070,7 +1124,7 @@ impl DownloadManager {
     ///
     /// 下载页切开关时立刻调一次，卡片上的「直连 / 代理」马上跟着变；真正连哪条路
     /// 仍然等到轮到它们时由 `run_task` 再读一次设置，这里只管显示。
-    pub fn refresh_pending_egress(&self, proxy: Option<&str>) -> Vec<DownloadTask> {
+    pub fn refresh_pending_egress(&self, proxy: Option<&str>, cdn: bool) -> Vec<DownloadTask> {
         let Ok(mut tasks) = self.tasks.lock() else {
             return Vec::new();
         };
@@ -1081,10 +1135,15 @@ impl DownloadManager {
             if !pending {
                 continue;
             }
-            if task.proxy.as_deref() == proxy && task.cdn_ip.is_none() && task.cdn_geo.is_none() {
+            if task.proxy.as_deref() == proxy
+                && task.cdn == cdn
+                && task.cdn_ip.is_none()
+                && task.cdn_geo.is_none()
+            {
                 continue;
             }
             task.proxy = proxy.map(str::to_string);
+            task.cdn = cdn;
             task.cdn_ip = None;
             task.cdn_geo = None;
             changed.push(task.clone());
@@ -1482,10 +1541,10 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         let settings = state.settings()?;
         // 真正开跑这一刻才定的出口：用户可能在排队期间把「直连 / 代理」拨过了，
         // 记录里那份是上一轮的，先按当前设置改写，卡片才不会挂着旧徽标。
-        if let Some(fresh) =
-            state
-                .downloads
-                .mark_egress(&task.key, workshop::download_proxy(&settings).as_deref())
+        let egress = crate::egress::get_or(&settings);
+        if let Some(fresh) = state
+            .downloads
+            .mark_egress(&task.key, egress.proxy.as_deref(), egress.cdn)
         {
             emit_task(app, &fresh);
         }
@@ -1524,23 +1583,11 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                     if !snap.chunks.is_empty() {
                         task.chunks = snap.chunks.clone();
                     }
-                    // 走 CDN 才会带上出口；游戏缓存复制那条路径一直是 None。
-                    // 按本轮快照**覆盖**（不是只填空）：用户可能在下到一半时把出口
-                    // 从代理切成直连，旧值留着卡片就会一直挂着「代理」。
-                    task.proxy = snap.proxy.as_deref().map(crate::workshop::mask_proxy);
-                    // 优选节点：只在开了优选时才有值。本轮没有节点（切了代理 / 直连）
-                    // 就把上一轮那个清掉，免得写着「节点 x.x.x.x」其实早就没在用了。
-                    // 归属地顺手带上（「节点 比利时 · 88.221.83.25」），只查本地缓存；
-                    // 节点换了才重查，同一轮里每次进度回调不必都翻一遍池子。
-                    if let Some(ip) = &snap.cdn_ip {
-                        if task.cdn_ip.as_deref() != Some(ip.as_str()) {
-                            task.cdn_geo = crate::cdn_ip::geo_of(ip);
-                        }
-                        task.cdn_ip = Some(ip.clone());
-                    } else if task.cdn_ip.is_some() {
-                        task.cdn_ip = None;
-                        task.cdn_geo = None;
-                    }
+                    // 出口字段只认「下载中」那一拍：`resolving` / `verifying` / `copying`
+                    // / `done` 上报的是 `ProgressSnapshot::default()`（出口全空），照着
+                    // 覆盖会把刚下完的文件从「节点 x.x.x.x」打回「直连」，合集壳又被
+                    // 镜像成直连——校验一跑卡片就一秒闪好几下，看着像开关没生效。
+                    apply_egress(task, &phase, &snap);
                     // 校验读的是本地盘：这时的「已校验字节」不能盖掉「已下载字节」，
                     // 否则合集任务按字节算的进度会从 100% 倒退回 0；速度也要清零，
                     // 否则卡片会一直挂着刚才那 35 MB/s，好像还在下载。
@@ -2487,7 +2534,7 @@ mod tests {
         mgr.push(running);
         mgr.push(done);
 
-        let changed = mgr.refresh_pending_egress(Some("http://new:2"));
+        let changed = mgr.refresh_pending_egress(Some("http://new:2"), false);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].key, "q");
         assert_eq!(changed[0].proxy.as_deref(), Some("http://new:2"));
@@ -2511,11 +2558,57 @@ mod tests {
         task.cdn_geo = Some("美国".to_string());
         mgr.push(task);
 
-        let fresh = mgr.mark_egress("t", None).expect("出口变了应该有更新");
+        let fresh = mgr
+            .mark_egress("t", None, false)
+            .expect("出口变了应该有更新");
         assert_eq!(fresh.proxy, None);
+        assert_eq!(fresh.cdn, false);
         assert_eq!(fresh.cdn_ip, None);
         assert_eq!(fresh.cdn_geo, None);
-        assert!(mgr.mark_egress("t", None).is_none(), "出口没变不该再推");
+        assert!(
+            mgr.mark_egress("t", None, false).is_none(),
+            "出口没变不该再推"
+        );
+        // 切成优选：cdn 标记要跟上去，界面才不会仍然写「直连」
+        let cdn = mgr
+            .mark_egress("t", None, true)
+            .expect("出口切成优选应该推更新");
+        assert!(cdn.cdn);
+        assert_eq!(cdn.cdn_ip, None, "节点等下一块真钉上了再填");
+    }
+
+    /// 校验 / 收尾上报的是默认快照（出口全空）。照着覆盖会把刚下完的文件从
+    /// 「节点 x.x.x.x」打回「直连」，合集壳再被镜像成直连——校验一跑整排标签
+    /// 一起变灰、卡片来回闪。出口是这轮下载的历史事实，不该随阶段回落。
+    #[test]
+    fn verify_and_done_keep_the_egress_of_this_round() {
+        let mut task = DownloadTask::new("555", "lib", "库");
+        task.cdn = true;
+        task.cdn_ip = Some("23.77.217.131".to_string());
+        task.cdn_geo = Some("日本".to_string());
+
+        for phase in ["verifying", "copying", "done", "resolving"] {
+            apply_egress(&mut task, phase, &ProgressSnapshot::default());
+            assert!(task.cdn, "{phase} 之后不该写成直连");
+            assert_eq!(
+                task.cdn_ip.as_deref(),
+                Some("23.77.217.131"),
+                "{phase} 之后节点不该被清掉"
+            );
+        }
+
+        // 下载中才认快照：中途切回直连要如实覆盖
+        apply_egress(
+            &mut task,
+            "downloading",
+            &ProgressSnapshot {
+                cdn: false,
+                ..Default::default()
+            },
+        );
+        assert!(!task.cdn);
+        assert_eq!(task.cdn_ip, None);
+        assert_eq!(task.cdn_geo, None);
     }
 
     #[test]

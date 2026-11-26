@@ -2222,8 +2222,10 @@ pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -
         // 重试清掉了上一轮的出口标记，这里立刻按当前设置补回去：卡片不用等到
         // worker 取到它才从「直连」跳成「代理」
         if let Ok(settings) = state.settings() {
-            let egress = workshop::download_proxy(&settings);
-            state.downloads.mark_egress(&key, egress.as_deref());
+            let egress = crate::egress::of(&settings);
+            state
+                .downloads
+                .mark_egress(&key, egress.proxy.as_deref(), egress.cdn);
         }
         // 重试的若是合集内子项，父合集任务此刻刚被拉回 grouping —— 一起广播，
         // 否则界面要等这个子任务第一次进度回调才会把它从「已完成」挪回「进行中」
@@ -2381,8 +2383,11 @@ pub fn download_proxy_set(
             "下载改为直连（不走代理）"
         },
     );
-    let egress = workshop::download_proxy(&settings);
-    for task in state.downloads.refresh_pending_egress(egress.as_deref()) {
+    let egress = crate::egress::of(&settings);
+    for task in state
+        .downloads
+        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+    {
         downloads::emit_task(&app, &task);
     }
     Ok(enabled)
@@ -2431,8 +2436,11 @@ pub fn download_egress_set(
         crate::cdn_ip::drop_pool();
     }
     // 排队 / 暂停的任务还没连网：先把卡片上的徽标改成新出口
-    let egress = workshop::download_proxy(&settings);
-    for task in state.downloads.refresh_pending_egress(egress.as_deref()) {
+    let egress = crate::egress::of(&settings);
+    for task in state
+        .downloads
+        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+    {
         downloads::emit_task(&app, &task);
     }
     Ok(mode)
@@ -2469,8 +2477,11 @@ pub fn cdn_optimize_set(
     }
     // 关掉优选后排队任务的「节点」徽标已经不作数了：清掉，让卡片落回直连 / 代理
     let settings = state.settings()?;
-    let egress = workshop::download_proxy(&settings);
-    for task in state.downloads.refresh_pending_egress(egress.as_deref()) {
+    let egress = crate::egress::of(&settings);
+    for task in state
+        .downloads
+        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+    {
         downloads::emit_task(&app, &task);
     }
     Ok(enabled)

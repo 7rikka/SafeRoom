@@ -94,14 +94,29 @@ function egressChip(task: DownloadTask): { cls: string; text: string; title: str
   // 合集壳只说「IP 优选」，不报具体节点：合集里几个文件各自钉的节点常常不是同一个，
   // 卡片上写某个 IP 反而像「全都走这个节点」。要看具体节点，展开子项那一行有。
   const isGroup = !task.parent && task.items.length > 0;
+  // 合集壳的出口按子项汇总，不信后端镜像的那一格：镜像跟着「最后一个上报的子任务」，
+  // 一个在下载、一个在收尾时卡片会来回跳。未收尾的子项优先，它们才代表「现在从哪出去」；
+  // 全部收尾了就按这一批的实际结果——走没走优选是历史事实，不该随状态回落成「直连」。
+  const groupRef: DownloadTask[] | null = (() => {
+    if (!isGroup) return null;
+    const kids = task.items
+      .map((i) => childOf(i))
+      .filter((c): c is DownloadTask => !!c);
+    if (!kids.length) return null;
+    const live = kids.filter(
+      (c) => c.status !== "done" && c.status !== "error" && c.status !== "canceled",
+    );
+    return live.length ? live : kids;
+  })();
+  const onCdn = groupRef ? groupRef.some((i) => i.cdn || i.cdnIp) : !!task.cdn || !!task.cdnIp;
+  if (isGroup && onCdn) {
+    return {
+      cls: "cdn",
+      text: "IP 优选",
+      title: `这个合集走 IP 优选：${task.items.length} 个文件各自钉在测速最快的节点上，展开可以看每个文件的节点`,
+    };
+  }
   if (task.cdnIp) {
-    if (isGroup) {
-      return {
-        cls: "cdn",
-        text: "IP 优选",
-        title: `这个合集走 IP 优选：${task.items.length} 个文件各自钉在测速最快的节点上，展开可以看每个文件的节点`,
-      };
-    }
     return {
       cls: "cdn",
       text: `节点 ${task.cdnGeo ? `${task.cdnGeo} · ` : ""}${task.cdnIp}`,
@@ -116,11 +131,15 @@ function egressChip(task: DownloadTask): { cls: string; text: string; title: str
       title: `${pending ? "轮到这条任务时会经代理下载" : "这条任务经代理下载"}：${task.proxy}`,
     };
   }
-  if (pending && egressMode.value === "cdn") {
+  // 出口已经切到优选、但这一轮还没钉上节点（池子在测速 / 连接刚重建）：
+  // 写「直连」是假话，流量确实是按优选出去的
+  if (onCdn || (pending && egressMode.value === "cdn")) {
     return {
       cls: "cdn",
       text: "IP 优选",
-      title: "轮到这条任务时钉最快的 CDN 节点（IP 优选）",
+      title: onCdn
+        ? "这条任务走 IP 优选，节点还在测速 / 刚重连，马上会显示具体 IP"
+        : "轮到这条任务时钉最快的 CDN 节点（IP 优选）",
     };
   }
   return {
@@ -378,11 +397,13 @@ function itemEgress(item: DownloadItem): { cls: string; text: string; title: str
     };
   }
   const pending = child.status === "queued" || child.status === "paused";
-  if (pending && egressMode.value === "cdn") {
+  if (child.cdn || (pending && egressMode.value === "cdn")) {
     return {
       cls: "cdn",
       text: "IP 优选",
-      title: "轮到这个文件时钉最快的 CDN 节点（IP 优选）",
+      title: child.cdn
+        ? "这个文件走 IP 优选，节点还在测速 / 刚重连，马上会显示具体 IP"
+        : "轮到这个文件时钉最快的 CDN 节点（IP 优选）",
     };
   }
   return { cls: "direct", text: "直连", title: "这个文件不走代理，直接连 Steam 下载" };
@@ -1085,7 +1106,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             <div class="task-head">
               <h3 class="task-title">{{ task.title }}</h3>
               <span
-                v-if="task.cdnIp"
+                v-if="task.cdnIp && !task.items.length"
                 class="chip cdn"
                 :title="egressChip(task).title"
               >
@@ -1282,7 +1303,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             <div class="task-head">
               <h3 class="task-title">{{ task.title }}</h3>
               <span
-                v-if="task.cdnIp"
+                v-if="task.cdnIp && !task.items.length"
                 class="chip cdn"
                 :title="egressChip(task).title"
               >

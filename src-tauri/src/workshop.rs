@@ -348,9 +348,16 @@ pub struct ProgressSnapshot {
     /// 这条任务走 CDN 时实际用的代理（`None` = 直连）。
     /// 只在开始分块下载那一刻填一次，界面据此在任务名后面挂「代理」标签。
     pub proxy: Option<String>,
-    /// 这一轮下载钉住的 CDN 节点 IP（`None` = 按系统 DNS 解析）。
-    /// 和 `proxy` 互斥：走代理时不可能钉节点。
+    /// 这一轮下载钉住的 CDN 节点 IP（`None` = 还没钉上，按系统 DNS 解析）。
+    /// 和 `proxy` 互斥：走代理时不可能钉节点。每块边界重读一次池子，所以中途
+    /// 切到优选、节点测速完成之后，这里会补上新节点。
     pub cdn_ip: Option<String>,
+    /// 这一块是不是走「IP 优选」出去的。
+    ///
+    /// 和 `cdn_ip` 分开：出口切到优选后、池子还没测出节点（或者这一块刚好在
+    /// 建新连接）时，`cdn_ip` 是空的但**确实在走优选**。只看 `cdn_ip` 的界面
+    /// 会把这时的卡片写成「直连」，用户以为开关没生效。
+    pub cdn: bool,
 }
 
 /// 下载阶段回调：`(阶段, 百分比, 文案, 分线程快照)`。
@@ -2972,10 +2979,15 @@ pub fn download_proxy(settings: &Settings) -> Option<String> {
 /// 也得跟着换，否则明明已经直连了，任务卡还挂着「代理」。
 ///
 /// 全局快照还没建起来时（单测直接调下载函数）退回调用方手里的初始值。
-fn live_egress(proxy_fallback: &Option<String>, cdn_seeded: bool) -> (Option<String>, bool) {
+///
+/// 注意「优选」这一档以全局快照为准，**不**和开跑时有没有钉到节点做与运算：
+/// 出口是中途可切的，那个 `cdn_fallback` 只在这一轮根本没建过快照时才算数。
+/// 早先这里写成 `e.cdn && cdn_seeded`，于是下到一半切「IP 优选」时，本轮
+/// 开跑时没有节点（seeded = false）就一直报「没走优选」，卡片只好写「直连」。
+fn live_egress(proxy_fallback: &Option<String>, cdn_fallback: bool) -> (Option<String>, bool) {
     match crate::egress::get() {
-        Some(e) => (e.proxy, if e.cdn { cdn_seeded } else { false }),
-        None => (proxy_fallback.clone(), cdn_seeded),
+        Some(e) => (e.proxy, e.cdn),
+        None => (proxy_fallback.clone(), cdn_fallback),
     }
 }
 
@@ -4996,6 +5008,7 @@ pub fn download(
             bytes_total: remote.size,
             proxy: proxy_first,
             cdn_ip: if cdn_first { cdn_ip.clone() } else { None },
+            cdn: cdn_first,
         },
     );
 
@@ -5006,6 +5019,9 @@ pub fn download(
     let proxy_tag = proxy_url.clone();
     let cdn_tag = cdn_ip.clone();
     let cdn_seeded = cdn_ip.is_some();
+    // 中途切到优选时，节点是各线程在块边界上新钉的，本地那个 `cdn_tag` 早就过时了。
+    // 池子里「此刻的当前节点」就是线程刚拿到的那个，问它比问一轮前的快照准。
+    let pool_tag = pool.clone();
     let queue_n = queue_mode;
     let block_n = block;
     let ticker: Reporter = Arc::new(move |done: u64, total: u64, slots: &[u64]| {
@@ -5030,6 +5046,17 @@ pub fn download(
             .floor()
             .min(99.0) as f32;
         let (proxy_now, cdn_now) = live_egress(&proxy_tag, cdn_seeded);
+        // 走优选时把「此刻钉着的节点」报上去：池子里没有节点（还在测速 / 全死了）
+        // 就先空着，界面按 cdn 这个标记写「IP 优选」，不会退回「直连」。
+        let node_now = if cdn_now {
+            pool_tag
+                .as_ref()
+                .and_then(|p| p.current())
+                .map(|(_, target)| target.ip.to_string())
+                .or_else(|| cdn_tag.clone())
+        } else {
+            None
+        };
         phase(
             "downloading",
             Some(pct),
@@ -5040,7 +5067,8 @@ pub fn download(
                 bytes_done: done,
                 bytes_total: total,
                 proxy: proxy_now,
-                cdn_ip: if cdn_now { cdn_tag.clone() } else { None },
+                cdn_ip: node_now,
+                cdn: cdn_now,
             },
         );
     });
@@ -5458,6 +5486,23 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+
+    #[test]
+    fn live_egress_reports_switch_to_optimized_mid_download() {
+        // 复现「已经切到 IP 优选、卡片还写直连」：这份文件开跑时是直连（seeded = false），
+        // 中途用户把出口拨到优选，快照必须跟着说「优选」——早先这里与 seeded 做了与运算，
+        // 于是整轮都报 false，界面只能写「直连」。
+        let mut settings = crate::settings::Settings::default();
+        settings.download_via_proxy = false;
+        settings.download_cdn_optimize = true;
+        crate::egress::sync(&settings);
+        assert_eq!(live_egress(&None, false), (None, true));
+
+        // 反向同理：切回直连后不能还挂着优选
+        settings.download_cdn_optimize = false;
+        crate::egress::sync(&settings);
+        assert_eq!(live_egress(&None, true), (None, false));
+    }
 
     #[test]
     fn window_slice_never_splits_a_char() {
