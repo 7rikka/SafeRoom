@@ -1598,8 +1598,10 @@ function openInSteam(id: string) {
             <span class="linked-body">
               <span class="linked-title">{{ lc.title }}</span>
               <span class="linked-meta">
-                包含 {{ lc.itemCount }} 件物品<template v-if="lc.views"> ·
-                  {{ formatCount(lc.views) }} 访客</template>
+                {{ lc.itemCount === null ? "件数未知" : `包含 ${lc.itemCount} 件物品` }}<template
+                  v-if="lc.views"
+                >
+                  · {{ formatCount(lc.views) }} 访客</template>
               </span>
               <span class="linked-id mono">#{{ lc.id }}</span>
             </span>

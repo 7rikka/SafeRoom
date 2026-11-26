@@ -1269,13 +1269,14 @@ export interface WorkshopCollection {
  * 合集里「已链接的合集」的卡片信息。
  *
  * 它不是一个可下载的物品：点开要重新解析那个合集，才会拿到它自己的物品清单。
+ * 空合集（0 件物品）后端会直接滤掉，不会出现在这个列表里。
  */
 export interface LinkedCollection {
   id: string;
   title: string;
   previewUrl: string | null;
-  /** 那个合集直接包含多少件东西 */
-  itemCount: number;
+  /** 那个合集直接包含多少件东西；`null` = 没问到（网络失败 / 对方已不是合集） */
+  itemCount: number | null;
   views: number;
   favorited: number;
 }

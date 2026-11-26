@@ -203,8 +203,9 @@ pub struct LinkedCollection {
     pub id: String,
     pub title: String,
     pub preview_url: Option<String>,
-    /// 那个合集直接包含多少件东西（再往里嵌套的链接合集只算一件）
-    pub item_count: u32,
+    /// 那个合集直接包含多少件东西（再往里嵌套的链接合集只算一件）。
+    /// `None` = 没问到（网络失败，或对方已经不是合集），卡片照留，只是件数未知。
+    pub item_count: Option<u32>,
     pub views: u64,
     pub favorited: u64,
 }
@@ -1322,7 +1323,13 @@ fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Collec
 ///
 /// 标题和封面走详情接口，一次能问 100 个，所以不管有几个链接合集都只多一条请求；
 /// 件数只能问合集接口，一个链接合集一条 POST。这两个通常只有一两个，代价可以接受。
-/// 全失败也要返回占位卡片：至少让人知道「这里还挂着一个合集」，别静默吞掉。
+///
+/// 三类卡片不列：
+/// - 已确认是空的（0 件物品）——点进去也只有一片空白；
+/// - 接口明确说查不到（`result = 9`）——作者删了或转私密，点了只会报错；
+///
+/// 但**探测本身失败**（断网、代理挂了）要留占位卡片，件数写成未知，
+/// 别因为一次超时就把整块「已链接的合集」静默吞掉。
 fn fetch_linked_collections(ids: &[String], settings: &Settings) -> Vec<LinkedCollection> {
     if ids.is_empty() {
         return Vec::new();
@@ -1335,20 +1342,28 @@ fn fetch_linked_collections(ids: &[String], settings: &Settings) -> Vec<LinkedCo
         }
     };
     ids.iter()
-        .map(|id| {
+        .filter_map(|id| {
             let detail = details
                 .iter()
                 .find(|d| d.get("publishedfileid").and_then(|v| v.as_str()) == Some(id.as_str()));
             let item_count = match collection_children(id, settings) {
                 // 嵌套的链接合集只算一件：这一块显示的是「直接包含几件东西」
-                Ok(Some(c)) => (c.items.len() + c.collections.len()) as u32,
-                Ok(None) => 0,
+                Ok(Some(c)) => Some((c.items.len() + c.collections.len()) as u32),
+                Ok(None) => {
+                    crate::logs::net("http", format!("  链接合集 {id} 已不存在，不列"));
+                    return None;
+                }
                 Err(e) => {
                     crate::logs::warn("workshop", format!("链接合集 {id} 的件数取不到：{e}"));
-                    0
+                    None
                 }
             };
-            LinkedCollection {
+            // 空合集不列：0 件物品的卡片点开也没东西，只会在这一排里占位置
+            if item_count == Some(0) {
+                crate::logs::net("http", format!("  链接合集 {id} 是空的，不列"));
+                return None;
+            }
+            Some(LinkedCollection {
                 id: id.clone(),
                 title: detail
                     .and_then(|d| d.get("title"))
@@ -1364,7 +1379,7 @@ fn fetch_linked_collections(ids: &[String], settings: &Settings) -> Vec<LinkedCo
                 item_count,
                 views: detail.map(|d| num(d, "views")).unwrap_or(0),
                 favorited: detail.map(|d| num(d, "favorited")).unwrap_or(0),
-            }
+            })
         })
         .collect()
 }
