@@ -245,6 +245,7 @@ pub fn run_with(initial: Option<String>) {
             commands::game_addons_open,
             commands::path_open,
             commands::path_reveal,
+            commands::read_file_bytes,
             tray::tray_menu_hide,
             tray::tray_menu_action,
             commands::config_bundle_list,

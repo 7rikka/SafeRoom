@@ -856,6 +856,16 @@ export const api = {
   revealPath: (path: string) =>
     call<boolean>("path_reveal", { path }, () => mockApi.revealPath()),
 
+  /**
+   * 读本地文件的原始字节。
+   *
+   * 只有窗口级拖放这条路上用得到：WebView2 开了 `dragDropEnabled` 后，
+   * 页面的 HTML5 `drop` 拿不到文件，事件里只有磁盘路径；而喷漆的解码和抽帧
+   * 都在前端做，需要字节。后端用 `ipc::Response` 回裸二进制，不会变成 JSON 数组。
+   */
+  readFileBytes: (path: string) =>
+    call<ArrayBuffer>("read_file_bytes", { path }, async () => new ArrayBuffer(0)),
+
   openUrl: (url: string) =>
     call<void>("url_open", { url }, async () => {
       if (typeof window !== "undefined") window.open(url, "_blank", "noopener");

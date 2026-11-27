@@ -1616,6 +1616,33 @@ pub fn path_reveal(path: String) -> AppResult<bool> {
     Err(AppError::InvalidPath(path))
 }
 
+/// 文件体积上限：喷漆图片再大也就几十 MB，挡住误拖视频/压缩包把内存吃爆
+const READ_FILE_MAX: u64 = 256 * 1024 * 1024;
+
+/// 把本地文件的原始字节读回来（喷漆页把图片从资源管理器拖进来时用）。
+///
+/// 为什么要有这条命令：WebView2 里打开了窗口级拖放（`dragDropEnabled: true`），
+/// 页面的 HTML5 `drop` 拿不到东西，只有 Tauri 那边给得到磁盘路径；而喷漆的
+/// 解码/抽帧全在前端（canvas + ImageDecoder），需要的是字节而不是路径。
+///
+/// 返回 `ipc::Response` 而不是 `Vec<u8>`：后者会被序列化成 JSON 数字数组，
+/// 一张 20 MB 的 GIF 会膨胀成几百 MB 文本，IPC 直接卡死。
+#[tauri::command]
+pub fn read_file_bytes(path: String) -> AppResult<tauri::ipc::Response> {
+    let p = PathBuf::from(&path);
+    let meta = std::fs::metadata(&p).map_err(AppError::Io)?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidPath(path));
+    }
+    if meta.len() > READ_FILE_MAX {
+        return Err(AppError::other(format!(
+            "文件超过 {} MB，不能读进内存",
+            READ_FILE_MAX / 1024 / 1024
+        )));
+    }
+    Ok(tauri::ipc::Response::new(std::fs::read(&p)?))
+}
+
 /* ---------------- 配置备份包：导出 / 导入 ---------------- */
 
 /// 配置目录里可导出的那几份文件（含大小与是否存在）。

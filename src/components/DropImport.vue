@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, IS_TAURI, onImportProgress, onImportVerify, toMessage } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
@@ -19,6 +19,15 @@ import Icon from "./Icon.vue";
  */
 const toast = useToast();
 const { activeLibrary, refresh } = useLibrary();
+
+/**
+ * 当前页由自己接管拖放，窗口级监听让位（工具箱 / 设置页）。
+ *
+ * 工具箱的喷漆页要把图片拖进去（那边自己订阅拖放事件），其余子页什么都不收；
+ * 设置页整页都是表单，拖进来只会弹出「导入 VPK」把人吓一跳。
+ * 让位只是「不亮遮罩、不弹框」，不注销监听 —— 切页回来不用重新订阅。
+ */
+const props = defineProps<{ disabled?: boolean }>();
 
 /** 正在往窗口上拖（显示遮罩） */
 const dragging = ref(false);
@@ -123,6 +132,14 @@ async function handleDrop(paths: string[]) {
   }
 }
 
+// 拖到一半切到工具箱 / 设置：遮罩得跟着消失，否则会一直盖在那页上
+watch(
+  () => props.disabled,
+  (next) => {
+    if (next) dragging.value = false;
+  },
+);
+
 onMounted(async () => {
   if (!IS_TAURI) return;
   try {
@@ -144,7 +161,7 @@ onMounted(async () => {
       const payload = event.payload;
       if (payload.type === "enter" || payload.type === "over") {
         // 没库的时候别亮遮罩：拖进来也导不进去，只会白高兴一场
-        dragging.value = !!activeLibrary.value;
+        dragging.value = !!activeLibrary.value && !props.disabled;
         return;
       }
       if (payload.type === "leave") {
@@ -152,6 +169,10 @@ onMounted(async () => {
         return;
       }
       if (payload.type === "drop") {
+        if (props.disabled) {
+          dragging.value = false;
+          return;
+        }
         await handleDrop(payload.paths ?? []);
       }
     });

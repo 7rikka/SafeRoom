@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
-import { api, pickDirectory, pickFile, toMessage } from "@/api";
+import { api, pickDirectory, pickFile, toMessage, IS_TAURI } from "@/api";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import Icon from "@/components/Icon.vue";
 import ContextMenu from "@/components/ContextMenu.vue";
 import type { ContextMenuItem } from "@/context-menu";
@@ -83,6 +84,7 @@ onMounted(async () => {
   window.addEventListener("keydown", onDragKeydown);
   void initDownloads();
   void loadPlan();
+  void listenWindowDrop();
 
   // 调试用：`?tab=vpk&vpk=D://xx.vpk` 可以直接落到某个页签并打开一个包，
   // 省得每次截图都要点系统文件对话框。
@@ -432,11 +434,16 @@ function itemNameError(it: SprayItem): string {
   return dup ? "和别的张重名了" : "";
 }
 
+/**
+ * 喷漆认的图片后缀 —— 文件对话框的 accept、拖拽过滤都用这一份。
+ *
+ * 和 VPK 结构树那套 `IMAGE_EXT` 不是一回事：那边只用来决定「能不能预览」，
+ * 这里还多认 avif / apng —— 解码器能吃，但 VPK 预览的贴图组件不认。
+ */
+const SPRAY_IMAGE_EXT = /\.(png|jpe?g|webp|gif|bmp|avif|apng)$/i;
+
 function isImageFile(file: File): boolean {
-  return (
-    file.type.startsWith("image/") ||
-    /\.(png|jpe?g|webp|gif|bmp|avif|apng)$/i.test(file.name)
-  );
+  return file.type.startsWith("image/") || SPRAY_IMAGE_EXT.test(file.name);
 }
 
 async function decodeImage(file: File): Promise<HTMLImageElement> {
@@ -869,6 +876,14 @@ function onPickFile() {
 }
 
 /* ---------- 拖拽导入 ---------- */
+
+/**
+ * 遮罩开关，两条路共用：
+ * - 浏览器里跑 mock 时走下面这几个 HTML5 事件；
+ * - 桌面端 WebView2 开了 `dragDropEnabled`，窗口级拖放会把 HTML5 的 drop
+ *   整个吞掉（连 `dragover` 都不来），只能订阅 Tauri 的 onDragDropEvent，
+ *   从磁盘路径读字节、自己造 File 再走同一套 addFiles。
+ */
 const dragActive = ref(false);
 let dragDepth = 0;
 
@@ -900,6 +915,89 @@ async function onDrop(e: DragEvent) {
   const files = Array.from(e.dataTransfer.files ?? []);
   if (files.length) await addFiles(files);
 }
+
+/* ---------- 桌面端：窗口级拖放 ---------- */
+let unlistenWindowDrop: (() => void) | null = null;
+
+function imagePathsOf(paths: string[]): string[] {
+  return paths.filter((p) => SPRAY_IMAGE_EXT.test(p));
+}
+
+function baseNameOf(path: string): string {
+  const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return cut >= 0 ? path.slice(cut + 1) : path;
+}
+
+/** 后缀 → MIME。File 的 type 空着的话解码路径和动图判定都对不上 */
+function mimeOf(path: string): string {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  if (ext === "png") return "image/png";
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "webp") return "image/webp";
+  if (ext === "gif" || ext === "apng") return "image/gif";
+  if (ext === "bmp") return "image/bmp";
+  if (ext === "avif") return "image/avif";
+  return "application/octet-stream";
+}
+
+/** 把拖进来的路径读成 File，之后与「选图片」完全同一条流水线 */
+async function importDroppedImages(paths: string[]) {
+  try {
+    const files = await Promise.all(
+      paths.map(async (path) => {
+        const bytes = await api.readFileBytes(path);
+        return new File([bytes], baseNameOf(path), { type: mimeOf(path) });
+      }),
+    );
+    await addFiles(files);
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+/**
+ * 订阅窗口拖放。只有「工具箱正显示 + 停在喷漆页签」才接手，
+ * 其它情况一概不管 —— VPK 导入由 DropImport 负责，而它在工具箱 / 设置页
+ * 已经让位，所以这些页面上拖文件什么也不会发生。
+ */
+async function listenWindowDrop() {
+  if (!IS_TAURI) return;
+  try {
+    unlistenWindowDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
+      const mine = props.active === true && tab.value === "spray";
+      const payload = event.payload;
+      if (!mine) {
+        if (dragActive.value) dragActive.value = false;
+        return;
+      }
+      if (payload.type === "enter") {
+        // 拖的要是 VPK 或文件夹，喷漆收不了，干脆不亮遮罩
+        dragActive.value = imagePathsOf(payload.paths).length > 0;
+        return;
+      }
+      if (payload.type === "leave") {
+        dragActive.value = false;
+        return;
+      }
+      if (payload.type === "drop") {
+        dragActive.value = false;
+        const paths = imagePathsOf(payload.paths);
+        if (!paths.length) {
+          toast.error("喷漆只收图片：PNG / JPG / WebP / GIF / BMP");
+          return;
+        }
+        await importDroppedImages(paths);
+      }
+    });
+  } catch {
+    // 订阅不上就当没有这个功能（旧 WebView），别刷错误提示
+  }
+}
+
+// 拖着图切页签：遮罩属于喷漆页，切走就收掉
+watch(tab, () => {
+  dragActive.value = false;
+});
 
 /** 是否 2 的幂（0 不是，留给后端报错） */
 function isPow2(n: number): boolean {
@@ -1501,6 +1599,8 @@ watch(
 /** 关掉工具箱时如果还有半成品暂存，顺手清掉 */
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onDragKeydown);
+  unlistenWindowDrop?.();
+  unlistenWindowDrop = null;
   document.body.classList.remove("row-dragging");
   clearTimeout(movedTimer);
   if (!spraySession.value) return;

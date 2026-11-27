@@ -416,7 +416,7 @@ function openVpkFromDetail(path: string) {
         @created="onLibraryCreated"
       />
 
-      <DropImport />
+      <DropImport :disabled="view === 'toolbox' || view === 'settings'" />
       <ApplyListDialog />
       <!-- 冲突检测抽屉：库页和清单对话框共用一份状态，所以挂在这里 -->
       <ConflictDrawer />
