@@ -4037,8 +4037,8 @@ function copyXhairAutoexec() {
                   建议换 DXT1 / 降尺寸 / 减帧数。
                 </p>
 
-                <!-- 逐张明细：哪一张大、哪一张超，一眼看到 -->
-                <ul v-if="plan && plan.items.length" class="est-items">
+                <!-- 逐张明细：哪一张大、哪一张超，一眼看到。清空后不再摆一行幽灵 -->
+                <ul v-if="plan && plan.items.length && sprayItems.length" class="est-items">
                   <li v-for="(it, i) in plan.items" :key="it.name" :class="{ bad: it.overLimit }">
                     <span class="mono idx">{{ i + 1 }}</span>
                     <span class="nm">{{ it.label || it.name }}</span>
