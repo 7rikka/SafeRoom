@@ -280,6 +280,7 @@ pub fn run_with(initial: Option<String>) {
             commands::conflict_cancel,
             commands::mods_meta_normalize,
             commands::server_blocks_set,
+            commands::server_blacklist_set,
             commands::server_via_proxy_set,
             commands::server_favorite_toggle,
             commands::vpk_entry_read,

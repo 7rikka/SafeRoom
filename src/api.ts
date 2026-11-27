@@ -335,6 +335,7 @@ const COMMAND_ZH: Record<string, string> = {
   server_detail: "查询服务器详情",
   server_favorite_toggle: "收藏服务器",
   server_blocks_set: "保存屏蔽规则",
+  server_blacklist_set: "保存黑名单",
   servers_browse: "浏览服务器列表",
   servers_query: "查询服务器",
   settings_get: "读取设置",
@@ -1075,6 +1076,13 @@ export const api = {
       mockApi.setServerBlocks(blocks),
     ),
 
+  /**
+   * 整体保存黑名单（手动拉黑的单台地址），返回清洗后的列表。
+   * 与屏蔽规则是两份数据：拉黑不会在规则弹窗里新增条目。
+   */
+  setServerBlacklist: (addrs: string[]) =>
+    call<string[]>("server_blacklist_set", { addrs }, () => mockApi.setServerBlacklist(addrs)),
+
   /** 搜服务器是否经代理出去 */
   setServerViaProxy: (enabled: boolean) =>
     call<boolean>("server_via_proxy_set", { enabled }, async () => enabled),
@@ -1485,7 +1493,7 @@ export const api = {
     /** RGBA 像素的 base64（canvas 导出，单帧时与 frames[0] 相同） */
     rgba: string;
     format: string;
-    /** VTF 文件格式版本（"7.2" / "7.3" / "7.4"，默认 7.2） */
+    /** VTF 文件格式版本（"7.1" / "7.2" / "7.3" / "7.4"，默认 7.2） */
     version: string;
     mipmaps: boolean;
     shader: string;
@@ -1515,7 +1523,7 @@ export const api = {
     width: number;
     height: number;
     format: string;
-    /** VTF 文件格式版本（"7.2" / "7.3" / "7.4"，默认 7.2） */
+    /** VTF 文件格式版本（"7.1" / "7.2" / "7.3" / "7.4"，默认 7.2） */
     version: string;
     mipmaps: boolean;
     shader: string;

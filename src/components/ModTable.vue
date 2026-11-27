@@ -619,8 +619,8 @@ function onRowClick(mod: ModEntry, event: MouseEvent | KeyboardEvent) {
   }
   // 编辑优先级时点行只是在选位置，不该弹详情挡在前面
   if (props.priorityMode) return;
-  // 普通点击：清掉多选再打开详情，否则「选了三个再看某一个」会留下旧选择
-  if ((props.selected?.length ?? 0) > 0) setSelection([], indexOf(mod));
+  // 只把连选锚点挪到这一行，不动勾选：抽屉是「看一眼」，看完还要接着批量操作
+  anchorIndex.value = indexOf(mod);
   emit("open", mod);
 }
 

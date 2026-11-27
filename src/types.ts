@@ -236,6 +236,13 @@ export interface Settings {
   serverViaProxy: boolean;
   /** 服务器屏蔽规则：命中的服不出现在搜索结果里 */
   serverBlocks: ServerBlockRule[];
+  /**
+   * 手动拉黑的服务器地址（`ip:port`，也可以只写 IP 挡住该 IP 的所有端口）。
+   *
+   * 和 `serverBlocks` 分两份存：拉黑一台不会在规则弹窗里多出一条，改规则也不动黑名单。
+   * 搜索结果里这些地址会以 `blockedBy.kind === "black"` 的形式返回。
+   */
+  serverBlacklist: string[];
   /** 收藏的服务器地址 */
   favoriteServers: string[];
   lastScanAt: number | null;
@@ -267,7 +274,8 @@ export interface ServerBlockRule {
   id: string;
   /**
    * addr = 按 IP/地址挡；name = 服务器名包含；map = 地图名包含；
-   * black = 人工拉黑的单台服务器（匹配同 addr，但优先判定，归入「黑名单」页签）
+   * black = 黑名单命中（后端把 `serverBlacklist` 临时转成规则返回，
+   * 只出现在 `ServerInfo.blockedBy` 里，不再存进 `serverBlocks`）
    */
   kind: "addr" | "name" | "map" | "black";
   value: string;

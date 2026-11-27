@@ -14,18 +14,16 @@ const emit = defineEmits<{
 }>();
 
 /** 编辑的是副本：点「保存」才提交，直接关掉等于放弃 */
-const draft = ref<ServerBlockRule[]>(props.rules.map((r) => ({ ...r })));
-const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(props.rules));
+// 黑名单已独立成 settings.serverBlacklist，这里只编辑三类规则；
+// 老配置若还残留 kind="black" 的条目，直接过滤掉不显示（读盘时已迁移）
+const baseline = props.rules.filter((r) => r.kind !== "black").map((r) => ({ ...r }));
+const draft = ref<ServerBlockRule[]>(baseline.map((r) => ({ ...r })));
+const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(baseline));
 
 const KINDS = [
   { key: "addr" as const, label: "地址", hint: "1.2.3.4 挡这个 IP 的所有端口；写全 1.2.3.4:27015 只挡这一台" },
   { key: "name" as const, label: "服务器名", hint: "名称里包含这段文字就挡（不分大小写）" },
   { key: "map" as const, label: "地图", hint: "地图名包含这段文字就挡，例如 c8m" },
-  {
-    key: "black" as const,
-    label: "黑名单",
-    hint: "手动拉黑的单台服务器，优先判定；只有列表里点禁止图标加入的才会是这一类",
-  },
 ];
 
 function placeholder(kind: string): string {
@@ -81,7 +79,7 @@ function submit() {
             <Icon name="shield" :size="22" />
             <p>还没有屏蔽规则</p>
             <span class="faint">
-              可以在服务器列表里点盾牌图标一键屏蔽某台，也可以在这里按名字或地图挡一类
+              这里只按名字或地图挡一类；拉黑单台不占规则，在服务器列表里点禁止图标即可
             </span>
           </div>
 

@@ -1700,6 +1700,40 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// 7.1 的头只有 64 字节：解析端得按 headerSize 定位缩略图与 mip 链，
+    /// 不能按 7.2 的 80 字节硬算，否则整条链会偏 16 字节。
+    #[test]
+    fn reads_71_short_header() {
+        let path = temp_path("res71");
+        let rgba = solid(32, 32, [9, 8, 7, 255]);
+        let bytes = build_vtf(
+            32,
+            32,
+            &rgba,
+            PixelFormat::Bgra8888,
+            true,
+            VtfVersion::V7_1,
+        )
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let info = inspect(&VtfSource::File {
+            path: path.to_string_lossy().to_string(),
+        })
+        .unwrap();
+        assert_eq!(info.version, "7.1");
+        assert_eq!(info.header_size, 64);
+        assert_eq!(info.expected_header_size, 64);
+        assert!(info.resources.is_empty(), "7.1 没有资源目录");
+        // 缩略图 16x16 DXT1 = 128 B，紧跟 64 字节头
+        assert_eq!(info.image_offset, 64 + 128);
+        assert!(info.preview.ok);
+        assert_eq!(info.trailing_bytes, 0);
+        assert!(info.warnings.is_empty(), "{:?}", info.warnings);
+
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn truncated_file_is_flagged() {
         let path = temp_path("trunc");

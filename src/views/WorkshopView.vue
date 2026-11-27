@@ -1931,6 +1931,14 @@ function openInSteam(id: string) {
 .search {
   padding: 12px 14px;
   margin-bottom: 14px;
+  /*
+   * 解析记录菜单是浮层，要压在下面的截图卡 / 结果卡上。
+   * 只给 .hist-menu 写 z-index 不够保险：它所在的搜索卡是最先出现的兄弟，
+   * 后面的卡片一旦自己生成层叠上下文（切换记录时的 parsed-swap 动画就会），
+   * 菜单就被压在下面，只剩半行露出来。把整张搜索卡抬起来，菜单跟着一起上来。
+   */
+  position: relative;
+  z-index: 30;
 }
 
 .search-row {

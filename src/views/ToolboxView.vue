@@ -127,7 +127,7 @@ const SPRAY_DEFAULTS = {
   author: "",
   width: 256,
   height: 256,
-  version: "7.2" as "7.2" | "7.3" | "7.4",
+  version: "7.2" as "7.1" | "7.2" | "7.3" | "7.4",
   format: "dxt5",
   mipmaps: true,
   shader: "UnlitGeneric",
@@ -184,7 +184,7 @@ const SPRAY_PERSIST_KEYS = [
 ] as const;
 /** 枚举字段的白名单：只认这些值，其余一律丢弃 */
 const SPRAY_ENUMS: Record<string, readonly string[]> = {
-  version: ["7.2", "7.3", "7.4"],
+  version: ["7.1", "7.2", "7.3", "7.4"],
   format: ["dxt5", "dxt1", "bgra8888", "bgr888"],
   shader: ["UnlitGeneric", "DecalModulate", "LightmappedGeneric"],
   fit: ["cover", "contain", "stretch"],
@@ -271,12 +271,13 @@ watch(libraries, (list) => {
   }
 });
 
-/// VTF 版本档：7.3/7.4 在 80 字节基础头后多 8 字节资源目录，体积比 7.2 大 8 B。
+/// VTF 版本档：7.1 头 64 字节，7.2 补到 80，7.3/7.4 在 80 之后再加 8 字节资源目录。
 /// 喷漆这条路在所有分支上都吃 7.2，老引擎读不懂带资源目录的 7.3+，所以默认 7.2。
-const VTF_VERSIONS: { key: "7.2" | "7.3" | "7.4"; label: string; hint: string }[] = [
+const VTF_VERSIONS: { key: "7.1" | "7.2" | "7.3" | "7.4"; label: string; hint: string }[] = [
+  { key: "7.1", label: "7.1", hint: "HL2 时代的老格式，头 64 字节，比 7.2 小 16 字节；只有旧工具认它" },
   { key: "7.2", label: "7.2", hint: "Source 早期分支（含 L4D2）最稳妥，所有工具都吃" },
   { key: "7.3", label: "7.3", hint: "Source 2013+ 期望的写法，多 8 字节资源目录" },
-  { key: "7.4", label: "7.4", hint: "结构同 7.3，支持更新的像素格式（我们用不到）" },
+  { key: "7.4", label: "7.4", hint: "结构同 7.3，修了 Xbox 360 电视输出的伽马（我们用不到）" },
 ];
 
 /**
@@ -1782,10 +1783,35 @@ const vpkPath = ref("");
 const vpk = ref<VpkSummary | null>(null);
 const vpkBusy = ref<"" | "open" | "extract" | "pack">("");
 const expanded = ref<Record<string, boolean>>({});
+/** 结构树筛选关键字：按路径片段匹配（文件名最常用，带上目录也能定位） */
+const vpkFilter = ref("");
 const packDir = ref("");
 const packOut = ref("");
 const vpkEntry = ref<VpkEntryView | null>(null);
 const vpkEntryLoading = ref(false);
+
+/**
+ * 结构树的滚动位置。
+ *
+ * 页签是 `v-if` 切的：从 VPK 切到 VTF 看一眼再切回来，整块 DOM 重建，
+ * 树会回到顶部——大包刚翻到 `vgui/maps`，回来又得重新拖一遍。
+ * 这里把 scrollTop 记在内存里，切回 VPK 时再放回去。
+ */
+const vpkCardEl = ref<HTMLElement | null>(null);
+const treeScroll = ref(0);
+
+function onTreeScroll(event: Event) {
+  treeScroll.value = (event.target as HTMLElement).scrollTop;
+}
+
+watch(tab, async (next) => {
+  if (next !== "vpk") return;
+  // 等这一帧渲染完，树才重新存在
+  await nextTick();
+  const tree = vpkCardEl.value?.querySelector<HTMLElement>(".tree");
+  // 0 不用管：新树本来就是顶格
+  if (tree && treeScroll.value) tree.scrollTop = treeScroll.value;
+});
 
 /** 点树里的文件：内容读到右侧的预览面板（addoninfo.txt 会解析成键值表） */
 /** 右侧预览区里正在看的 .vtf（不在抽屉里，也不跳页签） */
@@ -1864,6 +1890,10 @@ async function loadVpk(path: string) {
     vpk.value = await api.vpkSummary(path);
     vpkPath.value = path;
     expanded.value = {};
+    // 上一个包的筛选词对新包没意义，留着只会让人以为「包里没东西」
+    vpkFilter.value = "";
+    // 换了包就得从顶上开始看，别把上一个包的位置带过来
+    treeScroll.value = 0;
     closeEntry();
     // 默认全部收起：几千个文件的包全展开会卡，先给个概览
   } catch (err) {
@@ -1933,7 +1963,20 @@ async function packVpk() {
   }
 }
 
+/** 筛选关键字（小写）；空串表示没在筛选 */
+const filterQuery = computed(() => vpkFilter.value.trim().toLowerCase());
+/** 筛选态里手动收起的目录：默认整条链展开，点一下才收 */
+const filterClosed = ref<Set<string>>(new Set());
+
 function toggle(path: string) {
+  // 筛选态下另有一套展开状态：清空筛选要能回到原来记着的折叠位置，两套不能混着改
+  if (filterQuery.value) {
+    const next = new Set(filterClosed.value);
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    filterClosed.value = next;
+    return;
+  }
   expanded.value = { ...expanded.value, [path]: !expanded.value[path] };
 }
 
@@ -1965,19 +2008,65 @@ const allExpanded = computed(
     expandablePaths.value.every((path) => expanded.value[path]),
 );
 
+/**
+ * 筛选结果。
+ *
+ * `keep` 是「要显示的行」（命中的文件 + 它所有的上级目录），`files` 只数文件。
+ * 大包两万多个文件，每次输入都整树走一遍，但只是字符串包含判断，
+ * 比逐行递归渲染便宜得多；真正贵的树行渲染由 keep 挡在外面。
+ */
+const filterHits = computed(() => {
+  const q = filterQuery.value;
+  if (!q) return { keep: null as Set<string> | null, files: 0 };
+  const keep = new Set<string>();
+  let files = 0;
+  const walk = (node: VpkTreeNode): boolean => {
+    if (node.kind === "file") {
+      if (!node.path.toLowerCase().includes(q)) return false;
+      keep.add(node.path);
+      files += 1;
+      return true;
+    }
+    let any = false;
+    for (const child of node.children) if (walk(child)) any = true;
+    if (any) keep.add(node.path);
+    return any;
+  };
+  if (vpk.value) walk(vpk.value.root);
+  return { keep, files };
+});
+
 /** 树拍平成可见行，避免递归组件 */
 const treeRows = computed(() => {
   const rows: { node: VpkTreeNode; depth: number; expandable: boolean }[] = [];
+  const keep = filterHits.value.keep;
   const walk = (node: VpkTreeNode, depth: number) => {
     if (depth > 0) {
       rows.push({ node, depth, expandable: node.kind === "dir" && node.children.length > 0 });
     }
-    if (node.kind === "dir" && (depth === 0 || expanded.value[node.path])) {
-      for (const child of node.children) walk(child, depth + 1);
+    // 筛选时命中的分支默认全展开：这时要看的是搜索结果，不该被记忆里的折叠状态挡住；
+    // 想收起来就在树上点一下，收起记录在 filterClosed 里
+    const open = keep
+      ? !filterClosed.value.has(node.path)
+      : depth === 0 || !!expanded.value[node.path];
+    if (node.kind === "dir" && open) {
+      for (const child of node.children) {
+        if (keep && !keep.has(child.path)) continue;
+        walk(child, depth + 1);
+      }
     }
   };
   if (vpk.value) walk(vpk.value.root, 0);
   return rows;
+});
+
+/** 换了关键字就从树顶重新看，别停在上一份结果滚到的位置 */
+watch(filterQuery, async () => {
+  filterClosed.value = new Set();
+  treeScroll.value = 0;
+  await nextTick();
+  const tree = vpkCardEl.value?.querySelector<HTMLElement>(".tree");
+  if (tree) tree.scrollTop = 0;
 });
 
 /**
@@ -2184,36 +2273,43 @@ async function toggleFav(addr: string) {
 }
 
 /**
- * 已拉黑的地址集合（含只写 IP 的规则）。
+ * 已拉黑的地址集合（含只写 IP 的条目）。
  *
- * 「已屏蔽」和「黑名单」是两个互斥的列表：拉黑的服务器只该出现在黑名单里。
- * `blockedBy` 已经是 black 优先（前后端同一套匹配顺序），这层是按规则再兜一次底——
- * 万一某行还挂着上一版规则留下的普通命中，也不会让它同时出现在两处。
+ * 黑名单是独立的一份数据（`settings.serverBlacklist`），不再混在屏蔽规则里：
+ * 拉黑一台不会在「规则」弹窗里多出一条，改规则也不会动到黑名单。
+ * 「已屏蔽」和「黑名单」仍然互斥：拉黑的服务器只出现在黑名单里。
  */
 const blackAddrs = computed(() => {
-  const rules = settings.value?.serverBlocks ?? [];
   const set = new Set<string>();
-  for (const rule of rules) {
-    const value = rule.value.trim().toLowerCase();
-    if (rule.enabled && rule.kind === "black" && value) set.add(value);
+  for (const raw of settings.value?.serverBlacklist ?? []) {
+    const value = raw.trim().toLowerCase();
+    if (value) set.add(value);
   }
   return set;
 });
 
-/** 地址里的 IP 部分（`1.2.3.4:27015` → `1.2.3.4`），规则可能只写 IP */
+/** 地址里的 IP 部分（`1.2.3.4:27015` → `1.2.3.4`），黑名单可以只写 IP */
 function ipOf(addr: string): string {
   const text = addr.trim().toLowerCase();
   return text.includes(":") ? text.slice(0, text.lastIndexOf(":")) : text;
+}
+
+/** 这台是否在黑名单里：完整地址或单独的 IP 命中都算 */
+function isBlacklisted(server: ServerInfo): boolean {
+  const addr = server.addr.trim().toLowerCase();
+  return blackAddrs.value.has(addr) || blackAddrs.value.has(ipOf(addr));
 }
 
 const shieldedRows = computed(() =>
   servers.value.filter((s) => {
     if (!s.blockedBy || s.blockedBy.kind === "black") return false;
     // 既然被明确拉黑，就不该再以「被规则屏蔽」的身份出现在另一个页签里
-    return !blackAddrs.value.has(s.addr.toLowerCase()) && !blackAddrs.value.has(ipOf(s.addr));
+    return !isBlacklisted(s);
   }),
 );
-const blackRows = computed(() => servers.value.filter((s) => s.blockedBy?.kind === "black"));
+const blackRows = computed(() =>
+  servers.value.filter((s) => s.blockedBy?.kind === "black" || isBlacklisted(s)),
+);
 const freeRows = computed(() => servers.value.filter((s) => !s.blockedBy));
 
 /** 页签上的数字 */
@@ -2719,8 +2815,12 @@ watch(
 );
 const blockBusy = ref(false);
 
-/** 已保存的规则，跟着设置走（设置页/弹窗改完都会回到这里） */
-const blocks = computed<ServerBlockRule[]>(() => settings.value?.serverBlocks ?? []);
+/** 已保存的屏蔽规则，跟着设置走（设置页/弹窗改完都会回到这里）。
+ *  黑名单已经独立成 `serverBlacklist`，这里过滤掉老配置残留的 kind="black" 条目，
+ *  规则计数和弹窗都不会再看到它们。 */
+const blocks = computed<ServerBlockRule[]>(() =>
+  (settings.value?.serverBlocks ?? []).filter((rule) => rule.kind !== "black"),
+);
 const blockedCount = computed(() => blocks.value.filter((r) => r.enabled).length);
 
 /** 保存整份规则；成功后按新规则重搜一次，让列表立刻符合规则 */
@@ -2740,39 +2840,91 @@ async function saveBlocks(next: ServerBlockRule[]) {
 }
 
 /**
- * 拉黑：加一条 `kind = "black"` 的规则，只针对这一台。
+ * 拉黑：只往黑名单列表里加这一台的地址，**不碰屏蔽规则**。
  *
- * 和屏蔽规则共用一张表，但类型分开：「已屏蔽」完全由规则推出来（改了规则列表立刻跟着变，
- * 不存在手动「屏蔽某台」这种多余动作），「黑名单」只收这种明确点的拉黑。用户才能分清
- * 「这批服是被规则连累的」还是「我亲手禁的」，撤销时也不会误删一条挡着几十台的规则。
+ * 黑名单（`serverBlacklist`）和规则（`serverBlocks`）是两份数据：
+ * 规则管「这一类不要」，拉黑管「这一台不要」。混在一张表里会让规则弹窗
+ * 塞满单台条目，撤销时也容易误删一条挡着几十台的规则。
  */
 async function blacklistServer(server: ServerInfo) {
   const addr = server.addr.trim();
-  const prev = blocks.value;
+  const prevSettings = settings.value;
   const prevRows = servers.value;
-  if (
-    prev.some((r) => r.kind === "black" && r.value.trim().toLowerCase() === addr.toLowerCase())
-  ) {
+  if (!addr) return;
+  if (isBlacklisted(server)) {
     toast.info("这台已经在黑名单里了");
     return;
   }
-  const rule: ServerBlockRule = {
-    id: `blk-${Date.now().toString(36)}`,
-    kind: "black",
-    value: addr,
-    enabled: true,
-  };
-  const next = [...prev, rule];
-  if (settings.value) settings.value = { ...settings.value, serverBlocks: next };
-  servers.value = remark(prevRows, next);
+  const prevList = prevSettings?.serverBlacklist ?? [];
+  const next = [...prevList, addr];
+  if (settings.value) settings.value = { ...settings.value, serverBlacklist: next };
+  // 先本地重算归属（black 优先），这台立刻从「已屏蔽」挪进「黑名单」
+  servers.value = remark(prevRows, blocks.value);
   try {
-    const saved = await api.setServerBlocks(next);
-    if (settings.value) settings.value = { ...settings.value, serverBlocks: saved };
+    const saved = await api.setServerBlacklist(next);
+    if (settings.value) settings.value = { ...settings.value, serverBlacklist: saved };
     toast.success(`已拉黑 ${server.name || addr}（可在「黑名单」里移出）`);
   } catch (err) {
-    if (settings.value) settings.value = { ...settings.value, serverBlocks: prev };
+    if (prevSettings) settings.value = prevSettings;
     servers.value = prevRows;
     toast.error(toMessage(err));
+  }
+}
+
+/**
+ * 批量拉黑：把「已屏蔽」里的每一台都加进黑名单列表（不新增任何规则）。
+ *
+ * 屏蔽列表本来就是「被规则连累」的一批，用户常常是「这批我都不想要」，
+ * 逐台点太累。拉黑只写 `serverBlacklist`，原屏蔽规则一条不动——它们还在管着
+ * 以后新出现的服务器；已经拉黑的这些则改由黑名单直接管，能逐台移出。
+ */
+const blackAllBusy = ref(false);
+async function blacklistAllShielded() {
+  const rows = shieldedRows.value;
+  if (!rows.length || blackAllBusy.value) return;
+
+  const ok = await ask({
+    title: `把 ${rows.length} 台服务器全部拉黑？`,
+    message: "会把「已屏蔽」里的每一台地址加进黑名单，之后可以在黑名单里逐台移出。",
+    detail: "不会新增任何屏蔽规则：原来的规则继续生效，仍然挡住以后新出现的服务器。",
+    confirmText: `拉黑 ${rows.length} 台`,
+  });
+  if (!ok) return;
+
+  const prevSettings = settings.value;
+  const prevRows = servers.value;
+  const prevList = prevSettings?.serverBlacklist ?? [];
+  const seen = new Set(prevList.map((addr) => addr.trim().toLowerCase()));
+  const added: string[] = [];
+  for (const server of rows) {
+    const addr = server.addr.trim();
+    const key = addr.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    added.push(addr);
+  }
+  if (!added.length) {
+    toast.info("这些服务器已经在黑名单里了");
+    return;
+  }
+
+  const next = [...prevList, ...added];
+  blackAllBusy.value = true;
+  // 先写本地 settings 再重算：remark 读的就是这份黑名单
+  if (settings.value) settings.value = { ...settings.value, serverBlacklist: next };
+  servers.value = remark(prevRows, blocks.value);
+  try {
+    const saved = await api.setServerBlacklist(next);
+    if (settings.value) settings.value = { ...settings.value, serverBlacklist: saved };
+    // 拉黑后这些行都不再算「已屏蔽」，留在那个页签只会看到空列表
+    serverTab.value = "black";
+    toast.success(`已把 ${added.length} 台服务器加入黑名单`);
+  } catch (err) {
+    if (prevSettings) settings.value = prevSettings;
+    servers.value = prevRows;
+    toast.error(toMessage(err));
+  } finally {
+    blackAllBusy.value = false;
   }
 }
 
@@ -2805,9 +2957,23 @@ function matchRule(server: ServerInfo, rules: ServerBlockRule[]): ServerBlockRul
   );
 }
 
-/** 按当前规则重算每一行的 `blockedBy`，页签归属随之更新 */
+/**
+ * 按当前规则重算每一行的 `blockedBy`，页签归属随之更新。
+ *
+ * 黑名单不存进规则表，但判定必须一起做：这里把它临时拼成 `kind = "black"` 的
+ * 规则交给 `matchRule`，匹配口径与后端 `servers::block_hit` 完全一致。
+ */
 function remark(rows: ServerInfo[], rules: ServerBlockRule[]): ServerInfo[] {
-  return rows.map((s) => ({ ...s, blockedBy: matchRule(s, rules) }));
+  const black: ServerBlockRule[] = (settings.value?.serverBlacklist ?? [])
+    .filter((addr) => addr.trim())
+    .map((addr, index) => ({
+      id: `black:${index}`,
+      kind: "black",
+      value: addr.trim(),
+      enabled: true,
+    }));
+  const all = [...rules, ...black];
+  return rows.map((s) => ({ ...s, blockedBy: matchRule(s, all) }));
 }
 
 /** 规则值的中文说明，列表里用来交代「为什么被挡」 */
@@ -2820,25 +2986,33 @@ function blockReason(rule: ServerBlockRule): string {
 }
 
 /**
- * 移出黑名单 = 删掉那条 `black` 规则。
+ * 移出黑名单 = 从 `serverBlacklist` 里删掉这个地址（含「只写 IP」的条目）。
  *
- * 只认 black：拉黑是一台一条，删掉不影响别人。规则型屏蔽（地址/名称/地图）不在这里撤销——
- * 那些规则管着一批服务器，要改就去「屏蔽」弹窗改整条规则。
+ * 不碰屏蔽规则：规则型屏蔽（地址段 / 名称 / 地图）管着一批服务器，
+ * 要改就去「规则」弹窗改整条规则，不会因为移出一台就误删别人的挡板。
  */
 async function unblacklistServer(server: ServerInfo) {
-  const rule = server.blockedBy;
-  if (!rule || rule.kind !== "black") return;
-  const prev = blocks.value;
+  const addr = server.addr.trim().toLowerCase();
+  const ip = ipOf(server.addr);
+  const prevSettings = settings.value;
   const prevRows = servers.value;
-  const next = prev.filter((r) => r.id !== rule.id);
-  if (settings.value) settings.value = { ...settings.value, serverBlocks: next };
-  servers.value = remark(prevRows, next);
+  const prevList = prevSettings?.serverBlacklist ?? [];
+  const next = prevList.filter((raw) => {
+    const value = raw.trim().toLowerCase();
+    return value !== addr && value !== ip;
+  });
+  if (next.length === prevList.length) {
+    toast.info("黑名单里没有这一台");
+    return;
+  }
+  if (settings.value) settings.value = { ...settings.value, serverBlacklist: next };
+  servers.value = remark(prevRows, blocks.value);
   try {
-    const saved = await api.setServerBlocks(next);
-    if (settings.value) settings.value = { ...settings.value, serverBlocks: saved };
+    const saved = await api.setServerBlacklist(next);
+    if (settings.value) settings.value = { ...settings.value, serverBlacklist: saved };
     toast.success(`已移出黑名单：${server.name || server.addr}`);
   } catch (err) {
-    if (settings.value) settings.value = { ...settings.value, serverBlocks: prev };
+    if (prevSettings) settings.value = prevSettings;
     servers.value = prevRows;
     toast.error(toMessage(err));
   }
@@ -3481,8 +3655,8 @@ function copyXhairAutoexec() {
               </button>
             </div>
             <p class="hint">
-              7.2 是所有引擎分支都吃的老格式；7.3/7.4 在头后多 8 字节资源目录，
-              Source 2013+ 工具链期望这种写法。喷漆默认用 7.2 最稳。
+              7.1 是 HL2 时代的老格式（头短 16 字节），7.2 是所有分支都吃的默认档；
+              7.3/7.4 在头后多 8 字节资源目录，Source 2013+ 工具链期望这种写法。
             </p>
           </div>
 
@@ -3920,7 +4094,7 @@ function copyXhairAutoexec() {
     <!-- ================= VPK ================= -->
     <div v-else-if="tab === 'vpk'" class="pane">
       <div class="vpk-grid">
-        <div class="card panel">
+        <div ref="vpkCardEl" class="card panel">
           <div class="panel-head">
             <h2>结构预览</h2>
             <div class="head-actions">
@@ -3945,21 +4119,61 @@ function copyXhairAutoexec() {
               <span class="chip">v{{ vpk.version }}</span>
               <span class="chip">{{ vpk.fileCount }} 个文件 · {{ formatBytes(vpk.totalBytes) }}</span>
               <span class="facts-actions">
-                <button class="link" :disabled="allExpanded" @click="expandAll">
+                <button
+                  class="link"
+                  :disabled="!!filterQuery || allExpanded"
+                  :title="filterQuery ? '筛选时命中的分支已经全部展开' : ''"
+                  @click="expandAll"
+                >
                   <Icon name="arrowDown" :size="11" /> 全部展开
                 </button>
-                <button class="link" :disabled="!expandablePaths.length" @click="collapseAll">
+                <button
+                  class="link"
+                  :disabled="!!filterQuery || !expandablePaths.length"
+                  :title="filterQuery ? '筛选时命中的分支已经全部展开' : ''"
+                  @click="collapseAll"
+                >
                   <Icon name="arrowUp" :size="11" /> 全部收起
                 </button>
               </span>
             </div>
 
+            <!-- 按文件名筛选：两万多个文件的包，靠点目录一层层找太慢 -->
+            <label class="vpk-search">
+              <Icon name="search" :size="13" class="vpk-search-icon" />
+              <input
+                v-model="vpkFilter"
+                class="input"
+                placeholder="按文件名筛选，也可以带目录（如 hud / materials/vgui）"
+                spellcheck="false"
+                @keydown.esc="vpkFilter = ''"
+              />
+              <button
+                v-if="vpkFilter"
+                class="clear"
+                title="清空筛选（Esc）"
+                @click.prevent="vpkFilter = ''"
+              >
+                <Icon name="x" :size="11" />
+              </button>
+            </label>
+
+            <div v-if="filterQuery" class="vpk-hit" :class="{ none: !filterHits.files }">
+              {{
+                filterHits.files
+                  ? `筛出 ${filterHits.files} 个文件`
+                  : `没有文件名包含「${vpkFilter.trim()}」的条目`
+              }}
+            </div>
+
             <!-- 行数很多的包（几千个文件）不做过渡：几百个元素同时 FLIP 会明显掉帧，
                  这时 View 是「一眼扫完」，动画反而碍事 -->
             <TransitionGroup
+              v-if="treeRows.length"
               :name="treeRows.length > 300 ? 'tree-off' : 'tree'"
               tag="div"
               class="tree"
+              @scroll.passive="onTreeScroll"
             >
               <div
                 v-for="row in treeRows"
@@ -3978,7 +4192,11 @@ function copyXhairAutoexec() {
                   :name="nodeIcon(row.node)"
                   :size="12"
                   class="tree-icon"
-                  :class="{ folded: row.node.kind === 'dir' && !expanded[row.node.path] }"
+                  :class="{
+                    folded:
+                      row.node.kind === 'dir' &&
+                      (filterQuery ? filterClosed.has(row.node.path) : !expanded[row.node.path]),
+                  }"
                 />
                 <span class="tree-name">{{ row.node.name }}</span>
                 <!-- 右侧两列定宽：文件行「CRC + 大小」，目录行「N 项 + 大小」，
@@ -4013,6 +4231,13 @@ function copyXhairAutoexec() {
                 </span>
               </div>
             </TransitionGroup>
+
+            <div v-if="!treeRows.length" class="empty-mini tree-empty">
+              <Icon :name="filterQuery ? 'search' : 'package'" :size="20" />
+              <p v-if="filterQuery">包里没有文件名包含「{{ vpkFilter.trim() }}」的条目</p>
+              <p v-else>这个包里没有文件</p>
+              <span v-if="filterQuery" class="faint">换个关键字试试，Esc 可以清空筛选</span>
+            </div>
           </template>
         </div>
 
@@ -4371,6 +4596,17 @@ function copyXhairAutoexec() {
             <span v-if="filterActive" class="f-count">
               {{ visibleRows.length }} / {{ rows.length }} 台
             </span>
+            <!-- 全部拉黑：屏蔽列表是「被规则连累」的一批，整批不要时逐台点太累；
+                 只在「已屏蔽」有内容时出现，平时不占位置 -->
+            <button
+              v-if="serverTab === 'shielded' && shieldedCount"
+              class="f-refresh"
+              :disabled="blackAllBusy"
+              :title="`把「已屏蔽」里的 ${shieldedCount} 台全部加入黑名单（原屏蔽规则保留）`"
+              @click="blacklistAllShielded"
+            >
+              <Icon name="ban" :size="12" /> {{ blackAllBusy ? "拉黑中…" : "全部拉黑" }}
+            </button>
             <!-- 规则只在「已屏蔽」页签露出：那里才是「为什么被挡、怎么改规则」的地方，
                  在「全部」摆着只会让人以为它能筛什么 -->
             <button
@@ -5765,6 +6001,67 @@ function copyXhairAutoexec() {
   display: inline-flex;
   align-items: center;
   gap: 10px;
+}
+
+/* 结构树筛选：输入框占满一行，命中数贴在右下角的小字里 */
+.vpk-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 7px;
+}
+
+.vpk-search .input {
+  height: 28px;
+  padding-left: 28px;
+  padding-right: 28px;
+  font-size: 11.5px;
+}
+
+.vpk-search-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+
+.vpk-search .clear {
+  position: absolute;
+  right: 5px;
+  display: grid;
+  place-items: center;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.vpk-search .clear:hover {
+  color: var(--text);
+  background: var(--hover-strong);
+}
+
+.vpk-hit {
+  margin: -1px 0 7px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.vpk-hit.none {
+  color: var(--warn-text);
+}
+
+/* 筛选没结果时，树上只剩一个“没有”的提示，别留个空边框 */
+.tree-empty {
+  flex: 1 1 0;
+  min-height: 150px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  padding: 18px 12px;
 }
 
 .facts-actions .link {

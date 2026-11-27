@@ -293,6 +293,7 @@ let settings: Settings = {
   startView: "home",
   serverViaProxy: true,
   serverBlocks: [],
+  serverBlacklist: [],
   favoriteServers: [],
   lastScanAt: now - 3_600_000,
   lastScanCount: gameMods.length,
@@ -1046,8 +1047,22 @@ export const mockApi = {
 
   async setServerBlocks(blocks: ServerBlockRule[]): Promise<ServerBlockRule[]> {
     await delay(60);
-    settings = { ...settings, serverBlocks: blocks };
-    return blocks;
+    // 黑名单独立了：规则表不再接收单台条目
+    settings = { ...settings, serverBlocks: blocks.filter((r) => r.kind !== "black") };
+    return settings.serverBlocks;
+  },
+
+  async setServerBlacklist(addrs: string[]): Promise<string[]> {
+    await delay(60);
+    const out: string[] = [];
+    for (const raw of addrs) {
+      const value = raw.trim();
+      if (!value) continue;
+      if (out.some((saved) => saved.toLowerCase() === value.toLowerCase())) continue;
+      out.push(value);
+    }
+    settings = { ...settings, serverBlacklist: out };
+    return out;
   },
 
   async toggleFavorite(addr: string): Promise<string[]> {

@@ -3,10 +3,15 @@
 //! 为什么不解析 PNG/JPG：解码图片是另一件事，前端 `<canvas>` 本来就拿得到
 //! RGBA 像素，直接传 `w*h*4` 字节过来最省事，也避免为此引入图片解码依赖。
 //!
-//! VTF 头基础长度 80 字节。7.2 版数据紧随其后（缩略图在前、主图像在后）；
-//! 7.3/7.4 版在 80 字节基础头之后追加资源目录，每条 8 字节：带缩略图时两条
-//! （tag=0x01 缩略图、tag=0x30 主图像），`headerSize` 为 96；不带缩略图时一条，
-//! `headerSize` 为 88。像素按「最小 mip 在前、mip0 在最后」排列。
+//! VTF 头有两个长度：7.0/7.1 是 64 字节（写到低分辨率图高为止，按 4 字节对齐
+//! 补齐）；7.2 起补到 80 字节（新增 depth，并预留 numResources 的位置）。
+//! 7.2 的数据紧随 80 字节头之后（缩略图在前、主图像在后）；7.3/7.4 在 80 字节
+//! 基础头之后追加资源目录，每条 8 字节：带缩略图时两条（tag=0x01 缩略图、
+//! tag=0x30 主图像），`headerSize` 为 96；不带缩略图时一条，`headerSize` 为 88。
+//! 像素按「最小 mip 在前、mip0 在最后」排列。
+//!
+//! 7.1 是 HL2 刚发布时的老格式，留着是为了迁就只认这个版本的旧工具：它的头
+//! 短 16 字节，其余字段与 7.2 一一对应，图像数据整体前移，文件也小 16 字节。
 //! 动图（多帧）时，布局为 mip-major / frame-minor：先某一个 mip 层级的所有帧，
 //! 再下一个 mip 层级，依此类推。
 //!
@@ -17,8 +22,10 @@ use crate::error::{AppError, AppResult};
 use crate::l4d2::vpk_write::{write_vpk, PackEntry};
 
 const VTF_SIGNATURE: &[u8; 4] = b"VTF\0";
-/// VTF 7.2 的头部长度
+/// VTF 7.2+ 的基础头长度
 const VTF_HEADER_SIZE: u32 = 80;
+/// VTF 7.0/7.1 的头长度：写到低分辨率图高（偏移 62）为止，对齐补齐到 64
+const VTF_HEADER_SIZE_V71: u32 = 64;
 const IMAGE_FORMAT_RGBA8888: u32 = 0;
 const IMAGE_FORMAT_BGR888: u32 = 3;
 const IMAGE_FORMAT_BGRA8888: u32 = 12;
@@ -52,15 +59,18 @@ pub const MAX_SPRAY_ITEMS: usize = 16;
 
 /// VTF 文件格式版本。
 ///
+/// - 7.1：HL2 刚发布时的老格式（spheremap 时代）。头只有 64 字节，比 7.2 少
+///   16 字节；留着是为了迁就只认 7.1 的旧工具。
 /// - 7.2：Source 早期分支（含 L4D2）最稳妥的选择，80 字节头 + 数据紧随其后。
 /// - 7.3/7.4：Source 2013+ 工具链期望的写法，80 字节基础头之后追加 8 字节
 ///   「资源目录」条目（一条主图像数据，tag=0x30），`headerSize` 字段变成 88。
 ///
-/// 7.3 与 7.4 结构完全相同，只是 minor 号不同（7.4 加了对更新的像素格式支持，
-/// 我们用的 DXT1/DXT5/BGRA/BGR 在两者里都能写）。默认 7.2，因为喷漆这条路
-/// 在所有分支上都吃 7.2，而部分老引擎读不懂带资源目录的 7.3+。
+/// 7.3 与 7.4 结构完全相同，只是 minor 号不同（7.4 修了 Xbox 360 TV 输出的
+/// 伽马校正，与 7.3 位级等价）。默认 7.2，因为喷漆这条路在所有分支上都吃 7.2，
+/// 而部分老引擎读不懂带资源目录的 7.3+。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VtfVersion {
+    V7_1,
     #[default]
     V7_2,
     V7_3,
@@ -68,14 +78,15 @@ pub enum VtfVersion {
 }
 
 impl VtfVersion {
-    /// 解析前端传来的字符串（`"7.2"` / `"7.3"` / `"7.4"`，空串走默认 7.2）
+    /// 解析前端传来的字符串（`"7.1"` / `"7.2"` / `"7.3"` / `"7.4"`，空串走默认 7.2）
     pub fn parse(raw: &str) -> AppResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "7.1" | "71" | "v7.1" => Ok(Self::V7_1),
             "" | "7.2" | "72" | "v7.2" => Ok(Self::V7_2),
             "7.3" | "73" | "v7.3" => Ok(Self::V7_3),
             "7.4" | "74" | "v7.4" => Ok(Self::V7_4),
             other => Err(AppError::other(format!(
-                "不支持的 VTF 版本：{other}（可选 7.2 / 7.3 / 7.4）"
+                "不支持的 VTF 版本：{other}（可选 7.1 / 7.2 / 7.3 / 7.4）"
             ))),
         }
     }
@@ -86,6 +97,7 @@ impl VtfVersion {
 
     pub fn minor(self) -> u32 {
         match self {
+            Self::V7_1 => 1,
             Self::V7_2 => 2,
             Self::V7_3 => 3,
             Self::V7_4 => 4,
@@ -97,15 +109,15 @@ impl VtfVersion {
         matches!(self, Self::V7_3 | Self::V7_4)
     }
 
-    /// 完整头大小（基础 80 + 每资源 8 字节），写进 VTF 的 headerSize 字段。
+    /// 完整头大小（写进 VTF 的 headerSize 字段）。
     ///
-    /// 7.2 没有资源目录，恒为 80；7.3/7.4 由调用方按资源条数传入
-    /// （带缩略图 2 条 → 96，不带 1 条 → 88）。
+    /// 7.1 恒为 64；7.2 恒为 80（都没有资源目录）；7.3/7.4 由调用方按资源条数
+    /// 传入（带缩略图 2 条 → 96，不带 1 条 → 88）。
     pub fn header_size(self, num_resources: u32) -> u32 {
-        if self.has_resource_dir() {
-            VTF_HEADER_SIZE + num_resources * 8
-        } else {
-            VTF_HEADER_SIZE
+        match self {
+            Self::V7_1 => VTF_HEADER_SIZE_V71,
+            Self::V7_3 | Self::V7_4 => VTF_HEADER_SIZE + num_resources * 8,
+            Self::V7_2 => VTF_HEADER_SIZE,
         }
     }
 }
@@ -196,7 +208,7 @@ pub struct SprayOptions {
     pub title: String,
     pub author: String,
     pub format: PixelFormat,
-    /// VTF 文件格式版本（7.2 / 7.3 / 7.4）
+    /// VTF 文件格式版本（7.1 / 7.2 / 7.3 / 7.4）
     pub version: VtfVersion,
     pub mipmaps: bool,
     /// UnlitGeneric / DecalModulate / LightmappedGeneric
@@ -428,7 +440,7 @@ pub fn build_vtf_with_frames(
         *v *= inv_frames;
     }
 
-    // 带缩略图时 7.3/7.4 有两条资源（缩略图 + 主图像），7.2 没有资源目录
+    // 带缩略图时 7.3/7.4 有两条资源（缩略图 + 主图像），7.1/7.2 没有资源目录
     let has_thumb = true;
     let num_resources: u32 = if version.has_resource_dir() {
         if has_thumb { 2 } else { 1 }
@@ -465,12 +477,24 @@ pub fn build_vtf_with_frames(
         out.push(0); // lowResWidth
         out.push(0); // lowResHeight
     }
-    out.extend_from_slice(&1u16.to_le_bytes()); // depth
-    out.extend_from_slice(&[0u8; 3]); // padding2
-    out.extend_from_slice(&num_resources.to_le_bytes()); // numResources
-    out.extend_from_slice(&[0u8; 8]); // padding3
+    // depth 及之后的字段是 7.2 才补进来的；7.1 的头到低分辨率图高就结束了，
+    // 这 16 字节在 7.1 文件里根本不存在（不是写成 0），否则图像数据会整体后移
+    if version != VtfVersion::V7_1 {
+        out.extend_from_slice(&1u16.to_le_bytes()); // depth（2D 贴图恒为 1）
+        out.extend_from_slice(&[0u8; 3]); // padding2
+        out.extend_from_slice(&num_resources.to_le_bytes()); // numResources
+        out.extend_from_slice(&[0u8; 8]); // padding3
+    } else {
+        // 7.1 的头到此 63 字节，补 1 字节对齐到 64
+        out.push(0);
+    }
 
-    debug_assert_eq!(out.len(), VTF_HEADER_SIZE as usize);
+    // 到这里只写了「基础头」：7.1 是 64 字节，7.2+ 是 80 字节
+    debug_assert_eq!(
+        out.len(),
+        version.header_size(0) as usize,
+        "基础头长度"
+    );
 
     // 7.3+ 资源目录。偏移是绝对位置：缩略图紧跟头，主图像在缩略图之后
     if version.has_resource_dir() {
@@ -1556,6 +1580,57 @@ mod tests {
         assert_eq!(vtf.len(), img_off + (1 + 4 + 16) * 4);
     }
 
+    /// 7.1 的头只有 64 字节（7.2 补到 80 时新增了 depth 与 numResources 位置），
+    /// 图像数据整体前移 16 字节，前 64 字节与 7.2 一一对应。
+    #[test]
+    fn vtf_71_writes_64_byte_header() {
+        let data = solid(4, 4, [10, 20, 30, 255]);
+        let v71 = build_vtf(4, 4, &data, PixelFormat::Dxt5, false, VtfVersion::V7_1).unwrap();
+        let v72 = build_vtf(4, 4, &data, PixelFormat::Dxt5, false, VtfVersion::V7_2).unwrap();
+
+        assert_eq!(&v71[0..4], b"VTF\0");
+        assert_eq!(u32::from_le_bytes([v71[4], v71[5], v71[6], v71[7]]), 7);
+        assert_eq!(
+            u32::from_le_bytes([v71[8], v71[9], v71[10], v71[11]]),
+            1,
+            "minor"
+        );
+        assert_eq!(
+            u32::from_le_bytes([v71[12], v71[13], v71[14], v71[15]]),
+            VTF_HEADER_SIZE_V71,
+            "7.1 头 64 字节"
+        );
+        // 前 64 字节里只有三处不同：minor（8）、headerSize（12）、
+        // 以及 7.1 的末位 padding（63）对上 7.2 的 depth 低字节（1）
+        let diff: Vec<usize> = (0..64).filter(|&i| v71[i] != v72[i]).collect();
+        assert_eq!(diff, vec![8, 12, 63], "7.1 头与 7.2 的差异仅在版本号与尾部字段");
+        assert_eq!(&v71[16..63], &v72[16..63], "头中段逐字节相同");
+        assert_eq!(v71.len(), v72.len() - 16, "比 7.2 少 16 字节");
+
+        let thumb_len = PixelFormat::Dxt1.level_bytes(4, 4);
+        assert_eq!(
+            v71.len(),
+            VTF_HEADER_SIZE_V71 as usize + thumb_len + PixelFormat::Dxt5.level_bytes(4, 4),
+            "缩略图紧跟 64 字节头"
+        );
+        assert_eq!(&v71[64..], &v72[80..], "图像数据整体前移 16 字节");
+
+        assert_eq!(
+            vtf_size_estimate(4, 4, 1, PixelFormat::Dxt5, false, VtfVersion::V7_1),
+            v71.len()
+        );
+    }
+
+    #[test]
+    fn accepts_71_spelling_variants() {
+        for raw in ["7.1", "71", "v7.1", "V7.1"] {
+            assert_eq!(VtfVersion::parse(raw).unwrap(), VtfVersion::V7_1, "{raw}");
+        }
+        // 空串还是默认 7.2，没被 7.1 抢走
+        assert_eq!(VtfVersion::parse("").unwrap(), VtfVersion::V7_2);
+        assert!(VtfVersion::parse("7.0").is_err());
+    }
+
     /// 7.3/7.4 在 80 字节基础头之后追加资源条目（每条 8 字节）。
     /// 带缩略图时是两条：低分辨率(tag=0x01) + 主图像(tag=0x30)，headerSize=96。
     #[test]
@@ -2067,7 +2142,7 @@ mod tests {
     /// 二进制可复现性：同一张图、同一套参数，生成出来的 VTF 必须逐字节相同。
     ///
     /// 只测单帧（本阶段范围）。分辨率铺开到 1×1 / 2×2 边界、非方形、1024²、
-    /// 以及 1020×1020 高清例外；格式覆盖全部 5 种，版本覆盖 7.2/7.3/7.4，
+    /// 以及 1020×1020 高清例外；格式覆盖全部 5 种，版本覆盖 7.2/7.3/7.4（7.1 只是头短 16 字节，另有专门用例），
     /// mipmap 开/关都测。每组合连生成两次比对，任何随机数、时间戳、HashMap
     /// 迭代顺序或未初始化 padding 都会在这里现形。
     ///

@@ -6052,7 +6052,20 @@ pub async fn servers_browse(
     let settings = state.settings()?;
     let via_proxy = settings.server_via_proxy;
     let proxy = settings.proxy_url();
-    let blocks = settings.server_blocks.clone();
+    // 黑名单和屏蔽规则分两份存，但判定是同一套：这里把黑名单临时拼成
+    // kind = "black" 的规则一起交给 block_hit（black 优先级最高，命中即归「黑名单」）。
+    let mut blocks = settings.server_blocks.clone();
+    blocks.extend(
+        settings
+            .server_blacklist
+            .iter()
+            .map(|addr| crate::settings::ServerBlock {
+                id: format!("black:{addr}"),
+                kind: "black".to_string(),
+                value: addr.clone(),
+                enabled: true,
+            }),
+    );
     logs::info(
         "servers",
         format!("servers_browse · region={region} · viaProxy={via_proxy}"),
@@ -6081,6 +6094,11 @@ pub fn server_blocks_set(
             continue;
         }
         let kind = rule.kind().to_string();
+        // 拉黑已经独立成 server_blacklist：规则表不再收单台条目
+        // （老配置的 black 规则在 settings::sanitize 里已经搬走）
+        if kind == "black" {
+            continue;
+        }
         if out
             .iter()
             .any(|r| r.kind == kind && r.value.eq_ignore_ascii_case(&value))
@@ -6111,6 +6129,37 @@ pub fn server_blocks_set(
         ),
     );
     Ok(saved.server_blocks)
+}
+
+/// 整体替换黑名单（手动拉黑的单台服务器），返回清洗后的地址列表。
+///
+/// 和规则分开一份数据：进「黑名单」不会在「规则」弹窗里多出一条，
+/// 撤销也是从这份列表里删掉，不碰任何规则。
+#[tauri::command]
+pub fn server_blacklist_set(
+    state: State<'_, AppState>,
+    addrs: Vec<String>,
+) -> AppResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for addr in addrs {
+        let value = addr.trim().to_string();
+        if value.is_empty() {
+            continue;
+        }
+        if out.iter().any(|saved| saved.eq_ignore_ascii_case(&value)) {
+            continue;
+        }
+        if out.len() >= 2000 {
+            break;
+        }
+        out.push(value);
+    }
+    let saved = state.mutate_settings(|s| s.server_blacklist = out.clone())?;
+    logs::cmd(
+        "settings",
+        format!("黑名单已更新（{} 台）", saved.server_blacklist.len()),
+    );
+    Ok(saved.server_blacklist)
 }
 
 /// 搜服务器要不要经代理出去（列表来自中转接口，直连多数网络就够）。
@@ -6264,7 +6313,7 @@ pub struct SprayRequest {
     pub rgba: String,
     #[serde(default)]
     pub format: String,
-    /// VTF 文件格式版本（`"7.2"` / `"7.3"` / `"7.4"`，默认 7.2）
+    /// VTF 文件格式版本（`"7.1"` / `"7.2"` / `"7.3"` / `"7.4"`，默认 7.2）
     #[serde(default)]
     pub version: String,
     #[serde(default)]
@@ -6461,7 +6510,7 @@ pub struct SprayPlanRequest {
     pub height: u32,
     #[serde(default)]
     pub format: String,
-    /// VTF 文件格式版本（`"7.2"` / `"7.3"` / `"7.4"`，默认 7.2）
+    /// VTF 文件格式版本（`"7.1"` / `"7.2"` / `"7.3"` / `"7.4"`，默认 7.2）
     #[serde(default)]
     pub version: String,
     #[serde(default)]

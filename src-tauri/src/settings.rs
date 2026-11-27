@@ -392,6 +392,14 @@ pub struct Settings {
     pub server_via_proxy: bool,
     /// 服务器屏蔽规则：命中的服务器不会出现在搜索结果里
     pub server_blocks: Vec<ServerBlock>,
+    /// 手动拉黑的服务器地址（`ip:port`，也可以只写 IP 挡住该 IP 的所有端口）。
+    ///
+    /// 和「屏蔽规则」分两份存：规则管「这一类不要」（地址段 / 名字 / 地图），
+    /// 拉黑管「这一台不要」。混在一张表里会让规则弹窗塞满单台条目，用户也分不清
+    /// 「被规则连累的」和「我亲手禁的」。旧版本存在 `server_blocks` 里的
+    /// `kind = "black"` 条目会在 `sanitize` 时搬过来。
+    #[serde(default)]
+    pub server_blacklist: Vec<String>,
     /// 收藏的服务器地址（`ip:port`），顺序即加入顺序
     pub favorite_servers: Vec<String>,
     /// 调试模式：额外开一个窗口实时显示后台日志
@@ -478,6 +486,7 @@ impl Default for Settings {
             start_view: DEFAULT_START_VIEW.to_string(),
             server_via_proxy: true,
             server_blocks: Vec::new(),
+            server_blacklist: Vec::new(),
             favorite_servers: Vec::new(),
             debug_mode: false,
             show_fps: false,
@@ -610,6 +619,44 @@ impl Settings {
         self.page_motion_ms = self
             .page_motion_ms
             .clamp(PAGE_MOTION_MS_MIN, PAGE_MOTION_MS_MAX);
+
+        // 黑名单：去空白、按小写去重、最多 2000 台（比规则上限宽松，拉黑是逐台加的）
+        let mut seen = std::collections::HashSet::new();
+        self.server_blacklist = self
+            .server_blacklist
+            .iter()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty() && seen.insert(value.to_ascii_lowercase()))
+            .take(2000)
+            .collect();
+
+        // 旧版本把「手动拉黑」也存在规则表里（kind = "black"）。现在黑名单单独一份，
+        // 读盘时搬过去并从规则里移走，升级后「规则」弹窗里不会再冒出一堆单台条目。
+        if self.server_blocks.iter().any(|block| block.kind() == "black") {
+            let mut moved = Vec::new();
+            self.server_blocks.retain(|block| {
+                if block.kind() == "black" {
+                    moved.push(block.value.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for value in moved {
+                let value = value.trim().to_string();
+                if value.is_empty() {
+                    continue;
+                }
+                if self
+                    .server_blacklist
+                    .iter()
+                    .any(|saved| saved.eq_ignore_ascii_case(&value))
+                {
+                    continue;
+                }
+                self.server_blacklist.push(value);
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> AppResult<()> {
@@ -761,7 +808,56 @@ impl Settings {
 
 #[cfg(test)]
 mod settings_tests {
-    use super::{Settings, DEFAULT_DOWNLOAD_BLOCK_MB};
+    use super::{ServerBlock, Settings, DEFAULT_DOWNLOAD_BLOCK_MB};
+
+    /// 老配置把黑名单存在规则表里（kind = "black"）：读盘时搬到 serverBlacklist，
+    /// 并从规则里移走——升级后「规则」弹窗里不能再冒出单台条目。
+    #[test]
+    fn migrates_legacy_black_rules_to_blacklist() {
+        let mut settings = Settings {
+            server_blocks: vec![
+                ServerBlock {
+                    id: "a".into(),
+                    kind: "addr".into(),
+                    value: "127.0.0.1".into(),
+                    enabled: true,
+                },
+                ServerBlock {
+                    id: "b".into(),
+                    kind: "black".into(),
+                    value: "1.2.3.4:27015".into(),
+                    enabled: true,
+                },
+            ],
+            server_blacklist: vec![" 5.6.7.8 ".into(), "1.2.3.4:27015".into()],
+            ..Default::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.server_blocks.len(), 1, "black 条目应搬走");
+        assert_eq!(settings.server_blocks[0].kind, "addr", "普通规则原样保留");
+        // 已有同值的不重复加
+        assert_eq!(
+            settings.server_blacklist,
+            vec!["5.6.7.8", "1.2.3.4:27015"],
+            "黑名单去空白后与搬来的条目合并"
+        );
+    }
+
+    /// 黑名单去空白、忽略大小写去重、丢掉空串。
+    #[test]
+    fn normalizes_blacklist_entries() {
+        let mut settings = Settings {
+            server_blacklist: vec![
+                " 1.2.3.4:27015 ".into(),
+                "1.2.3.4:27015".into(),
+                "   ".into(),
+                "5.6.7.8".into(),
+            ],
+            ..Default::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.server_blacklist, vec!["1.2.3.4:27015", "5.6.7.8"]);
+    }
 
     /// 手改配置写成 7：读进来要回到默认 8，不能真的按 7 切块。
     #[test]
