@@ -150,11 +150,12 @@ const SPRAY_DEFAULTS = {
 const SPRAY = reactive({ ...SPRAY_DEFAULTS });
 
 /**
- * 本次制作是单张还是多张。
- * 单张模式不显示列表（只有一张，列表是多余的），多张模式才列出、排序、逐张命名。
- * 两种模式共用同一份 sprayItems 数据，切模式不会丢图。
+ * 这次要打包的图，一格一张；一格就是「单个喷漆」，多格就是一个合集。
+ *
+ * 不再分「单个 / 多个」模式：模式切换只是限制列表长度，反而让「打包」看起来
+ * 像附加功能。统一成列表后，单个喷漆就是只有一张的列表，「换掉这张图」由
+ * `replaceItemFile` 负责。
  */
-const sprayBatch = ref(false);
 
 /* ---------- 喷漆设置持久化 ---------- */
 
@@ -364,6 +365,8 @@ type SprayItem = {
 const sprayItems = ref<SprayItem[]>([]);
 /** 当前正在编辑的那张（0 = 没有） */
 const activeSprayId = ref(0);
+/** 明细卡看哪一段：体积 / VMT / mip 链（三段共用一张卡，省再叠两张长卡） */
+const sprayDetailTab = ref<"pack" | "vmt" | "mip">("pack");
 let spraySeq = 1;
 /** 批量打包的暂存会话号，第一次暂存时由后端生成 */
 const spraySession = ref("");
@@ -383,6 +386,11 @@ function sprayNameOf(raw: string): string {
     .replace(/[^a-z0-9_-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 32);
+}
+
+/** 文件名 → 贴图名：先去掉扩展名再清洗，否则 `a.jpg` 会变成 `a_jpg` */
+function sprayNameFromFile(fileName: string): string {
+  return sprayNameOf(fileName.replace(/\.[^.]+$/, ""));
 }
 
 /** 文件名 → 显示名：去扩展名，下划线/连字符变空格 */
@@ -432,6 +440,20 @@ function itemNameError(it: SprayItem): string {
     (o) => o.id !== it.id && sprayNameOf(o.name) === name,
   );
   return dup ? "和别的张重名了" : "";
+}
+
+/** 瓦片下面那行小字：错误优先，其次帧数 / 帧率 / 体积 */
+function tileMeta(it: SprayItem, index: number): string {
+  const bad = itemNameError(it) || it.error;
+  if (bad) return bad;
+  if (it.busy) return "处理中…";
+  const labeled = plan.value?.items[index];
+  const size = labeled ? formatBytes(labeled.vtfBytes) : "";
+  if (it.animated) {
+    const kept = it.keep.filter((k) => k !== false).length;
+    return [`${kept} 帧`, `${it.frameRate} fps`, size].filter(Boolean).join(" · ");
+  }
+  return size || "静态";
 }
 
 /**
@@ -617,6 +639,7 @@ function removeItem(id: number) {
     if (next) hydrate(next);
     else clearActive();
   }
+  syncAutoNames();
   void loadPlan();
 }
 
@@ -647,7 +670,8 @@ async function resetSprayWorkspace() {
 
   await clearItems();
   Object.assign(SPRAY, SPRAY_DEFAULTS);
-  sprayBatch.value = false;
+  autoFileName = "";
+  autoTitle = "";
   frameRate.value = 5;
   rateDirty.value = false;
   buildProgress.value = "";
@@ -718,9 +742,9 @@ function onRowPointerMove(e: PointerEvent) {
     document.body.classList.add("row-dragging");
     window.getSelection()?.removeAllRanges();
   }
-  // 捕获之后事件都回到源行，目标行只能靠坐标反查
+  // 捕获之后事件都回到源格，目标格只能靠坐标反查
   const under = document.elementFromPoint(e.clientX, e.clientY);
-  const rowEl = under?.closest<HTMLElement>(".spray-row[data-row-index]");
+  const rowEl = under?.closest<HTMLElement>("[data-row-index]");
   if (!rowEl) {
     dragOverIndex.value = null;
     return;
@@ -732,7 +756,15 @@ function onRowPointerMove(e: PointerEvent) {
   }
   dragOverIndex.value = index;
   const rect = rowEl.getBoundingClientRect();
-  dropSide.value = e.clientY > rect.top + rect.height / 2 ? "after" : "before";
+  // 网格瓦片一行里是从左往右读的，按左右中线判前后；竖列表按上下中线
+  const horizontal = rowEl.classList.contains("spray-tile");
+  dropSide.value = horizontal
+    ? e.clientX > rect.left + rect.width / 2
+      ? "after"
+      : "before"
+    : e.clientY > rect.top + rect.height / 2
+      ? "after"
+      : "before";
 }
 
 function onRowPointerUp(e: PointerEvent) {
@@ -759,10 +791,63 @@ function onDragKeydown(e: KeyboardEvent) {
   if (e.key === "Escape" && draggingRow.value) releasePress();
 }
 
+/** 文件对话框与拖拽共用的图片后缀清单 */
+const IMAGE_ACCEPT = "image/png,image/jpeg,image/webp,image/bmp,image/gif,image/apng,image/avif";
+
 /**
- * 解析文件 → 建条目 → 渲染帧（静态）或抽帧（动图）。
+ * 把一张图灌进条目：解码 → 动图抽帧 / 静态渲染帧。
  *
- * 逐个处理：一张坏图不该连累整批；而且 16 张 GIF 同时抽帧会把主线程顶死。
+ * 名字（`name` / `label`）不在这里定：新增按文件名起、替换保留用户改过的，
+ * 由调用方决定。坏图只标在条目上，不抛 —— 一张坏图不该连累整批。
+ */
+async function fillItemFromFile(item: SprayItem, file: File) {
+  item.file = file;
+  item.fileName = file.name;
+  item.image = null;
+  item.frames = [];
+  item.thumb = "";
+  item.error = "";
+  item.keep = [];
+  item.animated = false;
+  item.busy = true;
+  try {
+    item.image = await decodeImage(file);
+  } catch {
+    item.error = "这张图片读不出来，换一张 PNG / JPG / GIF 试试";
+    item.busy = false;
+    return;
+  }
+  // 动图源自动按动图处理；高清档放不下多帧
+  item.animated = isAnimatedFile(file) && imageDecoderSupported && !hdMode.value;
+  if (item.animated) {
+    try {
+      const r = await extractFrames(file);
+      if (r.frames.length) {
+        item.frames = r.frames;
+        item.keep = r.keep;
+        item.sourceFps = r.sourceFps;
+        item.sourceFrameCount = r.srcCount;
+        item.frameRate = r.sourceFps || frameRate.value;
+        if (r.skipped > 0) {
+          toast.error(`「${file.name}」有 ${r.skipped} 帧解码失败已跳过`);
+        }
+      } else {
+        item.animated = false;
+        item.error = "动图一帧都解不出来";
+      }
+    } catch (e) {
+      item.animated = false;
+      item.error = `抽帧失败：${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  if (!item.animated) renderItemFrames(item);
+  item.busy = false;
+}
+
+/**
+ * 追加图片到列表，最多 16 张。
+ *
+ * 逐个处理：16 张 GIF 同时抽帧会把主线程顶死；顺带让「处理中…」一格一格亮。
  */
 async function addFiles(files: File[]) {
   const images = files.filter(isImageFile);
@@ -770,34 +855,27 @@ async function addFiles(files: File[]) {
     toast.error("这些文件里没有图片，喷漆只支持 PNG / JPG / WebP / GIF / BMP");
     return;
   }
-  // 单张模式：只保留最后选的那张（多选时提示），先清掉旧图再走同一套建条目流程
-  if (!sprayBatch.value && sprayItems.value.length) {
-    await clearItems();
-  }
-  const limit = sprayBatch.value ? MAX_SPRAY_ITEMS : 1;
-  const room = limit - sprayItems.value.length;
+  const room = MAX_SPRAY_ITEMS - sprayItems.value.length;
   if (room <= 0) {
     toast.error(`一个包最多 ${MAX_SPRAY_ITEMS} 张喷漆，先删掉几张再加`);
     return;
   }
-  // 多张取最前 room 张；单张只留最后选的那张（跟文件对话框里最后点中的一致）
-  const take = sprayBatch.value ? images.slice(0, room) : images.slice(-1);
+  const take = images.slice(0, room);
   if (take.length < images.length) {
-    toast.info(
-      sprayBatch.value
-        ? `最多 ${MAX_SPRAY_ITEMS} 张，多出来的 ${images.length - take.length} 张没有加进来`
-        : "单个喷漆只取最后选的这张",
-    );
+    toast.info(`最多 ${MAX_SPRAY_ITEMS} 张，多出来的 ${images.length - take.length} 张没有加进来`);
   }
   const wasEmpty = sprayItems.value.length === 0;
 
   for (const file of take) {
     const index = sprayItems.value.length + 1;
+    // 名字要先算再 push：uniqueSprayName 会把列表里现有的都算作占用
+    const name = uniqueSprayName(sprayNameFromFile(file.name) || `spray_${index}`);
+    const label = labelFromFile(file.name) || `喷漆 ${index}`;
     const item: SprayItem = {
       id: spraySeq++,
       fileName: file.name,
-      name: uniqueSprayName(sprayNameOf(file.name) || `spray_${index}`),
-      label: labelFromFile(file.name) || `喷漆 ${index}`,
+      name,
+      label,
       nameTouched: false,
       labelTouched: false,
       file,
@@ -813,48 +891,10 @@ async function addFiles(files: File[]) {
       busy: true,
     };
     sprayItems.value.push(item);
-    try {
-      item.image = await decodeImage(file);
-    } catch {
-      item.error = "这张图片读不出来，换一张 PNG / JPG / GIF 试试";
-      item.busy = false;
-      continue;
-    }
-    // 动图源自动按动图处理；高清档放不下多帧
-    item.animated = isAnimatedFile(file) && imageDecoderSupported && !hdMode.value;
-    if (item.animated) {
-      try {
-        const r = await extractFrames(file);
-        if (r.frames.length) {
-          item.frames = r.frames;
-          item.keep = r.keep;
-          item.sourceFps = r.sourceFps;
-          item.sourceFrameCount = r.srcCount;
-          item.frameRate = r.sourceFps || frameRate.value;
-          if (r.skipped > 0) {
-            toast.error(`「${file.name}」有 ${r.skipped} 帧解码失败已跳过`);
-          }
-        } else {
-          item.animated = false;
-          item.error = "动图一帧都解不出来";
-        }
-      } catch (e) {
-        item.animated = false;
-        item.error = `抽帧失败：${e instanceof Error ? e.message : String(e)}`;
-      }
-    }
-    if (!item.animated) renderItemFrames(item);
-    item.busy = false;
+    await fillItemFromFile(item, file);
   }
 
-  const first = take[0];
-  if (!SPRAY.fileName) {
-    SPRAY.fileName = take.length > 1 ? "spray_pack" : sprayNameOf(first.name) || "spray";
-  }
-  if (!SPRAY.title || SPRAY.title === "我的喷漆") {
-    SPRAY.title = take.length > 1 ? "我的喷漆合集" : labelFromFile(first.name);
-  }
-
+  syncAutoNames();
   const target = wasEmpty
     ? sprayItems.value[0]
     : sprayItems.value.find((i) => i.id === activeSprayId.value) ?? sprayItems.value[0];
@@ -863,11 +903,66 @@ async function addFiles(files: File[]) {
   await loadPlan();
 }
 
+/**
+ * 自动填的 VPK 文件名 / 合集名：跟着「一张」还是「多张」走。
+ *
+ * 只在用户没自己改过时才覆盖（记着上次自动填的值）。否则加第 2 张后，
+ * 文件名还挂着第一张的贴图名，看着像只打了那一张。
+ */
+let autoFileName = "";
+let autoTitle = "";
+
+function syncAutoNames() {
+  const first = sprayItems.value[0];
+  if (!first) return;
+  const many = sprayItems.value.length > 1;
+  const wantName = many ? "spray_pack" : sprayNameFromFile(first.fileName) || "spray";
+  if (!SPRAY.fileName || SPRAY.fileName === autoFileName) {
+    SPRAY.fileName = wantName;
+    autoFileName = wantName;
+  }
+  const wantTitle = many ? "我的喷漆合集" : labelFromFile(first.fileName);
+  if (!SPRAY.title || SPRAY.title === autoTitle || SPRAY.title === "我的喷漆") {
+    SPRAY.title = wantTitle;
+    autoTitle = wantTitle;
+  }
+}
+
+/**
+ * 换掉某一格的图，其它格不动。
+ *
+ * 名字还是自动起的（没被用户改过）就跟着新文件名重算；改过的保留 ——
+ * 换图通常只是图不满意，命名习惯没必要一起丢掉。
+ */
+function replaceItemFile(id: number) {
+  const item = sprayItems.value.find((i) => i.id === id);
+  if (!item) return;
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = IMAGE_ACCEPT;
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    if (!isImageFile(file)) {
+      toast.error("喷漆只收图片：PNG / JPG / WebP / GIF / BMP");
+      return;
+    }
+    await fillItemFromFile(item, file);
+    if (!item.nameTouched) {
+      item.name = uniqueSprayName(sprayNameFromFile(file.name) || `spray_${item.id}`, item.id);
+    }
+    if (!item.labelTouched) item.label = labelFromFile(file.name) || item.label;
+    if (activeSprayId.value === item.id) hydrate(item);
+    await loadPlan();
+  };
+  input.click();
+}
+
 function onPickFile() {
   const input = document.createElement("input");
   input.type = "file";
   input.multiple = true;
-  input.accept = "image/png,image/jpeg,image/webp,image/bmp,image/gif,image/apng,image/avif";
+  input.accept = IMAGE_ACCEPT;
   input.onchange = async () => {
     const files = Array.from(input.files ?? []);
     if (files.length) await addFiles(files);
@@ -3558,62 +3653,35 @@ function copyXhairAutoexec() {
     </div>
 
     <!-- ================= 喷漆 ================= -->
-    <div v-if="tab === 'spray'" class="pane">
+    <div v-if="tab === 'spray'" class="pane pane-spray">
       <div class="spray-grid">
         <div class="spray-main">
+          <!-- 1. 素材：一格一张，格子顺序 = 游戏菜单顺序 -->
           <div class="card panel">
             <div class="panel-head">
-              <h2>喷漆列表</h2>
-            </div>
-
-            <!-- 单张 / 多张模式：多张才显示下面的列表 -->
-            <div class="spray-mode">
-              <button
-                class="seg-btn"
-                :class="{ active: !sprayBatch }"
-                @click="sprayBatch = false"
-              >
-                单个喷漆
-              </button>
-              <button
-                class="seg-btn"
-                :class="{ active: sprayBatch }"
-                @click="sprayBatch = true"
-              >
-                多个喷漆（打包）
-              </button>
-            </div>
-            <p class="hint spray-mode-hint">
-              {{
-                sprayBatch
-                  ? `一次打包最多 ${MAX_SPRAY_ITEMS} 张，列表顺序就是游戏喷漆菜单里的顺序。`
-                  : "本次只做一个喷漆；再选图会替换当前这张。想一次打包多张请切到「多个喷漆」。"
-              }}
-            </p>
-
-            <template v-if="sprayBatch">
-              <div class="spray-list-bar">
-                <span class="chip mono">{{ sprayItems.length }} / {{ MAX_SPRAY_ITEMS }} 张</span>
+              <h2>图片素材</h2>
+              <div class="head-actions">
+                <span class="chip mono">{{ sprayItems.length }} / {{ MAX_SPRAY_ITEMS }}</span>
                 <button class="btn btn-ghost btn-sm" @click="onPickFile">
                   <Icon name="plus" :size="13" /> 添加图片
                 </button>
                 <button
                   v-if="sprayItems.length"
                   class="btn btn-ghost btn-sm"
-                  title="清空列表"
+                  title="清空列表（不影响已保存的设置）"
                   @click="clearItems"
                 >
-                  清空
+                  <Icon name="trash" :size="13" /> 清空
                 </button>
               </div>
-            </template>
+            </div>
 
-            <TransitionGroup v-if="sprayBatch && sprayItems.length" name="rows" tag="ul" class="spray-list">
-              <li
+            <div v-if="sprayItems.length" class="tile-grid">
+              <div
                 v-for="(it, i) in sprayItems"
                 :key="it.id"
                 :data-row-index="i"
-                class="spray-row"
+                class="spray-tile"
                 :class="{
                   active: it.id === activeSprayId,
                   dragging: dragFromIndex === i,
@@ -3621,90 +3689,50 @@ function copyXhairAutoexec() {
                   'drop-after': dragOverIndex === i && dropSide === 'after',
                   'just-moved': movedIndex === i,
                 }"
+                role="button"
+                tabindex="0"
+                :title="`${it.label} · ${it.fileName}`"
                 @click="selectItem(it.id)"
+                @keydown.enter.prevent="selectItem(it.id)"
                 @pointerdown="onRowPointerDown(i, $event)"
                 @pointermove="onRowPointerMove"
                 @pointerup="onRowPointerUp"
                 @pointercancel="releasePress"
               >
-                <span class="row-index mono">{{ i + 1 }}</span>
-                <span class="drag-handle" title="按住拖动调整顺序" @click.stop>
-                  ⠿
+                <span class="tile-no mono">{{ i + 1 }}</span>
+                <span class="tile-thumb checker">
+                  <img v-if="it.thumb" :src="it.thumb" alt="" draggable="false" />
+                  <Icon v-else name="image" :size="16" />
                 </span>
-                <img v-if="it.thumb" class="row-thumb" :src="it.thumb" alt="" />
-                <span v-else class="row-thumb blank">
-                  <Icon v-if="!it.busy" name="image" :size="14" />
+                <span class="tile-name">{{ it.label || it.fileName }}</span>
+                <span class="tile-meta mono" :class="{ bad: !!itemNameError(it) || !!it.error }">
+                  {{ tileMeta(it, i) }}
                 </span>
+                <button
+                  class="tile-del"
+                  title="从列表里删掉这张"
+                  @click.stop="removeItem(it.id)"
+                >
+                  <Icon name="x" :size="11" />
+                </button>
+              </div>
+            </div>
 
-                <div class="row-fields">
-                  <input
-                    v-model="it.label"
-                    class="input"
-                    placeholder="喷漆菜单里显示的名字"
-                    @input="it.labelTouched = true"
-                    @click.stop
-                  />
-                  <div class="row-name">
-                    <input
-                      v-model="it.name"
-                      class="input mono"
-                      placeholder="贴图名"
-                      spellcheck="false"
-                      @input="it.nameTouched = true"
-                      @click.stop
-                      @blur="onNameBlur(it)"
-                    />
-                    <span class="faint mono">.vtf</span>
-                  </div>
-                  <p v-if="itemNameError(it)" class="row-error">{{ itemNameError(it) }}</p>
-                  <p v-else-if="it.error" class="row-error">{{ it.error }}</p>
-                  <p v-else class="row-meta">
-                    {{
-                      it.animated
-                        ? `动图 ${it.keep.filter((k) => k !== false).length}/${it.frames.length} 帧 · ${it.frameRate} fps`
-                        : "静态"
-                    }}
-                    <template v-if="it.busy"> · 处理中…</template>
-                    <template v-if="plan?.items[i]"> · {{ formatBytes(plan.items[i].vtfBytes) }}</template>
-                  </p>
-                </div>
-
-                <div class="row-actions">
-                  <button
-                    v-if="i > 0"
-                    class="icon-btn"
-                    title="上移"
-                    @click.stop="moveItem(i, -1)"
-                  >
-                    <Icon name="arrowUp" :size="13" />
-                  </button>
-                  <button
-                    v-if="i < sprayItems.length - 1"
-                    class="icon-btn"
-                    title="下移"
-                    @click.stop="moveItem(i, 1)"
-                  >
-                    <Icon name="arrowDown" :size="13" />
-                  </button>
-                  <button
-                    class="icon-btn danger"
-                    title="从列表里删掉这张"
-                    @click.stop="removeItem(it.id)"
-                  >
-                    <Icon name="trash" :size="13" />
-                  </button>
-                </div>
-              </li>
-            </TransitionGroup>
-            <div v-else-if="sprayBatch" class="spray-list-empty">
-              <Icon name="image" :size="20" />
-              <p>还没加图片</p>
+            <div v-else class="spray-empty">
+              <Icon name="image" :size="22" />
+              <p>把图片拖进来，或点「添加图片」</p>
               <span class="faint">
-                一次可以多选，最多 {{ MAX_SPRAY_ITEMS }} 张；列表顺序就是游戏喷漆菜单里的顺序
+                一次可多选，最多 {{ MAX_SPRAY_ITEMS }} 张；格子顺序就是游戏喷漆菜单里的顺序
               </span>
             </div>
+
+            <p v-if="sprayItems.length" class="hint">
+              拖动格子调整顺序，点一下选中再改名。一个包最多 {{ MAX_SPRAY_ITEMS }} 张，
+              列表顺序就是游戏喷漆菜单里的顺序。
+            </p>
           </div>
 
+          <!-- 2. 预览 -->
           <div class="card panel">
             <div class="panel-head">
               <h2>预览</h2>
@@ -3712,7 +3740,7 @@ function copyXhairAutoexec() {
                 <span v-if="sprayItems.length" class="chip">
                   第 {{ activeItemIndex + 1 }} / {{ sprayItems.length }} 张
                 </span>
-                <span class="chip">{{ SPRAY.width }} × {{ SPRAY.height }}</span>
+                <span class="chip mono">{{ SPRAY.width }} × {{ SPRAY.height }}</span>
               </div>
             </div>
 
@@ -3759,7 +3787,7 @@ function copyXhairAutoexec() {
               VTF 一般要求边长是 2 的幂（本工具上限 4096px）；DXT 按 4×4 块压缩，最小 mip 到 4×4。
               L4D2 对单个喷漆贴图有 <b>512 KB</b> 的限制，超了游戏不加载 ——
               256 用 DXT5、或 DXT1 更省。当前 {{ SPRAY.width }}×{{ SPRAY.height }} 的 RGBA
-              原始像素约 {{ Math.round(pixelCount() / 1024) }} KB。生成后按上面的输出方式打包成
+              原始像素约 {{ Math.round(pixelCount() / 1024) }} KB。生成后按下面的输出方式打包成
               <code class="mono">vpk</code> 或导出贴图文件。
             </p>
             <p v-if="hdMode" class="note">
@@ -3770,232 +3798,114 @@ function copyXhairAutoexec() {
             </p>
           </div>
 
-          <div class="card panel">
+          <!-- 3. 这一张：名字 + 顺序 + 动图（都是 per-item 的） -->
+          <div v-if="activeItem" class="card panel">
             <div class="panel-head">
-              <h2>预估大小</h2>
-              <span v-if="plan" class="chip">
-                {{ sprayItems.length || 1 }} 张 · {{ plan.frames }} 帧 · {{ plan.mipCount }} 级 mip
-              </span>
-            </div>
-
-            <div class="est">
-              <div
-                class="est-total"
-                :class="plan ? (overLimit ? 'state-bad' : 'state-ok') : ''"
-              >
-                <span class="est-label">
-                  {{ filesMode ? "预估 VTF + VMT" : "预估成品 VPK" }}
-                  <span v-if="plan" class="est-state">
-                    {{ overLimit ? "超出" : "未超" }}
-                    {{ (plan.l4d2Limit / 1024).toFixed(0) }} KB
-                  </span>
-                </span>
-                <strong class="est-num">{{
-                  plan
-                    ? formatBytes(filesMode ? plan.vtfBytes + plan.vmtBytes : plan.vpkBytes)
-                    : "—"
-                }}</strong>
-                <i>{{ filesMode ? "只含两个导出文件" : "各文件原始数据之和，未压缩" }}</i>
-              </div>
-              <div class="est-rows">
-                <div :class="{ 'row-bad': overLimit }"><span>贴图 VTF（{{ sprayItems.length || 1 }} 张合计）</span><b class="mono">{{ plan ? formatBytes(plan.vtfBytes) : "—" }}</b></div>
-                <div><span>像素格式</span><b class="mono">{{ SPRAY.format.toUpperCase() }}</b></div>
-                <div><span>材质 VMT</span><b class="mono">{{ vmtSizeLabel }}</b></div>
-                <div><span>addoninfo.txt</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.addonInfoBytes) : "—" }}</b></div>
-                <div><span>喷漆清单 manifest</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.manifestBytes) : "—" }}</b></div>
-                <div><span>封面 addonimage</span><b class="mono">{{ filesMode || !plan?.coverBytes ? "不生成" : formatBytes(plan.coverBytes) }}</b></div>
-                <div><span>动画帧数</span><b class="mono">{{ plan ? plan.frames : "—" }}</b></div>
-                <div><span>mipmap 级数</span><b class="mono">{{ plan ? plan.mipCount : "—" }}</b></div>
-              </div>
-              <p v-if="overLimit" class="warn-note">
-                ⚠️
-                {{ (plan?.items ?? []).filter((i) => i.overLimit).map((i) => i.label || i.name).join("、") }}
-                超过 L4D2 单张喷漆上限 {{ ((plan?.l4d2Limit ?? 0) / 1024).toFixed(0) }} KB，游戏里可能不加载。
-                建议换 DXT1 / 降尺寸 / 减帧数。
-              </p>
-
-              <!-- 逐张明细：哪一张大、哪一张超，一眼看到 -->
-              <ul v-if="plan && plan.items.length > 1" class="est-items">
-                <li v-for="(it, i) in plan.items" :key="it.name" :class="{ bad: it.overLimit }">
-                  <span class="mono idx">{{ i + 1 }}</span>
-                  <span class="nm">{{ it.label || it.name }}</span>
-                  <span class="mono sz">
-                    {{ it.frames }} 帧 · {{ formatBytes(it.vtfBytes) }}
-                  </span>
-                </li>
-              </ul>
-              <p class="note">
-                按当前设置实时估算，不含 VPK 目录索引的几十字节。
-                <template v-if="hdMode">
-                  高清档宽高不是 2 的幂，只写单帧、不带 mipmap；生成时需传输约
-                  {{ formatBytes(transferBase64Bytes) }}，请耐心等待。
-                </template>
-                <template v-else-if="SPRAY.width >= 1024">
-                  1024 尺寸像素较大，生成时需传输约 {{ formatBytes(transferBase64Bytes) }}，请耐心等待。
-                </template>
-                <template v-else-if="animated && (plan?.frames ?? 0) > 1">
-                  动图属实验性功能：L4D2 的 decal 贴图对多帧支持有限，若游戏里只显示第一帧属正常现象。
-                </template>
-              </p>
-            </div>
-          </div>
-
-          <!-- VMT 预览：左列第三张，跟着预估大小 -->
-          <div class="card panel plan-panel">
-            <div class="panel-head">
-              <h2>VMT 预览</h2>
-              <span
-                v-if="SPRAY.vmt"
-                class="chip mono"
-                :title="`materials/vgui/logos/${sprayNameOf(activeItem?.name ?? SPRAY.name) || 'my_spray'}.vmt`"
-              >
-                {{ sprayNameOf(activeItem?.name ?? SPRAY.name) || "my_spray" }}.vmt
-              </span>
-            </div>
-
-            <pre v-if="SPRAY.vmt" class="vmt">{{
-              plan && plan.items.length
-                ? plan.items[Math.max(0, activeItemIndex)]?.vmt || plan.vmt
-                : "（预览生成中…）"
-            }}</pre>
-            <p v-else class="hint">
-              已关闭「生成材质 VMT」，只会输出贴图 <code class="mono">.vtf</code>。
-            </p>
-            <p v-if="SPRAY.vmt" class="hint">
-              这里显示的是<b>当前选中那张</b>的 VMT；每张分别写进 materials/vgui/logos/，内容与最终 VPK 里的完全一致
-            </p>
-          </div>
-        </div>
-
-        <div class="card panel">
-          <div class="panel-head">
-            <h2>设置</h2>
-            <div class="head-actions">
-              <button class="btn btn-ghost btn-sm" title="重置整个工作区" @click="resetSprayWorkspace">
-                <Icon name="refresh" :size="13" /> 重置
-              </button>
-            </div>
-          </div>
-
-
-          <div class="row-2">
-            <div class="field">
-              <label class="label">合集名称</label>
-              <input v-model="SPRAY.title" class="input" placeholder="我的喷漆" />
-              <p class="hint">
-                写进 <code class="mono">addoninfo.txt</code>，也是 MOD 列表里显示的名字；
-                单张时留空会用文件名
-              </p>
-            </div>
-            <div class="field">
-              <label class="label">作者</label>
-              <input v-model="SPRAY.author" class="input" placeholder="留空则写 SafeRoom" />
-            </div>
-          </div>
-
-          <div class="field">
-            <label class="label">VTF 版本</label>
-            <div class="seg">
-              <SlideThumb />
-              <button
-                v-for="v in VTF_VERSIONS"
-                :key="v.key"
-                class="seg-btn"
-                :class="{ active: SPRAY.version === v.key }"
-                :title="v.hint"
-                @click="SPRAY.version = v.key"
-              >
-                {{ v.label }}
-              </button>
-            </div>
-            <p class="hint">
-              7.1 是 HL2 时代的老格式（头短 16 字节），7.2 是所有分支都吃的默认档；
-              7.3/7.4 在头后多 8 字节资源目录，Source 2013+ 工具链期望这种写法。
-            </p>
-          </div>
-
-          <div class="field">
-            <label class="label">尺寸</label>
-            <div class="seg">
-              <SlideThumb />
-              <button
-                v-for="preset in SIZES"
-                :key="preset.label"
-                class="seg-btn"
-                :class="{ active: SPRAY.width === preset.w && SPRAY.height === preset.h }"
-                :title="preset.hint"
-                @click="onSizeChange(preset)"
-              >
-                {{ preset.label }}<span v-if="preset.hd" class="seg-tag">高清</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="switch-row">
-            <div>
-              <strong>动图喷漆 <span class="exp">实验性</span></strong>
-              <i>{{ hdMode ? "高清档单帧就顶满 512 KB，放不下动画" : "多帧 VTF + AnimatedTexture 代理" }}</i>
-            </div>
-            <ToggleSwitch
-              :model-value="animated"
-              :disabled="hdMode"
-              @update:model-value="onAnimatedChange"
-            />
-          </div>
-
-          <template v-if="animated">
-            <p v-if="!imageDecoderSupported" class="warn-note">
-              ⚠️ 当前 WebView 不支持动图抽帧（需要 ImageDecoder），请改用静态图片或关闭动图。
-            </p>
-            <p v-else-if="!isAnimatedFile(pickedFile)" class="warn-note">
-              动图抽帧需要 GIF / WebP / APNG 源文件；当前选的是静态图，将按单帧生成。
-            </p>
-
-            <div class="field">
-              <label class="label">抽帧方式</label>
-              <div class="seg">
-                <SlideThumb />
-                <button class="seg-btn" :class="{ active: extractMode === 'auto' }" @click="extractMode = 'auto'">自动</button>
-                <button class="seg-btn" :class="{ active: extractMode === 'manual' }" @click="extractMode = 'manual'">手动</button>
+              <h2>这一张</h2>
+              <div class="head-actions">
+                <span class="faint mono">第 {{ activeItemIndex + 1 }} / {{ sprayItems.length }} 张</span>
               </div>
             </div>
 
-            <template v-if="extractMode === 'auto'">
-              <div class="row-inline">
-                <label class="label">最大帧数</label>
-                <input v-model.number="maxFrames" class="input tiny" type="number" min="1" max="120" />
-                <span class="faint">按 512 KB 上限约 {{ budgetFrames() }} 帧</span>
-              </div>
-              <div class="row-inline">
-                <label class="label">帧率 (fps)</label>
+            <div class="row-2">
+              <div class="field">
+                <label class="label">喷漆菜单里显示的名字</label>
                 <input
-                  class="input tiny"
-                  type="number"
-                  min="1"
-                  max="60"
-                  :value="frameRate"
-                  @input="((rateDirty = true), (frameRate = Number(($event.target as HTMLInputElement).value) || 1))"
+                  v-model="activeItem.label"
+                  class="input"
+                  placeholder="喷漆菜单里显示的名字"
+                  @input="activeItem.labelTouched = true"
                 />
-                <span v-if="sourceFps > 0" class="faint">源动画 {{ sourceFps }} fps</span>
               </div>
-            </template>
-            <template v-else>
-              <div class="row-2">
-                <div class="field">
-                  <label class="label">起始帧</label>
-                  <input v-model.number="manualStart" class="input tiny" type="number" min="0" />
-                </div>
-                <div class="field">
-                  <label class="label">帧数</label>
-                  <input v-model.number="manualCount" class="input tiny" type="number" min="1" max="240" />
+              <div class="field">
+                <label class="label">VTF 文件名</label>
+                <div class="name-row">
+                  <input
+                    v-model="activeItem.name"
+                    class="input mono"
+                    placeholder="贴图名"
+                    spellcheck="false"
+                    @input="activeItem.nameTouched = true"
+                    @blur="onNameBlur(activeItem)"
+                  />
+                  <span class="faint mono">.vtf</span>
                 </div>
               </div>
-              <div class="row-2">
-                <div class="field">
-                  <label class="label">步进</label>
-                  <input v-model.number="manualStep" class="input tiny" type="number" min="1" max="50" />
+            </div>
+
+            <p v-if="itemNameError(activeItem)" class="warn-note">{{ itemNameError(activeItem) }}</p>
+            <p v-else-if="activeItem.error" class="warn-note">{{ activeItem.error }}</p>
+            <p v-else class="hint">
+              写进
+              <code class="mono">materials/vgui/logos/{{ sprayNameOf(activeItem.name) || "my_spray" }}.vtf</code>，
+              只能用英文、数字、下划线或连字符；喷漆菜单里显示的则是左边那个名字。
+            </p>
+
+            <div class="item-tools">
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="activeItemIndex <= 0"
+                title="在列表里往前挪一位（游戏菜单里也更靠前）"
+                @click="moveItem(activeItemIndex, -1)"
+              >
+                <Icon name="arrowUp" :size="13" /> 上移
+              </button>
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="activeItemIndex >= sprayItems.length - 1"
+                title="在列表里往后挪一位"
+                @click="moveItem(activeItemIndex, 1)"
+              >
+                <Icon name="arrowDown" :size="13" /> 下移
+              </button>
+              <button class="btn btn-ghost btn-sm" title="换一张图，名字保留" @click="replaceItemFile(activeItem.id)">
+                <Icon name="refresh" :size="13" /> 换这张图
+              </button>
+              <button class="btn btn-ghost btn-sm danger" @click="removeItem(activeItem.id)">
+                <Icon name="trash" :size="13" /> 删掉
+              </button>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <strong>动图喷漆 <span class="exp">实验性</span></strong>
+                <i>{{
+                  hdMode
+                    ? "高清档单帧就顶满 512 KB，放不下动画"
+                    : "多帧 VTF + AnimatedTexture 代理；只对这一张生效"
+                }}</i>
+              </div>
+              <ToggleSwitch
+                :model-value="animated"
+                :disabled="hdMode"
+                @update:model-value="onAnimatedChange"
+              />
+            </div>
+
+            <template v-if="animated">
+              <p v-if="!imageDecoderSupported" class="warn-note">
+                ⚠️ 当前 WebView 不支持动图抽帧（需要 ImageDecoder），请改用静态图片或关闭动图。
+              </p>
+              <p v-else-if="!isAnimatedFile(pickedFile)" class="warn-note">
+                动图抽帧需要 GIF / WebP / APNG 源文件；当前选的是静态图，将按单帧生成。
+              </p>
+
+              <div class="field">
+                <label class="label">抽帧方式</label>
+                <div class="seg">
+                  <SlideThumb />
+                  <button class="seg-btn" :class="{ active: extractMode === 'auto' }" @click="extractMode = 'auto'">自动</button>
+                  <button class="seg-btn" :class="{ active: extractMode === 'manual' }" @click="extractMode = 'manual'">手动</button>
                 </div>
-                <div class="field">
+              </div>
+
+              <template v-if="extractMode === 'auto'">
+                <div class="row-inline">
+                  <label class="label">最大帧数</label>
+                  <input v-model.number="maxFrames" class="input tiny" type="number" min="1" max="120" />
+                  <span class="faint">按 512 KB 上限约 {{ budgetFrames() }} 帧</span>
+                </div>
+                <div class="row-inline">
                   <label class="label">帧率 (fps)</label>
                   <input
                     class="input tiny"
@@ -4005,345 +3915,572 @@ function copyXhairAutoexec() {
                     :value="frameRate"
                     @input="((rateDirty = true), (frameRate = Number(($event.target as HTMLInputElement).value) || 1))"
                   />
+                  <span v-if="sourceFps > 0" class="faint">源动画 {{ sourceFps }} fps</span>
                 </div>
+              </template>
+              <template v-else>
+                <div class="row-2">
+                  <div class="field">
+                    <label class="label">起始帧</label>
+                    <input v-model.number="manualStart" class="input tiny" type="number" min="0" />
+                  </div>
+                  <div class="field">
+                    <label class="label">帧数</label>
+                    <input v-model.number="manualCount" class="input tiny" type="number" min="1" max="240" />
+                  </div>
+                </div>
+                <div class="row-2">
+                  <div class="field">
+                    <label class="label">步进</label>
+                    <input v-model.number="manualStep" class="input tiny" type="number" min="1" max="50" />
+                  </div>
+                  <div class="field">
+                    <label class="label">帧率 (fps)</label>
+                    <input
+                      class="input tiny"
+                      type="number"
+                      min="1"
+                      max="60"
+                      :value="frameRate"
+                      @input="((rateDirty = true), (frameRate = Number(($event.target as HTMLInputElement).value) || 1))"
+                    />
+                  </div>
+                </div>
+              </template>
+
+              <div class="frame-bar">
+                <p class="note">
+                  源动画 <b>{{ sourceFrameCount || "—" }}</b> 帧，将写入
+                  <b>{{ extractedFrames.length ? keptFrames.length : "—" }}</b> 帧
+                  <template v-if="sourceFps > 0"> · 源 {{ sourceFps }} fps</template>
+                  <span v-if="extractBusy">（抽帧中…）</span>
+                </p>
+                <button
+                  class="btn btn-ghost btn-sm"
+                  :disabled="!extractedFrames.length || extractBusy"
+                  @click="pickerOpen = true"
+                >
+                  <Icon name="image" :size="13" /> 逐帧挑选
+                </button>
+              </div>
+            </template>
+          </div>
+
+          <!-- 4. 打包明细：体积 / VMT / mip 三段共用一张卡 -->
+          <div class="card panel">
+            <div class="panel-head">
+              <h2>打包明细</h2>
+              <div class="head-actions">
+                <div class="mini-seg">
+                  <button
+                    class="mini-seg-btn"
+                    :class="{ active: sprayDetailTab === 'pack' }"
+                    @click="sprayDetailTab = 'pack'"
+                  >
+                    体积
+                  </button>
+                  <button
+                    class="mini-seg-btn"
+                    :class="{ active: sprayDetailTab === 'vmt' }"
+                    @click="sprayDetailTab = 'vmt'"
+                  >
+                    VMT
+                  </button>
+                  <button
+                    class="mini-seg-btn"
+                    :class="{ active: sprayDetailTab === 'mip' }"
+                    @click="sprayDetailTab = 'mip'"
+                  >
+                    mip
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <template v-if="sprayDetailTab === 'pack'">
+              <div class="est">
+                <div class="est-total" :class="plan ? (overLimit ? 'state-bad' : 'state-ok') : ''">
+                  <span class="est-label">
+                    {{ filesMode ? "预估 VTF + VMT" : "预估成品 VPK" }}
+                    <span v-if="plan" class="est-state">
+                      {{ overLimit ? "超出" : "未超" }}
+                      {{ (plan.l4d2Limit / 1024).toFixed(0) }} KB
+                    </span>
+                  </span>
+                  <strong class="est-num">{{
+                    plan
+                      ? formatBytes(filesMode ? plan.vtfBytes + plan.vmtBytes : plan.vpkBytes)
+                      : "—"
+                  }}</strong>
+                  <i>{{ filesMode ? "只含两个导出文件" : "各文件原始数据之和，未压缩" }}</i>
+                </div>
+                <div class="est-rows">
+                  <div :class="{ 'row-bad': overLimit }">
+                    <span>贴图 VTF（{{ sprayItems.length || 1 }} 张合计）</span>
+                    <b class="mono">{{ plan ? formatBytes(plan.vtfBytes) : "—" }}</b>
+                  </div>
+                  <div><span>像素格式</span><b class="mono">{{ SPRAY.format.toUpperCase() }}</b></div>
+                  <div><span>材质 VMT</span><b class="mono">{{ vmtSizeLabel }}</b></div>
+                  <div><span>addoninfo.txt</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.addonInfoBytes) : "—" }}</b></div>
+                  <div><span>喷漆清单 manifest</span><b class="mono">{{ filesMode ? "不生成" : plan ? formatBytes(plan.manifestBytes) : "—" }}</b></div>
+                  <div><span>封面 addonimage</span><b class="mono">{{ filesMode || !plan?.coverBytes ? "不生成" : formatBytes(plan.coverBytes) }}</b></div>
+                  <div><span>动画帧数</span><b class="mono">{{ plan ? plan.frames : "—" }}</b></div>
+                  <div><span>mipmap 级数</span><b class="mono">{{ plan ? plan.mipCount : "—" }}</b></div>
+                </div>
+
+                <p v-if="overLimit" class="warn-note">
+                  ⚠️
+                  {{ (plan?.items ?? []).filter((i) => i.overLimit).map((i) => i.label || i.name).join("、") }}
+                  超过 L4D2 单张喷漆上限 {{ ((plan?.l4d2Limit ?? 0) / 1024).toFixed(0) }} KB，游戏里可能不加载。
+                  建议换 DXT1 / 降尺寸 / 减帧数。
+                </p>
+
+                <!-- 逐张明细：哪一张大、哪一张超，一眼看到 -->
+                <ul v-if="plan && plan.items.length" class="est-items">
+                  <li v-for="(it, i) in plan.items" :key="it.name" :class="{ bad: it.overLimit }">
+                    <span class="mono idx">{{ i + 1 }}</span>
+                    <span class="nm">{{ it.label || it.name }}</span>
+                    <span class="mono sz">{{ it.frames }} 帧 · {{ formatBytes(it.vtfBytes) }}</span>
+                  </li>
+                </ul>
+
+                <p class="note">
+                  按当前设置实时估算，不含 VPK 目录索引的几十字节。
+                  <template v-if="hdMode">
+                    高清档宽高不是 2 的幂，只写单帧、不带 mipmap；生成时需传输约
+                    {{ formatBytes(transferBase64Bytes) }}，请耐心等待。
+                  </template>
+                  <template v-else-if="SPRAY.width >= 1024">
+                    1024 尺寸像素较大，生成时需传输约 {{ formatBytes(transferBase64Bytes) }}，请耐心等待。
+                  </template>
+                  <template v-else-if="animated && (plan?.frames ?? 0) > 1">
+                    动图属实验性功能：L4D2 的 decal 贴图对多帧支持有限，若游戏里只显示第一帧属正常现象。
+                  </template>
+                </p>
               </div>
             </template>
 
-            <div class="frame-bar">
-              <p class="note">
-                源动画 <b>{{ sourceFrameCount || "—" }}</b> 帧，将写入
-                <b>{{ extractedFrames.length ? keptFrames.length : "—" }}</b> 帧
-                <template v-if="sourceFps > 0"> · 源 {{ sourceFps }} fps</template>
-                <span v-if="extractBusy">（抽帧中…）</span>
+            <template v-else-if="sprayDetailTab === 'vmt'">
+              <pre v-if="SPRAY.vmt" class="vmt">{{
+                plan && plan.items.length
+                  ? plan.items[Math.max(0, activeItemIndex)]?.vmt || plan.vmt
+                  : "（预览生成中…）"
+              }}</pre>
+              <p v-else class="hint">
+                已关闭「生成材质 VMT」，只会输出贴图 <code class="mono">.vtf</code>。
               </p>
-              <button
-                class="btn btn-ghost btn-sm"
-                :disabled="!extractedFrames.length || extractBusy"
-                @click="pickerOpen = true"
-              >
-                <Icon name="image" :size="13" /> 逐帧挑选
-              </button>
-            </div>
-          </template>
+              <p v-if="SPRAY.vmt" class="hint">
+                显示的是<b>当前选中那张</b>的 VMT；每张分别写进 materials/vgui/logos/，
+                内容与最终 VPK 里的完全一致。
+              </p>
+            </template>
 
-          <div class="field">
-            <label class="label">缩放方式</label>
-            <div class="seg">
-              <SlideThumb />
-              <button
-                v-for="mode in FIT_MODES"
-                :key="mode.key"
-                class="seg-btn"
-                :class="{ active: SPRAY.fit === mode.key }"
-                :title="mode.hint"
-                @click="((SPRAY.fit = mode.key), renderPreview())"
-              >
-                {{ mode.label }}
-              </button>
-            </div>
-          </div>
-
-          <div class="field">
-            <label class="label">像素格式</label>
-            <div class="seg">
-              <SlideThumb />
-              <button
-                class="seg-btn"
-                :class="{ active: SPRAY.format === 'dxt5' }"
-                :disabled="hdMode"
-                :title="hdMode ? '高清单帧只支持 DXT1' : 'BC3 块压缩，体积约 1/4，带插值透明 —— 推荐'"
-                @click="SPRAY.format = 'dxt5'"
-              >
-                DXT5
-              </button>
-              <button
-                class="seg-btn"
-                :class="{ active: SPRAY.format === 'dxt1' }"
-                title="BC1 块压缩，体积约 1/8，只有 1 位透明"
-                @click="SPRAY.format = 'dxt1'"
-              >
-                DXT1
-              </button>
-              <button
-                class="seg-btn"
-                :class="{ active: SPRAY.format === 'bgra8888' }"
-                :disabled="hdMode"
-                :title="hdMode ? '高清单帧只支持 DXT1' : '无损，支持 8 位透明，体积最大'"
-                @click="SPRAY.format = 'bgra8888'"
-              >
-                BGRA8888
-              </button>
-              <button
-                class="seg-btn"
-                :class="{ active: SPRAY.format === 'bgr888' }"
-                :disabled="hdMode"
-                :title="hdMode ? '高清单帧只支持 DXT1' : '丢掉透明通道，无损'"
-                @click="SPRAY.format = 'bgr888'"
-              >
-                BGR888
-              </button>
-            </div>
-            <p class="hint">
-              DXT 会把颜色按 4×4 块量化，渐变丰富的图可能看到轻微色块；体积小 4～8 倍。
-              <template v-if="hdMode">高清档固定 DXT1，体积才压得进 512 KB。</template>
-            </p>
-          </div>
-
-          <div class="field">
-            <label class="label">着色器</label>
-            <div class="seg">
-              <SlideThumb />
-              <button
-                v-for="s in SHADERS"
-                :key="s.key"
-                class="seg-btn"
-                :class="{ active: SPRAY.shader === s.key }"
-                :title="s.hint"
-                @click="SPRAY.shader = s.key"
-              >
-                {{ s.label }}
-              </button>
-            </div>
-          </div>
-
-          <div class="switch-row">
-            <div>
-              <strong>生成 mipmap</strong>
-              <i>{{ hdMode ? "高清档必须关闭：1020 没法逐级减半" : "远处不闪烁，体积约 +33%" }}</i>
-            </div>
-            <ToggleSwitch
-              :model-value="SPRAY.mipmaps"
-              :disabled="hdMode"
-              @update:model-value="SPRAY.mipmaps = $event"
-            />
-          </div>
-          <!-- mip 链预览：每一级的分辨率 + 压缩后体积，看看贴图是怎么一路糊下去的 -->
-          <div v-if="SPRAY.mipmaps" class="subpanel">
-            <div class="subpanel-head">
-              <strong>mipmap 链</strong>
-              <span class="faint">
-                {{ mipLevels.length }} 级 · {{ formatBytes(mipTotalBytes) }}
-                <template v-if="mipFrameCount > 1">（{{ mipFrameCount }} 帧）</template>
-              </span>
-            </div>
-            <div class="mip-grid">
-              <div v-for="(lv, i) in mipLevels" :key="`${lv.w}x${lv.h}`" class="mip-item">
-                <div class="mip-thumb checker-strong">
-                  <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
-                  <span v-else class="faint">—</span>
-                </div>
-                <div class="mip-meta">
-                  <span class="mip-idx">{{ i === 0 ? "原图" : `mip ${i}` }}</span>
-                  <b class="mono">{{ lv.w }} × {{ lv.h }}</b>
-                  <span class="mono faint">
-                    {{ formatBytes(lv.bytes) }}
-                    <template v-if="mipFrameCount > 1">× {{ mipFrameCount }}</template>
-                  </span>
+            <template v-else>
+              <div v-if="SPRAY.mipmaps" class="mip-grid">
+                <div v-for="(lv, i) in mipLevels" :key="`${lv.w}x${lv.h}`" class="mip-item">
+                  <div class="mip-thumb checker-strong">
+                    <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
+                    <span v-else class="faint">—</span>
+                  </div>
+                  <div class="mip-meta">
+                    <span class="mip-idx">{{ i === 0 ? "原图" : `mip ${i}` }}</span>
+                    <b class="mono">{{ lv.w }} × {{ lv.h }}</b>
+                    <span class="mono faint">
+                      {{ formatBytes(lv.bytes) }}
+                      <template v-if="mipFrameCount > 1">× {{ mipFrameCount }}</template>
+                    </span>
+                  </div>
                 </div>
               </div>
-            </div>
-            <p class="hint">
-              由大往小逐级减半，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，
-              与最终写进 VTF 的字节一致（不含 VTF 文件头）；远处取用小 mip，能避免闪烁和摩尔纹。
-            </p>
+              <p v-else class="hint">
+                已关闭 mipmap：只写最大一级，远处会闪烁。可以在右边「贴图」里打开。
+              </p>
+              <p v-if="SPRAY.mipmaps" class="hint">
+                {{ mipLevels.length }} 级 · 合计 {{ formatBytes(mipTotalBytes) }}
+                <template v-if="mipFrameCount > 1">（{{ mipFrameCount }} 帧）</template>。
+                由大往小逐级减半，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，
+                与最终写进 VTF 的字节一致（不含文件头）。
+              </p>
+            </template>
           </div>
+        </div>
 
-          <div class="switch-row">
-            <div>
-              <strong>生成材质 VMT</strong>
-              <i>{{
-                SPRAY.vmt
-                  ? "定义贴图怎么渲染：$basetexture、透明、动画代理"
-                  : "已关闭：只输出贴图，需要你自己写一份 VMT"
-              }}</i>
-            </div>
-            <ToggleSwitch :model-value="SPRAY.vmt" @update:model-value="SPRAY.vmt = $event" />
-          </div>
-
-          <!-- 开关下面两块内容互斥：开→VMT 设置，关→警告。用 Transition 做收起/展开 -->
-          <Transition name="fold" mode="out-in">
-            <div v-if="SPRAY.vmt" key="vmt-on" class="subpanel">
-              <div class="subpanel-head">
-                <strong>VMT 相关设置</strong>
-                <span class="faint">写进材质参数</span>
-              </div>
-
-              <div class="switch-row">
-                <div>
-                  <strong>半透明</strong>
-                  <i>写入 $translucent / $vertexalpha</i>
-                </div>
-                <ToggleSwitch
-                  :model-value="SPRAY.translucent"
-                  @update:model-value="SPRAY.translucent = $event"
-                />
-              </div>
-              <div class="switch-row">
-                <div>
-                  <strong>穿透显示</strong>
-                  <i>加 $ignorez，隔墙也能看到</i>
-                </div>
-                <ToggleSwitch :model-value="SPRAY.ignoreZ" @update:model-value="SPRAY.ignoreZ = $event" />
-              </div>
-            </div>
-            <p v-else key="vmt-off" class="warn-note">
-              没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。
-              只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。
-            </p>
-          </Transition>
-
-          <div class="field">
-            <label class="label">输出方式</label>
-            <div class="seg">
-              <SlideThumb />
+        <!-- 右栏：设置。分组从上到下 = 先决定输出到哪，再决定贴图怎么压 -->
+        <div class="card panel spray-settings">
+          <div class="panel-head">
+            <h2>设置</h2>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" title="重置整个工作区" @click="resetSprayWorkspace">
+                <Icon name="refresh" :size="13" /> 重置
+              </button>
+              <!-- 设置卡很长，再放一枚在标题行：改完尺寸 / 格式就能直接点，
+                   不用一路滑到底；底部那枚给「看完明细顺手生成」的人 -->
               <button
-                class="seg-btn"
-                :class="{ active: SPRAY.output === 'vpk' }"
-                title="打包成 vpk 放进库，一条完整的 mod"
-                @click="SPRAY.output = 'vpk'"
+                class="btn btn-primary btn-sm"
+                :disabled="spraying || !sprayItems.length"
+                @click="buildSpray"
               >
-                打成 VPK
-              </button>
-              <button
-                class="seg-btn"
-                :class="{ active: SPRAY.output === 'files' }"
-                :title="
-                  SPRAY.vmt
-                    ? '只写 materials/vgui/logos/xxx.vtf 和 .vmt 两个文件'
-                    : '只写 materials/vgui/logos/xxx.vtf 一个文件'
-                "
-                @click="SPRAY.output = 'files'"
-              >
-                {{ SPRAY.vmt ? "只要 VTF + VMT" : "只要 VTF" }}
+                <Icon name="wrench" :size="13" /> {{ spraying ? "生成中…" : "生成" }}
               </button>
             </div>
-            <p class="hint">
-              打成 VPK 按工坊喷漆包的规范来：贴图与 VMT 放
-              <code class="mono">materials/vgui/logos/</code>，另带
-              <code class="mono">scripts/sprays_manifest.txt</code>（喷漆菜单登记）和根目录
-              <code class="mono">addoninfo.txt</code>（可选封面），丢进 addons 就能用；
-              只要文件适合自己塞进别的 addon 或手动放进游戏目录。
-            </p>
           </div>
 
-          <div class="switch-row">
-            <div>
-              <strong>生成封面</strong>
-              <i>{{ filesMode ? "只有 VPK 能带封面，当前模式不写" : "在 VPK 根目录写 addonimage.jpg，MOD 列表显示缩略图" }}</i>
-            </div>
-            <ToggleSwitch
-              :model-value="SPRAY.cover && !filesMode"
-              :disabled="filesMode"
-              @update:model-value="SPRAY.cover = $event"
-            />
-          </div>
+          <div class="set-group">
+            <h3>输出</h3>
 
-          <div v-if="filesMode" class="field">
-            <label class="label">导出目录</label>
-            <div class="row-inline">
-              <input
-                v-model="SPRAY.outDir"
-                class="input mono"
-                placeholder="选一个目录，会生成 materials/vgui/logos/…"
-                spellcheck="false"
-              />
-              <button class="btn btn-ghost btn-sm" @click="pickOutDir">
-                <Icon name="folder" :size="14" /> 选择
-              </button>
-            </div>
-            <p class="hint">导出后目录结构是 materials/vgui/logos/&lt;贴图名&gt;.vtf 与 .vmt，可直接拷进游戏。</p>
-          </div>
-
-          <template v-else>
             <div class="field">
-              <label class="label">保存到</label>
+              <label class="label">输出方式</label>
               <div class="seg">
                 <SlideThumb />
                 <button
                   class="seg-btn"
-                  :class="{ active: SPRAY.vpkTarget === 'library' }"
-                  title="写进所选库并记录元数据，MOD 列表里直接能看到"
-                  @click="SPRAY.vpkTarget = 'library'"
+                  :class="{ active: SPRAY.output === 'vpk' }"
+                  title="打包成 vpk 放进库，一条完整的 mod"
+                  @click="SPRAY.output = 'vpk'"
                 >
-                  输出到库
+                  打成 VPK
                 </button>
                 <button
                   class="seg-btn"
-                  :class="{ active: SPRAY.vpkTarget === 'folder' }"
-                  title="只把 .vpk 存到指定目录，不加入库"
-                  @click="SPRAY.vpkTarget = 'folder'"
+                  :class="{ active: SPRAY.output === 'files' }"
+                  :title="
+                    SPRAY.vmt
+                      ? '只写 materials/vgui/logos/xxx.vtf 和 .vmt 两个文件'
+                      : '只写 materials/vgui/logos/xxx.vtf 一个文件'
+                  "
+                  @click="SPRAY.output = 'files'"
                 >
-                  指定文件夹
+                  {{ SPRAY.vmt ? "只要 VTF + VMT" : "只要 VTF" }}
                 </button>
               </div>
               <p class="hint">
-                输出到库会写进库并自动记录（可被本工具启用 / 排序 / 删除）；
-                指定文件夹只丢一个 .vpk 出去，不会出现在 MOD 列表里。
+                贴图与 VMT 写进 <code class="mono">materials/vgui/logos/</code>，另带
+                <code class="mono">scripts/sprays_manifest.txt</code>（喷漆菜单登记）和
+                <code class="mono">addoninfo.txt</code>，丢进 addons 就能用。
               </p>
             </div>
 
-            <div v-if="SPRAY.vpkTarget === 'library'" class="field">
-              <label class="label">输出到库</label>
-              <select v-model="SPRAY.libraryId" class="input">
-                <option value="">当前库</option>
-                <option v-for="lib in libraries" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
-              </select>
-            </div>
-
-            <div v-else class="field">
-              <label class="label">保存目录</label>
+            <div v-if="filesMode" class="field">
+              <label class="label">导出目录</label>
               <div class="row-inline">
                 <input
                   v-model="SPRAY.outDir"
                   class="input mono"
-                  placeholder="选一个目录，只会写入 .vpk"
+                  placeholder="选一个目录，会生成 materials/vgui/logos/…"
                   spellcheck="false"
                 />
                 <button class="btn btn-ghost btn-sm" @click="pickOutDir">
                   <Icon name="folder" :size="14" /> 选择
                 </button>
               </div>
-              <p class="hint">
-                会生成 &lt;目录&gt;/{{ SPRAY.fileName || sprayNameOf(activeItem?.name ?? "") || "my_spray" }}.vpk，不进库。
-              </p>
+              <p class="hint">导出后目录结构是 materials/vgui/logos/&lt;贴图名&gt;.vtf 与 .vmt，可直接拷进游戏。</p>
+            </div>
+
+            <template v-else>
+              <div class="field">
+                <label class="label">保存到</label>
+                <div class="seg">
+                  <SlideThumb />
+                  <button
+                    class="seg-btn"
+                    :class="{ active: SPRAY.vpkTarget === 'library' }"
+                    title="写进所选库并记录元数据，MOD 列表里直接能看到"
+                    @click="SPRAY.vpkTarget = 'library'"
+                  >
+                    输出到库
+                  </button>
+                  <button
+                    class="seg-btn"
+                    :class="{ active: SPRAY.vpkTarget === 'folder' }"
+                    title="只把 .vpk 存到指定目录，不加入库"
+                    @click="SPRAY.vpkTarget = 'folder'"
+                  >
+                    指定文件夹
+                  </button>
+                </div>
+                <p class="hint">
+                  输出到库会写进库并自动记录（可被本工具启用 / 排序 / 删除）；
+                  指定文件夹只丢一个 .vpk 出去，不会出现在 MOD 列表里。
+                </p>
+              </div>
+
+              <div v-if="SPRAY.vpkTarget === 'library'" class="field">
+                <label class="label">目标库</label>
+                <select v-model="SPRAY.libraryId" class="input">
+                  <option value="">当前库</option>
+                  <option v-for="lib in libraries" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
+                </select>
+              </div>
+
+              <div v-else class="field">
+                <label class="label">保存目录</label>
+                <div class="row-inline">
+                  <input
+                    v-model="SPRAY.outDir"
+                    class="input mono"
+                    placeholder="选一个目录，只会写入 .vpk"
+                    spellcheck="false"
+                  />
+                  <button class="btn btn-ghost btn-sm" @click="pickOutDir">
+                    <Icon name="folder" :size="14" /> 选择
+                  </button>
+                </div>
+                <p class="hint">
+                  会生成 &lt;目录&gt;/{{ SPRAY.fileName || sprayNameOf(activeItem?.name ?? "") || "my_spray" }}.vpk，不进库。
+                </p>
+              </div>
+
+              <div class="field">
+                <label class="label">VPK 文件名</label>
+                <input
+                  v-model="SPRAY.fileName"
+                  class="input"
+                  :placeholder="sprayItems.length > 1 ? 'spray_pack' : '留空用贴图名'"
+                  spellcheck="false"
+                />
+              </div>
+
+              <div class="switch-row">
+                <div>
+                  <strong>生成封面</strong>
+                  <i>{{ filesMode ? "只有 VPK 能带封面，当前模式不写" : "在 VPK 根目录写 addonimage.jpg，MOD 列表显示缩略图" }}</i>
+                </div>
+                <ToggleSwitch
+                  :model-value="SPRAY.cover && !filesMode"
+                  :disabled="filesMode"
+                  @update:model-value="SPRAY.cover = $event"
+                />
+              </div>
+            </template>
+          </div>
+
+          <div class="set-group">
+            <h3>打包信息</h3>
+            <div class="row-2">
+              <div class="field">
+                <label class="label">合集名称</label>
+                <input v-model="SPRAY.title" class="input" placeholder="我的喷漆" />
+                <p class="hint">
+                  写进 <code class="mono">addoninfo.txt</code>，也是 MOD 列表里显示的名字。
+                </p>
+              </div>
+              <div class="field">
+                <label class="label">作者</label>
+                <input v-model="SPRAY.author" class="input" placeholder="留空则写 SafeRoom" />
+              </div>
+            </div>
+          </div>
+
+          <div class="set-group">
+            <h3>贴图</h3>
+
+            <div class="field">
+              <label class="label">尺寸</label>
+              <div class="seg">
+                <SlideThumb />
+                <button
+                  v-for="preset in SIZES"
+                  :key="preset.label"
+                  class="seg-btn"
+                  :class="{ active: SPRAY.width === preset.w && SPRAY.height === preset.h }"
+                  :title="preset.hint"
+                  @click="onSizeChange(preset)"
+                >
+                  {{ preset.label }}<span v-if="preset.hd" class="seg-tag">高清</span>
+                </button>
+              </div>
             </div>
 
             <div class="field">
-              <label class="label">VPK 文件名</label>
-              <input
-                v-model="SPRAY.fileName"
-                class="input"
-                :placeholder="sprayItems.length > 1 ? 'spray_pack' : '留空用贴图名'"
-                spellcheck="false"
+              <label class="label">缩放方式</label>
+              <div class="seg">
+                <SlideThumb />
+                <button
+                  v-for="mode in FIT_MODES"
+                  :key="mode.key"
+                  class="seg-btn"
+                  :class="{ active: SPRAY.fit === mode.key }"
+                  :title="mode.hint"
+                  @click="((SPRAY.fit = mode.key), renderPreview())"
+                >
+                  {{ mode.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="label">像素格式</label>
+              <div class="seg">
+                <SlideThumb />
+                <button
+                  class="seg-btn"
+                  :class="{ active: SPRAY.format === 'dxt5' }"
+                  :disabled="hdMode"
+                  :title="hdMode ? '高清单帧只支持 DXT1' : 'BC3 块压缩，体积约 1/4，带插值透明 —— 推荐'"
+                  @click="SPRAY.format = 'dxt5'"
+                >
+                  DXT5
+                </button>
+                <button
+                  class="seg-btn"
+                  :class="{ active: SPRAY.format === 'dxt1' }"
+                  title="BC1 块压缩，体积约 1/8，只有 1 位透明"
+                  @click="SPRAY.format = 'dxt1'"
+                >
+                  DXT1
+                </button>
+                <button
+                  class="seg-btn"
+                  :class="{ active: SPRAY.format === 'bgra8888' }"
+                  :disabled="hdMode"
+                  :title="hdMode ? '高清单帧只支持 DXT1' : '无损，支持 8 位透明，体积最大'"
+                  @click="SPRAY.format = 'bgra8888'"
+                >
+                  BGRA8888
+                </button>
+                <button
+                  class="seg-btn"
+                  :class="{ active: SPRAY.format === 'bgr888' }"
+                  :disabled="hdMode"
+                  :title="hdMode ? '高清单帧只支持 DXT1' : '丢掉透明通道，无损'"
+                  @click="SPRAY.format = 'bgr888'"
+                >
+                  BGR888
+                </button>
+              </div>
+              <p class="hint">
+                DXT 会把颜色按 4×4 块量化，渐变丰富的图可能看到轻微色块；体积小 4～8 倍。
+                <template v-if="hdMode">高清档固定 DXT1，体积才压得进 512 KB。</template>
+              </p>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <strong>生成 mipmap</strong>
+                <i>{{ hdMode ? "高清档必须关闭：1020 没法逐级减半" : "远处不闪烁，体积约 +33%；链明细见左侧「打包明细 · mip」" }}</i>
+              </div>
+              <ToggleSwitch
+                :model-value="SPRAY.mipmaps"
+                :disabled="hdMode"
+                @update:model-value="SPRAY.mipmaps = $event"
               />
             </div>
-          </template>
 
-          <button
-            class="btn btn-primary build"
-            :disabled="spraying || !sprayItems.length"
-            @click="buildSpray"
-          >
-            <Icon name="wrench" :size="15" />
-            {{
-              spraying
-                ? buildProgress
-                  ? `${buildProgress}…`
-                  : "生成中…"
-                : filesMode
-                  ? SPRAY.vmt
-                    ? "导出 VTF + VMT"
-                    : "导出 VTF"
-                  : vpkToFolder
-                    ? "生成 VPK 并导出"
-                    : sprayItems.length > 1
-                      ? `打包 ${sprayItems.length} 张并加入库`
-                      : "生成喷漆并加入库"
-            }}
-          </button>
+            <div class="field">
+              <label class="label">VTF 版本</label>
+              <div class="seg">
+                <SlideThumb />
+                <button
+                  v-for="v in VTF_VERSIONS"
+                  :key="v.key"
+                  class="seg-btn"
+                  :class="{ active: SPRAY.version === v.key }"
+                  :title="v.hint"
+                  @click="SPRAY.version = v.key"
+                >
+                  {{ v.label }}
+                </button>
+              </div>
+              <p class="hint">
+                7.1 是 HL2 时代的老格式（头短 16 字节），7.2 是所有分支都吃的默认档；
+                7.3/7.4 在头后多 8 字节资源目录，Source 2013+ 工具链期望这种写法。
+              </p>
+            </div>
+          </div>
+
+          <div class="set-group">
+            <h3>材质 VMT</h3>
+
+            <div class="switch-row">
+              <div>
+                <strong>生成材质 VMT</strong>
+                <i>{{
+                  SPRAY.vmt
+                    ? "定义贴图怎么渲染：$basetexture、透明、动画代理"
+                    : "已关闭：只输出贴图，需要你自己写一份 VMT"
+                }}</i>
+              </div>
+              <ToggleSwitch :model-value="SPRAY.vmt" @update:model-value="SPRAY.vmt = $event" />
+            </div>
+
+            <div class="field">
+              <label class="label">着色器</label>
+              <div class="seg">
+                <SlideThumb />
+                <button
+                  v-for="s in SHADERS"
+                  :key="s.key"
+                  class="seg-btn"
+                  :class="{ active: SPRAY.shader === s.key }"
+                  :title="s.hint"
+                  @click="SPRAY.shader = s.key"
+                >
+                  {{ s.label }}
+                </button>
+              </div>
+            </div>
+
+            <!-- 开关下面两块内容互斥：开→VMT 设置，关→警告。用 Transition 做收起/展开 -->
+            <Transition name="fold" mode="out-in">
+              <div v-if="SPRAY.vmt" key="vmt-on" class="subpanel">
+                <div class="subpanel-head">
+                  <strong>VMT 相关设置</strong>
+                  <span class="faint">写进材质参数</span>
+                </div>
+
+                <div class="switch-row">
+                  <div>
+                    <strong>半透明</strong>
+                    <i>写入 $translucent / $vertexalpha</i>
+                  </div>
+                  <ToggleSwitch
+                    :model-value="SPRAY.translucent"
+                    @update:model-value="SPRAY.translucent = $event"
+                  />
+                </div>
+                <div class="switch-row">
+                  <div>
+                    <strong>穿透显示</strong>
+                    <i>加 $ignorez，隔墙也能看到</i>
+                  </div>
+                  <ToggleSwitch :model-value="SPRAY.ignoreZ" @update:model-value="SPRAY.ignoreZ = $event" />
+                </div>
+              </div>
+              <p v-else key="vmt-off" class="warn-note">
+                没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。
+                只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。
+              </p>
+            </Transition>
+          </div>
+
+          <div class="build-row">
+            <button
+              class="btn btn-primary build"
+              :disabled="spraying || !sprayItems.length"
+              @click="buildSpray"
+            >
+              <Icon name="wrench" :size="15" />
+              {{
+                spraying
+                  ? buildProgress
+                    ? `${buildProgress}…`
+                    : "生成中…"
+                  : filesMode
+                    ? SPRAY.vmt
+                      ? "导出 VTF + VMT"
+                      : "导出 VTF"
+                    : vpkToFolder
+                      ? "生成 VPK 并导出"
+                      : sprayItems.length > 1
+                        ? `打包 ${sprayItems.length} 张并加入库`
+                        : "生成喷漆并加入库"
+              }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
+
 
     <!-- ================= VPK ================= -->
     <div v-else-if="tab === 'vpk'" class="pane">
@@ -5266,263 +5403,314 @@ function copyXhairAutoexec() {
 
 .spray-grid {
   display: grid;
-  /* 下限别定太高：窗口缩到最小宽度时两侧加起来会超过内容宽，把右卡顶出窗口 */
-  grid-template-columns: minmax(260px, 0.9fr) minmax(300px, 1.1fr);
+  /* 左栏要放下缩略图网格，右栏要放下四档选项的 seg，两边都别再互相挤 */
+  grid-template-columns: minmax(340px, 1.12fr) minmax(300px, 0.88fr);
   gap: 14px;
   align-items: start;
 }
 
-/* ---------- 喷漆列表（多张打包） ---------- */
+/* ---------- 喷漆素材：一格一张 ---------- */
 
-/* 单张 / 多张模式切换 */
-.spray-mode {
-  display: inline-flex;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--fill);
-  border: 1px solid var(--border);
-  margin-bottom: 6px;
-}
-
-.spray-mode .seg-btn {
-  padding: 5px 12px;
-  font-size: 12px;
-}
-
-.spray-mode-hint {
-  margin: 0 0 12px;
-}
-
-.spray-list-bar {
-  display: flex;
-  align-items: center;
+.tile-grid {
+  display: grid;
+  /* 82px 起步：默认窗口宽下一行四格，16 张正好四行，不至于把左栏撑到天上 */
+  grid-template-columns: repeat(auto-fill, minmax(82px, 1fr));
   gap: 8px;
-  margin-bottom: 9px;
 }
 
-.spray-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-height: 330px;
-  overflow-y: auto;
-}
-
-.spray-row {
+.spray-tile {
   position: relative;
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 9px;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 6px 6px 7px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--panel-2);
   cursor: grab;
   user-select: none;
-  transition: border-color 0.12s ease, background 0.12s ease, transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+  transition:
+    border-color 0.12s ease,
+    background 0.12s ease,
+    transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
 
-.spray-row:hover {
+.spray-tile:hover {
   border-color: var(--border-strong, var(--border));
 }
 
-.spray-row.active {
-  border-color: var(--accent);
-  background: var(--accent-soft, var(--panel-2));
+.spray-tile:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
-/* 拖动中的源行：半透明 */
-.spray-row.dragging {
-  opacity: 0.45;
+.spray-tile.active {
+  border-color: var(--accent);
+  background: var(--accent-soft, var(--panel-2));
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+
+/* 拖动中的源格：半透明 */
+.spray-tile.dragging {
+  opacity: 0.4;
   cursor: grabbing;
 }
 
-/* 拖拽期间全窗口一个手势，别在别的行/按钮上闪回文字光标 */
+/* 拖拽期间全窗口一个手势，别在别的格子/按钮上闪回文字光标 */
 :global(body.row-dragging),
 :global(body.row-dragging *) {
   cursor: grabbing !important;
   user-select: none !important;
 }
 
-/* 目标行：强调描边 */
-.spray-row.drop-target {
+/* 落点：格子描边 + 缝隙里一条插入线（前半画左边、后半画右边） */
+.spray-tile.drop-target {
   border-color: var(--accent-line, var(--accent));
-  box-shadow: 0 0 0 1px var(--accent-line, var(--accent)) inset;
 }
 
-/* 插入指示线：前半画上沿、后半画下沿。画在行内侧，免得被列表的 overflow 裁掉 */
-.spray-row.drop-target::after {
+.spray-tile.drop-target::after {
   content: "";
   position: absolute;
-  left: 8px;
-  right: 8px;
-  top: 0;
-  height: 2px;
+  top: 6px;
+  bottom: 6px;
+  left: -5px;
+  width: 2px;
   border-radius: 2px;
   background: var(--accent);
   box-shadow: 0 0 6px var(--accent-line, var(--accent));
   pointer-events: none;
 }
 
-.spray-row.drop-target.drop-after::after {
-  top: auto;
-  bottom: 0;
+.spray-tile.drop-target.drop-after::after {
+  left: auto;
+  right: -5px;
 }
 
-/* 换位动画：TransitionGroup 的 FLIP，让两行滑过去而不是瞬移 */
-.rows-move {
-  transition: transform 0.26s cubic-bezier(0.22, 0.68, 0.35, 1);
+/* 落位反馈：被挪的那格底色亮一下 */
+.spray-tile.just-moved {
+  animation: spray-tile-land 0.55s ease-out;
 }
 
-/* 落位反馈：被挪的那行底色亮一下 */
-.spray-row.just-moved {
-  animation: spray-row-land 0.55s ease-out;
-}
-
-@keyframes spray-row-land {
-  0% { background: var(--accent-soft); }
-  100% { background: var(--panel-2); }
+@keyframes spray-tile-land {
+  0% {
+    background: var(--accent-soft);
+  }
+  100% {
+    background: var(--panel-2);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rows-move,
-  .spray-row {
+  .spray-tile {
     transition: none;
   }
-  .spray-row.just-moved {
+  .spray-tile.just-moved {
     animation: none;
   }
 }
 
-.row-index {
-  width: 18px;
-  text-align: center;
-  font-size: 11px;
-  color: var(--text-dim);
-  flex: 0 0 auto;
-}
-
-.drag-handle {
-  flex: 0 0 auto;
-  cursor: grab;
-  color: var(--text-dim);
-  font-size: 13px;
+/* 序号：压在缩略图左上角，深底白字在两套皮肤上都读得清 */
+.tile-no {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  z-index: 2;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: rgba(18, 22, 30, 0.66);
+  color: #fff;
+  font-size: 10px;
   line-height: 1;
-  letter-spacing: -2px;
-  user-select: none;
+  pointer-events: none;
 }
 
-.drag-handle:active {
-  cursor: grabbing;
+.tile-del {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+  width: 17px;
+  height: 17px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  background: rgba(18, 22, 30, 0.66);
+  color: #fff;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease;
 }
 
-.row-thumb {
-  width: 34px;
-  height: 34px;
-  border-radius: 6px;
-  object-fit: contain;
-  background: var(--panel-3, var(--panel));
-  border: 1px solid var(--border);
-  flex: 0 0 auto;
+.spray-tile:hover .tile-del,
+.spray-tile.active .tile-del,
+.spray-tile:focus-within .tile-del {
+  opacity: 1;
 }
 
-.row-thumb.blank {
+.tile-del:hover {
+  background: var(--danger, #cf4b4b);
+}
+
+.tile-thumb {
   display: flex;
   align-items: center;
   justify-content: center;
-  color: var(--text-dim);
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  border-radius: 7px;
+  border: 1px solid var(--line-soft);
+  background-color: var(--panel-3, var(--panel));
+  /* 格子小，棋盘格跟着缩一半，不然一格就占满半张 */
+  background-size: 10px 10px;
+  color: var(--text-3);
 }
 
-.row-fields {
-  flex: 1;
-  min-width: 0;
+.tile-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  /* 拖动时别触发浏览器自带的图片拖影 */
+  -webkit-user-drag: none;
+}
+
+.tile-name {
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-meta {
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-meta.bad {
+  color: var(--danger-text);
+}
+
+.spray-empty {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  align-items: center;
+  gap: 6px;
+  padding: 26px 14px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  color: var(--text-3);
+  text-align: center;
 }
 
-.row-fields .input {
-  padding: 4px 8px;
+.spray-empty p {
+  margin: 0;
   font-size: 12px;
-  height: auto;
+  font-weight: 600;
+  color: var(--text-2);
 }
 
-.row-name {
+/* ---------- 「这一张」：改名 / 换图 / 排序 ---------- */
+
+.name-row {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.row-name .input {
-  font-size: 11px;
-  color: var(--text-dim);
+.name-row .input {
+  flex: 1;
+  min-width: 0;
 }
 
-.row-meta {
-  margin: 0;
-  font-size: 11px;
-  color: var(--text-dim);
+.item-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
 }
 
-.row-error {
-  margin: 0;
-  font-size: 11px;
+.item-tools .danger:hover:not(:disabled) {
   color: var(--danger-text);
 }
 
-.row-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 0 0 auto;
-}
+/* ---------- 明细卡的小分段条 ---------- */
 
-.row-actions .icon-btn {
-  width: 22px;
-  height: 22px;
+.mini-seg {
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-dim);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.mini-seg-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-3);
   cursor: pointer;
+  white-space: nowrap;
 }
 
-.row-actions .icon-btn:hover:not(:disabled) {
-  background: var(--panel-3, var(--panel));
+.mini-seg-btn:hover:not(.active) {
   color: var(--text);
+  background: var(--hover);
 }
 
-.row-actions .icon-btn:disabled {
-  opacity: 0.3;
-  cursor: default;
+.mini-seg-btn.active {
+  color: var(--accent-text);
+  background: var(--accent-soft, var(--fill));
 }
 
-.row-actions .icon-btn.danger:hover {
-  color: var(--danger-text);
+/* ---------- 设置卡：分组 ---------- */
+
+.set-group {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
 }
 
-.spray-list-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 5px;
-  padding: 22px 12px;
-  border: 1px dashed var(--border);
-  border-radius: 10px;
-  color: var(--text-dim);
-  text-align: center;
+/* 紧跟标题的第一组不用再画一条线 */
+.panel-head + .set-group {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
 }
 
-.spray-list-empty p {
-  margin: 0;
-  font-size: 12px;
+.set-group > h3 {
+  margin: 0 0 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.4px;
+  color: var(--text-3);
+}
+
+/* 底部这枚和标题行那枚是同一个动作：看完明细顺手生成 */
+.build-row {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.build-row .build {
+  margin-top: 0;
 }
 
 /* 预估卡里的逐张明细 */
@@ -6169,11 +6357,6 @@ function copyXhairAutoexec() {
   width: 84px;
   height: 28px;
   flex: 0 0 auto;
-}
-
-.plan-panel {
-  /* 左列里靠 .spray-main 的 gap 撑间距，不再单加 margin */
-  margin-top: 0;
 }
 
 .vmt {
