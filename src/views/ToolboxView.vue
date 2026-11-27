@@ -1952,6 +1952,48 @@ async function exportActiveEntry() {
   }
 }
 
+/**
+ * 预览卡「复制原文 / 复制 JSON」（按钮在标题行，和导出、清空排一起）。
+ *
+ * 复制的是后端这次读出来的那份内容：超过 64 KB 的文本在 `entry.text` 里本来
+ * 就被截断了（`truncated`），和界面上看到的一致，要全文请用「导出」。
+ */
+async function copyPreview(kind: "text" | "json") {
+  const text = kind === "json" ? vpkEntry.value?.json : vpkEntry.value?.text;
+  if (!text) return;
+  if (await copyText(text)) toast.success(kind === "json" ? "已复制 JSON" : "已复制原文");
+  else toast.error("复制失败：当前窗口没有剪贴板权限");
+}
+
+/** 预览卡「复制 ▸」的菜单（跟结构树右键同一个 ContextMenu，只是挂在按钮下面） */
+const copyMenu = ref<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+
+function openCopyMenu(event: MouseEvent) {
+  const entry = vpkEntry.value;
+  if (!entry?.text) return;
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+  const items: ContextMenuItem[] = [
+    {
+      key: "copy-text",
+      label: "复制原文",
+      icon: "copy",
+      // 超过 64 KB 的文本后端只给了前 64 KB，这里明说，别让人以为复制了全文
+      hint: entry.truncated ? "只到前 64 KB" : formatBytes(entry.bytes),
+      action: () => void copyPreview("text"),
+    },
+  ];
+  if (entry.json) {
+    items.push({
+      key: "copy-json",
+      label: "复制 JSON",
+      icon: "copy",
+      hint: "按结构生成",
+      action: () => void copyPreview("json"),
+    });
+  }
+  copyMenu.value = { x: rect.left, y: rect.bottom + 6, items };
+}
+
 function onTreeMenu(node: VpkTreeNode, event: MouseEvent) {
   const items: ContextMenuItem[] = [
     {
@@ -4210,8 +4252,13 @@ function copyXhairAutoexec() {
           <div class="panel-head">
             <h2>结构预览</h2>
             <div class="head-actions">
-              <button class="btn btn-ghost btn-sm" :disabled="vpkBusy === 'open'" @click="openVpk">
-                <Icon name="folder" :size="14" /> 打开 VPK
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="vpkBusy === 'open'"
+                title="选一个本地 .vpk 文件打开"
+                @click="openVpk"
+              >
+                <Icon name="folder" :size="14" /> 打开
               </button>
               <button
                 class="btn btn-ghost btn-sm"
@@ -4219,7 +4266,7 @@ function copyXhairAutoexec() {
                 title="关闭当前 VPK，把结构树、筛选和预览重置到初始状态"
                 @click="closeVpk"
               >
-                <Icon name="x" :size="14" /> 关闭当前
+                <Icon name="x" :size="14" /> 关闭
               </button>
               <button class="btn btn-ghost btn-sm" :disabled="!vpk || vpkBusy === 'extract'" @click="extractVpk">
                 <Icon name="package" :size="14" /> 解包
@@ -4379,6 +4426,18 @@ function copyXhairAutoexec() {
                 >
                   <Icon name="external" :size="13" /> VTF 解析
                 </button>
+                <!-- 复制挪到标题行，跟「导出 / 清空」排一起：以前在面板最底下，
+                     内容是在框里滚的，滚到一半想复制还得先滑到底。
+                     两颗文字按钮在这块（320px 宽的卡片）放不下，会把导出/清空挤到
+                     第二行，所以收成一颗「复制 ▸」，两档跟删除 ▸ 一个做法。 -->
+                <button
+                  v-if="!showingVtf && vpkEntry?.text"
+                  class="btn btn-ghost btn-sm"
+                  title="复制这个文件的原文或 JSON"
+                  @click="openCopyMenu"
+                >
+                  <Icon name="copy" :size="13" /> 复制
+                </button>
                 <button
                   class="btn btn-ghost btn-sm"
                   :disabled="!activePath || exportingEntry"
@@ -4419,6 +4478,13 @@ function copyXhairAutoexec() {
         :y="treeMenu.y"
         :items="treeMenu.items"
         @close="treeMenu = null"
+      />
+      <ContextMenu
+        v-if="copyMenu"
+        :x="copyMenu.x"
+        :y="copyMenu.y"
+        :items="copyMenu.items"
+        @close="copyMenu = null"
       />
     </div>
 
@@ -5557,23 +5623,27 @@ function copyXhairAutoexec() {
   min-width: 0;
 }
 
-/* 标题行在窄面板里会挤：「预览」两个字原来会被压成两行，按钮跟着错位。
-   标题占自己那份不缩，按钮始终完整。 */
-.preview-panel .panel-head {
+/* VPK 页两张卡的标题行在窄面板里会挤：「预览」两个字原来会被压成两行，按钮跟着
+   错位；「结构预览」更惨，四个字竖着排成一根柱子。标题占自己那份不缩、不换行，
+   按钮放不下就整块折到下一行，别去挤标题。 */
+.vpk-grid .panel-head {
   flex: 0 0 auto;
 }
 
-.preview-panel .panel-head > h2 {
+.vpk-grid .panel-head > h2 {
   flex: 0 0 auto;
   white-space: nowrap;
 }
 
-.preview-panel .head-actions {
+.vpk-grid .head-actions {
   flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 6px;
   min-width: 0;
 }
 
-.preview-panel .head-actions .btn {
+.vpk-grid .head-actions .btn {
   flex: 0 0 auto;
   white-space: nowrap;
 }

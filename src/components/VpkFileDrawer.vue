@@ -2,7 +2,6 @@
 import { computed, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
-import { useToast } from "@/composables/useToast";
 import type { VpkEntryView } from "@/types";
 import { formatBytes } from "@/utils";
 
@@ -19,7 +18,6 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
-const toast = useToast();
 
 /** 图片点一下看原尺寸（抽屉只有 440px 宽，封面基本都看不全） */
 const zoomed = ref(false);
@@ -113,26 +111,6 @@ const shownText = computed(() => {
   if (activeView.value === "json") return jsonText.value;
   return props.entry?.text ?? "";
 });
-
-async function copyJson() {
-  try {
-    await navigator.clipboard.writeText(jsonText.value);
-    toast.success("已复制 JSON");
-  } catch {
-    toast.error("复制失败：当前窗口没有剪贴板权限");
-  }
-}
-
-async function copy() {
-  const text = props.entry?.text;
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    toast.success("已复制原文");
-  } catch {
-    toast.error("复制失败：当前窗口没有剪贴板权限");
-  }
-}
 
 </script>
 
@@ -229,19 +207,6 @@ async function copy() {
           <span class="faint">大小 {{ formatBytes(entry.bytes) }}（贴图 / 音效这类资源就是这个格式）</span>
         </div>
       </div>
-
-      <footer v-if="entry?.text" class="foot">
-        <button class="btn btn-ghost btn-sm" @click="copy">
-          <Icon name="copy" :size="13" /> 复制原文
-        </button>
-        <button
-          v-if="entry.json"
-          class="btn btn-ghost btn-sm"
-          @click="copyJson"
-        >
-          <Icon name="copy" :size="13" /> 复制 JSON
-        </button>
-      </footer>
     </aside>
   </transition>
 </template>
@@ -348,13 +313,6 @@ async function copy() {
  */
 .preview-inline > .body > .binary {
   margin: auto 0;
-}
-
-.preview-inline .foot {
-  flex: 0 0 auto;
-  margin-top: 10px;
-  padding: 10px 0 0;
-  border-top: none;
 }
 
 .inline-enter-active,
@@ -590,13 +548,6 @@ async function copy() {
 
 .note.warn {
   color: var(--warn);
-}
-
-.foot {
-  display: flex;
-  gap: 8px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--border);
 }
 
 .slide-enter-active,
