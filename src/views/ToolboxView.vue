@@ -1904,6 +1904,13 @@ async function exportTreeNodeDir(node: VpkTreeNode) {
   }
 }
 
+/** 复制条目在 VPK 包内的完整路径（结构树里只显示末段，看不全） */
+async function copyNodePath(node: VpkTreeNode) {
+  const ok = await copyText(node.path);
+  if (ok) toast.success("已复制包内路径");
+  else toast.error("复制失败：当前窗口没有剪贴板权限");
+}
+
 /** 复制 CRC32 到剪贴板；格式跟树里显示的一致（8 位大写十六进制） */
 async function copyNodeCrc(node: VpkTreeNode) {
   if (!node.crc) {
@@ -1954,9 +1961,15 @@ function onTreeMenu(node: VpkTreeNode, event: MouseEvent) {
       hint: node.kind === "file" ? baseName(node.path) : `${node.children.length} 项`,
       action: () => (node.kind === "file" ? exportTreeNodeFile(node) : exportTreeNodeDir(node)),
     },
+    { key: "divider", label: "", divider: true },
+    {
+      key: "path",
+      label: "复制包内路径",
+      icon: "link",
+      action: () => copyNodePath(node),
+    },
   ];
   if (node.kind === "file") {
-    items.push({ key: "divider", label: "", divider: true });
     items.push({
       key: "crc",
       label: "复制 CRC 值",

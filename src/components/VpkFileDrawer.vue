@@ -4,7 +4,7 @@ import Icon from "@/components/Icon.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import { useToast } from "@/composables/useToast";
 import type { VpkEntryView } from "@/types";
-import { formatBytes, formatCrc } from "@/utils";
+import { formatBytes } from "@/utils";
 
 const props = defineProps<{
   entry: VpkEntryView | null;
@@ -21,14 +21,6 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>();
 const toast = useToast();
 
-const KIND_LABEL: Record<string, string> = {
-  kv: "键值文件",
-  text: "文本",
-  image: "图片",
-  audio: "音频",
-  binary: "二进制",
-};
-
 /** 图片点一下看原尺寸（抽屉只有 440px 宽，封面基本都看不全） */
 const zoomed = ref(false);
 /** `<img>` / `<audio>` 解不开时给一句人话，而不是留一块空白 */
@@ -41,12 +33,6 @@ watch(
     broken.value = false;
   },
 );
-
-const mediaSize = computed(() => {
-  const m = props.entry?.media;
-  if (!m?.width || !m.height) return "";
-  return `${m.width} × ${m.height}`;
-});
 
 /** addoninfo.txt 里的键名都是 Valve 的缩写，翻译一下更好读 */
 const LABELS: Record<string, string> = {
@@ -174,20 +160,6 @@ async function copy() {
       </div>
 
       <div v-else-if="entry" class="body">
-        <div class="meta">
-          <span class="mono ellipsis" :title="entry.path">{{ entry.path }}</span>
-          <span class="chip">{{ formatBytes(entry.bytes) }}</span>
-          <span
-            v-if="entry.crc"
-            class="chip mono"
-            title="目录树里记录的 CRC32（不校验 preload 段）"
-          >
-            CRC {{ formatCrc(entry.crc) }}
-          </span>
-          <span class="chip">{{ KIND_LABEL[entry.kind] ?? entry.kind }}</span>
-          <span v-if="entry.media && mediaSize" class="chip">{{ mediaSize }}</span>
-        </div>
-
         <!-- 图片 / 音频：后端把原文件字节包成 data URL，这里直接显示 -->
         <template v-if="entry.kind === 'image' || entry.kind === 'audio'">
           <template v-if="entry.media">
@@ -253,7 +225,7 @@ async function copy() {
 
         <div v-else-if="entry.kind === 'binary'" class="binary">
           <Icon name="package" :size="22" />
-          <p>二进制文件，不能直接预览</p>
+          <p>该文件类型暂不支持预览</p>
           <span class="faint">大小 {{ formatBytes(entry.bytes) }}（贴图 / 音效这类资源就是这个格式）</span>
         </div>
       </div>
@@ -370,7 +342,7 @@ async function copy() {
 }
 
 /*
- * 「二进制文件，不能直接预览」这类没有实际内容的占位块，在卡片剩余空间里
+ * 「该文件类型暂不支持预览」这类没有实际内容的占位块，在卡片剩余空间里
  * 垂直居中，别贴着顶部、下面空一大片。上下 auto 外边距在 flex 列里会平分
  * 剩余空间；内容一旦超过卡片高度，auto 归零，照常由 .body 滚动。
  */
@@ -438,20 +410,6 @@ async function copy() {
   flex: 1;
   overflow-y: auto;
   padding: 12px 14px 18px;
-}
-
-.meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-  font-size: 11.5px;
-  color: var(--text-3);
-}
-
-.meta .mono {
-  max-width: 100%;
 }
 
 .sec-row {
