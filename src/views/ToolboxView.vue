@@ -1772,10 +1772,13 @@ const vmtSizeLabel = computed(() => {
 
 /* ---------- mipmap 链预览 ---------- */
 
-/** 块压缩格式的 mip 链最小到 4×4，未压缩一路减半到 1×1 —— 与后端 `PixelFormat::min_mip()` 一致 */
-function mipMinSize(): number {
-  return SPRAY.format === "dxt1" || SPRAY.format === "dxt5" ? 4 : 1;
-}
+/**
+ * 块压缩格式的「最小单位」是 4×4 块，但 mip 链本身不会停在 4×4。
+ *
+ * VTFLib 的 ComputeMipmapCount 一路算到 1×1（后端 `build_vtf_with_frames` 也是
+ * `log2(max(w,h)) + 1` 级），2×2 / 1×1 这两级各占一个完整块 ——
+ * DXT5 各 16 B、DXT1 各 8 B。所以 256×256 是 9 级，不是 7 级。
+ */
 
 /** 某一级 mip 占多少字节：DXT1 每 4×4 块 8 B、DXT5 16 B，未压缩按 3/4 字节每像素 */
 function mipLevelBytes(w: number, h: number): number {
@@ -1788,13 +1791,12 @@ function mipLevelBytes(w: number, h: number): number {
 /** 每一级的分辨率与体积（mip0 在前，跟人看图的顺序一致；文件里是反着存的） */
 const mipLevels = computed(() => {
   if (!SPRAY.mipmaps) return [];
-  const min = mipMinSize();
   const out: { w: number; h: number; bytes: number }[] = [];
   let w = SPRAY.width;
   let h = SPRAY.height;
   for (;;) {
     out.push({ w, h, bytes: mipLevelBytes(w, h) });
-    if (w <= min && h <= min) break;
+    if (w <= 1 && h <= 1) break;
     w = Math.max(1, Math.floor(w / 2));
     h = Math.max(1, Math.floor(h / 2));
   }
@@ -4098,8 +4100,12 @@ function copyXhairAutoexec() {
               <p v-if="SPRAY.mipmaps" class="hint">
                 {{ mipLevels.length }} 级 · 合计 {{ formatBytes(mipTotalBytes) }}
                 <template v-if="mipFrameCount > 1">（{{ mipFrameCount }} 帧）</template>。
-                由大往小逐级减半，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，
+                由大往小逐级减半到 1 × 1，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，
                 与最终写进 VTF 的字节一致（不含文件头）。
+                <template v-if="SPRAY.format === 'dxt1' || SPRAY.format === 'dxt5'">
+                  块压缩的最小单位是 4 × 4，所以 2 × 2 / 1 × 1 这两级看着没意义，
+                  但每级仍占一个完整块（{{ SPRAY.format === "dxt5" ? "16" : "8" }} B），VTFLib 照样会写。
+                </template>
               </p>
             </template>
           </div>
