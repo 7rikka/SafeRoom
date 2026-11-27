@@ -316,6 +316,8 @@ pub fn run_with(initial: Option<String>) {
             commands::spray_abort,
             commands::vpk_summary,
             commands::vpk_extract,
+            commands::vpk_extract_entry,
+            commands::vpk_extract_tree,
             commands::vpk_pack,
             commands::window_reveal,
             commands::proxy_set,

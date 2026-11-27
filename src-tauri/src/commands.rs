@@ -7172,6 +7172,34 @@ pub async fn vpk_extract(path: String, out_dir: String) -> AppResult<ExtractResu
     .map_err(|e| AppError::other(format!("解包任务异常: {e}")))?
 }
 
+/// 把 VPK 预览里指定的单个文件导出到用户选定的路径。
+#[tauri::command]
+pub async fn vpk_extract_entry(path: String, entry: String, out_file: String) -> AppResult<u64> {
+    logs::net("vpk", format!("导出条目 {entry} → {out_file}"));
+    tauri::async_runtime::spawn_blocking(move || {
+        vpk_write::extract_entry(Path::new(&path), &entry, Path::new(&out_file))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("导出条目异常: {e}")))?
+}
+
+/// 把 VPK 结构树里某个目录下的全部文件导出到用户选定的位置。
+#[tauri::command]
+pub async fn vpk_extract_tree(path: String, prefix: String, out_dir: String) -> AppResult<ExtractResult> {
+    logs::net("vpk", format!("导出目录 {prefix} → {out_dir}"));
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<ExtractResult> {
+        let outcome = vpk_write::extract_tree(Path::new(&path), &prefix, Path::new(&out_dir))?;
+        Ok(ExtractResult {
+            files: outcome.files,
+            bytes: outcome.bytes,
+            out_dir,
+            conflicts: outcome.conflicts,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("导出目录异常: {e}")))?
+}
+
 #[tauri::command]
 pub async fn vpk_pack(dir: String, out_path: String) -> AppResult<PackResult> {
     tauri::async_runtime::spawn_blocking(move || -> AppResult<PackResult> {

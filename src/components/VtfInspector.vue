@@ -1329,7 +1329,10 @@ async function copySummary() {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 220px;
+  /* 占满父级剩余高度，让 justify-content:center 真正把文字放到垂直中央；
+     原 220px 固定高会在下方留一大片空白 */
+  flex: 1 1 0;
+  min-height: 0;
   color: var(--text-3);
   text-align: center;
 }

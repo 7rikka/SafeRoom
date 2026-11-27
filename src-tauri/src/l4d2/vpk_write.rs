@@ -762,6 +762,91 @@ pub fn extract(vpk_path: &Path, out_dir: &Path) -> AppResult<ExtractOutcome> {
     })
 }
 
+/// 解出包里指定的单个文件到 `out_file`（用户在保存对话框里定的完整路径）。
+///
+/// 跟「整包解包」共用一套路径安全校验和流式写入：
+/// - 条目路径过 `safe_rel_path`，挡住 `..`、绝对路径、Windows 非法字符；
+/// - 用 `copy_entry_to` 边读边写，不走预览的 8MB 上限，多大的文件都能导出；
+/// - 目标由调用方给定（保存对话框），这里只保证父目录存在。
+///
+/// 返回实际写入的字节数。
+pub fn extract_entry(vpk_path: &Path, entry_path: &str, out_file: &Path) -> AppResult<u64> {
+    let archive = VpkArchive::open(vpk_path)?;
+    let entry = archive
+        .find(entry_path)
+        .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry_path}")))?;
+    // 只校验安全性，真正的文件名用调用方给的 out_file —— 导出时用户可以改名
+    let _ = safe_rel_path(&entry.path)?;
+
+    if let Some(parent) = out_file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = File::create(out_file)?;
+    let bytes = archive.copy_entry_to(entry, &mut file)?;
+    Ok(bytes)
+}
+
+/// 解出包里某个「目录」下的全部文件到 `out_dir`（用户在文件夹选择对话框里定的位置）。
+///
+/// 与整包解包共用路径安全校验和流式写入，只多一步前缀过滤：
+/// - `prefix` 是结构树里的目录路径（如 `materials/vgui`），只导出以它开头的条目；
+/// - 保留包内完整相对路径（`out_dir/materials/vgui/...`），便于和整包解包对照；
+/// - 前缀做规范化（去首尾斜杠、统一反斜杠），避免 `materials/` 与 `materials` 不一致；
+/// - 目录不存在（前缀没匹配到任何条目）时报错，让用户知道选错了。
+pub fn extract_tree(
+    vpk_path: &Path,
+    prefix: &str,
+    out_dir: &Path,
+) -> AppResult<ExtractOutcome> {
+    let archive = VpkArchive::open(vpk_path)?;
+    archive.verify_layout()?;
+
+    let prefix = prefix.trim_matches('/').replace('\\', "/");
+    let needle = format!("{prefix}/");
+
+    std::fs::create_dir_all(out_dir)?;
+    let root = out_dir
+        .canonicalize()
+        .map_err(|e| AppError::InvalidPath(format!("{}: {e}", out_dir.display())))?;
+
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut conflicts = Vec::new();
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+
+    for entry in &archive.entries {
+        let norm = entry.path.replace('\\', "/");
+        if !norm.starts_with(&needle) {
+            continue;
+        }
+        let rel = safe_rel_path(&entry.path)?;
+        let key = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if let Some(first) = seen.get(&key) {
+            conflicts.push(format!("{} ／ {}", first, entry.path));
+            continue;
+        }
+        seen.insert(key, entry.path.clone());
+
+        let target = root.join(&rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create(&target)?;
+        bytes += archive.copy_entry_to(entry, &mut file)?;
+        count += 1;
+    }
+
+    if count == 0 {
+        return Err(AppError::other(format!("包里没有这个目录：{prefix}")));
+    }
+
+    Ok(ExtractOutcome {
+        files: count,
+        bytes,
+        conflicts,
+    })
+}
+
 /// 把目录里的文件打进一个 vpk（递归，跳过隐藏文件与本 vpk 自身）。
 pub fn pack_dir(dir: &Path, out_vpk: &Path) -> AppResult<(usize, u64)> {
     if !dir.is_dir() {
@@ -1038,6 +1123,65 @@ mod tests {
                 data: vec![0x56, 0x54, 0x46, 0x00, 1, 2, 3],
             },
         ]
+    }
+
+    #[test]
+    fn extract_entry_writes_exact_bytes() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_extract_entry_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vpk = dir.join("spray.vpk");
+        let entries = sample();
+        write_vpk(&vpk, &entries).unwrap();
+
+        let archive = VpkArchive::open(&vpk).unwrap();
+        let origin = archive.read_path("materials/spray/logo.vtf").unwrap().unwrap();
+        let out = dir.join("exported").join("logo.vtf");
+        let written = extract_entry(&vpk, "materials/spray/logo.vtf", &out).unwrap();
+        assert_eq!(written, origin.len() as u64);
+        assert_eq!(std::fs::read(&out).unwrap(), origin);
+
+        // 目标可以是任意改过的名字（保存对话框允许），但仍写出原字节
+        let renamed = dir.join("renamed.txt");
+        let n = extract_entry(&vpk, "scripts/addoninfo.txt", &renamed).unwrap();
+        assert_eq!(n, entries[0].data.len() as u64);
+        assert_eq!(std::fs::read(&renamed).unwrap(), entries[0].data);
+
+        // 包里没有的条目要报错，不能静默写出空文件
+        assert!(extract_entry(&vpk, "no/such/file.txt", &dir.join("x.txt")).is_err());
+    }
+
+    #[test]
+    fn extract_tree_writes_only_matching_prefix() {
+        let dir = std::env::temp_dir().join("l4d2_vpk_extract_tree_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let vpk = dir.join("test.vpk");
+        let entries = sample();
+        write_vpk(&vpk, &entries).unwrap();
+
+        // 只导出 materials/spray/ 下的两个文件，保留包内完整相对路径
+        let out = dir.join("tree_out");
+        let outcome = extract_tree(&vpk, "materials/spray", &out).unwrap();
+        assert_eq!(outcome.files, 2);
+        assert_eq!(outcome.bytes, entries[1].data.len() as u64 + entries[2].data.len() as u64);
+        assert!(
+            std::fs::read(out.join("materials/spray/logo.vmt")).unwrap()
+                == entries[1].data
+        );
+        assert!(
+            std::fs::read(out.join("materials/spray/logo.vtf")).unwrap()
+                == entries[2].data
+        );
+        // 前缀之外的 scripts/addoninfo.txt 不能被带出来
+        assert!(!out.join("scripts/addoninfo.txt").exists());
+
+        // 带尾斜杠的前缀等价；不存在的目录要报错而不是空成功
+        let out2 = dir.join("tree_out2");
+        assert_eq!(extract_tree(&vpk, "materials/spray/", &out2).unwrap().files, 2);
+        assert!(extract_tree(&vpk, "no/such/dir", &dir.join("nope")).is_err());
     }
 
     #[test]

@@ -147,6 +147,7 @@ async function copy() {
     toast.error("复制失败：当前窗口没有剪贴板权限");
   }
 }
+
 </script>
 
 <template>
@@ -366,6 +367,15 @@ async function copy() {
 .preview-inline .binary,
 .preview-inline .note {
   flex: 0 0 auto;
+}
+
+/*
+ * 「二进制文件，不能直接预览」这类没有实际内容的占位块，在卡片剩余空间里
+ * 垂直居中，别贴着顶部、下面空一大片。上下 auto 外边距在 flex 列里会平分
+ * 剩余空间；内容一旦超过卡片高度，auto 归零，照常由 .body 滚动。
+ */
+.preview-inline > .body > .binary {
+  margin: auto 0;
 }
 
 .preview-inline .foot {

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { open as dialogOpen } from "@tauri-apps/plugin-dialog";
 import { mockApi } from "./mock";
 import type {
   ApplyListResult,
@@ -479,8 +480,7 @@ export function toMessage(err: unknown): string {
 /** 系统目录选择（浏览器预览模式下返回 null，由界面手输兜底） */
 export async function pickDirectory(title = "选择目录"): Promise<string | null> {
   if (!IS_TAURI) return null;
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const picked = await open({ directory: true, multiple: false, title });
+  const picked = await dialogOpen({ directory: true, multiple: false, title });
   if (typeof picked === "string") return picked;
   if (Array.isArray(picked) && typeof picked[0] === "string") return picked[0];
   return null;
@@ -492,8 +492,7 @@ export async function pickFile(
   filters?: { name: string; extensions: string[] }[],
 ): Promise<string | null> {
   if (!IS_TAURI) return null;
-  const { open } = await import("@tauri-apps/plugin-dialog");
-  const picked = await open({ multiple: false, title, filters });
+  const picked = await dialogOpen({ multiple: false, title, filters });
   if (typeof picked === "string") return picked;
   if (Array.isArray(picked) && typeof picked[0] === "string") return picked[0];
   return null;
@@ -1622,6 +1621,20 @@ export const api = {
       "vpk_extract",
       { path, outDir },
       () => mockApi.vpkExtract(path, outDir),
+    ),
+
+  /** 把预览里指定的单个文件导出到用户选定的完整路径，返回写入字节数 */
+  vpkExtractEntry: (path: string, entry: string, outFile: string) =>
+    call<number>("vpk_extract_entry", { path, entry, outFile }, () =>
+      mockApi.vpkExtractEntry(path, entry, outFile),
+    ),
+
+  /** 把结构树里某个目录下的全部文件导出到用户选定的位置 */
+  vpkExtractTree: (path: string, prefix: string, outDir: string) =>
+    call<{ files: number; bytes: number; outDir: string; conflicts: string[] }>(
+      "vpk_extract_tree",
+      { path, prefix, outDir },
+      () => mockApi.vpkExtractTree(path, prefix, outDir),
     ),
 
   vpkPack: (dir: string, outPath: string) =>

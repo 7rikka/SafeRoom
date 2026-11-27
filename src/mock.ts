@@ -2238,6 +2238,20 @@ export const mockApi = {
     return { files: 3, bytes: 1_240_000, outDir, conflicts: [] };
   },
 
+  async vpkExtractEntry(_path: string, _entry: string, _outFile: string): Promise<number> {
+    await delay(300);
+    return 4096;
+  },
+
+  async vpkExtractTree(
+    _path: string,
+    _prefix: string,
+    outDir: string,
+  ): Promise<{ files: number; bytes: number; outDir: string; conflicts: string[] }> {
+    await delay(500);
+    return { files: 3, bytes: 1_240_000, outDir, conflicts: [] };
+  },
+
   async vpkPack(dir: string, outPath: string): Promise<{ files: number; bytes: number; outPath: string }> {
     await delay(600);
     return { files: 3, bytes: 1_200_000, outPath: outPath || `${dir}.vpk` };

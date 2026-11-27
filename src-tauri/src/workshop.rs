@@ -5258,6 +5258,53 @@ pub fn download(
     }
 
     verify_download(&part, remote.size, ext == "vpk", id)?;
+
+    // 字节已全部落盘（长度 / 魔数也过了），但进校验前强制补一拍满进度。
+    //
+    // 为什么需要：`tick()` 有 180ms 节流、百分比又夹在 99%，最后一块常常在
+    // 下一次 tick 到来之前就读到 EOF 了，那一拍再也推不出去。紧接着进校验时，
+    // 校验阶段上报不带字节数（见 downloads.rs 里 `numbers = None`），这个缺口
+    // 就一直留在任务记录里——界面上正是「还差 2MB 就开始校验了」。
+    //
+    // 出口必须带本轮实况：`apply_egress()` 只认 downloading 阶段，这里若带空值
+    // 会把刚钉好的节点 / 代理清掉，卡片又闪回「直连」。
+    if remote.size > 0 {
+        let (proxy_now, cdn_now) = live_egress(&proxy_url, cdn_ip.is_some());
+        let node_now = if cdn_now {
+            pool.as_ref()
+                .and_then(|p| p.current())
+                .map(|(_, target)| target.ip.to_string())
+                .or_else(|| cdn_ip.clone())
+        } else {
+            None
+        };
+        report(
+            "downloading",
+            Some(100.0),
+            &format!(
+                "下载中 {} / {}",
+                human_bytes(remote.size),
+                human_bytes(remote.size)
+            ),
+            &ProgressSnapshot {
+                threads,
+                chunks: chunk_ranges(remote.size, threads)
+                    .into_iter()
+                    .map(|mut c| {
+                        c.done = c.len();
+                        c.status = "done".to_string();
+                        c
+                    })
+                    .collect(),
+                bytes_done: remote.size,
+                bytes_total: remote.size,
+                proxy: proxy_now,
+                cdn_ip: node_now,
+                cdn: cdn_now,
+            },
+        );
+    }
+
     // 长度和魔数都过了不代表内容对：sha1 跟直链里那串指纹比一遍（取不到才退回 CRC）
     let mut verified = false;
     let mut sha1_by_file: HashMap<String, String> = HashMap::new();

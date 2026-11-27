@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import type { CSSProperties } from "vue";
 import { api, pickDirectory, pickFile, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
+import ContextMenu from "@/components/ContextMenu.vue";
+import type { ContextMenuItem } from "@/context-menu";
 import FramePickerDialog from "@/components/FramePickerDialog.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useDownloads } from "@/composables/useDownloads";
@@ -17,6 +19,7 @@ import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import SteamIdTool from "@/components/SteamIdTool.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
+import VpkPackDialog from "@/components/VpkPackDialog.vue";
 import VtfInlinePreview from "@/components/VtfInlinePreview.vue";
 import VtfInspector from "@/components/VtfInspector.vue";
 import type {
@@ -29,7 +32,7 @@ import type {
   VpkTreeNode,
   VtfSource,
 } from "@/types";
-import { copyText, formatBytes, formatCrc } from "@/utils";
+import { copyText, formatBytes, formatCrc, formatDuration } from "@/utils";
 
 const toast = useToast();
 const { libraries, activeId, refresh, settings, saveUiPrefs } = useLibrary();
@@ -1781,12 +1784,12 @@ watch(
 /* ===================== VPK ===================== */
 const vpkPath = ref("");
 const vpk = ref<VpkSummary | null>(null);
-const vpkBusy = ref<"" | "open" | "extract" | "pack">("");
+const vpkBusy = ref<"" | "open" | "extract">("");
 const expanded = ref<Record<string, boolean>>({});
 /** 结构树筛选关键字：按路径片段匹配（文件名最常用，带上目录也能定位） */
 const vpkFilter = ref("");
-const packDir = ref("");
-const packOut = ref("");
+/** 封包表单已独立成弹窗，这里只管它的开关；表单状态在 VpkPackDialog 内部 */
+const packOpen = ref(false);
 const vpkEntry = ref<VpkEntryView | null>(null);
 const vpkEntryLoading = ref(false);
 
@@ -1849,6 +1852,123 @@ async function openEntry(node: VpkTreeNode) {
   }
 }
 
+/* ---------- 结构树右键菜单：导出 / 复制 CRC ---------- */
+const treeMenu = ref<{ x: number; y: number; items: ContextMenuItem[] } | null>(null);
+
+/** VPK 里的文件名（取路径最后一段），当导出对话框的默认文件名 */
+function baseName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+/** 导出耗时：短操作显示毫秒，超过 1 分钟沿用项目的时长写法 */
+function formatElapsed(ms: number): string {
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+  return formatDuration(ms / 1000);
+}
+
+/** 导出单个文件：保存对话框定完整路径（可改名），走 vpk_extract_entry 原样落盘 */
+async function exportTreeNodeFile(node: VpkTreeNode) {
+  if (!vpk.value) return;
+  try {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const target = await save({
+      title: `导出 ${node.name}`,
+      defaultPath: baseName(node.path),
+      filters: [{ name: "原文件", extensions: ["*"] }],
+    });
+    if (!target) return;
+    const t0 = performance.now();
+    const bytes = await api.vpkExtractEntry(vpk.value.path, node.path, target);
+    const elapsed = formatElapsed(performance.now() - t0);
+    toast.success(`已导出 ${formatBytes(bytes)} · 耗时 ${elapsed} → ${target}`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+/** 导出整个目录：选一个目标文件夹，里面的文件按包内相对路径原样写出 */
+async function exportTreeNodeDir(node: VpkTreeNode) {
+  if (!vpk.value) return;
+  const outDir = await pickDirectory(`导出目录「${node.name}」到（保留包内路径）`);
+  if (!outDir) return;
+  try {
+    const t0 = performance.now();
+    const result = await api.vpkExtractTree(vpk.value.path, node.path, outDir);
+    const elapsed = formatElapsed(performance.now() - t0);
+    toast.success(
+      `已导出 ${result.files} 个文件（${formatBytes(result.bytes)}）· 耗时 ${elapsed} → ${result.outDir}`,
+    );
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+/** 复制 CRC32 到剪贴板；格式跟树里显示的一致（8 位大写十六进制） */
+async function copyNodeCrc(node: VpkTreeNode) {
+  if (!node.crc) {
+    toast.info("这个条目没有 CRC（打包时填的是 0）");
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(formatCrc(node.crc));
+    toast.success(`已复制 CRC ${formatCrc(node.crc)}`);
+  } catch {
+    toast.error("复制失败：当前窗口没有剪贴板权限");
+  }
+}
+
+/** 预览卡「导出」的防连点：导出期间按钮禁用，避免重复写盘 */
+const exportingEntry = ref(false);
+
+/** 预览卡顶部的「导出」：导出当前正在看的那一条（VTF / 普通文件都走这里） */
+async function exportActiveEntry() {
+  if (!vpk.value || !activePath.value || exportingEntry.value) return;
+  const path = activePath.value;
+  try {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const target = await save({
+      title: "导出文件",
+      defaultPath: baseName(path),
+      filters: [{ name: "原文件", extensions: ["*"] }],
+    });
+    if (!target) return;
+    exportingEntry.value = true;
+    const t0 = performance.now();
+    const bytes = await api.vpkExtractEntry(vpk.value.path, path, target);
+    const elapsed = formatElapsed(performance.now() - t0);
+    toast.success(`已导出 ${formatBytes(bytes)} · 耗时 ${elapsed} → ${target}`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    exportingEntry.value = false;
+  }
+}
+
+function onTreeMenu(node: VpkTreeNode, event: MouseEvent) {
+  const items: ContextMenuItem[] = [
+    {
+      key: "export",
+      label: "导出",
+      icon: "download",
+      hint: node.kind === "file" ? baseName(node.path) : `${node.children.length} 项`,
+      action: () => (node.kind === "file" ? exportTreeNodeFile(node) : exportTreeNodeDir(node)),
+    },
+  ];
+  if (node.kind === "file") {
+    items.push({ key: "divider", label: "", divider: true });
+    items.push({
+      key: "crc",
+      label: "复制 CRC 值",
+      icon: "copy",
+      hint: node.crc ? formatCrc(node.crc) : "无",
+      disabled: !node.crc,
+      action: () => copyNodeCrc(node),
+    });
+  }
+  treeMenu.value = { x: event.clientX, y: event.clientY, items };
+}
+
 /** 预览区里只画图，想看 mip / 帧 / 标志位就去 VTF 解析页（vtfSource 已经带过去了） */
 function openVtfTab() {
   if (!showingVtf.value) return;
@@ -1865,6 +1985,25 @@ function closeEntry() {
   vpkEntry.value = null;
   vpkEntryLoading.value = false;
   inlineVtfPath.value = null;
+}
+
+/**
+ * VPK 页「关闭当前」：把这一页重置到刚打开时的初始状态。
+ *
+ * 要清的不只是 `vpk`：结构树的展开 / 筛选 / 滚动位置、右侧预览的文件与内联
+ * VTF、还有 VTF 解析页沿用同一份来源。少清一样，下次打开别的包就会带着上一包的
+ * 残留——比如筛选词还在，新包看着像「里头没这个文件」。
+ */
+function closeVpk() {
+  if (!vpk.value && !showingVtf.value && !vpkEntry.value) return;
+  vpk.value = null;
+  vpkPath.value = "";
+  expanded.value = {};
+  vpkFilter.value = "";
+  filterClosed.value = new Set();
+  treeScroll.value = 0;
+  vtfSource.value = null;
+  closeEntry();
 }
 
 /** 结构树每行的图标：图片 / 音效能预览，先在这里给出提示，不用点开才知道 */
@@ -1928,34 +2067,6 @@ async function extractVpk() {
         `有 ${result.conflicts.length} 个条目与前面的只差大小写，磁盘上是同一个文件，只保留了先出现的那份：${head}${more}`,
       );
     }
-  } catch (err) {
-    toast.error(toMessage(err));
-  } finally {
-    vpkBusy.value = "";
-  }
-}
-
-async function pickPackDir() {
-  const dir = await pickDirectory("选择要封包的目录");
-  if (!dir) return;
-  packDir.value = dir;
-  const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? "packed";
-  packOut.value = `${dir}${dir.includes("\\") ? "\\" : "/"}${name}.vpk`;
-}
-
-async function packVpk() {
-  if (!packDir.value) {
-    toast.error("先选一个目录");
-    return;
-  }
-  if (!packOut.value.trim()) {
-    toast.error("填一下输出 vpk 的完整路径");
-    return;
-  }
-  vpkBusy.value = "pack";
-  try {
-    const result = await api.vpkPack(packDir.value, packOut.value.trim());
-    toast.success(`已封包 ${result.files} 个文件 → ${result.outPath}`);
   } catch (err) {
     toast.error(toMessage(err));
   } finally {
@@ -2185,22 +2296,6 @@ async function connect(addr: string) {
   try {
     await api.connectServer(addr);
     toast.success(`正在通过 Steam 连接 ${addr}…`);
-  } catch (err) {
-    toast.error(toMessage(err));
-  }
-}
-
-async function launch() {
-  try {
-    // 后端不管有没有参数都直接执行 exe；只有走不通时才退回 Steam 协议（note 说明原因）
-    const report = await api.launchGame(settings.value?.launchOptions ?? "");
-    if (report.note) {
-      toast.info(report.note);
-    } else {
-      toast.success(
-        report.args.length ? `已带 ${report.args.length} 个参数启动游戏` : "已启动 Left 4 Dead 2",
-      );
-    }
   } catch (err) {
     toast.error(toMessage(err));
   }
@@ -3277,14 +3372,18 @@ function copyXhairAutoexec() {
 </script>
 
 <template>
-  <section class="view" :class="{ 'view-fit': tab === 'servers', 'view-fill': tab === 'vpk' }">
+  <section
+    class="view"
+    :class="{
+      'view-fit': tab === 'servers',
+      'view-fill': tab === 'vpk',
+      'view-vtf': tab === 'vtf',
+    }"
+  >
     <header class="head">
       <div>
         <h1>工具箱</h1>
         <p class="sub">喷漆制作、VPK 拆包封包、服务器查询都在这里</p>
-      </div>
-      <div class="head-actions">
-        <button class="btn btn-sm" @click="launch"><Icon name="play" :size="14" /> 启动游戏</button>
       </div>
     </header>
 
@@ -4101,8 +4200,19 @@ function copyXhairAutoexec() {
               <button class="btn btn-ghost btn-sm" :disabled="vpkBusy === 'open'" @click="openVpk">
                 <Icon name="folder" :size="14" /> 打开 VPK
               </button>
+              <button
+                class="btn btn-ghost btn-sm"
+                :disabled="!vpk && !showingVtf && !vpkEntry"
+                title="关闭当前 VPK，把结构树、筛选和预览重置到初始状态"
+                @click="closeVpk"
+              >
+                <Icon name="x" :size="14" /> 关闭当前
+              </button>
               <button class="btn btn-ghost btn-sm" :disabled="!vpk || vpkBusy === 'extract'" @click="extractVpk">
                 <Icon name="package" :size="14" /> 解包
+              </button>
+              <button class="btn btn-ghost btn-sm" title="把目录封成一个 vpk" @click="packOpen = true">
+                <Icon name="package" :size="14" /> 封包
               </button>
             </div>
           </div>
@@ -4187,6 +4297,7 @@ function copyXhairAutoexec() {
                 :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
                 :title="row.node.kind === 'file' ? '点击查看内容' : ''"
                 @click="openEntry(row.node)"
+                @contextmenu.prevent="onTreeMenu(row.node, $event)"
               >
                 <Icon
                   :name="nodeIcon(row.node)"
@@ -4242,29 +4353,6 @@ function copyXhairAutoexec() {
         </div>
 
         <div class="vpk-side">
-          <div class="card panel">
-            <div class="panel-head">
-              <h2>封包</h2>
-            </div>
-            <div class="field">
-              <label class="label">源目录</label>
-              <div class="path-row">
-                <input v-model="packDir" class="input mono" placeholder="例如 D:\my_mod" />
-                <button class="btn btn-ghost btn-sm btn-bordered" @click="pickPackDir">选择</button>
-              </div>
-            </div>
-            <div class="field">
-              <label class="label">输出 VPK 目录</label>
-              <input v-model="packOut" class="input mono" placeholder="D:\my_mod\my_mod.vpk" />
-            </div>
-
-            <button class="btn btn-primary build" :disabled="vpkBusy === 'pack'" @click="packVpk">
-              <Icon name="package" :size="15" />
-              {{ vpkBusy === "pack" ? "封包中…" : "开始封包" }}
-            </button>
-
-          </div>
-
           <!-- 预览：点结构树里的文件就在这里显示，不再盖一层抽屉 -->
           <div class="card panel preview-panel">
             <div class="panel-head">
@@ -4277,6 +4365,15 @@ function copyXhairAutoexec() {
                   @click="openVtfTab"
                 >
                   <Icon name="external" :size="13" /> VTF 解析
+                </button>
+                <button
+                  class="btn btn-ghost btn-sm"
+                  :disabled="!activePath || exportingEntry"
+                  title="把当前预览的文件按原始字节导出到本地"
+                  @click="exportActiveEntry"
+                >
+                  <Icon name="download" :size="13" />
+                  {{ exportingEntry ? "导出中…" : "导出" }}
                 </button>
                 <button class="btn btn-ghost btn-sm" :disabled="!activePath" @click="closeEntry">
                   <Icon name="x" :size="13" /> 清空
@@ -4301,10 +4398,19 @@ function copyXhairAutoexec() {
           </div>
         </div>
       </div>
+
+      <VpkPackDialog v-if="packOpen" @close="packOpen = false" />
+      <ContextMenu
+        v-if="treeMenu"
+        :x="treeMenu.x"
+        :y="treeMenu.y"
+        :items="treeMenu.items"
+        @close="treeMenu = null"
+      />
     </div>
 
     <!-- ================= VTF 解析 ================= -->
-    <div v-else-if="tab === 'vtf'" class="pane">
+    <div v-else-if="tab === 'vtf'" class="pane pane-vtf">
       <VtfInspector :source="vtfSource" @loaded="vtfSource = $event" @close="closeVtf" />
     </div>
 
@@ -5306,6 +5412,32 @@ function copyXhairAutoexec() {
  * 窗口越大越明显（全屏时右边半屏都是用不上的空白）。这里把整页锁成一屏高，
  * 滚动交给结构树、封包表单、预览框各自内部。
  */
+/*
+ * VTF 解析页：让内容区撑满标题/页签以下的剩余高度，
+ * 空态卡吃掉整块空间、文字靠 VtfInspector 内部的 justify-content:center 垂直居中。
+ * 有贴图时 .vtf-grid 是 align-items:start 的两列网格，撑满高度不影响它顶部对齐。
+ */
+.view.view-vtf {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.view-vtf > :not(.pane-vtf) {
+  flex-shrink: 0;
+}
+
+.view-vtf > .pane-vtf {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+
+.view-vtf > .pane-vtf > :deep(.vtf-pane) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .view.view-fill {
   display: flex;
   flex-direction: column;
@@ -5344,6 +5476,16 @@ function copyXhairAutoexec() {
   flex-shrink: 0;
 }
 
+/*
+ * 结构预览卡的空态：让它吃掉卡片里除去标题后的全部剩余高度，
+ * 内部 justify-content:center 才能真正把图标+说明垂直居中。
+ * 上面的 :not(.tree) 只写了 flex-shrink，没有 grow，空态才会贴在上面不居中。
+ */
+.view-fill .vpk-grid > .card > .empty-mini {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
 .view-fill .vpk-grid .tree {
   /* basis 0：高度只由「剩下多少」决定，不被树里的行数拉高 */
   flex: 1 1 0;
@@ -5353,20 +5495,12 @@ function copyXhairAutoexec() {
 
 .view-fill .vpk-side {
   min-height: 0;
-  /* 窗口矮到放不下「完整封包卡 + 预览下限」时，让右栏整体滚，
-     而不是把封包表单压出内部滚动条——表单得整块看得见 */
-  overflow-y: auto;
 }
 
-/* 封包表单按内容占位，永远完整显示 */
-.view-fill .vpk-side > .card:first-child {
-  flex: 0 0 auto;
-}
-
+/* 封包已独立成弹窗，预览卡独占整个右栏 */
 .view-fill .preview-panel {
-  /* basis 0 同上：封包卡按内容占位，预览卡吃掉剩下的，不会被内容撑爆 */
-  flex: 1 1 0;
-  min-height: 240px;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 /* 卡片定高之后，里面的东西只能在卡片内部滚 */
@@ -5382,6 +5516,8 @@ function copyXhairAutoexec() {
 
 .view-fill .preview-panel > .empty-mini {
   flex: 1 1 0;
+  /* 220px 的固定下限比卡片内容区还高，会把空态连同说明撑出卡片、看着贴底 */
+  min-height: 0;
 }
 
 /* 右栏：封包 + 预览上下排，预览吃掉剩下的高度 */
@@ -5392,8 +5528,16 @@ function copyXhairAutoexec() {
   min-width: 0;
 }
 
+/*
+ * 右栏两张卡上下紧挨，通用 .card 的 --shadow-md（0 10px 26px 大扩散）
+ * 会在两卡缝隙里叠成一条深色带、四角也露出方角阴影。这里换成极轻的
+ * --shadow-sm，保留层次但不再糊成一片。要压过皮肤里的 [data-skin] #app .card。
+ */
+.vpk-side:deep(> .card) {
+  box-shadow: var(--shadow-sm) !important;
+}
+
 .preview-panel {
-  min-height: 240px;
   /* 预览卡自己也是个「卡片撑满 + 内部滚动」的容器 */
   display: flex;
   flex-direction: column;
