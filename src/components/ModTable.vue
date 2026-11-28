@@ -1093,11 +1093,6 @@ const groupDropTarget = ref<string | null>(null);
   background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel);
 }
 
-.row.off .name,
-.row.off .cover {
-  opacity: 0.72;
-}
-
 .row.invalid {
   box-shadow: inset 3px 0 0 var(--danger);
 }
