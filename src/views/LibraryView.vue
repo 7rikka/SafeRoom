@@ -1382,7 +1382,7 @@ function openBatchDelete(event: MouseEvent) {
           <option value="title">按名称</option>
           <option value="size">按体积</option>
           <option value="recent">按安装时间</option>
-          <option value="priority">按加载优先级</option>
+          <option value="priority">按优先级</option>
         </select>
 
         <button

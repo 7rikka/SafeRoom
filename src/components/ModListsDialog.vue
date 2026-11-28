@@ -1558,7 +1558,7 @@ onUnmounted(() => {
                         v-if="entry.row.items.some((m) => m.workshopId)"
                         class="chip workshop"
                       >
-                        WORKSHOP
+                        创意工坊
                       </span>
                       <span
                         v-if="entry.row.items.some((m) => isMissing(m))"
@@ -1696,7 +1696,7 @@ onUnmounted(() => {
                     +{{ rowTags(row).length - 2 }}
                   </span>
                   <span v-if="rowFiles(row).some((m) => m.workshopId)" class="chip workshop">
-                    WORKSHOP
+                    创意工坊
                   </span>
                 </li>
               </ul>

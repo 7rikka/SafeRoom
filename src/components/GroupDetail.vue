@@ -86,7 +86,7 @@ function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
 
 /** 来源：工坊下载的标 WORKSHOP，其余（本地文件、早期导入）标本地 */
 function sourceLabel(mod: ModEntry): string {
-  return mod.isWorkshop ? "WORKSHOP" : "本地";
+  return mod.isWorkshop ? "创意工坊" : "本地";
 }
 </script>
 
@@ -352,9 +352,7 @@ function sourceLabel(mod: ModEntry): string {
   padding-left: 4px;
 }
 
-/* 「1.8 MB」这种：62px 够放，右对齐让数字竖着能对上。
-   表头也跟着右对齐（`.g-table th` 那条把 text-align 固定成 left，所以要带 th 提优先级），
-   否则「大小」两个字贴在左沿、数字贴右沿，看着像两列 */
+/* 「1.8 MB」这种：66px 够放，数值右对齐让数字竖着能对上 */
 .g-table .c-size {
   width: 66px;
   padding-left: 2px;
@@ -362,7 +360,12 @@ function sourceLabel(mod: ModEntry): string {
   text-align: right;
 }
 
-/* WORKSHOP 是七个字母，9px 字号 + 左右 5px 内边距 ≈ 66px，给 76 不至于贴边 */
+/* 表头「大小」跟其他列一样左对齐，只有数值保持右对齐 */
+.g-table th.c-size {
+  text-align: left;
+}
+
+/* 「创意工坊」四个汉字，9px 字号 + 左右 5px 内边距约 46px，给 78 不至于贴边 */
 .g-table .c-src {
   width: 78px;
   padding-left: 4px;
@@ -454,10 +457,6 @@ function sourceLabel(mod: ModEntry): string {
 
 .sm-toggle.on :deep(.knob) {
   transform: translateX(14px);
-}
-
-tr.off {
-  opacity: 0.55;
 }
 
 /* 名称格内的一行：名字 + 「多版本」。名字占住剩下所有宽度，

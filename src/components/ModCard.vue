@@ -185,7 +185,7 @@ onBeforeUnmount(() => {
       <!-- 徽章排一行：以前每个都是 absolute top-left，同时出现会互相盖住 -->
       <div class="badge-row">
         <!-- 来源标签：工坊 / 本地导入同级，同一位置、同一配色 -->
-        <span v-if="mod.isWorkshop" class="badge workshop">WORKSHOP</span>
+        <span v-if="mod.isWorkshop" class="badge workshop">创意工坊</span>
         <span v-else-if="isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
         <span v-if="mod.groupId" class="badge group-of" title="属于一个合集：这些 VPK 必须一起用">合集</span>
         <span v-if="mod.versions > 1" class="badge many" :title="`库里还有同名的其它版本（共 ${mod.versions} 份）`">
@@ -390,7 +390,7 @@ onBeforeUnmount(() => {
   letter-spacing: 0;
 }
 
-/* 本地导入：和 WORKSHOP 抢同一个左上角，两者互斥（工坊物品不会被标成本地导入） */
+/* 本地导入：和「创意工坊」抢同一个左上角，两者互斥（工坊物品不会被标成本地导入） */
 .badge.local {
   letter-spacing: 0;
   background: var(--img-badge-bg);

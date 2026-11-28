@@ -886,7 +886,7 @@ const groupDropTarget = ref<string | null>(null);
         <span class="badges">
           <span v-if="row.mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
           <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
-          <span v-if="row.mod.isWorkshop" class="mini workshop">WORKSHOP</span>
+          <span v-if="row.mod.isWorkshop" class="mini workshop">创意工坊</span>
           <span v-else-if="isLocalMod(row.mod)" class="mini local" title="从本地文件导入的 MOD">
             本地导入
           </span>
@@ -1392,7 +1392,7 @@ const groupDropTarget = ref<string | null>(null);
   letter-spacing: 0;
 }
 
-/* 来源是本地文件：和 WORKSHOP 同一个位置、同一种胶囊，只换配色 */
+/* 来源是本地文件：和「创意工坊」同一个位置、同一种胶囊，只换配色 */
 .mini.local {
   color: var(--text-2);
   background: var(--fill-soft);

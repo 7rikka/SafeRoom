@@ -1125,7 +1125,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
                   合集 · {{ task.items.length }} 个文件
                 </span>
               </template>
-              <span v-else class="chip ws">WORKSHOP</span>
+              <span v-else class="chip ws">创意工坊</span>
               <span class="chip" :class="statusClass(task)">{{ statusText(task) }}</span>
               <!-- 下完之后文件被删了（MOD 库里清掉 / 手动删了）：光写「已完成」
                    会让人以为文件还在库里 -->
@@ -1320,7 +1320,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
               <span v-if="task.items.length" class="chip group">
                 合集 · {{ task.items.length }} 个文件
               </span>
-              <span v-else class="chip ws">WORKSHOP</span>
+              <span v-else class="chip ws">创意工坊</span>
               <span class="chip" :class="statusClass(task)">{{ statusText(task) }}</span>
               <!-- 下完之后文件被删了（MOD 库里清掉 / 手动删了）：光写「已完成」
                    会让人以为文件还在库里 -->

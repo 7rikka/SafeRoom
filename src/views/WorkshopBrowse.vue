@@ -528,12 +528,15 @@ async function download(item: BrowseItem) {
 
     <template v-else>
       <!-- 首屏骨架：有内容时不清空，只压低透明度，避免翻页闪烁 -->
-      <div v-if="loading && !items.length" class="grid">
+      <div v-if="loading && !items.length" class="grid skeleton-grid">
         <div v-for="index in 8" :key="index" class="tile card">
-          <div class="cover skeleton" />
+          <div class="cover-frame"><div class="cover skeleton" /></div>
           <div class="tile-body">
-            <div class="skeleton line" style="width: 82%" />
-            <div class="skeleton line" style="width: 54%" />
+            <div class="skeleton line title-sk" style="width: 82%" />
+            <div class="skeleton line title-sk" style="width: 54%" />
+            <div class="skeleton line meta-sk" style="width: 60%" />
+            <div class="skeleton chip-sk" style="width: 58px" />
+            <div class="skeleton btn-sk" style="width: 78px" />
           </div>
         </div>
       </div>
@@ -1142,6 +1145,29 @@ async function download(item: BrowseItem) {
 }
 
 /* ---------- 骨架 ---------- */
+
+/* 骨架行高和真实卡片一致，避免首屏加载完卡片区突然长高一截 */
+.skeleton-grid {
+  grid-auto-rows: 273px;
+}
+
+.tile-body > .skeleton.title-sk {
+  height: 14px;
+}
+
+.tile-body > .skeleton.meta-sk {
+  height: 9px;
+}
+
+.tile-body > .skeleton.chip-sk {
+  height: 15px;
+}
+
+.tile-body > .skeleton.btn-sk {
+  height: 24px;
+  margin-top: auto;
+  border-radius: 6px;
+}
 
 .skeleton.line {
   height: 10px;

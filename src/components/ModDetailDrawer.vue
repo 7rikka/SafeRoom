@@ -7,7 +7,6 @@ import Icon from "@/components/Icon.vue";
 import type { IconName } from "@/components/icon-paths";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
-import { ask } from "@/composables/useConfirm";
 import { motionAllowed } from "@/composables/useMotion";
 import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
@@ -35,11 +34,8 @@ const emit = defineEmits<{
 const {
   mods,
   reveal,
-  isBusy,
   activeId,
   isGameLibrary,
-  installToGame,
-  deleteMod,
   displayTitle,
   originalTitle: originalTitleOf,
   tagLang,
@@ -605,20 +601,6 @@ function onKey(event: KeyboardEvent) {
   if (!editing.value) requestClose();
 }
 
-async function onDelete() {
-  const ok = await ask({
-    title: `删除这个 MOD？`,
-    message: displayTitle(props.mod),
-    detail: "文件会移入系统回收站（可找回），同时取消其在库里的启用、并从清单中移除。",
-    confirmText: "删除",
-    danger: true,
-  });
-  if (!ok) return;
-  const ok2 = await deleteMod(props.mod);
-  // 删掉的正是抽屉里这一条，跟着走滑出，别让用户盯着一个已经不存在的 MOD
-  if (ok2) requestClose();
-}
-
 onMounted(() => {
   void load();
   window.addEventListener("keydown", onKey);
@@ -668,7 +650,7 @@ watch(
               <span>{{ initial }}</span>
             </div>
             <div class="hero-shade" v-if="image" />
-            <span v-if="fromWorkshop" class="hero-badge">WORKSHOP</span>
+            <span v-if="fromWorkshop" class="hero-badge">创意工坊</span>
           </div>
 
           <div class="content">
@@ -1075,31 +1057,10 @@ watch(
           </button>
         </div>
 
-        <footer class="actions">
-          <button class="btn" :disabled="isBusy(mod.fileName)" @click="emit('toggle')">
-            <Icon name="power" :size="15" />
-            {{ mod.enabled ? "禁用此 Mod" : "启用此 Mod" }}
-          </button>
-          <button
-            v-if="!isGameLibrary"
-            class="btn btn-primary"
-            :disabled="isBusy(mod.fileName)"
-            @click="installToGame(mod)"
-          >
-            <Icon name="download" :size="15" />
-            安装到游戏
-          </button>
-          <button v-else class="btn btn-primary" @click="reveal(mod.fileName)">
+        <footer v-if="isGameLibrary" class="actions">
+          <button class="btn btn-primary" @click="reveal(mod.fileName)">
             <Icon name="folder" :size="15" />
             在文件夹中显示
-          </button>
-          <button
-            class="btn btn-ghost danger"
-            :disabled="isBusy(mod.fileName)"
-            @click="onDelete"
-          >
-            <Icon name="trash" :size="15" />
-            删除
           </button>
         </footer>
       </aside>
