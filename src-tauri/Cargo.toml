@@ -46,6 +46,8 @@ winreg = "0.52"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_UI_WindowsAndMessaging",
+  # CreateMutexW 的 SECURITY_ATTRIBUTES 参数类型在这一组里（单实例闸口）
+  "Win32_Security",
   # VPK 文件名跟官方 vpk.exe 一样按系统 ANSI 代码页编解码
   "Win32_Globalization",
   # 封包前用 GetFileInformationByHandle 查硬链接数

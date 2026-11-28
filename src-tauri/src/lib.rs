@@ -29,6 +29,7 @@ mod one_verify;
 pub mod portable;
 mod servers;
 mod settings;
+mod single_instance;
 mod spray;
 mod state;
 mod steam_config;
@@ -52,6 +53,16 @@ use tauri::{Emitter, Manager};
 /// 否则两个进程会抢同一个下载队列；对面明确回绝（链接格式不对）时同样退出，
 /// 不再开一个空窗口重复失败。
 pub fn launch() {
+    // 单实例闸口放在最前面：双击 exe / 终端启动这两种不带参数的场景，
+    // 以前统统会再开一个窗口（深链转发只覆盖带 saferoom:// 参数的启动）。
+    if !single_instance::acquire() {
+        if let Some(link) = deeplink::current_link() {
+            deeplink::forward(&link);
+        } else {
+            deeplink::activate_existing();
+        }
+        return;
+    }
     let link = deeplink::current_link();
     if let Some(link) = &link {
         match deeplink::forward(link) {

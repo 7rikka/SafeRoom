@@ -4054,7 +4054,7 @@ function copyXhairAutoexec() {
             </template>
 
             <template v-else>
-              <div v-if="SPRAY.mipmaps" class="mip-grid">
+              <div v-if="SPRAY.mipmaps && imageName" class="mip-grid">
                 <div v-for="(lv, i) in mipLevels" :key="`${lv.w}x${lv.h}`" class="mip-item">
                   <div class="mip-thumb checker-strong">
                     <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
@@ -4070,10 +4070,13 @@ function copyXhairAutoexec() {
                   </div>
                 </div>
               </div>
-              <p v-else class="hint">
+              <p v-else-if="!SPRAY.mipmaps" class="hint">
                 已关闭 mipmap：只写最大一级，远处会闪烁。可以在右边「贴图」里打开。
               </p>
-              <p v-if="SPRAY.mipmaps" class="hint">
+              <p v-else class="hint">
+                先导入一张图片，这里才会按当前设置列出每一级 mip 的实际体积。
+              </p>
+              <p v-if="SPRAY.mipmaps && imageName" class="hint">
                 {{ mipLevels.length }} 级 · 合计 {{ formatBytes(mipTotalBytes) }}
                 <template v-if="mipFrameCount > 1">（{{ mipFrameCount }} 帧）</template>。
                 由大往小逐级减半到 1 × 1，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，

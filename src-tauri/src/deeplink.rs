@@ -242,6 +242,17 @@ pub enum Forwarded {
 
 /// 把链接交给已在运行的实例；没有实例或握手失败返回 [`Forwarded::NoPeer`]（那就自己启动）。
 pub fn forward(link: &str) -> Forwarded {
+    send_command(link)
+}
+
+/// 普通启动（不带链接）时，让已在跑的实例把窗口叫到前台。
+///
+/// 和深链共用同一条回环通道，只是命令换成保留字 `@activate`，不走链接解析。
+pub fn activate_existing() -> bool {
+    matches!(send_command("@activate"), Forwarded::Taken)
+}
+
+fn send_command(command: &str) -> Forwarded {
     let Some(info) = read_ipc() else {
         return Forwarded::NoPeer;
     };
@@ -256,7 +267,7 @@ pub fn forward(link: &str) -> Forwarded {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    if writeln!(stream, "{}", info.token).is_err() || writeln!(stream, "{link}").is_err() {
+    if writeln!(stream, "{}", info.token).is_err() || writeln!(stream, "{command}").is_err() {
         return Forwarded::NoPeer;
     }
 
@@ -321,6 +332,12 @@ fn serve_one(app: AppHandle, mut stream: TcpStream, token: &str) -> std::io::Res
 
     if got_token.trim() != token {
         let _ = writeln!(stream, "denied");
+        return Ok(());
+    }
+    if link.trim() == "@activate" {
+        // 第二次双击 exe：不在老实例里新建任何东西，只把它已有的窗口找回来。
+        crate::tray::reveal(&app);
+        let _ = writeln!(stream, "ok");
         return Ok(());
     }
     let Some(link) = parse_link(link.trim()) else {
