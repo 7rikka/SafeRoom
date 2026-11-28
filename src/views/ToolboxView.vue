@@ -1143,10 +1143,6 @@ async function onSizeChange(preset: SizePreset) {
   await loadPlan();
 }
 
-function pixelCount(): number {
-  return SPRAY.width * SPRAY.height * 4;
-}
-
 /** 逐帧挑选后真正要写进 VTF 的帧（keep 缺省视为保留） */
 const keptFrames = computed(() =>
   extractedFrames.value.filter((_, i) => frameKeep.value[i] !== false),
@@ -3772,26 +3768,6 @@ function copyXhairAutoexec() {
               </div>
             </div>
 
-            <div class="preview-foot">
-              <span class="faint mono">
-                <template v-if="activeItem">
-                  第 {{ activeItemIndex + 1 }} 张 · {{ activeItem.label || activeItem.fileName }} ·
-                  {{ activeItem.fileName }}
-                </template>
-                <template v-else>还没有选择图片</template>
-              </span>
-              <button class="btn btn-ghost btn-sm" @click="onPickFile">
-                {{ sprayItems.length ? "再加一张" : "选图片" }}
-              </button>
-            </div>
-
-            <p class="note">
-              VTF 一般要求边长是 2 的幂（本工具上限 4096px）；DXT 按 4×4 块压缩，最小 mip 到 4×4。
-              L4D2 对单个喷漆贴图有 <b>512 KB</b> 的限制，超了游戏不加载 ——
-              256 用 DXT5、或 DXT1 更省。当前 {{ SPRAY.width }}×{{ SPRAY.height }} 的 RGBA
-              原始像素约 {{ Math.round(pixelCount() / 1024) }} KB。生成后按下面的输出方式打包成
-              <code class="mono">vpk</code> 或导出贴图文件。
-            </p>
             <p v-if="hdMode" class="note">
               <b>1020 × 1020 高清档</b>：边长不是 2 的幂，属于社区流传的特殊尺寸 ——
               1024×1024 的 DXT1 是 524288 B，加 80 字节头就超过 512 KB；边长砍到 1020 后
@@ -6043,21 +6019,6 @@ function copyXhairAutoexec() {
   font-size: 12.5px;
   color: var(--text-2);
   font-weight: 600;
-}
-
-.preview-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 9px;
-}
-
-.preview-foot .mono {
-  font-size: 11px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* ---------- 表单 ---------- */
