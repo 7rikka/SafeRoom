@@ -1183,6 +1183,24 @@ const vpkToFolder = computed(() => !filesMode.value && SPRAY.vpkTarget === "fold
 const needsOutDir = computed(() => filesMode.value || vpkToFolder.value);
 
 /**
+ * 界面上的三选一输出方式。底层仍用 output + vpkTarget 两个字段（持久化、构建请求
+ * 都不用动），只在这里把它们映射成「有效组合」，避免出现散文件＋进库这种无效搭配。
+ */
+type OutputChoice = "library" | "vpk-folder" | "files";
+const outputChoice = computed<OutputChoice>({
+  get: () =>
+    filesMode.value ? "files" : vpkToFolder.value ? "vpk-folder" : "library",
+  set: (v) => {
+    if (v === "files") {
+      SPRAY.output = "files";
+    } else {
+      SPRAY.output = "vpk";
+      SPRAY.vpkTarget = v === "vpk-folder" ? "folder" : "library";
+    }
+  },
+});
+
+/**
  * 把当前预览画成 256×256 的 JPEG 当封面。
  *
  * JPEG 没有透明通道，直接存带透明的贴图会变成黑块，所以先铺一层深色底再
@@ -4217,28 +4235,36 @@ function copyXhairAutoexec() {
                 <SlideThumb />
                 <button
                   class="seg-btn"
-                  :class="{ active: SPRAY.output === 'vpk' }"
-                  title="打包成 vpk 放进库，一条完整的 mod"
-                  @click="SPRAY.output = 'vpk'"
+                  :class="{ active: outputChoice === 'library' }"
+                  title="打成 VPK 写进当前库并记录，MOD 列表里可启用 / 排序 / 删除"
+                  @click="outputChoice = 'library'"
                 >
-                  打成 VPK
+                  输出到库
                 </button>
                 <button
                   class="seg-btn"
-                  :class="{ active: SPRAY.output === 'files' }"
+                  :class="{ active: outputChoice === 'vpk-folder' }"
+                  title="打成 VPK 只存到指定文件夹，不加入 MOD 列表"
+                  @click="outputChoice = 'vpk-folder'"
+                >
+                  VPK 到文件夹
+                </button>
+                <button
+                  class="seg-btn"
+                  :class="{ active: outputChoice === 'files' }"
                   :title="
                     SPRAY.vmt
-                      ? '只在所选目录写 xxx.vtf 和 xxx.vmt 两个文件'
-                      : '只在所选目录写 xxx.vtf 一个文件'
+                      ? '只写 xxx.vtf 和 xxx.vmt 两个散文件到指定文件夹'
+                      : '只写 xxx.vtf 一个散文件到指定文件夹'
                   "
-                  @click="SPRAY.output = 'files'"
+                  @click="outputChoice = 'files'"
                 >
-                  {{ SPRAY.vmt ? "只要 VTF + VMT" : "只要 VTF" }}
+                  {{ SPRAY.vmt ? "VTF + VMT" : "VTF" }}
                 </button>
               </div>
             </div>
 
-            <div v-if="filesMode" class="field">
+            <div v-if="outputChoice === 'files'" class="field">
               <label class="label">导出目录</label>
               <div class="row-inline">
                 <input
@@ -4255,34 +4281,7 @@ function copyXhairAutoexec() {
             </div>
 
             <template v-else>
-              <div class="field">
-                <label class="label">保存到</label>
-                <div class="seg">
-                  <SlideThumb />
-                  <button
-                    class="seg-btn"
-                    :class="{ active: SPRAY.vpkTarget === 'library' }"
-                    title="写进当前库并记录元数据，MOD 列表里直接能看到"
-                    @click="SPRAY.vpkTarget = 'library'"
-                  >
-                    输出到库
-                  </button>
-                  <button
-                    class="seg-btn"
-                    :class="{ active: SPRAY.vpkTarget === 'folder' }"
-                    title="只把 .vpk 存到指定目录，不加入库"
-                    @click="SPRAY.vpkTarget = 'folder'"
-                  >
-                    指定文件夹
-                  </button>
-                </div>
-                <p class="hint">
-                  输出到库会写进库并自动记录（可被本工具启用 / 排序 / 删除）；
-                  指定文件夹只丢一个 .vpk 出去，不会出现在 MOD 列表里。
-                </p>
-              </div>
-
-              <div v-if="SPRAY.vpkTarget === 'folder'" class="field">
+              <div v-if="outputChoice === 'vpk-folder'" class="field">
                 <label class="label">保存目录</label>
                 <div class="row-inline">
                   <input
@@ -4313,11 +4312,10 @@ function copyXhairAutoexec() {
               <div class="switch-row">
                 <div>
                   <strong>生成封面</strong>
-                  <i>{{ filesMode ? "只有 VPK 能带封面，当前模式不写" : "在 VPK 根目录写 addonimage.jpg，MOD 列表显示缩略图" }}</i>
+                  <i>在 VPK 根目录写 addonimage.jpg，MOD 列表显示缩略图</i>
                 </div>
                 <ToggleSwitch
-                  :model-value="SPRAY.cover && !filesMode"
-                  :disabled="filesMode"
+                  :model-value="SPRAY.cover"
                   @update:model-value="SPRAY.cover = $event"
                 />
               </div>
