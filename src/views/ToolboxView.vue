@@ -1814,24 +1814,40 @@ const MIP_THUMB_SIZE = 88;
 let mipThumbTimer: number | undefined;
 
 function buildMipThumbs() {
-  const canvas = canvasRef.value;
+  const item = activeItem.value;
   const levels = mipLevels.value;
-  if (!canvas || !levels.length || !imageName.value) {
+  if (!item || !levels.length || !imageName.value) {
     mipThumbs.value = [];
     return;
   }
-  const overrides = activeItem.value?.mipOverrides ?? {};
+  const w = SPRAY.width;
+  const h = SPRAY.height;
+  // mip0 从条目里存的原始帧取，不读预览画布：画布在切图/抽帧/重绘之间可能
+  // 正好是空的，那时点「还原」重建会把十级全画成透明（看着像图丢了）。
+  const base = item.frames[0];
+  if (!base || base.length !== w * h * 4) {
+    mipThumbs.value = [];
+    return;
+  }
+  const source = document.createElement("canvas");
+  source.width = w;
+  source.height = h;
+  source.getContext("2d")?.putImageData(new ImageData(new Uint8ClampedArray(base), w, h), 0, 0);
+
+  const overrides = item.mipOverrides ?? {};
   const thumbs: string[] = [];
   for (const [i, lv] of levels.entries()) {
-    let full = canvas;
+    let full: HTMLCanvasElement = source;
     if (overrides[i]) {
       // 被替换的级直接用用户挑的那张，不再是 mip0 缩出来的
       const step = document.createElement("canvas");
       step.width = lv.w;
       step.height = lv.h;
-      step.getContext("2d")?.putImageData(new ImageData(overrides[i], lv.w, lv.h), 0, 0);
+      step
+        .getContext("2d")
+        ?.putImageData(new ImageData(new Uint8ClampedArray(overrides[i]), lv.w, lv.h), 0, 0);
       full = step;
-    } else if (lv.w !== canvas.width || lv.h !== canvas.height) {
+    } else if (lv.w !== w || lv.h !== h) {
       const step = document.createElement("canvas");
       step.width = lv.w;
       step.height = lv.h;
@@ -1839,7 +1855,7 @@ function buildMipThumbs() {
       if (!sctx) break;
       // 后端每一级都从 mip0 直接重采样，这里也别拿上一级接着缩
       sctx.imageSmoothingQuality = "high";
-      sctx.drawImage(canvas, 0, 0, lv.w, lv.h);
+      sctx.drawImage(source, 0, 0, lv.w, lv.h);
       full = step;
     }
     const k = Math.min(1, MIP_THUMB_SIZE / Math.max(lv.w, lv.h));
