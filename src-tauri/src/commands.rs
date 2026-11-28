@@ -32,6 +32,33 @@ fn default_true() -> bool {
     true
 }
 
+/// 前端传来的某一级 mip 覆盖图：`rgba` 是这一级分辨率的 w*h*4 像素。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MipOverrideRequest {
+    pub level: u32,
+    pub rgba: String,
+}
+
+/// 把 base64 覆盖图解码成 `级别 → RGBA`。级别/尺寸的实际校验放在 VTF 构建里，
+/// 那里才知道按当前尺寸算出来的 mip 链有多长。
+fn decode_mip_overrides(
+    list: &[MipOverrideRequest],
+) -> AppResult<std::collections::HashMap<usize, Vec<u8>>> {
+    use base64::Engine;
+
+    let mut out = std::collections::HashMap::new();
+    for item in list {
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(item.rgba.trim())
+            .map_err(|e| {
+                AppError::other(format!("mip {} 的像素数据解码失败：{e}", item.level))
+            })?;
+        out.insert(item.level as usize, data);
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
@@ -6360,6 +6387,9 @@ pub struct SprayRequest {
     /// 每帧 RGBA 像素的 base64（w*h*4），按帧顺序排列；为空则只用 `rgba` 单帧
     #[serde(default)]
     pub frames: Vec<String>,
+    /// 替换指定 mip 级别的图像（每项是那一级分辨率的 RGBA base64）
+    #[serde(default)]
+    pub mip_overrides: Vec<MipOverrideRequest>,
     /// 可选封面图（JPEG 的 base64），写进 VPK 根的 addonimage.jpg；空串表示不生成
     #[serde(default)]
     pub cover: String,
@@ -6496,8 +6526,17 @@ pub async fn spray_build(
             vec![pixels]
         };
 
+        let mip_overrides = decode_mip_overrides(&req.mip_overrides)?;
+
         if file_mode {
-            let bytes = spray::write_spray_files(&opts, req.width, req.height, &pixel_frames, &out_path)?;
+            let bytes = spray::write_spray_files_with_mips(
+                &opts,
+                req.width,
+                req.height,
+                &pixel_frames,
+                &mip_overrides,
+                &out_path,
+            )?;
             return Ok(SprayResult {
                 path: out_path.to_string_lossy().to_string(),
                 file_name: format!("{texture}.vtf"),
@@ -6507,7 +6546,13 @@ pub async fn spray_build(
             });
         }
 
-        let bytes = spray::write_spray(&opts, req.width, req.height, &pixel_frames)?;
+        let bytes = spray::write_spray_with_mips(
+            &opts,
+            req.width,
+            req.height,
+            &pixel_frames,
+            &mip_overrides,
+        )?;
         let key = format!("{stem}.vpk");
         // 导出的 vpk 是平铺在库根的一个文件，没有自己的 meta.json；库级又只存
         // 加载顺序，所以标题就跟着 vpk 里的 addoninfo 走，不再单独记一份
@@ -6760,6 +6805,9 @@ pub struct SprayStageRequest {
     /// 每帧 RGBA 的 base64（w*h*4）
     #[serde(default)]
     pub frames: Vec<String>,
+    /// 替换指定 mip 级别的图像（每项是那一级分辨率的 RGBA base64）
+    #[serde(default)]
+    pub mip_overrides: Vec<MipOverrideRequest>,
     #[serde(default)]
     pub format: String,
     #[serde(default)]
@@ -6863,8 +6911,16 @@ pub async fn spray_stage_item(req: SprayStageRequest) -> AppResult<SprayStageRes
         };
 
         let frefs: Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
-        let vtf =
-            spray::build_vtf_with_frames(req.width, req.height, &frefs, format, req.mipmaps, version)?;
+        let mip_overrides = decode_mip_overrides(&req.mip_overrides)?;
+        let vtf = spray::build_vtf_with_mip_overrides(
+            req.width,
+            req.height,
+            &frefs,
+            &mip_overrides,
+            format,
+            req.mipmaps,
+            version,
+        )?;
         std::fs::write(items_dir.join(format!("{name}.vtf")), &vtf)
             .map_err(|e| AppError::other(format!("写入暂存贴图失败：{e}")))?;
 

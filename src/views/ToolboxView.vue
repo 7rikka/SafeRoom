@@ -357,6 +357,8 @@ type SprayItem = {
   sourceFrameCount: number;
   /** 与 frames 等长：动图逐帧保留标记 */
   keep: boolean[];
+  /** mip 级别 → 那一级分辨率的 RGBA；只放 1 起（mip0 是原图，不给替换） */
+  mipOverrides: Record<number, Uint8ClampedArray>;
   thumb: string;
   error: string;
   busy: boolean;
@@ -808,6 +810,8 @@ async function fillItemFromFile(item: SprayItem, file: File) {
   item.thumb = "";
   item.error = "";
   item.keep = [];
+  // 换主图后旧的分级覆盖没意义了，跟着清掉
+  item.mipOverrides = {};
   item.animated = false;
   item.busy = true;
   try {
@@ -886,6 +890,7 @@ async function addFiles(files: File[]) {
       sourceFps: 0,
       sourceFrameCount: 0,
       keep: [],
+      mipOverrides: {},
       thumb: "",
       error: "",
       busy: true,
@@ -1287,6 +1292,7 @@ async function buildSpray() {
           width: SPRAY.width,
           height: SPRAY.height,
           frames: frames.map(rgbaToBase64),
+          mipOverrides: mipOverridePayload(it),
           format: SPRAY.format,
           version: SPRAY.version,
           mipmaps: SPRAY.mipmaps,
@@ -1801,9 +1807,6 @@ const mipLevels = computed(() => {
 
 /** 动图每一帧都带一整条 mip 链，估算总量要乘帧数 */
 const mipFrameCount = computed(() => (animated.value ? Math.max(1, keptFrames.value.length) : 1));
-const mipTotalBytes = computed(
-  () => mipLevels.value.reduce((sum, lv) => sum + lv.bytes, 0) * mipFrameCount.value,
-);
 
 /** 逐级缩小后的缩略图（dataURL），让用户直观看到小 mip 有多糊 */
 const mipThumbs = ref<string[]>([]);
@@ -1817,21 +1820,26 @@ function buildMipThumbs() {
     mipThumbs.value = [];
     return;
   }
+  const overrides = activeItem.value?.mipOverrides ?? {};
   const thumbs: string[] = [];
-  let source: HTMLCanvasElement = canvas;
-  let srcW = canvas.width;
-  let srcH = canvas.height;
-  for (const lv of levels) {
-    let full = source;
-    if (lv.w !== srcW || lv.h !== srcH) {
+  for (const [i, lv] of levels.entries()) {
+    let full = canvas;
+    if (overrides[i]) {
+      // 被替换的级直接用用户挑的那张，不再是 mip0 缩出来的
+      const step = document.createElement("canvas");
+      step.width = lv.w;
+      step.height = lv.h;
+      step.getContext("2d")?.putImageData(new ImageData(overrides[i], lv.w, lv.h), 0, 0);
+      full = step;
+    } else if (lv.w !== canvas.width || lv.h !== canvas.height) {
       const step = document.createElement("canvas");
       step.width = lv.w;
       step.height = lv.h;
       const sctx = step.getContext("2d");
       if (!sctx) break;
-      // 后端是 2×2 取平均，浏览器的高质量插值结果几乎一致
+      // 后端每一级都从 mip0 直接重采样，这里也别拿上一级接着缩
       sctx.imageSmoothingQuality = "high";
-      sctx.drawImage(source, 0, 0, lv.w, lv.h);
+      sctx.drawImage(canvas, 0, 0, lv.w, lv.h);
       full = step;
     }
     const k = Math.min(1, MIP_THUMB_SIZE / Math.max(lv.w, lv.h));
@@ -1840,11 +1848,58 @@ function buildMipThumbs() {
     thumb.height = Math.max(1, Math.round(lv.h * k));
     thumb.getContext("2d")?.drawImage(full, 0, 0, thumb.width, thumb.height);
     thumbs.push(thumb.toDataURL("image/png"));
-    source = full;
-    srcW = lv.w;
-    srcH = lv.h;
   }
   mipThumbs.value = thumbs;
+}
+
+/** 点 mip 预览框：挑一张图，按这一级的分辨率缩放后替换 */
+async function pickMipOverride(index: number) {
+  if (index === 0) return;
+  const item = activeItem.value;
+  const lv = mipLevels.value[index];
+  if (!item || !lv) return;
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = IMAGE_ACCEPT;
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    if (!isImageFile(file)) {
+      toast.error("这里只收图片：PNG / JPG / WebP / GIF / BMP");
+      return;
+    }
+    try {
+      const img = await decodeImage(file);
+      const step = document.createElement("canvas");
+      step.width = lv.w;
+      step.height = lv.h;
+      const ctx = step.getContext("2d", { willReadFrequently: true });
+      if (!ctx) return;
+      ctx.clearRect(0, 0, lv.w, lv.h);
+      drawScaled(ctx, img, img.naturalWidth, img.naturalHeight, lv.w, lv.h, SPRAY.fit);
+      item.mipOverrides[index] = ctx.getImageData(0, 0, lv.w, lv.h).data;
+      scheduleMipThumbs();
+      toast.success(`mip ${index} 已换成 ${file.name}（${lv.w}×${lv.h}）`);
+    } catch {
+      toast.error("这张图片读不出来，换一张 PNG / JPG 试试");
+    }
+  };
+  input.click();
+}
+
+/** 还原某一级：删掉覆盖图，写包时重新从 mip0 缩 */
+function clearMipOverride(index: number) {
+  const item = activeItem.value;
+  if (!item || !item.mipOverrides[index]) return;
+  delete item.mipOverrides[index];
+  scheduleMipThumbs();
+}
+
+/** 打包时把覆盖图按级别交给后端 */
+function mipOverridePayload(item: SprayItem) {
+  return Object.entries(item.mipOverrides)
+    .filter(([level, data]) => Number(level) > 0 && data?.length)
+    .map(([level, data]) => ({ level: Number(level), rgba: rgbaToBase64(data) }));
 }
 
 /** 画布重绘 / 换图 / 改格式都异步发生，攒一下再一次性生成十几张小图 */
@@ -1924,6 +1979,19 @@ watch(
   () => [SPRAY.width, SPRAY.height, SPRAY.fit],
   () => {
     void rerenderAll();
+  },
+);
+
+// 覆盖图是按当时那一级的分辨率裁好的，主尺寸一改就对不上了
+watch(
+  () => [SPRAY.width, SPRAY.height],
+  () => {
+    let cleared = 0;
+    for (const it of sprayItems.value) {
+      cleared += Object.keys(it.mipOverrides).length;
+      it.mipOverrides = {};
+    }
+    if (cleared) toast.info("主尺寸已改，之前替换的 mip 图已清除");
   },
 );
 
@@ -4055,13 +4123,38 @@ function copyXhairAutoexec() {
 
             <template v-else>
               <div v-if="SPRAY.mipmaps && imageName" class="mip-grid">
-                <div v-for="(lv, i) in mipLevels" :key="`${lv.w}x${lv.h}`" class="mip-item">
-                  <div class="mip-thumb checker-strong">
+                <div
+                  v-for="(lv, i) in mipLevels"
+                  :key="`${lv.w}x${lv.h}`"
+                  class="mip-item"
+                  :class="{ replaced: !!activeItem?.mipOverrides[i] }"
+                >
+                  <div
+                    v-if="i > 0"
+                    class="mip-thumb checker-strong"
+                    :title="`点击替换 mip ${i} 的图片（自动缩到 ${lv.w}×${lv.h}）`"
+                    role="button"
+                    @click="pickMipOverride(i)"
+                  >
+                    <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
+                    <span v-else class="faint">—</span>
+                  </div>
+                  <div v-else class="mip-thumb checker-strong">
                     <img v-if="mipThumbs[i]" :src="mipThumbs[i]" alt="" />
                     <span v-else class="faint">—</span>
                   </div>
                   <div class="mip-meta">
-                    <span class="mip-idx">{{ i === 0 ? "原图" : `mip ${i}` }}</span>
+                    <span class="mip-idx">
+                      {{ i === 0 ? "原图" : `mip ${i}` }}
+                      <button
+                        v-if="activeItem?.mipOverrides[i]"
+                        class="mip-clear"
+                        title="还原这一级"
+                        @click.stop="clearMipOverride(i)"
+                      >
+                        ×
+                      </button>
+                    </span>
                     <b class="mono">{{ lv.w }} × {{ lv.h }}</b>
                     <span class="mono faint">
                       {{ formatBytes(lv.bytes) }}
@@ -4075,16 +4168,6 @@ function copyXhairAutoexec() {
               </p>
               <p v-else class="hint">
                 先导入一张图片，这里才会按当前设置列出每一级 mip 的实际体积。
-              </p>
-              <p v-if="SPRAY.mipmaps && imageName" class="hint">
-                {{ mipLevels.length }} 级 · 合计 {{ formatBytes(mipTotalBytes) }}
-                <template v-if="mipFrameCount > 1">（{{ mipFrameCount }} 帧）</template>。
-                由大往小逐级减半到 1 × 1，体积按 {{ SPRAY.format.toUpperCase() }} 实际压缩算法算，
-                与最终写进 VTF 的字节一致（不含文件头）。
-                <template v-if="SPRAY.format === 'dxt1' || SPRAY.format === 'dxt5'">
-                  块压缩的最小单位是 4 × 4，所以 2 × 2 / 1 × 1 这两级看着没意义，
-                  但每级仍占一个完整块（{{ SPRAY.format === "dxt5" ? "16" : "8" }} B），VTFLib 照样会写。
-                </template>
               </p>
             </template>
           </div>
@@ -4333,10 +4416,6 @@ function copyXhairAutoexec() {
                   BGR888
                 </button>
               </div>
-              <p class="hint">
-                DXT 会把颜色按 4×4 块量化，渐变丰富的图可能看到轻微色块；体积小 4～8 倍。
-                <template v-if="hdMode">高清档固定 DXT1，体积才压得进 512 KB。</template>
-              </p>
             </div>
 
             <div class="switch-row">
@@ -4366,10 +4445,6 @@ function copyXhairAutoexec() {
                   {{ v.label }}
                 </button>
               </div>
-              <p class="hint">
-                7.1 是 HL2 时代的老格式（头短 16 字节），7.2 是所有分支都吃的默认档；
-                7.3/7.4 在头后多 8 字节资源目录，Source 2013+ 工具链期望这种写法。
-              </p>
             </div>
           </div>
 
@@ -6247,6 +6322,38 @@ function copyXhairAutoexec() {
   max-height: 100%;
   /* 放大时不插值，4×4 那种小 mip 一眼就能看出糊成几块 */
   image-rendering: pixelated;
+}
+
+/* 除原图外每一级都能点开换图；替换过的边框标出来，方便一眼看到哪几级动了 */
+.mip-thumb[role="button"] {
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.mip-thumb[role="button"]:hover {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.mip-item.replaced .mip-thumb {
+  border-color: var(--accent);
+}
+
+.mip-clear {
+  margin-left: 4px;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.mip-clear:hover {
+  color: var(--danger, #e5484d);
+  background: var(--fill-hover, rgba(128, 128, 128, 0.12));
 }
 
 .mip-meta {

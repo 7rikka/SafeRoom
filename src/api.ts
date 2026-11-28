@@ -1512,6 +1512,8 @@ export const api = {
     animated: boolean;
     frameRate: number;
     frames: string[];
+    /** 逐 mip 覆盖图：级别（1 起）+ 那一级分辨率的 RGBA base64 */
+    mipOverrides?: { level: number; rgba: string }[];
     /** 封面 JPEG 的 base64，空串表示不生成 addonimage.jpg */
     cover: string;
     /** 是否生成材质 .vmt；false 时只输出 .vtf */
@@ -1564,6 +1566,8 @@ export const api = {
     height: number;
     /** 每帧 RGBA 的 base64 */
     frames: string[];
+    /** 逐 mip 覆盖图：级别（1 起）+ 那一级分辨率的 RGBA base64 */
+    mipOverrides?: { level: number; rgba: string }[];
     format: string;
     version: string;
     mipmaps: boolean;

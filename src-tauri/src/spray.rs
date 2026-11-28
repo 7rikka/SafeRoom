@@ -18,6 +18,8 @@
 //! 这里的目标是与 VTFEdit（VTFLib）的产物逐字节一致，所以 mip、缩略图、
 //! reflectivity、flags 都按 VTFLib 的默认行为实现，而不是按「看起来合理」的做法。
 
+use std::collections::HashMap;
+
 use crate::error::{AppError, AppResult};
 use crate::l4d2::vpk_write::{write_vpk, PackEntry};
 
@@ -299,7 +301,7 @@ pub fn check_dimensions(
     Ok(())
 }
 
-/// 生成（多帧）VTF 字节流。
+/// 生成（多帧）VTF 字节流（每级 mip 都从 mip0 自动缩小）。
 ///
 /// `frames` 中每一项是 `w*h*4` 的 RGBA 像素，所有帧尺寸必须一致。
 /// 动图时 `frames.len()` 即动画帧数。
@@ -307,6 +309,31 @@ pub fn build_vtf_with_frames(
     width: u32,
     height: u32,
     frames: &[&[u8]],
+    format: PixelFormat,
+    mipmaps: bool,
+    version: VtfVersion,
+) -> AppResult<Vec<u8>> {
+    build_vtf_with_mip_overrides(
+        width,
+        height,
+        frames,
+        &HashMap::new(),
+        format,
+        mipmaps,
+        version,
+    )
+}
+
+/// 同上，但指定级别的 mip 用调用方给的像素，不从 mip0 缩小。
+///
+/// 用来做「渐变喷漆」：近处看 mip0，远处的低分辨率级换成另一张图，
+/// 游戏按距离切换 LOD 时就能看到颜色/图案渐变。覆盖图必须与那一级同分辨率，
+/// 对多帧动图的所有帧都生效（mip 级别是贴图级属性，不是帧级属性）。
+pub fn build_vtf_with_mip_overrides(
+    width: u32,
+    height: u32,
+    frames: &[&[u8]],
+    mip_overrides: &HashMap<usize, Vec<u8>>,
     format: PixelFormat,
     mipmaps: bool,
     version: VtfVersion,
@@ -355,8 +382,29 @@ pub fn build_vtf_with_frames(
         1
     };
 
-    // 逐帧的 mip 链，mip0 在最前。每一级都从 mip0 直接重采样，而不是逐级减半——
+    // 覆盖图先整体校验一遍：级别越界或尺寸不对就在写文件前报出来，
+    // 不要等写到一半才发现，留下半份 VTF。
+    for (&level, rgba) in mip_overrides {
+        if level == 0 || level >= mip_count {
+            return Err(AppError::other(format!(
+                "mip {level} 不存在（当前共 {mip_count} 级，可替换 1～{}）",
+                mip_count - 1
+            )));
+        }
+        let lw = (w >> level).max(1);
+        let lh = (h >> level).max(1);
+        if rgba.len() != lw * lh * 4 {
+            return Err(AppError::other(format!(
+                "mip {level} 的像素长度不对：期望 {} 字节（{lw}x{lh} RGBA），收到 {}",
+                lw * lh * 4,
+                rgba.len()
+            )));
+        }
+    }
+
+    // 逐帧的 mip 链，mip0 在最前。默认每一级都从 mip0 直接重采样，而不是逐级减半——
     // VTFLib 的 Create() 就是这么做的（`stbir_resize` 从 pSource 到 w>>m）。
+    // 被替换的级别直接塞调用方的像素，所有帧共用这一张。
     let mut frame_chains: Vec<Vec<(usize, usize, Vec<u8>)>> = Vec::with_capacity(frames.len());
     for f in frames {
         let mut chain = Vec::with_capacity(mip_count);
@@ -364,7 +412,11 @@ pub fn build_vtf_with_frames(
         for m in 1..mip_count {
             let lw = (w >> m).max(1);
             let lh = (h >> m).max(1);
-            chain.push((lw, lh, resize_stb(f, w, h, lw, lh, StbFilter::Box)));
+            let pixels = match mip_overrides.get(&m) {
+                Some(override_pixels) => override_pixels.clone(),
+                None => resize_stb(f, w, h, lw, lh, StbFilter::Box),
+            };
+            chain.push((lw, lh, pixels));
         }
         frame_chains.push(chain);
     }
@@ -1191,6 +1243,8 @@ pub struct SprayItem {
     pub frames: Vec<Vec<u8>>,
     pub animated: bool,
     pub frame_rate: u32,
+    /// 逐级 mip 覆盖图（key 为 mip 级别，1 起）；空表示全部自动缩小
+    pub mip_overrides: HashMap<usize, Vec<u8>>,
 }
 
 /// 生成整个喷漆 vpk：N 张贴图 + N 份材质 + 一份喷漆清单 + addoninfo（+ 可选封面）。
@@ -1240,10 +1294,11 @@ pub fn build_spray_pack(
         }
         let name = &names[i];
         let frefs: Vec<&[u8]> = it.frames.iter().map(|f| f.as_slice()).collect();
-        let vtf = build_vtf_with_frames(
+        let vtf = build_vtf_with_mip_overrides(
             width,
             height,
             &frefs,
+            &it.mip_overrides,
             opts.format,
             opts.mipmaps,
             opts.version,
@@ -1313,11 +1368,23 @@ pub fn build_pack_meta(opts: &SprayOptions, pairs: &[(String, String)]) -> Vec<P
 }
 
 /// 单张入口，保留原签名（大量既有测试与调用点都按它写）。
+#[allow(dead_code)] // 保留无覆盖版给外部调用/旧代码，命令侧走 _with_mips
 pub fn build_spray_vpk(
     opts: &SprayOptions,
     width: u32,
     height: u32,
     frames: &[Vec<u8>],
+) -> AppResult<(Vec<PackEntry>, usize)> {
+    build_spray_vpk_with_mips(opts, width, height, frames, &HashMap::new())
+}
+
+/// 单张喷漆成包，可指定逐 mip 覆盖图。
+pub fn build_spray_vpk_with_mips(
+    opts: &SprayOptions,
+    width: u32,
+    height: u32,
+    frames: &[Vec<u8>],
+    mip_overrides: &HashMap<usize, Vec<u8>>,
 ) -> AppResult<(Vec<PackEntry>, usize)> {
     if frames.is_empty() {
         return Err(AppError::other("至少需要一帧图像"));
@@ -1328,17 +1395,31 @@ pub fn build_spray_vpk(
         frames: frames.to_vec(),
         animated: opts.animated,
         frame_rate: opts.frame_rate,
+        mip_overrides: mip_overrides.clone(),
     };
     build_spray_pack(opts, width, height, &[item])
 }
 
+#[allow(dead_code)]
 pub fn write_spray(
     opts: &SprayOptions,
     width: u32,
     height: u32,
     frames: &[Vec<u8>],
 ) -> AppResult<u64> {
-    let (entries, _) = build_spray_vpk(opts, width, height, frames)?;
+    write_spray_with_mips(opts, width, height, frames, &HashMap::new())
+}
+
+/// 打成 VPK，可指定逐 mip 覆盖图。
+pub fn write_spray_with_mips(
+    opts: &SprayOptions,
+    width: u32,
+    height: u32,
+    frames: &[Vec<u8>],
+    mip_overrides: &HashMap<usize, Vec<u8>>,
+) -> AppResult<u64> {
+    let (entries, _) =
+        build_spray_vpk_with_mips(opts, width, height, frames, mip_overrides)?;
     write_vpk(&opts.out_path, &entries)
 }
 
@@ -1347,6 +1428,7 @@ pub fn write_spray(
 /// 给「我要自己塞进别的 addon / 手动测试」的用户用。目录结构保持
 /// `materials/vgui/logos/...`，这样拷进游戏目录就是对的。
 /// 喷漆清单和 addoninfo 属于「打成 mod」的范畴，这里不写。
+#[allow(dead_code)]
 pub fn write_spray_files(
     opts: &SprayOptions,
     width: u32,
@@ -1354,7 +1436,19 @@ pub fn write_spray_files(
     frames: &[Vec<u8>],
     out_dir: &std::path::Path,
 ) -> AppResult<u64> {
-    let (entries, _) = build_spray_vpk(opts, width, height, frames)?;
+    write_spray_files_with_mips(opts, width, height, frames, &HashMap::new(), out_dir)
+}
+
+/// 导出 VTF + VMT 两个文件，可指定逐 mip 覆盖图。
+pub fn write_spray_files_with_mips(
+    opts: &SprayOptions,
+    width: u32,
+    height: u32,
+    frames: &[Vec<u8>],
+    mip_overrides: &HashMap<usize, Vec<u8>>,
+    out_dir: &std::path::Path,
+) -> AppResult<u64> {
+    let (entries, _) = build_spray_vpk_with_mips(opts, width, height, frames, mip_overrides)?;
     let mut total = 0u64;
     for entry in &entries {
         // 只要贴图和材质，清单 / addoninfo / 封面属于「打成 mod」的范畴
@@ -1789,6 +1883,58 @@ mod tests {
         let second_frame = &body[64..128];
         assert!(second_frame.chunks_exact(4).all(|px| px[1] == 255 && px[0] == 0 && px[2] == 0));
         let _ = thumb_len;
+    }
+
+    #[test]
+    fn mip_override_replaces_only_that_level() {
+        use std::collections::HashMap;
+
+        let base = solid(8, 8, [255, 0, 0, 255]); // 红
+        let green = solid(2, 2, [0, 255, 0, 255]);
+        let mut overrides = HashMap::new();
+        overrides.insert(2usize, green);
+        let vtf = build_vtf_with_mip_overrides(
+            8,
+            8,
+            &[&base],
+            &overrides,
+            PixelFormat::Bgra8888,
+            true,
+            VtfVersion::V7_2,
+        )
+        .unwrap();
+
+        let (_, _, img_off) = layout_of(&vtf);
+        // 图像段按「最小级在前」写：1x1(4B) → 2x2(16B) → 4x4 → 8x8
+        let mip2 = &vtf[img_off + 4..img_off + 20];
+        assert!(mip2
+            .chunks_exact(4)
+            .all(|p| p[0] == 0 && p[1] == 255 && p[2] == 0 && p[3] == 255));
+        // mip0 仍是原图（BGRA 存红 = [0,0,255,255]）
+        let mip0 = &vtf[vtf.len() - 256..];
+        assert!(mip0
+            .chunks_exact(4)
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 255 && p[3] == 255));
+    }
+
+    #[test]
+    fn mip_override_rejects_wrong_size() {
+        use std::collections::HashMap;
+
+        let base = solid(8, 8, [255, 0, 0, 255]);
+        let mut overrides = HashMap::new();
+        // mip 2 是 2x2，给 4x4 的数据必须当场报错
+        overrides.insert(2usize, solid(4, 4, [0, 255, 0, 255]));
+        assert!(build_vtf_with_mip_overrides(
+            8,
+            8,
+            &[&base],
+            &overrides,
+            PixelFormat::Bgra8888,
+            true,
+            VtfVersion::V7_2,
+        )
+        .is_err());
     }
 
     #[test]
@@ -2478,6 +2624,7 @@ mod tests {
             frames,
             animated,
             frame_rate: 12,
+            mip_overrides: std::collections::HashMap::new(),
         }
     }
 
