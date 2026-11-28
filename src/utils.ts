@@ -1,3 +1,18 @@
+import type { ModEntry } from "./types";
+
+/**
+ * 是不是本地来源的 MOD（和工坊下载相对）。
+ *
+ * 后端现在靠 `is_workshop` / `workshop_id` 字段区分来源，不再往 tags 里写
+ * 「本地导入」（见 import.rs 的注释）；老数据可能还留着那个标签，一并算本地。
+ * 详情页还会读 meta.json 兜 workshopId 的时序漏标，列表没有那份额外 IO，
+ * 这里用条目自身字段就够了。
+ */
+export function isLocalMod(mod: ModEntry): boolean {
+  if (mod.isWorkshop || (mod.workshopId ?? "").trim()) return false;
+  return true;
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];

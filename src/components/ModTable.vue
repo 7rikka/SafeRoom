@@ -5,7 +5,7 @@ import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModEntry, ModGroup } from "@/types";
-import { basename, formatBytes, formatDate, hueOf } from "@/utils";
+import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
 import GroupRow from "./GroupRow.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
@@ -256,15 +256,11 @@ function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
 }
 
 /**
- * 来源标签「本地导入」。
+ * 来源标签「本地导入」：和 WORKSHOP 同级，挂在名字后面而不是塞进内容标签列。
  *
- * 后端导入时会把它当普通标签写进 vpk 元数据，于是它会混在「武器/近战武器」这些内容
- * 标签里——但那是「这 MOD 从哪来的」，和 WORKSHOP 同级，不是内容分类。这里把它从
- * 标签列摘出来，放到名字后面和 WORKSHOP 同一个位置显示。
+ * 后端早已不往 tags 里写 IMPORT_TAG，改成靠 is_workshop / workshop_id 区分来源，
+ * 这里也跟着用 isLocalMod 判断，老数据里残留的标签由 tagsOf 过滤掉。
  */
-function isLocalImport(mod: ModEntry): boolean {
-  return (mod.tags ?? []).includes(IMPORT_TAG);
-}
 
 /**
  * 副标题里的作者。
@@ -891,7 +887,7 @@ const groupDropTarget = ref<string | null>(null);
           <span v-if="row.mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
           <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
           <span v-if="row.mod.isWorkshop" class="mini workshop">WORKSHOP</span>
-          <span v-else-if="isLocalImport(row.mod)" class="mini local" title="从本地文件导入的 MOD">
+          <span v-else-if="isLocalMod(row.mod)" class="mini local" title="从本地文件导入的 MOD">
             本地导入
           </span>
           <span v-if="row.mod.versions > 1" class="mini many" :title="`库里还有同名的其它版本（共 ${row.mod.versions} 份）`">

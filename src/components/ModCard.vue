@@ -5,7 +5,7 @@ import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModEntry } from "@/types";
-import { basename, formatBytes, formatDate, hueOf } from "@/utils";
+import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 
@@ -90,7 +90,7 @@ const tags = computed(() =>
 );
 
 /** 来源是本地文件：和 WORKSHOP 同级，所以放在封面角上而不是内容标签里 */
-const isLocalImport = computed(() => (props.mod.tags ?? []).includes(IMPORT_TAG));
+const isLocalImport = computed(() => isLocalMod(props.mod));
 
 const initial = computed(() => (title.value.trim()[0] || "?").toUpperCase());
 const hue = computed(() => hueOf(title.value || props.mod.fileName));
