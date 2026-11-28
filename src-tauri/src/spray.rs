@@ -1423,11 +1423,10 @@ pub fn write_spray_with_mips(
     write_vpk(&opts.out_path, &entries)
 }
 
-/// 不打包，直接把 `materials/vgui/logos/<name>.vtf` 与 `.vmt` 两个文件写到指定目录。
+/// 不打包，只把 `<name>.vtf` 与 `.vmt` 两个成品文件平铺写到指定目录。
 ///
-/// 给「我要自己塞进别的 addon / 手动测试」的用户用。目录结构保持
-/// `materials/vgui/logos/...`，这样拷进游戏目录就是对的。
-/// 喷漆清单和 addoninfo 属于「打成 mod」的范畴，这里不写。
+/// 给「我要自己塞进别的 addon / 手动测试」的用户用：不建子目录，
+/// 清单 / addoninfo / 封面属于「打成 mod」的范畴，这里都不写。
 #[allow(dead_code)]
 pub fn write_spray_files(
     opts: &SprayOptions,
@@ -1440,6 +1439,8 @@ pub fn write_spray_files(
 }
 
 /// 导出 VTF + VMT 两个文件，可指定逐 mip 覆盖图。
+///
+/// 只取包内路径的文件名平铺写到 `out_dir`，不再创建 `materials/vgui/logos/` 子目录。
 pub fn write_spray_files_with_mips(
     opts: &SprayOptions,
     width: u32,
@@ -1449,17 +1450,19 @@ pub fn write_spray_files_with_mips(
     out_dir: &std::path::Path,
 ) -> AppResult<u64> {
     let (entries, _) = build_spray_vpk_with_mips(opts, width, height, frames, mip_overrides)?;
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| AppError::other(format!("创建导出目录失败 {}: {e}", out_dir.display())))?;
     let mut total = 0u64;
     for entry in &entries {
         // 只要贴图和材质，清单 / addoninfo / 封面属于「打成 mod」的范畴
         if !(entry.path.ends_with(".vtf") || entry.path.ends_with(".vmt")) {
             continue;
         }
-        let dest = out_dir.join(&entry.path);
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::other(format!("创建目录失败 {}: {e}", parent.display())))?;
-        }
+        // 包内路径形如 materials/vgui/logos/x.vtf，这里只取文件名平铺落盘
+        let file_name = std::path::Path::new(&entry.path)
+            .file_name()
+            .ok_or_else(|| AppError::other(format!("无效的导出文件名: {}", entry.path)))?;
+        let dest = out_dir.join(file_name);
         std::fs::write(&dest, &entry.data)
             .map_err(|e| AppError::other(format!("写入失败 {}: {e}", dest.display())))?;
         total += entry.data.len() as u64;
@@ -2084,10 +2087,10 @@ mod tests {
             p.vtf_bytes + p.addon_info_bytes + p.manifest_bytes + p.cover_bytes
         );
 
-        // files 模式：只落一个 .vtf
+        // files 模式：只落一个 .vtf，平铺在目录根
         let out_dir = dir.join("files");
         let bytes = write_spray_files(&opts, 8, 8, &[solid(8, 8, [1, 2, 3, 255])], &out_dir).unwrap();
-        let written: Vec<String> = std::fs::read_dir(out_dir.join("materials/vgui/logos"))
+        let written: Vec<String> = std::fs::read_dir(&out_dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().to_string())
@@ -2126,7 +2129,7 @@ mod tests {
         assert_eq!(entries2.len(), 4);
     }
 
-    /// 「只出 VTF + VMT」：目录结构必须是 materials/vgui/logos/，且不写 addoninfo / 封面。
+    /// 「只出 VTF + VMT」：两个文件平铺在导出目录根，不建子目录，也不写 addoninfo / 封面。
     #[test]
     fn write_spray_files_exports_only_texture_and_material() {
         let dir = std::env::temp_dir().join(format!("saferoom-spray-files-{}", std::process::id()));
@@ -2136,16 +2139,27 @@ mod tests {
         opts.cover = Some(vec![0xFF, 0xD8, 0xFF, 0xD9]);
         let bytes = write_spray_files(&opts, 8, 8, &[solid(8, 8, [9, 8, 7, 255])], &dir).unwrap();
 
-        let vtf_path = dir.join("materials/vgui/logos/logo.vtf");
-        let vmt_path = dir.join("materials/vgui/logos/logo.vmt");
-        assert!(vtf_path.exists(), "VTF 没写出来");
-        assert!(vmt_path.exists(), "VMT 没写出来");
+        let vtf_path = dir.join("logo.vtf");
+        let vmt_path = dir.join("logo.vmt");
+        assert!(vtf_path.exists(), "VTF 没写到目录根");
+        assert!(vmt_path.exists(), "VMT 没写到目录根");
         assert!(!dir.join("addonimage.jpg").exists(), "files 模式不该写封面");
         assert!(!dir.join("addoninfo.txt").exists(), "files 模式不该写 addoninfo");
         assert!(
             !dir.join("scripts/sprays_manifest.txt").exists(),
             "files 模式不该写喷漆清单"
         );
+        assert!(
+            !dir.join("materials").exists(),
+            "files 模式不该建 materials/ 子目录"
+        );
+        // 目录里只有这两个成品文件
+        let listed: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(listed.len(), 2, "files 模式应只有两个文件: {listed:?}");
 
         let vtf = std::fs::read(&vtf_path).unwrap();
         assert_eq!(&vtf[0..4], b"VTF\0");

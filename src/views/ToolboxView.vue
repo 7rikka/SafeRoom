@@ -270,7 +270,7 @@ watch(
   { deep: true },
 );
 
-// 记住的库如果被删了，下拉会变成空白项，这里清回「当前库」
+// 历史偏好里若残留已删除的库 id，清掉，保证导出落到当前库
 watch(libraries, (list) => {
   if (SPRAY.libraryId && !list.some((lib) => lib.id === SPRAY.libraryId)) {
     SPRAY.libraryId = "";
@@ -1223,7 +1223,7 @@ function base64Bytes(b64: string): number {
 async function pickOutDir(): Promise<boolean> {
   const title = vpkToFolder.value
     ? "选择 VPK 保存目录（只导出文件，不加入库）"
-    : "选择导出目录（会生成 materials/vgui/logos/...）";
+    : "选择导出目录（只写 .vtf 与 .vmt，不建子目录）";
   const dir = await pickDirectory(title);
   if (!dir) return false;
   SPRAY.outDir = dir;
@@ -3898,8 +3898,8 @@ function copyXhairAutoexec() {
             <p v-if="itemNameError(activeItem)" class="warn-note">{{ itemNameError(activeItem) }}</p>
             <p v-else-if="activeItem.error" class="warn-note">{{ activeItem.error }}</p>
             <p v-else class="hint">
-              写进
-              <code class="mono">materials/vgui/logos/{{ sprayNameOf(activeItem.name) || "my_spray" }}.vtf</code>，
+              贴图文件名
+              <code class="mono">{{ sprayNameOf(activeItem.name) || "my_spray" }}.vtf</code>，
               只能用英文、数字、下划线或连字符；喷漆菜单里显示的则是左边那个名字。
             </p>
 
@@ -4132,8 +4132,7 @@ function copyXhairAutoexec() {
                 已关闭「生成材质 VMT」，只会输出贴图 <code class="mono">.vtf</code>。
               </p>
               <p v-if="SPRAY.vmt" class="hint">
-                显示的是<b>当前选中那张</b>的 VMT；每张分别写进 materials/vgui/logos/，
-                内容与最终 VPK 里的完全一致。
+                显示的是<b>当前选中那张</b>的 VMT，内容与最终成品里的完全一致。
               </p>
             </template>
 
@@ -4229,19 +4228,14 @@ function copyXhairAutoexec() {
                   :class="{ active: SPRAY.output === 'files' }"
                   :title="
                     SPRAY.vmt
-                      ? '只写 materials/vgui/logos/xxx.vtf 和 .vmt 两个文件'
-                      : '只写 materials/vgui/logos/xxx.vtf 一个文件'
+                      ? '只在所选目录写 xxx.vtf 和 xxx.vmt 两个文件'
+                      : '只在所选目录写 xxx.vtf 一个文件'
                   "
                   @click="SPRAY.output = 'files'"
                 >
                   {{ SPRAY.vmt ? "只要 VTF + VMT" : "只要 VTF" }}
                 </button>
               </div>
-              <p class="hint">
-                贴图与 VMT 写进 <code class="mono">materials/vgui/logos/</code>，另带
-                <code class="mono">scripts/sprays_manifest.txt</code>（喷漆菜单登记）和
-                <code class="mono">addoninfo.txt</code>，丢进 addons 就能用。
-              </p>
             </div>
 
             <div v-if="filesMode" class="field">
@@ -4250,14 +4244,14 @@ function copyXhairAutoexec() {
                 <input
                   v-model="SPRAY.outDir"
                   class="input mono"
-                  placeholder="选一个目录，会生成 materials/vgui/logos/…"
+                  placeholder="选一个目录，只写 <贴图名>.vtf 与 .vmt"
                   spellcheck="false"
                 />
                 <button class="btn btn-ghost btn-sm" @click="pickOutDir">
                   <Icon name="folder" :size="14" /> 选择
                 </button>
               </div>
-              <p class="hint">导出后目录结构是 materials/vgui/logos/&lt;贴图名&gt;.vtf 与 .vmt，可直接拷进游戏。</p>
+              <p class="hint">只在所选目录生成 &lt;贴图名&gt;.vtf 与 .vmt 两个文件，不建子目录。</p>
             </div>
 
             <template v-else>
@@ -4268,7 +4262,7 @@ function copyXhairAutoexec() {
                   <button
                     class="seg-btn"
                     :class="{ active: SPRAY.vpkTarget === 'library' }"
-                    title="写进所选库并记录元数据，MOD 列表里直接能看到"
+                    title="写进当前库并记录元数据，MOD 列表里直接能看到"
                     @click="SPRAY.vpkTarget = 'library'"
                   >
                     输出到库
@@ -4288,15 +4282,7 @@ function copyXhairAutoexec() {
                 </p>
               </div>
 
-              <div v-if="SPRAY.vpkTarget === 'library'" class="field">
-                <label class="label">目标库</label>
-                <select v-model="SPRAY.libraryId" class="input">
-                  <option value="">当前库</option>
-                  <option v-for="lib in libraries" :key="lib.id" :value="lib.id">{{ lib.name }}</option>
-                </select>
-              </div>
-
-              <div v-else class="field">
+              <div v-if="SPRAY.vpkTarget === 'folder'" class="field">
                 <label class="label">保存目录</label>
                 <div class="row-inline">
                   <input

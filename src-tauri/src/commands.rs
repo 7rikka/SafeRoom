@@ -7116,12 +7116,11 @@ pub async fn spray_pack_finish(
                 if !(entry.path.ends_with(".vtf") || entry.path.ends_with(".vmt")) {
                     continue;
                 }
-                let dest = out.join(&entry.path);
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| {
-                        AppError::other(format!("创建目录失败 {}: {e}", parent.display()))
-                    })?;
-                }
+                // 只取文件名平铺写到目录根，不再建 materials/vgui/logos/ 子目录
+                let name = std::path::Path::new(&entry.path)
+                    .file_name()
+                    .ok_or_else(|| AppError::other(format!("无效的导出文件名: {}", entry.path)))?;
+                let dest = out.join(name);
                 std::fs::write(&dest, &entry.data).map_err(|e| {
                     AppError::other(format!("写入失败 {}: {e}", dest.display()))
                 })?;
