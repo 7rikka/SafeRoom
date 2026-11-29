@@ -268,6 +268,7 @@ pub fn run_with(initial: Option<String>) {
             commands::image_save,
             commands::image_fetch,
             commands::url_open,
+            commands::dev_mode_open,
             commands::workshop_open_in_steam,
             commands::game_launch,
             commands::steam_launch_options_sync,

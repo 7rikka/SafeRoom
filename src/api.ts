@@ -871,6 +871,17 @@ export const api = {
       if (typeof window !== "undefined") window.open(url, "_blank", "noopener");
     }),
 
+  /**
+   * 打开 Windows「设置 → 系统 → 开发者选项」页。
+   *
+   * 开了开发者模式，普通账号也能直接建符号链接，推送时就不用每次过一遍
+   * 「用户账户控制」。目标页面写死在后端，这里没有参数可传。
+   */
+  openDevMode: () =>
+    call<void>("dev_mode_open", undefined, async () => {
+      console.info("[demo] ms-settings:developers");
+    }),
+
   /** 在 Steam 客户端里打开工坊页面：那里的「订阅」才是真订阅，也不用再登录一次 */
   openInSteam: (id: string) =>
     call<void>("workshop_open_in_steam", { id }, async () => {

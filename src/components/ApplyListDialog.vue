@@ -158,6 +158,11 @@ function openAddons() {
   void api.openGameAddonsDir().catch(() => {});
 }
 
+/** 跳到 Windows 的「开发者选项」页：开了之后建链接不用再弹授权框 */
+function openDevMode() {
+  void api.openDevMode().catch(() => {});
+}
+
 function onKey(e: KeyboardEvent) {
   // 别让 Esc / Enter 冒到下面的清单窗口，那边也有快捷键
   e.stopPropagation();
@@ -204,14 +209,27 @@ function onKey(e: KeyboardEvent) {
           </button>
         </header>
 
-        <p v-if="showSymlinkHint && phase !== 'done' && phase !== 'blocked'" class="apply-note info">
+        <div
+          v-if="showSymlinkHint && phase !== 'done' && phase !== 'blocked'"
+          class="apply-note info"
+        >
           <Icon name="shield" :size="14" />
-          <span>
-            addons 里只放指向库文件的快捷方式，不占第二份空间。建链接要<strong>管理员权限</strong>：
-            当前没权限时会弹一次「用户账户控制」，点「是」就好；点了「否」的条目会自动改用复制。
-            不想每次都授权，可在 Windows 设置里开启「开发者模式」。
-          </span>
-        </p>
+          <div class="note-body">
+            <p>
+              addons 里只放指向库文件的快捷方式，不占第二份空间。建链接要<strong>管理员权限</strong>：
+              当前没权限时会弹一次「用户账户控制」，点「是」就好；点了「否」的条目会自动改用复制。
+            </p>
+            <p>
+              <strong>开发者模式</strong>是 Windows 自带的一个开关：打开后普通账号也能直接建符号链接，
+              推送时不再弹授权框。它只放开本机开发用的一点权限，不影响游戏，也不用换成管理员账号登录；
+              随时能在同一页关掉。
+            </p>
+            <button class="note-btn" @click="openDevMode">
+              <Icon name="wrench" :size="12" />
+              打开「开发者模式」设置
+            </button>
+          </div>
+        </div>
 
         <p v-else-if="!push && phase !== 'done' && phase !== 'blocked'" class="apply-note info">
           <Icon name="info" :size="14" />
@@ -496,6 +514,41 @@ function onKey(e: KeyboardEvent) {
 
 .apply-note strong {
   font-weight: 600;
+}
+
+/* 说明里可以有正文 + 一个跳转按钮，别再是一整段文字 */
+.apply-note .note-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.apply-note .note-body p {
+  margin: 0;
+}
+
+.note-btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 1px;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, currentColor 40%, transparent);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.note-btn:hover {
+  border-color: color-mix(in srgb, currentColor 70%, transparent);
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
 .apply-progress {

@@ -1988,6 +1988,36 @@ pub fn url_open(url: String) -> AppResult<()> {
     }
 }
 
+/// 打开 Windows「设置 → 系统 → 开发者选项」页。
+///
+/// 为什么不复用 `url_open`：那条只放 http/https —— 拼进 `cmd /C start` 的字符串
+/// 必须受限，而 `ms-settings:` 是 Windows 自己的设置协议，两回事。这里把目标
+/// 写死成一个页面、不收任何参数，前端也就没有「让它开任意协议」的能力。
+///
+/// 开发者模式值得单独开个口子：开了之后普通账号（非管理员）也能建符号链接，
+/// 推送时不再一次次弹「用户账户控制」。这是我们最推荐用户打开的那个开关。
+#[tauri::command]
+pub fn dev_mode_open() -> AppResult<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // 第三个参数（空串）是 `start` 的窗口标题位；少了它，第一个带引号的参数
+        // 会被当成标题，URI 就没人执行了
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:developers"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(AppError::Other(
+            "只有 Windows 需要「开发者模式」".to_string(),
+        ))
+    }
+}
+
 /// 在 Steam 客户端里打开工坊页面。
 ///
 /// 走 `steam://url/CommunityFilePage/<id>`：参数是 Steam 自己的社区路径，域名由客户端补，

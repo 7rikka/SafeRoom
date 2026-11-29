@@ -620,7 +620,7 @@ const INSTALL_MODES = [
   {
     key: "symlink" as const,
     label: "符号链接",
-    hint: "addons 里是一个指向库里文件的快捷方式，可以跨盘。Windows 建符号链接需要管理员权限或开启「开发者模式」，权限不足会自动改用复制。",
+    hint: "addons 里是一个指向库里文件的快捷方式，可以跨盘。Windows 建符号链接要「管理员权限」或开启「开发者模式」：没权限时会弹一次授权框，点了「否」就自动改用复制。",
   },
   {
     key: "copy" as const,
@@ -1272,6 +1272,11 @@ async function onBrowsePath() {
   } catch (err) {
     toast.error(toMessage(err));
   }
+}
+
+/** 跳到 Windows「开发者选项」：只有符号链接用得上，开了就不用每次都过 UAC */
+function openDevMode() {
+  void api.openDevMode().catch((err) => toast.error(toMessage(err)));
 }
 
 async function onSavePath() {
@@ -3123,6 +3128,15 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">{{ installModeHint }}</p>
+            <div v-if="installMode === 'symlink'" class="dev-mode-line">
+              <button class="btn btn-sm btn-ghost" @click="openDevMode">
+                <Icon name="wrench" :size="13" />
+                打开「开发者模式」设置
+              </button>
+              <span class="note">
+                开了之后普通账号也能建链接，推送时不再弹「用户账户控制」；只是本机的一个开关，不影响游戏。
+              </span>
+            </div>
           </div>
 
           <div class="field">
@@ -4006,6 +4020,19 @@ async function onSyncToSteam() {
 
 .row .input {
   flex: 1;
+}
+
+/* 符号链接下面那行「打开开发者模式」：按钮在前，一句解释跟在后面 */
+.dev-mode-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 7px;
+}
+
+.dev-mode-line .note {
+  margin-top: 0;
 }
 
 .note {
