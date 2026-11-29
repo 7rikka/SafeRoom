@@ -870,16 +870,16 @@ watch(
                   <span class="stat-label">当前收藏</span>
                 </div>
                 <div class="stat">
+                  <span class="stat-num">{{ fmtNum(wsMeta.views) }}</span>
+                  <span class="stat-label">不重复访客</span>
+                </div>
+                <div class="stat">
                   <span class="stat-num">{{ fmtNum(wsMeta.lifetimeSubscriptions) }}</span>
                   <span class="stat-label">订阅总计</span>
                 </div>
                 <div class="stat">
                   <span class="stat-num">{{ fmtNum(wsMeta.lifetimeFavorited) }}</span>
                   <span class="stat-label">收藏总计</span>
-                </div>
-                <div class="stat">
-                  <span class="stat-num">{{ fmtNum(wsMeta.views) }}</span>
-                  <span class="stat-label">不重复访客</span>
                 </div>
               </div>
 
@@ -1845,12 +1845,17 @@ dd {
    拆成独立的一块，换行时各块各排各的，读起来是断的 */
 .ver-note {
   margin: 8px 0 0;
+  /* 图标 12px + 3px 间距：折行的那几行跟着文字对齐，别缩回图标下面 */
+  padding-left: 15px;
+  text-indent: -15px;
   font-size: 11px;
   line-height: 1.7;
   color: var(--text-3);
 }
 
 .ver-note .icon {
+  /* Icon.vue 里 `.icon` 是 display:block（图标按钮里要撑满），直接放进 <p> 会独占一行 */
+  display: inline-block;
   vertical-align: -2px;
   margin-right: 3px;
 }
