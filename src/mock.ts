@@ -49,6 +49,7 @@ import type {
   ServerInfo,
   ServerBlockRule,
   Settings,
+  RequestMode,
   SprayResult,
   SprayPlan,
   SprayPlanItem,
@@ -67,7 +68,12 @@ import type {
   WorkshopItem,
   WorkshopLookup,
 } from "./types";
-import { DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT } from "./types";
+import {
+  DEFAULT_WORKSHOP_RELAY,
+  REQUEST_MODE_ANONYMOUS,
+  REQUEST_MODE_OWN_KEY,
+  WORKSHOP_RELAY_DIRECT,
+} from "./types";
 
 /**
  * 纯前端预览模式（`npm run dev` 直接开浏览器、没有 Tauri 运行时）下的假数据。
@@ -282,6 +288,9 @@ let settings: Settings = {
   proxyPassword: null,
   workshopLanguage: "schinese",
   steamApiKey: null,
+  // 浏览器预览不弹首启引导
+  requestMode: "anonymous",
+  firstRunDone: true,
   workshopRelay: DEFAULT_WORKSHOP_RELAY,
   tagLang: "zh",
   tagSource: "workshop",
@@ -2458,10 +2467,36 @@ export const mockApi = {
     };
   },
 
+  async setRequestMode(mode: RequestMode, key: string | null): Promise<Settings> {
+    await delay(80);
+    if (mode !== REQUEST_MODE_ANONYMOUS && mode !== REQUEST_MODE_OWN_KEY) {
+      throw new Error("请求模式只能是「匿名」或「自带 Key」");
+    }
+    let saved: string | null = null;
+    if (mode === REQUEST_MODE_OWN_KEY) {
+      const raw = (key ?? settings.steamApiKey ?? "").trim();
+      if (!/^[0-9a-fA-F]{32}$/.test(raw)) {
+        throw new Error("自带 Key 模式需要 32 位十六进制的 Steam Web API Key");
+      }
+      saved = raw.toLowerCase();
+    }
+    settings = {
+      ...settings,
+      requestMode: mode,
+      steamApiKey: saved,
+      firstRunDone: true,
+    };
+    return settings;
+  },
+
   async setSteamKey(key: string): Promise<boolean> {
     await delay(80);
     const value = key.trim() || null;
-    settings = { ...settings, steamApiKey: value };
+    settings = {
+      ...settings,
+      steamApiKey: value,
+      requestMode: value ? settings.requestMode : REQUEST_MODE_ANONYMOUS,
+    };
     return value !== null;
   },
 

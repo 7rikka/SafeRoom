@@ -170,6 +170,9 @@ export type PageMotionEffect = "parallax" | "rise" | "scale" | "blur" | "wipe";
 /** 切页动画缓动。取值和后端 `settings::PAGE_MOTION_EASES` 一一对应 */
 export type PageMotionEase = "standard" | "soft" | "decel" | "spring";
 
+/** 请求模式：匿名走中转/匿名接口；自带 Key 模式所有有 Key 版的请求都带用户的 Key */
+export type RequestMode = "anonymous" | "own_key";
+
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
@@ -209,11 +212,14 @@ export interface Settings {
   proxyPassword: string | null;
   /** 工坊接口语言：schinese / tchinese / english / japanese … */
   workshopLanguage: string;
-  /** Steam Web API Key（32 位十六进制）；配了就优先用官方接口取工坊信息 */
+  /** Steam Web API Key（32 位十六进制）；只在「自带 Key」模式下使用 */
   steamApiKey: string | null;
+  /** 请求模式（后端值为 anonymous / own_key；空串表示老配置还没迁移） */
+  requestMode: RequestMode;
+  /** 是否已经完成首启模式选择；全新安装为 false，老配置迁移后为 true */
+  firstRunDone: boolean;
   /**
-   * 工坊浏览中转地址（Cloudflare Worker）。空串 = 直连 Steam（要 steamApiKey）；
-   * 填了就让 Worker 带 key 去查，客户端不再接触 key。
+   * 工坊浏览中转地址（Cloudflare Worker）。UI 已不暴露；匿名模式固定用内置中转。
    */
   workshopRelay: string;
   /** 标签显示语言：zh / en */
@@ -1639,7 +1645,14 @@ export type ViewKey = "home" | "library" | "workshop" | "downloads" | "toolbox" 
  * 值就是设置页里对应元素的 id 后缀（拼成 `set-<anchor>`），两边改名要一起改。
  * 只收**真的会被别的页面指过去**的那几项，不是设置页的目录——列全了没人维护。
  */
-export type SettingsAnchor = "game-dir" | "library" | "proxy" | "steam-key" | "relay";
+export type SettingsAnchor =
+  | "game-dir"
+  | "library"
+  | "proxy"
+  | "api-mode"
+  | "request-mode"
+  | "steam-key"
+  | "relay";
 export type FilterKey = "all" | "enabled" | "disabled";
 export type SortKey = "default" | "priority" | "title" | "size" | "recent";
 
@@ -1909,6 +1922,10 @@ export interface BrowsePage {
  * 表示直连（漏填和「故意直连」长得一模一样，混在一起容易掉进必须自备 key 的状态）。
  */
 export const DEFAULT_WORKSHOP_RELAY = "https://queryfile.l4d2game.workers.dev";
+
+/** 请求模式的两个取值，和 Rust 端 `settings::REQUEST_MODE_*` 一致 */
+export const REQUEST_MODE_ANONYMOUS: RequestMode = "anonymous";
+export const REQUEST_MODE_OWN_KEY: RequestMode = "own_key";
 
 /**
  * 「直连 Steam」的显式取值，和 Rust 端 `settings::WORKSHOP_RELAY_DIRECT` 一致。

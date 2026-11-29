@@ -63,6 +63,7 @@ import type {
   ServerInfo,
   ServerBlockRule,
   Settings,
+  RequestMode,
   SprayResult,
   SprayPlan,
   SprayStageResult,
@@ -332,6 +333,10 @@ const COMMAND_ZH: Record<string, string> = {
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
   proxy_auth_set: "设置代理账号",
+  request_mode_set: "设置请求模式",
+  steam_key_set: "保存 Steam Key",
+  steam_key_verify: "验证 Steam Key",
+  workshop_relay_set: "设置工坊中转",
   server_connect: "连接服务器",
   server_detail: "查询服务器详情",
   server_favorite_toggle: "收藏服务器",
@@ -373,6 +378,8 @@ const ARG_ZH: Record<string, string> = {
   proxy: "代理",
   input: "输入",
   key: "键",
+  requestMode: "请求模式",
+  firstRunDone: "已完成首启引导",
   level: "级别",
   limit: "条数",
   threads: "线程数",
@@ -1698,7 +1705,13 @@ export const api = {
   setProxy: (proxy: string) =>
     call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
 
-  /** 保存 Steam Web API Key（空串 = 清除，之后走匿名接口） */
+  /** 选择请求模式；返回整份新设置，一次同步所有相关字段 */
+  setRequestMode: (mode: RequestMode, key: string | null) =>
+    call<Settings>("request_mode_set", { mode, key }, () =>
+      mockApi.setRequestMode(mode, key),
+    ),
+
+  /** 保存 Steam Web API Key（空串 = 清除，当前模式自动切回匿名） */
   setSteamKey: (key: string) =>
     call<boolean>("steam_key_set", { key }, () => mockApi.setSteamKey(key)),
 

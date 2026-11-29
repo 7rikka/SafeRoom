@@ -16,8 +16,9 @@ import type {
   Settings,
   SortKey,
   ToggleReport,
+  RequestMode,
 } from "@/types";
-import { DEFAULT_WORKSHOP_RELAY } from "@/types";
+import { DEFAULT_WORKSHOP_RELAY, REQUEST_MODE_ANONYMOUS } from "@/types";
 import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
 
@@ -64,8 +65,12 @@ const serverViaProxy = ref(true);
 /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
 const launchOptions = ref("");
 const proxy = ref<string | null>(null);
-/** Steam Web API Key：配了就优先用官方接口取工坊信息（明文存在 settings.json） */
+/** Steam Web API Key：只在「自带 Key」模式下使用（明文存在 settings.json） */
 const steamApiKey = ref<string | null>(null);
+/** 请求模式：匿名走中转/匿名接口，自带 Key 模式所有有 Key 版的请求都带它 */
+const requestMode = ref<RequestMode>(REQUEST_MODE_ANONYMOUS);
+/** 是否已经完成首次启动的模式选择（老配置迁移后为 true） */
+const firstRunDone = ref(false);
 /** 工坊浏览中转地址（Cloudflare Worker）：空串表示直连 Steam */
 const workshopRelay = ref(DEFAULT_WORKSHOP_RELAY);
 /** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
@@ -263,6 +268,9 @@ export function useLibrary() {
     serverRegion.value = next.serverRegion ?? "asia";
     serverPageSize.value = next.serverPageSize ?? 200;
     startView.value = next.startView ?? "home";
+    // 后端可能回空串（老配置还没迁移），界面一律按匿名处理
+    requestMode.value = next.requestMode || REQUEST_MODE_ANONYMOUS;
+    firstRunDone.value = !!next.firstRunDone;
   }
 
   /** 库的增删改只返回 libraries/activeId，其余配置沿用当前值 */
@@ -340,6 +348,8 @@ export function useLibrary() {
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxy.value = boot.settings.proxy ?? null;
       steamApiKey.value = boot.settings.steamApiKey ?? null;
+      requestMode.value = boot.settings.requestMode || REQUEST_MODE_ANONYMOUS;
+      firstRunDone.value = !!boot.settings.firstRunDone;
       workshopRelay.value = boot.settings.workshopRelay ?? "";
       proxyUsername.value = boot.settings.proxyUsername ?? null;
       proxyPassword.value = boot.settings.proxyPassword ?? null;
@@ -1087,14 +1097,36 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 选择请求模式；后端返回整份配置，一次同步 Key / 模式 / 首启标记。
+   * 首启弹窗与设置页共用，模式切换本身不联网验 Key（那是「验证密钥」的事）。
+   */
+  async function setRequestMode(mode: RequestMode, key: string | null) {
+    try {
+      const fresh = await api.setRequestMode(mode, key);
+      applySettings(fresh);
+      steamApiKey.value = fresh.steamApiKey ?? null;
+      toast.success(
+        mode === REQUEST_MODE_ANONYMOUS
+          ? "已切到匿名模式，工坊与服务器走内置中转"
+          : "已切到自带 Key 模式，相关请求都会带上这把 Key",
+      );
+      return fresh;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   /** 保存 / 清除 Steam Web API Key；只回传「有没有配」，key 本身不回显到日志 */
   async function setSteamKey(key: string) {
     try {
       const configured = await api.setSteamKey(key);
       const fresh = await api.settings();
+      // 清空 Key 时后端会把模式切回匿名，这里一起同步，别让界面停在旧模式
+      applySettings(fresh);
       steamApiKey.value = fresh.steamApiKey ?? null;
-      if (settingsRef.value) settingsRef.value = fresh;
-      toast.success(configured ? "Steam Key 已保存，优先使用官方接口" : "已清除 Steam Key");
+      toast.success(configured ? "Steam Key 已保存，相关请求都会带上它" : "已清除 Steam Key，切回匿名模式");
       return configured;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1107,7 +1139,10 @@ export function useLibrary() {
     return api.verifySteamKey(key);
   }
 
-  /** 保存 / 清除工坊浏览中转地址（空串 = 直连 Steam） */
+  /**
+   * 保存 / 清除工坊浏览中转地址。
+   * @deprecated 请求模式已统一到「匿名 / 自带 Key」，中转地址不再单独暴露；仅兼容旧调用。
+   */
   async function setWorkshopRelay(value: string) {
     try {
       const saved = await api.setWorkshopRelay(value.trim());
@@ -1561,6 +1596,9 @@ export function useLibrary() {
     setServerViaProxy,
     proxy,
     steamApiKey,
+    requestMode,
+    firstRunDone,
+    setRequestMode,
     workshopRelay,
     setWorkshopRelay,
     proxyUsername,
