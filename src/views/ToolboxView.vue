@@ -2556,6 +2556,87 @@ const serverBusy = ref(false);
 const serverError = ref<string | null>(null);
 const manualAddr = ref("");
 
+/* ---------- 上次拉到的列表 ---------- */
+
+/**
+ * 服务器列表落一份本地缓存，进页面先把表铺出来。
+ *
+ * 中转拉一次要十几秒，冷启动时页面是一片空白（只剩「搜索中…」），「已屏蔽 / 黑名单」
+ * 这些按列表推出来的页签更是空的。缓存之后：一进页面就有表，「全部」是上次那批服，
+ * 「已屏蔽」按当前规则重算命中，「黑名单」把名单完整列出来，不依赖这次搜没搜。
+ *
+ * 只是缓存，不是真数据：解析失败、配额满、字段缺失都当「没有缓存」，绝不让它挡住搜索。
+ */
+const SERVER_CACHE_KEY = "saferoom.servers.last";
+/** 结构变了就换版本号，旧缓存自动作废（宁可重搜一次，也别拿老字段去渲染） */
+const SERVER_CACHE_VER = 2;
+/** 这份列表是什么时候真的从网络拿到的；null = 没有缓存或从没成功过 */
+const serverCacheAt = ref<number | null>(null);
+
+interface ServerCacheFile {
+  ver: number;
+  savedAt: number;
+  region: string;
+  list: ServerInfo[];
+}
+
+function loadServerCache(): ServerCacheFile | null {
+  try {
+    const raw = localStorage.getItem(SERVER_CACHE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as ServerCacheFile;
+    if (data?.ver !== SERVER_CACHE_VER || !Array.isArray(data.list) || !data.list.length) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+/** 这批数据是不是刚从网络拿的：落盘时据此决定要不要更新「上次获取」时间 */
+let cacheFresh = false;
+let cacheTimer: number | undefined;
+
+function persistServerCache() {
+  cacheTimer = undefined;
+  if (!servers.value.length) return;
+  if (cacheFresh) {
+    serverCacheAt.value = Date.now();
+    cacheFresh = false;
+  }
+  const payload: ServerCacheFile = {
+    ver: SERVER_CACHE_VER,
+    savedAt: serverCacheAt.value ?? Date.now(),
+    region: region.value,
+    // 列表已经带着 `blockedBy`（页签归属），缓存下来才能离线也分得清三档
+    list: servers.value,
+  };
+  try {
+    localStorage.setItem(SERVER_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // 配额满（选了「不分页」一次上万台）就放弃缓存，下次进页面重新搜一遍，别让缓存把功能拖挂
+  }
+}
+
+// 列表任何变化都落盘，但合并成一次：整页刷新 / 单条刷新会连着改很多行
+watch(servers, () => {
+  if (cacheTimer) window.clearTimeout(cacheTimer);
+  cacheTimer = window.setTimeout(persistServerCache, 900);
+});
+
+/** 网络刚回来的那一批：落盘时把「上次获取」时间刷成现在 */
+function markCacheFresh() {
+  cacheFresh = true;
+}
+
+/** 上次获取时间的展示文案（本地时区，年月日 + 时分） */
+const cacheStamp = computed(() => {
+  const at = serverCacheAt.value;
+  if (!at) return "";
+  const d = new Date(at);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+});
+
 /* 区域存在设置里（设置页那一项就是同一份值）。这里双向：设置变了同步过来，
    在工具箱里换区也静默存回去——下次启动还是你上次看的那个区。 */
 watch(
@@ -2612,6 +2693,7 @@ async function browseServers() {
   serverError.value = null;
   try {
     servers.value = await api.browseServers(region.value);
+    markCacheFresh();
     // 新搜出来的列表自带「有没有响应」的信息，上一轮的沉底名单作废
     deadAddrs.value = new Set();
     shownRows.value = pageSize.value;
@@ -2745,6 +2827,28 @@ function isBlacklisted(server: ServerInfo): boolean {
   return blackAddrs.value.has(addr) || blackAddrs.value.has(ipOf(addr));
 }
 
+/** 只有地址、没有任何实测数据的占位行：收藏/黑名单里还没探过、也不在列表里的那几条 */
+function placeholderServer(addr: string): ServerInfo {
+  return {
+    addr,
+    name: "（未响应）",
+    map: "",
+    game: "",
+    players: 0,
+    maxPlayers: 0,
+    bots: 0,
+    pingMs: 0,
+    vac: false,
+    password: false,
+    version: "",
+    dedicated: "",
+    os: "",
+    keywords: null,
+    pinged: false,
+    online: false,
+  };
+}
+
 const shieldedRows = computed(() =>
   servers.value.filter((s) => {
     if (!s.blockedBy || s.blockedBy.kind === "black") return false;
@@ -2752,9 +2856,38 @@ const shieldedRows = computed(() =>
     return !isBlacklisted(s);
   }),
 );
-const blackRows = computed(() =>
-  servers.value.filter((s) => s.blockedBy?.kind === "black" || isBlacklisted(s)),
-);
+
+/**
+ * 黑名单行 = 列表里命中的 + 名单里没命中的。
+ *
+ * 只从 `servers` 里筛的话，页签等于「这次搜到的黑名单」，没搜到 / 早已下线的那些就
+ * 凭空消失了——名单是真的，列表只是缓存。所以命中列表的先按原样出，剩下的按名单
+ * 补占位行（能直连、能移出），页签才等于「我拉黑过谁」。
+ */
+const blackRows = computed(() => {
+  const out: ServerInfo[] = [];
+  const seen = new Set<string>();
+  const remember = (s: ServerInfo) => {
+    const addr = s.addr.trim().toLowerCase();
+    seen.add(addr);
+    seen.add(ipOf(addr));
+  };
+  for (const s of servers.value) {
+    if (s.blockedBy?.kind === "black" || isBlacklisted(s)) {
+      out.push(s);
+      remember(s);
+    }
+  }
+  for (const raw of settings.value?.serverBlacklist ?? []) {
+    const addr = raw.trim();
+    const key = addr.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    out.push(placeholderServer(addr));
+    seen.add(key);
+    seen.add(ipOf(key));
+  }
+  return out;
+});
 const freeRows = computed(() => servers.value.filter((s) => !s.blockedBy));
 
 /** 页签上的数字 */
@@ -2766,27 +2899,7 @@ function serverRows(): ServerInfo[] {
   if (serverTab.value === "shielded") return shieldedRows.value;
   if (serverTab.value === "black") return blackRows.value;
   if (serverTab.value === "all") return freeRows.value;
-  return favorites.value.map(
-    (addr) =>
-      servers.value.find((s) => s.addr === addr) ?? {
-        addr,
-        name: "（未响应）",
-        map: "",
-        game: "",
-        players: 0,
-        maxPlayers: 0,
-        bots: 0,
-        pingMs: 0,
-        vac: false,
-        password: false,
-        version: "",
-        dedicated: "",
-        os: "",
-        keywords: null,
-        pinged: false,
-        online: false,
-      },
-  );
+  return favorites.value.map((addr) => servers.value.find((s) => s.addr === addr) ?? placeholderServer(addr));
 }
 
 const rows = computed(serverRows);
@@ -3073,7 +3186,13 @@ function isDeadRow(s: ServerInfo): boolean {
  * 只在合集内保持原来的先后。
  */
 const visibleRows = computed(() => {
-  const list = rows.value.filter(matchesFilter);
+  /*
+   * 收藏 / 黑名单是「我存下来的那份名单」，不吃实时筛选。
+   * 这两档里本来就有没探测到的条目（ping 为 0），一开「≤50ms」整片消失，
+   * 看着就像名单丢了；要筛的是「这次搜到了什么」，在「全部 / 已屏蔽」里筛。
+   */
+  const personal = serverTab.value === "fav" || serverTab.value === "black";
+  const list = personal ? rows.value : rows.value.filter(matchesFilter);
   const alive: ServerInfo[] = [];
   const gone: ServerInfo[] = [];
   for (const s of list) (isDeadRow(s) ? gone : alive).push(s);
@@ -3164,6 +3283,7 @@ async function refreshRows(opts: { quiet?: boolean } = {}) {
     });
     deadAddrs.value = dead;
     servers.value = remark(merged, blocks.value);
+    markCacheFresh();
     flashRows(new Set(fresh.filter((s) => s.pingMs > 0).map((s) => s.addr)));
     const secs = (performance.now() - started) / 1000;
     const alive = fresh.filter((s) => s.pingMs > 0).length;
@@ -3267,6 +3387,30 @@ const blocks = computed<ServerBlockRule[]>(() =>
   (settings.value?.serverBlocks ?? []).filter((rule) => rule.kind !== "black"),
 );
 const blockedCount = computed(() => blocks.value.filter((r) => r.enabled).length);
+
+/**
+ * 进页面先把上次的列表铺出来——不等中转、也不等设置加载完。
+ *
+ * 规则可能已经改过，所以铺完还要按当前规则重算一遍归属：
+ * 设置到得早就现在算，到得晚就等 `settings` 那个 watcher 补算（缓存里那版是上次的判定，
+ * 顶一会儿没关系，不能因为规则没读出来就把「已屏蔽」全清空）。
+ */
+function restoreServerCache() {
+  const cached = loadServerCache();
+  if (!cached || servers.value.length) return;
+  serverCacheAt.value = cached.savedAt;
+  servers.value = settings.value ? remark(cached.list, blocks.value) : cached.list;
+}
+onMounted(restoreServerCache);
+
+/* 启动时设置是异步读的：读到之后按最新规则/黑名单重算一遍，缓存里那版判定只是垫场 */
+watch(
+  () => settings.value,
+  (next, prev) => {
+    if (next && !prev && servers.value.length) servers.value = remark(servers.value, blocks.value);
+  },
+  { immediate: true },
+);
 
 /** 保存整份规则；成功后按新规则重搜一次，让列表立刻符合规则 */
 async function saveBlocks(next: ServerBlockRule[]) {
@@ -5055,9 +5199,14 @@ function copyXhairAutoexec() {
             已获取 {{ servers.length }} 台服务器<template v-if="shieldedCount || blackCount">
               （已屏蔽 {{ shieldedCount }} · 黑名单 {{ blackCount }}）</template>
           </span>
+          <!-- 列表可能是上次留下的：把「这批数据什么时候拿的」写出来，别让人拿几小时前的
+               人数当现在的，也提醒一句还能刷新 -->
+          <span v-if="cacheStamp" class="cache-stamp" :title="`上次从网络获取：${cacheStamp}；要更新就点「刷新」`">
+            上次获取 {{ cacheStamp }}
+          </span>
         </div>
 
-        <div v-if="servers.length" class="filters">
+        <div v-if="servers.length || rows.length" class="filters">
           <Icon name="filter" :size="13" class="filter-mark" />
           <select v-model="filterMap" class="input f-map" title="按地图筛选（官方 / 第三方分组）">
             <option value="">全部地图</option>
@@ -5140,7 +5289,7 @@ function copyXhairAutoexec() {
 
         <div v-else-if="serverTab === 'shielded' && !shieldedRows.length" class="empty-mini">
           <Icon name="shield" :size="22" />
-          <p>本次搜索没有被规则挡住的服务器</p>
+          <p>当前列表里没有命中屏蔽规则的服务器</p>
           <span class="faint">
             这个列表完全由规则推出来：被地址 / 服务器名 / 地图规则命中的服务器
             会自动出现在这里，并从「全部」里消失
@@ -5173,7 +5322,8 @@ function copyXhairAutoexec() {
           <button class="btn btn-ghost btn-sm" @click="clearFilters">清除筛选</button>
         </div>
 
-        <div v-if="visibleRows.length" class="server-table">
+        <!-- 表格常驻：正在搜索 / 列表还没铺开时也把表头先立起来，别让人对着一片空白等 -->
+        <div v-if="visibleRows.length || serverBusy" class="server-table">
           <div class="server-head">
             <span class="fav-col" />
             <button
@@ -5299,6 +5449,11 @@ function copyXhairAutoexec() {
                 <Icon name="play" :size="13" /> 进服
               </button>
             </div>
+          </div>
+          <!-- 表头已经立起来了，行还没到：给一行占位，别让空表看着像坏了 -->
+          <div v-if="!pageRows.length" class="server-loading">
+            <Icon name="refresh" :size="14" class="spin" />
+            正在获取服务器列表…
           </div>
         </div>
 
@@ -6917,6 +7072,21 @@ function copyXhairAutoexec() {
   font-variant-numeric: tabular-nums;
 }
 
+/* 「上次获取」：列表可能是缓存留下的，把时间写在条数后面，别让人拿旧数据当现在 */
+.cache-stamp {
+  align-self: center;
+  font-size: 11px;
+  color: var(--text-3);
+  opacity: 0.85;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cache-stamp::before {
+  content: "·";
+  margin-right: 5px;
+}
+
 /* 筛选行：和上面的「直接查某台」错开一档，靠左对齐做成一排，窄窗口自动换行 */
 .filters {
   display: flex;
@@ -7020,6 +7190,17 @@ function copyXhairAutoexec() {
   overscroll-behavior: contain;
   /* 滚动条出现/消失时列宽不跳 */
   scrollbar-gutter: stable;
+}
+
+/* 表头立起来了、行还在路上：一条占位提示，空表不至于看着像坏了 */
+.server-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 72px;
+  font-size: 12px;
+  color: var(--text-3);
 }
 
 /* 表格底栏：总数 / 已显示多少 / 续显按钮。左边淡字是说明，右边才是操作 */
