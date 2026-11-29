@@ -2727,6 +2727,11 @@ export const mockApi = {
     return path;
   },
 
+  async saveText(path: string): Promise<string> {
+    await delay(120);
+    return path;
+  },
+
   async probeNetwork(): Promise<ProbeResult> {
     await delay(600);
     return {

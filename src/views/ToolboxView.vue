@@ -3607,6 +3607,46 @@ async function unblacklistServer(server: ServerInfo) {
   }
 }
 
+/**
+ * 导出黑名单：给第三方防火墙 / 黑名单工具吃的 JSON。
+ *
+ * 外壳（`ver` / `tag` / `data`）和每条里的 `tmp_field_sel` 是对方定的字段名，
+ * 照抄别改；`id` 只是行号，`memo` 我们没这个数据，留空串。
+ *
+ * 导的是**整份**黑名单（`settings.serverBlacklist`），不是本次搜索命中的那几台——
+ * 重启或者没搜索的时候页签里看不见它们，但那份数据仍然要能导出去。
+ */
+async function exportBlacklist() {
+  const list = (settings.value?.serverBlacklist ?? []).map((a) => a.trim()).filter(Boolean);
+  if (!list.length) {
+    toast.info("黑名单是空的，没有可导出的地址");
+    return;
+  }
+  const payload = {
+    ver: "6.0",
+    tag: "ipblacklist",
+    data: list.map((raddr, i) => ({
+      id: i + 1,
+      tmp_field_sel: true,
+      raddr,
+      memo: "",
+    })),
+  };
+  try {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const target = await save({
+      title: "导出黑名单",
+      defaultPath: "ipblacklist.json",
+      filters: [{ name: "JSON", extensions: ["json"] }],
+    });
+    if (!target) return;
+    await api.saveText(target, JSON.stringify(payload, null, 2));
+    toast.success(`已导出 ${list.length} 条黑名单 → ${target}`);
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
 /* ===================== 自定义准星 ===================== */
 
 /**
@@ -5261,6 +5301,20 @@ function copyXhairAutoexec() {
               @click="blockOpen = true"
             >
               <Icon name="shield" :size="12" /> 规则 {{ blockedCount || "" }}
+            </button>
+            <!-- 只跟「黑名单」页签走：导出的是那份持久名单，跟本次搜到几台无关 -->
+            <button
+              v-if="serverTab === 'black'"
+              class="f-refresh"
+              :disabled="!blackAddrs.size"
+              :title="
+                blackAddrs.size
+                  ? `把 ${blackAddrs.size} 条黑名单导出成 JSON（ver 6.0 / tag ipblacklist）`
+                  : '黑名单是空的，没有可导出的地址'
+              "
+              @click="exportBlacklist"
+            >
+              <Icon name="download" :size="12" /> 导出
             </button>
             <button
               class="f-refresh"

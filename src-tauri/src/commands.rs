@@ -4030,6 +4030,31 @@ pub fn save_image(path: String, data: Vec<u8>) -> AppResult<String> {
     Ok(path)
 }
 
+/// 把前端拼好的文本写到用户选的路径（黑名单导出的 JSON 走这条）。
+///
+/// 和 `save_image` 同一套约束：路径来自系统保存对话框，但命令前端随时能调，
+/// 所以只放行文本后缀，别让它变成「往任意位置写任意内容」的后门。
+#[tauri::command]
+pub fn save_text(path: String, content: String) -> AppResult<String> {
+    let target = std::path::PathBuf::from(&path);
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(ext.as_str(), "json" | "txt" | "cfg" | "vdf" | "ini" | "csv") {
+        return Err(AppError::other(
+            "只能保存为文本文件（json / txt / cfg / vdf / ini / csv）",
+        ));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&target, content)?;
+    logs::info("cmd", format!("文本已导出：{}", target.display()));
+    Ok(path)
+}
+
 /* ---------------- 调试：所有缓存 ---------------- */
 
 /// 「全部缓存」面板里的一行。

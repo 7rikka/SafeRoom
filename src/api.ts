@@ -1819,6 +1819,10 @@ export const api = {
   saveImageBytes: (path: string, bytes: number[]) =>
     call<string>("save_image", { path, data: bytes }, () => mockApi.saveImageBytes(path)),
 
+  /** 把文本（黑名单导出的 JSON）写到用户选的路径，返回该路径 */
+  saveText: (path: string, content: string) =>
+    call<string>("save_text", { path, content }, () => mockApi.saveText(path)),
+
   /** 程序里所有落盘缓存 / 状态的现状（调试窗口「全部缓存」） */
   debugCaches: () => call<CacheReport>("debug_caches", undefined, () => mockApi.debugCaches()),
 
