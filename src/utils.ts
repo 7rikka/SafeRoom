@@ -173,3 +173,104 @@ export function uiZoom(): number {
   const z = Number.parseFloat(getComputedStyle(document.documentElement).zoom);
   return Number.isFinite(z) && z > 0 ? z : 1;
 }
+
+/** KeyValues 的一层：值要么是字符串，要么又是一层（addoninfo 的 `"AddonInfo" { … }`）。 */
+export type KvNode = { [key: string]: string | KvNode };
+
+/**
+ * 解析 Source 的 KeyValues 文本（`addoninfo.txt` 就是这个格式）。
+ *
+ * 只为「读给人看」服务，所以不做严格校验：重复键后者覆盖前者，裸值（`550`、`1`）
+ * 也保持字符串——转成数字再显示，跟原文就对不上了。注释只认 `//`（到行尾），
+ * KeyValues 没有块注释。
+ */
+export function parseKeyValues(src: string): KvNode | null {
+  const tokens: string[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "{" || ch === "}") {
+      tokens.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      let text = "";
+      while (j < src.length && src[j] !== '"') {
+        // `\"` / `\\` 是转义，别的反斜杠原样留着（Windows 路径里一堆）
+        if (src[j] === "\\" && (src[j + 1] === '"' || src[j + 1] === "\\")) {
+          text += src[j + 1];
+          j += 2;
+          continue;
+        }
+        text += src[j];
+        j += 1;
+      }
+      tokens.push(text);
+      i = j + 1;
+      continue;
+    }
+    let j = i;
+    while (j < src.length && !/[\s{}"]/.test(src[j])) j += 1;
+    tokens.push(src.slice(i, j));
+    i = j;
+  }
+  if (!tokens.length) return null;
+
+  let p = 0;
+  const block = (): KvNode => {
+    const node: KvNode = {};
+    while (p < tokens.length) {
+      const key = tokens[p];
+      p += 1;
+      if (key === "}") return node;
+      if (key === "{") continue;
+      const next = tokens[p];
+      if (next === "{") {
+        p += 1;
+        node[key] = block();
+        continue;
+      }
+      // 没有值的裸键（块尾多写一行之类）不算一条
+      if (next === undefined || next === "}") continue;
+      p += 1;
+      node[key] = next;
+    }
+    return node;
+  };
+  const root = block();
+  return Object.keys(root).length ? root : null;
+}
+
+/**
+ * 把 KeyValues 摊平成表格行。
+ *
+ * addoninfo 惯常只有一层壳（`"AddonInfo" { … }`），壳名不带信息，剥掉；
+ * 真出现嵌套时把父键拼进标签（`a / b`），不然两层的同名键会看着一模一样。
+ */
+export function flattenKeyValues(node: KvNode): Array<{ label: string; value: string }> {
+  const keys = Object.keys(node);
+  if (keys.length === 1) {
+    const only = node[keys[0]];
+    if (typeof only !== "string") return flattenKeyValues(only);
+  }
+  const rows: Array<{ label: string; value: string }> = [];
+  const walk = (obj: KvNode, prefix: string) => {
+    for (const [key, val] of Object.entries(obj)) {
+      const label = prefix ? `${prefix} / ${key}` : key;
+      if (typeof val === "string") rows.push({ label, value: val });
+      else walk(val, label);
+    }
+  };
+  walk(node, "");
+  return rows;
+}

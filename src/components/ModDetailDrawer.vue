@@ -13,10 +13,12 @@ import type { ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
 import {
   basename,
   copyText,
+  flattenKeyValues,
   formatBytes,
   formatDate,
   formatRelative,
   hueOf,
+  parseKeyValues,
   vpkVersionBase,
   vpkVersionNo,
 } from "@/utils";
@@ -406,6 +408,25 @@ const compression = computed(() => {
 /** 展示方式：表格（好读）/ JSON（原样，方便复制反馈） */
 const fieldView = ref<"table" | "json">("table");
 
+/**
+ * `addoninfo.txt` 的三种看法：原文 / 解析成 JSON / 摊成表格。
+ *
+ * 它是 Source 的 KeyValues 文本，不是 JSON，所以「表格」得先解析一遍；
+ * 老 VPK 里格式写得再乱（制表符、注释、没引号的数字）也能读，解析不了就只剩原文。
+ */
+const addonView = ref<"raw" | "json" | "table">("table");
+
+const addonObj = computed(() => {
+  const raw = detail.value?.addonInfoRaw;
+  return raw ? parseKeyValues(raw) : null;
+});
+
+const addonJson = computed(() =>
+  addonObj.value ? JSON.stringify(addonObj.value, null, 2) : "",
+);
+
+const addonRows = computed(() => (addonObj.value ? flattenKeyValues(addonObj.value) : []));
+
 /** 解析 meta.json 原文；手改坏了解析不了，就只剩 JSON 视图可看 */
 const metaObj = computed<Record<string, unknown> | null>(() => {
   const raw = metaRaw.value;
@@ -492,6 +513,15 @@ const rawJson = computed(() => {
 async function copyJson() {
   if (await copyText(rawJson.value)) toast.success("已复制 meta.json 原文");
   else toast.error("复制失败，可以手动选中 JSON 复制");
+}
+
+/** 复制跟着视图走：JSON 视图给解析后的 JSON，原文/表格给文件原文 */
+async function copyAddon() {
+  const view = addonView.value;
+  const text = view === "json" ? addonJson.value : (detail.value?.addonInfoRaw ?? "");
+  const what = view === "json" ? "addoninfo JSON" : "addoninfo.txt 原文";
+  if (await copyText(text)) toast.success(`已复制 ${what}`);
+  else toast.error("复制失败，可以手动选中这段文字复制");
 }
 
 async function load() {
@@ -617,6 +647,9 @@ watch(
   () => props.mod.fileName,
   () => {
     editing.value = false;
+    // 两块都回表格：换了条目，上一块停在哪一屏对这条没有意义
+    fieldView.value = "table";
+    addonView.value = "table";
     void load();
   },
 );
@@ -984,6 +1017,63 @@ watch(
               </p>
             </section>
 
+            <!--
+              addoninfo.txt：vpk 里那份 KeyValues 原文。和下面的 meta.json 是两回事
+              （那份是我们自己写的缓存），所以单独一块，原文 / JSON / 表格三种看法。
+            -->
+            <section v-if="detail?.addonInfoRaw" class="block">
+              <div class="block-head">
+                <h4>
+                  附加信息
+                  <span class="src-tag">addoninfo.txt</span>
+                </h4>
+                <div class="field-switch">
+                  <button
+                    class="mini-btn"
+                    :class="{ on: addonView === 'raw' }"
+                    @click="addonView = 'raw'"
+                  >
+                    原文
+                  </button>
+                  <button
+                    class="mini-btn"
+                    :class="{ on: addonView === 'json' }"
+                    @click="addonView = 'json'"
+                  >
+                    JSON
+                  </button>
+                  <button
+                    class="mini-btn"
+                    :class="{ on: addonView === 'table' }"
+                    @click="addonView = 'table'"
+                  >
+                    表格
+                  </button>
+                  <button
+                    class="mini-btn"
+                    :title="addonView === 'json' ? '复制 addoninfo JSON' : '复制 addoninfo.txt 原文'"
+                    @click="copyAddon"
+                  >
+                    <Icon name="file" :size="12" />
+                    复制
+                  </button>
+                </div>
+              </div>
+
+              <pre v-if="addonView === 'raw'" class="json mono">{{ detail.addonInfoRaw }}</pre>
+              <pre v-else-if="addonView === 'json'" class="json mono">{{ addonJson }}</pre>
+              <div v-else-if="addonRows.length" class="fields">
+                <dl class="field-list">
+                  <div v-for="row in addonRows" :key="row.label">
+                    <dt class="mono">{{ row.label }}</dt>
+                    <dd :title="row.value">{{ row.value || "—" }}</dd>
+                  </div>
+                </dl>
+              </div>
+              <!-- 解析失败（格式坏得太离谱）：退回原文，别给个空表格 -->
+              <pre v-else class="json mono">{{ detail.addonInfoRaw }}</pre>
+            </section>
+
             <section class="block">
               <div class="block-head">
                 <h4>
@@ -1028,11 +1118,6 @@ watch(
                 （平铺在库根的 MOD 共用库级记录），没有可摊开的字段。
               </p>
             </section>
-
-            <details v-if="detail?.addonInfoRaw" class="raw">
-              <summary>addoninfo.txt 原文</summary>
-              <pre class="mono">{{ detail.addonInfoRaw }}</pre>
-            </details>
           </div>
         </div>
 
@@ -1550,7 +1635,9 @@ dd {
   line-height: 1.6;
   color: var(--text-2);
   white-space: pre-wrap;
-  word-break: break-all;
+  /* break-all 连词中间也断（addonSteamGroupNam / e），有空格/tab 就优先断那里；
+     anywhere 保证真超长的 URL、base64 还是能被塞进这一列 */
+  overflow-wrap: anywhere;
 }
 
 .mini-btn:disabled {
@@ -1899,39 +1986,6 @@ dd {
 
 .file-bar .mini-btn:first-of-type {
   margin-left: auto;
-}
-
-.raw {
-  margin-top: 18px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--fill-soft);
-  overflow: hidden;
-}
-
-.raw summary {
-  padding: 9px 12px;
-  font-size: 11.5px;
-  color: var(--text-2);
-  cursor: pointer;
-  list-style: none;
-}
-
-.raw summary::-webkit-details-marker {
-  display: none;
-}
-
-.raw pre {
-  margin: 0;
-  padding: 0 12px 12px;
-  font-size: 10.5px;
-  line-height: 1.6;
-  color: var(--text-3);
-  white-space: pre-wrap;
-  word-break: break-all;
-  max-height: 220px;
-  overflow: auto;
-  user-select: text;
 }
 
 .actions {
