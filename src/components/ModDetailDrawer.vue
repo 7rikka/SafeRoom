@@ -9,7 +9,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { motionAllowed } from "@/composables/useMotion";
 import { IMPORT_TAG, translateTag } from "@/tags";
-import type { ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
+import type { MapCampaign, ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
 import {
   basename,
   copyText,
@@ -426,6 +426,39 @@ const addonJson = computed(() =>
 );
 
 const addonRows = computed(() => (addonObj.value ? flattenKeyValues(addonObj.value) : []));
+
+/**
+ * 地图信息：后端从包里的 `missions/*.txt` 读出战役标题、关卡表和支持的模式。
+ *
+ * 不是地图包时 `detail.mapInfo` 是 null，整块不出现。合集的分卷各自只带一两关，
+ * 所以关卡表里会标出「这一关的 bsp 不在本包」。
+ */
+const mapInfo = computed(() => detail.value?.mapInfo ?? null);
+
+const MODE_LABELS: Record<string, string> = {
+  coop: "战役",
+  versus: "对抗",
+  survival: "生存",
+  scavenge: "清道夫",
+  realism: "写实",
+  versus_survival: "对抗生存",
+};
+
+/** 认不出来的模式原样显示（模组自己起的名字） */
+function modeLabel(key: string): string {
+  return MODE_LABELS[key.toLowerCase()] ?? key;
+}
+
+/** 这个包缺了几关（合集分卷常见） */
+function missingChapters(c: MapCampaign): number {
+  return c.chapters.filter((ch) => !ch.inVpk).length;
+}
+
+async function copyBuild(map: string) {
+  const cmd = `map ${map}`;
+  if (await copyText(cmd)) toast.success(`已复制建图代码 ${cmd}`);
+  else toast.error("复制失败，可以手动选中这段文字复制");
+}
 
 /** 解析 meta.json 原文；手改坏了解析不了，就只剩 JSON 视图可看 */
 const metaObj = computed<Record<string, unknown> | null>(() => {
@@ -1015,6 +1048,72 @@ watch(
                 按整份 VPK 内容算出并写进 MOD 自己的
                 <span class="mono">meta.json</span>；文件被重新下载或手动替换后，旧值自动失效。
               </p>
+            </section>
+
+            <!--
+              地图包：战役标题 / 建图代码 / 支持的模式 / 关卡表，全从包里的
+              missions/*.txt 读（没有战役文件就退回 maps/ 里的 bsp 名单）。
+            -->
+            <section v-if="mapInfo" class="block">
+              <div class="block-head">
+                <h4>
+                  地图信息
+                  <span class="src-tag">{{ mapInfo.hasMission ? "missions/*.txt" : "maps/*.bsp" }}</span>
+                </h4>
+              </div>
+
+              <div v-for="(c, i) in mapInfo.campaigns" :key="c.file || `no-mission-${i}`" class="map-campaign">
+                <div v-if="c.title || c.name" class="map-head">
+                  <span class="map-name" :title="c.title || c.name">{{ c.title || c.name }}</span>
+                  <span class="chip">{{ c.chapters.length }} 关</span>
+                </div>
+
+                <!-- 建图代码：复制进控制台就能开这一关 -->
+                <div v-if="c.startMap" class="map-build">
+                  <span class="map-label">建图代码</span>
+                  <code class="mono">map {{ c.startMap }}</code>
+                  <button class="mini-btn" :title="`复制 map ${c.startMap}`" @click="copyBuild(c.startMap)">
+                    <Icon name="copy" :size="11" /> 复制
+                  </button>
+                </div>
+
+                <div v-if="c.modes.length" class="map-modes">
+                  <span class="map-label">支持模式</span>
+                  <span v-for="m in c.modes" :key="m.key" class="chip" :title="`${m.chapters} 关`">
+                    {{ modeLabel(m.key) }}
+                  </span>
+                </div>
+                <p v-else class="ver-note">
+                  <Icon name="info" :size="12" />
+                  包里没有战役文件，支持的模式只能进游戏里看；下面是从
+                  <span class="mono">maps/</span> 里找到的地图。
+                </p>
+
+                <div class="map-chapters">
+                  <button
+                    v-for="ch in c.chapters"
+                    :key="`${ch.index}-${ch.map}`"
+                    class="map-row"
+                    :class="{ missing: !ch.inVpk }"
+                    :title="
+                      ch.inVpk
+                        ? `复制建图代码 map ${ch.map}`
+                        : `${ch.map} 不在这个包里（在合集的其它分卷）`
+                    "
+                    @click="copyBuild(ch.map)"
+                  >
+                    <span class="map-idx mono">{{ ch.index }}</span>
+                    <span class="map-ch-title">{{ ch.title || ch.map }}</span>
+                    <span class="map-ch-map mono">{{ ch.map }}</span>
+                    <Icon name="copy" :size="11" class="map-copy" />
+                  </button>
+                </div>
+
+                <p v-if="missingChapters(c)" class="ver-note">
+                  <Icon name="info" :size="12" />
+                  有 {{ missingChapters(c) }} 关的 bsp 不在这个包里——合集按分卷下载时，这部分在别的 VPK 里。
+                </p>
+              </div>
             </section>
 
             <!--
@@ -1841,6 +1940,148 @@ dd {
   background: var(--accent-soft);
 }
 
+/* ---------- 地图信息：战役 → 建图代码 → 模式 → 关卡表 ---------- */
+
+/* 一个包里可能有多份战役文件（合集），相邻两份之间拉一条细线隔开 */
+.map-campaign + .map-campaign {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.map-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.map-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+/* 关卡数贴右边，标题长了也不把它挤走 */
+.map-head .chip {
+  margin-left: auto;
+}
+
+/* 建图代码：一条能直接复制进控制台的命令 */
+.map-build {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--fill-soft);
+}
+
+.map-build code {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.map-label {
+  flex: none;
+  font-size: 10.5px;
+  letter-spacing: 0.3px;
+  color: var(--text-3);
+}
+
+.map-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.map-chapters {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-top: 8px;
+}
+
+/* 一行一关：整行是按钮，点一下复制 `map <bsp>` */
+.map-row {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1.25fr) minmax(0, 1fr) 14px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.map-row:hover {
+  background: var(--fill-soft);
+}
+
+.map-idx {
+  font-size: 10.5px;
+  color: var(--text-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.map-ch-title {
+  font-size: 11.5px;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.map-ch-map {
+  font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 复制图标平时不占视觉，悬停才亮出来 */
+.map-copy {
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.map-row:hover .map-copy {
+  opacity: 1;
+}
+
+/* 这一关的 bsp 不在本包里（合集分卷）：压暗 + 地图名划掉 */
+.map-row.missing {
+  opacity: 0.62;
+}
+
+.map-row.missing .map-ch-map {
+  text-decoration: line-through;
+}
+
 /* 说明文字：不能是 flex——里面是「文字 + 行内代码 + 文字」，flex 会把每段
    拆成独立的一块，换行时各块各排各的，读起来是断的 */
 .ver-note {
@@ -1890,6 +2131,9 @@ dd {
   font-weight: 400;
   color: var(--text-dim);
   letter-spacing: 0.03em;
+  /* 外层 h4 是 uppercase（中文标题靠它撑整齐），但这里写的是文件名：
+     `MISSIONS/*.TXT` 看着像在喊，文件名的真实大小写才有用 */
+  text-transform: none;
 }
 
 

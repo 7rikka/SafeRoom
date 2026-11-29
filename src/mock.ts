@@ -958,6 +958,7 @@ export const mockApi = {
       vpkVersion: 1,
       fileCount: info.fileCount,
       analysis: info,
+      mapInfo: null,
     };
   },
 

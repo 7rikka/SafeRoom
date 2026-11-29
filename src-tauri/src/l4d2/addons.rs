@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::l4d2::addonlist::EnabledSource;
 use crate::l4d2::keyvalues;
+use crate::l4d2::mapinfo;
 use crate::l4d2::vpk::{decode_text, VpkArchive, VpkEntry};
 
 /// 封面图在 vpk 里的候选路径。
@@ -675,6 +676,8 @@ pub struct ModDetail {
     pub file_count: usize,
     /// 拆包分析（点开详情时顺带算一次，之后用库内缓存）
     pub analysis: Option<ModAnalysis>,
+    /// 地图信息（战役标题 / 关卡表 / 支持的模式）；不是地图包时为 None
+    pub map_info: Option<crate::l4d2::mapinfo::MapInfo>,
 }
 
 /// 收集库目录下的 vpk：顶层 + 一层子目录。
@@ -1645,6 +1648,9 @@ pub fn read_detail(
         .description
         .unwrap_or_default();
 
+    // 地图信息：只读目录树和一份几 KB 的战役文件，顺手算掉，界面不用再发一次请求
+    let map_info = mapinfo::read_map_info(&vpk);
+
     Ok(ModDetail {
         entry,
         description,
@@ -1652,6 +1658,7 @@ pub fn read_detail(
         vpk_version: Some(vpk.version),
         file_count: vpk.entries.len(),
         analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
+        map_info,
     })
 }
 

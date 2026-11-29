@@ -952,6 +952,50 @@ export interface ModDetail {
   vpkVersion: number | null;
   fileCount: number;
   analysis: ModAnalysis | null;
+  /** 地图信息；不是地图包时为 null */
+  mapInfo: VpkMapInfo | null;
+}
+
+/** 战役文件里声明的一个游戏模式，`chapters` 是这个模式下的关卡数 */
+export interface MapMode {
+  /** `coop` / `versus` / `survival` / `scavenge` … */
+  key: string;
+  chapters: number;
+}
+
+export interface MapChapter {
+  /** 战役文件里的序号（`"1"` `"2"` …） */
+  index: number;
+  /** bsp 名，不含 `maps/` 和扩展名 */
+  map: string;
+  /** `DisplayName`；官方图是 `#L4D360UI_…` 本地化 token */
+  title: string;
+  /** 这个 bsp 在不在当前包里（合集的每个分卷各自只带几关） */
+  inVpk: boolean;
+}
+
+export interface MapCampaign {
+  /** 战役文件路径，例如 `missions/bts.txt`；没有战役文件时为空串 */
+  file: string;
+  /** 战役短名（服务器匹配用） */
+  name: string;
+  /** `DisplayTitle` */
+  title: string;
+  author: string | null;
+  description: string | null;
+  modes: MapMode[];
+  /** 展示用的关卡表：优先 coop */
+  chapters: MapChapter[];
+  /** 建图代码用的地图名（第一关） */
+  startMap: string | null;
+}
+
+export interface VpkMapInfo {
+  campaigns: MapCampaign[];
+  /** 包里所有 bsp 名（小写） */
+  maps: string[];
+  /** 有没有战役文件；没有时关卡表是按 bsp 名字凑的，模式未知 */
+  hasMission: boolean;
 }
 
 export interface Bootstrap {
