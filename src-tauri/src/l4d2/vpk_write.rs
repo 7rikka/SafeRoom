@@ -165,7 +165,10 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
     }
 
     let text = crate::l4d2::vpk::decode_text(slice);
-    let is_kv = ext == "txt" || ext == "vdf" || ext == "kv";
+    // 扩展名只是「有可能是 KeyValues」，还得看内容长得像不像：
+    // release_notes.txt 这种自由文本喂给宽松的解析器也能“成功”解出一堆
+    // 不成话的键值，表格和 JSON 全是废的（看起来就是乱码）。
+    let is_kv = (ext == "txt" || ext == "vdf" || ext == "kv") && looks_like_kv(&text);
     let (kv, json) = if is_kv {
         match crate::l4d2::keyvalues::parse(&text) {
             Ok(obj) => {
@@ -417,6 +420,25 @@ fn be32(b: &[u8], at: usize) -> u32 {
 
 fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+}
+
+/// 内容像不像 KeyValues：第一个非空、非注释的字符必须是引号，而且那个键后面紧跟 `{`。
+/// `addoninfo.txt` / `.vmt` / `.vdf` 都长这样；说明文件（release_notes 之类）不是。
+fn looks_like_kv(text: &str) -> bool {
+    let mut rest = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    while rest.starts_with("//") {
+        rest = match rest.find('\n') {
+            Some(i) => rest[i + 1..].trim_start_matches(|c: char| c.is_whitespace()),
+            None => return false,
+        };
+    }
+    if !rest.starts_with('"') {
+        return false;
+    }
+    let Some(close) = rest[1..].find('"') else {
+        return false;
+    };
+    rest[close + 2..].trim_start().starts_with('{')
 }
 
 fn flatten_kv(obj: &crate::l4d2::keyvalues::KvObject, prefix: &str, out: &mut Vec<KvPair>) {
@@ -1107,6 +1129,27 @@ fn safe_rel_path(raw: &str) -> AppResult<PathBuf> {
 mod tests {
     use super::*;
     use crate::l4d2::vpk::{crc32, decode_text};
+
+    #[test]
+    fn kv_gate_rejects_free_text() {
+        // 真 KV：引号键 + 紧跟大括号
+        assert!(looks_like_kv("\"AddonInfo\"\n{\n\taddontitle \"x\"\n}"));
+        // 前面允许空行和注释
+        assert!(looks_like_kv("\n// 说明\n\"AddonInfo\" { }"));
+        // 自由文本：说明文件、纯文本，一律不算
+        assert!(!looks_like_kv("Back To School, мод для L4D2\n1) ..."));
+        assert!(!looks_like_kv("note.txt\n{ braces but no quoted key }"));
+        assert!(!looks_like_kv("\"only a quoted string\"\n不是块"));
+    }
+
+    #[test]
+    fn cp1251_text_is_readable() {
+        // "Привет" 的 CP1251 字节
+        let bytes = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2];
+        assert_eq!(decode_text(&bytes), "Привет");
+        // UTF-8 里正常的俄文不能被 CP1251 抢走
+        assert_eq!(decode_text("Привет".as_bytes()), "Привет");
+    }
 
     fn sample() -> Vec<PackEntry> {
         vec![

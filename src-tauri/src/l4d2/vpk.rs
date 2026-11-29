@@ -416,9 +416,121 @@ impl VpkArchive {
     }
 }
 
-pub fn decode_text(bytes: &[u8]) -> String {    const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+pub fn decode_text(bytes: &[u8]) -> String {
+    const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
     let trimmed = bytes.strip_prefix(&UTF8_BOM).unwrap_or(bytes);
+    if let Ok(text) = std::str::from_utf8(trimmed) {
+        return text.replace('\u{feff}', "");
+    }
+    // 不是 UTF-8：工坊里的俄文改件/说明文件一多半是 CP1251（Windows 俄文），
+    // 按 lossy 读整篇会变成一串 U+FFFD，看着就是「乱码」。先按 CP1251 试一遍，
+    // 解出来以可读的西里尔字母为主就用它，否则老老实实退回 lossy（别猜错编码）。
+    let cp = decode_cp1251(trimmed);
+    if is_mostly_cyrillic(&cp) {
+        return cp;
+    }
     String::from_utf8_lossy(trimmed).replace('\u{feff}', "")
+}
+
+/// CP1251（Windows 俄文）高位字节的映射。0xC0~0xDF 是 А~Я，0xE0~0xFF 是 а~я，
+/// 其余是俄文常用的标点/特殊字母；这两段用算的，省得抄错表。
+fn cp1251_high(b: u8) -> char {
+    match b {
+        0x80 => 'Ђ',
+        0x81 => 'Ѓ',
+        0x82 => '‚',
+        0x83 => 'ѓ',
+        0x84 => '„',
+        0x85 => '…',
+        0x86 => '†',
+        0x87 => '‡',
+        0x88 => '€',
+        0x89 => '‰',
+        0x8A => 'Љ',
+        0x8B => '‹',
+        0x8C => 'Њ',
+        0x8D => 'Ќ',
+        0x8E => 'Ћ',
+        0x8F => 'Џ',
+        0x90 => 'ђ',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0x96 => '–',
+        0x97 => '—',
+        0x98 => ' ',
+        0x99 => '™',
+        0x9A => 'љ',
+        0x9B => '›',
+        0x9C => 'њ',
+        0x9D => 'ќ',
+        0x9E => 'ћ',
+        0x9F => 'џ',
+        0xA0 => ' ',
+        0xA1 => 'Ў',
+        0xA2 => 'ў',
+        0xA3 => 'Ј',
+        0xA4 => '¤',
+        0xA5 => 'Ґ',
+        0xA6 => '¦',
+        0xA7 => '§',
+        0xA8 => 'Ё',
+        0xA9 => '©',
+        0xAA => 'Є',
+        0xAB => '«',
+        0xAC => '¬',
+        0xAD => '-',
+        0xAE => '®',
+        0xAF => 'Ї',
+        0xB0 => '°',
+        0xB1 => '±',
+        0xB2 => 'І',
+        0xB3 => 'і',
+        0xB4 => 'ґ',
+        0xB5 => 'µ',
+        0xB6 => '¶',
+        0xB7 => '·',
+        0xB8 => 'ё',
+        0xB9 => '№',
+        0xBA => 'є',
+        0xBB => '»',
+        0xBC => 'ј',
+        0xBD => 'Ѕ',
+        0xBE => 'ѕ',
+        0xBF => 'ї',
+        0xC0..=0xDF => char::from_u32(0x410 + u32::from(b - 0xC0)).unwrap_or('?'),
+        _ => char::from_u32(0x430 + u32::from(b - 0xE0)).unwrap_or('?'),
+    }
+}
+
+fn decode_cp1251(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| if b < 0x80 { b as char } else { cp1251_high(b) })
+        .collect()
+}
+
+/// 解出来是不是「一篇俄文」：非空白字符里至少四成是西里尔字母。
+///
+/// 只拿 ASCII 当分母的另一半——CP1251 里的 «» – — № 这些标点既不是 ASCII 也不是
+/// 西里尔，算进去只会把一篇正常俄文压到阈值以下；中文/日文被硬按 CP1251 解出来
+/// 是一串西里尔字母，这条规则分不出来，但比整篇 U+FFFD 强。
+fn is_mostly_cyrillic(text: &str) -> bool {
+    let mut cyr = 0usize;
+    let mut ascii = 0usize;
+    for c in text.chars() {
+        if c.is_whitespace() || c.is_control() {
+            continue;
+        }
+        if ('\u{400}'..='\u{4FF}').contains(&c) {
+            cyr += 1;
+        } else if c.is_ascii() {
+            ascii += 1;
+        }
+    }
+    cyr > 0 && cyr * 10 >= (cyr + ascii) * 4
 }
 
 /// 目录树解析。所有字符串都是 NUL 结尾，末级以空串结束。
