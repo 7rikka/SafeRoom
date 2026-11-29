@@ -24,6 +24,12 @@ pub struct AppState {
     pub conflicts: ConflictJob,
     /// CDN 节点优选测速的状态机（同一时间只跑一轮）
     pub cdn: CdnJob,
+    /// 推送方式预检的缓存（`(键, 时间, 结果)`）。
+    ///
+    /// 预检要往磁盘上建/删临时链接，被实时扫描拖慢时一次能到好几秒；而结果在
+    /// 「库 / 安装方式 / 游戏目录」不变时几乎不会变。同一次运行里连点几次「应用」，
+    /// 只有第一次真的去探。
+    probe: Mutex<Option<(String, std::time::Instant, crate::libraries::InstallProbe)>>,
 }
 
 impl AppState {
@@ -54,6 +60,21 @@ impl AppState {
             verify: VerifyJob::default(),
             conflicts: ConflictJob::default(),
             cdn: CdnJob::default(),
+            probe: Mutex::new(None),
+        }
+    }
+
+    /// 取缓存里的预检结果；键不符或超过 [`PROBE_TTL`] 就当没有。
+    pub fn probe_cached(&self, key: &str) -> Option<crate::libraries::InstallProbe> {
+        const PROBE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+        let guard = self.probe.lock().ok()?;
+        let (k, at, probe) = guard.as_ref()?;
+        (k == key && at.elapsed() < PROBE_TTL).then(|| probe.clone())
+    }
+
+    pub fn probe_store(&self, key: String, probe: crate::libraries::InstallProbe) {
+        if let Ok(mut guard) = self.probe.lock() {
+            *guard = Some((key, std::time::Instant::now(), probe));
         }
     }
 

@@ -719,6 +719,22 @@ async function removeItem(item: ListItem) {
 /** 应用中状态：按钮转圈用 */
 const applying = ref(false);
 
+/**
+ * 推送方式预检的「一次就好」句柄。
+ *
+ * 打开清单时先探一次（见 onMounted），点「应用」时直接拿这份结果——预检要碰
+ * 文件系统，慢的时候要好几秒，不该让人盯着「应用中…」干等。还没落地就点应用
+ * 时，这里共用同一个 promise，不会又发一次。
+ */
+let probePrefetch: ReturnType<typeof api.installProbe> | null = null;
+
+function prefetchProbe(): void {
+  if (probePrefetch) return;
+  probePrefetch = api.installProbe(props.libraryId);
+  // 预检失败先不声张：真点应用时会重试一次并把错误报出来
+  probePrefetch.catch(() => {});
+}
+
 const { detect: detectConflicts, running: conflictsRunning } = useConflicts();
 
 /**
@@ -761,7 +777,8 @@ async function applyCurrent() {
     // 逐个回退完才甩一屏警告——先让用户挑这次用软连接还是复制，或者干脆取消。
     let overrideMode: InstallMode | undefined;
     if (install) {
-      const probe = await api.installProbe(libraryId);
+      const probe =
+        (await probePrefetch?.catch(() => null)) ?? (await api.installProbe(libraryId));
       const configured = probe.configured;
       // 「要提权」也算可用：子程序会弹一次 UAC 自己提权去建链接
       const symlinkUsable = probe.symlinkOk || probe.symlinkNeedsElevation;
@@ -795,8 +812,9 @@ async function applyCurrent() {
                 ? "\n第一次建链接时 Windows 会弹「用户账户控制」，点「是」就会继续；点了「否」的条目改用复制。"
                 : "")
             : "「复制」会把文件真的搬一份进 addons，占双份空间。\n" +
-              "想用软连接：在 Windows 设置里开启「开发者模式」，或确认程序目录里没有缺失 SafeRoomLink；\n" +
-              "也可以到「设置 → 安装方式」把方式固定成「复制」，这样每次推送都不会先试一遍再回退。",
+              "想用软连接：开启 Windows 自带的「开发者模式」（设置 → 系统 → 开发者选项），" +
+              "开了之后普通账号也能直接建链接，不用每次过 UAC；本应用「设置 → 安装方式」下面有直达按钮。\n" +
+              "也可以确认程序目录里没有缺失 SafeRoomLink，或把方式固定成「复制」，这样每次推送都不会先试一遍再回退。",
           actions,
         });
         // 关窗 / Esc / 点「取消」都是不想弄了：整次推送都别做（finally 会收 applying）
@@ -1289,6 +1307,10 @@ function onKey(event: KeyboardEvent) {
 
 onMounted(() => {
   void load();
+  // 打开清单就先把「推送方式」探掉：这一步要碰一次文件系统（读库状态、比对卷号、
+  // 在临时目录试建链接），碰上磁盘刚唤醒或实时扫描，慢起来要好几秒。放在这里探，
+  // 点「应用」时弹窗就能立刻出来，不用先干等一屏「应用中…」。
+  if (!isGameLibrary.value && hasGame.value) prefetchProbe();
   window.addEventListener("keydown", onKey);
 });
 

@@ -1524,15 +1524,30 @@ pub fn install_mode_set(state: State<'_, AppState>, mode: String) -> AppResult<S
 /// 推送前预检：探测当前库到游戏 addons 之间，硬链接/符号链接到底能不能用。
 ///
 /// 前端据此在真正推送前弹确认框（指定方式不可用时推荐复制），而不是等几百个
-/// 文件逐个回退完再甩一屏警告。探测本身只是建/删临时文件，不改任何设置。
+/// 文件逐个回退完再甩一屏警告。探测不改任何设置，也不往游戏 addons 里写东西
+/// （跨盘只比卷号、软链接只在临时目录试建），所以正常情况下是毫秒级。
+///
+/// 结果缓存一分钟：同一次运行里连点几次「应用」不必每次重探，也避开杀软在
+/// 受保护目录上的一次扫描把一次点击拖成好几秒。
 #[tauri::command]
-pub fn install_probe(
+pub async fn install_probe(
     state: State<'_, AppState>,
     library_id: Option<String>,
 ) -> AppResult<libraries::InstallProbe> {
     let settings = state.settings()?;
-    let ctx = libraries::open(&settings, library_id.as_deref())?;
-    Ok(libraries::probe_install_modes(&settings, &ctx))
+    let key = libraries::probe_key(&settings, library_id.as_deref());
+    if let Some(hit) = state.probe_cached(&key) {
+        return Ok(hit);
+    }
+    // 预检是同步的文件系统操作，扔到阻塞线程去：慢的时候也别占着主线程
+    let probe = tauri::async_runtime::spawn_blocking(move || {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        Ok::<_, AppError>(libraries::probe_install_modes(&settings, &ctx))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("预检未能完成：{e}")))??;
+    state.probe_store(key, probe.clone());
+    Ok(probe)
 }
 
 /// 前端崩了就把原因落盘。

@@ -422,7 +422,10 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 /// 卷标识：`c:` 或 UNC 的 `\\server\share`。
-fn volume_of(path: &Path) -> String {
+///
+/// 迁移前用来判断「同卷才敢用硬链接」，推送前预检也拿它当廉价预判（见
+/// `libraries::same_volume`）。
+pub(crate) fn volume_of(path: &Path) -> String {
     let text = display(path).replace('/', "\\");
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
     if let Some(rest) = text.strip_prefix(r"\\") {

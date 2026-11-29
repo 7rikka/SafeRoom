@@ -779,50 +779,52 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
         };
     }
 
-    // 隐藏文件开头带点：addons 扫描和清单都会跳过，探测中途被扫到也不会被当成 MOD
+    // 隐藏文件开头带点：扫描和清单都会跳过，探测中途被扫到也不会被当成 MOD
     let stamp = now_millis();
     let pid = std::process::id();
-    let src = ctx.mods_dir.join(format!(".saferoom_probe_src_{pid}_{stamp}"));
-    let hard_dst = addons.join(format!(".saferoom_probe_hard_{pid}_{stamp}"));
 
-    if let Err(err) = std::fs::write(&src, b"saferoom install probe") {
-        reasons.insert("game".to_string(), format!("无法在库目录建探测文件：{err}"));
-        return InstallProbe {
-            configured,
-            hardlink_ok: false,
-            symlink_ok: false,
-            symlink_needs_elevation: false,
-            copy_ok: false,
-            reasons,
-            recommended: "copy".to_string(),
-        };
-    }
-
-    // 硬链接：跨卷会直接报错，这里最真实
-    match std::fs::hard_link(&src, &hard_dst) {
-        Ok(()) => {
-            hardlink_ok = true;
-            let _ = std::fs::remove_file(&hard_dst);
-        }
-        Err(err) => {
-            reasons.insert("hardlink".to_string(), hardlink_reason(&err));
-        }
-    }
-
-    // 软链接：真要建一次才知道行不行。
+    // 硬链接：先比卷号，**跨盘连试都不试**。
     //
-    // Windows 建符号链接要「创建符号链接」权限，普通账号默认没有（要么管理员运行，
-    // 要么开「开发者模式」）。以前这里只看子程序在不在，于是每次推送都按链接装、
-    // 每个文件都失败一次再回退复制——推完给用户看一屏「客户端没有所需的特权」。
-    // 探测就在 addons 里建一个点开头的临时链接，随即删掉，和硬链接探测一个性质。
-    let sym_dst = addons.join(format!(".saferoom_probe_sym_{pid}_{stamp}"));
+    // 真去建一次当然最权威，但代价是往游戏 addons 里写文件——那目录在
+    // `Program Files` 底下，实时扫描一开工，一次建/删要一两秒（实测整条预检
+    // 从 30ms 变成 5～8 秒，用户看到的就是「点应用等好几秒才弹窗」）。
+    // 跨盘这种情况本来也只有一个结论，用 `metadata` 带的卷序列号比一下就够了。
+    if !same_volume(&ctx.mods_dir, &addons) {
+        reasons.insert("hardlink".to_string(), HARDLINK_CROSS_VOLUME.to_string());
+    } else {
+        // 同卷才真建一次：挂载点、网络盘、大小写都可能藏坑，只有真建了才知道
+        let src = ctx.mods_dir.join(format!(".saferoom_probe_src_{pid}_{stamp}"));
+        let hard_dst = addons.join(format!(".saferoom_probe_hard_{pid}_{stamp}"));
+        match std::fs::write(&src, b"saferoom install probe") {
+            Ok(()) => match std::fs::hard_link(&src, &hard_dst) {
+                Ok(()) => {
+                    hardlink_ok = true;
+                    let _ = std::fs::remove_file(&hard_dst);
+                }
+                Err(err) => {
+                    reasons.insert("hardlink".to_string(), hardlink_reason(&err));
+                }
+            },
+            Err(err) => {
+                reasons.insert("hardlink".to_string(), format!("库目录不可写：{err}"));
+            }
+        }
+        let _ = std::fs::remove_file(&src);
+    }
+
+    // 软链接：能不能建只看**进程权限**（管理员运行 / 开了「开发者模式」），
+    // 跟目标目录无关。所以就在临时目录里试建一次，不必碰游戏 addons——
+    // 那条路径同样受实时扫描拖累，而这里要的只是「1314 还是不是 1314」。
+    let sym_dst = std::env::temp_dir().join(format!(".saferoom_probe_sym_{pid}_{stamp}"));
     if crate::link_helper::helper_path().is_none() {
         reasons.insert(
             "symlink".to_string(),
             "软链接子程序缺失（程序目录里没有 SafeRoomLink），请重新安装".to_string(),
         );
     } else {
-        match symlink_probe(&src, &sym_dst) {
+        // 目标用库目录本身（一定存在）：指向不存在的路径时，Windows 可能回报
+        // 「拒绝访问」而不是「缺少特权」，那就看不出到底是哪种原因了
+        match symlink_probe(&ctx.mods_dir, &sym_dst) {
             Ok(()) => {
                 symlink_ok = true;
                 let _ = std::fs::remove_file(&sym_dst);
@@ -838,11 +840,6 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
             }
         }
     }
-
-    // 收尾：源文件一定要删掉；万一某个目标链接没删掉也补一刀
-    let _ = std::fs::remove_file(&src);
-    let _ = std::fs::remove_file(&hard_dst);
-    let _ = std::fs::remove_file(&sym_dst);
 
     // 「需要提权」也是可用：软链接最终建得出来，只是多一次 UAC
     let symlink_usable = symlink_ok || symlink_needs_elevation;
@@ -862,6 +859,23 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
         reasons,
         recommended,
     }
+}
+
+/// 预检结果的缓存键：库路径 + 安装方式 + 游戏目录。
+///
+/// 三者任一变了键就变，缓存自然失效，不用谁去主动清。剩下的「环境变了」
+/// （比如用户中途开了「开发者模式」）交给调用方的 TTL 兜底。
+pub fn probe_key(settings: &Settings, id: Option<&str>) -> String {
+    let lib = id
+        .and_then(|i| settings.library(i))
+        .or_else(|| settings.active_library())
+        .map(|l| l.path.as_str())
+        .unwrap_or("");
+    format!(
+        "{lib}|{}|{}",
+        settings.install_mode().as_str(),
+        settings.game_dir.as_deref().unwrap_or("")
+    )
 }
 
 /// 设置的方式不可用时推荐哪一种。
@@ -887,6 +901,23 @@ fn pick_recommended(
         return "hardlink".to_string();
     }
     "copy".to_string()
+}
+
+/// 硬链接跨卷时给用户的那句话。
+///
+/// 「真建一次失败」（os error 17）和「卷号不同直接判否」两条路都走它：结论一样，
+/// 措辞就不该因为判断方式不同而变。
+const HARDLINK_CROSS_VOLUME: &str = "跨盘（库和游戏 addons 不在同一个磁盘），硬链接天生跨不过去";
+
+/// 两个目录在不在同一个卷上。
+///
+/// 这里只是个**廉价的预判**，用来决定「值不值得真建一次」：盘符不同就必然是不同
+/// 的卷（同一个卷拿不到两个盘符），直接认定跨盘；盘符相同则仍走真实试探——
+/// `C:\mnt\D盘` 这种把别的卷挂在 C: 下面的情况，靠前缀看不出来，真建一次才会报
+/// os error 17。反过来 `subst` 出来的虚拟盘会被误判成跨盘，代价只是弹窗里少给
+/// 一个「硬链接」选项，不影响推送本身。
+fn same_volume(a: &Path, b: &Path) -> bool {
+    crate::library_migrate::volume_of(a) == crate::library_migrate::volume_of(b)
 }
 
 /// 试建一条符号链接（探测用，调用方负责删掉）。
@@ -940,7 +971,7 @@ fn hardlink_reason(err: &std::io::Error) -> String {
     #[cfg(windows)]
     {
         if err.raw_os_error() == Some(17) {
-            return "跨盘（库和游戏 addons 不在同一个磁盘），硬链接天生跨不过去".to_string();
+            return HARDLINK_CROSS_VOLUME.to_string();
         }
     }
     format!("权限不足或文件系统不支持（{err}）")
