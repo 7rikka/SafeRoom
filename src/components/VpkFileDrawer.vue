@@ -19,15 +19,68 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: [] }>();
 
-/** 图片点一下看原尺寸（抽屉只有 440px 宽，封面基本都看不全） */
-const zoomed = ref(false);
 /** `<img>` / `<audio>` 解不开时给一句人话，而不是留一块空白 */
 const broken = ref(false);
+
+/**
+ * 图片预览：和「VTF 解析」那块的预览框同一套（固定高度 + 棋盘格 + 右下角比例条），
+ * 滚轮以指针为锚缩放、按住左键平移、双击还原。
+ *
+ * 缩放范围取 0.25~8：小图也能缩到看得清，大图缩小时留白反而方便跟旁边对照。
+ */
+const MIN_ZOOM = 0.25;
+const MAX_ZOOM = 8;
+
+const zoom = ref(1);
+const pan = ref({ x: 0, y: 0 });
+const dragging = ref(false);
+
+function resetView() {
+  zoom.value = 1;
+  pan.value = { x: 0, y: 0 };
+}
+
+function onWheel(e: WheelEvent) {
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  // 以光标所在点为锚：缩放前后，指针底下还是同一块像素
+  const mx = e.clientX - rect.left - rect.width / 2;
+  const my = e.clientY - rect.top - rect.height / 2;
+  const next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom.value * Math.exp(-e.deltaY * 0.0015)));
+  if (Math.abs(next - zoom.value) < 1e-4) return;
+  const k = next / zoom.value;
+  pan.value = { x: mx - (mx - pan.value.x) * k, y: my - (my - pan.value.y) * k };
+  zoom.value = next;
+}
+
+/** 拖动起点：按下那一刻的指针位置与当时的平移量 */
+let dragFrom = { x: 0, y: 0, px: 0, py: 0 };
+
+function onDragStart(e: PointerEvent) {
+  if (e.button !== 0) return;
+  dragging.value = true;
+  dragFrom = { x: e.clientX, y: e.clientY, px: pan.value.x, py: pan.value.y };
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+}
+
+function onDragMove(e: PointerEvent) {
+  if (!dragging.value) return;
+  pan.value = {
+    x: dragFrom.px + (e.clientX - dragFrom.x),
+    y: dragFrom.py + (e.clientY - dragFrom.y),
+  };
+}
+
+function onDragEnd(e: PointerEvent) {
+  if (!dragging.value) return;
+  dragging.value = false;
+  const el = e.currentTarget as HTMLElement;
+  if (el.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+}
 
 watch(
   () => props.entry?.path,
   () => {
-    zoomed.value = false;
+    resetView();
     broken.value = false;
   },
 );
@@ -141,23 +194,42 @@ const shownText = computed(() => {
         <!-- 图片 / 音频：后端把原文件字节包成 data URL，这里直接显示 -->
         <template v-if="entry.kind === 'image' || entry.kind === 'audio'">
           <template v-if="entry.media">
+            <!-- 和「VTF 解析」的预览框同款：固定高度、棋盘格底、右下角比例条 -->
             <div
               v-if="entry.kind === 'image'"
-              class="media-box checker-strong"
-              :class="{ zoomed }"
-              :title="zoomed ? '点击还原' : '点击看原尺寸'"
-              @click="zoomed = !zoomed"
+              class="preview-area checker"
+              :class="{ grabbing: dragging }"
+              @wheel.prevent="onWheel"
+              @pointerdown="onDragStart"
+              @pointermove="onDragMove"
+              @pointerup="onDragEnd"
+              @pointercancel="onDragEnd"
+              @dblclick="resetView"
             >
-              <img :src="entry.media.dataUrl" :alt="fileName" @error="broken = true" />
+              <img
+                v-if="!broken"
+                class="preview-img"
+                :src="entry.media.dataUrl"
+                :alt="fileName"
+                draggable="false"
+                :style="{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }"
+                @error="broken = true"
+              />
+              <div v-if="!broken" class="zoom-bar">
+                <span class="mono">{{ Math.round(zoom * 100) }}%</span>
+                <button class="link" @pointerdown.stop @click.stop="resetView">还原</button>
+              </div>
             </div>
-            <div v-else class="media-box audio">
+            <div v-else class="audio-box">
               <audio controls :src="entry.media.dataUrl" @error="broken = true" />
             </div>
             <p v-if="broken" class="note warn">
               这个文件解不开（可能是游戏专用的压缩格式，比如 Xbox ADPCM 音效），解包后用外部工具看。
             </p>
             <p v-if="entry.note" class="note">{{ entry.note }}</p>
-            <p v-if="entry.kind === 'image' && !broken" class="note">点击图片可切换原尺寸查看。</p>
+            <p v-if="entry.kind === 'image' && !broken" class="note">
+              滚轮缩放，按住左键拖动，双击还原。
+            </p>
           </template>
           <div v-else class="binary">
             <Icon name="package" :size="22" />
@@ -230,7 +302,8 @@ const shownText = computed(() => {
   flex-direction: column;
   background: var(--drawer-bg, var(--panel));
   border-left: 1px solid var(--border);
-  box-shadow: -18px 0 40px rgb(0 0 0 / 18%);
+  /* 侧边抽屉只往左投（皮肤里给了 --shadow-drawer，留白下用这套兜底） */
+  box-shadow: var(--shadow-drawer, -18px 0 40px rgb(0 0 0 / 18%));
   z-index: 60;
 }
 
@@ -484,42 +557,289 @@ const shownText = computed(() => {
   overflow: auto;
 }
 
-/* 图片 / 音频预览框。棋盘格底是给带透明的 PNG / GIF 用的，
-   不然白图贴在浅色面板上等于看不见边界 */
-.media-box {
+/* 图片预览框：和「VTF 解析」里的那份同款（固定高度、棋盘格底、右下角比例条）。
+   棋盘格是给带透明的 PNG / GIF 用的，不然白图贴在浅色面板上等于看不见边界 */
+.preview-area {
+  position: relative;
+  display: grid;
+  place-items: center;
+  /* 固定高度：换文件时框不跟着跳，放大之后靠平移看局部 */
+  height: 360px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background-color: var(--panel-2);
+  overflow: hidden;
+  cursor: grab;
+  /* 拖动走自己的指针逻辑：别让浏览器当成滚动或选字 */
+  touch-action: none;
+  user-select: none;
+}
+
+.preview-area.grabbing {
+  cursor: grabbing;
+}
+
+.preview-img {
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 4px;
+  transform-origin: center center;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* 右下角的缩放比例：常驻显示，方便知道自己放到了几倍 */
+.zoom-bar {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
   display: flex;
   align-items: center;
-  justify-content: center;
-  padding: 8px;
+  gap: 7px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.zoom-bar .link {
+  font-size: 10.5px;
+}
+
+/* 音频没有缩放可言，就是一条普通的播放条 */
+.audio-box {
+  padding: 14px 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background-color: var(--fill);
+}
+
+.audio-box audio {
+  width: 100%;
+}
+
+.binary {
+  margin: auto 0;
+}
+
+.inline-enter-active,
+.inline-leave-active {
+  transition: opacity 0.14s ease;
+}
+
+.inline-enter-from,
+.inline-leave-to {
+  opacity: 0;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--text);
+}
+
+.title strong {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.icon-btn {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+}
+
+.icon-btn:hover {
+  background: var(--fill);
+  color: var(--text);
+}
+
+.loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 22px 16px;
+  color: var(--text-3);
+  font-size: 12.5px;
+}
+
+.body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px 18px;
+}
+
+.sec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 14px 0 7px;
+}
+
+.sec-row .sec {
+  margin: 0;
+}
+
+.seg {
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+  position: relative;
+  --slide-thumb-radius: 5px;
+  /* 这里没有 --shadow-sm，描边比主界面轻一档 */
+  --slide-thumb-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.seg-btn {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 5px;
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+  position: relative;
+  z-index: 1;
+}
+
+.seg-btn:hover:not(.active) {
+  color: var(--text);
+}
+
+/* 底色与描边交给滑块（SlideThumb.vue） */
+.seg-btn.active {
+  color: var(--accent-text);
+}
+
+.sec {
+  margin: 14px 0 7px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+/* 解析结果 / 原文 / JSON 共用的外框：换视图只换里面的内容，框本身不动 */
+.panel {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--fill);
+  overflow: hidden;
+}
+
+/* 条目多的时候在框里滚：给表格一层可滚动容器，别指望 table 自己滚 */
+.panel-scroll {
   overflow: auto;
-  cursor: zoom-in;
+}
+
+.kv {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.kv th,
+.kv td {
+  padding: 7px 10px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--border);
+}
+
+.kv tr:last-child th,
+.kv tr:last-child td {
+  border-bottom: none;
+}
+
+.kv th {
+  width: 42%;
+  font-weight: 500;
+  color: var(--text-3);
+  /* 外框已经是 --fill，表头要再压一档才分得出来 */
+  background: var(--panel);
+  white-space: nowrap;
+}
+
+.kv td {
+  color: var(--text);
+  word-break: break-word;
+}
+
+/* 滚动条留给代码块自己，边框/底色归 .panel，不然框里套框 */
+.code {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--text-2);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 46vh;
+  overflow: auto;
+}
+
+/* 图片 / 音频预览框。棋盘格底是给带透明的 PNG / GIF 用的，
+   不然白图贴在浅色面板上等于看不见边界 */
+.media-box {
+  position: relative;
+  /* 方形框；宽屏下（VTF 那页的面板能拉到 900px 宽）用 46vh 封顶再居中，
+     免得一个方块把整块面板顶下去 */
+  width: min(100%, 46vh);
+  aspect-ratio: 1 / 1;
+  margin-inline: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background-color: var(--fill);
+  overflow: hidden;
+  cursor: grab;
+  /* 指针拖动交给自己的逻辑：别让浏览器当成滚动或选字 */
+  touch-action: none;
+  user-select: none;
+}
+
+.media-box.dragging {
+  cursor: grabbing;
 }
 
 .media-box img {
+  position: absolute;
+  left: 50%;
+  top: 50%;
   display: block;
-  max-width: 100%;
-  max-height: 46vh;
+  /* 留 8px 边，缩放到 1 时别贴着描边 */
+  max-width: calc(100% - 16px);
+  max-height: calc(100% - 16px);
   border-radius: 6px;
-}
-
-.media-box.zoomed {
-  cursor: zoom-out;
-}
-
-/* 原尺寸：抽屉里放不下就滚动看，别缩成看不清的小图 */
-.media-box.zoomed img {
-  max-width: none;
-  max-height: none;
+  transform-origin: center;
+  /* 拖动交给容器：图片自己抢事件的话 pointermove 会断在缩放手柄上 */
+  pointer-events: none;
+  -webkit-user-drag: none;
 }
 
 .media-box.audio {
+  width: auto;
+  aspect-ratio: auto;
   padding: 14px 10px;
   cursor: default;
   background-image: none;
   background-color: var(--fill);
+  touch-action: auto;
 }
 
 .media-box audio {
