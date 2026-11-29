@@ -322,10 +322,15 @@ function toggleItems(key: string) {
     : [...openItems.value, key];
 }
 
-/** 合集任务的一句话概况：「132 个文件 · 4.5 GB / 34.2 GB · 11/132 完成」 */
+/**
+ * 合集任务的概况：「1.1 GB / 1.1 GB · 4/4 完成」。
+ *
+ * 不写「N 个文件」：分几卷在下面的子项列表里数得出来，这里挤进来只会把
+ * id 和时间顶到两边去。
+ */
 function groupSummary(task: DownloadTask): string {
   const done = task.items.filter((i) => i.status === "done").length;
-  const parts = [`${task.items.length} 个文件`];
+  const parts: string[] = [];
   const total = totalBytesOf(task);
   if (total) {
     // 已经下了多少 / 一共多少，两个数放一起才有意义（只报总量看不出进度）
@@ -1139,14 +1144,18 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             </div>
 
             <div class="meta-line">
+              <!-- 工坊 id 可点：合集任务开合集页，单件任务开物品自己 -->
+              <button
+                class="id-link mono"
+                :title="`在工坊里解析 #${task.collectionId || task.workshopId}`"
+                @click="openInWorkshop(task)"
+              >
+                #{{ task.collectionId || task.workshopId }}
+              </button>
               <template v-if="task.items.length">
+                <span class="dot-sep">·</span>
                 <span class="mono">{{ groupSummary(task) }}</span>
               </template>
-              <template v-else>
-                <span class="mono">#{{ task.workshopId }}</span>
-              </template>
-              <span class="dot-sep">·</span>
-              <span>目标库：{{ task.libraryName }}</span>
               <template v-if="task.threads">
                 <span class="dot-sep">·</span>
                 <span class="thread-note">{{ task.threads }} 线程</span>
@@ -1337,18 +1346,18 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             </div>
 
             <div class="meta-line">
-              <span v-if="task.items.length" class="mono">{{ groupSummary(task) }}</span>
-              <!-- 合集任务是「一个合集」，普通任务是「一个物品」，但都该报出自己是哪个 id -->
-              <template v-if="task.collectionId">
+              <!-- 工坊 id 放最前面并且可点：合集任务是「一个合集」，普通任务是「一个物品」，
+                   都该先报出自己是哪个 id；库名和文件名跟标题重复，这里不再写 -->
+              <button
+                class="id-link mono"
+                :title="`在工坊里解析 #${task.collectionId || task.workshopId}`"
+                @click="openInWorkshop(task)"
+              >
+                #{{ task.collectionId || task.workshopId }}
+              </button>
+              <template v-if="task.items.length">
                 <span class="dot-sep">·</span>
-                <span class="mono">#{{ task.collectionId }}</span>
-              </template>
-              <span v-else-if="!task.items.length" class="mono">#{{ task.workshopId }}</span>
-              <span class="dot-sep">·</span>
-              <span>{{ task.libraryName }}</span>
-              <template v-if="task.files.length">
-                <span class="dot-sep">·</span>
-                <span class="mono">{{ task.files.join("、") }}</span>
+                <span class="mono">{{ groupSummary(task) }}</span>
               </template>
               <template v-if="task.finishedAt">
                 <span class="dot-sep">·</span>
@@ -2175,6 +2184,32 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   color: var(--text-3);
   overflow: hidden;
   white-space: nowrap;
+}
+
+/* 工坊 id：做成一颗小药丸，一眼看出是「可点的编号」而不是普通文字；
+   点一下去解析页。颜色跟着主题的主色走（换肤时自动跟着变）。 */
+.id-link {
+  flex: none;
+  padding: 1px 7px;
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent-text);
+  cursor: pointer;
+  transition:
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.id-link:hover {
+  border-color: var(--accent-text);
+  color: var(--accent-text);
+}
+
+.id-link:active {
+  opacity: 0.75;
 }
 
 .dot-sep {
