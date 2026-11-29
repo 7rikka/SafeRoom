@@ -7110,12 +7110,16 @@ function copyXhairAutoexec() {
 
 .manual {
   display: flex;
+  align-items: center;
   gap: 7px;
   margin-bottom: 12px;
 }
 
+/* 输入框压到 28px 跟 btn-sm 同高：默认 34px 和旁边的按钮摆一排，
+   中间那条水平线是错开的，看着像按钮陷下去一截 */
 .manual .input {
   flex: 1;
+  height: 28px;
 }
 
 .manual-count {
@@ -7279,8 +7283,11 @@ function copyXhairAutoexec() {
 .server-row {
   display: grid;
   /* 地图名普遍比服务器名长（`cave7downm17` / `洞穴之旅5鬼 [8/12]`），
-     104px 一行放不下几个字就成省略号了，给到 152 */
-  grid-template-columns: 24px minmax(140px, 1.6fr) 152px 54px 66px 118px 108px;
+     104px 一行放不下几个字就成省略号了，给到 152。
+     名称 / 地图 / 标记三列都用 fr 收口：界面缩放 125% 时窗口 1320 只剩 1056
+     布局像素，媒体查询仍然按 1320 算、不会触发，固定宽度会把「进服」那列挤出
+     表格外（行被裁掉一半）。fr 没有下限，窄了就一起缩，文字走省略号。 */
+  grid-template-columns: 24px minmax(0, 1.6fr) minmax(0, 1.1fr) 54px 66px minmax(0, 1fr) 112px;
   align-items: center;
   gap: 8px;
   padding: 0 12px;
@@ -7530,7 +7537,7 @@ function copyXhairAutoexec() {
 @media (max-width: 1180px) {
   .server-head,
   .server-row {
-    grid-template-columns: 24px minmax(140px, 1.6fr) 54px 54px 118px 108px;
+    grid-template-columns: 24px minmax(0, 1.6fr) 54px 54px minmax(0, 1fr) 112px;
   }
 
   .server-head > :nth-child(3),
@@ -7608,6 +7615,8 @@ function copyXhairAutoexec() {
   display: flex;
   gap: 4px;
   flex-wrap: nowrap;
+  /* 三枚 chip（密码 / VAC / bot）在窄列里不该顶到右边的操作列上去 */
+  overflow: hidden;
 }
 
 .chip.ok {
