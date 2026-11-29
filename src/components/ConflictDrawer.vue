@@ -311,16 +311,17 @@ interface BoardLink {
   to: number;
   count: number;
   samples: string[];
-  /** 被略去的冲突：撞在别的更早加载的行上，不画（见 `links`） */
-  dropped: number;
-  /**
-   * 被略去的那些冲突分别撞在谁身上（图里的行下标 + 条数）。
-   *
-   * 悬浮时要说清「被谁占住」：只给个条数的话，用户会以为是别的更晚加载的
-   * MOD 抢了——其实那些 MOD 都比这一行**先**加载，不然就轮不到这一行失效。
-   */
-  droppedOthers: { idx: number; count: number }[];
 }
+
+/**
+ * 一条冲突对的键：`引出方下标:目标下标`。
+ *
+ * 亮暗要按**对**判，不能按行判。以前把「聚焦行的上家 / 下家」收成两个行集合，
+ * 线只要沾上任一个行就点亮——聚焦 #7 时，#9 那条一路开到 #2 的横线因为「出自 #9」
+ * 整根亮起来，连 #2 头上的箭头也亮着，看着像 #7 的冲突指错了地方。现在每段线记下
+ * 它具体承载哪几对，只有这几对里有一对跟聚焦行有关才点亮。
+ */
+const pairKey = (from: number, to: number) => `${from}:${to}`;
 
 const rowIndexOf = computed(() => {
   const map = new Map<number, number>();
@@ -332,45 +333,40 @@ const links = computed<BoardLink[]>(() => {
   const r = report.value;
   if (!r) return [];
   const pos = rowIndexOf.value;
-  // 一行可能同时被**好几个**更早加载的 MOD 覆盖（图上就是分叉）。全画出来走廊
-  // 会挤成一团，还看不出主因：路径最终只能被最早那个占住，后面那些覆盖者相对
-  // 它也只是「被覆盖者」。所以每行只留与**最先加载**（`to` 下标最小，行已按
-  // rank 排过）那个的连线，其余只记条数，悬浮时提一句。
-  const best = new Map<number, BoardLink>();
+  // 一行可能同时被**好几个**更早加载的 MOD 覆盖，各管各的路径：A 的材质被 #2 占住、
+  // B 的模型被 #7 占住，是两条独立的「谁盖了谁」，不能只留最早那个。
+  // 曾经每行只画与最先加载那条的连线，其余并进悬浮说明——结果 #7 的横条上明明列着
+  // `models/props_c17/signpole001.dx90.vtx`（它从 #9 手里赢下来的），图上却没有一根
+  // 从 #9 指过来的箭头，看着像画错了。现在按冲突对逐条画。
+  const byPair = new Map<string, BoardLink>();
   for (const p of r.pairs as ConflictPair[]) {
     const from = pos.get(p.loser);
     const to = pos.get(p.winner);
     // 两端都画出来了才连线，否则箭头会指向图外的行
     if (from === undefined || to === undefined || from === to) continue;
-    const cur = best.get(from);
+    const key = `${from}-${to}`;
+    const cur = byPair.get(key);
     if (!cur) {
-      best.set(from, {
-        from,
-        to,
-        count: p.count,
-        samples: p.samples,
-        dropped: 0,
-        droppedOthers: [],
-      });
-    } else if (to < cur.to) {
-      // 更早加载的一条顶上来，原来那条的路径数也算进「略去」
-      cur.droppedOthers.push({ idx: cur.to, count: cur.count });
-      cur.dropped += cur.count;
-      cur.to = to;
-      cur.count = p.count;
-      cur.samples = p.samples;
-    } else {
-      cur.dropped += p.count;
-      cur.droppedOthers.push({ idx: to, count: p.count });
+      byPair.set(key, { from, to, count: p.count, samples: [...p.samples] });
+      continue;
     }
+    // 同一对 MOD 理论上只有一条冲突，真重复了也别把样例丢掉
+    cur.count += p.count;
+    for (const s of p.samples) if (!cur.samples.includes(s)) cur.samples.push(s);
   }
-  return [...best.values()];
+  return [...byPair.values()];
 });
 
 /* ---------------- 关系图：几何与绘制 ---------------- */
 
 const NS = "http://www.w3.org/2000/svg";
-const LANE_START = 22;
+/**
+ * 横条末端到第一根竖线的距离。
+ *
+ * 太近（原来 22）时，竖线的转角几乎贴在箭头尾巴上，看着像箭头本身多长出来一截；
+ * 留出 44 之后，箭头、一小段空白、转角三样才分得开。
+ */
+const LANE_START = 44;
 const LANE_GAP = 12;
 
 const boardEl = ref<HTMLElement | null>(null);
@@ -384,10 +380,15 @@ interface Part {
   /** 线宽；<= 0 表示这是圆点，用半径做强调 */
   w: number;
   op: number;
-  /** 这条线属于哪个「引出方」行；null = 接入线，不属于任何一行 */
-  g: number | null;
-  /** 这条线指向哪一行 */
-  t: number | null;
+  /**
+   * 这段线承载了哪几对冲突（`pairKey`）。
+   *
+   * 走廊里的竖线是**共用**的：几行的路径汇到同一根竖线上，它就不只属于某一行。
+   * 以前记成单个「来源行」，结果聚焦 #9 时这根竖线归 #10、被判成无关压暗，箭头却亮着——
+   * 看着就是「有冲突却没连线」。后来改成「来源行集合」，又反过来太宽：横线从 #9 一路
+   * 开到 #2，聚焦 #7 时整根连同 #2 的箭头一起亮了。按对记才两头都准。
+   */
+  ls: string[];
 }
 let parts: Part[] = [];
 
@@ -533,32 +534,27 @@ function resetEmphasis() {
 }
 
 /**
- * 按当前聚焦的行重新分配线的亮度：与它相关的线拉亮，无关的压暗。
+ * 按当前聚焦的行重新分配线的亮度：与它相关的那几条冲突拉亮，无关的压暗。
  *
- * 聚焦不再改变行集合（行数固定），所以这里只管线上的明暗，
- * 点一下不会让图「少几行」或多出几行。
+ * 「相关」= 这一对里有一头就是聚焦行（它被谁占住、它占住了谁）。只判行的话，
+ * 同一个引出方开往别处的线也会跟着亮，#2 头上的箭头就会被无辜点亮。
  */
 function applyFocusEmphasis() {
-  const rel = relatedIdxs.value;
-  if (!rel) {
+  const f = focus.value;
+  if (f === null) {
     resetEmphasis();
     return;
   }
-  // 报告里的下标 → 图里的行下标
-  const boardIdx = new Map<number, number>();
-  boardRows.value.forEach((row, i) => boardIdx.set(row.idx, i));
-  const srcs = new Set<number>();
-  const dsts = new Set<number>();
-  for (const p of report.value?.pairs ?? []) {
-    if (!rel.has(p.loser) || !rel.has(p.winner)) continue;
-    const a = boardIdx.get(p.loser);
-    const b = boardIdx.get(p.winner);
-    if (a !== undefined) srcs.add(a);
-    if (b !== undefined) dsts.add(b);
+  const fb = rowIndexOf.value.get(f);
+  if (fb === undefined) {
+    resetEmphasis();
+    return;
   }
-  emphasize(
-    (p) => (p.g !== null && srcs.has(p.g)) || (p.t !== null && dsts.has(p.t)),
-  );
+  const active = new Set<string>();
+  for (const l of links.value) {
+    if (l.from === fb || l.to === fb) active.add(pairKey(l.from, l.to));
+  }
+  emphasize((p) => p.ls.some((k) => active.has(k)));
 }
 
 function drawLinks() {
@@ -691,9 +687,21 @@ function drawLinks() {
     if (c) g.laneX = c.laneX;
   }
 
-  const addLink = (node: SVGElement, w: number, op: number, g: number | null, t: number | null) => {
+  /** 接入线最下面那个引出方：它的横线直接拐成竖线，拐角要画圆 */
+  const bottomOf = (c: { from: Group[] }) =>
+    c.from.reduce((a, b) => (b.sy > a.sy ? b : a));
+  const cornerR = (c: { ty: number; from: Group[] }) =>
+    Math.max(4, Math.min(12, (Math.max(c.ty, ...c.from.map((g) => g.sy)) - c.ty) / 2));
+  /** 这些引出方的横线要提前收一点，把拐角让给接入线的圆弧 */
+  const cornerPulls = new Map<number, number>();
+  for (const c of collectors.values()) {
+    const bottom = bottomOf(c);
+    if (Math.abs(bottom.laneX - c.laneX) < 0.5) cornerPulls.set(bottom.from, cornerR(c));
+  }
+
+  const addLink = (node: SVGElement, w: number, op: number, ls: string[]) => {
     svg.appendChild(node);
-    parts.push({ node, w, op, g, t });
+    parts.push({ node, w, op, ls });
     return node;
   };
 
@@ -705,55 +713,66 @@ function drawLinks() {
     tip.value = null;
   };
 
-  /* ① 主线：从横条末端 → 走廊 → 上行，途中在目标行高度分叉 */
+  /* ① 主线：从横条末端一条横线走进走廊，停在车道上；竖线和拐弯由 ② 画。
+        同一个引出方可能同时跟好几个目标撞（#9 的材质被 #2 占、模型被 #7 占），
+        横线要一路穿过它用到的每根车道，所以按车道**切段**画：每段只记它还没走完
+        的那几对。焦点在 #7 时，#9 那条横线亮到 #7 的车道为止，伸向 #2 的后半截
+        连同 #2 头上的箭头一起压暗——以前整根记成「#9 的线」，就会一起亮。 */
   for (const g of groups) {
-    const rr = Math.max(3, Math.min(9, (g.sy - g.topY) / 2));
-    const d = `M ${g.sx} ${g.sy} L ${g.laneX - rr} ${g.sy} Q ${g.laneX} ${g.sy} ${g.laneX} ${
-      g.sy - rr
-    } L ${g.laneX} ${g.topY}`;
-    const spine = document.createElementNS(NS, "path");
-    spine.setAttribute("d", d);
-    spine.setAttribute("fill", "none");
-    spine.setAttribute("stroke-dasharray", "6 4");
-    spine.setAttribute("opacity", "0.95");
-    stroke(spine);
-    spine.style.strokeWidth = "2";
-    spine.style.pointerEvents = "none";
-    addLink(spine, 2, 0.95, g.from, null);
+    const pull = cornerPulls.get(g.from) ?? 0;
+    const laneXOf = (to: number) => collectors.get(to)?.laneX ?? g.laneX;
+    /** 这条横线要经过的车道（升序），至少包含它最上面那个目标的车道 */
+    const stops = [
+      ...new Set([g.laneX, ...g.branches.map((b) => laneXOf(b.link.to))]),
+    ]
+      .filter((x) => x > g.sx + 0.5)
+      .sort((a, b) => a - b);
+    if (!stops.length) stops.push(g.laneX);
+    const xs = [g.sx, ...stops];
+    for (let i = 0; i < xs.length - 1; i++) {
+      const x1 = xs[i + 1];
+      const last = i === xs.length - 2;
+      // 最后一段要提前收一点，把拐角让给 ② 的圆弧
+      const x2 = last ? x1 - pull : x1;
+      if (x2 - xs[i] < 0.5) continue;
+      // 一段横线服务于「车道在它右端（含）的所有目标」：越往右，还在车上的越少
+      const ls = g.branches
+        .filter((b) => laneXOf(b.link.to) >= x1 - 0.5)
+        .map((b) => pairKey(g.from, b.link.to));
+      const d = `M ${xs[i]} ${g.sy} L ${x2} ${g.sy}`;
+      const spine = document.createElementNS(NS, "path");
+      spine.setAttribute("d", d);
+      spine.setAttribute("fill", "none");
+      spine.setAttribute("stroke-dasharray", "6 4");
+      spine.setAttribute("opacity", "0.95");
+      stroke(spine);
+      spine.style.strokeWidth = "2";
+      spine.style.pointerEvents = "none";
+      addLink(spine, 2, 0.95, ls);
+    }
 
     const hit = document.createElementNS(NS, "path");
-    hit.setAttribute("d", d);
+    hit.setAttribute("d", `M ${g.sx} ${g.sy} L ${stops[stops.length - 1]} ${g.sy}`);
     hit.setAttribute("fill", "none");
     hit.setAttribute("stroke", "transparent");
     hit.setAttribute("stroke-width", "12");
     hit.style.pointerEvents = "stroke";
     hit.style.cursor = "pointer";
     hit.addEventListener("mouseenter", (e) => {
+      const mine = new Set(g.branches.map((b) => pairKey(g.from, b.link.to)));
       const targets = new Set(g.branches.map((b) => b.link.to));
-      emphasize((p) => p.g === g.from || (p.g === null && p.t !== null && targets.has(p.t)));
+      emphasize(
+        (p) =>
+          p.ls.some(
+            (k) => mine.has(k) || targets.has(Number(k.split(":")[1])),
+          ),
+      );
       const row = boardRows.value[g.from];
       // 一处「冲突」是一对 MOD，但一对 MOD 之间常常撞了好几条路径（同一套材质、
       // 同一张原版资源）。标题按**这一行一共丢了多少条路径**说——那才是「我装它
       // 有没有用」的数字；画在图上的那一条线只占其中一部分，差别在脚注里说明。
       const total = g.branches.reduce((n, b) => n + b.link.count, 0);
       const lostAll = row?.lost ?? total;
-      /** 图上没画出来的那部分：撞在别的更早加载的行上 */
-      const dropped = g.branches.reduce((n, b) => n + b.link.dropped, 0);
-      /** 那些「别的行」分别是谁（合并同一个） */
-      const droppedNames = (() => {
-        const agg = new Map<number, number>();
-        for (const b of g.branches) {
-          for (const o of b.link.droppedOthers) {
-            agg.set(o.idx, (agg.get(o.idx) ?? 0) + o.count);
-          }
-        }
-        return [...agg.entries()]
-          .map(([idx, n]) => {
-            const other = boardRows.value[idx];
-            return other ? `#${other.rank} ${other.title}（${n} 条）` : `另一个 MOD（${n} 条）`;
-          })
-          .join("、");
-      })();
       const items: TipItem[] = [];
       for (const b of g.branches) {
         const to = boardRows.value[b.link.to];
@@ -783,11 +802,9 @@ function drawLinks() {
         title: `#${row?.rank ?? "?"} ${row?.title ?? ""}`,
         sub: `${lostAll} 条包内路径被更早加载的 MOD 占住，下面按「被谁拿走」分组`,
         items,
-        foot: dropped
-          ? `上面按最先加载的那个分组列出 ${total} 条；另有 ${dropped} 条被更早加载的 ` +
-            `${droppedNames || "另一个 MOD"}占住，同样不生效（图上每行只画最先加载那一条线）`
-          : `同一路径只能装一份：这 ${lostAll} 条生效的都是上面那些 MOD 的版本，` +
-            `本行自带的同名文件不会被游戏加载。`,
+        foot:
+          `同一路径只能装一份：这 ${lostAll} 条生效的都是上面那些 MOD 的版本，` +
+          `本行自带的同名文件不会被游戏加载。`,
       });
     });
     hit.addEventListener("mousemove", (e) => placeTip(e as MouseEvent));
@@ -795,42 +812,103 @@ function drawLinks() {
     svg.appendChild(hit);
   }
 
-  /* ② 接入线：每个目标行一根，末端一个箭头，各主线在此汇合（画个圆点） */
+  /* ② 接入线：目标行自己的车道上，一根竖线（几个引出方共用）+ 一个圆角 + 一小段横线，
+        末端就是箭头。
+        以前拆成「竖线」「横线」「箭头」三条路径叠着画，拐角处两份描边互相压着：
+        看着有毛边，还会在竖线尽头多出一小截。 */
   for (const c of collectors.values()) {
-    const maxX = Math.max(...c.from.map((g) => g.laneX));
-    const d = `M ${maxX} ${c.ty} L ${c.tx} ${c.ty}`;
+    const needY = Math.max(c.ty, ...c.from.map((g) => g.sy));
+    const rr = cornerR(c);
+    const bottom = bottomOf(c);
+    // 最下面那个引出方就在这根车道上：它的横线直接拐上来，拐角画圆
+    const rounded = Math.abs(bottom.laneX - c.laneX) < 0.5;
 
-    const line = document.createElementNS(NS, "path");
-    line.setAttribute("d", d);
-    line.setAttribute("fill", "none");
-    line.setAttribute("stroke-dasharray", "5 4");
-    line.setAttribute("marker-end", "url(#cf-arrow)");
-    line.setAttribute("opacity", "0.95");
-    stroke(line);
-    line.style.strokeWidth = "2.2";
-    line.style.pointerEvents = "none";
-    addLink(line, 2.2, 0.95, null, c.to);
+    const dFull = rounded
+      ? `M ${c.laneX - rr} ${needY} Q ${c.laneX} ${needY} ${c.laneX} ${needY - rr}` +
+        ` L ${c.laneX} ${c.ty + rr} Q ${c.laneX} ${c.ty} ${c.laneX - rr} ${c.ty} L ${c.tx} ${c.ty}`
+      : `M ${c.laneX} ${needY} L ${c.laneX} ${c.ty + rr} Q ${c.laneX} ${c.ty} ${
+          c.laneX - rr
+        } ${c.ty} L ${c.tx} ${c.ty}`;
 
+    /* 竖线按「接进来的位置」分段画，每段只承载它下面那些引出方。
+       整根画成一条时，聚焦 #9 会让只属于 #10 的那一小段（连同它的拐角）跟着变亮——
+       看着就是一截亮线头挂在一条淡线旁边，像多出来的。分段之后亮度从交汇点开始变，
+       和「这一段是谁的」对得上。 */
+    const joints = [...new Set(c.from.map((g) => g.sy))]
+      .filter((y) => y > c.ty + 0.5)
+      .sort((a, b) => b - a); // 从下往上
+
+    for (let i = 0; i < joints.length; i++) {
+      const lower = joints[i];
+      const upper = i + 1 < joints.length ? joints[i + 1] : c.ty;
+      const isBottom = i === 0;
+      const isTop = i === joints.length - 1;
+      // 这一段承载「接在它下方（含）的所有引出方」：越往上，共用它的行越多
+      const ls = [
+        ...new Set(
+          c.from
+            .filter((g) => g.sy >= lower - 0.5)
+            .map((g) => pairKey(g.from, c.to)),
+        ),
+      ];
+      // 圆角不能超过这一段自身的长度，否则会拐出这一段的范围
+      const rrB = isBottom && rounded ? Math.min(rr, Math.max(2, (lower - upper) / 2)) : 0;
+      const rrT = isTop ? Math.min(rr, Math.max(2, (lower - c.ty) / 2)) : 0;
+
+      let d = rrB
+        ? `M ${c.laneX - rrB} ${lower} Q ${c.laneX} ${lower} ${c.laneX} ${lower - rrB} L ${c.laneX} ${upper}`
+        : `M ${c.laneX} ${lower} L ${c.laneX} ${upper}`;
+      if (isTop) {
+        d = rrB
+          ? `M ${c.laneX - rrB} ${lower} Q ${c.laneX} ${lower} ${c.laneX} ${lower - rrB}`
+          : `M ${c.laneX} ${lower}`;
+        d +=
+          ` L ${c.laneX} ${c.ty + rrT} Q ${c.laneX} ${c.ty} ${c.laneX - rrT} ${c.ty}` +
+          ` L ${c.tx} ${c.ty}`;
+      }
+
+      const line = document.createElementNS(NS, "path");
+      line.setAttribute("d", d);
+      line.setAttribute("fill", "none");
+      line.setAttribute("stroke-dasharray", "6 4");
+      if (isTop) line.setAttribute("marker-end", "url(#cf-arrow)");
+      line.setAttribute("opacity", "0.95");
+      stroke(line);
+      line.style.strokeWidth = "2.2";
+      line.style.pointerEvents = "none";
+      // 只有最上面那段接着箭头，才记「指向哪一行」；下面的段只属于它的引出方
+      addLink(line, 2.2, 0.95, ls);
+    }
+
+    // 每个引出方接进来的位置点一个圆点：横线穿过竖线时，不点看着就是两条不相干的线。
+    // 最下面那个是圆角拐弯，不需要点。
     for (const g of c.from) {
+      if (g.sy <= c.ty + 0.5) continue;
+      if (rounded && g === bottom) continue;
       const dot = document.createElementNS(NS, "circle");
-      dot.setAttribute("cx", String(g.laneX));
-      dot.setAttribute("cy", String(c.ty));
-      dot.setAttribute("r", "2.6");
+      dot.setAttribute("cx", String(c.laneX));
+      dot.setAttribute("cy", String(g.sy));
+      dot.setAttribute("r", "2.4");
       dot.setAttribute("opacity", "0.95");
       dot.style.fill = "var(--danger)";
-      addLink(dot, -1, 0.95, g.from, c.to);
+      addLink(dot, -1, 0.95, [pairKey(g.from, c.to)]);
     }
 
     const hit = document.createElementNS(NS, "path");
-    hit.setAttribute("d", d);
+    hit.setAttribute("d", dFull);
     hit.setAttribute("fill", "none");
     hit.setAttribute("stroke", "transparent");
     hit.setAttribute("stroke-width", "14");
     hit.style.pointerEvents = "stroke";
     hit.style.cursor = "pointer";
     hit.addEventListener("mouseenter", (e) => {
-      const sources = new Set(c.from.map((g) => g.from));
-      emphasize((p) => p.t === c.to || (p.g !== null && sources.has(p.g)));
+      emphasize((p) =>
+        p.ls.some(
+          (k) =>
+            Number(k.split(":")[1]) === c.to ||
+            c.from.some((g) => Number(k.split(":")[0]) === g.from),
+        ),
+      );
       const row = boardRows.value[c.to];
       const items: TipItem[] = [];
       let sum = 0;
@@ -1055,8 +1133,9 @@ watch(visible, (on) => {
                 <p class="card-hint">
                   <template v-if="hasConflict">
                     横条越长、排得越靠前，权威性越高：后面行中的包内路径与前面行冲突时，判定为无效。<br />
-                    每一行只引出一根主线，接向最先加载、且占了同名路径的那个 MOD；即使被好几个更早的
-                    MOD 同时覆盖，也只画最早那一根（其余是派生结果）。多个冲突指向同一行时，在末端汇聚成一个箭头。<br />
+                    每一行引出一根主线进右侧走廊，再按「被谁占住」分叉：这一行的路径被几个更早的
+                    MOD 分别占住，就往那几行各指一根箭头（材质的归 #2、模型的归 #7 是两回事）。
+                    多根线指向同一行时，在末端汇聚成一个箭头。<br />
                     点一行＝高亮它相关的冲突：<b>所有行都还在</b>，无关的行只是变淡，图上方那行字写清它和谁冲突。悬浮连线看冲突的文件路径。<br />
                     左边有彩色竖条、名字下面挂了色片的是<b>同一个合集</b>（同合集同色，<code class="mono">3/4</code>
                     是它在合集里的位置）——合集内部的覆盖多半是作者分包，判断时得连着一起看。
