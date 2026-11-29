@@ -321,7 +321,8 @@ async function copyAddr() {
   flex-direction: column;
   background: var(--drawer-bg, var(--panel));
   border-left: 1px solid var(--border);
-  box-shadow: -18px 0 40px rgb(0 0 0 / 18%);
+  /* 侧边抽屉只往左投（皮肤里给了 --shadow-drawer，留白下用这套兜底） */
+  box-shadow: var(--shadow-drawer, -18px 0 40px rgb(0 0 0 / 18%));
   z-index: 60;
 }
 

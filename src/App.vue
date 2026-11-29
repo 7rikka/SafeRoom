@@ -433,7 +433,7 @@ function openVpkFromDetail(path: string) {
 
 <style scoped>
 /*
- * 窗口 = 自绘标题栏 + 内容。标题栏按 40px 固定高度占一行，
+ * 窗口 = 自绘标题栏 + 内容。标题栏按 32px 固定高度占一行，
  * 高度和 TitleBar.vue 里的 .titlebar 是同一个数，改一处要同时改另一处。
  */
 .frame {
@@ -448,7 +448,7 @@ function openVpkFromDetail(path: string) {
 .shell {
   position: relative;
   display: flex;
-  /* 标题栏吃掉 40px 之后，剩下的全给内容；min-height:0 让内部滚动区能正常收缩 */
+  /* 标题栏吃掉 32px 之后，剩下的全给内容；min-height:0 让内部滚动区能正常收缩 */
   flex: 1;
   min-height: 0;
   overflow: hidden;

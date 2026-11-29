@@ -1116,7 +1116,13 @@ watch(
   flex-direction: column;
   background: var(--drawer-bg);
   border-left: 1px solid var(--border-strong);
-  box-shadow: var(--shadow-lg);
+  /* 圆角只画在本体上，子元素不会跟着裁：底部 .file-bar 有自己的背景色，
+     会方方正正地铺到左下角、把圆弧那小块补成直角。overflow 裁一下子元素即可，
+     本体的投影画在 border box 外，不受影响。 */
+  overflow: hidden;
+  /* 侧边抽屉撑满窗口高度，用横向投影；`--shadow-lg` 是对话框那套「往下 24px」，
+     放在这里只会在左下角积成一团、再被窗口下沿切断 */
+  box-shadow: var(--shadow-drawer, var(--shadow-lg));
   /* 从右边界外整块推进来（位移正好等于自身宽度），比淡入更有方向感 */
   animation: drawer-in 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
 }

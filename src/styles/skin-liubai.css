@@ -84,6 +84,9 @@
 
   /* 阴影 */
   --shadow-lg: 0 24px 60px rgba(22, 29, 43, 0.16);
+  /* 侧边抽屉专用：只往左投。抽屉撑满窗口高度，往下偏的投影没地方落，
+     会在底角积成一团，还会被窗口下沿硬生生切断 */
+  --shadow-drawer: -18px 0 40px rgba(22, 29, 43, 0.14);
   --shadow-md: 0 10px 26px rgba(22, 29, 43, 0.1);
   --shadow-sm: 0 1px 3px rgba(22, 29, 43, 0.1);
   --shadow-card: 0 14px 28px rgba(22, 29, 43, 0.1), 0 0 0 1px rgba(198, 47, 36, 0.1);
@@ -188,6 +191,7 @@
   --tip-border: rgba(255, 255, 255, 0.1);
 
   --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55);
+  --shadow-drawer: -18px 0 40px rgba(0, 0, 0, 0.5);
   --shadow-md: 0 10px 26px rgba(0, 0, 0, 0.35);
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-card: 0 14px 30px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(209, 58, 44, 0.12);

@@ -4,7 +4,7 @@
  *
  * 原生标题栏是一条系统画的白/黑带子，颜色、字号、按钮全改不了，跟在用的皮肤
  * 和圆角完全对不上（托盘菜单已经是自绘卡片了，主窗口再留一条原生的就像两套软件）。
- * 所以窗口改成 `decorations: false`，这 40px 自己画：
+ * 所以窗口改成 `decorations: false`，这 32px 自己画：
  *
  *   左边   品牌位：应用标记 + 名字 + 版本号，左边距跟侧栏内容对齐；
  *   中间   空的，整条都是拖动区（双击最大化由 Tauri 的 drag 脚本处理）；
@@ -109,7 +109,7 @@ function act(fn: (w: Window) => Promise<unknown>) {
   z-index: 3;
   flex: none;
   display: flex;
-  height: 40px;
+  height: 32px;
   /* 和侧栏同一份底色：留白下一整条是白的，雾璃下一整条是玻璃 */
   background: var(--sidebar-bg);
   /* 雾璃下是玻璃，留白下 --glass-blur 没定义，退化成 0 = 不起作用 */

@@ -100,6 +100,9 @@
   /* 阴影：带一点主色，不用纯黑——纯黑压在彩底上会发脏 */
   --shadow-lg: 0 24px 60px color-mix(in srgb, var(--accent-deep) 20%, transparent),
     0 2px 8px rgba(24, 20, 34, 0.05);
+  /* 侧边抽屉专用：只往左投，没有纵向偏移。抽屉满高贴着窗口上下沿，
+     往下偏的投影没地方落，只会在底角积成一团再被窗口下沿切断 */
+  --shadow-drawer: -18px 0 40px color-mix(in srgb, var(--accent-deep) 16%, transparent);
   --shadow-md: 0 10px 26px color-mix(in srgb, var(--accent-deep) 14%, transparent),
     0 2px 6px rgba(24, 20, 34, 0.04);
   --shadow-sm: 0 1px 3px rgba(24, 20, 34, 0.07);
@@ -226,6 +229,7 @@
   --tip-border: rgba(255, 255, 255, 0.12);
 
   --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --shadow-drawer: -18px 0 40px rgba(0, 0, 0, 0.55);
   --shadow-md: 0 10px 26px rgba(0, 0, 0, 0.42);
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-card: 0 18px 44px rgba(0, 0, 0, 0.5);
@@ -593,7 +597,13 @@
 }
 
 [data-skin="wuli"] body .overlay .drawer {
+  /* 抽屉紧贴窗口上沿、下沿和右边（满高满宽），只把左侧两个角做圆：
+     圆角外面透出来的是底下那层遮罩 + 模糊后的页面颜色，所以左下角虽然压在
+     窗口下沿上，也是干净的一圈弧，不是缺口。右侧贴边，两个右角保持方角 */
   border-radius: 22px 0 0 22px;
+  /* 投影用 `--shadow-drawer`：`--shadow-lg` 是对话框那套「往下 24px」，
+     满高抽屉没地方落，只会在左下角聚成一坨，再被窗口沿切断 */
+  box-shadow: var(--shadow-drawer);
 }
 
 [data-skin="wuli"] body .overlay .dialog {
