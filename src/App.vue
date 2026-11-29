@@ -7,6 +7,7 @@ import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import DropImport from "@/components/DropImport.vue";
 import PromptDialog from "@/components/PromptDialog.vue";
 import CreateLibraryDialog from "@/components/CreateLibraryDialog.vue";
+import RequestModeDialog from "@/components/RequestModeDialog.vue";
 import ModDetailDrawer from "@/components/ModDetailDrawer.vue";
 import TitleBar from "@/components/TitleBar.vue";
 import ToastHost from "@/components/ToastHost.vue";
@@ -49,6 +50,8 @@ const noPageAnim = ref(false);
 const pageStyle = computed(() => `--page-dir:${pageDir.value}`);
 
 const selectedName = ref<string | null>(null);
+/** 全新安装首次启动：必须先选请求模式，选完才继续建库引导 */
+const showRequestMode = ref(false);
 const showCreateLibrary = ref(false);
 /**
  * 请求工坊解析页去解析某条物品（详情面板里点「工坊 #id」）。
@@ -139,9 +142,15 @@ onMounted(() => {
     // 更新偏好跟着配置走；开了「自动检查」才在启动时静默查一次
     update.init(lib.settings.value);
     if (update.prefs.value.autoCheck) void update.check(true);
-    // 第一次用：一个 MOD 库都没有。不弹这一下，六个页签全是空的，用户不知道
-    // 该从哪开始 —— 而游戏目录本身不能当库用，所以这里没有别的可选动作。
-    if (!lib.hasLibrary.value) showCreateLibrary.value = true;
+    // 全新安装先选请求模式；老配置迁移时 firstRunDone 已置 true，不会被打断。
+    // 两道引导排队弹，不叠加：选完模式才轮到「建库」。
+    if (!lib.firstRunDone.value) {
+      showRequestMode.value = true;
+    } else if (!lib.hasLibrary.value) {
+      // 第一次用：一个 MOD 库都没有。不弹这一下，六个页签全是空的，用户不知道
+      // 该从哪开始 —— 而游戏目录本身不能当库用，所以这里没有别的可选动作。
+      showCreateLibrary.value = true;
+    }
   });
   // 队列要在启动时就订阅，这样在别的页面也能看到下载角标
   void downloads.init();
@@ -286,7 +295,7 @@ function navParsed(delta: -1 | 1) {
   const ws = workshopRef.value;
   if (view.value !== "workshop" || !ws) return;
   // 建库对话框 / MOD 详情抽屉开着时不响应：底下悄悄换了内容，关掉浮层会一脸问号
-  if (showCreateLibrary.value || selected.value) return;
+  if (showRequestMode.value || showCreateLibrary.value || selected.value) return;
   if (delta < 0) {
     if (ws.canBack) ws.goBack();
     return;
@@ -312,6 +321,12 @@ function onMouseNavUp(event: MouseEvent) {
 
 function onLibraryCreated() {
   switchView("library");
+}
+
+/** 首启模式选完才放建库引导出来，两个弹窗不会叠在一起 */
+function onModeChosen() {
+  showRequestMode.value = false;
+  if (!lib.hasLibrary.value) showCreateLibrary.value = true;
 }
 
 /**
@@ -409,6 +424,8 @@ function openVpkFromDetail(path: string) {
         @open-workshop="openWorkshopItem"
         @open-vpk="openVpkFromDetail"
       />
+
+      <RequestModeDialog v-if="showRequestMode" @done="onModeChosen" />
 
       <CreateLibraryDialog
         v-if="showCreateLibrary"

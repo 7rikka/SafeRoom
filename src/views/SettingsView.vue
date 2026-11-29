@@ -49,7 +49,12 @@ import type {
   SettingsAnchor,
   VerifySteps,
 } from "@/types";
-import { DEFAULT_WORKSHOP_RELAY, WORKSHOP_RELAY_DIRECT } from "@/types";
+import {
+  DEFAULT_WORKSHOP_RELAY,
+  REQUEST_MODE_ANONYMOUS,
+  REQUEST_MODE_OWN_KEY,
+  WORKSHOP_RELAY_DIRECT,
+} from "@/types";
 import { copyText, formatDate, formatRelative, uiZoom } from "@/utils";
 
 const emit = defineEmits<{
@@ -87,7 +92,10 @@ watch(
     await nextTick();
     // v-show 刚切回来的那一帧还没有布局，得等下一帧量到的位置才是真的
     requestAnimationFrame(() => {
-      const el = document.getElementById(`set-${want.anchor}`);
+      // 旧锚点（Key / 中转）现在都在「请求模式」那张卡里，统一落到这里
+      const anchor =
+        want.anchor === "steam-key" || want.anchor === "relay" ? "request-mode" : want.anchor;
+      const el = document.getElementById(`set-${anchor}`);
       if (!el) return;
       scrollToEl(el, "center");
       flash(el);
@@ -148,10 +156,11 @@ const {
   removeLibrary,
   proxy,
   steamApiKey,
+  requestMode,
+  setRequestMode,
   setSteamKey,
   verifySteamKey,
   workshopRelay,
-  setWorkshopRelay,
   proxyUsername,
   proxyPassword,
   setProxyAuth,
@@ -243,6 +252,7 @@ const SECTIONS = [
   { key: "display", label: "显示", full: "显示与筛选" },
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
+  { key: "api-mode", label: "模式", full: "请求模式（匿名 / 自带 Key）" },
   { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
@@ -717,6 +727,8 @@ const saving = ref(false);
 const detecting = ref(false);
 const proxyInput = ref("");
 const savingProxy = ref(false);
+/** 请求模式切换中：按钮禁用，避免连点写两次配置 */
+const savingMode = ref(false);
 /** Steam Key：草稿值，点保存才写盘；key 本身不回显到调试日志 */
 const steamKeyDraft = ref("");
 const steamKeyEditing = ref(false);
@@ -724,10 +736,9 @@ const savingSteamKey = ref(false);
 const verifyingSteamKey = ref(false);
 const steamKeyResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 const showSteamKey = ref(false);
-/** 工坊浏览中转地址的草稿值；留空保存 = 用内置中转 */
+/** 工坊浏览中转地址的当前值（只读展示；`direct` 哨兵按内置中转显示） */
 const relayDraft = ref("");
-const savingRelay = ref(false);
-/** 当前配置是不是「直连 Steam」：直连时输入框让位给一行状态 */
+/** 当前配置是不是「直连 Steam」：老配置的哨兵，匿名模式按内置中转处理 */
 const relayDirect = computed(
   () => (workshopRelay.value ?? "").trim().toLowerCase() === WORKSHOP_RELAY_DIRECT,
 );
@@ -1333,6 +1344,24 @@ async function onProbe() {
   }
 }
 
+/**
+ * 切换请求模式。自带 Key 模式下必须有一把 Key：优先用输入框里的草稿，
+ * 没填就用已保存的；都没有就先拦一下，别让模式变成「自带 Key 却没有 Key」。
+ */
+async function onSetRequestMode(mode: "anonymous" | "own_key") {
+  if (mode === REQUEST_MODE_OWN_KEY && !steamKeyDraft.value.trim() && !steamApiKey.value) {
+    toast.info("请先填写 32 位 Steam Web API Key，或切回匿名模式");
+    return;
+  }
+  if (savingMode.value || mode === requestMode.value) return;
+  savingMode.value = true;
+  try {
+    await setRequestMode(mode, mode === REQUEST_MODE_OWN_KEY ? steamKeyDraft.value.trim() : null);
+  } finally {
+    savingMode.value = false;
+  }
+}
+
 async function onSaveSteamKey(value?: string) {
   const target = value ?? steamKeyDraft.value;
   savingSteamKey.value = true;
@@ -1358,31 +1387,6 @@ async function onVerifySteamKey() {
     steamKeyResult.value = { ok: false, latencyMs: 0, message: toMessage(err) };
   } finally {
     verifyingSteamKey.value = false;
-  }
-}
-
-/* ---------- 工坊浏览中转 ---------- */
-
-/**
- * 保存中转地址。空串 = 用内置中转；`direct` = 直连 Steam。
- *
- * 不做「测试连通性」按钮：Worker 的 `/` 自检页已经把 key 状态写在页面上了，
- * 再做一个按钮只会在地址写错时多绕一圈。地址错了浏览页会直接把中转返回的
- * 状态码和 body 打出来，比这里猜更准。
- */
-async function onSaveRelay(value?: string) {
-  const target = value ?? relayDraft.value;
-  savingRelay.value = true;
-  try {
-    const saved = await setWorkshopRelay(target);
-    // 存的是空串也回显内置中转地址：输入框显示「当前生效的地址」，
-    // 而不是让人对着空白猜到底走没走中转
-    if (saved !== null) {
-      relayDraft.value =
-        saved === WORKSHOP_RELAY_DIRECT ? "" : saved.trim() || DEFAULT_WORKSHOP_RELAY;
-    }
-  } finally {
-    savingRelay.value = false;
   }
 }
 
@@ -1431,6 +1435,13 @@ watch(
   },
   { immediate: true },
 );
+
+// 刚切到自带 Key 模式时把已保存的 Key 填回草稿，用户能直接改/验证
+watch(requestMode, (mode) => {
+  if (mode === REQUEST_MODE_OWN_KEY && !steamKeyEditing.value) {
+    steamKeyDraft.value = steamApiKey.value ?? "";
+  }
+});
 
 // 中转地址只有一个输入框、没有「编辑中」状态：配置变了直接覆盖草稿。
 // 直连时草稿留空——输入框里显示 "direct" 会让人以为是半截地址；
@@ -2237,6 +2248,51 @@ async function onSyncToSteam() {
           </p>
         </div>
 
+        <!-- 请求模式 -->
+        <div data-sec="api-mode" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="shield" :size="16" />
+              <h2>请求模式</h2>
+            </div>
+            <span class="status" :class="requestMode === REQUEST_MODE_OWN_KEY ? 'ok' : ''">
+              {{ requestMode === REQUEST_MODE_OWN_KEY ? "自带 Key" : "匿名" }}
+            </span>
+          </div>
+
+          <div id="set-request-mode" class="field">
+            <label class="label">工坊与服务器列表用哪种方式读取</label>
+            <div class="threads">
+              <button
+                class="thread-btn"
+                :class="{ active: requestMode === REQUEST_MODE_ANONYMOUS }"
+                :aria-pressed="requestMode === REQUEST_MODE_ANONYMOUS"
+                :disabled="savingMode"
+                @click="onSetRequestMode(REQUEST_MODE_ANONYMOUS)"
+              >
+                匿名模式
+              </button>
+              <button
+                class="thread-btn"
+                :class="{ active: requestMode === REQUEST_MODE_OWN_KEY }"
+                :aria-pressed="requestMode === REQUEST_MODE_OWN_KEY"
+                :disabled="savingMode"
+                @click="onSetRequestMode(REQUEST_MODE_OWN_KEY)"
+              >
+                自带 Key 模式
+              </button>
+            </div>
+            <p class="note">
+              <strong>匿名模式</strong>不用申请 Key：工坊与服务器列表走内置中转，工坊详情走匿名接口，装上就能用。
+            </p>
+            <p class="note warn">
+              <strong>自带 Key 模式</strong>下工坊浏览、详情和服务器列表都会带上你自己的 Key。
+              Key 失效或限流会<strong>直接报错，不会自动退回匿名</strong>；这个模式需要本机能够直连 Steam 接口，
+              连不上时请到下面的「网络代理」配置代理。
+            </p>
+          </div>
+        </div>
+
         <!-- 网络代理 -->
         <div data-sec="proxy" class="card panel">
           <div class="panel-head">
@@ -2341,15 +2397,15 @@ async function onSyncToSteam() {
             </div>
           </div>
 
-          <div id="set-steam-key" class="field">
-            <label class="label">Steam Web API Key（可选）</label>
+          <div v-if="requestMode === REQUEST_MODE_OWN_KEY" id="set-steam-key" class="field">
+            <label class="label">Steam Web API Key（自带 Key 模式必填）</label>
             <div class="row">
               <div class="pass-wrap">
                 <input
                   v-model="steamKeyDraft"
                   class="input mono"
                   :type="showSteamKey ? 'text' : 'password'"
-                  placeholder="32 位十六进制，留空则用匿名接口"
+                  placeholder="32 位十六进制 Steam Web API Key"
                   spellcheck="false"
                   autocomplete="off"
                   @input="steamKeyEditing = true"
@@ -2388,7 +2444,7 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">
-              配了密钥就优先通过 Steam 官方接口读取工坊信息；官方接口暂时不可用时自动退回匿名接口。
+              所有相关请求都会带上这把 Key；Key 无效、限流或额度用尽会明确报错，不再自动退回匿名接口。
               <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
                 去 Steam 申请密钥
               </button>
@@ -2404,59 +2460,17 @@ async function onSyncToSteam() {
             </p>
           </div>
 
-          <div id="set-relay" class="field">
+          <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
             <label class="label">工坊浏览中转</label>
-            <div class="row">
-              <input
-                v-model="relayDraft"
-                class="input mono"
-                placeholder="https://xxx.workers.dev"
-                spellcheck="false"
-                autocomplete="off"
-                :disabled="relayDirect"
-                @keydown.enter="onSaveRelay()"
-              />
-              <button
-                class="btn"
-                :disabled="savingRelay || relayDirect"
-                @click="onSaveRelay()"
-              >
-                {{ savingRelay ? "保存中…" : "保存" }}
-              </button>
-              <button
-                v-if="!relayDirect"
-                class="btn btn-ghost"
-                :disabled="savingRelay"
-                @click="onSaveRelay(WORKSHOP_RELAY_DIRECT)"
-              >
-                直连 Steam
-              </button>
-              <button
-                v-else
-                class="btn btn-ghost"
-                :disabled="savingRelay"
-                @click="onSaveRelay('')"
-              >
-                改回内置中转
-              </button>
-            </div>
-            <p v-if="relayDirect" class="probe bad">
-              <Icon name="alert" :size="13" />
-              当前直连 Steam，不经过中转——这时必须配上面的 Steam Web API Key，否则浏览页读不到列表。
-            </p>
             <p class="note">
-              默认走内置中转
-              <code class="mono">queryfile.l4d2game.workers.dev</code>
+              匿名模式下固定走内置中转
+              <code class="mono">{{ relayDirect ? DEFAULT_WORKSHOP_RELAY : relayDraft }}</code>
               （代码在 <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的
               Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，
               多人共用时不容易撞限流。
             </p>
-            <p class="note">
-              输入框留空、或者配置里没写这一项，都按「内置中转」处理；想换自己的中转，填地址保存即可。
-            </p>
             <p class="note faint">
-              「工坊 → 浏览」的标签筛选两种方式都支持——关键是请求要走
-              <code class="mono">input_json</code>，用普通查询参数传标签会被 Steam 静默忽略。
+              中转地址不再单独设置：要自带 Key 直连 Steam，请在上面切换到「自带 Key 模式」。
             </p>
           </div>
         </div>
@@ -2478,8 +2492,8 @@ async function onSyncToSteam() {
               <div>
                 <strong>搜服务器走代理</strong>
                 <p class="note">
-                  列表来自自建的中转接口（Steam 的 key 存在那边，这里不用填）。
-                  本地打不开这个域名时打开它，请求改走上面「网络代理」里那份配置；
+                  匿名模式列表来自自建中转（Key 在 Worker 那边）；自带 Key 模式直连 Steam。
+                  本地打不开这些域名时打开它，请求改走上面「网络代理」里那份配置；
                   没配代理就走系统代理。
                 </p>
               </div>

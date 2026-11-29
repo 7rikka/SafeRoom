@@ -8,7 +8,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { translateTags } from "@/tags";
 import type { BrowseItem } from "@/types";
-import { WORKSHOP_RELAY_DIRECT } from "@/types";
+import { REQUEST_MODE_OWN_KEY } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
 
 const emit = defineEmits<{
@@ -60,7 +60,7 @@ const QUICK_TAGS = [
 ];
 
 const toast = useToast();
-const { mods, modLibraries, activeId, tagLang, workshopRelay, steamApiKey } = useLibrary();
+const { mods, modLibraries, activeId, tagLang, requestMode, steamApiKey } = useLibrary();
 const { add, starting } = useDownloads();
 const favorites = useFavorites();
 
@@ -141,13 +141,12 @@ const brokenCovers = ref<string[]>([]);
 const squareCovers = ref<string[]>([]);
 
 /**
- * 只有「显式直连且没配 key」才会读不到列表：空串 / 漏配都走内置中转。
- * 中转地址的优先级和 key 一样——配了任一个就能浏览。
+ * 匿名模式一定可以浏览（走内置中转）；只有自带 Key 模式没填 Key 时才拦下来。
+ * 中转地址字段已不再决定链路，门禁只看模式。
  */
-const relayDirect = computed(
-  () => (workshopRelay.value ?? "").trim().toLowerCase() === WORKSHOP_RELAY_DIRECT,
+const configured = computed(() =>
+  requestMode.value === REQUEST_MODE_OWN_KEY ? !!steamApiKey.value : true,
 );
-const configured = computed(() => !relayDirect.value || !!steamApiKey.value);
 
 /** 库里已有的工坊 id：卡片上标「已入库」，不用每次渲染都遍历 4900 条 */
 const ownedIds = computed(() => {
@@ -519,8 +518,8 @@ async function download(item: BrowseItem) {
       <div class="gate-body">
         <h3>还读不到工坊列表</h3>
         <p>
-          现在是「直连 Steam」，需要上面填一个 Steam Web API Key；或者在设置里点
-          「改回内置中转」——内置中转把 key 放在服务端，不用自己申请，列表还有 5 分钟边缘缓存。
+          自带 Key 模式还没填 Steam Web API Key，工坊列表读不到；请到「设置 → 请求模式」填写，
+          或切回匿名模式（工坊与服务器列表走内置中转，不用自己申请 Key）。
         </p>
         <button class="btn btn-sm" @click="emit('goto-settings')">去设置</button>
       </div>
