@@ -1,8 +1,10 @@
-//! 服务器搜索器：列表来自中转接口，单台信息走 A2S。
+//! 服务器搜索器：列表按请求模式取，单台信息走 A2S。
 //!
-//! - 列表：`GET https://server.l4d2game.workers.dev/servers?region=&limit=`
-//!   （自建 Worker，见 `server-api/worker.js`；Steam 的 key 在它那边，客户端不带）。
-//!   旧的 master 协议（`hl2master:27011`）Valve 已经停用，只在下面留了实现与单测。
+//! - 列表：匿名模式 `GET https://server.l4d2game.workers.dev/servers?region=`
+//!   （自建 Worker，见 `server-api/worker.js`；Steam 的 key 在它那边，客户端不带）；
+//!   自带 Key 模式直连 `IGameServersService/GetServerList/v1/`，带上用户的 Key。
+//!   两条路共用后面的屏蔽规则与 A2S 处理。旧的 master 协议（`hl2master:27011`）
+//!   Valve 已经停用，只在下面留了实现与单测。
 //! - 状态：源引擎标准 A2S_INFO（`\xFF\xFF\xFF\xFFTSource Engine Query\0`），走裸 UDP，
 //!   返回服务器名、地图、人数、VAC、密码等。
 //!
@@ -892,6 +894,9 @@ pub fn query_many(addrs: &[SocketAddr], threads: usize) -> Vec<ServerInfo> {
 /// 说清楚该动哪个开关，别让人对着「搜不到」自己猜。
 const SERVER_RELAY: &str = "https://server.l4d2game.workers.dev/servers";
 
+/// 自带 Key 模式的直连接口。Key 只作为 query 参数传，**绝不打印拼好的 URL**。
+const SERVER_API_URL: &str = "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
+
 /// Worker 一次给多少条：**不由客户端决定**，它固定向 Steam 要满 10000 条。
 ///
 /// Steam `GetServerList` 单次响应上限是 **10000** 条（再多只能像 smsq 那样按
@@ -906,15 +911,16 @@ pub const FETCH_LIMIT: usize = 10_000;
 /// 排序本身已经按人数降序，所以先测头部就等于「先测你会点进去的那些」。
 const PING_BUDGET: usize = 200;
 
-/// 搜服务器：中转拿列表 → 剔掉被屏蔽的 → A2S 补实时延迟。
+/// 搜服务器：按模式取列表 → 剔掉被屏蔽的 → A2S 补实时延迟。
 ///
-/// 没有 `limit` 参数：Worker 固定返回最多 10000 条（Steam 的单次硬上限），
-/// 客户端只告诉它「哪个区域」。
+/// 没有 `limit` 参数：两条路都固定返回最多 10000 条（Steam 的单次硬上限），
+/// 客户端只告诉它「哪个区域」。`api_key` 有值就是自带 Key 模式。
 pub fn browse(
     region: &str,
     via_proxy: bool,
     proxy: Option<&str>,
     blocks: &[ServerBlock],
+    api_key: Option<&str>,
 ) -> AppResult<Vec<ServerInfo>> {
     let code = region_code(region);
     crate::logs::info(
@@ -925,6 +931,10 @@ pub fn browse(
             blocks.iter().filter(|b| b.enabled).count()
         ),
     );
+
+    if let Some(key) = api_key {
+        return browse_direct(code, via_proxy, proxy, blocks, key);
+    }
 
     let url = format!("{SERVER_RELAY}?region={code}");
     let agent = relay_agent(via_proxy, proxy)?;
@@ -984,6 +994,75 @@ pub fn browse(
         ));
     }
 
+    process_rows(rows, blocks)
+}
+
+/// 自带 Key 模式：直连官方 `GetServerList`。
+///
+/// filter 与 Worker 保持一致（`/server-api/worker.js`）：只取 L4D2，区域码 255
+/// 表示「全部」，不带 region 参数。错误统一走 `steam_http_error`，Key 不进日志。
+fn browse_direct(
+    code: u8,
+    via_proxy: bool,
+    proxy: Option<&str>,
+    blocks: &[ServerBlock],
+    key: &str,
+) -> AppResult<Vec<ServerInfo>> {
+    let mut filter = format!("\\appid\\{APP_ID}");
+    if code != 255 {
+        filter.push_str(&format!("\\region\\{code}"));
+    }
+    let agent = relay_agent(via_proxy, proxy)?;
+    crate::logs::net(
+        "servers",
+        format!("→ 服务器列表（直连，Key 已隐藏）· region={code}"),
+    );
+    let started = Instant::now();
+    let resp = agent
+        .get(SERVER_API_URL)
+        .query("key", key)
+        .query("filter", &filter)
+        .query("limit", &FETCH_LIMIT.to_string())
+        .call()
+        .map_err(|err| crate::workshop::steam_http_error(err, key, "服务器列表请求失败"))?;
+    let status = resp.status();
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Servers);
+    crate::logs::net(
+        "servers",
+        format!(
+            "← 直连 {status} · {}ms · {} 字节（Key 已隐藏）",
+            started.elapsed().as_millis(),
+            text.len()
+        ),
+    );
+    let json: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| AppError::other(format!("Steam 返回的不是 JSON（{e}）")))?;
+    let rows = json
+        .pointer("/response/servers")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    crate::logs::info("servers", format!("Steam 直连返回 {} 台服务器", rows.len()));
+    if rows.len() >= FETCH_LIMIT {
+        crate::logs::warn(
+            "servers",
+            format!(
+                "返回 {} 条，已顶到 Steam 单次上限 {}，结果可能被截断",
+                rows.len(),
+                FETCH_LIMIT
+            ),
+        );
+    }
+    if rows.is_empty() {
+        return Err(AppError::other(
+            "Steam 直连返回为空，换区域试试；若本机需直连 Steam，请到设置 → 网络代理配置后再试",
+        ));
+    }
+    process_rows(rows, blocks)
+}
+
+/// 两条链路共用的尾巴：屏蔽规则 + A2S 实时查询 + 排序。
+fn process_rows(rows: Vec<serde_json::Value>, blocks: &[ServerBlock]) -> AppResult<Vec<ServerInfo>> {
     // 命中规则的**不丢掉**：打上标记一起返回，前端「黑名单」页签要用它。
     // 但 A2S 预算只花在没被挡的服上——挡掉的没必要再花一次 UDP 去问。
     let mut items: Vec<ServerInfo> = Vec::new();
@@ -1007,7 +1086,7 @@ pub fn browse(
     }
     if items.is_empty() {
         return Err(AppError::other(
-            "中转返回的条目都没有地址，没法查。换个区域再试一次",
+            "接口返回的条目都没有地址，没法查。换个区域再试一次",
         ));
     }
 
@@ -1197,7 +1276,7 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
                 Ok(proxy) => {
                     crate::logs::net(
                         "servers",
-                        format!("中转请求走代理：{}", crate::workshop::mask_proxy(&raw)),
+                        format!("列表请求走代理：{}", crate::workshop::mask_proxy(&raw)),
                     );
                     builder = builder.proxy(proxy);
                 }

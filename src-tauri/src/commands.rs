@@ -20,7 +20,9 @@ use crate::library_toggle;
 use crate::lists;
 use crate::logs;
 use crate::servers::{self, ServerInfo};
-use crate::settings::{InstallMode, LibraryEntry, LibraryKind, Settings};
+use crate::settings::{
+    InstallMode, LibraryEntry, LibraryKind, Settings, REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY,
+};
 use crate::spray::{self, PixelFormat, SprayOptions};
 use crate::state::AppState;
 use crate::update;
@@ -2695,7 +2697,59 @@ pub fn window_reveal(app: tauri::AppHandle) {
     crate::tray::reveal(&app);
 }
 
-/// 保存 Steam Web API Key。空串表示清除，之后所有查询退回匿名接口。
+/// 选择请求模式（匿名 / 自带 Key），一次性把 Key 与首启标记一起落盘。
+///
+/// 前端从首启弹窗和设置页都走这里；返回整份新 Settings，省一次 `settings()` 往返。
+/// `own_key` 时 `key` 可以不传（沿用已存的那把），但必须最终有一把合法 Key——
+/// 「自带 Key 模式却没有 Key」是个不该存在的状态。匿名模式会清掉残留的 Key。
+/// Key 只做格式校验，有效性由 `steam_key_verify` 联网验证；这里不记 Key 本身。
+#[tauri::command]
+pub fn request_mode_set(
+    state: State<'_, AppState>,
+    mode: String,
+    key: Option<String>,
+) -> AppResult<Settings> {
+    let mode = match mode.trim() {
+        REQUEST_MODE_ANONYMOUS => REQUEST_MODE_ANONYMOUS,
+        REQUEST_MODE_OWN_KEY => REQUEST_MODE_OWN_KEY,
+        _ => {
+            return Err(AppError::other(
+                "请求模式只能是「匿名」或「自带 Key」",
+            ))
+        }
+    };
+
+    // 闭包里不能再调 state.settings()（Mutex 不可重入），先取一份快照。
+    let current = state.settings()?;
+    let saved_key = if mode == REQUEST_MODE_OWN_KEY {
+        let raw = key
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| current.steam_api_key())
+            .ok_or_else(|| {
+                AppError::other("自带 Key 模式需要 32 位十六进制的 Steam Web API Key")
+            })?;
+        Some(Settings::check_steam_key(&raw).ok_or_else(|| {
+            AppError::other("自带 Key 模式需要 32 位十六进制的 Steam Web API Key")
+        })?)
+    } else {
+        None
+    };
+
+    let next = state.mutate_settings(move |s| {
+        s.request_mode = mode.to_string();
+        s.steam_api_key = saved_key;
+        s.first_run_done = true;
+    })?;
+    crate::logs::info(
+        "workshop",
+        format!("请求模式已切换为 {mode}（Key 有效性未在本命令中验证）"),
+    );
+    Ok(next)
+}
+
+/// 保存 Steam Web API Key。空串表示清除，之后当前模式自动切回匿名。
 ///
 /// 只在这里做格式校验，不联网——点「验证」才会真的打一次官方接口。
 /// 返回的是「有没有配」，不回传 key 本身，免得它出现在调试窗口的命令追踪里。
@@ -2709,19 +2763,31 @@ pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<bool>
         })?)
     };
     let configured = saved.is_some();
-    state.mutate_settings(move |s| s.steam_api_key = saved)?;
+    let next = state.mutate_settings(move |s| {
+        s.steam_api_key = saved;
+        // 自带 Key 模式没了 Key 就是坏状态：直接切回匿名，别让请求拿着 None 报错
+        if !configured {
+            s.request_mode = REQUEST_MODE_ANONYMOUS.to_string();
+        }
+    })?;
     crate::logs::info(
         "workshop",
         if configured {
-            "Steam Web API Key 已保存，工坊信息优先走官方接口"
+            format!(
+                "Steam Web API Key 已保存，当前模式：{}",
+                next.request_mode()
+            )
         } else {
-            "已清除 Steam Web API Key，工坊信息走匿名接口"
+            "已清除 Steam Web API Key，请求模式切回匿名".to_string()
         },
     );
     Ok(configured)
 }
 
 /// 保存工坊浏览的中转地址（Cloudflare Worker）。
+///
+/// **UI 已不暴露这个设置，命令保留只为兼容老脚本/配置导入**：模式开关决定走
+/// 中转还是自带 Key 直连，`direct` 哨兵在匿名模式下按内置中转处理。
 ///
 /// 空串 = 用内置中转（`DEFAULT_WORKSHOP_RELAY`），`direct` = 直连 Steam。
 /// 只校验「像不像一个 http(s) 地址」，不联网：地址写错时浏览页会给出中转返回的
@@ -6170,12 +6236,18 @@ pub async fn servers_browse(
     state: State<'_, AppState>,
     region: String,
 ) -> AppResult<Vec<ServerInfo>> {
-    // 列表统一从中转接口取（key 在 Worker 那边），本地只需要两个开关：
-    // 要不要经代理出去、以及哪些服务器不该出现。
-    // 条数不传：中转固定给满 10000（Steam 单次上限），客户端只关心区域。
+    // 匿名模式从中转取（Key 在 Worker 那边）；自带 Key 模式直连官方接口。
+    // 两个分支共用下面的屏蔽规则与 A2S 处理。条数不传：接口固定给满 10000
+    // （Steam 单次上限），客户端只关心区域。
     let settings = state.settings()?;
     let via_proxy = settings.server_via_proxy;
     let proxy = settings.proxy_url();
+    let api_key = if settings.is_own_key() {
+        settings.steam_api_key()
+    } else {
+        None
+    };
+    let mode = settings.request_mode().to_string();
     // 黑名单和屏蔽规则分两份存，但判定是同一套：这里把黑名单临时拼成
     // kind = "black" 的规则一起交给 block_hit（black 优先级最高，命中即归「黑名单」）。
     let mut blocks = settings.server_blocks.clone();
@@ -6190,12 +6262,19 @@ pub async fn servers_browse(
                 enabled: true,
             }),
     );
+    // 只记模式名，不记 Key（拼进 URL 的日志会把它带出去）
     logs::info(
         "servers",
-        format!("servers_browse · region={region} · viaProxy={via_proxy}"),
+        format!("servers_browse · region={region} · viaProxy={via_proxy} · mode={mode}"),
     );
     tauri::async_runtime::spawn_blocking(move || {
-        servers::browse(&region, via_proxy, proxy.as_deref(), &blocks)
+        servers::browse(
+            &region,
+            via_proxy,
+            proxy.as_deref(),
+            &blocks,
+            api_key.as_deref(),
+        )
     })
     .await
     .map_err(|e| AppError::other(format!("查询任务异常: {e}")))?

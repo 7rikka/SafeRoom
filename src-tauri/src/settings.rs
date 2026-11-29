@@ -101,6 +101,16 @@ fn default_workshop_relay() -> String {
 /// 用户清一下地址就会掉进「必须自备 Web API Key」的状态。
 pub const WORKSHOP_RELAY_DIRECT: &str = "direct";
 
+/// 请求模式：匿名（内置中转 + 匿名官方接口）与自带 Key（所有有 Key 版的请求都带它）。
+///
+/// 存 String 不存 enum：手改坏值时若整份 Settings 反序列化失败，会连带清空
+/// libraries——那个后果比「模式认不出来，按匿名处理」严重得多。
+pub const REQUEST_MODE_ANONYMOUS: &str = "anonymous";
+pub const REQUEST_MODE_OWN_KEY: &str = "own_key";
+/// 旧配置还没迁移；也是手改坏值的收口结果
+const REQUEST_MODE_UNSET: &str = "";
+const REQUEST_MODES: [&str; 2] = [REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY];
+
 /// 默认的调试窗口快捷键
 pub const DEFAULT_DEBUG_SHORTCUT: &str = "Ctrl+F12";
 
@@ -292,10 +302,18 @@ pub struct Settings {
     /// Steam 只会返回作者做过多语言版本的字段，简介原文由作者撰写，不会被翻译。
     pub workshop_language: String,
     /// Steam Web API Key（32 位十六进制），在 https://steamcommunity.com/dev/apikey 申请。
-    /// 填了就优先走 `IPublishedFileService/GetDetails`；失败自动回退匿名接口。
+    /// **只在「自带 Key」模式下使用**：该模式下所有有 Key 版的请求都带它，
+    /// 失败直接报错、不回退匿名；匿名模式下这一项会清空，不留残留。
     /// 和代理密码一样明文存在 settings.json 里，界面会照实说明。
     #[serde(default)]
     pub steam_api_key: Option<String>,
+    /// 请求模式（[`REQUEST_MODE_ANONYMOUS`] / [`REQUEST_MODE_OWN_KEY`]）。
+    /// 空串表示老配置还没迁移，由 `Settings::load` 按 Key 有无定模式。
+    #[serde(default)]
+    pub request_mode: String,
+    /// 是否已经完成首次启动的模式选择。全新安装为 false，迁移的老配置一律 true。
+    #[serde(default)]
+    pub first_run_done: bool,
     /// 工坊浏览中转地址（Cloudflare Worker，代码在 `server-api/worker-query.js`）。
     ///
     /// 空串 = 用内置中转 [`DEFAULT_WORKSHOP_RELAY`]：漏写这一项、旧版本存成 `""`、
@@ -460,6 +478,8 @@ impl Default for Settings {
             proxy_password: None,
             workshop_language: "schinese".to_string(),
             steam_api_key: None,
+            request_mode: REQUEST_MODE_UNSET.to_string(),
+            first_run_done: false,
             workshop_relay: DEFAULT_WORKSHOP_RELAY.to_string(),
             download_threads: DEFAULT_DOWNLOAD_THREADS,
             download_strategy: DEFAULT_DOWNLOAD_STRATEGY.to_string(),
@@ -585,12 +605,24 @@ impl InstallMode {
 impl Settings {
     pub fn load(path: &Path) -> Self {
         let Ok(text) = std::fs::read_to_string(path) else {
+            // 全新安装：模式还没选，首启弹窗要弹
             return Self::default();
         };
         let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
         // 手改配置文件是支持的路子（设置页崩了、批量改路径），所以读进来先收口一次：
         // 前端的高亮、后端的切块都按内存里这份走，只在一个地方修正就够了。
         settings.sanitize();
+        // 迁移只在这里做，不能放进 sanitize()：只有 read_to_string 成功才说明是
+        // 老配置升级，全新安装得保留 first_run_done = false 让首启弹窗出来。
+        if !REQUEST_MODES.contains(&settings.request_mode.as_str()) {
+            settings.request_mode = if settings.steam_api_key().is_some() {
+                REQUEST_MODE_OWN_KEY
+            } else {
+                REQUEST_MODE_ANONYMOUS
+            }
+            .to_string();
+            settings.first_run_done = true;
+        }
         settings
     }
 
@@ -608,6 +640,12 @@ impl Settings {
             .download_cdn_ip
             .as_deref()
             .and_then(crate::cdn_ip::normalize_ip);
+
+        // 请求模式：坏值收敛成「未迁移」，交给 load 按 Key 有无定模式；
+        // 这里不能置 first_run_done，否则老配置升级也会弹首启框
+        if !REQUEST_MODES.contains(&self.request_mode.as_str()) {
+            self.request_mode = REQUEST_MODE_UNSET.to_string();
+        }
 
         // 切页动画：效果和缓动是白名单（认不出来回落默认），时长是连续量（夹到边界）
         if !PAGE_MOTION_EFFECTS.contains(&self.page_motion.as_str()) {
@@ -741,11 +779,42 @@ impl Settings {
         Some(key.to_ascii_lowercase())
     }
 
-    /// 填了 key 就走官方接口；空串一律按没配处理。
+    /// 自填的 Key，格式不对或空串一律按没配处理。
+    ///
+    /// **仅自带 Key 模式使用**：调用方必须按模式处理 `None`/失败并明确报错，
+    /// 不能静默退回匿名接口（那是首启时就选好的另一种模式）。
     pub fn steam_api_key(&self) -> Option<String> {
         self.steam_api_key
             .as_deref()
             .and_then(Self::check_steam_key)
+    }
+
+    /// 生效的请求模式；老配置/手改坏值按「有没有有效 Key」推导。
+    pub fn request_mode(&self) -> &'static str {
+        match self.request_mode.trim() {
+            REQUEST_MODE_OWN_KEY => REQUEST_MODE_OWN_KEY,
+            REQUEST_MODE_ANONYMOUS => REQUEST_MODE_ANONYMOUS,
+            _ => {
+                if self.steam_api_key().is_some() {
+                    REQUEST_MODE_OWN_KEY
+                } else {
+                    REQUEST_MODE_ANONYMOUS
+                }
+            }
+        }
+    }
+
+    pub fn is_own_key(&self) -> bool {
+        self.request_mode() == REQUEST_MODE_OWN_KEY
+    }
+
+    /// 匿名模式实际用的中转地址。
+    ///
+    /// `workshop_relay()` 用 `None` 表示老配置的 `direct` 哨兵；匿名模式下
+    /// 那个值没有意义（没有 Key 就直连不了），统一回落到内置中转。
+    pub fn effective_relay(&self) -> String {
+        self.workshop_relay()
+            .unwrap_or_else(|| DEFAULT_WORKSHOP_RELAY.to_string())
     }
 
     /// 工坊浏览中转地址（已规范化）：`None` = 直连 Steam。
@@ -924,6 +993,47 @@ mod settings_tests {
         };
         good.sanitize();
         assert_eq!(good.download_cdn_ip.as_deref(), Some("1.2.3.4"));
+    }
+
+    /// 全新安装（配置文件不存在）要弹首启模式框；老配置升级按 Key 有无定模式，
+    /// 并且绝不再弹——用户已经用过一阵子了，不该被打断。
+    #[test]
+    fn migrates_request_mode_without_prompting_existing_users() {
+        use super::{REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY};
+
+        let base = std::env::temp_dir().join(format!(
+            "saferoom-mode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let fresh = Settings::load(&base.join("missing.json"));
+        assert!(!fresh.first_run_done, "全新安装还没选模式");
+        assert_eq!(fresh.request_mode().to_string(), REQUEST_MODE_ANONYMOUS);
+
+        let with_key = base.join("with-key.json");
+        std::fs::write(
+            &with_key,
+            r#"{"steamApiKey":"0123456789abcdef0123456789ABCDEF"}"#,
+        )
+        .unwrap();
+        let with_key = Settings::load(&with_key);
+        assert_eq!(with_key.request_mode, REQUEST_MODE_OWN_KEY);
+        assert!(with_key.first_run_done);
+
+        let no_key = base.join("no-key.json");
+        std::fs::write(&no_key, r#"{"workshopRelay":"direct"}"#).unwrap();
+        let no_key = Settings::load(&no_key);
+        assert_eq!(no_key.request_mode, REQUEST_MODE_ANONYMOUS);
+        assert!(no_key.first_run_done);
+        // 匿名模式下 `direct` 哨兵没有意义（没 Key 直连不了），兜回内置中转
+        assert_eq!(no_key.effective_relay(), super::DEFAULT_WORKSHOP_RELAY);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
 

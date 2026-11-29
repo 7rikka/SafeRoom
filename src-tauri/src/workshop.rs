@@ -6,9 +6,10 @@
 //!    就是 `https://cdn.steamusercontent.com/ugc/...` 直链（匿名、无需登录）。
 //!    CDN 是 GCS 后端，支持 `Range`，实测 4 并发比单线程快 2~3 倍。
 //!
-//! 元数据优先走 `IPublishedFileService/GetDetails`（带用户填的 Steam Web API Key），
-//! 没配 key 或官方接口失败时回退 `ISteamRemoteStorage/GetPublishedFileDetails`（匿名）。
-//! 下载直链始终从匿名接口取：官方接口不保证返回 `file_url`。
+//! 元数据按「请求模式」分流：匿名模式走 `ISteamRemoteStorage/GetPublishedFileDetails`；
+//! 自带 Key 模式走 `IPublishedFileService/GetDetails`，失败直接报错、**不回退匿名**
+//! （回退会把用户选的模式偷偷改掉，403/限流也就看不出来了）。
+//! 下载直链始终从匿名接口取：官方接口不保证返回 `file_url`，这是接口能力差异，不是回退。
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -731,11 +732,34 @@ fn clean_detail(e: impl std::fmt::Display) -> String {
 
 /// 官方接口用 GET，key 会出现在 URL 里；ureq 的错误文本会带上整条 URL，
 /// 直接记进日志就等于把密钥写出来了。所有对外错误一律先过这里。
-fn redact_key(text: String, key: &str) -> String {
+pub(crate) fn redact_key(text: String, key: &str) -> String {
     if key.is_empty() {
         text
     } else {
         text.replace(key, "***")
+    }
+}
+
+/// 自带 Key 模式所有直连请求的统一错误映射（工坊、服务器共用）。
+///
+/// 403/429 是用户能在设置里处理的问题，必须说清楚；5xx 是 Steam 那边挂了；
+/// 其余按「网络不通」处理并指向代理设置。ureq 的错误文本会带整条 URL，
+/// 这里先脱敏再往外传，调用方也不要再打印原始 `ureq::Error`。
+pub(crate) fn steam_http_error(err: ureq::Error, key: &str, op: &str) -> AppError {
+    match err {
+        ureq::Error::Status(403, _) => AppError::other(format!(
+            "{op}：Steam API Key 无效或没有权限。请到 https://steamcommunity.com/dev/apikey 确认 Key 有效且未吊销。"
+        )),
+        ureq::Error::Status(429, _) => AppError::other(format!(
+            "{op}：Steam 接口限流或额度用尽。稍后再试，或检查该 Key 的调用额度。"
+        )),
+        ureq::Error::Status(code, _) if code >= 500 => AppError::other(format!(
+            "{op}：Steam 服务暂时不可用（HTTP {code}）。"
+        )),
+        other => AppError::other(format!(
+            "{op}：{}；若本机直连不通，请到「设置 → 网络代理」配置代理",
+            redact_key(clean_detail(other), key)
+        )),
     }
 }
 
@@ -890,22 +914,17 @@ pub fn language_code(lang: &str) -> u32 {
     }
 }
 
-/// 批量拉详情：配了 Steam Web API Key 就先问官方接口，失败一律回退匿名接口。
+/// 批量拉详情：模式决定走哪条接口，**自带 Key 模式失败直接上抛，不回退匿名**。
 ///
-/// 回退必须是「静默降级」而不是报错：key 可能过期、被 Steam 限流、或者用户代理
-/// 到不了官方域名，但匿名接口本来就能拿到同样的公开数据，不该让解析整个失效。
+/// 以前「官方失败就静默降级」看着友好，实际上把 403/限流/直连不通全藏起来了：
+/// 用户以为 Key 能用，解析也「成功」了，只是数据来自另一条链路。现在两种模式
+/// 是首启时明确选的，Key 失效就该明确报错，让用户自己去修 Key 或换回匿名。
 fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json::Value>> {
-    if let Some(key) = settings.steam_api_key() {
-        match official_details_json(ids, settings, &key, Duration::from_secs(15)) {
-            Ok(details) => return Ok(details),
-            Err(err) => {
-                crate::logs::warn(
-                    "http",
-                    format!("官方接口不可用（{err}），这一轮改走匿名接口"),
-                );
-                crate::logs::progress("官方接口暂时不可用，改用匿名接口…");
-            }
-        }
+    if settings.is_own_key() {
+        let key = settings.steam_api_key().ok_or_else(|| {
+            AppError::other("自带 Key 模式下没有可用的 Steam Web API Key，请到「设置 → 请求模式」填写")
+        })?;
+        return official_details_json(ids, settings, &key, Duration::from_secs(15));
     }
     legacy_details_json(ids, settings)
 }
@@ -945,14 +964,9 @@ fn official_details_json(
     for (name, value) in &form {
         request = request.query(name, value);
     }
-    let resp = request.call().map_err(|err| match err {
-        ureq::Error::Status(403, _) => AppError::other("Steam Web API Key 无效（HTTP 403）"),
-        ureq::Error::Status(429, _) => AppError::other("官方接口请求过于频繁（HTTP 429）"),
-        other => AppError::other(format!(
-            "官方接口请求失败：{}",
-            redact_key(clean_detail(other), key)
-        )),
-    })?;
+    let resp = request
+        .call()
+        .map_err(|err| steam_http_error(err, key, "工坊详情请求失败"))?;
     let status = resp.status();
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
@@ -972,7 +986,7 @@ fn official_details_json(
         .unwrap_or(0);
     if result != 1 {
         return Err(AppError::other(format!(
-            "官方接口拒绝请求（result={result}），检查 key 是否有效"
+            "工坊详情请求失败：Steam 拒绝了请求（result={result}），请检查 Key 是否有效、是否有接口权限"
         )));
     }
     let mut details = json
@@ -1011,7 +1025,7 @@ pub fn verify_key(key: &str, settings: &Settings) -> AppResult<ProbeResult> {
         Ok(_) => Ok(ProbeResult {
             ok: true,
             latency_ms: started.elapsed().as_millis() as u64,
-            message: "Steam Web API Key 可用，工坊信息将优先从官方接口读取".to_string(),
+            message: "Key 可用，自带 Key 模式下工坊与服务器请求都会带它".to_string(),
         }),
         Err(err) => Ok(ProbeResult {
             ok: false,
@@ -1873,12 +1887,17 @@ fn browse_query_type(sort: &str) -> u32 {
     }
 }
 
-/// 拉一页工坊列表。配了中转地址就走 Worker，否则直连 Steam（要本地 API Key）。
+/// 拉一页工坊列表。模式决定链路：匿名走内置中转（Key 在 Worker），
+/// 自带 Key 走官方 `QueryFiles` 直连；不再由中转地址字段决定。
 pub fn browse(query: &BrowseQuery, settings: &Settings) -> AppResult<BrowsePage> {
     let plan = BrowsePlan::new(query);
-    match settings.workshop_relay() {
-        Some(relay) => browse_via_relay(&relay, &plan, settings),
-        None => browse_direct(&plan, settings),
+    if settings.is_own_key() {
+        let key = settings.steam_api_key().ok_or_else(|| {
+            AppError::other("自带 Key 模式下没有可用的 Steam Web API Key，请到「设置 → 请求模式」填写")
+        })?;
+        browse_direct(&plan, settings, &key)
+    } else {
+        browse_via_relay(&settings.effective_relay(), &plan, settings)
     }
 }
 
@@ -1951,14 +1970,8 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
     parse_browse_page(&json, plan.page)
 }
 
-fn browse_direct(plan: &BrowsePlan, settings: &Settings) -> AppResult<BrowsePage> {
-    let Some(key) = settings.steam_api_key() else {
-        return Err(AppError::other(
-            "当前是「直连 Steam」，需要 Steam Web API Key（https://steamcommunity.com/dev/apikey 申请，\
-             填在「设置 → 网络」）。不想自己申请就在设置里点「改回内置中转」，装上就能翻工坊。",
-        ));
-    };
-
+/// 自带 Key 模式的工坊浏览；Key 由调用方按模式取好并校验过，失败不回退中转。
+fn browse_direct(plan: &BrowsePlan, settings: &Settings, key: &str) -> AppResult<BrowsePage> {
     let app_id: u32 = APP_ID.parse().unwrap_or(550);
     let mut input = serde_json::json!({
         "appid": app_id,
@@ -1999,18 +2012,10 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings) -> AppResult<BrowsePage
     let agent = agent(settings.proxy_url().as_deref())?;
     let resp = agent
         .get(QUERY_API_URL)
-        .query("key", &key)
+        .query("key", key)
         .query("input_json", &input.to_string())
         .call()
-        .map_err(|err| match err {
-            ureq::Error::Status(403, _) => {
-                AppError::other("Steam 拒绝了请求（HTTP 403）：API Key 可能无效或已失效")
-            }
-            ureq::Error::Status(429, _) => AppError::other(
-                "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。",
-            ),
-            other => AppError::other(redact_key(net_hint(other), &key)),
-        })?;
+        .map_err(|err| steam_http_error(err, key, "工坊浏览失败"))?;
 
     let status = resp.status();
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);

@@ -6,7 +6,8 @@
 - 代码位置：`src-tauri/src/workshop.rs`（函数名在每节末尾标出）
 - 想直接在命令行复现一遍、看真实返回 → [`workshop-curl.md`](./workshop-curl.md)（可直接粘的 curl）
 - 默认全部**不需要 API key**，也不需要 SteamCMD；只读公开数据。
-  用户也可以在设置里填自己的 Steam Web API Key，让物品信息优先走官方接口：
+  首次启动要在「匿名 / 自带 Key」中选一种：匿名模式的工坊与服务器列表走内置中转、
+  详情走匿名接口；自带 Key 模式所有有 Key 版的请求都带用户自己的 Key，**失败直接报错、不回退匿名**。
   见 [`workshop-official-api.md`](./workshop-official-api.md)
 - 所有请求都走 `agent()`：`connect timeout 6s`、整体 `timeout 15s`、UA `SafeRoom/<版本>`（`USER_AGENT`，由 `CARGO_PKG_VERSION` 拼出）
 - 代理策略：手填代理优先，没填就跟 Windows 系统代理；`cfg!(test)` 下强制直连
@@ -19,9 +20,9 @@
 
 | # | 接口 | 用途 | 域名 | 需要 key | 建议走代理 |
 | - | --- | --- | --- | --- | --- |
-| 1 | `ISteamRemoteStorage/GetPublishedFileDetails/v1/` | 物品详情（标题、大小、**直链**、作者）；配 key 时作为回退 | `api.steampowered.com` | 否 | 是（国内常不通） |
-| 1.5 | `IPublishedFileService/GetDetails/v1/` | 配了 Steam Web API Key 时**优先**用它取物品信息 | `api.steampowered.com` | 是（用户自己申请） | 是 |
-| 1.6 | `IPublishedFileService/QueryFiles/v1/` | **浏览列表**：排序 / 标签 / 搜索分页，每页固定 100 条。参数与实测结论见 [`workshop-official-api.md`](./workshop-official-api.md) 第 8 节，中转在 `server-api/worker-query.js` | `api.steampowered.com` | 是（经 Worker 中转，客户端不带 key） | 中转后由 Worker 出网 |
+| 1 | `ISteamRemoteStorage/GetPublishedFileDetails/v1/` | 物品详情（标题、大小、**直链**、作者）；匿名模式用，下载直链始终走它 | `api.steampowered.com` | 否 | 是（国内常不通） |
+| 1.5 | `IPublishedFileService/GetDetails/v1/` | 自带 Key 模式用它取物品信息，失败直接报错 | `api.steampowered.com` | 是（用户自己申请） | 是 |
+| 1.6 | `IPublishedFileService/QueryFiles/v1/` | **浏览列表**：排序 / 标签 / 搜索分页，每页固定 100 条。匿名模式经 Worker（客户端不带 key），自带 Key 模式客户端直连；参数见 [`workshop-official-api.md`](./workshop-official-api.md) 第 8 节 | `api.steampowered.com` | 自带 Key 模式为是 | 看模式的代理开关 |
 | 2 | `ISteamRemoteStorage/GetCollectionDetails/v1/` | 判断是否合集、取子项 id | `api.steampowered.com` | 否 | 是 |
 | 3 | `file_url` 直链 | 真正下 VPK 的 CDN | `cdn.steamusercontent.com` | 否 | 否（直连通常更快） |
 | 4 | `steamcommunity.com/sharedfiles/filedetails/` | 抓中文标题/简介/作者昵称（HTML） | `steamcommunity.com` | 否 | 必须（有 DNS 污染） |
@@ -29,9 +30,10 @@
 
 ## 1. 物品详情：`GetPublishedFileDetails`
 
-> 配了 Steam Web API Key 时，这一节会退居回退路径：优先走
-> `IPublishedFileService/GetDetails`，字段差异、归一化和下载直链例外写在
-> [`workshop-official-api.md`](./workshop-official-api.md)。**下载直链永远走本节这个匿名接口**。
+> 匿名模式走这一节；自带 Key 模式改走 `IPublishedFileService/GetDetails`，
+> 且失败不回退到这里。字段差异、归一化写在
+> [`workshop-official-api.md`](./workshop-official-api.md)。**下载直链永远走本节这个匿名接口**
+> （官方接口不返回 `file_url`，这是接口能力差异，不是回退）。
 
 ```http
 POST https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/
