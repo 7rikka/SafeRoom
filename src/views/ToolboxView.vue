@@ -4546,8 +4546,19 @@ function copyXhairAutoexec() {
     <div v-else-if="tab === 'vpk'" class="pane">
       <div class="vpk-grid">
         <div ref="vpkCardEl" class="card panel">
-          <div class="panel-head">
-            <h2>结构预览</h2>
+          <div class="panel-head vpk-head">
+            <!-- 标题和事实串打包成一组：这样标题行的两端只跟「四个按钮」分，
+                 按钮放不下就整块落到下一行、贴右，不会夹在中间把事实串挤开 -->
+            <div class="vpk-title">
+              <h2>结构预览</h2>
+              <!-- 文件名 / 版本 / 文件数跟标题同一行：这三个是「这个包是什么」，
+                   跟右边四个操作按钮属于两类信息，别各占一行 -->
+              <div v-if="vpk" class="vpk-facts">
+                <span class="mono" :title="vpk.fileName">{{ vpk.fileName }}</span>
+                <span class="chip">v{{ vpk.version }}</span>
+                <span class="chip">{{ vpk.fileCount }} 个文件 · {{ formatBytes(vpk.totalBytes) }}</span>
+              </div>
+            </div>
             <div class="head-actions">
               <button
                 class="btn btn-ghost btn-sm"
@@ -4581,10 +4592,29 @@ function copyXhairAutoexec() {
           </div>
 
           <template v-else>
-            <div class="vpk-facts">
-              <span class="mono">{{ vpk.fileName }}</span>
-              <span class="chip">v{{ vpk.version }}</span>
-              <span class="chip">{{ vpk.fileCount }} 个文件 · {{ formatBytes(vpk.totalBytes) }}</span>
+            <!-- 筛选框只占一小段（长 placeholder 会把整行撑满），展开/收起紧跟在它后面 -->
+            <div class="vpk-tools">
+              <!-- 按文件名筛选：两万多个文件的包，靠点目录一层层找太慢 -->
+              <label class="vpk-search">
+                <Icon name="search" :size="13" class="vpk-search-icon" />
+                <input
+                  v-model="vpkFilter"
+                  class="input"
+                  placeholder="筛选文件名，可带目录（hud/vgui）"
+                  spellcheck="false"
+                  title="按文件名筛选，也可以带目录，例如 hud / materials/vgui"
+                  @keydown.esc="vpkFilter = ''"
+                />
+                <button
+                  v-if="vpkFilter"
+                  class="clear"
+                  title="清空筛选（Esc）"
+                  @click.prevent="vpkFilter = ''"
+                >
+                  <Icon name="x" :size="11" />
+                </button>
+              </label>
+
               <span class="facts-actions">
                 <button
                   class="link"
@@ -4603,34 +4633,14 @@ function copyXhairAutoexec() {
                   <Icon name="arrowUp" :size="11" /> 全部收起
                 </button>
               </span>
-            </div>
 
-            <!-- 按文件名筛选：两万多个文件的包，靠点目录一层层找太慢 -->
-            <label class="vpk-search">
-              <Icon name="search" :size="13" class="vpk-search-icon" />
-              <input
-                v-model="vpkFilter"
-                class="input"
-                placeholder="按文件名筛选，也可以带目录（如 hud / materials/vgui）"
-                spellcheck="false"
-                @keydown.esc="vpkFilter = ''"
-              />
-              <button
-                v-if="vpkFilter"
-                class="clear"
-                title="清空筛选（Esc）"
-                @click.prevent="vpkFilter = ''"
-              >
-                <Icon name="x" :size="11" />
-              </button>
-            </label>
-
-            <div v-if="filterQuery" class="vpk-hit" :class="{ none: !filterHits.files }">
-              {{
-                filterHits.files
-                  ? `筛出 ${filterHits.files} 个文件`
-                  : `没有文件名包含「${vpkFilter.trim()}」的条目`
-              }}
+              <span v-if="filterQuery" class="vpk-hit" :class="{ none: !filterHits.files }">
+                {{
+                  filterHits.files
+                    ? `筛出 ${filterHits.files} 个文件`
+                    : `没有文件名包含「${vpkFilter.trim()}」的条目`
+                }}
+              </span>
             </div>
 
             <!-- 行数很多的包（几千个文件）不做过渡：几百个元素同时 FLIP 会明显掉帧，
@@ -5978,7 +5988,10 @@ function copyXhairAutoexec() {
   flex: 0 0 auto;
 }
 
-.vpk-grid .panel-head > h2 {
+/* 结构预览的 h2 现在包在 .vpk-title 里（不是 panel-head 的直接子元素了），
+   这里一并保住它不被压扁 */
+.vpk-grid .panel-head > h2,
+.vpk-head .vpk-title h2 {
   flex: 0 0 auto;
   white-space: nowrap;
 }
@@ -6574,28 +6587,78 @@ function copyXhairAutoexec() {
   margin-top: 6px;
 }
 
+/* 标题行：标题 + 文件名 / 版本 / 文件数 / 大小 + 右侧四个操作按钮。
+   `margin-right: auto` 把前三项收成靠左的一组，按钮自然顶到右边；
+   面板窄的时候整串事实折行，不许把标题压成竖排。 */
+.vpk-head {
+  align-items: center;
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+/* 标题 + 事实串是一组，一起换成两行也只跟按钮分左右 */
+.vpk-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  row-gap: 8px;
+  min-width: 0;
+}
+
+/* 按钮若被挤到自己一行，跟标题左对齐排成一块（同一行时由 space-between 顶到右边） */
+
+/* 这一行混着 13px 的标题、11px 的等宽包名和 22px 高的 chip，
+   统一行高后各元素的中线才对得齐，不会一个高一个低 */
+.vpk-head h2,
+.vpk-facts,
+.vpk-facts .mono {
+  line-height: 22px;
+}
+
 .vpk-facts {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
-  margin-bottom: 10px;
+  min-width: 0;
   font-size: 11px;
 }
 
+/* 包名可能很长（工坊下下来的常常带一串描述），留 220px 就够认出是哪个包 */
+.vpk-facts .mono {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vpk-facts .chip {
+  flex: 0 0 auto;
+}
+
 .facts-actions {
-  margin-left: auto;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 10px;
 }
 
-/* 结构树筛选：输入框占满一行，命中数贴在右下角的小字里 */
+/* 筛选行：输入框只占一段，展开/收起紧跟在它后面，命中数推到行尾 */
+.vpk-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 7px;
+}
+
+/* 结构树筛选：这一行由筛选框和展开/收起填满，筛选框自己吃掉剩下的宽度 */
 .vpk-search {
   position: relative;
   display: flex;
   align-items: center;
-  margin-bottom: 7px;
+  flex: 1 1 auto;
+  min-width: 120px;
 }
 
 .vpk-search .input {
@@ -6633,7 +6696,12 @@ function copyXhairAutoexec() {
 }
 
 .vpk-hit {
-  margin: -1px 0 7px;
+  /* 跟着展开/收起排在后面；文案长了自己截断，不去挤筛选框里的字 */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--text-3);
 }
