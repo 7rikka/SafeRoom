@@ -4039,10 +4039,16 @@ pub async fn debug_mode_set(
         logs::info("debug", "调试模式已开启，开始记录后台日志");
         logs::info("debug", format!("配置目录：{config_path}"));
         let handle = app.clone();
-        tauri::async_runtime::spawn_blocking(move || debug_window::open(&handle))
+        let opened = tauri::async_runtime::spawn_blocking(move || debug_window::open(&handle))
             .await
-            .map_err(|e| AppError::other(format!("日志窗口任务异常: {e}")))?
-            .map_err(AppError::other)?;
+            .map_err(|e| AppError::other(format!("日志窗口任务异常: {e}")))?;
+        if let Err(err) = opened {
+            // 窗口没开出来就别让配置留在 true：否则界面是关的、下次启动却会
+            // 又试着弹一个注定失败的窗口。日志收集也跟着退回关闭。
+            let _ = state.mutate_settings(|s| s.debug_mode = false);
+            logs::set_enabled(false);
+            return Err(AppError::other(err));
+        }
     } else {
         // 先关窗口再停收集：关窗事件里不会再补一条日志
         let handle = app.clone();

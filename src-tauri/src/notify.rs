@@ -336,7 +336,7 @@ fn ensure_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(win) = app.get_webview_window(LABEL) {
         return Some(win);
     }
-    match WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("notify.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("notify.html".into()))
         .title("SafeRoom 提醒")
         .inner_size(WIDTH, HEIGHT)
         .decorations(false)
@@ -352,9 +352,11 @@ fn ensure_window(app: &AppHandle) -> Option<WebviewWindow> {
         // 光靠 `focused(false)` 只影响首次创建，后面 show() 照样会把焦点抢走
         .focusable(false)
         .focused(false)
-        .visible(false)
-        .build()
-    {
+        .visible(false);
+    if let Some(args) = crate::main_browser_args(app) {
+        builder = builder.additional_browser_args(&args);
+    }
+    match builder.build() {
         Ok(win) => Some(win),
         Err(e) => {
             crate::logs::warn("notify", format!("提醒窗口创建失败: {e}"));

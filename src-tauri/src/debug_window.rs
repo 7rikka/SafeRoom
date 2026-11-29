@@ -17,11 +17,17 @@ pub fn open(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("debug.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("debug.html".into()))
         .title("后台日志 · 调试模式")
         .inner_size(880.0, 560.0)
         .min_inner_size(520.0, 320.0)
-        .resizable(true)
+        .resizable(true);
+    // 必须和主窗口用同一组浏览器参数：否则同一个 user data dir 下 WebView2
+    // 会拒绝第二个环境，报 0x8007139F（「组或资源的状态不是…」）。
+    if let Some(args) = crate::main_browser_args(app) {
+        builder = builder.additional_browser_args(&args);
+    }
+    builder
         .build()
         .map(|_| ())
         .map_err(|e| format!("无法打开日志窗口：{e}"))

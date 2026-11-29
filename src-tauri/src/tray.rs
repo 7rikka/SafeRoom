@@ -97,7 +97,7 @@ fn menu_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
         return Some(win);
     }
 
-    let win = WebviewWindowBuilder::new(app, MENU, WebviewUrl::App("tray.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, MENU, WebviewUrl::App("tray.html".into()))
         .title("SafeRoom 菜单")
         .inner_size(CARD_W + SHADOW_PAD * 2.0, CARD_H + SHADOW_PAD * 2.0)
         .decorations(false)
@@ -110,7 +110,11 @@ fn menu_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
         .minimizable(false)
         .closable(false)
         .focused(false)
-        .visible(false)
+        .visible(false);
+    if let Some(args) = crate::main_browser_args(app) {
+        builder = builder.additional_browser_args(&args);
+    }
+    let win = builder
         .build()
         .map_err(|e| crate::logs::warn("tray", format!("托盘菜单窗口创建失败：{e}")))
         .ok()?;

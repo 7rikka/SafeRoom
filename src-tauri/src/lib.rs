@@ -46,6 +46,20 @@ pub use error::{AppError, AppResult};
 use state::AppState;
 use tauri::{Emitter, Manager};
 
+/// 动态创建的 WebView 必须沿用主窗口的浏览器参数。
+///
+/// WebView2 在同一个 user data dir 下只认第一份环境配置：`additionalBrowserArgs`
+/// 不一致时第二个 WebView 创建会失败，报 `0x8007139F`（组或资源的状态不是执行
+/// 请求操作的正确状态）。字符串从主窗口配置里读，免得和 `tauri.conf.json` 写两份。
+pub(crate) fn main_browser_args<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<String> {
+    app.config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .and_then(|w| w.additional_browser_args.clone())
+}
+
 /// 带命令行参数启动：`SafeRoom.exe "saferoom://item/2927231410"`。
 ///
 /// 浏览器里的「使用 SafeRoom 下载」按钮通过注册表拉起的正是这条命令。
@@ -107,6 +121,12 @@ pub fn run_with(initial: Option<String>) {
                 logs::info("debug", "调试模式已恢复（上次退出时处于开启状态）");
                 if let Err(e) = debug_window::open(&handle) {
                     logs::warn("debug", e);
+                    // 跟运行时打开失败保持一致：配置别留在 true，不然每次启动
+                    // 都会重试一个开不出来的窗口。
+                    if let Some(state) = handle.try_state::<AppState>() {
+                        let _ = state.mutate_settings(|s| s.debug_mode = false);
+                    }
+                    logs::set_enabled(false);
                 }
             }
 
