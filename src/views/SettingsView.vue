@@ -329,12 +329,15 @@ function jumpSec(key: string) {
 /**
  * 滚动的每一帧只算一次。
  *
- * 判据是「卡片顶端越过判定线」（线怎么取见下面），取最后一个满足的——比逐个比较
- * 距离稳，也不会在两个区块之间来回跳。
+ * 判据是「卡片顶端越过判定线」（线怎么取见下面）。两列布局里两列会同时压在屏幕上，
+ * 怎么分见 `spyScroll` 里那段「先认左列」的说明。
  */
 let spyFrame = 0;
 /** 停手后再补算一次的定时器：平滑滚动的最后几像素不一定还有 scroll 事件 */
 let spySettle: number | undefined;
+
+/** 换高亮的死区：冠军只比现在这块近这么几像素时不换，免得在判定线附近来回抖 */
+const SPY_DEADBAND = 18;
 
 function onScroll() {
   spyScroll();
@@ -388,22 +391,68 @@ function spyScroll() {
       jumpedTo = null;
     }
     /*
-     * 两列布局里同一行的两张卡 top 完全相等，顺序也不再单调递增，
-     * 不能再用「遇到不满足就 break」——那会在第一行右列就断掉，高亮卡住不动。
-     * 改成整表扫一遍，取「已经越过判定线、且最靠下」的那块。
+     * 收候选：顶端已经越过判定线、还没整块滚出屏幕的卡。
+     *
+     * 两列（`.stack.two-col` 是 `columns: 2`）是把整串分区**从中间劈开**的：
+     * 左列是目录前半、右列是后半，两列顶边齐平、同时往下走。所以同一时刻屏幕
+     * 里必然同时压着「左列中段」和「右列中段」两块，谁都不比谁更该亮。
+     * 之前逐帧取「全场最靠近判定线的一块」，两列就会互相抢——滚得快时同一秒里
+     * 左一嗓子右一嗓子。既然用户是从上往下读、第一眼落在左上，就约定：
+     * **先认左列**（顶边最靠左的那一列），左列没有候选了才交给右列。
+     * 单列布局时所有卡左边界相同，这条规则退化成「全场取最靠下」，和以前一致。
      */
-    let current: string = SECTIONS[0].key;
-    let best = -Infinity;
+    const all: { key: string; top: number; left: number; bottom: number }[] = [];
+    const cands: { key: string; top: number; left: number }[] = [];
+    let minLeft = Number.POSITIVE_INFINITY;
     for (const sec of SECTIONS) {
       const el = secEl(sec.key);
       // 设置页是 v-show 挂着的：藏起来时所有卡片的 rect 都是 0，会被当成「全都滚过去了」，
       // 于是高亮停到最后一条。没有布局的块直接跳过。
       if (!el || !el.offsetHeight) continue;
-      const top = el.getBoundingClientRect().top;
-      if (top <= line && top > best) {
-        best = top;
-        current = sec.key;
+      const rect = el.getBoundingClientRect();
+      const card = { key: sec.key, top: rect.top, left: rect.left, bottom: rect.bottom };
+      all.push(card);
+      if (rect.top > line || rect.bottom < box.top) continue;
+      cands.push(card);
+      if (rect.left < minLeft) minLeft = rect.left;
+    }
+    // 停在最顶端时判定线还没被任何卡越过（内容从目录条下面一点开始）：认最靠上的那块
+    if (!cands.length) {
+      const ahead = all.filter((c) => c.bottom > box.top);
+      if (!ahead.length) return;
+      const base = Math.min(...ahead.map((c) => c.left));
+      const first = ahead.filter((c) => c.left - base < 8).sort((a, b) => a.top - b.top)[0];
+      activeSec.value = first.key;
+      return;
+    }
+
+    const leftCol = cands.filter((c) => c.left - minLeft < 8);
+    const pool = leftCol.length ? leftCol : cands;
+    let current = pool[0].key;
+    let best = Number.NEGATIVE_INFINITY;
+    let activeTop = Number.NEGATIVE_INFINITY;
+    for (const c of pool) {
+      if (c.key === activeSec.value) activeTop = c.top;
+      if (c.top > best) {
+        best = c.top;
+        current = c.key;
       }
+    }
+    // 滚到底：左列最后一张的顶早就越过判定线了，按上面那条会一直亮左列最后一块。
+    // 文末几张在右列末尾，用户看到的就是它们，直接认目录最后一条。
+    const atBottom = view.scrollTop + view.clientHeight >= view.scrollHeight - 24;
+    if (atBottom) current = SECTIONS[SECTIONS.length - 1].key;
+    /*
+     * 死区：现在亮着的那块也在候选里、只是被冠军甩开不到 SPY_DEADBAND，就继续亮它。
+     * 像素级的「甩开」在阈值附近来回抖时，这一条能压住高亮抽搐。
+     */
+    if (
+      !atBottom &&
+      current !== activeSec.value &&
+      activeTop !== Number.NEGATIVE_INFINITY &&
+      best - activeTop < SPY_DEADBAND
+    ) {
+      current = activeSec.value;
     }
     activeSec.value = current;
   });
