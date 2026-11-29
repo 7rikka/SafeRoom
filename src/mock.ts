@@ -2470,13 +2470,13 @@ export const mockApi = {
   async setRequestMode(mode: RequestMode, key: string | null): Promise<Settings> {
     await delay(80);
     if (mode !== REQUEST_MODE_ANONYMOUS && mode !== REQUEST_MODE_OWN_KEY) {
-      throw new Error("请求模式只能是「匿名」或「自带 Key」");
+      throw new Error("访问模式只能是「匿名」或「API」");
     }
     let saved: string | null = null;
     if (mode === REQUEST_MODE_OWN_KEY) {
       const raw = (key ?? settings.steamApiKey ?? "").trim();
       if (!/^[0-9a-fA-F]{32}$/.test(raw)) {
-        throw new Error("自带 Key 模式需要 32 位十六进制的 Steam Web API Key");
+        throw new Error("API 模式需要 32 位十六进制的 Steam Web API Key");
       }
       saved = raw.toLowerCase();
     }

@@ -65,9 +65,9 @@ const serverViaProxy = ref(true);
 /** 游戏启动参数（Steam「启动选项」那一串），空串表示不加参数 */
 const launchOptions = ref("");
 const proxy = ref<string | null>(null);
-/** Steam Web API Key：只在「自带 Key」模式下使用（明文存在 settings.json） */
+/** Steam Web API Key：只在「API 模式」模式下使用（明文存在 settings.json） */
 const steamApiKey = ref<string | null>(null);
-/** 请求模式：匿名走中转/匿名接口，自带 Key 模式所有有 Key 版的请求都带它 */
+/** 访问模式：匿名走中转/匿名接口，API 模式所有有 Key 版的请求都带它 */
 const requestMode = ref<RequestMode>(REQUEST_MODE_ANONYMOUS);
 /** 是否已经完成首次启动的模式选择（老配置迁移后为 true） */
 const firstRunDone = ref(false);
@@ -1098,7 +1098,7 @@ export function useLibrary() {
   }
 
   /**
-   * 选择请求模式；后端返回整份配置，一次同步 Key / 模式 / 首启标记。
+   * 选择访问模式；后端返回整份配置，一次同步 Key / 模式 / 首启标记。
    * 首启弹窗与设置页共用，模式切换本身不联网验 Key（那是「验证密钥」的事）。
    */
   async function setRequestMode(mode: RequestMode, key: string | null) {
@@ -1109,7 +1109,7 @@ export function useLibrary() {
       toast.success(
         mode === REQUEST_MODE_ANONYMOUS
           ? "已切到匿名模式，工坊与服务器走内置中转"
-          : "已切到自带 Key 模式，相关请求都会带上这把 Key",
+          : "已切到 API 模式，相关请求都会带上这把 Key",
       );
       return fresh;
     } catch (err) {
@@ -1141,7 +1141,7 @@ export function useLibrary() {
 
   /**
    * 保存 / 清除工坊浏览中转地址。
-   * @deprecated 请求模式已统一到「匿名 / 自带 Key」，中转地址不再单独暴露；仅兼容旧调用。
+   * @deprecated 访问模式已统一到「匿名 / API」，中转地址不再单独暴露；仅兼容旧调用。
    */
   async function setWorkshopRelay(value: string) {
     try {

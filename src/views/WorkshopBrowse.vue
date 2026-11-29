@@ -141,7 +141,7 @@ const brokenCovers = ref<string[]>([]);
 const squareCovers = ref<string[]>([]);
 
 /**
- * 匿名模式一定可以浏览（走内置中转）；只有自带 Key 模式没填 Key 时才拦下来。
+ * 匿名模式一定可以浏览（走内置中转）；只有 API 模式没填 Key 时才拦下来。
  * 中转地址字段已不再决定链路，门禁只看模式。
  */
 const configured = computed(() =>
@@ -518,7 +518,7 @@ async function download(item: BrowseItem) {
       <div class="gate-body">
         <h3>还读不到工坊列表</h3>
         <p>
-          自带 Key 模式还没填 Steam Web API Key，工坊列表读不到；请到「设置 → 请求模式」填写，
+          API 模式还没填 Steam Web API Key，工坊列表读不到；请到「设置 → 访问模式」填写，
           或切回匿名模式（工坊与服务器列表走内置中转，不用自己申请 Key）。
         </p>
         <button class="btn btn-sm" @click="emit('goto-settings')">去设置</button>

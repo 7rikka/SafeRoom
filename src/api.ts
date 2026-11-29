@@ -333,7 +333,7 @@ const COMMAND_ZH: Record<string, string> = {
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
   proxy_auth_set: "设置代理账号",
-  request_mode_set: "设置请求模式",
+  request_mode_set: "设置访问模式",
   steam_key_set: "保存 Steam Key",
   steam_key_verify: "验证 Steam Key",
   workshop_relay_set: "设置工坊中转",
@@ -378,7 +378,7 @@ const ARG_ZH: Record<string, string> = {
   proxy: "代理",
   input: "输入",
   key: "键",
-  requestMode: "请求模式",
+  requestMode: "访问模式",
   firstRunDone: "已完成首启引导",
   level: "级别",
   limit: "条数",
@@ -1705,7 +1705,7 @@ export const api = {
   setProxy: (proxy: string) =>
     call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
 
-  /** 选择请求模式；返回整份新设置，一次同步所有相关字段 */
+  /** 选择访问模式；返回整份新设置，一次同步所有相关字段 */
   setRequestMode: (mode: RequestMode, key: string | null) =>
     call<Settings>("request_mode_set", { mode, key }, () =>
       mockApi.setRequestMode(mode, key),

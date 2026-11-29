@@ -170,7 +170,7 @@ export type PageMotionEffect = "parallax" | "rise" | "scale" | "blur" | "wipe";
 /** 切页动画缓动。取值和后端 `settings::PAGE_MOTION_EASES` 一一对应 */
 export type PageMotionEase = "standard" | "soft" | "decel" | "spring";
 
-/** 请求模式：匿名走中转/匿名接口；自带 Key 模式所有有 Key 版的请求都带用户的 Key */
+/** 访问模式：匿名走中转/匿名接口；API 模式所有有 Key 版的请求都带用户的 Key */
 export type RequestMode = "anonymous" | "own_key";
 
 export interface Settings {
@@ -212,9 +212,9 @@ export interface Settings {
   proxyPassword: string | null;
   /** 工坊接口语言：schinese / tchinese / english / japanese … */
   workshopLanguage: string;
-  /** Steam Web API Key（32 位十六进制）；只在「自带 Key」模式下使用 */
+  /** Steam Web API Key（32 位十六进制）；只在「API 模式」下使用 */
   steamApiKey: string | null;
-  /** 请求模式（后端值为 anonymous / own_key；空串表示老配置还没迁移） */
+  /** 访问模式（后端值为 anonymous / own_key；空串表示老配置还没迁移） */
   requestMode: RequestMode;
   /** 是否已经完成首启模式选择；全新安装为 false，老配置迁移后为 true */
   firstRunDone: boolean;
@@ -1923,7 +1923,7 @@ export interface BrowsePage {
  */
 export const DEFAULT_WORKSHOP_RELAY = "https://queryfile.l4d2game.workers.dev";
 
-/** 请求模式的两个取值，和 Rust 端 `settings::REQUEST_MODE_*` 一致 */
+/** 访问模式的两个取值，和 Rust 端 `settings::REQUEST_MODE_*` 一致 */
 export const REQUEST_MODE_ANONYMOUS: RequestMode = "anonymous";
 export const REQUEST_MODE_OWN_KEY: RequestMode = "own_key";
 

@@ -68,12 +68,12 @@ async function submit() {
   <Teleport to="body">
     <!-- 不点遮罩关闭、不监听 Esc：这是首启的必答题，没有「稍后再说」这条路 -->
     <div class="overlay">
-      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="选择请求模式">
+      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="选择访问模式">
         <header class="head">
           <span class="eyebrow">首次使用</span>
           <h2>选择读取工坊信息的方式</h2>
           <p class="lead">
-            这一步决定工坊浏览、详情和服务器列表走哪条链路。以后随时能在「设置 → 请求模式」里改。
+            这一步决定工坊浏览、详情和服务器列表走哪条链路。以后随时能在「设置 → 访问模式」里改。
           </p>
         </header>
 
@@ -108,7 +108,7 @@ async function submit() {
                 <Icon name="wrench" :size="18" />
                 <Icon v-if="mode === REQUEST_MODE_OWN_KEY" name="check" :size="15" class="tick" />
               </span>
-              <strong>自带 Key 模式</strong>
+              <strong>API 模式</strong>
               <span class="choice-desc">
                 填自己的 32 位 Steam Web API Key，工坊浏览、详情和服务器列表都带它。
               </span>

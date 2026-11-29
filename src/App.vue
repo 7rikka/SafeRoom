@@ -50,7 +50,7 @@ const noPageAnim = ref(false);
 const pageStyle = computed(() => `--page-dir:${pageDir.value}`);
 
 const selectedName = ref<string | null>(null);
-/** 全新安装首次启动：必须先选请求模式，选完才继续建库引导 */
+/** 全新安装首次启动：必须先选访问模式，选完才继续建库引导 */
 const showRequestMode = ref(false);
 const showCreateLibrary = ref(false);
 /**
@@ -142,7 +142,7 @@ onMounted(() => {
     // 更新偏好跟着配置走；开了「自动检查」才在启动时静默查一次
     update.init(lib.settings.value);
     if (update.prefs.value.autoCheck) void update.check(true);
-    // 全新安装先选请求模式；老配置迁移时 firstRunDone 已置 true，不会被打断。
+    // 全新安装先选访问模式；老配置迁移时 firstRunDone 已置 true，不会被打断。
     // 两道引导排队弹，不叠加：选完模式才轮到「建库」。
     if (!lib.firstRunDone.value) {
       showRequestMode.value = true;

@@ -92,7 +92,7 @@ watch(
     await nextTick();
     // v-show 刚切回来的那一帧还没有布局，得等下一帧量到的位置才是真的
     requestAnimationFrame(() => {
-      // 旧锚点（Key / 中转）现在都在「请求模式」那张卡里，统一落到这里
+      // 旧锚点（Key / 中转）现在都在「访问模式」那张卡里，统一落到这里
       const anchor =
         want.anchor === "steam-key" || want.anchor === "relay" ? "request-mode" : want.anchor;
       const el = document.getElementById(`set-${anchor}`);
@@ -248,11 +248,11 @@ const { motion } = useMotion();
  * 名称与卡片标题的对应关系靠顺序，改设置项时跟着改这里。
  */
 const SECTIONS = [
+  { key: "api-mode", label: "模式", full: "访问模式（匿名 / API）" },
   { key: "appearance", label: "外观", full: "外观与字号" },
   { key: "display", label: "显示", full: "显示与筛选" },
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
-  { key: "api-mode", label: "模式", full: "请求模式（匿名 / 自带 Key）" },
   { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
@@ -727,7 +727,7 @@ const saving = ref(false);
 const detecting = ref(false);
 const proxyInput = ref("");
 const savingProxy = ref(false);
-/** 请求模式切换中：按钮禁用，避免连点写两次配置 */
+/** 访问模式切换中：按钮禁用，避免连点写两次配置 */
 const savingMode = ref(false);
 /** Steam Key：草稿值，点保存才写盘；key 本身不回显到调试日志 */
 const steamKeyDraft = ref("");
@@ -736,6 +736,14 @@ const savingSteamKey = ref(false);
 const verifyingSteamKey = ref(false);
 const steamKeyResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
 const showSteamKey = ref(false);
+/** 匿名模式下 Key 框锁着：点「API 模式」先解锁让用户填，保存成功才真的切模式 */
+const keyEntryUnlocked = ref(false);
+/** 解锁后把焦点送进输入框，省得用户再点一下 */
+const steamKeyInput = ref<HTMLInputElement | null>(null);
+/** Key 框现在能不能写字：API 模式，或者刚点了「API 模式」等着填 */
+const keyEditable = computed(
+  () => requestMode.value === REQUEST_MODE_OWN_KEY || keyEntryUnlocked.value,
+);
 /** 工坊浏览中转地址的当前值（只读展示；`direct` 哨兵按内置中转显示） */
 const relayDraft = ref("");
 /** 当前配置是不是「直连 Steam」：老配置的哨兵，匿名模式按内置中转处理 */
@@ -1345,32 +1353,75 @@ async function onProbe() {
 }
 
 /**
- * 切换请求模式。自带 Key 模式下必须有一把 Key：优先用输入框里的草稿，
- * 没填就用已保存的；都没有就先拦一下，别让模式变成「自带 Key 却没有 Key」。
+ * 切换访问模式。
+ *
+ * 匿名模式下 Key 框是锁着的（这个模式压根不用 Key）；点「API 模式」时若还没有 Key，
+ * 不直接切模式，而是先 unlock 输入框并把焦点送进去——切过去却没 Key 在后端是个坏状态。
+ * 填好保存会走 `onSaveSteamKey`，那里再真正切到 API 模式。
  */
 async function onSetRequestMode(mode: "anonymous" | "own_key") {
-  if (mode === REQUEST_MODE_OWN_KEY && !steamKeyDraft.value.trim() && !steamApiKey.value) {
-    toast.info("请先填写 32 位 Steam Web API Key，或切回匿名模式");
+  if (savingMode.value) return;
+
+  if (mode === REQUEST_MODE_ANONYMOUS) {
+    // 已经解锁等填 Key 的话，再点「匿名模式」等于放弃这次输入
+    if (requestMode.value === REQUEST_MODE_ANONYMOUS) {
+      if (keyEntryUnlocked.value) {
+        keyEntryUnlocked.value = false;
+        steamKeyEditing.value = false;
+        steamKeyDraft.value = "";
+        steamKeyResult.value = null;
+      }
+      return;
+    }
+    savingMode.value = true;
+    try {
+      await setRequestMode(REQUEST_MODE_ANONYMOUS, null);
+    } finally {
+      savingMode.value = false;
+    }
     return;
   }
-  if (savingMode.value || mode === requestMode.value) return;
+
+  if (requestMode.value === REQUEST_MODE_OWN_KEY) return;
+
+  if (!steamKeyDraft.value.trim() && !steamApiKey.value) {
+    keyEntryUnlocked.value = true;
+    await nextTick();
+    steamKeyInput.value?.focus();
+    return;
+  }
+
   savingMode.value = true;
   try {
-    await setRequestMode(mode, mode === REQUEST_MODE_OWN_KEY ? steamKeyDraft.value.trim() : null);
+    await setRequestMode(REQUEST_MODE_OWN_KEY, steamKeyDraft.value.trim() || null);
   } finally {
     savingMode.value = false;
   }
 }
 
 async function onSaveSteamKey(value?: string) {
-  const target = value ?? steamKeyDraft.value;
+  if (!keyEditable.value) return;
+  const target = (value ?? steamKeyDraft.value).trim();
   savingSteamKey.value = true;
   steamKeyResult.value = null;
   try {
+    // 匿名模式解锁后填的 Key：保存即生效，顺手把模式切过去，
+    // 免得填完以为生效了、实际请求还在走匿名通道。
+    if (target && requestMode.value !== REQUEST_MODE_OWN_KEY) {
+      const fresh = await setRequestMode(REQUEST_MODE_OWN_KEY, target);
+      if (fresh) {
+        keyEntryUnlocked.value = false;
+        steamKeyEditing.value = false;
+        steamKeyDraft.value = target;
+        showSteamKey.value = false;
+      }
+      return;
+    }
     const configured = await setSteamKey(target);
     if (configured !== null) {
+      keyEntryUnlocked.value = false;
       steamKeyEditing.value = false;
-      steamKeyDraft.value = configured ? target.trim() : "";
+      steamKeyDraft.value = configured ? target : "";
       showSteamKey.value = false;
     }
   } finally {
@@ -1379,6 +1430,7 @@ async function onSaveSteamKey(value?: string) {
 }
 
 async function onVerifySteamKey() {
+  if (!keyEditable.value) return;
   verifyingSteamKey.value = true;
   steamKeyResult.value = null;
   try {
@@ -1436,11 +1488,19 @@ watch(
   { immediate: true },
 );
 
-// 刚切到自带 Key 模式时把已保存的 Key 填回草稿，用户能直接改/验证
+// 刚切到 API 模式时把已保存的 Key 填回草稿，用户能直接改/验证；
+// 回到匿名模式就把输入框重新锁上、草稿清空——那个模式下 Key 不生效，留着只会误导
 watch(requestMode, (mode) => {
-  if (mode === REQUEST_MODE_OWN_KEY && !steamKeyEditing.value) {
-    steamKeyDraft.value = steamApiKey.value ?? "";
+  if (mode === REQUEST_MODE_OWN_KEY) {
+    keyEntryUnlocked.value = false;
+    if (!steamKeyEditing.value) steamKeyDraft.value = steamApiKey.value ?? "";
+    return;
   }
+  keyEntryUnlocked.value = false;
+  steamKeyEditing.value = false;
+  steamKeyDraft.value = "";
+  showSteamKey.value = false;
+  steamKeyResult.value = null;
 });
 
 // 中转地址只有一个输入框、没有「编辑中」状态：配置变了直接覆盖草稿。
@@ -1627,6 +1687,126 @@ async function onSyncToSteam() {
       </nav>
 
       <div class="stack" :class="{ 'two-col': twoCol }">
+        <!-- 访问模式 -->
+        <div data-sec="api-mode" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="shield" :size="16" />
+              <h2>访问模式</h2>
+            </div>
+            <span class="status" :class="requestMode === REQUEST_MODE_OWN_KEY ? 'ok' : ''">
+              {{ requestMode === REQUEST_MODE_OWN_KEY ? "API" : "匿名" }}
+            </span>
+          </div>
+
+          <div id="set-request-mode" class="field">
+            <label class="label">工坊与服务器列表用哪种方式读取</label>
+            <div class="threads">
+              <button
+                class="thread-btn"
+                :class="{ active: requestMode === REQUEST_MODE_ANONYMOUS }"
+                :aria-pressed="requestMode === REQUEST_MODE_ANONYMOUS"
+                :disabled="savingMode"
+                @click="onSetRequestMode(REQUEST_MODE_ANONYMOUS)"
+              >
+                匿名模式
+              </button>
+              <button
+                class="thread-btn"
+                :class="{
+                  active: requestMode === REQUEST_MODE_OWN_KEY,
+                  pending: keyEntryUnlocked,
+                }"
+                :aria-pressed="requestMode === REQUEST_MODE_OWN_KEY"
+                :title="keyEntryUnlocked ? '在下面填入 Key 并保存，就会切到 API 模式' : undefined"
+                :disabled="savingMode"
+                @click="onSetRequestMode(REQUEST_MODE_OWN_KEY)"
+              >
+                API 模式
+              </button>
+            </div>
+            <p class="note">
+              <strong>匿名模式</strong>不用申请 Key：工坊与服务器列表走内置中转，工坊详情走匿名接口，装上就能用。
+            </p>
+            <p class="note warn">
+              <strong>API 模式</strong>下工坊浏览、详情和服务器列表都会带上你自己的 Key。
+              Key 失效或限流会<strong>直接报错，不会自动退回匿名</strong>；这个模式需要本机能够直连 Steam 接口，
+              连不上时请到下面的「网络代理」配置代理。
+            </p>
+          </div>
+
+          <div id="set-steam-key" class="field" :class="{ muted: !keyEditable }">
+            <label class="label">Steam Web API Key（API 模式使用）</label>
+            <div class="row key-row">
+              <div class="pass-wrap">
+                <input
+                  ref="steamKeyInput"
+                  v-model="steamKeyDraft"
+                  class="input mono"
+                  :type="showSteamKey ? 'text' : 'password'"
+                  :placeholder="keyEditable ? '32 位十六进制 Key' : '切到 API 模式后可填写'"
+                  spellcheck="false"
+                  autocomplete="off"
+                  :disabled="!keyEditable"
+                  @input="steamKeyEditing = true"
+                  @keydown.enter="onSaveSteamKey()"
+                />
+                <button
+                  class="icon-btn tiny pass-eye"
+                  type="button"
+                  :disabled="!keyEditable"
+                  :title="showSteamKey ? '隐藏密钥' : '显示密钥'"
+                  @click="showSteamKey = !showSteamKey"
+                >
+                  <Icon :name="showSteamKey ? 'eye-off' : 'eye'" :size="13" />
+                </button>
+              </div>
+              <button
+                class="btn"
+                :disabled="!keyEditable || savingSteamKey || !steamKeyDraft.trim()"
+                @click="onSaveSteamKey()"
+              >
+                {{ savingSteamKey ? "保存中…" : "保存" }}
+              </button>
+              <button
+                class="btn"
+                :disabled="!keyEditable || verifyingSteamKey || !steamKeyDraft.trim()"
+                @click="onVerifySteamKey"
+              >
+                {{ verifyingSteamKey ? "验证中…" : "验证密钥" }}
+              </button>
+              <button
+                v-if="steamApiKey"
+                class="btn btn-ghost"
+                :disabled="!keyEditable || savingSteamKey"
+                @click="onSaveSteamKey('')"
+              >
+                清除
+              </button>
+            </div>
+            <p v-if="!keyEditable" class="note">
+              匿名模式不用 Key，输入框锁着。点上面的<strong>「API 模式」</strong>就能填写，
+              保存后自动切过去。
+            </p>
+            <p v-else class="note">
+              保存 Key 会自动切到 API 模式；清除 Key 会回到匿名模式。Key 无效、限流或额度用尽会明确报错，
+              不再自动退回匿名接口。
+              <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
+                去 Steam 申请密钥
+              </button>
+            </p>
+            <p v-if="keyEditable" class="note faint">
+              密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
+              中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
+            </p>
+            <p v-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
+              <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
+              {{ steamKeyResult.message }}
+              <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
+            </p>
+          </div>
+        </div>
+
         <!-- 外观 -->
         <div data-sec="appearance" class="card panel">
           <div class="panel-head">
@@ -2248,51 +2428,6 @@ async function onSyncToSteam() {
           </p>
         </div>
 
-        <!-- 请求模式 -->
-        <div data-sec="api-mode" class="card panel">
-          <div class="panel-head">
-            <div class="panel-title">
-              <Icon name="shield" :size="16" />
-              <h2>请求模式</h2>
-            </div>
-            <span class="status" :class="requestMode === REQUEST_MODE_OWN_KEY ? 'ok' : ''">
-              {{ requestMode === REQUEST_MODE_OWN_KEY ? "自带 Key" : "匿名" }}
-            </span>
-          </div>
-
-          <div id="set-request-mode" class="field">
-            <label class="label">工坊与服务器列表用哪种方式读取</label>
-            <div class="threads">
-              <button
-                class="thread-btn"
-                :class="{ active: requestMode === REQUEST_MODE_ANONYMOUS }"
-                :aria-pressed="requestMode === REQUEST_MODE_ANONYMOUS"
-                :disabled="savingMode"
-                @click="onSetRequestMode(REQUEST_MODE_ANONYMOUS)"
-              >
-                匿名模式
-              </button>
-              <button
-                class="thread-btn"
-                :class="{ active: requestMode === REQUEST_MODE_OWN_KEY }"
-                :aria-pressed="requestMode === REQUEST_MODE_OWN_KEY"
-                :disabled="savingMode"
-                @click="onSetRequestMode(REQUEST_MODE_OWN_KEY)"
-              >
-                自带 Key 模式
-              </button>
-            </div>
-            <p class="note">
-              <strong>匿名模式</strong>不用申请 Key：工坊与服务器列表走内置中转，工坊详情走匿名接口，装上就能用。
-            </p>
-            <p class="note warn">
-              <strong>自带 Key 模式</strong>下工坊浏览、详情和服务器列表都会带上你自己的 Key。
-              Key 失效或限流会<strong>直接报错，不会自动退回匿名</strong>；这个模式需要本机能够直连 Steam 接口，
-              连不上时请到下面的「网络代理」配置代理。
-            </p>
-          </div>
-        </div>
-
         <!-- 网络代理 -->
         <div data-sec="proxy" class="card panel">
           <div class="panel-head">
@@ -2397,69 +2532,6 @@ async function onSyncToSteam() {
             </div>
           </div>
 
-          <div v-if="requestMode === REQUEST_MODE_OWN_KEY" id="set-steam-key" class="field">
-            <label class="label">Steam Web API Key（自带 Key 模式必填）</label>
-            <div class="row">
-              <div class="pass-wrap">
-                <input
-                  v-model="steamKeyDraft"
-                  class="input mono"
-                  :type="showSteamKey ? 'text' : 'password'"
-                  placeholder="32 位十六进制 Steam Web API Key"
-                  spellcheck="false"
-                  autocomplete="off"
-                  @input="steamKeyEditing = true"
-                  @keydown.enter="onSaveSteamKey()"
-                />
-                <button
-                  class="icon-btn tiny pass-eye"
-                  type="button"
-                  :title="showSteamKey ? '隐藏密钥' : '显示密钥'"
-                  @click="showSteamKey = !showSteamKey"
-                >
-                  <Icon :name="showSteamKey ? 'eye-off' : 'eye'" :size="13" />
-                </button>
-              </div>
-              <button
-                class="btn"
-                :disabled="savingSteamKey || !steamKeyDraft.trim()"
-                @click="onSaveSteamKey()"
-              >
-                {{ savingSteamKey ? "保存中…" : "保存" }}
-              </button>
-              <button
-                class="btn"
-                :disabled="verifyingSteamKey || !steamKeyDraft.trim()"
-                @click="onVerifySteamKey"
-              >
-                {{ verifyingSteamKey ? "验证中…" : "验证密钥" }}
-              </button>
-              <button
-                v-if="steamApiKey"
-                class="btn btn-ghost"
-                :disabled="savingSteamKey"
-                @click="onSaveSteamKey('')"
-              >
-                清除
-              </button>
-            </div>
-            <p class="note">
-              所有相关请求都会带上这把 Key；Key 无效、限流或额度用尽会明确报错，不再自动退回匿名接口。
-              <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
-                去 Steam 申请密钥
-              </button>
-            </p>
-            <p class="note faint">
-              密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
-              中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
-            </p>
-            <p v-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
-              <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
-              {{ steamKeyResult.message }}
-              <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
-            </p>
-          </div>
-
           <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
             <label class="label">工坊浏览中转</label>
             <p class="note">
@@ -2470,7 +2542,7 @@ async function onSyncToSteam() {
               多人共用时不容易撞限流。
             </p>
             <p class="note faint">
-              中转地址不再单独设置：要自带 Key 直连 Steam，请在上面切换到「自带 Key 模式」。
+              中转地址不再单独设置：要用自己的 Key 直连 Steam，请在「访问模式」里切到「API 模式」。
             </p>
           </div>
         </div>
@@ -2492,7 +2564,7 @@ async function onSyncToSteam() {
               <div>
                 <strong>搜服务器走代理</strong>
                 <p class="note">
-                  匿名模式列表来自自建中转（Key 在 Worker 那边）；自带 Key 模式直连 Steam。
+                  匿名模式列表来自自建中转（Key 在 Worker 那边）；API 模式直连 Steam。
                   本地打不开这些域名时打开它，请求改走上面「网络代理」里那份配置；
                   没配代理就走系统代理。
                 </p>
@@ -4036,6 +4108,27 @@ async function onSyncToSteam() {
   flex: 1;
 }
 
+/* Key 输入框常驻在窄卡片里：密码框独占一整行，按钮折到下一行 */
+.key-row {
+  flex-wrap: wrap;
+}
+
+.key-row .pass-wrap {
+  flex: 1 1 100%;
+}
+
+/* 匿名模式下 Key 框锁着：看得出「现在不能填」，但不是坏掉的样子 */
+.key-row .input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  color: var(--text-3);
+}
+
+.key-row .pass-eye:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 /* 符号链接下面那行「打开开发者模式」：按钮在前，一句解释跟在后面 */
 .dev-mode-line {
   display: flex;
@@ -5048,6 +5141,13 @@ code.mono {
   background: var(--accent-soft);
   color: var(--accent-text);
   font-weight: 600;
+}
+
+/* 点了「API 模式」但还没填 Key：模式没切过去，按钮用虚线表示「等这一步填完」 */
+.thread-btn.pending:not(.active) {
+  border-style: dashed;
+  border-color: var(--accent-line);
+  color: var(--text);
 }
 
 /* ---------- 分片方式 ---------- */
