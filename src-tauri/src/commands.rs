@@ -213,13 +213,16 @@ pub fn library_open(state: State<'_, AppState>, id: Option<String>) -> AppResult
 /// 前端先拿这份数据把话说明白（尤其「跨卷要复制、空间够不够、软链接会失效」），
 /// 用户确认了才真的动文件。
 #[tauri::command]
-pub fn library_migrate_probe(
+pub async fn library_migrate_probe(
     state: State<'_, AppState>,
     id: String,
     target: String,
 ) -> AppResult<library_migrate::MigratePlan> {
     let settings = state.settings()?;
-    library_migrate::probe(&settings, &id, &target)
+    // 要把整库文件树走一遍统计体积和硬链接数，大库能走几百毫秒到几秒。
+    tauri::async_runtime::spawn_blocking(move || library_migrate::probe(&settings, &id, &target))
+        .await
+        .map_err(|e| AppError::other(format!("迁移探测异常: {e}")))?
 }
 
 /// 把整个库迁移到另一个目录，成功后把配置里的库路径换过去。
@@ -468,13 +471,22 @@ pub(crate) fn scan_library(ctx: &LibraryContext) -> (Vec<ModEntry>, Vec<String>)
 
 /// 清掉库里残留的下载半成品（`*.part`），正在下载/暂停续传的不动。
 #[tauri::command]
-pub fn cleanup_parts(
+pub async fn cleanup_parts(
+    app: AppHandle,
     state: State<'_, AppState>,
     library_id: Option<String>,
 ) -> AppResult<downloads::PartCleanup> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
-    Ok(downloads::sweep_parts(&state, &ctx.mods_dir, &ctx.entry.id))
+    let mods_dir = ctx.mods_dir.clone();
+    let library_id = ctx.entry.id.clone();
+    // 扫整库找 `*.part` 是磁盘活；`AppState` 借不出来，closure 里用 app 再取一次。
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        downloads::sweep_parts(&state, &mods_dir, &library_id)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("清理任务异常: {e}")))
 }
 
 /// 启用 / 禁用一批 MOD —— **真的装进游戏 / 真的从游戏里撤掉**。
@@ -2087,14 +2099,21 @@ pub struct AuthorFillResult {
 /// 前端在扫描后挑出「是工坊来源、但 author 为空」的 id 传进来。逐个抓网页有成本，
 /// 所以一次最多 `limit` 个（默认 12）——抓太多不但慢，还容易被 steamcommunity 429。
 #[tauri::command]
-pub fn authors_fill(
+pub async fn authors_fill(
     state: State<'_, AppState>,
     ids: Vec<String>,
     limit: Option<usize>,
 ) -> AppResult<AuthorFillResult> {
     let settings = state.settings()?;
     let limit = limit.unwrap_or(12).clamp(1, 64);
+    // 每个作者都要抓一次网页、中间还 sleep 250 ms，64 个能跑好几分钟。
+    // 同步命令跑在主线程上，这段时间窗口会一直假死，必须挪到阻塞线程池。
+    tauri::async_runtime::spawn_blocking(move || fill_authors(settings, ids, limit))
+        .await
+        .map_err(|e| AppError::other(format!("补作者任务异常: {e}")))?
+}
 
+fn fill_authors(settings: Settings, ids: Vec<String>, limit: usize) -> AppResult<AuthorFillResult> {
     let mut queue: Vec<String> = Vec::new();
     for raw in ids {
         let id = raw.trim().to_string();
@@ -2830,20 +2849,28 @@ pub fn workshop_relay_set(state: State<'_, AppState>, relay: String) -> AppResul
 }
 
 /// 用官方接口验证 key（不保存）。传空串时验证设置里已存的那把。
+///
+/// 这里必须 async + `spawn_blocking`：同步命令跑在主线程上，ureq 一卡就是
+/// 最长 8 秒，整窗（连「验证中…」）都画不出来，用户看到的就是假死。
 #[tauri::command]
-pub fn steam_key_verify(
+pub async fn steam_key_verify(
     state: State<'_, AppState>,
     key: Option<String>,
 ) -> AppResult<crate::workshop::ProbeResult> {
-    let settings = state.settings()?;
-    let candidate = match key {
-        Some(raw) if !raw.trim().is_empty() => Settings::check_steam_key(&raw)
-            .ok_or_else(|| AppError::other("Steam Web API Key 应该是 32 位十六进制字符串"))?,
-        _ => settings
-            .steam_api_key()
-            .ok_or_else(|| AppError::other("还没配置 Steam Web API Key"))?,
+    let (candidate, settings) = {
+        let settings = state.settings()?;
+        let candidate = match key {
+            Some(raw) if !raw.trim().is_empty() => Settings::check_steam_key(&raw)
+                .ok_or_else(|| AppError::other("Steam Web API Key 应该是 32 位十六进制字符串"))?,
+            _ => settings
+                .steam_api_key()
+                .ok_or_else(|| AppError::other("还没配置 Steam Web API Key"))?,
+        };
+        (candidate, settings)
     };
-    workshop::verify_key(&candidate, &settings)
+    tauri::async_runtime::spawn_blocking(move || workshop::verify_key(&candidate, &settings))
+        .await
+        .map_err(|e| AppError::other(format!("验证任务异常: {e}")))?
 }
 
 /// 设置访问 Steam 接口的代理（空字符串表示直连）。
@@ -3351,14 +3378,18 @@ pub struct Sha1Result {
 
 /// 拖进来之后先「看一眼」：展开文件夹、过滤非 vpk，返回候选清单（不落盘）。
 #[tauri::command]
-pub fn import_probe(
+pub async fn import_probe(
     state: State<'_, AppState>,
     library_id: Option<String>,
     paths: Vec<String>,
 ) -> AppResult<Vec<import::DroppedFile>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
-    import::probe(&paths, &ctx.mods_dir)
+    let mods_dir = ctx.mods_dir.clone();
+    // 拖进来的可能是一整个文件夹：展开 + 逐个 stat 也是磁盘活，别占主线程。
+    tauri::async_runtime::spawn_blocking(move || import::probe(&paths, &mods_dir))
+        .await
+        .map_err(|e| AppError::other(format!("导入探测异常: {e}")))?
 }
 
 /// 弹窗一露头就开始核对拖进来的那批 vpk：文件名主干是不是工坊 id、内容对不对得上。
@@ -3387,7 +3418,7 @@ pub fn import_verify(
 
 /// 真正把选中的文件搬进库根目录，并打上「本地导入」标签。
 #[tauri::command]
-pub fn import_vpks(
+pub async fn import_vpks(
     app: AppHandle,
     state: State<'_, AppState>,
     library_id: Option<String>,
@@ -3403,6 +3434,21 @@ pub fn import_vpks(
         logs::warn("import", "库里有下载任务在进行，导入仍继续（目标文件名带后缀避让）");
     }
 
+    // 复制 / 移动几百 MB、还要算 sha1、问接口认工坊物品，全在主线程上会把窗口钉死。
+    tauri::async_runtime::spawn_blocking(move || {
+        import_vpks_blocking(app, settings, ctx, paths, picking)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("导入任务异常: {e}")))?
+}
+
+fn import_vpks_blocking(
+    app: AppHandle,
+    settings: Settings,
+    ctx: libraries::LibraryContext,
+    paths: Vec<String>,
+    picking: import::ImportMode,
+) -> AppResult<import::ImportReport> {
     // 复制/移动一个几百 MB 的包要十几秒，中途界面得看得见进展：总体积按选中的
     // 文件先算好，进度条从 0 走到 100%（认成工坊物品的和平铺导入共用这一个 meter）。
     let total_bytes: u64 = paths
@@ -3636,13 +3682,13 @@ pub fn list_reorder(
 /// 加载顺序（`.saferoom/order.json`）、合集归属。**清单不动** —— 清单是用户自己
 /// 排的「这一套一起进游戏」的配置，删个文件不代表想改它。返回删除后的最新 MOD 列表。
 #[tauri::command]
-pub fn mod_delete(
+pub async fn mod_delete(
     state: State<'_, AppState>,
     library_id: Option<String>,
     file_name: String,
 ) -> AppResult<Vec<ModEntry>> {
     let settings = state.settings()?;
-    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
 
     // 别在下载进行中删文件：并发删除容易误伤正在写入的临时文件
     if state.downloads.has_active_in(&ctx.entry.id) {
@@ -3652,6 +3698,17 @@ pub fn mod_delete(
         )));
     }
 
+    // 丢回收站（大包要真搬一份）和删完后的整库重扫都在这儿，必须离开主线程。
+    tauri::async_runtime::spawn_blocking(move || delete_mod(settings, ctx, file_name))
+        .await
+        .map_err(|e| AppError::other(format!("删除任务异常: {e}")))?
+}
+
+fn delete_mod(
+    settings: Settings,
+    mut ctx: libraries::LibraryContext,
+    file_name: String,
+) -> AppResult<Vec<ModEntry>> {
     let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
     if !path.exists() {
         return Err(AppError::InvalidPath(format!("文件不存在: {file_name}")));
@@ -3723,14 +3780,14 @@ pub struct DeleteManyResult {
 /// 勾了 20 个，删掉 19 个也比一个都不动强。元数据（启停状态 / order.json /
 /// 合集归属）最后统一收尾一次，不用每个文件都落一遍盘。清单不动。
 #[tauri::command]
-pub fn mod_delete_many(
+pub async fn mod_delete_many(
     state: State<'_, AppState>,
     library_id: Option<String>,
     files: Vec<String>,
     permanent: bool,
 ) -> AppResult<DeleteManyResult> {
     let settings = state.settings()?;
-    let mut ctx = libraries::open(&settings, library_id.as_deref())?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
 
     if state.downloads.has_active_in(&ctx.entry.id) {
         return Err(AppError::other(format!(
@@ -3739,6 +3796,18 @@ pub fn mod_delete_many(
         )));
     }
 
+    // 一条一条丢回收站 + 收尾整库重扫，几十个大包能动几十秒，别占主线程。
+    tauri::async_runtime::spawn_blocking(move || delete_mods(settings, ctx, files, permanent))
+        .await
+        .map_err(|e| AppError::other(format!("批量删除任务异常: {e}")))?
+}
+
+fn delete_mods(
+    settings: Settings,
+    mut ctx: libraries::LibraryContext,
+    files: Vec<String>,
+    permanent: bool,
+) -> AppResult<DeleteManyResult> {
     let mut deleted: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for file in &files {
@@ -6088,8 +6157,13 @@ pub fn launch_options_set(state: State<'_, AppState>, options: String) -> AppRes
 /// 这个改的是 Steam 里那份，Effect 是「从 Steam 客户端启动也带同样的参数」。
 /// Steam 必须完全退出，否则它退出时会把内存里的旧值写回去。
 #[tauri::command]
-pub fn steam_launch_options_sync(options: String) -> AppResult<crate::steam_config::SyncReport> {
-    crate::steam_config::sync_launch_options(&options)
+pub async fn steam_launch_options_sync(
+    options: String,
+) -> AppResult<crate::steam_config::SyncReport> {
+    // 读进来的是整个 localconfig.vdf（几 MB）再逐行改，别在主线程上做。
+    tauri::async_runtime::spawn_blocking(move || crate::steam_config::sync_launch_options(&options))
+        .await
+        .map_err(|e| AppError::other(format!("同步启动选项异常: {e}")))?
 }
 
 /// 一次启动的结果，前端据此说明「走的是哪条路」。
