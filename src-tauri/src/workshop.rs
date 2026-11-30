@@ -743,23 +743,62 @@ pub(crate) fn redact_key(text: String, key: &str) -> String {
 /// 自带 Key 模式所有直连请求的统一错误映射（工坊、服务器共用）。
 ///
 /// 403/429 是用户能在设置里处理的问题，必须说清楚；5xx 是 Steam 那边挂了；
-/// 其余按「网络不通」处理并指向代理设置。ureq 的错误文本会带整条 URL，
-/// 这里先脱敏再往外传，调用方也不要再打印原始 `ureq::Error`。
+/// 其余按「网络不通」处理并指向代理设置。ureq 的错误文本会带整条 URL 和底层原因，
+/// 那一整段只进调试日志（key 先脱敏），界面上只留一句「为什么 + 怎么办」——
+/// 之前把原始错误拼进红色提示里，卡片被 URL 撑成一屏，用户反而看不到结论。
 pub(crate) fn steam_http_error(err: ureq::Error, key: &str, op: &str) -> AppError {
+    crate::logs::net(
+        "http",
+        format!("  ✗ {op}：{}", redact_key(err.to_string(), key)),
+    );
     match err {
         ureq::Error::Status(403, _) => AppError::other(format!(
-            "{op}：Steam API Key 无效或没有权限。请到 https://steamcommunity.com/dev/apikey 确认 Key 有效且未吊销。"
+            "{op}：Steam API Key 无效或没有权限，请重新申请或检查是否被吊销"
         )),
         ureq::Error::Status(429, _) => AppError::other(format!(
-            "{op}：Steam 接口限流或额度用尽。稍后再试，或检查该 Key 的调用额度。"
+            "{op}：Steam 接口限流或额度用尽，稍后再试"
         )),
         ureq::Error::Status(code, _) if code >= 500 => AppError::other(format!(
-            "{op}：Steam 服务暂时不可用（HTTP {code}）。"
+            "{op}：Steam 服务暂时不可用（HTTP {code}），稍后再试"
         )),
-        other => AppError::other(format!(
-            "{op}：{}；若本机直连不通，请到「设置 → 网络代理」配置代理",
-            redact_key(clean_detail(other), key)
+        ureq::Error::Transport(t) => AppError::other(format!(
+            "{op}：{}，若本机直连不通请到「设置 → 网络代理」配置代理",
+            transport_hint(t.kind())
         )),
+        ureq::Error::Status(code, _) => {
+            AppError::other(format!("{op}：Steam 返回 HTTP {code}，稍后再试"))
+        }
+    }
+}
+
+/// 把 ureq 的底层传输错误翻成一句人话；原始错误留给调试日志。
+fn transport_hint(kind: ureq::ErrorKind) -> &'static str {
+    use ureq::ErrorKind::*;
+    match kind {
+        ConnectionFailed => "连不上 Steam 接口",
+        Dns => "Steam 域名解析失败",
+        Io => "连接被中断或超时",
+        ProxyConnect => "连不上代理服务器",
+        ProxyUnauthorized => "代理需要账号密码",
+        TooManyRedirects => "请求被重定向太多次",
+        InvalidUrl | UnknownScheme | InsecureRequestHttpsOnly => "接口地址不合法",
+        _ => "请求没有成功",
+    }
+}
+
+/// 把 Steam 的 EResult 码翻成一句能行动的话。
+///
+/// 用户只需要知道「等一等」「换 Key」还是「没权限」；具体是几号错误交给调试日志，
+/// 不要出现在界面上（`result=0` 这种没人看得懂，还容易把锅甩给 Key）。
+fn eresult_hint(code: i64) -> String {
+    match code {
+        0 | 8 => "Steam 不接受这次请求（Key 或参数有问题），确认 Key 有效后重试".to_string(),
+        2 | 3 => "Steam 暂时处理不了这次请求，稍后再试".to_string(),
+        9 => "Steam 上找不到对应的物品".to_string(),
+        15 | 21 | 53 => "这个 Key 没有该接口的权限，确认账号没被限制".to_string(),
+        16 | 27 => "请求被 Steam 拒绝（超时或 IP 受限），换个网络或代理再试".to_string(),
+        25 | 84 | 85 => "调用太频繁或额度用尽，过一会再试".to_string(),
+        _ => format!("Steam 返回了一个错误（{code}），稍后再试"),
     }
 }
 
@@ -842,11 +881,16 @@ pub fn probe(settings: &Settings) -> ProbeResult {
             format!("Steam 接口可达（HTTP {code}）")
         }
         Err(err) => {
+            // 原始错误进调试日志（可能带整条 URL），界面上只给结论 + 该去哪儿改
             crate::logs::warn("http", format!("✗ 探测失败：{err}"));
+            let hint = match &err {
+                ureq::Error::Transport(t) => transport_hint(t.kind()),
+                ureq::Error::Status(_, _) => "Steam 返回了异常响应",
+            };
             return ProbeResult {
                 ok: false,
                 latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("连接失败：{}", clean_detail(err)),
+                message: format!("{hint}，请检查网络或在「设置 → 网络代理」配置代理"),
             };
         }
     };
@@ -922,9 +966,9 @@ pub fn language_code(lang: &str) -> u32 {
 fn details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json::Value>> {
     if settings.is_own_key() {
         let key = settings.steam_api_key().ok_or_else(|| {
-            AppError::other("自带 Key 模式下没有可用的 Steam Web API Key，请到「设置 → 请求模式」填写")
+            AppError::other("API 模式下没有可用的 Steam Web API Key，请到「设置 → 访问模式」填写")
         })?;
-        return official_details_json(ids, settings, &key, Duration::from_secs(15));
+        return official_details_json(ids, settings, &key, Duration::from_secs(15), "工坊详情");
     }
     legacy_details_json(ids, settings)
 }
@@ -938,6 +982,7 @@ fn official_details_json(
     settings: &Settings,
     key: &str,
     timeout: Duration,
+    op: &str,
 ) -> AppResult<Vec<serde_json::Value>> {
     let language = language_code(&settings.workshop_language).to_string();
     let mut form: Vec<(String, String)> = Vec::with_capacity(ids.len() + 4);
@@ -966,7 +1011,7 @@ fn official_details_json(
     }
     let resp = request
         .call()
-        .map_err(|err| steam_http_error(err, key, "工坊详情请求失败"))?;
+        .map_err(|err| steam_http_error(err, key, op))?;
     let status = resp.status();
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
@@ -980,23 +1025,42 @@ fn official_details_json(
 
     let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| AppError::other(format!("官方接口返回格式异常：{e}")))?;
-    let result = json
-        .pointer("/response/result")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    if result != 1 {
-        return Err(AppError::other(format!(
-            "工坊详情请求失败：Steam 拒绝了请求（result={result}），请检查 Key 是否有效、是否有接口权限"
-        )));
+    // 注意：`IPublishedFileService/GetDetails` 的响应里**没有**顶层 `result`
+    // （只有每个 item 自己带一个）。原先按「读不到就当 0」处理，把「字段不存在」
+    // 误判成「Steam 拒绝请求」，结果 Key 明明有效、验证却一路报 result=0。
+    // 这里改成：只有真的返回了非 1 的 code 才算失败。
+    if let Some(code) = json.pointer("/response/result").and_then(|v| v.as_i64()) {
+        if code != 1 {
+            crate::logs::warn(
+                "http",
+                format!("官方接口返回 result={code}（{op}，请求 {})", ids.len()),
+            );
+            return Err(AppError::other(format!("{op}：{}", eresult_hint(code))));
+        }
     }
     let mut details = json
         .pointer("/response/publishedfiledetails")
         .and_then(|v| v.as_array())
         .cloned()
-        .ok_or_else(|| AppError::other("官方接口没有返回物品信息"))?;
+        .unwrap_or_default();
     if details.is_empty() {
-        return Err(AppError::other("官方接口返回的物品列表为空"));
+        return Err(AppError::other(format!(
+            "{op}：Steam 没返回这个物品的信息，可能已被删除或设为私密"
+        )));
     }
+    // 单个物品也可能带 result != 1（物品不可见 / 需要登录），
+    // 全部拿不到才算失败，部分失败交给调用方按 id 跳过。
+    let usable: Vec<serde_json::Value> = details
+        .iter()
+        .filter(|d| d.get("result").and_then(|v| v.as_i64()).unwrap_or(1) == 1)
+        .cloned()
+        .collect();
+    if usable.is_empty() {
+        return Err(AppError::other(format!(
+            "{op}：Steam 没返回这个物品的信息，可能已被删除或设为私密"
+        )));
+    }
+    details = usable;
     for detail in &mut details {
         if detail
             .get("description")
@@ -1021,16 +1085,18 @@ pub fn verify_key(key: &str, settings: &Settings) -> AppResult<ProbeResult> {
     let started = Instant::now();
     let probe = [PROBE_ITEM_ID.to_string()];
     // 验证按钮是同步等待的，超时给短一点：网络不通时别让用户对着转圈等半分钟
-    match official_details_json(&probe, settings, key, Duration::from_secs(8)) {
+    match official_details_json(&probe, settings, key, Duration::from_secs(8), "验证未通过") {
         Ok(_) => Ok(ProbeResult {
             ok: true,
             latency_ms: started.elapsed().as_millis() as u64,
-            message: "Key 可用，自带 Key 模式下工坊与服务器请求都会带它".to_string(),
+            message: "Key 可用，工坊与服务器请求都会带上它".to_string(),
         }),
+        // 失败原因已经在 `steam_http_error` 里压成一句人话（含该去改哪里），
+        // 这里不再套一层「官方接口不可用」，免得同一句话读起来重复又占行。
         Err(err) => Ok(ProbeResult {
             ok: false,
             latency_ms: started.elapsed().as_millis() as u64,
-            message: format!("官方接口不可用：{err}"),
+            message: err.to_string(),
         }),
     }
 }
@@ -1893,7 +1959,7 @@ pub fn browse(query: &BrowseQuery, settings: &Settings) -> AppResult<BrowsePage>
     let plan = BrowsePlan::new(query);
     if settings.is_own_key() {
         let key = settings.steam_api_key().ok_or_else(|| {
-            AppError::other("自带 Key 模式下没有可用的 Steam Web API Key，请到「设置 → 请求模式」填写")
+            AppError::other("API 模式下没有可用的 Steam Web API Key，请到「设置 → 访问模式」填写")
         })?;
         browse_direct(&plan, settings, &key)
     } else {
