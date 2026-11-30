@@ -1799,7 +1799,11 @@ async function onSyncToSteam() {
               密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
               中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
             </p>
-            <p v-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
+            <p v-if="verifyingSteamKey" class="probe">
+              <Icon name="refresh" :size="13" class="spin" />
+              正在连 Steam 验证 Key…（最长 8 秒）
+            </p>
+            <p v-else-if="steamKeyResult" class="probe" :class="steamKeyResult.ok ? 'ok' : 'bad'">
               <Icon :name="steamKeyResult.ok ? 'check' : 'alert'" :size="13" />
               {{ steamKeyResult.message }}
               <i v-if="steamKeyResult.latencyMs">{{ steamKeyResult.latencyMs }} ms</i>
@@ -4423,6 +4427,9 @@ code.mono {
 .probe i {
   font-style: normal;
   opacity: 0.7;
+  /* 报错文案占满整行时，耗时别被挤成「8011 / ms」两段 */
+  flex: none;
+  white-space: nowrap;
 }
 /* ---------- 字号 / 显示方式 / 下载并发 ---------- */
 /* ---------- 外观：配色（只属于雾璃） ---------- */
