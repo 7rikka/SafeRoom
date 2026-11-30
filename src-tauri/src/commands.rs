@@ -2732,9 +2732,7 @@ pub fn request_mode_set(
         REQUEST_MODE_ANONYMOUS => REQUEST_MODE_ANONYMOUS,
         REQUEST_MODE_OWN_KEY => REQUEST_MODE_OWN_KEY,
         _ => {
-            return Err(AppError::other(
-                "请求模式只能是「匿名」或「自带 Key」",
-            ))
+            return Err(AppError::other("访问模式只能是「匿名」或「API」"))
         }
     };
 
@@ -2747,10 +2745,10 @@ pub fn request_mode_set(
             .map(str::to_string)
             .or_else(|| current.steam_api_key())
             .ok_or_else(|| {
-                AppError::other("自带 Key 模式需要 32 位十六进制的 Steam Web API Key")
+                AppError::other("API 模式需要 32 位十六进制的 Steam Web API Key")
             })?;
         Some(Settings::check_steam_key(&raw).ok_or_else(|| {
-            AppError::other("自带 Key 模式需要 32 位十六进制的 Steam Web API Key")
+            AppError::other("API 模式需要 32 位十六进制的 Steam Web API Key")
         })?)
     } else {
         None
@@ -2763,7 +2761,7 @@ pub fn request_mode_set(
     })?;
     crate::logs::info(
         "workshop",
-        format!("请求模式已切换为 {mode}（Key 有效性未在本命令中验证）"),
+        format!("访问模式已切换为 {mode}（Key 有效性未在本命令中验证）"),
     );
     Ok(next)
 }
@@ -2797,7 +2795,7 @@ pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<bool>
                 next.request_mode()
             )
         } else {
-            "已清除 Steam Web API Key，请求模式切回匿名".to_string()
+            "已清除 Steam Web API Key，访问模式切回匿名".to_string()
         },
     );
     Ok(configured)
