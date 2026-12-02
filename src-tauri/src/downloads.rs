@@ -1816,7 +1816,35 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         // 封面：vpk 里没有图（老 MOD 很常见），把工坊缩略图存一份到 MOD 旁边。
         // 文件名就用工坊 id（扩展名按图片二进制定），和游戏自己下的工坊物品一致。
         // 记住真正落盘的文件名——下面写 meta.json 时用它，不能靠猜。
-        let saved_cover = match task.thumb.as_deref() {
+        //
+        // 任务没带 thumb（老队列 / deeplink / 第三方入队）时，用只打接口的 item_api
+        // 兜底取一次 preview_url，别让库里多一张只有字母占位图的条目。
+        let mut cover_url = task
+            .thumb
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .map(str::to_string);
+        if cover_url.is_none() {
+            match workshop::item_api(&task.workshop_id, &settings) {
+                Ok(item) => cover_url = item.preview_url.filter(|url| !url.trim().is_empty()),
+                Err(err) => crate::logs::warn(
+                    "download",
+                    format!("补取封面失败（#{}）：{err}", task.workshop_id),
+                ),
+            }
+        }
+        // 老任务也要把补到的地址写回队列：历史记录卡片才能从占位块换成真封面。
+        // 这里只改内存，完成那次 update 会连着 files / finished_at 一起落盘。
+        if let Some(url) = cover_url.clone() {
+            if task
+                .thumb
+                .as_deref()
+                .map_or(true, |old| old.trim().is_empty())
+            {
+                state.downloads.update(&task.key, |t| t.thumb = Some(url));
+            }
+        }
+        let saved_cover = match cover_url.as_deref() {
             Some(thumb) => {
                 match workshop::save_cover(&settings, thumb, &cover_dir, &task.workshop_id, true) {
                     Ok(name) => name,

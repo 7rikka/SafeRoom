@@ -6,7 +6,9 @@ import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask, askChoice } from "@/composables/useConfirm";
 import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
-import { INSTALL_MODE_LABEL, useApplyList } from "@/composables/useApplyList";
+import { promptText } from "@/composables/usePrompt";
+import { useApplyList } from "@/composables/useApplyList";
+import { chooseInstallMode } from "@/composables/useInstallModeChoice";
 import { useConflicts } from "@/composables/useConflicts";
 import { activeTags, useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
@@ -22,7 +24,11 @@ const props = defineProps<{
   mods: ModEntry[];
 }>();
 
-const emit = defineEmits<{ (e: "close"): void }>();
+const emit = defineEmits<{
+  (e: "close"): void;
+  /** 点「先下载」后让外层把下载页露出来 */
+  (e: "goto", view: "downloads"): void;
+}>();
 
 const toast = useToast();
 /** 标签语言跟着设置走（与库页面的筛选浮层同一个来源） */
@@ -41,7 +47,13 @@ const deleting = ref(false);
 /** edit = 编辑清单内容，pick = 从库里挑，share = 分享，import = 导入分享码 */
 const mode = ref<"edit" | "pick" | "share" | "import">("edit");
 
-const newName = ref("");
+/** 左侧清单列表的搜索词：只用来筛，不再兼职新建 */
+const listQuery = ref("");
+const filteredLists = computed(() => {
+  const q = listQuery.value.trim().toLowerCase();
+  if (!q) return lists.value;
+  return lists.value.filter((item) => item.name.toLowerCase().includes(q));
+});
 const renaming = ref(false);
 const renameDraft = ref("");
 
@@ -486,16 +498,37 @@ async function load(select?: string) {
   loading.value = false;
 }
 
+/** 搜索框里的 Esc：有词就清词，没词就交还给弹窗（等于关窗） */
+function onSearchEsc(event: KeyboardEvent) {
+  if (!listQuery.value) return;
+  event.preventDefault();
+  event.stopPropagation();
+  listQuery.value = "";
+}
+
+/**
+ * 新建清单：名字在独立的输入弹窗里填。
+ *
+ * 左侧那格输入框改成搜索后，名字就不该再顺手从那里拿——用户输入一半是在筛
+ * 列表，回车却建出一份「abc」的清单，很容易误触。
+ */
 async function createList() {
-  const name = newName.value.trim();
-  if (!name) {
-    toast.info("先给清单起个名字");
-    return;
-  }
+  if (busy.value) return;
+  const name = (
+    await promptText({
+      title: "新建清单",
+      label: "清单名称",
+      placeholder: "比如「周末联机」",
+      confirmText: "创建",
+      maxLength: 40,
+    })
+  )?.trim();
+  if (!name) return;
   busy.value = true;
   try {
     const created = await api.listCreate(props.libraryId, name);
-    newName.value = "";
+    // 筛着呢就先清掉：新建完要能看见它，否则刚建好却“不在列表里”
+    listQuery.value = "";
     await load(created.id);
     mode.value = "pick";
     toast.success(`已创建清单《${created.name}》，从下面挑 MOD 加进去`);
@@ -514,8 +547,11 @@ const verifying = ref(false);
  *
  * 逐条入队而不是批量：一条失败（下架 / 已删除）不该让整份清单都下不了，
  * 失败的条目单独报出来。
+ *
+ * `jump` 和「应用清单」里的「先下载」走同一条路：收起清单弹窗、切到下载页，
+ * 入队继续在后台跑。`applyCurrent` 自己已经切过了，传 false 避免重复触发。
  */
-async function verifyAndFetch() {
+async function verifyAndFetch(opts: { jump?: boolean } = {}) {
   if (!selected.value || verifying.value) return;
   const target = selected.value;
   const missing = missingItems.value;
@@ -533,6 +569,12 @@ async function verifyAndFetch() {
 
   // 一批缺失条目会连着入队，只弹一次
   if (!(await confirmMeteredDownload(null))) return;
+  if (opts.jump !== false) {
+    // 先收起弹窗再入队：用户点「校验并下载」就是想看着下载进度，
+    // 留在清单弹窗里等只会看到按钮转圈。
+    emit("close");
+    emit("goto", "downloads");
+  }
   verifying.value = true;
   let enqueued = 0;
   let duplicated = 0;
@@ -758,69 +800,65 @@ async function checkListConflicts() {
  *
  * 一份清单 = 一套独立的加载列表，所以必须把清单外的关掉，否则「切换清单」只是叠加。
  */
-/** 弹窗里的方式名：符号链接补一句「软连接」，用户平时就这么叫 */
-function modeName(mode: string): string {
-  if (mode === "symlink") return "符号链接（软连接）";
-  return INSTALL_MODE_LABEL[mode] ?? mode;
-}
-
 async function applyCurrent() {
   const list = selected.value;
   if (!list || !list.mods.length || applying.value) return;
   applying.value = true;
   try {
+    // 先查缺：以前直接开「应用中」进度框，最后才报「都没下载」。
+    // 现在提前拦一下，让用户先把缺的加进下载队列，或者明确选择跳过它们。
+    const missing = missingItems.value;
+    if (missing.length) {
+      const downloadable = missing.filter((item) => !!item.workshopId);
+      const sample = missing
+        .slice(0, 5)
+        .map((item) => `· ${titleOf(item)}`)
+        .join("\n");
+      const choice = await askChoice({
+        title: `《${list.name}》有 ${missing.length} 个未下载`,
+        message: "这些 MOD 不在当前库里，应用时会被跳过。",
+        detail:
+          (downloadable.length
+            ? `其中 ${downloadable.length} 个能自动加入下载队列，下载完成后再应用。\n`
+            : "这些条目没有工坊 id，需要手动补到库里。\n") +
+          (sample
+            ? `未下载：\n${sample}${missing.length > 5 ? `\n…等 ${missing.length} 个` : ""}`
+            : ""),
+        actions: downloadable.length
+          ? [
+              { label: "先下载（推荐）", value: "download", primary: true },
+              { label: "仍然应用", value: "apply" },
+              { label: "取消", value: "cancel" },
+            ]
+          : [
+              { label: "仍然应用", value: "apply", primary: true },
+              { label: "取消", value: "cancel" },
+            ],
+      });
+      if (choice === "download") {
+        // 先收起清单弹窗并切到下载页，入队继续在后台跑；
+        // 任务列表自己监听下载事件，完成后会直接出现在眼前。
+        emit("close");
+        emit("goto", "downloads");
+        await verifyAndFetch({ jump: false });
+        return;
+      }
+      if (choice !== "apply") return;
+    }
+
     // 自建库 + 配了游戏目录时，应用清单顺带把文件推进 addons（链接 / 复制按设置走）
     const install = !isGameLibrary.value && hasGame.value;
     const libraryId = props.libraryId ?? activeId.value;
 
     // 推送前先预检：设置里选的链接方式（硬链接跨卷）用不了时，别等几百个文件
     // 逐个回退完才甩一屏警告——先让用户挑这次用软连接还是复制，或者干脆取消。
+    // 和列表开关共用同一套弹窗，行为保持一致。
     let overrideMode: InstallMode | undefined;
     if (install) {
-      const probe =
-        (await probePrefetch?.catch(() => null)) ?? (await api.installProbe(libraryId));
-      const configured = probe.configured;
-      // 「要提权」也算可用：子程序会弹一次 UAC 自己提权去建链接
-      const symlinkUsable = probe.symlinkOk || probe.symlinkNeedsElevation;
-      const configuredOk =
-        configured === "copy" ||
-        (configured === "hardlink" && probe.hardlinkOk) ||
-        (configured === "symlink" && symlinkUsable);
-      if (!configuredOk) {
-        const why = probe.reasons[configured] ?? "当前环境不可用";
-        const name = modeName;
-        // 预检会真试建一次：连提权都救不了的方式干脆不摆出来，点了也只是白跑一遍再逐条回退。
-        const actions: { label: string; value: string; primary?: boolean }[] = [];
-        if (symlinkUsable) {
-          actions.push({
-            label: probe.symlinkNeedsElevation ? "软连接（会请求管理员授权）" : "软连接",
-            value: "symlink",
-            primary: probe.recommended === "symlink",
-          });
-        }
-        actions.push({ label: "复制", value: "copy", primary: probe.recommended !== "symlink" });
-        actions.push({ label: "取消", value: "cancel" });
-
-        const chosen = await askChoice({
-          title: "这次怎么推送",
-          message: `设置里选的是「${name(configured)}」，但当前用不了：${why}。`,
-          detail: symlinkUsable
-            ? "选一种方式推送这次清单（只作用于这一次，不会改设置）。\n" +
-              "「软连接」在 addons 里只放指向库内文件的链接，能跨盘、不占额外空间；" +
-              "「复制」会真的复制一份文件过去。" +
-              (probe.symlinkNeedsElevation
-                ? "\n第一次建链接时 Windows 会弹「用户账户控制」，点「是」就会继续；点了「否」的条目改用复制。"
-                : "")
-            : "「复制」会把文件真的搬一份进 addons，占双份空间。\n" +
-              "想用软连接：开启 Windows 自带的「开发者模式」（设置 → 系统 → 开发者选项），" +
-              "开了之后普通账号也能直接建链接，不用每次过 UAC；本应用「设置 → 安装方式」下面有直达按钮。\n" +
-              "也可以确认程序目录里没有缺失 SafeRoomLink，或把方式固定成「复制」，这样每次推送都不会先试一遍再回退。",
-          actions,
-        });
-        // 关窗 / Esc / 点「取消」都是不想弄了：整次推送都别做（finally 会收 applying）
-        if (!chosen || chosen === "cancel") return;
-        overrideMode = chosen as InstallMode;
-      }
+      const probe = (await probePrefetch?.catch(() => null)) ?? null;
+      const choice = await chooseInstallMode(libraryId, probe);
+      if (choice.canceled) return;
+      overrideMode = choice.mode;
     }
 
     const result = await runApply({
@@ -1051,9 +1089,24 @@ async function removeRow(row: ListRow) {
 
 /** 把库里已经不存在的条目清掉（清单只存文件名，文件被删了就成了空引用） */
 async function pruneMissing() {
-  if (!selected.value) return;
+  const list = selected.value;
+  if (!list) return;
+  // 这是删条目，不再是一条命令直接执行：先把要清掉的是哪些摆出来，
+  // 免得点错一下就得重新从工坊一条条加回来。
+  const going = missingItems.value;
+  const names = going.slice(0, 5).map((item) => `· ${titleOf(item)}`).join("\n");
+  const ok = await ask({
+    title: `清理掉 ${going.length} 个未下载条目？`,
+    message: names || "清单里没有未下载的条目。",
+    detail:
+      (going.length > 5 ? `…等 ${going.length} 个。\n` : "") +
+      "只从清单里移除这些引用，库里的文件不受影响；想找回来可以从工坊重新加入。",
+    confirmText: "清理掉",
+    danger: true,
+  });
+  if (!ok) return;
   try {
-    lists.value = await api.listPrune(props.libraryId, selected.value.id);
+    lists.value = await api.listPrune(props.libraryId, list.id);
     toast.success("已清理不存在的条目");
   } catch (err) {
     toast.error(toMessage(err));
@@ -1307,8 +1360,8 @@ function onKey(event: KeyboardEvent) {
 
 onMounted(() => {
   void load();
-  // 打开清单就先把「推送方式」探掉：这一步要碰一次文件系统（读库状态、比对卷号、
-  // 在临时目录试建链接），碰上磁盘刚唤醒或实时扫描，慢起来要好几秒。放在这里探，
+  // 打开清单就先把「推送方式」探掉：这一步只做只读判断（比卷号、读注册表），
+  // 不建链接也不写文件。碰上磁盘刚唤醒时仍可能要等一会儿，所以放在这里探：
   // 点「应用」时弹窗就能立刻出来，不用先干等一屏「应用中…」。
   if (!isGameLibrary.value && hasGame.value) prefetchProbe();
   window.addEventListener("keydown", onKey);
@@ -1338,26 +1391,45 @@ onUnmounted(() => {
         <div class="body">
           <!-- 左：清单列表 -->
           <aside class="rail">
-            <div class="rail-new">
-              <input
-                v-model="newName"
-                class="input"
-                placeholder="新清单名称"
-                maxlength="40"
-                @keydown.enter.prevent="createList"
-              />
-              <button class="btn btn-sm" :disabled="busy" @click="createList">
+            <div class="rail-bar">
+              <div class="rail-search">
+                <Icon name="search" :size="13" class="rail-search-icon" />
+                <input
+                  v-model="listQuery"
+                  class="input"
+                  placeholder="搜索清单"
+                  spellcheck="false"
+                  @keydown.esc="onSearchEsc"
+                />
+                <button
+                  v-if="listQuery"
+                  class="rail-clear"
+                  title="清空搜索"
+                  @click="listQuery = ''"
+                >
+                  <Icon name="x" :size="12" />
+                </button>
+              </div>
+              <button
+                class="btn btn-sm"
+                :disabled="busy"
+                title="新建清单（在弹窗里填名字）"
+                @click="createList"
+              >
                 <Icon name="plus" :size="13" /> 新建
               </button>
             </div>
 
             <div v-if="loading" class="rail-empty">读取中…</div>
             <div v-else-if="!lists.length" class="rail-empty">
-              还没有清单。<br />给清单起个名字，把常一起用的 MOD 归到一块。
+              还没有清单。<br />点「新建」起个名字，把常一起用的 MOD 归到一块。
+            </div>
+            <div v-else-if="!filteredLists.length" class="rail-empty">
+              没有匹配「{{ listQuery.trim() }}」的清单。<br />换个词，或者点「新建」。
             </div>
             <ul v-else class="rail-list">
               <li
-                v-for="item in lists"
+                v-for="item in filteredLists"
                 :key="item.id"
                 class="rail-item"
                 :class="{ on: item.id === selectedId }"
@@ -1465,7 +1537,7 @@ onUnmounted(() => {
                   <template v-if="groupCount"> · {{ groupCount }} 个合集 </template>
                   <template v-if="missingCount">
                     · <span class="warn">{{ missingCount }} 个未下载</span>
-                    <button class="link" :disabled="verifying" @click="verifyAndFetch">
+                    <button class="link" :disabled="verifying" @click="verifyAndFetch()">
                       {{ verifying ? "入队中…" : "校验并下载" }}
                     </button>
                     <button class="link" @click="pruneMissing">清理掉</button>
@@ -1929,14 +2001,56 @@ onUnmounted(() => {
   min-height: 0;
 }
 
-.rail-new {
+.rail-bar {
   display: flex;
   gap: 6px;
 }
 
-.rail-new .input {
-  min-width: 0;
+/* 搜索框：图标和清空按钮都浮在输入框里，两侧留出内边距免得字压到图标上 */
+.rail-search {
+  position: relative;
   flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.rail-search .input {
+  width: 100%;
+  min-width: 0;
+  padding-left: 26px;
+  padding-right: 24px;
+}
+
+.rail-search-icon {
+  position: absolute;
+  left: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+.rail-clear {
+  position: absolute;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.rail-clear:hover {
+  background: var(--hover);
+  color: var(--text);
 }
 
 .rail-list {

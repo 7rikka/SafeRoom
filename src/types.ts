@@ -133,9 +133,9 @@ export interface InstallProbe {
   configured: InstallMode;
   /** 硬链接能不能用（同卷） */
   hardlinkOk: boolean;
-  /** 符号链接本进程直接就能建（有权限：管理员运行或已开「开发者模式」） */
+  /** 符号链接本进程直接就能建（已开 Windows「开发者模式」；预检不试建，只读注册表） */
   symlinkOk: boolean;
-  /** 本进程没权限，但子程序会弹一次 UAC 提权去建——方式可用，代价是一次授权 */
+  /** 没开开发者模式，但子程序会弹一次 UAC 提权去建——方式可用，代价是一次授权 */
   symlinkNeedsElevation: boolean;
   /** 复制永远可用 */
   copyOk: boolean;
@@ -1808,13 +1808,19 @@ export interface DeeplinkStatus {
 
 /* ---------------- 从系统拖入导入 ---------------- */
 
-/** 拖入的候选文件（文件夹已被展开成里面的 vpk） */
+/** 拖入的候选文件（文件夹 / 压缩包已被展开成里面的 vpk） */
 export interface DroppedFile {
   path: string;
   fileName: string;
   size: number;
   /** 库里已有同名文件：导入时会自动改名 */
   exists: boolean;
+  /** file / folder / archive：压缩包里的条目指向临时目录 */
+  sourceKind: "file" | "folder" | "archive";
+  /** 来自哪个压缩包（仅 sourceKind === "archive"） */
+  archiveName: string | null;
+  /** 压缩包内的路径（仅 sourceKind === "archive"） */
+  entryName: string | null;
 }
 
 export interface ImportReport {

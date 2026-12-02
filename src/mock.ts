@@ -921,7 +921,7 @@ export const mockApi = {
    * 演示模式没有真 addons 可搬：只把标记翻过去，并装成「搬了几个」的样子。
    * 真实路径下这一步是复制 / 建链接 + 重写 addonlist。
    */
-  async setEnabledMany(files: string[], enabled: boolean): Promise<ToggleReport> {
+  async setEnabledMany(files: string[], enabled: boolean, _mode?: InstallMode): Promise<ToggleReport> {
     await delay(160);
     const touched: string[] = [];
     for (const list of Object.values(modsByLibrary)) {
@@ -1097,7 +1097,15 @@ export const mockApi = {
       .filter((p) => p.toLowerCase().endsWith(".vpk"))
       .map((p) => {
         const fileName = p.split(/[\\/]/).pop() ?? p;
-        return { path: p, fileName, size: 12 * 1024 * 1024, exists: false };
+        return {
+          path: p,
+          fileName,
+          size: 12 * 1024 * 1024,
+          exists: false,
+          sourceKind: "file",
+          archiveName: null,
+          entryName: null,
+        };
       });
   },
 
@@ -1110,6 +1118,11 @@ export const mockApi = {
       mode,
       recognized: [],
     };
+  },
+
+  /** 演示模式没有临时目录可清 */
+  async importDiscard(): Promise<void> {
+    await delay(20);
   },
 
   /** 演示模式没有后端事件，核对直接当「不用核」处理 */

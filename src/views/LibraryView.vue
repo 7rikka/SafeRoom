@@ -25,6 +25,7 @@ const emit = defineEmits<{
   (e: "open-detail", mod: ModEntry): void;
   (e: "toggle", mod: ModEntry): void;
   (e: "create-library"): void;
+  (e: "goto", view: "downloads"): void;
 }>();
 
 const toast = useToast();
@@ -539,7 +540,8 @@ function openGroupMenu(group: ModGroup, event: MouseEvent) {
       label: "整体加入清单",
       icon: "list",
       disabled: !members.length,
-      children: listItems(members),
+      // 带上合集本身：清单里要保留成一块，不能拆成一堆散装 MOD
+      children: listItems(members, group),
     },
     { key: "g-d1", divider: true, label: "" },
     { key: "g-rename", label: "重命名", icon: "pencil", action: () => void onRenameGroup(group) },
@@ -637,36 +639,108 @@ function targetsOf(mod: ModEntry): ModEntry[] {
   return mods.value.filter((m) => files.includes(m.fileName));
 }
 
-async function addToList(list: ModList, targets: ModEntry[]) {
+/**
+ * 加入清单。
+ *
+ * `group` 有值时（合集右键「整体加入清单」、或选中的正好是某个合集的全员），
+ * 每条都补上 `groupId` / `groupName`：清单里要把它们当成连续的一块显示、
+ * 整块移动 / 整块移除。只挑合集里一两个加进去时不带 —— 那会变成一个
+ * 只有 1 个成员的「合集」，反而更乱。
+ */
+async function addToList(list: ModList, targets: ModEntry[], group?: ModGroup) {
   const items: ListItem[] = targets.map((m) => ({
     file: m.fileName,
     title: displayTitle(m),
     workshopId: m.workshopId,
+    ...(group ? { groupId: group.id, groupName: group.name } : {}),
   }));
   try {
     const before = list.mods.length;
     lists.value = await api.listAddMods(activeLibrary.value?.id, list.id, items);
     const after = lists.value.find((l) => l.id === list.id)?.mods.length ?? before;
     // 用「实际新增数」而不是请求条数：清单里已有的会被后端去重，说 3 个其实 0 个就误导人了
-    if (after > before) toast.success(`已把 ${after - before} 个 MOD 加入清单「${list.name}」`);
-    else toast.info(`这些 MOD 已经在清单「${list.name}」里了`);
+    if (after > before) {
+      toast.success(
+        group
+          ? `已把合集「${group.name}」（${after - before} 个）加入清单「${list.name}」`
+          : `已把 ${after - before} 个 MOD 加入清单「${list.name}」`,
+      );
+    } else if (group) {
+      toast.info(`合集「${group.name}」已经在清单「${list.name}」里了`);
+    } else {
+      toast.info(`这些 MOD 已经在清单「${list.name}」里了`);
+    }
   } catch (err) {
     toast.error(String((err as Error)?.message ?? err));
   }
 }
 
-function listItems(targets: ModEntry[]): ContextMenuItem[] {
+/**
+ * `targets` 是否正好凑齐了某个合集的全员。
+ *
+ * 一样是按文件比，不看选了多少行：合集成员被筛掉几个（搜索 / 标签过滤）时
+ * 也不能把「剩下的这些」当成整个合集塞进去。
+ */
+function coveringGroup(targets: ModEntry[]): ModGroup | undefined {
+  if (!targets.length) return undefined;
+  const files = new Set(targets.map((m) => m.fileName));
+  return groups.value.find(
+    (group) =>
+      group.members.length > 0 &&
+      group.members.length === files.size &&
+      group.members.every((file) => files.has(file)),
+  );
+}
+
+/**
+ * 新建一份清单，并把这一批（/整个合集）直接放进去。
+ *
+ * 名字走和清单对话框里那枚「新建」完全相同的输入弹窗（WebView2 里 `prompt` 不弹）。
+ * 建完立刻加，省掉「新建 → 重新展开子菜单 → 再点清单名」这三步——右键本来
+ * 就是奔着「把这套东西放进某份清单」来的。
+ */
+async function createListWith(targets: ModEntry[], group?: ModGroup) {
+  if (!targets.length) return;
+  const name = (
+    await promptText({
+      title: "新建清单",
+      label: "清单名称",
+      placeholder: "比如「周末联机」",
+      confirmText: "创建",
+      maxLength: 40,
+    })
+  )?.trim();
+  if (!name) return;
+  try {
+    const created = await api.listCreate(activeLibrary.value?.id, name);
+    // 先塞进本地名单：后面那步添加万一失败，用户还能在子菜单里再点它一次
+    lists.value = [...lists.value, created];
+    await addToList(created, targets, group);
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+function listItems(targets: ModEntry[], group?: ModGroup): ContextMenuItem[] {
+  // 在菜单打开时算一次就够：菜单开着的时候选择不会变，没必要每次点击重算
+  const whole = group ?? coveringGroup(targets);
   const items: ContextMenuItem[] = lists.value.map((list) => ({
     key: `list-${list.id}`,
     label: list.name,
     icon: "list",
     hint: String(list.mods.length),
-    action: () => addToList(list, targets),
+    action: () => addToList(list, targets, whole),
   }));
   if (!items.length) {
     items.push({ key: "list-none", label: "还没有清单", disabled: true });
   }
   items.push({ key: "list-div", divider: true, label: "" });
+  items.push({
+    key: "list-new",
+    label: "创建清单…",
+    icon: "plus",
+    action: () => void createListWith(targets, whole),
+  });
   items.push({
     key: "list-manage",
     label: "管理清单…",
@@ -1690,6 +1764,7 @@ function openBatchDelete(event: MouseEvent) {
       :library-name="activeLibrary?.name ?? '当前库'"
       :mods="mods"
       @close="closeListsDialog"
+      @goto="emit('goto', $event)"
     />
 
     <ContextMenu

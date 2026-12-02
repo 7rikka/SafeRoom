@@ -113,6 +113,26 @@ const workshopId = computed(() => (props.mod.workshopId ?? wsMeta.value?.worksho
 /** 是不是工坊来源：`isWorkshop` 会因上面那个时序漏标，所以再看一眼 workshopId */
 const fromWorkshop = computed(() => props.mod.isWorkshop || !!workshopId.value);
 
+/**
+ * 「工坊数据」那块要不要露。
+ *
+ * 两条都满足才露：来源是工坊、且真有统计数字。本地导入的 MOD 一律不出——
+ * 它没走过工坊接口，五个格子只会是「—」，看着像数据丢了；而导进来的包如果
+ * 顺带带了别人写的 meta.json（里面有 workshopId），只看来源又会被误判成工坊 MOD。
+ * 五个数里有一个是真数字（含 0，0 也是真实值）才算有数据。
+ */
+const showWorkshopStats = computed(() => {
+  const meta = wsMeta.value;
+  if (!meta || !fromWorkshop.value) return false;
+  return [
+    meta.subscriptions,
+    meta.favorited,
+    meta.views,
+    meta.lifetimeSubscriptions,
+    meta.lifetimeFavorited,
+  ].some((value) => typeof value === "number");
+});
+
 /** 统计数字：三位分组，缺数据给「—」而不是 0（0 是有意义的真实值） */
 function fmtNum(value: number | null | undefined): string {
   return typeof value === "number" ? value.toLocaleString("zh-CN") : "—";
@@ -884,8 +904,12 @@ watch(
             <!--
               工坊数据：`meta.json` 里跟工坊接口原样对齐的那几个字段。
               放在简介后面——看完「它讲了什么」，接着看「它有多热、源文件是哪个」。
+
+              这里故意不写 `v-if="wsMeta"`：本地导入的 MOD 也有 meta.json（拆包分析
+              就靠它），但没有工坊统计，露出来只会是五个「—」。判断见
+              `showWorkshopStats`——来源得是工坊，且五个数里至少有一个是真的。
             -->
-            <section v-if="wsMeta" class="block">
+            <section v-if="wsMeta && showWorkshopStats" class="block">
               <div class="block-head">
                 <h4>
                   工坊数据

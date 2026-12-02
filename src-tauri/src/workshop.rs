@@ -3207,6 +3207,30 @@ fn live_egress(proxy_fallback: &Option<String>, cdn_fallback: bool) -> (Option<S
     }
 }
 
+/// 报给界面的「此刻钉着的节点」。
+///
+/// `pool` 是这一轮开跑那会儿抓到的池子，可能已经是空的：优选打开得晚
+/// （测速还没跑完、缓存是空的）时 `cdn_ip::pool()` 返回 `None`，而几条下载线程
+/// 之后会自己从全局取到新池子、真的钉上节点。此时还只认手里这个旧池子，
+/// 卡片就只剩「IP 优选」四个字，说不出到底连的哪台——正是用户看到的那个样子。
+///
+/// 所以本地池子没给出节点时补一次全局取池；再不成就用探测阶段记下的 IP。
+/// `or_else` 是惰性的：本地池子有节点时不会去抢那把全局锁。
+fn node_in_use(
+    pool: Option<&crate::cdn_ip::IpPool>,
+    probed: Option<&String>,
+) -> Option<String> {
+    pool.and_then(|p| p.current())
+        .map(|(_, target)| target.ip.to_string())
+        .or_else(|| {
+            crate::cdn_ip::current_pool()
+                .as_ref()
+                .and_then(|p| p.current())
+                .map(|(_, target)| target.ip.to_string())
+        })
+        .or_else(|| probed.cloned())
+}
+
 /// 直链信息：地址 + 总长度 + 是否支持分块。
 struct Remote {
     url: String,
@@ -5264,12 +5288,9 @@ pub fn download(
         let (proxy_now, cdn_now) = live_egress(&proxy_tag, cdn_seeded);
         // 走优选时把「此刻钉着的节点」报上去：池子里没有节点（还在测速 / 全死了）
         // 就先空着，界面按 cdn 这个标记写「IP 优选」，不会退回「直连」。
+        // 本地池子是开跑时抓的，中途才切到优选的话它是空的，得回头看一眼全局池。
         let node_now = if cdn_now {
-            pool_tag
-                .as_ref()
-                .and_then(|p| p.current())
-                .map(|(_, target)| target.ip.to_string())
-                .or_else(|| cdn_tag.clone())
+            node_in_use(pool_tag.as_deref(), cdn_tag.as_ref())
         } else {
             None
         };
@@ -5342,10 +5363,7 @@ pub fn download(
     if remote.size > 0 {
         let (proxy_now, cdn_now) = live_egress(&proxy_url, cdn_ip.is_some());
         let node_now = if cdn_now {
-            pool.as_ref()
-                .and_then(|p| p.current())
-                .map(|(_, target)| target.ip.to_string())
-                .or_else(|| cdn_ip.clone())
+            node_in_use(pool.as_deref(), cdn_ip.as_ref())
         } else {
             None
         };

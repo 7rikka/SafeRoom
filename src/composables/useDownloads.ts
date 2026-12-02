@@ -16,6 +16,13 @@ import { confirmMeteredDownload } from "./useMeteredGuard";
 const tasks = ref<DownloadTask[]>([]);
 const loaded = ref(false);
 const starting = ref(false);
+/**
+ * 有下载刚完成、库里那份扫描结果可能还没跟上。
+ *
+ * 自动补扫偶尔会撞上「扫描开始时 `meta.json` 还没写完」的窗口；用户从下载页
+ * 切回 MOD 库时再兜一次，保证工坊来源 / 清单缺失判定用的是最新元数据。
+ */
+const libraryDirty = ref(false);
 
 let unlisten: (() => void) | null = null;
 let timer: number | null = null;
@@ -61,7 +68,11 @@ function merge(task: DownloadTask) {
   } else {
     tasks.value = [task, ...tasks.value];
   }
-  if (task.status === "done" && prev !== "done") scheduleLibraryRescan(task);
+  if (task.status === "done" && prev !== "done") {
+    const lib = useLibrary();
+    if (task.libraryId === lib.activeId.value) libraryDirty.value = true;
+    scheduleLibraryRescan(task);
+  }
 }
 
 /** 还在队列里的状态。暂停也算「没结束」——它占着库里的半成品 */
@@ -288,6 +299,7 @@ export function useDownloads() {
     paused,
     moving,
     starting,
+    libraryDirty,
     init,
     refresh,
     add,

@@ -21,6 +21,7 @@ import type {
 import { DEFAULT_WORKSHOP_RELAY, REQUEST_MODE_ANONYMOUS } from "@/types";
 import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
+import { chooseInstallMode } from "./useInstallModeChoice";
 
 /**
  * 全局状态：库列表 + 当前库的 mod 列表。
@@ -500,11 +501,35 @@ export function useLibrary() {
    */
   async function toggle(mod: ModEntry) {
     if (busy.value[mod.fileName] || !activeId.value) return;
+    const libraryId = activeId.value;
     const next = !mod.enabled;
+
+    // 启用才会真的往 addons 推文件。设置里的方式用不了时先让用户选这次怎么推，
+    // 别等文件复制完才甩一条「已改用复制」——那等于替用户做了决定。
+    let overrideMode: InstallMode | undefined;
+    if (next && !isGameLibrary.value && hasGame.value) {
+      let confirmed = false;
+      busy.value = { ...busy.value, [mod.fileName]: true };
+      try {
+        const choice = await chooseInstallMode(libraryId);
+        if (choice.canceled) return;
+        overrideMode = choice.mode;
+        confirmed = true;
+      } catch (err) {
+        toast.error(toMessage(err));
+        return;
+      } finally {
+        // 取消 / 出错要把转圈收掉；确认了就留着，交给下面正式的 try/finally
+        if (!confirmed) {
+          busy.value = { ...busy.value, [mod.fileName]: false };
+        }
+      }
+    }
+
     busy.value = { ...busy.value, [mod.fileName]: true };
     mod.enabled = next; // 乐观更新，结果回来时按报告纠正
     try {
-      const report = await api.setEnabledMany(activeId.value, [mod.fileName], next);
+      const report = await api.setEnabledMany(libraryId, [mod.fileName], next, overrideMode);
       applyToggleReport(report, !next);
       if (report.failed.length) {
         toast.error(report.failed[0].message);
@@ -544,6 +569,30 @@ export function useLibrary() {
       return;
     }
 
+    // 批量启用也一样：方式不可用时先问一次，整批用用户选的方式推，别逐条回退复制。
+    let overrideMode: InstallMode | undefined;
+    if (enabled && !isGameLibrary.value) {
+      const waiting: Record<string, boolean> = {};
+      for (const mod of targets) waiting[mod.fileName] = true;
+      busy.value = { ...busy.value, ...waiting };
+      let confirmed = false;
+      try {
+        const choice = await chooseInstallMode(libraryId);
+        if (choice.canceled) return;
+        overrideMode = choice.mode;
+        confirmed = true;
+      } catch (err) {
+        toast.error(toMessage(err));
+        return;
+      } finally {
+        if (!confirmed) {
+          const cleared: Record<string, boolean> = {};
+          for (const mod of targets) cleared[mod.fileName] = false;
+          busy.value = { ...busy.value, ...cleared };
+        }
+      }
+    }
+
     for (const mod of targets) {
       mod.enabled = enabled;
       const row = mods.value.find((m) => m.fileName === mod.fileName);
@@ -561,6 +610,7 @@ export function useLibrary() {
         libraryId,
         targets.map((mod) => mod.fileName),
         enabled,
+        overrideMode,
       );
       applyToggleReport(report, !enabled);
       done = enabled ? report.enabled.length : report.disabled.length;

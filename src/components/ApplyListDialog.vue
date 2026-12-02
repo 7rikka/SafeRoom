@@ -258,7 +258,8 @@ function onKey(e: KeyboardEvent) {
           </button>
         </div>
 
-        <div v-if="phase !== 'blocked'" class="apply-progress">
+        <!-- 启动前就失败（比如清单里的 MOD 一个都没下载）：别再挂着「正在统计」和 4% 的进度条 -->
+        <div v-if="phase !== 'blocked' && phase !== 'error'" class="apply-progress">
           <div class="bar">
             <div class="bar-fill" :class="{ done: phase === 'done' }" :style="{ width: `${percent}%` }" />
           </div>

@@ -294,6 +294,7 @@ const COMMAND_ZH: Record<string, string> = {
   library_open: "打开库",
   library_remove: "移除库",
   import_probe: "解析拖入的文件",
+  import_discard: "清理压缩包临时文件",
   import_vpks: "导入 VPK",
   library_rename: "重命名库",
   launch_options_set: "保存启动参数",
@@ -759,11 +760,11 @@ export const api = {
    *
    * 进度走 `mods://toggle` 事件（复制模式下这是几百 MB 的搬运）。
    */
-  setEnabledMany: (libraryId: string, files: string[], enabled: boolean) =>
+  setEnabledMany: (libraryId: string, files: string[], enabled: boolean, mode?: InstallMode) =>
     call<ToggleReport>(
       "mod_set_enabled_many",
-      { libraryId, files, enabled },
-      () => mockApi.setEnabledMany(files, enabled),
+      { libraryId, files, enabled, mode: mode ?? null },
+      () => mockApi.setEnabledMany(files, enabled, mode),
     ),
 
   image: (libraryId: string, fileName: string) =>
@@ -1214,6 +1215,9 @@ export const api = {
     call<ImportReport>("import_vpks", { libraryId: libraryId ?? null, paths, mode }, () =>
       mockApi.importVpks(paths, mode),
     ),
+
+  /** 取消 / 完成后清掉压缩包解出的临时 vpk（不动原压缩包） */
+  importDiscard: () => call<void>("import_discard", {}, () => mockApi.importDiscard()),
 
   /** 弹窗一开就开始核对（结果走 `import://verify` 事件），这里只负责把活儿发出去 */
   importVerify: (libraryId: string | null | undefined, paths: string[]) =>

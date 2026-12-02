@@ -160,6 +160,9 @@ function revealTo(next: ThemeName, origin?: ThemeOrigin) {
   // 皮肤也要一并带上：雾璃深色的底是墨紫，不写就退回留白的深色近黑，交界处会闪一下。
   el.dataset.theme = next;
   el.dataset.skin = document.documentElement.dataset.skin ?? "liubai";
+  // 颜色也要带上：雾璃的强调色写在 [data-skin][data-accent] 上，
+  // 不写 data-accent 的话色幕会命中基础规则用默认紫，盖掉当前配色。
+  el.dataset.accent = document.documentElement.dataset.accent ?? "violet";
   el.style.setProperty("--veil-x", `${x}px`);
   el.style.setProperty("--veil-y", `${y}px`);
   el.style.setProperty("--veil-r", `${r}px`);

@@ -122,12 +122,15 @@ async function handleDrop(paths: string[]) {
     toast.error("还没有 MOD 库，先在首页创建一个再导入");
     return;
   }
+  // 上一批候选（尤其压缩包解出的临时文件）先收掉；新一批会重建自己的会话
+  void api.importDiscard().catch(() => {});
   try {
     const found = await api.importProbe(activeLibrary.value.id, paths);
     candidates.value = found;
     picked.value = new Set(found.map((f) => f.path));
     startVerify(found.map((f) => f.path));
   } catch (err) {
+    void api.importDiscard().catch(() => {});
     toast.error(toMessage(err));
   }
 }
@@ -192,10 +195,18 @@ onBeforeUnmount(() => {
     clearTimeout(verifyGuard);
     verifyGuard = null;
   }
+  void api.importDiscard().catch(() => {});
 });
 
 const pickedFiles = computed(() => (candidates.value ?? []).filter((f) => picked.value.has(f.path)));
 const pickedBytes = computed(() => pickedFiles.value.reduce((sum, f) => sum + f.size, 0));
+/** 压缩包里的条目来自临时目录：整批按复制入库，原压缩包绝不改动 */
+const pickedArchives = computed(
+  () => pickedFiles.value.filter((f) => f.sourceKind === "archive").length,
+);
+const effectiveMode = computed<"copy" | "move">(() =>
+  pickedArchives.value ? "copy" : mode.value,
+);
 const allPicked = computed(
   () => !!candidates.value?.length && candidates.value.every((f) => picked.value.has(f.path)),
 );
@@ -249,6 +260,7 @@ function toggleAll() {
 
 function close() {
   if (busy.value) return;
+  void api.importDiscard().catch(() => {});
   candidates.value = null;
   picked.value = new Set();
   // 关弹窗就不再关心后台那轮核对了：迟到的结果按路径过滤掉
@@ -265,6 +277,8 @@ function close() {
 async function confirmImport() {
   const list = pickedFiles.value;
   if (!list.length || busy.value) return;
+  const archiveCount = pickedArchives.value;
+  const pickedMode = effectiveMode.value;
   busy.value = true;
   // 上一轮的进度别残留：后端第一条事件到之前先显示 0%
   importDone.value = 0;
@@ -274,14 +288,17 @@ async function confirmImport() {
     const report = await api.importVpks(
       activeLibrary.value?.id,
       list.map((f) => f.path),
-      mode.value,
+      pickedMode,
     );
     if (report.imported.length) {
       // 文件名就是工坊 id、内容 sha1 也对得上的那几个，是按工坊 MOD 入库的：
       // 标题/作者/封面/标签都补齐了，不用重下。这一句得说出来，
       // 否则用户会奇怪「我明明拖的是本地文件，怎么变成工坊物品了」
       const asWorkshop = report.recognized?.length ?? 0;
-      const extra = asWorkshop ? `，其中 ${asWorkshop} 个认成工坊物品` : "";
+      const parts: string[] = [];
+      if (archiveCount) parts.push(`${archiveCount} 个来自压缩包`);
+      if (asWorkshop) parts.push(`${asWorkshop} 个认成工坊物品`);
+      const extra = parts.length ? `，${parts.join("，")}` : "";
       toast.success(
         `已导入 ${report.imported.length} 个 VPK${extra}${report.mode === "move" ? "（源文件已移走）" : ""}`,
       );
@@ -312,7 +329,8 @@ async function confirmImport() {
         </div>
         <p class="drop-title">拖入 VPK 文件完成导入</p>
         <p class="drop-sub">
-          支持单个/多个 <code class="mono">.vpk</code>，也支持整个文件夹
+          支持单个/多个 <code class="mono">.vpk</code>、文件夹，以及
+          <code class="mono">.zip / .7z / .rar</code> 压缩包（自动找里面的 VPK）
           <span class="drop-target">→ {{ activeLibrary?.name }}</span>
         </p>
       </div>
@@ -365,6 +383,13 @@ async function confirmImport() {
             <Icon name="package" :size="14" class="row-icon" />
             <span class="row-name" :title="row.file.path">{{ row.file.fileName }}</span>
             <span
+              v-if="row.file.sourceKind === 'archive'"
+              class="row-source"
+              :title="`${row.file.archiveName ?? '压缩包'} → ${row.file.entryName ?? row.file.fileName}（原包保留）`"
+            >
+              {{ row.file.archiveName ?? "压缩包" }}
+            </span>
+            <span
               v-if="row.badge.text"
               class="row-badge"
               :class="`rb-${row.badge.cls}`"
@@ -384,14 +409,16 @@ async function confirmImport() {
           <div class="mode-group">
             <button
               class="mode-btn"
-              :class="{ active: mode === 'copy' }"
+              :class="{ active: effectiveMode === 'copy' }"
               @click="mode = 'copy'"
             >
               复制
             </button>
             <button
               class="mode-btn"
-              :class="{ active: mode === 'move' }"
+              :class="{ active: effectiveMode === 'move' }"
+              :disabled="pickedArchives > 0"
+              :title="pickedArchives ? '含压缩包时按复制处理' : ''"
               @click="mode = 'move'"
             >
               移动
@@ -399,9 +426,11 @@ async function confirmImport() {
           </div>
           <p class="mode-note">
             {{
-              mode === "copy"
-                ? "源文件保留在原处，库里放一份副本"
-                : "源文件移到库里（原位置不再保留）"
+              pickedArchives
+                ? `含 ${pickedArchives} 个压缩包条目：整批按复制入库，原压缩包不会改动`
+                : effectiveMode === "copy"
+                  ? "源文件保留在原处，库里放一份副本"
+                  : "源文件移到库里（原位置不再保留）"
             }}
           </p>
         </div>
@@ -411,7 +440,7 @@ async function confirmImport() {
           <div class="verify-line">
             <span class="verify-dot" aria-hidden="true"></span>
             <span>
-              {{ mode === "move" ? "正在移动到库" : "正在复制到库" }} {{ importPercent }}%
+              {{ effectiveMode === "move" ? "正在移动到库" : "正在复制到库" }} {{ importPercent }}%
             </span>
             <span class="import-file" :title="importFile">{{ importFile }}</span>
           </div>
@@ -431,7 +460,7 @@ async function confirmImport() {
               :disabled="busy || verifying || !pickedFiles.length"
               @click="confirmImport"
             >
-              <Icon :name="mode === 'move' ? 'import' : 'copy'" :size="14" />
+              <Icon :name="effectiveMode === 'move' ? 'import' : 'copy'" :size="14" />
               {{
                 busy
                   ? importTotal
@@ -439,7 +468,7 @@ async function confirmImport() {
                     : "导入中…"
                   : verifying
                     ? `核对中 ${verifyDone}/${verifyTotal}…`
-                    : mode === "move"
+                    : effectiveMode === "move"
                       ? "移动入库"
                       : "复制入库"
               }}
@@ -771,6 +800,20 @@ async function confirmImport() {
   color: var(--text);
 }
 
+.row-source {
+  flex: 0 0 auto;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-line);
+}
+
 .row-warn {
   flex: 0 0 auto;
   font-size: 10px;
@@ -816,6 +859,11 @@ async function confirmImport() {
   border-radius: 6px;
   font-size: 12px;
   color: var(--text-2);
+}
+
+.mode-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .mode-btn.active {

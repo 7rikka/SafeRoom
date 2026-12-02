@@ -506,11 +506,20 @@ pub async fn mod_set_enabled_many(
     library_id: Option<String>,
     files: Vec<String>,
     enabled: bool,
+    // 启停前预检后用户确认改用的方式；不传则用设置里的方式。
+    // 只作用于本次启停，不写回设置文件。
+    mode: Option<String>,
 ) -> AppResult<library_toggle::ToggleReport> {
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || -> AppResult<library_toggle::ToggleReport> {
         let state = handle.state::<AppState>();
-        let settings = state.settings()?;
+        let mut settings = state.settings()?;
+        if let Some(wanted) = mode.as_deref() {
+            let parsed = InstallMode::parse(wanted);
+            if parsed.as_str() == wanted.trim().to_ascii_lowercase() {
+                settings.install_mode = parsed.as_str().to_string();
+            }
+        }
         let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
         if ctx.is_game() {
@@ -1119,7 +1128,7 @@ pub async fn list_apply_push(
         let missing = list.mods.len().saturating_sub(order.len());
         if order.is_empty() {
             return Err(AppError::other(format!(
-                "《{}》里的 MOD 这个库一个都没有，没东西可应用",
+                "《{}》里的 MOD 都还没下载到当前库，无法应用。请先打开清单点「校验并下载」，下载完成后再应用。",
                 list.name
             )));
         }
@@ -1538,8 +1547,9 @@ pub fn install_mode_set(state: State<'_, AppState>, mode: String) -> AppResult<S
 /// 推送前预检：探测当前库到游戏 addons 之间，硬链接/符号链接到底能不能用。
 ///
 /// 前端据此在真正推送前弹确认框（指定方式不可用时推荐复制），而不是等几百个
-/// 文件逐个回退完再甩一屏警告。探测不改任何设置，也不往游戏 addons 里写东西
-/// （跨盘只比卷号、软链接只在临时目录试建），所以正常情况下是毫秒级。
+/// 文件逐个回退完再甩一屏警告。探测不改任何设置，**不建链接也不写文件**：
+/// 硬链接只比卷号，软链接只看「开发者模式」这个注册表开关。所以正常情况下是
+/// 毫秒级，也不会触发安全软件对「创建链接」的拦截。
 ///
 /// 结果缓存一分钟：同一次运行里连点几次「应用」不必每次重探，也避开杀软在
 /// 受保护目录上的一次扫描把一次点击拖成好几秒。
@@ -2278,7 +2288,7 @@ pub async fn workshop_page_desc(
 ///
 /// 现在走「下载队列」：这里只负责入队，进度由 `downloads://update` 推给前端。
 #[tauri::command]
-pub fn download_add(
+pub async fn download_add(
     app: AppHandle,
     workshop_id: String,
     library_id: Option<String>,
@@ -2286,14 +2296,44 @@ pub fn download_add(
     thumb: Option<String>,
     direct_url: Option<String>,
 ) -> AppResult<downloads::EnqueueResult> {
-    downloads::quick_add(
-        &app,
-        &workshop_id,
-        library_id.as_deref(),
-        title,
-        thumb,
-        direct_url,
-    )
+    // 清单的「校验并下载」只有 id + 标题（清单条目本来就不存封面），deeplink 更是
+    // 连标题都没有。入队前用**只打接口**的 item_api 补一次预览图地址：
+    // 封面要在下载收尾时落进 MOD 目录，任务自己没带 thumb 就只能显示占位块。
+    // 这一步是网络 IO，别堵在命令线程上；失败不拦入队，下载照常跑。
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut title = title.filter(|t| !t.trim().is_empty());
+        let mut thumb = thumb.filter(|t| !t.trim().is_empty());
+        if thumb.is_none() {
+            let state = app.state::<AppState>();
+            if let Ok(settings) = state.settings() {
+                match workshop::item_api(&workshop_id, &settings) {
+                    Ok(item) => {
+                        if title.is_none() {
+                            let name = item.title.trim();
+                            if !name.is_empty() {
+                                title = Some(name.to_string());
+                            }
+                        }
+                        thumb = item.preview_url.filter(|u| !u.trim().is_empty());
+                    }
+                    Err(err) => logs::warn(
+                        "download",
+                        format!("入队时补封面失败（#{workshop_id}）：{err}"),
+                    ),
+                }
+            }
+        }
+        downloads::quick_add(
+            &app,
+            &workshop_id,
+            library_id.as_deref(),
+            title,
+            thumb,
+            direct_url,
+        )
+    })
+    .await
+    .map_err(|e| AppError::other(format!("下载入队异常: {e}")))?
 }
 
 /// 把一个工坊合集当作「合集」整体下载。
@@ -3388,6 +3428,13 @@ pub async fn import_probe(
     tauri::async_runtime::spawn_blocking(move || import::probe(&paths, &mods_dir))
         .await
         .map_err(|e| AppError::other(format!("导入探测异常: {e}")))?
+}
+
+/// 取消 / 完成导入后清掉压缩包解出来的临时 vpk（原压缩包不受影响）。
+#[tauri::command]
+pub fn import_discard() -> AppResult<()> {
+    crate::import_archive::discard_sessions();
+    Ok(())
 }
 
 /// 弹窗一露头就开始核对拖进来的那批 vpk：文件名主干是不是工坊 id、内容对不对得上。

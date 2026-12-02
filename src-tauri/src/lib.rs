@@ -15,6 +15,7 @@ mod error;
 mod favorites;
 mod groups;
 mod import;
+mod import_archive;
 mod l4d2;
 mod libraries;
 mod library_migrate;
@@ -110,6 +111,8 @@ pub fn run_with(initial: Option<String>) {
 
             logs::attach(handle.clone());
             logs::set_enabled(debug_on);
+            // 上次拖压缩包时没点「取消」就退出的临时 vpk，超过一天的直接清掉。
+            import_archive::sweep_sessions();
             // 自绘标题栏的窗口仍会被 DWM 描一圈 1px 边框（深色主题下是黑线），
             // 它在客户区外面，CSS 盖不住，只能把 DWM 的边框颜色关掉。
             #[cfg(windows)]
@@ -383,6 +386,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mods_check_updates,
             commands::mod_update_download,
             commands::import_probe,
+            commands::import_discard,
             commands::import_verify,
             commands::import_vpks,
             commands::list_create,

@@ -700,10 +700,11 @@ pub struct InstallProbe {
     pub hardlink_ok: bool,
     /// 本进程**直接就能**建符号链接（有权限：管理员运行，或已开启「开发者模式」）
     pub symlink_ok: bool,
-    /// 本进程没权限，但子程序会自己弹 UAC 提权去建。
+    /// 本进程不一定有权限，但子程序会自己弹 UAC 提权去建。
     ///
-    /// 这种情况方式**是可用的**，代价是推送时多一次管理员授权；预检不弹 UAC
-    /// （只在弹窗之前点一下的话太吓人），所以把结论留到这个字段里。
+    /// 这种情况方式**是可用的**，代价是推送时可能要过一次管理员授权。预检
+    /// 既不弹 UAC，也不试建链接（见 `probe_install_modes`），所以只能按
+    /// 「没开开发者模式」推断成这一档。
     pub symlink_needs_elevation: bool,
     /// 复制永远可用，留这个字段是为了让前端别写死三种
     pub copy_ok: bool,
@@ -716,14 +717,16 @@ pub struct InstallProbe {
 
 /// 探测三种安装方式在当前「库 → 游戏 addons」之间能不能真的用。
 ///
-/// 不做盘符字符串比较那样的小聪明：硬链接能不能建只有真去 `hard_link` 一次才知道
-/// （挂载点、网络盘、大小写都可能是坑）。做法是建一个隐藏的临时源文件，
-/// 分别试着硬链/软链到游戏 addons，成功就当场删掉，全程不留垃圾。
+/// 预检**不建任何链接、不写任何文件**，只做两件只读的事：
+///   - 硬链接：比对源库与 addons 的卷序列号。同卷判可用；跨卷直接给原因。
+///     挂载点、网络盘这类字符串看不出来的坑留给推送那一步——真建失败会逐条回退复制，
+///     不让用户为一次探路多等几秒、多挨一次安全软件拦截。
+///   - 符号链接：读注册表看「开发者模式」开没开，再确认链接子程序在不在：
+///     开了 → 本进程直接建得出来（`symlink_ok`）
+///     没开 → 子程序会弹一次 UAC 自己提权（`symlink_needs_elevation`）
+///     子程序缺失 → 这种方式根本不成立，才写进 reasons
 ///
-/// 两种都实测：硬链接建一次再删（跨卷只有真建一次才知道），软链接也建一次再删。
-/// 软链接报 1314 时**不是「不可用」**：子程序会弹一次 UAC 自己提权去建，所以只记进
-/// `symlink_needs_elevation`，把「到底行不行」留到推送那一步。
-/// 预检本身必须安静：不拉起外部程序、不求授权——只为探个路就弹 UAC，太吓人。
+/// 预检本身必须安静：不拉起外部程序、不求授权、不建链接——只为探个路就弹窗，太吓人。
 ///
 /// 游戏库（本身就是 addons）或没配游戏目录时不需要推送，直接标记三种都可用，
 /// 免得前端为一次不存在的推送弹确认框。
@@ -779,66 +782,34 @@ pub fn probe_install_modes(settings: &Settings, ctx: &LibraryContext) -> Install
         };
     }
 
-    // 隐藏文件开头带点：扫描和清单都会跳过，探测中途被扫到也不会被当成 MOD
-    let stamp = now_millis();
-    let pid = std::process::id();
-
-    // 硬链接：先比卷号，**跨盘连试都不试**。
+    // 硬链接：只比卷号，**一次都不建**。
     //
-    // 真去建一次当然最权威，但代价是往游戏 addons 里写文件——那目录在
-    // `Program Files` 底下，实时扫描一开工，一次建/删要一两秒（实测整条预检
-    // 从 30ms 变成 5～8 秒，用户看到的就是「点应用等好几秒才弹窗」）。
-    // 跨盘这种情况本来也只有一个结论，用 `metadata` 带的卷序列号比一下就够了。
-    if !same_volume(&ctx.mods_dir, &addons) {
-        reasons.insert("hardlink".to_string(), HARDLINK_CROSS_VOLUME.to_string());
+    // 同卷时真建一个临时文件再硬链一次当然最权威（挂载点、网络盘、大小写都可能是坑），
+    // 但代价是往游戏 addons 写文件：那目录在 `Program Files` 底下，实时扫描一开工，
+    // 一次建/删就要一两秒（实测整条预检从 30ms 变成 5～8 秒），安全软件也会拦
+    // 「创建链接」。预检只是探路，这点精度不值这个代价——同卷就判可用，
+    // 推送时真失败了（os error 17）再逐条回退复制，用户看到的是结果而不是卡顿。
+    if same_volume(&ctx.mods_dir, &addons) {
+        hardlink_ok = true;
     } else {
-        // 同卷才真建一次：挂载点、网络盘、大小写都可能藏坑，只有真建了才知道
-        let src = ctx.mods_dir.join(format!(".saferoom_probe_src_{pid}_{stamp}"));
-        let hard_dst = addons.join(format!(".saferoom_probe_hard_{pid}_{stamp}"));
-        match std::fs::write(&src, b"saferoom install probe") {
-            Ok(()) => match std::fs::hard_link(&src, &hard_dst) {
-                Ok(()) => {
-                    hardlink_ok = true;
-                    let _ = std::fs::remove_file(&hard_dst);
-                }
-                Err(err) => {
-                    reasons.insert("hardlink".to_string(), hardlink_reason(&err));
-                }
-            },
-            Err(err) => {
-                reasons.insert("hardlink".to_string(), format!("库目录不可写：{err}"));
-            }
-        }
-        let _ = std::fs::remove_file(&src);
+        reasons.insert("hardlink".to_string(), HARDLINK_CROSS_VOLUME.to_string());
     }
 
-    // 软链接：能不能建只看**进程权限**（管理员运行 / 开了「开发者模式」），
-    // 跟目标目录无关。所以就在临时目录里试建一次，不必碰游戏 addons——
-    // 那条路径同样受实时扫描拖累，而这里要的只是「1314 还是不是 1314」。
-    let sym_dst = std::env::temp_dir().join(format!(".saferoom_probe_sym_{pid}_{stamp}"));
+    // 软链接：**不试建**。能不能建只看进程权限（管理员运行 / 开了「开发者模式」），
+    // 跟目标目录无关；而试建一次对安全软件来说就是一次真实的建链接动作，
+    // 360 这类会直接弹拦截窗——预检不该有这种副作用。
+    // 「开发者模式」是注册表里一个只读的开关，问它一句就够，什么都不写。
     if crate::link_helper::helper_path().is_none() {
         reasons.insert(
             "symlink".to_string(),
             "软链接子程序缺失（程序目录里没有 SafeRoomLink），请重新安装".to_string(),
         );
+    } else if developer_mode_enabled() {
+        symlink_ok = true;
     } else {
-        // 目标用库目录本身（一定存在）：指向不存在的路径时，Windows 可能回报
-        // 「拒绝访问」而不是「缺少特权」，那就看不出到底是哪种原因了
-        match symlink_probe(&ctx.mods_dir, &sym_dst) {
-            Ok(()) => {
-                symlink_ok = true;
-                let _ = std::fs::remove_file(&sym_dst);
-            }
-            // 1314 不算「不能用」：子程序会弹一次 UAC 自己提权去建。
-            // 这里**故意不试建提权**——只为探个路就弹授权框太吓人，
-            // 结论留给推送那一步，界面按「可用，但会请求授权」呈现。
-            Err(err) if err.raw_os_error() == Some(1314) => {
-                symlink_needs_elevation = true;
-            }
-            Err(err) => {
-                reasons.insert("symlink".to_string(), symlink_reason(&err));
-            }
-        }
+        // 没开开发者模式：普通账号建不出来，但子程序会弹一次 UAC 提权去建。
+        // 这里**故意不试建提权**——只为探个路就弹授权框太吓人，结论留给推送那一步。
+        symlink_needs_elevation = true;
     }
 
     // 「需要提权」也是可用：软链接最终建得出来，只是多一次 UAC
@@ -909,41 +880,41 @@ fn pick_recommended(
 /// 措辞就不该因为判断方式不同而变。
 const HARDLINK_CROSS_VOLUME: &str = "跨盘（库和游戏 addons 不在同一个磁盘），硬链接天生跨不过去";
 
-/// 两个目录在不在同一个卷上。
+/// 两个目录在不在同一个卷上：预检判断硬链接可用性的**唯一**依据。
 ///
-/// 这里只是个**廉价的预判**，用来决定「值不值得真建一次」：盘符不同就必然是不同
-/// 的卷（同一个卷拿不到两个盘符），直接认定跨盘；盘符相同则仍走真实试探——
-/// `C:\mnt\D盘` 这种把别的卷挂在 C: 下面的情况，靠前缀看不出来，真建一次才会报
-/// os error 17。反过来 `subst` 出来的虚拟盘会被误判成跨盘，代价只是弹窗里少给
-/// 一个「硬链接」选项，不影响推送本身。
+/// 卷序列号来自 `metadata`，只读，不建任何文件。代价是两种会误判的情况：
+/// `C:\mnt\D盘` 这种把别的卷挂在 C: 下面的，会误判成同卷（推送时真失败 → 回退复制）；
+/// `subst` 出来的虚拟盘会误判成跨卷（弹窗里少给一个「硬链接」选项，推送仍可用）。
+/// 两种都只是「判断粗一点」，不影响最终能不能装进去。
 fn same_volume(a: &Path, b: &Path) -> bool {
     crate::library_migrate::volume_of(a) == crate::library_migrate::volume_of(b)
 }
 
-/// 试建一条符号链接（探测用，调用方负责删掉）。
-fn symlink_probe(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_file(src, dst)
-    }
-    #[cfg(not(windows))]
-    {
-        std::os::unix::fs::symlink(src, dst)
-    }
+/// Windows「开发者模式」开没开。
+///
+/// 开了之后普通账号也能直接建符号链接，推送时就不必过一遍 UAC。默认的注册表值
+/// 是 0，读不到（老系统 / 权限异常）也按没开处理——推送那一步自然会提权。
+///
+/// 只读一个 DWORD，不建任何东西：预检绝不能因为探个路触发安全软件拦截。
+#[cfg(windows)]
+fn developer_mode_enabled() -> bool {
+    use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
+    use winreg::RegKey;
+
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
+            KEY_READ,
+        )
+        .and_then(|key| key.get_value::<u32, _>("AllowDevelopmentWithoutDevLicense"))
+        .map(|value| value == 1)
+        .unwrap_or(false)
 }
 
-/// 符号链接建不起来的人话原因。
-///
-/// `ERROR_PRIVILEGE_NOT_HELD (1314)` 是绝对主力：普通账号没有「创建符号链接」权限。
-/// 系统原文「客户端没有所需的特权」连是什么特权都没说，更别说怎么解决。
-fn symlink_reason(err: &std::io::Error) -> String {
-    #[cfg(windows)]
-    {
-        if err.raw_os_error() == Some(1314) {
-            return "当前账号没有创建符号链接的权限（要用管理员身份运行，或在 Windows 设置里开启「开发者模式」）".to_string();
-        }
-    }
-    format!("建不出符号链接（{err}）")
+/// 非 Windows 上建符号链接不需要特权，等同「一直开着」。
+#[cfg(not(windows))]
+fn developer_mode_enabled() -> bool {
+    true
 }
 
 /// 子程序回报的失败原文 → 人话。
@@ -1997,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_same_volume_hardlink_ok_and_leaves_no_temp_files() {
+    fn probe_same_volume_marks_hardlink_ok_without_touching_anything() {
         let (dir, addons, mut settings, ctx) = fake_library("probe_same");
         settings.install_mode = "hardlink".to_string();
         // 两处各放一个无关文件，用来数探测前后的目录项
@@ -2007,14 +1978,15 @@ mod tests {
         let probe = probe_install_modes(&settings, &ctx);
 
         assert_eq!(probe.configured, "hardlink");
-        assert!(probe.hardlink_ok, "同卷临时目录之间硬链接应当可用");
+        assert!(probe.hardlink_ok, "同卷直接判硬链接可用，不做实测");
         assert!(probe.copy_ok);
         assert_eq!(probe.recommended, "hardlink", "选的方式可用时不该改推荐");
         assert!(
             probe.reasons.get("hardlink").is_none(),
             "可用方式不该带失败原因"
         );
-        // 临时文件（源 + 两个目标）都必须清掉，不能污染扫描
+        // 预检不写任何东西：库目录和 addons 里都不该多出 `saferoom_probe*`，
+        // 否则实时扫描会把它们当成 MOD，安全软件也会为「创建链接」弹窗
         let src_left: Vec<_> = std::fs::read_dir(&ctx.mods_dir)
             .unwrap()
             .flatten()
@@ -2025,8 +1997,8 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().contains("saferoom_probe"))
             .collect();
-        assert!(src_left.is_empty(), "库目录里残留了探测临时文件");
-        assert!(dst_left.is_empty(), "addons 里残留了探测临时链接");
+        assert!(src_left.is_empty(), "预检不该往库目录写临时文件");
+        assert!(dst_left.is_empty(), "预检不该往 addons 写临时文件");
 
         std::fs::remove_dir_all(&dir).ok();
     }

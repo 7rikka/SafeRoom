@@ -29,13 +29,19 @@ const MAX_DEPTH: usize = 8;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DroppedFile {
-    /// 磁盘上的绝对路径
+    /// 磁盘上的绝对路径（压缩包里的条目指向临时目录）
     pub path: String,
     /// 文件名（不含目录）
     pub file_name: String,
     pub size: u64,
     /// 库里已经有同名文件：导入时会自动改名，界面上提示一下
     pub exists: bool,
+    /// `file` / `folder` / `archive`
+    pub source_kind: String,
+    /// 来自哪个压缩包（只在 `sourceKind == "archive"` 时有值）
+    pub archive_name: Option<String>,
+    /// 压缩包内的路径（只在 `sourceKind == "archive"` 时有值）
+    pub entry_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -82,7 +88,7 @@ pub fn is_vpk(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 展开用户拖进来的路径：文件直接收，文件夹递归找 vpk。
+/// 展开用户拖进来的路径：文件直接收，文件夹递归找 vpk，压缩包只解里面的 vpk。
 ///
 /// 不做去重以外的过滤——同名同大小也算重复（拖同一个文件两次很常见）。
 pub fn probe(paths: &[String], mods_dir: &Path) -> AppResult<Vec<DroppedFile>> {
@@ -92,11 +98,9 @@ pub fn probe(paths: &[String], mods_dir: &Path) -> AppResult<Vec<DroppedFile>> {
     for raw in paths {
         let path = PathBuf::from(raw);
         if path.is_file() {
-            if is_vpk(&path) {
-                push_candidate(&mut out, &mut seen, &path, mods_dir);
-            }
+            collect_file(&path, &mut out, &mut seen, mods_dir)?;
         } else if path.is_dir() {
-            walk(&path, &mut out, &mut seen, mods_dir, 0);
+            walk(&path, &mut out, &mut seen, mods_dir, 0)?;
         }
         if out.len() >= MAX_FILES {
             break;
@@ -105,10 +109,51 @@ pub fn probe(paths: &[String], mods_dir: &Path) -> AppResult<Vec<DroppedFile>> {
 
     if out.is_empty() {
         return Err(AppError::other(
-            "没有找到 .vpk 文件。可以拖单个 vpk、或者一个装着 vpk 的文件夹进来",
+            "没有找到 .vpk 文件。可以拖单个 vpk、文件夹，或者 zip / 7z / rar 压缩包",
         ));
     }
     Ok(out)
+}
+
+fn collect_file(
+    path: &Path,
+    out: &mut Vec<DroppedFile>,
+    seen: &mut std::collections::BTreeSet<String>,
+    mods_dir: &Path,
+) -> AppResult<()> {
+    if is_vpk(path) {
+        push_candidate(out, seen, path, mods_dir, "file", None, None);
+        return Ok(());
+    }
+    let Some(kind) = crate::import_archive::ArchiveKind::of(path) else {
+        return Ok(());
+    };
+    // 只解命中的 vpk 到独立会话目录；失败时整会话撤掉，别留半个包在磁盘上。
+    let session = crate::import_archive::new_session()?;
+    let extracted = match crate::import_archive::extract(path, &session) {
+        Ok(items) => items,
+        Err(err) => {
+            crate::import_archive::rollback(&session);
+            return Err(AppError::other(format!("读取 {} 失败：{err}", kind.label())));
+        }
+    };
+    let archive_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive")
+        .to_string();
+    for item in extracted {
+        push_candidate(
+            out,
+            seen,
+            &item.path,
+            mods_dir,
+            "archive",
+            Some(archive_name.clone()),
+            Some(item.entry_name),
+        );
+    }
+    Ok(())
 }
 
 fn walk(
@@ -117,31 +162,36 @@ fn walk(
     seen: &mut std::collections::BTreeSet<String>,
     mods_dir: &Path,
     depth: usize,
-) {
+) -> AppResult<()> {
     if depth > MAX_DEPTH || out.len() >= MAX_FILES {
-        return;
+        return Ok(());
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         if out.len() >= MAX_FILES {
-            return;
+            return Ok(());
         }
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, out, seen, mods_dir, depth + 1);
-        } else if is_vpk(&path) {
-            push_candidate(out, seen, &path, mods_dir);
+            walk(&path, out, seen, mods_dir, depth + 1)?;
+        } else if path.is_file() {
+            collect_file(&path, out, seen, mods_dir)?;
         }
     }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_candidate(
     out: &mut Vec<DroppedFile>,
     seen: &mut std::collections::BTreeSet<String>,
     path: &Path,
     mods_dir: &Path,
+    source_kind: &str,
+    archive_name: Option<String>,
+    entry_name: Option<String>,
 ) {
     let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
         return;
@@ -157,6 +207,9 @@ fn push_candidate(
         file_name: file_name.to_string(),
         size,
         exists: mods_dir.join(file_name).exists(),
+        source_kind: source_kind.to_string(),
+        archive_name,
+        entry_name,
     });
 }
 
@@ -1001,6 +1054,34 @@ mod tests {
         assert!(!file.exists(), "移动模式源文件要消失");
         assert_eq!(std::fs::read(lib.join("b.vpk")).unwrap(), b"payload");
 
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&lib).ok();
+    }
+
+    #[test]
+    fn probe_expands_archives_and_marks_source() {
+        use std::io::Write;
+        let src = temp_dir("probe_zip");
+        let lib = temp_dir("probe_zip_lib");
+        let archive = src.join("pack.zip");
+        let options = zip::write::SimpleFileOptions::default();
+        {
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+            writer.start_file("addons/a.vpk", options).unwrap();
+            writer.write_all(b"aaa").unwrap();
+            writer.start_file("skip.txt", options).unwrap();
+            writer.write_all(b"nope").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let found = probe(&[archive.to_string_lossy().to_string()], &lib).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].source_kind, "archive");
+        assert_eq!(found[0].archive_name.as_deref(), Some("pack.zip"));
+        assert_eq!(found[0].entry_name.as_deref(), Some("addons/a.vpk"));
+        assert_eq!(std::fs::read(&found[0].path).unwrap(), b"aaa");
+
+        crate::import_archive::discard_sessions();
         std::fs::remove_dir_all(&src).ok();
         std::fs::remove_dir_all(&lib).ok();
     }

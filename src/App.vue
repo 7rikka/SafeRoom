@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import AppSidebar from "@/components/AppSidebar.vue";
 import ApplyListDialog from "@/components/ApplyListDialog.vue";
 import ConflictDrawer from "@/components/ConflictDrawer.vue";
@@ -262,6 +262,19 @@ function navigate(next: ViewKey) {
 }
 
 /**
+ * 下载完成后补一次库扫描。
+ *
+ * `useDownloads` 完成时会自动补扫，但那次可能正撞上 `meta.json` 还没落盘的窗口，
+ * 缓存里就留下一条「有 vpk、没有工坊 id」的记录——界面上表现为「本地导入」，
+ * 清单也认不出这个条目。切回库页时再兜一次，扫描缓存只重读变化的那条，很快。
+ */
+watch(view, (next) => {
+  if (next !== "library" || !downloads.libraryDirty.value) return;
+  downloads.libraryDirty.value = false;
+  void lib.refresh();
+});
+
+/**
  * 「去设置」：切到设置页，并把要改的那一项滚到眼前、闪两下。
  *
  * 设置页有十几个分节、几千像素长，只切页等于让人自己从头找——
@@ -378,6 +391,7 @@ function openVpkFromDetail(path: string) {
               @open-detail="openDetail"
               @toggle="handleToggle"
               @create-library="showCreateLibrary = true"
+              @goto="onGoto"
             />
           </div>
         </Transition>
