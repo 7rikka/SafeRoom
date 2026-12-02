@@ -87,6 +87,73 @@ export const TAG_ZH: Record<string, string> = {
 };
 
 /**
+ * L4D2 工坊可用于筛选的全部标签（2026-12-02 从 Steam 工坊页官方 tag 配置提取，
+ * 再用 `QueryFiles` 的 `totalonly` 逐个实测：去掉 0 条和被 Steam 忽略的之后共 50 个）。
+ *
+ * 这里只收**真标签**：`TAG_ZH` 里的 `Campaign` / `Map` / `Sound` 那些是显示别名，
+ * 拿去 `requiredtags` 筛会得到 0 条，不能混进来。
+ */
+export interface WorkshopTagGroup {
+  /** Steam 原文分组名（面板里放在 title 里，鼠标悬停时显示） */
+  en: string;
+  /** 界面上显示的中文分组名 */
+  label: string;
+  /** Steam 返回的精确英文名（区分大小写），顺序对齐 Steam 工坊页面 */
+  tags: string[];
+}
+
+export const WORKSHOP_TAG_GROUPS: WorkshopTagGroup[] = [
+  {
+    en: "Survivors",
+    label: "幸存者",
+    tags: [
+      "Survivors", "Bill", "Francis", "Louis", "Zoey",
+      "Coach", "Ellis", "Nick", "Rochelle",
+    ],
+  },
+  {
+    en: "Infected",
+    label: "感染者",
+    tags: [
+      "Common Infected", "Special Infected", "Boomer", "Charger", "Hunter",
+      "Jockey", "Smoker", "Spitter", "Tank", "Witch",
+    ],
+  },
+  {
+    en: "Game Content",
+    label: "游戏内容",
+    tags: [
+      "Campaigns", "Weapons", "Items", "Sounds", "Scripts",
+      "UI", "Miscellaneous", "Models", "Textures",
+    ],
+  },
+  {
+    en: "Game Modes",
+    label: "游戏模式",
+    tags: [
+      "Single Player", "Co-op", "Versus", "Scavenge",
+      "Survival", "Realism", "Realism Versus", "Mutations",
+    ],
+  },
+  {
+    en: "Weapons",
+    label: "武器",
+    tags: [
+      "Grenade Launcher", "M60", "Melee", "Pistol",
+      "Rifle", "Shotgun", "SMG", "Sniper", "Throwable",
+    ],
+  },
+  {
+    en: "Items",
+    label: "物品",
+    tags: ["Adrenaline", "Defibrillator", "Medkit", "Pills", "Other"],
+  },
+];
+
+/** 全部可选标签的扁平列表，界面上用来显示总数 */
+export const WORKSHOP_TAGS: string[] = WORKSHOP_TAG_GROUPS.flatMap((group) => group.tags);
+
+/**
  * 本地导入时后端打上的标签（和 `src-tauri/src/import.rs` 的 `IMPORT_TAG` 必须一致）。
  *
  * 它混在内容标签里会显得莫名其妙——「本地导入」说的是来源，和 WORKSHOP 同级，

@@ -6,7 +6,7 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useFavorites } from "@/composables/useFavorites";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
-import { translateTags } from "@/tags";
+import { translateTag, translateTags, WORKSHOP_TAG_GROUPS, WORKSHOP_TAGS } from "@/tags";
 import type { BrowseItem } from "@/types";
 import { REQUEST_MODE_OWN_KEY } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
@@ -35,29 +35,16 @@ const SORTS = [
   { key: "most_subscribed", label: "订阅最多" },
 ];
 
+/** 后端同样是 8 个；不提示的话第 9 个会被静默丢掉 */
+const MAX_TAGS = 8;
 /**
- * 常用的工坊标签，写死一份快筛条。
- *
- * 不做「从当前页动态收集」：一页只有 100 条，收集出来的标签集合每翻一页都在变，
- * 用户刚想点那个「Weapons」下一屏就没了。这些名字都是 Steam 返回的精确值（区分大小写），
- * 中文显示靠 `translateTags`。
- *
- * 注意 L4D2 **没有** `Maps` 标签，找地图要用 Campaigns / Survival / Single Player。
+ * Steam 的 `page` 形式只到 501 页（实测 502 起返回空数组，全库却有 730 页）。
+ * 所以整条翻页链都走 cursor：第 1 页用 `*`，之后用上一页响应的 nextCursor。
+ * 游标链必须逐页建立，因此按页码缓存，翻回去再翻回来不用重走一遍。
  */
-const QUICK_TAGS = [
-  "Campaigns",
-  "Survival",
-  "Versus",
-  "Co-op",
-  "Single Player",
-  "Models",
-  "Textures",
-  "Weapons",
-  "Sounds",
-  "UI",
-  "Scripts",
-  "Miscellaneous",
-];
+function freshCursors(): Map<number, string> {
+  return new Map([[1, "*"]]);
+}
 
 const toast = useToast();
 const { mods, modLibraries, activeId, tagLang, requestMode, steamApiKey } = useLibrary();
@@ -83,8 +70,8 @@ const GAP = 12;
 const MIN_COL = 212;
 /** 视口上下各多渲染几行，快速拖动时不露白 */
 const OVERSCAN = 2;
-/** 卡片布局高度 + gap 的实测兜底值；真实值在卡片渲染后由 ResizeObserver 覆盖 */
-const ROW_FALLBACK = 286;
+/** 卡片布局高度 + gap 的兜底值；真实值在卡片渲染后由 ResizeObserver 覆盖 */
+const ROW_FALLBACK = 300;
 const resultsEl = ref<HTMLElement | null>(null);
 const gridEl = ref<HTMLElement | null>(null);
 const scrollY = ref(0);
@@ -104,6 +91,21 @@ const keyword = ref("");
 const applied = ref("");
 const tags = ref<string[]>([]);
 const matchAll = ref(false);
+const excludedTags = ref<string[]>([]);
+/** Steam 只在 trend(query_type=3) 下认这个开关，且有搜索词时会被忽略 */
+const recentVotes = ref(false);
+/** 标签面板默认展开；收起后只显示当前生效的要求 / 排除标签 */
+const showAllTags = ref(true);
+
+function isRequired(tag: string) {
+  return tags.value.includes(tag);
+}
+
+function isExcluded(tag: string) {
+  return excludedTags.value.includes(tag);
+}
+/** 页码 → 请求该页时用的游标 */
+let pageCursors = freshCursors();
 
 const targetLib = ref<string | null>(null);
 /**
@@ -184,21 +186,47 @@ const paddingBottom = computed(() =>
 /** 网格用固定列数（列宽 1fr 平分），不再 auto-fill——虚拟窗口的行数要跟列数对得上 */
 const gridStyle = computed(() => ({
   gridTemplateColumns: `repeat(${colCount.value}, minmax(0, 1fr))`,
+  // 行高钉成实测值：卡片正文长短不一时也不会把某一行撑高，
+  // 滚动几何才和虚拟窗口的估算严格一致（否则误差按行累积，后面整屏空白）
+  gridAutoRows: `${Math.max(1, rowHeight.value - GAP)}px`,
   paddingTop: `${paddingTop.value}px`,
   paddingBottom: `${paddingBottom.value}px`,
 }));
 
-/** 容器尺寸变化（窗口缩放、字号切换）时重算列数和行高 */
-function measureGrid() {
+/**
+ * 容器尺寸变化（窗口缩放、字号切换）时重算列数和行高。
+ *
+ * 顺序很关键：列数一变，卡片宽度跟着变，卡片高度（封面是 16:9）也就变了。
+ * 以前是先赋值 `colCount` 再同步量 `.tile`，量的还是上一轮列数的布局——首次进页面
+ * `colCount` 初值是 1，那张「单列、占满整行」的卡片能把行高量成 900px，之后整个
+ * 虚拟窗口都按 900 算，滚到中后段就整屏空白。所以改完列数必须等一帧再量。
+ */
+async function measureGrid() {
   const results = resultsEl.value;
   const grid = gridEl.value;
   if (!results || !grid) return;
   viewportH.value = results.clientHeight;
   // 用 results 的宽度算列数（减掉左右 padding），和 auto-fill 的规则一致
   const inner = results.clientWidth - 6;
-  colCount.value = Math.max(1, Math.floor((inner + GAP) / (MIN_COL + GAP)));
-  const tile = grid.querySelector<HTMLElement>(".tile");
-  if (tile) rowHeight.value = tile.offsetHeight + GAP;
+  const cols = Math.max(1, Math.floor((inner + GAP) / (MIN_COL + GAP)));
+  if (cols !== colCount.value) {
+    colCount.value = cols;
+    await nextTick();
+  }
+  // 取最高的一张：卡片正文（标题行数）会差几个像素，按最大值留出行距，
+  // 宁可行尾多一点空，也不要后面的行越走越偏。
+  //
+  // 量之前必须先把行高放开：行高被 grid-auto-rows 钉成上一轮的实测值，
+  // 卡片又被 height:100% 填满，直接量只会量到那个旧值——窗口缩放、列数变了
+  // 也永远不更新，卡片被硬压/硬拉。
+  const pinned = grid.style.gridAutoRows;
+  grid.style.gridAutoRows = "auto";
+  let tallest = 0;
+  for (const tile of grid.querySelectorAll<HTMLElement>(".tile")) {
+    tallest = Math.max(tallest, tile.offsetHeight);
+  }
+  grid.style.gridAutoRows = pinned;
+  if (tallest > 0) rowHeight.value = tallest + GAP;
 }
 
 /** 滚动事件：更新虚拟窗口，滚动期间标记 scrolling 关掉 hover 动效 */
@@ -240,29 +268,45 @@ function scrollTop() {
   });
 }
 
+/** 换筛选后旧游标全部作废，从第 1 页重新建立链 */
+function resetCursors() {
+  pageCursors = freshCursors();
+}
+
 async function load(nextPage = page.value) {
   if (!configured.value) return;
   const mine = ++seq;
   loading.value = true;
   error.value = null;
   try {
+    let target = nextPage;
+    // 游标链是逐页建立的。筛选变化、异常恢复后可能缺某一页的游标，
+    // 这时从头重来，绝不发一个 page=502 的空白请求。
+    if (target > 1 && !pageCursors.has(target)) {
+      resetCursors();
+      target = 1;
+    }
     const res = await api.workshopBrowse({
-      page: nextPage,
+      page: target,
+      cursor: pageCursors.get(target) ?? null,
       sort: sort.value,
       search: applied.value,
       tags: tags.value,
       matchAll: matchAll.value,
+      excludedTags: excludedTags.value,
+      recentVotes: recentVotes.value && !applied.value,
       filetype: filetype.value,
     });
     if (mine !== seq) return;
-    total.value = res.total;
+    if (res.total > 0 || !res.items.length) total.value = res.total;
     items.value = res.items;
     page.value = res.page;
+    if (res.nextCursor) pageCursors.set(res.page + 1, res.nextCursor);
     brokenCovers.value = [];
     squareCovers.value = [];
-    // 等新卡片进 DOM 再量一次真实行高（列数已经由容器宽度定好）
+    // 等新卡片进 DOM 再量一次真实行高（列数已经由容器宽度定好，量之前还要等网格重排）
     await nextTick();
-    measureGrid();
+    await measureGrid();
     scrollTop();
   } catch (err) {
     if (mine !== seq) return;
@@ -324,33 +368,72 @@ async function toggleFavorite(item: BrowseItem) {
   await favorites.toggle(item);
 }
 
-// 换排序 / 换类型 / 换匹配方式都是「重新从第一页开始」
-watch([sort, filetype, matchAll], () => {
+/**
+ * 所有筛选条件合成一个 key：一次 tick 里改多个（打开「近期活跃」会顺带切到热门）
+ * 只发一次请求，不会先用旧排序打一遍再用新排序打一遍。
+ */
+const filterKey = computed(() =>
+  [
+    sort.value,
+    filetype.value,
+    matchAll.value,
+    recentVotes.value,
+    tags.value.join(","),
+    excludedTags.value.join(","),
+  ].join("|"),
+);
+watch(filterKey, () => {
+  resetCursors();
   void load(1);
 });
-watch(
-  tags,
-  () => {
-    void load(1);
-  },
-  { deep: true },
-);
 
 function submitSearch() {
   applied.value = keyword.value.trim();
+  resetCursors();
   void load(1);
 }
 
 function clearSearch() {
   keyword.value = "";
   applied.value = "";
+  resetCursors();
   void load(1);
 }
 
 function toggleTag(tag: string) {
   const index = tags.value.indexOf(tag);
-  if (index >= 0) tags.value.splice(index, 1);
-  else tags.value.push(tag);
+  if (index >= 0) {
+    tags.value.splice(index, 1);
+    return;
+  }
+  if (tags.value.length >= MAX_TAGS) {
+    toast.info(`最多同时选 ${MAX_TAGS} 个标签，先取消一个再试`);
+    return;
+  }
+  // 同一个标签不能既要求又排除，否则结果恒为空
+  const excluded = excludedTags.value.indexOf(tag);
+  if (excluded >= 0) excludedTags.value.splice(excluded, 1);
+  tags.value.push(tag);
+}
+
+function toggleExcluded(tag: string) {
+  const index = excludedTags.value.indexOf(tag);
+  if (index >= 0) {
+    excludedTags.value.splice(index, 1);
+    return;
+  }
+  if (excludedTags.value.length >= MAX_TAGS) {
+    toast.info(`最多排除 ${MAX_TAGS} 个标签，先取消一个再试`);
+    return;
+  }
+  const required = tags.value.indexOf(tag);
+  if (required >= 0) tags.value.splice(required, 1);
+  excludedTags.value.push(tag);
+}
+
+/** 近期活跃只在 trend 下生效，勾选时把排序切到热门，界面和请求保持一致 */
+function onRecentChange() {
+  if (recentVotes.value) sort.value = "trend";
 }
 
 function goPage(next: number) {
@@ -364,6 +447,12 @@ function goPage(next: number) {
 /** 标签走项目的统一翻译表；翻不出来的原样显示 */
 function tagLabel(tag: string) {
   return translateTags([tag], tagLang.value)[0] ?? tag;
+}
+
+/** 筛选面板里固定显示中文，原文放 title；没翻译的标签不重复写两遍 */
+function tagAction(verb: string, tag: string) {
+  const zh = translateTag(tag, "zh");
+  return zh === tag ? `${verb} ${tag}` : `${verb} ${zh}（${tag}）`;
 }
 
 /** 订阅数太长了：12.3 万比 123456 好读，卡片上也没空间 */
@@ -430,7 +519,7 @@ async function download(item: BrowseItem) {
 
 <template>
   <div ref="root" class="browse">
-    <!-- 筛选：搜索框 + 搜索 + 排序 + 类型同一行；刷新放到标签行右侧 -->
+    <!-- 筛选：搜索框 + 搜索 + 排序 + 类型 + 近期活跃 + 刷新同一行 -->
     <div class="filters card">
       <div class="row">
         <div class="search-box">
@@ -461,30 +550,113 @@ async function download(item: BrowseItem) {
             <option :value="1">合集</option>
           </select>
         </label>
+        <label
+          class="match-all recent"
+          :class="{ disabled: !!applied }"
+          :title="
+            applied
+              ? '搜索模式下 Steam 会忽略这个筛选，先清空搜索词再用'
+              : '只看近 7 天有投票的物品，自动按热门排序'
+          "
+        >
+          <input
+            v-model="recentVotes"
+            type="checkbox"
+            :disabled="!!applied"
+            @change="onRecentChange"
+          />
+          近期活跃
+        </label>
+        <button class="btn btn-ghost btn-sm refresh" :disabled="loading" @click="load(page)">
+          <Icon name="refresh" :size="14" />
+          刷新
+        </button>
       </div>
     </div>
 
-    <!-- 标签快筛 -->
-    <div class="tags">
-      <button
-        v-for="tag in QUICK_TAGS"
-        :key="tag"
-        class="tag-chip"
-        :class="{ on: tags.includes(tag) }"
-        :title="tag"
-        @click="toggleTag(tag)"
-      >
-        {{ tagLabel(tag) }}
-      </button>
+    <!-- 标签筛选：展开时是完整的 Steam 风格分组面板，分类与标签显示中文，悬停看原文 -->
+
+    <div v-if="showAllTags" class="tag-panel card">
+      <div class="panel-head">
+        <span class="filter-label">标签筛选 · {{ WORKSHOP_TAGS.length }} 个</span>
+        <span class="panel-hint">＋ 要求 · − 排除，两边各最多 {{ MAX_TAGS }} 个</span>
+        <label v-if="tags.length > 1" class="match-all">
+          <input v-model="matchAll" type="checkbox" />
+          全部命中
+        </label>
+        <div class="panel-actions">
+          <button v-if="tags.length" class="tag-chip reset" @click="tags = []">清空要求</button>
+          <button v-if="excludedTags.length" class="tag-chip reset" @click="excludedTags = []">
+            清空排除
+          </button>
+          <button class="tag-chip" @click="showAllTags = false">收起</button>
+        </div>
+      </div>
+      <div class="tag-columns">
+        <div v-for="group in WORKSHOP_TAG_GROUPS" :key="group.en" class="tag-column">
+          <div class="column-title" :title="group.en">{{ group.label }}</div>
+          <div
+            v-for="tag in group.tags"
+            :key="tag"
+            class="tag-row"
+            :class="{ required: isRequired(tag), excluded: isExcluded(tag) }"
+            :title="tag"
+          >
+            <button
+              class="tag-op plus"
+              :class="{ on: isRequired(tag) }"
+              :title="tagAction('要求', tag)"
+              @click="toggleTag(tag)"
+            >
+              +
+            </button>
+            <button
+              class="tag-op minus"
+              :class="{ on: isExcluded(tag) }"
+              :title="tagAction('排除', tag)"
+              @click="toggleExcluded(tag)"
+            >
+              −
+            </button>
+            <span class="tag-name">{{ translateTag(tag, "zh") }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 收起态：只列当前生效的要求 / 排除标签，点标签即可移除 -->
+    <div v-else class="selected-tags card">
+      <div class="selected-group">
+        <span class="filter-label">筛选</span>
+        <button
+          v-for="tag in tags"
+          :key="tag"
+          class="tag-chip selected"
+          :title="tagAction('移除', tag)"
+          @click="toggleTag(tag)"
+        >
+          {{ translateTag(tag, "zh") }} <span class="x">×</span>
+        </button>
+        <span v-if="!tags.length" class="empty-hint">未选</span>
+      </div>
+      <div class="selected-group">
+        <span class="filter-label">排除</span>
+        <button
+          v-for="tag in excludedTags"
+          :key="tag"
+          class="tag-chip selected exclude"
+          :title="tagAction('移除', tag)"
+          @click="toggleExcluded(tag)"
+        >
+          {{ translateTag(tag, "zh") }} <span class="x">×</span>
+        </button>
+        <span v-if="!excludedTags.length" class="empty-hint">未选</span>
+      </div>
       <label v-if="tags.length > 1" class="match-all">
         <input v-model="matchAll" type="checkbox" />
         全部命中
       </label>
-      <button v-if="tags.length" class="tag-chip reset" @click="tags = []">清空标签</button>
-      <button class="btn btn-ghost btn-sm refresh" :disabled="loading" @click="load(page)">
-        <Icon name="refresh" :size="14" />
-        刷新
-      </button>
+      <button class="tag-chip expand" @click="showAllTags = true">展开标签筛选 ▾</button>
     </div>
 
     <!-- 统计行固定在卡片区上方：放进 .results 会跟着卡片滚走，还会被第一行卡片顶掉 -->
@@ -806,15 +978,7 @@ async function download(item: BrowseItem) {
   margin-left: auto;
 }
 
-/* ---------- 标签快筛 ---------- */
-
-.tags {
-  flex: 0 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
+/* ---------- 标签筛选面板 ---------- */
 
 .tag-chip {
   height: 26px;
@@ -833,13 +997,6 @@ async function download(item: BrowseItem) {
   color: var(--text);
 }
 
-.tag-chip.on {
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-  color: var(--accent-text);
-  font-weight: 500;
-}
-
 .tag-chip.reset {
   border-style: dashed;
   color: var(--text-3);
@@ -852,6 +1009,185 @@ async function download(item: BrowseItem) {
   font-size: 12px;
   color: var(--text-2);
   cursor: pointer;
+}
+
+.match-all.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.filter-label {
+  font-size: 12px;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+/* 50 个标签按大类分组，要求 / 排除共用一份 */
+.tag-panel {
+  flex: 0 0 auto;
+  padding: 12px 14px;
+  max-height: 340px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.panel-hint {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.panel-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* 收起态：一行列出已选的要求 / 排除标签，点 chip 直接移除 */
+.selected-tags {
+  flex: 0 0 auto;
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.selected-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tag-chip.selected {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.tag-chip.selected.exclude {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+}
+
+.tag-chip.selected .x {
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0.65;
+}
+
+.tag-chip.expand {
+  margin-left: auto;
+}
+
+.empty-hint {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* 每个大类一列，和 Steam 工坊的标签面板一样；窄窗口自动少几列 */
+.tag-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px 18px;
+  align-items: start;
+}
+
+.tag-column {
+  min-width: 0;
+}
+
+.column-title {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-2);
+  margin-bottom: 5px;
+}
+
+.tag-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 1px 4px;
+  border-radius: 5px;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+
+.tag-row:hover {
+  background: var(--panel-2);
+}
+
+.tag-row.required .tag-name {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tag-row.excluded .tag-name {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+
+.tag-op {
+  flex: 0 0 auto;
+  /* 按钮默认按基线排版，+ / − 会看着往下沉；flex 双向居中才真正对齐 */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tag-op:hover {
+  color: var(--text);
+  border-color: var(--accent-line);
+}
+
+.tag-op.plus.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent-text);
+  font-weight: 700;
+}
+
+.tag-op.minus.on {
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  color: var(--danger-text);
+  font-weight: 700;
+}
+
+.tag-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ---------- 状态块 ---------- */
@@ -933,12 +1269,11 @@ async function download(item: BrowseItem) {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  /* 行高由 grid-auto-rows 钉死，卡片填满整行：正文长短不一也不会把这一行撑高 */
+  height: 100%;
   /* 整张卡片可点（跳解析页看详情），所以整块都要给手型 */
   cursor: pointer;
   transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
-  /* 视口外的卡片跳过布局/绘制；高度写死成实测值，滚动位置不会跳 */
-  content-visibility: auto;
-  contain-intrinsic-size: auto 273px;
 }
 
 /* 滚动期间掐掉 hover 动效：鼠标划过一排卡片时不再连续重绘阴影 / 位移 */
@@ -1100,11 +1435,13 @@ async function download(item: BrowseItem) {
   color: var(--accent-text);
 }
 
+/* 单行不折行：这一截高度固定，卡片高度才稳定，虚拟滚动的行距才对得上 */
 .meta {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow: hidden;
   font-size: 11.5px;
   color: var(--text-3);
 }
@@ -1115,11 +1452,14 @@ async function download(item: BrowseItem) {
   gap: 3px;
 }
 
+/* 标签固定一行（chip 自身 22px）：折成两行会让这张卡片比同排高一截 */
 .tags-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
   min-height: 22px;
+  height: 22px;
+  overflow: hidden;
 }
 
 .actions {
@@ -1147,7 +1487,9 @@ async function download(item: BrowseItem) {
 
 /* 骨架行高和真实卡片一致，避免首屏加载完卡片区突然长高一截 */
 .skeleton-grid {
-  grid-auto-rows: 273px;
+  /* 骨架卡片和真实卡片结构一样，行高交给内容自己撑开；
+     写死数值只会和真实行高对不上，加载完卡片区突然长高 */
+  grid-auto-rows: auto;
 }
 
 .tile-body > .skeleton.title-sk {
