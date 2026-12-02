@@ -2251,6 +2251,9 @@ pub async fn workshop_browse(
     search: Option<String>,
     tags: Option<Vec<String>>,
     match_all: Option<bool>,
+    excluded_tags: Option<Vec<String>>,
+    recent_votes: Option<bool>,
+    cursor: Option<String>,
     filetype: Option<u8>,
 ) -> AppResult<workshop::BrowsePage> {
     let query = workshop::BrowseQuery {
@@ -2259,6 +2262,9 @@ pub async fn workshop_browse(
         search: search.unwrap_or_default(),
         tags: tags.unwrap_or_default(),
         match_all: match_all.unwrap_or(false),
+        excluded_tags: excluded_tags.unwrap_or_default(),
+        recent_votes: recent_votes.unwrap_or(false),
+        cursor,
         filetype: filetype.unwrap_or(0),
     };
     let settings = state.settings()?;

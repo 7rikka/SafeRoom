@@ -1372,8 +1372,9 @@ export const api = {
   /**
    * 浏览工坊列表：排序 / 搜索 / 标签 / 分页，每页固定 100 条。
    *
-   * 后端自己决定走中转 Worker 还是直连 Steam（看设置里的中转地址），这里不关心。
+   * 后端按访问模式决定走中转 Worker 还是直连 Steam，这里不关心。
    * `search` 一旦非空，后端会把排序强制切成文本搜索（Steam 的限制）。
+   * `page` 只到 501；再深用 `cursor`（响应里的 `nextCursor`），否则 Steam 回空数组。
    */
   workshopBrowse: (query: {
     page?: number;
@@ -1381,6 +1382,9 @@ export const api = {
     search?: string;
     tags?: string[];
     matchAll?: boolean;
+    excludedTags?: string[];
+    recentVotes?: boolean;
+    cursor?: string | null;
     filetype?: number;
   }) =>
     call<BrowsePage>(
@@ -1391,6 +1395,9 @@ export const api = {
         search: query.search ?? "",
         tags: query.tags ?? [],
         matchAll: query.matchAll ?? false,
+        excludedTags: query.excludedTags ?? [],
+        recentVotes: query.recentVotes ?? false,
+        cursor: query.cursor ?? null,
         filetype: query.filetype ?? 0,
       },
       () => mockApi.workshopBrowse(query),

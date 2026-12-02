@@ -2452,6 +2452,9 @@ export const mockApi = {
     search?: string;
     tags?: string[];
     matchAll?: boolean;
+    excludedTags?: string[];
+    recentVotes?: boolean;
+    cursor?: string | null;
     filetype?: number;
   }): Promise<BrowsePage> {
     await delay(420);
@@ -2459,11 +2462,13 @@ export const mockApi = {
     const page = query.page ?? 1;
     const keyword = (query.search ?? "").trim().toLowerCase();
     const tags = query.tags ?? [];
+    const excluded = (query.excludedTags ?? []).filter((t) => !tags.includes(t));
     const wantCollection = (query.filetype ?? 0) === 1;
 
     const items = demoBrowseItems.filter((item) => {
       if (item.isCollection !== wantCollection) return false;
       if (keyword && !item.title.toLowerCase().includes(keyword)) return false;
+      if (excluded.some((tag) => item.tags.includes(tag))) return false;
       if (tags.length) {
         return query.matchAll
           ? tags.every((tag) => item.tags.includes(tag))
@@ -2477,6 +2482,8 @@ export const mockApi = {
       page,
       perPage,
       items: items.slice((page - 1) * perPage, page * perPage),
+      // 演示数据只有几页，用不到 cursor 深分页
+      nextCursor: null,
     };
   },
 

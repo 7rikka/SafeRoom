@@ -35,11 +35,13 @@
  *
  * 端点：GET https://<名字>.<子域>.workers.dev/query
  *   sort=recent_updated|trend|newest|top_rated|most_subscribed   默认 recent_updated
- *   page=1..1000                                                  默认 1（每页固定 100 条）
+ *   page=1..501                                                   默认 1（每页固定 100 条）
  *   cursor=<next_cursor>                                          深分页；传了就忽略 page
  *   search=<文本>                                                 最长 100 字，给了就切文本搜索
  *   tags=Co-op,Zombies                                            最多 8 个，逗号分隔
  *   matchAll=1                                                    标签「全部命中」还是「任一命中」
+ *   excludeTags=Sounds,UI                                         排除标签，最多 8 个
+ *   recentVotes=1                                                 只看近期有投票的条目
  *   filetype=0|1                                                  0=物品（默认） 1=合集
  *   days=1..30                                                    只影响 trend 的排序权重
  *   totalOnly=1                                                   只回 {"response":{"total":N}}，28 字节
@@ -69,11 +71,11 @@ const APP_ID = 550;
 const NUM_PER_PAGE = 100;
 
 /**
- * 官方写的 page 上限就是 1000（100 × 1000 = 10 万条，远超 L4D2 的需求）。
- * 越过之后 Steam 返回空数组而不是报错——所以客户端必须拿 body 里的 total
- * 自己算总页数，别一直翻。
+ * page 形式的**实测**上限：501。官方文档写 1000，但 502 起 Steam 返回空数组
+ * （连 total 都不给），而 L4D2 全库 72,938 条有 730 页。
+ * 再往下翻必须用 cursor（cursor=* 起手，之后用响应里的 next_cursor）。
  */
-const MAX_PAGE = 1000;
+const MAX_PAGE = 501;
 
 /**
  * 边缘缓存存活多久（秒）。
@@ -161,6 +163,8 @@ function logRequest(info) {
     filetype: info.filetype ?? null,
     search: info.search ? info.search.slice(0, 60) : null,
     tags: info.tags ?? null,
+    excludeTags: info.excludeTags ?? null,
+    recentVotes: info.recentVotes ?? null,
     totalOnly: info.totalOnly ?? null,
     cursor: info.cursor ? `${info.cursor.slice(0, 6)}…` : null,
     // 缓存是否命中：hit / miss / null（还没走到查缓存那步，比如参数/UA 被拒）
@@ -251,7 +255,10 @@ function readParams(url) {
 
   const search = readSearch(q.get("search"));
   const tags = readTags(q.get("tags"));
+  // 同一个标签既要求又排除只会回空列表，排除侧主动去掉重合项
+  const excludedTags = readTags(q.get("excludeTags")).filter((t) => !tags.includes(t));
   const matchAll = q.get("matchAll") === "1" || q.get("matchAll") === "true";
+  const recentVotes = q.get("recentVotes") === "1" || q.get("recentVotes") === "true";
   const totalOnly = q.get("totalOnly") === "1" || q.get("totalOnly") === "true";
 
   /** 游标直接透传（Steam 生成的不透明串），有它就不用 page。 */
@@ -262,10 +269,32 @@ function readParams(url) {
    * totalOnly 也是同一套逻辑：只想要数量时不需要排序，但 query_type 仍必填，
    * 沿用当前的（trend/最近更新）能保证数量一致。
    */
-  const queryType = search ? QT_TEXT_SEARCH : QUERY_TYPES[sort];
+  let queryType = search ? QT_TEXT_SEARCH : QUERY_TYPES[sort];
+  /**
+   * recentVotes 实测只在 trend(query_type=3) 下生效，且要配 days 才有实用数量：
+   * 不配 days 只有 1936 条，days=7 约 1.5 万条。qt=21 下完全无效。
+   * 有搜索词时必须让位给 12，否则列表只剩空白卡片。
+   */
+  if (recentVotes && !search) {
+    queryType = 3;
+    days = 7;
+  }
 
   return {
-    p: { sort, queryType, page, filetype, days, search, tags, matchAll, totalOnly, cursor },
+    p: {
+      sort,
+      queryType,
+      page,
+      filetype,
+      days,
+      search,
+      tags,
+      matchAll,
+      excludedTags,
+      recentVotes,
+      totalOnly,
+      cursor,
+    },
     notes,
   };
 }
@@ -291,6 +320,8 @@ function cacheKeyOf(p) {
     k.set("tags", p.tags.join(","));
     k.set("all", p.matchAll ? "1" : "0");
   }
+  if (p.excludedTags.length) k.set("exclude", p.excludedTags.join(","));
+  if (p.recentVotes) k.set("recentVotes", "1");
   if (p.days) k.set("days", String(p.days));
   if (p.totalOnly) k.set("totalonly", "1");
   return new Request(`https://cache.internal/query?${k.toString()}`);
@@ -333,6 +364,8 @@ function buildUpstream(env, p) {
     // 只在设了 tags 时传，否则 Steam 会因为「空标签还要 match_all」而回空
     input.match_all_tags = p.matchAll;
   }
+  if (p.excludedTags.length) input.excludedtags = p.excludedTags;
+  if (p.recentVotes) input.include_recent_votes_only = true;
   if (p.days) input.days = p.days;
 
   if (p.totalOnly) {
@@ -388,6 +421,8 @@ async function handleQuery(req, env, ctx, url, ua, log) {
     filetype: p.filetype,
     search: p.search || null,
     tags: p.tags.length ? p.tags.join(",") : null,
+    excludeTags: p.excludedTags.length ? p.excludedTags.join(",") : null,
+    recentVotes: p.recentVotes ? true : null,
     totalOnly: p.totalOnly,
     cursor: p.cursor || null,
   };
@@ -496,11 +531,13 @@ function helpPage(env) {
     "",
     "端点：GET /query（每页固定 100 条）",
     "  sort=recent_updated|trend|newest|top_rated|most_subscribed   默认 recent_updated",
-    "  page=1..1000                                                 默认 1",
+    "  page=1..501                                                  默认 1（再深要用 cursor）",
     "  cursor=<上一页的 next_cursor>                                 深分页，传了就忽略 page",
     "  search=<文本>                                                给了就自动切文本搜索",
     "  tags=Co-op,Zombies                                           最多 8 个（Steam 英文精确名）",
     "  matchAll=1                                                   标签全部命中（默认任一）",
+    "  excludeTags=Sounds,UI                                        排除标签，最多 8 个",
+    "  recentVotes=1                                                只看近期有投票的条目",
     "  filetype=0|1                                                 0=物品 1=合集",
     "  days=1..30                                                   只影响 trend 的排序",
     "  totalOnly=1                                                  只回总数，28 字节",

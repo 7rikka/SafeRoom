@@ -1918,6 +1918,8 @@ export interface BrowsePage {
   /** 每页条数是后端与 Worker 写死的 100，前端不该按它算别的 */
   perPage: number;
   items: BrowseItem[];
+  /** 游标深分页的下一页游标；page 请求没有这个字段（null） */
+  nextCursor: string | null;
 }
 
 /**

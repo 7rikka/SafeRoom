@@ -1823,9 +1823,10 @@ pub fn collection_cn_meta(id: &str, settings: &Settings) -> Option<(String, Opti
 /// 够高」之间。
 pub const BROWSE_PER_PAGE: u32 = 100;
 
-/// Steam 的 `page` 上限（官方文档写的值）。越过只会返回空数组，不报错，
-/// 所以客户端要拿 `total` 自己算总页数，别一路翻到底。
-const BROWSE_MAX_PAGE: u32 = 1000;
+/// `page` 形式的**实测**上限。官方文档写 1000，但 502 页起 Steam 就返回空数组
+/// （连 `total` 都不给），L4D2 全库 72938 条却有 730 页。
+/// 第 502 页起必须改走 `cursor`；前端按响应的 `next_cursor` 逐页推进。
+const BROWSE_PAGE_LIMIT: u32 = 501;
 
 /// 直连时用的官方接口。只有用户显式选了「直连 Steam」
 /// （`workshop_relay = "direct"`）才会走到这里，其余（含空串）都走中转。
@@ -1866,6 +1867,9 @@ pub struct BrowsePage {
     pub page: u32,
     pub per_page: u32,
     pub items: Vec<BrowseItem>,
+    /// Steam 在 `cursor` 深分页时给的下一页游标。`page` 形式没有这个字段。
+    /// 前端拿它翻过 501 页上限，普通翻页可以忽略。
+    pub next_cursor: Option<String>,
 }
 
 /// 前端传来的浏览条件。越界值在 [`browse`] 里夹住，不在这里做校验。
@@ -1877,6 +1881,12 @@ pub struct BrowseQuery {
     pub search: String,
     pub tags: Vec<String>,
     pub match_all: bool,
+    /// 明确排除的标签，Steam 的 `excludedtags`（实测有效）
+    pub excluded_tags: Vec<String>,
+    /// `include_recent_votes_only`：只看近期有投票的条目，实测 7.3 万 → 1.5 万
+    pub recent_votes: bool,
+    /// 深分页游标。给了就代替 `page`（第 502 页起只能这样翻）
+    pub cursor: Option<String>,
     /// 0 = 物品，1 = 合集（对齐 Steam 的 `EPublishedFileInfoMatchingFileType`）
     pub filetype: u8,
 }
@@ -1889,6 +1899,11 @@ struct BrowsePlan {
     search: String,
     tags: Vec<String>,
     match_all: bool,
+    excluded_tags: Vec<String>,
+    recent_votes: bool,
+    /// `include_recent_votes_only` 只在 trend(query_type=3) 下生效，配 days 才有实用数量
+    days: u32,
+    cursor: Option<String>,
     filetype: u8,
 }
 
@@ -1901,19 +1916,47 @@ impl BrowsePlan {
             .filter(|c| !c.is_control())
             .take(100)
             .collect();
-        let tags: Vec<String> = query
-            .tags
-            .iter()
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty() && t.chars().count() <= 40)
-            .take(BROWSE_MAX_TAGS)
+        let clean_tags = |raw: &[String]| -> Vec<String> {
+            raw.iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty() && t.chars().count() <= 40)
+                .take(BROWSE_MAX_TAGS)
+                .collect()
+        };
+        let tags = clean_tags(&query.tags);
+        // 同一标签既要求又排除只会回空列表；排除侧主动去重。
+        let excluded_tags: Vec<String> = clean_tags(&query.excluded_tags)
+            .into_iter()
+            .filter(|t| !tags.contains(t))
             .collect();
-        let sort = browse_sort_key(&query.sort);
+        // 游标是 Steam 生成的不透明串，只做长度/空白清洗，不猜它的内容。
+        let cursor = query
+            .cursor
+            .as_ref()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty() && c.len() <= 64);
+        // `include_recent_votes_only` 实测只在 trend(query_type=3) 下生效；
+        // 配 days=7 得到 1.5 万条，不配 days 只有 1936 条（窗口太窄）。
+        // 有搜索词时必须让位给 12，否则列表只剩空白卡片，所以搜索时直接忽略这个开关。
+        let recent_votes = query.recent_votes && search.is_empty();
+        let days = if recent_votes { 7 } else { 0 };
+        let sort = if recent_votes {
+            "trend"
+        } else {
+            browse_sort_key(&query.sort)
+        };
         Self {
-            page: query.page.clamp(1, BROWSE_MAX_PAGE),
+            // 有游标时页码只用于界面回显，不再受 501 的 page 上限约束。
+            page: if cursor.is_some() {
+                query.page.clamp(1, 1000)
+            } else {
+                query.page.clamp(1, BROWSE_PAGE_LIMIT)
+            },
             // 有搜索词就必须用 12（RankedByTextSearch）：别的排序配 `search_text`
             // 时 Steam 只会回 {result, publishedfileid, language}，列表变一排空白卡片。
-            query_type: if search.is_empty() {
+            query_type: if recent_votes {
+                3
+            } else if search.is_empty() {
                 browse_query_type(sort)
             } else {
                 12
@@ -1922,6 +1965,10 @@ impl BrowsePlan {
             search,
             match_all: query.match_all && !tags.is_empty(),
             tags,
+            excluded_tags,
+            recent_votes,
+            days,
+            cursor,
             // 只认 0/1：L4D2 的浏览页就这两类，别的 filetype（美术/视频/指南）没有意义
             filetype: if query.filetype == 0 { 0 } else { 1 },
         }
@@ -1973,10 +2020,20 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
     crate::logs::net(
         "http",
         format!(
-            "→ 工坊浏览（中转）{url} · page={} · 排序 {} · 标签 {} 个{}{}",
+            "→ 工坊浏览（中转）{url} · page={} · 排序 {} · 标签 {} 个{}{}{}{}",
             plan.page,
             plan.sort,
             plan.tags.len(),
+            if plan.excluded_tags.is_empty() {
+                String::new()
+            } else {
+                format!(" · 排除 {} 个", plan.excluded_tags.len())
+            },
+            if plan.recent_votes {
+                " · 近期有投票"
+            } else {
+                ""
+            },
             if plan.tags.is_empty() {
                 String::new()
             } else {
@@ -2002,6 +2059,15 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
     if !plan.tags.is_empty() {
         request = request.query("tags", &plan.tags.join(","));
         request = request.query("matchAll", if plan.match_all { "1" } else { "0" });
+    }
+    if !plan.excluded_tags.is_empty() {
+        request = request.query("excludeTags", &plan.excluded_tags.join(","));
+    }
+    if plan.recent_votes {
+        request = request.query("recentVotes", "1");
+    }
+    if let Some(cursor) = &plan.cursor {
+        request = request.query("cursor", cursor);
     }
 
     let resp = request.call().map_err(|err| match err {
@@ -2045,7 +2111,6 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings, key: &str) -> AppResult
         "query_type": plan.query_type,
         "numperpage": BROWSE_PER_PAGE,
         "filetype": plan.filetype,
-        "page": plan.page,
         "cache_max_age_seconds": 120,
         // 这四个返回位是必需的：不带的话搜索只回 id 和 language，列表变空白卡片
         "return_vote_data": true,
@@ -2053,6 +2118,12 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings, key: &str) -> AppResult
         "return_previews": true,
         "return_short_description": true,
     });
+    // page 到 501 就截断，之后只能拿响应里的 next_cursor 继续翻。
+    if let Some(cursor) = &plan.cursor {
+        input["cursor"] = serde_json::Value::String(cursor.clone());
+    } else {
+        input["page"] = serde_json::json!(plan.page);
+    }
     if !plan.search.is_empty() {
         input["search_text"] = serde_json::Value::String(plan.search.clone());
     }
@@ -2064,6 +2135,15 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings, key: &str) -> AppResult
         // 所以这个函数里所有参数都塞进 input_json，URL 上只留 key。
         input["requiredtags"] = serde_json::json!(plan.tags);
         input["match_all_tags"] = serde_json::Value::Bool(plan.match_all);
+    }
+    if !plan.excluded_tags.is_empty() {
+        // 同样必须是真数组；用查询参数传 Steam 会静默忽略
+        input["excludedtags"] = serde_json::json!(plan.excluded_tags);
+    }
+    if plan.recent_votes {
+        input["include_recent_votes_only"] = serde_json::Value::Bool(true);
+        // 没有 days 时窗口只有 1936 条，太窄；7 天约 1.5 万条
+        input["days"] = serde_json::json!(plan.days);
     }
 
     let started = Instant::now();
@@ -2113,15 +2193,30 @@ fn parse_browse_page(json: &serde_json::Value, page: u32) -> AppResult<BrowsePag
                 .collect::<Vec<BrowseItem>>()
         })
         .unwrap_or_default();
+    // 只有 cursor 请求会回 next_cursor；page 形式没有这个字段。
+    let next_cursor = response
+        .get("next_cursor")
+        .and_then(|v| v.as_str())
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
     crate::logs::net(
         "http",
-        format!("  浏览结果：total={total}，本页 {} 条", items.len()),
+        format!(
+            "  浏览结果：total={total}，本页 {} 条{}",
+            items.len(),
+            if next_cursor.is_some() {
+                " · 带 next_cursor"
+            } else {
+                ""
+            }
+        ),
     );
     Ok(BrowsePage {
         total,
         page,
         per_page: BROWSE_PER_PAGE,
         items,
+        next_cursor,
     })
 }
 

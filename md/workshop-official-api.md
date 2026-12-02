@@ -1,12 +1,14 @@
 # 用 Steam Web API Key 获取工坊 MOD 信息
 
-本文记录 SafeRoom 在「设置 → 网络代理（工坊解析） → Steam Web API Key」填了密钥之后，
-如何改用 Steam 官方接口读取工坊物品信息，以及和原来的匿名接口有哪些差别。
+本文记录 SafeRoom 在「设置 → 访问模式」切到 **API 模式**并填了 Steam Web API Key 之后，
+工坊详情、工坊浏览列表、服务器列表如何改走 Steam 官方接口，以及和匿名模式的差别。
 
-- 代码位置：`src-tauri/src/workshop.rs`（`official_details_json` / `details_json` / `direct_url`）
-- 配置位置：`src-tauri/src/settings.rs` 的 `steam_api_key`，存 `settings.json`，字段名 `steamApiKey`
+- 代码位置：`src-tauri/src/workshop.rs`（`official_details_json` / `details_json` / `browse_direct` /
+  `verify_key` / `direct_url`）、`src-tauri/src/servers.rs`（`browse_direct`）
+- 配置位置：`src-tauri/src/settings.rs` 的 `request_mode` 与 `steam_api_key`，存 `settings.json`，
+  字段名 `requestMode` / `steamApiKey`。Key 只有 32 位十六进制才生效，否则按没配处理
 - 匿名接口的完整说明见 [`workshop-api.md`](./workshop-api.md)
-- 权限：这是**用户自己申请的普通 Web API Key**（只读公开物品信息），不是发行商密钥；
+- 权限：这是**用户自己申请的普通 Web API Key**（只读公开接口），不是发行商密钥；
   程序不会调用任何需要 publisher key 的写接口（订阅 / 改标签 / 封禁等）
 
 ## 0. Steam 官方文档在哪（2026-11-17 查证）
@@ -41,11 +43,14 @@
 
 1. 打开 <https://steamcommunity.com/dev/apikey> 登录自己的 Steam 账号。
 2. 域名随便填（例如 `localhost`），生成一串 **32 位十六进制**的 key。
-3. 设置页粘贴 → 「保存」；可以点「验证密钥」真的打一次官方接口确认可用。
-4. 「清除」后立刻退回匿名接口，不需要重启。
+3. 「设置 → 访问模式」点 **API 模式** → 粘贴 Key → 「保存」。保存 Key 会自动切到 API 模式；
+   可以点「验证密钥」真的打一次官方接口确认可用（8 秒短超时）。
+4. 「清除」Key 会自动切回匿名模式，不需要重启；直接点「匿名」也一样（切匿名会清空 Key）。
+   首次启动选过的模式会记下来，之后不会自己改写。
 
 `settings.rs::check_steam_key()` 在保存时校验长度和字符集，粘错（带引号、少一位、
-粘进整条 URL）会当场报错，不会等到请求 403 才发现。
+粘进整条 URL）会当场报错，不会等到请求 403 才发现。匿名模式下 Key 输入框是禁用的，
+要先切到 API 模式才能填。
 
 ## 2. 请求长什么样
 
@@ -86,16 +91,27 @@ GET + query，所以程序按这个来。
 归一化在 `official_details_json()` 里就地完成：补 `description`、保留原始 `file_description`
 （界面「全部字段」里能看到 API 原样返回）。`raw` 字段仍存归一化后的对象。
 
-## 4. 调用链与降级策略
+## 4. 调用链：按访问模式分流，**不回退**
+
+访问模式是首次启动就选好的约定，不是请求级的开关。API 模式下 Key 失效、被限流或网络不通
+一律**明确报错**，不会悄悄退回匿名接口——静默降级会让「我明明填了 Key」和「其实没用上」
+混成一种结果，排查时看不见问题在哪。
 
 ```text
 details_json(ids, settings)
-  ├─ 配了 key → official_details_json(GET, key 在 query)
-  │    ├─ 成功 → 归一化字段 → 返回
-  │    └─ 失败（403 / 429 / result != 1 / 超时 / JSON 坏）→ 记一条 warn，继续往下
-  └─ legacy_details_json(POST, 匿名)   ← 没配 key 或官方失败时
+  ├─ API 模式 → official_details_json(GET, key 在 query)
+  │    └─ 失败（403 / 429 / result != 1 / 超时 / JSON 坏）→ 直接报错
+  └─ 匿名模式 → legacy_details_json(POST, 匿名)
 
-direct_url(id)                         ← 下载链路专用
+browse(query, settings)
+  ├─ API 模式 → browse_direct(GET QueryFiles, key 在 URL，客户端直连)
+  └─ 匿名模式 → browse_via_relay(Worker /query，key 只在 Worker 的 Secret 里)
+
+servers_browse(api_key)
+  ├─ API 模式 → IGameServersService/GetServerList 客户端直连
+  └─ 匿名模式 → Worker /servers（Key 在 Worker 那边）
+
+direct_url(id)                         ← 下载链路专用，两种模式都一样
   └─ legacy_detail_json(POST, 匿名)    ← 强制匿名：官方的 file_url 未进文档，不作为依赖
 ```
 
@@ -106,8 +122,9 @@ direct_url(id)                         ← 下载链路专用
 - 合集 `fetch_collection` 的头部和子项详情
 - 四线程全库校验里每条 `mod_verify` 的工坊步骤
 
-**降级是静默的**：key 过期、代理连不上官方域名、被限流，都只记一条 warn 日志并继续用匿名接口，
-解析和下载不会因为 key 出问题而整体失败。日志里只写「key 已隐藏」，不会打印密钥。
+「验证密钥」按钮走 `verify_key()`：拿一个固定探针 id 打同样的官方接口（8 秒超时），
+成功回「Key 可用，工坊与服务器请求都会带上它」，失败回一句压平后的原因；
+这一步不保存 Key。日志里只写「key 已隐藏」，不会打印密钥。
 
 ## 5. 中文简介仍然来自网页（实测结论）
 
@@ -142,10 +159,10 @@ direct_url(id)                         ← 下载链路专用
 | 现象 | 含义 | 处理 |
 | --- | --- | --- |
 | HTTP 403 | key 无效、域名不对、或账号受限 | 去申请页重新生成，确认填的是 32 位十六进制 |
-| HTTP 429 | 官方接口也限流了 | 暂停批量任务 / 换出口 IP；自带 Key 模式直接报错，**不会**回退匿名 |
+| HTTP 429 | 官方接口也限流了 | 暂停批量任务 / 换出口 IP；API 模式直接报错，**不会**回退匿名 |
 | `result != 1` | 物品被删 / 转私有，或参数不被接受 | 先看是不是 id 写错；批量时跳过该条 |
 | `publishedfiledetails: []` | 空结果 | 同上；不会再发一次匿名请求 |
-| 「Steam API Key 无效或限流」 | 自带 Key 模式的明确失败 | 修 Key / 换出口，或到「设置 → 请求模式」切回匿名 |
+| 「Steam API Key 无效或限流」 | API 模式的明确失败 | 修 Key / 换出口，或到「设置 → 访问模式」切回匿名 |
 
 ## 7. 隐私与日志
 
@@ -156,10 +173,12 @@ direct_url(id)                         ← 下载链路专用
 - `steam_key_set` 只回传「有没有配」，不回传密钥本身。
 - 不要把自己真正的 key 贴进 issue / 聊天记录；泄露后去申请页撤销重建。
 
-## 8. 工坊浏览：QueryFiles 与中转 Worker（2026-11-18 实测）
+## 8. 工坊浏览：QueryFiles 的两种链路（2026-11-18 实测）
 
 列表浏览只需要**一个**接口：`IPublishedFileService/QueryFiles`。和 `GetDetails` 不同，
 它不是按 id 取，而是按「排序 + 标签 + 搜索词」分页吐列表，所以能撑起整个浏览页。
+两种访问模式都能浏览，区别只在 Key 放在哪一侧：匿名模式由 Worker 带 Key，
+API 模式由客户端自己带 Key 直连官方；**筛选参数在两条链路上一致**。
 
 ### 8.1 必须先知道：`return_*` 决定字段完整度
 
@@ -172,7 +191,8 @@ direct_url(id)                         ← 下载链路专用
 
 也就是说：**「搜索结果只回 id，必须再逐条查详情」的说法不成立**——那是漏了 `return_*`。
 带上之后搜索页一次就能渲染完整卡片，省掉 100 倍配额。`server-api/worker-query.js`
-把这四个位写死，客户端碰不到，也就不会再退化成空白卡片。
+和客户端的 `workshop.rs::browse_direct()` 都把这四个位写死，客户端碰不到，
+也就不会再退化成空白卡片。
 
 ### 8.2 标签过滤必须走 `input_json`，否则**静默失效**
 
@@ -206,7 +226,8 @@ direct_url(id)                         ← 下载链路专用
    `filetype` / `totalonly` / `return_*`）两种形式都生效，所以「query 形式能用」
    这个印象很容易建立起来，直到你试标签。
 
-`server-api/worker-query.js` 的 `buildUpstream()` 因此统一走 `?key=…&input_json=…`。
+`server-api/worker-query.js` 的 `buildUpstream()` 与 `workshop.rs::browse_direct()` 因此
+统一走 `?key=…&input_json=…`；两条链路共用一套参数拼法，只有 Key 的来源不同。
 
 ### 8.3 L4D2 实际在用的标签（实测 669 个样本，51 个）
 
@@ -231,7 +252,7 @@ direct_url(id)                         ← 下载链路专用
 | 项 | 结论 |
 | --- | --- |
 | `numperpage` | 100 可用（单页 240–310KB），再多不会给 |
-| `page` | 官方上限 1000；越过返回**空数组而不是报错**，客户端要拿 `total` 自己算总页数 |
+| `page` | 实测上限 **501**（官方文档写 1000）；502 起返回**空数组**，连 `total` 都没有。而且 `page` 形式不回 `next_cursor`，所以深分页不能从 501 页起步，整条链都得用 `cursor` |
 | `cursor` | **真的能用**。首请求 `cursor=*`，用响应里的 `next_cursor`（16 字符）翻下一页，实测两页 0 条重叠；传了 cursor 就忽略 page。注意 `page` 形式**不返回** `next_cursor` |
 | `query_type=21` | 按最后更新，`time_updated` 严格降序。比 `1`（按发布日）更符合「最近有改动」的直觉 |
 | `totalonly` | 只回 `{"response":{"total":N}}`，**28 字节**。分页器 / 标签计数用它，别为拿 total 拉整页 |
@@ -244,48 +265,71 @@ direct_url(id)                         ← 下载链路专用
 `return_*` 全标着 ✔，实际都能省略。真正必填的只有 `key`、`query_type`、`appid`、
 `creator_appid`。
 
+当前两条链路都用 `cursor` + 响应里的 `total` 做分页（第 1 页 `cursor=*`，逐页缓存游标），
+不再使用 `page`——否则第 502 页起必然空白。筛选条件开放：关键词、标签（含任一/全部命中）、
+排除标签、近期活跃（trend + `days=7` + `include_recent_votes_only`）、排序、物品/合集类型。
+`totalonly`（只取数量）与 `cache_max_age_seconds`（Worker 已固定 120 秒）暂不开放给客户端。
+
 ### 8.5 排序名 → query_type
 
 | 客户端写法 | query_type | 说明 |
 | --- | --- | --- |
-| `recent_updated` | 21 | RankedByLastUpdatedDate，**Worker 默认** |
+| `recent_updated` | 21 | RankedByLastUpdatedDate，两条链路的默认排序 |
 | `trend` | 3 | RankedByTrend，Steam 工坊首页那个 |
 | `newest` | 1 | RankedByPublicationDate |
 | `top_rated` | 0 | RankedByVote |
 | `most_subscribed` | 9 | RankedByTotalUniqueSubscriptions |
 | （有 `search`）| 12 | RankedByTextSearch，**强制**，不看客户端要的排序 |
 
-### 8.6 为什么走 Worker 而不是客户端直连
+### 8.6 匿名走 Worker，API 模式客户端直连
 
-| 理由 | 说明 |
-| --- | --- |
-| key 会进 URL | QueryFiles 是 GET，key 只能拼在查询串里。下发到客户端就等于把它写进本地日志、代理记录 |
-| 每页 100 条是重查询 | 一页一页翻很容易撞 429；放边缘缓存后，同一组筛选 5 分钟内全世界共用一次上游请求 |
-| 参数规范化 | 排序名、`days` 的适用条件、`return_*` 的必需性、`input_json` 的拼法都收在一份代码里，客户端出错的空间少 |
-| 每页固定 100 | 缓存粒度粗、命中率高；客户端也少一个可调参数 |
+| | 匿名模式 | API 模式 |
+| --- | --- | --- |
+| 链路 | 客户端 → Worker `/query` → Steam | 客户端 → Steam（同一套 `input_json`） |
+| Key 在哪 | Worker 的 Secret，只存一份 | 用户自己的，存在本地 `settings.json` |
+| 缓存 | 边缘缓存，同一组筛选 5 分钟内共用一次上游请求 | 无共享缓存，翻页算在自己的 Key 上 |
+| 失败 | Worker 报错，提示检查中转 / 代理 | 直接报错，不回退匿名也不改走 Worker |
+| 429 风险 | 全世界共用一个出口，更容易撞限流 | Key 与出口都是自己的，配额独立 |
+
+匿名模式坚持走 Worker：QueryFiles 是 GET，Key 只能拼在 URL 里；下发到客户端等于把它
+写进本地日志和代理记录，而且每台设备都得自己申请。Worker 还把排序名、`days` 的适用条件、
+`return_*` 的必需性和 `input_json` 的拼法收在一处，客户端拼错参数的余地很小。
+
+API 模式是用户主动选的：Key 本来就在本地，直连少一跳、配额独立；代价是每次翻页都算
+在自己的 Key 上，429 要自己等或换出口。每页固定 100 是两条链路的共同约定，
+缓存粒度与虚拟滚动的行高都按它算。
 
 ### 8.7 端点
 
 ```text
-GET https://<worker>.workers.dev/query     （每页固定 100 条，无 CORS，只给 Rust 侧 ureq 调）
+匿名模式：GET https://<worker>.workers.dev/query   （每页固定 100 条，无 CORS，只给 Rust 侧 ureq 调）
+API 模式：GET https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/
+          ?key=<自己的>&input_json={…}            （同一组筛选参数，Key 在 URL）
 
+cursor=* 或 <上一页的 next_cursor>                             第 1 页用 *；传了就忽略 page
 sort=recent_updated|trend|newest|top_rated|most_subscribed   默认 recent_updated
-page=1..1000                                                 默认 1
-cursor=<上一页的 next_cursor>                                 深分页，传了就忽略 page
 search=<文本>                                                最长 100 字，给了就切 qt=12
 tags=Co-op,Zombies                                           最多 8 个（Steam 英文精确名）
 matchAll=1                                                   标签全部命中（默认任一）
+excludeTags=Sounds,UI                                        排除标签，最多 8 个
+recentVotes=1                                                近期活跃：强制 trend + days=7 + include_recent_votes_only
 filetype=0|1                                                 0=物品 1=合集
 days=1..30                                                   只对 trend 生效，其他排序忽略
-totalOnly=1                                                  只回 {"response":{"total":N}}
+totalOnly=1                                                  只回 {"response":{"total":N}}（未接入）
 ```
+
+客户端到 Worker 的这层参数是「客户端写法」；Worker 再翻成 Steam 的 `input_json`，
+API 模式则由 `browse_direct()` 直接翻，两边翻法相同。
 
 ### 8.8 各接口的分工
 
-| 场景 | 接口 | 位置 |
-| --- | --- | --- |
-| 浏览列表 / 排序 / 标签 / 搜索 | `QueryFiles` | Worker `/query` |
-| 搜索结果补全 | 不需要 | `return_*` 已一次拿全 |
-| 详情页 / 下载直链 `file_url` | `GetPublishedFileDetails`（匿名） | 已有链路，`workshop.rs` |
-| 合集里的子项 | `GetCollectionDetails`（匿名） | 点开合集时才查 |
-| 某作者的全部作品 | `GetUserFiles` | 暂不需要 |
+| 场景 | 接口 | 匿名模式 | API 模式 |
+| --- | --- | --- | --- |
+| 浏览列表 / 排序 / 标签 / 搜索 | `QueryFiles` | Worker `/query` | 客户端直连官方 |
+| 搜索结果补全 | 不需要 | `return_*` 已一次拿全 | 同左 |
+| 物品详情 | `GetDetails` / `GetPublishedFileDetails` | 匿名 POST | 官方 GET + Key |
+| 下载直链 `file_url` | `GetPublishedFileDetails`（匿名） | 两种模式都一样 | 同左 |
+| 合集里的子项 | `GetCollectionDetails`（匿名） | 点开合集时才查 | 同左 |
+| 服务器列表 | `IGameServersService/GetServerList` | Worker `/servers` | 客户端直连官方 |
+| Key 有效性探测 | `GetDetails`（探针 id，8 秒超时） | 不适用 | `verify_key()` |
+| 某作者的全部作品 | `GetUserFiles` | 暂不需要 | 暂不需要 |
