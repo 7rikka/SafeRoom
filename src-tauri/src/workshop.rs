@@ -5038,6 +5038,28 @@ fn game_cache_dir(id: &str) -> Option<PathBuf> {
     None
 }
 
+/// 开跑前看一眼目标盘：这次还要写多少、盘上还剩多少。
+///
+/// 查不到（非 Windows / 目录异常）就直接放行——这只是个提前提示，不能变成新的
+/// 「下载不了」的理由。续传时扣掉已经落盘的部分，别拿整份体积去要求剩余空间。
+fn ensure_disk_space(part: &Path, total: u64) -> AppResult<()> {
+    let Some(free) = crate::disk::free_space(part) else {
+        return Ok(());
+    };
+    let already = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let remaining = total.saturating_sub(already);
+    // 留 256 MB 余量：临时文件、封面、meta.json 都要落在这块盘上
+    let need = remaining.saturating_add(256 * 1024 * 1024);
+    if free < need {
+        return Err(AppError::other(format!(
+            "磁盘空间不足：这次还要下载 {}，目标盘只剩 {}。先清理一些空间（或把库换到别的盘）再试。",
+            crate::disk::human(remaining),
+            crate::disk::human(free)
+        )));
+    }
+    Ok(())
+}
+
 /// 下载工坊物品到指定库。
 ///
 /// 不做 SteamCMD、不做登录：CDN 直链本身就是匿名公开对象，
@@ -5217,6 +5239,10 @@ pub fn download(
     let dest = work_dir.join(format!("{id}.{ext}"));
     // 半成品写 `.part`：暂停时它会留在库里，用最终文件名会被 MOD 列表当成一个坏 mod
     let part = work_dir.join(format!("{id}.{ext}.part"));
+
+    // 空间不够就别开跑：整合包十几 GB，下到 90% 才发现盘满，留下的是一个满盘半成品
+    // 加一句「下载失败」。这里按「这次还要写多少」判断（续传时扣掉已落盘的部分）。
+    ensure_disk_space(&part, remote.size)?;
 
     let wanted = settings.download_threads();
     let parallel = remote.ranges && remote.size >= MIN_PARALLEL_SIZE && wanted > 1;
