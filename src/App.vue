@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import AppSidebar from "@/components/AppSidebar.vue";
 import ApplyListDialog from "@/components/ApplyListDialog.vue";
 import ConflictDrawer from "@/components/ConflictDrawer.vue";
@@ -22,12 +22,22 @@ import { useToast } from "@/composables/useToast";
 import { useUpdate } from "@/composables/useUpdate";
 import { isViewKey, NAV_ITEMS, startViewTab, type ToolboxTab } from "@/nav";
 import type { DeeplinkNotice, ModEntry, SettingsAnchor, ViewKey } from "@/types";
-import DownloadsView from "@/views/DownloadsView.vue";
-import HomeView from "@/views/HomeView.vue";
-import LibraryView from "@/views/LibraryView.vue";
-import SettingsView from "@/views/SettingsView.vue";
-import ToolboxView from "@/views/ToolboxView.vue";
-import WorkshopView from "@/views/WorkshopView.vue";
+/**
+ * 六个页面按需加载（各自一个 chunk），但仍然全部常驻。
+ *
+ * v-show 的架构没变：异步组件一挂载就一直在，切页仍然只是显隐，滚动位置和
+ * 页面内状态不会丢。拆开的好处是主包只留框架和公共逻辑，安装包里各页的代码
+ * 分开解析，首屏不用等其余五页编译完。
+ */
+const HomeView = defineAsyncComponent(() => import("@/views/HomeView.vue"));
+const LibraryView = defineAsyncComponent(() => import("@/views/LibraryView.vue"));
+const WorkshopView = defineAsyncComponent(() => import("@/views/WorkshopView.vue"));
+const DownloadsView = defineAsyncComponent(() => import("@/views/DownloadsView.vue"));
+const ToolboxView = defineAsyncComponent(() => import("@/views/ToolboxView.vue"));
+const SettingsView = defineAsyncComponent(() => import("@/views/SettingsView.vue"));
+
+/** 工坊页对外暴露的方法（侧键 / 箭头翻上一份解析），异步组件也要拿到实例类型 */
+type WorkshopHandle = InstanceType<(typeof import("@/views/WorkshopView.vue"))["default"]>;
 
 const lib = useLibrary();
 const downloads = useDownloads();
@@ -74,7 +84,7 @@ let presetSeq = 0;
  * 工坊页暴露的解析历史导航（`defineExpose` 出来的）。
  * 鼠标侧键在工坊页要先走「上一条解析」，走完了才退到页面历史。
  */
-const workshopRef = ref<InstanceType<typeof WorkshopView> | null>(null);
+const workshopRef = ref<WorkshopHandle | null>(null);
 
 // 从 mods 里实时取，保证详情面板里的启用状态跟着列表走
 const selected = computed<ModEntry | null>(

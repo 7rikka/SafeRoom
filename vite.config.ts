@@ -12,7 +12,7 @@ const pkg = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf8"))
   version: string;
 };
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   plugins: [vue()],
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
@@ -20,6 +20,10 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": resolve(__dirname, "src"),
+      // 打包时把 mock 换成空壳：桌面端 IS_TAURI 恒为 true，假数据永远用不到，
+      // 但静态引入会把 3000 行样例文案一起打进安装包。`vite dev` 不动，浏览器
+      // 预览（直接开 http://localhost:1420）仍然用真的 mock。
+      ...(command === "build" ? { "./mock": resolve(__dirname, "src/mock-stub.ts") } : {}),
     },
   },
   // Tauri 会注入 TAURI_ENV_* 变量
@@ -52,6 +56,16 @@ export default defineConfig({
         notify: resolve(__dirname, "notify.html"),
         tray: resolve(__dirname, "tray.html"),
       },
+      output: {
+        // 框架代码单独成块：升级业务代码时这部分哈希不变，安装包内也能少重读。
+        // 视图本身按页面拆（App.vue 用异步组件引入），主包只剩框架和公共逻辑。
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (id.includes("@tauri-apps")) return "vendor-tauri";
+          if (id.includes("node_modules/vue") || id.includes("@vue")) return "vendor-vue";
+          return "vendor";
+        },
+      },
     },
   },
-});
+}));
