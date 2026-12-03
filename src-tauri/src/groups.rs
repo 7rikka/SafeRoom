@@ -247,6 +247,28 @@ impl GroupStore {
             .find(|g| g.id == id)
             .map(|g| g.members.clone())
             .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
+
+        // 合集不能套合集：这批文件如果正好凑齐了另一个合集的全部成员，说明用户是把
+        // 整个合集拖/加进来了。照单全收会把那个合集拆散（成员被 detach 过来），
+        // 界面上两个合集就莫名其妙少了一个，所以这里直接拒绝并说清楚。
+        let incoming: std::collections::BTreeSet<String> =
+            dedup_files(files).iter().map(|f| key(f)).collect();
+        let nested = self
+            .data
+            .groups
+            .iter()
+            .find(|g| {
+                g.id != id
+                    && !g.members.is_empty()
+                    && g.members.iter().all(|m| incoming.contains(&key(m)))
+            })
+            .map(|g| g.name.clone());
+        if let Some(name) = nested {
+            return Err(AppError::other(format!(
+                "「{name}」是一个合集，合集不能加入另一个合集；先从原合集里移出来，再单独加进来"
+            )));
+        }
+
         let have: std::collections::BTreeSet<String> = current.iter().map(|m| key(m)).collect();
         let fresh: Vec<String> = dedup_files(files)
             .into_iter()
@@ -453,6 +475,32 @@ mod tests {
         assert_eq!(store.snapshot().get(&b.id).unwrap().members.len(), 1);
         store.add_members(&b.id, &["z\\w.vpk".into()]).unwrap();
         assert_eq!(store.snapshot().group_of("z/w.vpk"), Some(b.id.as_str()));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn refuses_to_nest_a_whole_group_into_another() {
+        let dir = temp_dir("nested");
+        let mut store = GroupStore::load(&dir);
+        let a = store
+            .create("分包地图", &["p1.vpk".into(), "p2.vpk".into()], None, None)
+            .unwrap();
+        let b = store.create("另一个合集", &["x.vpk".into()], None, None).unwrap();
+
+        // 把 A 的全部成员塞进 B：等于让 A 整个并进 B，必须拒掉
+        let err = store
+            .add_members(&b.id, &["p1.vpk".into(), "p2.vpk".into()])
+            .unwrap_err();
+        assert!(err.to_string().contains("分包地图"), "错误里要带上合集名: {err}");
+        // 拒绝时不能有副作用：两个合集原样还在
+        let snap = store.snapshot();
+        assert_eq!(snap.get(&a.id).unwrap().members.len(), 2);
+        assert_eq!(snap.get(&b.id).unwrap().members, vec!["x.vpk".to_string()]);
+
+        // 只搬其中一个文件仍然允许（合集成员可以单独挪走）
+        store.add_members(&b.id, &["p1.vpk".into()]).unwrap();
+        assert_eq!(store.snapshot().get(&b.id).unwrap().members.len(), 2);
 
         std::fs::remove_dir_all(&dir).ok();
     }

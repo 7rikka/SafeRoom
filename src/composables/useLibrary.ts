@@ -1445,6 +1445,20 @@ export function useLibrary() {
   /** 把一批 MOD 加进合集；返回真正的增量 */
   async function addToGroup(id: string, files: string[]) {
     if (!files.length) return 0;
+    // 合集不能套合集：选中整个合集再加到另一个合集时挡住（后端同样会拒）
+    const picked = new Set(files.map((f) => f.replace(/\\/g, "/").toLowerCase()));
+    const whole = groups.value.find(
+      (g) =>
+        g.id !== id &&
+        g.members.length > 0 &&
+        g.members.every((m) => picked.has(m.replace(/\\/g, "/").toLowerCase())),
+    );
+    if (whole) {
+      toast.error(
+        `「${whole.name}」是一个合集，不能整个加入另一个合集；先从原合集里移出来，再单独加进来`,
+      );
+      return 0;
+    }
     try {
       const next = await api.groupAddMembers(activeId.value, id, files);
       applyGroups(next);
