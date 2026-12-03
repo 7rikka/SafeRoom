@@ -1229,7 +1229,7 @@ async function openShare() {
   shareCode.value = "";
   mode.value = "share";
   try {
-    // SR1：清单名 + 每个 MOD 的名称 / 工坊 id，明文 JSON（数组顺序即加载顺序）
+    // SR1：紧凑结构 + deflate，合集用下标，比明文 JSON 短到 1/3 左右
     shareCode.value = await encodeShare(list);
   } catch (err) {
     shareCode.value = "";
@@ -1985,7 +1985,7 @@ onUnmounted(() => {
                   v-model="importCode"
                   class="code big"
                   rows="4"
-                  placeholder='SR1:{"name":"清单名","mods":[{"name":"MOD 名","id":"2235066594"}]}'
+                  placeholder="SR1:eJx…（一串字母数字，直接整段粘贴）"
                 />
                 <p v-if="importError" class="error-line">{{ importError }}</p>
                 <div class="import-actions">

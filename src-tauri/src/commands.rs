@@ -3710,6 +3710,18 @@ pub fn list_import(
     name: String,
     mods: Vec<lists::ListItem>,
 ) -> AppResult<lists::ModList> {
+    // 前端解码时已经挡过一道，这里再校验：命令可以被直接调用，
+    // 而且导入失败不该留下半份清单。
+    if mods.is_empty() {
+        return Err(AppError::other("分享码里没有 MOD 条目"));
+    }
+    if mods.len() > lists::MAX_MODS_PER_LIST {
+        return Err(AppError::other(format!(
+            "这份清单有 {} 个 MOD，超过单份清单上限 {} 个；请让对方拆成两份再分享",
+            mods.len(),
+            lists::MAX_MODS_PER_LIST
+        )));
+    }
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
     // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
