@@ -898,8 +898,8 @@ export interface UpdateCheck {
   notes: string | null;
   publishedAt: string | null;
   url: string;
-  /** 安装包的 sha1（空串表示服务端没给，跳过校验） */
-  sha1: string | null;
+  /** 安装包的 SHA-256（64 位小写十六进制；没有就拒绝下载） */
+  sha256: string | null;
   /** 安装包字节数（0 / null 表示未知） */
   size: number | null;
 }

@@ -41,6 +41,9 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 # 拖入压缩包导入：7z 用纯 Rust 实现；rar 走系统自带的 bsdtar（libarchive），
 # 不绑定 RARLAB 的 UnRAR，也不用带一份闭源 DLL 进安装包。
 sevenz-rust = { version = "0.6", default-features = false }
+# 更新包校验：只认 SHA-256（sha1 已有可行的碰撞构造，防篡改不够用）。
+# sha2 本来就在依赖树里（sevenz / zip 都会拉），这里只是把它提成直接依赖。
+sha2 = "0.10"
 
 [dev-dependencies]
 # 只在单测里造一份 7z 样本；运行时只读，不带压缩功能进成品

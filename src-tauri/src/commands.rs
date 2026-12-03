@@ -4102,7 +4102,7 @@ pub async fn update_download(
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
-    sha1: Option<String>,
+    sha256: Option<String>,
 ) -> AppResult<String> {
     let settings = state.settings()?;
     let proxy = settings.proxy_url();
@@ -4114,7 +4114,7 @@ pub async fn update_download(
     let out_dir = config_dir.join("updates");
     let handle = app.clone();
     let path = tauri::async_runtime::spawn_blocking(move || {
-        update::download(&url, sha1.as_deref(), &out_dir, proxy.as_deref(), |phase, done, total| {
+        update::download(&url, sha256.as_deref(), &out_dir, proxy.as_deref(), |phase, done, total| {
             let _ = handle.emit(
                 "update://progress",
                 update::UpdateProgress {

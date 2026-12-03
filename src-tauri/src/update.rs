@@ -2,7 +2,11 @@
 //!
 //! 为什么不用 tauri-plugin-updater：它要求签名密钥、更新服务器格式也比较固定；
 //! 这里只需要「一个 JSON + 一个安装包地址」，自己实现反而更透明——
-//! 校验用的是 `latest.json` 里写的 sha1，失败一律不下、不装。
+//! 校验用的是 `latest.json` 里写的 **SHA-256**，缺了摘要或者对不上，一律不下、不装。
+//!
+//! 为什么不是 sha1：sha1 已经有可行的碰撞构造（两份内容不同、摘要相同），用来防
+//! 「有人把安装包换掉」不够看；sha1 只能挡住传输损坏，而传输损坏本来就是 HTTPS
+//! 在管的事。sha256 至少要求攻击者构造真正的原像。
 //!
 //! `latest.json` 约定（放在项目根，随便挂静态站或同一个 Worker 都行）：
 //!
@@ -17,7 +21,7 @@
 //!       "platforms": {
 //!         "windows-x86_64": {
 //!           "url": "https://example.com/SafeRoom_0.2.0_x64-setup.exe",
-//!           "sha1": "…40 位…",
+//!           "sha256": "…64 位小写十六进制…",
 //!           "size": 12345678
 //!         }
 //!       }
@@ -32,6 +36,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 
@@ -62,8 +67,9 @@ struct LatestChannel {
 #[derive(Debug, Deserialize)]
 struct LatestAsset {
     url: String,
+    /// SHA-256（64 位小写十六进制）。缺了就当不可信，下载时直接拒绝。
     #[serde(default)]
-    sha1: Option<String>,
+    sha256: Option<String>,
     #[serde(default)]
     size: Option<u64>,
 }
@@ -83,7 +89,7 @@ pub struct UpdateCheck {
     pub notes: Option<String>,
     pub published_at: Option<String>,
     pub url: String,
-    pub sha1: Option<String>,
+    pub sha256: Option<String>,
     pub size: Option<u64>,
 }
 
@@ -198,19 +204,31 @@ pub fn parse_latest(text: &str, channel: &str, current: &str) -> AppResult<Updat
         notes: entry.notes.clone(),
         published_at: entry.pub_date.clone(),
         url: asset.url.clone(),
-        sha1: asset.sha1.clone(),
+        sha256: asset.sha256.clone(),
         size: asset.size,
     })
 }
 
-/// 下载安装包到配置目录的 `updates/`，边下边回报进度，最后校验 sha1。
+/// 下载安装包到配置目录的 `updates/`，边下边回报进度，最后校验 sha256。
+///
+/// `sha256` 为空一律拒绝：没有摘要就没法确认「下到的确实是发布者那份」，装了等于
+/// 盲目信任中间链路。宁可让用户看到一句明确的错误，也不要静默装一个来路不明的东西。
 pub fn download(
     url: &str,
-    sha1: Option<&str>,
+    sha256: Option<&str>,
     out_dir: &std::path::Path,
     proxy: Option<&str>,
     mut on_progress: impl FnMut(&str, u64, u64),
 ) -> AppResult<PathBuf> {
+    let expected = sha256
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::other(
+                "更新信息里没有 sha256 摘要，无法确认安装包来源，已拒绝下载。\
+                 请发布者用新版本重新生成 latest.json（sha1 已不再接受）",
+            )
+        })?;
     std::fs::create_dir_all(out_dir)?;
     let file_name = url
         .rsplit('/')
@@ -248,7 +266,7 @@ pub fn download(
         crate::netstat::NetKind::Update,
     );
     let mut file = std::fs::File::create(&target)?;
-    let mut hasher = Sha1::new();
+    let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut done = 0u64;
     let mut last = Instant::now();
@@ -276,18 +294,25 @@ pub fn download(
     file.flush()?;
     drop(file);
 
-    if let Some(expected) = sha1.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-        on_progress("verify", done, done);
-        let actual = hasher.finish_hex();
-        if actual != expected {
-            let _ = std::fs::remove_file(&target);
-            return Err(AppError::other(format!(
-                "安装包校验失败：sha1 应为 {expected}，实际是 {actual}（文件已删除）"
-            )));
-        }
+    on_progress("verify", done, done);
+    let actual = hex(&hasher.finalize());
+    if actual != expected {
+        let _ = std::fs::remove_file(&target);
+        return Err(AppError::other(format!(
+            "安装包校验失败：sha256 应为 {expected}，实际是 {actual}（文件已删除）"
+        )));
     }
     on_progress("done", done, done);
     Ok(target)
+}
+
+/// 字节 → 小写十六进制。
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
 }
 
 fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
@@ -317,128 +342,44 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     Ok(builder.build())
 }
 
-/* ---------------- SHA-1 ---------------- */
-
-/// 一个够用的 SHA-1：只为了校验 `latest.json` 里声明的摘要。
-///
-/// 不引第三方 crate 是不想为 60 行代码多一个依赖（也省一次「离线装不上」的坑）。
-/// 只实现「一次性喂完再取十六进制」，没有 hmac / streaming 之类的扩展。
-pub struct Sha1 {
-    state: [u32; 5],
-    length: u64,
-    buffer: Vec<u8>,
-}
-
-impl Sha1 {
-    pub fn new() -> Self {
-        Self {
-            state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
-            length: 0,
-            buffer: Vec::with_capacity(64),
-        }
-    }
-
-    pub fn update(&mut self, data: &[u8]) {
-        self.length += data.len() as u64;
-        self.buffer.extend_from_slice(data);
-        let mut offset = 0;
-        while self.buffer.len() - offset >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&self.buffer[offset..offset + 64]);
-            self.compress(&block);
-            offset += 64;
-        }
-        if offset > 0 {
-            self.buffer.drain(..offset);
-        }
-    }
-
-    pub fn finish_hex(mut self) -> String {
-        let bit_len = self.length * 8;
-        let mut tail = std::mem::take(&mut self.buffer);
-        tail.push(0x80);
-        while tail.len() % 64 != 56 {
-            tail.push(0);
-        }
-        tail.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in tail.chunks(64) {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(chunk);
-            self.compress(&block);
-        }
-        self.state
-            .iter()
-            .map(|word| format!("{word:08x}"))
-            .collect::<String>()
-    }
-
-    fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e] = self.state;
-        for (i, word) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(*word);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-    }
-}
-
-impl Default for Sha1 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sha1_of(text: &str) -> String {
-        let mut hasher = Sha1::new();
+    fn sha256_of(text: &str) -> String {
+        let mut hasher = Sha256::new();
         hasher.update(text.as_bytes());
-        hasher.finish_hex()
+        hex(&hasher.finalize())
     }
 
     #[test]
-    fn sha1_matches_known_vectors() {
-        assert_eq!(sha1_of(""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
-        assert_eq!(sha1_of("abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        // 跨块（> 64 字节）也要对，走的是 compress 的循环分支
+    fn sha256_matches_known_vectors() {
         assert_eq!(
-            sha1_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+            sha256_of(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+        assert_eq!(
+            sha256_of("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 跨块（> 64 字节）也要对，证明流式喂数据的分块没有丢字节
+        assert_eq!(
+            sha256_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn download_refuses_without_a_digest() {
+        let dir = std::env::temp_dir().join(format!("saferoom-update-{}", std::process::id()));
+        // 没有 sha256 就直接拒绝，连网络都不碰（url 是假的也不会走到请求）
+        let err = download("https://example.invalid/x.exe", None, &dir, None, |_, _, _| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("sha256"), "{err}");
+        let err = download("https://example.invalid/x.exe", Some("   "), &dir, None, |_, _, _| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("sha256"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -462,7 +403,7 @@ mod tests {
                   "version": "0.2.0",
                   "pubDate": "2026-01-01T00:00:00Z",
                   "notes": "修了几个坑",
-                  "platforms": {{ "{key}": {{ "url": "https://a/b.exe", "sha1": "abc", "size": 12 }} }}
+                  "platforms": {{ "{key}": {{ "url": "https://a/b.exe", "sha256": "abc", "size": 12 }} }}
                 }}
               }}
             }}"#
@@ -471,6 +412,7 @@ mod tests {
         assert!(info.newer);
         assert_eq!(info.latest, "0.2.0");
         assert_eq!(info.url, "https://a/b.exe");
+        assert_eq!(info.sha256.as_deref(), Some("abc"));
         // 不存在的频道要报错，而不是悄悄回退
         assert!(parse_latest(&text, "beta", "0.1.0").is_err());
     }

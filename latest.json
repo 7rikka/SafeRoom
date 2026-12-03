@@ -8,7 +8,7 @@
       "platforms": {
         "windows-x86_64": {
           "url": "https://server.l4d2game.workers.dev/download/SafeRoom_0.1.0_x64-setup.exe",
-          "sha1": "",
+          "sha256": "",
           "size": 0
         }
       }
@@ -20,7 +20,7 @@
       "platforms": {
         "windows-x86_64": {
           "url": "https://server.l4d2game.workers.dev/download/SafeRoom_0.1.1_x64-setup.exe",
-          "sha1": "",
+          "sha256": "",
           "size": 0
         }
       }

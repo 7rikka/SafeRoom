@@ -1896,8 +1896,8 @@ export const api = {
     call<UpdateCheck>("update_check", undefined, () => mockApi.updateCheck()),
 
   /** 下载安装包，进度走 `update://progress` 事件；返回落盘路径 */
-  updateDownload: (url: string, sha1: string | null) =>
-    call<string>("update_download", { url, sha1 }, () => mockApi.updateDownload(url)),
+  updateDownload: (url: string, sha256: string | null) =>
+    call<string>("update_download", { url, sha256 }, () => mockApi.updateDownload(url)),
 
   /** 运行已下载的安装包并退出（只认更新目录里的 exe / msi） */
   updateInstall: (path: string) =>

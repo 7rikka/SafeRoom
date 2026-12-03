@@ -156,7 +156,7 @@ export function useUpdate() {
     phase.value = "download";
     await ensureListener();
     try {
-      const path = await api.updateDownload(info.url, info.sha1 || null);
+      const path = await api.updateDownload(info.url, info.sha256 || null);
       installerPath.value = path;
       phase.value = "done";
       speed.value = 0;

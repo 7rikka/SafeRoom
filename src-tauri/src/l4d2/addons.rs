@@ -1754,7 +1754,7 @@ where
     let mut done: u64 = 0;
     let mut file = std::fs::File::open(path)
         .map_err(|e| AppError::other(format!("打不开文件，没法算 sha1：{e}")))?;
-    let mut hasher = crate::update::Sha1::new();
+    let mut hasher = crate::sha1::Sha1::new();
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
         let read = file

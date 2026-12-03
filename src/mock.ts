@@ -2706,7 +2706,7 @@ export const mockApi = {
       notes: "演示数据：新增文件夹分组、拖入导入、清单推送进度与在线更新。",
       publishedAt: new Date(now - 86_400_000).toISOString(),
       url: "https://example.com/SafeRoom_0.1.0_x64-setup.exe",
-      sha1: "",
+      sha256: "",
       size: 84_000_000,
     };
   },

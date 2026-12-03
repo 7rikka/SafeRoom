@@ -32,6 +32,7 @@ mod one_verify;
 pub mod portable;
 mod servers;
 mod settings;
+mod sha1;
 mod single_instance;
 mod spray;
 mod state;
