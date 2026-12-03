@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import qrcode from "qrcode-generator";
+import jsQR from "jsqr";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
@@ -1347,6 +1348,74 @@ async function doImport() {
   busy.value = false;
 }
 
+/**
+ * 分享码导出成 txt。
+ *
+ * 分享码动辄几千字符，聊天窗口里容易被折叠、复制时还可能丢字符；存成文件发过去，
+ * 对方用「导入分享码」把内容粘回来就行。只放分享码一行，不加标题，粘的时候不用删。
+ */
+async function exportShareCodeTxt() {
+  if (!shareCode.value) return;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const safeName = (selected.value?.name || "MOD清单").replace(/[\\/:*?"<>|]/g, "_");
+  const path = await save({
+    title: "导出分享码",
+    defaultPath: `${safeName}-分享码.txt`,
+    filters: [{ name: "文本文件", extensions: ["txt"] }],
+  });
+  if (!path) return; // 用户取消了保存框
+  try {
+    await api.saveText(path, `${shareCode.value}\n`);
+    toast.success("分享码已导出，对方粘进「导入分享码」即可");
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
+}
+
+/**
+ * 从二维码图片导入：朋友发来的分享二维码就是分享码的另一种形态。
+ *
+ * 图片走 `read_file_bytes`（后端白名单校验过的路径），在页面里用 canvas 取像素交给
+ * jsQR 解。二维码只有黑白两格，先按最长边缩到 1024 以内——几 MB 的手机截图直接丢进
+ * jsQR 会明显卡一下，缩小后定位精度也够。
+ */
+async function importFromQrImage() {
+  importError.value = "";
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    title: "选择分享码二维码",
+    multiple: false,
+    filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"] }],
+  });
+  if (!picked || Array.isArray(picked)) return;
+
+  busy.value = true;
+  try {
+    const bytes = await api.readFileBytes(picked);
+    const bitmap = await createImageBitmap(new Blob([bytes]));
+    const scale = Math.min(1, 1024 / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("图片解码失败，换一张试试");
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close?.();
+    const shot = ctx.getImageData(0, 0, w, h);
+    const found = jsQR(shot.data, w, h, { inversionAttempts: "attemptBoth" });
+    if (!found?.data) throw new Error("这张图里没认出二维码，换一张清晰、没裁切的试试");
+    importCode.value = found.data.trim();
+  } catch (err) {
+    importError.value = toMessage(err);
+    busy.value = false;
+    return;
+  }
+  busy.value = false;
+  await doImport();
+}
+
 /* ---------------- 杂项 ---------------- */
 
 function onKey(event: KeyboardEvent) {
@@ -1824,6 +1893,10 @@ onUnmounted(() => {
                       <Icon name="download" :size="13" />
                       {{ savingQr ? "保存中…" : "保存二维码" }}
                     </button>
+                    <button class="btn btn-sm" @click="exportShareCodeTxt">
+                      <Icon name="file" :size="13" />
+                      导出为 txt
+                    </button>
                     <span class="share-count">
                       {{ selected?.mods.length }} 个 MOD<template v-if="shareGroupCount">（{{ shareGroupCount }} 个合集）</template>
                       · 分享码 {{ shareCode.length }} 字符
@@ -1907,7 +1980,7 @@ onUnmounted(() => {
                   <Icon name="file" :size="14" />
                   导入分享码
                 </h4>
-                <p class="share-hint">把朋友发来的分享码（以 SR1: 开头）粘进来：</p>
+                <p class="share-hint">把朋友发来的分享码（以 SR1: 开头）粘进来，或者直接选他发来的二维码图片：</p>
                 <textarea
                   v-model="importCode"
                   class="code big"
@@ -1922,6 +1995,10 @@ onUnmounted(() => {
                     @click="doImport"
                   >
                     导入为新清单
+                  </button>
+                  <button class="btn btn-sm" :disabled="busy" @click="importFromQrImage">
+                    <Icon name="image" :size="14" />
+                    {{ busy ? "识别中…" : "从二维码图片导入" }}
                   </button>
                   <span class="share-note">导入只生成清单，不会自动下载；缺的条目标「未下载」。</span>
                 </div>
