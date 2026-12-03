@@ -294,7 +294,6 @@ let settings: Settings = {
   workshopRelay: DEFAULT_WORKSHOP_RELAY,
   tagLang: "zh",
   tagSource: "workshop",
-  namePriority: "original",
   modTextLang: "zh",
   serverRegion: "asia",
   serverPageSize: 200,
@@ -2387,7 +2386,6 @@ export const mockApi = {
   async setUiPrefs(prefs: {
     tagLang?: "zh" | "en";
     tagSource?: "workshop" | "content";
-    namePriority?: "original" | "custom";
     serverRegion?: string;
     serverFilters?: ServerFilters;
     serverPageSize?: number;

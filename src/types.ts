@@ -226,8 +226,6 @@ export interface Settings {
   tagLang: "zh" | "en";
   /** 标签来源：workshop（工坊标签）/ content（按 vpk 内容分析） */
   tagSource: "workshop" | "content";
-  /** 排序优先用哪种名称：original / custom */
-  namePriority: "original" | "custom";
   /** MOD 标题与简介显示哪一套文字：zh（网页中文）/ original（接口原文） */
   modTextLang: "zh" | "original";
   /** 服务器搜索区域（设置页和工具箱共用这一份，工具箱里换区会静默存回来） */

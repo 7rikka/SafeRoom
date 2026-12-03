@@ -382,8 +382,6 @@ pub struct Settings {
     /// 两套标签都一直算、一直留着（内容标签在扫描时顺手算出来），这里只决定
     /// 列表里显示和筛选用哪一套——换回来不需要重新扫描。
     pub tag_source: String,
-    /// MOD 列表排序时优先用哪种名称：`original`（原文） / `custom`（自定义）
-    pub name_priority: String,
     /// MOD 标题与简介用哪一套文字：`zh`（中文） / `original`（原文）
     ///
     /// 两份都存在 `meta.json` 里（`title`/`description` 是原文，`cnTitle`/`desc`
@@ -497,7 +495,6 @@ impl Default for Settings {
             addonlist_lock: true,
             tag_lang: "zh".to_string(),
             tag_source: "workshop".to_string(),
-            name_priority: "original".to_string(),
             // 库里绝大多数是中文玩家，默认看中文那份；没有中文时各处都会回落原文
             mod_text_lang: "zh".to_string(),
             server_region: "asia".to_string(),

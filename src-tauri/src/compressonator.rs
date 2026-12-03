@@ -1402,28 +1402,6 @@ pub fn decompress_bc1_block(block: &[u8; 8]) -> [u32; 16] {
 mod tests {
     use super::*;
 
-    /// 临时：单块调试，对照 block_probe.exe。
-    #[test]
-    fn debug_single_block() {
-        let px: [u32; 16] = [
-            0x8c000400, 0x8d07048c, 0x8e0e0418, 0x8f1504a4, 0x8d000f00, 0x8e070f8d,
-            0x8f0e0f1a, 0x90150fa7, 0x8e001a00, 0x8f071a8e, 0x900e1a1c, 0x91151aaa,
-            0x8f002500, 0x9007258f, 0x910e251e, 0x921525ad,
-        ];
-        let got = compress_bc1_block(&px, false, 0);
-        println!("rust bc1: {:02x?}", got);
-        let mut ep = [[0u8; 2]; 3];
-        let mut idx = [0u8; 16];
-        let e3 = comp_rgb_block(&px, &mut ep, &mut idx, 3, false, 0,
-                                RG as u8, GG as u8, BG as u8);
-        println!("npoints=3 err={} ep={:?} idx={:?}", e3, ep, idx);
-        let mut ep4 = [[0u8; 2]; 3];
-        let mut idx4 = [0u8; 16];
-        let e4 = comp_rgb_block(&px, &mut ep4, &mut idx4, 4, false, 0,
-                                RG as u8, GG as u8, BG as u8);
-        println!("npoints=4 err={} ep={:?} idx={:?}", e4, ep4, idx4);
-    }
-
     /// 与 VTFLib 自带 Compressonator_MT.lib 的黄金数据逐块对照。
     /// 数据由 report/vtf-test/ref_cmp/harness.cpp 生成。
     #[test]

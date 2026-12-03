@@ -4587,13 +4587,12 @@ pub fn app_info(app: AppHandle) -> AppResult<serde_json::Value> {
 
 /* ---------------- 界面偏好 ---------------- */
 
-/// 保存界面偏好（标签语言 / 标签来源 / 名称排序 / 服务器区域 / 服务器分页大小）。
+/// 保存界面偏好（标签语言 / 标签来源 / 正文语言 / 服务器区域 / 服务器分页大小）。
 #[tauri::command]
 pub fn settings_set_ui(
     state: State<'_, AppState>,
     tag_lang: Option<String>,
     tag_source: Option<String>,
-    name_priority: Option<String>,
     mod_text_lang: Option<String>,
     server_region: Option<String>,
     server_filters: Option<crate::settings::ServerFilters>,
@@ -4609,11 +4608,6 @@ pub fn settings_set_ui(
         if let Some(source) = &tag_source {
             if source == "workshop" || source == "content" {
                 s.tag_source = source.clone();
-            }
-        }
-        if let Some(priority) = &name_priority {
-            if priority == "original" || priority == "custom" {
-                s.name_priority = priority.clone();
             }
         }
         if let Some(lang) = &mod_text_lang {

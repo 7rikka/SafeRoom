@@ -478,7 +478,6 @@
 }
 
 [data-skin="wuli"] #app .view > .toolbar .segmented,
-[data-skin="wuli"] #app .view > .toolbar .name-prio,
 [data-skin="wuli"] #app .view > .toolbar .view-switch {
   border-color: var(--glass-line);
 }
@@ -671,7 +670,6 @@
 
 /* 分段控件：轨道淡色，选中项白玻璃 + 主色字 */
 [data-skin="wuli"] #app .segmented,
-[data-skin="wuli"] #app .name-prio,
 [data-skin="wuli"] #app .view-switch {
   border-color: var(--glass-edge);
   background: var(--glass-track);

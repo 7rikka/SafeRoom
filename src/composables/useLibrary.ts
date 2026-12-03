@@ -110,7 +110,6 @@ const tagFilter = ref<string[]>([]);
 const tagLang = ref<"zh" | "en">("zh");
 /** 标签来源：工坊标签（作者填的） / 内容标签（按 vpk 结构算出来的） */
 const tagSource = ref<"workshop" | "content">("workshop");
-const namePriority = ref<"original" | "custom">("original");
 /**
  * MOD 标题/简介显示哪一套：`zh` 用网页中文那份，`original` 用接口原文。
  *
@@ -262,7 +261,6 @@ export function useLibrary() {
     activeId.value = next.activeLibraryId;
     tagLang.value = next.tagLang ?? "zh";
     tagSource.value = next.tagSource ?? "workshop";
-    namePriority.value = next.namePriority ?? "original";
     modTextLang.value = next.modTextLang ?? "zh";
     serverRegion.value = next.serverRegion ?? "asia";
     serverPageSize.value = next.serverPageSize ?? 200;
@@ -1528,11 +1526,10 @@ export function useLibrary() {
     }
   }
 
-  /** 保存界面偏好（标签语言 / 标签来源 / 名称排序 / 服务器区域 / 服务器分页大小） */
+  /** 保存界面偏好（标签语言 / 标签来源 / 正文语言 / 服务器区域 / 服务器分页大小） */
   async function saveUiPrefs(patch: {
     tagLang?: "zh" | "en";
     tagSource?: "workshop" | "content";
-    namePriority?: "original" | "custom";
     modTextLang?: "zh" | "original";
     serverRegion?: string;
     serverFilters?: ServerFilters;
@@ -1692,7 +1689,6 @@ export function useLibrary() {
     tagLang,
     tagSource,
     modTextLang,
-    namePriority,
     serverRegion,
     serverPageSize,
     startView,

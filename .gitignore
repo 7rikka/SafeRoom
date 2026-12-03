@@ -18,6 +18,8 @@ Thumbs.db
 # 本地调试产物
 shot-*.png
 shots/
+# CDP 验证时按批次建的截图目录（shots-alltags/ 之类），不要进仓库
+shots-*/
 *.bak
 *.orig
 # CDP 探针脚本与截图，验证用，不进仓库
