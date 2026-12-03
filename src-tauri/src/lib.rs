@@ -6,6 +6,7 @@ mod conflict_job;
 mod compressonator;
 mod content_tags;
 mod debug_window;
+mod fsx;
 mod link_helper;
 mod update;
 mod deeplink;

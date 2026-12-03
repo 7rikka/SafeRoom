@@ -3221,6 +3221,8 @@ pub fn group_create(
 ) -> AppResult<groups::GroupsFile> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内（见 groups::write_guard）
+    let _write = groups::write_guard();
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     let created = store.create(&name, &files, source.as_deref(), collection_id.as_deref())?;
     store.save()?;
@@ -3241,6 +3243,8 @@ pub fn group_rename(
 ) -> AppResult<groups::GroupsFile> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内（见 groups::write_guard）
+    let _write = groups::write_guard();
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     store.rename(&id, &name)?;
     store.save()?;
@@ -3256,6 +3260,8 @@ pub fn group_delete(
 ) -> AppResult<groups::GroupsFile> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内（见 groups::write_guard）
+    let _write = groups::write_guard();
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     let released = store.remove(&id)?;
     store.save()?;
@@ -3276,6 +3282,8 @@ pub fn group_add_members(
 ) -> AppResult<groups::GroupsFile> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内（见 groups::write_guard）
+    let _write = groups::write_guard();
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     let added = store.add_members(&id, &files)?;
     if added > 0 {
@@ -3296,6 +3304,8 @@ pub fn group_remove_members(
 ) -> AppResult<groups::GroupsFile> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内（见 groups::write_guard）
+    let _write = groups::write_guard();
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     store.remove_members(&id, &files)?;
     store.save()?;
@@ -3312,6 +3322,8 @@ pub fn group_set_members(
 ) -> AppResult<groups::GroupsFile> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内（见 groups::write_guard）
+    let _write = groups::write_guard();
     let mut store = groups::GroupStore::load(&ctx.mods_dir);
     store.set_members(&id, &files)?;
     store.save()?;
@@ -3576,6 +3588,8 @@ pub fn list_create(
 ) -> AppResult<lists::ModList> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     let created = store.create(&name)?;
     store.save()?;
@@ -3592,6 +3606,8 @@ pub fn list_rename(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     store.rename(&id, &name)?;
     store.save()?;
@@ -3606,6 +3622,8 @@ pub fn list_delete(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     store.remove(&id)?;
     store.save()?;
@@ -3624,6 +3642,8 @@ pub fn list_add_mods(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     let added = store.add_mods(&id, mods)?;
     store.save()?;
@@ -3640,6 +3660,8 @@ pub fn list_remove_mod(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     store.remove_mod(&id, &file)?;
     store.save()?;
@@ -3656,6 +3678,8 @@ pub fn list_remove_mods(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     let removed = store.remove_mods(&id, &files)?;
     store.save()?;
@@ -3673,6 +3697,8 @@ pub fn list_import(
 ) -> AppResult<lists::ModList> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     let mut created = store.create(&name)?;
     store.add_mods(&created.id, mods)?;
@@ -3694,6 +3720,8 @@ pub fn list_prune(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     let existing: std::collections::BTreeSet<String> = addons::list_vpks(&ctx.mods_dir)
         .into_iter()
@@ -3721,6 +3749,8 @@ pub fn list_reorder(
 ) -> AppResult<Vec<lists::ModList>> {
     let settings = state.settings()?;
     let ctx = libraries::open(&settings, library_id.as_deref())?;
+    // 整个「读-改-写」都在闸口内：两个清单命令同时跑会互相覆盖（见 lists::write_guard）
+    let _write = lists::write_guard();
     let mut store = lists::ListStore::load(&ctx.mods_dir);
     store.reorder(&id, &files)?;
     store.save()?;
@@ -3793,10 +3823,14 @@ fn delete_mod(
     // 一起进游戏」的配置，少一个文件由用户在清单页自己看着办。真正应用清单时
     // 找不到的文件会自动跳过（`list_apply_push` 里的 missing），不会报错。
     // 合集归属照旧要摘：合集是库内结构，成员没了还挂着只会变成多余的占位。
-    let mut groups = groups::GroupStore::load(&ctx.mods_dir);
-    groups.forget(&file_name);
-    if let Err(e) = groups.save() {
-        logs::warn("groups", format!("删除 MOD 后清理合集归属失败：{e}"));
+    // 这一段拿闸口，避免和「加入合集」互相覆盖；作用域内没有 await，不会卡住异步任务。
+    {
+        let _write = groups::write_guard();
+        let mut groups = groups::GroupStore::load(&ctx.mods_dir);
+        groups.forget(&file_name);
+        if let Err(e) = groups.save() {
+            logs::warn("groups", format!("删除 MOD 后清理合集归属失败：{e}"));
+        }
     }
 
     logs::cmd(
@@ -3907,16 +3941,19 @@ fn delete_mods(
         }
 
         let mut order = ctx.order_store();
-        let mut groups = groups::GroupStore::load(&ctx.mods_dir);
-        for file in &deleted {
-            order.remove(file);
-            groups.forget(file);
-        }
-        order.save()?;
-        // 清单不动：批量删除也只清库内结构，清单里的引用留给用户自己处理
-        // （应用清单时找不到的文件会自动跳过，见 `list_apply_push`）
-        if let Err(e) = groups.save() {
-            logs::warn("groups", format!("批量删除后清理合集归属失败：{e}"));
+        {
+            let _write = groups::write_guard();
+            let mut groups = groups::GroupStore::load(&ctx.mods_dir);
+            for file in &deleted {
+                order.remove(file);
+                groups.forget(file);
+            }
+            order.save()?;
+            // 清单不动：批量删除也只清库内结构，清单里的引用留给用户自己处理
+            // （应用清单时找不到的文件会自动跳过，见 `list_apply_push`）
+            if let Err(e) = groups.save() {
+                logs::warn("groups", format!("批量删除后清理合集归属失败：{e}"));
+            }
         }
 
         // addons 里那些副本一起撤掉（和单个删除同一套）

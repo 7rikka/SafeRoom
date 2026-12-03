@@ -29,11 +29,21 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::mods_meta::state_dir;
+
+/// 合集的「读-改-写」串行闸口，理由同 `lists::write_guard`：
+/// 两个命令各自 load→改→save，后落盘的会把前一个的改动整份覆盖掉
+/// （最典型的是删 MOD 时清合集归属，正好撞上「加入合集」）。
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn write_guard() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const GROUPS_FILE: &str = "groups.json";
 /// 一个库最多多少个合集（和文件夹同量级：再多侧栏放不下，该用清单了）
@@ -108,13 +118,12 @@ pub struct GroupStore {
 impl GroupStore {
     pub fn load(mods_dir: &Path) -> Self {
         let path = state_dir(mods_dir).join(GROUPS_FILE);
-        let mut data = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<GroupsFile>(&text).ok())
-            .unwrap_or(GroupsFile {
+        let mut data = crate::fsx::read_json_or_recover::<GroupsFile, _>(&path, "groups", || {
+            GroupsFile {
                 version: 1,
                 groups: Vec::new(),
-            });
+            }
+        });
         if data.version == 0 {
             data.version = 1;
         }
@@ -131,13 +140,19 @@ impl GroupStore {
         Self { path, data }
     }
 
+    /// 落盘：备份上一份 → 原子替换。
     pub fn save(&self) -> AppResult<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(&self.data)
             .map_err(|e| AppError::other(format!("合集序列化失败: {e}")))?;
-        std::fs::write(&self.path, text)?;
+        if let Ok(current) = std::fs::read_to_string(&self.path) {
+            if serde_json::from_str::<GroupsFile>(&current).is_ok() {
+                let _ = crate::fsx::write_atomic(
+                    &crate::fsx::backup_path(&self.path),
+                    current.as_bytes(),
+                );
+            }
+        }
+        crate::fsx::write_atomic(&self.path, text.as_bytes())?;
         Ok(())
     }
 
@@ -248,25 +263,50 @@ impl GroupStore {
             .map(|g| g.members.clone())
             .ok_or_else(|| AppError::other("合集不存在，可能已被删除"))?;
 
-        // 合集不能套合集：这批文件如果正好凑齐了另一个合集的全部成员，说明用户是把
-        // 整个合集拖/加进来了。照单全收会把那个合集拆散（成员被 detach 过来），
-        // 界面上两个合集就莫名其妙少了一个，所以这里直接拒绝并说清楚。
+        // 一个 MOD 只能属于一个合集，所以「加进来」不能顺手把别人的成员抽走：
+        // 只要这批文件里有一个已经在别的合集里，就整批拒绝，让用户先明确地
+        // 从原合集里移出来。只挡「成员凑齐」是不够的——拖 3/5 个成员进来，
+        // 照样会把原合集拆残，界面上还看不出是谁干的。
         let incoming: std::collections::BTreeSet<String> =
             dedup_files(files).iter().map(|f| key(f)).collect();
-        let nested = self
-            .data
-            .groups
-            .iter()
-            .find(|g| {
-                g.id != id
-                    && !g.members.is_empty()
-                    && g.members.iter().all(|m| incoming.contains(&key(m)))
-            })
-            .map(|g| g.name.clone());
-        if let Some(name) = nested {
-            return Err(AppError::other(format!(
-                "「{name}」是一个合集，合集不能加入另一个合集；先从原合集里移出来，再单独加进来"
-            )));
+        let already: std::collections::BTreeSet<String> = current.iter().map(|m| key(m)).collect();
+        let mut clashes: Vec<(String, usize)> = Vec::new();
+        for g in &self.data.groups {
+            if g.id == id || g.members.is_empty() {
+                continue;
+            }
+            // 已经在本合集里的成员是重复添加，前面会跳过，不算冲突
+            let hit = g
+                .members
+                .iter()
+                .filter(|m| {
+                    let k = key(m);
+                    incoming.contains(&k) && !already.contains(&k)
+                })
+                .count();
+            if hit > 0 {
+                clashes.push((g.name.clone(), hit));
+            }
+        }
+        if !clashes.is_empty() {
+            let total: usize = clashes.iter().map(|(_, n)| n).sum();
+            let hint = "一个 MOD 只能属于一个合集；先从原合集里移出来，再单独加进来";
+            let message = if clashes.len() == 1 {
+                let (name, _) = &clashes[0];
+                if total == 1 {
+                    format!("这个 MOD 已经在合集「{name}」里了；{hint}")
+                } else {
+                    format!("这批 MOD 里有 {total} 个属于合集「{name}」；{hint}")
+                }
+            } else {
+                let names = clashes
+                    .iter()
+                    .map(|(name, _)| format!("「{name}」"))
+                    .collect::<Vec<_>>()
+                    .join("、");
+                format!("这批 MOD 里有 {total} 个分别属于 {names}；{hint}")
+            };
+            return Err(AppError::other(message));
         }
 
         let have: std::collections::BTreeSet<String> = current.iter().map(|m| key(m)).collect();
@@ -493,15 +533,44 @@ mod tests {
             .add_members(&b.id, &["p1.vpk".into(), "p2.vpk".into()])
             .unwrap_err();
         assert!(err.to_string().contains("分包地图"), "错误里要带上合集名: {err}");
+
+        // 只搬其中一部分也不行：原合集会被拆残，而且不容易发现
+        let err = store.add_members(&b.id, &["p1.vpk".into()]).unwrap_err();
+        assert!(err.to_string().contains("分包地图"), "部分成员也要报合集名: {err}");
+
         // 拒绝时不能有副作用：两个合集原样还在
         let snap = store.snapshot();
         assert_eq!(snap.get(&a.id).unwrap().members.len(), 2);
         assert_eq!(snap.get(&b.id).unwrap().members, vec!["x.vpk".to_string()]);
 
-        // 只搬其中一个文件仍然允许（合集成员可以单独挪走）
+        // 先从原合集里明确移出来，再加进 B：这才是允许的路径
+        store.remove_members(&a.id, &["p1.vpk".into()]).unwrap();
         store.add_members(&b.id, &["p1.vpk".into()]).unwrap();
         assert_eq!(store.snapshot().get(&b.id).unwrap().members.len(), 2);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nested_check_reports_every_clashing_group() {
+        let dir = temp_dir("nested-many");
+        let mut store = GroupStore::load(&dir);
+        let a = store.create("甲合集", &["a1.vpk".into()], None, None).unwrap();
+        let b = store.create("乙合集", &["b1.vpk".into()], None, None).unwrap();
+        let c = store.create("目标", &["c1.vpk".into()], None, None).unwrap();
+
+        let err = store
+            .add_members(&c.id, &["a1.vpk".into(), "b1.vpk".into()])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("甲合集") && err.contains("乙合集"), "两个都要点名: {err}");
+        assert!(err.contains("2"), "要说明冲突条数: {err}");
+
+        // 重复添加本合集已有成员不算冲突（这里 c1 已在目标合集里）
+        store.add_members(&c.id, &["c1.vpk".into()]).unwrap();
+        assert_eq!(store.snapshot().get(&c.id).unwrap().members, vec!["c1.vpk".to_string()]);
+
+        let _ = (&a, &b);
         std::fs::remove_dir_all(&dir).ok();
     }
 

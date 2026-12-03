@@ -100,16 +100,26 @@ impl AppState {
     }
 
     /// 修改并落盘配置。
+    ///
+    /// 两件事必须一起做对：
+    /// 1. **写盘留在锁内**。以前是「加锁改内存 → 放锁 → 写文件」，两个并发调用会各自
+    ///    带着自己的快照去写，后落盘的那份把前一份的改动整份覆盖掉（用户看到的就是
+    ///    「刚改的设置自己变回去了」）；两次 `fs::write` 交错还会写出半截 JSON。
+    /// 2. **写成功才提交内存**。先改内存再写盘，写失败时内存和磁盘就不一致了，下一次
+    ///    读到的还是旧值，界面却已经显示新值。这里在副本上改、写盘成功再换掉。
     pub fn mutate_settings<F>(&self, f: F) -> AppResult<Settings>
     where
         F: FnOnce(&mut Settings),
     {
         let next = {
             let mut guard = self.lock()?;
-            f(&mut guard);
-            guard.clone()
+            let mut candidate = guard.clone();
+            f(&mut candidate);
+            // 这一句在锁内：同一时刻只可能有一个写者在动这个文件
+            candidate.save(&self.config_path)?;
+            *guard = candidate.clone();
+            candidate
         };
-        next.save(&self.config_path)?;
         // 下载出口是全局的、被正在跑的线程读取：任何改设置的路径都顺手同步一次，
         // 不然从设置页 / 深链 / 导入备份改的出口，跑着的下载线程看不到
         crate::egress::sync(&next);

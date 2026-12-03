@@ -608,7 +608,36 @@ impl Settings {
             // 全新安装：模式还没选，首启弹窗要弹
             return Self::default();
         };
-        let mut settings: Self = serde_json::from_str(&text).unwrap_or_default();
+        let mut settings: Self = match serde_json::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                // 这份文件里装着库列表、游戏目录、代理账号、用户自己的 API Key——
+                // 解析失败直接回落默认，用户看到的就是「库全没了」且毫无提示。
+                // 所以先把坏文件改名留档（事后能捞数据），再试上一份好数据的备份。
+                crate::logs::warn(
+                    "settings",
+                    format!("配置解析失败（{err}），尝试用备份恢复：{}", path.display()),
+                );
+                let broken = crate::fsx::quarantine(path);
+                if let Some(broken) = &broken {
+                    crate::logs::warn("settings", format!("坏配置已留档：{}", broken.display()));
+                }
+                let backup = crate::fsx::backup_path(path);
+                match std::fs::read_to_string(&backup)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+                {
+                    Some(recovered) => {
+                        crate::logs::info(
+                            "settings",
+                            format!("已从备份恢复配置：{}", backup.display()),
+                        );
+                        recovered
+                    }
+                    None => Self::default(),
+                }
+            }
+        };
         // 手改配置文件是支持的路子（设置页崩了、批量改路径），所以读进来先收口一次：
         // 前端的高亮、后端的切块都按内存里这份走，只在一个地方修正就够了。
         settings.sanitize();
@@ -697,13 +726,23 @@ impl Settings {
         }
     }
 
+    /// 落盘：先把上一份好配置留成 `.bak`，再原子替换当前文件。
+    ///
+    /// 顺序不能反——先替换后备份的话，替换成功、备份失败就永远没有可恢复的上一份了。
+    /// 备份只在旧文件**确实能解析**时才写：否则读到一个坏文件会把好不容易攒下的
+    /// 好备份也盖成坏的。
     pub fn save(&self, path: &Path) -> AppResult<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| crate::error::AppError::other(format!("配置序列化失败: {e}")))?;
-        std::fs::write(path, text)?;
+        if let Ok(current) = std::fs::read_to_string(path) {
+            if serde_json::from_str::<Self>(&current).is_ok() {
+                let _ = crate::fsx::write_atomic(
+                    &crate::fsx::backup_path(path),
+                    current.as_bytes(),
+                );
+            }
+        }
+        crate::fsx::write_atomic(path, text.as_bytes())?;
         Ok(())
     }
 
@@ -1119,5 +1158,70 @@ mod relay_tests {
             with_relay("http://127.0.0.1:8787//").as_deref(),
             Some("http://127.0.0.1:8787")
         );
+    }
+}
+
+#[cfg(test)]
+mod store_recovery_tests {
+    use super::Settings;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "saferoom_settings_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 配置文件被写成半截（断电 / 并发写 / 磁盘满）时，必须能靠 `.bak` 把
+    /// 库列表、游戏目录这些东西捞回来，而不是静默回到默认。
+    #[test]
+    fn corrupt_file_is_quarantined_and_backup_restores() {
+        let dir = temp_dir("recover");
+        let path = dir.join("settings.json");
+        let mut good = Settings::default();
+        good.game_dir = Some("D:/Steam/left4dead2".to_string());
+        // 存两次：第二次会把第一份（好数据）留成 .bak
+        good.save(&path).unwrap();
+        good.save(&path).unwrap();
+
+        std::fs::write(&path, "{ \"gameDir\": \"D:/Steam/left4d").unwrap();
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.game_dir.as_deref(), Some("D:/Steam/left4dead2"));
+
+        // 坏文件要留档（事后能捞数据），不能就这么没了
+        let quarantined = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .count();
+        assert_eq!(quarantined, 1, "坏配置应该被改名留档");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 全新安装：文件不存在时不能因为「恢复流程」把 first_run_done 置成 true，
+    /// 否则首启弹窗再也不弹。
+    #[test]
+    fn missing_file_keeps_first_run_state() {
+        let dir = temp_dir("fresh");
+        let loaded = Settings::load(&dir.join("settings.json"));
+        assert!(!loaded.first_run_done);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 落盘之后文件必须是完整可解析的 JSON（原子写的直接结果）
+    #[test]
+    fn save_leaves_a_parseable_file() {
+        let dir = temp_dir("atomic");
+        let path = dir.join("settings.json");
+        Settings::default().save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _: Settings = serde_json::from_str(&text).expect("写出来的必须能解析");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

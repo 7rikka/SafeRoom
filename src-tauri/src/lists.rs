@@ -30,6 +30,7 @@
 //! 整块移动 / 整块移除，不至于把一整套分包地图拆散。
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +42,19 @@ pub const LISTS_FILE: &str = "lists.json";
 pub const MAX_MODS_PER_LIST: usize = 200;
 /// 一个库最多多少个清单
 pub const MAX_LISTS: usize = 100;
+
+/// 清单的「读-改-写」串行闸口。
+///
+/// 每次操作都是 `load → 改 → save`，两个命令同时跑会互相看不见对方的改动：一个新建、
+/// 一个改名，后落盘的把前一个整份覆盖掉。这把锁罩住整段（只包含本地文件读写，
+/// 不跨网络），代价可以忽略。
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 拿写闸口。调用方在**整个**读改写过程里持有它，出了作用域自动放开。
+pub fn write_guard() -> std::sync::MutexGuard<'static, ()> {
+    // 上一个持有者 panic 了也不该让清单永久写不进去：恢复被毒化的锁继续用
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// 清单里的一项：只记引用 + 展示用的元信息。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -119,20 +133,23 @@ fn now_millis() -> u64 {
 impl ListStore {
     pub fn load(mods_dir: &Path) -> Self {
         let path = state_dir(mods_dir).join(LISTS_FILE);
-        let data = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<ListsFile>(&text).ok())
-            .unwrap_or_default();
+        let data = crate::fsx::read_json_or_recover::<ListsFile, _>(&path, "lists", Default::default);
         Self { path, data }
     }
 
+    /// 落盘：备份上一份 → 原子替换。
     pub fn save(&self) -> AppResult<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let text = serde_json::to_string_pretty(&self.data)
             .map_err(|e| AppError::other(format!("清单序列化失败: {e}")))?;
-        std::fs::write(&self.path, text)?;
+        if let Ok(current) = std::fs::read_to_string(&self.path) {
+            if serde_json::from_str::<ListsFile>(&current).is_ok() {
+                let _ = crate::fsx::write_atomic(
+                    &crate::fsx::backup_path(&self.path),
+                    current.as_bytes(),
+                );
+            }
+        }
+        crate::fsx::write_atomic(&self.path, text.as_bytes())?;
         Ok(())
     }
 
@@ -492,6 +509,63 @@ mod tests {
             .collect();
         assert_eq!(files, vec!["b.vpk", "a.vpk", "c.vpk"]);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "saferoom_lists_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// lists.json 被写坏时，靠 `.bak` 把清单捞回来（否则用户看到的就是「清单全没了」）。
+    #[test]
+    fn corrupt_file_recovers_from_backup() {
+        let dir = temp_dir("recover");
+        let mut store = ListStore::load(&dir);
+        store.create("战役必装").unwrap();
+        store.save().unwrap();
+        // 第二次保存会把上一份（含一份清单）留成 .bak
+        store.create("对抗服").unwrap();
+        store.save().unwrap();
+
+        let path = state_dir(&dir).join(LISTS_FILE);
+        std::fs::write(&path, "{ \"version\": 1, \"lists\": [").unwrap();
+        let recovered = ListStore::load(&dir);
+        assert_eq!(recovered.all().len(), 1, "应从备份恢复出上一份");
+        assert_eq!(recovered.all()[0].name, "战役必装");
+
+        let quarantined = std::fs::read_dir(state_dir(&dir))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .count();
+        assert_eq!(quarantined, 1, "坏文件应该被改名留档");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 原子写的直接结果：落盘后读回来永远是完整 JSON
+    #[test]
+    fn save_is_atomic_and_parseable() {
+        let dir = temp_dir("atomic");
+        let mut store = ListStore::load(&dir);
+        store.create("a").unwrap();
+        store.save().unwrap();
+        let path = state_dir(&dir).join(LISTS_FILE);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _: ListsFile = serde_json::from_str(&text).expect("写出来的必须能解析");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

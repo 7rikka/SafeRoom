@@ -2249,6 +2249,8 @@ fn create_group_from_download(app: &AppHandle, parent: &DownloadTask, children: 
     // 否则文件都下来了、合集却没成立，界面上只能看到几个散着的 MOD。
     let name = crate::groups::clip_name(&name, &parent.title);
 
+    // 闸口罩住整个 load→建→save：这段时间用户可能在界面上同时拖合集
+    let _write = crate::groups::write_guard();
     let mut store = crate::groups::GroupStore::load(&ctx.mods_dir);
     match store.create(&name, &files, Some("workshop"), parent.collection_id.as_deref()) {
         Ok(group) => {
