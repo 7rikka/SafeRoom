@@ -1443,17 +1443,23 @@ export function useLibrary() {
   /** 把一批 MOD 加进合集；返回真正的增量 */
   async function addToGroup(id: string, files: string[]) {
     if (!files.length) return 0;
-    // 合集不能套合集：选中整个合集再加到另一个合集时挡住（后端同样会拒）
-    const picked = new Set(files.map((f) => f.replace(/\\/g, "/").toLowerCase()));
-    const whole = groups.value.find(
-      (g) =>
-        g.id !== id &&
-        g.members.length > 0 &&
-        g.members.every((m) => picked.has(m.replace(/\\/g, "/").toLowerCase())),
-    );
-    if (whole) {
+    // 一个 MOD 只能属于一个合集：只要选中项里有一个已经在别的合集里就挡住，
+    // 不能让人把原合集拆残（后端同样会拒，这里只是先给一句人话）。
+    const norm = (f: string) => f.replace(/\\/g, "/").toLowerCase();
+    const picked = new Set(files.map(norm));
+    const already = new Set((groups.value.find((g) => g.id === id)?.members ?? []).map(norm));
+    const clashes = groups.value
+      .filter((g) => g.id !== id)
+      .map((g) => ({
+        name: g.name,
+        hits: g.members.filter((m) => picked.has(norm(m)) && !already.has(norm(m))).length,
+      }))
+      .filter((c) => c.hits > 0);
+    if (clashes.length) {
+      const total = clashes.reduce((n, c) => n + c.hits, 0);
+      const names = clashes.map((c) => `「${c.name}」`).join("、");
       toast.error(
-        `「${whole.name}」是一个合集，不能整个加入另一个合集；先从原合集里移出来，再单独加进来`,
+        `${total} 个 MOD 已经在 ${names} 里；先从原合集里移出来，再单独加进来`,
       );
       return 0;
     }
