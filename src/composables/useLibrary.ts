@@ -212,12 +212,10 @@ const visibleMods = computed<ModEntry[]>(() => {
   });
 
   const list = [...filtered];
-  const byName = (a: ModEntry, b: ModEntry) => {
-    // 「原文优先 / 自定义优先」决定用哪个名字比较
-    const left = namePriority.value === "custom" ? displayTitle(a) : a.title;
-    const right = namePriority.value === "custom" ? displayTitle(b) : b.title;
-    return left.localeCompare(right, "zh-CN");
-  };
+  // 排序一律用列表上看到的那个名字（自定义名优先）。以前这里还有个「原文 / 自定义」
+  // 开关，可显示始终是自定义名，按原文排序时名字和顺序对不上，索性去掉开关。
+  const byName = (a: ModEntry, b: ModEntry) =>
+    displayTitle(a).localeCompare(displayTitle(b), "zh-CN");
   switch (sort.value) {
     case "title":
       list.sort(byName);
@@ -236,8 +234,8 @@ const visibleMods = computed<ModEntry[]>(() => {
       list.sort((a, b) => b.modifiedAt - a.modifiedAt);
       break;
     default:
-      // 后端已按「启用优先 + 标题」排好序；自定义名称生效时需要重排
-      if (namePriority.value === "custom") list.sort(byName);
+      // 后端按「原始标题」排的序，显示名可能被改过，这里统一按显示名重排
+      list.sort(byName);
       break;
   }
   return list;

@@ -59,8 +59,6 @@ const {
   allTags,
   tagLang,
   tagSource,
-  namePriority,
-  saveUiPrefs,
   rename,
   reorder,
   saveOrder,
@@ -1052,11 +1050,6 @@ async function clearTags() {
   await setTagFilter([]);
 }
 
-async function setNamePriority(value: "original" | "custom") {
-  if (namePriority.value === value) return;
-  await saveUiPrefs({ namePriority: value });
-}
-
 function editPriority() {
   orderEditing.value = true;
   sort.value = "priority";
@@ -1431,25 +1424,6 @@ function openBatchDelete(event: MouseEvent) {
           :lang="tagLang"
           @update="setTagFilter"
         />
-
-        <div class="name-prio" role="group" aria-label="排序使用的名称">
-          <button
-            class="np-btn"
-            :class="{ active: namePriority === 'original' }"
-            title="按工坊/插件里的原始名称排序"
-            @click="setNamePriority('original')"
-          >
-            原文
-          </button>
-          <button
-            class="np-btn"
-            :class="{ active: namePriority === 'custom' }"
-            title="按你自定义的名称排序"
-            @click="setNamePriority('custom')"
-          >
-            自定义
-          </button>
-        </div>
 
         <select v-model="sort" class="input select" title="排序方式">
           <option value="default">默认排序</option>
@@ -2002,36 +1976,6 @@ function openBatchDelete(event: MouseEvent) {
 
 .seg.active .seg-count {
   color: var(--accent-text);
-}
-
-/* 原文 / 自定义 名称优先 */
-.name-prio {
-  display: flex;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 9px;
-  background: var(--fill);
-  border: 1px solid var(--border);
-  flex: 0 0 auto;
-}
-
-.np-btn {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  color: var(--text-3);
-  transition: background 0.15s, color 0.15s;
-}
-
-.np-btn:hover {
-  color: var(--text);
-}
-
-.np-btn.active {
-  color: var(--accent-text);
-  background: var(--seg-active-bg);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
 }
 
 .select {

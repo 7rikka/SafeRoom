@@ -173,7 +173,6 @@ const {
   tagLang,
   tagSource,
   setTagFilter,
-  namePriority,
   modTextLang,
   serverRegion,
   serverPageSize,
@@ -193,11 +192,6 @@ const TAG_LANGS = [
 const TEXT_LANGS = [
   { key: "zh" as const, label: "中文", hint: "网页中文标题 / 简介（没有就回落原文）" },
   { key: "original" as const, label: "原文", hint: "接口返回的原始标题 / 简介" },
-];
-
-const NAME_PRIORITIES = [
-  { key: "original" as const, label: "原文优先", hint: "排序用插件里的原始名称" },
-  { key: "custom" as const, label: "自定义名称优先", hint: "排序用你改过的名字" },
 ];
 
 /** 标签来源：作者勾的工坊标签，还是按包里文件结构算出来的内容标签 */
@@ -2103,29 +2097,6 @@ async function onSyncToSteam() {
             <p class="note">
               两套标签一直都留着：切换会同时影响列表的标签列、筛选浮层和 MOD 详情里的「标签」；
               换过来不会「看不见原来那份」，随时可以再切回去。
-            </p>
-          </div>
-
-          <div class="field">
-            <label class="label">名称排序优先</label>
-            <div class="mode-list">
-              <button
-                v-for="item in NAME_PRIORITIES"
-                :key="item.key"
-                class="mode-btn"
-                :class="{ active: namePriority === item.key }"
-                :aria-pressed="namePriority === item.key"
-                @click="saveUiPrefs({ namePriority: item.key })"
-              >
-                <Icon name="pencil" :size="15" />
-                <strong>{{ item.label }}</strong>
-                <em>{{ item.hint }}</em>
-                <Icon v-if="namePriority === item.key" name="check" :size="13" class="mode-check" />
-              </button>
-            </div>
-            <p class="note">
-              下载到库的 MOD 默认显示原始名称，在列表里点铅笔图标可以改成自己的名字；
-              这一项只决定「按名称排序」时用哪个名字比较。MOD 库工具栏里也能随手切换。
             </p>
           </div>
 
