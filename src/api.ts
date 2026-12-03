@@ -446,6 +446,18 @@ function trace(level: "cmd" | "error", command: string, ms: number, detail = "")
   });
 }
 
+/**
+ * 把一条前端错误记进后端调试日志（调试模式关着时后端会直接忽略）。
+ *
+ * 用来接住那些「用户看不到反馈」的失败：全局 unhandledrejection、后台任务抛错之类。
+ * 不往界面上弹东西——调用方自己知道该不该提示。
+ */
+export function reportError(message: string) {
+  void invoke("debug_log", { level: "error", message }).catch(() => {
+    /* 日志窗口没开就算了 */
+  });
+}
+
 /** 成功时的附加信息：先是入参，再是返回值摘要，两段都可能为空 */
 function traceDetail(args: Record<string, unknown> | undefined, command: string, result: unknown) {
   return [briefArgs(args), briefResult(command, result)].filter(Boolean).join(" · ");

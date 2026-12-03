@@ -139,7 +139,10 @@ function fmtNum(value: number | null | undefined): string {
 }
 
 function openLink(url: string | null) {
-  if (url) void api.openUrl(url);
+  if (!url) return;
+  // 后端只放行 http/https：作者在简介里塞了别的协议（或链接被改写坏）时，
+  // 以前这里是个没人接的 Promise，点了没反应、也查不到原因
+  void api.openUrl(url).catch((err) => toast.error(toMessage(err)));
 }
 
 async function copyLink(url: string | null) {

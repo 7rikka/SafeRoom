@@ -1,5 +1,7 @@
 import { createApp } from "vue";
 import App from "./App.vue";
+import { reportError } from "./api";
+import { useToast } from "./composables/useToast";
 import { initAccent } from "./composables/useAccent";
 import { initMotion } from "./composables/useMotion";
 import { initPrefs } from "./composables/usePrefs";
@@ -85,6 +87,24 @@ app.config.errorHandler = (err, _instance, info) => {
   if (fatal) fatal("界面渲染出错了，请把这个窗口截图发给开发者。", detail);
   console.error("[saferoom] 渲染错误", err, info);
 };
+
+// 没人接的 Promise 拒绝：`void api.xxx()` 忘了 catch、后台任务里抛错，默认只会进
+// 控制台，用户在界面上看不到任何反馈。这条兜底至少让它进调试日志、并弹一条提示——
+// 沉默失败是最难排查的一类问题（点了没反应，反馈里也说不清是哪一步）。
+window.addEventListener("unhandledrejection", (event) => {
+  const reason = event.reason as { message?: unknown } | undefined;
+  const message =
+    typeof reason === "string"
+      ? reason
+      : typeof reason?.message === "string"
+        ? reason.message
+        : "未知错误";
+  console.error("[saferoom] 未处理的异步错误", event.reason);
+  reportError(`未处理的异步错误：${message}`);
+  if ((window as unknown as { __srMounted?: boolean }).__srMounted) {
+    useToast().error(message);
+  }
+});
 
 app.mount("#app");
 (window as unknown as { __srMounted?: boolean }).__srMounted = true;
