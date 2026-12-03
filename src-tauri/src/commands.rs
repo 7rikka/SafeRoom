@@ -1980,6 +1980,35 @@ pub async fn image_fetch(state: State<'_, AppState>, url: String) -> AppResult<S
     .map_err(|e| AppError::other(format!("取图任务异常: {e}")))?
 }
 
+/// 用系统默认程序打开一个 URL / 文件 / 文件夹（Windows 走 `ShellExecuteW`）。
+///
+/// **不要改回 `cmd /C start`**：cmd 会在 `&` `|` `^` 处拆分命令。链接来自工坊作者写的
+/// 简介（`<a href>` 是别人写的），路径来自用户自己的目录名（`A & B` 完全合法），
+/// 两者都能让「打开一个东西」变成「顺带执行一段命令」。
+/// `ShellExecuteW` 收的是完整字符串，不经过任何命令行解析。
+#[cfg(windows)]
+fn shell_open(target: &str) -> AppResult<()> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    // 带控制字符的字符串转 HSTRING 会截断，先挡掉
+    if target.chars().any(|c| c.is_control()) {
+        return Err(AppError::InvalidPath(target.to_string()));
+    }
+    let verb = HSTRING::from("open");
+    let file = HSTRING::from(target);
+    // 返回值 > 32 才算成功（沿用 Win16 时代的老约定）
+    let code = unsafe { ShellExecuteW(None, &verb, &file, None, None, SW_SHOWNORMAL) };
+    let raw = code.0 as isize;
+    if raw <= 32 {
+        return Err(AppError::other(format!(
+            "系统没能打开「{target}」（错误码 {raw}）"
+        )));
+    }
+    Ok(())
+}
+
 /// 用系统默认浏览器打开链接（工坊页面等）。只允许 http/https。
 #[tauri::command]
 pub fn url_open(url: String) -> AppResult<()> {
@@ -1990,13 +2019,7 @@ pub fn url_open(url: String) -> AppResult<()> {
 
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        Ok(())
+        shell_open(target)
     }
 
     #[cfg(target_os = "macos")]
@@ -2014,9 +2037,9 @@ pub fn url_open(url: String) -> AppResult<()> {
 
 /// 打开 Windows「设置 → 系统 → 开发者选项」页。
 ///
-/// 为什么不复用 `url_open`：那条只放 http/https —— 拼进 `cmd /C start` 的字符串
-/// 必须受限，而 `ms-settings:` 是 Windows 自己的设置协议，两回事。这里把目标
-/// 写死成一个页面、不收任何参数，前端也就没有「让它开任意协议」的能力。
+/// 不复用 `url_open`：那条只放行 http/https，而 `ms-settings:` 是 Windows 自己的
+/// 设置协议。这里把目标写死成一个页面、不收任何参数，前端也就没有「让它开任意
+/// 协议」的能力（走 `shell_open`，同样不经过命令行解析）。
 ///
 /// 开发者模式值得单独开个口子：开了之后普通账号（非管理员）也能建符号链接，
 /// 推送时不再一次次弹「用户账户控制」。这是我们最推荐用户打开的那个开关。
@@ -2024,15 +2047,7 @@ pub fn url_open(url: String) -> AppResult<()> {
 pub fn dev_mode_open() -> AppResult<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        // 第三个参数（空串）是 `start` 的窗口标题位；少了它，第一个带引号的参数
-        // 会被当成标题，URI 就没人执行了
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", "ms-settings:developers"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        Ok(())
+        shell_open("ms-settings:developers")
     }
     #[cfg(not(windows))]
     {
@@ -7648,13 +7663,8 @@ fn safe_stem(raw: &str) -> AppResult<String> {
 fn open_command(target: &str) -> AppResult<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-        Ok(())
+        // 同一个理由：文件夹名里带 `&` 很常见，走 cmd 会被拆成两条命令
+        shell_open(target)
     }
 
     #[cfg(target_os = "macos")]
