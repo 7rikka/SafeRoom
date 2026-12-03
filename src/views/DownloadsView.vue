@@ -9,7 +9,7 @@ import type { EgressMode } from "@/composables/useLibrary";
 import { useVerify } from "@/composables/useVerify";
 import { ask } from "@/composables/useConfirm";
 import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
-import { formatBytes, formatRelative, hueOf } from "@/utils";
+import { formatBytes, formatRelative, hueOf, scaledThumb } from "@/utils";
 import { isEveryStep, stepNames } from "@/verify-steps";
 
 const emit = defineEmits<{
@@ -1102,7 +1102,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
           :class="{ 'is-paused': task.status === 'paused' }"
         >
           <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
-            <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
+            <img v-if="task.thumb" :src="scaledThumb(task.thumb, 192)" :alt="task.title" />
             <span v-else class="thumb-fallback"><Icon name="vpk" :size="20" /></span>
             <span class="queue-no">#{{ queuePosition(task) }}</span>
           </div>
@@ -1301,7 +1301,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
           :class="task.status"
         >
           <div class="thumb" :style="{ '--hue': hueOf(task.title) }">
-            <img v-if="task.thumb" :src="task.thumb" :alt="task.title" />
+            <img v-if="task.thumb" :src="scaledThumb(task.thumb, 192)" :alt="task.title" />
             <span v-else class="thumb-fallback"><Icon name="vpk" :size="20" /></span>
             <span class="state-mark" :class="task.status">
               <Icon :name="task.status === 'done' ? 'check' : task.status === 'error' ? 'alert' : 'x'" :size="12" />

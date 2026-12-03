@@ -183,7 +183,7 @@ const {
 
 const TAG_LANGS = [
   { key: "zh" as const, label: "中文", hint: "工坊标签翻成中文（战役/对抗/贴图…）" },
-  { key: "en" as const, label: "原文", hint: "保持 Steam 上的英文原文" },
+  { key: "en" as const, label: "英文", hint: "保持 Steam 上的英文标签" },
 ];
 
 /**
@@ -2052,7 +2052,7 @@ async function onSyncToSteam() {
               <Icon name="filter" :size="16" />
               <h2>显示与筛选</h2>
             </div>
-            <span class="chip">{{ tagLang === "zh" ? "中文标签" : "原文标签" }}</span>
+            <span class="chip">{{ tagLang === "zh" ? "中文标签" : "英文标签" }}</span>
           </div>
 
           <div class="field">

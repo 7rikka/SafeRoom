@@ -2199,8 +2199,8 @@ function openInSteam(id: string) {
   gap: 6px;
 }
 
-/* 缩略图统一 16:9 的格子：封面是方图，让它跟着图自己撑高的话整条带子会被顶出一条，
-   卡片高度也跟着跳。所以格子固定、图片用 cover 裁（裁掉，不是拉扁——原图比例是对的）。 */
+/* 缩略图统一 16:9 的格子：截图大多是 1580×910 那种，固定格子不会让整条带子高低不齐，
+   图片用 cover 裁（裁掉一两像素，不是拉扁——原图比例是对的）。 */
 .gal-thumb {
   flex: 0 0 auto;
   position: relative;
@@ -2218,8 +2218,9 @@ function openInSteam(id: string) {
   transition: border-color 0.15s, transform 0.12s;
 }
 
-/* 图片铺满格子，比例交给 object-fit：
-   `cover` 居中裁掉多余部分（正方形封面 → 取中间一条），不会变形。
+/* 图片整张塞进格子，比例交给 object-fit：
+   截图/封面比例五花八门（1580×910、1080×1080、竖构图都有），用 `cover` 一定会砍掉一块，
+   所以统一 `contain`——格子尺寸一致、图整张可见，多出来的地方露出格子底色。
    用绝对定位而不是 `height: 100%`：格子是 `place-items: center` 的网格，
    百分比高度在网格项里会被当成 auto，图片会按自身比例撑出格子再被裁。 */
 .gal-thumb img {
@@ -2227,9 +2228,12 @@ function openInSteam(id: string) {
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
+
+/* 封面那张不再特殊处理：外框和后面几张一样是 96×54，图同样 contain 整张露出
+   （工坊封面多是 512×512 方图，contain 后左右留一点底色）。 */
 
 .gal-thumb:hover {
   border-color: var(--accent);

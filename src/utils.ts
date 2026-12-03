@@ -58,6 +58,21 @@ export function hueOf(text: string): number {
   return hash;
 }
 
+/**
+ * 工坊封面按框缩放。
+ *
+ * 工坊接口给的 preview_url 是原图（1024²、甚至几 MB 的动图），而列表里的封面
+ * 只有几十像素。Steam 图床认 `imw/imh + ima=fit&impolicy=Letterbox`：**不带**
+ * `letterbox=true` 时是「等比缩进框里」，输出尺寸自己跟着原图比例走，不补黑边。
+ * 非 Steam 图床的地址（本地缓存等）原样返回。
+ */
+export function scaledThumb(url: string | null | undefined, px: number): string {
+  if (!url) return "";
+  if (!/steamusercontent\.com\/ugc\//.test(url)) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}imw=${px}&imh=${px}&ima=fit&impolicy=Letterbox`;
+}
+
 export function basename(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || path;

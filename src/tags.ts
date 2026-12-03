@@ -347,6 +347,22 @@ export function translateTag(tag: string, lang: "zh" | "en"): string {
   return TAG_ZH[tag] ?? TAG_ZH[normalizeKey(tag)] ?? tag;
 }
 
+/**
+ * 工坊标签面板里的显示名覆盖（只影响筛选面板，不影响列表里的内容标签）。
+ *
+ * `Survivors` 在内容标签那套里译作「角色」（它是一个分类名），但在工坊自己的
+ * 分组里，它是「幸存者」这一栏的总标签，和同组的 Bill / Zoey 并列着写成「角色」
+ * 反而看不懂。面板里按分组名显示，分组标题和总标签才是一回事。
+ */
+const WORKSHOP_TAG_LABEL: Record<string, string> = {
+  Survivors: "幸存者",
+};
+
+/** 工坊标签面板里那一行文字：先查面板专用覆盖，其余走通用翻译 */
+export function workshopTagLabel(tag: string): string {
+  return WORKSHOP_TAG_LABEL[tag] ?? translateTag(tag, "zh");
+}
+
 export function translateTags(tags: string[], lang: "zh" | "en"): string[] {
   const seen = new Set<string>();
   const out: string[] = [];

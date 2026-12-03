@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useFavorites } from "@/composables/useFavorites";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
-import { translateTag, translateTags, WORKSHOP_TAG_GROUPS, WORKSHOP_TAGS } from "@/tags";
+import { translateTags, workshopTagLabel, WORKSHOP_TAG_GROUPS, WORKSHOP_TAGS } from "@/tags";
+import { motionAllowed } from "@/composables/useMotion";
+import { tagPanelOpen } from "@/composables/useTagPanel";
 import type { BrowseItem } from "@/types";
 import { REQUEST_MODE_OWN_KEY } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
@@ -83,6 +85,11 @@ const scrolling = ref(false);
 let scrollIdle: ReturnType<typeof setTimeout> | undefined;
 let resizeObserver: ResizeObserver | undefined;
 
+/** 封面框实测宽度（CSS px）：封面要多少像素的图由它 × 设备像素比决定 */
+const coverW = ref(0);
+/** 设备像素比单独存一份：窗口拖到另一块屏时 dpr 会变，封面要按新 dpr 重新取图 */
+const dpr = ref(window.devicePixelRatio || 1);
+
 const sort = ref("recent_updated");
 const filetype = ref(0);
 /** 输入框里的字（还没提交） */
@@ -94,8 +101,38 @@ const matchAll = ref(false);
 const excludedTags = ref<string[]>([]);
 /** Steam 只在 trend(query_type=3) 下认这个开关，且有搜索词时会被忽略 */
 const recentVotes = ref(false);
-/** 标签面板默认展开；收起后只显示当前生效的要求 / 排除标签 */
-const showAllTags = ref(true);
+/**
+ * 标签面板默认收起；展开状态放在模块作用域（`useTagPanel`），切页回来还是上次的
+ * 样子，但不落盘——软件退出后重新打开回到收起。
+ */
+const showAllTags = tagPanelOpen;
+
+/** 面板容器：展开 / 收起要在两个 `auto` 高度之间过渡，只能量完再补间 */
+const tagBox = ref<HTMLElement | null>(null);
+
+/**
+ * 展开 / 收起标签面板，带高度过渡。
+ *
+ * 两块内容不一样（展开是完整分组面板，收起是已选标签条），CSS 没法在 `auto`
+ * 之间过渡，所以量一次前后高度用 WAAPI 补间；动画结束元素回到 `auto`，
+ * 不留固定高度，窗口缩放后也不会卡在旧尺寸。系统要求减少动态效果时直接切。
+ */
+async function setTagPanel(open: boolean) {
+  if (showAllTags.value === open) return;
+  const el = tagBox.value;
+  const from = el?.getBoundingClientRect().height ?? 0;
+  showAllTags.value = open;
+  await nextTick();
+  const to = el?.getBoundingClientRect().height ?? 0;
+  if (!el || !motionAllowed() || from < 1 || Math.abs(to - from) < 1) return;
+  el.animate(
+    [
+      { height: `${from}px`, overflow: "hidden" },
+      { height: `${to}px`, overflow: "hidden" },
+    ],
+    { duration: 220, easing: "cubic-bezier(.2,.7,.2,1)" },
+  );
+}
 
 function isRequired(tag: string) {
   return tags.value.includes(tag);
@@ -194,6 +231,22 @@ const gridStyle = computed(() => ({
 }));
 
 /**
+ * 只算封面框宽度，不依赖卡片已渲染。
+ *
+ * 封面要多少像素的图取决于它，而卡片第一次渲染就得拿定主意——等网格量完再改，
+ * 同一张封面会先按兜底尺寸下一遍、再按真实尺寸下一遍。
+ */
+function measureCoverWidth() {
+  const results = resultsEl.value;
+  if (!results) return;
+  const inner = results.clientWidth - 6;
+  if (inner <= 0) return;
+  const cols = Math.max(1, Math.floor((inner + GAP) / (MIN_COL + GAP)));
+  coverW.value = (inner - GAP * (cols - 1)) / cols;
+  dpr.value = window.devicePixelRatio || 1;
+}
+
+/**
  * 容器尺寸变化（窗口缩放、字号切换）时重算列数和行高。
  *
  * 顺序很关键：列数一变，卡片宽度跟着变，卡片高度（封面是 16:9）也就变了。
@@ -202,6 +255,7 @@ const gridStyle = computed(() => ({
  * 虚拟窗口都按 900 算，滚到中后段就整屏空白。所以改完列数必须等一帧再量。
  */
 async function measureGrid() {
+  measureCoverWidth();
   const results = resultsEl.value;
   const grid = gridEl.value;
   if (!results || !grid) return;
@@ -321,6 +375,7 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => measureGrid());
     resizeObserver.observe(resultsEl.value);
   }
+  measureCoverWidth();
   void load(1);
   // 星标要点亮得先知道哪些已经收过：这里顺手读一次（内部只读一次盘）
   void favorites.load();
@@ -449,10 +504,19 @@ function tagLabel(tag: string) {
   return translateTags([tag], tagLang.value)[0] ?? tag;
 }
 
-/** 筛选面板里固定显示中文，原文放 title；没翻译的标签不重复写两遍 */
+/**
+ * 筛选面板里那一行字：跟设置里的「标签语言」走。
+ *
+ * 中文模式下 `Survivors` 显示成「幸存者」（它在这个分组里就是总标签），
+ * 原文模式就照 Steam 原样，一个汉字都不混进去。
+ */
+function panelTagLabel(tag: string) {
+  return tagLang.value === "en" ? tag : workshopTagLabel(tag);
+}
+
+/** 筛选面板里按钮的提示：只说动作和标签本身，不再把另一种语言的原文也塞进来 */
 function tagAction(verb: string, tag: string) {
-  const zh = translateTag(tag, "zh");
-  return zh === tag ? `${verb} ${tag}` : `${verb} ${zh}（${tag}）`;
+  return `${verb} ${panelTagLabel(tag)}`;
 }
 
 /** 订阅数太长了：12.3 万比 123456 好读，卡片上也没空间 */
@@ -490,6 +554,92 @@ function isSquare(id: string) {
 /** 塞进 CSS 变量当 url("…") 用，先转义引号和反斜杠，免得样式值被截断 */
 function cssUrl(url: string) {
   return `url("${url.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")`;
+}
+
+/* ---------------- 封面取图尺寸 ----------------
+ * 工坊给的 preview_url 是原图：1024² 的 PNG、甚至几 MB 的动图，而卡片上只占 275×155。
+ * Steam 图床认 imw / imh + ima=fit&impolicy=Letterbox 这套参数（**不带** letterbox=true
+ * 时是「等比缩进框里」，输出尺寸自己跟着比例走，不补黑边），所以请求像素直接按
+ * 封面框实测尺寸 × dpr 算：窗口拉大、列数变多时档位自动跟着变。
+ */
+const COVER_STEPS = [128, 160, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768];
+/** 向上取档：窗口拖一两个像素不该换一组 URL 把整屏封面重下一遍 */
+function snapCoverPx(px: number) {
+  for (const step of COVER_STEPS) if (px <= step) return step;
+  return COVER_STEPS[COVER_STEPS.length - 1];
+}
+/** 向下取档：动图那档宁小勿大（往大要只会把字节堆上去，画质并不会更好） */
+function snapCoverPxDown(px: number) {
+  let pick = COVER_STEPS[0];
+  for (const step of COVER_STEPS) if (step <= px) pick = step;
+  return pick;
+}
+
+/** 一次请求的框：宽按实测，高按 16:9（方图会缩成正方，不补边也不裁） */
+const coverBox = computed(() => {
+  const w = snapCoverPx(Math.round((coverW.value || 268) * dpr.value));
+  return { w, h: Math.max(2, Math.round((w * 9) / 16)) };
+});
+
+/** 动图压一档：Steam 对 GIF 只缩尺寸、不降帧，按框的 45% 要能把字节砍到三分之一 */
+const GIF_BOX_SCALE = 0.45;
+
+/** 封面是静态图还是动图（HEAD 探到的），决定走哪个档位 */
+const coverKind = reactive<Record<string, "gif" | "static">>({});
+/** 图床不认参数时的退路：这张已经退回原图了，别再拼参数 */
+const rawCovers = reactive<Record<string, boolean>>({});
+const kindProbing = new Set<string>();
+
+function coverSrc(item: BrowseItem, kind: "gif" | "static" | undefined = coverKind[item.id]) {
+  const raw = item.previewUrl;
+  if (!raw) return "";
+  // 只有 Steam 图床认这套参数，别的地址（本地缓存等）原样用
+  if (rawCovers[item.id] || !/steamusercontent\.com\/ugc\//.test(raw)) return raw;
+  const scaled = kind === "gif" ? snapCoverPxDown(coverBox.value.w * GIF_BOX_SCALE) : coverBox.value.w;
+  const h = Math.max(2, Math.round((scaled * 9) / 16));
+  return `${raw}?imw=${scaled}&imh=${h}&ima=fit&impolicy=Letterbox`;
+}
+
+/**
+ * 封面是不是动图只能问一次 CDN：图床对 GIF 也照缩尺寸，但「按框要」会把几百 KB 的
+ * 动图放大重编码（字节更大还更糊），所以先 HEAD 看 content-type，是动图就用小一档。
+ * HEAD 只回响应头，几百字节，而且按 URL 走 HTTP 缓存，滚动回头不会重探。
+ */
+async function probeCoverKinds(list: BrowseItem[]) {
+  for (const item of list) {
+    const id = item.id;
+    if (!item.previewUrl || coverKind[id] || kindProbing.has(id)) continue;
+    kindProbing.add(id);
+    try {
+      const res = await fetch(coverSrc(item, "static"), { method: "HEAD" });
+      const type = res.headers.get("content-type") ?? "";
+      coverKind[id] = /gif/i.test(type) ? "gif" : "static";
+    } catch {
+      // 探不到就当静态图：宁可清晰，也别因为一次 HEAD 失败把封面降成糊图
+      coverKind[id] = "static";
+    } finally {
+      kindProbing.delete(id);
+    }
+  }
+}
+
+/** 只探当前可见的那几张：一页 100 条全探一遍没必要，滚到哪儿探到哪儿 */
+watch(visibleItems, (list) => void probeCoverKinds(list), { immediate: true });
+
+/**
+ * 图床不认参数（4xx）时退回原图，别让整张封面直接变成字母占位。
+ *
+ * 注意这里要挡一下「换地址」的情况：窗口缩放会让档位变化、`src` 被换掉，浏览器
+ * 把上一个没下完的请求 abort 掉也会触发 error——那不是真失败，地址已经换人了。
+ */
+function onCoverError(e: Event, item: BrowseItem) {
+  const img = e.target as HTMLImageElement;
+  if (img.getAttribute("src") !== coverSrc(item)) return;
+  if (!rawCovers[item.id] && item.previewUrl && /steamusercontent\.com\/ugc\//.test(item.previewUrl)) {
+    rawCovers[item.id] = true;
+    return;
+  }
+  markBroken(item.id);
 }
 
 /* ---------------- 下载 ---------------- */
@@ -574,9 +724,12 @@ async function download(item: BrowseItem) {
       </div>
     </div>
 
-    <!-- 标签筛选：展开时是完整的 Steam 风格分组面板，分类与标签显示中文，悬停看原文 -->
-
-    <div v-if="showAllTags" class="tag-panel card">
+    <!--
+      标签筛选：展开时是完整的 Steam 风格分组面板，分类与标签跟着「标签语言」设置走
+      （中文 / 英文），不再用悬浮提示补另一种语言。外层 `tagBox` 只用于量高度。
+    -->
+    <div ref="tagBox" class="tag-disclosure">
+      <div v-if="showAllTags" class="tag-panel card">
       <div class="panel-head">
         <span class="filter-label">标签筛选 · {{ WORKSHOP_TAGS.length }} 个</span>
         <span class="panel-hint">＋ 要求 · − 排除，两边各最多 {{ MAX_TAGS }} 个</span>
@@ -585,22 +738,22 @@ async function download(item: BrowseItem) {
           全部命中
         </label>
         <div class="panel-actions">
-          <button v-if="tags.length" class="tag-chip reset" @click="tags = []">清空要求</button>
+          <button v-if="tags.length" class="tag-chip reset" @click="tags = []">清除筛选</button>
           <button v-if="excludedTags.length" class="tag-chip reset" @click="excludedTags = []">
-            清空排除
+            清除排除
           </button>
-          <button class="tag-chip" @click="showAllTags = false">收起</button>
+          <button class="tag-chip" @click="setTagPanel(false)">收起</button>
         </div>
       </div>
       <div class="tag-columns">
         <div v-for="group in WORKSHOP_TAG_GROUPS" :key="group.en" class="tag-column">
-          <div class="column-title" :title="group.en">{{ group.label }}</div>
+          <!-- 分组标题也跟着标签语言走：原文模式整块都是英文，中文模式才是「幸存者」 -->
+          <div class="column-title">{{ tagLang === "en" ? group.en : group.label }}</div>
           <div
             v-for="tag in group.tags"
             :key="tag"
             class="tag-row"
             :class="{ required: isRequired(tag), excluded: isExcluded(tag) }"
-            :title="tag"
           >
             <button
               class="tag-op plus"
@@ -618,7 +771,7 @@ async function download(item: BrowseItem) {
             >
               −
             </button>
-            <span class="tag-name">{{ translateTag(tag, "zh") }}</span>
+            <span class="tag-name">{{ panelTagLabel(tag) }}</span>
           </div>
         </div>
       </div>
@@ -635,7 +788,7 @@ async function download(item: BrowseItem) {
           :title="tagAction('移除', tag)"
           @click="toggleTag(tag)"
         >
-          {{ translateTag(tag, "zh") }} <span class="x">×</span>
+          {{ panelTagLabel(tag) }} <span class="x">×</span>
         </button>
         <span v-if="!tags.length" class="empty-hint">未选</span>
       </div>
@@ -648,7 +801,7 @@ async function download(item: BrowseItem) {
           :title="tagAction('移除', tag)"
           @click="toggleExcluded(tag)"
         >
-          {{ translateTag(tag, "zh") }} <span class="x">×</span>
+          {{ panelTagLabel(tag) }} <span class="x">×</span>
         </button>
         <span v-if="!excludedTags.length" class="empty-hint">未选</span>
       </div>
@@ -656,7 +809,8 @@ async function download(item: BrowseItem) {
         <input v-model="matchAll" type="checkbox" />
         全部命中
       </label>
-      <button class="tag-chip expand" @click="showAllTags = true">展开标签筛选 ▾</button>
+      <button class="tag-chip expand" @click="setTagPanel(true)">展开标签筛选 ▾</button>
+      </div>
     </div>
 
     <!-- 统计行固定在卡片区上方：放进 .results 会跟着卡片滚走，还会被第一行卡片顶掉 -->
@@ -733,16 +887,21 @@ async function download(item: BrowseItem) {
               v-if="item.previewUrl && !isBroken(item.id)"
               class="cover-frame"
               :class="{ square: isSquare(item.id) }"
-              :style="{ '--cover-url': cssUrl(item.previewUrl) }"
+              :style="{ '--cover-url': cssUrl(coverSrc(item)) }"
             >
+              <!-- 先由 HEAD 探明是静态图还是动图，再决定要不要下、下多大：
+                   蒙一下先下，动图会白白多下一份几百 KB 的原尺寸。
+                   `coverW` 同理——封面框还没量出来就先别定地址，否则量完一换档，
+                   同一张图要下两遍（前一遍还是被 abort 掉的半截） -->
               <img
+                v-if="coverKind[item.id] && coverW"
                 class="cover"
-                :src="item.previewUrl"
+                :src="coverSrc(item)"
                 alt=""
                 loading="lazy"
                 decoding="async"
                 @load="onCoverLoad($event, item.id)"
-                @error="markBroken(item.id)"
+                @error="onCoverError($event, item)"
               />
             </div>
             <div v-else class="cover cover-fallback" :style="coverStyle(item)">
@@ -1023,14 +1182,21 @@ async function download(item: BrowseItem) {
 }
 
 /* 50 个标签按大类分组，要求 / 排除共用一份 */
+/* 展开 / 收起的外壳：只用来量高度，但要替里面那张卡占住原来的 flex 位置，
+   否则父级纵向 flex 空间紧张时会把面板压扁（卡自己写的是 flex: 0 0 auto） */
+.tag-disclosure {
+  flex: 0 0 auto;
+}
+
 .tag-panel {
   flex: 0 0 auto;
-  padding: 12px 14px;
+  padding: 10px 12px;
+  /* 6 列排一行时总高约 290px，340 只是极窄窗口折行时的兜底，正常不会出滚动条 */
   max-height: 340px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .panel-head {
@@ -1102,10 +1268,17 @@ async function download(item: BrowseItem) {
 }
 
 /* 每个大类一列，和 Steam 工坊的标签面板一样；窄窗口自动少几列 */
+/*
+ * 6 个分组尽量排成一横排，不要折成两行再把面板顶出纵向滚动条。
+ * 每列真正占的宽度只有「两个按钮 + 标签名」（约 114px），原先写 200px 是在白送
+ * 空隙：内容区只有 878px 时只排得下 4 列，剩下两组被挤到第二行，高度立刻超。
+ * 126px 是「普通感染者 / 榴弹发射器 / Realism Versus」这类最长标签仍放得下的下限，
+ * 6 列 + 5 道 12px 的缝 = 816px，窗口在 960 以上时都能排成一行。
+ */
 .tag-columns {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 8px 18px;
+  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
+  gap: 6px 12px;
   align-items: start;
 }
 
@@ -1114,20 +1287,21 @@ async function download(item: BrowseItem) {
 }
 
 .column-title {
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--text-2);
-  margin-bottom: 5px;
+  margin-bottom: 3px;
 }
 
 .tag-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  min-height: 26px;
-  padding: 1px 4px;
+  gap: 4px;
+  /* 行高只留按钮高度：26px 一行时 10 行就要 260px，面板必然溢出 */
+  min-height: 22px;
+  padding: 0 2px;
   border-radius: 5px;
   color: var(--text-2);
   font-size: 12.5px;
@@ -1153,14 +1327,14 @@ async function download(item: BrowseItem) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 20px;
+  height: 20px;
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--panel-2);
   color: var(--text-2);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1;
   cursor: pointer;
 }
@@ -1452,14 +1626,25 @@ async function download(item: BrowseItem) {
   gap: 3px;
 }
 
-/* 标签固定一行（chip 自身 22px）：折成两行会让这张卡片比同排高一截 */
+/*
+ * 标签固定只占一行（chip 自身 22px）：折成两行会让这张卡片比同排高一截。
+ *
+ * 但 `nowrap` 会连带让三个长标签被压扁：chip 默认 `flex-shrink:1`，宽度不够时
+ * 它自己缩窄，里面的字就在 chip 内折行——「坦克」变成「坦 / 克」、「普通感染者」
+ * 变成「普通感染 / 者」。所以让 chip 完全不参与压缩，排不下的整颗换到第二行，
+ * 由 22px 的固定高度裁掉；裁掉的是完整一颗，不会再出现断字。
+ */
 .tags-row {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 4px;
-  min-height: 22px;
   height: 22px;
   overflow: hidden;
+}
+
+.tags-row .chip {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 .actions {

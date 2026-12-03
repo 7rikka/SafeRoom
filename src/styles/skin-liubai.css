@@ -17,11 +17,17 @@
   color-scheme: light;
 
   /* 背景层 */
-  --bg: #f2f4f7;
+  /*
+   * 底色别再往下压：卡片、侧栏都是纯白，内容区 26px 的 padding、卡片之间 12px 的
+   * 缝里露出来的就是这层背景。底色一暗，那些缝就成了一圈「只有下沿和两侧、方向
+   * 还不对」的灰边，看着像卡片投了脏阴影。压到只比白低两三阶，缝隙才像「留白」，
+   * 而不是阴影。
+   */
+  --bg: #f7f8fa;
   --bg-layer:
-    radial-gradient(900px 520px at 10% -12%, rgba(198, 47, 36, 0.06), transparent 68%),
-    radial-gradient(820px 520px at 100% -6%, rgba(66, 102, 160, 0.07), transparent 64%),
-    linear-gradient(180deg, #fbfcfd 0%, #eef1f5 100%);
+    radial-gradient(900px 520px at 10% -12%, rgba(198, 47, 36, 0.035), transparent 68%),
+    radial-gradient(820px 520px at 100% -6%, rgba(66, 102, 160, 0.04), transparent 64%),
+    linear-gradient(180deg, #fcfdfe 0%, #f5f7fa 100%);
   --panel: #ffffff;
   --panel-2: #f7f8fa;
   --panel-3: #ebedf2;
