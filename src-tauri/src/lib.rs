@@ -94,6 +94,10 @@ pub fn run() {
 }
 
 pub fn run_with(initial: Option<String>) {
+    // WebView2 的 profile 目录必须在建窗口之前定下来（见 portable::prepare 的说明）
+    let context = tauri::generate_context!();
+    portable::prepare(context.config().identifier.as_str());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -435,6 +439,6 @@ pub fn run_with(initial: Option<String>) {
             commands::page_motion_set,
             commands::app_info,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("启动 Tauri 应用失败");
 }

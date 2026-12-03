@@ -12,8 +12,8 @@
  * 否则窗口里还是旧资源。因此这里统一走 `tauri build --debug --no-bundle`（会先跑 npm run build）。
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 
@@ -81,13 +81,76 @@ function killRunning() {
   if (res.status === 0) console.log("[run-app] 已关闭上一个实例");
 }
 
+/**
+ * 顺手收掉上一轮留下的 WebView2 进程，并等它把用户数据目录放开。
+ *
+ * 强制结束 SafeRoom.exe 时，它拉起来的 msedgewebview2 不一定会跟着退：这些
+ * 孤儿进程还占着 `%LOCALAPPDATA%\<标识>\EBWebView` 这个用户数据目录，下一次
+ * 启动就会卡在「WebView2 建出来了但页面永远空白」——现象是窗口全白、渲染进程
+ * CPU 为 0、DevTools 连上也拿不到任何返回，非常像程序写坏了，其实只是目录被锁。
+ *
+ * 就算进程已经退出，profile 里的锁也要过一会儿才真正释放，所以杀完必须等一下；
+ * 以前是「杀掉旧实例 → 立刻拉起新实例」，十次里有几次就撞在这个窗口上。
+ *
+ * 只杀命令行里带本应用标识的那些：同一台机器上 Clash、系统搜索也在用 WebView2，
+ * 不能按进程名一刀切。
+ */
+async function killOrphanWebviews() {
+  if (!isWin) return;
+  const script =
+    "$p = Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | " +
+    "Where-Object { $_.CommandLine -match 'com\\.saferoom\\.app' }; " +
+    "$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }; " +
+    "$p.Count";
+  let tries = 0;
+  for (;;) {
+    const res = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      encoding: "utf8",
+    });
+    const left = Number((res.stdout ?? "").trim().split(/\s+/).pop() || 0);
+    if (left > 0) console.log(`[run-app] 清理残留 WebView2：${left} 个`);
+    if (!left || tries >= 10) break;
+    tries += 1;
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (tries > 0) console.log("[run-app] 等 WebView2 释放用户数据目录");
+}
+
 killRunning();
+await killOrphanWebviews();
+
+/** 调试端口：编译前就要知道 —— 主窗口配置里的 `additionalBrowserArgs` 会盖掉
+ *  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`，只设环境变量是打不开端口的 */
+const cdp = argOf("cdp");
+const cdpPort = cdp || "9223";
+
+/**
+ * 造一份带调试端口的 tauri 配置。
+ *
+ * 只覆盖 `app.windows`，其余字段沿用原配置；窗口整份复制再往参数尾巴上补
+ * `--remote-debugging-port`，避免和 `--no-sandbox` 那串既有参数打架。
+ * 文件放系统临时目录，不落进仓库。
+ */
+function cdpConfigPath() {
+  const src = join(root, "src-tauri", "tauri.conf.json");
+  const conf = JSON.parse(readFileSync(src, "utf8"));
+  const windows = (conf.app?.windows ?? []).map((w) => {
+    const args = w.additionalBrowserArgs ?? "";
+    if (w.label !== "main" || args.includes("remote-debugging-port")) return w;
+    return { ...w, additionalBrowserArgs: `${args} --remote-debugging-port=${cdpPort}`.trim() };
+  });
+  const out = join(tmpdir(), `saferoom-cdp-${cdpPort}.json`);
+  writeFileSync(out, JSON.stringify({ app: { windows } }, null, 2), "utf8");
+  return out;
+}
 
 if (!has("no-build")) {
   // 用 tauri build --debug：它把 dist 内嵌进二进制。
   // 注意不能用裸 cargo build —— debug 二进制会去连 devUrl(1420)，dev server 没起就是空白页。
   // beforeBuildCommand 已配置为 `npm run build`（vue-tsc + vite build），所以这里是完整校验。
-  run(npxCmd, ["tauri", "build", "--debug", "--no-bundle"]);
+  const buildArgs = ["tauri", "build", "--debug", "--no-bundle"];
+  if (cdp !== undefined) buildArgs.push("--config", cdpConfigPath());
+  run(npxCmd, buildArgs);
 
   // 软链接子程序是独立的 bin（src/bin/link.rs），tauri 只保证主程序，
   // 这里补编译一次，免得软链接模式因为找不到它而静默退回复制。
@@ -102,9 +165,10 @@ if (!existsSync(exe)) {
 const game = argOf("game");
 if (game) env.L4D2_DIR = game;
 
-const cdp = argOf("cdp");
 if (cdp !== undefined) {
-  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${cdp || "9223"}`;
+  // 兜底：万一配置里的参数没带上（例如 --no-build 复用旧二进制），环境变量还能生效。
+  // 正常情况下端口已经写进二进制了，这一行不改变行为。
+  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${cdpPort}`;
 }
 
 const wait = has("wait");

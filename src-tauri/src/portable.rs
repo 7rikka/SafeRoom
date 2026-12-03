@@ -37,15 +37,36 @@ pub fn config_dir(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// 把 WebView2 的用户数据目录指到 `data\webview`。
+/// 把 WebView2 的用户数据目录指到 `webview` 子目录，必须在建窗口**之前**调。
 ///
-/// 必须在 Tauri 建窗口**之前**调：WebView2 一旦起来，profile 已经建在
-/// `%LOCALAPPDATA%` 下了，之后改环境变量不生效。所以放在 `main()` 第一行。
-/// （顺带解决了一个老毛病：强制结束进程后 localStorage 会整份丢——那是
-/// 共享 profile 的锁没干净地放掉，便携版自己一份目录，互不干扰。）
-pub fn prepare() {
-    let Some(root) = root() else { return };
-    let dir = root.join("data").join("webview");
+/// WebView2 一旦起来 profile 就定死了，之后改环境变量不生效，所以从 `run_with()`
+/// 一进来就调用。两个位置：
+///   - 便携模式：`<exe 目录>\data\webview`，跟着文件夹走；
+///   - 安装版：`%APPDATA%\<标识>\webview`，和 settings.json 同一层。
+///
+/// 安装版不用 WebView2 默认的 `%LOCALAPPDATA%\<标识>\EBWebView`：那台机器上这个
+/// 默认目录会把启动拖到一两分钟甚至直接白屏（窗口建出来了，渲染进程 CPU 为 0、
+/// 页面永远是空的），换到 `%APPDATA%` 下同一份二进制 1 秒内就能开。表现上和程序
+/// 写坏了没区别，实际是 profile 目录被外部（杀软实时扫描）拖死。
+///
+/// 顺带解决一个老毛病：强制结束进程后 localStorage 会整份丢——那时是共享 profile
+/// 的锁没干净地放掉；现在每个模式各有一份独立目录，互不干扰。
+pub fn prepare(identifier: &str) {
+    // 外部显式指定时优先（调试、CI 用临时目录都靠这个）
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_some() {
+        return;
+    }
+
+    let dir = match root() {
+        Some(root) => root.join("data").join("webview"),
+        None => {
+            let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
+                return;
+            };
+            base.join(identifier).join("webview")
+        }
+    };
+
     if std::fs::create_dir_all(&dir).is_ok() {
         std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir);
     }
