@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
+import { imageDataOf } from "@/utils";
 
 const props = defineProps<{
   /** 已抽出的帧，每项是 width×height 的 RGBA */
@@ -42,7 +43,7 @@ function buildThumbs(frames: Uint8ClampedArray[]) {
     const src = document.createElement("canvas");
     src.width = props.width;
     src.height = props.height;
-    src.getContext("2d")?.putImageData(new ImageData(px, props.width, props.height), 0, 0);
+    src.getContext("2d")?.putImageData(imageDataOf(px, props.width, props.height), 0, 0);
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(src, 0, 0, THUMB, THUMB);
     out.push(cv.toDataURL("image/jpeg", 0.82));

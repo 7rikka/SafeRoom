@@ -27,17 +27,17 @@ path = "src/bin/link.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-dialog = "2"
-serde = { version = "1", features = ["derive"] }
+tauri = { version = "2.13", features = ["tray-icon"] }
+tauri-plugin-dialog = "2.9"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
-base64 = "0.22"
-ureq = { version = "2", features = ["json", "socks-proxy"] }
+thiserror = "2.0.21"
+base64 = "0.23"
+ureq = { version = "3", features = ["json", "socks-proxy"] }
 # 删除 MOD 走系统回收站，保证可恢复
-trash = "5"
+trash = "5.4"
 # 配置备份包：把几份 JSON 打成 zip / 再解开还原（deflate 让包小一半）
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # 拖入压缩包导入：7z 用纯 Rust 实现；rar 走系统自带的 bsdtar（libarchive），
 # 不绑定 RARLAB 的 UnRAR，也不用带一份闭源 DLL 进安装包。
 sevenz-rust = { version = "0.6", default-features = false }
@@ -50,7 +50,10 @@ sha2 = "0.10"
 sevenz-rust = { version = "0.6", features = ["compress"] }
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52"
+winreg = "0.56"
+# 版本必须跟着 tauri 走（2.13 用 0.62）：HWND/HWND 这类句柄是和 tao/wry 交界处
+# 直接传的类型，自己升到 0.101 会在 `ShowWindow(hwnd)` 这种地方变成两个 crate 的
+# HWND 不相等（E0308），而且依赖树里会同时躺着两份 windows。
 # 桌面提醒要自己调 ShowWindow(SW_SHOWNOACTIVATE)：
 # tao 的 show() 用的是 SW_SHOW，会把系统焦点抢过来，正在浏览器里打字会被打断
 windows = { version = "0.62", features = [

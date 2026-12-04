@@ -328,7 +328,10 @@ fn extract_zip(
         if entry.is_dir() || entry.encrypted() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map(|n| n.to_string())
+            .map_err(|e| AppError::other(format!("ZIP 条目名读不出来：{e}")))?;
         let declared = entry.size();
         accept(out, session, &name, &mut entry, archive_size, declared)?;
     }

@@ -71,7 +71,9 @@ async function pipeThroughBytes(
   bytes: Uint8Array,
   stream: TransformStream<Uint8Array, Uint8Array>,
 ): Promise<Uint8Array> {
-  const piped = new Blob([bytes]).stream().pipeThrough(stream);
+  // Blob 的签名要求「ArrayBuffer 背书」的视图，这里解压出来的字节是从
+  // CompressionStream 拿的普通 Uint8Array，断言即可，不复制。
+  const piped = new Blob([bytes as Uint8Array<ArrayBuffer>]).stream().pipeThrough(stream);
   return new Uint8Array(await new Response(piped).arrayBuffer());
 }
 

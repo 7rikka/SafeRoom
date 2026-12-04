@@ -33,7 +33,7 @@ import type {
   VpkTreeNode,
   VtfSource,
 } from "@/types";
-import { copyText, formatBytes, formatCrc, formatDuration } from "@/utils";
+import { copyText, formatBytes, formatCrc, formatDuration, imageDataOf } from "@/utils";
 
 const toast = useToast();
 const { libraries, activeId, refresh, settings, saveUiPrefs } = useLibrary();
@@ -493,7 +493,7 @@ function thumbFromFrames(frames: Uint8ClampedArray[], w: number, h: number): str
   full.height = h;
   const fctx = full.getContext("2d");
   if (!fctx) return "";
-  fctx.putImageData(new ImageData(frames[0], w, h), 0, 0);
+  fctx.putImageData(imageDataOf(frames[0], w, h), 0, 0);
   const k = Math.min(1, 48 / Math.max(w, h));
   const t = document.createElement("canvas");
   t.width = Math.max(1, Math.round(w * k));
@@ -513,7 +513,7 @@ function putFrame(data: Uint8ClampedArray) {
   canvas.height = h;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return;
-  ctx.putImageData(new ImageData(data, w, h), 0, 0);
+  ctx.putImageData(imageDataOf(data, w, h), 0, 0);
 }
 
 /** canvas → dataURL，无图时清空，让占位提示露出来 */
@@ -537,7 +537,7 @@ async function renderPreview() {
   // 动图：帧已经在手，直接贴第一帧（重新抽帧由 extractAnimatedFrames 负责）
   if (item?.animated && item.frames.length) {
     if (item.frames[0].length === w * h * 4) {
-      ctx.putImageData(new ImageData(item.frames[0], w, h), 0, 0);
+      ctx.putImageData(imageDataOf(item.frames[0], w, h), 0, 0);
       syncPreviewUrl();
       return;
     }
@@ -2068,7 +2068,7 @@ watch(
     if (canvas.width !== SPRAY.width) canvas.width = SPRAY.width;
     if (canvas.height !== SPRAY.height) canvas.height = SPRAY.height;
     canvas.getContext("2d", { willReadFrequently: true })?.putImageData(
-      new ImageData(first, SPRAY.width, SPRAY.height),
+      imageDataOf(first, SPRAY.width, SPRAY.height),
       0,
       0,
     );

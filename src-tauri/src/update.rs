@@ -163,10 +163,12 @@ pub fn check(url: &str, channel: &str, proxy: Option<&str>, current: &str) -> Ap
         .get(url)
         .call()
         .map_err(|err| match err {
-            ureq::Error::Status(404, _) => {
+            ureq::Error::StatusCode(404) => {
                 AppError::other("更新地址上没有 latest.json（404）：检查「设置 → 更新」里的地址")
             }
-            ureq::Error::Status(code, _) => AppError::other(format!("更新服务器返回 HTTP {code}")),
+            ureq::Error::StatusCode(code) => {
+                AppError::other(format!("更新服务器返回 HTTP {code}"))
+            }
             other => AppError::other(format!("连不上更新服务器：{other}")),
         })?;
     let text = crate::netstat::try_read_text(response, crate::netstat::NetKind::Update)
@@ -252,8 +254,7 @@ pub fn download(
         .get(url)
         .call()
         .map_err(|err| AppError::other(format!("下载安装包失败：{err}")))?;
-    let total = response
-        .header("content-length")
+    let total = crate::netstat::header_str(&response, "content-length")
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0);
     if total > MAX_DOWNLOAD_BYTES {
@@ -262,7 +263,7 @@ pub fn download(
 
     crate::netstat::count(crate::netstat::NetKind::Update);
     let mut reader = crate::netstat::Counting::new(
-        response.into_reader(),
+        response.into_body().into_reader(),
         crate::netstat::NetKind::Update,
     );
     let mut file = std::fs::File::create(&target)?;
@@ -316,10 +317,10 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        // 安装包几十兆，走代理可能很慢，给足 10 分钟
-        .timeout(Duration::from_secs(600))
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(6)))
+        // 安装包几十兆，走代理可能很慢，给足 10 分钟（含读响应体）
+        .timeout_global(Some(Duration::from_secs(600)))
         .user_agent(crate::ua::USER_AGENT);
     if let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         match ureq::Proxy::new(raw) {
@@ -328,7 +329,7 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
                     "update",
                     format!("更新请求走代理：{}", crate::workshop::mask_proxy(raw)),
                 );
-                builder = builder.proxy(parsed);
+                builder = builder.proxy(Some(parsed));
             }
             Err(err) => crate::logs::warn(
                 "update",
@@ -339,7 +340,7 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
             ),
         }
     }
-    Ok(builder.build())
+    Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
 #[cfg(test)]

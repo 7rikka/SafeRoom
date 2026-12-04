@@ -46,7 +46,9 @@ export default defineConfig(({ command }) => ({
   },
   build: {
     target: "chrome110",
-    minify: "esbuild",
+    // vite 8 起打包器换成 rolldown，压缩器是 oxc；esbuild 不再随 vite 一起装，
+    // 写 "esbuild" 会直接报 `transformWithEsbuild` 缺失。
+    minify: "oxc",
     sourcemap: false,
     // 四个入口：主界面 + 调试日志窗口 + 桌面提醒小窗 + 托盘右键菜单
     rollupOptions: {

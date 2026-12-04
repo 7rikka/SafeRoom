@@ -1837,8 +1837,7 @@ pub async fn image_meta(state: State<'_, AppState>, url: String) -> AppResult<Op
                 return Ok(None);
             }
         };
-        Ok(resp
-            .header("Content-Length")
+        Ok(crate::netstat::header_str(&resp, "Content-Length")
             .and_then(|v| v.trim().parse::<u64>().ok()))
     })
     .await
@@ -1963,8 +1962,7 @@ pub async fn image_fetch(state: State<'_, AppState>, url: String) -> AppResult<S
             .get(&url)
             .call()
             .map_err(|e| AppError::other(format!("取图失败：{e}")))?;
-        let mime = resp
-            .header("Content-Type")
+        let mime = crate::netstat::header_str(&resp, "Content-Type")
             .filter(|v| v.starts_with("image/"))
             .unwrap_or("image/jpeg")
             .to_string();

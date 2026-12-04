@@ -323,27 +323,42 @@ pub fn count(kind: NetKind) {
     }
 }
 
+/// ureq 3 的响应就是 `http::Response<Body>`，没有自己的包装类型了。
+/// 这个别名只为了让各个调用点的签名短一点。
+pub type Resp = ureq::http::Response<ureq::Body>;
+
+/// 状态码取数字。ureq 3 返回的是 `StatusCode`，和 `200` 直接比不了。
+pub fn status_code(resp: &Resp) -> u16 {
+    resp.status().as_u16()
+}
+
+/// 取一个响应头的文本值；没有或不是合法 ASCII 都算没有。
+pub fn header_str<'a>(resp: &'a Resp, name: &str) -> Option<&'a str> {
+    resp.headers().get(name)?.to_str().ok()
+}
+
 /// 读响应体并记账。
 ///
 /// 替代 ureq 的 `into_string()`：错误一律吞掉（原来的调用点也都是
 /// `unwrap_or_default()`），但读到的字节要老实记下来。
-pub fn read_text(resp: ureq::Response, kind: NetKind) -> String {
+pub fn read_text(resp: Resp, kind: NetKind) -> String {
     try_read_text(resp, kind).unwrap_or_default()
 }
 
 /// 同上，但把读取错误交回调用方（更新检查需要区分「读失败」和「内容不对」）。
-pub fn try_read_text(resp: ureq::Response, kind: NetKind) -> io::Result<String> {
+pub fn try_read_text(resp: Resp, kind: NetKind) -> io::Result<String> {
     count(kind);
     let mut text = String::new();
-    Counting::new(resp.into_reader().take(MAX_BODY), kind).read_to_string(&mut text)?;
+    Counting::new(resp.into_body().into_reader().take(MAX_BODY), kind)
+        .read_to_string(&mut text)?;
     Ok(text)
 }
 
 /// 读响应体到字节数组并记账（图片用）。
-pub fn read_bytes(resp: ureq::Response, kind: NetKind, limit: u64) -> io::Result<Vec<u8>> {
+pub fn read_bytes(resp: Resp, kind: NetKind, limit: u64) -> io::Result<Vec<u8>> {
     count(kind);
     let mut out = Vec::new();
-    Counting::new(resp.into_reader().take(limit), kind).read_to_end(&mut out)?;
+    Counting::new(resp.into_body().into_reader().take(limit), kind).read_to_end(&mut out)?;
     Ok(out)
 }
 

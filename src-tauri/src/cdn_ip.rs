@@ -24,6 +24,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
+use ureq::config::Config;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::NextTimeout;
 
 use crate::error::{AppError, AppResult};
 use crate::logs;
@@ -405,16 +408,64 @@ pub fn split_netloc(netloc: &str) -> (&str, u16) {
     }
 }
 
-/// 给 ureq 用的 resolver：命中目标主机就返回钉住的 IP，其余原样走系统解析。
+/// 命中目标主机就返回钉住的 IP，其余原样走系统解析。
 ///
-/// 注意这里是**同步**调用，且在连接阶段执行；`to_socket_addrs` 遇到不认识的域名
-/// 会阻塞，但下载链路只访问 CDN，其它域名不存在。
+/// 注意这里是**同步**调用；`to_socket_addrs` 遇到不认识的域名会阻塞，
+/// 所以只被 [`PinnedResolver`] 用在「已经确认是这个主机」的分支上。
 pub fn resolve_with(target: &CdnTarget, netloc: &str) -> io::Result<Vec<SocketAddr>> {
     let (host, port) = split_netloc(netloc);
     if host.eq_ignore_ascii_case(&target.host) {
         return Ok(vec![SocketAddr::new(target.ip, port)]);
     }
     (host, port).to_socket_addrs().map(|it| it.collect())
+}
+
+/// 把 `cdn.steamusercontent.com` 钉到选出来的那个 IP 上。
+///
+/// ureq 3 起自定义 resolver 换成了 trait（`unversioned::resolver::Resolver`），
+/// 而且要连 connector 一起交给 `Agent::with_parts`——所以这里包一层：非 CDN 的
+/// 主机（重定向之类）仍然交给 `DefaultResolver`，别把 DNS 语义弄丢。
+#[derive(Debug)]
+pub struct PinnedResolver {
+    target: CdnTarget,
+    fallback: DefaultResolver,
+}
+
+impl PinnedResolver {
+    pub fn new(target: CdnTarget) -> Self {
+        Self {
+            target,
+            fallback: DefaultResolver::default(),
+        }
+    }
+}
+
+impl Resolver for PinnedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let Some(authority) = uri.authority() else {
+            return Err(ureq::Error::HostNotFound);
+        };
+        if !authority.host().eq_ignore_ascii_case(&self.target.host) {
+            // 不是 CDN：默认解析（带 ip_family 过滤和 DNS 超时）
+            return self.fallback.resolve(uri, config, timeout);
+        }
+        let port = authority.port_u16().unwrap_or(443);
+        let netloc = format!("{}:{port}", authority.host());
+        let list = resolve_with(&self.target, &netloc).map_err(ureq::Error::Io)?;
+        let mut addrs = self.empty();
+        for addr in list {
+            // 钉住的永远是单个地址；容量满了就丢掉多余的，交给连接阶段报错
+            if addrs.try_push(addr).is_err() {
+                break;
+            }
+        }
+        Ok(addrs)
+    }
 }
 
 fn median(values: &mut [Duration]) -> Duration {
@@ -712,11 +763,17 @@ fn replace_cache(cache: CdnCache) {
 // ---------------------------------------------------------------------------
 
 fn doh_agent() -> AppResult<ureq::Agent> {
-    Ok(ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
+    Ok(ureq::Agent::new_with_config(probe_config()))
+}
+
+/// DoH / 归属地这类「打一枪就走」的请求共用的配置：
+/// 连接 3s、整体 4s，足够了；再久也只是把等待摊到界面上。
+fn probe_config() -> Config {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_global(Some(Duration::from_secs(4)))
         .user_agent(crate::ua::USER_AGENT)
-        .build())
+        .build()
 }
 
 fn resolve_via_doh(url: &str) -> Vec<Ipv4Addr> {
@@ -808,14 +865,17 @@ fn verify_node(ip: Ipv4Addr) -> Option<Duration> {
     let started = Instant::now();
     let result = agent
         .get(&format!("https://{CDN_HOST}/"))
-        .set("Range", "bytes=0-0")
-        .timeout(Duration::from_secs(4))
+        .header("Range", "bytes=0-0")
+        .config()
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
         .call();
     // 校验只发请求、不读响应体：RTT 里已经包含握手，这里只记一次请求
     crate::netstat::count(crate::netstat::NetKind::Probe);
     match result {
         Ok(_) => Some(started.elapsed()),
-        Err(ureq::Error::Status(..)) => Some(started.elapsed()),
+        // 4xx/5xx 也算通：TLS 握手和 HTTP 层都过了，只是这个路径没有内容
+        Err(ureq::Error::StatusCode(_)) => Some(started.elapsed()),
         Err(_) => None,
     }
 }
@@ -826,11 +886,7 @@ fn verify_node(ip: Ipv4Addr) -> Option<Duration> {
 
 /// 归属地查询用的 agent。查不到就查不到，不值得为它等太久。
 fn geo_agent() -> AppResult<ureq::Agent> {
-    Ok(ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(3))
-        .timeout(Duration::from_secs(4))
-        .user_agent(crate::ua::USER_AGENT)
-        .build())
+    Ok(ureq::Agent::new_with_config(probe_config()))
 }
 
 /// 单个 IP 的归属地（中文国家 / 地区）。

@@ -73,6 +73,19 @@ export function scaledThumb(url: string | null | undefined, px: number): string 
   return `${url}${sep}imw=${px}&imh=${px}&ima=fit&impolicy=Letterbox`;
 }
 
+/**
+ * `ImageData` 的构造函数在现行 lib.dom 里要求「背后是 ArrayBuffer 的视图」，
+ * SharedArrayBuffer 背书的不收；而帧数据一路传下来都标成
+ * `Uint8ClampedArray<ArrayBufferLike>`。这些帧在运行时都是普通 ArrayBuffer 背书的
+ * （来自 WASM / 解包路径），所以直接断言，不做拷贝。
+ *
+ * 升级到 TS 5.9 + @types/node 26 之后，这类「看着一样、可见类型不同」的位置
+ * 会集体报 TS2769，收成一个函数省得每个调用点写一遍断言。
+ */
+export function imageDataOf(data: Uint8ClampedArray, w: number, h: number): ImageData {
+  return new ImageData(data as Uint8ClampedArray<ArrayBuffer>, w, h);
+}
+
 export function basename(path: string): string {
   const parts = path.split(/[\\/]/);
   return parts[parts.length - 1] || path;

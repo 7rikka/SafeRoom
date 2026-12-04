@@ -956,7 +956,7 @@ pub fn browse(
             })?
         }
     };
-    let status = resp.status();
+    let status = crate::netstat::status_code(&resp);
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Servers);
     crate::logs::net(
         "servers",
@@ -1025,7 +1025,7 @@ fn browse_direct(
         .query("limit", &FETCH_LIMIT.to_string())
         .call()
         .map_err(|err| crate::workshop::steam_http_error(err, key, "服务器列表请求失败"))?;
-    let status = resp.status();
+    let status = crate::netstat::status_code(&resp);
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Servers);
     crate::logs::net(
         "servers",
@@ -1260,11 +1260,11 @@ pub fn block_hit<'a>(server: &ServerInfo, blocks: &'a [ServerBlock]) -> Option<&
 /// UA 必须是 `crate::ua::USER_AGENT`：Worker 按它做白名单，写错就是 403。
 /// `via_proxy` 打开时优先用设置里那份代理，没配就跟随系统代理。
 fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(6)))
         // 全量 10000 条是 ~3MB，冷缓存实测要 15 秒上下（Steam 那边现凑列表）。
         // 给 45 秒是留足余量：宁可转一会儿，也别在最后一秒把已经拉了一半的请求掐掉。
-        .timeout(Duration::from_secs(45))
+        .timeout_global(Some(Duration::from_secs(45)))
         .user_agent(crate::ua::USER_AGENT);
     if via_proxy {
         let raw = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1278,7 +1278,7 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
                         "servers",
                         format!("列表请求走代理：{}", crate::workshop::mask_proxy(&raw)),
                     );
-                    builder = builder.proxy(proxy);
+                    builder = builder.proxy(Some(proxy));
                 }
                 Err(err) => crate::logs::warn(
                     "servers",
@@ -1294,7 +1294,7 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
             ),
         }
     }
-    Ok(builder.build())
+    Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
 /// 把中转的各种失败翻译成「为什么 + 下一步」，别只丢一个 ureq 的英文错误。
@@ -1305,13 +1305,13 @@ fn relay_error_text(err: &ureq::Error, via_proxy: bool) -> String {
         "这次是直连：如果本地打不开中转所在的域名，去「设置 → 服务器」把「搜服务器走代理」打开"
     };
     match err {
-        ureq::Error::Status(403, _) => format!(
+        ureq::Error::StatusCode(403) => format!(
             "中转拒绝了请求（403）：UA 不对，或者 Worker 上的 STEAM_KEY 没配好。\n{hint}"
         ),
-        ureq::Error::Status(404, _) => {
+        ureq::Error::StatusCode(404) => {
             "中转说没有这个路径（404）：地址里的路径或 Worker 名字不对".to_string()
         }
-        ureq::Error::Status(code, _) => format!("中转返回 HTTP {code}。\n{hint}"),
+        ureq::Error::StatusCode(code) => format!("中转返回 HTTP {code}。\n{hint}"),
         other => format!("连不上中转接口（{}）。\n{hint}", net_cause(other)),
     }
 }
@@ -1321,21 +1321,31 @@ fn relay_error_text(err: &ureq::Error, via_proxy: bool) -> String {
 /// `ureq::Error` 的 Display 长这样：`https://host/path?x=1: Connection Failed: ...`
 /// ——整条中转地址（连同 region/limit 参数）会被原样抄进界面。中转地址是这个项目
 /// 的私货（Worker 名字换了就等于换了后端），没必要摆在用户眼前，日志里留着就够了。
+///
+/// ureq 3 去掉了 `Transport`/`ErrorKind` 这层包装，传输类失败直接就是枚举里的
+/// 具体变体，所以这里逐个给个中文说法；真正的原因（含地址）仍然只进调试日志。
 fn net_cause(err: &ureq::Error) -> String {
     match err {
-        ureq::Error::Transport(t) => {
-            let mut text = t.kind().to_string();
-            if let Some(msg) = t.message() {
-                let msg = msg.trim();
-                if !msg.is_empty() {
-                    text.push_str(": ");
-                    text.push_str(msg);
-                }
-            }
-            // 「Connection Failed: tls connection init failed」这类前缀重复了，收一下
-            text.replace("Connection Failed: ", "")
-        }
-        other => other.to_string().split(':').next().unwrap_or("").trim().to_string(),
+        ureq::Error::Io(e) => match e.kind() {
+            std::io::ErrorKind::ConnectionRefused => "连接被拒绝".to_string(),
+            std::io::ErrorKind::ConnectionReset => "连接被重置".to_string(),
+            std::io::ErrorKind::TimedOut => "连接超时".to_string(),
+            other => format!("网络错误（{other:?}）"),
+        },
+        ureq::Error::Timeout(t) => format!("超时（{t}）"),
+        ureq::Error::HostNotFound => "域名解析失败".to_string(),
+        ureq::Error::ConnectionFailed => "连接失败".to_string(),
+        ureq::Error::TooManyRedirects => "重定向太多次".to_string(),
+        ureq::Error::Tls(msg) => format!("TLS 握手失败（{msg}）"),
+        ureq::Error::Protocol(_) => "响应格式不对".to_string(),
+        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+        other => other
+            .to_string()
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
     }
 }
 

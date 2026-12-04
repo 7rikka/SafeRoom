@@ -169,7 +169,11 @@ pub fn inspect(path: &Path) -> AppResult<InspectReport> {
     let mut others = Vec::new();
     for i in 0..archive.len() {
         let Ok(entry) = archive.by_index(i) else { continue };
-        let name = entry.name().to_string();
+        // zip 9 起 `name()` 返回 Result（条目名可能不是合法 UTF-8 / 用了别的编码），
+        // 读不出名字的条目直接跳过，和「打不开这个条目」一样处理。
+        let Ok(name) = entry.name().map(|n| n.to_string()) else {
+            continue;
+        };
         // 有些工具会在包里多套一层目录，取最后一段比较稳妥
         let leaf = name.rsplit('/').next().unwrap_or(&name).to_string();
         if entry.is_dir() {
@@ -229,7 +233,10 @@ pub fn import(dir: &Path, zip_path: &Path, items: &[String]) -> AppResult<Import
             if entry.is_dir() {
                 continue;
             }
-            let entry_name = entry.name().to_string();
+            let entry_name = entry
+                .name()
+                .map(|n| n.to_string())
+                .map_err(|e| AppError::other(format!("压缩包里有个条目名读不出来：{e}")))?;
             let leaf = entry_name.rsplit('/').next().unwrap_or(&entry_name);
             if leaf != name {
                 continue;

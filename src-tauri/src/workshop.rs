@@ -458,18 +458,18 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
 /// 只有「重试」那一次会传更短的值：第一轮已经等满 15 秒了，第二轮再等同样久，
 /// 用户看到的就是半分钟没反应——这段时间足够他以为程序卡死。
 fn agent_timed(proxy: Option<&str>, total: Duration) -> AppResult<ureq::Agent> {
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(6))
-        .timeout(total)
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(6)))
+        .timeout_global(Some(total))
         .user_agent(USER_AGENT);
 
     if let Some(url) = resolve_proxy(proxy)? {
         let parsed = ureq::Proxy::new(&url)
             .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
-        builder = builder.proxy(parsed);
+        builder = builder.proxy(Some(parsed));
     }
 
-    Ok(builder.build())
+    Ok(ureq::Agent::new_with_config(builder.build()))
 }
 
 /// 给别的模块复用的一次性 HTTPS 请求（图片大小探测 / 保存 / 代抓外链图）。
@@ -752,36 +752,39 @@ pub(crate) fn steam_http_error(err: ureq::Error, key: &str, op: &str) -> AppErro
         format!("  ✗ {op}：{}", redact_key(err.to_string(), key)),
     );
     match err {
-        ureq::Error::Status(403, _) => AppError::other(format!(
+        ureq::Error::StatusCode(403) => AppError::other(format!(
             "{op}：Steam API Key 无效或没有权限，请重新申请或检查是否被吊销"
         )),
-        ureq::Error::Status(429, _) => AppError::other(format!(
+        ureq::Error::StatusCode(429) => AppError::other(format!(
             "{op}：Steam 接口限流或额度用尽，稍后再试"
         )),
-        ureq::Error::Status(code, _) if code >= 500 => AppError::other(format!(
+        ureq::Error::StatusCode(code) if code >= 500 => AppError::other(format!(
             "{op}：Steam 服务暂时不可用（HTTP {code}），稍后再试"
         )),
-        ureq::Error::Transport(t) => AppError::other(format!(
-            "{op}：{}，若本机直连不通请到「设置 → 网络代理」配置代理",
-            transport_hint(t.kind())
-        )),
-        ureq::Error::Status(code, _) => {
+        ureq::Error::StatusCode(code) => {
             AppError::other(format!("{op}：Steam 返回 HTTP {code}，稍后再试"))
         }
+        other => AppError::other(format!(
+            "{op}：{}，若本机直连不通请到「设置 → 网络代理」配置代理",
+            transport_hint(&other)
+        )),
     }
 }
 
 /// 把 ureq 的底层传输错误翻成一句人话；原始错误留给调试日志。
-fn transport_hint(kind: ureq::ErrorKind) -> &'static str {
-    use ureq::ErrorKind::*;
-    match kind {
-        ConnectionFailed => "连不上 Steam 接口",
-        Dns => "Steam 域名解析失败",
-        Io => "连接被中断或超时",
-        ProxyConnect => "连不上代理服务器",
-        ProxyUnauthorized => "代理需要账号密码",
-        TooManyRedirects => "请求被重定向太多次",
-        InvalidUrl | UnknownScheme | InsecureRequestHttpsOnly => "接口地址不合法",
+///
+/// ureq 3 没有 `ErrorKind` 了，传输类失败直接是 `Error` 的各个变体，
+/// 所以这里对着变体给说法（`StatusCode` 在上面已经单独处理过）。
+fn transport_hint(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::HostNotFound => "Steam 域名解析失败",
+        ureq::Error::ConnectionFailed => "连不上 Steam 接口",
+        ureq::Error::Timeout(_) => "连接被中断或超时",
+        ureq::Error::Io(_) => "连接被中断或超时",
+        ureq::Error::TooManyRedirects => "请求被重定向太多次",
+        ureq::Error::BadUri(_) => "接口地址不合法",
+        ureq::Error::Tls(_) => "TLS 握手失败（证书不对或网络被中间人拦截）",
+        ureq::Error::Protocol(_) => "Steam 返回的数据格式不对",
         _ => "请求没有成功",
     }
 }
@@ -845,9 +848,9 @@ pub fn probe(settings: &Settings) -> ProbeResult {
         "http",
         format!("  入参 · itemcount=1 · publishedfileids[0]={PROBE_ITEM_ID}"),
     );
-    let outcome = match agent.post(API_URL).send_form(&form) {
+    let outcome = match agent.post(API_URL).send_form(form) {
         Ok(resp) => {
-            let status = resp.status();
+            let status = crate::netstat::status_code(&resp);
             let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Probe);
             crate::logs::net(
                 "http",
@@ -876,21 +879,20 @@ pub fn probe(settings: &Settings) -> ProbeResult {
             }
         }
         // 网络已经通了，只是这次请求被拒（400/403/429…）
-        Err(ureq::Error::Status(code, _)) => {
+        Err(ureq::Error::StatusCode(code)) => {
             crate::logs::warn("http", format!("← 响应 {} {}", code, status_text(code)));
             format!("Steam 接口可达（HTTP {code}）")
         }
         Err(err) => {
             // 原始错误进调试日志（可能带整条 URL），界面上只给结论 + 该去哪儿改
             crate::logs::warn("http", format!("✗ 探测失败：{err}"));
-            let hint = match &err {
-                ureq::Error::Transport(t) => transport_hint(t.kind()),
-                ureq::Error::Status(_, _) => "Steam 返回了异常响应",
-            };
             return ProbeResult {
                 ok: false,
                 latency_ms: started.elapsed().as_millis() as u64,
-                message: format!("{hint}，请检查网络或在「设置 → 网络代理」配置代理"),
+                message: format!(
+                    "{}，请检查网络或在「设置 → 网络代理」配置代理",
+                    transport_hint(&err)
+                ),
             };
         }
     };
@@ -1012,7 +1014,7 @@ fn official_details_json(
     let resp = request
         .call()
         .map_err(|err| steam_http_error(err, key, op))?;
-    let status = resp.status();
+    let status = crate::netstat::status_code(&resp);
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
         "http",
@@ -1133,10 +1135,11 @@ fn legacy_details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<ser
             Duration::from_secs(attempt_timeout),
         )?
         .post(API_URL)
-        .send_form(&form);
+        // 两次重试都要用到同一份表单；元素是 (&str, &str)，复制出来就行
+        .send_form(form.iter().copied());
         match request {
             Ok(resp) => {
-                let status = resp.status();
+                let status = crate::netstat::status_code(&resp);
                 let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
                 let elapsed = started.elapsed().as_millis();
                 crate::logs::net(
@@ -1378,7 +1381,7 @@ fn collection_children(id: &str, settings: &Settings) -> AppResult<Option<Collec
     crate::logs::net("http", format!("→ POST {COLLECTION_URL}（探测是否合集）"));
     let resp = agent
         .post(COLLECTION_URL)
-        .send_form(&form)
+        .send_form(form)
         .map_err(|e| AppError::other(format!("查询合集信息失败：{e}")))?;
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net("http", format!("← {} 字节", text.len()));
@@ -2070,23 +2073,31 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
         request = request.query("cursor", cursor);
     }
 
-    let resp = request.call().map_err(|err| match err {
-        ureq::Error::Status(429, _) => AppError::other(
-            "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。",
-        ),
-        ureq::Error::Status(code, resp) => {
-            let body = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
-            AppError::other(format!(
-                "中转返回 HTTP {code}：{}",
-                preview(&body, 200)
-            ))
-        }
-        other => AppError::other(net_hint(other)),
-    })?;
+    // 非 2xx 时要用响应体说明「为什么」，所以不让 ureq 把它变成不带 body 的错误
+    let resp = request
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .map_err(|err| AppError::other(net_hint(err)))?;
+
+    let status = crate::netstat::status_code(&resp);
+    if !(200..300).contains(&status) {
+        let body = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
+        return Err(if status == 429 {
+            AppError::other(
+                "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。",
+            )
+        } else {
+            AppError::other(format!("中转返回 HTTP {status}：{}", preview(&body, 200)))
+        });
+    }
 
     // 命中边缘缓存时 Worker 会标 hit：排查「怎么这么慢」时这是第一个要看的值
-    let cached = resp.header("x-saferoom-cache").unwrap_or("-").to_string();
-    let status = resp.status();
+    let cached = crate::netstat::header_str(&resp, "x-saferoom-cache")
+        .unwrap_or("-")
+        .to_string();
+    let status = crate::netstat::status_code(&resp);
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
         "http",
@@ -2163,7 +2174,7 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings, key: &str) -> AppResult
         .call()
         .map_err(|err| steam_http_error(err, key, "工坊浏览失败"))?;
 
-    let status = resp.status();
+    let status = crate::netstat::status_code(&resp);
     let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop);
     crate::logs::net(
         "http",
@@ -2618,8 +2629,10 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
     crate::logs::net("http", format!("→ GET {url}（抓中文标题/简介/评分/标签）"));
     let resp = match client
         .get(&url)
-        .set("Accept-Language", "zh-CN,zh;q=0.9")
-        .timeout(Duration::from_secs(12))
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .config()
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build()
         .call()
     {
         Ok(r) => r,
@@ -2631,8 +2644,11 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
             return None;
         }
     };
-    if resp.status() != 200 {
-        crate::logs::warn("workshop", format!("工坊页面返回 {}", resp.status()));
+    if crate::netstat::status_code(&resp) != 200 {
+        crate::logs::warn(
+            "workshop",
+            format!("工坊页面返回 {}", crate::netstat::status_code(&resp)),
+        );
         return None;
     }
     // 读取失败（连接中断 / 超限）当作没采集到，外层退回接口数据
@@ -3253,23 +3269,30 @@ pub(crate) fn download_agent_at(
     } else {
         Duration::from_secs(12)
     };
-    let mut builder = ureq::AgentBuilder::new()
-        .timeout_connect(connect)
-        .timeout_read(Duration::from_secs(45))
-        .timeout_write(Duration::from_secs(30))
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_connect(Some(connect))
+        // 读/写各自打底：下载大文件时整体超时不能给死，
+        // 卡住不动才是该掐的信号，所以给的是「单次读写」的时长
+        .timeout_per_read(Some(Duration::from_secs(45)))
+        .timeout_per_write(Some(Duration::from_secs(30)))
         .user_agent(USER_AGENT);
 
     if let Some(url) = proxy {
         let parsed = ureq::Proxy::new(url)
             .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
-        builder = builder.proxy(parsed);
+        builder = builder.proxy(Some(parsed));
     }
-    if let Some(target) = pinned {
-        // resolver 要求 'static，所以克隆一份 move 进去
-        let owned = target.clone();
-        builder = builder.resolver(move |netloc: &str| crate::cdn_ip::resolve_with(&owned, netloc));
+    let config = builder.build();
+    match pinned {
+        None => Ok(ureq::Agent::new_with_config(config)),
+        // ureq 3 起 resolver 不在 Config 里，只能连 connector 一起交给 with_parts；
+        // DefaultConnector 就是默认那条（socks → tcp → tls），换的只有域名解析这一步。
+        Some(target) => Ok(ureq::Agent::with_parts(
+            config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            crate::cdn_ip::PinnedResolver::new(target.clone()),
+        )),
     }
-    Ok(builder.build())
 }
 
 /// CDN 下载实际使用的代理地址；`None` 表示直连。
@@ -3337,18 +3360,18 @@ struct Remote {
 fn probe_remote(agent: &ureq::Agent, url: &str) -> AppResult<Remote> {
     let resp = agent
         .get(url)
-        .set("Range", "bytes=0-0")
+        .header("Range", "bytes=0-0")
         .call()
         .map_err(|e| AppError::other(net_hint(e)))?;
 
-    let ranges = resp.status() == 206;
+    let ranges = crate::netstat::status_code(&resp) == 206;
     let size = if ranges {
-        resp.header("Content-Range")
+        crate::netstat::header_str(&resp, "Content-Range")
             .and_then(|v| v.rsplit('/').next())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     } else {
-        resp.header("Content-Length")
+        crate::netstat::header_str(&resp, "Content-Length")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
@@ -3441,18 +3464,20 @@ fn prefetch_best(
         let started = Instant::now();
         let Ok(resp) = agent
             .get(&remote.url)
-            .set("Range", &format!("bytes=0-{}", len - 1))
+            .header("Range", &format!("bytes=0-{}", len - 1))
             // 4s 还拉不满这 256 KB（< 64 KB/s）就说明这个节点没救，不值得等
-            .timeout(Duration::from_secs(4))
+            .config()
+            .timeout_global(Some(Duration::from_secs(4)))
+            .build()
             .call()
         else {
             continue;
         };
-        if resp.status() != 206 {
+        if crate::netstat::status_code(&resp) != 206 {
             continue;
         }
         let mut bytes = vec![0u8; len as usize];
-        if resp.into_reader().read_exact(&mut bytes).is_err() {
+        if resp.into_body().into_reader().read_exact(&mut bytes).is_err() {
             continue;
         }
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -3664,13 +3689,13 @@ fn stream_once(
     let resp = if done0 > 0 && remote.ranges {
         let ranged = agent
             .get(&remote.url)
-            .set("Range", &format!("bytes={done0}-"))
+            .header("Range", &format!("bytes={done0}-"))
             .call()
             .map_err(|e| StreamFail::Node {
                 message: clean_detail(e),
                 written: done0,
             })?;
-        if ranged.status() == 206 {
+        if crate::netstat::status_code(&ranged) == 206 {
             offset = done0;
         }
         ranged
@@ -3686,7 +3711,7 @@ fn stream_once(
     let total = if remote.size > 0 {
         remote.size
     } else {
-        resp.header("Content-Length")
+        crate::netstat::header_str(&resp, "Content-Length")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
@@ -3702,7 +3727,7 @@ fn stream_once(
     // 走一层计数：下载是唯一的大流量，每一字节都要入账
     crate::netstat::count(crate::netstat::NetKind::Download);
     let mut reader = crate::netstat::Counting::new(
-        resp.into_reader(),
+        resp.into_body().into_reader(),
         crate::netstat::NetKind::Download,
     );
     let slot = vec![Arc::new(AtomicU64::new(offset))];
@@ -4408,13 +4433,16 @@ fn fetch_chunk(
     }
     let resp = agent
         .get(url)
-        .set("Range", &format!("bytes={from}-{end}"))
+        .header("Range", &format!("bytes={from}-{end}"))
         .call()
         .map_err(node_err)?;
 
     // 服务器不认 Range 会直接回 200 全量，这种响应绝不能往偏移位置写
-    if resp.status() != 206 {
-        return Err(format!("CDN 没有按 Range 返回（HTTP {}）", resp.status()));
+    if crate::netstat::status_code(&resp) != 206 {
+        return Err(format!(
+            "CDN 没有按 Range 返回（HTTP {}）",
+            crate::netstat::status_code(&resp)
+        ));
     }
 
     let mut file = OpenOptions::new()
@@ -4426,7 +4454,7 @@ fn fetch_chunk(
     // 走一层计数：下载是唯一的大流量，每一字节都要入账
     crate::netstat::count(crate::netstat::NetKind::Download);
     let mut reader = crate::netstat::Counting::new(
-        resp.into_reader(),
+        resp.into_body().into_reader(),
         crate::netstat::NetKind::Download,
     );
     let mut buf = vec![0u8; 64 * 1024];
@@ -5674,19 +5702,28 @@ fn fetch_image(url: &str, settings: &Settings) -> Option<(Vec<u8>, &'static str)
     crate::logs::net("download", format!("→ GET {url}（封面）"));
     // 封面是几十 KB 的小图，10 秒还没下来基本就是线路不通了。
     // 这里不能用下载 vpk 那种二十多秒的超时：校验是交互动作，卡在封面上等不起
-    let resp = match agent.get(url).timeout(Duration::from_secs(10)).call() {
+    let resp = match agent
+        .get(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .call()
+    {
         Ok(r) => r,
         Err(e) => {
             crate::logs::warn("download", format!("封面下载失败：{e}"));
             return None;
         }
     };
-    if resp.status() != 200 {
-        crate::logs::warn("download", format!("封面返回 {}", resp.status()));
+    if crate::netstat::status_code(&resp) != 200 {
+        crate::logs::warn(
+            "download",
+            format!("封面返回 {}", crate::netstat::status_code(&resp)),
+        );
         return None;
     }
     let mut bytes = Vec::new();
-    if let Err(e) = resp.into_reader().read_to_end(&mut bytes) {
+    if let Err(e) = resp.into_body().into_reader().read_to_end(&mut bytes) {
         crate::logs::warn("download", format!("封面读取失败：{e}"));
         return None;
     }
@@ -6850,7 +6887,13 @@ mod tests {
 
         let dest = temp_path("failover-parallel.vpk");
         let _ = std::fs::remove_file(&dest);
-        let settings = Settings::default();
+        // 分块下载只在「IP 优选」出口下才认调用方传进来的池子：
+        // 直连 / 代理出口会把 pool 置空（那两档压根不该钉节点）。
+        // 所以这里必须显式把出口配成优选，否则根本没机会换节点。
+        let mut settings = Settings::default();
+        settings.download_cdn_optimize = true;
+        settings.download_via_proxy = false;
+        crate::egress::sync(&settings);
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");
         let report: Reporter = Arc::new(|_, _, _| {});
