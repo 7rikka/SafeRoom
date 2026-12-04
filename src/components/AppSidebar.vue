@@ -303,6 +303,24 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   transition: transform 0.24s cubic-bezier(0.34, 1.16, 0.44, 1);
 }
 
+/*
+ * 导航文字一律不换行。
+ *
+ * 展开时侧栏宽度是从 64px 过渡到 240px 的，而 `collapsed` 一翻转文字就已经在了：
+ * 那一刻可用宽度只剩四十来像素，允许换行就会被压成一列单字（「首 / 页」竖着排）。
+ * nowrap + 省略号让它先被裁掉，再跟着宽度一块长出来。
+ */
+.nav-item .label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  /* button 的 UA 样式是 text-align:center，标签拿满剩余宽度后文字就居中去了，
+     这里必须显式还原成左对齐（图标 + 文字仍然一条线起头） */
+  text-align: left;
+}
+
 .count {
   margin-left: auto;
   font-size: 11px;
@@ -443,11 +461,15 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   position: relative;
   z-index: 1;
   flex: 1;
+  min-width: 0;
   height: 26px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 5px;
+  /* 同 .label：展开过程中先裁掉，别把「浅色」拆成两行 */
+  white-space: nowrap;
+  overflow: hidden;
   border-radius: 6px;
   font-size: 11.5px;
   color: var(--text-3);
@@ -503,6 +525,8 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   display: flex;
   align-items: center;
   gap: 7px;
+  white-space: nowrap;
+  overflow: hidden;
   height: 30px;
   padding: 0 9px;
   border-radius: 8px;

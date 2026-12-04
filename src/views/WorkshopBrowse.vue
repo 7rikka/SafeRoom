@@ -6,9 +6,7 @@ import { useDownloads } from "@/composables/useDownloads";
 import { useFavorites } from "@/composables/useFavorites";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
-import { translateTags, workshopTagLabel, WORKSHOP_TAG_GROUPS, WORKSHOP_TAGS } from "@/tags";
-import { motionAllowed } from "@/composables/useMotion";
-import { tagPanelOpen } from "@/composables/useTagPanel";
+import { translateTags, workshopTagLabel, WORKSHOP_TAG_GROUPS } from "@/tags";
 import type { BrowseItem } from "@/types";
 import { REQUEST_MODE_OWN_KEY } from "@/types";
 import { formatBytes, formatRelative, hueOf } from "@/utils";
@@ -101,39 +99,6 @@ const matchAll = ref(false);
 const excludedTags = ref<string[]>([]);
 /** Steam 只在 trend(query_type=3) 下认这个开关，且有搜索词时会被忽略 */
 const recentVotes = ref(false);
-/**
- * 标签面板默认收起；展开状态放在模块作用域（`useTagPanel`），切页回来还是上次的
- * 样子，但不落盘——软件退出后重新打开回到收起。
- */
-const showAllTags = tagPanelOpen;
-
-/** 面板容器：展开 / 收起要在两个 `auto` 高度之间过渡，只能量完再补间 */
-const tagBox = ref<HTMLElement | null>(null);
-
-/**
- * 展开 / 收起标签面板，带高度过渡。
- *
- * 两块内容不一样（展开是完整分组面板，收起是已选标签条），CSS 没法在 `auto`
- * 之间过渡，所以量一次前后高度用 WAAPI 补间；动画结束元素回到 `auto`，
- * 不留固定高度，窗口缩放后也不会卡在旧尺寸。系统要求减少动态效果时直接切。
- */
-async function setTagPanel(open: boolean) {
-  if (showAllTags.value === open) return;
-  const el = tagBox.value;
-  const from = el?.getBoundingClientRect().height ?? 0;
-  showAllTags.value = open;
-  await nextTick();
-  const to = el?.getBoundingClientRect().height ?? 0;
-  if (!el || !motionAllowed() || from < 1 || Math.abs(to - from) < 1) return;
-  el.animate(
-    [
-      { height: `${from}px`, overflow: "hidden" },
-      { height: `${to}px`, overflow: "hidden" },
-    ],
-    { duration: 220, easing: "cubic-bezier(.2,.7,.2,1)" },
-  );
-}
-
 function isRequired(tag: string) {
   return tags.value.includes(tag);
 }
@@ -669,6 +634,71 @@ async function download(item: BrowseItem) {
 
 <template>
   <div ref="root" class="browse">
+  <div class="browse-body">
+    <!--
+      标签筛选常驻左栏，一列竖排到底（按分组顺序往下排）。
+      以前是平铺在卡片区上面的一整块面板，展开就吃掉近 300px 高度；五十多个标签
+      本来也是一列看最顺，所以改成 Steam 工坊那样的左侧筛选栏：头部固定、中间自己滚。
+      点标签名 = 要求它（再点取消），行尾的 − = 排除它。
+    -->
+    <aside class="tag-rail card">
+      <div class="rail-head">
+        <span class="rail-title">标签筛选</span>
+        <span class="rail-sub">＋ 要求 · − 排除，各最多 {{ MAX_TAGS }} 个</span>
+      </div>
+
+      <div class="rail-scroll">
+        <div v-for="group in WORKSHOP_TAG_GROUPS" :key="group.en" class="rail-group">
+          <!-- 分组标题也跟着标签语言走：英文模式整块都是英文，中文模式才是「幸存者」 -->
+          <div class="rail-group-title">{{ tagLang === "en" ? group.en : group.label }}</div>
+          <div
+            v-for="tag in group.tags"
+            :key="tag"
+            class="rail-item"
+            :class="{ required: isRequired(tag), excluded: isExcluded(tag) }"
+          >
+            <button
+              class="tag-op plus"
+              :class="{ on: isRequired(tag) }"
+              :title="tagAction(isRequired(tag) ? '取消要求' : '要求', tag)"
+              @click="toggleTag(tag)"
+            >
+              +
+            </button>
+            <button
+              class="tag-op minus"
+              :class="{ on: isExcluded(tag) }"
+              :title="tagAction(isExcluded(tag) ? '取消排除' : '排除', tag)"
+              @click="toggleExcluded(tag)"
+            >
+              −
+            </button>
+            <button
+              class="rail-tag"
+              :title="tagAction(isRequired(tag) ? '取消要求' : '要求', tag)"
+              @click="toggleTag(tag)"
+            >
+              {{ panelTagLabel(tag) }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="tags.length || excludedTags.length" class="rail-foot">
+        <div class="rail-foot-row">
+          <button v-if="tags.length" class="rail-reset" @click="tags = []">清除筛选</button>
+          <button v-if="excludedTags.length" class="rail-reset" @click="excludedTags = []">
+            清除排除
+          </button>
+        </div>
+        <label v-if="tags.length > 1" class="match-all">
+          <input v-model="matchAll" type="checkbox" />
+          全部命中
+        </label>
+      </div>
+    </aside>
+
+    <div class="browse-main">
     <!-- 筛选：搜索框 + 搜索 + 排序 + 类型 + 近期活跃 + 刷新同一行 -->
     <div class="filters card">
       <div class="row">
@@ -724,94 +754,6 @@ async function download(item: BrowseItem) {
       </div>
     </div>
 
-    <!--
-      标签筛选：展开时是完整的 Steam 风格分组面板，分类与标签跟着「标签语言」设置走
-      （中文 / 英文），不再用悬浮提示补另一种语言。外层 `tagBox` 只用于量高度。
-    -->
-    <div ref="tagBox" class="tag-disclosure">
-      <div v-if="showAllTags" class="tag-panel card">
-      <div class="panel-head">
-        <span class="filter-label">标签筛选 · {{ WORKSHOP_TAGS.length }} 个</span>
-        <span class="panel-hint">＋ 要求 · − 排除，两边各最多 {{ MAX_TAGS }} 个</span>
-        <label v-if="tags.length > 1" class="match-all">
-          <input v-model="matchAll" type="checkbox" />
-          全部命中
-        </label>
-        <div class="panel-actions">
-          <button v-if="tags.length" class="tag-chip reset" @click="tags = []">清除筛选</button>
-          <button v-if="excludedTags.length" class="tag-chip reset" @click="excludedTags = []">
-            清除排除
-          </button>
-          <button class="tag-chip" @click="setTagPanel(false)">收起</button>
-        </div>
-      </div>
-      <div class="tag-columns">
-        <div v-for="group in WORKSHOP_TAG_GROUPS" :key="group.en" class="tag-column">
-          <!-- 分组标题也跟着标签语言走：原文模式整块都是英文，中文模式才是「幸存者」 -->
-          <div class="column-title">{{ tagLang === "en" ? group.en : group.label }}</div>
-          <div
-            v-for="tag in group.tags"
-            :key="tag"
-            class="tag-row"
-            :class="{ required: isRequired(tag), excluded: isExcluded(tag) }"
-          >
-            <button
-              class="tag-op plus"
-              :class="{ on: isRequired(tag) }"
-              :title="tagAction('要求', tag)"
-              @click="toggleTag(tag)"
-            >
-              +
-            </button>
-            <button
-              class="tag-op minus"
-              :class="{ on: isExcluded(tag) }"
-              :title="tagAction('排除', tag)"
-              @click="toggleExcluded(tag)"
-            >
-              −
-            </button>
-            <span class="tag-name">{{ panelTagLabel(tag) }}</span>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 收起态：只列当前生效的要求 / 排除标签，点标签即可移除 -->
-    <div v-else class="selected-tags card">
-      <div class="selected-group">
-        <span class="filter-label">筛选</span>
-        <button
-          v-for="tag in tags"
-          :key="tag"
-          class="tag-chip selected"
-          :title="tagAction('移除', tag)"
-          @click="toggleTag(tag)"
-        >
-          {{ panelTagLabel(tag) }} <span class="x">×</span>
-        </button>
-        <span v-if="!tags.length" class="empty-hint">未选</span>
-      </div>
-      <div class="selected-group">
-        <span class="filter-label">排除</span>
-        <button
-          v-for="tag in excludedTags"
-          :key="tag"
-          class="tag-chip selected exclude"
-          :title="tagAction('移除', tag)"
-          @click="toggleExcluded(tag)"
-        >
-          {{ panelTagLabel(tag) }} <span class="x">×</span>
-        </button>
-        <span v-if="!excludedTags.length" class="empty-hint">未选</span>
-      </div>
-      <label v-if="tags.length > 1" class="match-all">
-        <input v-model="matchAll" type="checkbox" />
-        全部命中
-      </label>
-      <button class="tag-chip expand" @click="setTagPanel(true)">展开标签筛选 ▾</button>
-      </div>
-    </div>
 
     <!-- 统计行固定在卡片区上方：放进 .results 会跟着卡片滚走，还会被第一行卡片顶掉 -->
     <div v-if="configured && !error" class="summary">
@@ -997,15 +939,15 @@ async function download(item: BrowseItem) {
       </button>
       </div>
     </div>
+    </div>
+  </div>
   </div>
 </template>
 
 <style scoped>
 .browse {
   display: flex;
-  flex-direction: column;
-  gap: 12px;
-  /* 占满浏览页签：筛选条和分页固定，卡片区自己在 .results 里滚 */
+  /* 占满浏览页签：左栏和右栏各自滚，整页不滚 */
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -1137,206 +1079,145 @@ async function download(item: BrowseItem) {
   margin-left: auto;
 }
 
-/* ---------- 标签筛选面板 ---------- */
+/* ---------- 左栏：标签筛选 ---------- */
 
-.tag-chip {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--panel);
-  color: var(--text-2);
-  font-size: 12px;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, color 0.15s;
+/*
+ * 两栏：左边一列标签（自己滚），右边筛选条 + 卡片区。
+ *
+ * 标签栏宽度按「最长标签仍放得下」定：`Realism Versus` 这种 14 个字符的
+ * 英文标签在 12.5px 字号下约 92px，加上左右内边距和行尾的 − 按钮，184px 够用；
+ * 再宽就只是白送空隙，还会把卡片区从 3 列挤到 2 列。
+ */
+.browse-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  gap: 12px;
 }
 
-.tag-chip:hover {
-  background: var(--panel-2);
-  color: var(--text);
-}
-
-.tag-chip.reset {
-  border-style: dashed;
-  color: var(--text-3);
-}
-
-.match-all {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--text-2);
-  cursor: pointer;
-}
-
-.match-all.disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.filter-label {
-  font-size: 12px;
-  color: var(--text-3);
-  white-space: nowrap;
-}
-
-/* 50 个标签按大类分组，要求 / 排除共用一份 */
-/* 展开 / 收起的外壳：只用来量高度，但要替里面那张卡占住原来的 flex 位置，
-   否则父级纵向 flex 空间紧张时会把面板压扁（卡自己写的是 flex: 0 0 auto） */
-.tag-disclosure {
-  flex: 0 0 auto;
-}
-
-.tag-panel {
-  flex: 0 0 auto;
-  padding: 10px 12px;
-  /* 6 列排一行时总高约 290px，340 只是极窄窗口折行时的兜底，正常不会出滚动条 */
-  max-height: 340px;
-  overflow-y: auto;
+.tag-rail {
+  flex: 0 0 184px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  min-height: 0;
+  padding: 10px 8px 8px;
 }
 
-.panel-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.panel-hint {
-  font-size: 12px;
-  color: var(--text-3);
-}
-
-.panel-actions {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* 收起态：一行列出已选的要求 / 排除标签，点 chip 直接移除 */
-.selected-tags {
+.rail-head {
   flex: 0 0 auto;
-  padding: 10px 14px;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 16px;
+  padding: 0 4px 8px;
+  border-bottom: 1px solid var(--border);
 }
 
-.selected-group {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.tag-chip.selected {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: var(--accent-soft);
-  border-color: var(--accent-line);
-  color: var(--accent-text);
-  font-weight: 500;
-}
-
-.tag-chip.selected.exclude {
-  background: var(--danger-soft);
-  border-color: var(--danger-line);
-  color: var(--danger-text);
-}
-
-.tag-chip.selected .x {
+.rail-title {
+  display: block;
   font-size: 13px;
-  line-height: 1;
-  opacity: 0.65;
+  font-weight: 600;
+  color: var(--text);
 }
 
-.tag-chip.expand {
-  margin-left: auto;
-}
-
-.empty-hint {
-  font-size: 12px;
+.rail-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  line-height: 1.4;
   color: var(--text-3);
 }
 
-/* 每个大类一列，和 Steam 工坊的标签面板一样；窄窗口自动少几列 */
-/*
- * 6 个分组尽量排成一横排，不要折成两行再把面板顶出纵向滚动条。
- * 每列真正占的宽度只有「两个按钮 + 标签名」（约 114px），原先写 200px 是在白送
- * 空隙：内容区只有 878px 时只排得下 4 列，剩下两组被挤到第二行，高度立刻超。
- * 126px 是「普通感染者 / 榴弹发射器 / Realism Versus」这类最长标签仍放得下的下限，
- * 6 列 + 5 道 12px 的缝 = 816px，窗口在 960 以上时都能排成一行。
- */
-.tag-columns {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(126px, 1fr));
-  gap: 6px 12px;
-  align-items: start;
+/* 只有标签列表这块滚：五十多个标签一列排下来比整屏还高，头部和底部动作要一直看得见 */
+.rail-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 6px 0;
 }
 
-.tag-column {
-  min-width: 0;
+.rail-group + .rail-group {
+  /* 分组之间拉一条细线：光靠标题的字号/颜色差异，五十多行连排下来还是糊成一片 */
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-strong);
 }
 
-.column-title {
-  font-size: 11.5px;
+.rail-group-title {
+  padding: 0 4px 4px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-2);
-  margin-bottom: 3px;
+  letter-spacing: 0.04em;
+  color: var(--text);
 }
 
-.tag-row {
+.rail-item {
   display: flex;
   align-items: center;
-  gap: 4px;
-  /* 行高只留按钮高度：26px 一行时 10 行就要 260px，面板必然溢出 */
-  min-height: 22px;
-  padding: 0 2px;
-  border-radius: 5px;
-  color: var(--text-2);
-  font-size: 12.5px;
+  gap: 3px;
+  padding: 1px 2px;
+  border-radius: 6px;
 }
 
-.tag-row:hover {
+.rail-item:hover {
   background: var(--panel-2);
 }
 
-.tag-row.required .tag-name {
+/* 行主体就是标签名：点一下加进「要求」，再点取消 */
+.rail-tag {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 4px;
+  border: none;
+  border-radius: 5px;
+  background: none;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.35;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.rail-item:hover .rail-tag {
   color: var(--text);
+}
+
+/* 选中「要求」：整行铺一层 accent 底，和截图里点中的那一条一个意思，不再另加边框免得行高抖 */
+.rail-item.required {
+  background: var(--accent-soft);
+}
+
+.rail-item.required .rail-tag {
+  color: var(--accent-text);
   font-weight: 600;
 }
 
-.tag-row.excluded .tag-name {
+.rail-item.excluded .rail-tag {
   color: var(--text-3);
   text-decoration: line-through;
 }
 
+/*
+ * 加减号放在标签名前：和 Steam 工坊、以及本程序其它标签列表的读法一致
+ * （先看到可点的动作，再看到名字），也比「名字后面挂一个淡出的 −」好点中。
+ */
 .tag-op {
   flex: 0 0 auto;
-  /* 按钮默认按基线排版，+ / − 会看着往下沉；flex 双向居中才真正对齐 */
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 17px;
+  height: 17px;
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--panel-2);
-  color: var(--text-2);
-  font-size: 13px;
+  color: var(--text-3);
+  font-size: 12px;
   line-height: 1;
   cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
 }
 
 .tag-op:hover {
@@ -1351,6 +1232,10 @@ async function download(item: BrowseItem) {
   font-weight: 700;
 }
 
+.tag-op.minus:hover {
+  border-color: var(--danger-line);
+}
+
 .tag-op.minus.on {
   background: var(--danger-soft);
   border-color: var(--danger-line);
@@ -1358,10 +1243,58 @@ async function download(item: BrowseItem) {
   font-weight: 700;
 }
 
-.tag-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.rail-foot {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 4px 2px;
+  border-top: 1px solid var(--border);
+}
+
+.rail-foot-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rail-reset {
+  padding: 2px 7px;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  background: none;
+  color: var(--text-3);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.rail-reset:hover {
+  color: var(--text);
+  border-color: var(--accent-line);
+}
+
+/* 右栏：筛选条 / 统计 / 卡片区，原来的纵向结构整块搬进来 */
+.browse-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.match-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.match-all.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* ---------- 状态块 ---------- */
