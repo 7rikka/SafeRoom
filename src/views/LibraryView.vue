@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { CSSProperties } from "vue";
 import { api, toMessage } from "@/api";
 import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
@@ -10,6 +11,7 @@ import UpdateModsDialog from "@/components/UpdateModsDialog.vue";
 import GroupCard from "@/components/GroupCard.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { useLibrary } from "@/composables/useLibrary";
+import { useGridWindow } from "@/composables/useGridWindow";
 import { useConflicts } from "@/composables/useConflicts";
 import { useVerifyOne } from "@/composables/useVerifyOne";
 import { usePrefs } from "@/composables/usePrefs";
@@ -234,6 +236,45 @@ function keyOf(fileName: string): string {
 
 /** 当前展开着的合集 id（可以同时展开多个，方便对比两个合集的内容） */
 const expandedGroups = ref<string[]>([]);
+
+/* ---------------- 卡片视图窗口化 ---------------- */
+
+/** 卡片视图的滚动层和网格层：窗口化要靠它们量列数、行高、合集区块高度 */
+const listBodyEl = ref<HTMLElement | null>(null);
+const gridEl = ref<HTMLElement | null>(null);
+
+const gridWindow = useGridWindow({
+  scroller: listBodyEl,
+  grid: gridEl,
+  count: computed(() => shownMods.value.length),
+  // 和 `.grid` / `.grid.sm` 的 minmax 与 gap 一一对应，改样式时两边一起改
+  minColumnWidth: computed(() => (viewMode.value === "thumb" ? 152 : 226)),
+  gap: computed(() => (viewMode.value === "thumb" ? 11 : 16)),
+  estimatedRowHeight: computed(() => (viewMode.value === "thumb" ? 190 : 250)),
+  // 合集展开时走出来的是整行明细，行高不定；这时候退回全量渲染，
+  // 反正用户此刻看的就是那一个合集，不在大列表里翻
+  enabled: computed(() => expandedGroups.value.length === 0),
+});
+
+/** 这一帧真正挂到 DOM 上的卡片；跳过的行由上下两块占位撑住 */
+const windowMods = computed(() =>
+  shownMods.value.slice(gridWindow.start.value, gridWindow.end.value),
+);
+
+/** 只渲染了一部分：此时关掉进场动画，免得滚动时卡片一直闪 */
+const gridVirtual = computed(
+  () =>
+    gridWindow.padTopRows.value > 0 ||
+    gridWindow.padBottomRows.value > 0 ||
+    gridWindow.end.value < shownMods.value.length,
+);
+
+/** 统一行高下发给 CSS：`.grid.uniform` 用它锁 `grid-auto-rows` */
+const gridStyle = computed<CSSProperties>(
+  () =>
+    ({ "--grid-row-h": `${gridWindow.rowHeight.value || 0}px` }) as CSSProperties,
+);
+
 /** 已经算出来的 sha1（fileName → hash）。算过的就留着，不随展开收起丢失 */
 const sha1Map = ref<Record<string, string>>({});
 /** 正在补算 sha1：读整份 vpk 要一会儿，得给人一个「在算」的信号 */
@@ -1614,6 +1655,7 @@ function openBatchDelete(event: MouseEvent) {
         <!-- 表格 / 卡片 -->
         <div
           v-else-if="shownMods.length || groups.length"
+          ref="listBodyEl"
           class="list-body"
           :class="{ dim: scanning && scanSlow, scrolls: viewMode !== 'list' }"
         >
@@ -1652,7 +1694,13 @@ function openBatchDelete(event: MouseEvent) {
             @group-drop="onGroupDrop"
             @copy="copyText"
           />
-          <div v-else-if="viewMode !== 'list'" class="grid" :class="{ sm: viewMode === 'thumb' }">
+          <div
+            v-else-if="viewMode !== 'list'"
+            ref="gridEl"
+            class="grid"
+            :class="{ sm: viewMode === 'thumb', uniform: gridWindow.uniform.value }"
+            :style="gridStyle"
+          >
             <GroupCard
               v-for="group in listGroups"
               :key="`group-${group.id}`"
@@ -1674,11 +1722,18 @@ function openBatchDelete(event: MouseEvent) {
               @toggle-all="onToggleGroupAll(group, $event)"
               @copy="copyText"
             />
+            <!-- 跳过的行：跨整行的占位，按行数 span，网格总高度和滚动条长度都不变 -->
+            <div
+              v-if="gridWindow.padTopRows.value > 0"
+              class="grid-pad"
+              :style="{ gridRow: `span ${gridWindow.padTopRows.value}` }"
+            />
             <ModCard
-              v-for="mod in shownMods"
+              v-for="mod in windowMods"
               :key="mod.fileName"
               :mod="mod"
               :size="viewMode === 'thumb' ? 'sm' : 'md'"
+              :static="gridVirtual"
               :busy="isBusy(mod.fileName)"
               :picked="selected.includes(mod.fileName)"
               :drag-names="dragNamesOf(mod)"
@@ -1687,6 +1742,11 @@ function openBatchDelete(event: MouseEvent) {
               @delete="onDelete(mod)"
               @menu="onCardMenu"
               @pick="onCardPick"
+            />
+            <div
+              v-if="gridWindow.padBottomRows.value > 0"
+              class="grid-pad"
+              :style="{ gridRow: `span ${gridWindow.padBottomRows.value}` }"
             />
           </div>
         </div>
@@ -2185,6 +2245,19 @@ function openBatchDelete(event: MouseEvent) {
 .grid.sm {
   grid-template-columns: repeat(auto-fill, minmax(min(152px, 100%), 1fr));
   gap: 11px;
+}
+
+/* 窗口化滚动的占位块：跨整行占位，自己不吃列宽也不吃行高 */
+.grid > .grid-pad {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+/* 窗口化时锁死行高：行距必须可预测，否则补出来的占位高度会跟实际差开，
+   几百行下来滚到底就是一大片空白。卡片本来就被同一行最高的那张撑满，
+   统一之后只是把「行内补齐」变成「全表补齐」 */
+.grid.uniform {
+  grid-auto-rows: var(--grid-row-h);
 }
 
 .dim {
