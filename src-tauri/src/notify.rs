@@ -10,6 +10,7 @@
 //! 一次只显示一条，其余排队。前端展示完调 `notify_dismiss`，后端再放下一条。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -187,14 +188,20 @@ pub fn push(app: &AppHandle, notice: Notice) {
     pump(app);
 }
 
-/// 关掉提醒开关时清空并藏起窗口。
+/// 关掉提醒开关时清空队列，并把这个窗口连同它的渲染进程一起还回去。
 pub fn clear(app: &AppHandle) {
     if let Ok(mut hub) = HUB.lock() {
         hub.queue.clear();
         hub.showing = false;
+        // 页面跟着窗口一起没了，重开时要等新页面挂载再报一次 ready
+        hub.ready = false;
     }
     if let Some(win) = app.get_webview_window(LABEL) {
-        hide_window(&win);
+        // 只是 `hide()` 的话，那个 WebView2 渲染进程还会一直占着内存；
+        // 关掉提醒的用户多半也希望它彻底让出去，下次真要弹时再重建。
+        if win.destroy().is_err() {
+            hide_window(&win);
+        }
     }
 }
 
@@ -246,14 +253,38 @@ fn enabled(app: &AppHandle) -> bool {
         .unwrap_or(true)
 }
 
-/// 启动时就把窗口建好（隐藏）。
+/// 正在建窗口。下载完成的通知可能同时来好几条，别各自排一次创建。
+static CREATING: AtomicBool = AtomicBool::new(false);
+
+/// 真有提醒要弹时再建窗口，建完接着 `pump`。
 ///
-/// 不能等第一条提醒来了再建：同步命令是在主线程上跑的，命令里调 `build()`
-/// 又要主线程，会直接把界面锁死。提前建好之后，弹提醒只剩 `show()` / `emit()`。
-pub fn preload(app: &AppHandle) {
-    if let Some(win) = ensure_window(app) {
-        hide_window(&win);
+/// 不启动就预建：那个窗口哪怕藏着，也要占一整套 WebView2 渲染进程
+/// （实测约 60–70 MB 工作集）。而提醒本身不是每回都有的东西，多数用户
+/// 一晚上也未必弹一条，没必要为此常驻一个渲染进程。
+///
+/// 窗口必须在主线程建，这里把创建动作投给事件循环，别在**当前**调用栈上直接
+/// 初始化 WebView2：`pump` 常被下载线程、命令回调调用，栈已经很深，debug 构建
+/// 主线程只有 1 MB 栈，历史上就是在这一层顶成 stack overflow 的。
+fn request_window(app: &AppHandle) {
+    if CREATING.swap(true, Ordering::SeqCst) {
+        return;
     }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let sender = handle.clone();
+        let posted = handle.run_on_main_thread(move || {
+            let built = ensure_window(&sender).is_some();
+            CREATING.store(false, Ordering::SeqCst);
+            // 建失败就别 pump 了，否则队列里那条会反复触发创建
+            if built {
+                pump(&sender);
+            }
+        });
+        if posted.is_err() {
+            CREATING.store(false, Ordering::SeqCst);
+            crate::logs::warn("notify", "无法把提醒窗口创建投递到主线程");
+        }
+    });
 }
 
 /// 显示窗口但不抢焦点。
@@ -295,15 +326,14 @@ fn hide_window(win: &WebviewWindow) {
 
 /// 把队首交给提醒窗口；队列空了就把窗口藏起来。
 fn pump(app: &AppHandle) {
-    let Some(win) = app.get_webview_window(LABEL) else {
-        // 窗口不在（启动时 WebView2 没建起来，或被系统销毁）：这条提醒直接放弃。
-        //
-        // 曾经这里是 `run_on_main_thread { preload(); pump(); }`，等于在事件循环的
-        // 回调栈上再初始化一个 WebView2。debug 构建主线程只有 1 MB 栈，第一次
-        // 弹提醒就把整个应用顶成 stack overflow 退出——下载本身没毛病，是提醒
-        // 把进程带走了。宁可少一条提醒，也不能让应用没了。
-        crate::logs::warn("notify", "提醒窗口不可用，跳过这条桌面提醒");
-        return;
+    let win = match app.get_webview_window(LABEL) {
+        Some(win) => win,
+        None => {
+            // 窗口还没建（第一次弹提醒）：发起一次创建，这条提醒留在队列里，
+            // 等窗口页面挂载后调 `notify_ready` 会重新 pump 出来。
+            request_window(app);
+            return;
+        }
     };
 
     let next = {

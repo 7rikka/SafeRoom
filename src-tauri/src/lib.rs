@@ -37,6 +37,7 @@ mod single_instance;
 mod spray;
 mod state;
 mod steam_config;
+mod thumbs;
 mod tray;
 mod ua;
 mod vtf;
@@ -118,6 +119,15 @@ pub fn run_with(initial: Option<String>) {
 
             logs::attach(handle.clone());
             logs::set_enabled(debug_on);
+            // 列表缩略图缓存在 app_cache_dir/thumbs 下，前端用 asset 协议取。
+            // 这个目录必须显式放行：asset 协议默认什么都不给，不放行就是 403。
+            {
+                let dir = thumbs::cache_dir(&handle);
+                let _ = std::fs::create_dir_all(&dir);
+                if let Err(e) = app.asset_protocol_scope().allow_directory(&dir, true) {
+                    logs::warn("thumbs", format!("缩略图目录放行失败，列表将退回原图：{e}"));
+                }
+            }
             // 上次拖压缩包时没点「取消」就退出的临时 vpk，超过一天的直接清掉。
             import_archive::sweep_sessions();
             // 自绘标题栏的窗口仍会被 DWM 描一圈 1px 边框（深色主题下是黑线），
@@ -184,9 +194,8 @@ pub fn run_with(initial: Option<String>) {
             if let Err(e) = tray::setup(&handle) {
                 logs::warn("tray", format!("托盘图标创建失败：{e}"));
             }
-            // 提醒小窗提前建好并藏着：窗口必须在主线程建，
-            // 不能等到下载完成的通知线程上再建
-            notify::preload(&handle);
+            // 提醒小窗不预建：真要弹第一条提醒时再在主线程建（见 `notify::request_window`），
+            // 省下一整套藏着不用的 WebView2 渲染进程
             // 节点优选：只在用户开着开关、缓存过期时才联网测速。
             // 延后 5s 再开始，别和启动时的扫描、托盘、更新检查抢带宽。
             {
@@ -270,6 +279,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mods_scan,
             commands::cleanup_parts,
             commands::mod_set_enabled_many,
+            commands::mod_thumb,
             commands::mod_image,
             commands::mod_cover_fetch,
             commands::mod_detail,

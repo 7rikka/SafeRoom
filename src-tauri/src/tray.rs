@@ -12,7 +12,8 @@
 //! 画，于是能直接吃同一套 CSS 变量：留白是实色白卡，雾璃是半透明玻璃，配色与明暗
 //! 都跟着主界面走。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{
@@ -41,14 +42,36 @@ const SHADOW_PAD: f64 = 12.0;
 
 /// 每次右键都发一次：页面收到后重新读一遍皮肤 / 明暗 / 配色。
 ///
-/// 菜单窗口是启动时建好藏着的，只在加载时读过一次 localStorage；用户中途换了皮肤，
-/// 下次右键就得靠这个事件把外观刷成新的。
+/// 菜单窗口建好之后会一直藏着复用，页面只在加载时读过一次 localStorage；
+/// 用户中途换了皮肤，下次右键就得靠这个事件把外观刷成新的。
+/// （窗口本身是「指针划到托盘才建」，第一次右键时页面可能还没挂载，
+/// 那种情况下 `TrayMenu.vue` 的 onMounted 会把外观读对。）
 const EVENT_OPEN: &str = "tray://open";
 /// 「打开 MOD 库」：主界面收到就切到库页
 pub const EVENT_NAV: &str = "tray://nav";
 
 /// 正在真退出。钩子先于 `CloseRequested` 生效，靠它区分「关窗口」和「退出程序」。
 static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// 菜单窗口最后一次被用到的时间（毫秒时间戳）。
+///
+/// 菜单窗建好之后一直藏着复用，但它本身是一整套 WebView2 渲染进程。用户一天
+/// 只右键两三次的话，为一个菜单常驻六七十 MB 不划算，闲置久了就销毁，下次
+/// 划到托盘图标上再重建（`warm_menu` 会在 hover 时就动手，来得及）。
+static LAST_USED: AtomicU64 = AtomicU64::new(0);
+
+/// 闲置多久销毁：10 分钟。短了会让「右键—收起—再右键」频繁重建（每次几百毫秒），
+/// 长了等于白占内存；10 分钟足够覆盖连续操作，又不至于过夜还留着。
+const IDLE_DESTROY_MS: u64 = 10 * 60 * 1000;
+/// 多久查一次闲置状态
+const IDLE_CHECK: Duration = Duration::from_secs(60);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 /// 建托盘：左键点图标 = 显示主界面，右键 = 自绘菜单。
 pub fn setup<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -75,6 +98,10 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     rect,
                     ..
                 } => open_menu(app, rect),
+                // 指针一进托盘图标就把菜单窗悄悄建好（不显示）：右键时不用再等
+                // WebView 冷启动，第一帧就是画好的菜单。用户从不碰托盘的话，
+                // 这个窗口永远不会被创建，也就不占那套渲染进程。
+                TrayIconEvent::Enter { .. } | TrayIconEvent::Move { .. } => warm_menu(app),
                 _ => {}
             }
         });
@@ -83,12 +110,67 @@ pub fn setup<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         builder = builder.icon(icon);
     }
     builder.build(app)?;
-
-    // 菜单窗口提前建好藏起来：右键要立刻出来，等 WebView 冷启动会慢半拍
-    if menu_window(app).is_none() {
-        crate::logs::warn("tray", "托盘菜单窗口创建失败，右键将没有反应");
-    }
+    start_idle_reaper(app);
     Ok(())
+}
+
+/// 每分钟看一眼：菜单窗藏着超过 [`IDLE_DESTROY_MS`] 就销毁，把渲染进程还回去。
+fn start_idle_reaper<R: Runtime>(app: &AppHandle<R>) {
+    let handle = app.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(IDLE_CHECK);
+        if handle.get_webview_window(MENU).is_none() {
+            continue;
+        }
+        let sender = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            let Some(win) = sender.get_webview_window(MENU) else {
+                return;
+            };
+            // 还开着（用户把它留在屏幕上了）就先不动，顺手把时间续上
+            if win.is_visible().unwrap_or(false) {
+                LAST_USED.store(now_ms(), Ordering::Relaxed);
+                return;
+            }
+            if now_ms().saturating_sub(LAST_USED.load(Ordering::Relaxed)) < IDLE_DESTROY_MS {
+                return;
+            }
+            // 只在主线程销毁；失败就退一步藏起来，至少别留在屏幕上
+            if win.destroy().is_err() {
+                let _ = win.hide();
+            }
+        });
+    });
+}
+
+/// 正在后台预热菜单窗口。鼠标在图标上会连续发很多 `Move`，别每个都去建一次。
+static WARMING: AtomicBool = AtomicBool::new(false);
+/// 建过一次失败就别再试了，否则每次划过托盘都刷一条警告
+static WARM_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// 睡前预热：指针停在托盘图标上时提前把菜单窗建好（隐藏），右键就能立刻弹出。
+///
+/// 创建动作投递到主线程跑，不在托盘的消息回调栈里直接初始化 WebView2。
+fn warm_menu<R: Runtime>(app: &AppHandle<R>) {
+    if app.get_webview_window(MENU).is_some() || WARM_FAILED.load(Ordering::Relaxed) {
+        return;
+    }
+    if WARMING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let sender = handle.clone();
+        let posted = handle.run_on_main_thread(move || {
+            if menu_window(&sender).is_none() {
+                WARM_FAILED.store(true, Ordering::Relaxed);
+            }
+            WARMING.store(false, Ordering::SeqCst);
+        });
+        if posted.is_err() {
+            WARMING.store(false, Ordering::SeqCst);
+        }
+    });
 }
 
 /// 取（必要时创建）菜单窗口。创建失败返回 `None`。
@@ -118,6 +200,7 @@ fn menu_window<R: Runtime>(app: &AppHandle<R>) -> Option<WebviewWindow<R>> {
         .build()
         .map_err(|e| crate::logs::warn("tray", format!("托盘菜单窗口创建失败：{e}")))
         .ok()?;
+    LAST_USED.store(now_ms(), Ordering::Relaxed);
 
     // 点到别处就收起 —— 右键菜单最基本的期待。
     // 用窗口自己的回调，不和 lib.rs 那个全局 `on_window_event`（管「关窗口藏托盘」）抢。
@@ -139,6 +222,7 @@ fn open_menu<R: Runtime>(app: &AppHandle<R>, rect: Rect) {
     place(&win, rect);
     // 先发事件再显示：页面在隐藏状态下把皮肤 / 配色刷好，弹出时第一帧就是对的
     let _ = win.emit(EVENT_OPEN, ());
+    LAST_USED.store(now_ms(), Ordering::Relaxed);
     if let Err(e) = win.show() {
         crate::logs::warn("tray", format!("托盘菜单弹出失败：{e}"));
         return;

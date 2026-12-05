@@ -597,6 +597,33 @@ fn toggle_in_game(
     Ok(report)
 }
 
+/// 列表用的小封面：返回缩略图在磁盘上的绝对路径（前端转成 asset URL）。
+///
+/// 和 `mod_image` 分开：详情抽屉 / 灯箱要的是原图（就一张，解码多少无所谓），
+/// 列表要的是“看着清楚就行”。这里拿到的图由前端 `<img>` 直接按 URL 加载，
+/// 不再走 base64——那串字符串要驻留在 JS 堆里，长度还是原图的 1.33 倍。
+#[tauri::command]
+pub async fn mod_thumb(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<Option<String>> {
+    let settings = state.settings()?;
+    let dir = crate::thumbs::cache_dir(&app);
+
+    let thumb = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<String>> {
+        let ctx: LibraryContext = libraries::open(&settings, library_id.as_deref())?;
+        let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+        Ok(crate::thumbs::for_mod(&dir, &path)?
+            .map(|p| p.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| AppError::other(format!("生成缩略图异常: {e}")))??;
+
+    Ok(thumb)
+}
+
 /// 懒加载封面图（data URI）。
 #[tauri::command]
 pub async fn mod_image(
