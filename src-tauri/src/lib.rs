@@ -130,6 +130,51 @@ pub fn run_with(initial: Option<String>) {
             }
             // 上次拖压缩包时没点「取消」就退出的临时 vpk，超过一天的直接清掉。
             import_archive::sweep_sessions();
+            // 缩略图巡检：启动 20s 后跑一次，之后每 12 小时一次。
+            //
+            // 清的是三样东西：编码中断留下的 `.jpg.tmp`（宽限十分钟，别抽走正在写的
+            // 那份）、源封面已经换掉或 MOD 已经删掉的野缓存（键里带着源图 mtime，
+            // 对不上任何现存封面就是野的）、以及没人会再读的 `-full` 变体（四个位置
+            // 都不选「完整显示」时它白占磁盘）。延后 20s 是为了不和启动扫描抢磁盘。
+            {
+                let handle = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(20));
+                    loop {
+                        if let Some(state) = handle.try_state::<AppState>() {
+                            if let Ok(settings) = state.settings() {
+                                let dirs: Vec<std::path::PathBuf> = settings
+                                    .libraries
+                                    .iter()
+                                    .map(|lib| std::path::PathBuf::from(&lib.path))
+                                    .collect();
+                                let keep = thumbs::live_keys(&dirs);
+                                // 卡片和表格行走缩略图，两者都不选「完整显示」时
+                                // `-full` 那一份就没有读者了
+                                let keep_full =
+                                    settings.cover_fit.card == settings::COVER_FIT_CONTAIN
+                                        || settings.cover_fit.row == settings::COVER_FIT_CONTAIN;
+                                // 兜底：只对真的落在缓存目录（…\thumbs）里的东西动手。
+                                // 路径算错一次就是几百个文件的误删，一行判断比事后解释便宜；
+                                // 清掉的文件全部进回收站，删错了也能捞回来。
+                                let dir = thumbs::cache_dir(&handle);
+                                if dir.file_name().and_then(|s| s.to_str()) != Some("thumbs") {
+                                    logs::warn(
+                                        "thumbs",
+                                        format!("巡检跳过：缓存目录不像缓存目录 {}", dir.display()),
+                                    );
+                                } else {
+                                    let report = thumbs::sweep(&dir, &keep, keep_full);
+                                    if report.removed() > 0 {
+                                        logs::info("thumbs", report.summary());
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_secs(12 * 3600));
+                    }
+                });
+            }
             // 自绘标题栏的窗口仍会被 DWM 描一圈 1px 边框（深色主题下是黑线），
             // 它在客户区外面，CSS 盖不住，只能把 DWM 的边框颜色关掉。
             #[cfg(windows)]
