@@ -104,6 +104,14 @@ const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
  * 时才请求，滚动过去的会在视口里补上。
  */
 const covers = ref<Record<string, string | null>>({});
+/**
+ * 这行此刻在不在视口附近。
+ *
+ * 缩略图 URL 留着（字符串很小），但离开视口的行把 `<img>` 摘掉：否则几百行
+ * 的封面会被 Chromium 全部解码成位图留在内存里，滚过一遍就是一整屏内存。
+ * 滚回来时重新挂上同一个 URL，命中内存/磁盘缓存，几乎无感。
+ */
+const live = ref<Record<string, boolean>>({});
 const queue: string[] = [];
 let pumping = false;
 /** 同时解几张：串行太慢，开太多又把磁盘和 IPC 压住。
@@ -129,7 +137,8 @@ async function loadCover(name: string) {
     return;
   }
   try {
-    const image = await api.image(activeId.value ?? "", name);
+    // 列表用小缩略图（480×270 的磁盘缓存 + asset URL），不是原图 data URI
+    const image = await api.thumb(activeId.value ?? "", name);
     // 逐键赋值而不是整份替换：换整份对象会让所有已渲染的行都重算一遍
     covers.value[name] = image;
     coverTries.delete(name);
@@ -306,11 +315,11 @@ onMounted(() => {
   observer = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
         const name = (entry.target as HTMLElement).dataset.cover;
-        // 露过一次就不必再盯：加载完的会命中 covers 缓存，没图的也不必反复问
-        observer?.unobserve(entry.target);
-        if (name) enqueue(name);
+        if (!name) continue;
+        // 一直在观察：进视口取图 + 挂上 `<img>`，离开就摘掉，回来再挂
+        live.value[name] = entry.isIntersecting;
+        if (entry.isIntersecting) enqueue(name);
       }
     },
     // 下沿预读 400px：滚动时不至于滚到了才开始读、先看半屏占位符
@@ -836,7 +845,7 @@ const groupDropTarget = ref<string | null>(null);
       <div class="cell name-cell">
         <span class="cover" :style="coverStyle(row.mod)">
           <img
-            v-if="covers[row.mod.fileName]"
+            v-if="covers[row.mod.fileName] && live[row.mod.fileName]"
             :src="covers[row.mod.fileName]!"
             :alt="displayTitle(row.mod)"
             loading="lazy"

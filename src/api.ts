@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open as dialogOpen } from "@tauri-apps/plugin-dialog";
 import { mockApi } from "./mock";
 import type {
@@ -779,6 +779,26 @@ export const api = {
 
   image: (libraryId: string, fileName: string) =>
     call<string | null>("mod_image", { libraryId, fileName }, () => mockApi.image()),
+
+  /**
+   * 列表封面：后端给的是缩略图文件路径，这里转成 asset 协议的 URL。
+   *
+   * 不走 base64：一张封面 base64 之后是原图的 1.33 倍，几百张全躺在 JS 堆里；
+   * 而且 `<img>` 拿到的是 1024×1024 的原图，解码就是 4 MB 位图。缩略图是
+   * 480×270（见 `thumbs.rs`），解码成本只有原来的 1/16。
+   *
+   * 压不出来（格式怪、写盘失败）时退回原图 data URI，宁可多占点也不让卡片空着。
+   */
+  thumb: async (libraryId: string, fileName: string) => {
+    if (!IS_TAURI) return mockApi.image();
+    const path = await call<string | null>(
+      "mod_thumb",
+      { libraryId, fileName },
+      async () => null,
+    );
+    if (path) return convertFileSrc(path);
+    return call<string | null>("mod_image", { libraryId, fileName }, async () => null);
+  },
 
   /**
    * 缺封面时按工坊预览图补下一张（详情面板专用）。

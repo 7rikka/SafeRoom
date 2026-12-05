@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
+import { withThumbSlot } from "@/composables/useThumbGate";
 import { useLibrary } from "@/composables/useLibrary";
 import { IMPORT_TAG, translateTag } from "@/tags";
 import type { ModEntry } from "@/types";
@@ -23,8 +24,15 @@ const props = withDefaults(
      * 拖的是选中项之一就整批搬，否则只搬手上这张。列表视图的批量拖拽是同一套语义。
      */
     dragNames?: string[];
+    /**
+     * 关掉进场动画。
+     *
+     * 窗口化滚动会随着滚动反复挂载/卸载卡片，`fade-up` 每次重来一遍，卡片就会
+     * 在眼皮底下闪一下。由父组件在「只渲染视口附近几行」时置真。
+     */
+    static?: boolean;
   }>(),
-  { size: "md", picked: false, dragNames: () => [] },
+  { size: "md", picked: false, dragNames: () => [], static: false },
 );
 
 const emit = defineEmits<{
@@ -103,14 +111,29 @@ const fallbackStyle = computed<CSSProperties>(
 let retries = 0;
 let retryTimer: number | null = null;
 
+/**
+ * 卡片离视口有多近。
+ *
+ * 库页一屏十几张卡、滚一遍几百张，全都在挂载时取图的话，既会把后端压住，
+ * 也会让 Chromium 把几百张图都解码成位图留在内存里。这里只认「视口附近」的：
+ * 离得远就既不请求、也把已经加载的 `<img>` 摘掉。
+ */
+const nearViewport = ref(false);
+const rootEl = ref<HTMLElement | null>(null);
+let viewObserver: IntersectionObserver | null = null;
+
 async function loadImage() {
+  // 滚出视口后又被回调唤醒的，别再往回填 —— 填完马上又会被清掉
+  if (!nearViewport.value) return;
   if (!props.mod.hasImage || !props.mod.valid) {
     image.value = null;
     return;
   }
   loadingImage.value = true;
   try {
-    image.value = await api.image(activeId.value ?? "", props.mod.fileName);
+    // 列表用小缩略图（480×270 的磁盘缓存 + asset URL），不是原图 data URI；
+    // 加闸口是因为一屏会同时进来几十张，全放开会把 CPU 顶满
+    image.value = await withThumbSlot(() => api.thumb(activeId.value ?? "", props.mod.fileName));
     retries = 0;
   } catch {
     image.value = null;
@@ -128,7 +151,31 @@ async function loadImage() {
   }
 }
 
-onMounted(loadImage);
+onMounted(() => {
+  if (typeof IntersectionObserver === "undefined") {
+    // 老 WebView 没有观察器：退回「挂载即加载」，功能优先
+    nearViewport.value = true;
+    void loadImage();
+    return;
+  }
+  viewObserver = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          nearViewport.value = true;
+          if (!image.value) void loadImage();
+        } else {
+          // 离屏不取图；已经加载的把 `<img>` 摘掉，解码后的位图交给 GC/Chromium 回收
+          nearViewport.value = false;
+          image.value = null;
+        }
+      }
+    },
+    // 预读 600px：滚回来时图已经在了，不至于先看到一排首字母占位
+    { rootMargin: "600px 0px" },
+  );
+  if (rootEl.value) viewObserver.observe(rootEl.value);
+});
 watch(() => props.mod.fileName, loadImage);
 /**
  * 下载完成后补扫时，封面可能还差一步落盘（要联网抓、还要写 meta.json），
@@ -144,13 +191,21 @@ watch(
 
 onBeforeUnmount(() => {
   if (retryTimer !== null) window.clearTimeout(retryTimer);
+  viewObserver?.disconnect();
 });
 </script>
 
 <template>
   <article
+    ref="rootEl"
     class="mod-card"
-    :class="{ off: !mod.enabled, invalid: !mod.valid, sm: size === 'sm', picked }"
+    :class="{
+      off: !mod.enabled,
+      invalid: !mod.valid,
+      sm: size === 'sm',
+      picked,
+      static: props.static,
+    }"
     tabindex="0"
     role="button"
     :aria-label="title"
@@ -248,6 +303,11 @@ onBeforeUnmount(() => {
   transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
   animation: fade-up 0.26s ease both;
   outline: none;
+}
+
+/* 窗口化滚动的卡片不播进场动画：反复挂载会一直闪 */
+.mod-card.static {
+  animation: none;
 }
 
 .mod-card:hover,
