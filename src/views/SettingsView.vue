@@ -2963,7 +2963,7 @@ async function onSyncToSteam() {
                   >
                     <code class="mono">{{ node.ip }}</code>
                   </button>
-                  <span class="geo">{{ node.geo ?? "" }}</span>
+                  <span class="geo" :title="node.geo ?? ''">{{ node.geo ?? "" }}</span>
                   <span class="ms">{{ node.latencyMs }} ms</span>
                   <span class="src">{{ node.source }}</span>
                   <span v-if="cdnUsingIp === node.ip" class="tag">使用中</span>
@@ -4955,7 +4955,11 @@ code.mono {
      四百多 CSS 像素，列给大了整行会横向溢出——行背景（`使用中` 那层绿）只画到
      li 的盒子为止，溢出去的那截按钮就没有底色，看着像背景缺了一块。 */
   display: grid;
-  grid-template-columns: 104px 42px 52px minmax(0, 1fr) 52px auto;
+  /* 归属地这一列按最长的那几个名字给宽：港澳台必须写成「中国香港 / 中国澳门 /
+     中国台湾」，四个字在 12px 下约 48px，原来的 42px 放不下就被折成两行，
+     「中国香港」长出一条「港」。多出来的 20px 从来源那列（1fr）里拿，
+     来源最长也就「alidns·成都」这种，够用。 */
+  grid-template-columns: 104px 62px 52px minmax(0, 1fr) 52px auto;
   align-items: center;
   gap: 10px;
   padding: 5px 8px;
@@ -5026,6 +5030,12 @@ code.mono {
 .cdn-list .geo {
   font-size: 12px;
   color: var(--text-2);
+  /* 一行放不下也不折行：折行的「中国香港」会把整行撑高，旁边几列跟着错位。
+     认得出来的国家名都在六个字以内，真碰上接口退回的长英文名就省略号截断，
+     完整值走 title。 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cdn-list .ms {
