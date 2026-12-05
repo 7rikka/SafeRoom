@@ -1578,19 +1578,23 @@ function openBatchDelete(event: MouseEvent) {
           {{ selected.length ? "禁用选中" : "全部禁用" }}
         </button>
 
-        <div class="view-switch" role="group" aria-label="显示方式">
-          <button
-            v-for="mode in viewModes"
-            :key="mode.key"
-            class="view-btn"
-            :class="{ active: viewMode === mode.key }"
-            :data-tip="`${mode.label} · ${mode.hint}`"
-            :aria-label="`${mode.label}：${mode.hint}`"
-            :aria-pressed="viewMode === mode.key"
-            @click="setViewMode(mode.key)"
-          >
-            <Icon :name="mode.icon" :size="15" />
-          </button>
+        <!-- 显示方式单独占一行：留在按钮流里会和「全部禁用」挤在同一行末尾，
+             换个窗口宽度又掉到下一行，位置飘。flex-basis 100% 让它稳定成第二行。 -->
+        <div class="view-row">
+          <div class="view-switch" role="group" aria-label="显示方式">
+            <button
+              v-for="mode in viewModes"
+              :key="mode.key"
+              class="view-btn"
+              :class="{ active: viewMode === mode.key }"
+              :data-tip="`${mode.label} · ${mode.hint}`"
+              :aria-label="`${mode.label}：${mode.hint}`"
+              :aria-pressed="viewMode === mode.key"
+              @click="setViewMode(mode.key)"
+            >
+              <Icon :name="mode.icon" :size="15" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -2076,6 +2080,14 @@ function openBatchDelete(event: MouseEvent) {
   border-color: var(--danger-text);
 }
 
+/* 显示方式一行：flex-basis 100% 强制换行，右对齐，和上面那排按钮留 2px */
+.view-row {
+  display: flex;
+  justify-content: flex-end;
+  flex: 1 0 100%;
+  margin: 2px 0 0;
+}
+
 .view-switch {
   display: flex;
   gap: 2px;
@@ -2084,7 +2096,6 @@ function openBatchDelete(event: MouseEvent) {
   border: 1px solid var(--border);
   border-radius: 9px;
   flex: 0 0 auto;
-  margin-left: auto;
 }
 
 .view-btn {
@@ -2098,11 +2109,13 @@ function openBatchDelete(event: MouseEvent) {
   transition: background 0.15s, color 0.15s;
 }
 
-/* 自绘提示：右对齐到按钮自身的右边缘，最右边那个也不会被窗口切掉 */
+/* 自绘提示：朝上弹，右对齐到按钮自身的右边缘。
+   朝下时正好压到工具栏面板的下沿 —— 面板是带圆角的半透明底，弹出的那块被截成
+   一条边（截图里就是一条黑边），所以改成往上，落在面板内，怎么都不会被切。 */
 .view-btn::after {
   content: attr(data-tip);
   position: absolute;
-  top: calc(100% + 7px);
+  bottom: calc(100% + 7px);
   right: 0;
   z-index: 40;
   padding: 5px 8px;
@@ -2116,7 +2129,7 @@ function openBatchDelete(event: MouseEvent) {
   white-space: nowrap;
   box-shadow: var(--shadow-md);
   opacity: 0;
-  transform: translateY(-3px);
+  transform: translateY(3px);
   pointer-events: none;
   transition: opacity 0.13s ease 0.12s, transform 0.13s ease 0.12s;
 }
