@@ -40,6 +40,8 @@ export interface GridWindowOptions {
 
 export function useGridWindow(options: GridWindowOptions) {
   const overscan = options.overscanRows ?? 2;
+  /** 量出来的行高低于这个值一定不对（卡片最小也有几十像素），当作「没量到」 */
+  const MIN_ROW_H = 40;
 
   const start = ref(0);
   // 首帧先只挂两屏的量：万一挂载后没能立刻量出布局，也不至于把上千张卡片一次性
@@ -85,7 +87,6 @@ export function useGridWindow(options: GridWindowOptions) {
     if (!thumb || !body) return card.getBoundingClientRect().height;
     return thumb.getBoundingClientRect().height + body.getBoundingClientRect().height + 2;
   }
-
   /**
    * 行高 = 实测最高的那一行；内容超出当前行高时跟着长。
    *
@@ -99,6 +100,9 @@ export function useGridWindow(options: GridWindowOptions) {
     const cards = gridEl.querySelectorAll<HTMLElement>(".mod-card, .group-card");
     for (const card of cards) {
       const natural = naturalHeight(card);
+      // 卡片还没布局出来（页面隐藏、动画中、封面未解码）时量到的是个位数，
+      // 拿它当行高会把网格压成一条线，而且之后再也不触发重算 —— 直接跳过
+      if (natural < MIN_ROW_H) continue;
       if (natural > tallest) tallest = natural;
       if (rowHeight.value && card.scrollHeight - card.clientHeight > 2) {
         // 内容比锁定的行高还高（标题两行 + 标签），把这一行撑上去
@@ -113,6 +117,12 @@ export function useGridWindow(options: GridWindowOptions) {
     const gridEl = options.grid.value;
     const scrollerEl = options.scroller.value;
     if (!gridEl || !scrollerEl) return;
+
+    // 布局还没出来（页面被切走时保活的 `display:none`、切页动画的第一帧）：
+    // 这时候量到的行高、列数、视口高度全是 0，一旦落到 rowHeight 上，
+    // `.grid.uniform` 就把网格锁死成一条线，而 ResizeObserver 之后
+    // 因为尺寸「没再变」也不会重算 —— 必须整轮跳过，等真可见了再来
+    if (gridEl.clientWidth === 0 || scrollerEl.clientHeight === 0) return;
 
     const gap = unref(options.gap);
     const minWidth = unref(options.minColumnWidth);
@@ -135,7 +145,7 @@ export function useGridWindow(options: GridWindowOptions) {
     columns.value = cols;
 
     const measured = measureRowHeight(gridEl);
-    if (measured > 0) rowHeight.value = measured;
+    if (measured >= MIN_ROW_H) rowHeight.value = measured;
     const pitch = (rowHeight.value || estimate) + gap;
 
     // MOD 区块的起点：合集整块排在前面，展开的整行明细也算在内
