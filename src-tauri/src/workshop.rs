@@ -934,6 +934,13 @@ fn body_for_log(text: &str) -> String {
     }
 }
 
+/// 工坊接口语言，固定简体中文。
+///
+/// 以前设置页能选十一种，但能选到的只是「作者做过多语言版本」的标题、标签这类字段；
+/// 简介正文由作者手写，Steam 不做机器翻译，选项摆在那儿反而让人以为能翻简介。
+/// 现在选项去掉，全部请求一律按简体中文走，这里留一个常量方便日后统一改。
+pub const WORKSHOP_LANG: &str = "schinese";
+
 /// 工坊语言名 → Steam 的 ELanguage 枚举值。
 ///
 /// 接口按这个值返回**作者做过多语言版本**的字段；正文简介是作者手写的，
@@ -986,7 +993,7 @@ fn official_details_json(
     timeout: Duration,
     op: &str,
 ) -> AppResult<Vec<serde_json::Value>> {
-    let language = language_code(&settings.workshop_language).to_string();
+    let language = language_code(WORKSHOP_LANG).to_string();
     let mut form: Vec<(String, String)> = Vec::with_capacity(ids.len() + 4);
     form.push(("key".to_string(), key.to_string()));
     for (index, id) in ids.iter().enumerate() {
@@ -1105,7 +1112,7 @@ pub fn verify_key(key: &str, settings: &Settings) -> AppResult<ProbeResult> {
 
 /// 匿名接口批量拉详情：一次请求带 `itemcount=N`。合集必须走批量——逐个问会慢 N 倍。
 fn legacy_details_json(ids: &[String], settings: &Settings) -> AppResult<Vec<serde_json::Value>> {
-    let language = language_code(&settings.workshop_language).to_string();
+    let language = language_code(WORKSHOP_LANG).to_string();
     let mut form: Vec<(String, String)> = Vec::with_capacity(ids.len() + 2);
     form.push(("itemcount".to_string(), ids.len().to_string()));
     for (index, id) in ids.iter().enumerate() {
@@ -1264,7 +1271,7 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
     // 真·中文只在 steamcommunity.com 的 HTML 里。这里走代理抓网页、尽力而为，
     // 抓不到就保持 None，界面回退到接口标题/简介。
     // 顺带把接口没有的东西也抠出来：星级、评价数、tag 分组、作者昵称。
-    let page = language_token(&settings.workshop_language).and_then(|token| {
+    let page = language_token(WORKSHOP_LANG).and_then(|token| {
         crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图 / 作者）…");
         scrape_page(id, token, settings.proxy_url().as_deref())
     });
@@ -1537,7 +1544,7 @@ fn fetch_collection(
     // 合集页和物品页同源：网页里除了中文文案，还有接口不给的星级 / 评价数 / 标签分组。
     // 抓不到（没代理、被墙、结构变了）就保持空，界面自动隐藏这些块。
     let mut page = PageScrape::default();
-    if let Some(token) = language_token(&settings.workshop_language) {
+    if let Some(token) = language_token(WORKSHOP_LANG) {
         crate::logs::progress("正在抓取工坊网页（中文标题 / 评分 / 分类 / 截图）…");
         if let Some(found) = scrape_page(id, token, settings.proxy_url().as_deref()) {
             page = found;
@@ -1811,7 +1818,7 @@ pub fn collection_for_queue(id: &str, settings: &Settings) -> AppResult<Option<Q
 /// 不推 `workshop://progress`：这条跑在后台，任务早进队列了，这时候在工坊页
 /// 顶部闪一句「正在抓取…」只会让人以为解析还没完。
 pub fn collection_cn_meta(id: &str, settings: &Settings) -> Option<(String, Option<String>)> {
-    let token = language_token(&settings.workshop_language)?;
+    let token = language_token(WORKSHOP_LANG)?;
     let page = scrape_page(id, token, settings.proxy_url().as_deref())?;
     let title = page.cn_title.filter(|t| !t.trim().is_empty())?;
     Some((title, page.preview_url))
@@ -2280,7 +2287,7 @@ fn browse_item_from(value: &serde_json::Value) -> BrowseItem {
 }
 
 
-/// 把 `workshop_language`（`schinese` / `english` …）转成工坊网页能用的 `l=` 参数。
+/// 把 `WORKSHOP_LANG` 这类语言名（`schinese` / `english` …）转成工坊网页能用的 `l=` 参数。
 /// API 那条 `language` 参数用数字 code，但网页用 token，两套不一样。
 fn language_token(lang: &str) -> Option<&'static str> {
     Some(match lang.trim().to_ascii_lowercase().as_str() {
@@ -2847,7 +2854,7 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 昵称来自网页那份（下载/补全时本来就要抓这一页，顺带就有）。
     // 网页没抓到就查库内缓存，缓存也没有才留空——界面按 id 显示 SteamID。
     // 不再请求 `profiles/<id>/?xml=1`：它 429 得很勤，代价大于收益。
-    let page = language_token(&settings.workshop_language)
+    let page = language_token(WORKSHOP_LANG)
         .and_then(|token| scrape_page(id, token, settings.proxy_url().as_deref()));
     let author = page
         .as_ref()
@@ -2929,7 +2936,7 @@ pub fn items_meta(ids: &[String], settings: &Settings) -> AppResult<Vec<Workshop
 
 /// 只取「工坊网页简体中文页」上的标题和简介。
 ///
-/// 不管 `workshop_language` 设成什么，这里一律要 `schinese`：
+/// 不管别处用的是哪个 `l=` 参数，这里一律要 `schinese`：
 /// 用户要的就是中文那份文案，接口返回的作者原文对中文界面没意义。
 pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
     if let Ok(cache) = desc_cache().lock() {
