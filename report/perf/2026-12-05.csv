@@ -1,0 +1,35 @@
+run_id,build,commit,date,scenario,metric,value,unit,p50,p95,p99,cpu_pct,ws_mb,handles,node_ip,notes
+grid500,release,56f22a5,2026-12-05,grid-500,first_screen,1283,ms,,,,,,,,nav to first content
+grid500,release,56f22a5,2026-12-05,grid-500,frame_ms,721,frames,8.3,8.7,8.9,,,,,long>50ms=0
+grid500,release,56f22a5,2026-12-05,grid-500,dom_nodes,3293,nodes,,,,,,,,cards=20;rows=0
+grid500,release,56f22a5,2026-12-05,grid-500,js_heap,17.2,MB,,,,,,,,"after render, no gc"
+grid2000,release,56f22a5,2026-12-05,grid-2000,first_screen,833,ms,,,,,,,,nav to first content
+grid2000,release,56f22a5,2026-12-05,grid-2000,frame_ms,721,frames,8.3,8.5,8.8,,,,,long>50ms=0
+grid2000,release,56f22a5,2026-12-05,grid-2000,dom_nodes,3305,nodes,,,,,,,,cards=20;rows=0
+grid2000,release,56f22a5,2026-12-05,grid-2000,js_heap,26.1,MB,,,,,,,,"after render, no gc"
+grid5000,release,56f22a5,2026-12-05,grid-5000,first_screen,829,ms,,,,,,,,nav to first content
+grid5000,release,56f22a5,2026-12-05,grid-5000,frame_ms,721,frames,8.3,8.6,8.8,,,,,long>50ms=0
+grid5000,release,56f22a5,2026-12-05,grid-5000,dom_nodes,3305,nodes,,,,,,,,cards=20;rows=0
+grid5000,release,56f22a5,2026-12-05,grid-5000,js_heap,27.3,MB,,,,,,,,"after render, no gc"
+thumb5000,release,56f22a5,2026-12-05,thumb-5000,first_screen,825,ms,,,,,,,,nav to first content
+thumb5000,release,56f22a5,2026-12-05,thumb-5000,frame_ms,593,frames,8.4,16.7,24.9,,,,,long>50ms=0
+thumb5000,release,56f22a5,2026-12-05,thumb-5000,dom_nodes,4019,nodes,,,,,,,,cards=49;rows=0
+thumb5000,release,56f22a5,2026-12-05,thumb-5000,js_heap,43.7,MB,,,,,,,,"after render, no gc"
+list500,release,56f22a5,2026-12-05,list-500,first_screen,825,ms,,,,,,,,nav to first content
+list500,release,56f22a5,2026-12-05,list-500,frame_ms,722,frames,8.3,8.4,8.6,,,,,long>50ms=0
+list500,release,56f22a5,2026-12-05,list-500,dom_nodes,23824,nodes,,,,,,,,cards=0;rows=500
+list500,release,56f22a5,2026-12-05,list-500,js_heap,41.2,MB,,,,,,,,"after render, no gc"
+list2000,release,56f22a5,2026-12-05,list-2000,first_screen,858,ms,,,,,,,,nav to first content
+list2000,release,56f22a5,2026-12-05,list-2000,frame_ms,652,frames,8.3,8.5,75,,,,,long>50ms=8
+list2000,release,56f22a5,2026-12-05,list-2000,dom_nodes,86811,nodes,,,,,,,,cards=0;rows=2000
+list2000,release,56f22a5,2026-12-05,list-2000,js_heap,183.6,MB,,,,,,,,"after render, no gc"
+list5000,release,56f22a5,2026-12-05,list-5000,first_screen,941,ms,,,,,,,,nav to first content
+list5000,release,56f22a5,2026-12-05,list-5000,frame_ms,359,frames,8.3,8.5,208.5,,,,,long>50ms=15
+list5000,release,56f22a5,2026-12-05,list-5000,dom_nodes,212809,nodes,,,,,,,,cards=0;rows=5000
+list5000,release,56f22a5,2026-12-05,list-5000,js_heap,452.9,MB,,,,,,,,"after render, no gc"
+mem-home-idle,release,56f22a5,2026-12-05,library,working_set,596,MB,,,,,596,,,home idle
+mem-grid500-top,release,56f22a5,2026-12-05,library,working_set,718,MB,,,,,718,,,card view 500 at top
+mem-grid5000-top,release,56f22a5,2026-12-05,library,working_set,721,MB,,,,,721,,,card view 5000 at top
+mem-grid5000-scanned,release,56f22a5,2026-12-05,library,working_set,989,MB,,,,,989,,,"card view 5000 after full traversal, GPU 546MB"
+mem-list500,release,56f22a5,2026-12-05,library,working_set,742,MB,,,,,742,,,table 500
+mem-list5000,release,56f22a5,2026-12-05,library,working_set,1179,MB,,,,,1179,,,"table 5000, renderer 525MB"

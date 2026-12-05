@@ -1,0 +1,78 @@
+{
+  "view": "list",
+  "count": 2000,
+  "measuredAt": "2026-12-05T07:16:34.222Z",
+  "firstScreenMs": 858,
+  "navMs": 279,
+  "bootSettleMs": 779,
+  "settleMs": 624,
+  "fps": {
+    "frames": 652,
+    "p50": 8.3,
+    "p95": 8.5,
+    "p99": 75,
+    "max": 83.4,
+    "long50": 8,
+    "long100": 0
+  },
+  "dom": {
+    "nodes": 86811,
+    "cards": 0,
+    "pads": 0,
+    "rows": 2000,
+    "images": 27
+  },
+  "domAfter": {
+    "nodes": 86811,
+    "cards": 0,
+    "pads": 0,
+    "rows": 2000,
+    "images": 41
+  },
+  "heap": {
+    "before": {
+      "heapMB": 184.7,
+      "limitMB": 4192
+    },
+    "after": {
+      "heapMB": 183.6,
+      "limitMB": 4192
+    }
+  },
+  "table": {
+    "rows": 2000,
+    "rowH": 48
+  },
+  "asserts": [
+    {
+      "name": "行数 = 条目数（表格全量渲染）",
+      "ok": true,
+      "detail": {
+        "rows": 2000,
+        "expected": 2000
+      }
+    }
+  ],
+  "cdpMetrics": {
+    "before": {
+      "Documents": 4,
+      "Nodes": 5258,
+      "LayoutCount": 0,
+      "RecalcStyleCount": 1,
+      "JSHeapUsedSize": 6325340,
+      "JSHeapTotalSize": 10948608
+    },
+    "after": {
+      "Documents": 2,
+      "Nodes": 134894,
+      "LayoutCount": 42,
+      "RecalcStyleCount": 73,
+      "JSHeapUsedSize": 191548984,
+      "JSHeapTotalSize": 254586880
+    }
+  },
+  "processMemory": {
+    "appWSMB": 34,
+    "webviewCountAllApps": 37
+  }
+}

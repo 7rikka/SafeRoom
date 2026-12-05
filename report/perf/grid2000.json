@@ -1,0 +1,184 @@
+{
+  "view": "grid",
+  "count": 2000,
+  "measuredAt": "2026-12-05T07:25:28.699Z",
+  "firstScreenMs": 833,
+  "navMs": 91,
+  "bootSettleMs": 766,
+  "badgeMs": 1037,
+  "convergeMs": 762,
+  "fps": {
+    "frames": 721,
+    "p50": 8.3,
+    "p95": 8.5,
+    "p99": 8.8,
+    "max": 9.3,
+    "long50": 0,
+    "long100": 0
+  },
+  "dom": {
+    "nodes": 3305,
+    "cards": 20,
+    "pads": 1,
+    "rows": 0,
+    "images": 32
+  },
+  "domAfter": {
+    "nodes": 3618,
+    "cards": 32,
+    "pads": 2,
+    "rows": 0,
+    "images": 36
+  },
+  "heap": {
+    "before": {
+      "heapMB": 16.4,
+      "limitMB": 4192
+    },
+    "after": {
+      "heapMB": 26.1,
+      "limitMB": 4192
+    }
+  },
+  "grid": {
+    "cards": 20,
+    "rowHeight": "246px",
+    "totalHeight": 130984,
+    "scrollHeight": 130984,
+    "bottomGap": 129690,
+    "cardH": 246,
+    "cols": 4,
+    "uniform": true,
+    "padTop": "span 495"
+  },
+  "gridShots": [
+    {
+      "ratio": 0,
+      "scrollTop": 0,
+      "cards": 20,
+      "rowHeight": "246px",
+      "totalHeight": 130984,
+      "scrollHeight": 130984,
+      "bottomGap": 129690,
+      "cardH": 246,
+      "cols": 4,
+      "uniform": true,
+      "padTop": "span 495"
+    },
+    {
+      "ratio": 0.35,
+      "scrollTop": 130383,
+      "cards": 20,
+      "rowHeight": "246px",
+      "totalHeight": 130984,
+      "scrollHeight": 130984,
+      "bottomGap": 0,
+      "cardH": 246,
+      "cols": 4,
+      "uniform": true,
+      "padTop": "span 495"
+    },
+    {
+      "ratio": 0.7,
+      "scrollTop": 91268,
+      "cards": 28,
+      "rowHeight": "246px",
+      "totalHeight": 130984,
+      "scrollHeight": 130984,
+      "bottomGap": 38514,
+      "cardH": 246,
+      "cols": 4,
+      "uniform": true,
+      "padTop": "span 346"
+    },
+    {
+      "ratio": 1,
+      "scrollTop": 130383,
+      "cards": 20,
+      "rowHeight": "246px",
+      "totalHeight": 130984,
+      "scrollHeight": 130984,
+      "bottomGap": 0,
+      "cardH": 246,
+      "cols": 4,
+      "uniform": true,
+      "padTop": "span 495"
+    }
+  ],
+  "asserts": [
+    {
+      "name": "四处滚动位置总高一致（±2px）",
+      "ok": true,
+      "detail": {
+        "heights": [
+          130984,
+          130984,
+          130984,
+          130984
+        ],
+        "spread": 0
+      }
+    },
+    {
+      "name": "滚到底无累积空白（±2px）",
+      "ok": true,
+      "detail": {
+        "bottomGap": 0
+      }
+    },
+    {
+      "name": "DOM 卡片数不随条目数线性增长",
+      "ok": true,
+      "detail": {
+        "cards": 20,
+        "cols": 4,
+        "cardH": 246
+      }
+    },
+    {
+      "name": "无卡片被裁切",
+      "ok": true,
+      "detail": {
+        "clipped": 0
+      }
+    },
+    {
+      "name": "反复滚动后行高不变",
+      "ok": true,
+      "detail": {
+        "before": "246px",
+        "after": "246px"
+      }
+    },
+    {
+      "name": "反复滚动后总高不变",
+      "ok": true,
+      "detail": {
+        "before": 130984,
+        "after": 130984
+      }
+    }
+  ],
+  "cdpMetrics": {
+    "before": {
+      "Documents": 4,
+      "Nodes": 5258,
+      "LayoutCount": 0,
+      "RecalcStyleCount": 0,
+      "JSHeapUsedSize": 6322756,
+      "JSHeapTotalSize": 10686464
+    },
+    "after": {
+      "Documents": 2,
+      "Nodes": 10963,
+      "LayoutCount": 593,
+      "RecalcStyleCount": 691,
+      "JSHeapUsedSize": 26415084,
+      "JSHeapTotalSize": 43683840
+    }
+  },
+  "processMemory": {
+    "appWSMB": 35.3,
+    "webviewCountAllApps": 37
+  }
+}
