@@ -237,13 +237,13 @@ pub fn run_with(initial: Option<String>) {
                     tray::hide_menu(window.app_handle());
                 }
             }
-            // 主窗口点 X：藏到托盘不退出。下载队列、深链监听、清扫线程都不受影响，
-            // 真正的退出在托盘右键菜单里（`tray::exit`，那时 QUITTING 是 true）。
+            // 主窗口点 X：按设置决定收进托盘还是退出。两种都先 prevent_close——
+            // 就算是退出也统一走 `tray::exit`，QUITTING 旗子和窗口销毁只留一条路径。
+            // 真退出时如果队列里还有没跑完的下载，会先让前端弹一次确认。
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if tray::should_hide(window.label()) {
+                if window.label() == tray::MAIN && !tray::is_quitting() {
                     api.prevent_close();
-                    let _ = window.hide();
-                    logs::info("tray", "主窗口已收进托盘（程序仍在运行）");
+                    tray::on_main_close(window.app_handle());
                     return;
                 }
             }
@@ -416,7 +416,8 @@ pub fn run_with(initial: Option<String>) {
             commands::list_prune,
             commands::list_reorder,
             commands::list_apply_push,
-            commands::workshop_language_set,
+            commands::close_behavior_set,
+            commands::app_quit,
             commands::debug_mode_set,
             commands::update_check,
             commands::update_download,

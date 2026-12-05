@@ -298,9 +298,6 @@ pub struct Settings {
     /// 代理密码。这份配置和 `settings.json` 里的其它内容一样是**明文**存的，
     /// 界面上也直说了——本机配置没有可用的密钥环，不假装加密。
     pub proxy_password: Option<String>,
-    /// 工坊接口的语言（`schinese` / `tchinese` / `english` / `japanese` …）。
-    /// Steam 只会返回作者做过多语言版本的字段，简介原文由作者撰写，不会被翻译。
-    pub workshop_language: String,
     /// Steam Web API Key（32 位十六进制），在 https://steamcommunity.com/dev/apikey 申请。
     /// **只在「自带 Key」模式下使用**：该模式下所有有 Key 版的请求都带它，
     /// 失败直接报错、不回退匿名；匿名模式下这一项会清空，不留残留。
@@ -401,6 +398,12 @@ pub struct Settings {
     pub server_filters: ServerFilters,
     /// 启动后默认打开哪个页面：home / library / workshop / downloads / toolbox / settings
     pub start_view: String,
+    /// 点主窗口关闭按钮时的行为：`tray`（默认，收进托盘）/ `quit`（退出程序）。
+    ///
+    /// 存 String 不存 enum，和 `download_strategy` 同理：枚举反序列化失败会让整份
+    /// Settings 落回 default，一个手改错的值不该带走其它配置。
+    /// `quit` 也不是无条件的——真有下载在跑时，退出前会弹一次确认。
+    pub close_behavior: String,
     /// 搜服务器时是否经上面那份 HTTP 代理出去。
     ///
     /// 列表统一从中转接口（HTTPS）取，中转那边自己出网，多数网络直连就够；
@@ -474,7 +477,6 @@ impl Default for Settings {
             proxy: None,
             proxy_username: None,
             proxy_password: None,
-            workshop_language: "schinese".to_string(),
             steam_api_key: None,
             request_mode: REQUEST_MODE_UNSET.to_string(),
             first_run_done: false,
@@ -501,6 +503,7 @@ impl Default for Settings {
             server_page_size: DEFAULT_SERVER_PAGE_SIZE,
             server_filters: ServerFilters::default(),
             start_view: DEFAULT_START_VIEW.to_string(),
+            close_behavior: CLOSE_BEHAVIOR_TRAY.to_string(),
             server_via_proxy: true,
             server_blocks: Vec::new(),
             server_blacklist: Vec::new(),
@@ -561,6 +564,17 @@ pub const DEFAULT_DOWNLOAD_BLOCK_MB: u64 = 8;
 /// 让一堆小 MOD 不用一个个排队；开太多会互相抢带宽，所以上限给 5。
 pub const DEFAULT_CONCURRENT_DOWNLOADS: u32 = 2;
 pub const MAX_CONCURRENT_DOWNLOADS: u32 = 5;
+
+/// 点主窗口关闭按钮时的行为：收进托盘（默认）。
+///
+/// 托盘那套「关了还在跑」是下载队列、深链监听这些后台活的基础，所以默认不动。
+/// 但只留一个出口也有代价：用户想退的时候得先想起来「右键托盘」，
+/// 找不到就一直挂着进程。给它一个选项，默认仍是收进托盘。
+pub const CLOSE_BEHAVIOR_TRAY: &str = "tray";
+/// 点主窗口关闭按钮时的行为：直接退出程序。
+pub const CLOSE_BEHAVIOR_QUIT: &str = "quit";
+/// 关闭行为的白名单，认不出来的值一律当「收进托盘」。
+pub const CLOSE_BEHAVIORS: [&str; 2] = [CLOSE_BEHAVIOR_TRAY, CLOSE_BEHAVIOR_QUIT];
 
 /// 安装到游戏 addons 的默认方式。
 ///
@@ -671,6 +685,11 @@ impl Settings {
         // 这里不能置 first_run_done，否则老配置升级也会弹首启框
         if !REQUEST_MODES.contains(&self.request_mode.as_str()) {
             self.request_mode = REQUEST_MODE_UNSET.to_string();
+        }
+
+        // 关闭按钮行为：白名单，认不出来（手改错 / 老版本没这一项）一律收进托盘
+        if !CLOSE_BEHAVIORS.contains(&self.close_behavior.as_str()) {
+            self.close_behavior = CLOSE_BEHAVIOR_TRAY.to_string();
         }
 
         // 切页动画：效果和缓动是白名单（认不出来回落默认），时长是连续量（夹到边界）

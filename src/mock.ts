@@ -16,6 +16,7 @@ import type {
   DebugLogLine,
   DownloadTask,
   DownloadStrategy,
+  CloseBehavior,
   DroppedFile,
   EnqueueResult,
   FavoriteItem,
@@ -286,7 +287,6 @@ let settings: Settings = {
   proxy: null,
   proxyUsername: null,
   proxyPassword: null,
-  workshopLanguage: "schinese",
   steamApiKey: null,
   // 浏览器预览不弹首启引导
   requestMode: "anonymous",
@@ -299,6 +299,7 @@ let settings: Settings = {
   serverPageSize: 200,
   serverFilters: { map: "", players: "any", ping: "any", vac: "any" },
   startView: "home",
+  closeBehavior: "tray",
   serverViaProxy: true,
   serverBlocks: [],
   serverBlacklist: [],
@@ -1597,12 +1598,6 @@ export const mockApi = {
     return (await this.scan(libraryId)).mods.filter((m) => m.fileName !== fileName);
   },
 
-  async setWorkshopLanguage(language: string): Promise<Settings> {
-    await delay(60);
-    settings = { ...settings, workshopLanguage: language };
-    return settings;
-  },
-
   async serverDetail(addr: string): Promise<ServerDetail> {
     await delay(500);
     return {
@@ -2400,6 +2395,12 @@ export const mockApi = {
   async setLaunchOptions(options: string): Promise<Settings> {
     await delay(120);
     settings = { ...settings, launchOptions: options.split(/\s+/).filter(Boolean).join(" ") };
+    return settings;
+  },
+
+  async setCloseBehavior(behavior: CloseBehavior): Promise<Settings> {
+    await delay(60);
+    settings = { ...settings, closeBehavior: behavior };
     return settings;
   },
 

@@ -14,11 +14,12 @@ import ToastHost from "@/components/ToastHost.vue";
 import UpdateBanner from "@/components/UpdateBanner.vue";
 import UpdateDialog from "@/components/UpdateDialog.vue";
 import VerifyHud from "@/components/VerifyHud.vue";
-import { api, onDeeplink, onTrayNav } from "@/api";
+import { api, onDeeplink, onQuitConfirm, onTrayNav } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
 import { useToast } from "@/composables/useToast";
+import { ask } from "@/composables/useConfirm";
 import { useUpdate } from "@/composables/useUpdate";
 import { isViewKey, NAV_ITEMS, startViewTab, type ToolboxTab } from "@/nav";
 import type { DeeplinkNotice, ModEntry, SettingsAnchor, ViewKey } from "@/types";
@@ -166,6 +167,7 @@ onMounted(() => {
   void downloads.init();
   void bindDeeplink();
   void bindTrayNav();
+  void bindQuitConfirm();
   window.addEventListener("keydown", onDebugShortcut);
   window.addEventListener("mousedown", onMouseNavDown);
   window.addEventListener("mouseup", onMouseNavUp);
@@ -245,6 +247,29 @@ let deeplinkBound = false;
 async function bindTrayNav() {
   await onTrayNav((target) => {
     if (isViewKey(target) && target !== "settings") switchView(target);
+  });
+}
+
+/**
+ * 后端想退出、但队列里还有下载在跑：先在这里问一句。
+ *
+ * 点 X（关了就走的那种设置）和托盘菜单的「退出」都会走到这里；后端已经
+ * `prevent_close` 过，所以用户点「继续下载」就什么都不做、窗口照旧。
+ *
+ * 退出确实会中断：重启时那些没跑完的记录会被标成「已中断」，得重新添加，
+ * 所以文案要说清楚，而不是只写「确定要退出吗」。
+ */
+async function bindQuitConfirm() {
+  await onQuitConfirm(async (running) => {
+    const ok = await ask({
+      title: "还有下载没跑完",
+      message: `队列里还有 ${running} 个任务在跑或排队，现在退出会中断它们。`,
+      detail: "未完成的分块不会保留：下次启动时这些记录会标为「已中断」，需要重新添加。",
+      confirmText: "仍然退出",
+      cancelText: "继续下载",
+      danger: true,
+    });
+    if (ok) await api.quitApp();
   });
 }
 

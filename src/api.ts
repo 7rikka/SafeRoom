@@ -26,6 +26,7 @@ import type {
   FavoriteItem,
   DownloadTask,
   DownloadStrategy,
+  CloseBehavior,
   GroupDownloadItem,
   DroppedFile,
   EnqueueResult,
@@ -346,6 +347,8 @@ const COMMAND_ZH: Record<string, string> = {
   servers_browse: "浏览服务器列表",
   servers_query: "查询服务器",
   settings_get: "读取设置",
+  close_behavior_set: "设置关闭按钮行为",
+  app_quit: "退出程序",
   image_meta: "读取图片大小",
   image_save: "保存图片",
   image_fetch: "抓取外链图片",
@@ -356,7 +359,6 @@ const COMMAND_ZH: Record<string, string> = {
   vpk_summary: "读取 VPK 结构",
   vtf_inspect: "解析 VTF",
   vtf_preview: "预览 VTF",
-  workshop_language_set: "设置工坊语言",
   workshop_resolve: "解析工坊链接",
   workshop_page_desc: "读取工坊简介",
   authors_list: "读取作者缓存",
@@ -680,6 +682,23 @@ export async function onTrayNav(
   return unlisten;
 }
 
+/**
+ * 后端想退出、但队列里还有下载在跑：先让界面问一句。
+ *
+ * 载荷是还没收尾的任务数（暂停的不算）。用户确认后调 `api.quitApp()`；
+ * 取消就什么都不做——后端那边已经 `prevent_close` 过，窗口还在。
+ */
+export async function onQuitConfirm(
+  handler: (running: number) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<number>("app://quit-confirm", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
 export const api = {
   bootstrap: () => call<Bootstrap>("bootstrap", undefined, mockApi.bootstrap),
 
@@ -715,6 +734,20 @@ export const api = {
     call<Settings>("launch_options_set", { options }, () =>
       mockApi.setLaunchOptions(options),
     ),
+
+  /**
+   * 点主窗口关闭按钮时的行为。
+   *
+   * 只落配置，判定在 Rust 侧（`tray::on_main_close`）——点 X 和托盘菜单的「退出」
+   * 共用同一段逻辑，不会出现两边行为不一致。
+   */
+  setCloseBehavior: (behavior: CloseBehavior) =>
+    call<Settings>("close_behavior_set", { behavior }, () =>
+      mockApi.setCloseBehavior(behavior),
+    ),
+
+  /** 确认退出：前端已经在「有下载没跑完」的弹框里问过一次，这里不再二次确认 */
+  quitApp: () => call<void>("app_quit", undefined, () => Promise.resolve()),
 
   /* ---- 库 ---- */
   libraries: () => call<LibraryPayload>("library_list", undefined, mockApi.libraries),
@@ -1375,12 +1408,6 @@ export const api = {
   /** 外链图片兜底：后端抓回来转成 data: URL（简介里的图床直连常被墙） */
   fetchImage: (url: string) =>
     call<string>("image_fetch", { url }, () => Promise.resolve("")),
-
-  /** 工坊接口语言 */
-  setWorkshopLanguage: (language: string) =>
-    call<Settings>("workshop_language_set", { language }, () =>
-      mockApi.setWorkshopLanguage(language),
-    ),
 
   /* ---- 工坊 ---- */
   /** 单个物品返回 `kind: "item"`，合集返回 `kind: "collection"` + 子项清单 */

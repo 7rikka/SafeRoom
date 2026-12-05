@@ -4610,6 +4610,29 @@ pub fn app_info(app: AppHandle) -> AppResult<serde_json::Value> {
     }))
 }
 
+/* ---------------- 窗口与退出 ---------------- */
+
+/// 点主窗口关闭按钮时的行为：`tray`（收进托盘，默认）/ `quit`（退出程序）。
+///
+/// 只改一个字符串，退出与否的判定在 `tray::on_main_close` 里做——那边点 X 和
+/// 托盘菜单的「退出」走同一段逻辑，不会出现两条路行为不一致。
+#[tauri::command]
+pub fn close_behavior_set(state: State<'_, AppState>, behavior: String) -> AppResult<Settings> {
+    let value = behavior.trim().to_ascii_lowercase();
+    if !crate::settings::CLOSE_BEHAVIORS.contains(&value.as_str()) {
+        return Err(AppError::other(format!("不支持的关闭行为：{behavior}")));
+    }
+    state.mutate_settings(|s| s.close_behavior = value)
+}
+
+/// 用户在「还有下载没跑完」的确认框里选了「仍然退出」。
+///
+/// 直接退，不再问第二次：能走到这个命令，说明前端已经确认过一遍。
+#[tauri::command]
+pub fn app_quit(app: AppHandle) {
+    crate::tray::exit(&app);
+}
+
 /* ---------------- 界面偏好 ---------------- */
 
 /// 保存界面偏好（标签语言 / 标签来源 / 正文语言 / 服务器区域 / 服务器分页大小）。
@@ -4664,20 +4687,6 @@ pub fn settings_set_ui(
             }
         }
     })
-}
-
-/// 选择工坊接口的语言（影响作者做了多语言版本的标题/标签，正文简介不会被翻译）。
-#[tauri::command]
-pub fn workshop_language_set(state: State<'_, AppState>, language: String) -> AppResult<Settings> {
-    let lang = language.trim().to_ascii_lowercase();
-    let allowed = [
-        "schinese", "tchinese", "english", "japanese", "koreana", "russian", "spanish", "french",
-        "german", "portuguese", "brazilian",
-    ];
-    if !allowed.contains(&lang.as_str()) {
-        return Err(AppError::other(format!("不支持的语言：{language}")));
-    }
-    state.mutate_settings(|s| s.workshop_language = lang)
 }
 
 /// 「补全工坊信息」的中止开关：几千条的长循环里每处理一条看一次。

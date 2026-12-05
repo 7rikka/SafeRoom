@@ -969,6 +969,22 @@ impl DownloadManager {
         self.active.load(Ordering::Relaxed)
     }
 
+    /// 还在跑、且不是用户自己暂停的任务数。
+    ///
+    /// 「暂停」不算：它在等用户点继续，退出再进来仍是暂停，不会丢进度、也不是
+    /// 「正在下载」。退出确认框拿这个数决定要不要拦一下。
+    pub fn running_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .map(|tasks| {
+                tasks
+                    .iter()
+                    .filter(|t| t.is_active() && t.status != "paused")
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
     fn inc_active(&self) {
         self.active.fetch_add(1, Ordering::Relaxed);
     }

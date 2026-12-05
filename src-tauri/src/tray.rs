@@ -1,10 +1,11 @@
-//! 托盘图标、右键菜单、「关闭窗口不退出」。
+//! 托盘图标、右键菜单、「关闭窗口去哪」。
 //!
-//! 关掉主窗口只把它藏起来，程序留在任务栏右下角：下载队列、深链监听、
-//! 半成品清扫都还在跑，点托盘图标随时叫回来。真正退出走托盘右键菜单。
+//! 点主窗口的关闭按钮有两种去处，由设置里的 `close_behavior` 决定：默认收进托盘
+//! （下载队列、深链监听、半成品清扫都还在跑，点托盘图标随时叫回来），也可以选
+//! 「完全退出程序」。
 //!
-//! 为什么不给「关闭时退出」的开关：一旦加了，用户点 X 之后按习惯会再打开任务管理器
-//! 确认一遍，反而更麻烦；退出这条路径放在托盘菜单里，位置固定、也不用记快捷键。
+//! 不管走哪条路，真退出前都会数一眼队列：还有没跑完的下载时先弹一次确认，
+//! 免得一按 X 把正下到一半的任务连着进程一起带走。
 //!
 //! 菜单为什么是自己画的（而不是 `Menu::with_items`）：
 //! 原生菜单由系统绘制，配色、圆角、字体一样都改不了，摆在精心调过皮肤的主界面旁边
@@ -312,18 +313,64 @@ pub fn exit<R: Runtime>(app: &AppHandle<R>) {
     app.exit(0);
 }
 
+/// 「退出被拦下、等用户确认」事件。载荷是还在跑的任务数。
+pub const EVENT_QUIT_CONFIRM: &str = "app://quit-confirm";
+
+/// 已经在退出流程里了（放行关闭，别再拦一次）。
+pub fn is_quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
+/// 关窗口时该不该收进托盘：读设置，坏值（手改错 / 老配置没这一项）按默认。
+fn close_to_tray<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let behavior = app
+        .try_state::<crate::state::AppState>()
+        .and_then(|state| state.settings().ok())
+        .map(|s| s.close_behavior)
+        .unwrap_or_else(|| crate::settings::CLOSE_BEHAVIOR_TRAY.to_string());
+    behavior != crate::settings::CLOSE_BEHAVIOR_QUIT
+}
+
+/// 退出前的统一入口：有下载在跑就先问一句，没有就直接退。
+///
+/// 返回 `true` 表示已经发起退出，调用方不用再做什么；`false` 表示被拦下了——
+/// 前端会收到 [`EVENT_QUIT_CONFIRM`]，由用户在弹框里决定退不退。
+pub fn request_quit<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let running = app
+        .try_state::<crate::state::AppState>()
+        .map(|state| state.downloads.running_count())
+        .unwrap_or(0);
+    if running == 0 {
+        exit(app);
+        return true;
+    }
+    // 窗口可能正藏在托盘里：不叫回来，弹框就没地方显示
+    reveal(app);
+    let _ = app.emit_to(MAIN, EVENT_QUIT_CONFIRM, running);
+    crate::logs::info("tray", format!("{running} 个下载任务未完成，退出前先确认"));
+    false
+}
+
+/// 主窗口点了关闭按钮。
+///
+/// 两种去处都先 `prevent_close`（见 `lib.rs` 的调用点）：就算是要退出，也统一走
+/// [`exit`]，那样 QUITTING 旗子和窗口销毁只有一条路径，不会漏清理。
+pub fn on_main_close<R: Runtime>(app: &AppHandle<R>) {
+    if close_to_tray(app) {
+        if let Some(win) = app.get_webview_window(MAIN) {
+            let _ = win.hide();
+        }
+        crate::logs::info("tray", "主窗口已收进托盘（程序仍在运行）");
+        return;
+    }
+    request_quit(app);
+}
+
 /// 收起菜单窗口（已经藏起来、没建过都算成功）。
 pub fn hide_menu<R: Runtime>(app: &AppHandle<R>) {
     if let Some(win) = app.get_webview_window(MENU) {
         let _ = win.hide();
     }
-}
-
-/// 关窗口时是不是该藏起来（而不是退出）。
-///
-/// 调试窗口、提醒小窗各有自己的逻辑，只有主窗口走这条路。
-pub fn should_hide(label: &str) -> bool {
-    label == MAIN && !QUITTING.load(Ordering::SeqCst)
 }
 
 /* ---------------- 菜单页回调 ---------------- */
@@ -346,7 +393,10 @@ pub fn tray_menu_action(app: AppHandle, action: String) {
             reveal(&app);
             let _ = app.emit_to(MAIN, EVENT_NAV, "library");
         }
-        "quit" => exit(&app),
+        // 托盘里的「退出」和点 X 走同一条路：有下载在跑就先问一句
+        "quit" => {
+            request_quit(&app);
+        }
         other => crate::logs::warn("tray", format!("未知的托盘菜单动作：{other}")),
     }
 }

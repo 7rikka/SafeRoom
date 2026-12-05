@@ -173,6 +173,12 @@ export type PageMotionEase = "standard" | "soft" | "decel" | "spring";
 /** 访问模式：匿名走中转/匿名接口；API 模式所有有 Key 版的请求都带用户的 Key */
 export type RequestMode = "anonymous" | "own_key";
 
+/**
+ * 点主窗口关闭按钮时的行为。取值和后端 `settings::CLOSE_BEHAVIORS` 一一对应：
+ * `tray` 收进托盘（默认）／`quit` 退出程序。
+ */
+export type CloseBehavior = "tray" | "quit";
+
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
@@ -210,8 +216,6 @@ export interface Settings {
   proxyUsername: string | null;
   /** 代理密码。和 settings.json 里其它配置一样是明文存的 */
   proxyPassword: string | null;
-  /** 工坊接口语言：schinese / tchinese / english / japanese … */
-  workshopLanguage: string;
   /** Steam Web API Key（32 位十六进制）；只在「API 模式」下使用 */
   steamApiKey: string | null;
   /** 访问模式（后端值为 anonymous / own_key；空串表示老配置还没迁移） */
@@ -236,6 +240,12 @@ export interface Settings {
   serverFilters: ServerFilters;
   /** 启动后默认打开哪个页面：home / library / workshop / downloads / toolbox:spray|vpk|vtf|servers */
   startView: string;
+  /**
+   * 点主窗口关闭按钮时的行为：
+   * - `tray`：收进托盘，程序继续跑（默认）
+   * - `quit`：退出程序；真有下载在跑时会先弹一次确认
+   */
+  closeBehavior: CloseBehavior;
   /** 搜服务器时是否经代理出去（列表来自中转接口，直连多数情况就够） */
   serverViaProxy: boolean;
   /** 服务器屏蔽规则：命中的服不出现在搜索结果里 */

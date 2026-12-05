@@ -177,6 +177,8 @@ const {
   serverRegion,
   serverPageSize,
   startView,
+  closeBehavior,
+  setCloseBehavior,
   saveUiPrefs,
 } = useLibrary();
 
@@ -208,21 +210,6 @@ const TAG_SOURCES = [
     icon: "package" as const,
     hint: "按 vpk 里实际装的文件判断",
   },
-];
-
-/** 工坊接口语言（和 Steam 的 ELanguage 对齐） */
-const LANGUAGES = [
-  { key: "schinese", label: "简体中文" },
-  { key: "tchinese", label: "繁体中文" },
-  { key: "english", label: "English" },
-  { key: "japanese", label: "日本語" },
-  { key: "koreana", label: "한국어" },
-  { key: "russian", label: "Русский" },
-  { key: "spanish", label: "Español" },
-  { key: "french", label: "Français" },
-  { key: "german", label: "Deutsch" },
-  { key: "portuguese", label: "Português" },
-  { key: "brazilian", label: "Português (BR)" },
 ];
 
 const { theme, setTheme } = useTheme();
@@ -596,6 +583,18 @@ const BLOCK_CHOICES = [1, 2, 4, 8, 16];
 const STRATEGIES = [
   { value: "queue" as const, label: "小块队列", hint: "下完一块再取下一块" },
   { value: "segmented" as const, label: "按线程均分", hint: "一人一段下到底" },
+];
+
+/**
+ * 点主窗口关闭按钮时的行为。
+ *
+ * 默认「收进托盘」：下载队列、深链监听这些后台活都在托盘那套里，默认关掉会让人
+ * 以为程序没退出却找不到窗口。选「完全退出」的人多半是想要「点 X 就是关」，
+ * 所以那条路直接退——只在真有下载在跑时拦一下、问一句。
+ */
+const CLOSE_BEHAVIORS = [
+  { value: "tray" as const, label: "收进托盘", hint: "默认：程序继续在后台跑" },
+  { value: "quit" as const, label: "完全退出程序", hint: "有下载未完成时会先确认" },
 ];
 /** 同时下载的任务数：单条任务已经开了多路连接，任务级并发给太多反而互相抢带宽 */
 const CONCURRENCY_CHOICES = [1, 2, 3, 4, 5];
@@ -1255,19 +1254,6 @@ async function onLibraryMigrated(outcome: MigrateOutcome) {
     toast.error(
       `有 ${outcome.plan.linked} 个 MOD 的符号链接已失效，去 MOD 库重新应用一次清单`,
     );
-  }
-}
-
-/* ---------- 工坊接口语言 ---------- */
-
-const workshopLanguage = computed(() => settings.value?.workshopLanguage ?? "schinese");
-
-async function onPickLanguage(language: string) {
-  try {
-    const saved = await api.setWorkshopLanguage(language);
-    settings.value = saved;
-  } catch (err) {
-    toast.error(String((err as Error)?.message ?? err));
   }
 }
 
@@ -2143,6 +2129,27 @@ async function onSyncToSteam() {
           </div>
 
           <div class="field">
+            <label class="label">点关闭按钮时</label>
+            <div class="strategy">
+              <button
+                v-for="b in CLOSE_BEHAVIORS"
+                :key="b.value"
+                class="strategy-btn"
+                :class="{ active: closeBehavior === b.value }"
+                :aria-pressed="closeBehavior === b.value"
+                @click="setCloseBehavior(b.value)"
+              >
+                <span class="strategy-name">{{ b.label }}</span>
+                <span class="strategy-hint">{{ b.hint }}</span>
+              </button>
+            </div>
+            <p class="note">
+              收进托盘时程序继续在后台跑，下载队列、深链监听、托盘菜单都不受影响，点托盘图标就回来。
+              选「完全退出」则直接关掉进程——<strong>不管选哪个，退出前只要还有下载没跑完，都会先弹一次确认</strong>。
+            </p>
+          </div>
+
+          <div class="field">
             <label class="label">服务器搜索默认区域</label>
             <div class="threads">
               <button
@@ -2981,26 +2988,6 @@ async function onSyncToSteam() {
                 @update:model-value="onToggleNotifications"
               />
             </div>
-          </div>
-
-          <div class="field">
-            <label class="label">工坊接口语言</label>
-            <div class="row">
-              <select
-                class="input select"
-                :value="workshopLanguage"
-                @change="onPickLanguage(($event.target as HTMLSelectElement).value)"
-              >
-                <option v-for="item in LANGUAGES" :key="item.key" :value="item.key">
-                  {{ item.label }}
-                </option>
-              </select>
-            </div>
-            <p class="note">
-              接口会按这个语言返回**作者做过多语言版本**的标题、标签等字段。
-              简介正文是作者手写的，Steam 不做机器翻译——所以中文 MOD 用英文写简介时，
-              拿到的仍然是英文原文，这不是取错了字段。
-            </p>
           </div>
         </div>
 

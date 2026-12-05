@@ -2,6 +2,7 @@ import { computed, ref } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { api, IS_TAURI, setDebugTrace, toMessage } from "@/api";
 import type {
+  CloseBehavior,
   DownloadStrategy,
   FilterKey,
   GroupsFile,
@@ -121,6 +122,8 @@ const serverRegion = ref("asia");
 /** 服务器列表一页多少台；0 = 不分页。服务器页读这个值决定一次挂多少行 */
 const serverPageSize = ref(200);
 const startView = ref<string>("home");
+/** 点主窗口关闭按钮的行为：tray = 收进托盘（默认），quit = 退出程序 */
+const closeBehavior = ref<CloseBehavior>("tray");
 
 const groups = ref<ModGroup[]>([]);
 
@@ -265,6 +268,7 @@ export function useLibrary() {
     serverRegion.value = next.serverRegion ?? "asia";
     serverPageSize.value = next.serverPageSize ?? 200;
     startView.value = next.startView ?? "home";
+    closeBehavior.value = next.closeBehavior ?? "tray";
     // 后端可能回空串（老配置还没迁移），界面一律按匿名处理
     requestMode.value = next.requestMode || REQUEST_MODE_ANONYMOUS;
     firstRunDone.value = !!next.firstRunDone;
@@ -1546,6 +1550,23 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 点主窗口关闭按钮的行为。
+   *
+   * 只落配置：点 X 之后的判定在 Rust 侧（`tray::on_main_close`），点 X 和托盘菜单的
+   * 「退出」共用同一段逻辑，还带「有下载没跑完先问一句」。
+   */
+  async function setCloseBehavior(next: CloseBehavior) {
+    try {
+      const saved = await api.setCloseBehavior(next);
+      applySettings(saved);
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   /** 改自定义名称；传空字符串恢复原始名称 */
   async function rename(mod: ModEntry, title: string | null) {
     if (!activeId.value) return false;
@@ -1692,6 +1713,8 @@ export function useLibrary() {
     serverRegion,
     serverPageSize,
     startView,
+    closeBehavior,
+    setCloseBehavior,
     groups,
     loadGroups,
     groupIdOf,
