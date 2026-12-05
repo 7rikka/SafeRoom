@@ -93,7 +93,10 @@ const emit = defineEmits<{
   (e: "copy", text: string): void;
 }>();
 
-const { activeId, isBusy, displayTitle, originalTitle } = useLibrary();
+const { activeId, isBusy, displayTitle, originalTitle, coverFit } = useLibrary();
+
+/** 行封面要「完整显示」吗：裁切在写缩略图时就做掉了，这里得让后端出那份不裁的 */
+const wantFull = computed(() => coverFit.value.row === "contain");
 
 /* ---------- 封面：滚到眼前才读，读的时候给几路并发 ---------- */
 
@@ -138,7 +141,7 @@ async function loadCover(name: string) {
   }
   try {
     // 列表用小缩略图（480×270 的磁盘缓存 + asset URL），不是原图 data URI
-    const image = await api.thumb(activeId.value ?? "", name);
+    const image = await api.thumb(activeId.value ?? "", name, wantFull.value);
     // 逐键赋值而不是整份替换：换整份对象会让所有已渲染的行都重算一遍
     covers.value[name] = image;
     coverTries.delete(name);
@@ -196,6 +199,21 @@ watch(
     }
   },
 );
+
+/**
+ * 切换「自动 / 裁切填满 / 完整显示」后整批重取。
+ *
+ * 两种口径落在两个缓存文件上（`-full` 后缀），URL 本身就变了，所以已取到的
+ * 封面一律作废；只重排视口内还在看的那几行，滚出去的行等回来再取。
+ */
+watch(wantFull, () => {
+  covers.value = {};
+  coverTries.clear();
+  queue.length = 0;
+  for (const [name, on] of Object.entries(live.value)) {
+    if (on) enqueue(name);
+  }
+});
 
 /** 视口观察器：进出视口由浏览器算，比在 scroll 里手动换算行号稳 */
 let observer: IntersectionObserver | null = null;
@@ -1159,7 +1177,8 @@ const groupDropTarget = ref<string | null>(null);
 .cover img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  /* 表格行是 34×34 的小方框，默认裁切；设置里可以改成整张显示 */
+  object-fit: var(--fit-row, cover);
   display: block;
 }
 

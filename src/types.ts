@@ -179,6 +179,29 @@ export type RequestMode = "anonymous" | "own_key";
  */
 export type CloseBehavior = "tray" | "quit";
 
+/**
+ * 封面填充方式。取值和后端 `settings::COVER_FITS` 一一对应：
+ * - `auto`：各位置自己的默认规则（工坊方图整张 + 模糊垫底、卡片 contain、表格 cover…）
+ * - `cover`：裁切填满格子
+ * - `contain`：整张显示，比例不合就在格子里留底色
+ */
+export type CoverFitMode = "auto" | "cover" | "contain";
+
+/** 四个位置的封面填充方式，字段名和后端 `settings::COVER_FIT_SLOTS` 一一对应 */
+export interface CoverFit {
+  /** 创意工坊物品封面 */
+  workshop: CoverFitMode;
+  /** MOD 库卡片模式 */
+  card: CoverFitMode;
+  /** MOD 库表格 / 列表模式 */
+  row: CoverFitMode;
+  /** MOD 详情抽屉顶部 */
+  detail: CoverFitMode;
+}
+
+/** 封面位置，用于分项保存 */
+export type CoverFitSlot = keyof CoverFit;
+
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
@@ -246,6 +269,8 @@ export interface Settings {
    * - `quit`：退出程序；真有下载在跑时会先弹一次确认
    */
   closeBehavior: CloseBehavior;
+  /** 四处封面的填充方式，默认全 `auto`（= 各自原本的观感） */
+  coverFit: CoverFit;
   /** 搜服务器时是否经代理出去（列表来自中转接口，直连多数情况就够） */
   serverViaProxy: boolean;
   /** 服务器屏蔽规则：命中的服不出现在搜索结果里 */

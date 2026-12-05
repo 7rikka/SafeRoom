@@ -1459,7 +1459,8 @@ async function download(item: BrowseItem) {
   display: block;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  /* 默认裁切填满 16:9；设置里可改成整张显示 */
+  object-fit: var(--fit-workshop, cover);
 }
 
 /*
@@ -1478,7 +1479,7 @@ async function download(item: BrowseItem) {
 }
 
 .cover-frame.square .cover {
-  object-fit: contain;
+  object-fit: var(--fit-workshop, contain);
 }
 
 .cover-fallback {

@@ -280,7 +280,7 @@ void favorites.load();
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  object-fit: cover;
+  object-fit: var(--fit-workshop, cover);
 }
 
 .thumb-fallback {

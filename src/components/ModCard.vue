@@ -62,7 +62,16 @@ function onDragStart(event: DragEvent) {
   event.dataTransfer.setData("text/plain", props.mod.fileName);
 }
 
-const { activeId, displayTitle, tagLang, activeTags } = useLibrary();
+const { activeId, displayTitle, tagLang, activeTags, coverFit } = useLibrary();
+
+/**
+ * 封面要「完整显示」吗。
+ *
+ * 裁切发生在后端写缩略图的时候（`thumbs.rs` 中心裁 16:9 落盘），所以选了
+ * 「完整显示」不能只改 CSS —— 得让后端出那份保比例不裁的图，否则 contain
+ * 只是在格子里居中一张已经砍过的图，看着还是被裁。
+ */
+const wantFull = computed(() => coverFit.value.card === "contain");
 
 const image = ref<string | null>(null);
 const loadingImage = ref(false);
@@ -133,7 +142,9 @@ async function loadImage() {
   try {
     // 列表用小缩略图（480×270 的磁盘缓存 + asset URL），不是原图 data URI；
     // 加闸口是因为一屏会同时进来几十张，全放开会把 CPU 顶满
-    image.value = await withThumbSlot(() => api.thumb(activeId.value ?? "", props.mod.fileName));
+    image.value = await withThumbSlot(() =>
+      api.thumb(activeId.value ?? "", props.mod.fileName, wantFull.value),
+    );
     retries = 0;
   } catch {
     image.value = null;
@@ -188,6 +199,18 @@ watch(
     if (has && !was) void loadImage();
   },
 );
+
+/**
+ * 切换「自动 / 裁切填满 / 完整显示」后重新取图。
+ *
+ * 两种口径是两个缓存文件，URL 不同，必须整张换掉；只改 CSS 会得到一张比例
+ * 对不上的图。先置空让占位块顶一下，避免旧图按新规则被拉伸。
+ */
+watch(wantFull, () => {
+  image.value = null;
+  retries = 0;
+  void loadImage();
+});
 
 onBeforeUnmount(() => {
   if (retryTimer !== null) window.clearTimeout(retryTimer);
@@ -356,7 +379,7 @@ onBeforeUnmount(() => {
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
+  object-fit: var(--fit-card, contain);
   display: block;
   transition: transform 0.4s ease, filter 0.3s ease;
 }

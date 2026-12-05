@@ -602,20 +602,25 @@ fn toggle_in_game(
 /// 和 `mod_image` 分开：详情抽屉 / 灯箱要的是原图（就一张，解码多少无所谓），
 /// 列表要的是“看着清楚就行”。这里拿到的图由前端 `<img>` 直接按 URL 加载，
 /// 不再走 base64——那串字符串要驻留在 JS 堆里，长度还是原图的 1.33 倍。
+///
+/// `full`：设置里把卡片/行封面选成「完整显示」时为真，出保比例不裁的那份；
+/// 默认那份是中心裁好 16:9 的，拿来 `contain` 也只能显示一张被裁过的图。
 #[tauri::command]
 pub async fn mod_thumb(
     app: AppHandle,
     state: State<'_, AppState>,
     library_id: Option<String>,
     file_name: String,
+    full: Option<bool>,
 ) -> AppResult<Option<String>> {
     let settings = state.settings()?;
     let dir = crate::thumbs::cache_dir(&app);
+    let fit = crate::thumbs::Fit::from_flag(full);
 
     let thumb = tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<String>> {
         let ctx: LibraryContext = libraries::open(&settings, library_id.as_deref())?;
         let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
-        Ok(crate::thumbs::for_mod(&dir, &path)?
+        Ok(crate::thumbs::for_mod(&dir, &path, fit)?
             .map(|p| p.to_string_lossy().to_string()))
     })
     .await
@@ -4623,6 +4628,32 @@ pub fn close_behavior_set(state: State<'_, AppState>, behavior: String) -> AppRe
         return Err(AppError::other(format!("不支持的关闭行为：{behavior}")));
     }
     state.mutate_settings(|s| s.close_behavior = value)
+}
+
+/// 封面填充方式：`auto`（各处的默认观感）/ `cover`（裁切填满）/ `contain`（整张显示）。
+///
+/// 四个位置分开存，因为它们的默认本来就不一样（表格行里 34×34 的小方块只能裁，
+/// 卡片里 16:9 的格子适合整张露出），一个全局开关没法同时满足。
+#[tauri::command]
+pub fn cover_fit_set(state: State<'_, AppState>, slot: String, mode: String) -> AppResult<Settings> {
+    let slot = slot.trim().to_ascii_lowercase();
+    let mode = mode.trim().to_ascii_lowercase();
+    if !crate::settings::COVER_FIT_SLOTS.contains(&slot.as_str()) {
+        return Err(AppError::other(format!("不支持的封面位置：{slot}")));
+    }
+    if !crate::settings::COVER_FITS.contains(&mode.as_str()) {
+        return Err(AppError::other(format!("不支持的封面填充方式：{mode}")));
+    }
+    state.mutate_settings(move |s| {
+        let fit = &mut s.cover_fit;
+        match slot.as_str() {
+            "workshop" => fit.workshop = mode.clone(),
+            "card" => fit.card = mode.clone(),
+            "row" => fit.row = mode.clone(),
+            "detail" => fit.detail = mode.clone(),
+            _ => {}
+        }
+    })
 }
 
 /// 用户在「还有下载没跑完」的确认框里选了「仍然退出」。

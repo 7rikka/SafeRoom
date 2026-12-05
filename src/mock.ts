@@ -17,6 +17,8 @@ import type {
   DownloadTask,
   DownloadStrategy,
   CloseBehavior,
+  CoverFitMode,
+  CoverFitSlot,
   DroppedFile,
   EnqueueResult,
   FavoriteItem,
@@ -300,6 +302,7 @@ let settings: Settings = {
   serverFilters: { map: "", players: "any", ping: "any", vac: "any" },
   startView: "home",
   closeBehavior: "tray",
+  coverFit: { workshop: "auto", card: "auto", row: "auto", detail: "auto" },
   serverViaProxy: true,
   serverBlocks: [],
   serverBlacklist: [],
@@ -2401,6 +2404,12 @@ export const mockApi = {
   async setCloseBehavior(behavior: CloseBehavior): Promise<Settings> {
     await delay(60);
     settings = { ...settings, closeBehavior: behavior };
+    return settings;
+  },
+
+  async setCoverFit(slot: CoverFitSlot, mode: CoverFitMode): Promise<Settings> {
+    await delay(60);
+    settings = { ...settings, coverFit: { ...settings.coverFit, [slot]: mode } };
     return settings;
   },
 

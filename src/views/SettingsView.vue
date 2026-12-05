@@ -11,6 +11,7 @@ import { ACCENTS, useAccent } from "@/composables/useAccent";
 import { useCdn } from "@/composables/useCdn";
 import { useLibrary } from "@/composables/useLibrary";
 import type { EgressMode } from "@/composables/useLibrary";
+import { COVER_FIT_OPTIONS, COVER_FIT_TARGETS } from "@/composables/useCoverFit";
 import { useMotion } from "@/composables/useMotion";
 import {
   MOTION_EASES,
@@ -179,6 +180,8 @@ const {
   startView,
   closeBehavior,
   setCloseBehavior,
+  coverFit,
+  setCoverFit,
   saveUiPrefs,
 } = useLibrary();
 
@@ -2022,6 +2025,37 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">MOD 库页面的工具栏里也有同一组按钮，可以随时切换。</p>
+          </div>
+
+          <!-- 封面填充方式：四个位置各一份，默认全「自动」（= 各自原本的观感） -->
+          <div class="field">
+            <label class="label">封面填充方式</label>
+            <div class="fit-list">
+              <div v-for="t in COVER_FIT_TARGETS" :key="t.key" class="fit-row">
+                <div class="fit-name">
+                  <strong>{{ t.label }}</strong>
+                  <em>{{ t.autoHint }}</em>
+                </div>
+                <div class="threads">
+                  <button
+                    v-for="o in COVER_FIT_OPTIONS"
+                    :key="o.key"
+                    class="thread-btn"
+                    :class="{ active: coverFit[t.key] === o.key }"
+                    :aria-pressed="coverFit[t.key] === o.key"
+                    :title="o.hint"
+                    @click="setCoverFit(t.key, o.key)"
+                  >
+                    {{ o.label }}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p class="note">
+              「裁切填满」铺满格子但会切掉图片边缘，「完整显示」整张露出来、比例不合就在格子里留底色。
+              四个位置分开设，是因为它们的格子形状本来就不一样：卡片是 16:9 的大格，表格行只有
+              34×34——同一个值放这两处，效果会差很远。「自动」等于维持各自现在的样子。
+            </p>
           </div>
         </div>
 
@@ -4789,6 +4823,41 @@ code.mono {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+/* 封面填充方式：四行「位置 + 三档按钮」，左侧名字给固定宽度，右边按钮才好对齐 */
+.fit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fit-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.fit-name {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.fit-name strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* 「自动 = …」，把各处的默认写清楚，不然「自动」看起来像什么都没设 */
+.fit-name em {
+  font-style: normal;
+  font-size: 11.5px;
+  color: var(--text-3);
 }
 
 .thread-btn {

@@ -27,6 +27,8 @@ import type {
   DownloadTask,
   DownloadStrategy,
   CloseBehavior,
+  CoverFitMode,
+  CoverFitSlot,
   GroupDownloadItem,
   DroppedFile,
   EnqueueResult,
@@ -749,6 +751,15 @@ export const api = {
   /** 确认退出：前端已经在「有下载没跑完」的弹框里问过一次，这里不再二次确认 */
   quitApp: () => call<void>("app_quit", undefined, () => Promise.resolve()),
 
+  /**
+   * 封面填充方式（工坊 / 卡片 / 表格 / 详情抽屉）。
+   *
+   * 分项保存：改一处不会动其它三处。`auto` 表示回到该位置的默认观感，
+   * 前端据此决定要不要写 CSS 变量（写了才覆盖组件里的规则）。
+   */
+  setCoverFit: (slot: CoverFitSlot, mode: CoverFitMode) =>
+    call<Settings>("cover_fit_set", { slot, mode }, () => mockApi.setCoverFit(slot, mode)),
+
   /* ---- 库 ---- */
   libraries: () => call<LibraryPayload>("library_list", undefined, mockApi.libraries),
 
@@ -821,12 +832,16 @@ export const api = {
    * 480×270（见 `thumbs.rs`），解码成本只有原来的 1/16。
    *
    * 压不出来（格式怪、写盘失败）时退回原图 data URI，宁可多占点也不让卡片空着。
+   *
+   * `full`：设置里选「完整显示」时为真，后端出的是保比例不裁的那份。默认那份
+   * 在写盘时已经中心裁成 16:9 了，`object-fit: contain` 摆它只是把裁好的图居中
+   * 显示，被砍掉的边早就没了。
    */
-  thumb: async (libraryId: string, fileName: string) => {
+  thumb: async (libraryId: string, fileName: string, full = false) => {
     if (!IS_TAURI) return mockApi.image();
     const path = await call<string | null>(
       "mod_thumb",
-      { libraryId, fileName },
+      { libraryId, fileName, full },
       async () => null,
     );
     if (path) return convertFileSrc(path);

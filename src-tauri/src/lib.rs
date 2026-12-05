@@ -417,6 +417,7 @@ pub fn run_with(initial: Option<String>) {
             commands::list_reorder,
             commands::list_apply_push,
             commands::close_behavior_set,
+            commands::cover_fit_set,
             commands::app_quit,
             commands::debug_mode_set,
             commands::update_check,

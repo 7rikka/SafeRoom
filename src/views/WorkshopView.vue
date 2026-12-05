@@ -2897,7 +2897,7 @@ function openInSteam(id: string) {
 .col-cover-lg img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: var(--fit-workshop, cover);
   display: block;
 }
 
@@ -3102,7 +3102,7 @@ function openInSteam(id: string) {
 .linked-cover img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: var(--fit-workshop, cover);
 }
 
 .linked-body {
@@ -3212,7 +3212,7 @@ function openInSteam(id: string) {
   width: 36px;
   height: 36px;
   border-radius: 6px;
-  object-fit: cover;
+  object-fit: var(--fit-workshop, cover);
   border: 1px solid var(--border);
   background: var(--thumb-bg);
 }

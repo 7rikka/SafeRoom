@@ -1408,7 +1408,8 @@ watch(
 .hero img {
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  /* 默认裁切填满 16:9 的头图；设置里可以改成整张显示（左右留底色） */
+  object-fit: var(--fit-detail, cover);
 }
 
 /* 有图才可点：从 16:9 的裁切图点开看完整原图 */

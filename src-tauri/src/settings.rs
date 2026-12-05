@@ -275,6 +275,60 @@ impl ServerFilters {
     }
 }
 
+/// 封面填充方式：工坊 / MOD 卡片 / 表格行 / 详情抽屉各一份。
+///
+/// 四个位置用同一套取值，但默认值不一样 —— 各自维持改动前的手感：
+/// - 工坊：`auto`（方图自动整张显示 + 模糊垫底，非方图裁切）
+/// - MOD 卡片：`auto`（= contain，16:9 格子里整张露出）
+/// - 表格行：`auto`（= cover，34×34 的小方框里裁切）
+/// - 详情抽屉：`auto`（= cover，16:9 大图裁切填满）
+///
+/// 抽成结构体而不是四个顶层字段，理由和 [`ServerFilters`] 一样：一套设置整体存整体取。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CoverFit {
+    /// 创意工坊物品封面
+    pub workshop: String,
+    /// MOD 库卡片模式（大卡片 / 缩略图都算）
+    pub card: String,
+    /// MOD 库表格 / 列表模式的行内封面
+    pub row: String,
+    /// MOD 详情抽屉顶部的封面
+    pub detail: String,
+}
+
+impl Default for CoverFit {
+    fn default() -> Self {
+        Self {
+            workshop: COVER_FIT_AUTO.to_string(),
+            card: COVER_FIT_AUTO.to_string(),
+            row: COVER_FIT_AUTO.to_string(),
+            detail: COVER_FIT_AUTO.to_string(),
+        }
+    }
+}
+
+impl CoverFit {
+    /// 白名单洗涤：手改错的、旧版本没有的值一律回到 `auto`（也就是各处的默认观感），
+    /// 绝不会因为一个拼错的字符串让封面变成拉变形。
+    pub fn cleaned(self) -> Self {
+        fn pick(value: &str) -> String {
+            let value = value.trim().to_ascii_lowercase();
+            if COVER_FITS.contains(&value.as_str()) {
+                value
+            } else {
+                COVER_FIT_AUTO.to_string()
+            }
+        }
+        Self {
+            workshop: pick(&self.workshop),
+            card: pick(&self.card),
+            row: pick(&self.row),
+            detail: pick(&self.detail),
+        }
+    }
+}
+
 /// 持久化到 `app_config_dir/settings.json`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -404,6 +458,8 @@ pub struct Settings {
     /// Settings 落回 default，一个手改错的值不该带走其它配置。
     /// `quit` 也不是无条件的——真有下载在跑时，退出前会弹一次确认。
     pub close_behavior: String,
+    /// 封面填充方式：工坊 / 卡片 / 表格 / 详情抽屉各一份，默认全 `auto`。
+    pub cover_fit: CoverFit,
     /// 搜服务器时是否经上面那份 HTTP 代理出去。
     ///
     /// 列表统一从中转接口（HTTPS）取，中转那边自己出网，多数网络直连就够；
@@ -504,6 +560,7 @@ impl Default for Settings {
             server_filters: ServerFilters::default(),
             start_view: DEFAULT_START_VIEW.to_string(),
             close_behavior: CLOSE_BEHAVIOR_TRAY.to_string(),
+            cover_fit: CoverFit::default(),
             server_via_proxy: true,
             server_blocks: Vec::new(),
             server_blacklist: Vec::new(),
@@ -575,6 +632,17 @@ pub const CLOSE_BEHAVIOR_TRAY: &str = "tray";
 pub const CLOSE_BEHAVIOR_QUIT: &str = "quit";
 /// 关闭行为的白名单，认不出来的值一律当「收进托盘」。
 pub const CLOSE_BEHAVIORS: [&str; 2] = [CLOSE_BEHAVIOR_TRAY, CLOSE_BEHAVIOR_QUIT];
+
+/// 封面填充方式：用各组件自己的默认规则（工坊方图整张、卡片 contain、表格 cover…）。
+pub const COVER_FIT_AUTO: &str = "auto";
+/// 封面填充方式：裁切填满格子，可能切掉图片边缘。
+pub const COVER_FIT_COVER: &str = "cover";
+/// 封面填充方式：整张显示，比例不合就在格子里留底色。
+pub const COVER_FIT_CONTAIN: &str = "contain";
+/// 封面填充方式的白名单，认不出来一律回落 `auto`。
+pub const COVER_FITS: [&str; 3] = [COVER_FIT_AUTO, COVER_FIT_COVER, COVER_FIT_CONTAIN];
+/// 封面填充方式作用的四个位置，和 [`CoverFit`] 的字段一一对应。
+pub const COVER_FIT_SLOTS: [&str; 4] = ["workshop", "card", "row", "detail"];
 
 /// 安装到游戏 addons 的默认方式。
 ///
@@ -691,6 +759,9 @@ impl Settings {
         if !CLOSE_BEHAVIORS.contains(&self.close_behavior.as_str()) {
             self.close_behavior = CLOSE_BEHAVIOR_TRAY.to_string();
         }
+
+        // 封面填充方式：四份都是白名单，认不出来回落 auto
+        self.cover_fit = self.cover_fit.clone().cleaned();
 
         // 切页动画：效果和缓动是白名单（认不出来回落默认），时长是连续量（夹到边界）
         if !PAGE_MOTION_EFFECTS.contains(&self.page_motion.as_str()) {
@@ -1090,6 +1161,41 @@ mod settings_tests {
 
         std::fs::remove_dir_all(&base).ok();
     }
+
+    /// 封面填充方式：白名单外的值（手改错、拼错的枚举）一律回落 auto，
+    /// 合法的值去掉大小写和空白后保留。
+    #[test]
+    fn cover_fit_is_whitelisted() {
+        let mut settings = Settings {
+            cover_fit: super::CoverFit {
+                workshop: " CONTAIN ".into(),
+                card: "cover".into(),
+                row: "stretch".into(),
+                detail: String::new(),
+            },
+            ..Default::default()
+        };
+        settings.sanitize();
+        assert_eq!(settings.cover_fit.workshop, "contain");
+        assert_eq!(settings.cover_fit.card, "cover");
+        assert_eq!(settings.cover_fit.row, "auto", "认不出来的值不该留在配置里");
+        assert_eq!(settings.cover_fit.detail, "auto");
+    }
+
+    /// 老配置里没有 coverFit：读出来必须全 auto（= 各处原本的观感），
+    /// 只改了一项时其余三项也得保持 auto，不能被整块覆盖掉。
+    #[test]
+    fn legacy_config_without_cover_fit_uses_auto() {
+        let legacy: Settings = serde_json::from_str(r#"{"closeBehavior":"quit"}"#).unwrap();
+        assert_eq!(legacy.cover_fit.workshop, "auto");
+        assert_eq!(legacy.cover_fit.card, "auto");
+        assert_eq!(legacy.cover_fit.row, "auto");
+        assert_eq!(legacy.cover_fit.detail, "auto");
+
+        let partial: Settings = serde_json::from_str(r#"{"coverFit":{"card":"cover"}}"#).unwrap();
+        assert_eq!(partial.cover_fit.card, "cover");
+        assert_eq!(partial.cover_fit.detail, "auto");
+    }
 }
 
 #[cfg(test)]
@@ -1240,4 +1346,5 @@ mod store_recovery_tests {
         let _: Settings = serde_json::from_str(&text).expect("写出来的必须能解析");
         std::fs::remove_dir_all(&dir).ok();
     }
+
 }

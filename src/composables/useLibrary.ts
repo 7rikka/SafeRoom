@@ -22,6 +22,7 @@ import type {
 import { DEFAULT_WORKSHOP_RELAY, REQUEST_MODE_ANONYMOUS } from "@/types";
 import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
+import { initCoverFit, useCoverFit } from "./useCoverFit";
 import { chooseInstallMode } from "./useInstallModeChoice";
 
 /**
@@ -254,12 +255,16 @@ const allTags = computed<string[]>(() => {
 
 export function useLibrary() {
   const toast = useToast();
+  // 封面填充方式：四个位置的取值写在 <html> 的 CSS 变量上，组件那边只认变量
+  const { coverFit, setCoverFit } = useCoverFit();
 
   function applySettings(next: Settings) {
     settingsRef.value = next;
     // 切页动画的「效果 / 时长 / 曲线」存在配置里，读到就立刻按它刷 <html> 上的标记，
     // 不然要等用户再去设置页点一下才生效
     initPageMotion(next);
+    // 封面填充方式同理：写 CSS 变量，四处封面立刻按新规则渲染
+    initCoverFit(next);
     if (Array.isArray(next.libraries)) libraries.value = next.libraries;
     activeId.value = next.activeLibraryId;
     tagLang.value = next.tagLang ?? "zh";
@@ -1715,6 +1720,8 @@ export function useLibrary() {
     startView,
     closeBehavior,
     setCloseBehavior,
+    coverFit,
+    setCoverFit,
     groups,
     loadGroups,
     groupIdOf,
