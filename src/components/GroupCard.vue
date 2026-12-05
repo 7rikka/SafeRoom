@@ -196,12 +196,21 @@ const allEnabled = computed(
 }
 
 /* 封面比例和 ModCard 的 .thumb 一致（16/9）：合集卡片和 MOD 卡片并排时，
-   封面高度不该一个撑满、一个按比例，看着像两种东西 */
+   封面高度不该一个撑满、一个按比例，看着像两种东西。
+
+   overflow: hidden 加绝对定位的 img 是必须的，不是装饰：合集封面来自工坊
+   预览图，比例不一定是 16/9（这库里那张原图 5760×4608，4:3）。.thumb 是 grid
+   容器，img 的 height: 100% 在「容器高度由 aspect-ratio 决定、img 又是容器内容」
+   之间成环，百分比按 auto 处理，于是 img 按自身比例撑起网格行的 min-content
+   （279 宽 × 4608/5760 = 223px），把 .thumb 顶到 223px —— MOD 卡片那边靠
+   overflow: hidden 把自动最小尺寸压成 0 才没露出来。img 改成绝对定位后脱离
+   网格流，高度由 .thumb 给定，object-fit 才真正生效。 */
 .thumb {
   position: relative;
   aspect-ratio: 16 / 9;
   display: grid;
   place-items: center;
+  overflow: hidden;
   background: var(--accent-soft);
 }
 
@@ -214,10 +223,14 @@ const allEnabled = computed(
   background: var(--thumb-bg);
 }
 
+/* 和 ModCard / 工坊浏览页一个口径：格子 16/9 固定，图 contain 整张露出，
+   比例不对（方图、竖图）就左右或上下留底色，不裁也不拉扁 */
 .thumb-img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
 }
 

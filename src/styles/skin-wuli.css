@@ -125,7 +125,6 @@
   --thumb-base: color-mix(in srgb, var(--accent) 6%, #f4f3f9);
   --thumb-initial: color-mix(in srgb, var(--accent-deep) 34%, transparent);
   --thumb-mark: color-mix(in srgb, var(--accent-deep) 12%, transparent);
-  --off-filter: grayscale(0.85) opacity(0.62);
 
   /* 品牌角标 */
   --mark-fg: var(--accent-deep);
@@ -247,7 +246,6 @@
   --thumb-base: color-mix(in srgb, var(--accent) 7%, #0e0e13);
   --thumb-initial: color-mix(in srgb, var(--accent-bright) 34%, transparent);
   --thumb-mark: rgba(255, 255, 255, 0.14);
-  --off-filter: grayscale(0.8) brightness(0.62);
 
   --mark-fg: var(--accent-bright);
   --mark-bg: linear-gradient(

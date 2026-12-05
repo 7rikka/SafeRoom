@@ -113,7 +113,6 @@
   --thumb-base: #eef0f4;
   --thumb-initial: rgba(22, 27, 37, 0.32);
   --thumb-mark: rgba(22, 27, 37, 0.12);
-  --off-filter: grayscale(0.9) opacity(0.6);
 
   /* 品牌角标 */
   --mark-fg: #ac261c;
@@ -216,7 +215,6 @@
   --thumb-base: #0f1216;
   --thumb-initial: rgba(255, 255, 255, 0.28);
   --thumb-mark: rgba(255, 255, 255, 0.14);
-  --off-filter: grayscale(0.85) brightness(0.62);
 
   --mark-fg: #ffd9d4;
   --mark-bg: linear-gradient(160deg, rgba(214, 65, 50, 0.19), rgba(125, 31, 24, 0.19));

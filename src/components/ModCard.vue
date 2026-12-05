@@ -345,10 +345,18 @@ onBeforeUnmount(() => {
   background: var(--thumb-bg);
 }
 
+/* 图整张塞进 16/9 的格子，和工坊浏览页一个口径：缩略图管线出来的都是
+   480×270，但自定义封面、旧缓存、合集封面这类比例不一定对得上，cover 一定
+   砍掉一块，所以用 contain —— 格子尺寸统一、图整张可见，多出来的地方露出
+   .thumb 的底色。
+   绝对定位而不是 height: 100%：.thumb 是 place-items: center 的网格，
+   百分比高度在网格项里会退化成 auto，图按自身比例撑开格子再被裁。 */
 .thumb-img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: contain;
   display: block;
   transition: transform 0.4s ease, filter 0.3s ease;
 }
@@ -592,11 +600,9 @@ onBeforeUnmount(() => {
   padding: 1px 5px;
 }
 
-.mod-card.off .thumb-img,
-.mod-card.off .thumb-fallback {
-  filter: var(--off-filter);
-}
-
+/* 未启用只压标题颜色，封面保持原色。
+   以前这里还挂了一层 grayscale + 压暗的 filter，缩略图墙满屏灰块，
+   看着像图片加载失败；「这条没开」的标识交给开关和标题就够了。 */
 .mod-card.off .title {
   color: var(--text-2);
 }
