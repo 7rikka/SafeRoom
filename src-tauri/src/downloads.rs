@@ -875,11 +875,10 @@ impl DownloadManager {
                             paused += 1;
                         }
                     }
-                    "paused" => {
-                        if task.parent.is_none() {
+                    "paused"
+                        if task.parent.is_none() => {
                             paused += 1;
                         }
-                    }
                     // 正在跑的任务由上面那轮旗子收手，自己会落成 paused
                     _ => {}
                 }
@@ -1652,7 +1651,6 @@ pub fn ensure_worker(app: &AppHandle) {
         // 关掉 running 之前可能有人入队（那一刻 ensure_worker 看到 true 直接返回了），
         // 这里补一次，别把任务漏在队列里
         let leftover = state.downloads.has_queued() || state.downloads.active_count() > 0;
-        drop(state);
         if leftover {
             ensure_worker(&handle);
         }
@@ -1931,8 +1929,8 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         Ok(outcome)
     })();
 
-    let _ = state.downloads.drop_cancel(&task.key);
-    let _ = state.downloads.drop_pause(&task.key);
+    state.downloads.drop_cancel(&task.key);
+    state.downloads.drop_pause(&task.key);
 
     match result {
         Ok(DownloadOutcome::Paused { offsets, part }) => {
@@ -2575,7 +2573,7 @@ mod tests {
         let manager = DownloadManager::default();
         let task = manager.push(DownloadTask::new("123", "lib", "演示库")).task;
         assert_eq!(manager.list().len(), 1);
-        assert!(manager.retry("nope") == false);
+        assert!(!manager.retry("nope"));
 
         // 排队中的任务可以直接取消
         assert!(manager.cancel(&task.key));
@@ -2846,7 +2844,7 @@ mod tests {
             .mark_egress("t", None, false)
             .expect("出口变了应该有更新");
         assert_eq!(fresh.proxy, None);
-        assert_eq!(fresh.cdn, false);
+        assert!(!fresh.cdn);
         assert_eq!(fresh.cdn_ip, None);
         assert_eq!(fresh.cdn_geo, None);
         assert!(

@@ -105,7 +105,8 @@ fn now_millis() -> u64 {
 }
 
 fn ordered(items: &mut [FavoriteItem]) {
-    items.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+    // 新的在前：Reverse 让 sort_by_key 也能表达降序，不用手写比较函数
+    items.sort_by_key(|item| std::cmp::Reverse(item.added_at));
 }
 
 /// 重新从磁盘读一遍。
@@ -192,7 +193,7 @@ fn upsert(items: &mut Vec<FavoriteItem>, item: FavoriteItem) -> bool {
         }),
     }
     // 超上限：先按时间排好再截断，留下最近收的那一批
-    items.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+    items.sort_by_key(|item| std::cmp::Reverse(item.added_at));
     items.truncate(MAX_ENTRIES);
     true
 }

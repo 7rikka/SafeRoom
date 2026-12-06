@@ -504,7 +504,7 @@ fn recv_message(socket: &Link, target: SocketAddr, buf: &mut [u8]) -> AppResult<
         // 新版协议在序号后面还有 2 字节「分片大小」，老版没有：用长度是否合理判断
         let header = if packet.len() >= 12 {
             let size = u16::from_le_bytes([packet[10], packet[11]]) as usize;
-            if size >= 1024 && size <= 4096 {
+            if (1024..=4096).contains(&size) {
                 12
             } else {
                 10
@@ -1022,7 +1022,7 @@ fn browse_direct(
         .get(SERVER_API_URL)
         .query("key", key)
         .query("filter", &filter)
-        .query("limit", &FETCH_LIMIT.to_string())
+        .query("limit", FETCH_LIMIT.to_string())
         .call()
         .map_err(|err| crate::workshop::steam_http_error(err, key, "服务器列表请求失败"))?;
     let status = crate::netstat::status_code(&resp);
@@ -1094,7 +1094,7 @@ fn process_rows(rows: Vec<serde_json::Value>, blocks: &[ServerBlock]) -> AppResu
     // 只探人数最多的前 PING_BUDGET 台（理由见常量注释），其余保持「没测到」。
     // 黑名单里的服不占预算：既然不看它们，就别让它们把名额吃掉。
     let mut ranked: Vec<&ServerInfo> = items.iter().filter(|s| s.blocked_by.is_none()).collect();
-    ranked.sort_by(|a, b| b.players.cmp(&a.players));
+    ranked.sort_by_key(|server| std::cmp::Reverse(server.players));
     let addrs: Vec<SocketAddr> = ranked
         .iter()
         .take(PING_BUDGET)
@@ -1484,7 +1484,7 @@ mod tests {
         }
         payload.extend_from_slice(&550u16.to_le_bytes());
         payload.extend_from_slice(&[8, 16, 2]); // players, max, bots
-        payload.extend_from_slice(&[b'd', b'l']); // server type, environment
+        payload.extend_from_slice(b"dl"); // server type, environment
         payload.extend_from_slice(&[0, 1]); // visibility, vac
         payload.extend_from_slice(b"2.2.3.4\0");
         payload.push(0x20); // EDF: keywords
@@ -1684,7 +1684,7 @@ mod tests {
             }
             info.extend_from_slice(&550u16.to_le_bytes());
             info.extend_from_slice(&[6, 8, 0]); // players, max, bots
-            info.extend_from_slice(&[b'd', b'l']); // type, environment
+            info.extend_from_slice(b"dl"); // type, environment
             info.extend_from_slice(&[0, 1]); // visibility, vac
             info.extend_from_slice(b"2.2.3.4\0");
             info.push(0x00); // 没有 EDF

@@ -6,6 +6,9 @@ dist-ssr/
 # Rust / Tauri
 src-tauri/target/
 src-tauri/gen/
+# 本地调过源镜像（rsproxy 之类）的 cargo 配置，只对这台机器有意义，
+# 进了仓库会让 CI 也去走镜像
+src-tauri/.cargo/
 
 # 编辑器 / 系统
 .vscode/*

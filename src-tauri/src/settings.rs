@@ -9,16 +9,13 @@ use crate::error::AppResult;
 /// - `folder`：用户自建/指定的普通目录，启用状态只存在库内的 `.saferoom/state.json`，不影响游戏
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum LibraryKind {
     Game,
+    #[default]
     Folder,
 }
 
-impl Default for LibraryKind {
-    fn default() -> Self {
-        Self::Folder
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -461,6 +458,26 @@ pub struct Settings {
     pub debug_shortcut: String,
     pub last_scan_at: Option<u64>,
     pub last_scan_count: Option<usize>,
+    /// 主窗口上次的位置和大小（物理像素）。
+    ///
+    /// 只为了少拖一次：多显示器用户每次启动都回到 `center: true` 的那个屏幕中间，
+    /// 是有成本的。恢复前会校验坐标是否还落在某个显示器上——拔掉外接屏之后旧坐标
+    /// 可能完全在屏幕外，那种情况回落到配置里的默认居中。
+    pub window_state: Option<WindowState>,
+}
+
+/// 主窗口的位置与尺寸，单位是物理像素（`outer_position` / `inner_size` 的口径）。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// 上次是不是最大化。最大化时上面的 `x/y/width/height` 记的是最大化**之前**那一份，
+    /// 这样用户下次取消最大化还能回到原来的大小，而不是被撑成整屏。
+    #[serde(default)]
+    pub maximized: bool,
 }
 
 impl Default for Settings {
@@ -517,6 +534,7 @@ impl Default for Settings {
             update_url: default_update_url(),
             last_scan_at: None,
             last_scan_count: None,
+            window_state: None,
         }
     }
 }
@@ -1181,8 +1199,10 @@ mod store_recovery_tests {
     fn corrupt_file_is_quarantined_and_backup_restores() {
         let dir = temp_dir("recover");
         let path = dir.join("settings.json");
-        let mut good = Settings::default();
-        good.game_dir = Some("D:/Steam/left4dead2".to_string());
+        let good = Settings {
+            game_dir: Some("D:/Steam/left4dead2".to_string()),
+            ..Default::default()
+        };
         // 存两次：第二次会把第一份（好数据）留成 .bak
         good.save(&path).unwrap();
         good.save(&path).unwrap();

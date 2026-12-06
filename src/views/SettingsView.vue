@@ -545,12 +545,25 @@ const {
   prefs: updatePrefs,
   available: updateAvailable,
   checking: updateChecking,
+  lastError: updateLastError,
+  lastCheckedAt: updateLastCheckedAt,
   versionLabel,
   check: checkUpdate,
   openDialog: openUpdateDialog,
   savePrefs: saveUpdatePrefs,
 } = useUpdate();
 const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
+
+/** 「上次检查」的时间：今天只显示时分，更早的带月日 */
+function formatCheckedAt(ms: number) {
+  const at = new Date(ms);
+  if (Number.isNaN(at.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const hm = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  return at.toDateString() === new Date().toDateString()
+    ? `今天 ${hm}`
+    : `${at.getMonth() + 1}/${at.getDate()} ${hm}`;
+}
 
 /* ---------- 切页动画 ---------- */
 
@@ -2618,6 +2631,13 @@ async function onSyncToSteam() {
             <p class="note">
               查到的版本会跟当前 v{{ appVersion || "0.1.0" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
               的版本号带 <code class="mono">-beta</code> 后缀。
+            </p>
+            <!-- 启动时的静默检查失败不弹 toast，但原因要留在这里，否则用户会以为「已经是最新」 -->
+            <p v-if="updateLastError" class="note warn">
+              上次检查没成功：{{ updateLastError }}
+            </p>
+            <p v-else-if="updateLastCheckedAt" class="note faint">
+              上次检查：{{ formatCheckedAt(updateLastCheckedAt) }}
             </p>
           </div>
 

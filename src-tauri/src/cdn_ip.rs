@@ -840,12 +840,9 @@ fn tcp_probe(ip: Ipv4Addr) -> Option<Duration> {
     let mut samples = Vec::with_capacity(TCP_ROUNDS);
     for _ in 0..TCP_ROUNDS {
         let started = Instant::now();
-        match TcpStream::connect_timeout(&addr, TCP_TIMEOUT) {
-            Ok(stream) => {
-                samples.push(started.elapsed());
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-            Err(_) => {}
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, TCP_TIMEOUT) {
+            samples.push(started.elapsed());
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
     if samples.is_empty() {
@@ -1110,10 +1107,7 @@ fn measure_blocking(app: &AppHandle, cancel: Arc<AtomicBool>, custom: Option<Ipv
             handles.push(scope.spawn(move || (ip, source, tcp_probe(ip))));
         }
         for handle in handles {
-            match handle.join() {
-                Ok((ip, source, Some(latency))) => probed.push((ip, source, latency)),
-                _ => {}
-            }
+            if let Ok((ip, source, Some(latency))) = handle.join() { probed.push((ip, source, latency)) }
         }
     });
 

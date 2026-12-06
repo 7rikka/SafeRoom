@@ -538,11 +538,7 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
     let mut entries = Vec::new();
     let mut pos = 0usize;
 
-    loop {
-        let ext_raw = match read_cstr_bytes(tree, &mut pos)? {
-            Some(s) => s,
-            None => break,
-        };
+    while let Some(ext_raw) = read_cstr_bytes(tree, &mut pos)? {
         if ext_raw.is_empty() {
             break;
         }
@@ -552,11 +548,7 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
         // 官方把无扩展名写成单个空格，不能当成真的后缀拼回去
         let has_ext = !ext.trim().is_empty() && !ext.eq_ignore_ascii_case("vpk");
 
-        loop {
-            let dir_raw = match read_cstr_bytes(tree, &mut pos)? {
-                Some(s) => s,
-                None => break,
-            };
+        while let Some(dir_raw) = read_cstr_bytes(tree, &mut pos)? {
             if dir_raw.is_empty() {
                 break;
             }
@@ -568,11 +560,7 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
                 dir.trim_end_matches('/').to_string()
             };
 
-            loop {
-                let name_raw = match read_cstr_bytes(tree, &mut pos)? {
-                    Some(s) => s,
-                    None => break,
-                };
+            while let Some(name_raw) = read_cstr_bytes(tree, &mut pos)? {
                 if name_raw.is_empty() {
                     break;
                 }

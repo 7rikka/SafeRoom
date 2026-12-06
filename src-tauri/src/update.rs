@@ -248,6 +248,9 @@ pub fn download(
     } else {
         file_name
     });
+    // 上一次更新留下的安装包没人会回来删：一次几十兆，用户装完就忘了。
+    // 每次下载前把同目录里其它安装包清掉，只保留这次要写的这一份。
+    prune_old_installers(out_dir, &target);
 
     let agent = agent(proxy)?;
     let response = agent
@@ -305,6 +308,34 @@ pub fn download(
     }
     on_progress("done", done, done);
     Ok(target)
+}
+
+/// 清掉更新目录里除 `keep` 之外的安装包。
+///
+/// 只认 exe/msi：配置目录的 `updates/` 里理论上只有安装包，但用户可能自己往里
+/// 放东西（比如把安装包复制出来一份再改名），不能一把梭全删。
+/// 失败一律忽略——清不掉只是多占几十兆，没理由因此阻断这次下载。
+fn prune_old_installers(dir: &std::path::Path, keep: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep || !path.is_file() {
+            continue;
+        }
+        let is_installer = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| {
+                let ext = ext.to_ascii_lowercase();
+                ext == "exe" || ext == "msi"
+            })
+            .unwrap_or(false);
+        if is_installer {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 /// 字节 → 小写十六进制。
@@ -416,5 +447,32 @@ mod tests {
         assert_eq!(info.sha256.as_deref(), Some("abc"));
         // 不存在的频道要报错，而不是悄悄回退
         assert!(parse_latest(&text, "beta", "0.1.0").is_err());
+    }
+
+    #[test]
+    fn prune_keeps_only_the_current_installer() {
+        let dir = std::env::temp_dir().join(format!(
+            "saferoom-prune-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = dir.join("SafeRoom_0.2.0_x64-setup.exe");
+        std::fs::write(&keep, b"new").unwrap();
+        std::fs::write(dir.join("SafeRoom_0.1.0_x64-setup.exe"), b"old").unwrap();
+        std::fs::write(dir.join("SafeRoom_0.1.0_x64_en-US.msi"), b"old").unwrap();
+        // 非安装包（用户自己放进来的东西）不该被清掉
+        std::fs::write(dir.join("readme.txt"), b"keep me").unwrap();
+
+        prune_old_installers(&dir, &keep);
+
+        assert!(keep.exists(), "正在下载的这一份要保留");
+        assert!(!dir.join("SafeRoom_0.1.0_x64-setup.exe").exists());
+        assert!(!dir.join("SafeRoom_0.1.0_x64_en-US.msi").exists());
+        assert!(dir.join("readme.txt").exists(), "非安装包不该被删");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

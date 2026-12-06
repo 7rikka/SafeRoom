@@ -1,0 +1,66 @@
+name: CI
+
+# 每次推到 master / 开 PR 都跑一遍。本地靠「每个提交逐个 checkout 验证」太慢也太容易忘，
+# 这里把同一套检查固定下来：隐私扫描 → 前端类型检查 + 打包 → Rust 编译 → 单元测试。
+#
+# 顺序有讲究：`generate_context!` 在编译期读 `dist/`，所以 **必须先打前端**，
+# 否则 `cargo check` 会因为找不到 frontendDist 而失败。
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支连续推送时，取消上一次还在跑的
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI 上不需要增量编译缓存，省得 target 目录更大
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: 装前端依赖
+        run: npm ci
+
+      # 隐私扫描放在最前面：这一步只要几秒，能挡住「把本机路径 / 账号推上去」
+      - name: 隐私扫描
+        run: node scripts/privacy-scan.mjs --all
+
+      # `npm run build` = vue-tsc --noEmit && vite build，一次做完类型检查和产物
+      - name: 前端类型检查与打包
+        run: npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Rust 编译检查
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+      - name: Rust 单元测试
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      # 打包不在这里做（要签名、要几分钟），只确认能编出二进制
+      - name: 编译出二进制
+        working-directory: src-tauri
+        run: cargo build --release

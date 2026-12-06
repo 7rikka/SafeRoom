@@ -464,13 +464,13 @@ fn read_job_result(path: &Path, want: usize) -> Result<Vec<Result<(), String>>, 
 /// 不引 rand：`RandomState` 每次实例化都由系统给种子，取四次就够了。
 fn random_token() -> String {
     use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::hash::BuildHasher;
 
     let mut text = String::with_capacity(32);
     for round in 0..4u64 {
-        let mut hasher = RandomState::new().build_hasher();
-        (round, std::process::id(), now_nanos()).hash(&mut hasher);
-        text.push_str(&format!("{:08x}", (hasher.finish() & 0xFFFF_FFFF) as u32));
+        
+        
+        text.push_str(&format!("{:08x}", (RandomState::new().hash_one((round, std::process::id(), now_nanos())) & 0xFFFF_FFFF) as u32));
     }
     text
 }

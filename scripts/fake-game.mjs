@@ -1,21 +1,60 @@
 /**
- * 生成一个假的 L4D2 安装目录，用于后端联调 / 演示，不碰真实游戏文件。
+ * 生成假的 L4D2 数据，用于后端联调 / 演示 / 性能采集，不碰真实游戏文件。
  *
- *   node scripts/fake-game.mjs [输出目录]
+ *   node scripts/fake-game.mjs [输出目录] [--mods=N] [--avg-size=300k] [--with-cover=0.8] [--valid=0.95] [--library]
  *
- * 输出结构：
- *   <out>/left4dead2/addons/*.vpk
- *   <out>/left4dead2/addonlist.txt
+ * 两种输出形态：
+ *
+ *   游戏安装目录（默认）
+ *     <out>/left4dead2/addons/*.vpk
+ *     <out>/left4dead2/addonlist.txt
+ *
+ *   自建库（--library）
+ *     <out>/<id>/<id>.vpk          —— 一个 MOD 一个文件夹，跟真实自建库一致
+ *
+ * 不加 `--mods` 时生成 6 个手工样例（标题 / 作者 / 标签都是像样的中文）；
+ * 加了就生成 N 个合成样本，体积由 `--avg-size` 控制，用于性能阶梯测试。
  *
  * 生成的 vpk 是格式合法的 v1 归档（单文件，条目数据在目录树之后），
- * 里面带 scripts/addoninfo.txt，部分带 addonimage.png 封面。
+ * 里面带 scripts/addoninfo.txt，按比例带 addonimage.png 封面。
  */
 import { deflateSync } from "node:zlib";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
-const outRoot = resolve(process.argv[2] ?? join(tmpdir(), "l4d2-fake-game"));
+/* ---------------- 参数 ---------------- */
+
+const argv = process.argv.slice(2);
+const flagOf = (name) => argv.find((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+const valueOf = (name) => {
+  const hit = flagOf(name);
+  if (!hit || !hit.includes("=")) return undefined;
+  return hit.slice(hit.indexOf("=") + 1);
+};
+
+/** `300k` / `1.5m` / `1048576` → 字节 */
+function parseSize(text) {
+  const m = /^(\d+(?:\.\d+)?)\s*([kmg]?)b?$/i.exec(text.trim());
+  if (!m) throw new Error(`看不懂的体积：${text}（写 300k / 1m 这种）`);
+  const n = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  const mul = unit === "g" ? 1 << 30 : unit === "m" ? 1 << 20 : unit === "k" ? 1 << 10 : 1;
+  return Math.round(n * mul);
+}
+
+const outRoot = resolve(argv.find((a) => !a.startsWith("--")) ?? join(tmpdir(), "l4d2-fake-game"));
+/** 自建库形态：`<out>/<id>/<id>.vpk`，不写 left4dead2/ 也不写 addonlist */
+const libraryMode = Boolean(flagOf("library"));
+const modCount = valueOf("mods") ? Number(valueOf("mods")) : 0;
+const avgSize = valueOf("avg-size") ? parseSize(valueOf("avg-size")) : 0;
+const coverRatio = valueOf("with-cover") ? Number(valueOf("with-cover")) : 1;
+const validRatio = valueOf("valid") ? Number(valueOf("valid")) : 1;
+
+if (modCount < 0 || Number.isNaN(modCount)) throw new Error("--mods 要是非负整数");
+if (coverRatio < 0 || coverRatio > 1) throw new Error("--with-cover 要在 0..1 之间");
+if (validRatio <= 0 || validRatio > 1) throw new Error("--valid 要在 (0,1] 之间");
+
 const addonsDir = join(outRoot, "left4dead2", "addons");
 
 /* ---------------- PNG 编码（纯 Node） ---------------- */
@@ -146,7 +185,7 @@ function buildVpk(files) {
 
 /* ---------------- 假 mod 数据 ---------------- */
 
-const MODS = [
+const STATIC_MODS = [
   {
     file: "hf_bill_military.vpk",
     title: "Bill - 军人重制",
@@ -226,6 +265,64 @@ const MODS = [
   },
 ];
 
+/* ---------------- 合成样本（--mods） ---------------- */
+
+/** 可复现的填充数据：真的占那么多字节，且不是全 0（全 0 会让某些工具走特殊路径） */
+function filler(bytes) {
+  const buf = Buffer.alloc(bytes);
+  let x = 0x9e3779b9;
+  for (let i = 0; i + 4 <= bytes; i += 4) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    buf.writeUInt32LE(x >>> 0, i);
+  }
+  return buf;
+}
+
+const TAG_POOL = [
+  ["角色", "替换模型"],
+  ["武器", "动作"],
+  ["地图", "战役", "5 关"],
+  ["界面", "HUD"],
+  ["环境", "天空盒"],
+  ["音效", "重制"],
+];
+
+/**
+ * 合成 N 个样本 MOD。
+ *
+ * - 每 10 个里最后 1 个用工坊 ID 作文件名，覆盖 `workshop/<id>.vpk` 那条分支；
+ * - `--with-cover` / `--valid` 用 `i % 100` 的均匀分布控制比例，结果完全可复现
+ *   （用 Math.random 的话两次跑出来的库不一样，性能数据就没法比了）。
+ */
+function synthMods(n) {
+  const coverCut = Math.round(coverRatio * 100);
+  const brokenCut = Math.round((1 - validRatio) * 100);
+  const out = [];
+  for (let i = 0; i < n; i += 1) {
+    const workshop = i % 10 === 9;
+    const id = workshop ? String(3900000000 + i) : `perf_${String(i).padStart(4, "0")}`;
+    const hasCover = i % 100 < coverCut;
+    out.push({
+      file: `${id}.vpk`,
+      title: `性能样本 #${i + 1} ${TAG_POOL[i % TAG_POOL.length][0]}模组`,
+      author: `author-${i % 37}`,
+      version: `1.${i % 9}.${i % 5}`,
+      tags: TAG_POOL[i % TAG_POOL.length],
+      desc: `性能采集用样本，编号 ${i + 1}。占位材质与脚本条目，用来模拟真实 MOD 的目录结构与体积。`,
+      color: hasCover ? [[60 + (i % 80), 40 + (i % 60), 50 + (i % 70)], [20, 16, 18]] : null,
+      enabled: i % 4 !== 0,
+      workshop,
+      // 截断目录树，扫描时应进 warnings 而不是崩溃
+      broken: i % 100 >= 100 - brokenCut && brokenCut > 0,
+    });
+  }
+  return out;
+}
+
+const MODS = modCount > 0 ? synthMods(modCount) : STATIC_MODS;
+
 function addonInfo(mod) {
   const lines = [
     '"AddonInfo"',
@@ -242,35 +339,80 @@ function addonInfo(mod) {
 
 /* ---------------- 写盘 ---------------- */
 
-rmSync(addonsDir, { recursive: true, force: true });
-mkdirSync(join(addonsDir, "workshop"), { recursive: true });
+/* ---------------- 写盘 ---------------- */
+
+if (libraryMode) {
+  // 自建库：输出目录本身就是库根，清空重来（这是测试库，删了不心疼）
+  rmSync(outRoot, { recursive: true, force: true });
+  mkdirSync(outRoot, { recursive: true });
+} else {
+  rmSync(addonsDir, { recursive: true, force: true });
+  mkdirSync(join(addonsDir, "workshop"), { recursive: true });
+}
 
 const listLines = ['"AddonList"', "{"];
+let totalBytes = 0;
+let written = 0;
 
 for (const mod of MODS) {
-  const rel = mod.workshop ? join("workshop", mod.file) : mod.file;
-  const target = join(addonsDir, rel);
+  if (mod.isCfg && libraryMode) continue;
+
+  const stem = mod.file.replace(/\.vpk$/i, "");
+  let target;
+  if (libraryMode) {
+    const dir = join(outRoot, stem);
+    mkdirSync(dir, { recursive: true });
+    target = join(dir, mod.file);
+  } else {
+    target = join(addonsDir, mod.workshop ? join("workshop", mod.file) : mod.file);
+  }
 
   if (mod.isCfg) {
     writeFileSync(target, `// ${mod.title}\n`);
-  } else {
-    const files = [{ path: "scripts/addoninfo.txt", data: addonInfo(mod) }];
-    if (mod.color) {
-      files.push({ path: "addonimage.png", data: poster(mod.color[0], mod.color[1]) });
-    }
-    writeFileSync(target, buildVpk(files));
-    // addonlist 里故意漏掉最后一个非 workshop 的 vpk，用来验证「未记录默认启用」
-    if (mod !== MODS[4]) {
-      listLines.push(`\t"${rel.split("\\").join("/")}"\t\t"${mod.enabled ? 1 : 0}"`);
-    }
+    continue;
+  }
+
+  const files = [{ path: "scripts/addoninfo.txt", data: addonInfo(mod) }];
+  if (mod.color) {
+    files.push({ path: "addonimage.png", data: poster(mod.color[0], mod.color[1]) });
+  }
+  if (avgSize > 0) {
+    // 400 字节留给 vpk 头部 + 目录树（三个条目够了），剩下的才是填充
+    const base = files.reduce((sum, f) => sum + f.data.length, 0);
+    const pad = avgSize - base - 400;
+    if (pad > 0) files.push({ path: "materials/perf/pad.bin", data: filler(pad) });
+  }
+
+  let data = buildVpk(files);
+  // 坏包：截掉一半，目录树声明的长度就比实际长，扫描应记一条 warning
+  if (mod.broken) data = data.subarray(0, Math.max(64, Math.floor(data.length * 0.55)));
+
+  writeFileSync(target, data);
+  totalBytes += data.length;
+  written += 1;
+
+  // 静态样例里故意漏掉第 5 个，用来验证「未记录默认启用」；合成样本不玩这个
+  if (!libraryMode && !(modCount === 0 && mod === MODS[4])) {
+    const rel = mod.workshop ? `workshop/${mod.file}` : mod.file;
+    listLines.push(`\t"${rel}"\t\t"${mod.enabled ? 1 : 0}"`);
   }
 }
 
-listLines.push("}", "");
-writeFileSync(join(outRoot, "left4dead2", "addonlist.txt"), listLines.join("\r\n"), "utf8");
+if (!libraryMode) {
+  listLines.push("}", "");
+  writeFileSync(join(outRoot, "left4dead2", "addonlist.txt"), listLines.join("\r\n"), "utf8");
+}
 
-console.log(`假游戏目录已生成: ${outRoot}`);
-console.log(`  addons: ${addonsDir}`);
-console.log(`  vpk 数量: ${MODS.filter((m) => !m.isCfg).length}`);
-console.log(`\n启动应用时指定：`);
-console.log(`  PowerShell:  $env:L4D2_DIR="${outRoot}"; npm run desktop`);
+const mb = (totalBytes / (1 << 20)).toFixed(1);
+console.log(
+  `${libraryMode ? "自建库" : "游戏目录"}：${written} 个 MOD，共 ${mb} MB → ${outRoot}` +
+    (modCount > 0 ? `（合成 ${modCount} 个，均值 ${Math.round(avgSize / 1024)} KB）` : ""),
+);
+
+if (libraryMode) {
+  console.log(`\n自建库根目录：${outRoot}`);
+  console.log(`  在应用里「新建库 → 选择文件夹」指向它，或直接写进 settings.json 的 libraries`);
+} else {
+  console.log(`\n启动应用时指定：`);
+  console.log(`  PowerShell:  $env:L4D2_DIR="${outRoot}"; npm run desktop`);
+}

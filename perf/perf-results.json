@@ -1,0 +1,1267 @@
+{
+  "env": {
+    "startedAt": "2026/12/5 01:58:27",
+    "version": "0.1.0",
+    "build": "release（cargo build --release，便携模式 + CDP）",
+    "os": "win32 10.0.26300",
+    "cpu": "12th Gen Intel(R) Core(TM) i7-12700KF（20 线程）",
+    "ram": "63.8 GB",
+    "disk": "WDC WD40EZRZ-00GXCB0（HDD）",
+    "webview2": "149.0.4022.98",
+    "powerPlan": "平衡",
+    "defender": "实时保护关闭",
+    "proxyEnv": "HTTP_PROXY=http://127.0.0.1:6567  HTTPS_PROXY=http://127.0.0.1:6567  http_proxy=http://127.0.0.1:6567  https_proxy=http://127.0.0.1:6567",
+    "scenarios": "S0 / S1 / S2"
+  },
+  "metrics": {
+    "B1": {
+      "samples": [
+        113,
+        66,
+        66,
+        65,
+        58
+      ],
+      "p50": 66,
+      "p95": 103.6,
+      "max": 113,
+      "note": "空库首次扫描（首页自动）"
+    },
+    "B2": {
+      "samples": [
+        492,
+        512,
+        538,
+        478,
+        551
+      ],
+      "p50": 512,
+      "p95": 548.4,
+      "max": 551,
+      "note": "S1 冷扫：删 scan-cache 后首页自动扫描"
+    },
+    "B3": {
+      "samples": [
+        37,
+        39,
+        37,
+        39,
+        38,
+        38,
+        38,
+        37,
+        36,
+        38,
+        37,
+        38,
+        40,
+        38,
+        39
+      ],
+      "p50": 38,
+      "p95": 39.3,
+      "max": 40,
+      "note": "S1 热扫：同进程内重复调用"
+    },
+    "B4": {
+      "samples": [
+        2780,
+        2263,
+        2157,
+        2430,
+        2209
+      ],
+      "p50": 2263,
+      "p95": 2710,
+      "max": 2780,
+      "note": "S2 冷扫"
+    },
+    "B5": {
+      "samples": [
+        209,
+        219,
+        218,
+        221,
+        216,
+        222,
+        222,
+        241,
+        214,
+        213,
+        229,
+        213,
+        264,
+        219,
+        244
+      ],
+      "p50": 219,
+      "p95": 250,
+      "max": 264,
+      "note": "S2 热扫"
+    },
+    "A2": {
+      "samples": [
+        1882,
+        1882,
+        1877,
+        1873,
+        1895
+      ],
+      "p50": 1882,
+      "p95": 1892.4,
+      "max": 1895,
+      "note": "冷启动到列表渲染完成（含 WebView2 初始化，±20ms）"
+    },
+    "A1": {
+      "samples": [
+        1156,
+        1136,
+        1105,
+        1165,
+        1103
+      ],
+      "p50": 1136,
+      "p95": 1163.2,
+      "max": 1165,
+      "note": "冷启动到 first-paint"
+    },
+    "D1": {
+      "samples": [
+        878,
+        903,
+        919,
+        1122,
+        947
+      ],
+      "p50": 919,
+      "p95": 1087,
+      "max": 1122,
+      "note": "导航开始到 S1 列表渲染完成（含 IPC）"
+    },
+    "D2": {
+      "samples": [
+        4254,
+        3675,
+        3616,
+        3879,
+        3600
+      ],
+      "p50": 3675,
+      "p95": 4179,
+      "max": 4254,
+      "note": "导航开始到 S2 列表渲染完成（含 IPC）"
+    },
+    "A4": {
+      "samples": [
+        16
+      ],
+      "p50": 16,
+      "p95": 16,
+      "max": 16,
+      "note": "启动到列表出现的 cmd 级日志条数"
+    },
+    "D8": {
+      "samples": [
+        44906
+      ],
+      "p50": 44906,
+      "p95": 44906,
+      "max": 44906,
+      "note": "列表渲染后的 DOM 节点总数"
+    },
+    "D4": {
+      "samples": [
+        39.6,
+        39.8,
+        39.7,
+        39.8,
+        40.7
+      ],
+      "p50": 39.8,
+      "p95": 40.5,
+      "max": 40.7,
+      "note": "S2 持续滚动 5 秒的 rAF 帧率（最差档）"
+    },
+    "E1": {
+      "samples": [
+        656.6,
+        654.3,
+        657,
+        658.9,
+        660.2
+      ],
+      "p50": 657,
+      "p95": 659.9,
+      "max": 660.2,
+      "note": "空库整树工作集（主进程 35MB + WebView2 子进程）"
+    },
+    "E2": {
+      "samples": [
+        771,
+        743.3,
+        759.6,
+        745.2,
+        741.1
+      ],
+      "p50": 745.2,
+      "p95": 768.7,
+      "max": 771,
+      "note": "S1 200 个渲染后整树工作集"
+    },
+    "E3": {
+      "samples": [
+        992.8,
+        992.4,
+        992.1,
+        980.9,
+        991.4
+      ],
+      "p50": 992.1,
+      "p95": 992.7,
+      "max": 992.8,
+      "note": "S2 1000 个渲染后整树工作集（封面未全加载）"
+    },
+    "E5": {
+      "samples": [
+        4485,
+        4491,
+        4470,
+        4488,
+        4473
+      ],
+      "p50": 4485,
+      "p95": 4490.4,
+      "max": 4491,
+      "note": "整树句柄数（S2）"
+    }
+  },
+  "samples": [
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "冷扫",
+      "value": 113,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "冷扫",
+      "value": 66,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "冷扫",
+      "value": 66,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "冷扫",
+      "value": 65,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "冷扫",
+      "value": 58,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "B1",
+      "name": "热扫",
+      "value": 1,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1232,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1175,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 784,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1206,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1244,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1256,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "D8",
+      "name": "DOM 节点数",
+      "value": 1782,
+      "unit": "个"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "E1",
+      "name": "整树工作集",
+      "value": 656.6,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "E1",
+      "name": "整树工作集",
+      "value": 654.3,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "E1",
+      "name": "整树工作集",
+      "value": 657,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "E1",
+      "name": "整树工作集",
+      "value": 658.9,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "E1",
+      "name": "整树工作集",
+      "value": 660.2,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S0",
+      "code": "E5",
+      "name": "整树句柄数",
+      "value": 4471,
+      "unit": "个"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B2",
+      "name": "冷扫",
+      "value": 492,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B2",
+      "name": "冷扫",
+      "value": 512,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B2",
+      "name": "冷扫",
+      "value": 538,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B2",
+      "name": "冷扫",
+      "value": 478,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B2",
+      "name": "冷扫",
+      "value": 551,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 37,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 39,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 37,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 39,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 38,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 38,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 38,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 37,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 36,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 38,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 37,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 38,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 40,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 38,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "B3",
+      "name": "热扫",
+      "value": 39,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1156,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1136,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1105,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1165,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1103,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1882,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1882,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1877,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1873,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 1895,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D1",
+      "name": "列表首屏",
+      "value": 878,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D1",
+      "name": "列表首屏",
+      "value": 903,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D1",
+      "name": "列表首屏",
+      "value": 919,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D1",
+      "name": "列表首屏",
+      "value": 1122,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D1",
+      "name": "列表首屏",
+      "value": 947,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D4",
+      "name": "滚动帧率",
+      "value": 143.7,
+      "unit": "fps"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "D8",
+      "name": "DOM 节点数",
+      "value": 10372,
+      "unit": "个"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "E2",
+      "name": "整树工作集",
+      "value": 771,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "E2",
+      "name": "整树工作集",
+      "value": 743.3,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "E2",
+      "name": "整树工作集",
+      "value": 759.6,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "E2",
+      "name": "整树工作集",
+      "value": 745.2,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "E2",
+      "name": "整树工作集",
+      "value": 741.1,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S1",
+      "code": "E5",
+      "name": "整树句柄数",
+      "value": 4461,
+      "unit": "个"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B4",
+      "name": "冷扫",
+      "value": 2780,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B4",
+      "name": "冷扫",
+      "value": 2263,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B4",
+      "name": "冷扫",
+      "value": 2157,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B4",
+      "name": "冷扫",
+      "value": 2430,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B4",
+      "name": "冷扫",
+      "value": 2209,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 209,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 219,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 218,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 221,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 216,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 222,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 222,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 241,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 214,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 213,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 229,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 213,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 264,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 219,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "B5",
+      "name": "热扫",
+      "value": 244,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1124,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1200,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1105,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1125,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A1",
+      "name": "启动到首帧",
+      "value": 1129,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 5231,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 4756,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 4579,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 4857,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "A2",
+      "name": "启动到可交互",
+      "value": 4656,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D2",
+      "name": "列表首屏",
+      "value": 4254,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D2",
+      "name": "列表首屏",
+      "value": 3675,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D2",
+      "name": "列表首屏",
+      "value": 3616,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D2",
+      "name": "列表首屏",
+      "value": 3879,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D2",
+      "name": "列表首屏",
+      "value": 3600,
+      "unit": "ms"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D4",
+      "name": "滚动帧率",
+      "value": 40.7,
+      "unit": "fps"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "D8",
+      "name": "DOM 节点数",
+      "value": 44906,
+      "unit": "个"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "E3",
+      "name": "整树工作集",
+      "value": 992.8,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "E3",
+      "name": "整树工作集",
+      "value": 992.4,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "E3",
+      "name": "整树工作集",
+      "value": 992.1,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "E3",
+      "name": "整树工作集",
+      "value": 980.9,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "E3",
+      "name": "整树工作集",
+      "value": 991.4,
+      "unit": "MB"
+    },
+    {
+      "at": "2026/12/5 01:58:27",
+      "scenario": "S2",
+      "code": "E5",
+      "name": "整树句柄数",
+      "value": 4473,
+      "unit": "个"
+    }
+  ],
+  "matrix": [
+    {
+      "scenario": "S0",
+      "mods": 0,
+      "cold": true,
+      "scanMs": 66,
+      "firstPaintMs": null,
+      "domNodes": 1782,
+      "wsMB": 660.2,
+      "mainMB": 34.9,
+      "warnings": null
+    },
+    {
+      "scenario": "S0",
+      "mods": 0,
+      "cold": false,
+      "scanMs": 1,
+      "firstPaintMs": null,
+      "domNodes": 1782,
+      "wsMB": 660.2,
+      "mainMB": 34.9,
+      "warnings": null
+    },
+    {
+      "scenario": "S1",
+      "mods": 200,
+      "cold": true,
+      "scanMs": 538,
+      "firstPaintMs": 878,
+      "domNodes": 10372,
+      "wsMB": 741.1,
+      "mainMB": 35.2,
+      "warnings": null
+    },
+    {
+      "scenario": "S1",
+      "mods": 200,
+      "cold": false,
+      "scanMs": 37,
+      "firstPaintMs": null,
+      "domNodes": 10372,
+      "wsMB": 741.1,
+      "mainMB": 35.2,
+      "warnings": null
+    },
+    {
+      "scenario": "S2",
+      "mods": 1000,
+      "cold": true,
+      "scanMs": 2157,
+      "firstPaintMs": 4254,
+      "domNodes": 44906,
+      "wsMB": 991.4,
+      "mainMB": 35.8,
+      "warnings": null
+    },
+    {
+      "scenario": "S2",
+      "mods": 1000,
+      "cold": false,
+      "scanMs": 209,
+      "firstPaintMs": null,
+      "domNodes": 44906,
+      "wsMB": 991.4,
+      "mainMB": 35.8,
+      "warnings": null
+    }
+  ],
+  "summary": [
+    "共采集 3 个档位：S0 / S1 / S2。",
+    "S0（0 个）：冷扫 66ms，热扫 1–1ms，启动 1175ms，DOM 1782，滚动 -fps，内存 660.2MB。",
+    "S1（200 个）：冷扫 538ms，热扫 36–40ms，启动 1882ms，DOM 10372，滚动 143.7fps，内存 741.1MB。",
+    "S2（1000 个）：冷扫 2157ms，热扫 209–264ms，启动 5231ms，DOM 44906，滚动 40.7fps，内存 991.4MB。",
+    "最慢的三项：S2 启动 5231ms、S2 冷扫 2157ms、S1 启动 1882ms。"
+  ]
+}

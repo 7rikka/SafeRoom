@@ -1851,6 +1851,10 @@ export const api = {
 
   debugClear: () => call<void>("debug_clear", undefined, () => mockApi.debugClear()),
 
+  /** 上次启动是不是崩过（读一次就清），返回一句摘要 */
+  crashLastReport: () =>
+    call<string | null>("crash_last_report", undefined, () => mockApi.crashLastReport()),
+
   debugWindowOpen: () =>
     call<boolean>("debug_window_state", undefined, () => mockApi.debugWindowOpen()),
 

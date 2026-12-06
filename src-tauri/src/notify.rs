@@ -285,7 +285,6 @@ fn hide_window(win: &WebviewWindow) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
-        return;
     }
     #[cfg(not(windows))]
     {

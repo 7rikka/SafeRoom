@@ -20,8 +20,8 @@ pub fn strip_border(win: &WebviewWindow) {
         return;
     };
     // Tauri 自带的 HWND 来自它自己的 windows 版本，不能直接传给我们这份，
-    // 取裸指针重新包一层。
-    let hwnd = windows::Win32::Foundation::HWND(raw.0 as *mut core::ffi::c_void);
+    // 取裸指针重新包一层（`raw.0` 就是那个 `*mut c_void`，不用再 cast 一遍）。
+    let hwnd = windows::Win32::Foundation::HWND(raw.0);
     let attr = windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_BORDER_COLOR as i32);
     let result = unsafe {
         windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(

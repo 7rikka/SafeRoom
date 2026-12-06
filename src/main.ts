@@ -1,6 +1,7 @@
 import { createApp } from "vue";
+import { listen } from "@tauri-apps/api/event";
 import App from "./App.vue";
-import { reportError } from "./api";
+import { api, IS_TAURI, reportError } from "./api";
 import { useToast } from "./composables/useToast";
 import { initAccent } from "./composables/useAccent";
 import { initMotion } from "./composables/useMotion";
@@ -108,4 +109,32 @@ window.addEventListener("unhandledrejection", (event) => {
 
 app.mount("#app");
 (window as unknown as { __srMounted?: boolean }).__srMounted = true;
+
+/**
+ * 上次启动是不是崩过。
+ *
+ * Rust 侧编译时是 `panic = "abort"`，崩溃的瞬间界面已经没了，提示只能留到这一次：
+ * panic hook 会把「时间 · 位置 + 内容」写进配置目录的 `logs/crash-latest.txt`，
+ * 这里读出来弹一条。摘要读完即清，同一次崩溃只提示一次；完整报告（含 backtrace）
+ * 是 `logs/crash-<毫秒>.txt`，反馈时让用户带上那个文件即可。
+ */
+void api
+  .crashLastReport()
+  .then((report) => {
+    if (!report) return;
+    const [head, ...rest] = report.split("\n");
+    const detail = rest.join(" ").slice(0, 120);
+    useToast().error(`上次运行时崩溃了：${head}${detail ? ` — ${detail}` : ""}`);
+  })
+  .catch(() => {
+    /* 这条自己就是兜底，读不到就别再闹了 */
+  });
+
+// 运行期崩溃：dev profile 是 unwind，tokio 任务里 panic 时进程还活着，
+// panic hook 推的这个事件就收得到。release 是 abort，收不到，靠上面那条兜。
+if (IS_TAURI) {
+  void listen<{ message: string; location: string }>("app://crash", (event) => {
+    useToast().error(`程序内部出错了：${event.payload.message}`);
+  });
+}
 

@@ -68,15 +68,25 @@ pub fn attach(app: AppHandle) {
     }
 }
 
-/// 开关调试日志收集。开启时清空旧内容，避免上次会话的日志混进来。
+/// 开关调试日志收集。
+///
+/// 开启时只清掉「普通日志」，`warn` / `error` 保留：用户切到调试模式往往正是
+/// 因为刚出了问题，把现场清掉等于白开。`seq` 不回退，前端靠它去重。
 pub fn set_enabled(on: bool) {
     if let Ok(mut h) = hub().lock() {
         h.enabled = on;
         if on {
-            h.lines.clear();
-            h.seq = 0;
+            h.lines.retain(|line| important(&line.level));
         }
     }
+}
+
+/// `warn` / `error` 两级即使没开调试模式也要留下。
+///
+/// 依据很直接：用户报「下载失败」「打不开」的时候，开发者手上如果一条日志都没有，
+/// 只能靠猜。这两级的量本来就小（正常使用一天也就几条），常开的成本可以忽略。
+fn important(level: &str) -> bool {
+    level == "warn" || level == "error"
 }
 
 pub fn is_enabled() -> bool {
@@ -119,11 +129,11 @@ pub fn capacity() -> usize {
     CAPACITY
 }
 
-/// 写一条日志。未开启调试模式时直接返回（调用方不需要自己判断）。
+/// 写一条日志。`warn` / `error` 不受调试开关影响（原因见 [`important`]）。
 pub fn push(level: &str, target: &str, message: impl Into<String>) {
-    let line = {
+    let (line, enabled) = {
         let Ok(mut h) = hub().lock() else { return };
-        if !h.enabled {
+        if !h.enabled && !important(level) {
             return;
         }
         h.seq += 1;
@@ -138,8 +148,14 @@ pub fn push(level: &str, target: &str, message: impl Into<String>) {
             h.lines.pop_front();
         }
         h.lines.push_back(line.clone());
-        line
+        (line, h.enabled)
     };
+
+    // 没开调试模式时不推事件、不写 stderr：没有窗口在听，写了也是浪费。
+    // 内容已经进缓冲了，用户点「导出日志」照样拿得到。
+    if !enabled {
+        return;
+    }
 
     // 窗口可能还没开（或者已被关掉），推送失败不算错误
     if let Ok(h) = hub().lock() {

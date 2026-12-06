@@ -559,6 +559,6 @@ fn finish_with_error(app: &AppHandle, message: String) {
 }
 
 /// 借一下 `AppState` 里的那份状态。每次现取，避免 `State` 跨 `.await` 存活。
-fn job<'a>(app: &'a AppHandle) -> &'a VerifyJob {
+fn job(app: &AppHandle) -> &VerifyJob {
     &app.state::<AppState>().inner().verify
 }

@@ -705,7 +705,7 @@ pub fn list_vpks(addons_dir: &Path) -> Vec<(String, PathBuf)> {
         }
     }
 
-    out.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    out.sort_by_key(|a| a.0.to_lowercase());
     out
 }
 
@@ -817,7 +817,7 @@ fn scan_candidates(addons_dir: &Path) -> Vec<Candidate> {
         }
     }
 
-    out.sort_by(|a, b| a.rel.to_lowercase().cmp(&b.rel.to_lowercase()));
+    out.sort_by_key(|a| a.rel.to_lowercase());
     out
 }
 
@@ -880,7 +880,7 @@ pub fn parse_addoninfo(text: &str) -> AddonMeta {
         obj,
         &["addonDesc", "addonDescription", "description", "desc"],
     )
-    .map(|s| normalize_whitespace(s));
+    .map(normalize_whitespace);
 
     if let Some(tags) = keyvalues::get_first_str(obj, &["addonTag", "addonTags", "tags"]) {
         meta.tags = tags
@@ -1550,7 +1550,7 @@ pub fn scan_with(
     }
 
     // 已经在库里删掉的 MOD 没必要继续占缓存（5000 条的库攒一年能有几 MB）
-    if let Some(store) = cache.as_deref_mut() {
+    if let Some(store) = cache {
         store.retain_files(files.iter().map(|c| c.rel.as_str()));
     }
 
@@ -1692,7 +1692,7 @@ pub fn analyze_archive(vpk: &VpkArchive) -> ModAnalysis {
     }
 
     let mut top_dirs: Vec<DirCount> = dirs.into_values().collect();
-    top_dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+    top_dirs.sort_by_key(|dir| std::cmp::Reverse(dir.bytes));
     top_dirs.truncate(8);
 
     ModAnalysis {
@@ -1787,8 +1787,7 @@ pub fn version_base(file_name: &str) -> String {
     let lower = stem.to_ascii_lowercase();
     // 循环剥：`_v1_v2` 这种理论上不会出现，但剥干净更稳
     let mut base = lower.as_str();
-    loop {
-        let Some(pos) = base.rfind("_v") else { break };
+    while let Some(pos) = base.rfind("_v") {
         let tail = &base[pos + 2..];
         if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
             base = &base[..pos];

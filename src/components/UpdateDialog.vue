@@ -4,7 +4,7 @@ import Icon from "./Icon.vue";
 import { useUpdate } from "@/composables/useUpdate";
 import { formatBytes } from "@/utils";
 
-const { available, dialogOpen, versionLabel, dismiss, startDownload } = useUpdate();
+const { available, dialogOpen, versionLabel, dismiss, startDownload, missingDigest } = useUpdate();
 
 /** 发行说明按行拆开显示，空行忽略 */
 const noteLines = computed(() =>
@@ -57,9 +57,20 @@ function onKey(e: KeyboardEvent) {
           发布时间：{{ available.publishedAt.slice(0, 10) }}
         </p>
 
+        <!-- 清单缺摘要时后端会直接拒绝下载，这里提前说清楚，别让用户点了才看到错 -->
+        <p v-if="missingDigest" class="upd-warn">
+          这次发布的清单里没有 sha256 摘要，无法确认安装包的来源，下载已禁用。请发布者重新生成
+          <code>latest.json</code>。
+        </p>
+
         <footer class="upd-actions">
-          <button class="btn" @click="dismiss">稍后</button>
-          <button class="btn btn-primary" @click="startDownload">
+          <button class="btn" @click="dismiss">{{ missingDigest ? "关闭" : "稍后" }}</button>
+          <button
+            class="btn btn-primary"
+            :disabled="missingDigest"
+            :title="missingDigest ? '清单里没有 sha256 摘要' : ''"
+            @click="startDownload"
+          >
             <Icon name="download" :size="14" /> 立即更新
           </button>
         </footer>
@@ -185,6 +196,21 @@ function onKey(e: KeyboardEvent) {
   margin: 9px 0 0;
   font-size: 11px;
   color: var(--text-3);
+}
+
+.upd-warn {
+  margin: 9px 0 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--warn-text, #8a5a00);
+  background: var(--warn-soft, rgb(255 176 32 / 12%));
+}
+
+.upd-warn code {
+  font-size: 11px;
+  font-family: var(--mono, ui-monospace, monospace);
 }
 
 .upd-actions {

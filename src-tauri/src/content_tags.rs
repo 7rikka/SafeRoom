@@ -160,12 +160,15 @@ fn may_name(path: &str) -> bool {
     starts(path, "models/") || starts(path, "materials/models/") || starts(path, "sound/player/")
 }
 
+/// 一条命中结果：(类别, 显示名)。
+type TagInfo = (&'static str, &'static str);
+
 /// 单段 key 的索引：词 → (类别, 名字)。
 ///
 /// 用哈希而不是「遍历表 + 窗口比较」：一个包里几千个文件，每个文件跟七十多条规则
 /// 做窗口比对，全库首扫能多花二十多秒（实测 10s → 34s）。
-fn word_index() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
-    static IDX: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
+fn word_index() -> &'static HashMap<&'static str, TagInfo> {
+    static IDX: OnceLock<HashMap<&'static str, TagInfo>> = OnceLock::new();
     IDX.get_or_init(|| {
         SUBJECTS
             .iter()
@@ -175,13 +178,14 @@ fn word_index() -> &'static HashMap<&'static str, (&'static str, &'static str)> 
     })
 }
 
+/// 两段 key 的索引值：(次词, 条目)。
+type PairEntry = (&'static str, TagInfo);
+
 /// 两段 key 的索引：首词 → [(次词, (类别, 名字))]。
-fn pair_index() -> &'static HashMap<&'static str, Vec<(&'static str, (&'static str, &'static str))>> {
-    static IDX: OnceLock<HashMap<&'static str, Vec<(&'static str, (&'static str, &'static str))>>> =
-        OnceLock::new();
+fn pair_index() -> &'static HashMap<&'static str, Vec<PairEntry>> {
+    static IDX: OnceLock<HashMap<&'static str, Vec<PairEntry>>> = OnceLock::new();
     IDX.get_or_init(|| {
-        let mut map: HashMap<&'static str, Vec<(&'static str, (&'static str, &'static str))>> =
-            HashMap::new();
+        let mut map: HashMap<&'static str, Vec<PairEntry>> = HashMap::new();
         for (key, kind, name) in SUBJECTS {
             // 目前最长两段（`rifle_ak47`）；真出现三段 key 就退化成单段匹配，不会错得太离谱
             let Some((first, rest)) = key.split_once('_') else {

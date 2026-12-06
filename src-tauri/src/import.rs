@@ -282,7 +282,7 @@ pub fn import_into(
             continue;
         }
 
-        let target = unique_target(mods_dir, &label, &mut used);
+        let target = unique_target(mods_dir, &label, &used);
         let target_name = target
             .file_name()
             .and_then(|s| s.to_str())
@@ -835,6 +835,9 @@ fn installed_vpk(mods_dir: &Path, id: &str) -> Option<PathBuf> {
 /// 把一份「内容确认过是工坊物品」的 vpk 按工坊 MOD 的布局入库：
 /// `<mods>/<id>/<id>.vpk` + 封面 `<id>.<ext>` + `meta.json`（标题/作者/简介/标签/
 /// 订阅数/直链指纹全补上，跟下载下来的那份长得一样，只是没走网络）。
+// 参数全是本次入库要用到的上下文（源文件 / 身份 / 元数据 / 目标目录 / 进度上报），
+// 拆成结构体只是把它们挪个地方，调用点反而更啰嗦。
+#[allow(clippy::too_many_arguments)]
 fn install_as_workshop(
     src: &Path,
     id: &str,

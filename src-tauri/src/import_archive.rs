@@ -65,6 +65,11 @@ pub struct Extracted {
     pub entry_name: String,
 }
 
+/// 同进程内的会程序号。只靠时间戳不够：Windows 的 `SystemTime` 精度是 100ns 级，
+/// 两个线程在同一纳秒取到同一个 stamp 很常见，而 `while dir.exists()` 挡不住
+/// 「两边都还没建」的窗口——它们会一起 `create_dir_all` 成功，然后共用同一个目录。
+static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn sessions() -> &'static Mutex<Vec<PathBuf>> {
     static SESSIONS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(Vec::new()))
@@ -87,7 +92,11 @@ pub fn new_session() -> AppResult<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let mut dir = root.join(format!("{stamp}-{}", std::process::id()));
+    // 进程内序号：`SystemTime` 在 Windows 上的精度是 100ns 级，两个线程在同一
+    // 纳秒取到同一个 stamp 完全不稀奇，而 `while dir.exists()` 挡不住「两边都还没建」
+    // 的那个窗口——它们会一起 create_dir_all 成功，然后共用同一个目录。
+    let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut dir = root.join(format!("{stamp}-{}-{seq}", std::process::id()));
     let mut index = 1u32;
     while dir.exists() {
         dir = root.join(format!("{stamp}-{}-{}", std::process::id(), index));
