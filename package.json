@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "license": "MIT",
   "description": "Left 4 Dead 2 MOD 管理器 (Rust + Tauri + Vue)",
   "scripts": {
     "dev": "vite",
