@@ -74,3 +74,5 @@ report/vtf-test/*.dxt1
 
 # 设计演示的验证截图（按界面截图存档，体积大；只保留 html 原型）
 demo/skins/
+# CDP 逐屏截图与运行日志（18MB 量级，随界面改动整批过期，只留 html 原型）
+ui-shots/
