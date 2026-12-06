@@ -1,10 +1,12 @@
 [package]
 name = "saferoom"
-version = "0.0.1"
+version = "0.1.0"
 description = "SafeRoom — 安全屋，L4D2 MOD 管理器"
 authors = ["SafeRoom"]
 edition = "2021"
-rust-version = "1.77.2"
+# 1.81 起 panic hook 的参数是 `PanicHookInfo`（crash.rs 用它拿 panic 位置），
+# 低于这个版本编译不过。实际开发一直用 1.9x，这里只是把事实写清楚。
+rust-version = "1.81"
 # 有两个 bin（主程序 + 软链接子程序），得指名哪个是入口，
 # 否则 tauri CLI 会报 "failed to find main binary"
 default-run = "SafeRoom"

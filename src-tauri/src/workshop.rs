@@ -272,7 +272,7 @@ impl ChunkProgress {
 pub fn chunk_ranges(total: u64, threads: u32) -> Vec<ChunkProgress> {
     let count = threads.max(1) as u64;
     let size = total.max(1);
-    let len = (size + count - 1) / count;
+    let len = size.div_ceil(count);
     (0..count)
         .filter_map(|i| {
             let start = i * len;
@@ -463,10 +463,15 @@ fn agent_timed(proxy: Option<&str>, total: Duration) -> AppResult<ureq::Agent> {
         .timeout_global(Some(total))
         .user_agent(USER_AGENT);
 
-    if let Some(url) = resolve_proxy(proxy)? {
-        let parsed = ureq::Proxy::new(&url)
-            .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
-        builder = builder.proxy(Some(parsed));
+    match resolve_proxy(proxy)? {
+        Some(url) => {
+            let parsed = ureq::Proxy::new(&url)
+                .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
+            builder = builder.proxy(Some(parsed));
+        }
+        // 必须显式关掉：ureq 默认会读 `HTTP(S)_PROXY` 环境变量，于是「设置里选直连」
+        // 在装了 Clash 之类还顺手写了环境变量的机器上照样走代理，用户完全看不出来。
+        None => builder = builder.proxy(None),
     }
 
     Ok(ureq::Agent::new_with_config(builder.build()))
@@ -601,9 +606,7 @@ fn validate_addr(
         )));
     }
 
-    let hostport = url
-        .splitn(2, "://")
-        .nth(1)
+    let hostport = url.split_once("://").map(|x| x.1)
         .unwrap_or_default()
         .trim_end_matches('/');
     // 带账号密码时先切掉 `user:pass@`，否则主机名里会混进密码
@@ -2060,18 +2063,18 @@ fn browse_via_relay(relay: &str, plan: &BrowsePlan, settings: &Settings) -> AppR
     let agent = agent(settings.proxy_url().as_deref())?;
     let mut request = agent
         .get(&url)
-        .query("page", &plan.page.to_string())
+        .query("page", plan.page.to_string())
         .query("sort", plan.sort)
-        .query("filetype", &plan.filetype.to_string());
+        .query("filetype", plan.filetype.to_string());
     if !plan.search.is_empty() {
         request = request.query("search", &plan.search);
     }
     if !plan.tags.is_empty() {
-        request = request.query("tags", &plan.tags.join(","));
+        request = request.query("tags", plan.tags.join(","));
         request = request.query("matchAll", if plan.match_all { "1" } else { "0" });
     }
     if !plan.excluded_tags.is_empty() {
-        request = request.query("excludeTags", &plan.excluded_tags.join(","));
+        request = request.query("excludeTags", plan.excluded_tags.join(","));
     }
     if plan.recent_votes {
         request = request.query("recentVotes", "1");
@@ -2177,7 +2180,7 @@ fn browse_direct(plan: &BrowsePlan, settings: &Settings, key: &str) -> AppResult
     let resp = agent
         .get(QUERY_API_URL)
         .query("key", key)
-        .query("input_json", &input.to_string())
+        .query("input_json", input.to_string())
         .call()
         .map_err(|err| steam_http_error(err, key, "工坊浏览失败"))?;
 
@@ -3288,6 +3291,10 @@ pub(crate) fn download_agent_at(
         let parsed = ureq::Proxy::new(url)
             .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
         builder = builder.proxy(Some(parsed));
+    } else {
+        // 显式关掉环境变量里的代理。钉 IP 尤其不能被顶掉：走代理时 resolver 收到的
+        // 是代理主机名，钉不钉都一样，`IpPool` 就成了摆设。
+        builder = builder.proxy(None);
     }
     let config = builder.build();
     match pinned {
@@ -3543,6 +3550,9 @@ fn tick_millis() -> u64 {
 ///
 /// `slots` 是**按小块**记的已下载量。`queue` 为真时把每块的偏移原样交给界面
 /// （一块一格，队列往前推的观感），否则折算成 `view` 段（均分策略：一段一线程）。
+// 这就是下载循环的热路径，参数都是循环里的局部状态；收进结构体后每次 tick 都要
+// 多绕一层解引用，收益为零。
+#[allow(clippy::too_many_arguments)]
 fn tick(
     report: &Reporter,
     slots: &[Arc<AtomicU64>],
@@ -3558,7 +3568,7 @@ fn tick(
     }
     let block = block.max(1);
     let view = (view.max(1)) as usize;
-    let seg = (total + view as u64 - 1) / view as u64;
+    let seg = total.div_ceil(view as u64);
     let mut folded = vec![0u64; view];
     let mut raw = Vec::with_capacity(slots.len());
     for (i, s) in slots.iter().enumerate() {
@@ -3865,7 +3875,7 @@ fn resume_layout_matches(
         return resume.len() == threads as usize;
     }
     let block = block.max(1);
-    let blocks = ((total + block - 1) / block) as usize;
+    let blocks = total.div_ceil(block) as usize;
     resume.len() == blocks
 }
 
@@ -3875,7 +3885,7 @@ fn resume_layout_matches(
 /// 第 2 段的进度显示成第 2 块的进度。均分策略的偏移正好一段一个，直接对齐。
 pub fn fold_progress(total: u64, threads: u32, block: u64, done: &[u64]) -> Vec<u64> {
     let view = threads.max(1) as usize;
-    let seg = (total + view as u64 - 1) / view as u64;
+    let seg = total.div_ceil(view as u64);
     let mut out = vec![0u64; view];
     if done.is_empty() || total == 0 {
         return out;
@@ -3931,7 +3941,7 @@ fn fetch_queue(
     let blocks = if total == 0 {
         0
     } else {
-        ((total + block - 1) / block) as usize
+        total.div_ceil(block) as usize
     };
 
     // 续传：文件已经按最终体积占过位，里面是上一轮写进去的字节，绝不能截断重建
@@ -4211,7 +4221,7 @@ fn fetch_segmented(
 ) -> AppResult<FetchState> {
     let total = remote.size;
     let count = threads.clamp(1, MAX_DOWNLOAD_THREADS).max(1) as u64;
-    let seg = (total + count - 1) / count;
+    let seg = total.div_ceil(count);
 
     // 续传：文件已经按最终体积占过位，里面是上一轮写进去的字节，绝不能截断重建
     let reuse = !resume.is_empty()
@@ -5323,7 +5333,7 @@ pub fn download(
             let layout_block = if queue_mode {
                 block
             } else {
-                (remote.size + threads as u64 - 1) / threads as u64
+                remote.size.div_ceil(threads as u64)
             };
             let probe_len = PREFETCH_BYTES.min(layout_block);
             if probe_len > 0 && remote.size > probe_len * 2 && pool_ref.candidates(2).len() > 1 {
@@ -5335,7 +5345,7 @@ pub fn download(
                     // 续传偏移的布局必须和 fetch_* 里算的完全一致，
                     // 否则第一格的对不上，这段字节会被判成脏数据重下
                     let count = if queue_mode {
-                        ((remote.size + block - 1) / block) as usize
+                        remote.size.div_ceil(block) as usize
                     } else {
                         threads as usize
                     };
@@ -5369,7 +5379,7 @@ pub fn download(
     // 一开始就把进度推下去（续传时带上已有进度），界面能在暂停后原样画出来。
     // 队列模式一块一格；均分模式一段一线程。
     let block = if queue_mode { block } else { remote.size.max(1) };
-    let block_count = ((remote.size + block - 1) / block) as usize;
+    let block_count = remote.size.div_ceil(block) as usize;
     let initial_chunks = if queue_mode {
         let offsets = if usable_resume.is_empty() {
             vec![0u64; block_count]
@@ -5938,9 +5948,11 @@ mod tests {
         // 复现「已经切到 IP 优选、卡片还写直连」：这份文件开跑时是直连（seeded = false），
         // 中途用户把出口拨到优选，快照必须跟着说「优选」——早先这里与 seeded 做了与运算，
         // 于是整轮都报 false，界面只能写「直连」。
-        let mut settings = crate::settings::Settings::default();
-        settings.download_via_proxy = false;
-        settings.download_cdn_optimize = true;
+        let mut settings = crate::settings::Settings {
+            download_via_proxy: false,
+            download_cdn_optimize: true,
+            ..Default::default()
+        };
         crate::egress::sync(&settings);
         assert_eq!(live_egress(&None, false), (None, true));
 
@@ -6249,6 +6261,37 @@ mod tests {
         dir.join(name)
     }
 
+    /// 钉 IP 的 agent 必须真的连到那个 IP，而不是走系统 DNS。
+    ///
+    /// 这是「CDN 优选」的地基：`Agent::with_parts` 的 resolver 一旦没生效，
+    /// 换节点、标坏、重试全是在演戏——请求还是走 DNS，`IpPool` 等于摆设。
+    /// 用 `.invalid` 这个保留下缀当 host：DNS 一定解析不出来，能通就只能是钉定起了作用。
+    #[test]
+    fn pinned_agent_connects_to_the_pinned_ip() {
+        let url = serve(b"pinned-ok".to_vec());
+        // url = http://127.0.0.1:PORT/ugc/test/
+        let rest = url.trim_start_matches("http://");
+        let (addr, path) = rest.split_once('/').expect("url 里应该有路径");
+        let port = addr.rsplit(':').next().expect("url 里应该有端口");
+
+        let host = "pinned.invalid";
+        let request = format!("http://{host}:{port}/{path}");
+        let target = crate::cdn_ip::CdnTarget {
+            host: host.to_string(),
+            ip: "127.0.0.1".parse().unwrap(),
+        };
+        let agent = download_agent_at(None, Some(&target)).expect("建 agent");
+        let resp = agent
+            .get(&request)
+            .call()
+            .map_err(|e| format!("钉定没生效，请求打不到 127.0.0.1：{e}"))
+            .expect("钉定生效时应该连上本地服务");
+        let mut reader = resp.into_body().into_reader();
+        let mut body = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut body).expect("读响应");
+        assert_eq!(body, "pinned-ok");
+    }
+
     #[test]
     fn downloads_parallel_chunks_byte_for_byte() {
         let data = synthetic_vpk(1024 * 1024 + 777);
@@ -6338,8 +6381,10 @@ mod tests {
         let dest = temp_path("segmented.vpk");
         let _ = std::fs::remove_file(&dest);
 
-        let mut settings = Settings::default();
-        settings.download_strategy = "segmented".to_string();
+        let settings = Settings {
+            download_strategy: "segmented".to_string(),
+            ..Default::default()
+        };
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");
         let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
@@ -6360,7 +6405,7 @@ mod tests {
         let total = 40_000_000u64;
         let threads = 4u32;
         let block = block_size(8);
-        let blocks = ((total + block - 1) / block) as usize;
+        let blocks = total.div_ceil(block) as usize;
         let mut done = vec![0u64; blocks];
         done[0] = block;
         let folded = fold_progress(total, threads, block, &done);
@@ -6389,8 +6434,10 @@ mod tests {
         let dest = temp_path("resume.vpk");
         let _ = std::fs::remove_file(&dest);
 
-        let mut settings = Settings::default();
-        settings.download_strategy = "segmented".to_string();
+        let settings = Settings {
+            download_strategy: "segmented".to_string(),
+            ..Default::default()
+        };
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");
 
@@ -6897,9 +6944,11 @@ mod tests {
         // 分块下载只在「IP 优选」出口下才认调用方传进来的池子：
         // 直连 / 代理出口会把 pool 置空（那两档压根不该钉节点）。
         // 所以这里必须显式把出口配成优选，否则根本没机会换节点。
-        let mut settings = Settings::default();
-        settings.download_cdn_optimize = true;
-        settings.download_via_proxy = false;
+        let settings = Settings {
+            download_cdn_optimize: true,
+            download_via_proxy: false,
+            ..Default::default()
+        };
         crate::egress::sync(&settings);
         let agent = download_agent(None).expect("建 agent");
         let remote = probe_remote(&agent, &url).expect("探测直链");

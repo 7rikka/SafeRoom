@@ -85,8 +85,10 @@ impl FolderState {
         let payload = serde_json::json!({ "enabled": self.map });
         let text = serde_json::to_string_pretty(&payload)
             .map_err(|e| AppError::other(format!("状态序列化失败: {e}")))?;
-        // 写不进去只是丢失「启停」记忆，不影响 addon 本身
-        let _ = std::fs::write(&self.path, text);
+        // 写不进去只是丢失「启停」记忆，不影响 addon 本身，所以照样不报错。
+        // 但要走原子写：半截 JSON 会让下次开库时整份启停记录读不出来，
+        // 全部回到默认启用——用户看到的就是「我明明关过的又被打开了」。
+        let _ = crate::fsx::write_atomic(&self.path, text.as_bytes());
         Ok(())
     }
 }
@@ -1693,9 +1695,11 @@ mod tests {
         let lib = dir.join("lib");
         std::fs::create_dir_all(&lib).unwrap();
 
-        let mut settings = Settings::default();
-        settings.game_dir = Some(game.to_string_lossy().to_string());
-        settings.install_mode = "copy".to_string();
+        let settings = Settings {
+            game_dir: Some(game.to_string_lossy().to_string()),
+            install_mode: "copy".to_string(),
+            ..Default::default()
+        };
 
         let ctx = LibraryContext {
             entry: LibraryEntry {
@@ -1921,8 +1925,10 @@ mod tests {
     /// 只有游戏库的时候等于「还没有 MOD 库」——不能让界面把 addons 当工作库打开。
     #[test]
     fn game_library_alone_means_no_active_library() {
-        let mut settings = Settings::default();
-        settings.libraries = vec![lib_entry("game", LibraryKind::Game)];
+        let mut settings = Settings {
+            libraries: vec![lib_entry("game", LibraryKind::Game)],
+            ..Default::default()
+        };
 
         assert!(settings.active_library().is_none());
 
@@ -1940,11 +1946,13 @@ mod tests {
 
     #[test]
     fn activate_refuses_the_game_library() {
-        let mut settings = Settings::default();
-        settings.libraries = vec![
-            lib_entry("game", LibraryKind::Game),
-            lib_entry("mine", LibraryKind::Folder),
-        ];
+        let mut settings = Settings {
+            libraries: vec![
+                lib_entry("game", LibraryKind::Game),
+                lib_entry("mine", LibraryKind::Folder),
+            ],
+            ..Default::default()
+        };
 
         assert!(activate(&mut settings, "game").is_err());
         assert_eq!(settings.active_library_id, None, "被拒时不能已经改掉当前库");
@@ -1956,12 +1964,14 @@ mod tests {
     /// 移除当前库时回退到另一个自建库；只剩游戏库就该留空，不能退回 addons。
     #[test]
     fn removing_active_library_never_falls_back_to_the_game_library() {
-        let mut settings = Settings::default();
-        settings.libraries = vec![
-            lib_entry("game", LibraryKind::Game),
-            lib_entry("mine", LibraryKind::Folder),
-        ];
-        settings.active_library_id = Some("mine".to_string());
+        let mut settings = Settings {
+            libraries: vec![
+                lib_entry("game", LibraryKind::Game),
+                lib_entry("mine", LibraryKind::Folder),
+            ],
+            active_library_id: Some("mine".to_string()),
+            ..Default::default()
+        };
 
         remove(&mut settings, "mine").unwrap();
         assert_eq!(settings.active_library_id, None);
@@ -1982,7 +1992,7 @@ mod tests {
         assert!(probe.copy_ok);
         assert_eq!(probe.recommended, "hardlink", "选的方式可用时不该改推荐");
         assert!(
-            probe.reasons.get("hardlink").is_none(),
+            !probe.reasons.contains_key("hardlink"),
             "可用方式不该带失败原因"
         );
         // 预检不写任何东西：库目录和 addons 里都不该多出 `saferoom_probe*`，

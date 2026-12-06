@@ -5,6 +5,7 @@ mod config_bundle;
 mod conflict_job;
 mod compressonator;
 mod content_tags;
+mod crash;
 mod debug_window;
 mod disk;
 mod fsx;
@@ -39,6 +40,7 @@ mod state;
 mod steam_config;
 mod thumbs;
 mod tray;
+mod window_state;
 mod ua;
 mod vtf;
 mod verify_job;
@@ -113,6 +115,9 @@ pub fn run_with(initial: Option<String>) {
                 authors::init(dir);
                 // 工坊收藏也是「人」的东西，跟着配置走：换库、换游戏目录都不该丢
                 favorites::init(dir);
+                // panic hook 要先装上：后面这些 init 里任何一个 unwrap 命中了，
+                // 至少能留下现场，而不是让窗口无声消失
+                crash::install(handle.clone(), dir.to_path_buf());
             }
             let debug_on = state.settings().map(|s| s.debug_mode).unwrap_or(false);
             app.manage(state);
@@ -181,6 +186,9 @@ pub fn run_with(initial: Option<String>) {
             if let Some(win) = app.get_webview_window("main") {
                 window_chrome::strip_border(&win);
             }
+            // 窗口位置：上次关在哪就回哪。放在建窗口之后、开调试窗口之前，
+            // 避免用户看到「先居中再跳过去」那一下。
+            window_state::restore(&handle);
             if debug_on {
                 // 上次退出时调试模式是开着的，这次直接把它恢复出来
                 logs::info("debug", "调试模式已恢复（上次退出时处于开启状态）");
@@ -280,6 +288,17 @@ pub fn run_with(initial: Option<String>) {
             if window.label() == tray::MAIN {
                 if let tauri::WindowEvent::Focused(true) = event {
                     tray::hide_menu(window.app_handle());
+                }
+                // 拖动 / 缩放只更新内存里的那一份，真正关窗（进托盘或退出）才落盘：
+                // 一秒几十次 Moved，每次都写 settings.json 太浪费。
+                match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        window_state::observe(window);
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
+                        window_state::save(window.app_handle());
+                    }
+                    _ => {}
                 }
             }
             // 主窗口点 X：按设置决定收进托盘还是退出。两种都先 prevent_close——
@@ -473,6 +492,7 @@ pub fn run_with(initial: Option<String>) {
             commands::debug_logs,
             commands::debug_clear,
             commands::debug_log,
+            commands::crash_last_report,
             commands::debug_window_state,
             commands::debug_export,
             commands::save_image,

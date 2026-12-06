@@ -144,12 +144,12 @@ fn remove_entry(path: &Path) -> Result<(), String> {
     let is_link = std::fs::symlink_metadata(path)
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
-    let done = if is_link {
+    
+    if is_link {
         std::fs::remove_file(path).map_err(|err| err.to_string())
     } else {
         trash::delete(path).map_err(|err| err.to_string())
-    };
-    done
+    }
 }
 
 /// 把某个 MOD 在 addons 里的那份（连同重名副本）撤掉，返回撤掉的文件名。
@@ -694,18 +694,20 @@ mod tests {
         let lib = dir.join("lib");
         std::fs::create_dir_all(&lib).unwrap();
 
-        let mut settings = Settings::default();
-        settings.game_dir = Some(dir.join("game").to_string_lossy().to_string());
-        settings.install_mode = "copy".to_string();
-        settings.libraries = vec![LibraryEntry {
-            id: "test".to_string(),
-            name: "测试库".to_string(),
-            path: lib.to_string_lossy().to_string(),
-            kind: LibraryKind::Folder,
-            game_dir: None,
-            created_at: 0,
-        }];
-        settings.active_library_id = Some("test".to_string());
+        let settings = Settings {
+            game_dir: Some(dir.join("game").to_string_lossy().to_string()),
+            install_mode: "copy".to_string(),
+            libraries: vec![LibraryEntry {
+                id: "test".to_string(),
+                name: "测试库".to_string(),
+                path: lib.to_string_lossy().to_string(),
+                kind: LibraryKind::Folder,
+                game_dir: None,
+                created_at: 0,
+            }],
+            active_library_id: Some("test".to_string()),
+            ..Default::default()
+        };
 
         let ctx = libraries::open(&settings, None).unwrap();
         (dir, addons, settings, ctx)

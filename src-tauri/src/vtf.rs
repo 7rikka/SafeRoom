@@ -490,8 +490,8 @@ impl Format {
 
 fn level_bytes(fmt: Format, w: u32, h: u32) -> u64 {
     if let Some(bb) = fmt.block_bytes() {
-        let bw = (w as u64 + 3) / 4;
-        let bh = (h as u64 + 3) / 4;
+        let bw = (w as u64).div_ceil(4);
+        let bh = (h as u64).div_ceil(4);
         bw.max(1) * bh.max(1) * bb
     } else if let Some(bpp) = fmt.bpp() {
         w as u64 * h as u64 * bpp
@@ -900,8 +900,8 @@ fn decode(fmt: Format, data: &[u8], w: u32, h: u32) -> AppResult<Vec<u8>> {
     let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
 
     if let Some(block_bytes) = fmt.block_bytes() {
-        let bw = (w as usize + 3) / 4;
-        let bh = (h as usize + 3) / 4;
+        let bw = (w as usize).div_ceil(4);
+        let bh = (h as usize).div_ceil(4);
         let need = bw * bh * block_bytes as usize;
         if data.len() < need {
             return Err(AppError::parse(format!(
@@ -1045,10 +1045,10 @@ fn downscale(rgba: &[u8], w: u32, h: u32, max: u32) -> (u32, u32, Vec<u8>) {
 
     for y in 0..nh {
         let y0 = (y as u64 * h as u64 / nh as u64) as u32;
-        let y1 = (((y + 1) as u64 * h as u64 + nh as u64 - 1) / nh as u64).max(y0 as u64 + 1) as u32;
+        let y1 = ((y + 1) as u64 * h as u64).div_ceil(nh as u64).max(y0 as u64 + 1) as u32;
         for x in 0..nw {
             let x0 = (x as u64 * w as u64 / nw as u64) as u32;
-            let x1 = (((x + 1) as u64 * w as u64 + nw as u64 - 1) / nw as u64).max(x0 as u64 + 1) as u32;
+            let x1 = ((x + 1) as u64 * w as u64).div_ceil(nw as u64).max(x0 as u64 + 1) as u32;
             let mut acc = [0u64; 4];
             let mut n = 0u64;
             for sy in y0..y1.min(h) {
@@ -1263,20 +1263,20 @@ pub fn inspect(src: &VtfSource) -> AppResult<VtfInfo> {
 
     let preview = p.preview(&loaded.bytes, 0, 0);
 
-    let thumbnail = p.thumbnail.and_then(|(offset, bytes, w, hh, fmt)| {
+    let thumbnail = p.thumbnail.map(|(offset, bytes, w, hh, fmt)| {
         let preview = if offset + bytes <= file_bytes {
             preview_at(Format(fmt), &loaded.bytes, offset, w, hh, 0, 0)
         } else {
             Preview::failed(0, 0, w, hh, "缩略图数据越界")
         };
-        Some(ThumbRow {
+        ThumbRow {
             offset,
             bytes,
             width: w,
             height: hh,
             format_name: Format(fmt).name().to_string(),
             preview,
-        })
+        }
     });
 
     let mut layout = Vec::new();

@@ -6,9 +6,14 @@ import { resolve } from "node:path";
 // Tauri 期望固定端口，端口被占用时直接失败而不是自动切换
 const host = process.env.TAURI_DEV_HOST;
 
+// 配置文件自身的目录。原来写 `__dirname`，靠 Vite 把 config 编译成 CJS 才成立；
+// Vite 8 的 native configLoader 把 .ts 直接当 ESM 加载，`__dirname` 会变成未定义，
+// 官方提示换成 `import.meta.dirname`（Node 20.11+ 提供）。
+const root = import.meta.dirname;
+
 // 版本号只有 package.json 一个来源，构建时注入成常量，
 // 界面里同步就能读到（不用等 getVersion() 的异步返回）。
-const pkg = JSON.parse(readFileSync(resolve(__dirname, "package.json"), "utf8")) as {
+const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as {
   version: string;
 };
 
@@ -19,11 +24,11 @@ export default defineConfig(({ command }) => ({
   },
   resolve: {
     alias: {
-      "@": resolve(__dirname, "src"),
+      "@": resolve(root, "src"),
       // 打包时把 mock 换成空壳：桌面端 IS_TAURI 恒为 true，假数据永远用不到，
       // 但静态引入会把 3000 行样例文案一起打进安装包。`vite dev` 不动，浏览器
       // 预览（直接开 http://localhost:1420）仍然用真的 mock。
-      ...(command === "build" ? { "./mock": resolve(__dirname, "src/mock-stub.ts") } : {}),
+      ...(command === "build" ? { "./mock": resolve(root, "src/mock-stub.ts") } : {}),
     },
   },
   // Tauri 会注入 TAURI_ENV_* 变量
@@ -53,10 +58,10 @@ export default defineConfig(({ command }) => ({
     // 四个入口：主界面 + 调试日志窗口 + 桌面提醒小窗 + 托盘右键菜单
     rollupOptions: {
       input: {
-        main: resolve(__dirname, "index.html"),
-        debug: resolve(__dirname, "debug.html"),
-        notify: resolve(__dirname, "notify.html"),
-        tray: resolve(__dirname, "tray.html"),
+        main: resolve(root, "index.html"),
+        debug: resolve(root, "debug.html"),
+        notify: resolve(root, "notify.html"),
+        tray: resolve(root, "tray.html"),
       },
       output: {
         // 框架代码单独成块：升级业务代码时这部分哈希不变，安装包内也能少重读。

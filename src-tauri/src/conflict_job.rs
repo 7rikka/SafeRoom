@@ -551,14 +551,11 @@ async fn run(
 
     // 读索引（几十 MB 的 JSON，放阻塞线程里解析）
     let dir_for_load = mods_dir.clone();
-    let mut index = match tauri::async_runtime::spawn_blocking(move || {
-        PathIndex::load(&dir_for_load)
-    })
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => PathIndex::default(),
-    };
+    // 阻塞任务被取消（JoinError）时当作没有索引，后面的流程会重建
+    let mut index =
+        tauri::async_runtime::spawn_blocking(move || PathIndex::load(&dir_for_load))
+            .await
+            .unwrap_or_default();
 
     // ② 逐个取路径清单（带 CRC）：索引保鲜就用索引，否则现读 vpk 目录树
     let mut paths: Vec<Vec<IndexFile>> = Vec::with_capacity(total);
@@ -1022,7 +1019,7 @@ fn finish_with_error(app: &AppHandle, message: String) {
     *job.cancel_slot() = None;
 }
 
-fn job<'a>(app: &'a AppHandle) -> &'a ConflictJob {
+fn job(app: &AppHandle) -> &ConflictJob {
     &app.state::<AppState>().inner().conflicts
 }
 

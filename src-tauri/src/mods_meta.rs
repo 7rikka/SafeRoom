@@ -257,7 +257,7 @@ impl OrderStore {
             .iter()
             .map(|n| (self.rank(n).unwrap_or(usize::MAX), n.clone()))
             .collect();
-        ranked.sort_by(|a, b| a.0.cmp(&b.0));
+        ranked.sort_by_key(|a| a.0);
         ranked.into_iter().map(|(_, n)| n).collect()
     }
 
@@ -420,7 +420,7 @@ mod tests {
 
         // 库里原有 6 个，磁盘上只剩最后 1 个（前 5 个在资源管理器里被直接删了）
         store.reorder(
-            &[
+            [
                 "a.vpk",
                 "b.vpk",
                 "c.vpk",
@@ -428,8 +428,7 @@ mod tests {
                 "e.vpk",
                 "141632373/141632373.vpk",
             ]
-            .map(String::from)
-            .to_vec(),
+            .map(String::from).as_ref(),
         );
         let live = vec!["141632373/141632373.vpk".to_string()];
         assert!(store.reconcile(&live));
@@ -510,7 +509,7 @@ mod tests {
         let mut store = OrderStore::load(&dir);
 
         // a b c d e；合集 = (d, b)
-        store.reorder(&["a", "b", "c", "d", "e"].map(String::from).to_vec());
+        store.reorder(["a", "b", "c", "d", "e"].map(String::from).as_ref());
         let changed = store.coalesce_blocks(&[vec!["d".to_string(), "b".to_string()]]);
         assert!(changed);
         // 位置取合集里第一个成员（b）原来的槽位，块内顺序以传进来的为准

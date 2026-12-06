@@ -1,0 +1,438 @@
+//! 代理、出口、CDN、流量账、请求模式。
+
+use super::prelude::*;
+
+/// 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理）。
+///
+/// 只影响拉文件那一段：解析直链、读物品信息仍然按「网络代理」里那份配置走。
+///
+/// 排队中 / 已暂停的任务还没连网，顺手把卡片上的出口标记改成新值——用户在这一页
+/// 拨开关，看到的就是「接下来会怎么走」；真正发请求仍然等轮到它们时再读一次设置。
+#[tauri::command]
+pub fn download_proxy_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    let settings = state.mutate_settings(|s| s.download_via_proxy = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "下载将使用代理"
+        } else {
+            "下载改为直连（不走代理）"
+        },
+    );
+    let egress = crate::egress::of(&settings);
+    for task in state
+        .downloads
+        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+    {
+        downloads::emit_task(&app, &task);
+    }
+    Ok(enabled)
+}
+
+/// 下载出口三选一：直连 / 代理 / IP 优选。
+///
+/// 以前是两个独立开关（「下载时使用代理」+「CDN 节点优选」），互斥关系只写在说明
+/// 文字里，界面上能同时打开——于是「我明明开了优选」和「怎么还在走代理」轮流出现。
+/// 三档一次只有一个成立：这里一次写两个字段，不会停在中间态。
+///
+/// 正在下载的任务也会换：下载线程每取一块前看一眼全局出口（见 `egress` 模块），
+/// 变了就重建连接，不用整轮重来，也不用用户手动暂停再开始。
+#[tauri::command]
+pub fn download_egress_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> AppResult<String> {
+    let (via_proxy, optimize) = match mode.as_str() {
+        "direct" => (false, false),
+        "proxy" => (true, false),
+        "cdn" => (false, true),
+        other => {
+            return Err(AppError::other(format!("未知的下载出口：{other}")));
+        }
+    };
+    let settings = state.mutate_settings(|s| {
+        s.download_via_proxy = via_proxy;
+        s.download_cdn_optimize = optimize;
+    })?;
+    logs::cmd(
+        "settings",
+        match mode.as_str() {
+            "proxy" => "下载出口：代理",
+            "cdn" => "下载出口：IP 优选",
+            _ => "下载出口：直连",
+        },
+    );
+    // 优选要先把池子建起来（缓存为空就顺手测一轮），否则线程切过去也没有节点可用；
+    // 离开优选就把池清掉，免得还拿着旧节点
+    if optimize {
+        crate::cdn_ip::pool(&settings);
+        crate::cdn_ip::start_if_stale(&app);
+    } else {
+        crate::cdn_ip::drop_pool();
+    }
+    // 排队 / 暂停的任务还没连网：先把卡片上的徽标改成新出口
+    let egress = crate::egress::of(&settings);
+    for task in state
+        .downloads
+        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+    {
+        downloads::emit_task(&app, &task);
+    }
+    Ok(mode)
+}
+
+// ---------------------------------------------------------------------------
+// CDN 节点优选
+// ---------------------------------------------------------------------------
+
+/// 打开 / 关闭 CDN 节点优选。
+///
+/// 打开时缓存为空或过期就顺手发起一轮测速；关掉只清池，缓存文件留着，
+/// 下次打开不用重新测。真正生效还要求下载不走代理——代理模式下 resolver
+/// 看到的是代理主机，钉 CDN 的 IP 没有意义。
+#[tauri::command]
+pub fn cdn_optimize_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    state.mutate_settings(|s| s.download_cdn_optimize = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "已开启 CDN 节点优选"
+        } else {
+            "已关闭 CDN 节点优选，下载按系统 DNS"
+        },
+    );
+    if enabled {
+        crate::cdn_ip::start_if_stale(&app);
+    } else {
+        crate::cdn_ip::drop_pool();
+    }
+    // 关掉优选后排队任务的「节点」徽标已经不作数了：清掉，让卡片落回直连 / 代理
+    let settings = state.settings()?;
+    let egress = crate::egress::of(&settings);
+    for task in state
+        .downloads
+        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+    {
+        downloads::emit_task(&app, &task);
+    }
+    Ok(enabled)
+}
+
+/// 设置页首屏状态：开关、当前最快节点、节点列表、缓存是否过期。
+#[tauri::command]
+pub fn cdn_status(state: State<'_, AppState>) -> AppResult<crate::cdn_ip::CdnStatus> {
+    let settings = state.settings()?;
+    Ok(crate::cdn_ip::status(&settings))
+}
+
+/// 手动发起一轮测速（「重新测速」按钮）。
+#[tauri::command]
+pub fn cdn_measure_start(app: AppHandle) -> AppResult<crate::cdn_ip::CdnJobState> {
+    crate::cdn_ip::start(&app)
+}
+
+/// 拉一次当前测速进度：订阅事件晚了两帧时，界面靠它兜底。
+#[tauri::command]
+pub fn cdn_measure_state(state: State<'_, AppState>) -> Option<crate::cdn_ip::CdnJobState> {
+    state.cdn.snapshot()
+}
+
+#[tauri::command]
+pub fn cdn_measure_cancel(state: State<'_, AppState>) -> bool {
+    state.cdn.cancel()
+}
+
+/// 手动指定节点。空串 / 非法值 = 清除（回到自动选优）。
+#[tauri::command]
+pub fn cdn_custom_ip_set(
+    state: State<'_, AppState>,
+    ip: Option<String>,
+) -> AppResult<Option<String>> {
+    let value = ip.as_deref().and_then(crate::cdn_ip::normalize_ip);
+    let saved = value.clone();
+    state.mutate_settings(move |s| s.download_cdn_ip = saved)?;
+    // 换节点就得重建池：旧池还钉在原来的 IP 上
+    crate::cdn_ip::drop_pool();
+    logs::cmd(
+        "settings",
+        match &value {
+            Some(ip) => format!("CDN 节点改为手动指定 {ip}"),
+            None => "CDN 节点回到自动选优".to_string(),
+        },
+    );
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// 网络统计 / 节流模式
+// ---------------------------------------------------------------------------
+
+/// 三份流量账：本次运行 / 今天 / 累计。
+///
+/// 前端在设置页可见时轮询它，所以这里不做事件推送——一份几十字节的快照，
+/// 两秒拉一次比维持一条事件通道省事。
+#[tauri::command]
+pub fn net_stats() -> crate::netstat::Snapshot {
+    crate::netstat::snapshot()
+}
+
+/// 清零流量账（会话 + 今日 + 累计）。
+#[tauri::command]
+pub fn net_stats_reset() -> bool {
+    crate::netstat::reset();
+    logs::cmd("settings", "网络流量统计已清零");
+    true
+}
+
+/// 查当前网络是不是计费网络。设置页显示状态、下载前拦截都用它。
+#[tauri::command]
+pub fn net_cost() -> crate::net_cost::NetCost {
+    crate::net_cost::current()
+}
+
+/// 打开 / 关闭节流模式。
+#[tauri::command]
+pub fn metered_guard_set(state: State<'_, AppState>, enabled: bool) -> AppResult<bool> {
+    state.mutate_settings(|s| s.metered_guard = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "已开启节流模式：计费网络下下载前会确认"
+        } else {
+            "已关闭节流模式"
+        },
+    );
+    Ok(enabled)
+}
+
+/// 选择请求模式（匿名 / 自带 Key），一次性把 Key 与首启标记一起落盘。
+///
+/// 前端从首启弹窗和设置页都走这里；返回整份新 Settings，省一次 `settings()` 往返。
+/// `own_key` 时 `key` 可以不传（沿用已存的那把），但必须最终有一把合法 Key——
+/// 「自带 Key 模式却没有 Key」是个不该存在的状态。匿名模式会清掉残留的 Key。
+/// Key 只做格式校验，有效性由 `steam_key_verify` 联网验证；这里不记 Key 本身。
+#[tauri::command]
+pub fn request_mode_set(
+    state: State<'_, AppState>,
+    mode: String,
+    key: Option<String>,
+) -> AppResult<Settings> {
+    let mode = match mode.trim() {
+        REQUEST_MODE_ANONYMOUS => REQUEST_MODE_ANONYMOUS,
+        REQUEST_MODE_OWN_KEY => REQUEST_MODE_OWN_KEY,
+        _ => {
+            return Err(AppError::other("访问模式只能是「匿名」或「API」"))
+        }
+    };
+
+    // 闭包里不能再调 state.settings()（Mutex 不可重入），先取一份快照。
+    let current = state.settings()?;
+    let saved_key = if mode == REQUEST_MODE_OWN_KEY {
+        let raw = key
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string)
+            .or_else(|| current.steam_api_key())
+            .ok_or_else(|| {
+                AppError::other("API 模式需要 32 位十六进制的 Steam Web API Key")
+            })?;
+        Some(Settings::check_steam_key(&raw).ok_or_else(|| {
+            AppError::other("API 模式需要 32 位十六进制的 Steam Web API Key")
+        })?)
+    } else {
+        None
+    };
+
+    let next = state.mutate_settings(move |s| {
+        s.request_mode = mode.to_string();
+        s.steam_api_key = saved_key;
+        s.first_run_done = true;
+    })?;
+    crate::logs::info(
+        "workshop",
+        format!("访问模式已切换为 {mode}（Key 有效性未在本命令中验证）"),
+    );
+    Ok(next)
+}
+
+/// 保存 Steam Web API Key。空串表示清除，之后当前模式自动切回匿名。
+///
+/// 只在这里做格式校验，不联网——点「验证」才会真的打一次官方接口。
+/// 返回的是「有没有配」，不回传 key 本身，免得它出现在调试窗口的命令追踪里。
+#[tauri::command]
+pub fn steam_key_set(state: State<'_, AppState>, key: String) -> AppResult<bool> {
+    let saved = if key.trim().is_empty() {
+        None
+    } else {
+        Some(Settings::check_steam_key(&key).ok_or_else(|| {
+            AppError::other("Steam Web API Key 应该是 32 位十六进制字符串（可在 steamcommunity.com/dev/apikey 申请）")
+        })?)
+    };
+    let configured = saved.is_some();
+    let next = state.mutate_settings(move |s| {
+        s.steam_api_key = saved;
+        // 自带 Key 模式没了 Key 就是坏状态：直接切回匿名，别让请求拿着 None 报错
+        if !configured {
+            s.request_mode = REQUEST_MODE_ANONYMOUS.to_string();
+        }
+    })?;
+    crate::logs::info(
+        "workshop",
+        if configured {
+            format!(
+                "Steam Web API Key 已保存，当前模式：{}",
+                next.request_mode()
+            )
+        } else {
+            "已清除 Steam Web API Key，访问模式切回匿名".to_string()
+        },
+    );
+    Ok(configured)
+}
+
+/// 保存工坊浏览的中转地址（Cloudflare Worker）。
+///
+/// **UI 已不暴露这个设置，命令保留只为兼容老脚本/配置导入**：模式开关决定走
+/// 中转还是自带 Key 直连，`direct` 哨兵在匿名模式下按内置中转处理。
+///
+/// 空串 = 用内置中转（`DEFAULT_WORKSHOP_RELAY`），`direct` = 直连 Steam。
+/// 只校验「像不像一个 http(s) 地址」，不联网：地址写错时浏览页会给出中转返回的
+/// 具体错误，比在这里猜更准。返回规范化之后的地址（去掉了末尾斜杠）。
+#[tauri::command]
+pub fn workshop_relay_set(state: State<'_, AppState>, relay: String) -> AppResult<String> {
+    let trimmed = relay.trim().trim_end_matches('/').to_string();
+    let direct = trimmed.eq_ignore_ascii_case(crate::settings::WORKSHOP_RELAY_DIRECT);
+    if !trimmed.is_empty() && !direct {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(AppError::other(
+                "中转地址要以 http:// 或 https:// 开头，例如 https://queryfile.xxx.workers.dev",
+            ));
+        }
+    }
+    // 直连统一存小写哨兵，界面上比较大小写就不会漏判
+    let saved = if direct {
+        crate::settings::WORKSHOP_RELAY_DIRECT.to_string()
+    } else {
+        trimmed.clone()
+    };
+    let log = if direct {
+        "已切换工坊浏览为直连 Steam（需要 Web API Key）".to_string()
+    } else if saved.is_empty() {
+        format!(
+            "工坊浏览中转地址已清空，改用内置中转 {}",
+            crate::settings::DEFAULT_WORKSHOP_RELAY
+        )
+    } else {
+        format!("工坊浏览中转已设置：{saved}")
+    };
+    state.mutate_settings(|s| s.workshop_relay = saved.clone())?;
+    crate::logs::info("workshop", log);
+    Ok(if direct {
+        crate::settings::WORKSHOP_RELAY_DIRECT.to_string()
+    } else {
+        trimmed
+    })
+}
+
+/// 用官方接口验证 key（不保存）。传空串时验证设置里已存的那把。
+///
+/// 这里必须 async + `spawn_blocking`：同步命令跑在主线程上，ureq 一卡就是
+/// 最长 8 秒，整窗（连「验证中…」）都画不出来，用户看到的就是假死。
+#[tauri::command]
+pub async fn steam_key_verify(
+    state: State<'_, AppState>,
+    key: Option<String>,
+) -> AppResult<crate::workshop::ProbeResult> {
+    let (candidate, settings) = {
+        let settings = state.settings()?;
+        let candidate = match key {
+            Some(raw) if !raw.trim().is_empty() => Settings::check_steam_key(&raw)
+                .ok_or_else(|| AppError::other("Steam Web API Key 应该是 32 位十六进制字符串"))?,
+            _ => settings
+                .steam_api_key()
+                .ok_or_else(|| AppError::other("还没配置 Steam Web API Key"))?,
+        };
+        (candidate, settings)
+    };
+    tauri::async_runtime::spawn_blocking(move || workshop::verify_key(&candidate, &settings))
+        .await
+        .map_err(|e| AppError::other(format!("验证任务异常: {e}")))?
+}
+
+/// 设置访问 Steam 接口的代理（空字符串表示直连）。
+#[tauri::command]
+pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
+    let trimmed = proxy.trim().to_string();
+    if trimmed.is_empty() {
+        state.mutate_settings(|s| s.proxy = None)?;
+        return Ok(None);
+    }
+    // 粘进来的地址可能自带 `user:pass@`：拆成两个字段，地址只留 host。
+    // 否则界面上一路显示着密码，日志和 downloads.json 也容易把它带出去。
+    let (clean, creds) = workshop::split_proxy_credentials(&trimmed);
+    workshop::check_proxy(&clean)?;
+    if let Some((user, pass)) = creds.as_ref() {
+        workshop::check_proxy_auth(&clean, Some(user), Some(pass))?;
+    }
+    state.mutate_settings(|s| {
+        s.proxy = Some(clean.clone());
+        if let Some((user, pass)) = creds.as_ref() {
+            s.proxy_username = Some(user.clone());
+            s.proxy_password = Some(pass.clone());
+        }
+    })?;
+    Ok(Some(clean))
+}
+
+/// 保存代理的 HTTP Basic 账号密码（用户名留空表示不需要认证）。
+///
+/// 只动这两个字段，地址原样留着；保存前拿「地址 + 账号」真的拼一遍，
+/// 拼不出来当场报错，省得等到解析工坊时才收到 407。
+#[tauri::command]
+pub fn proxy_auth_set(
+    state: State<'_, AppState>,
+    username: Option<String>,
+    password: Option<String>,
+) -> AppResult<bool> {
+    let settings = state.settings()?;
+    let user = username
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pass = password.unwrap_or_default();
+    if let (Some(url), Some(user)) = (settings.proxy.as_deref(), user.as_deref()) {
+        workshop::check_proxy_auth(url, Some(user), Some(&pass))?;
+    }
+    state.mutate_settings(|s| {
+        s.proxy_username = user.clone();
+        // 没有用户名就没有认证，密码留着没意义
+        s.proxy_password = if user.is_some() { Some(pass.clone()) } else { None };
+    })?;
+    Ok(user.is_some())
+}
+
+/// 探测 Windows 系统代理（Clash / v2rayN 开了「系统代理」时就是这条）。
+///
+/// 应用在用户没手填代理时会自动用它，界面把它显示出来，省得用户以为在直连。
+#[tauri::command]
+pub fn proxy_detect() -> Option<String> {
+    workshop::system_proxy()
+}
+
+/// 测试 Steam 接口连通性（用于验证代理是否生效）。
+#[tauri::command]
+pub async fn network_probe(state: State<'_, AppState>) -> AppResult<workshop::ProbeResult> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || workshop::probe(&settings))
+        .await
+        .map_err(|e| AppError::other(format!("探测任务异常: {e}")))
+}

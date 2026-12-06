@@ -385,7 +385,7 @@ fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         // 有损：3 字节起始码 + 14 位宽 + 14 位高
         b"VP8 " => {
-            if bytes.len() < 30 || &bytes[23..26] != [0x9D, 0x01, 0x2A] {
+            if bytes.len() < 30 || bytes[23..26] != [0x9D, 0x01, 0x2A] {
                 return None;
             }
             let w = (le16(bytes, 26) & 0x3FFF) as u32;

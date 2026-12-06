@@ -74,6 +74,7 @@ pub struct ListItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
 pub struct ModList {
     pub id: String,
     pub name: String,
@@ -84,18 +85,6 @@ pub struct ModList {
     pub note: Option<String>,
 }
 
-impl Default for ModList {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            mods: Vec::new(),
-            created_at: 0,
-            updated_at: 0,
-            note: None,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

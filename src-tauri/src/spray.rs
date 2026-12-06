@@ -193,8 +193,8 @@ impl PixelFormat {
     /// 某个 mip 层级占多少字节
     fn level_bytes(self, w: usize, h: usize) -> usize {
         if self.is_compressed() {
-            let bw = (w + BLOCK_SIZE - 1) / BLOCK_SIZE;
-            let bh = (h + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            let bw = w.div_ceil(BLOCK_SIZE);
+            let bh = h.div_ceil(BLOCK_SIZE);
             bw * bh * self.block_bytes()
         } else {
             w * h * self.bytes_per_pixel()
@@ -360,7 +360,7 @@ pub fn build_vtf_with_mip_overrides(
         if est > L4D2_SPRAY_LIMIT {
             return Err(AppError::other(format!(
                 "高清尺寸 {w}x{h} 成品 {} KB，超过 L4D2 喷漆的 512 KB 上限，游戏不会加载",
-                (est + 1023) / 1024
+                est.div_ceil(1024)
             )));
         }
     }
@@ -601,24 +601,23 @@ fn write_level(out: &mut Vec<u8>, rgba: &[u8], w: usize, h: usize, format: Pixel
                 let bw = BLOCK_SIZE.min(w - bx);
                 let bh = BLOCK_SIZE.min(h - by);
                 let mut rows = [[[0u8; 4]; BLOCK_SIZE]; BLOCK_SIZE];
-                for dy in 0..bh {
-                    for dx in 0..bw {
+                // 先填有效像素，再把行尾（和块尾部整行）补零——BC 块必须是满 4×4。
+                for (dy, row) in rows.iter_mut().enumerate().take(bh) {
+                    for (dx, cell) in row.iter_mut().enumerate().take(bw) {
                         let i = ((by + dy) * w + bx + dx) * 4;
-                        rows[dy][dx] = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
+                        *cell = [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]];
                     }
-                    pad_tail(&mut rows[dy], bw, BLOCK_SIZE);
+                    pad_tail(row, bw, BLOCK_SIZE);
                 }
                 pad_tail(&mut rows, bh, BLOCK_SIZE);
                 // Compressonator 内部按 BGRA_8888 字节读取，等价于 0xAARRGGBB DWORD。
+                // flatten 出来正是行优先顺序，与 block[dy * 4 + dx] 一一对应。
                 let mut block = [0u32; 16];
-                for dy in 0..BLOCK_SIZE {
-                    for dx in 0..BLOCK_SIZE {
-                        let px = rows[dy][dx];
-                        block[dy * BLOCK_SIZE + dx] = ((px[3] as u32) << 24)
-                            | ((px[0] as u32) << 16)
-                            | ((px[1] as u32) << 8)
-                            | (px[2] as u32);
-                    }
+                for (slot, px) in block.iter_mut().zip(rows.iter().flatten()) {
+                    *slot = ((px[3] as u32) << 24)
+                        | ((px[0] as u32) << 16)
+                        | ((px[1] as u32) << 8)
+                        | (px[2] as u32);
                 }
                 if format == PixelFormat::Dxt5 {
                     out.extend_from_slice(&crate::compressonator::compress_bc3_block(&block));
@@ -936,13 +935,8 @@ fn stbir_filter_axis(
 
 /// 把浮点值写回 8 位：先夹到 [0,1]，再 `(int)(v*255 + 0.5)`（C 的截断，不是四舍六入）
 fn stbir_encode_u8(v: f32) -> u8 {
-    let clamped = if v < 0.0 {
-        0.0
-    } else if v > 1.0 {
-        1.0
-    } else {
-        v
-    };
+    // NaN 走到这里会原样留下，clamp 的 NaN 行为与此一致
+    let clamped = v.clamp(0.0, 1.0);
     (clamped * 255.0 + 0.5) as u8
 }
 
@@ -1184,7 +1178,7 @@ pub fn plan_pack(
         };
         let vtf_bytes = vtf_size_estimate(width, height, frames, opts.format, mipmaps, opts.version);
         total_vtf += vtf_bytes;
-        total_vmt += vmt.as_bytes().len();
+        total_vmt += vmt.len();
         total_frames += frames;
         let label = if it.label.trim().is_empty() {
             it.name.clone()
@@ -1195,7 +1189,7 @@ pub fn plan_pack(
             name: it.name.clone(),
             label: label.clone(),
             vtf_bytes,
-            vmt_bytes: vmt.as_bytes().len(),
+            vmt_bytes: vmt.len(),
             frames,
             over_limit: vtf_bytes > L4D2_SPRAY_LIMIT,
             vmt,
@@ -1203,8 +1197,8 @@ pub fn plan_pack(
         pairs.push((label, it.name.clone()));
     }
 
-    let manifest_bytes = build_manifest(&pairs).as_bytes().len();
-    let addon_info_bytes = build_addoninfo(opts).as_bytes().len();
+    let manifest_bytes = build_manifest(&pairs).len();
+    let addon_info_bytes = build_addoninfo(opts).len();
     // 封面只在 VPK 里有意义，估算时算进总量，单独也给一份给界面显示
     let cover_bytes = opts.cover.as_ref().map(|c| c.len()).unwrap_or(0);
     let vpk_bytes =
@@ -1276,7 +1270,7 @@ pub fn build_spray_pack(
                 i + 1
             ))
         })?;
-        if names.iter().any(|n| *n == name) {
+        if names.contains(&name) {
             return Err(AppError::other(format!(
                 "第 {} 张的贴图名「{name}」和前面重复了，文件名会撞车",
                 i + 1
@@ -1478,9 +1472,8 @@ pub fn sanitize_name(raw: &str) -> AppResult<String> {
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c.to_ascii_lowercase()
-            } else if c.is_whitespace() {
-                '_'
             } else {
+                // 空白和标点都压成下划线：贴图名要能直接当 VTF 文件名用
                 '_'
             }
         })
@@ -1671,7 +1664,7 @@ mod tests {
         assert_eq!((vtf[61], vtf[62]), (4, 4), "缩略图尺寸");
         let (thumb_off, thumb_len, img_off) = layout_of(&vtf);
         assert_eq!(thumb_off, VTF_HEADER_SIZE as usize);
-        assert_eq!(thumb_len, 1 * 1 * 8, "4x4 是一块 DXT1");
+        assert_eq!(thumb_len, 8, "4x4 是一块 DXT1");
         assert_eq!(img_off, VTF_HEADER_SIZE as usize + thumb_len);
         // 数据段 = 缩略图 + 1*1 + 2*2 + 4*4 像素 × 4 字节
         assert_eq!(vtf.len(), img_off + (1 + 4 + 16) * 4);
@@ -1751,7 +1744,7 @@ mod tests {
             );
             // 第二条：主图像，紧跟缩略图之后
             assert_eq!(vtf[88], RSRC_TAG_IMAGE as u8, "{v:?} 第 2 条 tag");
-            let thumb_len = 1 * 1 * 8;
+            let thumb_len = 8;
             assert_eq!(
                 u32::from_le_bytes([vtf[92], vtf[93], vtf[94], vtf[95]]),
                 (96 + thumb_len) as u32,
@@ -2333,6 +2326,16 @@ mod tests {
 
         // 小尺寸 1/2 只有未压缩格式合法，DXT 会自动被 check_dimensions 跳过；
         // 1020×1020 是「非 POT 仅供 DXT1 无 mip」的高清喷漆例外。
+        //
+        // 最大那档在 debug 构建里最贵：一整条 mip 链逐级做 DXT 压缩，纯标量循环
+        // 没有优化，16 种尺寸 × 5 格式 × 3 版本跑下来超过十分钟。这个测试要验证的
+        // 是「同样输入多次构建字节一致」，mip 链用 512 一样覆盖得到，所以 debug
+        // 下用 512 顶上；`cargo test --release` 仍然跑满 1024。
+        let large: (u32, u32) = if cfg!(debug_assertions) {
+            (512, 512)
+        } else {
+            (1024, 1024)
+        };
         let sizes: &[(u32, u32)] = &[
             (1, 1),
             (2, 2),
@@ -2343,8 +2346,7 @@ mod tests {
             (64, 64),
             (128, 128),
             (256, 256),
-            (512, 512),
-            (1024, 1024),
+            large,
             (64, 32),
             (128, 64),
             (256, 128),
@@ -2879,6 +2881,6 @@ mod tests {
         assert!(!info.items[0].vmt.contains("AnimatedTexture"));
         // 清单是按行算的：两张就是两行
         let manifest = build_manifest(&[("甲".into(), "a".into()), ("乙".into(), "b".into())]);
-        assert_eq!(info.manifest_bytes, manifest.as_bytes().len());
+        assert_eq!(info.manifest_bytes, manifest.len());
     }
 }

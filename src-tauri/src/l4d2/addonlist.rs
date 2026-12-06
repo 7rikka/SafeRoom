@@ -12,6 +12,10 @@
 //!
 //! 文件里没有记录的 vpk 默认视为启用（游戏首次加载新 addon 时的行为）。
 
+// 上面代码块里的 tab 是 addonlist.txt 的真实分隔符，改成空格就失真了，
+// 所以这里放行 clippy 的「文档里别用 tab」。
+#![allow(clippy::tabs_in_doc_comments)]
+
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
@@ -355,7 +359,7 @@ mod tests {
 
         let mut list = AddonList::load(&dir).unwrap();
         assert_eq!(list.get("a.vpk"), Some(true));
-        assert_eq!(list.is_enabled("missing.vpk", true), true);
+        assert!(list.is_enabled("missing.vpk", true));
 
         assert!(list.set("a.vpk", false));
         assert!(list.set("b.vpk", true));

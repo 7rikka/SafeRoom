@@ -26,6 +26,16 @@ const total = ref(0);
 const speed = ref(0);
 const installerPath = ref<string | null>(null);
 const error = ref("");
+/**
+ * 上一次「检查更新」为什么失败。
+ *
+ * 启动时的自动检查是静默的（断网、服务器没部署都不该弹 toast 打扰），但如果连
+ * 「查没查到」都不留痕迹，用户看到的就是「检查更新」按钮点了没反应，或者一直
+ * 以为自己在用最新版。这里存一句原因，交给设置页显示。
+ */
+const lastError = ref("");
+/** 上次成功检查的时间戳（毫秒）；从没成功过就是 0 */
+const lastCheckedAt = ref(0);
 
 let samples: { t: number; b: number }[] = [];
 let unlisten: (() => void) | null = null;
@@ -59,6 +69,16 @@ function versionLabel(version: string, channel = prefs.value.channel) {
 /** 下载中或刚下完：右下角常驻卡片是否显示 */
 const bannerVisible = computed(
   () => phase.value === "download" || phase.value === "verify" || phase.value === "done" || phase.value === "error",
+);
+
+/**
+ * 有新版本、但清单里没写 sha256。
+ *
+ * 后端的 `download` 会直接拒绝（没有摘要就没法确认「下到的确实是发布者那份」），
+ * 但让用户点一下才看到错误太晚了：这里提前算出来，弹窗上把按钮禁掉并说清原因。
+ */
+const missingDigest = computed(
+  () => Boolean(available.value?.newer) && !(available.value?.sha256 ?? "").trim(),
 );
 
 function ensureListener() {
@@ -122,6 +142,8 @@ export function useUpdate() {
     try {
       const info = await api.updateCheck();
       available.value = info;
+      lastError.value = "";
+      lastCheckedAt.value = Date.now();
       if (info.newer && skipped.value !== info.latest) {
         dialogOpen.value = true;
       } else if (!info.newer && !silent) {
@@ -129,7 +151,9 @@ export function useUpdate() {
       }
       return info;
     } catch (err) {
-      if (!silent) toast.error(toMessage(err));
+      // 静默检查不弹 toast，但原因必须留下来：设置页要靠它说明「为什么没查到」
+      lastError.value = toMessage(err);
+      if (!silent) toast.error(lastError.value);
       return null;
     } finally {
       checking.value = false;
@@ -212,6 +236,9 @@ export function useUpdate() {
     eta,
     installerPath,
     error,
+    lastError,
+    lastCheckedAt,
+    missingDigest,
     bannerVisible,
     init,
     check,

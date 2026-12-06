@@ -2776,6 +2776,11 @@ export const mockApi = {
     await delay(30);
   },
 
+  async crashLastReport(): Promise<string | null> {
+    await delay(30);
+    return null;
+  },
+
   async debugWindowOpen(): Promise<boolean> {
     await delay(30);
     return false;
