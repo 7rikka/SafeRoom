@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useFavorites } from "@/composables/useFavorites";
 import type { FavoriteItem } from "@/types";
@@ -18,6 +18,15 @@ const emit = defineEmits<{ close: []; resolve: [id: string, isCollection: boolea
 
 const favorites = useFavorites();
 const keyword = ref("");
+
+/**
+ * 封面加载失败的条目。
+ *
+ * 收藏存的是快照，`previewUrl` 会一直留着；但工坊物品被作者删掉后，Steam 连
+ * CDN 上的那张图一起清了，再取就是 404。没有兜底的话这里会留一个碎图图标，
+ * 看着像程序坏了——退回首字方块，和「本来就没有封面」一个样子。
+ */
+const brokenCovers = reactive(new Set<string>());
 
 const list = computed(() => {
   const q = keyword.value.trim().toLowerCase();
@@ -100,7 +109,13 @@ void favorites.load();
         <ul v-else class="rows">
           <li v-for="fav in list" :key="fav.id" class="row" @click="pick(fav)">
             <div class="thumb">
-              <img v-if="fav.previewUrl" :src="fav.previewUrl" alt="" loading="lazy" />
+              <img
+                v-if="fav.previewUrl && !brokenCovers.has(fav.id)"
+                :src="fav.previewUrl"
+                alt=""
+                loading="lazy"
+                @error="brokenCovers.add(fav.id)"
+              />
               <span v-else class="thumb-fallback">{{ fav.title.slice(0, 1) || "?" }}</span>
               <span v-if="fav.isCollection" class="thumb-badge">合集</span>
             </div>
