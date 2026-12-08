@@ -1276,7 +1276,8 @@ const resetting = ref(false);
  * 初始化：删掉本机全部配置，重启回到第一次打开的样子。
  *
  * 「MOD 文件不动」这句必须在弹窗正文里写出来——不说清楚，没人敢点第二个确认。
- * 后端删完会让进程自己重启，所以 `await` 之后那几行只在浏览器演示模式里跑得到。
+ * 后端只负责拉起新进程、自己随后正常退出（约 0.1 秒后窗口才消失），所以这里
+ * `await` 完仍会往下走一趟；演示模式就是靠这一点把提示弹出来的。
  */
 async function onFactoryReset() {
   const ok = await ask({
@@ -1293,7 +1294,7 @@ async function onFactoryReset() {
   resetting.value = true;
   try {
     await api.factoryReset();
-    // 真实环境到不了这里（进程已经在重启）；演示模式才继续往下走
+    // 新进程已经拉起，本进程约 0.1 秒后退出；这里只需要把按钮恢复成可点状态
     resetting.value = false;
     if (!IS_TAURI) toast.info("浏览器演示模式：没有真的删除任何东西");
   } catch (err) {

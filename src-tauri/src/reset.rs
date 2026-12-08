@@ -347,63 +347,96 @@ fn sweep_trash(dir: &Path) {
     }
 }
 
-
+/// 起一个新进程。
+///
+/// 教训：**别加 `DETACHED_PROCESS` 之类的创建标志**。这个程序是 GUI 子系统，
+/// 本来就没有控制台，那些标志是多余的；而带标志起出来的进程在实测里 50 毫秒内
+/// 就以 5（ACCESS_DENIED）退掉，连 `main` 都进不去——点一次「初始化」程序就此消失。
+/// 什么都不带，交给系统默认行为，反而稳。
+fn spawn_detached(exe: &std::path::Path) -> Result<std::process::Child, String> {
+    std::process::Command::new(exe)
+        .spawn()
+        .map_err(|err| format!("启动新进程失败：{err}"))
+}
 /// 重启到刚刚清干净的那个状态。
 ///
 /// 不用 `AppHandle::restart`，因为这件事有两处它管不了：
 ///
-/// 1. **新进程要脱离本进程**：用 `DETACHED_PROCESS` 起，别继承这边的控制台和进程组。
+/// 1. **别给新进程加创建标志**：曾经按「要脱离本进程」的思路用 `DETACHED_PROCESS`
+///    起，结果它在 50 毫秒内就以 5（ACCESS_DENIED）退掉，连 `main` 都进不去。
+///    这个程序是 GUI 子系统，本来没有控制台，带标志纯属多余，去掉反而稳。
 /// 2. **旧进程不能立刻消失**：实测「spawn 返回成功、父进程随即 exit」时，新进程连 `main`
 ///    都进不去（spawn 报的 pid 存在过，但没留下任何日志，退出码也拿不到）。所以这里
 ///    要等它活过最初几百毫秒，站稳了再退。
 ///
 /// 顺序是「先起新的，再退旧的」：新进程会在单实例闸口上等这把互斥量被放开，
 /// 先起它不会抢跑；反过来先退就没人拉起了。
-pub fn relaunch() -> ! {
+///
+/// 自己怎么退很关键：**走正常退出，不能用 `process::exit`**。
+/// 硬退会把 WebView2 的独立进程丢成孤儿，它们攥着 profile 目录不放，于是新进程
+/// 那边会连删十几次都删不掉（实测卡 9 秒），删完 WebView2 又起不来，报
+/// `0x80080005 服务器运行失败`，点一次初始化程序就再也不出来了。
+/// 正常退出会让 webview 先销毁、子进程跟着消失，新进程再动手就是空目录。
+pub fn relaunch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &Path) -> Result<(), String> {
     // 必须在 spawn 之前设：新进程继承的是这一刻的环境
     std::env::set_var(RELAUNCH_ENV, "1");
-    let spawned = std::env::current_exe()
-        .map_err(|err| format!("取不到当前 exe：{err}"))
-        .and_then(|exe| {
-            let mut cmd = std::process::Command::new(exe);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const DETACHED_PROCESS: u32 = 0x0000_0008;
-                cmd.creation_flags(DETACHED_PROCESS);
-            }
-            cmd.spawn().map_err(|err| format!("启动新进程失败：{err}"))
-        });
+    crate::trace(&format!(
+        "relaunch 开始：env={:?} exe={:?}",
+        std::env::var(RELAUNCH_ENV),
+        std::env::current_exe().map(|p| p.display().to_string())
+    ));
 
-    match spawned {
-        Ok(mut child) => {
-            // 看着它活过最初这几百毫秒：这段时间它要把运行库、配置目录都过一遍，
-            // 过了这一关，我们在不在都不影响它
-            let mut settled = true;
-            for _ in 0..12 {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        logs::warn(
-                            "reset",
-                            format!("新进程刚起来就退出了（{status}），程序将直接退出"),
-                        );
-                        settled = false;
-                        break;
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                    Err(_) => break,
-                }
-            }
-            if settled {
-                logs::info("reset", "已拉起新进程，本进程退出");
-            }
+    let mut child = match std::env::current_exe()
+        .map_err(|err| format!("取不到当前 exe：{err}"))
+        .and_then(|exe| spawn_detached(&exe))
+    {
+        Ok(child) => child,
+        Err(err) => {
+            std::env::remove_var(RELAUNCH_ENV);
+            return Err(format!("{err}，已取消本次初始化"));
         }
-        Err(err) => logs::warn("reset", format!("{err}，程序将直接退出")),
+    };
+    crate::trace(&format!("spawn 结果：pid={}", child.id()));
+
+    // 看着它活过最初这几百毫秒：这段时间它要把运行库、配置目录都过一遍，
+    // 过了这一关，我们在不在都不影响它。
+    //
+    // 这一步不能省，更不能「起完就退」：新进程起不来时，它是唯一还在场的人。
+    // 真起不来就把标记撤掉、把错报给界面——最坏的结果是初始化没做成，
+    // 绝不能是「点了初始化，程序从此消失，配置还留着一个待清理标记」。
+    let mut died = None;
+    for _ in 0..12 {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                died = Some(status);
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break,
+        }
     }
 
-    // 直接退：命令线程不能挂着等事件循环收尾，否则互斥量要等它超时才放开，新进程白等。
-    // 托盘图标由系统回收，窗口状态本来也是这次要扔掉的东西。
-    std::process::exit(0)
+    if let Some(status) = died {
+        crate::trace(&format!("子进程立刻退出：{status:?}"));
+        std::env::remove_var(RELAUNCH_ENV);
+        let _ = std::fs::remove_file(dir.join(MARKER));
+        return Err(format!(
+            "新进程没能起来（退出码 {}）。配置没有被改动，可以稍后再试。",
+            status.code().map(|c| c.to_string()).unwrap_or_else(|| "未知".into())
+        ));
+    }
+
+    crate::trace("子进程站稳了");
+    logs::info("reset", "已拉起新进程，本进程退出");
+    // 正常退出：让 run loop 把窗口和 webview 都收掉，WebView2 的独立进程随之结束，
+    // 互斥量也才真正放开——新进程正是在那一刻之后才开始删 profile。
+    // 放在另一个线程里退：命令线程得先返回，否则前端会一直停在「重启中」。
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        handle.exit(0);
+    });
+    Ok(())
 }
 
 #[cfg(test)]

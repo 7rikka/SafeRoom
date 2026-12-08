@@ -9,6 +9,7 @@
 #![windows_subsystem = "windows"]
 
 fn main() {
+    saferoom_lib::trace("main 进入");
     // 带参数启动（`SafeRoom.exe "saferoom://item/123"`，由注册表里的浏览器协议触发）时
     // 走深链分支：已有实例就把链接转过去再退出，没有再开窗。
     //

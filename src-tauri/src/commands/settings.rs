@@ -32,7 +32,7 @@ pub fn settings_reload(state: State<'_, AppState>) -> AppResult<Settings> {
 ///
 /// 删的范围只到「配置」为止：MOD 文件、库目录、游戏目录、更新包、崩溃日志一个都不碰。
 #[tauri::command]
-pub fn factory_reset(_app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+pub fn factory_reset(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     let dir = state
         .config_path()
         .parent()
@@ -45,7 +45,9 @@ pub fn factory_reset(_app: AppHandle, state: State<'_, AppState>) -> AppResult<(
     }
     crate::reset::request(&dir)?;
     logs::cmd("reset", "初始化：删除全部配置并重启");
-    crate::reset::relaunch()
+    // 新进程拉起来之后本进程走正常退出（见 reset::relaunch 的说明），所以这里能返回；
+    // 拉不起来时会把标记撤掉并返回错误，界面弹提示，配置一个字节都没动。
+    crate::reset::relaunch(&app, &dir).map_err(AppError::other)
 }
 
 /* ---------------- 界面偏好 ---------------- */

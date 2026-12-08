@@ -53,6 +53,23 @@ mod workshop;
 
 pub use error::{AppError, AppResult};
 
+/// 临时诊断：把一行话追加到 `%TEMP%\sr-boot.log`。
+///
+/// 只在排查「初始化重启拉不起来」时用；`logs` 模块是纯内存的，进程一退就什么都看不到。
+pub fn trace(msg: &str) {
+    use std::io::Write;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("sr-boot.log"))
+    {
+        let _ = writeln!(f, "{ms} pid={} {msg}", std::process::id());
+    }
+}
 
 use state::AppState;
 use tauri::{Emitter, Manager};
@@ -78,9 +95,16 @@ pub(crate) fn main_browser_args<R: tauri::Runtime>(app: &tauri::AppHandle<R>) ->
 /// 否则两个进程会抢同一个下载队列；对面明确回绝（链接格式不对）时同样退出，
 /// 不再开一个空窗口重复失败。
 pub fn launch() {
+    trace(&format!(
+        "launch 入口 env={:?} exe={:?}",
+        std::env::var(single_instance::RELAUNCH_ENV),
+        std::env::current_exe().map(|p| p.display().to_string())
+    ));
     // 单实例闸口放在最前面：双击 exe / 终端启动这两种不带参数的场景，
     // 以前统统会再开一个窗口（深链转发只覆盖带 saferoom:// 参数的启动）。
-    if !single_instance::acquire() {
+    let acquired = single_instance::acquire();
+    trace(&format!("acquire → {acquired}"));
+    if !acquired {
         let taken = match deeplink::current_link() {
             Some(link) => !matches!(deeplink::forward(&link), deeplink::Forwarded::NoPeer),
             None => deeplink::activate_existing(),
@@ -189,7 +213,14 @@ fn spawn_blank_watchdog(handle: tauri::AppHandle) {
         }
         // 暗号先设好再重启：新进程继承的是这一刻的环境
         std::env::set_var(REBUILT_ENV, "1");
-        reset::relaunch();
+        if let Err(e) = reset::relaunch(&handle, &dir) {
+            // 起不来就停在这儿：界面是白的，重启也没成功，只能让人自己动手
+            logs::warn("app", format!("白屏自救：{e}"));
+            msg::warn(format!(
+                "界面没能加载出来，自动重建配置也没成功。\n\n{e}\n\n\
+                 请结束本程序后，删掉配置目录里的 webview 文件夹再打开。",
+            ));
+        }
     });
 }
 
@@ -207,10 +238,17 @@ pub fn run_with(initial: Option<String>) {
         // 「初始化」之后的重启：上一轮只留了个标记，真正的删除安排在这里——
         // 旧进程已经退出（单实例闸口确认过），WebView2 也还没起来，profile 删得动。
         // 再往下走，AppState 读到的就是一份不存在的配置，等于第一次打开。
-        reset::apply_if_pending(dir);
+        trace(&format!(
+            "清理前 dir={} pending={}",
+            dir.display(),
+            reset::pending(dir)
+        ));
+        let report = reset::apply_if_pending(dir);
+        trace(&format!("清理后 {:?}", report.map(|r| r.removed)));
         boot_sentinel(dir);
     }
     portable::prepare(&identifier);
+    trace("portable::prepare 完成，准备建 Builder");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
