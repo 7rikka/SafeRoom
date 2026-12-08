@@ -2803,15 +2803,6 @@ export const mockApi = {
     return path;
   },
 
-  async probeNetwork(): Promise<ProbeResult> {
-    await delay(600);
-    return {
-      ok: true,
-      latencyMs: 412,
-      message: "Steam 接口可达（result=9，演示数据）",
-    };
-  },
-
   /**
    * 浏览器预览里的网络测试。
    *

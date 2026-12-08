@@ -517,7 +517,6 @@ pub fn run_with(initial: Option<String>) {
             commands::install_mode_set,
             commands::install_probe,
             commands::client_error,
-            commands::network_probe,
             commands::net_check,
             commands::deeplink_status,
             commands::deeplink_register,

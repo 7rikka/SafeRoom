@@ -1237,10 +1237,6 @@ export function useLibrary() {
     }
   }
 
-  async function probeNetwork() {
-    return api.probeNetwork();
-  }
-
   /**
    * 「设置 → 网络测试」：七条链路一次探完。
    *
@@ -1778,7 +1774,6 @@ export function useLibrary() {
     verifySteamKey,
     setDebugMode,
     setDebugShortcut,
-    probeNetwork,
     netCheck,
     reveal,
     deleteMod,

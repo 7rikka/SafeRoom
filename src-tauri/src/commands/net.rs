@@ -428,15 +428,6 @@ pub fn proxy_detect() -> Option<String> {
     workshop::system_proxy()
 }
 
-/// 测试 Steam 接口连通性（用于验证代理是否生效）。
-#[tauri::command]
-pub async fn network_probe(state: State<'_, AppState>) -> AppResult<workshop::ProbeResult> {
-    let settings = state.settings()?;
-    tauri::async_runtime::spawn_blocking(move || workshop::probe(&settings))
-        .await
-        .map_err(|e| AppError::other(format!("探测任务异常: {e}")))
-}
-
 /// 设置页「网络测试」：把程序实际会打的七条链路各探一次。
 ///
 /// 必须 async + `spawn_blocking`：七条并行也要等最慢的那条（最长 10 秒），

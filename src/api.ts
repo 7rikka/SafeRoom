@@ -223,10 +223,6 @@ const RESULT_ZH: Record<string, ResultBrief> = {
       (d.vpkVersion ? ` · vpk v${d.vpkVersion}` : "")
     );
   },
-  network_probe: (r) => {
-    const p = r as ProbeResult;
-    return `${p.ok ? "连通" : "不通"} · ${p.latencyMs}ms${p.message ? ` · ${shorten(p.message, 30)}` : ""}`;
-  },
   net_check: (r) => {
     const rep = r as NetCheckReport;
     const parts = [`${rep.passed} 通`];
@@ -336,7 +332,6 @@ const COMMAND_ZH: Record<string, string> = {
   mods_cn_titles_fill: "补齐中文标题",
   mods_reorder: "调整加载顺序",
   mods_scan: "扫描 MOD 库",
-  network_probe: "测试 Steam 连通性",
   notifications_set: "设置桌面提醒",
   update_check: "检查更新",
   update_download: "下载更新",
@@ -1979,9 +1974,6 @@ export const api = {
    */
   factoryReset: () =>
     call<void>("factory_reset", undefined, () => mockApi.factoryReset()),
-
-  probeNetwork: () =>
-    call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),
 
   /** 设置页「网络测试」：七条链路各探一次（后端并行，最长约 10 秒） */
   netCheck: () => call<NetCheckReport>("net_check", undefined, () => mockApi.netCheck()),
