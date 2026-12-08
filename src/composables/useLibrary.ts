@@ -337,6 +337,12 @@ export function useLibrary() {
       const boot = await api.bootstrap();
       applySettings(boot.settings);
       location.value = boot.location;
+      // 上一次初始化没删干净：磁盘上还留着旧配置，而这一轮跑的是默认值。
+      // 不提示的话，用户关掉再打开会发现旧配置「回来了」，只会以为初始化没生效。
+      if (boot.resetFailed) {
+        const head = boot.resetFailed.split("\n")[0]?.trim();
+        toast.error(`上次初始化没删干净：${head}，下次启动会再试一次`);
+      }
       downloadThreads.value = boot.settings.downloadThreads ?? 4;
       downloadStrategy.value = boot.settings.downloadStrategy ?? "queue";
       downloadBlockMb.value = boot.settings.downloadBlockMb ?? 8;

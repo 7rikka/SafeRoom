@@ -1078,6 +1078,11 @@ export interface Bootstrap {
   appVersion: string;
   platform: string;
   configPath: string;
+  /**
+   * 上一轮初始化没删掉的项（配置目录里的 `reset.failed` 原文）；没有就是 null。
+   * 有值时说明「磁盘上还留着旧配置，本次进程跑的是默认值」，得提示用户。
+   */
+  resetFailed?: string | null;
 }
 
 /** 一个 MOD 没切成。 */

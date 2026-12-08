@@ -13,6 +13,16 @@ const MUTEX_NAME: &str = "Local\\SafeRoom_SingleInstance_9c2e1f7a";
 /// 「初始化」重启带来的暗号（见 `reset` 模块）。
 pub(crate) const RELAUNCH_ENV: &str = "SAFEROOM_RESET_RELAUNCH";
 
+/// 本进程是不是「初始化重启」拉起来的那一个。
+///
+/// 暗号在 [`acquire`] 成功之后就删掉了（见那里的说明），后面再想问就只能靠这个。
+/// 问它的是 `reset`：那条路径上确定有一个正在退出的旧进程，profile 的重试窗口要给得更宽。
+static RELAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_relaunch() -> bool {
+    RELAUNCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 等旧进程退出的上限。正常退出是毫秒级，十几秒还没走说明它卡住了；
 /// 这时候宁可多开一个实例，也不能把程序卡在启动前一动不动。
 #[cfg(windows)]
@@ -41,6 +51,7 @@ pub fn acquire() -> bool {
     // 暗号只用一次：留着它，下次用户手动双击 exe 也会走「等」的分支，
     // 本该立刻转发的二次启动会白等十几秒
     if ok && waiting {
+        RELAUNCH.store(true, std::sync::atomic::Ordering::Relaxed);
         std::env::remove_var(RELAUNCH_ENV);
     }
     ok

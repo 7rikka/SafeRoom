@@ -10,6 +10,14 @@
 //! 所以命令只做两件事：留一个标记文件（[`MARKER`]），然后重启。真正动手的是**下一个进程
 //! 启动时、WebView 起来之前**——那时旧进程已经退出、profile 还没被占住，一次能删干净。
 //! 标记留到最后才删：中途崩了下次启动会再来一遍，不会只删掉一半就留下一个四不像的状态。
+//!
+//! 但「删干净」本身也有讲究，两条都是实测撞出来的：
+//!
+//! - **profile 不原地删，先改名**。改名成功等价于「没有进程还开着里面的文件」
+//!   （Windows 上目录里有打开的文件时改名会直接拒绝），所以改名才是那个可靠的探测；
+//!   而递归删除几百 MB 的 profile 要好几秒，必须扔到后台——它曾经是整个重启最慢的一段。
+//! - **删不掉的项要留证据**。以前不管成功失败都把标记删了，于是「初始化好像没生效」：
+//!   磁盘上留着旧配置，跑着的进程却是默认值，关掉再打开旧配置又回来了，还查不到原因。
 
 use std::path::Path;
 
@@ -21,20 +29,44 @@ use crate::logs;
 /// 「把参数转发过去然后自己退出」（定义在 [`crate::single_instance`]，两边共用一份）。
 use crate::single_instance::RELAUNCH_ENV;
 
-/// 待清理标记（放在配置目录里）。
+/// 待清理标记（放在配置目录里）。文件内容是「已经试到第几次」，空/坏内容当第一次。
 pub const MARKER: &str = "reset.pending";
+
+/// 只重置 WebView2 profile 的标记：界面白屏自救用，不动配置 JSON。
+const PROFILE_MARKER: &str = "webview.pending";
+
+/// 上一轮没删掉的清单。留着让下次启动提示用户，别让失败只活在日志里。
+pub const FAILED: &str = "reset.failed";
+
+/// 同一份标记最多试几轮。杀软的实时扫描能锁住文件十几秒，但连试三轮还删不掉，
+/// 再试下去只会让每次启动都卡一下，不如停下来把问题摆到用户面前。
+const MAX_ATTEMPTS: u32 = 3;
 
 /// WebView2 的用户数据目录名，和 `portable::prepare` 里保持一致。
 const WEBVIEW_DIR: &str = "webview";
 
-/// 删 profile 的重试节奏：每步等这么久，最多等这么多步（合计约 4 秒）。
+/// 要扔掉的 profile 改名成这个前缀（后面接时间戳）。
+///
+/// 用「改名」而不是「删除」的理由见文件开头；加时间戳是为了不和上一轮留下的同名。
+const TRASH_PREFIX: &str = "webview.old";
+
+/// 删 profile 的重试节奏：每步等这么久，最多等这么多步。
 ///
 /// 旧进程的 `msedgewebview2.exe` 是**独立进程**，比主进程晚几百毫秒才把目录句柄放开，
-/// 而新进程这时已经在清场了。硬删会在「文件还开着」上失败，随后 WebView2 起来就报
+/// 而新进程这时已经在清场了。改名会在「文件还开着」上失败，随后 WebView2 起来就报
 /// `0x80080005 服务器运行失败`（实测过：一个残留句柄就能把重启后的程序直接打死）。
-/// 删干净本身就是「没人再用这个目录」的证据，所以这里以「能删掉」为准，不按固定时间等。
+/// 所以这里以「能改名」为准，不按固定时间等——能改就立刻走，不能改就再等一步。
+///
+/// 初始化重启给的时间窗更长：那条路径上确定有一个正在退出的旧进程，
+/// 而普通启动（比如白屏自救后的重启）通常早就放开了，多等没有意义。
 const PROFILE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 const PROFILE_TRIES: usize = 16;
+const PROFILE_TRIES_RELAUNCH: usize = 40;
+
+/// 单个配置文件的重试节奏：杀软扫描那种锁通常几十毫秒就放开了，等 3 次足够，
+/// 再长就变成「启动被一堆删不掉的文件拖住」。
+const FILE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+const FILE_TRIES: usize = 3;
 
 /// 有没有排着队的初始化。
 pub fn pending(dir: &Path) -> bool {
@@ -52,6 +84,59 @@ pub fn request(dir: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// 排队「只扔掉 WebView2 profile」：界面白屏自救用。
+pub fn request_profile_reset(dir: &Path) -> AppResult<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join(PROFILE_MARKER), b"1")?;
+    Ok(())
+}
+
+pub fn profile_reset_pending(dir: &Path) -> bool {
+    dir.join(PROFILE_MARKER).is_file()
+}
+
+/// 扔掉 profile，其余一律不动。窗口还没起来时调（见 [`apply_if_pending`] 的说明）。
+pub fn apply_profile_reset(dir: &Path) {
+    let mut report = Report::default();
+    remove_profile(dir, WEBVIEW_DIR, &mut report);
+    let _ = std::fs::remove_file(dir.join(PROFILE_MARKER));
+    if report.failed.is_empty() {
+        logs::warn(
+            "reset",
+            "界面白屏自救：WebView2 profile 已扔掉，本次会用一份全新的",
+        );
+    } else {
+        logs::warn(
+            "reset",
+            format!(
+                "界面白屏自救：profile 没扔掉（{}），这次可能还会白屏",
+                report.failed.join("；")
+            ),
+        );
+    }
+}
+
+/// 上一轮初始化没删掉的清单；没有就返回 `None`。
+///
+/// 前端在启动握手时取走它并提示用户——存在这个文件就说明「磁盘上还留着旧配置」，
+/// 而这次进程跑的是默认值，两边不一致正是最难自查的状态。
+pub fn failure(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(FAILED)).ok()?;
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// 读一次就抹掉：提示只欠一句，不该每次开机都念一遍。
+///
+/// 真没解决的话，下一轮 [`apply`] 会把清单重新写出来（标记还在的话），
+/// 于是「还是一开机就提示」——那正是它该有的表现。到上限放弃之后，
+/// 标记没了、清单也不会再写，这条提示就只说一次。
+pub fn take_failure(dir: &Path) -> Option<String> {
+    let text = failure(dir)?;
+    let _ = std::fs::remove_file(dir.join(FAILED));
+    Some(text)
+}
+
 /// 上面有标记就清理一次，返回删掉了什么；没标记返回 `None`。
 ///
 /// 调用方必须在 WebView2 起来**之前**调用（`run_with` 一进来就是），
@@ -65,6 +150,7 @@ pub fn apply_if_pending(dir: &Path) -> Option<Report> {
 
 /// 删掉配置目录里的使用状态。调用方保证此刻没有别的进程在用这个目录。
 pub fn apply(dir: &Path) -> Report {
+    let attempts = read_attempts(dir);
     let mut report = Report::default();
 
     // profile 先删：它是「初次使用」里最要紧的一块（界面偏好全在里面），
@@ -78,19 +164,63 @@ pub fn apply(dir: &Path) -> Report {
         remove_file(dir, &format!("{name}.bak"), &mut report);
     }
 
-    // 标记最后删：前面有一步失败（多半是文件被占用），下次启动还能再来一遍
-    remove_file(dir, MARKER, &mut report);
-
     if report.failed.is_empty() {
+        // 标记最后删：前面有一步失败（多半是文件被占用），下次启动还能再来一遍
+        remove_file(dir, MARKER, &mut report);
+        // 有没有上一轮遗留的失败清单，到这一步都不作数了
+        let _ = std::fs::remove_file(dir.join(FAILED));
         logs::info("reset", format!("初始化完成：删掉 {}", report.summary()));
-    } else {
+    } else if attempts >= MAX_ATTEMPTS {
+        // 连试到上限还是删不掉：停下来，把清单留给用户看，别再每次启动都卡一遍
+        remove_file(dir, MARKER, &mut report);
+        write_failure(dir, &report, attempts);
         logs::warn(
             "reset",
-            format!("初始化有 {} 项没删掉：{}", report.failed.len(), report.failed.join("；")),
+            format!(
+                "初始化失败：试了 {attempts} 轮仍有 {} 项没删掉（{}），不再重试",
+                report.failed.len(),
+                report.failed.join("；")
+            ),
+        );
+    } else {
+        // 留着标记让下次启动接着清。这里不写 `removed`：标记还在，就不算删掉
+        let _ = std::fs::write(dir.join(MARKER), (attempts + 1).to_string());
+        write_failure(dir, &report, attempts);
+        logs::warn(
+            "reset",
+            format!(
+                "初始化没删干净：{} 项失败（{}），下次启动会重试（第 {}/{MAX_ATTEMPTS} 轮）",
+                report.failed.len(),
+                report.failed.join("；"),
+                attempts
+            ),
         );
     }
     report
 }
+
+/// 标记里记着「这是第几轮」。读不懂（空文件、被别的东西写过）就当第一轮。
+fn read_attempts(dir: &Path) -> u32 {
+    std::fs::read_to_string(dir.join(MARKER))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|n| (1..=MAX_ATTEMPTS).contains(n))
+        .unwrap_or(1)
+}
+
+/// 把「没删掉的项」写成给人看的清单，第一行是摘要。
+fn write_failure(dir: &Path, report: &Report, attempts: u32) {
+    let mut text = format!(
+        "{} 项没删掉（第 {attempts}/{MAX_ATTEMPTS} 轮）\n",
+        report.failed.len()
+    );
+    for line in &report.failed {
+        text.push_str(line);
+        text.push('\n');
+    }
+    let _ = std::fs::write(dir.join(FAILED), text);
+}
+
 
 #[derive(Debug, Default)]
 pub struct Report {
@@ -111,41 +241,112 @@ impl Report {
     }
 }
 
+/// 删单个文件。失败重试几次再记失败。
+///
+/// 这里的失败几乎只有一个原因：杀软正在扫这个文件、或者另一个进程刚打开它。
+/// 那种锁通常几十毫秒就放开了，所以重试比直接报失败有用得多——而报上去的失败会
+/// 让整个初始化「不算数」（标记留着、下次启动再来一遍），代价比多等 300ms 大。
 fn remove_file(dir: &Path, name: &str, report: &mut Report) {
     let path = dir.join(name);
     if !path.is_file() {
         return;
     }
-    match std::fs::remove_file(&path) {
-        Ok(()) => report.removed.push(name.to_string()),
-        Err(err) => report.failed.push(format!("{name}：{err}")),
-    }
-}
-
-/// 删 profile 目录，删不掉就等一会儿重来（原因见 [`PROFILE_RETRY`] 的说明）。
-///
-/// 每次 `remove_dir_all` 可能只删掉一部分就撞上还开着的文件，下一轮会把剩下的删完——
-/// 反正整个目录都要扔，中途的半残状态不用管。
-fn remove_profile(dir: &Path, name: &str, report: &mut Report) {
-    let path = dir.join(name);
-    if !path.is_dir() {
-        return;
-    }
     let mut last = String::new();
-    for attempt in 0..PROFILE_TRIES {
-        match std::fs::remove_dir_all(&path) {
+    for attempt in 0..FILE_TRIES {
+        match std::fs::remove_file(&path) {
             Ok(()) => {
-                report.removed.push(format!("{name}/"));
+                report.removed.push(name.to_string());
+                return;
+            }
+            // 第一次就撞上「文件不存在」：上一轮已经删掉了，按成功算
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                report.removed.push(name.to_string());
                 return;
             }
             Err(err) => last = err.to_string(),
         }
-        if attempt + 1 < PROFILE_TRIES {
+        if attempt + 1 < FILE_TRIES {
+            std::thread::sleep(FILE_RETRY);
+        }
+    }
+    report.failed.push(format!("{name}：{last}"));
+}
+
+/// 删 profile 目录：**先改名，再后台删**（原因见 [`TRASH_PREFIX`] 的说明）。
+///
+/// 改名是整个流程里唯一可靠的「没人在用」探测：目录里只要有任何一个文件被打开，
+/// Windows 就会拒绝改名。所以这里以「能改成功」为准，改成就立刻往下走，一毫秒不等。
+///
+/// 改完名就把它扔到后台线程去递归删除：几百 MB 的 profile 删起来要好几秒，
+/// 而用户此刻正盯着「程序还没出来」的空白桌面——这段时间一秒都不该占。
+/// 后台删失败也不要紧，下一次启动 [`sweep_trash`] 会接着删。
+fn remove_profile(dir: &Path, name: &str, report: &mut Report) {
+    let path = dir.join(name);
+    if !path.is_dir() {
+        // 没有 profile（第一次打开、或者上一轮已经扔掉了）：不是失败
+        sweep_trash(dir);
+        return;
+    }
+    // 上一轮后台删除没跑完的，先顺手接着删
+    sweep_trash(dir);
+
+    let trash = dir.join(trash_name());
+    let tries = if crate::single_instance::is_relaunch() {
+        PROFILE_TRIES_RELAUNCH
+    } else {
+        PROFILE_TRIES
+    };
+    let mut last = String::new();
+    for attempt in 0..tries {
+        match std::fs::rename(&path, &trash) {
+            Ok(()) => {
+                report.removed.push(format!("{name}/"));
+                let trash = trash.clone();
+                std::thread::spawn(move || {
+                    let _ = std::fs::remove_dir_all(&trash);
+                });
+                return;
+            }
+            Err(err) => last = err.to_string(),
+        }
+        if attempt + 1 < tries {
             std::thread::sleep(PROFILE_RETRY);
         }
     }
     report.failed.push(format!("{name}/：{last}"));
 }
+
+/// 这一轮扔 profile 时用的暂存目录名：`webview.old<毫秒>`。
+///
+/// 带时间戳是为了不和上一轮留下的同名目录撞车（目标已存在时 `rename` 也会失败，
+/// 那就成了「因为上一轮没删完，这一轮反而永远改不了名」）。
+fn trash_name() -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("{TRASH_PREFIX}{stamp}")
+}
+
+/// 把之前扔掉的 profile 目录接着删掉（后台，不阻塞）。
+fn sweep_trash(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if !entry.file_name().to_string_lossy().starts_with(TRASH_PREFIX) {
+            continue;
+        }
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(&path);
+        });
+    }
+}
+
 
 /// 重启到刚刚清干净的那个状态。
 ///
@@ -274,5 +475,104 @@ mod tests {
         assert_eq!(report.removed, vec![MARKER.to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 独占打开一个文件（拒绝任何共享）：Windows 上这会让 `DeleteFileW` 报共享冲突，
+    /// 正好拿来模拟「初始化时文件删不掉」。返回的句柄活着期间那把锁一直在。
+    ///
+    /// 只用文件属性「只读」是**不够**的：新版 std 走的是 POSIX 删除语义，只读照样删得掉，
+    /// 测试会变成一条永远通过的假断言（第一版就是这么写错的）。
+    #[cfg(windows)]
+    fn hold_exclusive(path: &std::path::Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn failed_items_keep_the_marker_and_get_recorded() {
+        let dir = scratch("locked");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let hold = hold_exclusive(&path);
+        request(&dir).unwrap();
+
+        let report = apply_if_pending(&dir).unwrap();
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        // 标记留着：下次启动接着清，而不是「假装清过了」
+        assert!(pending(&dir), "删不掉时不能把标记一起删掉");
+        let marker = std::fs::read_to_string(dir.join(MARKER)).unwrap();
+        assert_eq!(marker.trim(), "2", "标记要记成下一轮");
+        // 失败清单要落盘，前端启动时会读到它
+        let failure = failure(&dir).expect("失败清单必须留下");
+        assert!(failure.contains("settings.json"), "{failure}");
+        // 配置本体确实还在（这正是用户看到「初始化好像没生效」的原因）
+        assert!(path.is_file());
+
+        drop(hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn success_after_a_failed_round_clears_everything() {
+        let dir = scratch("retry");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let hold = hold_exclusive(&path);
+        request(&dir).unwrap();
+        assert_eq!(apply_if_pending(&dir).unwrap().failed.len(), 1);
+        assert!(failure(&dir).is_some());
+
+        // 锁放开了，下一次开机应该收拾干净
+        drop(hold);
+        let report = apply_if_pending(&dir).unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert!(!pending(&dir));
+        assert!(failure(&dir).is_none(), "成功之后失败清单要一起清掉");
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn gives_up_after_the_attempt_cap() {
+        let dir = scratch("cap");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{}").unwrap();
+        let hold = hold_exclusive(&path);
+        // 已经从第一轮一路失败到现在：这一轮是最后一轮
+        std::fs::write(dir.join(MARKER), MAX_ATTEMPTS.to_string()).unwrap();
+
+        let report = apply_if_pending(&dir).unwrap();
+        assert_eq!(report.failed.len(), 1);
+        // 到顶了就放弃重试（否则每次开机都要卡半分钟去撞一个永远撞不开的锁），
+        // 但清单要留着，让用户知道问题还在
+        assert!(!pending(&dir), "到上限后不能再挂标记");
+        assert!(failure(&dir).is_some());
+
+        drop(hold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_is_quarantined_instead_of_deleted_in_place() {
+        let dir = scratch("trash");
+        let profile = dir.join("webview");
+        std::fs::create_dir_all(profile.join("EBWebView")).unwrap();
+        std::fs::write(profile.join("EBWebView").join("Local State"), "x").unwrap();
+
+        let mut report = Report::default();
+        remove_profile(&dir, WEBVIEW_DIR, &mut report);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        // 「webview」这个名字必须当场腾出来：WebView2 会去建一份全新的
+        assert!(!profile.exists(), "profile 必须立刻从原路径消失");
+        // 递归删除在后台跑，这里只确认它被改名晾到一边（可能已经删完，两种都算对）
+        let _ = &report;
     }
 }

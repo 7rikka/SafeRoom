@@ -26,6 +26,7 @@ mod library_toggle;
 mod lists;
 mod logs;
 mod mods_meta;
+mod msg;
 mod net_cost;
 mod netcheck;
 mod netstat;
@@ -80,10 +81,19 @@ pub fn launch() {
     // 单实例闸口放在最前面：双击 exe / 终端启动这两种不带参数的场景，
     // 以前统统会再开一个窗口（深链转发只覆盖带 saferoom:// 参数的启动）。
     if !single_instance::acquire() {
-        if let Some(link) = deeplink::current_link() {
-            deeplink::forward(&link);
-        } else {
-            deeplink::activate_existing();
+        let taken = match deeplink::current_link() {
+            Some(link) => !matches!(deeplink::forward(&link), deeplink::Forwarded::NoPeer),
+            None => deeplink::activate_existing(),
+        };
+        // 闸口拦住了（说明有实例在跑），但回环没人应：那个实例要么还在启动、
+        // 要么正好在「初始化重启」的空窗期（旧进程已退、新进程还没起窗口）。
+        // 以前这里直接 return，用户看到的是「点了图标什么都不发生」，只会继续点。
+        if !taken {
+            msg::info(
+                "SafeRoom 已经在启动或正在重启，暂时没有响应。\n\n\
+                 初始化重启时窗口可能要十几秒才出现，请稍等。\n\
+                 如果一直等不到窗口，请在任务管理器里结束 SafeRoom.exe，然后重新打开。",
+            );
         }
         return;
     }
@@ -102,21 +112,114 @@ pub fn run() {
     run_with(None)
 }
 
+/// 启动哨兵：`run_with` 进来就写，`setup` 里（窗口已经建好）删掉。
+///
+/// release 是 `panic = "abort"`，而窗口创建发生在 Tauri 自己的 setup 里、比我们的
+/// setup 闭包更早——建窗口失败时进程直接终止，panic hook 都装不上（它装在后面）。
+/// 用户看到的是「双击没反应 / 图标闪一下」，日志里一个字都没有。
+/// 这个文件就是那种情况唯一的证据：下次启动时先弹一句说明，再照常开机。
+const BOOT_PENDING: &str = "boot.pending";
+
+/// 「profile 已经被重建过一次」的暗号，白屏自救只允许做一次。
+const REBUILT_ENV: &str = "SAFEROOM_PROFILE_REBUILT";
+
+/// 白屏判定要等多久。正常启动 1~3 秒就导航完了，15 秒还没开始只可能是坏了。
+const WATCHDOG_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 看上次是不是「没建出窗口就退了」，然后写下这一轮的哨兵。
+fn boot_sentinel(dir: &std::path::Path) {
+    // 第一次打开时配置目录还不存在（安装版），写不进去就等于没有哨兵
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join(BOOT_PENDING);
+    if path.is_file() {
+        let _ = std::fs::remove_file(&path);
+        logs::warn("app", "上次启动在窗口建出来之前就退出了");
+        msg::warn(
+            "上次启动没能完成：窗口还没出现，程序就退出了。\n\n\
+             常见原因是 WebView2 的配置目录被占用或损坏。如果这次又打不开，\
+             可以结束本程序后，删掉配置目录里的 webview 文件夹再试。",
+        );
+    }
+    let _ = std::fs::write(&path, b"1");
+}
+
+/// 白屏自救：窗口建出来了，但页面一直没导航。
+///
+/// 现象是标题正常、进程活着、CPU 几乎为 0、URL 还是 `about:blank`——`portable::prepare`
+/// 的注释里记着同一现象（那个机器上 profile 目录被拖死，换到别的路径就 1 秒开）。
+/// 手测结论也一样：把 `webview` 目录改名之后立刻恢复正常。既然「换一份 profile」就是解法，
+/// 这里把它自动化：写个标记，重启时在 WebView2 起来之前把 profile 扔掉。
+///
+/// **只做一次**：重建过还白屏就弹框让人自己处理，绝不让程序在原地重启个没完。
+fn spawn_blank_watchdog(handle: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(WATCHDOG_DELAY);
+        if std::env::var_os("SAFEROOM_NO_WATCHDOG").is_some() {
+            return;
+        }
+        // 窗口已经被关掉（收进托盘、正常退出）就别管了
+        let Some(win) = handle.get_webview_window("main") else {
+            return;
+        };
+        // 正常时是 http://tauri.localhost/（调试构建指向 localhost:1420）；
+        // 只有「导航从没开始过」才会停在 about:blank
+        let blank = win.url().map(|u| u.scheme() == "about").unwrap_or(false);
+        if !blank {
+            return;
+        }
+        logs::warn(
+            "app",
+            format!("窗口建出来 {WATCHDOG_DELAY:?}，页面仍是 about:blank：按 profile 损坏处理"),
+        );
+        if std::env::var_os(REBUILT_ENV).is_some() {
+            msg::warn(
+                "界面没能加载出来。\n\n\
+                 已经重建过一次 WebView2 配置，仍然空白。\n\
+                 请结束本程序后删掉配置目录里的 webview 文件夹，或者重新安装程序。",
+            );
+            std::process::exit(1);
+        }
+        let dir = portable::dir_for(&handle.config().identifier);
+        let Some(dir) = dir else {
+            return;
+        };
+        if let Err(e) = reset::request_profile_reset(&dir) {
+            logs::warn("app", format!("白屏自救：写标记失败 {e}"));
+            return;
+        }
+        // 暗号先设好再重启：新进程继承的是这一刻的环境
+        std::env::set_var(REBUILT_ENV, "1");
+        reset::relaunch();
+    });
+}
+
 pub fn run_with(initial: Option<String>) {
     // WebView2 的 profile 目录必须在建窗口之前定下来（见 portable::prepare 的说明）
     let context = tauri::generate_context!();
     let identifier = context.config().identifier.clone();
-    // 「初始化」之后的重启：上一轮只留了个标记，真正的删除安排在这里——
-    // 旧进程已经退出（单实例闸口确认过），WebView2 也还没起来，profile 删得动。
-    // 再往下走，AppState 读到的就是一份不存在的配置，等于第一次打开。
-    if let Some(dir) = portable::dir_for(&identifier) {
-        reset::apply_if_pending(&dir);
+    let config_dir = portable::dir_for(&identifier);
+
+    if let Some(dir) = &config_dir {
+        // 白屏自救：上一轮判定 profile 坏了，这一轮先把它扔掉（只扔 profile，不动配置）
+        if reset::profile_reset_pending(dir) {
+            reset::apply_profile_reset(dir);
+        }
+        // 「初始化」之后的重启：上一轮只留了个标记，真正的删除安排在这里——
+        // 旧进程已经退出（单实例闸口确认过），WebView2 也还没起来，profile 删得动。
+        // 再往下走，AppState 读到的就是一份不存在的配置，等于第一次打开。
+        reset::apply_if_pending(dir);
+        boot_sentinel(dir);
     }
     portable::prepare(&identifier);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
+            // 能走到这里说明窗口已经建出来了（Tauri 先建窗口再跑这个 setup），
+            // 启动哨兵可以撤了：它只为「窗口都没建出来就死掉」那一种情况留着
+            if let Some(dir) = &config_dir {
+                let _ = std::fs::remove_file(dir.join(BOOT_PENDING));
+            }
             let handle = app.handle().clone();
             let state = AppState::new(&handle);
             // 作者名缓存放在配置目录里（跟 settings.json 并排）：它不是库的一部分，
@@ -199,6 +302,9 @@ pub fn run_with(initial: Option<String>) {
             // 窗口位置：上次关在哪就回哪。放在建窗口之后、开调试窗口之前，
             // 避免用户看到「先居中再跳过去」那一下。
             window_state::restore(&handle);
+            // 白屏看门狗：15 秒后页面还停在 about:blank，就按 profile 坏了处理
+            // （现象与解法见 `spawn_blank_watchdog` 的说明）
+            spawn_blank_watchdog(handle.clone());
             if debug_on {
                 // 上次退出时调试模式是开着的，这次直接把它恢复出来
                 logs::info("debug", "调试模式已恢复（上次退出时处于开启状态）");

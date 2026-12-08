@@ -43,6 +43,12 @@ pub struct Bootstrap {
     pub app_version: String,
     pub platform: String,
     pub config_path: String,
+    /// 上一轮初始化没删掉的项（本来就是「这台机器上的使用状态」）。
+    ///
+    /// 有这个字段就说明状态是拧着的：磁盘上还留着旧配置，而本次进程跑的是默认值——
+    /// 用户关掉再打开，旧配置又回来了。以前它只活在日志里（而日志那会儿还没开），
+    /// 现在交给前端提一句，至少人是知道「初始化没成功」的。
+    pub reset_failed: Option<String>,
 }
 
 /// 前端启动时调用：返回配置 + 场景信息（必要时自动探测游戏目录并注册游戏库）。
@@ -86,6 +92,10 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootst
         app_version: app.package_info().version.to_string(),
         platform: std::env::consts::OS.to_string(),
         config_path: state.config_path().to_string_lossy().to_string(),
+        reset_failed: state
+            .config_path()
+            .parent()
+            .and_then(crate::reset::take_failure),
         settings,
         location,
     })
