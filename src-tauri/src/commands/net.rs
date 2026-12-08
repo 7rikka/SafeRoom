@@ -436,3 +436,15 @@ pub async fn network_probe(state: State<'_, AppState>) -> AppResult<workshop::Pr
         .await
         .map_err(|e| AppError::other(format!("探测任务异常: {e}")))
 }
+
+/// 设置页「网络测试」：把程序实际会打的七条链路各探一次。
+///
+/// 必须 async + `spawn_blocking`：七条并行也要等最慢的那条（最长 10 秒），
+/// 同步命令跑在主线程上会把整窗连同「测试中…」一起冻住。
+#[tauri::command]
+pub async fn net_check(state: State<'_, AppState>) -> AppResult<crate::netcheck::Report> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || crate::netcheck::run(&settings))
+        .await
+        .map_err(|e| AppError::other(format!("网络测试任务异常: {e}")))
+}

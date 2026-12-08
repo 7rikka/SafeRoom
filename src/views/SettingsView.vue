@@ -46,6 +46,7 @@ import type {
   DeeplinkStatus,
   Library,
   MigrateOutcome,
+  NetCheckReport,
   NetCost,
   SettingsAnchor,
   VerifySteps,
@@ -170,7 +171,7 @@ const {
   setDebugMode,
   debugShortcut,
   setDebugShortcut,
-  probeNetwork,
+  netCheck,
   tagLang,
   tagSource,
   setTagFilter,
@@ -238,6 +239,7 @@ const SECTIONS = [
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
   { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
+  { key: "netcheck", label: "连通", full: "网络测试（连通性）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
   { key: "debug", label: "调试", full: "调试模式" },
@@ -509,6 +511,12 @@ onMounted(() => {
       // 视图重新露出（= 又一次进到设置页）：顺手把系统代理重探一次，
       // 用户在 Clash 里开关过「系统代理」，这里显示的就不再是旧地址
       void refreshSystemProxy();
+      // 网络测试同理：第一次进设置页自动测一轮，之后只看按钮，
+      // 免得每次翻设置都打七次请求
+      if (!netAutoRan && !netReport.value && !netBusy.value) {
+        netAutoRan = true;
+        void onNetCheck();
+      }
     }
   });
   seen.observe(view);
@@ -768,8 +776,12 @@ const savingProxyAuth = ref(false);
 const systemProxy = ref<string | null>(null);
 /** 探测进行中：入口可能连着触发两次，别把两个请求叠着发 */
 let proxyProbing = false;
-const probing = ref(false);
-const probeResult = ref<{ ok: boolean; latencyMs: number; message: string } | null>(null);
+/** 网络测试：最近一次结果 / 是否在测 / 整条命令失败时的文案 */
+const netReport = ref<NetCheckReport | null>(null);
+const netBusy = ref(false);
+const netCheckError = ref("");
+/** 自动测过一轮就不再重复：每次进设置页都打七次请求太多了 */
+let netAutoRan = false;
 const savingDebug = ref(false);
 /** 正在录制新的快捷键：拦下所有按键，按下的组合存进设置 */
 const recordingShortcut = ref(false);
@@ -1305,10 +1317,13 @@ async function onSavePath() {
 async function onSaveProxy(value?: string) {
   const target = value ?? proxyInput.value;
   savingProxy.value = true;
-  probeResult.value = null;
+  // 改了代理，上一份结论立刻过期：清掉重测，用户就能看到「现在到底通不通」
+  netReport.value = null;
   const saved = await setProxy(target);
-  if (saved !== null || !target.trim()) proxyInput.value = "";
+  const done = saved !== null || !target.trim();
+  if (done) proxyInput.value = "";
   savingProxy.value = false;
+  if (done) void onNetCheck();
 }
 
 /** 保存代理账号密码（用户名留空 = 不需要认证） */
@@ -1336,17 +1351,35 @@ async function onSaveProxyAuthClear() {
   }
 }
 
-async function onProbe() {
-  probing.value = true;
-  probeResult.value = null;
+/**
+ * 跑一轮网络测试。
+ *
+ * 七条链路后端并行探，最长 10 秒；这里只负责转圈和接结果。
+ * 失败（命令层出错，比如状态锁拿不到）不算「某条不通」，单独一行报出来——
+ * 把整页刷成红色会让人以为网全断了。
+ */
+async function onNetCheck() {
+  if (netBusy.value) return;
+  netBusy.value = true;
+  netCheckError.value = "";
   try {
-    probeResult.value = await probeNetwork();
+    netReport.value = await netCheck();
   } catch (err) {
-    probeResult.value = { ok: false, latencyMs: 0, message: String(err) };
+    netCheckError.value = toMessage(err);
+    netReport.value = null;
   } finally {
-    probing.value = false;
+    netBusy.value = false;
   }
 }
+
+/** 表头那枚状态：未测 / 测试中 / 几条不通 / 全部连通 */
+const netBadge = computed(() => {
+  if (netBusy.value) return { text: "测试中", cls: "" };
+  const rep = netReport.value;
+  if (!rep) return { text: "未测试", cls: "" };
+  if (rep.failed > 0) return { text: `${rep.failed} 条不通`, cls: "bad" };
+  return { text: "全部连通", cls: "ok" };
+});
 
 /**
  * 切换访问模式。
@@ -2548,17 +2581,9 @@ async function onSyncToSteam() {
 
           <div class="field">
             <label class="label">连通性测试</label>
-            <div class="row">
-              <button class="btn" :disabled="probing" @click="onProbe">
-                <Icon name="refresh" :size="14" :class="{ spin: probing }" />
-                {{ probing ? "测试中…" : "测试 Steam 接口" }}
-              </button>
-              <span v-if="probeResult" class="probe" :class="probeResult.ok ? 'ok' : 'bad'">
-                <Icon :name="probeResult.ok ? 'check' : 'alert'" :size="13" />
-                {{ probeResult.message }}
-                <i v-if="probeResult.latencyMs">{{ probeResult.latencyMs }} ms</i>
-              </span>
-            </div>
+            <p class="note">
+              改完代理会自动测一轮；也可以到下面「网络测试」里逐条看是哪一段不通。
+            </p>
           </div>
 
           <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
@@ -2574,6 +2599,58 @@ async function onSyncToSteam() {
               中转地址不再单独设置：要用自己的 Key 直连 Steam，请在「访问模式」里切到「API 模式」。
             </p>
           </div>
+        </div>
+
+        <!-- 网络测试 -->
+        <div data-sec="netcheck" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="link" :size="16" />
+              <h2>网络测试</h2>
+            </div>
+            <span class="status" :class="netBadge.cls">{{ netBadge.text }}</span>
+          </div>
+
+          <div class="field">
+            <p class="note">
+              把程序实际会连的链路各探一次：工坊接口、浏览列表、网页标签、封面与下载、
+              DNS 解析、服务器列表、在线更新。判定沿用程序自己的口径：拿到 HTTP
+              响应就算通（4xx / 5xx 只代表这次请求被服务端拒了，链路本身是通的）。
+            </p>
+            <div class="row">
+              <button class="btn" :disabled="netBusy" @click="onNetCheck">
+                <Icon name="refresh" :size="14" :class="{ spin: netBusy }" />
+                {{ netBusy ? "测试中…" : netReport ? "重新测试" : "开始测试" }}
+              </button>
+              <span v-if="netReport" class="net-meta mono">
+                下载 {{ netReport.egress }} · 解析 {{ netReport.proxy ?? "直连" }} ·
+                {{ netReport.passed }} 通<template v-if="netReport.skipped"
+                  >，{{ netReport.skipped }} 跳过</template
+                >
+                · {{ netReport.elapsedMs }} ms
+              </span>
+            </div>
+            <p v-if="netCheckError" class="note bad-text">{{ netCheckError }}</p>
+          </div>
+
+          <ul v-if="netReport" class="net-list">
+            <li v-for="item in netReport.items" :key="item.id" class="net-row" :class="item.state">
+              <span class="net-dot" aria-hidden="true" />
+              <div class="net-body">
+                <div class="net-line">
+                  <strong class="net-label">{{ item.label }}</strong>
+                  <span class="net-target mono ellipsis" :title="item.target">
+                    {{ item.target }}
+                  </span>
+                </div>
+                <p class="net-detail">
+                  {{ item.detail }}
+                  <i v-if="item.latencyMs">{{ item.latencyMs }} ms</i>
+                </p>
+                <p v-if="item.hint" class="net-hint">{{ item.hint }}</p>
+              </div>
+            </li>
+          </ul>
         </div>
 
         <!-- 服务器搜索 -->
@@ -4443,6 +4520,119 @@ code.mono {
   flex: none;
   white-space: nowrap;
 }
+
+/* ---------- 网络测试 ---------- */
+.net-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.bad-text {
+  color: var(--danger-text);
+}
+
+.net-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line-soft);
+}
+
+.net-row {
+  display: flex;
+  gap: 10px;
+  padding: 9px 2px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.net-row:last-child {
+  border-bottom: 0;
+}
+
+/* 状态点：颜色只是辅助，真正的结论在右边那行字里 */
+.net-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+
+.net-row.ok .net-dot {
+  background: var(--ok);
+}
+
+.net-row.slow .net-dot,
+.net-row.warn .net-dot {
+  background: var(--warn);
+}
+
+.net-row.fail .net-dot {
+  background: var(--danger);
+}
+
+.net-row.skip .net-dot {
+  background: transparent;
+  border: 1.5px solid var(--border-strong);
+}
+
+.net-row.skip {
+  opacity: 0.62;
+}
+
+.net-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.net-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.net-label {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+/* 地址一排很长：让它可以被压缩，标题和结论不被挤走 */
+.net-target {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.net-detail {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.net-row.fail .net-detail {
+  color: var(--danger-text);
+}
+
+.net-detail i {
+  margin-left: 6px;
+  font-style: normal;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+
+.net-hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--warn-text);
+}
+
 /* ---------- 字号 / 显示方式 / 下载并发 ---------- */
 /* ---------- 外观：配色（只属于雾璃） ---------- */
 

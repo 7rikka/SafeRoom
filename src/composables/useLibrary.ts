@@ -1242,6 +1242,16 @@ export function useLibrary() {
   }
 
   /**
+   * 「设置 → 网络测试」：七条链路一次探完。
+   *
+   * 失败了不弹 toast —— 这一页本身就是用来看失败的，弹一个「测试失败」
+   * 只是把同一条信息说两遍，还盖住刚画出来的行。调用方自己决定怎么显示。
+   */
+  async function netCheck() {
+    return api.netCheck();
+  }
+
+  /**
    * 开关调试模式。后端会顺手把日志窗口打开 / 关掉，
    * 这里只负责同步界面状态和命令追踪开关。
    */
@@ -1769,6 +1779,7 @@ export function useLibrary() {
     setDebugMode,
     setDebugShortcut,
     probeNetwork,
+    netCheck,
     reveal,
     deleteMod,
     deleteMods,

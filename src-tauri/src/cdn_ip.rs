@@ -63,7 +63,7 @@ const MAX_CANDIDATES: usize = 24;
 ///
 /// 为什么要接这么多家：Akamai 一次只回 2~4 条 A 记录，而且不同 anycast 出口
 /// 给出的边缘节点并不是同一批。多问几家才凑得出足够多的候选。
-const DOH_ENDPOINTS: [(&str, &str); 4] = [
+pub(crate) const DOH_ENDPOINTS: [(&str, &str); 4] = [
     (
         "alidns",
         "https://dns.alidns.com/resolve?name=cdn.steamusercontent.com&type=A",

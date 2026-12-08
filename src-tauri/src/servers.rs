@@ -892,10 +892,11 @@ pub fn query_many(addrs: &[SocketAddr], threads: usize) -> Vec<ServerInfo> {
 /// 旧的 master 协议（`hl2master:27011`）Valve 已经停用（域名不解析、老 IP 全部
 /// 无响应），所以这里没有「master 兜底」这条路：中转打不通就直接报错，报错里
 /// 说清楚该动哪个开关，别让人对着「搜不到」自己猜。
-const SERVER_RELAY: &str = "https://server.l4d2game.workers.dev/servers";
+pub(crate) const SERVER_RELAY: &str = "https://server.l4d2game.workers.dev/servers";
 
 /// 自带 Key 模式的直连接口。Key 只作为 query 参数传，**绝不打印拼好的 URL**。
-const SERVER_API_URL: &str = "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
+pub(crate) const SERVER_API_URL: &str =
+    "https://api.steampowered.com/IGameServersService/GetServerList/v1/";
 
 /// Worker 一次给多少条：**不由客户端决定**，它固定向 Steam 要满 10000 条。
 ///

@@ -971,6 +971,41 @@ export interface ProbeResult {
   message: string;
 }
 
+/**
+ * 一条链路的结论。
+ *
+ * `slow` / `warn` 都算「通」：前者只是慢，后者是服务端 5xx（链路没问题，对面有问题）。
+ * `skip` 是当前配置下这条链路本来就不会被用到。
+ */
+export type NetCheckState = "ok" | "slow" | "warn" | "fail" | "skip";
+
+/** 「设置 → 网络测试」里的一行 */
+export interface NetCheckItem {
+  id: string;
+  label: string;
+  /** 这条链路打到哪儿：域名或完整地址 */
+  target: string;
+  state: NetCheckState;
+  latencyMs: number;
+  /** 一句结论 */
+  detail: string;
+  /** 该怎么处理；没事就没有这一项 */
+  hint?: string;
+}
+
+/** 一轮完整测试的结果（后端七条链路并行探，顺序固定） */
+export interface NetCheckReport {
+  /** 工坊解析这条路的出口：「直连」/「代理 127.0.0.1:7890」 */
+  egress: string;
+  /** 实际生效的代理地址（已打码），没配就是 null */
+  proxy: string | null;
+  items: NetCheckItem[];
+  passed: number;
+  failed: number;
+  skipped: number;
+  elapsedMs: number;
+}
+
 export interface ScanResult {
   libraryId: string;
   libraryName: string;

@@ -55,6 +55,7 @@ import type {
   MetaNormalizeProgress,
   MetaNormalizeReport,
   ModUpdate,
+  NetCheckReport,
   OrderSaveResult,
   PageDesc,
   ProbeResult,
@@ -226,6 +227,13 @@ const RESULT_ZH: Record<string, ResultBrief> = {
     const p = r as ProbeResult;
     return `${p.ok ? "连通" : "不通"} · ${p.latencyMs}ms${p.message ? ` · ${shorten(p.message, 30)}` : ""}`;
   },
+  net_check: (r) => {
+    const rep = r as NetCheckReport;
+    const parts = [`${rep.passed} 通`];
+    if (rep.failed) parts.push(`${rep.failed} 不通`);
+    if (rep.skipped) parts.push(`${rep.skipped} 跳过`);
+    return `${parts.join(" / ")} · ${rep.elapsedMs}ms`;
+  },
 };
 
 /**
@@ -262,6 +270,7 @@ const COMMAND_ZH: Record<string, string> = {
   cdn_measure_cancel: "停止测速",
   cdn_custom_ip_set: "设置 CDN 节点",
   net_stats: "读取网络流量统计",
+  net_check: "测试网络连通性（七条链路）",
   net_stats_reset: "清零网络流量统计",
   net_cost: "查询网络计费状态",
   metered_guard_set: "设置节流模式",
@@ -1965,6 +1974,9 @@ export const api = {
 
   probeNetwork: () =>
     call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),
+
+  /** 设置页「网络测试」：七条链路各探一次（后端并行，最长约 10 秒） */
+  netCheck: () => call<NetCheckReport>("net_check", undefined, () => mockApi.netCheck()),
 
   /* ---- 在线更新 ---- */
   /** 查一次更新（频道 / 地址都按设置里的走） */

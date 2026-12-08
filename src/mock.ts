@@ -39,6 +39,8 @@ import type {
   ModEntry,
   ModList,
   ModMetaView,
+  NetCheckItem,
+  NetCheckReport,
   NetCost,
   NetKindStat,
   NetStats,
@@ -2807,6 +2809,89 @@ export const mockApi = {
       ok: true,
       latencyMs: 412,
       message: "Steam 接口可达（result=9，演示数据）",
+    };
+  },
+
+  /**
+   * 浏览器预览里的网络测试。
+   *
+   * 演示数据里固定留一条不通（CDN），好让失败样式也看得见；
+   * 其余按当前开关联动（没开 CDN 优选时 DoH 那条就该是「跳过」）。
+   */
+  async netCheck(): Promise<NetCheckReport> {
+    await delay(900);
+    const optimize = settings.downloadCdnOptimize;
+    const items: NetCheckItem[] = [
+      {
+        id: "steam-api",
+        label: "工坊接口",
+        target: "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+        state: "ok",
+        latencyMs: 412,
+        detail: "HTTP 200 · 物品查询可用",
+      },
+      {
+        id: "browse",
+        label: "工坊浏览列表",
+        target: "https://queryfile.l4d2game.workers.dev/query",
+        state: "ok",
+        latencyMs: 536,
+        detail: "HTTP 200 · 内置中转",
+      },
+      {
+        id: "page",
+        label: "工坊网页（标签 / 作者）",
+        target: "https://steamcommunity.com/sharedfiles/filedetails/?id=3727233094",
+        state: "slow",
+        latencyMs: 3821,
+        detail: "HTTP 200 · 页面可达",
+      },
+      {
+        id: "cdn",
+        label: "封面与 MOD 下载",
+        target: "https://cdn.steamusercontent.com/",
+        state: "fail",
+        latencyMs: 5002,
+        detail: "连接超时（timed out）",
+        hint: "地址不可达。这类失败换 IP 通常无效，换条出口更实际",
+      },
+      {
+        id: "doh",
+        label: "DNS 解析（DoH）",
+        target: "https://dns.alidns.com/resolve?name=cdn.steamusercontent.com&type=A",
+        state: optimize ? "warn" : "skip",
+        latencyMs: optimize ? 188 : 0,
+        detail: optimize
+          ? "HTTP 503 · 链路已通，是对方服务出错 · alidns（优选候选来源）"
+          : "未开启「CDN 节点优选」，下载走系统 DNS",
+        hint: optimize ? "链路是通的，是对方服务出错；隔一会儿再试" : undefined,
+      },
+      {
+        id: "servers",
+        label: "服务器列表",
+        target: "https://server.l4d2game.workers.dev/servers?region=0",
+        state: "ok",
+        latencyMs: 744,
+        detail: "HTTP 200 · 内置中转",
+      },
+      {
+        id: "update",
+        label: "在线更新",
+        target: "https://server.l4d2game.workers.dev/latest.json",
+        state: "ok",
+        latencyMs: 617,
+        detail: "HTTP 404 · 链路已通，但这个地址没内容 · 检查更新",
+      },
+    ];
+    const count = (states: string[]) => items.filter((i) => states.includes(i.state)).length;
+    return {
+      egress: settings.downloadViaProxy ? "代理 127.0.0.1:7890" : "直连",
+      proxy: settings.downloadViaProxy ? "127.0.0.1:7890" : null,
+      items,
+      passed: count(["ok", "slow", "warn"]),
+      failed: count(["fail"]),
+      skipped: count(["skip"]),
+      elapsedMs: 1263,
     };
   },
 

@@ -29,7 +29,8 @@ use crate::ua::USER_AGENT;
 
 /// L4D2 的 app id
 pub const APP_ID: &str = "550";
-const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
+pub(crate) const API_URL: &str =
+    "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 /// 带 key 的官方接口。返回字段和上面那个匿名接口不一样（`file_description` /
 /// `banned` 是布尔值 / 不给 `file_url`），由 [`official_details_json`] 归一化。
 const OFFICIAL_API_URL: &str =
@@ -42,8 +43,8 @@ const DETAILS_PER_CALL: usize = 100;
 /// 简介最多保留多少字。原来 1200 太短：长战役的安装说明、外链（GameMaps 版本之类）
 /// 都排在文末，直接被截掉——界面上明明有滚动条，没必要在数据层先砍一刀。
 const MAX_DESC_CHARS: usize = 4000;
-/// 探测连通性用的真实物品（L4D2 工坊，公开可见）
-const PROBE_ITEM_ID: &str = "3727233094";
+/// 探测连通性用的真实物品（L4D2 工坊，公开可见）。设置页的「网络测试」共用这一条。
+pub(crate) const PROBE_ITEM_ID: &str = "3727233094";
 /// 小于这个体积不值得分块（线程启动开销比省下的时间还大）
 const MIN_PARALLEL_SIZE: u64 = 3 * 1024 * 1024;
 

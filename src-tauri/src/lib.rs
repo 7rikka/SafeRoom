@@ -27,6 +27,7 @@ mod lists;
 mod logs;
 mod mods_meta;
 mod net_cost;
+mod netcheck;
 mod netstat;
 mod notify;
 mod one_verify;
@@ -507,6 +508,7 @@ pub fn run_with(initial: Option<String>) {
             commands::install_probe,
             commands::client_error,
             commands::network_probe,
+            commands::net_check,
             commands::deeplink_status,
             commands::deeplink_register,
             commands::deeplink_take,
