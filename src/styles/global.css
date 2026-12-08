@@ -246,6 +246,14 @@ select {
   box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
+/* Edge / WebView2 会给 type="password" 的输入框自动塞一个「显示密码」眼睛
+   （::-ms-reveal），页面自己再画一个就成了两只眼睛。把原生那个关掉。 */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear,
+input[type="password"]::-webkit-textfield-decoration-container {
+  display: none;
+}
+
 .chip {
   display: inline-flex;
   align-items: center;
