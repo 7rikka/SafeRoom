@@ -37,6 +37,20 @@ pub fn config_dir(app: &AppHandle) -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// 同上，但只靠标识符推算，不需要 `AppHandle`。
+///
+/// 有两处必须在拿到 `AppHandle` 之前就知道配置目录在哪：`prepare()`（定 WebView2 的
+/// profile 位置）和「初始化」（要在窗口出现之前把 profile 删掉）。两边都走这一个函数，
+/// 免得哪天 `app_config_dir()` 的口径变了，这里却还在按旧路径删东西。
+pub fn dir_for(identifier: &str) -> Option<PathBuf> {
+    if let Some(root) = root() {
+        let dir = root.join("data");
+        let _ = std::fs::create_dir_all(&dir);
+        return Some(dir);
+    }
+    std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join(identifier))
+}
+
 /// 把 WebView2 的用户数据目录指到 `webview` 子目录，必须在建窗口**之前**调。
 ///
 /// WebView2 一旦起来 profile 就定死了，之后改环境变量不生效，所以从 `run_with()`
@@ -57,14 +71,9 @@ pub fn prepare(identifier: &str) {
         return;
     }
 
-    let dir = match root() {
-        Some(root) => root.join("data").join("webview"),
-        None => {
-            let Some(base) = std::env::var_os("APPDATA").map(PathBuf::from) else {
-                return;
-            };
-            base.join(identifier).join("webview")
-        }
+    let dir = match dir_for(identifier) {
+        Some(dir) => dir.join("webview"),
+        None => return,
     };
 
     if std::fs::create_dir_all(&dir).is_ok() {

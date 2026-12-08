@@ -3066,4 +3066,9 @@ export const mockApi = {
     await delay(80);
     return settings;
   },
+
+  /** 浏览器演示模式没有进程可重启：什么都不做，让界面自己提示一句 */
+  async factoryReset(): Promise<void> {
+    await delay(600);
+  },
 };

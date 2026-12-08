@@ -25,6 +25,29 @@ pub fn settings_reload(state: State<'_, AppState>) -> AppResult<Settings> {
     state.reload_settings()
 }
 
+/// 初始化：删掉本机全部配置，然后重启到第一次打开的样子。
+///
+/// 真正动手删的是**下一个进程**（原因见 `reset` 模块的说明：旧进程还在写、WebView2 的
+/// profile 也还占着）。这里只做三件事：停掉在跑的下载、留标记、重启。
+///
+/// 删的范围只到「配置」为止：MOD 文件、库目录、游戏目录、更新包、崩溃日志一个都不碰。
+#[tauri::command]
+pub fn factory_reset(_app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let dir = state
+        .config_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .ok_or_else(|| AppError::other("找不到配置目录，初始化中止"))?;
+    // 进程马上要被换掉：让下载线程自己停下，比在半路被拦腰切断干净
+    let paused = state.downloads.pause_all();
+    if paused > 0 {
+        logs::info("reset", format!("初始化前先暂停了 {paused} 个下载"));
+    }
+    crate::reset::request(&dir)?;
+    logs::cmd("reset", "初始化：删除全部配置并重启");
+    crate::reset::relaunch()
+}
+
 /* ---------------- 界面偏好 ---------------- */
 
 /// 保存界面偏好（标签语言 / 标签来源 / 正文语言 / 服务器区域 / 服务器分页大小）。

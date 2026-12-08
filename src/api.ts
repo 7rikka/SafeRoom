@@ -1972,6 +1972,14 @@ export const api = {
   /** 重读磁盘上的 settings.json（导入备份后用） */
   settingsReload: () => call<Settings>("settings_reload", undefined, () => mockApi.settingsReload()),
 
+  /**
+   * 初始化：删掉本机全部配置，重启到第一次打开的样子。
+   *
+   * 不返回任何东西——命令发出去以后进程就开始重启，正常情况这里等不到 resolve。
+   */
+  factoryReset: () =>
+    call<void>("factory_reset", undefined, () => mockApi.factoryReset()),
+
   probeNetwork: () =>
     call<ProbeResult>("network_probe", undefined, () => mockApi.probeNetwork()),
 

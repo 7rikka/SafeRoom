@@ -1266,6 +1266,42 @@ async function onBundleDone() {
   await refreshLibraries();
   void refresh();
 }
+
+/* ---------- 初始化 ---------- */
+
+/** 已经在重启路上了：按钮置灰，别再点第二次 */
+const resetting = ref(false);
+
+/**
+ * 初始化：删掉本机全部配置，重启回到第一次打开的样子。
+ *
+ * 「MOD 文件不动」这句必须在弹窗正文里写出来——不说清楚，没人敢点第二个确认。
+ * 后端删完会让进程自己重启，所以 `await` 之后那几行只在浏览器演示模式里跑得到。
+ */
+async function onFactoryReset() {
+  const ok = await ask({
+    title: "初始化：删除全部配置并重启",
+    message:
+      "会删掉这台机器上这个程序的全部配置：设置、MOD 库列表、下载队列与历史、工坊收藏、" +
+      "作者昵称缓存、优选节点、流量统计，以及界面记住的主题、皮肤、字号与强调色。\n\n" +
+      "MOD 文件、库目录、游戏目录都不动，但正在下载和排队的任务会中断并清空。",
+    detail: "删完立即重启，回到第一次打开的样子，且无法撤销。想留底请先点「导出配置」。",
+    confirmText: "删除并重启",
+    danger: true,
+  });
+  if (!ok) return;
+  resetting.value = true;
+  try {
+    await api.factoryReset();
+    // 真实环境到不了这里（进程已经在重启）；演示模式才继续往下走
+    resetting.value = false;
+    if (!IS_TAURI) toast.info("浏览器演示模式：没有真的删除任何东西");
+  } catch (err) {
+    resetting.value = false;
+    toast.error(`初始化失败：${toMessage(err)}`);
+  }
+}
+
 /**
  * 迁移完成：库路径已经换了，这里要把库表与 MOD 列表都重新拉一遍。
  *
@@ -3520,6 +3556,22 @@ async function onSyncToSteam() {
               </div>
             </div>
           </div>
+
+          <!-- 初始化：删配置 + 重启，是整个程序里最重的一次操作，单列一块并留出红字警告 -->
+          <div class="reset-zone">
+            <div class="reset-text">
+              <strong>初始化</strong>
+              <p class="note">
+                删掉本机的全部配置，重启回到第一次打开的样子：设置、库列表、下载队列与历史、
+                工坊收藏、作者缓存、优选节点、流量统计，以及界面记住的主题、皮肤、字号。
+                导出的备份包和崩溃日志留着，<b>MOD 文件、库目录、游戏目录一个都不动</b>。
+              </p>
+            </div>
+            <button class="btn reset-btn" :disabled="resetting" @click="onFactoryReset">
+              <Icon name="refresh" :size="13" :class="{ spin: resetting }" />
+              {{ resetting ? "正在重启…" : "初始化" }}
+            </button>
+          </div>
         </div>
 
         <!-- 关于 -->
@@ -4293,6 +4345,51 @@ async function onSyncToSteam() {
 
 .link:hover {
   text-decoration: underline;
+}
+
+/* ---------- 初始化 ---------- */
+/* 和上面那排「文件现状」隔开：那不是同一种信息，而是整张卡里唯一会删东西的入口 */
+.reset-zone {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.reset-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.reset-text strong {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.reset-text .note {
+  margin: 4px 0 0;
+}
+
+.reset-text b {
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* 红色只描边不填底：它是「等你确认」的入口，不该比旁边的导出色块更响 */
+.reset-btn {
+  flex: none;
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+}
+
+.reset-btn:hover:not(:disabled) {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
 }
 
 .tip {

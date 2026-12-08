@@ -71,7 +71,8 @@ export type IconName =
   | "audio"
   | "map"
   | "model"
-  | "author";
+  | "author"
+  | "key";
 
 export const ICON_PATHS: Record<IconName, string> = {
   search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/>',
@@ -149,6 +150,8 @@ export const ICON_PATHS: Record<IconName, string> = {
     '<path d="M12 3 4.8 6v6.2c0 4.2 3 7.4 7.2 8.8 4.2-1.4 7.2-4.6 7.2-8.8V6z"/><path d="M8.8 12.2l2.2 2.2 4.2-4.4"/>',
   // 禁止标志：手动拉黑的专用图标，和「按规则屏蔽」的盾牌区分开
   ban: '<circle cx="12" cy="12" r="8.2"/><path d="M6.2 17.8 17.8 6.2"/>',
+  // 一把钥匙：钥匙孔 + 斜着的杆和两道齿。填 Key 的入口用它，比扳手直白
+  key: '<circle cx="8.6" cy="15.4" r="3.7"/><path d="M11.3 12.7 20 4"/><path d="M16.4 7.6l2.2 2.2"/><path d="M14 10l2.2 2.2"/>',
   // 密码框的显示/隐藏
   eye: '<path d="M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3.1"/>',
   "eye-off":

@@ -32,6 +32,7 @@ mod netstat;
 mod notify;
 mod one_verify;
 pub mod portable;
+mod reset;
 mod servers;
 mod settings;
 mod sha1;
@@ -50,6 +51,7 @@ mod window_chrome;
 mod workshop;
 
 pub use error::{AppError, AppResult};
+
 
 use state::AppState;
 use tauri::{Emitter, Manager};
@@ -103,7 +105,14 @@ pub fn run() {
 pub fn run_with(initial: Option<String>) {
     // WebView2 的 profile 目录必须在建窗口之前定下来（见 portable::prepare 的说明）
     let context = tauri::generate_context!();
-    portable::prepare(context.config().identifier.as_str());
+    let identifier = context.config().identifier.clone();
+    // 「初始化」之后的重启：上一轮只留了个标记，真正的删除安排在这里——
+    // 旧进程已经退出（单实例闸口确认过），WebView2 也还没起来，profile 删得动。
+    // 再往下走，AppState 读到的就是一份不存在的配置，等于第一次打开。
+    if let Some(dir) = portable::dir_for(&identifier) {
+        reset::apply_if_pending(&dir);
+    }
+    portable::prepare(&identifier);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -369,6 +378,7 @@ pub fn run_with(initial: Option<String>) {
             commands::config_bundle_inspect,
             commands::config_bundle_import,
             commands::settings_reload,
+            commands::factory_reset,
             commands::image_meta,
             commands::image_save,
             commands::image_fetch,
