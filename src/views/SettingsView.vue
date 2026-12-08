@@ -2669,7 +2669,7 @@ async function onSyncToSteam() {
             <p v-if="netCheckError" class="note bad-text">{{ netCheckError }}</p>
           </div>
 
-          <ul v-if="netReport" class="net-list">
+          <ul v-if="netReport" class="net-list net-check">
             <li v-for="item in netReport.items" :key="item.id" class="net-row" :class="item.state">
               <span class="net-dot" aria-hidden="true" />
               <div class="net-body">
@@ -3208,7 +3208,7 @@ async function onSyncToSteam() {
               <span>{{ netTotalRequests }} 次请求</span>
             </div>
 
-            <ul class="net-list">
+            <ul class="net-list net-bars">
               <li v-for="it in netItems" :key="it.kind">
                 <span class="name" :title="it.hint">{{ it.label }}</span>
                 <span class="bar"><i :style="{ width: `${it.percent}%` }" /></span>
@@ -4628,10 +4628,17 @@ code.mono {
   color: var(--danger-text);
 }
 
+/*
+ * 两个列表都叫 .net-list：网络测试那七行一条条带下边框，流量统计是「柱子」。
+ * 只有前者需要顶上那条线——放在 .net-check 上，别让流量统计白捡一道横线。
+ */
 .net-list {
   list-style: none;
   margin: 0;
   padding: 0;
+}
+
+.net-check {
   border-top: 1px solid var(--line-soft);
 }
 
@@ -5430,16 +5437,20 @@ code.mono {
   color: var(--text-2);
 }
 
-.net-list {
-  margin: 8px 0 0;
-  padding: 0;
-  list-style: none;
+/*
+ * 总计与分类之间留一条分隔线：线上 10px、线下 12px。
+ * 原来线贴着第一根柱子（8px），看着像柱子压着线。
+ */
+.net-bars {
+  margin: 10px 0 0;
+  padding: 12px 0 0;
+  border-top: 1px solid var(--line-soft);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.net-list li {
+.net-bars li {
   display: grid;
   grid-template-columns: 92px 1fr 78px 52px;
   align-items: center;
@@ -5448,18 +5459,18 @@ code.mono {
   color: var(--text-2);
 }
 
-.net-list .name {
+.net-bars .name {
   color: var(--text);
 }
 
-.net-list .bar {
+.net-bars .bar {
   height: 6px;
   border-radius: 999px;
   background: var(--border);
   overflow: hidden;
 }
 
-.net-list .bar i {
+.net-bars .bar i {
   display: block;
   height: 100%;
   border-radius: 999px;
@@ -5467,13 +5478,13 @@ code.mono {
   transition: width 0.3s ease;
 }
 
-.net-list .val {
+.net-bars .val {
   text-align: right;
   color: var(--text);
   font-variant-numeric: tabular-nums;
 }
 
-.net-list .req {
+.net-bars .req {
   text-align: right;
   font-size: 11.5px;
   color: var(--text-3, var(--text-2));
