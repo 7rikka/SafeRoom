@@ -24,6 +24,7 @@ import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
 import { initCoverFit, useCoverFit } from "./useCoverFit";
 import { chooseInstallMode } from "./useInstallModeChoice";
+import { vpkVersionBase, vpkVersionNo } from "@/utils";
 
 /**
  * 全局状态：库列表 + 当前库的 mod 列表。
@@ -146,8 +147,31 @@ const activeLibrary = computed<Library | null>(
 /** 现在当前库只可能是自建库，这里恒为 false。留着是给还没收干净的组件兜底用的 */
 const isGameLibrary = computed(() => activeLibrary.value?.kind === "game");
 
-const enabledCount = computed(() => mods.value.filter((m) => m.enabled).length);
-const disabledCount = computed(() => mods.value.length - enabledCount.value);
+/**
+ * 「库里这一条」的清单：留档的旧版不算。
+ *
+ * 更新工坊 MOD 时旧文件会改名成 `<id>_v1.vpk` 留在磁盘上（新版出问题时能回退），
+ * 但它不是第二个 MOD——列表里并排两行、标题和封面一模一样、只差体积，看着就像
+ * 重复入库了。所以凡是「带 `_vN` 后缀、且同基名下还有当前版本」的那份，只留在
+ * 详情抽屉的「多版本」区块里，不进列表、不进计数。
+ *
+ * 两种情况照旧算一条：库里只有旧版（当前版本被手动删了），或者同名但不同目录
+ * 的两份拷贝（安装到游戏留下的硬链接、导入残留）——那是同一份内容，不是版本。
+ */
+const libraryMods = computed<ModEntry[]>(() => {
+  const currentBases = new Set<string>();
+  for (const m of mods.value) {
+    if (vpkVersionNo(m.fileName) === null) currentBases.add(vpkVersionBase(m.fileName));
+  }
+  if (!currentBases.size) return mods.value;
+  return mods.value.filter((m) => {
+    const no = vpkVersionNo(m.fileName);
+    return no === null || !currentBases.has(vpkVersionBase(m.fileName));
+  });
+});
+
+const enabledCount = computed(() => libraryMods.value.filter((m) => m.enabled).length);
+const disabledCount = computed(() => libraryMods.value.length - enabledCount.value);
 const totalSize = computed(() => mods.value.reduce((sum, m) => sum + m.sizeBytes, 0));
 const hasGame = computed(() => !!location.value);
 
@@ -196,7 +220,7 @@ const visibleMods = computed<ModEntry[]>(() => {
   const q = query.value.trim().toLowerCase();
   const picked = tagFilter.value;
 
-  const filtered = mods.value.filter((m) => {
+  const filtered = libraryMods.value.filter((m) => {
     if (filter.value === "enabled" && !m.enabled) return false;
     if (filter.value === "disabled" && m.enabled) return false;
     if (picked.length && !picked.some((tag) => activeTags(m).includes(tag))) return false;
@@ -1748,6 +1772,7 @@ export function useLibrary() {
   return {
     // state
     mods,
+    libraryMods,
     visibleMods,
     location,
     settings: settingsRef,

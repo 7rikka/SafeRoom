@@ -16,7 +16,7 @@ defineEmits<{
   (e: "create-library"): void;
 }>();
 
-const { mods, activeLibrary } = useLibrary();
+const { libraryMods, activeLibrary } = useLibrary();
 /** 只为了版本号后缀：beta 频道显示 `x.y.z-beta` */
 const { theme, themes, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
@@ -63,7 +63,8 @@ function navTitle(key: ViewKey, label: string): string | undefined {
   return n ? `${label} · ${n}` : label;
 }
 
-const total = computed(() => mods.value.length);
+// 留档的旧版（`<id>_v1.vpk`）不算一条：侧栏这个数字得和列表里能数出来的行数一致
+const total = computed(() => libraryMods.value.length);
 const libraryLabel = computed(() => activeLibrary.value?.name ?? "还没有 MOD 库");
 const libraryHint = computed(() => {
   const lib = activeLibrary.value;

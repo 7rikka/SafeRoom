@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { CSSProperties } from "vue";
-import { api, toMessage } from "@/api";
+import { listen } from "@tauri-apps/api/event";
+import { api, IS_TAURI, toMessage } from "@/api";
 import ContextMenu from "@/components/ContextMenu.vue";
 import Icon from "@/components/Icon.vue";
 import ModCard from "@/components/ModCard.vue";
@@ -36,6 +37,7 @@ const hud = useVerifyOne();
 
 const {
   mods,
+  libraryMods,
   visibleMods,
   query,
   filter,
@@ -441,8 +443,8 @@ const selectionGrouped = computed(() => groupedIn(selected.value) > 0);
 /** 批量开关的作用范围：勾中了就只动这批，没勾就动整个库 */
 const bulkTargets = computed(() =>
   selected.value.length
-    ? mods.value.filter((m) => selected.value.includes(m.fileName))
-    : mods.value,
+    ? libraryMods.value.filter((m) => selected.value.includes(m.fileName))
+    : libraryMods.value,
 );
 const bulkEnabledCount = computed(() => bulkTargets.value.filter((m) => m.enabled).length);
 const bulkDisabledCount = computed(() => bulkTargets.value.length - bulkEnabledCount.value);
@@ -511,6 +513,27 @@ const updates = ref<ModUpdate[]>([]);
 const updatesScope = ref("");
 /** 正在提交更新的文件名（按钮转圈，也防重复点） */
 const updatingMods = ref<string[]>([]);
+/** 检查更新进度：后端每查完一个工坊 MOD 报一次（`mods://updates-progress`） */
+const updatesProgress = ref<{ done: number; total: number } | null>(null);
+
+// 整库几十个工坊 MOD 要打几十次 Steam 接口，串行起来半分钟。没有进度条时
+// 界面只有按钮从「检查更新」变成「检查中…」，看不出是在走还是卡住了。
+onMounted(() => {
+  if (!IS_TAURI) return;
+  void listen<{ done: number; total: number }>("mods://updates-progress", (event) => {
+    const { done, total } = event.payload;
+    // 走到头就收掉：结果弹窗自己会说结论，留着条子只会挡住下面那行
+    updatesProgress.value = total > 0 && done >= total ? null : { done, total };
+  }).catch(() => {
+    /* 事件通道不可用不影响检查本身 */
+  });
+});
+
+const updatesPercent = computed(() => {
+  const progress = updatesProgress.value;
+  if (!progress || progress.total <= 0) return 0;
+  return Math.min(100, Math.round((progress.done / progress.total) * 100));
+});
 
 /**
  * 检查更新：列表里勾了 MOD 就只查勾中的那几个，没勾才查整库。
@@ -523,6 +546,7 @@ async function checkUpdates() {
   const picked = selected.value.length ? [...selected.value] : null;
   updatesScope.value = picked ? `选中的 ${picked.length} 个 MOD` : "整个库";
   checkingUpdates.value = true;
+  updatesProgress.value = null;
   try {
     updates.value = await api.checkUpdates(activeLibrary.value?.id, picked);
     showUpdates.value = true;
@@ -539,6 +563,7 @@ async function checkUpdates() {
     toast.error(String((err as Error)?.message ?? err));
   } finally {
     checkingUpdates.value = false;
+    updatesProgress.value = null;
   }
 }
 
@@ -975,7 +1000,7 @@ function dragNamesOf(mod: ModEntry): string[] {
 }
 
 const filters = computed(() => [
-  { key: "all" as FilterKey, label: "全部", count: mods.value.length },
+  { key: "all" as FilterKey, label: "全部", count: libraryMods.value.length },
   { key: "enabled" as FilterKey, label: "已启用", count: enabledCount.value },
   { key: "disabled" as FilterKey, label: "已禁用", count: disabledCount.value },
 ]);
@@ -1040,7 +1065,12 @@ const summary = computed(() => {
       ? `正在扫描 ${progress.done} / ${progress.total}…`
       : "正在扫描库目录…";
   }
-  const parts = [`共 ${mods.value.length} 个 Mod`, `占用 ${formatBytes(totalSize.value)}`];
+  // 检查更新：查的是一个个工坊条目，数字比百分比直观（「8 / 12」）
+  const check = updatesProgress.value;
+  if (checkingUpdates.value && check) {
+    return `正在检查更新 ${check.done} / ${check.total}…`;
+  }
+  const parts = [`共 ${libraryMods.value.length} 个 Mod`, `占用 ${formatBytes(totalSize.value)}`];
   if (lastScan.value) {
     parts.push(`扫描耗时 ${lastScan.value.elapsedMs} ms`);
   }
@@ -1440,6 +1470,19 @@ function openBatchDelete(event: MouseEvent) {
       </div>
     </div>
 
+    <!-- 检查更新：整库一轮要打几十次 Steam 接口，和上面两条共用同一条悬空细条 -->
+    <div v-if="checkingUpdates && updatesProgress" class="scan-slot">
+      <div
+        class="scan-bar"
+        role="progressbar"
+        :aria-valuenow="updatesPercent"
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <i class="scan-bar-fill" :style="{ width: `${updatesPercent}%` }" />
+      </div>
+    </div>
+
     <!-- 一个库都没有 -->
     <div v-if="!activeLibrary" class="empty big card fade-up">
       <div class="empty-mark"><Icon name="layers" :size="30" /></div>
@@ -1526,7 +1569,13 @@ function openBatchDelete(event: MouseEvent) {
           @click="checkUpdates()"
         >
           <Icon name="update" :size="13" />
-          {{ checkingUpdates ? "检查中…" : "检查更新" }}
+          {{
+            checkingUpdates
+              ? updatesProgress
+                ? `检查中 ${updatesProgress.done}/${updatesProgress.total}`
+                : "检查中…"
+              : "检查更新"
+          }}
         </button>
 
         <button
@@ -1586,7 +1635,7 @@ function openBatchDelete(event: MouseEvent) {
           :title="
             selected.length
               ? `启用勾中的 ${selected.length} 个 MOD`
-              : `启用库内全部 ${mods.length} 个 MOD（当前已启用 ${enabledCount} 个）`
+              : `启用库内全部 ${libraryMods.length} 个 MOD（当前已启用 ${enabledCount} 个）`
           "
           @click="setBulkEnabled(true)"
         >
@@ -1600,7 +1649,7 @@ function openBatchDelete(event: MouseEvent) {
           :title="
             selected.length
               ? `禁用勾中的 ${selected.length} 个 MOD`
-              : `禁用库内全部 ${mods.length} 个 MOD（当前已禁用 ${disabledCount} 个）`
+              : `禁用库内全部 ${libraryMods.length} 个 MOD（当前已禁用 ${disabledCount} 个）`
           "
           @click="setBulkEnabled(false)"
         >
@@ -1608,23 +1657,23 @@ function openBatchDelete(event: MouseEvent) {
           {{ selected.length ? "禁用选中" : "全部禁用" }}
         </button>
 
-        <!-- 显示方式单独占一行：留在按钮流里会和「全部禁用」挤在同一行末尾，
-             换个窗口宽度又掉到下一行，位置飘。flex-basis 100% 让它稳定成第二行。 -->
-        <div class="view-row">
-          <div class="view-switch" role="group" aria-label="显示方式">
-            <button
-              v-for="mode in viewModes"
-              :key="mode.key"
-              class="view-btn"
-              :class="{ active: viewMode === mode.key }"
-              :data-tip="`${mode.label} · ${mode.hint}`"
-              :aria-label="`${mode.label}：${mode.hint}`"
-              :aria-pressed="viewMode === mode.key"
-              @click="setViewMode(mode.key)"
-            >
-              <Icon :name="mode.icon" :size="15" />
-            </button>
-          </div>
+        <!-- 显示方式接着按钮流走，靠 margin-left:auto 顶到这一行的右端。
+             以前给它 flex-basis:100% 单独占一行，确实稳，但那一行除了它整片是空的，
+             看着像和上面那排按钮「分家」了。窗口最窄 1100px 时它也塞得下，
+             只有极端窄的情况才会自己换行。 -->
+        <div class="view-switch" role="group" aria-label="显示方式">
+          <button
+            v-for="mode in viewModes"
+            :key="mode.key"
+            class="view-btn"
+            :class="{ active: viewMode === mode.key }"
+            :data-tip="`${mode.label} · ${mode.hint}`"
+            :aria-label="`${mode.label}：${mode.hint}`"
+            :aria-pressed="viewMode === mode.key"
+            @click="setViewMode(mode.key)"
+          >
+            <Icon :name="mode.icon" :size="15" />
+          </button>
         </div>
       </div>
 
@@ -2154,14 +2203,8 @@ function openBatchDelete(event: MouseEvent) {
   border-color: var(--danger-text);
 }
 
-/* 显示方式一行：flex-basis 100% 强制换行，右对齐，和上面那排按钮留 2px */
-.view-row {
-  display: flex;
-  justify-content: flex-end;
-  flex: 1 0 100%;
-  margin: 2px 0 0;
-}
-
+/* 显示方式：留在按钮流里，auto 外边距把它顶到当前行最右端，
+   和「全部禁用」并排；把它放大到 100% 单独占行会留一整片空白。 */
 .view-switch {
   display: flex;
   gap: 2px;
@@ -2170,6 +2213,8 @@ function openBatchDelete(event: MouseEvent) {
   border: 1px solid var(--border);
   border-radius: 9px;
   flex: 0 0 auto;
+  margin-left: auto;
+  align-self: center;
 }
 
 .view-btn {

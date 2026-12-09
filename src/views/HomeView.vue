@@ -14,7 +14,7 @@ const {
   modLibraries,
   activeId,
   activeLibrary,
-  mods,
+  libraryMods,
   enabledCount,
   totalSize,
   location,
@@ -66,7 +66,9 @@ const gameReady = computed(() => !!location.value);
 /** 目前只允许一个自建库。游戏库不在这里 —— 它不是工作库 */
 const canCreate = computed(() => modLibraries.value.length === 0);
 const enabledPercent = computed(() =>
-  mods.value.length === 0 ? 0 : Math.round((enabledCount.value / mods.value.length) * 100),
+  libraryMods.value.length === 0
+    ? 0
+    : Math.round((enabledCount.value / libraryMods.value.length) * 100),
 );
 const lastScanLabel = computed(() => {
   if (scanning.value) return "扫描中…";
@@ -135,12 +137,12 @@ const lastScanLabel = computed(() => {
         </div>
         <div class="stat">
           <span class="stat-label">当前库 MOD</span>
-          <strong class="stat-value">{{ mods.length }}</strong>
+          <strong class="stat-value">{{ libraryMods.length }}</strong>
         </div>
         <div class="stat">
           <span class="stat-label">已启用</span>
           <strong class="stat-value">
-            {{ enabledCount }}<i>/{{ mods.length }}</i>
+            {{ enabledCount }}<i>/{{ libraryMods.length }}</i>
           </strong>
           <div class="bar"><div class="bar-fill" :style="{ width: `${enabledPercent}%` }" /></div>
         </div>

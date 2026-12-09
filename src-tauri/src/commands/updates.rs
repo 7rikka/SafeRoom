@@ -39,6 +39,16 @@ struct UpdateTarget {
     known: Option<u64>,
 }
 
+/// 检查更新的进度事件（`mods://updates-progress`）。
+///
+/// 前端只留最新一条，画一条和扫描/启用共用样式的细进度条；发失败也不影响检查本身。
+fn emit_check_progress(app: &AppHandle, done: usize, total: usize) {
+    let _ = app.emit(
+        "mods://updates-progress",
+        serde_json::json!({ "done": done, "total": total }),
+    );
+}
+
 /// 检查库里工坊来源的 MOD 有没有新版。
 ///
 /// 判据是工坊的 `time_updated` 比本地记的那份新。**不用 sha1 比**：要拿远端
@@ -52,6 +62,7 @@ struct UpdateTarget {
 /// 都拿去问一遍 Steam，是白等半分钟外加给自己刷限流。
 #[tauri::command]
 pub async fn mods_check_updates(
+    app: AppHandle,
     state: State<'_, AppState>,
     library_id: Option<String>,
     // 只查这几个文件（列表里勾中的 MOD）；`None` = 整个库
@@ -96,12 +107,21 @@ pub async fn mods_check_updates(
 
     // 接口一物品一次请求，串行几十个要半分钟。分几条线程各跑一段，
     // 每条内部仍是串行——Steam 那边也不喜欢一次涌上来几十个请求。
+    //
+    // 每个 MOD 都要往 Steam 打一次请求，整库一轮是十几秒到半分钟，只把按钮
+    // 改成「检查中…」看不出还剩多少，所以每查完一个就报一次进度。
+    let total = targets.len();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    emit_check_progress(&app, 0, total);
+
     const WORKERS: usize = 6;
     let chunk = targets.len().div_ceil(WORKERS).max(1);
     let mut handles = Vec::new();
     for part in targets.chunks(chunk) {
         let part = part.to_vec();
         let settings = settings.clone();
+        let app = app.clone();
+        let done = done.clone();
         handles.push(std::thread::spawn(move || {
             let mut out = Vec::with_capacity(part.len());
             for target in part {
@@ -140,6 +160,9 @@ pub async fn mods_check_updates(
                     },
                 };
                 out.push(row);
+                // 失败的那条也算查完：进度条要走到头，别停在 5/6 让人以为卡住
+                let finished = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                emit_check_progress(&app, finished, total);
             }
             out
         }));

@@ -47,6 +47,8 @@ const {
   analyze,
   noteAuthor,
   sha1Of,
+  toggle,
+  isBusy,
 } = useLibrary();
 
 const toast = useToast();
@@ -977,6 +979,19 @@ watch(
                     {{ shortDate(item.modifiedAt) }}
                   </span>
                   <button
+                    class="ver-toggle"
+                    :class="{ on: item.enabled }"
+                    :disabled="isBusy(item.fileName)"
+                    :title="
+                      item.enabled
+                        ? '禁用这一份（关掉它就不会再被游戏加载）'
+                        : '启用这一份：回退到旧版时点这里，并记得把当前版本关掉'
+                    "
+                    @click="toggle(item)"
+                  >
+                    {{ isBusy(item.fileName) ? "…" : item.enabled ? "已启用" : "启用" }}
+                  </button>
+                  <button
                     class="ver-sha mono"
                     :title="item.sha1 ? `点击复制完整 sha1\n${item.sha1}` : '点击计算 sha1'"
                     @click="copySha1(item)"
@@ -988,9 +1003,10 @@ watch(
 
               <p class="ver-note">
                 <Icon name="info" :size="12" />
-                只有最新那份参与加载；旧版改名成
+                列表里只留当前版本这一行，旧版改名成
                 <span class="mono">&lt;id&gt;_v1.vpk</span>
-                留在库里，回退时把它改回原名即可。
+                存在库里。回退：在这里启用旧版、顺手把当前版本关掉——两份同时启用，
+                游戏里会各加载一次。
               </p>
             </section>
 
@@ -1892,10 +1908,10 @@ dd {
   list-style: none;
 }
 
-/* 一行五格：标签 / 文件名 / 体积 / 时间 / sha1 */
+/* 一行六格：标签 / 文件名 / 体积 / 时间 / 启用 / sha1 */
 .ver {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 50px 62px 80px;
+  grid-template-columns: 32px minmax(0, 1fr) 50px 58px 46px 74px;
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
@@ -1966,6 +1982,36 @@ dd {
   color: var(--accent-text);
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+
+/* 版本行里的启用开关：和 sha1 同款胶囊，启用态用主色，让人一眼看出哪份在用 */
+.ver-toggle {
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel-2);
+  color: var(--text-3);
+  font-size: 10.5px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.ver-toggle:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent-line);
+}
+
+.ver-toggle.on {
+  color: var(--accent-text);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.ver-toggle:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 /* ---------- 地图信息：战役 → 建图代码 → 模式 → 关卡表 ---------- */
