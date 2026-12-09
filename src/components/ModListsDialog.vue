@@ -1645,8 +1645,25 @@ onUnmounted(() => {
                 <div v-else-if="!visibleRows.length" class="pane-empty">
                   没有符合标签筛选的条目。
                 </div>
-                <!-- TransitionGroup 负责「换位动画」：调顺序时两行是滑过去，不是瞬移 -->
-                <TransitionGroup v-else name="rows" tag="ul" class="items">
+                <!--
+                  换清单：`:key` 绑清单 id，整块 ul 重建。
+
+                  不绑的话是这个下场——两份清单共享大半 MOD，key 相同的行被 Vue 认成
+                  「同一行挪了位置」，几十行一起 FLIP 滑过去；不在新清单里的行又走
+                  `row-collapse` 原地收高 0.18s，而收的过程中**还占着高度**。于是旧行和
+                  新行同屏两百毫秒（实测 119 行并存），滑的、收的、新进来的叠成一锅粥。
+
+                  绑了 key，旧 ul 整体卸载（子元素不会走 leave 过渡，实测过），新 ul 直接
+                  换上，顺带把滚动位置归零，换清单从第一行看起。调顺序不受影响：key 没变，
+                  组还是同一个组，FLIP 照旧。
+                -->
+                <TransitionGroup
+                  v-else
+                  :key="selectedId ?? ''"
+                  name="rows"
+                  tag="ul"
+                  class="items"
+                >
                   <!--
                     头行和（展开后的）合集成员是同一个 `li` 的两种长相，不是两个元素：
                     TransitionGroup 要求每个直接子元素有唯一 key，嵌套/并列两种标签容易
