@@ -1,14 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useToast } from "@/composables/useToast";
 import type { ServerDetail } from "@/types";
-import { copyText, formatDuration } from "@/utils";
+import { copyText } from "@/utils";
 
 const props = defineProps<{
   detail: ServerDetail | null;
   loading: boolean;
   favorite: boolean;
+  /** 查询失败的原因（A2S 超时/被拒不回包都很常见），有它就留着抽屉说明情况 */
+  error?: string | null;
+  /** 正在查/查失败的地址：详情还没回来时标题栏得有个东西显示 */
+  addr?: string;
 }>();
 
 const emit = defineEmits<{
@@ -34,10 +38,114 @@ const pingClass = computed(() => {
   return "ok";
 });
 
+/**
+ * 按在线时长倒序：待得最久的排最上面。
+ *
+ * 同一秒的按名字排一下，不然每次重查（服务器返回顺序不稳定）两人的位置会互换。
+ */
 const sortedPlayers = computed(() => {
   const list = props.detail?.players ?? [];
-  return [...list].sort((a, b) => b.score - a.score);
+  return [...list].sort(
+    (a, b) => b.duration - a.duration || a.name.localeCompare(b.name),
+  );
 });
+
+/**
+ * 在线时长要自己走秒。
+ *
+ * A2S 给的是「查询那一刻」的秒数，界面停在那儿不动，看着像卡住了——尤其是
+ * 盯着某个人等它进服/掉线的时候。这里记下详情到达的时刻，之后每秒本地往上加。
+ *
+ * 只做本地推算，不为了这一列去重查服务器：A2S 一次查询要等 1.8s 超时窗口，
+ * 每秒打一遍既慢又吵。下次刷新（或点「刷新」）会用服务器返回的真值重新校准，
+ * 所以长时间开着窗口的误差不会累积。
+ */
+const anchor = ref(Date.now());
+const now = ref(Date.now());
+let ticker: ReturnType<typeof setInterval> | null = null;
+
+function stopTicker() {
+  if (ticker !== null) {
+    clearInterval(ticker);
+    ticker = null;
+  }
+}
+
+watch(
+  () => props.detail,
+  (next) => {
+    stopTicker();
+    anchor.value = Date.now();
+    now.value = anchor.value;
+    if (!next) return;
+    ticker = setInterval(() => {
+      now.value = Date.now();
+    }, 1000);
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(stopTicker);
+
+/**
+ * 查询已经等了多少秒。
+ *
+ * A2S 要依次问 info / players / rules，每步 1.8s 超时，最坏能拖到 5 秒多。
+ * 只放一句「正在查询」的话，等两秒就像卡住了；带上秒数，用户至少知道它还在动。
+ */
+const waited = ref(0);
+let waitTimer: ReturnType<typeof setInterval> | null = null;
+
+function stopWaitTimer() {
+  if (waitTimer !== null) {
+    clearInterval(waitTimer);
+    waitTimer = null;
+  }
+}
+
+watch(
+  () => props.loading,
+  (busy) => {
+    stopWaitTimer();
+    waited.value = 0;
+    if (!busy) return;
+    const started = Date.now();
+    waitTimer = setInterval(() => {
+      waited.value = Date.now() - started;
+    }, 200);
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(stopWaitTimer);
+
+const waitedText = computed(() => `${(waited.value / 1000).toFixed(1)} 秒`);
+/** 等过 3 秒基本就是在等超时了，给一句解释免得以为卡死 */
+const slowHint = computed(() => waited.value > 3000);
+
+/** 玩家列表里的在线秒数 + 详情到达后走过的秒数 */
+function liveSeconds(seconds: number): number {
+  return (seconds || 0) + (now.value - anchor.value) / 1000;
+}
+
+/**
+ * 在线时长写成「x小时x分x秒」。
+ *
+ * 不用 utils 里的 `formatDuration`：那个是给下载进度条用的紧凑写法（`2h08m`），
+ * 贴在 ETA 后面一行，讲究短；这里是独立表格列，中文字面更好认。
+ * 不足一小时省掉「0小时」，不足一分钟只写秒——表格里不摆没意义的零。
+ */
+function formatOnline(seconds: number): string {
+  const total = Math.max(0, Math.round(seconds || 0));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}小时${String(m).padStart(2, "0")}分${String(s).padStart(2, "0")}秒`;
+  }
+  if (m > 0) return `${m}分${String(s).padStart(2, "0")}秒`;
+  return `${s}秒`;
+}
 
 /* ---------- 服务器 cvar ---------- */
 
@@ -127,8 +235,9 @@ const featuredRules = computed(() => {
     const hit = rules.find((r) => r.key === key);
     // 很多插件服用自己的 cvar 名（a4d_* / l4d2_*），这里只显示真的有的，空值也不占行
     if (!hit || !hit.value.trim()) return null;
-    return { label, key, value: friendlyValue(key, hit.value) };
-  }).filter((x): x is { label: string; key: string; value: string } => !!x);
+    // raw 留给「点击复制」：界面上的 value 是翻过的人话（「战役」），抄进 cfg 要用原值
+    return { label, key, value: friendlyValue(key, hit.value), raw: hit.value };
+  }).filter((x): x is { label: string; key: string; value: string; raw: string } => !!x);
 });
 
 const restRules = computed(() => {
@@ -146,25 +255,98 @@ async function copyAddr() {
   if (await copyText(addr)) toast.success(`已复制服务器地址 ${addr}`);
   else toast.error("复制失败：窗口没有剪贴板权限，可以手动选中地址复制");
 }
+
+/**
+ * 点一行 cvar，复制「命令 + 值」。
+ *
+ * 拼的是原始值，不是界面翻过的人话（`mp_gamemode` 要 `coop`，不是「战役」）——
+ * 抄进控制台或写成 cfg 都直接能用。值里带空格的（`hostname`、`sv_tags`）要加引号，
+ * 否则贴进 cfg 只会剩下第一个词。
+ */
+async function copyRule(key: string, value: string) {
+  const text = /\s/.test(value) ? `${key} "${value}"` : `${key} ${value}`;
+  if (await copyText(text)) toast.success(`已复制 ${text}`);
+  else toast.error("复制失败：窗口没有剪贴板权限，可以选中文字手动复制");
+}
 </script>
 
 <template>
-  <div v-if="detail || loading" class="mask" @click="emit('close')" />
+  <div v-if="detail || loading || error" class="mask" @click="emit('close')" />
   <transition name="slide">
-    <aside v-if="detail || loading" class="drawer" role="dialog">
+    <aside v-if="detail || loading || error" class="drawer" role="dialog">
       <header class="head">
         <div class="title">
           <Icon name="servers" :size="15" />
-          <strong>{{ info?.name || "读取中…" }}</strong>
+          <strong>{{ info?.name || props.addr || (loading ? "读取中…" : "查询失败") }}</strong>
         </div>
         <button class="icon-btn" title="关闭" @click="emit('close')">
           <Icon name="x" :size="15" />
         </button>
       </header>
 
-      <div v-if="loading" class="loading">
-        <Icon name="refresh" :size="18" class="spin" />
-        <span>正在查询服务器与玩家…</span>
+      <!-- 骨架按真实布局摆：地址、三个数字、标签、玩家表。
+           这样详情回来时不跳版，等的时候也不是一片空白 -->
+      <div v-if="loading" class="body loading-body">
+        <div class="addr-line">
+          <span class="skeleton sk-addr" />
+        </div>
+
+        <div class="stats">
+          <div v-for="label in ['人数', '延迟', '地图']" :key="label" class="stat">
+            <span class="skeleton sk-stat" :class="{ wide: label === '地图' }" />
+            <span>{{ label }}</span>
+          </div>
+        </div>
+
+        <div class="chips">
+          <span v-for="w in [62, 48, 56]" :key="w" class="skeleton sk-chip" :style="{ width: `${w}px` }" />
+        </div>
+
+        <!-- 类型 / 系统 / 游戏模式是 A2S 常规字段，真实内容里基本都会出现，先占住位置，
+             否则详情回来时下面整块会被往下顶七八十像素 -->
+        <div v-for="k in ['类型', '系统', '游戏模式']" :key="k" class="field-line">
+          <span class="k">{{ k }}</span>
+          <span class="skeleton sk-field" :style="{ width: k === '游戏模式' ? '132px' : '92px' }" />
+        </div>
+
+        <h3 class="sec">
+          服内玩家
+          <span class="count">—</span>
+        </h3>
+
+        <!-- 三行：L4D2 服平日也就 2~4 人，行数取中位，回来时空态／真表的高度差最小 -->
+        <div class="players">
+          <div class="p-head">
+            <span>#</span>
+            <span>玩家名</span>
+            <span class="num">在线时长</span>
+          </div>
+          <div v-for="k in 3" :key="k" class="p-row">
+            <span class="slot">{{ k }}</span>
+            <span class="skeleton sk-name" :style="{ width: `${42 + ((k * 29) % 52)}%` }" />
+            <span class="skeleton sk-time" />
+          </div>
+        </div>
+
+        <p class="wait-line">
+          <Icon name="refresh" :size="13" class="spin" />
+          <span>正在查询服务器与玩家 · 已等 {{ waitedText }}</span>
+        </p>
+        <p v-if="slowHint" class="wait-hint">
+          服务器回得慢，还在等 A2S 回包。带插件 / 反作弊的服有时会直接不理这类查询，
+          再等几秒没结果就点右上角关掉。
+        </p>
+      </div>
+
+      <!-- 查询失败也留在抽屉里：A2S 不稳，抽屉一关就只剩一句 toast 飘过，
+           用户既看不完原因，也没地方重试 -->
+      <div v-else-if="error" class="failed">
+        <Icon name="alert" :size="18" />
+        <p>{{ error }}</p>
+        <button class="btn btn-ghost btn-sm" @click="emit('refresh')">
+          <Icon name="refresh" :size="13" /> 重新查询
+        </button>
+        <span class="faint">服务器可能没开、端口不对，或拒绝了 A2S 查询</span>
       </div>
 
       <div v-else-if="detail" class="body">
@@ -187,7 +369,7 @@ async function copyAddr() {
             <span>延迟</span>
           </div>
           <div class="stat">
-            <strong class="map">{{ detail.info.map || "—" }}</strong>
+            <strong class="map" :title="detail.info.map || undefined">{{ detail.info.map || "—" }}</strong>
             <span>地图</span>
           </div>
         </div>
@@ -234,15 +416,15 @@ async function copyAddr() {
         <div v-if="sortedPlayers.length" class="players">
           <div class="p-head">
             <span title="列表顺序；服务器通常不返回真实槽位">#</span>
-            <span>玩家</span>
-            <span class="num">击杀</span>
-            <span class="num">在线</span>
+            <span>玩家名</span>
+            <span class="num" title="按查询那一刻的秒数每秒走动；点「刷新」会按服务器返回的真值校准"
+              >在线时长</span
+            >
           </div>
           <div v-for="(p, i) in sortedPlayers" :key="`${p.index}-${i}`" class="p-row">
             <span class="slot">{{ i + 1 }}</span>
             <span class="p-name">{{ p.name || "（无名）" }}</span>
-            <span class="num">{{ p.score }}</span>
-            <span class="num">{{ formatDuration(p.duration) }}</span>
+            <span class="num">{{ formatOnline(liveSeconds(p.duration)) }}</span>
           </div>
         </div>
 
@@ -262,7 +444,13 @@ async function copyAddr() {
         </p>
 
         <div v-if="featuredRules.length" class="kv-table">
-          <div v-for="row in featuredRules" :key="row.key" class="kv-row">
+          <div
+            v-for="row in featuredRules"
+            :key="row.key"
+            class="kv-row copy"
+            :title="`点击复制：${row.key} ${row.raw}`"
+            @click="copyRule(row.key, row.raw)"
+          >
             <span class="k">{{ row.label }}</span>
             <span class="v">{{ row.value }}</span>
           </div>
@@ -273,7 +461,13 @@ async function copyAddr() {
             {{ showAllRules ? "收起全部 cvar" : `展开全部 ${restRules.length} 条 cvar` }}
           </button>
           <div v-if="showAllRules" class="kv-table scroll">
-            <div v-for="row in restRules" :key="row.key" class="kv-row">
+            <div
+              v-for="row in restRules"
+              :key="row.key"
+              class="kv-row copy"
+              :title="`点击复制：${row.key} ${row.value}`"
+              @click="copyRule(row.key, row.value)"
+            >
               <span class="k mono">{{ row.key }}</span>
               <span class="v mono">{{ row.value }}</span>
             </div>
@@ -297,6 +491,14 @@ async function copyAddr() {
         <button class="btn btn-ghost btn-sm" @click="emit('refresh')">
           <Icon name="refresh" :size="13" /> 刷新
         </button>
+      </footer>
+
+      <!-- 查询中先把操作栏的位置占住：详情回来时栏高一变，滚动区会矮 50px，
+           滚到一半的人会觉得内容被往上拽了一下 -->
+      <footer v-else-if="loading" class="foot" aria-hidden="true">
+        <span class="skeleton sk-btn" style="width: 64px" />
+        <span class="skeleton sk-btn" style="width: 58px" />
+        <span class="skeleton sk-btn" style="width: 58px" />
       </footer>
     </aside>
   </transition>
@@ -365,27 +567,128 @@ async function copyAddr() {
   color: var(--text);
 }
 
-.loading {
+.loading-body {
+  /* 骨架比真内容矮一点，但不能让抽屉看起来空着 */
+  min-height: 260px;
+}
+
+.sk-addr {
+  display: inline-block;
+  width: 150px;
+  /* 真地址是 12px 等宽 × 1.2 = 14.4px 的行盒，骨架矮下去会让下面整块往上抬 */
+  height: 14px;
+  border-radius: 5px;
+}
+
+.sk-stat {
+  display: block;
+  width: 42px;
+  height: 15px;
+  margin: 3.5px auto; /* 15 + 2*3.5 = 22px，和真内容的取值行等高 */
+  border-radius: 5px;
+}
+
+.sk-stat.wide {
+  width: 68px;
+}
+
+.sk-chip {
+  display: inline-block;
+  /* 和 .chip 的 22px 等高：真标签一出现会整行拔高 5px */
+  height: 22px;
+  border-radius: 9px;
+}
+
+/* 行高由左边的「类型 / 系统」文字撑起来，灰条只负责视觉，不参与定高 */
+.sk-field {
+  display: inline-block;
+  width: 92px;
+  height: 9px;
+  margin-top: 3px;
+  border-radius: 5px;
+}
+
+.sk-name {
+  display: inline-block;
+  height: 9px;
+  border-radius: 5px;
+}
+
+.sk-time {
+  justify-self: end;
+  width: 74px;
+  height: 9px;
+  border-radius: 5px;
+}
+
+.wait-line {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 24px 16px;
+  gap: 6px;
+  margin: 14px 0 0;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+.wait-hint {
+  margin: 6px 0 0;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.failed {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 20px 16px;
   color: var(--text-3);
   font-size: 12.5px;
+}
+
+.failed p {
+  margin: 0;
+  color: var(--text-2);
+  line-height: 1.6;
+}
+
+.failed .faint {
+  font-size: 11px;
+  line-height: 1.55;
 }
 
 .body {
   flex: 1;
   overflow-y: auto;
+  /* 骨架内容短、不滚；详情回来内容一超一屏就多出 10px 滚动条，整块横向缩一下。
+     槽位常驻后，切换时宽度不动（和 .view 的约定一致）。 */
+  scrollbar-gutter: stable;
   padding: 14px 15px 18px;
 }
 
 .addr-line {
   display: flex;
-  align-items: center;
+  align-items: baseline; /* 地址是 12px 等宽、右邻是 11.5px 的按钮，居中对齐会错开一两像素 */
   gap: 8px;
   font-size: 11.5px;
   color: var(--text-3);
+}
+
+.addr-line .mono {
+  font-size: 12px;
+  line-height: 1.2;
+}
+
+.addr-line .link {
+  font-size: 11.5px;
+  line-height: 1.2;
+  color: var(--text-3);
+}
+
+.addr-line .link:hover {
+  color: var(--text);
+  text-decoration: underline;
 }
 
 .stats {
@@ -396,19 +699,31 @@ async function copyAddr() {
 }
 
 .stat {
-  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid var(--border);
   background: var(--fill);
   text-align: center;
 }
 
+/* 三张卡片的取值都占同一行 22px：数字靠基线排（`13` + `/15`、`144` + `ms`），
+   地图是整串文本，靠同一行高居中。这样三张卡的字号不同，但行、基线是一致的，
+   不会出现「地图那张整体矮一截」的错位。 */
 .stat strong {
-  display: block;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 1px;
+  height: 22px;
   font-size: 17px;
   font-weight: 650;
   color: var(--text);
-  line-height: 1.2;
+  line-height: 22px;
+  font-variant-numeric: tabular-nums; /* 数字等宽，两张数字卡的字符对得上 */
 }
 
 .stat strong i {
@@ -419,9 +734,14 @@ async function copyAddr() {
 }
 
 .stat strong.map {
+  display: block; /* 整串文本，用 block 才能让省略号生效 */
+  width: 100%;
   font-size: 12px;
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
-  word-break: break-all;
+  font-family: var(--mono);
+  line-height: 22px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .stat strong.ok {
@@ -438,6 +758,7 @@ async function copyAddr() {
 
 .stat span {
   font-size: 10.5px;
+  line-height: 1.4;
   color: var(--text-3);
 }
 
@@ -507,7 +828,7 @@ async function copyAddr() {
 .p-head,
 .p-row {
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) 52px 62px;
+  grid-template-columns: 28px minmax(0, 1fr) 96px;
   align-items: center;
   gap: 6px;
   padding: 0 10px;
@@ -587,15 +908,27 @@ async function copyAddr() {
   margin-top: 8px;
 }
 
-/* 两列：左边命令，右边值；长 cvar 名允许换行，值对齐到同一列 */
+/* 两列：左边命令，右边值。
+   左列给到 68%：`l4d_multislots_versus_command_balance` 这种 38 字符的 cvar 名按
+   11.5px 等宽算是 262px，抽屉里 46% 只有 188px，一折行整张表就高一行、还认不出来是谁。
+   值列保底 72px，真遇到比 68% 还长的自造 cvar，再靠 overflow-wrap 断词兜住。 */
 .kv-row {
   display: grid;
-  grid-template-columns: minmax(120px, 46%) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 68%) minmax(72px, 1fr);
   gap: 12px;
   align-items: start;
   padding: 6px 10px;
   font-size: 11.5px;
   border-bottom: 1px solid var(--line-soft, var(--border));
+}
+
+/* 点一行复制「命令 值」：给个手型 + 悬停底色，别让人猜这块能不能点 */
+.kv-row.copy {
+  cursor: pointer;
+}
+
+.kv-row.copy:hover {
+  background: var(--hover);
 }
 
 .kv-row:last-child {
@@ -604,7 +937,8 @@ async function copyAddr() {
 
 .kv-row .k {
   color: var(--text-3);
-  word-break: break-all;
+  /* 先在词边界断；实在放不下才切字。断词仍要能断，否则超长 cvar 会把值列顶出去 */
+  overflow-wrap: anywhere;
 }
 
 .kv-row .v {
@@ -622,6 +956,12 @@ async function copyAddr() {
   gap: 8px;
   padding: 10px 15px;
   border-top: 1px solid var(--border);
+}
+
+.sk-btn {
+  display: inline-block;
+  height: 28px;
+  border-radius: 8px;
 }
 
 .slide-enter-active,

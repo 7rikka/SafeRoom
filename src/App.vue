@@ -9,6 +9,7 @@ import PromptDialog from "@/components/PromptDialog.vue";
 import CreateLibraryDialog from "@/components/CreateLibraryDialog.vue";
 import RequestModeDialog from "@/components/RequestModeDialog.vue";
 import ModDetailDrawer from "@/components/ModDetailDrawer.vue";
+import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import TitleBar from "@/components/TitleBar.vue";
 import ToastHost from "@/components/ToastHost.vue";
 import UpdateBanner from "@/components/UpdateBanner.vue";
@@ -18,6 +19,7 @@ import { api, onDeeplink, onQuitConfirm, onTrayNav } from "@/api";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
 import { useMotion } from "@/composables/useMotion";
+import { useServerDetail } from "@/composables/useServerDetail";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
 import { useUpdate } from "@/composables/useUpdate";
@@ -42,6 +44,21 @@ type WorkshopHandle = InstanceType<(typeof import("@/views/WorkshopView.vue"))["
 
 const lib = useLibrary();
 const downloads = useDownloads();
+/**
+ * 服务器详情抽屉：状态放全局，工具箱点行、以后别处也能开。
+ * 挂在这里还有一个好处——切页签/换页面时查询结果不会被卸载，回来还在。
+ */
+const {
+  detail: serverDetail,
+  loading: serverDetailLoading,
+  error: serverDetailError,
+  addr: serverDetailAddr,
+  favorite: serverDetailFavorite,
+  close: closeServerDetail,
+  refresh: refreshServerDetail,
+  toggleFavorite: toggleServerFavorite,
+  connect: connectServer,
+} = useServerDetail();
 const update = useUpdate();
 const toast = useToast();
 /** 设置里关掉「界面过渡动画」后，切页直接换，不要那两帧的等待窗口 */
@@ -304,6 +321,9 @@ function navigate(next: ViewKey) {
  * 清单也认不出这个条目。切回库页时再兜一次，扫描缓存只重读变化的那条，很快。
  */
 watch(view, (next) => {
+  // 服务器详情是从工具箱点开的浮层，换页面就收起：留着会拿一层蒙版盖住新页面。
+  // （工具箱内部换页签不在这里，那种情况要留着，不然来回切就得重查一遍玩家列表）
+  if (serverDetail.value || serverDetailError.value) closeServerDetail();
   if (next !== "library" || !downloads.libraryDirty.value) return;
   downloads.libraryDirty.value = false;
   void lib.refresh();
@@ -464,6 +484,19 @@ function openVpkFromDetail(path: string) {
           </div>
         </Transition>
       </main>
+
+      <!-- 服务器详情：以前挂在工具箱的「服务器」页签里，切页签就把详情和玩家列表一起卸载 -->
+      <ServerDetailDrawer
+        :detail="serverDetail"
+        :loading="serverDetailLoading"
+        :error="serverDetailError"
+        :addr="serverDetailAddr"
+        :favorite="serverDetailFavorite"
+        @close="closeServerDetail"
+        @connect="connectServer"
+        @favorite="toggleServerFavorite"
+        @refresh="refreshServerDetail"
+      />
 
       <ModDetailDrawer
         v-if="selected"

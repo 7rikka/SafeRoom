@@ -10,13 +10,13 @@ import FramePickerDialog from "@/components/FramePickerDialog.vue";
 import ToggleSwitch from "@/components/ToggleSwitch.vue";
 import { useDownloads } from "@/composables/useDownloads";
 import { useLibrary } from "@/composables/useLibrary";
+import { useServerDetail } from "@/composables/useServerDetail";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
 import { SERVER_REGIONS } from "@/regions";
 import { CAMPAIGNS, normalizeMapName, officialMapOf } from "@/l4d2-maps";
 import { TOOLBOX_TABS } from "@/nav";
 import ServerBlockDialog from "@/components/ServerBlockDialog.vue";
-import ServerDetailDrawer from "@/components/ServerDetailDrawer.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import SteamIdTool from "@/components/SteamIdTool.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
@@ -25,7 +25,6 @@ import VtfInlinePreview from "@/components/VtfInlinePreview.vue";
 import VtfInspector from "@/components/VtfInspector.vue";
 import type {
   ServerBlockRule,
-  ServerDetail,
   ServerInfo,
   SprayPlan,
   VpkEntryView,
@@ -38,6 +37,11 @@ import { copyText, formatBytes, formatCrc, formatDuration, imageDataOf } from "@
 const toast = useToast();
 const { libraries, activeId, refresh, settings, saveUiPrefs } = useLibrary();
 const { init: initDownloads } = useDownloads();
+/**
+ * 服务器详情是应用级的（抽屉挂在 App.vue）：这里只负责「点行」把它打开。
+ * 以前这份状态在本页面，切页签会连同玩家列表一起卸载。
+ */
+const { detail: serverDetail, open: openServerDetail, connect } = useServerDetail();
 
 /**
  * 外部要求「打开这个包」：详情面板点「在 VPK 工具里预览」时由 App 传下来。
@@ -2724,45 +2728,6 @@ async function queryManual() {
   }
 }
 
-async function connect(addr: string) {
-  try {
-    await api.connectServer(addr);
-    toast.success(`正在通过 Steam 连接 ${addr}…`);
-  } catch (err) {
-    toast.error(toMessage(err));
-  }
-}
-
-/* ---------- 服务器详情 ---------- */
-
-const detail = ref<ServerDetail | null>(null);
-const detailLoading = ref(false);
-
-/** 点行看详情：基础信息 + 服内玩家 */
-async function openDetail(addr: string) {
-  if (!addr) return;
-  detailLoading.value = true;
-  detail.value = null;
-  try {
-    detail.value = await api.serverDetail(addr);
-  } catch (err) {
-    toast.error(toMessage(err));
-  } finally {
-    detailLoading.value = false;
-  }
-}
-
-function closeDetail() {
-  detail.value = null;
-  detailLoading.value = false;
-}
-
-/** 详情里再刷新一次（玩家进出很快，看完想确认可以点刷新） */
-async function refreshDetail() {
-  const addr = detail.value?.info.addr;
-  if (addr) await openDetail(addr);
-}
-
 /* ---------- 收藏的服务器 ---------- */
 
 /**
@@ -3181,18 +3146,20 @@ function isDeadRow(s: ServerInfo): boolean {
 /**
  * 筛选 + 排序后的完整列表。
  *
+ * 筛选在四个页签里都生效。以前「收藏 / 黑名单」两档跳过筛选，理由是怕「≤50ms」
+ * 把没探测到的条目整片滤掉、看着像名单丢了——但筛选条那时候照样摆着、照样能选，
+ * 选了没反应才是真的骗人。现在统一生效，整份名单被滤空时由空态里的
+ * 「没有符合筛选条件的服务器」+ 清除按钮兜住。
+ *
+ * 没探测到的条目（`pingMs` 为 0）仍会被延迟类筛选排除，这是对的：「≤50ms」
+ * 问的是「谁快」，不是「谁没测到」。
+ *
  * 无响应的那些单独成段拼在最后：刷新完想找「还有谁活着」，眼睛不该被一片
  * 「无响应」挡在半路上，所以它们**不参与任何排序**（升序降序都原样沉底），
  * 只在合集内保持原来的先后。
  */
 const visibleRows = computed(() => {
-  /*
-   * 收藏 / 黑名单是「我存下来的那份名单」，不吃实时筛选。
-   * 这两档里本来就有没探测到的条目（ping 为 0），一开「≤50ms」整片消失，
-   * 看着就像名单丢了；要筛的是「这次搜到了什么」，在「全部 / 已屏蔽」里筛。
-   */
-  const personal = serverTab.value === "fav" || serverTab.value === "black";
-  const list = personal ? rows.value : rows.value.filter(matchesFilter);
+  const list = rows.value.filter(matchesFilter);
   const alive: ServerInfo[] = [];
   const gone: ServerInfo[] = [];
   for (const s of list) (isDeadRow(s) ? gone : alive).push(s);
@@ -3350,6 +3317,40 @@ async function refreshOne(addr: string) {
     rowBusy.value = rest;
   }
 }
+
+/**
+ * 详情查回来，顺手把列表里那一行也更新成同一份数据。
+ *
+ * 抽屉里的人数、地图是刚用 A2S 问到的，列表行还挂着搜索那一刻的旧值；两边同屏
+ * 对不上，看着像点了没反应。合并口径和 `refreshOne` 一致：只换 A2S 给的字段，
+ * 屏蔽归属交给 `remark` 按当前规则重算（服务器改名 / 换图后可能换档）。
+ *
+ * 查失败（抽屉里显示原因）时不动列表：A2S_INFO 丢个包很常见，这一行是死了还是
+ * 这次没问到，得由行内的「刷新」按钮显式下结论。
+ */
+watch(serverDetail, (next) => {
+  const info = next?.info;
+  if (!info) return;
+  const index = servers.value.findIndex((s) => s.addr === info.addr);
+  if (index < 0) {
+    // 收藏页签里的占位行本来就不在 servers 里（收藏着、但这次没搜到），
+    // 详情既然查到了活的，就补成真行，别让收藏里一直挂着「未响应」
+    if (!favorites.value.includes(info.addr)) return;
+    servers.value = remark([info, ...servers.value], blocks.value);
+  } else {
+    const rows = servers.value.slice();
+    rows[index] = { ...info, blockedBy: rows[index].blockedBy };
+    servers.value = remark(rows, blocks.value);
+  }
+  // 之前沉底（判过无响应）的那台现在有响应了，得从沉底名单里摘掉，
+  // 否则排序时它还会被排到最后
+  if (deadAddrs.value.has(info.addr)) {
+    const rest = new Set(deadAddrs.value);
+    rest.delete(info.addr);
+    deadAddrs.value = rest;
+  }
+  flashRows(new Set([info.addr]));
+});
 
 /** 切到收藏时，把当前列表里没有的收藏地址补查一次 */
 async function showFavorites() {
@@ -4962,7 +4963,9 @@ function copyXhairAutoexec() {
         </div>
       </div>
 
-      <VpkPackDialog v-if="packOpen" @close="packOpen = false" />
+      <Transition name="ovl">
+        <VpkPackDialog v-if="packOpen" @close="packOpen = false" />
+      </Transition>
       <ContextMenu
         v-if="treeMenu"
         :x="treeMenu.x"
@@ -5432,11 +5435,11 @@ function copyXhairAutoexec() {
             class="server-row"
             :class="{
               offline: !s.online || !s.name || s.name === '（未响应）',
-              picking: detail?.info.addr === s.addr,
+              picking: serverDetail?.info.addr === s.addr,
               flash: flashAddrs.has(s.addr),
             }"
             title="点击查看服务器详情"
-            @click="openDetail(s.addr)"
+            @click="openServerDetail(s.addr)"
           >
             <button
               class="fav"
@@ -5526,38 +5529,33 @@ function copyXhairAutoexec() {
         </div>
       </div>
 
-      <ServerBlockDialog
-        v-if="blockOpen"
-        :rules="blocks"
-        :busy="blockBusy"
-        @close="blockOpen = false"
-        @save="saveBlocks"
-      />
+      <Transition name="ovl">
+        <ServerBlockDialog
+          v-if="blockOpen"
+          :rules="blocks"
+          :busy="blockBusy"
+          @close="blockOpen = false"
+          @save="saveBlocks"
+        />
+      </Transition>
 
-      <ServerDetailDrawer
-        :detail="detail"
-        :loading="detailLoading"
-        :favorite="!!detail && favorites.includes(detail.info.addr)"
-        @close="closeDetail"
-        @connect="connect"
-        @favorite="toggleFav"
-        @refresh="refreshDetail"
-      />
     </div>
 
-    <FramePickerDialog
-      v-if="pickerOpen"
-      :frames="extractedFrames"
-      :keep="frameKeep"
-      :width="SPRAY.width"
-      :height="SPRAY.height"
-      :fps="frameRate"
-      :source-fps="sourceFps"
-      :source-frames="sourceFrameCount"
-      @update:keep="frameKeep = $event"
-      @update:fps="((frameRate = $event), (rateDirty = true))"
-      @close="pickerOpen = false"
-    />
+    <Transition name="ovl">
+      <FramePickerDialog
+        v-if="pickerOpen"
+        :frames="extractedFrames"
+        :keep="frameKeep"
+        :width="SPRAY.width"
+        :height="SPRAY.height"
+        :fps="frameRate"
+        :source-fps="sourceFps"
+        :source-frames="sourceFrameCount"
+        @update:keep="frameKeep = $event"
+        @update:fps="((frameRate = $event), (rateDirty = true))"
+        @close="pickerOpen = false"
+      />
+    </Transition>
   </section>
 </template>
 
