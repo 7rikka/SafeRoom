@@ -150,21 +150,62 @@ const REBUILT_ENV: &str = "SAFEROOM_PROFILE_REBUILT";
 /// 白屏判定要等多久。正常启动 1~3 秒就导航完了，15 秒还没开始只可能是坏了。
 const WATCHDOG_DELAY: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// 上一次启动连续「没走到窗口建好」的次数（0 = 上次是正常启动的）。
+///
+/// 由 [`boot_sentinel`] 在启动最早期写入，`bootstrap` 命令读出来交给前端提示。
+static BOOT_ABORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 这个数只读一次（启动那一刻），给 `bootstrap` 用。
+pub(crate) fn boot_aborted() -> u32 {
+    BOOT_ABORTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 看上次是不是「没建出窗口就退了」，然后写下这一轮的哨兵。
-fn boot_sentinel(dir: &std::path::Path) {
+///
+/// 返回**连续**没走完的次数（文件里存的就是这个数，成功走到 setup 就删掉）。
+///
+/// 这里以前直接弹一个模态框，代价太大：这个判定分不清「真崩了」和「被任务管理器 /
+/// 杀软顺手杀了」——开发时每次强杀，用户下一次启动都会先被一个必须点掉的框拦住，
+/// 而且它挡在建窗口之前，看上去就像「点了没反应」。现在只记数字、不弹框，
+/// 由前端在窗口出来之后用一条 toast 说明（见 `bootstrap` 的 `bootAborted`）。
+fn boot_sentinel(dir: &std::path::Path) -> u32 {
     // 第一次打开时配置目录还不存在（安装版），写不进去就等于没有哨兵
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join(BOOT_PENDING);
-    if path.is_file() {
-        let _ = std::fs::remove_file(&path);
-        logs::warn("app", "上次启动在窗口建出来之前就退出了");
-        msg::warn(
-            "上次启动没能完成：窗口还没出现，程序就退出了。\n\n\
-             常见原因是 WebView2 的配置目录被占用或损坏。如果这次又打不开，\
-             可以结束本程序后，删掉配置目录里的 webview 文件夹再试。",
+    let prev = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let count = prev.saturating_add(1).min(99);
+    // 先删再写：删不掉也要继续写，至少数字是新的
+    clear_boot_sentinel(dir);
+    let _ = std::fs::write(&path, count.to_string());
+    if prev > 0 {
+        logs::warn(
+            "app",
+            format!("上次启动在窗口建出来之前就退出了（连续 {prev} 次）"),
         );
     }
-    let _ = std::fs::write(&path, b"1");
+    prev
+}
+
+/// 撤掉哨兵。
+///
+/// 杀软的实时扫描会把刚写完的文件按住几百毫秒（这台机器上见过），一次删除失败
+/// 就等于「上次没走完」这条记录永远消不掉——每次启动都提示一遍。所以重试几次，
+/// 还删不掉就写进日志，别让它无声地卡在那儿。
+fn clear_boot_sentinel(dir: &std::path::Path) {
+    let path = dir.join(BOOT_PENDING);
+    for _ in 0..5 {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(120)),
+        }
+    }
+    if path.exists() {
+        logs::warn("app", format!("启动哨兵删不掉：{}", path.display()));
+    }
 }
 
 /// 白屏自救：窗口建出来了，但页面一直没导航。
@@ -245,7 +286,9 @@ pub fn run_with(initial: Option<String>) {
         ));
         let report = reset::apply_if_pending(dir);
         trace(&format!("清理后 {:?}", report.map(|r| r.removed)));
-        boot_sentinel(dir);
+        let aborted = boot_sentinel(dir);
+        BOOT_ABORTED.store(aborted, std::sync::atomic::Ordering::Relaxed);
+        trace(&format!("上次启动是否没走完：{aborted}"));
     }
     portable::prepare(&identifier);
     trace("portable::prepare 完成，准备建 Builder");
@@ -256,7 +299,7 @@ pub fn run_with(initial: Option<String>) {
             // 能走到这里说明窗口已经建出来了（Tauri 先建窗口再跑这个 setup），
             // 启动哨兵可以撤了：它只为「窗口都没建出来就死掉」那一种情况留着
             if let Some(dir) = &config_dir {
-                let _ = std::fs::remove_file(dir.join(BOOT_PENDING));
+                clear_boot_sentinel(dir);
             }
             let handle = app.handle().clone();
             let state = AppState::new(&handle);

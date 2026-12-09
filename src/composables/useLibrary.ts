@@ -343,6 +343,14 @@ export function useLibrary() {
         const head = boot.resetFailed.split("\n")[0]?.trim();
         toast.error(`上次初始化没删干净：${head}，下次启动会再试一次`);
       }
+      // 上一轮在窗口出现之前就退了（强杀、崩溃、WebView2 起不来）。只说一句，
+      // 不拦启动：以前这个是启动前的模态框，被强杀一次就得点掉一次，很烦。
+      if ((boot.bootAborted ?? 0) > 0) {
+        toast.info(
+          "上次启动没走完（窗口还没出现就退出了）。偶尔一次多半是被强制结束；" +
+            "反复出现就结束程序后删掉配置目录里的 webview 文件夹再试。",
+        );
+      }
       downloadThreads.value = boot.settings.downloadThreads ?? 4;
       downloadStrategy.value = boot.settings.downloadStrategy ?? "queue";
       downloadBlockMb.value = boot.settings.downloadBlockMb ?? 8;

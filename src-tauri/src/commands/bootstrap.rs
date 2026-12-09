@@ -43,6 +43,9 @@ pub struct Bootstrap {
     pub app_version: String,
     pub platform: String,
     pub config_path: String,
+    /// 上次启动连续「没走到窗口建好」的次数（0 = 上次正常）。>0 时前端提一句，
+    /// 常见成因是 WebView2 profile 被占用 / 损坏，或者上次是被强杀的。
+    pub boot_aborted: u32,
     /// 上一轮初始化没删掉的项（本来就是「这台机器上的使用状态」）。
     ///
     /// 有这个字段就说明状态是拧着的：磁盘上还留着旧配置，而本次进程跑的是默认值——
@@ -96,6 +99,7 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootst
             .config_path()
             .parent()
             .and_then(crate::reset::take_failure),
+        boot_aborted: crate::boot_aborted(),
         settings,
         location,
     })

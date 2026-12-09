@@ -1083,6 +1083,11 @@ export interface Bootstrap {
    * 有值时说明「磁盘上还留着旧配置，本次进程跑的是默认值」，得提示用户。
    */
   resetFailed?: string | null;
+  /**
+   * 上次启动**连续**没走到「窗口建好」的次数；0 表示上次是正常启动的。
+   * 大于 0 说明上一轮在窗口出现前就退了（强杀、崩溃、WebView2 起不来都可能）。
+   */
+  bootAborted?: number;
 }
 
 /** 一个 MOD 没切成。 */
