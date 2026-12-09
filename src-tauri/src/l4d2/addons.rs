@@ -616,6 +616,13 @@ pub struct ModEntry {
     pub group_id: Option<String>,
     /// 同一组「基名」的 VPK 个数（含自己）。>1 表示库里有多份，界面打「多」标识
     pub versions: u32,
+    /// 多版本里**选中的那一份**（文件名小写、只留文件名；同组的几条拿到的是同一个值）。
+    ///
+    /// 选中的这份就是「启用时推给游戏的那一份」——同一份 MOD 新旧版并存时，游戏里
+    /// 只该有一份。没选过就是 `None`，界面按「当前版本 > 最新那版」回退。单份的
+    /// MOD 上没意义，恒为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_version: Option<String>,
 }
 
 /// 拆包分析：不真正解压，只读目录树统计。
@@ -1051,6 +1058,7 @@ fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> 
         workshop_updated: None,
         group_id: None,
         versions: 1,
+        active_version: None,
     };
 
     entry
@@ -1581,6 +1589,66 @@ pub fn scan_with(
             .unwrap_or(1);
     }
 
+    // 多版本：把「这一组到底算不算在游戏里」和「选中的是哪一份」定下来。
+    //
+    // `enabled` 是逐文件算出来的（文件在 addons 里、addonlist 里是 "1"），可同一份
+    // MOD 的几个版本是**一个整体**：旧版还在 addons 里跑着时，列表上那条（当前版本）
+    // 若照旧显示「已禁用」，用户看到的就是「界面说关着，游戏里还在加载旧版」。
+    // 所以整组取并集——任一份在跑，这组就算启用。
+    //
+    // 选中的那一份按这个顺序定：磁盘上真在跑的那份 > 用户上次记下的（`versions.json`）
+    // > 当前版本（没有 `_vN`）> 最新的一份。磁盘优先是因为它才是事实，两者不一致时
+    // 照事实显示，免得用户以为自己点错了。
+    let picks = crate::mods_meta::read_picks(addons_dir);
+    let mut groups: std::collections::HashMap<String, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (idx, entry) in mods.iter().enumerate() {
+        groups
+            .entry(version_base(&entry.file_name))
+            .or_default()
+            .push(idx);
+    }
+    for (base, idxs) in groups {
+        // 只有「一个基名下确实有不同文件名」才算多版本：同一版本的拷贝（硬链接、
+        // 导入残留）不算，它们本来就是一回事
+        let distinct = names.get(&base).map(|set| set.len()).unwrap_or(1);
+        if idxs.len() < 2 || distinct < 2 {
+            continue;
+        }
+        let file_key = |idx: usize| -> String {
+            mods[idx]
+                .file_name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&mods[idx].file_name)
+                .to_ascii_lowercase()
+        };
+        let any_enabled = idxs.iter().any(|idx| mods[*idx].enabled);
+        // 正在跑的那份。正常情况下只有一份；老状态里可能有两份同时启用（那条 bug 的
+        // 残留），取最新的那份当选中——它就是用户最近一次装进游戏的
+        let live = idxs
+            .iter()
+            .copied()
+            .filter(|idx| mods[*idx].enabled)
+            .max_by_key(|idx| mods[*idx].modified_at);
+        let remembered = picks
+            .get(&base)
+            .and_then(|want| idxs.iter().copied().find(|idx| &file_key(*idx) == want));
+        let current = idxs
+            .iter()
+            .copied()
+            .find(|idx| is_current_version(&mods[*idx].file_name));
+        let newest = idxs.iter().copied().max_by_key(|idx| mods[*idx].modified_at);
+        let Some(picked) = live.or(remembered).or(current).or(newest) else {
+            continue;
+        };
+        let picked_name = file_key(picked);
+        for idx in idxs {
+            mods[idx].enabled = any_enabled;
+            mods[idx].active_version = Some(picked_name.clone());
+        }
+    }
+
     // 已启用的排在前面，其次按标题排序
     mods.sort_by(|a, b| {
         b.enabled
@@ -1798,6 +1866,16 @@ pub fn version_base(file_name: &str) -> String {
     base.to_string()
 }
 
+/// 当前版本（文件名没有 `_vN` 后缀）。多版本里它就是「最新」的那份。
+fn is_current_version(file_name: &str) -> bool {
+    let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
+    let stem = match name.rfind('.') {
+        Some(dot) if dot > 0 => &name[..dot],
+        _ => name,
+    };
+    version_base(file_name) == stem.to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1809,6 +1887,59 @@ mod tests {
         fn is_enabled(&self, _rel_name: &str, default: bool) -> bool {
             default
         }
+    }
+
+    /// 多版本那组的口径：只有旧版在游戏里跑着时，这份 MOD **就是**启用状态
+    /// （以前逐文件算，列表那条显示「已禁用」而旧版还在加载，等于说谎）；
+    /// 选中的那份按「在跑的 > 上次记下的 > 当前版本」定。
+    #[test]
+    fn scan_multi_version_marks_group_live_and_pick() {
+        /// 只有 `_v1`（旧版）这一份启用 —— 就是「列表显示禁用、旧版却在跑」那个状态
+        struct OnlyOld;
+        impl EnabledSource for OnlyOld {
+            fn is_enabled(&self, rel_name: &str, _default: bool) -> bool {
+                rel_name.ends_with("_v1.vpk")
+            }
+        }
+        struct NoneEnabled;
+        impl EnabledSource for NoneEnabled {
+            fn is_enabled(&self, _rel_name: &str, _default: bool) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("l4d2_multiver_{}", now_millis()));
+        let mod_dir = dir.join("123");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("123.vpk"), b"current").unwrap();
+        std::fs::write(mod_dir.join("123_v1.vpk"), b"old").unwrap();
+
+        let (mods, _) = scan(&dir, &OnlyOld);
+        assert_eq!(mods.len(), 2, "多版本两个文件各占一条");
+        assert!(
+            mods.iter().all(|m| m.enabled),
+            "旧版还在游戏里跑着，整组都算启用"
+        );
+        assert!(mods
+            .iter()
+            .all(|m| m.active_version.as_deref() == Some("123_v1.vpk")));
+        assert!(mods.iter().all(|m| m.versions == 2));
+
+        // 全部关掉：没有在跑的那份，回落到当前版本
+        let (mods, _) = scan(&dir, &NoneEnabled);
+        assert!(mods.iter().all(|m| !m.enabled));
+        assert!(mods
+            .iter()
+            .all(|m| m.active_version.as_deref() == Some("123.vpk")));
+
+        // 用户选中了旧版 → 即使这份 MOD 关着也照它算，下次启用推的就是它
+        crate::mods_meta::write_pick(&dir, "123", "123_v1.vpk").unwrap();
+        let (mods, _) = scan(&dir, &NoneEnabled);
+        assert!(mods
+            .iter()
+            .all(|m| m.active_version.as_deref() == Some("123_v1.vpk")));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `meta.json` 的 `author` 现在存 SteamID64：缓存里有昵称就用昵称，

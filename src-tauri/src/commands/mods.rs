@@ -758,3 +758,34 @@ pub struct Sha1Result {
     /// 算不出来时的原因（文件被删、读不了）
     pub error: Option<String>,
 }
+
+/// 多版本里「选中」哪一份（写 `<库>/.saferoom/versions.json`）。
+///
+/// 选中 = **启用时推给游戏的那一份**。同一份 MOD 新旧版并存时，游戏里只该有一份，
+/// 到底用哪一版是用户的决定，所以记在库旁边跟着库走。
+///
+/// 这个命令只记选择、不动文件：真在游戏里的那份由随后的 `setEnabledMany` 换掉
+/// （后端会把同组的其余版本一起撤掉），所以前端点「选中」时如果这份 MOD 正启着，
+/// 得接连发两条。
+#[tauri::command]
+pub fn mods_version_pick(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    file_name: String,
+) -> AppResult<String> {
+    let settings = state.settings()?;
+    let ctx = libraries::open(&settings, library_id.as_deref())?;
+    let path = addons::resolve_inside(&ctx.mods_dir, &file_name)?;
+    if !path.is_file() {
+        return Err(AppError::other(
+            "这一版的文件已经不在了（可能刚被删掉或改名）",
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| AppError::other("文件名无法识别"))?;
+    let base = addons::version_base(&file_name);
+    let (_, picked) = crate::mods_meta::write_pick(&ctx.mods_dir, &base, name)?;
+    Ok(picked)
+}

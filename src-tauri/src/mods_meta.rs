@@ -21,7 +21,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::l4d2::addons::ModEntry;
 
 /// 库内状态目录（隐藏目录），放 `order.json` / `groups.json` / `state.json`。
@@ -376,6 +376,77 @@ impl OrderStore {
             mod_entry.priority_rank = self.rank(&mod_entry.file_name);
         }
     }
+}
+
+/// 多版本选中哪一份：`<库>/.saferoom/versions.json`。
+///
+/// 一份 MOD 在库里可能同时躺着好几版（更新时旧版改名成 `<id>_v1.vpk` 留着回退）。
+/// 「启用」只推其中一份进游戏，到底推哪一份是**用户的选择**，不是某个文件的属性
+/// ——所以和加载顺序一样记在库旁边：
+///
+/// ```json
+/// { "picks": { "3848573682": "3848573682_v1.vpk" } }
+/// ```
+///
+/// 键是剥掉 `_vN` 的基名（小写），值是选中的文件名（小写、只留文件名）。只在
+/// 用户明确点过「选中」时才有记录；没有记录就按「当前版本 > 最新那版」推。
+const PICKS_FILE: &str = "versions.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PicksFile {
+    picks: std::collections::BTreeMap<String, String>,
+}
+
+/// `versions.json` 的进程内闸门：两次点选中可能连着来。
+static PICK_LOCK: Mutex<()> = Mutex::new(());
+
+/// 读「多版本选中哪一份」。坏了 / 不存在都当没有记录。
+pub fn read_picks(mods_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let path = state_dir(mods_dir).join(PICKS_FILE);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<PicksFile>(&text).ok())
+        .map(|file| file.picks)
+        .unwrap_or_default()
+}
+
+/// 记下「这份 MOD 选中了哪个版本文件」，返回落盘的键值。
+///
+/// 整体是「读回 → 改一条 → 落盘」，不同基名之间互不影响，所以不需要合并逻辑，
+/// 只需要一把锁挡住同进程的并发写。
+pub fn write_pick(mods_dir: &Path, base: &str, file: &str) -> AppResult<(String, String)> {
+    let base_key = base.to_ascii_lowercase();
+    // 只留文件名：同一个基名的几份永远在同一个文件夹里，存路径反而会因为库搬家失效
+    let file_key = file
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file)
+        .to_ascii_lowercase();
+
+    let _guard = PICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = state_dir(mods_dir);
+    let path = state.join(PICKS_FILE);
+    let mut picks = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<PicksFile>(&text).ok())
+        .unwrap_or_default();
+    if picks.picks.get(&base_key) == Some(&file_key) {
+        return Ok((base_key, file_key));
+    }
+    picks.picks.insert(base_key.clone(), file_key.clone());
+
+    std::fs::create_dir_all(&state)?;
+    let text = serde_json::to_string_pretty(&picks)
+        .map_err(|e| AppError::other(format!("versions.json 序列化失败: {e}")))?;
+    let tmp = path.with_extension(format!("json.{}.tmp", unique_suffix()));
+    std::fs::write(&tmp, text)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(AppError::other(format!("写 versions.json 失败：{err}")));
+    }
+    crate::logs::cmd("library", format!("多版本选中：{base_key} → {file_key}"));
+    Ok((base_key, file_key))
 }
 
 /// 临时文件名后缀：纳秒 + 进程内自增，保证同一毫秒里两次保存也不会撞名。

@@ -309,6 +309,24 @@ pub fn apply(
         return Ok(report);
     }
 
+    // 同一份 MOD 的多版本只能有**一份**在游戏里：要求启用哪一份，就把同组的其余
+    // 撤掉；要求禁用，就整组撤掉。少了这一步就会留下「列表里写着禁用、游戏里还在
+    // 加载旧版」的状态——界面说关着、旧版却在跑，用户只能进游戏才发现。
+    //
+    // 只补「同组其余 = 不要」，前端明确点名的几条原样保留（点名优先）：批量启用
+    // 时两边都会点名，不能让补出来的那条把用户要的那条盖掉。
+    let mut seen: HashSet<String> = wanted.iter().map(|(rel, _)| rel.clone()).collect();
+    let mut implied: Vec<(String, bool)> = Vec::new();
+    for (rel, _) in &wanted {
+        let base = addons::version_base(rel);
+        for other in &all {
+            if other != rel && addons::version_base(other) == base && seen.insert(other.clone()) {
+                implied.push((other.clone(), false));
+            }
+        }
+    }
+    wanted.extend(implied);
+
     let before = libraries::installed_addons(settings, &ctx.mods_dir)
         .ok_or_else(|| AppError::other("读不到游戏 addons 目录"))?;
 
@@ -619,18 +637,37 @@ pub fn toggle_in_game(
     enabled: bool,
 ) -> AppResult<ToggleReport> {
     let mut report = ToggleReport::default();
+
+    // 同一份 MOD 的几个版本只能有一份是 `"1"`：这里把同组的其余一律写 0。
+    // 游戏库没有「搬文件」这一步可做，互斥只能落在 addonlist 上，否则两份同时是 1，
+    // 游戏会把新旧两版各加载一次，冲突文件谁覆盖谁全看加载顺序。
+    let mut targets: Vec<(String, bool)> = files.iter().map(|f| (f.clone(), enabled)).collect();
+    let mut seen: HashSet<String> = files.iter().cloned().collect();
+    let all: Vec<String> = addons::list_vpks(&ctx.mods_dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     for file in files {
+        let base = addons::version_base(file);
+        for other in &all {
+            if addons::version_base(other) == base && seen.insert(other.clone()) {
+                targets.push((other.clone(), false));
+            }
+        }
+    }
+
+    for (file, want) in &targets {
         addons::resolve_inside(&ctx.mods_dir, file)?;
-        if !ctx.enabled.set(file, enabled) {
+        if !ctx.enabled.set(file, *want) {
             // 已经是这个值：不写盘，但结果里照样算它到位了
             continue;
         }
     }
     ctx.enabled.save()?;
 
-    for file in files {
-        if ctx.enabled.is_enabled(file, true) == enabled {
-            if enabled {
+    for (file, want) in &targets {
+        if ctx.enabled.is_enabled(file, true) == *want {
+            if *want {
                 report.enabled.push(file.clone());
             } else {
                 report.disabled.push(file.clone());

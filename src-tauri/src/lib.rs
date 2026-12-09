@@ -547,6 +547,7 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_analyze,
             commands::mod_rename,
             commands::mods_reorder,
+            commands::mods_version_pick,
             commands::mods_order_save,
             commands::addonlist_lock_set,
             commands::mod_install_to_game,
