@@ -117,6 +117,22 @@ async function launchGame() {
 }
 
 /**
+ * 打开游戏自带的 addons（`<游戏目录>\left4dead2\addons`）。
+ *
+ * 点了必须有反馈：这个操作如果成功，界面上什么都不会变——只有资源管理器多出
+ * 一个窗口，很容易被当成「按钮坏了」。所以成功也报一句打开了哪个目录；
+ * 没探到游戏目录时不做成 disabled，而是点了说清楚去哪配。
+ */
+async function openGameAddonsFolder() {
+  if (!location.value) {
+    toast.info("还没找到游戏目录：先在「设置 → 游戏目录」里指定一次，才知道 addons 在哪");
+    return;
+  }
+  const dir = location.value.addonsDir;
+  if (await openGameAddonsDir()) toast.success(`已在资源管理器打开 ${dir}`);
+}
+
+/**
  * 按加载优先级检测路径冲突：抽屉挂在 `App.vue` 上（库页和清单对话框共用一份状态）。
  *
  * 有勾选就只测勾中的那几个（勾选顺序不代表加载顺序，后端按 priority_rank 重排）；
@@ -1378,13 +1394,12 @@ function openBatchDelete(event: MouseEvent) {
         <!-- 和上面那个不是一回事：库可能在别的盘，这个开的是游戏安装目录下的 addons -->
         <button
           class="btn btn-ghost"
-          :disabled="!location"
           :title="
             location
               ? `打开游戏自带的 addons：${location.addonsDir}`
               : '还没找到游戏目录，先在「设置 → 游戏目录」里填一下'
           "
-          @click="openGameAddonsDir"
+          @click="openGameAddonsFolder"
         >
           <Icon name="layers" :size="15" />
           打开 Addons

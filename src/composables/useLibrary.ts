@@ -818,12 +818,17 @@ export function useLibrary() {
    *
    * 「打开当前库」和「打开游戏的 addons」是两件事：当前库可能是自建库（在别的盘），
    * 而设置页那张卡写的是游戏安装目录，点开必须是游戏的 addons。
+   *
+   * 返回是否真的发出去了——调用方要靠它决定提示什么话（成功是静默的，
+   * 界面上什么都不会发生，用户只会以为按钮坏了）。
    */
-  async function openGameAddonsDir() {
+  async function openGameAddonsDir(): Promise<boolean> {
     try {
       await api.openGameAddonsDir();
+      return true;
     } catch (err) {
       toast.error(toMessage(err));
+      return false;
     }
   }
 
