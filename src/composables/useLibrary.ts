@@ -982,12 +982,23 @@ export function useLibrary() {
   /**
    * 切换下载出口。后端一次写两个开关，不会停在「代理和优选都开着」的中间态；
    * 正在下载的任务下一块就换出口，排队中的任务卡片立刻变。
+   *
+   * **先把界面切过去，再等后端确认**：写一次配置虽然只有几十毫秒，但界面要是等
+   * 它回来才动，点下去到滑块起步之间就是一段什么都不发生的空窗，紧接着图标、
+   * 文字颜色、滑块一起变——看着就是「闪一下」。失败时回滚，滑块滑回原处。
    */
   async function setEgress(mode: EgressMode) {
+    const prev: EgressMode = egressMode.value;
+    if (mode === prev) return prev;
+    const apply = (m: EgressMode) => {
+      downloadViaProxy.value = m === "proxy";
+      downloadCdnOptimize.value = m === "cdn";
+    };
+    apply(mode);
     try {
       const saved = (await api.setDownloadEgress(mode)) as EgressMode;
-      downloadViaProxy.value = saved === "proxy";
-      downloadCdnOptimize.value = saved === "cdn";
+      // 后端有自己的判定（比如代理没配就回直连），照它说的再校准一次
+      apply(saved);
       if (settingsRef.value) {
         settingsRef.value = {
           ...settingsRef.value,
@@ -1004,6 +1015,7 @@ export function useLibrary() {
       );
       return saved;
     } catch (err) {
+      apply(prev);
       toast.error(toMessage(err));
       return null;
     }

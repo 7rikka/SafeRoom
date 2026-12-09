@@ -1560,6 +1560,8 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   white-space: nowrap;
   position: relative;
   z-index: 1;
+  /* 选中态变色跟着滑块走：瞬间跳红会显得比滑块快半步 */
+  transition: color 0.16s ease;
 }
 
 .seg-btn:hover:not(.active):not(:disabled) {
@@ -1576,9 +1578,21 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   cursor: default;
 }
 
-/* 切换在读盘/写配置的几十毫秒里整体压暗一点，免得连点两次 */
+/*
+ * 切换出口要写一次配置，这几十毫秒里按钮是 disabled（防连点）。
+ *
+ * 这里**不能再叠一层压暗**：原来 .seg.busy 是 opacity .7，乘上 :disabled 的 .45
+ * 只剩 0.315——点一下整排先暗下去、请求回来再亮回来，就是一次闪烁；
+ * 而且它正好盖住滑块换位置的那 240ms，看着更乱。
+ * 忙碌提示交给鼠标指针（progress）就够，防连点本来就由 disabled 保证。
+ */
 .seg.busy {
-  opacity: 0.7;
+  cursor: progress;
+}
+
+.seg.busy .seg-btn:disabled {
+  opacity: 1;
+  cursor: progress;
 }
 
 /* 「全部取消」是危险操作：平时低调，悬停/可用时给一点红 */

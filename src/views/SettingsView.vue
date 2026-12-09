@@ -3015,7 +3015,7 @@ async function onSyncToSteam() {
 
           <div class="field">
             <label class="label">下载出口</label>
-            <div class="threads">
+            <div class="threads" :class="{ busy: savingEgress }">
               <button
                 class="thread-btn"
                 :class="{ active: egressMode === 'direct' }"
@@ -5238,6 +5238,15 @@ code.mono {
 .field.muted .thread-btn:disabled:hover {
   border-color: var(--border);
   color: var(--text-2);
+}
+
+/*
+ * 下载出口那三档是乐观更新，disabled 只存在几十毫秒（防连点）。
+ * 这里不能再压暗：点一下整排变半透明、请求回来再亮回来，就是一次闪烁。
+ */
+.threads.busy .thread-btn:disabled {
+  opacity: 1;
+  cursor: default;
 }
 
 /* ---------- CDN 节点优选 ---------- */
