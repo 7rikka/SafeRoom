@@ -358,13 +358,12 @@ fn spawn_detached(exe: &std::path::Path) -> Result<std::process::Child, String> 
         .spawn()
         .map_err(|err| format!("启动新进程失败：{err}"))
 }
+
 /// 重启到刚刚清干净的那个状态。
 ///
 /// 不用 `AppHandle::restart`，因为这件事有两处它管不了：
 ///
-/// 1. **别给新进程加创建标志**：曾经按「要脱离本进程」的思路用 `DETACHED_PROCESS`
-///    起，结果它在 50 毫秒内就以 5（ACCESS_DENIED）退掉，连 `main` 都进不去。
-///    这个程序是 GUI 子系统，本来没有控制台，带标志纯属多余，去掉反而稳。
+/// 1. **新进程怎么起**：见 `spawn_detached` 的注释——不带创建标志，也别问为什么。
 /// 2. **旧进程不能立刻消失**：实测「spawn 返回成功、父进程随即 exit」时，新进程连 `main`
 ///    都进不去（spawn 报的 pid 存在过，但没留下任何日志，退出码也拿不到）。所以这里
 ///    要等它活过最初几百毫秒，站稳了再退。
