@@ -24,7 +24,7 @@ import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
 import { initCoverFit, useCoverFit } from "./useCoverFit";
 import { chooseInstallMode } from "./useInstallModeChoice";
-import { vpkVersionBase, vpkVersionNo } from "@/utils";
+import { basename, vpkVersionBase, vpkVersionNo } from "@/utils";
 
 /**
  * 全局状态：库列表 + 当前库的 mod 列表。
@@ -538,6 +538,67 @@ export function useLibrary() {
     for (const file of report.enabled) mark(file, true);
     for (const file of report.disabled) mark(file, false);
     for (const failure of report.failed) mark(failure.fileName, revert);
+    // 多版本是一组：后端把同组的其余版本也一并处理了（报告里有名有姓），这里再
+    // 按「整组」归一次口，列表那条不会出现「自己看着是禁用、旧版在游戏里跑着」
+    syncVersionGroups();
+  }
+
+  /**
+   * 同一基名的几份（含自己）。同名不同目录的拷贝也算进来——它们内容相同，
+   * 整组归口时一起看才不会被当成两版。
+   */
+  function siblingsOf(mod: ModEntry): ModEntry[] {
+    const base = vpkVersionBase(mod.fileName);
+    return mods.value.filter((m) => vpkVersionBase(m.fileName) === base);
+  }
+
+  /**
+   * 「启用时推给游戏的那一份」。
+   *
+   * 后端扫描时已经把选中结果写在 `activeVersion` 上（磁盘上真在跑的那份优先），
+   * 这里只是把它解析成条目：选中文件被删了、或压根没选过，就回落到传进来这条。
+   */
+  function pickedOf(mod: ModEntry): ModEntry {
+    const want = (mod.activeVersion ?? "").toLowerCase();
+    if (!want) return mod;
+    return siblingsOf(mod).find((m) => basename(m.fileName).toLowerCase() === want) ?? mod;
+  }
+
+  /**
+   * 多版本归口：整组算不算在游戏里、选中的是哪一份。
+   *
+   * 口径和后端扫描**必须一致**（`addons::scan_with` 里那段）：任一份在 addons 里
+   * 这组就算启用；选中的按「磁盘上真在跑的 > 上次记下的 > 当前版本 > 最新」定。
+   * 启停不重扫整库，所以这里补一次，让列表那条立刻是实话。
+   */
+  function syncVersionGroups() {
+    const groups = new Map<string, ModEntry[]>();
+    for (const mod of mods.value) {
+      const base = vpkVersionBase(mod.fileName);
+      const bucket = groups.get(base);
+      if (bucket) bucket.push(mod);
+      else groups.set(base, [mod]);
+    }
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      // 同一个版本的两份拷贝不算多版本，它们本来就是一回事
+      const distinct = new Set(list.map((m) => basename(m.fileName).toLowerCase()));
+      if (distinct.size < 2) continue;
+      const anyEnabled = list.some((m) => m.enabled);
+      const byNewest = (a: ModEntry, b: ModEntry) => b.modifiedAt - a.modifiedAt;
+      const live = list.filter((m) => m.enabled).sort(byNewest)[0];
+      const remembered = list.find(
+        (m) => basename(m.fileName).toLowerCase() === (m.activeVersion ?? "").toLowerCase(),
+      );
+      const current = list.find((m) => vpkVersionNo(m.fileName) === null);
+      const newest = [...list].sort(byNewest)[0];
+      const picked = live ?? remembered ?? current ?? newest;
+      const name = basename(picked.fileName).toLowerCase();
+      for (const mod of list) {
+        mod.enabled = anyEnabled;
+        mod.activeVersion = name;
+      }
+    }
   }
 
   /**
@@ -550,13 +611,16 @@ export function useLibrary() {
     if (busy.value[mod.fileName] || !activeId.value) return;
     const libraryId = activeId.value;
     const next = !mod.enabled;
+    // 启用推的是「选中的那一份」，不是手上这条：多版本里选中旧版回退时，点列表上
+    // 那一行（当前版本）也得把旧版推进去，否则等于白选
+    const target = next ? pickedOf(mod) : mod;
 
     // 启用才会真的往 addons 推文件。设置里的方式用不了时先让用户选这次怎么推，
     // 别等文件复制完才甩一条「已改用复制」——那等于替用户做了决定。
     let overrideMode: InstallMode | undefined;
     if (next && !isGameLibrary.value && hasGame.value) {
       let confirmed = false;
-      busy.value = { ...busy.value, [mod.fileName]: true };
+      busy.value = { ...busy.value, [target.fileName]: true };
       try {
         const choice = await chooseInstallMode(libraryId);
         if (choice.canceled) return;
@@ -568,15 +632,15 @@ export function useLibrary() {
       } finally {
         // 取消 / 出错要把转圈收掉；确认了就留着，交给下面正式的 try/finally
         if (!confirmed) {
-          busy.value = { ...busy.value, [mod.fileName]: false };
+          busy.value = { ...busy.value, [target.fileName]: false };
         }
       }
     }
 
-    busy.value = { ...busy.value, [mod.fileName]: true };
+    busy.value = { ...busy.value, [target.fileName]: true };
     mod.enabled = next; // 乐观更新，结果回来时按报告纠正
     try {
-      const report = await api.setEnabledMany(libraryId, [mod.fileName], next, overrideMode);
+      const report = await api.setEnabledMany(libraryId, [target.fileName], next, overrideMode);
       applyToggleReport(report, !next);
       if (report.failed.length) {
         toast.error(report.failed[0].message);
@@ -590,6 +654,66 @@ export function useLibrary() {
       }
     } catch (err) {
       mod.enabled = !next; // 整个请求都没成
+      toast.error(toMessage(err));
+    } finally {
+      busy.value = { ...busy.value, [target.fileName]: false };
+      toggleProgress.value = null;
+    }
+  }
+
+  /**
+   * 多版本里「选中」哪一份 —— 选中的就是启用时推给游戏的那一份。
+   *
+   * 两件事：把选择记进库内 `versions.json`（关着也能记住，下次启用照它推），
+   * 这份 MOD 正启着的话顺手把游戏里那份换成它（同组只该有一份在跑）。
+   * 只记选择不等于换版本：已经启用着却只改了记录，游戏里还是旧的那份，
+   * 界面上「选中了」和「在跑」就分家了。
+   */
+  async function selectVersion(mod: ModEntry) {
+    if (!activeId.value || busy.value[mod.fileName]) return;
+    const libraryId = activeId.value;
+    const name = basename(mod.fileName).toLowerCase();
+    if ((mod.activeVersion ?? "").toLowerCase() === name) return; // 已经是它
+
+    const group = siblingsOf(mod);
+    const running = group.some((m) => m.enabled);
+    busy.value = { ...busy.value, [mod.fileName]: true };
+    try {
+      const picked = await api.versionPick(libraryId, mod.fileName);
+      for (const sibling of group) sibling.activeVersion = picked;
+      if (!running) {
+        // 这份 MOD 关着：只记选择，等下次启用时用它
+        toast.success(`已选中这一版，启用「${displayTitle(mod)}」时推它进游戏`);
+        return;
+      }
+      if (!isGameLibrary.value && hasGame.value) {
+        // 换版本要真搬文件，方式不可用时仍让用户选一次（和单条启用同一套）
+        const choice = await chooseInstallMode(libraryId);
+        if (choice.canceled) {
+          // 用户放弃换版本：圆点回到「游戏里实际在跑的那一份」，别留下一个
+          // 看着选中、其实没生效的状态
+          syncVersionGroups();
+          return;
+        }
+        const report = await api.setEnabledMany(libraryId, [mod.fileName], true, choice.mode);
+        applyToggleReport(report, false);
+        if (report.failed.length) {
+          toast.error(report.failed[0].message);
+        } else if (report.addonlistOk === false) {
+          toast.error(report.addonlistNote ?? "addonlist.txt 没写进去，游戏里的加载列表可能没变");
+        } else {
+          toast.success(`已改用「${basename(mod.fileName)}」，同组的其它版本已从游戏里撤掉`);
+        }
+      } else {
+        const report = await api.setEnabledMany(libraryId, [mod.fileName], true);
+        applyToggleReport(report, false);
+        if (report.failed.length) {
+          toast.error(report.failed[0].message);
+        } else {
+          toast.success(`已改用「${basename(mod.fileName)}」，同组的其它版本已从游戏里撤掉`);
+        }
+      }
+    } catch (err) {
       toast.error(toMessage(err));
     } finally {
       busy.value = { ...busy.value, [mod.fileName]: false };
@@ -609,7 +733,14 @@ export function useLibrary() {
   async function setGroupEnabled(members: ModEntry[], enabled: boolean, scopeLabel = "合集内 ") {
     if (!activeId.value) return;
     const libraryId = activeId.value;
-    const targets = members.filter((m) => m.enabled !== enabled);
+    // 启用推「选中的那一份」：多版本里选着旧版回退，整批开也得推旧版，否则
+    // 一条条点是对的、批量一开又全变回新版。去重是因为几条可能指向同一份
+    const resolved = members
+      .filter((m) => m.enabled !== enabled)
+      .map((m) => (enabled ? pickedOf(m) : m));
+    const targets = resolved.filter(
+      (m, index) => resolved.findIndex((x) => x.fileName === m.fileName) === index,
+    );
     if (!targets.length) return;
     if (!hasGame.value) {
       toast.error("还没有设置游戏目录：启用 / 禁用要真的把文件放进游戏 addons，先到设置里选一次安装目录");
@@ -1868,6 +1999,7 @@ export function useLibrary() {
     removeLibrary,
     renameLibrary,
     toggle,
+    selectVersion,
     installToGame,
     detectGame,
     setGameDir,

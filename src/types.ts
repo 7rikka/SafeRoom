@@ -60,6 +60,13 @@ export interface ModEntry {
   groupId: string | null;
   /** 同一基名的 VPK 份数（含自己），>1 表示库里有多份，界面标「多」 */
   versions: number;
+  /**
+   * 多版本里**选中的那一份**（文件名小写、只留文件名）。同组的几条拿到同一个值。
+   *
+   * 选中的就是「启用时推给游戏的那一份」：新旧版并存时游戏里只该有一份，用哪一版
+   * 是用户的决定。没选过为 null，界面按「当前版本 > 最新那版」回退。单份的 MOD 恒为 null。
+   */
+  activeVersion?: string | null;
 }
 
 export interface GameLocation {

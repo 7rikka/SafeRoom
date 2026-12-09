@@ -825,6 +825,18 @@ export const api = {
       () => mockApi.setEnabledMany(files, enabled, mode),
     ),
 
+  /**
+   * 多版本里选中哪一份（记在库内 `.saferoom/versions.json`）。
+   *
+   * 选中 = 启用时推给游戏的那一份。这个调用只记选择、不动文件：这一份 MOD 正启着
+   * 的时候，前端还要接着发一次 `setEnabledMany`，后端会把同组的其余版本一起撤掉。
+   * 返回落盘的文件名（小写、只留文件名）。
+   */
+  versionPick: (libraryId: string, fileName: string) =>
+    call<string>("mods_version_pick", { libraryId, fileName }, () =>
+      mockApi.versionPick(fileName),
+    ),
+
   image: (libraryId: string, fileName: string) =>
     call<string | null>("mod_image", { libraryId, fileName }, () => mockApi.image()),
 

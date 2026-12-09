@@ -47,7 +47,7 @@ const {
   analyze,
   noteAuthor,
   sha1Of,
-  toggle,
+  selectVersion,
   isBusy,
 } = useLibrary();
 
@@ -293,6 +293,26 @@ const versions = computed(() => {
 
 /** 正在补算 sha1（读整份 vpk，大包要等一会） */
 const sha1Busy = ref(false);
+
+/**
+ * 「启用时推给游戏的那一份」。
+ *
+ * 后端扫描时算过一遍（磁盘上真在跑的那份优先，其次才是上次记下的选择），把结果
+ * 写在每条的 `activeVersion` 上。这里只把它翻成文件名：选中的文件被删掉、或者
+ * 压根没选过时，回落到列表第一行（最新那份），不会出现「一行都没选中」。
+ */
+const pickedName = computed(() => {
+  const names = versions.value.map((m) => basename(m.fileName).toLowerCase());
+  const want = (
+    versions.value.find((m) => m.activeVersion)?.activeVersion ?? ""
+  ).toLowerCase();
+  if (want && names.includes(want)) return want;
+  return names[0] ?? "";
+});
+
+function isPicked(item: ModEntry): boolean {
+  return basename(item.fileName).toLowerCase() === pickedName.value;
+}
 
 async function fillVersionsSha1() {
   const missing = versions.value.filter((m) => !m.sha1).map((m) => m.fileName);
@@ -965,12 +985,12 @@ watch(
                 <span class="ver-count">{{ versions.length }} 份</span>
               </div>
 
-              <ul class="ver-list">
+              <ul class="ver-list" role="radiogroup" aria-label="选择要推给游戏的版本">
                 <li
                   v-for="(item, index) in versions"
                   :key="item.fileName"
                   class="ver"
-                  :class="{ cur: index === 0 }"
+                  :class="{ cur: index === 0, picked: isPicked(item) }"
                 >
                   <span class="ver-tag">{{ index === 0 ? "最新" : "旧版" }}</span>
                   <span class="ver-name mono" :title="item.fileName">{{ item.fileName }}</span>
@@ -979,17 +999,18 @@ watch(
                     {{ shortDate(item.modifiedAt) }}
                   </span>
                   <button
-                    class="ver-toggle"
-                    :class="{ on: item.enabled }"
+                    class="ver-pick"
+                    role="radio"
+                    :aria-checked="isPicked(item)"
                     :disabled="isBusy(item.fileName)"
                     :title="
-                      item.enabled
-                        ? '禁用这一份（关掉它就不会再被游戏加载）'
-                        : '启用这一份：回退到旧版时点这里，并记得把当前版本关掉'
+                      isPicked(item)
+                        ? '启用时推给游戏的就是这一份'
+                        : '选中这一版：启用这份 MOD 时推它进游戏，同组只会留一份在游戏里'
                     "
-                    @click="toggle(item)"
+                    @click="selectVersion(item)"
                   >
-                    {{ isBusy(item.fileName) ? "…" : item.enabled ? "已启用" : "启用" }}
+                    <span class="ver-pick-dot" />
                   </button>
                   <button
                     class="ver-sha mono"
@@ -1005,8 +1026,9 @@ watch(
                 <Icon name="info" :size="12" />
                 列表里只留当前版本这一行，旧版改名成
                 <span class="mono">&lt;id&gt;_v1.vpk</span>
-                存在库里。回退：在这里启用旧版、顺手把当前版本关掉——两份同时启用，
-                游戏里会各加载一次。
+                存在库里。圆点选中的那一份就是启用时推给游戏的版本——同组只可能有一份
+                在游戏里，选中旧版后当前版本会自动撤掉；这份 MOD 关着的时候只记住选择，
+                下次启用照它推。
               </p>
             </section>
 
@@ -1908,10 +1930,10 @@ dd {
   list-style: none;
 }
 
-/* 一行六格：标签 / 文件名 / 体积 / 时间 / 启用 / sha1 */
+/* 一行六格：标签 / 文件名 / 体积 / 时间 / 选中 / sha1 */
 .ver {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr) 50px 58px 46px 74px;
+  grid-template-columns: 38px minmax(0, 1fr) 50px 58px 18px 74px;
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
@@ -1919,8 +1941,20 @@ dd {
   font-size: 11.5px;
 }
 
-.ver:hover {
+/* 悬停底色只给没选中的行：选中的那行自己有底色，再叠一层会看不出选谁 */
+.ver:hover:not(.picked) {
   background: var(--hover);
+}
+
+/* 选中的那一行整行铺底色。圆点只有 8px，扫一眼容易漏；整行铺开之后
+   「启用时推给游戏的是这一版」不用凑近看。只上底色，不描边、不加左侧色条 ——
+   左边那条红边太重，把一行里最该被看见的东西（圆点和文件名）压下去了。 */
+.ver.picked {
+  background: var(--accent-soft);
+}
+
+.ver:not(.picked):hover .ver-name {
+  color: var(--text);
 }
 
 /* 当前版本压在后面，旧版淡一点：一眼看出哪个在用 */
@@ -1933,16 +1967,27 @@ dd {
 .ver-tag {
   display: inline-grid;
   place-items: center;
-  height: 16px;
+  height: 17px;
+  padding: 0 4px;
+  border: 1px solid transparent;
   border-radius: 4px;
   background: var(--fill-soft);
   color: var(--text-3);
   font-size: 9.5px;
+  line-height: 1;
+  white-space: nowrap;
 }
 
+/* 「最新」是这一组里的身份标记，不是交互态。用绿色描边+浅底把它顶出来，
+   但**不用主色**——主色这一块只留给「选中」那个圆点，不然「最新」和
+   「推给游戏的是它」两种含义会粘成一种颜色。 */
 .ver.cur .ver-tag {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  height: 18px;
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
 .ver-name {
@@ -1984,34 +2029,49 @@ dd {
   background: var(--accent-soft);
 }
 
-/* 版本行里的启用开关：和 sha1 同款胶囊，启用态用主色，让人一眼看出哪份在用 */
-.ver-toggle {
-  padding: 2px 4px;
+/* 版本行里的「选中」圆点：选中那份就是启用时推给游戏的版本，同组只留一份 */
+.ver-pick {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 50%;
   background: var(--panel-2);
-  color: var(--text-3);
-  font-size: 10.5px;
-  text-align: center;
-  white-space: nowrap;
   cursor: pointer;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
+  transition: border-color 0.15s, background 0.15s;
 }
 
-.ver-toggle:hover:not(:disabled) {
-  color: var(--text);
+.ver-pick:hover:not(:disabled) {
   border-color: var(--accent-line);
 }
 
-.ver-toggle.on {
-  color: var(--accent-text);
+.ver-pick-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: transparent;
+  transition: background 0.15s;
+}
+
+.ver-pick[aria-checked="true"] {
   border-color: var(--accent-line);
   background: var(--accent-soft);
 }
 
-.ver-toggle:disabled {
-  opacity: 0.6;
+.ver-pick[aria-checked="true"] .ver-pick-dot {
+  background: var(--accent-text);
+}
+
+.ver-pick:disabled {
+  opacity: 0.55;
   cursor: default;
+}
+
+/* 选中的那份文件名用正文色，其余淡下去：一眼看出推的是哪一版 */
+.ver.picked .ver-name {
+  color: var(--text);
 }
 
 /* ---------- 地图信息：战役 → 建图代码 → 模式 → 关卡表 ---------- */

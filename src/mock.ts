@@ -79,6 +79,7 @@ import {
   REQUEST_MODE_OWN_KEY,
   WORKSHOP_RELAY_DIRECT,
 } from "./types";
+import { basename, vpkVersionBase } from "./utils";
 
 /**
  * 纯前端预览模式（`npm run dev` 直接开浏览器、没有 Tauri 运行时）下的假数据。
@@ -161,6 +162,7 @@ function demoMod(
     workshopUpdated: null,
     groupId: null,
     versions: 1,
+    activeVersion: null,
     ...extra,
   };
 }
@@ -191,6 +193,15 @@ const folderMods: ModEntry[] = [
   {
     ...demoMod("witch_dress.vpk", "女巫换装合集", "Dressmaker", 12_100_000, true, ["角色", "皮肤"], "八套女巫服装，含发光贴图。", 2),
     absPath: "E:\\L4D2-MODS\\witch_dress.vpk",
+    // 演示「多版本」：库里留着上一版，当前选中的是旧版（回退过），游戏里跑的是它
+    versions: 2,
+    activeVersion: "witch_dress_v1.vpk",
+  },
+  {
+    ...demoMod("witch_dress_v1.vpk", "女巫换装合集", "Dressmaker", 11_840_000, true, ["角色", "皮肤"], "八套女巫服装，含发光贴图。", 38),
+    absPath: "E:\\L4D2-MODS\\witch_dress_v1.vpk",
+    versions: 2,
+    activeVersion: "witch_dress_v1.vpk",
   },
   {
     ...demoMod("sound_pack_cn.vpk", "中文语音包", "Localizer", 38_400_000, false, ["音效", "语音"], "全角色中文配音替换。", 5),
@@ -921,6 +932,19 @@ export const mockApi = {
   async scan(libraryId?: string | null): Promise<ScanResult> {
     await delay(420);
     return scanResult(libraryId);
+  },
+
+  /** 演示模式的多版本选择：只记下文件名，同组的条目一起更新（真实路径写 versions.json） */
+  async versionPick(fileName: string): Promise<string> {
+    await delay(60);
+    const picked = basename(fileName).toLowerCase();
+    const base = vpkVersionBase(fileName);
+    for (const list of Object.values(modsByLibrary)) {
+      for (const mod of list) {
+        if (vpkVersionBase(mod.fileName) === base) mod.activeVersion = picked;
+      }
+    }
+    return picked;
   },
 
   /**
