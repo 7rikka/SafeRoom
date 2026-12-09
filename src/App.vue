@@ -474,13 +474,19 @@ function openVpkFromDetail(path: string) {
         @open-vpk="openVpkFromDetail"
       />
 
-      <RequestModeDialog v-if="showRequestMode" @done="onModeChosen" />
+      <!-- 这些弹窗的挂载由 v-if 在父级控制，过渡只能包在这里：
+           组件内部写 Transition 没用——整棵子树被卸载时不走离开钩子 -->
+      <Transition name="ovl">
+        <RequestModeDialog v-if="showRequestMode" @done="onModeChosen" />
+      </Transition>
 
-      <CreateLibraryDialog
-        v-if="showCreateLibrary"
-        @close="showCreateLibrary = false"
-        @created="onLibraryCreated"
-      />
+      <Transition name="ovl">
+        <CreateLibraryDialog
+          v-if="showCreateLibrary"
+          @close="showCreateLibrary = false"
+          @created="onLibraryCreated"
+        />
+      </Transition>
 
       <DropImport :disabled="view === 'toolbox' || view === 'settings'" />
       <ApplyListDialog />

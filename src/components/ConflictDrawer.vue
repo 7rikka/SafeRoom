@@ -1003,6 +1003,7 @@ watch(visible, (on) => {
 
 <template>
   <Teleport to="body">
+    <Transition name="win">
     <div v-if="visible" class="overlay" @click.self="close">
       <section class="win" role="dialog" aria-modal="true" aria-label="路径冲突检测">
         <header class="head">
@@ -1291,6 +1292,7 @@ watch(visible, (on) => {
         </div>
       </section>
     </div>
+    </Transition>
   </Teleport>
 
   <!--
@@ -1323,6 +1325,42 @@ watch(visible, (on) => {
 </template>
 
 <style scoped>
+/*
+ * 进出场：这扇是「应用内全屏」窗口（height: 100%，四周只留 8px），不能套对话框
+ * 那套 translateY(6px) + scale(.97)——整块缩 3% 会让人以为整个应用在缩放。
+ * 沿用原本克制的 scale(.99)，退场比进场快。
+ */
+.win-enter-active {
+  transition: opacity 0.16s ease;
+}
+.win-leave-active {
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+.win-enter-from,
+.win-leave-to {
+  opacity: 0;
+}
+.win-enter-active .win {
+  transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.3, 1);
+}
+.win-leave-active .win {
+  transition: transform 0.12s cubic-bezier(0.4, 0, 1, 1);
+}
+.win-enter-from .win,
+.win-leave-to .win {
+  transform: scale(0.99);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .win-enter-active,
+  .win-leave-active,
+  .win-enter-active .win,
+  .win-leave-active .win {
+    transition-duration: 0.01ms;
+  }
+}
+
 .overlay {
   position: fixed;
   inset: 0;
@@ -1336,20 +1374,6 @@ watch(visible, (on) => {
   justify-content: center;
   /* 应用内全屏：四周只留一圈边，看起来是一扇盖住整个应用的窗口 */
   padding: 8px;
-  animation: fade-in 0.18s ease both;
-}
-
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
-}
-
-@keyframes win-in {
-  from {
-    opacity: 0;
-    transform: scale(0.99);
-  }
 }
 
 .win {
@@ -1363,7 +1387,6 @@ watch(visible, (on) => {
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   box-shadow: var(--shadow-lg);
-  animation: win-in 0.18s cubic-bezier(0.2, 0.8, 0.3, 1) both;
 }
 
 .head {

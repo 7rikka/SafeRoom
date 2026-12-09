@@ -68,7 +68,7 @@ onUnmounted(() => {
 <template>
   <Teleport to="body">
     <div class="overlay" @click.self="emit('close')">
-      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="新建 MOD 库">
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="新建 MOD 库">
         <header class="head">
           <div class="head-text">
             <span class="eyebrow">新建 MOD 库</span>
@@ -146,13 +146,6 @@ onUnmounted(() => {
   place-items: center;
   background: var(--overlay);
   backdrop-filter: blur(3px);
-  animation: fade-in 0.16s ease both;
-}
-
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
 }
 
 .dialog {
@@ -293,16 +286,5 @@ onUnmounted(() => {
   padding: 12px 18px;
   border-top: 1px solid var(--border);
   background: var(--fill-soft);
-}
-
-.fade-up {
-  animation: fade-up 0.2s cubic-bezier(0.2, 0.8, 0.3, 1) both;
-}
-
-@keyframes fade-up {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.99);
-  }
 }
 </style>

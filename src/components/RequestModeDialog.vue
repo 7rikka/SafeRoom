@@ -124,7 +124,7 @@ function onKeyLeave(el: Element, done: () => void) {
   <Teleport to="body">
     <!-- 不点遮罩关闭、不监听 Esc：这是首启的必答题，没有「稍后再说」这条路 -->
     <div class="overlay">
-      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="选择访问模式">
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="选择访问模式">
         <header class="head">
           <span class="eyebrow">首次使用</span>
           <h2>选择读取工坊信息的方式</h2>
@@ -245,13 +245,6 @@ function onKeyLeave(el: Element, done: () => void) {
   padding: 20px;
   background: var(--overlay);
   backdrop-filter: blur(4px);
-  animation: fade-in 0.16s ease both;
-}
-
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
 }
 
 .dialog {

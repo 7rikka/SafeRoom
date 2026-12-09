@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import { formatBytes, formatDate } from "@/utils";
 import type { ModUpdate } from "@/types";
@@ -33,6 +33,14 @@ const failedRows = computed(() => props.rows.filter((r) => r.error));
 const okRows = computed(() => props.rows.filter((r) => !r.error));
 
 const updating = ref(false);
+
+// 和别的对话框保持同一手感：Esc 关闭。更新进行中不响应——中途把进度关掉
+// 只会让人以为任务被取消了，而任务其实还在跑。
+function onKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && !updating.value) emit("close");
+}
+onMounted(() => window.addEventListener("keydown", onKey));
+onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 function updateAll() {
   updating.value = true;

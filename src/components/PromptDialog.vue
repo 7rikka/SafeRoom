@@ -59,7 +59,7 @@ function onKey(event: KeyboardEvent) {
 <template>
   <Teleport to="body">
     <!-- overlay / dialog 这两个类名是皮肤钩子：雾璃只认它们（glass + 22px 圆角） -->
-    <Transition name="dlg">
+    <Transition name="ovl">
       <div v-if="state.open" class="prompt-overlay overlay" @click.self="cancel">
         <div class="prompt-box dialog" role="dialog" aria-modal="true" :aria-label="state.title">
           <h3 class="prompt-title">{{ state.title }}</h3>

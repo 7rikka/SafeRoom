@@ -272,6 +272,7 @@ onUnmounted(detach);
     </button>
 
     <Teleport to="body">
+      <Transition name="pop">
       <div
         v-if="open"
         ref="panel"
@@ -359,11 +360,32 @@ onUnmounted(detach);
           <button class="tf-link" :disabled="!selectedCount" @click="clearAll()">清空</button>
         </div>
       </div>
+      </Transition>
     </Teleport>
   </div>
 </template>
 
 <style scoped>
+/* 弹出层：和右键菜单同一套参数（110ms 淡入 + 上浮 3px），两处手感一致 */
+.pop-enter-active {
+  transition: opacity 0.11s ease, transform 0.11s ease;
+}
+.pop-leave-active {
+  transition: opacity 0.09s ease, transform 0.09s ease;
+}
+.pop-enter-from,
+.pop-leave-to {
+  opacity: 0;
+  transform: translateY(-3px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop-enter-active,
+  .pop-leave-active {
+    transition-duration: 0.01ms;
+  }
+}
+
 .tf {
   flex: 0 0 auto;
 }

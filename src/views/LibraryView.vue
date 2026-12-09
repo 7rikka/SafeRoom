@@ -1785,25 +1785,30 @@ function openBatchDelete(event: MouseEvent) {
       </footer>
     </template>
 
-    <UpdateModsDialog
-      v-if="showUpdates"
-      :rows="updates"
-      :busy="updatingMods"
-      :library-name="activeLibrary?.name ?? '当前库'"
-      :scope-note="updatesScope"
-      @update="updateOne"
-      @rescan="refresh()"
-      @close="showUpdates = false"
-    />
+    <!-- 组件的挂载由父级 v-if 控制，过渡只能包在这里 -->
+    <Transition name="ovl">
+      <UpdateModsDialog
+        v-if="showUpdates"
+        :rows="updates"
+        :busy="updatingMods"
+        :library-name="activeLibrary?.name ?? '当前库'"
+        :scope-note="updatesScope"
+        @update="updateOne"
+        @rescan="refresh()"
+        @close="showUpdates = false"
+      />
+    </Transition>
 
-    <ModListsDialog
-      v-if="showLists"
-      :library-id="activeLibrary?.id ?? null"
-      :library-name="activeLibrary?.name ?? '当前库'"
-      :mods="mods"
-      @close="closeListsDialog"
-      @goto="emit('goto', $event)"
-    />
+    <Transition name="ovl">
+      <ModListsDialog
+        v-if="showLists"
+        :library-id="activeLibrary?.id ?? null"
+        :library-name="activeLibrary?.name ?? '当前库'"
+        :mods="mods"
+        @close="closeListsDialog"
+        @goto="emit('goto', $event)"
+      />
+    </Transition>
 
     <ContextMenu
       v-if="menu"

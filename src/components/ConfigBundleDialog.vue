@@ -390,13 +390,6 @@ function onKey(e: KeyboardEvent) {
   place-items: center;
   background: var(--overlay);
   backdrop-filter: blur(3px);
-  animation: fade-in 0.16s ease both;
-}
-
-@keyframes fade-in {
-  from {
-    opacity: 0;
-  }
 }
 
 .dialog {

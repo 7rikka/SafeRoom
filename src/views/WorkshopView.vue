@@ -1174,23 +1174,27 @@ function openInSteam(id: string) {
       </div>
     </section>
 
-    <ImageLightbox
-      v-if="lightbox !== null"
-      :urls="bigShots"
-      :index="lightbox"
-      :alt="displayTitle"
-      @close="lightbox = null"
-      @change="lightbox = $event"
-    />
+    <Transition name="lb">
+      <ImageLightbox
+        v-if="lightbox !== null"
+        :urls="bigShots"
+        :index="lightbox"
+        :alt="displayTitle"
+        @close="lightbox = null"
+        @change="lightbox = $event"
+      />
+    </Transition>
 
     <!-- 合集封面大图 -->
-    <ImageLightbox
-      v-if="coverOpen && collection?.previewUrl"
-      :urls="[collection.previewUrl]"
-      :index="0"
-      :alt="collection.title"
-      @close="coverOpen = false"
-    />
+    <Transition name="lb">
+      <ImageLightbox
+        v-if="coverOpen && collection?.previewUrl"
+        :urls="[collection.previewUrl]"
+        :index="0"
+        :alt="collection.title"
+        @close="coverOpen = false"
+      />
+    </Transition>
 
     <!-- 解析结果：封面 + 标题/简介 + 右栏统计，和合集卡片一套版式 -->
     <article
@@ -1725,11 +1729,13 @@ function openInSteam(id: string) {
     </template>
 
     <!-- 收藏列表：右上角按钮打开，独立弹窗。选一条就切到解析页看详情 -->
-    <FavoritesDialog
-      v-if="favOpen"
-      @close="favOpen = false"
-      @resolve="openFromBrowse"
-    />
+    <Transition name="ovl">
+      <FavoritesDialog
+        v-if="favOpen"
+        @close="favOpen = false"
+        @resolve="openFromBrowse"
+      />
+    </Transition>
   </section>
 </template>
 

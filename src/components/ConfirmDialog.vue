@@ -53,7 +53,7 @@ function onKey(e: KeyboardEvent) {
 
 <template>
   <Teleport to="body">
-    <Transition name="dlg">
+    <Transition name="ovl">
       <div
         v-if="state.open"
         class="confirm-overlay overlay"

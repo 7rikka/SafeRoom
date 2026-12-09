@@ -322,6 +322,7 @@ async function confirmImport() {
 <template>
   <!-- 拖拽遮罩：盖住整个窗口，明确告诉用户「松手就导入」 -->
   <Teleport to="body">
+    <Transition name="drop">
     <div v-if="dragging" class="drop-overlay">
       <div class="drop-frame">
         <div class="drop-mark">
@@ -335,6 +336,7 @@ async function confirmImport() {
         </p>
       </div>
     </div>
+    </Transition>
 
     <!-- 松开后的确认弹窗：勾选 + 复制/移动。点窗口外面**不关**：这里面装的是刚拖进来的
          一批文件，误点一下就全没了，只能重新拖一次。要关走右上角 × 或「取消」。 -->
@@ -481,6 +483,26 @@ async function confirmImport() {
 </template>
 
 <style scoped>
+/* 拖拽提示：快进慢出。进来要跟手（80ms，拖拽本来就急），出去从容一点 */
+.drop-enter-active {
+  transition: opacity 0.08s ease;
+}
+.drop-leave-active {
+  transition: opacity 0.16s ease;
+  pointer-events: none;
+}
+.drop-enter-from,
+.drop-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .drop-enter-active,
+  .drop-leave-active {
+    transition-duration: 0.01ms;
+  }
+}
+
 /* ---------- 拖拽遮罩 ---------- */
 
 .drop-overlay {

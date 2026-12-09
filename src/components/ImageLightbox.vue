@@ -264,6 +264,29 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/*
+ * 大图预览只淡，不做位移：它是铺满全屏的一整块黑，跟着平移会露出下面的页面。
+ * 由调用方的 `<Transition name="lb">` 驱动（两处调用各包一层）。
+ */
+.lb-enter-active {
+  transition: opacity 0.16s ease;
+}
+.lb-leave-active {
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+.lb-enter-from,
+.lb-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lb-enter-active,
+  .lb-leave-active {
+    transition-duration: 0.01ms;
+  }
+}
+
 .lightbox {
   position: fixed;
   inset: 0;

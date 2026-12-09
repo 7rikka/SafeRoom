@@ -68,7 +68,7 @@ void favorites.load();
 <template>
   <Teleport to="body">
     <div class="overlay" @click.self="emit('close')">
-      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="工坊收藏">
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="工坊收藏">
         <header class="head">
           <div class="head-title">
             <span class="head-icon"><Icon name="star" :size="15" /></span>

@@ -255,39 +255,51 @@ input[type="password"]::-webkit-textfield-decoration-container {
 }
 
 /*
- * 「遮罩 + 面板」弹窗的通用进出场：外层套 `<Transition name="dlg">` 即可。
+ * 「遮罩 + 面板」浮层的通用进出场：外层套 `<Transition name="ovl">` 即可。
+ * 全站所有对话框共用这一套，改时长只改这里。
  *
- * 位移和缩放写在后代 `.dialog` 上：遮罩只需要淡，面板才需要「落下来」。
- * 退场比进场快（120 vs 170）——关门本来就该利索，开门的稍慢才有分量。
+ * 遮罩只淡；位移和缩放写在后代面板上——遮罩整块平移会让背后的桌面跟着晃，
+ * 只有面板「落下来」才对。退场比进场快（120 vs 180）：关门该利索，开门稍慢才有分量。
+ *
+ * 面板那一串类名不是凑数：这些组件历史上各写各的类（.dialog / .dlg /
+ * .fp-dialog / .apply-box / .upd-box），改名会牵动雾璃皮肤的钩子和几十条
+ * scoped 规则。这里用 :where() 包起来，特异性归零——任何组件自己的样式都能
+ * 盖过它，不会因为「过渡规则太强势」把某个面板的定位弄坏。
+ *
+ * 注意：面板上原有的 `fade-up` / `fade-in` 这类 **animation** 必须摘掉。
+ * animation 的优先级高于 transition 和普通声明，fill-mode:both 会把 opacity
+ * 和 transform 锁死在终值上，结果是进场照旧、退场完全没有淡出。
  */
-.dlg-enter-active {
+.ovl-enter-active,
+.ovl-leave-active {
   transition: opacity 0.16s ease;
 }
-.dlg-leave-active {
-  transition: opacity 0.12s ease;
+.ovl-leave-active {
+  transition-duration: 0.12s;
   /* 正在淡出的这层别再接收点击，否则点到的是「已经要关掉的东西」 */
   pointer-events: none;
 }
-.dlg-enter-from,
-.dlg-leave-to {
+.ovl-enter-from,
+.ovl-leave-to {
   opacity: 0;
 }
-.dlg-enter-active .dialog {
+
+.ovl-enter-active :where(.dialog, .dlg, .fp-dialog, .apply-box, .upd-box) {
   transition: transform 0.18s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
-.dlg-leave-active .dialog {
+.ovl-leave-active :where(.dialog, .dlg, .fp-dialog, .apply-box, .upd-box) {
   transition: transform 0.12s cubic-bezier(0.4, 0, 1, 1);
 }
-.dlg-enter-from .dialog,
-.dlg-leave-to .dialog {
+.ovl-enter-from :where(.dialog, .dlg, .fp-dialog, .apply-box, .upd-box),
+.ovl-leave-to :where(.dialog, .dlg, .fp-dialog, .apply-box, .upd-box) {
   transform: translateY(6px) scale(0.97);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dlg-enter-active,
-  .dlg-leave-active,
-  .dlg-enter-active .dialog,
-  .dlg-leave-active .dialog {
+  .ovl-enter-active,
+  .ovl-leave-active,
+  .ovl-enter-active :where(.dialog, .dlg, .fp-dialog, .apply-box, .upd-box),
+  .ovl-leave-active :where(.dialog, .dlg, .fp-dialog, .apply-box, .upd-box) {
     transition-duration: 0.01ms;
   }
 }

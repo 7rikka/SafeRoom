@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import type { VerifySteps } from "@/types";
 import {
@@ -36,6 +36,13 @@ const emit = defineEmits<{
 }>();
 
 const steps = ref<VerifySteps>(normalizeSteps(loadSteps()));
+
+// 和其它对话框一致：Esc 关闭（这一步只是选项目，关掉不丢任何东西）
+function onKey(e: KeyboardEvent) {
+  if (e.key === "Escape") emit("close");
+}
+onMounted(() => window.addEventListener("keydown", onKey));
+onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 const picked = computed(() => stepCount(steps.value));
 const everything = computed(() => isEveryStep(steps.value));

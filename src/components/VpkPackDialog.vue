@@ -50,7 +50,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 <template>
   <Teleport to="body">
     <div class="overlay">
-      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="封包">
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="封包">
         <header class="head">
           <div class="head-title">
             <Icon name="package" :size="16" />

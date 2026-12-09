@@ -1445,7 +1445,7 @@ onUnmounted(() => {
 <template>
   <Teleport to="body">
     <div class="overlay" @click.self="emit('close')">
-      <div class="dialog fade-up" role="dialog" aria-modal="true" aria-label="MOD 清单">
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="MOD 清单">
         <header class="head">
           <div class="head-title">
             <Icon name="lists" :size="16" />

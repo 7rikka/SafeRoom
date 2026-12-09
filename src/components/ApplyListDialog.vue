@@ -175,6 +175,7 @@ function onKey(e: KeyboardEvent) {
 
 <template>
   <Teleport to="body">
+    <Transition name="ovl">
     <div
       v-if="open"
       class="apply-overlay"
@@ -377,6 +378,7 @@ function onKey(e: KeyboardEvent) {
         </footer>
       </div>
     </div>
+    </Transition>
   </Teleport>
 </template>
 
