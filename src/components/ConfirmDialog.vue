@@ -53,50 +53,52 @@ function onKey(e: KeyboardEvent) {
 
 <template>
   <Teleport to="body">
-    <div
-      v-if="state.open"
-      class="confirm-overlay overlay"
-      @click.self="settle(false)"
-      @keydown="onKey"
-    >
+    <Transition name="dlg">
       <div
-        ref="boxEl"
-        class="confirm-box dialog"
-        role="alertdialog"
-        aria-modal="true"
-        :aria-label="state.title"
-        tabindex="-1"
+        v-if="state.open"
+        class="confirm-overlay overlay"
+        @click.self="settle(false)"
+        @keydown="onKey"
       >
-        <h3 class="confirm-title">{{ state.title }}</h3>
-        <p v-if="state.message" class="confirm-msg">{{ state.message }}</p>
-        <p v-if="state.detail" class="confirm-detail">{{ state.detail }}</p>
-        <div class="confirm-actions">
-          <template v-if="state.actions?.length">
-            <button
-              v-for="action in state.actions"
-              :key="action.value"
-              class="btn"
-              :class="action.primary ? 'btn-primary' : ''"
-              @click="settleChoice(action.value)"
-            >
-              {{ action.label }}
-            </button>
-          </template>
-          <template v-else>
-            <button ref="cancelBtn" class="btn" @click="settle(false)">
-              {{ state.cancelText || "取消" }}
-            </button>
-            <button
-              class="btn"
-              :class="state.danger ? 'cf-danger' : 'btn-primary'"
-              @click="settle(true)"
-            >
-              {{ state.confirmText || "确定" }}
-            </button>
-          </template>
+        <div
+          ref="boxEl"
+          class="confirm-box dialog"
+          role="alertdialog"
+          aria-modal="true"
+          :aria-label="state.title"
+          tabindex="-1"
+        >
+          <h3 class="confirm-title">{{ state.title }}</h3>
+          <p v-if="state.message" class="confirm-msg">{{ state.message }}</p>
+          <p v-if="state.detail" class="confirm-detail">{{ state.detail }}</p>
+          <div class="confirm-actions">
+            <template v-if="state.actions?.length">
+              <button
+                v-for="action in state.actions"
+                :key="action.value"
+                class="btn"
+                :class="action.primary ? 'btn-primary' : ''"
+                @click="settleChoice(action.value)"
+              >
+                {{ action.label }}
+              </button>
+            </template>
+            <template v-else>
+              <button ref="cancelBtn" class="btn" @click="settle(false)">
+                {{ state.cancelText || "取消" }}
+              </button>
+              <button
+                class="btn"
+                :class="state.danger ? 'cf-danger' : 'btn-primary'"
+                @click="settle(true)"
+              >
+                {{ state.confirmText || "确定" }}
+              </button>
+            </template>
+          </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>
 

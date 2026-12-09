@@ -59,32 +59,34 @@ function onKey(event: KeyboardEvent) {
 <template>
   <Teleport to="body">
     <!-- overlay / dialog 这两个类名是皮肤钩子：雾璃只认它们（glass + 22px 圆角） -->
-    <div v-if="state.open" class="prompt-overlay overlay" @click.self="cancel">
-      <div class="prompt-box dialog" role="dialog" aria-modal="true" :aria-label="state.title">
-        <h3 class="prompt-title">{{ state.title }}</h3>
-        <p v-if="state.message" class="prompt-msg">{{ state.message }}</p>
-        <label v-if="state.label" class="prompt-label">{{ state.label }}</label>
-        <input
-          ref="inputEl"
-          v-model="draft"
-          class="input prompt-input"
-          spellcheck="false"
-          :placeholder="state.placeholder ?? ''"
-          :maxlength="state.maxLength"
-          @keydown="onKey"
-        />
-        <p class="prompt-foot">
-          <span v-if="!canSubmit" class="faint">名称不能为空</span>
-          <span v-else-if="state.maxLength" class="faint">{{ trimmed.length }} / {{ state.maxLength }}</span>
-        </p>
-        <div class="prompt-actions">
-          <button class="btn" @click="cancel">取消</button>
-          <button class="btn btn-primary" :disabled="!canSubmit" @click="submit">
-            {{ state.confirmText || "确定" }}
-          </button>
+    <Transition name="dlg">
+      <div v-if="state.open" class="prompt-overlay overlay" @click.self="cancel">
+        <div class="prompt-box dialog" role="dialog" aria-modal="true" :aria-label="state.title">
+          <h3 class="prompt-title">{{ state.title }}</h3>
+          <p v-if="state.message" class="prompt-msg">{{ state.message }}</p>
+          <label v-if="state.label" class="prompt-label">{{ state.label }}</label>
+          <input
+            ref="inputEl"
+            v-model="draft"
+            class="input prompt-input"
+            spellcheck="false"
+            :placeholder="state.placeholder ?? ''"
+            :maxlength="state.maxLength"
+            @keydown="onKey"
+          />
+          <p class="prompt-foot">
+            <span v-if="!canSubmit" class="faint">名称不能为空</span>
+            <span v-else-if="state.maxLength" class="faint">{{ trimmed.length }} / {{ state.maxLength }}</span>
+          </p>
+          <div class="prompt-actions">
+            <button class="btn" @click="cancel">取消</button>
+            <button class="btn btn-primary" :disabled="!canSubmit" @click="submit">
+              {{ state.confirmText || "确定" }}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </Teleport>
 </template>
 

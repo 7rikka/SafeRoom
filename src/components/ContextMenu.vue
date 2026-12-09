@@ -151,59 +151,63 @@ const subItems = computed(() => {
 
 <template>
   <Teleport to="body">
-    <div
-      ref="rootEl"
-      class="ctx"
-      :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
-      role="menu"
-      @contextmenu.prevent
-    >
-      <template v-for="item in visible" :key="item.key">
-        <div v-if="item.divider" class="ctx-divider" role="separator" />
-        <button
-          v-else
-          :data-key="item.key"
-          class="ctx-item"
-          :class="{ danger: item.danger, off: item.disabled, open: openSub?.key === item.key }"
-          role="menuitem"
-          :disabled="item.disabled"
-          @mouseenter="openSubmenu(item, $event)"
-          @click="pick(item)"
-        >
-          <Icon v-if="item.icon" :name="item.icon" :size="14" class="ctx-icon" />
-          <span class="ctx-label">{{ item.label }}</span>
-          <span v-if="item.hint" class="ctx-hint">{{ item.hint }}</span>
-          <Icon v-if="item.children?.length" name="chevronRight" :size="12" class="ctx-arrow" />
-        </button>
-      </template>
-      <p v-if="!visible.length" class="ctx-empty">{{ emptyHint ?? "没有可用操作" }}</p>
-    </div>
+    <Transition name="ctx" appear>
+      <div
+        ref="rootEl"
+        class="ctx"
+        :style="{ left: `${pos.left}px`, top: `${pos.top}px` }"
+        role="menu"
+        @contextmenu.prevent
+      >
+        <template v-for="item in visible" :key="item.key">
+          <div v-if="item.divider" class="ctx-divider" role="separator" />
+          <button
+            v-else
+            :data-key="item.key"
+            class="ctx-item"
+            :class="{ danger: item.danger, off: item.disabled, open: openSub?.key === item.key }"
+            role="menuitem"
+            :disabled="item.disabled"
+            @mouseenter="openSubmenu(item, $event)"
+            @click="pick(item)"
+          >
+            <Icon v-if="item.icon" :name="item.icon" :size="14" class="ctx-icon" />
+            <span class="ctx-label">{{ item.label }}</span>
+            <span v-if="item.hint" class="ctx-hint">{{ item.hint }}</span>
+            <Icon v-if="item.children?.length" name="chevronRight" :size="12" class="ctx-arrow" />
+          </button>
+        </template>
+        <p v-if="!visible.length" class="ctx-empty">{{ emptyHint ?? "没有可用操作" }}</p>
+      </div>
+    </Transition>
 
-    <div
-      v-if="openSub && subItems.length"
-      ref="subEl"
-      class="ctx sub"
-      :style="{ left: `${openSub.left}px`, top: `${openSub.top}px` }"
-      role="menu"
-      @contextmenu.prevent
-    >
-      <!-- 子菜单也要走 divider 分支：直接 v-for 渲染成 button，分隔线会变成一条 30px 的空白 -->
-      <template v-for="item in subItems" :key="item.key">
-        <div v-if="item.divider" class="ctx-divider" role="separator" />
-        <button
-          v-else
-          class="ctx-item"
-          :class="{ danger: item.danger, off: item.disabled }"
-          role="menuitem"
-          :disabled="item.disabled"
-          @click="pick(item)"
-        >
-          <Icon v-if="item.icon" :name="item.icon" :size="14" class="ctx-icon" />
-          <span class="ctx-label">{{ item.label }}</span>
-          <span v-if="item.hint" class="ctx-hint">{{ item.hint }}</span>
-        </button>
-      </template>
-    </div>
+    <Transition name="ctx" appear>
+      <div
+        v-if="openSub && subItems.length"
+        ref="subEl"
+        class="ctx sub"
+        :style="{ left: `${openSub.left}px`, top: `${openSub.top}px` }"
+        role="menu"
+        @contextmenu.prevent
+      >
+        <!-- 子菜单也要走 divider 分支：直接 v-for 渲染成 button，分隔线会变成一条 30px 的空白 -->
+        <template v-for="item in subItems" :key="item.key">
+          <div v-if="item.divider" class="ctx-divider" role="separator" />
+          <button
+            v-else
+            class="ctx-item"
+            :class="{ danger: item.danger, off: item.disabled }"
+            role="menuitem"
+            :disabled="item.disabled"
+            @click="pick(item)"
+          >
+            <Icon v-if="item.icon" :name="item.icon" :size="14" class="ctx-icon" />
+            <span class="ctx-label">{{ item.label }}</span>
+            <span v-if="item.hint" class="ctx-hint">{{ item.hint }}</span>
+          </button>
+        </template>
+      </div>
+    </Transition>
   </Teleport>
 </template>
 
@@ -219,6 +223,22 @@ const subItems = computed(() => {
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-lg);
   backdrop-filter: blur(10px);
+}
+
+/*
+ * 出场：右键那一瞬间从光标处轻轻落下。
+ *
+ * 只做进场——菜单是被调用方 `v-if` 直接摘掉的，没有退场的时机（见模板里的说明）。
+ * 110ms 足够盖住「啪」地一下，再长就会觉得菜单在等人。
+ */
+.ctx-enter-active {
+  transition: opacity 0.11s ease, transform 0.11s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.ctx-enter-from {
+  opacity: 0;
+  /* 只挪 3px、不缩放：clamp() 在 mounted 那一刻量尺寸，缩放会让量到的宽高偏小，
+     菜单贴着视口边缘时就会溢出去几像素 */
+  transform: translateY(-3px);
 }
 
 .ctx.sub {

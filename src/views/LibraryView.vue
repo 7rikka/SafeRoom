@@ -1862,6 +1862,45 @@ function openBatchDelete(event: MouseEvent) {
   flex: 0 0 auto;
 }
 
+/*
+ * 表格 / 卡片切换时，新容器淡着落定。
+ *
+ * 两个容器是 `v-if / v-else-if` 的互斥分支，切换时旧的被摘掉、新的新建，
+ * 所以挂在容器自己身上的 animation 每次都重放，不必再包一层 `<Transition>`。
+ *
+ * 「大图 ↔ 缩略图」不换容器，只给 `.grid` 加 `.sm`：同一个 animation 名字在
+ * 元素没重建时不会重播，所以缩略图那条换一个名字——名字一变就是一条新动画。
+ * 两套排法差别只在卡片尺寸，淡入即可，位移反而会显得整块版面在跳。
+ */
+.list-body > .table,
+.list-body > .grid {
+  animation: view-in 0.16s cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+.list-body > .grid.sm {
+  animation-name: view-in-soft;
+}
+
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@keyframes view-in-soft {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .list-body > .table,
+  .list-body > .grid {
+    animation: none;
+  }
+}
+
 /* 空态在列表区里垂直居中，不要贴在上沿 */
 .list-area > .empty {
   margin: auto 0;

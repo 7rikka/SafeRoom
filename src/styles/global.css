@@ -254,6 +254,44 @@ input[type="password"]::-webkit-textfield-decoration-container {
   display: none;
 }
 
+/*
+ * 「遮罩 + 面板」弹窗的通用进出场：外层套 `<Transition name="dlg">` 即可。
+ *
+ * 位移和缩放写在后代 `.dialog` 上：遮罩只需要淡，面板才需要「落下来」。
+ * 退场比进场快（120 vs 170）——关门本来就该利索，开门的稍慢才有分量。
+ */
+.dlg-enter-active {
+  transition: opacity 0.16s ease;
+}
+.dlg-leave-active {
+  transition: opacity 0.12s ease;
+  /* 正在淡出的这层别再接收点击，否则点到的是「已经要关掉的东西」 */
+  pointer-events: none;
+}
+.dlg-enter-from,
+.dlg-leave-to {
+  opacity: 0;
+}
+.dlg-enter-active .dialog {
+  transition: transform 0.18s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.dlg-leave-active .dialog {
+  transition: transform 0.12s cubic-bezier(0.4, 0, 1, 1);
+}
+.dlg-enter-from .dialog,
+.dlg-leave-to .dialog {
+  transform: translateY(6px) scale(0.97);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dlg-enter-active,
+  .dlg-leave-active,
+  .dlg-enter-active .dialog,
+  .dlg-leave-active .dialog {
+    transition-duration: 0.01ms;
+  }
+}
+
 .chip {
   display: inline-flex;
   align-items: center;

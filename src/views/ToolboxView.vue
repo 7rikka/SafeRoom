@@ -6103,6 +6103,34 @@ function copyXhairAutoexec() {
   display: flex;
 }
 
+/*
+ * 切换页签时，内容淡着浮上来。
+ *
+ * 没给六个 pane 各套一个 `<Transition>`：它们在模板里是 `v-if / v-else-if / v-else`
+ * 一条链，要各包一层就得拆成六个互不相干的 `v-if`——六个条件从此不再互相排斥，
+ * 今天改对一个、明天加一个，就是两屏内容叠在一起。而 pane 在切页签时是**新建**的，
+ * 挂在 `.pane` 上的 animation 每次切换都会重放，效果一样，还不用碰模板。
+ *
+ * 只做进场：旧 pane 已经被 v-if 摘掉，没有可退场的对象。想让两页交叉淡入就得
+ * 把它们同时留在流里，那会先把页面撑高一次、再收回来，滚动条跳一下比动画更显眼。
+ */
+.pane {
+  animation: pane-in 0.16s cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+@keyframes pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pane {
+    animation: none;
+  }
+}
+
 .view-fill .vpk-grid {
   flex: 1 1 auto;
   min-height: 0;
