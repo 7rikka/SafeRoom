@@ -53,6 +53,7 @@ const {
   refresh,
   detectGame,
   openAddonsDir,
+  openGameAddonsDir,
   settings,
   isBusy,
   activeLibrary,
@@ -1373,6 +1374,20 @@ function openBatchDelete(event: MouseEvent) {
         <button class="btn btn-ghost" :disabled="!activeLibrary" @click="openAddonsDir">
           <Icon name="folder" :size="15" />
           打开库目录
+        </button>
+        <!-- 和上面那个不是一回事：库可能在别的盘，这个开的是游戏安装目录下的 addons -->
+        <button
+          class="btn btn-ghost"
+          :disabled="!location"
+          :title="
+            location
+              ? `打开游戏自带的 addons：${location.addonsDir}`
+              : '还没找到游戏目录，先在「设置 → 游戏目录」里填一下'
+          "
+          @click="openGameAddonsDir"
+        >
+          <Icon name="layers" :size="15" />
+          打开 Addons
         </button>
         <button class="btn btn-primary" :disabled="!activeLibrary || scanning" @click="refresh()">
           <Icon name="refresh" :size="15" :class="{ spin: scanning && scanSlow }" />
