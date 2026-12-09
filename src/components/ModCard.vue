@@ -262,13 +262,13 @@ onBeforeUnmount(() => {
 
       <!-- 徽章排一行：以前每个都是 absolute top-left，同时出现会互相盖住 -->
       <div class="badge-row">
-        <!-- 来源标签：工坊 / 本地导入同级，同一位置、同一配色 -->
-        <span v-if="mod.isWorkshop" class="badge workshop">创意工坊</span>
-        <span v-else-if="isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
         <span v-if="mod.groupId" class="badge group-of" title="属于一个合集：这些 VPK 必须一起用">合集</span>
         <span v-if="mod.versions > 1" class="badge many" :title="`库里还有同名的其它版本（共 ${mod.versions} 份）`">
           多版本
         </span>
+        <!-- 来源标签排最后：和列表视图同一个规矩，位置钉死才好扫读 -->
+        <span v-if="mod.isWorkshop" class="badge workshop">创意工坊</span>
+        <span v-else-if="isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
       </div>
       <span v-if="!mod.valid" class="badge broken">
         <Icon name="alert" :size="11" /> 无法解析

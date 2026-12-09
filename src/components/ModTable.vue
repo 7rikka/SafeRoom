@@ -912,11 +912,6 @@ const groupDropTarget = ref<string | null>(null);
              放在 name-cell 里由 flex 居中，才和体积数字、合集行的「合集」标签在同一条水平线上 -->
         <span class="badges">
           <span v-if="row.mod.customTitle" class="mini custom" title="使用了自定义名称">自定义</span>
-          <!-- 来源标签：工坊 / 本地导入是同一类信息，同一位置、同一样式 -->
-          <span v-if="row.mod.isWorkshop" class="mini workshop">创意工坊</span>
-          <span v-else-if="isLocalMod(row.mod)" class="mini local" title="从本地文件导入的 MOD">
-            本地导入
-          </span>
           <span v-if="row.mod.versions > 1" class="mini many" :title="`库里还有同名的其它版本（共 ${row.mod.versions} 份）`">
             多版本
           </span>
@@ -924,6 +919,12 @@ const groupDropTarget = ref<string | null>(null);
             合集
           </span>
           <span v-if="!row.mod.valid" class="mini danger">无法解析</span>
+          <!-- 来源标签固定排在最右：它说的是「这文件从哪来」，一份 MOD 只有一个来源，
+               位置钉死才好在一长列里成列扫读；临时状态类的标签在它左边流动，不会把它挤走 -->
+          <span v-if="row.mod.isWorkshop" class="mini workshop">创意工坊</span>
+          <span v-else-if="isLocalMod(row.mod)" class="mini local" title="从本地文件导入的 MOD">
+            本地导入
+          </span>
         </span>
       </div>
 
