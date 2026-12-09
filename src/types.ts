@@ -229,6 +229,8 @@ export interface Settings {
   meteredGuard: boolean;
   /** 下载任务开始/完成/失败时在桌面右下角弹提醒 */
   notifications: boolean;
+  /** 下载完成、MOD 入库后自动启用（装进游戏 addons 并写 addonlist.txt） */
+  autoEnableAfterDownload: boolean;
   /** 安装到游戏 addons 的方式 */
   installMode: InstallMode;
   /** 保存加载顺序时把 addonlist.txt 设成只读（防止游戏退出时把顺序覆盖掉） */

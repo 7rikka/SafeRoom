@@ -205,7 +205,7 @@ pub async fn mod_set_enabled_many(
         let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
         if ctx.is_game() {
-            return toggle_in_game(&mut ctx, &files, enabled);
+            return library_toggle::toggle_in_game(&mut ctx, &files, enabled);
         }
 
         let ops: Vec<(String, bool)> = files
@@ -219,64 +219,6 @@ pub async fn mod_set_enabled_many(
     })
     .await
     .map_err(|e| AppError::other(format!("写入任务异常: {e}")))?
-}
-
-/// 游戏库的开关：只改 `addonlist.txt`。
-///
-/// 这一支没有物理搬运可言（库目录就是 addons），禁用一个 MOD 不能把文件删掉，
-/// 否则等于从库里删掉它。所以这里写 `0`，文件留着。
-fn toggle_in_game(
-    ctx: &mut LibraryContext,
-    files: &[String],
-    enabled: bool,
-) -> AppResult<library_toggle::ToggleReport> {
-    let mut report = library_toggle::ToggleReport::default();
-    for file in files {
-        addons::resolve_inside(&ctx.mods_dir, file)?;
-        if !ctx.enabled.set(file, enabled) {
-            // 已经是这个值：不写盘，但结果里照样算它到位了
-            continue;
-        }
-    }
-    ctx.enabled.save()?;
-
-    for file in files {
-        if ctx.enabled.is_enabled(file, true) == enabled {
-            if enabled {
-                report.enabled.push(file.clone());
-            } else {
-                report.disabled.push(file.clone());
-            }
-        } else {
-            report.failed.push(library_toggle::ToggleFailure {
-                file_name: file.clone(),
-                message: "addonlist.txt 没写进去（文件可能被游戏或安全软件占着）".to_string(),
-            });
-        }
-    }
-
-    // 回读校验：save() 返回 Ok 不代表内容落地了
-    match ctx.enabled.verify_addonlist() {
-        Ok(Some(receipt)) => {
-            report.addonlist_entries = Some(receipt.entries);
-            report.addonlist_ok = Some(true);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            report.addonlist_ok = Some(false);
-            report.addonlist_note = Some(format!("addonlist.txt 回读失败：{err}"));
-        }
-    }
-
-    crate::logs::cmd(
-        "library",
-        format!(
-            "游戏库启停：{} {} 个文件",
-            if enabled { "启用" } else { "禁用" },
-            files.len()
-        ),
-    );
-    Ok(report)
 }
 
 /// 列表用的小封面：返回缩略图在磁盘上的绝对路径（前端转成 asset URL）。

@@ -181,6 +181,28 @@ pub fn notifications_set(
     Ok(enabled)
 }
 
+/// 下载完成、MOD 入库后自动启用。
+///
+/// 开关只管「要不要做」，真正动手在下载线程里（见
+/// `downloads::auto_enable_downloaded`）：每条任务落盘成功后，只把**它自己的**
+/// 文件交给 `library_toggle` 走一遍启用，和手动勾选是同一条路。
+#[tauri::command]
+pub fn auto_enable_after_download_set(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    state.mutate_settings(|s| s.auto_enable_after_download = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "已开启：下载完成后自动启用 MOD"
+        } else {
+            "已关闭：下载完成后自动启用 MOD"
+        },
+    );
+    Ok(enabled)
+}
+
 /// 侧栏底部那枚帧率读数的开关。
 ///
 /// 纯显示开关，不碰后端任何东西：前端按这个值决定要不要挂那个 250ms 结算一次的

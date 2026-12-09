@@ -286,6 +286,7 @@ let settings: Settings = {
   downloadCdnIp: null,
   meteredGuard: false,
   notifications: true,
+  autoEnableAfterDownload: false,
   installMode: "hardlink",
   addonlistLock: true,
   proxy: null,
@@ -2667,6 +2668,12 @@ export const mockApi = {
   async setNotifications(enabled: boolean): Promise<boolean> {
     await delay(80);
     settings = { ...settings, notifications: enabled };
+    return enabled;
+  },
+
+  async setAutoEnableAfterDownload(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, autoEnableAfterDownload: enabled };
     return enabled;
   },
 

@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{AppError, AppResult};
 use crate::l4d2::addons::{self, now_millis};
 use crate::libraries;
+use crate::library_toggle;
 use crate::state::AppState;
 use crate::workshop::{
     self, CancelFlag, ChunkProgress, DownloadOutcome, PauseFlag, PhaseReporter, ProgressSnapshot,
@@ -1673,6 +1674,99 @@ pub fn ensure_worker(app: &AppHandle) {
     });
 }
 
+/// 自动启用要串行：`library_toggle` 每次都会把 `addonlist.txt` 整份重写，
+/// 两条任务同一下完、各自写一遍时，后写的那次会把前一条刚加的条目冲掉。
+static AUTO_ENABLE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 自动启用完成后推给界面：前端据此就地改「已启用」标记，不必重扫整个库。
+///
+/// 为什么要专门一条事件：下载完成的 `downloads://update` 先到，自动启用是随后
+/// 在另一条线程里搬文件的，等前端收到 done 去重扫时，启用很可能还没做完——
+/// 那一屏就会显示「未启用」，用户以为开关没生效。
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoEnabledEvent<'a> {
+    library_id: &'a str,
+    files: &'a [String],
+}
+
+/// 下载落盘之后，把这条任务自己的文件启用起来（设置里开了才做）。
+///
+/// 只碰本次下载的文件，库里其它禁用的 MOD 不动。走的是和手动勾「启用」同一条路：
+/// 自建库按落盘方式把文件放进 addons 再写 `addonlist.txt`，游戏库只改后者。
+///
+/// 扔到独立线程里跑：复制模式下这是几百 MB 的搬运，压在下游下载线程上会一直占着
+/// 一个并发槽位，后面排队的任务全跟着等。
+fn auto_enable_downloaded(app: &AppHandle, library_id: String, files: Vec<String>) {
+    if files.is_empty() {
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let settings = {
+            let state = handle.state::<AppState>();
+            match state.settings() {
+                Ok(settings) => settings,
+                Err(_) => return,
+            }
+        };
+        if !settings.auto_enable_after_download {
+            return;
+        }
+        let Ok(_guard) = AUTO_ENABLE_LOCK.lock() else {
+            return;
+        };
+
+        let outcome = (|| -> AppResult<usize> {
+            let mut ctx = libraries::open(&settings, Some(&library_id))?;
+            let ops: Vec<(String, bool)> = files.iter().map(|f| (f.clone(), true)).collect();
+            let report = if ctx.is_game() {
+                crate::library_toggle::toggle_in_game(&mut ctx, &files, true)?
+            } else {
+                library_toggle::apply(&settings, &mut ctx, &ops, &mut |_| {})?
+            };
+            if let Some(first) = report.failed.first() {
+                return Err(AppError::other(format!(
+                    "{}（{} 条没启用）",
+                    first.message,
+                    report.failed.len()
+                )));
+            }
+            Ok(report.enabled.len())
+        })();
+
+        match outcome {
+            Ok(count) => {
+                crate::logs::info(
+                    "download",
+                    format!("下载完成，已自动启用 {count} 个 MOD"),
+                );
+                let _ = handle.emit(
+                    "library://auto-enabled",
+                    AutoEnabledEvent {
+                        library_id: &library_id,
+                        files: &files,
+                    },
+                );
+            }
+            Err(err) => {
+                let text = err.to_string();
+                crate::logs::warn("download", format!("自动启用失败：{text}"));
+                // 提醒窗口只有一行多的高度，长原因截一下；完整那句在日志里
+                let brief: String = text.chars().take(60).collect();
+                crate::notify::push(
+                    &handle,
+                    crate::notify::Notice {
+                        kind: "error".to_string(),
+                        title: "自动启用失败".to_string(),
+                        body: brief,
+                    },
+                );
+            }
+        }
+    });
+}
+
 fn run_task(app: &AppHandle, task: &DownloadTask) {
     let state = app.state::<AppState>();
     let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
@@ -2020,6 +2114,9 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             if let Some(task) = updated {
                 emit_task(app, &task);
             }
+            // 入库成功 → 按设置自动启用这一条任务的文件。
+            // 只传本次落盘的名字，不碰库里其它 MOD；开关与线程都在那函数里处理。
+            auto_enable_downloaded(app, task.library_id.clone(), report.files.clone());
         }
         Err(AppError::Canceled) => {
             crate::logs::warn("download", format!("已取消 #{}", task.workshop_id));

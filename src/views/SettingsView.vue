@@ -140,6 +140,8 @@ const {
   setMeteredGuard,
   notifications,
   setNotifications,
+  autoEnableAfterDownload,
+  setAutoEnableAfterDownload,
   showFps,
   setShowFps,
   autoBackfillTitles,
@@ -836,6 +838,7 @@ const savingAutoBackfill = ref(false);
 /** 下载出口三档在切换在读盘 / 写配置的几十毫秒里禁用整组，免得连点 */
 const savingEgress = ref(false);
 const savingNotifications = ref(false);
+const savingAutoEnable = ref(false);
 
 /* 按最新标准重刷 meta：几千个文件要几十秒，中间靠后端事件报进度 */
 const metaBusy = ref(false);
@@ -1107,6 +1110,15 @@ async function onToggleNotifications(next: boolean) {
     await setNotifications(next);
   } finally {
     savingNotifications.value = false;
+  }
+}
+
+async function onToggleAutoEnable(next: boolean) {
+  savingAutoEnable.value = true;
+  try {
+    await setAutoEnableAfterDownload(next);
+  } finally {
+    savingAutoEnable.value = false;
   }
 }
 
@@ -3157,6 +3169,26 @@ async function onSyncToSteam() {
               />
             </div>
           </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>下载完成后自动启用</strong>
+                <p class="note">
+                  MOD 下载入库之后自动启用：按「安装到游戏的方式」放进 addons，并写进
+                  <code class="mono">addonlist.txt</code>，省掉回列表里一个个勾。
+                  只处理<strong>这次下载的那几个文件</strong>，库里其它禁用的 MOD 不会被顺手打开；
+                  游戏库（把 addons 目录本身当库）只改 <code class="mono">addonlist.txt</code>，不搬文件。
+                  还没设置游戏目录时启用会失败，后台日志与桌面提醒会说明原因，下载本身不受影响。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="autoEnableAfterDownload"
+                :busy="savingAutoEnable"
+                @update:model-value="onToggleAutoEnable"
+              />
+            </div>
+          </div>
         </div>
 
         <!-- 网络与流量 -->
@@ -3609,29 +3641,35 @@ async function onSyncToSteam() {
   </section>
 
   <!-- 校验前先问「跑哪几项」：整套里联网和读盘的成本差一个数量级 -->
-  <VerifyStepsDialog
-    v-if="verifyDialog"
-    :library-name="activeLibrary?.name ?? ''"
-    :count="mods.length"
-    @close="verifyDialog = false"
-    @start="onVerifyStart"
-  />
+  <Transition name="ovl">
+    <VerifyStepsDialog
+      v-if="verifyDialog"
+      :library-name="activeLibrary?.name ?? ''"
+      :count="mods.length"
+      @close="verifyDialog = false"
+      @start="onVerifyStart"
+    />
+  </Transition>
 
   <!-- 整库迁移：预检 → 复制/移动 → 换库路径 -->
-  <MigrateLibraryDialog
-    v-if="migratingLib"
-    :library="migratingLib"
-    @close="migratingLib = null"
-    @done="onLibraryMigrated"
-  />
+  <Transition name="ovl">
+    <MigrateLibraryDialog
+      v-if="migratingLib"
+      :library="migratingLib"
+      @close="migratingLib = null"
+      @done="onLibraryMigrated"
+    />
+  </Transition>
 
   <!-- 配置备份：勾几项打成 zip，或从 zip 里挑几项恢复 -->
-  <ConfigBundleDialog
-    v-if="bundleMode"
-    :mode="bundleMode"
-    @close="bundleMode = null"
-    @done="onBundleDone"
-  />
+  <Transition name="ovl">
+    <ConfigBundleDialog
+      v-if="bundleMode"
+      :mode="bundleMode"
+      @close="bundleMode = null"
+      @done="onBundleDone"
+    />
+  </Transition>
 </template>
 
 <style scoped>

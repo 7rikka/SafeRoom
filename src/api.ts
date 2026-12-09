@@ -1884,6 +1884,12 @@ export const api = {
       mockApi.setNotifications(enabled),
     ),
 
+  /** 下载完成、MOD 入库后自动启用 */
+  setAutoEnableAfterDownload: (enabled: boolean) =>
+    call<boolean>("auto_enable_after_download_set", { enabled }, () =>
+      mockApi.setAutoEnableAfterDownload(enabled),
+    ),
+
   /** 侧栏底部的帧率读数（诊断用，默认关） */
   setFpsMeter: (enabled: boolean) =>
     call<boolean>("fps_meter_set", { enabled }, () => mockApi.setFpsMeter(enabled)),

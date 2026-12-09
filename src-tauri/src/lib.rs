@@ -713,6 +713,7 @@ pub fn run_with(initial: Option<String>) {
             notify::notify_dismiss,
             notify::window_focus_state,
             commands::notifications_set,
+            commands::auto_enable_after_download_set,
             commands::fps_meter_set,
             commands::page_motion_set,
             commands::app_info,

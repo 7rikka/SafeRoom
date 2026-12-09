@@ -55,6 +55,8 @@ const downloadCdnOptimize = ref(false);
 const meteredGuard = ref(false);
 /** 下载任务的桌面右下角提醒 */
 const notifications = ref(true);
+/** 下载完成、MOD 入库后自动启用 */
+const autoEnableAfterDownload = ref(false);
 /** 侧栏底部的帧率读数（诊断用） */
 const showFps = ref(false);
 /** 启动后是否自动补工坊标题/标签（几千条时会连着跑很久） */
@@ -360,6 +362,7 @@ export function useLibrary() {
       downloadCdnOptimize.value = boot.settings.downloadCdnOptimize ?? false;
       meteredGuard.value = boot.settings.meteredGuard ?? false;
       notifications.value = boot.settings.notifications ?? true;
+      autoEnableAfterDownload.value = boot.settings.autoEnableAfterDownload ?? false;
       showFps.value = boot.settings.showFps ?? false;
       autoBackfillTitles.value = boot.settings.autoBackfillTitles ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
@@ -379,6 +382,7 @@ export function useLibrary() {
       watchDebugWindow();
       watchScanProgress();
       watchToggleProgress();
+      watchAutoEnabled();
       appVersion.value = boot.appVersion;
       configPath.value = boot.configPath;
       initialized.value = true;
@@ -1080,6 +1084,30 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 「下载完成后自动启用」开关。
+   *
+   * 触发点在后台：每条任务落盘成功后，把**它自己的**文件按手动勾选那条路启用，
+   * 库里其它禁用的 MOD 不动。界面这边只负责存，不参与判定——窗口收进托盘时
+   * 下载照样要能生效。
+   */
+  async function setAutoEnableAfterDownload(enabled: boolean) {
+    try {
+      const saved = await api.setAutoEnableAfterDownload(enabled);
+      autoEnableAfterDownload.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, autoEnableAfterDownload: saved };
+      }
+      toast.success(
+        saved ? "已开启：下载完成后自动启用 MOD" : "已关闭：下载完成后不再自动启用",
+      );
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   /** 侧栏底部的帧率读数；纯诊断，不弹 toast（开关本身就是反馈） */
   async function setShowFps(enabled: boolean) {
     try {
@@ -1334,9 +1362,33 @@ export function useLibrary() {
   }
 
   /**
-   * 扫描进度：大库（几千个 MOD）首次扫描要十几秒，只有一句「扫描中…」会被
-   * 当成卡死。后端每 1% 报一次，这里只留最新一条。
+   * 后台「下载完成自动启用」的结果。
+   *
+   * 不走整库重扫：几千个 MOD 扫一遍要好几秒，而这件事只改几个文件的启用位。
+   * 只认当前库，别的库的事件直接丢掉（切过去时会重新扫）。
    */
+  function watchAutoEnabled() {
+    if (!IS_TAURI) return;
+    void listen<{ libraryId: string; files: string[] }>(
+      "library://auto-enabled",
+      (event) => {
+        const { libraryId, files } = event.payload;
+        if (activeId.value && libraryId !== activeId.value) return;
+        const changed = new Set(
+          files.map((f) => f.replace(/\\/g, "/").toLowerCase()),
+        );
+        if (!changed.size) return;
+        mods.value = mods.value.map((m) =>
+          !m.enabled && changed.has(m.fileName.replace(/\\/g, "/").toLowerCase())
+            ? { ...m, enabled: true }
+            : m,
+        );
+      },
+    ).catch(() => {
+      /* 拿不到事件只少一次即时更新，下次重扫照样是对的 */
+    });
+  }
+
   /**
    * 启用 / 禁用的进度。自建库的一次开关是在搬文件，批量更是要几分钟，
    * 没有数字反馈就只能看着转圈猜。
@@ -1355,6 +1407,10 @@ export function useLibrary() {
     });
   }
 
+  /**
+   * 扫描进度：大库（几千个 MOD）首次扫描要十几秒，只有一句「扫描中…」会被
+   * 当成卡死。后端每 1% 报一次，这里只留最新一条。
+   */
   function watchScanProgress() {
     if (!IS_TAURI) return;
     void listen<{ libraryId: string; done: number; total: number }>(
@@ -1699,6 +1755,7 @@ export function useLibrary() {
     meteredGuard,
     setMeteredGuard,
     notifications,
+    autoEnableAfterDownload,
     autoBackfillTitles,
     setAutoBackfill,
     installMode,
@@ -1777,6 +1834,7 @@ export function useLibrary() {
     setVerifyDownloads,
     setDownloadProxy,
     setNotifications,
+    setAutoEnableAfterDownload,
     showFps,
     setShowFps,
     setInstallMode,

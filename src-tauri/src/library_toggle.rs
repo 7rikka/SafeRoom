@@ -606,6 +606,67 @@ fn note_install(report: &mut ToggleReport, install: &libraries::InstallResult) {
     }
 }
 
+/// 游戏库（库目录本身就是 addons）的启停：只改 `addonlist.txt`。
+///
+/// 这一支没有物理搬运可言（库目录就是 addons），禁用一个 MOD 不能把文件删掉，
+/// 否则等于从库里删掉它。所以这里写 `0`，文件留着。
+///
+/// 放在这里而不是留在 `commands::mods`：下载完自动启用也要用同一套判定，
+/// 两处各写一份迟早会出现「手点一下是启用、自动跑完却没启用」这种对不上的结果。
+pub fn toggle_in_game(
+    ctx: &mut LibraryContext,
+    files: &[String],
+    enabled: bool,
+) -> AppResult<ToggleReport> {
+    let mut report = ToggleReport::default();
+    for file in files {
+        addons::resolve_inside(&ctx.mods_dir, file)?;
+        if !ctx.enabled.set(file, enabled) {
+            // 已经是这个值：不写盘，但结果里照样算它到位了
+            continue;
+        }
+    }
+    ctx.enabled.save()?;
+
+    for file in files {
+        if ctx.enabled.is_enabled(file, true) == enabled {
+            if enabled {
+                report.enabled.push(file.clone());
+            } else {
+                report.disabled.push(file.clone());
+            }
+        } else {
+            report.failed.push(ToggleFailure {
+                file_name: file.clone(),
+                message: "addonlist.txt 没写进去（文件可能被游戏或安全软件占着）".to_string(),
+            });
+        }
+    }
+
+    // 回读校验：save() 返回 Ok 不代表内容落地了
+    match ctx.enabled.verify_addonlist() {
+        Ok(Some(receipt)) => {
+            report.addonlist_entries = Some(receipt.entries);
+            report.addonlist_ok = Some(true);
+        }
+        Ok(None) => {}
+        Err(err) => {
+            report.addonlist_ok = Some(false);
+            report.addonlist_note = Some(format!("addonlist.txt 回读失败：{err}"));
+        }
+    }
+
+    crate::logs::cmd(
+        "library",
+        format!(
+            "游戏库启停：{} {} 个文件",
+            if enabled { "启用" } else { "禁用" },
+            files.len()
+        ),
+    );
+    Ok(report)
+}
+
 /// 把 `addonlist.txt` 对齐成「库内此刻真的装着的那些，按加载顺序」。
 ///
 /// 「安装到游戏」这种单条动作也要走一遍，否则它写的条目会一直钉在文件末尾，

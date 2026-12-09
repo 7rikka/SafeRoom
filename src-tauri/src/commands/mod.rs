@@ -67,7 +67,6 @@ pub(crate) mod prelude {
     pub(crate) use crate::groups;
     pub(crate) use crate::import;
     pub(crate) use crate::l4d2::addons::{self, ModDetail, ModEntry, ScanResult};
-    pub(crate) use crate::l4d2::addonlist::EnabledSource;
     pub(crate) use crate::l4d2::locator::{self, GameLocation};
     pub(crate) use crate::l4d2::vpk_write;
     pub(crate) use crate::libraries::{self, LibraryContext};

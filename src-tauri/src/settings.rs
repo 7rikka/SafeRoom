@@ -415,6 +415,15 @@ pub struct Settings {
     /// 下载任务开始 / 完成 / 失败时，在桌面右下角弹一条提醒。
     /// 提醒是独立的小窗口，主窗口最小化或被浏览器挡住时也看得见。
     pub notifications: bool,
+    /// 下载完成、MOD 写进库之后，自动把它**启用**（装进游戏 addons 并写
+    /// `addonlist.txt`），省掉下完再回列表里一个个勾。
+    ///
+    /// 只作用于**这一条任务刚落盘的文件**，不会顺手把库里其它禁用的 MOD 也打开。
+    /// 走的是和手动启用同一条路（`library_toggle`）：自建库按设置的落盘方式放进
+    /// addons，游戏库只改 `addonlist.txt`。没设游戏目录时启用会失败，日志与桌面
+    /// 提醒各留一条，下载本身不受影响。
+    #[serde(default)]
+    pub auto_enable_after_download: bool,
     /// 安装到游戏 addons 的方式：`copy` / `hardlink` / `symlink`
     pub install_mode: String,
     /// 把游戏库的 `addonlist.txt` 设成只读。
@@ -565,6 +574,8 @@ impl Default for Settings {
             metered_guard: false,
             download_cdn_ip: None,
             notifications: true,
+            // 自动启用会往游戏 addons 里搬文件（复制模式下占空间），默认不替用户做决定
+            auto_enable_after_download: false,
             install_mode: DEFAULT_INSTALL_MODE.to_string(),
             // 保存过加载顺序的用户基本都是冲着「别被游戏改回去」来的，默认就锁
             addonlist_lock: true,
@@ -1114,6 +1125,34 @@ mod settings_tests {
 
         let settings = Settings::load(&path);
         assert_eq!(settings.download_block_mb, DEFAULT_DOWNLOAD_BLOCK_MB);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 「下载完成后自动启用」默认关；老配置里没这一项读出来也是关。
+    ///
+    /// 这个字段是 `#[serde(default)]` 的：老版本写的 settings.json 里根本没有它，
+    /// 读盘不能因为缺一项就整份回落默认；写成 true 的必须原样读回来，
+    /// 否则设置页的开关点了不生效。
+    #[test]
+    fn auto_enable_defaults_off_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "saferoom-auto-enable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy = dir.join("legacy.json");
+        std::fs::write(&legacy, r#"{"notifications": false}"#).unwrap();
+        assert!(!Settings::load(&legacy).auto_enable_after_download);
+
+        let on = dir.join("on.json");
+        std::fs::write(&on, r#"{"autoEnableAfterDownload": true}"#).unwrap();
+        assert!(Settings::load(&on).auto_enable_after_download);
 
         std::fs::remove_dir_all(&dir).ok();
     }
