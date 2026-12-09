@@ -68,9 +68,12 @@ npm run app -- --wait                            # 前台等待，窗口关掉�
 > **为什么必须重新编译 Rust**：`tauri::generate_context!` 在编译期就把 `dist` 嵌进二进制了，
 > 只改前端也得重跑编译，否则窗口里还是旧资源。
 >
-> **为什么不用裸 `cargo build`**：debug 二进制默认连 `devUrl`（`localhost:1420`），
-> 没有 dev server 时窗口里是空白错误页。脚本走的是 `tauri build --debug --no-bundle`，
-> 把前端内嵌进去，产出的 exe 可以直接双击运行。
+> **为什么不用裸 `cargo build`**：tauri 的 `build.rs` 用 `custom-protocol` feature 判定
+> dev/prod（`let dev = !has_feature("custom-protocol")`）。不开这个 feature 的二进制一律
+> 当开发模式去连 `devUrl`（`localhost:1420`），没有 dev server 时窗口里就是
+> 「localhost 拒绝连接」的空白错误页。**release 也一样**，不是只有 debug 会中招。
+> 脚本走的是 `tauri build --debug --no-bundle`，把前端内嵌进去，产出的 exe 可以直接双击运行。
+> 非要裸 cargo 时必须自己加 `--features custom-protocol`。
 
 联调时不想用真实游戏目录，可以指向假目录（真实链路、真实 VPK 解析，只是数据是假的）：
 
