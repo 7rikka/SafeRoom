@@ -481,8 +481,15 @@ export function useLibrary() {
   async function createLibrary(name: string, path: string) {
     const payload = await api.createLibrary(name, path);
     applyLibraries(payload);
-    toast.success(`已创建库「${payload.libraries.find((l) => l.id === payload.activeId)?.name ?? name}」`);
-    await refresh(payload.activeId ?? undefined);
+    const created = payload.libraries.find((l) => l.id === payload.activeId)?.name ?? name;
+    // 建库本身只是往配置里加一条（实测 24ms），耗时的从来是紧接着的整库首扫：
+    // 4930 个 VPK、198 GB 的库冷缓存解析一次要三分钟。把扫描 await 在「创建」这一步，
+    // 用户看到的就是一个转不动的「创建中…」，而且对话框的遮罩正好挡住库页的扫描进度条。
+    // 所以这里只等建库，扫描交给库页——那边本来就有「正在扫描 x / y」和进度条。
+    mods.value = [];
+    firstLoad.value = true;
+    toast.success(`已创建库「${created}」，正在扫描目录…`);
+    void refresh(payload.activeId ?? undefined);
     return payload;
   }
 
