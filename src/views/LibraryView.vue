@@ -211,6 +211,19 @@ watch(
 );
 
 /**
+ * 重新扫描：先清勾选，再扫。
+ *
+ * 扫描回来的是**一批新的行对象**（文件名、合集归属、多版本口径都可能变过），旧文件名
+ * 也许已经不在库里了。留着勾选的话，工具栏照旧写着「选中 5 个」，可列表里可能一行都
+ * 对不上——点「删除选中」就删了个空，或者删到的是另一批同名文件。与其扫完再回头猜
+ * 哪些还活着，不如扫之前直接清空，扫完从零开始勾。
+ */
+async function rescan() {
+  selected.value = [];
+  await refresh();
+}
+
+/**
  * 列表里只画「不属于任何合集」的 MOD。
  *
  * 一个文件只在一处出现：进了合集就从根列表里消失，成员在合集行展开后的明细里看
@@ -1434,7 +1447,7 @@ function openBatchDelete(event: MouseEvent) {
           <Icon name="layers" :size="15" />
           打开 Addons
         </button>
-        <button class="btn btn-primary" :disabled="!activeLibrary || scanning" @click="refresh()">
+        <button class="btn btn-primary" :disabled="!activeLibrary || scanning" @click="rescan()">
           <Icon name="refresh" :size="15" :class="{ spin: scanning && scanSlow }" />
           {{ scanning && scanSlow ? "扫描中…" : "重新扫描" }}
         </button>
@@ -1873,7 +1886,7 @@ function openBatchDelete(event: MouseEvent) {
         :library-name="activeLibrary?.name ?? '当前库'"
         :scope-note="updatesScope"
         @update="updateOne"
-        @rescan="refresh()"
+        @rescan="rescan()"
         @close="showUpdates = false"
       />
     </Transition>

@@ -630,6 +630,32 @@ function toggleAll() {
   setSelection(allPicked.value ? [] : pickableFiles.value);
   anchorIndex.value = null;
 }
+/**
+ * 把勾选框的勾中状态按 `selected` 硬写一遍。
+ *
+ * 勾选框的 `checked` 是 **DOM 自己的属性**：用户点一下，属性就变 true，Vue 只是收到
+ * 一个事件，手里并没有存那个值。等外部把 `selected` 清空（重新扫描、换库、删完、
+ * 拖进合集）之后重渲染，Vue 拿「上一份 vnode 的 false」跟「这一份的 false」比，
+ * 判定没变化、不去写 DOM —— 于是框还留在勾中，工具栏却说「未选中」，两处各说一套。
+ * 所以只要选中列表变了，就按真实状态补一遍。
+ */
+async function syncPickBoxes() {
+  await nextTick();
+  const root = tableEl.value;
+  if (!root) return;
+  const list = props.selected ?? [];
+  const head = root.querySelector<HTMLInputElement>(".head-row .pick-box");
+  if (head) {
+    head.checked = allPicked.value;
+    head.indeterminate = !allPicked.value && list.length > 0;
+  }
+  for (const box of root.querySelectorAll<HTMLInputElement>(".row .pick-box")) {
+    const file = box.dataset.file;
+    if (file) box.checked = list.includes(file);
+  }
+}
+
+watch(() => props.selected, () => void syncPickBoxes());
 
 function onRowClick(mod: ModEntry, event: MouseEvent | KeyboardEvent) {
   if (event.ctrlKey || event.metaKey) {
@@ -853,6 +879,7 @@ const groupDropTarget = ref<string | null>(null);
         <input
           type="checkbox"
           class="pick-box"
+          :data-file="row.mod.fileName"
           :checked="isPicked(row.mod)"
           :aria-label="`选择 ${displayTitle(row.mod)}`"
           @change="toggleOne(row.mod)"
