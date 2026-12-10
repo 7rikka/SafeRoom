@@ -387,10 +387,11 @@ async function copySha1(mod: ModEntry) {
  */
 async function recalcSha1() {
   if (sha1Busy.value) return;
+  const name = viewMod.value.fileName;
   sha1Busy.value = true;
   try {
-    const map = await sha1Of([props.mod.fileName]);
-    if (map[props.mod.fileName]) toast.success("sha1 已重算并写回 meta.json");
+    const map = await sha1Of([name]);
+    if (map[name]) toast.success("sha1 已重算并写回 meta.json");
     else toast.error("重算失败：文件读不了");
   } finally {
     sha1Busy.value = false;
@@ -399,7 +400,7 @@ async function recalcSha1() {
 
 /** 详情里那条 sha1 的说明：有值就一定和当前文件对得上（后端只放行 size+mtime 一致的缓存） */
 const sha1State = computed(() => {
-  if (props.mod.sha1) return "校验通过";
+  if (viewMod.value.sha1) return "校验通过";
   return sha1Busy.value ? "计算中…" : "未计算";
 });
 
@@ -632,17 +633,30 @@ async function copyAddon() {
   else toast.error("复制失败，可以手动选中这段文字复制");
 }
 
+/**
+ * 上一次 `load()` 真正落地的是哪一份文件。
+ *
+ * 换版本和换条目不是一回事：换条目得整块重来（上一份的封面、拆包、addoninfo 全不对），
+ * 但同组换版本只是「同一件东西的另一份」，把内容清空再长回来，封面会掉到占位图、
+ * 拆包那块变成「还没有记录」、滚动高度一缩一涨——看着就是整个面板闪一下。
+ */
+const loadedName = ref("");
+
 async function load() {
   // 这一次读的是哪份文件：切版本时可能两次进来，回来晚的不许盖掉后发起的
   const name = viewMod.value.fileName;
+  const sameGroup = !!loadedName.value && vpkVersionBase(loadedName.value) === vpkVersionBase(name);
   loading.value = true;
   error.value = null;
-  detail.value = null;
-  image.value = null;
-  preview.value = false;
+  if (!sameGroup) {
+    detail.value = null;
+    image.value = null;
+    preview.value = false;
+    wsMeta.value = null;
+    metaRaw.value = null;
+  }
+  // 拆包结果是「这份文件」的账，留着就等于拿上一版的数字给这一版报数
   localAnalysis.value = null;
-  wsMeta.value = null;
-  metaRaw.value = null;
   // 工坊数据（订阅/收藏/浏览数）由后端按接口补进 meta.json；已经补过的直接
   // 返回不联网，所以每次打开都调没事。简介**不在这里抓**——那份只在用户点
   // 「重新获取」时才更新。这一步针对整个 MOD，换版本不用重问，仍按列表那条走。
@@ -651,6 +665,7 @@ async function load() {
     const next = await api.detail(activeId.value ?? "", name);
     if (viewMod.value.fileName !== name) return;
     detail.value = next;
+    loadedName.value = name;
   } catch (err) {
     if (viewMod.value.fileName !== name) return;
     error.value = toMessage(err);
@@ -895,7 +910,7 @@ watch(
               <div>
                 <dt>文件</dt>
                 <dd>
-                  <span v-if="loading" class="skeleton inline" />
+                  <span v-if="loading && fileCount === null" class="skeleton inline" />
                   <template v-else>{{ fileCount === null ? "—" : `${fmtNum(fileCount)} 个` }}</template>
                 </dd>
               </div>
@@ -1147,6 +1162,8 @@ watch(
               同一个东西、更新后内容有没有真变，都靠它。
               值来自 meta.json 的缓存——后端只在 size + mtime 都对得上时才放行，
               所以显示出来的就是当前文件的值；重算要读整份 VPK，做成显式按钮。
+              多版本时看的是 `viewMod` 那一份：切圆点后指纹跟着换，否则两份不一样的
+              文件会挂着同一个哈希，比更新前后有没有变就没意义了。
             -->
             <section class="block">
               <div class="block-head">
@@ -1162,8 +1179,8 @@ watch(
 
               <div class="fingerprint">
                 <div class="fp-head">
-                  <span class="fp-hash mono">{{ mod.sha1 || "未计算" }}</span>
-                  <button v-if="mod.sha1" class="mini-btn" @click="copySha1(mod)">
+                  <span class="fp-hash mono">{{ viewMod.sha1 || "未计算" }}</span>
+                  <button v-if="viewMod.sha1" class="mini-btn" @click="copySha1(viewMod)">
                     <Icon name="copy" :size="11" />
                     复制
                   </button>

@@ -198,6 +198,8 @@ const folderMods: ModEntry[] = [
     activeVersion: "witch_dress_v1.vpk",
     // 两版各自的分析结果给不同的数，切版本时「信息跟着换」才看得出来
     analysis: analysis(372),
+    // 指纹也各有各的：切圆点后「文件指纹」那一格要跟着换，同一条哈希挂在两个不同的包上说不通
+    sha1: "643d7616d184eb99dd5e49fd5958f01ed3e8c2b6",
   },
   {
     ...demoMod("witch_dress_v1.vpk", "女巫换装合集", "Dressmaker", 11_840_000, true, ["角色", "皮肤"], "八套女巫服装，含发光贴图。", 38),
@@ -205,6 +207,7 @@ const folderMods: ModEntry[] = [
     versions: 2,
     activeVersion: "witch_dress_v1.vpk",
     analysis: analysis(348),
+    sha1: "0b9a4c2e7f13d5806ab1c9e24d7f8a305c61be92",
   },
   {
     ...demoMod("sound_pack_cn.vpk", "中文语音包", "Localizer", 38_400_000, false, ["音效", "语音"], "全角色中文配音替换。", 5),
