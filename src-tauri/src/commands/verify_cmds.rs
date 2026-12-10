@@ -436,7 +436,7 @@ pub async fn mod_verify(
 
         /* ⑤ 解析包结构 + 整理包内路径：只开一次 vpk，两样都从这棵树里拿 */
         bar.step("open");
-        report.prev_sha1 = folder.sha1.clone().filter(|s| !s.is_empty());
+        report.prev_sha1 = folder.recorded_sha1(&file_name).map(str::to_string);
         let entry = if !steps.paths {
             // 不解析包：体积和修改时间还是要有（sha1 的失效基线靠它），
             // 但 `folder.files` / `file_count` / 内容标签一律不碰
@@ -460,8 +460,8 @@ pub async fn mod_verify(
                     files.sort_unstable();
                     files.dedup();
                     report.file_count = files.len();
-                    folder.file_count = Some(files.len());
-                    folder.files = files;
+                    // 按文件路由：当前版本写顶层，旧版写它自己那条 `oldVersions`
+                    folder.store_files(&file_name, files, entry.size_bytes, entry.modified_at);
                     entry
                 }
                 Err(err) => {
@@ -491,16 +491,12 @@ pub async fn mod_verify(
                             &report.prev_sha1,
                             Some(prev) if !prev.eq_ignore_ascii_case(&hash)
                         );
-                    folder.sha1 = Some(hash.clone());
-                    folder.sha1_size = Some(entry.size_bytes);
-                    folder.sha1_mtime = Some(entry.modified_at);
+                    folder.store_sha1(&file_name, &hash, entry.size_bytes, entry.modified_at);
                     report.sha1 = Some(hash);
                     if report.content_changed {
                         // 内容真换了：缓存的拆包分析属于上一版，留着会误导
                         // （下面统一写盘时那份也会被清掉）
-                        folder.analysis = None;
-                        folder.analysis_size = None;
-                        folder.analysis_mtime = None;
+                        folder.forget_analysis(&file_name);
                         notes.push("本地内容和上次记录的 sha1 不一致".into());
                     }
                 }
@@ -515,10 +511,12 @@ pub async fn mod_verify(
             // 没解析包就别动这几项——`entry.content_tags` 在那种情况下是空的，
             // 照写等于把整库算好的内容标签全抹掉
             if steps.paths {
-                folder.content_tags = entry.content_tags.clone();
-                folder.content_tags_v = Some(crate::content_tags::VERSION);
-                folder.content_tags_size = Some(entry.size_bytes);
-                folder.content_tags_mtime = Some(entry.modified_at);
+                folder.store_content_tags(
+                    &file_name,
+                    &entry.content_tags,
+                    entry.size_bytes,
+                    entry.modified_at,
+                );
             }
             if let Err(err) = addons::write_folder_meta(&path, &folder) {
                 notes.push(format!("写 meta.json 失败：{err}"));

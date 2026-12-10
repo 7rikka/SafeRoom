@@ -2196,6 +2196,22 @@ fn move_aside_old(
         if !target.exists() {
             std::fs::rename(&current, &target)
                 .map_err(|e| AppError::other(format!("给旧版改名失败：{e}")))?;
+            // 内容一字没动，只是换了个名字：把当前版本已经算过的事实交给它。
+            // 不交的话，用户下次打开这份旧版的详情，几 GB 的包要重新读一遍。
+            // 平铺目录（游戏库 / 库根）没有自己的 meta.json，跳过。
+            if !addons::is_shared_addons_dir(&dir, mods_dir) {
+                let name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                let (size, mtime) = addons::file_stamp(&target);
+                if let Some(mut meta) = addons::read_folder_meta(&target) {
+                    meta.hand_off_current_to(name, size, mtime);
+                    if let Err(err) = addons::write_folder_meta(&target, &meta) {
+                        crate::logs::warn("download", format!("交接旧版 meta 失败：{err}"));
+                    }
+                }
+            }
             return Ok(Some(target));
         }
     }

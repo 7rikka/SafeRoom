@@ -432,7 +432,7 @@ pub async fn mod_detail(
             // 「文件」格读的是 meta.json 里的 fileCount：老数据没有这个字段，
             // 打开一次详情就补齐（一个数字不值得每次开面板都去数一遍 vpk）
             if let Some(analysis) = detail.analysis.as_ref() {
-                addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count);
+                addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count, size, mtime);
             }
             // 游戏库这里是空壳，`apply` 只补加载序号（那边本来也没有）
             let order = ctx.order_store();
@@ -698,14 +698,9 @@ pub async fn mods_sha1(
             .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
         let (cached_size, cached_mtime) = addons::file_stamp(&path);
         let cached = if own_folder {
-            addons::read_folder_meta(&path).and_then(|m| match (m.sha1, m.sha1_size, m.sha1_mtime) {
-                (Some(hash), Some(size), Some(mtime))
-                    if !hash.is_empty() && size == cached_size && mtime == cached_mtime =>
-                {
-                    Some(hash)
-                }
-                _ => None,
-            })
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            addons::read_folder_meta(&path)
+                .and_then(|m| m.cached_sha1(name, cached_size, cached_mtime))
         } else {
             None
         };
@@ -722,10 +717,12 @@ pub async fn mods_sha1(
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_millis() as u64);
                     let mut meta = addons::read_folder_meta(&path).unwrap_or_default();
-                    meta.sha1 = Some(sha1.clone());
-                    meta.sha1_size = size;
-                    meta.sha1_mtime = mtime;
-                    addons::write_folder_meta(&path, &meta)?;
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                    // 大小 / 时间读不到就别写：写一条没有基线的记录等于下次也用不上
+                    if let (Some(size), Some(mtime)) = (size, mtime) {
+                        meta.store_sha1(name, &sha1, size, mtime);
+                        addons::write_folder_meta(&path, &meta)?;
+                    }
                 }
                 Ok(sha1)
             }),

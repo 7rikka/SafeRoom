@@ -1,5 +1,6 @@
 //! addon 扫描与元数据提取。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -163,6 +164,212 @@ pub struct FolderMeta {
     /// 算这份标签时 vpk 的修改时间（毫秒）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_tags_mtime: Option<u64>,
+    /// 旧版（`<id>_v1.vpk` 这种）自己的那份事实，键是小写文件名。
+    ///
+    /// 上面那些按文件的字段（`sha1` / `analysis` / `fileCount` / `files` /
+    /// `contentTags`）都只有**一个槽**，而一个 MOD 的几个版本住在同一个文件夹里，
+    /// 共用这一份 `meta.json`。原来谁最后被算过一次，槽里就是谁的：切到旧版看到
+    /// 的是新版的拆包结果，切回来又要重算一遍。
+    ///
+    /// 所以顶层的那些槽从此**只描述当前版本**（文件名没有 `_vN` 后缀的那份），
+    /// 旧版各存一条在这里。整组共享的字段（标题、作者、简介、工坊数字）不进这张表。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub old_versions: BTreeMap<String, FileFacts>,
+}
+
+/// 一份 vpk **自己的**、从它字节里算出来的事实。
+///
+/// 全是从包内容推出来的东西：文件换过内容，整条都得作废重算，所以只带一对
+/// `size` + `mtime` 当基线（顶层之所以分成三对，是因为那几项在不同时刻算）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FileFacts {
+    /// 算这些事实时 vpk 多大（字节）
+    pub size: Option<u64>,
+    /// 算这些事实时 vpk 的修改时间（毫秒）
+    pub mtime: Option<u64>,
+    pub sha1: Option<String>,
+    pub file_count: Option<usize>,
+    /// 包内路径清单（校验时写，正斜杠相对路径）
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    pub analysis: Option<ModAnalysis>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub content_tags: Vec<String>,
+    pub content_tags_v: Option<u32>,
+}
+
+impl FileFacts {
+    /// 这份记录还对得上现在这个文件吗
+    fn matches(&self, size: u64, mtime: u64) -> bool {
+        self.size == Some(size) && self.mtime == Some(mtime)
+    }
+}
+
+impl FolderMeta {
+    /// 取旧版那份事实；对不上当前文件状态就整条作废（返回 `None`）。
+    ///
+    /// 当前版本（无 `_vN` 后缀）不走这里——它的字段还在顶层，那里有三对基线各管一项。
+    pub fn old_version(&self, file_name: &str, size: u64, mtime: u64) -> Option<&FileFacts> {
+        if is_current_version(file_name) {
+            return None;
+        }
+        self.old_versions
+            .get(&file_key(file_name))
+            .filter(|facts| facts.matches(size, mtime))
+    }
+
+    /// 往旧版那张表里写一条；当前版本不该调它（那是顶层字段的地盘）。
+    fn old_version_mut(&mut self, file_name: &str) -> Option<&mut FileFacts> {
+        if is_current_version(file_name) {
+            return None;
+        }
+        Some(self.old_versions.entry(file_key(file_name)).or_default())
+    }
+
+    /// 某个文件记着的 sha1，**不看基线**。
+    ///
+    /// 校验要拿它和刚算出来的比「内容是不是换了」，这里刻意不校验文件状态：
+    /// 状态要是对得上就不用比了，正是对不上的时候才需要知道上次记的是什么。
+    pub fn recorded_sha1(&self, file_name: &str) -> Option<&str> {
+        let raw = if is_current_version(file_name) {
+            self.sha1.as_deref()
+        } else {
+            self.old_versions
+                .get(&file_key(file_name))
+                .and_then(|f| f.sha1.as_deref())
+        };
+        raw.filter(|s| !s.is_empty())
+    }
+
+    /// 某个文件可复用的 sha1（基线必须对得上）。
+    pub fn cached_sha1(&self, file_name: &str, size: u64, mtime: u64) -> Option<String> {
+        if !is_current_version(file_name) {
+            return self
+                .old_version(file_name, size, mtime)
+                .and_then(|f| f.sha1.clone())
+                .filter(|s| !s.is_empty());
+        }
+        match (&self.sha1, self.sha1_size, self.sha1_mtime) {
+            (Some(hash), Some(cached), Some(cached_mtime))
+                if !hash.is_empty() && cached == size && cached_mtime == mtime =>
+            {
+                Some(hash.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// 记下某个文件的 sha1（按文件路由：当前版本走顶层，旧版走自己那条）。
+    pub fn store_sha1(&mut self, file_name: &str, sha1: &str, size: u64, mtime: u64) {
+        if let Some(facts) = self.old_version_mut(file_name) {
+            facts.size = Some(size);
+            facts.mtime = Some(mtime);
+            facts.sha1 = Some(sha1.to_string());
+            return;
+        }
+        self.sha1 = Some(sha1.to_string());
+        self.sha1_size = Some(size);
+        self.sha1_mtime = Some(mtime);
+    }
+
+    /// 记下某个文件的包内路径清单与文件数。
+    pub fn store_files(&mut self, file_name: &str, files: Vec<String>, size: u64, mtime: u64) {
+        let count = files.len();
+        if let Some(facts) = self.old_version_mut(file_name) {
+            facts.size = Some(size);
+            facts.mtime = Some(mtime);
+            facts.files = files;
+            facts.file_count = Some(count);
+            return;
+        }
+        self.files = files;
+        self.file_count = Some(count);
+    }
+
+    /// 内容变了就把拆包分析作废（只作废这一项，sha1 刚算出来的还要留着）。
+    pub fn forget_analysis(&mut self, file_name: &str) {
+        if let Some(facts) = self.old_version_mut(file_name) {
+            facts.analysis = None;
+            return;
+        }
+        self.analysis = None;
+        self.analysis_size = None;
+        self.analysis_mtime = None;
+    }
+
+    /// 记下某个文件的内容标签。
+    pub fn store_content_tags(&mut self, file_name: &str, tags: &[String], size: u64, mtime: u64) {
+        if let Some(facts) = self.old_version_mut(file_name) {
+            facts.size = Some(size);
+            facts.mtime = Some(mtime);
+            facts.content_tags = tags.to_vec();
+            facts.content_tags_v = Some(crate::content_tags::VERSION);
+            return;
+        }
+        self.content_tags = tags.to_vec();
+        self.content_tags_v = Some(crate::content_tags::VERSION);
+        self.content_tags_size = Some(size);
+        self.content_tags_mtime = Some(mtime);
+    }
+
+    /// 把顶层这套「当前版本的事实」抄一份给刚改名出来的旧版。
+    ///
+    /// 更新 MOD 时旧文件只是改名（`<id>.vpk` → `<id>_v1.vpk`），内容一字未动，
+    /// 已经算过的 sha1 / 拆包分析对这份旧版照样成立。不抄的话，用户下次打开旧版
+    /// 详情就得把整包重读一遍，几 GB 的整合包要等好几秒。
+    pub fn hand_off_current_to(&mut self, old_name: &str, size: u64, mtime: u64) {
+        // 每项都要过一遍基线：顶层那几项是在不同时刻算的，可能有一项已经是更早
+        // 那份内容的结果。抄的时候按项核对，对不上的宁可空着让它重算，也不要
+        // 把旧数字当成新文件的事实贴上去。
+        let stamp_ok = |cached_size: Option<u64>, cached_mtime: Option<u64>| {
+            cached_size == Some(size) && cached_mtime == Some(mtime)
+        };
+        let sha1 = stamp_ok(self.sha1_size, self.sha1_mtime)
+            .then(|| self.sha1.clone())
+            .flatten()
+            .filter(|h| !h.is_empty());
+        let analysis = stamp_ok(self.analysis_size, self.analysis_mtime)
+            .then(|| self.analysis.clone())
+            .flatten();
+        let tags = stamp_ok(self.content_tags_size, self.content_tags_mtime)
+            .then(|| self.content_tags.clone())
+            .filter(|t: &Vec<String>| !t.is_empty());
+        // 包内清单和文件数是校验那趟跟 sha1 一起写的，同样按 sha1 的基线判断
+        let verified = stamp_ok(self.sha1_size, self.sha1_mtime);
+        let facts = FileFacts {
+            size: Some(size),
+            mtime: Some(mtime),
+            sha1,
+            file_count: verified.then_some(self.file_count).flatten(),
+            files: if verified { self.files.clone() } else { Vec::new() },
+            analysis,
+            content_tags: tags.unwrap_or_default(),
+            content_tags_v: if stamp_ok(self.content_tags_size, self.content_tags_mtime) {
+                self.content_tags_v
+            } else {
+                None
+            },
+        };
+        // 除了「有没有算过」以外什么都没带：那就别留一条空壳
+        if facts.sha1.is_none()
+            && facts.file_count.is_none()
+            && facts.files.is_empty()
+            && facts.analysis.is_none()
+            && facts.content_tags.is_empty()
+        {
+            return;
+        }
+        self.old_versions.insert(file_key(old_name), facts);
+    }
+
+    /// 删掉一个旧版文件之后，把它这条记录也去掉。
+    pub fn forget_file(&mut self, file_name: &str) -> bool {
+        if is_current_version(file_name) {
+            return false;
+        }
+        self.old_versions.remove(&file_key(file_name)).is_some()
+    }
 }
 
 impl FolderMeta {
@@ -424,8 +631,19 @@ pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResu
 ///
 /// 只有「算它时看到的 size + mtime」和现在完全一样才敢复用。老数据没有这两个
 /// 基线，一律当过期——宁可多算一次，也别拿上一版的文件数糊弄人。
+///
+/// 旧版（`_vN`）查的是 `oldVersions` 里自己那条，不再和当前版本抢同一个槽。
 pub fn analysis_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<ModAnalysis> {
     let meta = read_folder_meta(vpk_path)?;
+    if let Some(name) = vpk_path.file_name().and_then(|n| n.to_str()) {
+        if let Some(facts) = meta.old_version(name, size, mtime) {
+            return facts.analysis.clone();
+        }
+        if !is_current_version(name) {
+            // 旧版但基线对不上（文件被换过 / 没算过）：顶层那份不是它的，别借来用
+            return None;
+        }
+    }
     let analysis = meta.analysis?;
     if meta.analysis_size == Some(size) && meta.analysis_mtime == Some(mtime) {
         Some(analysis)
@@ -445,6 +663,19 @@ pub fn write_folder_analysis(
     mtime: u64,
 ) -> AppResult<()> {
     let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
+    let name = vpk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if let Some(facts) = meta.old_version_mut(&name) {
+        // 旧版：整条事实共用一对基线，顺便把文件数一起写上
+        facts.size = Some(size);
+        facts.mtime = Some(mtime);
+        facts.analysis = Some(analysis.clone());
+        facts.file_count = Some(analysis.file_count);
+        return write_folder_meta(vpk_path, &meta);
+    }
     meta.analysis = Some(analysis.clone());
     meta.analysis_size = Some(size);
     meta.analysis_mtime = Some(mtime);
@@ -458,7 +689,20 @@ pub fn write_folder_analysis(
 /// 和拆包分析同一个规矩：算它时看到的 size + mtime 必须和现在完全一致。内容标签
 /// 是按包内结构推出来的，「vpk 被换成另一个版本、标签还留在 meta.json 里」比空着
 /// 更容易误导人（比如把枪械包标成地图）。
-pub fn content_tags_fresh_from(meta: &FolderMeta, size: u64, mtime: u64) -> Option<Vec<String>> {
+pub fn content_tags_fresh_from(
+    meta: &FolderMeta,
+    file_name: &str,
+    size: u64,
+    mtime: u64,
+) -> Option<Vec<String>> {
+    if !is_current_version(file_name) {
+        // 旧版：用自己的那份，版本号对得上才算
+        let facts = meta.old_version(file_name, size, mtime)?;
+        if facts.content_tags_v != Some(crate::content_tags::VERSION) {
+            return None;
+        }
+        return (!facts.content_tags.is_empty()).then(|| facts.content_tags.clone());
+    }
     if meta.content_tags_v != Some(crate::content_tags::VERSION) {
         return None;
     }
@@ -483,6 +727,18 @@ pub fn write_folder_content_tags(
     mtime: u64,
 ) -> AppResult<()> {
     let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
+    let name = vpk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    if let Some(facts) = meta.old_version_mut(&name) {
+        facts.size = Some(size);
+        facts.mtime = Some(mtime);
+        facts.content_tags = tags.to_vec();
+        facts.content_tags_v = Some(crate::content_tags::VERSION);
+        return write_folder_meta(vpk_path, &meta);
+    }
     meta.content_tags = tags.to_vec();
     meta.content_tags_v = Some(crate::content_tags::VERSION);
     meta.content_tags_size = Some(size);
@@ -970,10 +1226,24 @@ pub fn persist_content_tags(
         return false;
     }
     if let Some(meta) = read_folder_meta(vpk_path) {
-        let same = meta.content_tags == tags
-            && meta.content_tags_v == Some(crate::content_tags::VERSION)
-            && meta.content_tags_size == Some(size)
-            && meta.content_tags_mtime == Some(mtime);
+        let name = vpk_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let same = if is_current_version(name) {
+            meta.content_tags == tags
+                && meta.content_tags_v == Some(crate::content_tags::VERSION)
+                && meta.content_tags_size == Some(size)
+                && meta.content_tags_mtime == Some(mtime)
+        } else {
+            match meta.old_version(name, size, mtime) {
+                Some(facts) => {
+                    facts.content_tags == tags
+                        && facts.content_tags_v == Some(crate::content_tags::VERSION)
+                }
+                None => false,
+            }
+        };
         if same {
             return false;
         }
@@ -995,18 +1265,50 @@ pub fn persist_content_tags(
 /// 详情面板「文件」格直接读这个数，所以打开一次详情就该把它补齐——老 `meta.json`
 /// 只有 `files` 清单（几千条路径），不能为了一个数字每次开面板都去数一遍 vpk。
 /// 已有且一样就不写：`meta.json` 的 mtime 一动，扫描缓存里那条记录就作废。
-pub fn persist_file_count(vpk_path: &Path, mods_dir: &Path, count: usize) -> bool {
+pub fn persist_file_count(
+    vpk_path: &Path,
+    mods_dir: &Path,
+    count: usize,
+    size: u64,
+    mtime: u64,
+) -> bool {
     let Some(dir) = vpk_path.parent() else {
         return false;
     };
     if is_shared_addons_dir(dir, mods_dir) {
         return false;
     }
+    let name = vpk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
     let mut meta = match read_folder_meta(vpk_path) {
-        Some(meta) if meta.file_count == Some(count) => return false,
         Some(meta) => meta,
         None => FolderMeta::default(),
     };
+    if let Some(facts) = meta.old_version_mut(&name) {
+        // 旧版：整条共用一个基线，写数字的同时把基线补上（否则这条记录永远对不上）
+        if facts.file_count == Some(count) && facts.matches(size, mtime) {
+            return false;
+        }
+        facts.size = Some(size);
+        facts.mtime = Some(mtime);
+        facts.file_count = Some(count);
+        return match write_folder_meta(vpk_path, &meta) {
+            Ok(()) => true,
+            Err(err) => {
+                crate::logs::warn(
+                    "scan",
+                    format!("写 {} 的文件数失败：{err}", vpk_path.display()),
+                );
+                false
+            }
+        };
+    }
+    if meta.file_count == Some(count) {
+        return false;
+    }
     meta.file_count = Some(count);
     match write_folder_meta(vpk_path, &meta) {
         Ok(()) => true,
@@ -1160,30 +1462,50 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         // 内容标签优先用 `meta.json` 里那份：vpk 打不开（文件损坏、被占用）时列表
         // 仍能按内容筛，不至于整列空白。基线对不上就当没有，后面会重算并写回。
         if entry.content_tags.is_empty() {
-            if let Some(tags) = content_tags_fresh_from(meta, entry.size_bytes, entry.modified_at) {
+            if let Some(tags) = content_tags_fresh_from(
+                meta,
+                &entry.file_name,
+                entry.size_bytes,
+                entry.modified_at,
+            ) {
                 entry.content_tags = tags;
             }
         }
+        // 旧版（`_vN`）的事实各存一条，绝不能借顶层那套当前版本的
+        let current = is_current_version(&entry.file_name);
+        let old = if current {
+            None
+        } else {
+            meta.old_version(&entry.file_name, entry.size_bytes, entry.modified_at)
+        };
         // sha1 缓存：只有在「当时算哈希的文件」和现在这个文件大小、修改时间都一样时
         // 才敢复用——文件名不变但内容被换掉（重新下载、手动覆盖）是常事。
-        entry.sha1 = match (&meta.sha1, meta.sha1_size, meta.sha1_mtime) {
-            (Some(hash), Some(size), Some(mtime))
-                if !hash.is_empty() && size == entry.size_bytes && mtime == entry.modified_at =>
-            {
-                Some(hash.clone())
+        entry.sha1 = if current {
+            match (&meta.sha1, meta.sha1_size, meta.sha1_mtime) {
+                (Some(hash), Some(size), Some(mtime))
+                    if !hash.is_empty() && size == entry.size_bytes && mtime == entry.modified_at =>
+                {
+                    Some(hash.clone())
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            old.and_then(|facts| facts.sha1.clone().filter(|h| !h.is_empty()))
         };
         entry.workshop_updated = meta.workshop_updated.filter(|v| *v > 0);
         // 拆包分析也跟 MOD 走（存在它自己的 meta.json 里）。同样要核对文件状态：
         // 换了新版本、手动覆盖过，旧那份统计就不该再显示。
-        entry.analysis = match (&meta.analysis, meta.analysis_size, meta.analysis_mtime) {
-            (Some(analysis), Some(size), Some(mtime))
-                if size == entry.size_bytes && mtime == entry.modified_at =>
-            {
-                Some(analysis.clone())
+        entry.analysis = if current {
+            match (&meta.analysis, meta.analysis_size, meta.analysis_mtime) {
+                (Some(analysis), Some(size), Some(mtime))
+                    if size == entry.size_bytes && mtime == entry.modified_at =>
+                {
+                    Some(analysis.clone())
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            old.and_then(|facts| facts.analysis.clone())
         };
     }
 
@@ -1876,6 +2198,18 @@ fn is_current_version(file_name: &str) -> bool {
     version_base(file_name) == stem.to_ascii_lowercase()
 }
 
+/// `oldVersions` 的键：只看文件名、统一小写。
+///
+/// 同一文件夹里的文件名本来就唯一，版本又都住在这个文件夹里，所以不带目录也不
+/// 会撞。小写是因为 Windows 上 `384_ V1.VPK` 和 `384_v1.vpk` 是同一个文件。
+fn file_key(file_name: &str) -> String {
+    file_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(file_name)
+        .to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2034,24 +2368,140 @@ mod tests {
         let meta = read_folder_meta(&vpk).unwrap();
         assert_eq!(meta.content_tags, vec!["地图", "材质贴图"]);
         assert_eq!(meta.content_tags_v, Some(crate::content_tags::VERSION));
-        let fresh = content_tags_fresh_from(&meta, size, mtime).expect("文件没变应命中");
+        let fresh =
+            content_tags_fresh_from(&meta, "123.vpk", size, mtime).expect("文件没变应命中");
         assert_eq!(fresh.len(), 2);
 
         // 文件被换过（这里换大小）→ 旧标签作废，不能让新版本顶着旧标签
         std::fs::write(&vpk, b"fake but longer").unwrap();
         let (size2, mtime2) = file_stamp(&vpk);
-        assert!(content_tags_fresh_from(&meta, size2, mtime2).is_none());
+        assert!(content_tags_fresh_from(&meta, "123.vpk", size2, mtime2).is_none());
 
         // 算法版本变了 → 同样作废，下次扫描重算
         let mut stale = meta.clone();
         stale.content_tags_v = Some(crate::content_tags::VERSION - 1);
-        assert!(content_tags_fresh_from(&stale, size, mtime).is_none());
+        assert!(content_tags_fresh_from(&stale, "123.vpk", size, mtime).is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// 空库不该产生任何警告：界面按「N 个文件无法解析」展示 warnings，
-    /// 空目录只是没东西，不是解析失败。
+    /// 多版本各自的事实互不干扰：给旧版写一套，当前版本一个字节都不该动。
+    ///
+    /// 改之前这些字段都是单槽，谁最后被算一次槽里就是谁的——切到旧版看到新版的
+    /// 拆包结果，切回来又得重算一遍。
+    #[test]
+    fn old_version_facts_stay_separate() {
+        let dir = std::env::temp_dir().join(format!("l4d2_oldfacts_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("123.vpk");
+        let old = dir.join("123_v1.vpk");
+        std::fs::write(&current, b"new version").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        let (new_size, new_mtime) = file_stamp(&current);
+        let (old_size, old_mtime) = file_stamp(&old);
+
+        write_folder_analysis(
+            &current,
+            &ModAnalysis {
+                file_count: 400,
+                ..Default::default()
+            },
+            new_size,
+            new_mtime,
+        )
+        .unwrap();
+        write_folder_content_tags(&current, &["角色".into()], new_size, new_mtime).unwrap();
+
+        write_folder_analysis(
+            &old,
+            &ModAnalysis {
+                file_count: 388,
+                ..Default::default()
+            },
+            old_size,
+            old_mtime,
+        )
+        .unwrap();
+        write_folder_content_tags(&old, &["地图".into()], old_size, old_mtime).unwrap();
+
+        let meta = read_folder_meta(&current).unwrap();
+        // 顶层仍是当前版本那份
+        assert_eq!(meta.analysis.as_ref().map(|a| a.file_count), Some(400));
+        assert_eq!(meta.content_tags, vec!["角色".to_string()]);
+        // 旧版在自己的条目里
+        let entry = meta.old_version("123_v1.vpk", old_size, old_mtime).unwrap();
+        assert_eq!(entry.analysis.as_ref().map(|a| a.file_count), Some(388));
+        assert_eq!(entry.content_tags, vec!["地图".to_string()]);
+        // 两份文件各自命中自己的缓存，不会串
+        assert_eq!(
+            analysis_fresh_from(&current, new_size, new_mtime)
+                .map(|a| a.file_count)
+                .unwrap(),
+            400
+        );
+        assert_eq!(
+            analysis_fresh_from(&old, old_size, old_mtime)
+                .map(|a| a.file_count)
+                .unwrap(),
+            388
+        );
+        // 旧版基线对不上时，不许借顶层那套
+        assert!(analysis_fresh_from(&old, new_size, new_mtime).is_none());
+        assert!(meta.old_version("123_v1.vpk", new_size, new_mtime).is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 更新留档：旧文件只是改了名，已经算过的东西该跟着过去，别让人等重算。
+    #[test]
+    fn hand_off_copies_current_facts_to_old_version() {
+        let mut meta = FolderMeta {
+            sha1: Some("abc123".into()),
+            sha1_size: Some(10),
+            sha1_mtime: Some(20),
+            file_count: Some(7),
+            files: vec!["materials/a.vtf".into()],
+            content_tags: vec!["角色".into()],
+            content_tags_v: Some(crate::content_tags::VERSION),
+            content_tags_size: Some(10),
+            content_tags_mtime: Some(20),
+            ..Default::default()
+        };
+        meta.analysis = Some(ModAnalysis {
+            file_count: 7,
+            ..Default::default()
+        });
+        meta.analysis_size = Some(10);
+        meta.analysis_mtime = Some(20);
+
+        meta.hand_off_current_to("123_v1.vpk", 10, 20);
+        let entry = meta.old_version("123_v1.vpk", 10, 20).expect("应抄过去");
+        assert_eq!(entry.sha1.as_deref(), Some("abc123"));
+        assert_eq!(entry.file_count, Some(7));
+        assert_eq!(entry.files, vec!["materials/a.vtf".to_string()]);
+        assert_eq!(entry.content_tags, vec!["角色".to_string()]);
+        assert_eq!(
+            entry.analysis.as_ref().map(|a| a.file_count),
+            Some(7),
+            "拆包结果也要跟过去"
+        );
+
+        // 基线对不上（文件在算完之后被换过）：一个字都不抄，宁可重算
+        let mut dirty = FolderMeta {
+            sha1: Some("stale".into()),
+            sha1_size: Some(1),
+            sha1_mtime: Some(2),
+            ..Default::default()
+        };
+        dirty.analysis = Some(ModAnalysis {
+            file_count: 9,
+            ..Default::default()
+        });
+        dirty.analysis_size = Some(1);
+        dirty.analysis_mtime = Some(2);
+        dirty.hand_off_current_to("123_v2.vpk", 99, 88);
+        assert!(dirty.old_version("123_v2.vpk", 99, 88).is_none());
+    }
     #[test]
     fn empty_dir_produces_no_warnings() {
         let dir = std::env::temp_dir().join(format!("l4d2_scan_empty_{}", now_millis()));

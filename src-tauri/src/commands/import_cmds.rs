@@ -296,6 +296,7 @@ fn delete_mods(
         };
         match outcome {
             Ok(()) => {
+                forget_file_facts(&ctx.mods_dir, &path, file);
                 if permanent {
                     // 彻底删除才顺带清空那个 MOD 自己的文件夹（封面、meta.json）：
                     // 回收站模式下这些东西用户可能还想找回，不动
@@ -360,6 +361,27 @@ fn delete_mods(
         failed,
         permanent,
     })
+}
+
+/// 删掉一个 vpk 之后，把它在 `meta.json` 里那条旧版记录也去掉。
+///
+/// 只清 `oldVersions` 里跟这个文件名对应的那条：顶层那套是当前版本的事实，文件夹
+/// 里可能还有别的版本，不能一起抹。平铺目录（游戏库 / 库根）没有自己的 meta.json。
+fn forget_file_facts(mods_dir: &Path, path: &Path, file: &str) {
+    let Some(dir) = path.parent() else {
+        return;
+    };
+    if addons::is_shared_addons_dir(dir, mods_dir) {
+        return;
+    }
+    let Some(mut meta) = addons::read_folder_meta(path) else {
+        return;
+    };
+    if meta.forget_file(file) {
+        if let Err(err) = addons::write_folder_meta(path, &meta) {
+            logs::warn("mods", format!("清 {file} 的旧版记录失败：{err}"));
+        }
+    }
 }
 
 /// 彻底删除后，把该 MOD 独占的文件夹里剩下的封面 / meta.json 一并清掉。
