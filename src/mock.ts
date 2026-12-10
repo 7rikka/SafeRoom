@@ -38,6 +38,9 @@ import type {
   ModDetail,
   ModEntry,
   ModList,
+  QcItem,
+  QcReport,
+  QcSummary,
   ModMetaView,
   NetCheckItem,
   NetCheckReport,
@@ -101,6 +104,59 @@ function analysis(seed: number, campaign = false): ModAnalysis {
       { dir: "sound", files: 8, bytes: 900_000 },
     ],
     analyzedAt: Date.now(),
+  };
+}
+
+/** 演示用的质检报告：无效包给一条 error，健康包给一条 info */
+function mockQcReport(invalid: boolean): QcReport {
+  const counts = {
+    fileCount: invalid ? 3 : 128,
+    live: invalid ? 0 : 126,
+    aux: invalid ? 3 : 2,
+    source: 0,
+    wrapped: 0,
+    nested: 0,
+    typo: 0,
+    foreign: 0,
+    bytes: invalid ? 4096 : 48_000_000,
+  };
+  const issues = invalid
+    ? [
+        {
+          code: "no-functional",
+          level: "error" as const,
+          title: "没有任何文件会被游戏读取",
+          detail: "3 个说明 / 截图。这个包装进 addons 里不会改变游戏里的任何东西。",
+          count: 3,
+          samples: ["readme.txt", "preview.png", "changelog.txt"],
+        },
+      ]
+    : [
+        {
+          code: "no-addoninfo",
+          level: "info" as const,
+          title: "没有 addoninfo.txt",
+          detail: "不影响加载，但游戏里的名字会退回文件名。",
+          count: 0,
+          samples: [],
+        },
+      ];
+  return {
+    version: 1,
+    verdict: invalid ? "invalid" : "ok",
+    checkedAt: Date.now(),
+    counts,
+    issues,
+  };
+}
+
+function mockQcSummary(report: QcReport): QcSummary {
+  return {
+    verdict: report.verdict,
+    checkedAt: report.checkedAt,
+    fileCount: report.counts.fileCount,
+    live: report.counts.live,
+    issues: report.issues.length,
   };
 }
 
@@ -1004,6 +1060,7 @@ export const mockApi = {
       fileCount: info.fileCount,
       analysis: info,
       mapInfo: null,
+      qc: mockQcReport((entry.sizeBytes ?? 0) < 20_000),
     };
   },
 
@@ -1014,6 +1071,28 @@ export const mockApi = {
     const info = analysis(9, fileName.includes("campaign"));
     if (entry) entry.analysis = info;
     return info;
+  },
+
+  async qc(libraryId: string, fileName: string): Promise<QcReport> {
+    await delay(160);
+    const list = modsByLibrary[libraryId] ?? [];
+    const entry = list.find((m) => m.fileName === fileName);
+    // 演示数据里没有真 vpk：「特别小」的那些当作无效包，其余给一份健康报告
+    const report = mockQcReport((entry?.sizeBytes ?? 0) < 20_000);
+    if (entry) entry.qc = mockQcSummary(report);
+    return report;
+  },
+
+  async qcMany(libraryId: string | null | undefined, files?: string[] | null): Promise<QcItem[]> {
+    await delay(400);
+    const list = modsByLibrary[libraryId ?? ""] ?? [];
+    const picked = files ? list.filter((m) => files.includes(m.fileName)) : list;
+    return picked.map((m) => {
+      const report = mockQcReport(m.sizeBytes < 20_000);
+      const summary = mockQcSummary(report);
+      m.qc = summary;
+      return { file: m.fileName, title: m.title, summary, note: null };
+    });
   },
 
   async renameMod(fileName: string, title: string | null): Promise<string | null> {

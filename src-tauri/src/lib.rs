@@ -31,6 +31,7 @@ mod net_cost;
 mod netcheck;
 mod netstat;
 mod notify;
+mod qc;
 mod one_verify;
 pub mod portable;
 mod reset;
@@ -544,6 +545,8 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_image,
             commands::mod_cover_fetch,
             commands::mod_detail,
+            commands::mod_qc,
+            commands::mods_qc,
             commands::mod_analyze,
             commands::mod_rename,
             commands::mods_reorder,

@@ -161,6 +161,19 @@ export const WORKSHOP_TAGS: string[] = WORKSHOP_TAG_GROUPS.flatMap((group) => gr
  */
 export const IMPORT_TAG = "本地导入";
 
+/** 质检判「装了不生效」时打的红标，界面上永远排在最左边 */
+export const INVALID_TAG = "无效";
+
+/**
+ * 这个 MOD 是否被质检判为「无效」。
+ *
+ * 只看质检结论：`valid` 是「vpk 头能不能解析」，一个打不开的包和「打开了一看
+ * 全是说明文件」是两回事，后者才是这里说的无效。没质检过（`qc` 为 null）不算。
+ */
+export function isQcInvalid(mod: { qc?: { verdict?: string } | null } | null | undefined): boolean {
+  return mod?.qc?.verdict === "invalid";
+}
+
 /** 常见标签的展示顺序权重（越小的排前面） */
 const PRIORITY = [
   "战役",

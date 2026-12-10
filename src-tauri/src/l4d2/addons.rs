@@ -148,6 +148,18 @@ pub struct FolderMeta {
     /// 算这份分析时 vpk 的修改时间（毫秒）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis_mtime: Option<u64>,
+    /// 质检报告（点「质检」时算一次，之后直接复用）。
+    ///
+    /// 和 `analysis` 一样跟着 MOD 走：能不能用、哪里写错了，是这个包自己的事实，
+    /// 不该每次开面板都重算。`qcSize` / `qcMtime` 是它的失效基线。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc: Option<crate::qc::QcReport>,
+    /// 算这份质检时 vpk 有多大（字节）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc_size: Option<u64>,
+    /// 算这份质检时 vpk 的修改时间（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc_mtime: Option<u64>,
     /// 按包内目录结构算出来的内容标签（`materials/` → 材质贴图 …）。
     ///
     /// 原来只活在库级 `scan-cache.json` 里：那是**扫描缓存**，换个结构版本就整体
@@ -194,6 +206,8 @@ pub struct FileFacts {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
     pub analysis: Option<ModAnalysis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qc: Option<crate::qc::QcReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub content_tags: Vec<String>,
     pub content_tags_v: Option<u32>,
@@ -335,6 +349,9 @@ impl FolderMeta {
         let tags = stamp_ok(self.content_tags_size, self.content_tags_mtime)
             .then(|| self.content_tags.clone())
             .filter(|t: &Vec<String>| !t.is_empty());
+        let qc = stamp_ok(self.qc_size, self.qc_mtime)
+            .then(|| self.qc.clone())
+            .flatten();
         // 包内清单和文件数是校验那趟跟 sha1 一起写的，同样按 sha1 的基线判断
         let verified = stamp_ok(self.sha1_size, self.sha1_mtime);
         let facts = FileFacts {
@@ -342,8 +359,13 @@ impl FolderMeta {
             mtime: Some(mtime),
             sha1,
             file_count: verified.then_some(self.file_count).flatten(),
-            files: if verified { self.files.clone() } else { Vec::new() },
+            files: if verified {
+                self.files.clone()
+            } else {
+                Vec::new()
+            },
             analysis,
+            qc,
             content_tags: tags.unwrap_or_default(),
             content_tags_v: if stamp_ok(self.content_tags_size, self.content_tags_mtime) {
                 self.content_tags_v
@@ -356,6 +378,7 @@ impl FolderMeta {
             && facts.file_count.is_none()
             && facts.files.is_empty()
             && facts.analysis.is_none()
+            && facts.qc.is_none()
             && facts.content_tags.is_empty()
         {
             return;
@@ -393,7 +416,8 @@ impl FolderMeta {
             }
         }
         // 作者存 id；昵称单独一份，别把昵称写进 author
-        if self.author.as_deref().unwrap_or("").trim().is_empty() && !item.author_steam_id.is_empty()
+        if self.author.as_deref().unwrap_or("").trim().is_empty()
+            && !item.author_steam_id.is_empty()
         {
             self.author = Some(item.author_steam_id.clone());
         }
@@ -518,7 +542,10 @@ impl FolderMeta {
         for (slot, value) in [
             (&mut self.subscriptions, item.subscriptions),
             (&mut self.favorited, item.favorited),
-            (&mut self.lifetime_subscriptions, item.lifetime_subscriptions),
+            (
+                &mut self.lifetime_subscriptions,
+                item.lifetime_subscriptions,
+            ),
             (&mut self.lifetime_favorited, item.lifetime_favorited),
             (&mut self.views, item.views),
         ] {
@@ -787,7 +814,11 @@ fn cover_candidates(vpk_path: &Path, meta: Option<&FolderMeta>) -> Vec<String> {
     if let Some(stem) = vpk_path.file_stem().and_then(|s| s.to_str()) {
         stems.push(stem);
     }
-    if let Some(dir) = vpk_path.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) {
+    if let Some(dir) = vpk_path
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|s| s.to_str())
+    {
         stems.push(dir);
     }
     for stem in stems {
@@ -847,6 +878,10 @@ pub struct ModEntry {
     pub priority_rank: Option<usize>,
     /// 拆包分析结果（点开详情时才生成并缓存）
     pub analysis: Option<ModAnalysis>,
+    /// 质检结论的精简版（列表打「无效」标、按有效性筛选都只看它）。
+    /// 完整报告在 MOD 自己的 `meta.json` 里，详情页再取。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc: Option<crate::qc::QcSummary>,
     pub author: Option<String>,
     pub version: Option<String>,
     pub tags: Vec<String>,
@@ -941,6 +976,9 @@ pub struct ModDetail {
     pub analysis: Option<ModAnalysis>,
     /// 地图信息（战役标题 / 关卡表 / 支持的模式）；不是地图包时为 None
     pub map_info: Option<crate::l4d2::mapinfo::MapInfo>,
+    /// 质检报告。详情本来就要打开 vpk 目录树，判定只是把这棵树再遍历一遍，
+    /// 不多读一次盘——所以「打开详情」就等于顺手做了一次质检。
+    pub qc: Option<crate::qc::QcReport>,
 }
 
 /// 收集库目录下的 vpk：顶层 + 一层子目录。
@@ -1137,8 +1175,7 @@ pub fn parse_addoninfo(text: &str) -> AddonMeta {
 
     meta.title = keyvalues::get_first_str(obj, &["addonTitle", "title"]).map(str::to_string);
     meta.author = keyvalues::get_first_str(obj, &["addonAuthor", "author"]).map(str::to_string);
-    meta.version =
-        keyvalues::get_first_str(obj, &["addonVersion", "version"]).map(str::to_string);
+    meta.version = keyvalues::get_first_str(obj, &["addonVersion", "version"]).map(str::to_string);
     meta.description = keyvalues::get_first_str(
         obj,
         &["addonDesc", "addonDescription", "description", "desc"],
@@ -1260,6 +1297,50 @@ pub fn persist_content_tags(
     }
 }
 
+/// 把质检报告写进 MOD 自己的 `meta.json`，返回是否真的写了。
+///
+/// 平铺在库根 / `workshop/` 的 vpk 没有自己的 `meta.json`（写下去等于全库共用一份），
+/// 那边不存：下次点质检重算一次即可。
+pub fn store_qc(
+    vpk_path: &Path,
+    mods_dir: &Path,
+    report: &crate::qc::QcReport,
+    size: u64,
+    mtime: u64,
+) -> bool {
+    let Some(dir) = vpk_path.parent() else {
+        return false;
+    };
+    if is_shared_addons_dir(dir, mods_dir) {
+        return false;
+    }
+    let name = vpk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
+    if let Some(facts) = meta.old_version_mut(&name) {
+        facts.size = Some(size);
+        facts.mtime = Some(mtime);
+        facts.qc = Some(report.clone());
+    } else {
+        meta.qc = Some(report.clone());
+        meta.qc_size = Some(size);
+        meta.qc_mtime = Some(mtime);
+    }
+    match write_folder_meta(vpk_path, &meta) {
+        Ok(()) => true,
+        Err(err) => {
+            crate::logs::warn(
+                "qc",
+                format!("写 {} 的质检结果失败：{err}", vpk_path.display()),
+            );
+            false
+        }
+    }
+}
+
 /// 把包内文件数补进 `meta.json`，返回是否真的写了。
 ///
 /// 详情面板「文件」格直接读这个数，所以打开一次详情就该把它补齐——老 `meta.json`
@@ -1283,10 +1364,7 @@ pub fn persist_file_count(
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_string();
-    let mut meta = match read_folder_meta(vpk_path) {
-        Some(meta) => meta,
-        None => FolderMeta::default(),
-    };
+    let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
     if let Some(facts) = meta.old_version_mut(&name) {
         // 旧版：整条共用一个基线，写数字的同时把基线补上（否则这条记录永远对不上）
         if facts.file_count == Some(count) && facts.matches(size, mtime) {
@@ -1343,6 +1421,7 @@ fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> 
         workshop_description: None,
         priority_rank: None,
         analysis: None,
+        qc: None,
         author: None,
         version: None,
         tags: Vec::new(),
@@ -1394,7 +1473,9 @@ fn fill_from_vpk(
         entry.author = meta.author;
         entry.version = meta.version;
         entry.tags = meta.tags;
-        entry.description = meta.description.map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
+        entry.description = meta
+            .description
+            .map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
     }
 }
 
@@ -1462,12 +1543,9 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         // 内容标签优先用 `meta.json` 里那份：vpk 打不开（文件损坏、被占用）时列表
         // 仍能按内容筛，不至于整列空白。基线对不上就当没有，后面会重算并写回。
         if entry.content_tags.is_empty() {
-            if let Some(tags) = content_tags_fresh_from(
-                meta,
-                &entry.file_name,
-                entry.size_bytes,
-                entry.modified_at,
-            ) {
+            if let Some(tags) =
+                content_tags_fresh_from(meta, &entry.file_name, entry.size_bytes, entry.modified_at)
+            {
                 entry.content_tags = tags;
             }
         }
@@ -1483,7 +1561,9 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         entry.sha1 = if current {
             match (&meta.sha1, meta.sha1_size, meta.sha1_mtime) {
                 (Some(hash), Some(size), Some(mtime))
-                    if !hash.is_empty() && size == entry.size_bytes && mtime == entry.modified_at =>
+                    if !hash.is_empty()
+                        && size == entry.size_bytes
+                        && mtime == entry.modified_at =>
                 {
                     Some(hash.clone())
                 }
@@ -1506,6 +1586,20 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
             }
         } else {
             old.and_then(|facts| facts.analysis.clone())
+        };
+        // 质检结论同理：基线对得上才敢用，否则等用户点「质检」重算。
+        // 界面上没有「上次质检时间」以外的信息，所以这条不会显示成假结论。
+        entry.qc = if current {
+            match (&meta.qc, meta.qc_size, meta.qc_mtime) {
+                (Some(report), Some(size), Some(mtime))
+                    if size == entry.size_bytes && mtime == entry.modified_at =>
+                {
+                    Some(report.summary())
+                }
+                _ => None,
+            }
+        } else {
+            old.and_then(|facts| facts.qc.as_ref().map(crate::qc::QcReport::summary))
         };
     }
 
@@ -1530,7 +1624,8 @@ const SCAN_CACHE_FILE: &str = "scan-cache.json";
 ///    `title` / `author` / `version` 全是「没读到 addoninfo」的结果，不重扫就永远补不上。
 /// 9：多了 `cnTitle`（工坊中文标题）。老缓存没有这个字段，不重扫的话「标题语言」
 ///    切到中文也只会看到原文，像是设置没生效。
-const SCAN_CACHE_VERSION: u32 = 9;
+/// 10：多了 `qc`（质检结论）。老缓存里全是空的，「无效」筛选会一个都筛不出来。
+const SCAN_CACHE_VERSION: u32 = 10;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1960,7 +2055,10 @@ pub fn scan_with(
             .iter()
             .copied()
             .find(|idx| is_current_version(&mods[*idx].file_name));
-        let newest = idxs.iter().copied().max_by_key(|idx| mods[*idx].modified_at);
+        let newest = idxs
+            .iter()
+            .copied()
+            .max_by_key(|idx| mods[*idx].modified_at);
         let Some(picked) = live.or(remembered).or(current).or(newest) else {
             continue;
         };
@@ -2049,6 +2147,12 @@ pub fn read_detail(
         file_count: vpk.entries.len(),
         analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
         map_info,
+        qc: Some(crate::qc::inspect(
+            vpk.entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
+            now_millis(),
+        )),
     })
 }
 
@@ -2337,7 +2441,11 @@ mod tests {
         write_folder_analysis(&vpk, &analysis, size, mtime).unwrap();
 
         let meta = read_folder_meta(&vpk).unwrap();
-        assert_eq!(meta.title.as_deref(), Some("原作标题"), "别的字段不能被冲掉");
+        assert_eq!(
+            meta.title.as_deref(),
+            Some("原作标题"),
+            "别的字段不能被冲掉"
+        );
         assert_eq!(meta.analysis.as_ref().map(|a| a.file_count), Some(7));
         assert_eq!(meta.analysis_size, Some(size));
         assert_eq!(meta.analysis_mtime, Some(mtime));
@@ -2368,8 +2476,7 @@ mod tests {
         let meta = read_folder_meta(&vpk).unwrap();
         assert_eq!(meta.content_tags, vec!["地图", "材质贴图"]);
         assert_eq!(meta.content_tags_v, Some(crate::content_tags::VERSION));
-        let fresh =
-            content_tags_fresh_from(&meta, "123.vpk", size, mtime).expect("文件没变应命中");
+        let fresh = content_tags_fresh_from(&meta, "123.vpk", size, mtime).expect("文件没变应命中");
         assert_eq!(fresh.len(), 2);
 
         // 文件被换过（这里换大小）→ 旧标签作废，不能让新版本顶着旧标签
@@ -2447,7 +2554,9 @@ mod tests {
         );
         // 旧版基线对不上时，不许借顶层那套
         assert!(analysis_fresh_from(&old, new_size, new_mtime).is_none());
-        assert!(meta.old_version("123_v1.vpk", new_size, new_mtime).is_none());
+        assert!(meta
+            .old_version("123_v1.vpk", new_size, new_mtime)
+            .is_none());
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2556,7 +2665,10 @@ mod tests {
         assert_eq!(mods[0].workshop_title.as_deref(), Some("原始标题"));
         assert_eq!((cache.hits, cache.misses), (0, 1));
         cache.save().unwrap();
-        assert!(dir.join(".saferoom/scan-cache.json").is_file(), "缓存要落盘");
+        assert!(
+            dir.join(".saferoom/scan-cache.json").is_file(),
+            "缓存要落盘"
+        );
 
         // 第二次：文件一个字节都没动 → 必须命中
         let mut cache = ScanCache::load(&dir);
@@ -2573,7 +2685,10 @@ mod tests {
         let mut cache = ScanCache::load(&dir);
         let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
         assert_eq!((cache.hits, cache.misses), (0, 1), "meta.json 变了要重扫");
-        assert_eq!(mods[0].workshop_title.as_deref(), Some("补完信息之后的标题"));
+        assert_eq!(
+            mods[0].workshop_title.as_deref(),
+            Some("补完信息之后的标题")
+        );
 
         // vpk 换了内容 → 重扫
         std::fs::write(&vpk, b"not a real vpk, but this one is longer").unwrap();

@@ -434,6 +434,11 @@ pub async fn mod_detail(
             if let Some(analysis) = detail.analysis.as_ref() {
                 addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count, size, mtime);
             }
+            // 质检结论也顺手落盘：判定是这次遍历目录树顺带做的，写下去列表就能
+            // 立刻按「无效」筛。基线用当前文件的 size + mtime，换了文件自然作废。
+            if let Some(report) = detail.qc.as_ref() {
+                addons::store_qc(&path, &ctx.mods_dir, report, size, mtime);
+            }
             // 游戏库这里是空壳，`apply` 只补加载序号（那边本来也没有）
             let order = ctx.order_store();
             Ok((detail, order))

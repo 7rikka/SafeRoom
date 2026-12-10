@@ -50,6 +50,8 @@ import type {
   ModAnalysis,
   ModEntry,
   ModDetail,
+  QcItem,
+  QcReport,
   ModList,
   ModMetaView,
   MetaNormalizeProgress,
@@ -881,6 +883,28 @@ export const api = {
   analyze: (libraryId: string, fileName: string) =>
     call<ModAnalysis>("mod_analyze", { libraryId, fileName }, () =>
       mockApi.analyze(libraryId, fileName),
+    ),
+
+  /**
+   * 质检一个 MOD：重读 vpk 目录树，按边界案例的规则判它装进 addons 有没有用。
+   *
+   * 结论会写进 MOD 自己的 `meta.json`，列表上的「无效」红标和筛选都读那份。
+   */
+  qc: (libraryId: string, fileName: string) =>
+    call<QcReport>("mod_qc", { libraryId, fileName }, () =>
+      mockApi.qc(libraryId, fileName),
+    ),
+
+  /**
+   * 批量质检：传 `files` 只跑列表里勾中的，不传跑整库。
+   *
+   * 进度走 `mods://qc-progress`（和检查更新共用一条细条）。
+   */
+  qcMany: (libraryId?: string | null, files?: string[] | null) =>
+    call<QcItem[]>(
+      "mods_qc",
+      { libraryId: libraryId ?? null, files: files ?? null },
+      () => mockApi.qcMany(libraryId, files),
     ),
 
   renameMod: (libraryId: string, fileName: string, title: string | null) =>

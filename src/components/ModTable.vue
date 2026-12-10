@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
-import { IMPORT_TAG, translateTag } from "@/tags";
+import { IMPORT_TAG, isQcInvalid, translateTag } from "@/tags";
 import type { ModEntry, ModGroup } from "@/types";
 import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
@@ -961,6 +961,9 @@ const groupDropTarget = ref<string | null>(null);
       <!-- 标签（来源标签「本地导入」不在这儿，它跟 WORKSHOP 一起挂在名字后面） -->
       <div class="cell col-tags">
         <div class="tag-wrap">
+          <span v-if="isQcInvalid(row.mod)" class="tag danger" title="质检判定：装了不会改变游戏">
+            无效
+          </span>
           <span v-for="tag in tagsOf(row.mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
             {{ tag.label }}
           </span>
@@ -971,7 +974,7 @@ const groupDropTarget = ref<string | null>(null);
           >
             +{{ tagsOf(row.mod).length - 2 }}
           </span>
-          <span v-if="!tagsOf(row.mod).length" class="faint">—</span>
+          <span v-if="!tagsOf(row.mod).length && !isQcInvalid(row.mod)" class="faint">—</span>
         </div>
       </div>
 
@@ -1314,6 +1317,15 @@ const groupDropTarget = ref<string | null>(null);
 .tag.more {
   flex: 0 0 auto;
   color: var(--text-3);
+}
+
+/* 「无效」红标：不能被省略号吃掉，也不能被后面两个标签挤没了 */
+.tag.danger {
+  flex: 0 0 auto;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  font-weight: 600;
 }
 
 .col-state {

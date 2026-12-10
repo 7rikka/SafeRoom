@@ -19,6 +19,65 @@ export interface ModAnalysis {
   analyzedAt: number;
 }
 
+/** 质检结论的严重程度：info 只是提醒，warn 减分，error 直接判无效 */
+export type QcLevel = "info" | "warn" | "error";
+
+/** 质检里的一条结论 */
+export interface QcIssue {
+  /** 稳定标识：`no-functional` / `nested-root` / `typo-root` / `unparsable` … */
+  code: string;
+  level: QcLevel;
+  /** 一句话结论 */
+  title: string;
+  /** 为什么、后果是什么 */
+  detail: string;
+  /** 涉及多少个文件 */
+  count: number;
+  /** 路径样例（最多 6 条） */
+  samples: string[];
+}
+
+/** 质检的分项计数（语义见 Rust 端 `qc::QcCounts`） */
+export interface QcCounts {
+  fileCount: number;
+  live: number;
+  aux: number;
+  source: number;
+  wrapped: number;
+  nested: number;
+  typo: number;
+  foreign: number;
+  bytes: number;
+}
+
+/** 一次质检的完整报告（详情面板） */
+export interface QcReport {
+  version: number;
+  /** `ok` 能用 / `warn` 能用但有毛病 / `invalid` 装了没用 */
+  verdict: "ok" | "warn" | "invalid";
+  checkedAt: number;
+  counts: QcCounts;
+  issues: QcIssue[];
+}
+
+/** 列表用的精简版：几千条一起扫，不能把样例路径也带着走 */
+export interface QcSummary {
+  verdict: "ok" | "warn" | "invalid";
+  checkedAt: number;
+  fileCount: number;
+  live: number;
+  issues: number;
+}
+
+/** 批量质检里的一条 */
+export interface QcItem {
+  file: string;
+  title: string;
+  summary: QcSummary;
+  /** 写 meta.json 失败之类（不影响结论） */
+  note: string | null;
+}
+
 export interface ModEntry {
   /** 相对库目录的路径，游戏库里同时也是 addonlist.txt 的键，例如 `workshop/123.vpk` */
   fileName: string;
@@ -39,6 +98,8 @@ export interface ModEntry {
   /** 加载优先级序号，0 最高 */
   priorityRank: number | null;
   analysis: ModAnalysis | null;
+  /** 质检结论（精简版）；没质检过为 null。`invalid` 时列表打红标 */
+  qc?: QcSummary | null;
   author: string | null;
   version: string | null;
   tags: string[];
@@ -1037,6 +1098,8 @@ export interface ModDetail {
   analysis: ModAnalysis | null;
   /** 地图信息；不是地图包时为 null */
   mapInfo: VpkMapInfo | null;
+  /** 质检报告（详情本来就要读包内路径，顺手算出来） */
+  qc: QcReport | null;
 }
 
 /** 战役文件里声明的一个游戏模式，`chapters` 是这个模式下的关卡数 */
@@ -1740,7 +1803,19 @@ export type SettingsAnchor =
   | "request-mode"
   | "steam-key"
   | "relay";
-export type FilterKey = "all" | "enabled" | "disabled";
+/**
+ * 列表顶部那排筛选。
+ *
+ * 前三个是启用状态（互相独立），后三个是来源 / 有效性：
+ * 「创意工坊」「本地导入」按来源分，「无效」按质检结论分。
+ */
+export type FilterKey =
+  | "all"
+  | "enabled"
+  | "disabled"
+  | "workshop"
+  | "imported"
+  | "invalid";
 export type SortKey = "default" | "priority" | "title" | "size" | "recent";
 
 /* ---------------- VTF 解析 ---------------- */

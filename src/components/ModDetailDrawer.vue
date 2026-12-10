@@ -9,7 +9,14 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { motionAllowed } from "@/composables/useMotion";
 import { IMPORT_TAG, translateTag } from "@/tags";
-import type { MapCampaign, ModAnalysis, ModDetail, ModEntry, ModMetaView } from "@/types";
+import type {
+  MapCampaign,
+  ModAnalysis,
+  ModDetail,
+  ModEntry,
+  ModMetaView,
+  QcReport,
+} from "@/types";
 import {
   basename,
   copyText,
@@ -82,6 +89,10 @@ const error = ref<string | null>(null);
 const loading = ref(false);
 const localAnalysis = ref<ModAnalysis | null>(null);
 const analyzing = ref(false);
+
+/** 手动重跑的质检结果（优先于详情接口带回的那份） */
+const localQc = ref<QcReport | null>(null);
+const qcBusy = ref(false);
 
 const editing = ref(false);
 const draft = ref("");
@@ -657,6 +668,7 @@ async function load() {
   }
   // 拆包结果是「这份文件」的账，留着就等于拿上一版的数字给这一版报数
   localAnalysis.value = null;
+  localQc.value = null;
   // 工坊数据（订阅/收藏/浏览数）由后端按接口补进 meta.json；已经补过的直接
   // 返回不联网，所以每次打开都调没事。简介**不在这里抓**——那份只在用户点
   // 「重新获取」时才更新。这一步针对整个 MOD，换版本不用重问，仍按列表那条走。
@@ -666,6 +678,17 @@ async function load() {
     if (viewMod.value.fileName !== name) return;
     detail.value = next;
     loadedName.value = name;
+    // 详情顺手做了质检，结论也写进了 meta.json：把列表那条的精简版同步过去，
+    // 关掉面板就能看到红标和「无效」筛选计数，不用等下次重扫
+    if (next.qc) {
+      viewMod.value.qc = {
+        verdict: next.qc.verdict,
+        checkedAt: next.qc.checkedAt,
+        fileCount: next.qc.counts.fileCount,
+        live: next.qc.counts.live,
+        issues: next.qc.issues.length,
+      };
+    }
   } catch (err) {
     if (viewMod.value.fileName !== name) return;
     error.value = toMessage(err);
@@ -700,6 +723,54 @@ async function load() {
     }
   }
   loading.value = false;
+}
+
+/**
+ * 质检报告：手动重跑的优先，其次详情接口带回来的那份（每次打开详情都会重算，
+ * 因为它本来就要读同一棵目录树，判定只是再遍历一遍）。
+ */
+const qcReport = computed<QcReport | null>(() => localQc.value ?? detail.value?.qc ?? null);
+/** 判「无效」才在标签最左边挂红标 */
+const qcInvalid = computed(() => qcReport.value?.verdict === "invalid");
+
+const qcVerdict = computed(() => {
+  switch (qcReport.value?.verdict) {
+    case "invalid":
+      return "装了不生效";
+    case "warn":
+      return "能用，但有毛病";
+    case "ok":
+      return "能正常生效";
+    default:
+      return "未质检";
+  }
+});
+
+/** 重跑质检：结论会写进 meta.json，列表上的红标和筛选跟着变 */
+async function runQc() {
+  if (qcBusy.value) return;
+  qcBusy.value = true;
+  try {
+    const report = await api.qc(activeId.value ?? "", viewMod.value.fileName);
+    localQc.value = report;
+    // 列表那条拿的是精简版，同步一下，不用等下次扫描
+    viewMod.value.qc = {
+      verdict: report.verdict,
+      checkedAt: report.checkedAt,
+      fileCount: report.counts.fileCount,
+      live: report.counts.live,
+      issues: report.issues.length,
+    };
+    if (report.verdict === "invalid") {
+      toast.info("质检完成：这个包装进 addons 不会改变游戏");
+    } else {
+      toast.success(`质检完成：${qcVerdict.value}`);
+    }
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    qcBusy.value = false;
+  }
 }
 
 async function reanalyze() {
@@ -951,9 +1022,13 @@ watch(
             <!-- 标签放在简介上面：先看「这属于什么」，再看「它讲了什么」。
                  只显示「设置 → 标签来源」选中的那一套——图标已经能看出处，
                  再顶一格「工坊」「内容」的小前缀纯属噪声 -->
-            <section v-if="shownTags.length" class="block">
+            <section v-if="shownTags.length || qcInvalid" class="block">
               <h4>标签</h4>
               <div class="tags">
+                <!-- 无效标固定在最左边：它比任何内容标签都重要 -->
+                <span v-if="qcInvalid" class="tag danger" title="质检判定：装了不会改变游戏">
+                  <Icon name="x" :size="10" />无效
+                </span>
                 <span
                   v-for="tag in shownTags"
                   :key="tag.raw"
@@ -1154,6 +1229,57 @@ watch(
               </template>
               <p v-else class="analysis-empty">
                 {{ loading ? "正在读取 VPK 目录树…" : "还没有拆包记录，点「立即分析」读一下 VPK 的目录树。" }}
+              </p>
+            </section>
+
+            <!--
+              质检：不管包里有几个文件，只看「游戏会不会读」。判定规则来自
+              边界案例详录（E01 空壳、E03 多套一层、E05 目录名写错 …），
+              结论会写进 meta.json，列表上的红标和「无效」筛选都读那份。
+            -->
+            <section class="block">
+              <div class="block-head">
+                <h4>
+                  质检
+                  <span class="src-tag">按包内路径判定</span>
+                </h4>
+                <button class="mini-btn" :disabled="qcBusy" @click="runQc">
+                  <Icon name="shield" :size="12" :class="{ spin: qcBusy }" />
+                  {{ qcBusy ? "质检中…" : qcReport ? "重新质检" : "立即质检" }}
+                </button>
+              </div>
+
+              <template v-if="qcReport">
+                <div class="qc-verdict" :class="qcReport.verdict">
+                  <span class="qc-badge">{{ qcVerdict }}</span>
+                  <span class="qc-sub">
+                    {{ qcReport.counts.live }} / {{ qcReport.counts.fileCount }} 个文件会被游戏读取
+                    · {{ formatRelative(qcReport.checkedAt) }}
+                  </span>
+                </div>
+
+                <ul v-if="qcReport.issues.length" class="qc-issues">
+                  <li
+                    v-for="issue in qcReport.issues"
+                    :key="issue.code"
+                    class="qc-issue"
+                    :class="`qc-${issue.level}`"
+                  >
+                    <div class="qc-issue-head">
+                      <i class="qc-dot" />
+                      <span class="qc-title">{{ issue.title }}</span>
+                      <span v-if="issue.count" class="qc-count mono">{{ issue.count }}</span>
+                    </div>
+                    <p class="qc-detail">{{ issue.detail }}</p>
+                    <p v-if="issue.samples.length" class="qc-samples mono">
+                      {{ issue.samples.join("  ·  ") }}
+                    </p>
+                  </li>
+                </ul>
+                <p v-else class="analysis-note faint">没有发现问题。</p>
+              </template>
+              <p v-else class="analysis-empty">
+                {{ loading ? "正在读取 VPK 目录树…" : "还没有质检记录，点「立即质检」跑一遍。" }}
               </p>
             </section>
 
@@ -2419,6 +2545,132 @@ dd {
   border: 1px solid var(--border);
   border-radius: 5px;
   padding: 3px 7px;
+}
+
+/* 「无效」：质检判了装了不生效。红标，固定在标签最左边 */
+.tag.danger {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  font-weight: 600;
+}
+
+/* 质检区块：结论条 + 问题清单 */
+.qc-verdict {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.qc-badge {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.qc-verdict.ok .qc-badge {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-soft);
+}
+
+.qc-verdict.warn .qc-badge {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: var(--warn-soft);
+}
+
+.qc-verdict.invalid .qc-badge {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+}
+
+.qc-sub {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.qc-issues {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qc-issue {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.qc-issue.qc-error {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+}
+
+.qc-issue.qc-warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+}
+
+.qc-issue-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.qc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-2);
+  flex: 0 0 auto;
+}
+
+.qc-issue.qc-error .qc-dot {
+  background: var(--danger);
+}
+
+.qc-issue.qc-warn .qc-dot {
+  background: var(--warn);
+}
+
+.qc-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.qc-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.qc-detail {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.qc-samples {
+  margin: 5px 0 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+  opacity: 0.8;
+  word-break: break-all;
 }
 
 /* 底部固定条：文件名 + 定位。只显示库内相对路径，绝对路径留给「完整字段」 */

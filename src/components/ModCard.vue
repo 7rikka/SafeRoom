@@ -4,7 +4,7 @@ import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { withThumbSlot } from "@/composables/useThumbGate";
 import { useLibrary } from "@/composables/useLibrary";
-import { IMPORT_TAG, translateTag } from "@/tags";
+import { IMPORT_TAG, isQcInvalid, translateTag } from "@/tags";
 import type { ModEntry } from "@/types";
 import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
@@ -306,7 +306,11 @@ onBeforeUnmount(() => {
           </span>
         </template>
       </div>
-      <div v-if="tags.length" class="tags">
+      <div v-if="tags.length || isQcInvalid(mod)" class="tags">
+        <!-- 「无效」固定在最左边：它比任何内容标签都重要 -->
+        <span v-if="isQcInvalid(mod)" class="tag danger" title="质检判定：装了不会改变游戏">
+          无效
+        </span>
         <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">{{ tag.label }}</span>
       </div>
     </div>
@@ -621,6 +625,15 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 1px 5px;
+}
+
+/* 「无效」红标：卡片再窄也不缩，别把最重要的结论挤成省略号 */
+.tag.danger {
+  flex: 0 0 auto;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border-color: var(--danger-line);
+  font-weight: 600;
 }
 
 /* 未启用只压标题颜色，封面保持原色。

@@ -22,7 +22,7 @@ import { promptText } from "@/composables/usePrompt";
 import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
 import type { FilterKey, ListItem, ModEntry, ModGroup, ModList, ModUpdate } from "@/types";
-import { formatBytes, formatRelative } from "@/utils";
+import { formatBytes, formatRelative, isLocalMod } from "@/utils";
 
 const emit = defineEmits<{
   (e: "open-detail", mod: ModEntry): void;
@@ -550,6 +550,83 @@ const updatesPercent = computed(() => {
   return Math.min(100, Math.round((progress.done / progress.total) * 100));
 });
 
+/* ---------------- 质检 ---------------- */
+
+/** 批量质检在跑：按钮变「质检中…」，同时挡住重复点 */
+const qcRunning = ref(false);
+/** 质检进度（`mods://qc-progress`），和检查更新共用同一条细条 */
+const qcProgress = ref<{ done: number; total: number } | null>(null);
+
+const qcPercent = computed(() => {
+  const progress = qcProgress.value;
+  if (!progress || progress.total <= 0) return 0;
+  return Math.min(100, Math.round((progress.done / progress.total) * 100));
+});
+
+onMounted(() => {
+  if (!IS_TAURI) return;
+  void listen<{ done: number; total: number }>("mods://qc-progress", (event) => {
+    const { done, total } = event.payload;
+    qcProgress.value = total > 0 && done >= total ? null : { done, total };
+  }).catch(() => {
+    /* 事件通道不可用不影响质检本身 */
+  });
+});
+
+/**
+ * 质检：判一个包装进 addons 之后到底会不会改变游戏。
+ *
+ * 三个入口共用这一个函数：工具栏（勾了跑勾中的、没勾跑整库）、行右键（跑这一批）、
+ * 详情面板里那个按钮（单条，报告直接摊在面板里，走另一条命令）。
+ *
+ * 判定只看包内路径——有没有一个文件落在游戏会读的目录里，以及那几个典型错误
+ * （多套一层、目录名写错、资产直接扔包根…）。结论写进 MOD 自己的 `meta.json`，
+ * 所以跑完要 `refresh()`：列表上的红标和「无效」筛选读的是扫描结果里那份。
+ */
+async function qcMods(picked?: ModEntry[]) {
+  if (qcRunning.value) return;
+  const targets = picked?.length
+    ? picked
+    : selected.value.length
+      ? libraryMods.value.filter((m) => selected.value.includes(m.fileName))
+      : null;
+  const files = targets ? targets.map((m) => m.fileName) : null;
+  qcRunning.value = true;
+  qcProgress.value = null;
+  try {
+    const items = await api.qcMany(activeLibrary.value?.id, files);
+    // 结论落盘了，直接把列表上的精简版换掉：整库重扫几千个 vpk 只为拿这几条结论
+    // 太贵了（大库要十几秒），而扫描缓存本身已经因为 meta.json 变了而失效，
+    // 下次真正重扫时自然会读到新值。
+    const rows = new Map(libraryMods.value.map((m) => [m.fileName, m]));
+    for (const item of items) {
+      const row = rows.get(item.file);
+      if (row) row.qc = item.summary;
+    }
+    if (!items.length) {
+      toast.info("这个库里没有可质检的 MOD");
+      return;
+    }
+    const invalid = items.filter((item) => item.summary.verdict === "invalid");
+    if (!invalid.length) {
+      toast.success(`${items.length} 个 MOD 质检完成，都能正常生效`);
+    } else {
+      const names = invalid.slice(0, 3).map((i) => i.title).join("、");
+      toast.info(
+        `${items.length} 个 MOD 质检完成，${invalid.length} 个装了不生效：${names}` +
+          (invalid.length > 3 ? "…" : "") +
+          "（可用「无效」筛选查看）",
+      );
+    }
+    if (!picked) selected.value = [];
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    qcRunning.value = false;
+    qcProgress.value = null;
+  }
+}
+
 /**
  * 检查更新：列表里勾了 MOD 就只查勾中的那几个，没勾才查整库。
  *
@@ -1011,6 +1088,12 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
       icon: "shield",
       action: () => void verifyMods(targets),
     },
+    {
+      key: "qc",
+      label: withCount("质检"),
+      icon: "shield",
+      action: () => void qcMods(targets),
+    },
     { key: "d1", divider: true, label: "" },
     { key: "group", label: withCount("加入合集"), icon: "package", children: groupItems(targets) },
     { key: "list", label: withCount("添加到清单"), icon: "list", children: listItems(targets) },
@@ -1064,10 +1147,20 @@ function dragNamesOf(mod: ModEntry): string[] {
   return selected.value.includes(mod.fileName) ? [...selected.value] : [mod.fileName];
 }
 
+/** 来源 / 有效性筛选的计数：工坊、本地导入、质检判无效 */
+const workshopCount = computed(() => libraryMods.value.filter((m) => !isLocalMod(m)).length);
+const importedCount = computed(() => libraryMods.value.filter((m) => isLocalMod(m)).length);
+const invalidCount = computed(
+  () => libraryMods.value.filter((m) => m.qc?.verdict === "invalid").length,
+);
+
 const filters = computed(() => [
   { key: "all" as FilterKey, label: "全部", count: libraryMods.value.length },
   { key: "enabled" as FilterKey, label: "已启用", count: enabledCount.value },
   { key: "disabled" as FilterKey, label: "已禁用", count: disabledCount.value },
+  { key: "workshop" as FilterKey, label: "创意工坊", count: workshopCount.value },
+  { key: "imported" as FilterKey, label: "本地导入", count: importedCount.value },
+  { key: "invalid" as FilterKey, label: "无效", count: invalidCount.value },
 ]);
 
 /**
@@ -1548,6 +1641,19 @@ function openBatchDelete(event: MouseEvent) {
       </div>
     </div>
 
+    <!-- 质检：整库几千个包要逐个读目录树，同样走这条细条 -->
+    <div v-if="qcRunning && qcProgress" class="scan-slot">
+      <div
+        class="scan-bar"
+        role="progressbar"
+        :aria-valuenow="qcPercent"
+        aria-valuemin="0"
+        aria-valuemax="100"
+      >
+        <i class="scan-bar-fill" :style="{ width: `${qcPercent}%` }" />
+      </div>
+    </div>
+
     <!-- 一个库都没有 -->
     <div v-if="!activeLibrary" class="empty big card fade-up">
       <div class="empty-mark"><Icon name="layers" :size="30" /></div>
@@ -1640,6 +1746,29 @@ function openBatchDelete(event: MouseEvent) {
                 ? `检查中 ${updatesProgress.done}/${updatesProgress.total}`
                 : "检查中…"
               : "检查更新"
+          }}
+        </button>
+
+        <button
+          class="btn btn-sm"
+          :class="{ on: selected.length > 0 }"
+          :disabled="qcRunning || !libraryMods.length"
+          :title="
+            qcRunning
+              ? '质检还在跑'
+              : selected.length > 0
+                ? `只质检勾中的 ${selected.length} 个 MOD：判断装进游戏会不会生效`
+                : '质检整个库：判断每个包装进 addons 会不会生效，无效的打红标'
+          "
+          @click="qcMods()"
+        >
+          <Icon name="shield" :size="13" />
+          {{
+            qcRunning
+              ? qcProgress
+                ? `质检中 ${qcProgress.done}/${qcProgress.total}`
+                : "质检中…"
+              : "质检"
           }}
         </button>
 

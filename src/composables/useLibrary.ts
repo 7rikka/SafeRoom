@@ -24,7 +24,7 @@ import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
 import { initCoverFit, useCoverFit } from "./useCoverFit";
 import { chooseInstallMode } from "./useInstallModeChoice";
-import { basename, vpkVersionBase, vpkVersionNo } from "@/utils";
+import { basename, isLocalMod, vpkVersionBase, vpkVersionNo } from "@/utils";
 
 /**
  * 全局状态：库列表 + 当前库的 mod 列表。
@@ -223,6 +223,12 @@ const visibleMods = computed<ModEntry[]>(() => {
   const filtered = libraryMods.value.filter((m) => {
     if (filter.value === "enabled" && !m.enabled) return false;
     if (filter.value === "disabled" && m.enabled) return false;
+    // 来源：工坊 / 本地导入。判定和卡片角上的徽标同一套（`isLocalMod`），
+    // 不看 `file_name` 是否以 `workshop/` 开头——自建库按 `<id>/` 存时路径里没有这个词
+    if (filter.value === "workshop" && isLocalMod(m)) return false;
+    if (filter.value === "imported" && !isLocalMod(m)) return false;
+    // 无效：只有质检明确判「装了不会生效」的才算，没质检过的不算（不能冤枉人）
+    if (filter.value === "invalid" && m.qc?.verdict !== "invalid") return false;
     if (picked.length && !picked.some((tag) => activeTags(m).includes(tag))) return false;
     if (!q) return true;
     const haystack = [
