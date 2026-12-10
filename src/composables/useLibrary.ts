@@ -592,7 +592,12 @@ export function useLibrary() {
       );
       const current = list.find((m) => vpkVersionNo(m.fileName) === null);
       const newest = [...list].sort(byNewest)[0];
-      const picked = live ?? remembered ?? current ?? newest;
+      // 顺序：已记下的 > 「在跑的」> 当前版本 > 最新。
+      //
+      // 记下的那个就是扫描时算出来的选中（磁盘上真在跑的那份优先），信息比这里能
+      // 重算的准：`enabled` 是整组并集（任一份在跑这组就是 true），拿它反推「哪份
+      // 在跑」只能取 mtime 最新，而最新那份恰恰可能是没在跑的那个。
+      const picked = remembered ?? live ?? current ?? newest;
       const name = basename(picked.fileName).toLowerCase();
       for (const mod of list) {
         mod.enabled = anyEnabled;
@@ -677,6 +682,8 @@ export function useLibrary() {
 
     const group = siblingsOf(mod);
     const running = group.some((m) => m.enabled);
+    // 换之前每人选的谁：取消推送方式时要退回来，不能退成「最新那份」
+    const before = group.map((m) => m.activeVersion);
     busy.value = { ...busy.value, [mod.fileName]: true };
     try {
       const picked = await api.versionPick(libraryId, mod.fileName);
@@ -691,7 +698,9 @@ export function useLibrary() {
         const choice = await chooseInstallMode(libraryId);
         if (choice.canceled) {
           // 用户放弃换版本：圆点回到「游戏里实际在跑的那一份」，别留下一个
-          // 看着选中、其实没生效的状态
+          // 看着选中、其实没生效的状态。先恢复成换之前的值——`versionPick` 那一步
+          // 已经把 activeVersion 改成目标版了，直接重算会把「刚点的那个」当成事实。
+          group.forEach((m, i) => (m.activeVersion = before[i]));
           syncVersionGroups();
           return;
         }

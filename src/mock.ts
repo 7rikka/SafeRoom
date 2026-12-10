@@ -196,12 +196,15 @@ const folderMods: ModEntry[] = [
     // 演示「多版本」：库里留着上一版，当前选中的是旧版（回退过），游戏里跑的是它
     versions: 2,
     activeVersion: "witch_dress_v1.vpk",
+    // 两版各自的分析结果给不同的数，切版本时「信息跟着换」才看得出来
+    analysis: analysis(372),
   },
   {
     ...demoMod("witch_dress_v1.vpk", "女巫换装合集", "Dressmaker", 11_840_000, true, ["角色", "皮肤"], "八套女巫服装，含发光贴图。", 38),
     absPath: "E:\\L4D2-MODS\\witch_dress_v1.vpk",
     versions: 2,
     activeVersion: "witch_dress_v1.vpk",
+    analysis: analysis(348),
   },
   {
     ...demoMod("sound_pack_cn.vpk", "中文语音包", "Localizer", 38_400_000, false, ["音效", "语音"], "全角色中文配音替换。", 5),

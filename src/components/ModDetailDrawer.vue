@@ -51,6 +51,27 @@ const {
   isBusy,
 } = useLibrary();
 
+/**
+ * 面板正在展示的是**哪一份文件**。
+ *
+ * 列表那一行永远是当前版本（`<id>.vpk`），但「多版本」里的圆点可以选中同组的旧版。
+ * 选中旧版之后，体积、安装时间、`v` 版本号、文件数、拆包分析这些都该说旧版的话，
+ * 而不是继续挂着当前版本的数字——那会让人以为旧版和它一样大、一样内容。
+ *
+ * 没选过 / 选中的就是自己 → 直接用列表那条，不多绕一层。
+ */
+const viewMod = computed<ModEntry>(() => {
+  const want = (props.mod.activeVersion ?? "").trim().toLowerCase();
+  if (!want || basename(props.mod.fileName).toLowerCase() === want) return props.mod;
+  const base = vpkVersionBase(props.mod.fileName);
+  return (
+    mods.value.find(
+      (m) =>
+        basename(m.fileName).toLowerCase() === want && vpkVersionBase(m.fileName) === base,
+    ) ?? props.mod
+  );
+});
+
 const toast = useToast();
 
 const detail = ref<ModDetail | null>(null);
@@ -70,7 +91,9 @@ const initial = computed(() => (title.value.trim()[0] || "?").toUpperCase());
 const hue = computed(() => hueOf(title.value || props.mod.fileName));
 // 只传色相，明暗交给主题变量，保证浅色下是淡彩而不是一块黑
 const heroStyle = computed<CSSProperties>(() => ({ "--hue": String(hue.value) }) as CSSProperties);
-const description = computed(() => detail.value?.description || props.mod.description || "");
+const description = computed(
+  () => detail.value?.description || viewMod.value.description || "",
+);
 
 /**
  * 简介：**只读 `meta.json` 里那份**，打开面板不联网。
@@ -90,16 +113,23 @@ const wsMeta = ref<ModMetaView | null>(null);
 /** `meta.json` 原文：面板底部「完整信息」摊的就是这份文件 */
 const metaRaw = ref<string | null>(null);
 
-async function loadMeta() {
+/**
+ * 读这个 MOD 自己的 `meta.json`。
+ *
+ * 带上 `name` 而不是现取：切版本时可能连续两次进来，回来晚的那次不能把前一次的
+ * 结果盖回去（`meta.json` 是整组一份，但面板底部摊的是「此刻这份文件」的账）。
+ */
+async function loadMeta(name: string) {
   try {
     const [meta, raw] = await Promise.all([
-      api.modMeta(props.mod.fileName, activeId.value ?? undefined),
-      api.modMetaRaw(props.mod.fileName, activeId.value ?? undefined).catch(() => null),
+      api.modMeta(name, activeId.value ?? undefined),
+      api.modMetaRaw(name, activeId.value ?? undefined).catch(() => null),
     ]);
+    if (viewMod.value.fileName !== name) return;
     wsMeta.value = meta;
     metaRaw.value = raw;
   } catch {
-    wsMeta.value = null;
+    if (viewMod.value.fileName === name) wsMeta.value = null;
   }
 }
 
@@ -254,7 +284,7 @@ const originalTitle = computed(() => {
  * 免得 17 位数字看着像乱码——点进 community 就能找到人。
  */
 const authorName = computed(() => {
-  const raw = (props.mod.author ?? "").trim() || (wsMeta.value?.authorName ?? "").trim();
+  const raw = (viewMod.value.author ?? "").trim() || (wsMeta.value?.authorName ?? "").trim();
   if (!raw) return "";
   return /^\d{17}$/.test(raw) ? `SteamID ${raw}` : raw;
 });
@@ -433,7 +463,7 @@ const fileCount = computed(
 
 /** 新分析过的优先，其次是详情接口带回来的，最后是列表里缓存的 */
 const analysis = computed<ModAnalysis | null>(
-  () => localAnalysis.value ?? detail.value?.analysis ?? props.mod.analysis ?? null,
+  () => localAnalysis.value ?? detail.value?.analysis ?? viewMod.value.analysis ?? null,
 );
 
 const topDirs = computed(() => (analysis.value?.topDirs ?? []).slice(0, 6));
@@ -603,6 +633,8 @@ async function copyAddon() {
 }
 
 async function load() {
+  // 这一次读的是哪份文件：切版本时可能两次进来，回来晚的不许盖掉后发起的
+  const name = viewMod.value.fileName;
   loading.value = true;
   error.value = null;
   detail.value = null;
@@ -613,31 +645,42 @@ async function load() {
   metaRaw.value = null;
   // 工坊数据（订阅/收藏/浏览数）由后端按接口补进 meta.json；已经补过的直接
   // 返回不联网，所以每次打开都调没事。简介**不在这里抓**——那份只在用户点
-  // 「重新获取」时才更新。
+  // 「重新获取」时才更新。这一步针对整个 MOD，换版本不用重问，仍按列表那条走。
   void api.modWorkshopRefresh(props.mod.fileName, activeId.value ?? undefined).catch(() => null);
   try {
-    detail.value = await api.detail(activeId.value ?? "", props.mod.fileName);
+    const next = await api.detail(activeId.value ?? "", name);
+    if (viewMod.value.fileName !== name) return;
+    detail.value = next;
   } catch (err) {
+    if (viewMod.value.fileName !== name) return;
     error.value = toMessage(err);
   }
   // meta.json 要在详情之后读：第一次打开详情时后端会顺手把拆包分析写进这份文件，
   // 读早了就看不到刚写进去的 analysis。
-  void loadMeta();
+  void loadMeta(name);
   try {
-    if (props.mod.hasImage) image.value = await api.image(activeId.value ?? "", props.mod.fileName);
+    if (viewMod.value.hasImage) {
+      const img = await api.image(activeId.value ?? "", name);
+      if (viewMod.value.fileName !== name) return;
+      image.value = img;
+    }
   } catch {
+    if (viewMod.value.fileName !== name) return;
     image.value = null;
   }
   // 工坊 MOD 本地还没存封面（老数据、或下载时没拿到缩略图）：让后端按 previewUrl
   // 补一张，落盘之后列表和详情都走本地快路径。补不上就保持占位图，不报错。
+  // 封面是整组共用的（同目录那张图），补到了就记在列表那条上。
   if (!image.value && fromWorkshop.value) {
     try {
       const fetched = await api.coverFetch(activeId.value ?? "", props.mod.fileName);
       if (fetched) {
+        if (viewMod.value.fileName !== name) return;
         image.value = fetched;
         props.mod.hasImage = true;
       }
     } catch {
+      if (viewMod.value.fileName !== name) return;
       image.value = null;
     }
   }
@@ -647,11 +690,12 @@ async function load() {
 async function reanalyze() {
   if (analyzing.value) return;
   analyzing.value = true;
-  const next = await analyze(props.mod);
+  const target = viewMod.value;
+  const next = await analyze(target);
   if (next) {
     localAnalysis.value = next;
     // 分析结果已经写回 meta.json，底下的「完整信息」也得跟着刷新
-    void loadMeta();
+    void loadMeta(target.fileName);
   }
   analyzing.value = false;
 }
@@ -731,6 +775,23 @@ watch(
     void load();
   },
 );
+
+/**
+ * 圆点换了版本：面板里的体积 / 时间 / `v` 版本号 / 文件数 / 拆包都换成那一份的。
+ *
+ * 跟着 `isBusy` 一起看：换版本要真搬文件时，先被标记忙碌、搬完才落定；忙碌期间的
+ * 那次重载读到的可能是搬了一半的包（或者干脆还没换），等它落地再读一次。
+ */
+watch(
+  () => [viewMod.value.fileName, isBusy(viewMod.value.fileName)] as const,
+  ([, busy]) => {
+    if (busy) return;
+    // 停在 cvar / JSON 那一屏，切了版本也该回表格：上一版的行数和内容对不上这一版
+    fieldView.value = "table";
+    addonView.value = "table";
+    void load();
+  },
+);
 </script>
 
 <template>
@@ -800,9 +861,11 @@ watch(
                 <Icon name="workshop" :size="11" />
                 工坊{{ workshopId ? ` #${workshopId}` : "" }}
               </button>
-              <span v-if="mod.version" class="chip">v{{ mod.version }}</span>
-              <span v-if="mod.priorityRank !== null" class="chip">加载顺序 #{{ mod.priorityRank + 1 }}</span>
-              <span v-if="!mod.valid" class="chip danger">
+              <span v-if="viewMod.version" class="chip">v{{ viewMod.version }}</span>
+              <span v-if="viewMod.priorityRank !== null" class="chip">
+                加载顺序 #{{ viewMod.priorityRank + 1 }}
+              </span>
+              <span v-if="!viewMod.valid" class="chip danger">
                 <Icon name="alert" :size="11" /> 文件异常
               </span>
             </div>
@@ -817,14 +880,14 @@ watch(
               <div>
                 <dt>体积</dt>
                 <dd>
-                  {{ formatBytes(mod.sizeBytes) }}
+                  {{ formatBytes(viewMod.sizeBytes) }}
                   <!-- 和本地一样就只说一遍，差几 MB 才值得单独标出工坊那份 -->
                   <span v-if="workshopSize" class="aside">
                     工坊 {{ formatBytes(workshopSize) }}
                   </span>
                 </dd>
               </div>
-              <div><dt>安装时间</dt><dd>{{ formatDate(mod.modifiedAt) }}</dd></div>
+              <div><dt>安装时间</dt><dd>{{ formatDate(viewMod.modifiedAt) }}</dd></div>
               <div v-if="mod.publishedAt">
                 <dt>发表时间</dt>
                 <dd :title="formatRelative(mod.publishedAt)">{{ formatDate(mod.publishedAt) }}</dd>
@@ -1289,25 +1352,25 @@ watch(
              绝对路径不上屏（太长、也没人读），要的话在「拆包分析」里看分析结果。 -->
         <div class="file-bar">
           <Icon name="vpk" :size="13" />
-          <span class="mono ellipsis">{{ mod.fileName }}</span>
+          <span class="mono ellipsis">{{ viewMod.fileName }}</span>
           <button
             class="mini-btn"
             title="用系统资源管理器定位这个文件"
-            @click="reveal(mod.fileName)"
+            @click="reveal(viewMod.fileName)"
           >
             <Icon name="folder" :size="11" /> 定位
           </button>
           <button
             class="mini-btn"
             title="在「工具箱 → VPK 工具」里打开这个包"
-            @click="emit('open-vpk', mod.absPath)"
+            @click="emit('open-vpk', viewMod.absPath)"
           >
             <Icon name="vpk" :size="11" /> 在 VPK 工具里预览
           </button>
         </div>
 
         <footer v-if="isGameLibrary" class="actions">
-          <button class="btn btn-primary" @click="reveal(mod.fileName)">
+          <button class="btn btn-primary" @click="reveal(viewMod.fileName)">
             <Icon name="folder" :size="15" />
             在文件夹中显示
           </button>
