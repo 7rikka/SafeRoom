@@ -6,6 +6,7 @@
  */
 import { computed } from "vue";
 import { api, toMessage } from "@/api";
+import { linkifyText } from "@/bbcode";
 import { useToast } from "@/composables/useToast";
 import type { DescSeg } from "@/types";
 
@@ -16,7 +17,20 @@ const props = defineProps<{
 }>();
 
 const toast = useToast();
-const parts = computed(() => props.segments ?? []);
+/**
+ * 没有分段（老缓存 / 收藏快照 / 只给了纯文本）也得把作者贴的裸地址变成链接；
+ * 有分段但某几段本身就是一串地址（早先抓的数据，后端还没做裸链接识别）同样过一次。
+ */
+const parts = computed<DescSeg[]>(() => {
+  const segs = props.segments?.length
+    ? props.segments
+    : [{ text: props.text ?? "", url: null }];
+  return segs.flatMap((seg) => {
+    if (seg.url) return [seg];
+    if (!seg.text) return [];
+    return linkifyText(seg.text);
+  });
+});
 
 async function open(url: string) {
   try {

@@ -9,6 +9,8 @@
  * 全程不拼 HTML 字符串，作者写什么都不会变成可执行的东西。
  */
 
+import type { DescSeg } from "@/types";
+
 /** 一段同格式的文字（链接、加粗、颜色…） */
 export interface DescSpan {
   text: string;
@@ -70,29 +72,68 @@ function readTag(src: string, at: number): { tag: string; end: number } | null {
   return { tag: inner, end: close + 1 };
 }
 
+/**
+ * 裸地址：作者经常直接把链接贴进正文（`Where to post: https://…`），既不加 `[url]`
+ * 也没有任何标签——Steam 网页端是前端脚本把它变成链接的。我们按纯文本渲染，
+ * 界面上就是一串点不动的字（`3705096470` 整段简介全栽在这儿）。
+ *
+ * 遇到空白、尖括号、引号和中日文标点就断，结尾的英文标点另行剥掉。
+ */
+const BARE_URL_RE = /https?:\/\/[^\s<>"'`，。、；：！？（）《》「」『』【】]+/gi;
+/** 地址尾巴上的句号逗号不能并进链接（`see https://x.com/a.`） */
+const BARE_URL_TAIL_RE = /[.,;:!?)\]}>'"]+$/;
+
 function pushText(spans: DescSpan[], text: string, style: Style) {
   if (!text) return;
-  const last = spans[spans.length - 1];
-  const same =
-    last &&
-    last.url === style.url &&
-    !!last.bold === !!style.bold &&
-    !!last.italic === !!style.italic &&
-    !!last.underline === !!style.underline &&
-    !!last.strike === !!style.strike &&
-    last.color === style.color;
-  if (same) {
-    last.text += text;
+
+  /** 落一个片段；和上一段同格式就合并，免得一行字被切成几十段 */
+  const emit = (chunk: string, url?: string) => {
+    if (!chunk) return;
+    const last = spans[spans.length - 1];
+    const same =
+      last &&
+      last.url === url &&
+      !!last.bold === !!style.bold &&
+      !!last.italic === !!style.italic &&
+      !!last.underline === !!style.underline &&
+      !!last.strike === !!style.strike &&
+      last.color === style.color;
+    if (same) {
+      last.text += chunk;
+      return;
+    }
+    const span: DescSpan = { text: chunk };
+    if (url) span.url = url;
+    if (style.bold) span.bold = true;
+    if (style.italic) span.italic = true;
+    if (style.underline) span.underline = true;
+    if (style.strike) span.strike = true;
+    if (style.color) span.color = style.color;
+    spans.push(span);
+  };
+
+  // 已经在 `[url]` 里的文字不再二次切分，保持作者给的链接文字
+  if (style.url) {
+    emit(text, style.url);
     return;
   }
-  const span: DescSpan = { text };
-  if (style.url) span.url = style.url;
-  if (style.bold) span.bold = true;
-  if (style.italic) span.italic = true;
-  if (style.underline) span.underline = true;
-  if (style.strike) span.strike = true;
-  if (style.color) span.color = style.color;
-  spans.push(span);
+
+  let last = 0;
+  BARE_URL_RE.lastIndex = 0;
+  for (let m = BARE_URL_RE.exec(text); m; m = BARE_URL_RE.exec(text)) {
+    const raw = m[0].replace(BARE_URL_TAIL_RE, "");
+    if (!raw) continue;
+    if (m.index > last) emit(text.slice(last, m.index));
+    emit(raw, raw);
+    // 被剥掉的标点（`.` 之类）要留在正文里，下一轮从那里继续扫
+    last = m.index + raw.length;
+    BARE_URL_RE.lastIndex = last;
+  }
+  if (last > 0) {
+    if (last < text.length) emit(text.slice(last));
+    return;
+  }
+  emit(text);
 }
 
 /** 解析一行正文里的内联标签 */
@@ -187,6 +228,30 @@ function parseInline(line: string, base: Style): DescSpan[] {
   }
   flush();
   return spans;
+}
+
+/**
+ * 纯文本简介兜底：把裸地址切成「文字 + 链接」的分段。
+ *
+ * 用在没有分段数据的地方（老缓存的库条目、收藏快照、接口只给了纯文本）。
+ * 规则和 `pushText` 完全一致，意图只有一条：**作者贴的地址得点得动**。
+ */
+export function linkifyText(text: string): DescSeg[] {
+  const out: DescSeg[] = [];
+  const src = text ?? "";
+  let last = 0;
+  BARE_URL_RE.lastIndex = 0;
+  for (let m = BARE_URL_RE.exec(src); m; m = BARE_URL_RE.exec(src)) {
+    const raw = m[0].replace(BARE_URL_TAIL_RE, "");
+    if (!raw) continue;
+    if (m.index > last) out.push({ text: src.slice(last, m.index), url: null });
+    out.push({ text: raw, url: raw });
+    last = m.index + raw.length;
+    BARE_URL_RE.lastIndex = last;
+  }
+  if (!out.length) return [{ text: src, url: null }];
+  if (last < src.length) out.push({ text: src.slice(last), url: null });
+  return out;
 }
 
 /** 判断一行里是否有标题标签，返回标题级别 */

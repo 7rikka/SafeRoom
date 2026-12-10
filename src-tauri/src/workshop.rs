@@ -2828,9 +2828,10 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
         .unwrap_or_default()
         .trim()
         .to_string();
-    // 简介要留 HTML：正文里的 `<a>` 是唯一能拿到外链地址的地方
+    // 简介要留 HTML：正文里的 `<a>` 是唯一能拿到外链地址的地方（裸地址由 `linkify_segments` 补）
     let desc_segments = description_inner(&html, "workshopItemDescription")
         .map(html_description_segments)
+        .map(linkify_segments)
         .map(trim_segments_edges)
         .unwrap_or_default();
     let desc = segments_text(&desc_segments);
@@ -4949,10 +4950,133 @@ fn truncate_segments(segs: Vec<DescSeg>, max: usize) -> Vec<DescSeg> {
 /// 只截分段又会让 `description` 和界面对不上。
 fn prepare_description(raw: &str) -> (String, Vec<DescSeg>) {
     let segs = trim_segments_edges(truncate_segments(
-        bbcode_segments(raw.trim()),
+        linkify_segments(bbcode_segments(raw.trim())),
         MAX_DESC_CHARS,
     ));
     (segments_text(&segs), segs)
+}
+
+/// 裸链接变可点分段。
+///
+/// 作者经常直接把地址贴进简介（`Where to post: https://...`），既不加 `[url]`，网页那边
+/// 也没有 `<a>`（Steam 是前端脚本识别成链接的）。我们按纯文本渲染，界面上就是一串点不动的字
+/// —— `3705096470` 那条的整段简介全栽在这儿。所以这里把 `http(s)://` 开头的片段切出来单独成段，
+/// 前后的文字各留一段；已经有 `url` 的分段（`[url]` / `<a>`）原样跳过。
+///
+/// 只在空白、引号、尖括号和中日文标点处断开，再去掉结尾的英文标点（`see https://x.com/a.` 里的句号）。
+fn linkify_segments(segs: Vec<DescSeg>) -> Vec<DescSeg> {
+    let mut out: Vec<DescSeg> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        if seg.url.is_some() {
+            out.push(seg);
+            continue;
+        }
+        let mut rest = seg.text.as_str();
+        while let Some(pos) = find_url_start(rest) {
+            let (head, tail) = rest.split_at(pos);
+            if !head.is_empty() {
+                out.push(DescSeg {
+                    text: head.to_string(),
+                    url: None,
+                });
+            }
+            let end = url_end(tail);
+            if end == 0 {
+                // 认出来又不成立（比如只剩 `http://` 没了下文），按原文收着别丢字
+                out.push(DescSeg {
+                    text: tail.to_string(),
+                    url: None,
+                });
+                rest = "";
+                break;
+            }
+            let url = &tail[..end];
+            out.push(DescSeg {
+                text: url.to_string(),
+                url: Some(url.to_string()),
+            });
+            rest = &tail[end..];
+        }
+        if !rest.is_empty() {
+            out.push(DescSeg {
+                text: rest.to_string(),
+                url: None,
+            });
+        }
+    }
+    out
+}
+
+/// 找下一个 `http://` / `https://` 的起始字节位。
+///
+/// 前面挨着字母数字的不算（`xhttps://` 之类是作者笔误或别的协议尾巴），免得把半截词当链接。
+fn find_url_start(s: &str) -> Option<usize> {
+    // 只折 ASCII 大小写：它不改字节长度，下面的下标还能直接用在原文上
+    let lower = s.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find("http") {
+        let pos = from + rel;
+        let tail = &lower[pos..];
+        if tail.starts_with("http://") || tail.starts_with("https://") {
+            let boundary = pos == 0
+                || !s[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric());
+            if boundary {
+                return Some(pos);
+            }
+        }
+        from = pos + 4;
+    }
+    None
+}
+
+/// 从 `http...` 起算地址到哪儿结束（字节位）。
+fn url_end(s: &str) -> usize {
+    let mut end = s.len();
+    for (i, c) in s.char_indices() {
+        if c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '，'
+                    | '。'
+                    | '、'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '（'
+                    | '）'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '【'
+                    | '】'
+            )
+        {
+            end = i;
+            break;
+        }
+    }
+    while end > 0 {
+        let c = s[..end].chars().next_back().expect("end 落在字符边界上");
+        if matches!(
+            c,
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '\'' | '"'
+        ) {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
 }
 
 /// 掐掉首段的前导空白和末段的尾部空白。
@@ -6827,6 +6951,50 @@ mod tests {
         let (text, segs) = prepare_description("\n\n  第一行\n第二行  \n");
         assert_eq!(segs[0].text, "第一行\n第二行", "首尾空白没掐干净：{segs:?}");
         assert_eq!(text, "第一行\n第二行");
+    }
+
+    #[test]
+    fn bare_urls_become_clickable_segments() {
+        // 3705096470 那条就是整段只有裸地址，界面上一个字都点不动
+        let raw = "Where to post: https://www.patreon.com/posts/free-multi-aim-155404151?utm_source=x\r\n\
+                   例子：https://steamcommunity.com/sharedfiles/filedetails/?id=3704516730。\r\n\
+                   看 https://example.com/a. 结尾的句号不算链接";
+        let (text, segs) = prepare_description(raw);
+
+        let urls: Vec<&str> = segs.iter().filter_map(|s| s.url.as_deref()).collect();
+        assert_eq!(urls.len(), 3, "三条裸链接都要认出来：{segs:?}");
+        assert!(
+            urls.contains(&"https://www.patreon.com/posts/free-multi-aim-155404151?utm_source=x")
+        );
+        assert!(
+            urls.contains(&"https://steamcommunity.com/sharedfiles/filedetails/?id=3704516730"),
+            "中文句号不能并进链接：{segs:?}"
+        );
+        assert!(
+            urls.contains(&"https://example.com/a"),
+            "结尾英文句号不能并进链接：{segs:?}"
+        );
+        // 链接前后的文字一个字都不能丢（标点也要留在正文里）
+        assert!(
+            text.contains("看 https://example.com/a. 结尾的句号不算链接"),
+            "{text}"
+        );
+
+        // 没写协议的（邮箱 / 裸域名）一律当文字
+        let (_, segs) = prepare_description("联系 builder@example.com 或 www.example.com");
+        assert!(
+            segs.iter().all(|s| s.url.is_none()),
+            "没有 http(s) 的不算链接：{segs:?}"
+        );
+
+        // 已经带 url 的分段（`[url]`）不能被二次切碎
+        let (_, segs) =
+            prepare_description("[url=https://example.com/x]看 https://example.com/x[/url]");
+        assert_eq!(
+            segs.iter().filter(|s| s.url.is_some()).count(),
+            1,
+            "{segs:?}"
+        );
     }
 
     #[test]
