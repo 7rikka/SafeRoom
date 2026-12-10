@@ -17,6 +17,10 @@ const props = defineProps<{
   rows: ModUpdate[];
   /** 正在提交更新的文件名（按钮转圈用） */
   busy: string[];
+  /** 正在「重新检测」：这一轮行数据还是旧的，按钮要挡住重复点 */
+  checking?: boolean;
+  /** 重新检测的进度（工坊接口逐个查），显示在按钮上 */
+  progress?: { done: number; total: number } | null;
   libraryName: string;
   /** 这轮查的范围说明（「选中的 12 个 MOD」/「整个库」），没有就不显示 */
   scopeNote?: string;
@@ -25,19 +29,26 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "close"): void;
   (e: "update", row: ModUpdate): void;
-  (e: "rescan"): void;
+  (e: "recheck"): void;
 }>();
 
 const newerRows = computed(() => props.rows.filter((r) => r.newer));
 const failedRows = computed(() => props.rows.filter((r) => r.error));
 const okRows = computed(() => props.rows.filter((r) => !r.error));
 
+/** 重新检测的按钮文案：带上 3/12 的进度，否则整库重查那半分钟看不出在走 */
+const recheckLabel = computed(() => {
+  if (!props.checking) return "重新检测";
+  const p = props.progress;
+  return p && p.total > 0 ? `检测中… ${p.done}/${p.total}` : "检测中…";
+});
+
 const updating = ref(false);
 
 // 和别的对话框保持同一手感：Esc 关闭。更新进行中不响应——中途把进度关掉
 // 只会让人以为任务被取消了，而任务其实还在跑。
 function onKey(e: KeyboardEvent) {
-  if (e.key === "Escape" && !updating.value) emit("close");
+  if (e.key === "Escape" && !updating.value && !props.checking) emit("close");
 }
 onMounted(() => window.addEventListener("keydown", onKey));
 onUnmounted(() => window.removeEventListener("keydown", onKey));
@@ -69,20 +80,25 @@ function updateAll() {
       </header>
 
       <div class="sum">
-        <span v-if="newerRows.length" class="pill new">
-          {{ newerRows.length }} 个有新版
-        </span>
-        <!--
-          全都查失败时不能说「都已是最新」：那是把「没问到」当成「问到了、没新版」，
-          和右边「4 个查询失败」自相矛盾，用户会以为更新检查没问题。
-        -->
-        <span v-else-if="!okRows.length" class="pill bad">全部查询失败</span>
-        <span v-else class="pill ok">都已是最新</span>
-        <span v-if="failedRows.length" class="pill bad">{{ failedRows.length }} 个查询失败</span>
-        <button v-if="newerRows.length" class="btn btn-primary btn-sm" :disabled="updating" @click="updateAll">
-          <Icon name="download" :size="13" />
-          全部更新
-        </button>
+        <!-- 重新检测期间下面这些结论都是上一轮的，先说一句「正在检测」，
+             别让它和「都已是最新」挤在一起自相矛盾 -->
+        <span v-if="checking" class="pill">正在重新检测…</span>
+        <template v-else>
+          <span v-if="newerRows.length" class="pill new">
+            {{ newerRows.length }} 个有新版
+          </span>
+          <!--
+            全都查失败时不能说「都已是最新」：那是把「没问到」当成「问到了、没新版」，
+            和右边「4 个查询失败」自相矛盾，用户会以为更新检查没问题。
+          -->
+          <span v-else-if="!okRows.length" class="pill bad">全部查询失败</span>
+          <span v-else class="pill ok">都已是最新</span>
+          <span v-if="failedRows.length" class="pill bad">{{ failedRows.length }} 个查询失败</span>
+          <button v-if="newerRows.length" class="btn btn-primary btn-sm" :disabled="updating" @click="updateAll">
+            <Icon name="download" :size="13" />
+            全部更新
+          </button>
+        </template>
       </div>
 
       <ul class="list">
@@ -133,7 +149,9 @@ function updateAll() {
           更新会在下载页跑，旧版保留为 <code class="mono">&lt;id&gt;_v1.vpk</code> 并默认禁用
         </span>
         <div class="foot-actions">
-          <button class="btn btn-sm" @click="emit('rescan')">重新扫描</button>
+          <button class="btn btn-sm" :disabled="checking" @click="emit('recheck')">
+            {{ recheckLabel }}
+          </button>
           <button class="btn btn-sm" @click="emit('close')">关闭</button>
         </div>
       </footer>

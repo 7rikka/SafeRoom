@@ -526,6 +526,8 @@ const updates = ref<ModUpdate[]>([]);
 const updatesScope = ref("");
 /** 正在提交更新的文件名（按钮转圈，也防重复点） */
 const updatingMods = ref<string[]>([]);
+/** 上一轮检查的范围：弹窗里的「重新检测」照着同一批再查一遍，不要变成查整库 */
+const lastCheckScope = ref<{ files: string[] | null; note: string } | null>(null);
 /** 检查更新进度：后端每查完一个工坊 MOD 报一次（`mods://updates-progress`） */
 const updatesProgress = ref<{ done: number; total: number } | null>(null);
 
@@ -553,25 +555,75 @@ const updatesPercent = computed(() => {
  *
  * 勾选优先是必须的：库里几千个工坊 MOD，整库查一轮要半分钟并且会被 Steam
  * 限流；而用户勾三个多半就是想确认这三个是不是最新。
+ *
+ * 勾中的本地导入（没有 `workshopId`）在发请求前就摘掉：它们没有上游可比，
+ * 交上去只会被后端丢掉，却让进度条和「选中的 N 个」凭空多算几个——看着像
+ * 那几个查了没结果，其实压根没查。
  */
 async function checkUpdates() {
   if (checkingUpdates.value) return;
-  const picked = selected.value.length ? [...selected.value] : null;
-  updatesScope.value = picked ? `选中的 ${picked.length} 个 MOD` : "整个库";
+  const pickedRows = selected.value.length
+    ? libraryMods.value.filter((m) => selected.value.includes(m.fileName))
+    : [];
+  const targets = pickedRows.filter((m) => !!m.workshopId).map((m) => m.fileName);
+  const localOnly = pickedRows.length - targets.length;
+  // 勾的全是本地导入：一个都不查，也别清勾选——什么都没发生，选择留着还能去删/启用
+  if (pickedRows.length && !targets.length) {
+    toast.info(`选中的 ${pickedRows.length} 个都是本地导入，没有工坊上游可比`);
+    return;
+  }
+  const picked = pickedRows.length ? targets : null;
+  updatesScope.value = picked
+    ? `选中的 ${targets.length} 个 MOD${localOnly ? `（跳过 ${localOnly} 个本地导入）` : ""}`
+    : "整个库";
+  // 记下这轮的范围：弹窗里的「重新检测」要照着同一批再查一遍
+  lastCheckScope.value = { files: picked, note: updatesScope.value };
   checkingUpdates.value = true;
   updatesProgress.value = null;
   try {
     updates.value = await api.checkUpdates(activeLibrary.value?.id, picked);
+    // 查完就清勾选：这批勾选的任务已经完成，结果都在弹窗里逐条列着；留着的话
+    // 下一次点「检查更新」又会只查这几条，而用户那会儿多半是想查整库了。
+    // 出错时不清——选择还在，重试的就是同一批。
+    selected.value = [];
     showUpdates.value = true;
     const fresh = updates.value.filter((u) => u.newer).length;
-    // 选中的里面可能有本地导入的（没有上游可比），点明跳过了几个，别让人以为漏查
+    // 本地导入已在上面摘掉了，这里只兜「后端认不出工坊 id」的漏网之鱼
     const skipped = picked ? picked.length - updates.value.length : 0;
-    const tail = skipped > 0 ? `；另有 ${skipped} 个不是工坊来源，跳过` : "";
+    const tail = skipped > 0 ? `；另有 ${skipped} 个查不到工坊来源，跳过` : "";
     if (!updates.value.length) {
-      toast.info(picked ? "选中的 MOD 都不是工坊来源，没得比" : "库里还没有工坊来源的 MOD");
+      toast.info(picked ? "这几个 MOD 查不到工坊来源，没得比" : "库里还没有工坊来源的 MOD");
     } else if (!fresh) {
       toast.success(`都已是最新（检查了 ${updates.value.length} 个${tail}）`);
     }
+  } catch (err) {
+    toast.error(String((err as Error)?.message ?? err));
+  } finally {
+    checkingUpdates.value = false;
+    updatesProgress.value = null;
+  }
+}
+
+/**
+ * 弹窗里的「重新检测」：照上一轮的范围，把这批 MOD 的更新检查整个重跑一遍。
+ *
+ * 这里刻意不扫盘：扫盘只是按大小/时间重读本地文件，改不了「工坊那边有没有新版」；
+ * 用户点这个按钮想知道的恰恰是后者，而且工坊的 time_updated 随时在变，重问一次
+ * 才可能拿到不同结论。扫盘另有入口（页头那个「重新扫描」），别混在一起做。
+ *
+ * 范围沿用上一轮（选中的那批），不会因为重查就悄悄变成查整库。
+ */
+async function recheckUpdates() {
+  if (checkingUpdates.value) return;
+  const scope = lastCheckScope.value;
+  checkingUpdates.value = true;
+  updatesProgress.value = null;
+  try {
+    updates.value = await api.checkUpdates(activeLibrary.value?.id, scope?.files ?? null);
+    if (scope) updatesScope.value = scope.note;
+    const fresh = updates.value.filter((u) => u.newer).length;
+    if (!updates.value.length) toast.info("重新检测后没有可比的工坊 MOD");
+    else if (!fresh) toast.success(`都已是最新（重新检测了 ${updates.value.length} 个）`);
   } catch (err) {
     toast.error(String((err as Error)?.message ?? err));
   } finally {
@@ -1883,10 +1935,12 @@ function openBatchDelete(event: MouseEvent) {
         v-if="showUpdates"
         :rows="updates"
         :busy="updatingMods"
+        :checking="checkingUpdates"
+        :progress="updatesProgress"
         :library-name="activeLibrary?.name ?? '当前库'"
         :scope-note="updatesScope"
         @update="updateOne"
-        @rescan="rescan()"
+        @recheck="recheckUpdates()"
         @close="showUpdates = false"
       />
     </Transition>
