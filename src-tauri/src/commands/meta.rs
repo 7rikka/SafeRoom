@@ -3,11 +3,21 @@
 use super::prelude::*;
 use super::*;
 
+use std::time::Duration;
+
 /// 「补全工坊信息」的中止开关：几千条的长循环里每处理一条看一次。
 ///
 /// 只置位不杀线程——手上那条 `workshop::fetch` 有 12 秒超时，等它自己回来
 /// 比强行打断安全（半截写进 meta.json 才是麻烦）。
 pub(super) static BACKFILL_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// 被限流后第一次等多久，之后每次翻倍，封顶 [`RATE_WAIT_MAX`]。
+const RATE_WAIT_START: Duration = Duration::from_secs(5);
+const RATE_WAIT_MAX: Duration = Duration::from_secs(60);
+/// 退避之后还是连着被限流这么多次，就认定「这一轮没戏了」，收手。
+const RATE_GIVE_UP: u32 = 3;
+/// 两条之间至少隔这么久。接口本身没限我们的时候，一秒十几条也算在刷。
+const ITEM_PACE: Duration = Duration::from_millis(250);
 
 /// 给「已经下载、但没存标题」的工坊 MOD 补一次标题。
 ///
@@ -26,7 +36,9 @@ pub async fn mods_backfill_titles(
         // 待补清单直接从各自 `meta.json` 判断：库级那份只剩加载顺序了。
         // 平铺的 vpk 没有自己的 meta.json（写下去等于全库共用一份），补了也没处存。
         let (mods, _) = scan_library(&ctx);
-        let pending: Vec<(String, String)> = mods
+        // 第三项是「只差中文标题」：那种条目除了工坊网页没别的可抓，网页一旦被限流
+        // 就该整批跳过，否则下次启动还是要为它们各打一次接口（接口给了也没用）。
+        let pending: Vec<(String, String, bool)> = mods
             .into_iter()
             .filter_map(|m| {
                 let id = m.workshop_id.clone()?;
@@ -38,13 +50,17 @@ pub async fn mods_backfill_titles(
                     return None;
                 }
                 let meta = addons::read_folder_meta(&abs).unwrap_or_default();
-                let missing = meta.title.is_none()
+                // 接口能给的这几样（标题 / 发布时间 / 简介 / 标签）
+                let core_missing = meta.title.is_none()
                     || meta.published_at.unwrap_or(0) == 0
                     || meta.description.is_none()
-                    || meta.tags.is_empty()
-                    // 空串表示「抓过、页面确实没有中文标题」，不算缺
-                    || (want_cn && meta.cn_title.is_none());
-                missing.then_some((m.file_name, id))
+                    || meta.tags.is_empty();
+                // 空串表示「抓过、页面确实没有中文标题」，不算缺
+                let cn_missing = want_cn && meta.cn_title.is_none();
+                if !core_missing && !cn_missing {
+                    return None;
+                }
+                (core_missing || cn_missing).then_some((m.file_name, id, !core_missing))
             })
             .collect();
         if pending.is_empty() {
@@ -52,10 +68,17 @@ pub async fn mods_backfill_titles(
         }
         // 新一轮开始，清掉上次留下的中止标记
         BACKFILL_CANCEL.store(false, Ordering::Relaxed);
-        logs::info("mods", format!("{} 个工坊 MOD 缺标题/发布时间，开始补", pending.len()));
+        logs::info(
+            "mods",
+            format!("{} 个工坊 MOD 缺标题/发布时间，开始补", pending.len()),
+        );
         let mut filled = 0usize;
         let mut touched = 0usize;
-        for (name, id) in pending {
+        let mut skipped = 0usize;
+        // 连续被限流的次数 / 下一次退避要等多久
+        let mut limited_streak = 0u32;
+        let mut wait = RATE_WAIT_START;
+        for (name, id, page_only) in pending {
             // 一条要打两三次网络，几千条就是几小时：每处理一条看一眼要不要收手。
             // 中止时已经写进 meta.json 的那部分不受影响，只跳过剩下的。
             if BACKFILL_CANCEL.load(Ordering::Relaxed) {
@@ -65,8 +88,15 @@ pub async fn mods_backfill_titles(
                 );
                 break;
             }
+            // 网页正在限流冷却、这条又只差中文标题：这一轮对它做不了任何事，跳过
+            if page_only && workshop::page_cooling_down() {
+                skipped += 1;
+                continue;
+            }
             match workshop::fetch(&id, &settings, None) {
                 Ok(item) => {
+                    limited_streak = 0;
+                    wait = RATE_WAIT_START;
                     if !item.title.trim().is_empty() {
                         filled += 1;
                     }
@@ -87,8 +117,36 @@ pub async fn mods_backfill_titles(
                     touched += 1;
                 }
                 // 没网/被限流就跳过，不影响其它 MOD
-                Err(err) => logs::warn("mods", format!("补标题失败 {name} · {err}")),
+                Err(err) => {
+                    logs::warn("mods", format!("补标题失败 {name} · {err}"));
+                    if err.is_rate_limited() {
+                        limited_streak += 1;
+                        // 退避之后还是限流，就别再一条条试了：这几千条一轮下来
+                        // 只会把限流时间越拖越长，剩下的留给下次启动。
+                        if limited_streak >= RATE_GIVE_UP {
+                            logs::warn(
+                                "mods",
+                                format!(
+                                    "连续 {limited_streak} 条被工坊限流，本轮停下\
+                                     （已补 {touched} 个，剩下的下次启动再补）"
+                                ),
+                            );
+                            break;
+                        }
+                        logs::info("mods", format!("被限流，等 {} 秒再继续", wait.as_secs()));
+                        std::thread::sleep(wait);
+                        wait = (wait * 2).min(RATE_WAIT_MAX);
+                    }
+                }
             }
+            // 两条之间留一点间隔：接口没限我们的时候，一秒十几条也算在刷
+            std::thread::sleep(ITEM_PACE);
+        }
+        if skipped > 0 {
+            logs::info(
+                "mods",
+                format!("{skipped} 条只差中文标题，工坊网页正在限流冷却，本轮跳过"),
+            );
         }
         if touched > 0 {
             logs::info(
@@ -386,15 +444,15 @@ pub async fn mod_desc_refresh(
             // meta.json 里没写 workshopId 的老数据靠它
             let stem = file_name.rsplit('/').next().unwrap_or(&file_name);
             let stem = stem.strip_suffix(".vpk").unwrap_or(stem).trim();
-            (stem.len() >= 6 && stem.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| stem.to_string())
+            (stem.len() >= 6 && stem.bytes().all(|b| b.is_ascii_digit())).then(|| stem.to_string())
         })
         .ok_or_else(|| AppError::other("不是工坊来源的 MOD，网页上没有简介"))?;
 
-    let page = tauri::async_runtime::spawn_blocking(move || workshop::page_desc_fresh(&id, &settings))
-        .await
-        .map_err(|e| AppError::other(format!("抓取简介的任务异常: {e}")))?
-        .ok_or_else(|| AppError::other("网页里没读到简介（可能已下架，或代理不通）"))?;
+    let page =
+        tauri::async_runtime::spawn_blocking(move || workshop::page_desc_fresh(&id, &settings))
+            .await
+            .map_err(|e| AppError::other(format!("抓取简介的任务异常: {e}")))?
+            .ok_or_else(|| AppError::other("网页里没读到简介（可能已下架，或代理不通）"))?;
 
     if page.description.trim().is_empty() {
         return Err(AppError::other("工坊页面上这段简介是空的"));
@@ -404,7 +462,12 @@ pub async fn mod_desc_refresh(
     meta.desc_segs = page.segments.clone();
     meta.desc_at = Some(at);
     // 网页标题写进 `cnTitle`：`title` 保留接口原文，两份各有各的用途
-    if let Some(title) = page.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(title) = page
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         if meta.cn_title.as_deref().map(str::trim) != Some(title) {
             meta.cn_title = Some(title.to_string());
         }

@@ -26,6 +26,13 @@ pub enum AppError {
     #[error("已取消")]
     Canceled,
 
+    /// 被远端限流（HTTP 429）。
+    ///
+    /// 单独一类是为了让批量调用方能认出「这不是网络坏了，而是我打得太快」：
+    /// 这种情况继续一条接一条地重试只会把限流时间越拖越长，正确做法是退避。
+    #[error("{0}")]
+    RateLimited(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -37,6 +44,15 @@ impl AppError {
 
     pub fn other(msg: impl Into<String>) -> Self {
         AppError::Other(msg.into())
+    }
+
+    /// 被远端限流：调用方应当退避，而不是当成普通网络失败继续重试。
+    pub fn rate_limited(msg: impl Into<String>) -> Self {
+        AppError::RateLimited(msg.into())
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, AppError::RateLimited(_))
     }
 }
 
