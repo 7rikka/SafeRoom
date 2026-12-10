@@ -722,9 +722,24 @@ const displayDescSegs = computed(() => {
  * 但完整字段 `raw` 里的 `description` 还是作者写的那份，带 `[h1]` `[b]` `[color]`。
  * 有原文就按它渲染，样式才和网页端一致；没有（老数据 / 合集）退回纯文本分段。
  */
+/** 中日韩汉字占比：用来判断一份简介「是不是中文写的」 */
+const cjkRatio = (s: string) => {
+  const t = s.replace(/\s+/g, "");
+  if (!t) return 0;
+  const m = t.match(/[\u3400-\u4dbf\u4e00-\u9fff]/g);
+  return (m ? m.length : 0) / t.length;
+};
+
 const itemBbcode = computed(() => {
   const desc = (item.value?.raw as { description?: unknown } | undefined)?.description;
-  return typeof desc === "string" ? desc.trim() : "";
+  if (typeof desc !== "string" || !desc.trim()) return "";
+  // 接口原文和网页版是同一份内容时走 BBCode，保留 `[h1]` `[b]` 的排版。
+  // 但作者在工坊页另填了一份中文简介时，接口只会给英文原文 ——
+  // 那份中文在 cnDescription 里，若还渲染 BBCode 就把它整个盖掉了。
+  // 判据不看字符串相等（BBCode 被剥过、空白也不同），只看语言：
+  // 网页版中文占多数、原文几乎没中文 → 认为这是两套文案，让位给中文分段。
+  if (cnDesc.value && cjkRatio(cnDesc.value) > 0.4 && cjkRatio(desc) < 0.2) return "";
+  return desc.trim();
 });
 
 /* ---------------- 解析进度 ---------------- */
