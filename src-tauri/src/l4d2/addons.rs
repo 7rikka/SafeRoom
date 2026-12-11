@@ -610,7 +610,30 @@ fn author_from_meta(meta: &FolderMeta) -> Option<String> {
 pub fn read_folder_meta(vpk_path: &Path) -> Option<FolderMeta> {
     let dir = vpk_path.parent()?;
     let text = std::fs::read_to_string(dir.join(FOLDER_META)).ok()?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+    let text = text.trim_start_matches('\u{feff}');
+    match serde_json::from_str::<FolderMeta>(text) {
+        Ok(meta) => Some(meta),
+        Err(err) => {
+            // 解析不出来时调用方会拿 `default()` 继续，随后那次写盘就把原文件整个盖掉
+            // ——工坊 id、标题、简介全没了（「怎么变成本地导入了」就是这么来的）。
+            // 至少先留一份原始副本，出问题还能捞回来。
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let backup = dir.join(format!("{FOLDER_META}.bad-{stamp}"));
+            let _ = std::fs::copy(dir.join(FOLDER_META), &backup);
+            crate::logs::warn(
+                "meta",
+                format!(
+                    "{} 解析失败（{err}），已备份为 {}",
+                    dir.join(FOLDER_META).display(),
+                    backup.display()
+                ),
+            );
+            None
+        }
+    }
 }
 
 /// vpk 所在的目录是不是「大家共用」的：库根本身，以及游戏库的 `workshop/`。
@@ -1617,7 +1640,40 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         };
     }
 
+    // 自建库按 `<工坊 id>/<id>.vpk` 存放，来源完全靠 `meta.json` 里那个 `workshopId`。
+    // 那份文件一旦丢字段（写盘被打断、旧版本重建），这个 MOD 就会顶成「本地导入」，
+    // 检查更新、分享码、来源筛选跟着全废。目录名和文件名本来就是同一个纯数字 id
+    // 时，按工坊物品认回来——这只认下载器的存放形状，手动导入的 vpk 不会碰巧长这样。
+    if entry.workshop_id.is_none() {
+        if let Some(id) = workshop_id_from_path(&entry.file_name) {
+            entry.workshop_id = Some(id);
+            entry.is_workshop = true;
+        }
+    }
+
     entry
+}
+
+/// 从 `<id>/<id>.vpk`（或 `<id>/<id>_v1.vpk`）里认回工坊 id。
+///
+/// 只认「目录名纯数字、且和文件名主干一致」这一种形状，其余一律返回 `None`。
+fn workshop_id_from_path(file_name: &str) -> Option<String> {
+    let mut parts = file_name.split('/');
+    let dir = parts.next()?;
+    let file = parts.next()?;
+    if parts.next().is_some() || dir.is_empty() {
+        return None;
+    }
+    if !dir.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let stem = file.split('.').next()?;
+    // `<id>_v2` 这种旧版也归到同一个 id 上
+    let base = match stem.split_once("_v") {
+        Some((head, tail)) if tail.chars().all(|c| c.is_ascii_digit()) => head,
+        _ => stem,
+    };
+    (base == dir).then(|| dir.to_string())
 }
 
 /* ---------------- 扫描缓存 ---------------- */
@@ -2161,12 +2217,7 @@ pub fn read_detail(
         file_count: vpk.entries.len(),
         analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
         map_info,
-        qc: Some(crate::qc::inspect(
-            vpk.entries
-                .iter()
-                .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
-            now_millis(),
-        )),
+        qc: Some(crate::qc::inspect_vpk(&vpk, now_millis())),
     })
 }
 
@@ -2339,6 +2390,24 @@ mod tests {
         fn is_enabled(&self, _rel_name: &str, default: bool) -> bool {
             default
         }
+    }
+
+    /// 来源自愈：`meta.json` 丢了 `workshopId` 也得认出这是工坊下的那份
+    #[test]
+    fn workshop_id_from_layout() {
+        assert_eq!(
+            workshop_id_from_path("3847237298/3847237298.vpk").as_deref(),
+            Some("3847237298")
+        );
+        assert_eq!(
+            workshop_id_from_path("3847237298/3847237298_v1.vpk").as_deref(),
+            Some("3847237298")
+        );
+        // 对不上的一律不认：手动导入、游戏库的平铺文件、名字和目录不一致
+        assert!(workshop_id_from_path("3847237298/other.vpk").is_none());
+        assert!(workshop_id_from_path("workshop/3847237298.vpk").is_none());
+        assert!(workshop_id_from_path("my_mod/my_mod.vpk").is_none());
+        assert!(workshop_id_from_path("3847237298.vpk").is_none());
     }
 
     /// 多版本那组的口径：只有旧版在游戏里跑着时，这份 MOD **就是**启用状态

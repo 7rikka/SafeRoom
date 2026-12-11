@@ -8,6 +8,7 @@ import Icon from "@/components/Icon.vue";
 import ModCard from "@/components/ModCard.vue";
 import ModTable from "@/components/ModTable.vue";
 import ModListsDialog from "@/components/ModListsDialog.vue";
+import QcDialog from "@/components/QcDialog.vue";
 import UpdateModsDialog from "@/components/UpdateModsDialog.vue";
 import GroupCard from "@/components/GroupCard.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
@@ -21,7 +22,7 @@ import { ask } from "@/composables/useConfirm";
 import { promptText } from "@/composables/usePrompt";
 import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
-import type { FilterKey, ListItem, ModEntry, ModGroup, ModList, ModUpdate } from "@/types";
+import type { FilterKey, ListItem, ModEntry, ModGroup, ModList, ModUpdate, QcReport } from "@/types";
 import { formatBytes, formatRelative, isLocalMod } from "@/utils";
 
 const emit = defineEmits<{
@@ -574,6 +575,66 @@ onMounted(() => {
 });
 
 /**
+ * 单条质检的明细弹窗。右键一个 MOD 跑「质检」时，用户要的是「为什么」，
+ * 一句 toast 说不清，所以跑完直接把这一层顶出来（和详情抽屉里那个按钮同一份报告）。
+ */
+const qcDialogReport = ref<QcReport | null>(null);
+/** 弹窗对应的 MOD：重跑和标题都要用 */
+const qcDialogMod = ref<ModEntry | null>(null);
+/** 弹窗里正在重跑 */
+const qcDialogBusy = ref(false);
+
+const qcDialogTitle = computed(() => {
+  const mod = qcDialogMod.value;
+  if (!mod) return "";
+  return (mod.customTitle ?? mod.workshopTitle ?? mod.title).trim() || mod.fileName;
+});
+
+/** 单条质检：跑完把明细顶出来，报告和详情抽屉里那个按钮同源（`mod_qc`） */
+async function qcOne(mod: ModEntry, prefix: string) {
+  qcRunning.value = true;
+  qcDialogBusy.value = true;
+  qcProgress.value = null;
+  qcDialogMod.value = mod;
+  try {
+    const report = await api.qc(activeLibrary.value?.id ?? "", mod.fileName);
+    qcDialogReport.value = report;
+    // 列表上的红标和「无效」筛选读的是扫描结果里那份精简版，这里同步一下，
+    // 不用等下次重扫几千个 vpk
+    mod.qc = {
+      verdict: report.verdict,
+      checkedAt: report.checkedAt,
+      fileCount: report.counts.fileCount,
+      live: report.counts.live,
+      issues: report.issues.length,
+    };
+    if (report.verdict === "invalid") {
+      toast.info(`${prefix}质检完成：这个包装进 addons 不会改变游戏`);
+    } else {
+      toast.success(
+        `${prefix}质检完成：${report.verdict === "ok" ? "能正常生效" : "能用，但有毛病"}`,
+      );
+    }
+  } catch (err) {
+    toast.error(toMessage(err));
+  } finally {
+    qcRunning.value = false;
+    qcDialogBusy.value = false;
+  }
+}
+
+/** 弹窗里点「重新质检」：同一份报告再跑一遍 */
+function rerunQcDialog() {
+  const mod = qcDialogMod.value;
+  if (mod) void qcOne(mod, "");
+}
+
+function closeQcDialog() {
+  qcDialogReport.value = null;
+  qcDialogMod.value = null;
+}
+
+/**
  * 质检：判一个包装进 addons 之后到底会不会改变游戏。
  *
  * 三个入口共用这一个函数：工具栏（勾了跑勾中的、没勾跑整库）、行/合集右键（跑这一批）、
@@ -588,6 +649,11 @@ async function qcMods(picked?: ModEntry[], scope?: string) {
   // 合集右键带着「质检合集」进来：结论里点名是哪一批，否则一条「3 个 MOD 都能
   // 正常生效」看不出刚才动的是合集还是整库
   const prefix = scope ? `${scope}：` : "";
+  // 只有一条（行右键 / 合集里只有一个子项）：跑完直接弹明细，别只丢一句 toast
+  if (picked?.length === 1) {
+    await qcOne(picked[0], prefix);
+    return;
+  }
   const targets = picked?.length
     ? picked
     : selected.value.length
@@ -2100,6 +2166,17 @@ function openBatchDelete(event: MouseEvent) {
         @goto="emit('goto', $event)"
       />
     </Transition>
+
+    <!-- 单条质检的明细：行右键跑完自动顶上来，重跑就地再读一次目录树 -->
+    <QcDialog
+      v-if="qcDialogReport && qcDialogMod"
+      :report="qcDialogReport"
+      :busy="qcDialogBusy"
+      :title="qcDialogTitle"
+      :file="qcDialogMod.fileName"
+      @rerun="rerunQcDialog"
+      @close="closeQcDialog"
+    />
 
     <ContextMenu
       v-if="menu"

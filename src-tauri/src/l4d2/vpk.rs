@@ -239,6 +239,43 @@ impl VpkArchive {
         Ok(out)
     }
 
+    /// 只读条目的一个字节区间。给 BSP 这种几十 MB 的大文件用：材质名只在
+    /// 头部的 lump 表里，没必要把整张地图读进内存。
+    ///
+    /// `start + len` 越过条目末尾时按实际长度截断；`start` 越过末尾返回空。
+    pub fn read_entry_range(&self, entry: &VpkEntry, start: u64, len: usize) -> AppResult<Vec<u8>> {
+        let pre_len = entry.preload.len() as u64;
+        let total = pre_len + entry.length as u64;
+        if start >= total || len == 0 {
+            return Ok(Vec::new());
+        }
+        let want = (len as u64).min(total - start);
+        let mut out = Vec::with_capacity(want as usize);
+
+        if start < pre_len {
+            let from = start as usize;
+            let to = (pre_len.min(start + want)) as usize;
+            out.extend_from_slice(&entry.preload[from..to]);
+        }
+        if start + want > pre_len {
+            let data_from = start.max(pre_len) - pre_len;
+            let data_len = want - (start.max(pre_len) - start);
+            if data_len > 0 {
+                let (pak_path, base) = if entry.archive_index == DIR_INDEX {
+                    (self.file.clone(), self.header_size + self.tree_size)
+                } else {
+                    (self.pak_path(entry.archive_index)?, 0)
+                };
+                let mut f = File::open(&pak_path)?;
+                f.seek(SeekFrom::Start(base + entry.offset as u64 + data_from))?;
+                let mut buf = vec![0u8; data_len as usize];
+                f.read_exact(&mut buf)?;
+                out.extend_from_slice(&buf);
+            }
+        }
+        Ok(out)
+    }
+
     /// 解包用：把条目内容**流式**写到 `out`，全程 256 KB 缓冲，不把文件读进内存。
     ///
     /// 这里不设体积上限——`length` 是 `u32`，本身封顶 4 GiB − 1。

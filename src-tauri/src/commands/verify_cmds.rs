@@ -469,12 +469,7 @@ pub async fn mod_verify(
                     // 质检：判据就是刚读出来的这棵树，只多走一遍内存里的条目表，
                     // 不额外读盘——开了包却不判「装进去会不会生效」，等于白开一次。
                     // 判定逻辑与 `mod_qc` 完全同源（都是 `qc::inspect`），两处结论不会打架。
-                    let qc = crate::qc::inspect(
-                        vpk.entries
-                            .iter()
-                            .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
-                        addons::now_millis(),
-                    );
+                    let qc = crate::qc::inspect_vpk(&vpk, addons::now_millis());
                     report.qc = Some(qc.summary());
                     folder.store_qc(&file_name, &qc, entry.size_bytes, entry.modified_at);
                     if qc.invalid() {

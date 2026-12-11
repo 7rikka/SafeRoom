@@ -33,7 +33,7 @@ export interface QcIssue {
   detail: string;
   /** 涉及多少个文件 */
   count: number;
-  /** 路径样例（最多 6 条） */
+  /** 涉及的完整路径清单（可能几百条，界面上限高滚动） */
   samples: string[];
 }
 
@@ -41,13 +41,53 @@ export interface QcIssue {
 export interface QcCounts {
   fileCount: number;
   live: number;
+  /** 元数据（addoninfo / 封面 / 系统垃圾）：不进游戏，也不算问题 */
+  meta: number;
   aux: number;
   source: number;
   wrapped: number;
   nested: number;
+  /** 路径不规范的全部文件（含下面被模型引用的那些） */
   typo: number;
+  /** 路径不规范、其中被模型贴图引用因而仍在生效的 */
+  modelRefs: number;
   foreign: number;
+  /** 冗余文件：被引用才加载、但没有任何文件指向它 */
+  redundant: number;
   bytes: number;
+}
+
+/** 引用关系类型 */
+export type QcRefKind = "vmtTexture" | "mdlTexture" | "scriptPath" | "resImage" | "companion" | "bspTexture";
+
+/** 一条引用：from 文件引用了 to 文件 */
+export interface QcRefEdge {
+  from: string;
+  to: string;
+  kind: QcRefKind;
+  /** to 是否真的在包里 */
+  resolved: boolean;
+}
+
+/** 引用图目录树上的一个文件 */
+export interface QcRefFile {
+  path: string;
+  key: string;
+  bytes: number;
+  category: string;
+  /** 是 MDL 的同名配套（VVD / VTX / PHY / ANI） */
+  companion: boolean;
+  /** 没有任何入边、又不是入口的冗余文件 */
+  redundant: boolean;
+}
+
+/** 引用图：目录树 + 引用边 + 冗余清单 */
+export interface QcRefGraph {
+  files: QcRefFile[];
+  edges: QcRefEdge[];
+  redundant: string[];
+  scanned: number;
+  truncated: boolean;
 }
 
 /** 一次质检的完整报告（详情面板） */
@@ -58,6 +98,8 @@ export interface QcReport {
   checkedAt: number;
   counts: QcCounts;
   issues: QcIssue[];
+  /** 引用图；老报告没有这段 */
+  graph?: QcRefGraph;
 }
 
 /** 列表用的精简版：几千条一起扫，不能把样例路径也带着走 */

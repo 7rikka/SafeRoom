@@ -107,17 +107,54 @@ function analysis(seed: number, campaign = false): ModAnalysis {
   };
 }
 
+/** 演示用的引用图：几类边各来一条，方便在预览模式里看目录树 + 右侧引用 */
+function mockQcGraph(): NonNullable<QcReport["graph"]> {
+  const files = [
+    ["models/v_models/v_rifle.mdl", 900_000, "live", false, false],
+    ["models/v_models/v_rifle.vvd", 120_000, "live", true, false],
+    ["models/v_models/v_rifle.dx90.vtx", 80_000, "live", true, false],
+    ["materials/v_models/v_rifle.vmt", 900, "live", false, false],
+    ["materials/v_models/v_rifle.vtf", 260_000, "live", false, false],
+    ["scripts/weapon_rifle.txt", 2400, "live", false, false],
+    ["scripts/unused_old_weapon.txt", 1200, "live", false, true],
+    ["materials/vgui/orphan.vtf", 4000, "live", false, true],
+  ] as const;
+  return {
+    files: files.map(([path, bytes, category, companion, redundant]) => ({
+      path,
+      key: path.toLowerCase(),
+      bytes,
+      category,
+      companion,
+      redundant,
+    })),
+    edges: [
+      { from: "models/v_models/v_rifle.mdl", to: "materials/v_models/v_rifle.vmt", kind: "mdlTexture", resolved: true },
+      { from: "models/v_models/v_rifle.mdl", to: "models/v_models/v_rifle.vvd", kind: "companion", resolved: true },
+      { from: "models/v_models/v_rifle.mdl", to: "models/v_models/v_rifle.dx90.vtx", kind: "companion", resolved: true },
+      { from: "materials/v_models/v_rifle.vmt", to: "materials/v_models/v_rifle.vtf", kind: "vmtTexture", resolved: true },
+      { from: "scripts/weapon_rifle.txt", to: "models/v_models/v_rifle.mdl", kind: "scriptPath", resolved: true },
+    ],
+    redundant: ["scripts/unused_old_weapon.txt", "materials/vgui/orphan.vtf"],
+    scanned: files.length,
+    truncated: false,
+  };
+}
+
 /** 演示用的质检报告：无效包给一条 error，健康包给一条 info */
 function mockQcReport(invalid: boolean): QcReport {
   const counts = {
     fileCount: invalid ? 3 : 128,
     live: invalid ? 0 : 126,
-    aux: invalid ? 3 : 2,
+    meta: invalid ? 0 : 2,
+    aux: invalid ? 3 : 0,
     source: 0,
     wrapped: 0,
     nested: 0,
     typo: 0,
+    modelRefs: 0,
     foreign: 0,
+    redundant: invalid ? 0 : 7,
     bytes: invalid ? 4096 : 48_000_000,
   };
   const issues = invalid
@@ -147,6 +184,7 @@ function mockQcReport(invalid: boolean): QcReport {
     checkedAt: Date.now(),
     counts,
     issues,
+    graph: invalid ? undefined : mockQcGraph(),
   };
 }
 

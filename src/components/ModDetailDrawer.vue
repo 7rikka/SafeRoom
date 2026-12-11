@@ -733,6 +733,11 @@ async function load() {
  * 因为它本来就要读同一棵目录树，判定只是再遍历一遍）。
  */
 const qcReport = computed<QcReport | null>(() => localQc.value ?? detail.value?.qc ?? null);
+/** 「x / y 个文件会被读取」的分母：addoninfo / 封面这类元数据不算，跟 QcDialog 一个口径 */
+const qcContentFiles = computed(() => {
+  const c = qcReport.value?.counts;
+  return c ? Math.max(0, c.fileCount - c.meta) : 0;
+});
 /** 判「无效」才在标签最左边挂红标 */
 const qcInvalid = computed(() => qcReport.value?.verdict === "invalid");
 
@@ -1253,7 +1258,7 @@ watch(
                 <span class="qc-entry-label">质检</span>
                 <span class="qc-entry-verdict">{{ qcVerdict }}</span>
                 <span v-if="qcReport" class="qc-entry-meta">
-                  {{ qcReport.counts.live }} / {{ qcReport.counts.fileCount }} 个文件会被读取
+                  {{ qcReport.counts.live }} / {{ qcContentFiles }} 个文件会被读取
                   · {{ formatRelative(qcReport.checkedAt) }}
                 </span>
                 <span v-else class="qc-entry-meta">点开看明细</span>

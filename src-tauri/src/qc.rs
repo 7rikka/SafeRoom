@@ -20,7 +20,15 @@ use serde::{Deserialize, Serialize};
 use crate::l4d2::vpk::VpkArchive;
 
 /// 规则版本：判定逻辑变了就加一，`meta.json` 里版本对不上的报告作废。
-pub const VERSION: u32 = 1;
+///
+/// 2：`missions/*.txt`、`maps/*_particles.txt`、`maps/*_level_sounds.txt` 从「说明」改判为「会生效」。
+/// 3：`addoninfo.txt` / `addonimage.*` / `thumbs.db` / `desktop.ini` 单独归为元数据，不再当问题列。
+/// 4：`maps/*_entities*.txt`（各模式实体表）从「说明」改判为「会生效」。
+/// 5：目录名写错的材质若被模型贴图引用（双前缀 `materials/materials/…`），改判为「会生效」，
+///    并单列一条说明；只有没有任何模型引用的才算真写错。
+/// 6：报告带引用图（VMT→VTF / MDL→VMT / 脚本→资源 / RES→图片 + 配套文件），
+///    并标出「没有任何入边」的冗余文件。
+pub const VERSION: u32 = 6;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -95,6 +103,12 @@ const TYPO_ROOTS: &[&str] = &[
 enum Kind {
     /// 落在游戏目录里，会生效
     Live,
+    /// 元数据：`addoninfo.txt`、`addonimage.*`、系统垃圾文件
+    ///
+    /// 游戏只在「附加内容」列表里用它们显示标题和缩略图，不进游戏世界。
+    /// 每个正常的包都有一份，**不算问题**，所以单独一类：不产生结论文，也不进
+    /// 「会生效 x / y」的分母。
+    Meta,
     /// 说明 / 封面 / 截图：本来就不算内容
     Aux,
     /// 作者工程文件
@@ -121,6 +135,8 @@ pub struct QcCounts {
     pub file_count: usize,
     /// 会生效的文件
     pub live: usize,
+    /// 元数据（`addoninfo.txt` / 封面 / 系统垃圾）：不进游戏，但也不算问题
+    pub meta: usize,
     /// 说明 / 封面 / 截图
     pub aux: usize,
     /// 作者工程文件
@@ -129,10 +145,14 @@ pub struct QcCounts {
     pub wrapped: usize,
     /// 整包多套了一层目录
     pub nested: usize,
-    /// 目录名写错
+    /// 目录名写错（且没有任何模型引用）
     pub typo: usize,
+    /// 看着像目录名写错、但被模型贴图引用因而会生效
+    pub model_refs: usize,
     /// 不在游戏目录里 / 格式不读
     pub foreign: usize,
+    /// 冗余文件：属于「被引用才加载」的资源，但没有任何文件指向它
+    pub redundant: usize,
     /// 解包后的总字节数
     pub bytes: u64,
 }
@@ -168,7 +188,7 @@ pub struct QcIssue {
     pub detail: String,
     /// 涉及多少个文件
     pub count: usize,
-    /// 路径样例（最多 6 条，给人复核用）
+    /// 涉及的完整路径清单（可能几百条，界面限高滚动）
     pub samples: Vec<String>,
 }
 
@@ -183,6 +203,9 @@ pub struct QcReport {
     pub checked_at: u64,
     pub counts: QcCounts,
     pub issues: Vec<QcIssue>,
+    /// 引用图：目录树 + 四类引用关系 + 冗余清单。老报告没有这段，`default` 补空。
+    #[serde(default)]
+    pub graph: crate::ref_graph::RefGraph,
 }
 
 impl Default for QcReport {
@@ -193,6 +216,7 @@ impl Default for QcReport {
             checked_at: 0,
             counts: QcCounts::default(),
             issues: Vec::new(),
+            graph: crate::ref_graph::RefGraph::default(),
         }
     }
 }
@@ -228,6 +252,7 @@ impl QcReport {
                 count: 0,
                 samples: Vec::new(),
             }],
+            graph: crate::ref_graph::RefGraph::default(),
         }
     }
 }
@@ -243,8 +268,23 @@ pub struct QcSummary {
     pub issues: usize,
 }
 
+/// 只取分类名字，给引用图的目录树标颜色用。
+pub(crate) fn category_of(path: &str) -> &'static str {
+    match classify(path).kind {
+        Kind::Live => "live",
+        Kind::Meta => "meta",
+        Kind::Aux => "aux",
+        Kind::Source => "source",
+        Kind::Wrapped => "wrapped",
+        Kind::Nested => "nested",
+        Kind::Typo => "typo",
+        Kind::Foreign => "foreign",
+    }
+}
+
 /// 路径的小写副本 + 去 `./`，后面的判定全用它。
-fn normalize(path: &str) -> String {
+/// `model_refs` 也要用同一份规范，才能和 VPK 里的路径对上。
+pub(crate) fn normalize(path: &str) -> String {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
     lower.trim_start_matches("./").to_string()
 }
@@ -261,6 +301,34 @@ fn has_ext(ext: &str, set: &[&str]) -> bool {
     !ext.is_empty() && set.contains(&ext)
 }
 
+/// 名字像说明文档、但引擎真的会读的那几个 `.txt`。
+///
+/// 它们本来就在 `ROOTS` 里，只是因为扩展名是 txt，被「说明文档」那条规则提前截走了：
+///
+/// - `missions/<战役>.txt` —— 战役清单：关卡顺序、支持的模式都写在里面；
+/// - `maps/<地图>_particles.txt` —— 每图粒子清单（2011-03-11 更新开始支持）；
+/// - `maps/<地图>_level_sounds.txt` —— 关卡音效清单，`ambient_generic` 按名字取用；
+/// - `maps/<地图>_entities*.txt` —— 各模式的实体表：`_entities.txt` 是基础那份，
+///   `_entities_holdout`（生存）、`_entities_versus`、`_entities_scavenge`、
+///   `_entities_gunhunt`、`_entities_gdef` 这些按模式各一份。新变异还会加新后缀，
+///   所以这里按 `_entities` 前缀认，不写死清单。
+///
+/// 只认 `maps/` 下直接放的那几种，别处的 txt 仍然是说明。
+fn engine_txt(path: &str) -> bool {
+    if path.starts_with("missions/") {
+        return true;
+    }
+    let Some(file) = path.strip_prefix("maps/") else {
+        return false;
+    };
+    if file.contains('/') || !file.ends_with(".txt") {
+        return false;
+    }
+    file.ends_with("_particles.txt")
+        || file.ends_with("_level_sounds.txt")
+        || file.contains("_entities")
+}
+
 /// 这个文件在包里的归类。
 fn classify(path: &str) -> Classified {
     let p = normalize(path);
@@ -269,18 +337,28 @@ fn classify(path: &str) -> Classified {
     let first = p.split('/').next().unwrap_or("");
     let classified = |kind: Kind| Classified { kind };
 
-    // —— 1. 元数据 / 说明 / 截图：永远不算功能性内容 ——
+    // —— 1. 元数据：addoninfo / 封面 / 系统垃圾 ——
+    //
+    // 游戏确实会读 addoninfo.txt 和 addonimage，但只用来在「附加内容」列表里显示
+    // 标题和缩略图，不进游戏世界；少了它们包照样能生效。每个正常包都有，不该当问题。
     if base.starts_with("addonimage")
         || base == "addoninfo.txt"
         || base == "thumbs.db"
         || base == "desktop.ini"
-        || base.starts_with("readme")
-        || base.starts_with("read me")
     {
+        return classified(Kind::Meta);
+    }
+    // —— 1b. 说明文档 / 截图 ——
+    if base.starts_with("readme") || base.starts_with("read me") {
         return classified(Kind::Aux);
     }
-    // `resource/`、`scripts/` 下的 txt 是真配置（字幕、方案、武器数值），不是说明
-    if has_ext(ext, DOC_EXTS) && !p.starts_with("resource/") && !p.starts_with("scripts/") {
+    // `resource/`、`scripts/` 下的 txt 是真配置（字幕、方案、武器数值），不是说明；
+    // `missions/`、`maps/*_particles.txt`、`maps/*_level_sounds.txt` 同理，见 `engine_txt`
+    if has_ext(ext, DOC_EXTS)
+        && !p.starts_with("resource/")
+        && !p.starts_with("scripts/")
+        && !engine_txt(&p)
+    {
         return classified(Kind::Aux);
     }
     if has_ext(ext, IMAGE_EXTS)
@@ -332,15 +410,41 @@ fn classify(path: &str) -> Classified {
 /// 按包内文件清单出报告。`entries` 是 `(路径, 解包后字节数)`。
 ///
 /// 纯函数（除了时间戳），可以直接拿路径清单测，不用真造一个 VPK。
+/// 没有模型引用信息时按「只看目录树」判；生产路径请走 [`inspect_with_refs`]。
+#[cfg(test)]
 pub fn inspect<'a, I>(entries: I, checked_at: u64) -> QcReport
 where
     I: IntoIterator<Item = (&'a str, u64)>,
 {
+    inspect_with_refs(
+        entries,
+        &crate::model_refs::ModelRefs::default(),
+        crate::ref_graph::RefGraph::default(),
+        checked_at,
+    )
+}
+
+/// 带模型引用检查的报告。
+///
+/// `refs` 来自 VPK 里 `.mdl` 的贴图目录 + 贴图名。只有那些被判为 `Typo` 的路径
+/// 才会去查它——写错的材质如果被模型引用（`materials/materials/…` 那种双前缀），
+/// 实际上引擎能读到，不能算失效。
+pub fn inspect_with_refs<'a, I>(
+    entries: I,
+    refs: &crate::model_refs::ModelRefs,
+    graph: crate::ref_graph::RefGraph,
+    checked_at: u64,
+) -> QcReport
+where
+    I: IntoIterator<Item = (&'a str, u64)>,
+{
     let mut counts = QcCounts::default();
-    /// 样例按「类别」收集，一条问题字段里直接取对应那类的前几条
+    counts.redundant = graph.redundant.len();
+    /// 路径按「类别」收集，一条问题字段里直接取对应那一类的全部路径
     fn sample_key(kind: Kind) -> &'static str {
         match kind {
             Kind::Live => "live",
+            Kind::Meta => "meta",
             Kind::Aux => "aux",
             Kind::Source => "source",
             Kind::Wrapped => "wrapped",
@@ -351,37 +455,57 @@ where
     }
     let mut samples: std::collections::BTreeMap<&'static str, Vec<String>> =
         std::collections::BTreeMap::new();
+    let mut model_refs_samples: Vec<String> = Vec::new();
     let mut garble: Vec<String> = Vec::new();
     let mut zero_byte = 0usize;
     let mut has_addoninfo = false;
 
     for (path, bytes) in entries {
         let c = classify(path);
+        // 两层判定，顺序不能反：
+        //   1) 路径规不规范——只看写法，凡是 Typo 都算「不规范」，不管有没有被引用；
+        //   2) 是否在使用——在不规范这批里，被模型贴图引用拼到的才算「在用」。
+        // 被引用的仍算会生效（引擎真的会读），但不会从「不规范」里摘出去。
+        // 只查 Typo，不动 Foreign/Nested——那些没有「拼路径」的机制能把它们捞回来。
+        let irregular = c.kind == Kind::Typo;
+        let in_use = irregular && refs.contains(path);
+        let kind = if in_use { Kind::Live } else { c.kind };
         counts.file_count += 1;
         counts.bytes = counts.bytes.saturating_add(bytes);
         if bytes == 0 {
             zero_byte += 1;
         }
-        if path.contains('\u{FFFD}') && garble.len() < 6 {
+        if path.contains('\u{FFFD}') {
             garble.push(path.to_string());
         }
         if normalize(path).ends_with("addoninfo.txt") {
             has_addoninfo = true;
         }
-        match c.kind {
+        // 第一层：凡是判为 Typo 的，全计入「路径不规范」，包括后面会在用的那些
+        if irregular {
+            counts.typo += 1;
+            samples.entry("typo").or_default().push(path.to_string());
+        }
+        // 第二层：其中被模型贴图引用、确实在用的
+        if in_use {
+            counts.model_refs += 1;
+            model_refs_samples.push(path.to_string());
+        }
+        match kind {
             Kind::Live => counts.live += 1,
+            Kind::Meta => counts.meta += 1,
             Kind::Aux => counts.aux += 1,
             Kind::Source => counts.source += 1,
             Kind::Wrapped => counts.wrapped += 1,
             Kind::Nested => counts.nested += 1,
-            Kind::Typo => counts.typo += 1,
+            // Typo 已在上面按第一层计入，这里不再重复
+            Kind::Typo => {}
             Kind::Foreign => counts.foreign += 1,
         }
-        if c.kind != Kind::Live {
-            let slot = samples.entry(sample_key(c.kind)).or_default();
-            if slot.len() < 6 {
-                slot.push(path.to_string());
-            }
+        if kind != Kind::Live && !irregular {
+            // 全量留：界面上每条问题下面是「到底哪些路径」，截断了用户就得自己回包里翻
+            let slot = samples.entry(sample_key(kind)).or_default();
+            slot.push(path.to_string());
         }
     }
 
@@ -418,6 +542,9 @@ where
         // 2. 没有任何文件落在游戏目录里 —— 判定「无效」的唯一充分条件
         if counts.file_count > 0 && counts.live == 0 {
             let mut why = Vec::new();
+            if counts.meta > 0 {
+                why.push(format!("{} 个元数据文件", counts.meta));
+            }
             if counts.aux > 0 {
                 why.push(format!("{} 个说明 / 截图", counts.aux));
             }
@@ -431,7 +558,7 @@ where
                 why.push(format!("{} 个文件多套了一层目录", counts.nested));
             }
             if counts.typo > 0 {
-                why.push(format!("{} 个文件目录名写错", counts.typo));
+                why.push(format!("{} 个文件路径不规范", counts.typo));
             }
             if counts.foreign > 0 {
                 why.push(format!("{} 个文件不在游戏目录里", counts.foreign));
@@ -476,10 +603,14 @@ where
                 } else {
                     QcLevel::Warn
                 },
-                format!("{} 个文件的目录名写错", counts.typo),
-                "典型是 sounds/（多一个 s）、material/（少一个 s）、materials/model/（少一个 s）。\
-             名字不对，引擎就当这些文件不存在。"
-                    .to_string(),
+                format!("{} 个文件的路径不规范", counts.typo),
+                format!(
+                    "典型是 sounds/（多一个 s）、material/（少一个 s）、materials/ 多套了一层。\
+                     这类路径不合游戏惯例。其中 {} 个被模型贴图引用、仍会生效；\
+                     剩下 {} 个没有任何引用，引擎会当它们不存在。",
+                    counts.model_refs,
+                    counts.typo.saturating_sub(counts.model_refs)
+                ),
                 counts.typo,
                 "typo",
             );
@@ -543,6 +674,20 @@ where
         }
     }
 
+    // 7b. 第二层：不规范的那批里，哪些确实被用上了（看在运行，不影响生效）
+    if counts.model_refs > 0 {
+        issues.push(QcIssue {
+            code: "model-refs".to_string(),
+            level: QcLevel::Info,
+            title: format!("其中 {} 个被模型贴图引用、仍会生效", counts.model_refs),
+            detail: "模型贴图把目录写成了 materials/tt/ 这类双层路径，引擎前面还会再补一层 \
+                 materials/，正好命中这些文件。它们路径虽不规范，游戏却真的会读，不算白装。"
+                .to_string(),
+            count: counts.model_refs,
+            samples: model_refs_samples,
+        });
+    }
+
     // 8. 文件名乱码（GBK 被按 UTF-8 读）——不影响判定，但影响可信度
     if !garble.is_empty() {
         issues.push(QcIssue {
@@ -602,7 +747,36 @@ where
         checked_at,
         counts,
         issues,
+        graph,
     }
+}
+
+/// 对一份已经打开的 VPK 出报告。三个入口（单条质检 / 批量质检 / 校验第 4 步）
+/// 共用这一条路，保证同一份包不会在两个地方得出不同结论。
+///
+/// 只有包里真有「目录名写错」的路径时才去读模型：正常包不需要为这条规则付读盘
+/// 代价（几千个模型挨个打开会让批量质检明显变慢）。
+pub fn inspect_vpk(vpk: &VpkArchive, checked_at: u64) -> QcReport {
+    let need_refs = vpk
+        .entries
+        .iter()
+        .any(|e| classify(&e.path).kind == Kind::Typo);
+    let refs = if need_refs {
+        crate::model_refs::ModelRefs::collect(vpk)
+    } else {
+        crate::model_refs::ModelRefs::default()
+    };
+    // 引用图：读 VMT / MDL / txt / res 的内容建边，同时按「没有入边」标冗余。
+    // 单条质检和校验第 4 步都走这里，同一份包不会两处结论不同。
+    let graph = crate::ref_graph::build(vpk);
+    inspect_with_refs(
+        vpk.entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
+        &refs,
+        graph,
+        checked_at,
+    )
 }
 
 /// 对一个真实的 VPK 跑质检。**打不开也算结果**（`invalid` + 原因），不抛错：
@@ -610,12 +784,7 @@ where
 pub fn run(path: &Path) -> QcReport {
     let checked_at = crate::l4d2::addons::now_millis();
     match VpkArchive::open(path) {
-        Ok(vpk) => inspect(
-            vpk.entries
-                .iter()
-                .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
-            checked_at,
-        ),
+        Ok(vpk) => inspect_vpk(&vpk, checked_at),
         Err(err) => QcReport::broken(&err.to_string(), checked_at),
     }
 }
@@ -644,10 +813,88 @@ mod tests {
         ]);
         assert_eq!(r.verdict, "ok", "{:?}", r.issues);
         assert_eq!(r.counts.live, 5);
-        assert_eq!(r.counts.aux, 1);
+        // addoninfo 归元数据，不是问题，也不该出现在结论文里
+        assert_eq!(r.counts.meta, 1);
+        assert_eq!(r.counts.aux, 0);
+        assert!(!codes(&r).contains(&"docs"));
         assert!(!r.invalid());
         // 没有 addoninfo 才提示，这里有，不该出现
         assert!(!codes(&r).contains(&"no-addoninfo"));
+    }
+
+    #[test]
+    fn addoninfo_and_cover_are_not_issues() {
+        // Back To School / Mimic Mary 那种包：addoninfo + addonimage 是标配，别当毛病报
+        let r = report(&[
+            "addoninfo.txt",
+            "addonimage.jpg",
+            "materials/models/x.vmt",
+            "materials/models/x.vtf",
+        ]);
+        assert_eq!(r.verdict, "ok", "{:?}", r.issues);
+        assert_eq!(r.counts.meta, 2);
+        assert_eq!(r.counts.aux, 0);
+        assert!(r.issues.is_empty(), "{:?}", r.issues);
+    }
+
+    #[test]
+    fn meta_only_pack_is_invalid_with_reason() {
+        // 只有 addoninfo 的空壳：仍然无效，但原因要写出来，不能留一句空话
+        let r = report(&["addoninfo.txt", "addonimage.png"]);
+        assert_eq!(r.verdict, "invalid");
+        let issue = r
+            .issues
+            .iter()
+            .find(|i| i.code == "no-functional")
+            .expect("要有 no-functional");
+        assert!(issue.detail.contains("元数据"), "{}", issue.detail);
+    }
+
+    #[test]
+    fn mission_and_map_side_txt_are_live() {
+        // 这三个 txt 引擎真的读：战役清单、每图粒子清单、关卡音效清单
+        let r = report(&[
+            "missions/bts.txt",
+            "maps/l4d2_bts06_school_particles.txt",
+            "maps/l4d2_bts06_school_level_sounds.txt",
+            "addoninfo.txt",
+            "addonimage.jpg",
+        ]);
+        assert_eq!(r.counts.live, 3, "{:?}", r.issues);
+        assert_eq!(r.counts.meta, 2);
+        assert_eq!(r.counts.aux, 0);
+        assert!(!r.invalid());
+    }
+
+    #[test]
+    fn campaign_manifest_alone_is_not_invalid() {
+        // 纯战役定义的包（地图 bsp 在别的 vpk 里）不该被当成空壳
+        let r = report(&["missions/bts.txt", "addoninfo.txt"]);
+        assert_eq!(r.verdict, "ok", "{:?}", r.issues);
+    }
+
+    #[test]
+    fn map_entity_scripts_are_live() {
+        // Diescraper 那种包：每个模式一份实体表，全在 maps/ 下
+        let r = report(&[
+            "maps/l4d2_diescraper4_top_361_entities.txt",
+            "maps/l4d2_diescraper4_top_361_entities_holdout.txt",
+            "maps/l4d2_diescraper4_top_361_entities_gunhunt.txt",
+            "maps/l4d2_diescraper4_top_361_entities_gdef.txt",
+            "maps/l4d2_diescraper4_top_361_entities_gdef_single.txt",
+            "maps/l4d2_diescraper2_streets_361_entities_gdef_single.txt",
+        ]);
+        assert_eq!(r.counts.live, 6, "{:?}", r.issues);
+        assert_eq!(r.counts.aux, 0);
+        assert!(!codes(&r).contains(&"docs"), "{:?}", r.issues);
+    }
+
+    #[test]
+    fn other_txt_under_maps_stays_docs() {
+        // 只有那两种后缀算引擎文件，maps/ 里别的 txt 还是说明
+        let r = report(&["maps/l4d2_bts06_school_notes.txt"]);
+        assert_eq!(r.counts.aux, 1);
+        assert_eq!(r.counts.live, 0);
     }
 
     #[test]
@@ -710,6 +957,62 @@ mod tests {
             .find(|i| i.code == "typo-root")
             .expect("要有写错目录");
         assert!(issue.detail.contains("多一个 s"), "{}", issue.detail);
+    }
+
+    #[test]
+    fn model_referenced_typo_counts_as_live() {
+        // 2755063790 那种：materials/materials/tt/ 看着写错，但模型贴图目录
+        // 写的就是 materials\tt\，引擎拼出来正好命中，不能判成失效
+        let paths = [
+            "materials/materials/tt/trash_new04.vmt",
+            "materials/materials/tt/kt.vmt",
+            "materials/materials/tt/woodnew.vmt",
+            "models/props/trash_new.mdl",
+        ];
+        let refs = crate::model_refs::ModelRefs::from_paths(&[
+            "materials/materials/tt/trash_new04.vmt",
+            "materials/materials/tt/kt.vmt",
+        ]);
+        let r = inspect_with_refs(
+            paths.iter().map(|p| (*p, 1024u64)),
+            &refs,
+            crate::ref_graph::RefGraph::default(),
+            1,
+        );
+        assert_eq!(r.counts.model_refs, 2);
+        assert_eq!(r.counts.typo, 3, "三份都路径不规范（两层判定：先看规范，再看用没用）");
+        assert_eq!(r.counts.live, 3, "被救的两份 + 模型本体");
+        assert_eq!(r.verdict, "warn", "{:?}", r.issues);
+        let note = r
+            .issues
+            .iter()
+            .find(|i| i.code == "model-refs")
+            .expect("要有模型引用说明");
+        assert_eq!(note.level, QcLevel::Info);
+        assert_eq!(note.samples.len(), 2);
+        let typo = r.issues.iter().find(|i| i.code == "typo-root").unwrap();
+        assert_eq!(typo.count, 3, "不规范清单含全部三份，包括在用和没用");
+    }
+
+    #[test]
+    fn model_refs_do_not_rescue_nested_or_foreign() {
+        // 引用集只用来捞 Typo；套了一层 / 根目录直放的资产不会因为名字碰巧
+        // 和某张贴图相同就变成能读
+        let paths = ["left4dead2/materials/materials/tt/kt.vmt", "kt.vmt"];
+        let refs = crate::model_refs::ModelRefs::from_paths(&[
+            "left4dead2/materials/materials/tt/kt.vmt",
+            "kt.vmt",
+        ]);
+        let r = inspect_with_refs(
+            paths.iter().map(|p| (*p, 1024u64)),
+            &refs,
+            crate::ref_graph::RefGraph::default(),
+            1,
+        );
+        assert_eq!(r.counts.model_refs, 0);
+        assert_eq!(r.counts.nested, 1);
+        assert_eq!(r.counts.foreign, 1);
+        assert_eq!(r.verdict, "invalid");
     }
 
     #[test]
