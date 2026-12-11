@@ -40,6 +40,8 @@ impl AppState {
         let config_path = dir.join("settings.json");
         migrate_legacy_config(&config_path, &dir);
         let settings = Settings::load(&config_path);
+        // 原版 pak01 的引用表只读一次：判 MOD 里的同名音效是否冗余时要查它
+        crate::stock_refs::init(settings.game_dir.as_deref());
         // 节点缓存和配置放一起：换库不影响它。这里只读盘，不联网
         crate::cdn_ip::init(&dir);
         // 网络流量账本也放这里，跨启动累计

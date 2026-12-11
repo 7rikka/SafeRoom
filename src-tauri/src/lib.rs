@@ -43,6 +43,7 @@ mod sha1;
 mod single_instance;
 mod spray;
 mod state;
+mod stock_refs;
 mod steam_config;
 mod thumbs;
 mod tray;

@@ -451,6 +451,15 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         }
     }
 
+    // 原版 pak01 也会点名这些文件：MOD 只是换了同名文件，引用方还在原版脚本里。
+    // 典型是 sound/weapons/katana/*.wav —— scripts/game_sounds_weapons.txt 明确写了它们，
+    // 只看 MOD 包内就会把 5 个正在响的音效误判成冗余。
+    for (target, script) in crate::stock_refs::get() {
+        if path_map.contains_key(target) {
+            push(&mut edges, script, target, RefKind::ScriptPath, &path_map);
+        }
+    }
+
     edges.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)).then(a.kind.label().cmp(b.kind.label())));
     edges.dedup();
 
@@ -538,5 +547,6 @@ mod tests {
         assert!(!redundancy_candidate("scripts/weapon_rifle.txt", "txt"));
         assert!(!redundancy_candidate("addoninfo.txt", "txt"));
     }
+
 }
 

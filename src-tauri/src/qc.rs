@@ -28,7 +28,7 @@ use crate::l4d2::vpk::VpkArchive;
 ///    并单列一条说明；只有没有任何模型引用的才算真写错。
 /// 6：报告带引用图（VMT→VTF / MDL→VMT / 脚本→资源 / RES→图片 + 配套文件），
 ///    并标出「没有任何入边」的冗余文件。
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
