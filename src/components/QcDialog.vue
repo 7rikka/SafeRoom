@@ -526,6 +526,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 /* 宽一些好放路径清单；高度跟内容走，装不下时正文自己滚 */
 .qc-box {
   width: min(1120px, 100%);
+  /* 固定高度：内容多少都在正文里滚，窗口本身不跟着抽抽 */
+  height: min(680px, 100%);
   max-height: 100%;
   display: flex;
   flex-direction: column;
