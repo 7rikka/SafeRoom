@@ -472,6 +472,41 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 只换掉这几个文件所在的行（校验 / 更新完用，替代整库重扫）。
+   *
+   * 后端给回的是**整组**：更新时旧版会改名成 `_vN` 留在库里，只换「原文件名那一行」
+   * 会把新出来的旧版漏掉，所以按基名整组替换。新条目放在原来那一行的位置，
+   * 其余行连对象引用都不变 —— 滚动位置和已加载的缩略图都不白费。
+   */
+  function patchMods(entries: ModEntry[]) {
+    if (!entries.length) return;
+    const bases = new Set(entries.map((e) => vpkVersionBase(e.fileName)));
+    const next: ModEntry[] = [];
+    let placed = false;
+    for (const mod of mods.value) {
+      if (!bases.has(vpkVersionBase(mod.fileName))) {
+        next.push(mod);
+        continue;
+      }
+      if (!placed) {
+        next.push(...entries);
+        placed = true;
+      }
+    }
+    if (!placed) next.push(...entries);
+    mods.value = next;
+    // 「共 N 个 · 占用 X」读的是 lastScan 这一份，不跟着改就会和列表对不上
+    if (lastScan.value) {
+      lastScan.value = {
+        ...lastScan.value,
+        mods: next,
+        totalSize: next.reduce((sum, m) => sum + m.sizeBytes, 0),
+        enabledCount: next.filter((m) => m.enabled).length,
+      };
+    }
+  }
+
   async function activateLibrary(id: string) {
     if (id === activeId.value) return;
     try {
@@ -2015,6 +2050,7 @@ export function useLibrary() {
     // actions
     init,
     refresh,
+    patchMods,
     refreshLibraries,
     activateLibrary,
     createLibrary,

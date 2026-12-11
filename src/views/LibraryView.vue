@@ -40,6 +40,7 @@ const {
   mods,
   libraryMods,
   visibleMods,
+  patchMods,
   query,
   filter,
   sort,
@@ -1075,10 +1076,13 @@ async function verifyMods(targets: ModEntry[], scope?: string) {
 
   let newerCount = 0;
   const failed: string[] = [];
+  // 校验过的文件：收尾时只重读这几个包所在的版本组，不整库重扫
+  const touched: string[] = [];
   try {
     for (const mod of list) {
       const name = displayTitle(mod);
       hud.mark(mod.fileName, name);
+      touched.push(mod.fileName);
       try {
         const rep = await api.modVerify(mod.fileName, activeLibrary.value?.id);
         const bits: string[] = [
@@ -1128,8 +1132,17 @@ async function verifyMods(targets: ModEntry[], scope?: string) {
   } finally {
     hud.end();
     verifying.value = verifying.value.filter((f) => !list.some((m) => m.fileName === f));
-    // 标题 / 标签 / sha1 / 多版本都可能变了，重扫一次让列表跟上
-    await refresh();
+    // 标题 / 标签 / sha1 / 多版本都可能变了 —— 但变的只有刚才这几个包，按文件重读
+    // 它们所在的版本组就够了（更新时旧版会改名成 `_vN`，同组一起换）。
+    // 整库重扫一次要遍历几千个包、读一遍扫描缓存，对「校验一个 MOD」是白跑。
+    if (touched.length) {
+      try {
+        patchMods(await api.refreshMods(touched, activeLibrary.value?.id));
+      } catch {
+        // 局部刷新失败就退回整库扫：宁可慢一次，也别让列表停在旧标题上
+        await refresh();
+      }
+    }
   }
 
   if (many) {

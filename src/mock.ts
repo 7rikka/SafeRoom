@@ -1052,6 +1052,18 @@ export const mockApi = {
     return scanResult(libraryId);
   },
 
+  /**
+   * 演示模式：本地文件不会真的变，直接把库里同基名的条目原样交回去。
+   * 真实路径下这一步会重读这几个包的 meta.json 与目录树。
+   */
+  async refreshMods(files: string[]): Promise<ModEntry[]> {
+    await delay(80);
+    const bases = new Set(files.map((f) => vpkVersionBase(f)));
+    return Object.values(modsByLibrary)
+      .flat()
+      .filter((m) => bases.has(vpkVersionBase(m.fileName)));
+  },
+
   /** 演示模式的多版本选择：只记下文件名，同组的条目一起更新（真实路径写 versions.json） */
   async versionPick(fileName: string): Promise<string> {
     await delay(60);

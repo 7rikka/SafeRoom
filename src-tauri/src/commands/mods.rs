@@ -151,6 +151,53 @@ pub(crate) fn scan_library(ctx: &LibraryContext) -> (Vec<ModEntry>, Vec<String>)
     result
 }
 
+/// 只刷新这几个文件所在的版本组（校验 / 更新后调用）。
+///
+/// 整库重扫一次要 `read_dir` 几千个包、再读几 MB 扫描缓存；而一次校验只动一两个
+/// 文件（更新时还会多出 `_vN`）。返回的条目由前端按 `fileName` 就地替换，列表其余
+/// 行的对象引用不变 —— 滚动位置和已经加载的缩略图都不白费。
+#[tauri::command]
+pub async fn mods_refresh(
+    state: State<'_, AppState>,
+    library_id: Option<String>,
+    files: Vec<String>,
+) -> AppResult<Vec<ModEntry>> {
+    let settings = state.settings()?;
+    tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<ModEntry>> {
+        let ctx = libraries::open(&settings, library_id.as_deref())?;
+        let mut cache = addons::ScanCache::load(&ctx.mods_dir);
+        let mut entries = addons::refresh_groups(&ctx.mods_dir, ctx.source(), &mut cache, &files);
+        if entries.is_empty() {
+            return Ok(entries);
+        }
+        logs::info(
+            "scan",
+            format!(
+                "局部刷新：{} 个文件 → {} 条（含同版本组）",
+                files.len(),
+                entries.len()
+            ),
+        );
+        // 加载顺序：更新出来的 `_vN` 得补一条，否则界面上那一列是空的
+        let mut order = ctx.order_store();
+        if order.reconcile(&addons::file_names(&ctx.mods_dir)) {
+            let _ = order.save();
+        }
+        order.apply(&mut entries);
+        // 合集归属：校验不改合集，但新出来的文件要和原来那份归在一起
+        let groups = groups::GroupStore::load(&ctx.mods_dir).snapshot();
+        for entry in entries.iter_mut() {
+            entry.group_id = groups.group_of(&entry.file_name).map(|s| s.to_string());
+        }
+        if let Err(e) = cache.save() {
+            logs::warn("scan", format!("写扫描缓存失败：{e}"));
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("刷新任务异常: {e}")))?
+}
+
 /// 清掉库里残留的下载半成品（`*.part`），正在下载/暂停续传的不动。
 #[tauri::command]
 pub async fn cleanup_parts(

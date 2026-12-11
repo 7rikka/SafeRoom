@@ -816,6 +816,17 @@ export const api = {
     ),
 
   /**
+   * 只重读这几个文件所在的版本组（校验 / 更新后用）。
+   *
+   * 不去整库扫：校验只动一两个包，整库那趟是几千次 `read_dir` 加一遍扫描缓存。
+   * 返回的条目由调用方按 `fileName` 就地替换，同组的旧行（改名成 `_vN` 的）一起换掉。
+   */
+  refreshMods: (files: string[], libraryId?: string | null) =>
+    call<ModEntry[]>("mods_refresh", { files, libraryId: libraryId ?? null }, () =>
+      mockApi.refreshMods(files),
+    ),
+
+  /**
    * 启用 / 禁用一批 MOD —— 自建库是真的装进游戏 / 从游戏里撤掉。
    *
    * 进度走 `mods://toggle` 事件（复制模式下这是几百 MB 的搬运）。

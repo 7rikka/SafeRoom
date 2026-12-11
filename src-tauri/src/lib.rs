@@ -542,6 +542,7 @@ pub fn run_with(initial: Option<String>) {
             commands::library_migrate_probe,
             commands::library_migrate,
             commands::mods_scan,
+            commands::mods_refresh,
             commands::cleanup_parts,
             commands::mod_set_enabled_many,
             commands::mod_thumb,

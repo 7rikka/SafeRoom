@@ -2054,6 +2054,16 @@ pub fn scan_with(
         store.retain_files(files.iter().map(|c| c.rel.as_str()));
     }
 
+    finalize_versions(addons_dir, &mut mods);
+
+    (mods, warnings)
+}
+
+/// 版本组的收尾：谁和谁算同一份、组内几份、启用并集、选中哪一份，最后排序。
+///
+/// 整库扫描和「只刷一个包」共用这一份逻辑：传进来的切片只要是**完整的组**，
+/// 算出来就和整库一致 —— 组内只引用同组的兄弟，跨组互不影响。
+fn finalize_versions(addons_dir: &Path, mods: &mut [ModEntry]) {
     // 同一基名下有几个**不同文件名** → 标成「多版本」。只比文件名不比哈希：算哈希
     // 要读整份文件，扫描阶段（几百毫秒）承担不起。
     //
@@ -2062,7 +2072,7 @@ pub fn scan_with(
     // 不是两个版本，数成两个会让「多版本」标签凭空出现、详情里还列不出来。
     let mut names: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
-    for entry in &mods {
+    for entry in mods.iter() {
         let file = entry
             .file_name
             .rsplit(['/', '\\'])
@@ -2150,8 +2160,48 @@ pub fn scan_with(
             .cmp(&a.enabled)
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
+}
 
-    (mods, warnings)
+/// 只重算这些文件所在的版本组，别的行不动。
+///
+/// 「校验 / 更新一个包」之后用它代替整库重扫：校验只会改动这一两个文件（更新时
+/// 还会多出 `_vN`），把整组重算一遍就够了。组是闭包的 —— 同基名的兄弟一起算，
+/// 所以「多版本份数」「启用并集」「选中哪一份」与整库扫描的结果一致。
+pub fn refresh_groups(
+    addons_dir: &Path,
+    list: &dyn EnabledSource,
+    cache: &mut ScanCache,
+    files: &[String],
+) -> Vec<ModEntry> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let bases: std::collections::HashSet<String> =
+        files.iter().map(|f| version_base(f)).collect();
+    let mut mods: Vec<ModEntry> = scan_candidates(addons_dir)
+        .into_iter()
+        .filter(|c| bases.contains(&version_base(&c.rel)))
+        .map(|c| {
+            load_mod_cached(
+                &c.rel,
+                &c.abs,
+                addons_dir,
+                list,
+                cache,
+                c.siblings.as_deref(),
+            )
+        })
+        .collect();
+    finalize_versions(addons_dir, &mut mods);
+    mods
+}
+
+/// 全库文件名清单（只 `read_dir`，不 stat）—— 给「加载顺序对账」用。
+pub fn file_names(addons_dir: &Path) -> Vec<String> {
+    scan_candidates(addons_dir)
+        .into_iter()
+        .map(|c| c.rel)
+        .collect()
 }
 
 /// 读封面图，返回 data URI。
@@ -2464,6 +2514,47 @@ mod tests {
         assert!(mods
             .iter()
             .all(|m| m.active_version.as_deref() == Some("123_v1.vpk")));
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `refresh_groups` 只碰点名的那个组：校验一个包之后用它替代整库重扫，
+    /// 同一基名的兄弟（含更新时多出来的 `_vN`）要一起回来，别的组一个都不能带。
+    #[test]
+    fn refresh_groups_returns_whole_group_only() {
+        struct NoneEnabled;
+        impl EnabledSource for NoneEnabled {
+            fn is_enabled(&self, _rel_name: &str, _default: bool) -> bool {
+                false
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("l4d2_refresh_{}", now_millis()));
+        for (sub, name) in [
+            ("123", "123.vpk"),
+            ("123", "123_v1.vpk"),
+            ("456", "456.vpk"),
+        ] {
+            let mod_dir = dir.join(sub);
+            std::fs::create_dir_all(&mod_dir).unwrap();
+            std::fs::write(mod_dir.join(name), b"stub").unwrap();
+        }
+
+        let mut cache = ScanCache::load(&dir);
+        let mods = refresh_groups(&dir, &NoneEnabled, &mut cache, &["123/123.vpk".to_string()]);
+
+        let mut names: Vec<&str> = mods.iter().map(|m| m.file_name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["123/123.vpk", "123/123_v1.vpk"]);
+        assert!(mods.iter().all(|m| m.versions == 2), "组内份数要按整组算");
+        assert!(
+            !mods.iter().any(|m| m.file_name.starts_with("456/")),
+            "别的组不能被顺带刷进来"
+        );
+
+        // 点名一个不存在的文件：什么都不返回，别凭空造行
+        assert!(refresh_groups(&dir, &NoneEnabled, &mut cache, &["999.vpk".to_string()]).is_empty());
+        assert!(refresh_groups(&dir, &NoneEnabled, &mut cache, &[]).is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
     }
