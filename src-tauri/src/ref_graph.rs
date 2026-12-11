@@ -141,6 +141,14 @@ fn redundancy_candidate(key: &str, ext: &str) -> bool {
     !key.contains("addoninfo") && !key.contains("addonimage")
 }
 
+/// 判「冗余」= 类型上必须被引用才加载 + 包内没人引用 + 不是模型配套文件 + 不顶原版。
+///
+/// 最后一条是踩出来的：只换贴图的皮肤包里，VTF 顶掉原版同名文件，引用它的 VMT 留在
+/// 官方 pak01 里（我们只扫官方包的目录树，不解材质），于是出现「覆盖原版 + 冗余」同框。
+fn redundant_file(key: &str, ext: &str, companion: bool, referenced: bool, overrides: bool) -> bool {
+    !companion && !overrides && !referenced && redundancy_candidate(key, ext)
+}
+
 fn ext_of(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     match name.rsplit_once('.') {
@@ -504,16 +512,23 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         let key = crate::qc::normalize(&e.path);
         let ext = ext_of(&key);
         let is_companion = companions.contains(&key);
-        let is_redundant = !is_companion
-            && !referenced.contains(&key)
-            && redundancy_candidate(&key, ext);
-        if is_redundant {
-            redundant.push(e.path.clone());
-        }
         // 覆盖：这条路径原版就有。来源标签给界面解释「顶掉的是哪个包里的文件」
         let overrides_in = crate::vanilla::source_of(&e.path).map(str::to_string);
         if overrides_in.is_some() {
             overrides += 1;
+        }
+        // 顶掉原版文件的路径一定读得到：引用它的是原版 pak01 里的 VMT / 模型 / 脚本，
+        // 而官方包我们只扫目录树、不解材质，所以「包内没有入边」并不等于没人要。
+        // 少了这个前提，一套只换贴图的皮肤会同时显示「覆盖原版」和「冗余」，自相矛盾。
+        let is_redundant = redundant_file(
+            &key,
+            ext,
+            is_companion,
+            referenced.contains(&key),
+            overrides_in.is_some(),
+        );
+        if is_redundant {
+            redundant.push(e.path.clone());
         }
         files.push(RefFile {
             path: e.path.clone(),
@@ -587,5 +602,21 @@ mod tests {
         assert!(!redundancy_candidate("addoninfo.txt", "txt"));
     }
 
+    #[test]
+    fn redundancy_skips_overridden_paths() {
+        // 只换贴图的皮肤：贴图顶掉原版同名文件，包内没人引用它，但原版 VMT 会读它。
+        assert!(!redundant_file(
+            "materials/models/l4d2_survivors/mechanic/mechanic_bd_color.vtf",
+            "vtf",
+            false,
+            false,
+            true
+        ));
+        // 反例：同类型、包内没人引用、也不顶原版 —— 这才是真的装进去没人读
+        assert!(redundant_file("materials/models/xxx/unused.vtf", "vtf", false, false, false));
+        // 被引用、或是模型配套文件都不算
+        assert!(!redundant_file("materials/models/xxx/used.vtf", "vtf", false, true, false));
+        assert!(!redundant_file("materials/models/xxx/companion.vtf", "vtf", true, false, false));
+    }
 }
 

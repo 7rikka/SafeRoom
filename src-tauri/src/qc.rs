@@ -31,7 +31,8 @@ use crate::l4d2::vpk::VpkArchive;
 /// 7：冗余判定参考原版 pak01 音效脚本里的 `"wave"` 引用。
 /// 8：引用图带「覆盖原版」标记（官方 pak + 散装目录的路径索引）与每个文件的入边数；
 ///    修 VMT 解析（带引号的键）、补 `$lightwarptexture`。
-pub const VERSION: u32 = 8;
+/// 9：覆盖原版的文件不再算冗余（引用它的是官方包里的 VMT / 模型，我们不解官方包）。
+pub const VERSION: u32 = 9;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
