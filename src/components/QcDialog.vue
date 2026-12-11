@@ -198,6 +198,60 @@ const inEdges = computed(() => {
   return (props.report?.graph?.edges ?? []).filter((e) => e.to === key);
 });
 
+/**
+ * MDL → 同名 VVD / VTX / PHY / ANI 是按文件名隐式配对的。
+ * 后端已经有了 companion 边，这里把它们折成「同一套」，让 MDL 也不再是孤零零一行：
+ * MDL 标「主件」，其余标「配套」，点任意一个都能在右侧看到整套并互相跳过去。
+ */
+interface CompanionSet {
+  model: string;
+  members: string[];
+}
+const companionSets = computed(() => {
+  const byModel = new Map<string, CompanionSet>();
+  const byMember = new Map<string, CompanionSet>();
+  for (const e of props.report?.graph?.edges ?? []) {
+    if (e.kind !== "companion" || !e.resolved) continue;
+    let set = byModel.get(e.from);
+    if (!set) {
+      set = { model: e.from, members: [e.from] };
+      byModel.set(e.from, set);
+    }
+    if (!set.members.includes(e.to)) set.members.push(e.to);
+  }
+  for (const set of byModel.values()) {
+    set.members = [set.model, ...set.members.filter((m) => m !== set.model).sort()];
+    for (const m of set.members) byMember.set(m, set);
+  }
+  return { byModel, byMember };
+});
+
+const pathByKey = computed(() => {
+  const m = new Map<string, string>();
+  for (const f of props.report?.graph?.files ?? []) m.set(f.key, f.path);
+  return m;
+});
+
+function setForFile(f: QcRefFile | undefined): CompanionSet | null {
+  return f ? companionSets.value.byMember.get(f.key) ?? null : null;
+}
+function isModelHost(f: QcRefFile | undefined | null): boolean {
+  return !!f && setForFile(f)?.model === f.key;
+}
+function setTitle(f: QcRefFile | undefined): string {
+  const set = setForFile(f);
+  if (!set) return "";
+  const paths = set.members.map((k) => pathByKey.value.get(k) ?? k).join(" / ");
+  return `同一套（${set.members.length}）：${paths}`;
+}
+function selectByKey(key: string) {
+  const f = props.report?.graph?.files.find((x) => x.key === key);
+  if (f) selectFile(f);
+}
+const selectedSet = computed<CompanionSet | null>(
+  () => (selectedFile.value && setForFile(selectedFile.value)) ?? null,
+);
+
 const refKindText: Record<QcRefKind, string> = {
   vmtTexture: "材质贴图",
   mdlTexture: "模型贴图",
@@ -313,6 +367,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   · <b class="qc-redundant-text">{{ report.graph.redundant.length }} 个冗余</b>
                 </span>
                 <span class="qc-legend">
+                  <i class="qc-legend-dot model" />主件
                   <i class="qc-legend-dot companion" />配套
                   <i class="qc-legend-dot redundant" />冗余
                   <i class="qc-legend-dot missing" />目标缺失
@@ -327,15 +382,21 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     :class="{
                       folder: row.node.folder,
                       selected: !row.node.folder && row.node.path === selectedPath,
+                      'in-set': !!setForFile(row.node.file),
+                      'model-host': isModelHost(row.node.file),
                       companion: !!row.node.file?.companion,
                       redundant: !!row.node.file?.redundant,
                     }"
+                    :title="setForFile(row.node.file) ? `${row.node.path}\n${setTitle(row.node.file)}` : row.node.path"
                     :style="{ paddingLeft: `${8 + row.depth * 15}px` }"
                     @click="row.node.folder ? toggleFolder(row.node.path) : selectFile(row.node.file!)"
                   >
                     <span class="qc-tree-caret">{{ row.node.folder ? (expanded.has(row.node.path) ? "▾" : "▸") : "" }}</span>
-                    <span class="qc-tree-name" :title="row.node.path">{{ row.node.name }}</span>
-                    <span v-if="row.node.file?.companion" class="qc-tag companion" title="与模型同名配套，引擎按文件名配对读取">配套</span>
+                    <span class="qc-tree-name">{{ row.node.name }}</span>
+                    <span v-if="isModelHost(row.node.file)" class="qc-tag model" :title="setTitle(row.node.file)">
+                      主件 · {{ setForFile(row.node.file)?.members.length }}
+                    </span>
+                    <span v-else-if="row.node.file?.companion" class="qc-tag companion" :title="setTitle(row.node.file)">配套</span>
                     <span v-else-if="row.node.file?.redundant" class="qc-tag redundant" title="没有任何文件引用它">冗余</span>
                   </button>
                 </div>
@@ -347,12 +408,36 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <div class="qc-ref-badges">
                         <span class="qc-ref-badge">{{ categoryText[selectedFile.category] ?? selectedFile.category }}</span>
                         <span class="qc-ref-badge mono">{{ formatBytes(selectedFile.bytes) }}</span>
-                        <span v-if="selectedFile.companion" class="qc-ref-badge companion">配套文件</span>
+                        <span v-if="isModelHost(selectedFile)" class="qc-ref-badge model">模型主件</span>
+                        <span v-else-if="selectedFile.companion" class="qc-ref-badge companion">配套文件</span>
                         <span v-if="selectedFile.redundant" class="qc-ref-badge redundant">冗余</span>
                       </div>
-                      <p v-if="selectedFile.companion" class="qc-ref-note">
-                        配套文件按文件名和 MDL 配对（<code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>），内容里不写路径，所以看不到引用边。
+                      <p v-if="isModelHost(selectedFile)" class="qc-ref-note">
+                        模型主件：同名 <code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>
+                        按文件名配对，已列在下面「同一套文件」，点一个就能跳过去。
                       </p>
+                      <p v-else-if="selectedFile.companion" class="qc-ref-note">
+                        配套文件按文件名和 MDL 配对（<code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>），内容里不写路径，所以正文看不到引用边。
+                      </p>
+                    </div>
+
+                    <div v-if="selectedSet" class="qc-ref-group qc-set-group">
+                      <p class="qc-ref-title">同一套文件 <span class="mono">{{ selectedSet.members.length }}</span></p>
+                      <ul class="qc-ref-list">
+                        <li
+                          v-for="p in selectedSet.members"
+                          :key="p"
+                          class="qc-ref-item set-item"
+                          :class="{ current: p === selectedFile?.key }"
+                        >
+                          <span class="qc-ref-kind" :class="p === selectedSet.model ? 'model' : 'companion'">
+                            {{ p === selectedSet.model ? "主件" : "配套" }}
+                          </span>
+                          <button class="qc-ref-target qc-set-link mono" :title="pathByKey.get(p) ?? p" @click="selectByKey(p)">
+                            {{ pathByKey.get(p) ?? p }}
+                          </button>
+                        </li>
+                      </ul>
                     </div>
 
                     <div class="qc-ref-group">
@@ -378,7 +463,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <p v-else class="qc-ref-none">没有被任何文件引用。</p>
                     </div>
                   </template>
-                  <p v-else class="qc-ref-placeholder">点击左侧目录树里的文件，查看它引用了谁、又被谁引用。</p>
+                  <p v-else class="qc-ref-placeholder">点击左侧目录树里的文件，查看它引用了谁、又被谁引用；成套的 MDL 与配套文件会一起列出来。</p>
                 </div>
               </div>
             </template>
@@ -388,7 +473,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
           </div>
 
           <footer class="qc-foot">
-            <span class="qc-hint">目录树 + 四类引用关系 · 详细页签可逐个文件查引用</span>
+            <span class="qc-hint">目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记</span>
             <div class="qc-actions">
               <button class="btn btn-sm" :disabled="busy || loading" @click="emit('rerun')">
                 <Icon name="shield" :size="12" :class="{ spin: busy }" />
@@ -559,6 +644,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   margin-left: 6px;
 }
 
+.qc-legend-dot.model { background: var(--accent, var(--brand)); }
 .qc-legend-dot.companion { background: var(--info-text, var(--accent)); }
 .qc-legend-dot.redundant { background: var(--warn); }
 .qc-legend-dot.missing { background: var(--danger); }
@@ -591,6 +677,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   font-size: 11.5px;
   color: var(--text-2);
   white-space: nowrap;
+  /* 同一套文件用左侧色条连起来，不额外占横向空间 */
+  border-left: 2px solid transparent;
 }
 
 .qc-tree-row:hover {
@@ -605,6 +693,15 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-tree-row.selected {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+.qc-tree-row.in-set {
+  border-left-color: var(--info-line, var(--accent, var(--brand)));
+}
+
+.qc-tree-row.model-host {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .qc-tree-caret {
@@ -630,6 +727,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-tag.companion {
   color: var(--info-text, var(--accent));
+  background: var(--info-soft, var(--fill));
+}
+
+.qc-tag.model {
+  color: var(--accent, var(--brand));
   background: var(--info-soft, var(--fill));
 }
 
@@ -688,6 +790,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   border-color: var(--info-line, var(--border));
 }
 
+.qc-ref-badge.model {
+  color: var(--accent, var(--brand));
+  border-color: var(--info-line, var(--border));
+}
+
 .qc-ref-badge.redundant {
   color: var(--warn-text);
   background: var(--warn-soft);
@@ -707,6 +814,13 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-ref-group {
   margin-top: 14px;
+}
+
+.qc-set-group {
+  padding: 9px 10px;
+  border-radius: 7px;
+  background: var(--fill);
+  border: 1px solid var(--info-line, var(--border));
 }
 
 .qc-ref-title {
@@ -737,6 +851,23 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   font-size: 11px;
 }
 
+.qc-ref-item.set-item.current {
+  border-color: var(--info-line, var(--border));
+  background: var(--info-soft, var(--panel));
+}
+
+.qc-set-link {
+  border: 0;
+  padding: 0;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+}
+
+.qc-set-link:hover {
+  color: var(--accent, var(--brand));
+}
+
 .qc-ref-kind {
   flex: 0 0 auto;
   font-size: 9.5px;
@@ -748,6 +879,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-ref-kind.companion {
   color: var(--info-text, var(--accent));
+}
+
+.qc-ref-kind.model {
+  color: var(--accent, var(--brand));
 }
 
 .qc-ref-target {
