@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import Icon from "./Icon.vue";
-import type { QcRefFile, QcRefKind, QcReport } from "@/types";
+import type { QcIssue, QcRefFile, QcRefKind, QcReport } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
 /**
@@ -103,7 +103,27 @@ const stats = computed(() => {
   return out;
 });
 
-const issueCount = computed(() => props.report?.issues.length ?? 0);
+/**
+ * 冗余文件也按问题卡片列出来，和别的发现放在一起。
+ * 它不影响「能不能生效」，所以是 info 级；只把 graph.redundant 的路径铺进 samples，
+ * 卡片本身沿用已有的「一行一个 + 超高滚动」样式。
+ */
+const displayIssues = computed<QcIssue[]>(() => {
+  const list = [...(props.report?.issues ?? [])];
+  const redundant = props.report?.graph?.redundant ?? [];
+  if (redundant.length) {
+    list.push({
+      code: "redundant-files",
+      level: "info",
+      title: "冗余文件",
+      detail: `这些文件没有任何其他文件引用，装进去也不会被游戏读取（共 ${redundant.length} 个）。地图、战役清单、脚本入口和模型配套文件已排除；只是占空间，不影响生效。`,
+      count: redundant.length,
+      samples: redundant,
+    });
+  }
+  return list;
+});
+const issueCount = computed(() => displayIssues.value.length);
 
 /* ---------- 详细页签：目录树 + 引用关系 ---------- */
 
@@ -331,7 +351,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
               </p>
               <ul v-if="issueCount" class="qc-issues">
                 <li
-                  v-for="issue in report.issues"
+                  v-for="issue in displayIssues"
                   :key="issue.code"
                   class="qc-issue"
                   :class="`qc-${issue.level}`"
