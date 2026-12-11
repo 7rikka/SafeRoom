@@ -576,15 +576,18 @@ onMounted(() => {
 /**
  * 质检：判一个包装进 addons 之后到底会不会改变游戏。
  *
- * 三个入口共用这一个函数：工具栏（勾了跑勾中的、没勾跑整库）、行右键（跑这一批）、
+ * 三个入口共用这一个函数：工具栏（勾了跑勾中的、没勾跑整库）、行/合集右键（跑这一批）、
  * 详情面板里那个按钮（单条，报告直接摊在面板里，走另一条命令）。
  *
  * 判定只看包内路径——有没有一个文件落在游戏会读的目录里，以及那几个典型错误
  * （多套一层、目录名写错、资产直接扔包根…）。结论写进 MOD 自己的 `meta.json`，
  * 所以跑完要 `refresh()`：列表上的红标和「无效」筛选读的是扫描结果里那份。
  */
-async function qcMods(picked?: ModEntry[]) {
+async function qcMods(picked?: ModEntry[], scope?: string) {
   if (qcRunning.value) return;
+  // 合集右键带着「质检合集」进来：结论里点名是哪一批，否则一条「3 个 MOD 都能
+  // 正常生效」看不出刚才动的是合集还是整库
+  const prefix = scope ? `${scope}：` : "";
   const targets = picked?.length
     ? picked
     : selected.value.length
@@ -609,11 +612,11 @@ async function qcMods(picked?: ModEntry[]) {
     }
     const invalid = items.filter((item) => item.summary.verdict === "invalid");
     if (!invalid.length) {
-      toast.success(`${items.length} 个 MOD 质检完成，都能正常生效`);
+      toast.success(`${prefix}${items.length} 个 MOD 质检完成，都能正常生效`);
     } else {
       const names = invalid.slice(0, 3).map((i) => i.title).join("、");
       toast.info(
-        `${items.length} 个 MOD 质检完成，${invalid.length} 个装了不生效：${names}` +
+        `${prefix}${items.length} 个 MOD 质检完成，${invalid.length} 个装了不生效：${names}` +
           (invalid.length > 3 ? "…" : "") +
           "（可用「无效」筛选查看）",
       );
@@ -757,6 +760,16 @@ function openGroupMenu(group: ModGroup, event: MouseEvent) {
       icon: "shield",
       disabled: !members.length,
       action: () => void verifyMods(members, "校验合集"),
+    },
+    {
+      // 和「校验合集」成对：合集里混进一个装进去不生效的分包，整套看着就是坏的，
+      // 而校验只回答「本地文件和工坊对不对得上」，答不了「装了会不会生效」。
+      // 只读目录树，几十个分包也就几秒，值得一次跑完。
+      key: "g-qc",
+      label: members.length ? `质检合集（${members.length} 个）` : "质检合集",
+      icon: "shield",
+      disabled: !members.length || qcRunning.value,
+      action: () => void qcMods(members, "质检合集"),
     },
     {
       key: "g-list",
