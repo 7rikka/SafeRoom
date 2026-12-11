@@ -80,6 +80,19 @@ fn default_server_page_size() -> u32 {
     DEFAULT_SERVER_PAGE_SIZE
 }
 
+/// 批量操作（检查更新 / 质检 / 冲突检测）一次要处理多少个 MOD 以上，先弹窗问一句。
+///
+/// 20 是拿实感定的：勾十几二十个查更新是日常操作，每次都拦一下只会烦；
+/// 而整库那几千个点错一下就是几分钟（还会打几千次跨境请求、可能撞限流）。
+pub const DEFAULT_BULK_CONFIRM_THRESHOLD: u32 = 20;
+
+/// 手改配置时的上限：再大就等于「基本不问了」，没必要留个天文数字。
+pub const MAX_BULK_CONFIRM_THRESHOLD: u32 = 5000;
+
+fn default_bulk_confirm_threshold() -> u32 {
+    DEFAULT_BULK_CONFIRM_THRESHOLD
+}
+
 /// 内置的工坊浏览中转（Cloudflare Worker，源码在 `server-api/worker-query.js`）。
 ///
 /// 新装默认用它。直连 Steam 的 `IPublishedFileService/QueryFiles` 必须自备
@@ -509,6 +522,13 @@ pub struct Settings {
     /// 还容易撞上 Steam 的 429。关掉后只在右键「校验」时按单个 MOD 去拉。
     #[serde(default = "default_true")]
     pub auto_backfill_titles: bool,
+    /// 批量操作前确认的阈值：检查更新 / 质检 / 冲突检测一次要处理的 MOD **超过**
+    /// 这个数时，先弹窗问一句再开始；`0` 表示一律不问。
+    ///
+    /// 只在前端拦，后端照旧干活——这是个「手滑保护」，不是权限或配额，
+    /// 不值得让每条命令都跟着它判断一次。改完立刻生效，不用重启。
+    #[serde(default = "default_bulk_confirm_threshold")]
+    pub bulk_confirm_threshold: u32,
     /// 接收哪个频道的更新：`stable` / `beta`
     #[serde(default = "default_update_channel")]
     pub update_channel: String,
@@ -599,6 +619,7 @@ impl Default for Settings {
             page_motion_ms: DEFAULT_PAGE_MOTION_MS,
             page_motion_ease: DEFAULT_PAGE_MOTION_EASE.to_string(),
             auto_backfill_titles: true,
+            bulk_confirm_threshold: DEFAULT_BULK_CONFIRM_THRESHOLD,
             debug_shortcut: default_debug_shortcut(),
             update_channel: default_update_channel(),
             auto_check_update: true,

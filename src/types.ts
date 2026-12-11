@@ -420,6 +420,11 @@ export interface Settings {
   pageMotionEase: PageMotionEase;
   /** 启动后自动给缺标题/标签的工坊 MOD 补一遍工坊数据（几千条时会跑很久） */
   autoBackfillTitles: boolean;
+  /**
+   * 批量操作前确认的阈值：检查更新 / 质检 / 冲突检测要处理的 MOD **超过**这个数时
+   * 先弹窗问一句；`0` 表示一律不问。默认 20。
+   */
+  bulkConfirmThreshold: number;
   /** 打开 / 关闭日志窗口的快捷键，例如 `Ctrl+F12` */
   debugShortcut: string;
   /** 接收哪个频道的更新：stable / beta */

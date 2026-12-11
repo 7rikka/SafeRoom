@@ -722,6 +722,7 @@ export const api = {
     serverFilters?: ServerFilters;
     serverPageSize?: number;
     startView?: string;
+    bulkConfirmThreshold?: number;
   }) =>
     call<Settings>(
       "settings_set_ui",
@@ -733,6 +734,7 @@ export const api = {
         serverFilters: payload.serverFilters ?? null,
         serverPageSize: payload.serverPageSize ?? null,
         startView: payload.startView ?? null,
+        bulkConfirmThreshold: payload.bulkConfirmThreshold ?? null,
       },
       () => mockApi.setUiPrefs(payload),
     ),

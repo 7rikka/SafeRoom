@@ -19,6 +19,7 @@ import { useVerifyOne } from "@/composables/useVerifyOne";
 import { usePrefs } from "@/composables/usePrefs";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
+import { confirmBulk } from "@/composables/useBulkConfirm";
 import { promptText } from "@/composables/usePrompt";
 import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
@@ -150,6 +151,12 @@ async function checkConflicts() {
   }
   const picked = selected.value;
   if (picked.length > 0) {
+    const ok = await confirmBulk(
+      picked.length,
+      "冲突检测",
+      "只比对勾中的这些：按加载顺序，先加载的包先占住包内路径。",
+    );
+    if (!ok) return;
     await detectConflicts({ libraryId: lib.id, selected: picked });
     return;
   }
@@ -157,6 +164,12 @@ async function checkConflicts() {
     toast.info("这个库里没有已启用的 MOD");
     return;
   }
+  const ok = await confirmBulk(
+    enabledCount.value,
+    "冲突检测",
+    "整个库的已启用 MOD 都要读一遍包内路径，几千个包要几分钟。",
+  );
+  if (!ok) return;
   await detectConflicts({ libraryId: lib.id });
 }
 
@@ -661,6 +674,16 @@ async function qcMods(picked?: ModEntry[], scope?: string) {
       ? libraryMods.value.filter((m) => selected.value.includes(m.fileName))
       : null;
   const files = targets ? targets.map((m) => m.fileName) : null;
+  // 数量按「这轮真正要跑几个包」算：勾了就数勾中的，否则数整库的 vpk
+  const count = files
+    ? files.length
+    : libraryMods.value.filter((m) => m.fileName.toLowerCase().endsWith(".vpk")).length;
+  const ok = await confirmBulk(
+    count,
+    "质检",
+    files ? "只查勾中的这一批。" : "整库要逐个读 VPK 目录树，几千个包大约几分钟。",
+  );
+  if (!ok) return;
   qcRunning.value = true;
   qcProgress.value = null;
   try {
@@ -720,6 +743,17 @@ async function checkUpdates() {
     return;
   }
   const picked = pickedRows.length ? targets : null;
+  const count = picked
+    ? picked.length
+    : libraryMods.value.filter((m) => !!m.workshopId).length;
+  const ok = await confirmBulk(
+    count,
+    "检查更新",
+    picked
+      ? "只问勾中的这一批在工坊上有没有新版。"
+      : "整库每个工坊 MOD 都要问一次 Steam 接口，几千个要跑几分钟，也容易撞上限流。",
+  );
+  if (!ok) return;
   updatesScope.value = picked
     ? `选中的 ${targets.length} 个 MOD${localOnly ? `（跳过 ${localOnly} 个本地导入）` : ""}`
     : "整个库";

@@ -6,6 +6,7 @@ import { api, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import TagFilterPopover from "@/components/TagFilterPopover.vue";
 import { ask, askChoice } from "@/composables/useConfirm";
+import { confirmBulk } from "@/composables/useBulkConfirm";
 import { confirmMeteredDownload } from "@/composables/useMeteredGuard";
 import { promptText } from "@/composables/usePrompt";
 import { useApplyList } from "@/composables/useApplyList";
@@ -789,6 +790,12 @@ const { detect: detectConflicts, running: conflictsRunning } = useConflicts();
 async function checkListConflicts() {
   const list = selected.value;
   if (!list || !list.mods.length) return;
+  const ok = await confirmBulk(
+    list.mods.length,
+    "冲突检测",
+    `「${list.name}」里的 MOD 按清单顺序比对包内路径，清单越长要读的包越多。`,
+  );
+  if (!ok) return;
   await detectConflicts({
     libraryId: props.libraryId ?? activeId.value,
     listName: list.name,

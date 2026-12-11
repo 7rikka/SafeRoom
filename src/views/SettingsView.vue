@@ -146,6 +146,7 @@ const {
   setShowFps,
   autoBackfillTitles,
   setAutoBackfill,
+  bulkConfirmThreshold,
   installMode,
   setInstallMode,
   addonlistLock,
@@ -952,6 +953,19 @@ async function onToggleAutoBackfill(next: boolean) {
   } finally {
     savingAutoBackfill.value = false;
   }
+}
+
+/**
+ * 批量操作前确认的阈值：0 = 不询问，其余夹在 0～5000（和后端 clamp 一致）。
+ *
+ * 只存配置，不在这一页拦任何东西——真正判断「要不要弹」的地方是库页那三个
+ * 动作（检查更新 / 质检 / 冲突检测），它们各自知道自己要处理多少个。
+ */
+const BULK_CONFIRM_CHOICES = [0, 10, 20, 50, 100, 200];
+
+async function setBulkConfirmThreshold(n: number) {
+  if (n === bulkConfirmThreshold.value) return;
+  await saveUiPrefs({ bulkConfirmThreshold: n });
 }
 
 /**
@@ -2456,6 +2470,30 @@ async function onSyncToSteam() {
                 @update:model-value="onToggleAutoBackfill"
               />
             </div>
+          </div>
+          <div class="field">
+            <label class="label">批量操作前确认</label>
+            <div class="threads">
+              <button
+                v-for="n in BULK_CONFIRM_CHOICES"
+                :key="n"
+                class="thread-btn"
+                :class="{ active: bulkConfirmThreshold === n }"
+                :aria-pressed="bulkConfirmThreshold === n"
+                @click="setBulkConfirmThreshold(n)"
+              >
+                {{ n === 0 ? "不询问" : `${n} 个` }}
+              </button>
+            </div>
+            <p class="note">
+              「检查更新」「质检」「冲突检测」要处理的 MOD
+              <b>超过</b>这个数量时，先弹窗问一句再开始。默认 20：勾十几个查更新是日常
+              操作，每次都拦一下只会烦；而整库那几千个点错一下就是几分钟（还会连着打几千次
+              网络请求，容易撞 Steam 限流）。
+            </p>
+            <p class="note faint">
+              只影响这三个批量动作。单个 MOD 的启用、校验、删除都不问；选「不询问」就一律直接跑。
+            </p>
           </div>
         </div>
 

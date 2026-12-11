@@ -66,6 +66,7 @@ pub fn settings_set_ui(
     server_filters: Option<crate::settings::ServerFilters>,
     server_page_size: Option<u32>,
     start_view: Option<String>,
+    bulk_confirm_threshold: Option<u32>,
 ) -> AppResult<Settings> {
     state.mutate_settings(|s| {
         if let Some(lang) = &tag_lang {
@@ -105,6 +106,10 @@ pub fn settings_set_ui(
             if crate::settings::START_VIEWS.contains(&view) {
                 s.start_view = view.to_string();
             }
+        }
+        if let Some(n) = bulk_confirm_threshold {
+            // 0 = 不询问；其余夹到上限，手改成天文数字也不至于让界面算不清
+            s.bulk_confirm_threshold = n.min(crate::settings::MAX_BULK_CONFIRM_THRESHOLD);
         }
     })
 }

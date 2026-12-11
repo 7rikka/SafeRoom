@@ -126,6 +126,11 @@ const serverRegion = ref("asia");
 /** 服务器列表一页多少台；0 = 不分页。服务器页读这个值决定一次挂多少行 */
 const serverPageSize = ref(200);
 const startView = ref<string>("home");
+/**
+ * 批量操作前确认的阈值：勾中的 / 整库要处理的 MOD 超过这个数，先弹一次确认框。
+ * `0` = 不询问。默认 20，和后端 `DEFAULT_BULK_CONFIRM_THRESHOLD` 一致。
+ */
+const bulkConfirmThreshold = ref(20);
 /** 点主窗口关闭按钮的行为：tray = 收进托盘（默认），quit = 退出程序 */
 const closeBehavior = ref<CloseBehavior>("tray");
 
@@ -305,6 +310,7 @@ export function useLibrary() {
     serverRegion.value = next.serverRegion ?? "asia";
     serverPageSize.value = next.serverPageSize ?? 200;
     startView.value = next.startView ?? "home";
+    bulkConfirmThreshold.value = next.bulkConfirmThreshold ?? 20;
     closeBehavior.value = next.closeBehavior ?? "tray";
     // 后端可能回空串（老配置还没迁移），界面一律按匿名处理
     requestMode.value = next.requestMode || REQUEST_MODE_ANONYMOUS;
@@ -1849,6 +1855,7 @@ export function useLibrary() {
     serverFilters?: ServerFilters;
     serverPageSize?: number;
     startView?: string;
+    bulkConfirmThreshold?: number;
   }) {
     try {
       const saved = await api.setUiPrefs(patch);
@@ -1988,6 +1995,7 @@ export function useLibrary() {
     autoEnableAfterDownload,
     autoBackfillTitles,
     setAutoBackfill,
+    bulkConfirmThreshold,
     installMode,
     addonlistLock,
     serverViaProxy,

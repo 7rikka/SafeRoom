@@ -448,6 +448,7 @@ let settings: Settings = {
   pageMotionEase: "standard",
   debugShortcut: "Ctrl+F12",
   autoBackfillTitles: true,
+  bulkConfirmThreshold: 20,
   updateChannel: "stable",
   autoCheckUpdate: true,
   updateUrl: "",
@@ -2565,10 +2566,12 @@ export const mockApi = {
   async setUiPrefs(prefs: {
     tagLang?: "zh" | "en";
     tagSource?: "workshop" | "content";
+    modTextLang?: "zh" | "original";
     serverRegion?: string;
     serverFilters?: ServerFilters;
     serverPageSize?: number;
     startView?: string;
+    bulkConfirmThreshold?: number;
   }): Promise<Settings> {
     await delay(80);
     settings = { ...settings, ...prefs };
