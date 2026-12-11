@@ -34,6 +34,8 @@ pub struct VerifyReport {
     pub parse_error: Option<String>,
     /// 这次解包记录下来的包内路径数（写进 meta.json 的 `files`）
     pub file_count: usize,
+    /// 这次顺手算出来的质检结论（勾了「解析 vpk」才有；和 `mod_qc` 同一套判定）
+    pub qc: Option<crate::qc::QcSummary>,
     /// 封面这次有变化（缺的补下了，或和工坊那张不一样换掉了）
     pub cover_filled: bool,
     /// 补充说明（跳过版本检查、基线已记录、下载没下成 …）
@@ -195,6 +197,7 @@ pub async fn mod_verify(
             queued: false,
             parse_error: None,
             file_count: 0,
+            qc: None,
             cover_filled: false,
             note: None,
         };
@@ -462,6 +465,27 @@ pub async fn mod_verify(
                     report.file_count = files.len();
                     // 按文件路由：当前版本写顶层，旧版写它自己那条 `oldVersions`
                     folder.store_files(&file_name, files, entry.size_bytes, entry.modified_at);
+
+                    // 质检：判据就是刚读出来的这棵树，只多走一遍内存里的条目表，
+                    // 不额外读盘——开了包却不判「装进去会不会生效」，等于白开一次。
+                    // 判定逻辑与 `mod_qc` 完全同源（都是 `qc::inspect`），两处结论不会打架。
+                    let qc = crate::qc::inspect(
+                        vpk.entries
+                            .iter()
+                            .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
+                        addons::now_millis(),
+                    );
+                    report.qc = Some(qc.summary());
+                    folder.store_qc(&file_name, &qc, entry.size_bytes, entry.modified_at);
+                    if qc.invalid() {
+                        notes.push(format!(
+                            "质检判定装了不生效：{}",
+                            qc.issues
+                                .first()
+                                .map(|i| i.title.as_str())
+                                .unwrap_or("原因见详情里的质检")
+                        ));
+                    }
                     entry
                 }
                 Err(err) => {
@@ -470,6 +494,11 @@ pub async fn mod_verify(
                     report.parse_error = Some(err.to_string());
                     report.local_size = entry.size_bytes;
                     bar.step("files");
+                    // 打不开的包对游戏同样打不开：直接按 `invalid` 记下来，
+                    // 列表的红标和「无效」筛选立刻能看到（和 `mod_qc` 一条路）
+                    let qc = crate::qc::QcReport::broken(&err.to_string(), addons::now_millis());
+                    report.qc = Some(qc.summary());
+                    folder.store_qc(&file_name, &qc, entry.size_bytes, entry.modified_at);
                     notes.push(format!("解包失败：{err}"));
                     entry
                 }
@@ -537,7 +566,7 @@ pub async fn mod_verify(
         logs::info(
             "mods",
             format!(
-                "校验 {file_name}：sha1 {}，{}",
+                "校验 {file_name}：sha1 {}，{}，质检 {}",
                 report
                     .sha1
                     .as_deref()
@@ -553,7 +582,12 @@ pub async fn mod_verify(
                     "已是最新"
                 } else {
                     "无版本信息"
-                }
+                },
+                report
+                    .qc
+                    .as_ref()
+                    .map(|q| q.verdict.as_str())
+                    .unwrap_or("未跑")
             ),
         );
         report.note = if notes.is_empty() {
@@ -578,6 +612,13 @@ pub async fn mod_verify(
         }
         if report.file_count > 0 {
             bits.push(format!("包内 {} 个路径", report.file_count));
+        }
+        // 质检结论只在「有问题」时才占一行：正常的那句说了也没人看，
+        // 而「装了不生效」必须当场讲，不然用户还以为这趟校验把它修好了
+        match report.qc.as_ref().map(|q| q.verdict.as_str()) {
+            Some("invalid") => bits.push("装了不生效".into()),
+            Some("warn") => bits.push("能用但有毛病".into()),
+            _ => {}
         }
         if report.cover_filled {
             bits.push("换了封面".into());

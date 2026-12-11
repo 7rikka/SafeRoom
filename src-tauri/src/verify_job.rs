@@ -65,7 +65,7 @@ pub struct VerifySteps {
     pub version: bool,
     /// ④ 同步封面
     pub cover: bool,
-    /// ⑤ 解析 vpk、记录包内路径、算内容标签
+    /// ⑤ 解析 vpk、记录包内路径、算内容标签与质检
     pub paths: bool,
     /// ⑥ 重算 sha1
     pub sha1: bool,
@@ -106,7 +106,7 @@ impl VerifySteps {
             bits.push("封面");
         }
         if self.paths {
-            bits.push("包内路径");
+            bits.push("包内路径+质检");
         }
         if self.sha1 {
             bits.push("sha1");
@@ -137,6 +137,8 @@ pub struct VerifyJobState {
     pub newer: usize,
     /// 补下封面的条数
     pub covers: usize,
+    /// 质检判定「装了不生效」的条数（勾了「解析 vpk」才有）
+    pub invalid: usize,
     pub failed: usize,
     /// 失败明细（`标题：原因`），最多 `MAX_ERRORS` 条
     pub errors: Vec<String>,
@@ -167,6 +169,7 @@ impl Default for VerifyJobState {
             ok: 0,
             newer: 0,
             covers: 0,
+            invalid: 0,
             failed: 0,
             errors: Vec::new(),
             started_at: 0,
@@ -500,9 +503,15 @@ async fn lane(
         .await;
 
         // 先把结果拆成几个 bool，再交给状态锁：`VerifyReport` 不能跨进闭包再跨出来
-        let (good, newer_hit, cover_hit, err_text) = match result {
-            Ok(rep) => (true, rep.newer, rep.cover_filled, None),
-            Err(err) => (false, false, false, Some(format!("{title}：{err}"))),
+        let (good, newer_hit, cover_hit, invalid_hit, err_text) = match result {
+            Ok(rep) => (
+                true,
+                rep.newer,
+                rep.cover_filled,
+                rep.qc.as_ref().is_some_and(|q| q.verdict == "invalid"),
+                None,
+            ),
+            Err(err) => (false, false, false, false, Some(format!("{title}：{err}"))),
         };
         let stopping = cancel.load(Ordering::SeqCst);
         job(&app).update(&app, |st| {
@@ -518,6 +527,11 @@ async fn lane(
             }
             if cover_hit {
                 st.covers += 1;
+            }
+            // 「装了不生效」是这一趟最该被看见的结论：几千个 MOD 跑完，
+            // 用户要的是「哪几个白装了」，不是「都跑过了」
+            if invalid_hit {
+                st.invalid += 1;
             }
             if let Some(text) = err_text {
                 if st.errors.len() < MAX_ERRORS {

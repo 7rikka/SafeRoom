@@ -1341,6 +1341,7 @@ export const mockApi = {
       ok: 12,
       newer: 2,
       covers: 3,
+      invalid: 1,
       failed: 0,
       errors: [],
       startedAt: now - 42_000,

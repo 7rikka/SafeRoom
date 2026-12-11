@@ -519,6 +519,8 @@ export interface VerifyReport {
   parseError: string | null;
   /** 这次解包记录下来的包内路径数 */
   fileCount: number;
+  /** 顺手算出来的质检结论（勾了「解析 vpk」才有，缺省视为没跑） */
+  qc?: QcSummary | null;
   /** 封面这次有变化：缺的补下了，或和工坊那张不一样换掉了 */
   coverFilled: boolean;
   /** 补充说明（跳过版本检查、基线已记录、下载没下成…） */
@@ -641,7 +643,7 @@ export interface VerifySteps {
   version: boolean;
   /** 补封面（地址变过才真下） */
   cover: boolean;
-  /** 解析 vpk、记录包内路径、算内容标签 */
+  /** 解析 vpk、记录包内路径、算内容标签与质检 */
   paths: boolean;
   /** 重算 sha1 并和上次比 */
   sha1: boolean;
@@ -771,6 +773,8 @@ export interface VerifyJobState {
   newer: number;
   /** 补下封面的条数 */
   covers: number;
+  /** 质检判「装了不生效」的条数（勾了「解析 vpk」才有） */
+  invalid: number;
   failed: number;
   /** 失败明细（`标题：原因`），最多 20 条 */
   errors: string[];

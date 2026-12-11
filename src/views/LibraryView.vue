@@ -1006,6 +1006,9 @@ async function verifyMods(targets: ModEntry[], scope?: string) {
           rep.sha1 ? `sha1 ${rep.sha1.slice(0, 10)}…` : "sha1 算不出来",
         ];
         if (rep.fileCount) bits.push(`包内 ${rep.fileCount} 个路径`);
+        // 质检和解析包是同一趟（同一棵树），结论就摆在这里，不用再点一次「质检」
+        if (rep.qc?.verdict === "invalid") bits.push("装了不生效");
+        else if (rep.qc?.verdict === "warn") bits.push("能用但有毛病");
         if (rep.contentChanged) bits.push("本地内容有变化");
         // updated 和 newer 分开看：前者是「新版已经落盘、后面的结果都是新版的」，
         // 后者只是「工坊上有更新的」，下载可能是失败或没等到

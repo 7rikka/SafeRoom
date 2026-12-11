@@ -1066,6 +1066,9 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             发现新版 <strong class="warn">{{ verifyVisible.newer }}</strong>
           </span>
           <span v-if="verifyVisible.covers">补封面 <strong>{{ verifyVisible.covers }}</strong></span>
+          <span v-if="verifyVisible.invalid">
+            装了不生效 <strong class="danger">{{ verifyVisible.invalid }}</strong>
+          </span>
           <span v-if="verifyVisible.failed">
             失败 <strong class="danger">{{ verifyVisible.failed }}</strong>
           </span>

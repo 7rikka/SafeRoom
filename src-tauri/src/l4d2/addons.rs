@@ -327,6 +327,28 @@ impl FolderMeta {
         self.content_tags_mtime = Some(mtime);
     }
 
+    /// 记下某个文件的质检结论（同样按文件路由：当前版写顶层，旧版写它那条）。
+    ///
+    /// 校验那趟本来就开着 vpk，质检只多走一遍内存里的条目表，索性一起算掉，
+    /// 省得用户回头再点一次「质检」把同一个包重读一遍。
+    pub fn store_qc(
+        &mut self,
+        file_name: &str,
+        report: &crate::qc::QcReport,
+        size: u64,
+        mtime: u64,
+    ) {
+        if let Some(facts) = self.old_version_mut(file_name) {
+            facts.size = Some(size);
+            facts.mtime = Some(mtime);
+            facts.qc = Some(report.clone());
+            return;
+        }
+        self.qc = Some(report.clone());
+        self.qc_size = Some(size);
+        self.qc_mtime = Some(mtime);
+    }
+
     /// 把顶层这套「当前版本的事实」抄一份给刚改名出来的旧版。
     ///
     /// 更新 MOD 时旧文件只是改名（`<id>.vpk` → `<id>_v1.vpk`），内容一字未动，
@@ -1320,15 +1342,7 @@ pub fn store_qc(
         .unwrap_or_default()
         .to_string();
     let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
-    if let Some(facts) = meta.old_version_mut(&name) {
-        facts.size = Some(size);
-        facts.mtime = Some(mtime);
-        facts.qc = Some(report.clone());
-    } else {
-        meta.qc = Some(report.clone());
-        meta.qc_size = Some(size);
-        meta.qc_mtime = Some(mtime);
-    }
+    meta.store_qc(&name, report, size, mtime);
     match write_folder_meta(vpk_path, &meta) {
         Ok(()) => true,
         Err(err) => {
