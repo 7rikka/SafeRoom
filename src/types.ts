@@ -54,6 +54,8 @@ export interface QcCounts {
   foreign: number;
   /** 冗余文件：被引用才加载、但没有任何文件指向它 */
   redundant: number;
+  /** 覆盖原版同名路径的文件数（装了会顶掉官方文件） */
+  overrides: number;
   bytes: number;
 }
 
@@ -79,6 +81,12 @@ export interface QcRefFile {
   companion: boolean;
   /** 没有任何入边、又不是入口的冗余文件 */
   redundant: boolean;
+  /** 覆盖了原版同名路径（装了会顶掉官方文件） */
+  overrides: boolean;
+  /** 覆盖来源，例如 `pak01 · update` / `散装 · sound`；没覆盖是 null */
+  overridesIn: string | null;
+  /** 被多少个文件引用（入边数，含原版脚本点名的那些） */
+  referenced: number;
 }
 
 /** 引用图：目录树 + 引用边 + 冗余清单 */
@@ -86,6 +94,8 @@ export interface QcRefGraph {
   files: QcRefFile[];
   edges: QcRefEdge[];
   redundant: string[];
+  /** 覆盖原版路径的文件数 */
+  overrides: number;
   scanned: number;
   truncated: boolean;
 }

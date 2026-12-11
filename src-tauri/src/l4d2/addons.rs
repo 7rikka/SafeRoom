@@ -373,7 +373,8 @@ impl FolderMeta {
             .filter(|t: &Vec<String>| !t.is_empty());
         let qc = stamp_ok(self.qc_size, self.qc_mtime)
             .then(|| self.qc.clone())
-            .flatten();
+            .flatten()
+            .filter(|report| report.is_current());
         // 包内清单和文件数是校验那趟跟 sha1 一起写的，同样按 sha1 的基线判断
         let verified = stamp_ok(self.sha1_size, self.sha1_mtime);
         let facts = FileFacts {
@@ -1624,19 +1625,23 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         } else {
             old.and_then(|facts| facts.analysis.clone())
         };
-        // 质检结论同理：基线对得上才敢用，否则等用户点「质检」重算。
+        // 质检结论同理：基线对得上、规则版本也是当前的才敢用，否则等用户点「质检」重算。
         // 界面上没有「上次质检时间」以外的信息，所以这条不会显示成假结论。
         entry.qc = if current {
             match (&meta.qc, meta.qc_size, meta.qc_mtime) {
                 (Some(report), Some(size), Some(mtime))
-                    if size == entry.size_bytes && mtime == entry.modified_at =>
+                    if size == entry.size_bytes
+                        && mtime == entry.modified_at
+                        && report.is_current() =>
                 {
                     Some(report.summary())
                 }
                 _ => None,
             }
         } else {
-            old.and_then(|facts| facts.qc.as_ref().map(crate::qc::QcReport::summary))
+            old.and_then(|facts| facts.qc.as_ref())
+                .filter(|report| report.is_current())
+                .map(crate::qc::QcReport::summary)
         };
     }
 

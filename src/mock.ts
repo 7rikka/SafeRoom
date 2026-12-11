@@ -119,23 +119,40 @@ function mockQcGraph(): NonNullable<QcReport["graph"]> {
     ["scripts/unused_old_weapon.txt", 1200, "live", false, true],
     ["materials/vgui/orphan.vtf", 4000, "live", false, true],
   ] as const;
+  const edges = [
+    { from: "models/v_models/v_rifle.mdl", to: "materials/v_models/v_rifle.vmt", kind: "mdlTexture", resolved: true },
+    { from: "models/v_models/v_rifle.mdl", to: "models/v_models/v_rifle.vvd", kind: "companion", resolved: true },
+    { from: "models/v_models/v_rifle.mdl", to: "models/v_models/v_rifle.dx90.vtx", kind: "companion", resolved: true },
+    { from: "materials/v_models/v_rifle.vmt", to: "materials/v_models/v_rifle.vtf", kind: "vmtTexture", resolved: true },
+    { from: "scripts/weapon_rifle.txt", to: "models/v_models/v_rifle.mdl", kind: "scriptPath", resolved: true },
+  ] as const;
+  /** 入边数：右侧面板和「引用」标签都读它 */
+  const refs = new Map<string, number>();
+  for (const e of edges) refs.set(e.to, (refs.get(e.to) ?? 0) + 1);
+  /** 演示「覆盖原版」：这几个是原版就有的同名文件，装进去等于换皮 */
+  const vanilla: Record<string, string> = {
+    "models/v_models/v_rifle.mdl": "pak01 · update",
+    "models/v_models/v_rifle.vvd": "pak01 · update",
+    "models/v_models/v_rifle.dx90.vtx": "pak01 · update",
+    "materials/v_models/v_rifle.vmt": "pak01 · update",
+    "materials/v_models/v_rifle.vtf": "pak01 · update",
+  };
+  const mapped = files.map(([path, bytes, category, companion, redundant]) => ({
+    path,
+    key: path.toLowerCase(),
+    bytes,
+    category,
+    companion,
+    redundant,
+    overrides: path in vanilla,
+    overridesIn: vanilla[path] ?? null,
+    referenced: refs.get(path.toLowerCase()) ?? 0,
+  }));
   return {
-    files: files.map(([path, bytes, category, companion, redundant]) => ({
-      path,
-      key: path.toLowerCase(),
-      bytes,
-      category,
-      companion,
-      redundant,
-    })),
-    edges: [
-      { from: "models/v_models/v_rifle.mdl", to: "materials/v_models/v_rifle.vmt", kind: "mdlTexture", resolved: true },
-      { from: "models/v_models/v_rifle.mdl", to: "models/v_models/v_rifle.vvd", kind: "companion", resolved: true },
-      { from: "models/v_models/v_rifle.mdl", to: "models/v_models/v_rifle.dx90.vtx", kind: "companion", resolved: true },
-      { from: "materials/v_models/v_rifle.vmt", to: "materials/v_models/v_rifle.vtf", kind: "vmtTexture", resolved: true },
-      { from: "scripts/weapon_rifle.txt", to: "models/v_models/v_rifle.mdl", kind: "scriptPath", resolved: true },
-    ],
+    files: mapped,
+    edges: [...edges],
     redundant: ["scripts/unused_old_weapon.txt", "materials/vgui/orphan.vtf"],
+    overrides: mapped.filter((f) => f.overrides).length,
     scanned: files.length,
     truncated: false,
   };
@@ -155,6 +172,7 @@ function mockQcReport(invalid: boolean): QcReport {
     modelRefs: 0,
     foreign: 0,
     redundant: invalid ? 0 : 7,
+    overrides: invalid ? 0 : 5,
     bytes: invalid ? 4096 : 48_000_000,
   };
   const issues = invalid

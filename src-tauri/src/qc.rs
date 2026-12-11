@@ -28,7 +28,10 @@ use crate::l4d2::vpk::VpkArchive;
 ///    并单列一条说明；只有没有任何模型引用的才算真写错。
 /// 6：报告带引用图（VMT→VTF / MDL→VMT / 脚本→资源 / RES→图片 + 配套文件），
 ///    并标出「没有任何入边」的冗余文件。
-pub const VERSION: u32 = 7;
+/// 7：冗余判定参考原版 pak01 音效脚本里的 `"wave"` 引用。
+/// 8：引用图带「覆盖原版」标记（官方 pak + 散装目录的路径索引）与每个文件的入边数；
+///    修 VMT 解析（带引号的键）、补 `$lightwarptexture`。
+pub const VERSION: u32 = 8;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -153,6 +156,8 @@ pub struct QcCounts {
     pub foreign: usize,
     /// 冗余文件：属于「被引用才加载」的资源，但没有任何文件指向它
     pub redundant: usize,
+    /// 覆盖原版同名路径的文件数（装了会顶掉官方文件）
+    pub overrides: usize,
     /// 解包后的总字节数
     pub bytes: u64,
 }
@@ -225,6 +230,12 @@ impl QcReport {
     /// 「无效」= 装了不会生效。界面上的红标和筛选项都只看这一个值。
     pub fn invalid(&self) -> bool {
         self.verdict == "invalid"
+    }
+
+    /// 规则版本还对不对得上。对不上就当没质检过——旧规则算出来的「冗余 / 覆盖」
+    /// 可能是错的，宁可让用户重跑一次，也不能把旧结论当新事实显示。
+    pub fn is_current(&self) -> bool {
+        self.version == VERSION
     }
 
     pub fn summary(&self) -> QcSummary {
@@ -440,6 +451,7 @@ where
 {
     let mut counts = QcCounts::default();
     counts.redundant = graph.redundant.len();
+    counts.overrides = graph.overrides;
     /// 路径按「类别」收集，一条问题字段里直接取对应那一类的全部路径
     fn sample_key(kind: Kind) -> &'static str {
         match kind {

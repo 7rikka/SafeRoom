@@ -384,9 +384,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                 <span>
                   共 {{ report.graph.files.length }} 个文件
                   · {{ report.graph.edges.length }} 条引用
+                  · <b class="qc-overrides-text">{{ report.graph.overrides }} 个覆盖原版</b>
                   · <b class="qc-redundant-text">{{ report.graph.redundant.length }} 个冗余</b>
                 </span>
                 <span class="qc-legend">
+                  <i class="qc-legend-dot overrides" />覆盖
+                  <i class="qc-legend-dot referenced" />引用
                   <i class="qc-legend-dot model" />主件
                   <i class="qc-legend-dot companion" />配套
                   <i class="qc-legend-dot redundant" />冗余
@@ -413,11 +416,27 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   >
                     <span class="qc-tree-caret">{{ row.node.folder ? (expanded.has(row.node.path) ? "▾" : "▸") : "" }}</span>
                     <span class="qc-tree-name">{{ row.node.name }}</span>
-                    <span v-if="isModelHost(row.node.file)" class="qc-tag model" :title="setTitle(row.node.file)">
-                      主件 · {{ setForFile(row.node.file)?.members.length }}
+                    <span class="qc-tags">
+                      <span
+                        v-if="row.node.file?.overrides"
+                        class="qc-tag overrides"
+                        :title="`覆盖原版：${row.node.file.overridesIn ?? '原版'}`"
+                      >
+                        覆盖
+                      </span>
+                      <span
+                        v-if="row.node.file && row.node.file.referenced > 0 && !row.node.file.companion"
+                        class="qc-tag referenced"
+                        :title="`被 ${row.node.file.referenced} 个文件引用`"
+                      >
+                        引用
+                      </span>
+                      <span v-if="isModelHost(row.node.file)" class="qc-tag model" :title="setTitle(row.node.file)">
+                        主件 · {{ setForFile(row.node.file)?.members.length }}
+                      </span>
+                      <span v-else-if="row.node.file?.companion" class="qc-tag companion" :title="setTitle(row.node.file)">配套</span>
+                      <span v-if="row.node.file?.redundant" class="qc-tag redundant" title="没有任何文件引用它">冗余</span>
                     </span>
-                    <span v-else-if="row.node.file?.companion" class="qc-tag companion" :title="setTitle(row.node.file)">配套</span>
-                    <span v-else-if="row.node.file?.redundant" class="qc-tag redundant" title="没有任何文件引用它">冗余</span>
                   </button>
                 </div>
 
@@ -428,15 +447,24 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <div class="qc-ref-badges">
                         <span class="qc-ref-badge">{{ categoryText[selectedFile.category] ?? selectedFile.category }}</span>
                         <span class="qc-ref-badge mono">{{ formatBytes(selectedFile.bytes) }}</span>
+                        <span v-if="selectedFile.overrides" class="qc-ref-badge overrides">覆盖原版</span>
+                        <span v-if="selectedFile.referenced > 0" class="qc-ref-badge referenced">
+                          被引用 {{ selectedFile.referenced }}
+                        </span>
                         <span v-if="isModelHost(selectedFile)" class="qc-ref-badge model">模型主件</span>
                         <span v-else-if="selectedFile.companion" class="qc-ref-badge companion">配套文件</span>
                         <span v-if="selectedFile.redundant" class="qc-ref-badge redundant">冗余</span>
                       </div>
+                      <p v-if="selectedFile.overrides" class="qc-ref-note qc-ref-note-ok">
+                        <b>覆盖原版：</b>官方游戏里本来就有 <code>{{ selectedFile.path }}</code>
+                        （{{ selectedFile.overridesIn ?? "原版" }}）。装进 addons 后这一份会顶掉官方文件，
+                        游戏读的是它；想让原版效果回来，就别装这个包、或把这条从包里删掉。
+                      </p>
                       <p v-if="isModelHost(selectedFile)" class="qc-ref-note">
                         模型主件：同名 <code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>
                         按文件名配对，已列在下面「同一套文件」，点一个就能跳过去。
                       </p>
-                      <p v-else-if="selectedFile.companion" class="qc-ref-note">
+                      <p v-if="selectedFile.companion" class="qc-ref-note">
                         配套文件按文件名和 MDL 配对（<code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>），内容里不写路径，所以正文看不到引用边。
                       </p>
                     </div>
@@ -651,6 +679,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--warn-text);
 }
 
+.qc-overrides-text {
+  color: var(--ok-text);
+}
+
 .qc-legend {
   display: inline-flex;
   align-items: center;
@@ -668,6 +700,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-legend-dot.model { background: var(--accent, var(--brand)); }
 .qc-legend-dot.companion { background: var(--info-text, var(--accent)); }
+.qc-legend-dot.overrides { background: var(--ok); }
+.qc-legend-dot.referenced { background: var(--text-3); }
 .qc-legend-dot.redundant { background: var(--warn); }
 .qc-legend-dot.missing { background: var(--danger); }
 
@@ -738,13 +772,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   min-width: 0;
 }
 
-.qc-tag {
+/* 一行里可能同时有「覆盖 / 引用 / 主件 / 冗余」几个标签，靠容器把它们推到右边 */
+.qc-tags {
   flex: 0 0 auto;
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.qc-tag {
+  flex: 0 0 auto;
   font-size: 9px;
   line-height: 14px;
   padding: 0 4px;
   border-radius: 3px;
+  white-space: nowrap;
 }
 
 .qc-tag.companion {
@@ -755,6 +798,16 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-tag.model {
   color: var(--accent, var(--brand));
   background: var(--info-soft, var(--fill));
+}
+
+.qc-tag.overrides {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+}
+
+.qc-tag.referenced {
+  color: var(--text-2);
+  background: var(--hover-strong, var(--fill));
 }
 
 .qc-tag.redundant {
@@ -821,6 +874,24 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--warn-text);
   background: var(--warn-soft);
   border-color: var(--warn-line);
+}
+
+.qc-ref-badge.overrides {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: var(--ok-line);
+}
+
+.qc-ref-badge.referenced {
+  color: var(--text-2);
+}
+
+.qc-ref-note-ok {
+  color: var(--ok-text);
+}
+
+.qc-ref-note-ok b {
+  font-weight: 500;
 }
 
 .qc-ref-note {

@@ -84,6 +84,12 @@ pub struct RefFile {
     pub companion: bool,
     /// 冗余：属于「必须被引用才会加载」的资源，但没有任何入边
     pub redundant: bool,
+    /// 覆盖了原版同名路径（装了会顶掉官方文件）
+    pub overrides: bool,
+    /// 覆盖来源，例如 `pak01 · update` / `散装 · sound`；没覆盖就是 `None`
+    pub overrides_in: Option<String>,
+    /// 被多少个包内文件引用（入边数，含原版脚本点名的那些）
+    pub referenced: usize,
 }
 
 /// 完整引用图，写进 `QcReport.graph`，跟着质检记录存到 `meta.json`。
@@ -95,6 +101,8 @@ pub struct RefGraph {
     pub edges: Vec<RefEdge>,
     /// 冗余文件列表（包内路径，原样）
     pub redundant: Vec<String>,
+    /// 覆盖了原版路径的文件数（界面上的「覆盖」标签）
+    pub overrides: usize,
     /// 实际解析了多少个文件的内容（预算截断时小于目标数）
     pub scanned: usize,
     /// 是否因为预算被截断（冗余列表可能不完整）
@@ -163,6 +171,7 @@ fn vmt_textures(data: &[u8]) -> Vec<String> {
         "$selfillummask",
         "$phongexponenttexture",
         "$lightmap",
+        "$lightwarptexture",
         "$blendmodulatetexture",
         "$texture2",
         "$texture1",
@@ -181,11 +190,20 @@ fn vmt_textures(data: &[u8]) -> Vec<String> {
                 from = at;
                 continue;
             }
-            let rest = text[at..].trim_start();
+            // 键本身可能带引号：`"$basetexture" "models/x"` 才是 VMT 的常见写法
+            // （VMT 编辑器、Valve 自己产出的都是这种）。这里先把键的右引号剥掉，
+            // 否则下面取到的是一个空格，整张贴图就被当成没人引用了。
+            let mut rest = text[at..].trim_start();
+            if rest.starts_with('"') {
+                rest = rest[1..].trim_start();
+            }
             let val = if let Some(r) = rest.strip_prefix('"') {
                 r.split('"').next().unwrap_or("")
             } else {
-                rest.split(|c: char| c.is_whitespace() || c == '}').next().unwrap_or("")
+                // 值没写引号：截到空白 / `}` / 下一个引号为止
+                rest.split(|c: char| c.is_whitespace() || c == '}' || c == '"')
+                    .next()
+                    .unwrap_or("")
             };
             let val = val.trim().replace('\\', "/");
             // env_cubemap 是引擎内置，不是包内文件；"-" 开头的也是占位符
@@ -454,7 +472,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
     // 原版 pak01 也会点名这些文件：MOD 只是换了同名文件，引用方还在原版脚本里。
     // 典型是 sound/weapons/katana/*.wav —— scripts/game_sounds_weapons.txt 明确写了它们，
     // 只看 MOD 包内就会把 5 个正在响的音效误判成冗余。
-    for (target, script) in crate::stock_refs::get() {
+    for (target, script) in crate::vanilla::script_refs() {
         if path_map.contains_key(target) {
             push(&mut edges, script, target, RefKind::ScriptPath, &path_map);
         }
@@ -481,6 +499,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
 
     let mut files = Vec::with_capacity(vpk.entries.len());
     let mut redundant = Vec::new();
+    let mut overrides = 0usize;
     for e in &vpk.entries {
         let key = crate::qc::normalize(&e.path);
         let ext = ext_of(&key);
@@ -491,13 +510,21 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         if is_redundant {
             redundant.push(e.path.clone());
         }
+        // 覆盖：这条路径原版就有。来源标签给界面解释「顶掉的是哪个包里的文件」
+        let overrides_in = crate::vanilla::source_of(&e.path).map(str::to_string);
+        if overrides_in.is_some() {
+            overrides += 1;
+        }
         files.push(RefFile {
             path: e.path.clone(),
-            key,
+            key: key.clone(),
             bytes: e.preload.len() as u64 + e.length as u64,
             category: crate::qc::category_of(&e.path).to_string(),
             companion: is_companion,
             redundant: is_redundant,
+            overrides: overrides_in.is_some(),
+            overrides_in,
+            referenced: in_degree.get(&key).copied().unwrap_or(0),
         });
     }
     redundant.sort();
@@ -506,6 +533,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         files,
         edges,
         redundant,
+        overrides,
         scanned,
         truncated: budget == 0,
     }
@@ -522,6 +550,17 @@ mod tests {
         assert!(out.contains(&"ads/burger".to_string()), "{out:?}");
         assert!(out.contains(&"ads/subway_nor".to_string()), "{out:?}");
         assert!(!out.iter().any(|x| x.contains("env_cubemap")), "{out:?}");
+    }
+
+    #[test]
+    fn vmt_quoted_keys_are_parsed() {
+        // 真实 VMT（Valve 自己产出的、VMT 编辑器产出的）键都带引号；
+        // 只认不带引号的写法会让整包贴图全变成「没人引用」
+        let s = b"\"VertexLitGeneric\"\r\n{\r\n    \"$basetexture\" \"models/sjz/x_d\"\r\n    \"$bumpmap\" \"models/sjz/x_n\"\r\n    $lightwarptexture \"models/sjz/x_lw\"\r\n}\r\n";
+        let out = vmt_textures(s);
+        assert!(out.contains(&"models/sjz/x_d".to_string()), "{out:?}");
+        assert!(out.contains(&"models/sjz/x_n".to_string()), "{out:?}");
+        assert!(out.contains(&"models/sjz/x_lw".to_string()), "{out:?}");
     }
 
     #[test]
