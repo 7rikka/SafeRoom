@@ -350,20 +350,35 @@ fn normalize_target(raw: &str) -> AppResult<PathBuf> {
     Ok(base)
 }
 
+/// 把存在的路径换成系统规范形式（展开 8.3 短名、统一大小写），不存在的原样返回。
+///
+/// 迁移目标通常还没建出来，而源库一定在。Windows 上同一目录可能有短名
+/// （`RUNNER~1`）和长名（`runneradmin`）两种写法，纯文本比较会把它当成两个
+/// 地方，于是「搬到库里面」「目标已经是库」这类检查直接漏掉。
+fn canonical_existing(path: &Path) -> PathBuf {
+    if path.exists() {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn check_target(settings: &Settings, source: &Path, target: &Path) -> AppResult<()> {
-    let source_text = display(source);
-    let target_text = display(target);
+    let source = canonical_existing(source);
+    let target = canonical_existing(target);
+    let source_text = display(&source);
+    let target_text = display(&target);
 
     if crate::libraries::path_eq(&source_text, &target_text) {
         return Err(AppError::Other("目标目录就是库本身".to_string()));
     }
     // 搬到自己里面 = 复制出无限套娃；搬到自己的上级 = 把库展开成父目录
-    if is_inside(target, source) {
+    if is_inside(&target, &source) {
         return Err(AppError::Other(
             "不能把库迁移到它自己的子目录里".to_string(),
         ));
     }
-    if is_inside(source, target) {
+    if is_inside(&source, &target) {
         return Err(AppError::Other(
             "目标目录是原库的上级目录，请指定一个具体的新文件夹".to_string(),
         ));
@@ -375,7 +390,7 @@ fn check_target(settings: &Settings, source: &Path, target: &Path) -> AppResult<
                 "目标位置已经有一个同名文件：{target_text}"
             )));
         }
-        let mut entries = std::fs::read_dir(target).map_err(|err| {
+        let mut entries = std::fs::read_dir(&target).map_err(|err| {
             AppError::InvalidPath(format!("目标目录读不了：{target_text}（{err}）"))
         })?;
         if entries.next().is_some() {
@@ -386,7 +401,8 @@ fn check_target(settings: &Settings, source: &Path, target: &Path) -> AppResult<
     }
 
     for lib in &settings.libraries {
-        if crate::libraries::path_eq(&lib.path, &target_text) {
+        let lib_path = display(&canonical_existing(Path::new(&lib.path)));
+        if crate::libraries::path_eq(&lib_path, &target_text) {
             return Err(AppError::Other(format!(
                 "这个目录已经是库「{}」了，换一个位置",
                 lib.name
@@ -396,7 +412,7 @@ fn check_target(settings: &Settings, source: &Path, target: &Path) -> AppResult<
 
     // 搬进游戏目录会变成「库里的文件混在游戏里」，之后清理 addons 时全是外来文件
     if let Some(game_dir) = settings.game_dir.as_deref() {
-        if is_inside(target, Path::new(game_dir)) {
+        if is_inside(&target, &canonical_existing(Path::new(game_dir))) {
             return Err(AppError::Other(
                 "不能把库迁移到游戏目录里，请选一个独立的文件夹".to_string(),
             ));
@@ -761,6 +777,67 @@ mod tests {
 
         let err = probe(&settings, "lib_test", &display(&other)).unwrap_err();
         assert!(err.to_string().contains("已经是库"), "{err}");
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// CI runner 的 TEMP 常写成 8.3 短名（`RUNNER~1`），`canonicalize()` 又展开成
+    /// 长名。同一目录的两种写法必须认成同一处，否则「搬进库里」和「目标已经是
+    /// 库」两道检查都会漏掉，迁移会真把库搬进自己内部。
+    #[cfg(windows)]
+    #[test]
+    fn probe_handles_short_path_aliases() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        fn short_path(path: &Path) -> Option<String> {
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut buf = vec![0u16; 1024];
+            let len = unsafe {
+                GetShortPathNameW(
+                    windows::core::PCWSTR(wide.as_ptr()),
+                    Some(buf.as_mut_slice()),
+                )
+            };
+            if len == 0 || len as usize >= buf.len() {
+                return None;
+            }
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        }
+
+        let base = temp_dir("short_path");
+        let lib = base.join("lib");
+        seed_library(&lib);
+        let short_lib = match short_path(&lib) {
+            Some(s) if s != display(&lib) => s,
+            _ => {
+                // 卷上没开 8.3 名字，拿不到别名就跳过，本身不构成失败
+                eprintln!("没有可用的短名别名，跳过短名回归测试");
+                std::fs::remove_dir_all(&base).ok();
+                return;
+            }
+        };
+        let mut settings = settings_with_library(Path::new(&short_lib));
+
+        let err = probe(&settings, "lib_test", &display(&lib.join("inner"))).unwrap_err();
+        assert!(err.to_string().contains("子目录"), "短名源 + 长名目标：{err}");
+
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        settings.libraries.push(LibraryEntry {
+            id: "lib_other".to_string(),
+            name: "另一个库".to_string(),
+            path: short_path(&other).unwrap_or_else(|| display(&other)),
+            kind: LibraryKind::Folder,
+            game_dir: None,
+            created_at: 0,
+        });
+        let err = probe(&settings, "lib_test", &display(&other)).unwrap_err();
+        assert!(err.to_string().contains("已经是库"), "短名配置的库：{err}");
 
         std::fs::remove_dir_all(&base).ok();
     }

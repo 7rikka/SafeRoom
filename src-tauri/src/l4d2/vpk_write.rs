@@ -1128,7 +1128,7 @@ fn safe_rel_path(raw: &str) -> AppResult<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l4d2::vpk::{crc32, decode_text};
+    use crate::l4d2::vpk::{crc32, decode_name_bytes, decode_text};
 
     #[test]
     fn kv_gate_rejects_free_text() {
@@ -1501,11 +1501,17 @@ mod tests {
         .unwrap();
 
         let bytes = std::fs::read(&vpk).unwrap();
-        // 官方把中文名按 CP_ACP(GBK) 写入目录树，ASCII 后缀逐字节小写
-        let gbk = [0xD6, 0xD0, 0xCE, 0xC4, 0xC3, 0xFB];
-        assert!(bytes.windows(gbk.len()).any(|w| w == gbk));
+        // 官方按 CP_ACP 把名字写进目录树，ASCII 后缀逐字节小写。
+        // 系统代码页不是 GBK 时（CI runner 通常是英文/UTF-8），写死的 GBK 字节
+        // 不成立，所以期望值按当前系统的 ACP 算，而不是把中文区域设置写进测试。
+        let stem = lower_name_bytes("中文名");
+        assert!(bytes.windows(stem.len()).any(|w| w == stem));
+        assert!(bytes.windows(4).any(|w| w == b"txt\0"), "扩展名要小写");
         let archive = VpkArchive::open(&vpk).unwrap();
-        assert_eq!(archive.entries[0].path, "中文名.txt");
+        assert_eq!(
+            archive.entries[0].path,
+            format!("{}.txt", decode_name_bytes(&stem)),
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
