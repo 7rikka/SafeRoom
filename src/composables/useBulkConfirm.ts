@@ -23,8 +23,8 @@ export async function confirmBulk(
   if (limit <= 0 || count <= limit) return true;
   return ask({
     title: `确认${action}？`,
-    message: `这轮要处理 ${count} 个 MOD。${what}`,
-    detail: `处理数量超过 ${limit} 个就会先问一句，阈值可在「设置 → MOD 库 → 批量操作前确认」里改。`,
+    message: `${count} 个 MOD · ${what}`,
+    detail: `超过 ${limit} 个会先确认，阈值在 设置 → MOD 库 里改。`,
     confirmText: action,
   });
 }

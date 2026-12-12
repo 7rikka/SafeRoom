@@ -154,7 +154,7 @@ async function checkConflicts() {
     const ok = await confirmBulk(
       picked.length,
       "冲突检测",
-      "只比对勾中的这些：按加载顺序，先加载的包先占住包内路径。",
+      "只比对勾中的：按加载顺序，先加载的先占路径。",
     );
     if (!ok) return;
     await detectConflicts({ libraryId: lib.id, selected: picked });
@@ -167,7 +167,7 @@ async function checkConflicts() {
   const ok = await confirmBulk(
     enabledCount.value,
     "冲突检测",
-    "整个库的已启用 MOD 都要读一遍包内路径，几千个包要几分钟。",
+    "读一遍整库已启用包的路径。",
   );
   if (!ok) return;
   await detectConflicts({ libraryId: lib.id });
@@ -262,10 +262,17 @@ function groupLoadRank(group: ModGroup): number | null {
 }
 
 const listGroups = computed(() => {
-  // 成员文件全都找不到了的合集不画行：它在库里已经没有任何东西，展开也只会说
-  // 「这个合集里没有还能找到的文件了」。正常删除时后端会当场解散空合集，这里兜住
-  // 的是「在资源管理器里手动删了文件」这类外面发生的删除；文件放回来它就会重新出现。
-  const live = groups.value.filter((g) => (groupMembers.value[g.id]?.length ?? 0) > 0);
+  // 合集行只在该合集有「当前筛选下仍可见」的成员时才画。
+  // 以前看的是全库成员（groupMembers），于是选「本地导入」时，一个成员全是工坊文件的
+  // 工坊合集照样挂在列表顶部——点开一看没有一个符合筛选，很违和。这里改用 visibleMods：
+  // 它已经过来源 / 启用 / 标签 / 搜索的全部筛选，合集成员也在其中（shownMods 才摘掉）。
+  const visibleGroupIds = new Set(
+    visibleMods.value.map((m) => groupIdOf(m.fileName)).filter((id): id is string => !!id),
+  );
+  // 成员文件全都找不到了的合集也不画行（手动在资源管理器里删了文件的情况）
+  const live = groups.value.filter(
+    (g) => visibleGroupIds.has(g.id) && (groupMembers.value[g.id]?.length ?? 0) > 0,
+  );
   // 合集也排在加载顺序里：列表顶部的这几个合集按各自的位次排，而不是按建合集先后
   return [...live].sort((a, b) => {
     const left = groupLoadRank(a) ?? Number.MAX_SAFE_INTEGER;
@@ -681,7 +688,7 @@ async function qcMods(picked?: ModEntry[], scope?: string) {
   const ok = await confirmBulk(
     count,
     "质检",
-    files ? "只查勾中的这一批。" : "整库要逐个读 VPK 目录树，几千个包大约几分钟。",
+    files ? "只查勾中的。" : "逐个读 VPK 目录树。",
   );
   if (!ok) return;
   qcRunning.value = true;
@@ -750,8 +757,8 @@ async function checkUpdates() {
     count,
     "检查更新",
     picked
-      ? "只问勾中的这一批在工坊上有没有新版。"
-      : "整库每个工坊 MOD 都要问一次 Steam 接口，几千个要跑几分钟，也容易撞上限流。",
+      ? "只问勾中的这批。"
+      : "逐个问 Steam 有没有新版，可能撞限流。",
   );
   if (!ok) return;
   updatesScope.value = picked

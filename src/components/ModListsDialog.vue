@@ -793,7 +793,7 @@ async function checkListConflicts() {
   const ok = await confirmBulk(
     list.mods.length,
     "冲突检测",
-    `「${list.name}」里的 MOD 按清单顺序比对包内路径，清单越长要读的包越多。`,
+    `「${list.name}」按清单顺序比对包内路径。`,
   );
   if (!ok) return;
   await detectConflicts({
