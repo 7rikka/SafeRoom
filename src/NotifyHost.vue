@@ -154,10 +154,8 @@ onMounted(async () => {
       </span>
 
       <div class="notice-text">
-        <div class="notice-top">
-          <span class="notice-label">{{ LABELS[notice.kind] }}</span>
-          <span class="notice-title">{{ notice.title }}</span>
-        </div>
+        <div class="notice-label">{{ LABELS[notice.kind] }}</div>
+        <div class="notice-title" :title="notice.title">{{ notice.title }}</div>
         <p class="notice-body">{{ notice.body }}</p>
       </div>
 
@@ -265,36 +263,34 @@ body.notify-body {
   min-width: 0;
 }
 
-.notice-top {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-}
-
+/* 标签独占一行的小字，标题另起一行用满整宽：以前两者挤在同一行，
+   标签先吃掉一截，长标题剩下没多少空间、很快就被截成「…」 */
 .notice-label {
-  flex: 0 0 auto;
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.02em;
   color: var(--text-3);
+  line-height: 1.3;
 }
 
 .notice-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 13px;
+  margin-top: 1px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
-  white-space: nowrap;
+  line-height: 1.35;
+  /* 通知窗口高度固定，标题最多两行，再长就省略；悬停 title 属性看全名 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
+  word-break: break-word;
 }
 
 .notice-body {
-  margin: 3px 0 0;
-  font-size: 11.5px;
-  line-height: 1.45;
+  margin: 2px 0 0;
+  font-size: 10.5px;
+  line-height: 1.35;
   color: var(--text-2);
   /* 失败原因可能很长，最多两行，多余的省略 */
   display: -webkit-box;

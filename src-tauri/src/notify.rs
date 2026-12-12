@@ -99,18 +99,14 @@ pub fn on_task(app: &AppHandle, task: &crate::downloads::DownloadTask) {
     // （`工坊物品 123456`），真实名字要等后台解析工坊接口。等一小会儿再弹，
     // 免得提醒里蹦出一串数字。
     if kind == "created" && placeholder_title(&task.title) {
-        spawn_created_notice(
-            app.clone(),
-            task.key.clone(),
-            title,
-            task.library_name.clone(),
-        );
+        spawn_created_notice(app.clone(), task.key.clone(), title);
         return;
     }
 
     let body = match kind {
-        "created" => format!("已加入下载队列 · {}", task.library_name),
-        "done" => format!("下载完成 · {}", task.library_name),
+        // 库只有一个时「· mod」是噪音，通知里不重复说；下载页本来就能看到落到哪个库。
+        "created" => "已加入下载队列".to_string(),
+        "done" => "下载完成".to_string(),
         _ => {
             let raw = task
                 .error
@@ -135,7 +131,7 @@ fn placeholder_title(title: &str) -> bool {
 
 /// 等后台把标题补上再弹「开始下载」：最多等 1.6 秒，
 /// 期间任务要是已经结束（失败/完成），就让那条终态提醒去说，不再补这一条。
-fn spawn_created_notice(app: AppHandle, key: String, fallback: String, library: String) {
+fn spawn_created_notice(app: AppHandle, key: String, fallback: String) {
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_millis(1600);
         loop {
@@ -149,7 +145,7 @@ fn spawn_created_notice(app: AppHandle, key: String, fallback: String, library: 
                 push(&app, Notice {
                     kind: "created".to_string(),
                     title: task.title,
-                    body: format!("已加入下载队列 · {}", task.library_name),
+                    body: "已加入下载队列".to_string(),
                 });
                 return;
             }
@@ -164,7 +160,7 @@ fn spawn_created_notice(app: AppHandle, key: String, fallback: String, library: 
                 push(&app, Notice {
                     kind: "created".to_string(),
                     title: fallback,
-                    body: format!("已加入下载队列 · {library}"),
+                    body: "已加入下载队列".to_string(),
                 });
                 return;
             }
