@@ -540,6 +540,13 @@ export interface ModUpdate {
   newer: boolean;
   /** 查询失败的原因 */
   error: string | null;
+  /**
+   * 同一个工坊物品在库里的其它份（更新时留档的 `<id>_v1.vpk`）。
+   *
+   * 这些和当前行是同一份 MOD 的不同版本，带同一个工坊 id，所以不单独占一行：
+   * 查一次、更新一次就够。这里只用来提示「库里还有几份旧版」。
+   */
+  siblings: string[];
 }
 
 /** 补算 sha1 的结果 */

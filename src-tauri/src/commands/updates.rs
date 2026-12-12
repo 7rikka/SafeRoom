@@ -24,19 +24,33 @@ pub struct ModUpdate {
     pub newer: bool,
     /// 检查失败的原因
     pub error: Option<String>,
+    /// 同一个工坊物品在库里的**其它份**（更新时留档的 `<id>_v1.vpk` 之类）。
+    ///
+    /// 它们和这一行是同一份 MOD 的不同版本，带的是同一个工坊 id，所以不单独占一行：
+    /// 查一次就够了，更新也只该入队一次。留着这份清单是为了在界面上说一句
+    /// 「库里还有几份旧版」，以及写基线时一起记上。
+    pub siblings: Vec<String>,
 }
 
-/// `mods_check_updates` 的待查项。
+/// `mods_check_updates` 的待查项：**一个工坊物品**，不是一个文件。
+///
+/// 同一个物品在库里常常有两份（`<id>.vpk` + `<id>_v1.vpk`），按文件各查一遍的话，
+/// 弹窗里会出现两行标题、时间、版本完全一样的「有新版」，计数也虚高一倍；而下载
+/// 队列按工坊 id 去重，点第二行只会回一句「已经在队列里了」，那行的「有新版」
+/// 还挂着不消。
 ///
 /// 五元组拆开写会把「哪个 String 是 id、哪个是标题」埋进位置里，加字段时
 /// 还得同步改元组两侧。
 #[derive(Clone)]
 struct UpdateTarget {
+    /// 代表这一行的文件：优先当前版本（文件名不带 `_vN`）
     file: String,
     id: String,
     title: String,
     version: Option<String>,
     known: Option<u64>,
+    /// 同组的其它份（旧版留档），不单独占行
+    siblings: Vec<String>,
 }
 
 /// 检查更新的进度事件（`mods://updates-progress`）。
@@ -47,6 +61,63 @@ fn emit_check_progress(app: &AppHandle, done: usize, total: usize) {
         "mods://updates-progress",
         serde_json::json!({ "done": done, "total": total }),
     );
+}
+
+/// 归并前的「一项」：库里的一个文件。
+///
+/// 单独拆出来是为了让 `group_by_item` 能当纯函数测——命令体里带着扫描和网络，
+/// 想验「两份文件只出一行」只能真跑一遍。
+struct UpdateFile {
+    file: String,
+    id: String,
+    title: String,
+    version: Option<String>,
+    known: Option<u64>,
+}
+
+/// 把同一工坊物品的多个文件归并成一项：代表当前版本，其余进 `siblings`。
+///
+/// 归并的键是工坊 id（不是文件名）：作者自己叫 `xxx_v2.vpk` 的文件没有 `_v1` 兄弟时
+/// 就是独立的一份，而 `<id>_v1.vpk` 一定是我们自己留档出来的旧版。
+fn group_by_item(files: Vec<UpdateFile>) -> Vec<UpdateTarget> {
+    let mut groups: Vec<UpdateTarget> = Vec::new();
+    // id → 在 groups 里的下标
+    let mut slot: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for f in files {
+        match slot.get(&f.id).copied() {
+            Some(i) => {
+                let group = &mut groups[i];
+                // 谁当代表：当前版本（文件名不带 `_vN`）优先。已经在场的是当前版本，
+                // 或者新来的这份也是旧版，那新来的就只是「同组的另一份」
+                if addons::is_current_version(&group.file) || !addons::is_current_version(&f.file) {
+                    group.siblings.push(f.file);
+                } else {
+                    let old = std::mem::replace(&mut group.file, f.file);
+                    group.siblings.push(old);
+                }
+                // 基线是「这个物品上次在工坊是什么时间」，同组各份记的是同一件事；
+                // 代表那份还没建立基线时借兄弟的用，别让用户又看一遍「第一次检查」
+                if group.known.unwrap_or(0) == 0 {
+                    group.known = f.known;
+                }
+                if group.version.is_none() {
+                    group.version = f.version;
+                }
+            }
+            None => {
+                slot.insert(f.id.clone(), groups.len());
+                groups.push(UpdateTarget {
+                    file: f.file,
+                    id: f.id,
+                    title: f.title,
+                    version: f.version,
+                    known: f.known,
+                    siblings: Vec::new(),
+                });
+            }
+        }
+    }
+    groups
 }
 
 /// 检查库里工坊来源的 MOD 有没有新版。
@@ -76,20 +147,22 @@ pub async fn mods_check_updates(
     let picked: Option<std::collections::HashSet<String>> =
         files.map(|v| v.into_iter().collect());
 
-    // 只查工坊来源的：本地导入的 MOD 没有「上游」可比
+    // 只查工坊来源的：本地导入的 MOD 没有「上游」可比。
+    //
+    // 按工坊 id 归并成「物品」：同一份 MOD 的 `_v1` 兄弟是旧版留档，不是另一个 MOD。
+    // 归并后发给 Steam 的请求也少了——多版本越多的库省得越多。
     let targets: Vec<UpdateTarget> = {
         let (mods, _) = scan_library(&ctx);
-        mods.into_iter()
+        let files: Vec<UpdateFile> = mods
+            .into_iter()
+            .filter(|m| match &picked {
+                Some(p) => p.contains(&m.file_name),
+                None => true,
+            })
             .filter_map(|m| {
-                if let Some(p) = &picked {
-                    if !p.contains(&m.file_name) {
-                        return None;
-                    }
-                }
-                let id = m.workshop_id.clone()?;
-                Some(UpdateTarget {
+                Some(UpdateFile {
                     file: m.file_name.clone(),
-                    id,
+                    id: m.workshop_id.clone()?,
                     title: m
                         .custom_title
                         .or(m.workshop_title)
@@ -98,7 +171,8 @@ pub async fn mods_check_updates(
                     known: m.workshop_updated,
                 })
             })
-            .collect()
+            .collect();
+        group_by_item(files)
     };
 
     if targets.is_empty() {
@@ -131,6 +205,7 @@ pub async fn mods_check_updates(
                     title,
                     version,
                     known,
+                    siblings,
                 } = target;
                 let row = match workshop::remote_stamp(&id, &settings) {
                     Ok((remote, size)) => {
@@ -145,6 +220,7 @@ pub async fn mods_check_updates(
                             local_version: version,
                             newer,
                             error: None,
+                            siblings,
                         }
                     }
                     Err(err) => ModUpdate {
@@ -157,6 +233,7 @@ pub async fn mods_check_updates(
                         local_version: version,
                         newer: false,
                         error: Some(err.to_string()),
+                        siblings,
                     },
                 };
                 out.push(row);
@@ -182,13 +259,18 @@ pub async fn mods_check_updates(
             .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
     });
 
-    // 第一次检查到的工坊 MOD：把基线记下来，下次才比得出来
+    // 第一次检查到的工坊 MOD：把基线记下来，下次才比得出来。
+    // 同组的旧版也一起记：哪天当前版本被删掉，`_v1` 就顶上来当代表，
+    // 别让它退回去重新「第一次检查」。
     for row in rows
         .iter()
         .filter(|r| r.error.is_none() && r.remote_updated > 0)
     {
         if row.known_updated.unwrap_or(0) == 0 {
             save_workshop_baseline(&ctx.mods_dir, &row.file, Some(row.remote_updated));
+            for sibling in &row.siblings {
+                save_workshop_baseline(&ctx.mods_dir, sibling, Some(row.remote_updated));
+            }
         }
     }
 
@@ -397,4 +479,54 @@ async fn tokio_sleep() {
     })
     .await
     .ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(file: &str, id: &str) -> UpdateFile {
+        UpdateFile {
+            file: file.to_string(),
+            id: id.to_string(),
+            title: format!("MOD {id}"),
+            version: Some("v3.71".to_string()),
+            known: None,
+        }
+    }
+
+    #[test]
+    fn same_workshop_id_collapses_into_one_row() {
+        // 库里同时有当前版本和留档旧版：检查更新只该出一行
+        let out = group_by_item(vec![f("3847237298/3847237298_v1.vpk", "3847237298"), f("3847237298/3847237298.vpk", "3847237298")]);
+        assert_eq!(out.len(), 1, "{:?}", out.len());
+        // 代表是当前版本，旧版进 siblings
+        assert_eq!(out[0].file, "3847237298/3847237298.vpk");
+        assert_eq!(out[0].siblings, ["3847237298/3847237298_v1.vpk"]);
+    }
+
+    #[test]
+    fn current_version_wins_regardless_of_scan_order() {
+        let out = group_by_item(vec![f("123/123.vpk", "123"), f("123/123_v1.vpk", "123"), f("123/123_v2.vpk", "123")]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].file, "123/123.vpk");
+        assert_eq!(out[0].siblings.len(), 2);
+    }
+
+    #[test]
+    fn different_workshop_ids_stay_separate() {
+        let out = group_by_item(vec![f("111/111.vpk", "111"), f("222/222.vpk", "222")]);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|t| t.siblings.is_empty()));
+    }
+
+    #[test]
+    fn sibling_baseline_stands_in_for_missing_representative() {
+        // 旧版记过基线、当前版本还没有：别让用户又看一遍「第一次检查」
+        let mut old = f("9/9_v1.vpk", "9");
+        old.known = Some(1_700_000_000_000);
+        let out = group_by_item(vec![f("9/9.vpk", "9"), old]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].known, Some(1_700_000_000_000));
+    }
 }

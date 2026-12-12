@@ -43,6 +43,12 @@ const recheckLabel = computed(() => {
   return p && p.total > 0 ? `检测中… ${p.done}/${p.total}` : "检测中…";
 });
 
+/** 旧版只显示文件名：整条路径在 `title` 里，挤在一行里会把「另有 N 份」撑爆 */
+function shortName(file: string): string {
+  const parts = file.split(/[\\/]/);
+  return parts[parts.length - 1] || file;
+}
+
 const updating = ref(false);
 
 // 和别的对话框保持同一手感：Esc 关闭。更新进行中不响应——中途把进度关掉
@@ -106,6 +112,13 @@ function updateAll() {
           <div class="main">
             <span class="title" :title="row.title">{{ row.title }}</span>
             <span class="file mono" :title="row.file">{{ row.file }}</span>
+            <!--
+              同一工坊物品的多份文件只出一行：这里把「还有几份旧版」说明白，
+              否则用户会以为旧版被跳过了（它们确实不单独更新，跟着这一行走）。
+            -->
+            <span v-if="row.siblings.length" class="siblings" :title="row.siblings.join('\n')">
+              另有 {{ row.siblings.length }} 份旧版（{{ row.siblings.map(shortName).join("、") }}）
+            </span>
           </div>
 
           <div class="dates">
@@ -146,7 +159,7 @@ function updateAll() {
 
       <footer class="dlg-foot">
         <span class="faint hint">
-          更新会在下载页跑，旧版保留为 <code class="mono">&lt;id&gt;_v1.vpk</code> 并默认禁用
+          更新会在下载页跑，旧版保留为 <code class="mono">&lt;id&gt;_vN.vpk</code> 并默认禁用
         </span>
         <div class="foot-actions">
           <button class="btn btn-sm" :disabled="checking" @click="emit('recheck')">
@@ -294,6 +307,14 @@ function updateAll() {
 
 .file {
   font-size: 10.5px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.siblings {
+  font-size: 9.5px;
   color: var(--text-3);
   overflow: hidden;
   text-overflow: ellipsis;

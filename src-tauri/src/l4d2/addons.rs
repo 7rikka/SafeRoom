@@ -2413,7 +2413,10 @@ pub fn version_base(file_name: &str) -> String {
 }
 
 /// 当前版本（文件名没有 `_vN` 后缀）。多版本里它就是「最新」的那份。
-fn is_current_version(file_name: &str) -> bool {
+///
+/// 检查更新也要用它：同一个工坊物品在库里可能留着几份（`<id>.vpk` + `<id>_v1.vpk`），
+/// 得挑出当前这份当代表，其余算「同组的旧版」。
+pub fn is_current_version(file_name: &str) -> bool {
     let name = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let stem = match name.rfind('.') {
         Some(dot) if dot > 0 => &name[..dot],
