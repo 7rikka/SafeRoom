@@ -425,6 +425,14 @@ function openWorkshop() {
   emit("open-workshop", id);
 }
 
+/** 用系统浏览器打开当前 MOD 的工坊页面；本地导入的没有工坊页，按钮不显示 */
+function openInBrowser() {
+  const id = workshopId.value;
+  if (!id) return;
+  void api.openUrl(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)
+    .catch((err) => toast.error(toMessage(err)));
+}
+
 /** 「本地导入」不算内容标签（下方「来源」那行已经说了），列在这里只会重复 */
 const tags = computed(() =>
   (props.mod.tags ?? [])
@@ -959,6 +967,15 @@ watch(
               >
                 <Icon name="workshop" :size="11" />
                 工坊{{ workshopId ? ` #${workshopId}` : "" }}
+              </button>
+              <button
+                v-if="fromWorkshop && workshopId"
+                class="chip info chip-link"
+                title="用系统浏览器打开这个 MOD 的工坊页面"
+                @click="openInBrowser"
+              >
+                <Icon name="external" :size="11" />
+                浏览器打开
               </button>
               <span v-if="viewMod.version" class="chip">v{{ viewMod.version }}</span>
               <span v-if="viewMod.priorityRank !== null" class="chip">
