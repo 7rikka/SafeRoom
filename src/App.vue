@@ -504,6 +504,7 @@ function openVpkFromDetail(path: string) {
         @close="selectedName = null"
         @toggle="handleToggle(selected)"
         @open-workshop="openWorkshopItem"
+        @open-mod="selectedName = $event"
         @open-vpk="openVpkFromDetail"
       />
 

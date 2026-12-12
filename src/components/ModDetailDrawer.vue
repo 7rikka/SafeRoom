@@ -37,6 +37,8 @@ const emit = defineEmits<{
   (e: "toggle"): void;
   /** 点「工坊 #id」：切到解析页并直接解析这一条 */
   (e: "open-workshop", id: string): void;
+  /** 点已下载的前置：切到那个 MOD 的详情 */
+  (e: "open-mod", fileName: string): void;
   /** 点「在 VPK 工具里预览」：把这个包丢给工具箱的 VPK 页签 */
   (e: "open-vpk", path: string): void;
 }>();
@@ -431,6 +433,58 @@ function openInBrowser() {
   if (!id) return;
   void api.openUrl(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`)
     .catch((err) => toast.error(toMessage(err)));
+}
+
+/* ---------- 前置依赖 ---------- */
+
+interface DependencyRow {
+  id: string;
+  title: string;
+  previewUrl: string | null;
+  /** 库里已下载的对应 MOD（按工坊 id 找，同 id 多版本取当前版本那份） */
+  local: ModEntry | null;
+}
+
+/**
+ * 依赖列表：从 meta.json 存的 requiredItems 读，按工坊 id 在库里查「是否已下载」。
+ * 只认工坊 id 精确匹配——本地导入的 MOD 没有 id，不会误认成某个前置。
+ */
+const dependencies = computed<DependencyRow[]>(() => {
+  const list = viewMod.value.requiredItems ?? [];
+  return list
+    .filter((r) => !!r?.id?.trim())
+    .map((r) => {
+      const id = r.id.trim();
+      const hits = mods.value.filter((m) => (m.workshopId ?? "").trim() === id);
+      // 多版本时优先当前版本（fileName 不带 _vN），否则取第一个
+      const local =
+        hits.find((m) => vpkVersionNo(m.fileName) === null) ?? hits[0] ?? null;
+      return { id, title: r.title || `工坊物品 ${id}`, previewUrl: r.previewUrl ?? null, local };
+    });
+});
+
+const downloadedDeps = computed(() => dependencies.value.filter((d) => d.local).length);
+
+/**
+ * 已下载的点了切到它的详情；没下载的直接入队下载。
+ * 依赖行已经有工坊 id 和标题，不必再去解析页绕一圈——点一下就进下载列表开始下。
+ */
+async function openDependency(dep: DependencyRow) {
+  if (dep.local) {
+    emit("open-mod", dep.local.fileName);
+    return;
+  }
+  try {
+    const r = await api.downloadAdd({
+      workshopId: dep.id,
+      libraryId: activeId.value ?? undefined,
+      // 带上标题：后端入队时就不必再打一次接口补名字，也避免弹「工坊物品 <id>」
+      title: dep.title,
+    });
+    toast.success(r.created ? `已加入下载：${dep.title}` : "这条已在下载队列里");
+  } catch (err) {
+    toast.error(toMessage(err));
+  }
 }
 
 /** 「本地导入」不算内容标签（下方「来源」那行已经说了），列在这里只会重复 */
@@ -1048,6 +1102,52 @@ watch(
                 </dd>
               </div>
             </dl>
+
+            <!-- 前置依赖：有些 MOD 不装前置就不生效，下载时把工坊页的「必需物品」
+                 存进了 meta.json。这里按工坊 id 在库里查每一件是否已下载 -->
+            <section v-if="dependencies.length" class="block">
+              <div class="block-head">
+                <h4>
+                  前置依赖
+                  <span class="src-tag">{{ downloadedDeps }}/{{ dependencies.length }} 已下载</span>
+                </h4>
+              </div>
+              <ul class="dep-list">
+                <li v-for="dep in dependencies" :key="dep.id" class="dep-item">
+                  <img
+                    v-if="dep.previewUrl"
+                    class="dep-thumb"
+                    :src="dep.previewUrl"
+                    :alt="dep.title"
+                    loading="lazy"
+                  />
+                  <span v-else class="dep-thumb dep-thumb-empty">
+                    <Icon name="workshop" :size="13" />
+                  </span>
+                  <span class="dep-info">
+                    <span class="dep-title" :title="dep.title">{{ dep.title }}</span>
+                    <span class="dep-id mono">#{{ dep.id }}</span>
+                  </span>
+                  <span
+                    class="dep-state"
+                    :class="dep.local ? 'ok' : 'missing'"
+                  >
+                    {{ dep.local ? "已下载" : "未下载" }}
+                  </span>
+                  <button
+                    class="mini-btn dep-action"
+                    :title="dep.local ? '打开这个前置的详情' : '直接加入下载队列并开始下载'"
+                    @click="openDependency(dep)"
+                  >
+                    <Icon :name="dep.local ? 'external' : 'download'" :size="11" />
+                    {{ dep.local ? "查看" : "下载" }}
+                  </button>
+                </li>
+              </ul>
+              <p v-if="downloadedDeps < dependencies.length" class="dep-hint">
+                前置未全部下载时，当前 MOD 可能不会生效。
+              </p>
+            </section>
 
             <!-- 标签放在简介上面：先看「这属于什么」，再看「它讲了什么」。
                  只显示「设置 → 标签来源」选中的那一套——图标已经能看出处，
@@ -1932,6 +2032,92 @@ dd {
 
 .block-head h4 {
   margin-bottom: 0;
+}
+
+/* ---- 前置依赖列表 ---- */
+.dep-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dep-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--fill);
+  min-width: 0;
+}
+
+.dep-thumb {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 5px;
+  object-fit: cover;
+  background: var(--panel-2);
+}
+
+.dep-thumb-empty {
+  display: grid;
+  place-items: center;
+  color: var(--text-3);
+}
+
+.dep-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.dep-title {
+  font-size: 12px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dep-id {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+/* 状态徽标和操作按钮都不许被长标题挤变形（下载两个字曾被挤成两行） */
+.dep-state,
+.dep-action {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.dep-state {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.dep-state.ok {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+}
+
+.dep-state.missing {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+}
+
+.dep-hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--warn-text);
 }
 
 .mini-btn {

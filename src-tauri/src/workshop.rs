@@ -148,7 +148,9 @@ pub struct ParentCollection {
 ///
 /// 有些物品本体是 VPK，但依赖的是工具包（比如 NekoShaders 的 `.zip`），
 /// 所以这一块要单独抓出来给用户看，而不是等下载完发现 MOD 列表里没有。
-#[derive(Debug, Clone, Serialize)]
+// 要 Deserialize：下载时把「必需物品」存进 MOD 自己的 meta.json，
+// 下次扫描再读出来给详情面板显示。没有它，依赖关系在入库那一步就丢了。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RequiredItem {
     pub id: String,
@@ -3032,6 +3034,8 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
         item.cn_title = page.cn_title;
         item.cn_description = page.cn_description;
         item.cn_description_segments = page.cn_description_segments;
+        // 下载收尾写 meta.json 要存依赖关系，和 fetch_item 那条路径保持一致。
+        item.required_items = page.required_items;
     }
     Ok(item)
 }

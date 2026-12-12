@@ -141,6 +141,8 @@ export interface ModEntry {
   workshopId: string | null;
   /** 工坊上的物品标题（原文，下载时记录，优先于文件名） */
   workshopTitle: string | null;
+  /** 前置 MOD 列表（工坊页「必需物品」），详情面板显示依赖与下载状态 */
+  requiredItems: RequiredItem[];
   /** 工坊网页的中文标题；没有中文版时为 null（界面回落 workshopTitle） */
   cnTitle: string | null;
   /** 工坊发布时间（毫秒）；本地文件没有这个概念，只有工坊来源才有 */

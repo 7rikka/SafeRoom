@@ -122,6 +122,12 @@ pub struct FolderMeta {
     /// 详情面板的「文件」格直接读它：一个数字而已，没必要为了它再开一遍 vpk。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_count: Option<usize>,
+    /// 这件物品的前置 MOD（工坊页右栏「必需物品」），下载时存下来。
+    ///
+    /// 前置不装的话当前 MOD 不会生效，是这个包自己的事实，跟着 meta 走；
+    /// 详情面板据此显示「依赖」和每件的下载状态。老数据没这个字段，默认空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_items: Vec<crate::workshop::RequiredItem>,
     /// 工坊网页（简体中文）上的简介，纯文本版。
     ///
     /// 和上面的 `description` 不是一回事：那个是接口返回的（常常是英文、带 BBCode），
@@ -509,6 +515,11 @@ impl FolderMeta {
         if self.workshop_updated.is_none() {
             self.workshop_updated = Some(item.time_updated).filter(|v| *v > 0);
         }
+        // 前置关系：抓到了就存下来（可能比上次多/少，直接覆盖）。
+        // 空数组不写，避免这次没抓到网页就把已有的依赖抹掉。
+        if !item.required_items.is_empty() {
+            self.required_items = item.required_items.clone();
+        }
     }
 
     /// 用工坊最新解析结果**刷新**这份 meta（「校验」用）。
@@ -575,6 +586,11 @@ impl FolderMeta {
             if value > 0 {
                 *slot = Some(value);
             }
+        }
+        // 前置也会被作者改（加了新依赖 / 去掉旧的），刷新时以工坊为准；
+        // 这次没抓到网页就保持原值，别把已有依赖洗空。
+        if !item.required_items.is_empty() {
+            self.required_items = item.required_items.clone();
         }
     }
 }
@@ -914,6 +930,10 @@ pub struct ModEntry {
     pub workshop_id: Option<String>,
     /// 工坊上的物品标题（原文，下载时记下来，vpk 里没有这个信息）
     pub workshop_title: Option<String>,
+    /// 这件物品的前置 MOD（工坊页「必需物品」），下载时存进 meta.json。
+    /// 详情面板用它显示「依赖」，并按 id 在库里查每一件是否已下载。
+    #[serde(default)]
+    pub required_items: Vec<crate::workshop::RequiredItem>,
     /// 工坊网页的中文标题（抓不到为 None）。界面按设置挑 `workshopTitle` / 这一份
     pub cn_title: Option<String>,
     /// 工坊发布时间（毫秒），只有工坊来源的 MOD 才有
@@ -1454,6 +1474,7 @@ fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> 
         custom_title: None,
         workshop_id: None,
         workshop_title: None,
+        required_items: Vec::new(),
         cn_title: None,
         published_at: None,
         workshop_description: None,
@@ -1550,6 +1571,8 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         {
             entry.workshop_title = Some(title.to_string());
         }
+        // 前置关系来自 MOD 自己的 meta.json（下载/校验时抓工坊页存的）
+        entry.required_items = meta.required_items.clone();
         // 中文标题单独挂一份：列表/详情选中「中文」时优先用它，选「原文」时不用
         if let Some(title) = meta
             .cn_title
@@ -2904,5 +2927,26 @@ mod tests {
         assert!(mods[0].has_image, "新加的封面要让缓存失效");
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 前置依赖跟着 meta.json 存取：下载时写进去，扫描时读出来。
+    /// 这里验证序列化往返（含老数据没有这个字段的情况）不丢依赖。
+    #[test]
+    fn required_items_survive_meta_roundtrip() {
+        let mut meta = FolderMeta::default();
+        meta.required_items = vec![crate::workshop::RequiredItem {
+            id: "3367039820".to_string(),
+            title: "Singleplayer Mode".to_string(),
+            preview_url: None,
+        }];
+        let json = serde_json::to_string(&meta).unwrap();
+        assert!(json.contains("requiredItems"), "{json}");
+        let back: FolderMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.required_items.len(), 1);
+        assert_eq!(back.required_items[0].id, "3367039820");
+
+        // 老 meta.json（没有这个字段）要能读成空依赖，不能报错
+        let old: FolderMeta = serde_json::from_str(r#"{"title":"老数据"}"#).unwrap();
+        assert!(old.required_items.is_empty());
     }
 }

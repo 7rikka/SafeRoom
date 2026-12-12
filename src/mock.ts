@@ -37,6 +37,7 @@ import type {
   ModAnalysis,
   ModDetail,
   ModEntry,
+  RequiredItem,
   ModList,
   QcItem,
   QcReport,
@@ -242,7 +243,7 @@ function demoMod(
   tags: string[],
   description: string,
   dayOffset: number,
-  extra: Partial<ModEntry> = {},
+  extra: Omit<Partial<ModEntry>, "requiredItems"> & { requiredItems?: RequiredItem[] } = {},
 ): ModEntry {
   return {
     fileName,
@@ -251,6 +252,7 @@ function demoMod(
     customTitle: null,
     workshopId: null,
     workshopTitle: null,
+    requiredItems: [],
     cnTitle: null,
     publishedAt: fileName.startsWith("workshop/") ? now - dayOffset * DAY - 30 * DAY : null,
     workshopDescription: fileName.startsWith("workshop/")
