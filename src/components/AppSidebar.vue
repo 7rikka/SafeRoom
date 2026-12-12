@@ -331,6 +331,15 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
   padding: 1px 6px;
   min-width: 22px;
   text-align: center;
+  /* 展开侧栏时宽度有 0.2s 过渡，`.collapsed` 一移除角标就立即可见，
+     但侧栏还没撑开，数字会短暂飘在窄栏外。延迟 0.16s 再淡入，
+     等宽度动画基本走完才出现。收起态仍用 display:none（见下方），不占 flex 空间、不挤歪居中图标。 */
+  animation: count-in 0.12s ease 0.16s both;
+}
+
+@keyframes count-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 .nav-item.active .count {
@@ -342,7 +351,11 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 .nav-item.pulse .count {
   color: #fff;
   background: var(--accent);
-  animation: nav-pulse 1.6s ease-in-out infinite;
+  /* 两个动画：count-in 负责展开后延迟淡入（backwards 让延迟期间保持透明），
+     nav-pulse 负责呼吸。都延迟 0.16s，避开侧栏宽度过渡。 */
+  animation:
+    count-in 0.12s ease 0.16s backwards,
+    nav-pulse 1.6s ease-in-out 0.28s infinite;
 }
 
 @keyframes nav-pulse {
@@ -374,6 +387,7 @@ onUnmounted(() => window.removeEventListener("resize", measureThumb));
 /*
  * 收起态不画角标：17px 图标上叠数字/红点都看不清，还容易误会成未读提醒。
  * 具体条数依然写在 title 里，悬停就能看到；展开侧栏后照常显示数字胶囊。
+ * display:none 保证收起时角标不占 flex 空间（不挤歪居中图标）、pulse 动画也不会漏出来。
  */
 .sidebar.collapsed .nav-item .count {
   display: none;

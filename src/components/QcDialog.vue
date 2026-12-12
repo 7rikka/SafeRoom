@@ -1097,15 +1097,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   list-style: none;
   margin: 0;
   padding: 0;
-  /* 一个问题一行太浪费横向空间：两列并排，只有一条时占满整行 */
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  align-items: start;
+  /* 两列瀑布流，卡片按内容高度自然堆叠：以前用 grid，同一行里最高的一张
+     会把矮卡片所在的格子一起撑高，中间留出一大块空白（见发现卡片那栏）。
+     columns 没有「行」的概念，卡片之间只留 column-gap，不再有对齐空隙。 */
+  columns: 2;
+  column-gap: 10px;
 }
 
-.qc-issues > .qc-issue:only-child {
-  grid-column: 1 / -1;
+/* 只有一张卡时别留半边空列，让它占满整行 */
+.qc-issues:has(> .qc-issue:only-child) {
+  columns: 1;
+}
+
+.qc-issues > .qc-issue {
+  /* 一张卡片不能被拆到两列；margin-bottom 就是卡片之间的间距 */
+  break-inside: avoid;
+  margin: 0 0 10px;
 }
 
 .qc-issue {
