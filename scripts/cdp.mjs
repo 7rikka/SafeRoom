@@ -98,6 +98,18 @@ const dump = await client.send("Runtime.evaluate", {
   returnByValue: true,
 });
 
+// 窗口被别的窗口盖住时 captureScreenshot 会返回上一帧（截图看着像没生效）。
+// 先让它到前台，否则「脚本改了但画面没变」这种误判很容易骗到自己。
+// 最小化状态下单靠 bringToFront 也拿不到新帧，得先把窗口恢复正常。
+try {
+  const win = await client.send("Browser.getWindowForTarget", { targetId: page.id });
+  await client.send("Browser.setWindowBounds", { windowId: win.windowId, bounds: { windowState: "normal" } });
+  await sleep(300);
+} catch {
+  // 老版本 WebView2 没有 Browser 域，退化成只提到前台
+}
+await client.send("Page.bringToFront");
+await sleep(400);
 const shot = await client.send("Page.captureScreenshot", { format: "png" });
 writeFileSync(outFile, Buffer.from(shot.data, "base64"));
 
