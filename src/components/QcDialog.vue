@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import type { QcIssue, QcRefFile, QcRefKind, QcReport } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
@@ -76,15 +76,66 @@ const contentFiles = computed(() => {
   return Math.max(0, c.fileCount - c.meta);
 });
 
+/**
+ * 「会生效」的分子：`counts.live` 里减掉冗余。
+ *
+ * `counts.live` 只按「路径落在游戏目录里」算，不关心有没有人引用——一个没人要的
+ * `body.vtf` 也照样算「会生效」，于是出现「13/15 会生效」配「3 个冗余」这种自相矛盾的
+ * 一行。冗余文件引擎根本不会加载，得从分子里扣掉。
+ *
+ * 游戏的「不读」（foreign）本来就不在 `live` 里，不用再扣。
+ * 用图上的标记算而不是后端的 `counts.redundant`：后者是 `graph.redundant.len()`，
+ * 万一混进一个 foreign 类的冗余，两边口径就对不上了。
+ */
+const redundantLive = computed(() => {
+  const files = props.report?.graph?.files ?? [];
+  return files.filter((f) => f.redundant && f.category === "live").length;
+});
+const liveFiles = computed(() => Math.max(0, (props.report?.counts?.live ?? 0) - redundantLive.value));
+
+/**
+ * 某一类占「解包后总字节」的百分比。
+ *
+ * 三类垃圾动辄几 MB，单看绝对值判断不了值不值得清——`851 B` 和 `3.3 MB` 摆在一起才有量级，
+ * 但真正决定「要不要为它重打包」的是比例。小于 0.1% 的写 `<0.1%`，别显示成 `0%`
+ * （否则看着像「一个字节都没有」，跟旁边那个体积自相矛盾）。
+ */
+function share(n: number): string {
+  const total = props.report?.counts?.bytes ?? 0;
+  if (total <= 0 || n <= 0) return "";
+  const pct = (n / total) * 100;
+  if (pct < 0.1) return "<0.1%";
+  return pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+}
+
 const stats = computed(() => {
   const c = props.report?.counts;
   if (!c) return [];
-  const out: Array<{ label: string; value: string; tone?: "warn" | "bad" }> = [
-    { label: "会生效", value: `${c.live} / ${contentFiles.value}` },
+  /** 体积只在真有内容时挂上去：0 字节的格子后面跟个「0 B」纯属噪音 */
+  const size = (n: number) => {
+    if (n <= 0) return "";
+    const pct = share(n);
+    return pct ? `${formatBytes(n)}（${pct}）` : formatBytes(n);
+  };
+  const out: Array<{
+    label: string;
+    value: string;
+    tone?: "warn" | "bad";
+    size?: string;
+    title?: string;
+  }> = [
+    {
+      label: "会生效",
+      value: `${liveFiles.value} / ${contentFiles.value}`,
+      title:
+        "落在游戏目录里、且不是冗余的文件数。分母是除元数据（addoninfo / 封面）外的全部文件；冗余和游戏不读的都没算进分子。",
+    },
     { label: "解包体积", value: formatBytes(c.bytes) },
   ];
-  if (c.aux > 0) out.push({ label: "说明/截图", value: String(c.aux) });
-  if (c.source > 0) out.push({ label: "工程文件", value: String(c.source), tone: "warn" });
+  if (c.aux > 0) out.push({ label: "说明/截图", value: String(c.aux), size: size(c.auxBytes) });
+  if (c.source > 0) {
+    out.push({ label: "工程文件", value: String(c.source), tone: "warn", size: size(c.sourceBytes) });
+  }
   if (c.wrapped > 0) out.push({ label: "压缩包", value: String(c.wrapped), tone: "bad" });
   if (c.nested > 0) out.push({ label: "多套一层", value: String(c.nested), tone: "bad" });
   if (c.typo > 0) out.push({ label: "路径不规范", value: String(c.typo), tone: "warn" });
@@ -96,9 +147,16 @@ const stats = computed(() => {
       tone: unused > 0 ? "warn" : undefined,
     });
   }
-  if (c.foreign > 0) out.push({ label: "游戏不读", value: String(c.foreign) });
+  if (c.foreign > 0) {
+    out.push({ label: "游戏不读", value: String(c.foreign), size: size(c.foreignBytes) });
+  }
   if (c.redundant > 0) {
-    out.push({ label: "冗余文件", value: String(c.redundant), tone: "warn" });
+    out.push({
+      label: "冗余文件",
+      value: String(c.redundant),
+      tone: "warn",
+      size: size(c.redundantBytes),
+    });
   }
   return out;
 });
@@ -116,7 +174,7 @@ const displayIssues = computed<QcIssue[]>(() => {
       code: "redundant-files",
       level: "info",
       title: "冗余文件",
-      detail: `这些文件没有任何其他文件引用，装进去也不会被游戏读取（共 ${redundant.length} 个）。地图、战役清单、脚本入口和模型配套文件已排除；只是占空间，不影响生效。`,
+      detail: `这些文件没有任何活着的文件引用，装进去也不会被游戏读取（共 ${redundant.length} 个，占 ${formatBytes(props.report?.counts?.redundantBytes ?? 0)}）。引用它的文件如果自己也没人要，一样算——所以作者改名留下的旧副本会成对出现在这里。地图、战役清单、脚本入口和模型配套文件已排除；只是占空间，不影响生效。`,
       count: redundant.length,
       samples: redundant,
     });
@@ -181,16 +239,95 @@ function expandTopLevel() {
   expandedOnce.value = true;
   tree.value.forEach((n) => n.folder && expanded.value.add(n.path));
 }
+
+/**
+ * 右上角图例兼筛选器：点一下只看这一类，再点一下复原（单选）。
+ *
+ * 单选而不是多选——这些类别是互斥的视角（一个文件不会既是配套又是冗余），
+ * 叠选只会得到空集，反而要用户自己试。
+ */
+type QcFilter =
+  | "overrides"
+  | "referenced"
+  | "model"
+  | "companion"
+  | "redundant"
+  | "missing"
+  | "foreign";
+
+const filter = ref<QcFilter | null>(null);
+const legendItems: Array<{ key: QcFilter; label: string; title: string }> = [
+  { key: "overrides", label: "覆盖", title: "会顶掉官方同名文件的" },
+  { key: "referenced", label: "引用", title: "被包内其他活着的文件引用的" },
+  { key: "model", label: "主件", title: "模型主件（MDL）" },
+  { key: "companion", label: "配套", title: "模型配套文件（VVD / VTX / PHY / ANI）" },
+  { key: "redundant", label: "冗余", title: "没有任何活着的文件引用（引用它的文件自己也没人要）" },
+  { key: "missing", label: "目标缺失", title: "它引用的文件不在包里" },
+  { key: "foreign", label: "不读", title: "路径或扩展名游戏不认的" },
+];
+
+function toggleFilter(key: QcFilter) {
+  filter.value = filter.value === key ? null : key;
+}
+
+/** 有「目标缺失」出边的文件：图例里那一项筛的就是它们 */
+const danglingSources = computed(() => {
+  const set = new Set<string>();
+  for (const e of props.report?.graph?.edges ?? []) {
+    if (!e.resolved) set.add(e.from);
+  }
+  return set;
+});
+
+function hitFilter(f: QcRefFile): boolean {
+  switch (filter.value) {
+    case "overrides":
+      return f.overrides;
+    case "referenced":
+      // 和树上的「引用」标一致：配套文件不算「被引用」，否则两种标同时出现
+      return f.referenced > 0 && !f.companion;
+    case "model":
+      return isModelHost(f);
+    case "companion":
+      return f.companion;
+    case "redundant":
+      return f.redundant;
+    case "missing":
+      return danglingSources.value.has(f.path);
+    case "foreign":
+      return f.category === "foreign";
+    default:
+      return true;
+  }
+}
+
 const visibleRows = computed(() => {
   expandTopLevel();
   const rows: Array<{ node: TreeNode; depth: number }> = [];
-  const walk = (nodes: TreeNode[], depth: number) => {
+  if (!filter.value) {
+    const walk = (nodes: TreeNode[], depth: number) => {
+      for (const n of nodes) {
+        rows.push({ node: n, depth });
+        if (n.folder && expanded.value.has(n.path)) walk(n.children, depth + 1);
+      }
+    };
+    walk(tree.value, 0);
+    return rows;
+  }
+  // 筛选态：忽略手动折叠，只留命中的文件，以及通往它们的目录（空目录不占行）
+  const walkFiltered = (nodes: TreeNode[], depth: number) => {
     for (const n of nodes) {
-      rows.push({ node: n, depth });
-      if (n.folder && expanded.value.has(n.path)) walk(n.children, depth + 1);
+      if (n.folder) {
+        const before = rows.length;
+        rows.push({ node: n, depth });
+        walkFiltered(n.children, depth + 1);
+        if (rows.length === before + 1) rows.pop();
+      } else if (n.file && hitFilter(n.file)) {
+        rows.push({ node: n, depth });
+      }
     }
   };
-  walk(tree.value, 0);
+  walkFiltered(tree.value, 0);
   return rows;
 });
 
@@ -198,6 +335,40 @@ function toggleFolder(path: string) {
   if (expanded.value.has(path)) expanded.value.delete(path);
   else expanded.value.add(path);
 }
+
+/**
+ * 全部展开 / 收起（和 VPK 工具箱结构树同一套做法）。
+ *
+ * 「全部收起」把集合清空即可——`expandTopLevel()` 只在第一次渲染时补第一层，
+ * 之后就交给用户，否则收起了又会被它自动弹回来。
+ */
+const expandablePaths = computed(() => {
+  const out: string[] = [];
+  const walk = (nodes: TreeNode[]) => {
+    for (const n of nodes) {
+      if (!n.folder) continue;
+      if (n.children.length) out.push(n.path);
+      walk(n.children);
+    }
+  };
+  walk(tree.value);
+  return out;
+});
+
+function expandAll() {
+  // 筛选态下树本来就只铺命中的分支，展开没意义，按钮这时是禁用的
+  expanded.value = new Set(expandablePaths.value);
+}
+
+function collapseAll() {
+  expanded.value = new Set();
+}
+
+const allExpanded = computed(
+  () =>
+    expandablePaths.value.length > 0 &&
+    expandablePaths.value.every((p) => expanded.value.has(p)),
+);
 
 /** 当前选中的文件 */
 const selectedPath = ref<string | null>(null);
@@ -252,6 +423,22 @@ const pathByKey = computed(() => {
   return m;
 });
 
+/** 按引用边上的 key 找回文件本体：找得到才给跳转（原版脚本点名的目标不在包里） */
+const fileByKey = computed(() => {
+  const m = new Map<string, QcRefFile>();
+  for (const f of props.report?.graph?.files ?? []) m.set(f.key, f);
+  return m;
+});
+
+const treeEl = ref<HTMLElement | null>(null);
+
+/** 自己也没人要的文件。它指着谁，那条边就等于不存在——界面上得标出来 */
+const deadKeys = computed(() => {
+  const s = new Set<string>();
+  for (const f of props.report?.graph?.files ?? []) if (f.redundant) s.add(f.key);
+  return s;
+});
+
 function setForFile(f: QcRefFile | undefined): CompanionSet | null {
   return f ? companionSets.value.byMember.get(f.key) ?? null : null;
 }
@@ -264,9 +451,29 @@ function setTitle(f: QcRefFile | undefined): string {
   const paths = set.members.map((k) => pathByKey.value.get(k) ?? k).join(" / ");
   return `同一套（${set.members.length}）：${paths}`;
 }
-function selectByKey(key: string) {
-  const f = props.report?.graph?.files.find((x) => x.key === key);
-  if (f) selectFile(f);
+/**
+ * 从右侧引用关系跳回左边的文件。
+ *
+ * 不能只是 `selectedFile = f`：目标可能被折叠的目录藏着，或者在当前筛选下根本不显示，
+ * 那样一点就像没反应。所以先把它的上级目录逐个展开、必要时清掉筛选，再滚动到可见位置。
+ */
+async function jumpTo(key: string) {
+  const f = fileByKey.value.get(key);
+  if (!f) return;
+  if (filter.value && !hitFilter(f)) filter.value = null;
+  const parts = f.path.split("/");
+  parts.pop();
+  let prefix = "";
+  for (const part of parts) {
+    prefix += `${part}/`;
+    expanded.value.add(prefix);
+  }
+  selectedPath.value = f.path;
+  await nextTick();
+  const el = treeEl.value?.querySelector<HTMLElement>(
+    `[data-path="${f.path.replace(/["\\]/g, "\\$&")}"]`,
+  );
+  el?.scrollIntoView({ block: "nearest" });
 }
 const selectedSet = computed<CompanionSet | null>(
   () => (selectedFile.value && setForFile(selectedFile.value)) ?? null,
@@ -291,6 +498,38 @@ const categoryText: Record<string, string> = {
   typo: "路径不规范",
   foreign: "游戏不读",
 };
+
+/**
+ * 树上「这类文件本来就不进游戏」的标签。
+ *
+ * 之前只有覆盖 / 引用 / 配套 / 冗余四种标，最该被看见的两类反而是全裸的：
+ * `addoninfo.txt` / `addonimage.jpg`（每个包都有，容易以为它们会进游戏）、
+ * 以及 materials 里放 png 这种「游戏不认」的文件。不给标就看着和普通资产一样。
+ *
+ * `tone` 定颜色：元数据是无害的灰，游戏不读用蓝色 info——它和「冗余」都是「这文件白带了」，
+ * 但成因不同：冗余是有人引用却没被引用的死资源，不读是路径/格式游戏根本不认。
+ * 之前两者都用了 warn 琥珀，在树里几乎分不开。
+ */
+function noteTag(
+  file?: QcRefFile | null,
+): { text: string; title: string; tone: "note" | "info" } | null {
+  switch (file?.category) {
+    case "meta":
+      return {
+        text: "元数据",
+        title: "游戏只在「附加内容」列表里用它显示标题和缩略图，不进游戏世界",
+        tone: "note",
+      };
+    case "foreign":
+      return {
+        text: "不读",
+        title: "路径或扩展名游戏不认，装了也不会被读取",
+        tone: "info",
+      };
+    default:
+      return null;
+  }
+}
 
 function onKey(e: KeyboardEvent) {
   if (e.key === "Escape") emit("close");
@@ -333,16 +572,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
               <div class="qc-verdict" :class="report.verdict">
                 <span class="qc-badge">{{ verdictText }}</span>
                 <span class="qc-when">
-                  {{ report.counts.live }} / {{ contentFiles }} 个文件会被游戏读取
+                  {{ liveFiles }} / {{ contentFiles }} 个文件会被游戏读取
                   · {{ formatRelative(report.checkedAt) }}
                 </span>
               </div>
               <p class="qc-note">{{ verdictNote }}</p>
 
               <div class="qc-stats">
-                <div v-for="s in stats" :key="s.label" class="qc-stat" :class="s.tone">
+                <div v-for="s in stats" :key="s.label" class="qc-stat" :class="s.tone" :title="s.title">
                   <span class="qc-stat-label">{{ s.label }}</span>
-                  <span class="qc-stat-value mono">{{ s.value }}</span>
+                  <span class="qc-stat-num">
+                    <span class="qc-stat-value mono">{{ s.value }}</span>
+                    <span v-if="s.size" class="qc-stat-size mono">{{ s.size }}</span>
+                  </span>
                 </div>
               </div>
 
@@ -389,22 +631,47 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   <span
                     v-if="report.graph.truncated"
                     class="qc-graph-partial"
-                    :title="`${report.graph.skipped} 个文件太大没解析，冗余数字只能当下限看`"
+                    :title="`${report.graph.skipped} 个文件太大没解析，它们引用谁看不到，冗余数字可能多算`"
                   >
                     （不完整）
                   </span>
                 </span>
                 <span class="qc-legend">
-                  <i class="qc-legend-dot overrides" />覆盖
-                  <i class="qc-legend-dot referenced" />引用
-                  <i class="qc-legend-dot model" />主件
-                  <i class="qc-legend-dot companion" />配套
-                  <i class="qc-legend-dot redundant" />冗余
-                  <i class="qc-legend-dot missing" />目标缺失
+                  <button
+                    v-for="item in legendItems"
+                    :key="item.key"
+                    class="qc-legend-btn"
+                    :class="{ on: filter === item.key }"
+                    :title="`${item.title}（点一下只看这一类，再点复原）`"
+                    @click="toggleFilter(item.key)"
+                  >
+                    <i class="qc-legend-dot" :class="item.key" />{{ item.label }}
+                  </button>
                 </span>
               </div>
               <div class="qc-detail-panes">
-                <div class="qc-tree">
+                <div class="qc-tree-wrap">
+                  <div class="qc-tree-bar">
+                    <span class="qc-tree-actions">
+                      <button
+                        class="qc-link"
+                        :disabled="!!filter || allExpanded || !expandablePaths.length"
+                        :title="filter ? '筛选时命中的分支已经全部展开' : '展开所有目录'"
+                        @click="expandAll"
+                      >
+                        <Icon name="arrowDown" :size="11" /> 全部展开
+                      </button>
+                      <button
+                        class="qc-link"
+                        :disabled="!!filter || !expandablePaths.length"
+                        :title="filter ? '筛选时命中的分支已经全部展开' : '只留第一层目录'"
+                        @click="collapseAll"
+                      >
+                        <Icon name="arrowUp" :size="11" /> 全部收起
+                      </button>
+                    </span>
+                  </div>
+                  <div ref="treeEl" class="qc-tree">
                   <button
                     v-for="row in visibleRows"
                     :key="row.node.path"
@@ -419,6 +686,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     }"
                     :title="setForFile(row.node.file) ? `${row.node.path}\n${setTitle(row.node.file)}` : row.node.path"
                     :style="{ paddingLeft: `${8 + row.depth * 15}px` }"
+                    :data-path="row.node.folder ? undefined : row.node.path"
                     @click="row.node.folder ? toggleFolder(row.node.path) : selectFile(row.node.file!)"
                   >
                     <span class="qc-tree-caret">{{ row.node.folder ? (expanded.has(row.node.path) ? "▾" : "▸") : "" }}</span>
@@ -442,9 +710,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         主件 · {{ setForFile(row.node.file)?.members.length }}
                       </span>
                       <span v-else-if="row.node.file?.companion" class="qc-tag companion" :title="setTitle(row.node.file)">配套</span>
-                      <span v-if="row.node.file?.redundant" class="qc-tag redundant" title="没有任何文件引用它">冗余</span>
+                      <span
+                        v-if="row.node.file?.redundant"
+                        class="qc-tag redundant"
+                        title="没有任何活着的文件引用它（引用它的文件自己也没人要）"
+                      >冗余</span>
+                      <span
+                        v-if="noteTag(row.node.file)"
+                        class="qc-tag"
+                        :class="noteTag(row.node.file)?.tone"
+                        :title="noteTag(row.node.file)?.title"
+                      >
+                        {{ noteTag(row.node.file)?.text }}
+                      </span>
                     </span>
                   </button>
+                  </div>
                 </div>
 
                 <div class="qc-refpanel">
@@ -455,7 +736,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         <span class="qc-ref-badge">{{ categoryText[selectedFile.category] ?? selectedFile.category }}</span>
                         <span class="qc-ref-badge mono">{{ formatBytes(selectedFile.bytes) }}</span>
                         <span v-if="selectedFile.overrides" class="qc-ref-badge overrides">覆盖原版</span>
-                        <span v-if="selectedFile.referenced > 0" class="qc-ref-badge referenced">
+                        <span
+                          v-if="selectedFile.referenced > 0"
+                          class="qc-ref-badge referenced"
+                          title="只算活着的引用方"
+                        >
                           被引用 {{ selectedFile.referenced }}
                         </span>
                         <span v-if="isModelHost(selectedFile)" class="qc-ref-badge model">模型主件</span>
@@ -490,7 +775,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                           <span class="qc-ref-kind" :class="p === selectedSet.model ? 'model' : 'companion'">
                             {{ p === selectedSet.model ? "主件" : "配套" }}
                           </span>
-                          <button class="qc-ref-target qc-set-link mono" :title="pathByKey.get(p) ?? p" @click="selectByKey(p)">
+                          <button class="qc-ref-target qc-set-link mono" :title="pathByKey.get(p) ?? p" @click="jumpTo(p)">
                             {{ pathByKey.get(p) ?? p }}
                           </button>
                         </li>
@@ -502,7 +787,15 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <ul v-if="outEdges.length" class="qc-ref-list">
                         <li v-for="(e, i) in outEdges" :key="`o${i}`" class="qc-ref-item">
                           <span class="qc-ref-kind" :class="e.kind">{{ refKindText[e.kind] }}</span>
-                          <span class="qc-ref-target mono" :title="e.to">{{ e.to }}</span>
+                          <button
+                            v-if="fileByKey.has(e.to)"
+                            class="qc-ref-target qc-ref-link mono"
+                            :title="`点击跳到 ${pathByKey.get(e.to) ?? e.to}`"
+                            @click="jumpTo(e.to)"
+                          >
+                            {{ e.to }}<span class="qc-ref-jump">跳转</span>
+                          </button>
+                          <span v-else class="qc-ref-target mono" :title="e.to">{{ e.to }}</span>
                           <span v-if="!e.resolved" class="qc-ref-missing" title="包里没有这个文件">缺失</span>
                         </li>
                       </ul>
@@ -514,7 +807,22 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <ul v-if="inEdges.length" class="qc-ref-list">
                         <li v-for="(e, i) in inEdges" :key="`i${i}`" class="qc-ref-item">
                           <span class="qc-ref-kind" :class="e.kind">{{ refKindText[e.kind] }}</span>
-                          <span class="qc-ref-target mono" :title="e.from">{{ e.from }}</span>
+                          <button
+                            v-if="fileByKey.has(e.from)"
+                            class="qc-ref-target qc-ref-link mono"
+                            :title="`点击跳到 ${pathByKey.get(e.from) ?? e.from}`"
+                            @click="jumpTo(e.from)"
+                          >
+                            {{ e.from }}<span class="qc-ref-jump">跳转</span>
+                          </button>
+                          <span v-else class="qc-ref-target mono" :title="e.from">{{ e.from }}</span>
+                          <span
+                            v-if="deadKeys.has(e.from)"
+                            class="qc-ref-dead"
+                            title="引用它的文件自己也没人要，这条引用救不了它"
+                          >
+                            引用方已死
+                          </span>
                         </li>
                       </ul>
                       <p v-else class="qc-ref-none">没有被任何文件引用。</p>
@@ -701,8 +1009,45 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-legend {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
   color: var(--text-3);
+}
+
+/**
+ * 图例每一项都是筛选开关。
+ *
+ * 从「带色点的说明文字」升级成按钮后，默认态要压得比正文还轻（不然七个按钮
+ * 抢走眼睛），只在 hover / 选中时浮起来。
+ */
+.qc-legend-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 10px;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+/* 按钮里的点靠 gap 定位，不再需要原来给行内文字留的左外边距 */
+.qc-legend-btn .qc-legend-dot {
+  margin-left: 0;
+}
+
+.qc-legend-btn:hover {
+  background: var(--hover);
+  color: var(--text-2);
+}
+
+.qc-legend-btn.on {
+  background: var(--hover-strong);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 
 .qc-legend-dot {
@@ -719,6 +1064,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-legend-dot.referenced { background: var(--text-3); }
 .qc-legend-dot.redundant { background: var(--warn); }
 .qc-legend-dot.missing { background: var(--danger); }
+.qc-legend-dot.foreign { background: var(--info-text); }
 
 .qc-detail-panes {
   flex: 1 1 auto;
@@ -729,6 +1075,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 }
 
 .qc-tree {
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -736,6 +1083,53 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   border-radius: 8px;
   padding: 4px 0;
   background: var(--fill);
+}
+
+/* 树上方那条工具行：文件数在左，展开/收起在右，和 VPK 工具箱结构树同一套交互 */
+.qc-tree-wrap {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  gap: 5px;
+}
+
+.qc-tree-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 4px 0 1px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.qc-tree-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.qc-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font-size: 11px;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.qc-link:hover:not(:disabled) {
+  color: var(--accent-text, var(--accent));
+}
+
+.qc-link:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .qc-tree-row {
@@ -828,6 +1222,18 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-tag.redundant {
   color: var(--warn-text);
   background: var(--warn-soft);
+}
+
+/* 元数据：比「引用」再淡一档，是一句说明而不是一条警告 */
+.qc-tag.note {
+  color: var(--text-3);
+  background: var(--hover-strong, var(--fill));
+}
+
+/* 游戏不读：蓝色 info，和琥珀的「冗余」拉开距离——两者都白带，成因不一样 */
+.qc-tag.info {
+  color: var(--info-text);
+  background: var(--info-soft);
 }
 
 .qc-refpanel {
@@ -1002,10 +1408,51 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--text);
 }
 
+/* 能跳过去的引用目标：做成按钮，但长得还是一条路径，只多一个「跳转」提示 */
+.qc-ref-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.qc-ref-link:hover {
+  color: var(--accent-text, var(--accent));
+}
+
+.qc-ref-jump {
+  flex: 0 0 auto;
+  font-size: 9px;
+  padding: 0 3px;
+  border-radius: 3px;
+  color: var(--accent-text, var(--accent));
+  background: var(--accent-soft, var(--fill));
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.qc-ref-link:hover .qc-ref-jump,
+.qc-ref-link:focus-visible .qc-ref-jump {
+  opacity: 1;
+}
+
 .qc-ref-missing {
   flex: 0 0 auto;
   font-size: 9.5px;
   color: var(--danger-text);
+}
+
+/* 引用方自己是冗余的：这条边在引擎里等于不存在 */
+.qc-ref-dead {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  color: var(--warn-text);
 }
 
 .qc-body {
@@ -1086,9 +1533,25 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--text-3);
 }
 
+.qc-stat-num {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  /* 数字长起来（「38 / 77」加体积）时别把格子撑破 */
+  min-width: 0;
+}
+
 .qc-stat-value {
   font-size: 13px;
   color: var(--text);
+}
+
+.qc-stat-size {
+  /* 体积 + 百分比顶到右边去，和左边那个数字保持一列对齐，方便逐格对比 */
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-3);
+  white-space: nowrap;
 }
 
 .qc-stat.warn .qc-stat-value {
