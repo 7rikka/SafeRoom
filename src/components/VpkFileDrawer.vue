@@ -4,6 +4,7 @@ import Icon from "@/components/Icon.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import type { VpkEntryView } from "@/types";
 import { formatBytes } from "@/utils";
+import { applyVolume, rememberVolume } from "@/composables/useMediaVolume";
 
 const props = defineProps<{
   entry: VpkEntryView | null;
@@ -21,6 +22,22 @@ const emit = defineEmits<{ close: [] }>();
 
 /** `<img>` / `<audio>` 解不开时给一句人话，而不是留一块空白 */
 const broken = ref(false);
+
+/**
+ * 音频预览的音量要跨文件、跨抽屉会话记住（试听一串音效时不用每次都重拖滑块）。
+ *
+ * 元素挂上就套一次记住的值：`<audio>` 用浏览器原生 controls，自己不会保留；
+ * 换 `src` 后 `loadedmetadata` 再套一次，防浏览器把内部状态清回默认。
+ */
+const audioEl = ref<HTMLAudioElement | null>(null);
+
+watch(
+  audioEl,
+  (el) => {
+    if (el) applyVolume(el);
+  },
+  { flush: "post" },
+);
 
 /**
  * 图片预览：和「VTF 解析」那块的预览框同一套（固定高度 + 棋盘格 + 右下角比例条），
@@ -221,7 +238,14 @@ const shownText = computed(() => {
               </div>
             </div>
             <div v-else class="audio-box">
-              <audio controls :src="entry.media.dataUrl" @error="broken = true" />
+              <audio
+                ref="audioEl"
+                controls
+                :src="entry.media.dataUrl"
+                @error="broken = true"
+                @loadedmetadata="audioEl && applyVolume(audioEl)"
+                @volumechange="audioEl && rememberVolume(audioEl)"
+              />
             </div>
             <p v-if="broken" class="note warn">
               这个文件解不开（可能是游戏专用的压缩格式，比如 Xbox ADPCM 音效），解包后用外部工具看。
