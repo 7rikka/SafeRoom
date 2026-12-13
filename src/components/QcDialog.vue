@@ -386,6 +386,13 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                   · {{ report.graph.edges.length }} 条引用
                   · <b class="qc-overrides-text">{{ report.graph.overrides }} 个覆盖原版</b>
                   · <b class="qc-redundant-text">{{ report.graph.redundant.length }} 个冗余</b>
+                  <span
+                    v-if="report.graph.truncated"
+                    class="qc-graph-partial"
+                    :title="`${report.graph.skipped} 个文件太大没解析，冗余数字只能当下限看`"
+                  >
+                    （不完整）
+                  </span>
                 </span>
                 <span class="qc-legend">
                   <i class="qc-legend-dot overrides" />覆盖
@@ -677,6 +684,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-redundant-text {
   color: var(--warn-text);
+}
+
+/* 冗余清单只是下限时的提示：跟着数字走，别另起一行打断这句统计 */
+.qc-graph-partial {
+  color: var(--warn-text);
+  cursor: help;
 }
 
 .qc-overrides-text {

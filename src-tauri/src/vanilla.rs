@@ -6,7 +6,8 @@
 //!   `pak01_dir.vpk`。只读目录树、不解包，五份加起来约 38000 条路径，几十毫秒。
 //! - **散装文件**：`left4dead2/{sound,materials,models,scripts,…}` 下真实存在的文件。
 //!   原版武士刀的 `sound/weapons/katana/*.wav` 就躺在散装目录里（VPK 里没有），
-//!   只在 VPK 里找会漏掉「换音效」这一类最常见的覆盖。
+//!   只在 VPK 里找会漏掉「换音效」这一类最常见的覆盖。内容根直属的零散文件
+//!   （`lights.rad`、`maplist.txt`、`gameinfo.txt`）与 `cfg/`、`reslists/` 也算。
 //!
 //! 顺带把原版音效脚本里的 `"wave"` 引用收进来：判冗余要用——MOD 换的同名音效，
 //! 引用方还留在原版 `scripts/game_sounds_*.txt` 里，只看 MOD 包内会把它误判成没人用。
@@ -49,6 +50,12 @@ const LOOSE_DIRS: &[&str] = &[
 
 /// 走散装目录的最大深度：正常资源最多七八层，防符号链接成环。
 const MAX_DEPTH: usize = 12;
+
+/// 内容根下、[`LOOSE_DIRS`] 之外还有两个引擎会读的小目录。
+///
+/// `cfg/`（`autoexec.cfg` / `listenserver.cfg`）和 `reslists/`（`engine.lst`）都在
+/// 内容根直属位置，原来一个都没索引，MOD 换同名文件时不会被标成「覆盖原版」。
+const ROOT_EXTRA_DIRS: &[&str] = &["cfg", "reslists"];
 
 #[derive(Debug, Default)]
 pub struct Vanilla {
@@ -126,14 +133,71 @@ fn load(game_dir: Option<&str>) -> Vanilla {
     }
 
     // ② 散装文件：后写覆盖前面的标签（散装本来就盖过 pak01）
-    for name in LOOSE_DIRS {
-        let dir = root.join("left4dead2").join(name);
-        let label = format!("散装 · {name}");
-        walk(&dir, &format!("{name}/"), &label, &mut out.paths, 0);
+    //
+    // `left4dead2/` 是基础内容根；DLC 和 update 是另几个内容根，里面的散装资源
+    // 有两种放法：`left4dead2_dlc1/left4dead2/sound/…`（整棵覆盖）和
+    // `update/sound/…`。只扫 `left4dead2/` 会把它们全漏掉，判「覆盖原版」时就
+    // 少一大片——update 换过的音效、DLC 补的贴图本来都算原版文件。
+    for name in PAKS {
+        let base = root.join(*name);
+        let mut roots = vec![base.clone()];
+        // 基础目录本身就是 `left4dead2`，再拼一层就是自己
+        if *name != "left4dead2" {
+            roots.push(base.join("left4dead2"));
+        }
+        for dir_root in roots {
+            for sub in LOOSE_DIRS {
+                let label = if *name == "left4dead2" {
+                    format!("散装 · {sub}")
+                } else {
+                    format!("散装 · {name} · {sub}")
+                };
+                walk(&dir_root.join(sub), &format!("{sub}/"), &label, &mut out.paths, 0);
+            }
+            // 内容根直属文件（`lights.rad`、`maplist.txt`、`gameinfo.txt`）——
+            // 它们不在任何 LOOSE_DIRS 里，漏了「覆盖原版」就会少数。
+            // 只取直属文件，不递归：同一层还有 `addons/`，把玩家装的 MOD 索引成
+            // 「原版」会把覆盖判定彻底搞反。
+            let root_label = if *name == "left4dead2" {
+                "散装 · 根".to_string()
+            } else {
+                format!("散装 · {name} · 根")
+            };
+            walk_root_files(&dir_root, &root_label, &mut out.paths);
+            for extra in ROOT_EXTRA_DIRS {
+                let label = if *name == "left4dead2" {
+                    format!("散装 · {extra}")
+                } else {
+                    format!("散装 · {name} · {extra}")
+                };
+                walk(&dir_root.join(extra), &format!("{extra}/"), &label, &mut out.paths, 0);
+            }
+        }
     }
 
     out.count = out.paths.len();
     out
+}
+
+/// 只索引内容根**直属**的文件，不递归（`addons/` 就在同一层，见调用处）。
+///
+/// `.vpk` 要跳过：`update/pak01_002.vpk` 这类是官方的**搜索路径归档**，不是
+/// 可覆盖的内容文件；不跳的话，包里带一个同名 `pak01_002.vpk` 就会被标成
+/// 「覆盖原版」（其实引擎根本不把它当同名文件读）。
+fn walk_root_files(dir: &Path, label: &str, out: &mut HashMap<String, String>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in read.flatten() {
+        if !entry.file_type().is_ok_and(|k| k.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".vpk") {
+            continue;
+        }
+        out.insert(name, label.to_string());
+    }
 }
 
 fn walk(dir: &Path, prefix: &str, label: &str, out: &mut HashMap<String, String>, depth: usize) {
@@ -166,7 +230,7 @@ fn walk(dir: &Path, prefix: &str, label: &str, out: &mut HashMap<String, String>
 ///
 /// Source 的音效路径相对 `sound/` 目录，且可能带 `>`（流式）、`)`（不延迟）
 /// 等前缀；这些前缀不是文件名的一部分，必须先剥掉。
-fn soundscript_waves(data: &[u8]) -> Vec<String> {
+pub(crate) fn soundscript_waves(data: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(data);
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
@@ -182,7 +246,8 @@ fn soundscript_waves(data: &[u8]) -> Vec<String> {
         let value = raw
             .trim()
             .trim_start_matches(|c: char| matches!(c, '>' | ')' | '#' | '*' | '@' | ' ' | '\t'));
-        let value = value.replace('\\', "/").to_ascii_lowercase();
+        // 同脚本侧：`weapons\\katana\\x.wav`（双反斜杠）也要折成正常的相对路径
+        let value = crate::qc::normalize(value);
         if value.ends_with(".wav") || value.ends_with(".mp3") || value.ends_with(".ogg") {
             let full = if value.starts_with("sound/") {
                 value
@@ -201,7 +266,7 @@ fn soundscript_waves(data: &[u8]) -> Vec<String> {
 ///
 /// 脚本只写名字，引擎自己去 `materials/vgui/hud/<名字>.vmt` 找——所以这里直接
 /// 补成材质路径。名字里已经带目录的（少见）按原样处理。
-fn melee_sprites(data: &[u8]) -> Vec<String> {
+pub(crate) fn melee_sprites(data: &[u8]) -> Vec<String> {
     const KEYS: &[&str] = &["sprite_active", "sprite_inactive", "sprite"];
     let text = String::from_utf8_lossy(data);
     let lower = text.to_ascii_lowercase();
@@ -229,10 +294,7 @@ fn melee_sprites(data: &[u8]) -> Vec<String> {
             let start = rest + q1 + 1;
             let Some(q2) = text[start..].find('"') else { break };
             from = start + q2 + 1;
-            let name = text[start..start + q2]
-                .trim()
-                .replace('\\', "/")
-                .to_ascii_lowercase();
+            let name = crate::qc::normalize(text[start..start + q2].trim());
             if name.is_empty() || name.starts_with('-') {
                 continue;
             }
@@ -307,5 +369,67 @@ mod tests {
         // 没装游戏 / 路径写错：不 panic，也不标覆盖
         assert!(load(None).paths.is_empty());
         assert!(load(Some("Z:\\nope")).paths.is_empty());
+    }
+
+    #[test]
+    fn loose_files_at_content_root_are_indexed() {
+        // 内容根直属的零散文件与 `cfg/`、`reslists/`：300 包复核里
+        // `lights.rad`、`cfg/autoexec.cfg`、`maplist.txt`、`reslists/engine.lst`
+        // 四个都没被索引，MOD 换了同名文件也不标「覆盖原版」。
+        let root = std::env::temp_dir().join("l4d2_vanilla_root_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        };
+        mk("left4dead2/lights.rad");
+        mk("left4dead2/maplist.txt");
+        mk("left4dead2/cfg/autoexec.cfg");
+        mk("left4dead2/reslists/engine.lst");
+        // `addons/` 在同一个目录里，但那是玩家装的 MOD，绝不能当成原版
+        mk("left4dead2/addons/x/addoninfo.txt");
+        // 官方搜索路径归档：不能被当成「可覆盖的内容文件」
+        mk("left4dead2/pak01_002.vpk");
+
+        let v = load(Some(root.to_str().unwrap()));
+        assert_eq!(v.paths.get("lights.rad").map(String::as_str), Some("散装 · 根"));
+        assert_eq!(v.paths.get("maplist.txt").map(String::as_str), Some("散装 · 根"));
+        assert!(v.paths.contains_key("cfg/autoexec.cfg"), "{:?}", v.count);
+        assert!(v.paths.contains_key("reslists/engine.lst"));
+        assert!(!v.paths.keys().any(|k| k.starts_with("addons/")), "addons 不是原版");
+        assert!(!v.paths.contains_key("pak01_002.vpk"), "vpk 归档不是内容文件");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loose_files_of_dlc_and_update_are_indexed() {
+        // DLC / update 是独立的内容根，散装资源各有两种放法：
+        // `update/sound/…` 和 `left4dead2_dlc1/left4dead2/sound/…`。
+        // 只扫 `left4dead2/` 时，这两个目录里的原版文件会被当成「MOD 新增」，不再标覆盖。
+        let root = std::env::temp_dir().join("l4d2_vanilla_loose_dlc_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        };
+        mk("left4dead2/sound/ui/click.wav");
+        mk("update/sound/weapons/new_rifle.wav");
+        mk("left4dead2_dlc1/left4dead2/materials/models/dlc_skin.vmt");
+
+        let v = load(Some(root.to_str().unwrap()));
+        assert!(v.paths.contains_key("sound/ui/click.wav"), "基础目录");
+        assert_eq!(
+            v.paths.get("sound/weapons/new_rifle.wav").map(String::as_str),
+            Some("散装 · update · sound"),
+            "update 下的散装音效"
+        );
+        assert_eq!(
+            v.paths.get("materials/models/dlc_skin.vmt").map(String::as_str),
+            Some("散装 · left4dead2_dlc1 · materials"),
+            "DLC 整棵覆盖的布局"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

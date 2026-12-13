@@ -103,9 +103,15 @@ pub struct RefGraph {
     pub redundant: Vec<String>,
     /// 覆盖了原版路径的文件数（界面上的「覆盖」标签）
     pub overrides: usize,
-    /// 实际解析了多少个文件的内容（预算截断时小于目标数）
+    /// 实际解包读了多少个文件（预算截断时小于目标数）
     pub scanned: usize,
-    /// 是否因为预算被截断（冗余列表可能不完整）
+    /// 因为体积上限 / 预算用尽而没读成的文件数
+    ///
+    /// 这批文件里的引用边全都不在图里，所以它们的「目标」可能被少算成冗余。
+    /// 有值就说明冗余清单是**下限**，不是权威结论。
+    #[serde(default)]
+    pub skipped: usize,
+    /// 引用图是否不完整（`skipped > 0`）：冗余列表可能偏多
     pub truncated: bool,
 }
 
@@ -114,28 +120,25 @@ const PER_FILE_CAP: usize = MAX_ENTRY_READ;
 /// 整张图的读取预算：单条质检读 64 MB 封顶，批量质检也不至于拖垮。
 const TOTAL_BUDGET: usize = 64 * 1024 * 1024;
 
-/// 会去读别的文件、或值得建出边的扩展名。
+/// 内容里真的写着别的文件路径的扩展名。
+///
+/// VVD / VTX / PHY / ANI 不在这里：它们和 MDL 是靠文件名隐式配对的，文件内容里
+/// 一个路径都没有，读进来只会白吃 [`TOTAL_BUDGET`]。模型配套关系由下面单独补
+/// `Companion` 边，不需要解包。
 fn ref_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "vmt" | "mdl" | "txt" | "res" | "vvd" | "vtx" | "phy" | "ani"
-    )
+    matches!(ext, "vmt" | "mdl" | "txt" | "res")
 }
 
 /// 只有「被引用才会被加载」的资源才可能是冗余。
 /// `addoninfo` / 说明 / 工程文件 / 地图本身都不算。
+///
+/// **不按目录整片豁免**。早先这里对 `maps/`、`missions/`、`modes/` 开头的一切直接
+/// 放行，本意是照顾那些「引擎按固定名字找」的入口（`maps/*.bsp`、`*_level_sounds.txt`、
+/// 各模式实体表）——可这些扩展名根本不在下面的候选表里，豁免本来就多余；副作用却是
+/// 把错放进 `maps/` 的 `.vmt/.vtf/.wav` 也一起放过了（300 包复核里就有作者把贴图
+/// 丢进 `maps/c10m1_caves/concrete/`，引擎永远读不到，质检一声不响）。
 fn redundancy_candidate(key: &str, ext: &str) -> bool {
     if !matches!(ext, "vtf" | "vmt" | "wav" | "mp3" | "ogg" | "pcf" | "res") {
-        return false;
-    }
-    // 引擎按固定名字找的入口：地图、战役清单、模式、脚本配置、界面布局入口
-    if key.starts_with("maps/") || key.starts_with("missions/") || key.starts_with("modes/") {
-        // 但 materials/materials/ 这类放错目录的贴图仍算候选
-        if !key.starts_with("materials/materials/") && !key.starts_with("materials/vgui/vgui/") {
-            return false;
-        }
-    }
-    if key.starts_with("scripts/") && ext == "txt" {
         return false;
     }
     !key.contains("addoninfo") && !key.contains("addonimage")
@@ -157,78 +160,209 @@ fn ext_of(path: &str) -> &str {
     }
 }
 
-fn read_limited<'a>(vpk: &VpkArchive, e: &'a VpkEntry, budget: &mut usize) -> Option<Vec<u8>> {
-    let size = e.preload.len() + e.length as usize;
-    if size > PER_FILE_CAP || size > *budget {
-        return None;
-    }
-    *budget -= size;
-    vpk.read_entry(e).ok()
+/// 没读成的原因。区分「体积限制」和「读坏了」：前者说明图不完整，要告诉用户；
+/// 后者是包本身有坏条目，引用图里那条边本来也不存在。
+enum Skip {
+    /// 超过单文件读取上限
+    Oversize,
+    /// 本次质检的整体预算已经不够
+    Budget,
+    /// 读盘 / 解包失败
+    Failed,
 }
 
-/// 从 VMT 文本里抠出贴图参数值。`$basetexture "foo\bar"` → `foo\bar`。
+fn read_limited(vpk: &VpkArchive, e: &VpkEntry, budget: &mut usize) -> Result<Vec<u8>, Skip> {
+    let size = e.preload.len() + e.length as usize;
+    if size > PER_FILE_CAP {
+        return Err(Skip::Oversize);
+    }
+    if size > *budget {
+        return Err(Skip::Budget);
+    }
+    let Ok(data) = vpk.read_entry(e) else {
+        return Err(Skip::Failed);
+    };
+    *budget -= size;
+    Ok(data)
+}
+
+/// VMT 里「值就是一张贴图」的参数名（小写）。
+///
+/// 早先这里只有 16 个键，L4D2 模型 / 皮肤常用的 `$iris`、`$fleshinteriortexture`、
+/// `$rimmask`、`$corneamap` 全漏在外面——那些 VTF 就被算成「没人引用」。现在按
+/// Source 引擎的材质参数补全；自定义 shader 没法穷举，靠 [`vmt_textures`] 里的
+/// 「值带路径分隔符就当贴图」兜底。
+const VMT_TEXTURE_KEYS: &[&str] = &[
+    "$basetexture",
+    "$basetexture2",
+    "$basetexture3",
+    "$basetexture4",
+    "$bumpmap",
+    "$bumpmap2",
+    "$bumpmap3",
+    "$detail",
+    "$detail2",
+    "$envmap",
+    "$envmapmask",
+    "$envmapmask2",
+    "$normalmap",
+    "$normalmap2",
+    "$selfillummask",
+    "$phongexponenttexture",
+    "$lightwarptexture",
+    "$lightwarptexture2",
+    "$lightmap",
+    "$blendmodulatetexture",
+    "$hdrcompressedtexture",
+    "$hdrbasetexture",
+    "$hdrbumpmap",
+    "$hdrdetail",
+    "$texture1",
+    "$texture2",
+    "$texture3",
+    "$texture4",
+    "$iris",
+    "$eyeball",
+    "$corneamap",
+    "$corneatexture",
+    "$fleshinteriortexture",
+    "$fleshbordertexture",
+    "$fleshbordertexture1",
+    "$bloodcolortexture",
+    "$rimmask",
+    "$flowmap",
+    "$abovewateroverlay",
+    "$underwateroverlay",
+    "$tintmasktexture",
+    "$refracttinttexture",
+    "$refracttexture",
+    "$snowtexture",
+    "$snowbumpmap",
+    "$emissiveblendbasetexture",
+    "$emissiveblendflowtexture",
+    "$emissivemask",
+    "$decaltexture",
+    "$cloaktexture",
+];
+
+/// VMT 的 token 流：引号里的整段算一个 token（去引号），`{` `}` 和空白当分隔符，
+/// `//` 到行尾是注释。
+///
+/// `"$basetexture" "models/x"` 和 `$basetexture models/x` 两种写法切出来一样。
+fn vmt_tokens(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' {
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'"' {
+                j += 1;
+            }
+            if j > start {
+                out.push(&text[start..j]);
+            }
+            i = j + 1;
+            continue;
+        }
+        if c.is_ascii_whitespace() || c == b'{' || c == b'}' {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'"'
+            && bytes[i] != b'{'
+            && bytes[i] != b'}'
+        {
+            i += 1;
+        }
+        out.push(&text[start..i]);
+    }
+    out
+}
+
+/// 从 VMT 里抠出贴图路径。`$basetexture "foo\bar"` → `foo/bar`。
+///
+/// 判定条件：键在 [`VMT_TEXTURE_KEYS`] 里，或者值里带 `/` / `\`（自定义 shader 的
+/// 贴图参数只能这么认）。多出来的边如果目标不在包里，`resolved` 是 false，
+/// 不参与入度统计，不会污染冗余结论。
 fn vmt_textures(data: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(data);
-    let lower = text.to_ascii_lowercase();
-    const KEYS: &[&str] = &[
-        "$basetexture",
-        "$bumpmap",
-        "$detail",
-        "$envmapmask",
-        "$normalmap",
-        "$selfillummask",
-        "$phongexponenttexture",
-        "$lightmap",
-        "$lightwarptexture",
-        "$blendmodulatetexture",
-        "$texture2",
-        "$texture1",
-        "$hdrcompressedtexture",
-        "$basetexture2",
-        "$bumpmap2",
-        "$hdrbasetexture",
-    ];
+    let toks = vmt_tokens(&text);
     let mut out = Vec::new();
-    for key in KEYS {
-        let mut from = 0;
-        while let Some(pos) = lower[from..].find(key) {
-            let at = from + pos + key.len();
-            // 键后面必须空白 / 引号，避免 `$basetexture2` 被 `$basetexture` 截到
-            if lower.as_bytes().get(at).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-                from = at;
-                continue;
-            }
-            // 键本身可能带引号：`"$basetexture" "models/x"` 才是 VMT 的常见写法
-            // （VMT 编辑器、Valve 自己产出的都是这种）。这里先把键的右引号剥掉，
-            // 否则下面取到的是一个空格，整张贴图就被当成没人引用了。
-            let mut rest = text[at..].trim_start();
-            if rest.starts_with('"') {
-                rest = rest[1..].trim_start();
-            }
-            let val = if let Some(r) = rest.strip_prefix('"') {
-                r.split('"').next().unwrap_or("")
-            } else {
-                // 值没写引号：截到空白 / `}` / 下一个引号为止
-                rest.split(|c: char| c.is_whitespace() || c == '}' || c == '"')
-                    .next()
-                    .unwrap_or("")
-            };
-            let val = val.trim().replace('\\', "/");
-            // env_cubemap 是引擎内置，不是包内文件；"-" 开头的也是占位符
-            if !val.is_empty() && !val.starts_with('-') && val.to_ascii_lowercase() != "env_cubemap" {
-                out.push(val.to_ascii_lowercase());
-            }
-            from = at;
+    let mut i = 0usize;
+    while i + 1 < toks.len() {
+        let key = toks[i];
+        let lower_key = key.to_ascii_lowercase();
+        // VGUI 图集是另一种格式：没有 `$` 键，只有一层 `"file"` 指向真正的贴图
+        //   "TextureData" { "icon_x" { "file" "vgui/hud/icon_x" … } }
+        // 近战 HUD 图标（`scripts/melee/*.txt` 的 sprite_active）就靠它落到 .vtf。
+        let is_tex_key = lower_key == "file" || VMT_TEXTURE_KEYS.contains(&lower_key.as_str());
+        if !key.starts_with('$') && lower_key != "file" {
+            i += 1;
+            continue;
         }
+        let val = toks[i + 1];
+        let looks_like_path = val.contains('/') || val.contains('\\');
+        // 值不是路径、键也不在白名单：**只前进一格**。
+        //
+        // 早先这里 `i += 2`，把紧跟其后的真键当成值吃掉了：`"resultVar" "$frame"`
+        // 后面那条 `$lightwarptexture "…/lightwarp"` 就是这么丢的（值为 `$` 开头
+        // 的键）——对应 VTF 被算成没人引用。宁可让下一个 token 当一次键试一遍。
+        if !looks_like_path && !is_tex_key {
+            i += 1;
+            continue;
+        }
+        // 反斜杠、大小写、连续 `/` 都按全局规范走（`/foo/bar` 与 `foo//bar` 都是
+        // 作者写出来的真实写法，不折叠就跟目录树对不上）
+        let val = crate::qc::normalize(val.trim());
+        // env_cubemap 是引擎内置立方图，不是包内文件；`-` 是占位符；`$`/`#` 是
+        // VMT 自己的变量与本地化键，都不是路径。
+        if !val.is_empty()
+            && !val.starts_with('-')
+            && !val.starts_with('$')
+            && !val.starts_with('#')
+            && val != "env_cubemap"
+        {
+            out.push(val);
+            i += 2;
+            continue;
+        }
+        // 值是变量 / 占位符：同样只前进一格，别把后面的真键吞了
+        i += 1;
     }
     out
 }
 
 /// 从脚本文本里抠出完整路径。
+///
+/// 根目录按引擎的搜索路径列：少了 `particles/` 时，`maps/*_particles.txt` 里点名的
+/// 粒子文件就全成了「没人引用」。
 fn script_paths(data: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(data);
+    // 先统一分隔符：作者导出的清单常是 `materials\nmrih_mall\x.vmt` 这种 Windows 写法，
+    // 只找 `materials/` 会整份漏掉（材质清单 temp.txt 就是这么写的）。
+    let text = String::from_utf8_lossy(data).replace('\\', "/");
     let lower = text.to_ascii_lowercase();
-    const ROOTS: &[&str] = &["models/", "materials/", "sound/", "scripts/", "resource/"];
+    const ROOTS: &[&str] = &[
+        "models/",
+        "materials/",
+        "sound/",
+        "scripts/",
+        "resource/",
+        "particles/",
+        "scenes/",
+        "media/",
+    ];
     const EXTS: &[&str] = &[".mdl", ".vmt", ".vtf", ".wav", ".mp3", ".ogg", ".txt", ".res", ".pcf", ".ani"];
     let mut out = Vec::new();
     for root in ROOTS {
@@ -258,9 +392,84 @@ fn script_paths(data: &[u8]) -> Vec<String> {
     out
 }
 
+/// 脚本 / 界面布局里「只写名字、不写扩展名」的图片键。
+///
+/// 引擎按名字去 `materials/vgui/` 找材质，写全路径的少见。`posterImage` 是 L4D2
+/// 近战武器选择界面那张海报（`scripts/melee/*.txt`），漏了它海报贴图就成了冗余。
+///
+/// `OuttroImage` 是战役清单（`missions/*.txt`）里写结局字幕图的那个键——L4D2 原文
+/// 就是三个 t。整包只有它会引用 `materials/vgui/outrotitle_*`，漏一个键就是一整屏
+/// 结局图被判冗余（300 包复核里 27 条）。
+const SCRIPT_IMAGE_KEYS: &[&str] =
+    &["image", "outtroimage", "outroimage", "chapterimage", "posterimage", "spritename", "hudimage", "icon"];
+
+/// 从脚本文本里抠出「图片名」。返回的是原名（可能带 `vgui/hud/` 这种相对目录），
+/// 真正的落点由 [`image_candidates`] 展开——引擎的搜索路径不止一条。
+fn script_images(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let toks = vmt_tokens(&text);
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < toks.len() {
+        let key = toks[i].to_ascii_lowercase();
+        if !SCRIPT_IMAGE_KEYS.contains(&key.as_str()) {
+            i += 1;
+            continue;
+        }
+        // 用全局规范化：清单里常写成 `vgui\\OutroTitle_X`（两个反斜杠），只做
+        // `replace('\\', "/")` 会留下 `vgui//outrotitle_x`，候选路径就全对不上了
+        let val = crate::qc::normalize(toks[i + 1].trim());
+        if !val.is_empty()
+            && !val.starts_with('-')
+            && !val.starts_with('$')
+            && !val.starts_with('#')
+            && !val.contains(' ')
+        {
+            out.push(val);
+            i += 2;
+            continue;
+        }
+        // 值是变量 / 空值：只前进一格，否则下一个真键会被当成值吃掉（同 `vmt_textures`）
+        i += 1;
+    }
+    out
+}
+
+/// 一个图片名可能落在哪些路径上（按优先级）。引擎先在 `materials/vgui/` 找，
+/// `hud/xxx` 这种再套一层 `hud/`。
+fn image_candidates(name: &str) -> Vec<String> {
+    let stem = name
+        .strip_suffix(".vmt")
+        .or_else(|| name.strip_suffix(".vtf"))
+        .unwrap_or(name);
+    let vmt = format!("{stem}.vmt");
+    let vtf = format!("{stem}.vtf");
+    // 已经写了 materials/ 的，别再套一层（`materials/materials/` 就是 typo）
+    if stem.starts_with("materials/") {
+        return vec![vmt, vtf];
+    }
+    // `OuttroImage "vgui\\OutroTitle_LB2012"`：作者已经把 `materials/vgui` 省成
+    // `vgui/` 写在值里了，再套一层就成了 `materials/vgui/vgui/…`
+    if let Some(rest) = stem.strip_prefix("vgui/") {
+        return vec![
+            format!("materials/vgui/{rest}.vmt"),
+            format!("materials/vgui/{rest}.vtf"),
+            vmt,
+        ];
+    }
+    vec![
+        format!("materials/vgui/{vmt}"),
+        format!("materials/vgui/hud/{vmt}"),
+        format!("materials/{vmt}"),
+        vmt,
+        format!("materials/vgui/{vtf}"),
+    ]
+}
+
 /// 从 RES 布局里抠出 `image` 字段的图片名（不带扩展名）。
 fn res_images(data: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(data);
+    // 同 script_paths：老作者的 .res 里有反斜杠路径
+    let text = String::from_utf8_lossy(data).replace('\\', "/");
     let lower = text.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut from = 0;
@@ -297,10 +506,21 @@ fn res_images(data: &[u8]) -> Vec<String> {
     out
 }
 
-/// 从 BSP 的 texdata 字符串表取出材质名。L4D2 用的是 VBSP v20/21：
-/// 头部 4 字节版本 + 64 个 lump（每个 8 字节 offset/len），
-/// lump 43 = TexdataStringTable（i32 偏移数组），lump 44 = TexdataStringData。
-/// 只读这两个 lump（通常几 KB），不碰几十 MB 的几何数据。
+/// 从 BSP 的 texdata 字符串表取出材质名。
+///
+/// L4D2 用 VBSP：头部 `int ident; int version; lump_t lumps[64];`，每个 lump 16 字节，
+/// 但**字段顺序按版本变**：
+/// - v20 及以前（橙盒前的老地图）：`fileofs / filelen / version / fourCC`；
+/// - v21 起（L4D2 原生地图）：`version / fileofs / filelen / fourCC`。
+///
+/// 只按一种顺序读，另一种地图的 lump 表全是垃圾——移植来的老战役（jap5、
+/// dworld 那种）就一张贴图都认不出来。所以按版本先试对应的顺序，解不出名字再试另一种。
+///
+/// 两个 lump 的分工：43 = 字符串池（NUL 结尾字符串），44 = 偏移表（i32 数组）。
+/// 早先把这对编号写反了，现在两个方向都解一遍、取合法名多的那个（见
+/// [`decode_texstrings`]）。
+///
+/// 只读这两个 lump（几十 KB 到几百 KB），不碰几十 MB 的几何数据。
 fn bsp_materials(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
     let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
         return Vec::new();
@@ -308,54 +528,141 @@ fn bsp_materials(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
     if head.len() < 8 + 64 * 16 {
         return Vec::new();
     }
-    // L4D2 的 VBSP v21：每个 lump 16 字节，字段顺序 version / fileofs / filelen / fourcc
+    let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    // 先按版本该有的顺序来，不行再换
+    let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
+    for offsets_first in layouts {
+        let names = bsp_materials_with(vpk, e, &head, offsets_first);
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    Vec::new()
+}
+
+/// `offsets_first`：lump 里 `fileofs` 是否排在 `version` 前面（v20 及以前）。
+fn bsp_materials_with(
+    vpk: &VpkArchive,
+    e: &VpkEntry,
+    head: &[u8],
+    offsets_first: bool,
+) -> Vec<String> {
     let lump = |i: usize| -> Option<(u32, u32)> {
         let at = 8 + i * 16;
-        let off = u32::from_le_bytes(head[at + 4..at + 8].try_into().ok()?);
-        let len = u32::from_le_bytes(head[at + 8..at + 12].try_into().ok()?);
+        let (off_at, len_at) = if offsets_first { (at, at + 4) } else { (at + 4, at + 8) };
+        let off = u32::from_le_bytes(head[off_at..off_at + 4].try_into().ok()?);
+        let len = u32::from_le_bytes(head[len_at..len_at + 4].try_into().ok()?);
         Some((off, len))
     };
-    let (Some((a_off, a_len)), Some((b_off, b_len))) = (lump(43), lump(44)) else {
+    let read_lump = |off: u32, len: u32| -> Option<Vec<u8>> {
+        // 偏移表正常几十 KB，字符串池几百 KB；超过 16 MB 的一定不是我们要的表
+        if len == 0 || len as usize > 16 * 1024 * 1024 {
+            return None;
+        }
+        vpk.read_entry_range(e, off as u64, len as usize).ok()
+    };
+    let (Some((s_off, s_len)), Some((t_off, t_len))) = (lump(43), lump(44)) else {
         return Vec::new();
     };
-    // 标准 VBSP：43=string table(4 字节偏移数组)，44=string data。
-    // 有些地图把两张表对调（43 的长度刚好是 4 的倍数也不奇怪），
-    // 用「哪段看起来是连续 NUL 结尾的字符串」来判。
-    let (tbl_off, tbl_len, data_off, data_len) = if a_len > 0 && a_len < 4 * 1024 * 1024
-        && b_len > 0 && b_len < 16 * 1024 * 1024
-        && (a_len > 64 * 1024 || a_len % 4 != 0)
-    {
-        (b_off, b_len, a_off, a_len)
+    let (Some(strings), Some(table)) = (read_lump(s_off, s_len), read_lump(t_off, t_len)) else {
+        return Vec::new();
+    };
+
+    // 标准（44=表、43=池）；对调的魔改地图两个方向都试，取解出名字多的那个
+    let (standard, score_standard) = decode_texstrings(&table, &strings);
+    let (flipped, score_flipped) = decode_texstrings(&strings, &table);
+    if score_flipped > score_standard {
+        flipped
     } else {
-        (a_off, a_len, b_off, b_len)
-    };
-    if tbl_len == 0 || tbl_len > 2 * 1024 * 1024 || data_len == 0 || data_len > 16 * 1024 * 1024 {
-        return Vec::new();
+        standard
     }
-    let (Ok(tbl), Ok(strings)) = (
-        vpk.read_entry_range(e, tbl_off as u64, tbl_len as usize),
-        vpk.read_entry_range(e, data_off as u64, data_len as usize),
-    ) else {
-        return Vec::new();
-    };
+}
+
+/// 把「i32 偏移数组 + 字符串池」解成材质名。返回 (名字, 合法项数)。
+///
+/// 合法项数是用来给两个方向打分的：真正的偏移表几乎条条都指到一段可打印的
+/// 材质名，而拿字符串池当偏移表会解出一堆越界偏移，得 0 分。
+fn decode_texstrings(tbl: &[u8], data: &[u8]) -> (Vec<String>, usize) {
     let mut out = Vec::new();
+    if tbl.is_empty() || tbl.len() % 4 != 0 || data.is_empty() {
+        return (out, 0);
+    }
+    let mut score = 0usize;
     for chunk in tbl.chunks_exact(4) {
         let off = u32::from_le_bytes(chunk.try_into().unwrap()) as usize;
-        if off >= strings.len() {
+        if off >= data.len() {
             continue;
         }
-        let end = strings[off..]
-            .iter()
-            .position(|b| *b == 0)
-            .map(|n| off + n)
-            .unwrap_or(strings.len());
-        let name = String::from_utf8_lossy(&strings[off..end]);
-        let name = name.trim().replace('\\', "/").to_ascii_lowercase();
-        if !name.is_empty() && name != "**" && !name.starts_with('/') {
-            out.push(name);
+        let rest = &data[off..];
+        let Some(n) = rest.iter().position(|b| *b == 0) else {
+            continue;
+        };
+        let raw = &rest[..n];
+        // 材质名是纯 ASCII 可打印字符，长度不会太离谱
+        if raw.is_empty() || raw.len() > 256 || !raw.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            continue;
         }
+        let name = String::from_utf8_lossy(raw)
+            .trim()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if name.is_empty() || name.starts_with('/') {
+            continue;
+        }
+        // `**` 是「无材质」的合法条目：算有效项（打分用），但不产生引用
+        if name == "**" {
+            score += 1;
+            continue;
+        }
+        // 材质名里一定有字母；纯数字 / 纯符号是解错方向的信号
+        if !name.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        score += 1;
+        out.push(name);
     }
-    out
+    (out, score)
+}
+
+/// 记一条边。`to` 规范化成包内可比的形式；指向自己、空路径的直接丢。
+///
+/// `resolved` 只在这里判：目标真的是包里的一条路径才算。所以上层可以放心地
+/// 「宁可多猜几个候选路径」——猜错的那几条不成边，也不参与入度。
+fn push_edge(
+    edges: &mut Vec<RefEdge>,
+    from: &str,
+    raw_to: &str,
+    kind: RefKind,
+    map: &HashMap<String, String>,
+) {
+    let to = crate::qc::normalize(raw_to);
+    if to.is_empty() || to == crate::qc::normalize(from) {
+        return;
+    }
+    let resolved = map.contains_key(&to);
+    edges.push(RefEdge {
+        from: from.to_string(),
+        to,
+        kind,
+        resolved,
+    });
+}
+
+/// 只在「候选里真有包里存在的路径」时才建边。RES / 脚本里的图片名都要试几条
+/// 落点，猜不中就当没引用，别在引用面板里铺一堆不存在的路径。
+fn push_best(
+    edges: &mut Vec<RefEdge>,
+    from: &str,
+    cands: &[String],
+    kind: RefKind,
+    map: &HashMap<String, String>,
+) {
+    if let Some(best) = cands
+        .iter()
+        .find(|c| map.contains_key(&crate::qc::normalize(c)))
+    {
+        push_edge(edges, from, best, kind, map);
+    }
 }
 
 /// 建一张引用图。纯函数（只读 VPK），可以直接拿测试包跑。
@@ -369,20 +676,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
     let mut edges: Vec<RefEdge> = Vec::new();
     let mut budget = TOTAL_BUDGET;
     let mut scanned = 0usize;
-
-    let push = |edges: &mut Vec<RefEdge>, from: &str, raw_to: &str, kind: RefKind, map: &HashMap<String, String>| {
-        let to = crate::qc::normalize(raw_to);
-        if to.is_empty() || to == crate::qc::normalize(from) {
-            return;
-        }
-        let resolved = map.contains_key(&to);
-        edges.push(RefEdge {
-            from: from.to_string(),
-            to,
-            kind,
-            resolved,
-        });
-    };
+    let mut skipped = 0usize;
 
     for e in &vpk.entries {
         let key = crate::qc::normalize(&e.path);
@@ -397,7 +691,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                     format!("materials/{name}")
                 };
                 let target = if target.ends_with(".vmt") { target } else { format!("{target}.vmt") };
-                push(&mut edges, &key, &target, RefKind::BspTexture, &path_map);
+                push_edge(&mut edges, &key, &target, RefKind::BspTexture, &path_map);
             }
             continue;
         }
@@ -405,11 +699,15 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         if !ref_ext(ext) {
             continue;
         }
-        if budget == 0 {
-            break;
-        }
-        let Some(data) = read_limited(vpk, e, &mut budget) else {
-            continue;
+        let data = match read_limited(vpk, e, &mut budget) {
+            Ok(d) => d,
+            // 读坏了：这条边本来也不存在，不算「图不完整」
+            Err(Skip::Failed) => continue,
+            // 体积超限 / 预算没了：包里有东西我们没看，冗余清单只能算下限
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
         scanned += 1;
 
@@ -422,38 +720,49 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                         format!("materials/{tex}")
                     };
                     let target = if target.ends_with(".vtf") { target } else { format!("{target}.vtf") };
-                    push(&mut edges, &key, &target, RefKind::VmtTexture, &path_map);
+                    push_edge(&mut edges, &key, &target, RefKind::VmtTexture, &path_map);
                 }
             }
             "mdl" => {
                 if let Some(mats) = crate::model_refs::mdl_materials(&data) {
                     for mat in mats {
-                        push(&mut edges, &key, &mat, RefKind::MdlTexture, &path_map);
+                        push_edge(&mut edges, &key, &mat, RefKind::MdlTexture, &path_map);
                     }
                 }
             }
             "txt" => {
                 for raw in script_paths(&data) {
-                    push(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                }
+                // soundscript 的 `"wave" "weapons/x.wav"` 相对 `sound/` 写，
+                // 近战脚本的 `"sprite_active" "icon_katana"` 只有名字：
+                // 这两种都是引擎会读、脚本里却没有完整路径的引用。
+                for raw in crate::vanilla::soundscript_waves(&data) {
+                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                }
+                for raw in crate::vanilla::melee_sprites(&data) {
+                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                }
+                for name in script_images(&data) {
+                    push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
                 }
             }
             "res" => {
                 for name in res_images(&data) {
-                    // 引擎按名字去 resource/ 找，尝试几种常见落点
+                    // 引擎按名字去 resource/ 找；作者也常写成相对 materials/ 的
+                    // 完整材质路径（`"image" "r2l/vgui/menu_mode_arena"`），
+                    // 少这一条候选，那一整批菜单图就会被算成没人引用。
                     let candidates = [
                         format!("resource/{name}.vtf"),
                         format!("resource/{name}.vmt"),
                         format!("resource/ui/{name}.vtf"),
+                        format!("materials/{name}.vmt"),
+                        format!("materials/{name}.vtf"),
                         format!("materials/vgui/{name}.vmt"),
                         format!("materials/vgui/{name}.vtf"),
                         name.clone(),
                     ];
-                    let best = candidates
-                        .iter()
-                        .find(|c| path_map.contains_key(&crate::qc::normalize(c)))
-                        .cloned()
-                        .unwrap_or_else(|| format!("resource/{name}.vtf"));
-                    push(&mut edges, &key, &best, RefKind::ResImage, &path_map);
+                    push_best(&mut edges, &key, &candidates[..], RefKind::ResImage, &path_map);
                 }
             }
             _ => {}
@@ -472,7 +781,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         for suffix in [".vvd", ".dx90.vtx", ".vtx", ".phy", ".ani"] {
             let companion = format!("{stem}{suffix}");
             if path_map.contains_key(&companion) {
-                push(&mut edges, mdl, &companion, RefKind::Companion, &path_map);
+                push_edge(&mut edges, mdl, &companion, RefKind::Companion, &path_map);
             }
         }
     }
@@ -482,7 +791,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
     // 只看 MOD 包内就会把 5 个正在响的音效误判成冗余。
     for (target, script) in crate::vanilla::script_refs() {
         if path_map.contains_key(target) {
-            push(&mut edges, script, target, RefKind::ScriptPath, &path_map);
+            push_edge(&mut edges, script, target, RefKind::ScriptPath, &path_map);
         }
     }
 
@@ -550,7 +859,9 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         redundant,
         overrides,
         scanned,
-        truncated: budget == 0,
+        skipped,
+        // 只要有一个文件没读到，图就是残的：它可能正是某个 VTF 的引用方
+        truncated: skipped > 0,
     }
 }
 
@@ -587,6 +898,116 @@ mod tests {
     }
 
     #[test]
+    fn script_extracts_particle_paths() {
+        // `maps/c1m1_hotel_particles.txt` 里点名的是这种完整路径。
+        // 少了 `particles/` 根，整包自制粒子就都成「没人引用」了。
+        let s = b"{\n\"particle\" \"particles/tt_boom.pcf\"\n}\n";
+        let out = script_paths(s);
+        assert!(out.contains(&"particles/tt_boom.pcf".to_string()), "{out:?}");
+    }
+
+    #[test]
+    fn script_images_map_to_vgui() {
+        // `scripts/melee/katana.txt`：海报只写名字，不带扩展名
+        let s = br#"
+        MeleeWeaponData
+        {
+            "posterImage"  "hud/icon_katana"
+            "Image"        "materials/vgui/tt_poster"
+        }
+        "#;
+        let got = script_images(s);
+        assert!(got.contains(&"hud/icon_katana".to_string()), "{got:?}");
+        assert!(got.contains(&"materials/vgui/tt_poster".to_string()), "{got:?}");
+        let cands = image_candidates("hud/icon_katana");
+        assert_eq!(cands[0], "materials/vgui/hud/icon_katana.vmt");
+        // 已经带 materials/ 的，别再套一层
+        assert_eq!(
+            image_candidates("materials/vgui/tt_poster")[0],
+            "materials/vgui/tt_poster.vmt"
+        );
+    }
+
+    #[test]
+    fn vmt_accepts_l4d2_params_and_unknown_texture_keys() {
+        // `$iris` / `$fleshinteriortexture` 这种 L4D2 模型常用键，旧白名单里没有；
+        // 自定义 shader 的键名没法穷举，靠「值带路径」兜底。
+        let s = br#"
+        VertexLitGeneric
+        {
+            "$iris"               "models/eyes/blue"
+            "$fleshinteriortexture" "models/flesh/f_int"
+            "$mycustomtex"        "models/tt/x"
+            "$surfaceprop"        "metal"
+            "$color2"             "1 1 1"
+            "$detailscale"        "2"
+        }
+        "#;
+        let out = vmt_textures(s);
+        assert!(out.contains(&"models/eyes/blue".to_string()), "{out:?}");
+        assert!(out.contains(&"models/flesh/f_int".to_string()), "{out:?}");
+        assert!(out.contains(&"models/tt/x".to_string()), "{out:?}");
+        assert!(!out.iter().any(|x| x == "metal"), "{out:?}");
+        assert!(!out.iter().any(|x| x == "2"), "{out:?}");
+    }
+
+    #[test]
+    fn vvd_is_not_read_for_edges() {
+        // 配套文件靠文件名配对，内容里没有路径；读它们只会白吃预算
+        assert!(!ref_ext("vvd"));
+        assert!(!ref_ext("vtx"));
+        assert!(!ref_ext("phy"));
+        assert!(!ref_ext("ani"));
+        assert!(ref_ext("vmt"));
+        assert!(ref_ext("mdl"));
+        assert!(ref_ext("txt"));
+        assert!(ref_ext("res"));
+    }
+
+    /// 造一对 (偏移表, 字符串池)：偏移表是 4 字节 i32 数组，字符串池是 NUL 分隔
+    fn texstrings(names: &[&str]) -> (Vec<u8>, Vec<u8>) {
+        let mut data = Vec::new();
+        let mut tbl = Vec::new();
+        for name in names {
+            tbl.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            data.extend_from_slice(name.as_bytes());
+            data.push(0);
+        }
+        // 真实字符串池经常正好 4 字节对齐，所以「长度取模」判不出哪段是偏移表
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        (tbl, data)
+    }
+
+    #[test]
+    fn bsp_texstrings_decode_both_orders() {
+        let (tbl, strings) = texstrings(&["materials/tt/wall", "materials/tt/floor"]);
+        // 标准顺序
+        let (a, score_a) = decode_texstrings(&tbl, &strings);
+        assert_eq!(a, vec!["materials/tt/wall", "materials/tt/floor"]);
+        assert_eq!(score_a, 2);
+        // 反着传（把字符串池当偏移表）：解不出几个真名字，分数低，所以自证方向有效
+        let (b, score_b) = decode_texstrings(&strings, &tbl);
+        assert!(score_b < score_a, "{b:?} {score_b}");
+    }
+
+    #[test]
+    fn bsp_texstrings_skip_junk() {
+        // 偏移越界 / 纯符号都跳过，但 `**` 仍计入分数（它是合法的「无材质」项）
+        let mut tbl = Vec::new();
+        for off in [0u32, 99, 3, 6] {
+            tbl.extend_from_slice(&off.to_le_bytes());
+        }
+        // 字符串池：0=ok、3=**、6=777（纯数字，不算名字）
+        let mut strings = b"ok\0**\0".to_vec();
+        strings.extend_from_slice(b"777\0");
+        let (names, score) = decode_texstrings(&tbl, &strings);
+        assert_eq!(names, vec!["ok"], "`**` 和纯数字都不该成为引用");
+        assert_eq!(score, 2, "`ok` 和 `**` 是合法项，越界与纯数字不是");
+    }
+
+    #[test]
     fn res_extracts_image_names() {
         let s = b"resource/ui/x.res\x00\"image\" \"common/l4d_spinner\"\x00";
         let out = res_images(s);
@@ -600,6 +1021,83 @@ mod tests {
         assert!(!redundancy_candidate("maps/c1m1.bsp", "bsp"));
         assert!(!redundancy_candidate("scripts/weapon_rifle.txt", "txt"));
         assert!(!redundancy_candidate("addoninfo.txt", "txt"));
+    }
+
+    #[test]
+    fn redundancy_catches_resources_dropped_in_maps_dir() {
+        // 300 包复核：作者把贴图错放进 `maps/c10m1_caves/concrete/`，引擎永远读不到。
+        // 旧版对 `maps/` 整片豁免，这类错放一个都查不出来。
+        assert!(redundancy_candidate("maps/c10m1_caves/concrete/urban_sidewalk_01a.vmt", "vmt"));
+        assert!(redundancy_candidate("maps/c10m1_caves/concrete/urban_sidewalk_01a.vtf", "vtf"));
+        // 按名字加载的入口照旧不算（扩展名本来就不在候选表里）
+        assert!(!redundancy_candidate("maps/c10m1_caves.bsp", "bsp"));
+        assert!(!redundancy_candidate("maps/c10m1_caves_level_sounds.txt", "txt"));
+        assert!(!redundancy_candidate("missions/lb2012.txt", "txt"));
+        assert!(!redundancy_candidate("modes/survival.txt", "txt"));
+    }
+
+    #[test]
+    fn vmt_dollar_value_does_not_swallow_next_key() {
+        // `pv-medicalgun.vmt`：`"resultVar" "$frame"` 后面紧跟 $lightwarptexture。
+        // 旧版「值不合法也 i += 2」把真键当值吃掉，lightwarp.vtf 被判没人引用。
+        let s = br#"
+        VertexLitGeneric
+        {
+            "$basetexture"      "models/medicalshot/cf/pv-medicalgun"
+            "resultVar"         "$frame"
+            $lightwarptexture   "models\medicalshot\cf/lightwarp"
+        }
+        "#;
+        let out = vmt_textures(s);
+        assert!(out.contains(&"models/medicalshot/cf/lightwarp".to_string()), "{out:?}");
+        assert!(!out.iter().any(|x| x == "$frame"), "{out:?}");
+    }
+
+    #[test]
+    fn vmt_texturedata_file_key_is_a_texture() {
+        // 近战 HUD 图标：`materials/vgui/hud/icon_army_bomb.vmt` 是 VGUI 图集
+        // （TextureData），真正的贴图写在 `"file"` 里，而且键不带 `$`。
+        let s = br#"
+        "TextureData"
+        {
+            "icon_army_bomb"
+            {
+                "file"      "vgui/hud/icon_army_bomb"
+                "x"         "0"
+                "width"     "128"
+                "height"    "64"
+            }
+        }
+        "#;
+        let out = vmt_textures(s);
+        assert!(out.contains(&"vgui/hud/icon_army_bomb".to_string()), "{out:?}");
+        assert!(!out.iter().any(|x| x == "128"), "{out:?}");
+    }
+
+    #[test]
+    fn script_images_reads_outtro_image() {
+        // `missions/lb2012.txt` 的结局字幕图，L4D2 原文就是 `OuttroImage`（三个 t）
+        let s = br#"
+        "lb2012"
+        {
+            "Image"         "vgui/campaigns/lb2012"
+            "OuttroImage"   "vgui\\OutroTitle_LB2012"
+        }
+        "#;
+        let got = script_images(s);
+        assert!(got.contains(&"vgui/outrotitle_lb2012".to_string()), "{got:?}");
+        // 值里已经写了 `vgui/`，落点不该再套一层
+        assert_eq!(
+            image_candidates("vgui/outrotitle_lb2012")[0],
+            "materials/vgui/outrotitle_lb2012.vmt"
+        );
+    }
+
+    #[test]
+    fn script_images_does_not_swallow_next_key() {
+        let s = br#"{"Image" "$basetexture" "posterImage" "hud/icon_katana"}"#;
+        let got = script_images(s);
+        assert!(got.contains(&"hud/icon_katana".to_string()), "{got:?}");
     }
 
     #[test]

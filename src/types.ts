@@ -97,6 +97,8 @@ export interface QcRefGraph {
   /** 覆盖原版路径的文件数 */
   overrides: number;
   scanned: number;
+  /** 因为太大 / 预算用尽没读成的文件数；> 0 时冗余清单只是下限 */
+  skipped: number;
   truncated: boolean;
 }
 

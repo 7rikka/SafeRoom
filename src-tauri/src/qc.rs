@@ -32,7 +32,18 @@ use crate::l4d2::vpk::VpkArchive;
 /// 8：引用图带「覆盖原版」标记（官方 pak + 散装目录的路径索引）与每个文件的入边数；
 ///    修 VMT 解析（带引号的键）、补 `$lightwarptexture`。
 /// 9：覆盖原版的文件不再算冗余（引用它的是官方包里的 VMT / 模型，我们不解官方包）。
-pub const VERSION: u32 = 9;
+/// 10：引用图修了五处误判——不读 VVD/VTX/PHY/ANI 省预算并把「没读成」计入结论、
+///     BSP 的 lump 43/44 用内容自证、VMT 参数补全、脚本补 `particles/` 与图片键、
+///     原版散装索引覆盖 DLC / update。
+/// 11：模型贴图名的负偏移（`szNameIndex` 相对结构体，Valve 的枪模全是负数）、
+///     脚本清单里的反斜杠路径（`materials\x\y.vmt`）。
+/// 12：BSP 的 lump 表字段顺序按版本走（v20 是 fileofs 在前、v21 是 version 在前），
+///     移植来的老地图（jap / dworld 那类）否则一张贴图都认不出来。
+/// 13：300 个包复核出来的六处——路径里的连续 `/` 折叠（`materials//…` 的边全废）、
+///     `missions` 的 `OuttroImage` 图片键、`maps/missions/modes` 不再整片豁免冗余、
+///     VMT 值不合法时只前进一格（`$frame` 吞掉后面的真键）、`.vpk` 扩展名不再被剥、
+///     原版散装索引补上内容根直属文件（`lights.rad` / `cfg` / `maplist.txt` / `reslists`）。
+pub const VERSION: u32 = 13;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -294,11 +305,24 @@ pub(crate) fn category_of(path: &str) -> &'static str {
     }
 }
 
-/// 路径的小写副本 + 去 `./`，后面的判定全用它。
+/// 路径的小写副本 + 去 `./`、去前导与连续 `/`，后面的判定全用它。
 /// `model_refs` 也要用同一份规范，才能和 VPK 里的路径对上。
+///
+/// **连续 `/` 必须折叠**：VMT 里 `$basetexture "/brophis/gate/horizonb"` 是合法写法
+/// （作者把路径当绝对路径写），拼上 `materials/` 前缀后就成了 `materials//…`，
+/// 与目录树里的 `materials/brophis/gate/horizonb.vtf` 永远对不上——整张引用图的
+/// 边全废，真在用的贴图被算成「没人引用」。前导 `/` 同理（引擎的路径都相对于
+/// 游戏目录，绝对的写法在 Windows 上也不成立）。
 pub(crate) fn normalize(path: &str) -> String {
     let lower = path.replace('\\', "/").to_ascii_lowercase();
-    lower.trim_start_matches("./").to_string()
+    let mut out = String::with_capacity(lower.len());
+    for ch in lower.trim_start_matches("./").chars() {
+        if ch == '/' && (out.is_empty() || out.ends_with('/')) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn ext_of(path: &str) -> &str {
@@ -453,6 +477,8 @@ where
     let mut counts = QcCounts::default();
     counts.redundant = graph.redundant.len();
     counts.overrides = graph.overrides;
+    // 引用图残了没有：有文件因为体积/预算没读，它们的引用边全缺
+    let graph_skipped = graph.skipped;
     /// 路径按「类别」收集，一条问题字段里直接取对应那一类的全部路径
     fn sample_key(kind: Kind) -> &'static str {
         match kind {
@@ -701,6 +727,21 @@ where
         });
     }
 
+    // 7c. 引用图不完整：冗余数字只是下限，别让用户当成权威结论
+    if graph_skipped > 0 {
+        issues.push(QcIssue {
+            code: "graph-partial".to_string(),
+            level: QcLevel::Info,
+            title: format!("引用图不完整：{graph_skipped} 个文件没读"),
+            detail: "这些文件单个超过 8 MB，或者这次质检的读取预算用完了，内容没有解析。\
+                它们引用的贴图 / 音效因此没被算进「被引用」——上面的冗余清单可能偏多，\
+                只能当下限看，不影响能不能生效的判定。"
+                .to_string(),
+            count: graph_skipped,
+            samples: Vec::new(),
+        });
+    }
+
     // 8. 文件名乱码（GBK 被按 UTF-8 读）——不影响判定，但影响可信度
     if !garble.is_empty() {
         issues.push(QcIssue {
@@ -805,6 +846,17 @@ pub fn run(path: &Path) -> QcReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_folds_double_slash() {
+        // VMT 里 `$basetexture "/brophis/gate/horizonb"` 是合法写法；拼上 `materials/`
+        // 前缀会得到 `materials//…`，不折叠就与目录树里的真实路径永远对不上。
+        assert_eq!(normalize("/materials//foo//bar.vtf"), "materials/foo/bar.vtf");
+        assert_eq!(normalize("Materials\\Foo\\Bar.VTF"), "materials/foo/bar.vtf");
+        assert_eq!(normalize("./materials///x.vmt"), "materials/x.vmt");
+        // 正常路径不受影响
+        assert_eq!(normalize("materials/foo/bar.vmt"), "materials/foo/bar.vmt");
+    }
 
     fn report(paths: &[&str]) -> QcReport {
         inspect(paths.iter().map(|p| (*p, 1024u64)), 1)
@@ -1125,5 +1177,31 @@ mod tests {
         let s = r.summary();
         assert_eq!(s.verdict, "invalid");
         assert_eq!(s.file_count, 1);
+    }
+
+    #[test]
+    fn incomplete_graph_is_said_out_loud() {
+        // 有文件太大没读 → 冗余数只能当下限。要说出来，但不能把它变成「有问题」：
+        // 这是「我们没看全」，不是「这个包有毛病」。
+        let graph = crate::ref_graph::RefGraph {
+            skipped: 3,
+            truncated: true,
+            ..Default::default()
+        };
+        let r = inspect_with_refs(
+            [("materials/models/x.vmt", 1024u64)],
+            &crate::model_refs::ModelRefs::default(),
+            graph,
+            1,
+        );
+        assert_eq!(r.verdict, "ok", "{:?}", r.issues);
+        let issue = r
+            .issues
+            .iter()
+            .find(|i| i.code == "graph-partial")
+            .expect("要说明引用图不完整");
+        assert_eq!(issue.level, QcLevel::Info);
+        assert_eq!(issue.count, 3);
+        assert_eq!(r.graph.skipped, 3);
     }
 }

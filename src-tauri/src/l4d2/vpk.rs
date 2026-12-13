@@ -582,8 +582,13 @@ fn parse_tree(tree: &[u8]) -> AppResult<Vec<VpkEntry>> {
         // 扩展名 `_dir` 表示这是分卷目录文件本身，不含真实文件
         let skip_ext = bytes_eq_ignore_ascii_case(&ext_raw, b"_dir");
         let ext = decode_name_bytes(&ext_raw);
-        // 官方把无扩展名写成单个空格，不能当成真的后缀拼回去
-        let has_ext = !ext.trim().is_empty() && !ext.eq_ignore_ascii_case("vpk");
+        // 官方把无扩展名写成单个空格，不能当成真的后缀拼回去。
+        //
+        // 早先这里还排除了 `vpk`（`!ext.eq_ignore_ascii_case("vpk")`），理由大概是
+        // 「`_dir.vpk` 是分卷」，可分卷已经在上面按 `_dir` 跳过了；目录树里的扩展名
+        // 就是真的扩展名，包中包（作者把整个 `.vpk` 塞进包里）完全合法。排除它的
+        // 后果是列表里显示成 `teddy`、`pak01_002`，还被当成「普通文件」分类。
+        let has_ext = !ext.trim().is_empty();
 
         while let Some(dir_raw) = read_cstr_bytes(tree, &mut pos)? {
             if dir_raw.is_empty() {
@@ -842,6 +847,29 @@ mod tests {
             .unwrap();
         assert_eq!(archive.read_entry(img).unwrap(), vec![0xFF, 0xD8, 0xFF]);
 
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn keeps_vpk_extension_for_wrapped_archives() {
+        // 包中包：作者把整个 `.vpk` 塞进包里。旧版把 `vpk` 当「没有扩展名」剥掉，
+        // 列表里显示成 `teddy`、`pak01_002`，分类也跟着错。
+        let dir = std::env::temp_dir().join("l4d2_vpk_wrapped_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wrapped.vpk");
+        std::fs::write(
+            &path,
+            build_vpk(&[
+                ("vpk", "", "teddy", b"not really a vpk"),
+                (" ", "", "noext", b"x"),
+            ]),
+        )
+        .unwrap();
+        let archive = VpkArchive::open(&path).unwrap();
+        let paths: Vec<&str> = archive.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(paths.contains(&"teddy.vpk"), "{paths:?}");
+        // 真正的「无扩展名」官方仍写成单个空格，不能拼出 `noext. `
+        assert!(paths.contains(&"noext"), "{paths:?}");
         std::fs::remove_file(&path).ok();
     }
 

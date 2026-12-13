@@ -16,7 +16,7 @@ use crate::l4d2::vpk::VpkArchive;
 
 const MDL_HEADER_MIN: usize = 220;
 const TEXTURE_STRIDE: usize = 64;
-const MAX_TEXTURES: usize = 512;
+const MAX_TEXTURES: usize = 4096;
 const MAX_CD_DIRS: usize = 64;
 
 /// 一次质检里从模型贴图表收集到的引用。
@@ -154,7 +154,15 @@ pub(crate) fn mdl_materials(data: &[u8]) -> Option<Vec<String>> {
         let Some(rel) = read_i32(data, base) else {
             continue;
         };
-        let Some(name) = cstr(data, base.saturating_add(rel.max(0) as usize)) else {
+        // szNameIndex **相对结构体自身**，可以是负数：Valve 的模型把名字放在贴图表
+        // 前面，偏移就是负的（实测 v_rifle.mdl 全是 -800 多）。早先写 `rel.max(0)`
+        // 把负数当 0，读出来是结构体自己的字节，一个名字都拿不到——整把枪的贴图
+        // 于是全被算成「没人引用」。
+        let at = base as i64 + rel as i64;
+        if at < 0 {
+            continue;
+        }
+        let Some(name) = cstr(data, at as usize) else {
             continue;
         };
         for dir in &dirs {
@@ -229,6 +237,38 @@ mod tests {
         let mdl = build_mdl("models\\windows01\\", &["metal_corrugated01b"]);
         assert!(parse_mdl(&mdl, &mut out));
         assert!(out.contains("materials/models/windows01/metal_corrugated01b.vmt"));
+    }
+
+    #[test]
+    fn negative_name_offset_is_followed() {
+        // Valve 的模型把贴图名字放在贴图表**前面**，szNameIndex 因此是负数。
+        // 早先按 `max(0)` 处理，读出来是结构体自己的字节，所有贴图都没了引用。
+        let mut d = vec![0u8; 232];
+        d[0..4].copy_from_slice(b"IDST");
+        let tex_at = 232usize;
+        let cd_at = tex_at + TEXTURE_STRIDE;
+        d.resize(cd_at + 4, 0);
+        // 名字放在贴图表前面（真正的相对负偏移）
+        let name_at = 160usize;
+        d[name_at..name_at + 12].copy_from_slice(b"viper\\gun_x\0");
+        let cd_str_at = d.len();
+        d.extend_from_slice(b"materials\\viper\\");
+        d.push(0);
+
+        d[204..208].copy_from_slice(&1i32.to_le_bytes());
+        d[208..212].copy_from_slice(&(tex_at as i32).to_le_bytes());
+        d[212..216].copy_from_slice(&1i32.to_le_bytes());
+        d[216..220].copy_from_slice(&(cd_at as i32).to_le_bytes());
+        d[cd_at..cd_at + 4].copy_from_slice(&(cd_str_at as i32).to_le_bytes());
+        d[tex_at..tex_at + 4]
+            .copy_from_slice(&((name_at as i32) - (tex_at as i32)).to_le_bytes());
+
+        let mut out = HashSet::new();
+        assert!(parse_mdl(&d, &mut out));
+        assert!(
+            out.iter().any(|p| p.ends_with("gun_x.vmt")),
+            "负偏移要能读到名字：{out:?}"
+        );
     }
 
     #[test]

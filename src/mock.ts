@@ -155,6 +155,7 @@ function mockQcGraph(): NonNullable<QcReport["graph"]> {
     redundant: ["scripts/unused_old_weapon.txt", "materials/vgui/orphan.vtf"],
     overrides: mapped.filter((f) => f.overrides).length,
     scanned: files.length,
+    skipped: 0,
     truncated: false,
   };
 }
