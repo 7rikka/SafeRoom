@@ -176,6 +176,10 @@ function mockQcReport(invalid: boolean): QcReport {
     redundant: invalid ? 0 : 7,
     overrides: invalid ? 0 : 5,
     bytes: invalid ? 4096 : 48_000_000,
+    sourceBytes: 0,
+    auxBytes: invalid ? 1_800 : 0,
+    foreignBytes: 0,
+    redundantBytes: invalid ? 0 : 2_400_000,
   };
   const issues = invalid
     ? [

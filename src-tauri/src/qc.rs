@@ -45,7 +45,13 @@ use crate::l4d2::vpk::VpkArchive;
 ///     原版散装索引补上内容根直属文件（`lights.rad` / `cfg` / `maplist.txt` / `reslists`）。
 /// 14：MDL 的配套后缀补上 `.dx80.vtx` / `.sw.vtx`（`vtx` 的三种顶点格式都成套显示，
 ///     原先只列 `.dx90.vtx`，另两种在质检树里没有「配套」标）。
-pub const VERSION: u32 = 14;
+/// 15：`source` / `aux` / `foreign` / `redundant` 各带一份体积（`*Bytes`），
+///     界面上能直接看出「这几类垃圾占了多少」。老报告没有这四个字段，`default` 补 0，
+///     所以版本号要跟着走——否则旧报告会显示成「0 字节」。
+/// 16：冗余判「传递性」——引用方自己也是冗余的，被它引用的文件跟着算冗余
+///     （作者改名留下的死 VMT 指着的那张 VTF，以前会显示「被引用 1」）。
+///     `referenced` 的含义也跟着变：只数**活着的**引用方。
+pub const VERSION: u32 = 16;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -174,6 +180,14 @@ pub struct QcCounts {
     pub overrides: usize,
     /// 解包后的总字节数
     pub bytes: u64,
+    /// 作者工程文件占的体积
+    pub source_bytes: u64,
+    /// 说明 / 封面 / 截图占的体积
+    pub aux_bytes: u64,
+    /// 游戏目录里没有、因而不读的文件占的体积
+    pub foreign_bytes: u64,
+    /// 冗余文件占的体积
+    pub redundant_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -479,6 +493,13 @@ where
     let mut counts = QcCounts::default();
     counts.redundant = graph.redundant.len();
     counts.overrides = graph.overrides;
+    // 冗余体积直接按图的标记累加：清单和 `files[].redundant` 出自 `ref_graph` 的同一次
+    // 遍历（同一个 `is_redundant`），两边口径一致，不会出现「28 个」配「0 MB」。
+    counts.redundant_bytes = graph
+        .files
+        .iter()
+        .filter(|f| f.redundant)
+        .fold(0u64, |acc, f| acc.saturating_add(f.bytes));
     // 引用图残了没有：有文件因为体积/预算没读，它们的引用边全缺
     let graph_skipped = graph.skipped;
     /// 路径按「类别」收集，一条问题字段里直接取对应那一类的全部路径
@@ -535,13 +556,22 @@ where
         match kind {
             Kind::Live => counts.live += 1,
             Kind::Meta => counts.meta += 1,
-            Kind::Aux => counts.aux += 1,
-            Kind::Source => counts.source += 1,
+            Kind::Aux => {
+                counts.aux += 1;
+                counts.aux_bytes = counts.aux_bytes.saturating_add(bytes);
+            }
+            Kind::Source => {
+                counts.source += 1;
+                counts.source_bytes = counts.source_bytes.saturating_add(bytes);
+            }
             Kind::Wrapped => counts.wrapped += 1,
             Kind::Nested => counts.nested += 1,
             // Typo 已在上面按第一层计入，这里不再重复
             Kind::Typo => {}
-            Kind::Foreign => counts.foreign += 1,
+            Kind::Foreign => {
+                counts.foreign += 1;
+                counts.foreign_bytes = counts.foreign_bytes.saturating_add(bytes);
+            }
         }
         if kind != Kind::Live && !irregular {
             // 全量留：界面上每条问题下面是「到底哪些路径」，截断了用户就得自己回包里翻
@@ -666,7 +696,11 @@ where
                 } else {
                     QcLevel::Warn
                 },
-                format!("{} 个文件不在游戏目录里", counts.foreign),
+                format!(
+                    "{} 个文件不在游戏目录里（占 {}）",
+                    counts.foreign,
+                    crate::disk::human(counts.foreign_bytes)
+                ),
                 "资产要么直接扔在包根，要么塞在 tutorial/、source files/ 里，或者扩展名不对\
              （materials 里放 png 而不是 vmt/vtf）。这几类游戏都不会读。"
                     .to_string(),
@@ -697,8 +731,14 @@ where
             push(
                 "project-files",
                 QcLevel::Info,
-                format!("夹带 {} 个作者工程文件", counts.source),
-                "占体积、不影响使用。作者把自己的 .smd/.qc/psd 一起打进来了。".to_string(),
+                format!(
+                    "夹带 {} 个作者工程文件（占 {}）",
+                    counts.source,
+                    crate::disk::human(counts.source_bytes)
+                ),
+                "占体积、不影响使用。作者把自己的 .smd/.qc/psd 一起打进来了，\
+             游戏一个字节都不读；要瘦身就删这几类，删完不影响生效。"
+                    .to_string(),
                 counts.source,
                 "source",
             );
@@ -707,7 +747,11 @@ where
             push(
                 "docs",
                 QcLevel::Info,
-                format!("{} 个说明 / 截图", counts.aux),
+                format!(
+                    "{} 个说明 / 截图（占 {}）",
+                    counts.aux,
+                    crate::disk::human(counts.aux_bytes)
+                ),
                 "这类文件游戏不读，正常情况下无害；包里只剩它们时这个包就是「无效」。".to_string(),
                 counts.aux,
                 "aux",
@@ -887,6 +931,36 @@ mod tests {
         assert!(!r.invalid());
         // 没有 addoninfo 才提示，这里有，不该出现
         assert!(!codes(&r).contains(&"no-addoninfo"));
+    }
+
+    #[test]
+    fn waste_categories_carry_their_bytes() {
+        // 工程文件 / 说明 / 游戏不读 三类各自带体积：界面上的「占 x MB」直接读这几个字段，
+        // 不再自己拿条目数估。
+        let r = inspect(
+            [
+                ("materials/models/x.vmt", 100u64),
+                ("modelsrc/v_ak47.smd", 3_000_000),
+                ("readme.txt", 1_200),
+                // 目录对、格式不对：materials 里放 png，游戏照样不读
+                ("materials/models/x.png", 500_000),
+            ],
+            1,
+        );
+        assert_eq!(r.counts.source, 1);
+        assert_eq!(r.counts.source_bytes, 3_000_000);
+        assert_eq!(r.counts.aux, 1);
+        assert_eq!(r.counts.aux_bytes, 1_200);
+        assert_eq!(r.counts.foreign, 1);
+        assert_eq!(r.counts.foreign_bytes, 500_000);
+        assert_eq!(r.counts.bytes, 3_501_300);
+        // 体积也要写进那条提示的标题里，不然「夹带 1 个」看不出值不值得清
+        let issue = r
+            .issues
+            .iter()
+            .find(|i| i.code == "project-files")
+            .expect("要有 project-files");
+        assert!(issue.title.contains("2.9 MB"), "{}", issue.title);
     }
 
     #[test]

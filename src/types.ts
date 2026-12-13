@@ -57,6 +57,14 @@ export interface QcCounts {
   /** 覆盖原版同名路径的文件数（装了会顶掉官方文件） */
   overrides: number;
   bytes: number;
+  /** 作者工程文件占的体积 */
+  sourceBytes: number;
+  /** 说明 / 封面 / 截图占的体积 */
+  auxBytes: number;
+  /** 游戏目录里没有、因而不读的文件占的体积 */
+  foreignBytes: number;
+  /** 冗余文件占的体积 */
+  redundantBytes: number;
 }
 
 /** 引用关系类型 */
