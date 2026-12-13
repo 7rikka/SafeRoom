@@ -17,7 +17,7 @@
 //! **只读需要的那几类文件**，且单个文件有 [`MAX_ENTRY_READ`] 上限；
 //! 读失败就跳过那条边，不让一张坏图把整个质检拖垮。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -82,13 +82,15 @@ pub struct RefFile {
     pub category: String,
     /// 是不是配套文件（VVD / VTX / PHY / ANI 且同名 MDL 在包里）
     pub companion: bool,
-    /// 冗余：属于「必须被引用才会加载」的资源，但没有任何入边
+    /// 冗余：属于「必须被引用才会加载」的资源，且没有任何**活着的**引用方
+    /// （引用它的文件自己也死了，算传递性冗余）
     pub redundant: bool,
     /// 覆盖了原版同名路径（装了会顶掉官方文件）
     pub overrides: bool,
     /// 覆盖来源，例如 `pak01 · update` / `散装 · sound`；没覆盖就是 `None`
     pub overrides_in: Option<String>,
-    /// 被多少个包内文件引用（入边数，含原版脚本点名的那些）
+    /// 被多少个**活着**的包内文件引用（入边数，含原版脚本点名的那些）。
+    /// 引用方自己死了就不算——否则一张只被死 VMT 指着的贴图会显示「被引用 1」
     pub referenced: usize,
 }
 
@@ -163,12 +165,97 @@ fn redundancy_candidate(key: &str, ext: &str) -> bool {
     !key.contains("addoninfo") && !key.contains("addonimage")
 }
 
-/// 判「冗余」= 类型上必须被引用才加载 + 包内没人引用 + 不是模型配套文件 + 不顶原版。
+/// 类型上「必须被引用才会加载」的资源：贴图 / 材质 / 音效 / 粒子 / 界面布局。
 ///
-/// 最后一条是踩出来的：只换贴图的皮肤包里，VTF 顶掉原版同名文件，引用它的 VMT 留在
-/// 官方 pak01 里（我们只扫官方包的目录树，不解材质），于是出现「覆盖原版 + 冗余」同框。
-fn redundant_file(key: &str, ext: &str, companion: bool, referenced: bool, overrides: bool) -> bool {
-    !companion && !overrides && !referenced && redundancy_candidate(key, ext)
+/// 配套文件与覆盖原版的路径都不参与：前者由 MDL 按文件名隐式配对，后者引用它的
+/// VMT / 模型留在官方 pak01 里（我们只扫官方包的目录树，不解材质），「包内没人引用」
+/// 并不等于没人要——少了这条前提，只换贴图的皮肤会同时显示「覆盖原版」和「冗余」。
+fn could_be_redundant(key: &str, ext: &str, companion: bool, overrides: bool) -> bool {
+    !companion && !overrides && redundancy_candidate(key, ext)
+}
+
+/// 算冗余：没人引用 → 死；引用它的文件全死了 → 跟着死。
+///
+/// 第二半是后补的（传递性）。以前只数直接入边，于是作者改名留下的
+/// `yuki_body.vmt` 被报成冗余，而只被它指着的 `yuki_body.vtf` 挂着「引用 1」，
+/// 看着像还活着——实际两张一起白带 5.6 MB。
+///
+/// 三条保守线：
+/// - 来自原版脚本的边（`from` 不在包里，见 [`crate::vanilla::script_refs`]）是真引用，
+///   一律当活，否则原版点名的音效 / 贴图会被冤枉成冗余；
+/// - 环形引用互相担保（`a.vmt ↔ b.vmt`）时全部当活：按引擎语义它们其实也加载不到，
+///   但拆环要算强连通分量，宁可漏报；
+/// - 覆盖原版 / 配套文件是锚点，不往回传。
+///
+/// 返回（冗余集合，每个目标还剩几个**活**引用方——界面的「被引用 N」用它）。
+fn redundancy(
+    edges: &[RefEdge],
+    keys: &HashSet<String>,
+    companions: &HashSet<String>,
+    overrides: &HashSet<String>,
+) -> (HashSet<String>, BTreeMap<String, usize>) {
+    let is_candidate = |key: &str| {
+        could_be_redundant(key, ext_of(key), companions.contains(key), overrides.contains(key))
+    };
+
+    // 包内引用关系（目标 → 引用方）。`from` 不在包里的那些是原版脚本，单独记，
+    // 它们指向的目标永远算活。
+    let mut from_pkg: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut from_vanilla: HashSet<&str> = HashSet::new();
+    for edge in edges {
+        if !edge.resolved {
+            continue;
+        }
+        if keys.contains(&edge.from) && edge.from != edge.to {
+            from_pkg.entry(&edge.to).or_default().push(&edge.from);
+        } else {
+            from_vanilla.insert(&edge.to);
+        }
+    }
+    let mut targets_of: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (to, srcs) in &from_pkg {
+        for src in srcs {
+            targets_of.entry(src).or_default().push(to);
+        }
+    }
+
+    // 起点：没有任何引用方，也没被原版脚本点名
+    let mut dead: HashSet<String> = keys
+        .iter()
+        .filter(|k| is_candidate(k) && !from_vanilla.contains(k.as_str()))
+        .filter(|k| from_pkg.get(k.as_str()).map_or(true, |v| v.is_empty()))
+        .cloned()
+        .collect();
+    // 每个候选还有几个包内引用方。初始按**全部**引用方算，死的那些由下面的队列
+    // 一个个减掉——先过滤掉已成死文件的会在起点就减成 0，队列反而永远不会碰它。
+    let mut live: BTreeMap<&str, usize> = from_pkg.iter().map(|(k, v)| (*k, v.len())).collect();
+    let mut queue: Vec<String> = dead.iter().cloned().collect();
+    while let Some(gone) = queue.pop() {
+        for target in targets_of.get(gone.as_str()).into_iter().flatten() {
+            if dead.contains(*target) || from_vanilla.contains(*target) || !is_candidate(target) {
+                continue;
+            }
+            if let Some(n) = live.get_mut(*target) {
+                if *n > 0 {
+                    *n -= 1;
+                    if *n == 0 {
+                        dead.insert((*target).to_string());
+                        queue.push((*target).to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 界面上「被引用 N 次」只数活引用方：死掉的 vmt 指着的那张 vtf 不该还写「被引用 1」。
+    let mut referred: BTreeMap<String, usize> = BTreeMap::new();
+    for edge in edges {
+        if !edge.resolved || dead.contains(&edge.from) {
+            continue;
+        }
+        *referred.entry(edge.to.clone()).or_default() += 1;
+    }
+    (dead, referred)
 }
 
 fn ext_of(path: &str) -> &str {
@@ -817,44 +904,34 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
     edges.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)).then(a.kind.label().cmp(b.kind.label())));
     edges.dedup();
 
-    // 入边集合：任何一个 resolved 的边都算「被引用」
-    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
-    let mut referenced: BTreeSet<String> = BTreeSet::new();
-    for edge in &edges {
-        if edge.resolved {
-            *in_degree.entry(edge.to.clone()).or_default() += 1;
-            referenced.insert(edge.to.clone());
-        }
-    }
     // 配套文件按定义就是配套的，不算冗余
     let companions: HashSet<String> = edges
         .iter()
         .filter(|e| e.kind == RefKind::Companion && e.resolved)
         .map(|e| e.to.clone())
         .collect();
+    // 覆盖原版路径的也算活：引用方在原版 pak01 里，见 `could_be_redundant` 的注释
+    let override_keys: HashSet<String> = vpk
+        .entries
+        .iter()
+        .filter(|e| crate::vanilla::source_of(&e.path).is_some())
+        .map(|e| crate::qc::normalize(&e.path))
+        .collect();
+    let keys: HashSet<String> = path_map.into_keys().collect();
+    let (dead, referred) = redundancy(&edges, &keys, &companions, &override_keys);
 
     let mut files = Vec::with_capacity(vpk.entries.len());
     let mut redundant = Vec::new();
     let mut overrides = 0usize;
     for e in &vpk.entries {
         let key = crate::qc::normalize(&e.path);
-        let ext = ext_of(&key);
         let is_companion = companions.contains(&key);
         // 覆盖：这条路径原版就有。来源标签给界面解释「顶掉的是哪个包里的文件」
         let overrides_in = crate::vanilla::source_of(&e.path).map(str::to_string);
         if overrides_in.is_some() {
             overrides += 1;
         }
-        // 顶掉原版文件的路径一定读得到：引用它的是原版 pak01 里的 VMT / 模型 / 脚本，
-        // 而官方包我们只扫目录树、不解材质，所以「包内没有入边」并不等于没人要。
-        // 少了这个前提，一套只换贴图的皮肤会同时显示「覆盖原版」和「冗余」，自相矛盾。
-        let is_redundant = redundant_file(
-            &key,
-            ext,
-            is_companion,
-            referenced.contains(&key),
-            overrides_in.is_some(),
-        );
+        let is_redundant = dead.contains(&key);
         if is_redundant {
             redundant.push(e.path.clone());
         }
@@ -867,7 +944,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
             redundant: is_redundant,
             overrides: overrides_in.is_some(),
             overrides_in,
-            referenced: in_degree.get(&key).copied().unwrap_or(0),
+            referenced: referred.get(&key).copied().unwrap_or(0),
         });
     }
     redundant.sort();
@@ -1148,21 +1225,83 @@ mod tests {
         assert!(got.contains(&"hud/icon_katana".to_string()), "{got:?}");
     }
 
+    fn edge(from: &str, to: &str, kind: RefKind) -> RefEdge {
+        RefEdge { from: from.to_string(), to: to.to_string(), kind, resolved: true }
+    }
+
+    fn set(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
     fn redundancy_skips_overridden_paths() {
         // 只换贴图的皮肤：贴图顶掉原版同名文件，包内没人引用它，但原版 VMT 会读它。
-        assert!(!redundant_file(
+        let all = set(&[
             "materials/models/l4d2_survivors/mechanic/mechanic_bd_color.vtf",
-            "vtf",
-            false,
-            false,
-            true
-        ));
+            "materials/models/xxx/unused.vtf",
+            "models/xxx/x.mdl",
+            "models/xxx/x.vvd",
+        ]);
+        let overrides = set(&["materials/models/l4d2_survivors/mechanic/mechanic_bd_color.vtf"]);
+        let companions = set(&["models/xxx/x.vvd"]);
+        let edges = [edge("models/xxx/x.mdl", "models/xxx/x.vvd", RefKind::Companion)];
+        let (dead, _) = redundancy(&edges, &all, &companions, &overrides);
+        assert!(!dead.contains("materials/models/l4d2_survivors/mechanic/mechanic_bd_color.vtf"));
+        assert!(!dead.contains("models/xxx/x.vvd"));
         // 反例：同类型、包内没人引用、也不顶原版 —— 这才是真的装进去没人读
-        assert!(redundant_file("materials/models/xxx/unused.vtf", "vtf", false, false, false));
-        // 被引用、或是模型配套文件都不算
-        assert!(!redundant_file("materials/models/xxx/used.vtf", "vtf", false, true, false));
-        assert!(!redundant_file("materials/models/xxx/companion.vtf", "vtf", true, false, false));
+        assert!(dead.contains("materials/models/xxx/unused.vtf"));
+    }
+
+    #[test]
+    fn redundancy_follows_dead_parents() {
+        // yuki 那个包：`yuki_body.vmt` 没人要，只被它指着的 `yuki_body.vtf` 一起白带。
+        // 以前只数直接入边，这张 vtf 会显示「被引用 1」，看着像还活着。
+        const BODY_VMT: &str = "materials/models/survivors/producer/yuki_body.vmt";
+        const BODY_VTF: &str = "materials/models/survivors/producer/yuki_body.vtf";
+        const BASE_VTF: &str = "materials/models/survivors/producer/yuki_basecolor.vtf";
+        const WAV: &str = "sound/weapons/katana/guitar.wav";
+        let all = set(&[
+            BODY_VMT,
+            BODY_VTF,
+            "materials/models/survivors/producer/yuki_basecolor.vmt",
+            BASE_VTF,
+            "models/survivors/producer.mdl",
+            WAV,
+        ]);
+        let edges = [
+            edge(BODY_VMT, BODY_VTF, RefKind::VmtTexture),
+            edge(
+                "materials/models/survivors/producer/yuki_basecolor.vmt",
+                BASE_VTF,
+                RefKind::VmtTexture,
+            ),
+            edge(
+                "models/survivors/producer.mdl",
+                "materials/models/survivors/producer/yuki_basecolor.vmt",
+                RefKind::MdlTexture,
+            ),
+            // 原版脚本点名的音效：包内没有引用方，但它照样会被读
+            edge("scripts/game_sounds_weapons.txt", WAV, RefKind::ScriptPath),
+        ];
+        let (dead, referred) = redundancy(&edges, &all, &HashSet::new(), &HashSet::new());
+        assert!(dead.contains(BODY_VMT));
+        assert!(dead.contains(BODY_VTF), "父文件死了，子文件要跟着死：{dead:?}");
+        assert!(!dead.contains(BASE_VTF));
+        assert!(!dead.contains(WAV), "原版脚本的引用是真引用");
+        assert_eq!(referred.get(BODY_VTF).copied().unwrap_or(0), 0, "死引用不该算进「被引用」");
+        assert_eq!(referred.get(WAV).copied().unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn redundancy_keeps_reference_cycles_alive() {
+        // 两个 vmt 互相指着、外面没人要：按引擎语义都加载不到，但拆环要算强连通分量。
+        // 这里刻意保守 —— 宁可漏报，也不把「还有人在用」的文件标成冗余。
+        let a = "materials/models/x/a.vmt";
+        let b = "materials/models/x/b.vmt";
+        let all = set(&[a, b]);
+        let edges = [edge(a, b, RefKind::VmtTexture), edge(b, a, RefKind::VmtTexture)];
+        let (dead, _) = redundancy(&edges, &all, &HashSet::new(), &HashSet::new());
+        assert!(dead.is_empty(), "{dead:?}");
     }
 }
 
