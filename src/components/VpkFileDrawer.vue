@@ -10,6 +10,13 @@ const props = defineProps<{
   entry: VpkEntryView | null;
   loading: boolean;
   /**
+   * 正在读取的那个文件（路径 + 目录树里的大小）。
+   *
+   * 读取期间 `entry` 还是 null，面板原本只能干巴巴写一句「正在读取…」；
+   * 有了它就能把骨架画成待会儿真正出现的形状，并说清在读什么、多大。
+   */
+  pending?: { path: string; size: number } | null;
+  /**
    * 嵌在页面里当预览面板，而不是从右边滑出抽屉。
    *
    * 工具箱的 VPK 页右侧本来就空着，点开一个文件再盖住半屏既不必要、也挡住结构树；
@@ -38,6 +45,61 @@ watch(
   },
   { flush: "post" },
 );
+
+/**
+ * 读取中的样子：居中一个大图标 + 文件名 + 一条细的不定进度。
+ *
+ * 试过骨架（先把棋盘格 / 播放器形状占上），但读取期间 `entry` 还是 null，骨架只能靠
+ * 扩展名猜形状，猜错就跳；而且那条占位本身也不像任何真控件。这里改成「先说清在等什么」：
+ * 图标随类型换、名字完整显示、进度条只表示还在动，读完直接换成内容，不留半截占位。
+ */
+const IMAGE_EXT = ["png", "jpg", "jpeg", "gif", "bmp", "webp", "vtf", "tga"];
+const AUDIO_EXT = ["wav", "mp3", "ogg", "flac"];
+const TEXT_EXT = ["txt", "vmt", "vdf", "cfg", "res", "inf", "nut", "kv", "lua", "md", "rad", "lst"];
+
+type PendingKind = "image" | "audio" | "text" | "binary";
+
+const pendingName = computed(() => props.pending?.path.split("/").pop() ?? "");
+
+const pendingKind = computed<PendingKind>(() => {
+  const ext = pendingName.value.split(".").pop()?.toLowerCase() ?? "";
+  if (IMAGE_EXT.includes(ext)) return "image";
+  if (AUDIO_EXT.includes(ext)) return "audio";
+  if (TEXT_EXT.includes(ext) || !pendingName.value.includes(".")) return "text";
+  return "binary";
+});
+
+/** 图标沿用结构树那套（图 / 音符 / 文件），一眼对上左边点的那个条目 */
+const PENDING_ICON: Record<PendingKind, "image" | "audio" | "file" | "package"> = {
+  image: "image",
+  audio: "audio",
+  text: "file",
+  binary: "package",
+};
+
+const PENDING_NOUN: Record<PendingKind, string> = {
+  image: "图片",
+  audio: "音频",
+  text: "文本",
+  binary: "文件",
+};
+
+/** 超过这个大小才说「解码」——音频要拼成 data URL，确实要多等一会儿 */
+const SLOW_BYTES = 8 * 1024 * 1024;
+
+const pendingIcon = computed(() => PENDING_ICON[pendingKind.value]);
+
+const pendingTitle = computed(() => {
+  const noun = PENDING_NOUN[pendingKind.value];
+  return (props.pending?.size ?? 0) >= SLOW_BYTES ? `正在解码${noun}…` : `正在读取${noun}…`;
+});
+
+/** 名字完整放在第二行，不跟大小抢同一行（上一版就是在这里被挤成 `t…` 的） */
+const pendingSub = computed(() => {
+  const p = props.pending;
+  if (!p) return "";
+  return `${pendingName.value} · ${formatBytes(p.size)}`;
+});
 
 /**
  * 图片预览：和「VTF 解析」那块的预览框同一套（固定高度 + 棋盘格 + 右下角比例条），
@@ -202,9 +264,12 @@ const shownText = computed(() => {
         </button>
       </header>
 
-      <div v-if="loading" class="loading">
-        <Icon name="refresh" :size="18" class="spin" />
-        <span>正在读取…</span>
+      <!-- 读取中：居中大图标 + 文件名 + 不定进度（形状不预示内容，所以读完不会跳） -->
+      <div v-if="loading" class="reading">
+        <span class="reading-ico"><Icon :name="pendingIcon" :size="19" /></span>
+        <strong class="reading-title">{{ pendingTitle }}</strong>
+        <span class="reading-sub mono">{{ pendingSub }}</span>
+        <span class="reading-bar"><i /></span>
       </div>
 
       <div v-else-if="entry" class="body">
@@ -452,13 +517,89 @@ const shownText = computed(() => {
   color: var(--text);
 }
 
-.loading {
+/**
+ * 读取中：居中大图标 + 标题 + 文件名 + 细进度。
+ *
+ * 不占内容的形状，所以读完换成真实内容不会有「明明读过还是跳一下」的感觉；
+ * 图标沿用结构树那套（图 / 音符 / 文件 / 包），一眼对上左边刚点的条目。
+ * 高度给到 132px，和图片、音频预览的最小视觉高度接近，切换时不至于塌一下。
+ */
+.reading {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 22px 16px;
-  color: var(--text-3);
+  justify-content: center;
+  gap: 5px;
+  min-height: 132px;
+  padding: 16px 18px 22px;
+  text-align: center;
+}
+
+.reading-ico {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin-bottom: 3px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.reading-title {
   font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.reading-sub {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: 11.5px;
+}
+
+/* 细进度：一条 3px 的短轨，深色那截匀速扫过去，只表示「还在动」 */
+.reading-bar {
+  position: relative;
+  width: 132px;
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: var(--panel-3);
+  overflow: hidden;
+}
+
+.reading-bar i {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 46%;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0.8;
+  animation: reading-slide 1.3s ease-in-out infinite;
+}
+
+@keyframes reading-slide {
+  from {
+    left: -46%;
+  }
+  to {
+    left: 100%;
+  }
+}
+
+/* 系统要求减少动态效果时留在中间不动，别一直扫 */
+@media (prefers-reduced-motion: reduce) {
+  .reading-bar i {
+    animation: none;
+    left: 27%;
+  }
 }
 
 .body {
@@ -687,15 +828,6 @@ const shownText = computed(() => {
 .icon-btn:hover {
   background: var(--fill);
   color: var(--text);
-}
-
-.loading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 22px 16px;
-  color: var(--text-3);
-  font-size: 12.5px;
 }
 
 .body {

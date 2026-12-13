@@ -2091,6 +2091,8 @@ const vpkFilter = ref("");
 const packOpen = ref(false);
 const vpkEntry = ref<VpkEntryView | null>(null);
 const vpkEntryLoading = ref(false);
+/** 正在读的那个文件：路径 + 目录树里的大小，给右侧骨架用（读取期间 entry 还是 null） */
+const vpkPending = ref<{ path: string; size: number } | null>(null);
 
 /**
  * 结构树的滚动位置。
@@ -2133,6 +2135,7 @@ async function openEntry(node: VpkTreeNode) {
   if (/\.vtf$/i.test(node.path)) {
     vpkEntryLoading.value = false;
     vpkEntry.value = null;
+    vpkPending.value = null;
     inlineVtfPath.value = node.path;
     vtfSource.value = { kind: "vpk", vpk: vpk.value.path, entry: node.path };
     return;
@@ -2141,6 +2144,7 @@ async function openEntry(node: VpkTreeNode) {
   inlineVtfPath.value = null;
   vpkEntryLoading.value = true;
   vpkEntry.value = null;
+  vpkPending.value = { path: node.path, size: node.size };
   try {
     vpkEntry.value = await api.vpkEntryRead(vpk.value.path, node.path);
   } catch (err) {
@@ -2148,6 +2152,7 @@ async function openEntry(node: VpkTreeNode) {
     vpkEntryLoading.value = false;
   } finally {
     vpkEntryLoading.value = false;
+    vpkPending.value = null;
   }
 }
 
@@ -2338,6 +2343,7 @@ function closeVtf() {
 function closeEntry() {
   vpkEntry.value = null;
   vpkEntryLoading.value = false;
+  vpkPending.value = null;
   inlineVtfPath.value = null;
 }
 
@@ -4951,6 +4957,7 @@ function copyXhairAutoexec() {
               inline
               :entry="vpkEntry"
               :loading="vpkEntryLoading"
+              :pending="vpkPending"
               @close="closeEntry"
             />
 
