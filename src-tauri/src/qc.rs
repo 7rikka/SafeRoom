@@ -51,7 +51,10 @@ use crate::l4d2::vpk::VpkArchive;
 /// 16：冗余判「传递性」——引用方自己也是冗余的，被它引用的文件跟着算冗余
 ///     （作者改名留下的死 VMT 指着的那张 VTF，以前会显示「被引用 1」）。
 ///     `referenced` 的含义也跟着变：只数**活着的**引用方。
-pub const VERSION: u32 = 16;
+/// 17：`.qci`（QC 的 include 片段）/ `.vta`（顶点动画源文件）补进工程文件表——
+///     它们是 studiomdl 的输入，游戏一个字节都不读。`.qci` 原先漏在表外，
+///     落在 `models/` 根下就被算成「会生效」。
+pub const VERSION: u32 = 17;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -101,8 +104,12 @@ const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 const ARCHIVE_EXTS: &[&str] = &["7z", "zip", "rar", "vpk", "tar", "gz", "bz2", "xz"];
 
 /// 作者工程文件：`【作者】.smd` `.qc` `.psd` 这些只有源引擎编译工具读。
+///
+/// `qci` 是 `.qc` 的 include 片段（`$include` 进来的一段素材声明），`vta` 是
+/// 顶点动画的源文件——两者都只给 studiomdl 当输入，游戏运行时不会打开。
 const PROJECT_EXTS: &[&str] = &[
-    "smd", "qc", "dmx", "psd", "blend", "max", "ma", "mb", "vmf", "vmx", "fbx", "obj", "3ds",
+    "smd", "qc", "qci", "vta", "dmx", "psd", "blend", "max", "ma", "mb", "vmf", "vmx", "fbx",
+    "obj", "3ds",
 ];
 
 /// 目录名写错：命中就说明这批文件引擎根本看不见。
@@ -961,6 +968,27 @@ mod tests {
             .find(|i| i.code == "project-files")
             .expect("要有 project-files");
         assert!(issue.title.contains("2.9 MB"), "{}", issue.title);
+    }
+
+    #[test]
+    fn qci_and_vta_are_project_files() {
+        // 编译器输入，不是运行时资产：`.qci` 是 `.qc` 的 include 片段，
+        // `.vta` 是顶点动画源文件。它们落在 `models/` 下面，光看根目录像正常资产，
+        // 早先表里没有 `qci`，于是被算成「会生效」。
+        let r = report(&[
+            "models/infected/smoker_$declaresequence.qci",
+            "models/infected/smoker.vta",
+            "models/infected/smoker.qc",
+        ]);
+        assert_eq!(r.counts.source, 3, "{:?}", r.counts);
+        assert_eq!(r.counts.live, 0);
+        // 一条提示覆盖三个文件
+        let issue = r
+            .issues
+            .iter()
+            .find(|i| i.code == "project-files")
+            .expect("要有 project-files");
+        assert!(issue.title.contains('3'), "{}", issue.title);
     }
 
     #[test]
