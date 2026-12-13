@@ -3,7 +3,7 @@ import { computed } from "vue";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { useLibrary } from "@/composables/useLibrary";
-import { IMPORT_TAG, translateTag } from "@/tags";
+import { IMPORT_TAG, labeledTags, type LabeledTag } from "@/tags";
 import { formatBytes, formatDate } from "@/utils";
 import type { ModEntry, ModGroup } from "@/types";
 
@@ -77,11 +77,12 @@ function disableAll() {
  *
  * 「本地导入」不在这儿——它是「这 MOD 从哪来的」，和 WORKSHOP 同级，放「来源」列。
  */
-function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
+function tagsOf(mod: ModEntry): LabeledTag[] {
   const source = tagSource.value === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
-  return source
-    .filter((raw) => raw !== IMPORT_TAG)
-    .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) }));
+  return labeledTags(
+    source.filter((raw) => raw !== IMPORT_TAG),
+    tagLang.value,
+  );
 }
 
 /** 来源：工坊下载的标 WORKSHOP，其余（本地文件、早期导入）标本地 */

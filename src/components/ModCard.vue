@@ -4,7 +4,7 @@ import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { withThumbSlot } from "@/composables/useThumbGate";
 import { useLibrary } from "@/composables/useLibrary";
-import { IMPORT_TAG, isQcInvalid, translateTag } from "@/tags";
+import { IMPORT_TAG, isQcInvalid, labeledTags } from "@/tags";
 import type { ModEntry } from "@/types";
 import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
@@ -100,10 +100,10 @@ const author = computed(() => {
  * 切到内容标签时卡片视图会跟表格对不上）。
  */
 const tags = computed(() =>
-  activeTags(props.mod)
-    .filter((raw) => raw !== IMPORT_TAG)
-    .slice(0, 3)
-    .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
+  labeledTags(
+    activeTags(props.mod).filter((raw) => raw !== IMPORT_TAG),
+    tagLang.value,
+  ).slice(0, 3),
 );
 
 /** 来源是本地文件：和 WORKSHOP 同级，所以放在封面角上而不是内容标签里 */

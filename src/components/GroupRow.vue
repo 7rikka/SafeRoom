@@ -4,7 +4,7 @@ import GroupDetail from "./GroupDetail.vue";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 import { formatBytes } from "@/utils";
-import { IMPORT_TAG, translateTag } from "@/tags";
+import { IMPORT_TAG, labeledTags } from "@/tags";
 import type { ModEntry, ModGroup } from "@/types";
 
 /**
@@ -196,16 +196,16 @@ const stateHint = computed(() => `${enabledCount.value}/${props.members.length} 
  */
 const unionTags = computed(() => {
   const seen = new Set<string>();
-  const out: { raw: string; label: string }[] = [];
+  const raws: string[] = [];
   for (const mod of props.members) {
     const source = props.tagSource === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
     for (const raw of source) {
       if (raw === IMPORT_TAG || seen.has(raw)) continue;
       seen.add(raw);
-      out.push({ raw, label: translateTag(raw, props.tagLang ?? "zh") });
+      raws.push(raw);
     }
   }
-  return out;
+  return labeledTags(raws, props.tagLang ?? "zh");
 });
 </script>
 
@@ -280,7 +280,13 @@ const unionTags = computed(() => {
     <div class="cell col-size num">{{ formatBytes(totalBytes) }}</div>
     <div class="cell col-tags">
       <div class="tag-wrap">
-        <span v-for="tag in unionTags.slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+        <span
+          v-for="(tag, i) in unionTags.slice(0, 2)"
+          :key="tag.raw"
+          class="tag"
+          :class="{ 'tag-x': i > 0 }"
+          :title="tag.raw"
+        >
           {{ tag.label }}
         </span>
         <span

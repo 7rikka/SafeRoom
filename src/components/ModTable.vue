@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue"
 import type { CSSProperties } from "vue";
 import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
-import { IMPORT_TAG, isQcInvalid, translateTag } from "@/tags";
+import { IMPORT_TAG, isQcInvalid, labeledTags, type LabeledTag } from "@/tags";
 import type { ModEntry, ModGroup } from "@/types";
 import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
@@ -274,12 +274,13 @@ function initialOf(mod: ModEntry): string {
   return (displayTitle(mod).trim()[0] || "?").toUpperCase();
 }
 
-function tagsOf(mod: ModEntry): { raw: string; label: string }[] {
+function tagsOf(mod: ModEntry): LabeledTag[] {
   // 两套标签都一直带着，这里只挑设置里选的那套显示
   const source = props.tagSource === "content" ? (mod.contentTags ?? []) : (mod.tags ?? []);
-  return source
-    .filter((raw) => raw !== IMPORT_TAG)
-    .map((raw) => ({ raw, label: translateTag(raw, props.tagLang) }));
+  return labeledTags(
+    source.filter((raw) => raw !== IMPORT_TAG),
+    props.tagLang,
+  );
 }
 
 /**
@@ -964,7 +965,16 @@ const groupDropTarget = ref<string | null>(null);
           <span v-if="isQcInvalid(row.mod)" class="tag danger" title="质检判定：装了不会改变游戏">
             无效
           </span>
-          <span v-for="tag in tagsOf(row.mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+          <!-- 窄屏只留第一条：用显式类名而不是 :nth-child，
+               否则前面挂着「无效」时 child 序号会往后串一位，被藏掉的
+               反而成了唯一那条内容标签（详情里有、列表里看不见） -->
+          <span
+            v-for="(tag, i) in tagsOf(row.mod).slice(0, 2)"
+            :key="tag.raw"
+            class="tag"
+            :class="{ 'tag-x': i > 0 }"
+            :title="tag.raw"
+          >
             {{ tag.label }}
           </span>
           <span
@@ -1511,7 +1521,10 @@ const groupDropTarget = ref<string | null>(null);
     --cols: 22px minmax(0, 1fr) 70px 116px 96px 66px 88px;
   }
 
-  .row .col-tags .tag:nth-child(2) {
+  /* 只留第一条内容标签。合集行是子组件渲染的，走 :deep() 才能一起收；
+     两类行都有「无效 / 合集」这种前置小标，所以不能靠 nth-child 数位置 */
+  .row .col-tags .tag-x,
+  .table :deep(.col-tags .tag-x) {
     display: none;
   }
 

@@ -78,7 +78,9 @@ export const TAG_ZH: Record<string, string> = {
   Rochelle: "罗谢尔",
   // 其它
   Other: "其它",
-  Miscellaneous: "其它",
+  // 工坊把它们放在两个不同的分组里（`Other` 属于物品，`Miscellaneous` 属于游戏内容），
+  // 是两条独立的标签；都译成「其它」会让同一个 MOD 上并排出现两个一模一样的标签。
+  Miscellaneous: "杂项",
   Fun: "趣味",
   Music: "音乐",
   Server: "服务器",
@@ -317,7 +319,7 @@ const CATEGORY_MEMBERS: Record<string, string[]> = {
     "罗谢尔",
   ],
   item: ["物品", "医疗包", "除颤器", "肾上腺素", "止痛药"],
-  other: ["其它", "趣味", "服务器", "工具", "插件"],
+  other: ["其它", "杂项", "趣味", "服务器", "工具", "插件"],
 };
 
 /**
@@ -387,6 +389,34 @@ export function translateTags(tags: string[], lang: "zh" | "en"): string[] {
     }
   }
   return sortTags(out);
+}
+
+/** 一条要渲染的标签：`raw` 只用来做 key 和 title，`label` 是界面上的字 */
+export interface LabeledTag {
+  raw: string;
+  label: string;
+}
+
+/**
+ * 一列原始标签 → `{ raw, label }`，译名相同的合并成一条。
+ *
+ * 光把英文枚举翻成中文还不够：工坊里本来就有几条不同名、翻过来却同名的标签
+ * （`Sound` / `Sounds`、`Campaign` / `Campaigns`），作者也可能把意思一样的都勾上。
+ * 逐条渲染就会出现两个一模一样的标签，看着像 bug。合并时把原始名拼进 `raw`，
+ * 悬停仍能看出它原本是哪几条。
+ */
+export function labeledTags(tags: string[], lang: "zh" | "en"): LabeledTag[] {
+  const raws = new Map<string, string[]>();
+  for (const tag of tags) {
+    const label = translateTag(tag, lang);
+    const list = raws.get(label);
+    if (list) {
+      if (!list.includes(tag)) list.push(tag);
+    } else {
+      raws.set(label, [tag]);
+    }
+  }
+  return [...raws].map(([label, list]) => ({ raw: list.join(" / "), label }));
 }
 
 /**

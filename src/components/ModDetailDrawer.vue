@@ -9,7 +9,7 @@ import type { IconName } from "@/components/icon-paths";
 import { useLibrary } from "@/composables/useLibrary";
 import { useToast } from "@/composables/useToast";
 import { motionAllowed } from "@/composables/useMotion";
-import { IMPORT_TAG, translateTag } from "@/tags";
+import { IMPORT_TAG, labeledTags } from "@/tags";
 import type {
   MapCampaign,
   ModAnalysis,
@@ -489,17 +489,15 @@ async function openDependency(dep: DependencyRow) {
 
 /** 「本地导入」不算内容标签（下方「来源」那行已经说了），列在这里只会重复 */
 const tags = computed(() =>
-  (props.mod.tags ?? [])
-    .filter((raw) => raw !== IMPORT_TAG)
-    .map((raw) => ({ raw, label: translateTag(raw, tagLang.value) })),
+  labeledTags(
+    (props.mod.tags ?? []).filter((raw) => raw !== IMPORT_TAG),
+    tagLang.value,
+  ),
 );
 
 /** 按包内文件结构算出来的那套标签 */
 const contentTags = computed(() =>
-  (props.mod.contentTags ?? []).map((raw) => ({
-    raw,
-    label: translateTag(raw, tagLang.value),
-  })),
+  labeledTags(props.mod.contentTags ?? [], tagLang.value),
 );
 
 /** 详情跟着「设置 → 标签来源」走，只显示选中的那一套 */
