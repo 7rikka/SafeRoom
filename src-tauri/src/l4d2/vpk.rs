@@ -210,16 +210,27 @@ impl VpkArchive {
     /// 有 [`MAX_ENTRY_READ`] 上限——这是「预览」用的读法，调用方会拿去做
     /// 文本解析或 base64，太大会把界面拖死。要整份落盘请用
     /// [`copy_entry_to`](Self::copy_entry_to)。
+    ///
+    /// 音频预览要放松这个上限（一首 15 MB 的 wav 是常态），用
+    /// [`read_entry_max`](Self::read_entry_max)。
     pub fn read_entry(&self, entry: &VpkEntry) -> AppResult<Vec<u8>> {
+        self.read_entry_max(entry, MAX_ENTRY_READ)
+    }
+
+    /// 同 [`read_entry`](Self::read_entry)，但上限由调用方给。
+    ///
+    /// 只有音频预览这么用：它本来就是要整段塞进 `<audio>` 的，8 MB 的通用上限
+    /// 会把一首几十秒的 wav 挡在外面（用户看到的是「音频太大，没生成预览」）。
+    pub fn read_entry_max(&self, entry: &VpkEntry, cap: usize) -> AppResult<Vec<u8>> {
         let mut out = entry.preload.clone();
 
         if entry.length > 0 {
-            if entry.length as usize > MAX_ENTRY_READ {
+            if entry.length as usize > cap {
                 return Err(AppError::parse(format!(
                     "条目 {} 太大（{} 字节），超过 {} MB 的一次性读取上限",
                     entry.path,
                     entry.length,
-                    MAX_ENTRY_READ / 1024 / 1024
+                    cap / 1024 / 1024
                 )));
             }
 

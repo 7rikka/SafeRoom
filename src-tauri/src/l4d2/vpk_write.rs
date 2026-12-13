@@ -113,6 +113,20 @@ const TEXT_PREVIEW_MAX: usize = 64 * 1024;
 /// 不再用错误把整个预览打断。
 const PREVIEW_READ_MAX: usize = MAX_ENTRY_READ;
 
+/// 音频单独放一道门。
+///
+/// 8 MB 对 wav 来说只是几十秒——原版一整套菜单音乐会撞上去，自制战役的
+/// 环境音更是一撞一个准，用户看到的就是「音频太大，没生成预览」。音频本来
+/// 就要整段塞进 `<audio>`，多读几 MB 不影响什么；真正会拖死界面的是几百 MB
+/// 的音频，所以上限放到 96 MB（一首 5 分钟的 320k mp3 约 11 MB，未压缩的
+/// 48kHz 立体声 wav 约 55 MB，都还在门内）。
+const AUDIO_PREVIEW_MAX: usize = 96 * 1024 * 1024;
+
+/// 音频扩展名：只有它们走 [`AUDIO_PREVIEW_MAX`]。
+fn is_audio_ext(ext: &str) -> bool {
+    matches!(ext, "wav" | "mp3" | "ogg" | "flac")
+}
+
 /// 读包里某个文件的内容并按类型整理：键值文件解析成表，文本原样给，
 /// 图片 / 音频给 `data:` URL，其余二进制只报大小。
 pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryView> {
@@ -121,11 +135,18 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         .find(entry_path)
         .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry_path}")))?;
     let declared = entry.preload.len() as u64 + entry.length as u64;
-    if entry.length as usize > PREVIEW_READ_MAX {
-        return Ok(oversize_view(&entry.path, declared, entry.crc));
+    let ext = entry_path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // 音频放宽到 AUDIO_PREVIEW_MAX：8 MB 只是几十秒的 wav，撞上去就没法听
+    let cap = if is_audio_ext(&ext) { AUDIO_PREVIEW_MAX } else { PREVIEW_READ_MAX };
+    if entry.length as usize > cap {
+        return Ok(oversize_view(&entry.path, declared, cap, entry.crc));
     }
 
-    let bytes = archive.read_entry(entry)?;
+    let bytes = archive.read_entry_max(entry, cap)?;
     let size = bytes.len();
 
     // 图片 / 音频先走一遍魔数探测：这类文件按文本读只会得到一堆乱码
@@ -140,11 +161,6 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
     let slice = &bytes[..size.min(TEXT_PREVIEW_MAX)];
 
     // 文本判定：先看扩展名，再看内容里有没有明显的二进制字节
-    let ext = entry_path
-        .rsplit('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
     let text_ext = ["txt", "vmt", "vdf", "cfg", "res", "inf", "nut", "kv", "lua", "md"];
     let looks_text = text_ext.contains(&ext.as_str())
         || (!bytes.is_empty() && !bytes.iter().take(512).any(|b| *b == 0));
@@ -231,7 +247,7 @@ fn media_view(
 /// 超过预览上限的条目：只给路径、体积和一句说明，数据本体不读、不传。
 ///
 /// 按扩展名猜一个 `kind`，界面上仍能显示成「图片 / 音频 / 文本」而不是「二进制」。
-fn oversize_view(path: &str, size: u64, crc: u32) -> VpkEntryView {
+fn oversize_view(path: &str, size: u64, cap: usize, crc: u32) -> VpkEntryView {
     let ext = path
         .rsplit('.')
         .next()
@@ -261,7 +277,7 @@ fn oversize_view(path: &str, size: u64, crc: u32) -> VpkEntryView {
         note: Some(format!(
             "文件 {} MB，超过 {} MB 预览上限（解包之后可以看原文件）",
             mb(size as usize),
-            PREVIEW_READ_MAX / 1024 / 1024
+            cap / 1024 / 1024
         )),
     }
 }
@@ -1612,6 +1628,37 @@ mod tests {
         assert_eq!(media.mime, "audio/wav");
         assert!(media.data_url.starts_with("data:audio/wav;base64,"));
         assert_eq!((media.width, media.height), (None, None), "音频没有像素尺寸");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn big_audio_still_gets_a_preview() {
+        // 15 MB 的 wav（超过 8 MB 的通用预览上限）：以前直接给一句「音频太大」，
+        // 现在要照常内联。用户要的是能听，不是看体积。
+        let dir = std::env::temp_dir().join("l4d2_vpk_big_audio_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut wav = wav_head();
+        wav.resize(9 * 1024 * 1024, 0);
+        assert!(wav.len() > PREVIEW_READ_MAX, "得真的超过 8 MB 才有意义");
+        let vpk = dir.join("big-audio.vpk");
+        write_vpk(
+            &vpk,
+            &[PackEntry {
+                path: "sound/music/long_track.wav".into(),
+                data: wav,
+            }],
+        )
+        .unwrap();
+
+        let view = read_entry_view(&vpk, "sound/music/long_track.wav").unwrap();
+        assert_eq!(view.kind, "audio");
+        assert!(view.note.is_none(), "九兆的 wav 不该再报「太大」：{:?}", view.note);
+        let media = view.media.expect("要给 data URL");
+        assert_eq!(media.mime, "audio/wav");
+        assert!(media.data_url.starts_with("data:audio/wav;base64,"));
 
         std::fs::remove_dir_all(&dir).ok();
     }
