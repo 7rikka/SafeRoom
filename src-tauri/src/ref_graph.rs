@@ -120,6 +120,25 @@ const PER_FILE_CAP: usize = MAX_ENTRY_READ;
 /// 整张图的读取预算：单条质检读 64 MB 封顶，批量质检也不至于拖垮。
 const TOTAL_BUDGET: usize = 64 * 1024 * 1024;
 
+/// MDL 的同名配套后缀——按文件名隐式配对，模型自己的内容里不写这些路径。
+///
+/// `.vtx` 有三种顶点格式，同一份索引数据的三个副本：`dx90`（DX9，游戏实际加载的）、
+/// `dx80`（DX8 兼容）、`sw`（软件顶点处理，老显卡 / `-dxlevel` 低档）。
+/// 只认 `dx90` 会让另外两种在界面上没有「配套」标，看着像两坨没人要的散文件——
+/// 它们既不会被删（`.vtx` 本来就不在冗余候选表里），删了也不影响，但该成套显示。
+///
+/// 长后缀在前：`stem` 拼 `dx90.vtx` 与拼 `vtx` 是两条独立判断，顺序不影响结果，
+/// 但按长度排能让人一眼看出这些是并列的变体，不是包含关系。
+const MODEL_COMPANION_SUFFIXES: &[&str] = &[
+    ".dx90.vtx",
+    ".dx80.vtx",
+    ".sw.vtx",
+    ".vvd",
+    ".vtx",
+    ".phy",
+    ".ani",
+];
+
 /// 内容里真的写着别的文件路径的扩展名。
 ///
 /// VVD / VTX / PHY / ANI 不在这里：它们和 MDL 是靠文件名隐式配对的，文件内容里
@@ -769,7 +788,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         }
     }
 
-    // 配套文件：MDL → 同名 VVD / DX90.VTX / PHY / ANI。
+    // 配套文件：MDL → 同名 VVD / VTX（三种格式）/ PHY / ANI。
     // 这是按文件名隐式配对的，内容里不写路径，所以要单独补边。
     let mdl_keys: HashSet<String> = path_map
         .keys()
@@ -778,7 +797,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         .collect();
     for mdl in &mdl_keys {
         let stem = &mdl[..mdl.len() - 4];
-        for suffix in [".vvd", ".dx90.vtx", ".vtx", ".phy", ".ani"] {
+        for suffix in MODEL_COMPANION_SUFFIXES {
             let companion = format!("{stem}{suffix}");
             if path_map.contains_key(&companion) {
                 push_edge(&mut edges, mdl, &companion, RefKind::Companion, &path_map);
@@ -1012,6 +1031,35 @@ mod tests {
         let s = b"resource/ui/x.res\x00\"image\" \"common/l4d_spinner\"\x00";
         let out = res_images(s);
         assert!(out.contains(&"common/l4d_spinner".to_string()), "{out:?}");
+    }
+
+    #[test]
+    fn mdl_companions_cover_all_vtx_flavours() {
+        // 一套枪模会带三种顶点格式：dx90（游戏实际加载）、dx80（DX8 兼容）、
+        // sw（软件顶点处理）。只认 dx90 时另两种在界面上没有「配套」标。
+        let have: HashSet<&str> = [
+            "models/v_models/x.vvd",
+            "models/v_models/x.dx90.vtx",
+            "models/v_models/x.dx80.vtx",
+            "models/v_models/x.sw.vtx",
+            "models/v_models/x.vtx",
+            "models/v_models/x.phy",
+            "models/v_models/x.ani",
+        ]
+        .into_iter()
+        .collect();
+        let mdl = "models/v_models/x.mdl";
+        let stem = &mdl[..mdl.len() - 4];
+        let got: Vec<String> = MODEL_COMPANION_SUFFIXES
+            .iter()
+            .map(|s| format!("{stem}{s}"))
+            .filter(|p| have.contains(p.as_str()))
+            .collect();
+        assert_eq!(
+            got.len(),
+            7,
+            "三种 vtx + vvd + 基础 vtx + phy + ani 都要配上：{got:?}"
+        );
     }
 
     #[test]

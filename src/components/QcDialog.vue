@@ -468,11 +468,13 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         游戏读的是它；想让原版效果回来，就别装这个包、或把这条从包里删掉。
                       </p>
                       <p v-if="isModelHost(selectedFile)" class="qc-ref-note">
-                        模型主件：同名 <code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>
+                        模型主件：同名 <code>.vvd</code> / <code>.dx90.vtx</code> / <code>.dx80.vtx</code> /
+                        <code>.sw.vtx</code> / <code>.phy</code> / <code>.ani</code>
                         按文件名配对，已列在下面「同一套文件」，点一个就能跳过去。
                       </p>
                       <p v-if="selectedFile.companion" class="qc-ref-note">
-                        配套文件按文件名和 MDL 配对（<code>.vvd</code> / <code>.dx90.vtx</code> / <code>.phy</code> / <code>.ani</code>），内容里不写路径，所以正文看不到引用边。
+                        配套文件按文件名和 MDL 配对（<code>.vvd</code> / <code>.dx90.vtx</code> /
+                        <code>.dx80.vtx</code> / <code>.sw.vtx</code> / <code>.phy</code> / <code>.ani</code>），内容里不写路径，所以正文看不到引用边。
                       </p>
                     </div>
 

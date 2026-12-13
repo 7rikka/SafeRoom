@@ -43,7 +43,9 @@ use crate::l4d2::vpk::VpkArchive;
 ///     `missions` 的 `OuttroImage` 图片键、`maps/missions/modes` 不再整片豁免冗余、
 ///     VMT 值不合法时只前进一格（`$frame` 吞掉后面的真键）、`.vpk` 扩展名不再被剥、
 ///     原版散装索引补上内容根直属文件（`lights.rad` / `cfg` / `maplist.txt` / `reslists`）。
-pub const VERSION: u32 = 13;
+/// 14：MDL 的配套后缀补上 `.dx80.vtx` / `.sw.vtx`（`vtx` 的三种顶点格式都成套显示，
+///     原先只列 `.dx90.vtx`，另两种在质检树里没有「配套」标）。
+pub const VERSION: u32 = 14;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
