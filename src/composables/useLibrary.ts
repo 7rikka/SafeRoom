@@ -58,6 +58,8 @@ const meteredGuard = ref(false);
 const notifications = ref(true);
 /** 下载完成、MOD 入库后自动启用 */
 const autoEnableAfterDownload = ref(false);
+/** 下载 / 更新 MOD 时保留旧版本（旧文件改名为 <id>_v1.vpk） */
+const keepOldVersionOnUpdate = ref(true);
 /** 侧栏底部的帧率读数（诊断用） */
 const showFps = ref(false);
 /** 启动后是否自动补工坊标题/标签（几千条时会连着跑很久） */
@@ -399,6 +401,7 @@ export function useLibrary() {
       meteredGuard.value = boot.settings.meteredGuard ?? false;
       notifications.value = boot.settings.notifications ?? true;
       autoEnableAfterDownload.value = boot.settings.autoEnableAfterDownload ?? false;
+      keepOldVersionOnUpdate.value = boot.settings.keepOldVersionOnUpdate ?? true;
       showFps.value = boot.settings.showFps ?? false;
       autoBackfillTitles.value = boot.settings.autoBackfillTitles ?? true;
       installMode.value = boot.settings.installMode ?? "hardlink";
@@ -1343,6 +1346,31 @@ export function useLibrary() {
     }
   }
 
+  /**
+   * 「下载 / 更新 MOD 时保留旧版本」开关。
+   *
+   * 检查更新和手动下载共用这一条规则：开启时旧版改名为 `<id>_v1.vpk` 留档，
+   * 关闭时新版直接覆盖旧版；已经排队的任务不回头改。
+   */
+  async function setKeepOldVersionOnUpdate(enabled: boolean) {
+    try {
+      const saved = await api.setKeepOldVersionOnUpdate(enabled);
+      keepOldVersionOnUpdate.value = saved;
+      if (settingsRef.value) {
+        settingsRef.value = { ...settingsRef.value, keepOldVersionOnUpdate: saved };
+      }
+      toast.success(
+        saved
+          ? "已开启：下载 / 更新 MOD 时保留旧版本"
+          : "已关闭：下载 / 更新 MOD 时直接覆盖旧版本",
+      );
+      return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
   /** 侧栏底部的帧率读数；纯诊断，不弹 toast（开关本身就是反馈） */
   async function setShowFps(enabled: boolean) {
     try {
@@ -1993,6 +2021,7 @@ export function useLibrary() {
     setMeteredGuard,
     notifications,
     autoEnableAfterDownload,
+    keepOldVersionOnUpdate,
     autoBackfillTitles,
     setAutoBackfill,
     bulkConfirmThreshold,
@@ -2075,6 +2104,7 @@ export function useLibrary() {
     setDownloadProxy,
     setNotifications,
     setAutoEnableAfterDownload,
+    setKeepOldVersionOnUpdate,
     showFps,
     setShowFps,
     setInstallMode,

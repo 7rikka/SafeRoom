@@ -578,6 +578,20 @@ function pickGroup(group: ModGroup, on: boolean) {
   emit("update:selected", [...next]);
 }
 
+/**
+ * Ctrl / Cmd 点合集行：整组加入或移出选择。
+ *
+ * 方向按「是不是已经全选上」定：全选就取消，否则补齐——和合集那个勾选框
+ * （`pick-all`）同一个口径，两处点出来的结果不会互相打脸。空合集没有文件可选，
+ * 直接不响应，免得点一下把锚点弄乱。
+ */
+function toggleGroupPick(group: ModGroup) {
+  const members = props.groupMembers?.[group.id] ?? [];
+  if (!members.length) return;
+  const all = members.every((mod) => selectedSet.value.has(mod.fileName));
+  pickGroup(group, !all);
+}
+
 function setSelection(files: string[], anchor?: number) {
   emit("update:selected", files);
   if (anchor !== undefined) anchorIndex.value = anchor;
@@ -829,6 +843,7 @@ const groupDropTarget = ref<string | null>(null);
         :tag-source="tagSource"
         :tag-lang="tagLang"
         @pick-all="pickGroup(row.group, $event)"
+        @pick-toggle="toggleGroupPick(row.group)"
         @drag="(phase, event) => onBlockDrag(row.group, phase, event)"
         @dropped="emit('group-drop', row.group, $event)"
         :can-up="rankOfKey(row.key) !== null && (rankOfKey(row.key) ?? 0) > 0"

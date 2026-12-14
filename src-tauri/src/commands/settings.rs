@@ -208,6 +208,27 @@ pub fn auto_enable_after_download_set(
     Ok(enabled)
 }
 
+/// 下载 / 更新 MOD 时是否保留旧版本。
+///
+/// 检查更新和手动下载共用这一条规则：开启时旧版改名为 `<id>_v1.vpk` 留档，
+/// 关闭时新版直接覆盖旧版。已经入队的任务不受影响，下一次下载才按新设置走。
+#[tauri::command]
+pub fn keep_old_version_on_update_set(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<bool> {
+    state.mutate_settings(|s| s.keep_old_version_on_update = enabled)?;
+    logs::cmd(
+        "settings",
+        if enabled {
+            "已开启：下载 / 更新 MOD 时保留旧版本"
+        } else {
+            "已关闭：下载 / 更新 MOD 时直接覆盖旧版本"
+        },
+    );
+    Ok(enabled)
+}
+
 /// 侧栏底部那枚帧率读数的开关。
 ///
 /// 纯显示开关，不碰后端任何东西：前端按这个值决定要不要挂那个 250ms 结算一次的

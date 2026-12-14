@@ -244,8 +244,10 @@ function plainText(raw: string): string {
 const workshopDesc = computed(
   () =>
     (wsMeta.value?.description ?? "").trim() ||
-    (props.mod.workshopDescription ?? "").trim(),
+    (viewMod.value.workshopDescription ?? "").trim(),
 );
+/** 工坊网页中文简介：wsMeta 到了用它的，没到就用扫描时从 meta.json 带出来的那份 */
+const descCn = computed(() => (wsMeta.value?.desc ?? viewMod.value.desc ?? "").trim());
 /**
  * 选中的那份简介（中文 / 接口原文，缺一份就回落另一份）。
  *
@@ -253,7 +255,7 @@ const workshopDesc = computed(
  * addoninfo 里那段英文说明（或空白）好。
  */
 const pickedDesc = computed(() => {
-  const cn = wsMeta.value?.desc?.trim() ?? "";
+  const cn = descCn.value;
   const original = workshopDesc.value;
   return modTextLang.value === "zh"
     ? cn || original || description.value
@@ -266,19 +268,19 @@ const descText = computed(() => plainText(pickedDesc.value));
  * 连 `descText` 都盖掉了。
  */
 const descSegs = computed(() =>
-  pickedDesc.value && pickedDesc.value === (wsMeta.value?.desc ?? "").trim()
-    ? wsMeta.value?.descSegs ?? []
+  pickedDesc.value && pickedDesc.value === descCn.value
+    ? (wsMeta.value?.descSegs ?? viewMod.value.descSegs ?? [])
     : [],
 );
 /** 简介是从哪来的：界面上标一下，免得用户以为 addoninfo 里就有这段中文 */
 const descSource = computed(() => {
-  if (modTextLang.value === "zh" && wsMeta.value?.desc) return "工坊网页";
-  if (workshopDesc.value || wsMeta.value?.desc) return "工坊简介";
+  if (modTextLang.value === "zh" && descCn.value) return "工坊网页";
+  if (workshopDesc.value || descCn.value) return "工坊简介";
   return "addoninfo.txt";
 });
 /** 简介但还没存过网页抓取版：提示去点「重新获取」，而不是静默显示英文 */
 const descFallback = computed(
-  () => fromWorkshop.value && !descBusy.value && !wsMeta.value?.desc && !workshopDesc.value,
+  () => fromWorkshop.value && !descBusy.value && !descCn.value && !workshopDesc.value,
 );
 /**
  * 「原名」：用户没改名时这条 MOD 该显示的名字。
@@ -414,6 +416,33 @@ async function recalcSha1() {
   }
 }
 
+/**
+ * 校验这一条：查工坊 → 检查更新 → 比对封面 → 解析包 → 算 sha1，结果写回 meta.json。
+ * 和列表「校验」同一个命令，只是作用在当前这一份文件上；跑完重新载入详情，
+ * 让体积 / 简介 / 质检 / 版本这些字段立刻跟上。
+ */
+const verifyBusy = ref(false);
+async function verifyThis() {
+  if (verifyBusy.value) return;
+  const name = viewMod.value.fileName;
+  verifyBusy.value = true;
+  try {
+    const rep = await api.modVerify(name, activeId.value ?? undefined);
+    const bits: string[] = [];
+    if (rep.fileCount) bits.push(`包内 ${rep.fileCount} 个路径`);
+    if (rep.qc?.verdict === "invalid") bits.push("装了不生效");
+    else if (rep.qc?.verdict === "warn") bits.push("能用但有毛病");
+    if (rep.updated) bits.push("已更新到最新版");
+    else if (rep.newer) bits.push(rep.queued ? "发现新版，下载没完成" : "发现新版，已加入下载");
+    toast.success(`校验完成${bits.length ? `：${bits.join(" · ")}` : ""}`);
+    await load();
+  } catch (err) {
+    toast.error(`校验失败：${toMessage(err)}`);
+  } finally {
+    verifyBusy.value = false;
+  }
+}
+
 /** 详情里那条 sha1 的说明：有值就一定和当前文件对得上（后端只放行 size+mtime 一致的缓存） */
 const sha1State = computed(() => {
   if (viewMod.value.sha1) return "校验通过";
@@ -529,11 +558,34 @@ const workshopSize = computed(() => {
 /**
  * 「文件」格：直接读 `meta.json` 里的 `fileCount`（校验或拆包分析时记下的）。
  *
- * 后端不再为这一个数字开一遍 vpk；`meta.json` 里没有（老数据、平铺的 MOD）时
- * 才退回详情接口现算的那个。
+ * 后端不再为这一个数字开一遍 vpk。来源按「谁先有值」排：
+ *   1. viewMod.fileCount —— 扫描时从 meta.json 读出的轻量缓存，面板第一帧就有；
+ *   2. wsMeta —— meta.json 刚读回来的那份；
+ *   3. detail —— 详情接口带回来的（走缓存也要几十 ms）；
+ *   4. viewMod.analysis —— 完整的拆包分析（点开详情才算，通常最晚）。
+ *
+ * 第 1 条是关键：面板刚打开时后几条都还在路上，但列表那条扫描时就带了这个
+ * 数字，直接顶上就不会闪一下「读取中」的骨架屏。
  */
 const fileCount = computed(
-  () => wsMeta.value?.fileCount ?? detail.value?.fileCount ?? null,
+  () =>
+    viewMod.value.fileCount ??
+    wsMeta.value?.fileCount ??
+    detail.value?.fileCount ??
+    viewMod.value.analysis?.fileCount ??
+    null,
+);
+
+/**
+ * 「工坊更新 / 工坊文件 / 内容直链 / 预览图」四格同样第一帧就要显示。
+ * 扫描时已把 filename / fileUrl / previewUrl 带进列表条目，workshopUpdated 本来
+ * 就有；wsMeta 是刚读回来的权威版本，到了就覆盖，没到之前用列表那份顶上。
+ */
+const wsFilename = computed(() => wsMeta.value?.filename ?? viewMod.value.filename ?? null);
+const wsFileUrl = computed(() => wsMeta.value?.fileUrl ?? viewMod.value.fileUrl ?? null);
+const wsPreviewUrl = computed(() => wsMeta.value?.previewUrl ?? viewMod.value.previewUrl ?? null);
+const wsUpdated = computed(
+  () => wsMeta.value?.workshopUpdated ?? viewMod.value.workshopUpdated ?? null,
 );
 
 /** 新分析过的优先，其次是详情接口带回来的，最后是列表里缓存的 */
@@ -599,13 +651,47 @@ function modeLabel(key: string): string {
   return MODE_LABELS[key.toLowerCase()] ?? key;
 }
 
+/**
+ * 每个战役各自记住选了哪个模式：建图代码末尾要带上它，
+ * 控制台里 `map xxx coop/versus/survival` 才会按那个模式开局。
+ */
+const mapModeChoice = ref<Record<string, string>>({});
+
+function campaignChoiceKey(c: MapCampaign, index: number): string {
+  return c.file || `${c.name || c.title || "campaign"}-${index}`;
+}
+
+/** 有战役就默认战役（coop），没有就取第一个模式 */
+function defaultMode(c: MapCampaign): string {
+  return (
+    c.modes.find((m) => m.key.toLowerCase() === "coop")?.key ??
+    c.modes[0]?.key ??
+    ""
+  );
+}
+
+function selectedMode(c: MapCampaign, index: number): string {
+  // 这里只读不写：渲染期间改响应式对象会多触发一轮更新
+  return mapModeChoice.value[campaignChoiceKey(c, index)] ?? defaultMode(c);
+}
+
+function chooseMode(c: MapCampaign, index: number, key: string) {
+  mapModeChoice.value[campaignChoiceKey(c, index)] = key;
+}
+
+/** 建图代码：点模式就换末尾那段，没模式时保持原来的 `map <bsp>` */
+function buildCommand(c: MapCampaign, index: number, map?: string | null): string {
+  const mode = selectedMode(c, index);
+  return `map ${map ?? c.startMap ?? ""}${mode ? ` ${mode}` : ""}`;
+}
+
 /** 这个包缺了几关（合集分卷常见） */
 function missingChapters(c: MapCampaign): number {
   return c.chapters.filter((ch) => !ch.inVpk).length;
 }
 
-async function copyBuild(map: string) {
-  const cmd = `map ${map}`;
+async function copyBuild(map: string, c: MapCampaign, index: number) {
+  const cmd = buildCommand(c, index, map);
   if (await copyText(cmd)) toast.success(`已复制建图代码 ${cmd}`);
   else toast.error("复制失败，可以手动选中这段文字复制");
 }
@@ -728,6 +814,8 @@ async function load() {
     preview.value = false;
     wsMeta.value = null;
     metaRaw.value = null;
+    // 换了个 MOD：上一份战役选的模式不该带到这一份来
+    mapModeChoice.value = {};
   }
   // 拆包结果是「这份文件」的账，留着就等于拿上一版的数字给这一版报数
   localAnalysis.value = null;
@@ -980,7 +1068,6 @@ watch(
               </svg>
               <span>{{ initial }}</span>
             </div>
-            <div class="hero-shade" v-if="image" />
             <span v-if="fromWorkshop" class="hero-badge">创意工坊</span>
           </div>
 
@@ -997,8 +1084,18 @@ watch(
                 @blur="commitEdit()"
               />
               <h2 v-else class="title">{{ title }}</h2>
-              <button v-if="!editing" class="title-edit" title="重命名（留空恢复原名）" @click="startEdit">
+              <button v-if="!editing" class="title-edit framed" title="重命名（留空恢复原名）" @click="startEdit">
                 <Icon name="pencil" :size="13" />
+              </button>
+              <button
+                v-if="!editing"
+                class="title-verify framed"
+                :disabled="verifyBusy"
+                title="校验：查工坊、检查更新、解析包并算 sha1"
+                @click="verifyThis()"
+              >
+                <Icon name="refresh" :size="12" :class="{ spin: verifyBusy }" />
+                {{ verifyBusy ? "校验中" : "校验" }}
               </button>
             </div>
             <p v-if="mod.customTitle && originalTitle && originalTitle !== mod.customTitle" class="original-name">
@@ -1071,32 +1168,32 @@ watch(
                 <dt>来源</dt>
                 <dd>{{ fromWorkshop ? "创意工坊" : isGameLibrary ? "本地 addons" : "自建库" }}</dd>
               </div>
-              <div v-if="wsMeta?.workshopUpdated">
+              <div v-if="wsUpdated">
                 <dt>工坊更新</dt>
-                <dd :title="formatDate(wsMeta.workshopUpdated)">
-                  {{ formatRelative(wsMeta.workshopUpdated) }}
+                <dd :title="formatDate(wsUpdated)">
+                  {{ formatRelative(wsUpdated) }}
                 </dd>
               </div>
-              <div v-if="wsMeta?.filename">
+              <div v-if="wsFilename">
                 <dt>工坊文件</dt>
-                <dd class="mono" :title="wsMeta.filename">{{ wsMeta.filename }}</dd>
+                <dd class="mono" :title="wsFilename">{{ wsFilename }}</dd>
               </div>
-              <div v-if="wsMeta?.fileUrl">
+              <div v-if="wsFileUrl">
                 <dt>内容直链</dt>
                 <dd class="link-row">
-                  <button class="mini-btn" @click="openLink(wsMeta.fileUrl)">
+                  <button class="mini-btn" @click="openLink(wsFileUrl)">
                     <Icon name="external" :size="11" /> 打开
                   </button>
-                  <button class="mini-btn" @click="copyLink(wsMeta.fileUrl)">复制</button>
+                  <button class="mini-btn" @click="copyLink(wsFileUrl)">复制</button>
                 </dd>
               </div>
-              <div v-if="wsMeta?.previewUrl">
+              <div v-if="wsPreviewUrl">
                 <dt>预览图</dt>
                 <dd class="link-row">
-                  <button class="mini-btn" @click="openLink(wsMeta.previewUrl)">
+                  <button class="mini-btn" @click="openLink(wsPreviewUrl)">
                     <Icon name="image" :size="11" /> 打开
                   </button>
-                  <button class="mini-btn" @click="copyLink(wsMeta.previewUrl)">复制</button>
+                  <button class="mini-btn" @click="copyLink(wsPreviewUrl)">复制</button>
                 </dd>
               </div>
             </dl>
@@ -1247,12 +1344,6 @@ watch(
               </div>
 
               <!-- 文件相关的那几项已经并到顶部信息网格，这里只留订阅/收藏这类数字 -->
-
-              <p class="ver-note">
-                <Icon name="info" :size="12" />
-                这些是工坊接口返回的原样数据，存在 MOD 自己的
-                <span class="mono">meta.json</span> 里；右键「校验」会重新拉一遍。
-              </p>
             </section>
 
             <!--
@@ -1414,12 +1505,6 @@ watch(
                 </div>
                 <span class="fp-state">{{ sha1State }}</span>
               </div>
-
-              <p class="ver-note">
-                <Icon name="info" :size="12" />
-                按整份 VPK 内容算出并写进 MOD 自己的
-                <span class="mono">meta.json</span>；文件被重新下载或手动替换后，旧值自动失效。
-              </p>
             </section>
 
             <!--
@@ -1440,20 +1525,32 @@ watch(
                   <span class="chip">{{ c.chapters.length }} 关</span>
                 </div>
 
-                <!-- 建图代码：复制进控制台就能开这一关 -->
+                <!-- 建图代码：末尾跟当前选中的模式，点下面的模式胶囊切换 -->
                 <div v-if="c.startMap" class="map-build">
                   <span class="map-label">建图代码</span>
-                  <code class="mono">map {{ c.startMap }}</code>
-                  <button class="mini-btn" :title="`复制 map ${c.startMap}`" @click="copyBuild(c.startMap)">
+                  <code class="mono">{{ buildCommand(c, i, c.startMap) }}</code>
+                  <button
+                    class="mini-btn"
+                    :title="`复制 ${buildCommand(c, i, c.startMap)}`"
+                    @click="copyBuild(c.startMap ?? '', c, i)"
+                  >
                     <Icon name="copy" :size="11" /> 复制
                   </button>
                 </div>
 
                 <div v-if="c.modes.length" class="map-modes">
                   <span class="map-label">支持模式</span>
-                  <span v-for="m in c.modes" :key="m.key" class="chip" :title="`${m.chapters} 关`">
+                  <button
+                    v-for="m in c.modes"
+                    :key="m.key"
+                    type="button"
+                    class="chip chip-link mode-chip"
+                    :class="{ on: selectedMode(c, i) === m.key }"
+                    :title="`${modeLabel(m.key)} · ${m.chapters} 关（点击切换建图模式）`"
+                    @click="chooseMode(c, i, m.key)"
+                  >
                     {{ modeLabel(m.key) }}
-                  </span>
+                  </button>
                 </div>
                 <p v-else class="ver-note">
                   <Icon name="info" :size="12" />
@@ -1469,14 +1566,14 @@ watch(
                     :class="{ missing: !ch.inVpk }"
                     :title="
                       ch.inVpk
-                        ? `复制建图代码 map ${ch.map}`
+                        ? `复制 ${buildCommand(c, i, ch.map)}`
                         : `${ch.map} 不在这个包里（在合集的其它分卷）`
                     "
-                    @click="copyBuild(ch.map)"
+                    @click="copyBuild(ch.map, c, i)"
                   >
                     <span class="map-idx mono">{{ ch.index }}</span>
-                    <span class="map-ch-title">{{ ch.title || ch.map }}</span>
-                    <span class="map-ch-map mono">{{ ch.map }}</span>
+                    <span class="map-ch-title" :title="ch.title || ch.map">{{ ch.title || ch.map }}</span>
+                    <span class="map-ch-map mono" :title="ch.map">{{ ch.map }}</span>
                     <Icon name="copy" :size="11" class="map-copy" />
                   </button>
                 </div>
@@ -1826,12 +1923,6 @@ watch(
   color: var(--thumb-initial);
 }
 
-.hero-shade {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, transparent 45%, rgba(12, 14, 18, 0.85) 100%);
-}
-
 .hero-badge {
   position: absolute;
   top: 10px;
@@ -1878,6 +1969,36 @@ watch(
 .title-edit:hover {
   color: var(--accent-text);
   background: var(--accent-soft);
+}
+
+/* 标题行的两个小按钮：描边让它们从标题里分出来，彼此靠 gap 留空隙 */
+.framed {
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+
+.title-verify {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  min-height: 24px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+  color: var(--text-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.title-verify:hover:not(:disabled) {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.title-verify:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .title-input {
@@ -2559,9 +2680,10 @@ dd {
 /* 一行一关：整行是按钮，点一下复制 `map <bsp>` */
 .map-row {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1.25fr) minmax(0, 1fr) 14px;
+  /* 关卡名给一个最小宽度再按内容自适应，右侧留足间距，两列不会粘在一起 */
+  grid-template-columns: 22px minmax(140px, auto) minmax(0, 1fr) 14px;
   align-items: center;
-  gap: 8px;
+  column-gap: 10px;
   width: 100%;
   padding: 5px 8px;
   border: 0;
@@ -2594,6 +2716,8 @@ dd {
 }
 
 .map-ch-map {
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
   font-size: 10.5px;
   color: var(--text-3);
   overflow: hidden;

@@ -104,6 +104,14 @@ const emit = defineEmits<{
   /** 勾选 / 取消勾选合集内全部文件 */
   (e: "pick-all", on: boolean): void;
   /**
+   * 按住 Ctrl / Cmd 点整行：把整个合集加入 / 移出选择。
+   *
+   * 以前整行只有「展开 / 收起」一个动作，Ctrl 点也被它吃掉，于是合集没法用
+   * Ctrl 点选——只能去点那个小勾选框。这里把修饰键的点击单独抛出去，
+   * 由表格按「全选就取消、否则补齐」决定方向。
+   */
+  (e: "pick-toggle"): void;
+  /**
    * 拖动换位。
    *
    * 合集要能拖：它和 MOD 都是加载顺序里的一块，箭头能挪、拖也应该能挪。
@@ -117,6 +125,24 @@ const emit = defineEmits<{
 
 function moveMember(mod: ModEntry, delta: number) {
   emit("move-member", mod, delta);
+}
+
+/**
+ * 整行点击。
+ *
+ * 默认是展开 / 收起；按住 Ctrl / Cmd 时改成「把整个合集加进选择」，和 MOD 行的
+ * Ctrl 点选是同一套语义（那边在 ModTable 的 `onRowClick` 里）。不区分的话合集
+ * 就只有那个 14px 的勾选框能选，Ctrl 点在整行上只会把明细展开，看着像没反应。
+ *
+ * Shift 不在这儿处理：连选是按 `mods` 的下标算的，而合集成员不在 `mods` 里，
+ * 硬接会算出半截区间；合集要整组选，Ctrl 点已经够了。
+ */
+function onRowClick(event: MouseEvent | KeyboardEvent) {
+  if (event.ctrlKey || event.metaKey) {
+    emit("pick-toggle");
+    return;
+  }
+  emit("toggle");
 }
 
 /** 加载顺序那一格的文字：`#2–5`（只占一位时退化成 `#2`，没有位次就写「合集」） */
@@ -227,9 +253,9 @@ const unionTags = computed(() => {
     role="button"
     :aria-expanded="expanded"
     :aria-label="`合集 ${group.name}`"
-    :title="`${group.name} · 点开看合集内每个文件，右键有更多操作`"
-    @click="emit('toggle')"
-    @keydown.enter.prevent="emit('toggle')"
+    :title="`${group.name} · 点开看合集内每个文件，Ctrl 点选整个合集，右键有更多操作`"
+    @click="onRowClick"
+    @keydown.enter.prevent="onRowClick"
     @contextmenu="emit('menu', $event)"
     @dragstart="emit('drag', 'start', $event)"
     @dragover="emit('drag', 'over', $event)"

@@ -1053,7 +1053,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
         <div v-if="verifyLanes.length > 1" class="verify-lanes">
           <div v-for="lane in verifyLanes" :key="lane.index" class="v-lane" :class="lane.state">
             <span class="v-lane-tag mono">#{{ lane.index }}</span>
-            <span class="v-lane-name ellipsis">
+            <span class="v-lane-name ellipsis" :title="lane.current || undefined">
               {{ lane.current || (lane.state === "done" ? "已收工" : "空闲") }}
             </span>
             <span class="v-lane-num mono">{{ lane.done }}</span>
@@ -2362,6 +2362,15 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   color: var(--info-text);
   font-size: 10px;
   font-weight: 600;
+}
+
+/* 本组件是 scoped 样式，之前在标题/线路名上挂了 ellipsis 却没有定义，
+   长 MOD 名就折成两行、把 20px 高的线路条撑乱。这里补上，统一单行省略。 */
+.ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .v-lane-name {

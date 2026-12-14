@@ -16,6 +16,7 @@ import { useLibrary } from "@/composables/useLibrary";
 import { useGridWindow } from "@/composables/useGridWindow";
 import { useConflicts } from "@/composables/useConflicts";
 import { useVerifyOne } from "@/composables/useVerifyOne";
+import { useVerify } from "@/composables/useVerify";
 import { usePrefs } from "@/composables/usePrefs";
 import { useToast } from "@/composables/useToast";
 import { ask } from "@/composables/useConfirm";
@@ -34,8 +35,10 @@ const emit = defineEmits<{
 }>();
 
 const toast = useToast();
-/** 右下角那块进度浮层（单条 / 多条校验共用同一份） */
+/** 右下角那块进度浮层（右键 / 合集「校验」走它，单条即时反馈） */
 const hud = useVerifyOne();
+/** 后台批量校验（工具栏「校验」走它）：多线程、可停止、进度在下载页 */
+const { start: startVerifyJob, running: verifyJobRunning } = useVerify();
 
 const {
   mods,
@@ -1199,6 +1202,24 @@ async function verifyMods(targets: ModEntry[], scope?: string) {
   }
 }
 
+/**
+ * 工具栏「校验」：勾了就校验勾中的，没勾就校验整库。
+ *
+ * 走后台任务（和设置里「校验全部 MOD」同一套）：4 路并发、随时能在下载页停止，
+ * 进度也在那里看。以前是这里串行 await、又没取消入口，几百个 MOD 点下去就停不了。
+ * 右键单条 / 合集那几处仍走 `verifyMods` 的即时浮层，口径不变。
+ */
+async function verifyToolbar() {
+  const targets = selected.value.length
+    ? libraryMods.value.filter((m) => selected.value.includes(m.fileName))
+    : libraryMods.value;
+  if (!targets.length || verifyJobRunning.value) return;
+  // 只在「部分勾选」时把文件名传给后端；没勾就是全库，传 null 省得再拼一份长列表
+  const files = selected.value.length ? targets.map((m) => m.fileName) : null;
+  const state = await startVerifyJob(activeLibrary.value?.id ?? null, null, files);
+  if (state) emit("goto", "downloads");
+}
+
 function openRowMenu(mod: ModEntry, event: MouseEvent) {
   const targets = targetsOf(mod);
   const n = targets.length;
@@ -1883,6 +1904,23 @@ function openBatchDelete(event: MouseEvent) {
                 : "检查中…"
               : "检查更新"
           }}
+        </button>
+
+        <button
+          class="btn btn-sm"
+          :class="{ on: selected.length > 0 }"
+          :disabled="verifying.length > 0 || verifyJobRunning || !libraryMods.length"
+          :title="
+            verifyJobRunning || verifying.length > 0
+              ? '校验还在跑，可在「下载」页停止'
+              : selected.length > 0
+                ? `校验勾中的 ${selected.length} 个 MOD：后台多线程，进度在「下载」页`
+                : '校验整个库：后台多线程，进度和停止都在「下载」页'
+          "
+          @click="verifyToolbar()"
+        >
+          <Icon name="check" :size="13" />
+          {{ verifyJobRunning || verifying.length > 0 ? "校验中…" : "校验" }}
         </button>
 
         <button

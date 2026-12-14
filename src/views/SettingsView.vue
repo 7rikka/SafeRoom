@@ -142,6 +142,8 @@ const {
   setNotifications,
   autoEnableAfterDownload,
   setAutoEnableAfterDownload,
+  keepOldVersionOnUpdate,
+  setKeepOldVersionOnUpdate,
   showFps,
   setShowFps,
   autoBackfillTitles,
@@ -840,6 +842,7 @@ const savingAutoBackfill = ref(false);
 const savingEgress = ref(false);
 const savingNotifications = ref(false);
 const savingAutoEnable = ref(false);
+const savingKeepOldVersion = ref(false);
 
 /* 按最新标准重刷 meta：几千个文件要几十秒，中间靠后端事件报进度 */
 const metaBusy = ref(false);
@@ -1133,6 +1136,15 @@ async function onToggleAutoEnable(next: boolean) {
     await setAutoEnableAfterDownload(next);
   } finally {
     savingAutoEnable.value = false;
+  }
+}
+
+async function onToggleKeepOldVersion(next: boolean) {
+  savingKeepOldVersion.value = true;
+  try {
+    await setKeepOldVersionOnUpdate(next);
+  } finally {
+    savingKeepOldVersion.value = false;
   }
 }
 
@@ -2834,7 +2846,7 @@ async function onSyncToSteam() {
               </span>
             </div>
             <p class="note">
-              查到的版本会跟当前 v{{ appVersion || "0.1.0" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
+              查到的版本会跟当前 v{{ appVersion || "0.0.1" }} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里
               的版本号带 <code class="mono">-beta</code> 后缀。
             </p>
             <!-- 启动时的静默检查失败不弹 toast，但原因要留在这里，否则用户会以为「已经是最新」 -->
@@ -3224,6 +3236,25 @@ async function onSyncToSteam() {
                 :model-value="autoEnableAfterDownload"
                 :busy="savingAutoEnable"
                 @update:model-value="onToggleAutoEnable"
+              />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>下载 / 更新 MOD 时保留旧版本</strong>
+                <p class="note">
+                  检查更新或手动下载同一 MOD 时，旧版会改名为
+                  <code class="mono">&lt;id&gt;_v1.vpk</code> 留在库里，默认禁用，方便回退。
+                  关闭后新版直接覆盖旧版，不再保留旧副本。
+                  只影响之后加入队列的任务，已经排队的任务不回头改。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="keepOldVersionOnUpdate"
+                :busy="savingKeepOldVersion"
+                @update:model-value="onToggleKeepOldVersion"
               />
             </div>
           </div>
@@ -3652,7 +3683,7 @@ async function onSyncToSteam() {
               <Icon name="info" :size="16" />
               <h2>关于</h2>
             </div>
-            <span class="chip">v{{ appVersion || "0.1.0" }}</span>
+            <span class="chip">v{{ appVersion || "0.0.1" }}</span>
           </div>
 
           <div class="about">

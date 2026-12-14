@@ -20,7 +20,7 @@
 # 后面所有命令都用到这两个变量
 ID=1086464333
 PROXY=http://127.0.0.1:7897
-UA="SafeRoom/0.1.0"        # 应用里的 USER_AGENT = "SafeRoom/" + Cargo.toml 版本
+UA="SafeRoom/0.0.1"        # 应用里的 USER_AGENT = "SafeRoom/" + Cargo.toml 版本
 ```
 
 > 不带 UA 也能通，但带上和应用一致，出问题时两边日志能对上。Steam 不校验它。
@@ -262,7 +262,7 @@ xxd head.bin | head -1
 #!/usr/bin/env bash
 # 用法：bash ws.sh "https://steamcommunity.com/sharedfiles/filedetails/?id=1086464333" [代理]
 set -euo pipefail
-UA="SafeRoom/0.1.0"; PROXY="${2:-http://127.0.0.1:7897}"
+UA="SafeRoom/0.0.1"; PROXY="${2:-http://127.0.0.1:7897}"
 ID=$(printf '%s' "$1" | grep -o 'id=[0-9]*' | head -1 | cut -d= -f2 || true)
 [ -n "${ID:-}" ] || { echo "链接里没有 id"; exit 1; }
 

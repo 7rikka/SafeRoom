@@ -7,12 +7,12 @@
 //! 战役文件本身是 KeyValues，用 `keyvalues` 的宽松解析器读——里面常混着大段 `//`
 //! 注释、制表符和重复键（每个模式下的 `"1" "2" …`），严格解析器在这里没用。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::l4d2::keyvalues::{self, KvObject, KvValue};
 use crate::l4d2::vpk::{decode_text, VpkArchive};
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapInfo {
     /// 包里的战役文件（一般只有一份，合集包可能有多份）
@@ -23,7 +23,7 @@ pub struct MapInfo {
     pub has_mission: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapCampaign {
     /// 战役文件在包里的路径，例如 `missions/bts.txt`
@@ -42,14 +42,14 @@ pub struct MapCampaign {
     pub start_map: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapMode {
     pub key: String,
     pub chapters: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MapChapter {
     /// 战役文件里的序号（`"1"` `"2"` …）；没有序号时按 bsp 名字排序后的位次

@@ -182,6 +182,19 @@ pub struct FolderMeta {
     /// 算这份标签时 vpk 的修改时间（毫秒）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_tags_mtime: Option<u64>,
+    /// 详情面板的完整缓存：addoninfo 原文 / 解析结果 / 地图信息。
+    ///
+    /// 这几项原本每次打开详情都要开一遍 vpk 重读，但它们全是包内容推出来的事实，
+    /// 跟着文件走。基线用 `detail_size` / `detail_mtime`，和 analysis / qc 一样按
+    /// size + mtime 失效。缺任一项（老数据）就当没缓存，回落到打开 vpk 重算并补写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailCache>,
+    /// 算这份详情缓存时 vpk 有多大（字节）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_size: Option<u64>,
+    /// 算这份详情缓存时 vpk 的修改时间（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_mtime: Option<u64>,
     /// 旧版（`<id>_v1.vpk` 这种）自己的那份事实，键是小写文件名。
     ///
     /// 上面那些按文件的字段（`sha1` / `analysis` / `fileCount` / `files` /
@@ -217,6 +230,41 @@ pub struct FileFacts {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub content_tags: Vec<String>,
     pub content_tags_v: Option<u32>,
+    /// 旧版自己的详情缓存（addoninfo / 地图信息），基线共用这条 FileFacts 的 size + mtime
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<DetailCache>,
+}
+
+/// 详情面板里除 analysis / qc 之外、原本要开 vpk 才能拿到的那几项。
+///
+/// 全部是纯数据，落进 meta.json 后打开详情就能一次 vpk 都不开：
+/// - `addon_info_raw`：addoninfo.txt 原文（详情「原文」页签）
+/// - `description`：从 addoninfo 解析出的简介
+/// - `title` / `author` / `version` / `tags`：addoninfo 里的同名条目
+/// - `map_info`：地图 / 战役信息
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DetailCache {
+    pub addon_info_raw: String,
+    pub description: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub version: Option<String>,
+    pub tags: Vec<String>,
+    pub map_info: Option<crate::l4d2::mapinfo::MapInfo>,
+}
+
+/// 打开详情时从同一个 `meta.json` 一次取出的全部可复用数据。
+///
+/// 之前分析 / 质检 / 详情缓存各读一次 `meta.json`；这份文件里存了校验用的
+/// 整包路径清单，大 MOD 能到好几 MB，读四遍光解析就要几百毫秒。现在只读一遍，
+/// 同时把缺哪份都记下来，给回退路径继续用，不重复读盘。
+#[derive(Debug, Clone)]
+pub struct DetailCaches {
+    pub analysis: Option<ModAnalysis>,
+    pub qc: Option<crate::qc::QcReport>,
+    pub detail: Option<DetailCache>,
+    pub meta: FolderMeta,
 }
 
 impl FileFacts {
@@ -383,6 +431,9 @@ impl FolderMeta {
             .filter(|report| report.is_current());
         // 包内清单和文件数是校验那趟跟 sha1 一起写的，同样按 sha1 的基线判断
         let verified = stamp_ok(self.sha1_size, self.sha1_mtime);
+        let detail = stamp_ok(self.detail_size, self.detail_mtime)
+            .then(|| self.detail.clone())
+            .flatten();
         let facts = FileFacts {
             size: Some(size),
             mtime: Some(mtime),
@@ -401,6 +452,7 @@ impl FolderMeta {
             } else {
                 None
             },
+            detail,
         };
         // 除了「有没有算过」以外什么都没带：那就别留一条空壳
         if facts.sha1.is_none()
@@ -718,10 +770,8 @@ pub fn write_folder_meta_in_place(vpk_path: &Path, meta: &FolderMeta) -> AppResu
 
 /// 从 `<vpk 所在目录>/meta.json` 取拆包分析；文件状态对不上就返回 `None`。
 ///
-/// 只有「算它时看到的 size + mtime」和现在完全一样才敢复用。老数据没有这两个
-/// 基线，一律当过期——宁可多算一次，也别拿上一版的文件数糊弄人。
-///
-/// 旧版（`_vN`）查的是 `oldVersions` 里自己那条，不再和当前版本抢同一个槽。
+/// 详情接口已经改成一次读完所有缓存；这里只留给单元测试单独验证分析缓存的基线判断。
+#[cfg(test)]
 pub fn analysis_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<ModAnalysis> {
     let meta = read_folder_meta(vpk_path)?;
     if let Some(name) = vpk_path.file_name().and_then(|n| n.to_str()) {
@@ -729,16 +779,91 @@ pub fn analysis_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<Mod
             return facts.analysis.clone();
         }
         if !is_current_version(name) {
-            // 旧版但基线对不上（文件被换过 / 没算过）：顶层那份不是它的，别借来用
             return None;
         }
     }
-    let analysis = meta.analysis?;
     if meta.analysis_size == Some(size) && meta.analysis_mtime == Some(mtime) {
-        Some(analysis)
+        meta.analysis
     } else {
         None
     }
+}
+
+/// 一次读完 `meta.json`，挑出详情接口能复用的分析 / 质检 / 详情字段。
+///
+/// 三份缓存各自带自己的 size + mtime 基线；只复用对得上的那些。缺哪份就让
+/// `read_detail_cached` 打开 VPK 补算，但这里读到的 `meta` 会一路传下去，
+/// 不再为了同一份文件重复解析几 MB 的 JSON。
+pub fn detail_caches_fresh_from(vpk_path: &Path, size: u64, mtime: u64) -> Option<DetailCaches> {
+    let meta = read_folder_meta(vpk_path)?;
+
+    if let Some(name) = vpk_path.file_name().and_then(|n| n.to_str()) {
+        if !is_current_version(name) {
+            let facts = meta.old_version(name, size, mtime)?;
+            return Some(DetailCaches {
+                analysis: facts.analysis.clone(),
+                qc: facts.qc.clone().filter(|r| r.is_current()),
+                detail: facts.detail.clone(),
+                meta,
+            });
+        }
+    }
+
+    let analysis = if meta.analysis_size == Some(size) && meta.analysis_mtime == Some(mtime) {
+        meta.analysis.clone()
+    } else {
+        None
+    };
+    let qc = if meta.qc_size == Some(size) && meta.qc_mtime == Some(mtime) {
+        meta.qc.clone().filter(|r| r.is_current())
+    } else {
+        None
+    };
+    let detail = if meta.detail_size == Some(size) && meta.detail_mtime == Some(mtime) {
+        meta.detail.clone()
+    } else {
+        None
+    };
+
+    Some(DetailCaches {
+        analysis,
+        qc,
+        detail,
+        meta,
+    })
+}
+
+/// 把详情缓存（addoninfo / 地图信息）写进 `<vpk 所在目录>/meta.json`。
+///
+/// 返回是否真的写了（平铺在库根的 vpk 没有自己的 meta.json，直接跳过）。
+pub fn store_detail_cache(
+    vpk_path: &Path,
+    mods_dir: &Path,
+    cache: &DetailCache,
+    size: u64,
+    mtime: u64,
+) -> bool {
+    let Some(dir) = vpk_path.parent() else {
+        return false;
+    };
+    if is_shared_addons_dir(dir, mods_dir) {
+        return false;
+    }
+    let mut meta = read_folder_meta(vpk_path).unwrap_or_default();
+    let name = vpk_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if let Some(facts) = meta.old_version_mut(name) {
+        facts.size = Some(size);
+        facts.mtime = Some(mtime);
+        facts.detail = Some(cache.clone());
+    } else {
+        meta.detail = Some(cache.clone());
+        meta.detail_size = Some(size);
+        meta.detail_mtime = Some(mtime);
+    }
+    write_folder_meta(vpk_path, &meta).is_ok()
 }
 
 /// 把拆包分析写进 `<vpk 所在目录>/meta.json`，同时记下当时的文件状态作为缓存基线。
@@ -944,6 +1069,32 @@ pub struct ModEntry {
     pub priority_rank: Option<usize>,
     /// 拆包分析结果（点开详情时才生成并缓存）
     pub analysis: Option<ModAnalysis>,
+    /// 包内文件数的轻量缓存：直接从自己的 meta.json 读，不为它开 vpk。
+    ///
+    /// 列表扫描时就带上，详情面板「文件」格打开第一帧即可显示，不必等
+    /// `mod_detail` 回来（那怕走缓存也有几十毫秒，会闪一下「读取中」骨架屏）。
+    /// 完整的 analysis 仍然是点开详情才算——这里只要这一个数字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    /// 工坊接口给的包文件名（可能带作者自己的子目录）。
+    /// 和 `file_name`（库内相对路径）不是一回事；详情面板「工坊文件」格第一帧就要它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// 工坊内容直链 / 预览图地址：同样在扫描时从 meta.json 带出来，
+    /// 面板打开即可显示「内容直链 / 预览图」两格，不必等 `loadMeta` 那两次 IPC。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    /// 工坊简介：网页中文原文 + 它的带链接分段。
+    ///
+    /// 面板「简介」第一帧就要显示工坊那份，不能先闪一下 addoninfo、等
+    /// `loadMeta` 两次 IPC 回来再跳成工坊简介。扫描时 `read_folder_meta`
+    /// 已经把整份 meta.json 读进内存，这里顺手带出，不多读一次盘。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub desc_segs: Vec<crate::workshop::DescSeg>,
     /// 质检结论的精简版（列表打「无效」标、按有效性筛选都只看它）。
     /// 完整报告在 MOD 自己的 `meta.json` 里，详情页再取。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,9 +1450,20 @@ pub fn load_mod_with_vpk(
     vpk: &VpkArchive,
 ) -> ModEntry {
     let meta = read_folder_meta(abs_path);
+    load_mod_with_vpk_and_meta(rel_name, abs_path, list, vpk, meta.as_ref())
+}
+
+/// 调用方已经读过 `meta.json` 时走这里，避免同一份大文件再解析一遍。
+fn load_mod_with_vpk_and_meta(
+    rel_name: &str,
+    abs_path: &Path,
+    list: &dyn EnabledSource,
+    vpk: &VpkArchive,
+    meta: Option<&FolderMeta>,
+) -> ModEntry {
     let mut entry = entry_skeleton(rel_name, abs_path, list);
-    fill_from_vpk(&mut entry, abs_path, meta.as_ref(), vpk);
-    finish_entry(entry, meta.as_ref())
+    fill_from_vpk(&mut entry, abs_path, meta, vpk);
+    finish_entry(entry, meta)
 }
 
 /// 把内容标签落进 `meta.json`（`meta.json` 已经有一份一样的就不写）。
@@ -1480,6 +1642,12 @@ fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> 
         workshop_description: None,
         priority_rank: None,
         analysis: None,
+        file_count: None,
+        filename: None,
+        file_url: None,
+        preview_url: None,
+        desc: None,
+        desc_segs: Vec::new(),
         qc: None,
         author: None,
         version: None,
@@ -1634,6 +1802,24 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
             old.and_then(|facts| facts.sha1.clone().filter(|h| !h.is_empty()))
         };
         entry.workshop_updated = meta.workshop_updated.filter(|v| *v > 0);
+        // 文件数：详情面板的「文件」格打开第一帧就要显示，等 `mod_detail` 回来会闪
+        // 骨架屏。这里直接从 meta.json 取那个数字（和 `mod_meta_raw` 给面板的口径
+        // 一致），不为它开 vpk。当前版本读顶层，旧版读自己那条，不借用别人的。
+        entry.file_count = if current {
+            meta.file_count
+        } else {
+            old.and_then(|facts| facts.file_count)
+        };
+        // 工坊文件名 / 直链 / 预览图：整个版本组共用 meta.json 顶层那几份，不按版本分。
+        // 详情面板这几格第一帧就要显示，所以扫描时一并带出来（和 mod_meta_raw 同口径）。
+        entry.filename = meta.filename.clone().filter(|s| !s.is_empty());
+        entry.file_url = meta.file_url.clone().filter(|s| !s.is_empty());
+        entry.preview_url = meta.preview_url.clone().filter(|s| !s.is_empty());
+        // 工坊简介三件套：接口原文（workshop_description）/ 网页中文（desc）/ 分段（desc_segs）。
+        // 都是 meta.json 里现成的，扫描时顺手带出，详情第一帧就能显示工坊简介。
+        entry.workshop_description = meta.description.clone().filter(|s| !s.is_empty());
+        entry.desc = meta.desc.clone().filter(|s| !s.is_empty());
+        entry.desc_segs = meta.desc_segs.clone();
         // 拆包分析也跟 MOD 走（存在它自己的 meta.json 里）。同样要核对文件状态：
         // 换了新版本、手动覆盖过，旧那份统计就不该再显示。
         entry.analysis = if current {
@@ -1723,7 +1909,13 @@ const SCAN_CACHE_FILE: &str = "scan-cache.json";
 /// 9：多了 `cnTitle`（工坊中文标题）。老缓存没有这个字段，不重扫的话「标题语言」
 ///    切到中文也只会看到原文，像是设置没生效。
 /// 10：多了 `qc`（质检结论）。老缓存里全是空的，「无效」筛选会一个都筛不出来。
-const SCAN_CACHE_VERSION: u32 = 10;
+/// 11：多了 `fileCount`（包内文件数的轻量缓存）。老缓存里全是空的，详情面板
+///     「文件」格打开第一帧又要等 `mod_detail`，重新闪「读取中」骨架屏。
+/// 12：多了 `filename` / `fileUrl` / `previewUrl`（工坊文件名、直链、预览图）。
+///     老缓存里没有，详情面板那几格要等 `loadMeta` 两次 IPC 才蹦出来。
+/// 13：多了简介三件套（`workshopDescription` / `desc` / `descSegs`）。老缓存里
+///     没有，详情面板第一帧会先显示 addoninfo，等 `loadMeta` 再跳成工坊简介。
+const SCAN_CACHE_VERSION: u32 = 13;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2265,38 +2457,105 @@ fn data_uri(bytes: &[u8]) -> String {
     format!("data:{mime};base64,{encoded}")
 }
 
-/// 读取完整的 addoninfo 文本用于详情页。
+/// 读详情：缓存齐全时一次 vpk 都不开，直接拼出来；否则打开重算并交调用方落盘。
 ///
-/// `cached` 是 `meta.json` 里存着的拆包分析（由调用方按「文件没变」挑出来的）。
-/// 给了就直接用，没有才现算；无论走哪条，这棵目录树只打开一次。
-pub fn read_detail(
+/// 调用方通过 [`detail_caches_fresh_from`] 从同一个 `meta.json` 取出三份缓存：
+/// 拆包分析 / 质检 / 详情字段。全都命中才走快路径——缺一样就说明是老数据或
+/// 文件刚换过，那部分重算；已经读到的 `meta` 继续复用，不重复解析大 JSON。
+///
+/// 返回 `ModDetail` 和「这趟新算出来、需要写回 meta.json 的详情字段」；命中缓存
+/// 时后者为 `None`，不会触发任何写盘。
+pub fn read_detail_cached(
+    abs_path: &Path,
+    list: &dyn EnabledSource,
+    rel_name: &str,
+    caches: Option<DetailCaches>,
+) -> AppResult<(ModDetail, Option<DetailCache>)> {
+    match caches {
+        Some(caches) => read_detail_impl(
+            abs_path,
+            list,
+            rel_name,
+            caches.analysis,
+            caches.qc,
+            caches.detail,
+            Some(caches.meta),
+        ),
+        None => read_detail_impl(abs_path, list, rel_name, None, None, None, None),
+    }
+}
+
+fn read_detail_impl(
     abs_path: &Path,
     list: &dyn EnabledSource,
     rel_name: &str,
     cached: Option<ModAnalysis>,
-) -> AppResult<ModDetail> {
+    cached_qc: Option<crate::qc::QcReport>,
+    cached_detail: Option<DetailCache>,
+    meta: Option<FolderMeta>,
+) -> AppResult<(ModDetail, Option<DetailCache>)> {
+    if cached.is_some() && cached_qc.is_some() && cached_detail.is_some() {
+        let analysis = cached.unwrap();
+        let qc = cached_qc.unwrap();
+        let detail = cached_detail.unwrap();
+        let mut entry = entry_skeleton(rel_name, abs_path, list);
+        // addoninfo 那份字段从详情缓存填回 entry，和 fill_from_vpk 的口径一致
+        entry.valid = true;
+        entry.has_image = cover_path_with(abs_path, meta.as_ref()).is_some();
+        entry.title = detail.title.clone().unwrap_or_else(|| entry.title);
+        entry.author = detail.author.clone();
+        entry.version = detail.version.clone();
+        entry.tags = detail.tags.clone();
+        entry.description = detail
+            .description
+            .chars()
+            .take(MAX_DESCRIPTION_CHARS)
+            .collect::<String>()
+            .into();
+        entry = finish_entry(entry, meta.as_ref());
+        let detail_out = ModDetail {
+            entry,
+            description: detail.description,
+            addon_info_raw: detail.addon_info_raw,
+            vpk_version: Some(analysis.vpk_version),
+            file_count: analysis.file_count,
+            analysis: Some(analysis),
+            map_info: detail.map_info,
+            qc: Some(qc),
+        };
+        return Ok((detail_out, None));
+    }
+
+    // 缓存不全：开一次 vpk，把 addoninfo / 地图 / 质检 / 拆包全算出来。
+    // 目录树这一次读进内存后一路复用，不重复开。
     let vpk = VpkArchive::open(abs_path)?;
-    let entry = load_mod_with_vpk(rel_name, abs_path, list, &vpk);
-
+    let entry = load_mod_with_vpk_and_meta(rel_name, abs_path, list, &vpk, meta.as_ref());
     let addon_info_raw = read_addoninfo(&vpk).unwrap_or_default();
-
-    let description = parse_addoninfo(&addon_info_raw)
-        .description
-        .unwrap_or_default();
-
-    // 地图信息：只读目录树和一份几 KB 的战役文件，顺手算掉，界面不用再发一次请求
+    let addon = parse_addoninfo(&addon_info_raw);
+    let description = addon.description.clone().unwrap_or_default();
     let map_info = mapinfo::read_map_info(&vpk);
-
-    Ok(ModDetail {
+    let analysis = cached.unwrap_or_else(|| analyze_archive(&vpk));
+    let qc = cached_qc.unwrap_or_else(|| crate::qc::inspect_vpk(&vpk, now_millis()));
+    let cache = DetailCache {
+        addon_info_raw: addon_info_raw.clone(),
+        description: description.clone(),
+        title: addon.title,
+        author: addon.author,
+        version: addon.version,
+        tags: addon.tags,
+        map_info: map_info.clone(),
+    };
+    let detail_out = ModDetail {
         entry,
         description,
         addon_info_raw,
         vpk_version: Some(vpk.version),
         file_count: vpk.entries.len(),
-        analysis: Some(cached.unwrap_or_else(|| analyze_archive(&vpk))),
+        analysis: Some(analysis),
         map_info,
-        qc: Some(crate::qc::inspect_vpk(&vpk, now_millis())),
-    })
+        qc: Some(qc),
+    };
+    Ok((detail_out, Some(cache)))
 }
 
 /// 拆包分析：读目录树，统计文件数、解包体积、内容类型分布。

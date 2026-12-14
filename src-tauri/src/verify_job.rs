@@ -250,7 +250,12 @@ impl VerifyJob {
 
 /// 开始/继续等待一轮全库校验。已经有一轮在跑时直接返回它，不报错——
 /// 界面上那个按钮本来就该是禁用的，走到了这里说明是连点/多窗口，让它看到同一份进度更好。
-pub fn start(app: &AppHandle, library_id: Option<&str>, steps: VerifySteps) -> AppResult<VerifyJobState> {
+pub fn start(
+    app: &AppHandle,
+    library_id: Option<&str>,
+    steps: VerifySteps,
+    files: Option<Vec<String>>,
+) -> AppResult<VerifyJobState> {
     let state = app.state::<AppState>();
     let job = &state.verify;
 
@@ -301,14 +306,20 @@ pub fn start(app: &AppHandle, library_id: Option<&str>, steps: VerifySteps) -> A
         ),
     );
     tauri::async_runtime::spawn(async move {
-        run(handle, lib_id, flag, steps).await;
+        run(handle, lib_id, flag, steps, files).await;
     });
 
     Ok(initial)
 }
 
 /// 后台主循环。每一步都重新从 `AppState` 取句柄，不长期持有 `State`。
-async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>, steps: VerifySteps) {
+async fn run(
+    app: AppHandle,
+    library_id: String,
+    cancel: Arc<AtomicBool>,
+    steps: VerifySteps,
+    only_files: Option<Vec<String>>,
+) {
     // ① 清点：走扫描缓存，扫过的库这一步是毫秒级；没扫过就现扫一遍
     let listed = {
         let handle = app.clone();
@@ -340,11 +351,19 @@ async fn run(app: AppHandle, library_id: String, cancel: Arc<AtomicBool>, steps:
         .await
     };
 
-    let files = match listed {
+    let mut files = match listed {
         Ok(Ok(files)) => files,
         Ok(Err(err)) => return finish_with_error(&app, err.to_string()),
         Err(err) => return finish_with_error(&app, format!("清点库时出错：{err}")),
     };
+    // 列表「校验」只勾了部分 MOD 时按文件名收窄；传空 = 全库。
+    // 用 HashSet 做 O(1) 查找，并保留扫描顺序（加载顺序），不按选中顺序乱跑。
+    if let Some(only) = only_files {
+        if !only.is_empty() {
+            let wanted: std::collections::HashSet<String> = only.into_iter().collect();
+            files.retain(|(name, _)| wanted.contains(name));
+        }
+    }
 
     let total = files.len();
     if total == 0 {

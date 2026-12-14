@@ -437,6 +437,13 @@ pub struct Settings {
     /// 提醒各留一条，下载本身不受影响。
     #[serde(default)]
     pub auto_enable_after_download: bool,
+    /// 更新 MOD 时是否保留旧版本。
+    ///
+    /// 开启时，检查更新或手动下载同一 MOD 前会把已有的 `<id>.vpk` 改名成
+    /// `<id>_v1.vpk` 留在库里，旧版默认禁用，方便回退；关闭时新版直接覆盖旧版，
+    /// 不再保留副本。只影响之后加入队列的任务。
+    #[serde(default = "default_true")]
+    pub keep_old_version_on_update: bool,
     /// 安装到游戏 addons 的方式：`copy` / `hardlink` / `symlink`
     pub install_mode: String,
     /// 把游戏库的 `addonlist.txt` 设成只读。
@@ -596,6 +603,8 @@ impl Default for Settings {
             notifications: true,
             // 自动启用会往游戏 addons 里搬文件（复制模式下占空间），默认不替用户做决定
             auto_enable_after_download: false,
+            // 保留旧版是原来的行为：更新失败或新版不兼容时还能切回去
+            keep_old_version_on_update: true,
             install_mode: DEFAULT_INSTALL_MODE.to_string(),
             // 保存过加载顺序的用户基本都是冲着「别被游戏改回去」来的，默认就锁
             addonlist_lock: true,
@@ -1174,6 +1183,30 @@ mod settings_tests {
         let on = dir.join("on.json");
         std::fs::write(&on, r#"{"autoEnableAfterDownload": true}"#).unwrap();
         assert!(Settings::load(&on).auto_enable_after_download);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 「下载 / 更新 MOD 时保留旧版」默认开；老配置没这一项读出来是开，显式关掉要能读回。
+    #[test]
+    fn keep_old_version_defaults_on_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "saferoom-keep-old-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let legacy = dir.join("legacy.json");
+        std::fs::write(&legacy, r#"{"notifications": false}"#).unwrap();
+        assert!(Settings::load(&legacy).keep_old_version_on_update);
+
+        let off = dir.join("off.json");
+        std::fs::write(&off, r#"{"keepOldVersionOnUpdate": false}"#).unwrap();
+        assert!(!Settings::load(&off).keep_old_version_on_update);
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -287,10 +287,12 @@ pub async fn mods_check_updates(
     Ok(rows)
 }
 
-/// 下载某个 MOD 的新版，并**保留旧版**（旧文件改名成 `<id>_v1.vpk`）。
+/// 下载某个 MOD 的新版。
 ///
-/// 旧版默认禁用：同一张地图两份 vpk 同时启用，游戏里会各加载一次，冲突起来
-/// 是「地图错乱」这种最难查的问题。想回退的时候在库里把新版关掉、旧版打开就行。
+/// 是否保留旧版由设置 `keep_old_version_on_update` 决定：开启时旧文件改名成
+/// `<id>_v1.vpk` 留档，旧版默认禁用；关闭时新版直接覆盖旧版，不再保留副本。
+/// 同一张地图两份 vpk 同时启用，游戏里会各加载一次，冲突起来是「地图错乱」
+/// 这种最难查的问题，所以保留下来的旧版不会和新版一起启用。
 #[tauri::command]
 pub async fn mod_update_download(
     app: AppHandle,
@@ -306,7 +308,7 @@ pub async fn mod_update_download(
         (ctx.entry.id.clone(), ctx.entry.name.clone())
     };
     let mut task = downloads::DownloadTask::new(&workshop_id, &library_id, &library_name);
-    task.keep_old = true;
+    task.keep_old = settings.keep_old_version_on_update;
     if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
         task.title = title;
     }

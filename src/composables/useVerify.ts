@@ -72,11 +72,15 @@ export function useVerify() {
    *
    * `steps` 是这次要跑的项目（设置页小窗口里勾的）；不传＝整套。
    */
-  async function start(libraryId?: string | null, steps?: VerifySteps | null) {
+  async function start(
+    libraryId?: string | null,
+    steps?: VerifySteps | null,
+    files?: string[] | null,
+  ) {
     if (starting.value) return null;
     starting.value = true;
     try {
-      const state = await api.verifyAllStart(libraryId ?? null, steps ?? null);
+      const state = await api.verifyAllStart(libraryId ?? null, steps ?? null, files ?? null);
       dismissed.value = dismissed.value.filter((id) => id !== state.id);
       job.value = state;
       // 起手就是 running，这样收尾那次事件推过来时能认出「刚刚从跑变成结束」

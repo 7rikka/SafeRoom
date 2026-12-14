@@ -1253,6 +1253,8 @@ pub fn quick_add(
     ensure_folder(&ctx)?;
 
     let mut task = DownloadTask::new(workshop_id, &ctx.entry.id, &ctx.entry.name);
+    // 手动下载 / 重下也按同一设置保留旧版：同一个 id 已有文件时，落盘前先改名留档。
+    task.keep_old = settings.keep_old_version_on_update;
     if let Some(title) = title.filter(|t| !t.trim().is_empty()) {
         task.title = title;
     }
@@ -1395,7 +1397,14 @@ pub fn enqueue_group(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let proxy = egress_now(&settings);
-    Ok(launch_group(app, parent, &ctx.mods_dir, proxy, items))
+    Ok(launch_group(
+        app,
+        parent,
+        &ctx.mods_dir,
+        proxy,
+        settings.keep_old_version_on_update,
+        items,
+    ))
 }
 
 /// 先占位：合集还没解析出来，队列里先躺一条「工坊合集 <id> 正在解析」。
@@ -1476,7 +1485,14 @@ pub fn fill_group(
         parent.thumb = Some(url.to_string());
     }
     let proxy = egress_now(&settings);
-    launch_group(app, parent, &ctx.mods_dir, proxy, items);
+    launch_group(
+        app,
+        parent,
+        &ctx.mods_dir,
+        proxy,
+        settings.keep_old_version_on_update,
+        items,
+    );
     Ok(true)
 }
 
@@ -1511,6 +1527,7 @@ fn launch_group(
     mut parent: DownloadTask,
     mods_dir: &std::path::Path,
     proxy: Option<String>,
+    keep_old: bool,
     items: Vec<GroupItem>,
 ) -> EnqueueResult {
     let state = app.state::<AppState>();
@@ -1559,6 +1576,8 @@ fn launch_group(
         child.bytes_total = item.bytes_total;
         child.parent = Some(parent_key.clone());
         child.proxy = proxy.clone();
+        // 合集里的单件也遵循同一个「保留旧版」设置
+        child.keep_old = keep_old;
         children_tasks.push((index, child));
     }
     for (index, child) in &children_tasks {

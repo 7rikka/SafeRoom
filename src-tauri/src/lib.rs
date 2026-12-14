@@ -722,6 +722,7 @@ pub fn run_with(initial: Option<String>) {
             notify::window_focus_state,
             commands::notifications_set,
             commands::auto_enable_after_download_set,
+            commands::keep_old_version_on_update_set,
             commands::fps_meter_set,
             commands::page_motion_set,
             commands::app_info,

@@ -50,11 +50,12 @@ pub async fn mods_backfill_titles(
                     return None;
                 }
                 let meta = addons::read_folder_meta(&abs).unwrap_or_default();
-                // 接口能给的这几样（标题 / 发布时间 / 简介 / 标签）
+                // 接口能给的这几样（标题 / 发布时间 / 简介）。
+                // 标签不再算「缺」：不少物品接口本来就返回空 tags（登录墙物品尤其），
+                // 拿它当待补条件会让这类物品每次启动都重抓一遍网页、刷两条警告。
                 let core_missing = meta.title.is_none()
                     || meta.published_at.unwrap_or(0) == 0
-                    || meta.description.is_none()
-                    || meta.tags.is_empty();
+                    || meta.description.is_none();
                 // 空串表示「抓过、页面确实没有中文标题」，不算缺
                 let cn_missing = want_cn && meta.cn_title.is_none();
                 if !core_missing && !cn_missing {
@@ -106,9 +107,13 @@ pub async fn mods_backfill_titles(
                     let abs = ctx.mods_dir.join(&name);
                     let mut folder = addons::read_folder_meta(&abs).unwrap_or_default();
                     folder.fill_workshop(&item);
-                    // 「抓过、页面没有中文标题」也记一笔（空串），省得下次
-                    // 打开详情又抓一次网页——`finish_entry` 不把空串当标题。
-                    if want_cn && item.page_ok && folder.cn_title.is_none() {
+                    // 「抓过、页面没有中文标题 / 页面压根抓不到」都记一笔（空串），
+                    // 省得下次启动又抓一次网页、又刷两条警告——`finish_entry` 不把
+                    // 空串当标题，界面照旧回退到原文标题。
+                    // 登录墙物品网页返回 HTTP 200 错误页，`page_ok` 是 false，以前
+                    // 就因为这里不写哨兵，每启动都把它当待补重抓一遍。
+                    // 但网页正在限流冷却时不写：那只是暂时抓不到，留着下次重试。
+                    if want_cn && folder.cn_title.is_none() && !workshop::page_cooling_down() {
                         folder.cn_title = Some(String::new());
                     }
                     if let Err(err) = addons::write_folder_meta(&abs, &folder) {

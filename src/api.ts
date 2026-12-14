@@ -335,6 +335,7 @@ const COMMAND_ZH: Record<string, string> = {
   mods_reorder: "调整加载顺序",
   mods_scan: "扫描 MOD 库",
   notifications_set: "设置桌面提醒",
+  keep_old_version_on_update_set: "设置下载保留旧版",
   update_check: "检查更新",
   update_download: "下载更新",
   update_install: "安装更新",
@@ -1158,10 +1159,14 @@ export const api = {
    * 后台跑，进度走 `verify://update`（下载页里那张卡片），可以随时取消。
    * 已经有一轮在跑时返回的是正在跑的那份状态，不会起第二个。
    */
-  verifyAllStart: (libraryId?: string | null, steps?: VerifySteps | null) =>
+  verifyAllStart: (
+    libraryId?: string | null,
+    steps?: VerifySteps | null,
+    files?: string[] | null,
+  ) =>
     call<VerifyJobState>(
       "verify_all_start",
-      { libraryId: libraryId ?? null, steps: steps ?? null },
+      { libraryId: libraryId ?? null, steps: steps ?? null, files: files ?? null },
       () => mockApi.verifyAllStart(),
     ),
 
@@ -1937,6 +1942,12 @@ export const api = {
   setAutoEnableAfterDownload: (enabled: boolean) =>
     call<boolean>("auto_enable_after_download_set", { enabled }, () =>
       mockApi.setAutoEnableAfterDownload(enabled),
+    ),
+
+  /** 下载 / 更新 MOD 时是否保留旧版本 */
+  setKeepOldVersionOnUpdate: (enabled: boolean) =>
+    call<boolean>("keep_old_version_on_update_set", { enabled }, () =>
+      mockApi.setKeepOldVersionOnUpdate(enabled),
     ),
 
   /** 侧栏底部的帧率读数（诊断用，默认关） */

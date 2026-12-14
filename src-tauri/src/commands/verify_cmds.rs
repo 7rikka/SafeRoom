@@ -342,8 +342,9 @@ pub async fn mod_verify(
                         if let Some(id) = workshop_id.clone() {
                             let mut next =
                                 downloads::DownloadTask::new(&id, &ctx.entry.id, &ctx.entry.name);
-                            // 旧版留档：下载器落盘前会把 `<id>.vpk` 改名成 `<id>_v1.vpk`
-                            next.keep_old = true;
+                            // 按设置决定是否留档：下载器落盘前会把 `<id>.vpk` 改名成
+                            // `<id>_v1.vpk`，关闭时新版直接覆盖旧版
+                            next.keep_old = settings.keep_old_version_on_update;
                             next.title = report.title.clone();
                             if let Some(thumb) = item.as_ref().and_then(|i| i.preview_url.clone()) {
                                 next.thumb = Some(thumb);
@@ -669,13 +670,15 @@ pub fn conflict_cancel(app: AppHandle, state: State<'_, AppState>) -> bool {
 /// 清点、逐条校验、逐条推进度，前端在「下载」页看那张卡片。
 ///
 /// `steps` 是界面上那个小窗口里勾的几项；不传＝一整套（右键「校验」的行为）。
+/// `files` 传了就只校验这几个（列表里勾选的 MOD）；不传＝全库。
 #[tauri::command]
 pub fn verify_all_start(
     app: AppHandle,
     library_id: Option<String>,
     steps: Option<crate::verify_job::VerifySteps>,
+    files: Option<Vec<String>>,
 ) -> AppResult<crate::verify_job::VerifyJobState> {
-    crate::verify_job::start(&app, library_id.as_deref(), steps.unwrap_or_default())
+    crate::verify_job::start(&app, library_id.as_deref(), steps.unwrap_or_default(), files)
 }
 
 /// 上一次（或正在跑的）全库校验的状态。

@@ -162,6 +162,16 @@ export interface ModEntry {
   /** 加载优先级序号，0 最高 */
   priorityRank: number | null;
   analysis: ModAnalysis | null;
+  /** 包内文件数的轻量缓存（扫描时从 meta.json 读），详情「文件」格第一帧就有值 */
+  fileCount: number | null;
+  /** 工坊接口给的包文件名（可能带子目录），扫描时从 meta.json 带出，详情第一帧就有值 */
+  filename: string | null;
+  /** 工坊内容直链 / 预览图地址，扫描时从 meta.json 带出 */
+  fileUrl: string | null;
+  previewUrl: string | null;
+  /** 工坊简介：网页中文原文 + 分段，扫描时带出，详情第一帧就有值 */
+  desc: string | null;
+  descSegs: DescSeg[];
   /** 质检结论（精简版）；没质检过为 null。`invalid` 时列表打红标 */
   qc?: QcSummary | null;
   author: string | null;
@@ -363,6 +373,8 @@ export interface Settings {
   notifications: boolean;
   /** 下载完成、MOD 入库后自动启用（装进游戏 addons 并写 addonlist.txt） */
   autoEnableAfterDownload: boolean;
+  /** 下载 / 更新 MOD 时保留旧版本（旧文件改名为 <id>_v1.vpk，默认禁用） */
+  keepOldVersionOnUpdate: boolean;
   /** 安装到游戏 addons 的方式 */
   installMode: InstallMode;
   /** 保存加载顺序时把 addonlist.txt 设成只读（防止游戏退出时把顺序覆盖掉） */

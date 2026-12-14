@@ -265,6 +265,12 @@ function demoMod(
       : null,
     priorityRank: null,
     analysis: null,
+    fileCount: null,
+    filename: fileName.split("/").pop() ?? null,
+    fileUrl: null,
+    previewUrl: null,
+    desc: null,
+    descSegs: [],
     author,
     version: "1.0",
     tags,
@@ -423,6 +429,7 @@ let settings: Settings = {
   meteredGuard: false,
   notifications: true,
   autoEnableAfterDownload: false,
+  keepOldVersionOnUpdate: true,
   installMode: "hardlink",
   addonlistLock: true,
   proxy: null,
@@ -942,7 +949,7 @@ export const mockApi = {
     return {
       settings,
       location,
-      appVersion: "0.1.0-demo",
+      appVersion: "0.0.1-demo",
       platform: "browser",
       configPath: "%APPDATA%\\com.saferoom.app\\settings.json",
     };
@@ -2862,6 +2869,12 @@ export const mockApi = {
   async setAutoEnableAfterDownload(enabled: boolean): Promise<boolean> {
     await delay(80);
     settings = { ...settings, autoEnableAfterDownload: enabled };
+    return enabled;
+  },
+
+  async setKeepOldVersionOnUpdate(enabled: boolean): Promise<boolean> {
+    await delay(80);
+    settings = { ...settings, keepOldVersionOnUpdate: enabled };
     return enabled;
   },
 

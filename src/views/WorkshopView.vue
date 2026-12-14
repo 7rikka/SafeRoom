@@ -1309,7 +1309,7 @@ function openInSteam(id: string) {
           </div>
 
           <p v-if="item.rating === null && !item.tagGroups.length" class="stat-hint">
-            评分 / 标签分组来自工坊网页，本次没抓到（检查「设置 → 网络代理」）
+            评分 / 标签分组 / 中文简介来自工坊网页，部分物品需登录 Steam 才能查看；这里不显示不影响下载与解析
           </p>
         </aside>
       </div>
@@ -1581,7 +1581,7 @@ function openInSteam(id: string) {
             v-if="collection.rating === null && !collection.tagGroups.length"
             class="stat-hint"
           >
-            评分 / 标签分组来自工坊网页，本次没抓到（检查「设置 → 网络代理」）
+            评分 / 标签分组 / 中文简介来自工坊网页，部分物品需登录 Steam 才能查看；这里不显示不影响下载与解析
           </p>
         </aside>
       </div>

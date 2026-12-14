@@ -457,34 +457,50 @@ pub async fn mod_detail(
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
             let (size, mtime) = addons::file_stamp(&path);
 
-            // 拆包分析只存在 MOD 自己的 meta.json 里（跟着文件夹走）
-            let cached = addons::analysis_fresh_from(&path, size, mtime);
-            let recompute = cached.is_none();
-            let detail = addons::read_detail(&path, &ctx.enabled, &key, cached)?;
-            // 第一次算：存到 MOD 自己的 meta.json
-            if recompute {
-                if let Some(analysis) = detail.analysis.clone() {
-                    save_analysis(&ctx.mods_dir, &path, &key, analysis, size, mtime);
+            // 三份缓存都按「算它时看到的 size + mtime」和现在比对，全对得上才走
+            // 快路径：一次 vpk 都不开，也不写盘。缺任一份（老数据 / 文件刚换过）
+            // 就重算一遍，顺手把三份都补齐，下次打开就能命中。
+            //
+            // 这几份数据都在同一个 meta.json 里，大 MOD 那份文件好几 MB；只读一次，
+            // 缺的缓存也把已经读到的那几份带进回退路径，避免重复解析。
+            let caches = addons::detail_caches_fresh_from(&path, size, mtime);
+            let had_analysis = caches
+                .as_ref()
+                .and_then(|c| c.analysis.as_ref())
+                .is_some();
+            let (detail, fresh_detail) =
+                addons::read_detail_cached(&path, &ctx.enabled, &key, caches)?;
+
+            if !had_analysis {
+                if let Some(analysis) = detail.analysis.as_ref() {
+                    save_analysis(&ctx.mods_dir, &path, &key, analysis.clone(), size, mtime);
                 }
             }
-            // 内容标签顺手写进 meta.json：反正已经在写这个文件了，多一个字段不多一次操作。
-            // 扫描阶段不写——那会变成几千次磁盘写（实测每个 ~110ms）
-            addons::persist_content_tags(
-                &path,
-                &ctx.mods_dir,
-                &detail.entry.content_tags,
-                size,
-                mtime,
-            );
-            // 「文件」格读的是 meta.json 里的 fileCount：老数据没有这个字段，
-            // 打开一次详情就补齐（一个数字不值得每次开面板都去数一遍 vpk）
-            if let Some(analysis) = detail.analysis.as_ref() {
-                addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count, size, mtime);
-            }
-            // 质检结论也顺手落盘：判定是这次遍历目录树顺带做的，写下去列表就能
-            // 立刻按「无效」筛。基线用当前文件的 size + mtime，换了文件自然作废。
-            if let Some(report) = detail.qc.as_ref() {
-                addons::store_qc(&path, &ctx.mods_dir, report, size, mtime);
+            // 只有这次真重算了才写盘。命中缓存时这几项一字未变，写一遍纯属
+            // 机械盘 + 杀软下每次 ~110ms 的无谓开销。
+            if fresh_detail.is_some() {
+                // 内容标签顺手写进 meta.json：反正已经在写这个文件了，多一个字段不多一次操作。
+                // 扫描阶段不写——那会变成几千次磁盘写（实测每个 ~110ms）
+                addons::persist_content_tags(
+                    &path,
+                    &ctx.mods_dir,
+                    &detail.entry.content_tags,
+                    size,
+                    mtime,
+                );
+                // 「文件」格读的是 meta.json 里的 fileCount：老数据没有这个字段，
+                // 打开一次详情就补齐（一个数字不值得每次开面板都去数一遍 vpk）
+                if let Some(analysis) = detail.analysis.as_ref() {
+                    addons::persist_file_count(&path, &ctx.mods_dir, analysis.file_count, size, mtime);
+                }
+                // 质检结论：判定是这次遍历目录树顺带做的，写下去列表就能立刻按「无效」筛。
+                if let Some(report) = detail.qc.as_ref() {
+                    addons::store_qc(&path, &ctx.mods_dir, report, size, mtime);
+                }
+                // addoninfo / 地图信息也一并落盘，下次开详情就完全不用碰 vpk。
+                if let Some(cache) = fresh_detail.as_ref() {
+                    addons::store_detail_cache(&path, &ctx.mods_dir, cache, size, mtime);
+                }
             }
             // 游戏库这里是空壳，`apply` 只补加载序号（那边本来也没有）
             let order = ctx.order_store();

@@ -2,6 +2,7 @@
 import { computed, nextTick, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import { useLibrary } from "@/composables/useLibrary";
+import { useUpdate } from "@/composables/useUpdate";
 import type { SettingsAnchor } from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
@@ -20,6 +21,7 @@ const {
   location,
   lastScan,
   scanning,
+  appVersion,
   detectGame,
   activateLibrary,
   renameLibrary,
@@ -74,6 +76,80 @@ const lastScanLabel = computed(() => {
   if (scanning.value) return "扫描中…";
   if (!lastScan.value) return "还没有扫描过";
   return `${formatRelative(lastScan.value.scannedAt)} · ${lastScan.value.elapsedMs} ms`;
+});
+
+/* ---------- 程序版本 / 检查更新 ---------- */
+
+/**
+ * 首页这张版本卡和「设置 → 在线更新」共用同一份状态（`useUpdate` 是模块级单例）。
+ *
+ * 好处是这里点「立即更新」下载到一半切去别的页面，进度条（右下角那条）照旧在走；
+ * 回来这张卡也还认得出「已经下完了，等你装」。
+ */
+const {
+  prefs: updatePrefs,
+  available: updateAvailable,
+  checking: updateChecking,
+  phase: updatePhase,
+  percent: updatePercent,
+  lastError: updateLastError,
+  lastCheckedAt: updateLastCheckedAt,
+  installerPath: updateInstaller,
+  missingDigest: updateMissingDigest,
+  versionLabel,
+  check: checkUpdate,
+  startDownload,
+  install: installUpdate,
+} = useUpdate();
+
+/** 频道名：`latest.json` 里 stable / beta，界面上说人话 */
+const channelLabel = computed(() => (updatePrefs.value.channel === "beta" ? "测试版" : "稳定版"));
+
+/** 查到新版本 */
+const hasNewer = computed(() => !!updateAvailable.value?.newer);
+
+/** 正在下安装包 / 校验摘要：这时按钮要让位给进度，别让人重复点 */
+const downloading = computed(
+  () => updatePhase.value === "download" || updatePhase.value === "verify",
+);
+/** 下载完了，等用户点「安装并重启」 */
+const readyToInstall = computed(() => updatePhase.value === "done" && !!updateInstaller.value);
+const installing = computed(() => updatePhase.value === "installing");
+
+/**
+ * 新版本号。
+ *
+ * 不直接在模板里写 `updateAvailable!.latest`：模板表达式不走 TypeScript 的
+ * 非空断言，编译出来是语法错误。而且频道是 beta 时要补 `-beta` 后缀，
+ * 这层口径本来就该收在 `versionLabel` 里。
+ */
+const newVersionLabel = computed(() =>
+  updateAvailable.value?.newer ? versionLabel(updateAvailable.value.latest) : "",
+);
+
+const updateSizeText = computed(() => {
+  const size = updateAvailable.value?.size ?? 0;
+  return size > 0 ? formatBytes(size) : "";
+});
+
+/**
+ * 卡片上那行说明。
+ *
+ * 顺序就是「此刻最该知道的事」：报错 > 正在下 > 下好了 > 有新版本 > 已最新 > 上次查的时间。
+ * 检查失败不能静默——用户会以为「没提示＝已经是最新」。
+ */
+const updateNote = computed(() => {
+  if (updateLastError.value) return `上次检查没成功：${updateLastError.value}`;
+  if (downloading.value) return `正在下载更新包 ${updatePercent.value}%`;
+  if (readyToInstall.value) return "更新包已就绪，点「安装并重启」就能换成新版";
+  if (installing.value) return "正在启动安装程序，窗口会自己关掉";
+  if (hasNewer.value) {
+    return updateSizeText.value
+      ? `发现新版本 ${newVersionLabel.value}（${updateSizeText.value}）`
+      : `发现新版本 ${newVersionLabel.value}`;
+  }
+  if (updateAvailable.value) return `已是最新版本（${updateAvailable.value.current}）`;
+  return `上次检查：${formatRelative(updateLastCheckedAt.value)}`;
 });
 </script>
 
@@ -152,6 +228,68 @@ const lastScanLabel = computed(() => {
         </div>
       </div>
     </div>
+
+    <!-- 程序版本：手上是哪一版、要不要更新，一眼看完 -->
+    <section class="block">
+      <div class="block-head">
+        <h3>程序版本</h3>
+      </div>
+
+      <div class="ver-card card" :class="{ fresh: hasNewer && !readyToInstall }">
+        <span class="ver-icon" :class="{ on: hasNewer }">
+          <Icon :name="hasNewer ? 'download' : 'update'" :size="17" />
+        </span>
+
+        <div class="ver-main">
+          <p class="ver-line">
+            <strong class="ver-num">v{{ appVersion || "0.0.1" }}</strong>
+            <span class="ver-chip">{{ channelLabel }}</span>
+            <template v-if="hasNewer">
+              <span class="ver-arrow">→</span>
+              <strong class="ver-new">{{ newVersionLabel }}</strong>
+            </template>
+          </p>
+          <p class="ver-sub" :class="{ warn: !!updateLastError }" :title="updateNote">
+            {{ updateNote }}
+          </p>
+        </div>
+
+        <div class="ver-actions">
+          <button
+            class="btn btn-sm"
+            :disabled="updateChecking || downloading || installing"
+            title="按当前频道查一次有没有新版本"
+            @click="checkUpdate(false)"
+          >
+            <Icon name="refresh" :size="13" :class="{ spin: updateChecking }" />
+            {{ updateChecking ? "检查中…" : "检查更新" }}
+          </button>
+
+          <button v-if="readyToInstall" class="btn btn-sm btn-primary" @click="installUpdate()">
+            <Icon name="play" :size="13" /> 安装并重启
+          </button>
+          <button v-else-if="installing" class="btn btn-sm btn-primary" disabled>
+            正在安装…
+          </button>
+          <button
+            v-else-if="hasNewer"
+            class="btn btn-sm btn-primary"
+            :disabled="downloading || updateMissingDigest"
+            :title="
+              updateMissingDigest
+                ? '这次发布的清单里没有 sha256 摘要，无法确认安装包来源，下载已禁用'
+                : downloading
+                  ? '正在下载，进度看右下角'
+                  : `下载并安装 ${newVersionLabel}`
+            "
+            @click="startDownload()"
+          >
+            <Icon name="download" :size="13" />
+            {{ downloading ? `下载中 ${updatePercent}%` : "立即更新" }}
+          </button>
+        </div>
+      </div>
+    </section>
 
     <!-- 库管理 -->
     <section class="block">
@@ -573,6 +711,115 @@ const lastScanLabel = computed(() => {
 
 .lib-card.new .faint {
   font-size: 11px;
+}
+
+/* ---------- 程序版本 ---------- */
+
+/* 一行到底：左边图标，中间版本号 + 一行说明，右边按钮。
+   竖排会白白吃掉半屏高度，而这张卡要说的其实只有「哪一版 / 要不要更新」两件事 */
+.ver-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 14px;
+}
+
+/* 有新版本时整张卡描一圈强调色：这张卡平时是静态信息，只有这一刻需要被看见 */
+.ver-card.fresh {
+  border-color: var(--accent-line);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+
+.ver-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.ver-icon.on {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.ver-main {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ver-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.ver-num {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ver-chip {
+  font-size: 10px;
+  letter-spacing: 0.3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--text-3);
+  background: var(--fill);
+  border: 1px solid var(--border);
+}
+
+.ver-arrow {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.ver-new {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.ver-sub {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-3);
+  /* 报错文案可能很长（网络原因、地址写错），一行截断，全文放 title */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ver-sub.warn {
+  color: var(--danger-text);
+}
+
+.ver-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+/* 窄窗口：按钮换到下一行，版本号那一行不至于被挤成省略号 */
+@media (max-width: 720px) {
+  .ver-card {
+    flex-wrap: wrap;
+  }
+
+  .ver-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 /* ---------- 快捷操作 ---------- */
