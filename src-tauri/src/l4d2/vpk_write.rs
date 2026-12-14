@@ -19,6 +19,7 @@ use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
 use crate::l4d2::vpk::{crc32, lower_name_bytes, VpkArchive, MAX_ENTRY_READ};
+use crate::l4d2::wav_info::{self, WavInfo};
 
 const VPK_SIGNATURE: u32 = 0x55AA_1234;
 /// 文件名里不允许出现的字符（Windows 上会写不出来）
@@ -101,6 +102,8 @@ pub struct EntryMedia {
     /// 只有图片有：像素尺寸，解析不出来就 `None`
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// 只有 wav 有：格式、时长、电平。mp3 / ogg / flac 为 `None`
+    pub audio: Option<WavInfo>,
 }
 
 /// 预览上限：文本超过这个长度就截断（游戏里的 txt/vmt 都远小于它）。
@@ -151,10 +154,21 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
 
     // 图片 / 音频先走一遍魔数探测：这类文件按文本读只会得到一堆乱码
     if let Some(mime) = sniff_audio(&bytes) {
-        return Ok(media_view(&entry.path, size, "audio", mime, &bytes, None, entry.crc));
+        // 顺手把 wav 的格式、时长、电平捎上：这些是「该不该留这个文件」的依据，
+        // 比体积那个数字有用得多
+        let audio = if mime == "audio/wav" {
+            wav_info::probe(&bytes)
+        } else {
+            None
+        };
+        return Ok(media_view(
+            &entry.path, size, "audio", mime, &bytes, None, audio, entry.crc,
+        ));
     }
     if let Some((mime, dims)) = sniff_image(&bytes) {
-        return Ok(media_view(&entry.path, size, "image", mime, &bytes, dims, entry.crc));
+        return Ok(media_view(
+            &entry.path, size, "image", mime, &bytes, dims, None, entry.crc,
+        ));
     }
 
     let truncated = size > TEXT_PREVIEW_MAX;
@@ -223,6 +237,7 @@ fn media_view(
     mime: &str,
     bytes: &[u8],
     dims: Option<(u32, u32)>,
+    audio: Option<WavInfo>,
     crc: u32,
 ) -> VpkEntryView {
     VpkEntryView {
@@ -239,6 +254,7 @@ fn media_view(
             data_url: data_url(mime, bytes),
             width: dims.map(|d| d.0),
             height: dims.map(|d| d.1),
+            audio,
         }),
         note: None,
     }
@@ -1628,6 +1644,54 @@ mod tests {
         assert_eq!(media.mime, "audio/wav");
         assert!(media.data_url.starts_with("data:audio/wav;base64,"));
         assert_eq!((media.width, media.height), (None, None), "音频没有像素尺寸");
+        let audio = media.audio.expect("wav 要带上格式信息");
+        assert_eq!(audio.sample_rate, 8_000);
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.bits_per_sample, 8, "wav_head 是 8 位无符号");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audio_media_carries_level_and_silence() {
+        // 100 帧静音 + 100 帧满幅：峰值 0 dBFS、有削顶、首静音 2 ms
+        let mut samples: Vec<i16> = vec![0; 100 * 2];
+        for _ in 0..100 {
+            samples.push(32767);
+            samples.push(-32768);
+        }
+        let data: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = wav_head();
+        wav[4..8].copy_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav[22..24].copy_from_slice(&2u16.to_le_bytes()); // 双声道
+        wav[24..28].copy_from_slice(&44_100u32.to_le_bytes());
+        wav[28..32].copy_from_slice(&(44_100u32 * 4).to_le_bytes());
+        wav[32..34].copy_from_slice(&4u16.to_le_bytes());
+        wav[34..36].copy_from_slice(&16u16.to_le_bytes()); // 位深：wav_head 默认 8 位
+        wav[40..44].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+
+        let dir = std::env::temp_dir().join("l4d2_vpk_audio_info_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("audio-info.vpk");
+        write_vpk(
+            &vpk,
+            &[PackEntry {
+                path: "sound/weapons/gun.wav".into(),
+                data: wav,
+            }],
+        )
+        .unwrap();
+
+        let view = read_entry_view(&vpk, "sound/weapons/gun.wav").unwrap();
+        let audio = view.media.and_then(|m| m.audio).expect("要带音频信息");
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.sample_rate, 44_100);
+        assert_eq!(audio.duration_ms, 4, "200 帧 @ 44.1 kHz");
+        assert_eq!(audio.peak_dbfs.map(|d| d.round()), Some(0.0));
+        assert_eq!(audio.clipped, 200);
+        assert_eq!(audio.leading_silence_ms, 2);
 
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -5,3 +5,4 @@ pub mod locator;
 pub mod mapinfo;
 pub mod vpk;
 pub mod vpk_write;
+pub mod wav_info;
