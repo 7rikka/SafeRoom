@@ -2360,8 +2360,10 @@ fn parse_preview_image(html: &str) -> Option<String> {
     ];
     for mark in MARKS {
         let Some(at) = html.find(mark) else { continue };
-        // 标签可能很长，只在标记后面一小段里找，别抓到别处的图
-        let seg = &html[at..(at + 1200).min(html.len())];
+        // 标签可能很长，只在标记后面一小段里找，别抓到别处的图。
+        // 上限按字节算，必须回退到字符边界——页面是中文时 `at + 1200` 很容易
+        // 落在全角标点中间，硬切会让整个解析任务 panic（实测合集页踩过）。
+        let seg = window_from(html, at, 1200);
         for attr in ["src=\"", "url(", "url('"] {
             let Some(p) = seg.find(attr) else { continue };
             let rest = &seg[p + attr.len()..];
@@ -2543,7 +2545,8 @@ fn parse_required_items(html: &str) -> Vec<RequiredItem> {
             .find("</a>")
             .map(|i| i + 4)
             .or_else(|| block.find("</div>").map(|i| i + 6))
-            .unwrap_or(block.len().min(600));
+            // 600 字节只是兜底上限，落到汉字中间会 panic，交给 window_from 回退
+            .unwrap_or_else(|| window_from(block, 0, 600).len());
         let item = &block[..item_end];
 
         // id 有两种位置：新页面把 <a> 包在 requiredItem 外面（在前文），
@@ -2904,7 +2907,10 @@ fn parse_creator_name(html: &str) -> Option<String> {
     let block = &html[at..];
     let start = block.find(MARK)? + MARK.len();
     let rest = &block[start..];
-    let end = rest.find("<br").unwrap_or_else(|| rest.len().min(200));
+    let end = rest
+        .find("<br")
+        // 200 字节只是兜底上限；昵称带中文时硬切会 panic，按字符边界回退
+        .unwrap_or_else(|| window_from(rest, 0, 200).len());
     let name = html_to_text(&rest[..end]);
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_CHARS {
@@ -6323,6 +6329,32 @@ mod tests {
             Some("https://images.steamusercontent.com/ugc/456/def.jpg")
         );
         assert_eq!(parse_preview_image("<html></html>"), None);
+    }
+
+    #[test]
+    fn preview_image_window_never_splits_a_char() {
+        // 复现合集 3321162501 的 panic：`at + 1200` 正好落在中文全角标点中间
+        // （`end byte index 48732 is not a char boundary`），整个解析任务跟着挂。
+        // 窗口里没有 src，本来该返回 None，但绝不能先 panic。
+        let mut html = String::from("<img id=\"workshopItemPreviewImageMain\">");
+        html.push('x'); // 1 字节，让后面每 3 字节一个边界的节奏错开 1200
+        html.push_str(&"（".repeat(1000));
+        let at = html
+            .find("id=\"workshopItemPreviewImageMain\"")
+            .expect("标记在页面上");
+        // 前提：这个位置确实会切开一个全角括号，否则这条测试就没在测东西
+        assert!(!html.is_char_boundary(at + 1200));
+        assert_eq!(parse_preview_image(&html), None);
+    }
+
+    #[test]
+    fn required_items_fallback_window_never_splits_a_char() {
+        // item_end 的 600 字节兜底同样按字节切：没有 `</a>` / `</div>` 时
+        // 正好会落在汉字中间。这里既不该 panic，也不该凭空造出一条依赖。
+        let mut html = String::from("class=\"requiredItemsContainer\"<div class=\"requiredItem\">");
+        html.push('x');
+        html.push_str(&"（".repeat(400));
+        assert!(parse_required_items(&html).is_empty());
     }
 
     #[test]

@@ -31,11 +31,20 @@ const props = defineProps<{
 /**
  * 详情面板里点「工坊 #id」：切到这一页就直接解析那一条，用户不用再抄一遍链接。
  * 看 `seq` 而不是 `id`——同一个物品连点两次也该重新解析一次。
+ *
+ * 必须**先切到「解析链接」页签**再解析，和浏览页点卡片（`openFromBrowse`）同一套：
+ * 只调 `resolve()` 的话，请求在跑、界面还停在浏览列表上，用户看到的是「跳过来了
+ * 但什么都没发生」。顺带把滚动位置归零——上次可能停在解析结果的下半截（下载列 /
+ * 前置物品），不归零的话输入框和「正在解析」都在屏幕外面。
  */
 watch(
   () => props.preset,
   (preset) => {
     if (!preset) return;
+    setTab("resolve");
+    void nextTick(() => {
+      if (viewEl.value) viewEl.value.scrollTop = 0;
+    });
     void resolve(`https://steamcommunity.com/sharedfiles/filedetails/?id=${preset.id}`);
   },
 );
