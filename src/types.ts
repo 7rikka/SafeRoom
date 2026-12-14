@@ -1819,6 +1819,30 @@ export interface EntryMedia {
   /** 只有图片有：像素尺寸，解析不出来为 null */
   width: number | null;
   height: number | null;
+  /** 只有 wav 有：格式、时长、电平；mp3 / ogg / flac 为 null */
+  audio: AudioInfo | null;
+}
+
+/**
+ * wav 头 + 波形扫一遍的结果。
+ *
+ * `peakDbfs` / `rmsDbfs` 是整段数字静音时才有 null —— 那时候「-inf」没法画成数字。
+ */
+export interface AudioInfo {
+  /** `wFormatTag`：1 = PCM，3 = IEEE 浮点，0xFFFE = 扩展（按位深当整数 PCM） */
+  formatTag: number;
+  channels: number;
+  sampleRate: number;
+  bitsPerSample: number;
+  /** 每秒字节数，乘 8 就是码率 */
+  byteRate: number;
+  durationMs: number;
+  peakDbfs: number | null;
+  rmsDbfs: number | null;
+  /** 顶到满幅的样本数（削顶是压限留下的） */
+  clipped: number;
+  leadingSilenceMs: number;
+  tailSilenceMs: number;
 }
 
 export interface SprayResult {

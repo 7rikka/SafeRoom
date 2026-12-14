@@ -2,7 +2,7 @@
 import { computed, ref, watch } from "vue";
 import Icon from "@/components/Icon.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
-import type { VpkEntryView } from "@/types";
+import type { AudioInfo, VpkEntryView } from "@/types";
 import { formatBytes } from "@/utils";
 import { applyVolume, rememberVolume } from "@/composables/useMediaVolume";
 
@@ -181,6 +181,109 @@ const LABELS: Record<string, string> = {
 
 const fileName = computed(() => props.entry?.path.split("/").pop() ?? "");
 
+/**
+ * 音频预览下面那几行。
+ *
+ * 包里 600 KB 的 wav 光看体积什么也看不出来：可能是 0.3 秒的枪声，也可能是
+ * 一段 3.5 秒的素材库原始片段（只有前 0.3 秒有声，剩下全是尾音）。格式、时长、
+ * 电平这三样摆出来，「这个文件值不值得留」才有依据。
+ */
+const audio = computed<AudioInfo | null>(() => props.entry?.media?.audio ?? null);
+
+/** `wFormatTag` 到名字。0xFFFE 是扩展格式，按位深当整数 PCM 处理 */
+const CODECS: Record<number, string> = {
+  1: "PCM",
+  2: "ADPCM",
+  3: "浮点",
+  0x11: "IMA ADPCM",
+  0x55: "MP3",
+  0xfffe: "PCM",
+};
+
+function audioCodec(a: AudioInfo): string {
+  const name = CODECS[a.formatTag] ?? `标签 ${a.formatTag}`;
+  return name === "PCM" ? `${name} ${a.bitsPerSample} 位` : name;
+}
+
+function audioSeconds(ms: number): string {
+  if (ms < 10) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(ms >= 10_000 ? 1 : 2)} s`;
+}
+
+function audioKhz(rate: number): string {
+  const k = rate / 1000;
+  // 44.1 / 22.05 都写得出来，但不留无意义的零（44.10 → 44.1）
+  const text = Number.isInteger(k) ? String(k) : k.toFixed(2).replace(/0+$/, "").replace(/\.$/, "");
+  return `${text} kHz`;
+}
+
+function audioChannels(ch: number): string {
+  return ch === 1 ? "单声道" : ch === 2 ? "立体声" : `${ch} 声道`;
+}
+
+function audioKbps(byteRate: number): string {
+  return `${Math.round((byteRate * 8) / 1000)} kbps`;
+}
+
+function audioDb(v: number | null): string {
+  return v === null ? "整段静音" : `${v.toFixed(1)} dBFS`;
+}
+
+/** 八格：时长 / 格式 / 采样率 / 声道 / 码率 / 峰值 / 平均响度 / 首尾静音 */
+const audioCells = computed(() => {
+  const a = audio.value;
+  if (!a) return [];
+  return [
+    { k: "时长", v: audioSeconds(a.durationMs) },
+    { k: "格式", v: audioCodec(a) },
+    { k: "采样率", v: audioKhz(a.sampleRate) },
+    { k: "声道", v: audioChannels(a.channels) },
+    { k: "码率", v: audioKbps(a.byteRate) },
+    { k: "峰值", v: audioDb(a.peakDbfs) },
+    { k: "平均响度", v: audioDb(a.rmsDbfs) },
+    {
+      k: "首 / 尾静音",
+      v: `${audioSeconds(a.leadingSilenceMs)} / ${audioSeconds(a.tailSilenceMs)}`,
+    },
+  ];
+});
+
+/**
+ * 光看数字还不够直白，这里给出结论。最多三条：全铺出来比播放器还长就没人看了。
+ *
+ * 削顶和「不是 16 位 PCM」排在前面 —— 那两条会真的影响听感/能不能响；
+ * 立体声和尾音只是「这个文件白占了空间」，语气可以轻一点。
+ */
+const audioNotes = computed<{ text: string; warn: boolean }[]>(() => {
+  const a = audio.value;
+  if (!a) return [];
+  const out: { text: string; warn: boolean }[] = [];
+  const pcm = a.formatTag === 1 || a.formatTag === 0xfffe;
+  if (!pcm || a.bitsPerSample !== 16) {
+    out.push({ text: `${audioCodec(a)}：源引擎只认 16 位 PCM，这条可能放不出声`, warn: true });
+  } else if (a.sampleRate !== 22_050 && a.sampleRate !== 44_100) {
+    out.push({ text: `采样率 ${audioKhz(a.sampleRate)}，源引擎常用 22.05 / 44.1 kHz`, warn: true });
+  }
+  const samples = Math.round((a.durationMs / 1000) * a.sampleRate * a.channels);
+  if (a.clipped > 0 && samples > 0) {
+    const pct = (a.clipped / samples) * 100;
+    out.push({
+      text: `${a.clipped} 个满幅样本（${pct < 0.01 ? "<0.01" : pct.toFixed(2)}%），素材已削顶`,
+      warn: true,
+    });
+  }
+  if (a.leadingSilenceMs >= 200) {
+    out.push({ text: `开头 ${audioSeconds(a.leadingSilenceMs)} 静音，触发会慢半拍`, warn: true });
+  }
+  if (a.tailSilenceMs >= 500 && a.tailSilenceMs * 4 >= a.durationMs) {
+    out.push({ text: `尾部 ${audioSeconds(a.tailSilenceMs)} 基本是静音`, warn: false });
+  }
+  if (a.channels === 2) {
+    out.push({ text: "立体声：源引擎按 2D 播放，不做 3D 定位", warn: false });
+  }
+  return out.slice(0, 3);
+});
+
 /** 只把顶层 `AddonInfo.xxx` 的前缀去掉；嵌套分组原样保留 */
 function shortKey(key: string): string {
   const parts = key.split(".");
@@ -311,6 +414,20 @@ const shownText = computed(() => {
                 @loadedmetadata="audioEl && applyVolume(audioEl)"
                 @volumechange="audioEl && rememberVolume(audioEl)"
               />
+              <div v-if="audioCells.length" class="audio-spec">
+                <div v-for="c in audioCells" :key="c.k" class="audio-spec-cell">
+                  <span class="audio-spec-k">{{ c.k }}</span>
+                  <span class="audio-spec-v">{{ c.v }}</span>
+                </div>
+              </div>
+              <p
+                v-for="n in audioNotes"
+                :key="n.text"
+                class="note"
+                :class="{ warn: n.warn }"
+              >
+                {{ n.text }}
+              </p>
             </div>
             <p v-if="broken" class="note warn">
               这个文件解不开（可能是游戏专用的压缩格式，比如 Xbox ADPCM 音效），解包后用外部工具看。
@@ -784,6 +901,34 @@ const shownText = computed(() => {
 
 .audio-box audio {
   width: 100%;
+}
+
+/* 格式 / 电平这几格：自适应列，窄面板下「平均响度」也不会被挤成两行 */
+.audio-spec {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
+  gap: 10px 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.audio-spec-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.audio-spec-k {
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.audio-spec-v {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
 }
 
 .binary {

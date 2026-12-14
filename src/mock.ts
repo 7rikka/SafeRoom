@@ -1,6 +1,7 @@
 import type {
   AuthorEntry,
   AuthorFillResult,
+  AudioInfo,
   BrowseItem,
   BrowsePage,
   CacheReport,
@@ -908,6 +909,28 @@ function demoWav(): string {
     bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
   }
   return `data:audio/wav;base64,${btoa(bin)}`;
+}
+
+/**
+ * 跟 `demoWav()` 对得上的探测结果。
+ *
+ * 波形是 60/128 振幅的正弦、两端有 400 样本淡入淡出，所以峰值 -6.6 dB、
+ * RMS 再低 3 dB；首尾那一个样本正好落在零点上，静音时长不到 1 ms。
+ */
+function demoAudioInfo(): AudioInfo {
+  return {
+    formatTag: 1,
+    channels: 1,
+    sampleRate: 8000,
+    bitsPerSample: 8,
+    byteRate: 8000,
+    durationMs: 400,
+    peakDbfs: -6.6,
+    rmsDbfs: -9.6,
+    clipped: 0,
+    leadingSilenceMs: 0,
+    tailSilenceMs: 0,
+  };
 }
 
 /** 画一张渐变图当预览，省得在浏览器模式下打开是空白 */
@@ -2391,6 +2414,7 @@ export const mockApi = {
           dataUrl: `data:image/svg+xml,${encodeURIComponent(svg)}`,
           width: 512,
           height: 288,
+          audio: null,
         },
         note: null,
       };
@@ -2405,7 +2429,13 @@ export const mockApi = {
         truncated: false,
         kv: [],
         json: null,
-        media: { mime: "audio/wav", dataUrl: demoWav(), width: null, height: null },
+        media: {
+          mime: "audio/wav",
+          dataUrl: demoWav(),
+          width: null,
+          height: null,
+          audio: demoAudioInfo(),
+        },
         note: null,
       };
     }
