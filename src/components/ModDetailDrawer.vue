@@ -57,6 +57,7 @@ const {
   analyze,
   noteAuthor,
   sha1Of,
+  patchMods,
   selectVersion,
   isBusy,
 } = useLibrary();
@@ -436,6 +437,14 @@ async function verifyThis() {
     if (rep.updated) bits.push("已更新到最新版");
     else if (rep.newer) bits.push(rep.queued ? "发现新版，下载没完成" : "发现新版，已加入下载");
     toast.success(`校验完成${bits.length ? `：${bits.join(" · ")}` : ""}`);
+    // 指纹格读的是列表那条的 `sha1`，而校验只把哈希写进了 meta.json：这里不把那一行
+    // 重读回来，格子会一直停在打开面板前扫描到的「未计算」。和列表上的「校验」走同一条
+    // 局部刷新（只换这一组，不整库重扫）；刷新失败就把返回值直接贴回去兜底。
+    try {
+      patchMods(await api.refreshMods([name], activeId.value ?? undefined));
+    } catch {
+      if (rep.sha1) viewMod.value.sha1 = rep.sha1;
+    }
     await load();
   } catch (err) {
     toast.error(`校验失败：${toMessage(err)}`);
