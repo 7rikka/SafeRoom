@@ -488,6 +488,42 @@ const refKindText: Record<QcRefKind, string> = {
   bspTexture: "地图贴图",
 };
 
+/**
+ * 「同一套文件」里每个成员到底是什么：只标「主件 / 配套」看不出 `.dx90.vtx`、
+ * `.phy` 各是哪一块，路径右侧补一枚类型签（悬停看一句解释）。
+ */
+function fileKindTag(path: string): { text: string; title: string } | null {
+  const p = path.toLowerCase();
+  if (p.endsWith(".dx90.vtx")) {
+    return {
+      text: "DX9 顶点索引",
+      title: "DirectX 9 顶点索引（VTX）：把 .vvd 里的顶点排成网格，DX9 渲染路径读这份",
+    };
+  }
+  if (p.endsWith(".dx80.vtx")) {
+    return { text: "DX8 顶点索引", title: "DirectX 8 顶点索引（VTX）：给老 DX8 渲染路径用的网格索引" };
+  }
+  if (p.endsWith(".sw.vtx")) {
+    return { text: "软件顶点索引", title: "软件渲染顶点索引（VTX）：没有硬件顶点变换时由 CPU 处理" };
+  }
+  if (p.endsWith(".vtx")) {
+    return { text: "顶点索引", title: "顶点索引（VTX）：配合 .mdl / .vvd，决定顶点怎么组成三角形网格" };
+  }
+  if (p.endsWith(".vvd")) {
+    return { text: "顶点数据", title: "顶点数据（VVD）：每个顶点的坐标、法线、UV 和骨骼权重" };
+  }
+  if (p.endsWith(".phy")) {
+    return { text: "物理碰撞", title: "物理碰撞模型（PHY）：布娃娃与碰撞用的刚体和关节" };
+  }
+  if (p.endsWith(".ani")) {
+    return { text: "动画数据", title: "动画数据（ANI）：随模型自带的简单动画段" };
+  }
+  if (p.endsWith(".mdl")) {
+    return { text: "模型", title: "模型主件（MDL）：骨架、网格、材质名与动画入口" };
+  }
+  return null;
+}
+
 const categoryText: Record<string, string> = {
   live: "会生效",
   meta: "元数据",
@@ -778,6 +814,13 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                           <button class="qc-ref-target qc-set-link mono" :title="pathByKey.get(p) ?? p" @click="jumpTo(p)">
                             {{ pathByKey.get(p) ?? p }}
                           </button>
+                          <span
+                            v-if="fileKindTag(pathByKey.get(p) ?? p)"
+                            class="qc-file-kind"
+                            :title="fileKindTag(pathByKey.get(p) ?? p)?.title"
+                          >
+                            {{ fileKindTag(pathByKey.get(p) ?? p)?.text }}
+                          </span>
                         </li>
                       </ul>
                     </div>
@@ -1397,6 +1440,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-ref-kind.model {
   color: var(--accent, var(--brand));
+}
+
+/* 「同一套文件」路径右端的类型签（DX9 顶点索引 / 顶点数据 / 物理碰撞…）：
+   比左边的 主件/配套 更淡，只补一句「这是什么」，不跟路径抢宽度 */
+.qc-file-kind {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
+  white-space: nowrap;
 }
 
 .qc-ref-target {
