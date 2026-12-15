@@ -408,7 +408,8 @@ async function recalcSha1() {
   const name = viewMod.value.fileName;
   sha1Busy.value = true;
   try {
-    const map = await sha1Of([name]);
+    // 必须 force：默认会命中 meta.json 的 size+mtime 缓存，点了跟没点一样
+    const map = await sha1Of([name], true);
     if (map[name]) toast.success("sha1 已重算并写回 meta.json");
     else toast.error("重算失败：文件读不了");
   } finally {
@@ -1126,7 +1127,6 @@ watch(
                 <Icon name="external" :size="11" />
                 浏览器打开
               </button>
-              <span v-if="viewMod.version" class="chip">v{{ viewMod.version }}</span>
               <span v-if="viewMod.priorityRank !== null" class="chip">
                 加载顺序 #{{ viewMod.priorityRank + 1 }}
               </span>

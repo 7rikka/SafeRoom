@@ -114,7 +114,9 @@ pub(super) fn wait_download(
         } else if task.message.trim().is_empty() {
             format!("新版下载中 {}%", task.percent.round() as i64)
         } else {
-            format!("{}（{}%）", task.message.trim(), task.percent.round() as i64)
+            // 浮层右侧已经有一个总进度百分比，这里再把阶段内百分比拼进来会把这行
+            // 撑成两行（「校验中 145 MB / 195 MB」后面接「（74%）」）。字节数更具体，留它。
+            task.message.trim().to_string()
         });
         std::thread::sleep(POLL);
     }

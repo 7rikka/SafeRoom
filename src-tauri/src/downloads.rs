@@ -2053,6 +2053,23 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                     crate::logs::warn("download", format!("写 meta.json 失败：{err}"));
                 }
             }
+
+            // 按 sha1 去重：上面的 meta 写入用的是新建 Default，会把旧版记录盖掉。
+            // 所以这里在写完后再读盘清理（函数内部自己读带 old_versions 的 meta）。
+            // 新版 sha1 优先取校验阶段算好的，省一次整包读取。
+            let fresh_sha1 = report_result.files.first().and_then(|f| {
+                report_result
+                    .sha1
+                    .get(f)
+                    .map(String::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            });
+            dedupe_identical_old_versions(
+                &ctx.mods_dir,
+                sub_dir,
+                &task.workshop_id,
+                fresh_sha1,
+            );
         }
 
         Ok(outcome)
@@ -2235,6 +2252,115 @@ fn move_aside_old(
         }
     }
     Err(AppError::other("旧版已经存了 99 份，先清理一些再更新"))
+}
+
+/// 下载完成后按 sha1 清掉「内容完全相同」的旧版副本。
+///
+/// 保留旧版是为了回退到**内容不同**的旧版本。同一个工坊文件没变过却被反复下载时，
+/// `move_aside_old` 每次都会留下一份字节一模一样的 `<id>_vN.vpk`：纯占空间，还让
+/// 详情里的版本列表出现五六个 sha1 相同的「版本」。这里只删 sha1 相同的，内容真
+/// 不一样的旧版照常留着。
+///
+/// 判据优先取校验阶段算好的 sha1（零成本）；走游戏缓存复制那条路没有指纹，才现场
+/// 读一遍当前版本。旧版从磁盘扫 `<id>_v数字.vpk`（不能只信 meta 的记录——收尾写
+/// meta 时用的是新建对象，`old_versions` 可能已被冲掉）；sha1 先看 meta 里带
+/// size+mtime 基线的缓存，基线对得上就直接信，对不上说明文件可能被人换过，现场算
+/// 一遍再决定——宁可多读一次盘也不误删。
+fn dedupe_identical_old_versions(
+    mods_dir: &Path,
+    sub_dir: Option<&str>,
+    id: &str,
+    current_sha1: Option<&str>,
+) {
+    let dir = match sub_dir {
+        Some(name) => mods_dir.join(name),
+        None => mods_dir.to_path_buf(),
+    };
+    let current = dir.join(format!("{id}.vpk"));
+    if !current.is_file() {
+        return;
+    }
+    // 平铺目录（游戏库 / 库根）没有自己的 meta.json，old_versions 也无从谈起。
+    if addons::is_shared_addons_dir(&dir, mods_dir) {
+        return;
+    }
+
+    let new_sha1 = match current_sha1 {
+        Some(hash) if !hash.trim().is_empty() => hash.trim().to_ascii_lowercase(),
+        _ => match addons::file_sha1(&current) {
+            Ok(hash) => hash.to_ascii_lowercase(),
+            Err(err) => {
+                crate::logs::warn("download", format!("去重时算当前版本 sha1 失败：{err}"));
+                return;
+            }
+        },
+    };
+
+    let mut meta = addons::read_folder_meta(&current).unwrap_or_default();
+    let prefix = format!("{id}_v");
+    let mut identical: Vec<String> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 只认程序自己留档的 `<id>_v数字.vpk`，别碰用户手动放的其它文件
+            let lower = name.to_ascii_lowercase();
+            if !lower.starts_with(&prefix.to_ascii_lowercase()) || !lower.ends_with(".vpk") {
+                continue;
+            }
+            let digits = &lower[prefix.len()..lower.len() - 4];
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let (size, mtime) = addons::file_stamp(&path);
+            let recorded = meta
+                .cached_sha1(&name, size, mtime)
+                .or_else(|| addons::file_sha1(&path).ok());
+            if let Some(hash) = recorded {
+                if hash.eq_ignore_ascii_case(&new_sha1) {
+                    identical.push(name);
+                }
+            }
+        }
+    }
+    if identical.is_empty() {
+        return;
+    }
+
+    let mut removed = Vec::new();
+    for name in &identical {
+        let path = dir.join(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                meta.forget_file(name);
+                removed.push(name.clone());
+            }
+            Err(err) => crate::logs::warn(
+                "download",
+                format!("删除重复旧版 {} 失败：{err}", path.display()),
+            ),
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    if let Err(err) = addons::write_folder_meta(&current, &meta) {
+        crate::logs::warn(
+            "download",
+            format!("去重后写 meta.json 失败：{err}"),
+        );
+    }
+    crate::logs::info(
+        "download",
+        format!(
+            "#{id} 下载完成：按 sha1 清掉 {} 份内容相同的旧版（{}）",
+            removed.len(),
+            removed.join(", ")
+        ),
+    );
 }
 
 /// 汇总一个合集任务：所有子任务都落了定，父任务才落定；全成功时顺手在库里建合集。

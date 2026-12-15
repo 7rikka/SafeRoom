@@ -676,6 +676,7 @@ pub fn run_with(initial: Option<String>) {
             commands::import_discard,
             commands::import_verify,
             commands::import_vpks,
+            commands::organize_local_mods,
             commands::list_create,
             commands::list_rename,
             commands::list_delete,

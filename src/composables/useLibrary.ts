@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { api, IS_TAURI, setDebugTrace, toMessage } from "@/api";
 import type {
@@ -25,6 +25,7 @@ import { initPageMotion } from "./usePageMotion";
 import { initCoverFit, useCoverFit } from "./useCoverFit";
 import { chooseInstallMode } from "./useInstallModeChoice";
 import { basename, isLocalMod, vpkVersionBase, vpkVersionNo } from "@/utils";
+import { readSortKey, saveSortKey } from "./usePrefs";
 
 /**
  * 全局状态：库列表 + 当前库的 mod 列表。
@@ -111,7 +112,9 @@ const lastScan = ref<ScanResult | null>(null);
 
 const query = ref("");
 const filter = ref<FilterKey>("all");
-const sort = ref<SortKey>("default");
+const sort = ref<SortKey>(readSortKey());
+// 排序方式改一次记一次，下次启动还是上次选的那种（和字号 / 显示方式同一套 localStorage 偏好）
+watch(sort, (value) => saveSortKey(value));
 /** 标签多选筛选（空数组表示不过滤） */
 const tagFilter = ref<string[]>([]);
 const tagLang = ref<"zh" | "en">("zh");
@@ -1845,11 +1848,12 @@ export function useLibrary() {
    * 补算 sha1（拿到的同时写进各自 meta.json 的缓存）。
    *
    * 只在需要展示时才调：读整份 VPK 算哈希，全库扫描时做会从几百毫秒变成几秒。
+   * `force = true` 供「重算 sha1」按钮用：跳过缓存、真读整份文件再回写。
    */
-  async function sha1Of(files: string[]): Promise<Record<string, string>> {
+  async function sha1Of(files: string[], force = false): Promise<Record<string, string>> {
     if (!files.length) return {};
     try {
-      const rows = await api.modsSha1(activeId.value, files);
+      const rows = await api.modsSha1(activeId.value, files, force);
       const map: Record<string, string> = {};
       for (const row of rows) {
         if (row.sha1) map[row.file] = row.sha1;

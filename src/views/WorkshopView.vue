@@ -463,13 +463,34 @@ const showQueue = computed(() => {
 const statusLabel = computed(() => {
   const t = task.value;
   if (!t) return "";
-  if (t.status === "queued") return "排队中";
-  if (t.status === "resolving") return "解析直链…";
-  if (t.status === "downloading") return "下载中";
-  if (t.status === "copying") return "写入库目录…";
-  if (t.status === "done") return "已完成";
-  if (t.status === "error") return "下载失败";
-  return "已取消";
+  switch (t.status) {
+    case "queued":
+      return "排队中";
+    case "resolving":
+      return "解析直链…";
+    case "downloading":
+      return "下载中";
+    case "copying":
+      return "写入库目录…";
+    // 字节下完后算 sha1 / 比对指纹的阶段。之前漏了这一档，落到最后兜底被
+    // 显示成「已取消」，看着就像下完就自己取消了
+    case "verifying":
+      return "校验文件…";
+    case "grouping":
+      return "准备下载…";
+    case "paused":
+      return "已暂停";
+    case "done":
+      return "已完成";
+    case "error":
+      return "下载失败";
+    case "canceled":
+      // 重启时没下完的也会标成 canceled，但消息里写明是「中断」，别一律叫「已取消」
+      // （用户没点过取消，看到「已取消」会以为是自己误触或程序抽风）
+      return t.message.includes("中断") ? "已中断" : "已取消";
+    default:
+      return "已取消";
+  }
 });
 const percent = computed(() => {
   const t = task.value;
@@ -880,7 +901,9 @@ function itemState(it: WorkshopItem): { text: string; hint: string } {
   const found = tasks.value.find((x) => x.workshopId === it.id);
   const t = found && isLiveTask(found) ? found : null;
   if (t) {
-    if (t.status === "done") return { text: "已下载", hint: `已写入「${t.libraryName}」` };
+    // 和「解析时就发现文件在库里」用同一套文案：用户关心的是现在库里有没有，
+    // 至于是这一趟下的、还是之前就有的，提示里再说
+    if (t.status === "done") return { text: "已在库中", hint: `已写入「${t.libraryName}」` };
     if (ACTIVE.includes(t.status)) return { text: "队列中", hint: "在「下载」页里排队" };
     if (t.status === "error") return { text: "上次失败", hint: t.error ?? "下载失败" };
   }
@@ -1408,6 +1431,16 @@ function openInSteam(id: string) {
             <div class="track-fill" :style="percent !== null ? { width: `${percent}%` } : undefined" />
           </div>
           <p v-if="task.error" class="queue-error">{{ task.error }}</p>
+          <p
+            v-if="
+              task.status === 'canceled' &&
+              task.message &&
+              task.message !== '已取消'
+            "
+            class="queue-note"
+          >
+            {{ task.message }}
+          </p>
           <p v-if="task.status === 'done'" class="queue-done">
             已写入「{{ task.libraryName }}」{{ task.files.length ? `：${task.files.join("、")}` : "" }}
             <span v-if="needsUnzip" class="queue-hint">
@@ -1773,12 +1806,11 @@ function openInSteam(id: string) {
   flex-direction: column;
 }
 
-/* 合集视图：不再强行挤在一屏里。
-   之前把整页滚动收掉、只让文件列表滚，结果简介一长列表就被压成一条缝，
-   统计栏还画到了列表上面。现在让页面按内容撑开：列表有最小高度，
-   太长时自己在框里滚（max-height 兜住），整页也能滚下去看底部按钮。 */
+/* 合集视图：整页不滚，只有中间那个文件列表自己滚。
+   之前卡片按内容撑开、整页跟着长，文件一多标题就被滚出屏幕；现在让卡片吃掉
+   剩余高度但允许收缩，列表拿剩下的空间并在框内滚。 */
 .view.fit {
-  overflow-y: auto;
+  overflow-y: hidden;
 }
 
 .view.fit > :not(.collection) {
@@ -2134,6 +2166,22 @@ function openInSteam(id: string) {
   overflow: hidden;
   padding: 0;
   margin-bottom: 16px;
+}
+
+/*
+ * 全局 body 上是 user-select: none（按钮 / 列表拖动不该选中一片文字），
+ * 但解析页的标题和简介是正文，用户经常要抄名字、抄指令段；这里显式放开。
+ * 富文本 (.bb) 和纯文本 (.desc) 两条渲染路径都要覆盖，单个物品和合集都一样。
+ */
+.item .title,
+.item :deep(.bb),
+.item :deep(.desc),
+.collection .title,
+.collection :deep(.bb),
+.collection :deep(.desc) {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
 }
 
 /* 简介正文：高度跟着右栏统计卡走，内容多时在框内滚动。
@@ -2731,10 +2779,15 @@ function openInSteam(id: string) {
 }
 
 .queue-error,
-.queue-done {
+.queue-done,
+.queue-note {
   margin-top: 7px;
   font-size: 11px;
   line-height: 1.5;
+}
+
+.queue-note {
+  color: var(--text-3);
 }
 
 .queue-error {
@@ -2828,9 +2881,10 @@ function openInSteam(id: string) {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  /* 吃掉页面剩余高度：合集页上面只有搜索条，卡片不该在下面留一大块空白。
-     内容比一屏长时仍按内容撑开，由 .view.fit 自己滚。 */
-  flex: 1 0 auto;
+  /* 吃掉页面剩余高度，但允许收缩：上面头部固定，剩下的全给文件列表。
+     内容比一屏长时由 .col-list 自己滚，整页不再滚。 */
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 /*
@@ -3177,10 +3231,10 @@ function openInSteam(id: string) {
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 10px;
-  /* 跟着卡片一起长高：卡片撑满一屏时列表占掉多出来的空间；
-     内容比空间长就保持 min-height 并在框内滚，不把整页拉到几百条长。 */
+  /* 跟着卡片一起长高，卡片压到一屏内时列表拿走剩下的空间；
+     内容比空间长就在框内滚，不把整页拉长。 */
   flex: 1 1 auto;
-  min-height: 240px;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -3193,6 +3247,8 @@ function openInSteam(id: string) {
 }
 
 .col-row {
+  /* 列表压到一屏内时，这些行不能被 flex 挤扁；超出交给 .col-list 自己滚 */
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 10px;

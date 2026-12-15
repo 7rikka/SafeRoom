@@ -2112,6 +2112,18 @@ export interface ImportReport {
   recognized: RecognizedImport[];
 }
 
+/** 把库根平铺的本地 MOD 整理成专用文件夹的迁移结果 */
+export interface OrganizeLocalReport {
+  migrated: Array<{
+    old: string;
+    new: string;
+    title: string;
+    cover: boolean;
+  }>;
+  skipped: string[];
+  errors: string[];
+}
+
 /** 拖入的 vpk 被认成工坊物品的那一条 */
 export interface RecognizedImport {
   /** 库内相对路径（`<id>/<id>.vpk`） */

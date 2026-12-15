@@ -37,6 +37,7 @@ import type {
   ImportProgress,
   ImportReport,
   ImportVerifyUpdate,
+  OrganizeLocalReport,
   InstallMode,
   InstallProbe,
   InstallResult,
@@ -1335,10 +1336,12 @@ export const api = {
       mockApi.groupSetMembers(id, files),
     ),
 
-  /** 算 sha1 并缓存到各自目录的 meta.json */
-  modsSha1: (libraryId: string | null | undefined, files: string[]) =>
-    call<Sha1Result[]>("mods_sha1", { libraryId: libraryId ?? null, files }, () =>
-      mockApi.modsSha1(files),
+  /** 算 sha1 并缓存到各自目录的 meta.json；force=true 时跳过缓存真读一遍 */
+  modsSha1: (libraryId: string | null | undefined, files: string[], force = false) =>
+    call<Sha1Result[]>(
+      "mods_sha1",
+      { libraryId: libraryId ?? null, files, force },
+      () => mockApi.modsSha1(files),
     ),
 
   /* ---- 拖入 VPK 导入 ---- */
@@ -1350,6 +1353,12 @@ export const api = {
   importVpks: (libraryId: string | null | undefined, paths: string[], mode: "copy" | "move") =>
     call<ImportReport>("import_vpks", { libraryId: libraryId ?? null, paths, mode }, () =>
       mockApi.importVpks(paths, mode),
+    ),
+
+  /** 把库根平铺的本地 MOD 整理成「每个 MOD 一个文件夹」（旧数据迁移） */
+  organizeLocalMods: (libraryId: string | null | undefined) =>
+    call<OrganizeLocalReport>("organize_local_mods", { libraryId: libraryId ?? null }, () =>
+      mockApi.organizeLocalMods(),
     ),
 
   /** 取消 / 完成后清掉压缩包解出的临时 vpk（不动原压缩包） */

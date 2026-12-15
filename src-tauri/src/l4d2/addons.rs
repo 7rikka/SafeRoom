@@ -1415,6 +1415,42 @@ fn normalize_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 本地导入专用：一次性从 VPK 读出「建文件夹要用的标题」和「包内封面」。
+///
+/// 标题取 addoninfo 的 `addonTitle`（没有就 None，调用方退回 VPK 文件名）；
+/// 封面只认包内 `addonimage.*`（根目录优先，其次任意子目录的同名文件），
+/// 读不到就 None——详情面板据此留空，不拿别的图凑数。
+pub fn local_import_info(path: &Path) -> (Option<String>, Option<(Vec<u8>, String)>) {
+    let Ok(vpk) = VpkArchive::open(path) else {
+        return (None, None);
+    };
+
+    let title = read_addoninfo(&vpk)
+        .and_then(|text| parse_addoninfo(&text).title)
+        .map(|t| normalize_whitespace(&t))
+        .filter(|t| !t.is_empty());
+
+    let cover = IMAGE_CANDIDATES.iter().find_map(|wanted| {
+        let entry = vpk
+            .entries
+            .iter()
+            .find(|e| e.path.eq_ignore_ascii_case(wanted))
+            .or_else(|| {
+                vpk.entries
+                    .iter()
+                    .find(|e| e.path.to_ascii_lowercase().ends_with(&format!("/{wanted}")))
+            })?;
+        let bytes = vpk.read_entry(entry).ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let ext = wanted.rsplit('.').next().unwrap_or("jpg").to_string();
+        Some((bytes, ext))
+    });
+
+    (title, cover)
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();

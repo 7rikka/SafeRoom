@@ -367,6 +367,25 @@ impl OrderStore {
         hit
     }
 
+    /// 把一个条目换个名字（本地 MOD 整理成文件夹时 `fileName` 变了）。
+    /// 原位替换，加载顺序不变；同时把旧名放进 removed，免得 save() 从盘上合并回来。
+    pub fn replace(&mut self, old: &str, new: &str) -> bool {
+        let old_key = key(old);
+        let mut hit = false;
+        for name in &mut self.order {
+            if key(name) == old_key {
+                *name = new.to_string();
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            self.removed.insert(old_key);
+            self.mark_dirty();
+        }
+        hit
+    }
+
     /// 把加载优先级回填到扫描结果。
     ///
     /// 这是库级唯一还做的事：其余字段（标题、工坊信息、拆包统计）扫描时已经

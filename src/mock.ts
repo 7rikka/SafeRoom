@@ -25,6 +25,7 @@ import type {
   FavoriteItem,
   GroupsFile,
   ImportReport,
+  OrganizeLocalReport,
   GameLocation,
   InstallMode,
   InstallResult,
@@ -1339,6 +1340,12 @@ export const mockApi = {
       mode,
       recognized: [],
     };
+  },
+
+  /** 演示模式直接报「没有需要整理的」 */
+  async organizeLocalMods(): Promise<OrganizeLocalReport> {
+    await delay(120);
+    return { migrated: [], skipped: [], errors: [] };
   },
 
   /** 演示模式没有临时目录可清 */

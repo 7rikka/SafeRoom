@@ -1083,6 +1083,42 @@ async function onResetNetStats() {
   if (ok) await resetNetStats();
 }
 
+/* ---------- 整理本地 MOD：把库根目录下的平铺 VPK 迁进各自的文件夹 ---------- */
+
+const organizing = ref(false);
+
+/**
+ * 把库里直接放在根目录的本地 VPK（没有工坊 id 的）迁成「一个 MOD 一个文件夹」，
+ * 顺便重建游戏里的链接并同步启用状态、加载顺序、合集与清单。
+ */
+async function organizeLocal() {
+  const ok = await ask({
+    title: "整理本地 MOD 为独立文件夹？",
+    detail:
+      "库根目录下直接放着的本地 VPK（非工坊下载）会各自搬进同名文件夹，并提取 addonimage 作封面；" +
+      "启用状态、加载顺序、合集、清单与游戏里的链接会一起更新。",
+    confirmText: "开始整理",
+  });
+  if (!ok || organizing.value) return;
+  organizing.value = true;
+  try {
+    const report = await api.organizeLocalMods(activeLibrary.value?.id);
+    if (report.migrated.length) {
+      toast.success(`已整理 ${report.migrated.length} 个本地 MOD`);
+    } else if (!report.errors.length) {
+      toast.info("没有需要整理的本地 MOD");
+    }
+    if (report.errors.length) {
+      toast.error(`${report.errors.length} 个 MOD 整理失败：${report.errors[0]}`);
+    }
+    await refresh();
+  } catch (err) {
+    toast.error(`整理失败：${toMessage(err)}`);
+  } finally {
+    organizing.value = false;
+  }
+}
+
 const savingMetered = ref(false);
 const netCostInfo = ref<NetCost | null>(null);
 
@@ -3656,6 +3692,16 @@ async function onSyncToSteam() {
                 <span>{{ mods.length }} 个 Mod · 已启用 {{ enabledCount }}</span>
               </div>
             </div>
+            <div class="info-row">
+              <span class="label">本地 MOD 整理</span>
+              <div class="info-value">
+                <span class="small hint-grow">把库根目录下直接放着的本地 VPK 迁进各自的独立文件夹</span>
+                <button class="btn btn-sm" :disabled="organizing" @click="organizeLocal">
+                  <Icon name="folder" :size="13" />
+                  {{ organizing ? "整理中…" : "整理为独立文件夹" }}
+                </button>
+              </div>
+            </div>
           </div>
 
           <!-- 初始化：删配置 + 重启，是整个程序里最重的一次操作，单列一块并留出红字警告 -->
@@ -4442,6 +4488,12 @@ async function onSyncToSteam() {
   min-width: 0;
   font-size: 12px;
   color: var(--text-2);
+}
+
+.info-value .hint-grow {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-3);
 }
 
 .link {

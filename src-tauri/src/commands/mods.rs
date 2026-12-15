@@ -732,13 +732,17 @@ pub fn addonlist_lock_set(
 ///
 /// 全库扫描时不算哈希（读整份 VPK 太慢，几百毫秒的扫描会变成几秒），
 /// 只有真的要展示时才补：打开合集详情、检查更新、比对两份文件是不是同一内容。
+/// 默认命中缓存就返回；`force = true`（界面上的「重算 sha1」）一律重新读盘并回写缓存。
 #[tauri::command]
 pub async fn mods_sha1(
     state: State<'_, AppState>,
     library_id: Option<String>,
     files: Vec<String>,
+    // 用户显式点「重算 sha1」时为 true：跳过 meta.json 里的缓存，真读一遍 VPK
+    force: Option<bool>,
 ) -> AppResult<Vec<Sha1Result>> {
     let settings = state.settings()?;
+    let force = force.unwrap_or(false);
     // 必须扔到阻塞线程池：算 sha1 要读完整个 VPK，几 GB 的整合包能读好几秒，
     // 同步命令跑在主线程上就是「点开合集、界面直接僵住」
     tauri::async_runtime::spawn_blocking(move || -> AppResult<Vec<Sha1Result>> {
@@ -765,7 +769,7 @@ pub async fn mods_sha1(
             .parent()
             .is_some_and(|dir| !addons::is_shared_addons_dir(dir, &ctx.mods_dir));
         let (cached_size, cached_mtime) = addons::file_stamp(&path);
-        let cached = if own_folder {
+        let cached = if !force && own_folder {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             addons::read_folder_meta(&path)
                 .and_then(|m| m.cached_sha1(name, cached_size, cached_mtime))

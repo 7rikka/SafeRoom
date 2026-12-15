@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import type { CSSProperties } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { ComponentPublicInstance, CSSProperties } from "vue";
 import { listen } from "@tauri-apps/api/event";
 import { api, IS_TAURI, toMessage } from "@/api";
 import ContextMenu from "@/components/ContextMenu.vue";
@@ -1320,6 +1320,65 @@ const filters = computed(() => [
   { key: "invalid" as FilterKey, label: "无效", count: invalidCount.value },
 ]);
 
+// 筛选切换时让选中背景（滑块）在各项之间左右滑动。
+// 位置由当前激活按钮的 offsetLeft / offsetWidth 决定，不写死宽度——
+// 每个标签的数字位数不同（148 / 2），宽度本来就不同。
+const segButtons = ref<HTMLElement[]>([]);
+const segThumb = ref<{ x: number; w: number }>({ x: 0, w: 0 });
+const segReady = ref(false);
+
+function setSegRef(el: Element | ComponentPublicInstance | null, index: number) {
+  if (el instanceof HTMLElement) segButtons.value[index] = el;
+}
+
+function measureSegThumb() {
+  const idx = filters.value.findIndex((f) => f.key === filter.value);
+  const el = segButtons.value[idx];
+  // 隐藏视图里读到的宽度是 0，别把 0 尺寸当成有效位置（会闪一下左上角的点）
+  if (!el || !el.offsetWidth) return;
+  segThumb.value = { x: el.offsetLeft, w: el.offsetWidth };
+  segReady.value = true;
+}
+
+// 数字变化会改变按钮宽度，切页回来布局也可能重算，都重新量一次。
+watch([filter, () => filters.value.map((f) => f.count).join(",")], scheduleSegMeasure);
+
+// 六个页面常驻，库页隐藏时 offsetWidth 全是 0，首次 mounted 量到的尺寸无效。
+// ResizeObserver 盯着轨道容器：从隐藏切到可见（宽度 0→有值）时会自动回调，
+// 这一下正是需要重测的时刻，比在 onMounted 里量一次可靠。
+const segBar = ref<HTMLElement | null>(null);
+let segObserver: ResizeObserver | null = null;
+
+let segRaf = 0;
+let segRetries = 0;
+function scheduleSegMeasure() {
+  // 切页那一刻布局还没排完，直接量还是 0；延到下一帧再量，量不到就再试几次。
+  cancelAnimationFrame(segRaf);
+  segRetries = 0;
+  const tryMeasure = () => {
+    measureSegThumb();
+    // measureSegThumb 在宽度仍为 0 时不会置 ready；没就绪就下一帧再试，最多 20 帧。
+    if (!segReady.value && segRetries++ < 20) {
+      segRaf = requestAnimationFrame(() => void nextTick(tryMeasure));
+    }
+  };
+  segRaf = requestAnimationFrame(() => void nextTick(tryMeasure));
+}
+
+onMounted(() => {
+  scheduleSegMeasure();
+  if (segBar.value && typeof ResizeObserver !== "undefined") {
+    segObserver = new ResizeObserver(scheduleSegMeasure);
+    segObserver.observe(segBar.value);
+  }
+  window.addEventListener("resize", scheduleSegMeasure);
+});
+onBeforeUnmount(() => {
+  segObserver?.disconnect();
+  cancelAnimationFrame(segRaf);
+  window.removeEventListener("resize", scheduleSegMeasure);
+});
+
 /**
  * 扫描慢到值得说一声。
  *
@@ -1725,7 +1784,9 @@ function openBatchDelete(event: MouseEvent) {
             {{ isGameLibrary ? "游戏库" : "自建库" }}
           </span>
         </h1>
-        <p class="sub">{{ summary }}</p>
+        <p class="sub">
+          {{ summary }}<template v-if="lastScan"> · 上次扫描 {{ formatRelative(lastScan.scannedAt) }}</template>
+        </p>
       </div>
       <div class="head-right">
         <button class="btn btn-ghost" :disabled="launching" @click="launchGame">
@@ -1845,10 +1906,17 @@ function openBatchDelete(event: MouseEvent) {
           </button>
         </label>
 
-        <div class="segmented">
+        <div class="segmented" ref="segBar">
+          <span
+            class="seg-thumb"
+            :class="{ ready: segReady }"
+            :style="{ transform: `translateX(${segThumb.x}px)`, width: `${segThumb.w}px` }"
+            aria-hidden="true"
+          />
           <button
-            v-for="item in filters"
+            v-for="(item, index) in filters"
             :key="item.key"
+            :ref="(el) => setSegRef(el, index)"
             class="seg"
             :class="{ active: filter === item.key }"
             @click="filter = item.key"
@@ -2112,6 +2180,7 @@ function openBatchDelete(event: MouseEvent) {
         >
           <ModTable
             v-if="viewMode === 'list' && (shownMods.length || listGroups.length)"
+            :key="`${filter}-${sort}`"
             :mods="shownMods"
             :groups="listGroups"
             :group-members="groupMembers"
@@ -2147,6 +2216,7 @@ function openBatchDelete(event: MouseEvent) {
           />
           <div
             v-else-if="viewMode !== 'list'"
+            :key="`${filter}-${sort}`"
             ref="gridEl"
             class="grid"
             :class="{ sm: viewMode === 'thumb', uniform: gridWindow.uniform.value }"
@@ -2225,11 +2295,6 @@ function openBatchDelete(event: MouseEvent) {
         </div>
 
       </div>
-
-      <footer class="foot faint">
-        <span class="ellipsis">库目录：{{ libraryPath }}</span>
-        <span v-if="lastScan">上次扫描 {{ formatRelative(lastScan.scannedAt) }}</span>
-      </footer>
     </template>
 
     <!-- 组件的挂载由父级 v-if 控制，过渡只能包在这里 -->
@@ -2506,6 +2571,7 @@ function openBatchDelete(event: MouseEvent) {
 }
 
 .segmented {
+  position: relative;
   display: flex;
   gap: 2px;
   padding: 3px;
@@ -2515,7 +2581,31 @@ function openBatchDelete(event: MouseEvent) {
   flex: 0 0 auto;
 }
 
+/* 选中背景滑块：绝对定位在轨道内，切换时左右滑过去。
+   初始 left 从 0 起、宽度由 JS 量当前按钮得到，用 transform 平移做动画。
+   ready 之前 opacity 0，避免首帧宽度还是 0 时闪一下。 */
+.seg-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 0;
+  border-radius: 6px;
+  background: var(--seg-active-bg);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 0.24s cubic-bezier(0.4, 0, 0.2, 1),
+    width 0.24s cubic-bezier(0.4, 0, 0.2, 1),
+    opacity 0.15s;
+}
+
+.seg-thumb.ready {
+  opacity: 1;
+}
+
 .seg {
+  position: relative;
   height: 24px;
   padding: 0 9px;
   border-radius: 6px;
@@ -2524,17 +2614,20 @@ function openBatchDelete(event: MouseEvent) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: background 0.15s, color 0.15s;
+  background: transparent;
+  transition: color 0.15s;
 }
 
 .seg:hover {
   color: var(--text);
 }
 
+.seg:active {
+  transform: scale(0.96);
+}
+
 .seg.active {
-  background: var(--seg-active-bg);
   color: var(--text);
-  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
 }
 
 .seg-count {
@@ -2922,16 +3015,6 @@ code.mono {
   padding: 1px 5px;
   border-radius: 4px;
   font-size: 11px;
-}
-
-.foot {
-  margin-top: auto;
-  padding-top: 18px;
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  font-size: 10.5px;
 }
 
 .spin {

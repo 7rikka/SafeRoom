@@ -70,7 +70,7 @@ pub struct Recognized {
 /// 文件名是不是「就是工坊 id」：`3606059466.vpk`。
 ///
 /// 只认纯数字主干，而且不认 `3606059466_1.vpk` —— 那是同名文件自动避让出来的
-/// 副本（见 [`unique_target`]），拿它当 id 只会把同一份内容再认一遍。
+/// 副本，拿它当 id 只会把同一份内容再认一遍。
 /// 位数限制在 6~20 位：`1.vpk`、`2.vpk` 这种短名字多半不是 id，别去接口瞎问。
 pub fn workshop_id_of(file_name: &str) -> Option<String> {
     let stem = Path::new(file_name).file_stem()?.to_str()?;
@@ -236,7 +236,10 @@ impl ImportMode {
     }
 }
 
-/// 把选中的文件搬进库根目录。
+/// 把选中的文件搬进库里，每个 MOD 一个专用文件夹。
+///
+/// 文件夹名优先取包内 addoninfo 的标题，没有就退回 VPK 文件名（去扩展名）。
+/// 封面取包内 `addonimage.*`，落到文件夹里；没有就只放 VPK，详情封面留空。
 ///
 /// 单个文件失败不影响其余的：拖 50 个进来，其中 1 个被占用不该让另外 49 个白等。
 pub fn import_into(
@@ -245,13 +248,15 @@ pub fn import_into(
     mods_dir: &Path,
     meter: &mut ImportMeter<'_>,
 ) -> ImportReport {
+    use crate::l4d2::addons;
+
     let mut report = ImportReport {
         mode: mode.as_str().to_string(),
         ..ImportReport::default()
     };
     std::fs::create_dir_all(mods_dir).ok();
 
-    let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut used_folders: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for raw in paths.iter().take(MAX_FILES) {
         let src = PathBuf::from(raw);
@@ -282,38 +287,109 @@ pub fn import_into(
             continue;
         }
 
-        let target = unique_target(mods_dir, &label, &used);
-        let target_name = target
-            .file_name()
+        // 标题 + 封面都要读包：移动模式下必须先读，搬走后源就没了
+        let (addon_title, cover) = addons::local_import_info(&src);
+        let vpk_stem = Path::new(&label)
+            .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&label)
-            .to_string();
+            .unwrap_or("mod");
+        let folder_base = clean_folder_name(addon_title.as_deref().unwrap_or(vpk_stem));
+        let folder_name = unique_folder_name(mods_dir, &folder_base, &used_folders);
+        let dir = mods_dir.join(&folder_name);
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            report.errors.push(format!("{label}: 建文件夹失败 {err}"));
+            meter.complete_file();
+            continue;
+        }
+        let target = dir.join(&label);
 
-        match mode {
-            ImportMode::Copy => {
-                if let Err(err) = copy_with_meter(&src, &target, meter) {
-                    let _ = std::fs::remove_file(&target);
-                    report.errors.push(format!("{label}: {err}"));
-                    meter.complete_file();
-                    continue;
-                }
-            }
-            ImportMode::Move => {
-                if let Err(err) = move_file(&src, &target, meter) {
-                    let _ = std::fs::remove_file(&target);
-                    report.errors.push(format!("{label}: {err}"));
-                    meter.complete_file();
-                    continue;
+        let moved = match mode {
+            ImportMode::Copy => copy_with_meter(&src, &target, meter),
+            ImportMode::Move => move_file(&src, &target, meter),
+        };
+        if let Err(err) = moved {
+            let _ = std::fs::remove_file(&target);
+            // 空文件夹也清掉，别留下没内容的壳
+            let _ = std::fs::remove_dir(&dir);
+            report.errors.push(format!("{label}: {err}"));
+            meter.complete_file();
+            continue;
+        }
+
+        // 封面：包内有 addonimage 就存一份到文件夹；没有就什么都不写（详情留空）
+        let cover_name = cover.as_ref().map(|(_, ext)| format!("addonimage.{ext}"));
+        if let Some((bytes, _)) = cover.as_ref() {
+            if let Some(name) = cover_name.as_deref() {
+                if let Err(err) = std::fs::write(dir.join(name), bytes) {
+                    crate::logs::warn("import", format!("写封面失败（{label}）：{err}"));
                 }
             }
         }
 
+        // meta.json：标题用 addoninfo 那份（列表展示），cover 指向刚写出的封面。
+        // 这里不写工坊 id / 直链指纹——本地导入没有上游。
+        let mut meta = addons::FolderMeta {
+            title: addon_title.clone().filter(|t| !t.is_empty()),
+            cover: cover_name,
+            added_at: Some(addons::now_millis()),
+            ..Default::default()
+        };
+        let (stamp_size, stamp_mtime) = addons::file_stamp(&target);
+        meta.sha1_size = Some(stamp_size);
+        meta.sha1_mtime = Some(stamp_mtime);
+        if let Err(err) = addons::write_folder_meta(&target, &meta) {
+            crate::logs::warn("import", format!("写 meta.json 失败（{label}）：{err}"));
+        }
+
         meter.complete_file();
-        used.insert(target_name.to_ascii_lowercase());
-        report.imported.push(target_name);
+        used_folders.insert(folder_name.to_ascii_lowercase());
+        // 报告里给的是相对库根的路径（`<文件夹>/<vpk>`），和工坊导入的口径一致
+        report.imported.push(format!("{folder_name}/{label}"));
     }
 
     report
+}
+
+/// 把标题/文件名洗成 Windows 能用的文件夹名：非法字符替换成 `_`，
+/// 去掉首尾空白和结尾的点，控制字符剔除，空串和超长都有兜底。
+pub(crate) fn clean_folder_name(raw: &str) -> String {
+    const INVALID: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
+    let mut out: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if INVALID.contains(&c) { '_' } else { c })
+        .collect();
+    let trimmed = out.trim().trim_end_matches('.').trim();
+    out = trimmed.to_string();
+    if out.is_empty() {
+        return "未命名 MOD".to_string();
+    }
+    // 文件系统单段一般 255 字节，留点余量；按字符截，别切出半个中文
+    if out.chars().count() > 80 {
+        out = out.chars().take(80).collect();
+    }
+    out
+}
+
+/// 文件夹重名避让：`名字` → `名字_1` → `名字_2`…
+pub(crate) fn unique_folder_name(
+    mods_dir: &Path,
+    base: &str,
+    used: &std::collections::BTreeSet<String>,
+) -> String {
+    let taken = |name: &str| {
+        mods_dir.join(name).exists() || used.contains(&name.to_ascii_lowercase())
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    for i in 1..1000 {
+        let next = format!("{base}_{i}");
+        if !taken(&next) {
+            return next;
+        }
+    }
+    format!("{base}_{}", crate::l4d2::addons::now_millis())
 }
 
 /// 入库进度事件：`{ done, total, file, index, files, mode }`，前端拿来画进度条。
@@ -926,45 +1002,6 @@ fn same_dir(file: &Path, dir: &Path) -> bool {
     }
 }
 
-/// 找一个不冲突的目标路径：`a.vpk` → `a_1.vpk` → `a_2.vpk`…
-///
-/// `used` 记录本次已占用的名字：同一批里拖进两个 `a.vpk`（来自不同目录）时，
-/// 第一个 a.vpk 刚复制完还没落进 `exists()` 的视野，靠它才不会互相覆盖。
-fn unique_target(
-    mods_dir: &Path,
-    file_name: &str,
-    used: &std::collections::BTreeSet<String>,
-) -> PathBuf {
-    let taken = |p: &Path| {
-        p.exists()
-            || p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| used.contains(&n.to_ascii_lowercase()))
-                .unwrap_or(false)
-    };
-
-    let candidate = mods_dir.join(file_name);
-    if !taken(&candidate) {
-        return candidate;
-    }
-
-    let stem = Path::new(file_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("mod");
-    for index in 1..1000 {
-        let next = mods_dir.join(format!("{stem}_{index}.vpk"));
-        if !taken(&next) {
-            return next;
-        }
-    }
-    // 极端情况（同名 1000 个）就带时间戳，总能落下来
-    mods_dir.join(format!(
-        "{stem}_{}.vpk",
-        crate::l4d2::addons::now_millis()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,10 +1068,11 @@ mod tests {
             &lib,
             &mut ImportMeter::detached(ImportMode::Copy),
         );
-        assert_eq!(report.imported, vec!["a_1.vpk".to_string()]);
+        // 每个本地 MOD 一个专用文件夹：文件夹名取文件名主干（这条假 vpk 没有 addoninfo）
+        assert_eq!(report.imported, vec!["a/a.vpk".to_string()]);
         assert!(file.exists(), "复制模式源文件必须还在");
         assert_eq!(std::fs::read(lib.join("a.vpk")).unwrap(), b"original");
-        assert_eq!(std::fs::read(lib.join("a_1.vpk")).unwrap(), b"payload");
+        assert_eq!(std::fs::read(lib.join("a/a.vpk")).unwrap(), b"payload");
 
         std::fs::remove_dir_all(&src).ok();
         std::fs::remove_dir_all(&lib).ok();
@@ -1053,9 +1091,9 @@ mod tests {
             &lib,
             &mut ImportMeter::detached(ImportMode::Move),
         );
-        assert_eq!(report.imported, vec!["b.vpk".to_string()]);
+        assert_eq!(report.imported, vec!["b/b.vpk".to_string()]);
         assert!(!file.exists(), "移动模式源文件要消失");
-        assert_eq!(std::fs::read(lib.join("b.vpk")).unwrap(), b"payload");
+        assert_eq!(std::fs::read(lib.join("b/b.vpk")).unwrap(), b"payload");
 
         std::fs::remove_dir_all(&src).ok();
         std::fs::remove_dir_all(&lib).ok();
@@ -1117,6 +1155,92 @@ mod tests {
 
         std::fs::remove_dir_all(&one).ok();
         std::fs::remove_dir_all(&two).ok();
+        std::fs::remove_dir_all(&lib).ok();
+    }
+
+    #[test]
+    fn clean_folder_name_sanitizes_and_keeps_chinese() {
+        // Windows 非法字符换成 _，首尾空白/结尾的点去掉，中文原样保留
+        assert_eq!(clean_folder_name("  寂静村: 交叉火力?  "), "寂静村_ 交叉火力_");
+        assert_eq!(clean_folder_name("a/b\\c*d"), "a_b_c_d");
+        assert_eq!(clean_folder_name("  ...  "), "未命名 MOD");
+        // 超长按字符截，不切出半个字
+        let long = "战".repeat(100);
+        assert_eq!(clean_folder_name(&long).chars().count(), 80);
+    }
+
+    #[test]
+    fn unique_folder_name_avoids_existing_dirs_and_batch_duplicates() {
+        let lib = temp_dir("folder_names");
+        std::fs::create_dir(lib.join("map")).unwrap();
+        let used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // 磁盘上已有 map 文件夹 → map_1
+        assert_eq!(unique_folder_name(&lib, "map", &used), "map_1");
+        // 本批已占用 map_1 → map_2
+        let used2: std::collections::BTreeSet<String> =
+            ["map_1".to_string()].into_iter().collect();
+        assert_eq!(unique_folder_name(&lib, "map", &used2), "map_2");
+
+        std::fs::remove_dir_all(&lib).ok();
+    }
+
+    #[test]
+    fn local_import_uses_addoninfo_title_and_extracts_cover() {
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let src = temp_dir("local_info_src");
+        let lib = temp_dir("local_info_lib");
+        let addoninfo = "\"AddonInfo\" { \"addonTitle\" \"我的地图\" \"addonAuthor\" \"me\" }".to_string();
+        let cover_bytes: &[u8] = b"\x89PNG\r\n\x1a\nFAKEIMAGE";
+        let bytes = build_vpk(&[
+            ("txt", "", "addoninfo", addoninfo.as_bytes()),
+            ("png", "", "addonimage", cover_bytes),
+        ]);
+        let file = src.join("random_name.vpk");
+        std::fs::write(&file, &bytes).unwrap();
+
+        let report = import_into(
+            &[file.to_string_lossy().to_string()],
+            ImportMode::Copy,
+            &lib,
+            &mut ImportMeter::detached(ImportMode::Copy),
+        );
+        // 文件夹名取 addoninfo 标题，不是 VPK 文件名
+        assert_eq!(report.imported, vec!["我的地图/random_name.vpk".to_string()]);
+        // 封面从包内抽到文件夹
+        assert_eq!(
+            std::fs::read(lib.join("我的地图/addonimage.png")).unwrap(),
+            cover_bytes
+        );
+        // meta.json 记了标题和封面文件名
+        let meta = crate::l4d2::addons::read_folder_meta(&lib.join("我的地图/random_name.vpk")).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("我的地图"));
+        assert_eq!(meta.cover.as_deref(), Some("addonimage.png"));
+
+        std::fs::remove_dir_all(&src).ok();
+        std::fs::remove_dir_all(&lib).ok();
+    }
+
+    #[test]
+    fn local_import_no_addoninfo_falls_back_to_vpk_stem() {
+        let src = temp_dir("local_noinfo_src");
+        let lib = temp_dir("local_noinfo_lib");
+        // 没有 addoninfo、也没有 addonimage 的裸 VPK（用假字节，local_import_info 优雅返回 None）
+        let file = src.join("MyCoolMap.vpk");
+        std::fs::write(&file, b"not a real vpk").unwrap();
+
+        let report = import_into(
+            &[file.to_string_lossy().to_string()],
+            ImportMode::Copy,
+            &lib,
+            &mut ImportMeter::detached(ImportMode::Copy),
+        );
+        assert_eq!(report.imported, vec!["MyCoolMap/MyCoolMap.vpk".to_string()]);
+        // 没有封面就不写 addonimage 文件（详情留空）
+        assert!(!lib.join("MyCoolMap/addonimage.jpg").exists());
+        assert!(!lib.join("MyCoolMap/addonimage.png").exists());
+
+        std::fs::remove_dir_all(&src).ok();
         std::fs::remove_dir_all(&lib).ok();
     }
 }

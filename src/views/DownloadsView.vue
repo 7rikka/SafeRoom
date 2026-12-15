@@ -307,7 +307,9 @@ function statusText(task: DownloadTask): string {
     case "done":
       return "已完成";
     case "canceled":
-      return "已取消";
+      // 上次退出时没下完的被后端标成 canceled（message 里写「中断」），
+      // 和用户主动取消区分开，免得以为是自己点了取消
+      return task.message.includes("中断") ? "已中断" : "已取消";
     default:
       return "失败";
   }
@@ -1214,6 +1216,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             </div>
 
             <!-- 合集任务的子项：哪一 Part 卡住了一眼看得出来 -->
+            <Transition name="items">
             <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
               <li
                 v-for="item in task.items"
@@ -1271,6 +1274,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
                 <span v-else class="gi-retry-slot" />
               </li>
             </ul>
+            </Transition>
           </div>
 
           <div class="task-actions">
@@ -1397,6 +1401,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             </div>
 
             <!-- 历史里的合集任务同样能摊开：8/9 那种情况得看得出缺的是哪一个 -->
+            <Transition name="items">
             <ul v-if="task.items.length && openItems.includes(task.key)" class="group-items">
               <li
                 v-for="item in task.items"
@@ -1454,6 +1459,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
                 <span v-else class="gi-retry-slot" />
               </li>
             </ul>
+            </Transition>
           </div>
 
           <div class="task-actions">
@@ -1929,11 +1935,44 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   overflow-y: auto;
 }
 
+/* 「收起文件 / 看每个文件」的过渡：高度撑开 + 淡入，别整块突然蹦出来。
+   列表本身限高 210px，所以 max-height 从 0 到 210 就够用，不用 JS 量高度。 */
+.items-enter-active,
+.items-leave-active {
+  transition:
+    max-height 0.22s cubic-bezier(0.4, 0, 0.2, 1),
+    margin-top 0.22s ease,
+    padding 0.22s ease,
+    opacity 0.18s ease,
+    transform 0.22s ease;
+  overflow: hidden;
+}
+
+.items-enter-from,
+.items-leave-to {
+  max-height: 0 !important;
+  margin-top: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .items-enter-active,
+  .items-leave-active {
+    transition-duration: 0.01ms;
+  }
+}
+
 .gi {
+  /* flex 列里的行默认允许收缩：16 个子任务塞进 210px 的框时会被压成十几像素，
+     看着就是「全挤在一起」。固定按内容高，超出的部分交给列表滚。 */
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 24px;
+  min-height: 24px;
   padding: 0 6px;
   border-radius: 5px;
   font-size: 11px;

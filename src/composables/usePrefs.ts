@@ -1,4 +1,5 @@
 import { readonly, ref } from "vue";
+import type { SortKey } from "@/types";
 
 /**
  * 界面偏好：字号（整体缩放）与 MOD 列表的显示方式。
@@ -17,6 +18,10 @@ export type ViewMode = "grid" | "thumb" | "list";
 
 export const FONT_STORAGE_KEY = "l4d2.fontScale";
 export const VIEW_STORAGE_KEY = "l4d2.viewMode";
+/** MOD 列表排序方式：和字号 / 显示方式一样属于「怎么看列表」的偏好，存 localStorage */
+export const SORT_STORAGE_KEY = "l4d2.sortKey";
+
+export const SORT_KEYS: SortKey[] = ["default", "priority", "title", "size", "recent"];
 
 export const DEFAULT_FONT: FontScaleKey = "md";
 /** 库页面默认用分栏表格：名称/体积/标签/状态一列一项，便于逐个核对 */
@@ -52,6 +57,24 @@ function readFont(): FontScaleKey {
     return FONT_SCALES.some((f) => f.key === saved) ? (saved as FontScaleKey) : DEFAULT_FONT;
   } catch {
     return DEFAULT_FONT;
+  }
+}
+
+/** 读上次选的排序方式；没存过或不认识就回落到默认排序 */
+export function readSortKey(): SortKey {
+  try {
+    const saved = localStorage.getItem(SORT_STORAGE_KEY);
+    return SORT_KEYS.includes(saved as SortKey) ? (saved as SortKey) : "default";
+  } catch {
+    return "default";
+  }
+}
+
+export function saveSortKey(key: SortKey) {
+  try {
+    localStorage.setItem(SORT_STORAGE_KEY, key);
+  } catch {
+    /* 忽略 */
   }
 }
 

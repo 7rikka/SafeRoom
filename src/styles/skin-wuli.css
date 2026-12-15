@@ -382,6 +382,53 @@
   backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
 }
 
+/*
+ * 主内容区四边的留白跟侧栏玻璃卡的左 / 下外边距对齐（都是 12px）。
+ * 各页自己的 `.view`（或 `.view-inner`）留白原本是 26~30px，
+ * 在那之上再叠 12px 会变成两道留白，所以雾璃下统一改成 12px。
+ */
+[data-skin="wuli"] #app .main {
+  margin-right: 12px;
+  margin-bottom: 12px;
+  height: calc(100% - 12px);
+}
+
+/* 滚动条槽常驻会让卡片又往左缩 10px，留白就对不齐了 */
+[data-skin="wuli"] #app .main .view {
+  scrollbar-gutter: auto;
+}
+
+[data-skin="wuli"] #app .main .view,
+[data-skin="wuli"] #app .main .view-inner {
+  /* 卡片左缘离侧栏 12px，跟侧栏离窗口左边一样 */
+  padding-left: 12px;
+  padding-right: 0;
+  padding-bottom: 0;
+}
+
+/* 最后一张卡片自带的下外边距也要收掉，否则底边还是多一截 */
+[data-skin="wuli"] #app .main .view > :last-child {
+  margin-bottom: 0;
+}
+
+/* 下载页把左右留白写在子块上（为了滚动条贴窗口），一并让位 */
+[data-skin="wuli"] #app .main .view > .head {
+  padding-left: 12px;
+  padding-right: 0;
+  padding-bottom: 0;
+}
+
+[data-skin="wuli"] #app .main .task-scroll {
+  padding-left: 12px;
+  padding-right: 0;
+  padding-bottom: 0;
+}
+
+[data-skin="wuli"] #app .main .summary {
+  margin-left: 12px;
+  margin-right: 0;
+}
+
 /* 收起态把左右内边距也一起收掉，别让细栏里的图标偏出中线 */
 [data-skin="wuli"] #app .sidebar.collapsed {
   padding-left: 9px;
@@ -675,12 +722,18 @@
 }
 
 [data-skin="wuli"] #app .seg,
+[data-skin="wuli"] #app .seg-thumb,
 [data-skin="wuli"] #app .np-btn,
 [data-skin="wuli"] #app .view-btn {
   border-radius: 8px;
 }
 
-[data-skin="wuli"] #app .seg.active,
+[data-skin="wuli"] #app .seg.active {
+  /* 选中背景交给 .seg-thumb 滑块，按钮自身不画，避免和滑块叠成两块 */
+  background: transparent;
+  box-shadow: none;
+}
+
 [data-skin="wuli"] #app .np-btn.active {
   box-shadow: var(--shadow-sm);
   background: var(--seg-active-bg);
@@ -719,4 +772,18 @@
   [data-skin="wuli"] body .overlay .dialog {
     background: var(--panel-solid);
   }
+}
+
+/*
+ * 浮层里的正文必须看清：通用的 --panel 是 72% 白的玻璃，标签筛选浮层、检查更新
+ * 结果这种「字压字」的面板叠上去会透出底下的列表，看着像糊了一层。
+ * 这两块改成实底（抽屉 / 对话框早已是实底），圆角和阴影照旧。
+ */
+[data-skin="wuli"] #app .tf-panel,
+[data-skin="wuli"] body .tf-panel,
+[data-skin="wuli"] #app .dlg,
+[data-skin="wuli"] body .dlg {
+  background: var(--panel-solid);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
