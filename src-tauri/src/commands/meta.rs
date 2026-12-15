@@ -278,7 +278,9 @@ pub async fn mod_workshop_refresh(
             return Ok(None);
         }
         let mut meta = addons::read_folder_meta(&abs).unwrap_or_default();
-        let Some(id) = meta.workshop_id.clone().filter(|s| !s.trim().is_empty()) else {
+        // 和扫描同一口径：meta 缺 workshopId 的老数据按 `<id>/<id>.vpk` 认回来，
+        // 不然这里直接返回 None，详情面板打开时永远不补标题/标签/简介
+        let Some(id) = addons::workshop_id_or_path(&meta, &file_name) else {
             return Ok(None);
         };
         // 一套齐全就说明补过了；缺任何一项才去请求（旧版本写下的 meta.json 都没有）。

@@ -1907,7 +1907,7 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
 /// 从 `<id>/<id>.vpk`（或 `<id>/<id>_v1.vpk`）里认回工坊 id。
 ///
 /// 只认「目录名纯数字、且和文件名主干一致」这一种形状，其余一律返回 `None`。
-fn workshop_id_from_path(file_name: &str) -> Option<String> {
+pub(crate) fn workshop_id_from_path(file_name: &str) -> Option<String> {
     let mut parts = file_name.split('/');
     let dir = parts.next()?;
     let file = parts.next()?;
@@ -1924,6 +1924,19 @@ fn workshop_id_from_path(file_name: &str) -> Option<String> {
         _ => stem,
     };
     (base == dir).then(|| dir.to_string())
+}
+
+/// `meta.json` 里记的工坊 id；缺字段时按 `<id>/<id>.vpk` 的存放形状认回来。
+///
+/// 扫描收尾（[`finish_entry`]）本来就做这层回认，所以列表会把它标成「创意工坊」；
+/// 但校验 / 补全详情这些单独读 `meta.json` 的地方要是没跟上，就会出现
+/// 「列表显示创意工坊、校验却说不算工坊来源」的自相矛盾。统一从这里取。
+pub(crate) fn workshop_id_or_path(folder: &FolderMeta, file_name: &str) -> Option<String> {
+    folder
+        .workshop_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| workshop_id_from_path(file_name))
 }
 
 /* ---------------- 扫描缓存 ---------------- */
@@ -2784,6 +2797,24 @@ mod tests {
         assert!(workshop_id_from_path("workshop/3847237298.vpk").is_none());
         assert!(workshop_id_from_path("my_mod/my_mod.vpk").is_none());
         assert!(workshop_id_from_path("3847237298.vpk").is_none());
+    }
+
+    /// `workshop_id_or_path`：meta 里的 id 优先；缺字段时按存放形状回认
+    #[test]
+    fn workshop_id_prefers_meta_then_layout() {
+        let mut meta = FolderMeta::default();
+        let rel = "3825417222/3825417222.vpk";
+        // meta.json 丢了 workshopId（老数据 / 写盘被打断）：靠 `<id>/<id>.vpk` 认回来
+        assert_eq!(workshop_id_or_path(&meta, rel).as_deref(), Some("3825417222"));
+        // 空串和纯空白也算「没记」
+        meta.workshop_id = Some("   ".into());
+        assert_eq!(workshop_id_or_path(&meta, rel).as_deref(), Some("3825417222"));
+        // meta 自己记着就用它（哪怕和文件名对不上，那是用户改过名的情况）
+        meta.workshop_id = Some("1234567890".into());
+        assert_eq!(workshop_id_or_path(&meta, rel).as_deref(), Some("1234567890"));
+        // 本地导入（文件夹名来自标题）两个来源都没有
+        let local = "use_pill/use_pill.vpk";
+        assert!(workshop_id_or_path(&FolderMeta::default(), local).is_none());
     }
 
     /// 多版本那组的口径：只有旧版在游戏里跑着时，这份 MOD **就是**启用状态

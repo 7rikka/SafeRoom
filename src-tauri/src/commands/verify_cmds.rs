@@ -174,11 +174,21 @@ pub async fn mod_verify(
         };
         let mut notes: Vec<String> = Vec::new();
 
-        // 工坊 id / 版本基线都在这一个 MOD 自己的 meta.json 里
-        let workshop_id = folder
-            .workshop_id
-            .clone()
-            .filter(|s| !s.trim().is_empty());
+        // 工坊 id / 版本基线都在这一个 MOD 自己的 meta.json 里。
+        // 缺 `workshopId` 的老数据按 `<id>/<id>.vpk` 的存放形状认回来（和扫描
+        // 那边同一口径）：不然列表标着「创意工坊」、校验却说「不是工坊来源」。
+        let workshop_id = addons::workshop_id_or_path(&folder, &file_name);
+        // 认回来的 id 顺手写回 meta（第 ⑦ 步统一落盘），下次不用再靠目录名猜
+        if workshop_id.is_some()
+            && folder
+                .workshop_id
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            folder.workshop_id = workshop_id.clone();
+        }
         let known = folder.workshop_updated.filter(|v| *v > 0);
         // 上次记录的预览图地址：③ 靠它判断「图有没有换」，省掉一次跨境请求。
         // 必须在 ② 之前读——`refresh_workshop` 会把 folder 里的地址刷成新值
