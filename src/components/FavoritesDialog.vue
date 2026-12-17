@@ -48,6 +48,12 @@ function count(n: number): string {
   return (n || 0).toLocaleString("zh-CN");
 }
 
+/** 塞进 CSS 变量当 url("…") 用，给「完整显示」时的模糊底图用 */
+function coverUrl(url: string | null | undefined) {
+  if (!url) return undefined;
+  return { "--cover-url": `url("${url.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")` };
+}
+
 function onKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
     // 输入框里按 ESC 先清搜索词，再按一次才关窗——手在键盘上时不用去摸鼠标
@@ -108,7 +114,7 @@ void favorites.load();
 
         <ul v-else class="rows">
           <li v-for="fav in list" :key="fav.id" class="row" @click="pick(fav)">
-            <div class="thumb">
+            <div class="thumb" :style="coverUrl(fav.previewUrl)">
               <img
                 v-if="fav.previewUrl && !brokenCovers.has(fav.id)"
                 :src="fav.previewUrl"
@@ -292,10 +298,23 @@ void favorites.load();
 }
 
 .thumb img {
+  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
   object-fit: var(--fit-workshop, cover);
+}
+
+/* 完整显示时垫一层同图模糊底，填满两侧留白 */
+:root[data-fit-workshop="contain"] .thumb::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--cover-url);
+  background-size: cover;
+  background-position: center;
+  filter: blur(14px) brightness(0.68);
+  transform: scale(1.1);
 }
 
 .thumb-fallback {

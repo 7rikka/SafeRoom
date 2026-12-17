@@ -54,6 +54,12 @@ const { mods, modLibraries, activeId, refresh, tagLang } = useLibrary();
 const { tasks, add, starting, refresh: refreshTasks } = useDownloads();
 const favorites = useFavorites();
 
+/** 塞进 CSS 变量当 url("…") 用，给工坊封面的「完整显示」模糊底图用 */
+function coverUrl(url: string | null | undefined) {
+  if (!url) return undefined;
+  return { "--cover-url": `url("${url.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}")` };
+}
+
 
 /**
  * MOD 库里的文件变了（下载完成自动重扫、删掉某个 MOD）就重拉一次任务列表。
@@ -1524,6 +1530,7 @@ function openInSteam(id: string) {
         <button
           class="col-cover-lg"
           :class="{ clickable: !!collection.previewUrl }"
+          :style="coverUrl(collection.previewUrl)"
           type="button"
           :title="collection.previewUrl ? '点击看大图' : ''"
           @click="collection.previewUrl && (coverOpen = true)"
@@ -1650,7 +1657,7 @@ function openInSteam(id: string) {
             :title="`解析合集「${lc.title}」`"
             @click="openCollection(lc.id)"
           >
-            <span class="linked-cover">
+            <span class="linked-cover" :style="coverUrl(lc.previewUrl)">
               <img
                 v-if="lc.previewUrl && !brokenCovers.includes(lc.id)"
                 :src="lc.previewUrl"
@@ -2979,10 +2986,24 @@ function openInSteam(id: string) {
 }
 
 .col-cover-lg img {
+  position: relative;
   width: 100%;
   height: 100%;
   object-fit: var(--fit-workshop, cover);
   display: block;
+}
+
+/* 完整显示时垫一层同图模糊底，填满两侧留白 */
+:root[data-fit-workshop="contain"] .col-cover-lg::before,
+:root[data-fit-workshop="contain"] .linked-cover::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--cover-url);
+  background-size: cover;
+  background-position: center;
+  filter: blur(14px) brightness(0.68);
+  transform: scale(1.1);
 }
 
 .col-meta {
@@ -3184,6 +3205,7 @@ function openInSteam(id: string) {
 }
 
 .linked-cover img {
+  position: relative;
   width: 100%;
   height: 100%;
   object-fit: var(--fit-workshop, cover);

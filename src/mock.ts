@@ -74,6 +74,15 @@ import type {
   VtfPreview,
   VtfSource,
   VerifyReport,
+  VanillaEntry,
+  VanillaPage,
+  SoundCacheAnalysis,
+  SoundCacheEntryExtra,
+  SoundCacheResult,
+  CharacterCatalog,
+  CharacterPage,
+  CharacterRefContext,
+  CharacterResource,
   VerifyJobState,
   WorkshopCollection,
   WorkshopItem,
@@ -450,7 +459,7 @@ let settings: Settings = {
   serverFilters: { map: "", players: "any", ping: "any", vac: "any" },
   startView: "home",
   closeBehavior: "tray",
-  coverFit: { workshop: "auto", card: "auto", row: "auto", detail: "auto" },
+  coverFit: { workshop: "cover", card: "contain", row: "cover", detail: "cover" },
   serverViaProxy: true,
   serverBlocks: [],
   serverBlacklist: [],
@@ -459,6 +468,7 @@ let settings: Settings = {
   lastScanCount: gameMods.length,
   debugMode: false,
   showFps: false,
+  experimentalFeatures: true,
   pageMotion: "scale",
   pageMotionMs: 260,
   pageMotionEase: "standard",
@@ -2623,6 +2633,7 @@ export const mockApi = {
     serverPageSize?: number;
     startView?: string;
     bulkConfirmThreshold?: number;
+    experimentalFeatures?: boolean;
   }): Promise<Settings> {
     await delay(80);
     settings = { ...settings, ...prefs };
@@ -3306,5 +3317,459 @@ export const mockApi = {
   /** 浏览器演示模式没有进程可重启：什么都不做，让界面自己提示一句 */
   async factoryReset(): Promise<void> {
     await delay(600);
+  },
+
+  /** 工具箱「人物资源」：演示几个人物的资源目录 */
+  async characterCatalog(): Promise<CharacterCatalog> {
+    await delay(40);
+    return {
+      gameDir: "D://SteamLibrary//steamapps//common//Left 4 Dead 2",
+      total: 5,
+      characters: [
+        {
+          id: "coach",
+          name: "Coach",
+          role: "教练",
+          faction: "survivor",
+          counts: { model: 1, texture: 1, script: 1, voice: 1, total: 4 },
+        },
+        {
+          id: "boomer",
+          name: "Boomer",
+          role: "呕吐者",
+          faction: "infected",
+          counts: { model: 1, texture: 0, script: 0, voice: 0, total: 1 },
+        },
+      ],
+    };
+  },
+
+  async characterResources(args: {
+    id: string;
+    category?: string;
+    query?: string;
+    ext?: string;
+    refScript?: string;
+    page?: number;
+    pageSize?: number;
+  }): Promise<CharacterPage> {
+    await delay(40);
+    const dir = "D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2";
+    const all: CharacterResource[] = [
+      {
+        path: "models/survivors/survivor_coach.mdl",
+        name: "survivor_coach.mdl",
+        ext: "mdl",
+        category: "model" as const,
+        sourceKind: "vpk" as const,
+        sourceLabel: "pak01 · left4dead2",
+        sourcePath: `${dir}\\left4dead2\\pak01_dir.vpk`,
+        refs: [],
+      },
+      {
+        path: "materials/models/survivors/coach/coach_color.vmt",
+        name: "coach_color.vmt",
+        ext: "vmt",
+        category: "texture" as const,
+        sourceKind: "vpk" as const,
+        sourceLabel: "pak01 · left4dead2",
+        sourcePath: `${dir}\\left4dead2\\pak01_dir.vpk`,
+        refs: [],
+      },
+      {
+        path: "scripts/talker/coach.txt",
+        name: "coach.txt",
+        ext: "txt",
+        category: "script" as const,
+        sourceKind: "vpk" as const,
+        sourceLabel: "pak01 · left4dead2",
+        sourcePath: `${dir}\\left4dead2\\pak01_dir.vpk`,
+        refs: [],
+      },
+      {
+        path: "sound/player/survivor/voice/coach/alertgiveitem01.wav",
+        name: "alertgiveitem01.wav",
+        ext: "wav",
+        category: "voice" as const,
+        sourceKind: "loose" as const,
+        sourceLabel: "散装 · sound",
+        sourcePath: `${dir}\\left4dead2\\sound\\player\\survivor\\voice\\coach\\alertgiveitem01.wav`,
+        refs: ["scripts/game_sounds_coach.txt"],
+      },
+      {
+        path: "models/infected/boomer.mdl",
+        name: "boomer.mdl",
+        ext: "mdl",
+        category: "model" as const,
+        sourceKind: "vpk" as const,
+        sourceLabel: "pak01 · left4dead2",
+        sourcePath: `${dir}\\left4dead2\\pak01_dir.vpk`,
+        refs: [],
+      },
+    ].filter((r) => (args.id === "boomer" ? r.path.includes("boomer") : r.path.includes("coach")));
+    const cat = args.category ?? "all";
+    const ext = (args.ext ?? "all").toLowerCase();
+    const refScript = args.refScript ?? "all";
+    const needle = (args.query ?? "").trim().toLowerCase();
+    const base = all.filter(
+      (r) => (cat === "all" || r.category === cat) && (!needle || r.path.includes(needle)),
+    );
+    const extMap = new Map<string, number>();
+    for (const r of base) extMap.set(r.ext, (extMap.get(r.ext) ?? 0) + 1);
+    const exts = [...extMap.entries()]
+      .map(([e, count]) => ({ ext: e, count }))
+      .sort((a, b) => a.ext.localeCompare(b.ext));
+    const refMap = new Map<string, number>();
+    for (const r of base) {
+      if (!r.refs.length) refMap.set("", (refMap.get("") ?? 0) + 1);
+      for (const s of r.refs) refMap.set(s, (refMap.get(s) ?? 0) + 1);
+    }
+    const refScripts = [...refMap.entries()]
+      .map(([path, count]) => ({ path, count }))
+      .sort((a, b) => a.path.localeCompare(b.path));
+    const matched = base
+      .filter((r) => ext === "all" || r.ext === ext)
+      .filter((r) =>
+        refScript === "all"
+          ? true
+          : refScript === "__none__"
+            ? r.refs.length === 0
+            : r.refs.includes(refScript),
+      )
+      .sort((a, b) => a.ext.localeCompare(b.ext) || a.path.localeCompare(b.path));
+    const pageSize = args.pageSize ?? 60;
+    const page = Math.max(1, args.page ?? 1);
+    return {
+      id: args.id,
+      category: cat,
+      total: matched.length,
+      page,
+      pageSize,
+      exts,
+      refScripts,
+      items: matched.slice((page - 1) * pageSize, page * pageSize),
+    };
+  },
+
+  async characterRefContext(
+    resource: string,
+    script: string,
+  ): Promise<CharacterRefContext | null> {
+    await delay(40);
+    if (!script) return null;
+    const name = resource.split("/").pop()?.replace(/\.wav$/i, "") ?? "voice";
+    const label = name.charAt(0).toUpperCase() + name.slice(1);
+    const comment = "//That's some bullshit!";
+    return {
+      script,
+      sourceLabel: "pak01 · left4dead2",
+      resource,
+      entryName: `Coach_${label}`,
+      text: [
+        comment,
+        `"Coach_${label}"`,
+        "{",
+        '    "channel" "CHAN_VOICE"',
+        '    "volume" "0.65"',
+        '    "pitch" "PITCH_NORM"',
+        '    "soundlevel" "SNDLVL_90dB"',
+        `    "wave" "player\\survivor\\voice\\Coach\\${label}.wav"`,
+        "}",
+      ].join("\n"),
+      comment,
+      lineStart: 1,
+      lineEnd: 9,
+      note: null,
+    };
+  },
+
+  async gameFileRead(path: string, entry: string): Promise<VpkEntryView> {
+    await delay(80);
+    return {
+      path: entry,
+      bytes: 128,
+      crc: 0,
+      kind: "text",
+      text: `（浏览器演示模式）\n${path}`,
+      truncated: false,
+      kv: [],
+      json: null,
+      media: null,
+      note: null,
+    };
+  },
+
+  /** 工具箱「音效缓存」：浏览器演示模式不写磁盘，只返回一份示例结果 */
+  async soundCacheRebuild(dir: string): Promise<SoundCacheResult> {
+    await delay(80);
+    const clean = dir.replace(/[\\/]+$/, "");
+    const soundDir = /[\\/]sound$/i.test(clean) ? clean : `${clean}\\sound`;
+    return {
+      selectedDir: dir,
+      soundDir,
+      cachePath: `${soundDir}\\sound.cache`,
+      wavFiles: 12,
+      mp3Files: 0,
+      entries: 12,
+      bytes: 2048,
+      generatedExtras: 0,
+      skipped: [],
+    };
+  },
+
+  async soundCacheAnalyze(dir: string): Promise<SoundCacheAnalysis> {
+    await delay(120);
+    const clean = dir.replace(/[\\/]+$/, "");
+    const soundDir = /[\\/]sound$/i.test(clean) ? clean : `${clean}\\sound`;
+    const entries = [
+      {
+        index: 0,
+        path: "sound\\ambient\\alarms\\alarm1.wav",
+        fileSize: 24044,
+        flags: 0x2b1114c1,
+        formatLabel: "PCM 16-bit 单声道 · 44100 Hz",
+        sampleRate: 44100,
+        channels: 1,
+        bits: 16,
+        isMp3: false,
+        hasExtra: false,
+        dataOffset: 44,
+        dataSize: 24000,
+        loopStart: -1,
+        frames: 12000,
+        duration: 0.272,
+        extraSize: 0,
+        phonemeCount: 0,
+        emphasisCount: 0,
+        voiceDuck: false,
+        extraValid: true,
+      },
+      {
+        index: 1,
+        path: "sound\\player\\survivor\\voice\\mechanic\\worldc1m1b125.wav",
+        fileSize: 54912,
+        flags: 0x158894c1,
+        formatLabel: "PCM 16-bit 单声道 · 22050 Hz",
+        sampleRate: 22050,
+        channels: 1,
+        bits: 16,
+        isMp3: false,
+        hasExtra: true,
+        dataOffset: 44,
+        dataSize: 54848,
+        loopStart: -1,
+        frames: 27424,
+        duration: 1.244,
+        extraSize: 76,
+        phonemeCount: 7,
+        emphasisCount: 0,
+        voiceDuck: false,
+        extraValid: true,
+      },
+      {
+        index: 2,
+        path: "sound\\common\\mail.mp3",
+        fileSize: 50200,
+        flags: 0xac400002,
+        formatLabel: "MP3 · 44100 Hz",
+        sampleRate: 44100,
+        channels: 0,
+        bits: 0,
+        isMp3: true,
+        hasExtra: false,
+        dataOffset: 0,
+        dataSize: 50200,
+        loopStart: 0,
+        frames: 0,
+        duration: 0,
+        extraSize: 0,
+        phonemeCount: 0,
+        emphasisCount: 0,
+        voiceDuck: false,
+        extraValid: true,
+      },
+    ];
+    return {
+      cachePath: `${soundDir}\\sound.cache`,
+      cacheSize: 2048,
+      modifiedMs: Date.now() - 3600_000,
+      header: [2, 3, 0],
+      entryCount: entries.length,
+      wavCount: 2,
+      mp3Count: 1,
+      otherCount: 0,
+      extraCount: 1,
+      totalPhonemes: 7,
+      totalEmphasis: 0,
+      totalDuration: 1.516,
+      extraBytes: 76,
+      formats: [
+        { label: "PCM 16-bit 单声道 · 44100 Hz", count: 1 },
+        { label: "PCM 16-bit 单声道 · 22050 Hz", count: 1 },
+        { label: "MP3 · 44100 Hz", count: 1 },
+      ],
+      entries,
+    };
+  },
+
+  async soundCacheEntryExtra(_dir: string, index: number): Promise<SoundCacheEntryExtra> {
+    await delay(60);
+    const phonemes = [
+      { code: 0x67, ipa: "g", start: 0.0, end: 0.08 },
+      { code: 0x26a, ipa: "ɪ", start: 0.08, end: 0.144 },
+      { code: 0x74, ipa: "t", start: 0.144, end: 0.16 },
+      { code: 0x279, ipa: "ɹ", start: 0.16, end: 0.272 },
+      { code: 0x25b, ipa: "ɛ", start: 0.272, end: 0.432 },
+      { code: 0x64, ipa: "d", start: 0.432, end: 0.464 },
+      { code: 0x69, ipa: "i", start: 0.464, end: 0.512 },
+    ];
+    return {
+      index,
+      path: "sound\\player\\survivor\\voice\\mechanic\\worldc1m1b125.wav",
+      hasExtra: true,
+      extraSize: 76,
+      extraHex: "01 07 00 67 00 00 00 00 00 00 a3 3d ...",
+      phonemes,
+      emphasis: [],
+      voiceDuck: false,
+      valid: true,
+    };
+  },
+
+  /** 工具箱「原版路径」：演示几条带 VPK / 散装 / 多来源覆盖的路径 */
+  async vanillaPaths(args: {
+    query?: string;
+    coverage?: "all" | "multi" | "single";
+    source?: "all" | "vpk" | "loose";
+    sort?: "path" | "sources";
+    page?: number;
+    pageSize?: number;
+  }): Promise<VanillaPage> {
+    await delay(60);
+    const dir = "D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2";
+    const entries: VanillaEntry[] = [
+      {
+        path: "sound/weapons/katana/katana_swing_miss1.wav",
+        sources: [
+          {
+            kind: "loose",
+            root: "left4dead2",
+            label: "散装 · sound",
+            path: `${dir}\\left4dead2\\sound\\weapons\\katana\\katana_swing_miss1.wav`,
+            effective: true,
+          },
+        ],
+      },
+      {
+        path: "materials/models/weapons/v_models/v_rifle/v_rifle.vmt",
+        sources: [
+          {
+            kind: "vpk",
+            root: "update",
+            label: "pak01 · update",
+            path: `${dir}\\update\\pak01_dir.vpk`,
+            effective: true,
+          },
+          {
+            kind: "vpk",
+            root: "left4dead2_dlc3",
+            label: "pak01 · left4dead2_dlc3",
+            path: `${dir}\\left4dead2_dlc3\\pak01_dir.vpk`,
+            effective: false,
+          },
+          {
+            kind: "vpk",
+            root: "left4dead2",
+            label: "pak01 · left4dead2",
+            path: `${dir}\\left4dead2\\pak01_dir.vpk`,
+            effective: false,
+          },
+        ],
+      },
+      {
+        path: "sound/ui/click.wav",
+        sources: [
+          {
+            kind: "vpk",
+            root: "left4dead2",
+            label: "pak01 · left4dead2",
+            path: `${dir}\\left4dead2\\pak01_dir.vpk`,
+            effective: true,
+          },
+        ],
+      },
+      {
+        path: "materials/models/dlc_skin.vmt",
+        sources: [
+          {
+            kind: "loose",
+            root: "left4dead2_dlc1",
+            label: "散装 · left4dead2_dlc1 · materials",
+            path: `${dir}\\left4dead2_dlc1\\left4dead2\\materials\\models\\dlc_skin.vmt`,
+            effective: true,
+          },
+          {
+            kind: "vpk",
+            root: "left4dead2",
+            label: "pak01 · left4dead2",
+            path: `${dir}\\left4dead2\\pak01_dir.vpk`,
+            effective: false,
+          },
+        ],
+      },
+      {
+        path: "cfg/autoexec.cfg",
+        sources: [
+          {
+            kind: "loose",
+            root: "left4dead2",
+            label: "散装 · cfg",
+            path: `${dir}\\left4dead2\\cfg\\autoexec.cfg`,
+            effective: true,
+          },
+        ],
+      },
+    ];
+    const needle = (args.query ?? "").trim().replace(/\\/g, "/").toLowerCase();
+    const coverage = args.coverage ?? "all";
+    const source = args.source ?? "all";
+    let matched = entries.filter((e) => {
+      if (needle && !e.path.includes(needle)) return false;
+      if (coverage === "multi" && e.sources.length <= 1) return false;
+      if (coverage === "single" && e.sources.length !== 1) return false;
+      const top = e.sources[0];
+      if (source === "vpk") return top?.kind === "vpk";
+      if (source === "loose") return top?.kind === "loose";
+      return true;
+    });
+    if (args.sort === "sources") {
+      matched = [...matched].sort(
+        (a, b) => b.sources.length - a.sources.length || a.path.localeCompare(b.path),
+      );
+    }
+    const pageSize = args.pageSize ?? 50;
+    const pages = Math.max(1, Math.ceil(matched.length / pageSize));
+    const page = Math.min(Math.max(1, args.page ?? 1), pages);
+    const vpkSources = entries.reduce(
+      (n, e) => n + e.sources.filter((s) => s.kind === "vpk").length,
+      0,
+    );
+    const looseSources = entries.reduce(
+      (n, e) => n + e.sources.filter((s) => s.kind === "loose").length,
+      0,
+    );
+    return {
+      gameDir: dir,
+      totalPaths: entries.length,
+      multiPaths: entries.filter((e) => e.sources.length > 1).length,
+      vpkPaths: entries.filter((e) => e.sources.some((s) => s.kind === "vpk")).length,
+      loosePaths: entries.filter((e) => e.sources.some((s) => s.kind === "loose")).length,
+      vpkSources,
+      looseSources,
+      totalMatched: matched.length,
+      page,
+      pageSize,
+      entries: matched.slice((page - 1) * pageSize, page * pageSize),
+    };
   },
 };

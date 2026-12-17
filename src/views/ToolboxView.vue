@@ -19,6 +19,9 @@ import { TOOLBOX_TABS } from "@/nav";
 import ServerBlockDialog from "@/components/ServerBlockDialog.vue";
 import SlideThumb from "@/components/SlideThumb.vue";
 import SteamIdTool from "@/components/SteamIdTool.vue";
+import VanillaPathsTool from "@/components/VanillaPathsTool.vue";
+import CharacterResourcesTool from "@/components/CharacterResourcesTool.vue";
+import SoundCacheTool from "@/components/SoundCacheTool.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
 import VpkPackDialog from "@/components/VpkPackDialog.vue";
 import VtfInlinePreview from "@/components/VtfInlinePreview.vue";
@@ -52,10 +55,18 @@ const props = defineProps<{
   /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
   active?: boolean;
   /** 启动落点指定的子页签（设置页「启动后默认打开 → 工具箱 · xxx」） */
-  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers";
+  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache";
 }>();
 
-type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers";
+type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache";
+
+/** 被「实验性功能」开关控制的两页；关掉时既不显示页签，也不让启动落点落进去 */
+const EXPERIMENTAL_TABS: Tab[] = ["vanilla", "characters"];
+const isExperimental = (key: Tab) => EXPERIMENTAL_TABS.includes(key);
+
+/** 实验性功能是否开启。缺字段（老配置）按开处理，和后端默认 true 一致 */
+const experimentalOn = computed(() => settings.value?.experimentalFeatures !== false);
+
 const tab = ref<Tab>("spray");
 
 /** 「VTF 解析」当前要看的贴图（磁盘文件或 VPK 内条目，null 表示还没导入） */
@@ -64,7 +75,7 @@ const vtfSource = ref<VtfSource | null>(null);
 const TABS: {
   key: Tab;
   label: string;
-  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers";
+  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers" | "user" | "audio";
   hint: string;
 }[] = [
   { key: "spray", label: "喷漆制作", icon: "spray", hint: "图片 → VTF + VMT → VPK" },
@@ -73,13 +84,32 @@ const TABS: {
   { key: "crosshair", label: "自定义准星", icon: "crosshair", hint: "调颜色粗细，导出控制台代码" },
   { key: "steamid", label: "SteamID", icon: "steamid", hint: "任意格式的 SteamID 互转" },
   { key: "servers", label: "服务器", icon: "servers", hint: "搜索、查询、直连" },
+  { key: "vanilla", label: "游戏路径", icon: "layers", hint: "官方 VPK / 散装路径与相互覆盖来源" },
+  { key: "characters", label: "人物资源", icon: "user", hint: "按人物查看模型、贴图、脚本与语音" },
+  { key: "soundcache", label: "音效缓存", icon: "audio", hint: "按目录里的 wav / mp3 重建 sound.cache" },
 ];
+
+/** 实际展示的页签：实验性功能关掉时隐藏「游戏路径」「人物资源」 */
+const visibleTabs = computed(() =>
+  experimentalOn.value ? TABS : TABS.filter((t) => !isExperimental(t.key)),
+);
+
+// 实验性功能关掉、当前却停在隐藏页上时，退回第一个可见页签，别让界面停在一张不存在的页上
+watch(experimentalOn, (on) => {
+  if (!on && isExperimental(tab.value)) tab.value = visibleTabs.value[0].key;
+});
 
 // 启动落点指定了子页签就先落那儿（只跟一次，之后用户自己点页签说了算）
 watch(
   () => props.startTab,
   (next) => {
-    if (next) tab.value = next;
+    if (!next) return;
+    // 启动页配置里若指向被隐藏的实验页，落回第一个可见页签
+    if (!experimentalOn.value && isExperimental(next)) {
+      tab.value = visibleTabs.value[0].key;
+      return;
+    }
+    tab.value = next;
   },
   { immediate: true },
 );
@@ -94,7 +124,11 @@ onMounted(async () => {
   // 省得每次截图都要点系统文件对话框。
   const params = new URLSearchParams(window.location.search);
   const preset = params.get("tab");
-  if (preset && (TOOLBOX_TABS as readonly string[]).includes(preset)) {
+  if (
+    preset &&
+    (TOOLBOX_TABS as readonly string[]).includes(preset) &&
+    (experimentalOn.value || !isExperimental(preset as Tab))
+  ) {
     tab.value = preset as Tab;
   }
   const presetVpk = params.get("vpk");
@@ -2383,7 +2417,7 @@ async function openVpk() {
   await loadVpk(picked);
 }
 
-async function loadVpk(path: string) {
+async function loadVpk(path: string): Promise<boolean> {
   vpkBusy.value = "open";
   try {
     vpk.value = await api.vpkSummary(path);
@@ -2395,11 +2429,52 @@ async function loadVpk(path: string) {
     treeScroll.value = 0;
     closeEntry();
     // 默认全部收起：几千个文件的包全展开会卡，先给个概览
+    return true;
   } catch (err) {
     toast.error(toMessage(err));
+    return false;
   } finally {
     vpkBusy.value = "";
   }
+}
+
+/**
+ * 「原版路径」页点 VPK 来源的定位按钮：切到 VPK 页签、打开那个包、
+ * 展开到目标文件并选中预览。
+ *
+ * 结构树默认全部收起，不把上级目录逐级展开的话，树里根本看不到这一行。
+ */
+async function openVpkEntry(payload: { vpk: string; entry: string }) {
+  tab.value = "vpk";
+  await nextTick();
+  if (!(await loadVpk(payload.vpk))) return;
+  const root = vpk.value?.root;
+  if (!root) return;
+  const want = payload.entry.replace(/\\/g, "/").toLowerCase();
+  const findFile = (node: VpkTreeNode): VpkTreeNode | null => {
+    if (node.kind === "file") return node.path.toLowerCase() === want ? node : null;
+    for (const child of node.children) {
+      const hit = findFile(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const found = findFile(root);
+  if (!found) {
+    toast.info(`这个 VPK 里没有 ${payload.entry}，可能被更高优先级的来源盖掉了`);
+    return;
+  }
+  // 目录节点的 path 就是各级前缀（materials / materials/vgui），逐级展开
+  const parts = found.path.split("/");
+  const open: Record<string, boolean> = { ...expanded.value };
+  for (let i = 1; i < parts.length; i += 1) open[parts.slice(0, i).join("/")] = true;
+  expanded.value = open;
+  await nextTick();
+  const row = [
+    ...(vpkCardEl.value?.querySelectorAll<HTMLElement>(".tree-row") ?? []),
+  ].find((el) => el.dataset.path === found.path);
+  row?.scrollIntoView({ block: "center" });
+  void openEntry(found);
 }
 
 async function extractVpk() {
@@ -3917,8 +3992,10 @@ function copyXhairAutoexec() {
     class="view"
     :class="{
       'view-fit': tab === 'servers',
-      'view-fill': tab === 'vpk',
+      'view-fill': tab === 'vpk' || tab === 'soundcache',
       'view-vtf': tab === 'vtf',
+      'view-vanilla': tab === 'vanilla',
+      'view-characters': tab === 'characters',
     }"
   >
     <header class="head">
@@ -3931,7 +4008,7 @@ function copyXhairAutoexec() {
     <div class="tabs" role="tablist">
       <SlideThumb />
       <button
-        v-for="item in TABS"
+        v-for="item in visibleTabs"
         :key="item.key"
         class="tab"
         :class="{ active: tab === item.key }"
@@ -4853,6 +4930,7 @@ function copyXhairAutoexec() {
                   active: activePath === row.node.path,
                 }"
                 :style="{ paddingLeft: `${8 + row.depth * 14}px` }"
+                :data-path="row.node.path"
                 :title="row.node.kind === 'file' ? '点击查看内容' : ''"
                 @click="openEntry(row.node)"
                 @contextmenu.prevent="onTreeMenu(row.node, $event)"
@@ -5185,6 +5263,21 @@ function copyXhairAutoexec() {
     <!-- ================= SteamID 转换 ================= -->
     <div v-else-if="tab === 'steamid'" class="pane">
       <SteamIdTool />
+    </div>
+
+    <!-- ================= 游戏路径 ================= -->
+    <div v-else-if="tab === 'vanilla'" class="pane pane-vanilla">
+      <VanillaPathsTool @open-vpk="openVpkEntry" />
+    </div>
+
+    <!-- ================= 人物资源 ================= -->
+    <div v-else-if="tab === 'characters'" class="pane pane-characters">
+      <CharacterResourcesTool @open-vpk="openVpkEntry" />
+    </div>
+
+    <!-- ================= 音效缓存 ================= -->
+    <div v-else-if="tab === 'soundcache'" class="pane pane-soundcache">
+      <SoundCacheTool />
     </div>
 
     <div v-else class="pane pane-server">
@@ -5585,6 +5678,10 @@ function copyXhairAutoexec() {
   overflow-y: auto;
 }
 
+/*
+ * 铺满型子页统一不画外层滚动条 —— 见文件末尾 .view 系列那条公共规则。
+ */
+
 /* 除列表块以外都按自身高度占位，窗口变矮时宁可裁列表也不挤压工具栏 */
 .view-fit > :not(.pane-server) {
   flex-shrink: 0;
@@ -5604,8 +5701,22 @@ function copyXhairAutoexec() {
   flex-direction: column;
 }
 
+/*
+ * 服务器主卡铺到页面底部，通用 .card 的 --shadow-md（0 10px 26px 大扩散）
+ * 会在左右下角被窗口边缘裁成一团扇形灰影。这里降一档到 --shadow-sm，
+ * 卡片层次还在，但底部不再露出被切开的投影。要压过皮肤里的 [data-skin] #app .card。
+ */
+.pane-server > .card {
+  box-shadow: var(--shadow-sm) !important;
+}
+
 .pane-server .panel > :not(.server-table) {
   flex-shrink: 0;
+}
+
+/* 音效缓存页：主卡同样铺到底，阴影降一档，避免被窗口下缘裁出扇形灰影 */
+.pane-soundcache > .card {
+  box-shadow: var(--shadow-sm) !important;
 }
 
 .head {
@@ -6085,6 +6196,62 @@ function copyXhairAutoexec() {
 }
 
 .view-vtf > .pane-vtf > :deep(.vtf-pane) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/*
+ * VTF 页顶部工具条和空态卡上下紧挨，通用 .card 的 --shadow-md（0 10px 26px 大扩散）
+ * 会在两卡 14px 缝隙里叠成一条灰带，右缘还会被 .view 的滚动口裁出硬边。
+ * 和 VPK 右栏两张卡一样降一档，只压这一层的直属卡片，不影响 .vtf-grid 里面的内容卡。
+ */
+.view-vtf > .pane-vtf > :deep(.vtf-pane > .card) {
+  box-shadow: var(--shadow-sm) !important;
+}
+
+/*
+ * 原版路径页：和 VPK / 服务器页一样整页不滚，滚动交给来源列表；
+ * 列表很长，工具栏和分页条得一直留在视野里。
+ */
+.view.view-vanilla {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.view-vanilla > :not(.pane-vanilla) {
+  flex-shrink: 0;
+}
+
+.view-vanilla > .pane-vanilla {
+  flex: 1 1 auto;
+  min-height: 460px;
+  display: flex;
+}
+
+.view-vanilla > .pane-vanilla > :deep(.vp) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* 人物资源页：同「游戏路径」页，整页不滚，滚动交给资源列表与预览 */
+.view.view-characters {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.view-characters > :not(.pane-characters) {
+  flex-shrink: 0;
+}
+
+.view-characters > .pane-characters {
+  flex: 1 1 auto;
+  min-height: 460px;
+  display: flex;
+}
+
+.view-characters > .pane-characters > :deep(.cr) {
   flex: 1 1 auto;
   min-height: 0;
 }
@@ -7957,5 +8124,30 @@ function copyXhairAutoexec() {
   word-break: break-all;
   color: var(--text);
   user-select: all;
+}
+
+/*
+ * 铺满型子页（服务器 / VPK / VTF / 游戏路径 / 人物资源）统一不画外层滚动条。
+ *
+ * 切页有整页 scale 动画，动画头几帧 subpixel 舍入会让内容临时比容器高 1~4px，
+ * overflow-y:auto 会为此弹出一条纵向滚动条、动画结束又收回，一进一出抢走/放回
+ * 十来像素宽度，整页就明显跳一下。这几页都是「整页铺满、滚动交给内部列表/树/
+ * 预览」的设计，外层那条滚动条本就不该出现。不画它后宽度全程恒定；overflow-y
+ * 仍是 auto，窗口很矮时照样能用滚轮滚到被裁内容，只是没有那条会闪的竖条。
+ * 雾璃皮肤把 .view 的 scrollbar-gutter 覆盖成 auto，这里不依赖 gutter，两种皮肤一致。
+ */
+.view.view-fit,
+.view.view-fill,
+.view.view-vtf,
+.view.view-vanilla,
+.view.view-characters {
+  scrollbar-width: none;
+}
+.view.view-fit::-webkit-scrollbar,
+.view.view-fill::-webkit-scrollbar,
+.view.view-vtf::-webkit-scrollbar,
+.view.view-vanilla::-webkit-scrollbar,
+.view.view-characters::-webkit-scrollbar {
+  display: none;
 }
 </style>

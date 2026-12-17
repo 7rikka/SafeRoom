@@ -70,6 +70,10 @@ import type {
   ServerInfo,
   ServerBlockRule,
   Settings,
+  SoundCacheAnalysis,
+  SoundCacheEntryExtra,
+  SoundCacheProgress,
+  SoundCacheResult,
   RequestMode,
   SprayResult,
   SprayPlan,
@@ -88,6 +92,10 @@ import type {
   WorkshopLookup,
   PageMotionEffect,
   PageMotionEase,
+  VanillaPage,
+  CharacterCatalog,
+  CharacterPage,
+  CharacterRefContext,
 } from "./types";
 
 /**
@@ -558,6 +566,22 @@ export async function onImportVerify(
 }
 
 /**
+ * 订阅「重建 sound.cache」的进度：每处理一个文件推一次（后端按约 40ms 节流），
+ * `current` 是当前处理的缓存键（如 `sound\player\...\x.wav`）。
+ * 返回取消订阅函数。
+ */
+export async function onSoundCacheProgress(
+  handler: (progress: SoundCacheProgress) => void,
+): Promise<() => void> {
+  if (!IS_TAURI) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<SoundCacheProgress>("sound_cache://progress", (event) => {
+    handler(event.payload);
+  });
+  return unlisten;
+}
+
+/**
  * 订阅「真正入库」的进度：复制 / 移动时按字节推，界面拿来画进度条。
  * 返回取消订阅函数。
  */
@@ -715,7 +739,7 @@ export const api = {
   settings: () =>
     call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),
 
-  /** 界面偏好：标签语言 / 标签来源 / 正文语言 / 服务器区域 / 服务器筛选 / 分页大小 / 启动页 */
+  /** 界面偏好：标签语言 / 标签来源 / 正文语言 / 服务器区域 / 服务器筛选 / 分页大小 / 启动页 / 实验性功能 */
   setUiPrefs: (payload: {
     tagLang?: "zh" | "en";
     tagSource?: "workshop" | "content";
@@ -725,6 +749,7 @@ export const api = {
     serverPageSize?: number;
     startView?: string;
     bulkConfirmThreshold?: number;
+    experimentalFeatures?: boolean;
   }) =>
     call<Settings>(
       "settings_set_ui",
@@ -737,6 +762,7 @@ export const api = {
         serverPageSize: payload.serverPageSize ?? null,
         startView: payload.startView ?? null,
         bulkConfirmThreshold: payload.bulkConfirmThreshold ?? null,
+        experimentalFeatures: payload.experimentalFeatures ?? null,
       },
       () => mockApi.setUiPrefs(payload),
     ),
@@ -992,6 +1018,97 @@ export const api = {
     call<void>("game_addons_open", undefined, () => mockApi.openGameAddons()),
 
   openPath: (path: string) => call<void>("path_open", { path }, () => mockApi.openPath()),
+
+  /** 工具箱「人物资源」：按人物归档的官方资源目录（模型 / 贴图 / 脚本 / 语音数量） */
+  characterCatalog: () =>
+    call<CharacterCatalog>("character_catalog", undefined, () => mockApi.characterCatalog()),
+
+  /** 某个人物名下的资源列表（分类 / 关键字 / 分页在后端做） */
+  characterResources: (args: {
+    id: string;
+    category?: string;
+    query?: string;
+    ext?: string;
+    refScript?: string;
+    page?: number;
+    pageSize?: number;
+  }) =>
+    call<CharacterPage>(
+      "character_resources",
+      {
+        id: args.id,
+        category: args.category ?? null,
+        query: args.query ?? null,
+        ext: args.ext ?? null,
+        refScript: args.refScript ?? null,
+        page: args.page ?? null,
+        pageSize: args.pageSize ?? null,
+      },
+      () => mockApi.characterResources(args),
+    ),
+
+  /** 取某条语音在引用脚本里的原文片段（含上方 // 注释） */
+  characterRefContext: (resource: string, script: string) =>
+    call<CharacterRefContext | null>(
+      "character_ref_context",
+      { resource, script },
+      () => mockApi.characterRefContext(resource, script),
+    ),
+
+  /** 读游戏目录里的散装文件（人物资源预览用），返回结构和 VPK 条目一致 */
+  gameFileRead: (path: string, entry: string) =>
+    call<VpkEntryView>("game_file_read", { path, entry }, () => mockApi.gameFileRead(path, entry)),
+
+  /**
+   * 工具箱「游戏路径」：官方 VPK / 散装路径索引，带全部来源与生效标记。
+   *
+   * 索引在应用启动时按游戏目录建好并缓存，这里只读；过滤 / 排序 / 分页都在
+   * 后端做（路径总数八万条，不可能整包发给前端）。
+   */
+  vanillaPaths: (args: {
+    query?: string;
+    coverage?: "all" | "multi" | "single";
+    source?: "all" | "vpk" | "loose";
+    sort?: "path" | "sources";
+    page?: number;
+    pageSize?: number;
+  }) =>
+    call<VanillaPage>(
+      "vanilla_paths",
+      {
+        query: args.query ?? null,
+        coverage: args.coverage ?? null,
+        source: args.source ?? null,
+        sort: args.sort ?? null,
+        page: args.page ?? null,
+        pageSize: args.pageSize ?? null,
+      },
+      () => mockApi.vanillaPaths(args),
+    ),
+
+  /** 工具箱「音效缓存」：扫描指定目录里的 wav / mp3，重建 sound.cache */
+  soundCacheRebuild: (dir: string) =>
+    call<SoundCacheResult>(
+      "sound_cache_rebuild",
+      { dir },
+      () => mockApi.soundCacheRebuild(dir),
+    ),
+
+  /** 工具箱「音效缓存」：解码并分析目录里的 sound.cache */
+  soundCacheAnalyze: (dir: string) =>
+    call<SoundCacheAnalysis>(
+      "sound_cache_analyze",
+      { dir },
+      () => mockApi.soundCacheAnalyze(dir),
+    ),
+
+  /** 工具箱「音效缓存」：解码 sound.cache 指定序号条目的口型附加数据 */
+  soundCacheEntryExtra: (dir: string, index: number) =>
+    call<SoundCacheEntryExtra>(
+      "sound_cache_entry_extra",
+      { dir, index },
+      () => mockApi.soundCacheEntryExtra(dir, index),
+    ),
 
   /** 在资源管理器里定位文件（选中它）；文件不在时后端会退回父目录，返回 false */
   revealPath: (path: string) =>

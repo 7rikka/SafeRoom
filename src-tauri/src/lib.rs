@@ -1,5 +1,6 @@
 mod authors;
 mod cdn_ip;
+mod characters;
 mod commands;
 mod config_bundle;
 mod conflict_job;
@@ -551,6 +552,14 @@ pub fn run_with(initial: Option<String>) {
             commands::mod_detail,
             commands::mod_qc,
             commands::mods_qc,
+            commands::vanilla_paths,
+            commands::sound_cache_rebuild,
+            commands::sound_cache_analyze,
+            commands::sound_cache_entry_extra,
+            commands::character_catalog,
+            commands::character_resources,
+            commands::character_ref_context,
+            commands::game_file_read,
             commands::mod_analyze,
             commands::mod_rename,
             commands::mods_reorder,

@@ -218,10 +218,11 @@ pub const DEFAULT_START_VIEW: &str = "home";
 
 /// 启动页的可选值，同时也是命令层的白名单（认不出来的值一律回退首页）。
 ///
-/// 工具箱拆成五个子页签：落点是「工具箱 · 服务器」时直接进去看服务器，
+/// 工具箱拆成各子页签：落点是「工具箱 · 服务器」时直接进去看服务器，
 /// 而不是先打开工具箱再让人自己点一下。设成「设置」没意义，所以不列。
 /// 留着裸 `toolbox` 是为了兼容已经存过这个值的老配置。
-pub const START_VIEWS: [&str; 10] = [
+/// 必须和前端 `src/nav.ts` 的 `START_VIEW_OPTIONS` 一一对应。
+pub const START_VIEWS: [&str; 14] = [
     "home",
     "library",
     "workshop",
@@ -231,7 +232,11 @@ pub const START_VIEWS: [&str; 10] = [
     "toolbox:vpk",
     "toolbox:vtf",
     "toolbox:crosshair",
+    "toolbox:steamid",
     "toolbox:servers",
+    "toolbox:vanilla",
+    "toolbox:characters",
+    "toolbox:soundcache",
 ];
 
 /// 服务器页的筛选条件。
@@ -287,11 +292,13 @@ impl ServerFilters {
 
 /// 封面填充方式：工坊 / MOD 卡片 / 表格行 / 详情抽屉各一份。
 ///
-/// 四个位置用同一套取值，但默认值不一样 —— 各自维持改动前的手感：
-/// - 工坊：`auto`（方图自动整张显示 + 模糊垫底，非方图裁切）
-/// - MOD 卡片：`auto`（= contain，16:9 格子里整张露出）
-/// - 表格行：`auto`（= cover，34×34 的小方框里裁切）
-/// - 详情抽屉：`auto`（= cover，16:9 大图裁切填满）
+/// 四个位置用同一套取值（`cover` / `contain`），但默认值不一样 —— 各自沿用原本的手感：
+/// - 工坊：`cover`（裁切填满）
+/// - MOD 卡片：`contain`（16:9 格子里整张露出）
+/// - 表格行：`cover`（34×34 的小方框里裁切）
+/// - 详情抽屉：`cover`（16:9 大图裁切填满）
+///
+/// 旧配置里的 `auto` 没有白名单里了，读出来按各位置的默认值迁移。
 ///
 /// 抽成结构体而不是四个顶层字段，理由和 [`ServerFilters`] 一样：一套设置整体存整体取。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,31 +317,31 @@ pub struct CoverFit {
 impl Default for CoverFit {
     fn default() -> Self {
         Self {
-            workshop: COVER_FIT_AUTO.to_string(),
-            card: COVER_FIT_AUTO.to_string(),
-            row: COVER_FIT_AUTO.to_string(),
-            detail: COVER_FIT_AUTO.to_string(),
+            workshop: COVER_FIT_COVER.to_string(),
+            card: COVER_FIT_CONTAIN.to_string(),
+            row: COVER_FIT_COVER.to_string(),
+            detail: COVER_FIT_COVER.to_string(),
         }
     }
 }
 
 impl CoverFit {
-    /// 白名单洗涤：手改错的、旧版本没有的值一律回到 `auto`（也就是各处的默认观感），
+    /// 白名单洗涤：手改错的、旧版本没有的值（包括旧版的 `auto`）一律回到该位置的默认值，
     /// 绝不会因为一个拼错的字符串让封面变成拉变形。
     pub fn cleaned(self) -> Self {
-        fn pick(value: &str) -> String {
+        fn pick(value: &str, fallback: &str) -> String {
             let value = value.trim().to_ascii_lowercase();
             if COVER_FITS.contains(&value.as_str()) {
                 value
             } else {
-                COVER_FIT_AUTO.to_string()
+                fallback.to_string()
             }
         }
         Self {
-            workshop: pick(&self.workshop),
-            card: pick(&self.card),
-            row: pick(&self.row),
-            detail: pick(&self.detail),
+            workshop: pick(&self.workshop, COVER_FIT_COVER),
+            card: pick(&self.card, COVER_FIT_CONTAIN),
+            row: pick(&self.row, COVER_FIT_COVER),
+            detail: pick(&self.detail, COVER_FIT_COVER),
         }
     }
 }
@@ -510,6 +517,13 @@ pub struct Settings {
     /// 纯诊断开关：它自己每 250ms 才结算一次，开销可以忽略；但会跟着截图、
     /// 录屏一起被拍进去，平时没必要一直挂着，所以默认关。
     pub show_fps: bool,
+    /// 实验性功能：控制工具箱里「游戏路径」「人物资源」两页是否显示。
+    ///
+    /// 这两页要扫描整个官方游戏目录建索引，结果体量大、还在迭代，收在一个总开关
+    /// 后面：关掉后页签直接不出现，游戏路径 / 人物资源的索引也不会被触发。默认开，
+    /// 老配置缺这个字段时也按开处理，升级后页面不会突然消失。
+    #[serde(default = "default_true")]
+    pub experimental_features: bool,
     /// 切页动画效果：`parallax` / `rise` / `scale` / `blur` / `wipe`
     ///
     /// 存 String 不存 enum：枚举反序列化失败会让整份配置落回默认，
@@ -624,6 +638,7 @@ impl Default for Settings {
             favorite_servers: Vec::new(),
             debug_mode: false,
             show_fps: false,
+            experimental_features: true,
             page_motion: DEFAULT_PAGE_MOTION.to_string(),
             page_motion_ms: DEFAULT_PAGE_MOTION_MS,
             page_motion_ease: DEFAULT_PAGE_MOTION_EASE.to_string(),
@@ -692,14 +707,13 @@ pub const CLOSE_BEHAVIOR_QUIT: &str = "quit";
 /// 关闭行为的白名单，认不出来的值一律当「收进托盘」。
 pub const CLOSE_BEHAVIORS: [&str; 2] = [CLOSE_BEHAVIOR_TRAY, CLOSE_BEHAVIOR_QUIT];
 
-/// 封面填充方式：用各组件自己的默认规则（工坊方图整张、卡片 contain、表格 cover…）。
-pub const COVER_FIT_AUTO: &str = "auto";
 /// 封面填充方式：裁切填满格子，可能切掉图片边缘。
+/// （旧版本还有一个 `auto`，现在已不在白名单里，读到时按各位置默认值迁移。）
 pub const COVER_FIT_COVER: &str = "cover";
-/// 封面填充方式：整张显示，比例不合就在格子里留底色。
+/// 封面填充方式：整张显示；工坊封面垫同图模糊底图，其它位置留底色。
 pub const COVER_FIT_CONTAIN: &str = "contain";
-/// 封面填充方式的白名单，认不出来一律回落 `auto`。
-pub const COVER_FITS: [&str; 3] = [COVER_FIT_AUTO, COVER_FIT_COVER, COVER_FIT_CONTAIN];
+/// 封面填充方式的白名单，认不出来一律回落该位置的默认值。
+pub const COVER_FITS: [&str; 2] = [COVER_FIT_COVER, COVER_FIT_CONTAIN];
 /// 封面填充方式作用的四个位置，和 [`CoverFit`] 的字段一一对应。
 pub const COVER_FIT_SLOTS: [&str; 4] = ["workshop", "card", "row", "detail"];
 
@@ -1273,7 +1287,7 @@ mod settings_tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    /// 封面填充方式：白名单外的值（手改错、拼错的枚举）一律回落 auto，
+    /// 封面填充方式：白名单外的值（手改错、拼错的枚举、旧版的 auto）一律回落该位置的默认值，
     /// 合法的值去掉大小写和空白后保留。
     #[test]
     fn cover_fit_is_whitelisted() {
@@ -1282,30 +1296,39 @@ mod settings_tests {
                 workshop: " CONTAIN ".into(),
                 card: "cover".into(),
                 row: "stretch".into(),
-                detail: String::new(),
+                detail: "auto".into(),
             },
             ..Default::default()
         };
         settings.sanitize();
         assert_eq!(settings.cover_fit.workshop, "contain");
         assert_eq!(settings.cover_fit.card, "cover");
-        assert_eq!(settings.cover_fit.row, "auto", "认不出来的值不该留在配置里");
-        assert_eq!(settings.cover_fit.detail, "auto");
+        assert_eq!(settings.cover_fit.row, "cover", "认不出来的值不该留在配置里");
+        assert_eq!(settings.cover_fit.detail, "cover", "旧版的 auto 按位置默认值迁移");
     }
 
-    /// 老配置里没有 coverFit：读出来必须全 auto（= 各处原本的观感），
-    /// 只改了一项时其余三项也得保持 auto，不能被整块覆盖掉。
+    /// 老配置里没有 coverFit（或还是旧版的 auto）：读出来必须是各位置的新默认值
+    /// （工坊 cover、卡片 contain、表格行 cover、详情抽屉 cover），只改了一项时其余三项也得保持默认。
     #[test]
-    fn legacy_config_without_cover_fit_uses_auto() {
+    fn legacy_config_without_cover_fit_uses_defaults() {
         let legacy: Settings = serde_json::from_str(r#"{"closeBehavior":"quit"}"#).unwrap();
-        assert_eq!(legacy.cover_fit.workshop, "auto");
-        assert_eq!(legacy.cover_fit.card, "auto");
-        assert_eq!(legacy.cover_fit.row, "auto");
-        assert_eq!(legacy.cover_fit.detail, "auto");
+        assert_eq!(legacy.cover_fit.workshop, "cover");
+        assert_eq!(legacy.cover_fit.card, "contain");
+        assert_eq!(legacy.cover_fit.row, "cover");
+        assert_eq!(legacy.cover_fit.detail, "cover");
+
+        let old_auto: Settings =
+            serde_json::from_str(r#"{"coverFit":{"workshop":"auto","card":"auto","row":"auto","detail":"auto"}}"#)
+                .unwrap();
+        let cleaned = old_auto.cover_fit.cleaned();
+        assert_eq!(cleaned.workshop, "cover");
+        assert_eq!(cleaned.card, "contain");
+        assert_eq!(cleaned.row, "cover");
+        assert_eq!(cleaned.detail, "cover");
 
         let partial: Settings = serde_json::from_str(r#"{"coverFit":{"card":"cover"}}"#).unwrap();
         assert_eq!(partial.cover_fit.card, "cover");
-        assert_eq!(partial.cover_fit.detail, "auto");
+        assert_eq!(partial.cover_fit.detail, "cover");
     }
 }
 
@@ -1458,6 +1481,19 @@ mod store_recovery_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let _: Settings = serde_json::from_str(&text).expect("写出来的必须能解析");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 实验性功能默认开；老配置缺这个字段时也要按开处理，升级后两页不会突然消失。
+    #[test]
+    fn experimental_features_default_on_even_when_missing() {
+        assert!(Settings::default().experimental_features);
+        // 一份没有 experimentalFeatures 字段的老配置，反序列化后仍然是开
+        let old: Settings = serde_json::from_str("{}").expect("空对象应能填默认值");
+        assert!(old.experimental_features);
+        // 显式关掉则必须尊重用户的选择
+        let off: Settings =
+            serde_json::from_str(r#"{"experimentalFeatures":false}"#).expect("可解析");
+        assert!(!off.experimental_features);
     }
 
 }

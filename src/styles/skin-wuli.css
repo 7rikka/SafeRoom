@@ -66,7 +66,8 @@
   --accent-text: var(--accent-deep);
   --accent-grad: linear-gradient(90deg, var(--accent), var(--accent-2));
   --accent-ring: color-mix(in srgb, var(--accent) 14%, transparent);
-  --accent-shadow: 0 10px 24px color-mix(in srgb, var(--accent) 28%, transparent);
+  /* 主按钮不投外阴影：投影落在页头下方的工具栏卡片上会被盖掉半截，干脆做成扁平按钮 */
+  --accent-shadow: none;
 
   /* 语义色：绿 / 琥珀 / 红统一压一点饱和度，别把紫底顶花 */
   --ok: #2f9e6b;
@@ -199,7 +200,7 @@
   --accent-text: var(--accent-bright);
   --accent-grad: linear-gradient(90deg, var(--accent), var(--accent-2));
   --accent-ring: color-mix(in srgb, var(--accent) 20%, transparent);
-  --accent-shadow: 0 10px 26px color-mix(in srgb, var(--accent-deep) 45%, transparent);
+  --accent-shadow: none;
 
   --ok: #3fbc84;
   --ok-text: #8fe3b8;
@@ -370,14 +371,18 @@
    切回留白不会有任何残留（留白的 scoped 样式也照旧）。
    ========================================================================== */
 
-/* 侧栏：从贴边的竖条变成浮起来的一块玻璃 */
+/* 侧栏：从贴边的竖条变成浮起来的一块玻璃。
+   投影收窄收淡一档：原来 0 10px 26px / 14% 的投影会铺满侧栏和内容之间那 24px
+   缝隙，再叠上卡片自己的投影，整条左边就成了发灰的竖带；收成贴边的浅影后，
+   缝隙露出页面底色，只有紧贴边缘的一圈才看得到投影。 */
 [data-skin="wuli"] #app .sidebar {
   margin: 12px 0 12px 12px;
   height: calc(100% - 24px);
   border: 1px solid var(--glass-edge);
   border-radius: 22px;
   background: var(--sidebar-bg);
-  box-shadow: var(--shadow-md);
+  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent-deep) 9%, transparent),
+    0 1px 3px rgba(24, 20, 34, 0.05);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
   backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
 }
@@ -385,7 +390,8 @@
 /*
  * 主内容区四边的留白跟侧栏玻璃卡的左 / 下外边距对齐（都是 12px）。
  * 各页自己的 `.view`（或 `.view-inner`）留白原本是 26~30px，
- * 在那之上再叠 12px 会变成两道留白，所以雾璃下统一改成 12px。
+ * 在那之上再叠 12px 会变成两道留白，所以雾璃下统一接管：
+ * 卡片左缘离侧栏 24px，和下载页一样宽。
  */
 [data-skin="wuli"] #app .main {
   margin-right: 12px;
@@ -398,10 +404,16 @@
   scrollbar-gutter: auto;
 }
 
-[data-skin="wuli"] #app .main .view,
+[data-skin="wuli"] #app .main .view {
+  /* 卡片左缘离侧栏 24px，和下载页一致 */
+  padding-left: 24px;
+  padding-right: 0;
+  padding-bottom: 0;
+}
+
+/* 设置页的 .view 已经给了 24px，内层容器不再叠第二道 */
 [data-skin="wuli"] #app .main .view-inner {
-  /* 卡片左缘离侧栏 12px，跟侧栏离窗口左边一样 */
-  padding-left: 12px;
+  padding-left: 0;
   padding-right: 0;
   padding-bottom: 0;
 }
@@ -411,22 +423,41 @@
   margin-bottom: 0;
 }
 
-/* 下载页把左右留白写在子块上（为了滚动条贴窗口），一并让位 */
+/* 下载页把左右留白写在子块上（为了滚动条贴窗口），这里统一收到 .view 上，
+   子块不再叠第二道，左边距和别的页一样是 24px */
 [data-skin="wuli"] #app .main .view > .head {
-  padding-left: 12px;
+  padding-left: 0;
   padding-right: 0;
   padding-bottom: 0;
 }
 
-[data-skin="wuli"] #app .main .task-scroll {
-  padding-left: 12px;
-  padding-right: 0;
-  padding-bottom: 0;
+/*
+ * 下载页的卡片离侧栏只有 24px、离滚动条槽不到 10px，而雾璃默认的 --shadow-card
+ * 是 `0 18px 44px`，横向要铺开四十多像素：放在这里会被 .view / .task-scroll 的
+ * 滚动口裁掉，卡片左边就积出一条发灰的硬边竖带，颜色和周围背景对不上。
+ * 这里给汇总卡和列表项换一档收窄的投影，让它在滚动口留白里自然衰减到看不见；
+ * 列表项仍然往左 / 上各借 12px（负外边距 + 等量内边距补回），卡片本体位置不变，
+ * 左缘继续和汇总卡、页标题对齐，底部多留一点给最后一张卡的投影。
+ */
+[data-skin="wuli"] #app .main .dl-view .summary,
+[data-skin="wuli"] #app .main .dl-view .task-scroll .task.card:not(.is-active) {
+  box-shadow: 0 5px 12px color-mix(in srgb, var(--accent-deep) 13%, transparent),
+    0 1px 3px rgba(24, 20, 34, 0.05);
 }
 
-[data-skin="wuli"] #app .main .summary {
-  margin-left: 12px;
-  margin-right: 0;
+[data-skin="wuli"] #app .main .dl-view .task-scroll {
+  margin: -12px 0 0 -12px;
+  padding: 12px 0 22px 12px;
+}
+
+/*
+ * 下载项在滚动容器里，右侧常驻一条滚动条槽（scrollbar-gutter: stable），
+ * 汇总卡在外面没有这条缝，于是下载项右缘会比它短一截。这里让汇总卡也让出
+ * 同样宽度（--sb-gutter 由 DownloadsView 量好写到 .view 上），两者右缘对齐。
+ */
+[data-skin="wuli"] #app .main .dl-view .summary {
+  margin-left: 0;
+  margin-right: var(--sb-gutter, 0px);
 }
 
 /* 收起态把左右内边距也一起收掉，别让细栏里的图标偏出中线 */
@@ -680,21 +711,21 @@
 }
 
 [data-skin="wuli"] #app .btn-primary {
-  border-color: rgba(255, 255, 255, 0.2);
+  /* 扁平主按钮：不要白描边、不要外投影；渐变铺到边框盒，圆角边缘不留一圈透明缝 */
+  border-color: transparent;
   background: var(--accent-grad);
-  /* 渐变只铺内边，边框留白细线：不然边框区会 repeat 出另一端的色，左右各一条 */
-  background-origin: padding-box;
-  background-clip: padding-box;
-  box-shadow: var(--accent-shadow);
+  background-origin: border-box;
+  background-clip: border-box;
+  box-shadow: none;
 }
 
 [data-skin="wuli"] #app .btn-primary:hover:not(:disabled) {
-  border-color: rgba(255, 255, 255, 0.26);
+  border-color: transparent;
   background: var(--accent-grad);
-  background-origin: padding-box;
-  background-clip: padding-box;
+  background-origin: border-box;
+  background-clip: border-box;
   filter: brightness(1.05);
-  box-shadow: var(--accent-shadow);
+  box-shadow: none;
 }
 
 [data-skin="wuli"] #app .btn-ghost {

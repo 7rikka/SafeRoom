@@ -138,11 +138,6 @@ watch(
 const addingId = ref<string | null>(null);
 /** 封面 404 的 id：Steam 缩略图偶尔挂，别留一个空洞 */
 const brokenCovers = ref<string[]>([]);
-/**
- * 方图封面的 id：Steam 有些预览图是 1:1，16:9 容器用 cover 会把上下裁掉。
- * 加载后按比例判定，方图改用 contain 完整显示（宽图仍铺满）。
- */
-const squareCovers = ref<string[]>([]);
 
 /**
  * 匿名模式一定可以浏览（走内置中转）；只有 API 模式没填 Key 时才拦下来。
@@ -322,7 +317,6 @@ async function load(nextPage = page.value) {
     page.value = res.page;
     if (res.nextCursor) pageCursors.set(res.page + 1, res.nextCursor);
     brokenCovers.value = [];
-    squareCovers.value = [];
     // 等新卡片进 DOM 再量一次真实行高（列数已经由容器宽度定好，量之前还要等网格重排）
     await nextTick();
     await measureGrid();
@@ -501,19 +495,6 @@ function markBroken(id: string) {
 
 function isBroken(id: string) {
   return brokenCovers.value.includes(id);
-}
-
-/** 图片加载完读原始比例：接近正方形就用 contain，别把方图上下裁掉 */
-function onCoverLoad(e: Event, id: string) {
-  const img = e.target as HTMLImageElement;
-  const ratio = img.naturalWidth / img.naturalHeight;
-  if (ratio > 0.8 && ratio < 1.25 && !squareCovers.value.includes(id)) {
-    squareCovers.value.push(id);
-  }
-}
-
-function isSquare(id: string) {
-  return squareCovers.value.includes(id);
 }
 
 /** 塞进 CSS 变量当 url("…") 用，先转义引号和反斜杠，免得样式值被截断 */
@@ -828,7 +809,6 @@ async function download(item: BrowseItem) {
             <div
               v-if="item.previewUrl && !isBroken(item.id)"
               class="cover-frame"
-              :class="{ square: isSquare(item.id) }"
               :style="{ '--cover-url': cssUrl(coverSrc(item)) }"
             >
               <!-- 先由 HEAD 探明是静态图还是动图，再决定要不要下、下多大：
@@ -842,7 +822,6 @@ async function download(item: BrowseItem) {
                 alt=""
                 loading="lazy"
                 decoding="async"
-                @load="onCoverLoad($event, item.id)"
                 @error="onCoverError($event, item)"
               />
             </div>
@@ -1464,10 +1443,11 @@ async function download(item: BrowseItem) {
 }
 
 /*
- * 方图：正图 contain 完整显示，两侧空白用同一张图放大模糊垫底，
- * 这样左右不再是大块纯色空白、又不会裁掉内容。容器高度不变。
+ * 完整显示：整张图按比例缩进 16:9 框里（object-fit 由 --fit-workshop 给 contain），
+ * 两侧空出来的地方垫同一张图放大模糊后的底，既不留大块纯色也不裁内容。
+ * 裁切填满时图片铺满整个框，这层底被盖住，看不出来。
  */
-.cover-frame.square::before {
+:root[data-fit-workshop="contain"] .cover-frame::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -1476,10 +1456,6 @@ async function download(item: BrowseItem) {
   background-position: center;
   filter: blur(14px) brightness(0.68);
   transform: scale(1.1);
-}
-
-.cover-frame.square .cover {
-  object-fit: var(--fit-workshop, contain);
 }
 
 .cover-fallback {

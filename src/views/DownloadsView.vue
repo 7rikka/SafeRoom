@@ -152,10 +152,12 @@ function egressChip(task: DownloadTask): { cls: string; text: string; title: str
 /**
  * 任务列表自己滚动，`scrollbar-gutter: stable` 会在右边永久留一条滚动条的宽度。
  * 那条缝只在滚动容器里，上面的汇总卡没有，于是卡片右边缘比汇总卡往里缩一截，
- * 上下看着对不齐。这里量出那条缝，让 `.task-scroll` 的右内边距把它减掉，
- * 卡片右缘就回到和汇总卡同一条竖线上；保留 stable 是为了弹出滚动条时内容不横跳。
+ * 上下看着对不齐。这里量出那条缝，让 `.task-scroll` 的右内边距（留白皮肤）
+ * 或汇总卡的右外边距（雾璃皮肤）把它补回来，卡片右缘就回到同一条竖线上；
+ * 保留 stable 是为了弹出滚动条时内容不横跳。
  *
- * 直接写到元素的自定义属性上：这只是布局补偿，没必要为它触发一次渲染。
+ * 写到外层 `.view` 的自定义属性上（子元素都能继承）：两个皮肤一个要它补在
+ * 滚动容器上、一个要它补在汇总卡上，写在公共祖先上两边都能读到。
  * 用 ResizeObserver 而不是 window.resize —— 这一页是 v-show 藏着的，
  * 挂载那一刻宽度是 0，等切过来才量得到真实值。
  */
@@ -166,9 +168,10 @@ function measureGutter() {
   const el = scroller.value;
   if (!el || !el.offsetWidth) return;
   const next = `${Math.max(0, el.offsetWidth - el.clientWidth)}px`;
+  const host = el.closest<HTMLElement>(".view") ?? el;
   // 值没变就别再写一次：写进去会让内容宽度变、再触发一轮 RO
-  if (el.style.getPropertyValue("--sb-gutter") !== next) {
-    el.style.setProperty("--sb-gutter", next);
+  if (host.style.getPropertyValue("--sb-gutter") !== next) {
+    host.style.setProperty("--sb-gutter", next);
   }
 }
 
@@ -864,7 +867,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
 </script>
 
 <template>
-  <section class="view">
+  <section class="view dl-view">
     <header class="head">
       <div>
         <h1>下载</h1>

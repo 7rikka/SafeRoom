@@ -21,8 +21,8 @@ export function isViewKey(value: unknown): value is ViewKey {
   return NAV_ITEMS.some((item) => item.key === value);
 }
 
-/** 工具箱的五个子页签（和 ToolboxView 的 Tab 一一对应） */
-export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "crosshair", "steamid", "servers"] as const;
+/** 工具箱的子页签（和 ToolboxView 的 Tab 一一对应） */
+export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "crosshair", "steamid", "servers", "vanilla", "characters", "soundcache"] as const;
 export type ToolboxTab = (typeof TOOLBOX_TABS)[number];
 
 /**
@@ -42,6 +42,9 @@ export const START_VIEW_OPTIONS: { key: string; label: string }[] = [
   { key: "toolbox:crosshair", label: "工具箱 · 自定义准星" },
   { key: "toolbox:steamid", label: "工具箱 · SteamID 转换" },
   { key: "toolbox:servers", label: "工具箱 · 服务器" },
+  { key: "toolbox:vanilla", label: "工具箱 · 游戏路径" },
+  { key: "toolbox:characters", label: "工具箱 · 人物资源" },
+  { key: "toolbox:soundcache", label: "工具箱 · 音效缓存" },
 ];
 
 /** `toolbox:vpk` → `vpk`；不是工具箱前缀就返回 null */

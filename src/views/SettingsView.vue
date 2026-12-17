@@ -257,6 +257,18 @@ const SECTIONS = [
   { key: "about", label: "关于", full: "关于" },
 ] as const;
 
+/**
+ * 启动页选项：实验性功能关掉后，指向被隐藏两页的选项也一并收起，
+ * 免得选了「工具箱 · 游戏路径」却落回喷漆页。
+ */
+const startViewOptions = computed(() =>
+  settings.value?.experimentalFeatures === false
+    ? START_VIEW_OPTIONS.filter(
+        (o) => o.key !== "toolbox:vanilla" && o.key !== "toolbox:characters",
+      )
+    : START_VIEW_OPTIONS,
+);
+
 const viewEl = ref<HTMLElement | null>(null);
 const navEl = ref<HTMLElement | null>(null);
 /** 当前滚到哪一块，目录里对应的那条高亮 */
@@ -660,6 +672,17 @@ const INSTALL_MODES = [
     hint: "真复制一份到 addons，最稳、跨盘也没问题，代价是占双份空间；之后改库里的文件不会影响游戏那一份。",
   },
 ];
+
+/**
+ * 实验性功能开关：控制工具箱「游戏路径」「人物资源」两页的显示。
+ * 读的是配置本体（applySettings 会整体替换 settings），关掉后两个页签立即从
+ * 工具箱消失；老配置缺字段时按「开」处理（后端默认 true），页面不会突然不见。
+ */
+const experimentalFeatures = computed(() => settings.value?.experimentalFeatures !== false);
+async function setExperimentalFeatures(on: boolean) {
+  if (on === experimentalFeatures.value) return;
+  await saveUiPrefs({ experimentalFeatures: on });
+}
 
 /** 更新频道：稳定版 / 测试版（beta 的版本号带 -beta 后缀） */
 const UPDATE_CHANNELS = [
@@ -2184,14 +2207,14 @@ async function onSyncToSteam() {
             <p class="note">MOD 库页面的工具栏里也有同一组按钮，可以随时切换。</p>
           </div>
 
-          <!-- 封面填充方式：四个位置各一份，默认全「自动」（= 各自原本的观感） -->
+          <!-- 封面填充方式：四个位置各一份，每处两种（裁切填满 / 完整显示） -->
           <div class="field">
             <label class="label">封面填充方式</label>
             <div class="fit-list">
               <div v-for="t in COVER_FIT_TARGETS" :key="t.key" class="fit-row">
                 <div class="fit-name">
                   <strong>{{ t.label }}</strong>
-                  <em>{{ t.autoHint }}</em>
+                  <em>{{ t.desc }}</em>
                 </div>
                 <div class="threads">
                   <button
@@ -2209,9 +2232,9 @@ async function onSyncToSteam() {
               </div>
             </div>
             <p class="note">
-              「裁切填满」铺满格子但会切掉图片边缘，「完整显示」整张露出来、比例不合就在格子里留底色。
-              四个位置分开设，是因为它们的格子形状本来就不一样：卡片是 16:9 的大格，表格行只有
-              34×34——同一个值放这两处，效果会差很远。「自动」等于维持各自现在的样子。
+              「裁切填满」铺满格子但会切掉图片边缘；「完整显示」整张露出来，工坊封面会垫一层同一张图的模糊底图，
+              其它位置比例不合时在格子里留底色。四个位置分开设，是因为它们的格子形状本来就不一样：
+              卡片是 16:9 的大格，表格行只有 34×34——同一个值放这两处，效果会差很远。
             </p>
           </div>
         </div>
@@ -2306,7 +2329,7 @@ async function onSyncToSteam() {
             <label class="label">启动后默认打开</label>
             <div class="threads">
               <button
-                v-for="v in START_VIEW_OPTIONS"
+                v-for="v in startViewOptions"
                 :key="v.key"
                 class="thread-btn"
                 :class="{ active: startView === v.key }"
@@ -2973,6 +2996,23 @@ async function onSyncToSteam() {
                 </p>
               </div>
               <ToggleSwitch :model-value="showFps" @update:model-value="setShowFps" />
+            </div>
+          </div>
+
+          <div class="field">
+            <div class="switch-line">
+              <div>
+                <strong>实验性功能</strong>
+                <p class="note">
+                  工具箱里的「游戏路径」和「人物资源」两页还在迭代，先收在这个开关后面。
+                  开启时工具箱会显示这两页；关闭后两个页签直接从工具箱隐藏，也不会再去扫描
+                  官方游戏目录建索引。当前停在隐藏页时会退回工具箱的第一个页签。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="experimentalFeatures"
+                @update:model-value="setExperimentalFeatures"
+              />
             </div>
           </div>
         </div>
@@ -3795,6 +3835,15 @@ async function onSyncToSteam() {
 .view {
   height: 100%;
   overflow-y: auto;
+  /* 设置页右侧不显示滚动条：滚轮 / 触控板 / 目录条跳转照常滚，只是不画那条竖条 */
+  scrollbar-width: none;
+  scrollbar-gutter: auto;
+}
+
+.view::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
 }
 
 .view-inner {

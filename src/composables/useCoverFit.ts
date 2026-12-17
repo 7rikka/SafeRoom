@@ -4,15 +4,14 @@ import type { CoverFit, CoverFitMode, CoverFitSlot, Settings } from "@/types";
 import { useToast } from "@/composables/useToast";
 
 /**
- * 封面填充方式：工坊 / MOD 卡片 / 表格行 / 详情抽屉各一份。
+ * 封面填充方式：工坊 / MOD 卡片 / 表格行 / 详情抽屉各一份，每个位置都只有两种。
  *
- * 和 `usePageMotion` 一个路子：把选择写到 `<html>` 上的 CSS 变量，各处封面的
- * 样式里写 `object-fit: var(--fit-card, contain)` —— 变量写了就覆盖，没写就落到
- * 各组件自己的默认值。所以 `auto` 的实现就是「把变量删掉」，不用在这层知道
- * 每个位置原本是 cover 还是 contain。
+ * 把选择写到 `<html>` 上的 CSS 变量，各处封面的样式里写
+ * `object-fit: var(--fit-card, contain)`；同时把取值挂到 `data-fit-*` 属性上，
+ * 工坊封面的「完整显示」靠 `:root[data-fit-workshop="contain"]` 给封面框垫模糊底图。
  *
- * 四个位置共用一套取值，但默认观感各不相同（表格行 34px 小方框只能裁，
- * 卡片 16:9 的格子适合整张露出），所以默认一律 `auto`，一个都不动。
+ * 四个位置的默认值沿用改版前「自动」时各自的观感：工坊裁切、卡片完整、
+ * 表格行裁切、详情抽屉裁切。
  */
 
 export interface CoverFitOption {
@@ -22,42 +21,43 @@ export interface CoverFitOption {
 }
 
 export const COVER_FIT_OPTIONS: CoverFitOption[] = [
-  { key: "auto", label: "自动", hint: "各处按自己的默认来" },
   { key: "cover", label: "裁切填满", hint: "铺满格子，切掉多出来的边" },
-  { key: "contain", label: "完整显示", hint: "整张看全，比例不合就留底色" },
+  { key: "contain", label: "完整显示", hint: "整张看全；工坊封面垫模糊底图，其它位置留底色" },
 ];
 
 export interface CoverFitTarget {
   key: CoverFitSlot;
   label: string;
-  /** `auto` 时实际是什么效果，写清楚免得用户以为「自动」= 什么都不做 */
-  autoHint: string;
-  /** 值不值得提示的一句话（有的位置小格子裁切无所谓） */
-  note?: string;
+  /** 这个位置的特点 / 完整显示时的具体表现 */
+  desc: string;
+  /** 该位置的默认取值（旧配置里的 `auto` 也按它迁移） */
+  fallback: CoverFitMode;
 }
 
 export const COVER_FIT_TARGETS: CoverFitTarget[] = [
   {
     key: "workshop",
     label: "创意工坊物品封面",
-    autoHint: "自动 = 方图整张显示（背后垫模糊图），其它比例裁切",
+    desc: "完整显示时背后垫同一张图的模糊底图",
+    fallback: "cover",
   },
   {
     key: "card",
     label: "MOD 卡片封面",
-    autoHint: "自动 = 16:9 格子里整张显示",
-    note: "大卡片和缩略图两档共用这一个设置。",
+    desc: "大卡片和缩略图两档共用这一个设置",
+    fallback: "contain",
   },
   {
     key: "row",
     label: "表格 / 列表行封面",
-    autoHint: "自动 = 34×34 小方框里裁切",
-    note: "格子很小，「完整显示」会让大部分封面只剩中间一条。",
+    desc: "格子只有 34×34，完整显示会让大部分封面只剩中间一条",
+    fallback: "cover",
   },
   {
     key: "detail",
     label: "MOD 详情抽屉封面",
-    autoHint: "自动 = 16:9 大图裁切填满",
+    desc: "抽屉顶部 16:9 大图",
+    fallback: "cover",
   },
 ];
 
@@ -69,34 +69,41 @@ const VARS: Record<CoverFitSlot, string> = {
   detail: "--fit-detail",
 };
 
-const DEFAULT_FIT: CoverFit = { workshop: "auto", card: "auto", row: "auto", detail: "auto" };
+/** 同步到 `<html>` 的 data 属性名，给需要按取值换样式的 CSS 用 */
+const DATA_ATTR: Record<CoverFitSlot, string> = {
+  workshop: "fitWorkshop",
+  card: "fitCard",
+  row: "fitRow",
+  detail: "fitDetail",
+};
+
+const DEFAULT_FIT: CoverFit = { workshop: "cover", card: "contain", row: "cover", detail: "cover" };
 
 const fit = ref<CoverFit>({ ...DEFAULT_FIT });
 
-/** 把当前四项写到 `<html>`：`auto` 就删掉变量，交回组件自己的默认规则 */
+/** 把当前四项写到 `<html>`：CSS 变量管 object-fit，data 属性管模糊底图这类分支样式 */
 function paint() {
   const root = document.documentElement;
   for (const slot of Object.keys(VARS) as CoverFitSlot[]) {
-    const mode = fit.value[slot] ?? "auto";
-    if (mode === "auto") root.style.removeProperty(VARS[slot]);
-    else root.style.setProperty(VARS[slot], mode);
+    const mode = fit.value[slot] ?? DEFAULT_FIT[slot];
+    root.style.setProperty(VARS[slot], mode);
+    root.dataset[DATA_ATTR[slot]] = mode;
   }
 }
 
-// 模块一加载就写一次（默认全 auto，等于清空），避免上一位用户留下的变量残留
+// 模块一加载就写一次，避免上一位用户留下的变量残留
 paint();
 
-function pick(value: unknown): CoverFitMode {
-  return COVER_FIT_OPTIONS.some((item) => item.key === value) ? (value as CoverFitMode) : "auto";
+function pick(value: unknown, fallback: CoverFitMode): CoverFitMode {
+  return COVER_FIT_OPTIONS.some((item) => item.key === value) ? (value as CoverFitMode) : fallback;
 }
 
 function normalize(raw: Partial<CoverFit> | null | undefined): CoverFit {
-  return {
-    workshop: pick(raw?.workshop),
-    card: pick(raw?.card),
-    row: pick(raw?.row),
-    detail: pick(raw?.detail),
-  };
+  const out = {} as CoverFit;
+  for (const target of COVER_FIT_TARGETS) {
+    out[target.key] = pick(raw?.[target.key], target.fallback);
+  }
+  return out;
 }
 
 /** 启动读到配置后同步一次（`useLibrary.applySettings` 里调） */

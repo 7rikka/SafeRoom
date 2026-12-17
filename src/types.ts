@@ -323,11 +323,10 @@ export type CloseBehavior = "tray" | "quit";
 
 /**
  * 封面填充方式。取值和后端 `settings::COVER_FITS` 一一对应：
- * - `auto`：各位置自己的默认规则（工坊方图整张 + 模糊垫底、卡片 contain、表格 cover…）
  * - `cover`：裁切填满格子
- * - `contain`：整张显示，比例不合就在格子里留底色
+ * - `contain`：整张显示；工坊封面会垫一层同图模糊底，其它位置留底色
  */
-export type CoverFitMode = "auto" | "cover" | "contain";
+export type CoverFitMode = "cover" | "contain";
 
 /** 四个位置的封面填充方式，字段名和后端 `settings::COVER_FIT_SLOTS` 一一对应 */
 export interface CoverFit {
@@ -436,6 +435,8 @@ export interface Settings {
   debugMode: boolean;
   /** 侧栏底部是否常驻一枚帧率读数（诊断用，默认关） */
   showFps: boolean;
+  /** 实验性功能：控制工具箱「游戏路径」「人物资源」两页是否显示（默认开） */
+  experimentalFeatures: boolean;
   /** 切页动画效果：parallax / rise / scale / blur / wipe */
   pageMotion: PageMotionEffect;
   /** 切页动画时长（毫秒，100–600） */
@@ -2230,3 +2231,205 @@ export const REQUEST_MODE_OWN_KEY: RequestMode = "own_key";
  * 存的是这个哨兵而不是空串，配置里一眼能看出是故意关掉中转。
  */
 export const WORKSHOP_RELAY_DIRECT = "direct";
+
+/* ---------- 工具箱 · 原版路径 ---------- */
+
+/** 原版路径的一个来源：官方 VPK 里的条目，或游戏目录里真实存在的散装文件 */
+export interface VanillaSource {
+  kind: "vpk" | "loose";
+  /** 所在内容根：left4dead2 / left4dead2_dlc1..3 / update */
+  root: string;
+  /** 界面标签：pak01 · update / 散装 · update · sound */
+  label: string;
+  /** 来源的实际磁盘路径：pak01_dir.vpk 的完整路径，或散装文件本身 */
+  path: string;
+  /** 多来源同时命中时，只有优先级最高的这一条为 true */
+  effective: boolean;
+}
+
+/** 一条原版路径及其全部来源（已按优先级从高到低排好） */
+export interface VanillaEntry {
+  path: string;
+  sources: VanillaSource[];
+}
+
+/** 原版路径查询的一页结果 */
+export interface VanillaPage {
+  gameDir: string | null;
+  totalPaths: number;
+  multiPaths: number;
+  vpkPaths: number;
+  loosePaths: number;
+  vpkSources: number;
+  looseSources: number;
+  totalMatched: number;
+  page: number;
+  pageSize: number;
+  entries: VanillaEntry[];
+}
+
+/* ---------- 工具箱 · 音效缓存 ---------- */
+
+export interface SoundCacheSkip {
+  path: string;
+  reason: string;
+}
+
+export interface SoundCacheResult {
+  selectedDir: string;
+  soundDir: string;
+  cachePath: string;
+  wavFiles: number;
+  mp3Files: number;
+  entries: number;
+  bytes: number;
+  generatedExtras: number;
+  skipped: SoundCacheSkip[];
+}
+
+export interface SoundCacheProgress {
+  done: number;
+  total: number;
+  current: string;
+}
+
+export interface SoundCacheFormatStat {
+  label: string;
+  count: number;
+}
+
+export interface SoundCacheEntry {
+  index: number;
+  path: string;
+  fileSize: number;
+  flags: number;
+  formatLabel: string;
+  sampleRate: number;
+  channels: number;
+  bits: number;
+  isMp3: boolean;
+  hasExtra: boolean;
+  dataOffset: number;
+  dataSize: number;
+  loopStart: number;
+  frames: number;
+  duration: number;
+  extraSize: number;
+  phonemeCount: number;
+  emphasisCount: number;
+  voiceDuck: boolean;
+  extraValid: boolean;
+}
+
+export interface SoundCacheAnalysis {
+  cachePath: string;
+  cacheSize: number;
+  modifiedMs: number | null;
+  header: number[];
+  entryCount: number;
+  wavCount: number;
+  mp3Count: number;
+  otherCount: number;
+  extraCount: number;
+  totalPhonemes: number;
+  totalEmphasis: number;
+  totalDuration: number;
+  extraBytes: number;
+  formats: SoundCacheFormatStat[];
+  entries: SoundCacheEntry[];
+}
+
+export interface SoundCachePhoneme {
+  code: number;
+  ipa: string;
+  start: number;
+  end: number;
+}
+
+export interface SoundCacheEmphasis {
+  time: number;
+  weight: number;
+}
+
+export interface SoundCacheEntryExtra {
+  index: number;
+  path: string;
+  hasExtra: boolean;
+  extraSize: number;
+  extraHex: string;
+  phonemes: SoundCachePhoneme[];
+  emphasis: SoundCacheEmphasis[];
+  voiceDuck: boolean;
+  valid: boolean;
+}
+
+/* ---------- 工具箱 · 人物资源 ---------- */
+
+export interface CharacterCounts {
+  model: number;
+  texture: number;
+  script: number;
+  voice: number;
+  total: number;
+}
+
+export interface CharacterSummary {
+  id: string;
+  name: string;
+  role: string;
+  faction: "survivor" | "infected";
+  counts: CharacterCounts;
+}
+
+export interface CharacterCatalog {
+  gameDir: string | null;
+  characters: CharacterSummary[];
+  total: number;
+}
+
+export interface CharacterResource {
+  /** 资源路径（相对游戏内容根，正斜杠小写） */
+  path: string;
+  name: string;
+  ext: string;
+  category: "model" | "texture" | "script" | "voice";
+  sourceKind: "vpk" | "loose";
+  sourceLabel: string;
+  /** 生效来源的实际路径：VPK 是 pak01_dir.vpk 的完整路径，散装是文件本身 */
+  sourcePath: string;
+  /** 引用这条资源的原版脚本路径（语音主要是 scripts/game_sounds_*.txt） */
+  refs: string[];
+}
+
+/** 文件类型（扩展名）计数 */
+export interface CharacterExtCount {
+  ext: string;
+  count: number;
+}
+
+export interface CharacterPage {
+  id: string;
+  category: string;
+  total: number;
+  page: number;
+  pageSize: number;
+  /** 当前人物 + 分类 + 关键字下各文件类型的数量（不受文件类型筛选影响） */
+  exts: CharacterExtCount[];
+  /** 按引用脚本统计；path 为空表示没有脚本直接引用 */
+  refScripts: { path: string; count: number }[];
+  items: CharacterResource[];
+}
+
+/** 一条语音在某个脚本里的引用现场（含上方 // 注释） */
+export interface CharacterRefContext {
+  script: string;
+  sourceLabel: string;
+  resource: string;
+  entryName: string;
+  /** 直接显示的原文片段，包含注释 */
+  text: string;
+  comment: string | null;
+  lineStart: number;
+  lineEnd: number;
+  note: string | null;
+}

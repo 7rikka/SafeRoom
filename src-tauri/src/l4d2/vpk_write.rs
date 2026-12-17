@@ -106,8 +106,13 @@ pub struct EntryMedia {
     pub audio: Option<WavInfo>,
 }
 
-/// 预览上限：文本超过这个长度就截断（游戏里的 txt/vmt 都远小于它）。
-const TEXT_PREVIEW_MAX: usize = 64 * 1024;
+/// 文本预览上限：超过这个长度才截断。
+///
+/// 原来只给 64 KB，结果官方 `scripts/game_sounds_*.txt` 这种音效脚本普遍
+/// 七八十 KB，用户一打开就看到「只显示了前 64 KB」，后面的 wave 条目和注释
+/// 全被砍掉。2 MB 足够放下任何官方音效脚本 / 材质脚本，仍远低于
+/// [`PREVIEW_READ_MAX`] 的 8 MB 读取门，不會把界面拖死。
+const TEXT_PREVIEW_MAX: usize = 2 * 1024 * 1024;
 /// 预览读取上限，直接复用 [`MAX_ENTRY_READ`]。
 ///
 /// 以前图片、音频各留了一个「太大就只报尺寸」的上限（8 MB / 16 MB），
@@ -150,25 +155,55 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
     }
 
     let bytes = archive.read_entry_max(entry, cap)?;
+    Ok(build_view(&entry.path, &bytes, entry.crc))
+}
+
+/// 读游戏目录里真实存在的散装文件，整理成和 VPK 条目一样的预览结构。
+///
+/// 给工具箱「人物资源」页用：原版语音、模型这些很多都是散装文件，不在 VPK 里。
+pub fn read_loose_view(file_path: &Path, display: &str) -> AppResult<VpkEntryView> {
+    let meta = std::fs::metadata(file_path)
+        .map_err(|e| AppError::other(format!("读不到文件：{e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::other("这不是一个文件"));
+    }
+    let declared = meta.len();
+    let ext = display
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let cap = if is_audio_ext(&ext) { AUDIO_PREVIEW_MAX } else { PREVIEW_READ_MAX };
+    if declared as usize > cap {
+        return Ok(oversize_view(display, declared, cap, 0));
+    }
+    let bytes = std::fs::read(file_path)
+        .map_err(|e| AppError::other(format!("读取文件失败：{e}")))?;
+    Ok(build_view(display, &bytes, 0))
+}
+
+/// 按字节内容整理成可显示的预览：音频 / 图片给 data URL，文本解析键值，其余只报大小。
+fn build_view(path: &str, bytes: &[u8], crc: u32) -> VpkEntryView {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let size = bytes.len();
 
     // 图片 / 音频先走一遍魔数探测：这类文件按文本读只会得到一堆乱码
-    if let Some(mime) = sniff_audio(&bytes) {
+    if let Some(mime) = sniff_audio(bytes) {
         // 顺手把 wav 的格式、时长、电平捎上：这些是「该不该留这个文件」的依据，
         // 比体积那个数字有用得多
         let audio = if mime == "audio/wav" {
-            wav_info::probe(&bytes)
+            wav_info::probe(bytes)
         } else {
             None
         };
-        return Ok(media_view(
-            &entry.path, size, "audio", mime, &bytes, None, audio, entry.crc,
-        ));
+        return media_view(path, size, "audio", mime, bytes, None, audio, crc);
     }
-    if let Some((mime, dims)) = sniff_image(&bytes) {
-        return Ok(media_view(
-            &entry.path, size, "image", mime, &bytes, dims, None, entry.crc,
-        ));
+    if let Some((mime, dims)) = sniff_image(bytes) {
+        return media_view(path, size, "image", mime, bytes, dims, None, crc);
     }
 
     let truncated = size > TEXT_PREVIEW_MAX;
@@ -180,10 +215,10 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         || (!bytes.is_empty() && !bytes.iter().take(512).any(|b| *b == 0));
 
     if !looks_text {
-        return Ok(VpkEntryView {
-            path: entry.path.clone(),
+        return VpkEntryView {
+            path: path.to_string(),
             bytes: size as u64,
-            crc: entry.crc,
+            crc,
             kind: "binary".to_string(),
             text: None,
             truncated: false,
@@ -191,7 +226,7 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
             json: None,
             media: None,
             note: None,
-        });
+        };
     }
 
     let text = crate::l4d2::vpk::decode_text(slice);
@@ -215,10 +250,10 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         (Vec::new(), None)
     };
 
-    Ok(VpkEntryView {
-        path: entry.path.clone(),
+    VpkEntryView {
+        path: path.to_string(),
         bytes: size as u64,
-        crc: entry.crc,
+        crc,
         kind: if json.is_some() { "kv" } else { "text" }.to_string(),
         text: Some(text),
         truncated,
@@ -226,7 +261,7 @@ pub fn read_entry_view(vpk_path: &Path, entry_path: &str) -> AppResult<VpkEntryV
         json,
         media: None,
         note: None,
-    })
+    }
 }
 
 /// 拼一个图片 / 音频条目的返回结构。

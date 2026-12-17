@@ -1888,6 +1888,7 @@ export function useLibrary() {
     serverPageSize?: number;
     startView?: string;
     bulkConfirmThreshold?: number;
+    experimentalFeatures?: boolean;
   }) {
     try {
       const saved = await api.setUiPrefs(patch);

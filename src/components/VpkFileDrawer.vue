@@ -182,6 +182,35 @@ const LABELS: Record<string, string> = {
 const fileName = computed(() => props.entry?.path.split("/").pop() ?? "");
 
 /**
+ * 二进制占位里说明「这是什么格式」。
+ *
+ * 旧文案写死了「贴图 / 音效这类资源就是这个格式」，但真正落到这里的往往是
+ * MDL / PHY / VTX 这种模型配套文件，看着就像在胡说。按扩展名给一句准确说明，
+ * 目录树里选什么文件，右边就说什么文件。
+ */
+const BINARY_KIND: Record<string, string> = {
+  mdl: "模型文件",
+  vvd: "模型顶点数据",
+  vtx: "模型索引",
+  phy: "物理碰撞数据",
+  ani: "模型动画",
+  pre: "表情预设",
+  vfe: "表情定义",
+  vtf: "贴图",
+  vmt: "材质定义",
+  wav: "音频",
+  mp3: "音频",
+  ogg: "音频",
+  txt: "脚本文本",
+  vpk: "VPK 归档",
+};
+
+const binaryKind = computed(() => {
+  const ext = fileName.value.split(".").pop()?.toLowerCase() ?? "";
+  return BINARY_KIND[ext] ?? "二进制文件";
+});
+
+/**
  * 音频预览下面那几行。
  *
  * 包里 600 KB 的 wav 光看体积什么也看不出来：可能是 0.3 秒的枪声，也可能是
@@ -475,14 +504,14 @@ const shownText = computed(() => {
               </div>
               <pre v-else class="code">{{ shownText }}</pre>
             </div>
-            <p v-if="entry.truncated" class="note">文件较大，只显示了前 64 KB</p>
+            <p v-if="entry.truncated" class="note">文件较大，只显示了前面一部分（完整内容请点「导出」）</p>
           </div>
         </template>
 
         <div v-else-if="entry.kind === 'binary'" class="binary">
           <Icon name="package" :size="22" />
           <p>该文件类型暂不支持预览</p>
-          <span class="faint">大小 {{ formatBytes(entry.bytes) }}（贴图 / 音效这类资源就是这个格式）</span>
+          <span class="faint">大小 {{ formatBytes(entry.bytes) }}（{{ binaryKind }}）</span>
         </div>
       </div>
     </aside>
