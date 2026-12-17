@@ -470,6 +470,81 @@ fn wav_vdat(bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// VDAT 的 PLAINTEXT 里混着 Windows-1252 字节，按 UTF-8 有损解码会把 `…` / `’`
+/// 这类标点变成 U+FFFD。这里只补 0x80–0x9F 这段和 Latin-1 不一致的字符。
+fn decode_cp1252(bytes: &[u8]) -> String {
+    fn high(b: u8) -> Option<char> {
+        Some(match b {
+            0x80 => '€',
+            0x82 => '‚',
+            0x83 => 'ƒ',
+            0x84 => '„',
+            0x85 => '…',
+            0x86 => '†',
+            0x87 => '‡',
+            0x88 => 'ˆ',
+            0x89 => '‰',
+            0x8a => 'Š',
+            0x8b => '‹',
+            0x8c => 'Œ',
+            0x8e => 'Ž',
+            0x91 => '‘',
+            0x92 => '’',
+            0x93 => '“',
+            0x94 => '”',
+            0x95 => '•',
+            0x96 => '–',
+            0x97 => '—',
+            0x98 => '˜',
+            0x99 => '™',
+            0x9a => 'š',
+            0x9b => '›',
+            0x9c => 'œ',
+            0x9e => 'ž',
+            0x9f => 'Ÿ',
+            _ => return None,
+        })
+    }
+
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        out.push(if b < 0x80 {
+            b as char
+        } else {
+            high(b).unwrap_or(b as char)
+        });
+    }
+    out
+}
+
+/// 从 VDAT 的 `PLAINTEXT { ... }` 里取台词原文（Valve 预生成的字幕文本）。
+fn vdat_plaintext(vdat: &[u8]) -> Option<String> {
+    let text = decode_cp1252(vdat);
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() != "PLAINTEXT" {
+            continue;
+        }
+        loop {
+            match lines.next() {
+                Some(l) if l.trim().is_empty() => continue,
+                Some(l) if l.trim() == "{" => break,
+                _ => return None,
+            }
+        }
+        let mut body = Vec::new();
+        for line in lines.by_ref() {
+            if line.trim() == "}" {
+                break;
+            }
+            body.push(line.trim_end());
+        }
+        let joined = body.join("\n").trim().to_string();
+        return if joined.is_empty() { None } else { Some(joined) };
+    }
+    None
+}
+
 /// VDAT 里的音素数字 ID → `sound.cache` 里存的 IPA 码点（与官方缓存逐条核对过）
 fn phoneme_code(pid: u16) -> Option<u16> {
     Some(match pid {
@@ -783,6 +858,16 @@ pub struct SoundCacheEntryExtra {
     pub emphasis: Vec<SoundCacheEmphasis>,
     pub voice_duck: bool,
     pub valid: bool,
+}
+
+/// 单条音频对应的台词。`source`：`vdat` = WAV 内嵌原文，`script` = 语音脚本注释，
+/// `none` = 两处都没有（纯音效 / 无人声）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundCacheDialogue {
+    pub text: String,
+    pub source: String,
+    pub script: Option<String>,
 }
 
 struct RawEntry<'a> {
@@ -1178,6 +1263,86 @@ pub fn entry_extra(selected: &Path, index: usize) -> AppResult<SoundCacheEntryEx
     })
 }
 
+/// 取指定缓存条目的台词：先读 WAV 内嵌 VDAT 的 PLAINTEXT，缺失时退回
+/// 原版 `scripts/game_sounds_*.txt` 里这条 WAV 上方的 `//` 注释。
+pub fn dialogue(selected: &Path, index: usize) -> AppResult<SoundCacheDialogue> {
+    let empty = || SoundCacheDialogue {
+        text: String::new(),
+        source: "none".to_string(),
+        script: None,
+    };
+
+    let cache_path = cache_file_for_analysis(selected)?;
+    let data = fs::read(&cache_path)?;
+    let (_header, count) = parse_cache_header(&data)?;
+    if index >= count as usize {
+        return Err(AppError::parse(format!(
+            "条目序号越界：{index}（共 {count} 条）"
+        )));
+    }
+
+    let mut pos = 16usize;
+    let mut cache_key = String::new();
+    for i in 0..=index {
+        let raw = read_raw_entry(&data, &mut pos, i)?;
+        if i == index {
+            cache_key = raw.path.to_string();
+        }
+    }
+    if cache_key.is_empty() {
+        return Ok(empty());
+    }
+
+    // 1) WAV 里的 VDAT 原文最准，和游戏实际播的那句一一对应。
+    let sound_dir = cache_path.parent().unwrap_or(selected);
+    if let Some(rel) = cache_key
+        .strip_prefix("sound\\")
+        .or_else(|| cache_key.strip_prefix("sound/"))
+    {
+        let file = sound_dir.join(rel.replace('\\', "/"));
+        if let Ok(bytes) = fs::read(&file) {
+            if let Some(text) = wav_vdat(&bytes).and_then(|v| vdat_plaintext(&v)) {
+                return Ok(SoundCacheDialogue {
+                    text,
+                    source: "vdat".to_string(),
+                    script: None,
+                });
+            }
+        }
+    }
+
+    // 2) 没有 VDAT（或是 MP3）时，去原版语音脚本里找引用这条 WAV 的注释。
+    let key = crate::qc::normalize(&cache_key);
+    let mut scripts = crate::vanilla::script_refs_all()
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    scripts.sort_by_key(|s| !s.to_ascii_lowercase().contains("game_sounds_"));
+    for script in scripts {
+        let Some(ctx) = crate::characters::ref_context(&key, &script) else {
+            continue;
+        };
+        let Some(comment) = ctx.comment else {
+            continue;
+        };
+        let lines: Vec<String> = comment
+            .lines()
+            .map(|l| l.trim().trim_start_matches("//").trim().to_string())
+            .filter(|l| !l.is_empty() && l.chars().any(|c| c.is_alphanumeric()))
+            .collect();
+        let text = lines.join("\n").trim().to_string();
+        if !text.is_empty() {
+            return Ok(SoundCacheDialogue {
+                text,
+                source: "script".to_string(),
+                script: Some(ctx.script),
+            });
+        }
+    }
+
+    Ok(empty())
+}
+
 fn encode(entries: &[Entry]) -> Vec<u8> {
     let total: usize = entries
         .iter()
@@ -1365,6 +1530,16 @@ mod tests {
         }
         assert_eq!(seen, 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdat_plaintext_keeps_dialogue_and_cp1252_punctuation() {
+        let vdat = b"VERSION 1.0\r\nPLAINTEXT\r\n{\r\nTake it. Hell, I don\x92t need it\x85\r\n}\r\nWORDS\r\n{\r\n}\r\n";
+        assert_eq!(
+            vdat_plaintext(vdat).as_deref(),
+            Some("Take it. Hell, I don’t need it…")
+        );
+        assert_eq!(vdat_plaintext(b"VERSION 1.0\nWORDS\n{\n}\n"), None);
     }
 
     #[test]

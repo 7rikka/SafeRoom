@@ -2363,6 +2363,13 @@ export interface SoundCacheEntryExtra {
   valid: boolean;
 }
 
+/** 单条音频的台词：vdat = WAV 内嵌原文，script = 语音脚本注释，none = 没有 */
+export interface SoundCacheDialogue {
+  text: string;
+  source: "vdat" | "script" | "none" | string;
+  script: string | null;
+}
+
 /* ---------- 工具箱 · 人物资源 ---------- */
 
 export interface CharacterCounts {

@@ -77,6 +77,7 @@ import type {
   VanillaEntry,
   VanillaPage,
   SoundCacheAnalysis,
+  SoundCacheDialogue,
   SoundCacheEntryExtra,
   SoundCacheResult,
   CharacterCatalog,
@@ -3609,6 +3610,21 @@ export const mockApi = {
         { label: "MP3 · 44100 Hz", count: 1 },
       ],
       entries,
+    };
+  },
+
+  /** 浏览器预览模式：给音效缓存分析页的 `<audio>` 一段可播放的演示 WAV。 */
+  async soundCacheAudio(): Promise<string> {
+    await delay(30);
+    return demoWav();
+  },
+
+  async soundCacheDialogue(_dir: string, index: number): Promise<SoundCacheDialogue> {
+    await delay(40);
+    return {
+      text: index === 2 ? "No, No, NO, NOOOOOOO!!!!!!!!!" : "Here, take this.",
+      source: "vdat",
+      script: null,
     };
   },
 

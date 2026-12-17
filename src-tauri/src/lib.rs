@@ -556,6 +556,7 @@ pub fn run_with(initial: Option<String>) {
             commands::sound_cache_rebuild,
             commands::sound_cache_analyze,
             commands::sound_cache_entry_extra,
+            commands::sound_cache_dialogue,
             commands::character_catalog,
             commands::character_resources,
             commands::character_ref_context,

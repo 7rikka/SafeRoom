@@ -1,10 +1,13 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { api, toMessage } from "@/api";
+import { computed, onUnmounted, ref, watch } from "vue";
+import { api, IS_TAURI, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
+import { applyVolume, rememberVolume } from "@/composables/useMediaVolume";
+import { mockApi } from "../mock";
 import { formatBytes } from "@/utils";
 import type {
   SoundCacheAnalysis,
+  SoundCacheDialogue,
   SoundCacheEntry,
   SoundCacheEntryExtra,
   SoundCachePhoneme,
@@ -30,19 +33,88 @@ const keyword = ref("");
 const PAGE_SIZE = 100;
 const page = ref(1);
 
+type SortKey = "index" | "path" | "format" | "duration" | "extra";
+const sortKey = ref<SortKey>("path");
+const sortDesc = ref(false);
+
 const selected = ref<SoundCacheEntry | null>(null);
 const detail = ref<SoundCacheEntryExtra | null>(null);
 const detailBusy = ref(false);
 const detailError = ref("");
 
+const audioEl = ref<HTMLAudioElement | null>(null);
+const audioUrl = ref("");
+const audioBusy = ref(false);
+const audioError = ref("");
+const playing = ref(false);
+const audioTime = ref(0);
+const audioDuration = ref(0);
+const volumeValue = ref(1);
+const mutedValue = ref(false);
+
+const dialogue = ref<SoundCacheDialogue | null>(null);
+const dialogueBusy = ref(false);
+const dialogueError = ref("");
+
 let analyzeToken = 0;
 let detailToken = 0;
+let audioToken = 0;
+let dialogueToken = 0;
+let audioBlobUrl: string | null = null;
+let audioRaf = 0;
+
+function stopAudioTicker() {
+  if (audioRaf) {
+    cancelAnimationFrame(audioRaf);
+    audioRaf = 0;
+  }
+}
+
+function startAudioTicker() {
+  stopAudioTicker();
+  const tick = () => {
+    const el = audioEl.value;
+    if (!el || el.paused) {
+      audioRaf = 0;
+      return;
+    }
+    audioTime.value = el.currentTime;
+    audioRaf = requestAnimationFrame(tick);
+  };
+  audioRaf = requestAnimationFrame(tick);
+}
+
+/** 释放上一次预览的 Blob URL；data URL（浏览器预览模式）不用释放。 */
+function releaseAudio() {
+  stopAudioTicker();
+  audioEl.value?.pause();
+  if (audioBlobUrl) {
+    URL.revokeObjectURL(audioBlobUrl);
+    audioBlobUrl = null;
+  }
+  audioUrl.value = "";
+  playing.value = false;
+  audioTime.value = 0;
+  audioDuration.value = 0;
+}
+
+function resetAudio() {
+  audioToken++;
+  releaseAudio();
+  audioBusy.value = false;
+  audioError.value = "";
+  dialogueToken++;
+  dialogue.value = null;
+  dialogueBusy.value = false;
+  dialogueError.value = "";
+}
 
 async function runAnalyze() {
   const target = props.dir;
   const token = ++analyzeToken;
   error.value = "";
   detailToken++;
+  resetAudio();
   selected.value = null;
   detail.value = null;
   detailBusy.value = false;
@@ -78,6 +150,8 @@ watch(
       analysis.value = null;
       error.value = "";
       busy.value = false;
+      resetAudio();
+      selected.value = null;
       return;
     }
     void runAnalyze();
@@ -119,11 +193,58 @@ const filtered = computed(() => {
   });
 });
 
-const pageCount = computed(() => Math.max(1, Math.ceil(filtered.value.length / PAGE_SIZE)));
+/** 缓存键本身就是 ASCII 升序；字符串比较也用字节序，保持和原缓存一致。 */
+function cmpText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareEntries(a: SoundCacheEntry, b: SoundCacheEntry): number {
+  let value = 0;
+  switch (sortKey.value) {
+    case "index":
+      value = a.index - b.index;
+      break;
+    case "path":
+      value = cmpText(a.path, b.path);
+      break;
+    case "format":
+      value = cmpText(a.formatLabel, b.formatLabel) || cmpText(a.path, b.path);
+      break;
+    case "duration":
+      value = a.duration - b.duration || cmpText(a.path, b.path);
+      break;
+    case "extra":
+      value =
+        Number(a.hasExtra) - Number(b.hasExtra) ||
+        a.phonemeCount - b.phonemeCount ||
+        cmpText(a.path, b.path);
+      break;
+  }
+  return sortDesc.value ? -value : value;
+}
+
+const sorted = computed(() => [...filtered.value].sort(compareEntries));
+const pageCount = computed(() => Math.max(1, Math.ceil(sorted.value.length / PAGE_SIZE)));
 const paged = computed(() => {
   const start = (page.value - 1) * PAGE_SIZE;
-  return filtered.value.slice(start, start + PAGE_SIZE);
+  return sorted.value.slice(start, start + PAGE_SIZE);
 });
+
+function toggleSort(key: SortKey) {
+  if (sortKey.value === key) {
+    sortDesc.value = !sortDesc.value;
+  } else {
+    sortKey.value = key;
+    // 时长 / 口型数量第一次点击看大的，更符合直觉
+    sortDesc.value = key === "duration" || key === "extra";
+  }
+  page.value = 1;
+}
+
+function sortArrow(key: SortKey): string {
+  if (sortKey.value !== key) return "↕";
+  return sortDesc.value ? "↓" : "↑";
+}
 
 watch([keyword, filter], () => {
   page.value = 1;
@@ -140,6 +261,8 @@ async function selectEntry(entry: SoundCacheEntry) {
   detail.value = null;
   detailError.value = "";
   const token = ++detailToken;
+  void loadAudio(entry);
+  void loadDialogue(entry);
   if (!entry.hasExtra) {
     detailBusy.value = false;
     return;
@@ -157,7 +280,181 @@ async function selectEntry(entry: SoundCacheEntry) {
   }
 }
 
-const ipaText = computed(() => detail.value?.phonemes.map((p) => p.ipa).join(" ") ?? "");
+/* ---------- 音频预览 ---------- */
+
+/** `sound.cache` 里的键是 `sound\相对路径`，换回 sound 目录下的真实文件。 */
+function audioFilePath(entry: SoundCacheEntry): string {
+  const cache = analysis.value?.cachePath ?? "";
+  const soundDir = cache.replace(/[\\/]sound\.cache$/i, "");
+  if (!soundDir) return "";
+  const sep = cache.includes("/") && !cache.includes("\\") ? "/" : "\\";
+  const parts = entry.path
+    .replace(/^sound[\\/]+/i, "")
+    .split(/[\\/]+/)
+    .filter(Boolean);
+  if (!parts.length) return "";
+  return `${soundDir}${sep}${parts.join(sep)}`;
+}
+
+function audioMime(entry: SoundCacheEntry): string {
+  return entry.isMp3 ? "audio/mpeg" : "audio/wav";
+}
+
+async function loadAudio(entry: SoundCacheEntry | null) {
+  const token = ++audioToken;
+  if (!entry) {
+    releaseAudio();
+    audioBusy.value = false;
+    audioError.value = "";
+    return;
+  }
+  releaseAudio();
+  audioError.value = "";
+
+  // 浏览器预览模式没有真实游戏文件，用已有的演示 WAV 让控件可听。
+  if (!IS_TAURI) {
+    audioBusy.value = true;
+    try {
+      const url = await mockApi.soundCacheAudio();
+      if (token !== audioToken) return;
+      audioUrl.value = url;
+    } catch (err) {
+      if (token !== audioToken) return;
+      audioError.value = `演示音频加载失败：${toMessage(err)}`;
+    } finally {
+      if (token === audioToken) audioBusy.value = false;
+    }
+    return;
+  }
+
+  const path = audioFilePath(entry);
+  if (!path) {
+    audioBusy.value = false;
+    return;
+  }
+
+  audioBusy.value = true;
+  try {
+    const bytes = await api.readFileBytes(path);
+    if (token !== audioToken) return;
+    if (!bytes.byteLength) {
+      audioError.value = "音频文件是空的";
+      return;
+    }
+    const blob = new Blob([bytes], { type: audioMime(entry) });
+    audioBlobUrl = URL.createObjectURL(blob);
+    audioUrl.value = audioBlobUrl;
+  } catch (err) {
+    if (token !== audioToken) return;
+    audioError.value = `音频读取失败：${toMessage(err)}`;
+  } finally {
+    if (token === audioToken) audioBusy.value = false;
+  }
+}
+
+/* 自绘播放器：原生 controls 在 WebView 里带一个去不掉的「…」菜单 */
+function fmtAudioTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function onAudioLoaded() {
+  const el = audioEl.value;
+  if (!el) return;
+  applyVolume(el);
+  audioDuration.value = Number.isFinite(el.duration) ? el.duration : 0;
+  volumeValue.value = el.volume;
+  mutedValue.value = el.muted;
+}
+
+function onAudioTime() {
+  const el = audioEl.value;
+  if (!el) return;
+  audioTime.value = el.currentTime;
+  if (Number.isFinite(el.duration)) audioDuration.value = el.duration;
+}
+
+function onAudioPlay() {
+  playing.value = true;
+  startAudioTicker();
+}
+
+function onAudioPause() {
+  playing.value = false;
+  stopAudioTicker();
+}
+
+function onAudioEnded() {
+  playing.value = false;
+  stopAudioTicker();
+  audioTime.value = 0;
+  if (audioEl.value) audioEl.value.currentTime = 0;
+}
+
+async function togglePlay() {
+  const el = audioEl.value;
+  if (!el) return;
+  if (!el.paused) {
+    el.pause();
+    return;
+  }
+  try {
+    await el.play();
+  } catch (err) {
+    audioError.value = `播放失败：${toMessage(err)}`;
+  }
+}
+
+function onSeek(event: Event) {
+  const el = audioEl.value;
+  const value = Number((event.target as HTMLInputElement).value);
+  audioTime.value = value;
+  if (el) el.currentTime = value;
+}
+
+function onVolume(event: Event) {
+  const el = audioEl.value;
+  const value = Number((event.target as HTMLInputElement).value);
+  volumeValue.value = value;
+  mutedValue.value = false;
+  if (!el) return;
+  el.volume = value;
+  el.muted = false;
+  rememberVolume(el);
+}
+
+function toggleMute() {
+  const el = audioEl.value;
+  if (!el) return;
+  el.muted = !el.muted;
+  mutedValue.value = el.muted;
+  rememberVolume(el);
+}
+
+async function loadDialogue(entry: SoundCacheEntry | null) {
+  const token = ++dialogueToken;
+  dialogue.value = null;
+  dialogueError.value = "";
+  if (!entry) {
+    dialogueBusy.value = false;
+    return;
+  }
+  dialogueBusy.value = true;
+  try {
+    const res = await api.soundCacheDialogue(props.dir, entry.index);
+    if (token !== dialogueToken) return;
+    dialogue.value = res;
+  } catch (err) {
+    if (token !== dialogueToken) return;
+    dialogueError.value = toMessage(err);
+  } finally {
+    if (token === dialogueToken) dialogueBusy.value = false;
+  }
+}
+
+onUnmounted(releaseAudio);
 
 const timelineSpan = computed(() => {
   const d = detail.value;
@@ -166,6 +463,27 @@ const timelineSpan = computed(() => {
   for (const p of d.phonemes) max = Math.max(max, p.end);
   for (const e of d.emphasis) max = Math.max(max, e.time);
   return max > 0 ? max : 1;
+});
+
+/** 播放头落在哪个音素区间里：时间轴分段和下面的列表行共用这一个下标。 */
+const activePhoneme = computed(() => {
+  const d = detail.value;
+  if (!d || !d.phonemes.length) return -1;
+  const t = audioTime.value;
+  let containing = -1;
+  let lastStarted = -1;
+  for (let i = 0; i < d.phonemes.length; i += 1) {
+    const p = d.phonemes[i];
+    // 官方 VDAT 里偶有重叠区间，取最近开始的那个，避免被前一个吞掉。
+    if (t >= p.start && t <= p.end) {
+      if (containing < 0 || p.start > d.phonemes[containing].start) containing = i;
+    }
+    // 音素之间留出极小间隙时沿用上一个，避免高亮闪断。
+    if (p.start <= t && (lastStarted < 0 || p.start >= d.phonemes[lastStarted].start)) {
+      lastStarted = i;
+    }
+  }
+  return containing >= 0 ? containing : lastStarted;
 });
 
 function segStyle(p: SoundCachePhoneme) {
@@ -327,10 +645,51 @@ function fmtDate(ms: number): string {
       <div class="sca-body">
         <div class="sca-list">
           <div class="sca-row sca-row-head">
-            <span class="c-path">路径</span>
-            <span class="c-fmt">格式</span>
-            <span class="c-dur">时长</span>
-            <span class="c-extra">口型</span>
+            <button
+              type="button"
+              class="sca-sort c-index"
+              :class="{ on: sortKey === 'index' }"
+              title="点击按缓存序号排序"
+              @click="toggleSort('index')"
+            >
+              # <span class="sca-sort-arrow">{{ sortArrow('index') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sca-sort c-path"
+              :class="{ on: sortKey === 'path' }"
+              title="点击按路径排序"
+              @click="toggleSort('path')"
+            >
+              路径 <span class="sca-sort-arrow">{{ sortArrow('path') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sca-sort c-fmt"
+              :class="{ on: sortKey === 'format' }"
+              title="点击按格式排序"
+              @click="toggleSort('format')"
+            >
+              格式 <span class="sca-sort-arrow">{{ sortArrow('format') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sca-sort c-dur"
+              :class="{ on: sortKey === 'duration' }"
+              title="点击按时长排序"
+              @click="toggleSort('duration')"
+            >
+              时长 <span class="sca-sort-arrow">{{ sortArrow('duration') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sca-sort c-extra"
+              :class="{ on: sortKey === 'extra' }"
+              title="点击按口型数量排序"
+              @click="toggleSort('extra')"
+            >
+              口型 <span class="sca-sort-arrow">{{ sortArrow('extra') }}</span>
+            </button>
           </div>
           <div class="sca-rows">
             <button
@@ -342,6 +701,7 @@ function fmtDate(ms: number): string {
               :title="e.path"
               @click="selectEntry(e)"
             >
+              <span class="c-index mono">{{ e.index }}</span>
               <span class="c-path mono">{{ e.path }}</span>
               <span class="c-fmt">{{ e.formatLabel }}</span>
               <span class="c-dur mono">{{ fmtDuration(e.duration) }}</span>
@@ -436,6 +796,98 @@ function fmtDate(ms: number): string {
               </template>
             </dl>
 
+            <div class="sca-audio">
+              <div class="sca-audio-title">
+                <Icon name="audio" :size="13" />
+                音频预览
+                <button
+                  class="link"
+                  type="button"
+                  :disabled="audioBusy"
+                  @click="loadAudio(selected)"
+                >
+                  重新加载
+                </button>
+              </div>
+              <audio
+                v-if="audioUrl"
+                ref="audioEl"
+                class="sca-audio-native"
+                preload="metadata"
+                :src="audioUrl"
+                @error="audioError = '浏览器无法解码这个音频文件（可能是游戏专用压缩格式）'"
+                @loadedmetadata="onAudioLoaded"
+                @timeupdate="onAudioTime"
+                @play="onAudioPlay"
+                @pause="onAudioPause"
+                @ended="onAudioEnded"
+                @volumechange="onAudioLoaded"
+              />
+              <div v-if="audioUrl" class="sca-audio-player">
+                <button
+                  class="sca-audio-btn"
+                  type="button"
+                  :title="playing ? '暂停' : '播放'"
+                  @click="togglePlay"
+                >
+                  <Icon :name="playing ? 'pause' : 'play'" :size="14" />
+                </button>
+                <span class="sca-audio-time mono">
+                  {{ fmtAudioTime(audioTime) }} / {{ fmtAudioTime(audioDuration) }}
+                </span>
+                <input
+                  class="sca-audio-seek"
+                  type="range"
+                  min="0"
+                  :max="audioDuration || 0"
+                  step="0.01"
+                  :value="audioTime"
+                  title="播放进度"
+                  @input="onSeek"
+                />
+                <button
+                  class="sca-audio-btn"
+                  type="button"
+                  :class="{ muted: mutedValue }"
+                  :title="mutedValue ? '取消静音' : '静音'"
+                  @click="toggleMute"
+                >
+                  <Icon name="audio" :size="14" />
+                </button>
+                <input
+                  class="sca-audio-volume"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.01"
+                  :value="volumeValue"
+                  title="音量"
+                  @input="onVolume"
+                />
+              </div>
+              <p v-else-if="audioBusy" class="faint sca-audio-hint">正在读取音频…</p>
+              <p v-else-if="audioError" class="sca-audio-error">{{ audioError }}</p>
+              <p v-else class="faint sca-audio-hint">没有找到对应的音频文件</p>
+
+              <div class="sca-dialogue">
+                <div class="sca-dialogue-head">
+                  <span>台词</span>
+                  <span v-if="dialogue?.source === 'vdat'" class="sca-dialogue-src">WAV 内嵌</span>
+                  <span
+                    v-else-if="dialogue?.source === 'script'"
+                    class="sca-dialogue-src"
+                    :title="dialogue?.script ?? ''"
+                  >
+                    语音脚本
+                  </span>
+                </div>
+                <p v-if="dialogueBusy" class="faint sca-audio-hint">正在读取台词…</p>
+                <p v-else-if="dialogueError" class="sca-audio-error">{{ dialogueError }}</p>
+                <p v-else-if="dialogue?.text" class="sca-dialogue-text">{{ dialogue.text }}</p>
+                <p v-else class="faint sca-audio-hint">没有提取到台词（可能是纯音效）</p>
+              </div>
+            </div>
+
             <div class="sca-extra">
               <div class="sca-extra-title">
                 <Icon name="audio" :size="13" />
@@ -463,18 +915,34 @@ function fmtDate(ms: number): string {
                 </div>
 
                 <template v-if="detail.phonemes.length">
-                  <div class="sca-ipa mono">{{ ipaText }}</div>
+                  <div class="sca-ipa mono">
+                    <span
+                      v-for="(p, i) in detail.phonemes"
+                      :key="i"
+                      class="sca-ipa-ph"
+                      :class="{ on: activePhoneme === i }"
+                      :title="`${p.ipa} ${fmtSec3(p.start)}–${fmtSec3(p.end)}`"
+                    >
+                      {{ p.ipa }}
+                    </span>
+                  </div>
                   <div class="sca-timeline" aria-hidden="true">
                     <span
                       v-for="(p, i) in detail.phonemes"
                       :key="i"
                       class="sca-seg"
+                      :class="{ on: activePhoneme === i }"
                       :style="segStyle(p)"
                       :title="`${p.ipa} ${fmtSec3(p.start)}–${fmtSec3(p.end)}`"
                     />
                   </div>
                   <div class="sca-ph-list">
-                    <div v-for="(p, i) in detail.phonemes" :key="i" class="sca-ph-row">
+                    <div
+                      v-for="(p, i) in detail.phonemes"
+                      :key="i"
+                      class="sca-ph-row"
+                      :class="{ on: activePhoneme === i }"
+                    >
                       <span class="sca-ph-idx mono">{{ i + 1 }}</span>
                       <span class="sca-ph-ipa">{{ p.ipa }}</span>
                       <span class="sca-ph-code mono">0x{{ p.code.toString(16).padStart(4, "0") }}</span>
@@ -491,7 +959,7 @@ function fmtDate(ms: number): string {
                   <div class="sca-ph-list">
                     <div v-for="(em, i) in detail.emphasis" :key="i" class="sca-ph-row">
                       <span class="sca-ph-idx mono">{{ i + 1 }}</span>
-                      <span class="sca-ph-ipa">{{ fmtSec3(em.time) }} s</span>
+                      <span class="sca-ph-em-time mono">{{ fmtSec3(em.time) }} s</span>
                       <span class="sca-ph-code mono">权重 {{ em.weight }}</span>
                     </div>
                   </div>
@@ -784,7 +1252,7 @@ function fmtDate(ms: number): string {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr) 380px;
   gap: 12px;
 }
 
@@ -810,7 +1278,7 @@ function fmtDate(ms: number): string {
 
 .sca-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 176px 72px 122px;
+  grid-template-columns: 54px minmax(0, 1fr) 150px 62px 104px;
   align-items: center;
   gap: 8px;
   padding: 0 10px;
@@ -825,6 +1293,40 @@ function fmtDate(ms: number): string {
   color: var(--text-3);
   font-size: 10.5px;
   font-weight: 600;
+}
+
+.sca-sort {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sca-sort:hover,
+.sca-sort.on {
+  color: var(--text);
+}
+
+.sca-sort-arrow {
+  flex: 0 0 auto;
+  font-size: 9px;
+  color: var(--text-3);
+}
+
+.sca-sort.on .sca-sort-arrow {
+  color: var(--accent-text);
+}
+
+.sca-sort.c-dur {
+  justify-content: flex-end;
+  text-align: right;
 }
 
 .sca-rows {
@@ -854,6 +1356,15 @@ function fmtDate(ms: number): string {
 
 .sca-item.on .c-path {
   color: var(--accent-text);
+}
+
+.c-index {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--text-3);
 }
 
 .c-path {
@@ -985,6 +1496,133 @@ function fmtDate(ms: number): string {
   word-break: break-all;
 }
 
+.sca-audio {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.sca-audio-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.sca-audio-title .link {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 400;
+}
+
+.sca-audio-native {
+  display: none;
+}
+
+.sca-audio-player {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.sca-audio-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.sca-audio-btn:hover {
+  color: var(--text);
+  border-color: var(--accent-line, var(--border));
+}
+
+.sca-audio-btn.muted {
+  color: var(--text-3);
+  opacity: 0.6;
+}
+
+.sca-audio-time {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.sca-audio-seek {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.sca-audio-volume {
+  flex: 0 0 46px;
+  width: 46px;
+  height: 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.sca-audio-hint,
+.sca-audio-error {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.sca-audio-error {
+  color: var(--danger);
+}
+
+.sca-dialogue {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--border);
+}
+
+.sca-dialogue-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.sca-dialogue-src {
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-2);
+  font-size: 10px;
+}
+
+.sca-dialogue-text {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .sca-fields {
   margin: 0 0 10px;
   padding: 8px 10px;
@@ -1067,6 +1705,20 @@ function fmtDate(ms: number): string {
   word-break: break-word;
 }
 
+.sca-ipa-ph {
+  display: inline-block;
+  margin-right: 0.32em;
+  padding: 0 2px;
+  border-radius: 3px;
+  transition: background 0.1s, color 0.1s;
+}
+
+.sca-ipa-ph.on {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
 .sca-timeline {
   position: relative;
   height: 14px;
@@ -1087,6 +1739,11 @@ function fmtDate(ms: number): string {
 
 .sca-seg:nth-child(even) {
   background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.sca-seg.on {
+  background: var(--accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 70%, transparent);
 }
 
 .sca-ph-list {
@@ -1111,6 +1768,16 @@ function fmtDate(ms: number): string {
   border-bottom: none;
 }
 
+.sca-ph-row.on {
+  background: var(--accent-soft);
+}
+
+.sca-ph-row.on .sca-ph-ipa,
+.sca-ph-row.on .sca-ph-code,
+.sca-ph-row.on .sca-ph-time {
+  color: var(--accent-text);
+}
+
 .sca-ph-idx {
   flex: 0 0 22px;
   color: var(--text-3);
@@ -1120,6 +1787,13 @@ function fmtDate(ms: number): string {
   flex: 0 0 34px;
   font-size: 12px;
   color: var(--text);
+  white-space: nowrap;
+}
+
+.sca-ph-em-time {
+  flex: 0 0 58px;
+  color: var(--text);
+  white-space: nowrap;
 }
 
 .sca-ph-code {

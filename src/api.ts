@@ -71,6 +71,7 @@ import type {
   ServerBlockRule,
   Settings,
   SoundCacheAnalysis,
+  SoundCacheDialogue,
   SoundCacheEntryExtra,
   SoundCacheProgress,
   SoundCacheResult,
@@ -1108,6 +1109,14 @@ export const api = {
       "sound_cache_entry_extra",
       { dir, index },
       () => mockApi.soundCacheEntryExtra(dir, index),
+    ),
+
+  /** 工具箱「音效缓存」：读取指定条目的台词（WAV VDAT / 语音脚本注释） */
+  soundCacheDialogue: (dir: string, index: number) =>
+    call<SoundCacheDialogue>(
+      "sound_cache_dialogue",
+      { dir, index },
+      () => mockApi.soundCacheDialogue(dir, index),
     ),
 
   /** 在资源管理器里定位文件（选中它）；文件不在时后端会退回父目录，返回 false */

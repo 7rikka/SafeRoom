@@ -2,7 +2,9 @@
 
 use super::prelude::*;
 
-use crate::l4d2::sound_cache::{self, SoundCacheAnalysis, SoundCacheEntryExtra, SoundCacheResult};
+use crate::l4d2::sound_cache::{
+    self, SoundCacheAnalysis, SoundCacheDialogue, SoundCacheEntryExtra, SoundCacheResult,
+};
 
 /// 重建进度事件名：`{ done, total, current }`
 pub const PROGRESS_EVENT: &str = "sound_cache://progress";
@@ -61,4 +63,13 @@ pub async fn sound_cache_entry_extra(dir: String, index: usize) -> AppResult<Sou
     tauri::async_runtime::spawn_blocking(move || sound_cache::entry_extra(&path, index))
         .await
         .map_err(|e| AppError::other(format!("解码任务异常: {e}")))?
+}
+
+/// 取指定条目的台词：优先 WAV 内嵌 VDAT，退回语音脚本注释。
+#[tauri::command]
+pub async fn sound_cache_dialogue(dir: String, index: usize) -> AppResult<SoundCacheDialogue> {
+    let path = PathBuf::from(dir.trim());
+    tauri::async_runtime::spawn_blocking(move || sound_cache::dialogue(&path, index))
+        .await
+        .map_err(|e| AppError::other(format!("台词读取任务异常: {e}")))?
 }
