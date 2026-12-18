@@ -1250,6 +1250,26 @@ pub fn entry_extra(selected: &Path, index: usize) -> AppResult<SoundCacheEntryEx
     })
 }
 
+/// 一行注释是否是被 `//` 注释掉的 soundscript 配置，而不是台词。
+/// 配置块的特征：结构符 `{` / `}`，或 `"key" "value"` 键值对
+/// （如 `//"channel" "CHAN_STATIC"`）。这类块常被 `snippet_for` 连着 wave 行
+/// 一起抓进来，必须整块排除，否则会把配置碎片当成台词显示。
+fn looks_like_script_config(line: &str) -> bool {
+    let t = line.trim();
+    if t == "{" || t == "}" {
+        return true;
+    }
+    if t.starts_with('"') {
+        if let Some(rel) = t[1..].find('"') {
+            let rest = t[rel + 2..].trim_start();
+            if rest.starts_with('"') {
+                return true; // "key" "value"
+            }
+        }
+    }
+    false
+}
+
 /// 取指定缓存条目的台词：先读 WAV 内嵌 VDAT 的 PLAINTEXT，缺失时退回
 /// 原版 `scripts/game_sounds_*.txt` 里这条 WAV 上方的 `//` 注释。
 pub fn dialogue(selected: &Path, index: usize) -> AppResult<SoundCacheDialogue> {
@@ -1312,6 +1332,14 @@ pub fn dialogue(selected: &Path, index: usize) -> AppResult<SoundCacheDialogue> 
         let Some(comment) = ctx.comment else {
             continue;
         };
+        // 注释块里若混进了被注释掉的配置（条目名、{ }、"key" "value"），
+        // 说明这段注释不是台词（常见于环境音效脚本），整段丢弃换下一个来源。
+        if comment.lines().any(|l| {
+            let s = l.trim().trim_start_matches("//").trim();
+            looks_like_script_config(s)
+        }) {
+            continue;
+        }
         let lines: Vec<String> = comment
             .lines()
             .map(|l| l.trim().trim_start_matches("//").trim().to_string())
@@ -1527,6 +1555,20 @@ mod tests {
             Some("Take it. Hell, I don’t need it…")
         );
         assert_eq!(vdat_plaintext(b"VERSION 1.0\nWORDS\n{\n}\n"), None);
+    }
+
+    #[test]
+    fn script_comment_with_config_block_is_not_dialogue() {
+        // 环境音效脚本里被 `//` 注释掉的整块配置，不能当成台词
+        let config = "//\"train_wheels\"\n//{\n//\t\"channel\"\t\"CHAN_STATIC\"\n//\t\"volume\"\t\"1.000000\"\n//\t\"wave\"\t\t\"ambient/alarms/train_crossing_bell_loop1.wav\"\n//}";
+        assert!(config
+            .lines()
+            .any(|l| looks_like_script_config(l.trim().trim_start_matches("//").trim())));
+        // 真正的语音台词注释不含配置结构
+        let dialogue_comment = "//Adrenaline shot here!\n//(Coach) Get up, get up!";
+        assert!(!dialogue_comment
+            .lines()
+            .any(|l| looks_like_script_config(l.trim().trim_start_matches("//").trim())));
     }
 
     #[test]

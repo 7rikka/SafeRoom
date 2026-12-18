@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { api, IS_TAURI, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import { applyVolume, rememberVolume } from "@/composables/useMediaVolume";
 import { mockApi } from "../mock";
-import { formatBytes } from "@/utils";
+import { useToast } from "@/composables/useToast";
+import { copyText, formatBytes } from "@/utils";
 import type {
   PhonemeId,
   SoundCacheAnalysis,
@@ -27,6 +28,15 @@ const props = defineProps<{
 const analysis = ref<SoundCacheAnalysis | null>(null);
 const busy = ref(false);
 const error = ref("");
+const toast = useToast();
+
+/** 点详情头部的路径复制到剪贴板，方便拿去搜索 / 分享 */
+async function copyEntryPath() {
+  if (!selected.value) return;
+  const ok = await copyText(selected.value.path);
+  if (ok) toast.success("已复制资源路径");
+  else toast.error("复制失败，可以手动选中文本");
+}
 
 type FilterKey = "all" | "extra" | "plain" | "wav" | "mp3";
 const filter = ref<FilterKey>("all");
@@ -42,6 +52,8 @@ const selected = ref<SoundCacheEntry | null>(null);
 const detail = ref<SoundCacheEntryExtra | null>(null);
 const detailBusy = ref(false);
 const detailError = ref("");
+/** 详情卡滚动容器：切换条目时回到顶部，避免上一条的滚动位置让内容看起来跳动 */
+const detailScrollEl = ref<HTMLElement | null>(null);
 
 const audioEl = ref<HTMLAudioElement | null>(null);
 const audioUrl = ref("");
@@ -330,13 +342,17 @@ watch(pageCount, (n) => {
 
 async function selectEntry(entry: SoundCacheEntry) {
   selected.value = entry;
-  detail.value = null;
   detailError.value = "";
+  // 切换时先回到顶部；保留上一条的详情直到新的就绪，避免内容先塌缩再撑开导致滚动条抽搐
+  void nextTick(() => {
+    if (detailScrollEl.value) detailScrollEl.value.scrollTop = 0;
+  });
   const token = ++detailToken;
   void loadAudio(entry);
   void loadDialogue(entry);
   if (!entry.hasExtra) {
     detailBusy.value = false;
+    detail.value = null;
     return;
   }
   detailBusy.value = true;
@@ -626,7 +642,6 @@ function fmtDate(ms: number): string {
       <div v-if="analysis" class="sca-tool-right faint">
         <span>{{ formatBytes(analysis.cacheSize) }}</span>
         <span v-if="analysis.modifiedMs">修改于 {{ fmtDate(analysis.modifiedMs) }}</span>
-        <span class="mono">头部 {{ analysis.header.join(" / ") }}</span>
       </div>
     </div>
 
@@ -678,16 +693,6 @@ function fmtDate(ms: number): string {
             <b>{{ fmtTotalDuration(analysis.totalDuration) }}</b>
             <span>PCM 总时长</span>
           </div>
-        </div>
-        <div class="sca-formats">
-          <span v-for="f in analysis.formats" :key="f.label" class="sca-fmt">
-            <b class="mono">{{ f.count }}</b>
-            {{ f.label }}
-          </span>
-          <span v-if="analysis.otherCount" class="sca-fmt is-warn">
-            <b class="mono">{{ analysis.otherCount }}</b>
-            未知格式
-          </span>
         </div>
       </div>
 
@@ -811,7 +816,11 @@ function fmtDate(ms: number): string {
           </div>
         </div>
 
-        <aside class="sca-detail">
+        <aside
+          ref="detailScrollEl"
+          class="sca-detail"
+          :class="{ 'sca-detail-refreshing': detailBusy && detail }"
+        >
           <div v-if="!selected" class="sca-detail-empty">
             <span class="sca-empty-mark"><Icon name="file" :size="22" /></span>
             <p>点左侧条目查看解码详情</p>
@@ -819,10 +828,17 @@ function fmtDate(ms: number): string {
           </div>
 
           <template v-else>
-            <div class="sca-detail-head">
-              <div class="sca-detail-path mono" :title="selected.path">{{ selected.path }}</div>
-              <span class="chip mono">#{{ selected.index }}</span>
-            </div>
+              <div class="sca-detail-head">
+                <button
+                  type="button"
+                  class="sca-detail-path mono"
+                  :title="`点击复制：${selected.path}`"
+                  @click="copyEntryPath"
+                >
+                  {{ selected.path }}
+                </button>
+                <span class="chip mono">#{{ selected.index }}</span>
+              </div>
 
             <dl class="sca-fields">
               <div>
@@ -1136,10 +1152,8 @@ function fmtDate(ms: number): string {
 
 .sca-path {
   min-width: 0;
-  max-width: 520px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   font-size: 10.5px;
   color: var(--text-3);
 }
@@ -1211,7 +1225,6 @@ function fmtDate(ms: number): string {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
   gap: 7px;
-  margin-bottom: 8px;
 }
 
 .sca-stat {
@@ -1233,34 +1246,6 @@ function fmtDate(ms: number): string {
 .sca-stat span {
   font-size: 10.5px;
   color: var(--text-3);
-}
-
-.sca-formats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px 6px;
-}
-
-.sca-fmt {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  padding: 3px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--panel);
-  font-size: 10.5px;
-  color: var(--text-3);
-}
-
-.sca-fmt b {
-  font-weight: 600;
-  color: var(--text-2);
-}
-
-.sca-fmt.is-warn {
-  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
-  color: var(--danger);
 }
 
 /* ---------- 筛选 ---------- */
@@ -1655,10 +1640,19 @@ function fmtDate(ms: number): string {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  /* 内容高度在切换条目时会多次变化：关掉浏览器滚动锚定、常驻滚动条槽，避免滚动条来回抽搐 */
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
   padding: 11px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--panel-2);
+}
+
+/* 切换条目时保留上一条内容直到新的就绪，用半透明提示「更新中」而不是塌缩成空白 */
+.sca-detail-refreshing > :not(.sca-detail-head) {
+  opacity: 0.45;
+  transition: opacity 0.12s ease;
 }
 
 .sca-detail-empty {
@@ -1687,10 +1681,20 @@ function fmtDate(ms: number): string {
 
 .sca-detail-path {
   min-width: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  text-align: left;
+  cursor: pointer;
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--text);
   word-break: break-all;
+}
+
+.sca-detail-path:hover {
+  color: var(--accent-text, var(--accent));
+  text-decoration: underline;
 }
 
 .sca-audio {
