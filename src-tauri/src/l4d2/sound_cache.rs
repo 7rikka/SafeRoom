@@ -545,59 +545,90 @@ fn vdat_plaintext(vdat: &[u8]) -> Option<String> {
     None
 }
 
-/// VDAT 里的音素数字 ID → `sound.cache` 里存的 IPA 码点（与官方缓存逐条核对过）
+/// 音素对照的单一数据源：(VDAT 数字 ID, `sound.cache` 里的 IPA 码点, 可读字符)。
+/// 解析用的 [`phoneme_code`] / [`ipa_for_code`] 与前端悬浮对照表都从这张表派生，
+/// 免得改了一处忘了另一处（与官方缓存逐条核对过）。
+const PHONEME_TABLE: &[(u16, u16, char)] = &[
+    (95, 0x5f, '_'),   // <sil>
+    (97, 0x61, 'a'),
+    (98, 0x62, 'b'),
+    (100, 0x64, 'd'),
+    (101, 0x65, 'e'),
+    (102, 0x66, 'f'),
+    (103, 0x67, 'g'),
+    (104, 0x68, 'h'),
+    (105, 0x69, 'i'),
+    (106, 0x6a, 'j'),
+    (107, 0x6b, 'k'),
+    (108, 0x6c, 'l'),
+    (109, 0x6d, 'm'),
+    (110, 0x6e, 'n'),
+    (111, 0x6f, 'o'),
+    (112, 0x70, 'p'),
+    (114, 0x72, 'r'),
+    (115, 0x73, 's'),
+    (116, 0x74, 't'),
+    (117, 0x75, 'u'),
+    (118, 0x76, 'v'),
+    (119, 0x77, 'w'),
+    (122, 0x7a, 'z'),
+    (230, 0xe6, 'æ'),
+    (240, 0xf0, 'ð'),
+    (331, 0x14b, 'ŋ'),
+    (593, 0x251, 'ɑ'),
+    (596, 0x254, 'ɔ'),
+    (601, 0x259, 'ə'),
+    (602, 0x25a, 'ɚ'),
+    (603, 0x25b, 'ɛ'),
+    (604, 0x25c, 'ɜ'),
+    (605, 0x25d, 'ɝ'),
+    (609, 0x261, 'ɡ'),
+    (614, 0x266, 'ɦ'),
+    (616, 0x268, 'ɨ'),
+    (618, 0x26a, 'ɪ'),
+    (619, 0x26b, 'ɫ'),
+    (633, 0x279, 'ɹ'),
+    (635, 0x27b, 'ɻ'),
+    (638, 0x27e, 'ɾ'),
+    (643, 0x283, 'ʃ'),
+    (650, 0x28a, 'ʊ'),
+    (652, 0x28c, 'ʌ'),
+    (658, 0x292, 'ʒ'),
+    (676, 0x2a4, 'ʤ'),
+    (679, 0x2a7, 'ʧ'),
+    (952, 0x3b8, 'θ'),
+];
+
+/// 对照表里的一行，供前端悬浮面板展示。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhonemeId {
+    /// VDAT 文本里的音素数字 ID
+    pub pid: u16,
+    /// `sound.cache` 里实际存的 IPA 码点
+    pub code: u16,
+    /// 可读的 IPA 字符
+    pub ipa: String,
+}
+
+/// 完整音素 ID 对照表（按数字 ID 升序）。
+pub fn phoneme_table() -> Vec<PhonemeId> {
+    PHONEME_TABLE
+        .iter()
+        .map(|(pid, code, ipa)| PhonemeId {
+            pid: *pid,
+            code: *code,
+            ipa: ipa.to_string(),
+        })
+        .collect()
+}
+
+/// VDAT 里的音素数字 ID → `sound.cache` 里存的 IPA 码点。
 fn phoneme_code(pid: u16) -> Option<u16> {
-    Some(match pid {
-        95 => 0x5f,   // <sil> _
-        97 => 0x61,   // a
-        98 => 0x62,   // b
-        100 => 0x64,  // d
-        101 => 0x65,  // e
-        102 => 0x66,  // f
-        103 => 0x67,  // g
-        104 => 0x68,  // h
-        105 => 0x69,  // i
-        106 => 0x6a,  // j
-        107 => 0x6b,  // k
-        108 => 0x6c,  // l
-        109 => 0x6d,  // m
-        110 => 0x6e,  // n
-        111 => 0x6f,  // o
-        112 => 0x70,  // p
-        114 => 0x72,  // r
-        115 => 0x73,  // s
-        116 => 0x74,  // t
-        117 => 0x75,  // u
-        118 => 0x76,  // v
-        119 => 0x77,  // w
-        122 => 0x7a,  // z
-        230 => 0xe6,  // æ
-        240 => 0xf0,  // ð
-        331 => 0x14b, // ŋ
-        593 => 0x251, // ɑ
-        596 => 0x254, // ɔ
-        601 => 0x259, // ə
-        602 => 0x25a, // ɚ
-        603 => 0x25b, // ɛ
-        604 => 0x25c, // ɜ
-        605 => 0x25d, // ɝ
-        609 => 0x261, // ɡ
-        614 => 0x266, // ɦ
-        616 => 0x268, // ɨ
-        618 => 0x26a, // ɪ
-        619 => 0x26b, // ɫ
-        633 => 0x279, // ɹ
-        635 => 0x27b, // ɻ
-        638 => 0x27e, // ɾ
-        643 => 0x283, // ʃ
-        650 => 0x28a, // ʊ
-        652 => 0x28c, // ʌ
-        658 => 0x292, // ʒ
-        676 => 0x2a4, // ʤ
-        679 => 0x2a7, // ʧ
-        952 => 0x3b8, // θ
-        _ => return None,
-    })
+    PHONEME_TABLE
+        .iter()
+        .find(|(p, _, _)| *p == pid)
+        .map(|(_, code, _)| *code)
 }
 
 /// 把 WAV 里的 `VDAT` 文本编译成 `sound.cache` 的二进制口型附加块。
@@ -1028,61 +1059,17 @@ fn decode_extra(extra: &[u8]) -> DecodedExtra {
     out
 }
 
-/// `sound.cache` 里的 IPA 码点 → 可读字符（与 [`phoneme_code`] 互逆）
+/// `sound.cache` 里的 IPA 码点 → 可读字符（与 [`phoneme_code`] 互逆）。
+/// 从 [`PHONEME_TABLE`] 反查，0 是空音素，未知码点原样显示。
 fn ipa_for_code(code: u16) -> String {
-    let ch = match code {
-        0x5f => '_',
-        0x61 => 'a',
-        0x62 => 'b',
-        0x64 => 'd',
-        0x65 => 'e',
-        0x66 => 'f',
-        0x67 => 'g',
-        0x68 => 'h',
-        0x69 => 'i',
-        0x6a => 'j',
-        0x6b => 'k',
-        0x6c => 'l',
-        0x6d => 'm',
-        0x6e => 'n',
-        0x6f => 'o',
-        0x70 => 'p',
-        0x72 => 'r',
-        0x73 => 's',
-        0x74 => 't',
-        0x75 => 'u',
-        0x76 => 'v',
-        0x77 => 'w',
-        0x7a => 'z',
-        0xe6 => 'æ',
-        0xf0 => 'ð',
-        0x14b => 'ŋ',
-        0x251 => 'ɑ',
-        0x254 => 'ɔ',
-        0x259 => 'ə',
-        0x25a => 'ɚ',
-        0x25b => 'ɛ',
-        0x25c => 'ɜ',
-        0x25d => 'ɝ',
-        0x261 => 'ɡ',
-        0x266 => 'ɦ',
-        0x268 => 'ɨ',
-        0x26a => 'ɪ',
-        0x26b => 'ɫ',
-        0x279 => 'ɹ',
-        0x27b => 'ɻ',
-        0x27e => 'ɾ',
-        0x283 => 'ʃ',
-        0x28a => 'ʊ',
-        0x28c => 'ʌ',
-        0x292 => 'ʒ',
-        0x2a4 => 'ʤ',
-        0x2a7 => 'ʧ',
-        0x3b8 => 'θ',
-        0 => return "∅".to_string(),
-        _ => return format!("[0x{code:04x}]"),
-    };
-    ch.to_string()
+    if code == 0 {
+        return "∅".to_string();
+    }
+    PHONEME_TABLE
+        .iter()
+        .find(|(_, c, _)| *c == code)
+        .map(|(_, _, ipa)| ipa.to_string())
+        .unwrap_or_else(|| format!("[0x{code:04x}]"))
 }
 
 fn cache_file_for_analysis(selected: &Path) -> AppResult<PathBuf> {

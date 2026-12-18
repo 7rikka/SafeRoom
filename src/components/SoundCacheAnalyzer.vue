@@ -6,6 +6,7 @@ import { applyVolume, rememberVolume } from "@/composables/useMediaVolume";
 import { mockApi } from "../mock";
 import { formatBytes } from "@/utils";
 import type {
+  PhonemeId,
   SoundCacheAnalysis,
   SoundCacheDialogue,
   SoundCacheEntry,
@@ -55,6 +56,77 @@ const mutedValue = ref(false);
 const dialogue = ref<SoundCacheDialogue | null>(null);
 const dialogueBusy = ref(false);
 const dialogueError = ref("");
+
+/** 音素 ID 对照表：悬浮入口按需取一次，浮层 Teleport 到 body 免得被详情卡裁掉 */
+const phonemeTable = ref<PhonemeId[]>([]);
+const phonemeTableBusy = ref(false);
+const phonemeTableError = ref("");
+const phonemeTableOpen = ref(false);
+const tablePos = ref({ left: 0, top: 0, maxHeight: 420 });
+let phonemeTableToken = 0;
+let tableCloseTimer = 0;
+
+async function loadPhonemeTable() {
+  if (phonemeTable.value.length || phonemeTableBusy.value) return;
+  const token = ++phonemeTableToken;
+  phonemeTableBusy.value = true;
+  phonemeTableError.value = "";
+  try {
+    const rows = await api.soundCachePhonemeTable();
+    if (token === phonemeTableToken) phonemeTable.value = rows;
+  } catch (err) {
+    if (token === phonemeTableToken) phonemeTableError.value = toMessage(err);
+  } finally {
+    if (token === phonemeTableToken) phonemeTableBusy.value = false;
+  }
+}
+
+/** 悬浮入口：按触发元素定位浮层，优先放下方、空间不够就翻到上方，始终夹在视口内 */
+function openPhonemeTable(ev: Event) {
+  window.clearTimeout(tableCloseTimer);
+  const rect = (ev.currentTarget as HTMLElement).getBoundingClientRect();
+  const width = 300;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const gap = 6;
+
+  // 水平：靠触发元素左边，右侧放不下就往左收
+  const left = Math.max(12, Math.min(rect.left, vw - width - 12));
+
+  // 垂直：下方够放就放下方；不够就翻到上方；都不够就贴视口边，按可用高度收缩
+  const below = vh - rect.bottom - gap - 12;
+  const above = rect.top - gap - 12;
+  let top: number;
+  let maxHeight: number;
+  if (below >= 420) {
+    top = rect.bottom + gap;
+    maxHeight = Math.min(420, below);
+  } else if (above >= 420) {
+    top = rect.top - gap - 420;
+    maxHeight = 420;
+  } else {
+    const useBelow = below >= above;
+    const room = Math.max(140, useBelow ? below : above);
+    maxHeight = room;
+    top = useBelow ? rect.bottom + gap : Math.max(12, rect.top - gap - room);
+  }
+
+  tablePos.value = { left, top, maxHeight };
+  phonemeTableOpen.value = true;
+  void loadPhonemeTable();
+}
+
+/** 离开入口/浮层时留一点缓冲，鼠标能移到浮层上 */
+function scheduleCloseTable() {
+  window.clearTimeout(tableCloseTimer);
+  tableCloseTimer = window.setTimeout(() => {
+    phonemeTableOpen.value = false;
+  }, 140);
+}
+
+function cancelCloseTable() {
+  window.clearTimeout(tableCloseTimer);
+}
 
 let analyzeToken = 0;
 let detailToken = 0;
@@ -454,7 +526,10 @@ async function loadDialogue(entry: SoundCacheEntry | null) {
   }
 }
 
-onUnmounted(releaseAudio);
+onUnmounted(() => {
+  releaseAudio();
+  window.clearTimeout(tableCloseTimer);
+});
 
 const timelineSpan = computed(() => {
   const d = detail.value;
@@ -912,6 +987,16 @@ function fmtDate(ms: number): string {
                   <span class="sca-tag muted">{{ detail.emphasis.length }} 个强调点</span>
                   <span v-if="detail.voiceDuck" class="sca-tag muted">voice_duck</span>
                   <span class="sca-tag muted mono">{{ detail.extraSize }} B</span>
+                  <button
+                    type="button"
+                    class="sca-tag sca-ptable-trigger"
+                    @mouseenter="openPhonemeTable"
+                    @mouseleave="scheduleCloseTable"
+                    @focus="openPhonemeTable"
+                  >
+                    <Icon name="info" :size="11" />
+                    音素 ID 对照表
+                  </button>
                 </div>
 
                 <template v-if="detail.phonemes.length">
@@ -975,6 +1060,36 @@ function fmtDate(ms: number): string {
         </aside>
       </div>
     </template>
+
+    <!-- 音素 ID 对照表：Teleport 到 body，fixed 定位，免得被详情卡的滚动容器裁剪 -->
+    <Teleport to="body">
+      <div
+        v-if="phonemeTableOpen"
+        class="sca-ptable"
+        :style="{ left: `${tablePos.left}px`, top: `${tablePos.top}px`, maxHeight: `${tablePos.maxHeight}px` }"
+        @mouseenter="cancelCloseTable"
+        @mouseleave="scheduleCloseTable"
+      >
+        <div class="sca-ptable-head">
+          <span>音素 ID 对照表</span>
+          <span class="faint">VDAT ID / 码点 / IPA</span>
+        </div>
+        <p v-if="phonemeTableBusy" class="faint sca-ptable-msg">正在读取…</p>
+        <p v-else-if="phonemeTableError" class="sca-ptable-msg sca-ptable-err">{{ phonemeTableError }}</p>
+        <div v-else class="sca-ptable-grid">
+          <div class="sca-ptable-row sca-ptable-row-head">
+            <span class="mono">ID</span>
+            <span class="mono">码点</span>
+            <span>IPA</span>
+          </div>
+          <div v-for="row in phonemeTable" :key="row.pid" class="sca-ptable-row">
+            <span class="mono">{{ row.pid }}</span>
+            <span class="mono">0x{{ row.code.toString(16).padStart(4, '0') }}</span>
+            <span class="mono">{{ row.ipa }}</span>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -1415,6 +1530,88 @@ function fmtDate(ms: number): string {
   border-color: var(--border);
   background: var(--panel);
   color: var(--text-3);
+}
+
+.sca-ptable-trigger {
+  gap: 3px;
+  border-style: dashed;
+  cursor: help;
+}
+
+.sca-ptable-trigger:hover {
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+/* 浮层 body 内定位，不跟随详情卡滚动；z-index 压过页面内容 */
+.sca-ptable {
+  position: fixed;
+  z-index: 9995;
+  width: 300px;
+  /* max-height 由 openPhonemeTable 按视口空间算好后内联写入 */
+  display: flex;
+  flex-direction: column;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  /* toast-bg 在各皮肤明暗主题下都是不透明的，玻璃感的 panel-2 会透出后面的字 */
+  background: var(--toast-bg);
+  box-shadow: var(--shadow-md);
+  font-size: 11px;
+}
+
+.sca-ptable-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.sca-ptable-head .faint {
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.sca-ptable-msg {
+  margin: 4px 0;
+  font-size: 10.5px;
+}
+
+.sca-ptable-err {
+  color: var(--danger);
+}
+
+.sca-ptable-grid {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.sca-ptable-row {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1fr;
+  gap: 8px;
+  padding: 2px 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.sca-ptable-row:last-child {
+  border-bottom: none;
+}
+
+.sca-ptable-row-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--toast-bg);
+  color: var(--text-3);
+  font-size: 10px;
+  font-weight: 600;
 }
 
 .sca-tag.bad {

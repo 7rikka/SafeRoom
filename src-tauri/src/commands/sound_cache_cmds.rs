@@ -3,7 +3,7 @@
 use super::prelude::*;
 
 use crate::l4d2::sound_cache::{
-    self, SoundCacheAnalysis, SoundCacheDialogue, SoundCacheEntryExtra, SoundCacheResult,
+    self, PhonemeId, SoundCacheAnalysis, SoundCacheDialogue, SoundCacheEntryExtra, SoundCacheResult,
 };
 
 /// 重建进度事件名：`{ done, total, current }`
@@ -72,4 +72,11 @@ pub async fn sound_cache_dialogue(dir: String, index: usize) -> AppResult<SoundC
     tauri::async_runtime::spawn_blocking(move || sound_cache::dialogue(&path, index))
         .await
         .map_err(|e| AppError::other(format!("台词读取任务异常: {e}")))?
+}
+
+/// 完整的音素 ID 对照表（VDAT 数字 ID / IPA 码点 / 字符），给分析页悬浮面板用。
+/// 纯静态数据，不需要目录参数、也不用丢到阻塞线程池。
+#[tauri::command]
+pub fn sound_cache_phoneme_table() -> Vec<PhonemeId> {
+    sound_cache::phoneme_table()
 }

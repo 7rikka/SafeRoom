@@ -76,6 +76,7 @@ import type {
   VerifyReport,
   VanillaEntry,
   VanillaPage,
+  PhonemeId,
   SoundCacheAnalysis,
   SoundCacheDialogue,
   SoundCacheEntryExtra,
@@ -3626,6 +3627,25 @@ export const mockApi = {
       source: "vdat",
       script: null,
     };
+  },
+
+  async soundCachePhonemeTable(): Promise<PhonemeId[]> {
+    await delay(20);
+    const pairs: [number, number, string][] = [
+      [95, 0x5f, "_"], [97, 0x61, "a"], [98, 0x62, "b"], [100, 0x64, "d"],
+      [101, 0x65, "e"], [102, 0x66, "f"], [103, 0x67, "g"], [104, 0x68, "h"],
+      [105, 0x69, "i"], [106, 0x6a, "j"], [107, 0x6b, "k"], [108, 0x6c, "l"],
+      [109, 0x6d, "m"], [110, 0x6e, "n"], [111, 0x6f, "o"], [112, 0x70, "p"],
+      [114, 0x72, "r"], [115, 0x73, "s"], [116, 0x74, "t"], [117, 0x75, "u"],
+      [118, 0x76, "v"], [119, 0x77, "w"], [122, 0x7a, "z"], [230, 0xe6, "æ"],
+      [240, 0xf0, "ð"], [331, 0x14b, "ŋ"], [593, 0x251, "ɑ"], [596, 0x254, "ɔ"],
+      [601, 0x259, "ə"], [602, 0x25a, "ɚ"], [603, 0x25b, "ɛ"], [604, 0x25c, "ɜ"],
+      [605, 0x25d, "ɝ"], [609, 0x261, "ɡ"], [614, 0x266, "ɦ"], [616, 0x268, "ɨ"],
+      [618, 0x26a, "ɪ"], [619, 0x26b, "ɫ"], [633, 0x279, "ɹ"], [635, 0x27b, "ɻ"],
+      [638, 0x27e, "ɾ"], [643, 0x283, "ʃ"], [650, 0x28a, "ʊ"], [652, 0x28c, "ʌ"],
+      [658, 0x292, "ʒ"], [676, 0x2a4, "ʤ"], [679, 0x2a7, "ʧ"], [952, 0x3b8, "θ"],
+    ];
+    return pairs.map(([pid, code, ipa]) => ({ pid, code, ipa }));
   },
 
   async soundCacheEntryExtra(_dir: string, index: number): Promise<SoundCacheEntryExtra> {

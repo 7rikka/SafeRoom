@@ -70,6 +70,7 @@ import type {
   ServerInfo,
   ServerBlockRule,
   Settings,
+  PhonemeId,
   SoundCacheAnalysis,
   SoundCacheDialogue,
   SoundCacheEntryExtra,
@@ -1118,6 +1119,10 @@ export const api = {
       { dir, index },
       () => mockApi.soundCacheDialogue(dir, index),
     ),
+
+  /** 工具箱「音效缓存」：完整音素 ID 对照表（VDAT ID / 码点 / 字符） */
+  soundCachePhonemeTable: () =>
+    call<PhonemeId[]>("sound_cache_phoneme_table", {}, () => mockApi.soundCachePhonemeTable()),
 
   /** 在资源管理器里定位文件（选中它）；文件不在时后端会退回父目录，返回 false */
   revealPath: (path: string) =>

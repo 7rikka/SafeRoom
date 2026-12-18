@@ -477,6 +477,7 @@ function openVpkFromDetail(path: string) {
         <Transition name="page" :css="motion">
           <div v-show="view === 'settings'" class="page">
             <SettingsView
+              :active="view === 'settings'"
               :target="settingsTarget"
               @create-library="showCreateLibrary = true"
               @goto="onGoto"

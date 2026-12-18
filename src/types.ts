@@ -2339,6 +2339,13 @@ export interface SoundCacheAnalysis {
   entries: SoundCacheEntry[];
 }
 
+/** 音素 ID 对照表的一行：VDAT 数字 ID ↔ sound.cache 码点 ↔ IPA 字符 */
+export interface PhonemeId {
+  pid: number;
+  code: number;
+  ipa: string;
+}
+
 export interface SoundCachePhoneme {
   code: number;
   ipa: string;

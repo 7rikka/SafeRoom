@@ -67,6 +67,8 @@ const emit = defineEmits<{
 const props = defineProps<{
   /** 别的页面点「去设置」要求定位到某一项；`seq` 变化 = 新请求（同一项连点也要重新闪） */
   target?: { anchor: SettingsAnchor; seq: number } | null;
+  /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
+  active?: boolean;
 }>();
 
 /**
@@ -1086,6 +1088,20 @@ const {
   reset: resetNetStats,
 } = useNetStats();
 
+/**
+ * 流量账轮询跟着页面可见性走。
+ * 视图用 v-show 常驻，切页不会触发 onBeforeUnmount，所以按 App 传下来的 active 启停：
+ * 进来先刷一次并起定时器，离开就清掉。useNetStats 内部有引用计数，start/stop 成对调用即可。
+ */
+watch(
+  () => props.active,
+  (on) => {
+    if (on) startNetStats();
+    else stopNetStats();
+  },
+  { immediate: true },
+);
+
 const NET_RANGES: NetRange[] = ["session", "today", "total"];
 
 function pickNetRange(next: NetRange) {
@@ -1275,8 +1291,6 @@ onMounted(async () => {
   void initVerify();
   // 节点优选：读缓存 + 订阅测速事件（开关关着也读，设置页要显示上次结果）
   void initCdn();
-  // 流量账：进来才开始轮询，离开就停
-  startNetStats();
   void refreshNetCost();
   void refreshSystemProxy();
 });
