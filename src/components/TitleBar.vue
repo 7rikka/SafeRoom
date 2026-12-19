@@ -7,7 +7,7 @@
  *
  *   左边   品牌位：应用标记 + 名字 + 版本号；开了「显示帧率」时后面跟一枚帧率读数；
  *   中间   主导航（以前竖在侧栏里）：一条悬浮胶囊，图标 + 文字，选中项由滑块承载；
- *   右边   当前库入口、明暗切换，最右是最小化 / 最大化 / 关闭，46px 一格，和 Windows 11 一致。
+ *   右边   设置（纯图标）、当前库入口、明暗切换，最右是最小化 / 最大化 / 关闭，46px 一格，和 Windows 11 一致。
  *
  * 导航放中间用三栏 grid（1fr auto 1fr）：中栏永远落在窗口正中，左右两栏等宽。
  * 窗口很窄或字号放到特大时，容器查询会把导航文字收起来只留图标（title 里仍有名字和角标），
@@ -50,8 +50,9 @@ const libraryHint = computed(() => {
   return `MOD 库 · ${lib.path}`;
 });
 
-// 导航项在 @/nav 里（设置页的「启动后默认打开」也读那一份）
-const NAV = NAV_ITEMS;
+// 导航项在 @/nav 里（设置页的「启动后默认打开」也读那一份）。
+// 设置不进胶囊：它是右侧工具区里的一枚图标按钮（在当前库入口左边）。
+const NAV = NAV_ITEMS.filter((item) => item.key !== "settings");
 
 /** 角标：库是条目数、下载是队列里没跑完的任务数（和侧栏时代一致） */
 const total = computed(() => libraryMods.value.length);
@@ -168,21 +169,30 @@ function act(fn: (w: Window) => Promise<unknown>) {
         class="nav-item"
         :class="{
           active: view === item.key,
-          'icon-only': item.iconOnly,
           pulse: item.key === 'downloads' && activeDownloads.length > 0,
         }"
         :title="navTitle(item.key, item.label)"
-        :aria-label="item.iconOnly ? item.label : undefined"
         :aria-current="view === item.key ? 'page' : undefined"
         @click="emit('navigate', item.key)"
       >
         <Icon :name="item.icon" :size="15" />
-        <span v-if="!item.iconOnly" class="label">{{ item.label }}</span>
+        <span class="label">{{ item.label }}</span>
         <span v-if="badge(item.key)" class="count">{{ badge(item.key) }}</span>
       </button>
     </nav>
 
     <div class="tb-side right">
+      <!-- 设置：和胶囊里的页签并列的一页，但只占一枚图标，放在当前库入口左边 -->
+      <button
+        class="tb-icon"
+        :class="{ active: view === 'settings' }"
+        title="设置"
+        aria-label="设置"
+        :aria-current="view === 'settings' ? 'page' : undefined"
+        @click="emit('navigate', 'settings')"
+      >
+        <Icon name="sliders" :size="16" />
+      </button>
       <!-- 当前库入口：有库就在资源管理器里打开 addons，没库时就是新建入口 -->
       <button
         class="tb-icon"
@@ -414,12 +424,6 @@ function act(fn: (w: Window) => Promise<unknown>) {
     transform 0.12s ease;
 }
 
-/* 纯图标项（设置）：左右内边距和别的项一样收一档，不留文字占位的空当 */
-.nav-item.icon-only {
-  padding: 0 8px;
-  gap: 0;
-}
-
 /* active 项的底色由滑块承载，自己保持透明（只要文字/图标变色） */
 .nav-item:hover:not(.active) {
   background: var(--hover);
@@ -492,6 +496,14 @@ function act(fn: (w: Window) => Promise<unknown>) {
 .tb-icon:hover {
   background: var(--hover-strong);
   color: var(--text);
+}
+
+/* 当前就在设置页：和胶囊里选中项一个调子（主色字 + 主色淡底 + 细描边） */
+.tb-icon.active,
+.tb-icon.active:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 
 /* ---------- 窗口按钮 ---------- */
