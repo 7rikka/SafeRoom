@@ -259,7 +259,12 @@ function act(fn: (w: Window) => Promise<unknown>) {
   flex: none;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
+  /*
+   * 三栏都拉满 48px 高，内容各自在栏内居中（见 .tb-side / .tb-nav）。
+   * 不能在这里写 align-items: center：那样右侧栏只有内容高（36px），
+   * 窗口按钮跟着缩到 36px，顶边和底边会各空出一条白边，鼠标悬停的色块也铺不满。
+   */
+  align-items: stretch;
   height: 48px;
   padding: 0 0 0 12px;
   /* 和页面同一份底色：留白下一整条是白的，雾璃下一整条是玻璃 */
@@ -277,7 +282,6 @@ function act(fn: (w: Window) => Promise<unknown>) {
   display: flex;
   align-items: center;
   min-width: 0;
-  height: 100%;
 }
 
 .tb-side.left {
@@ -366,6 +370,8 @@ function act(fn: (w: Window) => Promise<unknown>) {
   position: relative;
   display: flex;
   align-items: center;
+  /* 栏是拉满的，胶囊自己按内容高（36px）在标题栏里垂直居中 */
+  align-self: center;
   gap: 2px;
   height: 36px;
   padding: 3px;
