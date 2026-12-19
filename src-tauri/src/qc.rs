@@ -64,7 +64,29 @@ use crate::l4d2::vpk::VpkArchive;
 ///     （`mapspawn[_addon].nut` 等）在质检树上单独标「入口」，这类文件无需引用。
 /// 22：再新增 `script` 标记：`scripts/vscripts/` 下的普通 `.nut`（非入口、靠
 ///     `IncludeScript` 加载，如 `unlimited_throwables.nut`）标「脚本」。
-pub const VERSION: u32 = 25;
+/// 26：工程文件提示文案重写（补 `.vcc` 等类型，去掉「一个字节都不读」这种口语），
+///     旧缓存里的报告要重算一次才会换成新文案。
+/// 27：引用图解析 BSP 实体直接挂的音频（`ambient_generic.message`、
+///     `func_tracktrain` 的 StartSound / StopSound / MoveSound），
+///     地图里的音乐不再被误判成冗余（141632373 的 9 首音乐）。
+/// 28：BSP 实体引用补全：worldspawn `skyname` → 六面天空盒材质、实体 `model` → 模型、
+///     贴花 / 绳子 / 精灵 / 太阳 / 烟雾等材质字段、`vscripts` → 脚本、`SceneFile` → 场景；
+///     音频字段改为按扩展名识别（补上 `func_door` / `func_elevator` 等的声音键）。
+///     skybox 目录不再被误判成冗余。
+/// 29：天空盒材质从「地图贴图」拆出单独的引用类型「天空盒」。
+/// 30：地图套件组补上关卡脚本：`maps/<地图>_level_sounds.txt`、`_particles.txt`、
+///     `_commentary.txt`、`_entities*.txt` 与同名 `.bsp` 归为同一套（Companion 边）。
+/// 31：BSP 实体材质字段过滤数字枚举：`func_breakable.material` 的 0/1/2 不是贴图路径，
+///     不再拼出假的 `materials/0.vmt` 报缺失。
+/// 32：缺失引用核查后的解析修复：
+///     - SoundScript `"wave"` 值剥掉任意组合的前缀控制符（`(@#`、`^)`、`@#(`…）；
+///     - VMT：`$bottommaterial` / `$crackmaterial` 按材质补 `.vmt`，贴图名误带 `.vmt`
+///       扩展名时剥掉，跳过纯数字值与 `animatedTextureVar` 这类代理变量；
+///     - 模型材质按贴图名分组：多个 cdtexture 目录只取命中的候选，不再成倍报缺失；
+///     - `light_spot.texturename` 是投影灯 cookie，按 `.vtf` 查（原版 flashlight001 命中）；
+///     - 近战脚本 TextureData 的 `"file"` 键名不再被当成图标名；
+///     - `missions/*.txt` 在文件树里标「战役脚本」。
+pub const VERSION: u32 = 32;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -925,8 +947,9 @@ where
                     counts.source,
                     crate::disk::human(counts.source_bytes)
                 ),
-                "占体积、不影响使用。作者把自己的 .smd/.qc/psd 一起打进来了，\
-             游戏一个字节都不读；要瘦身就删这几类，删完不影响生效。"
+                "这些是作者的源文件 / 工程文件（建模用的 .smd/.qc/.qci、贴图源文件 .psd、\
+             调色工程 .vcc 等），只有制作工具会读，游戏运行时不加载。不影响使用，\
+             只是多占体积；想瘦身可以删掉，删了不影响生效。"
                     .to_string(),
                 counts.source,
                 "source",

@@ -466,9 +466,11 @@ fn wave_value(line: &str) -> Option<String> {
 }
 
 fn normalized_wave(raw: &str) -> String {
+    // 与 `vanilla::soundscript_waves` 同一套：前缀控制符（`@#`、`^`、`(`、`)`…）
+    // 可以任意组合，统一剥掉开头所有非路径字符
     let value = raw
         .trim()
-        .trim_start_matches(|c: char| matches!(c, '>' | ')' | '#' | '*' | '@' | ' ' | '\t'));
+        .trim_start_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '/'));
     let value = crate::qc::normalize(value);
     if value.starts_with("sound/") {
         value.to_ascii_lowercase()

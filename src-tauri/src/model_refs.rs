@@ -96,9 +96,19 @@ fn parse_mdl(data: &[u8], out: &mut HashSet<String>) -> bool {
     true
 }
 
-/// 解析模型读到的全部材质路径。和 [`parse_mdl`] 共用一套偏移，
-/// 供引用图拿它建 MDL → VMT 的边（需要逐条边，不只是「包含不包含」）。
+/// 解析模型读到的全部材质路径（每个贴图名 × 每个 cd 目录的候选拍平）。
+/// 和 [`parse_mdl`] 共用一套偏移，供「哪些贴图被模型读过」的集合判断用。
 pub(crate) fn mdl_materials(data: &[u8]) -> Option<Vec<String>> {
+    Some(mdl_material_groups(data)?.into_iter().flatten().collect())
+}
+
+/// 解析模型读到的材质路径，**按贴图名分组**：每组是同一个贴图名在各个
+/// `cdtexture` 目录下的候选落点。
+///
+/// 引擎查材质时会依次试这些目录，只要有一个命中就加载；所以引用图里每个
+/// 贴图名只该建一条边（优先取包里存在的那个候选），不能把没命中的目录
+/// 也全算成「缺失」——3dskybox 相机模型 6 个目录 × 6 张贴图，一乘就多出 30 条假缺失。
+pub(crate) fn mdl_material_groups(data: &[u8]) -> Option<Vec<Vec<String>>> {
     if data.len() < MDL_HEADER_MIN || &data[0..4] != b"IDST" {
         return None;
     }
@@ -165,6 +175,7 @@ pub(crate) fn mdl_materials(data: &[u8]) -> Option<Vec<String>> {
         let Some(name) = cstr(data, at as usize) else {
             continue;
         };
+        let mut group = Vec::with_capacity(dirs.len());
         for dir in &dirs {
             let joined = if dir.is_empty() {
                 name.clone()
@@ -181,7 +192,10 @@ pub(crate) fn mdl_materials(data: &[u8]) -> Option<Vec<String>> {
             } else {
                 format!("{full}.vmt")
             };
-            out.push(crate::qc::normalize(&full));
+            group.push(crate::qc::normalize(&full));
+        }
+        if !group.is_empty() {
+            out.push(group);
         }
     }
     Some(out)
@@ -229,6 +243,39 @@ mod tests {
         assert!(out.contains("materials/materials/tt/trash_new04.vmt"), "{out:?}");
         assert!(out.contains("materials/materials/tt/kt/kt.vmt"), "{out:?}");
         assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn groups_candidates_across_cdtexture_dirs() {
+        // 3dskybox 相机模型：6 个 cd 目录 × 1 个贴图名 = 6 个候选，但只有 tt/ 命中。
+        // 引用图应按组只取命中的那个，不能把另外 5 个目录也报成缺失。
+        let mut d = vec![0u8; 232];
+        d[0..4].copy_from_slice(b"IDST");
+        let tex_at = 232usize;
+        let cd_at = tex_at + TEXTURE_STRIDE;
+        d.resize(cd_at + 8, 0);
+        let mut strs = Vec::new();
+        for s in ["nanningcity\\black\\concrete\\", "nanningcity\\black\\tt\\"] {
+            strs.push(d.len());
+            d.extend_from_slice(s.as_bytes());
+            d.push(0);
+        }
+        let name_at = d.len();
+        d.extend_from_slice(b"blend_bricknew2");
+        d.push(0);
+        d[204..208].copy_from_slice(&1i32.to_le_bytes());
+        d[208..212].copy_from_slice(&(tex_at as i32).to_le_bytes());
+        d[212..216].copy_from_slice(&2i32.to_le_bytes());
+        d[216..220].copy_from_slice(&(cd_at as i32).to_le_bytes());
+        d[cd_at..cd_at + 4].copy_from_slice(&(strs[0] as i32).to_le_bytes());
+        d[cd_at + 4..cd_at + 8].copy_from_slice(&(strs[1] as i32).to_le_bytes());
+        d[tex_at..tex_at + 4].copy_from_slice(&((name_at as i32) - (tex_at as i32)).to_le_bytes());
+
+        let groups = mdl_material_groups(&d).unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[0][0], "materials/nanningcity/black/concrete/blend_bricknew2.vmt");
+        assert_eq!(groups[0][1], "materials/nanningcity/black/tt/blend_bricknew2.vmt");
     }
 
     #[test]

@@ -466,6 +466,14 @@ function openWorkshop() {
   emit("open-workshop", id);
 }
 
+/** 复制工坊 ID（纯数字，不带 # 和链接），方便粘进脚本、工坊链接或搜索框 */
+async function copyWorkshopId() {
+  const id = workshopId.value;
+  if (!id) return;
+  if (await copyText(id)) toast.success(`已复制工坊 ID：${id}`);
+  else toast.error("复制失败，可以手动选中 ID 复制");
+}
+
 /** 用系统浏览器打开当前 MOD 的工坊页面；本地导入的没有工坊页，按钮不显示 */
 function openInBrowser() {
   const id = workshopId.value;
@@ -957,6 +965,12 @@ function startEdit() {
   editing.value = true;
 }
 
+/** 点标题复制：复制的是当前显示的名字（含自定义改名后的），不是文件名 */
+async function copyTitle() {
+  if (await copyText(title.value)) toast.success(`已复制标题：${title.value}`);
+  else toast.error("复制失败，可以手动选中标题复制");
+}
+
 async function commitEdit() {
   if (!editing.value) return;
   editing.value = false;
@@ -1093,7 +1107,7 @@ watch(
                 @keydown.esc.prevent="editing = false"
                 @blur="commitEdit()"
               />
-              <h2 v-else class="title">{{ title }}</h2>
+              <h2 v-else class="title copyable" title="点击复制标题" @click="copyTitle">{{ title }}</h2>
               <button v-if="!editing" class="title-edit framed" title="重命名（留空恢复原名）" @click="startEdit">
                 <Icon name="pencil" :size="13" />
               </button>
@@ -1117,16 +1131,25 @@ watch(
                 <i class="dot" />
                 {{ mod.enabled ? "已启用" : "已禁用" }}
               </span>
-              <button
-                v-if="fromWorkshop"
-                class="chip info chip-link"
-                :disabled="!workshopId"
-                :title="workshopId ? '去工坊解析页看这一条' : '这个 MOD 没记下工坊 id'"
-                @click="openWorkshop"
-              >
-                <Icon name="workshop" :size="11" />
-                工坊{{ workshopId ? ` #${workshopId}` : "" }}
-              </button>
+              <span v-if="fromWorkshop" class="chip info chip-split">
+                <button
+                  class="chip-part"
+                  :disabled="!workshopId"
+                  :title="workshopId ? '去工坊解析页看这一条' : '这个 MOD 没记下工坊 id'"
+                  @click="openWorkshop"
+                >
+                  <Icon name="workshop" :size="11" />
+                  工坊{{ workshopId ? ` #${workshopId}` : "" }}
+                </button>
+                <button
+                  v-if="workshopId"
+                  class="chip-part chip-copy"
+                  title="复制工坊 ID"
+                  @click="copyWorkshopId"
+                >
+                  <Icon name="copy" :size="11" />
+                </button>
+              </span>
               <button
                 v-if="fromWorkshop && workshopId"
                 class="chip info chip-link"
@@ -1964,6 +1987,24 @@ watch(
   word-break: break-word;
 }
 
+/* 点标题复制：给个手型和悬停底色，不然没人知道能点 */
+.title.copyable {
+  cursor: pointer;
+  border-radius: 6px;
+  margin: -2px -4px;
+  padding: 2px 4px;
+  transition: background 0.12s, color 0.12s;
+}
+
+.title.copyable:hover {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.title.copyable:active {
+  opacity: 0.75;
+}
+
 .title-edit {
   flex: 0 0 auto;
   margin-top: 3px;
@@ -2072,6 +2113,47 @@ watch(
 .chip-link:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+/* 「工坊 #id」chip 拆成两段：左边去解析页，右边小图标复制工坊 ID。
+   复制就放在展示 ID 的地方，不额外多占一个 chip、也不怕窄宽度换行。 */
+.chip-split {
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+}
+
+.chip-split .chip-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 100%;
+  padding: 0 7px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.chip-split .chip-part:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.chip-split .chip-part:active:not(:disabled) {
+  background: color-mix(in srgb, currentColor 22%, transparent);
+}
+
+.chip-split .chip-part:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.chip-split .chip-copy {
+  padding: 0 6px;
+  border-left: 1px solid color-mix(in srgb, currentColor 22%, transparent);
 }
 
 .chip.danger {

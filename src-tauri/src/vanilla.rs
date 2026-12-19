@@ -567,9 +567,12 @@ pub(crate) fn soundscript_waves(data: &[u8]) -> Vec<String> {
         let Some(q2) = text[value_start..].find('"') else { break };
         let raw = &text[value_start..value_start + q2];
 
+        // SoundScript 的 `"wave"` 值可以带前缀控制符：`@#`（2D/立体声）、`^`、`(`、
+        // `)`、`>`、`*` 等，而且会组合、顺序不固定（`(@#`、`@#(`、`^)`）。
+        // 它们不是路径的一部分，统一剥掉开头所有非路径字符。
         let value = raw
             .trim()
-            .trim_start_matches(|c: char| matches!(c, '>' | ')' | '#' | '*' | '@' | ' ' | '\t'));
+            .trim_start_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '/'));
         // 同脚本侧：`weapons\\katana\\x.wav`（双反斜杠）也要折成正常的相对路径
         let value = crate::qc::normalize(value);
         if value.ends_with(".wav") || value.ends_with(".mp3") || value.ends_with(".ogg") {
@@ -619,7 +622,10 @@ pub(crate) fn melee_sprites(data: &[u8]) -> Vec<String> {
             let Some(q2) = text[start..].find('"') else { break };
             from = start + q2 + 1;
             let name = crate::qc::normalize(text[start..start + q2].trim());
-            if name.is_empty() || name.starts_with('-') {
+            // TextureData 块写法：`"sprite_active" { "file" "vgui/hud/icon_x" }`。
+            // 这里先碰到的是 `file` 这个键名，真正的图标值由 `script_images`
+            // 按 `"file"` 键解析；别把它当成图标名拼出 `materials/vgui/hud/file.vmt`。
+            if name.is_empty() || name.starts_with('-') || name.eq_ignore_ascii_case("file") {
                 continue;
             }
             let path = if name.starts_with("materials/") {
@@ -730,6 +736,27 @@ mod tests {
     }
 
     #[test]
+    fn melee_texture_data_file_key_is_not_a_sprite_name() {
+        // TextureData 写法：`"sprite_active" { "file" "vgui/hud/icon_x" }`。
+        // 旧版把块里的 `file` 键名当成图标名，拼出 materials/vgui/hud/file.vmt 假缺失。
+        let data = br#"
+        MeleeWeaponData
+        {
+            "TextureData"
+            {
+                "sprite_active"
+                {
+                    "file" "vgui/hud/icon_nanningcity_riotshield"
+                }
+            }
+        }
+        "#;
+        let got = melee_sprites(data);
+        assert!(!got.iter().any(|x| x.ends_with("/file.vmt")), "{got:?}");
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
     fn soundscript_strips_prefix_and_adds_sound_root() {
         let data = br#"
         "Katana.Miss"
@@ -738,6 +765,9 @@ mod tests {
             {
                 "wave"  ")weapons/katana/katana_swing_miss1.wav"
                 "wave"  ">weapons/katana/katana_swing_miss2.wav"
+                "wave"  "(@#music_new/nanningcity/car_alarm.wav"
+                "wave"  "^)music_new/nanningcity/tank_move.wav"
+                "wave"  "@#(music_new/nanningcity/airport.wav"
             }
         }
         "Katana.ImpactFlesh"
@@ -751,6 +781,9 @@ mod tests {
             vec![
                 "sound/weapons/katana/katana_swing_miss1.wav".to_string(),
                 "sound/weapons/katana/katana_swing_miss2.wav".to_string(),
+                "sound/music_new/nanningcity/car_alarm.wav".to_string(),
+                "sound/music_new/nanningcity/tank_move.wav".to_string(),
+                "sound/music_new/nanningcity/airport.wav".to_string(),
                 "sound/weapons/katana/melee_katana_01.wav".to_string(),
             ]
         );

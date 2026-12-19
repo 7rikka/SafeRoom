@@ -83,7 +83,12 @@ export type QcRefKind =
   | "resImage"
   | "companion"
   | "bspTexture"
-  | "colorCorrection";
+  | "colorCorrection"
+  | "bspSkybox"
+  | "bspSound"
+  | "bspModel"
+  | "bspScript"
+  | "bspScene";
 
 /** 一条引用：from 文件引用了 to 文件 */
 export interface QcRefEdge {

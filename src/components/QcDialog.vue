@@ -517,6 +517,11 @@ const refKindText: Record<QcRefKind, string> = {
   companion: "配套文件",
   bspTexture: "地图贴图",
   colorCorrection: "颜色校正引用",
+  bspSkybox: "天空盒",
+  bspSound: "地图音效引用",
+  bspModel: "地图模型引用",
+  bspScript: "地图脚本引用",
+  bspScene: "地图场景引用",
 };
 
 /**
@@ -525,6 +530,12 @@ const refKindText: Record<QcRefKind, string> = {
  */
 function fileKindTag(path: string): { text: string; title: string } | null {
   const p = path.toLowerCase();
+  if (p.startsWith("missions/") && p.endsWith(".txt")) {
+    return {
+      text: "战役脚本",
+      title: "战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎扫描 missions/ 下的 txt 自动加载，不需要别处引用",
+    };
+  }
   if (p.endsWith(".dx90.vtx")) {
     return {
       text: "DX9 顶点索引",
@@ -563,6 +574,27 @@ function fileKindTag(path: string): { text: string; title: string } | null {
   }
   if (p.endsWith(".lmp")) {
     return { text: "地图附加数据", title: "地图附加数据（LMP）：随同名 .bsp 一起加载" };
+  }
+  if (p.endsWith("_level_sounds.txt")) {
+    return {
+      text: "关卡音效",
+      title: "关卡音效清单：ambient_generic 按名字取用的音效事件表，引擎按地图名加载",
+    };
+  }
+  if (p.endsWith("_particles.txt")) {
+    return {
+      text: "关卡粒子",
+      title: "关卡粒子清单：这张地图额外加载的粒子效果，引擎按地图名加载",
+    };
+  }
+  if (p.endsWith("_commentary.txt")) {
+    return { text: "旁白实体", title: "地图的 Entities 块：旁白模式 / 实体注入用，引擎按地图名加载" };
+  }
+  if (p.includes("_entities") && p.endsWith(".txt")) {
+    return {
+      text: "模式实体",
+      title: "各模式的实体表（基础 / 生存 / 对抗 / 清道夫 …），引擎按地图名加载",
+    };
   }
   return null;
 }
@@ -1656,6 +1688,27 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--accent-2, #7c3aed);
 }
 
+.qc-ref-kind.bspSkybox {
+  color: var(--info-text, var(--accent));
+}
+
+.qc-ref-kind.bspSound {
+  color: var(--ok-text, #15803d);
+}
+
+.qc-ref-kind.bspModel {
+  color: var(--accent, var(--brand));
+}
+
+.qc-ref-kind.bspScript {
+  color: var(--info-text, var(--accent));
+}
+
+.qc-ref-kind.bspScene {
+  color: var(--text-2);
+}
+
+
 /* 「同一套文件」路径右端的类型签（DX9 顶点索引 / 顶点数据 / 物理碰撞…）：
    比左边的 主件/配套 更淡，只补一句「这是什么」，不跟路径抢宽度 */
 .qc-file-kind {
@@ -1676,6 +1729,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
+  /* 路径字号统一写在这里：可点的 button 和不可点的 span 必须是同一号字。
+     之前 button.qc-ref-link 里的 `font: inherit` 把字号覆盖成行高（11px），
+     而 span 走 .mono 的 12px，同一列路径看着一大一小。 */
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: 12px;
+  letter-spacing: -0.2px;
 }
 
 /* 能跳过去的引用目标：做成按钮，但长得还是一条路径，只多一个「跳转」提示 */
@@ -1686,7 +1745,6 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   border: 0;
   padding: 0;
   background: none;
-  font: inherit;
   text-align: left;
   cursor: pointer;
   color: var(--text);

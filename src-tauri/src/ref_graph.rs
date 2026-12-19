@@ -80,6 +80,17 @@ pub enum RefKind {
     BspTexture,
     /// BSP 的 `color_correction` 实体 `filename` → 颜色校正查找表
     ColorCorrection,
+    /// BSP 的 `worldspawn.skyname` → `materials/skybox/<名字>{bk,dn,ft,lf,rt,up}.vmt`
+    BspSkybox,
+    /// BSP 实体直接点名的音频文件（`ambient_generic.message` / `func_tracktrain` 的
+    /// StartSound / StopSound / MoveSound）→ `sound/...` 下的 wav / mp3
+    BspSound,
+    /// BSP 实体点名的模型（`prop_*` 等实体的 `model` 键）→ `models/...mdl`
+    BspModel,
+    /// BSP 实体挂载的 VScript（`logic_script` 的 `vscripts` 键）→ `scripts/vscripts/*.nut`
+    BspScript,
+    /// BSP 实体播放的场景脚本（`logic_choreographed_scene` 的 `SceneFile`）→ `scenes/*.vcd`
+    BspScene,
 }
 
 impl RefKind {
@@ -92,6 +103,11 @@ impl RefKind {
             RefKind::Companion => "配套文件",
             RefKind::BspTexture => "地图贴图",
             RefKind::ColorCorrection => "颜色校正引用",
+            RefKind::BspSkybox => "天空盒",
+            RefKind::BspSound => "地图音效引用",
+            RefKind::BspModel => "地图模型引用",
+            RefKind::BspScript => "地图脚本引用",
+            RefKind::BspScene => "地图场景引用",
         }
     }
 }
@@ -250,11 +266,22 @@ const MODEL_COMPANION_SUFFIXES: &[&str] = &[
     ".ani",
 ];
 
-/// 地图本体的同名配套后缀：`maps/x.bsp` → `maps/x.nav` / `.ain` / `.lmp`。
+/// 地图本体的同名配套后缀：`maps/x.bsp` → `maps/x.nav` / `.ain` / `.lmp`，
+/// 以及引擎按 `<地图名>_xxx.txt` 固定名加载的关卡脚本：
+/// `_level_sounds.txt`（关卡音效清单）、`_particles.txt`（每图粒子清单）、
+/// `_commentary.txt`（旁白 / 实体注入块）。各模式的实体表 `_entities*.txt`
+/// 后缀不固定（`_entities_versus` / `_entities_holdout` …），在下面按前缀单独认。
 ///
 /// 和模型一样，这些文件的内容里不写地图路径，引擎按同名去 `maps/` 下找，
-/// 所以引用图里单独补 `Companion` 边，质检树上也据此显示「配套」。
-const MAP_COMPANION_SUFFIXES: &[&str] = &[".nav", ".ain", ".lmp"];
+/// 所以引用图里单独补 `Companion` 边，质检树上也据此显示「配套」并归进同一套。
+const MAP_COMPANION_SUFFIXES: &[&str] = &[
+    ".nav",
+    ".ain",
+    ".lmp",
+    "_level_sounds.txt",
+    "_particles.txt",
+    "_commentary.txt",
+];
 
 /// 内容里真的写着别的文件路径的扩展名。
 ///
@@ -466,11 +493,17 @@ const VMT_TEXTURE_KEYS: &[&str] = &[
     "$cloaktexture",
 ];
 
+/// 值指向另一个 `.vmt` 材质（不是 `.vtf` 贴图）的参数名。
+///
+/// `$bottommaterial`（水面下方的材质）、`$crackmaterial`（玻璃碎裂纹理）在引擎里
+/// 都是再加载一份材质，补 `.vtf` 会造出 `xxx.vtf` 缺失的假报。
+const VMT_MATERIAL_KEYS: &[&str] = &["$bottommaterial", "$crackmaterial"];
+
 /// VMT 的 token 流：引号里的整段算一个 token（去引号），`{` `}` 和空白当分隔符，
 /// `//` 到行尾是注释。
 ///
 /// `"$basetexture" "models/x"` 和 `$basetexture models/x` 两种写法切出来一样。
-fn vmt_tokens(text: &str) -> Vec<&str> {
+fn vmt_tokens(text: &str) -> Vec<(&str, bool)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -483,7 +516,7 @@ fn vmt_tokens(text: &str) -> Vec<&str> {
                 j += 1;
             }
             if j > start {
-                out.push(&text[start..j]);
+                out.push((&text[start..j], true));
             }
             i = j + 1;
             continue;
@@ -507,7 +540,7 @@ fn vmt_tokens(text: &str) -> Vec<&str> {
         {
             i += 1;
         }
-        out.push(&text[start..i]);
+        out.push((&text[start..i], false));
     }
     out
 }
@@ -523,24 +556,32 @@ fn vmt_textures(data: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 1 < toks.len() {
-        let key = toks[i];
+        let (key, _) = toks[i];
         let lower_key = key.to_ascii_lowercase();
         // VGUI 图集是另一种格式：没有 `$` 键，只有一层 `"file"` 指向真正的贴图
         //   "TextureData" { "icon_x" { "file" "vgui/hud/icon_x" … } }
         // 近战 HUD 图标（`scripts/melee/*.txt` 的 sprite_active）就靠它落到 .vtf。
         let is_tex_key = lower_key == "file" || VMT_TEXTURE_KEYS.contains(&lower_key.as_str());
+        let is_material_key = VMT_MATERIAL_KEYS.contains(&lower_key.as_str());
         if !key.starts_with('$') && lower_key != "file" {
             i += 1;
             continue;
         }
-        let val = toks[i + 1];
+        let (val, val_quoted) = toks[i + 1];
         let looks_like_path = val.contains('/') || val.contains('\\');
         // 值不是路径、键也不在白名单：**只前进一格**。
         //
         // 早先这里 `i += 2`，把紧跟其后的真键当成值吃掉了：`"resultVar" "$frame"`
         // 后面那条 `$lightwarptexture "…/lightwarp"` 就是这么丢的（值为 `$` 开头
         // 的键）——对应 VTF 被算成没人引用。宁可让下一个 token 当一次键试一遍。
-        if !looks_like_path && !is_tex_key {
+        if !looks_like_path && !is_tex_key && !is_material_key {
+            i += 1;
+            continue;
+        }
+        // 代理块里会把变量名当值：`animatedTextureVar $basetexture animatedTextureFrameNumVar`。
+        // 未加引号、又不带路径分隔符的 token 不是贴图名（否则会拼出
+        // `materials/animatedtextureframenumvar.vtf`）。
+        if !looks_like_path && !val_quoted {
             i += 1;
             continue;
         }
@@ -548,14 +589,26 @@ fn vmt_textures(data: &[u8]) -> Vec<String> {
         // 作者写出来的真实写法，不折叠就跟目录树对不上）
         let val = crate::qc::normalize(val.trim());
         // env_cubemap 是引擎内置立方图，不是包内文件；`-` 是占位符；`$`/`#` 是
-        // VMT 自己的变量与本地化键，都不是路径。
+        // VMT 自己的变量与本地化键，都不是路径。纯数字（`$rimmask "0"` 之类
+        // 开关值）也不可能是材质名。
         if !val.is_empty()
             && !val.starts_with('-')
             && !val.starts_with('$')
             && !val.starts_with('#')
             && val != "env_cubemap"
+            && val.chars().any(|c| c.is_ascii_alphabetic())
         {
-            out.push(val);
+            // 有的作者在贴图名后误写了扩展名（`$basetexture "Lights/x.vmt"`），
+            // 引擎补的是 `.vtf`；`$bottommaterial` / `$crackmaterial` 则本来就是材质。
+            let stem = val
+                .strip_suffix(".vmt")
+                .or_else(|| val.strip_suffix(".vtf"))
+                .unwrap_or(&val);
+            if is_material_key {
+                out.push(format!("{stem}.vmt"));
+            } else {
+                out.push(stem.to_string());
+            }
             i += 2;
             continue;
         }
@@ -632,14 +685,14 @@ fn script_images(data: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 1 < toks.len() {
-        let key = toks[i].to_ascii_lowercase();
+        let key = toks[i].0.to_ascii_lowercase();
         if !SCRIPT_IMAGE_KEYS.contains(&key.as_str()) {
             i += 1;
             continue;
         }
         // 用全局规范化：清单里常写成 `vgui\\OutroTitle_X`（两个反斜杠），只做
         // `replace('\\', "/")` 会留下 `vgui//outrotitle_x`，候选路径就全对不上了
-        let val = crate::qc::normalize(toks[i + 1].trim());
+        let val = crate::qc::normalize(toks[i + 1].0.trim());
         if !val.is_empty()
             && !val.starts_with('-')
             && !val.starts_with('$')
@@ -775,17 +828,11 @@ fn bsp_lump_range(head: &[u8], offsets_first: bool, i: usize) -> Option<(u32, u3
     Some((off, len))
 }
 
-/// 从 BSP 的实体表（lump 0）取出所有 `color_correction` 实体的 `filename`。
-///
-/// 引擎按这个值加载颜色校正查找表；L4D2 原版地图的写法是
-/// `materials/correction/<名字>.raw`，但有的地图写的是不规范的短路径
-/// （如 `colorcorrection/colorcorrection`），所以这里原样返回，由上层去包里找。
-fn bsp_color_correction_refs(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
-    let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
-        return Vec::new();
-    };
+/// 读 BSP 的实体表文本（lump 0）。读不到或解出来不像实体表时返回 None。
+fn bsp_entity_text(vpk: &VpkArchive, e: &VpkEntry) -> Option<String> {
+    let head = vpk.read_entry_range(e, 0, 8 + 64 * 16).ok()?;
     if head.len() < 8 + 64 * 16 {
-        return Vec::new();
+        return None;
     }
     let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
     let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
@@ -800,21 +847,253 @@ fn bsp_color_correction_refs(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
         let Ok(data) = vpk.read_entry_range(e, off as u64, len as usize) else {
             continue;
         };
-        let text = String::from_utf8_lossy(&data);
+        let text = String::from_utf8_lossy(&data).into_owned();
         // 解出来不像实体表（lump 排布试错时读到别的数据）就换另一种再试
         if !text.contains('{') || !text.contains("classname") {
             continue;
         }
-        return parse_color_correction_entities(&text);
+        return Some(text);
     }
-    Vec::new()
+    None
 }
 
-/// 从实体表文本里找出 `classname "color_correction"` 的 `filename`。
+/// BSP 实体里解析出来的全部引用（按目标类型分组）。
+#[derive(Default)]
+struct BspEntityRefs {
+    color_corrections: Vec<String>,
+    sounds: Vec<String>,
+    materials: Vec<String>,
+    skyboxes: Vec<String>,
+    models: Vec<String>,
+    scripts: Vec<String>,
+    scenes: Vec<String>,
+}
+
+/// 从 BSP 实体表（lump 0）解析出所有引用。
+fn bsp_entity_refs(vpk: &VpkArchive, e: &VpkEntry) -> BspEntityRefs {
+    bsp_entity_text(vpk, e)
+        .map(|text| parse_bsp_entity_refs(&text))
+        .unwrap_or_default()
+}
+
+/// 音频路径 → 包内路径（`sound/` 下的相对路径；已带 `sound/` 的原样保留）。
+fn audio_target(raw: &str) -> Option<String> {
+    let v = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    if v.is_empty() {
+        return None;
+    }
+    let target = if v.starts_with("sound/") {
+        v
+    } else {
+        format!("sound/{}", v.trim_start_matches('/'))
+    };
+    let target = crate::qc::normalize(&target);
+    if target.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+/// 材质名 → 包内材质路径（统一落到 `materials/<名字>.vmt`）。
+///
+/// 实体里的写法五花八门：贴花 `decals/x` 不带扩展名、绳子 `cable/cable.vmt`、
+/// 精灵 `sprites/glow01.spr`（引擎实际读同名 `.vmt`）、也有直接写
+/// `materials/Sprites/light_glow03.vmt` 的。扩展名先剥掉再补 `.vmt`。
+fn material_target(raw: &str) -> Option<String> {
+    let v = crate::qc::normalize(raw.trim());
+    if v.is_empty()
+        || v.starts_with('*')
+        || v.starts_with('-')
+        || v.starts_with('$')
+        || v.starts_with('#')
+        || v.contains(' ')
+    {
+        return None;
+    }
+    let stem = v
+        .strip_suffix(".vmt")
+        .or_else(|| v.strip_suffix(".vtf"))
+        .or_else(|| v.strip_suffix(".spr"))
+        .unwrap_or(&v);
+    // 材质名里一定有字母：`func_breakable.material` 这类数字枚举（0/1/2）
+    // 不是贴图路径，别拼成 materials/0.vmt 报缺失
+    if stem.is_empty() || !stem.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let target = if stem.starts_with("materials/") {
+        format!("{stem}.vmt")
+    } else {
+        format!("materials/{stem}.vmt")
+    };
+    Some(target)
+}
+
+/// 投影灯 cookie 贴图名 → `materials/<名字>.vtf`。
+///
+/// `light_spot` / `env_projectedtexture` 的 `texturename` 是光照投影用的 cookie，
+/// 引擎直接读 `.vtf`（不经过 `.vmt`）：原版 `materials/effects/flashlight001.vtf`
+/// 就是只有 vtf 没有同名 vmt。之前按材质补 `.vmt`，把原版 cookie 误报成缺失。
+fn texture_target(raw: &str) -> Option<String> {
+    let v = crate::qc::normalize(raw.trim());
+    if v.is_empty()
+        || v.starts_with('*')
+        || v.starts_with('-')
+        || v.starts_with('$')
+        || v.starts_with('#')
+        || v.contains(' ')
+    {
+        return None;
+    }
+    let stem = v
+        .strip_suffix(".vmt")
+        .or_else(|| v.strip_suffix(".vtf"))
+        .unwrap_or(&v);
+    if stem.is_empty() || !stem.chars().any(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let target = if stem.starts_with("materials/") {
+        format!("{stem}.vtf")
+    } else {
+        format!("materials/{stem}.vtf")
+    };
+    Some(target)
+}
+
+/// worldspawn 的 `skyname` → 六面天空盒材质。
+///
+/// 引擎按 `materials/skybox/<skyname>{bk,dn,ft,lf,rt,up}.vmt` 去加载；天空盒
+/// 不在 texdata 里（天空画的是 `tools/toolsblack`），以前整个 skybox 目录的
+/// 材质都因为「没人引用」被标成冗余（141632373 的 sky_ep01_02）。
+fn skybox_materials(raw: &str) -> Vec<String> {
+    let v = crate::qc::normalize(raw.trim());
+    let name = v
+        .strip_prefix("materials/skybox/")
+        .unwrap_or(&v)
+        .trim_end_matches(".vmt");
+    if name.is_empty() || name.contains(' ') {
+        return Vec::new();
+    }
+    ["bk", "dn", "ft", "lf", "rt", "up"]
+        .iter()
+        .map(|s| format!("materials/skybox/{name}{s}.vmt"))
+        .collect()
+}
+
+/// 把 BSP 实体表里所有会指向资源的字段解析出来。
+///
+/// 覆盖的类型：
+/// - `color_correction.filename` → 颜色校正查找表；
+/// - 任何以 `.wav/.mp3/.ogg` 结尾的字段值 → 相对 `sound/` 的音频（`ambient_generic`
+///   的 `message`、`func_tracktrain` / `func_door` / `func_elevator` 的声音键等）；
+/// - `model`（`.mdl`）→ 模型；`env_sprite` 等的 `model` 是精灵材质，走材质分支；
+/// - `worldspawn.skyname` → 六面天空盒；`infodecal.texture`、`RopeMaterial`、
+///   `material` / `overlaymaterial` / `texturename` / `fireballsprite` /
+///   `detailmaterial` → `materials/...vmt`；
+/// - `vscripts` → `scripts/vscripts/*.nut`；`SceneFile` → `scenes/*.vcd`。
+///
+/// 粒子（`info_particle_system.effect_name`）没做：L4D2 的粒子效果是 PCF 里的
+/// 具名条目（如 `fire_barrel_big` 在 `particles/fire.pcf` 里），效果名和文件名
+/// 不是一对一，硬拼 `particles/<effect_name>.pcf` 只会造出一堆假的「缺失」。
+fn parse_bsp_entity_refs(text: &str) -> BspEntityRefs {
+    let mut out = BspEntityRefs::default();
+    for ent in parse_bsp_entities(text) {
+        let cls = ent.classname.to_ascii_lowercase();
+        for (k, v) in &ent.fields {
+            let raw = v.trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let lower = raw.to_ascii_lowercase().replace('\\', "/");
+            if cls == "color_correction" && k == "filename" {
+                out.color_corrections.push(raw.to_string());
+                continue;
+            }
+            // 音频：带音频扩展名的值一定是文件路径；事件名（Car.Alarm）没有扩展名
+            if lower.ends_with(".wav") || lower.ends_with(".mp3") || lower.ends_with(".ogg") {
+                if let Some(t) = audio_target(&lower) {
+                    out.sounds.push(t);
+                }
+                continue;
+            }
+            if k == "model" && lower.ends_with(".mdl") {
+                out.models.push(crate::qc::normalize(raw));
+                continue;
+            }
+            // 投影灯 cookie：`light_spot` / `env_projectedtexture` 的 `texturename`
+            // 直接读 .vtf，不是 .vmt 材质
+            if k == "texturename"
+                && matches!(cls.as_str(), "light_spot" | "env_projectedtexture" | "light_projected")
+            {
+                if let Some(t) = texture_target(raw) {
+                    out.materials.push(t);
+                }
+                continue;
+            }
+            if cls == "worldspawn" && k == "skyname" {
+                out.skyboxes.extend(skybox_materials(raw));
+                continue;
+            }
+            // `func_breakable.material` 是材质类型枚举（0/1/2…），不是材质名
+            let is_material_key = (matches!(
+                k.as_str(),
+                "material"
+                    | "overlaymaterial"
+                    | "texturename"
+                    | "ropematerial"
+                    | "fireballsprite"
+                    | "detailmaterial"
+            ) && !(k == "material" && cls.starts_with("func_breakable")))
+                || (k == "texture"
+                && matches!(
+                    cls.as_str(),
+                    "infodecal" | "env_beam" | "env_laser" | "env_lightglow"
+                ))
+                || (k == "model"
+                    && matches!(
+                        cls.as_str(),
+                        "env_sprite" | "env_sprite_clientside" | "env_explosion"
+                    ));
+            if is_material_key {
+                if let Some(m) = material_target(raw) {
+                    out.materials.push(m);
+                }
+                continue;
+            }
+            if k == "vscripts" {
+                for tok in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+                    let t = tok.trim().replace('\\', "/");
+                    if !t.is_empty() {
+                        out.scripts.push(t);
+                    }
+                }
+                continue;
+            }
+            if k == "scenefile" && lower.ends_with(".vcd") {
+                let p = if lower.starts_with("scenes/") {
+                    lower.clone()
+                } else {
+                    format!("scenes/{lower}")
+                };
+                out.scenes.push(crate::qc::normalize(&p));
+                continue;
+            }
+        }
+    }
+    out
+}
+
+/// 实体表里的一个实体：classname + 全部键值对（键转小写）。
+struct BspEntity {
+    classname: String,
+    fields: Vec<(String, String)>,
+}
+
+/// 把实体表文本拆成实体块并读出键值对。
 ///
 /// 实体表是一串 `{ "key" "value" ... }`；按引号状态跳过字符串里的花括号，
-/// 每块内部再读键值对，避免用正则时被值里的特殊字符带偏。
-fn parse_color_correction_entities(text: &str) -> Vec<String> {
+/// 避免用正则时被值里的特殊字符带偏。
+fn parse_bsp_entities(text: &str) -> Vec<BspEntity> {
     let b = text.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -845,8 +1124,8 @@ fn parse_color_correction_entities(text: &str) -> Vec<String> {
         if i < b.len() {
             i += 1;
         }
-        let mut classname = "";
-        let mut filename = "";
+        let mut classname = String::new();
+        let mut fields = Vec::new();
         let mut p = 0usize;
         let bb = block.as_bytes();
         while p < bb.len() {
@@ -880,15 +1159,13 @@ fn parse_color_correction_entities(text: &str) -> Vec<String> {
             if p < bb.len() {
                 p += 1;
             }
-            if key.eq_ignore_ascii_case("classname") {
-                classname = val;
-            } else if key.eq_ignore_ascii_case("filename") {
-                filename = val;
+            let key = key.to_ascii_lowercase();
+            if key == "classname" {
+                classname = val.to_string();
             }
+            fields.push((key, val.to_string()));
         }
-        if classname.eq_ignore_ascii_case("color_correction") && !filename.trim().is_empty() {
-            out.push(filename.trim().to_string());
-        }
+        out.push(BspEntity { classname, fields });
     }
     out
 }
@@ -1115,6 +1392,39 @@ fn push_edge_embedded(
     });
 }
 
+/// 实体 `vscripts` 里的脚本名 → `scripts/vscripts/<名字>.nut`（原版也有 `.nuc`）。
+///
+/// 包内有 `.nut` / `.nuc` 就指包内那份；包里没有再看原版，都没有按 `.nut` 记缺失。
+fn push_script_ref(
+    edges: &mut Vec<RefEdge>,
+    from: &str,
+    raw: &str,
+    map: &HashMap<String, String>,
+    embedded: Option<(&HashSet<String>, &str)>,
+) {
+    let v = crate::qc::normalize(raw.trim());
+    let name = v.strip_prefix("scripts/vscripts/").unwrap_or(&v);
+    let name = name
+        .strip_suffix(".nut")
+        .or_else(|| name.strip_suffix(".nuc"))
+        .unwrap_or(name);
+    if name.is_empty() {
+        return;
+    }
+    let base = format!("scripts/vscripts/{name}");
+    let cands = [format!("{base}.nut"), format!("{base}.nuc")];
+    let pick = cands
+        .iter()
+        .find(|c| map.contains_key(&crate::qc::normalize(c)))
+        .or_else(|| {
+            cands
+                .iter()
+                .find(|c| crate::vanilla::source_of(&crate::qc::normalize(c)).is_some())
+        })
+        .unwrap_or(&cands[0]);
+    push_edge_embedded(edges, from, pick, RefKind::BspScript, map, embedded);
+}
+
 /// 只在「候选里真有包里存在的路径」时才建边。RES / 脚本里的图片名都要试几条
 /// 落点，猜不中就当没引用，别在引用面板里铺一堆不存在的路径。
 fn push_best(
@@ -1149,7 +1459,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         let key = crate::qc::normalize(&e.path);
         let ext = ext_of(&key);
 
-        // BSP 单独处理：整张地图可能几十 MB，只读 texdata 的两个小 lump。
+        // BSP 单独处理：整张地图可能几十 MB，只读 texdata / 实体表 / pakfile 几个小 lump。
         if ext == "bsp" {
             let embedded = bsp_embedded_files(vpk, e);
             for name in bsp_materials(vpk, e) {
@@ -1168,8 +1478,10 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                     Some((&embedded, key.as_str())),
                 );
             }
+            let refs = bsp_entity_refs(vpk, e);
+            let embed = Some((&embedded, key.as_str()));
             // 地图里的 color_correction 实体：filename 指向颜色校正查找表
-            for raw in bsp_color_correction_refs(vpk, e) {
+            for raw in refs.color_corrections {
                 let target = color_correction_target(&raw, &path_map);
                 if !target.is_empty() {
                     push_edge_embedded(
@@ -1178,9 +1490,33 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                         &target,
                         RefKind::ColorCorrection,
                         &path_map,
-                        Some((&embedded, key.as_str())),
+                        embed,
                     );
                 }
+            }
+            // 地图实体直接挂的音频（ambient_generic.message / 各种声音键）
+            for target in refs.sounds {
+                push_edge_embedded(&mut edges, &key, &target, RefKind::BspSound, &path_map, embed);
+            }
+            // 地图的天空盒：worldspawn.skyname 对应的六面材质，单独标「天空盒」
+            for target in refs.skyboxes {
+                push_edge_embedded(&mut edges, &key, &target, RefKind::BspSkybox, &path_map, embed);
+            }
+            // 地图实体引用的材质：贴花 / 绳子 / 精灵 / 太阳 / 烟雾等
+            for target in refs.materials {
+                push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
+            }
+            // 地图实体摆放的模型（prop_static / prop_dynamic / prop_physics …）
+            for target in refs.models {
+                push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
+            }
+            // 地图挂的 VScript（logic_script 的 vscripts 键）
+            for raw in refs.scripts {
+                push_script_ref(&mut edges, &key, &raw, &path_map, embed);
+            }
+            // 地图播放的场景（logic_choreographed_scene 的 SceneFile）
+            for target in refs.scenes {
+                push_edge_embedded(&mut edges, &key, &target, RefKind::BspScene, &path_map, embed);
             }
             continue;
         }
@@ -1208,14 +1544,31 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                     } else {
                         format!("materials/{tex}")
                     };
-                    let target = if target.ends_with(".vtf") { target } else { format!("{target}.vtf") };
+                    // `$bottommaterial` 等材质键已经带 `.vmt`，别补成 `.vmt.vtf`
+                    let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
+                        target
+                    } else {
+                        format!("{target}.vtf")
+                    };
                     push_edge(&mut edges, &key, &target, RefKind::VmtTexture, &path_map);
                 }
             }
             "mdl" => {
-                if let Some(mats) = crate::model_refs::mdl_materials(&data) {
-                    for mat in mats {
-                        push_edge(&mut edges, &key, &mat, RefKind::MdlTexture, &path_map);
+                if let Some(groups) = crate::model_refs::mdl_material_groups(&data) {
+                    // 同一个贴图名在每个 cdtexture 目录下都有候选，引擎命中一个就停：
+                    // 只给命中的那个建边（优先包内，其次原版），一个都没命中才按第一个
+                    // 候选报缺失，避免多目录模型成倍放大假缺失。
+                    for cands in groups {
+                        let pick = cands
+                            .iter()
+                            .find(|c| path_map.contains_key(&crate::qc::normalize(c)))
+                            .or_else(|| {
+                                cands
+                                    .iter()
+                                    .find(|c| crate::vanilla::source_of(c).is_some())
+                            })
+                            .unwrap_or(&cands[0]);
+                        push_edge(&mut edges, &key, pick, RefKind::MdlTexture, &path_map);
                     }
                 }
             }
@@ -1288,6 +1641,17 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
             let companion = format!("{stem}{suffix}");
             if path_map.contains_key(&companion) {
                 push_edge(&mut edges, bsp, &companion, RefKind::Companion, &path_map);
+            }
+        }
+        // 各模式实体表：`maps/<地图>_entities.txt`、`_entities_versus.txt`、
+        // `_entities_holdout.txt` … 新变异会加新后缀，按 `_entities` 前缀认
+        let ent_prefix = format!("{stem}_entities");
+        for key in path_map.keys() {
+            if key.starts_with(&ent_prefix)
+                && key.ends_with(".txt")
+                && !key[ent_prefix.len()..].contains('/')
+            {
+                push_edge(&mut edges, bsp, key, RefKind::Companion, &path_map);
             }
         }
     }
@@ -1431,8 +1795,19 @@ mod tests {
     }
 
     #[test]
-    fn map_companion_suffixes_cover_nav_meshes() {
-        assert_eq!(MAP_COMPANION_SUFFIXES, &[".nav", ".ain", ".lmp"]);
+    fn map_companion_suffixes_cover_nav_meshes_and_level_scripts() {
+        // 导航网格 + 引擎按固定名加载的关卡脚本（音效 / 粒子 / 旁白）
+        assert_eq!(
+            MAP_COMPANION_SUFFIXES,
+            &[
+                ".nav",
+                ".ain",
+                ".lmp",
+                "_level_sounds.txt",
+                "_particles.txt",
+                "_commentary.txt"
+            ]
+        );
     }
 
     #[test]
@@ -1461,12 +1836,98 @@ mod tests {
 { "classname" "color_correction" "filename" "colorcorrection/colorcorrection" }
 { "ColorCorrectionName" "cc_smoke" "classname" "fog_volume" }
 "#;
-        let got = parse_color_correction_entities(s);
+        let got = parse_bsp_entity_refs(s).color_corrections;
         assert_eq!(
             got,
             vec![
                 "materials/correction/cc_c1_main.raw".to_string(),
                 "colorcorrection/colorcorrection".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn bsp_entity_parser_reads_material_model_script_and_scene_refs() {
+        // City 17 地图实体：天空盒、贴花、绳子、精灵、模型、VScript、场景、粒子
+        let s = r#"
+{ "classname" "worldspawn" "skyname" "sky_ep01_02" "detailmaterial" "detail/detailsprites" }
+{ "classname" "infodecal" "texture" "decals/bigrig_skidmarks" }
+{ "classname" "move_rope" "RopeMaterial" "cable/cable.vmt" }
+{ "classname" "env_sprite" "model" "sprites/glow01.spr" }
+{ "classname" "env_explosion" "fireballsprite" "sprites/zerogxplode.spr" }
+{ "classname" "env_sun" "material" "sprites/light_glow02_add_noz" }
+{ "classname" "prop_physics" "model" "models/props/cs_office/Cardboard_box01.mdl" }
+{ "classname" "filter_activator_model" "model" "models/survivors/survivor_coach.mdl" }
+{ "classname" "logic_script" "vscripts" "jukebox_main" }
+{ "classname" "logic_choreographed_scene" "SceneFile" "scenes/coach/cough08.vcd" }
+{ "classname" "ambient_generic" "message" "ambient/fire/fire_small_loop2.wav" }
+{ "classname" "light_spot" "texturename" "nanningcity/effects/flashlight001" "_light" "255 255 255 65" }
+{ "classname" "func_breakable" "material" "0" "targetname" "finale_temp_breakable" }
+{ "classname" "func_breakable" "material" "2" }
+"#;
+        let r = parse_bsp_entity_refs(s);
+        assert_eq!(
+            r.skyboxes,
+            vec![
+                "materials/skybox/sky_ep01_02bk.vmt".to_string(),
+                "materials/skybox/sky_ep01_02dn.vmt".to_string(),
+                "materials/skybox/sky_ep01_02ft.vmt".to_string(),
+                "materials/skybox/sky_ep01_02lf.vmt".to_string(),
+                "materials/skybox/sky_ep01_02rt.vmt".to_string(),
+                "materials/skybox/sky_ep01_02up.vmt".to_string(),
+            ]
+        );
+        assert_eq!(
+            r.materials,
+            vec![
+                "materials/detail/detailsprites.vmt".to_string(),
+                "materials/decals/bigrig_skidmarks.vmt".to_string(),
+                "materials/cable/cable.vmt".to_string(),
+                "materials/sprites/glow01.vmt".to_string(),
+                "materials/sprites/zerogxplode.vmt".to_string(),
+                "materials/sprites/light_glow02_add_noz.vmt".to_string(),
+                // 投影灯 cookie 直接读 .vtf，不是 .vmt 材质
+                "materials/nanningcity/effects/flashlight001.vtf".to_string(),
+            ]
+        );
+        assert_eq!(
+            r.models,
+            vec![
+                "models/props/cs_office/cardboard_box01.mdl".to_string(),
+                "models/survivors/survivor_coach.mdl".to_string(),
+            ]
+        );
+        assert_eq!(r.scripts, vec!["jukebox_main".to_string()]);
+        assert_eq!(r.scenes, vec!["scenes/coach/cough08.vcd".to_string()]);
+        assert_eq!(r.sounds, vec!["sound/ambient/fire/fire_small_loop2.wav".to_string()]);
+        // func_breakable 的 material 是枚举数字，不能拼成 materials/0.vmt 报缺失
+        assert!(r.materials.iter().all(|m| !m.contains("/0.vmt") && !m.contains("/2.vmt")));
+    }
+
+    #[test]
+    fn entity_sound_parser_reads_ambient_and_tracktrain_paths() {
+        // City 17 那种包：音乐只写在地图实体的 message / StartSound 里，
+        // 脚本里一个字都没有。事件名（Car.Alarm / explode_1）不是路径，要跳过。
+        let s = r#"
+{ "targetname" "song" "message" "music/vlvx_song8first.mp3" "classname" "ambient_generic" }
+{ "message" "Car.Alarm.Chirp2" "classname" "ambient_generic" }
+{ "message" "Trainyard.train_horn" "classname" "ambient_generic" }
+{ "message" "Jukebox.Ridin1" "classname" "ambient_music" }
+{ "StartSound" "music/c17/train_idle.mp3" "StopSound" "music/c17/train_idle.mp3" "MoveSound" "music/c17/razor_train_wheels_loop2.mp3" "classname" "func_tracktrain" }
+{ "message" "ambient/fire/fire_small_loop2.wav" "classname" "ambient_generic" }
+{ "message" "sound/music/already_prefixed.ogg" "classname" "ambient_generic" }
+{ "soundscape" "hospital_02.pillarsroom" "classname" "env_soundscape" }
+"#;
+        let got = parse_bsp_entity_refs(s).sounds;
+        assert_eq!(
+            got,
+            vec![
+                "sound/music/vlvx_song8first.mp3".to_string(),
+                "sound/music/c17/train_idle.mp3".to_string(),
+                "sound/music/c17/train_idle.mp3".to_string(),
+                "sound/music/c17/razor_train_wheels_loop2.mp3".to_string(),
+                "sound/ambient/fire/fire_small_loop2.wav".to_string(),
+                "sound/music/already_prefixed.ogg".to_string(),
             ]
         );
     }
@@ -1744,6 +2205,52 @@ mod tests {
         let out = vmt_textures(s);
         assert!(out.contains(&"vgui/hud/icon_army_bomb".to_string()), "{out:?}");
         assert!(!out.iter().any(|x| x == "128"), "{out:?}");
+    }
+
+    #[test]
+    fn vmt_handles_material_refs_extensions_and_proxy_vars() {
+        // `$bottommaterial` / `$crackmaterial` 指向 .vmt；贴图名误写 `.vmt` 要剥掉；
+        // 纯数字开关值（`$rimmask 0`）和代理变量（`animatedTextureFrameNumVar`）不是贴图。
+        let s = br#"
+        Water
+        {
+            $bottommaterial "liquids/water_c5m1_flow_beneath"
+            $normalmap "liquids/water_river_normal_sharp"
+        }
+        "VertexLitGeneric"
+        {
+            "$basetexture" "Lights/fluorescentcool003a.vmt"
+            "$rimmask" "0"
+        }
+        VertexLitGeneric
+        {
+            $baseTexture "models\props_vehicles/police_car_lit"
+            $envmapmask "models\props_vehicles\police_car3_ref"
+            Proxies
+            {
+                AnimatedTexture
+                {
+                    animatedTextureVar $basetexture
+                    animatedTextureFrameNumVar $frame
+                    animatedTextureFrameRate 2
+                }
+            }
+        }
+        VertexLitGeneric
+        {
+            $crackmaterial "glass\offwndwb_break"
+        }
+        "#;
+        let out = vmt_textures(s);
+        assert!(out.contains(&"liquids/water_c5m1_flow_beneath.vmt".to_string()), "{out:?}");
+        assert!(out.contains(&"liquids/water_river_normal_sharp".to_string()), "{out:?}");
+        assert!(out.contains(&"lights/fluorescentcool003a".to_string()), "{out:?}");
+        assert!(out.contains(&"glass/offwndwb_break.vmt".to_string()), "{out:?}");
+        assert!(out.contains(&"models/props_vehicles/police_car_lit".to_string()), "{out:?}");
+        assert!(out.contains(&"models/props_vehicles/police_car3_ref".to_string()), "{out:?}");
+        assert!(!out.iter().any(|x| x == "0"), "{out:?}");
+        assert!(!out.iter().any(|x| x.contains("animated")), "{out:?}");
+        assert!(!out.iter().any(|x| x.ends_with(".vmt.vtf")), "{out:?}");
     }
 
     #[test]
