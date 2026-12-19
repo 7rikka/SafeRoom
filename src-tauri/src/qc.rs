@@ -86,7 +86,14 @@ use crate::l4d2::vpk::VpkArchive;
 ///     - `light_spot.texturename` 是投影灯 cookie，按 `.vtf` 查（原版 flashlight001 命中）；
 ///     - 近战脚本 TextureData 的 `"file"` 键名不再被当成图标名；
 ///     - `missions/*.txt` 在文件树里标「战役脚本」。
-pub const VERSION: u32 = 32;
+/// 33：冗余核查后的解析补漏：
+///     - 粒子文件（.pcf）里的 `material` 字段 → `materials/...vmt`（粒子材质引用）；
+///     - 战役清单 `posterImage_widescreen` 宽屏加载海报；
+///     - 近战脚本 TextureData 的 `"file"` 值（HUD 图标）真正被解析出来。
+/// 34：解析 BSP 内嵌 pakfile 里的 VMT 补丁（`include` 基础材质、wvt_patch 贴图），
+///     overlay 贴过的基础材质不再被误判冗余；原版 VMT 点名的包内贴图
+///     （给原版材质补缺失贴图）也算被引用。
+pub const VERSION: u32 = 34;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[

@@ -91,6 +91,8 @@ pub enum RefKind {
     BspScript,
     /// BSP 实体播放的场景脚本（`logic_choreographed_scene` 的 `SceneFile`）→ `scenes/*.vcd`
     BspScene,
+    /// 粒子文件（.pcf）里 `material` 字段点名的材质 → `materials/...vmt`
+    PcfMaterial,
 }
 
 impl RefKind {
@@ -108,6 +110,7 @@ impl RefKind {
             RefKind::BspModel => "地图模型引用",
             RefKind::BspScript => "地图脚本引用",
             RefKind::BspScene => "地图场景引用",
+            RefKind::PcfMaterial => "粒子材质引用",
         }
     }
 }
@@ -289,7 +292,7 @@ const MAP_COMPANION_SUFFIXES: &[&str] = &[
 /// 一个路径都没有，读进来只会白吃 [`TOTAL_BUDGET`]。模型配套关系由下面单独补
 /// `Companion` 边，不需要解包。
 fn ref_ext(ext: &str) -> bool {
-    matches!(ext, "vmt" | "mdl" | "txt" | "res")
+    matches!(ext, "vmt" | "mdl" | "txt" | "res" | "pcf")
 }
 
 /// 只有「被引用才会被加载」的资源才可能是冗余。
@@ -497,7 +500,10 @@ const VMT_TEXTURE_KEYS: &[&str] = &[
 ///
 /// `$bottommaterial`（水面下方的材质）、`$crackmaterial`（玻璃碎裂纹理）在引擎里
 /// 都是再加载一份材质，补 `.vtf` 会造出 `xxx.vtf` 缺失的假报。
-const VMT_MATERIAL_KEYS: &[&str] = &["$bottommaterial", "$crackmaterial"];
+///
+/// `include` 是 VMT 补丁（patch）引用基础材质的键：地图 overlay 生成的
+/// `materials/maps/<图>/<材质>_x_y_z.vmt` 就靠它指回原材质。
+const VMT_MATERIAL_KEYS: &[&str] = &["$bottommaterial", "$crackmaterial", "include"];
 
 /// VMT 的 token 流：引号里的整段算一个 token（去引号），`{` `}` 和空白当分隔符，
 /// `//` 到行尾是注释。
@@ -550,7 +556,7 @@ fn vmt_tokens(text: &str) -> Vec<(&str, bool)> {
 /// 判定条件：键在 [`VMT_TEXTURE_KEYS`] 里，或者值里带 `/` / `\`（自定义 shader 的
 /// 贴图参数只能这么认）。多出来的边如果目标不在包里，`resolved` 是 false，
 /// 不参与入度统计，不会污染冗余结论。
-fn vmt_textures(data: &[u8]) -> Vec<String> {
+pub(crate) fn vmt_textures(data: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(data);
     let toks = vmt_tokens(&text);
     let mut out = Vec::new();
@@ -563,7 +569,7 @@ fn vmt_textures(data: &[u8]) -> Vec<String> {
         // 近战 HUD 图标（`scripts/melee/*.txt` 的 sprite_active）就靠它落到 .vtf。
         let is_tex_key = lower_key == "file" || VMT_TEXTURE_KEYS.contains(&lower_key.as_str());
         let is_material_key = VMT_MATERIAL_KEYS.contains(&lower_key.as_str());
-        if !key.starts_with('$') && lower_key != "file" {
+        if !key.starts_with('$') && lower_key != "file" && !is_material_key {
             i += 1;
             continue;
         }
@@ -674,8 +680,61 @@ fn script_paths(data: &[u8]) -> Vec<String> {
 /// `OuttroImage` 是战役清单（`missions/*.txt`）里写结局字幕图的那个键——L4D2 原文
 /// 就是三个 t。整包只有它会引用 `materials/vgui/outrotitle_*`，漏一个键就是一整屏
 /// 结局图被判冗余（300 包复核里 27 条）。
-const SCRIPT_IMAGE_KEYS: &[&str] =
-    &["image", "outtroimage", "outroimage", "chapterimage", "posterimage", "spritename", "hudimage", "icon"];
+const SCRIPT_IMAGE_KEYS: &[&str] = &[
+    "image",
+    "outtroimage",
+    "outroimage",
+    "chapterimage",
+    "posterimage",
+    // 战役清单的加载海报分普通 / 宽屏两张：`posterImage` 与 `posterImage_widescreen`
+    // 各管一张，漏了后者宽屏海报就被判冗余。
+    "posterimage_widescreen",
+    "spritename",
+    "hudimage",
+    "icon",
+];
+
+/// 粒子文件（`.pcf`，DMX 二进制）里 `material` 字段点名的材质路径。
+///
+/// PCF 的字符串表里直接写着 `nanningcity\effects\smokefog3.vmt`（反斜杠、带 `.vmt`）。
+/// 粒子效果由 `maps/*_particles.txt` 的清单加载，PCF 里点名的材质只有它能引用到；
+/// 不解析 PCF，这些材质全会被当成「没人引用」判冗余。
+fn pcf_materials(data: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<String>| {
+        if !run.is_empty() {
+            let low = run.to_ascii_lowercase();
+            if let Some(stem) = low.strip_suffix(".vmt") {
+                // 只认路径字符，挡住二进制里偶然拼出的 `.vmt` 片段
+                let ok = stem.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '\\' | '.')
+                }) && stem.chars().any(|c| c.is_ascii_alphabetic());
+                if ok {
+                    let norm = crate::qc::normalize(stem);
+                    let target = if norm.starts_with("materials/") {
+                        format!("{norm}.vmt")
+                    } else {
+                        format!("materials/{norm}.vmt")
+                    };
+                    if !out.contains(&target) {
+                        out.push(target);
+                    }
+                }
+            }
+            run.clear();
+        }
+    };
+    for &b in data {
+        if (0x20..=0x7e).contains(&b) {
+            run.push(b as char);
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
 
 /// 从脚本文本里抠出「图片名」。返回的是原名（可能带 `vgui/hud/` 这种相对目录），
 /// 真正的落点由 [`image_candidates`] 展开——引擎的搜索路径不止一条。
@@ -1174,12 +1233,24 @@ fn parse_bsp_entities(text: &str) -> Vec<BspEntity> {
 ///
 /// L4D2 地图可以把自定义材质 / 贴图直接打进 BSP，引擎加载地图时自动挂载；
 /// 这些文件不在 VPK 目录树里，但并不是缺失。
-fn bsp_embedded_files(vpk: &VpkArchive, e: &VpkEntry) -> HashSet<String> {
+/// BSP 内嵌 pakfile（lump 40）里读出来的东西：文件路径集合 + 其中 VMT 的正文。
+///
+/// 地图 overlay 会被 VBSP 烘焙成 `materials/maps/<图>/<材质>_x_y_z.vmt` 补丁，
+/// 里面用 `"include" "materials/<原材质>.vmt"` 引用原材质；wvt_patch 还会直接写
+/// `$basetexture`。不解析这些内嵌 VMT，被 overlay 贴到墙上的基础材质就会被当成
+/// 没人引用判冗余。
+#[derive(Default)]
+struct BspEmbedded {
+    names: HashSet<String>,
+    vmts: Vec<Vec<u8>>,
+}
+
+fn bsp_embedded(vpk: &VpkArchive, e: &VpkEntry) -> BspEmbedded {
     let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
-        return HashSet::new();
+        return BspEmbedded::default();
     };
     if head.len() < 8 + 64 * 16 {
-        return HashSet::new();
+        return BspEmbedded::default();
     }
     let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
     let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
@@ -1196,15 +1267,39 @@ fn bsp_embedded_files(vpk: &VpkArchive, e: &VpkEntry) -> HashSet<String> {
         if data.get(0..2) != Some(b"PK") {
             continue;
         }
-        let names = zip_entry_names(&data);
-        if !names.is_empty() {
-            return names;
+        let mut out = BspEmbedded::default();
+        let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(&data)) else {
+            continue;
+        };
+        for i in 0..zip.len() {
+            let Ok(mut file) = zip.by_index(i) else {
+                continue;
+            };
+            let Ok(name) = file.name() else {
+                continue;
+            };
+            let name = name.replace('\\', "/");
+            if name.ends_with('/') {
+                continue;
+            }
+            let norm = crate::qc::normalize(&name);
+            if norm.ends_with(".vmt") && file.size() <= 256 * 1024 {
+                let mut buf = Vec::new();
+                if std::io::Read::read_to_end(&mut file, &mut buf).is_ok() {
+                    out.vmts.push(buf);
+                }
+            }
+            out.names.insert(norm);
+        }
+        if !out.names.is_empty() {
+            return out;
         }
     }
-    HashSet::new()
+    BspEmbedded::default()
 }
 
 /// 读出 zip 里的文件路径（规范成小写、正斜杠）。解不开就返回空集。
+#[cfg(test)]
 fn zip_entry_names(data: &[u8]) -> HashSet<String> {
     let mut out = HashSet::new();
     let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
@@ -1461,7 +1556,8 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
 
         // BSP 单独处理：整张地图可能几十 MB，只读 texdata / 实体表 / pakfile 几个小 lump。
         if ext == "bsp" {
-            let embedded = bsp_embedded_files(vpk, e);
+            let emb = bsp_embedded(vpk, e);
+            let embedded = emb.names;
             for name in bsp_materials(vpk, e) {
                 let target = if name.starts_with("materials/") {
                     name.clone()
@@ -1517,6 +1613,22 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
             // 地图播放的场景（logic_choreographed_scene 的 SceneFile）
             for target in refs.scenes {
                 push_edge_embedded(&mut edges, &key, &target, RefKind::BspScene, &path_map, embed);
+            }
+            // 内嵌 pakfile 里的 VMT 补丁：`include` 指回基础材质，wvt_patch 直接写贴图名
+            for vmt in &emb.vmts {
+                for tex in vmt_textures(vmt) {
+                    let target = if tex.starts_with("materials/") {
+                        tex.clone()
+                    } else {
+                        format!("materials/{tex}")
+                    };
+                    let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
+                        target
+                    } else {
+                        format!("{target}.vtf")
+                    };
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
+                }
             }
             continue;
         }
@@ -1587,6 +1699,11 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                 }
                 for name in script_images(&data) {
                     push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
+                }
+            }
+            "pcf" => {
+                for mat in pcf_materials(&data) {
+                    push_edge(&mut edges, &key, &mat, RefKind::PcfMaterial, &path_map);
                 }
             }
             "res" => {
@@ -1662,6 +1779,15 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
     for (target, script) in crate::vanilla::script_refs() {
         if path_map.contains_key(target) {
             push_edge(&mut edges, script, target, RefKind::ScriptPath, &path_map);
+        }
+    }
+
+    // 原版 VMT 也会点名贴图 / 材质：MOD 有时只是给原版材质补一张原版缺失的贴图
+    // （原版 destruct_stonetiles1_spi.vmt 的 $bumpmap 指向的 _norm_spi.vtf 原版包里
+    // 没有，MOD 补上了）。引用方在原版 pak 里，只看包内会把这张贴图误判成冗余。
+    for (target, vmt) in crate::vanilla::vmt_refs() {
+        if path_map.contains_key(target) {
+            push_edge(&mut edges, vmt, target, RefKind::VmtTexture, &path_map);
         }
     }
 
@@ -2251,6 +2377,42 @@ mod tests {
         assert!(!out.iter().any(|x| x == "0"), "{out:?}");
         assert!(!out.iter().any(|x| x.contains("animated")), "{out:?}");
         assert!(!out.iter().any(|x| x.ends_with(".vmt.vtf")), "{out:?}");
+    }
+
+    #[test]
+    fn vmt_patch_include_points_to_base_material() {
+        // 地图 overlay 生成的补丁：`"include" "materials/<基础材质>.vmt"`
+        let s = br#"
+        "patch"
+        {
+            "include" "materials/BRICK/WALLPARKINGD.vmt"
+            "insert"
+            {
+                "$envmap" "maps/nanningcity_bridge_m6/c-1419_5073_-384"
+            }
+        }
+        "#;
+        let out = vmt_textures(s);
+        assert!(out.contains(&"materials/brick/wallparkingd.vmt".to_string()), "{out:?}");
+        assert!(out.contains(&"maps/nanningcity_bridge_m6/c-1419_5073_-384".to_string()), "{out:?}");
+    }
+
+    #[test]
+    fn pcf_materials_reads_backslash_vmt_paths() {
+        // PCF 字符串表：`material` 后面跟 `nanningcity\effects\smokefog3.vmt`
+        let mut d: Vec<u8> = Vec::new();
+        d.extend_from_slice(b"\x00material\x00nanningcity\\effects\\smokefog3.vmt\x00max_particles\x00");
+        d.extend_from_slice(b"\x00material\x00materials/particle/smoke1.vmt\x00");
+        // 带空格、纯数字的片段不是材质路径
+        d.extend_from_slice(b"\x00not a path.vmt\x00\x01\x00 123.vmt\x00\xff\xfe");
+        let out = pcf_materials(&d);
+        assert_eq!(
+            out,
+            vec![
+                "materials/nanningcity/effects/smokefog3.vmt".to_string(),
+                "materials/particle/smoke1.vmt".to_string(),
+            ]
+        );
     }
 
     #[test]

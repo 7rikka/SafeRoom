@@ -266,7 +266,9 @@ type QcFilter =
   | "map"
   | "cc";
 
-const filter = ref<QcFilter | null>(null);
+// 图例筛选支持多选：选中的几类取并集；一个都没选 = 全部
+const filters = ref<QcFilter[]>([]);
+const hasFilter = computed(() => filters.value.length > 0);
 const legendItems: Array<{ key: QcFilter; label: string; title: string }> = [
   { key: "overrides", label: "覆盖", title: "会顶掉官方同名文件的" },
   { key: "referenced", label: "引用", title: "被包内其他活着的文件引用的" },
@@ -283,7 +285,13 @@ const legendItems: Array<{ key: QcFilter; label: string; title: string }> = [
 ];
 
 function toggleFilter(key: QcFilter) {
-  filter.value = filter.value === key ? null : key;
+  const i = filters.value.indexOf(key);
+  if (i >= 0) filters.value.splice(i, 1);
+  else filters.value.push(key);
+}
+
+function clearFilters() {
+  filters.value = [];
 }
 
 /** 有「目标缺失」出边的文件：图例里那一项筛的就是它们 */
@@ -296,8 +304,8 @@ const danglingSources = computed(() => {
   return set;
 });
 
-function hitFilter(f: QcRefFile): boolean {
-  switch (filter.value) {
+function matchFilter(key: QcFilter, f: QcRefFile): boolean {
+  switch (key) {
     case "overrides":
       return f.overrides;
     case "referenced":
@@ -328,10 +336,15 @@ function hitFilter(f: QcRefFile): boolean {
   }
 }
 
+function hitFilter(f: QcRefFile): boolean {
+  if (!filters.value.length) return true;
+  return filters.value.some((key) => matchFilter(key, f));
+}
+
 const visibleRows = computed(() => {
   expandTopLevel();
   const rows: Array<{ node: TreeNode; depth: number }> = [];
-  if (!filter.value) {
+  if (!hasFilter.value) {
     const walk = (nodes: TreeNode[], depth: number) => {
       for (const n of nodes) {
         rows.push({ node: n, depth });
@@ -490,7 +503,7 @@ function setTitle(f: QcRefFile | undefined): string {
 async function jumpTo(key: string) {
   const f = fileByKey.value.get(key);
   if (!f) return;
-  if (filter.value && !hitFilter(f)) filter.value = null;
+  if (hasFilter.value && !hitFilter(f)) filters.value = [];
   const parts = f.path.split("/");
   parts.pop();
   let prefix = "";
@@ -522,7 +535,15 @@ const refKindText: Record<QcRefKind, string> = {
   bspModel: "地图模型引用",
   bspScript: "地图脚本引用",
   bspScene: "地图场景引用",
+  pcfMaterial: "粒子材质引用",
 };
+
+/** `missions/*.txt` 是战役脚本（引擎扫描 missions/ 自动加载），不是普通 VScript */
+function isMissionScript(path: string | undefined): boolean {
+  if (!path) return false;
+  const p = path.toLowerCase();
+  return p.startsWith("missions/") && p.endsWith(".txt");
+}
 
 /**
  * 「同一套文件」里每个成员到底是什么：只标「主件 / 配套」看不出 `.dx90.vtx`、
@@ -530,7 +551,7 @@ const refKindText: Record<QcRefKind, string> = {
  */
 function fileKindTag(path: string): { text: string; title: string } | null {
   const p = path.toLowerCase();
-  if (p.startsWith("missions/") && p.endsWith(".txt")) {
+  if (isMissionScript(p)) {
     return {
       text: "战役脚本",
       title: "战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎扫描 missions/ 下的 txt 自动加载，不需要别处引用",
@@ -773,11 +794,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                 </span>
                 <span class="qc-legend">
                   <button
+                    class="qc-legend-btn qc-legend-all"
+                    :class="{ on: !hasFilter }"
+                    title="显示全部文件（清除筛选）"
+                    @click="clearFilters"
+                  >
+                    全部
+                  </button>
+                  <button
                     v-for="item in legendItems"
                     :key="item.key"
                     class="qc-legend-btn"
-                    :class="{ on: filter === item.key }"
-                    :title="`${item.title}（点一下只看这一类，再点复原）`"
+                    :class="{ on: filters.includes(item.key) }"
+                    :title="`${item.title}（可多选，取并集；再点取消）`"
                     @click="toggleFilter(item.key)"
                   >
                     <i class="qc-legend-dot" :class="item.key" />{{ item.label }}
@@ -790,16 +819,16 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     <span class="qc-tree-actions">
                       <button
                         class="qc-link"
-                        :disabled="!!filter || allExpanded || !expandablePaths.length"
-                        :title="filter ? '筛选时命中的分支已经全部展开' : '展开所有目录'"
+                        :disabled="hasFilter || allExpanded || !expandablePaths.length"
+                        :title="hasFilter ? '筛选时命中的分支已经全部展开' : '展开所有目录'"
                         @click="expandAll"
                       >
                         <Icon name="arrowDown" :size="11" /> 全部展开
                       </button>
                       <button
                         class="qc-link"
-                        :disabled="!!filter || !expandablePaths.length"
-                        :title="filter ? '筛选时命中的分支已经全部展开' : '只留第一层目录'"
+                        :disabled="hasFilter || !expandablePaths.length"
+                        :title="hasFilter ? '筛选时命中的分支已经全部展开' : '只留第一层目录'"
                         @click="collapseAll"
                       >
                         <Icon name="arrowUp" :size="11" /> 全部收起
@@ -842,8 +871,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       <span
                         v-if="row.node.file?.script"
                         class="qc-tag script"
-                        title="普通 VScript：靠入口或其它脚本 IncludeScript 加载"
-                      >脚本</span>
+                        :title="
+                          isMissionScript(row.node.file.path)
+                            ? '战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎扫描 missions/ 下的 txt 自动加载，不需要别处引用'
+                            : '普通 VScript：靠入口或其它脚本 IncludeScript 加载'
+                        "
+                      >{{ isMissionScript(row.node.file.path) ? "战役脚本" : "脚本" }}</span>
                       <span
                         v-if="row.node.file?.map"
                         class="qc-tag map"
@@ -892,7 +925,9 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         <span class="qc-ref-badge mono">{{ formatBytes(selectedFile.bytes) }}</span>
                         <span v-if="selectedFile.overrides" class="qc-ref-badge overrides">覆盖原版</span>
                         <span v-if="selectedFile.entry" class="qc-ref-badge entry">脚本入口</span>
-                        <span v-if="selectedFile.script" class="qc-ref-badge script">脚本</span>
+                        <span v-if="selectedFile.script" class="qc-ref-badge script">
+                          {{ isMissionScript(selectedFile.path) ? "战役脚本" : "脚本" }}
+                        </span>
                         <span v-if="selectedFile.map" class="qc-ref-badge map">地图</span>
                         <span v-if="selectedFile.colorCorrection" class="qc-ref-badge cc">颜色校正</span>
                         <span
@@ -924,9 +959,19 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         不需要任何文件引用它。多个 MOD 的同名入口都会执行、共享同一张 Squirrel 根表，
                         所以同名全局函数会互相覆盖——它是脚本冲突最该留意的一类文件。
                       </p>
-                      <p v-if="selectedFile.script" class="qc-ref-note qc-ref-note-ok">
+                      <p
+                        v-if="selectedFile.script && isMissionScript(selectedFile.path)"
+                        class="qc-ref-note qc-ref-note-ok"
+                      >
+                        <b>战役脚本：</b>定义战役名称、地图顺序、模式与结局配置；引擎启动或枚举战役时
+                        直接扫描 <code>missions/</code> 下的 <code>.txt</code> 自动加载，不需要别处引用它。
+                      </p>
+                      <p
+                        v-if="selectedFile.script && !isMissionScript(selectedFile.path)"
+                        class="qc-ref-note qc-ref-note-ok"
+                      >
                         <b>脚本：</b>这个文件不会被引擎直接执行，而是由入口脚本或其它脚本用
-                        <code>IncludeScript</code> 加载后才生效（<code>missions/</code> 下的战役脚本由战役配置加载）。
+                        <code>IncludeScript</code> 加载后才生效。
                         它本身不算入口，改它时只要调用方没变就不会影响加载。
                       </p>
                       <p v-if="selectedFile.map" class="qc-ref-note qc-ref-note-ok">
@@ -1706,6 +1751,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-ref-kind.bspScene {
   color: var(--text-2);
+}
+
+.qc-ref-kind.pcfMaterial {
+  color: var(--ok-text, #15803d);
 }
 
 

@@ -229,10 +229,10 @@ const updateNote = computed(() => {
       </div>
     </div>
 
-    <!-- 程序版本：手上是哪一版、要不要更新，一眼看完 -->
+    <!-- 版本：手上是哪一版、要不要更新，一眼看完 -->
     <section class="block">
       <div class="block-head">
-        <h3>程序版本</h3>
+        <h3>版本</h3>
       </div>
 
       <div class="ver-card card" :class="{ fresh: hasNewer && !readyToInstall }">

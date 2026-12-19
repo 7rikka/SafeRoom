@@ -163,6 +163,63 @@ pub fn script_refs() -> &'static HashMap<String, String> {
     &get().refs
 }
 
+static VMT_REFS: OnceLock<HashMap<String, String>> = OnceLock::new();
+
+/// 原版 VMT 点名的材质 / 贴图（目标路径 → 原版 VMT 路径）。
+///
+/// 有的 MOD 只是给原版材质补一张原版包里缺失的贴图：原版
+/// `materials/texturehub/destruction/destruct_stonetiles1_spi.vmt` 的 `$bumpmap`
+/// 写着 `destruct_stonetiles1_norm_spi`，原版并没有这张 vtf，MOD 补上了它。
+/// 引用方在原版 pak 里，只看 MOD 包内会把这张贴图误判成冗余。
+///
+/// 首次用到时扫一遍官方 pak 的全部 VMT，之后走进程级缓存。
+pub fn vmt_refs() -> &'static HashMap<String, String> {
+    VMT_REFS.get_or_init(build_vmt_refs)
+}
+
+fn build_vmt_refs() -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let Some(dir) = get().game_dir.as_deref() else {
+        return out;
+    };
+    let root = PathBuf::from(dir);
+    for name in PAKS {
+        let pak = root.join(name).join("pak01_dir.vpk");
+        let Ok(vpk) = VpkArchive::open(&pak) else {
+            continue;
+        };
+        for entry in &vpk.entries {
+            let key = entry.path.replace('\\', "/").to_ascii_lowercase();
+            if !key.starts_with("materials/") || !key.ends_with(".vmt") {
+                continue;
+            }
+            if entry.preload.len() + entry.length as usize > 256 * 1024 {
+                continue;
+            }
+            let Ok(data) = vpk.read_entry(entry) else {
+                continue;
+            };
+            for raw in crate::ref_graph::vmt_textures(&data) {
+                let target = if raw.starts_with("materials/") {
+                    raw.clone()
+                } else {
+                    format!("materials/{raw}")
+                };
+                let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
+                    target
+                } else {
+                    format!("{target}.vtf")
+                };
+                let target = crate::qc::normalize(&target);
+                if !target.is_empty() {
+                    out.entry(target).or_insert_with(|| entry.path.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 资源路径 → 引用它的全部脚本路径（工具箱「人物资源」按引用脚本分类用）。
 pub fn script_refs_all() -> &'static HashMap<String, Vec<String>> {
     &get().refs_all
@@ -621,11 +678,18 @@ pub(crate) fn melee_sprites(data: &[u8]) -> Vec<String> {
             let start = rest + q1 + 1;
             let Some(q2) = text[start..].find('"') else { break };
             from = start + q2 + 1;
-            let name = crate::qc::normalize(text[start..start + q2].trim());
+            let mut name = crate::qc::normalize(text[start..start + q2].trim());
             // TextureData 块写法：`"sprite_active" { "file" "vgui/hud/icon_x" }`。
-            // 这里先碰到的是 `file` 这个键名，真正的图标值由 `script_images`
-            // 按 `"file"` 键解析；别把它当成图标名拼出 `materials/vgui/hud/file.vmt`。
-            if name.is_empty() || name.starts_with('-') || name.eq_ignore_ascii_case("file") {
+            // 这里先碰到的是 `file` 这个键名，真正的图标值在块里下一段引号字符串；
+            // 跳过键名取到值，别把 `file` 本身当成图标名拼出 `materials/vgui/hud/file.vmt`。
+            if name.eq_ignore_ascii_case("file") {
+                let Some(q3) = text[from..].find('"') else { continue };
+                let s2 = from + q3 + 1;
+                let Some(q4) = text[s2..].find('"') else { continue };
+                from = s2 + q4 + 1;
+                name = crate::qc::normalize(text[s2..s2 + q4].trim());
+            }
+            if name.is_empty() || name.starts_with('-') {
                 continue;
             }
             let path = if name.starts_with("materials/") {
@@ -753,7 +817,10 @@ mod tests {
         "#;
         let got = melee_sprites(data);
         assert!(!got.iter().any(|x| x.ends_with("/file.vmt")), "{got:?}");
-        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(
+            got,
+            vec!["materials/vgui/hud/icon_nanningcity_riotshield.vmt".to_string()]
+        );
     }
 
     #[test]
