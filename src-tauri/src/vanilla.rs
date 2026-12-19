@@ -71,6 +71,10 @@ pub struct VanillaSource {
     pub label: String,
     /// 来源文件的实际路径：pak 是 `pak01_dir.vpk` 的完整路径，散装是文件本身的完整路径
     pub path: String,
+    /// VPK 目录树里记录的 CRC32（只覆盖数据段，不含 preload）；散装来源不填，为 0。
+    /// 质检用它判「MOD 里某个文件是不是原版文件的备份」，不用解包读内容。
+    #[serde(default)]
+    pub crc: u32,
     /// 多个来源同时命中时，只有优先级最高的这一条是正在生效的
     pub effective: bool,
     /// 排序权重（内容根序号越大越优先，同根内散装 > pak）；不序列化给前端
@@ -171,6 +175,21 @@ pub fn entries() -> &'static [VanillaEntry] {
     &get().entries
 }
 
+/// 按规范化路径查一条原版记录（`entries` 已按路径排序，二分即可）。
+///
+/// 质检的「备份」判定要用：MOD 里 `xxx_original.txt` 去掉后缀后，
+/// 到这里查原版路径的 CRC32 与来源。
+impl Vanilla {
+    /// 同一内容根下查一条原版记录（测试里可以直接对 `load()` 的结果调用）。
+    pub(crate) fn entry_of(&self, path: &str) -> Option<&VanillaEntry> {
+        let key = crate::qc::normalize(path);
+        self.entries
+            .binary_search_by(|e| e.path.as_str().cmp(key.as_str()))
+            .ok()
+            .map(|i| &self.entries[i])
+    }
+}
+
 /// 工具箱「游戏路径」页的查询入口：关键字 / 双筛选 / 排序 / 分页。
 ///
 /// 覆盖情况和生效来源是两组独立条件，可以同时命中：
@@ -250,7 +269,7 @@ pub fn query(
     }
 }
 
-fn load(game_dir: Option<&str>) -> Vanilla {
+pub(crate) fn load(game_dir: Option<&str>) -> Vanilla {
     let Some(dir) = game_dir else {
         return Vanilla::default();
     };
@@ -278,6 +297,7 @@ fn load(game_dir: Option<&str>) -> Vanilla {
                     root: root_name,
                     label: label.clone(),
                     path: source_path.clone(),
+                    crc: entry.crc,
                     effective: false,
                     rank: (idx as u8, 0),
                 },
@@ -474,6 +494,7 @@ fn walk_root_files(
                 root,
                 label: label.to_string(),
                 path: entry.path().to_string_lossy().into_owned(),
+                crc: 0,
                 effective: false,
                 rank: (root_idx, 1),
             },
@@ -520,6 +541,7 @@ fn walk(
                     root,
                     label: label.to_string(),
                     path: entry.path().to_string_lossy().into_owned(),
+                    crc: 0,
                     effective: false,
                     rank: (root_idx, 1),
                 },
@@ -635,6 +657,7 @@ mod tests {
                 root: "left4dead2_dlc3",
                 label: "散装 · left4dead2_dlc3 · sound".into(),
                 path: "D:\\game\\left4dead2_dlc3\\sound\\x.wav".into(),
+                crc: 0,
                 effective: false,
                 rank: (3, 1),
             },
@@ -647,6 +670,7 @@ mod tests {
                 root: "update",
                 label: "pak01 · update".into(),
                 path: "D:\\game\\update\\pak01_dir.vpk".into(),
+                crc: 0x1234_5678,
                 effective: false,
                 rank: (4, 0),
             },
@@ -676,6 +700,7 @@ mod tests {
                     root: "left4dead2",
                     label: format!("{kind} · left4dead2"),
                     path: format!("D:\\game\\left4dead2\\{kind}"),
+                    crc: 0,
                     effective: false,
                     rank,
                 },

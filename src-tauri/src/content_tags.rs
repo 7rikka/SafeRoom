@@ -16,14 +16,19 @@ use std::sync::OnceLock;
 ///
 /// 标签现在存在每个 MOD 的 `meta.json` 里（跟着文件夹走），改规则时没法靠
 /// 「扫描缓存版本」整体作废，只能带上版本号——对不上的那份下次扫描重算。
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
+// 2：`maps/` 不再整片算「地图」。只有真正的地图本体（.bsp/.nav/.lmp/.ain）才算；
+//    `*_commentary.txt`（实体注入）、`*_entities*.txt`、`*_level_sounds.txt` 等
+//    引擎按固定名加载的关卡 txt 不是地图，3603551558 只覆盖一份 commentary 就被
+//    误标成「地图」，这里改掉。
+// 3：上面那些关卡 txt 虽不是地图本体，但确实是引擎加载的「脚本化配置」，
+//    归到「玩法脚本」（和 vscripts 同类），不再空着——3603551558 显示「玩法脚本」。
 
 /// 一个文件归到哪个分类。返回 None 表示不参与分类（addoninfo、封面图之类）。
 ///
 /// 顺序有讲究：**先具体后笼统**，第一个命中的就是结果。
 const RULES: &[(&str, &str)] = &[
-    // 地图与战役：这两个最该被认出来，放在最前面
-    ("maps/", "地图"),
+    // 战役脚本（`maps/` 不在本表里，由 is_map_body 单独判定，见 bucket_of）
     ("missions/", "战役脚本"),
     // 角色 / 武器 / 场景模型
     ("models/survivors/", "幸存者模型"),
@@ -261,8 +266,48 @@ fn starts(path: &str, prefix: &str) -> bool {
     path.len() >= prefix.len() && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
+/// `maps/` 下哪些是真地图本体，配打「地图」标签。
+///
+/// 引擎按固定名加载的关卡 txt（`*_commentary.txt` / `*_entities*.txt` /
+/// `*_level_sounds.txt` / `*_particles.txt`）是在原版地图上注入实体/音效/粒子，
+/// 并不是地图本身——3603551558 只覆盖一份 commentary 就被标成「地图」就是这么来的。
+/// 只有地图本体和它的配套资源才算：`.bsp`、导航 `.nav` / `.ain`、光照 `.lmp`。
+fn is_map_body(path: &str) -> bool {
+    if !starts(path, "maps/") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    [".bsp", ".nav", ".ain", ".lmp"].iter().any(|ext| name.ends_with(ext))
+}
+
+/// `maps/` 下被引擎按固定名加载的关卡 txt —— 它们是地图的「脚本化配置」
+/// （实体注入 / 音效清单 / 粒子清单），和 `scripts/vscripts/` 一样是玩法逻辑，
+/// 归到「玩法脚本」标签。口径和 `qc.rs::engine_txt` 一致；作者备份的
+/// `*_commentary_original.txt` 不算（它带后缀，不会命中）。
+fn is_level_script_txt(path: &str) -> bool {
+    if !starts(path, "maps/") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    name.ends_with("_commentary.txt")
+        || name.ends_with("_particles.txt")
+        || name.ends_with("_level_sounds.txt")
+        || name.contains("_entities")
+}
+
 /// 单条路径 → 分类。
 fn bucket_of(path: &str) -> Option<&'static str> {
+    if starts(path, "maps/") {
+        if is_map_body(path) {
+            return Some("地图");
+        }
+        if is_level_script_txt(path) {
+            return Some("玩法脚本");
+        }
+        return None;
+    }
     RULES
         .iter()
         .find(|(prefix, _)| starts(path, prefix))
@@ -376,6 +421,30 @@ mod tests {
             ("maps/c1m1_hotel.nav", 2_000_000),
             ("materials/maps/c1m1_hotel/c1m1_hotel_world_0.vtf", 1_000_000),
             ("addoninfo.txt", 200),
+        ]));
+        assert_eq!(tags, vec!["地图"]);
+    }
+
+    #[test]
+    fn commentary_only_pack_is_not_a_map() {
+        // 3603551558：只覆盖 maps/c7m3_port_commentary.txt（实体注入）外加一份
+        // 备份，没有 .bsp/.nav。关卡 txt 不是地图本体，但它是引擎按固定名加载的
+        // 脚本化配置，归「玩法脚本」——既不误标「地图」，也不空着。
+        let tags = classify(pairs(&[
+            ("maps/c7m3_port_commentary.txt", 33_358),
+            ("maps/c7m3_port_commentary_original.txt", 1_190),
+            ("addoninfo.txt", 2_544),
+            ("addonimage.jpg", 32_164),
+        ]));
+        assert!(!tags.contains(&"地图".to_string()), "{:?}", tags);
+        assert_eq!(tags, vec!["玩法脚本"], "{:?}", tags);
+    }
+
+    #[test]
+    fn real_map_body_still_tagged_as_map() {
+        let tags = classify(pairs(&[
+            ("maps/c7m3_port.bsp", 120_000_000),
+            ("maps/c7m3_port.nav", 2_000_000),
         ]));
         assert_eq!(tags, vec!["地图"]);
     }

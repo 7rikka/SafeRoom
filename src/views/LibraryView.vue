@@ -636,7 +636,7 @@ async function qcOne(mod: ModEntry, prefix: string) {
       toast.info(`${prefix}质检完成：这个包装进 addons 不会改变游戏`);
     } else {
       toast.success(
-        `${prefix}质检完成：${report.verdict === "ok" ? "能正常生效" : "能用，但有毛病"}`,
+        `${prefix}质检完成：${report.verdict === "ok" ? "正常生效" : "能用，但有毛病"}`,
       );
     }
   } catch (err) {
@@ -712,7 +712,7 @@ async function qcMods(picked?: ModEntry[], scope?: string) {
     }
     const invalid = items.filter((item) => item.summary.verdict === "invalid");
     if (!invalid.length) {
-      toast.success(`${prefix}${items.length} 个 MOD 质检完成，都能正常生效`);
+      toast.success(`${prefix}${items.length} 个 MOD 质检完成，都正常生效`);
     } else {
       const names = invalid.slice(0, 3).map((i) => i.title).join("、");
       toast.info(

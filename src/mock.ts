@@ -160,6 +160,35 @@ function mockQcGraph(): NonNullable<QcReport["graph"]> {
     redundant,
     overrides: path in vanilla,
     overridesIn: vanilla[path] ?? null,
+    entry: [
+      "scripts/vscripts/mapspawn.nut",
+      "scripts/vscripts/mapspawn_addon.nut",
+      "scripts/vscripts/director_base.nut",
+      "scripts/vscripts/director_base_addon.nut",
+      "scripts/vscripts/scriptedmode.nut",
+      "scripts/vscripts/scriptedmode_addon.nut",
+    ].includes(path.toLowerCase()),
+    script:
+      (path.toLowerCase().startsWith("scripts/vscripts/") &&
+        path.toLowerCase().endsWith(".nut") &&
+        ![
+          "scripts/vscripts/mapspawn.nut",
+          "scripts/vscripts/mapspawn_addon.nut",
+          "scripts/vscripts/director_base.nut",
+          "scripts/vscripts/director_base_addon.nut",
+          "scripts/vscripts/scriptedmode.nut",
+          "scripts/vscripts/scriptedmode_addon.nut",
+        ].includes(path.toLowerCase())) ||
+      (path.toLowerCase().startsWith("missions/") && path.toLowerCase().endsWith(".txt")),
+    map:
+      path.toLowerCase().startsWith("maps/") &&
+      /\.(bsp|nav|ain|lmp)$/.test(path.toLowerCase()),
+    colorCorrection:
+      path.toLowerCase().endsWith(".vcc") ||
+      (path.toLowerCase().startsWith("materials/correction/") &&
+        path.toLowerCase().endsWith(".raw")) ||
+      (/^colorcorrection\./.test(path.split("/").pop()?.toLowerCase() ?? "") &&
+        path.toLowerCase().endsWith(".raw")),
     referenced: refs.get(path.toLowerCase()) ?? 0,
   }));
   return {
@@ -180,6 +209,8 @@ function mockQcReport(invalid: boolean): QcReport {
     live: invalid ? 0 : 126,
     meta: invalid ? 0 : 2,
     aux: invalid ? 3 : 0,
+    unread: 0,
+    backup: 0,
     source: 0,
     wrapped: 0,
     nested: 0,
@@ -191,6 +222,8 @@ function mockQcReport(invalid: boolean): QcReport {
     bytes: invalid ? 4096 : 48_000_000,
     sourceBytes: 0,
     auxBytes: invalid ? 1_800 : 0,
+    unreadBytes: 0,
+    backupBytes: 0,
     foreignBytes: 0,
     redundantBytes: invalid ? 0 : 2_400_000,
   };

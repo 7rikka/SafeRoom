@@ -38,7 +38,7 @@ const verdictText = computed(() => {
     case "warn":
       return "能用，但有毛病";
     case "ok":
-      return "能正常生效";
+      return "正常生效";
     default:
       return "未质检";
   }
@@ -133,6 +133,12 @@ const stats = computed(() => {
     { label: "解包体积", value: formatBytes(c.bytes) },
   ];
   if (c.aux > 0) out.push({ label: "说明/截图", value: String(c.aux), size: size(c.auxBytes) });
+  if (c.unread > 0) {
+    out.push({ label: "不读", value: String(c.unread), size: size(c.unreadBytes) });
+  }
+  if (c.backup > 0) {
+    out.push({ label: "备份", value: String(c.backup), size: size(c.backupBytes) });
+  }
   if (c.source > 0) {
     out.push({ label: "工程文件", value: String(c.source), tone: "warn", size: size(c.sourceBytes) });
   }
@@ -253,7 +259,12 @@ type QcFilter =
   | "companion"
   | "redundant"
   | "missing"
-  | "foreign";
+  | "foreign"
+  | "backup"
+  | "entry"
+  | "script"
+  | "map"
+  | "cc";
 
 const filter = ref<QcFilter | null>(null);
 const legendItems: Array<{ key: QcFilter; label: string; title: string }> = [
@@ -262,8 +273,13 @@ const legendItems: Array<{ key: QcFilter; label: string; title: string }> = [
   { key: "model", label: "主件", title: "模型主件（MDL）" },
   { key: "companion", label: "配套", title: "模型配套文件（VVD / VTX / PHY / ANI）" },
   { key: "redundant", label: "冗余", title: "没有任何活着的文件引用（引用它的文件自己也没人要）" },
-  { key: "missing", label: "目标缺失", title: "它引用的文件不在包里" },
-  { key: "foreign", label: "不读", title: "路径或扩展名游戏不认的" },
+  { key: "missing", label: "目标缺失", title: "它引用的文件不在包里，原版也没有" },
+  { key: "foreign", label: "不读", title: "游戏不读的：路径不对、格式不认，或作者留的备份副本" },
+  { key: "backup", label: "备份", title: "CRC32 确认与原版 VPK 文件相同的备份副本" },
+  { key: "entry", label: "入口", title: "引擎按固定名自动加载的 VScript 入口，无需被任何文件引用" },
+  { key: "script", label: "脚本", title: "普通 VScript（.nut）或 missions 战役脚本，靠入口/配置加载" },
+  { key: "map", label: "地图", title: "地图本体与同名导航网格（maps/*.bsp / .nav / .ain / .lmp）" },
+  { key: "cc", label: "颜色校正", title: "颜色校正表（.vcc）及其色阶源数据（colorcorrection.raw）" },
 ];
 
 function toggleFilter(key: QcFilter) {
@@ -274,7 +290,8 @@ function toggleFilter(key: QcFilter) {
 const danglingSources = computed(() => {
   const set = new Set<string>();
   for (const e of props.report?.graph?.edges ?? []) {
-    if (!e.resolved) set.add(e.from);
+    // 目标是原版自带文件的（vanillaIn 有值）不算缺失：引擎会在官方 pak 里找到它
+    if (!e.resolved && !e.vanillaIn) set.add(e.from);
   }
   return set;
 });
@@ -295,7 +312,17 @@ function hitFilter(f: QcRefFile): boolean {
     case "missing":
       return danglingSources.value.has(f.path);
     case "foreign":
-      return f.category === "foreign";
+      return f.category === "foreign" || f.category === "unread";
+    case "backup":
+      return f.category === "backup";
+    case "entry":
+      return !!f.entry;
+    case "script":
+      return !!f.script;
+    case "map":
+      return !!f.map;
+    case "cc":
+      return !!f.colorCorrection;
     default:
       return true;
   }
@@ -442,8 +469,11 @@ const deadKeys = computed(() => {
 function setForFile(f: QcRefFile | undefined): CompanionSet | null {
   return f ? companionSets.value.byMember.get(f.key) ?? null : null;
 }
-function isModelHost(f: QcRefFile | undefined | null): boolean {
+function isHost(f: QcRefFile | undefined | null): boolean {
   return !!f && setForFile(f)?.model === f.key;
+}
+function isModelHost(f: QcRefFile | undefined | null): boolean {
+  return !!f && !f.map && isHost(f);
 }
 function setTitle(f: QcRefFile | undefined): string {
   const set = setForFile(f);
@@ -486,6 +516,7 @@ const refKindText: Record<QcRefKind, string> = {
   resImage: "界面图片",
   companion: "配套文件",
   bspTexture: "地图贴图",
+  colorCorrection: "颜色校正引用",
 };
 
 /**
@@ -521,6 +552,18 @@ function fileKindTag(path: string): { text: string; title: string } | null {
   if (p.endsWith(".mdl")) {
     return { text: "模型", title: "模型主件（MDL）：骨架、网格、材质名与动画入口" };
   }
+  if (p.endsWith(".bsp")) {
+    return { text: "地图本体", title: "地图本体（BSP）：关卡几何、实体与内嵌资源都在里面" };
+  }
+  if (p.endsWith(".nav")) {
+    return { text: "导航网格", title: "导航网格（NAV）：幸存者与 AI 的寻路数据，按同名 .bsp 加载" };
+  }
+  if (p.endsWith(".ain")) {
+    return { text: "AI 导航", title: "AI 导航数据（AIN）：感染者寻路用，按同名 .bsp 加载" };
+  }
+  if (p.endsWith(".lmp")) {
+    return { text: "地图附加数据", title: "地图附加数据（LMP）：随同名 .bsp 一起加载" };
+  }
   return null;
 }
 
@@ -528,6 +571,8 @@ const categoryText: Record<string, string> = {
   live: "会生效",
   meta: "元数据",
   aux: "说明/截图",
+  unread: "不读",
+  backup: "备份",
   source: "工程文件",
   wrapped: "压缩包",
   nested: "多套一层",
@@ -548,7 +593,7 @@ const categoryText: Record<string, string> = {
  */
 function noteTag(
   file?: QcRefFile | null,
-): { text: string; title: string; tone: "note" | "info" } | null {
+): { text: string; title: string; tone: "note" | "info" | "backup" } | null {
   switch (file?.category) {
     case "meta":
       return {
@@ -561,6 +606,28 @@ function noteTag(
         text: "不读",
         title: "路径或扩展名游戏不认，装了也不会被读取",
         tone: "info",
+      };
+    case "unread":
+      return {
+        text: "不读",
+        title: "作者留的备份副本，游戏只认 maps/<地图>_commentary.txt，不会读这个文件",
+        tone: "info",
+      };
+    case "backup": {
+      const b = file?.backupOf;
+      return {
+        text: "备份",
+        title: b
+          ? `是原版 ${b.path} 的备份（来自 ${b.source}，CRC32 0x${b.crc.toString(16)} 一致）`
+          : "与原版 VPK 里的某个文件 CRC32 一致",
+        tone: "backup",
+      };
+    }
+    case "source":
+      return {
+        text: "工程文件",
+        title: "作者的源文件 / 工程文件，游戏运行时不读取",
+        tone: "note",
       };
     default:
       return null;
@@ -716,7 +783,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       folder: row.node.folder,
                       selected: !row.node.folder && row.node.path === selectedPath,
                       'in-set': !!setForFile(row.node.file),
-                      'model-host': isModelHost(row.node.file),
+                      'model-host': isHost(row.node.file),
                       companion: !!row.node.file?.companion,
                       redundant: !!row.node.file?.redundant,
                     }"
@@ -736,13 +803,33 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         覆盖
                       </span>
                       <span
+                        v-if="row.node.file?.entry"
+                        class="qc-tag entry"
+                        title="引擎按固定名自动加载的脚本入口，无需任何文件引用"
+                      >入口</span>
+                      <span
+                        v-if="row.node.file?.script"
+                        class="qc-tag script"
+                        title="普通 VScript：靠入口或其它脚本 IncludeScript 加载"
+                      >脚本</span>
+                      <span
+                        v-if="row.node.file?.map"
+                        class="qc-tag map"
+                        title="地图本体或同名导航网格（.bsp / .nav / .ain / .lmp）"
+                      >地图</span>
+                      <span
+                        v-if="row.node.file?.colorCorrection"
+                        class="qc-tag cc"
+                        title="颜色校正表（.vcc）或色阶源数据（colorcorrection.raw）"
+                      >颜色校正</span>
+                      <span
                         v-if="row.node.file && row.node.file.referenced > 0 && !row.node.file.companion"
                         class="qc-tag referenced"
                         :title="`被 ${row.node.file.referenced} 个文件引用`"
                       >
                         引用
                       </span>
-                      <span v-if="isModelHost(row.node.file)" class="qc-tag model" :title="setTitle(row.node.file)">
+                      <span v-if="isHost(row.node.file)" class="qc-tag model" :title="setTitle(row.node.file)">
                         主件 · {{ setForFile(row.node.file)?.members.length }}
                       </span>
                       <span v-else-if="row.node.file?.companion" class="qc-tag companion" :title="setTitle(row.node.file)">配套</span>
@@ -772,6 +859,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         <span class="qc-ref-badge">{{ categoryText[selectedFile.category] ?? selectedFile.category }}</span>
                         <span class="qc-ref-badge mono">{{ formatBytes(selectedFile.bytes) }}</span>
                         <span v-if="selectedFile.overrides" class="qc-ref-badge overrides">覆盖原版</span>
+                        <span v-if="selectedFile.entry" class="qc-ref-badge entry">脚本入口</span>
+                        <span v-if="selectedFile.script" class="qc-ref-badge script">脚本</span>
+                        <span v-if="selectedFile.map" class="qc-ref-badge map">地图</span>
+                        <span v-if="selectedFile.colorCorrection" class="qc-ref-badge cc">颜色校正</span>
                         <span
                           v-if="selectedFile.referenced > 0"
                           class="qc-ref-badge referenced"
@@ -779,21 +870,67 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                         >
                           被引用 {{ selectedFile.referenced }}
                         </span>
-                        <span v-if="isModelHost(selectedFile)" class="qc-ref-badge model">模型主件</span>
+                        <span v-if="isHost(selectedFile)" class="qc-ref-badge model">
+                          {{ selectedFile.map ? "地图主件" : "模型主件" }}
+                        </span>
                         <span v-else-if="selectedFile.companion" class="qc-ref-badge companion">配套文件</span>
                         <span v-if="selectedFile.redundant" class="qc-ref-badge redundant">冗余</span>
                       </div>
                       <p v-if="selectedFile.overrides" class="qc-ref-note qc-ref-note-ok">
                         <b>覆盖原版：</b>官方游戏里本来就有 <code>{{ selectedFile.path }}</code>
-                        （{{ selectedFile.overridesIn ?? "原版" }}）。装进 addons 后这一份会顶掉官方文件，
-                        游戏读的是它；想让原版效果回来，就别装这个包、或把这条从包里删掉。
+                        （{{ selectedFile.overridesIn ?? "原版" }}）。装进 addons 后这一份会顶掉官方文件。
+                      </p>
+                      <p v-if="selectedFile.backupOf" class="qc-ref-note qc-ref-note-ok">
+                        <b>原版备份：</b>这个文件是官方游戏里
+                        <code>{{ selectedFile.backupOf.path }}</code>
+                        （{{ selectedFile.backupOf.source }}）的备份，两份 CRC32 一致
+                        <code>0x{{ selectedFile.backupOf.crc.toString(16) }}</code>。
+                        引擎不会读这份带后缀的副本，真正生效的是原路径那份。
+                      </p>
+                      <p v-if="selectedFile.entry" class="qc-ref-note qc-ref-note-ok">
+                        <b>脚本入口：</b>引擎在地图/模式启动时按固定文件名直接执行这个脚本，
+                        不需要任何文件引用它。多个 MOD 的同名入口都会执行、共享同一张 Squirrel 根表，
+                        所以同名全局函数会互相覆盖——它是脚本冲突最该留意的一类文件。
+                      </p>
+                      <p v-if="selectedFile.script" class="qc-ref-note qc-ref-note-ok">
+                        <b>脚本：</b>这个文件不会被引擎直接执行，而是由入口脚本或其它脚本用
+                        <code>IncludeScript</code> 加载后才生效（<code>missions/</code> 下的战役脚本由战役配置加载）。
+                        它本身不算入口，改它时只要调用方没变就不会影响加载。
+                      </p>
+                      <p v-if="selectedFile.map" class="qc-ref-note qc-ref-note-ok">
+                        <b>地图：</b>引擎按地图名从 <code>maps/</code> 直接加载，不需要任何文件引用它。
+                        <template v-if="selectedFile.key.endsWith('.bsp')">
+                          同名的 <code>.nav</code> / <code>.ain</code> / <code>.lmp</code> 配套文件按文件名配对，
+                          列在下面「同一套文件」。
+                        </template>
+                        <template v-else>
+                          这是地图的配套文件，按文件名和同名 <code>.bsp</code> 配对，内容里不写路径。
+                        </template>
+                      </p>
+                      <p v-if="selectedFile.colorCorrection" class="qc-ref-note">
+                        <b>颜色校正：</b>
+                        <template v-if="selectedFile.key.endsWith('.vcc')">
+                          这是调色工具的<b>工程文件</b>（VCC，DMX 调色操作列表：色彩平衡、色阶、曲线等），
+                          用来编辑和导出颜色校正；游戏运行时不读取它。L4D2 实际加载的是导出后的
+                          <code>.raw</code> / <code>.pwl.raw</code> 查找表，放在 <code>materials/correction/</code> 下。
+                        </template>
+                        <template v-else>
+                          颜色校正查找表（<code>{{ selectedFile.key.endsWith(".pwl.raw") ? ".pwl.raw" : ".raw" }}</code>）：
+                          由地图里的 <code>color_correction</code> 实体的 <code>filename</code> 按路径加载，
+                          标准位置是 <code>materials/correction/&lt;名字&gt;.raw</code>
+                          （<code>.pwl.raw</code> 是配套的分段线性版本）。
+                          <template v-if="selectedFile.category === 'typo'">
+                            现在它放在 <code>materials/materials/…</code> 多套了一层，引擎读不到，实际不会生效；
+                            正确位置应是 <code>materials/correction/{{ selectedFile.key.split("/").pop() }}</code>。
+                          </template>
+                        </template>
                       </p>
                       <p v-if="isModelHost(selectedFile)" class="qc-ref-note">
                         模型主件：同名 <code>.vvd</code> / <code>.dx90.vtx</code> / <code>.dx80.vtx</code> /
                         <code>.sw.vtx</code> / <code>.phy</code> / <code>.ani</code>
                         按文件名配对，已列在下面「同一套文件」，点一个就能跳过去。
                       </p>
-                      <p v-if="selectedFile.companion" class="qc-ref-note">
+                      <p v-if="selectedFile.companion && !selectedFile.map" class="qc-ref-note">
                         配套文件按文件名和 MDL 配对（<code>.vvd</code> / <code>.dx90.vtx</code> /
                         <code>.dx80.vtx</code> / <code>.sw.vtx</code> / <code>.phy</code> / <code>.ani</code>），内容里不写路径，所以正文看不到引用边。
                       </p>
@@ -839,7 +976,21 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                             {{ e.to }}<span class="qc-ref-jump">跳转</span>
                           </button>
                           <span v-else class="qc-ref-target mono" :title="e.to">{{ e.to }}</span>
-                          <span v-if="!e.resolved" class="qc-ref-missing" title="包里没有这个文件">缺失</span>
+                          <span
+                            v-if="e.embeddedIn"
+                            class="qc-ref-embedded"
+                            :title="`内嵌在 ${e.embeddedIn} 的 pakfile 里，引擎加载地图时会自动挂载，不在 VPK 目录树里`"
+                          >内嵌</span>
+                          <span
+                            v-else-if="!e.resolved && e.vanillaIn"
+                            class="qc-ref-vanilla"
+                            :title="`游戏原版自带的文件（${e.vanillaIn}），不在包里是正常的`"
+                          >原版</span>
+                          <span
+                            v-else-if="!e.resolved"
+                            class="qc-ref-missing"
+                            title="包里没有这个文件，原版也没有"
+                          >缺失</span>
                         </li>
                       </ul>
                       <p v-else class="qc-ref-none">没有引用其他文件。</p>
@@ -1108,6 +1259,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-legend-dot.redundant { background: var(--warn); }
 .qc-legend-dot.missing { background: var(--danger); }
 .qc-legend-dot.foreign { background: var(--info-text); }
+.qc-legend-dot.backup { background: var(--accent-2, #7c3aed); }
+.qc-legend-dot.entry { background: var(--accent, var(--brand)); }
+.qc-legend-dot.script { background: var(--info-text); }
+.qc-legend-dot.map { background: var(--info-text); }
+.qc-legend-dot.cc { background: var(--accent-2, #7c3aed); }
 
 .qc-detail-panes {
   flex: 1 1 auto;
@@ -1257,6 +1413,30 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   background: var(--ok-soft);
 }
 
+/* 入口：品牌色，和图例同色；区别于「覆盖」的绿与「备份」的紫 */
+.qc-tag.entry {
+  color: var(--accent, var(--brand));
+  background: var(--info-soft, var(--fill));
+}
+
+/* 脚本：信息蓝，和「入口」的品牌色区分开 */
+.qc-tag.script {
+  color: var(--info-text);
+  background: var(--info-soft, var(--fill));
+}
+
+/* 地图：信息蓝 */
+.qc-tag.map {
+  color: var(--info-text);
+  background: var(--info-soft, var(--fill));
+}
+
+/* 颜色校正：和「备份」同一套紫色 */
+.qc-tag.cc {
+  color: var(--accent-2, #7c3aed);
+  background: var(--info-soft, var(--fill));
+}
+
 .qc-tag.referenced {
   color: var(--text-2);
   background: var(--hover-strong, var(--fill));
@@ -1277,6 +1457,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-tag.info {
   color: var(--info-text);
   background: var(--info-soft);
+}
+
+/* 备份：和图例同一颜色；具体是哪个原版文件放在右侧说明里，标签只写「备份」 */
+.qc-tag.backup {
+  color: var(--accent-2, #7c3aed);
+  background: var(--info-soft, var(--fill));
 }
 
 .qc-refpanel {
@@ -1344,6 +1530,30 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--ok-text);
   background: var(--ok-soft);
   border-color: var(--ok-line);
+}
+
+.qc-ref-badge.entry {
+  color: var(--accent, var(--brand));
+  background: var(--info-soft, var(--fill));
+  border-color: var(--info-line, var(--border));
+}
+
+.qc-ref-badge.script {
+  color: var(--info-text);
+  background: var(--info-soft, var(--fill));
+  border-color: var(--info-line, var(--border));
+}
+
+.qc-ref-badge.map {
+  color: var(--info-text);
+  background: var(--info-soft, var(--fill));
+  border-color: var(--info-line, var(--border));
+}
+
+.qc-ref-badge.cc {
+  color: var(--accent-2, #7c3aed);
+  background: var(--info-soft, var(--fill));
+  border-color: var(--info-line, var(--border));
 }
 
 .qc-ref-badge.referenced {
@@ -1442,6 +1652,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--accent, var(--brand));
 }
 
+.qc-ref-kind.colorCorrection {
+  color: var(--accent-2, #7c3aed);
+}
+
 /* 「同一套文件」路径右端的类型签（DX9 顶点索引 / 顶点数据 / 物理碰撞…）：
    比左边的 主件/配套 更淡，只补一句「这是什么」，不跟路径抢宽度 */
 .qc-file-kind {
@@ -1502,6 +1716,20 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   flex: 0 0 auto;
   font-size: 9.5px;
   color: var(--danger-text);
+}
+
+/* 目标不在包里、但原版自带：正常引用，别和真缺失混为一谈 */
+.qc-ref-vanilla {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  color: var(--info-text, var(--muted-text));
+}
+
+/* 目标内嵌在 BSP 的 pakfile 里：也不在 VPK 目录树里，但不是缺失 */
+.qc-ref-embedded {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  color: var(--accent-2, var(--info-text));
 }
 
 /* 引用方自己是冗余的：这条边在引擎里等于不存在 */

@@ -54,7 +54,17 @@ use crate::l4d2::vpk::VpkArchive;
 /// 17：`.qci`（QC 的 include 片段）/ `.vta`（顶点动画源文件）补进工程文件表——
 ///     它们是 studiomdl 的输入，游戏一个字节都不读。`.qci` 原先漏在表外，
 ///     落在 `models/` 根下就被算成「会生效」。
-pub const VERSION: u32 = 17;
+/// 18：`maps/*_commentary.txt`（地图旁白/实体注入文件，如 3603551558 覆盖
+///     `c7m3_port_commentary.txt` 来加实体）从「说明」改判为「会生效」。
+/// 19：`maps/*_commentary_original.txt` 单独归为「不读」（作者备份，不是说明/截图），
+///     计数与文件标签都和说明文档分开；引用图的边标注目标是否为原版自带文件。
+/// 20：用 VPK 目录里的 CRC32 比对 MOD 文件与原版 VPK 文件：命中备份后缀且 CRC 一致
+///     的归为「备份」，标签写明是哪一个原版文件的备份。只比 VPK 对 VPK，不读内容。
+/// 21：引用图的文件节点新增 `entry` 标记：引擎按固定名自动加载的 VScript 入口
+///     （`mapspawn[_addon].nut` 等）在质检树上单独标「入口」，这类文件无需引用。
+/// 22：再新增 `script` 标记：`scripts/vscripts/` 下的普通 `.nut`（非入口、靠
+///     `IncludeScript` 加载，如 `unlimited_throwables.nut`）标「脚本」。
+pub const VERSION: u32 = 25;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -107,9 +117,11 @@ const ARCHIVE_EXTS: &[&str] = &["7z", "zip", "rar", "vpk", "tar", "gz", "bz2", "
 ///
 /// `qci` 是 `.qc` 的 include 片段（`$include` 进来的一段素材声明），`vta` 是
 /// 顶点动画的源文件——两者都只给 studiomdl 当输入，游戏运行时不会打开。
+/// `vcc` 是调色工具的颜色校正工程文件（DMX 操作列表），导出成 `.raw` /
+/// `.pwl.raw` 后才被游戏加载。
 const PROJECT_EXTS: &[&str] = &[
     "smd", "qc", "qci", "vta", "dmx", "psd", "blend", "max", "ma", "mb", "vmf", "vmx", "fbx",
-    "obj", "3ds",
+    "obj", "3ds", "vcc",
 ];
 
 /// 目录名写错：命中就说明这批文件引擎根本看不见。
@@ -141,6 +153,13 @@ enum Kind {
     Meta,
     /// 说明 / 封面 / 截图：本来就不算内容
     Aux,
+    /// 游戏明确不会读的备份副本（如 `maps/*_commentary_original.txt`）
+    ///
+    /// 不是说明文档，也不是路径写错：作者把原版文件拷了一份放在包里，
+    /// 引擎只认 `maps/<地图>_commentary.txt`，这份带后缀的不会被读取。
+    Unread,
+    /// CRC32 确认与原版 VPK 文件相同的备份副本（`*_original.txt` 等）
+    Backup,
     /// 作者工程文件
     Source,
     /// 包中包（压缩文件）
@@ -169,6 +188,10 @@ pub struct QcCounts {
     pub meta: usize,
     /// 说明 / 封面 / 截图
     pub aux: usize,
+    /// 游戏明确不会读的备份副本（`maps/*_commentary_original.txt`）
+    pub unread: usize,
+    /// CRC32 确认与原版 VPK 文件相同的备份副本
+    pub backup: usize,
     /// 作者工程文件
     pub source: usize,
     /// 压缩包（未展开）
@@ -191,6 +214,10 @@ pub struct QcCounts {
     pub source_bytes: u64,
     /// 说明 / 封面 / 截图占的体积
     pub aux_bytes: u64,
+    /// 游戏不会读的备份副本占的体积
+    pub unread_bytes: u64,
+    /// CRC32 确认的原版备份副本占的体积
+    pub backup_bytes: u64,
     /// 游戏目录里没有、因而不读的文件占的体积
     pub foreign_bytes: u64,
     /// 冗余文件占的体积
@@ -320,12 +347,122 @@ pub(crate) fn category_of(path: &str) -> &'static str {
         Kind::Live => "live",
         Kind::Meta => "meta",
         Kind::Aux => "aux",
+        Kind::Unread => "unread",
+        Kind::Backup => "backup",
         Kind::Source => "source",
         Kind::Wrapped => "wrapped",
         Kind::Nested => "nested",
         Kind::Typo => "typo",
         Kind::Foreign => "foreign",
     }
+}
+
+/// 从「备份文件名」反推它备份的原版路径。
+///
+/// 只认常见备份后缀，避免把普通文件错认成备份：
+/// `maps/c7m3_port_commentary_original.txt` → `maps/c7m3_port_commentary.txt`，
+/// `foo.nut.bak` → `foo.nut`，`bar.txt~` → `bar.txt`。
+fn backup_base(path: &str) -> Option<String> {
+    let p = normalize(path);
+    let (dir, file) = match p.rsplit_once('/') {
+        Some((d, f)) => (d, f),
+        None => ("", p.as_str()),
+    };
+    if file.is_empty() {
+        return None;
+    }
+    let with_dir = |name: String| {
+        if dir.is_empty() {
+            name
+        } else {
+            format!("{dir}/{name}")
+        }
+    };
+    // 整段后缀：`.bak` / `.orig` / `~` 这类直接加在文件名后
+    let lower = file.to_ascii_lowercase();
+    for marker in [".bak", ".orig", ".original", ".backup", "~"] {
+        if lower.ends_with(marker) {
+            let stem = &file[..file.len() - marker.len()];
+            if !stem.is_empty() {
+                return Some(with_dir(stem.to_string()));
+            }
+        }
+    }
+    // 主名尾部标记：`xxx_original.txt` 这种，标记在扩展名之前
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, e),
+        _ => (file, ""),
+    };
+    let lower_stem = stem.to_ascii_lowercase();
+    for marker in [
+        "_original",
+        "_backup",
+        "_bak",
+        "_orig",
+        "-original",
+        "-backup",
+        "_copy",
+        " (copy)",
+        "（副本）",
+        "_old",
+    ] {
+        if lower_stem.ends_with(marker) {
+            let base = &stem[..stem.len() - marker.len()];
+            if base.is_empty() {
+                continue;
+            }
+            let name = if ext.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}.{ext}")
+            };
+            return Some(with_dir(name));
+        }
+    }
+    None
+}
+
+/// 用 VPK 目录树里的 CRC32 找「MOD 文件是原版文件的备份」。
+///
+/// 只比 VPK 对 VPK：原版散装文件没有目录 CRC，不参与；不读任何文件内容。
+/// CRC 只覆盖数据段，带 preload 的条目跳过（两边都跳过，避免误判）。
+fn detect_backups(vpk: &VpkArchive) -> std::collections::HashMap<String, crate::ref_graph::BackupInfo> {
+    detect_backups_with(vpk, crate::vanilla::get())
+}
+
+/// `detect_backups` 的可注入版本：测试里传一份临时 `Vanilla`，不依赖全局 OnceCell。
+fn detect_backups_with(
+    vpk: &VpkArchive,
+    vanilla: &crate::vanilla::Vanilla,
+) -> std::collections::HashMap<String, crate::ref_graph::BackupInfo> {
+    let mut out = std::collections::HashMap::new();
+    for entry in &vpk.entries {
+        if entry.crc == 0 || !entry.preload.is_empty() {
+            continue;
+        }
+        let Some(base) = backup_base(&entry.path) else {
+            continue;
+        };
+        let Some(vanilla) = vanilla.entry_of(&base) else {
+            continue;
+        };
+        // sources 按优先级排好，先命中哪个就把「原版的哪一份」记成哪个
+        for src in &vanilla.sources {
+            if src.kind != "vpk" || src.crc == 0 || src.crc != entry.crc {
+                continue;
+            }
+            out.insert(
+                normalize(&entry.path),
+                crate::ref_graph::BackupInfo {
+                    path: vanilla.path.clone(),
+                    source: src.label.clone(),
+                    crc: entry.crc,
+                },
+            );
+            break;
+        }
+    }
+    out
 }
 
 /// 路径的小写副本 + 去 `./`、去前导与连续 `/`，后面的判定全用它。
@@ -371,6 +508,9 @@ fn has_ext(ext: &str, set: &[&str]) -> bool {
 ///   `_entities_holdout`（生存）、`_entities_versus`、`_entities_scavenge`、
 ///   `_entities_gunhunt`、`_entities_gdef` 这些按模式各一份。新变异还会加新后缀，
 ///   所以这里按 `_entities` 前缀认，不写死清单。
+/// - `maps/<地图>_commentary.txt` —— 地图的 `"Entities"` 块（原版放 `info_remarkable`，
+///   也有 MOD 整份覆盖它来给原版地图加实体/逻辑，如 3603551558）。
+///   只认 `<地图>_commentary.txt` 本身；作者备份的 `*_commentary_original.txt` 不读。
 ///
 /// 只认 `maps/` 下直接放的那几种，别处的 txt 仍然是说明。
 fn engine_txt(path: &str) -> bool {
@@ -386,6 +526,7 @@ fn engine_txt(path: &str) -> bool {
     file.ends_with("_particles.txt")
         || file.ends_with("_level_sounds.txt")
         || file.contains("_entities")
+        || file.ends_with("_commentary.txt")
 }
 
 /// 这个文件在包里的归类。
@@ -407,12 +548,18 @@ fn classify(path: &str) -> Classified {
     {
         return classified(Kind::Meta);
     }
-    // —— 1b. 说明文档 / 截图 ——
+    // —— 1b. 作者备份的地图 txt：游戏只认原名的那份，带后缀的不会被读取 ——
+    // 3603551558 把原版 c7m3_port_commentary.txt 拷了一份 _original.txt 留在包里，
+    // 它不是说明文档，也不是路径写错，界面上要单独标「不读」。
+    if p.starts_with("maps/") && !base.contains('/') && base.ends_with("_commentary_original.txt") {
+        return classified(Kind::Unread);
+    }
+    // —— 1c. 说明文档 / 截图 ——
     if base.starts_with("readme") || base.starts_with("read me") {
         return classified(Kind::Aux);
     }
     // `resource/`、`scripts/` 下的 txt 是真配置（字幕、方案、武器数值），不是说明；
-    // `missions/`、`maps/*_particles.txt`、`maps/*_level_sounds.txt` 同理，见 `engine_txt`
+    // `missions/`、`maps/*_particles.txt`、`maps/*_level_sounds.txt`、`maps/*_commentary.txt` 同理，见 `engine_txt`
     if has_ext(ext, DOC_EXTS)
         && !p.starts_with("resource/")
         && !p.starts_with("scripts/")
@@ -479,6 +626,7 @@ where
         entries,
         &crate::model_refs::ModelRefs::default(),
         crate::ref_graph::RefGraph::default(),
+        &std::collections::HashMap::new(),
         checked_at,
     )
 }
@@ -492,11 +640,21 @@ pub fn inspect_with_refs<'a, I>(
     entries: I,
     refs: &crate::model_refs::ModelRefs,
     graph: crate::ref_graph::RefGraph,
+    backups: &std::collections::HashMap<String, crate::ref_graph::BackupInfo>,
     checked_at: u64,
 ) -> QcReport
 where
     I: IntoIterator<Item = (&'a str, u64)>,
 {
+    // 备份信息要在引用图的文件清单上也带一份，详情面板才能显示「备份」标签
+    let mut graph = graph;
+    for file in &mut graph.files {
+        if let Some(info) = backups.get(&file.key) {
+            file.backup_of = Some(info.clone());
+            // 分类文本也跟着改：树上不能一边标「备份」一边写「不读/说明」
+            file.category = "backup".to_string();
+        }
+    }
     let mut counts = QcCounts::default();
     counts.redundant = graph.redundant.len();
     counts.overrides = graph.overrides;
@@ -515,6 +673,8 @@ where
             Kind::Live => "live",
             Kind::Meta => "meta",
             Kind::Aux => "aux",
+            Kind::Unread => "unread",
+            Kind::Backup => "backup",
             Kind::Source => "source",
             Kind::Wrapped => "wrapped",
             Kind::Nested => "nested",
@@ -536,9 +696,17 @@ where
         //   2) 是否在使用——在不规范这批里，被模型贴图引用拼到的才算「在用」。
         // 被引用的仍算会生效（引擎真的会读），但不会从「不规范」里摘出去。
         // 只查 Typo，不动 Foreign/Nested——那些没有「拼路径」的机制能把它们捞回来。
-        let irregular = c.kind == Kind::Typo;
+        // CRC32 命中的原版备份优先级最高：它不是「会生效」的文件，也不能再算路径不规范
+        let backup = backups.get(&normalize(path));
+        let irregular = c.kind == Kind::Typo && backup.is_none();
         let in_use = irregular && refs.contains(path);
-        let kind = if in_use { Kind::Live } else { c.kind };
+        let kind = if backup.is_some() {
+            Kind::Backup
+        } else if in_use {
+            Kind::Live
+        } else {
+            c.kind
+        };
         counts.file_count += 1;
         counts.bytes = counts.bytes.saturating_add(bytes);
         if bytes == 0 {
@@ -566,6 +734,14 @@ where
             Kind::Aux => {
                 counts.aux += 1;
                 counts.aux_bytes = counts.aux_bytes.saturating_add(bytes);
+            }
+            Kind::Unread => {
+                counts.unread += 1;
+                counts.unread_bytes = counts.unread_bytes.saturating_add(bytes);
+            }
+            Kind::Backup => {
+                counts.backup += 1;
+                counts.backup_bytes = counts.backup_bytes.saturating_add(bytes);
             }
             Kind::Source => {
                 counts.source += 1;
@@ -625,6 +801,12 @@ where
             }
             if counts.aux > 0 {
                 why.push(format!("{} 个说明 / 截图", counts.aux));
+            }
+            if counts.unread > 0 {
+                why.push(format!("{} 个游戏不读的备份副本", counts.unread));
+            }
+            if counts.backup > 0 {
+                why.push(format!("{} 个原版文件的备份副本", counts.backup));
             }
             if counts.wrapped > 0 {
                 why.push(format!("{} 个压缩包", counts.wrapped));
@@ -876,12 +1058,15 @@ pub fn inspect_vpk(vpk: &VpkArchive, checked_at: u64) -> QcReport {
     // 引用图：读 VMT / MDL / txt / res 的内容建边，同时按「没有入边」标冗余。
     // 单条质检和校验第 4 步都走这里，同一份包不会两处结论不同。
     let graph = crate::ref_graph::build(vpk);
+    // 只比 VPK 目录里的 CRC32，不读内容；散装原版没有 CRC，不参与
+    let backups = detect_backups(vpk);
     inspect_with_refs(
         vpk.entries
             .iter()
             .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
         &refs,
         graph,
+        &backups,
         checked_at,
     )
 }
@@ -899,6 +1084,14 @@ pub fn run(path: &Path) -> QcReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_correction_vcc_is_a_project_file() {
+        // .vcc 是调色工具的工程源文件，游戏运行时不读，按「工程文件」归类
+        assert_eq!(category_of("materials/materials/colorcorrection.vcc"), "source");
+        assert_eq!(category_of("materials/colorcorrection.vcc"), "source");
+        assert_eq!(category_of("materials/correction/cc_c1_main.raw"), "live");
+    }
 
     #[test]
     fn normalize_folds_double_slash() {
@@ -1059,6 +1252,25 @@ mod tests {
     }
 
     #[test]
+    fn map_commentary_file_is_live() {
+        // 3603551558：整份覆盖 maps/c7m3_port_commentary.txt，靠引擎加载它的
+        // "Entities" 块给原版地图加实体/逻辑。它以前被当成说明文档，整包被判无效。
+        let r = report(&[
+            "maps/c7m3_port_commentary.txt",
+            "maps/c7m3_port_commentary_original.txt",
+            "addoninfo.txt",
+            "addonimage.jpg",
+        ]);
+        assert_eq!(r.counts.live, 1, "{:?}", r.issues);
+        // 备份副本不是说明文档，单独归「不读」，不该再冒出 docs 提示
+        assert_eq!(r.counts.aux, 0, "{:?}", r.issues);
+        assert_eq!(r.counts.unread, 1, "{:?}", r.issues);
+        assert_eq!(r.verdict, "ok", "{:?}", r.issues);
+        assert!(!codes(&r).contains(&"docs"), "{:?}", r.issues);
+        assert!(!codes(&r).contains(&"no-functional"), "{:?}", r.issues);
+    }
+
+    #[test]
     fn other_txt_under_maps_stays_docs() {
         // 只有那两种后缀算引擎文件，maps/ 里别的 txt 还是说明
         let r = report(&["maps/l4d2_bts06_school_notes.txt"]);
@@ -1146,6 +1358,7 @@ mod tests {
             paths.iter().map(|p| (*p, 1024u64)),
             &refs,
             crate::ref_graph::RefGraph::default(),
+            &std::collections::HashMap::new(),
             1,
         );
         assert_eq!(r.counts.model_refs, 2);
@@ -1176,6 +1389,7 @@ mod tests {
             paths.iter().map(|p| (*p, 1024u64)),
             &refs,
             crate::ref_graph::RefGraph::default(),
+            &std::collections::HashMap::new(),
             1,
         );
         assert_eq!(r.counts.model_refs, 0);
@@ -1296,6 +1510,7 @@ mod tests {
             [("materials/models/x.vmt", 1024u64)],
             &crate::model_refs::ModelRefs::default(),
             graph,
+            &std::collections::HashMap::new(),
             1,
         );
         assert_eq!(r.verdict, "ok", "{:?}", r.issues);
@@ -1307,5 +1522,90 @@ mod tests {
         assert_eq!(issue.level, QcLevel::Info);
         assert_eq!(issue.count, 3);
         assert_eq!(r.graph.skipped, 3);
+    }
+
+    #[test]
+    fn backup_base_strips_backup_markers() {
+        assert_eq!(
+            backup_base("maps/c7m3_port_commentary_original.txt").as_deref(),
+            Some("maps/c7m3_port_commentary.txt")
+        );
+        assert_eq!(
+            backup_base("scripts/foo.nut.bak").as_deref(),
+            Some("scripts/foo.nut")
+        );
+        assert_eq!(
+            backup_base("maps/x_commentary.txt~").as_deref(),
+            Some("maps/x_commentary.txt")
+        );
+        assert_eq!(backup_base("scripts/foo.nut"), None);
+    }
+
+    #[test]
+    fn crc_match_marks_backup_of_vanilla_vpk_file() {
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let dir = std::env::temp_dir().join("saferoom_qc_backup_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        std::fs::create_dir_all(game.join("update")).unwrap();
+        let payload = b"\"Entities\" {}\n";
+        // 官方 update 包里有一份 maps/x_commentary.txt
+        std::fs::write(
+            game.join("update/pak01_dir.vpk"),
+            build_vpk(&[("txt", "maps/", "x_commentary", payload)]),
+        )
+        .unwrap();
+        let vanilla = crate::vanilla::load(Some(game.to_str().unwrap()));
+
+        // MOD 里同名备份：CRC 一致 → 认出备份
+        let mod_path = dir.join("mod.vpk");
+        std::fs::write(
+            &mod_path,
+            build_vpk(&[("txt", "maps/", "x_commentary_original", payload)]),
+        )
+        .unwrap();
+        let vpk = VpkArchive::open(&mod_path).unwrap();
+        let backups = detect_backups_with(&vpk, &vanilla);
+        let info = backups
+            .get("maps/x_commentary_original.txt")
+            .expect("要认出备份");
+        assert_eq!(info.path, "maps/x_commentary.txt");
+        assert_eq!(info.source, "pak01 · update");
+        assert_ne!(info.crc, 0);
+
+        let graph = crate::ref_graph::build(&vpk);
+        let report = inspect_with_refs(
+            vpk.entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.length as u64)),
+            &crate::model_refs::ModelRefs::default(),
+            graph,
+            &backups,
+            1,
+        );
+        assert_eq!(report.counts.backup, 1);
+        assert_eq!(report.counts.live, 0);
+        let file = report
+            .graph
+            .files
+            .iter()
+            .find(|f| f.path == "maps/x_commentary_original.txt")
+            .unwrap();
+        assert_eq!(file.category, "backup");
+        assert_eq!(
+            file.backup_of.as_ref().map(|b| b.path.as_str()),
+            Some("maps/x_commentary.txt")
+        );
+
+        // 内容不同 → 不算备份
+        std::fs::write(
+            &mod_path,
+            build_vpk(&[("txt", "maps/", "x_commentary_original", b"different")]),
+        )
+        .unwrap();
+        let vpk2 = VpkArchive::open(&mod_path).unwrap();
+        assert!(detect_backups_with(&vpk2, &vanilla).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

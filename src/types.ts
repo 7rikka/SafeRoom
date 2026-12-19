@@ -44,6 +44,10 @@ export interface QcCounts {
   /** 元数据（addoninfo / 封面 / 系统垃圾）：不进游戏，也不算问题 */
   meta: number;
   aux: number;
+  /** 作者备份副本（如 `*_commentary_original.txt`）：游戏不读，也不是说明文档 */
+  unread: number;
+  /** CRC32 确认与原版 VPK 文件相同的备份副本 */
+  backup: number;
   source: number;
   wrapped: number;
   nested: number;
@@ -61,6 +65,10 @@ export interface QcCounts {
   sourceBytes: number;
   /** 说明 / 封面 / 截图占的体积 */
   auxBytes: number;
+  /** 游戏不读的备份副本占的体积 */
+  unreadBytes: number;
+  /** CRC32 确认的原版备份副本占的体积 */
+  backupBytes: number;
   /** 游戏目录里没有、因而不读的文件占的体积 */
   foreignBytes: number;
   /** 冗余文件占的体积 */
@@ -68,7 +76,14 @@ export interface QcCounts {
 }
 
 /** 引用关系类型 */
-export type QcRefKind = "vmtTexture" | "mdlTexture" | "scriptPath" | "resImage" | "companion" | "bspTexture";
+export type QcRefKind =
+  | "vmtTexture"
+  | "mdlTexture"
+  | "scriptPath"
+  | "resImage"
+  | "companion"
+  | "bspTexture"
+  | "colorCorrection";
 
 /** 一条引用：from 文件引用了 to 文件 */
 export interface QcRefEdge {
@@ -77,6 +92,10 @@ export interface QcRefEdge {
   kind: QcRefKind;
   /** to 是否真的在包里 */
   resolved: boolean;
+  /** 包里没有、但游戏原版自带时记下来源（如 `pak01 · update`）；没有就是 null */
+  vanillaIn?: string | null;
+  /** 目标内嵌在这个 BSP 的 pakfile 里（如 `maps/jap2.bsp`），不算缺失 */
+  embeddedIn?: string | null;
 }
 
 /** 引用图目录树上的一个文件 */
@@ -93,6 +112,16 @@ export interface QcRefFile {
   overrides: boolean;
   /** 覆盖来源，例如 `pak01 · update` / `散装 · sound`；没覆盖是 null */
   overridesIn: string | null;
+  /** CRC32 命中的原版备份：说明它是哪个原版文件的备份 */
+  backupOf?: { path: string; source: string; crc: number } | null;
+  /** 引擎按固定名自动加载的 VScript 入口（mapspawn/director_base/scriptedmode） */
+  entry?: boolean;
+  /** 普通 VScript（scripts/vscripts/ 下的 .nut，非入口，靠 IncludeScript 加载）/ 战役脚本 */
+  script?: boolean;
+  /** 地图本体或同名导航网格（maps/*.bsp / .nav / .ain / .lmp） */
+  map?: boolean;
+  /** 颜色校正表（.vcc）或色阶源数据（colorcorrection.raw） */
+  colorCorrection?: boolean;
   /** 被多少个文件引用（入边数，含原版脚本点名的那些） */
   referenced: number;
 }

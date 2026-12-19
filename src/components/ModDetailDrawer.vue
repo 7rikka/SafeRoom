@@ -906,7 +906,7 @@ const qcVerdict = computed(() => {
     case "warn":
       return "能用，但有毛病";
     case "ok":
-      return "能正常生效";
+      return "正常生效";
     default:
       return "未质检";
   }

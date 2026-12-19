@@ -23,6 +23,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::l4d2::vpk::{VpkArchive, VpkEntry, MAX_ENTRY_READ};
 
+/// 质检确认的「原版备份」：MOD 里某个文件与原版 VPK 里的文件 CRC32 一致。
+///
+/// 只记 VPK 对 VPK 的比对结果（散装原版没有目录 CRC，不参与），
+/// 用于文件列表上显示「备份」标签并说明它备份的是哪个原版文件。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackupInfo {
+    /// 原版文件路径（规范化后）
+    pub path: String,
+    /// 命中的原版来源标签，例如 `pak01 · update`
+    pub source: String,
+    /// 双方一致的 CRC32
+    pub crc: u32,
+}
+
 /// 一条引用边。`from` / `to` 都是包内路径（小写、`/`、无 `./`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -35,6 +50,16 @@ pub struct RefEdge {
     pub kind: RefKind,
     /// 目标是否真的在包里（`false` = 引用了不存在的文件）
     pub resolved: bool,
+    /// 目标不在包里、但原版自带时记下来源标签（`pak01 · update` 等）。
+    ///
+    /// 引擎会去官方 pak 里找这些文件，属于正常引用，前端不能标成「缺失」。
+    #[serde(default)]
+    pub vanilla_in: Option<String>,
+    /// 目标内嵌在某个 BSP 的 pakfile（lump 40 的 zip）里，例如 `maps/jap2.bsp`。
+    ///
+    /// 这类文件不在 VPK 目录树里，但引擎加载地图时会自动挂载，不是缺失。
+    #[serde(default)]
+    pub embedded_in: Option<String>,
 }
 
 /// 引用类型。前端按它决定标签和颜色。
@@ -53,6 +78,8 @@ pub enum RefKind {
     Companion,
     /// BSP 的 texdata 字符串表 → VMT（地图贴的材质）
     BspTexture,
+    /// BSP 的 `color_correction` 实体 `filename` → 颜色校正查找表
+    ColorCorrection,
 }
 
 impl RefKind {
@@ -64,6 +91,7 @@ impl RefKind {
             RefKind::ResImage => "界面图片",
             RefKind::Companion => "配套文件",
             RefKind::BspTexture => "地图贴图",
+            RefKind::ColorCorrection => "颜色校正引用",
         }
     }
 }
@@ -92,6 +120,87 @@ pub struct RefFile {
     /// 被多少个**活着**的包内文件引用（入边数，含原版脚本点名的那些）。
     /// 引用方自己死了就不算——否则一张只被死 VMT 指着的贴图会显示「被引用 1」
     pub referenced: usize,
+    /// 文件内容与原版 VPK 里的某份相同（CRC32 命中），界面上标「备份」
+    #[serde(default)]
+    pub backup_of: Option<BackupInfo>,
+    /// 引擎按固定名自动加载的 VScript 入口（无需任何文件引用，见 [`is_script_entry`]）
+    #[serde(default)]
+    pub entry: bool,
+    /// 普通 VScript（`scripts/vscripts/` 下的 `.nut`，但非入口）/ 战役脚本：
+    /// 靠入口或战役配置加载，见 [`is_script_file`]
+    #[serde(default)]
+    pub script: bool,
+    /// 地图本体或配套导航网格（`maps/*.bsp` / `.nav` / `.ain` / `.lmp`），
+    /// 引擎按地图名直接加载，见 [`is_map_file`]
+    #[serde(default)]
+    pub map: bool,
+    /// 颜色校正文件：颜色校正表（`.vcc`）或色阶源数据（`colorcorrection.raw`），
+    /// 见 [`is_color_correction`]
+    #[serde(default)]
+    pub color_correction: bool,
+}
+
+/// 引擎在地图/模式启动时按固定文件名**自动执行**的 VScript 入口。
+///
+/// 这三个名字（`.nut` 原版 + `_addon.nut` 附加版）不需要任何 `IncludeScript` 或
+/// `vscripts=` 引用，引擎直接去 `scripts/vscripts/` 下找来跑。多个 MOD 的同名
+/// 入口都会执行（不是文件级覆盖），但共享 Squirrel 根表——所以同名全局函数会
+/// 互相覆盖，是冲突分析里最该被看见的一类文件。质检树上单独标「入口」。
+///
+/// 传进来的 `key` 是 [`crate::qc::normalize`] 的结果（小写、正斜杠、无 `./`）。
+pub fn is_script_entry(key: &str) -> bool {
+    matches!(
+        key,
+        "scripts/vscripts/mapspawn.nut"
+            | "scripts/vscripts/mapspawn_addon.nut"
+            | "scripts/vscripts/director_base.nut"
+            | "scripts/vscripts/director_base_addon.nut"
+            | "scripts/vscripts/scriptedmode.nut"
+            | "scripts/vscripts/scriptedmode_addon.nut"
+    )
+}
+
+/// 普通脚本文件：引擎会加载、但不需要引用方点名的那类，质检树上标「脚本」。
+///
+/// 两类：
+/// - `scripts/vscripts/*.nut`（非入口）：由入口或其它脚本用 `IncludeScript` 加载
+///   （如 3783841852 里 `unlimited_throwables.nut` 被两个入口 `IncludeScript`）；
+/// - `missions/*.txt`：战役脚本，引擎按地图/模式名加载（如 `journeypparish.txt`）。
+///
+/// 和「入口」区分开：入口是引擎按固定名找的，脚本是要靠别人（或战役配置）点名的。
+pub fn is_script_file(key: &str) -> bool {
+    let vscript = key.starts_with("scripts/vscripts/") && key.ends_with(".nut") && !is_script_entry(key);
+    let mission = key.starts_with("missions/") && key.ends_with(".txt");
+    vscript || mission
+}
+
+/// 地图本体与配套导航网格：`maps/` 下的 `.bsp` / `.nav` / `.ain` / `.lmp`。
+///
+/// 引擎按地图名直接找这些文件（不需要任何引用），质检树上标「地图」。
+pub fn is_map_file(key: &str) -> bool {
+    if !key.starts_with("maps/") {
+        return false;
+    }
+    let name = key.rsplit('/').next().unwrap_or("");
+    [".bsp", ".nav", ".ain", ".lmp"].iter().any(|ext| name.ends_with(ext))
+}
+
+/// 颜色校正文件：`.vcc` 是颜色校正表（Color Correction），`colorcorrection.raw` /
+/// `.pwl.raw` 是它对应的色阶查找表源数据。
+///
+/// 地图用 `env_color_correction` 之类的实体按名字加载 `materials/colorcorrection.vcc`，
+/// 文件本身不需要被别的资源引用。常见错误是多套一层目录（`materials/materials/…`），
+/// 那样引擎找不到——质检分类仍按路径判 `typo`，这个标记只负责在树上标「颜色校正」。
+pub fn is_color_correction(key: &str) -> bool {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    if name.ends_with(".vcc") {
+        return true;
+    }
+    // L4D2 原版标准位置：materials/correction/<名字>.raw / <名字>.pwl.raw
+    if key.starts_with("materials/correction/") && name.ends_with(".raw") {
+        return true;
+    }
+    name.starts_with("colorcorrection.") && name.ends_with(".raw")
 }
 
 /// 完整引用图，写进 `QcReport.graph`，跟着质检记录存到 `meta.json`。
@@ -140,6 +249,12 @@ const MODEL_COMPANION_SUFFIXES: &[&str] = &[
     ".phy",
     ".ani",
 ];
+
+/// 地图本体的同名配套后缀：`maps/x.bsp` → `maps/x.nav` / `.ain` / `.lmp`。
+///
+/// 和模型一样，这些文件的内容里不写地图路径，引擎按同名去 `maps/` 下找，
+/// 所以引用图里单独补 `Companion` 边，质检树上也据此显示「配套」。
+const MAP_COMPANION_SUFFIXES: &[&str] = &[".nav", ".ain", ".lmp"];
 
 /// 内容里真的写着别的文件路径的扩展名。
 ///
@@ -646,6 +761,231 @@ fn bsp_materials(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
     Vec::new()
 }
 
+/// 读 BSP 头里第 `i` 个 lump 的 `(fileofs, filelen)`。
+///
+/// `offsets_first`：lump 里 `fileofs` 是否排在 `version` 前面（v20 及以前）。
+fn bsp_lump_range(head: &[u8], offsets_first: bool, i: usize) -> Option<(u32, u32)> {
+    let at = 8 + i * 16;
+    let (off_at, len_at) = if offsets_first { (at, at + 4) } else { (at + 4, at + 8) };
+    if len_at + 4 > head.len() {
+        return None;
+    }
+    let off = u32::from_le_bytes(head[off_at..off_at + 4].try_into().ok()?);
+    let len = u32::from_le_bytes(head[len_at..len_at + 4].try_into().ok()?);
+    Some((off, len))
+}
+
+/// 从 BSP 的实体表（lump 0）取出所有 `color_correction` 实体的 `filename`。
+///
+/// 引擎按这个值加载颜色校正查找表；L4D2 原版地图的写法是
+/// `materials/correction/<名字>.raw`，但有的地图写的是不规范的短路径
+/// （如 `colorcorrection/colorcorrection`），所以这里原样返回，由上层去包里找。
+fn bsp_color_correction_refs(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
+    let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
+        return Vec::new();
+    };
+    if head.len() < 8 + 64 * 16 {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
+    for offsets_first in layouts {
+        let Some((off, len)) = bsp_lump_range(&head, offsets_first, 0) else {
+            continue;
+        };
+        // 实体表一般几百 KB；超过 32 MB 的一定不是
+        if len == 0 || len as usize > 32 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(data) = vpk.read_entry_range(e, off as u64, len as usize) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&data);
+        // 解出来不像实体表（lump 排布试错时读到别的数据）就换另一种再试
+        if !text.contains('{') || !text.contains("classname") {
+            continue;
+        }
+        return parse_color_correction_entities(&text);
+    }
+    Vec::new()
+}
+
+/// 从实体表文本里找出 `classname "color_correction"` 的 `filename`。
+///
+/// 实体表是一串 `{ "key" "value" ... }`；按引号状态跳过字符串里的花括号，
+/// 每块内部再读键值对，避免用正则时被值里的特殊字符带偏。
+fn parse_color_correction_entities(text: &str) -> Vec<String> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] != b'{' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let start = i;
+        let mut depth = 1usize;
+        let mut in_str = false;
+        while i < b.len() && depth > 0 {
+            match b[i] {
+                b'"' => in_str = !in_str,
+                b'{' if !in_str => depth += 1,
+                b'}' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let block = &text[start..i.min(text.len())];
+        if i < b.len() {
+            i += 1;
+        }
+        let mut classname = "";
+        let mut filename = "";
+        let mut p = 0usize;
+        let bb = block.as_bytes();
+        while p < bb.len() {
+            while p < bb.len() && bb[p] != b'"' {
+                p += 1;
+            }
+            if p >= bb.len() {
+                break;
+            }
+            p += 1;
+            let ks = p;
+            while p < bb.len() && bb[p] != b'"' {
+                p += 1;
+            }
+            let key = &block[ks..p.min(block.len())];
+            if p < bb.len() {
+                p += 1;
+            }
+            while p < bb.len() && bb[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= bb.len() || bb[p] != b'"' {
+                break;
+            }
+            p += 1;
+            let vs = p;
+            while p < bb.len() && bb[p] != b'"' {
+                p += 1;
+            }
+            let val = &block[vs..p.min(block.len())];
+            if p < bb.len() {
+                p += 1;
+            }
+            if key.eq_ignore_ascii_case("classname") {
+                classname = val;
+            } else if key.eq_ignore_ascii_case("filename") {
+                filename = val;
+            }
+        }
+        if classname.eq_ignore_ascii_case("color_correction") && !filename.trim().is_empty() {
+            out.push(filename.trim().to_string());
+        }
+    }
+    out
+}
+
+/// 从 BSP 的内嵌 pakfile（lump 40 的 zip）列出里面的文件路径。
+///
+/// L4D2 地图可以把自定义材质 / 贴图直接打进 BSP，引擎加载地图时自动挂载；
+/// 这些文件不在 VPK 目录树里，但并不是缺失。
+fn bsp_embedded_files(vpk: &VpkArchive, e: &VpkEntry) -> HashSet<String> {
+    let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
+        return HashSet::new();
+    };
+    if head.len() < 8 + 64 * 16 {
+        return HashSet::new();
+    }
+    let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
+    for offsets_first in layouts {
+        let Some((off, len)) = bsp_lump_range(&head, offsets_first, 40) else {
+            continue;
+        };
+        if len < 4 || len as usize > 64 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(data) = vpk.read_entry_range(e, off as u64, len as usize) else {
+            continue;
+        };
+        if data.get(0..2) != Some(b"PK") {
+            continue;
+        }
+        let names = zip_entry_names(&data);
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    HashSet::new()
+}
+
+/// 读出 zip 里的文件路径（规范成小写、正斜杠）。解不开就返回空集。
+fn zip_entry_names(data: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(data)) else {
+        return out;
+    };
+    for i in 0..zip.len() {
+        let Ok(file) = zip.by_index(i) else {
+            continue;
+        };
+        let Ok(name) = file.name() else {
+            continue;
+        };
+        let name = name.replace('\\', "/");
+        if !name.ends_with('/') {
+            out.insert(crate::qc::normalize(&name));
+        }
+    }
+    out
+}
+
+/// 把 `color_correction.filename` 解析成包内实际路径。
+///
+/// 原版写法是 `materials/correction/xxx.raw`；有的地图写成短名或省了目录 / 扩展名。
+/// 依次试常见落点，命中包内文件就用它；都不命中就返回原值（界面上标缺失）。
+fn color_correction_target(raw: &str, path_map: &HashMap<String, String>) -> String {
+    let v = crate::qc::normalize(raw.trim().trim_matches('"'));
+    if v.is_empty() {
+        return v;
+    }
+    let has_ext = v.ends_with(".raw") || v.ends_with(".vcc");
+    let mut cands: Vec<String> = Vec::new();
+    if v.starts_with("materials/") {
+        cands.push(v.clone());
+        if !has_ext {
+            cands.push(format!("{v}.raw"));
+            cands.push(format!("{v}.vcc"));
+        }
+    } else if has_ext {
+        cands.push(format!("materials/{v}"));
+        cands.push(format!("materials/correction/{v}"));
+        cands.push(v.clone());
+    } else {
+        let base = v.rsplit('/').next().unwrap_or(&v);
+        for stem in [v.as_str(), base] {
+            for ext in [".raw", ".vcc"] {
+                cands.push(format!("materials/correction/{stem}{ext}"));
+                cands.push(format!("materials/{stem}{ext}"));
+            }
+        }
+        cands.push(v.clone());
+    }
+    cands
+        .into_iter()
+        .find(|c| path_map.contains_key(&crate::qc::normalize(c)))
+        .map(|c| crate::qc::normalize(&c))
+        .unwrap_or(v)
+}
+
 /// `offsets_first`：lump 里 `fileofs` 是否排在 `version` 前面（v20 及以前）。
 fn bsp_materials_with(
     vpk: &VpkArchive,
@@ -653,13 +993,7 @@ fn bsp_materials_with(
     head: &[u8],
     offsets_first: bool,
 ) -> Vec<String> {
-    let lump = |i: usize| -> Option<(u32, u32)> {
-        let at = 8 + i * 16;
-        let (off_at, len_at) = if offsets_first { (at, at + 4) } else { (at + 4, at + 8) };
-        let off = u32::from_le_bytes(head[off_at..off_at + 4].try_into().ok()?);
-        let len = u32::from_le_bytes(head[len_at..len_at + 4].try_into().ok()?);
-        Some((off, len))
-    };
+    let lump = |i: usize| -> Option<(u32, u32)> { bsp_lump_range(head, offsets_first, i) };
     let read_lump = |off: u32, len: u32| -> Option<Vec<u8>> {
         // 偏移表正常几十 KB，字符串池几百 KB；超过 16 MB 的一定不是我们要的表
         if len == 0 || len as usize > 16 * 1024 * 1024 {
@@ -741,16 +1075,43 @@ fn push_edge(
     kind: RefKind,
     map: &HashMap<String, String>,
 ) {
+    push_edge_embedded(edges, from, raw_to, kind, map, None);
+}
+
+/// 同 [`push_edge`]，但额外知道引用方是 BSP 时，可把「内嵌在该 BSP pakfile 里」
+/// 的目标也判为 resolved（并记下 `embedded_in`），不标成缺失。
+fn push_edge_embedded(
+    edges: &mut Vec<RefEdge>,
+    from: &str,
+    raw_to: &str,
+    kind: RefKind,
+    map: &HashMap<String, String>,
+    embedded: Option<(&HashSet<String>, &str)>,
+) {
     let to = crate::qc::normalize(raw_to);
     if to.is_empty() || to == crate::qc::normalize(from) {
         return;
     }
-    let resolved = map.contains_key(&to);
+    let in_pack = map.contains_key(&to);
+    let embedded_in = match embedded {
+        Some((set, host)) if !in_pack && set.contains(&to) => Some(host.to_string()),
+        _ => None,
+    };
+    let resolved = in_pack || embedded_in.is_some();
+    // 包里没有 ≠ 缺失：原版 pak 里有的（模型、音效、地图实体引用的资产等）
+    // 装了游戏本来就有，界面上要标「原版」；只有原版也没有才算真缺失。
+    let vanilla_in = if resolved {
+        None
+    } else {
+        crate::vanilla::source_of(&to).map(str::to_string)
+    };
     edges.push(RefEdge {
         from: from.to_string(),
         to,
         kind,
         resolved,
+        vanilla_in,
+        embedded_in,
     });
 }
 
@@ -790,6 +1151,7 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
 
         // BSP 单独处理：整张地图可能几十 MB，只读 texdata 的两个小 lump。
         if ext == "bsp" {
+            let embedded = bsp_embedded_files(vpk, e);
             for name in bsp_materials(vpk, e) {
                 let target = if name.starts_with("materials/") {
                     name.clone()
@@ -797,7 +1159,28 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                     format!("materials/{name}")
                 };
                 let target = if target.ends_with(".vmt") { target } else { format!("{target}.vmt") };
-                push_edge(&mut edges, &key, &target, RefKind::BspTexture, &path_map);
+                push_edge_embedded(
+                    &mut edges,
+                    &key,
+                    &target,
+                    RefKind::BspTexture,
+                    &path_map,
+                    Some((&embedded, key.as_str())),
+                );
+            }
+            // 地图里的 color_correction 实体：filename 指向颜色校正查找表
+            for raw in bsp_color_correction_refs(vpk, e) {
+                let target = color_correction_target(&raw, &path_map);
+                if !target.is_empty() {
+                    push_edge_embedded(
+                        &mut edges,
+                        &key,
+                        &target,
+                        RefKind::ColorCorrection,
+                        &path_map,
+                        Some((&embedded, key.as_str())),
+                    );
+                }
             }
             continue;
         }
@@ -892,6 +1275,23 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         }
     }
 
+    // 地图本体 → 同名导航网格：`maps/x.bsp` 配 `maps/x.nav`（另有 `.ain`）。
+    // 和 MDL 的 VVD/VTX 一样是引擎按文件名隐式配对，内容里不写路径，所以要单独补边。
+    let bsp_keys: HashSet<String> = path_map
+        .keys()
+        .filter(|k| k.starts_with("maps/") && k.ends_with(".bsp"))
+        .cloned()
+        .collect();
+    for bsp in &bsp_keys {
+        let stem = &bsp[..bsp.len() - 4];
+        for suffix in MAP_COMPANION_SUFFIXES {
+            let companion = format!("{stem}{suffix}");
+            if path_map.contains_key(&companion) {
+                push_edge(&mut edges, bsp, &companion, RefKind::Companion, &path_map);
+            }
+        }
+    }
+
     // 原版 pak01 也会点名这些文件：MOD 只是换了同名文件，引用方还在原版脚本里。
     // 典型是 sound/weapons/katana/*.wav —— scripts/game_sounds_weapons.txt 明确写了它们，
     // 只看 MOD 包内就会把 5 个正在响的音效误判成冗余。
@@ -945,6 +1345,11 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
             overrides: overrides_in.is_some(),
             overrides_in,
             referenced: referred.get(&key).copied().unwrap_or(0),
+            backup_of: None,
+            entry: is_script_entry(&key),
+            script: is_script_file(&key),
+            map: is_map_file(&key),
+            color_correction: is_color_correction(&key),
         });
     }
     redundant.sort();
@@ -964,6 +1369,148 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_entry_points_are_recognized() {
+        // 引擎自动加载的六个固定名字都算入口（原版 + _addon）
+        for p in [
+            "scripts/vscripts/mapspawn.nut",
+            "scripts/vscripts/mapspawn_addon.nut",
+            "scripts/vscripts/director_base.nut",
+            "scripts/vscripts/director_base_addon.nut",
+            "scripts/vscripts/scriptedmode.nut",
+            "scripts/vscripts/scriptedmode_addon.nut",
+        ] {
+            assert!(is_script_entry(p), "{p} 应识别为入口");
+        }
+        // 普通脚本、乱放的同类名字不算——引擎只认这几个固定路径
+        assert!(!is_script_entry("scripts/vscripts/my_custom.nut"));
+        assert!(!is_script_entry("scripts/vscripts/foo/mapspawn.nut"));
+        assert!(!is_script_entry("scripts/mapspawn.nut"));
+        assert!(!is_script_entry("maps/c7m3_port_commentary.txt"));
+    }
+
+    #[test]
+    fn ordinary_scripts_are_recognized_but_not_entries() {
+        // 被 IncludeScript 加载的普通脚本：算「脚本」，不算「入口」
+        assert!(is_script_file("scripts/vscripts/unlimited_throwables.nut"));
+        assert!(is_script_file("scripts/vscripts/my_custom.nut"));
+        assert!(!is_script_entry("scripts/vscripts/unlimited_throwables.nut"));
+        // 入口不算普通脚本（两个标签互斥）
+        assert!(!is_script_file("scripts/vscripts/mapspawn_addon.nut"));
+        assert!(!is_script_file("scripts/vscripts/director_base.nut"));
+        // 不是 .nut、不在这个目录下都不算
+        assert!(!is_script_file("scripts/vscripts/readme.txt"));
+        assert!(!is_script_file("scripts/custom/foo.nut"));
+        assert!(!is_script_file("models/foo.nut"));
+        // 战役脚本（missions/*.txt）也算脚本
+        assert!(is_script_file("missions/journeypparish.txt"));
+        assert!(is_script_file("missions/lb2012.txt"));
+        assert!(!is_script_file("missions/readme.txt.bak"));
+    }
+
+    #[test]
+    fn map_bodies_and_nav_meshes_are_recognized() {
+        // 地图本体与引擎按同名加载的配套网格都算「地图」
+        for p in [
+            "maps/c1m1_hotel.bsp",
+            "maps/c1m1_hotel.nav",
+            "maps/c1m1_hotel.ain",
+            "maps/c1m1_hotel.lmp",
+            "maps/jap1.bsp",
+        ] {
+            assert!(is_map_file(p), "{p} 应识别为地图");
+        }
+        // 地图目录下的配置 / 错放的资源不算地图本体
+        assert!(!is_map_file("maps/c1m1_hotel_level_sounds.txt"));
+        assert!(!is_map_file("maps/c1m1_hotel_commentary.txt"));
+        assert!(!is_map_file("maps/c10m1_caves/concrete/urban_sidewalk_01a.vmt"));
+        // maps/ 以外的同名文件也不算
+        assert!(!is_map_file("materials/c1m1_hotel.bsp"));
+        assert!(!is_map_file("c1m1_hotel.bsp"));
+    }
+
+    #[test]
+    fn map_companion_suffixes_cover_nav_meshes() {
+        assert_eq!(MAP_COMPANION_SUFFIXES, &[".nav", ".ain", ".lmp"]);
+    }
+
+    #[test]
+    fn color_correction_files_are_recognized() {
+        // 颜色校正表与同名色阶源数据
+        assert!(is_color_correction("materials/colorcorrection.vcc"));
+        assert!(is_color_correction("materials/colorcorrection.raw"));
+        assert!(is_color_correction("materials/colorcorrection.pwl.raw"));
+        // 路径多套了一层（3772580303 的实际情况）也要认出来
+        assert!(is_color_correction("materials/materials/colorcorrection.vcc"));
+        assert!(is_color_correction("materials/materials/colorcorrection.raw"));
+        // L4D2 原版标准位置：materials/correction/*.raw / *.pwl.raw
+        assert!(is_color_correction("materials/correction/cc_c1_main.raw"));
+        assert!(is_color_correction("materials/correction/cc_c1_main.pwl.raw"));
+        // 别处的 .raw 不都算颜色校正
+        assert!(!is_color_correction("materials/other.raw"));
+        assert!(!is_color_correction("materials/correction/readme.txt"));
+        assert!(!is_color_correction("materials/colorcorrection.vmt"));
+    }
+
+    #[test]
+    fn bsp_entity_parser_reads_color_correction_filename() {
+        let s = r#"
+{ "origin" "0 0 0" "classname" "info_player_start" }
+{ "filename" "materials/correction/cc_c1_main.raw" "maxweight" "1.0" "classname" "color_correction" }
+{ "classname" "color_correction" "filename" "colorcorrection/colorcorrection" }
+{ "ColorCorrectionName" "cc_smoke" "classname" "fog_volume" }
+"#;
+        let got = parse_color_correction_entities(s);
+        assert_eq!(
+            got,
+            vec![
+                "materials/correction/cc_c1_main.raw".to_string(),
+                "colorcorrection/colorcorrection".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn zip_entry_names_lists_embedded_bsp_files() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("materials/maps/jap2_d/brick/foo.vmt", opts).unwrap();
+            w.write_all(b"x").unwrap();
+            w.start_file("materials/maps/jap2_d/brick/foo.vtf", opts).unwrap();
+            w.write_all(b"y").unwrap();
+            w.finish().unwrap();
+        }
+        let names = zip_entry_names(buf.get_ref());
+        assert!(names.contains("materials/maps/jap2_d/brick/foo.vmt"));
+        assert!(names.contains("materials/maps/jap2_d/brick/foo.vtf"));
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn color_correction_target_resolves_standard_and_short_paths() {
+        let mut map: HashMap<String, String> = HashMap::new();
+        map.insert("materials/correction/cc_c1_main.raw".to_string(), "materials/correction/cc_c1_main.raw".to_string());
+        // 原版完整路径直接命中
+        assert_eq!(
+            color_correction_target("materials/correction/cc_c1_main.raw", &map),
+            "materials/correction/cc_c1_main.raw"
+        );
+        // 短名/省目录写法尝试补全到标准落点
+        map.insert("materials/correction/colorcorrection.raw".to_string(), "materials/correction/colorcorrection.raw".to_string());
+        assert_eq!(
+            color_correction_target("colorcorrection/colorcorrection", &map),
+            "materials/correction/colorcorrection.raw"
+        );
+        // 包里找不到就保留原值，界面上显示缺失
+        assert_eq!(
+            color_correction_target("materials/correction/missing.raw", &map),
+            "materials/correction/missing.raw"
+        );
+    }
 
     #[test]
     fn vmt_extracts_texture_params() {
@@ -1226,7 +1773,14 @@ mod tests {
     }
 
     fn edge(from: &str, to: &str, kind: RefKind) -> RefEdge {
-        RefEdge { from: from.to_string(), to: to.to_string(), kind, resolved: true }
+        RefEdge {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind,
+            resolved: true,
+            vanilla_in: None,
+            embedded_in: None,
+        }
     }
 
     fn set(list: &[&str]) -> HashSet<String> {
