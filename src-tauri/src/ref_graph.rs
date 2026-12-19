@@ -301,13 +301,20 @@ fn ref_ext(ext: &str) -> bool {
 /// 只有「被引用才会被加载」的资源才可能是冗余。
 /// `addoninfo` / 说明 / 工程文件 / 地图本身都不算。
 ///
+/// `.mdl` 也在候选里：零引用、不覆盖原版、也不是配套文件的独立模型（例如
+/// `anim_*_animloader.mdl`）没有脚本 / 地图 / 其它模型点名，装了也不会被加载。
+/// MDL 内部模型组引用、脚本点名与配套边已经在建图时补齐，不会被误伤。
+///
 /// **不按目录整片豁免**。早先这里对 `maps/`、`missions/`、`modes/` 开头的一切直接
 /// 放行，本意是照顾那些「引擎按固定名字找」的入口（`maps/*.bsp`、`*_level_sounds.txt`、
 /// 各模式实体表）——可这些扩展名根本不在下面的候选表里，豁免本来就多余；副作用却是
 /// 把错放进 `maps/` 的 `.vmt/.vtf/.wav` 也一起放过了（300 包复核里就有作者把贴图
 /// 丢进 `maps/c10m1_caves/concrete/`，引擎永远读不到，质检一声不响）。
 fn redundancy_candidate(key: &str, ext: &str) -> bool {
-    if !matches!(ext, "vtf" | "vmt" | "wav" | "mp3" | "ogg" | "pcf" | "res") {
+    if !matches!(
+        ext,
+        "vtf" | "vmt" | "wav" | "mp3" | "ogg" | "pcf" | "res" | "mdl"
+    ) {
         return false;
     }
     !key.contains("addoninfo") && !key.contains("addonimage")
@@ -1043,6 +1050,104 @@ fn bsp_entity_refs(vpk: &VpkArchive, e: &VpkEntry) -> BspEntityRefs {
         .unwrap_or_default()
 }
 
+/// 解析 `prps` 块里的 `staticpropdict_t`：`u32 count` + `count × 128` 字节
+/// NUL 结尾的模型路径（如 `models/props_lighting/corner_light_180.mdl`）。
+fn parse_staticpropdict(dict: &[u8]) -> Option<Vec<String>> {
+    if dict.len() < 4 {
+        return None;
+    }
+    let n = u32::from_le_bytes(dict[0..4].try_into().unwrap()) as usize;
+    // 每条固定 128 字节；长度对不上说明不是我们认识的 prps
+    if n == 0 || n > 100_000 || 4 + n * 128 > dict.len() {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for j in 0..n {
+        let at = 4 + j * 128;
+        let raw = &dict[at..at + 128];
+        let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+        let name = String::from_utf8_lossy(&raw[..end]);
+        let key = crate::qc::normalize(name.trim());
+        if key.ends_with(".mdl")
+            && key.chars().any(|c| c.is_ascii_alphabetic())
+            && !out.contains(&key)
+        {
+            out.push(key);
+        }
+    }
+    Some(out)
+}
+
+/// 读 BSP 的静态道具字典（lump 35 game lump 里的 `prps`），返回模型路径列表。
+///
+/// 地图里绝大多数 `prop_static` 并不出现在实体表（lump 0）里：编译器把道具名
+/// 合并成 `staticpropdict_t` 放进 game lump 的 `prps` 块，实例数据放 `prpd`。
+/// 以前只读实体表的 `model` 键，导致 3115675033 这种大包里的静态道具模型全部
+/// 「零引用」——按 `prps` 字典补上后，它们才不会被当成冗余。
+///
+/// game lump 布局（L4D2 BSP v21）：
+/// - lump 35 开头 `u32 num_game_lumps`，随后 `num × 16` 字节条目：
+///   `gid(i32, 4 字节 ASCII tag)` `flags(u16)` `version(u16)`
+///   `fileofs(u32, 相对整个 BSP 文件)` `filelen(u32)`；`gid == 0` 结束；
+/// - `prps`（tag `0x73707270`）内容是 `staticpropdict_t`。
+fn bsp_static_models(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
+    let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
+        return Vec::new();
+    };
+    if head.len() < 8 + 64 * 16 {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
+    let prps_tag = u32::from_le_bytes(*b"prps");
+    for offsets_first in layouts {
+        let Some((off, len)) = bsp_lump_range(&head, offsets_first, 35) else {
+            continue;
+        };
+        if len < 4 || len as usize > 16 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(data) = vpk.read_entry_range(e, off as u64, len as usize) else {
+            continue;
+        };
+        let count = u32::from_le_bytes(data[0..4].try_into().unwrap()) as usize;
+        if count == 0 || 4 + count * 16 > data.len() {
+            continue;
+        }
+        let mut out: Vec<String> = Vec::new();
+        for i in 0..count {
+            let at = 4 + i * 16;
+            let gid = u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            if gid == 0 {
+                break;
+            }
+            if gid != prps_tag {
+                continue;
+            }
+            let gofs = u32::from_le_bytes(data[at + 8..at + 12].try_into().unwrap());
+            let glen = u32::from_le_bytes(data[at + 12..at + 16].try_into().unwrap());
+            if glen < 4 || glen as usize > 8 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(dict) = vpk.read_entry_range(e, gofs as u64, glen as usize) else {
+                continue;
+            };
+            let Some(names) = parse_staticpropdict(&dict) else {
+                continue;
+            };
+            for name in names {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    Vec::new()
+}
+
 /// 音频路径 → 包内路径（`sound/` 下的相对路径；已带 `sound/` 的原样保留）。
 fn audio_target(raw: &str) -> Option<String> {
     let v = raw.trim().replace('\\', "/").to_ascii_lowercase();
@@ -1714,6 +1819,10 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
             for target in refs.models {
                 push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
             }
+            // 静态道具字典（game lump prps）：prop_static 的模型名不在实体表里
+            for target in bsp_static_models(vpk, e) {
+                push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
+            }
             // 地图挂的 VScript（logic_script 的 vscripts 键）
             for raw in refs.scripts {
                 push_script_ref(&mut edges, &key, &raw, &path_map, embed);
@@ -2383,6 +2492,32 @@ mod tests {
     }
 
     #[test]
+    fn bsp_staticpropdict_reads_fixed_width_names() {
+        // prps：u32 count + count × 128 字节 NUL 结尾模型名
+        let names = [
+            "models/props_lighting/corner_light_180.mdl",
+            "models\\somerville\\TV.mdl",
+            "models/props/woodbox.vvd",
+        ];
+        let mut dict = Vec::new();
+        dict.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for n in names {
+            let mut slot = [0u8; 128];
+            let b = n.as_bytes();
+            slot[..b.len()].copy_from_slice(b);
+            dict.extend_from_slice(&slot);
+        }
+        let out = parse_staticpropdict(&dict).unwrap();
+        assert_eq!(
+            out,
+            vec!["models/props_lighting/corner_light_180.mdl", "models/somerville/tv.mdl"]
+        );
+        // 长度对不上（不是 prps）就别硬解
+        assert!(parse_staticpropdict(&dict[..dict.len() - 1]).is_none());
+        assert!(parse_staticpropdict(&[0u8; 4]).is_none());
+    }
+
+    #[test]
     fn res_extracts_image_names() {
         let s = b"resource/ui/x.res\x00\"image\" \"common/l4d_spinner\"\x00";
         let out = res_images(s);
@@ -2422,6 +2557,7 @@ mod tests {
     fn redundancy_skips_entries_and_companions() {
         assert!(redundancy_candidate("materials/foo.vtf", "vtf"));
         assert!(redundancy_candidate("materials/materials/tt/foo.vmt", "vmt"));
+        assert!(redundancy_candidate("models/survivors/anim_biker_animloader.mdl", "mdl"));
         assert!(!redundancy_candidate("maps/c1m1.bsp", "bsp"));
         assert!(!redundancy_candidate("scripts/weapon_rifle.txt", "txt"));
         assert!(!redundancy_candidate("addoninfo.txt", "txt"));
@@ -2675,6 +2811,7 @@ mod tests {
             "materials/models/survivors/producer/yuki_basecolor.vmt",
             BASE_VTF,
             "models/survivors/producer.mdl",
+            "maps/x.bsp",
             WAV,
         ]);
         let edges = [
@@ -2684,6 +2821,8 @@ mod tests {
                 BASE_VTF,
                 RefKind::VmtTexture,
             ),
+            // 地图里摆着的模型是活的（.mdl 本身也在冗余候选里，得有入边才不算死）
+            edge("maps/x.bsp", "models/survivors/producer.mdl", RefKind::BspModel),
             edge(
                 "models/survivors/producer.mdl",
                 "materials/models/survivors/producer/yuki_basecolor.vmt",
