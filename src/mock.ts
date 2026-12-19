@@ -2106,6 +2106,38 @@ export const mockApi = {
     return true;
   },
 
+  async retryAllDownloads(): Promise<number> {
+    let n = 0;
+    // 与后端 retry_all 同口径：只看顶层任务；合集只重试没成的子项
+    for (const task of tasks.filter((t) => !t.parent)) {
+      if (task.status !== "error" && task.status !== "canceled") continue;
+      const isGroup = task.items.length > 0;
+      const targets = isGroup
+        ? task.items.filter((it) => it.taskKey && ["error", "canceled"].includes(it.status))
+        : [{ taskKey: task.key, status: task.status }];
+      let any = false;
+      for (const it of targets) {
+        if (!it.taskKey) continue;
+        const child = tasks.find((t) => t.key === it.taskKey);
+        if (!child) continue;
+        child.status = "queued";
+        child.percent = 0;
+        child.bytesDone = 0;
+        child.speed = 0;
+        child.error = null;
+        child.proxy = null;
+        child.message = "排队中…";
+        any = true;
+      }
+      if (isGroup && any) {
+        task.status = "grouping";
+        task.message = "准备下载…";
+      }
+      if (any) n += 1;
+    }
+    return n;
+  },
+
   async pauseDownload(key: string): Promise<boolean> {
     const task = tasks.find((t) => t.key === key);
     if (!task) return false;

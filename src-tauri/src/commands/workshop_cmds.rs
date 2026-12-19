@@ -216,6 +216,29 @@ pub fn download_retry(app: AppHandle, state: State<'_, AppState>, key: String) -
     Ok(ok)
 }
 
+/// 全部重试：把所有失败 / 已取消的历史任务重新放回队列（合集只重下没成的文件）。
+/// 返回重试的顶层任务数。
+#[tauri::command]
+pub fn download_retry_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let n = state.downloads.retry_all();
+    if n > 0 {
+        // 同单条重试：立刻按当前设置补上出口标记，卡片不用等到 worker 取到才从「直连」跳成「代理」
+        if let Ok(settings) = state.settings() {
+            let egress = crate::egress::of(&settings);
+            for task in state.downloads.list() {
+                if task.status == "queued" {
+                    state
+                        .downloads
+                        .mark_egress(&task.key, egress.proxy.as_deref(), egress.cdn);
+                }
+            }
+        }
+        emit_all_tasks(&app, &state);
+        downloads::ensure_worker(&app);
+    }
+    Ok(n)
+}
+
 /// 暂停一条任务：正在跑的文件保留（半成品），下次「开始」从断点续传。
 #[tauri::command]
 pub fn download_pause(app: AppHandle, state: State<'_, AppState>, key: String) -> AppResult<bool> {

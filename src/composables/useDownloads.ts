@@ -203,6 +203,18 @@ export function useDownloads() {
     }
   }
 
+  async function retryAll() {
+    try {
+      const n = await api.retryAllDownloads();
+      await refresh();
+      if (n > 0) toast.success(`已重新加入队列：${n} 个任务`);
+      return n;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return 0;
+    }
+  }
+
   async function pauseAll() {
     try {
       const n = await api.pauseAllDownloads();
@@ -305,6 +317,7 @@ export function useDownloads() {
     add,
     cancel,
     retry,
+    retryAll,
     pause,
     resume,
     pauseAll,

@@ -301,6 +301,7 @@ const COMMAND_ZH: Record<string, string> = {
   download_resume: "继续下载",
   download_resume_all: "继续全部下载",
   download_retry: "重试下载",
+  download_retry_all: "全部重试下载",
   download_threads_set: "设置下载线程数",
   download_strategy_set: "设置分片策略",
   download_verify_set: "设置下载校验",
@@ -1770,6 +1771,9 @@ export const api = {
 
   retryDownload: (key: string) =>
     call<boolean>("download_retry", { key }, () => mockApi.retryDownload(key)),
+
+  retryAllDownloads: () =>
+    call<number>("download_retry_all", undefined, mockApi.retryAllDownloads),
 
   pauseDownload: (key: string) =>
     call<boolean>("download_pause", { key }, () => mockApi.pauseDownload(key)),

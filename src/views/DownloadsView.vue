@@ -27,6 +27,7 @@ const {
   init,
   cancel,
   retry,
+  retryAll,
   pause,
   resume,
   pauseAll,
@@ -743,6 +744,21 @@ function percentOf(task: DownloadTask): number {
   return Math.min(99.5, Math.max(0, task.percent));
 }
 
+/** 历史里还能重试的任务数（失败 / 已取消）：「全部重试」按钮的可用条件与提示 */
+const retryable = computed(
+  () => history.value.filter((t) => t.status === "error" || t.status === "canceled").length,
+);
+
+async function onRetryAll() {
+  if (!retryable.value) return;
+  bulkBusy.value = true;
+  try {
+    await retryAll();
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+
 async function onPauseAll() {
   bulkBusy.value = true;
   try {
@@ -937,6 +953,18 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
           <Icon name="x" :size="14" /> 全部取消
         </button>
         <span class="head-sep" />
+        <button
+          class="btn btn-ghost btn-sm"
+          :disabled="bulkBusy || !retryable"
+          :title="
+            retryable
+              ? `把 ${retryable} 个失败 / 已取消的任务重新放回队列（合集只重下没成的文件）`
+              : '没有失败或已取消的任务'
+          "
+          @click="onRetryAll"
+        >
+          <Icon name="refresh" :size="14" /> 全部重试
+        </button>
         <button class="btn btn-ghost btn-sm" :disabled="clearing || !history.length" @click="onClear">
           <Icon name="trash" :size="14" /> 清空已完成
         </button>
@@ -1533,10 +1561,15 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  flex-wrap: wrap;
+  /* 按钮组始终排成一行：之前限了 max-width + 允许折行，加了「全部重试」之后
+     就挤成两行。窄窗口时由外层 .head 把整组换到标题下面，不在组内折行。 */
+  flex-wrap: nowrap;
   gap: 4px;
   flex: 0 0 auto;
-  max-width: 620px;
+}
+
+.head-actions > * {
+  flex: 0 0 auto;
 }
 
 .head-sep {

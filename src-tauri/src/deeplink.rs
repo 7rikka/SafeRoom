@@ -348,9 +348,8 @@ fn serve_one(app: AppHandle, mut stream: TcpStream, token: &str) -> std::io::Res
     // 先入队再回 ok：转发方拿到 ok 时任务已经在队列里，不会出现「点完没反应」
     match accept(&app, &link) {
         Ok(_) => {
-            // 窗口可能收在托盘里：浏览器里点「用 SafeRoom 下载」应该把它叫出来，
-            // 否则用户在托盘图标里找半天，不知道任务其实已经入队了
-            crate::tray::reveal(&app);
+            // 后台入队，不叫窗口：批量添加（浏览器扩展连续点、脚本批量入队）时
+            // 每次 reveal 都会抢焦点，把用户正在做的事打断。反馈交给右下角提醒。
             let _ = writeln!(stream, "ok");
         }
         Err(e) => {

@@ -323,6 +323,11 @@ pub fn run_with(initial: Option<String>) {
 
             logs::attach(handle.clone());
             logs::set_enabled(debug_on);
+            // 上次退出时还在排队的任务（没开始下过，restore 里保持 queued）重启后接着下：
+            // 不在这里拉起 worker，队列会一直停在「排队中」不动。
+            if handle.state::<AppState>().downloads.has_queued() {
+                downloads::ensure_worker(&handle);
+            }
             // 列表缩略图缓存在 app_cache_dir/thumbs 下，前端用 asset 协议取。
             // 这个目录必须显式放行：asset 协议默认什么都不给，不放行就是 403。
             {
@@ -636,6 +641,7 @@ pub fn run_with(initial: Option<String>) {
             commands::download_list,
             commands::download_cancel,
             commands::download_retry,
+            commands::download_retry_all,
             commands::download_pause,
             commands::download_resume,
             commands::download_pause_all,

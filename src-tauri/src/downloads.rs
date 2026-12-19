@@ -452,9 +452,14 @@ impl DownloadManager {
 
     /// 启动时把上次的任务读回来。
     ///
-    /// 上次没下完的那些接不下去（续传偏移只存在内存里，进程一退就没了），
-    /// 一律标成 `canceled` 并写清原因：留着 `downloading` 会让界面永远显示
-    /// 「99% 下载中」，比直接说「已中断」更误导。
+    /// - `queued`：还没开始下过，没有半截文件，保持排队（启动后 worker 会自动接着下）；
+    /// - `paused`：用户自己暂停的保持暂停，重启不等于替他点「开始」；
+    /// - `grouping`：合集任务的壳自己不入队，保持 grouping 等子任务跑完收尾；
+    /// - 其他未完成状态（`downloading` / `copying` / `verifying` / `resolving`）：
+    ///   续传偏移只存在内存里，进程一退就接不下去，重新排回 `queued` 从头下载——
+    ///   启动后自动把没完成的任务接着下完，不用用户手动重试；
+    /// - 已结束的（`done` / `error` / `canceled`）原样保留；
+    /// - 裁剪口径与落盘一致（[`trimmed`]）：只丢超出上限的**已结束**记录，未结束的一条都不能丢。
     pub fn restore(&self) {
         let Some(path) = self.store_path() else { return };
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -468,32 +473,60 @@ impl DownloadManager {
             }
         };
 
-        let now = now_millis();
         let mut interrupted = 0usize;
+        let mut requeued = 0usize;
         let mut tasks: Vec<DownloadTask> = file
             .tasks
             .into_iter()
             .map(|mut task| {
-                if unfinished(&task.status) {
-                    interrupted += 1;
-                    task.status = "canceled".to_string();
-                    task.message = "上次退出时还没下完，已中断（可以重新添加）".to_string();
+                if task.status == "queued" {
+                    // 只是排在队里、还没开始下：没有半截文件要续传，重启后接着排就行。
+                    // 不能和「下到一半」一起标成中断，否则批量入队的队列一重启就全废了。
+                    requeued += 1;
                     task.speed = 0;
-                    task.finished_at = Some(now);
+                } else if task.status == "paused" {
+                    // 用户主动暂停的保持暂停
+                    task.speed = 0;
+                } else if task.status == "grouping" {
+                    // 合集壳自己不入队，等子任务（下面会被重新排成 queued）跑完再收尾
+                    requeued += 1;
+                    task.speed = 0;
+                } else if unfinished(&task.status) {
+                    // 上次退出时还在下：断点续传的偏移只在内存里，接不下去就从头重下，
+                    // 状态回到 queued，启动后 worker 会自动把它下完。
+                    interrupted += 1;
+                    requeued += 1;
+                    task.status = "queued".to_string();
+                    task.message = "排队中…（上次未下完，启动后自动重下）".to_string();
+                    task.percent = 0.0;
+                    task.bytes_done = 0;
+                    task.speed = 0;
+                    task.threads = 0;
+                    task.chunks.clear();
+                    task.files.clear();
+                    task.error = None;
+                    task.resume.clear();
+                    task.part = None;
+                    task.started_at = None;
+                    task.finished_at = None;
                 }
                 task
             })
             .collect();
 
         let total = tasks.len();
-        tasks.drain(..total.saturating_sub(MAX_PERSISTED));
+        // 和落盘时同一套口径：只丢超出上限的**已结束**记录，排队/进行中的一条都不能丢。
+        // 以前这里是无条件 drain 到 300 条，批量入队几千条时一重启就只剩最后 300 条。
+        tasks = trimmed(&tasks);
         if let Ok(mut slot) = self.tasks.lock() {
             *slot = tasks;
         }
         if total > 0 {
             crate::logs::info(
                 "download",
-                format!("已恢复 {total} 条下载记录（{interrupted} 条上次未完成，标为已中断）"),
+                format!(
+                    "已恢复 {total} 条下载记录（{requeued} 条自动继续，其中 {interrupted} 条上次未下完已重新排队）"
+                ),
             );
         }
     }
@@ -739,8 +772,10 @@ impl DownloadManager {
             }
             if let Some(parent_key) = parent_key {
                 if let Some(parent) = tasks.iter_mut().find(|t| t.key == parent_key) {
-                    // 只拉状态，不碰 bytes_done / percent：其它文件已经下完的进度要留着
-                    if !parent.is_active() {
+                    // 只拉状态，不碰 bytes_done / percent：其它文件已经下完的进度要留着。
+                    // paused 的合集壳也要拉回 grouping：子任务已经被用户明确重试、马上要跑，
+                    // 壳还挂着「已暂停」会跟实际进度对不上（其余暂停的子项保持 paused）。
+                    if !parent.is_active() || parent.status == "paused" {
                         parent.status = "grouping".to_string();
                         parent.finished_at = None;
                         parent.error = None;
@@ -749,9 +784,63 @@ impl DownloadManager {
                     }
                 }
             }
+            // 用户明确点了「重试」就是要这条跑起来：队列若处于「全部暂停」就一并放行，
+            // 否则重试出来的任务会卡在「排队中」不动（其它暂停的任务不受影响）。
+            self.queue_paused.store(false, Ordering::Relaxed);
             return true;
         }
         false
+    }
+
+    /// 全部重试：把所有失败 / 已取消的历史任务重新放回队列。
+    ///
+    /// 和界面上单条「重试」同一套语义：普通任务整条从头再来；合集任务只重下没成的
+    /// 那几个文件，已经完成的子项不动（否则一个 9 文件里只挂 1 个的合集会被整包重下）。
+    /// 返回值是**顶层任务**数，和 `pause_all` / `resume_all` 一样按界面上看得到的条数计，
+    /// 不把合集拆出来的子任务数进去。
+    ///
+    /// 另外把队列级暂停一并解除：用户明确点了「全部重试」就是要它们跑起来，
+    /// 不解除的话重试出来的任务会卡在「排队中」不动（「全部暂停」之后尤其明显）。
+    pub fn retry_all(&self) -> usize {
+        let plans: Vec<Vec<String>> = match self.tasks.lock() {
+            Ok(tasks) => tasks
+                .iter()
+                .filter(|t| {
+                    t.parent.is_none() && matches!(t.status.as_str(), "error" | "canceled")
+                })
+                .filter_map(|task| {
+                    if task.is_group() {
+                        let targets: Vec<String> = tasks
+                            .iter()
+                            .filter(|c| {
+                                c.parent.as_deref() == Some(task.key.as_str())
+                                    && matches!(c.status.as_str(), "error" | "canceled")
+                            })
+                            .map(|c| c.key.clone())
+                            .collect();
+                        (!targets.is_empty()).then_some(targets)
+                    } else {
+                        Some(vec![task.key.clone()])
+                    }
+                })
+                .collect(),
+            Err(_) => return 0,
+        };
+
+        let mut count = 0;
+        for targets in plans {
+            let mut any = false;
+            for key in targets {
+                any |= self.retry(&key);
+            }
+            if any {
+                count += 1;
+            }
+        }
+        if count > 0 {
+            self.persist();
+        }
+        count
     }
 
     /// 合集任务拆出去的子任务 key。
@@ -1004,7 +1093,7 @@ impl DownloadManager {
             }
         }
     }
-    fn has_queued(&self) -> bool {
+    pub fn has_queued(&self) -> bool {
         self.tasks
             .lock()
             .map(|t| t.iter().any(|x| x.status == "queued"))
@@ -1709,6 +1798,50 @@ struct AutoEnabledEvent<'a> {
     files: &'a [String],
 }
 
+/// 磁盘写满自动暂停时提醒只弹一次：同时跑着的几条任务会几乎同时撞上同一个错。
+static LAST_DISK_FULL_NOTICE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 磁盘空间不足：把整队暂停，别让后面排队的几千条任务一条条撞上去失败。
+///
+/// 触发点两处：下载 / 复制 / 校验写盘时报 ENOSPC（os error 112），以及下载完成后
+/// 自动启用写游戏目录时空间不足。整队推一遍让前端立刻显示「已暂停」，
+/// 同时弹一条提醒告诉用户为什么停了；提醒 30 秒内只弹一次。
+pub fn pause_all_on_disk_full(app: &AppHandle, reason: &str) {
+    let state = app.state::<AppState>();
+    let paused = state.downloads.pause_all();
+    crate::logs::warn(
+        "download",
+        format!("磁盘空间不足，已自动暂停全部任务（{paused} 个）：{reason}"),
+    );
+    for task in state.downloads.list() {
+        let _ = app.emit(EVENT, &task);
+    }
+    let fresh = {
+        let Ok(mut guard) = LAST_DISK_FULL_NOTICE.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        let fresh = guard
+            .map(|t| now.duration_since(t) >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if fresh {
+            *guard = Some(now);
+        }
+        fresh
+    };
+    if !fresh {
+        return;
+    }
+    crate::notify::push(
+        app,
+        crate::notify::Notice {
+            kind: "error".to_string(),
+            title: "磁盘空间不足，已自动暂停全部下载".to_string(),
+            body: "清理磁盘空间后，在下载页点「全部开始」继续".to_string(),
+        },
+    );
+}
+
 /// 下载落盘之后，把这条任务自己的文件启用起来（设置里开了才做）。
 ///
 /// 只碰本次下载的文件，库里其它禁用的 MOD 不动。走的是和手动勾「启用」同一条路：
@@ -1771,16 +1904,22 @@ fn auto_enable_downloaded(app: &AppHandle, library_id: String, files: Vec<String
             Err(err) => {
                 let text = err.to_string();
                 crate::logs::warn("download", format!("自动启用失败：{text}"));
-                // 提醒窗口只有一行多的高度，长原因截一下；完整那句在日志里
-                let brief: String = text.chars().take(60).collect();
-                crate::notify::push(
-                    &handle,
-                    crate::notify::Notice {
-                        kind: "error".to_string(),
-                        title: "自动启用失败".to_string(),
-                        body: brief,
-                    },
-                );
+                if err.is_disk_full() {
+                    // 启用要写游戏目录（常在 C 盘）：盘满时停整队，别让每条下完的
+                    // MOD 都来撞一次「自动启用失败」，日志刷屏还占着下载槽位
+                    pause_all_on_disk_full(&handle, &text);
+                } else {
+                    // 提醒窗口只有一行多的高度，长原因截一下；完整那句在日志里
+                    let brief: String = text.chars().take(60).collect();
+                    crate::notify::push(
+                        &handle,
+                        crate::notify::Notice {
+                            kind: "error".to_string(),
+                            title: "自动启用失败".to_string(),
+                            body: brief,
+                        },
+                    );
+                }
             }
         }
     });
@@ -2198,6 +2337,10 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 });
                 if let Some(task) = updated {
                     emit_task(app, &task);
+                }
+                // 磁盘写满：这一条失败就够了，别让队列继续把后面几千条挨个撞一遍
+                if err.is_disk_full() {
+                    pause_all_on_disk_full(app, &text);
                 }
             }
         }
@@ -3001,6 +3144,69 @@ mod tests {
         assert!(!manager.queue_paused());
     }
 
+    /// 「全部重试」：失败 / 已取消的回到队列，已完成的与正在排队的都不动；
+    /// 合集只重下没成的子项，并解除「全部暂停」让重试出来的任务真的能跑。
+    #[test]
+    fn retry_all_requeues_failed_and_canceled_tasks() {
+        let manager = DownloadManager::default();
+        let failed = manager.push(DownloadTask::new("1", "lib", "演示库")).task;
+        let canceled = manager.push(DownloadTask::new("2", "lib", "演示库")).task;
+        let done = manager.push(DownloadTask::new("3", "lib", "演示库")).task;
+        let running = manager.push(DownloadTask::new("4", "lib", "演示库")).task;
+        manager.update(&failed.key, |t| t.status = "error".to_string());
+        assert!(manager.cancel(&canceled.key));
+        manager.update(&done.key, |t| {
+            t.status = "done".to_string();
+            t.percent = 100.0;
+        });
+
+        // 合集：g0 已下完、g1 失败、g2 被取消；壳是 error（部分失败）
+        let items = ["1", "2", "3"]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| DownloadItem {
+                workshop_id: id.to_string(),
+                title: format!("Part {}", i + 1),
+                status: "queued".to_string(),
+                bytes_total: 10,
+                file: None,
+                error: None,
+                task_key: Some(format!("g{i}")),
+            })
+            .collect();
+        let mut parent = DownloadTask::new_group("合集", None, "lib", "演示库", items);
+        parent.status = "error".to_string();
+        manager.push_child(parent.clone());
+        for (i, status) in ["done", "error", "canceled"].iter().enumerate() {
+            let mut child = DownloadTask::new(&format!("{}", i + 1), "lib", "演示库");
+            child.key = format!("g{i}");
+            child.parent = Some(parent.key.clone());
+            child.status = status.to_string();
+            manager.push_child(child);
+        }
+
+        // 先「全部暂停」：队列级暂停打开，running 被标成 paused
+        manager.pause_all();
+        assert!(manager.queue_paused());
+
+        // 顶层：failed、canceled、合集 → 3；done 与 running 不算
+        assert_eq!(manager.retry_all(), 3);
+        assert!(!manager.queue_paused());
+        assert_eq!(status_of(&manager, &failed.key), "queued");
+        assert_eq!(status_of(&manager, &canceled.key), "queued");
+        assert_eq!(status_of(&manager, &done.key), "done");
+        // 被暂停的不是失败/取消，不该被「全部重试」顺手放行
+        assert_eq!(status_of(&manager, &running.key), "paused");
+        // 合集只重下没成的两个文件，已完成的 g0 不动，壳回到 grouping
+        assert_eq!(status_of(&manager, &parent.key), "grouping");
+        assert_eq!(status_of(&manager, "g0"), "done");
+        assert_eq!(status_of(&manager, "g1"), "queued");
+        assert_eq!(status_of(&manager, "g2"), "queued");
+
+        // 再点一次：没有可重试的了
+        assert_eq!(manager.retry_all(), 0);
+    }
+
     /// 收尾那次更新只补 `files` / `finished_at`、状态本来就是 `done`（进度回调先写的），
     /// 这种更新也必须落盘，否则重启后记录里没有文件名，会被当成「文件还在」。
     #[test]
@@ -3050,6 +3256,11 @@ mod tests {
         let mut running = DownloadTask::new("2927233120", "game", "Left 4 Dead 2");
         running.status = "downloading".to_string();
         manager.push(running);
+        let queued = DownloadTask::new("2927233130", "game", "Left 4 Dead 2");
+        manager.push(queued);
+        let mut paused = DownloadTask::new("2927233140", "game", "Left 4 Dead 2");
+        paused.status = "paused".to_string();
+        manager.push(paused);
         assert!(path.exists(), "入队后应该已经落盘");
 
         // 新实例 = 重启
@@ -3057,16 +3268,52 @@ mod tests {
         again.attach_store(path);
         again.restore();
         let list = again.list();
-        assert_eq!(list.len(), 2);
+        assert_eq!(list.len(), 4);
 
         let finished = list.iter().find(|t| t.workshop_id == "2927231410").unwrap();
         assert_eq!(finished.status, "done");
         assert_eq!(finished.title, "Silent Hill 1 (1/4)", "标题要一起存下来");
 
-        // 上次没下完的接不下去，必须明确标成「已中断」，不能留 downloading
+        // 上次没下完的：续传偏移没了，重新排队从头下，启动后自动接着跑
         let broken = list.iter().find(|t| t.workshop_id == "2927233120").unwrap();
-        assert_eq!(broken.status, "canceled");
-        assert!(broken.message.contains("中断"));
+        assert_eq!(broken.status, "queued");
+        assert!(broken.message.contains("未下完"));
+        assert_eq!(broken.bytes_done, 0);
+
+        // 只是排在队里、还没开始下的：重启后保持排队，等 worker 接着下
+        let pending = list.iter().find(|t| t.workshop_id == "2927233130").unwrap();
+        assert_eq!(pending.status, "queued");
+
+        // 用户主动暂停的保持暂停，重启不能替他点「开始」
+        let held = list.iter().find(|t| t.workshop_id == "2927233140").unwrap();
+        assert_eq!(held.status, "paused");
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 批量入队几千条后重启：历史记录的 300 条上限只能裁「已结束」的，
+    /// 排队中的一条都不能丢（以前 restore 无条件 drain 到 300，一重启就只剩最后 300 条）。
+    #[test]
+    fn restore_keeps_queued_beyond_history_cap() {
+        let dir = std::env::temp_dir().join(format!("saferoom_dl_mass_{}", now_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("downloads.json");
+
+        let total = MAX_PERSISTED + 50;
+        let manager = DownloadManager::default();
+        manager.attach_store(path.clone());
+        for i in 0..total {
+            let task = DownloadTask::new(&format!("{}", 100000 + i), "mod", "mod");
+            manager.push(task);
+        }
+
+        let again = DownloadManager::default();
+        again.attach_store(path);
+        again.restore();
+        let list = again.list();
+        assert_eq!(list.len(), total, "排队任务不能因历史上限被裁掉");
+        assert!(list.iter().all(|t| t.status == "queued"));
+        assert!(again.has_queued());
 
         std::fs::remove_dir_all(dir).ok();
     }
