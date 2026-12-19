@@ -487,6 +487,10 @@ pub async fn mod_desc_refresh(
             }
         }
     }
+    // 「必需物品」也在这一页里，顺手更新前置列表；抓不到（空）就不动已有值
+    if !page.required_items.is_empty() {
+        meta.required_items = page.required_items.clone();
+    }
     addons::write_folder_meta(&path, &meta)?;
     Ok(ModMetaView::from_meta(meta))
 }

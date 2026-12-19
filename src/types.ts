@@ -1385,6 +1385,8 @@ export interface PageDesc {
   authorName: string | null;
   description: string;
   segments: DescSeg[];
+  /** 工坊页「必需物品」区块（前置 MOD）；空列表后端不序列化 */
+  requiredItems?: RequiredItem[];
 }
 
 /**

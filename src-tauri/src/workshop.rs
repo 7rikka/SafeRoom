@@ -2978,6 +2978,10 @@ pub struct PageDesc {
     pub description: String,
     /// 带链接的分段版简介
     pub segments: Vec<DescSeg>,
+    /// 工坊页「必需物品」区块（前置 MOD）。校验 / 详情抓同一页时顺手带回来，
+    /// 存进 meta.json 的 `requiredItems`，详情面板的「前置依赖」读的就是它。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub required_items: Vec<RequiredItem>,
 }
 
 /// 简介缓存有效期：同一条 MOD 反复开关详情面板不该反复走跨境网络
@@ -3121,8 +3125,12 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
     let page = scrape_page(id, "schinese", settings.proxy_url().as_deref())?;
     let author_id = page.author_id.clone();
     let description = page.cn_description.unwrap_or_default();
-    // 简介为空也可能还有作者/标题：面板里那两样都要用，别一起丢掉
-    if description.is_empty() && page.cn_title.is_none() && page.author_name.is_none() {
+    // 简介为空也可能还有作者/标题/前置：面板里那几样都要用，别一起丢掉
+    if description.is_empty()
+        && page.cn_title.is_none()
+        && page.author_name.is_none()
+        && page.required_items.is_empty()
+    {
         return None;
     }
     let out = PageDesc {
@@ -3132,6 +3140,7 @@ pub fn page_desc(id: &str, settings: &Settings) -> Option<PageDesc> {
         author_id: author_id.clone(),
         description,
         segments: page.cn_description_segments,
+        required_items: page.required_items,
     };
     // 打开详情面板是最常见的「顺手拿到昵称」的时机，存下来给列表用。
     // 键是作者 SteamID64；作者用自定义主页时网页里没有 id，那就等接口的 `creator` 那份

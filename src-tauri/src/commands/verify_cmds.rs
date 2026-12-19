@@ -281,6 +281,12 @@ pub async fn mod_verify(
                 folder.desc_segs = page.segments.clone();
                 folder.desc_at = Some(addons::now_millis());
             }
+            // 前置 MOD（工坊页「必需物品」）就在这同一份 HTML 里，校验既然抓了
+            // 这一页就顺手存进 meta.json；空列表不覆盖已有值，免得某次网页结构
+            // 变动 / 限流没抓到就把之前存好的依赖洗掉。
+            if !page.required_items.is_empty() {
+                folder.required_items = page.required_items.clone();
+            }
         }
 
         // 显示用的标题：自定义名最优先，其次工坊标题，最后才轮到 vpk 里的
