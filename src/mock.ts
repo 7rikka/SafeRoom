@@ -3685,6 +3685,23 @@ export const mockApi = {
     return demoWav();
   },
 
+  async soundCacheAnalyzeVpk(vpk: string, entry: string): Promise<SoundCacheAnalysis> {
+    const res = await mockApi.soundCacheAnalyze(vpk);
+    return { ...res, cachePath: `${vpk}!${entry}` };
+  },
+
+  async soundCacheEntryExtraVpk(vpk: string, entry: string, index: number): Promise<SoundCacheEntryExtra> {
+    void vpk;
+    void entry;
+    return mockApi.soundCacheEntryExtra("", index);
+  },
+
+  async soundCacheDialogueVpk(vpk: string, entry: string, index: number): Promise<SoundCacheDialogue> {
+    void vpk;
+    void entry;
+    return mockApi.soundCacheDialogue("", index);
+  },
+
   async soundCacheDialogue(_dir: string, index: number): Promise<SoundCacheDialogue> {
     await delay(40);
     return {

@@ -15,6 +15,12 @@ import type { SoundCacheAnalysis, SoundCacheProgress, SoundCacheResult } from "@
  * 重建只写 sound.cache，不动音频文件。口型附加数据只从 WAV 内嵌的 VDAT 块解析并
  * 编译，不读取已有缓存；没有 VDAT 的 WAV 不写口型数据。
  */
+const props = defineProps<{
+  /** VPK 工具预览 sound.cache 时跳转过来：直接打开 VPK 里的这个条目 */
+  preset?: { vpk?: { path: string; entry: string }; dir?: string; seq: number } | null;
+}>();
+const emit = defineEmits<{ consumed: [] }>();
+
 const toast = useToast();
 const STORAGE_KEY = "saferoom.soundcache.dir";
 const VIEW_KEY = "saferoom.soundcache.view";
@@ -60,10 +66,42 @@ function setView(next: View) {
 }
 
 const dir = ref("");
+/** 从 VPK 工具跳转过来时的来源（与 dir 二选一，vpk 优先） */
+const vpkSource = ref<{ path: string; entry: string } | null>(null);
+const sourcePath = computed(() => {
+  const v = vpkSource.value;
+  return v ? `${v.path} › ${v.entry}` : dir.value;
+});
 const busy = ref(false);
 const error = ref("");
 const result = ref<SoundCacheResult | null>(null);
 const progress = ref<SoundCacheProgress | null>(null);
+
+function applyPreset() {
+  const p = props.preset;
+  if (!p || !p.seq) return;
+  if (p.vpk) {
+    // 只清掉当前显示的目录，不动 localStorage 里记住的目录：下次正常打开还能恢复
+    dir.value = "";
+    vpkSource.value = { ...p.vpk };
+    setView("analyze");
+  } else if (p.dir) {
+    vpkSource.value = null;
+    dir.value = p.dir;
+    try {
+      localStorage.setItem(STORAGE_KEY, p.dir);
+    } catch {
+      // 写不进去不影响使用
+    }
+    setView("analyze");
+  }
+  // 让父组件清掉这份一次性预设：之后用户再点「音效缓存」页签，不应又跳回这个 VPK 来源
+  emit("consumed");
+}
+
+watch(() => props.preset?.seq ?? 0, (seq) => {
+  if (seq) applyPreset();
+});
 
 /* ---------- 构建页右侧：当前目录缓存概览 ---------- */
 
@@ -117,8 +155,11 @@ const progressPercent = computed(() => {
 let stopProgress: (() => void) | null = null;
 
 onMounted(async () => {
+  // 跳转来源只消费一次：先应用预设，再决定要不要读上次记住的目录
+  applyPreset();
   const saved = localStorage.getItem(STORAGE_KEY);
-  if (saved) dir.value = saved; // watch(dir) 会去刷新右侧缓存概览
+  // 已经从 VPK 跳转过来时别让上次记住的目录把来源顶掉
+  if (saved && !vpkSource.value) dir.value = saved; // watch(dir) 会去刷新右侧缓存概览
   try {
     stopProgress = await onSoundCacheProgress((p) => {
       if (busy.value) progress.value = p;
@@ -145,6 +186,7 @@ async function chooseDir() {
   try {
     const picked = await pickDirectory("选择要重建或分析 sound.cache 的目录");
     if (!picked) return;
+    vpkSource.value = null;
     dir.value = picked;
     localStorage.setItem(STORAGE_KEY, picked);
   } catch (err) {
@@ -154,6 +196,7 @@ async function chooseDir() {
 
 function clearDir() {
   if (busy.value) return;
+  vpkSource.value = null;
   dir.value = "";
   localStorage.removeItem(STORAGE_KEY);
 }
@@ -220,11 +263,11 @@ async function rebuild() {
       </div>
     </div>
 
-    <!-- 两个页签共用同一个目录 -->
+    <!-- 两个页签共用同一个来源（目录或 VPK 里的 sound.cache） -->
     <div class="sc-pick">
-      <div class="sc-path" :title="dir">
-        <Icon name="folder" :size="14" />
-        <span v-if="dir" class="mono">{{ dir }}</span>
+      <div class="sc-path" :title="sourcePath">
+        <Icon :name="vpkSource ? 'vpk' : 'folder'" :size="14" />
+        <span v-if="sourcePath" class="mono">{{ sourcePath }}</span>
         <span v-else class="faint">还没有选择目录</span>
       </div>
       <button class="btn btn-ghost btn-sm" type="button" :disabled="busy" @click="chooseDir">
@@ -232,7 +275,7 @@ async function rebuild() {
         选择目录
       </button>
       <button
-        v-if="dir"
+        v-if="dir || vpkSource"
         class="btn btn-ghost btn-sm"
         type="button"
         :disabled="busy"
@@ -382,7 +425,12 @@ async function rebuild() {
             <Icon name="file" :size="13" />
             当前目录缓存
           </div>
-          <template v-if="!dir">
+          <template v-if="vpkSource">
+            <p class="sc-side-empty">
+              正在分析 VPK 里的 <code>sound.cache</code>，切到「分析」页查看。
+            </p>
+          </template>
+          <template v-else-if="!dir">
             <p class="sc-side-empty">还没有选择目录。</p>
           </template>
           <template v-else-if="overviewBusy && !cacheOverview">
@@ -453,6 +501,7 @@ async function rebuild() {
     <SoundCacheAnalyzer
       v-show="view === 'analyze'"
       :dir="dir"
+      :vpk="vpkSource"
       :active="view === 'analyze'"
       :class="{ 'sc-pane-right': paneAnim === 'right' }"
     />

@@ -2158,6 +2158,20 @@ const showingVtf = computed(() => !!inlineVtfPath.value);
 /** 结构树高亮：普通文件看 vpkEntry，.vtf 看它自己的那条 */
 const activePath = computed(() => vpkEntry.value?.path ?? inlineVtfPath.value ?? "");
 
+/** 当前预览的是不是 sound.cache：标题栏给一个跳到「音效缓存」分析页的入口 */
+const isSoundCacheEntry = computed(() => /(^|\/)sound\.cache$/i.test(activePath.value));
+/** 跳转到「音效缓存」时带的 VPK 来源（包路径 + 条目） */
+const soundCachePreset = ref<{ vpk: { path: string; entry: string }; seq: number } | null>(null);
+
+function openSoundCacheTab() {
+  if (!vpk.value || !isSoundCacheEntry.value) return;
+  soundCachePreset.value = {
+    vpk: { path: vpk.value.path, entry: activePath.value },
+    seq: (soundCachePreset.value?.seq ?? 0) + 1,
+  };
+  tab.value = "soundcache";
+}
+
 async function openEntry(node: VpkTreeNode) {
   if (node.kind === "dir") {
     toggle(node.path);
@@ -4995,6 +5009,14 @@ function copyXhairAutoexec() {
               <h2>预览</h2>
               <div class="head-actions">
                 <button
+                  v-if="isSoundCacheEntry"
+                  class="btn btn-ghost btn-sm"
+                  title="在工具箱「音效缓存」里解码分析这个 sound.cache"
+                  @click="openSoundCacheTab"
+                >
+                  <Icon name="audio" :size="13" /> 音效缓存
+                </button>
+                <button
                   v-if="showingVtf"
                   class="btn btn-ghost btn-sm"
                   title="mip、帧、缩放、标志位这些细活在「VTF 解析」页里做"
@@ -5277,7 +5299,7 @@ function copyXhairAutoexec() {
 
     <!-- ================= 音效缓存 ================= -->
     <div v-else-if="tab === 'soundcache'" class="pane pane-soundcache">
-      <SoundCacheTool />
+      <SoundCacheTool :preset="soundCachePreset" @consumed="soundCachePreset = null" />
     </div>
 
     <div v-else class="pane pane-server">

@@ -536,6 +536,7 @@ const refKindText: Record<QcRefKind, string> = {
   bspScript: "地图脚本引用",
   bspScene: "地图场景引用",
   pcfMaterial: "粒子材质引用",
+  mdlModel: "模型引用",
 };
 
 /** `missions/*.txt` 是战役脚本（引擎扫描 missions/ 自动加载），不是普通 VScript */
@@ -543,6 +544,25 @@ function isMissionScript(path: string | undefined): boolean {
   if (!path) return false;
   const p = path.toLowerCase();
   return p.startsWith("missions/") && p.endsWith(".txt");
+}
+
+/** `sound.cache` 是引擎按目录重建的音频元数据缓存，不是普通二进制资源 */
+function isSoundCache(path: string | undefined): boolean {
+  return !!path && /(^|\/)sound\.cache$/i.test(path);
+}
+
+/**
+ * 没有配套 VVD/VTX/PHY/ANI、也没覆盖原版的独立模型：给一枚「模型」类型签，
+ * 免得树上看着像没有任何归属的裸文件（动画模型 / xnim / xdreanims 都是这种）。
+ */
+function isBareModel(f: QcRefFile | undefined | null): boolean {
+  return (
+    !!f &&
+    f.path.toLowerCase().endsWith(".mdl") &&
+    !f.companion &&
+    !f.map &&
+    !isHost(f)
+  );
 }
 
 /**
@@ -555,6 +575,12 @@ function fileKindTag(path: string): { text: string; title: string } | null {
     return {
       text: "战役脚本",
       title: "战役脚本：定义战役名称、地图顺序、模式与结局配置；引擎扫描 missions/ 下的 txt 自动加载，不需要别处引用",
+    };
+  }
+  if (isSoundCache(p)) {
+    return {
+      text: "音频缓存",
+      title: "音效缓存（sound.cache）：记录 sound/ 下每个音效的格式、时长与口型数据的二进制缓存，由素材目录生成",
     };
   }
   if (p.endsWith(".dx90.vtx")) {
@@ -899,6 +925,16 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                       </span>
                       <span v-else-if="row.node.file?.companion" class="qc-tag companion" :title="setTitle(row.node.file)">配套</span>
                       <span
+                        v-if="isBareModel(row.node.file)"
+                        class="qc-tag model"
+                        title="模型文件（MDL）：骨架、动画与模型引用；没有同名的 VVD / VTX / PHY / ANI 配套文件"
+                      >模型</span>
+                      <span
+                        v-if="row.node.file && isSoundCache(row.node.file.path)"
+                        class="qc-tag audio"
+                        title="音效缓存（sound.cache）：记录 sound/ 下每个音效的格式、时长与口型数据的二进制缓存，由素材目录生成"
+                      >音频缓存</span>
+                      <span
                         v-if="row.node.file?.redundant"
                         class="qc-tag redundant"
                         title="没有任何活着的文件引用它（引用它的文件自己也没人要）"
@@ -941,6 +977,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                           {{ selectedFile.map ? "地图主件" : "模型主件" }}
                         </span>
                         <span v-else-if="selectedFile.companion" class="qc-ref-badge companion">配套文件</span>
+                        <span v-if="isBareModel(selectedFile)" class="qc-ref-badge model">模型</span>
+                        <span v-if="isSoundCache(selectedFile.path)" class="qc-ref-badge audio">音频缓存</span>
                         <span v-if="selectedFile.redundant" class="qc-ref-badge redundant">冗余</span>
                       </div>
                       <p v-if="selectedFile.overrides" class="qc-ref-note qc-ref-note-ok">
@@ -1514,6 +1552,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   background: var(--info-soft, var(--fill));
 }
 
+/* 音频缓存：信息蓝，和「模型」「脚本」同一套，只是多一种文件类型 */
+.qc-tag.audio {
+  color: var(--info-text);
+  background: var(--info-soft, var(--fill));
+}
+
 .qc-tag.referenced {
   color: var(--text-2);
   background: var(--hover-strong, var(--fill));
@@ -1629,6 +1673,12 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-ref-badge.cc {
   color: var(--accent-2, #7c3aed);
+  background: var(--info-soft, var(--fill));
+  border-color: var(--info-line, var(--border));
+}
+
+.qc-ref-badge.audio {
+  color: var(--info-text);
   background: var(--info-soft, var(--fill));
   border-color: var(--info-line, var(--border));
 }
@@ -1755,6 +1805,10 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 
 .qc-ref-kind.pcfMaterial {
   color: var(--ok-text, #15803d);
+}
+
+.qc-ref-kind.mdlModel {
+  color: var(--accent, var(--brand));
 }
 
 

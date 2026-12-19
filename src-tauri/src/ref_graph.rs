@@ -93,6 +93,8 @@ pub enum RefKind {
     BspScene,
     /// 粒子文件（.pcf）里 `material` 字段点名的材质 → `materials/...vmt`
     PcfMaterial,
+    /// MDL 内嵌的模型组 / 包含模型路径 → `models/...mdl`
+    MdlModel,
 }
 
 impl RefKind {
@@ -111,6 +113,7 @@ impl RefKind {
             RefKind::BspScript => "地图脚本引用",
             RefKind::BspScene => "地图场景引用",
             RefKind::PcfMaterial => "粒子材质引用",
+            RefKind::MdlModel => "模型引用",
         }
     }
 }
@@ -292,7 +295,7 @@ const MAP_COMPANION_SUFFIXES: &[&str] = &[
 /// 一个路径都没有，读进来只会白吃 [`TOTAL_BUDGET`]。模型配套关系由下面单独补
 /// `Companion` 边，不需要解包。
 fn ref_ext(ext: &str) -> bool {
-    matches!(ext, "vmt" | "mdl" | "txt" | "res" | "pcf")
+    matches!(ext, "vmt" | "mdl" | "txt" | "res" | "pcf" | "nut" | "nuc")
 }
 
 /// 只有「被引用才会被加载」的资源才可能是冗余。
@@ -564,6 +567,23 @@ pub(crate) fn vmt_textures(data: &[u8]) -> Vec<String> {
     while i + 1 < toks.len() {
         let (key, _) = toks[i];
         let lower_key = key.to_ascii_lowercase();
+        // 代理块里的变量值也会被引号包着：`animatedTextureVar "$basetexture"`
+        // 里的 `"$basetexture"` 是值不是键；不跳过它就会把后面紧跟的
+        // `animatedTextureFrameNumVar` 当成贴图名，拼出假缺失。
+        if i > 0
+            && matches!(
+                toks[i - 1].0.to_ascii_lowercase().as_str(),
+                "animatedtexturevar"
+                    | "animatedtextureframenumvar"
+                    | "resultvar"
+                    | "texturevar"
+                    | "basetexturevar"
+                    | "detailtexturevar"
+            )
+        {
+            i += 1;
+            continue;
+        }
         // VGUI 图集是另一种格式：没有 `$` 键，只有一层 `"file"` 指向真正的贴图
         //   "TextureData" { "icon_x" { "file" "vgui/hud/icon_x" … } }
         // 近战 HUD 图标（`scripts/melee/*.txt` 的 sprite_active）就靠它落到 .vtf。
@@ -672,6 +692,59 @@ fn script_paths(data: &[u8]) -> Vec<String> {
     out
 }
 
+/// VScript（`.nut` / `.nuc`）里相对 `sound/` 写的声音路径。
+///
+/// `PrecacheSound("cloaker/cloaker_attack.wav")` / `EmitAmbientSoundOn(settings.ATTACK_SOUND, …)`
+/// 这类 API 的路径不带 `sound/` 前缀，引擎自己去 `sound/` 下找。`script_paths`
+/// 只认带根目录（`sound/`、`models/`…）的完整路径，漏了这种写法，脚本自己用的
+/// 音效就会被判成没人引用。
+fn script_audio_paths(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data).replace('\\', "/");
+    let lower = text.to_ascii_lowercase();
+    const AUDIO_EXTS: &[&str] = &[".wav", ".mp3", ".ogg"];
+    const OTHER_ROOTS: &[&str] = &[
+        "sound/",
+        "models/",
+        "materials/",
+        "scripts/",
+        "resource/",
+        "particles/",
+        "scenes/",
+        "media/",
+    ];
+    let mut out = Vec::new();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'/' || c == b'.') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'/' | b'.' | b'-'))
+        {
+            i += 1;
+        }
+        let token = &lower[start..i];
+        if !AUDIO_EXTS.iter().any(|ext| token.ends_with(ext)) {
+            continue;
+        }
+        if token.len() < 6 || token.starts_with("http") || token.starts_with('.') {
+            continue;
+        }
+        if OTHER_ROOTS.iter().any(|root| token.starts_with(root)) {
+            continue;
+        }
+        // 至少得像个路径（`foo.wav` 也行，引擎同样去 sound/ 根下找）
+        if token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.' | '-')) {
+            out.push(format!("sound/{token}"));
+        }
+    }
+    out
+}
+
 /// 脚本 / 界面布局里「只写名字、不写扩展名」的图片键。
 ///
 /// 引擎按名字去 `materials/vgui/` 找材质，写全路径的少见。`posterImage` 是 L4D2
@@ -720,6 +793,41 @@ fn pcf_materials(data: &[u8]) -> Vec<String> {
                     if !out.contains(&target) {
                         out.push(target);
                     }
+                }
+            }
+            run.clear();
+        }
+    };
+    for &b in data {
+        if (0x20..=0x7e).contains(&b) {
+            run.push(b as char);
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// MDL 内嵌的模型组路径：动画模型会在二进制字符串表里点名它包含 / 加载的其它模型，
+/// 例如 `anim_biker.mdl` 里的 `models/survivors/xnim_biker.mdl` 与
+/// `models/xdreanims/francis_slot_001.mdl`。
+///
+/// 这些被点名的模型是独立文件，不解析 MDL→MDL 的话它们在引用图里永远 0 引用，
+/// 树上一枚标签都没有。只扫描 NUL 分隔的可打印字符串，并只认 `models/` 开头的
+/// `.mdl` 路径，避免把二进制里偶然拼出的片段当模型。
+fn mdl_model_refs(data: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<String>| {
+        if !run.is_empty() {
+            let low = run.to_ascii_lowercase().replace('\\', "/");
+            if low.starts_with("models/") && low.ends_with(".mdl") && low.len() <= 260 {
+                let ok = low.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')
+                }) && low.chars().any(|c| c.is_ascii_alphabetic());
+                if ok && !out.contains(&low) {
+                    out.push(low);
                 }
             }
             run.clear();
@@ -1683,6 +1791,19 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                         push_edge(&mut edges, &key, pick, RefKind::MdlTexture, &path_map);
                     }
                 }
+                // MDL 里点名的其它模型（模型组 / 包含模型）。只连包内或原版真的有的
+                // 目标：缺失的模型组不往「目标缺失」里灌水，但存在的 xnim / xdreanims
+                // 模型会因此拿到「引用」标。
+                for target in mdl_model_refs(&data) {
+                    if target == key {
+                        continue;
+                    }
+                    if path_map.contains_key(&target)
+                        || crate::vanilla::source_of(&target).is_some()
+                    {
+                        push_edge(&mut edges, &key, &target, RefKind::MdlModel, &path_map);
+                    }
+                }
             }
             "txt" => {
                 for raw in script_paths(&data) {
@@ -1704,6 +1825,14 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
             "pcf" => {
                 for mat in pcf_materials(&data) {
                     push_edge(&mut edges, &key, &mat, RefKind::PcfMaterial, &path_map);
+                }
+            }
+            "nut" | "nuc" => {
+                for raw in script_paths(&data) {
+                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                }
+                for raw in script_audio_paths(&data) {
+                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
                 }
             }
             "res" => {
@@ -2137,6 +2266,22 @@ mod tests {
     }
 
     #[test]
+    fn vscript_audio_paths_resolve_under_sound_root() {
+        let s = br#"
+        local ATTACK_SOUND = "cloaker/cloaker_attack.wav";
+        PrecacheSound(settings.ATTACK_SOUND);
+        EmitAmbientSoundOn("cloaker\\cloaker_attack.wav", 1.0, 150, 100, player);
+        EmitSoundOn("sound/weapons/katana/katana_swing_miss1.wav", player);
+        IncludeScript("models/infected/cloaker.mdl");
+        "#;
+        let out = script_audio_paths(s);
+        assert!(out.contains(&"sound/cloaker/cloaker_attack.wav".to_string()), "{out:?}");
+        // 已经带 sound/ 的不重复加前缀；models/ 这类别的根目录不当成声音
+        assert!(!out.iter().any(|x| x.starts_with("sound/sound/")), "{out:?}");
+        assert!(!out.iter().any(|x| x.contains("models/")), "{out:?}");
+    }
+
+    #[test]
     fn script_images_map_to_vgui() {
         // `scripts/melee/katana.txt`：海报只写名字，不带扩展名
         let s = br#"
@@ -2380,6 +2525,29 @@ mod tests {
     }
 
     #[test]
+    fn vmt_proxy_quoted_var_values_are_not_texture_names() {
+        // 引号包着的代理变量值：`animatedTextureVar "$basetexture"`，
+        // 后面的 `animatedTextureFrameNumVar` 是键名不是贴图名。
+        let s = br#"
+        "UnlitGeneric"
+        {
+            "$basetexture" "vgui/common/death_screen"
+            "Proxies"
+            {
+                "AnimatedTexture"
+                {
+                    "animatedtexturevar" "$basetexture"
+                    "animatedtextureframenumvar" "$frame"
+                    "animatedtextureframerate" "14"
+                }
+            }
+        }
+        "#;
+        let out = vmt_textures(s);
+        assert_eq!(out, vec!["vgui/common/death_screen".to_string()]);
+    }
+
+    #[test]
     fn vmt_patch_include_points_to_base_material() {
         // 地图 overlay 生成的补丁：`"include" "materials/<基础材质>.vmt"`
         let s = br#"
@@ -2411,6 +2579,24 @@ mod tests {
             vec![
                 "materials/nanningcity/effects/smokefog3.vmt".to_string(),
                 "materials/particle/smoke1.vmt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn mdl_model_refs_find_embedded_model_groups() {
+        // 动画模型字符串表里点名的模型组：xnim 主模型 + xdreanims 槽位模型
+        let mut d: Vec<u8> = Vec::new();
+        d.extend_from_slice(b"\x00survivors/anim_biker.mdl\x00models/survivors/xnim_biker.mdl\x00");
+        d.extend_from_slice(b"\x00models\\xdreanims\\francis_slot_001.mdl\x00models/survivors/anim_Biker/\x00");
+        // 不带 models/ 前缀的片段、非 mdl 路径、带空格的乱码都不算
+        d.extend_from_slice(b"\x00survivors/xnim_Biker.mdl\x00not a model.mdl\x00models/foo.vmt\x00");
+        let out = mdl_model_refs(&d);
+        assert_eq!(
+            out,
+            vec![
+                "models/survivors/xnim_biker.mdl".to_string(),
+                "models/xdreanims/francis_slot_001.mdl".to_string(),
             ]
         );
     }

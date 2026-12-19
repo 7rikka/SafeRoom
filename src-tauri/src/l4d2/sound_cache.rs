@@ -53,6 +53,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
+use crate::l4d2::vpk::VpkArchive;
 
 const FORMAT_MP3: u32 = 0x0002;
 const FORMAT_PCM16_MONO: u32 = 0x14c1;
@@ -1098,7 +1099,31 @@ pub fn analyze(selected: &Path) -> AppResult<SoundCacheAnalysis> {
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as u64);
-    let (header, count) = parse_cache_header(&data)?;
+    analyze_from_data(&data, cache_path.display().to_string(), modified_ms)
+}
+
+/// 解码 VPK 里的 `sound.cache` 条目（VPK 工具预览 `sound/sound.cache` 时跳转过来用）。
+pub fn analyze_vpk(vpk_path: &Path, entry: &str) -> AppResult<SoundCacheAnalysis> {
+    let archive = VpkArchive::open(vpk_path)?;
+    let found = archive
+        .find(entry)
+        .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry}")))?;
+    let data = archive.read_entry(found)?;
+    let modified_ms = fs::metadata(vpk_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    let label = format!("{}!{}", vpk_path.display(), entry.replace('\\', "/"));
+    analyze_from_data(&data, label, modified_ms)
+}
+
+fn analyze_from_data(
+    data: &[u8],
+    cache_path: String,
+    modified_ms: Option<u64>,
+) -> AppResult<SoundCacheAnalysis> {
+    let (header, count) = parse_cache_header(data)?;
 
     let mut entries = Vec::with_capacity(count as usize);
     let mut formats: Vec<SoundCacheFormatStat> = Vec::new();
@@ -1113,7 +1138,7 @@ pub fn analyze(selected: &Path) -> AppResult<SoundCacheAnalysis> {
     let mut extra_bytes = 0usize;
 
     for index in 0..count as usize {
-        let raw = read_raw_entry(&data, &mut pos, index)?;
+        let raw = read_raw_entry(data, &mut pos, index)?;
         let (label, rate, channels, bits, is_mp3) = decode_format(raw.flags);
         if let Some(stat) = formats.iter_mut().find(|s| s.label == label) {
             stat.count += 1;
@@ -1178,7 +1203,7 @@ pub fn analyze(selected: &Path) -> AppResult<SoundCacheAnalysis> {
     formats.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
 
     Ok(SoundCacheAnalysis {
-        cache_path: cache_path.display().to_string(),
+        cache_path,
         cache_size: data.len() as u64,
         modified_ms,
         header,
@@ -1200,7 +1225,21 @@ pub fn analyze(selected: &Path) -> AppResult<SoundCacheAnalysis> {
 pub fn entry_extra(selected: &Path, index: usize) -> AppResult<SoundCacheEntryExtra> {
     let cache_path = cache_file_for_analysis(selected)?;
     let data = fs::read(&cache_path)?;
-    let (_header, count) = parse_cache_header(&data)?;
+    entry_extra_from_data(&data, index)
+}
+
+/// 解码 VPK 里 `sound.cache` 指定序号条目的口型附加数据。
+pub fn entry_extra_vpk(vpk_path: &Path, entry: &str, index: usize) -> AppResult<SoundCacheEntryExtra> {
+    let archive = VpkArchive::open(vpk_path)?;
+    let found = archive
+        .find(entry)
+        .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry}")))?;
+    let data = archive.read_entry(found)?;
+    entry_extra_from_data(&data, index)
+}
+
+fn entry_extra_from_data(data: &[u8], index: usize) -> AppResult<SoundCacheEntryExtra> {
+    let (_header, count) = parse_cache_header(data)?;
     if index >= count as usize {
         return Err(AppError::parse(format!(
             "条目序号越界：{index}（共 {count} 条）"
@@ -1209,7 +1248,7 @@ pub fn entry_extra(selected: &Path, index: usize) -> AppResult<SoundCacheEntryEx
     let mut pos = 16usize;
     let mut found: Option<RawEntry<'_>> = None;
     for i in 0..=index {
-        let raw = read_raw_entry(&data, &mut pos, i)?;
+        let raw = read_raw_entry(data, &mut pos, i)?;
         if i == index {
             found = Some(raw);
         }
@@ -1273,15 +1312,40 @@ fn looks_like_script_config(line: &str) -> bool {
 /// 取指定缓存条目的台词：先读 WAV 内嵌 VDAT 的 PLAINTEXT，缺失时退回
 /// 原版 `scripts/game_sounds_*.txt` 里这条 WAV 上方的 `//` 注释。
 pub fn dialogue(selected: &Path, index: usize) -> AppResult<SoundCacheDialogue> {
+    let cache_path = cache_file_for_analysis(selected)?;
+    let data = fs::read(&cache_path)?;
+    let sound_dir = cache_path.parent().unwrap_or(selected);
+    dialogue_from_data(&data, index, |rel| {
+        fs::read(sound_dir.join(rel.replace('\\', "/"))).ok()
+    })
+}
+
+/// 取 VPK 里 `sound.cache` 条目的台词：WAV 也从同一个 VPK 里读。
+pub fn dialogue_vpk(vpk_path: &Path, entry: &str, index: usize) -> AppResult<SoundCacheDialogue> {
+    let archive = VpkArchive::open(vpk_path)?;
+    let found = archive
+        .find(entry)
+        .ok_or_else(|| AppError::other(format!("包里没有这个文件：{entry}")))?;
+    let data = archive.read_entry(found)?;
+    dialogue_from_data(&data, index, |rel| {
+        let path = format!("sound/{}", rel.replace('\\', "/"));
+        let e = archive.find(&path)?;
+        archive.read_entry(e).ok()
+    })
+}
+
+fn dialogue_from_data(
+    data: &[u8],
+    index: usize,
+    read_wav: impl Fn(&str) -> Option<Vec<u8>>,
+) -> AppResult<SoundCacheDialogue> {
     let empty = || SoundCacheDialogue {
         text: String::new(),
         source: "none".to_string(),
         script: None,
     };
 
-    let cache_path = cache_file_for_analysis(selected)?;
-    let data = fs::read(&cache_path)?;
-    let (_header, count) = parse_cache_header(&data)?;
+    let (_header, count) = parse_cache_header(data)?;
     if index >= count as usize {
         return Err(AppError::parse(format!(
             "条目序号越界：{index}（共 {count} 条）"
@@ -1291,7 +1355,7 @@ pub fn dialogue(selected: &Path, index: usize) -> AppResult<SoundCacheDialogue> 
     let mut pos = 16usize;
     let mut cache_key = String::new();
     for i in 0..=index {
-        let raw = read_raw_entry(&data, &mut pos, i)?;
+        let raw = read_raw_entry(data, &mut pos, i)?;
         if i == index {
             cache_key = raw.path.to_string();
         }
@@ -1301,13 +1365,11 @@ pub fn dialogue(selected: &Path, index: usize) -> AppResult<SoundCacheDialogue> 
     }
 
     // 1) WAV 里的 VDAT 原文最准，和游戏实际播的那句一一对应。
-    let sound_dir = cache_path.parent().unwrap_or(selected);
     if let Some(rel) = cache_key
         .strip_prefix("sound\\")
         .or_else(|| cache_key.strip_prefix("sound/"))
     {
-        let file = sound_dir.join(rel.replace('\\', "/"));
-        if let Ok(bytes) = fs::read(&file) {
+        if let Some(bytes) = read_wav(rel) {
             if let Some(text) = wav_vdat(&bytes).and_then(|v| vdat_plaintext(&v)) {
                 return Ok(SoundCacheDialogue {
                     text,

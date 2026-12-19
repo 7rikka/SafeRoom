@@ -23,7 +23,14 @@ import type {
 const props = defineProps<{
   dir: string;
   active: boolean;
+  /** VPK 工具预览 sound.cache 跳转过来时，直接分析包里的这个条目 */
+  vpk?: { path: string; entry: string } | null;
 }>();
+
+const hasSource = computed(() => !!props.vpk || !!props.dir);
+const sourceHint = computed(() =>
+  props.vpk ? "读取 VPK 里的 sound.cache" : "读取目录里的 sound.cache",
+);
 
 const analysis = ref<SoundCacheAnalysis | null>(null);
 const busy = ref(false);
@@ -203,14 +210,16 @@ async function runAnalyze() {
   detail.value = null;
   detailBusy.value = false;
   detailError.value = "";
-  if (!target) {
+  if (!hasSource.value) {
     analysis.value = null;
     busy.value = false;
     return;
   }
   busy.value = true;
   try {
-    const res = await api.soundCacheAnalyze(target);
+    const res = props.vpk
+      ? await api.soundCacheAnalyzeVpk(props.vpk.path, props.vpk.entry)
+      : await api.soundCacheAnalyze(target);
     if (token !== analyzeToken) return;
     analysis.value = res;
     keyword.value = "";
@@ -225,12 +234,12 @@ async function runAnalyze() {
   }
 }
 
-// 切到「分析」页或目录变化时自动解码一次（重建后切回来也会刷新）
+// 切到「分析」页或目录 / VPK 来源变化时自动解码一次（重建后切回来也会刷新）
 watch(
-  () => [props.dir, props.active] as const,
-  ([dir, active]) => {
+  () => [props.dir, props.vpk?.path ?? "", props.vpk?.entry ?? "", props.active] as const,
+  ([dir, vpkPath, _vpkEntry, active]) => {
     if (!active) return;
-    if (!dir) {
+    if (!dir && !vpkPath) {
       analysis.value = null;
       error.value = "";
       busy.value = false;
@@ -357,7 +366,9 @@ async function selectEntry(entry: SoundCacheEntry) {
   }
   detailBusy.value = true;
   try {
-    const res = await api.soundCacheEntryExtra(props.dir, entry.index);
+    const res = props.vpk
+      ? await api.soundCacheEntryExtraVpk(props.vpk.path, props.vpk.entry, entry.index)
+      : await api.soundCacheEntryExtra(props.dir, entry.index);
     if (token !== detailToken) return;
     detail.value = res;
   } catch (err) {
@@ -409,6 +420,32 @@ async function loadAudio(entry: SoundCacheEntry | null) {
     } catch (err) {
       if (token !== audioToken) return;
       audioError.value = `演示音频加载失败：${toMessage(err)}`;
+    } finally {
+      if (token === audioToken) audioBusy.value = false;
+    }
+    return;
+  }
+
+  if (props.vpk) {
+    const rel = entry.path
+      .replace(/^sound[\\/]+/i, "")
+      .replace(/\\/g, "/");
+    if (!rel) {
+      audioBusy.value = false;
+      return;
+    }
+    audioBusy.value = true;
+    try {
+      const res = await api.vpkEntryRead(props.vpk.path, `sound/${rel}`);
+      if (token !== audioToken) return;
+      if (!res.media?.dataUrl) {
+        audioError.value = "这个音频不在 VPK 里，或体积太大没生成预览";
+        return;
+      }
+      audioUrl.value = res.media.dataUrl;
+    } catch (err) {
+      if (token !== audioToken) return;
+      audioError.value = `音频读取失败：${toMessage(err)}`;
     } finally {
       if (token === audioToken) audioBusy.value = false;
     }
@@ -531,7 +568,9 @@ async function loadDialogue(entry: SoundCacheEntry | null) {
   }
   dialogueBusy.value = true;
   try {
-    const res = await api.soundCacheDialogue(props.dir, entry.index);
+    const res = props.vpk
+      ? await api.soundCacheDialogueVpk(props.vpk.path, props.vpk.entry, entry.index)
+      : await api.soundCacheDialogue(props.dir, entry.index);
     if (token !== dialogueToken) return;
     dialogue.value = res;
   } catch (err) {
@@ -629,14 +668,14 @@ function fmtDate(ms: number): string {
   <div class="sca">
     <div class="sca-toolbar">
       <div class="sca-tool-left">
-        <button class="btn btn-sm" type="button" :disabled="!dir || busy" @click="runAnalyze">
+        <button class="btn btn-sm" type="button" :disabled="!hasSource || busy" @click="runAnalyze">
           <Icon name="search" :size="14" :class="{ spin: busy }" />
           {{ busy ? "正在解码…" : analysis ? "重新分析" : "分析 sound.cache" }}
         </button>
         <span v-if="analysis" class="sca-path mono" :title="analysis.cachePath">
           {{ analysis.cachePath }}
         </span>
-        <span v-else-if="dir" class="faint">读取目录里的 sound.cache</span>
+        <span v-else-if="hasSource" class="faint">{{ sourceHint }}</span>
         <span v-else class="faint">先在上方选择目录</span>
       </div>
       <div v-if="analysis" class="sca-tool-right faint">
@@ -650,7 +689,7 @@ function fmtDate(ms: number): string {
       <span>{{ error }}</span>
     </div>
 
-    <div v-if="!dir" class="sca-empty">
+    <div v-if="!hasSource" class="sca-empty">
       <span class="sca-empty-mark"><Icon name="file" :size="24" /></span>
       <p>还没有选择目录</p>
       <span class="faint">在上方选一个 MOD 根目录或 sound 目录，就能解码里面的 sound.cache</span>

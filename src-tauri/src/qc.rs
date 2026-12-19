@@ -93,7 +93,10 @@ use crate::l4d2::vpk::VpkArchive;
 /// 34：解析 BSP 内嵌 pakfile 里的 VMT 补丁（`include` 基础材质、wvt_patch 贴图），
 ///     overlay 贴过的基础材质不再被误判冗余；原版 VMT 点名的包内贴图
 ///     （给原版材质补缺失贴图）也算被引用。
-pub const VERSION: u32 = 34;
+/// 35：解析 `.nut` / `.nuc` 脚本里的路径，以及相对 `sound/` 写的声音名
+/// 36：解析 MDL 内嵌的模型组引用（`anim_*.mdl` → `xnim_*.mdl` / `xdreanims/*.mdl`）
+///     （`PrecacheSound("cloaker/cloaker_attack.wav")`）。
+pub const VERSION: u32 = 36;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[

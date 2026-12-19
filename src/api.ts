@@ -1105,6 +1105,14 @@ export const api = {
       () => mockApi.soundCacheAnalyze(dir),
     ),
 
+  /** 工具箱「音效缓存」：直接解码 VPK 里的 sound.cache（VPK 工具预览跳转用） */
+  soundCacheAnalyzeVpk: (vpk: string, entry: string) =>
+    call<SoundCacheAnalysis>(
+      "sound_cache_analyze_vpk",
+      { vpk, entry },
+      () => mockApi.soundCacheAnalyzeVpk(vpk, entry),
+    ),
+
   /** 工具箱「音效缓存」：解码 sound.cache 指定序号条目的口型附加数据 */
   soundCacheEntryExtra: (dir: string, index: number) =>
     call<SoundCacheEntryExtra>(
@@ -1113,12 +1121,28 @@ export const api = {
       () => mockApi.soundCacheEntryExtra(dir, index),
     ),
 
+  /** 工具箱「音效缓存」：解码 VPK 里 sound.cache 指定序号条目的口型附加数据 */
+  soundCacheEntryExtraVpk: (vpk: string, entry: string, index: number) =>
+    call<SoundCacheEntryExtra>(
+      "sound_cache_entry_extra_vpk",
+      { vpk, entry, index },
+      () => mockApi.soundCacheEntryExtraVpk(vpk, entry, index),
+    ),
+
   /** 工具箱「音效缓存」：读取指定条目的台词（WAV VDAT / 语音脚本注释） */
   soundCacheDialogue: (dir: string, index: number) =>
     call<SoundCacheDialogue>(
       "sound_cache_dialogue",
       { dir, index },
       () => mockApi.soundCacheDialogue(dir, index),
+    ),
+
+  /** 工具箱「音效缓存」：读取 VPK 里 sound.cache 指定条目的台词 */
+  soundCacheDialogueVpk: (vpk: string, entry: string, index: number) =>
+    call<SoundCacheDialogue>(
+      "sound_cache_dialogue_vpk",
+      { vpk, entry, index },
+      () => mockApi.soundCacheDialogueVpk(vpk, entry, index),
     ),
 
   /** 工具箱「音效缓存」：完整音素 ID 对照表（VDAT ID / 码点 / 字符） */

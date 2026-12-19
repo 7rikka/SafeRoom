@@ -56,6 +56,45 @@ pub async fn sound_cache_analyze(dir: String) -> AppResult<SoundCacheAnalysis> {
         .map_err(|e| AppError::other(format!("分析任务异常: {e}")))?
 }
 
+/// 解码 VPK 里的 `sound.cache` 条目（VPK 工具预览 `sound/sound.cache` 时跳转过来用）。
+#[tauri::command]
+pub async fn sound_cache_analyze_vpk(vpk: String, entry: String) -> AppResult<SoundCacheAnalysis> {
+    let path = PathBuf::from(vpk.trim());
+    tauri::async_runtime::spawn_blocking(move || sound_cache::analyze_vpk(&path, entry.trim()))
+        .await
+        .map_err(|e| AppError::other(format!("分析任务异常: {e}")))?
+}
+
+/// 解码 VPK 里 `sound.cache` 指定序号条目的口型附加数据。
+#[tauri::command]
+pub async fn sound_cache_entry_extra_vpk(
+    vpk: String,
+    entry: String,
+    index: usize,
+) -> AppResult<SoundCacheEntryExtra> {
+    let path = PathBuf::from(vpk.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        sound_cache::entry_extra_vpk(&path, entry.trim(), index)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("解码任务异常: {e}")))?
+}
+
+/// 取 VPK 里 `sound.cache` 指定条目的台词（WAV VDAT 也从同一个 VPK 读）。
+#[tauri::command]
+pub async fn sound_cache_dialogue_vpk(
+    vpk: String,
+    entry: String,
+    index: usize,
+) -> AppResult<SoundCacheDialogue> {
+    let path = PathBuf::from(vpk.trim());
+    tauri::async_runtime::spawn_blocking(move || {
+        sound_cache::dialogue_vpk(&path, entry.trim(), index)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("台词读取任务异常: {e}")))?
+}
+
 /// 解码 `sound.cache` 里指定序号条目的口型附加数据（分析页点条目时按需取）。
 #[tauri::command]
 pub async fn sound_cache_entry_extra(dir: String, index: usize) -> AppResult<SoundCacheEntryExtra> {

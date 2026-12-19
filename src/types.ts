@@ -89,7 +89,8 @@ export type QcRefKind =
   | "bspModel"
   | "bspScript"
   | "bspScene"
-  | "pcfMaterial";
+  | "pcfMaterial"
+  | "mdlModel";
 
 /** 一条引用：from 文件引用了 to 文件 */
 export interface QcRefEdge {
