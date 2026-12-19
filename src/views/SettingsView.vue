@@ -1417,7 +1417,7 @@ async function onFactoryReset() {
 /**
  * 迁移完成：库路径已经换了，这里要把库表与 MOD 列表都重新拉一遍。
  *
- * 不刷新的话，侧栏和首页还显示旧路径，MOD 列表也还指着旧目录（已经被删掉），
+ * 不刷新的话，标题栏入口和首页还显示旧路径，MOD 列表也还指着旧目录（已经被删掉），
  * 用户一操作就是「文件不存在」。
  */
 async function onLibraryMigrated(outcome: MigrateOutcome) {
@@ -2194,7 +2194,7 @@ async function onSyncToSteam() {
             </div>
             <div class="pm-demo-foot">
               <p class="note">
-                预览和真正切页用的是同一套规则。视差 / 擦入的方向跟着侧栏顺序走；
+                预览和真正切页用的是同一套规则。视差 / 擦入的方向跟着导航顺序走；
                 模糊是每帧重绘，MOD 库那种长列表切过去可能会掉一帧。
               </p>
               <button class="pm-play" type="button" @click="playMotionPreview">预览</button>
@@ -3004,7 +3004,7 @@ async function onSyncToSteam() {
               <div>
                 <strong>显示帧率</strong>
                 <p class="note">
-                  侧栏底部常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
+                  标题栏左侧常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
                   开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
                   平时不必一直开着——截图、录屏时它也会一起被拍进去。
                 </p>

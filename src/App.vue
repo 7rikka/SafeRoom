@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
-import AppSidebar from "@/components/AppSidebar.vue";
 import ApplyListDialog from "@/components/ApplyListDialog.vue";
 import ConflictDrawer from "@/components/ConflictDrawer.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
@@ -69,8 +68,8 @@ const view = ref<ViewKey>("home");
  * 切页方向：1 = 往后翻（新页从右侧进），-1 = 往前翻，0 = 没有方向感。
  *
  * 只有「视差推进」这一套效果会用它（见 `styles/page-motion.css` 里的 `--page-dir`），
- * 缩放 / 上浮 / 模糊 / 擦入都不需要知道从哪来。方向只取**侧栏顺序的先后**，
- * 不跟视觉上的上下走——侧栏是竖排的，按「往下走」理解反而像拖抽屉，不像翻页。
+ * 缩放 / 上浮 / 模糊 / 擦入都不需要知道从哪来。方向只取**导航顺序的先后**，
+ * 不跟视觉上的左右走——标题栏导航是横排的，按「往右走」理解反而像拖抽屉，不像翻页。
  */
 const pageDir = ref(1);
 /** 启动落点是「瞬间到位」：给 main 挂上这个类，首屏显示时就不播过渡 */
@@ -356,7 +355,7 @@ function onGoto(next: ViewKey, anchor?: SettingsAnchor) {
  * 侧键只在工坊页有意义：那里有一份「本次会话解析过的条目」历史，
  * 就是顶部两个箭头按钮走的那套缓存，按侧键等价于点它们。
  *
- * 不做页面级历史：侧栏六个页签是并列的，按侧键在页签之间跳来跳去
+ * 不做页面级历史：标题栏六个页签是并列的，按侧键在页签之间跳来跳去
  * 想不起来自己在哪儿，用户要的是「刚才解析的那个 MOD」。
  */
 function navParsed(delta: -1 | 1) {
@@ -414,16 +413,14 @@ function openVpkFromDetail(path: string) {
 </script>
 
 <template>
-  <div class="frame">
-    <TitleBar />
-    <div class="shell" :class="{ 'no-page-anim': noPageAnim }">
-      <AppSidebar
-        :view="view"
-        @navigate="navigate"
-        @open-addons="lib.openAddonsDir()"
-        @create-library="showCreateLibrary = true"
-      />
-
+  <div class="frame" :class="{ 'no-page-anim': noPageAnim }">
+    <TitleBar
+      :view="view"
+      @navigate="navigate"
+      @open-addons="lib.openAddonsDir()"
+      @create-library="showCreateLibrary = true"
+    />
+    <div class="shell">
       <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
         <!--
           每个页面常驻（v-show），切页是「新页整块盖上来 + 旧页原位淡出」。
@@ -540,8 +537,9 @@ function openVpkFromDetail(path: string) {
 
 <style scoped>
 /*
- * 窗口 = 自绘标题栏 + 内容。标题栏按 32px 固定高度占一行，
- * 高度和 TitleBar.vue 里的 .titlebar 是同一个数，改一处要同时改另一处。
+ * 窗口 = 自绘标题栏 + 内容。标题栏按 48px 固定高度占一行（高度在 TitleBar.vue 的
+ * .titlebar 里），下面的内容区铺满剩下的全部高度和宽度 —— 导航搬进标题栏之后
+ * 不再有左侧栏占位。
  */
 .frame {
   position: relative;
@@ -555,7 +553,7 @@ function openVpkFromDetail(path: string) {
 .shell {
   position: relative;
   display: flex;
-  /* 标题栏吃掉 32px 之后，剩下的全给内容；min-height:0 让内部滚动区能正常收缩 */
+  /* 标题栏吃掉 48px 之后，剩下的全给内容；min-height:0 让内部滚动区能正常收缩 */
   flex: 1;
   min-height: 0;
   overflow: hidden;
@@ -585,11 +583,11 @@ function openVpkFromDetail(path: string) {
  */
 
 /*
- * 启动时侧栏滑块也得跟着「瞬移」：落点是「工具箱」的话，
- * 不然会看见高亮从首页一路滑下去，而内容早就切完了。
- * 侧栏的测量发生在 nextTick（microtask），比清除这个类的双 rAF 更早，还能吃到这条规则。
+ * 启动时导航滑块也得跟着「瞬移」：落点是「工具箱」的话，
+ * 不然会看见高亮从首页一路滑过去，而内容早就切完了。
+ * 滑块的测量发生在 nextTick（microtask），比清除这个类的双 rAF 更早，还能吃到这条规则。
  */
-.shell.no-page-anim :deep(.nav-thumb) {
+.frame.no-page-anim :deep(.nav-thumb) {
   transition: none;
 }
 </style>

@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { useLibrary } from "@/composables/useLibrary";
 
 /**
- * 侧栏底部的帧率条（设置 → 外观 →「显示帧率」开关）。
+ * 标题栏左侧的帧率条（设置 → 外观 →「显示帧率」开关）。
  *
  * 为什么用 requestAnimationFrame 数帧：它数的就是「这台机器把一帧画出来」的节奏。
  * 主线程被大列表卡住（翻 4928 行那种）、或者合成器跟不上，读数立刻掉下来；
@@ -147,7 +147,7 @@ const label = computed(() => (headline.value > 0 ? String(headline.value) : "—
   display: flex;
   align-items: center;
   gap: 6px;
-  /* 只在开着的时候占位；关掉时整块收起，侧栏的 flex gap 跟着合拢，底部两块照原位不动 */
+  /* 只在开着的时候占位；关掉时整块收起，标题栏左侧的 flex gap 跟着合拢，品牌位照原位不动 */
   margin: 0 6px;
   padding: 2px 8px;
   border-radius: 8px;
@@ -185,7 +185,7 @@ const label = computed(() => (headline.value > 0 ? String(headline.value) : "—
   opacity: 0.7;
 }
 
-/* 掉到 50 以下才变色：平时它是条安静的读数，不该一直在侧栏里喊 */
+/* 掉到 50 以下才变色：平时它是条安静的读数，不该一直在标题栏里喊 */
 .fps.slow b {
   color: var(--warn-text);
 }

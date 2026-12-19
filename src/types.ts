@@ -469,7 +469,7 @@ export interface Settings {
   lastScanCount: number | null;
   /** 调试模式：额外开一个窗口实时显示后台日志 */
   debugMode: boolean;
-  /** 侧栏底部是否常驻一枚帧率读数（诊断用，默认关） */
+  /** 标题栏是否常驻一枚帧率读数（诊断用，默认关） */
   showFps: boolean;
   /** 实验性功能：控制工具箱「游戏路径」「人物资源」两页是否显示（默认开） */
   experimentalFeatures: boolean;

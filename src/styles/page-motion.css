@@ -7,7 +7,7 @@
  *
  * 三条硬约束，改之前先看：
  *
- * 1. **过渡层不画底色**。页面盒子只盖住主区（左边还有一列侧栏），
+ * 1. **过渡层不画底色**。页面盒子只盖住主区（上面是标题栏），
  *    在它上面画的渐变相位和窗口那层（body::before，fixed 铺满）对不上，
  *    一挪一动就是一条颜色断层。底色统一交给 body::before。
  * 2. **旧页当场隐藏**（opacity:0 + transition:none）。让它淡出的话，
@@ -49,13 +49,13 @@
 
 /* ---------- 五套起点 ---------- */
 
-/* 视差推进：从侧栏的「另一边」推进来，方向跟页签顺序一致 */
+/* 视差推进：从导航的「另一边」推进来，方向跟页签顺序一致 */
 :root[data-page-motion="parallax"] .page-enter-from {
   transform: translate3d(calc(var(--page-dir, 1) * 44px), 0, 0);
   opacity: 0.35;
 }
 
-/* 上浮淡入：纵向 12px，横向不动，和侧栏的横向高亮不打架 */
+/* 上浮淡入：纵向 12px，横向不动，和标题栏导航的横向高亮不打架 */
 :root[data-page-motion="rise"] .page-enter-from {
   transform: translate3d(0, 12px, 0);
   opacity: 0;

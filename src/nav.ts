@@ -2,9 +2,9 @@ import type { ViewKey } from "./types";
 import type { IconName } from "./components/icon-paths";
 
 /**
- * 左侧栏的导航项 —— **唯一来源**。
+ * 标题栏导航的导航项 —— **唯一来源**。
  *
- * 侧栏、设置页的「启动后默认打开」、以及启动时校验配置里的 startView 都读这一份，
+ * 标题栏、设置页的「启动后默认打开」、以及启动时校验配置里的 startView 都读这一份，
  * 免得三个地方各写一份 key/中文名，加个页面时漏掉一处。
  */
 export const NAV_ITEMS: { key: ViewKey; label: string; icon: IconName }[] = [

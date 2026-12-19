@@ -2118,7 +2118,7 @@ export const api = {
       mockApi.setKeepOldVersionOnUpdate(enabled),
     ),
 
-  /** 侧栏底部的帧率读数（诊断用，默认关） */
+  /** 标题栏上的帧率读数（诊断用，默认关） */
   setFpsMeter: (enabled: boolean) =>
     call<boolean>("fps_meter_set", { enabled }, () => mockApi.setFpsMeter(enabled)),
 

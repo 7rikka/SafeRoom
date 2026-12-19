@@ -61,7 +61,7 @@ const notifications = ref(true);
 const autoEnableAfterDownload = ref(false);
 /** 下载 / 更新 MOD 时保留旧版本（旧文件改名为 <id>_v1.vpk） */
 const keepOldVersionOnUpdate = ref(true);
-/** 侧栏底部的帧率读数（诊断用） */
+/** 标题栏上的帧率读数（诊断用） */
 const showFps = ref(false);
 /** 启动后是否自动补工坊标题/标签（几千条时会连着跑很久） */
 const autoBackfillTitles = ref(true);
@@ -548,7 +548,7 @@ export function useLibrary() {
 
   /**
    * 重命名库：只改显示名，目录和启用状态都不动。
-   * 成功后`payload` 里带的是整张库表，直接覆盖本地那份，侧栏/首页一起更新。
+   * 成功后`payload` 里带的是整张库表，直接覆盖本地那份，标题栏/首页一起更新。
    */
   async function renameLibrary(id: string, name: string) {
     const trimmed = name.trim();
@@ -1374,7 +1374,7 @@ export function useLibrary() {
     }
   }
 
-  /** 侧栏底部的帧率读数；纯诊断，不弹 toast（开关本身就是反馈） */
+  /** 标题栏上的帧率读数；纯诊断，不弹 toast（开关本身就是反馈） */
   async function setShowFps(enabled: boolean) {
     try {
       const saved = await api.setFpsMeter(enabled);

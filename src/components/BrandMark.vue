@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 应用标记（侧栏品牌位）：和 `src-tauri/icons/icon.svg` 是同一套画法
+ * 应用标记（标题栏品牌位）：和 `src-tauri/icons/icon.svg` 是同一套画法
  * ——深色圆角底 + 包裹箱 + 血红勾。改这里记得同步那份源文件并用
  * `npx tauri icon src-tauri/icons/icon.svg` 重出各尺寸。
  *

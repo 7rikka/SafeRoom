@@ -371,29 +371,15 @@
    切回留白不会有任何残留（留白的 scoped 样式也照旧）。
    ========================================================================== */
 
-/* 侧栏：从贴边的竖条变成浮起来的一块玻璃。
-   投影收窄收淡一档：原来 0 10px 26px / 14% 的投影会铺满侧栏和内容之间那 24px
-   缝隙，再叠上卡片自己的投影，整条左边就成了发灰的竖带；收成贴边的浅影后，
-   缝隙露出页面底色，只有紧贴边缘的一圈才看得到投影。 */
-[data-skin="wuli"] #app .sidebar {
-  margin: 12px 0 12px 12px;
-  height: calc(100% - 24px);
-  border: 1px solid var(--glass-edge);
-  border-radius: 22px;
-  background: var(--sidebar-bg);
-  box-shadow: 0 6px 16px color-mix(in srgb, var(--accent-deep) 9%, transparent),
-    0 1px 3px rgba(24, 20, 34, 0.05);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
-  backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
-}
-
 /*
- * 主内容区四边的留白跟侧栏玻璃卡的左 / 下外边距对齐（都是 12px）。
+ * 主内容区四边的留白统一 12px：导航搬进标题栏之后没有侧栏占位了，
+ * 内容区左缘也留出和右 / 下一样的边距，卡片不会贴着窗口边。
  * 各页自己的 `.view`（或 `.view-inner`）留白原本是 26~30px，
  * 在那之上再叠 12px 会变成两道留白，所以雾璃下统一接管：
- * 卡片左缘离侧栏 24px，和下载页一样宽。
+ * 卡片左缘离窗口 24px（12 边距 + 24 内边距），和下载页一样宽。
  */
 [data-skin="wuli"] #app .main {
+  margin-left: 12px;
   margin-right: 12px;
   margin-bottom: 12px;
   height: calc(100% - 12px);
@@ -405,7 +391,7 @@
 }
 
 [data-skin="wuli"] #app .main .view {
-  /* 卡片左缘离侧栏 24px，和下载页一致 */
+  /* 卡片左缘离窗口 24px（12 边距 + 24 内边距），和下载页一致 */
   padding-left: 24px;
   padding-right: 0;
   padding-bottom: 0;
@@ -432,7 +418,7 @@
 }
 
 /*
- * 下载页的卡片离侧栏只有 24px、离滚动条槽不到 10px，而雾璃默认的 --shadow-card
+ * 下载页的卡片离窗口左边只有 24px、离滚动条槽不到 10px，而雾璃默认的 --shadow-card
  * 是 `0 18px 44px`，横向要铺开四十多像素：放在这里会被 .view / .task-scroll 的
  * 滚动口裁掉，卡片左边就积出一条发灰的硬边竖带，颜色和周围背景对不上。
  * 这里给汇总卡和列表项换一档收窄的投影，让它在滚动口留白里自然衰减到看不见；
@@ -460,43 +446,29 @@
   margin-right: var(--sb-gutter, 0px);
 }
 
-/* 收起态把左右内边距也一起收掉，别让细栏里的图标偏出中线 */
-[data-skin="wuli"] #app .sidebar.collapsed {
-  padding-left: 9px;
-  padding-right: 9px;
-}
-
 /* 标题栏的品牌位不再单独挪位：换皮肤时 logo 和标题不能跳。
-   侧栏已经改成从导航开头、没有品牌块了，留白就是基准，雾璃的 12px 侧栏外边距
-   只影响下面那块玻璃卡片，标题栏这一条是整窗通铺的，两边不需要对齐。 */
+   标题栏这一条是整窗通铺的，没有侧栏那 12px 外边距要跟着对齐。 */
 
-/* 选中滑块：白玻璃 + 一条渐变竖条，代替留白里的红色横向渐变 */
+/* 标题栏中央的导航胶囊：整条做成一块浮在标题栏上的小玻璃 */
+[data-skin="wuli"] #app .tb-nav {
+  background: var(--glass-track);
+  box-shadow:
+    inset 0 0 0 1px var(--glass-edge),
+    0 1px 3px rgba(24, 20, 34, 0.05);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
+  backdrop-filter: blur(var(--glass-blur)) saturate(1.25);
+}
+
+/* 选中滑块：白玻璃一块，代替留白里的白底 + 主色描边 */
 [data-skin="wuli"] #app .nav-thumb {
-  border: 1px solid var(--glass-edge);
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--thumb-slider);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--glass-edge);
 }
 
-[data-skin="wuli"] #app .nav-thumb::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 11px;
-  bottom: 11px;
-  width: 3px;
-  border-radius: 99px;
-  background: var(--accent-grad);
-}
-
-/* 导航项：圆角放宽一档，跟侧栏的 22px 呼应 */
+/* 导航项：圆角跟滑块对齐 */
 [data-skin="wuli"] #app .nav-item {
-  border-radius: 11px;
-}
-
-/* 库里那行路径：也做成一块小玻璃 */
-[data-skin="wuli"] #app .sidebar .path {
-  border-radius: 12px;
+  border-radius: 10px;
 }
 
 /* 页标题：收一点字距、加一点字重，标题行更像「一块牌子」 */
@@ -780,7 +752,7 @@
  * 玻璃全部退回实色，只保留配色和圆角。模糊层叠在大列表上本来也吃显存。
  */
 @media (prefers-reduced-transparency: reduce) {
-  [data-skin="wuli"] #app .sidebar,
+  [data-skin="wuli"] #app .tb-nav,
   [data-skin="wuli"] #app .card,
   [data-skin="wuli"] #app .view > .toolbar,
   [data-skin="wuli"] #app .view > .list-area,
@@ -792,7 +764,7 @@
     backdrop-filter: none;
   }
 
-  [data-skin="wuli"] #app .sidebar,
+  [data-skin="wuli"] #app .tb-nav,
   [data-skin="wuli"] #app .card,
   [data-skin="wuli"] #app .view > .toolbar {
     background: var(--panel-solid);

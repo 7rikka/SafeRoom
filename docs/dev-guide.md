@@ -334,7 +334,7 @@ CRC/preload/archive/offset/length）→ 数据段的顺序解析，只取 `scrip
 **路径安全**：所有来自前端的文件名都经过 `resolve_inside` 校验（拒绝 `..`、绝对路径，并 canonicalize 后
 确认仍在 addons 目录内）。
 
-**皮肤 / 主题**：默认**浅色**，可在侧栏底部或「设置 → 外观」切到深色。
+**皮肤 / 主题**：默认**浅色**，可在标题栏右侧或「设置 → 外观」切到深色。
 
 - 颜色只有一份来源：`styles/global.css` 里的 `:root[data-theme="light"|"dark"]` 两套语义化变量
   （`--panel` / `--text-2` / `--accent-soft` / `--thumb-l1` …）。组件里不写死颜色，换肤就只是换一层变量。
@@ -380,7 +380,7 @@ CRC/preload/archive/offset/length）→ 数据段的顺序解析，只取 `scrip
 | 服务器浏览器（协议） | ✅ 本地 UDP 假 master + 假 A2S 服务器：请求带 `\appid\550`、响应解析、`0x41` 挑战重发全部通过 |
 | 服务器浏览器（外网） | ⚠️ 本机 DNS 解析不了 `hl2master.steampowered.com`（os error 11001），界面给的是「解析域名失败，改用 ip:port 查询」而不是空白列表 |
 | 一句话启动 / 直连 | ✅ 按钮已接好后端；`steam://rungameid/550` 与 `steam://connect/ip:port` 的拼接、地址缺端口时补 27015、非白名单协议被拦，都有单元测试（真实拉起 Steam 需用户自己点一次） |
-| 字号缩放 | ✅ 90% / 100% / 112% / 125% 四档实测，125% 下无横向溢出、侧栏与卡片无裁切 |
+| 字号缩放 | ✅ 90% / 100% / 112% / 125% 四档实测，125% 下无横向溢出、标题栏导航与卡片无裁切 |
 | 三种显示方式 | ✅ 表格 / 大图 / 缩略图切换，选择持久化，重启后保持 |
 
 > 抓不到真实 Steam 数据不代表链路没通：`workshop_resolve` 的失败路径（超时、`result != 1`、
