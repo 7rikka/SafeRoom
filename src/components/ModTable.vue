@@ -347,18 +347,28 @@ onMounted(() => {
   // 首帧渲染时 observer 还不存在，元素都先存进了 watched，这里补登记
   for (const el of watched.values()) observer?.observe(el);
 
-  tableResize = new ResizeObserver(() => measureScroll());
+  tableEl.value?.addEventListener("scroll", onTableScroll, { passive: true });
+  tableResize = new ResizeObserver(() => {
+    measureScroll();
+    syncWindow();
+  });
   if (tableEl.value) tableResize.observe(tableEl.value);
   measureScroll();
+  syncWindow();
 });
 
 onBeforeUnmount(() => {
+  tableEl.value?.removeEventListener("scroll", onTableScroll);
+  if (windowRaf) {
+    cancelAnimationFrame(windowRaf);
+    windowRaf = 0;
+  }
+  tableResize?.disconnect();
+  tableResize = null;
   observer?.disconnect();
   observer = null;
   watched.clear();
   queue.length = 0;
-  tableResize?.disconnect();
-  tableResize = null;
 });
 
 
@@ -457,7 +467,101 @@ function slotOf(key: string): number {
 
 type TableRow =
   | { key: string; kind: "group"; group: ModGroup }
-  | { key: string; kind: "mod"; mod: ModEntry };
+  | { key: string; kind: "mod"; mod: ModEntry }
+  | { key: string; kind: "pad"; height: number };
+
+/* ---------- 行窗口化 ---------- */
+
+/**
+ * 库里有五千多个 MOD 时，整张表五千多行全部建成 DOM 会非常卡：每行都带事件、
+ * 封面观察器和一堆节点，任何一次刷新都要把整张表走一遍。这里只渲染视口上下
+ * 各十几行，跳过的行用等高占位撑住滚动条，滚动时按 rAF 节流更新窗口。
+ *
+ * 只在「普通排序 + 未展开合集 + 不在加载顺序编辑」时启用：优先级模式行会交错、
+ * 合集展开后行高不定，这几种情况退回全量渲染。
+ */
+const OVERSCAN_ROWS = 12;
+const ROW_H_FALLBACK = 49;
+const rowH = ref(ROW_H_FALLBACK);
+const scrollTop = ref(0);
+const viewportH = ref(0);
+/** 第一行 MOD 在滚动内容里的 y 坐标（表头 + 合集行占掉的高度） */
+const modsTop = ref(0);
+
+const virtualOn = computed(
+  () =>
+    props.mods.length > 80 &&
+    !props.priorityMode &&
+    !props.sortedByPriority &&
+    !(props.groupExpanded?.length ?? 0),
+);
+
+/** 当前要渲染的 MOD 区间 [start, end) */
+const windowRange = computed(() => {
+  const total = props.mods.length;
+  if (!virtualOn.value) return { start: 0, end: total };
+  const h = rowH.value || ROW_H_FALLBACK;
+  const firstVisible = Math.floor((scrollTop.value - modsTop.value) / h);
+  const start = Math.max(0, Math.min(total, firstVisible - OVERSCAN_ROWS));
+  const visibleCount = Math.ceil(Math.max(viewportH.value, 600) / h);
+  const end = Math.max(start, Math.min(total, firstVisible + visibleCount + OVERSCAN_ROWS));
+  return { start, end };
+});
+
+/** 真正挂到 DOM 上的行：合集行全渲染（数量少），MOD 行只留窗口内的一段 */
+const displayRows = computed<TableRow[]>(() => {
+  const all = rows.value;
+  if (!virtualOn.value) return all;
+  const groups: TableRow[] = [];
+  const mods: TableRow[] = [];
+  for (const row of all) {
+    if (row.kind === "group") groups.push(row);
+    else if (row.kind === "mod") mods.push(row);
+  }
+  const h = rowH.value || ROW_H_FALLBACK;
+  const { start, end } = windowRange.value;
+  const out: TableRow[] = [...groups];
+  if (start > 0) out.push({ key: "__pad_top", kind: "pad", height: start * h });
+  out.push(...mods.slice(start, end));
+  if (end < mods.length) {
+    out.push({ key: "__pad_bottom", kind: "pad", height: (mods.length - end) * h });
+  }
+  return out;
+});
+
+let windowRaf = 0;
+
+/** 读一次滚动位置 / 行高，更新窗口参数；量到的行高和估算不一致时再校一轮 */
+function syncWindow() {
+  const el = tableEl.value;
+  if (!el) return;
+  scrollTop.value = el.scrollTop;
+  viewportH.value = el.clientHeight;
+  const first = el.querySelector<HTMLElement>(".row[data-file]");
+  if (!first) return;
+  let changed = false;
+  const h = first.offsetHeight;
+  if (h >= 30 && Math.abs(h - rowH.value) > 1) {
+    rowH.value = h;
+    changed = true;
+  }
+  if (virtualOn.value) {
+    const measured = first.offsetTop - windowRange.value.start * (rowH.value || ROW_H_FALLBACK);
+    if (measured >= 0 && Math.abs(measured - modsTop.value) > 1) {
+      modsTop.value = measured;
+      changed = true;
+    }
+  }
+  if (changed) void nextTick(syncWindow);
+}
+
+function onTableScroll() {
+  if (windowRaf) return;
+  windowRaf = requestAnimationFrame(() => {
+    windowRaf = 0;
+    syncWindow();
+  });
+}
 
 /**
  * 实际渲染的行序列。
@@ -503,8 +607,11 @@ const rows = computed<TableRow[]>(() => {
  */
 const rowKeys = computed(() => rows.value.map((row) => row.key).join("|"));
 
-/** 行数 / 展开的合集变了，高度就变了：重算一次要不要滚动条 */
-watch(rowKeys, () => void nextTick(measureScroll));
+/** 行数 / 展开的合集变了，高度就变了：重算一次要不要滚动条，窗口也跟着校一遍 */
+watch(rowKeys, () => void nextTick(() => {
+  measureScroll();
+  syncWindow();
+}));
 
 /** 渲染后：先瞬移到它原来的位置，再放掉偏移，让 CSS 过渡把它滑到新位置 */
 watch(
@@ -821,9 +928,16 @@ const groupDropTarget = ref<string | null>(null);
     <!-- 行序列：合集和单个 MOD 都是加载顺序里的一块。
          普通模式下先列合集、再列 MOD；优先级编辑模式下按 `orderKeys` 交错排，
          合集整块移动——它不是一个成员一个成员地插进顺序里的。 -->
-    <template v-for="row in rows" :key="row.key">
+    <template v-for="row in displayRows" :key="row.key">
+      <!-- 窗口化跳过的行：等高占位，滚动条长度和全量渲染一致 -->
+      <div
+        v-if="row.kind === 'pad'"
+        class="row-pad"
+        :style="{ height: `${row.height}px` }"
+        aria-hidden="true"
+      />
       <GroupRow
-        v-if="row.kind === 'group'"
+        v-else-if="row.kind === 'group'"
         :group="row.group"
         :members="groupMembers?.[row.group.id] ?? []"
         :expanded="(groupExpanded ?? []).includes(row.group.id)"
@@ -1061,6 +1175,7 @@ const groupDropTarget = ref<string | null>(null);
 
 <style scoped>
 .table {
+  position: relative;
   /* 选择 / 名称 / 体积 / 标签 / 状态 / 加载顺序 / 操作
      加载顺序只放「#12」这种短数字，给 54 就够——以前给 78，右边空出一大片，
      看着像是这一列特别宽。数字右对齐，紧挨着操作列。 */
@@ -1108,6 +1223,10 @@ const groupDropTarget = ref<string | null>(null);
   font-size: 10.5px;
   letter-spacing: 0.6px;
   color: var(--text-3);
+}
+
+.row-pad {
+  pointer-events: none;
 }
 
 .row {
