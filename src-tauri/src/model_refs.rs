@@ -145,14 +145,27 @@ pub(crate) fn mdl_material_groups(data: &[u8]) -> Option<Vec<Vec<String>>> {
     }
 
     // 贴图目录：绝对偏移。多半只有一个，仍按数组全读，避免漏掉多 cd 的老模型。
+    //
+    // **空串是合法目录**：Portal 2 移植来的模型（如 `models/props/portal_button.mdl`）
+    // 把完整路径写进贴图名（`models/props/portal_button_blue`），再配一个 `""` 目录；
+    // 早先用 `cstr` 读目录，空串被当成失败丢掉，于是贴图名只能和第一个目录拼，
+    // 拼出 `models/props/models/props/...` 判缺失，对应的 VMT / VTF 全被标成冗余。
     let mut dirs = Vec::with_capacity(num_cd as usize);
     for i in 0..num_cd as usize {
         let Some(off) = read_i32(data, cd_at + i * 4) else {
             return None;
         };
-        if let Some(s) = cstr(data, off.max(0) as usize) {
-            dirs.push(s);
+        if off < 0 || off as usize >= data.len() {
+            continue;
         }
+        let at = off as usize;
+        let Some(n) = data[at..].iter().position(|b| *b == 0) else {
+            continue;
+        };
+        if n > 256 {
+            continue;
+        }
+        dirs.push(String::from_utf8_lossy(&data[at..at + n]).into_owned());
     }
     if dirs.is_empty() {
         dirs.push(String::new());
@@ -276,6 +289,52 @@ mod tests {
         assert_eq!(groups[0].len(), 2);
         assert_eq!(groups[0][0], "materials/nanningcity/black/concrete/blend_bricknew2.vmt");
         assert_eq!(groups[0][1], "materials/nanningcity/black/tt/blend_bricknew2.vmt");
+    }
+
+    #[test]
+    fn empty_cdtexture_dir_keeps_full_path_texture_names() {
+        // Portal 2 模型：cd 目录是 `models\props\` 和空串 `""`，部分贴图名自带完整
+        // 路径。空串目录必须保留，否则只会拼出 models/props/models/props/...
+        let mut d = vec![0u8; 232];
+        d[0..4].copy_from_slice(b"IDST");
+        let tex_at = 232usize;
+        let cd_at = tex_at + 2 * TEXTURE_STRIDE;
+        d.resize(cd_at + 8, 0);
+        let mut strs = Vec::new();
+        for s in ["models\\props\\", ""] {
+            strs.push(d.len());
+            d.extend_from_slice(s.as_bytes());
+            d.push(0);
+        }
+        let mut names = Vec::new();
+        for n in ["models/props/portal_button_blue", "portal_button_orange"] {
+            names.push(d.len());
+            d.extend_from_slice(n.as_bytes());
+            d.push(0);
+        }
+        d[204..208].copy_from_slice(&2i32.to_le_bytes());
+        d[208..212].copy_from_slice(&(tex_at as i32).to_le_bytes());
+        d[212..216].copy_from_slice(&2i32.to_le_bytes());
+        d[216..220].copy_from_slice(&(cd_at as i32).to_le_bytes());
+        d[cd_at..cd_at + 4].copy_from_slice(&(strs[0] as i32).to_le_bytes());
+        d[cd_at + 4..cd_at + 8].copy_from_slice(&(strs[1] as i32).to_le_bytes());
+        for (i, at) in names.into_iter().enumerate() {
+            let base = tex_at + i * TEXTURE_STRIDE;
+            d[base..base + 4].copy_from_slice(&((at as i32) - (base as i32)).to_le_bytes());
+        }
+
+        let groups = mdl_material_groups(&d).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(
+            groups[0].contains(&"materials/models/props/portal_button_blue.vmt".to_string()),
+            "{:?}",
+            groups[0]
+        );
+        assert!(
+            groups[1].contains(&"materials/models/props/portal_button_orange.vmt".to_string()),
+            "{:?}",
+            groups[1]
+        );
     }
 
     #[test]

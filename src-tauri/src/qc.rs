@@ -98,7 +98,9 @@ use crate::l4d2::vpk::VpkArchive;
 /// 36：解析 MDL 内嵌的模型组引用（`anim_*.mdl` → `xnim_*.mdl` / `xdreanims/*.mdl`）
 /// 37：零引用且不覆盖原版的独立 `.mdl` 也纳入冗余判定；BSP game lump `prps`
 ///     静态道具字典补全地图对模型的引用（避免静态道具模型被误判冗余）
-pub const VERSION: u32 = 37;
+/// 38：补全 BSP cubemap 区块（lump 42）与水体深度补丁对贴图 / 材质的引用；
+///     MDL 贴图目录允许空串（Portal 2 模型把完整路径写在贴图名里）
+pub const VERSION: u32 = 38;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[

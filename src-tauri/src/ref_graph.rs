@@ -1148,6 +1148,73 @@ fn bsp_static_models(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
     Vec::new()
 }
 
+/// 从 cubemap 区块（lump 42）的原始字节推贴图路径。
+///
+/// 每条 16 字节：三个 i32 原点 + 4 字节填充（`dcubemap_t`）。引擎按
+/// `materials/maps/<图名>/c<x>_<y>_<z>.vtf` 去读，HDR 模式再读同名
+/// `.hdr.vtf`——这些名字不写进 texdata / 实体表，只能从这里推。
+fn parse_cubemap_origins(stem: &str, data: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for chunk in data.chunks_exact(16) {
+        let x = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
+        let y = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
+        let z = i32::from_le_bytes(chunk[8..12].try_into().unwrap());
+        for suffix in [".vtf", ".hdr.vtf"] {
+            let name = format!("materials/maps/{stem}/c{x}_{y}_{z}{suffix}");
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// 读 BSP 的 cubemap 区块（lump 42），返回引擎会按原点拼名加载的贴图路径。
+fn bsp_cubemaps(vpk: &VpkArchive, e: &VpkEntry) -> Vec<String> {
+    let Ok(head) = vpk.read_entry_range(e, 0, 8 + 64 * 16) else {
+        return Vec::new();
+    };
+    if head.len() < 8 + 64 * 16 {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    let layouts: [bool; 2] = if version <= 20 { [true, false] } else { [false, true] };
+    let stem = e
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&e.path)
+        .trim_end_matches(".bsp")
+        .to_ascii_lowercase();
+    for offsets_first in layouts {
+        let Some((off, len)) = bsp_lump_range(&head, offsets_first, 42) else {
+            continue;
+        };
+        if len < 16 || len as usize > 16 * 1024 * 1024 || len % 16 != 0 {
+            continue;
+        }
+        let Ok(data) = vpk.read_entry_range(e, off as u64, len as usize) else {
+            continue;
+        };
+        let names = parse_cubemap_origins(&stem, &data);
+        if !names.is_empty() {
+            return names;
+        }
+    }
+    Vec::new()
+}
+
+/// 从 `materials/maps/<图>/` 之后的相对路径里取水体深度补丁的基材质名：
+/// `nature/water_x_depth_12.vmt` → `Some("nature/water_x")`。
+fn water_depth_base(rest: &str) -> Option<&str> {
+    let base = rest.strip_suffix(".vmt")?;
+    let (mat, depth) = base.rsplit_once("_depth_")?;
+    if depth.is_empty() || !depth.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(mat)
+}
+
 /// 音频路径 → 包内路径（`sound/` 下的相对路径；已带 `sound/` 的原样保留）。
 fn audio_target(raw: &str) -> Option<String> {
     let v = raw.trim().replace('\\', "/").to_ascii_lowercase();
@@ -1771,7 +1838,16 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         if ext == "bsp" {
             let emb = bsp_embedded(vpk, e);
             let embedded = emb.names;
-            for name in bsp_materials(vpk, e) {
+            let mats = bsp_materials(vpk, e);
+            // texdata 材质名（小写、去 `materials/` 前缀与 `.vmt` 后缀），水体深度补丁按它匹配
+            let tex_mats: HashSet<&str> = mats
+                .iter()
+                .map(|m| {
+                    let m = m.strip_prefix("materials/").unwrap_or(m);
+                    m.strip_suffix(".vmt").unwrap_or(m)
+                })
+                .collect();
+            for name in &mats {
                 let target = if name.starts_with("materials/") {
                     name.clone()
                 } else {
@@ -1787,8 +1863,47 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
                     Some((&embedded, key.as_str())),
                 );
             }
-            let refs = bsp_entity_refs(vpk, e);
+            let map_stem = e
+                .path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&e.path)
+                .trim_end_matches(".bsp")
+                .to_ascii_lowercase();
             let embed = Some((&embedded, key.as_str()));
+            // 水体深度补丁：引擎渲染水面时按 `maps/<图>/<texdata 材质名>_depth_<深度>.vmt`
+            // 找 VBSP 生成的 `$waterdepth` 补丁（原版 c2m1_highway 的 `liquids/water_c2m1`
+            // → `materials/maps/c2m1_highway/liquids/water_c2m1_depth_96.vmt`；移植地图的
+            // texdata 材质名本身带 `maps/<图>/` 前缀时路径会出现两段图名，也是合法查找路径）。
+            // 这些名字不在 texdata / 实体表里，以前全被当成没人引用判冗余。
+            let map_prefix = format!("materials/maps/{map_stem}/");
+            for p in path_map.keys() {
+                let Some(rest) = p.strip_prefix(map_prefix.as_str()) else {
+                    continue;
+                };
+                let Some(mat) = water_depth_base(rest) else {
+                    continue;
+                };
+                if tex_mats.contains(mat) {
+                    push_edge_embedded(&mut edges, &key, p, RefKind::BspTexture, &path_map, embed);
+                }
+            }
+            // cubemap 贴图：引擎按 cubemap 区块（lump 42）里的原点拼
+            // `materials/maps/<图>/c<x>_<y>_<z>.vtf`（HDR 再读 `.hdr.vtf`）加载，
+            // 文件名不写进 texdata / 实体表，只能从这张表推。只连真的存在（包内或
+            // 内嵌 pakfile）的，没烘焙 cubemap 的自制地图不报缺失。
+            for target in bsp_cubemaps(vpk, e) {
+                if path_map.contains_key(&target) || embedded.contains(&target) {
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
+                }
+            }
+            for suffix in ["", ".hdr"] {
+                let def = format!("materials/maps/{map_stem}/cubemapdefault{suffix}.vtf");
+                if path_map.contains_key(&def) || embedded.contains(&def) {
+                    push_edge_embedded(&mut edges, &key, &def, RefKind::BspTexture, &path_map, embed);
+                }
+            }
+            let refs = bsp_entity_refs(vpk, e);
             // 地图里的 color_correction 实体：filename 指向颜色校正查找表
             for raw in refs.color_corrections {
                 let target = color_correction_target(&raw, &path_map);
@@ -2515,6 +2630,44 @@ mod tests {
         // 长度对不上（不是 prps）就别硬解
         assert!(parse_staticpropdict(&dict[..dict.len() - 1]).is_none());
         assert!(parse_staticpropdict(&[0u8; 4]).is_none());
+    }
+
+    #[test]
+    fn cubemap_origins_become_vtf_paths() {
+        let mut data = Vec::new();
+        for (x, y, z) in [(-1024i32, 2752i32, 576i32), (3151, 3630, 2376)] {
+            data.extend_from_slice(&x.to_le_bytes());
+            data.extend_from_slice(&y.to_le_bytes());
+            data.extend_from_slice(&z.to_le_bytes());
+            data.extend_from_slice(&[0u8; 4]);
+        }
+        let out = parse_cubemap_origins("pt2_m1", &data);
+        assert_eq!(
+            out,
+            vec![
+                "materials/maps/pt2_m1/c-1024_2752_576.vtf",
+                "materials/maps/pt2_m1/c-1024_2752_576.hdr.vtf",
+                "materials/maps/pt2_m1/c3151_3630_2376.vtf",
+                "materials/maps/pt2_m1/c3151_3630_2376.hdr.vtf",
+            ]
+        );
+    }
+
+    #[test]
+    fn water_depth_patch_base_material() {
+        // 原版：liquids/water_c2m1 + _depth_96 → 基材质 liquids/water_c2m1
+        assert_eq!(
+            water_depth_base("liquids/water_c2m1_depth_96.vmt"),
+            Some("liquids/water_c2m1")
+        );
+        // 移植地图：texdata 材质名自带 maps/<图>/ 前缀，补丁路径里会出现两段图名
+        assert_eq!(
+            water_depth_base("maps/pt2_m1/nature/water_pt2water_-1408_3200_576_depth_12.vmt"),
+            Some("maps/pt2_m1/nature/water_pt2water_-1408_3200_576")
+        );
+        assert_eq!(water_depth_base("nature/water_x_depth_.vmt"), None);
+        assert_eq!(water_depth_base("nature/water_x_depth_abc.vmt"), None);
+        assert_eq!(water_depth_base("nature/water_x.vmt"), None);
     }
 
     #[test]
