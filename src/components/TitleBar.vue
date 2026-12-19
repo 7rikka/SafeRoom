@@ -168,14 +168,16 @@ function act(fn: (w: Window) => Promise<unknown>) {
         class="nav-item"
         :class="{
           active: view === item.key,
+          'icon-only': item.iconOnly,
           pulse: item.key === 'downloads' && activeDownloads.length > 0,
         }"
         :title="navTitle(item.key, item.label)"
+        :aria-label="item.iconOnly ? item.label : undefined"
         :aria-current="view === item.key ? 'page' : undefined"
         @click="emit('navigate', item.key)"
       >
         <Icon :name="item.icon" :size="15" />
-        <span class="label">{{ item.label }}</span>
+        <span v-if="!item.iconOnly" class="label">{{ item.label }}</span>
         <span v-if="badge(item.key)" class="count">{{ badge(item.key) }}</span>
       </button>
     </nav>
@@ -374,7 +376,8 @@ function act(fn: (w: Window) => Promise<unknown>) {
   position: absolute;
   left: 0;
   top: 3px;
-  height: 28px;
+  /* 和导航项同高（30px）：胶囊 36 = 上 3 + 30 + 下 3，滑块上下边距才是对称的 */
+  height: 30px;
   z-index: 0;
   border-radius: 9px;
   background: var(--seg-active-bg);
@@ -397,7 +400,8 @@ function act(fn: (w: Window) => Promise<unknown>) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 28px;
+  /* 撑满胶囊的 content 区（36 - 3×2 = 30），和滑块的 3px 上下边距对齐 */
+  height: 30px;
   padding: 0 10px;
   border-radius: 9px;
   color: var(--text-2);
@@ -408,6 +412,12 @@ function act(fn: (w: Window) => Promise<unknown>) {
     background 0.15s,
     color 0.15s,
     transform 0.12s ease;
+}
+
+/* 纯图标项（设置）：左右内边距和别的项一样收一档，不留文字占位的空当 */
+.nav-item.icon-only {
+  padding: 0 8px;
+  gap: 0;
 }
 
 /* active 项的底色由滑块承载，自己保持透明（只要文字/图标变色） */

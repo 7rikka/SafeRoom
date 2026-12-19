@@ -5,15 +5,18 @@ import type { IconName } from "./components/icon-paths";
  * 标题栏导航的导航项 —— **唯一来源**。
  *
  * 标题栏、设置页的「启动后默认打开」、以及启动时校验配置里的 startView 都读这一份，
- * 免得三个地方各写一份 key/中文名，加个页面时漏掉一处。
+ * 免得几个地方各写一份 key/中文名，加个页面时漏掉一处。
+ *
+ * 数组顺序 = 标题栏胶囊里的视觉顺序（切页方向也按它算）：
+ * 「设置」紧挨首页放、只显示图标，其余五项都是图标 + 文字。
  */
-export const NAV_ITEMS: { key: ViewKey; label: string; icon: IconName }[] = [
+export const NAV_ITEMS: { key: ViewKey; label: string; icon: IconName; iconOnly?: boolean }[] = [
   { key: "home", label: "首页", icon: "home" },
+  { key: "settings", label: "设置", icon: "sliders", iconOnly: true },
   { key: "library", label: "MOD 库", icon: "library" },
   { key: "workshop", label: "工坊", icon: "workshop" },
   { key: "downloads", label: "下载", icon: "download" },
   { key: "toolbox", label: "工具箱", icon: "wrench" },
-  { key: "settings", label: "设置", icon: "sliders" },
 ];
 
 /** 启动页白名单：配置里出现别的值就落回首页 */
