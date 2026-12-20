@@ -1267,6 +1267,9 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
         // 给 45 秒是留足余量：宁可转一会儿，也别在最后一秒把已经拉了一半的请求掐掉。
         .timeout_global(Some(Duration::from_secs(45)))
         .user_agent(crate::ua::USER_AGENT);
+    if let Some(tls) = crate::accel::ureq_tls_config() {
+        builder = builder.tls_config(tls);
+    }
     if via_proxy {
         let raw = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(raw.to_string()),

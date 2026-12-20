@@ -465,6 +465,11 @@ fn agent_timed(proxy: Option<&str>, total: Duration) -> AppResult<ureq::Agent> {
         .timeout_global(Some(total))
         .user_agent(USER_AGENT);
 
+    // 本地加速开启后，Steam 域名的请求会先到本机反向代理；信任本地根证书才能握手成功
+    if let Some(tls) = crate::accel::ureq_tls_config() {
+        builder = builder.tls_config(tls);
+    }
+
     match resolve_proxy(proxy)? {
         Some(url) => {
             let parsed = ureq::Proxy::new(&url)
@@ -3462,6 +3467,9 @@ pub(crate) fn download_agent_at(
         .timeout_per_read(Some(Duration::from_secs(45)))
         .timeout_per_write(Some(Duration::from_secs(30)))
         .user_agent(USER_AGENT);
+    if let Some(tls) = crate::accel::ureq_tls_config() {
+        builder = builder.tls_config(tls);
+    }
 
     if let Some(url) = proxy {
         let parsed = ureq::Proxy::new(url)

@@ -31,7 +31,10 @@ import type {
   InstallResult,
   LaunchReport,
   SteamLaunchOptionsSync,
+  AccelStatus,
   SteamPresence,
+  SteamSubscribedMod,
+  SteamSubscriptions,
   Library,
   LibraryPayload,
   ListItem,
@@ -1013,6 +1016,54 @@ function fakeVtfPreview(w: number, h: number, level: number, frame: number): Vtf
   };
 }
 
+/** 演示环境的本地加速状态：不碰系统 hosts、证书和真实端口，只切开关给界面看 */
+let mockAccel: AccelStatus = {
+  running: false,
+  port: 443,
+  domains: [
+    "steamcommunity.com",
+    "www.steamcommunity.com",
+    "store.steampowered.com",
+    "api.steampowered.com",
+    "images.steamusercontent.com",
+    "cdn.steamusercontent.com",
+  ],
+  caFingerprint:
+    "7A:31:9C:4E:20:B8:55:0D:1F:6E:92:C3:48:A1:5B:7D:0E:33:F6:8C:11:2A:64:9D:57:BC:08:E2:41:6F:C0",
+  startedAt: null,
+  requests: 0,
+  failures: 0,
+  error: null,
+};
+
+/** 演示环境里的 L4D2 已订阅列表（弹窗里取消/添加只改这份内存数据） */
+let subscribedMods: SteamSubscribedMod[] = [
+  {
+    id: "3482847628",
+    title: "Miside Cappie Replaces Nick R-18",
+    previewUrl: null,
+    shortDescription: "把 Nick 的模型替换成米塔里的 Cappie（演示条目）",
+    fileSize: 24_501_388,
+    subscriptions: 82_368,
+    favorited: 18_621,
+    timeCreated: 1_747_466_282,
+    timeUpdated: 1_747_466_282,
+    banned: false,
+  },
+  {
+    id: "2999853120",
+    title: "【演示】更清晰的准星 Crosshair",
+    previewUrl: null,
+    shortDescription: "演示用的第二条订阅",
+    fileSize: 1_234_567,
+    subscriptions: 5_432,
+    favorited: 1_234,
+    timeCreated: 1_712_000_000,
+    timeUpdated: 1_720_000_000,
+    banned: false,
+  },
+];
+
 export const mockApi = {
   async bootstrap(): Promise<Bootstrap> {
     await delay(120);
@@ -1052,6 +1103,64 @@ export const mockApi = {
       updatedAt: Date.now(),
       error: null,
     };
+  },
+
+  async steamSubscriptions(): Promise<SteamSubscriptions> {
+    await delay(260);
+    return {
+      steamid: "76561198085723701",
+      items: subscribedMods.map((m) => ({ ...m })),
+      updatedAt: Date.now(),
+    };
+  },
+
+  async steamSubscriptionSet(id: string, subscribe: boolean): Promise<void> {
+    await delay(320);
+    if (!/^\d{1,20}$/.test(id)) throw new Error("工坊 ID 必须是一串数字（例如 3482847628）");
+    if (subscribe) {
+      if (subscribedMods.some((m) => m.id === id)) return;
+      subscribedMods = [
+        {
+          id,
+          title: `演示订阅 MOD #${id}`,
+          previewUrl: null,
+          shortDescription: "演示环境里添加的占位条目",
+          fileSize: 12_345_678,
+          subscriptions: 1234,
+          favorited: 321,
+          timeCreated: Math.floor(Date.now() / 1000) - 86400 * 30,
+          timeUpdated: Math.floor(Date.now() / 1000) - 3600,
+          banned: false,
+        },
+        ...subscribedMods,
+      ];
+      return;
+    }
+    subscribedMods = subscribedMods.filter((m) => m.id !== id);
+  },
+
+  async accelStatus(): Promise<AccelStatus> {
+    await delay(90);
+    return { ...mockAccel, domains: [...mockAccel.domains] };
+  },
+
+  async accelStart(): Promise<AccelStatus> {
+    await delay(600);
+    mockAccel = {
+      ...mockAccel,
+      running: true,
+      startedAt: mockAccel.startedAt ?? Date.now(),
+      requests: mockAccel.running ? mockAccel.requests : 0,
+      failures: 0,
+      error: null,
+    };
+    return { ...mockAccel, domains: [...mockAccel.domains] };
+  },
+
+  async accelStop(): Promise<AccelStatus> {
+    await delay(420);
+    mockAccel = { ...mockAccel, running: false, startedAt: null, requests: 0, failures: 0, error: null };
+    return { ...mockAccel, domains: [...mockAccel.domains] };
   },
 
   async libraries(): Promise<LibraryPayload> {

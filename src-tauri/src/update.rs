@@ -353,6 +353,9 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
         // 安装包几十兆，走代理可能很慢，给足 10 分钟（含读响应体）
         .timeout_global(Some(Duration::from_secs(600)))
         .user_agent(crate::ua::USER_AGENT);
+    if let Some(tls) = crate::accel::ureq_tls_config() {
+        builder = builder.tls_config(tls);
+    }
     if let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         match ureq::Proxy::new(raw) {
             Ok(parsed) => {

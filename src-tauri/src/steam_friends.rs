@@ -383,7 +383,7 @@ pub(crate) fn data_url(bytes: &[u8], mime: &str) -> String {
 /* ---------------- Steam Web API：好友 / 玩家摘要 ---------------- */
 
 /// 带 Key 请求一个 JSON 接口。Key 走 query 参数，日志只记状态与耗时，不打 URL。
-fn get_json(
+pub(crate) fn get_json(
     agent: &ureq::Agent,
     url: &str,
     query: &[(&str, &str)],

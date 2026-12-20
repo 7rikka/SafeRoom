@@ -99,6 +99,8 @@ import type {
   CharacterPage,
   CharacterRefContext,
   SteamPresence,
+  SteamSubscriptions,
+  AccelStatus,
 } from "./types";
 
 /**
@@ -743,6 +745,30 @@ export const api = {
   /** 首页 Steam 卡片：本机登录状态 + 正在玩 L4D2 的好友 */
   steamPresence: () =>
     call<SteamPresence>("steam_presence", undefined, () => mockApi.steamPresence()),
+
+  /** 当前账号在 L4D2 下订阅的工坊 MOD 列表（仅自带 Key 模式可用） */
+  steamSubscriptions: () =>
+    call<SteamSubscriptions>("steam_subscriptions", undefined, () =>
+      mockApi.steamSubscriptions(),
+    ),
+
+  /** 订阅 / 取消订阅一个工坊物品；`subscribe=false` 为取消订阅 */
+  steamSubscriptionSet: (id: string, subscribe: boolean) =>
+    call<void>("steam_subscription_set", { id, subscribe }, () =>
+      mockApi.steamSubscriptionSet(id, subscribe),
+    ),
+
+  /** 读取本地加速状态（不触发提权与系统改动） */
+  accelStatus: () =>
+    call<AccelStatus>("accel_status", undefined, () => mockApi.accelStatus()),
+
+  /** 开启本地加速：会弹出一次管理员授权，用于改写 hosts 与安装受信任根证书 */
+  accelStart: () =>
+    call<AccelStatus>("accel_start", undefined, () => mockApi.accelStart()),
+
+  /** 关闭本地加速：还原 hosts 与根证书并停止本机反向代理 */
+  accelStop: () =>
+    call<AccelStatus>("accel_stop", undefined, () => mockApi.accelStop()),
 
   settings: () =>
     call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),

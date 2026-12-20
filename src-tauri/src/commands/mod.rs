@@ -8,6 +8,7 @@
 //! `use super::*;` 引入——跨模块依赖只有几处（`scan_library`、`open_external`
 //! 之类），其余都还留在用到它的那个模块里。
 
+mod accel_cmds;
 mod apply;
 mod authors;
 mod bootstrap;
@@ -35,6 +36,7 @@ mod verify_cmds;
 mod vpk_cmds;
 mod workshop_cmds;
 
+pub(crate) use accel_cmds::*;
 pub(crate) use apply::*;
 pub(crate) use authors::*;
 pub(crate) use bootstrap::*;

@@ -114,6 +114,9 @@ impl Ctx {
             .timeout_global(Some(BUDGET))
             .http_status_as_error(false)
             .user_agent(crate::ua::USER_AGENT);
+        if let Some(tls) = crate::accel::ureq_tls_config() {
+            builder = builder.tls_config(tls);
+        }
         builder = match self.proxy.as_deref() {
             Some(url) => builder.proxy(Some(
                 ureq::Proxy::new(url).map_err(|e| format!("代理地址无效（{url}）：{e}"))?,

@@ -43,6 +43,7 @@ import { START_VIEW_OPTIONS } from "@/nav";
 import { VERIFY_ALWAYS, VERIFY_STEPS } from "@/verify-steps";
 import { SERVER_REGIONS } from "@/regions";
 import type {
+  AccelStatus,
   DeeplinkStatus,
   Library,
   MigrateOutcome,
@@ -246,6 +247,7 @@ const SECTIONS = [
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
   { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
+  { key: "accel", label: "加速", full: "本地加速（Steam 网页与工坊）" },
   { key: "netcheck", label: "连通", full: "网络测试（连通性）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
@@ -1499,6 +1501,60 @@ async function onSaveProxyAuthClear() {
   }
 }
 
+/* ---------- 本地加速 ---------- */
+
+const accel = ref<AccelStatus | null>(null);
+const accelBusy = ref(false);
+let accelTimer: number | null = null;
+
+const accelBadge = computed(() => {
+  if (accelBusy.value) return { text: accel.value?.running ? "关闭中" : "等待授权", cls: "" };
+  if (accel.value?.running) return { text: "运行中", cls: "ok" };
+  if (accel.value?.error) return { text: "未开启", cls: "bad" };
+  return { text: "未开启", cls: "" };
+});
+
+async function loadAccel() {
+  try {
+    accel.value = await api.accelStatus();
+  } catch {
+    // 状态查询失败不打断设置页，保留上一次的快照
+  }
+}
+
+async function onToggleAccel() {
+  if (accelBusy.value) return;
+  const wasRunning = accel.value?.running === true;
+  accelBusy.value = true;
+  try {
+    // 开启会弹一次管理员授权框，授权期间后端最多等 120 秒
+    accel.value = wasRunning ? await api.accelStop() : await api.accelStart();
+    toast.success(wasRunning ? "本地加速已关闭，hosts 与根证书已还原" : "本地加速已开启");
+  } catch (err) {
+    toast.error(toMessage(err));
+    await loadAccel();
+  } finally {
+    accelBusy.value = false;
+  }
+}
+
+// 只在设置页可见时轮询；运行中每 2.5 秒刷一次请求数，关闭时清掉定时器
+watch(
+  () => props.active,
+  (on) => {
+    if (accelTimer !== null) {
+      window.clearInterval(accelTimer);
+      accelTimer = null;
+    }
+    if (!on) return;
+    void loadAccel();
+    accelTimer = window.setInterval(() => {
+      if (accel.value?.running && !accelBusy.value) void loadAccel();
+    }, 2500);
+  },
+  { immediate: true },
+);
+
 /**
  * 跑一轮网络测试。
  *
@@ -1709,6 +1765,10 @@ onBeforeUnmount(() => {
   // 录制中切走页面会把键盘整个吞掉，务必摘掉监听
   stopRecordShortcut();
   stopNetStats();
+  if (accelTimer !== null) {
+    window.clearInterval(accelTimer);
+    accelTimer = null;
+  }
 });
 
 function argsOfGroup(group: LaunchGroup) {
@@ -2769,6 +2829,72 @@ async function onSyncToSteam() {
             <p class="note faint">
               中转地址不再单独设置：要用自己的 Key 直连 Steam，请在「访问模式」里切到「API 模式」。
             </p>
+          </div>
+        </div>
+
+        <!-- 本地加速 -->
+        <div data-sec="accel" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="power" :size="16" />
+              <h2>本地加速（Steam 网页与工坊）</h2>
+            </div>
+            <span class="status" :class="accelBadge.cls">{{ accelBadge.text }}</span>
+          </div>
+
+          <div class="field">
+            <label class="label">当前状态</label>
+            <div class="row">
+              <button
+                class="btn"
+                :class="{ 'btn-ghost': accel?.running }"
+                :disabled="accelBusy"
+                @click="onToggleAccel()"
+              >
+                {{
+                  accelBusy
+                    ? accel?.running
+                      ? "正在关闭…"
+                      : "等待管理员授权…"
+                    : accel?.running
+                      ? "关闭本地加速"
+                      : "开启本地加速"
+                }}
+              </button>
+              <button class="btn btn-ghost" :disabled="accelBusy" @click="loadAccel()">刷新状态</button>
+            </div>
+            <p v-if="accel?.running" class="note">
+              本机反向代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，已接管
+              {{ accel.domains.length }} 个域名；本次已转发 {{ accel.requests }} 个请求，失败
+              {{ accel.failures }} 个。
+            </p>
+            <p v-else-if="accelBusy" class="note">
+              请在系统弹出的管理员授权框里点「是」；授权后会自动改写 hosts、安装本地根证书并刷新
+              DNS 缓存。
+            </p>
+            <p v-if="accel?.error" class="note accel-err">{{ accel.error }}</p>
+          </div>
+
+          <div class="field">
+            <label class="label">工作方式</label>
+            <p class="note">
+              开启后在本机 443 端口运行反向代理，并把 Steam 社区、商店、工坊、Web API 与图片 CDN
+              的域名指到本机（hosts 区块 + 系统受信任根证书，需要管理员授权）。代理会先在本机完成
+              TLS 握手，再向真实服务器发起握手时不携带真实域名的 SNI、只凭加密后的 Host
+              头选择站点，因此不会在握手阶段被明文域名识别拦截；本程序的工坊解析、订阅管理与封面抓取会同时信任本地根证书，自动走同一条链路。
+            </p>
+            <p class="note faint">
+              只接管白名单内的域名，不改变其他应用的网络路由；关闭本地加速或退出 SafeRoom 时会自动还原
+              hosts 并移除根证书。若「网络代理」里填了地址，上游连接会经该代理转发，否则直连上游。
+            </p>
+            <p v-if="accel?.caFingerprint" class="note faint">
+              本地根证书 SHA-256 指纹：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="label">接管域名（{{ accel?.domains.length ?? 0 }}）</label>
+            <p class="note faint accel-domains">{{ (accel?.domains ?? []).join("、") }}</p>
           </div>
         </div>
 
@@ -6104,5 +6230,22 @@ html.no-motion .set-flash {
   box-shadow: inset 0 0 0 999px var(--accent-ring);
   outline: 2px solid var(--accent-line);
   outline-offset: 7px;
+}
+
+/* ---------- 本地加速 ---------- */
+
+.accel-err {
+  color: var(--danger-text);
+}
+
+.accel-fp {
+  word-break: break-all;
+  user-select: all;
+}
+
+.accel-domains {
+  line-height: 1.7;
+  word-break: break-all;
+  user-select: all;
 }
 </style>

@@ -2521,3 +2521,47 @@ export interface SteamPresence {
   /** 好友动态查询失败的原因；本地登录状态不受影响 */
   error: string | null;
 }
+
+/** 当前 Steam 账号在 L4D2 下订阅的一个工坊 MOD（`steam_subscriptions` 的一条） */
+export interface SteamSubscribedMod {
+  /** 工坊物品 id（纯数字字符串） */
+  id: string;
+  title: string;
+  previewUrl: string | null;
+  shortDescription: string | null;
+  /** 字节数 */
+  fileSize: number;
+  /** 订阅数 */
+  subscriptions: number;
+  /** 收藏数 */
+  favorited: number;
+  /** 秒级时间戳 */
+  timeCreated: number;
+  /** 秒级时间戳 */
+  timeUpdated: number;
+  banned: boolean;
+}
+
+/** `steam_subscriptions` 的返回：当前账号的 L4D2 订阅列表 */
+export interface SteamSubscriptions {
+  steamid: string;
+  items: SteamSubscribedMod[];
+  updatedAt: number;
+}
+
+/** 本地加速状态（`accel_status` / `accel_start` / `accel_stop` 的返回） */
+export interface AccelStatus {
+  running: boolean;
+  /** 本机反向代理监听端口（固定 443） */
+  port: number;
+  /** 接管到本机代理的域名白名单 */
+  domains: string[];
+  /** 本地根证书的 SHA-256 指纹（大写冒号分隔）；还没生成过时为 null */
+  caFingerprint: string | null;
+  /** 开启时间（毫秒时间戳） */
+  startedAt: number | null;
+  requests: number;
+  failures: number;
+  /** 上一次开启或关闭失败的原因；成功后为 null */
+  error: string | null;
+}

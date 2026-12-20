@@ -769,11 +769,14 @@ fn doh_agent() -> AppResult<ureq::Agent> {
 /// DoH / 归属地这类「打一枪就走」的请求共用的配置：
 /// 连接 3s、整体 4s，足够了；再久也只是把等待摊到界面上。
 fn probe_config() -> Config {
-    ureq::Agent::config_builder()
+    let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(Duration::from_secs(4)))
-        .user_agent(crate::ua::USER_AGENT)
-        .build()
+        .user_agent(crate::ua::USER_AGENT);
+    if let Some(tls) = crate::accel::ureq_tls_config() {
+        builder = builder.tls_config(tls);
+    }
+    builder.build()
 }
 
 fn resolve_via_doh(url: &str) -> Vec<Ipv4Addr> {
