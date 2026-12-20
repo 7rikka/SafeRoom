@@ -7,7 +7,7 @@
  *
  *   左边   品牌位：应用标记 + 名字 + 版本号；开了「显示帧率」时后面跟一枚帧率读数；
  *   中间   主导航（以前竖在侧栏里）：一条悬浮胶囊，图标 + 文字，选中项由滑块承载；
- *   右边   设置（纯图标）、当前库入口、明暗切换，最右是最小化 / 最大化 / 关闭，46px 一格，和 Windows 11 一致。
+ *   右边   设置（纯图标）、当前库入口、明暗切换，最右是最小化 / 最大化 / 关闭——都和工具按钮同尺寸（30×30）。
  *
  * 导航放中间用三栏 grid（1fr auto 1fr）：中栏永远落在窗口正中，左右两栏等宽。
  * 窗口很窄或字号放到特大时，容器查询会把导航文字收起来只留图标（title 里仍有名字和角标），
@@ -39,7 +39,7 @@ const emit = defineEmits<{
 
 const APP_VERSION = __APP_VERSION__;
 
-const { libraryMods, activeLibrary } = useLibrary();
+const { activeLibrary } = useLibrary();
 const { theme, setTheme } = useTheme();
 const { active: activeDownloads } = useDownloads();
 
@@ -54,10 +54,8 @@ const libraryHint = computed(() => {
 // 设置不进胶囊：它是右侧工具区里的一枚图标按钮（在当前库入口左边）。
 const NAV = NAV_ITEMS.filter((item) => item.key !== "settings");
 
-/** 角标：库是条目数、下载是队列里没跑完的任务数（和侧栏时代一致） */
-const total = computed(() => libraryMods.value.length);
+/** 角标：只给「下载」显示队列里没跑完的任务数（「MOD 库」的条目数不占角标位） */
 function badge(key: ViewKey): string {
-  if (key === "library") return total.value ? String(total.value) : "";
   if (key === "downloads") return activeDownloads.value.length ? String(activeDownloads.value.length) : "";
   return "";
 }
@@ -93,7 +91,7 @@ watch(
   () => void nextTick(measureThumb),
 );
 // 角标出现/消失/多一位数都会改导航项宽度，滑块要跟着重测
-watch([total, activeDownloads], () => void nextTick(measureThumb));
+watch(activeDownloads, () => void nextTick(measureThumb));
 // 导航自身尺寸变了（窗口缩放、容器查询收起文字、字体晚到）也重测一次
 let navRo: ResizeObserver | null = null;
 
@@ -259,14 +257,11 @@ function act(fn: (w: Window) => Promise<unknown>) {
   flex: none;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  /*
-   * 三栏都拉满 48px 高，内容各自在栏内居中（见 .tb-side / .tb-nav）。
-   * 不能在这里写 align-items: center：那样右侧栏只有内容高（36px），
-   * 窗口按钮跟着缩到 36px，顶边和底边会各空出一条白边，鼠标悬停的色块也铺不满。
-   */
+  /* 三栏都拉满 48px 高，内容各自在栏内居中（见 .tb-side / .tb-nav） */
   align-items: stretch;
   height: 48px;
-  padding: 0 0 0 12px;
+  /* 左右各留 12px：左边是应用图标的左边距，右边是关闭按钮的右边距，两者对齐 */
+  padding: 0 12px;
   /* 和页面同一份底色：留白下一整条是白的，雾璃下一整条是玻璃 */
   background: var(--sidebar-bg);
   /* 雾璃下是玻璃，留白下 --glass-blur 没定义，退化成 0 = 不起作用 */
@@ -514,15 +509,19 @@ function act(fn: (w: Window) => Promise<unknown>) {
 
 /* ---------- 窗口按钮 ---------- */
 
+/* 和「设置 / 明暗」那些工具按钮同尺寸（30×30、圆角 8），只是隔开 6px 自成一组 */
 .tb-actions {
   flex: none;
   display: flex;
-  align-self: stretch;
+  align-items: center;
+  gap: 2px;
   margin-left: 4px;
 }
 
 .wbtn {
-  width: 46px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
   display: grid;
   place-items: center;
   color: var(--text-2);

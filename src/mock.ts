@@ -31,6 +31,7 @@ import type {
   InstallResult,
   LaunchReport,
   SteamLaunchOptionsSync,
+  SteamPresence,
   Library,
   LibraryPayload,
   ListItem,
@@ -1021,6 +1022,35 @@ export const mockApi = {
       appVersion: "0.0.1-demo",
       platform: "browser",
       configPath: "%APPDATA%\\com.saferoom.app\\settings.json",
+    };
+  },
+
+  async steamPresence(): Promise<SteamPresence> {
+    await delay(160);
+    return {
+      running: true,
+      loggedIn: true,
+      account: { steamid: "76561198085723701", persona: "MitaKind", avatar: null },
+      apiReady: true,
+      friendsSource: "webapi",
+      friends: [
+        {
+          steamid: "76561198258169716",
+          name: "666",
+          avatar: null,
+          gameName: "Left 4 Dead 2",
+          serverIp: "203.0.113.9:27015",
+        },
+        {
+          steamid: "76561198000000001",
+          name: "Coach",
+          avatar: null,
+          gameName: "Left 4 Dead 2",
+          serverIp: null,
+        },
+      ],
+      updatedAt: Date.now(),
+      error: null,
     };
   },
 

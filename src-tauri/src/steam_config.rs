@@ -146,7 +146,7 @@ fn split_bom(bytes: &[u8]) -> (&[u8], &[u8]) {
 }
 
 #[cfg(windows)]
-fn steam_root() -> Option<PathBuf> {
+pub(crate) fn steam_root() -> Option<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
@@ -174,7 +174,7 @@ fn steam_root() -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn steam_root() -> Option<PathBuf> {
+pub(crate) fn steam_root() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     [format!("{home}/.steam/steam"), format!("{home}/.local/share/Steam")]
         .into_iter()
@@ -184,7 +184,7 @@ fn steam_root() -> Option<PathBuf> {
 
 /// 当前登录的账号（`ActiveProcess\ActiveUser` 就是 userdata 目录名）。
 #[cfg(windows)]
-fn registry_active_user() -> Option<String> {
+pub(crate) fn registry_active_user() -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
@@ -196,7 +196,7 @@ fn registry_active_user() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn registry_active_user() -> Option<String> {
+pub(crate) fn registry_active_user() -> Option<String> {
     None
 }
 
@@ -231,7 +231,7 @@ fn active_account(root: &Path) -> Option<String> {
 /// 查不到（tasklist 被拦、系统没有这个命令）时返回 `false`：这里只是防手滑，
 /// 不该因为探测失败把同步整条路堵死——真写坏了还有备份。
 #[cfg(windows)]
-fn steam_running() -> bool {
+pub(crate) fn steam_running() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let out = std::process::Command::new("tasklist")
@@ -247,7 +247,7 @@ fn steam_running() -> bool {
 }
 
 #[cfg(not(windows))]
-fn steam_running() -> bool {
+pub(crate) fn steam_running() -> bool {
     // 非 Windows 没有 tasklist，保守当作没在跑
     false
 }

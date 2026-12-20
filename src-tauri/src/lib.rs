@@ -45,6 +45,8 @@ mod single_instance;
 mod spray;
 mod state;
 mod steam_config;
+mod steam_friends;
+mod steam_local;
 mod thumbs;
 mod tray;
 mod window_state;
@@ -746,6 +748,7 @@ pub fn run_with(initial: Option<String>) {
             commands::keep_old_version_on_update_set,
             commands::fps_meter_set,
             commands::page_motion_set,
+            commands::steam_presence,
             commands::app_info,
         ])
         .run(context)

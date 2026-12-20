@@ -2485,3 +2485,39 @@ export interface CharacterRefContext {
   lineEnd: number;
   note: string | null;
 }
+
+/* ---------------- 首页 Steam 卡片 ---------------- */
+
+/** 本机当前登录的 Steam 账号 */
+export interface SteamAccount {
+  steamid: string;
+  persona: string;
+  /** 本地头像缓存转成的 data URL；没有缓存时为 null */
+  avatar: string | null;
+}
+
+/** 正在玩 L4D2 的好友 */
+export interface SteamPlayingFriend {
+  steamid: string;
+  name: string;
+  avatar: string | null;
+  /** `gameextrainfo`，例如 `Left 4 Dead 2` */
+  gameName: string | null;
+  /** 好友所在服务器（`ip:端口`）；对方未公开时为 null */
+  serverIp: string | null;
+}
+
+/** `steam_presence` 的返回：本机登录状态 + 好友动态 */
+export interface SteamPresence {
+  running: boolean;
+  loggedIn: boolean;
+  account: SteamAccount | null;
+  /** 当前请求模式配了 Web API Key；配了走 Web API，没配走本机 Steam 客户端 */
+  apiReady: boolean;
+  /** 好友数据来源：local = 本机 Steam 客户端（免 Key），webapi = 带 Key 请求，null = 没取到 */
+  friendsSource: "local" | "webapi" | null;
+  friends: SteamPlayingFriend[];
+  updatedAt: number;
+  /** 好友动态查询失败的原因；本地登录状态不受影响 */
+  error: string | null;
+}

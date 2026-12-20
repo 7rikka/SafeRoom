@@ -98,6 +98,7 @@ import type {
   CharacterCatalog,
   CharacterPage,
   CharacterRefContext,
+  SteamPresence,
 } from "./types";
 
 /**
@@ -738,6 +739,10 @@ export async function onQuitConfirm(
 
 export const api = {
   bootstrap: () => call<Bootstrap>("bootstrap", undefined, mockApi.bootstrap),
+
+  /** 首页 Steam 卡片：本机登录状态 + 正在玩 L4D2 的好友 */
+  steamPresence: () =>
+    call<SteamPresence>("steam_presence", undefined, () => mockApi.steamPresence()),
 
   settings: () =>
     call<Settings>("settings_get", undefined, async () => (await mockApi.bootstrap()).settings),

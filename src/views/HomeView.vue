@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from "vue";
 import Icon from "@/components/Icon.vue";
+import SteamPanel from "@/components/SteamPanel.vue";
 import { useLibrary } from "@/composables/useLibrary";
 import { useUpdate } from "@/composables/useUpdate";
 import type { SettingsAnchor } from "@/types";
@@ -177,8 +178,11 @@ const updateNote = computed(() => {
       </div>
     </header>
 
-    <!-- 游戏状态 -->
-    <div class="hero card">
+    <!-- 顶部：左边 3/4 是游戏状态 + 版本卡，右边 1/4 是 Steam 状态卡 -->
+    <div class="top-row">
+      <div class="top-left">
+      <!-- 游戏状态 -->
+      <div class="hero card">
       <div class="hero-main">
         <span class="eyebrow">游戏状态</span>
         <h2 class="hero-title">
@@ -289,7 +293,11 @@ const updateNote = computed(() => {
           </button>
         </div>
       </div>
-    </section>
+      </section>
+      </div>
+
+      <SteamPanel @goto-settings="emit('goto', 'settings', 'steam-key')" />
+    </div>
 
     <!-- 库管理 -->
     <section class="block">
@@ -417,6 +425,26 @@ const updateNote = computed(() => {
 .head-actions {
   display: flex;
   gap: 8px;
+}
+
+/* ---------- 顶部 3:1 分栏 ---------- */
+
+/* 游戏状态 + 版本占 3/4，右侧 Steam 卡占 1/4；grid 拉伸让右卡与左两张加起来同高 */
+.top-row {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(250px, 1fr);
+  gap: 18px;
+  align-items: stretch;
+  margin-bottom: 20px;
+}
+
+.top-left {
+  min-width: 0;
+}
+
+/* 版本是左列最后一块，底边距交给 .top-row，别叠出两道空隙 */
+.top-left > .block:last-child {
+  margin-bottom: 0;
 }
 
 /* ---------- 游戏状态 ---------- */
@@ -887,9 +915,15 @@ const updateNote = computed(() => {
   }
 }
 
-/* 两列最窄要 260 + 340 + gap ≈ 620 内容宽，折算到视口约 1160（侧栏 240 + 内边距）；
-   原来写 1080，1080~1160 这一段两列塞不下，右侧统计卡会顶出窗口外 */
-@media (max-width: 1160px) {
+/* 顶部 3:1 在 1100 以下并回单列；Steam 卡跟到版本下面、库列表上面 */
+@media (max-width: 1100px) {
+  .top-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* 单列后 hero 自己的两列：260 + 340 + gap 18 + padding 36 ≈ 654 内容宽，折算视口约 720 */
+@media (max-width: 720px) {
   .hero {
     grid-template-columns: 1fr;
   }
