@@ -710,9 +710,9 @@ onBeforeUnmount(() => {
 }
 
 .sp-ava.lg {
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
+  width: 64px;
+  height: 64px;
+  border-radius: 14px;
 }
 
 .sp-ava.ph {
@@ -724,7 +724,7 @@ onBeforeUnmount(() => {
 }
 
 .sp-ava.ph.lg {
-  font-size: 18px;
+  font-size: 24px;
 }
 
 .sp-sub {
