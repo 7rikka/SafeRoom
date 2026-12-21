@@ -188,6 +188,10 @@ pub async fn start(state: &AppState) -> AppResult<AccelStatus> {
             rules::DOMAINS.len()
         ),
     );
+    // 下载出口跟随网络出口时，运行中的下载线程要靠这份快照才知道该经本地加速
+    if let Ok(settings) = state.settings() {
+        crate::egress::sync(&settings);
+    }
     Ok(status(state))
 }
 
@@ -203,6 +207,9 @@ pub async fn stop(state: &AppState) -> AppResult<AccelStatus> {
             join.abort();
         }
         crate::logs::info("accel", "本地加速已关闭");
+    }
+    if let Ok(settings) = state.settings() {
+        crate::egress::sync(&settings);
     }
     set_error(None);
     Ok(status(state))

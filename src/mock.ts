@@ -33,6 +33,7 @@ import type {
   SteamLaunchOptionsSync,
   AccelStatus,
   ProxyMode,
+  DownloadEgress,
   SteamPresence,
   SteamSubscribedMod,
   SteamSubscriptions,
@@ -476,6 +477,7 @@ let settings: Settings = {
   verifyDownloads: true,
   downloadViaProxy: true,
   downloadCdnOptimize: false,
+  downloadEgress: "follow",
   downloadCdnIp: null,
   meteredGuard: false,
   notifications: true,
@@ -876,10 +878,10 @@ function tickDemo(): void {
       task.message = `开始下载（${DEMO_THREADS} 线程）…`;
       task.bytesTotal = 48_700_000;
       task.threads = DEMO_THREADS;
-      // 预览里没有系统代理可探测，就按「填了代理且开关打开」推断
-      task.proxy = settings.downloadViaProxy ? settings.proxy : null;
-      task.cdnIp =
-        settings.downloadCdnOptimize && !settings.downloadViaProxy ? "203.0.113.10" : null;
+      // 预览里没有系统代理可探测，就按下载出口与全局出口推断
+      const follow = (settings.downloadEgress ?? "follow") === "follow";
+      task.proxy = follow && settings.proxyMode === "http" ? settings.proxy : null;
+      task.cdnIp = settings.downloadEgress === "cdn" ? "203.0.113.10" : null;
       task.cdnGeo = task.cdnIp ? "日本" : null;
       const len = Math.ceil(task.bytesTotal / DEMO_THREADS);
       task.chunks = Array.from({ length: DEMO_THREADS }, (_, i) => ({
@@ -3038,9 +3040,20 @@ export const mockApi = {
   },
 
   async setDownloadProxy(enabled: boolean): Promise<boolean> {
+    return (await mockApi.setDownloadEgress(enabled ? "follow" : "direct")) === "follow";
+  },
+
+  async setDownloadEgress(mode: DownloadEgress): Promise<DownloadEgress> {
     await delay(80);
-    settings = { ...settings, downloadViaProxy: enabled };
-    return enabled;
+    const next: DownloadEgress =
+      mode === "follow" || mode === "direct" || mode === "cdn" ? mode : "follow";
+    settings = {
+      ...settings,
+      downloadEgress: next,
+      downloadViaProxy: next === "follow",
+      downloadCdnOptimize: next === "cdn",
+    };
+    return next;
   },
 
   /* ---------- 网络统计 / 节流模式 ---------- */
@@ -3083,15 +3096,15 @@ export const mockApi = {
   /* ---------- CDN 节点优选（预览里给一份假测速结果） ---------- */
 
   async setCdnOptimize(enabled: boolean): Promise<boolean> {
-    await delay(80);
-    settings = { ...settings, downloadCdnOptimize: enabled };
+    await mockApi.setDownloadEgress(enabled ? "cdn" : "follow");
     return enabled;
   },
 
   async cdnStatus(): Promise<CdnStatus> {
+    const isCdn = settings.downloadEgress === "cdn";
     return {
-      enabled: settings.downloadCdnOptimize,
-      effective: settings.downloadCdnOptimize && !settings.downloadViaProxy,
+      enabled: isCdn,
+      effective: isCdn,
       customIp: settings.downloadCdnIp,
       host: "cdn.steamusercontent.com",
       best: cdnNodes[0] ?? null,
@@ -3298,7 +3311,7 @@ export const mockApi = {
    */
   async netCheck(): Promise<NetCheckReport> {
     await delay(900);
-    const optimize = settings.downloadCdnOptimize;
+    const optimize = settings.downloadEgress === "cdn";
     const items: NetCheckItem[] = [
       {
         id: "steam-api",
@@ -3362,9 +3375,11 @@ export const mockApi = {
       },
     ];
     const count = (states: string[]) => items.filter((i) => states.includes(i.state)).length;
+    const follow = settings.downloadEgress === "follow";
+    const viaProxy = follow && settings.proxyMode === "http";
     return {
-      egress: settings.downloadViaProxy ? "代理 127.0.0.1:7890" : "直连",
-      proxy: settings.downloadViaProxy ? "127.0.0.1:7890" : null,
+      egress: viaProxy ? "代理 127.0.0.1:7890" : "直连",
+      proxy: viaProxy ? "127.0.0.1:7890" : null,
       accel: settings.proxyMode === "accel",
       items,
       passed: count(["ok", "slow", "warn"]),

@@ -382,6 +382,9 @@ export type CoverFitSlot = keyof CoverFit;
 /** 网络出口三选一：无代理直连 / 手填 HTTP 代理 / 本地加速 */
 export type ProxyMode = "none" | "http" | "accel";
 
+/** 下载出口：跟随网络出口 / 直连 / IP 优选（只作用于 MOD 文件下载链路） */
+export type DownloadEgress = "follow" | "direct" | "cdn";
+
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
@@ -399,10 +402,12 @@ export interface Settings {
   maxConcurrentDownloads: number;
   /** 下载完成后校验 VPK 结构与 CRC32 */
   verifyDownloads: boolean;
-  /** 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理） */
+  /** 旧版「下载时使用代理」开关，仅用于兼容旧配置（= downloadEgress 为 follow） */
   downloadViaProxy: boolean;
-  /** Steam CDN 节点优选：自动解析候选节点、本机测速，挑最快的连（只在不走代理时生效） */
+  /** 旧版「CDN 节点优选」开关，仅用于兼容旧配置（= downloadEgress 为 cdn） */
   downloadCdnOptimize: boolean;
+  /** 下载出口：follow 跟随网络出口 / direct 直连 / cdn IP 优选 */
+  downloadEgress: DownloadEgress;
   /** 手动指定的 CDN 节点；null = 自动测速选优 */
   downloadCdnIp: string | null;
   /** 节流模式：当前网络按流量计费时，开始下载前先弹窗确认 */

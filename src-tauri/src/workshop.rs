@@ -3447,17 +3447,35 @@ fn download_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     download_agent_at(proxy, None)
 }
 
+/// 当前出口是否允许下载数据面套本地加速代理：只看全局快照（`egress`），
+/// 出口被选成「直连」或「IP 优选」时必须返回 `false`，否则钉 IP / 直连会失效。
+fn data_accel_allowed() -> bool {
+    crate::egress::get().map(|e| e.accel).unwrap_or(true)
+}
+
+/// 旧入口：允许本地加速接管（给封面抓取、测试等不需要区分下载出口的调用用）。
+fn download_agent_at(
+    proxy: Option<&str>,
+    target: Option<&crate::cdn_ip::CdnTarget>,
+) -> AppResult<ureq::Agent> {
+    download_agent_for(proxy, target, true)
+}
+
 /// 同 [`download_agent`]，但可以把 `cdn.steamusercontent.com` 钉到某个 IP。
 ///
 /// 只钉「连哪个地址」，TLS 的 SNI 仍然取 URL 里的域名（ureq 从 URL 拿 ServerName），
 /// 所以证书校验照旧。`target` 只在没有代理时才生效：配了代理时 resolver 收到的
 /// netloc 是代理主机，钉 CDN 的 IP 根本轮不到。
-pub(crate) fn download_agent_at(
+///
+/// `allow_accel` 由调用方按当前下载出口决定：`direct` / `cdn` 两档要能真正绕开
+/// 本地加速代理（否则 `cdn` 的钉 IP 会被代理截走）；`follow` 且加速在运行时才套。
+pub(crate) fn download_agent_for(
     proxy: Option<&str>,
     target: Option<&crate::cdn_ip::CdnTarget>,
+    allow_accel: bool,
 ) -> AppResult<ureq::Agent> {
-    let accel = crate::accel::ureq_accel();
-    // 加速开启时请求统一进本机加速代理，钉 IP 不再单独生效（代理自己决定上游出口）
+    let accel = if allow_accel { crate::accel::ureq_accel() } else { None };
+    // 加速接管时请求统一进本机加速代理，钉 IP 不再单独生效（代理自己决定上游出口）
     let pinned = target.filter(|_| proxy.is_none() && accel.is_none());
     // 钉了 IP 就不需要 DNS 那 12s 的容错窗口：连接失败会立刻换下一个节点，
     // 慢吞吞地等只会把「这个节点不行」的结论拖后。
@@ -3499,12 +3517,13 @@ pub(crate) fn download_agent_at(
     }
 }
 
-/// CDN 下载实际使用的代理地址；`None` 表示直连。
+/// CDN 下载实际使用的代理地址；`None` 表示不走 HTTP 代理。
 ///
-/// 和「工坊解析」用的代理分开控制：关掉 `download_via_proxy` 时连系统代理都不套，
-/// 否则用户以为关了、流量其实还在走代理。
+/// 只有下载出口为「跟随网络出口」且全局是 HTTP 代理模式、代理有效时才返回地址；
+/// 「直连」「IP 优选」两档明确不套代理。本地加速不在这个函数里体现（由
+/// [`download_agent_for`] 的 `allow_accel` 决定）。
 pub fn download_proxy(settings: &Settings) -> Option<String> {
-    if !settings.download_via_proxy {
+    if settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_FOLLOW {
         return None;
     }
     // 解析失败当作直连：真正的错误会在解析直链那一步以更清楚的文案报出来
@@ -3604,7 +3623,7 @@ fn probe_with_failover(
                 break;
             };
             let ip = target.ip.to_string();
-            let agent = match download_agent_at(proxy, Some(&target)) {
+            let agent = match download_agent_for(proxy, Some(&target), data_accel_allowed()) {
                 Ok(agent) => agent,
                 Err(err) => {
                     crate::logs::warn("download", format!("CDN 节点 {ip} 建连失败：{err}"));
@@ -3628,7 +3647,7 @@ fn probe_with_failover(
         }
         crate::logs::warn("download", "优选节点全部探测失败，本轮退回系统 DNS");
     }
-    let agent = download_agent(proxy)?;
+    let agent = download_agent_for(proxy, None, data_accel_allowed())?;
     let remote = probe_remote(&agent, url)?;
     Ok((agent, remote, None))
 }
@@ -3661,7 +3680,7 @@ fn prefetch_best(
     }
     let mut best: Option<(usize, String, u64, Vec<u8>)> = None;
     for (idx, target) in pool.candidates(2) {
-        let Ok(agent) = download_agent_at(proxy, Some(&target)) else {
+        let Ok(agent) = download_agent_for(proxy, Some(&target), data_accel_allowed()) else {
             continue;
         };
         let started = Instant::now();
@@ -3856,7 +3875,7 @@ fn fetch_stream(
                 }
                 node = pool.current();
                 match node.as_ref() {
-                    Some((_, target)) => match download_agent_at(proxy, Some(target)) {
+                    Some((_, target)) => match download_agent_for(proxy, Some(target), data_accel_allowed()) {
                         Ok(agent) => {
                             crate::logs::net(
                                 "download",
@@ -3877,7 +3896,7 @@ fn fetch_stream(
                     None => {
                         // 池子空了：退回系统 DNS，至少让这一轮下载有始有终
                         crate::logs::warn("download", "优选节点全部失效，改用系统 DNS 继续");
-                        rebuilt = Some(download_agent(proxy)?);
+                        rebuilt = Some(download_agent_for(proxy, None, data_accel_allowed())?);
                     }
                 }
             }
@@ -4213,9 +4232,10 @@ fn fetch_queue(
             // 每条线程自己钉一个节点：同一个 IP 上的多条连接共享同一段线路质量，
             // 谁断了只标死它手上那个，别的线程继续跑
             let mut node = pool.as_ref().and_then(|p| p.current());
-            let mut agent = match download_agent_at(
+            let mut agent = match download_agent_for(
                 proxy_ref.as_deref(),
                 node.as_ref().map(|(_, target)| target),
+                egress.accel,
             ) {
                 Ok(agent) => agent,
                 Err(err) => {
@@ -4244,9 +4264,10 @@ fn fetch_queue(
                             None
                         };
                         let next_node = next_pool.as_ref().and_then(|p| p.current());
-                        if let Ok(next_agent) = download_agent_at(
+                        if let Ok(next_agent) = download_agent_for(
                             now.proxy.as_deref(),
                             next_node.as_ref().map(|(_, target)| target),
+                            now.accel,
                         ) {
                             if swapped.fetch_add(1, Ordering::Relaxed) == 0 {
                                 // 这一行就是「真的重连了」的证据：agent 是新的，
@@ -4275,9 +4296,10 @@ fn fetch_queue(
                 if egress.cdn && pool.is_none() {
                     if let Some(fresh) = crate::cdn_ip::current_pool() {
                         let fresh_node = fresh.current();
-                        if let Ok(next_agent) = download_agent_at(
+                        if let Ok(next_agent) = download_agent_for(
                             proxy_ref.as_deref(),
                             fresh_node.as_ref().map(|(_, target)| target),
+                            egress.accel,
                         ) {
                             pool = Some(fresh);
                             node = fresh_node;
@@ -4353,10 +4375,20 @@ fn fetch_queue(
                                 node = pool.as_ref().and_then(|p| p.current());
                                 let next = match node.as_ref() {
                                     Some((_, target)) => {
-                                        download_agent_at(proxy_ref.as_deref(), Some(target)).ok()
+                                        download_agent_for(
+                                            proxy_ref.as_deref(),
+                                            Some(target),
+                                            egress.accel,
+                                        )
+                                        .ok()
                                     }
                                     // 池子空了：退回系统 DNS，别让这一轮卡死
-                                    None => download_agent(proxy_ref.as_deref()).ok(),
+                                    None => download_agent_for(
+                                        proxy_ref.as_deref(),
+                                        None,
+                                        egress.accel,
+                                    )
+                                    .ok(),
                                 };
                                 if let Some(next_agent) = next {
                                     agent = next_agent;
@@ -4476,6 +4508,7 @@ fn fetch_segmented(
         let pool = pool.clone();
         let proxy_ref = initial.proxy.clone();
         let pin = initial.cdn;
+        let allow_accel = initial.accel;
 
         handles.push(std::thread::spawn(move || {
             let pool = if pin {
@@ -4484,9 +4517,10 @@ fn fetch_segmented(
                 None
             };
             let mut node = pool.as_ref().and_then(|p| p.current());
-            let mut agent = match download_agent_at(
+            let mut agent = match download_agent_for(
                 proxy_ref.as_deref(),
                 node.as_ref().map(|(_, target)| target),
+                allow_accel,
             ) {
                 Ok(agent) => agent,
                 Err(err) => {
@@ -4546,9 +4580,11 @@ fn fetch_segmented(
                             node = pool.as_ref().and_then(|p| p.current());
                             let next = match node.as_ref() {
                                 Some((_, target)) => {
-                                    download_agent_at(proxy_ref.as_deref(), Some(target)).ok()
+                                    download_agent_for(proxy_ref.as_deref(), Some(target), allow_accel)
+                                        .ok()
                                 }
-                                None => download_agent(proxy_ref.as_deref()).ok(),
+                                None => download_agent_for(proxy_ref.as_deref(), None, allow_accel)
+                                    .ok(),
                             };
                             if let Some(next_agent) = next {
                                 agent = next_agent;
@@ -5582,14 +5618,17 @@ pub fn download(
     let proxy_url = download_proxy(settings);
     // 开关开着、没走代理才拿得到池；否则这里就是 None，和加功能前完全一样
     let pool = crate::cdn_ip::pool(settings);
+    let egress_now = crate::egress::get_or(settings);
     crate::logs::net(
         "download",
         format!(
             "下载链路：{}{}",
-            proxy_url
-                .as_deref()
-                .map(|p| format!("经代理 {}", mask_proxy(p)))
-                .unwrap_or_else(|| "直连（不走代理）".to_string()),
+            match egress_now.proxy.as_deref() {
+                Some(p) => format!("经代理 {}", mask_proxy(p)),
+                None if egress_now.accel => "本地加速（跟随网络出口）".to_string(),
+                None if egress_now.cdn => "IP 优选（直连并钉最快节点）".to_string(),
+                None => "直连（不走代理）".to_string(),
+            },
             pool.as_ref()
                 .map(|p| format!("，CDN 节点池 {} 个（第 {} 轮）", p.len(), p.generation()))
                 .unwrap_or_default()
@@ -6298,15 +6337,14 @@ mod tests {
         // 中途用户把出口拨到优选，快照必须跟着说「优选」——早先这里与 seeded 做了与运算，
         // 于是整轮都报 false，界面只能写「直连」。
         let mut settings = crate::settings::Settings {
-            download_via_proxy: false,
-            download_cdn_optimize: true,
+            download_egress: crate::settings::DOWNLOAD_EGRESS_CDN.to_string(),
             ..Default::default()
         };
         crate::egress::sync(&settings);
         assert_eq!(live_egress(&None, false), (None, true));
 
         // 反向同理：切回直连后不能还挂着优选
-        settings.download_cdn_optimize = false;
+        settings.set_download_egress(crate::settings::DOWNLOAD_EGRESS_DIRECT);
         crate::egress::sync(&settings);
         assert_eq!(live_egress(&None, true), (None, false));
     }
@@ -7434,8 +7472,7 @@ mod tests {
         // 直连 / 代理出口会把 pool 置空（那两档压根不该钉节点）。
         // 所以这里必须显式把出口配成优选，否则根本没机会换节点。
         let settings = Settings {
-            download_cdn_optimize: true,
-            download_via_proxy: false,
+            download_egress: crate::settings::DOWNLOAD_EGRESS_CDN.to_string(),
             ..Default::default()
         };
         crate::egress::sync(&settings);

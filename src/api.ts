@@ -71,6 +71,7 @@ import type {
   ServerBlockRule,
   Settings,
   ProxyMode,
+  DownloadEgress,
   PhonemeId,
   SoundCacheAnalysis,
   SoundCacheDialogue,
@@ -2084,17 +2085,14 @@ export const api = {
     ),
 
   /**
-   * 下载出口三选一：直连 / 代理 / IP 优选。
+   * 下载出口三选一：跟随网络出口 / 直连 / IP 优选（只作用于 MOD 文件下载）。
    *
-   * 一次命令写两个开关，避免「先关代理再开优选」中间那一瞬按错配置连出去；
    * 正在下载的任务下一块就换出口，不用暂停再开始。
    */
-  setDownloadEgress: (mode: "direct" | "proxy" | "cdn") =>
+  setDownloadEgress: (mode: DownloadEgress) =>
     call<string>("download_egress_set", { mode }, async () => {
-      // 浏览器预览：按三档语义同步两个开关，预览里也看不出差别
-      await mockApi.setDownloadProxy(mode === "proxy");
-      await mockApi.setCdnOptimize(mode === "cdn");
-      return mode;
+      // 浏览器预览：同步三档字段，预览里也看不出差别
+      return mockApi.setDownloadEgress(mode);
     }),
 
   /* ---------- CDN 节点优选 ---------- */

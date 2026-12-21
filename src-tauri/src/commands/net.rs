@@ -2,42 +2,64 @@
 
 use super::prelude::*;
 
-/// 下载 MOD 本身是否走 HTTP 代理（关掉 = CDN 直连；本地加速模式下所有请求仍经本机加速）。
+/// 旧版「下载 MOD 本身是否走 HTTP 代理」开关：打开 = 跟随网络出口，关闭 = 直连。
 ///
-/// 只影响拉文件那一段：解析直链、读物品信息仍然按「网络代理」里那份配置走。
-///
-/// 排队中 / 已暂停的任务还没连网，顺手把卡片上的出口标记改成新值——用户在这一页
-/// 拨开关，看到的就是「接下来会怎么走」；真正发请求仍然等轮到它们时再读一次设置。
+/// 只影响拉文件那一段：解析直链、读物品信息、工坊页始终只看「网络出口」。
+/// 新界面不再直接调它，保留给旧前端 / 深链兼容。
 #[tauri::command]
 pub fn download_proxy_set(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> AppResult<bool> {
-    let settings = state.mutate_settings(|s| s.download_via_proxy = enabled)?;
+    let target = if enabled {
+        DOWNLOAD_EGRESS_FOLLOW
+    } else {
+        DOWNLOAD_EGRESS_DIRECT
+    };
+    let settings = state.mutate_settings(|s| {
+        s.set_download_egress(target);
+    })?;
     logs::cmd(
         "settings",
         if enabled {
-            "下载将使用代理"
+            "下载出口：跟随网络出口"
         } else {
-            "下载改为直连（不走代理）"
+            "下载出口：直连"
         },
     );
-    let egress = crate::egress::of(&settings);
-    for task in state
-        .downloads
-        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
-    {
-        downloads::emit_task(&app, &task);
-    }
+    sync_download_egress_side_effects(&app, &settings, false);
     Ok(enabled)
 }
 
-/// 下载出口三选一：直连 / 代理 / IP 优选。
+/// 切换下载出口后，CDN 优选池的建/清与排队任务徽标同步。
+fn sync_download_egress_side_effects(app: &AppHandle, settings: &Settings, optimize: bool) {
+    // 优选要先把池子建起来（缓存为空就顺手测一轮），否则线程切过去也没有节点可用；
+    // 离开优选就把池清掉，免得还拿着旧节点
+    if optimize {
+        crate::cdn_ip::pool(settings);
+        crate::cdn_ip::start_if_stale(app);
+    } else {
+        crate::cdn_ip::drop_pool();
+    }
+    let egress = crate::egress::of(settings);
+    if let Some(state) = app.try_state::<AppState>() {
+        for task in state
+            .downloads
+            .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
+        {
+            downloads::emit_task(app, &task);
+        }
+    }
+}
+
+/// 下载出口三档：跟随网络出口 / 直连 / IP 优选。
 ///
-/// 以前是两个独立开关（「下载时使用代理」+「CDN 节点优选」），互斥关系只写在说明
-/// 文字里，界面上能同时打开——于是「我明明开了优选」和「怎么还在走代理」轮流出现。
-/// 三档一次只有一个成立：这里一次写两个字段，不会停在中间态。
+/// 下载文件（`cdn.steamusercontent.com`）走哪条路，只作用于拉 MOD 文件这一段；
+/// 解析直链、工坊页、列表、更新仍然只看全局「网络出口」。三档一次只有一个成立：
+/// - `follow`：跟随网络出口（HTTP 代理 → 同一代理，本地加速 → 本地加速，无代理 → 直连）
+/// - `direct`：直连，不走代理也不用本地加速
+/// - `cdn`：IP 优选，直连并把 CDN 域名钉到测速最快的节点（会绕过本地加速）
 ///
 /// 正在下载的任务也会换：下载线程每取一块前看一眼全局出口（见 `egress` 模块），
 /// 变了就重建连接，不用整轮重来，也不用用户手动暂停再开始。
@@ -47,83 +69,67 @@ pub fn download_egress_set(
     state: State<'_, AppState>,
     mode: String,
 ) -> AppResult<String> {
-    let (via_proxy, optimize) = match mode.as_str() {
-        "direct" => (false, false),
-        "proxy" => (true, false),
-        "cdn" => (false, true),
-        other => {
-            return Err(AppError::other(format!("未知的下载出口：{other}")));
-        }
+    let mode = mode.trim().to_ascii_lowercase();
+    // 兼容旧值："proxy" 是以前「下载走代理」那档，现在对应跟随网络出口
+    let canonical = if mode == "proxy" {
+        DOWNLOAD_EGRESS_FOLLOW
+    } else {
+        mode.as_str()
     };
+    if ![
+        DOWNLOAD_EGRESS_FOLLOW,
+        DOWNLOAD_EGRESS_DIRECT,
+        DOWNLOAD_EGRESS_CDN,
+    ]
+    .contains(&canonical)
+    {
+        return Err(AppError::other(format!("未知的下载出口：{mode}")));
+    }
     let settings = state.mutate_settings(|s| {
-        s.download_via_proxy = via_proxy;
-        s.download_cdn_optimize = optimize;
+        s.set_download_egress(canonical);
     })?;
+    let optimize = canonical == DOWNLOAD_EGRESS_CDN;
     logs::cmd(
         "settings",
-        match mode.as_str() {
-            "proxy" => "下载出口：代理",
-            "cdn" => "下载出口：IP 优选",
+        match canonical {
+            DOWNLOAD_EGRESS_FOLLOW => "下载出口：跟随网络出口",
+            DOWNLOAD_EGRESS_CDN => "下载出口：IP 优选",
             _ => "下载出口：直连",
         },
     );
-    // 优选要先把池子建起来（缓存为空就顺手测一轮），否则线程切过去也没有节点可用；
-    // 离开优选就把池清掉，免得还拿着旧节点
-    if optimize {
-        crate::cdn_ip::pool(&settings);
-        crate::cdn_ip::start_if_stale(&app);
-    } else {
-        crate::cdn_ip::drop_pool();
-    }
-    // 排队 / 暂停的任务还没连网：先把卡片上的徽标改成新出口
-    let egress = crate::egress::of(&settings);
-    for task in state
-        .downloads
-        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
-    {
-        downloads::emit_task(&app, &task);
-    }
-    Ok(mode)
+    sync_download_egress_side_effects(&app, &settings, optimize);
+    Ok(canonical.to_string())
 }
 
 // ---------------------------------------------------------------------------
 // CDN 节点优选
 // ---------------------------------------------------------------------------
 
-/// 打开 / 关闭 CDN 节点优选。
-///
-/// 打开时缓存为空或过期就顺手发起一轮测速；关掉只清池，缓存文件留着，
-/// 下次打开不用重新测。真正生效还要求下载不走代理——代理模式下 resolver
-/// 看到的是代理主机，钉 CDN 的 IP 没有意义。
+/// 旧版「打开 / 关闭 CDN 节点优选」开关：打开 = 下载出口切到 IP 优选，
+/// 关闭 = 回到跟随网络出口。新界面走 `download_egress_set`，这里保留兼容。
 #[tauri::command]
 pub fn cdn_optimize_set(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> AppResult<bool> {
-    state.mutate_settings(|s| s.download_cdn_optimize = enabled)?;
+    let target = if enabled {
+        DOWNLOAD_EGRESS_CDN
+    } else {
+        DOWNLOAD_EGRESS_FOLLOW
+    };
+    let settings = state.mutate_settings(|s| {
+        s.set_download_egress(target);
+    })?;
     logs::cmd(
         "settings",
         if enabled {
-            "已开启 CDN 节点优选"
+            "下载出口：IP 优选"
         } else {
-            "已关闭 CDN 节点优选，下载按系统 DNS"
+            "下载出口：跟随网络出口"
         },
     );
-    if enabled {
-        crate::cdn_ip::start_if_stale(&app);
-    } else {
-        crate::cdn_ip::drop_pool();
-    }
-    // 关掉优选后排队任务的「节点」徽标已经不作数了：清掉，让卡片落回直连 / 代理
-    let settings = state.settings()?;
-    let egress = crate::egress::of(&settings);
-    for task in state
-        .downloads
-        .refresh_pending_egress(egress.proxy.as_deref(), egress.cdn)
-    {
-        downloads::emit_task(&app, &task);
-    }
+    sync_download_egress_side_effects(&app, &settings, enabled);
     Ok(enabled)
 }
 

@@ -659,9 +659,9 @@ fn candidate_ips(settings: &Settings, cache: &CdnCache) -> Vec<Ipv4Addr> {
 }
 
 /// 拿本轮下载要用的池。返回 `None` 表示「按系统 DNS 走」：
-/// 开关关着、下载走代理（resolver 看到的是代理主机，钉 IP 没意义）、或者池是空的。
+/// 下载出口不是「IP 优选」、或者池是空的。
 pub fn pool(settings: &Settings) -> Option<Arc<IpPool>> {
-    if !settings.download_cdn_optimize || settings.download_via_proxy {
+    if settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_CDN {
         return None;
     }
     let mut guard = hub().lock().ok()?;
@@ -726,9 +726,10 @@ pub fn status(settings: &Settings) -> CdnStatus {
         .download_cdn_ip
         .as_deref()
         .and_then(normalize_ip);
+    let egress_is_cdn = settings.effective_download_egress() == crate::settings::DOWNLOAD_EGRESS_CDN;
     CdnStatus {
-        enabled: settings.download_cdn_optimize,
-        effective: settings.download_cdn_optimize && !settings.download_via_proxy,
+        enabled: egress_is_cdn,
+        effective: egress_is_cdn,
         custom_ip,
         host: CDN_HOST.to_string(),
         best: cache
@@ -863,7 +864,8 @@ fn tcp_probe(ip: Ipv4Addr) -> Option<Duration> {
 /// HTTP 层都通了；只有传输层错误才算不合格。
 fn verify_node(ip: Ipv4Addr) -> Option<Duration> {
     let target = CdnTarget::new(CDN_HOST, IpAddr::V4(ip));
-    let agent = crate::workshop::download_agent_at(None, Some(&target)).ok()?;
+    // 测速校验的是本机直连这个候选 IP（不走本地加速 / 代理），否则钉 IP 形同虚设
+    let agent = crate::workshop::download_agent_for(None, Some(&target), false).ok()?;
     let started = Instant::now();
     let result = agent
         .get(&format!("https://{CDN_HOST}/"))
@@ -1361,7 +1363,7 @@ pub fn start_if_stale(app: &AppHandle) {
     let Ok(settings) = state.settings() else {
         return;
     };
-    if !settings.download_cdn_optimize || settings.download_via_proxy {
+    if settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_CDN {
         return;
     }
     // 手填了 IP 就不需要自动测速：用户已经指定了

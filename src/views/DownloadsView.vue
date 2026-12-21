@@ -40,13 +40,14 @@ const {
   openAddonsDir,
   activeLibrary,
   proxy,
+  proxyMode,
   egressMode,
   setEgress,
   downloadStrategy,
 } = useLibrary();
 
 /**
- * 下载出口（直连 / 代理 / IP 优选）。
+ * 下载出口（跟随网络出口 / 直连 / IP 优选）。
  *
  * 就是设置页那两项开关，只是挪到最常用的地方：想换出口的人通常在下载页看着速度
  * 发愁，不该再切到设置里翻两屏。三档一次只有一个成立（代理和优选互斥：走代理时
@@ -58,19 +59,22 @@ const {
 const savingEgress = ref(false);
 
 /**
- * 三种走法的真实含义（后端 `download_proxy()` / `cdn_ip::pool()` 的逻辑）：
+ * 三种走法的真实含义（后端 `egress::of()` 的逻辑）：
  *
- * * 直连 —— 一个代理都不套，按系统 DNS 解析；
- * * 代理 —— 用设置里保存的 HTTP 代理地址（网络出口需为「HTTP 代理」模式；
- *   选了本地加速时请求仍走本机加速代理）；
- * * IP 优选 —— 不套代理，把 `cdn.steamusercontent.com` 钉到本机测速最快的节点。
+ * * 跟随网络出口 —— 按「设置 → 网络出口」走：HTTP 代理 → 同一代理，本地加速 → 本地加速，无代理 → 直连；
+ * * 直连 —— 不走代理也不用本地加速；
+ * * IP 优选 —— 直连并把 `cdn.steamusercontent.com` 钉到本机测速最快的节点（绕过网络出口）。
+ *
+ * 只作用于 MOD 文件下载；接口解析 / 工坊页 / 列表 / 更新始终只看网络出口。
  */
 const egressNote = computed(() => {
-  if (egressMode.value === "cdn") return "IP 优选：钉住测速最快的 CDN 节点，不套代理";
-  if (egressMode.value === "proxy") {
-    return proxy.value ? `代理：${proxy.value}` : "代理：还没填地址";
+  if (egressMode.value === "cdn") return "IP 优选：钉住测速最快的 CDN 节点（直连，绕过代理与本地加速）";
+  if (egressMode.value === "direct") return "直连：不走代理与本地加速";
+  if (proxyMode.value === "http") {
+    return proxy.value ? `跟随网络出口：经 HTTP 代理 ${proxy.value}` : "跟随网络出口：HTTP 代理未配置（直连）";
   }
-  return "直连：不套任何代理";
+  if (proxyMode.value === "accel") return "跟随网络出口：经本地加速";
+  return "跟随网络出口：直连";
 });
 
 async function onEgress(mode: EgressMode) {
@@ -901,27 +905,27 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
           <SlideThumb />
           <button
             class="seg-btn"
+            :class="{ active: egressMode === 'follow' }"
+            :disabled="savingEgress"
+            title="跟随「设置 → 网络出口」：HTTP 代理 / 本地加速 / 直连"
+            @click="onEgress('follow')"
+          >
+            跟随
+          </button>
+          <button
+            class="seg-btn"
             :class="{ active: egressMode === 'direct' }"
             :disabled="savingEgress"
-            title="不走代理，直接连 Steam CDN"
+            title="不走代理，也不用本地加速，直接连 Steam CDN"
             @click="onEgress('direct')"
           >
             直连
           </button>
           <button
             class="seg-btn"
-            :class="{ active: egressMode === 'proxy' }"
-            :disabled="savingEgress"
-            title="走「设置 → 网络代理」里那份配置"
-            @click="onEgress('proxy')"
-          >
-            代理
-          </button>
-          <button
-            class="seg-btn"
             :class="{ active: egressMode === 'cdn' }"
             :disabled="savingEgress"
-            title="不套代理，钉住测速最快的 CDN 节点"
+            title="直连并钉住测速最快的 CDN 节点（会绕过 HTTP 代理与本地加速）"
             @click="onEgress('cdn')"
           >
             IP 优选

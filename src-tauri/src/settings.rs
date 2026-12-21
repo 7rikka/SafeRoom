@@ -355,6 +355,17 @@ pub const PROXY_MODE_NONE: &str = "none";
 pub const PROXY_MODE_HTTP: &str = "http";
 pub const PROXY_MODE_ACCEL: &str = "accel";
 
+/// 下载出口（只作用于拉取 MOD 文件的 `cdn.steamusercontent.com` 链路）：
+/// - `follow`：跟随全局网络出口（无代理 → 直连，HTTP 代理 → 同一代理，本地加速 → 本地加速）
+/// - `direct`：直连，既不套代理也不走本地加速
+/// - `cdn`：IP 优选，直连并钉住测速最快的 CDN 节点
+///
+/// 接口 / 工坊页 / 列表 / 更新这些控制面链路始终只看全局网络出口，不受这里影响。
+/// 存 String 不存枚举：坏值反序列化失败会拖垮整份 Settings。
+pub const DOWNLOAD_EGRESS_FOLLOW: &str = "follow";
+pub const DOWNLOAD_EGRESS_DIRECT: &str = "direct";
+pub const DOWNLOAD_EGRESS_CDN: &str = "cdn";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -425,18 +436,17 @@ pub struct Settings {
     pub max_concurrent_downloads: u32,
     /// 下载完成后校验 VPK：目录树结构 + 逐文件 CRC32
     pub verify_downloads: bool,
-    /// 下载 MOD（Steam CDN 直链）本身是否也走上面那个代理。
-    ///
-    /// 单独一个开关，因为两条链路的需求完全不同：解析直链要访问
-    /// `api.steampowered.com`，国内基本离不开代理；而真正拉文件的
-    /// `cdn.steamusercontent.com` 多数网络能直连，走代理往往更慢、还白耗代理流量。
-    /// 关掉时**连系统代理也不用**——用户关它的意思就是「下载走直连」。
+    /// 老版本的「下载时使用代理」开关：只用于读旧配置，运行时一律看
+    /// [`Settings::download_egress`]（由 `effective_download_egress` 推导）。
+    /// `sanitize` 会把它同步成 `download_egress == "follow"`。
     pub download_via_proxy: bool,
-    /// Steam CDN 节点优选：自动解析候选节点、本机测速，挑最快的连。
-    ///
-    /// 只对拉文件那条链路生效，且**只在关闭「下载时使用代理」时才可能生效**：
-    /// 走代理时 resolver 看到的是代理主机，钉 IP 没有意义。
+    /// 老版本的「CDN 节点优选」开关：只用于读旧配置，同步为 `download_egress == "cdn"`。
     pub download_cdn_optimize: bool,
+    /// 下载出口三档：`follow` / `direct` / `cdn`（见 [`DOWNLOAD_EGRESS_FOLLOW`]）。
+    ///
+    /// 空串表示老配置（字段缺失），由 [`Settings::effective_download_egress`] 按上面
+    /// 两个老布尔推断；`sanitize` 会把规范值写回。
+    pub download_egress: String,
     /// 手动指定 CDN 节点（`None` = 自动测速选优）。
     ///
     /// 填了它就只用它，不再测速——这是「优选结果也不好使」时的逃生口。
@@ -628,6 +638,7 @@ impl Default for Settings {
             download_via_proxy: true,
             // 需要用户主动打开：默认走系统 DNS，行为和不加这个功能时完全一致
             download_cdn_optimize: false,
+            download_egress: DOWNLOAD_EGRESS_FOLLOW.to_string(),
             metered_guard: false,
             download_cdn_ip: None,
             notifications: true,
@@ -853,6 +864,10 @@ impl Settings {
         let mode = self.effective_proxy_mode();
         self.proxy_mode = mode.to_string();
 
+        // 下载出口：老配置只有两个布尔，迁移成三档并回写老布尔保持同步
+        let download_egress = self.effective_download_egress();
+        self.set_download_egress(download_egress);
+
         // 封面填充方式：四份都是白名单，认不出来回落 auto
         self.cover_fit = self.cover_fit.clone().cleaned();
 
@@ -949,6 +964,37 @@ impl Settings {
             }
             _ => PROXY_MODE_NONE,
         }
+    }
+
+    /// 实际生效的下载出口：`follow` / `direct` / `cdn`。
+    ///
+    /// `download_egress` 为空或认不出来的值（老配置、手改文件）按两个老布尔推断：
+    /// 旧版同时打开「下载用代理」和「节点优选」时，走代理时钉 IP 本来就不生效，
+    /// 实际行为是经代理（follow），迁移保持同一行为。
+    pub fn effective_download_egress(&self) -> &'static str {
+        match self.download_egress.as_str() {
+            DOWNLOAD_EGRESS_FOLLOW => DOWNLOAD_EGRESS_FOLLOW,
+            DOWNLOAD_EGRESS_DIRECT => DOWNLOAD_EGRESS_DIRECT,
+            DOWNLOAD_EGRESS_CDN => DOWNLOAD_EGRESS_CDN,
+            _ if self.download_cdn_optimize && !self.download_via_proxy => DOWNLOAD_EGRESS_CDN,
+            _ if !self.download_via_proxy => DOWNLOAD_EGRESS_DIRECT,
+            _ => DOWNLOAD_EGRESS_FOLLOW,
+        }
+    }
+
+    /// 把下载出口写成规范值，并同步两个老布尔（兼容旧版本读到的配置）。
+    /// 传入未知值返回 `false`，不改动任何字段。
+    pub fn set_download_egress(&mut self, mode: &str) -> bool {
+        let canonical = match mode {
+            DOWNLOAD_EGRESS_FOLLOW => DOWNLOAD_EGRESS_FOLLOW,
+            DOWNLOAD_EGRESS_DIRECT => DOWNLOAD_EGRESS_DIRECT,
+            DOWNLOAD_EGRESS_CDN => DOWNLOAD_EGRESS_CDN,
+            _ => return false,
+        };
+        self.download_egress = canonical.to_string();
+        self.download_via_proxy = canonical == DOWNLOAD_EGRESS_FOLLOW;
+        self.download_cdn_optimize = canonical == DOWNLOAD_EGRESS_CDN;
+        true
     }
 
     /// 真正交给 ureq 的代理地址：把账号密码塞进 URL 的 userinfo 段。
@@ -1122,6 +1168,42 @@ impl Settings {
 #[cfg(test)]
 mod settings_tests {
     use super::{ServerBlock, Settings, DEFAULT_DOWNLOAD_BLOCK_MB};
+
+    /// 老配置只有两个布尔：迁移成三档时必须保持原来的实际行为
+    /// （旧版两个都开时走代理，优选被抑制 → follow），并同步回两个老布尔。
+    #[test]
+    fn migrates_legacy_download_switches_to_egress() {
+        let cases = [
+            (true, false, super::DOWNLOAD_EGRESS_FOLLOW),
+            (false, false, super::DOWNLOAD_EGRESS_DIRECT),
+            (false, true, super::DOWNLOAD_EGRESS_CDN),
+            (true, true, super::DOWNLOAD_EGRESS_FOLLOW),
+        ];
+        for (via_proxy, optimize, want) in cases {
+            let mut s = Settings {
+                download_egress: String::new(),
+                download_via_proxy: via_proxy,
+                download_cdn_optimize: optimize,
+                ..Default::default()
+            };
+            assert_eq!(s.effective_download_egress(), want, "via={via_proxy} opt={optimize}");
+            s.sanitize();
+            assert_eq!(s.download_egress, want);
+            assert_eq!(s.download_via_proxy, want == super::DOWNLOAD_EGRESS_FOLLOW);
+            assert_eq!(s.download_cdn_optimize, want == super::DOWNLOAD_EGRESS_CDN);
+        }
+    }
+
+    #[test]
+    fn download_egress_setter_rejects_unknown() {
+        let mut s = Settings::default();
+        assert!(s.set_download_egress(super::DOWNLOAD_EGRESS_CDN));
+        assert_eq!(s.effective_download_egress(), super::DOWNLOAD_EGRESS_CDN);
+        assert!(s.download_cdn_optimize);
+        assert!(!s.download_via_proxy);
+        assert!(!s.set_download_egress("bogus"));
+        assert_eq!(s.download_egress, super::DOWNLOAD_EGRESS_CDN, "非法值不覆盖原值");
+    }
 
     /// 老配置把黑名单存在规则表里（kind = "black"）：读盘时搬到 serverBlacklist，
     /// 并从规则里移走——升级后「规则」弹窗里不能再冒出单台条目。

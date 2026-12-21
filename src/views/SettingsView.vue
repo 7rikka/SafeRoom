@@ -998,7 +998,7 @@ async function setBulkConfirmThreshold(n: number) {
 }
 
 /**
- * 切换下载出口（直连 / 代理 / IP 优选）。
+ * 切换下载出口（跟随网络出口 / 直连 / IP 优选）。
  *
  * 一次只有一个成立：走代理时钉 IP 不生效（resolver 看到的是代理主机），所以
  * 代理和优选必须互斥。后端一次写两个开关，不会停在中间态；下载线程下一块就换。
@@ -1224,10 +1224,6 @@ async function onToggleKeepOldVersion(next: boolean) {
   }
 }
 
-/** 下载实际会走的出口：开关打开才有代理，否则一律直连 */
-/** HTTP 代理模式下真正生效的地址（无代理 / 本地加速时都是 null） */
-const effectiveProxy = computed(() => (proxyMode.value === "http" ? proxy.value : null));
-
 /* ---------- 浏览器扩展联动（saferoom://） ---------- */
 
 const deeplink = ref<DeeplinkStatus | null>(null);
@@ -1256,15 +1252,41 @@ async function registerDeeplink() {
   }
 }
 
-/** 一行「当前出口」：三档各自的真实含义，跟下载页那段 tooltip 说的是同一件事 */
+/** 此刻全局网络出口实际是哪条（给下载出口「跟随」和卡片摘要用） */
+const proxyNowText = computed(() => {
+  if (proxyMode.value === "http") {
+    return proxy.value ? "HTTP 代理" : "HTTP 代理未配置";
+  }
+  if (proxyMode.value === "accel") {
+    return accel.value?.running ? "本地加速" : "本地加速未运行";
+  }
+  return "无代理";
+});
+
+/** 一行「当前下载出口」：跟下载页那段 tooltip 说的是同一件事 */
 const downloadEgress = computed(() => {
   if (egressMode.value === "cdn") {
     return cdnUsingIp.value ? `IP 优选 · 节点 ${cdnUsingIp.value}` : "IP 优选（按系统 DNS）";
   }
-  if (egressMode.value === "proxy") {
-    return effectiveProxy.value ? `经代理 ${effectiveProxy.value}` : "代理（未启用 HTTP 代理）";
+  if (egressMode.value === "direct") {
+    return "直连（不走代理与本地加速）";
   }
-  return "直连（不走任何代理）";
+  if (proxyMode.value === "http") {
+    return proxy.value ? `跟随网络出口 · 经 HTTP 代理 ${proxy.value}` : "跟随网络出口 · HTTP 代理未配置（直连）";
+  }
+  if (proxyMode.value === "accel") {
+    return accel.value?.running ? "跟随网络出口 · 经本地加速" : "跟随网络出口 · 本地加速未运行（直连）";
+  }
+  return "跟随网络出口 · 直连";
+});
+
+/** 网络出口卡片底部那行只读摘要 */
+const downloadSummary = computed(() => {
+  if (egressMode.value === "cdn") {
+    return cdnUsingIp.value ? `IP 优选（节点 ${cdnUsingIp.value}）` : "IP 优选";
+  }
+  if (egressMode.value === "direct") return "直连（绕过网络出口）";
+  return `跟随网络出口（当前：${proxyNowText.value}）`;
 });
 
 onMounted(async () => {
@@ -2917,6 +2939,17 @@ async function onSyncToSteam() {
             </div>
           </template>
 
+          <div class="field">
+            <label class="label">MOD 下载</label>
+            <p class="note">
+              下载出口：<code class="mono">{{ downloadSummary }}</code>。
+              这里只决定接口、工坊页、列表、服务器与更新这些链路的出口；拉取 MOD 文件
+              （<code class="mono">cdn.steamusercontent.com</code>）可在「工坊下载」里单独指定，
+              选「直连」或「IP 优选」时会绕过这里的代理与本地加速。
+              <button class="link" type="button" @click="jumpSec('download')">去设置下载出口</button>
+            </p>
+          </div>
+
           <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
             <label class="label">工坊浏览中转</label>
             <p class="note">
@@ -3318,21 +3351,21 @@ async function onSyncToSteam() {
             <div class="threads" :class="{ busy: savingEgress }">
               <button
                 class="thread-btn"
+                :class="{ active: egressMode === 'follow' }"
+                :aria-pressed="egressMode === 'follow'"
+                :disabled="savingEgress"
+                @click="onEgress('follow')"
+              >
+                跟随网络出口
+              </button>
+              <button
+                class="thread-btn"
                 :class="{ active: egressMode === 'direct' }"
                 :aria-pressed="egressMode === 'direct'"
                 :disabled="savingEgress"
                 @click="onEgress('direct')"
               >
                 直连
-              </button>
-              <button
-                class="thread-btn"
-                :class="{ active: egressMode === 'proxy' }"
-                :aria-pressed="egressMode === 'proxy'"
-                :disabled="savingEgress"
-                @click="onEgress('proxy')"
-              >
-                代理
               </button>
               <button
                 class="thread-btn"
@@ -3346,10 +3379,11 @@ async function onSyncToSteam() {
             </div>
             <p class="note">
               拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）走哪条路，三选一：
-              <strong>直连</strong>不套任何代理；
-              <strong>代理</strong>用上面「网络出口」里保存的 HTTP 代理地址（未选择 HTTP 代理时不生效）；
-              <strong>IP 优选</strong>不套代理，把这个域名钉到本机测速最快的 CDN 节点上。
-              Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量。
+              <strong>跟随网络出口</strong>按上面「网络出口」的配置走（HTTP 代理 → 同一代理，本地加速 →
+              本地加速，无代理 → 直连）；
+              <strong>直连</strong>不走代理也不用本地加速；
+              <strong>IP 优选</strong>直连并把这个域名钉到本机测速最快的 CDN 节点上（会绕过 HTTP 代理与本地加速）。
+              接口解析、工坊网页、列表、服务器与在线更新始终只看上面的「网络出口」，不受这里影响。
               切换后排队中的、以及正在下载的任务都会按新方式走。
             </p>
             <p class="note">

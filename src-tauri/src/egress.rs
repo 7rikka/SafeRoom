@@ -1,15 +1,19 @@
-//! 下载出口：直连 / 代理 / IP 优选（三选一）。
+//! 下载出口：跟随网络出口 / 直连 / IP 优选，三选一。
 //!
-//! 配置里仍然是两个布尔（`download_via_proxy` + `download_cdn_optimize`），因为
-//! 老版本写下的 `settings.json` 得能直接读。但界面上只暴露三档，一次只有一个成立：
+//! 配置里存一份 `download_egress`（三档规范化值，老版本的两个布尔保留作迁移与镜像），
+//! 界面一次只有一档成立：
 //!
-//! * 直连   —— 一个代理都不套；不钉节点。
-//! * 代理   —— 用设置里保存的 HTTP 代理地址（仅 HTTP 代理模式生效）。
-//! * IP 优选 —— 不套代理，把 `cdn.steamusercontent.com` 钉到测速最快的节点上。
+//! * 跟随——按全局网络出口走：HTTP 代理模式经同一代理，本地加速模式经本机加速代理，
+//!   无代理则直连。
+//! * 直连——不走代理也不走本地加速；不钉节点。
+//! * IP 优选——直连并把 `cdn.steamusercontent.com` 钉到测速最快的节点上。
 //!
-//! 另有 `accel` 标记：本地加速正在运行时请求实际走本机回环代理，`describe()` 报「本地加速」。
+//! 另有 `accel` 标记：跟随全局且本地加速正在运行时请求实际走本机回环代理，
+//! `describe()` 报「本地加速」。
 //!
-//! 代理和优选互斥是硬的：走代理时 resolver 看到的是代理主机，钉 IP 没有意义。
+//! 这三个状态严格互斥：关掉本地加速时，下载要能真正绕开它（`direct` / `cdn` 两档
+//! 由 `download_agent_for` 明确不套 `accel::ureq_accel()`），否则选 IP 优选也会被
+//! 本机代理截走、钉 IP 不生效。
 //!
 //! 这份状态是为了**正在下载的任务**：线程每次取新分块前读一眼，出口变了就重建
 //! 连接，不用整轮重来（每个分块本来就是独立的 Range 请求）。配置文件里那份是
@@ -17,7 +21,7 @@
 
 use std::sync::{Mutex, OnceLock};
 
-use crate::settings::Settings;
+use crate::settings::{Settings, DOWNLOAD_EGRESS_CDN, DOWNLOAD_EGRESS_DIRECT};
 
 /// 一次下载实际要用的出口。
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -53,12 +57,27 @@ fn cell() -> &'static Mutex<Option<Egress>> {
 /// 按配置算出「应该用哪条路」。解析失败 / 没填地址都按直连处理：
 /// 真正的错误会在解析直链那一步以更清楚的文案报出来。
 pub fn of(settings: &Settings) -> Egress {
-    let accel = crate::accel::is_running();
-    Egress {
-        proxy: crate::workshop::download_proxy(settings),
-        // 本地加速开着时所有请求都进本机代理，钉节点没意义，也不再报「IP 优选」
-        cdn: settings.download_cdn_optimize && !settings.download_via_proxy && !accel,
-        accel,
+    match settings.effective_download_egress() {
+        DOWNLOAD_EGRESS_CDN => Egress {
+            proxy: None,
+            cdn: true,
+            accel: false,
+        },
+        DOWNLOAD_EGRESS_DIRECT => Egress {
+            proxy: None,
+            cdn: false,
+            accel: false,
+        },
+        // follow：跟随全局网络出口
+        _ => {
+            let proxy = crate::workshop::download_proxy(settings);
+            let accel = proxy.is_none() && crate::accel::is_running();
+            Egress {
+                proxy,
+                cdn: false,
+                accel,
+            }
+        }
     }
 }
 

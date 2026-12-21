@@ -19,6 +19,7 @@ import type {
   ToggleReport,
   RequestMode,
   ProxyMode,
+  DownloadEgress,
 } from "@/types";
 import { DEFAULT_WORKSHOP_RELAY, REQUEST_MODE_ANONYMOUS } from "@/types";
 import { useToast } from "./useToast";
@@ -33,8 +34,8 @@ import { readSortKey, saveSortKey } from "./usePrefs";
  * 模块级单例，任何组件 `useLibrary()` 拿到的都是同一份数据。
  */
 
-/** 下载出口三档：直连 / 代理 / IP 优选（同一时间只有一档成立） */
-export type EgressMode = "direct" | "proxy" | "cdn";
+/** 下载出口三档：跟随网络出口 / 直连 / IP 优选（只作用于 MOD 文件下载链路） */
+export type EgressMode = DownloadEgress;
 
 const mods = ref<ModEntry[]>([]);
 const location = ref<GameLocation | null>(null);
@@ -50,10 +51,8 @@ const downloadBlockMb = ref(8);
 const maxConcurrentDownloads = ref<number>(2);
 /** 下载完成后校验 VPK */
 const verifyDownloads = ref(true);
-/** 下载 MOD 时是否走代理 */
-const downloadViaProxy = ref(true);
-/** Steam CDN 节点优选：自动测速挑最快的 IP（只在下载不走代理时生效） */
-const downloadCdnOptimize = ref(false);
+/** 下载出口：follow 跟随网络出口 / direct 直连 / cdn IP 优选 */
+const downloadEgress = ref<DownloadEgress>("follow");
 /** 节流模式：计费网络下开始下载前先确认 */
 const meteredGuard = ref(false);
 /** 下载任务的桌面右下角提醒 */
@@ -402,8 +401,7 @@ export function useLibrary() {
       downloadBlockMb.value = boot.settings.downloadBlockMb ?? 8;
       maxConcurrentDownloads.value = boot.settings.maxConcurrentDownloads ?? 2;
       verifyDownloads.value = boot.settings.verifyDownloads ?? true;
-      downloadViaProxy.value = boot.settings.downloadViaProxy ?? true;
-      downloadCdnOptimize.value = boot.settings.downloadCdnOptimize ?? false;
+      downloadEgress.value = boot.settings.downloadEgress ?? "follow";
       meteredGuard.value = boot.settings.meteredGuard ?? false;
       notifications.value = boot.settings.notifications ?? true;
       autoEnableAfterDownload.value = boot.settings.autoEnableAfterDownload ?? false;
@@ -1199,22 +1197,17 @@ export function useLibrary() {
   /**
    * 下载出口三档。
    *
-   * 配置里存的是两个布尔（老的 `settings.json` 得能直接读），但界面上只有一档成立：
-   * * `cdn`    —— 不套代理，把 `cdn.steamusercontent.com` 钉到测速最快的节点
-   * * `proxy`  —— 用设置里保存的 HTTP 代理地址（网络出口需为「HTTP 代理」）
-   * * `direct` —— 一个代理都不套
+   * 只作用于拉取 MOD 文件的 `cdn.steamusercontent.com` 链路：
+   * * `follow` —— 跟随全局网络出口（无代理→直连，HTTP 代理→同一代理，本地加速→本地加速）
+   * * `direct` —— 直连，既不套代理也不走本地加速
+   * * `cdn`    —— IP 优选，直连并把 CDN 域名钉到测速最快的节点（绕过本地加速）
    *
-   * 老配置里两个开关同开时按「代理」算：走代理时钉 IP 本来就不生效。
+   * 接口、工坊页、列表、更新等控制面链路不看这一项，始终跟随「网络出口」。
    */
-  const egressMode = computed<EgressMode>(() => {
-    if (downloadCdnOptimize.value && !downloadViaProxy.value) return "cdn";
-    if (downloadViaProxy.value) return "proxy";
-    return "direct";
-  });
+  const egressMode = computed<EgressMode>(() => downloadEgress.value);
 
   /**
-   * 切换下载出口。后端一次写两个开关，不会停在「代理和优选都开着」的中间态；
-   * 正在下载的任务下一块就换出口，排队中的任务卡片立刻变。
+   * 切换下载出口。正在下载的任务下一块就换出口，排队中的任务卡片立刻变。
    *
    * **先把界面切过去，再等后端确认**：写一次配置虽然只有几十毫秒，但界面要是等
    * 它回来才动，点下去到滑块起步之间就是一段什么都不发生的空窗，紧接着图标、
@@ -1223,53 +1216,43 @@ export function useLibrary() {
   async function setEgress(mode: EgressMode) {
     const prev: EgressMode = egressMode.value;
     if (mode === prev) return prev;
-    const apply = (m: EgressMode) => {
-      downloadViaProxy.value = m === "proxy";
-      downloadCdnOptimize.value = m === "cdn";
-    };
-    apply(mode);
+    downloadEgress.value = mode;
     try {
       const saved = (await api.setDownloadEgress(mode)) as EgressMode;
-      // 后端有自己的判定（比如代理没配就回直连），照它说的再校准一次
-      apply(saved);
+      // 后端有自己的判定（旧值兼容等），照它说的再校准一次
+      downloadEgress.value =
+        saved === "follow" || saved === "direct" || saved === "cdn" ? saved : prev;
       if (settingsRef.value) {
         settingsRef.value = {
           ...settingsRef.value,
-          downloadViaProxy: downloadViaProxy.value,
-          downloadCdnOptimize: downloadCdnOptimize.value,
+          downloadEgress: downloadEgress.value,
+          downloadViaProxy: downloadEgress.value === "follow",
+          downloadCdnOptimize: downloadEgress.value === "cdn",
         };
       }
       toast.success(
-        saved === "cdn"
+        downloadEgress.value === "cdn"
           ? "下载出口：IP 优选（钉最快的 CDN 节点）"
-          : saved === "proxy"
-            ? "下载出口：代理"
-            : "下载出口：直连（不走任何代理）",
+          : downloadEgress.value === "direct"
+            ? "下载出口：直连（不走代理与本地加速）"
+            : "下载出口：跟随网络出口",
       );
-      return saved;
+      return downloadEgress.value;
     } catch (err) {
-      apply(prev);
+      downloadEgress.value = prev;
       toast.error(toMessage(err));
       return null;
     }
   }
 
-  /** 下载 MOD 时是否走代理（关掉 = CDN 直连） */
+  /** 旧版兼容：下载是否走代理 —— 打开 = 跟随网络出口，关掉 = 直连 */
   async function setDownloadProxy(enabled: boolean) {
-    // 出口是三档互斥的：打开代理就是「代理」那档，关掉则回直连
-    await setEgress(enabled ? "proxy" : "direct");
+    await setEgress(enabled ? "follow" : "direct");
   }
 
-  /**
-   * CDN 节点优选开关。
-   *
-   * 打开之后后端会在缓存过期时自动测一轮；关掉只是不再钉节点，测速结果留着，
-   * 下次打开不用重新等。
-   *
-   * 出口是三档互斥的：打开优选就是「IP 优选」那档（代理会被关掉），关掉则回直连。
-   */
+  /** 旧版兼容：CDN 节点优选开关 —— 打开 = IP 优选，关掉 = 跟随网络出口 */
   async function setDownloadCdnOptimize(enabled: boolean) {
-    await setEgress(enabled ? "cdn" : "direct");
+    await setEgress(enabled ? "cdn" : "follow");
   }
 
   /**
@@ -2041,8 +2024,7 @@ export function useLibrary() {
     setDownloadBlock,
     maxConcurrentDownloads,
     verifyDownloads,
-    downloadViaProxy,
-    downloadCdnOptimize,
+    downloadEgress,
     egressMode,
     setEgress,
     setDownloadCdnOptimize,

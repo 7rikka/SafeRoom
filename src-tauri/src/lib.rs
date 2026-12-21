@@ -490,7 +490,9 @@ pub fn run_with(initial: Option<String>) {
                     if handle
                         .try_state::<AppState>()
                         .and_then(|s| s.settings().ok())
-                        .map(|s| s.download_cdn_optimize && !s.download_via_proxy)
+                        .map(|s| {
+                            s.effective_download_egress() == crate::settings::DOWNLOAD_EGRESS_CDN
+                        })
                         .unwrap_or(false)
                     {
                         cdn_ip::backfill_geo();

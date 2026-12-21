@@ -74,7 +74,7 @@ pub struct Report {
     pub egress: String,
     /// 实际生效的代理地址（已打码），没配就是 `None`
     pub proxy: Option<String>,
-    /// 当前是否经本地加速代理（真实出口不是直连）
+    /// 全局网络出口是否是本地加速（解析类链路；下载是否走加速看 `egress`）
     pub accel: bool,
     pub items: Vec<Item>,
     /// 通的条数（含慢 / 5xx）
@@ -398,7 +398,11 @@ fn check_cdn(ctx: &Ctx) -> Item {
     let node = pool.as_ref().and_then(|p| p.current());
     let pinned = node.as_ref().map(|(_, t)| t);
 
-    let agent = match crate::workshop::download_agent_at(ctx.egress.proxy.as_deref(), pinned) {
+    let agent = match crate::workshop::download_agent_for(
+        ctx.egress.proxy.as_deref(),
+        pinned,
+        ctx.egress.accel,
+    ) {
         Ok(a) => a,
         Err(e) => return agent_failed(e.to_string()),
     };
@@ -550,7 +554,8 @@ pub fn run(settings: &Settings) -> Report {
     Report {
         egress: ctx.egress.describe(),
         proxy: ctx.proxy.as_deref().map(crate::workshop::mask_proxy),
-        accel: ctx.egress.accel,
+        // 解析链路始终只看全局网络出口；下载出口选了直连 / IP 优选不影响它
+        accel: crate::accel::is_running(),
         items,
         passed,
         failed,
