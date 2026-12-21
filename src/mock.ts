@@ -32,6 +32,7 @@ import type {
   LaunchReport,
   SteamLaunchOptionsSync,
   AccelStatus,
+  ProxyMode,
   SteamPresence,
   SteamSubscribedMod,
   SteamSubscriptions,
@@ -482,6 +483,7 @@ let settings: Settings = {
   keepOldVersionOnUpdate: true,
   installMode: "hardlink",
   addonlistLock: true,
+  proxyMode: "none",
   proxy: null,
   proxyUsername: null,
   proxyPassword: null,
@@ -2902,8 +2904,31 @@ export const mockApi = {
 
   async setProxy(proxy: string): Promise<string | null> {
     await delay(80);
-    settings = { ...settings, proxy: proxy || null };
+    settings = {
+      ...settings,
+      proxy: proxy || null,
+      proxyMode: proxy ? "http" : "none",
+    };
     return proxy || null;
+  },
+
+  async setProxyMode(mode: ProxyMode): Promise<Settings> {
+    await delay(120);
+    if (mode === "http" && !settings.proxy) throw new Error("请先填写 HTTP 代理地址");
+    if (mode === "accel") {
+      mockAccel = {
+        ...mockAccel,
+        running: true,
+        startedAt: mockAccel.startedAt ?? Date.now(),
+        requests: mockAccel.running ? mockAccel.requests : 0,
+        failures: 0,
+        error: null,
+      };
+    } else {
+      mockAccel = { ...mockAccel, running: false, startedAt: null, requests: 0, failures: 0, error: null };
+    }
+    settings = { ...settings, proxyMode: mode };
+    return { ...settings };
   },
 
   async workshopBrowse(query: {
@@ -3340,6 +3365,7 @@ export const mockApi = {
     return {
       egress: settings.downloadViaProxy ? "代理 127.0.0.1:7890" : "直连",
       proxy: settings.downloadViaProxy ? "127.0.0.1:7890" : null,
+      accel: settings.proxyMode === "accel",
       items,
       passed: count(["ok", "slow", "warn"]),
       failed: count(["fail"]),

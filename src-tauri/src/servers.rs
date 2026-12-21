@@ -1259,7 +1259,7 @@ pub fn block_hit<'a>(server: &ServerInfo, blocks: &'a [ServerBlock]) -> Option<&
 /// 打中转用的 agent。
 ///
 /// UA 必须是 `crate::ua::USER_AGENT`：Worker 按它做白名单，写错就是 403。
-/// `via_proxy` 打开时优先用设置里那份代理，没配就跟随系统代理。
+/// `via_proxy` 打开时用传入的 HTTP 代理地址（来自设置里的 HTTP 代理模式）；没给就直连。
 fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent> {
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(6)))
@@ -1275,9 +1275,10 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
         return Ok(ureq::Agent::new_with_config(config));
     }
     if via_proxy {
+        // 只认设置里 HTTP 代理模式给出的地址；没给就直连，不再偷读系统代理
         let raw = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => Some(raw.to_string()),
-            None => crate::workshop::system_proxy(),
+            None => None,
         };
         match raw {
             Some(raw) => match ureq::Proxy::new(&raw) {

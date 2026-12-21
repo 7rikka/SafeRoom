@@ -2,7 +2,7 @@
 
 use super::prelude::*;
 
-/// 下载 MOD 本身是否走代理（关掉 = CDN 直连，也不再跟随系统代理）。
+/// 下载 MOD 本身是否走 HTTP 代理（关掉 = CDN 直连；本地加速模式下所有请求仍经本机加速）。
 ///
 /// 只影响拉文件那一段：解析直链、读物品信息仍然按「网络代理」里那份配置走。
 ///
@@ -369,12 +369,26 @@ pub async fn steam_key_verify(
         .map_err(|e| AppError::other(format!("验证任务异常: {e}")))?
 }
 
-/// 设置访问 Steam 接口的代理（空字符串表示直连）。
+/// 保存 HTTP 代理地址（空字符串表示清空并退回无代理）。
+///
+/// 非空保存会同时把网络出口切到「HTTP 代理」并停掉正在跑的本地加速；
+/// 清空则回到「无代理」。
 #[tauri::command]
-pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<String>> {
+pub async fn proxy_set(
+    state: State<'_, AppState>,
+    proxy: String,
+) -> AppResult<Option<String>> {
     let trimmed = proxy.trim().to_string();
     if trimmed.is_empty() {
-        state.mutate_settings(|s| s.proxy = None)?;
+        if crate::accel::is_running() {
+            crate::accel::stop(&state).await?;
+        }
+        state.mutate_settings(|s| {
+            s.proxy = None;
+            if s.effective_proxy_mode() == PROXY_MODE_HTTP {
+                s.proxy_mode = PROXY_MODE_NONE.to_string();
+            }
+        })?;
         return Ok(None);
     }
     // 粘进来的地址可能自带 `user:pass@`：拆成两个字段，地址只留 host。
@@ -384,14 +398,65 @@ pub fn proxy_set(state: State<'_, AppState>, proxy: String) -> AppResult<Option<
     if let Some((user, pass)) = creds.as_ref() {
         workshop::check_proxy_auth(&clean, Some(user), Some(pass))?;
     }
+    if crate::accel::is_running() {
+        crate::accel::stop(&state).await?;
+    }
     state.mutate_settings(|s| {
         s.proxy = Some(clean.clone());
+        s.proxy_mode = PROXY_MODE_HTTP.to_string();
         if let Some((user, pass)) = creds.as_ref() {
             s.proxy_username = Some(user.clone());
             s.proxy_password = Some(pass.clone());
         }
     })?;
     Ok(Some(clean))
+}
+
+/// 切换网络出口三选一：`none` 无代理 / `http` HTTP 代理 / `accel` 本地加速。
+///
+/// - `accel`：写入模式并立刻拉起本机加速代理，起不来就回滚模式、把错误抛给界面；
+/// - `none` / `http`：先停掉本地加速代理再写模式；
+/// - `http` 需要已经保存过代理地址，没填就报错让界面先把地址填好。
+///
+/// 返回整份新设置，界面一次同步 proxyMode / proxy 等字段。
+#[tauri::command]
+pub async fn proxy_mode_set(state: State<'_, AppState>, mode: String) -> AppResult<Settings> {
+    let wanted = match mode.trim().to_ascii_lowercase().as_str() {
+        PROXY_MODE_NONE => PROXY_MODE_NONE,
+        PROXY_MODE_HTTP => PROXY_MODE_HTTP,
+        PROXY_MODE_ACCEL => PROXY_MODE_ACCEL,
+        _ => return Err(AppError::other("未知的网络出口模式")),
+    };
+    let current = state.settings()?;
+    if wanted == PROXY_MODE_HTTP
+        && current.proxy.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err(AppError::other("请先填写 HTTP 代理地址"));
+    }
+    if wanted == PROXY_MODE_ACCEL {
+        state.mutate_settings(|s| s.proxy_mode = PROXY_MODE_ACCEL.to_string())?;
+        if let Err(err) = crate::accel::start(&state).await {
+            // 起不来就回滚，别让界面显示「本地加速」实际却是直连
+            let previous = current.effective_proxy_mode().to_string();
+            let _ = state.mutate_settings(|s| s.proxy_mode = previous);
+            return Err(err);
+        }
+        logs::info("settings", "网络出口切换为本地加速");
+    } else {
+        if crate::accel::is_running() {
+            crate::accel::stop(&state).await?;
+        }
+        state.mutate_settings(|s| s.proxy_mode = wanted.to_string())?;
+        logs::info(
+            "settings",
+            if wanted == PROXY_MODE_HTTP {
+                "网络出口切换为 HTTP 代理"
+            } else {
+                "网络出口切换为无代理（直连）"
+            },
+        );
+    }
+    state.settings()
 }
 
 /// 保存代理的 HTTP Basic 账号密码（用户名留空表示不需要认证）。

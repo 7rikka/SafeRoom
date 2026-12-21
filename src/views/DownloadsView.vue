@@ -60,17 +60,17 @@ const savingEgress = ref(false);
 /**
  * 三种走法的真实含义（后端 `download_proxy()` / `cdn_ip::pool()` 的逻辑）：
  *
- * * 直连 —— 一个代理都不套，连 Windows 系统代理也不看，按系统 DNS 解析；
- * * 代理 —— 填了地址就用填的，没填就跟着 Windows 系统代理走（Clash / v2rayN
- *   开「系统代理」时就是这条路）；
+ * * 直连 —— 一个代理都不套，按系统 DNS 解析；
+ * * 代理 —— 用设置里保存的 HTTP 代理地址（网络出口需为「HTTP 代理」模式；
+ *   选了本地加速时请求仍走本机加速代理）；
  * * IP 优选 —— 不套代理，把 `cdn.steamusercontent.com` 钉到本机测速最快的节点。
  */
 const egressNote = computed(() => {
   if (egressMode.value === "cdn") return "IP 优选：钉住测速最快的 CDN 节点，不套代理";
   if (egressMode.value === "proxy") {
-    return proxy.value ? `代理：${proxy.value}` : "代理：还没填地址，跟着 Windows 系统代理走";
+    return proxy.value ? `代理：${proxy.value}` : "代理：还没填地址";
   }
-  return "直连：不套任何代理，也不看 Windows 系统代理";
+  return "直连：不套任何代理";
 });
 
 async function onEgress(mode: EgressMode) {

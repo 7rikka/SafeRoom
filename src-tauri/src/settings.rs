@@ -347,6 +347,14 @@ impl CoverFit {
 }
 
 /// 持久化到 `app_config_dir/settings.json`。
+/// 网络出口模式：`none` 无代理直连 / `http` 手填 HTTP 代理 / `accel` 本地加速。
+///
+/// 三档互斥，由 `Settings::proxy_mode` 持久化；老配置里没有这一项，
+/// 读取时按 `proxy` 是否填写推断（见 `Settings::effective_proxy_mode`）。
+pub const PROXY_MODE_NONE: &str = "none";
+pub const PROXY_MODE_HTTP: &str = "http";
+pub const PROXY_MODE_ACCEL: &str = "accel";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -369,6 +377,13 @@ pub struct Settings {
     /// 代理密码。这份配置和 `settings.json` 里的其它内容一样是**明文**存的，
     /// 界面上也直说了——本机配置没有可用的密钥环，不假装加密。
     pub proxy_password: Option<String>,
+    /// 网络出口模式：`none` / `http` / `accel`。
+    ///
+    /// 空串表示老配置（还没写过这一项），由 `effective_proxy_mode` 按 `proxy`
+    /// 是否填写推断；`sanitize` 会把规范值写回字段。存 String 不存枚举：
+    /// 枚举反序列化失败会让整份 Settings 落回 default。
+    #[serde(default)]
+    pub proxy_mode: String,
     /// Steam Web API Key（32 位十六进制），在 https://steamcommunity.com/dev/apikey 申请。
     /// **只在「自带 Key」模式下使用**：该模式下所有有 Key 版的请求都带它，
     /// 失败直接报错、不回退匿名；匿名模式下这一项会清空，不留残留。
@@ -600,6 +615,7 @@ impl Default for Settings {
             proxy: None,
             proxy_username: None,
             proxy_password: None,
+            proxy_mode: PROXY_MODE_NONE.to_string(),
             steam_api_key: None,
             request_mode: REQUEST_MODE_UNSET.to_string(),
             first_run_done: false,
@@ -833,6 +849,10 @@ impl Settings {
             self.close_behavior = CLOSE_BEHAVIOR_TRAY.to_string();
         }
 
+        // 网络出口模式：老配置没有这一项，按有没有手填代理推断后写回规范值
+        let mode = self.effective_proxy_mode();
+        self.proxy_mode = mode.to_string();
+
         // 封面填充方式：四份都是白名单，认不出来回落 auto
         self.cover_fit = self.cover_fit.clone().cleaned();
 
@@ -910,6 +930,27 @@ impl Settings {
         self.libraries.iter().find(|l| l.id == id)
     }
 
+    /// 实际生效的网络出口模式：`none` / `http` / `accel`。
+    ///
+    /// `proxy_mode` 为空或认不出来的值（老配置、手改配置文件）按有没有填
+    /// 代理地址推断；`sanitize` 会把结果写回字段。
+    pub fn effective_proxy_mode(&self) -> &'static str {
+        match self.proxy_mode.as_str() {
+            PROXY_MODE_HTTP => PROXY_MODE_HTTP,
+            PROXY_MODE_ACCEL => PROXY_MODE_ACCEL,
+            PROXY_MODE_NONE => PROXY_MODE_NONE,
+            _ if self
+                .proxy
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false) =>
+            {
+                PROXY_MODE_HTTP
+            }
+            _ => PROXY_MODE_NONE,
+        }
+    }
+
     /// 真正交给 ureq 的代理地址：把账号密码塞进 URL 的 userinfo 段。
     ///
     /// ureq 2.x 的 `Proxy` 字段是 crate 内可见的，外面没法设账号，只能拼成
@@ -920,6 +961,10 @@ impl Settings {
     ///   带 `:` 也安全（它用小写 `splitn(2, ':')`，密码里剩下的冒号原样保留）；
     /// - 用户自己在地址里填了 `user:pass@` 时**不再叠加**，以他填的为准。
     pub fn proxy_url(&self) -> Option<String> {
+        // 只有 HTTP 代理模式才把地址交给客户端；无代理 / 本地加速一律不经过这里
+        if self.effective_proxy_mode() != PROXY_MODE_HTTP {
+            return None;
+        }
         let raw = self.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
         let user = self
             .proxy_username

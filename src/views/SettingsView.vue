@@ -49,6 +49,7 @@ import type {
   MigrateOutcome,
   NetCheckReport,
   NetCost,
+  ProxyMode,
   SettingsAnchor,
   VerifySteps,
 } from "@/types";
@@ -165,6 +166,8 @@ const {
   renameLibrary,
   removeLibrary,
   proxy,
+  proxyMode,
+  setProxyMode,
   steamApiKey,
   requestMode,
   setRequestMode,
@@ -246,8 +249,7 @@ const SECTIONS = [
   { key: "display", label: "显示", full: "显示与筛选" },
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
-  { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
-  { key: "accel", label: "加速", full: "本地加速（仅本程序）" },
+  { key: "proxy", label: "代理", full: "网络出口（无代理 / HTTP 代理 / 本地加速）" },
   { key: "netcheck", label: "连通", full: "网络测试（连通性）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
@@ -529,10 +531,7 @@ onMounted(() => {
   seen = new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting)) {
       spyScroll();
-      // 视图重新露出（= 又一次进到设置页）：顺手把系统代理重探一次，
-      // 用户在 Clash 里开关过「系统代理」，这里显示的就不再是旧地址
-      void refreshSystemProxy();
-      // 网络测试同理：第一次进设置页自动测一轮，之后只看按钮，
+      // 第一次进设置页自动测一轮网络，之后只看按钮，
       // 免得每次翻设置都打七次请求
       if (!netAutoRan && !netReport.value && !netBusy.value) {
         netAutoRan = true;
@@ -804,10 +803,10 @@ const proxyUserDraft = ref("");
 const proxyPassDraft = ref("");
 const showProxyPass = ref(false);
 const savingProxyAuth = ref(false);
-/** Windows 系统代理由后端探测，手填为空时应用会用它 */
-const systemProxy = ref<string | null>(null);
-/** 探测进行中：入口可能连着触发两次，别把两个请求叠着发 */
-let proxyProbing = false;
+/** 网络出口当前显示的那一档（保存的模式，或正在填写地址的 http 表单） */
+const proxyTab = ref<ProxyMode>("none");
+/** 切换出口中：三档按钮禁用，避免连点写两次配置 */
+const savingProxyMode = ref(false);
 /** 网络测试：最近一次结果 / 是否在测 / 整条命令失败时的文案 */
 const netReport = ref<NetCheckReport | null>(null);
 const netBusy = ref(false);
@@ -1226,7 +1225,8 @@ async function onToggleKeepOldVersion(next: boolean) {
 }
 
 /** 下载实际会走的出口：开关打开才有代理，否则一律直连 */
-const effectiveProxy = computed(() => proxy.value || systemProxy.value || null);
+/** HTTP 代理模式下真正生效的地址（无代理 / 本地加速时都是 null） */
+const effectiveProxy = computed(() => (proxyMode.value === "http" ? proxy.value : null));
 
 /* ---------- 浏览器扩展联动（saferoom://） ---------- */
 
@@ -1262,30 +1262,10 @@ const downloadEgress = computed(() => {
     return cdnUsingIp.value ? `IP 优选 · 节点 ${cdnUsingIp.value}` : "IP 优选（按系统 DNS）";
   }
   if (egressMode.value === "proxy") {
-    return effectiveProxy.value ? `经代理 ${effectiveProxy.value}` : "代理（未配置，跟系统代理走）";
+    return effectiveProxy.value ? `经代理 ${effectiveProxy.value}` : "代理（未启用 HTTP 代理）";
   }
   return "直连（不走任何代理）";
 });
-
-/**
- * 重新读一次 Windows 系统代理。
- *
- * Clash / v2rayN 关掉「系统代理」只改注册表 `ProxyEnable`，不会通知任何人。
- * 进入设置页（视图重新露出）时补一次，用户切回来看到的就是当前状态，不必重启。
- * 不轮询：读注册表虽然便宜，但每次调用都会在后台日志里留一行，刷起来全是噪音。
- */
-async function refreshSystemProxy() {
-  if (proxyProbing) return;
-  proxyProbing = true;
-  try {
-    systemProxy.value = await api.detectProxy();
-  } catch {
-    // 探测失败就当没有系统代理：残留一个坏配置不该把界面卡在「系统代理」上
-    systemProxy.value = null;
-  } finally {
-    proxyProbing = false;
-  }
-}
 
 onMounted(async () => {
   void loadDeeplink();
@@ -1294,7 +1274,6 @@ onMounted(async () => {
   // 节点优选：读缓存 + 订阅测速事件（开关关着也读，设置页要显示上次结果）
   void initCdn();
   void refreshNetCost();
-  void refreshSystemProxy();
 });
 
 /* ---------- 服务器搜索：是否走代理 ---------- */
@@ -1464,6 +1443,62 @@ async function onSavePath() {
   saving.value = false;
 }
 
+/* ---------- 网络出口三选一（无代理 / HTTP 代理 / 本地加速） ---------- */
+
+// 保存的模式变化时面板跟着切过去（保存代理地址会自动切到 http，清空则回到 none）
+watch(
+  proxyMode,
+  (mode) => {
+    proxyTab.value = mode;
+  },
+  { immediate: true },
+);
+
+const proxyBadge = computed(() => {
+  if (proxyTab.value === "accel") {
+    if (accel.value?.running) return { text: "运行中", cls: "ok" };
+    if (accel.value?.error) return { text: "未运行", cls: "bad" };
+    return { text: "本地加速", cls: "" };
+  }
+  if (proxyTab.value === "http") {
+    return proxy.value ? { text: "HTTP 代理", cls: "ok" } : { text: "未配置", cls: "bad" };
+  }
+  return { text: "无代理", cls: "" };
+});
+
+/** 真正写后端并切换模式；返回是否成功 */
+async function applyProxyMode(mode: ProxyMode): Promise<boolean> {
+  savingProxyMode.value = true;
+  netReport.value = null;
+  try {
+    const fresh = await setProxyMode(mode);
+    if (!fresh) return false;
+    void loadAccel();
+    void onNetCheck();
+    return true;
+  } finally {
+    savingProxyMode.value = false;
+  }
+}
+
+/** 点「出口方式」三档之一 */
+async function onPickProxyMode(mode: ProxyMode) {
+  if (savingProxyMode.value) return;
+  if (mode === "http") {
+    // HTTP 代理要先有地址：没保存过地址就先把表单露出来，保存地址时自动启用
+    const wasTab = proxyTab.value;
+    proxyTab.value = "http";
+    if (proxy.value && proxyMode.value !== "http") {
+      if (!(await applyProxyMode("http"))) proxyTab.value = wasTab;
+    }
+    return;
+  }
+  const wasTab = proxyTab.value;
+  proxyTab.value = mode;
+  if (proxyMode.value === mode) return;
+  if (!(await applyProxyMode(mode))) proxyTab.value = wasTab;
+}
+
 async function onSaveProxy(value?: string) {
   const target = value ?? proxyInput.value;
   savingProxy.value = true;
@@ -1507,13 +1542,6 @@ const accel = ref<AccelStatus | null>(null);
 const accelBusy = ref(false);
 let accelTimer: number | null = null;
 
-const accelBadge = computed(() => {
-  if (accelBusy.value) return { text: accel.value?.running ? "关闭中" : "开启中", cls: "" };
-  if (accel.value?.running) return { text: "运行中", cls: "ok" };
-  if (accel.value?.error) return { text: "未开启", cls: "bad" };
-  return { text: "未开启", cls: "" };
-});
-
 async function loadAccel() {
   try {
     accel.value = await api.accelStatus();
@@ -1522,13 +1550,13 @@ async function loadAccel() {
   }
 }
 
-async function onToggleAccel() {
+/** 模式已经是本地加速但代理没起来（例如启动时失败）：手动再拉一次 */
+async function retryAccel() {
   if (accelBusy.value) return;
-  const wasRunning = accel.value?.running === true;
   accelBusy.value = true;
   try {
-    accel.value = wasRunning ? await api.accelStop() : await api.accelStart();
-    toast.success(wasRunning ? "本地加速已关闭" : "本地加速已开启（仅作用于本程序）");
+    accel.value = await api.accelStart();
+    toast.success("本地加速已开启（仅作用于本程序）");
   } catch (err) {
     toast.error(toMessage(err));
     await loadAccel();
@@ -2720,101 +2748,174 @@ async function onSyncToSteam() {
           </p>
         </div>
 
-        <!-- 网络代理 -->
+        <!-- 网络出口：无代理 / HTTP 代理 / 本地加速 -->
         <div data-sec="proxy" class="card panel">
           <div class="panel-head">
             <div class="panel-title">
               <Icon name="proxy" :size="16" />
-              <h2>网络代理（工坊解析）</h2>
+              <h2>网络出口（无代理 / HTTP 代理 / 本地加速）</h2>
             </div>
-            <span class="status" :class="effectiveProxy ? 'ok' : 'bad'">
-              {{ proxy ? "已配置" : systemProxy ? "系统代理" : "直连" }}
-            </span>
+            <span class="status" :class="proxyBadge.cls">{{ proxyBadge.text }}</span>
           </div>
 
           <div class="field">
-            <label class="label">当前代理</label>
-            <div class="path-line">
-              <span class="mono ellipsis" :title="effectiveProxy ?? ''">
-                {{ proxy || (systemProxy ? `${systemProxy}（自动）` : "未配置，直接连接 Steam") }}
-              </span>
-            </div>
-          </div>
-
-          <div id="set-proxy" class="field">
-            <label class="label">设置代理</label>
-            <div class="row">
-              <input
-                v-model="proxyInput"
-                class="input"
-                placeholder="http://127.0.0.1:7890 或 127.0.0.1:7890"
-                spellcheck="false"
-                @keydown.enter="onSaveProxy()"
-              />
-              <button class="btn" :disabled="!proxyInput.trim() || savingProxy" @click="onSaveProxy()">
-                {{ savingProxy ? "校验中…" : "保存" }}
-              </button>
-              <button v-if="proxy" class="btn btn-ghost" @click="onSaveProxy('')">
-                {{ systemProxy ? "清除（跟随系统）" : "清除（直连）" }}
-              </button>
-            </div>
-            <p class="note">只支持 http / https 代理，且必须带端口（如 127.0.0.1:7890）；保存时会校验。</p>
-          </div>
-
-          <div class="field">
-            <label class="label">代理认证（可选）</label>
-            <div class="row">
-              <input
-                v-model="proxyUserDraft"
-                class="input"
-                placeholder="用户名"
-                spellcheck="false"
-                autocomplete="off"
-                @keydown.enter="onSaveProxyAuth"
-              />
-              <div class="pass-wrap">
-                <input
-                  v-model="proxyPassDraft"
-                  class="input"
-                  :type="showProxyPass ? 'text' : 'password'"
-                  placeholder="密码"
-                  spellcheck="false"
-                  autocomplete="new-password"
-                  @keydown.enter="onSaveProxyAuth"
-                />
-                <button
-                  class="icon-btn tiny pass-eye"
-                  :title="showProxyPass ? '隐藏密码' : '显示密码'"
-                  type="button"
-                  @click="showProxyPass = !showProxyPass"
-                >
-                  <Icon :name="showProxyPass ? 'eye-off' : 'eye'" :size="13" />
-                </button>
-              </div>
+            <label class="label">出口方式</label>
+            <div class="threads" :class="{ busy: savingProxyMode }">
               <button
-                class="btn"
-                :disabled="savingProxyAuth || (!proxyUserDraft.trim() && !proxyPassword)"
-                @click="onSaveProxyAuth"
+                class="thread-btn"
+                :class="{ active: proxyTab === 'none' }"
+                :aria-pressed="proxyTab === 'none'"
+                :disabled="savingProxyMode"
+                @click="onPickProxyMode('none')"
               >
-                {{ savingProxyAuth ? "保存中…" : "保存" }}
+                无代理
               </button>
               <button
-                v-if="proxyUsername"
-                class="btn btn-ghost"
-                :disabled="savingProxyAuth"
-                @click="onSaveProxyAuthClear"
+                class="thread-btn"
+                :class="{ active: proxyTab === 'http' }"
+                :aria-pressed="proxyTab === 'http'"
+                :disabled="savingProxyMode"
+                @click="onPickProxyMode('http')"
               >
-                取消认证
+                HTTP 代理
+              </button>
+              <button
+                class="thread-btn"
+                :class="{ active: proxyTab === 'accel' }"
+                :aria-pressed="proxyTab === 'accel'"
+                :disabled="savingProxyMode"
+                @click="onPickProxyMode('accel')"
+              >
+                本地加速
               </button>
             </div>
-          </div>
-
-          <div class="field">
-            <label class="label">连通性测试</label>
-            <p class="note">
-              改完代理会自动测一轮；也可以到下面「网络测试」里逐条看是哪一段不通。
+            <p v-if="proxyTab === 'none'" class="note">
+              所有请求直接连接，不使用任何代理，也不读取 Windows 系统代理设置。
             </p>
           </div>
+
+          <template v-if="proxyTab === 'http'">
+            <div id="set-proxy" class="field">
+              <label class="label">HTTP 代理地址</label>
+              <div class="row">
+                <input
+                  v-model="proxyInput"
+                  class="input"
+                  placeholder="http://127.0.0.1:7890 或 127.0.0.1:7890"
+                  spellcheck="false"
+                  @keydown.enter="onSaveProxy()"
+                />
+                <button class="btn" :disabled="!proxyInput.trim() || savingProxy" @click="onSaveProxy()">
+                  {{ savingProxy ? "校验中…" : "保存并启用" }}
+                </button>
+                <button v-if="proxy" class="btn btn-ghost" :disabled="savingProxy" @click="onSaveProxy('')">
+                  清除
+                </button>
+              </div>
+              <p class="note">
+                只支持 http / https 代理，且必须带端口（如 127.0.0.1:7890）；保存时会校验，保存成功后自动启用
+                HTTP 代理。
+              </p>
+              <p v-if="proxy" class="note faint">
+                当前已保存：<span class="mono ellipsis">{{ proxy }}</span>
+              </p>
+            </div>
+
+            <div class="field">
+              <label class="label">代理认证（可选）</label>
+              <div class="row">
+                <input
+                  v-model="proxyUserDraft"
+                  class="input"
+                  placeholder="用户名"
+                  spellcheck="false"
+                  autocomplete="off"
+                  @keydown.enter="onSaveProxyAuth"
+                />
+                <div class="pass-wrap">
+                  <input
+                    v-model="proxyPassDraft"
+                    class="input"
+                    :type="showProxyPass ? 'text' : 'password'"
+                    placeholder="密码"
+                    spellcheck="false"
+                    autocomplete="new-password"
+                    @keydown.enter="onSaveProxyAuth"
+                  />
+                  <button
+                    class="icon-btn tiny pass-eye"
+                    :title="showProxyPass ? '隐藏密码' : '显示密码'"
+                    type="button"
+                    @click="showProxyPass = !showProxyPass"
+                  >
+                    <Icon :name="showProxyPass ? 'eye-off' : 'eye'" :size="13" />
+                  </button>
+                </div>
+                <button
+                  class="btn"
+                  :disabled="savingProxyAuth || (!proxyUserDraft.trim() && !proxyPassword)"
+                  @click="onSaveProxyAuth"
+                >
+                  {{ savingProxyAuth ? "保存中…" : "保存" }}
+                </button>
+                <button
+                  v-if="proxyUsername"
+                  class="btn btn-ghost"
+                  :disabled="savingProxyAuth"
+                  @click="onSaveProxyAuthClear"
+                >
+                  取消认证
+                </button>
+              </div>
+              <p class="note faint">
+                企业代理常见 HTTP Basic 认证；用户名和密码与地址一起明文存在本机 settings.json 里。
+              </p>
+            </div>
+          </template>
+
+          <template v-else-if="proxyTab === 'accel'">
+            <div class="field">
+              <label class="label">当前状态</label>
+              <div class="row">
+                <button class="btn" :disabled="accelBusy || savingProxyMode" @click="retryAccel()">
+                  {{ accelBusy ? "正在启动…" : accel?.running ? "已开启" : "重新开启" }}
+                </button>
+                <button class="btn btn-ghost" :disabled="accelBusy" @click="loadAccel()">刷新状态</button>
+              </div>
+              <p v-if="accel?.running" class="note">
+                本程序代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，已覆盖
+                {{ accel.domains.length }} 个 Steam 域名；本次已转发 {{ accel.requests }} 个请求，失败
+                {{ accel.failures }} 个。
+              </p>
+              <p v-else-if="accelBusy" class="note">正在启动本机加速代理，无需管理员授权，稍等片刻。</p>
+              <p v-else class="note">本地加速还没有在运行。</p>
+              <p v-if="accel?.error" class="note accel-err">{{ accel.error }}</p>
+            </div>
+
+            <div class="field">
+              <label class="label">工作方式</label>
+              <p class="note">
+                在本程序内部运行一个本机加速代理（自动分配空闲端口），只接管本程序自己发出的
+                Steam 社区、商店、工坊、Web API 与图片 CDN 请求，不改 hosts、不占 443、不安装系统根证书、
+                不需要管理员授权。代理先在本机完成 TLS 握手，再向真实服务器发起握手时不携带真实域名的
+                SNI、只凭加密后的 Host 头选择站点，因此不会在握手阶段被明文域名识别拦截；工坊解析、
+                订阅管理、封面抓取、更新检查与网络测试都会自动走这条链路。
+              </p>
+              <p class="note faint">
+                只作用于本程序自己的网络请求，浏览器、Steam 客户端和其他应用不受任何影响；切到其他出口或退出
+                SafeRoom 即恢复。上游由加速代理直接连接（DoH 解析域名）；白名单外的域名只做透明 TCP
+                隧道，不做解密。需要经过额外代理才能出网时，请改用「HTTP 代理」。
+              </p>
+              <p v-if="accel?.caFingerprint" class="note faint">
+                本地证书（仅本程序信任，不装入系统）SHA-256 指纹：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
+              </p>
+            </div>
+
+            <div class="field">
+              <label class="label">接管域名（{{ accel?.domains.length ?? 0 }}）</label>
+              <p class="note faint accel-domains">{{ (accel?.domains ?? []).join("、") }}</p>
+            </div>
+          </template>
 
           <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
             <label class="label">工坊浏览中转</label>
@@ -2828,71 +2929,6 @@ async function onSyncToSteam() {
             <p class="note faint">
               中转地址不再单独设置：要用自己的 Key 直连 Steam，请在「访问模式」里切到「API 模式」。
             </p>
-          </div>
-        </div>
-
-        <!-- 本地加速 -->
-        <div data-sec="accel" class="card panel">
-          <div class="panel-head">
-            <div class="panel-title">
-              <Icon name="power" :size="16" />
-              <h2>本地加速（仅本程序，不改系统设置）</h2>
-            </div>
-            <span class="status" :class="accelBadge.cls">{{ accelBadge.text }}</span>
-          </div>
-
-          <div class="field">
-            <label class="label">当前状态</label>
-            <div class="row">
-              <button
-                class="btn"
-                :class="{ 'btn-ghost': accel?.running }"
-                :disabled="accelBusy"
-                @click="onToggleAccel()"
-              >
-                {{
-                  accelBusy
-                    ? accel?.running
-                      ? "正在关闭…"
-                      : "正在开启…"
-                    : accel?.running
-                      ? "关闭本地加速"
-                      : "开启本地加速"
-                }}
-              </button>
-              <button class="btn btn-ghost" :disabled="accelBusy" @click="loadAccel()">刷新状态</button>
-            </div>
-            <p v-if="accel?.running" class="note">
-              本程序代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，已覆盖
-              {{ accel.domains.length }} 个 Steam 域名；本次已转发 {{ accel.requests }} 个请求，失败
-              {{ accel.failures }} 个。
-            </p>
-            <p v-else-if="accelBusy" class="note">正在启动本机加速代理，无需管理员授权，稍等片刻。</p>
-            <p v-if="accel?.error" class="note accel-err">{{ accel.error }}</p>
-          </div>
-
-          <div class="field">
-            <label class="label">工作方式</label>
-            <p class="note">
-              开启后在本程序内部运行一个本机加速代理（自动分配空闲端口），只接管本程序自己发出的
-              Steam 社区、商店、工坊、Web API 与图片 CDN 请求，不改 hosts、不占 443、不安装系统根证书、
-              不需要管理员授权。代理先在本机完成 TLS 握手，再向真实服务器发起握手时不携带真实域名的
-              SNI、只凭加密后的 Host 头选择站点，因此不会在握手阶段被明文域名识别拦截；工坊解析、
-              订阅管理、封面抓取、更新检查与网络测试都会自动走这条链路。
-            </p>
-            <p class="note faint">
-              只作用于本程序自己的网络请求，浏览器、Steam 客户端和其他应用不受任何影响；关闭加速或退出
-              SafeRoom 即恢复原来的代理 / 直连。若「网络代理」里填了地址（或系统启用了代理），上游连接
-              会经该代理转发，否则直连上游；白名单外的域名只做透明 TCP 隧道，不做解密。
-            </p>
-            <p v-if="accel?.caFingerprint" class="note faint">
-              本地证书（仅本程序信任，不装入系统）SHA-256 指纹：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
-            </p>
-          </div>
-
-          <div class="field">
-            <label class="label">接管域名（{{ accel?.domains.length ?? 0 }}）</label>
-            <p class="note faint accel-domains">{{ (accel?.domains ?? []).join("、") }}</p>
           </div>
         </div>
 
@@ -2918,7 +2954,8 @@ async function onSyncToSteam() {
                 {{ netBusy ? "测试中…" : netReport ? "重新测试" : "开始测试" }}
               </button>
               <span v-if="netReport" class="net-meta mono">
-                下载 {{ netReport.egress }} · 解析 {{ netReport.proxy ?? "直连" }} ·
+                下载 {{ netReport.egress }} · 解析
+                {{ netReport.proxy ?? (netReport.accel ? "本地加速" : "直连") }} ·
                 {{ netReport.passed }} 通<template v-if="netReport.skipped"
                   >，{{ netReport.skipped }} 跳过</template
                 >
@@ -2966,8 +3003,8 @@ async function onSyncToSteam() {
                 <strong>搜服务器走代理</strong>
                 <p class="note">
                   匿名模式列表来自自建中转（Key 在 Worker 那边）；API 模式直连 Steam。
-                  本地打不开这些域名时打开它，请求改走上面「网络代理」里那份配置；
-                  没配代理就走系统代理。
+                  本地打不开这些域名时打开它，请求改走上面填写的 HTTP 代理地址
+                  （需在网络出口里选择「HTTP 代理」；选「无代理」或「本地加速」时此项不生效）。
                 </p>
               </div>
               <ToggleSwitch
@@ -3309,8 +3346,8 @@ async function onSyncToSteam() {
             </div>
             <p class="note">
               拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）走哪条路，三选一：
-              <strong>直连</strong>不套任何代理，连 Windows 系统代理也不看；
-              <strong>代理</strong>用上面「网络代理」那份配置，没填就跟系统代理走；
+              <strong>直连</strong>不套任何代理；
+              <strong>代理</strong>用上面「网络出口」里保存的 HTTP 代理地址（未选择 HTTP 代理时不生效）；
               <strong>IP 优选</strong>不套代理，把这个域名钉到本机测速最快的 CDN 节点上。
               Steam CDN 在多数网络下直连就能跑满，直连通常更快也不占代理流量。
               切换后排队中的、以及正在下载的任务都会按新方式走。

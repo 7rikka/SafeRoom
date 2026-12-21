@@ -379,6 +379,9 @@ export interface CoverFit {
 /** 封面位置，用于分项保存 */
 export type CoverFitSlot = keyof CoverFit;
 
+/** 网络出口三选一：无代理直连 / 手填 HTTP 代理 / 本地加速 */
+export type ProxyMode = "none" | "http" | "accel";
+
 export interface Settings {
   gameDir: string | null;
   gameDirSource: string | null;
@@ -414,7 +417,9 @@ export interface Settings {
   installMode: InstallMode;
   /** 保存加载顺序时把 addonlist.txt 设成只读（防止游戏退出时把顺序覆盖掉） */
   addonlistLock: boolean;
-  /** 访问 Steam 接口的代理，例如 http://127.0.0.1:7890 */
+  /** 网络出口模式：none 无代理 / http HTTP 代理 / accel 本地加速 */
+  proxyMode: ProxyMode;
+  /** HTTP 代理地址（仅 http 模式使用），例如 http://127.0.0.1:7890 */
   proxy: string | null;
   /** 代理的 HTTP Basic 认证用户名（可空；企业代理一般要） */
   proxyUsername: string | null;
@@ -1198,6 +1203,8 @@ export interface NetCheckReport {
   egress: string;
   /** 实际生效的代理地址（已打码），没配就是 null */
   proxy: string | null;
+  /** 当前是否经本地加速代理（真实出口不是直连） */
+  accel?: boolean;
   items: NetCheckItem[];
   passed: number;
   failed: number;

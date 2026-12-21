@@ -18,6 +18,7 @@ import type {
   SortKey,
   ToggleReport,
   RequestMode,
+  ProxyMode,
 } from "@/types";
 import { DEFAULT_WORKSHOP_RELAY, REQUEST_MODE_ANONYMOUS } from "@/types";
 import { useToast } from "./useToast";
@@ -82,6 +83,8 @@ const requestMode = ref<RequestMode>(REQUEST_MODE_ANONYMOUS);
 const firstRunDone = ref(false);
 /** 工坊浏览中转地址（Cloudflare Worker）：空串表示直连 Steam */
 const workshopRelay = ref(DEFAULT_WORKSHOP_RELAY);
+/** 网络出口模式：none 无代理 / http HTTP 代理 / accel 本地加速 */
+const proxyMode = ref<ProxyMode>("none");
 /** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
 const proxyUsername = ref<string | null>(null);
 /** 代理密码：明文存在 settings.json 里，界面也照实说明 */
@@ -411,6 +414,7 @@ export function useLibrary() {
       addonlistLock.value = boot.settings.addonlistLock ?? true;
       serverViaProxy.value = boot.settings.serverViaProxy ?? true;
       launchOptions.value = boot.settings.launchOptions ?? "";
+      proxyMode.value = boot.settings.proxyMode ?? "none";
       proxy.value = boot.settings.proxy ?? null;
       steamApiKey.value = boot.settings.steamApiKey ?? null;
       requestMode.value = boot.settings.requestMode || REQUEST_MODE_ANONYMOUS;
@@ -1197,8 +1201,8 @@ export function useLibrary() {
    *
    * 配置里存的是两个布尔（老的 `settings.json` 得能直接读），但界面上只有一档成立：
    * * `cdn`    —— 不套代理，把 `cdn.steamusercontent.com` 钉到测速最快的节点
-   * * `proxy`  —— 走「网络代理」里那份地址，没填就跟着 Windows 系统代理
-   * * `direct` —— 一个代理都不套，连系统代理也不看
+   * * `proxy`  —— 用设置里保存的 HTTP 代理地址（网络出口需为「HTTP 代理」）
+   * * `direct` —— 一个代理都不套
    *
    * 老配置里两个开关同开时按「代理」算：走代理时钉 IP 本来就不生效。
    */
@@ -1449,11 +1453,31 @@ export function useLibrary() {
       proxy.value = saved;
       // 地址里若自带 user:pass@，后端会把它拆进两个字段，这里跟着刷一下
       const fresh = await api.settings();
+      proxyMode.value = fresh.proxyMode ?? (saved ? "http" : "none");
       proxyUsername.value = fresh.proxyUsername ?? null;
       proxyPassword.value = fresh.proxyPassword ?? null;
       if (settingsRef.value) settingsRef.value = fresh;
-      toast.success(saved ? "代理已保存" : "已切换为直连");
+      toast.success(saved ? "HTTP 代理已启用" : "已切换为无代理（直连）");
       return saved;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 切换网络出口三选一；后端返回整份配置，一次同步 proxyMode / proxy 等字段 */
+  async function setProxyMode(mode: ProxyMode) {
+    try {
+      const fresh = await api.setProxyMode(mode);
+      proxyMode.value = fresh.proxyMode ?? mode;
+      proxy.value = fresh.proxy ?? null;
+      proxyUsername.value = fresh.proxyUsername ?? null;
+      proxyPassword.value = fresh.proxyPassword ?? null;
+      if (settingsRef.value) settingsRef.value = fresh;
+      const label =
+        mode === "accel" ? "本地加速" : mode === "http" ? "HTTP 代理" : "无代理（直连）";
+      toast.success(`网络出口已切换为${label}`);
+      return fresh;
     } catch (err) {
       toast.error(toMessage(err));
       return null;
@@ -2034,6 +2058,8 @@ export function useLibrary() {
     addonlistLock,
     serverViaProxy,
     setServerViaProxy,
+    proxyMode,
+    setProxyMode,
     proxy,
     steamApiKey,
     requestMode,

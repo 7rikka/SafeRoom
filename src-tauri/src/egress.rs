@@ -3,9 +3,11 @@
 //! 配置里仍然是两个布尔（`download_via_proxy` + `download_cdn_optimize`），因为
 //! 老版本写下的 `settings.json` 得能直接读。但界面上只暴露三档，一次只有一个成立：
 //!
-//! * 直连   —— 一个代理都不套，连 Windows 系统代理也不看；不钉节点。
-//! * 代理   —— 用「网络代理」里那份地址，没填就跟系统代理走。
+//! * 直连   —— 一个代理都不套；不钉节点。
+//! * 代理   —— 用设置里保存的 HTTP 代理地址（仅 HTTP 代理模式生效）。
 //! * IP 优选 —— 不套代理，把 `cdn.steamusercontent.com` 钉到测速最快的节点上。
+//!
+//! 另有 `accel` 标记：本地加速正在运行时请求实际走本机回环代理，`describe()` 报「本地加速」。
 //!
 //! 代理和优选互斥是硬的：走代理时 resolver 看到的是代理主机，钉 IP 没有意义。
 //!
@@ -20,10 +22,12 @@ use crate::settings::Settings;
 /// 一次下载实际要用的出口。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Egress {
-    /// 已解析好的代理地址；`None` = 直连。
+    /// 已解析好的 HTTP 代理地址；`None` = 没走 HTTP 代理。
     pub proxy: Option<String>,
-    /// 是否钉 CDN 节点（和 `proxy` 互斥）。
+    /// 是否钉 CDN 节点（和 `proxy`、`accel` 互斥）。
     pub cdn: bool,
+    /// 本地加速正在运行：请求实际走本机回环加速代理（不是普通直连）。
+    pub accel: bool,
 }
 
 impl Egress {
@@ -31,10 +35,11 @@ impl Egress {
     ///
     /// 代理地址要先打码：调试窗口的日志会被截图发出去，带着密码不合适。
     pub fn describe(&self) -> String {
-        match (&self.proxy, self.cdn) {
-            (Some(proxy), _) => format!("代理 {}", crate::workshop::mask_proxy(proxy)),
-            (None, true) => "IP 优选".to_string(),
-            (None, false) => "直连".to_string(),
+        match (&self.proxy, self.cdn, self.accel) {
+            (Some(proxy), _, _) => format!("代理 {}", crate::workshop::mask_proxy(proxy)),
+            (None, _, true) => "本地加速".to_string(),
+            (None, true, false) => "IP 优选".to_string(),
+            (None, false, false) => "直连".to_string(),
         }
     }
 }
@@ -48,9 +53,12 @@ fn cell() -> &'static Mutex<Option<Egress>> {
 /// 按配置算出「应该用哪条路」。解析失败 / 没填地址都按直连处理：
 /// 真正的错误会在解析直链那一步以更清楚的文案报出来。
 pub fn of(settings: &Settings) -> Egress {
+    let accel = crate::accel::is_running();
     Egress {
         proxy: crate::workshop::download_proxy(settings),
-        cdn: settings.download_cdn_optimize && !settings.download_via_proxy,
+        // 本地加速开着时所有请求都进本机代理，钉节点没意义，也不再报「IP 优选」
+        cdn: settings.download_cdn_optimize && !settings.download_via_proxy && !accel,
+        accel,
     }
 }
 

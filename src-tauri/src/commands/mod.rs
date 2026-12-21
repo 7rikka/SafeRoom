@@ -90,7 +90,8 @@ pub(crate) mod prelude {
     pub(crate) use crate::logs;
     pub(crate) use crate::servers::{self, ServerInfo};
     pub(crate) use crate::settings::{
-        InstallMode, LibraryEntry, LibraryKind, Settings, REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY,
+        InstallMode, LibraryEntry, LibraryKind, Settings, PROXY_MODE_ACCEL, PROXY_MODE_HTTP,
+        PROXY_MODE_NONE, REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY,
     };
     pub(crate) use crate::spray::{self, PixelFormat, SprayOptions};
     pub(crate) use crate::state::AppState;

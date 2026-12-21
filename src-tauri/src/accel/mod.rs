@@ -162,12 +162,9 @@ pub async fn start(state: &AppState) -> AppResult<AccelStatus> {
     }
 
     let authority = Arc::new(ca::Authority::load_or_create(&dir)?);
-    // 上游出口沿用「设置 → 网络代理」的解析结果（手填优先，其次系统代理）
-    let settings_proxy = state.settings().ok().and_then(|s| s.proxy_url());
-    let upstream_proxy = crate::workshop::resolve_proxy(settings_proxy.as_deref())
-        .ok()
-        .flatten();
-    let cfg = proxy::ProxyConfig { upstream_proxy };
+    // 三种网络出口互斥：本地加速模式下直接向上游建连（DoH 解析 + 不携带 SNI 的握手），
+    // 不再串联 HTTP 代理
+    let cfg = proxy::ProxyConfig { upstream_proxy: None };
     let running = proxy::start_proxy(0, authority, cfg).await.map_err(|e| {
         set_error(Some(e.to_string()));
         e

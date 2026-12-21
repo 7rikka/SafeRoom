@@ -74,6 +74,8 @@ pub struct Report {
     pub egress: String,
     /// 实际生效的代理地址（已打码），没配就是 `None`
     pub proxy: Option<String>,
+    /// 当前是否经本地加速代理（真实出口不是直连）
+    pub accel: bool,
     pub items: Vec<Item>,
     /// 通的条数（含慢 / 5xx）
     pub passed: usize,
@@ -402,11 +404,15 @@ fn check_cdn(ctx: &Ctx) -> Item {
     };
     let outcome = agent.get(&target).call();
 
-    // 结论里带上「这条路现在是哪条」：直连 / 代理 / 钉在哪个节点
-    let mut detail = match (&ctx.egress.proxy, pinned) {
-        (Some(p), _) => format!("经代理 {}", crate::workshop::mask_proxy(p)),
-        (None, Some(t)) => format!("经优选节点 {}", t.ip),
-        (None, None) => "直连（系统 DNS）".to_string(),
+    // 结论里带上「这条路现在是哪条」：直连 / 代理 / 本地加速 / 钉在哪个节点
+    let mut detail = if ctx.egress.accel {
+        "经本地加速（本机回环代理）".to_string()
+    } else {
+        match (&ctx.egress.proxy, pinned) {
+            (Some(p), _) => format!("经代理 {}", crate::workshop::mask_proxy(p)),
+            (None, Some(t)) => format!("经优选节点 {}", t.ip),
+            (None, None) => "直连（系统 DNS）".to_string(),
+        }
     };
     if node.is_none() && ctx.egress.cdn {
         detail.push_str("；优选池为空，先跑一轮测速");
@@ -544,6 +550,7 @@ pub fn run(settings: &Settings) -> Report {
     Report {
         egress: ctx.egress.describe(),
         proxy: ctx.proxy.as_deref().map(crate::workshop::mask_proxy),
+        accel: ctx.egress.accel,
         items,
         passed,
         failed,

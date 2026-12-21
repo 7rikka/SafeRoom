@@ -327,6 +327,25 @@ pub fn run_with(initial: Option<String>) {
 
             logs::attach(handle.clone());
             logs::set_enabled(debug_on);
+            // 网络出口选了「本地加速」：启动后自动拉起本机回环加速代理（无需管理员权限）
+            {
+                let boot = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = boot.state::<AppState>();
+                    let wanted = st
+                        .settings()
+                        .map(|s| s.effective_proxy_mode() == crate::settings::PROXY_MODE_ACCEL)
+                        .unwrap_or(false);
+                    if wanted {
+                        if let Err(e) = crate::accel::start(&st).await {
+                            crate::logs::warn(
+                                "accel",
+                                format!("启动时自动开启本地加速失败：{e}"),
+                            );
+                        }
+                    }
+                });
+            }
             // 上次退出时还在排队的任务（没开始下过，restore 里保持 queued）重启后接着下：
             // 不在这里拉起 worker，队列会一直停在「排队中」不动。
             if handle.state::<AppState>().downloads.has_queued() {
@@ -668,6 +687,7 @@ pub fn run_with(initial: Option<String>) {
             commands::vpk_pack,
             commands::window_reveal,
             commands::proxy_set,
+            commands::proxy_mode_set,
             commands::steam_key_set,
             commands::request_mode_set,
             commands::steam_key_verify,

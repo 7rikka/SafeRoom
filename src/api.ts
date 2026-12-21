@@ -70,6 +70,7 @@ import type {
   ServerInfo,
   ServerBlockRule,
   Settings,
+  ProxyMode,
   PhonemeId,
   SoundCacheAnalysis,
   SoundCacheDialogue,
@@ -358,6 +359,7 @@ const COMMAND_ZH: Record<string, string> = {
   path_open: "打开本地路径",
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
+  proxy_mode_set: "设置网络出口",
   proxy_auth_set: "设置代理账号",
   request_mode_set: "设置访问模式",
   steam_key_set: "保存 Steam Key",
@@ -2044,6 +2046,10 @@ export const api = {
 
   setProxy: (proxy: string) =>
     call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
+
+  /** 切换网络出口三选一：无代理 / HTTP 代理 / 本地加速；返回整份新设置 */
+  setProxyMode: (mode: ProxyMode) =>
+    call<Settings>("proxy_mode_set", { mode }, () => mockApi.setProxyMode(mode)),
 
   /** 选择访问模式；返回整份新设置，一次同步所有相关字段 */
   setRequestMode: (mode: RequestMode, key: string | null) =>

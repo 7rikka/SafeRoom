@@ -501,26 +501,20 @@ fn agent_timed_inner(proxy: Option<&str>, total: Duration, use_accel: bool) -> A
 
 /// 给别的模块复用的一次性 HTTPS 请求（图片大小探测 / 保存 / 代抓外链图）。
 ///
-/// `proxy` 传「设置 → 网络代理」里那份配置；传 `None` 就跟系统代理走。
+/// `proxy` 传「设置 → 网络出口」里 HTTP 代理模式保存的地址；`None` 就是直连（本地加速在 agent 内部优先接管）。
 /// 图片链路和 Steam 接口保持一致，用户在设置里填的代理要真的生效。
 pub fn http_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     agent(proxy)
 }
 
-/// 实际使用的代理地址：手填的优先（填错要报错），没填就跟着系统代理走。
+/// 解析一个手填代理地址：空 = 直连（`None`），填了就得是合法的 HTTP 代理地址。
 ///
-/// 为什么要跟系统代理：`steamcommunity.com` 在很多国内网络下 DNS 被污染，
-/// 但用户浏览器里的 Clash / v2rayN 早就开着系统代理了。应用若只认自己的配置，
-/// 就会出现「浏览器能打开工坊页面、这里却拿不到作者昵称」的割裂。
+/// 不再回退 Windows 系统代理：设置页的网络出口是明确的三选一（无代理 / HTTP
+/// 代理 / 本地加速），选了「无代理」就真的直连，系统里残留的代理开关不参与。
+/// 需要代理的用户在设置里自己填或选本地加速。
 pub fn resolve_proxy(explicit: Option<&str>) -> AppResult<Option<String>> {
     let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) else {
-        // 单测跑的是 `127.0.0.1` 上的本地 HTTP 服务，ureq 没有 NO_PROXY 这回事，
-        // 套上系统代理只会被转发出去换回一个 502；测试态一律直连。
-        if cfg!(test) {
-            return Ok(None);
-        }
-        // 自动探测失败就当直连：系统里残留一个坏配置，不该让应用彻底上不了网
-        return Ok(system_proxy());
+        return Ok(None);
     };
     validate_proxy(raw).map(Some)
 }
@@ -1246,18 +1240,13 @@ fn rate_limited_message() -> String {
 
 /// 拉取工坊物品详情。
 pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<WorkshopItem> {
-    let proxy_desc = match resolve_proxy(settings.proxy.as_deref()) {
-        Ok(Some(url)) => {
-            if settings
-                .proxy
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-            {
-                format!("{url}（系统代理）")
+    let proxy_desc = match resolve_proxy(settings.proxy_url().as_deref()) {
+        Ok(Some(url)) => format!("HTTP 代理 {}", crate::workshop::mask_proxy(&url)),
+        Ok(None) if settings.effective_proxy_mode() == crate::settings::PROXY_MODE_ACCEL => {
+            if crate::accel::is_running() {
+                "本地加速".to_string()
             } else {
-                url
+                "本地加速（未运行，直连）".to_string()
             }
         }
         Ok(None) => "直连".to_string(),
