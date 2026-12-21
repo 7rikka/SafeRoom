@@ -1267,8 +1267,12 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
         // 给 45 秒是留足余量：宁可转一会儿，也别在最后一秒把已经拉了一半的请求掐掉。
         .timeout_global(Some(Duration::from_secs(45)))
         .user_agent(crate::ua::USER_AGENT);
-    if let Some(tls) = crate::accel::ureq_tls_config() {
-        builder = builder.tls_config(tls);
+    // 本地加速开启：请求交给本机加速代理（Steam 域名解密转发，其余域名透明隧道）
+    if let Some(a) = crate::accel::ureq_accel() {
+        let parsed = ureq::Proxy::new(&a.proxy_url)
+            .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
+        let config = builder.tls_config(a.tls).proxy(Some(parsed)).build();
+        return Ok(ureq::Agent::new_with_config(config));
     }
     if via_proxy {
         let raw = match explicit.map(str::trim).filter(|s| !s.is_empty()) {

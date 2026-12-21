@@ -460,14 +460,29 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
 /// 只有「重试」那一次会传更短的值：第一轮已经等满 15 秒了，第二轮再等同样久，
 /// 用户看到的就是半分钟没反应——这段时间足够他以为程序卡死。
 fn agent_timed(proxy: Option<&str>, total: Duration) -> AppResult<ureq::Agent> {
+    agent_timed_inner(proxy, total, true)
+}
+
+/// 不经本地加速的直通 agent：给本地加速代理自己解析上游（DoH）用，避免绕回本机代理。
+pub(crate) fn direct_http_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
+    agent_timed_inner(proxy, Duration::from_secs(15), false)
+}
+
+fn agent_timed_inner(proxy: Option<&str>, total: Duration, use_accel: bool) -> AppResult<ureq::Agent> {
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(6)))
         .timeout_global(Some(total))
         .user_agent(USER_AGENT);
 
-    // 本地加速开启后，Steam 域名的请求会先到本机反向代理；信任本地根证书才能握手成功
-    if let Some(tls) = crate::accel::ureq_tls_config() {
-        builder = builder.tls_config(tls);
+    // 本地加速开启：本程序的请求统一交给本机加速代理，并信任它出示的本地证书。
+    // 上游出口（设置里的网络代理或直连）由加速代理自己处理，这里不再直连设置里的代理。
+    if use_accel {
+        if let Some(a) = crate::accel::ureq_accel() {
+            let parsed = ureq::Proxy::new(&a.proxy_url)
+                .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
+            builder = builder.tls_config(a.tls).proxy(Some(parsed));
+            return Ok(ureq::Agent::new_with_config(builder.build()));
+        }
     }
 
     match resolve_proxy(proxy)? {
@@ -3452,7 +3467,9 @@ pub(crate) fn download_agent_at(
     proxy: Option<&str>,
     target: Option<&crate::cdn_ip::CdnTarget>,
 ) -> AppResult<ureq::Agent> {
-    let pinned = target.filter(|_| proxy.is_none());
+    let accel = crate::accel::ureq_accel();
+    // 加速开启时请求统一进本机加速代理，钉 IP 不再单独生效（代理自己决定上游出口）
+    let pinned = target.filter(|_| proxy.is_none() && accel.is_none());
     // 钉了 IP 就不需要 DNS 那 12s 的容错窗口：连接失败会立刻换下一个节点，
     // 慢吞吞地等只会把「这个节点不行」的结论拖后。
     let connect = if pinned.is_some() {
@@ -3467,11 +3484,11 @@ pub(crate) fn download_agent_at(
         .timeout_per_read(Some(Duration::from_secs(45)))
         .timeout_per_write(Some(Duration::from_secs(30)))
         .user_agent(USER_AGENT);
-    if let Some(tls) = crate::accel::ureq_tls_config() {
-        builder = builder.tls_config(tls);
-    }
-
-    if let Some(url) = proxy {
+    if let Some(a) = accel {
+        let parsed = ureq::Proxy::new(&a.proxy_url)
+            .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
+        builder = builder.tls_config(a.tls).proxy(Some(parsed));
+    } else if let Some(url) = proxy {
         let parsed = ureq::Proxy::new(url)
             .map_err(|e| AppError::Proxy(format!("地址无效（{url}）：{e}")))?;
         builder = builder.proxy(Some(parsed));

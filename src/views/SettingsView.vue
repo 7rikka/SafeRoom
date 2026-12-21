@@ -247,7 +247,7 @@ const SECTIONS = [
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
   { key: "proxy", label: "代理", full: "网络代理（工坊解析）" },
-  { key: "accel", label: "加速", full: "本地加速（Steam 网页与工坊）" },
+  { key: "accel", label: "加速", full: "本地加速（仅本程序）" },
   { key: "netcheck", label: "连通", full: "网络测试（连通性）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
@@ -1508,7 +1508,7 @@ const accelBusy = ref(false);
 let accelTimer: number | null = null;
 
 const accelBadge = computed(() => {
-  if (accelBusy.value) return { text: accel.value?.running ? "关闭中" : "等待授权", cls: "" };
+  if (accelBusy.value) return { text: accel.value?.running ? "关闭中" : "开启中", cls: "" };
   if (accel.value?.running) return { text: "运行中", cls: "ok" };
   if (accel.value?.error) return { text: "未开启", cls: "bad" };
   return { text: "未开启", cls: "" };
@@ -1527,9 +1527,8 @@ async function onToggleAccel() {
   const wasRunning = accel.value?.running === true;
   accelBusy.value = true;
   try {
-    // 开启会弹一次管理员授权框，授权期间后端最多等 120 秒
     accel.value = wasRunning ? await api.accelStop() : await api.accelStart();
-    toast.success(wasRunning ? "本地加速已关闭，hosts 与根证书已还原" : "本地加速已开启");
+    toast.success(wasRunning ? "本地加速已关闭" : "本地加速已开启（仅作用于本程序）");
   } catch (err) {
     toast.error(toMessage(err));
     await loadAccel();
@@ -2837,7 +2836,7 @@ async function onSyncToSteam() {
           <div class="panel-head">
             <div class="panel-title">
               <Icon name="power" :size="16" />
-              <h2>本地加速（Steam 网页与工坊）</h2>
+              <h2>本地加速（仅本程序，不改系统设置）</h2>
             </div>
             <span class="status" :class="accelBadge.cls">{{ accelBadge.text }}</span>
           </div>
@@ -2855,7 +2854,7 @@ async function onSyncToSteam() {
                   accelBusy
                     ? accel?.running
                       ? "正在关闭…"
-                      : "等待管理员授权…"
+                      : "正在开启…"
                     : accel?.running
                       ? "关闭本地加速"
                       : "开启本地加速"
@@ -2864,31 +2863,30 @@ async function onSyncToSteam() {
               <button class="btn btn-ghost" :disabled="accelBusy" @click="loadAccel()">刷新状态</button>
             </div>
             <p v-if="accel?.running" class="note">
-              本机反向代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，已接管
-              {{ accel.domains.length }} 个域名；本次已转发 {{ accel.requests }} 个请求，失败
+              本程序代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，已覆盖
+              {{ accel.domains.length }} 个 Steam 域名；本次已转发 {{ accel.requests }} 个请求，失败
               {{ accel.failures }} 个。
             </p>
-            <p v-else-if="accelBusy" class="note">
-              请在系统弹出的管理员授权框里点「是」；授权后会自动改写 hosts、安装本地根证书并刷新
-              DNS 缓存。
-            </p>
+            <p v-else-if="accelBusy" class="note">正在启动本机加速代理，无需管理员授权，稍等片刻。</p>
             <p v-if="accel?.error" class="note accel-err">{{ accel.error }}</p>
           </div>
 
           <div class="field">
             <label class="label">工作方式</label>
             <p class="note">
-              开启后在本机 443 端口运行反向代理，并把 Steam 社区、商店、工坊、Web API 与图片 CDN
-              的域名指到本机（hosts 区块 + 系统受信任根证书，需要管理员授权）。代理会先在本机完成
-              TLS 握手，再向真实服务器发起握手时不携带真实域名的 SNI、只凭加密后的 Host
-              头选择站点，因此不会在握手阶段被明文域名识别拦截；本程序的工坊解析、订阅管理与封面抓取会同时信任本地根证书，自动走同一条链路。
+              开启后在本程序内部运行一个本机加速代理（自动分配空闲端口），只接管本程序自己发出的
+              Steam 社区、商店、工坊、Web API 与图片 CDN 请求，不改 hosts、不占 443、不安装系统根证书、
+              不需要管理员授权。代理先在本机完成 TLS 握手，再向真实服务器发起握手时不携带真实域名的
+              SNI、只凭加密后的 Host 头选择站点，因此不会在握手阶段被明文域名识别拦截；工坊解析、
+              订阅管理、封面抓取、更新检查与网络测试都会自动走这条链路。
             </p>
             <p class="note faint">
-              只接管白名单内的域名，不改变其他应用的网络路由；关闭本地加速或退出 SafeRoom 时会自动还原
-              hosts 并移除根证书。若「网络代理」里填了地址，上游连接会经该代理转发，否则直连上游。
+              只作用于本程序自己的网络请求，浏览器、Steam 客户端和其他应用不受任何影响；关闭加速或退出
+              SafeRoom 即恢复原来的代理 / 直连。若「网络代理」里填了地址（或系统启用了代理），上游连接
+              会经该代理转发，否则直连上游；白名单外的域名只做透明 TCP 隧道，不做解密。
             </p>
             <p v-if="accel?.caFingerprint" class="note faint">
-              本地根证书 SHA-256 指纹：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
+              本地证书（仅本程序信任，不装入系统）SHA-256 指纹：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
             </p>
           </div>
 

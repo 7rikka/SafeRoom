@@ -773,8 +773,10 @@ fn probe_config() -> Config {
         .timeout_connect(Some(Duration::from_secs(3)))
         .timeout_global(Some(Duration::from_secs(4)))
         .user_agent(crate::ua::USER_AGENT);
-    if let Some(tls) = crate::accel::ureq_tls_config() {
-        builder = builder.tls_config(tls);
+    if let Some(a) = crate::accel::ureq_accel() {
+        if let Ok(proxy) = ureq::Proxy::new(&a.proxy_url) {
+            builder = builder.tls_config(a.tls).proxy(Some(proxy));
+        }
     }
     builder.build()
 }

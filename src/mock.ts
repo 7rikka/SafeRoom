@@ -1016,10 +1016,10 @@ function fakeVtfPreview(w: number, h: number, level: number, frame: number): Vtf
   };
 }
 
-/** 演示环境的本地加速状态：不碰系统 hosts、证书和真实端口，只切开关给界面看 */
+/** 演示环境的本地加速状态：不碰系统设置和真实端口，只切开关给界面看 */
 let mockAccel: AccelStatus = {
   running: false,
-  port: 443,
+  port: 18443,
   domains: [
     "steamcommunity.com",
     "www.steamcommunity.com",

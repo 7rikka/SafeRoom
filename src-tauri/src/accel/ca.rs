@@ -1,7 +1,7 @@
-//! 本地根证书与按域名即时签发的叶子证书。
+//! 本地根证书与按域名签发的叶子证书。
 //!
 //! 根证书只在第一次开启加速时生成，私钥留在配置目录里，不上传、不外传；
-//! 客户端信任它之后，才愿意接受本地反向代理出示的站点证书。
+//! 它只被注入到本程序自己的 HTTP 客户端的信任库里，不安装进系统证书库。
 //! 叶子证书只对白名单域名签发，缓存到进程退出为止。
 
 use std::path::{Path, PathBuf};
@@ -22,12 +22,10 @@ const CA_KEY_FILE: &str = "ca.key.pem";
 pub struct Authority {
     ca_cert: Certificate,
     ca_key: KeyPair,
-    /// 用于信任库与证书库安装的原始根证书 DER。
+    /// 根证书 DER（给白名单叶子证书拼链、注入 ureq 信任库）。
     ca_der: Vec<u8>,
-    /// PEM 形式（给 curl 等外部排查用）。
+    /// PEM 形式（排查问题时可直接阅读）。
     ca_pem: String,
-    /// SHA-1 指纹（大写十六进制），证书库按它查找/删除。
-    sha1: String,
     /// SHA-256 指纹（大写、冒号分隔），界面展示用。
     sha256_display: String,
 }
@@ -35,7 +33,6 @@ pub struct Authority {
 impl std::fmt::Debug for Authority {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Authority")
-            .field("sha1", &self.sha1)
             .field("sha256", &self.sha256_display)
             .finish()
     }
@@ -52,12 +49,12 @@ impl Authority {
 
         if let (Ok(der), Ok(key_pem)) = (std::fs::read(&cert_path), std::fs::read_to_string(&key_path))
         {
-            if let Ok(authority) = Self::from_parts(dir, der, &key_pem) {
+            if let Ok(authority) = Self::from_parts(der, &key_pem) {
                 return Ok(authority);
             }
         }
 
-        let authority = Self::generate(dir)?;
+        let authority = Self::generate()?;
         std::fs::write(&cert_path, &authority.ca_der)
             .map_err(|e| AppError::other(format!("写入根证书失败：{e}")))?;
         std::fs::write(&pem_path, &authority.ca_pem)
@@ -67,16 +64,16 @@ impl Authority {
         Ok(authority)
     }
 
-    /// 只读加载：用于查询指纹、给本程序 HTTP 客户端拼接信任根。
+    /// 只读加载：用于查询指纹。
     pub fn load(dir: &Path) -> AppResult<Self> {
         let der = std::fs::read(dir.join(CA_CERT_FILE))
             .map_err(|e| AppError::other(format!("读取根证书失败：{e}")))?;
         let key_pem = std::fs::read_to_string(dir.join(CA_KEY_FILE))
             .map_err(|e| AppError::other(format!("读取根证书私钥失败：{e}")))?;
-        Self::from_parts(dir, der, &key_pem)
+        Self::from_parts(der, &key_pem)
     }
 
-    fn generate(dir: &Path) -> AppResult<Self> {
+    fn generate() -> AppResult<Self> {
         let ca_key = KeyPair::generate().map_err(|e| AppError::other(format!("生成根证书密钥失败：{e}")))?;
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -84,7 +81,7 @@ impl Authority {
         params.distinguished_name.push(DnType::OrganizationName, "SafeRoom");
         params.distinguished_name.push(DnType::CommonName, "SafeRoom Local Accel Root CA");
         params.use_authority_key_identifier_extension = true;
-        // 根证书固定 20 年有效期：重装/更新应用不用反复让用户确认信任
+        // 根证书固定 20 年有效期：重装/更新应用不用重新生成
         let now = time::OffsetDateTime::now_utc();
         params.not_before = now - time::Duration::days(1);
         params.not_after = now + time::Duration::days(365 * 20);
@@ -93,13 +90,11 @@ impl Authority {
             .map_err(|e| AppError::other(format!("签发根证书失败：{e}")))?;
         let ca_der = ca_cert.der().to_vec();
         let ca_pem = ca_cert.pem();
-        let sha1 = sha1_hex(&ca_der);
         let sha256_display = sha256_display(&ca_der);
-        let _ = dir;
-        Ok(Self { ca_cert, ca_key, ca_der, ca_pem, sha1, sha256_display })
+        Ok(Self { ca_cert, ca_key, ca_der, ca_pem, sha256_display })
     }
 
-    fn from_parts(_dir: &Path, der: Vec<u8>, key_pem: &str) -> AppResult<Self> {
+    fn from_parts(der: Vec<u8>, key_pem: &str) -> AppResult<Self> {
         let ca_key = KeyPair::from_pem(key_pem)
             .map_err(|e| AppError::other(format!("根证书私钥解析失败：{e}")))?;
         let der_owned = CertificateDer::from(der.clone());
@@ -109,9 +104,8 @@ impl Authority {
             .self_signed(&ca_key)
             .map_err(|e| AppError::other(format!("重建根证书签发器失败：{e}")))?;
         let ca_pem = pem_encode("CERTIFICATE", &der);
-        let sha1 = sha1_hex(&der);
         let sha256_display = sha256_display(&der);
-        Ok(Self { ca_cert, ca_key, ca_der: der, ca_pem, sha1, sha256_display })
+        Ok(Self { ca_cert, ca_key, ca_der: der, ca_pem, sha256_display })
     }
 
     /// 为白名单域名签发一张叶子证书，返回证书链（叶子 + 根）和 PKCS#8 私钥。
@@ -131,7 +125,7 @@ impl Authority {
         params.use_authority_key_identifier_extension = true;
         let now = time::OffsetDateTime::now_utc();
         params.not_before = now - time::Duration::days(1);
-        // 主流浏览器对叶子证书有效期的上限是 398 天，取 397 留一天余量
+        // 主流客户端对叶子证书有效期的上限是 398 天，取 397 留一天余量
         params.not_after = now + time::Duration::days(397);
         let cert = params
             .signed_by(&leaf_key, &self.ca_cert, &self.ca_key)
@@ -140,10 +134,6 @@ impl Authority {
         let ca_der: CertificateDer<'static> = CertificateDer::from(self.ca_der.clone());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         Ok((vec![leaf_der, ca_der], key_der))
-    }
-
-    pub fn sha1(&self) -> &str {
-        &self.sha1
     }
 
     pub fn sha256_display(&self) -> &str {
@@ -160,7 +150,7 @@ impl Authority {
         &self.ca_pem
     }
 
-    /// 根证书落盘文件名（证书库安装用）。
+    /// 根证书落盘文件（注入 ureq 信任库时读取）。
     pub fn cert_file(dir: &Path) -> PathBuf {
         dir.join(CA_CERT_FILE)
     }
@@ -196,91 +186,11 @@ fn hex_upper(bytes: &[u8], sep: &str) -> String {
     out
 }
 
-fn sha1_hex(der: &[u8]) -> String {
-    use sha1_crate::{Digest, Sha1};
-    let mut h = Sha1::new();
-    h.update(der);
-    hex_upper(&h.finalize(), "")
-}
-
 fn sha256_display(der: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(der);
     hex_upper(&h.finalize(), ":")
-}
-
-// -------- Windows 证书库 / DNS 缓存 --------
-
-/// 把根证书安装进本机受信任根证书存储（需要管理员权限，由提权辅助进程调用）。
-pub fn install_root(cert_file: &Path) -> Result<(), String> {
-    let out = run_certutil(&["-addstore", "-f", "Root", &cert_file.to_string_lossy()])?;
-    if out.status {
-        Ok(())
-    } else {
-        Err(format!("导入受信任根证书失败：{}", out.text))
-    }
-}
-
-/// 按 SHA-1 指纹从受信任根证书存储中移除根证书；已不存在也算成功。
-pub fn remove_root(sha1: &str) -> Result<(), String> {
-    let out = run_certutil(&["-delstore", "Root", sha1])?;
-    if out.status || out.text.contains("0x80092012") || out.text.contains("not found") {
-        Ok(())
-    } else {
-        Err(format!("移除受信任根证书失败：{}", out.text))
-    }
-}
-
-struct CertutilOut {
-    status: bool,
-    text: String,
-}
-
-fn certutil_exe() -> PathBuf {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
-    let candidate = PathBuf::from(root).join("System32").join("certutil.exe");
-    if candidate.exists() {
-        candidate
-    } else {
-        PathBuf::from("certutil.exe")
-    }
-}
-
-fn run_certutil(args: &[&str]) -> Result<CertutilOut, String> {
-    #[cfg(not(windows))]
-    {
-        let _ = args;
-        return Err("本地加速目前只支持 Windows".to_string());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = Command::new(certutil_exe())
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("无法调用 certutil：{e}"))?;
-        let text = String::from_utf8_lossy(&output.stdout).into_owned()
-            + &String::from_utf8_lossy(&output.stderr);
-        Ok(CertutilOut { status: output.status.success(), text })
-    }
-}
-
-/// 刷新系统 DNS 缓存（改完 hosts 后调用；失败不影响主流程）。
-pub fn flush_dns() {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("ipconfig")
-            .arg("/flushdns")
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
-    }
 }
 
 #[cfg(test)]
@@ -304,17 +214,16 @@ mod tests {
         let dir = temp_dir();
         let first = Authority::load_or_create(&dir).unwrap();
         let first_der = first.der().to_vec();
-        let first_sha1 = first.sha1().to_string();
-        assert_eq!(first_sha1.len(), 40);
+        let first_fp = first.sha256_display().to_string();
         assert!(first.pem().starts_with("-----BEGIN CERTIFICATE-----"));
-        assert_eq!(first.sha256_display().split(':').count(), 32);
+        assert_eq!(first_fp.split(':').count(), 32);
 
         let second = Authority::load_or_create(&dir).unwrap();
         assert_eq!(second.der(), first_der.as_slice());
-        assert_eq!(second.sha1(), first_sha1);
+        assert_eq!(second.sha256_display(), first_fp);
 
         let loaded = Authority::load(&dir).unwrap();
-        assert_eq!(loaded.sha1(), first_sha1);
+        assert_eq!(loaded.sha256_display(), first_fp);
         assert!(std::fs::read_to_string(dir.join(CA_KEY_FILE)).unwrap().contains("PRIVATE KEY"));
         let _ = std::fs::remove_dir_all(&dir);
     }

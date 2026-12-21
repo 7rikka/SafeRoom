@@ -76,7 +76,6 @@ webpki-roots = "1"
 # 叶子证书有效期按当前时间计算
 time = "0.3"
 # 根证书指纹：SHA-1 供系统证书库按指纹删除，SHA-256 供界面显示
-sha1_crate = { package = "sha1", version = "0.10" }
 
 [dev-dependencies]
 # 只在单测里造一份 7z 样本；运行时只读，不带压缩功能进成品

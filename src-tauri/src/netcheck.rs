@@ -114,8 +114,12 @@ impl Ctx {
             .timeout_global(Some(BUDGET))
             .http_status_as_error(false)
             .user_agent(crate::ua::USER_AGENT);
-        if let Some(tls) = crate::accel::ureq_tls_config() {
-            builder = builder.tls_config(tls);
+        // 本地加速开启：所有请求（含非 Steam 探针）都交给本机加速代理统一转发
+        if let Some(a) = crate::accel::ureq_accel() {
+            let parsed = ureq::Proxy::new(&a.proxy_url)
+                .map_err(|e| format!("本地加速代理地址无效（{}）：{e}", a.proxy_url))?;
+            let config = builder.tls_config(a.tls).proxy(Some(parsed)).build();
+            return Ok(ureq::Agent::new_with_config(config));
         }
         builder = match self.proxy.as_deref() {
             Some(url) => builder.proxy(Some(

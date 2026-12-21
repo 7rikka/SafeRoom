@@ -1,23 +1,22 @@
-//! 本地加速：把 Steam 网页 / 工坊 / 图片域名的流量接管到本机反向代理。
+//! 本地加速：只接本程序自己的 HTTP 请求，不改系统网络配置。
 //!
 //! 组成：
-//! - [`ca`]：本地根证书与按域名即时签发的叶子证书；
-//! - [`hosts`]：带起止标记的 hosts 区块，可幂等写入与还原；
-//! - [`proxy`]：本机 443 的 TLS 终止与上游转发（上游 ClientHello 不带真实域名 SNI）；
-//! - [`helper`]：管理员辅助进程（改 hosts、装证书、刷 DNS，主进程退出后自动还原）；
+//! - [`ca`]：本地根证书与按域名签发的叶子证书（只注入本程序 ureq 客户端的信任库）；
+//! - [`proxy`]：本机回环上的正向代理（自动分配空闲端口），白名单 Steam 域名终止 TLS
+//!   后转发（上游 ClientHello 不带真实域名 SNI），其余域名只做透明隧道；
 //! - [`rules`]：域名白名单。
 //!
-//! 主进程本身不提权：启动代理（本机端口）在本进程完成，涉及系统目录的操作交给辅助进程。
+//! 开启后，本程序的 `ureq` 客户端会把代理设为 `http://127.0.0.1:<端口>` 并信任本地根证书；
+//! 不写 hosts、不占 443、不装系统根证书、不需要管理员权限，对浏览器 / Steam 客户端 /
+//! 其他应用零影响。
 
 mod ca;
-mod helper;
-mod hosts;
 mod proxy;
 mod rules;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tokio::sync::oneshot;
@@ -25,14 +24,8 @@ use tokio::sync::oneshot;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
-pub use helper::helper_main;
-
-/// 本地反向代理监听的端口。hosts 只能改地址不能改端口，所以固定 443。
-pub const DEFAULT_PORT: u16 = 443;
-
 struct Runtime {
     port: u16,
-    token: String,
     dir: PathBuf,
     started_at: u64,
     stats: Arc<proxy::Stats>,
@@ -41,11 +34,8 @@ struct Runtime {
 }
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
-/// 本地根证书所在目录。hosts 一旦被辅助进程改写，本程序发出的请求就必须立刻信任本地根证书，
-/// 所以它在辅助进程拉起前就写入，而不是等 `RUNTIME` 就绪。
-static TRUST_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
-/// 串行化开启 / 关闭操作，避免连点开关时两套辅助进程互相覆盖 hosts。
+/// 串行化开启 / 关闭操作，避免连点开关时出现两套代理。
 static OPERATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 返回给前端的本地加速状态。
@@ -55,7 +45,7 @@ pub struct AccelStatus {
     pub running: bool,
     pub port: u16,
     pub domains: Vec<String>,
-    /// 根证书 SHA-256 指纹（大写、冒号分隔）；还没生成过证书时为 null
+    /// 本地证书 SHA-256 指纹（大写、冒号分隔）；还没生成过证书时为 null
     pub ca_fingerprint: Option<String>,
     /// 开启时间（毫秒时间戳）
     pub started_at: Option<u64>,
@@ -87,12 +77,6 @@ fn set_error(err: Option<String>) {
     }
 }
 
-fn set_trust(dir: Option<PathBuf>) {
-    if let Ok(mut slot) = TRUST_DIR.lock() {
-        *slot = dir;
-    }
-}
-
 fn domain_list() -> Vec<String> {
     rules::DOMAINS.iter().map(|d| (*d).to_string()).collect()
 }
@@ -110,28 +94,14 @@ pub fn status(state: &AppState) -> AccelStatus {
                 rt.stats.requests.load(std::sync::atomic::Ordering::Relaxed),
                 rt.stats.failures.load(std::sync::atomic::Ordering::Relaxed),
             ),
-            None => (false, DEFAULT_PORT, None, 0, 0),
+            None => (false, 0, None, 0, 0),
         },
-        Err(_) => (false, DEFAULT_PORT, None, 0, 0),
+        Err(_) => (false, 0, None, 0, 0),
     };
     let error = if running {
         None
     } else {
-        let recorded = LAST_ERROR.lock().ok().and_then(|slot| slot.clone());
-        match recorded {
-            Some(err) => Some(err),
-            None => {
-                // 没在运行但 hosts 里还留着加速区块：多半是上次异常退出、辅助进程没来得及还原
-                let residue = std::fs::read_to_string(hosts::system_hosts_path())
-                    .ok()
-                    .map(|text| hosts::has_block(&text))
-                    .unwrap_or(false);
-                residue.then(|| {
-                    "检测到 hosts 中还残留上次的加速记录（可能是异常退出导致），重新开启再关闭即可还原"
-                        .to_string()
-                })
-            }
-        }
+        LAST_ERROR.lock().ok().and_then(|slot| slot.clone())
     };
     AccelStatus {
         running,
@@ -145,12 +115,39 @@ pub fn status(state: &AppState) -> AccelStatus {
     }
 }
 
-/// 本地加速当前是否真的在运行（本程序 HTTP 客户端据此决定是否信任本地根证书）。
+/// 本地加速当前是否真的在运行。
 pub fn is_running() -> bool {
     RUNTIME.lock().map(|guard| guard.is_some()).unwrap_or(false)
 }
 
-/// 开启本地加速：先生成本地根证书并启动本机代理，再请管理员辅助进程改 hosts、装证书。
+/// 给本程序 `ureq` 客户端的一份加速配置：本地代理地址 + 信任本地证书的 TLS 设置。
+///
+/// 每次构造 agent 时现取：开启期间创建的客户端自动走本地代理，关闭后新客户端恢复原路由。
+pub struct UreqAccel {
+    pub proxy_url: String,
+    pub tls: ureq::tls::TlsConfig,
+}
+
+/// 本地加速未运行时返回 `None`。
+pub fn ureq_accel() -> Option<UreqAccel> {
+    let (dir, port) = {
+        let guard = RUNTIME.lock().ok()?;
+        let rt = guard.as_ref()?;
+        (rt.dir.clone(), rt.port)
+    };
+    let der = std::fs::read(ca::Authority::cert_file(&dir)).ok()?;
+    let mut certs: Vec<ureq::tls::Certificate<'static>> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
+        .collect();
+    certs.push(ureq::tls::Certificate::from_der(&der).to_owned());
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
+        .build();
+    Some(UreqAccel { proxy_url: format!("http://127.0.0.1:{port}"), tls })
+}
+
+/// 开启本地加速：启动本机回环上的正向代理（自动分配空闲端口），无需管理员权限。
 pub async fn start(state: &AppState) -> AppResult<AccelStatus> {
     let _op = OPERATION.lock().await;
     if is_running() {
@@ -163,189 +160,68 @@ pub async fn start(state: &AppState) -> AppResult<AccelStatus> {
         set_error(Some(msg.clone()));
         return Err(AppError::other(msg));
     }
-    helper::clean_stale_files(&dir);
 
     let authority = Arc::new(ca::Authority::load_or_create(&dir)?);
-    let upstream_proxy = state.settings()?.proxy_url();
+    // 上游出口沿用「设置 → 网络代理」的解析结果（手填优先，其次系统代理）
+    let settings_proxy = state.settings().ok().and_then(|s| s.proxy_url());
+    let upstream_proxy = crate::workshop::resolve_proxy(settings_proxy.as_deref())
+        .ok()
+        .flatten();
     let cfg = proxy::ProxyConfig { upstream_proxy };
-    let running = proxy::start_proxy(DEFAULT_PORT, authority.clone(), cfg)
-        .await
-        .map_err(|e| {
-            set_error(Some(e.to_string()));
-            e
-        })?;
-
-    let domains = domain_list();
-    let (token, job_path) = match helper::write_job(&dir, std::process::id(), &domains, authority.sha1()) {
-        Ok(pair) => pair,
-        Err(err) => {
-            let _ = running.stop.send(());
-            set_error(Some(err.to_string()));
-            return Err(err);
-        }
-    };
-    if let Err(err) = helper::spawn_elevated_helper(&job_path) {
-        let _ = running.stop.send(());
-        let _ = std::fs::remove_file(&job_path);
-        set_error(Some(err.clone()));
-        return Err(AppError::other(err));
+    let running = proxy::start_proxy(0, authority, cfg).await.map_err(|e| {
+        set_error(Some(e.to_string()));
+        e
+    })?;
+    let port = running.port;
+    let stats = running.stats.clone();
+    if let Ok(mut guard) = RUNTIME.lock() {
+        *guard = Some(Runtime {
+            port,
+            dir,
+            started_at: now_ms(),
+            stats,
+            stop: Some(running.stop),
+            join: Some(running.join),
+        });
     }
-    // 从这里起辅助进程随时可能改写 hosts：本程序 HTTP 客户端提前信任本地根证书
-    set_trust(Some(dir.clone()));
-
-    let result_path = helper::result_file(&dir, &token);
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
-    let mut result: Option<helper::HelperResult> = None;
-    loop {
-        if let Ok(bytes) = std::fs::read(&result_path) {
-            if let Ok(parsed) = serde_json::from_slice::<helper::HelperResult>(&bytes) {
-                result = Some(parsed);
-                break;
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-
-    match result {
-        Some(parsed) if parsed.ok => {
-            let stats = running.stats.clone();
-            let port = running.port;
-            if let Ok(mut guard) = RUNTIME.lock() {
-                *guard = Some(Runtime {
-                    port,
-                    token,
-                    dir: dir.clone(),
-                    started_at: now_ms(),
-                    stats,
-                    stop: Some(running.stop),
-                    join: Some(running.join),
-                });
-            }
-            let _ = std::fs::remove_file(&result_path);
-            crate::logs::info(
-                "accel",
-                format!("本地加速已开启：本机 {port} 端口，{} 个 Steam 域名", rules::DOMAINS.len()),
-            );
-            Ok(status(state))
-        }
-        other => {
-            // 辅助进程可能还在等 UAC：留停止标记和删除 job 双保险，迟到的实例会自己回滚
-            let _ = std::fs::write(helper::stop_file(&dir, &token), b"stop");
-            let _ = std::fs::remove_file(&job_path);
-            let _ = running.stop.send(());
-            let _ = std::fs::remove_file(&result_path);
-            set_trust(None);
-            let msg = match other {
-                Some(parsed) => parsed.error.unwrap_or_else(|| "管理员辅助进程执行失败".to_string()),
-                None => "等待管理员授权超时（或授权框被关闭），本地加速没有开启".to_string(),
-            };
-            set_error(Some(msg.clone()));
-            crate::logs::warn("accel", format!("本地加速开启失败：{msg}"));
-            Err(AppError::other(msg))
-        }
-    }
+    crate::logs::info(
+        "accel",
+        format!(
+            "本地加速已开启：本程序代理 127.0.0.1:{port}，覆盖 {} 个 Steam 域名",
+            rules::DOMAINS.len()
+        ),
+    );
+    Ok(status(state))
 }
 
-/// 关闭本地加速：先让辅助进程还原 hosts 与证书，再停本机代理。
+/// 关闭本地加速：停掉本机代理，后续新建的客户端恢复原来的代理 / 直连。
 pub async fn stop(state: &AppState) -> AppResult<AccelStatus> {
     let _op = OPERATION.lock().await;
     let taken = RUNTIME.lock().ok().and_then(|mut guard| guard.take());
-    let Some(rt) = taken else {
-        set_trust(None);
-        return Ok(status(state));
-    };
-
-    let _ = std::fs::write(helper::stop_file(&rt.dir, &rt.token), b"stop");
-    let done_path = helper::done_file(&rt.dir, &rt.token);
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut outcome: Option<helper::HelperResult> = None;
-    while std::time::Instant::now() < deadline {
-        if let Ok(bytes) = std::fs::read(&done_path) {
-            if let Ok(parsed) = serde_json::from_slice::<helper::HelperResult>(&bytes) {
-                outcome = Some(parsed);
-                break;
-            }
+    if let Some(rt) = taken {
+        if let Some(sender) = rt.stop {
+            let _ = sender.send(());
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    if let Some(sender) = rt.stop {
-        let _ = sender.send(());
-    }
-    if let Some(join) = rt.join {
-        join.abort();
-    }
-    let _ = std::fs::remove_file(helper::stop_file(&rt.dir, &rt.token));
-    let _ = std::fs::remove_file(helper::done_file(&rt.dir, &rt.token));
-    for name in [
-        format!("helper-result-{}.json", rt.token),
-        format!("accel-job-{}.json", rt.token),
-    ] {
-        let _ = std::fs::remove_file(rt.dir.join(name));
-    }
-    set_trust(None);
-
-    match outcome {
-        Some(parsed) if parsed.ok => {
-            set_error(None);
-            crate::logs::info("accel", "本地加速已关闭，hosts 与根证书已还原");
-            Ok(status(state))
+        if let Some(join) = rt.join {
+            join.abort();
         }
-        other => {
-            let msg = match other {
-                Some(parsed) => parsed.error.unwrap_or_else(|| "还原 hosts 或根证书失败".to_string()),
-                None => "已停止本地代理，但没等到管理员进程的还原确认；请检查 hosts 与受信任根证书".to_string(),
-            };
-            set_error(Some(msg.clone()));
-            crate::logs::warn("accel", format!("本地加速关闭异常：{msg}"));
-            Err(AppError::other(msg))
-        }
+        crate::logs::info("accel", "本地加速已关闭");
     }
+    set_error(None);
+    Ok(status(state))
 }
 
-/// 应用退出时调用：尽量等辅助进程还原完，但最多只等 2 秒。
-///
-/// 即使这里来不及，辅助进程也会在主进程消失后的一个轮询周期内发现并自行还原。
+/// 应用退出时调用：停掉代理任务，不触碰任何系统设置。
 pub fn shutdown() {
     let taken = RUNTIME.lock().ok().and_then(|mut guard| guard.take());
-    let Some(rt) = taken else {
-        return;
-    };
-    let _ = std::fs::write(helper::stop_file(&rt.dir, &rt.token), b"stop");
-    let done_path = helper::done_file(&rt.dir, &rt.token);
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while std::time::Instant::now() < deadline && !done_path.exists() {
-        std::thread::sleep(Duration::from_millis(50));
+    if let Some(rt) = taken {
+        if let Some(sender) = rt.stop {
+            let _ = sender.send(());
+        }
+        if let Some(join) = rt.join {
+            join.abort();
+        }
     }
-    if let Some(sender) = rt.stop {
-        let _ = sender.send(());
-    }
-    if let Some(join) = rt.join {
-        join.abort();
-    }
-    let _ = std::fs::remove_file(helper::stop_file(&rt.dir, &rt.token));
-    let _ = std::fs::remove_file(helper::done_file(&rt.dir, &rt.token));
-    set_trust(None);
-}
-
-/// 本地加速运行时，给本程序自带的 ureq 客户端一份信任配置：
-/// 公共根证书 + 本地根证书。这样 hosts 接管了 Steam 域名之后，
-/// 工坊解析、订阅管理、封面抓取等本程序发起的请求才会信任本地代理出示的证书。
-pub fn ureq_tls_config() -> Option<ureq::tls::TlsConfig> {
-    let dir = TRUST_DIR.lock().ok()?.clone()?;
-    let der = std::fs::read(ca::Authority::cert_file(&dir)).ok()?;
-    let mut certs: Vec<ureq::tls::Certificate<'static>> = webpki_root_certs::TLS_SERVER_ROOT_CERTS
-        .iter()
-        .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
-        .collect();
-    certs.push(ureq::tls::Certificate::from_der(&der).to_owned());
-    Some(
-        ureq::tls::TlsConfig::builder()
-            .root_certs(ureq::tls::RootCerts::Specific(Arc::new(certs)))
-            .build(),
-    )
 }
 
 #[cfg(test)]
@@ -364,7 +240,6 @@ mod tests {
 
     #[test]
     fn status_when_never_started_is_off() {
-        // 不依赖 AppState：直接检查没有运行实例时的基本不变量
         assert!(!is_running());
         assert!(rules::DOMAINS.contains(&"steamcommunity.com"));
     }

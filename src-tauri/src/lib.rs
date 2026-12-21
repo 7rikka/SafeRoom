@@ -104,16 +104,6 @@ pub(crate) fn main_browser_args<R: tauri::Runtime>(app: &tauri::AppHandle<R>) ->
 /// 否则两个进程会抢同一个下载队列；对面明确回绝（链接格式不对）时同样退出，
 /// 不再开一个空窗口重复失败。
 pub fn launch() {
-    // 管理员辅助分支：由本程序以 runas 拉起，只认 `--accel-helper <job>`，
-    // 不碰单实例互斥量，也不初始化界面；干完活（或主进程退出后还原完）直接退出。
-    let raw_args: Vec<String> = std::env::args().collect();
-    if raw_args.get(1).map(String::as_str) == Some("--accel-helper") {
-        let code = match raw_args.get(2) {
-            Some(job) => accel::helper_main(std::path::Path::new(job)),
-            None => 2,
-        };
-        std::process::exit(code);
-    }
     trace(&format!(
         "launch 入口 env={:?} exe={:?}",
         std::env::var(single_instance::RELAUNCH_ENV),
@@ -771,7 +761,7 @@ pub fn run_with(initial: Option<String>) {
         .build(context)
         .expect("启动 Tauri 应用失败")
         .run(|_app, event| {
-            // 退出时尽量等辅助进程还原 hosts/证书；来不及也会由它自己的父进程看门狗兜底
+            // 退出时停掉本机加速代理任务
             if let tauri::RunEvent::Exit = event {
                 crate::accel::shutdown();
             }

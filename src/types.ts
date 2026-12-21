@@ -2552,11 +2552,11 @@ export interface SteamSubscriptions {
 /** 本地加速状态（`accel_status` / `accel_start` / `accel_stop` 的返回） */
 export interface AccelStatus {
   running: boolean;
-  /** 本机反向代理监听端口（固定 443） */
+  /** 本机加速代理监听端口（自动分配；未运行时为 0） */
   port: number;
-  /** 接管到本机代理的域名白名单 */
+  /** 会被本地代理接管的域名白名单 */
   domains: string[];
-  /** 本地根证书的 SHA-256 指纹（大写冒号分隔）；还没生成过时为 null */
+  /** 本地证书（仅本程序信任）的 SHA-256 指纹（大写冒号分隔）；还没生成过时为 null */
   caFingerprint: string | null;
   /** 开启时间（毫秒时间戳） */
   startedAt: number | null;

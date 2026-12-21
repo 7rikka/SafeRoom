@@ -1,10 +1,13 @@
-//! 本地反向代理：在本机 443 终止 TLS，再以「不带真实域名 SNI + 原样 Host」
-//! 的方式连到上游。
+//! 本机加速代理（HTTP 正向代理，只供本程序自己的 ureq 客户端使用）。
 //!
-//! 客户端看到的证书由本地根证书即时签发；上游 TLS 只校验证书链与有效期，
-//! 不要求证书 CN/SAN 与目标域名一致——因为发往审查链路的 ClientHello 里
-//! 故意不写真实域名，边缘节点返回的往往是默认证书，站点选择靠加密后的 Host。
-//! 握手先试「不发 SNI」，失败再退回「带真实 SNI」重试一次（兼容必须 SNI 的边缘）。
+//! 客户端把本机代理设为 `http://127.0.0.1:<端口>` 后发来 `CONNECT host:443`：
+//! - 白名单内的 Steam 域名：本地用自签根证书即时签发叶子证书并终止 TLS，
+//!   读完 HTTP 请求再转发到上游；上游 TLS 先试「不带真实域名 SNI」，失败再带
+//!   真实 SNI 重试。站点由加密后的 Host 头选择，证书链只校验有效性不校验主机名。
+//! - 白名单外的域名：只做普通 TCP 隧道转发（更新检查、服务器列表中转、网络探针等），
+//!   不终止 TLS、不看内容。
+//!
+//! 不改 hosts、不占 443、不安装系统根证书，因此对浏览器 / Steam 客户端 / 其他应用零影响。
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -40,7 +43,7 @@ use super::rules;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type ProxyBody = BoxBody<Bytes, BoxError>;
 
-/// 代理运行参数：上游代理（用户在设置里显式填的那份）可为空。
+/// 代理运行参数：上游出口（设置里解析出的代理地址）可为空，为空就直连上游。
 #[derive(Clone, Debug, Default)]
 pub struct ProxyConfig {
     /// 完整的上游 HTTP 代理地址，可带 `user:pass@`；空表示直连上游。
@@ -130,7 +133,7 @@ impl ServerCertVerifier for ChainOnlyVerifier {
     }
 }
 
-/// 按 SNI 从预签发的证书表里挑一张。
+/// 按 SNI 从预签发的证书表里挑一张（只签白名单域名）。
 struct SniResolver {
     keys: HashMap<String, Arc<CertifiedKey>>,
 }
@@ -161,7 +164,7 @@ impl ResolvesServerCert for SniResolver {
     }
 }
 
-/// 启动本地反向代理；调用方拿到句柄后可通过 `stop` 或 abort 任务停止。
+/// 启动本机正向代理；`port` 传 0 由系统分配空闲端口，实际端口见返回值。
 pub async fn start_proxy(
     port: u16,
     authority: Arc<Authority>,
@@ -174,7 +177,6 @@ pub async fn start_proxy(
         .map_err(|e| crate::AppError::other(format!("初始化本地代理 TLS 失败：{e}")))?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(resolver));
-    // 只谈 HTTP/1.1：浏览器 / Steam 会自动降级，代理侧逻辑更可控
     server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     let mut roots = RootCertStore::empty();
@@ -194,15 +196,8 @@ pub async fn start_proxy(
 
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::AddrInUse => crate::AppError::other(format!(
-                "本机 {port} 端口已被占用（常见于 IIS、VMware 或其他加速工具），请先关闭占用程序"
-            )),
-            std::io::ErrorKind::PermissionDenied => {
-                crate::AppError::other(format!("没有权限监听本机 {port} 端口"))
-            }
-            _ => crate::AppError::other(format!("监听本机 {port} 端口失败：{e}")),
-        })?;
+        .map_err(|e| crate::AppError::other(format!("监听本机加速端口失败：{e}")))?;
+    let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
     let stats = Arc::new(Stats::default());
     let ctx = Arc::new(AppCtx {
@@ -230,30 +225,137 @@ pub async fn start_proxy(
                     let acceptor = acceptor.clone();
                     let ctx = ctx.clone();
                     tokio::spawn(async move {
-                        serve_client(stream, acceptor, ctx).await;
+                        serve_forward_client(stream, acceptor, ctx).await;
                     });
                 }
             }
         }
     });
 
-    Ok(RunningProxy { port, stop: stop_tx, join, stats })
+    Ok(RunningProxy { port: actual_port, stop: stop_tx, join, stats })
 }
 
-async fn serve_client(stream: TcpStream, acceptor: TlsAcceptor, ctx: Arc<AppCtx>) {
-    let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-        Ok(Ok(tls)) => tls,
-        _ => return,
+/// 读一个 HTTP 请求头（到 `\r\n\r\n` 为止）；逐字节读避免把后续 TLS/隧道数据吞掉。
+async fn read_request_head(stream: &mut TcpStream) -> Option<String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut byte)).await {
+            Ok(Ok(1)) => {
+                buf.push(byte[0]);
+                if buf.len() >= 4 && &buf[buf.len() - 4..] == b"\r\n\r\n" {
+                    break;
+                }
+                if buf.len() > 16 * 1024 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    String::from_utf8(buf).ok()
+}
+
+async fn write_connect_established(stream: &mut TcpStream) -> std::io::Result<()> {
+    stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    stream.flush().await
+}
+
+async fn write_http_error(stream: &mut TcpStream, status: u16, msg: &str) {
+    let reason = match status {
+        400 => "Bad Request",
+        403 => "Forbidden",
+        405 => "Method Not Allowed",
+        502 => "Bad Gateway",
+        _ => "Error",
     };
-    let slot: Arc<AsyncMutex<Option<UpstreamConn>>> = Arc::new(AsyncMutex::new(None));
-    let service = service_fn(move |req: Request<Incoming>| {
-        let ctx = ctx.clone();
-        let slot = slot.clone();
-        async move { Ok::<_, Infallible>(handle_request(req, ctx, slot).await) }
-    });
-    let _ = server_http1::Builder::new()
-        .serve_connection(TokioIo::new(tls), service)
-        .await;
+    let body = msg.as_bytes();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
+}
+
+/// 一条客户端连接：读首个请求行，CONNECT 白名单域名走 TLS 终止 + 转发，
+/// 其余域名只做透明隧道。
+async fn serve_forward_client(mut stream: TcpStream, acceptor: TlsAcceptor, ctx: Arc<AppCtx>) {
+    let Some(head) = read_request_head(&mut stream).await else {
+        return;
+    };
+    let first = head.split("\r\n").next().unwrap_or("");
+    let mut parts = first.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if !method.eq_ignore_ascii_case("CONNECT") {
+        let _ = write_http_error(&mut stream, 405, "本地加速只转发 HTTPS 请求").await;
+        return;
+    }
+    let Some((raw_host, port)) = split_authority(target) else {
+        let _ = write_http_error(&mut stream, 400, "CONNECT 目标格式无效").await;
+        return;
+    };
+    let Some(host) = rules::normalize_host(&raw_host) else {
+        let _ = write_http_error(&mut stream, 400, "CONNECT 目标域名无效").await;
+        return;
+    };
+    if port == 443 && rules::is_allowed(&host) {
+        if write_connect_established(&mut stream).await.is_err() {
+            return;
+        }
+        let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
+        {
+            Ok(Ok(tls)) => tls,
+            Ok(Err(err)) => {
+                ctx.stats.failures.fetch_add(1, Ordering::Relaxed);
+                crate::logs::warn("accel", format!("本地 TLS 握手失败（{host}）：{err}"));
+                return;
+            }
+            Err(_) => {
+                ctx.stats.failures.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        let slot: Arc<AsyncMutex<Option<UpstreamConn>>> = Arc::new(AsyncMutex::new(None));
+        let service = service_fn(move |req: Request<Incoming>| {
+            let ctx = ctx.clone();
+            let slot = slot.clone();
+            async move { Ok::<_, Infallible>(handle_request(req, ctx, slot).await) }
+        });
+        let _ = server_http1::Builder::new()
+            .serve_connection(TokioIo::new(tls), service)
+            .await;
+        return;
+    }
+
+    // 白名单外的域名：不解密、不改写，普通 TCP 隧道直达（经设置里的上游代理或直连）
+    ctx.stats.requests.fetch_add(1, Ordering::Relaxed);
+    let upstream = match tunnel_connect(&host, port, &ctx).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            ctx.stats.failures.fetch_add(1, Ordering::Relaxed);
+            let msg = format!("本地加速转发 {host}:{port} 失败：{err}");
+            crate::logs::warn("accel", msg.clone());
+            write_http_error(&mut stream, 502, &msg).await;
+            return;
+        }
+    };
+    if write_connect_established(&mut stream).await.is_err() {
+        return;
+    }
+    let mut upstream = upstream;
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+}
+
+fn split_authority(target: &str) -> Option<(String, u16)> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    if host.is_empty() || port == 0 || host.contains(['[', ']']) {
+        return None;
+    }
+    Some((host.trim_end_matches('.').to_string(), port))
 }
 
 async fn handle_request(
@@ -426,7 +528,7 @@ struct UpstreamConn {
 }
 
 async fn connect_upstream(host: &str, ctx: &AppCtx) -> Result<UpstreamConn, BoxError> {
-    let tcp = tcp_connect(host, ctx).await?;
+    let tcp = tunnel_connect(host, 443, ctx).await?;
     let server_name = ServerName::try_from(host.to_string())?;
 
     let connector = TlsConnector::from(ctx.upstream.blank.clone());
@@ -435,7 +537,7 @@ async fn connect_upstream(host: &str, ctx: &AppCtx) -> Result<UpstreamConn, BoxE
         Ok(Ok(stream)) => stream,
         _ => {
             // 有些边缘节点不接受空 SNI：换一条连接，带真实域名再试一次
-            let tcp2 = tcp_connect(host, ctx).await?;
+            let tcp2 = tunnel_connect(host, 443, ctx).await?;
             let connector = TlsConnector::from(ctx.upstream.with_sni.clone());
             match tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name, tcp2)).await {
                 Ok(Ok(stream)) => stream,
@@ -453,18 +555,18 @@ async fn connect_upstream(host: &str, ctx: &AppCtx) -> Result<UpstreamConn, BoxE
     Ok(UpstreamConn { host: host.to_string(), sender })
 }
 
-async fn tcp_connect(host: &str, ctx: &AppCtx) -> Result<TcpStream, BoxError> {
+/// 连到目标主机的指定端口：配置了上游代理就经代理 CONNECT，否则直连（DoH 解析优先）。
+async fn tunnel_connect(host: &str, port: u16, ctx: &AppCtx) -> Result<TcpStream, BoxError> {
     if let Some(proxy) = &ctx.cfg.upstream_proxy {
-        return connect_via_proxy(proxy, host).await;
+        return connect_via_proxy(proxy, host, port).await;
     }
-
     let ips = resolve_host(host, ctx).await;
     if ips.is_empty() {
-        return Err(format!("解析 {host} 的上游地址失败").into());
+        return Err(format!("解析 {host} 的地址失败").into());
     }
     let mut last_err: Option<BoxError> = None;
     for ip in ips.into_iter().take(6) {
-        let addr = SocketAddr::new(ip, 443);
+        let addr = SocketAddr::new(ip, port);
         match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => last_err = Some(Box::new(e)),
@@ -491,7 +593,7 @@ async fn resolve_host(host: &str, ctx: &AppCtx) -> Vec<IpAddr> {
         .unwrap_or_default();
 
     let ips = if resolved.is_empty() {
-        // DoH 不通时退回系统 DNS；只取公网地址，避免命中自己改写的 hosts（127.0.0.1 回环）
+        // DoH 不通时退回系统 DNS；只取公网地址
         match tokio::net::lookup_host((host, 443u16)).await {
             Ok(addrs) => {
                 let mut v: Vec<IpAddr> = Vec::new();
@@ -516,7 +618,8 @@ async fn resolve_host(host: &str, ctx: &AppCtx) -> Vec<IpAddr> {
 }
 
 fn doh_resolve_blocking(host: &str, proxy: Option<&str>) -> Vec<IpAddr> {
-    let agent = match crate::workshop::http_agent(proxy) {
+    // 走不经本地加速的直通 agent，避免解析自己的上游时绕回本机代理
+    let agent = match crate::workshop::direct_http_agent(proxy) {
         Ok(agent) => agent,
         Err(_) => return Vec::new(),
     };
@@ -560,7 +663,7 @@ fn doh_resolve_blocking(host: &str, proxy: Option<&str>) -> Vec<IpAddr> {
     Vec::new()
 }
 
-async fn connect_via_proxy(proxy_url: &str, host: &str) -> Result<TcpStream, BoxError> {
+async fn connect_via_proxy(proxy_url: &str, host: &str, port: u16) -> Result<TcpStream, BoxError> {
     let parsed = parse_http_proxy(proxy_url)?;
     let mut stream = tokio::time::timeout(
         Duration::from_secs(8),
@@ -571,7 +674,7 @@ async fn connect_via_proxy(proxy_url: &str, host: &str) -> Result<TcpStream, Box
     .map_err(|e| format!("连接上游代理失败：{e}"))?;
 
     let mut req = format!(
-        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\nProxy-Connection: Keep-Alive\r\n"
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: Keep-Alive\r\n"
     );
     if let Some(auth) = &parsed.auth {
         req.push_str(&format!("Proxy-Authorization: Basic {auth}\r\n"));
@@ -663,9 +766,24 @@ mod tests {
         assert!(parse_http_proxy("socks5://127.0.0.1:1080").is_err());
     }
 
-    /// 真机冒烟（默认忽略）：用 curl 经本地代理访问 Steam。
+    #[test]
+    fn parses_connect_authority() {
+        assert_eq!(
+            split_authority("steamcommunity.com:443"),
+            Some(("steamcommunity.com".to_string(), 443))
+        );
+        assert_eq!(
+            split_authority("api.steampowered.com.:8443"),
+            Some(("api.steampowered.com".to_string(), 8443))
+        );
+        assert!(split_authority("steamcommunity.com").is_none());
+        assert!(split_authority("host:abc").is_none());
+        assert!(split_authority("[::1]:443").is_none());
+    }
+
+    /// 真机冒烟（默认忽略）：用 curl 经本地正向代理访问 Steam。
     ///
-    /// 运行：设置 SAFEROOM_TEST_PROXY=http://127.0.0.1:<端口>（本机已配的代理，可空），
+    /// 运行：设置 SAFEROOM_TEST_PROXY=http://127.0.0.1:<端口>（本机已配的上游代理，可空），
     /// `cargo test accel::proxy::tests::live_forward_smoke -- --ignored --nocapture`。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
@@ -679,31 +797,46 @@ mod tests {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| if s.contains("://") { s } else { format!("http://{s}") });
-        let port = 18443u16;
-        let running = start_proxy(port, authority.clone(), ProxyConfig { upstream_proxy: upstream })
+        let running = start_proxy(0, authority.clone(), ProxyConfig { upstream_proxy: upstream })
             .await
             .unwrap();
+        let port = running.port;
         tokio::time::sleep(Duration::from_millis(150)).await;
 
-        let run_curl = |host: &str, url: &str, extra: Vec<String>| {
+        let run_curl = |url: &str, extra: Vec<String>| {
             let pem = pem.clone();
-            let host = host.to_string();
             let url = url.to_string();
             tokio::task::spawn_blocking(move || {
                 let mut cmd = Command::new("curl");
-                cmd.env_remove("HTTP_PROXY").env_remove("HTTPS_PROXY").env_remove("http_proxy").env_remove("https_proxy");
-                cmd.args(["--noproxy", "*", "--ssl-no-revoke", "--resolve", &format!("{host}:{port}:127.0.0.1"), "--cacert", &pem.to_string_lossy(), "-sS", "--max-time", "25"]);
+                for key in [
+                    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+                ] {
+                    cmd.env_remove(key);
+                }
+                cmd.args([
+                    "--proxy",
+                    &format!("http://127.0.0.1:{port}"),
+                    "--ssl-no-revoke",
+                    "--cacert",
+                    &pem.to_string_lossy(),
+                    "-sS",
+                    "--max-time",
+                    "25",
+                ]);
                 cmd.args(&extra);
                 cmd.arg(&url);
                 let out = cmd.output().expect("run curl");
-                (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+                (
+                    out.status.code().unwrap_or(-1),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                )
             })
         };
 
         // 1) 社区工坊页（HTML）
         let (code, body, err) = run_curl(
-            "steamcommunity.com",
-            &format!("https://steamcommunity.com:{port}/sharedfiles/filedetails/?id=3482847628"),
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=3482847628",
             vec!["-o".into(), "NUL".into(), "-w".into(), "%{http_code} %{size_download}".into()],
         )
         .await
@@ -714,8 +847,7 @@ mod tests {
 
         // 2) Steam Web API（POST 表单）
         let (code, body, err) = run_curl(
-            "api.steampowered.com",
-            &format!("https://api.steampowered.com:{port}/ISteamRemoteStorage/GetPublishedFileDetails/v1/"),
+            "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
             vec!["-X".into(), "POST".into(), "--data".into(), "itemcount=1&publishedfileids[0]=3482847628".into()],
         )
         .await
@@ -724,10 +856,9 @@ mod tests {
         assert_eq!(code, 0, "curl 失败：{err}");
         assert!(body.contains("Miside"), "接口返回不含目标标题：{}", &body[..body.len().min(200)]);
 
-        // 3) 图片 CDN（HEAD 根路径，只看转发链是否通）
+        // 3) 图片 CDN（GET 根路径，只看转发链是否通）
         let (code, body, err) = run_curl(
-            "images.steamusercontent.com",
-            &format!("https://images.steamusercontent.com:{port}/"),
+            "https://images.steamusercontent.com/",
             vec!["-o".into(), "NUL".into(), "-w".into(), "%{http_code}".into()],
         )
         .await
@@ -736,16 +867,15 @@ mod tests {
         assert_eq!(code, 0, "curl 失败：{err}");
         assert!(!body.is_empty() && body != "000", "图片 CDN 无响应：{body}");
 
-        // 4) 非白名单域名连 TLS 都握不上手
+        // 4) 非白名单域名只走隧道：不信任本地 CA 就会证书校验失败（不会看到本地签发的证书）
         let (code, _body, err) = run_curl(
-            "example.com",
-            &format!("https://example.com:{port}/"),
+            "https://example.com/",
             vec!["-o".into(), "NUL".into(), "-w".into(), "%{http_code}".into()],
         )
         .await
         .unwrap();
-        println!("denied: code={code} err={}", err.lines().last().unwrap_or(""));
-        assert_ne!(code, 0, "非白名单域名不应握手成功");
+        println!("tunnel: code={code} err={}", err.lines().last().unwrap_or(""));
+        assert_ne!(code, 0, "非白名单域名不应被本地 CA 解密");
 
         let stats = running.stats.clone();
         println!(
