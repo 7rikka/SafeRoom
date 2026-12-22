@@ -51,6 +51,7 @@ import type {
   QcReport,
   QcSummary,
   ModMetaView,
+  PerfSnapshot,
   NetCheckItem,
   NetCheckReport,
   NetCost,
@@ -486,6 +487,8 @@ let settings: Settings = {
   installMode: "hardlink",
   addonlistLock: true,
   proxyMode: "none",
+  steamAccel: false,
+  ipOptimize: false,
   proxy: null,
   proxyUsername: null,
   proxyPassword: null,
@@ -878,10 +881,17 @@ function tickDemo(): void {
       task.message = `开始下载（${DEMO_THREADS} 线程）…`;
       task.bytesTotal = 48_700_000;
       task.threads = DEMO_THREADS;
-      // 预览里没有系统代理可探测，就按下载出口与全局出口推断
-      const follow = (settings.downloadEgress ?? "follow") === "follow";
-      task.proxy = follow && settings.proxyMode === "http" ? settings.proxy : null;
-      task.cdnIp = settings.downloadEgress === "cdn" ? "203.0.113.10" : null;
+      // 预览里没有系统代理可探测，就按下载出口与网络设置推断
+      const egress = settings.downloadEgress ?? "follow";
+      const follow = egress === "follow";
+      const accel = follow && settings.steamAccel;
+      task.proxy =
+        egress === "proxy"
+          ? settings.proxy
+          : follow && !accel && settings.proxyMode === "http"
+            ? settings.proxy
+            : null;
+      task.cdnIp = egress === "cdn" && settings.ipOptimize ? "203.0.113.10" : null;
       task.cdnGeo = task.cdnIp ? "日本" : null;
       const len = Math.ceil(task.bytesTotal / DEMO_THREADS);
       task.chunks = Array.from({ length: DEMO_THREADS }, (_, i) => ({
@@ -1020,7 +1030,7 @@ function fakeVtfPreview(w: number, h: number, level: number, frame: number): Vtf
   };
 }
 
-/** 演示环境的本地加速状态：不碰系统设置和真实端口，只切开关给界面看 */
+/** 演示环境的 Steam 浏览加速状态：不碰系统设置和真实端口，只切开关给界面看 */
 let mockAccel: AccelStatus = {
   running: false,
   port: 18443,
@@ -1075,6 +1085,10 @@ export const mockApi = {
       settings,
       location,
       appVersion: "0.0.1-demo",
+      webview2Version: null,
+      osVersion: "Windows 11 专业版 23H2 (22631)",
+      cpuArch: "x64",
+      totalMemory: "16.0 GB",
       platform: "browser",
       configPath: "%APPDATA%\\com.saferoom.app\\settings.json",
     };
@@ -1150,6 +1164,7 @@ export const mockApi = {
 
   async accelStart(): Promise<AccelStatus> {
     await delay(600);
+    settings = { ...settings, steamAccel: true };
     mockAccel = {
       ...mockAccel,
       running: true,
@@ -1163,6 +1178,7 @@ export const mockApi = {
 
   async accelStop(): Promise<AccelStatus> {
     await delay(420);
+    settings = { ...settings, steamAccel: false };
     mockAccel = { ...mockAccel, running: false, startedAt: null, requests: 0, failures: 0, error: null };
     return { ...mockAccel, domains: [...mockAccel.domains] };
   },
@@ -2917,19 +2933,24 @@ export const mockApi = {
   async setProxyMode(mode: ProxyMode): Promise<Settings> {
     await delay(120);
     if (mode === "http" && !settings.proxy) throw new Error("请先填写 HTTP 代理地址");
-    if (mode === "accel") {
-      mockAccel = {
-        ...mockAccel,
-        running: true,
-        startedAt: mockAccel.startedAt ?? Date.now(),
-        requests: mockAccel.running ? mockAccel.requests : 0,
-        failures: 0,
-        error: null,
-      };
-    } else {
-      mockAccel = { ...mockAccel, running: false, startedAt: null, requests: 0, failures: 0, error: null };
-    }
+    // 全局代理与 Steam 浏览加速相互独立：这里只改全局代理，不动 Steam 浏览加速状态
     settings = { ...settings, proxyMode: mode };
+    return { ...settings };
+  },
+
+  async setSteamAccel(enabled: boolean): Promise<Settings> {
+    await delay(180);
+    settings = { ...settings, steamAccel: enabled, ipOptimize: enabled ? true : settings.ipOptimize };
+    mockAccel = enabled
+      ? {
+          ...mockAccel,
+          running: true,
+          startedAt: mockAccel.startedAt ?? Date.now(),
+          requests: mockAccel.running ? mockAccel.requests : 0,
+          failures: 0,
+          error: null,
+        }
+      : { ...mockAccel, running: false, startedAt: null, requests: 0, failures: 0, error: null };
     return { ...settings };
   },
 
@@ -3046,12 +3067,15 @@ export const mockApi = {
   async setDownloadEgress(mode: DownloadEgress): Promise<DownloadEgress> {
     await delay(80);
     const next: DownloadEgress =
-      mode === "follow" || mode === "direct" || mode === "cdn" ? mode : "follow";
+      mode === "follow" || mode === "direct" || mode === "proxy" || mode === "cdn"
+        ? mode
+        : "follow";
     settings = {
       ...settings,
       downloadEgress: next,
-      downloadViaProxy: next === "follow",
+      downloadViaProxy: next === "follow" || next === "proxy",
       downloadCdnOptimize: next === "cdn",
+      ipOptimize: next === "cdn" ? true : settings.ipOptimize,
     };
     return next;
   },
@@ -3093,18 +3117,28 @@ export const mockApi = {
     return enabled;
   },
 
-  /* ---------- CDN 节点优选（预览里给一份假测速结果） ---------- */
+  /* ---------- IP 优选 / CDN 节点优选（预览里给一份假测速结果） ---------- */
 
-  async setCdnOptimize(enabled: boolean): Promise<boolean> {
-    await mockApi.setDownloadEgress(enabled ? "cdn" : "follow");
-    return enabled;
+  async setIpOptimize(enabled: boolean): Promise<Settings> {
+    await delay(120);
+    settings = {
+      ...settings,
+      ipOptimize: enabled,
+      steamAccel: enabled ? settings.steamAccel : false,
+      downloadEgress:
+        !enabled && settings.downloadEgress === "cdn" ? "follow" : settings.downloadEgress,
+    };
+    if (!enabled) {
+      mockAccel = { ...mockAccel, running: false, startedAt: null, requests: 0, failures: 0, error: null };
+    }
+    return { ...settings };
   },
 
   async cdnStatus(): Promise<CdnStatus> {
-    const isCdn = settings.downloadEgress === "cdn";
+    const on = settings.ipOptimize;
     return {
-      enabled: isCdn,
-      effective: isCdn,
+      enabled: on,
+      effective: on,
       customIp: settings.downloadCdnIp,
       host: "cdn.steamusercontent.com",
       best: cdnNodes[0] ?? null,
@@ -3174,6 +3208,26 @@ export const mockApi = {
     await delay(80);
     settings = { ...settings, showFps: enabled };
     return enabled;
+  },
+
+  async perfSnapshot(): Promise<PerfSnapshot> {
+    await delay(60);
+    const webview2Count = 3;
+    const mainCpuPct = 1 + Math.random() * 4;
+    const mainMemMb = 48 + Math.random() * 14;
+    const webview2CpuPct = 2 + Math.random() * 6;
+    const webview2MemMb = 180 + Math.random() * 50;
+    return {
+      cpuPct: mainCpuPct + webview2CpuPct,
+      memMb: mainMemMb + webview2MemMb,
+      gpuPct: 1 + Math.random() * 6,
+      processCount: 1 + webview2Count,
+      webview2Count,
+      mainCpuPct,
+      mainMemMb,
+      webview2CpuPct,
+      webview2MemMb,
+    };
   },
 
   async setPageMotion(
@@ -3311,7 +3365,7 @@ export const mockApi = {
    */
   async netCheck(): Promise<NetCheckReport> {
     await delay(900);
-    const optimize = settings.downloadEgress === "cdn";
+    const optimize = settings.ipOptimize;
     const items: NetCheckItem[] = [
       {
         id: "steam-api",
@@ -3375,12 +3429,21 @@ export const mockApi = {
       },
     ];
     const count = (states: string[]) => items.filter((i) => states.includes(i.state)).length;
-    const follow = settings.downloadEgress === "follow";
-    const viaProxy = follow && settings.proxyMode === "http";
+    const egress = settings.downloadEgress ?? "follow";
+    const follow = egress === "follow";
+    const accel = follow && settings.steamAccel;
+    const controlProxy = follow && !accel && settings.proxyMode === "http";
+    const egressText = accel
+      ? "Steam 浏览加速"
+      : egress === "cdn" && settings.ipOptimize
+        ? "IP 优选"
+        : egress === "proxy" || controlProxy
+          ? "代理 127.0.0.1:7890"
+          : "直连";
     return {
-      egress: viaProxy ? "代理 127.0.0.1:7890" : "直连",
-      proxy: viaProxy ? "127.0.0.1:7890" : null,
-      accel: settings.proxyMode === "accel",
+      egress: egressText,
+      proxy: controlProxy ? "127.0.0.1:7890" : null,
+      accel: settings.steamAccel,
       items,
       passed: count(["ok", "slow", "warn"]),
       failed: count(["fail"]),

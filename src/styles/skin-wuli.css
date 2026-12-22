@@ -700,6 +700,14 @@
   box-shadow: none;
 }
 
+/* 危险按钮：上面那条通用 .btn:hover 会把它盖成浅色玻璃，白字就没了；
+   这里按危险色重做一遍 hover（特异性同 .btn:hover，写在后面即胜出）。 */
+[data-skin="wuli"] #app .btn.reset-btn:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: #fff;
+}
+
 [data-skin="wuli"] #app .btn-ghost {
   border-color: transparent;
   background: transparent;

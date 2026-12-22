@@ -379,11 +379,11 @@ export interface CoverFit {
 /** 封面位置，用于分项保存 */
 export type CoverFitSlot = keyof CoverFit;
 
-/** 网络出口三选一：无代理直连 / 手填 HTTP 代理 / 本地加速 */
-export type ProxyMode = "none" | "http" | "accel";
+/** 全局代理模式：无代理直连 / 手填 HTTP 代理（兜底出口） */
+export type ProxyMode = "none" | "http";
 
-/** 下载出口：跟随网络出口 / 直连 / IP 优选（只作用于 MOD 文件下载链路） */
-export type DownloadEgress = "follow" | "direct" | "cdn";
+/** 下载出口：跟随网络设置 / 直连 / 代理 / IP 优选（只作用于 MOD 文件下载链路） */
+export type DownloadEgress = "follow" | "direct" | "proxy" | "cdn";
 
 export interface Settings {
   gameDir: string | null;
@@ -406,7 +406,7 @@ export interface Settings {
   downloadViaProxy: boolean;
   /** 旧版「CDN 节点优选」开关，仅用于兼容旧配置（= downloadEgress 为 cdn） */
   downloadCdnOptimize: boolean;
-  /** 下载出口：follow 跟随网络出口 / direct 直连 / cdn IP 优选 */
+  /** 下载出口：follow 跟随网络设置 / direct 直连 / proxy 代理 / cdn IP 优选 */
   downloadEgress: DownloadEgress;
   /** 手动指定的 CDN 节点；null = 自动测速选优 */
   downloadCdnIp: string | null;
@@ -422,9 +422,13 @@ export interface Settings {
   installMode: InstallMode;
   /** 保存加载顺序时把 addonlist.txt 设成只读（防止游戏退出时把顺序覆盖掉） */
   addonlistLock: boolean;
-  /** 网络出口模式：none 无代理 / http HTTP 代理 / accel 本地加速 */
+  /** 全局代理模式：none 无代理 / http HTTP 代理（兜底出口） */
   proxyMode: ProxyMode;
-  /** HTTP 代理地址（仅 http 模式使用），例如 http://127.0.0.1:7890 */
+  /** 是否开启 Steam 浏览加速（原本地加速，仅代理程序内 Steam 相关请求） */
+  steamAccel: boolean;
+  /** 是否启用 IP 优选（独立开关；Steam 浏览加速与下载出口 IP 优选都从此处取 IP） */
+  ipOptimize: boolean;
+  /** 全局 HTTP 代理地址（仅 http 模式使用），例如 http://127.0.0.1:7890 */
   proxy: string | null;
   /** 代理的 HTTP Basic 认证用户名（可空；企业代理一般要） */
   proxyUsername: string | null;
@@ -817,7 +821,7 @@ export interface CdnNode {
 /** 设置页首屏：当前开关、最快节点、节点列表、缓存新旧 */
 export interface CdnStatus {
   enabled: boolean;
-  /** 真的会生效（开关开着、并且下载没走代理） */
+  /** 真的会生效（节点池会被维护） */
   effective: boolean;
   customIp: string | null;
   host: string;
@@ -1208,7 +1212,7 @@ export interface NetCheckReport {
   egress: string;
   /** 实际生效的代理地址（已打码），没配就是 null */
   proxy: string | null;
-  /** 当前是否经本地加速代理（真实出口不是直连） */
+  /** 当前是否经 Steam 浏览加速代理（真实出口不是直连） */
   accel?: boolean;
   items: NetCheckItem[];
   passed: number;
@@ -1285,10 +1289,31 @@ export interface VpkMapInfo {
   hasMission: boolean;
 }
 
+/** 本程序进程树（SafeRoom + WebView2 子进程）的 CPU / 内存 / GPU 占用快照（标题栏性能检测用） */
+export interface PerfSnapshot {
+  cpuPct: number;
+  memMb: number;
+  gpuPct: number | null;
+  /** 进程树里的进程总数（含主进程） */
+  processCount: number;
+  /** 进程树里 msedgewebview2.exe 的数量 */
+  webview2Count: number;
+  mainCpuPct: number;
+  mainMemMb: number;
+  webview2CpuPct: number;
+  webview2MemMb: number;
+}
+
 export interface Bootstrap {
   settings: Settings;
   location: GameLocation | null;
   appVersion: string;
+  /** 本机 WebView2 Runtime 版本号；非 Windows 或读不到时为 null */
+  webview2Version?: string | null;
+  /** 操作系统版本、CPU 架构、物理总内存（供「关于」卡片展示运行环境） */
+  osVersion?: string | null;
+  cpuArch?: string;
+  totalMemory?: string | null;
   platform: string;
   configPath: string;
   /**
@@ -2561,12 +2586,12 @@ export interface SteamSubscriptions {
   updatedAt: number;
 }
 
-/** 本地加速状态（`accel_status` / `accel_start` / `accel_stop` 的返回） */
+/** Steam 浏览加速状态（`accel_status` / `accel_start` / `accel_stop` 的返回） */
 export interface AccelStatus {
   running: boolean;
   /** 本机加速代理监听端口（自动分配；未运行时为 0） */
   port: number;
-  /** 会被本地代理接管的域名白名单 */
+  /** 会被本机代理接管的 Steam 域名白名单 */
   domains: string[];
   /** 本地证书（仅本程序信任）的 SHA-256 指纹（大写冒号分隔）；还没生成过时为 null */
   caFingerprint: string | null;

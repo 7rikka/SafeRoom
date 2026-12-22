@@ -347,23 +347,30 @@ impl CoverFit {
 }
 
 /// 持久化到 `app_config_dir/settings.json`。
-/// 网络出口模式：`none` 无代理直连 / `http` 手填 HTTP 代理 / `accel` 本地加速。
+/// 全局代理模式：`none` 无代理直连 / `http` 手填 HTTP 代理。
 ///
-/// 三档互斥，由 `Settings::proxy_mode` 持久化；老配置里没有这一项，
-/// 读取时按 `proxy` 是否填写推断（见 `Settings::effective_proxy_mode`）。
+/// 全局代理是兜底出口：非 Steam 请求走它；Steam 相关请求在 Steam 浏览加速开启且
+/// 可用时优先走 Steam 浏览加速，不可用时回退到它。由 `Settings::proxy_mode` 持久化；
+/// 老配置里没有这一项，读取时按 `proxy` 是否填写推断（见
+/// `Settings::effective_proxy_mode`）。
+///
+/// `accel` 是旧版本「网络出口三选一」里的第三档，只用于读旧配置：
+/// `sanitize` 会把它迁移成「全局代理无代理 + Steam 浏览加速开启」。
 pub const PROXY_MODE_NONE: &str = "none";
 pub const PROXY_MODE_HTTP: &str = "http";
 pub const PROXY_MODE_ACCEL: &str = "accel";
 
 /// 下载出口（只作用于拉取 MOD 文件的 `cdn.steamusercontent.com` 链路）：
-/// - `follow`：跟随全局网络出口（无代理 → 直连，HTTP 代理 → 同一代理，本地加速 → 本地加速）
-/// - `direct`：直连，既不套代理也不走本地加速
-/// - `cdn`：IP 优选，直连并钉住测速最快的 CDN 节点
+/// - `follow`：跟随网络设置（Steam 浏览加速运行中 → 加速，否则全局 HTTP 代理，否则直连）
+/// - `direct`：直连，既不套代理也不走 Steam 浏览加速
+/// - `proxy`：固定走「网络设置」里保存的 HTTP 代理地址（不经过 Steam 浏览加速）
+/// - `cdn`：IP 优选，直连并钉住测速最快的 CDN 节点（需要开启 IP 优选）
 ///
-/// 接口 / 工坊页 / 列表 / 更新这些控制面链路始终只看全局网络出口，不受这里影响。
+/// 接口 / 工坊页 / 列表 / 更新这些控制面链路始终只看全局网络设置，不受这里影响。
 /// 存 String 不存枚举：坏值反序列化失败会拖垮整份 Settings。
 pub const DOWNLOAD_EGRESS_FOLLOW: &str = "follow";
 pub const DOWNLOAD_EGRESS_DIRECT: &str = "direct";
+pub const DOWNLOAD_EGRESS_PROXY: &str = "proxy";
 pub const DOWNLOAD_EGRESS_CDN: &str = "cdn";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,13 +395,29 @@ pub struct Settings {
     /// 代理密码。这份配置和 `settings.json` 里的其它内容一样是**明文**存的，
     /// 界面上也直说了——本机配置没有可用的密钥环，不假装加密。
     pub proxy_password: Option<String>,
-    /// 网络出口模式：`none` / `http` / `accel`。
+    /// 全局代理模式：`none` / `http`（见 [`PROXY_MODE_NONE`]）。
     ///
     /// 空串表示老配置（还没写过这一项），由 `effective_proxy_mode` 按 `proxy`
-    /// 是否填写推断；`sanitize` 会把规范值写回字段。存 String 不存枚举：
+    /// 是否填写推断；旧版本存下的 `accel` 会在 `sanitize` 里迁移为
+    /// `steam_accel = true` + `proxy_mode = none`。存 String 不存枚举：
     /// 枚举反序列化失败会让整份 Settings 落回 default。
     #[serde(default)]
     pub proxy_mode: String,
+    /// 是否开启 Steam 浏览加速（原「本地加速」及旧界面名，仅作用于本程序内的网络请求）。
+    ///
+    /// 开启后，程序内与 Steam 相关的请求优先经本机回环加速代理转发（上游自动
+    /// 使用 IP 优选的节点），不可用时回退到全局代理，全局代理未开启则直连；其他请求
+    /// 始终走全局代理，未开启则直连。与全局代理相互独立，可同时开启。
+    /// 开启时会自动打开 IP 优选（`ip_optimize`）并拉取节点。
+    #[serde(default)]
+    pub steam_accel: bool,
+    /// 是否启用 IP 优选（独立开关）：开启后自动测速并维护 CDN 节点池。
+    ///
+    /// Steam 浏览加速与下载出口「IP 优选」都从这里获取 IP；开启 Steam 浏览加速
+    /// 或把下载出口选成 IP 优选时会自动打开。关闭时依赖它的 Steam 浏览加速会
+    /// 一并关闭，下载出口若为 IP 优选则切回「跟随网络设置」。
+    #[serde(default)]
+    pub ip_optimize: bool,
     /// Steam Web API Key（32 位十六进制），在 https://steamcommunity.com/dev/apikey 申请。
     /// **只在「自带 Key」模式下使用**：该模式下所有有 Key 版的请求都带它，
     /// 失败直接报错、不回退匿名；匿名模式下这一项会清空，不留残留。
@@ -442,7 +465,7 @@ pub struct Settings {
     pub download_via_proxy: bool,
     /// 老版本的「CDN 节点优选」开关：只用于读旧配置，同步为 `download_egress == "cdn"`。
     pub download_cdn_optimize: bool,
-    /// 下载出口三档：`follow` / `direct` / `cdn`（见 [`DOWNLOAD_EGRESS_FOLLOW`]）。
+    /// 下载出口四档：`follow` / `direct` / `proxy` / `cdn`（见 [`DOWNLOAD_EGRESS_FOLLOW`]）。
     ///
     /// 空串表示老配置（字段缺失），由 [`Settings::effective_download_egress`] 按上面
     /// 两个老布尔推断；`sanitize` 会把规范值写回。
@@ -626,6 +649,8 @@ impl Default for Settings {
             proxy_username: None,
             proxy_password: None,
             proxy_mode: PROXY_MODE_NONE.to_string(),
+            steam_accel: false,
+            ip_optimize: false,
             steam_api_key: None,
             request_mode: REQUEST_MODE_UNSET.to_string(),
             first_run_done: false,
@@ -860,13 +885,24 @@ impl Settings {
             self.close_behavior = CLOSE_BEHAVIOR_TRAY.to_string();
         }
 
-        // 网络出口模式：老配置没有这一项，按有没有手填代理推断后写回规范值
+        // 网络设置：老配置没有这一项，按有没有手填代理推断后写回规范值。
+        // 旧版本第三档 `accel`（原「本地加速」）迁移成「Steam 浏览加速开启 + 全局代理无代理」，
+        // 之前存着的代理地址保留，之后切回 HTTP 代理时还能直接用。
+        if self.proxy_mode.trim() == PROXY_MODE_ACCEL {
+            self.steam_accel = true;
+            self.proxy_mode = PROXY_MODE_NONE.to_string();
+        }
         let mode = self.effective_proxy_mode();
         self.proxy_mode = mode.to_string();
 
-        // 下载出口：老配置只有两个布尔，迁移成三档并回写老布尔保持同步
+        // 下载出口：老配置只有两个布尔，迁移成四档并回写老布尔保持同步
         let download_egress = self.effective_download_egress();
         self.set_download_egress(download_egress);
+        // IP 优选是 Steam 浏览加速与下载出口「IP 优选」的共同来源：
+        // 旧配置里只要开过加速或选了 IP 优选，就把独立开关补成开启。
+        if self.steam_accel {
+            self.ip_optimize = true;
+        }
 
         // 封面填充方式：四份都是白名单，认不出来回落 auto
         self.cover_fit = self.cover_fit.clone().cleaned();
@@ -945,15 +981,15 @@ impl Settings {
         self.libraries.iter().find(|l| l.id == id)
     }
 
-    /// 实际生效的网络出口模式：`none` / `http` / `accel`。
+    /// 实际生效的全局代理模式：`none` / `http`。
     ///
     /// `proxy_mode` 为空或认不出来的值（老配置、手改配置文件）按有没有填
-    /// 代理地址推断；`sanitize` 会把结果写回字段。
+    /// 代理地址推断；旧值 `accel` 按无代理处理（`sanitize` 会把它迁移成
+    /// `steam_accel = true`）。`sanitize` 会把结果写回字段。
     pub fn effective_proxy_mode(&self) -> &'static str {
-        match self.proxy_mode.as_str() {
+        match self.proxy_mode.trim() {
             PROXY_MODE_HTTP => PROXY_MODE_HTTP,
-            PROXY_MODE_ACCEL => PROXY_MODE_ACCEL,
-            PROXY_MODE_NONE => PROXY_MODE_NONE,
+            PROXY_MODE_NONE | PROXY_MODE_ACCEL => PROXY_MODE_NONE,
             _ if self
                 .proxy
                 .as_deref()
@@ -966,7 +1002,7 @@ impl Settings {
         }
     }
 
-    /// 实际生效的下载出口：`follow` / `direct` / `cdn`。
+    /// 实际生效的下载出口：`follow` / `direct` / `proxy` / `cdn`。
     ///
     /// `download_egress` 为空或认不出来的值（老配置、手改文件）按两个老布尔推断：
     /// 旧版同时打开「下载用代理」和「节点优选」时，走代理时钉 IP 本来就不生效，
@@ -975,6 +1011,7 @@ impl Settings {
         match self.download_egress.as_str() {
             DOWNLOAD_EGRESS_FOLLOW => DOWNLOAD_EGRESS_FOLLOW,
             DOWNLOAD_EGRESS_DIRECT => DOWNLOAD_EGRESS_DIRECT,
+            DOWNLOAD_EGRESS_PROXY => DOWNLOAD_EGRESS_PROXY,
             DOWNLOAD_EGRESS_CDN => DOWNLOAD_EGRESS_CDN,
             _ if self.download_cdn_optimize && !self.download_via_proxy => DOWNLOAD_EGRESS_CDN,
             _ if !self.download_via_proxy => DOWNLOAD_EGRESS_DIRECT,
@@ -983,17 +1020,22 @@ impl Settings {
     }
 
     /// 把下载出口写成规范值，并同步两个老布尔（兼容旧版本读到的配置）。
+    /// 选成 `cdn`（IP 优选）时顺带打开独立开关 `ip_optimize`，保证有节点池可用。
     /// 传入未知值返回 `false`，不改动任何字段。
     pub fn set_download_egress(&mut self, mode: &str) -> bool {
         let canonical = match mode {
             DOWNLOAD_EGRESS_FOLLOW => DOWNLOAD_EGRESS_FOLLOW,
             DOWNLOAD_EGRESS_DIRECT => DOWNLOAD_EGRESS_DIRECT,
+            DOWNLOAD_EGRESS_PROXY => DOWNLOAD_EGRESS_PROXY,
             DOWNLOAD_EGRESS_CDN => DOWNLOAD_EGRESS_CDN,
             _ => return false,
         };
         self.download_egress = canonical.to_string();
-        self.download_via_proxy = canonical == DOWNLOAD_EGRESS_FOLLOW;
+        self.download_via_proxy = matches!(canonical, DOWNLOAD_EGRESS_FOLLOW | DOWNLOAD_EGRESS_PROXY);
         self.download_cdn_optimize = canonical == DOWNLOAD_EGRESS_CDN;
+        if canonical == DOWNLOAD_EGRESS_CDN {
+            self.ip_optimize = true;
+        }
         true
     }
 
@@ -1007,10 +1049,19 @@ impl Settings {
     ///   带 `:` 也安全（它用小写 `splitn(2, ':')`，密码里剩下的冒号原样保留）；
     /// - 用户自己在地址里填了 `user:pass@` 时**不再叠加**，以他填的为准。
     pub fn proxy_url(&self) -> Option<String> {
-        // 只有 HTTP 代理模式才把地址交给客户端；无代理 / 本地加速一律不经过这里
+        // 只有全局代理选了 HTTP 代理才把地址交给客户端；无代理一律不经过这里。
+        // Steam 浏览加速是否优先于它由调用方（egress / 代理选择）决定。
         if self.effective_proxy_mode() != PROXY_MODE_HTTP {
             return None;
         }
+        self.saved_proxy_url()
+    }
+
+    /// 已保存的 HTTP 代理地址（带账号密码），不看全局代理当前选的是无代理还是 HTTP。
+    ///
+    /// 下载出口选「代理」时用这一份：用户显式要求下载走代理，即使全局代理选了
+    /// 「无代理」，之前填好的地址仍然可以单独给下载用。
+    pub fn saved_proxy_url(&self) -> Option<String> {
         let raw = self.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
         let user = self
             .proxy_username
@@ -1169,7 +1220,7 @@ impl Settings {
 mod settings_tests {
     use super::{ServerBlock, Settings, DEFAULT_DOWNLOAD_BLOCK_MB};
 
-    /// 老配置只有两个布尔：迁移成三档时必须保持原来的实际行为
+    /// 老配置只有两个布尔：迁移成四档时必须保持原来的实际行为
     /// （旧版两个都开时走代理，优选被抑制 → follow），并同步回两个老布尔。
     #[test]
     fn migrates_legacy_download_switches_to_egress() {
@@ -1189,9 +1240,78 @@ mod settings_tests {
             assert_eq!(s.effective_download_egress(), want, "via={via_proxy} opt={optimize}");
             s.sanitize();
             assert_eq!(s.download_egress, want);
-            assert_eq!(s.download_via_proxy, want == super::DOWNLOAD_EGRESS_FOLLOW);
+            assert_eq!(
+                s.download_via_proxy,
+                want == super::DOWNLOAD_EGRESS_FOLLOW || want == super::DOWNLOAD_EGRESS_PROXY
+            );
             assert_eq!(s.download_cdn_optimize, want == super::DOWNLOAD_EGRESS_CDN);
+            assert_eq!(s.ip_optimize, want == super::DOWNLOAD_EGRESS_CDN, "IP 优选出口要补开开关");
         }
+    }
+
+    /// 旧版只开了 Steam 浏览加速 / IP 优选出口：读盘时独立开关自动补成开启。
+    #[test]
+    fn migrates_ip_optimize_for_legacy_accel_and_cdn_egress() {
+        let mut accel = Settings {
+            steam_accel: true,
+            ip_optimize: false,
+            ..Default::default()
+        };
+        accel.sanitize();
+        assert!(accel.ip_optimize, "开着 Steam 浏览加速的老配置要自动打开 IP 优选");
+
+        let mut cdn = Settings {
+            download_egress: super::DOWNLOAD_EGRESS_CDN.to_string(),
+            ip_optimize: false,
+            ..Default::default()
+        };
+        cdn.sanitize();
+        assert!(cdn.ip_optimize, "下载出口是 IP 优选时开关必须开启");
+    }
+
+    /// 旧版「网络出口三选一」里的 `accel`：读盘迁移成「Steam 浏览加速开启 + 全局代理无代理」，
+    /// 已保存的代理地址保留但不再生效；同时 `proxy_mode == "http"` 的老配置保持 HTTP 代理、
+    /// Steam 浏览加速关闭。
+    #[test]
+    fn migrates_legacy_proxy_modes() {
+        let mut legacy_accel = Settings {
+            proxy_mode: super::PROXY_MODE_ACCEL.to_string(),
+            proxy: Some("http://127.0.0.1:7890".to_string()),
+            ..Default::default()
+        };
+        legacy_accel.sanitize();
+        assert!(legacy_accel.steam_accel, "旧 accel 模式应迁移为开启 Steam 浏览加速");
+        assert_eq!(legacy_accel.proxy_mode, super::PROXY_MODE_NONE);
+        assert_eq!(legacy_accel.effective_proxy_mode(), super::PROXY_MODE_NONE);
+        assert_eq!(
+            legacy_accel.proxy.as_deref(),
+            Some("http://127.0.0.1:7890"),
+            "代理地址保留，切回 HTTP 代理时不用重填"
+        );
+
+        let mut http = Settings {
+            proxy_mode: super::PROXY_MODE_HTTP.to_string(),
+            proxy: Some("http://127.0.0.1:7890".to_string()),
+            ..Default::default()
+        };
+        http.sanitize();
+        assert_eq!(http.proxy_mode, super::PROXY_MODE_HTTP);
+        assert!(!http.steam_accel);
+        assert_eq!(
+            http.proxy_url().as_deref(),
+            Some("http://127.0.0.1:7890"),
+            "HTTP 代理照常交给客户端"
+        );
+
+        let mut both = Settings {
+            proxy_mode: super::PROXY_MODE_HTTP.to_string(),
+            proxy: Some("127.0.0.1:7890".to_string()),
+            steam_accel: true,
+            ..Default::default()
+        };
+        both.sanitize();
+        assert_eq!(both.proxy_mode, super::PROXY_MODE_HTTP);
+        assert!(both.steam_accel, "全局代理与 Steam 浏览加速相互独立，可同时开启");
     }
 
     #[test]
@@ -1200,9 +1320,35 @@ mod settings_tests {
         assert!(s.set_download_egress(super::DOWNLOAD_EGRESS_CDN));
         assert_eq!(s.effective_download_egress(), super::DOWNLOAD_EGRESS_CDN);
         assert!(s.download_cdn_optimize);
+        assert!(s.ip_optimize, "选 IP 优选会自动打开开关");
         assert!(!s.download_via_proxy);
+        assert!(s.set_download_egress(super::DOWNLOAD_EGRESS_PROXY));
+        assert_eq!(s.effective_download_egress(), super::DOWNLOAD_EGRESS_PROXY);
+        assert!(s.download_via_proxy, "旧字段把代理档也记成走代理");
+        assert!(!s.download_cdn_optimize);
         assert!(!s.set_download_egress("bogus"));
-        assert_eq!(s.download_egress, super::DOWNLOAD_EGRESS_CDN, "非法值不覆盖原值");
+        assert_eq!(
+            s.download_egress,
+            super::DOWNLOAD_EGRESS_PROXY,
+            "非法值不覆盖原值"
+        );
+    }
+
+    #[test]
+    fn saved_proxy_url_ignores_global_proxy_mode() {
+        let mut s = Settings {
+            proxy: Some("127.0.0.1:7890".to_string()),
+            proxy_mode: super::PROXY_MODE_NONE.to_string(),
+            ..Default::default()
+        };
+        assert_eq!(s.proxy_url(), None, "全局代理选无代理时不交给普通请求");
+        assert_eq!(
+            s.saved_proxy_url().as_deref(),
+            Some("127.0.0.1:7890"),
+            "下载出口选代理时仍可使用已保存地址"
+        );
+        s.proxy_mode = super::PROXY_MODE_HTTP.to_string();
+        assert_eq!(s.proxy_url().as_deref(), Some("127.0.0.1:7890"));
     }
 
     /// 老配置把黑名单存在规则表里（kind = "black"）：读盘时搬到 serverBlacklist，

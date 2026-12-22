@@ -74,7 +74,7 @@ pub struct Report {
     pub egress: String,
     /// 实际生效的代理地址（已打码），没配就是 `None`
     pub proxy: Option<String>,
-    /// 全局网络出口是否是本地加速（解析类链路；下载是否走加速看 `egress`）
+    /// 解析类链路是否经 Steam 浏览加速（下载是否走加速看 `egress`）
     pub accel: bool,
     pub items: Vec<Item>,
     /// 通的条数（含慢 / 5xx）
@@ -116,10 +116,11 @@ impl Ctx {
             .timeout_global(Some(BUDGET))
             .http_status_as_error(false)
             .user_agent(crate::ua::USER_AGENT);
-        // 本地加速开启：所有请求（含非 Steam 探针）都交给本机加速代理统一转发
+        // Steam 浏览加速开启且运行中：所有请求交给本机加速代理（白名单 Steam 域名按
+        // 优选 IP 转发，非 Steam 域名由加速代理按全局 HTTP 代理 / 直连做透明隧道）
         if let Some(a) = crate::accel::ureq_accel() {
             let parsed = ureq::Proxy::new(&a.proxy_url)
-                .map_err(|e| format!("本地加速代理地址无效（{}）：{e}", a.proxy_url))?;
+                .map_err(|e| format!("Steam 浏览加速代理地址无效（{}）：{e}", a.proxy_url))?;
             let config = builder.tls_config(a.tls).proxy(Some(parsed)).build();
             return Ok(ureq::Agent::new_with_config(config));
         }
@@ -291,7 +292,7 @@ fn agent_failed(err: String) -> Item {
         state: State::Fail,
         latency_ms: 0,
         detail: err,
-        hint: Some("检查「网络代理」里的地址格式：要带端口，例如 127.0.0.1:7890"),
+        hint: Some("检查「设置 → 网络设置」里的全局代理地址格式：要带端口，例如 127.0.0.1:7890"),
     }
 }
 
@@ -408,9 +409,9 @@ fn check_cdn(ctx: &Ctx) -> Item {
     };
     let outcome = agent.get(&target).call();
 
-    // 结论里带上「这条路现在是哪条」：直连 / 代理 / 本地加速 / 钉在哪个节点
+    // 结论里带上「这条路现在是哪条」：直连 / 代理 / Steam 浏览加速 / 钉在哪个节点
     let mut detail = if ctx.egress.accel {
-        "经本地加速（本机回环代理）".to_string()
+        "经 Steam 浏览加速（本机回环代理 + 优选 IP）".to_string()
     } else {
         match (&ctx.egress.proxy, pinned) {
             (Some(p), _) => format!("经代理 {}", crate::workshop::mask_proxy(p)),
@@ -432,14 +433,14 @@ fn check_doh(ctx: &Ctx) -> Item {
     let target = url.to_string();
     let started = Instant::now();
 
-    if !ctx.settings.download_cdn_optimize {
+    if !crate::cdn_ip::pool_needed(&ctx.settings) {
         return Item {
             id: ID,
             label: LABEL,
             target,
             state: State::Skip,
             latency_ms: 0,
-            detail: "未开启「CDN 节点优选」，下载走系统 DNS".into(),
+            detail: "未开启「IP 优选」或「Steam 浏览加速」，下载走系统 DNS".into(),
             hint: None,
         };
     }
@@ -554,8 +555,8 @@ pub fn run(settings: &Settings) -> Report {
     Report {
         egress: ctx.egress.describe(),
         proxy: ctx.proxy.as_deref().map(crate::workshop::mask_proxy),
-        // 解析链路始终只看全局网络出口；下载出口选了直连 / IP 优选不影响它
-        accel: crate::accel::is_running(),
+        // 解析链路：Steam 浏览加速优先（运行中），不可用时回退全局代理 / 直连
+        accel: settings.steam_accel && crate::accel::is_running(),
         items,
         passed,
         failed,

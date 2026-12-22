@@ -353,13 +353,7 @@ fn agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
         // 安装包几十兆，走代理可能很慢，给足 10 分钟（含读响应体）
         .timeout_global(Some(Duration::from_secs(600)))
         .user_agent(crate::ua::USER_AGENT);
-    // 本地加速开启：请求交给本机加速代理（非白名单域名会透明隧道转发）
-    if let Some(a) = crate::accel::ureq_accel() {
-        let parsed = ureq::Proxy::new(&a.proxy_url)
-            .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
-        let config = builder.tls_config(a.tls).proxy(Some(parsed)).build();
-        return Ok(ureq::Agent::new_with_config(config));
-    }
+    // 在线更新是普通 HTTPS 请求（非 Steam 域名），按全局代理 / 直连走，不经过 Steam 浏览加速
     if let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         match ureq::Proxy::new(raw) {
             Ok(parsed) => {

@@ -208,7 +208,7 @@ function onKeyLeave(el: Element, done: () => void) {
                   <i v-if="probe.latencyMs">{{ probe.latencyMs }} ms</i>
                 </p>
                 <p class="note">
-                  失效或限流会直接报错，不会自动退回匿名接口；本机连不上 Steam 时需先到「设置 → 网络代理」配代理。
+                  失效或限流会直接报错，不会自动退回匿名接口；本机连不上 Steam 时需先到「设置 → 网络设置」配代理。
                   <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
                     去 Steam 申请密钥
                   </button>
@@ -390,7 +390,7 @@ function onKeyLeave(el: Element, done: () => void) {
 .input {
   width: 100%;
   height: 32px;
-  padding: 0 32px 0 9px;
+  padding: 0 38px 0 9px;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--panel);
@@ -413,7 +413,7 @@ function onKeyLeave(el: Element, done: () => void) {
 
 .pass-eye {
   position: absolute;
-  right: 5px;
+  right: 11px;
   top: 50%;
   transform: translateY(-50%);
 }

@@ -59,7 +59,7 @@ import {
   REQUEST_MODE_OWN_KEY,
   WORKSHOP_RELAY_DIRECT,
 } from "@/types";
-import { copyText, formatDate, formatRelative, uiZoom } from "@/utils";
+import { copyText, formatDate, formatRelative, uiZoom, upperDrive } from "@/utils";
 
 const emit = defineEmits<{
   (e: "create-library"): void;
@@ -116,6 +116,10 @@ const {
   settings,
   configPath,
   appVersion,
+  webview2Version,
+  osVersion,
+  cpuArch,
+  totalMemory,
   lastScan,
   mods,
   enabledCount,
@@ -168,6 +172,10 @@ const {
   proxy,
   proxyMode,
   setProxyMode,
+  steamAccel,
+  setSteamAccel,
+  ipOptimize,
+  setIpOptimize,
   steamApiKey,
   requestMode,
   setRequestMode,
@@ -198,7 +206,7 @@ const {
 } = useLibrary();
 
 const TAG_LANGS = [
-  { key: "zh" as const, label: "中文", hint: "工坊标签翻成中文（战役/对抗/贴图…）" },
+  { key: "zh" as const, label: "中文", hint: "使用翻译后的中文标签" },
   { key: "en" as const, label: "英文", hint: "保持 Steam 上的英文标签" },
 ];
 
@@ -217,13 +225,13 @@ const TAG_SOURCES = [
     key: "workshop" as const,
     label: "工坊标签",
     icon: "tag" as const,
-    hint: "作者在工坊里勾的（Campaigns / Textures…）",
+    hint: "作者在上传时勾选的标签",
   },
   {
     key: "content" as const,
     label: "内容分析",
     icon: "package" as const,
-    hint: "按 vpk 里实际装的文件判断",
+    hint: "基于VPK内容进行判断",
   },
 ];
 
@@ -249,7 +257,8 @@ const SECTIONS = [
   { key: "display", label: "显示", full: "显示与筛选" },
   { key: "library", label: "MOD 库", full: "MOD 库" },
   { key: "verify", label: "校验", full: "MOD 校验" },
-  { key: "proxy", label: "代理", full: "网络出口（无代理 / HTTP 代理 / 本地加速）" },
+  { key: "proxy", label: "网络", full: "网络设置（全局代理 / Steam 浏览加速）" },
+  { key: "ip-optimize", label: "优选", full: "IP 优选（CDN 节点测速与手动指定）" },
   { key: "netcheck", label: "连通", full: "网络测试（连通性）" },
   { key: "servers", label: "服务器", full: "服务器搜索" },
   { key: "update", label: "更新", full: "在线更新" },
@@ -275,6 +284,78 @@ const startViewOptions = computed(() =>
     : START_VIEW_OPTIONS,
 );
 
+/** 启动页下拉选择：选中后落配置，下次启动生效 */
+function onStartViewChange(event: Event) {
+  const key = (event.target as HTMLSelectElement).value;
+  void saveUiPrefs({ startView: key });
+}
+
+/*
+ * 展开 / 收起的高度过渡（全局代理、Steam 浏览加速、皮肤配色、自定义配色、安装模式等）。
+ *
+ * 要点：.field 自带 14px 上下 padding 和 1px 边框，只动画 height 的话，收起时元素
+ * 仍占 ~29px，到最后「啪」一下消失，切皮肤时尤其顿挫。所以 padding / border-width
+ * 要一起收放。测量在自然状态做（scrollHeight 已含 padding），先临时关掉过渡把
+ * 折叠态写进去，再恢复过渡设目标值——这样既量得准，也不会出现「先撑大再回弹」。
+ */
+function expandTarget(box: HTMLElement): number {
+  return box.scrollHeight;
+}
+function onExpandEnter(el: Element) {
+  const box = el as HTMLElement;
+  const cs = getComputedStyle(box);
+  const padT = cs.paddingTop;
+  const padB = cs.paddingBottom;
+  const bdT = cs.borderTopWidth;
+  const bdB = cs.borderBottomWidth;
+  const target = expandTarget(box);
+  box.style.transition = "none";
+  box.style.height = "0px";
+  box.style.paddingTop = "0px";
+  box.style.paddingBottom = "0px";
+  box.style.borderTopWidth = "0px";
+  box.style.borderBottomWidth = "0px";
+  box.style.opacity = "0";
+  void box.offsetHeight;
+  box.style.transition = "";
+  void box.offsetHeight;
+  box.style.height = `${target}px`;
+  box.style.paddingTop = padT;
+  box.style.paddingBottom = padB;
+  box.style.borderTopWidth = bdT;
+  box.style.borderBottomWidth = bdB;
+  box.style.opacity = "1";
+}
+function onExpandAfter(el: Element) {
+  const box = el as HTMLElement;
+  for (const prop of [
+    "height",
+    "paddingTop",
+    "paddingBottom",
+    "borderTopWidth",
+    "borderBottomWidth",
+    "opacity",
+    "transition",
+  ] as const) {
+    box.style[prop] = "";
+  }
+}
+function onExpandLeave(el: Element) {
+  const box = el as HTMLElement;
+  const target = expandTarget(box);
+  box.style.transition = "none";
+  box.style.height = `${target}px`;
+  void box.offsetHeight;
+  box.style.transition = "";
+  void box.offsetHeight;
+  box.style.height = "0px";
+  box.style.paddingTop = "0px";
+  box.style.paddingBottom = "0px";
+  box.style.borderTopWidth = "0px";
+  box.style.borderBottomWidth = "0px";
+  box.style.opacity = "0";
+}
+
 const viewEl = ref<HTMLElement | null>(null);
 const navEl = ref<HTMLElement | null>(null);
 /** 当前滚到哪一块，目录里对应的那条高亮 */
@@ -283,18 +364,6 @@ const activeSec = ref<string>(SECTIONS[0].key);
 let jumpedTo: string | null = null;
 /** 跳转引起的那段平滑滚动还在飞：这期间不看位置，只认点的那一块 */
 let jumpFlying = false;
-/** 目录条装不下时两侧渐隐，替掉「最后一颗被硬切一半」的观感 */
-const navFadeLeft = ref(false);
-const navFadeRight = ref(false);
-
-function syncNavFade(): void {
-  const nav = navEl.value;
-  if (!nav) return;
-  const max = nav.scrollWidth - nav.clientWidth;
-  navFadeLeft.value = nav.scrollLeft > 1;
-  navFadeRight.value = max > 1 && nav.scrollLeft < max - 1;
-}
-
 function secEl(key: string): HTMLElement | null {
   return document.querySelector<HTMLElement>(`[data-sec="${key}"]`);
 }
@@ -392,7 +461,8 @@ function spyScroll() {
      * 高度一律用 rect 量——界面缩放时 offsetHeight 是缩放前的值，和 rect 混着加会差一截。
      */
     const box = view.getBoundingClientRect();
-    const line = box.top + (navEl.value?.getBoundingClientRect().height ?? 0) + 34;
+    // 左侧纵向导航不占顶部空间，判定线只需比视口顶多让 34px
+    const line = box.top + 34;
     /*
      * 点目录跳过来的那一块：滚动还在飞的时候只认它；落地后只要那张卡还在屏幕里，
      * 也继续亮它。纯靠位置在多列布局里有两个死角——同一行的两张卡 top 相等（分不出）、
@@ -478,8 +548,8 @@ function spyScroll() {
 }
 
 /**
- * 高亮那条被挤到可视区外时（窄窗口或点了靠后的分区），横向把它拉回来看得见。
- * 只在出界时才动，否则纵向滚动时整条目录会一直左右抖。
+ * 高亮那条被挤到可视区外时（矮窗口或点了靠后的分区），纵向把它拉回来看得见。
+ * 只在出界时才动，否则滚动时整条目录会一直上下抖。
  */
 watch(activeSec, (key) => {
   const nav = navEl.value;
@@ -487,26 +557,13 @@ watch(activeSec, (key) => {
   if (!nav || !chip) return;
   const box = nav.getBoundingClientRect();
   const self = chip.getBoundingClientRect();
-  if (self.left < box.left + 6 || self.right > box.right - 6) {
-    nav.scrollLeft += self.left - box.left - 14;
-    syncNavFade();
+  if (self.top < box.top + 6 || self.bottom > box.bottom - 6) {
+    nav.scrollTop += self.top - box.top - 14;
   }
 });
 
 /** 切回设置页时补算一次：藏着的时候量不到位置，露出那一帧才知道该亮哪条 */
 let seen: IntersectionObserver | null = null;
-
-/**
- * 两列只在够宽的时候开。
- *
- * 判定用容器自己的布局宽度（ResizeObserver 的 contentRect 是 CSS 布局单位，不受 html 上的
- * zoom 影响）。按「每列至少 360px」反推：内容区不足 740 就退回单列。
- * 默认 1320 的窗口刚好卡在线上（内容区 742），再窄就单列。
- * 不用 media query —— 界面缩放 125% 时视口只有 1056 布局像素，断点会整体错位，
- * 缩放档位一换、同一台机器上的两列就时有时无。
- */
-const twoCol = ref(false);
-let colObs: ResizeObserver | null = null;
 
 onMounted(() => {
   const view = viewEl.value;
@@ -515,17 +572,6 @@ onMounted(() => {
   // 滚轮 / 触控 / 翻页键都算「用户自己滚了」，清掉跳转记号
   for (const name of ["wheel", "touchstart", "keydown"] as const) {
     view.addEventListener(name, dropJump, { passive: true });
-  }
-  navEl.value?.addEventListener("scroll", syncNavFade, { passive: true });
-
-  const inner = view.querySelector<HTMLElement>(".view-inner");
-  if (inner) {
-    colObs = new ResizeObserver(([entry]) => {
-      twoCol.value = entry.contentRect.width >= 740;
-      // 列数一变 chip 的宽度基准也变，顺带重算渐隐
-      syncNavFade();
-    });
-    colObs.observe(inner);
   }
 
   seen = new IntersectionObserver((entries) => {
@@ -541,7 +587,6 @@ onMounted(() => {
   });
   seen.observe(view);
   spyScroll();
-  syncNavFade();
 });
 
 onBeforeUnmount(() => {
@@ -549,11 +594,8 @@ onBeforeUnmount(() => {
   for (const name of ["wheel", "touchstart", "keydown"] as const) {
     viewEl.value?.removeEventListener(name, dropJump);
   }
-  navEl.value?.removeEventListener("scroll", syncNavFade);
   seen?.disconnect();
   seen = null;
-  colObs?.disconnect();
-  colObs = null;
   if (spyFrame) cancelAnimationFrame(spyFrame);
   window.clearTimeout(spySettle);
 });
@@ -803,10 +845,14 @@ const proxyUserDraft = ref("");
 const proxyPassDraft = ref("");
 const showProxyPass = ref(false);
 const savingProxyAuth = ref(false);
-/** 网络出口当前显示的那一档（保存的模式，或正在填写地址的 http 表单） */
-const proxyTab = ref<ProxyMode>("none");
-/** 切换出口中：三档按钮禁用，避免连点写两次配置 */
+/** 全局代理当前显示的那一档（保存的模式，或正在填写地址的 http 表单） */
+const proxyTab = ref<"none" | "http">("none");
+/** 切换全局代理中：按钮禁用，避免连点写两次配置 */
 const savingProxyMode = ref(false);
+/** 切换 Steam 浏览加速开关中 */
+const savingAccel = ref(false);
+/** 切换 IP 优选独立开关中 */
+const savingIpOptimize = ref(false);
 /** 网络测试：最近一次结果 / 是否在测 / 整条命令失败时的文案 */
 const netReport = ref<NetCheckReport | null>(null);
 const netBusy = ref(false);
@@ -864,7 +910,7 @@ function resetDebugShortcut() {
 }
 const savingVerify = ref(false);
 const savingAutoBackfill = ref(false);
-/** 下载出口三档在切换在读盘 / 写配置的几十毫秒里禁用整组，免得连点 */
+/** 下载出口四档在切换在读盘 / 写配置的几十毫秒里禁用整组，免得连点 */
 const savingEgress = ref(false);
 const savingNotifications = ref(false);
 const savingAutoEnable = ref(false);
@@ -998,7 +1044,7 @@ async function setBulkConfirmThreshold(n: number) {
 }
 
 /**
- * 切换下载出口（跟随网络出口 / 直连 / IP 优选）。
+ * 切换下载出口（跟随网络设置 / 直连 / 代理 / IP 优选）。
  *
  * 一次只有一个成立：走代理时钉 IP 不生效（resolver 看到的是代理主机），所以
  * 代理和优选必须互斥。后端一次写两个开关，不会停在中间态；下载线程下一块就换。
@@ -1007,7 +1053,9 @@ async function onEgress(mode: EgressMode) {
   if (mode === egressMode.value) return;
   savingEgress.value = true;
   try {
-    await setEgress(mode);
+    const saved = await setEgress(mode);
+    // 选「IP 优选」时后端会顺带打开独立开关，IP 优选卡片上的徽标要跟着刷
+    if (saved === "cdn") void refreshCdn();
   } finally {
     savingEgress.value = false;
   }
@@ -1026,6 +1074,7 @@ const {
   message: cdnMessage,
   percent: cdnPercent,
   init: initCdn,
+  refresh: refreshCdn,
   measure: measureCdn,
   cancel: cancelCdn,
   saveCustomIp,
@@ -1075,6 +1124,14 @@ const cdnEgress = computed(() => {
   return `${best.ip}${where} · ${best.latencyMs} ms`;
 });
 
+/** 谁在用这里的优选 IP：Steam 浏览加速、下载出口「IP 优选」 */
+const ipUsingText = computed(() => {
+  const parts: string[] = [];
+  if (steamAccel.value && accel.value?.running) parts.push("Steam 浏览加速");
+  if (egressMode.value === "cdn") parts.push("下载出口「IP 优选」");
+  return parts.join("、");
+});
+
 /* ---------- 网络与流量 ---------- */
 
 const {
@@ -1121,42 +1178,6 @@ async function onResetNetStats() {
     danger: true,
   });
   if (ok) await resetNetStats();
-}
-
-/* ---------- 整理本地 MOD：把库根目录下的平铺 VPK 迁进各自的文件夹 ---------- */
-
-const organizing = ref(false);
-
-/**
- * 把库里直接放在根目录的本地 VPK（没有工坊 id 的）迁成「一个 MOD 一个文件夹」，
- * 顺便重建游戏里的链接并同步启用状态、加载顺序、合集与清单。
- */
-async function organizeLocal() {
-  const ok = await ask({
-    title: "整理本地 MOD 为独立文件夹？",
-    detail:
-      "库根目录下直接放着的本地 VPK（非工坊下载）会各自搬进同名文件夹，并提取 addonimage 作封面；" +
-      "启用状态、加载顺序、合集、清单与游戏里的链接会一起更新。",
-    confirmText: "开始整理",
-  });
-  if (!ok || organizing.value) return;
-  organizing.value = true;
-  try {
-    const report = await api.organizeLocalMods(activeLibrary.value?.id);
-    if (report.migrated.length) {
-      toast.success(`已整理 ${report.migrated.length} 个本地 MOD`);
-    } else if (!report.errors.length) {
-      toast.info("没有需要整理的本地 MOD");
-    }
-    if (report.errors.length) {
-      toast.error(`${report.errors.length} 个 MOD 整理失败：${report.errors[0]}`);
-    }
-    await refresh();
-  } catch (err) {
-    toast.error(`整理失败：${toMessage(err)}`);
-  } finally {
-    organizing.value = false;
-  }
 }
 
 const savingMetered = ref(false);
@@ -1252,41 +1273,33 @@ async function registerDeeplink() {
   }
 }
 
-/** 此刻全局网络出口实际是哪条（给下载出口「跟随」和卡片摘要用） */
-const proxyNowText = computed(() => {
-  if (proxyMode.value === "http") {
-    return proxy.value ? "HTTP 代理" : "HTTP 代理未配置";
-  }
-  if (proxyMode.value === "accel") {
-    return accel.value?.running ? "本地加速" : "本地加速未运行";
-  }
-  return "无代理";
-});
-
 /** 一行「当前下载出口」：跟下载页那段 tooltip 说的是同一件事 */
 const downloadEgress = computed(() => {
   if (egressMode.value === "cdn") {
     return cdnUsingIp.value ? `IP 优选 · 节点 ${cdnUsingIp.value}` : "IP 优选（按系统 DNS）";
   }
   if (egressMode.value === "direct") {
-    return "直连（不走代理与本地加速）";
+    return "直连（不走代理与 Steam 浏览加速）";
+  }
+  if (egressMode.value === "proxy") {
+    return proxy.value
+      ? `代理（固定走 ${proxy.value}）`
+      : "代理（未填写 HTTP 代理地址，按直连处理）";
+  }
+  if (steamAccel.value && accel.value?.running) {
+    return proxyMode.value === "http" && proxy.value
+      ? `跟随网络设置 · 经 Steam 浏览加速（不可用时回退 HTTP 代理 ${proxy.value}）`
+      : "跟随网络设置 · 经 Steam 浏览加速";
+  }
+  if (steamAccel.value) {
+    return proxyMode.value === "http" && proxy.value
+      ? `跟随网络设置 · Steam 浏览加速未运行（回退 HTTP 代理 ${proxy.value}）`
+      : "跟随网络设置 · Steam 浏览加速未运行（回退直连）";
   }
   if (proxyMode.value === "http") {
-    return proxy.value ? `跟随网络出口 · 经 HTTP 代理 ${proxy.value}` : "跟随网络出口 · HTTP 代理未配置（直连）";
+    return proxy.value ? `跟随网络设置 · 经 HTTP 代理 ${proxy.value}` : "跟随网络设置 · HTTP 代理未配置（直连）";
   }
-  if (proxyMode.value === "accel") {
-    return accel.value?.running ? "跟随网络出口 · 经本地加速" : "跟随网络出口 · 本地加速未运行（直连）";
-  }
-  return "跟随网络出口 · 直连";
-});
-
-/** 网络出口卡片底部那行只读摘要 */
-const downloadSummary = computed(() => {
-  if (egressMode.value === "cdn") {
-    return cdnUsingIp.value ? `IP 优选（节点 ${cdnUsingIp.value}）` : "IP 优选";
-  }
-  if (egressMode.value === "direct") return "直连（绕过网络出口）";
-  return `跟随网络出口（当前：${proxyNowText.value}）`;
+  return "跟随网络设置 · 直连";
 });
 
 onMounted(async () => {
@@ -1465,9 +1478,9 @@ async function onSavePath() {
   saving.value = false;
 }
 
-/* ---------- 网络出口三选一（无代理 / HTTP 代理 / 本地加速） ---------- */
+/* ---------- 网络设置：全局代理（兜底） + Steam 浏览加速 ---------- */
 
-// 保存的模式变化时面板跟着切过去（保存代理地址会自动切到 http，清空则回到 none）
+// 保存的全局代理模式变化时面板跟着切过去（保存代理地址会自动切到 http，清空则回到 none）
 watch(
   proxyMode,
   (mode) => {
@@ -1476,26 +1489,26 @@ watch(
   { immediate: true },
 );
 
-const proxyBadge = computed(() => {
-  if (proxyTab.value === "accel") {
-    if (accel.value?.running) return { text: "运行中", cls: "ok" };
-    if (accel.value?.error) return { text: "未运行", cls: "bad" };
-    return { text: "本地加速", cls: "" };
+/** 卡片右上角状态徽标：Steam 浏览加速运行状态优先，其次全局代理 */
+const networkBadge = computed(() => {
+  if (steamAccel.value) {
+    if (accel.value?.running) return { text: "Steam 浏览加速 · 运行中", cls: "ok" };
+    if (accel.value?.error) return { text: "Steam 浏览加速 · 未运行", cls: "bad" };
+    return { text: "Steam 浏览加速", cls: "" };
   }
-  if (proxyTab.value === "http") {
-    return proxy.value ? { text: "HTTP 代理", cls: "ok" } : { text: "未配置", cls: "bad" };
+  if (proxyMode.value === "http") {
+    return proxy.value ? { text: "HTTP 代理", cls: "ok" } : { text: "HTTP 代理未配置", cls: "bad" };
   }
   return { text: "无代理", cls: "" };
 });
 
-/** 真正写后端并切换模式；返回是否成功 */
+/** 真正写后端并切换全局代理；返回是否成功 */
 async function applyProxyMode(mode: ProxyMode): Promise<boolean> {
   savingProxyMode.value = true;
   netReport.value = null;
   try {
     const fresh = await setProxyMode(mode);
     if (!fresh) return false;
-    void loadAccel();
     void onNetCheck();
     return true;
   } finally {
@@ -1503,7 +1516,7 @@ async function applyProxyMode(mode: ProxyMode): Promise<boolean> {
   }
 }
 
-/** 点「出口方式」三档之一 */
+/** 点「全局代理」两档之一（无代理 / HTTP 代理） */
 async function onPickProxyMode(mode: ProxyMode) {
   if (savingProxyMode.value) return;
   if (mode === "http") {
@@ -1516,9 +1529,9 @@ async function onPickProxyMode(mode: ProxyMode) {
     return;
   }
   const wasTab = proxyTab.value;
-  proxyTab.value = mode;
-  if (proxyMode.value === mode) return;
-  if (!(await applyProxyMode(mode))) proxyTab.value = wasTab;
+  proxyTab.value = "none";
+  if (proxyMode.value === "none") return;
+  if (!(await applyProxyMode("none"))) proxyTab.value = wasTab;
 }
 
 async function onSaveProxy(value?: string) {
@@ -1558,7 +1571,7 @@ async function onSaveProxyAuthClear() {
   }
 }
 
-/* ---------- 本地加速 ---------- */
+/* ---------- Steam 浏览加速 ---------- */
 
 const accel = ref<AccelStatus | null>(null);
 const accelBusy = ref(false);
@@ -1572,18 +1585,43 @@ async function loadAccel() {
   }
 }
 
-/** 模式已经是本地加速但代理没起来（例如启动时失败）：手动再拉一次 */
-async function retryAccel() {
-  if (accelBusy.value) return;
-  accelBusy.value = true;
+/** 切换 Steam 浏览加速开关（关闭 / 启用）；启用时自动打开 IP 优选并从中获取 IP */
+async function onPickSteamAccel(enabled: boolean) {
+  if (savingAccel.value || accelBusy.value) return;
+  if (steamAccel.value === enabled) return;
+  savingAccel.value = true;
+  netReport.value = null;
   try {
-    accel.value = await api.accelStart();
-    toast.success("本地加速已开启（仅作用于本程序）");
-  } catch (err) {
-    toast.error(toMessage(err));
-    await loadAccel();
+    const fresh = await setSteamAccel(enabled);
+    if (!fresh) return;
+    void loadAccel();
+    void refreshCdn();
+    void onNetCheck();
   } finally {
-    accelBusy.value = false;
+    savingAccel.value = false;
+  }
+}
+
+/**
+ * 切换 IP 优选独立开关。
+ *
+ * 关闭时后端会级联关掉 Steam 浏览加速，并把下载出口从「IP 优选」切回「跟随网络设置」，
+ * 所以这里也刷新加速状态与网络测试，避免卡片上残留旧结论。
+ */
+async function onToggleIpOptimize(enabled: boolean) {
+  if (savingIpOptimize.value || enabled === ipOptimize.value) return;
+  savingIpOptimize.value = true;
+  netReport.value = null;
+  try {
+    const fresh = await setIpOptimize(enabled);
+    if (!fresh) return;
+    void refreshCdn();
+    // 启用时立刻跑一轮测速，不必等缓存过期
+    if (enabled) void measureCdn();
+    if (!fresh.steamAccel) void loadAccel();
+    void onNetCheck();
+  } finally {
+    savingIpOptimize.value = false;
   }
 }
 
@@ -1741,7 +1779,9 @@ const argRows = computed(() => previewArgs(argTokens.value));
 /** 给 Steam 的那一串：带空格的值统一加双引号，和游戏进程实际收到的保持一致 */
 const optionLine = computed(() => joinArgs(argTokens.value));
 const exePath = computed(() =>
-  location.value?.gameDir ? `${location.value.gameDir}\\left4dead2.exe` : "left4dead2.exe",
+  location.value?.gameDir
+    ? `${upperDrive(location.value.gameDir)}\\left4dead2.exe`
+    : "left4dead2.exe",
 );
 /** 文件与数据里的两条绝对路径：都挂在游戏目录上，跟当前是哪个库无关 */
 const addonsPath = computed(() => location.value?.addonsDir ?? "");
@@ -1751,6 +1791,44 @@ const addonlistPath = computed(() =>
 const commandLine = computed(() =>
   optionLine.value ? `${exePath.value} ${optionLine.value}` : exePath.value,
 );
+
+/** 浏览器/WebView2 侧能直接读到的运行环境参数 */
+const online = ref(typeof navigator !== "undefined" ? navigator.onLine : true);
+const dpr = computed(() => (typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1));
+const systemLang = computed(() => (typeof navigator !== "undefined" ? navigator.language : "—"));
+const timeZone = computed(() => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "—";
+  } catch {
+    return "—";
+  }
+});
+const cpuCores = computed(() =>
+  typeof navigator !== "undefined" && navigator.hardwareConcurrency
+    ? `${navigator.hardwareConcurrency} 核`
+    : "—",
+);
+
+function onOnlineChange() {
+  online.value = navigator.onLine;
+}
+
+/** 「关于」卡片里的运行环境参数列表，只展示有值的项 */
+const envRows = computed(() => {
+  const rows: Array<{ label: string; value: string; mono?: boolean }> = [
+    { label: "操作系统", value: osVersion.value, mono: true },
+    { label: "系统架构", value: cpuArch.value, mono: true },
+    { label: "应用版本", value: appVersion.value ? `v${appVersion.value}` : "—", mono: true },
+    { label: "WebView2", value: webview2Version.value, mono: true },
+    { label: "界面缩放", value: `${dpr.value}×`, mono: true },
+    { label: "系统语言", value: systemLang.value, mono: true },
+    { label: "时区", value: timeZone.value, mono: true },
+    { label: "网络状态", value: online.value ? "在线" : "离线" },
+    { label: "CPU 逻辑核数", value: cpuCores.value, mono: true },
+    { label: "总内存", value: totalMemory.value, mono: true },
+  ];
+  return rows.filter((r) => r.value && r.value !== "—");
+});
 
 // 配置读回来时填进输入框；用户已经在编辑（dirty）就别覆盖他——后端返回慢一点会吞掉刚敲的字
 watch(
@@ -1807,7 +1885,14 @@ watch(
   { immediate: true },
 );
 
+onMounted(() => {
+  window.addEventListener("online", onOnlineChange);
+  window.addEventListener("offline", onOnlineChange);
+});
+
 onBeforeUnmount(() => {
+  window.removeEventListener("online", onOnlineChange);
+  window.removeEventListener("offline", onOnlineChange);
   if (argsTimer !== null) window.clearTimeout(argsTimer);
   // 切走页面时别把刚敲的字丢掉：防抖还没到点就手动补一次
   if (argsDirty.value) void saveArgs();
@@ -1943,21 +2028,16 @@ async function onSyncToSteam() {
 
 <template>
   <section ref="viewEl" class="view">
-    <div class="view-inner">
-      <header class="head">
-        <div>
-          <h1>设置</h1>
-          <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录、启动参数与配置存储</p>
-        </div>
-      </header>
+    <header class="head">
+      <div>
+        <h1>设置</h1>
+        <p class="sub">外观与字号、MOD 显示方式、工坊下载、游戏目录、启动参数与配置存储</p>
+      </div>
+    </header>
 
-      <!-- 分区目录：钉在顶部，滚到哪儿哪条亮；窗口窄了就横向滚，不占第二行 -->
-      <nav
-        ref="navEl"
-        class="sec-nav"
-        :class="{ 'fade-l': navFadeLeft, 'fade-r': navFadeRight }"
-        aria-label="设置分区"
-      >
+    <div class="view-inner">
+      <!-- 分区目录：钉在左侧，纵向单列，滚到哪儿哪条亮 -->
+      <nav ref="navEl" class="sec-nav" aria-label="设置分区">
         <button
           v-for="sec in SECTIONS"
           :key="sec.key"
@@ -1972,7 +2052,7 @@ async function onSyncToSteam() {
         </button>
       </nav>
 
-      <div class="stack" :class="{ 'two-col': twoCol }">
+      <div class="stack">
         <!-- 访问模式 -->
         <div data-sec="api-mode" class="card panel">
           <div class="panel-head">
@@ -2017,7 +2097,7 @@ async function onSyncToSteam() {
             <p class="note warn">
               <strong>API 模式</strong>下工坊浏览、详情和服务器列表都会带上你自己的 Key。
               Key 失效或限流会<strong>直接报错，不会自动退回匿名</strong>；这个模式需要本机能够直连 Steam 接口，
-              连不上时请到下面的「网络代理」配置代理。
+              连不上时请到下面的「网络设置」配置代理或开启 Steam 浏览加速。
             </p>
           </div>
 
@@ -2077,14 +2157,26 @@ async function onSyncToSteam() {
             <p v-else class="note">
               保存 Key 会自动切到 API 模式；清除 Key 会回到匿名模式。Key 无效、限流或额度用尽会明确报错，
               不再自动退回匿名接口。
-              <button class="btn btn-ghost" @click="api.openUrl('https://steamcommunity.com/dev/apikey')">
-                去 Steam 申请密钥
-              </button>
             </p>
-            <p v-if="keyEditable" class="note faint">
-              密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
-              中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
-            </p>
+            <button
+              v-if="keyEditable"
+              class="btn btn-sm apply-key-btn"
+              @click="api.openUrl('https://steamcommunity.com/dev/apikey')"
+            >
+              去 Steam 申请密钥
+            </button>
+            <Transition
+              name="expand"
+              @enter="onExpandEnter"
+              @after-enter="onExpandAfter"
+              @leave="onExpandLeave"
+              @after-leave="onExpandAfter"
+            >
+              <p v-if="keyEditable" class="note faint">
+                密钥明文保存在本机 <code class="mono">settings.json</code>（和代理密码一样，不上传）。
+                中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。
+              </p>
+            </Transition>
             <p v-if="verifyingSteamKey" class="probe">
               <Icon name="refresh" :size="13" class="spin" />
               正在连 Steam 验证 Key…（最长 8 秒）
@@ -2176,6 +2268,13 @@ async function onSyncToSteam() {
           </div>
 
           <!-- 配色只属于雾璃：留白是固定砖红的素面皮肤，没有可调的东西 -->
+          <Transition
+            name="expand"
+            @enter="onExpandEnter"
+            @after-enter="onExpandAfter"
+            @leave="onExpandLeave"
+            @after-leave="onExpandAfter"
+          >
           <div v-if="skin === 'wuli'" class="field">
             <label class="label">配色</label>
             <div class="accents">
@@ -2203,13 +2302,22 @@ async function onSyncToSteam() {
               </button>
             </div>
 
-            <AccentPicker
-              v-if="accent === 'custom'"
-              :a="custom.a"
-              :b="custom.b"
-              @update:a="applyCustomA"
-              @update:b="applyCustomB"
-            />
+            <Transition
+              name="expand"
+              @enter="onExpandEnter"
+              @after-enter="onExpandAfter"
+              @leave="onExpandLeave"
+              @after-leave="onExpandAfter"
+            >
+              <div v-if="accent === 'custom'" class="expand-wrap">
+                <AccentPicker
+                  :a="custom.a"
+                  :b="custom.b"
+                  @update:a="applyCustomA"
+                  @update:b="applyCustomB"
+                />
+              </div>
+            </Transition>
 
             <p v-if="accent === 'custom'" class="note">
               调色板里拖一下就立刻生效，改坏了可以
@@ -2220,6 +2328,7 @@ async function onSyncToSteam() {
               只换主色和背景光斑，玻璃质感、圆角、阴影都不动；切到深色会自动换成更亮的一档。
             </p>
           </div>
+          </Transition>
 
           <div class="field">
             <label class="label">字号</label>
@@ -2303,7 +2412,7 @@ async function onSyncToSteam() {
             </div>
             <div class="pm-demo-foot">
               <p class="note">
-                预览和真正切页用的是同一套规则。视差 / 擦入的方向跟着导航顺序走；
+                预览和真正切页用的是同一套规则。视差方向跟着导航顺序走，擦入固定从左往右；
                 模糊是每帧重绘，MOD 库那种长列表切过去可能会掉一帧。
               </p>
               <button class="pm-play" type="button" @click="playMotionPreview">预览</button>
@@ -2389,10 +2498,6 @@ async function onSyncToSteam() {
                 <Icon v-if="tagLang === item.key" name="check" :size="13" class="mode-check" />
               </button>
             </div>
-            <p class="note">
-              工坊标签是固定英文枚举（Campaigns / Versus / Textures…），翻成中文更好认；
-              没收录的标签一律原样显示，不会瞎翻。
-            </p>
           </div>
 
           <div class="field">
@@ -2413,13 +2518,7 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">
-              工坊标签是作者自己勾的，常漏填、有时还被塞进一句广告；
-              「内容分析」只看包里实际装了什么（地图 / 模型 / 音效 / 贴图 / 玩法脚本…），
-              扫描 vpk 目录树时顺手算出来，不联网、不额外读盘。
-            </p>
-            <p class="note">
-              两套标签一直都留着：切换会同时影响列表的标签列、筛选浮层和 MOD 详情里的「标签」；
-              换过来不会「看不见原来那份」，随时可以再切回去。
+              内容分析扫描 vpk 目录树得出，不联网、不额外读盘；两套标签都保留，切换会同步影响列表、筛选浮层和 MOD 详情，可随时切回。
             </p>
           </div>
 
@@ -2450,18 +2549,16 @@ async function onSyncToSteam() {
 
           <div class="field">
             <label class="label">启动后默认打开</label>
-            <div class="threads">
-              <button
-                v-for="v in startViewOptions"
-                :key="v.key"
-                class="thread-btn"
-                :class="{ active: startView === v.key }"
-                :aria-pressed="startView === v.key"
-                @click="saveUiPrefs({ startView: v.key })"
-              >
+            <select
+              class="input start-view-select"
+              :value="startView"
+              title="启动后默认打开"
+              @change="onStartViewChange"
+            >
+              <option v-for="v in startViewOptions" :key="v.key" :value="v.key">
                 {{ v.label }}
-              </button>
-            </div>
+              </option>
+            </select>
             <p class="note">下次启动直接落在这一页。</p>
           </div>
 
@@ -2770,18 +2867,19 @@ async function onSyncToSteam() {
           </p>
         </div>
 
-        <!-- 网络出口：无代理 / HTTP 代理 / 本地加速 -->
+        <!-- 网络设置：全局代理（兜底） + Steam 浏览加速 -->
         <div data-sec="proxy" class="card panel">
           <div class="panel-head">
             <div class="panel-title">
               <Icon name="proxy" :size="16" />
-              <h2>网络出口（无代理 / HTTP 代理 / 本地加速）</h2>
+              <h2>网络设置</h2>
             </div>
-            <span class="status" :class="proxyBadge.cls">{{ proxyBadge.text }}</span>
+            <span class="status" :class="networkBadge.cls">{{ networkBadge.text }}</span>
           </div>
 
+          <!-- 全局代理：兜底出口 -->
           <div class="field">
-            <label class="label">出口方式</label>
+            <label class="label">全局代理</label>
             <div class="threads" :class="{ busy: savingProxyMode }">
               <button
                 class="thread-btn"
@@ -2801,22 +2899,24 @@ async function onSyncToSteam() {
               >
                 HTTP 代理
               </button>
-              <button
-                class="thread-btn"
-                :class="{ active: proxyTab === 'accel' }"
-                :aria-pressed="proxyTab === 'accel'"
-                :disabled="savingProxyMode"
-                @click="onPickProxyMode('accel')"
-              >
-                本地加速
-              </button>
             </div>
             <p v-if="proxyTab === 'none'" class="note">
-              所有请求直接连接，不使用任何代理，也不读取 Windows 系统代理设置。
+              兜底出口：非 Steam 相关请求直连；Steam 相关请求在 Steam 浏览加速不可用时也回退到直连。
+              不使用任何代理，也不读取 Windows 系统代理设置。
+            </p>
+            <p v-else class="note">
+              兜底出口：非 Steam 相关请求走这个 HTTP 代理；Steam 相关请求在 Steam 浏览加速不可用时回退到这里。
             </p>
           </div>
 
-          <template v-if="proxyTab === 'http'">
+          <Transition
+            name="expand"
+            @enter="onExpandEnter"
+            @after-enter="onExpandAfter"
+            @leave="onExpandLeave"
+            @after-leave="onExpandAfter"
+          >
+            <div v-if="proxyTab === 'http'" class="expand-wrap">
             <div id="set-proxy" class="field">
               <label class="label">HTTP 代理地址</label>
               <div class="row">
@@ -2893,76 +2993,223 @@ async function onSyncToSteam() {
                 企业代理常见 HTTP Basic 认证；用户名和密码与地址一起明文存在本机 settings.json 里。
               </p>
             </div>
-          </template>
+            </div>
+          </Transition>
 
-          <template v-else-if="proxyTab === 'accel'">
-            <div class="field">
-              <label class="label">当前状态</label>
-              <div class="row">
-                <button class="btn" :disabled="accelBusy || savingProxyMode" @click="retryAccel()">
-                  {{ accelBusy ? "正在启动…" : accel?.running ? "已开启" : "重新开启" }}
-                </button>
-                <button class="btn btn-ghost" :disabled="accelBusy" @click="loadAccel()">刷新状态</button>
-              </div>
-              <p v-if="accel?.running" class="note">
-                本程序代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，已覆盖
+          <!-- Steam 浏览加速：独立开关，仅代理程序内 Steam 相关请求 -->
+          <div class="field net-accel">
+            <label class="label">Steam 浏览加速</label>
+            <div class="threads" :class="{ busy: savingAccel || accelBusy }">
+              <button
+                class="thread-btn"
+                :class="{ active: !steamAccel }"
+                :aria-pressed="!steamAccel"
+                :disabled="savingAccel || accelBusy"
+                @click="onPickSteamAccel(false)"
+              >
+                关闭
+              </button>
+              <button
+                class="thread-btn"
+                :class="{ active: steamAccel }"
+                :aria-pressed="steamAccel"
+                :disabled="savingAccel || accelBusy"
+                @click="onPickSteamAccel(true)"
+              >
+                启用
+              </button>
+            </div>
+            <p class="note">
+              用于代理程序内与 Steam 相关的请求（社区、商店、工坊、Web API、图片与 MOD 下载）：
+              启用后自动开启 IP 优选并从中获取 IP，Steam 相关请求优先经本机加速转发；不可用时回退到全局代理，
+              全局代理未开启则回退到直连。程序内其他请求始终走全局代理，全局代理未开启则直连。
+            </p>
+            <p v-if="steamAccel" class="note">
+              <template v-if="accel?.running">
+                运行中：本程序代理 <code class="mono">127.0.0.1:{{ accel.port }}</code>，覆盖
                 {{ accel.domains.length }} 个 Steam 域名；本次已转发 {{ accel.requests }} 个请求，失败
                 {{ accel.failures }} 个。
-              </p>
-              <p v-else-if="accelBusy" class="note">正在启动本机加速代理，无需管理员授权，稍等片刻。</p>
-              <p v-else class="note">本地加速还没有在运行。</p>
-              <p v-if="accel?.error" class="note accel-err">{{ accel.error }}</p>
-            </div>
+                <template v-if="cdnUsingIp">优选节点：<code class="mono">{{ cdnUsingIp }}</code>。</template>
+              </template>
+              <template v-else-if="accelBusy || savingAccel">正在启动本机加速代理，无需管理员授权，稍等片刻。</template>
+              <template v-else>
+                尚未运行，Steam 相关请求已回退到{{ proxyMode === "http" && proxy ? "全局 HTTP 代理" : "直连" }}。
+              </template>
+            </p>
+            <p v-if="steamAccel && accel?.error" class="note accel-err">{{ accel.error }}</p>
+            <Transition
+              name="expand"
+              @enter="onExpandEnter"
+              @after-enter="onExpandAfter"
+              @leave="onExpandLeave"
+              @after-leave="onExpandAfter"
+            >
+              <div v-if="steamAccel" class="expand-wrap">
+                <p class="note faint">
+                  仅在本程序内部跑一个本机回环代理，只接管本程序的 Steam 请求；不改 hosts、不占 443、不装系统根证书、不需管理员授权，关闭或退出即恢复。
+                  <span class="accel-pop">
+                    <button class="link" type="button">已接管域名（{{ accel?.domains.length ?? 0 }}）</button>
+                    <span class="accel-pop-box">
+                      <strong>已接管域名（{{ accel?.domains.length ?? 0 }}）</strong>
+                      <span class="accel-pop-domains">
+                        <span v-for="d in accel?.domains ?? []" :key="d" class="accel-pop-domain">{{ d }}</span>
+                      </span>
+                    </span>
+                  </span>
+                </p>
+                <p v-if="accel?.caFingerprint" class="note faint">
+                  本地证书 SHA-256 指纹（仅本程序信任，不装入系统）：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
+                </p>
+              </div>
+            </Transition>
+          </div>
 
-            <div class="field">
-              <label class="label">工作方式</label>
+          <Transition
+            name="expand"
+            @enter="onExpandEnter"
+            @after-enter="onExpandAfter"
+            @leave="onExpandLeave"
+            @after-leave="onExpandAfter"
+          >
+            <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
+              <label class="label">工坊浏览中转</label>
               <p class="note">
-                在本程序内部运行一个本机加速代理（自动分配空闲端口），只接管本程序自己发出的
-                Steam 社区、商店、工坊、Web API 与图片 CDN 请求，不改 hosts、不占 443、不安装系统根证书、
-                不需要管理员授权。代理先在本机完成 TLS 握手，再向真实服务器发起握手时不携带真实域名的
-                SNI、只凭加密后的 Host 头选择站点，因此不会在握手阶段被明文域名识别拦截；工坊解析、
-                订阅管理、封面抓取、更新检查与网络测试都会自动走这条链路。
+                匿名模式下固定走内置中转
+                <code class="mono">{{ relayDirect ? DEFAULT_WORKSHOP_RELAY : relayDraft }}</code>
+                （代码在 <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的
+                Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，
+                多人共用时不容易撞限流。
               </p>
               <p class="note faint">
-                只作用于本程序自己的网络请求，浏览器、Steam 客户端和其他应用不受任何影响；切到其他出口或退出
-                SafeRoom 即恢复。上游由加速代理直接连接（DoH 解析域名）；白名单外的域名只做透明 TCP
-                隧道，不做解密。需要经过额外代理才能出网时，请改用「HTTP 代理」。
-              </p>
-              <p v-if="accel?.caFingerprint" class="note faint">
-                本地证书（仅本程序信任，不装入系统）SHA-256 指纹：<code class="mono accel-fp">{{ accel.caFingerprint }}</code>
+                中转地址不再单独设置：要用自己的 Key 直连 Steam，请在「访问模式」里切到「API 模式」。
               </p>
             </div>
+          </Transition>
+        </div>
 
-            <div class="field">
-              <label class="label">接管域名（{{ accel?.domains.length ?? 0 }}）</label>
-              <p class="note faint accel-domains">{{ (accel?.domains ?? []).join("、") }}</p>
+        <!-- IP 优选：独立开关，Steam 浏览加速与下载出口「IP 优选」共用 -->
+        <div data-sec="ip-optimize" class="card panel">
+          <div class="panel-head">
+            <div class="panel-title">
+              <Icon name="crosshair" :size="16" />
+              <h2>IP 优选</h2>
             </div>
-          </template>
+            <span class="status" :class="ipOptimize ? 'ok' : ''">
+              {{ ipOptimize ? "已开启" : "已关闭" }}
+            </span>
+          </div>
 
           <div class="field">
-            <label class="label">MOD 下载</label>
-            <p class="note">
-              下载出口：<code class="mono">{{ downloadSummary }}</code>。
-              这里只决定接口、工坊页、列表、服务器与更新这些链路的出口；拉取 MOD 文件
-              （<code class="mono">cdn.steamusercontent.com</code>）可在「工坊下载」里单独指定，
-              选「直连」或「IP 优选」时会绕过这里的代理与本地加速。
-              <button class="link" type="button" @click="jumpSec('download')">去设置下载出口</button>
-            </p>
+            <div class="switch-line">
+              <div>
+                <strong>启用 IP 优选</strong>
+                <p class="note">
+                  自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
+                  <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
+                  （再用几组 ECS 问出别的片区的节点），在本机逐个测速
+                  （TCP 握手 + 一次真实 HTTPS 校验），留下最快的节点。
+                  Steam 浏览加速启用后会自动从这里获取 IP；下载出口选「IP 优选」时
+                  会钉住这里最快的节点。关闭时 Steam 浏览加速会一并关闭，
+                  下载出口若为「IP 优选」则切回「跟随网络设置」。
+                </p>
+              </div>
+              <ToggleSwitch
+                :model-value="ipOptimize"
+                :busy="savingIpOptimize"
+                @update:model-value="onToggleIpOptimize"
+              />
+            </div>
           </div>
 
-          <div v-if="requestMode === REQUEST_MODE_ANONYMOUS" id="set-relay" class="field">
-            <label class="label">工坊浏览中转</label>
+          <Transition
+            name="expand"
+            @enter="onExpandEnter"
+            @after-enter="onExpandAfter"
+            @leave="onExpandLeave"
+            @after-leave="onExpandAfter"
+          >
+          <div v-if="ipOptimize" class="field">
             <p class="note">
-              匿名模式下固定走内置中转
-              <code class="mono">{{ relayDirect ? DEFAULT_WORKSHOP_RELAY : relayDraft }}</code>
-              （代码在 <code class="mono">server-api/worker-query.js</code>）：密钥留在 Worker 的
-              Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，
-              多人共用时不容易撞限流。
+              当前节点：<code class="mono">{{ cdnEgress }}</code>
+              <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
             </p>
-            <p class="note faint">
-              中转地址不再单独设置：要用自己的 Key 直连 Steam，请在「访问模式」里切到「API 模式」。
+            <p v-if="ipUsingText" class="note">
+              正在使用这里的优选 IP：{{ ipUsingText }}。
             </p>
+
+            <div class="cdn-box">
+              <div class="cdn-head">
+                <span class="cdn-state" :class="{ err: cdnJob?.status === 'failed' }">
+                  {{ cdnStateText }}
+                </span>
+                <button
+                  class="btn btn-sm btn-ghost"
+                  :disabled="cdnStarting"
+                  @click="cdnRunning ? cancelCdn() : measureCdn()"
+                >
+                  {{ cdnRunning ? "停止测速" : "重新测速" }}
+                </button>
+              </div>
+              <div v-if="cdnRunning" class="cdn-bar">
+                <i :style="{ width: `${cdnPercent}%` }" />
+              </div>
+              <ul v-if="cdnNodes.length" class="cdn-list">
+                <li
+                  v-for="(node, i) in cdnNodes"
+                  :key="node.ip"
+                  :class="{ best: i === 0, using: cdnUsingIp === node.ip }"
+                >
+                  <button
+                    class="ip"
+                    type="button"
+                    :title="`点击复制 ${node.ip}`"
+                    @click="copyIp(node.ip)"
+                  >
+                    <code class="mono">{{ node.ip }}</code>
+                  </button>
+                  <span class="geo" :title="node.geo ?? ''">{{ node.geo ?? "" }}</span>
+                  <span class="ms">{{ node.latencyMs }} ms</span>
+                  <span class="src">{{ node.source }}</span>
+                  <span v-if="cdnUsingIp === node.ip" class="tag">使用中</span>
+                  <span v-else-if="i === 0" class="tag">最快</span>
+                  <span v-else class="tag-slot" aria-hidden="true" />
+                  <button
+                    class="spec"
+                    type="button"
+                    :class="{ on: cdnCustomIp === node.ip }"
+                    :title="
+                      cdnCustomIp === node.ip
+                        ? '取消指定，回到自动选优'
+                        : `固定使用 ${node.ip}`
+                    "
+                    @click="specifyIp(node.ip)"
+                  >
+                    {{ cdnCustomIp === node.ip ? "取消" : "指定" }}
+                  </button>
+                </li>
+              </ul>
+              <p v-else class="note">
+                还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。
+              </p>
+
+              <label class="label cdn-ip-label">手动指定节点（可选）</label>
+              <div class="row">
+                <input
+                  v-model="cdnCustomDraft"
+                  class="input mono"
+                  placeholder="例如 203.0.113.10，留空 = 自动选优"
+                  @change="onCustomIpCommit"
+                  @keydown.enter="onCustomIpCommit"
+                />
+              </div>
+              <p class="note">
+                不填就用测速最快的那一个；列表行尾的「指定」是同一个开关，点一次固定、再点一次取消。
+                填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。
+                内网 / 回环 / 非法地址会被自动清空，回到自动选优。
+              </p>
+            </div>
           </div>
+          </Transition>
         </div>
 
         <!-- 网络测试 -->
@@ -2988,7 +3235,7 @@ async function onSyncToSteam() {
               </button>
               <span v-if="netReport" class="net-meta mono">
                 下载 {{ netReport.egress }} · 解析
-                {{ netReport.proxy ?? (netReport.accel ? "本地加速" : "直连") }} ·
+                {{ netReport.proxy ?? (netReport.accel ? "Steam 浏览加速" : "直连") }} ·
                 {{ netReport.passed }} 通<template v-if="netReport.skipped"
                   >，{{ netReport.skipped }} 跳过</template
                 >
@@ -3037,7 +3284,7 @@ async function onSyncToSteam() {
                 <p class="note">
                   匿名模式列表来自自建中转（Key 在 Worker 那边）；API 模式直连 Steam。
                   本地打不开这些域名时打开它，请求改走上面填写的 HTTP 代理地址
-                  （需在网络出口里选择「HTTP 代理」；选「无代理」或「本地加速」时此项不生效）。
+                  （需在「全局代理」里选择「HTTP 代理」；选「无代理」时此项不生效）。
                 </p>
               </div>
               <ToggleSwitch
@@ -3196,10 +3443,10 @@ async function onSyncToSteam() {
           <div class="field">
             <div class="switch-line">
               <div>
-                <strong>显示帧率</strong>
+                <strong>性能检测</strong>
                 <p class="note">
-                  标题栏左侧常驻一枚帧率读数，后面跟一条最近 6 秒的折线。翻长列表、切主题、
-                  开抽屉时掉不掉帧，一眼就能看出来；它自己只在每 250ms 结算一次，开销可以忽略。
+                  标题栏左侧常驻帧率（带最近 6 秒折线）、本程序占用的 CPU、内存与 GPU。
+                  翻长列表、切主题、开抽屉时掉不掉帧、吃多少资源，一眼就能看出来。
                   平时不必一直开着——截图、录屏时它也会一起被拍进去。
                 </p>
               </div>
@@ -3356,7 +3603,7 @@ async function onSyncToSteam() {
                 :disabled="savingEgress"
                 @click="onEgress('follow')"
               >
-                跟随网络出口
+                跟随网络设置
               </button>
               <button
                 class="thread-btn"
@@ -3369,6 +3616,15 @@ async function onSyncToSteam() {
               </button>
               <button
                 class="thread-btn"
+                :class="{ active: egressMode === 'proxy' }"
+                :aria-pressed="egressMode === 'proxy'"
+                :disabled="savingEgress"
+                @click="onEgress('proxy')"
+              >
+                代理
+              </button>
+              <button
+                class="thread-btn"
                 :class="{ active: egressMode === 'cdn' }"
                 :aria-pressed="egressMode === 'cdn'"
                 :disabled="savingEgress"
@@ -3378,112 +3634,16 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">
-              拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）走哪条路，三选一：
-              <strong>跟随网络出口</strong>按上面「网络出口」的配置走（HTTP 代理 → 同一代理，本地加速 →
-              本地加速，无代理 → 直连）；
-              <strong>直连</strong>不走代理也不用本地加速；
-              <strong>IP 优选</strong>直连并把这个域名钉到本机测速最快的 CDN 节点上（会绕过 HTTP 代理与本地加速）。
-              接口解析、工坊网页、列表、服务器与在线更新始终只看上面的「网络出口」，不受这里影响。
-              切换后排队中的、以及正在下载的任务都会按新方式走。
+              拉取 MOD 文件（<code class="mono">cdn.steamusercontent.com</code>）的出口，四选一：
+              <strong>跟随网络设置</strong>（加速 → 全局代理 → 直连）、
+              <strong>直连</strong>、<strong>代理</strong>（固定走已保存的 HTTP 代理，未填则直连）、
+              <strong>IP 优选</strong>（直连并钉住最快的 CDN 节点，节点在「IP 优选」卡片维护）。
+              其他请求不受这里影响；切换后排队与下载中的任务都按新出口走。
             </p>
             <p class="note">
-              当前出口：<code class="mono">{{ downloadEgress }}</code>
+              当前出口：<code class="mono">{{ downloadEgress }}</code>。
+              <button class="link" type="button" @click="jumpSec('ip-optimize')">去设置 IP 优选</button>
             </p>
-          </div>
-
-          <div class="field">
-            <label class="label">IP 优选节点</label>
-            <p class="note">
-              自动向阿里 / 腾讯 / 360 / Google 的 DoH 查
-              <code class="mono">cdn.steamusercontent.com</code> 的候选 IP
-              （再用几组 ECS 问出别的片区的节点），在本机逐个测速
-              （TCP 握手 + 一次真实 HTTPS 校验），留下最快的 12 个，
-              下载时钉住最快的那个。开始下载前还会在最快的两个节点上各拉 256 KB
-              真实数据实测吞吐（赢家那段直接算作文件开头，只有落选那份是额外流量）；
-              某个节点中途断了会自动换下一个，全都不可用就退回系统 DNS，下载不会因此中断。
-            </p>
-            <p class="note">
-              当前节点：<code class="mono">{{ cdnEgress }}</code>
-              <span v-if="cdnNodes.length"> · 测速于 {{ cdnAge }}</span>
-            </p>
-            <p class="note" v-if="egressMode !== 'cdn'">
-              现在下载出口不是「IP 优选」：这里测出的节点不参与下载，测速结果留着，切过去就能直接用。
-              <button class="link" :disabled="savingEgress" @click="onEgress('cdn')">
-                改用 IP 优选
-              </button>
-            </p>
-
-            <div class="cdn-box" :class="{ muted: egressMode !== 'cdn' }">
-              <div class="cdn-head">
-                <span class="cdn-state" :class="{ err: cdnJob?.status === 'failed' }">
-                  {{ cdnStateText }}
-                </span>
-                <button
-                  class="btn btn-sm btn-ghost"
-                  :disabled="cdnStarting"
-                  @click="cdnRunning ? cancelCdn() : measureCdn()"
-                >
-                  {{ cdnRunning ? "停止测速" : "重新测速" }}
-                </button>
-              </div>
-              <div v-if="cdnRunning" class="cdn-bar">
-                <i :style="{ width: `${cdnPercent}%` }" />
-              </div>
-              <ul v-if="cdnNodes.length" class="cdn-list">
-                <li
-                  v-for="(node, i) in cdnNodes"
-                  :key="node.ip"
-                  :class="{ best: i === 0, using: cdnUsingIp === node.ip }"
-                >
-                  <button
-                    class="ip"
-                    type="button"
-                    :title="`点击复制 ${node.ip}`"
-                    @click="copyIp(node.ip)"
-                  >
-                    <code class="mono">{{ node.ip }}</code>
-                  </button>
-                  <span class="geo" :title="node.geo ?? ''">{{ node.geo ?? "" }}</span>
-                  <span class="ms">{{ node.latencyMs }} ms</span>
-                  <span class="src">{{ node.source }}</span>
-                  <span v-if="cdnUsingIp === node.ip" class="tag">使用中</span>
-                  <span v-else-if="i === 0" class="tag">最快</span>
-                  <span v-else class="tag-slot" aria-hidden="true" />
-                  <button
-                    class="spec"
-                    type="button"
-                    :class="{ on: cdnCustomIp === node.ip }"
-                    :title="
-                      cdnCustomIp === node.ip
-                        ? '取消指定，回到自动选优'
-                        : `固定使用 ${node.ip}`
-                    "
-                    @click="specifyIp(node.ip)"
-                  >
-                    {{ cdnCustomIp === node.ip ? "取消" : "指定" }}
-                  </button>
-                </li>
-              </ul>
-              <p v-else class="note">
-                还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。
-              </p>
-
-              <label class="label cdn-ip-label">手动指定节点（可选）</label>
-              <div class="row">
-                <input
-                  v-model="cdnCustomDraft"
-                  class="input mono"
-                  placeholder="例如 203.0.113.10，留空 = 自动选优"
-                  @change="onCustomIpCommit"
-                  @keydown.enter="onCustomIpCommit"
-                />
-              </div>
-              <p class="note">
-                不填就用测速最快的那一个；列表行尾的「指定」是同一个开关，点一次固定、再点一次取消。
-                填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。
-                内网 / 回环 / 非法地址会被自动清空，回到自动选优。
-              </p>
-            </div>
           </div>
 
           <div class="field">
@@ -3665,12 +3825,14 @@ async function onSyncToSteam() {
 
           <div class="field">
             <label class="label">当前路径</label>
-            <div class="path-line">
-              <span class="mono ellipsis" :title="location?.gameDir">
-                {{ location?.gameDir || "尚未设置" }}
-              </span>
-              <button v-if="location" class="btn btn-sm" @click="openGameAddonsDir">
-                <Icon name="folder" :size="13" />
+            <div class="row">
+              <div class="path-box mono">
+                <span class="ellipsis" :title="upperDrive(location?.gameDir || '')">
+                  {{ location?.gameDir ? upperDrive(location.gameDir) : "尚未设置" }}
+                </span>
+              </div>
+              <button v-if="location" class="btn" @click="openGameAddonsDir">
+                <Icon name="folder" :size="14" />
                 打开 addons
               </button>
             </div>
@@ -3729,15 +3891,23 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">{{ installModeHint }}</p>
-            <div v-if="installMode === 'symlink'" class="dev-mode-line">
-              <button class="btn btn-sm btn-ghost" @click="openDevMode">
-                <Icon name="wrench" :size="13" />
-                打开「开发者模式」设置
-              </button>
-              <span class="note">
-                开了之后普通账号也能建链接，推送时不再弹「用户账户控制」；只是本机的一个开关，不影响游戏。
-              </span>
-            </div>
+            <Transition
+              name="expand"
+              @enter="onExpandEnter"
+              @after-enter="onExpandAfter"
+              @leave="onExpandLeave"
+              @after-leave="onExpandAfter"
+            >
+              <div v-if="installMode === 'symlink'" class="dev-mode-line">
+                <button class="btn btn-sm" @click="openDevMode">
+                  <Icon name="wrench" :size="13" />
+                  打开「开发者模式」设置
+                </button>
+                <span class="note">
+                  开了之后普通账号也能建链接，推送时不再弹「用户账户控制」；只是本机的一个开关，不影响游戏。
+                </span>
+              </div>
+            </Transition>
           </div>
 
           <div class="field">
@@ -3898,7 +4068,7 @@ async function onSyncToSteam() {
             <div class="info-row">
               <span class="label">当前库目录</span>
               <div class="info-value">
-                <span class="mono ellipsis">{{ activeLibrary?.path || "—" }}</span>
+                <span class="mono ellipsis">{{ activeLibrary?.path ? upperDrive(activeLibrary.path) : "—" }}</span>
                 <button v-if="activeLibrary" class="link" @click="openLibrary(activeLibrary.id)">
                   打开
                 </button>
@@ -3907,15 +4077,17 @@ async function onSyncToSteam() {
             <div class="info-row">
               <span class="label">addons 目录</span>
               <div class="info-value">
-                <span class="mono ellipsis" :title="addonsPath">{{ addonsPath || "尚未设置游戏目录" }}</span>
+                <span class="mono ellipsis" :title="upperDrive(addonsPath)">
+                  {{ addonsPath ? upperDrive(addonsPath) : "尚未设置游戏目录" }}
+                </span>
                 <button v-if="addonsPath" class="link" @click="openGameAddonsDir">打开</button>
               </div>
             </div>
             <div class="info-row">
               <span class="label">addonlist.txt</span>
               <div class="info-value">
-                <span class="mono ellipsis" :title="addonlistPath">
-                  {{ addonlistPath || "尚未设置游戏目录" }}
+                <span class="mono ellipsis" :title="upperDrive(addonlistPath)">
+                  {{ addonlistPath ? upperDrive(addonlistPath) : "尚未设置游戏目录" }}
                 </span>
                 <button v-if="addonlistPath" class="link" @click="revealPath(addonlistPath)">
                   定位
@@ -3925,7 +4097,7 @@ async function onSyncToSteam() {
             <div class="info-row">
               <span class="label">配置文件</span>
               <div class="info-value">
-                <span class="mono ellipsis">{{ configPath || "—" }}</span>
+                <span class="mono ellipsis">{{ configPath ? upperDrive(configPath) : "—" }}</span>
                 <button v-if="configPath" class="link" @click="openPath(configPath)">打开</button>
               </div>
             </div>
@@ -3941,16 +4113,6 @@ async function onSyncToSteam() {
                 <span>{{ mods.length }} 个 Mod · 已启用 {{ enabledCount }}</span>
               </div>
             </div>
-            <div class="info-row">
-              <span class="label">本地 MOD 整理</span>
-              <div class="info-value">
-                <span class="small hint-grow">把库根目录下直接放着的本地 VPK 迁进各自的独立文件夹</span>
-                <button class="btn btn-sm" :disabled="organizing" @click="organizeLocal">
-                  <Icon name="folder" :size="13" />
-                  {{ organizing ? "整理中…" : "整理为独立文件夹" }}
-                </button>
-              </div>
-            </div>
           </div>
 
           <!-- 初始化：删配置 + 重启，是整个程序里最重的一次操作，单列一块并留出红字警告 -->
@@ -3958,9 +4120,7 @@ async function onSyncToSteam() {
             <div class="reset-text">
               <strong>初始化</strong>
               <p class="note">
-                删掉本机的全部配置，重启回到第一次打开的样子：设置、库列表、下载队列与历史、
-                工坊收藏、作者缓存、优选节点、流量统计，以及界面记住的主题、皮肤、字号。
-                导出的备份包和崩溃日志留着，<b>MOD 文件、库目录、游戏目录一个都不动</b>。
+                删掉本机全部配置并重启，回到第一次打开的样子。<b>MOD 文件、库目录、游戏目录都不动。</b>
               </p>
             </div>
             <button class="btn reset-btn" :disabled="resetting" @click="onFactoryReset">
@@ -3989,6 +4149,12 @@ async function onSyncToSteam() {
                 当前是浏览器预览模式（没有 Tauri 运行时），显示的是演示数据。
                 运行 <code class="mono">npm run desktop</code> 才是真实环境。
               </span>
+            </div>
+            <div v-if="envRows.length" class="env-grid">
+              <template v-for="row in envRows" :key="row.label">
+                <span class="env-k">{{ row.label }}</span>
+                <span class="env-v" :class="{ mono: row.mono }">{{ row.value }}</span>
+              </template>
             </div>
             <div class="stack-tags">
               <span class="chip">Rust 2021</span>
@@ -4055,15 +4221,24 @@ async function onSyncToSteam() {
   display: none;
 }
 
-.view-inner {
-  padding: 22px 26px 30px;
-  /* 目录条和两列卡片共用一个居中容器，宽窗口下不会一个居中、一个贴左 */
-  max-width: 1232px;
-  margin-inline: auto;
+/*
+ * 三列网格：左列放纵向分区导航，中列放单列卡片（水平真正居中），右列是等宽留白。
+ * 左右等宽让中列卡片在页面正中，而不是被左侧导航推得偏右。
+ */
+/* 标题与首页 / 下载页一致：贴着窗口左边距，不进居中容器 */
+.head {
+  padding: 22px 26px 0;
+  margin-bottom: 16px;
 }
 
-.head {
-  margin-bottom: 16px;
+.view-inner {
+  display: grid;
+  grid-template-columns: 168px minmax(0, 760px) 168px;
+  column-gap: 20px;
+  align-items: start;
+  padding: 0 26px 30px;
+  max-width: 1200px;
+  margin-inline: auto;
 }
 
 .head h1 {
@@ -4078,35 +4253,29 @@ async function onSyncToSteam() {
   color: var(--text-3);
 }
 
-/* 跳转的落点：让开目录条的高度，卡片标题不会被钉住的那条盖住 */
+/* 跳转落点：顶部已无横向目录条，留一点呼吸空间即可 */
 [data-sec] {
-  scroll-margin-top: 54px;
+  scroll-margin-top: 18px;
 }
 
 /*
- * 分区目录：sticky 贴在滚动口上。
- * 无底色、无分隔线——它只是浮在内容上的一排 chip，不切一刀出来。
- * 宽度就是下面卡片的宽度（不再左右出血），整排以卡片为基准居中。
+ * 分区目录：左侧纵向单列，sticky 跟着滚动。
+ * 它和卡片分属不同列，滚动时不会压在卡片文字上，所以不需要模糊垫底。
  */
 .sec-nav {
+  grid-column: 1;
+  grid-row: 2;
   position: sticky;
   top: 0;
   z-index: 6;
   display: flex;
-  /* 不折行：窄窗口宁可横向滚，也别把内容往下顶两行 */
-  flex-wrap: nowrap;
-  /* 3px：15 颗 chip 摊满内容宽后，1240 的窗口刚好不溢出（4px 会差 9px，最后一颗被切掉） */
-  gap: 3px;
-  margin: 0 0 14px;
-  padding: 7px 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  background: transparent;
-  border-bottom: none;
-  /* 透明底 + sticky：滚动时靠一层很轻的模糊垫住，免得卡片文字从 chip 中间穿过 */
-  -webkit-backdrop-filter: blur(10px);
-  backdrop-filter: blur(10px);
-  /* 滚动条会多出 10px 高度，横向拖也没人用：藏掉，靠右边缘的截断暗示还能滚 */
+  flex-direction: column;
+  gap: 4px;
+  align-self: start;
+  max-height: calc(100vh - 44px);
+  padding: 12px 0 2px;
+  overflow-x: hidden;
+  overflow-y: auto;
   scrollbar-width: none;
 }
 
@@ -4114,52 +4283,18 @@ async function onSyncToSteam() {
   display: none;
 }
 
-/*
- * 装不下时（窗口很窄）用两侧渐隐代替硬切：不加遮罩的话最后一颗 chip 会被切掉半个字，
- * 看着像界面坏了。滚到哪一侧的尽头就撤掉那一侧的遮罩，尽头那颗才是完整的。
- */
-.sec-nav.fade-l {
-  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px);
-  mask-image: linear-gradient(to right, transparent 0, #000 14px);
-}
-
-.sec-nav.fade-r {
-  -webkit-mask-image: linear-gradient(to left, transparent 0, #000 14px);
-  mask-image: linear-gradient(to left, transparent 0, #000 14px);
-}
-
-.sec-nav.fade-l.fade-r {
-  -webkit-mask-image: linear-gradient(
-    to right,
-    transparent 0,
-    #000 14px,
-    #000 calc(100% - 14px),
-    transparent 100%
-  );
-  mask-image: linear-gradient(
-    to right,
-    transparent 0,
-    #000 14px,
-    #000 calc(100% - 14px),
-    transparent 100%
-  );
-}
-
-/*
- * 铺满内容宽：宽窗口下每颗 chip 等分整行，读起来是一条分段控件，和下面卡片的
- * 左右边缘对齐；窄窗口装不下就按自然宽度排、横向滚动（shrink: 0 保证文字不被压扁）。
- * 不再用首尾 auto 外边距做居中 —— 全屏时那排按钮会悬在内容中间，两边空一大块。
- */
+/* 纵向导航项：整列铺满、左对齐，像一列侧边目录 */
 .sec-chip {
-  flex: 1 0 auto;
-  height: 23px;
-  /* 7px 是压出来的：15 颗 chip 要在 1020 宽的窗口里正好落进卡片内宽 */
-  padding: 0 7px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel);
+  flex: none;
+  width: 100%;
+  height: 30px;
+  padding: 0 12px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
   color: var(--text-2);
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1;
   cursor: pointer;
   transition:
@@ -4170,7 +4305,7 @@ async function onSyncToSteam() {
 
 .sec-chip:hover {
   color: var(--text);
-  border-color: var(--border-strong);
+  background: var(--panel-2);
 }
 
 /* 当前所在分区：实心强调色，扫一眼就知道自己在哪 */
@@ -4185,26 +4320,18 @@ async function onSyncToSteam() {
   transition: none;
 }
 
-/*
- * 分区两列：用多列而不是 grid。
- * grid 按行铺，一张 1300px 高的卡会把整行顶起来，旁边 180px 的矮卡下面就是
- * 一条一千多像素的死白——设置页卡片高度差三倍，洞会特别刺眼。
- * 多列是列优先填充、浏览器自己平衡两列高度，不会留洞；卡片宽度也自动等于列宽。
- * break-inside: avoid 保证一张卡不会被劈到两列。
- * 列数由 .two-col 控制（内容区够宽才加），单列时 columns:1 就是普通块流。
- */
+/* 单列卡片：占满中列即可，宽度由中列上限决定 */
 .stack {
-  columns: 1;
-  column-gap: 16px;
-}
-
-.stack.two-col {
-  columns: 2;
+  grid-column: 2;
+  grid-row: 2;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
 }
 
 .stack > * {
   break-inside: avoid;
-  margin-bottom: 16px;
 }
 
 .panel {
@@ -4585,14 +4712,15 @@ async function onSyncToSteam() {
   border-top: 1px solid var(--border-strong);
 }
 
-/* 面板里第一项紧跟标题：不要线，也不要有双份的上下留白 */
+/* 面板里第一项紧跟标题：不要线，也不要有双份的上下留白。
+   限定直接子元素，避免折叠动画的包裹层里第一项也误去掉分隔线。 */
 .panel-head + .field,
-.field:first-child {
+.card.panel > .field:first-child {
   padding-top: 0;
   border-top: none;
 }
 
-.field:last-child {
+.card.panel > .field:last-child {
   padding-bottom: 0;
 }
 
@@ -4614,22 +4742,24 @@ async function onSyncToSteam() {
 
 .pass-wrap .input {
   width: 100%;
-  padding-right: 30px;
+  padding-right: 36px;
 }
 
 .pass-eye {
   position: absolute;
-  right: 4px;
+  right: 10px;
   top: 50%;
   transform: translateY(-50%);
 }
 
-.path-line {
+/* 当前路径只读展示：和「手动指定」的输入框同高同宽，按钮放到框外靠右 */
+.path-box {
   display: flex;
   align-items: center;
-  gap: 10px;
-  height: 36px;
-  padding: 0 8px 0 12px;
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  padding: 0 12px;
   border-radius: 8px;
   background: var(--input-bg);
   border: 1px solid var(--border);
@@ -4708,6 +4838,11 @@ async function onSyncToSteam() {
 /* 说明文字后面紧跟一组控件时，别让标签贴上去 */
 .note + .field {
   margin-top: 12px;
+}
+
+/* 「去 Steam 申请密钥」独立成行：与上一行说明、下一行说明都留出呼吸感 */
+.apply-key-btn {
+  margin-top: 10px;
 }
 
 .small {
@@ -4826,6 +4961,37 @@ async function onSyncToSteam() {
   font-size: 12.5px;
   line-height: 1.75;
   color: var(--text-2);
+}
+
+/* 运行环境参数：两列对齐的紧凑键值表 */
+.env-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 14px;
+  row-gap: 4px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--fill);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.env-k {
+  color: var(--text-3);
+  white-space: nowrap;
+}
+
+.env-v {
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 运行环境表紧跟下面那排技术栈标签，别隔太开 */
+.env-grid + .stack-tags {
+  margin-top: 10px;
 }
 
 .demo {
@@ -5556,6 +5722,14 @@ code.mono {
   gap: 6px;
 }
 
+/* 启动页下拉：按内容宽度，不铺满整行 */
+.start-view-select {
+  width: auto;
+  min-width: 220px;
+  max-width: 100%;
+  cursor: pointer;
+}
+
 /* 封面填充方式：四行「位置 + 三档按钮」，左侧名字给固定宽度，右边按钮才好对齐 */
 .fit-list {
   display: flex;
@@ -5619,7 +5793,7 @@ code.mono {
 }
 
 /*
- * 下载出口那三档是乐观更新，disabled 只存在几十毫秒（防连点）。
+ * 下载出口那四档是乐观更新，disabled 只存在几十毫秒（防连点）。
  * 这里不能再压暗：点一下整排变半透明、请求回来再亮回来，就是一次闪烁。
  */
 .threads.busy .thread-btn:disabled {
@@ -6301,7 +6475,12 @@ html.no-motion .set-flash {
   outline-offset: 7px;
 }
 
-/* ---------- 本地加速 ---------- */
+/* ---------- 网络设置 / Steam 浏览加速 ---------- */
+
+.net-accel {
+  padding-top: 14px;
+  border-top: 1px dashed var(--border);
+}
 
 .accel-err {
   color: var(--danger-text);
@@ -6312,9 +6491,105 @@ html.no-motion .set-flash {
   user-select: all;
 }
 
-.accel-domains {
-  line-height: 1.7;
+/* 全局代理 / Steam 浏览加速展开收起的高度过渡（高度由 JS 钩子写入）。
+   只在动画期间 overflow:hidden，结束后恢复，免得裁掉内部的悬浮框。 */
+.expand-enter-active,
+.expand-leave-active {
+  overflow: hidden;
+  transition:
+    height 0.24s cubic-bezier(0.22, 0.61, 0.36, 1),
+    padding 0.24s cubic-bezier(0.22, 0.61, 0.36, 1),
+    border-width 0.24s cubic-bezier(0.22, 0.61, 0.36, 1),
+    opacity 0.18s ease;
+}
+
+/* 接管域名 / 证书指纹：悬浮框 */
+.accel-pop {
+  position: relative;
+  display: inline-block;
+}
+
+/* 卡片带 backdrop-filter（雾璃皮肤）会各自建层叠上下文，悬浮框向下会盖不过后面的
+   卡片；改为向上弹进本卡片内部，并在 hover 时把所在卡片整体抬到前面，双保险。 */
+.card:has(.accel-pop:hover),
+.card:has(.accel-pop:focus-within) {
+  position: relative;
+  z-index: 10;
+}
+
+/* 透明「桥」：盖住触发文字与悬浮框之间的 6px 间隙，鼠标往上移不会先离开 hover 区 */
+.accel-pop::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  width: min(420px, 82vw);
+  height: 9px;
+}
+
+.accel-pop-box {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  width: min(420px, 82vw);
+  max-height: 340px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  /* 实底：雾璃用 --panel-solid，留白本来就是实色 --panel-2，避免透出后面的字 */
+  background: var(--panel-solid, var(--panel-2));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.2), 0 2px 8px rgba(0, 0, 0, 0.08);
+  color: var(--text-2);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(4px);
+  transition: opacity 0.16s ease, transform 0.16s ease, visibility 0.16s;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.accel-pop:hover .accel-pop-box,
+.accel-pop:focus-within .accel-pop-box {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.accel-pop-box > strong {
+  flex: none;
+  padding: 11px 14px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+
+.accel-pop-domains {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px 8px;
+}
+
+.accel-pop-domain {
+  display: block;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-2);
   word-break: break-all;
   user-select: all;
+  transition: background 0.12s, color 0.12s;
+}
+
+.accel-pop-domain:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 </style>

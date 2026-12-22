@@ -1329,7 +1329,7 @@ watch(
                   <p>
                     点右上角「重新获取」会去工坊页面抓一次并写入
                     <span class="mono">meta.json</span>；抓不到多半是代理不通，可以先到「设置 →
-                    网络代理」看看。下面是 MOD 自带
+                    网络设置」看看。下面是 MOD 自带
                     <span class="mono">addoninfo.txt</span> 里的文字。
                   </p>
                 </div>

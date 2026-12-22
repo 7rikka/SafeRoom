@@ -41,16 +41,17 @@ const {
   activeLibrary,
   proxy,
   proxyMode,
+  steamAccel,
   egressMode,
   setEgress,
   downloadStrategy,
 } = useLibrary();
 
 /**
- * 下载出口（跟随网络出口 / 直连 / IP 优选）。
+ * 下载出口（跟随网络设置 / 直连 / 代理 / IP 优选）。
  *
  * 就是设置页那两项开关，只是挪到最常用的地方：想换出口的人通常在下载页看着速度
- * 发愁，不该再切到设置里翻两屏。三档一次只有一个成立（代理和优选互斥：走代理时
+ * 发愁，不该再切到设置里翻两屏。四档一次只有一个成立（代理和优选互斥：走代理时
  * resolver 看到的是代理主机，钉 IP 不生效）。
  *
  * 「立即生效」的边界：后端下载线程每取一块前都会看一眼当前出口，所以正在下载的、
@@ -59,22 +60,32 @@ const {
 const savingEgress = ref(false);
 
 /**
- * 三种走法的真实含义（后端 `egress::of()` 的逻辑）：
+ * 四种走法的真实含义（后端 `egress::of()` 的逻辑）：
  *
- * * 跟随网络出口 —— 按「设置 → 网络出口」走：HTTP 代理 → 同一代理，本地加速 → 本地加速，无代理 → 直连；
- * * 直连 —— 不走代理也不用本地加速；
- * * IP 优选 —— 直连并把 `cdn.steamusercontent.com` 钉到本机测速最快的节点（绕过网络出口）。
+ * * 跟随网络设置 —— Steam 浏览加速开启且运行中 → Steam 浏览加速；不可用 → 全局 HTTP 代理 → 直连；
+ * * 直连 —— 不走代理也不用 Steam 浏览加速；
+ * * 代理 —— 固定走「网络设置」里保存的 HTTP 代理地址（不经过 Steam 浏览加速）；
+ * * IP 优选 —— 直连并把 `cdn.steamusercontent.com` 钉到「IP 优选」卡片里测速最快的节点。
  *
- * 只作用于 MOD 文件下载；接口解析 / 工坊页 / 列表 / 更新始终只看网络出口。
+ * 只作用于 MOD 文件下载；接口解析 / 工坊页 / 列表 / 更新始终按「网络设置」的路由走。
  */
 const egressNote = computed(() => {
-  if (egressMode.value === "cdn") return "IP 优选：钉住测速最快的 CDN 节点（直连，绕过代理与本地加速）";
-  if (egressMode.value === "direct") return "直连：不走代理与本地加速";
-  if (proxyMode.value === "http") {
-    return proxy.value ? `跟随网络出口：经 HTTP 代理 ${proxy.value}` : "跟随网络出口：HTTP 代理未配置（直连）";
+  if (egressMode.value === "cdn") return "IP 优选：钉住测速最快的 CDN 节点（直连，绕过代理与 Steam 浏览加速）";
+  if (egressMode.value === "direct") return "直连：不走代理与 Steam 浏览加速";
+  if (egressMode.value === "proxy") {
+    return proxy.value
+      ? `代理：固定走 ${proxy.value}（不经过 Steam 浏览加速）`
+      : "代理：未填写 HTTP 代理地址，按直连处理";
   }
-  if (proxyMode.value === "accel") return "跟随网络出口：经本地加速";
-  return "跟随网络出口：直连";
+  if (steamAccel.value) {
+    return proxyMode.value === "http" && proxy.value
+      ? `跟随网络设置：经 Steam 浏览加速（不可用时回退 HTTP 代理 ${proxy.value}）`
+      : "跟随网络设置：经 Steam 浏览加速";
+  }
+  if (proxyMode.value === "http") {
+    return proxy.value ? `跟随网络设置：经 HTTP 代理 ${proxy.value}` : "跟随网络设置：HTTP 代理未配置（直连）";
+  }
+  return "跟随网络设置：直连";
 });
 
 async function onEgress(mode: EgressMode) {
@@ -907,7 +918,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             class="seg-btn"
             :class="{ active: egressMode === 'follow' }"
             :disabled="savingEgress"
-            title="跟随「设置 → 网络出口」：HTTP 代理 / 本地加速 / 直连"
+            title="跟随「设置 → 网络设置」：Steam 浏览加速 / HTTP 代理 / 直连"
             @click="onEgress('follow')"
           >
             跟随
@@ -916,16 +927,25 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
             class="seg-btn"
             :class="{ active: egressMode === 'direct' }"
             :disabled="savingEgress"
-            title="不走代理，也不用本地加速，直接连 Steam CDN"
+            title="不走代理，也不用 Steam 浏览加速，直接连 Steam CDN"
             @click="onEgress('direct')"
           >
             直连
           </button>
           <button
             class="seg-btn"
+            :class="{ active: egressMode === 'proxy' }"
+            :disabled="savingEgress"
+            title="固定走「设置 → 网络设置」里保存的 HTTP 代理地址（不经过 Steam 浏览加速）"
+            @click="onEgress('proxy')"
+          >
+            代理
+          </button>
+          <button
+            class="seg-btn"
             :class="{ active: egressMode === 'cdn' }"
             :disabled="savingEgress"
-            title="直连并钉住测速最快的 CDN 节点（会绕过 HTTP 代理与本地加速）"
+            title="直连并钉住「IP 优选」卡片里测速最快的 CDN 节点（会绕过 HTTP 代理与 Steam 浏览加速）"
             @click="onEgress('cdn')"
           >
             IP 优选
@@ -1583,7 +1603,7 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   background: var(--border);
 }
 
-/* 直连 / 代理：两档分段控件，和工具箱、库页那几个是同一种长相 */
+/* 直连 / 代理 / 优选：四档分段控件，和工具箱、库页那几个是同一种长相 */
 .seg {
   display: flex;
   flex: 0 0 auto;

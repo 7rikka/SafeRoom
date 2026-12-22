@@ -8,6 +8,114 @@ pub(super) fn default_true() -> bool {
     true
 }
 
+/// 读取本机 WebView2 Runtime 版本号（形如 `151.0.4129.107`）。
+///
+/// EdgeUpdate 的 Clients 表里用 Evergreen Runtime 的固定 product code 登记了已装版本，
+/// `pv` 就是版本号；32 位视图（WOW6432Node）是桌面端最常见的落点，再兜 64 位视图和
+/// 当前用户分支。读不到就返回 None，界面据此显示「未知」，不影响启动。
+fn webview2_version() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        use winreg::RegKey;
+
+        const PRODUCT: &str = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+        const WOW64: &str = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+        let candidates = [
+            (RegKey::predef(HKEY_LOCAL_MACHINE), WOW64),
+            (RegKey::predef(HKEY_LOCAL_MACHINE), PRODUCT),
+            (RegKey::predef(HKEY_CURRENT_USER), PRODUCT),
+        ];
+        for (root, path) in candidates {
+            if let Ok(key) = root.open_subkey(path) {
+                if let Ok(pv) = key.get_value::<String, _>("pv") {
+                    if !pv.trim().is_empty() {
+                        return Some(pv.trim().to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 操作系统版本，形如 `Windows 11 专业版 23H2 (22631)`。
+///
+/// Win11 在注册表的 ProductName 里仍写「Windows 10」，靠 CurrentBuild >= 22000 区分；
+/// DisplayVersion 是 23H2 这类功能更新号，RtlGetVersion 拿不到，所以读注册表。
+fn os_version() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            .ok()?;
+        let product: String = key.get_value("ProductName").ok()?;
+        let build: String = key.get_value("CurrentBuildNumber").unwrap_or_default();
+        let display: String = key.get_value("DisplayVersion").unwrap_or_default();
+
+        let build_num: u32 = build.trim().parse().unwrap_or(0);
+        let mut name = product.trim().to_string();
+        // Win11 的 ProductName 仍是 "Windows 10 …"，按 build 号纠正
+        if build_num >= 22000 {
+            if let Some(pos) = name.to_ascii_lowercase().find("windows 10") {
+                name.replace_range(pos..pos + "windows 10".len(), "Windows 11");
+            }
+        }
+        let mut out = name;
+        if !display.trim().is_empty() {
+            out.push(' ');
+            out.push_str(display.trim());
+        }
+        if !build.trim().is_empty() {
+            out.push_str(&format!(" ({})", build.trim()));
+        }
+        Some(out)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// CPU 架构，把 Rust 的 target triple 值映射成用户熟悉的叫法。
+fn cpu_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64".to_string(),
+        "aarch64" => "ARM64".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// 物理总内存，形如 `16.0 GB`。走 GlobalMemoryStatusEx，拿的是真实装机容量。
+fn total_memory() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: dwLength 已按结构体大小初始化，指针有效
+        if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() {
+            let gb = status.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+            return Some(format!("{:.1} GB", gb));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// 前端传来的某一级 mip 覆盖图：`rgba` 是这一级分辨率的 w*h*4 像素。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +149,12 @@ pub struct Bootstrap {
     pub settings: Settings,
     pub location: Option<GameLocation>,
     pub app_version: String,
+    /// 本机 WebView2 Runtime 版本号（Windows 上从 EdgeUpdate 注册表读，读不到为 None）
+    pub webview2_version: Option<String>,
+    /// 操作系统版本、CPU 架构、物理总内存（供「关于」卡片展示运行环境）
+    pub os_version: Option<String>,
+    pub cpu_arch: String,
+    pub total_memory: Option<String>,
     pub platform: String,
     pub config_path: String,
     /// 上次启动连续「没走到窗口建好」的次数（0 = 上次正常）。>0 时前端提一句，
@@ -93,8 +207,12 @@ pub fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootst
 
     Ok(Bootstrap {
         app_version: app.package_info().version.to_string(),
+        webview2_version: webview2_version(),
+        os_version: os_version(),
+        cpu_arch: cpu_arch(),
+        total_memory: total_memory(),
         platform: std::env::consts::OS.to_string(),
-        config_path: state.config_path().to_string_lossy().to_string(),
+        config_path: crate::l4d2::locator::real_case_path(state.config_path()),
         reset_failed: state
             .config_path()
             .parent()

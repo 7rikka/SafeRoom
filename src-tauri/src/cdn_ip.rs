@@ -218,9 +218,9 @@ impl CdnCache {
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CdnStatus {
-    /// 用户开关
+    /// 用户开关（独立设置 `ip_optimize`）
     pub enabled: bool,
-    /// 真的会生效（开关开着、并且下载没走代理）
+    /// 真的会生效（节点池会被维护）
     pub effective: bool,
     pub custom_ip: Option<String>,
     pub host: String,
@@ -658,10 +658,16 @@ fn candidate_ips(settings: &Settings, cache: &CdnCache) -> Vec<Ipv4Addr> {
         .collect()
 }
 
-/// 拿本轮下载要用的池。返回 `None` 表示「按系统 DNS 走」：
-/// 下载出口不是「IP 优选」、或者池是空的。
-pub fn pool(settings: &Settings) -> Option<Arc<IpPool>> {
-    if settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_CDN {
+/// 当前配置是否需要维护优选 IP 池：IP 优选独立开关开着，或者 Steam 浏览加速
+/// 开着（加速代理的上游优先用优选 IP；正常会同时打开 IP 优选，这里留个兜底）。
+pub fn pool_needed(settings: &Settings) -> bool {
+    settings.ip_optimize || settings.steam_accel
+}
+
+/// 拿本轮要用的池（不判断下载出口，只看是否需要维护）。返回 `None` 表示
+/// 「按系统 DNS 走」：当前既没开 IP 优选也没开 Steam 浏览加速，或者池是空的。
+pub fn ensure_pool(settings: &Settings) -> Option<Arc<IpPool>> {
+    if !pool_needed(settings) {
         return None;
     }
     let mut guard = hub().lock().ok()?;
@@ -685,6 +691,17 @@ pub fn pool(settings: &Settings) -> Option<Arc<IpPool>> {
     guard.pool = Some(Arc::clone(&pool));
     guard.pool_sig = Some(sig);
     Some(pool)
+}
+
+/// 拿本轮下载要用的池。返回 `None` 表示「按系统 DNS 走」：
+/// 下载出口不是「IP 优选」、IP 优选开关没开、或者池是空的。
+pub fn pool(settings: &Settings) -> Option<Arc<IpPool>> {
+    if !settings.ip_optimize
+        || settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_CDN
+    {
+        return None;
+    }
+    ensure_pool(settings)
 }
 
 /// 关开关 / 重新测速时把池清掉。缓存文件保留——再打开不用重新测。
@@ -726,10 +743,10 @@ pub fn status(settings: &Settings) -> CdnStatus {
         .download_cdn_ip
         .as_deref()
         .and_then(normalize_ip);
-    let egress_is_cdn = settings.effective_download_egress() == crate::settings::DOWNLOAD_EGRESS_CDN;
+    let on = settings.ip_optimize;
     CdnStatus {
-        enabled: egress_is_cdn,
-        effective: egress_is_cdn,
+        enabled: on,
+        effective: on,
         custom_ip,
         host: CDN_HOST.to_string(),
         best: cache
@@ -864,7 +881,7 @@ fn tcp_probe(ip: Ipv4Addr) -> Option<Duration> {
 /// HTTP 层都通了；只有传输层错误才算不合格。
 fn verify_node(ip: Ipv4Addr) -> Option<Duration> {
     let target = CdnTarget::new(CDN_HOST, IpAddr::V4(ip));
-    // 测速校验的是本机直连这个候选 IP（不走本地加速 / 代理），否则钉 IP 形同虚设
+    // 测速校验的是本机直连这个候选 IP（不走 Steam 浏览加速 / 代理），否则钉 IP 形同虚设
     let agent = crate::workshop::download_agent_for(None, Some(&target), false).ok()?;
     let started = Instant::now();
     let result = agent
@@ -1203,6 +1220,12 @@ fn measure_blocking(app: &AppHandle, cancel: Arc<AtomicBool>, custom: Option<Ipv
         nodes: nodes.clone(),
     };
     replace_cache(cache);
+    // 缓存换新后旧池已作废：只要 IP 优选 / Steam 浏览加速还开着，立刻按新节点重建
+    if let Ok(settings) = state.settings() {
+        if pool_needed(&settings) {
+            ensure_pool(&settings);
+        }
+    }
     let best = nodes.first().cloned();
     let count = nodes.len();
     logs::info(
@@ -1363,7 +1386,7 @@ pub fn start_if_stale(app: &AppHandle) {
     let Ok(settings) = state.settings() else {
         return;
     };
-    if settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_CDN {
+    if !pool_needed(&settings) {
         return;
     }
     // 手填了 IP 就不需要自动测速：用户已经指定了

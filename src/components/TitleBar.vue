@@ -351,12 +351,13 @@ function act(fn: (w: Window) => Promise<unknown>) {
 }
 
 /* 帧率读数：只占一小段固定宽度，折线填满剩下的空间，不跟着内容把标题栏撑开 */
-.tb-side.left :deep(.fps) {
-  flex: none;
-  width: 96px;
+.tb-side.left :deep(.perf) {
+  flex: 0 1 auto;
+  min-width: 0;
   margin: 0;
-  padding: 2px 6px;
+  padding: 2px 5px;
   gap: 5px;
+  overflow: hidden;
 }
 
 /* ---------- 居中胶囊导航 ---------- */

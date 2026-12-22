@@ -2,10 +2,12 @@
 //!
 //! 客户端把本机代理设为 `http://127.0.0.1:<端口>` 后发来 `CONNECT host:443`：
 //! - 白名单内的 Steam 域名：本地用自签根证书即时签发叶子证书并终止 TLS，
-//!   读完 HTTP 请求再转发到上游；上游 TLS 先试「不带真实域名 SNI」，失败再带
-//!   真实 SNI 重试。站点由加密后的 Host 头选择，证书链只校验有效性不校验主机名。
+//!   读完 HTTP 请求再转发到上游。上游优先用优选 IP 池里的 Akamai 边缘节点
+//!   （统一以 `steamstore-a.akamaihd.net` 作 SNI，站点由 Host 头选择），池子
+//!   不可用再走 DoH / 系统 DNS 直连（先空 SNI、失败换真实域名 SNI），仍失败
+//!   且配置了全局 HTTP 代理时经代理兜底。证书链只校验有效性不校验主机名。
 //! - 白名单外的域名：只做普通 TCP 隧道转发（更新检查、服务器列表中转、网络探针等），
-//!   不终止 TLS、不看内容。
+//!   配置了全局 HTTP 代理就经它出去，否则直连；不终止 TLS、不看内容。
 //!
 //! 不改 hosts、不占 443、不安装系统根证书，因此对浏览器 / Steam 客户端 / 其他应用零影响。
 
@@ -14,7 +16,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -43,11 +45,21 @@ use super::rules;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type ProxyBody = BoxBody<Bytes, BoxError>;
 
-/// 代理运行参数：上游出口（设置里解析出的代理地址）可为空，为空就直连上游。
+/// 代理运行参数：上游出口（全局 HTTP 代理地址）可为空，为空就直连上游。
+///
+/// 用共享槽位而不是启动时定死的值：全局代理和 Steam 浏览加速是两项独立设置，
+/// 加速运行期间用户仍可切换全局代理，下一次建连就按新值走。
 #[derive(Clone, Debug, Default)]
 pub struct ProxyConfig {
     /// 完整的上游 HTTP 代理地址，可带 `user:pass@`；空表示直连上游。
-    pub upstream_proxy: Option<String>,
+    pub upstream_proxy: Arc<RwLock<Option<String>>>,
+}
+
+impl ProxyConfig {
+    /// 当前生效的上游 HTTP 代理地址。
+    pub fn upstream(&self) -> Option<String> {
+        self.upstream_proxy.read().ok().and_then(|guard| guard.clone())
+    }
 }
 
 /// 运行期计数（界面展示与排障用）。
@@ -290,7 +302,7 @@ async fn serve_forward_client(mut stream: TcpStream, acceptor: TlsAcceptor, ctx:
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
     if !method.eq_ignore_ascii_case("CONNECT") {
-        let _ = write_http_error(&mut stream, 405, "本地加速只转发 HTTPS 请求").await;
+        let _ = write_http_error(&mut stream, 405, "Steam 浏览加速只转发 HTTPS 请求").await;
         return;
     }
     let Some((raw_host, port)) = split_authority(target) else {
@@ -336,7 +348,7 @@ async fn serve_forward_client(mut stream: TcpStream, acceptor: TlsAcceptor, ctx:
         Ok(conn) => conn,
         Err(err) => {
             ctx.stats.failures.fetch_add(1, Ordering::Relaxed);
-            let msg = format!("本地加速转发 {host}:{port} 失败：{err}");
+            let msg = format!("Steam 浏览加速转发 {host}:{port} 失败：{err}");
             crate::logs::warn("accel", msg.clone());
             write_http_error(&mut stream, 502, &msg).await;
             return;
@@ -368,7 +380,7 @@ async fn handle_request(
         Ok(resp) => resp,
         Err(err) => {
             ctx.stats.failures.fetch_add(1, Ordering::Relaxed);
-            text_response(StatusCode::BAD_GATEWAY, &format!("本地加速转发失败：{err}"))
+            text_response(StatusCode::BAD_GATEWAY, &format!("Steam 浏览加速转发失败：{err}"))
         }
     }
 }
@@ -385,12 +397,12 @@ async fn forward(
         .or_else(|| req.uri().host())
         .unwrap_or("");
     let Some(host) = rules::normalize_host(host_raw) else {
-        return Ok(text_response(StatusCode::FORBIDDEN, "本地加速：缺少有效的 Host"));
+        return Ok(text_response(StatusCode::FORBIDDEN, "Steam 浏览加速：缺少有效的 Host"));
     };
     if !rules::is_allowed(&host) {
         return Ok(text_response(
             StatusCode::FORBIDDEN,
-            &format!("本地加速：{host} 不在加速域名白名单内"),
+            &format!("Steam 浏览加速：{host} 不在加速域名白名单内"),
         ));
     }
 
@@ -522,31 +534,129 @@ fn to_client_response(resp: Response<Incoming>) -> Response<ProxyBody> {
     out
 }
 
+/// Akamai 边缘入口的伪装 SNI。
+///
+/// 优选 IP 池里的节点都是 Akamai 边缘；实测用这个 SNI 能把白名单里的全部
+/// Steam 域名（商店 / 社区 / API / 图片等）路由到正确站点，站点由加密后的
+/// Host 头决定，上游证书只校验链不校验主机名（[`ChainOnlyVerifier`]）。
+const AKAMAI_SNI: &str = "steamstore-a.akamaihd.net";
+
 struct UpstreamConn {
     host: String,
     sender: client_http1::SendRequest<ProxyBody>,
 }
 
+/// 连到上游：白名单 Steam 域名优先走优选 IP 池（Akamai 边缘 + 伪装 SNI），
+/// 池子不可用就按 DoH / 系统 DNS 直连，再不行且配置了全局 HTTP 代理就走代理兜底。
 async fn connect_upstream(host: &str, ctx: &AppCtx) -> Result<UpstreamConn, BoxError> {
-    let tcp = tunnel_connect(host, 443, ctx).await?;
-    let server_name = ServerName::try_from(host.to_string())?;
+    let mut last_err: Option<BoxError> = None;
 
-    let connector = TlsConnector::from(ctx.upstream.blank.clone());
-    let tls = match tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name.clone(), tcp)).await
-    {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            // 有些边缘节点不接受空 SNI：换一条连接，带真实域名再试一次
-            let tcp2 = tunnel_connect(host, 443, ctx).await?;
-            let connector = TlsConnector::from(ctx.upstream.with_sni.clone());
-            match tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name, tcp2)).await {
+    // 1) 优选 IP 池：Steam 浏览加速开启后由 cdn_ip 模块自动拉取并测速维护
+    if let Some(pool) = crate::cdn_ip::current_pool() {
+        for (idx, target) in pool.candidates(4) {
+            let addr = SocketAddr::new(target.ip, 443);
+            let tcp = match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => stream,
-                Ok(Err(e)) => return Err(format!("连接上游 TLS 失败：{e}").into()),
-                Err(_) => return Err("连接上游 TLS 超时".into()),
+                Ok(Err(e)) => {
+                    pool.mark_bad(idx);
+                    last_err = Some(Box::new(e));
+                    continue;
+                }
+                Err(_) => {
+                    pool.mark_bad(idx);
+                    last_err = Some("连接优选节点超时".into());
+                    continue;
+                }
+            };
+            let tls = match tls_handshake(tcp, AKAMAI_SNI, ctx.upstream.with_sni.clone()).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    last_err = Some(err);
+                    continue;
+                }
+            };
+            match http_handshake(tls, host).await {
+                Ok(conn) => {
+                    pool.mark_good(idx);
+                    return Ok(conn);
+                }
+                Err(err) => last_err = Some(err),
             }
         }
-    };
+    }
 
+    // 2) 直连：DoH / 系统 DNS 解析，先不带 SNI 握手、失败再带真实域名 SNI 重试
+    match connect_direct(host, ctx).await {
+        Ok(conn) => return Ok(conn),
+        Err(err) => {
+            if last_err.is_none() {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    // 3) 兜底：全局 HTTP 代理开启时经它建立隧道
+    if let Some(proxy) = ctx.cfg.upstream() {
+        match connect_via_proxy(&proxy, host, 443).await {
+            Ok(tcp) => match tls_handshake(tcp, host, ctx.upstream.blank.clone()).await {
+                Ok(tls) => {
+                    if let Ok(conn) = http_handshake(tls, host).await {
+                        return Ok(conn);
+                    }
+                }
+                Err(_) => {
+                    // 有些代理 / 边缘不接受空 SNI：重新建隧道带真实 SNI 再试一次
+                    if let Ok(tcp2) = connect_via_proxy(&proxy, host, 443).await {
+                        if let Ok(tls2) = tls_handshake(tcp2, host, ctx.upstream.with_sni.clone()).await {
+                            if let Ok(conn) = http_handshake(tls2, host).await {
+                                return Ok(conn);
+                            }
+                        }
+                    }
+                }
+            },
+            Err(err) => {
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| format!("连接 {host} 上游失败").into()))
+}
+
+/// 直接连上游（不经过全局 HTTP 代理）：先空白 SNI，失败再带真实域名 SNI 重试。
+async fn connect_direct(host: &str, ctx: &AppCtx) -> Result<UpstreamConn, BoxError> {
+    let tcp = tcp_direct(host, 443, ctx).await?;
+    let tls = match tls_handshake(tcp, host, ctx.upstream.blank.clone()).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            // 有些边缘节点不接受空 SNI：换一条连接，带真实域名再试一次
+            let tcp2 = tcp_direct(host, 443, ctx).await?;
+            tls_handshake(tcp2, host, ctx.upstream.with_sni.clone()).await?
+        }
+    };
+    http_handshake(tls, host).await
+}
+
+type UpstreamTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+async fn tls_handshake(
+    tcp: TcpStream,
+    sni: &str,
+    config: Arc<ClientConfig>,
+) -> Result<UpstreamTlsStream, BoxError> {
+    let server_name = ServerName::try_from(sni.to_string())?;
+    let connector = TlsConnector::from(config);
+    match tokio::time::timeout(Duration::from_secs(8), connector.connect(server_name, tcp)).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(format!("连接上游 TLS 失败：{e}").into()),
+        Err(_) => Err("连接上游 TLS 超时".into()),
+    }
+}
+
+async fn http_handshake(tls: UpstreamTlsStream, host: &str) -> Result<UpstreamConn, BoxError> {
     let (sender, connection) = client_http1::handshake(TokioIo::new(tls)).await?;
     tokio::spawn(async move {
         // 连接任务只负责驱动读写；连接断了对端请求会从 send_request 报错回来
@@ -555,11 +665,16 @@ async fn connect_upstream(host: &str, ctx: &AppCtx) -> Result<UpstreamConn, BoxE
     Ok(UpstreamConn { host: host.to_string(), sender })
 }
 
-/// 连到目标主机的指定端口：配置了上游代理就经代理 CONNECT，否则直连（DoH 解析优先）。
+/// 连到目标主机的指定端口：配置了全局代理就经代理 CONNECT，否则直连（DoH 解析优先）。
 async fn tunnel_connect(host: &str, port: u16, ctx: &AppCtx) -> Result<TcpStream, BoxError> {
-    if let Some(proxy) = &ctx.cfg.upstream_proxy {
-        return connect_via_proxy(proxy, host, port).await;
+    if let Some(proxy) = ctx.cfg.upstream() {
+        return connect_via_proxy(&proxy, host, port).await;
     }
+    tcp_direct(host, port, ctx).await
+}
+
+/// 不走代理，直接解析并连接目标主机（逐个尝试解析出的 IP）。
+async fn tcp_direct(host: &str, port: u16, ctx: &AppCtx) -> Result<TcpStream, BoxError> {
     let ips = resolve_host(host, ctx).await;
     if ips.is_empty() {
         return Err(format!("解析 {host} 的地址失败").into());
@@ -587,7 +702,7 @@ async fn resolve_host(host: &str, ctx: &AppCtx) -> Vec<IpAddr> {
     }
 
     let doh_host = host.to_string();
-    let proxy = ctx.cfg.upstream_proxy.clone();
+    let proxy = ctx.cfg.upstream();
     let resolved = tokio::task::spawn_blocking(move || doh_resolve_blocking(&doh_host, proxy.as_deref()))
         .await
         .unwrap_or_default();
@@ -618,7 +733,7 @@ async fn resolve_host(host: &str, ctx: &AppCtx) -> Vec<IpAddr> {
 }
 
 fn doh_resolve_blocking(host: &str, proxy: Option<&str>) -> Vec<IpAddr> {
-    // 走不经本地加速的直通 agent，避免解析自己的上游时绕回本机代理
+    // 走不经 Steam 浏览加速的直通 agent，避免解析自己的上游时绕回本机代理
     let agent = match crate::workshop::direct_http_agent(proxy) {
         Ok(agent) => agent,
         Err(_) => return Vec::new(),
@@ -797,7 +912,11 @@ mod tests {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| if s.contains("://") { s } else { format!("http://{s}") });
-        let running = start_proxy(0, authority.clone(), ProxyConfig { upstream_proxy: upstream })
+        let running = start_proxy(
+            0,
+            authority.clone(),
+            ProxyConfig { upstream_proxy: Arc::new(RwLock::new(upstream)) },
+        )
             .await
             .unwrap();
         let port = running.port;

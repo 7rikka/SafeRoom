@@ -58,7 +58,7 @@ fn safe_image_name(raw: &str, fallback: &str) -> String {
 #[tauri::command]
 pub async fn image_meta(state: State<'_, AppState>, url: String) -> AppResult<Option<u64>> {
     let url = check_image_url(&url)?;
-    // 图片也吃「设置 → 网络代理」里的代理，跟工坊接口一个策略
+    // 图片也吃「设置 → 网络设置」里的全局代理（Steam 浏览加速运行中时由加速代理优先接管），跟工坊接口一个策略
     let proxy = state.settings().ok().and_then(|s| s.proxy_url());
     tauri::async_runtime::spawn_blocking(move || -> AppResult<Option<u64>> {
         let agent = workshop::http_agent(proxy.as_deref())?;
@@ -187,7 +187,7 @@ fn check_public_http(url: &str) -> AppResult<String> {
 #[tauri::command]
 pub async fn image_fetch(state: State<'_, AppState>, url: String) -> AppResult<String> {
     let url = check_public_http(&url)?;
-    // 简介里的图（imgur 之类）同样走「设置 → 网络代理」那份代理
+    // 简介里的图（imgur 之类）同样走「设置 → 网络设置」那份全局代理
     let proxy = state.settings().ok().and_then(|s| s.proxy_url());
     tauri::async_runtime::spawn_blocking(move || -> AppResult<String> {
         use base64::Engine;

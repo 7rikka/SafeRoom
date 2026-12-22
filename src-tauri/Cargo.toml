@@ -99,6 +99,12 @@ windows = { version = "0.62", features = [
   "Win32_Storage_FileSystem",
   # 网络统计按本地日期分账
   "Win32_System_SystemInformation",
+  # 性能监测：进程 CPU 时间、工作集内存（PSAPI）
+  "Win32_System_ProcessStatus",
+  # 性能监测：PDH 查询 GPU 引擎利用率
+  "Win32_System_Performance",
+  # 性能监测：按进程树（SafeRoom + WebView2 子进程）汇总
+  "Win32_System_Diagnostics_ToolHelp",
   # 计费网络判定：WinRT 要先初始化 COM
   "Win32_System_Com",
   # 软链接子程序自提权：ShellExecuteExW(runas) 拉起提权实例，再等它收工

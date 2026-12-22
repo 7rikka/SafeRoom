@@ -1367,7 +1367,9 @@ pub fn enqueue(app: &AppHandle, mut task: DownloadTask) -> AppResult<EnqueueResu
     // worker 取到它才纠正（排队时写着直连、其实设置是代理，最容易被当成 bug）。
     // 真正连哪条路仍以 run_task 开跑时读到的设置为准——排队期间还可能被改。
     if let Ok(settings) = state.settings() {
-        task.proxy = workshop::download_proxy(&settings).map(|p| workshop::mask_proxy(&p));
+        task.proxy = crate::egress::of(&settings)
+            .proxy
+            .map(|p| workshop::mask_proxy(&p));
     }
     let outcome = state.downloads.push(task);
     // 复用的那条也可能刚补上真名/封面，一并推给前端；按 key 合并，不会多出一行
@@ -1605,7 +1607,9 @@ pub fn fail_group(app: &AppHandle, key: &str, message: &str) {
 
 /// 按当前设置给任务预标一次出口（代理 / 优选 / 直连）。
 fn egress_now(settings: &crate::settings::Settings) -> Option<String> {
-    workshop::download_proxy(settings).map(|p| workshop::mask_proxy(&p))
+    crate::egress::of(settings)
+        .proxy
+        .map(|p| workshop::mask_proxy(&p))
 }
 /// 把合集壳补上子项、拆出子任务、推进队列。
 ///

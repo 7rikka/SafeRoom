@@ -327,20 +327,20 @@ pub fn run_with(initial: Option<String>) {
 
             logs::attach(handle.clone());
             logs::set_enabled(debug_on);
-            // 网络出口选了「本地加速」：启动后自动拉起本机回环加速代理（无需管理员权限）
+            // 开启了 Steam 浏览加速：启动后自动拉起本机回环加速代理（无需管理员权限）
             {
                 let boot = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let st = boot.state::<AppState>();
                     let wanted = st
                         .settings()
-                        .map(|s| s.effective_proxy_mode() == crate::settings::PROXY_MODE_ACCEL)
+                        .map(|s| s.steam_accel)
                         .unwrap_or(false);
                     if wanted {
                         if let Err(e) = crate::accel::start(&st).await {
                             crate::logs::warn(
                                 "accel",
-                                format!("启动时自动开启本地加速失败：{e}"),
+                                format!("启动时自动开启 Steam 浏览加速失败（将回退全局代理 / 直连）：{e}"),
                             );
                         }
                     }
@@ -491,7 +491,7 @@ pub fn run_with(initial: Option<String>) {
                         .try_state::<AppState>()
                         .and_then(|s| s.settings().ok())
                         .map(|s| {
-                            s.effective_download_egress() == crate::settings::DOWNLOAD_EGRESS_CDN
+                            s.ip_optimize || s.steam_accel
                         })
                         .unwrap_or(false)
                     {
@@ -771,6 +771,7 @@ pub fn run_with(initial: Option<String>) {
             commands::auto_enable_after_download_set,
             commands::keep_old_version_on_update_set,
             commands::fps_meter_set,
+            commands::perf_snapshot,
             commands::page_motion_set,
             commands::steam_presence,
             commands::steam_subscriptions,
@@ -778,6 +779,8 @@ pub fn run_with(initial: Option<String>) {
             commands::accel_status,
             commands::accel_start,
             commands::accel_stop,
+            commands::steam_accel_set,
+            commands::ip_optimize_set,
             commands::app_info,
         ])
         .build(context)

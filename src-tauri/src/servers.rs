@@ -1056,7 +1056,7 @@ fn browse_direct(
     }
     if rows.is_empty() {
         return Err(AppError::other(
-            "Steam 直连返回为空，换区域试试；若本机需直连 Steam，请到设置 → 网络代理配置后再试",
+            "Steam 直连返回为空，换区域试试；若本机需直连 Steam，请到设置 → 网络设置配置后再试",
         ));
     }
     process_rows(rows, blocks)
@@ -1256,10 +1256,10 @@ pub fn block_hit<'a>(server: &ServerInfo, blocks: &'a [ServerBlock]) -> Option<&
         })
 }
 
-/// 打中转用的 agent。
+/// 打中转用的 agent（非 Steam 请求，不走 Steam 浏览加速）。
 ///
 /// UA 必须是 `crate::ua::USER_AGENT`：Worker 按它做白名单，写错就是 403。
-/// `via_proxy` 打开时用传入的 HTTP 代理地址（来自设置里的 HTTP 代理模式）；没给就直连。
+/// `via_proxy` 打开时用传入的全局 HTTP 代理地址；没给就直连。
 fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent> {
     let mut builder = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(6)))
@@ -1267,13 +1267,6 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
         // 给 45 秒是留足余量：宁可转一会儿，也别在最后一秒把已经拉了一半的请求掐掉。
         .timeout_global(Some(Duration::from_secs(45)))
         .user_agent(crate::ua::USER_AGENT);
-    // 本地加速开启：请求交给本机加速代理（Steam 域名解密转发，其余域名透明隧道）
-    if let Some(a) = crate::accel::ureq_accel() {
-        let parsed = ureq::Proxy::new(&a.proxy_url)
-            .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
-        let config = builder.tls_config(a.tls).proxy(Some(parsed)).build();
-        return Ok(ureq::Agent::new_with_config(config));
-    }
     if via_proxy {
         // 只认设置里 HTTP 代理模式给出的地址；没给就直连，不再偷读系统代理
         let raw = match explicit.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1309,7 +1302,7 @@ fn relay_agent(via_proxy: bool, explicit: Option<&str>) -> AppResult<ureq::Agent
 /// 把中转的各种失败翻译成「为什么 + 下一步」，别只丢一个 ureq 的英文错误。
 fn relay_error_text(err: &ureq::Error, via_proxy: bool) -> String {
     let hint = if via_proxy {
-        "这次是按「走代理」发出的：确认「设置 → 网络代理」里的地址可用，或者先把开关关掉试直连"
+        "这次是按「走代理」发出的：确认「设置 → 网络设置」里的全局 HTTP 代理地址可用，或者先把开关关掉试直连"
     } else {
         "这次是直连：如果本地打不开中转所在的域名，去「设置 → 服务器」把「搜服务器走代理」打开"
     };

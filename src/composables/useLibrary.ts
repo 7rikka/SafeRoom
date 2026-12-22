@@ -34,7 +34,7 @@ import { readSortKey, saveSortKey } from "./usePrefs";
  * 模块级单例，任何组件 `useLibrary()` 拿到的都是同一份数据。
  */
 
-/** 下载出口三档：跟随网络出口 / 直连 / IP 优选（只作用于 MOD 文件下载链路） */
+/** 下载出口四档：跟随网络设置 / 直连 / 代理 / IP 优选（只作用于 MOD 文件下载链路） */
 export type EgressMode = DownloadEgress;
 
 const mods = ref<ModEntry[]>([]);
@@ -51,7 +51,7 @@ const downloadBlockMb = ref(8);
 const maxConcurrentDownloads = ref<number>(2);
 /** 下载完成后校验 VPK */
 const verifyDownloads = ref(true);
-/** 下载出口：follow 跟随网络出口 / direct 直连 / cdn IP 优选 */
+/** 下载出口：follow 跟随网络设置 / direct 直连 / cdn IP 优选 */
 const downloadEgress = ref<DownloadEgress>("follow");
 /** 节流模式：计费网络下开始下载前先确认 */
 const meteredGuard = ref(false);
@@ -82,8 +82,12 @@ const requestMode = ref<RequestMode>(REQUEST_MODE_ANONYMOUS);
 const firstRunDone = ref(false);
 /** 工坊浏览中转地址（Cloudflare Worker）：空串表示直连 Steam */
 const workshopRelay = ref(DEFAULT_WORKSHOP_RELAY);
-/** 网络出口模式：none 无代理 / http HTTP 代理 / accel 本地加速 */
+/** 全局代理模式：none 无代理 / http HTTP 代理（兜底出口） */
 const proxyMode = ref<ProxyMode>("none");
+/** 是否开启 Steam 浏览加速（原本地加速，仅代理程序内 Steam 相关请求） */
+const steamAccel = ref(false);
+/** 是否启用 IP 优选（独立开关；Steam 浏览加速与下载出口 IP 优选都从此处取 IP） */
+const ipOptimize = ref(false);
 /** 代理的 Basic 认证账号（企业代理常见），空 = 不认证 */
 const proxyUsername = ref<string | null>(null);
 /** 代理密码：明文存在 settings.json 里，界面也照实说明 */
@@ -93,6 +97,10 @@ const debugMode = ref(false);
 /** 开关调试窗口的快捷键，例如 Ctrl+F12（只在程序窗口有焦点时生效） */
 const debugShortcut = ref("Ctrl+F12");
 const appVersion = ref("");
+const webview2Version = ref("");
+const osVersion = ref("");
+const cpuArch = ref("");
+const totalMemory = ref("");
 const configPath = ref("");
 const warnings = ref<string[]>([]);
 const scanning = ref(false);
@@ -413,6 +421,8 @@ export function useLibrary() {
       serverViaProxy.value = boot.settings.serverViaProxy ?? true;
       launchOptions.value = boot.settings.launchOptions ?? "";
       proxyMode.value = boot.settings.proxyMode ?? "none";
+      steamAccel.value = boot.settings.steamAccel ?? false;
+      ipOptimize.value = boot.settings.ipOptimize ?? false;
       proxy.value = boot.settings.proxy ?? null;
       steamApiKey.value = boot.settings.steamApiKey ?? null;
       requestMode.value = boot.settings.requestMode || REQUEST_MODE_ANONYMOUS;
@@ -428,6 +438,10 @@ export function useLibrary() {
       watchToggleProgress();
       watchAutoEnabled();
       appVersion.value = boot.appVersion;
+      webview2Version.value = boot.webview2Version ?? "";
+      osVersion.value = boot.osVersion ?? "";
+      cpuArch.value = boot.cpuArch ?? "";
+      totalMemory.value = boot.totalMemory ?? "";
       configPath.value = boot.configPath;
       initialized.value = true;
       // 落点只看「当前库」有没有：libraries 里可能只有自动注册的游戏库，
@@ -1195,14 +1209,15 @@ export function useLibrary() {
   }
 
   /**
-   * 下载出口三档。
+   * 下载出口四档。
    *
    * 只作用于拉取 MOD 文件的 `cdn.steamusercontent.com` 链路：
-   * * `follow` —— 跟随全局网络出口（无代理→直连，HTTP 代理→同一代理，本地加速→本地加速）
-   * * `direct` —— 直连，既不套代理也不走本地加速
-   * * `cdn`    —— IP 优选，直连并把 CDN 域名钉到测速最快的节点（绕过本地加速）
+   * * `follow` —— 跟随网络设置（Steam 浏览加速开启且运行中 → Steam 浏览加速；不可用 → HTTP 代理 → 直连）
+   * * `direct` —— 直连，既不套代理也不走 Steam 浏览加速
+   * * `proxy`  —— 固定走「网络设置」里保存的 HTTP 代理地址（不经过 Steam 浏览加速）
+   * * `cdn`    —— IP 优选，直连并把 CDN 域名钉到测速最快的节点（自动打开 IP 优选开关）
    *
-   * 接口、工坊页、列表、更新等控制面链路不看这一项，始终跟随「网络出口」。
+   * 接口、工坊页、列表、更新等控制面链路不看这一项，始终跟随「网络设置」。
    */
   const egressMode = computed<EgressMode>(() => downloadEgress.value);
 
@@ -1221,21 +1236,27 @@ export function useLibrary() {
       const saved = (await api.setDownloadEgress(mode)) as EgressMode;
       // 后端有自己的判定（旧值兼容等），照它说的再校准一次
       downloadEgress.value =
-        saved === "follow" || saved === "direct" || saved === "cdn" ? saved : prev;
+        saved === "follow" || saved === "direct" || saved === "proxy" || saved === "cdn"
+          ? saved
+          : prev;
+      if (downloadEgress.value === "cdn") ipOptimize.value = true;
       if (settingsRef.value) {
         settingsRef.value = {
           ...settingsRef.value,
           downloadEgress: downloadEgress.value,
-          downloadViaProxy: downloadEgress.value === "follow",
+          downloadViaProxy: downloadEgress.value === "follow" || downloadEgress.value === "proxy",
           downloadCdnOptimize: downloadEgress.value === "cdn",
+          ipOptimize: ipOptimize.value,
         };
       }
       toast.success(
         downloadEgress.value === "cdn"
           ? "下载出口：IP 优选（钉最快的 CDN 节点）"
           : downloadEgress.value === "direct"
-            ? "下载出口：直连（不走代理与本地加速）"
-            : "下载出口：跟随网络出口",
+            ? "下载出口：直连（不走代理与 Steam 浏览加速）"
+            : downloadEgress.value === "proxy"
+              ? "下载出口：代理（固定走已保存的 HTTP 代理地址）"
+              : "下载出口：跟随网络设置",
       );
       return downloadEgress.value;
     } catch (err) {
@@ -1245,12 +1266,12 @@ export function useLibrary() {
     }
   }
 
-  /** 旧版兼容：下载是否走代理 —— 打开 = 跟随网络出口，关掉 = 直连 */
+  /** 旧版兼容：下载是否走代理 —— 打开 = 跟随网络设置，关掉 = 直连 */
   async function setDownloadProxy(enabled: boolean) {
     await setEgress(enabled ? "follow" : "direct");
   }
 
-  /** 旧版兼容：CDN 节点优选开关 —— 打开 = IP 优选，关掉 = 跟随网络出口 */
+  /** 旧版兼容：CDN 节点优选开关 —— 打开 = IP 优选出口，关掉 = 跟随网络设置 */
   async function setDownloadCdnOptimize(enabled: boolean) {
     await setEgress(enabled ? "cdn" : "follow");
   }
@@ -1437,10 +1458,12 @@ export function useLibrary() {
       // 地址里若自带 user:pass@，后端会把它拆进两个字段，这里跟着刷一下
       const fresh = await api.settings();
       proxyMode.value = fresh.proxyMode ?? (saved ? "http" : "none");
+      steamAccel.value = fresh.steamAccel ?? false;
+      ipOptimize.value = fresh.ipOptimize ?? ipOptimize.value;
       proxyUsername.value = fresh.proxyUsername ?? null;
       proxyPassword.value = fresh.proxyPassword ?? null;
       if (settingsRef.value) settingsRef.value = fresh;
-      toast.success(saved ? "HTTP 代理已启用" : "已切换为无代理（直连）");
+      toast.success(saved ? "全局代理：HTTP 代理已启用" : "全局代理已切换为无代理（直连）");
       return saved;
     } catch (err) {
       toast.error(toMessage(err));
@@ -1448,7 +1471,7 @@ export function useLibrary() {
     }
   }
 
-  /** 切换网络出口三选一；后端返回整份配置，一次同步 proxyMode / proxy 等字段 */
+  /** 切换全局代理（无代理 / HTTP 代理）；后端返回整份配置，一次同步 proxyMode / proxy 等字段 */
   async function setProxyMode(mode: ProxyMode) {
     try {
       const fresh = await api.setProxyMode(mode);
@@ -1456,10 +1479,56 @@ export function useLibrary() {
       proxy.value = fresh.proxy ?? null;
       proxyUsername.value = fresh.proxyUsername ?? null;
       proxyPassword.value = fresh.proxyPassword ?? null;
+      steamAccel.value = fresh.steamAccel ?? false;
+      ipOptimize.value = fresh.ipOptimize ?? ipOptimize.value;
       if (settingsRef.value) settingsRef.value = fresh;
-      const label =
-        mode === "accel" ? "本地加速" : mode === "http" ? "HTTP 代理" : "无代理（直连）";
-      toast.success(`网络出口已切换为${label}`);
+      const label = mode === "http" ? "HTTP 代理" : "无代理（直连）";
+      toast.success(`全局代理已切换为${label}`);
+      return fresh;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 开启 / 关闭 Steam 浏览加速（与全局代理相互独立）；返回整份新配置 */
+  async function setSteamAccel(enabled: boolean) {
+    try {
+      const fresh = await api.setSteamAccel(enabled);
+      proxyMode.value = fresh.proxyMode ?? "none";
+      proxy.value = fresh.proxy ?? null;
+      proxyUsername.value = fresh.proxyUsername ?? null;
+      proxyPassword.value = fresh.proxyPassword ?? null;
+      steamAccel.value = fresh.steamAccel ?? enabled;
+      ipOptimize.value = fresh.ipOptimize ?? ipOptimize.value;
+      if (settingsRef.value) settingsRef.value = fresh;
+      toast.success(
+        enabled ? "Steam 浏览加速已开启（自动启用 IP 优选并获取 IP）" : "Steam 浏览加速已关闭",
+      );
+      return fresh;
+    } catch (err) {
+      toast.error(toMessage(err));
+      return null;
+    }
+  }
+
+  /** 开启 / 关闭 IP 优选独立开关；后端返回整份新配置（含级联的 steamAccel / downloadEgress） */
+  async function setIpOptimize(enabled: boolean) {
+    try {
+      const fresh = await api.setIpOptimize(enabled);
+      proxyMode.value = fresh.proxyMode ?? proxyMode.value;
+      proxy.value = fresh.proxy ?? proxy.value;
+      proxyUsername.value = fresh.proxyUsername ?? null;
+      proxyPassword.value = fresh.proxyPassword ?? null;
+      steamAccel.value = fresh.steamAccel ?? false;
+      ipOptimize.value = fresh.ipOptimize ?? enabled;
+      downloadEgress.value = fresh.downloadEgress ?? downloadEgress.value;
+      if (settingsRef.value) settingsRef.value = fresh;
+      toast.success(
+        enabled
+          ? "已开启 IP 优选（自动测速并维护节点）"
+          : "已关闭 IP 优选（Steam 浏览加速一并关闭）",
+      );
       return fresh;
     } catch (err) {
       toast.error(toMessage(err));
@@ -2042,6 +2111,10 @@ export function useLibrary() {
     setServerViaProxy,
     proxyMode,
     setProxyMode,
+    steamAccel,
+    setSteamAccel,
+    ipOptimize,
+    setIpOptimize,
     proxy,
     steamApiKey,
     requestMode,
@@ -2055,6 +2128,10 @@ export function useLibrary() {
     debugMode,
     debugShortcut,
     appVersion,
+    webview2Version,
+    osVersion,
+    cpuArch,
+    totalMemory,
     configPath,
     warnings,
     scanning,

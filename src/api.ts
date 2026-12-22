@@ -96,6 +96,7 @@ import type {
   WorkshopLookup,
   PageMotionEffect,
   PageMotionEase,
+  PerfSnapshot,
   VanillaPage,
   CharacterCatalog,
   CharacterPage,
@@ -360,7 +361,9 @@ const COMMAND_ZH: Record<string, string> = {
   path_open: "打开本地路径",
   proxy_detect: "探测系统代理",
   proxy_set: "设置代理",
-  proxy_mode_set: "设置网络出口",
+  proxy_mode_set: "设置全局代理",
+  steam_accel_set: "设置 Steam 浏览加速",
+  ip_optimize_set: "设置 IP 优选",
   proxy_auth_set: "设置代理账号",
   request_mode_set: "设置访问模式",
   steam_key_set: "保存 Steam Key",
@@ -392,6 +395,7 @@ const COMMAND_ZH: Record<string, string> = {
   authors_clear: "清空作者缓存",
   authors_fill: "补齐作者名",
   mods_meta_normalize: "重刷 MOD 元数据",
+  perf_snapshot: "读取性能占用",
 };
 
 const ARG_ZH: Record<string, string> = {
@@ -433,7 +437,7 @@ const ARG_ZH: Record<string, string> = {
  * 形状变了（任务增减、状态切换、换了个任务在跑）立刻写，
  * 形状没变就最多每 6 秒留一条心跳，顺带刷新百分比和速度。
  */
-const POLL_MS: Record<string, number> = { download_list: 6000 };
+const POLL_MS: Record<string, number> = { download_list: 6000, perf_snapshot: 60_000 };
 const pollState = new Map<string, { shape: string; at: number }>();
 
 function passesPollFilter(command: string, message: string): boolean {
@@ -761,15 +765,15 @@ export const api = {
       mockApi.steamSubscriptionSet(id, subscribe),
     ),
 
-  /** 读取本地加速状态（不触发提权与系统改动） */
+  /** 读取 Steam 浏览加速状态（不触发提权与系统改动） */
   accelStatus: () =>
     call<AccelStatus>("accel_status", undefined, () => mockApi.accelStatus()),
 
-  /** 开启本地加速：会弹出一次管理员授权，用于改写 hosts 与安装受信任根证书 */
+  /** 开启 Steam 浏览加速：启动本机加速代理并自动拉取优选 IP */
   accelStart: () =>
     call<AccelStatus>("accel_start", undefined, () => mockApi.accelStart()),
 
-  /** 关闭本地加速：还原 hosts 与根证书并停止本机反向代理 */
+  /** 关闭 Steam 浏览加速：停掉本机加速代理 */
   accelStop: () =>
     call<AccelStatus>("accel_stop", undefined, () => mockApi.accelStop()),
 
@@ -2048,9 +2052,13 @@ export const api = {
   setProxy: (proxy: string) =>
     call<string | null>("proxy_set", { proxy }, () => mockApi.setProxy(proxy)),
 
-  /** 切换网络出口三选一：无代理 / HTTP 代理 / 本地加速；返回整份新设置 */
+  /** 切换全局代理：无代理 / HTTP 代理；返回整份新设置 */
   setProxyMode: (mode: ProxyMode) =>
     call<Settings>("proxy_mode_set", { mode }, () => mockApi.setProxyMode(mode)),
+
+  /** 开启 / 关闭 Steam 浏览加速（与全局代理相互独立）；返回整份新设置 */
+  setSteamAccel: (enabled: boolean) =>
+    call<Settings>("steam_accel_set", { enabled }, () => mockApi.setSteamAccel(enabled)),
 
   /** 选择访问模式；返回整份新设置，一次同步所有相关字段 */
   setRequestMode: (mode: RequestMode, key: string | null) =>
@@ -2085,21 +2093,20 @@ export const api = {
     ),
 
   /**
-   * 下载出口三选一：跟随网络出口 / 直连 / IP 优选（只作用于 MOD 文件下载）。
+   * 下载出口四选一：跟随网络设置 / 直连 / 代理 / IP 优选（只作用于 MOD 文件下载）。
    *
    * 正在下载的任务下一块就换出口，不用暂停再开始。
    */
   setDownloadEgress: (mode: DownloadEgress) =>
     call<string>("download_egress_set", { mode }, async () => {
-      // 浏览器预览：同步三档字段，预览里也看不出差别
       return mockApi.setDownloadEgress(mode);
     }),
 
-  /* ---------- CDN 节点优选 ---------- */
+  /* ---------- IP 优选 / CDN 节点优选 ---------- */
 
-  /** 打开 / 关闭节点优选。打开时缓存过期会自动跑一轮测速 */
-  setCdnOptimize: (enabled: boolean) =>
-    call<boolean>("cdn_optimize_set", { enabled }, () => mockApi.setCdnOptimize(enabled)),
+  /** 开启 / 关闭 IP 优选独立开关；返回整份新设置（含 steamAccel / downloadEgress 级联） */
+  setIpOptimize: (enabled: boolean) =>
+    call<Settings>("ip_optimize_set", { enabled }, () => mockApi.setIpOptimize(enabled)),
 
   /** 当前节点状态：开关、最快节点、列表、缓存新旧 */
   cdnStatus: () => call<CdnStatus>("cdn_status", undefined, () => mockApi.cdnStatus()),
@@ -2156,6 +2163,10 @@ export const api = {
   /** 标题栏上的帧率读数（诊断用，默认关） */
   setFpsMeter: (enabled: boolean) =>
     call<boolean>("fps_meter_set", { enabled }, () => mockApi.setFpsMeter(enabled)),
+
+  /** 性能检测：本进程 CPU / 内存 / GPU 占用（标题栏常驻读数定时轮询） */
+  perfSnapshot: () =>
+    call<PerfSnapshot>("perf_snapshot", {}, () => mockApi.perfSnapshot()),
 
   /** 切页动画：效果 + 时长（ms）+ 缓动，一次写完 */
   setPageMotion: (effect: PageMotionEffect, ms: number, ease: PageMotionEase) =>

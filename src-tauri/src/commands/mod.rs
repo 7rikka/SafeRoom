@@ -22,6 +22,7 @@ mod library;
 mod meta;
 mod mods;
 mod net;
+mod perf;
 mod organize;
 mod organize_local;
 mod qc_cmds;
@@ -50,6 +51,7 @@ pub(crate) use library::*;
 pub(crate) use meta::*;
 pub(crate) use mods::*;
 pub(crate) use net::*;
+pub(crate) use perf::*;
 pub(crate) use organize::*;
 pub(crate) use organize_local::*;
 pub(crate) use qc_cmds::*;
@@ -91,8 +93,8 @@ pub(crate) mod prelude {
     pub(crate) use crate::servers::{self, ServerInfo};
     pub(crate) use crate::settings::{
         InstallMode, LibraryEntry, LibraryKind, Settings, DOWNLOAD_EGRESS_CDN,
-        DOWNLOAD_EGRESS_DIRECT, DOWNLOAD_EGRESS_FOLLOW, PROXY_MODE_ACCEL, PROXY_MODE_HTTP,
-        PROXY_MODE_NONE, REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY,
+        DOWNLOAD_EGRESS_DIRECT, DOWNLOAD_EGRESS_FOLLOW, DOWNLOAD_EGRESS_PROXY, PROXY_MODE_ACCEL,
+        PROXY_MODE_HTTP, PROXY_MODE_NONE, REQUEST_MODE_ANONYMOUS, REQUEST_MODE_OWN_KEY,
     };
     pub(crate) use crate::spray::{self, PixelFormat, SprayOptions};
     pub(crate) use crate::state::AppState;

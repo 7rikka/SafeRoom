@@ -1,16 +1,23 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
+import type { PerfSnapshot } from "@/types";
 
 /**
- * 标题栏左侧的帧率条（设置 → 外观 →「显示帧率」开关）。
+ * 标题栏左侧的性能读数条（设置 → 外观 →「性能检测」开关）。
  *
- * 为什么用 requestAnimationFrame 数帧：它数的就是「这台机器把一帧画出来」的节奏。
- * 主线程被大列表卡住（翻 4928 行那种）、或者合成器跟不上，读数立刻掉下来；
- * 空闲时它会老老实实报显示器的刷新率（60 / 144），不会假装更高。
+ * 帧率用 requestAnimationFrame 数帧：它数的就是「这台机器把一帧画出来」的节奏。
+ * 主线程被大列表卡住、或者合成器跟不上，读数立刻掉下来；空闲时它会老老实实报
+ * 显示器的刷新率（60 / 144），不会假装更高。
  *
- * 每 250ms 才结算一次：每个 rAF 都 setState 的话，这个计数器自己就成了掉帧的原因。
+ * CPU / 内存 / GPU 由后端 `perf_snapshot` 采集本进程树（主进程 + 它派生的
+ * msedgewebview2.exe 子进程）的占用，每 1.5 秒轮询一次；每 250ms 才结算一次
+ * 帧率，每个 rAF 都 setState 的话计数器自己就成了掉帧的原因。
  * 标题取最近 1 秒的均值（数字不跳），曲线留 6 秒 —— 刚卡的那一下能从折线里看出来。
+ *
+ * 悬停读数条会弹出一张小卡片（Teleport 到 body）：标题栏的 `.perf` 带 overflow
+ * 裁剪、标题栏本身也有层叠上下文，卡片留在里面会被裁掉或被别的页面盖住。
  */
 
 const { showFps: fpsShown } = useLibrary();
@@ -20,6 +27,10 @@ const SAMPLE_MS = 250;
 const KEEP = 24;
 /** 标题用最近 1 秒（4 个采样）的均值 */
 const SMOOTH = 4;
+/** 后端性能采样间隔：后端一次采样本身要 200ms，1.5 秒一轮足够看清趋势 */
+const PERF_MS = 1500;
+/** 悬浮卡片宽度（用于贴边时夹取左坐标），和 CSS 里的 width 保持一致 */
+const CARD_W = 236;
 
 /* viewBox 的宽是个「任意单位」：横轴靠 flex 撑满剩下的宽度（preserveAspectRatio=none，
    两侧缩放只差一点点，线粗看不出来），这样窗口多宽、字号多大都不会缩成一小截 */
@@ -28,11 +39,54 @@ const SPARK_H = 13;
 
 const samples = ref<number[]>([]);
 const headline = ref(0);
+const snap = ref<PerfSnapshot | null>(null);
+
+const cpuPct = computed(() => snap.value?.cpuPct ?? null);
+const memMb = computed(() => snap.value?.memMb ?? null);
+const gpuPct = computed(() => snap.value?.gpuPct ?? null);
+
+/* ---------------- 悬浮小卡片 ---------------- */
+
+const rootEl = ref<HTMLElement | null>(null);
+const cardOpen = ref(false);
+const cardPos = ref({ left: 0, top: 0 });
+let hideTimer: number | null = null;
+
+function clearHideTimer() {
+  if (hideTimer !== null) {
+    window.clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+}
+
+function openCard() {
+  clearHideTimer();
+  const el = rootEl.value;
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  const maxLeft = Math.max(8, window.innerWidth - CARD_W - 8);
+  cardPos.value = {
+    left: Math.max(8, Math.min(r.left, maxLeft)),
+    top: r.bottom + 6,
+  };
+  cardOpen.value = true;
+}
+
+/** 延迟收起：鼠标从读数条移到卡片上时留一段「过桥」时间，不然刚移出去就没了 */
+function closeCard() {
+  clearHideTimer();
+  hideTimer = window.setTimeout(() => {
+    cardOpen.value = false;
+    hideTimer = null;
+  }, 140);
+}
 
 let raf = 0;
 let frames = 0;
 let winStart = 0;
 let lastTs = 0;
+let perfTimer: number | null = null;
+let perfBusy = false;
 
 function reset() {
   samples.value = [];
@@ -40,6 +94,10 @@ function reset() {
   frames = 0;
   winStart = 0;
   lastTs = 0;
+}
+
+function resetPerf() {
+  snap.value = null;
 }
 
 function push(value: number) {
@@ -74,15 +132,37 @@ function tick(ts: number) {
   winStart = ts;
 }
 
+async function pollPerf() {
+  if (perfBusy) return;
+  perfBusy = true;
+  try {
+    snap.value = await api.perfSnapshot();
+  } catch {
+    /* 采集失败（非 Windows / 权限）就留上一帧读数，不打扰用户 */
+  } finally {
+    perfBusy = false;
+  }
+}
+
 function start() {
   reset();
+  resetPerf();
   raf = requestAnimationFrame(tick);
+  void pollPerf();
+  perfTimer = window.setInterval(() => void pollPerf(), PERF_MS);
 }
 
 function stop() {
   cancelAnimationFrame(raf);
   raf = 0;
+  if (perfTimer !== null) {
+    window.clearInterval(perfTimer);
+    perfTimer = null;
+  }
+  clearHideTimer();
+  cardOpen.value = false;
   reset();
+  resetPerf();
 }
 
 watch(fpsShown, (on) => (on ? start() : stop()), { immediate: true });
@@ -116,63 +196,193 @@ const tone = computed(() => {
   return "bad";
 });
 
-/** 悬停才给的细节：1 秒均值 / 6 秒内最低 / 采样数 */
-const hint = computed(() => {
+const label = computed(() => (headline.value > 0 ? String(headline.value) : "—"));
+const cpuText = computed(() => (cpuPct.value === null ? "—" : `${Math.round(cpuPct.value)}%`));
+const memText = computed(() =>
+  memMb.value === null ? "—" : memMb.value >= 1024 ? `${(memMb.value / 1024).toFixed(1)}G` : `${Math.round(memMb.value)}M`,
+);
+const gpuText = computed(() => (gpuPct.value === null ? "—" : `${Math.round(gpuPct.value)}%`));
+
+/* ---------------- 卡片内容 ---------------- */
+
+function fmtPct(v: number | null | undefined): string {
+  return v == null ? "—" : `${Math.round(v)}%`;
+}
+
+function fmtMem(v: number | null | undefined): string {
+  if (v == null) return "—";
+  return v >= 1024 ? `${(v / 1024).toFixed(2)} GB` : `${Math.round(v)} MB`;
+}
+
+/** 卡片里的帧率行：最近 1 秒均值 + 6 秒内最低 */
+const fpsLow = computed(() => {
   const list = samples.value;
-  if (!list.length) return "正在测帧率…";
-  const low = Math.round(Math.min(...list));
-  return `最近 1 秒平均 ${headline.value} fps · 6 秒内最低 ${low} fps`;
+  if (!list.length) return null;
+  return Math.round(Math.min(...list));
 });
 
-const label = computed(() => (headline.value > 0 ? String(headline.value) : "—"));
+const procSub = computed(() => {
+  const s = snap.value;
+  if (!s) return "正在采集…";
+  return `主进程 1 · WebView2 ${s.webview2Count}`;
+});
+
+const cpuSub = computed(() => {
+  const s = snap.value;
+  if (!s) return "";
+  return `主进程 ${fmtPct(s.mainCpuPct)} · WebView2 ${fmtPct(s.webview2CpuPct)}`;
+});
+
+const memSub = computed(() => {
+  const s = snap.value;
+  if (!s) return "";
+  return `主进程 ${fmtMem(s.mainMemMb)} · WebView2 ${fmtMem(s.webview2MemMb)}`;
+});
 </script>
 
 <template>
-  <div v-if="fpsShown" class="fps" :class="tone" :title="hint">
-    <svg
-      class="spark"
-      :viewBox="`0 0 ${SPARK_W} ${SPARK_H}`"
-      preserveAspectRatio="none"
-      aria-hidden="true"
-    >
-      <polyline v-if="sparkPoints" :points="sparkPoints" />
-    </svg>
-    <b>{{ label }}</b>
-    <span>fps</span>
+  <div
+    v-if="fpsShown"
+    ref="rootEl"
+    class="perf"
+    @mouseenter="openCard"
+    @mouseleave="closeCard"
+  >
+    <span class="perf-fps" :class="tone">
+      <svg
+        class="spark"
+        :viewBox="`0 0 ${SPARK_W} ${SPARK_H}`"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <polyline v-if="sparkPoints" :points="sparkPoints" />
+      </svg>
+      <b>{{ label }}</b>
+      <span class="unit">fps</span>
+    </span>
+    <span class="perf-metric">
+      <em>CPU</em><b>{{ cpuText }}</b>
+    </span>
+    <span class="perf-metric">
+      <em>MEM</em><b>{{ memText }}</b>
+    </span>
+    <span class="perf-metric">
+      <em>GPU</em><b>{{ gpuText }}</b>
+    </span>
+
+    <Teleport to="body">
+      <Transition name="perf-pop">
+        <div
+          v-if="cardOpen"
+          class="perf-card"
+          :style="{ left: `${cardPos.left}px`, top: `${cardPos.top}px` }"
+          role="tooltip"
+          @mouseenter="openCard"
+          @mouseleave="closeCard"
+        >
+          <div class="pc-head">
+            <span>性能统计</span>
+            <span class="pc-live" aria-hidden="true" />
+          </div>
+
+          <div class="pc-row">
+            <span class="pc-label">帧率</span>
+            <div class="pc-val">
+              <b>{{ headline > 0 ? `${headline} fps` : "—" }}</b>
+              <small v-if="fpsLow !== null">6 秒内最低 {{ fpsLow }} fps</small>
+            </div>
+          </div>
+
+          <div class="pc-row">
+            <span class="pc-label">进程</span>
+            <div class="pc-val">
+              <b>{{ snap ? `共 ${snap.processCount} 个` : "—" }}</b>
+              <small>{{ procSub }}</small>
+            </div>
+          </div>
+
+          <div class="pc-row">
+            <span class="pc-label">CPU</span>
+            <div class="pc-val">
+              <b>{{ fmtPct(cpuPct) }}</b>
+              <small v-if="snap">{{ cpuSub }}</small>
+            </div>
+          </div>
+
+          <div class="pc-row">
+            <span class="pc-label">内存</span>
+            <div class="pc-val">
+              <b>{{ fmtMem(memMb) }}</b>
+              <small v-if="snap">{{ memSub }}</small>
+            </div>
+          </div>
+
+          <div class="pc-row">
+            <span class="pc-label">GPU</span>
+            <div class="pc-val">
+              <b>{{ fmtPct(gpuPct) }}</b>
+              <small v-if="snap">{{ gpuPct === null ? "未取到 GPU 计数器" : "含 WebView2 子进程" }}</small>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
   </div>
 </template>
 
 <style scoped>
-.fps {
+.perf {
   display: flex;
   align-items: center;
-  gap: 6px;
-  /* 只在开着的时候占位；关掉时整块收起，标题栏左侧的 flex gap 跟着合拢，品牌位照原位不动 */
-  margin: 0 6px;
-  padding: 2px 8px;
+  gap: 5px;
+  min-width: 0;
+  margin: 0 4px;
+  padding: 2px 5px;
   border-radius: 8px;
   color: var(--text-3);
-  font-size: 11px;
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
-  /* 一行纯读数：不响应点击（没有可点的东西），但要能悬停看明细 */
   cursor: default;
   user-select: none;
+  white-space: nowrap;
 }
 
-.fps b {
+.perf-fps {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.perf-fps b {
   font-size: 12px;
   font-weight: 650;
   color: var(--text-2);
 }
 
-.fps span {
+.perf-fps .unit {
   letter-spacing: 0.3px;
 }
 
+.perf-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.perf-metric em {
+  font-style: normal;
+  opacity: 0.85;
+}
+
+.perf-metric b {
+  font-weight: 600;
+  color: var(--text-2);
+}
+
 .spark {
-  flex: 1 1 auto;
-  min-width: 34px;
-  height: 13px;
+  flex: none;
+  width: 22px;
+  height: 12px;
   overflow: visible;
 }
 
@@ -186,21 +396,117 @@ const label = computed(() => (headline.value > 0 ? String(headline.value) : "—
 }
 
 /* 掉到 50 以下才变色：平时它是条安静的读数，不该一直在标题栏里喊 */
-.fps.slow b {
+.perf-fps.slow b {
   color: var(--warn-text);
 }
 
-.fps.slow .spark polyline {
+.perf-fps.slow .spark polyline {
   stroke: var(--warn);
   opacity: 0.8;
 }
 
-.fps.bad b {
+.perf-fps.bad b {
   color: var(--danger-text);
 }
 
-.fps.bad .spark polyline {
+.perf-fps.bad .spark polyline {
   stroke: var(--danger);
   opacity: 0.9;
+}
+
+/* ---------- 悬浮小卡片 ---------- */
+
+.perf-card {
+  position: fixed;
+  z-index: 5300;
+  width: 236px;
+  padding: 9px 11px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border-strong);
+  /* 雾璃的 --panel 是半透明玻璃，悬浮卡片下面会透出页面文字；
+     --panel-solid 是实底色（留白没定义它，退回 --panel 本身就是实色） */
+  background: var(--panel-solid, var(--panel));
+  box-shadow: var(--shadow-lg);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+.pc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10.5px;
+  letter-spacing: 0.4px;
+}
+
+.pc-live {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok, #3ba55d);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok, #3ba55d) 18%, transparent);
+}
+
+.pc-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 3.5px 0;
+}
+
+.pc-label {
+  flex: none;
+  color: var(--text-3);
+  line-height: 16px;
+}
+
+.pc-val {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 0;
+  text-align: right;
+}
+
+.pc-val b {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  line-height: 16px;
+}
+
+.pc-val small {
+  font-size: 10px;
+  color: var(--text-3);
+  line-height: 13px;
+  white-space: nowrap;
+}
+
+.perf-pop-enter-active,
+.perf-pop-leave-active {
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.perf-pop-enter-from,
+.perf-pop-leave-to {
+  opacity: 0;
+  transform: translateY(-3px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .perf-pop-enter-active,
+  .perf-pop-leave-active {
+    transition: none;
+  }
 }
 </style>

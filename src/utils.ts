@@ -280,6 +280,16 @@ export function parseKeyValues(src: string): KvNode | null {
 }
 
 /**
+ * Windows 盘符一律大写（`c:\...` → `C:\...`）。
+ *
+ * Steam 注册表和 libraryfolders.vdf 里经常写小写盘符，直接显示会跟
+ * `%USERPROFILE%` 展开后那种大写路径混在一起；只改首字母，其余原样保留。
+ */
+export function upperDrive(path: string): string {
+  return path.replace(/^([a-z]):/, (_, drive: string) => `${drive.toUpperCase()}:`);
+}
+
+/**
  * 把 KeyValues 摊平成表格行。
  *
  * addoninfo 惯常只有一层壳（`"AddonInfo" { … }`），壳名不带信息，剥掉；

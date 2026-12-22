@@ -379,7 +379,7 @@ function authorLabel(w: WorkshopItem): string {
 function authorHint(w: WorkshopItem): string {
   if (w.authorName) return `SteamID ${w.authorSteamId}`;
   if (w.authorSteamId) {
-    return `昵称未取到（需要能访问 steamcommunity.com，可在「设置 → 网络代理」配置代理）。SteamID：${w.authorSteamId}`;
+    return `昵称未取到（需要能访问 steamcommunity.com，可在「设置 → 网络设置」配置代理或开启 Steam 浏览加速）。SteamID：${w.authorSteamId}`;
   }
   return "Steam 没有返回作者信息";
 }

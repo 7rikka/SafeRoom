@@ -2,9 +2,9 @@
 
 use super::prelude::*;
 
-/// 旧版「下载 MOD 本身是否走 HTTP 代理」开关：打开 = 跟随网络出口，关闭 = 直连。
+/// 旧版「下载 MOD 本身是否走 HTTP 代理」开关：打开 = 跟随网络设置，关闭 = 直连。
 ///
-/// 只影响拉文件那一段：解析直链、读物品信息、工坊页始终只看「网络出口」。
+/// 只影响拉文件那一段：解析直链、读物品信息、工坊页始终只看「网络设置」。
 /// 新界面不再直接调它，保留给旧前端 / 深链兼容。
 #[tauri::command]
 pub fn download_proxy_set(
@@ -23,21 +23,21 @@ pub fn download_proxy_set(
     logs::cmd(
         "settings",
         if enabled {
-            "下载出口：跟随网络出口"
+            "下载出口：跟随网络设置"
         } else {
             "下载出口：直连"
         },
     );
-    sync_download_egress_side_effects(&app, &settings, false);
+    sync_download_egress_side_effects(&app, &settings);
     Ok(enabled)
 }
 
-/// 切换下载出口后，CDN 优选池的建/清与排队任务徽标同步。
-fn sync_download_egress_side_effects(app: &AppHandle, settings: &Settings, optimize: bool) {
-    // 优选要先把池子建起来（缓存为空就顺手测一轮），否则线程切过去也没有节点可用；
-    // 离开优选就把池清掉，免得还拿着旧节点
-    if optimize {
-        crate::cdn_ip::pool(settings);
+/// 切换下载出口 / IP 优选后，优选池的建/清与排队任务徽标同步。
+fn sync_download_egress_side_effects(app: &AppHandle, settings: &Settings) {
+    // 需要 IP 优选（或 Steam 浏览加速）时先把池子建起来（缓存为空就顺手测一轮），
+    // 否则线程切过去也没有节点可用；都不需要时才把池清掉。
+    if crate::cdn_ip::pool_needed(settings) {
+        crate::cdn_ip::ensure_pool(settings);
         crate::cdn_ip::start_if_stale(app);
     } else {
         crate::cdn_ip::drop_pool();
@@ -53,13 +53,14 @@ fn sync_download_egress_side_effects(app: &AppHandle, settings: &Settings, optim
     }
 }
 
-/// 下载出口三档：跟随网络出口 / 直连 / IP 优选。
+/// 下载出口四档：跟随网络设置 / 直连 / 代理 / IP 优选。
 ///
 /// 下载文件（`cdn.steamusercontent.com`）走哪条路，只作用于拉 MOD 文件这一段；
-/// 解析直链、工坊页、列表、更新仍然只看全局「网络出口」。三档一次只有一个成立：
-/// - `follow`：跟随网络出口（HTTP 代理 → 同一代理，本地加速 → 本地加速，无代理 → 直连）
-/// - `direct`：直连，不走代理也不用本地加速
-/// - `cdn`：IP 优选，直连并把 CDN 域名钉到测速最快的节点（会绕过本地加速）
+/// 解析直链、工坊页、列表、更新仍然只看全局「网络设置」。四档一次只有一个成立：
+/// - `follow`：跟随网络设置（Steam 浏览加速运行中 → 加速，否则 HTTP 代理 → 同一代理，否则直连）
+/// - `direct`：直连，不走代理也不用 Steam 浏览加速
+/// - `proxy`：固定走「网络设置」里保存的 HTTP 代理地址（不经过 Steam 浏览加速）
+/// - `cdn`：IP 优选，直连并把 CDN 域名钉到测速最快的节点（自动打开 IP 优选开关）
 ///
 /// 正在下载的任务也会换：下载线程每取一块前看一眼全局出口（见 `egress` 模块），
 /// 变了就重建连接，不用整轮重来，也不用用户手动暂停再开始。
@@ -70,15 +71,11 @@ pub fn download_egress_set(
     mode: String,
 ) -> AppResult<String> {
     let mode = mode.trim().to_ascii_lowercase();
-    // 兼容旧值："proxy" 是以前「下载走代理」那档，现在对应跟随网络出口
-    let canonical = if mode == "proxy" {
-        DOWNLOAD_EGRESS_FOLLOW
-    } else {
-        mode.as_str()
-    };
+    let canonical = mode.as_str();
     if ![
         DOWNLOAD_EGRESS_FOLLOW,
         DOWNLOAD_EGRESS_DIRECT,
+        DOWNLOAD_EGRESS_PROXY,
         DOWNLOAD_EGRESS_CDN,
     ]
     .contains(&canonical)
@@ -88,48 +85,73 @@ pub fn download_egress_set(
     let settings = state.mutate_settings(|s| {
         s.set_download_egress(canonical);
     })?;
-    let optimize = canonical == DOWNLOAD_EGRESS_CDN;
     logs::cmd(
         "settings",
         match canonical {
-            DOWNLOAD_EGRESS_FOLLOW => "下载出口：跟随网络出口",
-            DOWNLOAD_EGRESS_CDN => "下载出口：IP 优选",
-            _ => "下载出口：直连",
+            DOWNLOAD_EGRESS_FOLLOW => "下载出口：跟随网络设置",
+            DOWNLOAD_EGRESS_DIRECT => "下载出口：直连",
+            DOWNLOAD_EGRESS_PROXY => "下载出口：代理",
+            _ => "下载出口：IP 优选",
         },
     );
-    sync_download_egress_side_effects(&app, &settings, optimize);
+    sync_download_egress_side_effects(&app, &settings);
     Ok(canonical.to_string())
 }
 
 // ---------------------------------------------------------------------------
-// CDN 节点优选
+// IP 优选 / CDN 节点优选
 // ---------------------------------------------------------------------------
 
-/// 旧版「打开 / 关闭 CDN 节点优选」开关：打开 = 下载出口切到 IP 优选，
-/// 关闭 = 回到跟随网络出口。新界面走 `download_egress_set`，这里保留兼容。
+/// 开启 / 关闭 IP 优选（独立开关）。
+///
+/// - 开启：打开开关并自动建池；缓存为空 / 过期时启动一轮测速。
+/// - 关闭：关掉开关并清空节点池；依赖它的 Steam 浏览加速一并关闭，
+///   下载出口若是「IP 优选」则切回「跟随网络设置」。
+///
+/// 返回整份新设置，界面一次同步 ipOptimize / steamAccel / downloadEgress 等字段。
 #[tauri::command]
-pub fn cdn_optimize_set(
+pub async fn ip_optimize_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<Settings> {
+    if enabled {
+        state.mutate_settings(|s| s.ip_optimize = true)?;
+        logs::info("settings", "IP 优选已开启");
+        let settings = state.settings()?;
+        crate::cdn_ip::ensure_pool(&settings);
+        crate::cdn_ip::start_if_stale(&app);
+        return Ok(settings);
+    }
+
+    let previous = state.settings()?;
+    let was_accel = previous.steam_accel;
+    let settings = state.mutate_settings(|s| {
+        s.ip_optimize = false;
+        // 依赖 IP 优选的出口 / 加速不能留在「开着却没有节点」的状态
+        if s.effective_download_egress() == DOWNLOAD_EGRESS_CDN {
+            s.set_download_egress(DOWNLOAD_EGRESS_FOLLOW);
+        }
+        s.steam_accel = false;
+    })?;
+    if was_accel {
+        let _ = crate::accel::stop(&state).await;
+    }
+    crate::cdn_ip::drop_pool();
+    logs::info("settings", "IP 优选已关闭");
+    // mutate 返回的快照可能早于 stop() 内部的 egress::sync，重新取一份最新的
+    state.settings().or(Ok(settings))
+}
+
+/// 旧版「打开 / 关闭 CDN 节点优选」开关：保留给旧前端 / 深链兼容，
+/// 等价于开启 / 关闭独立的 IP 优选开关。
+#[tauri::command]
+pub async fn cdn_optimize_set(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
 ) -> AppResult<bool> {
-    let target = if enabled {
-        DOWNLOAD_EGRESS_CDN
-    } else {
-        DOWNLOAD_EGRESS_FOLLOW
-    };
-    let settings = state.mutate_settings(|s| {
-        s.set_download_egress(target);
-    })?;
-    logs::cmd(
-        "settings",
-        if enabled {
-            "下载出口：IP 优选"
-        } else {
-            "下载出口：跟随网络出口"
-        },
-    );
-    sync_download_egress_side_effects(&app, &settings, enabled);
+    ip_optimize_set(app, state, enabled).await?;
     Ok(enabled)
 }
 
@@ -165,9 +187,12 @@ pub fn cdn_custom_ip_set(
 ) -> AppResult<Option<String>> {
     let value = ip.as_deref().and_then(crate::cdn_ip::normalize_ip);
     let saved = value.clone();
-    state.mutate_settings(move |s| s.download_cdn_ip = saved)?;
-    // 换节点就得重建池：旧池还钉在原来的 IP 上
+    let next = state.mutate_settings(move |s| s.download_cdn_ip = saved)?;
+    // 换节点就得重建池：旧池还钉在原来的 IP 上；Steam 浏览加速 / IP 优选还开着就按新值重建
     crate::cdn_ip::drop_pool();
+    if crate::cdn_ip::pool_needed(&next) {
+        crate::cdn_ip::ensure_pool(&next);
+    }
     logs::cmd(
         "settings",
         match &value {
@@ -375,10 +400,11 @@ pub async fn steam_key_verify(
         .map_err(|e| AppError::other(format!("验证任务异常: {e}")))?
 }
 
-/// 保存 HTTP 代理地址（空字符串表示清空并退回无代理）。
+/// 保存全局 HTTP 代理地址（空字符串表示清空并退回无代理）。
 ///
-/// 非空保存会同时把网络出口切到「HTTP 代理」并停掉正在跑的本地加速；
-/// 清空则回到「无代理」。
+/// 非空保存会把全局代理切到「HTTP 代理」；清空则回到「无代理」。
+/// 全局代理与 Steam 浏览加速相互独立：这里不再停掉正在运行的 Steam 浏览加速，
+/// 新地址会同步给加速代理作为非 Steam 隧道与兜底上游。
 #[tauri::command]
 pub async fn proxy_set(
     state: State<'_, AppState>,
@@ -386,15 +412,13 @@ pub async fn proxy_set(
 ) -> AppResult<Option<String>> {
     let trimmed = proxy.trim().to_string();
     if trimmed.is_empty() {
-        if crate::accel::is_running() {
-            crate::accel::stop(&state).await?;
-        }
         state.mutate_settings(|s| {
             s.proxy = None;
             if s.effective_proxy_mode() == PROXY_MODE_HTTP {
                 s.proxy_mode = PROXY_MODE_NONE.to_string();
             }
         })?;
+        logs::cmd("settings", "全局代理：无代理（直连）");
         return Ok(None);
     }
     // 粘进来的地址可能自带 `user:pass@`：拆成两个字段，地址只留 host。
@@ -404,9 +428,6 @@ pub async fn proxy_set(
     if let Some((user, pass)) = creds.as_ref() {
         workshop::check_proxy_auth(&clean, Some(user), Some(pass))?;
     }
-    if crate::accel::is_running() {
-        crate::accel::stop(&state).await?;
-    }
     state.mutate_settings(|s| {
         s.proxy = Some(clean.clone());
         s.proxy_mode = PROXY_MODE_HTTP.to_string();
@@ -415,54 +436,96 @@ pub async fn proxy_set(
             s.proxy_password = Some(pass.clone());
         }
     })?;
+    logs::cmd("settings", "全局代理：HTTP 代理");
     Ok(Some(clean))
 }
 
-/// 切换网络出口三选一：`none` 无代理 / `http` HTTP 代理 / `accel` 本地加速。
+/// 切换全局代理：`none` 无代理 / `http` HTTP 代理。
 ///
-/// - `accel`：写入模式并立刻拉起本机加速代理，起不来就回滚模式、把错误抛给界面；
-/// - `none` / `http`：先停掉本地加速代理再写模式；
-/// - `http` 需要已经保存过代理地址，没填就报错让界面先把地址填好。
+/// 全局代理是兜底方案：非 Steam 请求走它；Steam 相关请求在 Steam 浏览加速不可用时
+/// 也回退到它。与 Steam 浏览加速互不影响，不会停掉正在运行的 Steam 浏览加速。
+/// `http` 需要已经保存过代理地址，没填就报错让界面先把地址填好。
 ///
-/// 返回整份新设置，界面一次同步 proxyMode / proxy 等字段。
+/// 旧值 `accel` 保留兼容：等价于开启 Steam 浏览加速（全局代理保持不变）。
+/// 返回整份新设置，界面一次同步 proxyMode / proxy / steamAccel 等字段。
 #[tauri::command]
-pub async fn proxy_mode_set(state: State<'_, AppState>, mode: String) -> AppResult<Settings> {
+pub async fn proxy_mode_set(app: AppHandle, state: State<'_, AppState>, mode: String) -> AppResult<Settings> {
     let wanted = match mode.trim().to_ascii_lowercase().as_str() {
         PROXY_MODE_NONE => PROXY_MODE_NONE,
         PROXY_MODE_HTTP => PROXY_MODE_HTTP,
         PROXY_MODE_ACCEL => PROXY_MODE_ACCEL,
-        _ => return Err(AppError::other("未知的网络出口模式")),
+        _ => return Err(AppError::other("未知的全局代理模式")),
     };
+    if wanted == PROXY_MODE_ACCEL {
+        return steam_accel_set(app, state, true).await;
+    }
     let current = state.settings()?;
     if wanted == PROXY_MODE_HTTP
         && current.proxy.as_deref().map(str::trim).unwrap_or("").is_empty()
     {
         return Err(AppError::other("请先填写 HTTP 代理地址"));
     }
-    if wanted == PROXY_MODE_ACCEL {
-        state.mutate_settings(|s| s.proxy_mode = PROXY_MODE_ACCEL.to_string())?;
+    state.mutate_settings(|s| s.proxy_mode = wanted.to_string())?;
+    logs::info(
+        "settings",
+        if wanted == PROXY_MODE_HTTP {
+            "全局代理切换为 HTTP 代理"
+        } else {
+            "全局代理切换为无代理（直连）"
+        },
+    );
+    state.settings()
+}
+
+/// 开启 / 关闭 Steam 浏览加速（原「本地加速」）。
+///
+/// - 开启：先写配置再拉起本机加速代理（起不来就回滚开关、把错误抛给界面）；
+///   成功后自动拉取可用优选 IP（复用 CDN 优选的测速缓存，过期或为空才重测）。
+/// - 关闭：先关开关再停掉本机加速代理；下载出口不是「IP 优选」时顺手清掉优选池。
+///
+/// 返回整份新设置，界面一次同步 steamAccel 等字段。
+#[tauri::command]
+pub async fn steam_accel_set(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> AppResult<Settings> {
+    if enabled {
+        let previous = state.settings()?;
+        // 启用 Steam 浏览加速时自动打开 IP 优选，加速代理的上游直接从节点池取 IP
+        state.mutate_settings(|s| {
+            s.steam_accel = true;
+            s.ip_optimize = true;
+        })?;
         if let Err(err) = crate::accel::start(&state).await {
-            // 起不来就回滚，别让界面显示「本地加速」实际却是直连
-            let previous = current.effective_proxy_mode().to_string();
-            let _ = state.mutate_settings(|s| s.proxy_mode = previous);
+            // 起不来就回滚，别让界面显示「已启用」实际却不可用
+            if !previous.steam_accel && !previous.ip_optimize {
+                let _ = state.mutate_settings(|s| {
+                    s.steam_accel = false;
+                    s.ip_optimize = false;
+                });
+            } else if !previous.steam_accel {
+                let _ = state.mutate_settings(|s| s.steam_accel = false);
+            }
             return Err(err);
         }
-        logs::info("settings", "网络出口切换为本地加速");
+        logs::info("settings", "Steam 浏览加速已开启（自动启用 IP 优选）");
+        let settings = state.settings()?;
+        // 自动从 IP 优选获取 IP：先按现有缓存建池，缓存为空 / 过期再触发一轮测速
+        crate::cdn_ip::ensure_pool(&settings);
+        crate::cdn_ip::start_if_stale(&app);
+        state.settings()
     } else {
-        if crate::accel::is_running() {
-            crate::accel::stop(&state).await?;
+        state.mutate_settings(|s| s.steam_accel = false)?;
+        crate::accel::stop(&state).await?;
+        logs::info("settings", "Steam 浏览加速已关闭");
+        let settings = state.settings()?;
+        // IP 优选是独立开关：只有它和下载出口都不需要节点池时才清池
+        if !crate::cdn_ip::pool_needed(&settings) {
+            crate::cdn_ip::drop_pool();
         }
-        state.mutate_settings(|s| s.proxy_mode = wanted.to_string())?;
-        logs::info(
-            "settings",
-            if wanted == PROXY_MODE_HTTP {
-                "网络出口切换为 HTTP 代理"
-            } else {
-                "网络出口切换为无代理（直连）"
-            },
-        );
+        Ok(settings)
     }
-    state.settings()
 }
 
 /// 保存代理的 HTTP Basic 账号密码（用户名留空表示不需要认证）。

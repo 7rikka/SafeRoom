@@ -463,7 +463,7 @@ fn agent_timed(proxy: Option<&str>, total: Duration) -> AppResult<ureq::Agent> {
     agent_timed_inner(proxy, total, true)
 }
 
-/// 不经本地加速的直通 agent：给本地加速代理自己解析上游（DoH）用，避免绕回本机代理。
+/// 不经 Steam 浏览加速的直通 agent：给 Steam 浏览加速代理自己解析上游（DoH）用，避免绕回本机代理。
 pub(crate) fn direct_http_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     agent_timed_inner(proxy, Duration::from_secs(15), false)
 }
@@ -474,12 +474,13 @@ fn agent_timed_inner(proxy: Option<&str>, total: Duration, use_accel: bool) -> A
         .timeout_global(Some(total))
         .user_agent(USER_AGENT);
 
-    // 本地加速开启：本程序的请求统一交给本机加速代理，并信任它出示的本地证书。
-    // 上游出口（设置里的网络代理或直连）由加速代理自己处理，这里不再直连设置里的代理。
+    // Steam 浏览加速开启：本程序的 Steam 相关请求优先交给本机加速代理，并信任它出示的
+    // 本地证书；全局 HTTP 代理由加速代理自己作为兜底上游处理（白名单外域名也经它隧道）。
+    // 加速没在运行（没开 / 启动失败）时继续往下走：全局代理 → 直连。
     if use_accel {
         if let Some(a) = crate::accel::ureq_accel() {
             let parsed = ureq::Proxy::new(&a.proxy_url)
-                .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
+                .map_err(|e| AppError::Proxy(format!("Steam 浏览加速代理地址无效（{}）：{e}", a.proxy_url)))?;
             builder = builder.tls_config(a.tls).proxy(Some(parsed));
             return Ok(ureq::Agent::new_with_config(builder.build()));
         }
@@ -501,7 +502,7 @@ fn agent_timed_inner(proxy: Option<&str>, total: Duration, use_accel: bool) -> A
 
 /// 给别的模块复用的一次性 HTTPS 请求（图片大小探测 / 保存 / 代抓外链图）。
 ///
-/// `proxy` 传「设置 → 网络出口」里 HTTP 代理模式保存的地址；`None` 就是直连（本地加速在 agent 内部优先接管）。
+/// `proxy` 传「设置 → 网络设置」里全局 HTTP 代理保存的地址；`None` 就是直连（Steam 浏览加速在 agent 内部优先接管）。
 /// 图片链路和 Steam 接口保持一致，用户在设置里填的代理要真的生效。
 pub fn http_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     agent(proxy)
@@ -509,9 +510,9 @@ pub fn http_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
 
 /// 解析一个手填代理地址：空 = 直连（`None`），填了就得是合法的 HTTP 代理地址。
 ///
-/// 不再回退 Windows 系统代理：设置页的网络出口是明确的三选一（无代理 / HTTP
-/// 代理 / 本地加速），选了「无代理」就真的直连，系统里残留的代理开关不参与。
-/// 需要代理的用户在设置里自己填或选本地加速。
+/// 不再回退 Windows 系统代理：设置页的「网络设置」里全局代理是明确的两档（无代理 /
+/// HTTP 代理），另有独立的 Steam 浏览加速开关；选了「无代理」就真的直连，系统里残留的代理开关不参与。
+/// 需要代理的用户在设置里自己填，或开启 Steam 浏览加速。
 pub fn resolve_proxy(explicit: Option<&str>) -> AppResult<Option<String>> {
     let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -790,7 +791,7 @@ pub(crate) fn steam_http_error(err: ureq::Error, key: &str, op: &str) -> AppErro
             AppError::other(format!("{op}：Steam 返回 HTTP {code}，稍后再试"))
         }
         other => AppError::other(format!(
-            "{op}：{}，若本机直连不通请到「设置 → 网络代理」配置代理",
+            "{op}：{}，若本机直连不通请到「设置 → 网络设置」配置代理",
             transport_hint(&other)
         )),
     }
@@ -834,7 +835,7 @@ fn net_hint(e: impl std::fmt::Display) -> String {
     // 结论和该做什么放前面，原始错误放括号里
     format!(
         "无法连接 Steam 接口。如果本机需要代理才能访问 Steam，\
-         请到「设置 → 网络代理」里填写代理地址后重试。（{}）",
+         请到「设置 → 网络设置」里填写代理地址后重试。（{}）",
         clean_detail(e)
     )
 }
@@ -1240,17 +1241,26 @@ fn rate_limited_message() -> String {
 
 /// 拉取工坊物品详情。
 pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<WorkshopItem> {
-    let proxy_desc = match resolve_proxy(settings.proxy_url().as_deref()) {
-        Ok(Some(url)) => format!("HTTP 代理 {}", crate::workshop::mask_proxy(&url)),
-        Ok(None) if settings.effective_proxy_mode() == crate::settings::PROXY_MODE_ACCEL => {
-            if crate::accel::is_running() {
-                "本地加速".to_string()
-            } else {
-                "本地加速（未运行，直连）".to_string()
-            }
-        }
-        Ok(None) => "直连".to_string(),
-        Err(e) => format!("配置有误：{e}"),
+    // 路由优先级：Steam 浏览加速开启且运行中 → 全局 HTTP 代理（兜底）→ 直连
+    let proxy_desc = match (settings.steam_accel, crate::accel::is_running()) {
+        (true, true) => match settings.proxy_url() {
+            Some(url) => format!(
+                "Steam 浏览加速（不可用时回退 HTTP 代理 {}）",
+                crate::workshop::mask_proxy(&url)
+            ),
+            None => "Steam 浏览加速".to_string(),
+        },
+        (true, false) => match settings.proxy_url() {
+            Some(url) => format!(
+                "Steam 浏览加速未运行（回退 HTTP 代理 {}）",
+                crate::workshop::mask_proxy(&url)
+            ),
+            None => "Steam 浏览加速未运行（回退直连）".to_string(),
+        },
+        (false, _) => match settings.proxy_url() {
+            Some(url) => format!("HTTP 代理 {}", crate::workshop::mask_proxy(&url)),
+            None => "直连".to_string(),
+        },
     };
     crate::logs::net("workshop", format!("代理：{proxy_desc}"));
     crate::logs::net("workshop", format!("解析物品 id={id}"));
@@ -1293,7 +1303,7 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
             "workshop",
             format!(
                 "没抓到作者昵称（{author_steam_id}），界面显示 SteamID。\
-                 常见原因：steamcommunity.com 被墙，或页面结构变了——可在「设置 → 网络代理」检查代理"
+                 常见原因：steamcommunity.com 被墙，或页面结构变了——可在「设置 → 网络设置」检查全局代理 / Steam 浏览加速"
             ),
         ),
     }
@@ -2796,14 +2806,14 @@ fn scrape_page(id: &str, token: &str, proxy: Option<&str>) -> Option<PageScrape>
             }
             crate::logs::warn(
                 "workshop",
-                format!("工坊页面请求失败：http status: {code}（可在「设置 → 网络代理」检查代理）"),
+                format!("工坊页面请求失败：http status: {code}（可在「设置 → 网络设置」检查代理）"),
             );
             return None;
         }
         Err(e) => {
             crate::logs::warn(
                 "workshop",
-                format!("工坊页面请求失败：{e}（可在「设置 → 网络代理」检查代理）"),
+                format!("工坊页面请求失败：{e}（可在「设置 → 网络设置」检查代理）"),
             );
             return None;
         }
@@ -3447,13 +3457,13 @@ fn download_agent(proxy: Option<&str>) -> AppResult<ureq::Agent> {
     download_agent_at(proxy, None)
 }
 
-/// 当前出口是否允许下载数据面套本地加速代理：只看全局快照（`egress`），
+/// 当前出口是否允许下载数据面套 Steam 浏览加速代理：只看全局快照（`egress`），
 /// 出口被选成「直连」或「IP 优选」时必须返回 `false`，否则钉 IP / 直连会失效。
 fn data_accel_allowed() -> bool {
     crate::egress::get().map(|e| e.accel).unwrap_or(true)
 }
 
-/// 旧入口：允许本地加速接管（给封面抓取、测试等不需要区分下载出口的调用用）。
+/// 旧入口：允许 Steam 浏览加速接管（给封面抓取、测试等不需要区分下载出口的调用用）。
 fn download_agent_at(
     proxy: Option<&str>,
     target: Option<&crate::cdn_ip::CdnTarget>,
@@ -3468,7 +3478,7 @@ fn download_agent_at(
 /// netloc 是代理主机，钉 CDN 的 IP 根本轮不到。
 ///
 /// `allow_accel` 由调用方按当前下载出口决定：`direct` / `cdn` 两档要能真正绕开
-/// 本地加速代理（否则 `cdn` 的钉 IP 会被代理截走）；`follow` 且加速在运行时才套。
+/// Steam 浏览加速代理（否则 `cdn` 的钉 IP 会被代理截走）；`follow` 且加速在运行时才套。
 pub(crate) fn download_agent_for(
     proxy: Option<&str>,
     target: Option<&crate::cdn_ip::CdnTarget>,
@@ -3493,7 +3503,7 @@ pub(crate) fn download_agent_for(
         .user_agent(USER_AGENT);
     if let Some(a) = accel {
         let parsed = ureq::Proxy::new(&a.proxy_url)
-            .map_err(|e| AppError::Proxy(format!("本地加速代理地址无效（{}）：{e}", a.proxy_url)))?;
+            .map_err(|e| AppError::Proxy(format!("Steam 浏览加速代理地址无效（{}）：{e}", a.proxy_url)))?;
         builder = builder.tls_config(a.tls).proxy(Some(parsed));
     } else if let Some(url) = proxy {
         let parsed = ureq::Proxy::new(url)
@@ -3517,19 +3527,35 @@ pub(crate) fn download_agent_for(
     }
 }
 
-/// CDN 下载实际使用的代理地址；`None` 表示不走 HTTP 代理。
-///
-/// 只有下载出口为「跟随网络出口」且全局是 HTTP 代理模式、代理有效时才返回地址；
-/// 「直连」「IP 优选」两档明确不套代理。本地加速不在这个函数里体现（由
-/// [`download_agent_for`] 的 `allow_accel` 决定）。
-pub fn download_proxy(settings: &Settings) -> Option<String> {
-    if settings.effective_download_egress() != crate::settings::DOWNLOAD_EGRESS_FOLLOW {
-        return None;
-    }
+/// 当前生效的全局 HTTP 代理（仅当全局代理选了「HTTP 代理」且地址有效）。
+pub fn global_proxy(settings: &Settings) -> Option<String> {
     // 解析失败当作直连：真正的错误会在解析直链那一步以更清楚的文案报出来
     resolve_proxy(settings.proxy_url().as_deref())
         .ok()
         .flatten()
+}
+
+/// 已保存的 HTTP 代理地址（不看全局代理当前是无代理还是 HTTP 代理）。
+pub fn saved_proxy(settings: &Settings) -> Option<String> {
+    resolve_proxy(settings.saved_proxy_url().as_deref())
+        .ok()
+        .flatten()
+}
+
+/// CDN 下载实际使用的代理地址；`None` 表示不走 HTTP 代理。
+///
+/// - 下载出口「跟随网络设置」：只有全局代理是 HTTP 代理时才返回地址；
+/// - 下载出口「代理」：固定使用已保存的 HTTP 代理地址（即使全局代理选了无代理）；
+/// - 「直连」「IP 优选」两档明确不套代理。
+///
+/// Steam 浏览加速优先于全局代理，由 [`egress`] 与 [`download_agent_for`] 的
+/// `allow_accel` 决定（加速在运行时不会用到这里返回的地址）。
+pub fn download_proxy(settings: &Settings) -> Option<String> {
+    match settings.effective_download_egress() {
+        crate::settings::DOWNLOAD_EGRESS_FOLLOW => global_proxy(settings),
+        crate::settings::DOWNLOAD_EGRESS_PROXY => saved_proxy(settings),
+        _ => None,
+    }
 }
 
 /// 进度快照里的出口：按「此刻」读，而不是下载开始时定死。
@@ -5625,7 +5651,7 @@ pub fn download(
             "下载链路：{}{}",
             match egress_now.proxy.as_deref() {
                 Some(p) => format!("经代理 {}", mask_proxy(p)),
-                None if egress_now.accel => "本地加速（跟随网络出口）".to_string(),
+                None if egress_now.accel => "Steam 浏览加速（跟随网络设置）".to_string(),
                 None if egress_now.cdn => "IP 优选（直连并钉最快节点）".to_string(),
                 None => "直连（不走代理）".to_string(),
             },
@@ -6338,6 +6364,7 @@ mod tests {
         // 于是整轮都报 false，界面只能写「直连」。
         let mut settings = crate::settings::Settings {
             download_egress: crate::settings::DOWNLOAD_EGRESS_CDN.to_string(),
+            ip_optimize: true,
             ..Default::default()
         };
         crate::egress::sync(&settings);
@@ -7473,6 +7500,7 @@ mod tests {
         // 所以这里必须显式把出口配成优选，否则根本没机会换节点。
         let settings = Settings {
             download_egress: crate::settings::DOWNLOAD_EGRESS_CDN.to_string(),
+            ip_optimize: true,
             ..Default::default()
         };
         crate::egress::sync(&settings);
