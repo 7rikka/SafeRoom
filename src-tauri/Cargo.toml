@@ -83,6 +83,10 @@ sevenz-rust = { version = "0.6", features = ["compress"] }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
+# 内存优化：窗口最小化 / 收进托盘时通过 ICoreWebView2_19::SetMemoryUsageTargetLevel
+# 把 WebView 调到低内存档位。版本必须和 wry 0.58 用的那份（0.39）一致，
+# 否则 ICoreWebView2Controller 会在两个 crate 之间变成不同类型。
+webview2-com = "0.39"
 # 版本必须跟着 tauri 走（2.13 用 0.62）：HWND/HWND 这类句柄是和 tao/wry 交界处
 # 直接传的类型，自己升到 0.101 会在 `ShowWindow(hwnd)` 这种地方变成两个 crate 的
 # HWND 不相等（E0308），而且依赖树里会同时躺着两份 windows。

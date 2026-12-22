@@ -27,6 +27,7 @@ mod library_migrate;
 mod library_toggle;
 mod lists;
 mod logs;
+mod memory;
 mod mods_meta;
 mod msg;
 mod model_refs;
@@ -524,8 +525,11 @@ pub fn run_with(initial: Option<String>) {
                 // 拖动 / 缩放只更新内存里的那一份，真正关窗（进托盘或退出）才落盘：
                 // 一秒几十次 Moved，每次都写 settings.json 太浪费。
                 match event {
-                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    tauri::WindowEvent::Moved(_) => window_state::observe(window),
+                    tauri::WindowEvent::Resized(_) => {
                         window_state::observe(window);
+                        // 最小化 / 还原：藏起来时把 WebView2 降到低内存档位并回收工作集
+                        memory::sync_minimized(window);
                     }
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed => {
                         window_state::save(window.app_handle());

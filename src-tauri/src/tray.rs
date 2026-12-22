@@ -298,6 +298,8 @@ pub fn reveal<R: Runtime>(app: &AppHandle<R>) {
     let _ = window.show();
     let _ = window.unminimize();
     let _ = window.set_focus();
+    // 回到前台：把 WebView2 从低内存档位调回正常
+    crate::memory::on_window_shown(app);
 }
 
 /// 真正退出：先立旗子，再让窗口走一次正常的关闭流程。
@@ -359,6 +361,8 @@ pub fn on_main_close<R: Runtime>(app: &AppHandle<R>) {
     if close_to_tray(app) {
         if let Some(win) = app.get_webview_window(MAIN) {
             let _ = win.hide();
+            // 收进托盘后界面看不见了：让 WebView2 进低内存档位并回收工作集
+            crate::memory::on_window_hidden(app);
         }
         crate::logs::info("tray", "主窗口已收进托盘（程序仍在运行）");
         return;

@@ -25,7 +25,7 @@
         "dragDropEnabled": true,
         "decorations": false,
         "shadow": true,
-        "additionalBrowserArgs": "--no-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
+        "additionalBrowserArgs": "--no-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --disable-sync --disable-default-apps --disable-extensions --disable-breakpad --disable-domain-reliability --no-first-run"
       }
     ],
     "security": {

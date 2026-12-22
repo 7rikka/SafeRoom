@@ -3053,6 +3053,7 @@ dependencies = [
  "ureq",
  "webpki-root-certs",
  "webpki-roots",
+ "webview2-com",
  "windows",
  "winreg",
  "zip",

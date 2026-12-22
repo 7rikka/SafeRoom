@@ -48,10 +48,10 @@ mod win {
         PDH_MORE_DATA,
     };
     use windows::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA, PROCESS_VM_READ,
     };
 
     const SAMPLE_MS: u64 = 200;
@@ -124,6 +124,27 @@ mod win {
             cursor += 1;
         }
         tree
+    }
+
+    /// 回收进程树内所有进程的工作集：把闲置的物理页交还给系统。
+    ///
+    /// 只换出、不改变提交内存；恢复窗口时用到的页会按需重新调进来。
+    /// 窗口最小化 / 收进托盘后由 `crate::memory` 调用，返回成功回收的进程数。
+    pub fn trim_working_set() -> u32 {
+        let mut trimmed = 0u32;
+        for (pid, _) in process_tree() {
+            unsafe {
+                if let Ok(handle) =
+                    OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, false, pid)
+                {
+                    if EmptyWorkingSet(handle).is_ok() {
+                        trimmed += 1;
+                    }
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+        trimmed
     }
 
     /// 打开进程树内所有可访问的进程句柄；失败（无权限 / 已退出）的跳过。
@@ -335,6 +356,10 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
+    pub fn trim_working_set() -> u32 {
+        0
+    }
+
     pub fn snapshot() -> super::PerfSnapshot {
         super::PerfSnapshot {
             cpu_pct: 0.0,
@@ -355,6 +380,12 @@ mod win {
 #[tauri::command]
 pub fn perf_snapshot() -> AppResult<PerfSnapshot> {
     Ok(win::snapshot())
+}
+
+/// 回收本程序进程树（SafeRoom + WebView2 子进程）的工作集，供 `crate::memory` 在
+/// 窗口最小化 / 收进托盘后调用。
+pub(crate) fn trim_working_set() -> u32 {
+    win::trim_working_set()
 }
 
 #[cfg(test)]
