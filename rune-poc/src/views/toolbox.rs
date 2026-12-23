@@ -3966,12 +3966,32 @@ fn fmt_dur(sec: f32) -> String {
     if !(sec > 0.0) {
         return "—".to_owned();
     }
+    if sec < 1.0 {
+        return format!("{} ms", (sec * 1000.0).round() as u32);
+    }
     if sec < 60.0 {
         format!("{sec:.2} s")
     } else {
         let m = (sec / 60.0).floor() as u32;
         let s = sec - m as f32 * 60.0;
-        format!("{m}:{s:05.2}")
+        format!("{m} 分 {s:.1} 秒")
+    }
+}
+
+fn fmt_total_dur(sec: f32) -> String {
+    if !(sec > 0.0) {
+        return "—".to_owned();
+    }
+    let total = sec.round() as u32;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h} 小时 {m} 分")
+    } else if m > 0 {
+        format!("{m} 分 {s} 秒")
+    } else {
+        format!("{s} 秒")
     }
 }
 
@@ -3984,8 +4004,9 @@ fn sc_filtered(a: &crate::soundcache::Analysis, kw: &str, filter: usize) -> Vec<
         }
         let ok = match filter {
             1 => e.has_extra,
-            2 => !e.is_mp3 && e.format_label.starts_with("PCM"),
-            3 => e.is_mp3,
+            2 => !e.has_extra,
+            3 => !e.is_mp3 && e.format_label.starts_with("PCM"),
+            4 => e.is_mp3,
             _ => true,
         };
         if ok {
@@ -4097,13 +4118,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                 )
                 .child(seg),
         )
-        .child(match (&s.sc_overview, &s.sc_analysis) {
-            (Some(a), _) | (_, Some(a)) => crate::theme::neutral_chip(
-                &format!("{} 条缓存记录", a.entry_count),
-                k,
-            ),
-            _ => crate::theme::neutral_chip("未读取缓存", k),
-        });
+        .child(row());
 
     // ---- 共用来源行 ----
     let has_dir = !s.sc_dir.text.trim().is_empty();
@@ -4667,27 +4682,11 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
             (a.extra_count.to_string(), "带口型"),
             (a.total_phonemes.to_string(), "音素记录"),
             (fmt_size(a.cache_size), "缓存大小"),
-            (fmt_dur(a.total_duration), "PCM 总时长"),
+            (fmt_total_dur(a.total_duration), "PCM 总时长"),
         ] {
             stats = stats.child(sc_stat(k, &v, l));
         }
         card = card.child(stats);
-
-        // 格式分布
-        if !a.formats.is_empty() {
-            let mut fr = row().w_full().center_y().gap(6.0).flex_wrap().child(
-                text("格式分布".to_owned())
-                    .font(TextStyle::new(10.5, 500.0))
-                    .color(c.text_faint),
-            );
-            for f in &a.formats {
-                fr = fr.child(crate::theme::neutral_chip(
-                    &format!("{} × {}", f.label, f.count),
-                    k,
-                ));
-            }
-            card = card.child(fr);
-        }
 
         // 筛选
         let kw = s.sc_keyword.text.clone();
@@ -4699,12 +4698,14 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
             .count();
         let cnt_mp3 = all_idx.iter().filter(|&&i| a.entries[i].is_mp3).count();
 
+        let cnt_noextra = all_idx.len().saturating_sub(cnt_extra);
         let mut chips = row().gap(6.0).center_y().flex_wrap();
         for (fi, label, cnt) in [
             (0usize, "全部", all_idx.len()),
             (1, "带口型", cnt_extra),
-            (2, "WAV", cnt_wav),
-            (3, "MP3", cnt_mp3),
+            (2, "无口型", cnt_noextra),
+            (3, "WAV", cnt_wav),
+            (4, "MP3", cnt_mp3),
         ] {
             let active = s.sc_filter == fi;
             chips = chips.child(
@@ -4752,20 +4753,27 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
         let filters = row()
             .w_full()
             .center_y()
+            .justify_between()
             .gap(8.0)
             .flex_wrap()
             .child(
-                TextInput::new(&s.sc_keyword)
-                    .placeholder("按路径筛选，如 voice / ambient / .mp3")
-                    .leading_icon(&SEARCH)
-                    .width(Some(300.0))
-                    .clear_button()
-                    .on_edit(|s: &mut App| &mut s.sc_keyword)
-                    .on_change(|s: &mut App, _tx: &mut Tx| s.sc_page = 0)
-                    .build(k)
-                    .key("sc-filter"),
+                row()
+                    .center_y()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(
+                        TextInput::new(&s.sc_keyword)
+                            .placeholder("按路径筛选，如 voice / ambient / .mp3")
+                            .leading_icon(&SEARCH)
+                            .width(Some(300.0))
+                            .clear_button()
+                            .on_edit(|s: &mut App| &mut s.sc_keyword)
+                            .on_change(|s: &mut App, _tx: &mut Tx| s.sc_page = 0)
+                            .build(k)
+                            .key("sc-filter"),
+                    )
+                    .child(chips),
             )
-            .child(chips)
             .child(
                 text(format!("筛选出 {} 条", all_idx.len()))
                     .font(TextStyle::new(11.0, 400.0))

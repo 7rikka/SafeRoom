@@ -2597,6 +2597,8 @@ fn init() -> App {
     if let Ok(v) = std::env::var("SR_FILTER") { app.filter = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_WS_TAB") { app.ws_tab = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_TOOL_TAB") { app.tool_tab = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_SC_VIEW") { app.sc_view = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_SC_DIR") { app.sc_dir = rune::TextEdit::new(&v); app.sc_view = 1; app.sc_analyze(); }
     if let Ok(v) = std::env::var("SR_QUERY") { app.query = rune::TextEdit::new(&v); }
     if let Ok(v) = std::env::var("SR_ORDER") { if v == "1" { app.order_editing = true; app.view = 1; app.sort = 4; } }
     if let Ok(v) = std::env::var("SR_VPK") { app.open_vpk_path(&v); if let Ok(e) = std::env::var("SR_VPK_ENTRY") { crate::views::toolbox::preview_vpk_entry(&mut app, &e); } }
