@@ -398,6 +398,92 @@ pub fn confirm_dialog(s: &App, k: &Kit) -> Option<El> {
     Some(scrim(panel))
 }
 
+/// 文本输入弹窗（对应 `PromptDialog.vue` / `usePrompt.promptText`）
+pub fn prompt_dialog(s: &App, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let p = s.prompt.as_ref()?;
+    let can = p.allow_empty || !p.input.text.trim().is_empty();
+    let mut panel = dialog_panel(k)
+        .key("prompt-dialog")
+        .w(400.0)
+        .px(20.0)
+        .pt(18.0)
+        .pb(16.0)
+        .modal::<App>(true, |s: &mut App| s.prompt_cancel())
+        .child(
+            text(p.title.clone())
+                .font(TextStyle::new(14.5, 600.0))
+                .color(c.text_base)
+                .wrap(),
+        );
+    if !p.message.is_empty() {
+        panel = panel.child(
+            text(p.message.clone())
+                .font(TextStyle::new(12.5, 400.0))
+                .color(c.text_muted)
+                .wrap()
+                .mt(8.0),
+        );
+    }
+    if !p.label.is_empty() {
+        panel = panel.child(
+            text(p.label.clone())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint)
+                .mt(10.0)
+                .mb(5.0),
+        );
+    }
+    panel = panel.child(
+        TextInput::new(&p.input)
+            .placeholder(&p.placeholder)
+            .width(Some(360.0))
+            .clear_button()
+            .on_edit(|s: &mut App| &mut s.prompt.as_mut().unwrap().input)
+            .on_submit(|s: &mut App, _tx: &mut Tx| s.prompt_submit())
+            .build(k)
+            .key("prompt-input"),
+    );
+    let foot = if !can { "名称不能为空" } else { "" };
+    panel = panel.child(
+        row()
+            .w_full()
+            .justify_end()
+            .h(14.0)
+            .mt(5.0)
+            .child(
+                text(foot.to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint),
+            ),
+    );
+    panel = panel.child(
+        row()
+            .w_full()
+            .justify_end()
+            .center_y()
+            .gap(8.0)
+            .mt(10.0)
+            .child(button(
+                k,
+                "取消",
+                None,
+                BtnKind::Normal,
+                true,
+                |s: &mut App, _tx: &mut Tx| s.prompt_cancel(),
+            ))
+            .child(button(
+                k,
+                &p.confirm_text,
+                None,
+                BtnKind::Primary,
+                true,
+                |s: &mut App, _tx: &mut Tx| s.prompt_submit(),
+            )),
+    );
+    Some(scrim(panel))
+}
+
 /// 右下角提示条（对应 `ToastHost.vue`）
 pub fn toast_host(s: &App, k: &Kit) -> Option<El> {
     let _ = k;

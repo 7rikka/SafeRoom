@@ -9,10 +9,10 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
-    CHECK, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST, PACKAGE, PLAY, REFRESH, SEARCH, SHIELD, SWAP,
-    TRASH, UPDATE, X,
+    CHECK, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST, PACKAGE, PENCIL, PLAY, REFRESH, SEARCH,
+    SHIELD, SWAP, TRASH, UPDATE, X,
 };
-use crate::theme::{BtnKind, button, chip, fmt_size, initial_of, neutral_chip};
+use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
 
 fn head(s: &App, k: &Kit) -> El {
@@ -624,9 +624,17 @@ fn detail(s: &App, idx: usize, k: &Kit) -> El {
                 .center_y()
                 .justify_between()
                 .child(
-                    text("MOD 详情")
-                        .font(k.ty.ui_medium)
-                        .color(c.text_base),
+                    row()
+                        .center_y()
+                        .gap(4.0)
+                        .child(
+                            text("MOD 详情")
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base),
+                        )
+                        .child(icon_button(k, &PENCIL, "重命名", move |s: &mut App, _tx| {
+                            s.open_rename_mod(idx)
+                        })),
                 )
                 .child(
                     Button::new("关闭")

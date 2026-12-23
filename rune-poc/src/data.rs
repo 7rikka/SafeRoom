@@ -56,6 +56,7 @@ struct OrderFile {
 pub struct ModItem {
     pub key: String,
     pub title: String,
+    pub custom_title: Option<String>,
     pub author: String,
     pub size: u64,
     pub enabled: bool,
@@ -197,6 +198,95 @@ pub fn forget_enabled_state(lib_root: &Path, files: &[String]) -> Result<(), Str
     std::fs::rename(&tmp, &path).map_err(|e| format!("替换 state.json 失败：{e}"))
 }
 
+/// 库内相对路径解析（拒绝绝对路径与 `..` 之类的越界段）
+pub fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = root.to_path_buf();
+    for seg in rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+            return None;
+        }
+        out.push(seg);
+    }
+    Some(out)
+}
+
+/// 修改某个 MOD 的自定义名称（写进它独占文件夹的 `meta.json` 并同步扫描缓存）。
+/// 返回 `(保存的自定义名, 新的显示标题)`；传 `None` / 空串表示恢复原始名称。
+pub fn set_custom_title(
+    lib_root: &Path,
+    key: &str,
+    title: Option<&str>,
+) -> Result<(Option<String>, String), String> {
+    let vpk = resolve_inside(lib_root, key).ok_or_else(|| "路径不合法".to_owned())?;
+    let dir = vpk
+        .parent()
+        .ok_or_else(|| "找不到 MOD 所在目录".to_owned())?;
+    if dir == lib_root || dir == lib_root.join("workshop") {
+        return Err(
+            "这个 MOD 是散装 vpk，没有自己的 meta.json，改不了名；先把它放进一个文件夹"
+                .to_owned(),
+        );
+    }
+    let value = title
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    let meta_path = dir.join("meta.json");
+    let mut meta: serde_json::Value = std::fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    match &value {
+        Some(v) => meta["customTitle"] = serde_json::json!(v),
+        None => {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.remove("customTitle");
+            }
+        }
+    }
+    let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    let tmp = dir.join("meta.json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("写 meta.json 失败：{e}"))?;
+    if meta_path.exists() {
+        let _ = std::fs::remove_file(&meta_path);
+    }
+    std::fs::rename(&tmp, &meta_path).map_err(|e| format!("替换 meta.json 失败：{e}"))?;
+
+    // 同步扫描缓存里的 customTitle，避免下次读缓存又变回旧标题
+    let mut display = value.clone().unwrap_or_else(|| key.to_owned());
+    let cache_path = lib_root.join(".saferoom").join("scan-cache.json");
+    if let Ok(cache_text) = std::fs::read_to_string(&cache_path) {
+        if let Ok(mut cache) =
+            serde_json::from_str::<serde_json::Value>(cache_text.trim_start_matches('\u{feff}'))
+        {
+            if let Some(entry) = cache
+                .get_mut("entries")
+                .and_then(|e| e.get_mut(key))
+                .and_then(|r| r.get_mut("entry"))
+            {
+                match &value {
+                    Some(v) => entry["customTitle"] = serde_json::json!(v),
+                    None => {
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.remove("customTitle");
+                        }
+                    }
+                }
+                display = non_empty(entry.get("customTitle").and_then(|v| v.as_str()))
+                    .or_else(|| non_empty(entry.get("cnTitle").and_then(|v| v.as_str())))
+                    .or_else(|| non_empty(entry.get("workshopTitle").and_then(|v| v.as_str())))
+                    .or_else(|| non_empty(entry.get("title").and_then(|v| v.as_str())))
+                    .unwrap_or(key)
+                    .to_owned();
+            }
+            if let Ok(out) = serde_json::to_string(&cache) {
+                let _ = std::fs::write(&cache_path, out);
+            }
+        }
+    }
+    Ok((value, display))
+}
+
 /// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
 /// 封面在 `<库>/<工坊 id>/<封面文件>`。
 pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
@@ -263,6 +353,7 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
         mods.push(ModItem {
             key,
             title,
+            custom_title: non_empty(e.custom_title.as_deref()).map(str::to_owned),
             author: non_empty(e.author.as_deref()).unwrap_or("").to_owned(),
             size: e.size_bytes,
             enabled: is_enabled,

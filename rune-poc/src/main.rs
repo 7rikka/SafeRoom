@@ -89,8 +89,25 @@ enum MenuAct {
     None,
     OpenDetail(usize),
     Toggle(usize),
+    RenameMod(usize),
     DeleteTrash(Vec<String>),
     DeleteForever(Vec<String>),
+}
+
+/// 文本输入弹窗（对应原版 `PromptDialog.vue` / `usePrompt.promptText`）
+struct PromptBox {
+    title: String,
+    message: String,
+    label: String,
+    placeholder: String,
+    input: rune::TextEdit,
+    confirm_text: String,
+    allow_empty: bool,
+    action: PromptAct,
+}
+
+enum PromptAct {
+    RenameMod { idx: usize },
 }
 
 struct MenuState {
@@ -123,6 +140,7 @@ struct App {
     settings_raw: serde_json::Value,
     toast: Option<Toast>,
     confirm: Option<ConfirmBox>,
+    prompt: Option<PromptBox>,
     /// 右键菜单
     menu: Option<MenuState>,
     /// 当前窗口逻辑尺寸（右键菜单贴边回收用）
@@ -1262,14 +1280,7 @@ impl App {
 
     /// 库内相对路径解析（拒绝绝对路径与 `..` 之类的越界段）
     fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
-        let mut out = root.to_path_buf();
-        for seg in rel.split(['/', '\\']) {
-            if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
-                return None;
-            }
-            out.push(seg);
-        }
-        Some(out)
+        data::resolve_inside(root, rel)
     }
 
     /// 删除若干 MOD（`permanent` 为真直接删文件，否则移入回收站），完成后重新扫描库
@@ -1388,6 +1399,16 @@ impl App {
                 act: MenuAct::Toggle(idx),
             },
             MenuItem {
+                label: "重命名".to_owned(),
+                icon: Some(&crate::icons::PENCIL),
+                hint: String::new(),
+                danger: false,
+                disabled: n != 1,
+                divider: false,
+                sub: Vec::new(),
+                act: MenuAct::RenameMod(idx),
+            },
+            MenuItem {
                 label: String::new(),
                 icon: None,
                 hint: String::new(),
@@ -1444,8 +1465,78 @@ impl App {
             MenuAct::None => {}
             MenuAct::OpenDetail(idx) => self.selected = Some(idx),
             MenuAct::Toggle(idx) => self.toggle(idx),
+            MenuAct::RenameMod(idx) => self.open_rename_mod(idx),
             MenuAct::DeleteTrash(files) => self.open_delete_confirm(files, false),
             MenuAct::DeleteForever(files) => self.open_delete_confirm(files, true),
+        }
+    }
+
+    /// 打开重命名 MOD 输入框（对应原版详情抽屉里点标题改名）
+    fn open_rename_mod(&mut self, idx: usize) {
+        let Some(m) = self.mods.get(idx) else { return };
+        let cur = m
+            .custom_title
+            .clone()
+            .unwrap_or_else(|| m.title.clone());
+        self.prompt = Some(PromptBox {
+            title: "重命名 MOD".to_owned(),
+            message: String::new(),
+            label: "显示名称".to_owned(),
+            placeholder: "留空恢复原始名称".to_owned(),
+            input: rune::TextEdit::new(&cur),
+            confirm_text: "保存".to_owned(),
+            allow_empty: true,
+            action: PromptAct::RenameMod { idx },
+        });
+    }
+
+    fn prompt_cancel(&mut self) {
+        self.prompt = None;
+    }
+
+    fn prompt_submit(&mut self) {
+        let Some(p) = self.prompt.take() else {
+            return;
+        };
+        let text = p.input.text.trim().to_owned();
+        if text.is_empty() && !p.allow_empty {
+            self.prompt = Some(p);
+            return;
+        }
+        match p.action {
+            PromptAct::RenameMod { idx } => {
+                let Some(m) = self.mods.get(idx) else {
+                    return;
+                };
+                let key = m.key.clone();
+                let same = match m.custom_title.as_deref() {
+                    Some(c) => c == text,
+                    None => text == m.title,
+                };
+                if same {
+                    return;
+                }
+                let root = self.active_lib_root();
+                let value = if text.is_empty() {
+                    None
+                } else {
+                    Some(text.as_str())
+                };
+                match data::set_custom_title(&root, &key, value) {
+                    Ok((saved, display)) => {
+                        if let Some(m) = self.mods.get_mut(idx) {
+                            m.custom_title = saved.clone();
+                            m.title = display;
+                        }
+                        self.recompute();
+                        match saved {
+                            Some(v) => self.toast(format!("已重命名为「{v}」")),
+                            None => self.toast("已恢复原始名称"),
+                        }
+                    }
+                    Err(e) => self.toast_err(e),
+                }
+            }
         }
     }
 }
@@ -1526,6 +1617,7 @@ fn init() -> App {
         settings_raw,
         toast: None,
         confirm: None,
+        prompt: None,
         menu: None,
         win_w: 1280.0,
         win_h: 820.0,
@@ -1909,6 +2001,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                             ModItem {
                                 key: key_str,
                                 title,
+                                custom_title: None,
                                 author: String::new(),
                                 size,
                                 enabled: false,
@@ -2245,6 +2338,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(cf) = views::dialogs::confirm_dialog(s, k) {
         root = root.child(cf);
+    }
+    if let Some(pm) = views::dialogs::prompt_dialog(s, k) {
+        root = root.child(pm);
     }
     if let Some(menu) = views::menu::context_menu(s, k) {
         root = root.child(menu);
