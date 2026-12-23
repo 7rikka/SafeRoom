@@ -2,15 +2,16 @@
 //! 所有改动只落在内存里的 `s.settings` / `s.set_*` 上（与原型其它页面一致，不写回 settings.json）。
 
 use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, icon, row, text};
-use rune_kit::{Kit, Switch, TextInput};
+use rune_kit::{Kit, TextInput};
 
 use crate::data::format_relative;
 use crate::icons::{
-    BOX, BUG, CHECK, COPY, CROSSHAIR, DOWNLOAD, EYE, EYE_OFF, FILE, FILTER, FOLDER, GAMEPAD, IMPORT,
-    INFO, LAYERS, LINK, MOON, PACKAGE, PALETTE, PENCIL, PLAY, PLUS, PROXY, REFRESH, SERVERS,
-    SHIELD, STEAMID, SUN, TAG, TRASH, UPDATE, VERIFY, WRENCH,
+    BOX, BUG, CHECK, COPY, CROSSHAIR, DOWNLOAD, EYE, EYE_OFF, FILE, FILTER, FOLDER, GALLERY, GAMEPAD,
+    GRID, IMPORT, INFO, LAYERS, LINK, LIST, MOON, PACKAGE, PALETTE, PENCIL, PLAY, PLUS, PROXY, REFRESH,
+    SERVERS, SHIELD, STEAMID, SUN, TAG, TRASH, UPDATE, VERIFY, WRENCH,
 };
 use crate::theme::{BtnKind, button, neutral_chip};
+use super::library::toggle_switch;
 use crate::App;
 
 const SECTIONS: [(&str, &str); 18] = [
@@ -175,7 +176,7 @@ enum Tone {
 fn pill(label: &str, tone: Tone, k: &Kit) -> El {
     let c = &k.c;
     let (fg, bg, bd) = match tone {
-        Tone::Neutral => (c.text_faint, Color::TRANSPARENT, Color::TRANSPARENT),
+        Tone::Neutral => (c.text_base, Color::TRANSPARENT, Color::TRANSPARENT),
         Tone::Ok => (ok_text(), ok_soft(), ok_line()),
         Tone::Bad => (danger_text(), danger_soft(), danger_line()),
     };
@@ -221,7 +222,7 @@ fn card(k: &Kit, idx: usize, ic: &'static Icon, title: &str, badge: Option<El>) 
         .w_full()
         .px(18.0)
         .pt(16.0)
-        .pb(6.0)
+        .pb(18.0)
         .radius(12.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
@@ -445,13 +446,7 @@ fn switch_line(k: &Kit, title: &str, desc: &[&str], on: bool, toggle: fn(&mut Ap
         .justify_between()
         .gap(16.0)
         .child(left)
-        .child(
-            Switch::new(on)
-                .label(title.to_owned())
-                .hide_label()
-                .on_toggle(move |s: &mut App| toggle(s))
-                .build(k),
-        )
+        .child(toggle_switch(on, move |s: &mut App, _tx: &mut Tx| toggle(s)))
 }
 
 fn info_row(k: &Kit, label: &str, value: &str, action: Option<El>, last: bool) -> El {
@@ -611,9 +606,21 @@ fn skin_card(
         .radius(10.0)
         .fill(hex("#f7f8fa").unwrap())
         .border(
-            if active { 1.5 } else { 1.0 },
+            1.0,
             if active { accent_line() } else { c.border_base },
         )
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: if active { 2.0 } else { 0.0 },
+            color: if active {
+                hex("#c62f24").unwrap().alpha(0.18)
+            } else {
+                Color::TRANSPARENT
+            },
+            inset: false,
+        })
         .hover_border(c.border_strong)
         .cursor(rune::Cursor::Pointer)
         .label(name.to_owned())
@@ -828,7 +835,54 @@ fn sec_api(s: &App, k: &Kit) -> El {
         ))
 }
 
+fn opt_card(
+    k: &Kit,
+    active: bool,
+    pick: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    col()
+        .px(9.0)
+        .pt(8.0)
+        .pb(7.0)
+        .gap(1.0)
+        .radius(9.0)
+        .border(1.0, if active { accent_line() } else { c.border_base })
+        .fill(if active {
+            accent_soft()
+        } else {
+            hex("#f7f8fa").unwrap()
+        })
+        .hover_border(c.border_strong)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(pick)
+}
+
+fn ease_chip(k: &Kit, label: &str, active: bool, pick: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let c = &k.c;
+    row()
+        .px(10.0)
+        .py(4.0)
+        .radius(7.0)
+        .border(1.0, if active { accent_line() } else { c.border_base })
+        .fill(if active {
+            accent_soft()
+        } else {
+            hex("#f7f8fa").unwrap()
+        })
+        .hover_border(c.border_strong)
+        .cursor(rune::Cursor::Pointer)
+        .label(label.to_owned())
+        .on_press(pick)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(if active { accent_text() } else { c.text_muted }),
+        )
+}
+
 fn sec_appearance(s: &App, k: &Kit) -> El {
+    let c = &k.c;
     let skin_label = if s.set_skin == 0 { "留白" } else { "雾璃" };
     let theme_label = if s.set_dark { "深色" } else { "浅色" };
     let badge = neutral_chip(&format!("{skin_label} · {theme_label}"), k);
@@ -870,19 +924,35 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         |s| s.set_skin = 1,
     );
 
-    let mut c_el = card(k, 1, &PALETTE, "外观", Some(badge))
-        .child(field(
-            k,
-            "明暗",
-            true,
-            vec![row().w_full().gap(12.0).child(light_card).child(dark_card)],
-        ))
-        .child(field(
-            k,
-            "皮肤",
-            false,
-            vec![row().w_full().gap(12.0).child(lb_card).child(wl_card)],
-        ));
+    let mut c_el = card(k, 1, &PALETTE, "外观", Some(badge));
+    {
+        c_el = c_el
+            .child(field(
+                k,
+                "明暗",
+                true,
+                vec![
+                    row().w_full().gap(12.0).child(light_card).child(dark_card),
+                    note(k, "切换立即生效，并会在下次启动时保留。默认使用浅色。"),
+                ],
+            ))
+            .child(field(
+                k,
+                "皮肤",
+                false,
+                vec![
+                    row().w_full().gap(12.0).child(lb_card).child(wl_card),
+                    note(
+                        k,
+                        if s.set_skin == 0 {
+                            "实色面板、素圆角。所有装饰收掉，只留排版和信息，只换表面，布局和功能不动。"
+                        } else {
+                            "玻璃质感、柔和光斑。只换表面，布局和功能不动。"
+                        },
+                    ),
+                ],
+            ));
+    }
     if s.set_skin == 1 {
         c_el = c_el.child(field(
             k,
@@ -901,15 +971,382 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
             )],
         ));
     }
-    c_el.child(field(
-        k,
-        "",
-        false,
-        vec![note(
+
+    // 字号
+    let mut font_row = row().w_full().gap(8.0);
+    for (i, (label, hint, zoom)) in [
+        ("小", "90%", 0.9f32),
+        ("标准", "100%", 1.0),
+        ("大", "112%", 1.12),
+        ("特大", "125%", 1.25),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let active = s.set_font_scale == i;
+        font_row = font_row.child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .center()
+                .px(6.0)
+                .pt(9.0)
+                .pb(7.0)
+                .gap(1.0)
+                .radius(9.0)
+                .border(1.0, if active { accent_line() } else { c.border_base })
+                .fill(if active {
+                    accent_soft()
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .label((*label).to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.set_font_scale = i)
+                .child(
+                    text("Aa".to_owned())
+                        .font(TextStyle::new(13.0 * zoom, 650.0).tracking(0.3))
+                        .color(if active { accent_text() } else { c.text_base }),
+                )
+                .child(
+                    text((*label).to_owned())
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(if active { accent_text() } else { c.text_muted }),
+                )
+                .child(
+                    text((*hint).to_owned())
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+
+    // 切页动画
+    let effects = [
+        ("视差推进", "从侧面推进，有纵深"),
+        ("上浮淡入", "轻轻往上浮，最克制"),
+        ("缩放落定", "像一张纸落到桌上"),
+        ("模糊消散", "从虚化里对出来"),
+        ("遮罩擦入", "像翻页一样摆出来"),
+    ];
+    let pm_card = |i: usize, (label, hint): (&str, &str)| -> El {
+        let active = s.set_motion == i;
+        opt_card(
             k,
-            "主题、皮肤与配色目前只在本页切换选中状态，尚未应用到整个原型界面；字号缩放等其余外观项后续补齐。",
-        )],
-    ))
+            active,
+            move |s: &mut App, _tx: &mut Tx| s.set_motion = i,
+        )
+        .w(236.0)
+        .items_start()
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, 600.0))
+                .color(if active { accent_text() } else { c.text_muted }),
+        )
+        .child(
+            text(hint.to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(if active {
+                    accent_text().alpha(0.72)
+                } else {
+                    c.text_faint
+                }),
+        )
+    };
+    let mut pm_row1 = row().w_full().gap(8.0);
+    for i in 0..3 {
+        pm_row1 = pm_row1.child(pm_card(i, effects[i]));
+    }
+    let mut pm_row2 = row().w_full().gap(8.0);
+    for i in 3..5 {
+        pm_row2 = pm_row2.child(pm_card(i, effects[i]));
+    }
+
+    let ms = s.set_motion_ms.clamp(100, 600);
+    let fill_w = 616.0 * (ms as f32 - 100.0) / 500.0;
+    let slider = el().w(616.0).h(14.0).child(
+        el()
+            .pin(Some(0.0), Some(5.0), None, None)
+            .size(616.0, 4.0)
+            .radius(2.0)
+            .fill(hex("#e2e5eb").unwrap()),
+    )
+    .child(
+        el()
+            .pin(Some(0.0), Some(5.0), None, None)
+            .size(fill_w.max(4.0), 4.0)
+            .radius(2.0)
+            .fill(accent()),
+    )
+    .child(
+        el()
+            .pin(Some((fill_w - 6.0).max(0.0)), Some(1.0), None, None)
+            .size(12.0, 12.0)
+            .radius(999.0)
+            .fill(accent()),
+    );
+
+    let eases = ["标准", "柔和", "快出慢收", "轻回弹"];
+    let mut ease_row = row().gap(6.0);
+    for (i, label) in eases.iter().enumerate() {
+        ease_row = ease_row.child(ease_chip(k, label, s.set_ease == i, move |s, _tx| {
+            s.set_ease = i;
+        }));
+    }
+
+    let demo = col()
+        .w_full()
+        .h(104.0)
+        .mt(10.0)
+        .radius(10.0)
+        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .border(1.0, c.border_base)
+        .clip_rounded(10.0)
+        .child(
+            col()
+                .w_full()
+                .h(104.0)
+                .gap(7.0)
+                .px(14.0)
+                .pt(12.0)
+                .radius(10.0)
+                .fill(Color::WHITE)
+                .border(1.0, c.border_base)
+                .child(
+                    row()
+                        .gap(4.0)
+                        .child(el().size(6.0, 6.0).radius(999.0).fill(hex("#ccd2dc").unwrap()))
+                        .child(el().size(6.0, 6.0).radius(999.0).fill(hex("#ccd2dc").unwrap()))
+                        .child(el().size(6.0, 6.0).radius(999.0).fill(hex("#ccd2dc").unwrap())),
+                )
+                .child(
+                    el()
+                        .w(230.0)
+                        .h(8.0)
+                        .radius(4.0)
+                        .fill(accent_line()),
+                )
+                .child(el().w(520.0).h(5.0).radius(3.0).fill(hex("#e2e5eb").unwrap()))
+                .child(el().w(350.0).h(5.0).radius(3.0).fill(hex("#e2e5eb").unwrap())),
+        );
+
+    let motion_field = field(
+        k,
+        "切页动画",
+        false,
+        vec![
+            pm_row1,
+            pm_row2,
+            col()
+                .w_full()
+                .mt(10.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            row().w(30.0).child(
+                                text("时长".to_owned())
+                                    .font(TextStyle::new(12.0, 400.0))
+                                    .color(c.text_faint),
+                            ),
+                        )
+                        .child(slider)
+                        .child(
+                            row().w(58.0).justify_end().child(
+                                text(format!("{ms} ms"))
+                                    .font(TextStyle::new(11.5, 400.0))
+                                    .color(c.text_muted),
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            row().w(30.0).child(
+                                text("缓动".to_owned())
+                                    .font(TextStyle::new(12.0, 400.0))
+                                    .color(c.text_faint),
+                            ),
+                        )
+                        .child(ease_row),
+                ),
+            demo,
+            row()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap(14.0)
+                .mt(8.0)
+                .child(
+                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                        text("预览和真正切页用的是同一套规则。视差方向跟着导航顺序走，擦入固定从左往右；模糊是每帧重绘，MOD 库那种长列表切过去可能会掉一帧。".to_owned())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_faint)
+                            .wrap(),
+                    ),
+                )
+                .child(
+                    row()
+                        .px(12.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .border(1.0, accent_line())
+                        .fill(accent_soft())
+                        .cursor(rune::Cursor::Pointer)
+                        .label("预览切页动画".to_owned())
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.toast("预览切页动画"))
+                        .child(
+                            text("预览".to_owned())
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(accent_text()),
+                        ),
+                ),
+        ],
+    );
+
+    // MOD 列表显示方式
+    let modes = [
+        ("表格", "分栏显示名称/体积/标签/状态", &LIST),
+        ("大图", "封面卡片，信息最全", &GRID),
+        ("缩略图", "小卡片，一屏看更多", &GALLERY),
+    ];
+    let mut mode_row = row().w_full().gap(6.0);
+    for (i, (label, hint, ic)) in modes.iter().enumerate() {
+        let active = s.set_view_mode == i;
+        mode_row = mode_row.child(
+            row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(9.0)
+                .px(11.0)
+                .py(9.0)
+                .radius(9.0)
+                .border(1.0, if active { accent_line() } else { c.border_base })
+                .fill(if active {
+                    accent_soft()
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .label((*label).to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.set_view_mode = i;
+                    s.view = if i == 0 { 0 } else { 1 };
+                })
+                .child(icon(ic, 16.0).color(if active { accent_text() } else { c.text_muted }))
+                .child(
+                    text((*label).to_owned())
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                        text((*hint).to_owned())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_faint)
+                            .truncate(),
+                    ),
+                )
+                .children(if active {
+                    Some(icon(&CHECK, 13.0).color(accent_text()))
+                } else {
+                    None
+                }),
+        );
+    }
+
+    // 封面填充方式
+    let fits = [
+        ("创意工坊物品封面", "完整显示时背后垫同一张图的模糊底图"),
+        ("MOD 卡片封面", "大卡片和缩略图两档共用这一个设置"),
+        ("表格 / 列表行封面", "格子只有 34×34，完整显示会让大部分封面只剩中间一条"),
+        ("MOD 详情抽屉封面", "抽屉顶部 16:9 大图"),
+    ];
+    let mut fit_list = col().w_full().gap(8.0);
+    for (i, (label, desc)) in fits.iter().enumerate() {
+        let cur = s.set_fit[i];
+        fit_list = fit_list.child(
+            row()
+                .w_full()
+                .center_y()
+                .flex_wrap()
+                .gap(12.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(260.0)
+                        .gap(1.0)
+                        .child(
+                            text((*label).to_owned())
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text((*desc).to_owned())
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(c.text_faint),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(thread_btn(k, "裁切填满", cur == 0, true, move |s, _tx| {
+                            s.set_fit[i] = 0;
+                        }))
+                        .child(thread_btn(k, "完整显示", cur == 1, true, move |s, _tx| {
+                            s.set_fit[i] = 1;
+                        })),
+                ),
+        );
+    }
+
+    c_el
+        .child(field(
+            k,
+            "字号",
+            false,
+            vec![
+                font_row,
+                note(
+                    k,
+                    "整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。",
+                ),
+            ],
+        ))
+        .child(motion_field)
+        .child(field(
+            k,
+            "MOD 列表显示方式",
+            false,
+            vec![
+                mode_row,
+                note(k, "MOD 库页面的工具栏里也有同一组按钮，可以随时切换。"),
+            ],
+        ))
+        .child(field(
+            k,
+            "封面填充方式",
+            false,
+            vec![
+                fit_list,
+                note(
+                    k,
+                    "「裁切填满」铺满格子但会切掉图片边缘；「完整显示」整张露出来，工坊封面会垫一层同一张图的模糊底图，其它位置比例不合时在格子里留底色。四个位置分开设，是因为它们的格子形状本来就不一样：卡片是 16:9 的大格，表格行只有 34×34——同一个值放这两处，效果会差很远。",
+                ),
+            ],
+        ))
 }
 
 fn sec_display(s: &App, k: &Kit) -> El {
@@ -2279,14 +2716,16 @@ fn sec_ext(_s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(10.0)
                 .radius(9.0)
-                .fill(accent_soft())
-                .border(1.0, accent_line())
-                .child(icon(&INFO, 14.0).color(accent_text()))
+                .fill(danger_soft())
+                .border(1.0, danger_line())
+                .child(icon(&INFO, 14.0).color(danger_text()))
                 .child(
-                    text("装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，点它就通过 saferoom://item/<物品ID> 把链接交给本程序；合集页的按钮走 saferoom://list/<合集ID>，本程序会把合集里的物品整包加进队列。首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。")
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(accent_text())
-                        .wrap(),
+                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                        text("装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，点它就通过 saferoom://item/<物品ID> 把链接交给本程序；合集页的按钮走 saferoom://list/<合集ID>，本程序会把合集里的物品整包加进队列。首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。")
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(danger_text())
+                            .wrap(),
+                    ),
                 ),
         ],
     ))
@@ -3033,9 +3472,30 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
                 )
         }));
 
+    let mut cards: Vec<El> = vec![
+        sec_api(s, k),
+        sec_appearance(s, k),
+        sec_display(s, k),
+        sec_library(s, k),
+        sec_verify(s, k),
+        sec_proxy(s, k),
+        sec_ip_optimize(s, k),
+        sec_netcheck(s, k),
+        sec_servers(s, k),
+        sec_update(s, k),
+        sec_debug(s, k),
+        sec_download(s, k),
+        sec_net(s, k),
+        sec_ext(s, k),
+        sec_gamedir(s, k),
+        sec_args(s, k),
+        sec_files(s, k),
+        sec_about(s, k),
+    ];
     let stack = col()
         .key("settings-scroll")
         .w(760.0)
+        .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .gap(16.0)
@@ -3043,24 +3503,7 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
             stick_bottom: false,
         })
         .pb(10.0)
-        .child(sec_api(s, k))
-        .child(sec_appearance(s, k))
-        .child(sec_display(s, k))
-        .child(sec_library(s, k))
-        .child(sec_verify(s, k))
-        .child(sec_proxy(s, k))
-        .child(sec_ip_optimize(s, k))
-        .child(sec_netcheck(s, k))
-        .child(sec_servers(s, k))
-        .child(sec_update(s, k))
-        .child(sec_debug(s, k))
-        .child(sec_download(s, k))
-        .child(sec_net(s, k))
-        .child(sec_ext(s, k))
-        .child(sec_gamedir(s, k))
-        .child(sec_args(s, k))
-        .child(sec_files(s, k))
-        .child(sec_about(s, k));
+        .children(cards);
 
     col()
         .key("settings-view")
@@ -3070,24 +3513,22 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         .child(head)
         .child(
             row()
-                .key("settings-body")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .px(26.0)
-                .pb(30.0)
-                .gap(20.0)
                 .justify_center()
-                .child(nav)
                 .child(
                     row()
-                        .w(0.0)
-                        .grow(1.0)
-                        .min_w(0.0)
+                        .key("settings-body")
+                        .w(1200.0)
+                        .h_full()
                         .min_h(0.0)
-                        .justify_center()
-                        .child(stack),
-                )
-                .child(col().w(168.0)),
+                        .px(26.0)
+                        .pb(30.0)
+                        .gap(20.0)
+                        .child(nav)
+                        .child(stack)
+                        .child(col().w(168.0)),
+                ),
         )
 }

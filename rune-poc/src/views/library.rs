@@ -147,7 +147,7 @@ fn hue_of(text: &str) -> f32 {
 }
 
 /// 原版 ToggleSwitch（40×22，白色圆钮 16×16）
-fn toggle_switch(on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+pub(crate) fn toggle_switch(on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let mut track = el()
         .size(40.0, 22.0)
         .radius(999.0)
