@@ -317,6 +317,8 @@ struct App {
     sp_title: rune::TextEdit,
     sp_author: rune::TextEdit,
     sp_out: rune::TextEdit,
+    /// 输出方式：0 = 输出到库，1 = VPK 到文件夹，2 = VTF + VMT 散文件
+    sp_mode: usize,
     sp_size: usize,
     sp_fmt: usize,
     sp_ver: usize,
@@ -749,15 +751,31 @@ impl App {
             .ok_or("未知的 VTF 版本")?;
         let fit = spray::Fit::from_key(FITS.get(self.sp_fit).copied().unwrap_or("cover"));
         let mut out_raw = self.sp_out.text.trim().to_owned();
-        if out_raw.is_empty() {
-            let lib = self
-                .settings
-                .active_library()
-                .map(|l| l.path.clone())
-                .unwrap_or_else(|| MOD_ROOT.to_owned());
-            out_raw = format!("{lib}\\spray_{name}\\spray_{name}.vpk");
-        }
-        let out_path = PathBuf::from(&out_raw);
+        let lib = self
+            .settings
+            .active_library()
+            .map(|l| l.path.clone())
+            .unwrap_or_else(|| MOD_ROOT.to_owned());
+        let out_path = match self.sp_mode {
+            // 输出到库：留空写到 <库>\spray_<贴图名>\spray_<贴图名>.vpk
+            0 => {
+                if out_raw.is_empty() {
+                    out_raw = format!("{lib}\\spray_{name}\\spray_{name}.vpk");
+                }
+                PathBuf::from(&out_raw)
+            }
+            // VPK 到文件夹：留空写到库根目录；给了目录就写 <目录>\<贴图名>.vpk
+            1 => {
+                if out_raw.is_empty() {
+                    out_raw = format!("{lib}\\{name}.vpk");
+                } else if !out_raw.to_lowercase().ends_with(".vpk") {
+                    out_raw = format!("{}\\{name}.vpk", out_raw.trim_end_matches(['\\', '/']));
+                }
+                PathBuf::from(&out_raw)
+            }
+            // VTF + VMT：只写散文件到目录
+            _ => PathBuf::from(if out_raw.is_empty() { lib } else { out_raw }),
+        };
         Ok(spray::SprayOpts {
             name,
             title: self.sp_title.text.trim().to_owned(),
@@ -819,11 +837,14 @@ impl App {
                 return;
             }
         };
-        let dir = opts
-            .out_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
+        let dir = if self.sp_mode == 2 {
+            opts.out_path.clone()
+        } else {
+            opts.out_path
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from(MOD_ROOT))
+        };
         match spray::build(&src, &opts).and_then(|b| {
             let r = spray::write_files(&b, &opts, &dir)?;
             Ok((r, b.vmt.clone()))
@@ -2551,6 +2572,7 @@ fn init() -> App {
         sp_title: rune::TextEdit::new("我的喷漆"),
         sp_author: rune::TextEdit::new(""),
         sp_out: rune::TextEdit::new(""),
+        sp_mode: 0,
         sp_size: 1,
         sp_fmt: 0,
         sp_ver: 1,

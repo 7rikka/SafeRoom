@@ -5,9 +5,10 @@ use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, i
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{
-    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, DOWNLOAD, EXTERNAL, FILE, FOLDER, LAYERS, PACKAGE, REFRESH, SEARCH, SPRAY,
-    STEAMID, USER, VPK, WRENCH, X,
+    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, DOWNLOAD, EXTERNAL, FILE, FOLDER, IMAGE, LAYERS, PACKAGE,
+    PENCIL, PLUS, REFRESH, SEARCH, SPRAY, STEAMID, TRASH, USER, VPK, WRENCH, X,
 };
+use super::library::toggle_switch;
 use crate::theme::{BtnKind, button, fmt_size};
 use crate::App;
 
@@ -1934,100 +1935,182 @@ const SPRAY_FMTS: [(&str, &str); 5] = [
 ];
 const SPRAY_VERS: [&str; 4] = ["7.1", "7.2", "7.3", "7.4"];
 const SPRAY_FITS: [(&str, &str); 3] = [
-    ("cover", "裁剪铺满"),
-    ("contain", "完整留边"),
-    ("stretch", "拉伸变形"),
+    ("cover", "裁剪填满"),
+    ("contain", "完整留白"),
+    ("stretch", "拉伸铺满"),
 ];
 
-fn spray_labeled(k: &Kit, label: &str, control: El) -> El {
+fn spray_field(k: &Kit, label: &str, control: El) -> El {
     let c = &k.c;
     col()
+        .w_full()
         .gap(5.0)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(11.0, 500.0))
-                .color(c.text_faint),
+                .font(TextStyle::new(11.0, 500.0).tracking(0.3))
+                .color(c.text_faint)
+                .truncate(),
         )
         .child(control)
 }
 
-fn spray_chip(k: &Kit, label: &str, active: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+fn spray_seg_btn(
+    k: &Kit,
+    label: &str,
+    active: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     let c = &k.c;
     row()
-        .h(28.0)
+        .h(26.0)
         .px(10.0)
         .center_y()
-        .radius(8.0)
+        .justify_center()
+        .radius(6.0)
         .fill(if active {
             hex("#c62f24").unwrap().alpha(0.08)
         } else {
-            hex("#f7f8fa").unwrap()
+            Color::TRANSPARENT
         })
         .border(
             1.0,
             if active {
-                hex("#c62f24").unwrap().alpha(0.3)
+                hex("#c62f24").unwrap().alpha(0.30)
             } else {
-                c.border_base
+                Color::TRANSPARENT
             },
         )
         .cursor(rune::Cursor::Pointer)
         .on_press(press)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
                 .color(if active {
                     hex("#ac261c").unwrap()
                 } else {
-                    c.text_muted
+                    c.text_faint
                 }),
         )
 }
 
+fn spray_seg(k: &Kit, children: Vec<El>) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .gap(3.0)
+        .flex_wrap()
+        .px(3.0)
+        .py(3.0)
+        .radius(8.0)
+        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .border(1.0, c.border_base)
+        .children(children)
+}
+
+fn spray_switch_row(
+    k: &Kit,
+    title: &str,
+    desc: &str,
+    on: bool,
+    toggle: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .py(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], hex("#16191f").unwrap().alpha(0.05))
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(title.to_owned())
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    text(desc.to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint)
+                        .wrap(),
+                ),
+        )
+        .child(toggle_switch(on, toggle))
+}
+
+fn spray_group(k: &Kit, title: &str, body: El, first: bool) -> El {
+    let c = &k.c;
+    let mut g = col().w_full().gap(10.0);
+    if !first {
+        g = g
+            .mt(12.0)
+            .pt(12.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], hex("#16191f").unwrap().alpha(0.05));
+    }
+    g.child(
+        text(title.to_owned())
+            .font(TextStyle::new(11.0, 600.0).tracking(0.4))
+            .color(c.text_faint),
+    )
+    .child(body)
+}
+
 fn spray_pane(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    let do_build = |s: &mut App, _tx: &mut Tx| {
+        if s.sp_mode == 2 {
+            s.sp_export();
+        } else {
+            s.sp_build();
+        }
+    };
 
-    // ---- 标题 ----
-    let mut head_right = row().gap(6.0).center_y().flex_wrap();
-    if let Some(src) = &s.sp_src {
-        head_right = head_right
-            .child(crate::theme::neutral_chip(
-                &format!("{} × {}", src.w, src.h),
-                k,
-            ))
-            .child(crate::theme::neutral_chip(
-                &format!("输出 {} × {}", SPRAY_SIZES[s.sp_size], SPRAY_SIZES[s.sp_size]),
-                k,
-            ))
-            .child(crate::theme::neutral_chip(
-                SPRAY_FMTS[s.sp_fmt].1,
-                k,
-            ));
-    } else {
-        head_right = head_right.child(crate::theme::neutral_chip("未读取图片", k));
+    // ---- 左栏：图片素材 ----
+    let mut mat_actions = row().center_y().gap(6.0).child(crate::theme::neutral_chip(
+        &format!("{} / 16", if s.sp_src.is_some() { 1 } else { 0 }),
+        k,
+    ));
+    mat_actions = mat_actions.child(button(
+        k,
+        "添加图片",
+        Some(&PLUS),
+        BtnKind::Ghost,
+        true,
+        |s: &mut App, _tx: &mut Tx| s.sp_load(),
+    ));
+    if s.sp_src.is_some() {
+        mat_actions = mat_actions.child(button(
+            k,
+            "清空",
+            Some(&TRASH),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                s.sp_img = TextEdit::new("");
+                s.sp_src = None;
+                s.sp_error = None;
+                s.sp_result = None;
+                s.sp_vmt_text = None;
+            },
+        ));
     }
-    let head = row()
+    let material_head = row()
         .w_full()
         .center_y()
         .justify_between()
         .gap(10.0)
-        .flex_wrap()
-        .pb(12.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(icon(&SPRAY, 16.0).color(c.text_muted))
-                .child(
-                    text("喷漆制作")
-                        .font(TextStyle::new(13.5, 600.0))
-                        .color(c.text_base),
-                ),
+            text("图片素材".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
         )
-        .child(head_right);
+        .child(mat_actions);
 
-    // ---- 图片路径 ----
     let src_row = row()
         .w_full()
         .center_y()
@@ -2037,7 +2120,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             TextInput::new(&s.sp_img)
                 .placeholder("输入图片路径（PNG / JPG / BMP），例如 D://pics//logo.png")
                 .leading_icon(&FILE)
-                .width(Some(480.0))
+                .width(Some(300.0))
                 .clear_button()
                 .on_edit(|s: &mut App| &mut s.sp_img)
                 .on_submit(|s: &mut App, _tx: &mut Tx| s.sp_load())
@@ -2051,202 +2134,355 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             BtnKind::Primary,
             true,
             |s: &mut App, _tx: &mut Tx| s.sp_load(),
-        ))
-        .child(
-            text("选一张图片后会自动按尺寸裁剪并生成 VTF + VMT + 喷漆清单".to_owned())
-                .font(TextStyle::new(10.5, 400.0))
-                .color(c.text_faint),
-        );
-
-    // ---- 表单 ----
-    let mut form = col().w_full().gap(12.0);
-
-    let mut name_row = row().w_full().gap(10.0).flex_wrap();
-    name_row = name_row
-        .child(
-            col().w(220.0).child(spray_labeled(
-                k,
-                "贴图名（英文 / 数字 / 下划线）",
-                TextInput::new(&s.sp_name)
-                    .placeholder("my_spray")
-                    .width(Some(220.0))
-                    .on_edit(|s: &mut App| &mut s.sp_name)
-                    .build(k)
-                    .key("spray-name"),
-            )),
-        )
-        .child(
-            col().w(220.0).child(spray_labeled(
-                k,
-                "显示标题（写进 addoninfo）",
-                TextInput::new(&s.sp_title)
-                    .placeholder("我的喷漆")
-                    .width(Some(220.0))
-                    .on_edit(|s: &mut App| &mut s.sp_title)
-                    .build(k)
-                    .key("spray-title"),
-            )),
-        )
-        .child(
-            col().w(200.0).child(spray_labeled(
-                k,
-                "作者",
-                TextInput::new(&s.sp_author)
-                    .placeholder("安全屋 SafeRoom")
-                    .width(Some(200.0))
-                    .on_edit(|s: &mut App| &mut s.sp_author)
-                    .build(k)
-                    .key("spray-author"),
-            )),
-        );
-    form = form.child(name_row);
-
-    form = form.child(spray_labeled(
-        k,
-        "输出路径（留空写到当前库 spray_<贴图名>/ 下；「只导出」时写到同目录）",
-        TextInput::new(&s.sp_out)
-            .placeholder("留空自动使用当前库目录")
-            .leading_icon(&FOLDER)
-            .width(Some(660.0))
-            .clear_button()
-            .on_edit(|s: &mut App| &mut s.sp_out)
-            .build(k)
-            .key("spray-out"),
-    ));
-
-    let mut size_row = row().gap(6.0).center_y().flex_wrap();
-    for (i, sz) in SPRAY_SIZES.iter().enumerate() {
-        size_row = size_row.child(spray_chip(
-            k,
-            &format!("{sz}×{sz}"),
-            s.sp_size == i,
-            move |s, _tx| s.sp_size = i,
         ));
+
+    let drop_body = if let Some(src) = &s.sp_src {
+        col()
+            .w_full()
+            .h(168.0)
+            .center()
+            .gap(6.0)
+            .radius(10.0)
+            .fill(hex("#f7f8fa").unwrap())
+            .border(1.0, c.border_base)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App, _tx: &mut Tx| s.sp_load())
+            .child(icon(&IMAGE, 22.0).color(c.text_faint))
+            .child(
+                text(format!("{} × {}", src.w, src.h))
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(c.text_muted),
+            )
+            .child(
+                text("已读取图片，可在右侧设置输出参数".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            )
+    } else {
+        col()
+            .w_full()
+            .h(168.0)
+            .center()
+            .gap(6.0)
+            .radius(10.0)
+            .fill(hex("#f7f8fa").unwrap())
+            .border(1.0, c.border_base)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App, _tx: &mut Tx| s.sp_load())
+            .child(icon(&IMAGE, 22.0).color(c.text_faint))
+            .child(
+                text("把图片拖进来，或点「添加图片」".to_owned())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(c.text_muted),
+            )
+            .child(
+                text("一次可多选，最多 16 张；格子顺序就是游戏喷漆菜单里的顺序".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            )
+    };
+    let material_card = col()
+        .key("spray-material")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(hex("#ffffff").unwrap())
+        .border(1.0, c.border_base)
+        .child(material_head)
+        .child(src_row)
+        .child(drop_body);
+
+    // ---- 左栏：预览 ----
+    let mut prev_chips = row().center_y().gap(6.0);
+    if s.sp_src.is_some() {
+        prev_chips = prev_chips.child(crate::theme::neutral_chip("第 1 / 1 张", k));
     }
-    let mut fmt_row = row().gap(6.0).center_y().flex_wrap();
-    for (i, (_, label)) in SPRAY_FMTS.iter().enumerate() {
-        fmt_row = fmt_row.child(spray_chip(k, label, s.sp_fmt == i, move |s, _tx| {
-            s.sp_fmt = i
+    prev_chips = prev_chips.child(crate::theme::neutral_chip(
+        &format!("{} × {}", SPRAY_SIZES[s.sp_size], SPRAY_SIZES[s.sp_size]),
+        k,
+    ));
+    let prev_head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text("预览".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(prev_chips);
+    let preview_box = col()
+        .w(340.0)
+        .h(340.0)
+        .center()
+        .gap(6.0)
+        .radius(10.0)
+        .fill(hex("#f7f8fa").unwrap())
+        .border(1.0, c.border_strong)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(|s: &mut App, _tx: &mut Tx| s.sp_load());
+    let preview_box = if let Some(src) = &s.sp_src {
+        preview_box
+            .child(icon(&IMAGE, 26.0).color(c.text_faint))
+            .child(
+                text(format!("{} × {}", src.w, src.h))
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(c.text_muted),
+            )
+            .child(
+                text("已读取图片，可在右侧设置输出参数".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            )
+    } else {
+        preview_box
+            .child(icon(&IMAGE, 26.0).color(c.text_faint))
+            .child(
+                text("点击选择，或把图片拖进来（可多选）".to_owned())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(c.text_muted),
+            )
+            .child(
+                col().w(290.0).child(
+                    text(format!(
+                        "PNG / JPG / WebP / GIF，会自动缩放到 {}×{}；最多 16 张打成同一个包",
+                        SPRAY_SIZES[s.sp_size], SPRAY_SIZES[s.sp_size]
+                    ))
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint)
+                    .wrap(),
+                ),
+            )
+    };
+    let preview_card = col()
+        .key("spray-preview")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(hex("#ffffff").unwrap())
+        .border(1.0, c.border_base)
+        .child(prev_head)
+        .child(row().w_full().justify_center().child(preview_box));
+
+    // ---- 右栏：设置 ----
+    let build_label = if s.sp_mode == 2 {
+        if s.sp_vmt {
+            "导出 VTF + VMT"
+        } else {
+            "导出 VTF"
+        }
+    } else if s.sp_mode == 1 {
+        "生成 VPK 并导出"
+    } else {
+        "生成喷漆并加入库"
+    };
+    let settings_head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            text("设置".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(button(
+                    k,
+                    "重置",
+                    Some(&REFRESH),
+                    BtnKind::Ghost,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| {
+                        s.sp_mode = 0;
+                        s.sp_size = 1;
+                        s.sp_fmt = 0;
+                        s.sp_ver = 1;
+                        s.sp_fit = 0;
+                        s.sp_mips = true;
+                        s.sp_trans = true;
+                        s.sp_ignorez = false;
+                        s.sp_vmt = true;
+                        s.sp_cover = true;
+                        s.toast("已恢复默认设置");
+                    },
+                ))
+                .child(button(
+                    k,
+                    "生成",
+                    Some(&WRENCH),
+                    BtnKind::Primary,
+                    true,
+                    do_build,
+                )),
+        );
+
+    // 输出
+    let mut mode_btns = Vec::new();
+    for (i, label) in ["输出到库", "VPK 到文件夹", "VTF + VMT"].iter().enumerate() {
+        mode_btns.push(spray_seg_btn(k, label, s.sp_mode == i, move |s: &mut App, _tx: &mut Tx| {
+            s.sp_mode = i
         }));
     }
-    let mut ver_row = row().gap(6.0).center_y().flex_wrap();
-    for (i, v) in SPRAY_VERS.iter().enumerate() {
-        ver_row = ver_row.child(spray_chip(
+    let mut out_body = col()
+        .w_full()
+        .gap(12.0)
+        .child(spray_field(k, "输出方式", spray_seg(k, mode_btns)));
+    match s.sp_mode {
+        2 => {
+            out_body = out_body
+                .child(spray_field(
+                    k,
+                    "导出目录",
+                    TextInput::new(&s.sp_out)
+                        .placeholder("留空写到当前库目录")
+                        .leading_icon(&FOLDER)
+                        .width(Some(430.0))
+                        .clear_button()
+                        .on_edit(|s: &mut App| &mut s.sp_out)
+                        .build(k)
+                        .key("spray-out"),
+                ))
+                .child(
+                    text("只在所选目录生成 <贴图名>.vtf 与 .vmt 两个文件，不建子目录。".to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint)
+                        .wrap(),
+                );
+        }
+        m => {
+            let (label, ph) = if m == 1 {
+                (
+                    "保存目录（留空写到当前库目录）",
+                    "选一个目录，只会写入 .vpk",
+                )
+            } else {
+                (
+                    "输出路径（留空写到当前库 spray_<贴图名>/ 下）",
+                    "留空自动使用当前库目录",
+                )
+            };
+            out_body = out_body
+                .child(spray_field(
+                    k,
+                    label,
+                    TextInput::new(&s.sp_out)
+                        .placeholder(ph)
+                        .leading_icon(&FOLDER)
+                        .width(Some(430.0))
+                        .clear_button()
+                        .on_edit(|s: &mut App| &mut s.sp_out)
+                        .build(k)
+                        .key("spray-out"),
+                ))
+                .child(spray_switch_row(
+                    k,
+                    "生成封面",
+                    "在 VPK 根目录写 addonimage.jpg，MOD 列表显示缩略图",
+                    s.sp_cover,
+                    |s: &mut App, _tx: &mut Tx| s.sp_cover = !s.sp_cover,
+                ));
+        }
+    }
+    let g_output = spray_group(k, "输出", out_body, true);
+
+    // 打包信息
+    let pack_body = row()
+        .w_full()
+        .gap(10.0)
+        .items_start()
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    text("合集名称".to_owned())
+                        .font(TextStyle::new(11.0, 500.0).tracking(0.3))
+                        .color(c.text_faint),
+                )
+                .child(
+                    TextInput::new(&s.sp_title)
+                        .placeholder("我的喷漆")
+                        .width(Some(220.0))
+                        .on_edit(|s: &mut App| &mut s.sp_title)
+                        .build(k)
+                        .key("spray-title"),
+                )
+                .child(
+                    text("写进 addoninfo.txt，也是 MOD 列表里显示的名字。".to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint)
+                        .wrap(),
+                ),
+        )
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    text("作者".to_owned())
+                        .font(TextStyle::new(11.0, 500.0).tracking(0.3))
+                        .color(c.text_faint),
+                )
+                .child(
+                    TextInput::new(&s.sp_author)
+                        .placeholder("留空则写 SafeRoom")
+                        .width(Some(220.0))
+                        .on_edit(|s: &mut App| &mut s.sp_author)
+                        .build(k)
+                        .key("spray-author"),
+                ),
+        );
+    let g_pack = spray_group(k, "打包信息", pack_body, false);
+
+    // 贴图
+    let mut size_btns = Vec::new();
+    for (i, sz) in SPRAY_SIZES.iter().enumerate() {
+        size_btns.push(spray_seg_btn(
             k,
-            &format!("VTF {v}"),
-            s.sp_ver == i,
-            move |s, _tx| s.sp_ver = i,
+            &format!("{sz} × {sz}"),
+            s.sp_size == i,
+            move |s: &mut App, _tx: &mut Tx| s.sp_size = i,
         ));
     }
-    let mut fit_row = row().gap(6.0).center_y().flex_wrap();
+    let mut fit_btns = Vec::new();
     for (i, (_, label)) in SPRAY_FITS.iter().enumerate() {
-        fit_row = fit_row.child(spray_chip(k, label, s.sp_fit == i, move |s, _tx| {
+        fit_btns.push(spray_seg_btn(k, label, s.sp_fit == i, move |s: &mut App, _tx: &mut Tx| {
             s.sp_fit = i
         }));
     }
-    form = form.child(
-        row()
-            .w_full()
-            .gap(18.0)
-            .flex_wrap()
-            .child(spray_labeled(k, "尺寸", size_row))
-            .child(spray_labeled(k, "像素格式", fmt_row)),
-    );
-    form = form.child(
-        row()
-            .w_full()
-            .gap(18.0)
-            .flex_wrap()
-            .child(spray_labeled(k, "VTF 版本", ver_row))
-            .child(spray_labeled(k, "图片适配", fit_row)),
-    );
-
-    let mut switches = row().w_full().gap(16.0).center_y().flex_wrap();
-    switches = switches
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    rune_kit::Switch::new(s.sp_mips)
-                        .hide_label()
-                        .on_toggle(|s: &mut App| s.sp_mips = !s.sp_mips)
-                        .build(k),
-                )
-                .child(
-                    text("生成 mipmap".to_owned())
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(c.text_muted),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    rune_kit::Switch::new(s.sp_trans)
-                        .hide_label()
-                        .on_toggle(|s: &mut App| s.sp_trans = !s.sp_trans)
-                        .build(k),
-                )
-                .child(
-                    text("透明材质 ($translucent)".to_owned())
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(c.text_muted),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    rune_kit::Switch::new(s.sp_ignorez)
-                        .hide_label()
-                        .on_toggle(|s: &mut App| s.sp_ignorez = !s.sp_ignorez)
-                        .build(k),
-                )
-                .child(
-                    text("穿透显示 ($ignorez)".to_owned())
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(c.text_muted),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    rune_kit::Switch::new(s.sp_vmt)
-                        .hide_label()
-                        .on_toggle(|s: &mut App| s.sp_vmt = !s.sp_vmt)
-                        .build(k),
-                )
-                .child(
-                    text("写入 VMT".to_owned())
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(c.text_muted),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(
-                    rune_kit::Switch::new(s.sp_cover)
-                        .hide_label()
-                        .on_toggle(|s: &mut App| s.sp_cover = !s.sp_cover)
-                        .build(k),
-                )
-                .child(
-                    text("生成封面 addonimage.jpg".to_owned())
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(c.text_muted),
-                ),
-        );
-    form = form.child(switches);
-
-    // 预估大小
-    {
+    let mut fmt_btns = Vec::new();
+    for (i, (_, label)) in SPRAY_FMTS.iter().enumerate() {
+        fmt_btns.push(spray_seg_btn(k, label, s.sp_fmt == i, move |s: &mut App, _tx: &mut Tx| {
+            s.sp_fmt = i
+        }));
+    }
+    let mut ver_btns = Vec::new();
+    for (i, v) in SPRAY_VERS.iter().enumerate() {
+        ver_btns.push(spray_seg_btn(
+            k,
+            &format!("VTF {v}"),
+            s.sp_ver == i,
+            move |s: &mut App, _tx: &mut Tx| s.sp_ver = i,
+        ));
+    }
+    let est_line = {
         let sz = SPRAY_SIZES[s.sp_size];
         let fmt = crate::spray::PixelFormat::from_key(SPRAY_FMTS[s.sp_fmt].0)
             .unwrap_or(crate::spray::PixelFormat::Dxt5);
@@ -2254,66 +2490,118 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             .unwrap_or(crate::spray::VtfVersion::V72);
         let est = crate::spray::vtf_size_estimate(sz, sz, fmt, s.sp_mips, ver);
         let over = est > crate::spray::L4D2_SPRAY_LIMIT;
-        form = form.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .flex_wrap()
-                .child(
-                    text(format!(
-                        "预估 VTF 大小：{}（L4D2 喷漆上限 512 KB）",
-                        fmt_size(est as u64)
-                    ))
-                    .font(TextStyle::new(11.0, 500.0))
-                    .color(if over {
-                        hex("#ac261c").unwrap()
-                    } else {
-                        c.text_muted
-                    }),
-                )
-                .child(if over {
-                    text("超出上限，游戏可能不会加载；建议改用 DXT1/DXT5 或降低尺寸".to_owned())
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(hex("#ac261c").unwrap())
+        let mut line = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                text(format!(
+                    "预估 VTF 大小：{}（L4D2 喷漆上限 512 KB）",
+                    fmt_size(est as u64)
+                ))
+                .font(TextStyle::new(11.0, 500.0))
+                .color(if over {
+                    hex("#ac261c").unwrap()
                 } else {
-                    row()
+                    c.text_faint
                 }),
+            );
+        if over {
+            line = line.child(
+                text("超出上限，游戏可能不会加载；建议改用 DXT1/DXT5 或降低尺寸".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(hex("#ac261c").unwrap()),
+            );
+        }
+        line
+    };
+    let tex_body = col()
+        .w_full()
+        .gap(12.0)
+        .child(spray_field(k, "尺寸", spray_seg(k, size_btns)))
+        .child(spray_field(k, "缩放方式", spray_seg(k, fit_btns)))
+        .child(spray_field(k, "像素格式", spray_seg(k, fmt_btns)))
+        .child(spray_switch_row(
+            k,
+            "生成 mipmap",
+            "远处不闪烁，体积约 +33%",
+            s.sp_mips,
+            |s: &mut App, _tx: &mut Tx| s.sp_mips = !s.sp_mips,
+        ))
+        .child(spray_field(k, "VTF 版本", spray_seg(k, ver_btns)))
+        .child(est_line);
+    let g_tex = spray_group(k, "贴图", tex_body, false);
+
+    // 材质 VMT
+    let mut vmt_body = col().w_full().gap(12.0).child(spray_switch_row(
+        k,
+        "生成材质 VMT",
+        if s.sp_vmt {
+            "定义贴图怎么渲染：$basetexture、透明、动画代理"
+        } else {
+            "已关闭：只输出贴图，需要你自己写一份 VMT"
+        },
+        s.sp_vmt,
+        |s: &mut App, _tx: &mut Tx| s.sp_vmt = !s.sp_vmt,
+    ));
+    if s.sp_vmt {
+        vmt_body = vmt_body.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .pt(10.0)
+                .pb(4.0)
+                .radius(10.0)
+                .fill(hex("#f7f8fa").unwrap())
+                .border(1.0, c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(8.0)
+                        .mb(2.0)
+                        .child(
+                            text("VMT 相关设置".to_owned())
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text("写进材质参数".to_owned())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint),
+                        ),
+                )
+                .child(spray_switch_row(
+                    k,
+                    "半透明",
+                    "写入 $translucent / $vertexalpha",
+                    s.sp_trans,
+                    |s: &mut App, _tx: &mut Tx| s.sp_trans = !s.sp_trans,
+                ))
+                .child(spray_switch_row(
+                    k,
+                    "穿透显示",
+                    "加 $ignorez，隔墙也能看到",
+                    s.sp_ignorez,
+                    |s: &mut App, _tx: &mut Tx| s.sp_ignorez = !s.sp_ignorez,
+                )),
+        );
+    } else {
+        vmt_body = vmt_body.child(
+            text("没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。".to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(hex("#96631a").unwrap())
+                .wrap(),
         );
     }
+    let g_vmt = spray_group(k, "材质 VMT", vmt_body, false);
 
-    // ---- 操作 ----
-    let actions = row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .flex_wrap()
-        .child(button(
-            k,
-            "生成喷漆 VPK",
-            Some(&PACKAGE),
-            BtnKind::Primary,
-            true,
-            |s: &mut App, _tx: &mut Tx| s.sp_build(),
-        ))
-        .child(button(
-            k,
-            "只导出 VTF + VMT",
-            Some(&FILE),
-            BtnKind::Ghost,
-            true,
-            |s: &mut App, _tx: &mut Tx| s.sp_export(),
-        ))
-        .child(
-            text("目录结构：materials/vgui/logos/<名字>.vtf|.vmt、scripts/sprays_manifest.txt、addoninfo.txt".to_owned())
-                .font(TextStyle::new(10.5, 400.0))
-                .color(c.text_faint),
-        );
-
-    let mut main = col().w(0.0).grow(1.0).min_w(0.0).gap(12.0).child(src_row).child(form).child(actions);
-
+    // ---- 结果 / 错误 ----
+    let mut tail: Vec<El> = Vec::new();
     if let Some(err) = &s.sp_error {
-        main = main.child(
+        tail.push(
             row()
                 .w_full()
                 .center_y()
@@ -2325,14 +2613,15 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
                 .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
                 .child(
-                    text(err.clone())
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#ac261c").unwrap())
-                        .wrap(),
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(err.clone())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(hex("#ac261c").unwrap())
+                            .wrap(),
+                    ),
                 ),
         );
     }
-
     if let Some(res) = &s.sp_result {
         let mut box_col = col()
             .w_full()
@@ -2448,10 +2737,49 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                     ),
             );
         }
-        main = main.child(box_col);
+        tail.push(box_col);
     }
 
-    // 右侧说明
+    // 底部主按钮
+    let build_btn = button(
+        k,
+        build_label,
+        Some(&WRENCH),
+        BtnKind::Primary,
+        false,
+        do_build,
+    )
+    .w_full()
+    .justify_center();
+
+    let right_card = col()
+        .key("spray-card")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(hex("#ffffff").unwrap())
+        .border(1.0, c.border_base)
+        .child(settings_head)
+        .child(g_output)
+        .child(g_pack)
+        .child(g_tex)
+        .child(g_vmt)
+        .children(tail)
+        .child(
+            col()
+                .w_full()
+                .mt(2.0)
+                .pt(12.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], hex("#16191f").unwrap().alpha(0.05))
+                .child(build_btn),
+        );
+
+    // 左侧说明（放在左栏底部，与原版左列的预估卡位置一致）
     let tips = [
         "默认 256×256、DXT5、VTF 7.2、生成 mipmap，与 VTFEdit / VTFLib 的默认行为一致。",
         "贴图放进 materials/vgui/logos/，材质引用 vgui/logos/<贴图名>。",
@@ -2460,7 +2788,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         "L4D2 喷漆上限 512 KB：DXT 压缩比未压缩小很多，尺寸越大越容易超。",
     ];
     let mut tips_col = col()
-        .w(250.0)
+        .w_full()
         .gap(8.0)
         .px(12.0)
         .py(10.0)
@@ -2471,9 +2799,9 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             row()
                 .center_y()
                 .gap(6.0)
-                .child(icon(&ALERT, 13.0).color(c.text_muted))
+                .child(icon(&ALERT, 13.0).color(c.text_faint))
                 .child(
-                    text("制作说明")
+                    text("制作说明".to_owned())
                         .font(TextStyle::new(11.5, 600.0))
                         .color(c.text_muted),
                 ),
@@ -2499,20 +2827,22 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         );
     }
 
-    let card = col()
-        .key("spray-card")
-        .w_full()
-        .px(16.0)
-        .pt(14.0)
-        .pb(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(head)
-        .child(row().w_full().gap(14.0).child(main).child(tips_col));
+    let left_col = col()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(14.0)
+        .child(material_card)
+        .child(preview_card)
+        .child(tips_col);
 
-    row().w_full().child(card)
+    row()
+        .key("spray-split")
+        .w_full()
+        .gap(14.0)
+        .items_start()
+        .child(left_col)
+        .child(right_card)
 }
 
 const SERVER_REGIONS: [(&str, &str); 9] = [
