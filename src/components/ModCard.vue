@@ -311,7 +311,7 @@ onBeforeUnmount(() => {
         <span v-if="isQcInvalid(mod)" class="tag danger" title="质检判定：装了不会改变游戏">
           无效
         </span>
-        <span v-for="tag in tags" :key="tag.raw" class="tag" :title="tag.raw">{{ tag.label }}</span>
+        <span v-for="tag in tags" :key="tag.raw" class="tag">{{ tag.label }}</span>
       </div>
     </div>
   </article>

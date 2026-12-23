@@ -163,7 +163,7 @@ function sourceLabel(mod: ModEntry): string {
           </td>
           <td class="c-tags">
             <div class="tag-wrap">
-              <span v-for="tag in tagsOf(mod).slice(0, 2)" :key="tag.raw" class="tag" :title="tag.raw">
+              <span v-for="tag in tagsOf(mod).slice(0, 2)" :key="tag.raw" class="tag">
                 {{ tag.label }}
               </span>
               <span

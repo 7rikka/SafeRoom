@@ -1972,7 +1972,8 @@ const SCAN_CACHE_FILE: &str = "scan-cache.json";
 /// 17：`tonfa` 的显示名「旋棍」改为「警棍」。
 /// 18：工坊标签只保留 Steam 官方那套，不再把 addoninfo 的 `addonTags` 并进 `entry.tags`。
 /// 19：内容标签取消数量上限（原最多 3 个），老缓存要重算才能补回被挤掉的地图/音效等标签。
-const SCAN_CACHE_VERSION: u32 = 19;
+/// 20：内容标签补齐多武器包的武器主体、`maps/*_level_sounds.txt` 的玩法脚本标签与武器文件名别名。
+const SCAN_CACHE_VERSION: u32 = 20;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

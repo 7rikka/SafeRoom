@@ -1102,7 +1102,6 @@ const groupDropTarget = ref<string | null>(null);
             :key="tag.raw"
             class="tag"
             :class="{ 'tag-x': i > 0 }"
-            :title="tag.raw"
           >
             {{ tag.label }}
           </span>

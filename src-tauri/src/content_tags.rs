@@ -9,14 +9,14 @@
 //! 2. 按各类**占的字节数**排序取前几个。用体积而不是条数，是因为音效包/地图包里
 //!    常常夹着几百个小 xml、txt 配置，按条数排会把「配置」顶到第一位。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// 算法版本：规则表或排序口径动了就加一。
 ///
 /// 标签现在存在每个 MOD 的 `meta.json` 里（跟着文件夹走），改规则时没法靠
 /// 「扫描缓存版本」整体作废，只能带上版本号——对不上的那份下次扫描重算。
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 // 2：`maps/` 不再整片算「地图」。只有真正的地图本体（.bsp/.nav/.lmp/.ain）才算；
 //    `*_commentary.txt`（实体注入）、`*_entities*.txt`、`*_level_sounds.txt` 等
 //    引擎按固定名加载的关卡 txt 不是地图，3603551558 只覆盖一份 commentary 就被
@@ -32,6 +32,10 @@ pub const VERSION: u32 = 8;
 // 7：`tonfa` 的显示名从「旋棍」改为社区常用叫法「警棍」。
 // 8：取消标签数量上限（原 MAX_TAGS = 3）。主体标签、SourceMod 标签占位后，
 //    地图/音效等达标大类会被前三个挤掉（3342140111 有 .bsp 却不显示「地图」）。
+// 9：武器 `.mdl` 模型文件存在时强制出对应「武器 · XX」标签（多武器整合包里单把枪
+//    的份额往往不到 1%，不再被 15% 主体门槛挡住）；`maps/*_level_sounds.txt` 等
+//    关卡脚本 txt 强制出「玩法脚本」；补齐 `huntingrifle` / `desert_eagle` /
+//    `desert_rifle` / `dual_pistola` / `silenced_smg` / `snip_scout` 等文件名别名。
 
 /// 一个文件归到哪个分类。返回 None 表示不参与分类（addoninfo、封面图之类）。
 ///
@@ -96,8 +100,13 @@ const SUBJECTS: &[(&str, &str, &str)] = &[
     ("grenade_launcher", "武器", "榴弹发射器"),
     ("hunting_rifle", "武器", "猎枪"),
     ("rifle_desert", "武器", "沙漠步枪"),
+    // 武器模型文件名常把词倒过来写（v_desert_rifle / v_silenced_smg），补别名
+    ("desert_rifle", "武器", "沙漠步枪"),
     ("rifle_ak47", "武器", "AK-47"),
     ("smg_silenced", "武器", "消音冲锋枪"),
+    ("silenced_smg", "武器", "消音冲锋枪"),
+    ("snip_scout", "武器", "侦察狙击枪"),
+    ("desert_eagle", "武器", "沙鹰"),
     ("pumpshotgun", "武器", "木制霰弹枪"),
     ("autoshotgun", "武器", "战斗霰弹枪"),
     ("baseball_bat", "武器", "棒球棍"),
@@ -147,6 +156,10 @@ const SUBJECTS: &[(&str, &str, &str)] = &[
     ("machete", "武器", "砍刀"),
     ("shovel", "武器", "铁锹"),
     ("pistol", "武器", "手枪"),
+    // `v_pistola` / `v_dual_pistola` 用的是 pistola 这个拼法
+    ("pistola", "武器", "手枪"),
+    ("huntingrifle", "武器", "猎枪"),
+    ("fireaxe", "武器", "斧头"),
     ("rifle", "武器", "M16 步枪"),
     ("smg", "武器", "冲锋枪"),
     ("shotgun", "武器", "霰弹枪"),
@@ -349,6 +362,9 @@ where
     let mut has_sourcemod_dir = false;
     let mut has_sourcemod_smx = false;
     let mut has_sourcemod_sp = false;
+    let mut has_level_script = false;
+    // 包里有对应武器的 `.mdl` 模型文件 → 这把武器一定被覆盖了
+    let mut weapon_models: HashSet<(&'static str, &'static str)> = HashSet::new();
     for (path, bytes) in entries {
         total = total.saturating_add(bytes);
         if starts(path, "addons/sourcemod/") {
@@ -360,12 +376,18 @@ where
                 has_sourcemod_sp = true;
             }
         }
+        if starts(path, "maps/") && is_level_script_txt(path) {
+            has_level_script = true;
+        }
         if let Some(tag) = bucket_of(path) {
             let slot = acc.entry(tag).or_insert((0, 0));
             slot.0 += 1;
             slot.1 = slot.1.saturating_add(bytes);
         }
         if let Some(key) = subject_of(path) {
+            if key.0 == "武器" && starts(path, "models/") && ends_with(path, ".mdl") {
+                weapon_models.insert(key);
+            }
             let slot = subjects.entry(key).or_insert((0, 0));
             slot.0 += 1;
             slot.1 = slot.1.saturating_add(bytes);
@@ -374,6 +396,22 @@ where
 
     let mut out: Vec<String> = Vec::new();
     out.extend(subject_labels(&subjects, total));
+    // 多武器整合包：单把枪的体积份额往往远不到 15%，但带了它的 `.mdl` 模型
+    // 就说明覆盖了这把武器，强制出对应主体标签（不看份额门槛，按体积排序）。
+    let mut forced_weapons: Vec<(&'static str, &'static str, u64)> = weapon_models
+        .iter()
+        .map(|&(kind, name)| {
+            let bytes = subjects.get(&(kind, name)).map_or(0, |(_, b)| *b);
+            (kind, name, bytes)
+        })
+        .collect();
+    forced_weapons.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(b.1)));
+    for (kind, name, _) in forced_weapons {
+        let label = format!("{kind} · {name}");
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
     // SourceMod 插件包：一级标签，带 `addons/sourcemod/` 目录且有 `.smx` 才算。
     // 不走体积占比门槛——插件本身很小，但标签必须出现。
     let sourcemod = has_sourcemod_dir && has_sourcemod_smx;
@@ -385,6 +423,11 @@ where
     if has_sourcemod_sp {
         out.push("SourceMod插件源码".to_string());
     }
+    // maps/ 下引擎按固定名加载的关卡 txt（`*_level_sounds.txt` 等）通常只有几十 KB，
+    // 按字节份额会被 0.5% 门槛滤掉；它们确实改了玩法配置，强制保留「玩法脚本」。
+    if has_level_script && !out.iter().any(|t| t == "玩法脚本") {
+        out.push("玩法脚本".to_string());
+    }
 
     let mut ranked: Vec<(&'static str, usize, u64)> =
         acc.into_iter().map(|(tag, (files, bytes))| (tag, files, bytes)).collect();
@@ -392,6 +435,9 @@ where
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(b.0)));
 
     for (tag, files, bytes) in ranked {
+        if out.iter().any(|t| t.as_str() == tag) {
+            continue;
+        }
         let share = if total > 0 {
             bytes as f64 / total as f64
         } else {
@@ -560,6 +606,82 @@ mod tests {
             ("materials/models/weapons/v_models/rifle_ak47/ak47_slide.vtf", 9_000_000),
         ]));
         assert_eq!(tags.first().map(String::as_str), Some("武器 · AK-47"));
+    }
+
+    #[test]
+    fn weapon_model_aliases_cover_l4d2_file_names() {
+        assert_eq!(
+            subject_of("models/v_models/v_desert_eagle.mdl"),
+            Some(("武器", "沙鹰"))
+        );
+        assert_eq!(
+            subject_of("models/v_models/v_desert_rifle.mdl"),
+            Some(("武器", "沙漠步枪"))
+        );
+        assert_eq!(
+            subject_of("models/v_models/v_dual_pistola.mdl"),
+            Some(("武器", "手枪"))
+        );
+        assert_eq!(
+            subject_of("models/v_models/v_huntingrifle.mdl"),
+            Some(("武器", "猎枪"))
+        );
+        assert_eq!(
+            subject_of("models/v_models/v_silenced_smg.mdl"),
+            Some(("武器", "消音冲锋枪"))
+        );
+        assert_eq!(
+            subject_of("models/v_models/v_snip_scout.mdl"),
+            Some(("武器", "侦察狙击枪"))
+        );
+    }
+
+    #[test]
+    fn multi_weapon_pack_tags_each_replaced_weapon() {
+        // 2479504815 这类多武器整合包：总包近 1GB，单把枪只占零点几个百分点，
+        // 但包里有对应的 v_models/*.mdl，就该出各自的武器标签（不再被 15% 门槛挡住）。
+        let mut rows: Vec<(&'static str, u64)> = Vec::new();
+        rows.push(("materials/models/weapons/v_models/vss/vss_n.vtf", 600_000_000));
+        rows.push(("sound/weapons/rifle/shot.wav", 100_000_000));
+        for mdl in [
+            "models/v_models/v_autoshotgun.mdl",
+            "models/v_models/v_desert_eagle.mdl",
+            "models/v_models/v_desert_rifle.mdl",
+            "models/v_models/v_dual_pistola.mdl",
+            "models/v_models/v_grenade_launcher.mdl",
+            "models/v_models/v_huntingrifle.mdl",
+        ] {
+            rows.push((mdl, 150_000));
+        }
+        let tags = classify(rows);
+        for want in [
+            "武器 · 战斗霰弹枪",
+            "武器 · 沙鹰",
+            "武器 · 沙漠步枪",
+            "武器 · 手枪",
+            "武器 · 榴弹发射器",
+            "武器 · 猎枪",
+        ] {
+            assert!(tags.contains(&want.to_string()), "缺 {want}: {tags:?}");
+        }
+    }
+
+    #[test]
+    fn level_script_txt_gets_gameplay_script_tag() {
+        // maps/ 下的 *_level_sounds.txt 只有几十 KB，体积份额远低于 0.5%，
+        // 但确实改了关卡脚本配置，应保留「玩法脚本」标签。
+        let mut rows: Vec<(&'static str, u64)> = Vec::new();
+        rows.push(("materials/models/weapons/big.vtf", 900_000_000));
+        for path in [
+            "maps/c10m1_caves_level_sounds.txt",
+            "maps/c10m2_drainage_level_sounds.txt",
+            "maps/c11m1_greenhouse_level_sounds.txt",
+        ] {
+            rows.push((path, 1_012));
+        }
+        let tags = classify(rows);
+        assert!(tags.contains(&"玩法脚本".to_string()), "{tags:?}");
+        assert!(!tags.contains(&"地图".to_string()), "{tags:?}");
     }
 
     #[test]

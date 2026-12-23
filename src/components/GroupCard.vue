@@ -137,7 +137,7 @@ const allEnabled = computed(
       </span>
       <!-- 标签跟在元信息下面，和 ModCard 的位置一致；卡片宽度不够就折行、超出裁掉 -->
       <div v-if="unionTags.length" class="content-tags" :title="unionTags.map((t) => t.label).join('、')">
-        <span v-for="tag in unionTags.slice(0, 3)" :key="tag.raw" class="ctag" :title="tag.raw">
+        <span v-for="tag in unionTags.slice(0, 3)" :key="tag.raw" class="ctag">
           {{ tag.label }}
         </span>
       </div>

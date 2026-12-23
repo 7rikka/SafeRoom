@@ -85,6 +85,12 @@ SafeRoom 里每个 MOD 有两套标签，互不相干：
 `SourceMod插件源码`（同样不看体积占比门槛）。`scripting/include/` 下的 `.inc`
 头文件、或不在 `scripting/` 下的 `.sp` 都不算。同时带 `.smx` 的完整包两个标签都会给。
 
+### 2.3 特殊一级标签：玩法脚本
+
+`maps/` 下被引擎按固定名加载的关卡脚本 txt（`*_level_sounds.txt`、`*_commentary.txt`、
+`*_particles.txt`、`*_entities*.txt`）通常只有几十 KB，按字节份额会被 0.5% 门槛滤掉。
+只要包里存在这类文件，就强制加上一级标签 `玩法脚本`（不走体积占比门槛）。
+
 ---
 
 ## 3. 第二层：精细主体（69 条）
@@ -215,6 +221,12 @@ materials/models/infected/armoured_charger/titan_body.vtf
 主体要**占包内总字节的 15%** 才写进标签（`SUBJECT_SHARE`）。
 一个音效包里夹带几个模型文件，不该变成「人物 · 教练」。
 
+**武器例外**：包里存在该武器的 `.mdl` 模型文件（`models/.../*.mdl`）时，即使单把枪
+的份额不到 1%，也直接输出对应的 `武器 · XX` 标签——多武器整合包（如 2479504815）
+每把枪占比都很小，按总字节门槛会被全部挡掉。武器文件名支持常见别名：
+`huntingrifle`、`desert_eagle`、`desert_rifle`、`dual_pistola`/`pistola`、
+`silenced_smg`、`snip_scout` 等。
+
 同一类别（比如同时改了教练和尼克的皮肤）允许各出一条单人标签，
 但其余主体的份额要 ≥10%（`SUBJECT_SHARE_SECOND`），并且必须同类别：
 
@@ -230,7 +242,7 @@ materials/models/infected/armoured_charger/titan_body.vtf
 
 - 份额 ≥ 2%（`MIN_SHARE`）才上榜
 - 或者：文件数 ≥ 8 且份额 ≥ 0.5%（`MIN_SHARE_MANY`）
-- 最多 3 个标签（`MAX_TAGS`，含主体）
+- **不设标签数量上限**，所有达标的大类都保留
 - 一个都过不了时，至少留体积最大的那一个
 
 ### 4.3 完整例子

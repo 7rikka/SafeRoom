@@ -428,6 +428,26 @@ export interface LabeledTag {
   label: string;
 }
 
+/** 精细标签的类别前缀（`人物 · 教练` 的 `人物`） */
+const SUBJECT_PREFIXES_ZH = ["武器", "人物", "特感", "物品"];
+const SUBJECT_PREFIXES_EN = ["Weapon", "Survivor", "Special Infected", "Item"];
+
+/**
+ * 精细标签去掉类别前缀：`武器 · 手枪` → `手枪`，`特感 · Charger` → `Charger`。
+ *
+ * 卡片/表格/详情里的标签都是并排的 chip，`武器 · ` 这种前缀重复且占地方；
+ * 筛选浮层有分类标题，同样不需要它。原始名仍留在 `raw` 里供悬停查看。
+ */
+function bareSubject(label: string): string {
+  const at = label.indexOf(" · ");
+  if (at <= 0) return label;
+  const prefix = label.slice(0, at);
+  if (!SUBJECT_PREFIXES_ZH.includes(prefix) && !SUBJECT_PREFIXES_EN.includes(prefix)) {
+    return label;
+  }
+  return label.slice(at + 3);
+}
+
 /**
  * 一列原始标签 → `{ raw, label }`，译名相同的合并成一条。
  *
@@ -439,7 +459,7 @@ export interface LabeledTag {
 export function labeledTags(tags: string[], lang: "zh" | "en"): LabeledTag[] {
   const raws = new Map<string, string[]>();
   for (const tag of tags) {
-    const label = translateTag(tag, lang);
+    const label = bareSubject(translateTag(tag, lang));
     const list = raws.get(label);
     if (list) {
       if (!list.includes(tag)) list.push(tag);

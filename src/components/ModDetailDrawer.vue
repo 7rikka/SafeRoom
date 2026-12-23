@@ -1290,7 +1290,6 @@ watch(
                   v-for="tag in shownTags"
                   :key="tag.raw"
                   class="tag"
-                  :title="tag.raw"
                 >
                   <Icon :name="isContentTag ? tagIcon(tag.label) : 'tag'" :size="10" />{{ tag.label }}
                 </span>
