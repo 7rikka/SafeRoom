@@ -1225,85 +1225,62 @@ fn sub_title(k: &Kit, title: &str) -> El {
 fn vtf_pane(s: &App, k: &Kit) -> El {
     let c = &k.c;
 
-    let mut title = row()
-        .center_y()
-        .gap(8.0)
-        .flex_wrap()
-        .child(
-            text("VTF 解析")
-                .font(TextStyle::new(13.5, 600.0))
-                .color(c.text_base),
-        );
+    let mut tb_right = row().center_y().gap(6.0).flex_wrap();
     if let Some(v) = &s.vtf {
-        title = title
+        tb_right = tb_right
             .child(
                 text(v.file_name.clone())
                     .font(TextStyle::new(11.5, 500.0))
                     .color(c.text_muted)
                     .truncate(),
             )
-            .child(crate::theme::neutral_chip(
-                &format!("{}.{}", v.major, v.minor),
-                k,
-            ))
-            .child(crate::theme::neutral_chip(
-                &format!("{}×{}", v.width, v.height),
-                k,
-            ))
-            .child(crate::theme::neutral_chip(
-                &format!("{}", v.format_name),
-                k,
-            ))
+            .child(crate::theme::neutral_chip(&format!("{}.{}", v.major, v.minor), k))
+            .child(crate::theme::neutral_chip(&format!("{}×{}", v.width, v.height), k))
+            .child(crate::theme::neutral_chip(&format!("{}", v.format_name), k))
             .child(crate::theme::neutral_chip(&fmt_size(v.file_size), k));
     }
-    let head = row()
+    let toolbar = row()
+        .key("vtf-toolbar")
         .w_full()
         .center_y()
         .justify_between()
         .gap(10.0)
-        .flex_wrap()
-        .pb(12.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
-        .child(title);
-
-    let open_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            TextInput::new(&s.vtf_input)
-                .placeholder("输入 .vtf 文件路径，例如 D:////mod////123////materials////vgui////spray.vtf")
-                .width(Some(560.0))
-                .clear_button()
-                .on_edit(|s: &mut App| &mut s.vtf_input)
-                .on_submit(|s: &mut App, _tx: &mut Tx| s.open_vtf())
-                .build(k)
-                .key("vtf-path"),
-        )
-        .child(button(
-            k,
-            "解析",
-            Some(&SEARCH),
-            BtnKind::Primary,
-            true,
-            |s: &mut App, _tx: &mut Tx| s.open_vtf(),
-        ));
-
-    let mut card = col()
-        .key("vtf-card")
-        .w_full()
-        .px(16.0)
-        .pt(14.0)
-        .pb(16.0)
-        .gap(12.0)
+        .px(14.0)
+        .py(12.0)
         .radius(12.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
-        .child(head)
-        .child(open_row);
+        .child(
+            row().center_y().gap(10.0).child(card_ghost(
+                "导入 VTF",
+                &FOLDER,
+                false,
+                |_s: &mut App, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: "导入 VTF".to_owned(),
+                        filters: vec![("VTF 贴图".to_owned(), vec!["vtf".to_owned()])],
+                        ..Default::default()
+                    };
+                    tx.open_file(options, |s: &mut App, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            let p = path.to_string_lossy().to_string();
+                            s.vtf_input = TextEdit::new(&p);
+                            s.open_vtf();
+                        }
+                    });
+                },
+            ))
+            .child(
+                text("选一个 .vtf，或从 VPK 结构预览里点一下里面的 .vtf".to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_faint),
+            ),
+        )
+        .child(tb_right);
 
+    let mut err_el: Option<El> = None;
     if let Some(err) = &s.vtf_error {
-        card = card.child(
+        err_el = Some(
             row()
                 .w_full()
                 .center_y()
@@ -1324,27 +1301,72 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
     }
 
     let Some(v) = &s.vtf else {
-        return row().w_full().child(
-            card.child(
+        let mut top = col().w_full().gap(12.0).child(toolbar);
+        if let Some(e) = err_el {
+            top = top.child(e);
+        }
+        return col()
+            .key("vtf-pane")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .child(top)
+            .child(
                 col()
+                    .key("vtf-empty")
                     .w_full()
-                    .h(200.0)
+                    .grow(1.0)
+                    .min_h(0.0)
                     .center()
                     .gap(6.0)
-                    .child(icon(&LAYERS, 24.0).color(c.text_faint))
+                    .radius(12.0)
+                    .fill(c.layer_01)
+                    .border(1.0, c.border_base)
+                    .child(icon(&LAYERS, 22.0).color(c.text_faint))
                     .child(
-                        text("选一个 vtf 文件查看头部字段、mip 链与资源目录".to_owned())
-                            .font(TextStyle::new(12.5, 500.0))
+                        text("还没有导入贴图".to_owned())
+                            .font(TextStyle::new(12.5, 600.0))
                             .color(c.text_muted),
                     )
                     .child(
-                        text("只解析头部与目录，不解码像素".to_owned())
+                        text("只读解析：不会改动文件，也不会写回 VPK".to_owned())
                             .font(TextStyle::new(11.0, 400.0))
                             .color(c.text_faint),
                     ),
-            ),
-        );
+            );
     };
+
+    let title = row()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            text("VTF 解析".to_owned())
+                .font(TextStyle::new(13.5, 600.0))
+                .color(c.text_base),
+        );
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .flex_wrap()
+        .child(title);
+    let mut card = col()
+        .key("vtf-card")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head);
 
     let flags_names = crate::vtf::flags_list(v.flags);
     let flags_text = if flags_names.is_empty() {
@@ -1596,7 +1618,18 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
         card = card.child(res);
     }
 
-    row().w_full().child(card)
+    let mut top = col().w_full().gap(12.0).child(toolbar);
+    if let Some(e) = err_el {
+        top = top.child(e);
+    }
+    col()
+        .key("vtf-pane")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(top)
+        .child(card)
 }
 
 fn characters_pane(s: &App, k: &Kit) -> El {
@@ -4993,7 +5026,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         8 => soundcache_pane(s, k),
         i => placeholder_pane(k, i),
     };
-    let body = if s.tool_tab == 1 {
+    let body = if s.tool_tab == 1 || s.tool_tab == 2 {
         col()
             .key("tool-pane")
             .w_full()
