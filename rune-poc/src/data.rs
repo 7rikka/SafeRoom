@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rune::{Image, ImageCache};
 use serde::Deserialize;
 
-use crate::{DATA_DIR, MOD_ROOT};
+use crate::MOD_ROOT;
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -101,8 +101,10 @@ fn bare_subject(label: &str) -> String {
     }
 }
 
-pub fn load_data() -> (Vec<ModItem>, HashSet<String>) {
-    let dir = Path::new(DATA_DIR);
+/// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
+/// 封面在 `<库>/<工坊 id>/<封面文件>`。
+pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
+    let dir = lib_root.join(".saferoom");
     let mut cache: ScanCache = read_json(dir.join("scan-cache.json"));
     let state: StateFile = read_json(dir.join("state.json"));
     let order: OrderFile = read_json(dir.join("order.json"));
@@ -141,7 +143,7 @@ pub fn load_data() -> (Vec<ModItem>, HashSet<String>) {
             let file = non_empty(rec.cover_name.as_deref())
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{wid}.jpg"));
-            let p = Path::new(MOD_ROOT).join(&wid).join(file);
+            let p = lib_root.join(&wid).join(file);
             p.exists().then_some(p)
         } else {
             None
@@ -318,6 +320,194 @@ impl SettingsFile {
 
 pub fn load_settings() -> SettingsFile {
     read_json(config_dir().join("settings.json"))
+}
+
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+/// 原始 settings.json（保留未知字段，写回时只改我们知道的那几个键）
+pub fn load_settings_raw() -> serde_json::Value {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// 原子写回 settings.json（先写临时文件再改名）
+pub fn save_settings_raw(raw: &serde_json::Value) -> Result<(), String> {
+    let p = settings_path();
+    if let Some(parent) = p.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let text = serde_json::to_string_pretty(raw).map_err(|e| e.to_string())?;
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+}
+
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 游戏安装目录探测结果：(游戏根目录, left4dead2 目录, addons 目录, 来源说明)
+pub struct GameLocation {
+    pub game_dir: String,
+    pub addons_dir: String,
+    pub source: String,
+}
+
+/// 校验一个路径是否是 L4D2 安装目录（允许直接传 left4dead2 目录）。
+pub fn validate_game_dir(path: &Path) -> Option<GameLocation> {
+    if !path.is_dir() {
+        return None;
+    }
+    let data_dir = if path.join("left4dead2").is_dir() {
+        path.join("left4dead2")
+    } else if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("left4dead2"))
+        .unwrap_or(false)
+    {
+        path.to_path_buf()
+    } else {
+        return None;
+    };
+    let game_dir = data_dir.parent()?.to_path_buf();
+    let addons_dir = data_dir.join("addons");
+    let clean = |p: &Path| {
+        let s = p.to_string_lossy().to_string();
+        s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s)
+    };
+    Some(GameLocation {
+        game_dir: clean(&game_dir),
+        addons_dir: clean(&addons_dir),
+        source: "manual".to_owned(),
+    })
+}
+
+/// 自动探测游戏目录：环境变量 L4D2_DIR → Steam 注册表 + libraryfolders.vdf → 常见默认路径。
+pub fn detect_game_dir() -> Option<GameLocation> {
+    let mut candidates: Vec<(PathBuf, String)> = Vec::new();
+    if let Ok(dir) = std::env::var("L4D2_DIR") {
+        if !dir.trim().is_empty() {
+            candidates.push((PathBuf::from(dir), "env:L4D2_DIR".to_owned()));
+        }
+    }
+    if let Some(root) = steam_root() {
+        for lib in steam_libraries(&root) {
+            candidates.push((
+                lib.join("steamapps").join("common").join("Left 4 Dead 2"),
+                format!("steam:{}", root.to_string_lossy()),
+            ));
+        }
+    }
+    for guess in [
+        r"C:\Program Files (x86)\Steam\steamapps\common\Left 4 Dead 2",
+        r"C:\Program Files\Steam\steamapps\common\Left 4 Dead 2",
+        r"D:\Steam\steamapps\common\Left 4 Dead 2",
+        r"D:\SteamLibrary\steamapps\common\Left 4 Dead 2",
+        r"E:\SteamLibrary\steamapps\common\Left 4 Dead 2",
+        r"F:\SteamLibrary\steamapps\common\Left 4 Dead 2",
+        r"D:\Games\Left 4 Dead 2",
+        r"E:\Games\Left 4 Dead 2",
+    ] {
+        candidates.push((PathBuf::from(guess), "default-path".to_owned()));
+    }
+    for (cand, source) in candidates {
+        if let Some(mut loc) = validate_game_dir(&cand) {
+            loc.source = source;
+            return Some(loc);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn steam_root() -> Option<PathBuf> {
+    // 用 reg.exe 读，省一个 winreg 依赖
+    for (key, value) in [
+        (r"HKCU\Software\Valve\Steam", "SteamPath"),
+        (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        (r"HKLM\SOFTWARE\Valve\Steam", "InstallPath"),
+    ] {
+        let Ok(out) = std::process::Command::new("reg")
+            .args(["query", key, "/v", value])
+            .output()
+        else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if let Some(pos) = line.find("REG_SZ") {
+                let raw = line[pos + "REG_SZ".len()..].trim();
+                if raw.is_empty() {
+                    continue;
+                }
+                let p = PathBuf::from(raw.replace('/', "\\"));
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn steam_root() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    [
+        format!("{home}/.steam/steam"),
+        format!("{home}/.local/share/Steam"),
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.is_dir())
+}
+
+/// 解析 `steamapps/libraryfolders.vdf`，返回所有 Steam 库根目录。
+fn steam_libraries(steam_root: &Path) -> Vec<PathBuf> {
+    let mut out = vec![steam_root.to_path_buf()];
+    for name in ["libraryfolders.vdf", "libraryfolders.vdf.bak"] {
+        let vdf = steam_root.join("steamapps").join(name);
+        let Ok(bytes) = std::fs::read(&vdf) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            let raw = if let Some(rest) = trimmed.strip_prefix("\"path\"") {
+                rest.trim().trim_matches('"').replace("\\\\", "\\")
+            } else {
+                // 旧格式： "1"  "D:////SteamLibrary"
+                let Some((key, rest)) = trimmed.split_once('"') else {
+                    continue;
+                };
+                let _ = key;
+                let rest = rest.trim_start_matches(|c: char| c == '"' || c.is_whitespace());
+                if !rest.starts_with('"') {
+                    continue;
+                }
+                let val = rest.trim_matches('"');
+                if !val.contains(':') {
+                    continue;
+                }
+                val.replace("\\\\", "\\")
+            };
+            let p = PathBuf::from(&raw);
+            if p.is_dir() && !out.iter().any(|x| x == &p) {
+                out.push(p);
+            }
+        }
+        break;
+    }
+    out
 }
 
 /// 相对时间（对应原版 `formatRelative`）

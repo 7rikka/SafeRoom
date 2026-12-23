@@ -48,6 +48,13 @@ const LIST_ROW_H: f32 = 56.0;
 
 const TITLEBAR_H: f32 = 48.0;
 
+/// 右下角提示条（对应原版 `useToast`：0 信息 / 1 成功 / 2 错误）
+struct Toast {
+    msg: String,
+    kind: u8,
+    until: Instant,
+}
+
 struct App {
     kit: Kit,
     mods: Vec<ModItem>,
@@ -64,6 +71,13 @@ struct App {
     /// 标题栏当前选中的导航页（0 首页 1 MOD 库 2 工坊 3 下载 4 工具箱 5 设置）
     nav: usize,
     settings: SettingsFile,
+    /// 原始 settings.json：写回时只改我们动过的键，未知字段原样保留
+    settings_raw: serde_json::Value,
+    toast: Option<Toast>,
+    /// 重命名库弹窗：(库 id, 输入框)
+    dlg_rename: Option<(String, rune::TextEdit)>,
+    /// 新建库弹窗：(库名称, 目录路径, 错误提示)
+    dlg_new_lib: Option<(rune::TextEdit, rune::TextEdit, Option<String>)>,
     steam: data::SteamStatus,
     perf: PerfView,
     /// 鼠标是否停在性能读数条 / 详情卡片上
@@ -728,6 +742,255 @@ impl App {
         }
     }
 
+    /// 右下角提示：成功（绿色）
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            msg: msg.into(),
+            kind: 1,
+            until: Instant::now() + Duration::from_millis(3200),
+        });
+    }
+
+    /// 右下角提示：信息（蓝色）
+    fn toast_info(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            msg: msg.into(),
+            kind: 0,
+            until: Instant::now() + Duration::from_millis(3200),
+        });
+    }
+
+    /// 右下角提示：错误（红色，停留久一点）
+    fn toast_err(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            msg: msg.into(),
+            kind: 2,
+            until: Instant::now() + Duration::from_millis(4200),
+        });
+    }
+
+    /// 改一个设置键并写回 settings.json（失败只提示，不影响内存里的状态）
+    fn persist(&mut self, key: &str, value: serde_json::Value) {
+        if let Some(obj) = self.settings_raw.as_object_mut() {
+            obj.insert(key.to_owned(), value);
+        }
+        if let Err(e) = data::save_settings_raw(&self.settings_raw) {
+            self.toast_err(format!("保存设置失败：{e}"));
+        }
+    }
+
+    /// 把内存里的库列表整份同步进 settings_raw（并写盘）
+    fn sync_libraries_raw(&mut self) {
+        let arr: Vec<serde_json::Value> = self
+            .settings
+            .libraries
+            .iter()
+            .map(|l| {
+                serde_json::json!({
+                    "id": l.id,
+                    "name": l.name,
+                    "path": l.path,
+                    "kind": l.kind,
+                    "gameDir": l.game_dir,
+                    "createdAt": l.created_at,
+                })
+            })
+            .collect();
+        if let Some(obj) = self.settings_raw.as_object_mut() {
+            obj.insert("libraries".to_owned(), serde_json::Value::Array(arr));
+        }
+        if let Err(e) = data::save_settings_raw(&self.settings_raw) {
+            self.toast_err(format!("保存设置失败：{e}"));
+        }
+    }
+
+    /// 按当前库重新读一遍 MOD 列表
+    fn reload_library(&mut self) {
+        let root = self
+            .settings
+            .active_library()
+            .map(|l| PathBuf::from(&l.path))
+            .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
+        let (mods, enabled) = data::load_data(&root);
+        self.mods = mods;
+        self.enabled = enabled;
+        self.selected = None;
+        self.filter = 0;
+        if let Ok(mut st) = self.store.lock() {
+            st.thumbs.clear();
+        }
+        self.recompute();
+    }
+
+    /// 切到某个自建库（游戏库不能当工作库）
+    fn activate_library(&mut self, id: &str) {
+        let Some(lib) = self.settings.libraries.iter().find(|l| l.id == id).cloned() else {
+            return;
+        };
+        if lib.kind != "folder" {
+            self.toast_err("游戏目录不能当 MOD 库用：请先新建一个自建库");
+            return;
+        }
+        self.settings.active_library_id = Some(id.to_owned());
+        self.persist("activeLibraryId", serde_json::json!(id));
+        self.reload_library();
+        self.toast(format!("已切换到库「{}」", lib.name));
+    }
+
+    fn open_rename_dialog(&mut self, id: &str) {
+        let name = self
+            .settings
+            .libraries
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.name.clone())
+            .unwrap_or_default();
+        self.dlg_new_lib = None;
+        self.dlg_rename = Some((id.to_owned(), rune::TextEdit::new(&name)));
+    }
+
+    fn submit_rename_dialog(&mut self) {
+        let Some((id, input)) = self.dlg_rename.take() else {
+            return;
+        };
+        let name = input.text.trim().to_owned();
+        if name.is_empty() {
+            self.toast_err("库名称不能为空");
+            self.dlg_rename = Some((id, input));
+            return;
+        }
+        let Some(lib) = self.settings.libraries.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        lib.name = name.clone();
+        self.sync_libraries_raw();
+        self.toast(format!("已重命名为「{name}」"));
+    }
+
+    fn open_new_library_dialog(&mut self) {
+        if let Some(existing) = self.settings.mod_libraries().first() {
+            self.toast_err(format!(
+                "目前只支持一个自建库，已经有「{}」了。请先移除它再新建。",
+                existing.name
+            ));
+            return;
+        }
+        self.dlg_rename = None;
+        self.dlg_new_lib = Some((
+            rune::TextEdit::new(""),
+            rune::TextEdit::new(""),
+            None,
+        ));
+    }
+
+    fn submit_new_library_dialog(&mut self) {
+        let Some((name_in, path_in, _)) = &self.dlg_new_lib else {
+            return;
+        };
+        let name = name_in.text.trim().to_owned();
+        let path = path_in.text.trim().to_owned();
+        match self.create_library(&name, &path) {
+            Ok(created) => {
+                self.dlg_new_lib = None;
+                self.toast(format!("已创建并切换到库「{created}」"));
+            }
+            Err(e) => {
+                if let Some((_, _, err)) = self.dlg_new_lib.as_mut() {
+                    *err = Some(e);
+                }
+            }
+        }
+    }
+
+    /// 创建自建库（对应原版 `libraries::create`）：成功时设为当前库并重载列表
+    fn create_library(&mut self, name: &str, path: &str) -> Result<String, String> {
+        if let Some(existing) = self.settings.mod_libraries().first() {
+            return Err(format!(
+                "目前只支持一个自建库，已经有「{}」了。请先移除它再新建。",
+                existing.name
+            ));
+        }
+        let trimmed = path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return Err("路径为空".to_owned());
+        }
+        let dir = PathBuf::from(trimmed);
+        if !dir.exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建目录 {trimmed}: {e}"))?;
+        }
+        if !dir.is_dir() {
+            return Err(format!("不是目录: {trimmed}"));
+        }
+        let abs = dir
+            .canonicalize()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| trimmed.to_owned());
+        let abs = abs.strip_prefix(r"\\?\").unwrap_or(&abs).to_owned();
+        let norm = |s: &str| s.replace('/', "\\").to_ascii_lowercase();
+        if self
+            .settings
+            .libraries
+            .iter()
+            .any(|l| norm(&l.path) == norm(&abs))
+        {
+            return Err(format!("该目录已经是库了: {abs}"));
+        }
+        let fallback = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("新建库")
+            .to_owned();
+        let final_name = if name.trim().is_empty() {
+            fallback
+        } else {
+            name.trim().to_owned()
+        };
+        let now = data::now_millis();
+        let id = format!("lib_{now}");
+        let entry = data::LibraryEntry {
+            id: id.clone(),
+            name: final_name.clone(),
+            path: abs,
+            kind: "folder".to_owned(),
+            game_dir: None,
+            created_at: Some(now),
+        };
+        self.settings.libraries.push(entry);
+        self.settings.active_library_id = Some(id.clone());
+        self.sync_libraries_raw();
+        self.persist("activeLibraryId", serde_json::json!(id));
+        self.reload_library();
+        Ok(final_name)
+    }
+
+    /// 自动探测游戏目录：找到后写回 settings.json 并注册/更新游戏库
+    fn detect_game_dir(&mut self) {
+        let Some(loc) = data::detect_game_dir() else {
+            self.toast_err("没有找到 Left 4 Dead 2 的安装目录，请在设置里手动指定");
+            return;
+        };
+        self.settings.game_dir = Some(loc.game_dir.clone());
+        self.settings.game_dir_source = Some(loc.source.clone());
+        if let Some(existing) = self.settings.libraries.iter_mut().find(|l| l.kind == "game") {
+            existing.path = loc.addons_dir.clone();
+            existing.game_dir = Some(loc.game_dir.clone());
+            existing.name = "Left 4 Dead 2".to_owned();
+        } else {
+            self.settings.libraries.push(data::LibraryEntry {
+                id: "game".to_owned(),
+                name: "Left 4 Dead 2".to_owned(),
+                path: loc.addons_dir.clone(),
+                kind: "game".to_owned(),
+                game_dir: Some(loc.game_dir.clone()),
+                created_at: Some(data::now_millis()),
+            });
+        }
+        self.persist("gameDir", serde_json::json!(loc.game_dir));
+        self.persist("gameDirSource", serde_json::json!(loc.source));
+        self.sync_libraries_raw();
+        self.toast(format!("已找到游戏目录：{}", loc.game_dir));
+    }
+
     fn toggle(&mut self, idx: usize) {
         if let Some(m) = self.mods.get_mut(idx) {
             m.enabled = !m.enabled;
@@ -775,8 +1038,13 @@ fn find_first_vpk(root: &Path) -> Option<String> {
 }
 
 fn init() -> App {
-    let (mods, enabled) = data::load_data();
     let settings = load_settings();
+    let settings_raw = data::load_settings_raw();
+    let lib_root = settings
+        .active_library()
+        .map(|l| PathBuf::from(&l.path))
+        .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
+    let (mods, enabled) = data::load_data(&lib_root);
     let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
     let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
@@ -809,6 +1077,10 @@ fn init() -> App {
         })),
         nav: 0,
         settings,
+        settings_raw,
+        toast: None,
+        dlg_rename: None,
+        dlg_new_lib: None,
         steam: data::steam_status(),
         perf: PerfView::default(),
         perf_hover: false,
@@ -947,6 +1219,14 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
 
     let now = Instant::now();
     let mut dirty = false;
+    if let Some(t) = &s.toast {
+        if Instant::now() >= t.until {
+            s.toast = None;
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(250));
+        }
+    }
 
     // 悬停详情卡片的延迟收起
     if let Some(at) = s.perf_hide_at {
@@ -1471,6 +1751,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.fav_open {
         root = root.child(views::workshop::favorites_dialog(s, k));
+    }
+    if let Some(ov) = views::dialogs::overlay(s, k) {
+        root = root.child(ov);
+    }
+    if let Some(host) = views::dialogs::toast_host(s, k) {
+        root = root.child(host);
     }
     root
 }

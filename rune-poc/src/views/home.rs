@@ -29,9 +29,10 @@ fn dot(on: bool) -> El {
     }
 }
 
-fn page_head(_s: &App, k: &Kit) -> El {
+fn page_head(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let scanning = false;
+    let can_create = s.settings.mod_libraries().is_empty();
     row()
         .w_full()
         .items_start()
@@ -64,14 +65,18 @@ fn page_head(_s: &App, k: &Kit) -> El {
                     true,
                     |_s: &mut App, _tx: &mut Tx| {},
                 ))
-                .child(button(
-                    k,
-                    "新建库",
-                    Some(&PLUS),
-                    BtnKind::Primary,
-                    true,
-                    |_s: &mut App, _tx: &mut Tx| {},
-                )),
+                .children(if can_create {
+                    Some(button(
+                        k,
+                        "新建库",
+                        Some(&PLUS),
+                        BtnKind::Primary,
+                        true,
+                        |s: &mut App, _tx: &mut Tx| s.open_new_library_dialog(),
+                    ))
+                } else {
+                    None
+                }),
         )
 }
 
@@ -166,7 +171,7 @@ fn hero_card(s: &App, k: &Kit) -> El {
                     Some(&CROSSHAIR),
                     BtnKind::Normal,
                     true,
-                    |_s: &mut App, _tx: &mut Tx| {},
+                    |s: &mut App, _tx: &mut Tx| s.detect_game_dir(),
                 ))
                 .child(button(
                     k,
@@ -379,6 +384,10 @@ fn steam_card(s: &App, k: &Kit) -> El {
                 .hover_fill(hex("#16191f").unwrap().alpha(0.05))
                 .cursor(rune::Cursor::Pointer)
                 .label("刷新 Steam 状态")
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    s.steam = crate::data::steam_status();
+                    s.toast_info("已刷新 Steam 状态");
+                })
                 .child(icon(&REFRESH, 13.0).color(c.text_faint)),
         );
 
@@ -569,6 +578,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
     for lib in libs {
         let active = lib.id == active_id;
         let id = lib.id.clone();
+        let rid = lib.id.clone();
         let path = lib.path.clone();
         let name = lib.name.clone();
         let border = if active {
@@ -593,9 +603,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
                 None,
                 BtnKind::Normal,
                 true,
-                move |s: &mut App, _tx: &mut Tx| {
-                    s.settings.active_library_id = Some(id.clone());
-                },
+                move |s: &mut App, _tx: &mut Tx| s.activate_library(&id),
             )
         };
         cards.push(
@@ -673,10 +681,53 @@ fn libs_block(s: &App, k: &Kit) -> El {
                                 .w(0.0)
                                 .grow(1.0),
                         )
-                        .child(icon_button(k, &PENCIL, "重命名库", |_s, _tx| {}))
+                        .child(icon_button(k, &PENCIL, "重命名库", move |s, _tx| {
+                            s.open_rename_dialog(&rid);
+                        }))
                         .child(icon_button(k, &EXTERNAL, "打开目录", move |_s, tx| {
                             let _ = tx.open_path(path.clone());
                         })),
+                ),
+        );
+    }
+
+    if s.settings.mod_libraries().is_empty() {
+        cards.push(
+            row()
+                .w(320.0)
+                .gap(11.0)
+                .center_y()
+                .px(14.0)
+                .py(16.0)
+                .radius(12.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .hover_border(hex("#c62f24").unwrap().alpha(0.3))
+                .cursor(rune::Cursor::Pointer)
+                .label("新建 MOD 库".to_owned())
+                .on_press(|s: &mut App, _tx: &mut Tx| s.open_new_library_dialog())
+                .child(
+                    row()
+                        .size(32.0, 32.0)
+                        .radius(9.0)
+                        .center()
+                        .fill(hex("#16191f").unwrap().alpha(0.045))
+                        .child(icon(&PLUS, 17.0).color(c.text_muted)),
+                )
+                .child(
+                    col()
+                        .gap(2.0)
+                        .min_w(0.0)
+                        .child(
+                            text("新建 MOD 库".to_owned())
+                                .font(TextStyle::new(13.0, 600.0))
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text("指定任意目录，把 mod 分门别类存放".to_owned())
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(c.text_faint),
+                        ),
                 ),
         );
     }
