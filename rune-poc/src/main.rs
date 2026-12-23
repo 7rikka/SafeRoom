@@ -19,6 +19,7 @@ use serde::Deserialize;
 mod characters;
 mod data;
 mod favorites;
+mod game;
 mod groups;
 mod icons;
 mod net;
@@ -170,6 +171,11 @@ struct App {
     win_h: f32,
     // ---- 扫描 ----
     scanning: bool,
+    /// 启动时的自动扫描（不弹「扫描完成」提示）
+    auto_scan_done: bool,
+    scan_quiet: bool,
+    /// 最近一次扫描耗时（毫秒），对应原版 lastScan.elapsedMs
+    scan_elapsed_ms: Option<u64>,
     scan_slot: Arc<Mutex<Option<Result<scan::ScanOutcome, String>>>>,
     /// 重命名库弹窗：(库 id, 输入框)
     dlg_rename: Option<(String, rune::TextEdit)>,
@@ -331,6 +337,9 @@ impl App {
         // 统计仍按整库（不受合集隐藏影响）
         let mut base: Vec<usize> = Vec::with_capacity(self.mods.len());
         for (i, m) in self.mods.iter().enumerate() {
+            if m.archived {
+                continue;
+            }
             if !q.is_empty() && !m.matches(&q) {
                 continue;
             }
@@ -355,7 +364,9 @@ impl App {
                 .iter()
                 .filter_map(|mk| {
                     let k = mk.replace('\\', "/").to_ascii_lowercase();
-                    self.mods.iter().position(|m| m.key.to_lowercase() == k)
+                    self.mods
+                        .iter()
+                        .position(|m| !m.archived && m.key.to_lowercase() == k)
                 })
                 .collect()
         };
@@ -374,10 +385,13 @@ impl App {
             }
         }
         let mut shown: Vec<Block> = Vec::new();
-        if self.sort == 3 {
+        if self.sort == 4 {
             // 按加载顺序：合集在第一顺位成员出现的位置占一块
             let mut emitted: HashSet<usize> = HashSet::new();
             for i in 0..self.mods.len() {
+                if self.mods[i].archived {
+                    continue;
+                }
                 let k = self.mods[i].key.replace('\\', "/").to_ascii_lowercase();
                 if let Some(&gi) = group_of.get(&k) {
                     if emitted.insert(gi) {
@@ -404,7 +418,8 @@ impl App {
             }
         } else {
             let mut mods: Vec<usize> = base
-                .into_iter()
+                .iter()
+                .copied()
                 .filter(|&i| {
                     let k = self.mods[i].key.replace('\\', "/").to_ascii_lowercase();
                     !group_of.contains_key(&k) && filter_ok(&self.mods[i])
@@ -418,6 +433,12 @@ impl App {
                         .cmp(&self.mods[b].title.to_lowercase())
                 }),
                 2 => mods.sort_by(|&a, &b| self.mods[b].size.cmp(&self.mods[a].size)),
+                3 => mods.sort_by(|&a, &b| {
+                    self.mods[b]
+                        .modified_at
+                        .unwrap_or(0)
+                        .cmp(&self.mods[a].modified_at.unwrap_or(0))
+                }),
                 _ => {}
             }
             let mut gs = visible_groups.clone();
@@ -1037,7 +1058,16 @@ impl App {
             .active_library()
             .map(|l| PathBuf::from(&l.path))
             .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
-        let (mods, enabled) = data::load_data(&root);
+        let (mut mods, mut enabled) = data::load_data(&root);
+        if let Some(dir) = self.settings.game_dir() {
+            let pairs: Vec<(String, u64)> = mods.iter().map(|m| (m.key.clone(), m.size)).collect();
+            if let Some(inst) = game::installed_keys(&root, &dir, &pairs) {
+                for m in mods.iter_mut() {
+                    m.enabled = inst.contains(&m.key);
+                }
+                enabled = inst;
+            }
+        }
         self.mods = mods;
         self.enabled = enabled;
         self.groups = groups::load(&root);
@@ -1207,6 +1237,33 @@ impl App {
             return;
         }
         self.scanning = true;
+        self.scan_quiet = false;
+        if let Ok(mut g) = self.scan_slot.lock() {
+            *g = None;
+        }
+        let slot = self.scan_slot.clone();
+        std::thread::spawn(move || {
+            let r = scan::scan(&root);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 启动时自动扫一遍库（原版每次启动都会重新扫描，用来刷新「扫描耗时」与列表）
+    fn start_scan_auto(&mut self) {
+        if self.scanning {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            return;
+        };
+        let root = PathBuf::from(&lib.path);
+        if !root.is_dir() {
+            return;
+        }
+        self.scanning = true;
+        self.scan_quiet = true;
         if let Ok(mut g) = self.scan_slot.lock() {
             *g = None;
         }
@@ -1254,6 +1311,20 @@ impl App {
             .unwrap_or_else(|| PathBuf::from(MOD_ROOT))
     }
 
+    /// 把当前库的启停状态同步到游戏 addons 与 addonlist.txt（没配游戏目录时什么都不做）
+    fn sync_game_addons(&mut self) {
+        let Some(dir) = self.settings.game_dir() else { return };
+        let root = self.active_lib_root();
+        let list: Vec<(String, u64, bool)> = self
+            .mods
+            .iter()
+            .map(|m| (m.key.clone(), m.size, m.enabled))
+            .collect();
+        if let Err(e) = game::sync_game(Path::new(&dir), &root, &list) {
+            self.toast_err(e);
+        }
+    }
+
     /// 单个 MOD 启停：更新内存并写回库内 state.json
     fn set_mod_enabled(&mut self, idx: usize, on: bool) {
         let Some(m) = self.mods.get_mut(idx) else {
@@ -1273,6 +1344,7 @@ impl App {
         if let Err(e) = data::update_enabled_state(&root, &[(key, on)]) {
             self.toast_err(format!("保存启用状态失败：{e}"));
         }
+        self.sync_game_addons();
         self.recompute();
     }
 
@@ -1336,11 +1408,14 @@ impl App {
         }
         let root = self.active_lib_root();
         match data::update_enabled_state(&root, &updates) {
-            Ok(()) => self.toast(format!(
-                "已{} {} 个 MOD",
-                if on { "启用" } else { "禁用" },
-                updates.len()
-            )),
+            Ok(()) => {
+                self.toast(format!(
+                    "已{} {} 个 MOD",
+                    if on { "启用" } else { "禁用" },
+                    updates.len()
+                ));
+                self.sync_game_addons();
+            }
             Err(e) => self.toast_err(format!("保存启用状态失败：{e}")),
         }
         self.recompute();
@@ -1405,11 +1480,14 @@ impl App {
         }
         let root = self.active_lib_root();
         match data::update_enabled_state(&root, &updates) {
-            Ok(()) => self.toast(format!(
-                "已{} {} 个 MOD",
-                if on { "启用" } else { "禁用" },
-                updates.len()
-            )),
+            Ok(()) => {
+                self.toast(format!(
+                    "已{} {} 个 MOD",
+                    if on { "启用" } else { "禁用" },
+                    updates.len()
+                ));
+                self.sync_game_addons();
+            }
             Err(e) => self.toast_err(format!("保存启用状态失败：{e}")),
         }
         self.recompute();
@@ -1496,6 +1574,21 @@ impl App {
             }
         }
         if !deleted.is_empty() {
+            if let Some(dir) = self.settings.game_dir() {
+                let removed: Vec<(String, u64)> = deleted
+                    .iter()
+                    .map(|k| {
+                        let sz = self
+                            .mods
+                            .iter()
+                            .find(|m| m.key == *k)
+                            .map(|m| m.size)
+                            .unwrap_or(0);
+                        (k.clone(), sz)
+                    })
+                    .collect();
+                game::detach(Path::new(&dir), &root, &removed);
+            }
             if let Err(e) = data::forget_enabled_state(&root, &deleted) {
                 eprintln!("清理启停状态失败：{e}");
             }
@@ -1516,6 +1609,7 @@ impl App {
             self.selected = None;
             self.reload_library();
             self.picked = keep;
+            self.sync_game_addons();
         }
         if failed.is_empty() {
             if permanent {
@@ -1946,6 +2040,7 @@ impl App {
                     if on { "启用" } else { "禁用" },
                     updates.len()
                 ));
+                self.sync_game_addons();
             }
         }
         self.recompute();
@@ -1991,7 +2086,16 @@ fn init() -> App {
         .active_library()
         .map(|l| PathBuf::from(&l.path))
         .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
-    let (mods, enabled) = data::load_data(&lib_root);
+    let (mut mods, mut enabled) = data::load_data(&lib_root);
+    if let Some(dir) = settings.game_dir() {
+        let pairs: Vec<(String, u64)> = mods.iter().map(|m| (m.key.clone(), m.size)).collect();
+        if let Some(inst) = game::installed_keys(&lib_root, &dir, &pairs) {
+            for m in mods.iter_mut() {
+                m.enabled = inst.contains(&m.key);
+            }
+            enabled = inst;
+        }
+    }
     let groups = groups::load(&lib_root);
     let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
@@ -2054,6 +2158,9 @@ fn init() -> App {
         win_w: 1320.0,
         win_h: 860.0,
         scanning: false,
+        auto_scan_done: false,
+        scan_quiet: false,
+        scan_elapsed_ms: None,
         scan_slot: Arc::new(Mutex::new(None)),
         dlg_rename: None,
         dlg_new_lib: None,
@@ -2185,9 +2292,27 @@ fn init() -> App {
     if let Ok(v) = std::env::var("SR_WS_TAB") { app.ws_tab = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_TOOL_TAB") { app.tool_tab = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_QUERY") { app.query = rune::TextEdit::new(&v); }
-    if let Ok(v) = std::env::var("SR_ORDER") { if v == "1" { app.order_editing = true; app.view = 1; app.sort = 3; } }
+    if let Ok(v) = std::env::var("SR_ORDER") { if v == "1" { app.order_editing = true; app.view = 1; app.sort = 4; } }
     if let Ok(v) = std::env::var("SR_DETAIL") { app.selected = v.parse().ok(); }
     if let Ok(v) = std::env::var("SR_PICK") { for i in v.split(',').filter_map(|x| x.parse::<usize>().ok()) { if let Some(m) = app.mods.get(i) { app.picked.push(m.key.clone()); } } }
+    if let Ok(v) = std::env::var("SR_TEST_GAME") {
+        let base = PathBuf::from(&v);
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::create_dir_all(base.join("lib/a"));
+        let _ = std::fs::create_dir_all(base.join("game/left4dead2/addons"));
+        let _ = std::fs::write(base.join("lib/a/a.vpk"), b"hello");
+        let _ = std::fs::write(base.join("game/left4dead2/addonlist.txt"), "\"AddonList\"\n{\n\t\"old.vpk\"\t\t\"1\"\n}\n");
+        let mods = vec![("a/a.vpk".to_string(), 5u64, true)];
+        let r1 = game::sync_game(&base.join("game"), &base.join("lib"), &mods);
+        let gs = base.join("game").to_string_lossy().to_string();
+        let inst = game::installed_keys(&base.join("lib"), &gs, &[("a/a.vpk".to_string(), 5)]);
+        let al = std::fs::read_to_string(base.join("game/left4dead2/addonlist.txt")).unwrap_or_default();
+        let mods2 = vec![("a/a.vpk".to_string(), 5u64, false)];
+        let r2 = game::sync_game(&base.join("game"), &base.join("lib"), &mods2);
+        let exists = base.join("game/left4dead2/addons/a.vpk").exists();
+        let al2 = std::fs::read_to_string(base.join("game/left4dead2/addonlist.txt")).unwrap_or_default();
+        let _ = std::fs::write(base.join("result.txt"), format!("r1={r1:?} inst={inst:?} al={al:?} r2={r2:?} exists_after={exists} al2={al2:?}"));
+    }
     if let Ok(v) = std::env::var("SR_SCROLL") {
         if let Ok(mut g) = DBG_SCROLL.get_or_init(|| Mutex::new(None)).lock() { *g = Some(v); }
         DBG_FRAMES.store(70, Ordering::Relaxed);
@@ -2224,6 +2349,13 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
 
     let now = Instant::now();
     let mut dirty = false;
+    if !s.auto_scan_done {
+        s.auto_scan_done = true;
+        if s.settings.active_library().is_some() {
+            s.start_scan_auto();
+            dirty = true;
+        }
+    }
     // 设置页改了字段后自动写回 settings.json（每 120ms 比对一次，避免每帧序列化）
     if now >= s.settings_check_at {
         s.settings_check_at = now + Duration::from_millis(120);
@@ -2250,18 +2382,22 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                     let at = data::now_millis();
                     s.settings.last_scan_at = Some(at);
                     s.settings.last_scan_count = Some(out.total as u64);
+                    s.scan_elapsed_ms = Some(out.elapsed_ms as u64);
                     s.persist("lastScanAt", serde_json::json!(at));
                     s.persist("lastScanCount", serde_json::json!(out.total as u64));
                     s.reload_library();
-                    let warn = if out.warnings.is_empty() {
-                        String::new()
-                    } else {
-                        format!("，{} 条警告", out.warnings.len())
-                    };
-                    s.toast(format!(
-                        "扫描完成：{} 个 MOD，{} 个启用{}（{} ms，缓存命中 {}）",
-                        out.total, out.enabled, warn, out.elapsed_ms, out.from_cache
-                    ));
+                    if !s.scan_quiet {
+                        let warn = if out.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("，{} 条警告", out.warnings.len())
+                        };
+                        s.toast(format!(
+                            "扫描完成：{} 个 MOD，{} 个启用{}（{} ms，缓存命中 {}）",
+                            out.total, out.enabled, warn, out.elapsed_ms, out.from_cache
+                        ));
+                    }
+                    s.scan_quiet = false;
                 }
                 Err(e) => s.toast_err(format!("扫描失败：{e}")),
             }
@@ -2479,6 +2615,13 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                                 tags: Vec::new(),
                                 desc: String::new(),
                                 cover,
+                                published_at: None,
+                                modified_at: Some(data::now_millis()),
+                                valid: true,
+                                versions: 1,
+                                group_id: None,
+                                sha1: None,
+                                archived: false,
                             },
                         );
                         s.recompute();

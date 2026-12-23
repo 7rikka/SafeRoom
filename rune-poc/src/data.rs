@@ -26,12 +26,19 @@ struct ModEntry {
     workshop_description: Option<String>,
     has_image: bool,
     enabled: bool,
+    published_at: Option<u64>,
+    modified_at: Option<u64>,
+    valid: Option<bool>,
+    versions: Option<u32>,
+    group_id: Option<String>,
+    sha1: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct CacheRecord {
     cover_name: Option<String>,
+    mtime: Option<u64>,
     entry: ModEntry,
 }
 
@@ -66,6 +73,32 @@ pub struct ModItem {
     pub tags: Vec<String>,
     pub desc: String,
     pub cover: Option<PathBuf>,
+    /// 工坊发表时间（毫秒）
+    pub published_at: Option<u64>,
+    /// 文件修改时间（毫秒）
+    pub modified_at: Option<u64>,
+    /// VPK 能否解析（解析失败的会在列表打「无法解析」）
+    pub valid: bool,
+    /// 同名版本数（>1 显示「多版本」）
+    pub versions: u32,
+    /// 所属合集 id（扫描缓存里的旧字段）
+    pub group_id: Option<String>,
+    /// 文件 sha1（详情里展示）
+    pub sha1: Option<String>,
+    /// 更新时留档的旧版本（`<id>_v1.vpk`，同基名下还有当前版本）：不进列表与统计，只算进占用空间
+    pub archived: bool,
+}
+
+/// `foo_v1.vpk` / `foo_v2.vpk` 这类更新时留档的旧版本
+fn archived_base_key(key: &str) -> Option<String> {
+    let lower = key.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".vpk")?;
+    let idx = stem.rfind("_v")?;
+    let digits = &stem[idx + 2..];
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!("{}.vpk", &key[..idx]))
 }
 
 impl ModItem {
@@ -307,6 +340,13 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
     let state: StateFile = read_json(dir.join("state.json"));
     let order: OrderFile = read_json(dir.join("order.json"));
 
+    // 更新时留档的旧版本（`<id>_v1.vpk`）：同基名下还有当前版本时不算单独一条 MOD
+    let all_keys: HashSet<String> = cache.entries.keys().cloned().collect();
+    let is_archived = |k: &str| -> bool {
+        archived_base_key(k)
+            .map(|base| all_keys.contains(&base))
+            .unwrap_or(false)
+    };
     let mut keys: Vec<String> = Vec::with_capacity(cache.entries.len());
     let mut seen: HashSet<String> = HashSet::with_capacity(cache.entries.len());
     for k in order.order {
@@ -329,7 +369,9 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
         let Some(rec) = cache.entries.remove(&key) else {
             continue;
         };
+        let rec_mtime = rec.mtime.unwrap_or(0);
         let e = rec.entry;
+        let archived = is_archived(&key);
         let wid = e.workshop_id.clone().unwrap_or_default();
         let title = non_empty(e.custom_title.as_deref())
             .or_else(|| non_empty(e.cn_title.as_deref()))
@@ -375,6 +417,13 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             tags: e.tags,
             desc,
             cover,
+            published_at: e.published_at,
+            modified_at: e.modified_at.or(Some(rec_mtime)),
+            valid: e.valid.unwrap_or(true),
+            versions: e.versions.unwrap_or(1),
+            group_id: e.group_id.clone(),
+            sha1: e.sha1.clone(),
+            archived,
         });
     }
     (mods, enabled)

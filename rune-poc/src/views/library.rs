@@ -23,7 +23,11 @@ fn head(s: &App, k: &Kit) -> El {
         .unwrap_or_else(|| "MOD 库".to_owned());
     let is_game = lib.map(|l| l.kind == "game").unwrap_or(false);
     let total_size: u64 = s.mods.iter().map(|m| m.size).sum();
-    let mut sub = format!("共 {} 个 Mod · 占用 {}", s.mods.len(), fmt_size(total_size));
+    let total = s.mods.iter().filter(|m| !m.archived).count();
+    let mut sub = format!("共 {} 个 Mod · 占用 {}", total, fmt_size(total_size));
+    if let Some(ms) = s.scan_elapsed_ms {
+        sub.push_str(&format!(" · 扫描耗时 {ms} ms"));
+    }
     if let Some(at) = s.settings.last_scan_at {
         sub.push_str(&format!(" · 上次扫描 {}", crate::data::format_relative(Some(at))));
     }
@@ -243,7 +247,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 s.order_editing = false;
             } else {
                 s.order_editing = true;
-                s.sort = 3;
+                s.sort = 4;
                 s.view = 1;
                 s.recompute();
                 s.toast_info("上下箭头调整加载顺序，靠上的先加载");
@@ -529,7 +533,7 @@ fn list_row(s: &App, idx: usize) -> El {
                     idx + 1 >= s.mods.len(),
                     move |s: &mut App, _tx: &mut Tx| s.move_mod(idx, 1),
                 ))
-        } else if s.sort == 3 {
+        } else if s.sort == 4 {
             row().child(
                 text(format!("#{}", idx + 1))
                     .font(k.ty.caption())
@@ -966,7 +970,7 @@ pub fn library_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(c.page)
+        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
         .px(26.0)
         .pt(22.0)
         .pb(26.0)

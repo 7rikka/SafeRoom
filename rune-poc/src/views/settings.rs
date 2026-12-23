@@ -3066,7 +3066,7 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         .key("settings-view")
         .w_full()
         .h_full()
-        .fill(c.page)
+        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
         .child(head)
         .child(
             row()

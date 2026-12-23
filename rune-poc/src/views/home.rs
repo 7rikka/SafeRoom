@@ -114,8 +114,8 @@ fn hero_card(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let game_dir = s.settings.game_dir();
     let ready = game_dir.is_some();
-    let total = s.mods.len();
-    let enabled = s.mods.iter().filter(|m| m.enabled).count();
+    let total = s.mods.iter().filter(|m| !m.archived).count();
+    let enabled = s.mods.iter().filter(|m| m.enabled && !m.archived).count();
     let total_size: u64 = s.mods.iter().map(|m| m.size).sum();
     let pct = if total == 0 {
         0.0
@@ -361,6 +361,33 @@ fn version_block(s: &App, k: &Kit) -> El {
 fn steam_card(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let st = &s.steam;
+    let mut actions = row().gap(6.0).center_y();
+    if st.installed && st.running && st.logged_in {
+        actions = actions.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .gap(5.0)
+                .center_y()
+                .radius(6.0)
+                .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                .cursor(rune::Cursor::Pointer)
+                .label("管理已订阅的 L4D2 MOD")
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    if s.settings.steam_api_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
+                        s.toast_info("订阅管理需要连接 Steam Web API，当前版本暂未接入");
+                    } else {
+                        s.toast_info("订阅列表、订阅与取消订阅只能通过 Steam Web API 操作：请在「设置 → 访问模式」填入 Steam Web API Key");
+                    }
+                })
+                .child(icon(&WORKSHOP, 12.0).color(c.text_faint))
+                .child(
+                    text("订阅管理")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                ),
+        );
+    }
     let head = row()
         .w_full()
         .center_y()
@@ -371,24 +398,26 @@ fn steam_card(s: &App, k: &Kit) -> El {
                 .gap(6.0)
                 .child(icon(&STEAMID, 15.0).color(c.text_faint))
                 .child(
-                    text("Steam")
+                    text("STEAM")
                         .font(TextStyle::new(10.0, 600.0).tracking(1.6))
                         .color(c.text_faint),
                 ),
         )
         .child(
-            row()
-                .size(24.0, 24.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(hex("#16191f").unwrap().alpha(0.05))
-                .cursor(rune::Cursor::Pointer)
-                .label("刷新 Steam 状态")
-                .on_press(|s: &mut App, _tx: &mut Tx| {
-                    s.steam = crate::data::steam_status();
-                    s.toast_info("已刷新 Steam 状态");
-                })
-                .child(icon(&REFRESH, 13.0).color(c.text_faint)),
+            actions.child(
+                row()
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .center()
+                    .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                    .cursor(rune::Cursor::Pointer)
+                    .label("刷新 Steam 状态")
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.steam = crate::data::steam_status();
+                        s.toast_info("已刷新 Steam 状态");
+                    })
+                    .child(icon(&REFRESH, 13.0).color(c.text_faint)),
+            ),
         );
 
     let mut body = col().w_full().gap(10.0);
@@ -527,7 +556,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                     ),
             )
             .child(
-                text("好友动态需要 Steam Web API，暂未接入。")
+                text("暂无好友在玩 L4D2。")
                     .font(TextStyle::new(11.5, 400.0))
                     .color(c.text_faint)
                     .wrap(),
@@ -545,6 +574,16 @@ fn steam_card(s: &App, k: &Kit) -> El {
         .border(1.0, c.border_base)
         .child(head)
         .child(body)
+        .child(row().w_full().grow(1.0))
+        .child(
+            text(if st.installed && st.running && st.logged_in {
+                "更新于刚刚".to_owned()
+            } else {
+                String::new()
+            })
+            .font(TextStyle::new(10.5, 400.0))
+            .color(c.text_faint),
+        )
 }
 
 fn top_row(s: &App, k: &Kit) -> El {
@@ -572,7 +611,10 @@ fn libs_block(s: &App, k: &Kit) -> El {
         .active_library()
         .map(|l| l.name.clone())
         .unwrap_or_else(|| "无".to_owned());
-    let scan_label = format_relative(s.settings.last_scan_at);
+    let scan_label = match s.scan_elapsed_ms {
+        Some(ms) => format!("{} · {ms} ms", format_relative(s.settings.last_scan_at)),
+        None => format_relative(s.settings.last_scan_at),
+    };
     let libs = s.settings.mod_libraries();
     let mut cards: Vec<El> = Vec::new();
     for lib in libs {
@@ -856,5 +898,5 @@ pub fn home_view(s: &App, k: &Kit) -> El {
         .child(top_row(s, k))
         .child(libs_block(s, k))
         .child(quick_block(k))
-        .fill(c.page)
+        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
 }

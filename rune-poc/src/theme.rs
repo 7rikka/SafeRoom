@@ -67,17 +67,19 @@ pub fn build_kit() -> Kit {
     });
     k
 }
+/// 对齐原版 `formatBytes`：>=100 取整，否则一位小数（单位 B/KB/MB/GB/TB）
 pub fn fmt_size(bytes: u64) -> String {
-    const KB: f64 = 1024.0;
+    if bytes == 0 {
+        return "0 B".to_owned();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let b = bytes as f64;
-    if b < KB {
-        format!("{bytes} B")
-    } else if b < KB * KB {
-        format!("{:.1} KB", b / KB)
-    } else if b < KB * KB * KB {
-        format!("{:.1} MB", b / KB / KB)
+    let exp = ((b.ln() / 1024f64.ln()).floor() as usize).min(UNITS.len() - 1);
+    let value = b / 1024f64.powi(exp as i32);
+    if value >= 100.0 || exp == 0 {
+        format!("{:.0} {}", value, UNITS[exp])
     } else {
-        format!("{:.2} GB", b / KB / KB / KB)
+        format!("{:.1} {}", value, UNITS[exp])
     }
 }
 

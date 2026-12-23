@@ -4567,7 +4567,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .fill(c.page)
+        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
         .px(26.0)
         .pt(22.0)
         .pb(26.0)
