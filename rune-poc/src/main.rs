@@ -21,6 +21,7 @@ mod data;
 mod icons;
 mod net;
 mod perf;
+mod servers;
 mod soundcache;
 mod steamid;
 mod theme;
@@ -135,6 +136,22 @@ struct App {
     sc_filter: usize,
     sc_page: usize,
     sc_sel: Option<usize>,
+    // ---- 工具箱 · 服务器 ----
+    srv_region: usize,
+    srv_input: rune::TextEdit,
+    srv_keyword: rune::TextEdit,
+    srv_busy: bool,
+    srv_error: Option<String>,
+    srv_list: Vec<servers::ServerInfo>,
+    srv_slot: Arc<Mutex<Option<Result<Vec<servers::ServerInfo>, String>>>>,
+    srv_filter: usize,
+    srv_page: usize,
+    srv_sel: Option<String>,
+    srv_one_busy: bool,
+    srv_one_slot: Arc<Mutex<Option<Result<(servers::ServerInfo, Vec<servers::PlayerInfo>), String>>>>,
+    srv_one: Option<servers::ServerInfo>,
+    srv_one_error: Option<String>,
+    srv_players: Option<Vec<servers::PlayerInfo>>,
 }
 
 impl App {
@@ -300,6 +317,66 @@ impl App {
         }
     }
 
+    /// 服务器：后台线程搜索当前区域的服务器列表
+    fn srv_search(&mut self) {
+        if self.srv_busy {
+            return;
+        }
+        const REGIONS: [&str; 9] = [
+            "asia", "eu", "us-east", "us-west", "sa", "au", "me", "af", "all",
+        ];
+        let region = REGIONS.get(self.srv_region).copied().unwrap_or("asia").to_owned();
+        self.srv_busy = true;
+        self.srv_error = None;
+        if let Ok(mut g) = self.srv_slot.lock() {
+            *g = None;
+        }
+        let settings = self.settings.clone();
+        let slot = self.srv_slot.clone();
+        std::thread::spawn(move || {
+            let r = servers::browse(&region, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 服务器：后台 A2S 查询单台服务器（信息 + 玩家列表）
+    fn srv_query_one(&mut self, addr: &str) {
+        let addr = addr.trim().to_owned();
+        if addr.is_empty() {
+            self.srv_one_error = Some("请先填入服务器地址，例如 1.2.3.4:27015".to_owned());
+            return;
+        }
+        if servers::parse_addr(&addr).is_err() {
+            self.srv_one_error = Some(format!(
+                "服务器地址格式应为 ip:端口，例如 1.2.3.4:27015（收到 {addr}）"
+            ));
+            return;
+        }
+        if self.srv_one_busy {
+            return;
+        }
+        self.srv_one_busy = true;
+        self.srv_one_error = None;
+        self.srv_players = None;
+        if let Ok(mut g) = self.srv_one_slot.lock() {
+            *g = None;
+        }
+        let slot = self.srv_one_slot.clone();
+        std::thread::spawn(move || {
+            let r = servers::query(&addr, std::time::Duration::from_millis(2000)).map(|info| {
+                let players =
+                    servers::query_players(&addr, std::time::Duration::from_millis(1500))
+                        .unwrap_or_default();
+                (info, players)
+            });
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
     /// 音效缓存：目录变化后刷新右侧「当前目录缓存」概览
     fn sc_refresh_overview(&mut self) {
         self.sc_overview = None;
@@ -437,6 +514,12 @@ fn init() -> App {
     let set_args_input = rune::TextEdit::new(settings.launch_options.as_deref().unwrap_or(""));
     let set_ipopt = settings.download_cdn_optimize.unwrap_or(false);
     let set_bulk = settings.bulk_confirm_threshold.unwrap_or(20);
+    let srv_region = [
+        "asia", "eu", "us-east", "us-west", "sa", "au", "me", "af", "all",
+    ]
+    .iter()
+    .position(|k| Some(*k) == settings.server_region.as_deref())
+    .unwrap_or(0);
     let mut app = App {
         kit: build_kit(),
         mods,
@@ -518,6 +601,21 @@ fn init() -> App {
         sc_filter: 0,
         sc_page: 0,
         sc_sel: None,
+        srv_region,
+        srv_input: rune::TextEdit::new(""),
+        srv_keyword: rune::TextEdit::new(""),
+        srv_busy: false,
+        srv_error: None,
+        srv_list: Vec::new(),
+        srv_slot: Arc::new(Mutex::new(None)),
+        srv_filter: 0,
+        srv_page: 0,
+        srv_sel: None,
+        srv_one_busy: false,
+        srv_one_slot: Arc::new(Mutex::new(None)),
+        srv_one: None,
+        srv_one_error: None,
+        srv_players: None,
     };
     app.recompute();
     app
@@ -570,6 +668,53 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                 Err(e) => {
                     s.ws_item = None;
                     s.ws_error = Some(e);
+                }
+            }
+            dirty = true;
+        }
+    }
+
+    // 服务器列表结果回来
+    if s.srv_busy {
+        let taken = s.srv_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = taken {
+            s.srv_busy = false;
+            match res {
+                Ok(list) => {
+                    s.srv_list = list;
+                    s.srv_error = None;
+                    s.srv_page = 0;
+                    s.srv_sel = None;
+                    s.srv_one = None;
+                    s.srv_players = None;
+                    s.srv_one_error = None;
+                }
+                Err(e) => {
+                    s.srv_error = Some(e);
+                    s.srv_list.clear();
+                }
+            }
+            dirty = true;
+        }
+    }
+
+    // 单台服务器查询结果回来
+    if s.srv_one_busy {
+        let taken = s.srv_one_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = taken {
+            s.srv_one_busy = false;
+            match res {
+                Ok((info, players)) => {
+                    if let Some(row) = s.srv_list.iter_mut().find(|x| x.addr == info.addr) {
+                        *row = info.clone();
+                    }
+                    s.srv_sel = Some(info.addr.clone());
+                    s.srv_one = Some(info);
+                    s.srv_players = Some(players);
+                    s.srv_one_error = None;
+                }
+                Err(e) => {
+                    s.srv_one_error = Some(e);
                 }
             }
             dirty = true;

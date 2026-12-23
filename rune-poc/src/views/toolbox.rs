@@ -1822,6 +1822,829 @@ fn characters_pane(s: &App, k: &Kit) -> El {
     row().w_full().child(card)
 }
 
+const SERVER_REGIONS: [(&str, &str); 9] = [
+    ("asia", "亚洲"),
+    ("eu", "欧洲"),
+    ("us-east", "美东"),
+    ("us-west", "美西"),
+    ("sa", "南美"),
+    ("au", "澳洲"),
+    ("me", "中东"),
+    ("af", "非洲"),
+    ("all", "全部"),
+];
+
+fn srv_chip(k: &Kit, label: &str, active: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let c = &k.c;
+    row()
+        .h(26.0)
+        .px(9.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if active {
+            hex("#c62f24").unwrap().alpha(0.08)
+        } else {
+            hex("#f7f8fa").unwrap()
+        })
+        .border(
+            1.0,
+            if active {
+                hex("#c62f24").unwrap().alpha(0.3)
+            } else {
+                c.border_base
+            },
+        )
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                .color(if active {
+                    hex("#ac261c").unwrap()
+                } else {
+                    c.text_muted
+                }),
+        )
+}
+
+fn servers_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    const PAGE: usize = 100;
+
+    // ---- 标题 + 区域选择 + 搜索 ----
+    let mut regs = row().gap(4.0).center_y().flex_wrap();
+    for (i, (_, label)) in SERVER_REGIONS.iter().enumerate() {
+        regs = regs.child(srv_chip(k, label, s.srv_region == i, move |s, _tx| {
+            s.srv_region = i;
+        }));
+    }
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .flex_wrap()
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(icon(&crate::icons::SERVERS, 16.0).color(c.text_muted))
+                .child(
+                    text("服务器")
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(c.text_base),
+                )
+                .child(match s.srv_list.len() {
+                    0 => crate::theme::neutral_chip("未搜索", k),
+                    n => crate::theme::neutral_chip(&format!("{n} 台"), k),
+                }),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .flex_wrap()
+                .child(regs)
+                .child(button(
+                    k,
+                    if s.srv_busy { "正在搜索…" } else { "搜索服务器" },
+                    Some(&SEARCH),
+                    BtnKind::Primary,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| s.srv_search(),
+                )),
+        );
+
+    // ---- 直连查询 ----
+    let direct = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            TextInput::new(&s.srv_input)
+                .placeholder("输入服务器地址 ip:端口 直连查询")
+                .leading_icon(&SEARCH)
+                .width(Some(340.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.srv_input)
+                .on_submit(|s: &mut App, _tx: &mut Tx| {
+                    let a = s.srv_input.text.clone();
+                    s.srv_query_one(&a);
+                })
+                .build(k)
+                .key("srv-addr"),
+        )
+        .child(button(
+            k,
+            "查询这台",
+            Some(&crate::icons::SERVERS),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                let a = s.srv_input.text.clone();
+                s.srv_query_one(&a);
+            },
+        ))
+        .child(
+            text("列表来自 Steam 服务器列表，延迟由 A2S 实时探测（只测人数最多的前 200 台）".to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint),
+        );
+
+    let mut card = col()
+        .key("srv-card")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head)
+        .child(direct);
+
+    for err in [s.srv_error.as_ref(), s.srv_one_error.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#c4392c").unwrap().alpha(0.07))
+                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(hex("#ac261c").unwrap())
+                        .wrap(),
+                ),
+        );
+    }
+
+    if s.srv_busy {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#2b6ca6").unwrap().alpha(0.07))
+                .border(1.0, hex("#2b6ca6").unwrap().alpha(0.25))
+                .child(icon(&REFRESH, 14.0).color(hex("#2b6ca6").unwrap()))
+                .child(
+                    text("正在获取服务器列表并探测实时延迟，请稍候…".to_owned())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(hex("#2b6ca6").unwrap()),
+                ),
+        );
+    }
+
+    // ---- 筛选 ----
+    let kw = s.srv_keyword.text.trim().to_lowercase();
+    let by_kw: Vec<usize> = s
+        .srv_list
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| {
+            kw.is_empty()
+                || x.name.to_lowercase().contains(&kw)
+                || x.map.to_lowercase().contains(&kw)
+                || x.addr.to_lowercase().contains(&kw)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let cnt_players = by_kw.iter().filter(|&&i| s.srv_list[i].players > 0).count();
+    let cnt_open = by_kw
+        .iter()
+        .filter(|&&i| s.srv_list[i].players < s.srv_list[i].max_players)
+        .count();
+    let cnt_empty = by_kw.iter().filter(|&&i| s.srv_list[i].players == 0).count();
+    let cnt_vac = by_kw.iter().filter(|&&i| s.srv_list[i].vac).count();
+
+    let filtered: Vec<usize> = by_kw
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let x = &s.srv_list[i];
+            match s.srv_filter {
+                1 => x.players > 0,
+                2 => x.players < x.max_players,
+                3 => x.players == 0,
+                4 => x.vac,
+                _ => true,
+            }
+        })
+        .collect();
+
+    if !s.srv_list.is_empty() {
+        let live = s
+            .srv_list
+            .iter()
+            .filter(|x| x.pinged && x.ping_ms > 0)
+            .count();
+        let mut chips = row().gap(6.0).center_y().flex_wrap();
+        for (fi, label, cnt) in [
+            (0usize, "全部", by_kw.len()),
+            (1, "有玩家", cnt_players),
+            (2, "未满", cnt_open),
+            (3, "空服", cnt_empty),
+            (4, "VAC", cnt_vac),
+        ] {
+            chips = chips.child(
+                row()
+                    .h(26.0)
+                    .px(9.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(if s.srv_filter == fi {
+                        hex("#c62f24").unwrap().alpha(0.08)
+                    } else {
+                        hex("#f7f8fa").unwrap()
+                    })
+                    .border(
+                        1.0,
+                        if s.srv_filter == fi {
+                            hex("#c62f24").unwrap().alpha(0.3)
+                        } else {
+                            c.border_base
+                        },
+                    )
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.srv_filter = fi;
+                        s.srv_page = 0;
+                    })
+                    .child(
+                        text(label.to_owned())
+                            .font(TextStyle::new(11.0, if s.srv_filter == fi { 600.0 } else { 500.0 }))
+                            .color(if s.srv_filter == fi {
+                                hex("#ac261c").unwrap()
+                            } else {
+                                c.text_muted
+                            }),
+                    )
+                    .child(
+                        text(cnt.to_string())
+                            .font(TextStyle::new(10.5, 500.0))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .flex_wrap()
+                .child(
+                    text(format!(
+                        "共 {} 台 · {} 台拿到实时延迟",
+                        s.srv_list.len(),
+                        live
+                    ))
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(c.text_muted),
+                ),
+        );
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    TextInput::new(&s.srv_keyword)
+                        .placeholder("按名称 / 地图 / 地址筛选")
+                        .leading_icon(&SEARCH)
+                        .width(Some(260.0))
+                        .clear_button()
+                        .on_edit(|s: &mut App| &mut s.srv_keyword)
+                        .on_change(|s: &mut App, _tx: &mut Tx| s.srv_page = 0)
+                        .build(k)
+                        .key("srv-filter"),
+                )
+                .child(chips)
+                .child(
+                    text(format!("筛出 {} 台", filtered.len()))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+
+    // ---- 列表 + 详情 ----
+    let page_count = ((filtered.len() + PAGE - 1) / PAGE).max(1);
+    let page = s.srv_page.min(page_count - 1);
+    let slice: Vec<usize> = filtered
+        .iter()
+        .skip(page * PAGE)
+        .take(PAGE)
+        .copied()
+        .collect();
+
+    let mut list = col().w(0.0).grow(1.0).min_w(0.0).gap(2.0);
+    if s.srv_list.is_empty() {
+        list = list.child(
+            col()
+                .w_full()
+                .py(46.0)
+                .center()
+                .gap(6.0)
+                .child(icon(&crate::icons::SERVERS, 24.0).color(c.text_faint))
+                .child(
+                    text("点右上角「搜索服务器」按区域拉取 L4D2 服务器列表".to_owned())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(c.text_muted),
+                )
+                .child(
+                    text("也可以在上方直接输入 ip:端口 查询单台服务器".to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    } else {
+        let header = row()
+            .w_full()
+            .h(26.0)
+            .center_y()
+            .gap(8.0)
+            .px(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+            .child(
+                col().w(0.0).grow(1.0).min_w(0.0).child(
+                    text("名称".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            )
+            .child(
+                col().w(140.0).child(
+                    text("地图".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            )
+            .child(
+                col().w(60.0).child(
+                    text("玩家".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            )
+            .child(
+                col().w(64.0).child(
+                    text("延迟".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            )
+            .child(
+                col().w(160.0).child(
+                    text("地址".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            );
+        list = list.child(header);
+        if slice.is_empty() {
+            list = list.child(
+                col()
+                    .w_full()
+                    .py(30.0)
+                    .center()
+                    .child(
+                        text("没有匹配的服务器".to_owned())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+        for &i in &slice {
+            let x = &s.srv_list[i];
+            let active = s.srv_sel.as_deref() == Some(x.addr.as_str());
+            let addr = x.addr.clone();
+            let ping_txt = if x.pinged {
+                if x.ping_ms > 0 {
+                    format!("{} ms", x.ping_ms)
+                } else {
+                    "无响应".to_owned()
+                }
+            } else {
+                "—".to_owned()
+            };
+            let ping_color = if x.pinged && x.ping_ms > 0 {
+                if x.ping_ms < 80 {
+                    hex("#1d7a41").unwrap()
+                } else if x.ping_ms < 160 {
+                    hex("#96631a").unwrap()
+                } else {
+                    hex("#ac261c").unwrap()
+                }
+            } else {
+                c.text_faint
+            };
+            list = list.child(
+                row()
+                    .w_full()
+                    .h(30.0)
+                    .center_y()
+                    .gap(8.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(if active {
+                        hex("#c62f24").unwrap().alpha(0.08)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(hex("#16191f").unwrap().alpha(0.03))
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.srv_sel = Some(addr.clone());
+                        s.srv_players = None;
+                        s.srv_one_error = None;
+                        if !s.srv_one_busy {
+                            let a = addr.clone();
+                            s.srv_query_one(&a);
+                        }
+                    })
+                    .child(
+                        row()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .gap(6.0)
+                            .child(
+                                row().w(0.0).grow(1.0).min_w(0.0).child(
+                                    text(x.name.clone())
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(if active {
+                                            hex("#ac261c").unwrap()
+                                        } else {
+                                            c.text_base
+                                        })
+                                        .truncate(),
+                                ),
+                            )
+                            .child(if x.password {
+                                crate::theme::neutral_chip("密码", k)
+                            } else {
+                                row()
+                            })
+                            .child(if x.vac {
+                                crate::theme::neutral_chip("VAC", k)
+                            } else {
+                                row()
+                            }),
+                    )
+                    .child(
+                        col().w(140.0).child(
+                            text(x.map.clone())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        col().w(60.0).child(
+                            text(format!("{}/{}", x.players, x.max_players))
+                                .font(TextStyle::new(10.5, 500.0))
+                                .color(if x.players > 0 {
+                                    c.text_base
+                                } else {
+                                    c.text_faint
+                                }),
+                        ),
+                    )
+                    .child(
+                        col().w(64.0).child(
+                            text(ping_txt)
+                                .font(TextStyle::new(10.5, 500.0))
+                                .color(ping_color),
+                        ),
+                    )
+                    .child(
+                        col().w(160.0).child(
+                            text(x.addr.clone())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint)
+                                .truncate(),
+                        ),
+                    ),
+            );
+        }
+        list = list.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .pt(8.0)
+                .child(button(
+                    k,
+                    "上一页",
+                    None,
+                    BtnKind::Ghost,
+                    true,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        s.srv_page = s.srv_page.saturating_sub(1);
+                    },
+                ))
+                .child(
+                    text(format!("{} / {}", page + 1, page_count))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                )
+                .child(button(
+                    k,
+                    "下一页",
+                    None,
+                    BtnKind::Ghost,
+                    true,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        s.srv_page = s.srv_page.saturating_add(1);
+                    },
+                ))
+                .child(
+                    text(format!("每页 {PAGE} 台 · 共 {} 台", filtered.len()))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+
+    // 详情面板：优先用 A2S 实时查询结果，否则用列表里的那行
+    let detail: Option<crate::servers::ServerInfo> = match &s.srv_sel {
+        Some(addr) => match &s.srv_one {
+            Some(o) if &o.addr == addr => Some(o.clone()),
+            _ => s.srv_list.iter().find(|x| &x.addr == addr).cloned(),
+        },
+        None => s.srv_one.clone(),
+    };
+
+    let mut panel = col()
+        .w(360.0)
+        .gap(6.0)
+        .px(10.0)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(icon(&crate::icons::SERVERS, 13.0).color(c.text_muted))
+                .child(
+                    text("服务器详情")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(c.text_muted),
+                ),
+        );
+    match detail {
+        None => {
+            panel = panel.child(
+                col()
+                    .w_full()
+                    .py(26.0)
+                    .center()
+                    .gap(4.0)
+                    .child(icon(&crate::icons::SERVERS, 20.0).color(c.text_faint))
+                    .child(
+                        text("点左侧列表里的服务器查看详情".to_owned())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        text("也可以在上方输入地址直连查询".to_owned())
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+        Some(x) => {
+            panel = panel
+                .child(
+                    text(x.name.clone())
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .child(crate::theme::neutral_chip(&x.addr, k))
+                        .child(crate::theme::neutral_chip(
+                            &format!("{}/{} 人", x.players, x.max_players),
+                            k,
+                        ))
+                        .child(crate::theme::neutral_chip(&x.map, k)),
+                )
+                .child(sc_field(k, "地址", &x.addr))
+                .child(sc_field(k, "地图", &x.map))
+                .child(sc_field(
+                    k,
+                    "人数",
+                    &format!(
+                        "{}/{} · 机器人 {}",
+                        x.players, x.max_players, x.bots
+                    ),
+                ))
+                .child(sc_field(
+                    k,
+                    "延迟",
+                    &if x.pinged {
+                        if x.ping_ms > 0 {
+                            format!("{} ms", x.ping_ms)
+                        } else {
+                            "无响应".to_owned()
+                        }
+                    } else {
+                        "未探测".to_owned()
+                    },
+                ))
+                .child(sc_field(
+                    k,
+                    "类型 / 系统",
+                    &format!(
+                        "{} / {}",
+                        match x.dedicated.as_str() {
+                            "d" => "专用",
+                            "l" => "监听",
+                            "p" => "SourceTV",
+                            _ => "未知",
+                        },
+                        match x.os.as_str() {
+                            "l" => "Linux",
+                            "w" => "Windows",
+                            "m" => "macOS",
+                            _ => "未知",
+                        }
+                    ),
+                ))
+                .child(sc_field(
+                    k,
+                    "VAC / 密码",
+                    &format!(
+                        "{} / {}",
+                        if x.vac { "开启" } else { "关闭" },
+                        if x.password { "有" } else { "无" }
+                    ),
+                ))
+                .child(sc_field(
+                    k,
+                    "版本",
+                    if x.version.is_empty() {
+                        "—"
+                    } else {
+                        x.version.as_str()
+                    },
+                ))
+                .child(sc_field(k, "游戏", &x.game))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .flex_wrap()
+                        .pt(4.0)
+                        .child(button(
+                            k,
+                            "复制 connect 指令",
+                            Some(&COPY),
+                            BtnKind::Primary,
+                            true,
+                            move |s: &mut App, tx: &mut Tx| {
+                                if let Some(addr) = s.srv_sel.clone().or_else(|| {
+                                    s.srv_one.as_ref().map(|o| o.addr.clone())
+                                }) {
+                                    tx.copy(format!("connect {addr}"));
+                                }
+                            },
+                        ))
+                        .child(button(
+                            k,
+                            "刷新",
+                            Some(&REFRESH),
+                            BtnKind::Ghost,
+                            true,
+                            move |s: &mut App, _tx: &mut Tx| {
+                                let a = s
+                                    .srv_sel
+                                    .clone()
+                                    .or_else(|| s.srv_one.as_ref().map(|o| o.addr.clone()))
+                                    .unwrap_or_default();
+                                s.srv_query_one(&a);
+                            },
+                        )),
+                );
+            // 玩家列表
+            panel = panel.child(
+                col()
+                    .w_full()
+                    .gap(3.0)
+                    .pt(8.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                    .child(
+                        text("在线玩家".to_owned())
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(c.text_muted),
+                    ),
+            );
+            if s.srv_one_busy {
+                panel = panel.child(
+                    text("正在通过 A2S 查询实时信息…".to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                );
+            } else if let Some(res) = &s.srv_players {
+                let pl: &[crate::servers::PlayerInfo] = match res {
+                    Ok(v) => v.as_slice(),
+                    Err(e) => {
+                        panel = panel.child(
+                            text(format!("查询玩家失败：{e}"))
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint)
+                                .wrap(),
+                        );
+                        &[]
+                    }
+                };
+                if let Err(_) = res {
+                    // 错误已显示
+                } else if pl.is_empty() {
+                    panel = panel.child(
+                        text("服务器没有返回玩家（空服，或未开放玩家查询）".to_owned())
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_faint)
+                            .wrap(),
+                    );
+                } else {
+                    for p in pl.iter().take(32) {
+                        let m = (p.time / 60.0).floor() as i64;
+                        let s_ = (p.time - m as f32 * 60.0).floor() as i64;
+                        panel = panel.child(
+                            row()
+                                .w_full()
+                                .h(22.0)
+                                .center_y()
+                                .gap(6.0)
+                                .child(
+                                    text(p.name.clone())
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(c.text_base)
+                                        .truncate(),
+                                )
+                                .child(
+                                    row().w(0.0).grow(1.0).min_w(0.0),
+                                )
+                                .child(
+                                    text(format!("{}", p.score))
+                                        .font(TextStyle::new(10.0, 400.0))
+                                        .color(c.text_faint),
+                                )
+                                .child(
+                                    text(format!("{m}:{s_:02}"))
+                                        .font(TextStyle::new(10.0, 400.0))
+                                        .color(c.text_faint),
+                                ),
+                        );
+                    }
+                    if pl.len() > 32 {
+                        panel = panel.child(
+                            text(format!("… 还有 {} 人未显示", pl.len() - 32))
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint),
+                        );
+                    }
+                }
+            } else {
+                panel = panel.child(
+                    text("点左侧服务器或「刷新」后通过 A2S 查询玩家列表".to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint)
+                        .wrap(),
+                );
+            }
+        }
+    }
+
+    card = card.child(row().w_full().gap(14.0).child(list).child(panel));
+    row().w_full().child(card)
+}
+
 fn sc_stat(k: &Kit, value: &str, label: &str) -> El {
     let c = &k.c;
     col()
@@ -3140,6 +3963,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         2 => vtf_pane(s, k),
         3 => crosshair_pane(s, k),
         4 => steamid_pane(s, k),
+        5 => servers_pane(s, k),
         6 => vanilla_pane(s, k),
         7 => characters_pane(s, k),
         8 => soundcache_pane(s, k),
