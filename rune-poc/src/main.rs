@@ -20,6 +20,7 @@ mod data;
 mod icons;
 mod net;
 mod perf;
+mod steamid;
 mod theme;
 mod views;
 
@@ -76,6 +77,11 @@ struct App {
     dl: Option<Arc<Mutex<DlProgress>>>,
     dl_prev: Option<(u64, u8, bool)>,
     downloads: Vec<data::DownloadTask>,
+    // ---- 工具箱 ----
+    tool_tab: usize,
+    sid_input: rune::TextEdit,
+    xh: views::toolbox::Crosshair,
+    xh_bg: usize,
 }
 
 impl App {
@@ -223,6 +229,10 @@ fn init() -> App {
         dl: None,
         dl_prev: None,
         downloads: data::load_downloads(),
+        tool_tab: 3,
+        sid_input: rune::TextEdit::new(""),
+        xh: views::toolbox::Crosshair::default(),
+        xh_bg: 0,
     };
     app.recompute();
     app
@@ -620,6 +630,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         1 => views::library::library_view(s, k),
         2 => views::workshop::workshop_view(s, k),
         3 => views::downloads::downloads_view(s, k),
+        4 => views::toolbox::toolbox_view(s, k),
         _ => views::placeholder::placeholder_view(s, k),
     };
     let root = col()

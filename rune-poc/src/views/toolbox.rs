@@ -1,0 +1,762 @@
+//! 工具箱（对应原版 `src/views/ToolboxView.vue`）：9 个子页签。
+//! 当前已实现：SteamID 转换、自定义准星、游戏路径；其余页签保留入口与占位。
+
+use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, icon, row, text};
+use rune_kit::{Kit, TextInput};
+
+use crate::icons::{
+    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, EXTERNAL, LAYERS, SPRAY, STEAMID, USER, VPK, WRENCH,
+};
+use crate::theme::{BtnKind, button, fmt_size};
+use crate::App;
+
+#[derive(Clone, Copy)]
+pub struct Crosshair {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub alpha: u8,
+    pub thickness: u8,
+    pub dynamic: u8,
+}
+
+impl Default for Crosshair {
+    fn default() -> Self {
+        Self {
+            r: 138,
+            g: 182,
+            b: 220,
+            alpha: 255,
+            thickness: 2,
+            dynamic: 1,
+        }
+    }
+}
+
+struct Tab {
+    label: &'static str,
+    hint: &'static str,
+    icon: &'static Icon,
+}
+
+fn tabs() -> [Tab; 9] {
+    [
+        Tab { label: "喷漆制作", hint: "图片 → VTF + VMT → VPK", icon: &SPRAY },
+        Tab { label: "VPK 工具", hint: "拆包 / 封包 / 结构预览", icon: &VPK },
+        Tab { label: "VTF 解析", hint: "看头部字段、mip 链、资源目录", icon: &LAYERS },
+        Tab { label: "自定义准星", hint: "调颜色粗细，导出控制台代码", icon: &CROSSHAIR },
+        Tab { label: "SteamID", hint: "任意格式的 SteamID 互转", icon: &STEAMID },
+        Tab { label: "服务器", hint: "搜索、查询、直连", icon: &crate::icons::SERVERS },
+        Tab { label: "游戏路径", hint: "官方 VPK / 散装路径与相互覆盖来源", icon: &LAYERS },
+        Tab { label: "人物资源", hint: "按人物查看模型、贴图、脚本与语音", icon: &USER },
+        Tab { label: "音效缓存", hint: "按目录里的 wav / mp3 重建 sound.cache", icon: &AUDIO },
+    ]
+}
+
+fn head(k: &Kit) -> El {
+    let c = &k.c;
+    col()
+        .w_full()
+        .gap(3.0)
+        .mb(14.0)
+        .child(
+            text("工具箱")
+                .font(TextStyle::new(21.0, 650.0).tracking(0.4))
+                .color(c.text_base),
+        )
+        .child(
+            text("喷漆制作、VPK 拆包封包、服务器查询都在这里")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(c.text_faint),
+        )
+}
+
+fn tab_bar(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let mut bar = row()
+        .key("tool-tabs")
+        .w_full()
+        .gap(2.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(10.0)
+        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .border(1.0, c.border_base)
+        .flex_wrap()
+        .mb(14.0);
+    for (i, t) in tabs().iter().enumerate() {
+        let active = s.tool_tab == i;
+        bar = bar.child(
+            row()
+                .h(30.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if active { hex("#ffffff").unwrap() } else { Color::TRANSPARENT })
+                .border(1.0, if active { c.border_base } else { Color::TRANSPARENT })
+                .cursor(rune::Cursor::Pointer)
+                .label(t.hint.to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.tool_tab = i)
+                .child(icon(t.icon, 15.0).color(if active { c.text_accent } else { c.text_muted }))
+                .child(
+                    text(t.label.to_owned())
+                        .font(TextStyle::new(12.5, if active { 600.0 } else { 500.0 }))
+                        .color(if active { c.text_base } else { c.text_muted }),
+                ),
+        );
+    }
+    bar
+}
+
+fn panel(k: &Kit, title: &str) -> El {
+    let c = &k.c;
+    col()
+        .w_full()
+        .gap(12.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            text(title.to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+}
+
+fn mini_btn(k: &Kit, ic: &'static Icon, label: &str) -> El {
+    let c = &k.c;
+    row()
+        .size(24.0, 24.0)
+        .radius(6.0)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .border(1.0, c.border_base)
+        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+        .cursor(rune::Cursor::Pointer)
+        .label(label.to_owned())
+        .child(icon(ic, 13.0).color(c.text_faint))
+}
+
+// ---------------------------------------------------------------------------
+// SteamID
+// ---------------------------------------------------------------------------
+
+fn steamid_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let res = crate::steamid::parse(&s.sid_input.text);
+    let mut card = col()
+        .w(780.0)
+        .gap(12.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            text("SteamID 转换")
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(
+            col()
+                .gap(5.0)
+                .child(
+                    text("任意一种都能认")
+                        .font(TextStyle::new(11.0, 400.0).tracking(0.3))
+                        .color(c.text_faint),
+                )
+                .child(
+                    TextInput::new(&s.sid_input)
+                        .placeholder("SteamID64 / STEAM_1:0:11101 / [U:1:22202] / 好友代码 / 主页链接")
+                        .width(Some(748.0))
+                        .large()
+                        .clear_button()
+                        .on_edit(|s: &mut App| &mut s.sid_input)
+                        .build(k)
+                        .key("sid-input"),
+                )
+                .child(
+                    text("支持 SteamID64（7656…）、旧版 STEAM_X:Y:Z、Steam3 [U:1:…]、纯好友代码、steamcommunity.com/profiles/… 链接和 steam://url/SteamIDPage/… 深链。")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint)
+                        .wrap(),
+                ),
+        );
+
+    if let Some(id) = &res.id {
+        card = card.child(
+            row()
+                .gap(4.0)
+                .child(
+                    text("识别为：")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint),
+                )
+                .child(
+                    text(id.from.clone())
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(c.text_muted),
+                ),
+        );
+        let rows: Vec<(&str, String, bool)> = vec![
+            ("SteamID64", id.id64.clone(), false),
+            ("旧版 SteamID", id.legacy.clone(), false),
+            ("旧版（宇宙位 0）", id.legacy0.clone(), false),
+            ("Steam3", id.steam3.clone(), false),
+            ("账户 ID / 好友代码", id.account_id.clone(), false),
+            ("个人主页", id.profile_url.clone(), true),
+            ("L4D2 工坊作品", id.workshop_url.clone(), true),
+        ];
+        let mut list = col().w_full().gap(2.0);
+        for (label, value, is_url) in rows {
+            let v_copy = value.clone();
+            let v_open = value.clone();
+            let mut r = row()
+                .w_full()
+                .h(36.0)
+                .center_y()
+                .gap(8.0)
+                .px(8.0)
+                .radius(7.0)
+                .hover_fill(hex("#16191f").unwrap().alpha(0.035))
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(c.text_faint)
+                        .w(170.0),
+                )
+                .child(
+                    text(value.clone())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(row().w(0.0).grow(1.0));
+            if is_url {
+                r = r.child(mini_btn(k, &EXTERNAL, "在浏览器里打开").on_press(
+                    move |_s: &mut App, tx: &mut Tx| {
+                        let _ = tx.open_url(&v_open);
+                    },
+                ));
+            }
+            r = r.child(mini_btn(k, &COPY, &format!("复制{label}")).on_press(
+                move |_s: &mut App, tx: &mut Tx| tx.copy(v_copy.clone()),
+            ));
+            list = list.child(r);
+        }
+        card = card.child(list);
+    } else if !s.sid_input.text.trim().is_empty() {
+        let mut bad = col()
+            .gap(4.0)
+            .px(11.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(hex("#c4392c").unwrap().alpha(0.07))
+            .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(icon(&ALERT, 13.0).color(hex("#ac261c").unwrap()))
+                    .child(
+                        text(res.error.clone().unwrap_or_default())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(hex("#ac261c").unwrap()),
+                    ),
+            );
+        if let Some(hint) = &res.hint {
+            bad = bad.child(
+                text(hint.clone())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint)
+                    .wrap(),
+            );
+        }
+        card = card.child(bad);
+    }
+    let _ = WRENCH;
+    row().w_full().child(card)
+}
+
+// ---------------------------------------------------------------------------
+// 自定义准星
+// ---------------------------------------------------------------------------
+
+fn stepper_row(
+    k: &Kit,
+    label: &str,
+    value: String,
+    dec: impl Fn(&mut App) + 'static,
+    inc: impl Fn(&mut App) + 'static,
+) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_muted)
+                .w(90.0),
+        )
+        .child(
+            text(value)
+                .font(TextStyle::new(12.0, 600.0))
+                .color(c.text_base)
+                .w(44.0),
+        )
+        .child(
+            mini_btn(k, &crate::icons::MINUS, "减小").on_press(move |s: &mut App, _tx: &mut Tx| dec(s)),
+        )
+        .child(
+            mini_btn(k, &crate::icons::PLUS, "增大").on_press(move |s: &mut App, _tx: &mut Tx| inc(s)),
+        )
+}
+
+fn crosshair_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let xh = s.xh;
+    let color = hex(&format!("#{:02x}{:02x}{:02x}", xh.r, xh.g, xh.b))
+        .unwrap_or(Color::WHITE)
+        .alpha(xh.alpha as f32 / 255.0);
+
+    let presets: [(&str, &str, Crosshair); 5] = [
+        ("默认", "官方原始配色（淡蓝）", Crosshair { r: 138, g: 182, b: 220, alpha: 255, ..xh }),
+        ("纯绿", "在沼泽等绿植场景最扎眼", Crosshair { r: 0, g: 255, b: 0, ..xh }),
+        ("纯红", "高对比，背景亮时更清楚", Crosshair { r: 255, g: 0, b: 0, ..xh }),
+        ("亮青", "深色背景下的经典选择", Crosshair { r: 0, g: 255, b: 255, ..xh }),
+        ("隐形", "全透明，准星完全不可见", Crosshair { alpha: 0, ..xh }),
+    ];
+    let mut preset_row = row().gap(6.0).flex_wrap();
+    for (name, note, st) in presets {
+        preset_row = preset_row.child(
+            row()
+                .px(10.0)
+                .py(5.0)
+                .radius(8.0)
+                .fill(hex("#f7f8fa").unwrap())
+                .border(1.0, c.border_base)
+                .hover_fill(hex("#ebedf2").unwrap())
+                .cursor(rune::Cursor::Pointer)
+                .label(note.to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.xh = st)
+                .child(
+                    text(name.to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(c.text_base),
+                ),
+        );
+    }
+
+    let clamp_u8 = |v: i32| -> u8 { v.clamp(0, 255) as u8 };
+    let left = col()
+        .w(340.0)
+        .gap(12.0)
+        .child(
+            panel(k, "常用配色")
+                .child(preset_row)
+                .child(
+                    text("只改颜色，粗细 / 动态保持不动。")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        )
+        .child(
+            panel(k, "参数")
+                .child(stepper_row(
+                    k,
+                    "红 R",
+                    xh.r.to_string(),
+                    move |s| s.xh.r = clamp_u8(s.xh.r as i32 - 5),
+                    move |s| s.xh.r = clamp_u8(s.xh.r as i32 + 5),
+                ))
+                .child(stepper_row(
+                    k,
+                    "绿 G",
+                    xh.g.to_string(),
+                    move |s| s.xh.g = clamp_u8(s.xh.g as i32 - 5),
+                    move |s| s.xh.g = clamp_u8(s.xh.g as i32 + 5),
+                ))
+                .child(stepper_row(
+                    k,
+                    "蓝 B",
+                    xh.b.to_string(),
+                    move |s| s.xh.b = clamp_u8(s.xh.b as i32 - 5),
+                    move |s| s.xh.b = clamp_u8(s.xh.b as i32 + 5),
+                ))
+                .child(stepper_row(
+                    k,
+                    "透明度",
+                    xh.alpha.to_string(),
+                    move |s| s.xh.alpha = clamp_u8(s.xh.alpha as i32 - 5),
+                    move |s| s.xh.alpha = clamp_u8(s.xh.alpha as i32 + 5),
+                ))
+                .child(stepper_row(
+                    k,
+                    "粗细",
+                    xh.thickness.to_string(),
+                    move |s| s.xh.thickness = (s.xh.thickness as i32 - 1).clamp(1, 5) as u8,
+                    move |s| s.xh.thickness = (s.xh.thickness as i32 + 1).clamp(1, 5) as u8,
+                ))
+                .child(stepper_row(
+                    k,
+                    "动态张合",
+                    xh.dynamic.to_string(),
+                    move |s| s.xh.dynamic = (s.xh.dynamic as i32 - 1).clamp(0, 1) as u8,
+                    move |s| s.xh.dynamic = (s.xh.dynamic as i32 + 1).clamp(0, 1) as u8,
+                ))
+                .child(button(
+                    k,
+                    "恢复 L4D2 默认准星",
+                    Some(&crate::icons::REFRESH),
+                    BtnKind::Normal,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| s.xh = Crosshair::default(),
+                )),
+        );
+
+    // 预览：按实拍几何（内空隙 10、臂长 20、臂宽 = thickness）画四段短线
+    let bgs: [(&str, Color); 4] = [
+        ("游戏场景", hex("#343a33").unwrap()),
+        ("亮墙", hex("#d9d4c8").unwrap()),
+        ("暗处", hex("#0d0e10").unwrap()),
+        ("草地", hex("#4a6b3a").unwrap()),
+    ];
+    let (bg_name, bg_color) = bgs[s.xh_bg.min(bgs.len() - 1)];
+    let gap = 20.0;
+    let arm_len = 40.0;
+    let tw = (xh.thickness.max(1) as f32) * 2.0;
+    let cross = col()
+        .center()
+        .child(el().w(tw).h(arm_len).fill(color))
+        .child(el().h(gap))
+        .child(
+            row()
+                .center_y()
+                .child(el().w(arm_len).h(tw).fill(color))
+                .child(el().w(gap * 2.0).h(tw))
+                .child(el().w(arm_len).h(tw).fill(color)),
+        )
+        .child(el().h(gap))
+        .child(el().w(tw).h(arm_len).fill(color));
+    let preview = row()
+        .w(260.0)
+        .h(260.0)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .fill(bg_color)
+        .center()
+        .child(cross);
+
+    let mut bg_row = row().gap(6.0);
+    for (i, (name, col)) in bgs.iter().enumerate() {
+        let active = s.xh_bg == i;
+        bg_row = bg_row.child(
+            row()
+                .gap(5.0)
+                .center_y()
+                .px(8.0)
+                .py(4.0)
+                .radius(7.0)
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if active {
+                        hex("#c62f24").unwrap().alpha(0.3)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .cursor(rune::Cursor::Pointer)
+                .label(format!("预览背景：{name}"))
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.xh_bg = i)
+                .child(
+                    row()
+                        .size(12.0, 12.0)
+                        .radius(3.0)
+                        .fill(*col)
+                        .border(1.0, c.border_base),
+                )
+                .child(
+                    text((*name).to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                ),
+        );
+    }
+
+    let commands = vec![
+        format!("cl_crosshair_red {}", xh.r),
+        format!("cl_crosshair_green {}", xh.g),
+        format!("cl_crosshair_blue {}", xh.b),
+        format!("cl_crosshair_alpha {}", xh.alpha),
+        format!("cl_crosshair_thickness {}", xh.thickness),
+        format!("cl_crosshair_dynamic {}", xh.dynamic),
+    ];
+    let console_code = commands
+        .iter()
+        .map(|c| format!("{c};"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let autoexec = {
+        let mut lines = vec![
+            "// ===== L4D2 准星（由 SafeRoom 工具箱 · 自定义准星 导出）=====".to_owned(),
+            "// 粘进 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效".to_owned(),
+        ];
+        lines.extend(commands.iter().cloned());
+        lines.join("\n")
+    };
+    let code_console = console_code.clone();
+    let code_autoexec = autoexec.clone();
+
+    let right = col()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(12.0)
+        .child(
+            panel(k, "预览")
+                .child(
+                    row()
+                        .w_full()
+                        .gap(16.0)
+                        .center_y()
+                        .child(preview)
+                        .child(
+                            col()
+                                .gap(8.0)
+                                .child(bg_row)
+                                .child(
+                                    text(format!(
+                                        "取景框代表屏幕中心 120×120 像素（{bg_name}）"
+                                    ))
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(c.text_faint),
+                                ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text("控制台代码（整段粘贴回车一次生效）".to_owned())
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(c.text_faint),
+                        )
+                        .child(
+                            button(
+                                k,
+                                "复制控制台代码",
+                                Some(&COPY),
+                                BtnKind::Normal,
+                                true,
+                                move |_s: &mut App, tx: &mut Tx| tx.copy(code_console.clone()),
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(hex("#16191f").unwrap().alpha(0.035))
+                        .child(
+                            text(console_code)
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(c.text_base)
+                                .wrap(),
+                        ),
+                ),
+        )
+        .child(
+            panel(k, "autoexec.cfg 片段")
+                .child(
+                    row()
+                        .w_full()
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(hex("#16191f").unwrap().alpha(0.035))
+                        .child(
+                            text(autoexec)
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(c.text_muted)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    button(
+                        k,
+                        "复制 autoexec 片段",
+                        Some(&COPY),
+                        BtnKind::Normal,
+                        true,
+                        move |_s: &mut App, tx: &mut Tx| tx.copy(code_autoexec.clone()),
+                    ),
+                ),
+        );
+
+    row().w_full().gap(14.0).child(left).child(right)
+}
+
+// ---------------------------------------------------------------------------
+// 游戏路径（简版：列出游戏目录里的官方 VPK / 关键路径）
+// ---------------------------------------------------------------------------
+
+fn vanilla_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let Some(dir) = s.settings.game_dir() else {
+        return row().w_full().child(
+            panel(k, "游戏路径").child(
+                text("还没有定位到游戏目录，请先在「设置 → 游戏目录」里指定")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_faint),
+            ),
+        );
+    };
+    let root = std::path::Path::new(&dir);
+    let mut rows: Vec<El> = Vec::new();
+    let mut total = 0u64;
+    let mut count = 0usize;
+    let mut entries: Vec<(String, u64, String)> = Vec::new();
+    for sub in ["", "left4dead2", "update", "left4dead2_dlc1", "left4dead2_dlc2", "left4dead2_dlc3"] {
+        let d = if sub.is_empty() { root.to_path_buf() } else { root.join(sub) };
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.to_lowercase().ends_with(".vpk") {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                let rel = if sub.is_empty() { name } else { format!("{sub}/{name}") };
+                entries.push((rel, size, sub.to_owned()));
+                total += size;
+                count += 1;
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (rel, size, _) in entries {
+        rows.push(
+            row()
+                .w_full()
+                .h(32.0)
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .radius(6.0)
+                .hover_fill(hex("#16191f").unwrap().alpha(0.035))
+                .child(icon(&VPK, 14.0).color(c.text_faint))
+                .child(
+                    text(rel)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(c.text_base)
+                        .truncate(),
+                )
+                .child(row().w(0.0).grow(1.0))
+                .child(
+                    text(fmt_size(size))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+    let mut card = panel(k, "游戏路径")
+        .child(
+            text(dir)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(c.text_muted)
+                .truncate(),
+        )
+        .child(
+            text(format!("找到 {count} 个官方 VPK · 合计 {}", fmt_size(total)))
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint),
+        );
+    if rows.is_empty() {
+        card = card.child(
+            text("游戏目录里没有找到 .vpk 文件")
+                .font(TextStyle::new(12.0, 400.0))
+                .color(c.text_faint),
+        );
+    } else {
+        card = card.child(col().w_full().gap(1.0).children(rows));
+    }
+    card = card.child(
+        text("说明：完整版会解析五份 pak01_dir.vpk 与散装资源索引，按搜索顺序列出每条路径的全部来源与生效项。")
+            .font(TextStyle::new(10.5, 400.0))
+            .color(c.text_faint)
+            .wrap(),
+    );
+    row().w_full().child(card)
+}
+
+fn placeholder_pane(k: &Kit, idx: usize) -> El {
+    let c = &k.c;
+    let t = &tabs()[idx];
+    row().w_full().child(
+        panel(k, t.label)
+            .child(
+                text(t.hint.to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_faint),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .h(180.0)
+                    .center()
+                    .gap(6.0)
+                    .child(icon(t.icon, 26.0).color(c.text_faint))
+                    .child(
+                        text("此工具正在复刻中…".to_owned())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(c.text_faint),
+                    ),
+            ),
+    )
+}
+
+pub fn toolbox_view(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let pane = match s.tool_tab {
+        3 => crosshair_pane(s, k),
+        4 => steamid_pane(s, k),
+        6 => vanilla_pane(s, k),
+        i => placeholder_pane(k, i),
+    };
+    col()
+        .key("toolbox-view")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(c.page)
+        .px(26.0)
+        .pt(22.0)
+        .pb(26.0)
+        .child(head(k))
+        .child(tab_bar(s, k))
+        .child(
+            col()
+                .key("tool-pane")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .pb(8.0)
+                .child(pane),
+        )
+}
