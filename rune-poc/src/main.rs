@@ -82,6 +82,27 @@ struct App {
     sid_input: rune::TextEdit,
     xh: views::toolbox::Crosshair,
     xh_bg: usize,
+    // ---- 设置页 ----
+    set_sec: usize,
+    set_dark: bool,
+    set_skin: usize,
+    set_accent: usize,
+    set_accel: bool,
+    set_ipopt: bool,
+    set_net_range: usize,
+    set_page_size: u32,
+    set_bulk: u32,
+    set_strategy: usize,
+    set_block_mb: u32,
+    set_key_input: rune::TextEdit,
+    set_show_key: bool,
+    set_proxy_input: rune::TextEdit,
+    set_proxy_user: rune::TextEdit,
+    set_proxy_pass: rune::TextEdit,
+    set_update_url: rune::TextEdit,
+    set_gamedir_input: rune::TextEdit,
+    set_args_input: rune::TextEdit,
+    set_cdn_ip: rune::TextEdit,
 }
 
 impl App {
@@ -196,6 +217,13 @@ impl App {
 fn init() -> App {
     let (mods, enabled) = data::load_data();
     let settings = load_settings();
+    let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
+    let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
+    let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
+    let set_gamedir_input = rune::TextEdit::new(settings.game_dir.as_deref().unwrap_or(""));
+    let set_args_input = rune::TextEdit::new(settings.launch_options.as_deref().unwrap_or(""));
+    let set_ipopt = settings.download_cdn_optimize.unwrap_or(false);
+    let set_bulk = settings.bulk_confirm_threshold.unwrap_or(20);
     let mut app = App {
         kit: build_kit(),
         mods,
@@ -233,6 +261,26 @@ fn init() -> App {
         sid_input: rune::TextEdit::new(""),
         xh: views::toolbox::Crosshair::default(),
         xh_bg: 0,
+        set_sec: 0,
+        set_dark: false,
+        set_skin: 0,
+        set_accent: 0,
+        set_accel: false,
+        set_ipopt,
+        set_net_range: 0,
+        set_page_size: 200,
+        set_bulk,
+        set_strategy: 0,
+        set_block_mb: 8,
+        set_key_input,
+        set_show_key: false,
+        set_proxy_input,
+        set_proxy_user: rune::TextEdit::new(""),
+        set_proxy_pass: rune::TextEdit::new(""),
+        set_update_url,
+        set_gamedir_input,
+        set_args_input,
+        set_cdn_ip: rune::TextEdit::new(""),
     };
     app.recompute();
     app
@@ -631,6 +679,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         2 => views::workshop::workshop_view(s, k),
         3 => views::downloads::downloads_view(s, k),
         4 => views::toolbox::toolbox_view(s, k),
+        5 => views::settings::settings_view(s, k),
         _ => views::placeholder::placeholder_view(s, k),
     };
     let root = col()
