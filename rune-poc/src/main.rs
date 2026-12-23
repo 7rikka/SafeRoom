@@ -24,6 +24,7 @@ mod steamid;
 mod theme;
 mod views;
 mod vpk;
+mod vtf;
 
 use data::{load_settings, ModItem, SettingsFile, Store};
 use icons::{BRAND, LAYERS, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE};
@@ -111,6 +112,10 @@ struct App {
     vpk_error: Option<String>,
     vpk_preview: Option<(String, String)>,
     vpk_msg: Option<String>,
+    // ---- 工具箱 · VTF ----
+    vtf_input: rune::TextEdit,
+    vtf: Option<vtf::VtfInfo>,
+    vtf_error: Option<String>,
 }
 
 impl App {
@@ -233,6 +238,24 @@ impl App {
             Err(e) => {
                 self.vpk = None;
                 self.vpk_error = Some(e);
+            }
+        }
+    }
+
+    /// 解析一个 VTF 文件
+    fn open_vtf(&mut self) {
+        self.vtf_error = None;
+        let raw = self.vtf_input.text.trim().to_owned();
+        if raw.is_empty() {
+            self.vtf = None;
+            self.vtf_error = Some("请先填入 .vtf 文件路径".to_owned());
+            return;
+        }
+        match vtf::parse(Path::new(&raw)) {
+            Ok(info) => self.vtf = Some(info),
+            Err(e) => {
+                self.vtf = None;
+                self.vtf_error = Some(e);
             }
         }
     }
@@ -379,6 +402,9 @@ fn init() -> App {
         vpk_error: None,
         vpk_preview: None,
         vpk_msg: None,
+        vtf_input: rune::TextEdit::new(""),
+        vtf: None,
+        vtf_error: None,
     };
     app.recompute();
     app

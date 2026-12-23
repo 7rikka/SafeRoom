@@ -1089,6 +1089,413 @@ fn preview_vpk_entry(s: &mut App, path: &str) {
     s.vpk_preview = Some((path.to_owned(), out));
 }
 
+fn kv_tile(k: &Kit, label: &str, value: &str) -> El {
+    let c = &k.c;
+    col()
+        .w(146.0)
+        .gap(3.0)
+        .px(11.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .border(1.0, c.border_base)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint),
+        )
+        .child(
+            text(value.to_owned())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(c.text_base)
+                .truncate(),
+        )
+}
+
+fn sub_title(k: &Kit, title: &str) -> El {
+    text(title.to_owned())
+        .font(TextStyle::new(12.5, 600.0))
+        .color(k.c.text_base)
+        .mt(4.0)
+}
+
+fn vtf_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+
+    let mut title = row()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            text("VTF 解析")
+                .font(TextStyle::new(13.5, 600.0))
+                .color(c.text_base),
+        );
+    if let Some(v) = &s.vtf {
+        title = title
+            .child(
+                text(v.file_name.clone())
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(c.text_muted)
+                    .truncate(),
+            )
+            .child(crate::theme::neutral_chip(
+                &format!("{}.{}", v.major, v.minor),
+                k,
+            ))
+            .child(crate::theme::neutral_chip(
+                &format!("{}×{}", v.width, v.height),
+                k,
+            ))
+            .child(crate::theme::neutral_chip(
+                &format!("{}", v.format_name),
+                k,
+            ))
+            .child(crate::theme::neutral_chip(&fmt_size(v.file_size), k));
+    }
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .flex_wrap()
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(title);
+
+    let open_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.vtf_input)
+                .placeholder("输入 .vtf 文件路径，例如 D:////mod////123////materials////vgui////spray.vtf")
+                .width(Some(560.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.vtf_input)
+                .on_submit(|s: &mut App, _tx: &mut Tx| s.open_vtf())
+                .build(k)
+                .key("vtf-path"),
+        )
+        .child(button(
+            k,
+            "解析",
+            Some(&SEARCH),
+            BtnKind::Primary,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.open_vtf(),
+        ));
+
+    let mut card = col()
+        .key("vtf-card")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head)
+        .child(open_row);
+
+    if let Some(err) = &s.vtf_error {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#c4392c").unwrap().alpha(0.07))
+                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(hex("#ac261c").unwrap())
+                        .wrap(),
+                ),
+        );
+    }
+
+    let Some(v) = &s.vtf else {
+        return row().w_full().child(
+            card.child(
+                col()
+                    .w_full()
+                    .h(200.0)
+                    .center()
+                    .gap(6.0)
+                    .child(icon(&LAYERS, 24.0).color(c.text_faint))
+                    .child(
+                        text("选一个 vtf 文件查看头部字段、mip 链与资源目录".to_owned())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        text("只解析头部与目录，不解码像素".to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+            ),
+        );
+    };
+
+    let flags_names = crate::vtf::flags_list(v.flags);
+    let flags_text = if flags_names.is_empty() {
+        "无".to_owned()
+    } else {
+        flags_names.join(" | ")
+    };
+
+    // 概览
+    let mut tiles = row().w_full().flex_wrap().gap(8.0);
+    for (label, value) in [
+        ("版本", format!("{}.{}", v.major, v.minor)),
+        ("尺寸", format!("{}×{}", v.width, v.height)),
+        ("像素格式", v.format_name.clone()),
+        ("帧数", format!("{}（首帧 {}）", v.frames, v.first_frame)),
+        ("深度", v.depth.to_string()),
+        ("Mipmap 级数", v.mip_count.to_string()),
+        ("头部大小", format!("{} 字节", v.header_size)),
+        ("文件大小", fmt_size(v.file_size)),
+        (
+            "反射率",
+            format!(
+                "{:.2}, {:.2}, {:.2}",
+                v.reflectivity[0], v.reflectivity[1], v.reflectivity[2]
+            ),
+        ),
+        ("Bump 缩放", format!("{:.2}", v.bump_scale)),
+        ("Flags", format!("0x{:04x}", v.flags)),
+        (
+            "低分辨率图",
+            if v.low_res_format >= 0 {
+                format!("{}×{} · {}", v.low_res_w, v.low_res_h, v.low_res_name)
+            } else {
+                "无".to_owned()
+            },
+        ),
+    ] {
+        tiles = tiles.child(kv_tile(k, label, &value));
+    }
+    card = card.child(tiles);
+
+    // 提示
+    if !v.warnings.is_empty() {
+        let mut wbox = col()
+            .w_full()
+            .gap(4.0)
+            .px(12.0)
+            .py(9.0)
+            .radius(9.0)
+            .fill(hex("#d69e2e").unwrap().alpha(0.14))
+            .border(1.0, hex("#c48d26").unwrap().alpha(0.32));
+        for w in &v.warnings {
+            wbox = wbox.child(
+                text(format!("· {w}"))
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(hex("#96631a").unwrap())
+                    .wrap(),
+            );
+        }
+        card = card.child(wbox);
+    }
+
+    // Flags
+    let mut flag_row = row().w_full().flex_wrap().gap(6.0);
+    flag_row = flag_row.child(crate::theme::neutral_chip(
+        &format!("0x{:04x}", v.flags),
+        k,
+    ));
+    if flags_names.is_empty() {
+        flag_row = flag_row.child(
+            text("无".to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint),
+        );
+    } else {
+        for name in &flags_names {
+            flag_row = flag_row.child(crate::theme::neutral_chip(name, k));
+        }
+    }
+    card = card
+        .child(sub_title(k, "Flags"))
+        .child(flag_row)
+        .child(
+            text(format!("0x{:04x} = {flags_text}", v.flags))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        );
+
+    // 文件布局
+    card = card.child(sub_title(k, "文件布局"));
+    let mut layout_rows = col().w_full().gap(2.0);
+    for (label, start, len) in &v.layout {
+        layout_rows = layout_rows.child(
+            row()
+                .w_full()
+                .h(28.0)
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(hex("#16191f").unwrap().alpha(0.028))
+                .child(
+                    row().w(120.0).child(
+                        text((*label).to_owned())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(c.text_muted),
+                    ),
+                )
+                .child(
+                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(format!("偏移 0x{start:x}"))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+                )
+                .child(
+                    text(fmt_size(*len))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted),
+                ),
+        );
+    }
+    card = card.child(layout_rows);
+
+    // Mip 链
+    card = card.child(sub_title(k, "Mip 链"));
+    let mut mips = col().w_full().gap(2.0);
+    mips = mips.child(
+        row()
+            .w_full()
+            .h(24.0)
+            .center_y()
+            .gap(10.0)
+            .px(8.0)
+            .child(
+                row().w(56.0).child(
+                    text("级别".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            )
+            .child(
+                row().w(0.0).grow(1.0).min_w(0.0).child(
+                    text("尺寸".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint),
+                ),
+            )
+            .child(
+                text("单帧字节数".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            ),
+    );
+    for (level, w, h, bytes) in &v.mips {
+        mips = mips.child(
+            row()
+                .w_full()
+                .h(26.0)
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .radius(6.0)
+                .hover_fill(hex("#16191f").unwrap().alpha(0.028))
+                .child(
+                    row().w(56.0).child(
+                        text(format!("mip {level}"))
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(c.text_muted),
+                    ),
+                )
+                .child(
+                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(format!("{w}×{h}"))
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_base),
+                    ),
+                )
+                .child(
+                    text(fmt_size(*bytes))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted),
+                ),
+        );
+    }
+    mips = mips.child(
+        text(format!(
+            "合计 {} 帧 × {} 深度 → 图像数据 {}",
+            v.frames,
+            v.depth,
+            fmt_size(v.image_bytes)
+        ))
+        .font(TextStyle::new(10.5, 400.0))
+        .color(c.text_faint)
+        .mt(4.0),
+    );
+    card = card.child(mips);
+
+    // 资源目录
+    card = card.child(sub_title(k, "资源目录"));
+    if v.resources.is_empty() {
+        card = card.child(
+            text(format!(
+                "无资源条目（numResources = {}，7.3 以下版本没有资源目录）",
+                v.num_resources
+            ))
+            .font(TextStyle::new(11.5, 400.0))
+            .color(c.text_faint),
+        );
+    } else {
+        let mut res = col().w_full().gap(2.0);
+        for r in &v.resources {
+            res = res.child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .center_y()
+                    .gap(10.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .hover_fill(hex("#16191f").unwrap().alpha(0.028))
+                    .child(
+                        row().w(96.0).child(
+                            text(r.tag_hex())
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(c.text_muted),
+                        ),
+                    )
+                    .child(
+                        row().w(0.0).grow(1.0).min_w(0.0).child(
+                            text(r.kind().to_owned())
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(c.text_base),
+                        ),
+                    )
+                    .child(
+                        text(format!("flags 0x{:02x}", r.flags))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_faint),
+                    )
+                    .child(
+                        text(format!("0x{:08x}", r.data))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        }
+        card = card.child(res);
+    }
+
+    row().w_full().child(card)
+}
+
 fn placeholder_pane(k: &Kit, idx: usize) -> El {
     let c = &k.c;
     let t = &tabs()[idx];
@@ -1119,6 +1526,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let pane = match s.tool_tab {
         1 => vpk_pane(s, k),
+        2 => vtf_pane(s, k),
         3 => crosshair_pane(s, k),
         4 => steamid_pane(s, k),
         6 => vanilla_pane(s, k),
