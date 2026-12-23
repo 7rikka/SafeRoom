@@ -5,7 +5,8 @@ use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, i
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{
-    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, EXTERNAL, LAYERS, SPRAY, STEAMID, USER, VPK, WRENCH,
+    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, EXTERNAL, FILE, FOLDER, LAYERS, PACKAGE, SEARCH, SPRAY,
+    STEAMID, USER, VPK, WRENCH, X,
 };
 use crate::theme::{BtnKind, button, fmt_size};
 use crate::App;
@@ -701,6 +702,393 @@ fn vanilla_pane(s: &App, k: &Kit) -> El {
     row().w_full().child(card)
 }
 
+fn vpk_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+
+    // 顶部：标题 + 事实串 + 操作按钮
+    let mut title = row()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            text("结构预览")
+                .font(TextStyle::new(13.5, 600.0))
+                .color(c.text_base),
+        );
+    if let Some(v) = &s.vpk {
+        title = title
+            .child(
+                text(v.file_name.clone())
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(c.text_muted)
+                    .truncate(),
+            )
+            .child(crate::theme::neutral_chip(&format!("v{}", v.version), k))
+            .child(crate::theme::neutral_chip(
+                &format!("{} 个文件 · {}", v.entries.len(), fmt_size(v.total_bytes)),
+                k,
+            ));
+    }
+    let actions = row()
+        .gap(6.0)
+        .center_y()
+        .child(button(
+            k,
+            "打开",
+            Some(&FOLDER),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.open_vpk(),
+        ))
+        .child(button(
+            k,
+            "关闭",
+            Some(&X),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                s.vpk = None;
+                s.vpk_preview = None;
+                s.vpk_error = None;
+                s.vpk_msg = None;
+                s.vpk_filter = TextEdit::new("");
+                s.vpk_input = TextEdit::new("");
+            },
+        ))
+        .child(button(
+            k,
+            "解包",
+            Some(&PACKAGE),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.extract_vpk(),
+        ))
+        .child(button(
+            k,
+            "封包",
+            Some(&PACKAGE),
+            BtnKind::Ghost,
+            true,
+            |_s: &mut App, _tx: &mut Tx| {},
+        ));
+
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .flex_wrap()
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(title)
+        .child(actions);
+
+    let open_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.vpk_input)
+                .placeholder("输入 .vpk 文件路径（留空自动从当前库取第一个）")
+                .width(Some(520.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.vpk_input)
+                .on_submit(|s: &mut App, _tx: &mut Tx| s.open_vpk())
+                .build(k)
+                .key("vpk-path"),
+        )
+        .child(button(
+            k,
+            "解析",
+            Some(&SEARCH),
+            BtnKind::Primary,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.open_vpk(),
+        ));
+
+    let mut card = col()
+        .key("vpk-card")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head)
+        .child(open_row);
+
+    if let Some(err) = &s.vpk_error {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#c4392c").unwrap().alpha(0.07))
+                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(hex("#ac261c").unwrap())
+                        .wrap(),
+                ),
+        );
+    }
+    if let Some(msg) = &s.vpk_msg {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#2f9e57").unwrap().alpha(0.09))
+                .border(1.0, hex("#2f9e57").unwrap().alpha(0.28))
+                .child(icon(&CHECK, 14.0).color(hex("#1d7a41").unwrap()))
+                .child(
+                    text(msg.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(hex("#1d7a41").unwrap())
+                        .wrap(),
+                ),
+        );
+    }
+
+    let Some(v) = &s.vpk else {
+        return row().w_full().child(
+            card.child(
+                col()
+                    .w_full()
+                    .h(200.0)
+                    .center()
+                    .gap(6.0)
+                    .child(icon(&PACKAGE, 24.0).color(c.text_faint))
+                    .child(
+                        text("选一个 vpk 文件看它的内部结构".to_owned())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        text("只读目录树，不会解压出文件".to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+            ),
+        );
+    };
+
+    let q = s.vpk_filter.text.trim().to_lowercase();
+    let filtered: Vec<&crate::vpk::VpkEntry> = v
+        .entries
+        .iter()
+        .filter(|e| q.is_empty() || e.path.contains(&q))
+        .collect();
+    let shown_max = 200usize;
+
+    let tools = row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .flex_wrap()
+        .child(
+            TextInput::new(&s.vpk_filter)
+                .placeholder("筛选文件名，可带目录（hud/vgui）")
+                .leading_icon(&SEARCH)
+                .width(Some(300.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.vpk_filter)
+                .build(k)
+                .key("vpk-filter"),
+        )
+        .child(
+            text(if q.is_empty() {
+                format!(
+                    "共 {} 个文件 · {} 个分卷{}",
+                    v.entries.len(),
+                    v.archives,
+                    if v.archives > 0 {
+                        format!(" · 目录树 {} KB", (v.tree_size / 1024).max(1))
+                    } else {
+                        String::new()
+                    }
+                )
+            } else {
+                format!("筛出 {} 个文件", filtered.len())
+            })
+            .font(TextStyle::new(11.5, 400.0))
+            .color(c.text_faint),
+        );
+
+    let mut rows: Vec<El> = Vec::new();
+    for e in filtered.iter().take(shown_max) {
+        let path = e.path.clone();
+        let size = e.total_len();
+        let active = s
+            .vpk_preview
+            .as_ref()
+            .map(|(p, _)| p == &e.path)
+            .unwrap_or(false);
+        rows.push(
+            row()
+                .w_full()
+                .h(28.0)
+                .center_y()
+                .gap(8.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(hex("#16191f").unwrap().alpha(0.035))
+                .cursor(rune::Cursor::Pointer)
+                .label(path.clone())
+                .on_press(move |s: &mut App, _tx: &mut Tx| preview_vpk_entry(s, &path))
+                .child(icon(&FILE, 12.0).color(c.text_faint))
+                .child(
+                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(e.path.clone())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_base)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    text(fmt_size(size))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+
+    let mut body = col().w_full().gap(0.0);
+    body = body.child(tools);
+    if filtered.is_empty() {
+        body = body.child(
+            row().w_full().h(80.0).center().child(
+                text("没有文件名包含该关键字的条目".to_owned())
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_faint),
+            ),
+        );
+    } else {
+        body = body.child(col().w_full().gap(0.0).children(rows));
+        if filtered.len() > shown_max {
+            body = body.child(
+                text(format!(
+                    "仅显示前 {shown_max} 条（共 {} 条），输入关键字缩小范围。",
+                    filtered.len()
+                ))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .mt(8.0),
+            );
+        }
+    }
+
+    if let Some((ppath, ptext)) = &s.vpk_preview {
+        let p = ppath.clone();
+        let t = ptext.clone();
+        body = body.child(
+            col()
+                .w_full()
+                .mt(12.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(hex("#f7f8fa").unwrap())
+                .border(1.0, c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(p.clone())
+                                    .font(TextStyle::new(11.5, 600.0))
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(button(
+                            k,
+                            "复制",
+                            Some(&COPY),
+                            BtnKind::Ghost,
+                            true,
+                            move |_s: &mut App, tx: &mut Tx| tx.copy(t.clone()),
+                        )),
+                )
+                .child(
+                    text(ptext.clone())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        );
+    }
+
+    card = card.child(body);
+    row().w_full().child(card)
+}
+
+fn preview_vpk_entry(s: &mut App, path: &str) {
+    let Some(v) = &s.vpk else { return };
+    let Some(e) = v.entries.iter().find(|e| e.path == path) else {
+        return;
+    };
+    let len = e.total_len();
+    let mut out = String::new();
+    if len <= 96 * 1024 {
+        match v.read_entry(e) {
+            Ok(bytes) => {
+                let text_like = bytes
+                    .iter()
+                    .take(512)
+                    .all(|&b| b == b'\n' || b == b'\r' || b == b'\t' || (0x20..0x7f).contains(&b) || b >= 0x80);
+                if text_like {
+                    let lossy = String::from_utf8_lossy(&bytes);
+                    let mut lines: Vec<&str> = lossy.lines().collect();
+                    if lines.len() > 80 {
+                        lines.truncate(80);
+                        out.push_str(&lines.join("\n"));
+                        out.push_str("\n…（已截断）");
+                    } else {
+                        out.push_str(&lines.join("\n"));
+                    }
+                    if out.trim().is_empty() {
+                        out = "（空文本文件）".to_owned();
+                    }
+                } else {
+                    out.push_str(&format!("二进制文件 · {len} 字节\n"));
+                    let head: Vec<String> = bytes
+                        .iter()
+                        .take(96)
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    for chunk in head.chunks(16) {
+                        out.push_str(&chunk.join(" "));
+                        out.push('\n');
+                    }
+                }
+            }
+            Err(err) => out = format!("读取失败：{err}"),
+        }
+    } else {
+        out = format!("文件较大（{}），不在此处预览；可点「解包」导出后查看。", fmt_size(len));
+    }
+    s.vpk_preview = Some((path.to_owned(), out));
+}
+
 fn placeholder_pane(k: &Kit, idx: usize) -> El {
     let c = &k.c;
     let t = &tabs()[idx];
@@ -730,6 +1118,7 @@ fn placeholder_pane(k: &Kit, idx: usize) -> El {
 pub fn toolbox_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let pane = match s.tool_tab {
+        1 => vpk_pane(s, k),
         3 => crosshair_pane(s, k),
         4 => steamid_pane(s, k),
         6 => vanilla_pane(s, k),

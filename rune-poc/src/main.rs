@@ -23,6 +23,7 @@ mod perf;
 mod steamid;
 mod theme;
 mod views;
+mod vpk;
 
 use data::{load_settings, ModItem, SettingsFile, Store};
 use icons::{BRAND, LAYERS, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE};
@@ -103,6 +104,13 @@ struct App {
     set_gamedir_input: rune::TextEdit,
     set_args_input: rune::TextEdit,
     set_cdn_ip: rune::TextEdit,
+    // ---- 工具箱 · VPK ----
+    vpk_input: rune::TextEdit,
+    vpk_filter: rune::TextEdit,
+    vpk: Option<vpk::Vpk>,
+    vpk_error: Option<String>,
+    vpk_preview: Option<(String, String)>,
+    vpk_msg: Option<String>,
 }
 
 impl App {
@@ -200,6 +208,58 @@ impl App {
         self.dl_prev = None;
     }
 
+    /// 打开 VPK：输入框为空时从当前库挑第一个 .vpk
+    fn open_vpk(&mut self) {
+        self.vpk_error = None;
+        self.vpk_preview = None;
+        self.vpk_msg = None;
+        let mut raw = self.vpk_input.text.trim().to_owned();
+        if raw.is_empty() {
+            if let Some(lib) = self.settings.active_library() {
+                raw = find_first_vpk(Path::new(&lib.path)).unwrap_or_default();
+            }
+        }
+        if raw.is_empty() {
+            self.vpk = None;
+            self.vpk_error = Some("请先填入 .vpk 文件路径".to_owned());
+            return;
+        }
+        match vpk::parse(Path::new(&raw)) {
+            Ok(v) => {
+                self.vpk_input = rune::TextEdit::new(raw);
+                self.vpk_filter = rune::TextEdit::new("");
+                self.vpk = Some(v);
+            }
+            Err(e) => {
+                self.vpk = None;
+                self.vpk_error = Some(e);
+            }
+        }
+    }
+
+    /// 解包当前 VPK 到同目录的 `<名字>_unpacked`
+    fn extract_vpk(&mut self) {
+        let Some(v) = &self.vpk else { return };
+        let dir = v.path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = v
+            .file_name
+            .trim_end_matches("_dir.vpk")
+            .trim_end_matches(".vpk")
+            .trim_end_matches("_DIR.VPK")
+            .to_owned();
+        let dest = dir.join(format!("{stem}_unpacked"));
+        match v.extract_all(&dest) {
+            Ok(n) => {
+                self.vpk_msg = Some(format!("已解包 {n} 个文件到 {}", dest.display()));
+                self.vpk_error = None;
+            }
+            Err(e) => {
+                self.vpk_error = Some(format!("解包失败：{e}"));
+                self.vpk_msg = None;
+            }
+        }
+    }
+
     fn toggle(&mut self, idx: usize) {
         if let Some(m) = self.mods.get_mut(idx) {
             m.enabled = !m.enabled;
@@ -212,6 +272,38 @@ impl App {
         }
         self.recompute();
     }
+}
+
+/// 在当前库里找第一个 .vpk：先看库根目录，再看一级子目录（MOD 目录）
+fn find_first_vpk(root: &Path) -> Option<String> {
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() {
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if n.to_lowercase().ends_with(".vpk") {
+                        return Some(p.to_string_lossy().to_string());
+                    }
+                }
+            } else if p.is_dir() && subdirs.len() < 64 {
+                subdirs.push(p);
+            }
+        }
+    }
+    for d in subdirs {
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                    if p.is_file() && n.to_lowercase().ends_with(".vpk") {
+                        return Some(p.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn init() -> App {
@@ -281,6 +373,12 @@ fn init() -> App {
         set_gamedir_input,
         set_args_input,
         set_cdn_ip: rune::TextEdit::new(""),
+        vpk_input: rune::TextEdit::new(""),
+        vpk_filter: rune::TextEdit::new(""),
+        vpk: None,
+        vpk_error: None,
+        vpk_preview: None,
+        vpk_msg: None,
     };
     app.recompute();
     app
