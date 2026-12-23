@@ -18,6 +18,7 @@ use serde::Deserialize;
 
 mod characters;
 mod data;
+mod favorites;
 mod icons;
 mod net;
 mod perf;
@@ -94,6 +95,12 @@ struct App {
     ws_browse_loaded: bool,
     ws_browse_previews: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     ws_auto_dl: bool,
+    // ---- 工坊收藏 ----
+    favorites: Vec<favorites::FavoriteItem>,
+    fav_open: bool,
+    fav_kw: rune::TextEdit,
+    fav_previews: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    fav_fetched: HashSet<String>,
     // ---- 下载 ----
     dl: Option<Arc<Mutex<DlProgress>>>,
     dl_prev: Option<(u64, u8, bool)>,
@@ -315,6 +322,51 @@ impl App {
         self.ws_input = rune::TextEdit::new(id);
         self.ws_auto_dl = dl;
         self.resolve_workshop(tx);
+    }
+
+    /// 收藏 / 取消收藏：写回 favorites.json，并同步角标数量
+    fn fav_toggle(&mut self, item: favorites::FavoriteItem) {
+        let id = item.id.clone();
+        if self.favorites.iter().any(|f| f.id == id) {
+            self.favorites = favorites::remove(&id);
+        } else {
+            self.favorites = favorites::add(item);
+            self.fav_ensure_previews();
+        }
+        self.favorites_count = self.favorites.len();
+    }
+
+    fn fav_remove(&mut self, id: &str) {
+        self.favorites = favorites::remove(id);
+        self.favorites_count = self.favorites.len();
+    }
+
+    /// 给收藏里还没抓过封面的条目后台拉图（字节写进 fav_previews，poll 里进图片缓存）
+    fn fav_ensure_previews(&mut self) {
+        let mut jobs: Vec<(String, String)> = Vec::new();
+        for f in &self.favorites {
+            if self.fav_fetched.contains(&f.id) {
+                continue;
+            }
+            if let Some(url) = f.preview_url.as_deref() {
+                if url.trim().is_empty() {
+                    continue;
+                }
+                self.fav_fetched.insert(f.id.clone());
+                jobs.push((f.id.clone(), url.to_owned()));
+            }
+        }
+        for (id, url) in jobs {
+            let map = self.fav_previews.clone();
+            let settings = self.settings.clone();
+            std::thread::spawn(move || {
+                if let Ok(bytes) = net::fetch_url_bytes(&url, &settings, 3 * 1024 * 1024) {
+                    if let Ok(mut g) = map.lock() {
+                        g.insert(id, bytes);
+                    }
+                }
+            });
+        }
     }
 
     /// 把解析结果（单个物品）加入下载：后台线程流式写入当前库
@@ -738,6 +790,7 @@ fn init() -> App {
     .iter()
     .position(|k| Some(*k) == settings.server_region.as_deref())
     .unwrap_or(0);
+    let fav_list = favorites::list();
     let mut app = App {
         kit: build_kit(),
         mods,
@@ -767,7 +820,8 @@ fn init() -> App {
         ws_error: None,
         ws_item: None,
         ws_slot: Arc::new(Mutex::new(None)),
-        favorites_count: data::favorites_count(),
+        favorites: fav_list,
+        favorites_count: 0,
         ws_browse_page: 1,
         ws_browse_total: 0,
         ws_browse_items: Vec::new(),
@@ -783,6 +837,10 @@ fn init() -> App {
         ws_browse_loaded: false,
         ws_browse_previews: Arc::new(Mutex::new(HashMap::new())),
         ws_auto_dl: false,
+        fav_open: false,
+        fav_kw: rune::TextEdit::new(""),
+        fav_previews: Arc::new(Mutex::new(HashMap::new())),
+        fav_fetched: HashSet::new(),
         dl: None,
         dl_prev: None,
         downloads: data::load_downloads(),
@@ -868,6 +926,7 @@ fn init() -> App {
         sp_result: None,
         sp_vmt_text: None,
     };
+    app.favorites_count = app.favorites.len();
     app.recompute();
     app
 }
@@ -946,6 +1005,24 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             if let Ok(mut st) = s.store.lock() {
                 for (id, bytes) in &arrived {
                     let _ = st.thumb_bytes(&format!("wsb-{id}"), Some(bytes), 360.0);
+                }
+            }
+            dirty = true;
+        }
+    }
+
+    // 收藏封面字节到达：放进图片缓存
+    {
+        let arrived: Vec<(String, Vec<u8>)> = s
+            .fav_previews
+            .lock()
+            .ok()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        if !arrived.is_empty() {
+            if let Ok(mut st) = s.store.lock() {
+                for (id, bytes) in &arrived {
+                    let _ = st.thumb_bytes(&format!("fav-{id}"), Some(bytes), 240.0);
                 }
             }
             dirty = true;
@@ -1388,11 +1465,14 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .min_h(0.0)
                 .child(page),
         );
+    let mut root = root;
     if s.perf_hover {
-        root.child(perf::perf_card(s, k))
-    } else {
-        root
+        root = root.child(perf::perf_card(s, k));
     }
+    if s.fav_open {
+        root = root.child(views::workshop::favorites_dialog(s, k));
+    }
+    root
 }
 
 fn main() {

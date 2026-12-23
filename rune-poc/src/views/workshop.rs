@@ -1,11 +1,14 @@
 //! 工坊页（对应原版 `src/views/WorkshopView.vue`）：浏览工坊 / 解析链接 两个页签。
 
-use rune::{El, Icon, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, hex, icon, row, text};
+use rune::{
+    El, Icon, ScrollSpec, Shadow, SurfaceFit, TextEdit, TextStyle, Tx, col, el, hex, icon, row, text,
+};
 use rune_kit::{Kit, TextInput};
 
 use crate::data::format_relative;
+use crate::favorites;
 use crate::icons::{
-    ALERT, CHEVRON_LEFT, CHEVRON_RIGHT, GRID, LINK, MENU, REFRESH, SEARCH, STAR, WORKSHOP,
+    ALERT, CHEVRON_LEFT, CHEVRON_RIGHT, GRID, LINK, MENU, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
 };
 use crate::net::{DlProgress, DlStatus, WorkshopItem};
 use crate::theme::{BtnKind, button, chip, fmt_size, neutral_chip};
@@ -106,6 +109,10 @@ fn head(s: &App, k: &Kit) -> El {
                         .hover_fill(hex("#ebedf2").unwrap())
                         .cursor(rune::Cursor::Pointer)
                         .label("打开收藏列表")
+                        .on_press(|s: &mut App, _tx: &mut Tx| {
+                            s.fav_open = true;
+                            s.fav_ensure_previews();
+                        })
                         .child(icon(&STAR, 15.0).color(c.text_muted))
                         .child(
                             text("收藏列表")
@@ -537,8 +544,8 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 .ok()
                 .and_then(|mut st| st.thumb_bytes(&format!("wsb-{}", it.id), None, 360.0));
             let mut cover = el()
-                .w(286.0)
-                .h(150.0)
+                .w_full()
+                .h_full()
                 .radius(8.0)
                 .clip_rounded(8.0)
                 .fill(c.layer_02)
@@ -548,6 +555,43 @@ fn browse_pane(s: &App, k: &Kit) -> El {
             } else {
                 cover = cover.center().child(icon(&WORKSHOP, 26.0).color(c.text_faint));
             }
+
+            // 封面右上角的收藏星标（不跳解析页）
+            let is_fav = s.favorites.iter().any(|f| f.id == it.id);
+            let fav_snap = favorites::FavoriteItem {
+                id: it.id.clone(),
+                title: it.title.clone(),
+                preview_url: it.preview_url.clone().filter(|u| !u.trim().is_empty()),
+                tags: it.tags.clone(),
+                subscriptions: it.subscriptions,
+                file_size: it.file_size,
+                time_updated: it.time_updated,
+                is_collection: it.is_collection,
+                added_at: 0,
+            };
+            let star = row()
+                .size(26.0, 26.0)
+                .center()
+                .radius(999.0)
+                .fill(if is_fav {
+                    hex("#fff4d6").unwrap()
+                } else {
+                    hex("#ffffff").unwrap().alpha(0.88)
+                })
+                .border(1.0, hex("#16191f").unwrap().alpha(0.1))
+                .cursor(rune::Cursor::Pointer)
+                .label(if is_fav { "取消收藏" } else { "收藏" }.to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.fav_toggle(fav_snap.clone()))
+                .child(icon(&STAR, 14.0).color(if is_fav {
+                    hex("#b8791a").unwrap()
+                } else {
+                    c.text_muted
+                }));
+            let cover = el()
+                .w(286.0)
+                .h(150.0)
+                .child(cover)
+                .child(star.pin(None, Some(8.0), Some(8.0), None));
 
             let mut meta = row().w_full().gap(8.0).center_y().flex_wrap();
             meta = meta.child(
@@ -894,6 +938,18 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
 
     let downloadable = !item.file_url.is_empty();
     let item_for_dl = item.clone();
+    let is_fav = s.favorites.iter().any(|f| f.id == item.id);
+    let fav_snap = favorites::FavoriteItem {
+        id: item.id.clone(),
+        title: item.title.clone(),
+        preview_url: (!item.preview_url.is_empty()).then(|| item.preview_url.clone()),
+        tags: item.tags.clone(),
+        subscriptions: 0,
+        file_size: item.file_size,
+        time_updated: item.time_updated,
+        is_collection: item.is_collection,
+        added_at: 0,
+    };
     let actions = col()
         .gap(8.0)
         .child(if downloadable {
@@ -930,6 +986,14 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
                     let _ = tx.open_url(&url);
                 }
             },
+        ))
+        .child(button(
+            k,
+            if is_fav { "已收藏" } else { "收藏" },
+            Some(&STAR),
+            BtnKind::Normal,
+            true,
+            move |s: &mut App, _tx: &mut Tx| s.fav_toggle(fav_snap.clone()),
         ));
 
     row()
@@ -1076,4 +1140,305 @@ pub fn workshop_view(s: &App, k: &Kit) -> El {
         .pb(26.0)
         .child(head(s, k))
         .child(pane)
+}
+
+/// 工坊收藏弹窗（对应原版 `FavoritesDialog.vue`）：浮在整个窗口最上层，点遮罩或按 Esc 关闭。
+pub fn favorites_dialog(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let total = s.favorites.len();
+    let q = s.fav_kw.text.trim().to_lowercase();
+    let list: Vec<&favorites::FavoriteItem> = s
+        .favorites
+        .iter()
+        .filter(|it| q.is_empty() || it.title.to_lowercase().contains(&q) || it.id.contains(&q))
+        .collect();
+
+    let header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .px(16.0)
+        .py(13.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(7.0)
+                        .fill(hex("#ffc453").unwrap().alpha(0.16))
+                        .child(icon(&STAR, 15.0).color(hex("#b8791a").unwrap())),
+                )
+                .child(
+                    text("收藏".to_owned())
+                        .font(TextStyle::new(14.0, 700.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    text(format!("{total} 项"))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_muted),
+                ),
+        )
+        .child(
+            row()
+                .size(28.0, 28.0)
+                .center()
+                .radius(7.0)
+                .hover_fill(hex("#16191f").unwrap().alpha(0.06))
+                .cursor(rune::Cursor::Pointer)
+                .label("关闭".to_owned())
+                .on_press(|s: &mut App, _tx: &mut Tx| s.fav_open = false)
+                .child(icon(&X, 15.0).color(c.text_muted)),
+        );
+
+    // 面板高度跟着内容走：条数少时不至于空一大块，多了封顶在 580
+    let search_h = if total > 0 { 50.0 } else { 0.0 };
+    let rows_h = if total == 0 || list.is_empty() {
+        200.0
+    } else {
+        list.len() as f32 * 74.0 + 12.0
+    };
+    let panel_h = (51.0 + search_h + rows_h).clamp(200.0, 580.0);
+    let mut panel = col()
+        .key("fav-dialog")
+        .w(620.0)
+        .h(panel_h)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_strong)
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 20.0,
+            blur: 56.0,
+            spread: 0.0,
+            color: hex("#161d2b").unwrap().alpha(0.24),
+            inset: false,
+        })
+        .modal::<App>(true, |s: &mut App| s.fav_open = false)
+        .child(header);
+
+    if total > 0 {
+        panel = panel.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(14.0)
+                .py(10.0)
+                .fill(hex("#f7f8fa").unwrap())
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+                .child(
+                    TextInput::new(&s.fav_kw)
+                        .placeholder("在收藏里找（标题或工坊 ID）")
+                        .leading_icon(&SEARCH)
+                        .width(Some(560.0))
+                        .clear_button()
+                        .on_edit(|s: &mut App| &mut s.fav_kw)
+                        .build(k)
+                        .key("fav-kw"),
+                ),
+        );
+    }
+
+    if total == 0 {
+        panel = panel.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(7.0)
+                .px(24.0)
+                .child(icon(&STAR, 20.0).color(c.text_faint))
+                .child(
+                    text("还没有收藏".to_owned())
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(c.text_muted),
+                )
+                .child(
+                    text("在「浏览工坊」的卡片右上角点星标，或者解析页点「收藏」，都会存到这里。".to_owned())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_faint)
+                        .wrap(),
+                ),
+        );
+    } else if list.is_empty() {
+        panel = panel.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .gap(7.0)
+                .px(24.0)
+                .child(
+                    text(format!("没有匹配「{}」的收藏", s.fav_kw.text.trim()))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    } else {
+        let mut rows = col().w_full().gap(0.0).px(6.0).py(6.0);
+        for f in &list {
+            let img = s
+                .store
+                .lock()
+                .ok()
+                .and_then(|mut st| st.thumb_bytes(&format!("fav-{}", f.id), None, 240.0));
+            let mut thumb = el()
+                .w(104.0)
+                .h(58.0)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .fill(c.layer_02);
+            if let Some(im) = img {
+                thumb = thumb.pixels_fit(im.pixels(), SurfaceFit::Fill);
+            } else {
+                let ch = f
+                    .title
+                    .chars()
+                    .next()
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "?".to_owned());
+                thumb = thumb
+                    .center()
+                    .child(text(ch).font(TextStyle::new(17.0, 600.0)).color(c.text_faint));
+            }
+            let id1 = f.id.clone();
+            let thumb = thumb
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.fav_open = false;
+                    s.ws_open_item(&id1, false, tx);
+                });
+
+            let mut line1 = format!("#{}", f.id);
+            if f.subscriptions > 0 {
+                line1.push_str(&format!(" · {} 订阅", f.subscriptions));
+            }
+            if f.file_size > 0 {
+                line1.push_str(&format!(" · {}", fmt_size(f.file_size)));
+            }
+            let mut line2 = format!("{}收藏", format_relative(Some(f.added_at)));
+            if f.time_updated > 0 {
+                line2.push_str(&format!(
+                    " · {}更新",
+                    format_relative(Some(favorites::updated_ms(f)))
+                ));
+            }
+            let title_text = if f.title.is_empty() {
+                format!("#{}", f.id)
+            } else {
+                f.title.clone()
+            };
+            let id2 = f.id.clone();
+            let meta = col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.fav_open = false;
+                    s.ws_open_item(&id2, false, tx);
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(title_text)
+                                    .font(TextStyle::new(12.5, 600.0))
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(if f.is_collection {
+                            neutral_chip("合集", k)
+                        } else {
+                            row()
+                        }),
+                )
+                .child(
+                    text(line1)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint)
+                        .truncate(),
+                )
+                .child(
+                    text(line2)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint)
+                        .truncate(),
+                );
+
+            let id_pick = f.id.clone();
+            let id_del = f.id.clone();
+            let acts = row()
+                .gap(4.0)
+                .opacity(0.55)
+                .child(
+                    row()
+                        .size(26.0, 26.0)
+                        .center()
+                        .radius(7.0)
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("在工坊页解析这一条".to_owned())
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            s.fav_open = false;
+                            s.ws_open_item(&id_pick, false, tx);
+                        })
+                        .child(icon(&SEARCH, 14.0).color(c.text_muted)),
+                )
+                .child(
+                    row()
+                        .size(26.0, 26.0)
+                        .center()
+                        .radius(7.0)
+                        .hover_fill(hex("#c4392c").unwrap().alpha(0.1))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("取消收藏".to_owned())
+                        .on_press(move |s: &mut App, _tx: &mut Tx| s.fav_remove(&id_del))
+                        .child(icon(&TRASH, 14.0).color(c.text_muted)),
+                );
+
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .px(8.0)
+                    .py(8.0)
+                    .radius(10.0)
+                    .hover_fill(hex("#16191f").unwrap().alpha(0.04))
+                    .child(thumb)
+                    .child(meta)
+                    .child(acts),
+            );
+        }
+        panel = panel.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rows),
+        );
+    }
+
+    el()
+        .key("fav-overlay")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(hex("#0b0e14").unwrap().alpha(0.42))
+        .center()
+        .child(panel)
 }
