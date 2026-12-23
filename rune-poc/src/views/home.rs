@@ -31,7 +31,7 @@ fn dot(on: bool) -> El {
 
 fn page_head(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let scanning = false;
+    let scanning = s.scanning;
     let can_create = s.settings.mod_libraries().is_empty();
     row()
         .w_full()
@@ -63,7 +63,7 @@ fn page_head(s: &App, k: &Kit) -> El {
                     Some(&REFRESH),
                     BtnKind::Ghost,
                     true,
-                    |_s: &mut App, _tx: &mut Tx| {},
+                    |s: &mut App, _tx: &mut Tx| s.start_scan(),
                 ))
                 .children(if can_create {
                     Some(button(

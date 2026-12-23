@@ -117,11 +117,11 @@ fn head(s: &App, k: &Kit) -> El {
                 ))
                 .child(button(
                     k,
-                    "重新扫描",
+                    if s.scanning { "扫描中…" } else { "重新扫描" },
                     Some(&REFRESH),
                     BtnKind::Primary,
                     false,
-                    |_s: &mut App, _tx: &mut Tx| {},
+                    |s: &mut App, _tx: &mut Tx| s.start_scan(),
                 )),
         )
 }

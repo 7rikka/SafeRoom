@@ -22,6 +22,7 @@ mod favorites;
 mod icons;
 mod net;
 mod perf;
+mod scan;
 mod servers;
 mod soundcache;
 mod spray;
@@ -74,6 +75,9 @@ struct App {
     /// 原始 settings.json：写回时只改我们动过的键，未知字段原样保留
     settings_raw: serde_json::Value,
     toast: Option<Toast>,
+    // ---- 扫描 ----
+    scanning: bool,
+    scan_slot: Arc<Mutex<Option<Result<scan::ScanOutcome, String>>>>,
     /// 重命名库弹窗：(库 id, 输入框)
     dlg_rename: Option<(String, rune::TextEdit)>,
     /// 新建库弹窗：(库名称, 目录路径, 错误提示)
@@ -963,6 +967,33 @@ impl App {
         Ok(final_name)
     }
 
+    /// 重新扫描当前库（后台线程；结果在 poll 里取回后刷新列表）
+    fn start_scan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            self.toast_err("还没有任何 MOD 库，请先在首页创建一个");
+            return;
+        };
+        let root = PathBuf::from(&lib.path);
+        if !root.is_dir() {
+            self.toast_err(format!("库目录不存在：{}", lib.path));
+            return;
+        }
+        self.scanning = true;
+        if let Ok(mut g) = self.scan_slot.lock() {
+            *g = None;
+        }
+        let slot = self.scan_slot.clone();
+        std::thread::spawn(move || {
+            let r = scan::scan(&root);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
     /// 自动探测游戏目录：找到后写回 settings.json 并注册/更新游戏库
     fn detect_game_dir(&mut self) {
         let Some(loc) = data::detect_game_dir() else {
@@ -1079,6 +1110,8 @@ fn init() -> App {
         settings,
         settings_raw,
         toast: None,
+        scanning: false,
+        scan_slot: Arc::new(Mutex::new(None)),
         dlg_rename: None,
         dlg_new_lib: None,
         steam: data::steam_status(),
@@ -1225,6 +1258,35 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             dirty = true;
         } else {
             tx.wake_after(Duration::from_millis(250));
+        }
+    }
+
+    // 扫描结果回来
+    if s.scanning {
+        let taken = s.scan_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = taken {
+            s.scanning = false;
+            match res {
+                Ok(out) => {
+                    let at = data::now_millis();
+                    s.settings.last_scan_at = Some(at);
+                    s.settings.last_scan_count = Some(out.total as u64);
+                    s.persist("lastScanAt", serde_json::json!(at));
+                    s.persist("lastScanCount", serde_json::json!(out.total as u64));
+                    s.reload_library();
+                    let warn = if out.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，{} 条警告", out.warnings.len())
+                    };
+                    s.toast(format!(
+                        "扫描完成：{} 个 MOD，{} 个启用{}（{} ms，缓存命中 {}）",
+                        out.total, out.enabled, warn, out.elapsed_ms, out.from_cache
+                    ));
+                }
+                Err(e) => s.toast_err(format!("扫描失败：{e}")),
+            }
+            dirty = true;
         }
     }
 
