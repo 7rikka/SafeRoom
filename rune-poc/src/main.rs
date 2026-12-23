@@ -16,6 +16,7 @@ use rune::{
 use rune_kit::Kit;
 use serde::Deserialize;
 
+mod characters;
 mod data;
 mod icons;
 mod net;
@@ -116,6 +117,10 @@ struct App {
     vtf_input: rune::TextEdit,
     vtf: Option<vtf::VtfInfo>,
     vtf_error: Option<String>,
+    // ---- 工具箱 · 人物资源 ----
+    char_catalog: Option<characters::CharCatalog>,
+    char_error: Option<String>,
+    char_sel: Option<usize>,
 }
 
 impl App {
@@ -238,6 +243,27 @@ impl App {
             Err(e) => {
                 self.vpk = None;
                 self.vpk_error = Some(e);
+            }
+        }
+    }
+
+    /// 扫描游戏目录的官方 VPK，按人物归档资源
+    fn scan_characters(&mut self) {
+        self.char_error = None;
+        let Some(dir) = self.settings.game_dir() else {
+            self.char_catalog = None;
+            self.char_error =
+                Some("还没有定位到游戏目录，请先在「设置 → 游戏目录」里指定".to_owned());
+            return;
+        };
+        match characters::scan(&dir) {
+            Ok(c) => {
+                self.char_catalog = Some(c);
+                self.char_sel = None;
+            }
+            Err(e) => {
+                self.char_catalog = None;
+                self.char_error = Some(e);
             }
         }
     }
@@ -405,6 +431,9 @@ fn init() -> App {
         vtf_input: rune::TextEdit::new(""),
         vtf: None,
         vtf_error: None,
+        char_catalog: None,
+        char_error: None,
+        char_sel: None,
     };
     app.recompute();
     app

@@ -5,7 +5,7 @@ use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, i
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{
-    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, EXTERNAL, FILE, FOLDER, LAYERS, PACKAGE, SEARCH, SPRAY,
+    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, EXTERNAL, FILE, FOLDER, LAYERS, PACKAGE, REFRESH, SEARCH, SPRAY,
     STEAMID, USER, VPK, WRENCH, X,
 };
 use crate::theme::{BtnKind, button, fmt_size};
@@ -1496,6 +1496,340 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
     row().w_full().child(card)
 }
 
+fn characters_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+
+    let badge = match &s.char_catalog {
+        Some(cat) => crate::theme::neutral_chip(&format!("{} 条资源", cat.resources.len()), k),
+        None => crate::theme::neutral_chip("未扫描", k),
+    };
+
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .flex_wrap()
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            row()
+                .center_y()
+                .gap(9.0)
+                .child(icon(&USER, 16.0).color(c.text_muted))
+                .child(
+                    text("人物资源")
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(c.text_base),
+                ),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(badge)
+                .child(button(
+                    k,
+                    if s.char_catalog.is_some() {
+                        "重新扫描"
+                    } else {
+                        "扫描官方资源"
+                    },
+                    Some(&REFRESH),
+                    BtnKind::Primary,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| s.scan_characters(),
+                )),
+        );
+
+    let mut card = col()
+        .key("char-card")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head)
+        .child(
+            text("把官方游戏资源按具体人物归档，分模型 / 贴图 / 脚本 / 语音四类。只读官方 pak01_dir.vpk 的目录树，不解包、不改动任何文件。")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        );
+
+    if let Some(err) = &s.char_error {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#c4392c").unwrap().alpha(0.07))
+                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(hex("#ac261c").unwrap())
+                        .wrap(),
+                ),
+        );
+    }
+
+    let Some(cat) = &s.char_catalog else {
+        return row().w_full().child(
+            card.child(
+                col()
+                    .w_full()
+                    .h(180.0)
+                    .center()
+                    .gap(6.0)
+                    .child(icon(&USER, 24.0).color(c.text_faint))
+                    .child(
+                        text("点「扫描官方资源」按人物归档模型、贴图、脚本与语音".to_owned())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        text("需要先在「设置 → 游戏目录」里定位 Left 4 Dead 2".to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+            ),
+        );
+    };
+
+    // 统计
+    let mut counts = vec![[0usize; 4]; crate::characters::CHARACTERS.len()];
+    for r in &cat.resources {
+        counts[r.ch][r.category as usize] += 1;
+    }
+    let survivors = crate::characters::CHARACTERS
+        .iter()
+        .filter(|c| c.faction == "幸存者")
+        .count();
+
+    card = card.child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .flex_wrap()
+            .child(
+                text(format!(
+                    "共 {} 条资源 · 扫描 {} 个 VPK（{} 条目） · 幸存者 {} 人 / 感染者 {} 人",
+                    cat.resources.len(),
+                    cat.scanned_vpks,
+                    cat.total_entries,
+                    survivors,
+                    crate::characters::CHARACTERS.len() - survivors
+                ))
+                .font(TextStyle::new(11.5, 500.0))
+                .color(c.text_muted),
+            )
+            .child(
+                row().w(0.0).grow(1.0).min_w(0.0).child(
+                    text(cat.game_dir.clone())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint)
+                        .truncate(),
+                ),
+            ),
+    );
+
+    // 人物卡片
+    let mut grid = row().w_full().flex_wrap().gap(8.0);
+    for (i, ch) in crate::characters::CHARACTERS.iter().enumerate() {
+        let cnt = counts[i];
+        let total: usize = cnt.iter().sum();
+        if total == 0 {
+            continue;
+        }
+        let active = s.char_sel == Some(i);
+        let mut counts_row = row().w_full().flex_wrap().gap(6.0);
+        for (ci, label) in crate::characters::CAT_LABELS.iter().enumerate() {
+            if cnt[ci] == 0 {
+                continue;
+            }
+            counts_row = counts_row.child(
+                row()
+                    .gap(3.0)
+                    .center_y()
+                    .child(
+                        text((*label).to_owned())
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(c.text_faint),
+                    )
+                    .child(
+                        text(cnt[ci].to_string())
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        }
+        grid = grid.child(
+            col()
+                .w(168.0)
+                .gap(5.0)
+                .px(11.0)
+                .py(9.0)
+                .radius(10.0)
+                .border(
+                    1.0,
+                    if active {
+                        hex("#c62f24").unwrap().alpha(0.3)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .label(ch.name.to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.char_sel = if s.char_sel == Some(i) { None } else { Some(i) };
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            text(ch.name.to_owned())
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(if active { accent_text_color() } else { c.text_base }),
+                        )
+                        .child(
+                            text(ch.faction.to_owned())
+                                .font(TextStyle::new(10.0, 500.0))
+                                .color(c.text_faint),
+                        ),
+                )
+                .child(counts_row),
+        );
+    }
+    if grid_has_children(&counts) {
+        card = card.child(grid);
+    } else {
+        card = card.child(
+            text("官方 VPK 里没有匹配到人物相关资源（可能缺少 pak01_dir.vpk 或游戏版本不同）。".to_owned())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(c.text_faint),
+        );
+    }
+
+    // 选中人物的资源清单
+    if let Some(sel) = s.char_sel {
+        if let Some(ch) = crate::characters::CHARACTERS.get(sel) {
+            let list: Vec<&crate::characters::CharRes> =
+                cat.resources.iter().filter(|r| r.ch == sel).collect();
+            let mut detail = col()
+                .w_full()
+                .gap(4.0)
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(format!("{} 的资源", ch.name))
+                                .font(TextStyle::new(13.0, 600.0))
+                                .color(c.text_base),
+                        )
+                        .child(crate::theme::neutral_chip(
+                            &format!("{} 条", list.len()),
+                            k,
+                        )),
+                );
+            let mut shown_any = false;
+            for (ci, label) in crate::characters::CAT_LABELS.iter().enumerate() {
+                let items: Vec<&&crate::characters::CharRes> = list
+                    .iter()
+                    .filter(|r| r.category == ci as u8)
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                shown_any = true;
+                detail = detail.child(
+                    text(format!("{label} · {} 条", items.len()))
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(c.text_muted)
+                        .mt(8.0),
+                );
+                for r in items.iter().take(40) {
+                    detail = detail.child(
+                        row()
+                            .w_full()
+                            .h(26.0)
+                            .center_y()
+                            .gap(8.0)
+                            .px(8.0)
+                            .radius(6.0)
+                            .hover_fill(hex("#16191f").unwrap().alpha(0.028))
+                            .child(
+                                row().w(0.0).grow(1.0).min_w(0.0).child(
+                                    text(r.path.clone())
+                                        .font(TextStyle::new(11.0, 400.0))
+                                        .color(c.text_base)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(crate::theme::neutral_chip(r.vpk.as_str(), k))
+                            .child(
+                                text(fmt_size(r.size))
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(c.text_faint),
+                            ),
+                    );
+                }
+                if items.len() > 40 {
+                    detail = detail.child(
+                        text(format!("… 还有 {} 条未显示", items.len() - 40))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_faint),
+                    );
+                }
+            }
+            if !shown_any {
+                detail = detail.child(
+                    text("没有可显示的条目".to_owned())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(c.text_faint),
+                );
+            }
+            card = card.child(detail);
+        }
+    } else if grid_has_children(&counts) {
+        card = card.child(
+            text("点上面的人物查看它的资源清单。".to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint),
+        );
+    }
+
+    row().w_full().child(card)
+}
+
+fn accent_text_color() -> Color {
+    hex("#ac261c").unwrap()
+}
+
+fn grid_has_children(counts: &[[usize; 4]]) -> bool {
+    counts.iter().any(|c| c.iter().sum::<usize>() > 0)
+}
+
 fn placeholder_pane(k: &Kit, idx: usize) -> El {
     let c = &k.c;
     let t = &tabs()[idx];
@@ -1530,6 +1864,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         3 => crosshair_pane(s, k),
         4 => steamid_pane(s, k),
         6 => vanilla_pane(s, k),
+        7 => characters_pane(s, k),
         i => placeholder_pane(k, i),
     };
     col()
