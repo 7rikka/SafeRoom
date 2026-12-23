@@ -148,10 +148,11 @@ struct App {
     srv_page: usize,
     srv_sel: Option<String>,
     srv_one_busy: bool,
-    srv_one_slot: Arc<Mutex<Option<Result<(servers::ServerInfo, Vec<servers::PlayerInfo>), String>>>>,
+    srv_one_slot:
+        Arc<Mutex<Option<Result<(servers::ServerInfo, Result<Vec<servers::PlayerInfo>, String>), String>>>>,
     srv_one: Option<servers::ServerInfo>,
     srv_one_error: Option<String>,
-    srv_players: Option<Vec<servers::PlayerInfo>>,
+    srv_players: Option<Result<Vec<servers::PlayerInfo>, String>>,
 }
 
 impl App {
@@ -328,6 +329,10 @@ impl App {
         let region = REGIONS.get(self.srv_region).copied().unwrap_or("asia").to_owned();
         self.srv_busy = true;
         self.srv_error = None;
+        self.srv_sel = None;
+        self.srv_one = None;
+        self.srv_one_error = None;
+        self.srv_players = None;
         if let Ok(mut g) = self.srv_slot.lock() {
             *g = None;
         }
@@ -367,8 +372,7 @@ impl App {
         std::thread::spawn(move || {
             let r = servers::query(&addr, std::time::Duration::from_millis(2000)).map(|info| {
                 let players =
-                    servers::query_players(&addr, std::time::Duration::from_millis(1500))
-                        .unwrap_or_default();
+                    servers::query_players(&addr, std::time::Duration::from_millis(1500));
                 (info, players)
             });
             if let Ok(mut g) = slot.lock() {
@@ -684,10 +688,6 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                     s.srv_list = list;
                     s.srv_error = None;
                     s.srv_page = 0;
-                    s.srv_sel = None;
-                    s.srv_one = None;
-                    s.srv_players = None;
-                    s.srv_one_error = None;
                 }
                 Err(e) => {
                     s.srv_error = Some(e);
