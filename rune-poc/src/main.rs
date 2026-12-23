@@ -629,6 +629,18 @@ impl App {
             self.vpk_error = Some("请先填入 .vpk 文件路径".to_owned());
             return;
         }
+        self.open_vpk_path(&raw);
+    }
+
+    /// 打开指定路径的 VPK（文件对话框选中的文件也走这里）
+    fn open_vpk_path(&mut self, raw: &str) {
+        self.vpk_error = None;
+        self.vpk_preview = None;
+        self.vpk_msg = None;
+        let raw = raw.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
         match vpk::parse(Path::new(&raw)) {
             Ok(v) => {
                 self.vpk_input = rune::TextEdit::new(raw);
@@ -2528,6 +2540,7 @@ fn init() -> App {
     if let Ok(v) = std::env::var("SR_TOOL_TAB") { app.tool_tab = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_QUERY") { app.query = rune::TextEdit::new(&v); }
     if let Ok(v) = std::env::var("SR_ORDER") { if v == "1" { app.order_editing = true; app.view = 1; app.sort = 4; } }
+    if let Ok(v) = std::env::var("SR_VPK") { app.open_vpk_path(&v); if let Ok(e) = std::env::var("SR_VPK_ENTRY") { crate::views::toolbox::preview_vpk_entry(&mut app, &e); } }
     if let Ok(v) = std::env::var("SR_DETAIL") { app.selected = v.parse().ok(); }
     if let Ok(v) = std::env::var("SR_PICK") { for i in v.split(',').filter_map(|x| x.parse::<usize>().ok()) { if let Some(m) = app.mods.get(i) { app.picked.push(m.key.clone()); } } }
     if let Ok(v) = std::env::var("SR_TEST_GAME") {
