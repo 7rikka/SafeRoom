@@ -72,6 +72,7 @@ struct ConfirmBox {
 enum ConfirmAction {
     DeleteMods { files: Vec<String>, permanent: bool },
     DisbandGroup { id: String },
+    ClearDownloads,
 }
 
 /// 右键菜单项（对应原版 `ContextMenu.vue` / `ContextMenuItem`）
@@ -1537,6 +1538,7 @@ impl App {
         match box_.action {
             ConfirmAction::DeleteMods { files, permanent } => self.delete_mods(files, permanent),
             ConfirmAction::DisbandGroup { id } => self.delete_group(&id),
+            ConfirmAction::ClearDownloads => self.clear_downloads(),
         }
     }
 
@@ -1767,6 +1769,71 @@ impl App {
                 self.recompute();
             }
         }
+    }
+
+    /// 取消正在进行的下载（后台线程下一个检查点退出并删掉半成品）
+    fn cancel_download(&mut self) {
+        if let Some(dl) = &self.dl {
+            if let Ok(mut st) = dl.lock() {
+                if st.status == DlStatus::Running {
+                    st.cancel = true;
+                }
+            }
+        }
+    }
+
+    /// 从历史记录里移除一条下载任务（只删记录，不动库里的文件）
+    fn remove_download(&mut self, key: &str) {
+        self.downloads.retain(|t| t.key != key);
+        let key = key.to_owned();
+        let _ = data::edit_downloads(move |tasks| {
+            tasks.retain(|t| t.get("key").and_then(|k| k.as_str()) != Some(key.as_str()));
+        });
+    }
+
+    /// 清空下载历史（保留未结束的任务）
+    fn clear_downloads(&mut self) {
+        self.downloads.retain(|t| data::download_active(&t.status));
+        let _ = data::edit_downloads(|tasks| {
+            tasks.retain(|t| {
+                t.get("status")
+                    .and_then(|s| s.as_str())
+                    .map(data::download_active)
+                    .unwrap_or(false)
+            });
+        });
+        self.toast("已清空下载历史");
+    }
+
+    /// 清空已完成 / 历史任务前的确认框（对应原版 `onClear`）
+    fn open_clear_downloads_confirm(&mut self) {
+        let history: Vec<&data::DownloadTask> = self
+            .downloads
+            .iter()
+            .filter(|t| !data::download_active(&t.status))
+            .collect();
+        let n = history.len();
+        if n == 0 {
+            return;
+        }
+        let failed = history
+            .iter()
+            .filter(|t| matches!(t.status.as_str(), "error" | "failed"))
+            .count();
+        let detail = if failed > 0 {
+            format!("其中 {failed} 条是失败的，清掉之后不能重试。只删下载记录，已经下到库里的 MOD 文件不受影响。")
+        } else {
+            "只删下载记录，已经下到库里的 MOD 文件不受影响。".to_owned()
+        };
+        self.confirm = Some(ConfirmBox {
+            title: "清空已完成的任务？".to_owned(),
+            message: format!("历史里还有 {n} 条记录，清空后列表会变空。"),
+            detail,
+            confirm_text: "清空".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: true,
+            action: ConfirmAction::ClearDownloads,
+        });
     }
 
     /// 解散合集前的确认框（对应原版 `onDeleteGroup` 的 ask 文案）
@@ -2756,9 +2823,16 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             if key.2 {
                 // 下载完成：把新 MOD 直接加进内存里的库列表（重启后重新扫描即可持久化）
                 let st = dl.lock().ok().map(|st| {
-                    (st.id.clone(), st.title.clone(), st.total, st.dest.clone())
+                    (
+                        st.id.clone(),
+                        st.title.clone(),
+                        st.total,
+                        st.dest.clone(),
+                        st.started_at,
+                        st.finished_at.unwrap_or_else(data::now_millis),
+                    )
                 });
-                if let Some((id, title, size, dest)) = st {
+                if let Some((id, title, size, dest, started, finished)) = st {
                     let key_str = format!("{id}/{id}.vpk");
                     if !s.mods.iter().any(|m| m.key == key_str) {
                         let dir = dest.parent().map(|p| p.to_path_buf());
@@ -2772,7 +2846,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                             0,
                             ModItem {
                                 key: key_str,
-                                title,
+                                title: title.clone(),
                                 custom_title: None,
                                 orig_title: String::new(),
                                 author: String::new(),
@@ -2795,6 +2869,66 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                         );
                         s.recompute();
                         dirty = true;
+                    }
+                    // 记一条下载历史（对应原版 downloads.json 的已完成任务）
+                    let task_key = format!("{id}-{finished}");
+                    if !s.downloads.iter().any(|t| t.key == task_key) {
+                        let lib = s.settings.active_library();
+                        let lib_id = lib.as_ref().map(|l| l.id.clone()).unwrap_or_default();
+                        let lib_name = lib.as_ref().map(|l| l.name.clone()).unwrap_or_default();
+                        s.downloads.insert(
+                            0,
+                            data::DownloadTask {
+                                key: task_key.clone(),
+                                workshop_id: Some(id.clone()),
+                                title: title.clone(),
+                                library_name: Some(lib_name.clone()),
+                                status: "done".to_owned(),
+                                percent: Some(100.0),
+                                message: Some("已完成 · 校验通过".to_owned()),
+                                bytes_done: size,
+                                bytes_total: size,
+                                speed: Some(0.0),
+                                created_at: Some(started),
+                                started_at: Some(started),
+                                finished_at: Some(finished),
+                                error: None,
+                                group_name: None,
+                                collection_id: None,
+                                parent: None,
+                                thumb: None,
+                                threads: None,
+                                cdn_ip: None,
+                                cdn_geo: None,
+                                cdn: None,
+                                proxy: None,
+                                source: Some("cdn".to_owned()),
+                                files_present: Some(true),
+                            },
+                        );
+                        let record = serde_json::json!({
+                            "key": task_key,
+                            "workshopId": id,
+                            "title": title,
+                            "libraryId": lib_id,
+                            "libraryName": lib_name,
+                            "status": "done",
+                            "percent": 100.0,
+                            "message": "已完成 · 校验通过",
+                            "bytesDone": size,
+                            "bytesTotal": size,
+                            "speed": 0,
+                            "source": "cdn",
+                            "files": [format!("{id}/{id}.vpk")],
+                            "filesPresent": true,
+                            "error": null,
+                            "createdAt": started,
+                            "startedAt": started,
+                            "finishedAt": finished,
+                            "items": [],
+                            "parent": null,
+                        });
+                        let _ = data::prepend_download_task(record);
                     }
                 }
             }

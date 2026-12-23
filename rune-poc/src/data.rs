@@ -1108,6 +1108,20 @@ pub struct DownloadTask {
     pub group_name: Option<String>,
     pub collection_id: Option<String>,
     pub parent: Option<String>,
+    /// 封面地址（原版记录里存的是 Steam 图床 URL）
+    pub thumb: Option<String>,
+    /// 下载线程数
+    pub threads: Option<u32>,
+    /// 钉住的 CDN 节点 IP / 地区（IP 优选）
+    pub cdn_ip: Option<String>,
+    pub cdn_geo: Option<String>,
+    pub cdn: Option<bool>,
+    /// 走代理时的代理地址
+    pub proxy: Option<String>,
+    /// 来源（cdn / game-cache 等）
+    pub source: Option<String>,
+    /// 下好的文件还在不在库里
+    pub files_present: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1119,4 +1133,41 @@ struct DownloadsFile {
 pub fn load_downloads() -> Vec<DownloadTask> {
     let f: DownloadsFile = read_json(config_dir().join("downloads.json"));
     f.tasks
+}
+
+/// 下载任务是否仍在队列里（未结束）
+pub fn download_active(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "resolving" | "downloading" | "copying" | "verifying" | "paused" | "grouping"
+    )
+}
+
+/// 读写 downloads.json 里的原始任务数组（保留我们结构体没解析的字段）
+pub fn edit_downloads(f: impl FnOnce(&mut Vec<serde_json::Value>)) -> Result<(), String> {
+    let path = config_dir().join("downloads.json");
+    let raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut v: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|_| serde_json::json!({ "tasks": [] }));
+    let mut tasks: Vec<serde_json::Value> = v
+        .get("tasks")
+        .and_then(|t| t.as_array())
+        .cloned()
+        .unwrap_or_default();
+    f(&mut tasks);
+    v["tasks"] = serde_json::Value::Array(tasks);
+    if let Some(obj) = v.as_object_mut() {
+        obj.entry("version").or_insert(serde_json::json!(1));
+    }
+    let text = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写入 downloads.json 失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 downloads.json 失败：{e}"))
+}
+
+/// 记一条新完成的下载任务（插到最前面）
+pub fn prepend_download_task(task: serde_json::Value) -> Result<(), String> {
+    edit_downloads(move |tasks| {
+        tasks.insert(0, task);
+    })
 }

@@ -293,7 +293,10 @@ pub struct DlProgress {
     pub error: Option<String>,
     pub speed: f64,
     pub updated_at: Instant,
+    pub started_at: u64,
     pub finished_at: Option<u64>,
+    /// 用户点了「取消」
+    pub cancel: bool,
 }
 
 /// 后台下载一个工坊物品到 `D:/mod/<id>/<id>.vpk`，完成后写 meta.json 与封面。
@@ -315,7 +318,9 @@ pub fn spawn_download(
         error: None,
         speed: 0.0,
         updated_at: Instant::now(),
+        started_at: now_ms(),
         finished_at: None,
+        cancel: false,
     }));
     let p = progress.clone();
     std::thread::spawn(move || {
@@ -328,8 +333,13 @@ pub fn spawn_download(
                 st.finished_at = Some(now_ms());
             }
             Err(e) => {
-                st.status = DlStatus::Failed;
-                st.error = Some(e);
+                if st.cancel {
+                    st.status = DlStatus::Canceled;
+                    st.error = None;
+                } else {
+                    st.status = DlStatus::Failed;
+                    st.error = Some(e);
+                }
                 st.finished_at = Some(now_ms());
             }
         }
@@ -394,6 +404,12 @@ fn run_download(
         if now.duration_since(last_at).as_millis() >= 200 {
             let dt = now.duration_since(last_at).as_secs_f64();
             let mut st = progress.lock().unwrap();
+            if st.cancel {
+                drop(st);
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("已取消".to_owned());
+            }
             st.done = done;
             st.speed = if dt > 0.0 {
                 (done - last_done) as f64 / dt
