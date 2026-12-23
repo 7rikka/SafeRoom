@@ -210,6 +210,18 @@ pub fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// 把整库加载顺序写回 `<库>/.saferoom/order.json`（数组靠前 = 优先级高）
+pub fn save_order(lib_root: &Path, order: &[String]) -> Result<(), String> {
+    let dir = lib_root.join(".saferoom");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建状态目录：{e}"))?;
+    let path = dir.join("order.json");
+    let text = serde_json::to_string_pretty(&serde_json::json!({ "order": order }))
+        .map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("写入 order.json 失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 order.json 失败：{e}"))
+}
+
 /// 修改某个 MOD 的自定义名称（写进它独占文件夹的 `meta.json` 并同步扫描缓存）。
 /// 返回 `(保存的自定义名, 新的显示标题)`；传 `None` / 空串表示恢复原始名称。
 pub fn set_custom_title(

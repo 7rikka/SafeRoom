@@ -130,6 +130,8 @@ struct App {
     sort: usize,
     view: usize,
     selected: Option<usize>,
+    /// 「加载顺序」编辑态（列表视图下显示位次与上下箭头）
+    order_editing: bool,
     /// 多选中的 MOD（按 `key` 记，卡片 Ctrl/Shift 点击勾选）
     picked: Vec<String>,
     store: Arc<Mutex<Store>>,
@@ -330,7 +332,7 @@ impl App {
                     .cmp(&self.mods[b].title.to_lowercase())
             }),
             2 => shown.sort_by(|&a, &b| self.mods[b].size.cmp(&self.mods[a].size)),
-            3 => shown.sort_by(|&a, &b| self.mods[b].enabled.cmp(&self.mods[a].enabled)),
+            // 3 = 按加载优先级：`load_data` 已按 order.json 排好，保持原顺序
             _ => {}
         }
         self.shown = shown;
@@ -1129,6 +1131,37 @@ impl App {
         self.set_mod_enabled(idx, next);
     }
 
+    /// 加载顺序：把某条上移 / 下移一位并写回 order.json
+    fn move_mod(&mut self, idx: usize, delta: i32) {
+        if !self.order_editing {
+            return;
+        }
+        if !self.query.text.trim().is_empty() || self.filter != 0 {
+            self.toast_info("搜索或筛选时不能调整顺序，清掉筛选再试");
+            return;
+        }
+        let Some(pos) = self.shown.iter().position(|&i| i == idx) else {
+            return;
+        };
+        let target = pos as i32 + delta;
+        if target < 0 || target as usize >= self.shown.len() {
+            return;
+        }
+        let other = self.shown[target as usize];
+        self.mods.swap(idx, other);
+        if self.selected == Some(idx) {
+            self.selected = Some(other);
+        } else if self.selected == Some(other) {
+            self.selected = Some(idx);
+        }
+        self.recompute();
+        let root = self.active_lib_root();
+        let keys: Vec<String> = self.mods.iter().map(|m| m.key.clone()).collect();
+        if let Err(e) = data::save_order(&root, &keys) {
+            self.toast_err(format!("保存加载顺序失败：{e}"));
+        }
+    }
+
     /// 整库启用 / 禁用（一次写回 state.json）
     fn set_all_enabled(&mut self, on: bool) {
         let mut updates: Vec<(String, bool)> = Vec::new();
@@ -1607,6 +1640,7 @@ fn init() -> App {
         sort: 0,
         view: 0,
         selected: None,
+        order_editing: false,
         picked: Vec::new(),
         store: Arc::new(Mutex::new(Store {
             cache: None,

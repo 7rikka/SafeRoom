@@ -9,8 +9,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
-    CHECK, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST, PACKAGE, PENCIL, PLAY, REFRESH, SEARCH,
-    SHIELD, SWAP, TRASH, UPDATE, X,
+    ARROW_DOWN, ARROW_UP, CHECK, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST, PACKAGE, PENCIL,
+    PLAY, REFRESH, SEARCH, SHIELD, SWAP, TRASH, UPDATE, X,
 };
 use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
@@ -185,7 +185,12 @@ fn toolbar(s: &App, k: &Kit) -> El {
             )
             .cursor(rune::Cursor::Pointer)
             .label(label.to_owned())
-            .on_press(move |s: &mut App, _tx: &mut Tx| s.view = idx)
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.view = idx;
+                if idx != 1 {
+                    s.order_editing = false;
+                }
+            })
             .child(icon(ic, 15.0).color(if active { c.text_accent } else { c.text_muted }))
     };
     row()
@@ -224,13 +229,26 @@ fn toolbar(s: &App, k: &Kit) -> El {
             SegmentedControl::new(&["默认排序", "按名称", "按体积", "按优先级"], Some(s.sort))
                 .on_pick(|s: &mut App, i, _| {
                     s.sort = i;
+                    if i != 3 {
+                        s.order_editing = false;
+                    }
                     s.recompute();
                 })
                 .fit()
                 .build(k)
                 .key("sort"),
         )
-        .child(tool_button(k, "加载顺序", &SWAP, false, |_s, _tx| {}))
+        .child(tool_button(k, "加载顺序", &SWAP, s.order_editing, |s: &mut App, _tx: &mut Tx| {
+            if s.order_editing {
+                s.order_editing = false;
+            } else {
+                s.order_editing = true;
+                s.sort = 3;
+                s.view = 1;
+                s.recompute();
+                s.toast_info("上下箭头调整加载顺序，靠上的先加载");
+            }
+        }))
         .child(tool_button(k, "检查更新", &UPDATE, selected > 0, |_s, _tx| {}))
         .child(tool_button(k, "校验", &CHECK, selected > 0, |_s, _tx| {}))
         .child(tool_button(k, "质检", &SHIELD, selected > 0, |_s, _tx| {}))
@@ -462,7 +480,7 @@ fn list_row(s: &App, idx: usize) -> El {
             let md = tx.mods();
             if md.ctrl || md.cmd || md.shift {
                 s.pick_toggle(idx);
-            } else {
+            } else if !s.order_editing {
                 s.selected = Some(idx);
             }
         })
@@ -491,6 +509,33 @@ fn list_row(s: &App, idx: usize) -> El {
                         .children(m.content_tags.iter().take(3).map(|t| chip(t, k))),
                 ),
         )
+        .child(if s.order_editing {
+            row()
+                .gap(3.0)
+                .center_y()
+                .child(
+                    text(format!("{}", idx + 1))
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(c.text_muted)
+                        .w(20.0),
+                )
+                .child(rank_btn(&ARROW_UP, idx == 0, move |s: &mut App, _tx: &mut Tx| {
+                    s.move_mod(idx, -1)
+                }))
+                .child(rank_btn(
+                    &ARROW_DOWN,
+                    idx + 1 >= s.mods.len(),
+                    move |s: &mut App, _tx: &mut Tx| s.move_mod(idx, 1),
+                ))
+        } else if s.sort == 3 {
+            row().child(
+                text(format!("#{}", idx + 1))
+                    .font(k.ty.caption())
+                    .color(c.text_faint),
+            )
+        } else {
+            row()
+        })
         .child(text(fmt_size(m.size)).font(k.ty.mono).color(c.text_faint))
         .child(
             Switch::new(m.enabled)
@@ -513,6 +558,29 @@ fn list_row(s: &App, idx: usize) -> El {
         } else {
             None
         })
+}
+
+fn rank_btn(
+    ic: &'static Icon,
+    disabled: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let mut b = row()
+        .size(20.0, 20.0)
+        .center()
+        .radius(5.0)
+        .fill(hex("#f7f8fa").unwrap())
+        .border(1.0, hex("#e3e6ec").unwrap())
+        .child(icon(ic, 12.0).color(hex("#5b6472").unwrap()));
+    if disabled {
+        b = b.opacity(0.35);
+    } else {
+        b = b
+            .cursor(rune::Cursor::Pointer)
+            .hover_border(hex("#c62f24").unwrap().alpha(0.4))
+            .on_press(press);
+    }
+    b
 }
 
 fn content(s: &App, k: &Kit) -> El {
