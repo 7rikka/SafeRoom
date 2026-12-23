@@ -18,12 +18,14 @@ use serde::Deserialize;
 
 mod data;
 mod icons;
+mod net;
 mod perf;
 mod theme;
 mod views;
 
 use data::{load_settings, ModItem, SettingsFile, Store};
 use icons::{BRAND, LAYERS, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE};
+use net::{DlProgress, DlStatus, WorkshopItem};
 use perf::{PerfView, perf_readout, titlebar_drag};
 use theme::{build_kit, version_tag};
 
@@ -62,6 +64,17 @@ struct App {
     perf_hide_at: Option<Instant>,
     /// 自绘标题栏拖动开始时的窗口句柄、外层左上角（物理像素）与鼠标屏幕位置
     drag_origin: Option<(isize, i32, i32, (i32, i32))>,
+    // ---- 工坊页 ----
+    ws_tab: usize,
+    ws_input: rune::TextEdit,
+    ws_busy: bool,
+    ws_error: Option<String>,
+    ws_item: Option<WorkshopItem>,
+    ws_slot: Arc<Mutex<Option<Result<WorkshopItem, String>>>>,
+    favorites_count: usize,
+    // ---- 下载 ----
+    dl: Option<Arc<Mutex<DlProgress>>>,
+    dl_prev: Option<(u64, u8, bool)>,
 }
 
 impl App {
@@ -114,6 +127,51 @@ impl App {
         self.shown = shown;
     }
 
+    /// 发起一次工坊解析（后台线程请求 Steam 接口，`poll` 里取回结果）
+    fn resolve_workshop(&mut self, _tx: &mut Tx) {
+        if self.ws_busy {
+            return;
+        }
+        let raw = self.ws_input.text.trim().to_owned();
+        let Some(id) = net::parse_id(&raw) else {
+            self.ws_error = Some(
+                "没有识别到工坊物品 id：请粘贴 steamcommunity.com 的工坊链接，或直接输入数字 id"
+                    .to_owned(),
+            );
+            self.ws_item = None;
+            return;
+        };
+        self.ws_busy = true;
+        self.ws_error = None;
+        self.ws_item = None;
+        if let Ok(mut g) = self.ws_slot.lock() {
+            *g = None;
+        }
+        let settings = self.settings.clone();
+        let slot = self.ws_slot.clone();
+        std::thread::spawn(move || {
+            let r = net::fetch_item(&id, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 把解析结果（单个物品）加入下载：后台线程流式写入当前库
+    fn start_download(&mut self, item: WorkshopItem) {
+        if item.file_url.is_empty() {
+            return;
+        }
+        let library = self
+            .settings
+            .active_library()
+            .map(|l| l.path.clone())
+            .unwrap_or_else(|| MOD_ROOT.to_owned());
+        let settings = self.settings.clone();
+        self.dl = Some(net::spawn_download(item, settings, library));
+        self.dl_prev = None;
+    }
+
     fn toggle(&mut self, idx: usize) {
         if let Some(m) = self.mods.get_mut(idx) {
             m.enabled = !m.enabled;
@@ -154,6 +212,15 @@ fn init() -> App {
         perf_hover: false,
         perf_hide_at: None,
         drag_origin: None,
+        ws_tab: 1,
+        ws_input: rune::TextEdit::new(""),
+        ws_busy: false,
+        ws_error: None,
+        ws_item: None,
+        ws_slot: Arc::new(Mutex::new(None)),
+        favorites_count: data::favorites_count(),
+        dl: None,
+        dl_prev: None,
     };
     app.recompute();
     app
@@ -183,6 +250,90 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             if s.perf_hover {
                 s.perf_hover = false;
                 dirty = true;
+            }
+        }
+    }
+
+    // 工坊解析结果回来
+    if s.ws_busy {
+        let taken = s.ws_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = taken {
+            s.ws_busy = false;
+            match res {
+                Ok(item) => {
+                    // 预先加载封面到图片缓存（视图里直接命中）
+                    if let Some(bytes) = item.preview.as_deref() {
+                        if let Ok(mut st) = s.store.lock() {
+                            let _ = st.thumb_bytes("ws-preview", Some(bytes), 520.0);
+                        }
+                    }
+                    s.ws_item = Some(item);
+                    s.ws_error = None;
+                }
+                Err(e) => {
+                    s.ws_item = None;
+                    s.ws_error = Some(e);
+                }
+            }
+            dirty = true;
+        }
+    }
+
+    // 下载进度
+    if let Some(dl) = s.dl.clone() {
+        let snap = dl.lock().ok().map(|st| {
+            (
+                st.done,
+                match st.status {
+                    DlStatus::Running => 0u8,
+                    DlStatus::Done => 1,
+                    DlStatus::Failed => 2,
+                    DlStatus::Canceled => 3,
+                },
+                st.status == DlStatus::Done,
+            )
+        });
+        if let Some(key) = snap {
+            let changed = s.dl_prev.map(|p| p.0 != key.0 || p.1 != key.1).unwrap_or(true);
+            if changed {
+                s.dl_prev = Some(key);
+                dirty = true;
+            }
+            if key.2 {
+                // 下载完成：把新 MOD 直接加进内存里的库列表（重启后重新扫描即可持久化）
+                let st = dl.lock().ok().map(|st| {
+                    (st.id.clone(), st.title.clone(), st.total, st.dest.clone())
+                });
+                if let Some((id, title, size, dest)) = st {
+                    let key_str = format!("{id}/{id}.vpk");
+                    if !s.mods.iter().any(|m| m.key == key_str) {
+                        let dir = dest.parent().map(|p| p.to_path_buf());
+                        let cover = dir.and_then(|d| {
+                            ["jpg", "png", "img"]
+                                .iter()
+                                .map(|ext| d.join(format!("{id}.{ext}")))
+                                .find(|p| p.exists())
+                        });
+                        s.mods.insert(
+                            0,
+                            ModItem {
+                                key: key_str,
+                                title,
+                                author: String::new(),
+                                size,
+                                enabled: false,
+                                workshop_id: id.clone(),
+                                is_workshop: true,
+                                content_tags: Vec::new(),
+                                tags: Vec::new(),
+                                desc: String::new(),
+                                cover,
+                            },
+                        );
+                        s.recompute();
+                        dirty = true;
+                    }
+                }
             }
         }
     }
@@ -465,6 +616,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let page = match s.nav {
         0 => views::home::home_view(s, k),
         1 => views::library::library_view(s, k),
+        2 => views::workshop::workshop_view(s, k),
         _ => views::placeholder::placeholder_view(s, k),
     };
     let root = col()

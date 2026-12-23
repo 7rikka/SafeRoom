@@ -188,6 +188,20 @@ pub struct Store {
 }
 
 impl Store {
+    /// 从内存字节加载封面（工坊解析结果等没有落盘路径的图）
+    pub fn thumb_bytes(&mut self, key: &str, bytes: Option<&[u8]>, size_pt: f32) -> Option<Image> {
+        let cache_key = format!("{key}@{}", size_pt as u32);
+        if let Some(hit) = self.thumbs.get(&cache_key) {
+            return hit.clone();
+        }
+        let img = match (self.cache.as_ref(), bytes) {
+            (Some(cache), Some(b)) => Some(cache.load_scaled(b.to_vec(), size_pt, 2.0)),
+            _ => None,
+        };
+        self.thumbs.insert(cache_key, img.clone());
+        img
+    }
+
     pub fn thumb(&mut self, key: &str, cover: Option<&Path>, size_pt: f32) -> Option<Image> {
         let cache_key = format!("{key}@{}", size_pt as u32);
         if let Some(hit) = self.thumbs.get(&cache_key) {
@@ -552,4 +566,13 @@ mod steam_win {
 
 pub fn steam_status() -> SteamStatus {
     steam_win::read()
+}
+
+/// 收藏列表条数（`%APPDATA%\com.saferoom.app\favorites.json` 的 items 长度）
+pub fn favorites_count() -> usize {
+    let v: serde_json::Value = read_json(config_dir().join("favorites.json"));
+    v.get("items")
+        .and_then(|i| i.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0)
 }
