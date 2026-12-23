@@ -2,7 +2,7 @@
 //! 当前已实现：SteamID 转换、自定义准星、游戏路径；其余页签保留入口与占位。
 
 use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, icon, row, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, Slider, TextInput};
 
 use crate::icons::{
     ALERT, AUDIO, CHECK, COPY, CROSSHAIR, DOWNLOAD, EXTERNAL, FILE, FOLDER, IMAGE, LAYERS, PACKAGE,
@@ -319,119 +319,122 @@ fn stepper_row(
         )
 }
 
-fn crosshair_pane(s: &App, k: &Kit) -> El {
+fn xh_num(
+    k: &Kit,
+    val: String,
+    dec: impl Fn(&mut App) + 'static,
+    inc: impl Fn(&mut App) + 'static,
+) -> El {
     let c = &k.c;
-    let xh = s.xh;
-    let color = hex(&format!("#{:02x}{:02x}{:02x}", xh.r, xh.g, xh.b))
-        .unwrap_or(Color::WHITE)
-        .alpha(xh.alpha as f32 / 255.0);
-
-    let presets: [(&str, &str, Crosshair); 5] = [
-        ("默认", "官方原始配色（淡蓝）", Crosshair { r: 138, g: 182, b: 220, alpha: 255, ..xh }),
-        ("纯绿", "在沼泽等绿植场景最扎眼", Crosshair { r: 0, g: 255, b: 0, ..xh }),
-        ("纯红", "高对比，背景亮时更清楚", Crosshair { r: 255, g: 0, b: 0, ..xh }),
-        ("亮青", "深色背景下的经典选择", Crosshair { r: 0, g: 255, b: 255, ..xh }),
-        ("隐形", "全透明，准星完全不可见", Crosshair { alpha: 0, ..xh }),
-    ];
-    let mut preset_row = row().gap(6.0).flex_wrap();
-    for (name, note, st) in presets {
-        preset_row = preset_row.child(
-            row()
-                .px(10.0)
-                .py(5.0)
-                .radius(8.0)
-                .fill(hex("#f7f8fa").unwrap())
-                .border(1.0, c.border_base)
-                .hover_fill(hex("#ebedf2").unwrap())
-                .cursor(rune::Cursor::Pointer)
-                .label(note.to_owned())
-                .on_press(move |s: &mut App, _tx: &mut Tx| s.xh = st)
-                .child(
-                    text(name.to_owned())
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(c.text_base),
-                ),
-        );
-    }
-
-    let clamp_u8 = |v: i32| -> u8 { v.clamp(0, 255) as u8 };
-    let left = col()
-        .w(340.0)
-        .gap(12.0)
+    row()
+        .h(30.0)
+        .w(74.0)
+        .center_y()
+        .radius(6.0)
+        .fill(hex("#f7f8fa").unwrap())
+        .border(1.0, c.border_base)
         .child(
-            panel(k, "常用配色")
-                .child(preset_row)
+            row()
+                .w(18.0)
+                .h(30.0)
+                .center()
+                .cursor(rune::Cursor::Pointer)
+                .label("减少")
+                .on_press(move |s: &mut App, _tx: &mut Tx| dec(s))
                 .child(
-                    text("只改颜色，粗细 / 动态保持不动。")
-                        .font(TextStyle::new(10.5, 400.0))
+                    text("−".to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
                         .color(c.text_faint),
                 ),
         )
         .child(
-            panel(k, "参数")
-                .child(stepper_row(
-                    k,
-                    "红 R",
-                    xh.r.to_string(),
-                    move |s| s.xh.r = clamp_u8(s.xh.r as i32 - 5),
-                    move |s| s.xh.r = clamp_u8(s.xh.r as i32 + 5),
-                ))
-                .child(stepper_row(
-                    k,
-                    "绿 G",
-                    xh.g.to_string(),
-                    move |s| s.xh.g = clamp_u8(s.xh.g as i32 - 5),
-                    move |s| s.xh.g = clamp_u8(s.xh.g as i32 + 5),
-                ))
-                .child(stepper_row(
-                    k,
-                    "蓝 B",
-                    xh.b.to_string(),
-                    move |s| s.xh.b = clamp_u8(s.xh.b as i32 - 5),
-                    move |s| s.xh.b = clamp_u8(s.xh.b as i32 + 5),
-                ))
-                .child(stepper_row(
-                    k,
-                    "透明度",
-                    xh.alpha.to_string(),
-                    move |s| s.xh.alpha = clamp_u8(s.xh.alpha as i32 - 5),
-                    move |s| s.xh.alpha = clamp_u8(s.xh.alpha as i32 + 5),
-                ))
-                .child(stepper_row(
-                    k,
-                    "粗细",
-                    xh.thickness.to_string(),
-                    move |s| s.xh.thickness = (s.xh.thickness as i32 - 1).clamp(1, 5) as u8,
-                    move |s| s.xh.thickness = (s.xh.thickness as i32 + 1).clamp(1, 5) as u8,
-                ))
-                .child(stepper_row(
-                    k,
-                    "动态张合",
-                    xh.dynamic.to_string(),
-                    move |s| s.xh.dynamic = (s.xh.dynamic as i32 - 1).clamp(0, 1) as u8,
-                    move |s| s.xh.dynamic = (s.xh.dynamic as i32 + 1).clamp(0, 1) as u8,
-                ))
-                .child(button(
-                    k,
-                    "恢复 L4D2 默认准星",
-                    Some(&crate::icons::REFRESH),
-                    BtnKind::Normal,
-                    true,
-                    |s: &mut App, _tx: &mut Tx| s.xh = Crosshair::default(),
-                )),
-        );
+            row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .center()
+                .child(
+                    text(val)
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(c.text_base),
+                ),
+        )
+        .child(
+            row()
+                .w(18.0)
+                .h(30.0)
+                .center()
+                .cursor(rune::Cursor::Pointer)
+                .label("增加")
+                .on_press(move |s: &mut App, _tx: &mut Tx| inc(s))
+                .child(
+                    text("+".to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(c.text_faint),
+                ),
+        )
+}
 
-    // 预览：按实拍几何（内空隙 10、臂长 20、臂宽 = thickness）画四段短线
-    let bgs: [(&str, Color); 4] = [
-        ("游戏场景", hex("#343a33").unwrap()),
-        ("亮墙", hex("#d9d4c8").unwrap()),
-        ("暗处", hex("#0d0e10").unwrap()),
-        ("草地", hex("#4a6b3a").unwrap()),
+fn xh_card(k: &Kit, head: El) -> El {
+    let c = &k.c;
+    col()
+        .w(0.0)
+        .min_w(0.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(hex("#ffffff").unwrap())
+        .border(1.0, c.border_base)
+        .child(head)
+}
+
+fn crosshair_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let xh = s.xh;
+    let rgb = hex(&format!("#{:02x}{:02x}{:02x}", xh.r, xh.g, xh.b))
+        .unwrap_or(Color::WHITE);
+    let color = rgb.alpha(xh.alpha as f32 / 255.0);
+
+    let clamp_u8 = |v: i32| -> u8 { v.clamp(0, 255) as u8 };
+
+    // ---- 第一栏：预览 ----
+    let head1 = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text("预览".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(crate::theme::neutral_chip(
+            &format!(
+                "粗细 {} · {}",
+                xh.thickness,
+                if xh.dynamic != 0 { "动态" } else { "静态" }
+            ),
+            k,
+        ));
+
+    // 背景：游戏场景 / 亮墙 / 暗处 / 草地
+    let bgs: [(&str, &str, &str); 4] = [
+        ("游戏场景", "#4a4438", "#161512"),
+        ("亮墙", "#f2f3f5", "#cdd1d7"),
+        ("暗处", "#1a1c1f", "#08090a"),
+        ("草地", "#4a6b32", "#2c4320"),
     ];
-    let (bg_name, bg_color) = bgs[s.xh_bg.min(bgs.len() - 1)];
-    let gap = 20.0;
-    let arm_len = 40.0;
-    let tw = (xh.thickness.max(1) as f32) * 2.0;
+    let bg = s.xh_bg.min(bgs.len() - 1);
+    let bg_top = hex(bgs[bg].1).unwrap();
+    let bg_bot = hex(bgs[bg].2).unwrap();
+
+    // 准星四臂（取景框 120 像素 → 舞台高 198）
+    let scale = 198.0 / 120.0;
+    let tw = (xh.thickness.max(1) as f32) * scale;
+    let arm_len = 20.0 * scale;
+    let gap = 10.0 * scale;
     let cross = col()
         .center()
         .child(el().w(tw).h(arm_len).fill(color))
@@ -445,56 +448,281 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
         )
         .child(el().h(gap))
         .child(el().w(tw).h(arm_len).fill(color));
-    let preview = row()
-        .w(260.0)
-        .h(260.0)
-        .radius(12.0)
-        .clip_rounded(12.0)
-        .fill(bg_color)
-        .center()
-        .child(cross);
 
-    let mut bg_row = row().gap(6.0);
-    for (i, (name, col)) in bgs.iter().enumerate() {
-        let active = s.xh_bg == i;
-        bg_row = bg_row.child(
+    let mut dots = row()
+        .gap(6.0)
+        .px(7.0)
+        .py(5.0)
+        .radius(999.0)
+        .fill(hex("#000000").unwrap().alpha(0.28));
+    for (i, (name, top, bot)) in bgs.iter().enumerate() {
+        let active = bg == i;
+        let _ = (top, bot);
+        dots = dots.child(
             row()
-                .gap(5.0)
-                .center_y()
-                .px(8.0)
-                .py(4.0)
-                .radius(7.0)
-                .fill(if active {
-                    hex("#c62f24").unwrap().alpha(0.08)
-                } else {
-                    Color::TRANSPARENT
-                })
+                .size(15.0, 15.0)
+                .radius(7.5)
+                .gradient(hex(top).unwrap(), hex(bgs[i].2).unwrap())
                 .border(
-                    1.0,
+                    1.5,
                     if active {
-                        hex("#c62f24").unwrap().alpha(0.3)
+                        Color::WHITE
                     } else {
-                        c.border_base
+                        hex("#ffffff").unwrap().alpha(0.35)
                     },
                 )
                 .cursor(rune::Cursor::Pointer)
                 .label(format!("预览背景：{name}"))
-                .on_press(move |s: &mut App, _tx: &mut Tx| s.xh_bg = i)
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.xh_bg = i),
+        );
+    }
+    let stage = row()
+        .w_full()
+        .h(198.0)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .gradient(bg_top, bg_bot)
+        .border(1.0, c.border_base)
+        .center()
+        .child(cross)
+        .child(row().pin(None, Some(10.0), Some(10.0), None).child(dots));
+
+    let hint1 = if xh.dynamic != 0 {
+        "动态准星在游戏里会随武器散布张开 —— 不同枪的散布不一样，这里只画基础形态（动态关闭时的大小）。"
+    } else {
+        "静态准星永远是固定大小（竞技玩家常用）。"
+    };
+
+    // 配色预设
+    let presets: [(&str, &str, Crosshair); 5] = [
+        ("默认", "官方原始配色（淡蓝）", Crosshair { r: 138, g: 182, b: 220, alpha: 255, ..xh }),
+        ("纯绿", "在沼泽等绿植场景最扎眼", Crosshair { r: 0, g: 255, b: 0, ..xh }),
+        ("纯红", "高对比，背景亮时更清楚", Crosshair { r: 255, g: 0, b: 0, ..xh }),
+        ("亮青", "深色背景下的经典选择", Crosshair { r: 0, g: 255, b: 255, ..xh }),
+        ("隐形", "全透明，准星完全不可见", Crosshair { alpha: 0, ..xh }),
+    ];
+    let mut preset_row = row().w_full().gap(8.0).flex_wrap();
+    for (name, note, st) in presets {
+        let dot_col = hex(&format!("#{:02x}{:02x}{:02x}", st.r, st.g, st.b))
+            .unwrap_or(Color::WHITE)
+            .alpha(st.alpha as f32 / 255.0);
+        preset_row = preset_row.child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .px(11.0)
+                .py(6.0)
+                .radius(7.0)
+                .fill(hex("#f7f8fa").unwrap())
+                .border(1.0, c.border_base)
+                .hover_border(hex("#c62f24").unwrap())
+                .cursor(rune::Cursor::Pointer)
+                .label(note.to_owned())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.xh = st)
                 .child(
                     row()
                         .size(12.0, 12.0)
-                        .radius(3.0)
-                        .fill(*col)
-                        .border(1.0, c.border_base),
+                        .radius(6.0)
+                        .fill(dot_col)
+                        .border(1.0, hex("#000000").unwrap().alpha(0.35)),
                 )
                 .child(
-                    text((*name).to_owned())
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(c.text_muted),
+                    text(name.to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(c.text_base),
                 ),
         );
     }
 
+    let col1 = xh_card(k, head1)
+        .child(stage)
+        .child(
+            text(hint1.to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .mt(6.0)
+                .gap(10.0)
+                .child(
+                    text("配色预设".to_owned())
+                        .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                        .color(c.text_base),
+                )
+                .child(preset_row),
+        );
+
+    // ---- 第二栏：参数 ----
+    let head2 = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text("参数".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(button(
+            k,
+            "恢复默认",
+            Some(&REFRESH),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.xh = Crosshair::default(),
+        ));
+
+    let label_row = |l: &str, v: String| -> El {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                text(l.to_owned())
+                    .font(TextStyle::new(11.0, 400.0).tracking(0.3))
+                    .color(c.text_faint),
+            )
+            .child(
+                text(v)
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_faint),
+            )
+    };
+
+    let rgb_row = row()
+        .w_full()
+        .gap(8.0)
+        .items_end()
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("R".to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted),
+                )
+                .child(xh_num(
+                    k,
+                    xh.r.to_string(),
+                    move |s| s.xh.r = clamp_u8(s.xh.r as i32 - 1),
+                    move |s| s.xh.r = clamp_u8(s.xh.r as i32 + 1),
+                )),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("G".to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted),
+                )
+                .child(xh_num(
+                    k,
+                    xh.g.to_string(),
+                    move |s| s.xh.g = clamp_u8(s.xh.g as i32 - 1),
+                    move |s| s.xh.g = clamp_u8(s.xh.g as i32 + 1),
+                )),
+        )
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("B".to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted),
+                )
+                .child(xh_num(
+                    k,
+                    xh.b.to_string(),
+                    move |s| s.xh.b = clamp_u8(s.xh.b as i32 - 1),
+                    move |s| s.xh.b = clamp_u8(s.xh.b as i32 + 1),
+                )),
+        )
+        .child(row().w(0.0).grow(1.0))
+        .child(
+            col()
+                .gap(4.0)
+                .child(
+                    text("色板".to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint),
+                )
+                .child(
+                    row()
+                        .w(74.0)
+                        .h(30.0)
+                        .px(3.0)
+                        .py(3.0)
+                        .radius(6.0)
+                        .fill(hex("#f7f8fa").unwrap())
+                        .border(1.0, c.border_base)
+                        .child(row().w_full().h_full().radius(4.0).fill(rgb)),
+                ),
+        );
+
+    let slider_alpha = Slider::new("xh-alpha", xh.alpha as f32)
+        .range(0.0..=255.0)
+        .step(1.0)
+        .fill()
+        .on_change(|s: &mut App, v: f32, _done: bool| {
+            s.xh.alpha = v.round().clamp(0.0, 255.0) as u8;
+        })
+        .build(k);
+    let slider_thick = Slider::new("xh-thick", xh.thickness as f32)
+        .range(1.0..=5.0)
+        .step(1.0)
+        .fill()
+        .on_change(|s: &mut App, v: f32, _done: bool| {
+            s.xh.thickness = v.round().clamp(1.0, 5.0) as u8;
+        })
+        .build(k);
+
+    let col2 = xh_card(k, head2)
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(label_row(
+                    "颜色",
+                    format!("{}, {}, {}", xh.r, xh.g, xh.b),
+                ))
+                .child(rgb_row),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(label_row("透明度", xh.alpha.to_string()))
+                .child(slider_alpha),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(label_row("粗细", format!("{} 像素", xh.thickness)))
+                .child(slider_thick),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(12.0)
+                .child(
+                    text("动态准星".to_owned())
+                        .font(TextStyle::new(11.0, 400.0).tracking(0.3))
+                        .color(c.text_faint),
+                )
+                .child(toggle_switch(xh.dynamic != 0, |s: &mut App, _tx: &mut Tx| {
+                    s.xh.dynamic = if s.xh.dynamic != 0 { 0 } else { 1 };
+                })),
+        );
+
+    // ---- 第三栏：控制台代码 ----
     let commands = vec![
         format!("cl_crosshair_red {}", xh.r),
         format!("cl_crosshair_green {}", xh.g),
@@ -519,98 +747,85 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
     let code_console = console_code.clone();
     let code_autoexec = autoexec.clone();
 
-    let right = col()
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(12.0)
+    let head3 = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
         .child(
-            panel(k, "预览")
+            text("控制台代码".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(button(
+            k,
+            "复制代码",
+            Some(&COPY),
+            BtnKind::Primary,
+            true,
+            move |_s: &mut App, tx: &mut Tx| tx.copy(code_console.clone()),
+        ));
+
+    let code_box = |txt: String| -> El {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(12.0)
+            .radius(8.0)
+            .fill(hex("#f7f8fa").unwrap())
+            .border(1.0, c.border_base)
+            .child(
+                text(txt)
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_base)
+                    .wrap(),
+            )
+    };
+
+    let col3 = xh_card(k, head3)
+        .child(
+            text("进游戏按 ~ 呼出控制台，整段粘进去回车即可生效".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        )
+        .child(code_box(console_code))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .mt(4.0)
                 .child(
-                    row()
-                        .w_full()
-                        .gap(16.0)
-                        .center_y()
-                        .child(preview)
-                        .child(
-                            col()
-                                .gap(8.0)
-                                .child(bg_row)
-                                .child(
-                                    text(format!(
-                                        "取景框代表屏幕中心 120×120 像素（{bg_name}）"
-                                    ))
-                                    .font(TextStyle::new(10.5, 400.0))
-                                    .color(c.text_faint),
-                                ),
-                        ),
+                    text("autoexec.cfg".to_owned())
+                        .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                        .color(c.text_base),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .gap(8.0)
-                        .child(
-                            text("控制台代码（整段粘贴回车一次生效）".to_owned())
-                                .font(TextStyle::new(11.0, 400.0))
-                                .color(c.text_faint),
-                        )
-                        .child(
-                            button(
-                                k,
-                                "复制控制台代码",
-                                Some(&COPY),
-                                BtnKind::Normal,
-                                true,
-                                move |_s: &mut App, tx: &mut Tx| tx.copy(code_console.clone()),
-                            ),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(hex("#16191f").unwrap().alpha(0.035))
-                        .child(
-                            text(console_code)
-                                .font(TextStyle::new(11.5, 500.0))
-                                .color(c.text_base)
-                                .wrap(),
-                        ),
-                ),
+                .child(button(
+                    k,
+                    "复制片段",
+                    Some(&COPY),
+                    BtnKind::Ghost,
+                    true,
+                    move |_s: &mut App, tx: &mut Tx| tx.copy(code_autoexec.clone()),
+                )),
         )
         .child(
-            panel(k, "autoexec.cfg 片段")
-                .child(
-                    row()
-                        .w_full()
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(hex("#16191f").unwrap().alpha(0.035))
-                        .child(
-                            text(autoexec)
-                                .font(TextStyle::new(11.0, 400.0))
-                                .color(c.text_muted)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    button(
-                        k,
-                        "复制 autoexec 片段",
-                        Some(&COPY),
-                        BtnKind::Normal,
-                        true,
-                        move |_s: &mut App, tx: &mut Tx| tx.copy(code_autoexec.clone()),
-                    ),
-                ),
-        );
+            text("粘到 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效。".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        )
+        .child(code_box(autoexec));
 
-    row().w_full().gap(14.0).child(left).child(right)
+    row()
+        .w_full()
+        .gap(14.0)
+        .items_start()
+        .child(col1.grow(1.0))
+        .child(col2.grow(0.9))
+        .child(col3.grow(1.15))
 }
 
 // ---------------------------------------------------------------------------
