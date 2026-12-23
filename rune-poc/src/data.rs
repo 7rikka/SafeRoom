@@ -1,0 +1,555 @@
+//! 数据模型与加载：MOD 扫描缓存、启用状态、排序、设置与库信息。
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rune::{Image, ImageCache};
+use serde::Deserialize;
+
+use crate::{DATA_DIR, MOD_ROOT};
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ModEntry {
+    title: String,
+    custom_title: Option<String>,
+    cn_title: Option<String>,
+    workshop_title: Option<String>,
+    workshop_id: Option<String>,
+    author: Option<String>,
+    is_workshop: bool,
+    size_bytes: u64,
+    content_tags: Vec<String>,
+    tags: Vec<String>,
+    description: Option<String>,
+    workshop_description: Option<String>,
+    has_image: bool,
+    enabled: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct CacheRecord {
+    cover_name: Option<String>,
+    entry: ModEntry,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ScanCache {
+    entries: HashMap<String, CacheRecord>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StateFile {
+    enabled: HashMap<String, bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OrderFile {
+    order: Vec<String>,
+}
+
+pub struct ModItem {
+    pub key: String,
+    pub title: String,
+    pub author: String,
+    pub size: u64,
+    pub enabled: bool,
+    pub workshop_id: String,
+    pub is_workshop: bool,
+    pub content_tags: Vec<String>,
+    pub tags: Vec<String>,
+    pub desc: String,
+    pub cover: Option<PathBuf>,
+}
+
+impl ModItem {
+    pub fn matches(&self, q: &str) -> bool {
+        self.title.to_lowercase().contains(q)
+            || self.author.to_lowercase().contains(q)
+            || self.workshop_id.contains(q)
+            || self.key.to_lowercase().contains(q)
+            || self.content_tags.iter().any(|t| t.to_lowercase().contains(q))
+            || self.tags.iter().any(|t| t.to_lowercase().contains(q))
+    }
+}
+
+fn read_json<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn non_empty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 去掉精细标签的类别前缀（`武器 · 手枪` → `手枪`），与前端 `labeledTags` 一致。
+fn bare_subject(label: &str) -> String {
+    let Some((prefix, rest)) = label.split_once(" · ") else {
+        return label.to_owned();
+    };
+    if matches!(prefix.trim(), "武器" | "人物" | "特感" | "物品") {
+        rest.to_owned()
+    } else {
+        label.to_owned()
+    }
+}
+
+pub fn load_data() -> (Vec<ModItem>, HashSet<String>) {
+    let dir = Path::new(DATA_DIR);
+    let mut cache: ScanCache = read_json(dir.join("scan-cache.json"));
+    let state: StateFile = read_json(dir.join("state.json"));
+    let order: OrderFile = read_json(dir.join("order.json"));
+
+    let mut keys: Vec<String> = Vec::with_capacity(cache.entries.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(cache.entries.len());
+    for k in order.order {
+        if cache.entries.contains_key(&k) && seen.insert(k.clone()) {
+            keys.push(k);
+        }
+    }
+    let mut rest: Vec<String> = cache
+        .entries
+        .keys()
+        .filter(|k| !seen.contains(*k))
+        .cloned()
+        .collect();
+    rest.sort();
+    keys.extend(rest);
+
+    let mut mods = Vec::with_capacity(keys.len());
+    let mut enabled: HashSet<String> = HashSet::new();
+    for key in keys {
+        let Some(rec) = cache.entries.remove(&key) else {
+            continue;
+        };
+        let e = rec.entry;
+        let wid = e.workshop_id.clone().unwrap_or_default();
+        let title = non_empty(e.custom_title.as_deref())
+            .or_else(|| non_empty(e.cn_title.as_deref()))
+            .or_else(|| non_empty(e.workshop_title.as_deref()))
+            .or_else(|| non_empty(Some(e.title.as_str())))
+            .unwrap_or(&key)
+            .to_owned();
+        let cover = if e.has_image && !wid.is_empty() {
+            let file = non_empty(rec.cover_name.as_deref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{wid}.jpg"));
+            let p = Path::new(MOD_ROOT).join(&wid).join(file);
+            p.exists().then_some(p)
+        } else {
+            None
+        };
+        let mut content_tags: Vec<String> = Vec::new();
+        for t in &e.content_tags {
+            let b = bare_subject(t);
+            if !b.is_empty() && !content_tags.contains(&b) {
+                content_tags.push(b);
+            }
+        }
+        let desc = non_empty(e.description.as_deref())
+            .or_else(|| non_empty(e.workshop_description.as_deref()))
+            .unwrap_or("")
+            .to_owned();
+        let is_enabled = state.enabled.get(&key).copied().unwrap_or(false) || e.enabled;
+        if is_enabled {
+            enabled.insert(key.clone());
+        }
+        mods.push(ModItem {
+            key,
+            title,
+            author: non_empty(e.author.as_deref()).unwrap_or("").to_owned(),
+            size: e.size_bytes,
+            enabled: is_enabled,
+            workshop_id: wid,
+            is_workshop: e.is_workshop,
+            content_tags,
+            tags: e.tags,
+            desc,
+            cover,
+        });
+    }
+    (mods, enabled)
+}
+
+// ---------------------------------------------------------------------------
+// 封面缓存
+// ---------------------------------------------------------------------------
+
+pub struct Store {
+    pub cache: Option<Arc<ImageCache>>,
+    pub thumbs: HashMap<String, Option<Image>>,
+}
+
+impl Store {
+    pub fn thumb(&mut self, key: &str, cover: Option<&Path>, size_pt: f32) -> Option<Image> {
+        let cache_key = format!("{key}@{}", size_pt as u32);
+        if let Some(hit) = self.thumbs.get(&cache_key) {
+            return hit.clone();
+        }
+        let img = match (self.cache.as_ref(), cover) {
+            (Some(cache), Some(path)) => std::fs::read(path)
+                .ok()
+                .map(|bytes| cache.load_scaled(bytes, size_pt, 2.0)),
+            _ => None,
+        };
+        self.thumbs.insert(cache_key, img.clone());
+        img
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 设置（%APPDATA%\com.saferoom.app\settings.json）与库信息
+// ---------------------------------------------------------------------------
+
+/// 原版配置目录：`%APPDATA%\com.saferoom.app`
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    base.join("com.saferoom.app")
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LibraryEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    /// `game` = 游戏自带 addons 目录（不算工作库）；`folder` = 自建库
+    pub kind: String,
+    pub game_dir: Option<String>,
+    pub created_at: Option<u64>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettingsFile {
+    pub game_dir: Option<String>,
+    pub game_dir_source: Option<String>,
+    pub launch_options: Option<String>,
+    pub libraries: Vec<LibraryEntry>,
+    pub active_library_id: Option<String>,
+    pub last_scan_at: Option<u64>,
+    pub last_scan_count: Option<u64>,
+    pub update_channel: Option<String>,
+    pub start_view: Option<String>,
+    pub request_mode: Option<String>,
+    pub steam_api_key: Option<String>,
+    pub workshop_relay: Option<String>,
+    pub download_threads: Option<u32>,
+    pub max_concurrent_downloads: Option<u32>,
+    pub download_via_proxy: Option<bool>,
+    pub proxy: Option<String>,
+    pub proxy_mode: Option<String>,
+    pub auto_enable_after_download: Option<bool>,
+    pub keep_old_version_on_update: Option<bool>,
+    pub verify_downloads: Option<bool>,
+    pub download_cdn_optimize: Option<bool>,
+    pub tag_lang: Option<String>,
+    pub tag_source: Option<String>,
+    pub mod_text_lang: Option<String>,
+    pub server_region: Option<String>,
+    pub close_behavior: Option<String>,
+    pub show_fps: Option<bool>,
+    pub page_motion: Option<String>,
+    pub notifications: Option<bool>,
+    pub debug_mode: Option<bool>,
+    pub experimental_features: Option<bool>,
+    pub auto_check_update: Option<bool>,
+    pub update_url: Option<String>,
+    pub install_mode: Option<String>,
+    pub addonlist_lock: Option<bool>,
+    pub metered_guard: Option<bool>,
+    pub server_via_proxy: Option<bool>,
+    pub server_blacklist: Vec<String>,
+    pub favorite_servers: Vec<String>,
+    pub auto_backfill_titles: Option<bool>,
+    pub bulk_confirm_threshold: Option<u32>,
+}
+
+impl SettingsFile {
+    /// 自建库（不含游戏自带 addons 目录）
+    pub fn mod_libraries(&self) -> Vec<&LibraryEntry> {
+        self.libraries.iter().filter(|l| l.kind != "game").collect()
+    }
+
+    pub fn active_library(&self) -> Option<&LibraryEntry> {
+        let id = self.active_library_id.as_deref()?;
+        self.libraries.iter().find(|l| l.id == id)
+    }
+
+    pub fn game_library(&self) -> Option<&LibraryEntry> {
+        self.libraries.iter().find(|l| l.kind == "game")
+    }
+
+    /// 游戏安装目录：优先 `gameDir`，其次游戏库条目里的 `gameDir`
+    pub fn game_dir(&self) -> Option<String> {
+        non_empty(self.game_dir.as_deref())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.game_library()
+                    .and_then(|l| l.game_dir.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+    }
+}
+
+pub fn load_settings() -> SettingsFile {
+    read_json(config_dir().join("settings.json"))
+}
+
+/// 相对时间（对应原版 `formatRelative`）
+pub fn format_relative(ms: Option<u64>) -> String {
+    let Some(ms) = ms.filter(|&v| v > 0) else {
+        return "从未".to_owned();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if now <= ms {
+        return "刚刚".to_owned();
+    }
+    let diff = now - ms;
+    if diff < 60_000 {
+        "刚刚".to_owned()
+    } else if diff < 3_600_000 {
+        format!("{} 分钟前", diff / 60_000)
+    } else if diff < 86_400_000 {
+        format!("{} 小时前", diff / 3_600_000)
+    } else if diff < 30 * 86_400_000 {
+        format!("{} 天前", diff / 86_400_000)
+    } else {
+        format_date(ms)[..10].to_owned()
+    }
+}
+
+/// `YYYY-MM-DD HH:MM`（本地时间）
+pub fn format_date(ms: u64) -> String {
+    // 不引 chrono：直接用 Win32 的 FileTime → SystemTime → 本地时间
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let _ = y;
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        y,
+        m,
+        d,
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+/// 由 Unix 天数换算公历日期（Howard Hinnant 算法）
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+// ---------------------------------------------------------------------------
+// 本机 Steam 状态（注册表 + loginusers.vdf，不需要网络）
+// ---------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+pub struct SteamStatus {
+    /// 是否装了 Steam / 注册表里能找到安装目录
+    pub installed: bool,
+    /// Steam 客户端是否在运行（ActiveProcess\pid 非 0）
+    pub running: bool,
+    /// 当前登录的账号（ActiveUser 非 0）
+    pub logged_in: bool,
+    pub persona: Option<String>,
+    pub steamid: Option<String>,
+}
+
+#[cfg(windows)]
+mod steam_win {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct RegSz {
+        len: u32,
+        data: [u16; 260],
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            sub: *const u16,
+            options: u32,
+            access: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
+    }
+
+    const HKCU: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const KEY_READ: u32 = 0x20019;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn open(sub: &str) -> Option<*mut c_void> {
+        unsafe {
+            let mut h: *mut c_void = std::ptr::null_mut();
+            let rc = RegOpenKeyExW(HKCU, wide(sub).as_ptr(), 0, KEY_READ, &mut h);
+            if rc == 0 && !h.is_null() {
+                Some(h)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn query_sz(h: *mut c_void, name: &str) -> Option<String> {
+        unsafe {
+            let mut buf = RegSz {
+                len: (260 * 2) as u32,
+                data: [0; 260],
+            };
+            let mut ty = 0u32;
+            let rc = RegQueryValueExW(
+                h,
+                wide(name).as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.data.as_mut_ptr() as *mut u8,
+                &mut buf.len,
+            );
+            if rc != 0 || ty != 1 {
+                return None;
+            }
+            let n = (buf.len as usize / 2).min(260);
+            let s = String::from_utf16_lossy(&buf.data[..n]);
+            Some(s.trim_end_matches('\0').to_owned())
+        }
+    }
+
+    fn query_dword(h: *mut c_void, name: &str) -> Option<u32> {
+        unsafe {
+            let mut val = 0u32;
+            let mut size = 4u32;
+            let mut ty = 0u32;
+            let rc = RegQueryValueExW(
+                h,
+                wide(name).as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                &mut val as *mut u32 as *mut u8,
+                &mut size,
+            );
+            if rc != 0 || ty != 4 {
+                return None;
+            }
+            Some(val)
+        }
+    }
+
+    pub fn read() -> super::SteamStatus {
+        let mut st = super::SteamStatus::default();
+        let Some(steam_key) = open(r"Software\Valve\Steam") else {
+            return st;
+        };
+        let path = query_sz(steam_key, "SteamPath");
+        unsafe {
+            RegCloseKey(steam_key);
+        }
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            return st;
+        };
+        st.installed = true;
+        if let Some(active) = open(r"Software\Valve\Steam\ActiveProcess") {
+            let pid = query_dword(active, "pid").unwrap_or(0);
+            let user = query_dword(active, "ActiveUser").unwrap_or(0);
+            st.running = pid != 0;
+            st.logged_in = user != 0;
+            unsafe {
+                RegCloseKey(active);
+            }
+        }
+        if st.logged_in {
+            // loginusers.vdf：找 MostRecent "1" 的那个账号
+            let vdf = std::fs::read_to_string(
+                std::path::Path::new(&path).join("config").join("loginusers.vdf"),
+            )
+            .unwrap_or_default();
+            let mut cur_id = String::new();
+            let mut cur_name: Option<String> = None;
+            let mut cur_recent = false;
+            let mut best: Option<(String, String)> = None;
+            for raw in vdf.lines() {
+                let line = raw.trim();
+                if line.starts_with('"') && line.matches('"').count() == 2 && line.ends_with('"')
+                {
+                    // 块头：一个 SteamID64 键
+                    let key = line.trim_matches('"');
+                    if key.chars().all(|c| c.is_ascii_digit()) && key.len() >= 15 {
+                        if let Some(n) = cur_name.take() {
+                            if cur_recent || best.is_none() {
+                                best = Some((cur_id.clone(), n));
+                            }
+                        }
+                        cur_id = key.to_owned();
+                        cur_name = None;
+                        cur_recent = false;
+                    }
+                } else if let Some(rest) = line.strip_prefix("\"PersonaName\"") {
+                    let v = rest.trim().trim_start_matches('"');
+                    if let Some(end) = v.rfind('"') {
+                        cur_name = Some(v[..end].to_owned());
+                    }
+                } else if line.starts_with("\"MostRecent\"") {
+                    cur_recent = line.contains("\"1\"");
+                }
+            }
+            if let Some(n) = cur_name.take() {
+                if cur_recent || best.is_none() {
+                    best = Some((cur_id.clone(), n));
+                }
+            }
+            if let Some((id, name)) = best {
+                st.steamid = Some(id);
+                st.persona = Some(name);
+            }
+        }
+        st
+    }
+}
+
+#[cfg(not(windows))]
+mod steam_win {
+    pub fn read() -> super::SteamStatus {
+        super::SteamStatus::default()
+    }
+}
+
+pub fn steam_status() -> SteamStatus {
+    steam_win::read()
+}
