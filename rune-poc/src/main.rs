@@ -21,6 +21,7 @@ mod data;
 mod icons;
 mod net;
 mod perf;
+mod soundcache;
 mod steamid;
 mod theme;
 mod views;
@@ -121,6 +122,19 @@ struct App {
     char_catalog: Option<characters::CharCatalog>,
     char_error: Option<String>,
     char_sel: Option<usize>,
+    // ---- 工具箱 · 音效缓存 ----
+    sc_dir: rune::TextEdit,
+    sc_view: u8,
+    sc_error: Option<String>,
+    sc_result: Option<soundcache::RebuildResult>,
+    sc_overview: Option<soundcache::Analysis>,
+    sc_overview_error: Option<String>,
+    sc_analysis: Option<soundcache::Analysis>,
+    sc_analyze_error: Option<String>,
+    sc_keyword: rune::TextEdit,
+    sc_filter: usize,
+    sc_page: usize,
+    sc_sel: Option<usize>,
 }
 
 impl App {
@@ -286,6 +300,64 @@ impl App {
         }
     }
 
+    /// 音效缓存：目录变化后刷新右侧「当前目录缓存」概览
+    fn sc_refresh_overview(&mut self) {
+        self.sc_overview = None;
+        self.sc_overview_error = None;
+        self.sc_analysis = None;
+        self.sc_analyze_error = None;
+        self.sc_sel = None;
+        let raw = self.sc_dir.text.trim().to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        match soundcache::analyze(Path::new(&raw)) {
+            Ok(mut a) => {
+                a.entries.clear();
+                self.sc_overview = Some(a);
+            }
+            Err(e) => self.sc_overview_error = Some(e),
+        }
+    }
+
+    /// 音效缓存：按目录重建 sound.cache
+    fn sc_rebuild(&mut self) {
+        self.sc_error = None;
+        self.sc_result = None;
+        let raw = self.sc_dir.text.trim().to_owned();
+        if raw.is_empty() {
+            self.sc_error = Some("请先选择或填入要重建的目录".to_owned());
+            return;
+        }
+        match soundcache::rebuild(Path::new(&raw)) {
+            Ok(r) => {
+                self.sc_result = Some(r);
+                self.sc_refresh_overview();
+            }
+            Err(e) => self.sc_error = Some(e),
+        }
+    }
+
+    /// 音效缓存：分析当前目录里的 sound.cache
+    fn sc_analyze(&mut self) {
+        self.sc_analyze_error = None;
+        self.sc_sel = None;
+        self.sc_page = 0;
+        let raw = self.sc_dir.text.trim().to_owned();
+        if raw.is_empty() {
+            self.sc_analysis = None;
+            self.sc_analyze_error = Some("请先在上方选择目录".to_owned());
+            return;
+        }
+        match soundcache::analyze(Path::new(&raw)) {
+            Ok(a) => self.sc_analysis = Some(a),
+            Err(e) => {
+                self.sc_analysis = None;
+                self.sc_analyze_error = Some(e);
+            }
+        }
+    }
+
     /// 解包当前 VPK 到同目录的 `<名字>_unpacked`
     fn extract_vpk(&mut self) {
         let Some(v) = &self.vpk else { return };
@@ -434,6 +506,18 @@ fn init() -> App {
         char_catalog: None,
         char_error: None,
         char_sel: None,
+        sc_dir: rune::TextEdit::new(""),
+        sc_view: 0,
+        sc_error: None,
+        sc_result: None,
+        sc_overview: None,
+        sc_overview_error: None,
+        sc_analysis: None,
+        sc_analyze_error: None,
+        sc_keyword: rune::TextEdit::new(""),
+        sc_filter: 0,
+        sc_page: 0,
+        sc_sel: None,
     };
     app.recompute();
     app

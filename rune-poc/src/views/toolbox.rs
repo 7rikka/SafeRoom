@@ -1822,6 +1822,1283 @@ fn characters_pane(s: &App, k: &Kit) -> El {
     row().w_full().child(card)
 }
 
+fn sc_stat(k: &Kit, value: &str, label: &str) -> El {
+    let c = &k.c;
+    col()
+        .gap(2.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(9.0)
+        .fill(hex("#f7f8fa").unwrap())
+        .border(1.0, c.border_base)
+        .child(
+            text(value.to_owned())
+                .font(TextStyle::new(14.0, 650.0))
+                .color(c.text_base),
+        )
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint),
+        )
+}
+
+fn sc_date(ms: u64) -> String {
+    let secs = ms / 1000 + 8 * 3600;
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60
+    )
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn fmt_dur(sec: f32) -> String {
+    if !(sec > 0.0) {
+        return "—".to_owned();
+    }
+    if sec < 60.0 {
+        format!("{sec:.2} s")
+    } else {
+        let m = (sec / 60.0).floor() as u32;
+        let s = sec - m as f32 * 60.0;
+        format!("{m}:{s:05.2}")
+    }
+}
+
+fn sc_filtered(a: &crate::soundcache::Analysis, kw: &str, filter: usize) -> Vec<usize> {
+    let kw = kw.trim().to_lowercase();
+    let mut out = Vec::new();
+    for (i, e) in a.entries.iter().enumerate() {
+        if !kw.is_empty() && !e.path.to_lowercase().contains(&kw) {
+            continue;
+        }
+        let ok = match filter {
+            1 => e.has_extra,
+            2 => !e.is_mp3 && e.format_label.starts_with("PCM"),
+            3 => e.is_mp3,
+            _ => true,
+        };
+        if ok {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn sc_field(k: &Kit, label: &str, value: &str) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .gap(8.0)
+        .py(3.0)
+        .child(
+            col().w(86.0).child(
+                text(label.to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            ),
+        )
+        .child(
+            col().w(0.0).grow(1.0).min_w(0.0).child(
+                text(value.to_owned())
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(c.text_base)
+                    .wrap(),
+            ),
+        )
+}
+
+fn soundcache_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    const PAGE: usize = 100;
+
+    // ---- 顶部标题 + 构建/分析切换 ----
+    let mut seg = row()
+        .gap(2.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(9.0)
+        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .border(1.0, c.border_base);
+    for (idx, label, ic) in [(0u8, "构建", &REFRESH), (1u8, "分析", &SEARCH)] {
+        let active = s.sc_view == idx;
+        seg = seg.child(
+            row()
+                .h(26.0)
+                .px(12.0)
+                .gap(5.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if active {
+                    hex("#ffffff").unwrap()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(1.0, if active { c.border_base } else { Color::TRANSPARENT })
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.sc_view = idx;
+                    if idx == 1 && s.sc_analysis.is_none() && s.sc_analyze_error.is_none() {
+                        s.sc_analyze();
+                    }
+                })
+                .child(
+                    icon(ic, 13.0).color(if active {
+                        hex("#ac261c").unwrap()
+                    } else {
+                        c.text_muted
+                    }),
+                )
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
+                        .color(if active {
+                            hex("#ac261c").unwrap()
+                        } else {
+                            c.text_muted
+                        }),
+                ),
+        );
+    }
+
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .flex_wrap()
+        .pb(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            row()
+                .center_y()
+                .gap(12.0)
+                .flex_wrap()
+                .child(
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(icon(&AUDIO, 16.0).color(c.text_muted))
+                        .child(
+                            text("音效缓存")
+                                .font(TextStyle::new(13.5, 600.0))
+                                .color(c.text_base),
+                        ),
+                )
+                .child(seg),
+        )
+        .child(match (&s.sc_overview, &s.sc_analysis) {
+            (Some(a), _) | (_, Some(a)) => crate::theme::neutral_chip(
+                &format!("{} 条缓存记录", a.entry_count),
+                k,
+            ),
+            _ => crate::theme::neutral_chip("未读取缓存", k),
+        });
+
+    // ---- 共用来源行 ----
+    let has_dir = !s.sc_dir.text.trim().is_empty();
+    let pick = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            TextInput::new(&s.sc_dir)
+                .placeholder("输入目录：MOD 根目录（含 sound/），或直接 sound 目录")
+                .width(Some(600.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.sc_dir)
+                .on_submit(|s: &mut App, _tx: &mut Tx| s.sc_refresh_overview())
+                .build(k)
+                .key("sc-dir"),
+        )
+        .child(button(
+            k,
+            "读取概览",
+            Some(&REFRESH),
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.sc_refresh_overview(),
+        ))
+        .child(button(
+            k,
+            "清除",
+            Some(&X),
+            BtnKind::Ghost,
+            has_dir,
+            |s: &mut App, _tx: &mut Tx| {
+                s.sc_dir = TextEdit::new("");
+                s.sc_result = None;
+                s.sc_error = None;
+                s.sc_overview = None;
+                s.sc_overview_error = None;
+                s.sc_analysis = None;
+                s.sc_analyze_error = None;
+                s.sc_sel = None;
+                s.sc_page = 0;
+                s.sc_filter = 0;
+                s.sc_keyword = TextEdit::new("");
+            },
+        ));
+
+    let mut card = col()
+        .key("sc-card")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head)
+        .child(pick);
+
+    if s.sc_view == 0 {
+        // ================= 构建 =================
+        let lead = text("选一个 MOD 根目录（下面有 sound 子目录），或直接选 sound 目录。扫描其中的 .wav / .mp3，按 L4D2 的二进制格式重建 sound.cache；只写缓存文件，不会改动音频本身。口型数据从 WAV 内嵌的 VDAT 块解析写入，不读取旧缓存。")
+            .font(TextStyle::new(11.5, 400.0))
+            .color(c.text_faint)
+            .wrap();
+
+        let actions = row()
+            .w_full()
+            .center_y()
+            .gap(10.0)
+            .flex_wrap()
+            .child(button(
+                k,
+                "重建 sound.cache",
+                Some(&REFRESH),
+                BtnKind::Primary,
+                true,
+                |s: &mut App, _tx: &mut Tx| s.sc_rebuild(),
+            ))
+            .child(
+                text("支持 8/16-bit PCM WAV 与 MP3；不支持的音频会列在结果里".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            );
+
+        let mut main = col().w(0.0).grow(1.0).min_w(0.0).gap(12.0).child(lead).child(actions);
+
+        if let Some(err) = &s.sc_error {
+            main = main.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(9.0)
+                    .fill(hex("#c4392c").unwrap().alpha(0.07))
+                    .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                    .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                    .child(
+                        text(err.clone())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(hex("#ac261c").unwrap())
+                            .wrap(),
+                    ),
+            );
+        }
+
+        if let Some(res) = &s.sc_result {
+            let mut box_col = col()
+                .w_full()
+                .gap(9.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(10.0)
+                .fill(hex("#2f9e57").unwrap().alpha(0.06))
+                .border(1.0, hex("#2f9e57").unwrap().alpha(0.28))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(7.0)
+                        .child(icon(&CHECK, 15.0).color(hex("#1d7a41").unwrap()))
+                        .child(
+                            text(format!("已生成 {} 条缓存记录", res.entries))
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(hex("#1d7a41").unwrap()),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(sc_stat(k, &res.wav_files.to_string(), "个 WAV"))
+                        .child(sc_stat(k, &res.mp3_files.to_string(), "个 MP3"))
+                        .child(sc_stat(k, &res.entries.to_string(), "条写入"))
+                        .child(sc_stat(k, &fmt_size(res.bytes as u64), "缓存大小"))
+                        .child(sc_stat(k, &res.skipped.len().to_string(), "个跳过")),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text("输出".to_owned())
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(c.text_faint),
+                        )
+                        .child(
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(res.cache_path.clone())
+                                    .font(TextStyle::new(11.0, 500.0))
+                                    .color(c.text_muted)
+                                    .truncate(),
+                            ),
+                        ),
+                );
+            if res.generated_extras > 0 {
+                box_col = box_col.child(
+                    text(format!(
+                        "已从 WAV 内嵌 VDAT 写入 {} 条口型附加数据。",
+                        res.generated_extras
+                    ))
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_muted)
+                    .wrap(),
+                );
+            }
+            if !res.skipped.is_empty() {
+                let mut sk = col()
+                    .w_full()
+                    .gap(4.0)
+                    .pt(6.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], hex("#2f9e57").unwrap().alpha(0.28))
+                    .child(
+                        text(format!("跳过的文件（{}）", res.skipped.len()))
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(c.text_muted),
+                    );
+                for item in res.skipped.iter().take(40) {
+                    sk = sk.child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(10.0)
+                            .child(
+                                row().w(0.0).grow(1.0).min_w(0.0).child(
+                                    text(item.path.clone())
+                                        .font(TextStyle::new(10.5, 400.0))
+                                        .color(c.text_muted)
+                                        .truncate(),
+                                ),
+                            )
+                            .child(
+                                text(item.reason.clone())
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(c.text_faint),
+                            ),
+                    );
+                }
+                if res.skipped.len() > 40 {
+                    sk = sk.child(
+                        text(format!("… 还有 {} 个未显示", res.skipped.len() - 40))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_faint),
+                    );
+                }
+                box_col = box_col.child(sk);
+            }
+            box_col = box_col.child(row().w_full().child(button(
+                k,
+                "去「分析」查看缓存内容",
+                Some(&SEARCH),
+                BtnKind::Ghost,
+                true,
+                |s: &mut App, _tx: &mut Tx| {
+                    s.sc_view = 1;
+                    s.sc_analyze();
+                },
+            )));
+            main = main.child(box_col);
+        } else if s.sc_error.is_none() {
+            // 空闲引导
+            let steps = [
+                ("1", "选择目录", "在上方填入 MOD 根目录或 sound 目录，右侧会读取现有 sound.cache 概览。"),
+                ("2", "重建缓存", "逐个解析 WAV / MP3 并编译口型数据，只写 sound.cache。"),
+                ("3", "分析验证", "切到「分析」解码生成的缓存，按条目查看格式、时长与音素时间轴。"),
+            ];
+            let mut col_steps = col().w_full().gap(8.0);
+            for (no, title, desc) in steps {
+                col_steps = col_steps.child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(9.0)
+                        .fill(hex("#f7f8fa").unwrap())
+                        .border(1.0, c.border_base)
+                        .child(
+                            row()
+                                .size(22.0, 22.0)
+                                .center()
+                                .radius(999.0)
+                                .fill(hex("#c62f24").unwrap().alpha(0.08))
+                                .child(
+                                    text(no.to_owned())
+                                        .font(TextStyle::new(11.0, 650.0))
+                                        .color(hex("#ac261c").unwrap()),
+                                ),
+                        )
+                        .child(
+                            col().w(0.0).grow(1.0).min_w(0.0).gap(2.0).child(
+                                text(title.to_owned())
+                                    .font(TextStyle::new(12.0, 600.0))
+                                    .color(c.text_base),
+                            ).child(
+                                text(desc.to_owned())
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(c.text_faint)
+                                    .wrap(),
+                            ),
+                        ),
+                );
+            }
+            main = main.child(col_steps);
+        }
+
+        // 右侧栏
+        let mut ov_card = col()
+            .w_full()
+            .gap(8.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(icon(&FILE, 13.0).color(c.text_muted))
+                    .child(
+                        text("当前目录缓存")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        if !has_dir {
+            ov_card = ov_card.child(
+                text("还没有选择目录。".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            );
+        } else if let Some(ov) = &s.sc_overview {
+            let mut grid = row().w_full().gap(6.0).flex_wrap();
+            for (v, l) in [
+                (ov.entry_count.to_string(), "条目"),
+                (ov.wav_count.to_string(), "WAV"),
+                (ov.mp3_count.to_string(), "MP3"),
+                (ov.extra_count.to_string(), "带口型"),
+            ] {
+                grid = grid.child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .center()
+                        .px(4.0)
+                        .py(5.0)
+                        .radius(7.0)
+                        .fill(hex("#f7f8fa").unwrap())
+                        .child(
+                            text(v)
+                                .font(TextStyle::new(13.0, 650.0))
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text(l.to_owned())
+                                .font(TextStyle::new(10.0, 400.0))
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+            let mut meta = row().w_full().gap(8.0).center_y().child(
+                text(fmt_size(ov.cache_size))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint),
+            );
+            if let Some(ms) = ov.modified_ms {
+                meta = meta.child(
+                    text(sc_date(ms))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                );
+            }
+            ov_card = ov_card
+                .child(
+                    text(ov.cache_path.clone())
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(c.text_muted)
+                        .truncate(),
+                )
+                .child(grid)
+                .child(meta)
+                .child(row().w_full().child(button(
+                    k,
+                    "在「分析」里查看",
+                    Some(&SEARCH),
+                    BtnKind::Ghost,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| {
+                        s.sc_view = 1;
+                        s.sc_analyze();
+                    },
+                )));
+        } else if let Some(err) = &s.sc_overview_error {
+            let msg = if err.contains("找不到 sound.cache") {
+                "该目录还没有 sound.cache，重建后会生成。".to_owned()
+            } else {
+                err.clone()
+            };
+            ov_card = ov_card.child(
+                text(msg)
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint)
+                    .wrap(),
+            );
+        } else {
+            ov_card = ov_card.child(
+                text("点「读取概览」查看该目录的 sound.cache。".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            );
+        }
+
+        let tips = [
+            "扫描目录里的 .wav / .mp3，按路径 ASCII 升序写入缓存。",
+            "支持 8/16-bit PCM WAV 与 MP3；不支持的音频会被跳过并列在结果里。",
+            "口型数据从 WAV 内嵌的 VDAT 块编译，不读取旧缓存。",
+            "只写入 sound.cache，不会改动音频文件本身。",
+            "写入采用临时文件替换，中途失败不会破坏原有缓存。",
+        ];
+        let mut tips_col = col()
+            .w_full()
+            .gap(8.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(c.layer_01)
+            .border(1.0, c.border_base)
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(icon(&ALERT, 13.0).color(c.text_muted))
+                    .child(
+                        text("重建说明")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        for t in tips {
+            tips_col = tips_col.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("·".to_owned())
+                            .font(TextStyle::new(11.0, 600.0))
+                            .color(c.text_faint),
+                    )
+                    .child(
+                        col().w(0.0).grow(1.0).min_w(0.0).child(
+                            text(t.to_owned())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint)
+                                .wrap(),
+                        ),
+                    ),
+            );
+        }
+
+        card = card.child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .child(main)
+                .child(
+                    col()
+                        .w(250.0)
+                        .gap(10.0)
+                        .child(ov_card)
+                        .child(tips_col),
+                ),
+        );
+    } else {
+        // ================= 分析 =================
+        let mut toolbar = row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(10.0)
+            .flex_wrap()
+            .child(
+                row()
+                    .center_y()
+                    .gap(10.0)
+                    .flex_wrap()
+                    .child(button(
+                        k,
+                        if s.sc_analysis.is_some() {
+                            "重新分析"
+                        } else {
+                            "分析 sound.cache"
+                        },
+                        Some(&SEARCH),
+                        BtnKind::Primary,
+                        true,
+                        |s: &mut App, _tx: &mut Tx| s.sc_analyze(),
+                    ))
+                    .child(match &s.sc_analysis {
+                        Some(a) => text(a.cache_path.clone())
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_muted)
+                            .truncate(),
+                        None => text(if has_dir {
+                            "点右侧按钮解码该目录里的 sound.cache".to_owned()
+                        } else {
+                            "先在上方填入目录".to_owned()
+                        })
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint),
+                    }),
+            )
+            .child(match &s.sc_analysis {
+                Some(a) => row()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        text(fmt_size(a.cache_size))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(c.text_faint),
+                    )
+                    .child(
+                        text(match a.modified_ms {
+                            Some(ms) => format!("修改于 {}", sc_date(ms)),
+                            None => String::new(),
+                        })
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                    ),
+                None => row(),
+            });
+        card = card.child(toolbar);
+
+        if let Some(err) = &s.sc_analyze_error {
+            card = card.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(9.0)
+                    .fill(hex("#c4392c").unwrap().alpha(0.07))
+                    .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                    .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                    .child(
+                        text(err.clone())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(hex("#ac261c").unwrap())
+                            .wrap(),
+                    ),
+            );
+        }
+
+        let Some(a) = &s.sc_analysis else {
+            let (t1, t2) = if has_dir {
+                (
+                    "还没分析这个目录的 sound.cache",
+                    "点上方「分析 sound.cache」解码缓存文件",
+                )
+            } else {
+                (
+                    "还没有选择目录",
+                    "在上方填入 MOD 根目录或 sound 目录，就能解码里面的 sound.cache",
+                )
+            };
+            card = card.child(
+                col()
+                    .w_full()
+                    .h(170.0)
+                    .center()
+                    .gap(6.0)
+                    .child(icon(&FILE, 24.0).color(c.text_faint))
+                    .child(
+                        text(t1.to_owned())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        text(t2.to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+            );
+            return row().w_full().child(card);
+        };
+
+        // 汇总
+        let mut stats = row().w_full().gap(8.0).flex_wrap();
+        for (v, l) in [
+            (a.entry_count.to_string(), "条目总数"),
+            (a.wav_count.to_string(), "WAV"),
+            (a.mp3_count.to_string(), "MP3"),
+            (a.extra_count.to_string(), "带口型"),
+            (a.total_phonemes.to_string(), "音素记录"),
+            (fmt_size(a.cache_size), "缓存大小"),
+            (fmt_dur(a.total_duration), "PCM 总时长"),
+        ] {
+            stats = stats.child(sc_stat(k, &v, l));
+        }
+        card = card.child(stats);
+
+        // 格式分布
+        if !a.formats.is_empty() {
+            let mut fr = row().w_full().center_y().gap(6.0).flex_wrap().child(
+                text("格式分布".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            );
+            for f in &a.formats {
+                fr = fr.child(crate::theme::neutral_chip(
+                    &format!("{} × {}", f.label, f.count),
+                    k,
+                ));
+            }
+            card = card.child(fr);
+        }
+
+        // 筛选
+        let kw = s.sc_keyword.text.clone();
+        let all_idx = sc_filtered(a, &kw, 0);
+        let cnt_extra = all_idx.iter().filter(|&&i| a.entries[i].has_extra).count();
+        let cnt_wav = all_idx
+            .iter()
+            .filter(|&&i| !a.entries[i].is_mp3 && a.entries[i].format_label.starts_with("PCM"))
+            .count();
+        let cnt_mp3 = all_idx.iter().filter(|&&i| a.entries[i].is_mp3).count();
+
+        let mut chips = row().gap(6.0).center_y().flex_wrap();
+        for (fi, label, cnt) in [
+            (0usize, "全部", all_idx.len()),
+            (1, "带口型", cnt_extra),
+            (2, "WAV", cnt_wav),
+            (3, "MP3", cnt_mp3),
+        ] {
+            let active = s.sc_filter == fi;
+            chips = chips.child(
+                row()
+                    .h(26.0)
+                    .px(9.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(if active {
+                        hex("#c62f24").unwrap().alpha(0.08)
+                    } else {
+                        hex("#f7f8fa").unwrap()
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            hex("#c62f24").unwrap().alpha(0.3)
+                        } else {
+                            c.border_base
+                        },
+                    )
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.sc_filter = fi;
+                        s.sc_page = 0;
+                    })
+                    .child(
+                        text(label.to_owned())
+                            .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                            .color(if active {
+                                hex("#ac261c").unwrap()
+                            } else {
+                                c.text_muted
+                            }),
+                    )
+                    .child(
+                        text(cnt.to_string())
+                            .font(TextStyle::new(10.5, 500.0))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+
+        let filters = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .flex_wrap()
+            .child(
+                TextInput::new(&s.sc_keyword)
+                    .placeholder("按路径筛选，如 voice / ambient / .mp3")
+                    .leading_icon(&SEARCH)
+                    .width(Some(300.0))
+                    .clear_button()
+                    .on_edit(|s: &mut App| &mut s.sc_keyword)
+                    .on_change(|s: &mut App, _tx: &mut Tx| s.sc_page = 0)
+                    .build(k)
+                    .key("sc-filter"),
+            )
+            .child(chips)
+            .child(
+                text(format!("筛选出 {} 条", all_idx.len()))
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            );
+        card = card.child(filters);
+
+        let filtered = sc_filtered(a, &kw, s.sc_filter);
+        let page_count = ((filtered.len() + PAGE - 1) / PAGE).max(1);
+        let page = s.sc_page.min(page_count - 1);
+        let start = page * PAGE;
+        let slice: Vec<usize> = filtered
+            .iter()
+            .skip(start)
+            .take(PAGE)
+            .copied()
+            .collect();
+
+        // 表头
+        let mut header = row()
+            .w_full()
+            .h(26.0)
+            .center_y()
+            .gap(8.0)
+            .px(8.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+            .child(col().w(40.0).child(
+                text("#".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            ))
+            .child(col().w(0.0).grow(1.0).min_w(0.0).child(
+                text("路径".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            ))
+            .child(col().w(170.0).child(
+                text("格式".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            ))
+            .child(col().w(64.0).child(
+                text("时长".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            ))
+            .child(col().w(96.0).child(
+                text("口型".to_owned())
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(c.text_faint),
+            ));
+        header = header.w_full();
+        let mut list = col().w(0.0).grow(1.0).min_w(0.0).gap(2.0).child(header);
+        if slice.is_empty() {
+            list = list.child(
+                col()
+                    .w_full()
+                    .py(30.0)
+                    .center()
+                    .child(
+                        text("没有匹配的条目".to_owned())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+        for &i in &slice {
+            let e = &a.entries[i];
+            let active = s.sc_sel == Some(e.index);
+            let mut extra_cell = row().w(96.0).gap(4.0).center_y();
+            if e.has_extra {
+                extra_cell = extra_cell.child(
+                    row()
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(5.0)
+                        .fill(if e.extra_valid {
+                            hex("#2f9e57").unwrap().alpha(0.1)
+                        } else {
+                            hex("#c4392c").unwrap().alpha(0.1)
+                        })
+                        .child(
+                            text(format!("{} 音素", e.phoneme_count))
+                                .font(TextStyle::new(10.0, 500.0))
+                                .color(if e.extra_valid {
+                                    hex("#1d7a41").unwrap()
+                                } else {
+                                    hex("#ac261c").unwrap()
+                                }),
+                        ),
+                );
+                if e.emphasis_count > 0 {
+                    extra_cell = extra_cell.child(
+                        text(format!("{} 强调", e.emphasis_count))
+                            .font(TextStyle::new(9.5, 400.0))
+                            .color(c.text_faint),
+                    );
+                }
+            } else {
+                extra_cell = extra_cell.child(
+                    text("—".to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                );
+            }
+            let idx = e.index;
+            list = list.child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .center_y()
+                    .gap(8.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(if active {
+                        hex("#c62f24").unwrap().alpha(0.08)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(hex("#16191f").unwrap().alpha(0.03))
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| s.sc_sel = Some(idx))
+                    .child(
+                        col().w(40.0).child(
+                            text(idx.to_string())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint),
+                        ),
+                    )
+                    .child(
+                        col().w(0.0).grow(1.0).min_w(0.0).child(
+                            text(e.path.clone())
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(if active {
+                                    hex("#ac261c").unwrap()
+                                } else {
+                                    c.text_base
+                                })
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        col().w(170.0).child(
+                            text(e.format_label.clone())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        col().w(64.0).child(
+                            text(fmt_dur(e.duration))
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_muted),
+                        ),
+                    )
+                    .child(extra_cell),
+            );
+        }
+
+        let pager = row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .pt(8.0)
+            .child(button(
+                k,
+                "上一页",
+                None,
+                BtnKind::Ghost,
+                true,
+                move |s: &mut App, _tx: &mut Tx| {
+                    s.sc_page = s.sc_page.saturating_sub(1);
+                },
+            ))
+            .child(
+                text(format!("{} / {}", page + 1, page_count))
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(c.text_muted),
+            )
+            .child(button(
+                k,
+                "下一页",
+                None,
+                BtnKind::Ghost,
+                true,
+                move |s: &mut App, _tx: &mut Tx| {
+                    s.sc_page = s.sc_page.saturating_add(1);
+                },
+            ))
+            .child(
+                text(format!("每页 {PAGE} 条 · 共 {} 条", filtered.len()))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint),
+            );
+        list = list.child(pager);
+
+        // 详情
+        let mut detail = col()
+            .w(380.0)
+            .gap(6.0)
+            .px(10.0)
+            .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .child(icon(&FILE, 13.0).color(c.text_muted))
+                    .child(
+                        text("条目详情")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        let sel_entry = s
+            .sc_sel
+            .and_then(|i| a.entries.iter().find(|e| e.index == i));
+        match sel_entry {
+            None => {
+                detail = detail.child(
+                    col()
+                        .w_full()
+                        .py(26.0)
+                        .center()
+                        .gap(4.0)
+                        .child(icon(&FILE, 20.0).color(c.text_faint))
+                        .child(
+                            text("点左侧条目查看解码详情".to_owned())
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            text("字段、口型音素时间轴与原始字节".to_owned())
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+            Some(e) => {
+                let p_copy = e.path.clone();
+                detail = detail.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            row()
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .cursor(rune::Cursor::Pointer)
+                                .label("点击复制路径".to_owned())
+                                .on_press(move |_s: &mut App, tx: &mut Tx| tx.copy(p_copy.clone()))
+                                .child(
+                                    text(e.path.clone())
+                                        .font(TextStyle::new(11.0, 600.0))
+                                        .color(hex("#ac261c").unwrap())
+                                        .truncate(),
+                                ),
+                        )
+                        .child(crate::theme::neutral_chip(&format!("#{}", e.index), k)),
+                );
+                detail = detail
+                    .child(sc_field(k, "格式", &e.format_label))
+                    .child(sc_field(k, "格式标志", &format!("0x{:08x}", e.flags)))
+                    .child(sc_field(k, "文件大小", &fmt_size(e.file_size as u64)))
+                    .child(sc_field(
+                        k,
+                        "数据区",
+                        &format!("偏移 {} · {}", e.data_offset, fmt_size(e.data_size as u64)),
+                    ))
+                    .child(sc_field(k, "采样帧", &e.frames.to_string()))
+                    .child(sc_field(k, "时长", &fmt_dur(e.duration)))
+                    .child(sc_field(
+                        k,
+                        "循环点",
+                        &if e.loop_start < 0 {
+                            "不循环".to_owned()
+                        } else {
+                            format!("{}", e.loop_start)
+                        },
+                    ))
+                    .child(sc_field(
+                        k,
+                        "附加数据",
+                        &if e.has_extra {
+                            format!("{} 字节", e.extra_size)
+                        } else {
+                            "无".to_owned()
+                        },
+                    ));
+                if !e.is_mp3 {
+                    detail = detail
+                        .child(sc_field(
+                            k,
+                            "声道 / 位深",
+                            &format!("{} 声道 / {}-bit", e.channels, e.bits),
+                        ))
+                        .child(sc_field(k, "采样率", &format!("{} Hz", e.sample_rate)));
+                }
+                if e.has_extra {
+                    let x = crate::soundcache::entry_extra(e);
+                    if !x.valid {
+                        detail = detail.child(
+                            text("附加块无法解码（长度不足或已损坏）".to_owned())
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(hex("#ac261c").unwrap())
+                                .wrap(),
+                        );
+                    }
+                    if !x.phonemes.is_empty() {
+                        let mut ph = col()
+                            .w_full()
+                            .gap(3.0)
+                            .pt(6.0)
+                            .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                            .child(
+                                text(format!("口型音素 · {}", x.phonemes.len()))
+                                    .font(TextStyle::new(11.5, 600.0))
+                                    .color(c.text_muted),
+                            );
+                        for p in x.phonemes.iter().take(80) {
+                            ph = ph.child(
+                                row()
+                                    .w_full()
+                                    .h(22.0)
+                                    .center_y()
+                                    .gap(8.0)
+                                    .child(
+                                        row()
+                                            .w(30.0)
+                                            .center()
+                                            .child(
+                                                text(p.ipa.clone())
+                                                    .font(TextStyle::new(12.0, 600.0))
+                                                    .color(hex("#ac261c").unwrap()),
+                                            ),
+                                    )
+                                    .child(
+                                        text(format!("0x{:04x}", p.code))
+                                            .font(TextStyle::new(10.0, 400.0))
+                                            .color(c.text_faint),
+                                    )
+                                    .child(
+                                        text(format!("{:.3}s – {:.3}s", p.start, p.end))
+                                            .font(TextStyle::new(10.5, 400.0))
+                                            .color(c.text_muted),
+                                    ),
+                            );
+                        }
+                        if x.phonemes.len() > 80 {
+                            ph = ph.child(
+                                text(format!("… 还有 {} 个未显示", x.phonemes.len() - 80))
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(c.text_faint),
+                            );
+                        }
+                        detail = detail.child(ph);
+                    }
+                    if !x.emphasis.is_empty() {
+                        let mut em = col()
+                            .w_full()
+                            .gap(3.0)
+                            .pt(6.0)
+                            .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                            .child(
+                                text(format!("强调点 · {}", x.emphasis.len()))
+                                    .font(TextStyle::new(11.5, 600.0))
+                                    .color(c.text_muted),
+                            );
+                        for m in x.emphasis.iter().take(40) {
+                            em = em.child(
+                                text(format!("{:.3}s · 权重 {}", m.time, m.weight))
+                                    .font(TextStyle::new(10.5, 400.0))
+                                    .color(c.text_muted),
+                            );
+                        }
+                        detail = detail.child(em);
+                    }
+                    if x.voice_duck {
+                        detail = detail.child(
+                            text("voice_duck = 1（播放时压低其他语音）".to_owned())
+                                .font(TextStyle::new(10.5, 500.0))
+                                .color(c.text_muted),
+                        );
+                    }
+                    if !x.extra_hex.is_empty() {
+                        let mut hex_s = x.extra_hex.clone();
+                        if hex_s.len() > 360 {
+                            hex_s.truncate(360);
+                            hex_s.push_str(" …");
+                        }
+                        detail = detail.child(
+                            col()
+                                .w_full()
+                                .gap(3.0)
+                                .pt(6.0)
+                                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                                .child(
+                                    text(format!("原始附加字节（{} B）", x.extra_size))
+                                        .font(TextStyle::new(11.5, 600.0))
+                                        .color(c.text_muted),
+                                )
+                                .child(
+                                    text(hex_s)
+                                        .font(TextStyle::new(10.0, 400.0))
+                                        .color(c.text_faint)
+                                        .wrap(),
+                                ),
+                        );
+                    }
+                }
+            }
+        }
+
+        card = card.child(
+            row()
+                .w_full()
+                .gap(14.0)
+                .child(list)
+                .child(detail),
+        );
+    }
+
+    row().w_full().child(card)
+}
+
 fn accent_text_color() -> Color {
     hex("#ac261c").unwrap()
 }
@@ -1865,6 +3142,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         4 => steamid_pane(s, k),
         6 => vanilla_pane(s, k),
         7 => characters_pane(s, k),
+        8 => soundcache_pane(s, k),
         i => placeholder_pane(k, i),
     };
     col()
