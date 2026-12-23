@@ -44,6 +44,27 @@ pub fn build_kit() -> Kit {
         lg: 12.0,
         xl: 16.0,
     };
+    // 分段控件对齐原版 .seg：浅灰轨道 + 白底浮起选中块 + 主色文字
+    k.metrics.segmented = Some(rune_kit::SegmentedMetrics {
+        height: 32.0,
+        padding_x: 10.0,
+        radius: 8.0,
+        inset: 3.0,
+        gap: 3.0,
+    });
+    k.metrics.segmented_look = Some(rune_kit::SegmentedLook {
+        track_fill: hex("#eff0f3").unwrap(),
+        track_border_width: 1.0,
+        track_border_color: hex("#e2e5eb").unwrap(),
+        indicator_fill: hex("#ffffff").unwrap(),
+        indicator_border_width: 0.0,
+        indicator_border_color: hex("#e2e5eb").unwrap(),
+        indicator_elevated: true,
+        hover_fill: hex("#161b25").unwrap().alpha(0.05),
+        active_ink: hex("#ac261c").unwrap(),
+        inactive_ink: hex("#6d7583").unwrap(),
+        flat: false,
+    });
     k
 }
 pub fn fmt_size(bytes: u64) -> String {
@@ -161,12 +182,26 @@ pub fn button(
         .gap(7.0)
         .center_y()
         .radius(8.0)
-        .fill(fill)
         .border(1.0, border)
         .hover_fill(hover)
         .cursor(rune::Cursor::Pointer)
         .label(label.to_owned())
         .on_press(press);
+    if kind == BtnKind::Primary {
+        // 原版 .btn-primary：上亮下暗的砖红渐变 + 主色投影
+        b = b
+            .gradient(hex("#db4433").unwrap(), hex("#c62f24").unwrap())
+            .box_shadow(rune::Shadow {
+                x: 0.0,
+                y: 6.0,
+                blur: 16.0,
+                spread: 0.0,
+                color: hex("#c62f24").unwrap().alpha(0.22),
+                inset: false,
+            });
+    } else {
+        b = b.fill(fill);
+    }
     if let Some(ic) = ic {
         b = b.child(icon(ic, 14.0).color(if kind == BtnKind::Primary {
             Color::WHITE

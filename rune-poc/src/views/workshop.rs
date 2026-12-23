@@ -20,21 +20,13 @@ fn head(s: &App, k: &Kit) -> El {
     let tab = s.ws_tab;
     let tab_btn = |idx: usize, ic: &'static Icon, label: &str| -> El {
         let active = tab == idx;
-        row()
-            .h(28.0)
-            .px(11.0)
+        let mut b = row()
+            .h(30.0)
+            .px(14.0)
             .gap(6.0)
             .center_y()
-            .radius(7.0)
+            .radius(6.0)
             .fill(if active { hex("#ffffff").unwrap() } else { rune::Color::TRANSPARENT })
-            .border(
-                1.0,
-                if active {
-                    c.border_base
-                } else {
-                    rune::Color::TRANSPARENT
-                },
-            )
             .cursor(rune::Cursor::Pointer)
             .label(label.to_owned())
             .on_press(move |s: &mut App, _tx: &mut Tx| {
@@ -43,12 +35,33 @@ fn head(s: &App, k: &Kit) -> El {
                     s.ws_browse(1);
                 }
             })
-            .child(icon(ic, 14.0).color(if active { c.text_base } else { c.text_muted }))
+            .child(
+                icon(ic, 14.0).color(if active {
+                    hex("#ac261c").unwrap()
+                } else {
+                    hex("#4f5765").unwrap()
+                }),
+            )
             .child(
                 text(label.to_owned())
-                    .font(TextStyle::new(12.5, if active { 600.0 } else { 500.0 }))
-                    .color(if active { c.text_base } else { c.text_muted }),
-            )
+                    .font(TextStyle::new(13.0, if active { 500.0 } else { 400.0 }))
+                    .color(if active {
+                        hex("#ac261c").unwrap()
+                    } else {
+                        hex("#4f5765").unwrap()
+                    }),
+            );
+        if active {
+            b = b.box_shadow(Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: hex("#141821").unwrap().alpha(0.08),
+                inset: false,
+            });
+        }
+        b
     };
     let sub = if tab == 0 {
         "搜索、筛选并下载工坊 MOD，点卡片查看详情"
@@ -76,12 +89,12 @@ fn head(s: &App, k: &Kit) -> El {
                         )
                         .child(
                             row()
-                                .h(34.0)
+                                .h(38.0)
                                 .px(3.0)
-                                .gap(2.0)
+                                .gap(0.0)
                                 .center_y()
-                                .radius(10.0)
-                                .fill(hex("#16191f").unwrap().alpha(0.045))
+                                .radius(8.0)
+                                .fill(hex("#f7f8fa").unwrap())
                                 .border(1.0, c.border_base)
                                 .child(tab_btn(0, &GRID, "浏览工坊"))
                                 .child(tab_btn(1, &LINK, "解析链接")),
@@ -113,24 +126,30 @@ fn head(s: &App, k: &Kit) -> El {
                             s.fav_open = true;
                             s.fav_ensure_previews();
                         })
-                        .child(icon(&STAR, 15.0).color(c.text_muted))
+                        .child(icon(&STAR, 15.0).color(hex("#b8791a").unwrap()))
                         .child(
                             text("收藏列表")
                                 .font(TextStyle::new(13.0, 500.0))
                                 .color(c.text_base),
                         )
-                        .child(
-                            row()
-                                .px(6.0)
-                                .py(1.0)
-                                .radius(6.0)
-                                .fill(hex("#16191f").unwrap().alpha(0.045))
-                                .child(
-                                    text(s.favorites_count.to_string())
-                                        .font(TextStyle::new(10.5, 500.0))
-                                        .color(c.text_faint),
-                                ),
-                        ),
+                        .children(if s.favorites_count > 0 {
+                            Some(
+                                row()
+                                    .h(16.0)
+                                    .min_w(16.0)
+                                    .px(4.0)
+                                    .radius(999.0)
+                                    .fill(hex("#ffc453").unwrap().alpha(0.18))
+                                    .center()
+                                    .child(
+                                        text(s.favorites_count.to_string())
+                                            .font(TextStyle::new(10.5, 600.0))
+                                            .color(hex("#b8791a").unwrap()),
+                                    ),
+                            )
+                        } else {
+                            None
+                        }),
                 ),
         )
 }
@@ -138,10 +157,10 @@ fn head(s: &App, k: &Kit) -> El {
 fn hist_btn(ic: &'static Icon, label: &str, enabled: bool, k: &Kit) -> El {
     let c = &k.c;
     row()
-        .size(30.0, 30.0)
-        .radius(8.0)
+        .size(24.0, 24.0)
+        .radius(6.0)
         .center()
-        .opacity(if enabled { 1.0 } else { 0.4 })
+        .opacity(if enabled { 1.0 } else { 0.45 })
         .hover_fill(hex("#16191f").unwrap().alpha(0.05))
         .label(label.to_owned())
         .child(icon(ic, 16.0).color(c.text_muted))
@@ -753,6 +772,8 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
             row()
                 .gap(2.0)
                 .center_y()
+                .px(4.0)
+                .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
                 .child(hist_btn(&MENU, "解析记录", false, k))
                 .child(hist_btn(&CHEVRON_LEFT, "上一个解析结果", false, k))
                 .child(hist_btn(&CHEVRON_RIGHT, "下一个解析结果", false, k)),
@@ -769,14 +790,21 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
                 .build(k)
                 .key("ws-input"),
         )
-        .child(button(
-            k,
-            if s.ws_busy { "解析中…" } else { "解析" },
-            Some(if s.ws_busy { &REFRESH } else { &SEARCH }),
-            BtnKind::Primary,
-            true,
-            |s: &mut App, tx: &mut Tx| s.resolve_workshop(tx),
-        ));
+        .child({
+            let can = !s.ws_busy && !s.ws_input.text.trim().is_empty();
+            let label = if s.ws_busy { "解析中…" } else { "解析" };
+            let ic = if s.ws_busy { &REFRESH } else { &SEARCH };
+            let b = button(k, label, Some(ic), BtnKind::Primary, true, |s: &mut App, tx: &mut Tx| {
+                if !s.ws_busy && !s.ws_input.text.trim().is_empty() {
+                    s.resolve_workshop(tx)
+                }
+            });
+            if can {
+                b
+            } else {
+                b.opacity(0.45)
+            }
+        });
 
     let mut body = col().w_full().gap(12.0).child(input_card);
     if let Some(err) = &s.ws_error {
@@ -809,6 +837,34 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
                 .child(
                     text("正在请求工坊接口…")
                         .font(TextStyle::new(12.5, 500.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+    if s.ws_item.is_none() && !s.ws_busy && s.ws_error.is_none() && s.dl.is_none() {
+        body = body.child(
+            col()
+                .w_full()
+                .pt(155.0)
+                .gap(8.0)
+                .center()
+                .child(
+                    row()
+                        .size(56.0, 56.0)
+                        .radius(16.0)
+                        .fill(hex("#f2f4f7").unwrap())
+                        .border(1.0, hex("#e8eaef").unwrap())
+                        .center()
+                        .child(icon(&WORKSHOP, 26.0).color(c.text_faint)),
+                )
+                .child(
+                    text("粘贴一个工坊链接开始")
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(c.text_muted),
+                )
+                .child(
+                    text("支持 sharedfiles / workshop / steam:// 以及纯物品 id")
+                        .font(TextStyle::new(11.5, 400.0))
                         .color(c.text_faint),
                 ),
         );

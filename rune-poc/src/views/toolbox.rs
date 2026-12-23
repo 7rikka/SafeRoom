@@ -90,7 +90,7 @@ fn tab_bar(s: &App, k: &Kit) -> El {
         bar = bar.child(
             row()
                 .h(30.0)
-                .px(10.0)
+                .px(13.0)
                 .gap(6.0)
                 .center_y()
                 .radius(7.0)
@@ -99,11 +99,11 @@ fn tab_bar(s: &App, k: &Kit) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .label(t.hint.to_owned())
                 .on_press(move |s: &mut App, _tx: &mut Tx| s.tool_tab = i)
-                .child(icon(t.icon, 15.0).color(if active { c.text_accent } else { c.text_muted }))
+                .child(icon(t.icon, 14.0).color(if active { hex("#ac261c").unwrap() } else { c.text_faint }))
                 .child(
                     text(t.label.to_owned())
-                        .font(TextStyle::new(12.5, if active { 600.0 } else { 500.0 }))
-                        .color(if active { c.text_base } else { c.text_muted }),
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(if active { hex("#ac261c").unwrap() } else { c.text_faint }),
                 ),
         );
     }

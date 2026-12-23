@@ -2051,8 +2051,8 @@ fn init() -> App {
         confirm: None,
         prompt: None,
         menu: None,
-        win_w: 1280.0,
-        win_h: 820.0,
+        win_w: 1320.0,
+        win_h: 860.0,
         scanning: false,
         scan_slot: Arc::new(Mutex::new(None)),
         dlg_rename: None,
@@ -2175,9 +2175,29 @@ fn init() -> App {
         sp_vmt_text: None,
     };
     app.favorites_count = app.favorites.len();
+    // ==== TEMP DEBUG HOOK (remove) ====
+    if let Ok(v) = std::env::var("SR_VIEW") {
+        app.nav = match v.as_str() { "home"=>0,"library"=>1,"workshop"=>2,"downloads"=>3,"toolbox"=>4,"settings"=>5,_=>0 };
+    }
+    if let Ok(v) = std::env::var("SR_LIBVIEW") { app.view = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_SORT") { app.sort = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_FILTER") { app.filter = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_WS_TAB") { app.ws_tab = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_TOOL_TAB") { app.tool_tab = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_QUERY") { app.query = rune::TextEdit::new(&v); }
+    if let Ok(v) = std::env::var("SR_ORDER") { if v == "1" { app.order_editing = true; app.view = 1; app.sort = 3; } }
+    if let Ok(v) = std::env::var("SR_DETAIL") { app.selected = v.parse().ok(); }
+    if let Ok(v) = std::env::var("SR_PICK") { for i in v.split(',').filter_map(|x| x.parse::<usize>().ok()) { if let Some(m) = app.mods.get(i) { app.picked.push(m.key.clone()); } } }
+    if let Ok(v) = std::env::var("SR_SCROLL") {
+        if let Ok(mut g) = DBG_SCROLL.get_or_init(|| Mutex::new(None)).lock() { *g = Some(v); }
+        DBG_FRAMES.store(70, Ordering::Relaxed);
+    }
     app.recompute();
     app
 }
+
+static DBG_FRAMES: AtomicU32 = AtomicU32::new(0);
+static DBG_SCROLL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn setup(s: &mut App, waker: Waker) {
     let cache = Arc::new(ImageCache::new(waker));
@@ -2192,6 +2212,15 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
+    let df = DBG_FRAMES.load(Ordering::Relaxed);
+    if df > 0 {
+        DBG_FRAMES.store(df - 1, Ordering::Relaxed);
+        if df == 3 {
+            if let Some(k) = DBG_SCROLL.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|g| g.clone()) {
+                tx.scroll_into_view(k);
+            }
+        }
+    }
 
     let now = Instant::now();
     let mut dirty = false;
@@ -2748,7 +2777,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .key("app")
         .w_full()
         .h_full()
-        .fill(c.page)
+        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
         .on_layout_tx(|s: &mut App, rect: [f32; 4], _tx: &mut Tx| {
             let (w, h) = (rect[2], rect[3]);
             if (s.win_w - w).abs() > 0.5 || (s.win_h - h).abs() > 0.5 {
@@ -2799,7 +2828,7 @@ fn main() {
         ),
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("SafeRoom · Rune PoC", (1280.0, 820.0), init, view)
+        ..AppSpec::new("SafeRoom · Rune PoC", (1320.0, 860.0), init, view)
     };
     rune::App::new(spec)
         .titlebar(Titlebar::new(TITLEBAR_H).controls(false))
