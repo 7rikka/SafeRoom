@@ -100,6 +100,8 @@ enum MenuAct {
     GroupRename(String),
     GroupDelete(String),
     SortPick(usize),
+    WsSortPick(usize),
+    WsTypePick(usize),
 }
 
 /// 文本输入弹窗（对应原版 `PromptDialog.vue` / `usePrompt.promptText`）
@@ -215,7 +217,10 @@ struct App {
     ws_browse_kw: rune::TextEdit,
     ws_browse_applied: String,
     ws_browse_tags: Vec<String>,
+    ws_browse_excl: Vec<String>,
     ws_browse_match_all: bool,
+    ws_browse_recent: bool,
+    ws_dd_rect: [f32; 4],
     ws_browse_loaded: bool,
     ws_browse_previews: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     ws_auto_dl: bool,
@@ -531,8 +536,8 @@ impl App {
             search: self.ws_browse_applied.clone(),
             tags: self.ws_browse_tags.clone(),
             match_all: self.ws_browse_match_all,
-            excluded_tags: Vec::new(),
-            recent_votes: false,
+            excluded_tags: self.ws_browse_excl.clone(),
+            recent_votes: self.ws_browse_recent,
             filetype: self.ws_browse_type,
             cursor: None,
         };
@@ -1786,6 +1791,23 @@ impl App {
                 }
                 self.recompute();
             }
+            MenuAct::WsSortPick(i) => {
+                if self.ws_browse_sort != i {
+                    self.ws_browse_sort = i;
+                    if !self.ws_browse_busy {
+                        self.ws_browse(1);
+                    }
+                }
+            }
+            MenuAct::WsTypePick(i) => {
+                let t = i as u8;
+                if self.ws_browse_type != t {
+                    self.ws_browse_type = t;
+                    if !self.ws_browse_busy {
+                        self.ws_browse(1);
+                    }
+                }
+            }
         }
     }
 
@@ -2441,7 +2463,10 @@ fn init() -> App {
         ws_browse_kw: rune::TextEdit::new(""),
         ws_browse_applied: String::new(),
         ws_browse_tags: Vec::new(),
+        ws_browse_excl: Vec::new(),
         ws_browse_match_all: false,
+        ws_browse_recent: false,
+        ws_dd_rect: [0.0; 4],
         ws_browse_loaded: false,
         ws_browse_previews: Arc::new(Mutex::new(HashMap::new())),
         ws_auto_dl: false,
