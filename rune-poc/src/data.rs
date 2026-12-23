@@ -260,6 +260,7 @@ pub struct SettingsFile {
     pub download_threads: Option<u32>,
     pub max_concurrent_downloads: Option<u32>,
     pub download_via_proxy: Option<bool>,
+    pub download_egress: Option<String>,
     pub proxy: Option<String>,
     pub proxy_mode: Option<String>,
     pub auto_enable_after_download: Option<bool>,
@@ -575,4 +576,41 @@ pub fn favorites_count() -> usize {
         .and_then(|i| i.as_array())
         .map(|a| a.len())
         .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// 下载任务记录（%APPDATA%\com.saferoom.app\downloads.json）
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DownloadTask {
+    pub key: String,
+    pub workshop_id: Option<String>,
+    pub title: String,
+    pub library_name: Option<String>,
+    pub status: String,
+    pub percent: Option<f64>,
+    pub message: Option<String>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub speed: Option<f64>,
+    pub created_at: Option<u64>,
+    pub started_at: Option<u64>,
+    pub finished_at: Option<u64>,
+    pub error: Option<String>,
+    pub group_name: Option<String>,
+    pub collection_id: Option<String>,
+    pub parent: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DownloadsFile {
+    tasks: Vec<DownloadTask>,
+}
+
+pub fn load_downloads() -> Vec<DownloadTask> {
+    let f: DownloadsFile = read_json(config_dir().join("downloads.json"));
+    f.tasks
 }

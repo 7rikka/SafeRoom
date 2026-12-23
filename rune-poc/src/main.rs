@@ -75,6 +75,7 @@ struct App {
     // ---- 下载 ----
     dl: Option<Arc<Mutex<DlProgress>>>,
     dl_prev: Option<(u64, u8, bool)>,
+    downloads: Vec<data::DownloadTask>,
 }
 
 impl App {
@@ -221,6 +222,7 @@ fn init() -> App {
         favorites_count: data::favorites_count(),
         dl: None,
         dl_prev: None,
+        downloads: data::load_downloads(),
     };
     app.recompute();
     app
@@ -617,6 +619,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         0 => views::home::home_view(s, k),
         1 => views::library::library_view(s, k),
         2 => views::workshop::workshop_view(s, k),
+        3 => views::downloads::downloads_view(s, k),
         _ => views::placeholder::placeholder_view(s, k),
     };
     let root = col()
