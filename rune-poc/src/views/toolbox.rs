@@ -99,7 +99,7 @@ fn tab_bar(s: &App, k: &Kit) -> El {
                 .border(1.0, if active { c.border_base } else { Color::TRANSPARENT })
                 .cursor(rune::Cursor::Pointer)
                 .label(t.hint.to_owned())
-                .on_press(move |s: &mut App, _tx: &mut Tx| s.tool_tab = i)
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.enter_tool_tab(i))
                 .child(icon(t.icon, 14.0).color(if active { hex("#ac261c").unwrap() } else { c.text_faint }))
                 .child(
                     text(t.label.to_owned())
@@ -1847,330 +1847,950 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
         .child(card)
 }
 
+fn fmt_num(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn path_ext(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rfind('.') {
+        Some(i) => name[i + 1..].to_lowercase(),
+        None => String::new(),
+    }
+}
+
+fn ext_label(ext: &str) -> &'static str {
+    match ext {
+        "mdl" => "模型",
+        "vvd" => "顶点数据",
+        "vtx" => "模型索引",
+        "phy" => "物理数据",
+        "ani" => "动画",
+        "pre" => "表情预设",
+        "vmt" => "材质定义",
+        "vtf" => "贴图",
+        "swatch" => "色板缓存",
+        "txt" => "脚本",
+        "vfe" => "表情定义",
+        "wav" | "mp3" | "ogg" => "音频",
+        "png" | "jpg" => "图片",
+        _ => "",
+    }
+}
+
+fn vpk_rel(label: &str) -> &'static str {
+    match label {
+        "update" => "update/pak01_dir.vpk",
+        "dlc3" => "left4dead2_dlc3/pak01_dir.vpk",
+        "dlc2" => "left4dead2_dlc2/pak01_dir.vpk",
+        "dlc1" => "left4dead2_dlc1/pak01_dir.vpk",
+        _ => "left4dead2/pak01_dir.vpk",
+    }
+}
+
+fn cr_ext_badge(k: &Kit, ext: &str, cat: u8) -> El {
+    let c = &k.c;
+    let (bg, bd, fg) = match cat {
+        0 => (
+            hex("#96631a").unwrap().alpha(0.10),
+            hex("#96631a").unwrap().alpha(0.30),
+            hex("#96631a").unwrap(),
+        ),
+        1 => (
+            hex("#2b6ca6").unwrap().alpha(0.10),
+            hex("#2b6ca6").unwrap().alpha(0.30),
+            hex("#2b6ca6").unwrap(),
+        ),
+        2 => (
+            hex("#1d7a41").unwrap().alpha(0.10),
+            hex("#1d7a41").unwrap().alpha(0.30),
+            hex("#1d7a41").unwrap(),
+        ),
+        _ => (
+            hex("#c62f24").unwrap().alpha(0.08),
+            hex("#c62f24").unwrap().alpha(0.30),
+            hex("#ac261c").unwrap(),
+        ),
+    };
+    let _ = c;
+    row()
+        .w(40.0)
+        .h(17.0)
+        .center()
+        .radius(4.0)
+        .fill(bg)
+        .border(1.0, bd)
+        .child(
+            text(ext.to_uppercase())
+                .font(TextStyle::new(9.5, 600.0).tracking(0.2))
+                .color(fg),
+        )
+}
+
 fn characters_pane(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    let lead = "官方游戏资源按人物归档：模型、贴图、脚本、语音。点开右侧可预览贴图、脚本与语音；模型等二进制文件显示体积与来源，并可一键定位。";
 
-    let badge = match &s.char_catalog {
-        Some(cat) => crate::theme::neutral_chip(&format!("{} 条资源", cat.resources.len()), k),
-        None => crate::theme::neutral_chip("未扫描", k),
-    };
-
-    let head = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(10.0)
-        .flex_wrap()
-        .pb(12.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
-        .child(
-            row()
-                .center_y()
-                .gap(9.0)
-                .child(icon(&USER, 16.0).color(c.text_muted))
-                .child(
-                    text("人物资源")
-                        .font(TextStyle::new(13.5, 600.0))
-                        .color(c.text_base),
-                ),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(badge)
-                .child(button(
-                    k,
-                    if s.char_catalog.is_some() {
-                        "重新扫描"
-                    } else {
-                        "扫描官方资源"
-                    },
-                    Some(&REFRESH),
-                    BtnKind::Primary,
-                    true,
-                    |s: &mut App, _tx: &mut Tx| s.scan_characters(),
-                )),
-        );
-
-    let mut card = col()
-        .key("char-card")
+    // ---- 人物选择卡 ----
+    let mut pick = col()
+        .key("char-pick")
         .w_full()
         .px(16.0)
         .pt(14.0)
-        .pb(16.0)
-        .gap(12.0)
+        .pb(14.0)
+        .gap(8.0)
         .radius(12.0)
-        .fill(c.layer_01)
+        .fill(hex("#ffffff").unwrap())
         .border(1.0, c.border_base)
-        .child(head)
         .child(
-            text("把官方游戏资源按具体人物归档，分模型 / 贴图 / 脚本 / 语音四类。只读官方 pak01_dir.vpk 的目录树，不解包、不改动任何文件。")
-                .font(TextStyle::new(11.5, 400.0))
+            text("人物资源".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(
+            text(lead.to_owned())
+                .font(TextStyle::new(11.0, 400.0))
                 .color(c.text_faint)
                 .wrap(),
         );
 
     if let Some(err) = &s.char_error {
-        card = card.child(
+        pick = pick.child(
             row()
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
                 .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
                 .child(
-                    text(err.clone())
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#ac261c").unwrap())
-                        .wrap(),
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(err.clone())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(hex("#ac261c").unwrap())
+                            .wrap(),
+                    ),
+                )
+                .child(
+                    row()
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut App, _tx: &mut Tx| s.scan_characters())
+                        .child(
+                            text("重试".to_owned())
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(hex("#ac261c").unwrap()),
+                        ),
                 ),
         );
     }
 
     let Some(cat) = &s.char_catalog else {
-        return row().w_full().child(
-            card.child(
-                col()
-                    .w_full()
-                    .h(180.0)
-                    .center()
-                    .gap(6.0)
-                    .child(icon(&USER, 24.0).color(c.text_faint))
-                    .child(
-                        text("点「扫描官方资源」按人物归档模型、贴图、脚本与语音".to_owned())
-                            .font(TextStyle::new(12.5, 500.0))
-                            .color(c.text_muted),
-                    )
-                    .child(
-                        text("需要先在「设置 → 游戏目录」里定位 Left 4 Dead 2".to_owned())
-                            .font(TextStyle::new(11.0, 400.0))
-                            .color(c.text_faint),
-                    ),
-            ),
-        );
-    };
-
-    // 统计
-    let mut counts = vec![[0usize; 4]; crate::characters::CHARACTERS.len()];
-    for r in &cat.resources {
-        counts[r.ch][r.category as usize] += 1;
-    }
-    let survivors = crate::characters::CHARACTERS
-        .iter()
-        .filter(|c| c.faction == "幸存者")
-        .count();
-
-    card = card.child(
-        row()
+        let empty = col()
             .w_full()
-            .center_y()
-            .gap(10.0)
-            .flex_wrap()
+            .py(18.0)
+            .center()
+            .gap(6.0)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App, _tx: &mut Tx| s.scan_characters())
+            .child(icon(&USER, 22.0).color(c.text_faint))
             .child(
-                text(format!(
-                    "共 {} 条资源 · 扫描 {} 个 VPK（{} 条目） · 幸存者 {} 人 / 感染者 {} 人",
-                    cat.resources.len(),
-                    cat.scanned_vpks,
-                    cat.total_entries,
-                    survivors,
-                    crate::characters::CHARACTERS.len() - survivors
-                ))
-                .font(TextStyle::new(11.5, 500.0))
-                .color(c.text_muted),
+                text("点这里扫描官方资源，按人物归档模型、贴图、脚本与语音".to_owned())
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(c.text_muted),
             )
             .child(
-                row().w(0.0).grow(1.0).min_w(0.0).child(
-                    text(cat.game_dir.clone())
-                        .font(TextStyle::new(10.5, 400.0))
-                        .color(c.text_faint)
-                        .truncate(),
-                ),
-            ),
-    );
+                text("需要先在「设置 → 游戏目录」里定位 Left 4 Dead 2".to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+            );
+        return col()
+            .key("char-pane")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .child(pick.child(empty));
+    };
 
-    // 人物卡片
-    let mut grid = row().w_full().flex_wrap().gap(8.0);
-    for (i, ch) in crate::characters::CHARACTERS.iter().enumerate() {
-        let cnt = counts[i];
-        let total: usize = cnt.iter().sum();
-        if total == 0 {
-            continue;
+    // 人物计数
+    let mut counts = vec![0usize; crate::characters::CHARACTERS.len()];
+    for r in &cat.resources {
+        if r.ch < counts.len() {
+            counts[r.ch] += 1;
         }
-        let active = s.char_sel == Some(i);
-        let mut counts_row = row().w_full().flex_wrap().gap(6.0);
-        for (ci, label) in crate::characters::CAT_LABELS.iter().enumerate() {
-            if cnt[ci] == 0 {
+    }
+    for (faction, label) in [("幸存者", "幸存者"), ("感染者", "感染者")] {
+        let mut chips = row().w(0.0).grow(1.0).min_w(0.0).gap(5.0).flex_wrap();
+        let mut any_chip = false;
+        for (i, ch) in crate::characters::CHARACTERS.iter().enumerate() {
+            if ch.faction != faction || counts[i] == 0 {
                 continue;
             }
-            counts_row = counts_row.child(
+            any_chip = true;
+            let active = s.char_sel == Some(i);
+            chips = chips.child(
                 row()
-                    .gap(3.0)
+                    .h(28.0)
+                    .px(7.0)
+                    .gap(4.0)
                     .center_y()
+                    .radius(7.0)
+                    .fill(if active {
+                        hex("#c62f24").unwrap().alpha(0.08)
+                    } else {
+                        hex("#f7f8fa").unwrap()
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            hex("#c62f24").unwrap().alpha(0.30)
+                        } else {
+                            c.border_base
+                        },
+                    )
+                    .hover_border(c.border_strong)
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!("{} · {}（{} 项）", ch.name, ch.faction, counts[i]))
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.char_sel = Some(i);
+                        s.char_page = 0;
+                        s.char_ext.clear();
+                        s.char_pick = None;
+                        s.char_kw = TextEdit::new("");
+                    })
                     .child(
-                        text((*label).to_owned())
-                            .font(TextStyle::new(10.0, 400.0))
-                            .color(c.text_faint),
+                        row().min_w(48.0).child(
+                            text(ch.name.to_owned())
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(if active {
+                                    hex("#ac261c").unwrap()
+                                } else {
+                                    c.text_muted
+                                }),
+                        ),
                     )
                     .child(
-                        text(cnt[ci].to_string())
-                            .font(TextStyle::new(10.5, 600.0))
-                            .color(c.text_muted),
+                        text(fmt_num(counts[i]))
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(if active {
+                                hex("#ac261c").unwrap()
+                            } else {
+                                c.text_faint
+                            }),
                     ),
             );
         }
-        grid = grid.child(
-            col()
-                .w(168.0)
-                .gap(5.0)
-                .px(11.0)
-                .py(9.0)
-                .radius(10.0)
-                .border(
-                    1.0,
-                    if active {
-                        hex("#c62f24").unwrap().alpha(0.3)
-                    } else {
-                        c.border_base
-                    },
-                )
-                .fill(if active {
-                    hex("#c62f24").unwrap().alpha(0.08)
-                } else {
-                    hex("#f7f8fa").unwrap()
-                })
-                .hover_border(c.border_strong)
-                .cursor(rune::Cursor::Pointer)
-                .label(ch.name.to_owned())
-                .on_press(move |s: &mut App, _tx: &mut Tx| {
-                    s.char_sel = if s.char_sel == Some(i) { None } else { Some(i) };
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            text(ch.name.to_owned())
-                                .font(TextStyle::new(12.5, 600.0))
-                                .color(if active { accent_text_color() } else { c.text_base }),
-                        )
-                        .child(
-                            text(ch.faction.to_owned())
-                                .font(TextStyle::new(10.0, 500.0))
+        if any_chip {
+            pick = pick.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(
+                        row().w(52.0).child(
+                            text(label.to_owned())
+                                .font(TextStyle::new(11.0, 400.0).tracking(0.3))
                                 .color(c.text_faint),
                         ),
-                )
-                .child(counts_row),
-        );
+                    )
+                    .child(chips),
+            );
+        }
     }
-    if grid_has_children(&counts) {
-        card = card.child(grid);
-    } else {
-        card = card.child(
-            text("官方 VPK 里没有匹配到人物相关资源（可能缺少 pak01_dir.vpk 或游戏版本不同）。".to_owned())
-                .font(TextStyle::new(12.0, 400.0))
+
+    // 当前人物
+    let sel = s
+        .char_sel
+        .filter(|&i| i < crate::characters::CHARACTERS.len() && counts[i] > 0)
+        .or_else(|| counts.iter().position(|&n| n > 0))
+        .unwrap_or(0);
+    let ch = &crate::characters::CHARACTERS[sel];
+    let mine: Vec<usize> = cat
+        .resources
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.ch == sel)
+        .map(|(i, _)| i)
+        .collect();
+    let mut cat_counts = [0usize; 4];
+    for &i in &mine {
+        let ct = cat.resources[i].category as usize;
+        if ct < 4 {
+            cat_counts[ct] += 1;
+        }
+    }
+    let tab_cats = [usize::MAX, 0usize, 1, 2, 3];
+    let tab_labels = ["全部", "模型", "贴图", "脚本", "语音"];
+
+    // 人物标题行
+    let faction_chip = {
+        let (bg, bd, fg) = if ch.faction == "幸存者" {
+            (
+                hex("#2b6ca6").unwrap().alpha(0.08),
+                hex("#2b6ca6").unwrap().alpha(0.28),
+                hex("#2b6ca6").unwrap(),
+            )
+        } else {
+            (
+                hex("#96631a").unwrap().alpha(0.10),
+                hex("#96631a").unwrap().alpha(0.30),
+                hex("#96631a").unwrap(),
+            )
+        };
+        row()
+            .px(6.0)
+            .py(1.0)
+            .radius(4.0)
+            .fill(bg)
+            .border(1.0, bd)
+            .child(
+                text(ch.faction.to_owned())
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(fg),
+            )
+    };
+    let char_head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            row()
+                .center_y()
+                .gap(7.0)
+                .child(
+                    text(ch.name.to_owned())
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(c.text_base),
+                )
+                .child(faction_chip),
+        )
+        .child(
+            text(format!("{} 项资源", fmt_num(mine.len())))
+                .font(TextStyle::new(11.0, 400.0))
                 .color(c.text_faint),
+        );
+
+    // 分类 seg
+    let mut cat_seg = row()
+        .gap(0.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(8.0)
+        .fill(hex("#f7f8fa").unwrap())
+        .border(1.0, c.border_base)
+        .flex_wrap();
+    for (ti, label) in tab_labels.iter().enumerate() {
+        let cnt = if ti == 0 {
+            mine.len()
+        } else {
+            cat_counts[ti - 1]
+        };
+        let active = s.char_tab == ti;
+        cat_seg = cat_seg.child(
+            row()
+                .h(26.0)
+                .px(10.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active {
+                    hex("#ffffff").unwrap()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .box_shadow(if active {
+                    rune::Shadow {
+                        x: 0.0,
+                        y: 1.0,
+                        blur: 3.0,
+                        spread: 0.0,
+                        color: hex("#141821").unwrap().alpha(0.08),
+                        inset: false,
+                    }
+                } else {
+                    rune::Shadow {
+                        x: 0.0,
+                        y: 0.0,
+                        blur: 0.0,
+                        spread: 0.0,
+                        color: Color::TRANSPARENT,
+                        inset: false,
+                    }
+                })
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.char_tab = ti;
+                    s.char_ext.clear();
+                    s.char_page = 0;
+                    s.char_pick = None;
+                })
+                .child(
+                    text((*label).to_owned())
+                        .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
+                        .color(if active { c.text_base } else { c.text_faint }),
+                )
+                .child(
+                    text(fmt_num(cnt))
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(c.text_faint),
+                ),
         );
     }
 
-    // 选中人物的资源清单
-    if let Some(sel) = s.char_sel {
-        if let Some(ch) = crate::characters::CHARACTERS.get(sel) {
-            let list: Vec<&crate::characters::CharRes> =
-                cat.resources.iter().filter(|r| r.ch == sel).collect();
-            let mut detail = col()
-                .w_full()
+    // 按分类筛选后的集合（用于扩展名统计）
+    let ctab = s.char_tab.min(4);
+    let cat_ok = |r: &crate::characters::CharRes| -> bool {
+        if ctab == 0 {
+            true
+        } else {
+            r.category as usize == tab_cats[ctab]
+        }
+    };
+    let mut ext_counts: Vec<(String, usize)> = Vec::new();
+    for &i in &mine {
+        let r = &cat.resources[i];
+        if !cat_ok(r) {
+            continue;
+        }
+        let e = path_ext(&r.path);
+        match ext_counts.iter_mut().find(|(k, _)| *k == e) {
+            Some((_, n)) => *n += 1,
+            None => ext_counts.push((e, 1)),
+        }
+    }
+    ext_counts.sort_by(|a, b| a.0.cmp(&b.0));
+    let cur_ext = if ext_counts.iter().any(|(e, _)| *e == s.char_ext) {
+        s.char_ext.clone()
+    } else {
+        String::new()
+    };
+
+    // 扩展名 seg
+    let mut ext_seg: Option<El> = None;
+    if ext_counts.len() > 1 {
+        let mut seg = row()
+            .gap(0.0)
+            .px(2.0)
+            .py(2.0)
+            .radius(8.0)
+            .fill(hex("#f7f8fa").unwrap())
+            .border(1.0, c.border_base)
+            .flex_wrap();
+        let cat_total: usize = ext_counts.iter().map(|(_, n)| *n).sum();
+        let all_active = cur_ext.is_empty();
+        seg = seg.child(
+            row()
+                .h(24.0)
+                .px(8.0)
                 .gap(4.0)
-                .pt(8.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+                .center_y()
+                .radius(6.0)
+                .fill(if all_active {
+                    hex("#ffffff").unwrap()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    s.char_ext.clear();
+                    s.char_page = 0;
+                    s.char_pick = None;
+                })
                 .child(
+                    text("全部类型".to_owned())
+                        .font(TextStyle::new(10.5, if all_active { 600.0 } else { 400.0 }))
+                        .color(if all_active { c.text_base } else { c.text_faint }),
+                )
+                .child(
+                    text(fmt_num(cat_total))
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+        for (e, n) in &ext_counts {
+            let active = cur_ext == *e;
+            let ev = e.clone();
+            let lab = format!("{}{}", e.to_uppercase(), ext_label(e));
+            seg = seg.child(
+                row()
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if active {
+                        hex("#ffffff").unwrap()
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .cursor(rune::Cursor::Pointer)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.char_ext = ev.clone();
+                        s.char_page = 0;
+                        s.char_pick = None;
+                    })
+                    .child(
+                        text(lab)
+                            .font(TextStyle::new(10.5, if active { 600.0 } else { 400.0 }))
+                            .color(if active { c.text_base } else { c.text_faint }),
+                    )
+                    .child(
+                        text(fmt_num(*n))
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+        ext_seg = Some(row().w_full().child(seg));
+    }
+
+    // 搜索框
+    let search = TextInput::new(&s.char_kw)
+        .placeholder("按文件名或路径筛选，例如 voice/coach 或 .wav")
+        .leading_icon(&SEARCH)
+        .width(Some(520.0))
+        .clear_button()
+        .on_edit(|s: &mut App| &mut s.char_kw)
+        .on_change(|s: &mut App, _tx: &mut Tx| {
+            s.char_page = 0;
+            s.char_pick = None;
+        })
+        .build(k)
+        .key("char-search");
+
+    // 过滤 + 排序（按扩展名分组）
+    let kw = s.char_kw.text.trim().to_lowercase();
+    let mut filtered: Vec<usize> = mine
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let r = &cat.resources[i];
+            if !cat_ok(r) {
+                return false;
+            }
+            if !cur_ext.is_empty() && path_ext(&r.path) != cur_ext {
+                return false;
+            }
+            if !kw.is_empty() && !r.path.to_lowercase().contains(&kw) {
+                return false;
+            }
+            true
+        })
+        .collect();
+    filtered.sort_by(|&a, &b| {
+        let ra = &cat.resources[a];
+        let rb = &cat.resources[b];
+        path_ext(&ra.path)
+            .cmp(&path_ext(&rb.path))
+            .then_with(|| ra.path.cmp(&rb.path))
+    });
+
+    const PAGE: usize = 60;
+    let total = filtered.len();
+    let page_count = ((total + PAGE - 1) / PAGE).max(1);
+    let page = s.char_page.min(page_count - 1);
+    let from = page * PAGE;
+    let to = (from + PAGE).min(total);
+    let slice = &filtered[from..to];
+
+    // 列表行（按扩展名分组）
+    let mut rows: Vec<El> = Vec::new();
+    if slice.is_empty() {
+        rows.push(
+            col()
+                .w_full()
+                .py(28.0)
+                .center()
+                .gap(6.0)
+                .child(icon(&USER, 18.0).color(c.text_faint))
+                .child(
+                    text("没有符合条件的资源".to_owned())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    } else {
+        let mut gi = 0usize;
+        while gi < slice.len() {
+            let ext = path_ext(&cat.resources[slice[gi]].path);
+            let mut gj = gi + 1;
+            while gj < slice.len() && path_ext(&cat.resources[slice[gj]].path) == ext {
+                gj += 1;
+            }
+            let grp = &slice[gi..gj];
+            let gcat = cat.resources[grp[0]].category;
+            let gtotal = ext_counts
+                .iter()
+                .find(|(e, _)| *e == ext)
+                .map(|(_, n)| *n)
+                .unwrap_or(grp.len());
+            let glabel = {
+                let l = ext_label(&ext);
+                if l.is_empty() {
+                    ext.to_uppercase()
+                } else {
+                    l.to_owned()
+                }
+            };
+            rows.push(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .px(6.0)
+                    .py(5.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], hex("#16191f").unwrap().alpha(0.05))
+                    .child(cr_ext_badge(k, &ext, gcat))
+                    .child(
+                        row().w(0.0).grow(1.0).min_w(0.0).child(
+                            text(glabel)
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(c.text_muted)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        text(format!("{} 个", fmt_num(gtotal)))
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(c.text_faint),
+                    ),
+            );
+            for &ri in grp {
+                let r = &cat.resources[ri];
+                let active = s.char_pick == Some(ri);
+                rows.push(
                     row()
                         .w_full()
                         .center_y()
                         .gap(8.0)
+                        .px(6.0)
+                        .py(6.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], hex("#16191f").unwrap().alpha(0.045))
+                        .fill(if active {
+                            hex("#c62f24").unwrap().alpha(0.08)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.04))
+                        .cursor(rune::Cursor::Pointer)
+                        .label(r.path.clone())
+                        .on_press(move |s: &mut App, _tx: &mut Tx| s.char_pick = Some(ri))
                         .child(
-                            text(format!("{} 的资源", ch.name))
-                                .font(TextStyle::new(13.0, 600.0))
-                                .color(c.text_base),
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(r.path.clone())
+                                    .font(TextStyle::new(11.5, 400.0))
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
                         )
-                        .child(crate::theme::neutral_chip(
-                            &format!("{} 条", list.len()),
-                            k,
-                        )),
+                        .child(
+                            row()
+                                .px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(hex("#2b6ca6").unwrap().alpha(0.08))
+                                .border(1.0, hex("#2b6ca6").unwrap().alpha(0.28))
+                                .child(
+                                    text("VPK".to_owned())
+                                        .font(TextStyle::new(9.5, 500.0))
+                                        .color(hex("#2b6ca6").unwrap()),
+                                ),
+                        ),
                 );
-            let mut shown_any = false;
-            for (ci, label) in crate::characters::CAT_LABELS.iter().enumerate() {
-                let items: Vec<&&crate::characters::CharRes> = list
-                    .iter()
-                    .filter(|r| r.category == ci as u8)
-                    .collect();
-                if items.is_empty() {
-                    continue;
-                }
-                shown_any = true;
-                detail = detail.child(
-                    text(format!("{label} · {} 条", items.len()))
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(c.text_muted)
-                        .mt(8.0),
-                );
-                for r in items.iter().take(40) {
-                    detail = detail.child(
+            }
+            gi = gj;
+        }
+    }
+
+    let list_scroll = col()
+        .key("char-rows")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .children(rows);
+
+    // 底部：范围 + 分页
+    let range_text = if total == 0 {
+        "没有匹配的资源".to_owned()
+    } else {
+        format!("第 {}–{} 条 · 共命中 {} 条", from + 1, to, fmt_num(total))
+    };
+    let page_btn = |label: &str, enabled: bool, delta: i32| -> El {
+        let mut b = row()
+            .h(27.0)
+            .px(11.0)
+            .center_y()
+            .radius(7.0)
+            .fill(hex("#f7f8fa").unwrap())
+            .border(1.0, c.border_base)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_muted),
+            );
+        if enabled {
+            b = b
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    let cur = s.char_page as i32 + delta;
+                    s.char_page = cur.max(0) as usize;
+                    s.char_pick = None;
+                });
+        }
+        b
+    };
+    let footer = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .pt(9.0)
+        .mt(2.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .child(
+            text(range_text)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(page_btn("上一页", page > 0, -1))
+                .child(
+                    text(format!("{} / {}", page + 1, page_count))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                )
+                .child(page_btn("下一页", page + 1 < page_count, 1)),
+        );
+
+    let mut list_card = col()
+        .key("char-list")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(12.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(hex("#ffffff").unwrap())
+        .border(1.0, c.border_base)
+        .child(char_head)
+        .child(row().w_full().child(cat_seg));
+    if let Some(es) = ext_seg {
+        list_card = list_card.child(es);
+    }
+    list_card = list_card
+        .child(row().w_full().child(search))
+        .child(list_scroll)
+        .child(footer);
+
+    // ---- 右侧预览 ----
+    let picked = s
+        .char_pick
+        .filter(|&i| i < cat.resources.len() && cat.resources[i].ch == sel);
+    let mut prev_head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text("预览".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        );
+    if let Some(pi) = picked {
+        let r = &cat.resources[pi];
+        let p = r.path.clone();
+        prev_head = prev_head.child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    row()
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("复制资源路径")
+                        .on_press(move |_s: &mut App, tx: &mut Tx| tx.copy(p.clone()))
+                        .child(icon(&COPY, 13.0).color(c.text_faint)),
+                )
+                .child(
+                    row()
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("在 VPK 工具里打开")
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.toast_info("在「VPK 工具」里打开该文件");
+                        })
+                        .child(icon(&PACKAGE, 13.0).color(c.text_faint)),
+                ),
+        );
+    }
+    let mut prev_card = col()
+        .key("char-preview")
+        .w(330.0)
+        .h_full()
+        .min_h(0.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(hex("#ffffff").unwrap())
+        .border(1.0, c.border_base)
+        .child(prev_head);
+
+    if let Some(pi) = picked {
+        let r = &cat.resources[pi];
+        let kind_label = crate::characters::CAT_LABELS
+            .get(r.category as usize)
+            .copied()
+            .unwrap_or("资源");
+        let ext = path_ext(&r.path);
+        prev_card = prev_card
+            .child(
+                col()
+                    .w_full()
+                    .gap(5.0)
+                    .px(9.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(hex("#f7f8fa").unwrap())
+                    .border(1.0, c.border_base)
+                    .child(
+                        text(r.path.clone())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_base)
+                            .wrap(),
+                    )
+                    .child(
                         row()
                             .w_full()
-                            .h(26.0)
                             .center_y()
-                            .gap(8.0)
-                            .px(8.0)
-                            .radius(6.0)
-                            .hover_fill(hex("#16191f").unwrap().alpha(0.028))
+                            .gap(6.0)
+                            .flex_wrap()
                             .child(
-                                row().w(0.0).grow(1.0).min_w(0.0).child(
-                                    text(r.path.clone())
-                                        .font(TextStyle::new(11.0, 400.0))
-                                        .color(c.text_base)
-                                        .truncate(),
-                                ),
+                                row()
+                                    .px(5.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(hex("#2b6ca6").unwrap().alpha(0.08))
+                                    .border(1.0, hex("#2b6ca6").unwrap().alpha(0.28))
+                                    .child(
+                                        text("VPK".to_owned())
+                                            .font(TextStyle::new(9.5, 500.0))
+                                            .color(hex("#2b6ca6").unwrap()),
+                                    ),
                             )
-                            .child(crate::theme::neutral_chip(r.vpk.as_str(), k))
                             .child(
-                                text(fmt_size(r.size))
+                                text(vpk_rel(&r.vpk).to_owned())
                                     .font(TextStyle::new(10.5, 400.0))
-                                    .color(c.text_faint),
+                                    .color(c.text_faint)
+                                    .truncate(),
                             ),
-                    );
-                }
-                if items.len() > 40 {
-                    detail = detail.child(
-                        text(format!("… 还有 {} 条未显示", items.len() - 40))
-                            .font(TextStyle::new(10.5, 400.0))
-                            .color(c.text_faint),
-                    );
-                }
-            }
-            if !shown_any {
-                detail = detail.child(
-                    text("没有可显示的条目".to_owned())
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(c.text_faint),
-                );
-            }
-            card = card.child(detail);
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(format!("类别：{kind_label}"))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        text(format!("体积 {}", fmt_size(r.size)))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        if !ext.is_empty() {
+            prev_card = prev_card.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(cr_ext_badge(k, &ext, r.category))
+                    .child(
+                        text(ext_label(&ext).to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_muted),
+                    ),
+            );
         }
-    } else if grid_has_children(&counts) {
-        card = card.child(
-            text("点上面的人物查看它的资源清单。".to_owned())
-                .font(TextStyle::new(11.5, 400.0))
-                .color(c.text_faint),
+        prev_card = prev_card.child(
+            text("贴图、脚本、语音可在「VPK 工具」里打开该条目直接预览；模型等二进制文件在这里显示体积与来源。".to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        );
+    } else {
+        prev_card = prev_card.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(6.0)
+                .child(icon(&USER, 22.0).color(c.text_faint))
+                .child(
+                    text("点左边一条资源查看".to_owned())
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(c.text_muted),
+                )
+                .child(
+                    col().w(270.0).child(
+                        text("贴图、脚本、语音可直接预览；模型等二进制文件会显示体积与来源".to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint)
+                            .wrap(),
+                    ),
+                ),
         );
     }
 
-    row().w_full().child(card)
+    col()
+        .key("char-pane")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(pick)
+        .child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(12.0)
+                .child(list_card.h_full())
+                .child(prev_card),
+        )
 }
 
 const SPRAY_SIZES: [u32; 4] = [128, 256, 512, 1024];
@@ -5249,7 +5869,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         8 => soundcache_pane(s, k),
         i => placeholder_pane(k, i),
     };
-    let body = if s.tool_tab == 1 || s.tool_tab == 2 {
+    let body = if s.tool_tab == 1 || s.tool_tab == 2 || s.tool_tab == 7 {
         col()
             .key("tool-pane")
             .w_full()

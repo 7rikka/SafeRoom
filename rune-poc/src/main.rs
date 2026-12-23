@@ -281,6 +281,14 @@ struct App {
     char_catalog: Option<characters::CharCatalog>,
     char_error: Option<String>,
     char_sel: Option<usize>,
+    /// 人物资源：0 全部 / 1 模型 / 2 贴图 / 3 脚本 / 4 语音
+    char_tab: usize,
+    /// 人物资源：扩展名筛选（空 = 全部类型）
+    char_ext: String,
+    char_kw: rune::TextEdit,
+    char_page: usize,
+    /// 人物资源：选中的资源下标（cat.resources）
+    char_pick: Option<usize>,
     // ---- 工具箱 · 音效缓存 ----
     sc_dir: rune::TextEdit,
     sc_view: u8,
@@ -679,12 +687,25 @@ impl App {
         match characters::scan(&dir) {
             Ok(c) => {
                 self.char_catalog = Some(c);
-                self.char_sel = None;
+                self.char_sel = Some(0);
+                self.char_tab = 0;
+                self.char_ext.clear();
+                self.char_kw = rune::TextEdit::new("");
+                self.char_page = 0;
+                self.char_pick = None;
             }
             Err(e) => {
                 self.char_catalog = None;
                 self.char_error = Some(e);
             }
+        }
+    }
+
+    /// 切换工具箱页签；进入「人物资源」时首次自动扫描
+    pub(crate) fn enter_tool_tab(&mut self, i: usize) {
+        self.tool_tab = i;
+        if i == 7 && self.char_catalog.is_none() && self.char_error.is_none() {
+            self.scan_characters();
         }
     }
 
@@ -2540,6 +2561,11 @@ fn init() -> App {
         char_catalog: None,
         char_error: None,
         char_sel: None,
+        char_tab: 0,
+        char_ext: String::new(),
+        char_kw: rune::TextEdit::new(""),
+        char_page: 0,
+        char_pick: None,
         sc_dir: rune::TextEdit::new(""),
         sc_view: 0,
         sc_error: None,
@@ -2596,7 +2622,7 @@ fn init() -> App {
     if let Ok(v) = std::env::var("SR_SORT") { app.sort = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_FILTER") { app.filter = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_WS_TAB") { app.ws_tab = v.parse().unwrap_or(0); }
-    if let Ok(v) = std::env::var("SR_TOOL_TAB") { app.tool_tab = v.parse().unwrap_or(0); }
+    if let Ok(v) = std::env::var("SR_TOOL_TAB") { app.enter_tool_tab(v.parse().unwrap_or(0)); }
     if let Ok(v) = std::env::var("SR_SC_VIEW") { app.sc_view = v.parse().unwrap_or(0); }
     if let Ok(v) = std::env::var("SR_SC_DIR") { app.sc_dir = rune::TextEdit::new(&v); app.sc_view = 1; app.sc_analyze(); }
     if let Ok(v) = std::env::var("SR_QUERY") { app.query = rune::TextEdit::new(&v); }
