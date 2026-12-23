@@ -71,6 +71,36 @@ enum ConfirmAction {
     DeleteMods { files: Vec<String>, permanent: bool },
 }
 
+/// 右键菜单项（对应原版 `ContextMenu.vue` / `ContextMenuItem`）
+struct MenuItem {
+    label: String,
+    icon: Option<&'static Icon>,
+    hint: String,
+    danger: bool,
+    disabled: bool,
+    divider: bool,
+    sub: Vec<MenuItem>,
+    act: MenuAct,
+}
+
+/// 菜单项点击后执行的动作
+#[derive(Clone)]
+enum MenuAct {
+    None,
+    OpenDetail(usize),
+    Toggle(usize),
+    DeleteTrash(Vec<String>),
+    DeleteForever(Vec<String>),
+}
+
+struct MenuState {
+    x: f32,
+    y: f32,
+    items: Vec<MenuItem>,
+    /// 当前展开的子菜单项下标
+    sub: Option<usize>,
+}
+
 struct App {
     kit: Kit,
     mods: Vec<ModItem>,
@@ -93,6 +123,11 @@ struct App {
     settings_raw: serde_json::Value,
     toast: Option<Toast>,
     confirm: Option<ConfirmBox>,
+    /// 右键菜单
+    menu: Option<MenuState>,
+    /// 当前窗口逻辑尺寸（右键菜单贴边回收用）
+    win_w: f32,
+    win_h: f32,
     // ---- 扫描 ----
     scanning: bool,
     scan_slot: Arc<Mutex<Option<Result<scan::ScanOutcome, String>>>>,
@@ -1306,6 +1341,113 @@ impl App {
             ));
         }
     }
+
+    /// 卡片 / 列表行右键菜单（对应原版 `openRowMenu`）
+    fn open_row_menu(&mut self, idx: usize, x: f32, y: f32) {
+        if idx >= self.mods.len() {
+            return;
+        }
+        if !self.is_picked(idx) {
+            let key = self.mods[idx].key.clone();
+            self.picked = vec![key];
+        }
+        let targets = if self.is_picked(idx) {
+            self.picked_indices()
+        } else {
+            vec![idx]
+        };
+        let n = targets.len();
+        let files: Vec<String> = targets.iter().map(|&i| self.mods[i].key.clone()).collect();
+        let with_count = |text: &str| -> String {
+            if n > 1 {
+                format!("{text}（{n} 个）")
+            } else {
+                text.to_owned()
+            }
+        };
+        let is_on = self.mods[idx].enabled;
+        let items = vec![
+            MenuItem {
+                label: "查看详情".to_owned(),
+                icon: Some(&crate::icons::INFO),
+                hint: String::new(),
+                danger: false,
+                disabled: n != 1,
+                divider: false,
+                sub: Vec::new(),
+                act: MenuAct::OpenDetail(idx),
+            },
+            MenuItem {
+                label: if is_on { "禁用" } else { "启用" }.to_owned(),
+                icon: Some(&crate::icons::CHECK),
+                hint: String::new(),
+                danger: false,
+                disabled: n != 1,
+                divider: false,
+                sub: Vec::new(),
+                act: MenuAct::Toggle(idx),
+            },
+            MenuItem {
+                label: String::new(),
+                icon: None,
+                hint: String::new(),
+                danger: false,
+                disabled: false,
+                divider: true,
+                sub: Vec::new(),
+                act: MenuAct::None,
+            },
+            MenuItem {
+                label: with_count("删除"),
+                icon: Some(&crate::icons::TRASH),
+                hint: String::new(),
+                danger: true,
+                disabled: false,
+                divider: false,
+                sub: vec![
+                    MenuItem {
+                        label: "移入回收站".to_owned(),
+                        icon: None,
+                        hint: "可找回".to_owned(),
+                        danger: false,
+                        disabled: false,
+                        divider: false,
+                        sub: Vec::new(),
+                        act: MenuAct::DeleteTrash(files.clone()),
+                    },
+                    MenuItem {
+                        label: "彻底删除".to_owned(),
+                        icon: None,
+                        hint: "不可恢复".to_owned(),
+                        danger: true,
+                        disabled: false,
+                        divider: false,
+                        sub: Vec::new(),
+                        act: MenuAct::DeleteForever(files),
+                    },
+                ],
+                act: MenuAct::None,
+            },
+        ];
+        self.menu = Some(MenuState {
+            x,
+            y,
+            items,
+            sub: None,
+        });
+    }
+
+    /// 执行右键菜单项
+    fn menu_run(&mut self, act: MenuAct) {
+        self.menu = None;
+        match act {
+            MenuAct::None => {}
+            MenuAct::OpenDetail(idx) => self.selected = Some(idx),
+            MenuAct::Toggle(idx) => self.toggle(idx),
+            MenuAct::DeleteTrash(files) => self.open_delete_confirm(files, false),
+            MenuAct::DeleteForever(files) => self.open_delete_confirm(files, true),
+        }
+    }
 }
 
 /// 在当前库里找第一个 .vpk：先看库根目录，再看一级子目录（MOD 目录）
@@ -1384,6 +1526,9 @@ fn init() -> App {
         settings_raw,
         toast: None,
         confirm: None,
+        menu: None,
+        win_w: 1280.0,
+        win_h: 820.0,
         scanning: false,
         scan_slot: Arc::new(Mutex::new(None)),
         dlg_rename: None,
@@ -2072,6 +2217,13 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .w_full()
         .h_full()
         .fill(c.page)
+        .on_layout_tx(|s: &mut App, rect: [f32; 4], _tx: &mut Tx| {
+            let (w, h) = (rect[2], rect[3]);
+            if (s.win_w - w).abs() > 0.5 || (s.win_h - h).abs() > 0.5 {
+                s.win_w = w;
+                s.win_h = h;
+            }
+        })
         .child(titlebar(s, cx))
         .child(
             row()
@@ -2093,6 +2245,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(cf) = views::dialogs::confirm_dialog(s, k) {
         root = root.child(cf);
+    }
+    if let Some(menu) = views::menu::context_menu(s, k) {
+        root = root.child(menu);
     }
     if let Some(host) = views::dialogs::toast_host(s, k) {
         root = root.child(host);

@@ -372,6 +372,9 @@ fn card(s: &App, idx: usize) -> El {
         .clip_rounded(12.0)
         .hover_border(c.border_strong)
         .cursor(rune::Cursor::Pointer)
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
+            s.open_row_menu(idx, p.x, p.y);
+        })
         .on_press(move |s: &mut App, tx: &mut Tx| {
             let md = tx.mods();
             if md.ctrl || md.cmd || md.shift {
@@ -452,6 +455,9 @@ fn list_row(s: &App, idx: usize) -> El {
         .gap(12.0)
         .center_y()
         .cursor(rune::Cursor::Pointer)
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
+            s.open_row_menu(idx, p.x, p.y);
+        })
         .on_press(move |s: &mut App, tx: &mut Tx| {
             let md = tx.mods();
             if md.ctrl || md.cmd || md.shift {

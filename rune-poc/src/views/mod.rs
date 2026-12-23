@@ -6,3 +6,4 @@ pub mod downloads;
 pub mod settings;
 pub mod toolbox;
 pub mod dialogs;
+pub mod menu;
