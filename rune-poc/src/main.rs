@@ -77,12 +77,14 @@ impl App {
         let total = base.len();
         let on = base.iter().filter(|&&i| self.mods[i].enabled).count();
         let shop = base.iter().filter(|&&i| self.mods[i].is_workshop).count();
+        let local = total - shop;
         self.counts = [total, on, total - on, shop];
         self.filter_labels = vec![
-            format!("全部 {}", self.counts[0]),
-            format!("已启用 {}", self.counts[1]),
-            format!("未启用 {}", self.counts[2]),
-            format!("工坊 {}", self.counts[3]),
+            format!("全部 {}", total),
+            format!("已启用 {}", on),
+            format!("已禁用 {}", total - on),
+            format!("创意工坊 {}", shop),
+            format!("本地导入 {}", local),
         ];
         let filter = self.filter;
         let mut shown: Vec<usize> = base
@@ -93,7 +95,8 @@ impl App {
                     0 => true,
                     1 => m.enabled,
                     2 => !m.enabled,
-                    _ => m.is_workshop,
+                    3 => m.is_workshop,
+                    _ => !m.is_workshop,
                 }
             })
             .collect();

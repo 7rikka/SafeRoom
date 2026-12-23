@@ -6,120 +6,278 @@ use rune::{
     Color, El, GrowthSpec, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, hex, row, text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch, TextInput};
+use rune::{Icon, Tx, icon};
 
-use crate::icons::SEARCH;
-use crate::theme::{chip, fmt_size, initial_of, neutral_chip};
+use crate::icons::{
+    CHECK, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST, PACKAGE, PLAY, REFRESH, SEARCH, SHIELD, SWAP,
+    TRASH, UPDATE, X,
+};
+use crate::theme::{BtnKind, button, chip, fmt_size, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
 
-fn header(s: &App, k: &Kit) -> El {
+fn head(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    col()
-        .key("header")
+    let lib = s.settings.active_library();
+    let lib_name = lib
+        .map(|l| l.name.clone())
+        .unwrap_or_else(|| "MOD 库".to_owned());
+    let is_game = lib.map(|l| l.kind == "game").unwrap_or(false);
+    let total_size: u64 = s.mods.iter().map(|m| m.size).sum();
+    let mut sub = format!("共 {} 个 Mod · 占用 {}", s.mods.len(), fmt_size(total_size));
+    if let Some(at) = s.settings.last_scan_at {
+        sub.push_str(&format!(" · 上次扫描 {}", crate::data::format_relative(Some(at))));
+    }
+    row()
+        .key("lib-head")
         .w_full()
-        .fill(c.layer_01)
-        .px(20.0)
-        .pt(14.0)
-        .pb(12.0)
-        .gap(12.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .items_start()
+        .justify_between()
+        .gap(16.0)
+        .mb(16.0)
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .gap(16.0)
+            col()
+                .gap(3.0)
+                .min_w(0.0)
                 .child(
                     row()
                         .center_y()
-                        .gap(10.0)
+                        .gap(9.0)
                         .child(
-                            row()
-                                .size(28.0, 28.0)
-                                .radius(8.0)
-                                .fill(c.bg_accent)
-                                .center()
-                                .child(
-                                    text("S")
-                                        .font(TextStyle::new(15.0, 700.0))
-                                        .color(Color::WHITE),
-                                ),
-                        )
-                        .child(
-                            text("SafeRoom")
-                                .font(TextStyle::new(19.0, 650.0))
+                            text(lib_name)
+                                .font(TextStyle::new(21.0, 650.0).tracking(0.4))
                                 .color(c.text_base),
                         )
                         .child(
-                            text(format!("{} 个 MOD", s.mods.len()))
-                                .font(k.ty.caption())
-                                .color(c.text_faint),
+                            row()
+                                .px(7.0)
+                                .py(2.0)
+                                .radius(5.0)
+                                .fill(hex("#16191f").unwrap().alpha(0.045))
+                                .border(1.0, c.border_base)
+                                .child(
+                                    text(if is_game { "游戏库" } else { "自建库" })
+                                        .font(TextStyle::new(10.0, 600.0).tracking(0.6))
+                                        .color(c.text_muted),
+                                ),
                         ),
                 )
                 .child(
-                    row()
-                        .center_y()
-                        .gap(10.0)
-                        .child(
-                            TextInput::new(&s.query)
-                                .placeholder("搜索标题、作者、标签…")
-                                .leading_icon(&SEARCH)
-                                .width(Some(360.0))
-                                .large()
-                                .clear_button()
-                                .on_edit(|s: &mut App| &mut s.query)
-                                .on_change(|s: &mut App, _| s.recompute())
-                                .on_action(|s: &mut App, _| {
-                                    s.query = TextEdit::new("");
-                                    s.recompute();
-                                })
-                                .build(k)
-                                .key("search"),
-                        )
-                        .child(
-                            SegmentedControl::new(&["网格", "列表"], Some(s.view))
-                                .on_pick(|s: &mut App, i, _| s.view = i)
-                                .width(Some(140.0))
-                                .build(k)
-                                .key("view-mode"),
-                        ),
+                    text(sub)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_faint)
+                        .truncate(),
                 ),
         )
         .child(
             row()
-                .w_full()
+                .gap(8.0)
                 .center_y()
-                .justify_between()
-                .gap(12.0)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(10.0)
-                        .child(
-                            SegmentedControl::new(&s.filter_labels, Some(s.filter))
-                                .on_pick(|s: &mut App, i, _| {
-                                    s.filter = i;
-                                    s.recompute();
-                                })
-                                .fit()
-                                .build(k)
-                                .key("filter"),
-                        )
-                        .child(
-                            SegmentedControl::new(&["默认", "名称", "体积", "启用优先"], Some(s.sort))
-                                .on_pick(|s: &mut App, i, _| {
-                                    s.sort = i;
-                                    s.recompute();
-                                })
-                                .fit()
-                                .build(k)
-                                .key("sort"),
-                        ),
-                )
-                .child(
-                    text(format!("显示 {} / {}", s.shown.len(), s.mods.len()))
-                        .font(k.ty.caption())
-                        .color(c.text_faint),
-                ),
+                .child(button(
+                    k,
+                    "启动游戏",
+                    Some(&PLAY),
+                    BtnKind::Ghost,
+                    false,
+                    |s: &mut App, tx: &mut Tx| {
+                        if let Some(dir) = s.settings.game_dir() {
+                            let exe = std::path::Path::new(&dir)
+                                .join("left4dead2")
+                                .join("left4dead2.exe");
+                            if exe.exists() {
+                                let _ = tx.open_path(exe);
+                            }
+                        }
+                    },
+                ))
+                .child(button(
+                    k,
+                    "打开库目录",
+                    Some(&FOLDER),
+                    BtnKind::Ghost,
+                    false,
+                    |s: &mut App, tx: &mut Tx| {
+                        if let Some(lib) = s.settings.active_library() {
+                            let _ = tx.open_path(lib.path.clone());
+                        }
+                    },
+                ))
+                .child(button(
+                    k,
+                    "打开 Addons",
+                    Some(&LAYERS),
+                    BtnKind::Ghost,
+                    false,
+                    |s: &mut App, tx: &mut Tx| {
+                        if let Some(dir) = s.settings.game_dir() {
+                            let _ = tx.open_path(
+                                std::path::Path::new(&dir).join("left4dead2").join("addons"),
+                            );
+                        }
+                    },
+                ))
+                .child(button(
+                    k,
+                    "重新扫描",
+                    Some(&REFRESH),
+                    BtnKind::Primary,
+                    false,
+                    |_s: &mut App, _tx: &mut Tx| {},
+                )),
+        )
+}
+
+fn tool_button(
+    k: &Kit,
+    label: &str,
+    ic: &'static Icon,
+    on: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    row()
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if on {
+            hex("#c62f24").unwrap().alpha(0.08)
+        } else {
+            hex("#f7f8fa").unwrap()
+        })
+        .border(
+            1.0,
+            if on {
+                hex("#c62f24").unwrap().alpha(0.3)
+            } else {
+                c.border_base
+            },
+        )
+        .hover_fill(hex("#ebedf2").unwrap())
+        .cursor(rune::Cursor::Pointer)
+        .label(label.to_owned())
+        .on_press(press)
+        .child(icon(ic, 13.0).color(if on { c.text_accent } else { c.text_muted }))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(c.text_base),
+        )
+}
+
+fn toolbar(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let selected = 0usize;
+    let view_btn = |idx: usize, ic: &'static Icon, label: &str| -> El {
+        let active = s.view == idx;
+        row()
+            .size(28.0, 28.0)
+            .radius(7.0)
+            .center()
+            .fill(if active { Color::WHITE } else { Color::TRANSPARENT })
+            .border(
+                1.0,
+                if active {
+                    hex("#c62f24").unwrap().alpha(0.3)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .cursor(rune::Cursor::Pointer)
+            .label(label.to_owned())
+            .on_press(move |s: &mut App, _tx: &mut Tx| s.view = idx)
+            .child(icon(ic, 15.0).color(if active { c.text_accent } else { c.text_muted }))
+    };
+    row()
+        .key("lib-toolbar")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .mb(12.0)
+        .child(
+            TextInput::new(&s.query)
+                .placeholder("搜索标题、作者、标签、工坊 ID…")
+                .leading_icon(&SEARCH)
+                .width(Some(320.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.query)
+                .on_change(|s: &mut App, _| s.recompute())
+                .on_action(|s: &mut App, _| {
+                    s.query = TextEdit::new("");
+                    s.recompute();
+                })
+                .build(k)
+                .key("search"),
+        )
+        .child(
+            SegmentedControl::new(&s.filter_labels, Some(s.filter))
+                .on_pick(|s: &mut App, i, _| {
+                    s.filter = i;
+                    s.recompute();
+                })
+                .fit()
+                .build(k)
+                .key("filter"),
+        )
+        .child(
+            SegmentedControl::new(&["默认排序", "按名称", "按体积", "按优先级"], Some(s.sort))
+                .on_pick(|s: &mut App, i, _| {
+                    s.sort = i;
+                    s.recompute();
+                })
+                .fit()
+                .build(k)
+                .key("sort"),
+        )
+        .child(tool_button(k, "加载顺序", &SWAP, false, |_s, _tx| {}))
+        .child(tool_button(k, "检查更新", &UPDATE, selected > 0, |_s, _tx| {}))
+        .child(tool_button(k, "校验", &CHECK, selected > 0, |_s, _tx| {}))
+        .child(tool_button(k, "质检", &SHIELD, selected > 0, |_s, _tx| {}))
+        .child(tool_button(k, "新建合集", &PACKAGE, false, |_s, _tx| {}))
+        .child(tool_button(k, "清单", &LISTS, false, |_s, _tx| {}))
+        .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, |_s, _tx| {}))
+        .child(tool_button(k, "删除选中", &TRASH, selected > 0, |_s, _tx| {}))
+        .child(tool_button(
+            k,
+            if selected > 0 { "启用选中" } else { "全部启用" },
+            &CHECK,
+            selected > 0,
+            |s: &mut App, _tx: &mut Tx| {
+                for m in s.mods.iter_mut() {
+                    m.enabled = true;
+                }
+                s.recompute();
+            },
+        ))
+        .child(tool_button(
+            k,
+            if selected > 0 { "禁用选中" } else { "全部禁用" },
+            &X,
+            selected > 0,
+            |s: &mut App, _tx: &mut Tx| {
+                for m in s.mods.iter_mut() {
+                    m.enabled = false;
+                }
+                s.recompute();
+            },
+        ))
+        .child(
+            row()
+                .w(0.0)
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .h(34.0)
+                .px(3.0)
+                .gap(2.0)
+                .center_y()
+                .radius(9.0)
+                .fill(hex("#16191f").unwrap().alpha(0.045))
+                .border(1.0, c.border_base)
+                .child(view_btn(0, &GRID, "网格"))
+                .child(view_btn(1, &LIST, "列表")),
         )
 }
 
@@ -286,8 +444,7 @@ fn content(s: &App, k: &Kit) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .px(20.0)
-        .py(16.0);
+        .pb(8.0);
     if s.shown.is_empty() {
         return scroll.child(
             col()
@@ -447,7 +604,11 @@ pub fn library_view(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .fill(c.page)
-        .child(header(s, k))
+        .px(26.0)
+        .pt(22.0)
+        .pb(26.0)
+        .child(head(s, k))
+        .child(toolbar(s, k))
         .child(
             row()
                 .key("body")
