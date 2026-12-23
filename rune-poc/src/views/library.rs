@@ -5,15 +5,311 @@ use std::borrow::Cow;
 use rune::{
     Color, El, GrowthSpec, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, hex, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
-    ARROW_DOWN, ARROW_UP, CHECK, CHEVRON_RIGHT, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST,
-    PACKAGE, PENCIL, PLAY, REFRESH, SEARCH, SHIELD, SWAP, TRASH, UPDATE, X,
+    ARROW_DOWN, ARROW_UP, AUTHOR, CHECK, CHEVRON_RIGHT, CLOCK, CONFLICT, FILTER, FOLDER, GRID,
+    INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, REFRESH, SEARCH, SHIELD, SWAP, TRASH,
+    UPDATE, X,
 };
 use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
+
+// ---- 表格列宽（对齐原版 ModTable 的 --cols） ----
+const COL_PICK: f32 = 22.0;
+const COL_SIZE: f32 = 74.0;
+const COL_TAGS: f32 = 150.0;
+const COL_STATE: f32 = 102.0;
+const COL_RANK: f32 = 54.0;
+const COL_RANK_EDIT: f32 = 68.0;
+const COL_ACT: f32 = 96.0;
+const COL_GAP: f32 = 10.0;
+const TABLE_PAD: f32 = 12.0;
+
+fn accent() -> Color {
+    hex("#c62f24").unwrap()
+}
+fn accent_text_c() -> Color {
+    hex("#ac261c").unwrap()
+}
+fn faint_c() -> Color {
+    hex("#6d7583").unwrap()
+}
+fn text2_c() -> Color {
+    hex("#4f5765").unwrap()
+}
+fn border_c() -> Color {
+    hex("#e2e5eb").unwrap()
+}
+
+/// 原版 `.mini` 小徽章（自定义 / 多版本 / 合集 / 无法解析 / 创意工坊 / 本地导入）
+fn mini_tag(label: &str, fg: Color, bg: Color, border: Color) -> El {
+    row()
+        .h(15.0)
+        .px(5.0)
+        .center_y()
+        .radius(4.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(9.0, 600.0).tracking(0.3))
+                .color(fg),
+        )
+}
+
+/// 粗略估算一段文字在 10px 字号下的宽度（中文按 10.5、ASCII 按 8）
+fn est_text_w(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|ch| if ch.is_ascii() { 8.0 } else { 10.5 })
+        .sum()
+}
+
+/// 原版 `.tag` 内容标签胶囊（固定宽度 + 省略号）
+fn tag_pill(label: &str, w: f32) -> El {
+    let w = w.max(16.0);
+    row()
+        .h(17.0)
+        .w(w)
+        .px(6.0)
+        .center_y()
+        .radius(4.0)
+        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .border(1.0, border_c())
+        .child(
+            text(label.to_owned())
+                .w((w - 12.0).max(4.0))
+                .font(TextStyle::new(10.0, 400.0))
+                .color(text2_c())
+                .truncate(),
+        )
+}
+
+/// 标签列的内容：前 2 个标签 + `+N`，放不下时按比例压缩（对应原版 flex 收缩），空时显示 `—`
+fn tag_cells(tags: &[String]) -> Vec<El> {
+    let total = tags.len();
+    let show = total.min(2);
+    if show == 0 {
+        return vec![text("—".to_owned())
+            .font(TextStyle::new(11.0, 400.0))
+            .color(faint_c())];
+    }
+    let more = total > 2;
+    let gaps = if show > 1 { 4.0 } else { 0.0 } + if more { 4.0 } else { 0.0 };
+    let more_label = if more {
+        Some(format!("+{}", total - 2))
+    } else {
+        None
+    };
+    let more_w = more_label
+        .as_ref()
+        .map(|l| est_text_w(l) + 12.0)
+        .unwrap_or(0.0);
+    let avail = (COL_TAGS - gaps - more_w).max(24.0);
+    let natural: Vec<f32> = tags.iter().take(show).map(|t| est_text_w(t) + 12.0).collect();
+    let sum: f32 = natural.iter().sum();
+    let scale = if sum > avail { avail / sum } else { 1.0 };
+    let mut out: Vec<El> = Vec::new();
+    for (i, t) in tags.iter().take(show).enumerate() {
+        out.push(tag_pill(t, natural[i] * scale));
+    }
+    if let Some(l) = more_label {
+        out.push(tag_pill(&l, more_w));
+    }
+    out
+}
+
+fn hsl_to_hex(h: f32, s: f32, l: f32) -> String {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = ((h % 360.0) + 360.0) % 360.0 / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    let to = |v: f32| ((v + m).clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", to(r1), to(g1), to(b1))
+}
+
+fn hue_of(text: &str) -> f32 {
+    let mut h: u32 = 0;
+    for u in text.encode_utf16() {
+        h = (h.wrapping_mul(31).wrapping_add(u as u32)) % 360;
+    }
+    h as f32
+}
+
+/// 原版 ToggleSwitch（40×22，白色圆钮 16×16）
+fn toggle_switch(on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let mut track = el()
+        .size(40.0, 22.0)
+        .radius(999.0)
+        .border(
+            1.0,
+            if on {
+                hex("#2f9e57").unwrap()
+            } else {
+                hex("#c5cad4").unwrap()
+            },
+        )
+        .cursor(rune::Cursor::Pointer)
+        .label(if on { "已启用，点击禁用" } else { "已禁用，点击启用" })
+        .on_press(press);
+    track = if on {
+        track.gradient(hex("#40b26a").unwrap(), hex("#2f9e57").unwrap())
+    } else {
+        track.fill(hex("#d7dbe3").unwrap())
+    };
+    track.child(
+        el()
+            .pin(Some(if on { 20.0 } else { 2.0 }), Some(2.0), None, None)
+            .size(16.0, 16.0)
+            .radius(999.0)
+            .fill(Color::WHITE)
+            .box_shadow(rune::Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: hex("#161d2b").unwrap().alpha(0.28),
+                inset: false,
+            }),
+    )
+}
+
+/// 34×34 列表封面（有图用缩略图，没图按原版用标题色相渐变 + 首字母）
+fn mod_cover(m: &crate::data::ModItem, s: &App, px: f32) -> El {
+    let img = s
+        .store
+        .lock()
+        .ok()
+        .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), px));
+    let hue = hue_of(&m.title);
+    let top = hex(&hsl_to_hex(hue, 0.38, 0.84)).unwrap();
+    let mid = hex(&hsl_to_hex(hue + 30.0, 0.30, 0.94)).unwrap();
+    let mut cover = el()
+        .w(34.0)
+        .h(34.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .gradient(top, mid);
+    if let Some(im) = img {
+        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+    } else {
+        cover = cover.center().child(
+            text(initial_of(&m.title))
+                .font(TextStyle::new(13.0, 700.0))
+                .color(hex("#16191b").unwrap().alpha(0.32)),
+        );
+    }
+    cover
+}
+
+/// 原版 `.pick-box` 复选框（14×14）
+fn pick_box(checked: bool, partial: bool) -> El {
+    if checked {
+        el()
+            .size(14.0, 14.0)
+            .radius(3.0)
+            .fill(accent())
+            .border(1.0, accent())
+            .center()
+            .child(icon(&CHECK, 10.0).color(Color::WHITE))
+    } else if partial {
+        el()
+            .size(14.0, 14.0)
+            .radius(3.0)
+            .fill(accent().alpha(0.14))
+            .border(1.0, accent())
+            .center()
+            .child(icon(&MINUS, 10.0).color(accent_text_c()))
+    } else {
+        el()
+            .size(14.0, 14.0)
+            .radius(3.0)
+            .fill(Color::WHITE)
+            .border(1.0, hex("#ccd2dc").unwrap())
+    }
+}
+
+/// 表格里的一格复选框（22 宽的选择列）
+fn pick_cell(
+    checked: bool,
+    partial: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    row()
+        .w(COL_PICK)
+        .h(24.0)
+        .center_y()
+        .justify_center()
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(pick_box(checked, partial))
+}
+
+/// 行内操作按钮（重命名 / 详情 / 删除，默认隐藏，悬停行才显形）
+fn row_icon_btn(
+    ic: &'static Icon,
+    title: &str,
+    danger: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let fg = if danger {
+        hex("#ac261c").unwrap()
+    } else {
+        faint_c()
+    };
+    let hover = if danger {
+        hex("#c4392c").unwrap().alpha(0.09)
+    } else {
+        hex("#c62f24").unwrap().alpha(0.08)
+    };
+    row()
+        .size(28.0, 28.0)
+        .center()
+        .radius(6.0)
+        .cursor(rune::Cursor::Pointer)
+        .label(title.to_owned())
+        .hover_fill(hover)
+        .on_press(press)
+        .child(icon(ic, 15.0).color(fg))
+}
+
+/// 合集行操作按钮（常显：展开 / 重命名 / 解散）
+fn group_icon_btn(
+    ic: &'static Icon,
+    title: &str,
+    danger: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let fg = if danger {
+        hex("#ac261c").unwrap()
+    } else {
+        faint_c()
+    };
+    let hover = if danger {
+        hex("#c4392c").unwrap().alpha(0.09)
+    } else {
+        hex("#16191f").unwrap().alpha(0.06)
+    };
+    row()
+        .size(26.0, 26.0)
+        .center()
+        .radius(6.0)
+        .cursor(rune::Cursor::Pointer)
+        .label(title.to_owned())
+        .hover_fill(hover)
+        .on_press(press)
+        .child(icon(ic, 14.0).color(fg))
+}
 
 fn head(s: &App, k: &Kit) -> El {
     let c = &k.c;
@@ -135,68 +431,104 @@ fn tool_button(
     label: &str,
     ic: &'static Icon,
     on: bool,
+    disabled: bool,
+    danger_on: bool,
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
-    let c = &k.c;
-    row()
+    let (fill, border, fg, icfg, hover) = if on && danger_on {
+        (
+            hex("#c4392c").unwrap().alpha(0.09),
+            hex("#c4392c").unwrap().alpha(0.28),
+            accent_text_c(),
+            accent_text_c(),
+            hex("#c4392c").unwrap().alpha(0.14),
+        )
+    } else if on {
+        (
+            hex("#c62f24").unwrap().alpha(0.08),
+            hex("#c62f24").unwrap().alpha(0.3),
+            accent_text_c(),
+            accent_text_c(),
+            hex("#c62f24").unwrap().alpha(0.12),
+        )
+    } else {
+        (
+            hex("#f7f8fa").unwrap(),
+            border_c(),
+            hex("#16191f").unwrap(),
+            faint_c(),
+            hex("#ebedf2").unwrap(),
+        )
+    };
+    let mut b = row()
         .h(28.0)
         .px(10.0)
         .gap(6.0)
         .center_y()
         .radius(8.0)
-        .fill(if on {
-            hex("#c62f24").unwrap().alpha(0.08)
-        } else {
-            hex("#f7f8fa").unwrap()
-        })
-        .border(
-            1.0,
-            if on {
-                hex("#c62f24").unwrap().alpha(0.3)
-            } else {
-                c.border_base
-            },
-        )
-        .hover_fill(hex("#ebedf2").unwrap())
-        .cursor(rune::Cursor::Pointer)
+        .fill(fill)
+        .border(1.0, border)
         .label(label.to_owned())
-        .on_press(press)
-        .child(icon(ic, 13.0).color(if on { c.text_accent } else { c.text_muted }))
+        .child(icon(ic, 13.0).color(icfg))
         .child(
             text(label.to_owned())
                 .font(TextStyle::new(12.5, 500.0))
-                .color(c.text_base),
-        )
+                .color(fg),
+        );
+    if disabled {
+        b = b.opacity(0.45);
+    } else {
+        b = b
+            .hover_fill(hover)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(press);
+    }
+    b
 }
 
 fn toolbar(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let selected = s.picked.len();
+    let enabled_count = s.mods.iter().filter(|m| !m.archived && m.enabled).count();
+    let disabled_count = s.mods.iter().filter(|m| !m.archived && !m.enabled).count();
     let view_btn = |idx: usize, ic: &'static Icon, label: &str| -> El {
         let active = s.view == idx;
-        row()
-            .size(28.0, 28.0)
-            .radius(7.0)
+        let mut b = row()
+            .size(28.0, 24.0)
+            .radius(6.0)
             .center()
-            .fill(if active { Color::WHITE } else { Color::TRANSPARENT })
-            .border(
-                1.0,
-                if active {
-                    hex("#c62f24").unwrap().alpha(0.3)
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .cursor(rune::Cursor::Pointer)
             .label(label.to_owned())
+            .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut App, _tx: &mut Tx| {
                 s.view = idx;
                 if idx != 1 {
                     s.order_editing = false;
                 }
             })
-            .child(icon(ic, 15.0).color(if active { c.text_accent } else { c.text_muted }))
+            .child(icon(ic, 15.0).color(if active {
+                accent_text_c()
+            } else {
+                faint_c()
+            }));
+        if active {
+            b = b
+                .fill(Color::WHITE)
+                .border(1.0, border_c())
+                .box_shadow(rune::Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: hex("#141821").unwrap().alpha(0.08),
+                    inset: false,
+                });
+        } else {
+            b = b.hover_fill(hex("#16191f").unwrap().alpha(0.06));
+        }
+        b
     };
+    let sort_labels = ["默认排序", "按名称", "按体积", "按安装时间", "按优先级"];
+    let sort_cur = *sort_labels.get(s.sort).unwrap_or(&"默认排序");
     row()
         .key("lib-toolbar")
         .w_full()
@@ -206,7 +538,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .mb(12.0)
         .child(
             TextInput::new(&s.query)
-                .placeholder("搜索标题、作者、标签、工坊 ID…")
+                .placeholder("搜索名称 / 作者 / 标签…")
                 .leading_icon(&SEARCH)
                 .width(Some(320.0))
                 .clear_button()
@@ -229,51 +561,120 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .build(k)
                 .key("filter"),
         )
+        .child(tool_button(k, "标签", &FILTER, false, false, false, |s: &mut App, _tx: &mut Tx| {
+            s.toast_info("标签筛选暂未接入，后续版本支持按标签筛选");
+        }))
         .child(
-            SegmentedControl::new(&["默认排序", "按名称", "按体积", "按优先级"], Some(s.sort))
-                .on_pick(|s: &mut App, i, _| {
-                    s.sort = i;
-                    if i != 3 {
-                        s.order_editing = false;
-                    }
-                    s.recompute();
+            row()
+                .key("sort")
+                .h(34.0)
+                .w(118.0)
+                .px(10.0)
+                .gap(6.0)
+                .center_y()
+                .justify_between()
+                .radius(8.0)
+                .fill(Color::WHITE)
+                .border(1.0, c.border_base)
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .label("排序方式")
+                .on_layout_tx(|s: &mut App, r: [f32; 4], _tx: &mut Tx| {
+                    s.sort_rect = r;
                 })
-                .fit()
-                .build(k)
-                .key("sort"),
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    let items: Vec<crate::MenuItem> = sort_labels
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| crate::MenuItem {
+                            label: (*l).to_owned(),
+                            icon: None,
+                            hint: if s.sort == i { "✓".to_owned() } else { String::new() },
+                            danger: false,
+                            disabled: false,
+                            divider: false,
+                            sub: Vec::new(),
+                            act: crate::MenuAct::SortPick(i),
+                        })
+                        .collect();
+                    let r = s.sort_rect;
+                    let (x, y) = if r[2] > 1.0 {
+                        (r[0], r[1] + r[3] + 4.0)
+                    } else {
+                        (420.0, 150.0)
+                    };
+                    s.menu = Some(crate::MenuState {
+                        x,
+                        y,
+                        items,
+                        sub: None,
+                    });
+                })
+                .child(
+                    text(sort_cur.to_owned())
+                        .font(TextStyle::new(13.0, 400.0))
+                        .color(text2_c()),
+                )
+                .child(icon(&ARROW_DOWN, 12.0).color(text2_c())),
         )
-        .child(tool_button(k, "加载顺序", &SWAP, s.order_editing, |s: &mut App, _tx: &mut Tx| {
-            if s.order_editing {
-                s.order_editing = false;
-            } else {
-                s.order_editing = true;
-                s.sort = 4;
-                s.view = 1;
-                s.recompute();
-                s.toast_info("上下箭头调整加载顺序，靠上的先加载");
-            }
-        }))
-        .child(tool_button(k, "检查更新", &UPDATE, selected > 0, |_s, _tx| {}))
-        .child(tool_button(k, "校验", &CHECK, selected > 0, |_s, _tx| {}))
-        .child(tool_button(k, "质检", &SHIELD, selected > 0, |_s, _tx| {}))
-        .child(tool_button(k, "新建合集", &PACKAGE, false, |s: &mut App, _tx: &mut Tx| {
-            s.open_new_group_prompt();
-        }))
-        .child(tool_button(k, "清单", &LISTS, false, |_s, _tx| {}))
-        .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, |_s, _tx| {}))
-        .child(tool_button(k, "删除选中", &TRASH, selected > 0, |s: &mut App, _tx: &mut Tx| {
-            if s.picked.is_empty() {
-                return;
-            }
-            let idxs = s.picked_indices();
-            let files: Vec<String> = idxs.iter().map(|&i| s.mods[i].key.clone()).collect();
-            s.open_delete_confirm(files, false);
-        }))
+        .child(tool_button(
+            k,
+            "加载顺序",
+            &SWAP,
+            s.order_editing,
+            false,
+            false,
+            |s: &mut App, _tx: &mut Tx| {
+                if s.order_editing {
+                    s.order_editing = false;
+                } else {
+                    s.order_editing = true;
+                    s.sort = 4;
+                    s.view = 1;
+                    s.recompute();
+                    s.toast_info("上下箭头调整加载顺序，靠上的先加载");
+                }
+            },
+        ))
+        .child(tool_button(k, "检查更新", &UPDATE, selected > 0, false, false, |_s, _tx| {}))
+        .child(tool_button(k, "校验", &CHECK, selected > 0, false, false, |_s, _tx| {}))
+        .child(tool_button(k, "质检", &SHIELD, selected > 0, false, false, |_s, _tx| {}))
+        .child(tool_button(
+            k,
+            "新建合集",
+            &PACKAGE,
+            false,
+            false,
+            false,
+            |s: &mut App, _tx: &mut Tx| {
+                s.open_new_group_prompt();
+            },
+        ))
+        .child(tool_button(k, "清单", &LISTS, false, false, false, |_s, _tx| {}))
+        .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, false, false, |_s, _tx| {}))
+        .child(tool_button(
+            k,
+            "删除选中",
+            &TRASH,
+            selected > 0,
+            selected == 0,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                if s.picked.is_empty() {
+                    return;
+                }
+                let idxs = s.picked_indices();
+                let files: Vec<String> = idxs.iter().map(|&i| s.mods[i].key.clone()).collect();
+                s.open_delete_confirm(files, false);
+            },
+        ))
         .child(tool_button(
             k,
             if selected > 0 { "启用选中" } else { "全部启用" },
             &CHECK,
             selected > 0,
+            selected == 0 && disabled_count == 0,
+            false,
             |s: &mut App, _tx: &mut Tx| {
                 if s.picked.is_empty() {
                     s.set_all_enabled(true);
@@ -287,6 +688,8 @@ fn toolbar(s: &App, k: &Kit) -> El {
             if selected > 0 { "禁用选中" } else { "全部禁用" },
             &X,
             selected > 0,
+            selected == 0 && enabled_count == 0,
+            false,
             |s: &mut App, _tx: &mut Tx| {
                 if s.picked.is_empty() {
                     s.set_all_enabled(false);
@@ -295,23 +698,53 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 }
             },
         ))
+        .child(row().w(0.0).grow(1.0))
         .child(
             row()
-                .w(0.0)
-                .grow(1.0),
-        )
-        .child(
-            row()
-                .h(34.0)
+                .h(32.0)
                 .px(3.0)
                 .gap(2.0)
                 .center_y()
                 .radius(9.0)
                 .fill(hex("#16191f").unwrap().alpha(0.045))
-                .border(1.0, c.border_base)
+                .border(1.0, border_c())
                 .child(view_btn(0, &GRID, "网格"))
                 .child(view_btn(1, &LIST, "列表")),
         )
+}
+
+/// 加载顺序编辑时的提示条（对应原版 `.sub-bar`）
+fn sub_bar(k: &Kit) -> El {
+    let c = &k.c;
+    row()
+        .key("sub-bar")
+        .w_full()
+        .px(9.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(8.0)
+        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .border(1.0, c.border_base)
+        .mb(10.0)
+        .child(icon(&ARROW_UP, 12.0).color(hex("#96631a").unwrap()))
+        .child(
+            text("调整加载顺序：靠上的先加载，已装进游戏的那批按这个顺序写进游戏 addonlist.txt")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(hex("#96631a").unwrap()),
+        )
+        .child(row().w(0.0).grow(1.0))
+        .child(button(
+            k,
+            "保存顺序",
+            Some(&CHECK),
+            BtnKind::Normal,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                s.sync_game_addons();
+                s.toast("已保存加载顺序");
+            },
+        ))
 }
 
 fn card(s: &App, idx: usize) -> El {
@@ -367,13 +800,9 @@ fn card(s: &App, idx: usize) -> El {
                 .center_y()
                 .justify_between()
                 .child(text(fmt_size(m.size)).font(k.ty.mono).color(c.text_faint))
-                .child(
-                    Switch::new(m.enabled)
-                        .label(m.title.clone())
-                        .hide_label()
-                        .on_toggle(move |s: &mut App| s.toggle(idx))
-                        .build(k),
-                ),
+                .child(toggle_switch(m.enabled, move |s: &mut App, _tx: &mut Tx| {
+                    s.toggle(idx)
+                })),
         );
     let mut card_el = col()
         .key(format!("card-{}", m.key))
@@ -429,56 +858,133 @@ fn list_row(s: &App, idx: usize) -> El {
     let k = &s.kit;
     let c = &k.c;
     let m = &s.mods[idx];
-    let selected = s.selected == Some(idx);
     let picked = s.is_picked(idx);
-    let img = s
-        .store
-        .lock()
-        .ok()
-        .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), 96.0));
-    let mut thumb = el()
-        .w(72.0)
-        .h(40.0)
-        .radius(6.0)
-        .clip_rounded(6.0)
-        .fill(c.layer_02);
-    if let Some(im) = img {
-        thumb = thumb.pixels_fit(im.pixels(), SurfaceFit::Fill);
+    let selected = s.selected == Some(idx);
+    let hovered = s.hover_row.as_deref() == Some(m.key.as_str());
+    let hk1 = m.key.clone();
+    let hk2 = m.key.clone();
+    let key_lower = m.key.replace('\\', "/").to_ascii_lowercase();
+    let in_group = m.group_id.is_some()
+        || s.groups.iter().any(|g| {
+            g.members
+                .iter()
+                .any(|mk| mk.replace('\\', "/").to_ascii_lowercase() == key_lower)
+        });
+
+    let cover = mod_cover(m, s, 68.0);
+
+    let faint = faint_c();
+    let dot = |has_prev: bool| -> Option<El> {
+        if has_prev {
+            Some(
+                text("·".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(hex("#6d7583").unwrap().alpha(0.55)),
+            )
+        } else {
+            None
+        }
+    };
+    let mut badges: Vec<El> = Vec::new();
+    if m.custom_title.is_some() {
+        badges.push(mini_tag("自定义", accent_text_c(), accent().alpha(0.08), accent().alpha(0.3)));
+    }
+    if m.versions > 1 {
+        badges.push(mini_tag(
+            "多版本",
+            text2_c(),
+            hex("#16191f").unwrap().alpha(0.028),
+            hex("#ccd2dc").unwrap(),
+        ));
+    }
+    if in_group {
+        badges.push(mini_tag("合集", accent(), accent().alpha(0.08), accent().alpha(0.3)));
+    }
+    if !m.valid {
+        badges.push(mini_tag(
+            "无法解析",
+            accent_text_c(),
+            hex("#c4392c").unwrap().alpha(0.09),
+            hex("#c4392c").unwrap().alpha(0.28),
+        ));
+    }
+    if m.is_workshop {
+        badges.push(mini_tag(
+            "创意工坊",
+            hex("#2b6ca6").unwrap(),
+            hex("#3478ba").unwrap().alpha(0.10),
+            hex("#3478ba").unwrap().alpha(0.28),
+        ));
     } else {
-        thumb = thumb.center().child(
-            text(initial_of(&m.title))
-                .font(TextStyle::new(16.0, 650.0))
-                .color(c.text_faint),
+        badges.push(mini_tag(
+            "本地导入",
+            text2_c(),
+            hex("#16191f").unwrap().alpha(0.028),
+            hex("#ccd2dc").unwrap(),
+        ));
+    }
+
+    let mut sub: Vec<El> = Vec::new();
+    if !m.author.is_empty() {
+        sub.push(icon(&AUTHOR, 10.0).color(faint));
+        sub.push(
+            text(m.author.clone())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(faint)
+                .truncate(),
         );
     }
-    let author = if m.author.is_empty() {
-        format!("#{}", m.workshop_id)
-    } else {
-        m.author.clone()
-    };
+    if let Some(ts) = m.published_at {
+        if let Some(d) = dot(!sub.is_empty()) {
+            sub.push(d);
+        }
+        sub.push(icon(&CLOCK, 10.0).color(faint));
+        sub.push(
+            text(crate::data::format_date(ts))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(faint),
+        );
+    }
+    if m.custom_title.is_some() && !m.orig_title.is_empty() {
+        if let Some(d) = dot(!sub.is_empty()) {
+            sub.push(d);
+        }
+        sub.push(
+            text(format!("原名 {}", m.orig_title))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(faint)
+                .truncate(),
+        );
+    }
+
+    let tags = tag_cells(&m.content_tags);
+
     let mut row_el = row()
         .key(format!("row-{}", m.key))
         .w_full()
         .h(LIST_ROW_H)
-        .fill(c.layer_01)
-        .radius(10.0)
-        .border(1.0, if selected || picked { c.bg_accent } else { c.border_base });
-    if picked {
-        row_el = row_el.box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 2.0,
-            color: hex("#c62f24").unwrap().alpha(0.22),
-            inset: false,
-        });
-    }
-    row_el
-        .hover_border(c.border_strong)
-        .px(10.0)
-        .gap(12.0)
+        .px(TABLE_PAD)
+        .gap(COL_GAP)
         .center_y()
+        .fill(if picked {
+            hex("#faeeed").unwrap()
+        } else {
+            Color::WHITE
+        })
+        .hover_fill(if picked {
+            hex("#faeeed").unwrap()
+        } else {
+            hex("#f7f8fa").unwrap()
+        })
+        .border_sides([0.0, 0.0, 1.0, 0.0], hex("#161b25").unwrap().alpha(0.07))
         .cursor(rune::Cursor::Pointer)
+        .on_hover_change(move |s: &mut App, inside: bool, _tx: &mut Tx| {
+            if inside {
+                s.hover_row = Some(hk1.clone());
+            } else if s.hover_row.as_deref() == Some(hk1.as_str()) {
+                s.hover_row = None;
+            }
+        })
         .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             s.open_row_menu(idx, p.x, p.y);
         })
@@ -489,41 +995,81 @@ fn list_row(s: &App, idx: usize) -> El {
             } else if !s.order_editing {
                 s.selected = Some(idx);
             }
-        })
-        .child(thumb)
+        });
+    if !m.valid {
+        row_el = row_el.box_shadow(rune::Shadow {
+            x: 3.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: hex("#c4392c").unwrap(),
+            inset: true,
+        });
+    }
+    let _ = &hk2;
+    let name_cell = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(9.0)
+        .center_y()
+        .child(cover)
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
+                .gap(1.0)
                 .child(
                     text(m.title.clone())
-                        .font(k.ty.ui_medium)
+                        .font(TextStyle::new(12.5, 600.0))
                         .color(c.text_base)
                         .truncate(),
                 )
+                .child(row().gap(4.0).center_y().min_w(0.0).children(sub)),
+        )
+        .child(row().gap(4.0).center_y().children(badges));
+
+    row_el
+        .child(pick_cell(picked, false, move |s: &mut App, _tx: &mut Tx| {
+            s.pick_toggle(idx)
+        }))
+        .child(name_cell)
+        .child(
+            text(fmt_size(m.size))
+                .w(COL_SIZE)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(text2_c()),
+        )
+        .child(row().w(COL_TAGS).gap(4.0).center_y().children(tags))
+        .child(
+            row()
+                .w(COL_STATE)
+                .gap(7.0)
+                .center_y()
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(author)
-                                .font(k.ty.caption())
-                                .color(c.text_muted)
-                                .truncate(),
-                        )
-                        .children(m.content_tags.iter().take(3).map(|t| chip(t, k))),
+                    text(if m.enabled { "已启用" } else { "已禁用" }.to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(if m.enabled {
+                            hex("#1d7a41").unwrap()
+                        } else {
+                            faint_c()
+                        }),
+                )
+                .child(
+                    toggle_switch(m.enabled, move |s: &mut App, _tx: &mut Tx| {
+                        s.toggle(idx)
+                    }),
                 ),
         )
         .child(if s.order_editing {
             row()
+                .w(COL_RANK_EDIT)
                 .gap(3.0)
                 .center_y()
                 .child(
                     text(format!("{}", idx + 1))
+                        .w(20.0)
                         .font(TextStyle::new(11.5, 600.0))
-                        .color(c.text_muted)
-                        .w(20.0),
+                        .color(text2_c()),
                 )
                 .child(rank_btn(&ARROW_UP, idx == 0, move |s: &mut App, _tx: &mut Tx| {
                     s.move_mod(idx, -1)
@@ -533,37 +1079,31 @@ fn list_row(s: &App, idx: usize) -> El {
                     idx + 1 >= s.mods.len(),
                     move |s: &mut App, _tx: &mut Tx| s.move_mod(idx, 1),
                 ))
-        } else if s.sort == 4 {
-            row().child(
+        } else {
+            row().w(COL_RANK).child(
                 text(format!("#{}", idx + 1))
-                    .font(k.ty.caption())
-                    .color(c.text_faint),
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(faint_c()),
             )
-        } else {
-            row()
         })
-        .child(text(fmt_size(m.size)).font(k.ty.mono).color(c.text_faint))
         .child(
-            Switch::new(m.enabled)
-                .label(m.title.clone())
-                .hide_label()
-                .on_toggle(move |s: &mut App| s.toggle(idx))
-                .build(k),
+            row()
+                .w(COL_ACT)
+                .gap(4.0)
+                .center_y()
+                .justify_end()
+                .opacity(if hovered || selected { 1.0 } else { 0.0 })
+                .child(row_icon_btn(&PENCIL, "重命名", false, move |s: &mut App, _tx: &mut Tx| {
+                    s.open_rename_mod(idx)
+                }))
+                .child(row_icon_btn(&INFO, "查看详情", false, move |s: &mut App, _tx: &mut Tx| {
+                    s.selected = Some(idx);
+                }))
+                .child(row_icon_btn(&TRASH, "删除", true, move |s: &mut App, _tx: &mut Tx| {
+                    let files = vec![s.mods[idx].key.clone()];
+                    s.open_delete_confirm(files, false);
+                })),
         )
-        .children(if picked {
-            Some(
-                el()
-                    .key("pick-mark")
-                    .pin(Some(6.0), Some(6.0), None, None)
-                    .size(18.0, 18.0)
-                    .radius(5.0)
-                    .fill(hex("#c62f24").unwrap())
-                    .center()
-                    .child(icon(&CHECK, 11.0).color(Color::WHITE)),
-            )
-        } else {
-            None
-        })
 }
 
 fn rank_btn(
@@ -699,11 +1239,9 @@ fn group_card(s: &App, gi: usize) -> El {
                                 ),
                         )
                         .child(
-                            Switch::new(all_on)
-                                .label(g.name.clone())
-                                .hide_label()
-                                .on_toggle(move |s: &mut App| s.set_group_enabled(gi, !all_on))
-                                .build(k),
+                            toggle_switch(all_on, move |s: &mut App, _tx: &mut Tx| {
+                                s.set_group_enabled(gi, !all_on)
+                            }),
                         ),
                 ),
         )
@@ -714,71 +1252,236 @@ fn group_row(s: &App, gi: usize) -> El {
     let c = &k.c;
     let g = &s.groups[gi];
     let members = group_member_indices(s, gi);
-    let all_on = !members.is_empty() && members.iter().all(|&i| s.mods[i].enabled);
+    let n = members.len();
+    let enabled_count = members.iter().filter(|&&i| s.mods[i].enabled).count();
+    let all_on = n > 0 && enabled_count == n;
     let expanded = s.expanded_groups.contains(&g.id);
-    let img = group_cover(s, &members);
-    let mut thumb = el()
-        .w(72.0)
-        .h(40.0)
-        .radius(6.0)
-        .clip_rounded(6.0)
-        .fill(c.layer_02);
-    if let Some(im) = img {
-        thumb = thumb.pixels_fit(im.pixels(), SurfaceFit::Fill);
-    } else {
-        thumb = thumb.center().child(icon(&PACKAGE, 18.0).color(c.text_faint));
+    let total_bytes: u64 = members.iter().map(|&i| s.mods[i].size).sum();
+    let ranks: Vec<usize> = members.iter().map(|&i| i + 1).collect();
+    let rank_text = match (ranks.iter().min(), ranks.iter().max()) {
+        (Some(a), Some(b)) if b > a => format!("#{}–{}", a, b),
+        (Some(a), _) => format!("#{}", a),
+        _ => "合集".to_owned(),
+    };
+    let first = ranks.iter().min().copied().unwrap_or(1);
+    let last = ranks.iter().max().copied().unwrap_or(1);
+    let gid1 = g.id.clone();
+    let gid2 = g.id.clone();
+    let gid3 = g.id.clone();
+    let gid4 = g.id.clone();
+    let name_for_switch = g.name.clone();
+    let member_keys: Vec<String> = members.iter().map(|&i| s.mods[i].key.clone()).collect();
+    let all_picked = n > 0 && member_keys.iter().all(|mk| s.picked.contains(mk));
+    let some_picked = member_keys.iter().any(|mk| s.picked.contains(mk));
+
+    let mut union: Vec<String> = Vec::new();
+    for &mi in &members {
+        for t in &s.mods[mi].content_tags {
+            if !union.contains(t) {
+                union.push(t.clone());
+            }
+        }
     }
-    let gid = g.id.clone();
-    row()
+    let tags = tag_cells(&union);
+
+    let (state_text, state_color) = if n == 0 {
+        ("空合集", faint_c())
+    } else if enabled_count == 0 {
+        ("已禁用", faint_c())
+    } else if all_on {
+        ("已启用", hex("#1d7a41").unwrap())
+    } else {
+        ("部分启用", hex("#96631a").unwrap())
+    };
+
+    let faint = faint_c();
+    let dot = |has_prev: bool| -> Option<El> {
+        if has_prev {
+            Some(
+                text("·".to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(hex("#6d7583").unwrap().alpha(0.55)),
+            )
+        } else {
+            None
+        }
+    };
+    let mut sub: Vec<El> = vec![text(format!("{n} 个文件"))
+        .font(TextStyle::new(10.5, 400.0))
+        .color(faint)];
+    if total_bytes > 0 {
+        if let Some(d) = dot(true) {
+            sub.push(d);
+        }
+        sub.push(
+            text(fmt_size(total_bytes))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(faint),
+        );
+    }
+    if g.source == "workshop" {
+        if let Some(d) = dot(true) {
+            sub.push(d);
+        }
+        sub.push(
+            text("工坊合集".to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(faint),
+        );
+    }
+
+    let mut row_el = row()
         .key(format!("group-row-{}", g.id))
         .w_full()
         .h(LIST_ROW_H)
-        .fill(c.layer_01)
-        .radius(10.0)
-        .border(1.0, hex("#c62f24").unwrap().alpha(0.35))
-        .hover_border(hex("#c62f24").unwrap().alpha(0.6))
-        .px(10.0)
-        .gap(12.0)
+        .px(TABLE_PAD)
+        .gap(COL_GAP)
         .center_y()
+        .fill(hex("#f7f8fa").unwrap())
+        .hover_fill(hex("#eff1f4").unwrap())
+        .border_sides([0.0, 0.0, 1.0, 0.0], hex("#161b25").unwrap().alpha(0.07))
         .cursor(rune::Cursor::Pointer)
         .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             s.open_group_menu(gi, p.x, p.y);
         })
-        .on_press(move |s: &mut App, _tx: &mut Tx| s.toggle_group_expand(&gid))
-        .child(thumb)
+        .on_press(move |s: &mut App, _tx: &mut Tx| s.toggle_group_expand(&gid1));
+    row_el
+        .child(pick_cell(all_picked, some_picked && !all_picked, move |s: &mut App, _tx: &mut Tx| {
+            s.toggle_group_picked(gi)
+        }))
         .child(
-            col()
+            row()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(2.0)
+                .gap(9.0)
+                .center_y()
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon(&PACKAGE, 13.0).color(hex("#ac261c").unwrap()))
-                        .child(
-                            text(g.name.clone())
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base)
-                                .truncate(),
-                        ),
+                    el()
+                        .w(34.0)
+                        .h(34.0)
+                        .radius(6.0)
+                        .fill(accent().alpha(0.08))
+                        .border(1.0, accent().alpha(0.3))
+                        .center()
+                        .child(icon(&PACKAGE, 16.0).color(accent())),
                 )
                 .child(
-                    text(format!("合集 · {} 个 MOD", members.len()))
-                        .font(k.ty.caption())
-                        .color(c.text_muted),
-                ),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(g.name.clone())
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(row().gap(4.0).center_y().min_w(0.0).children(sub)),
+                )
+                .child(mini_tag("合集", accent(), accent().alpha(0.08), accent().alpha(0.3))),
         )
         .child(
-            icon(if expanded { &ARROW_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(c.text_faint),
+            text(fmt_size(total_bytes))
+                .w(COL_SIZE)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(text2_c()),
         )
+        .child(row().w(COL_TAGS).gap(4.0).center_y().children(tags))
         .child(
-            Switch::new(all_on)
-                .label(g.name.clone())
-                .hide_label()
-                .on_toggle(move |s: &mut App| s.set_group_enabled(gi, !all_on))
-                .build(k),
+            row()
+                .w(COL_STATE)
+                .gap(7.0)
+                .center_y()
+                .child(
+                    text(state_text.to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(state_color),
+                )
+                .child(toggle_switch(all_on, move |s: &mut App, _tx: &mut Tx| {
+                    s.set_group_enabled(gi, !all_on)
+                })),
         )
+        .child(if s.order_editing {
+            row()
+                .w(COL_RANK_EDIT)
+                .gap(3.0)
+                .center_y()
+                .child(
+                    text(rank_text.clone())
+                        .min_w(20.0)
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(text2_c()),
+                )
+                .child(rank_btn(&ARROW_UP, first <= 1, move |s: &mut App, _tx: &mut Tx| {
+                    s.move_group(gi, -1)
+                }))
+                .child(rank_btn(
+                    &ARROW_DOWN,
+                    last >= s.mods.len(),
+                    move |s: &mut App, _tx: &mut Tx| s.move_group(gi, 1),
+                ))
+        } else {
+            row().w(COL_RANK).child(
+                text(rank_text.clone())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(faint_c()),
+            )
+        })
+        .child(
+            row()
+                .w(COL_ACT)
+                .gap(4.0)
+                .center_y()
+                .justify_end()
+                .child(group_icon_btn(
+                    if expanded { &ARROW_DOWN } else { &CHEVRON_RIGHT },
+                    if expanded { "收起成员" } else { "展开成员" },
+                    false,
+                    move |s: &mut App, _tx: &mut Tx| s.toggle_group_expand(&gid2),
+                ))
+                .child(group_icon_btn(&PENCIL, "重命名合集", false, move |s: &mut App, _tx: &mut Tx| {
+                    s.open_rename_group_prompt(&gid3)
+                }))
+                .child(group_icon_btn(&TRASH, "解散合集", true, move |s: &mut App, _tx: &mut Tx| {
+                    s.open_disband_confirm(&gid4)
+                })),
+        )
+}
+
+fn list_head(s: &App, k: &Kit) -> El {
+    let _ = k;
+    let mut keys: Vec<&str> = Vec::new();
+    for b in &s.shown {
+        if let crate::Block::Mod(i) = b {
+            keys.push(s.mods[*i].key.as_str());
+        }
+    }
+    let all_picked =
+        !keys.is_empty() && keys.iter().all(|k2| s.picked.iter().any(|p| p == k2));
+    let some_picked = keys.iter().any(|k2| s.picked.iter().any(|p| p == k2));
+    let hdr = |label: &str| -> El {
+        text(label.to_owned())
+            .font(TextStyle::new(10.5, 500.0).tracking(0.6))
+            .color(faint_c())
+    };
+    let rank_w = if s.order_editing { COL_RANK_EDIT } else { COL_RANK };
+    row()
+        .w_full()
+        .h(32.0)
+        .px(TABLE_PAD)
+        .gap(COL_GAP)
+        .center_y()
+        .fill(hex("#f7f8fa").unwrap())
+        .border_sides([0.0, 0.0, 1.0, 0.0], border_c())
+        .child(pick_cell(all_picked, some_picked && !all_picked, |s: &mut App, _tx: &mut Tx| {
+            s.toggle_all_picked()
+        }))
+        .child(el().grow(1.0).min_w(0.0).child(hdr("MOD 名称")))
+        .child(el().w(COL_SIZE).child(hdr("体积")))
+        .child(el().w(COL_TAGS).child(hdr("标签")))
+        .child(el().w(COL_STATE).child(hdr("状态")))
+        .child(el().w(rank_w).child(hdr("加载顺序")))
+        .child(el().w(COL_ACT))
 }
 
 fn content(s: &App, k: &Kit) -> El {
@@ -831,24 +1534,48 @@ fn content(s: &App, k: &Kit) -> El {
                 ),
         )
     } else {
-        scroll.child(
-            col()
-                .key("rows")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    s.shown.len(),
-                    LIST_PITCH,
-                    |s: &App, i| match s.shown[i] {
-                        crate::Block::Mod(mi) => Cow::Borrowed(s.mods[mi].key.as_str()),
-                        crate::Block::Group(gi) => Cow::Owned(format!("grp-{}", s.groups[gi].id)),
-                    },
-                    |s: &App, i| match s.shown[i] {
-                        crate::Block::Mod(mi) => list_row(s, mi),
-                        crate::Block::Group(gi) => group_row(s, gi),
-                    },
-                ),
-        )
+        col()
+            .key("table")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .fill(Color::WHITE)
+            .border(1.0, border_c())
+            .radius(11.0)
+            .clip_rounded(11.0)
+            .child(list_head(s, k))
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                s.shown.len(),
+                                LIST_PITCH,
+                                |s: &App, i| match s.shown[i] {
+                                    crate::Block::Mod(mi) => {
+                                        Cow::Borrowed(s.mods[mi].key.as_str())
+                                    }
+                                    crate::Block::Group(gi) => {
+                                        Cow::Owned(format!("grp-{}", s.groups[gi].id))
+                                    }
+                                },
+                                |s: &App, i| match s.shown[i] {
+                                    crate::Block::Mod(mi) => list_row(s, mi),
+                                    crate::Block::Group(gi) => group_row(s, gi),
+                                },
+                            ),
+                    ),
+            )
     }
 }
 
@@ -963,7 +1690,6 @@ fn detail(s: &App, idx: usize, k: &Kit) -> El {
 }
 
 pub fn library_view(s: &App, k: &Kit) -> El {
-    let c = &k.c;
     col()
         .key("library-view")
         .w_full()
@@ -976,6 +1702,11 @@ pub fn library_view(s: &App, k: &Kit) -> El {
         .pb(26.0)
         .child(head(s, k))
         .child(toolbar(s, k))
+        .children(if s.order_editing {
+            Some(sub_bar(k))
+        } else {
+            None
+        })
         .child(
             row()
                 .key("body")

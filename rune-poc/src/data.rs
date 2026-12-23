@@ -64,6 +64,8 @@ pub struct ModItem {
     pub key: String,
     pub title: String,
     pub custom_title: Option<String>,
+    /// 用户改名之前的原始标题（工坊标题 / 包内标题；纯数字或等于工坊 id 时为空）
+    pub orig_title: String,
     pub author: String,
     pub size: u64,
     pub enabled: bool,
@@ -379,6 +381,17 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             .or_else(|| non_empty(Some(e.title.as_str())))
             .unwrap_or(&key)
             .to_owned();
+        let orig_title = [e.workshop_title.as_deref(), Some(e.title.as_str())]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|t| {
+                !t.is_empty()
+                    && !t.chars().all(|ch| ch.is_ascii_digit())
+                    && (wid.is_empty() || *t != wid)
+            })
+            .unwrap_or("")
+            .to_owned();
         let cover = if e.has_image && !wid.is_empty() {
             let file = non_empty(rec.cover_name.as_deref())
                 .map(str::to_owned)
@@ -408,6 +421,7 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             key,
             title,
             custom_title: non_empty(e.custom_title.as_deref()).map(str::to_owned),
+            orig_title,
             author: non_empty(e.author.as_deref()).unwrap_or("").to_owned(),
             size: e.size_bytes,
             enabled: is_enabled,
@@ -796,20 +810,64 @@ pub fn format_relative(ms: Option<u64>) -> String {
 
 /// `YYYY-MM-DD HH:MM`（本地时间）
 pub fn format_date(ms: u64) -> String {
-    // 不引 chrono：直接用 Win32 的 FileTime → SystemTime → 本地时间
+    // 不引 chrono：毫秒 → UTC 的 SYSTEMTIME，再交给 Win32 换算成本地时间
     let secs = (ms / 1000) as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    let _ = y;
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        y,
-        m,
-        d,
-        rem / 3600,
-        (rem % 3600) / 60
-    )
+    let (hour, minute) = (rem / 3600, (rem % 3600) / 60);
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SystemTimeToTzSpecificLocalTime(
+                tz: *const core::ffi::c_void,
+                utc: *const SystemTime,
+                local: *mut SystemTime,
+            ) -> i32;
+        }
+        let utc = SystemTime {
+            year: y as u16,
+            month: m as u16,
+            day_of_week: 0,
+            day: d as u16,
+            hour: hour as u16,
+            minute: minute as u16,
+            second: (rem % 60) as u16,
+            ms: (ms % 1000) as u16,
+        };
+        let mut local = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            ms: 0,
+        };
+        if unsafe {
+            SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc, &mut local)
+        } != 0
+        {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}",
+                local.year, local.month, local.day, local.hour, local.minute
+            );
+        }
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", y, m, d, hour, minute)
 }
 
 /// 由 Unix 天数换算公历日期（Howard Hinnant 算法）

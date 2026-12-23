@@ -46,8 +46,8 @@ const MOD_ROOT: &str = r"D://mod";
 const CELL_W: f32 = 272.0;
 const CELL_H: f32 = 268.0;
 const COVER_H: f32 = 150.0;
-const LIST_PITCH: f32 = 62.0;
-const LIST_ROW_H: f32 = 56.0;
+const LIST_PITCH: f32 = 53.0;
+const LIST_ROW_H: f32 = 53.0;
 
 const TITLEBAR_H: f32 = 48.0;
 
@@ -71,6 +71,7 @@ struct ConfirmBox {
 
 enum ConfirmAction {
     DeleteMods { files: Vec<String>, permanent: bool },
+    DisbandGroup { id: String },
 }
 
 /// 右键菜单项（对应原版 `ContextMenu.vue` / `ContextMenuItem`）
@@ -97,6 +98,7 @@ enum MenuAct {
     GroupToggle(String),
     GroupRename(String),
     GroupDelete(String),
+    SortPick(usize),
 }
 
 /// 文本输入弹窗（对应原版 `PromptDialog.vue` / `usePrompt.promptText`）
@@ -169,6 +171,10 @@ struct App {
     /// 当前窗口逻辑尺寸（右键菜单贴边回收用）
     win_w: f32,
     win_h: f32,
+    /// 当前鼠标悬停的列表行 key（行内操作按钮悬停才显形，对齐原版）
+    hover_row: Option<String>,
+    /// 排序下拉按钮在窗口里的位置（点开下拉菜单时定位用）
+    sort_rect: [f32; 4],
     // ---- 扫描 ----
     scanning: bool,
     /// 启动时的自动扫描（不弹「扫描完成」提示）
@@ -1530,6 +1536,7 @@ impl App {
         };
         match box_.action {
             ConfirmAction::DeleteMods { files, permanent } => self.delete_mods(files, permanent),
+            ConfirmAction::DisbandGroup { id } => self.delete_group(&id),
         }
     }
 
@@ -1751,7 +1758,54 @@ impl App {
             MenuAct::DeleteForever(files) => self.open_delete_confirm(files, true),
             MenuAct::GroupToggle(id) => self.toggle_group_expand(&id),
             MenuAct::GroupRename(id) => self.open_rename_group_prompt(&id),
-            MenuAct::GroupDelete(id) => self.delete_group(&id),
+            MenuAct::GroupDelete(id) => self.open_disband_confirm(&id),
+            MenuAct::SortPick(i) => {
+                self.sort = i;
+                if i != 4 {
+                    self.order_editing = false;
+                }
+                self.recompute();
+            }
+        }
+    }
+
+    /// 解散合集前的确认框（对应原版 `onDeleteGroup` 的 ask 文案）
+    fn open_disband_confirm(&mut self, id: &str) {
+        let Some(g) = self.groups.iter().find(|g| g.id == id) else {
+            return;
+        };
+        let name = g.name.clone();
+        let count = g.members.len();
+        self.confirm = Some(ConfirmBox {
+            title: format!("解散合集「{name}」？"),
+            message: format!("{count} 个文件会恢复成独立的 MOD。"),
+            detail: "只是取消「它们是一套」的记录，库里的 vpk 文件一个都不会动。".to_owned(),
+            confirm_text: "解散".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: true,
+            action: ConfirmAction::DisbandGroup { id: id.to_owned() },
+        });
+    }
+
+    /// 表头全选框：全选 / 取消全选当前列表里的 MOD
+    fn toggle_all_picked(&mut self) {
+        let all_keys: Vec<String> = self
+            .shown
+            .iter()
+            .filter_map(|b| match b {
+                Block::Mod(i) => Some(self.mods[*i].key.clone()),
+                Block::Group(_) => None,
+            })
+            .collect();
+        let all_picked = !all_keys.is_empty() && all_keys.iter().all(|k| self.picked.contains(k));
+        if all_picked {
+            self.picked.clear();
+        } else {
+            for k in all_keys {
+                if !self.picked.contains(&k) {
+                    self.picked.push(k);
+                }
+            }
         }
     }
 
@@ -1996,6 +2050,118 @@ impl App {
         self.recompute();
     }
 
+    /// 勾选 / 取消勾选合集里的全部成员
+    fn toggle_group_picked(&mut self, gi: usize) {
+        let Some(g) = self.groups.get(gi) else { return };
+        let keys: Vec<String> = g
+            .members
+            .iter()
+            .filter_map(|mk| {
+                let k = mk.replace('\\', "/").to_ascii_lowercase();
+                self.mods
+                    .iter()
+                    .find(|m| m.key.replace('\\', "/").to_ascii_lowercase() == k)
+                    .map(|m| m.key.clone())
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let all = keys.iter().all(|k| self.picked.contains(k));
+        if all {
+            self.picked.retain(|p| !keys.contains(p));
+        } else {
+            for k in keys {
+                if !self.picked.contains(&k) {
+                    self.picked.push(k);
+                }
+            }
+        }
+    }
+
+    /// 加载顺序编辑：把整个合集（连同成员）上移 / 下移一块
+    fn move_group(&mut self, gi: usize, delta: i32) {
+        if !self.order_editing {
+            return;
+        }
+        if !self.query.text.trim().is_empty() || self.filter != 0 {
+            self.toast_info("搜索或筛选时不能调整顺序，清掉筛选再试");
+            return;
+        }
+        if gi >= self.groups.len() {
+            return;
+        }
+        fn norm(s: &str) -> String {
+            s.replace('\\', "/").to_ascii_lowercase()
+        }
+        let member_keys: Vec<String> = self.groups[gi].members.iter().map(|m| norm(m)).collect();
+        let positions: Vec<usize> = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| member_keys.contains(&norm(&m.key)))
+            .map(|(i, _)| i)
+            .collect();
+        if positions.is_empty() {
+            return;
+        }
+        let first = positions[0];
+        let last = *positions.last().unwrap();
+        let group_of_mod = |s: &Self, key: &str| -> Option<usize> {
+            let k = norm(key);
+            s.groups
+                .iter()
+                .position(|gg| gg.members.iter().any(|mk| norm(mk) == k))
+        };
+        let insert_at: usize;
+        if delta < 0 {
+            if first == 0 {
+                return;
+            }
+            let mut start = first - 1;
+            if let Some(other) = group_of_mod(self, &self.mods[start].key) {
+                while start > 0 && group_of_mod(self, &self.mods[start - 1].key) == Some(other) {
+                    start -= 1;
+                }
+            }
+            insert_at = start;
+        } else {
+            if last + 1 >= self.mods.len() {
+                return;
+            }
+            let mut end = last + 1;
+            if let Some(other) = group_of_mod(self, &self.mods[end].key) {
+                while end + 1 < self.mods.len()
+                    && group_of_mod(self, &self.mods[end + 1].key) == Some(other)
+                {
+                    end += 1;
+                }
+            }
+            insert_at = end + 1 - positions.len();
+        }
+        let mut extracted: Vec<ModItem> = Vec::with_capacity(positions.len());
+        let mut rest: Vec<ModItem> = Vec::with_capacity(self.mods.len());
+        let mut pos_iter = positions.iter().peekable();
+        for (i, m) in self.mods.drain(..).enumerate() {
+            if pos_iter.peek() == Some(&&i) {
+                pos_iter.next();
+                extracted.push(m);
+            } else {
+                rest.push(m);
+            }
+        }
+        let at = insert_at.min(rest.len());
+        rest.splice(at..at, extracted);
+        self.mods = rest;
+        self.selected = None;
+        self.recompute();
+        let root = self.active_lib_root();
+        let keys: Vec<String> = self.mods.iter().map(|m| m.key.clone()).collect();
+        if let Err(e) = data::save_order(&root, &keys) {
+            self.toast_err(format!("保存加载顺序失败：{e}"));
+        }
+    }
+
     /// 合集整体启用 / 禁用（写回 state.json）
     fn set_group_enabled(&mut self, gi: usize, on: bool) {
         let Some(g) = self.groups.get(gi) else { return };
@@ -2157,6 +2323,8 @@ fn init() -> App {
         menu: None,
         win_w: 1320.0,
         win_h: 860.0,
+        hover_row: None,
+        sort_rect: [0.0; 4],
         scanning: false,
         auto_scan_done: false,
         scan_quiet: false,
@@ -2606,6 +2774,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                                 key: key_str,
                                 title,
                                 custom_title: None,
+                                orig_title: String::new(),
                                 author: String::new(),
                                 size,
                                 enabled: false,
