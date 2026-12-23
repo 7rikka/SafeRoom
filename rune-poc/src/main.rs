@@ -56,6 +56,21 @@ struct Toast {
     until: Instant,
 }
 
+/// 通用确认弹窗（对应原版 `ConfirmDialog` / `useConfirm.ask`）
+struct ConfirmBox {
+    title: String,
+    message: String,
+    detail: String,
+    confirm_text: String,
+    cancel_text: String,
+    danger: bool,
+    action: ConfirmAction,
+}
+
+enum ConfirmAction {
+    DeleteMods { files: Vec<String>, permanent: bool },
+}
+
 struct App {
     kit: Kit,
     mods: Vec<ModItem>,
@@ -77,6 +92,7 @@ struct App {
     /// 原始 settings.json：写回时只改我们动过的键，未知字段原样保留
     settings_raw: serde_json::Value,
     toast: Option<Toast>,
+    confirm: Option<ConfirmBox>,
     // ---- 扫描 ----
     scanning: bool,
     scan_slot: Arc<Mutex<Option<Result<scan::ScanOutcome, String>>>>,
@@ -1164,6 +1180,132 @@ impl App {
         }
         self.recompute();
     }
+
+    /// 弹出删除确认框（对应原版 `deleteFiles` 的两档文案）
+    fn open_delete_confirm(&mut self, files: Vec<String>, permanent: bool) {
+        let n = files.len();
+        if n == 0 {
+            return;
+        }
+        self.confirm = Some(if permanent {
+            ConfirmBox {
+                title: format!("彻底删除选中的 {n} 个 MOD？"),
+                message: "文件会被直接删除，不进系统回收站。".to_owned(),
+                detail: "删掉就找不回来了。只是想清理列表的话，改用「移入回收站」。".to_owned(),
+                confirm_text: format!("彻底删除 {n} 个"),
+                cancel_text: "取消".to_owned(),
+                danger: true,
+                action: ConfirmAction::DeleteMods { files, permanent: true },
+            }
+        } else {
+            ConfirmBox {
+                title: format!("删除选中的 {n} 个 MOD？"),
+                message: "文件移入系统回收站（可找回），同时取消启用；清单不动、合集只摘成员。"
+                    .to_owned(),
+                detail: "库里的 MOD 文件可能有好几个 GB，删完记得清空回收站才真正腾出空间。"
+                    .to_owned(),
+                confirm_text: "移入回收站".to_owned(),
+                cancel_text: "取消".to_owned(),
+                danger: true,
+                action: ConfirmAction::DeleteMods { files, permanent: false },
+            }
+        });
+    }
+
+    fn confirm_ok(&mut self) {
+        let Some(box_) = self.confirm.take() else {
+            return;
+        };
+        match box_.action {
+            ConfirmAction::DeleteMods { files, permanent } => self.delete_mods(files, permanent),
+        }
+    }
+
+    fn confirm_cancel(&mut self) {
+        self.confirm = None;
+    }
+
+    /// 库内相对路径解析（拒绝绝对路径与 `..` 之类的越界段）
+    fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+        let mut out = root.to_path_buf();
+        for seg in rel.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+                return None;
+            }
+            out.push(seg);
+        }
+        Some(out)
+    }
+
+    /// 删除若干 MOD（`permanent` 为真直接删文件，否则移入回收站），完成后重新扫描库
+    fn delete_mods(&mut self, files: Vec<String>, permanent: bool) {
+        let root = self.active_lib_root();
+        let mut deleted: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for file in &files {
+            let Some(path) = Self::resolve_inside(&root, file) else {
+                failed.push(format!("{file}：路径不合法"));
+                continue;
+            };
+            if !path.exists() {
+                failed.push(format!("{file}：文件不存在"));
+                continue;
+            }
+            let outcome = if permanent {
+                std::fs::remove_file(&path).map_err(|e| e.to_string())
+            } else {
+                data::move_to_trash(&path)
+            };
+            match outcome {
+                Ok(()) => deleted.push(file.clone()),
+                Err(err) => failed.push(format!(
+                    "{file}：{err}{}",
+                    if permanent {
+                        ""
+                    } else {
+                        "（可以改用「彻底删除」再试）"
+                    }
+                )),
+            }
+        }
+        if !deleted.is_empty() {
+            if let Err(e) = data::forget_enabled_state(&root, &deleted) {
+                eprintln!("清理启停状态失败：{e}");
+            }
+            // 重新扫一遍库：清掉已删文件的缓存、顺序表与启停记录
+            let _ = scan::scan(&root);
+            let keep: Vec<String> = self
+                .picked
+                .iter()
+                .filter(|k| !deleted.contains(*k))
+                .cloned()
+                .collect();
+            self.selected = None;
+            self.reload_library();
+            self.picked = keep;
+        }
+        if failed.is_empty() {
+            if permanent {
+                self.toast(format!("已彻底删除 {} 个 MOD", deleted.len()));
+            } else {
+                self.toast(format!("已把 {} 个 MOD 移入回收站", deleted.len()));
+            }
+        } else {
+            let first = &failed[0];
+            let more = if failed.len() > 1 { " …" } else { "" };
+            self.toast_err(format!(
+                "{} 个没删掉（{}{}）{}",
+                failed.len(),
+                first,
+                more,
+                if permanent {
+                    ""
+                } else {
+                    "，可在文件被占用时改用「彻底删除」"
+                }
+            ));
+        }
+    }
 }
 
 /// 在当前库里找第一个 .vpk：先看库根目录，再看一级子目录（MOD 目录）
@@ -1241,6 +1383,7 @@ fn init() -> App {
         settings,
         settings_raw,
         toast: None,
+        confirm: None,
         scanning: false,
         scan_slot: Arc::new(Mutex::new(None)),
         dlg_rename: None,
@@ -1947,6 +2090,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(ov) = views::dialogs::overlay(s, k) {
         root = root.child(ov);
+    }
+    if let Some(cf) = views::dialogs::confirm_dialog(s, k) {
+        root = root.child(cf);
     }
     if let Some(host) = views::dialogs::toast_host(s, k) {
         root = root.child(host);

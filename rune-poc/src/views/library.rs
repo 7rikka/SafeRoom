@@ -237,7 +237,14 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .child(tool_button(k, "新建合集", &PACKAGE, false, |_s, _tx| {}))
         .child(tool_button(k, "清单", &LISTS, false, |_s, _tx| {}))
         .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, |_s, _tx| {}))
-        .child(tool_button(k, "删除选中", &TRASH, selected > 0, |_s, _tx| {}))
+        .child(tool_button(k, "删除选中", &TRASH, selected > 0, |s: &mut App, _tx: &mut Tx| {
+            if s.picked.is_empty() {
+                return;
+            }
+            let idxs = s.picked_indices();
+            let files: Vec<String> = idxs.iter().map(|&i| s.mods[i].key.clone()).collect();
+            s.open_delete_confirm(files, false);
+        }))
         .child(tool_button(
             k,
             if selected > 0 { "启用选中" } else { "全部启用" },

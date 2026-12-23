@@ -1,7 +1,7 @@
 //! 全局浮层：Toast 提示、重命名库输入框、新建 MOD 库对话框（对应原版
 //! `ToastHost.vue` / `CreateLibraryDialog.vue` 以及首页的库改名）。
 
-use rune::{El, Shadow, TextStyle, Tx, col, el, hex, icon, row, text};
+use rune::{Color, El, Shadow, TextStyle, Tx, col, el, hex, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{ALERT, CHECK, FOLDER, INFO, PLUS, X};
@@ -314,6 +314,88 @@ fn new_library_dialog(s: &App, k: &Kit) -> El {
                 )),
         );
     scrim(panel)
+}
+
+/// 通用确认弹窗（对应 `ConfirmDialog.vue` / `useConfirm.ask`）
+pub fn confirm_dialog(s: &App, k: &Kit) -> Option<El> {
+    let c = &k.c;
+    let cb = s.confirm.as_ref()?;
+    let mut panel = dialog_panel(k)
+        .key("confirm-dialog")
+        .w(420.0)
+        .px(20.0)
+        .pt(18.0)
+        .pb(16.0)
+        .modal::<App>(true, |s: &mut App| s.confirm_cancel())
+        .child(
+            text(cb.title.clone())
+                .font(TextStyle::new(14.5, 600.0))
+                .color(c.text_base)
+                .wrap(),
+        );
+    if !cb.message.is_empty() {
+        panel = panel.child(
+            text(cb.message.clone())
+                .font(TextStyle::new(12.5, 400.0))
+                .color(c.text_muted)
+                .wrap()
+                .mt(8.0),
+        );
+    }
+    if !cb.detail.is_empty() {
+        panel = panel.child(
+            text(cb.detail.clone())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint)
+                .wrap()
+                .mt(8.0),
+        );
+    }
+    let cancel = button(
+        k,
+        &cb.cancel_text,
+        None,
+        BtnKind::Normal,
+        true,
+        |s: &mut App, _tx: &mut Tx| s.confirm_cancel(),
+    );
+    let confirm = if cb.danger {
+        row()
+            .h(28.0)
+            .px(12.0)
+            .radius(8.0)
+            .fill(hex("#c4392c").unwrap())
+            .border(1.0, hex("#a52d22").unwrap())
+            .hover_fill(hex("#ac261c").unwrap())
+            .cursor(rune::Cursor::Pointer)
+            .label(cb.confirm_text.clone())
+            .on_press(|s: &mut App, _tx: &mut Tx| s.confirm_ok())
+            .child(
+                text(cb.confirm_text.clone())
+                    .font(TextStyle::new(12.0, 550.0))
+                    .color(Color::WHITE),
+            )
+    } else {
+        button(
+            k,
+            &cb.confirm_text,
+            None,
+            BtnKind::Primary,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.confirm_ok(),
+        )
+    };
+    panel = panel.child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_end()
+            .gap(8.0)
+            .mt(16.0)
+            .child(cancel)
+            .child(confirm),
+    );
+    Some(scrim(panel))
 }
 
 /// 右下角提示条（对应 `ToastHost.vue`）

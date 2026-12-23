@@ -125,6 +125,78 @@ pub fn update_enabled_state(lib_root: &Path, updates: &[(String, bool)]) -> Resu
     std::fs::rename(&tmp, &path).map_err(|e| format!("替换 state.json 失败：{e}"))
 }
 
+/// 把文件移入系统回收站（Windows 走 `SHFileOperationW` + `FOF_ALLOWUNDO`，其它平台直接删除）
+#[cfg(windows)]
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    struct ShFileOpStructW {
+        hwnd: *mut core::ffi::c_void,
+        w_func: u32,
+        p_from: *const u16,
+        p_to: *mut u16,
+        f_flags: u16,
+        f_any_operations_aborted: i32,
+        h_name_mappings: *mut core::ffi::c_void,
+        lpsz_progress_title: *const u16,
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHFileOperationW(op: *mut ShFileOpStructW) -> i32;
+    }
+    const FO_DELETE: u32 = 3;
+    const FOF_ALLOWUNDO: u16 = 0x40;
+    const FOF_NOCONFIRMATION: u16 = 0x10;
+    const FOF_SILENT: u16 = 0x4;
+    const FOF_NOERRORUI: u16 = 0x400;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    wide.push(0);
+    let mut op = ShFileOpStructW {
+        hwnd: std::ptr::null_mut(),
+        w_func: FO_DELETE,
+        p_from: wide.as_ptr(),
+        p_to: std::ptr::null_mut(),
+        f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+        f_any_operations_aborted: 0,
+        h_name_mappings: std::ptr::null_mut(),
+        lpsz_progress_title: std::ptr::null(),
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc == 0 && op.f_any_operations_aborted == 0 {
+        Ok(())
+    } else {
+        Err(format!("系统回收站操作失败（代码 {rc}）"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn move_to_trash(path: &Path) -> Result<(), String> {
+    std::fs::remove_file(path).map_err(|e| e.to_string())
+}
+
+/// 从库内 `state.json` 的 `enabled` 里摘掉若干条目（删除 MOD 后调用）
+pub fn forget_enabled_state(lib_root: &Path, files: &[String]) -> Result<(), String> {
+    let path = lib_root.join(".saferoom").join("state.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut root: serde_json::Value =
+        match serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+            Ok(v) if v.is_object() => v,
+            _ => return Ok(()),
+        };
+    if let Some(obj) = root.get_mut("enabled").and_then(|v| v.as_object_mut()) {
+        for f in files {
+            obj.remove(f);
+        }
+    }
+    let out = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &out).map_err(|e| format!("写入 state.json 失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 state.json 失败：{e}"))
+}
+
 /// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
 /// 封面在 `<库>/<工坊 id>/<封面文件>`。
 pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
