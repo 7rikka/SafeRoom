@@ -452,3 +452,297 @@ fn run_download(
     }
     Ok(())
 }
+
+/* ---------------- 工坊浏览（QueryFiles） ---------------- */
+
+const QUERY_API_URL: &str = "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/";
+const DEFAULT_WORKSHOP_RELAY: &str = "https://queryfile.l4d2game.workers.dev";
+pub const BROWSE_PER_PAGE: u32 = 100;
+
+#[derive(Clone)]
+pub struct BrowseItem {
+    pub id: String,
+    pub title: String,
+    pub preview_url: Option<String>,
+    pub file_size: u64,
+    pub time_created: u64,
+    pub time_updated: u64,
+    pub subscriptions: u64,
+    pub favorited: u64,
+    pub views: u64,
+    pub tags: Vec<String>,
+    pub votes_up: u64,
+    pub votes_down: u64,
+    pub banned: bool,
+    pub is_collection: bool,
+    pub short_description: String,
+}
+
+pub struct BrowsePage {
+    pub total: u64,
+    pub page: u32,
+    pub items: Vec<BrowseItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct BrowseQuery {
+    pub page: u32,
+    pub sort: String,
+    pub search: String,
+    pub tags: Vec<String>,
+    pub match_all: bool,
+    pub excluded_tags: Vec<String>,
+    pub recent_votes: bool,
+    pub filetype: u8,
+    pub cursor: Option<String>,
+}
+
+fn browse_sort_key(sort: &str) -> &'static str {
+    match sort.trim().to_ascii_lowercase().as_str() {
+        "trend" => "trend",
+        "newest" => "newest",
+        "top_rated" => "top_rated",
+        "most_subscribed" => "most_subscribed",
+        _ => "recent_updated",
+    }
+}
+
+fn browse_query_type(sort: &str) -> u32 {
+    match sort {
+        "trend" => 3,
+        "newest" => 1,
+        "top_rated" => 0,
+        "most_subscribed" => 9,
+        _ => 21,
+    }
+}
+
+fn parse_browse_page(json: &Value, page: u32) -> Result<BrowsePage, String> {
+    let response = json
+        .get("response")
+        .ok_or_else(|| "浏览结果里没有 response 字段".to_string())?;
+    let total = response.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+    let items = response
+        .get("publishedfiledetails")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().map(browse_item_from).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let next_cursor = response
+        .get("next_cursor")
+        .and_then(|v| v.as_str())
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
+    Ok(BrowsePage {
+        total,
+        page,
+        items,
+        next_cursor,
+    })
+}
+
+fn browse_item_from(value: &Value) -> BrowseItem {
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let num = |key: &str| value.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+    BrowseItem {
+        id: text("publishedfileid"),
+        title: text("title"),
+        preview_url: Some(text("preview_url")).filter(|s| !s.is_empty()),
+        file_size: num("file_size"),
+        time_created: num("time_created"),
+        time_updated: num("time_updated"),
+        subscriptions: num("subscriptions"),
+        favorited: num("favorited"),
+        views: num("views"),
+        tags: value
+            .get("tags")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("tag").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        votes_up: value
+            .pointer("/vote_data/votes_up")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        votes_down: value
+            .pointer("/vote_data/votes_down")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0),
+        banned: value
+            .get("banned")
+            .map(|v| v.as_bool().unwrap_or_else(|| v.as_u64().unwrap_or(0) != 0))
+            .unwrap_or(false),
+        is_collection: num("file_type") == 2,
+        short_description: text("short_description"),
+    }
+}
+
+/// 拉一页工坊列表：匿名走内置中转，自带 Key 走官方 QueryFiles 直连。
+pub fn browse(query: &BrowseQuery, settings: &SettingsFile) -> Result<BrowsePage, String> {
+    let search: String = query
+        .search
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect();
+    let clean_tags = |raw: &[String]| -> Vec<String> {
+        raw.iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && t.chars().count() <= 40)
+            .take(8)
+            .collect()
+    };
+    let tags = clean_tags(&query.tags);
+    let excluded_tags: Vec<String> = clean_tags(&query.excluded_tags)
+        .into_iter()
+        .filter(|t| !tags.contains(t))
+        .collect();
+    let cursor = query
+        .cursor
+        .as_ref()
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty() && c.len() <= 64);
+    let recent_votes = query.recent_votes && search.is_empty();
+    let sort = if recent_votes {
+        "trend"
+    } else {
+        browse_sort_key(&query.sort)
+    };
+    let query_type = if recent_votes {
+        3
+    } else if search.is_empty() {
+        browse_query_type(sort)
+    } else {
+        12
+    };
+    let page = if cursor.is_some() {
+        query.page.clamp(1, 1000)
+    } else {
+        query.page.clamp(1, 501)
+    };
+    let match_all = query.match_all && !tags.is_empty();
+    let filetype: u8 = if query.filetype == 0 { 0 } else { 1 };
+    let agent = agent(settings);
+
+    let key = settings
+        .steam_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let own = settings.request_mode.as_deref() == Some("own_key");
+    if own && key.is_none() {
+        return Err("API 模式下没有可用的 Steam Web API Key，请到「设置 → 访问模式」填写".into());
+    }
+
+    let text = if own {
+        let mut input = serde_json::json!({
+            "appid": 550,
+            "creator_appid": 550,
+            "query_type": query_type,
+            "numperpage": BROWSE_PER_PAGE,
+            "filetype": filetype,
+            "cache_max_age_seconds": 120,
+            "return_vote_data": true,
+            "return_tags": true,
+            "return_previews": true,
+            "return_short_description": true,
+        });
+        if let Some(c) = &cursor {
+            input["cursor"] = Value::String(c.clone());
+        } else {
+            input["page"] = serde_json::json!(page);
+        }
+        if !search.is_empty() {
+            input["search_text"] = Value::String(search.clone());
+        }
+        if !tags.is_empty() {
+            input["requiredtags"] = serde_json::json!(tags);
+            input["match_all_tags"] = Value::Bool(match_all);
+        }
+        if !excluded_tags.is_empty() {
+            input["excludedtags"] = serde_json::json!(excluded_tags);
+        }
+        if recent_votes {
+            input["include_recent_votes_only"] = Value::Bool(true);
+            input["days"] = serde_json::json!(7);
+        }
+        let resp = agent
+            .get(QUERY_API_URL)
+            .query("key", key.unwrap())
+            .query("input_json", &input.to_string())
+            .call()
+            .map_err(|e| format!("工坊浏览失败：{e}"))?;
+        resp.into_body()
+            .read_to_string()
+            .map_err(|e| format!("读取响应失败：{e}"))?
+    } else {
+        let relay = settings
+            .workshop_relay
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "direct")
+            .unwrap_or(DEFAULT_WORKSHOP_RELAY);
+        let url = format!("{}/query", relay.trim_end_matches('/'));
+        let mut req = agent
+            .get(&url)
+            .query("page", page.to_string())
+            .query("sort", sort)
+            .query("filetype", filetype.to_string());
+        if !search.is_empty() {
+            req = req.query("search", &search);
+        }
+        if !tags.is_empty() {
+            req = req.query("tags", &tags.join(","));
+            req = req.query("matchAll", if match_all { "1" } else { "0" });
+        }
+        if !excluded_tags.is_empty() {
+            req = req.query("excludeTags", &excluded_tags.join(","));
+        }
+        if recent_votes {
+            req = req.query("recentVotes", "1");
+        }
+        if let Some(c) = &cursor {
+            req = req.query("cursor", c);
+        }
+        let resp = req
+            .config()
+            .http_status_as_error(false)
+            .build()
+            .call()
+            .map_err(|e| format!("工坊列表请求失败：{e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .into_body()
+            .read_to_string()
+            .map_err(|e| format!("读取响应失败：{e}"))?;
+        if !(200..300).contains(&status) {
+            let preview: String = body.chars().take(160).collect();
+            return Err(if status == 429 {
+                "工坊列表请求过于频繁（HTTP 429）。等十几秒再翻页，别连着点下一页。".to_string()
+            } else {
+                format!("中转返回 HTTP {status}：{preview}")
+            });
+        }
+        body
+    };
+
+    let json: Value = serde_json::from_str(&text).map_err(|e| format!("工坊列表返回格式异常：{e}"))?;
+    parse_browse_page(&json, page)
+}
+
+/// 抓取一张图片（工坊封面等）的原始字节
+pub fn fetch_url_bytes(url: &str, settings: &SettingsFile, limit: u64) -> Result<Vec<u8>, String> {
+    let agent = agent(settings);
+    get_bytes(&agent, url, limit)
+}

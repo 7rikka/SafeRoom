@@ -191,12 +191,12 @@ impl Store {
     /// 从内存字节加载封面（工坊解析结果等没有落盘路径的图）
     pub fn thumb_bytes(&mut self, key: &str, bytes: Option<&[u8]>, size_pt: f32) -> Option<Image> {
         let cache_key = format!("{key}@{}", size_pt as u32);
-        if let Some(hit) = self.thumbs.get(&cache_key) {
-            return hit.clone();
+        if let Some(Some(hit)) = self.thumbs.get(&cache_key) {
+            return Some(hit.clone());
         }
         let img = match (self.cache.as_ref(), bytes) {
             (Some(cache), Some(b)) => Some(cache.load_scaled(b.to_vec(), size_pt, 2.0)),
-            _ => None,
+            _ => return self.thumbs.get(&cache_key).and_then(|hit| hit.clone()),
         };
         self.thumbs.insert(cache_key, img.clone());
         img

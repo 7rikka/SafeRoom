@@ -79,6 +79,21 @@ struct App {
     ws_item: Option<WorkshopItem>,
     ws_slot: Arc<Mutex<Option<Result<WorkshopItem, String>>>>,
     favorites_count: usize,
+    ws_browse_page: u32,
+    ws_browse_total: u64,
+    ws_browse_items: Vec<net::BrowseItem>,
+    ws_browse_busy: bool,
+    ws_browse_error: Option<String>,
+    ws_browse_slot: Arc<Mutex<Option<Result<net::BrowsePage, String>>>>,
+    ws_browse_sort: usize,
+    ws_browse_type: u8,
+    ws_browse_kw: rune::TextEdit,
+    ws_browse_applied: String,
+    ws_browse_tags: Vec<String>,
+    ws_browse_match_all: bool,
+    ws_browse_loaded: bool,
+    ws_browse_previews: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    ws_auto_dl: bool,
     // ---- 下载 ----
     dl: Option<Arc<Mutex<DlProgress>>>,
     dl_prev: Option<(u64, u8, bool)>,
@@ -253,6 +268,53 @@ impl App {
                 *g = Some(r);
             }
         });
+    }
+
+    /// 拉一页工坊浏览列表（后台线程请求，poll 里取回）
+    fn ws_browse(&mut self, page: u32) {
+        if self.ws_browse_busy {
+            return;
+        }
+        const SORTS: [&str; 5] = [
+            "recent_updated",
+            "trend",
+            "newest",
+            "top_rated",
+            "most_subscribed",
+        ];
+        let sort = SORTS.get(self.ws_browse_sort).copied().unwrap_or("recent_updated");
+        let q = net::BrowseQuery {
+            page,
+            sort: sort.to_owned(),
+            search: self.ws_browse_applied.clone(),
+            tags: self.ws_browse_tags.clone(),
+            match_all: self.ws_browse_match_all,
+            excluded_tags: Vec::new(),
+            recent_votes: false,
+            filetype: self.ws_browse_type,
+            cursor: None,
+        };
+        self.ws_browse_busy = true;
+        self.ws_browse_error = None;
+        if let Ok(mut g) = self.ws_browse_slot.lock() {
+            *g = None;
+        }
+        let settings = self.settings.clone();
+        let slot = self.ws_browse_slot.clone();
+        std::thread::spawn(move || {
+            let r = net::browse(&q, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 从浏览卡片打开：切到解析页，可顺带自动加入下载
+    fn ws_open_item(&mut self, id: &str, dl: bool, tx: &mut Tx) {
+        self.ws_tab = 1;
+        self.ws_input = rune::TextEdit::new(id);
+        self.ws_auto_dl = dl;
+        self.resolve_workshop(tx);
     }
 
     /// 把解析结果（单个物品）加入下载：后台线程流式写入当前库
@@ -706,6 +768,21 @@ fn init() -> App {
         ws_item: None,
         ws_slot: Arc::new(Mutex::new(None)),
         favorites_count: data::favorites_count(),
+        ws_browse_page: 1,
+        ws_browse_total: 0,
+        ws_browse_items: Vec::new(),
+        ws_browse_busy: false,
+        ws_browse_error: None,
+        ws_browse_slot: Arc::new(Mutex::new(None)),
+        ws_browse_sort: 0,
+        ws_browse_type: 0,
+        ws_browse_kw: rune::TextEdit::new(""),
+        ws_browse_applied: String::new(),
+        ws_browse_tags: Vec::new(),
+        ws_browse_match_all: false,
+        ws_browse_loaded: false,
+        ws_browse_previews: Arc::new(Mutex::new(HashMap::new())),
+        ws_auto_dl: false,
         dl: None,
         dl_prev: None,
         downloads: data::load_downloads(),
@@ -838,10 +915,73 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                     }
                     s.ws_item = Some(item);
                     s.ws_error = None;
+                    if s.ws_auto_dl {
+                        s.ws_auto_dl = false;
+                        if let Some(it) = s.ws_item.clone() {
+                            if !it.file_url.is_empty() {
+                                s.start_download(it);
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     s.ws_item = None;
                     s.ws_error = Some(e);
+                    s.ws_auto_dl = false;
+                }
+            }
+            dirty = true;
+        }
+    }
+
+    // 浏览封面图片字节到达：放进图片缓存
+    {
+        let arrived: Vec<(String, Vec<u8>)> = s
+            .ws_browse_previews
+            .lock()
+            .ok()
+            .map(|mut g| g.drain().collect())
+            .unwrap_or_default();
+        if !arrived.is_empty() {
+            if let Ok(mut st) = s.store.lock() {
+                for (id, bytes) in &arrived {
+                    let _ = st.thumb_bytes(&format!("wsb-{id}"), Some(bytes), 360.0);
+                }
+            }
+            dirty = true;
+        }
+    }
+
+    // 工坊浏览结果回来
+    if s.ws_browse_busy {
+        let taken = s.ws_browse_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = taken {
+            s.ws_browse_busy = false;
+            match res {
+                Ok(page) => {
+                    s.ws_browse_page = page.page;
+                    s.ws_browse_total = page.total;
+                    s.ws_browse_items = page.items;
+                    s.ws_browse_error = None;
+                    s.ws_browse_loaded = true;
+                    // 后台预取封面（前 16 张）
+                    for it in s.ws_browse_items.iter().take(16) {
+                        if let Some(url) = it.preview_url.clone() {
+                            let id = it.id.clone();
+                            let map = s.ws_browse_previews.clone();
+                            let settings = s.settings.clone();
+                            std::thread::spawn(move || {
+                                if let Ok(bytes) = net::fetch_url_bytes(&url, &settings, 3 * 1024 * 1024) {
+                                    if let Ok(mut g) = map.lock() {
+                                        g.insert(id, bytes);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    s.ws_browse_error = Some(e);
                 }
             }
             dirty = true;

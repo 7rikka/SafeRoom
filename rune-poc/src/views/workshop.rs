@@ -34,7 +34,12 @@ fn head(s: &App, k: &Kit) -> El {
             )
             .cursor(rune::Cursor::Pointer)
             .label(label.to_owned())
-            .on_press(move |s: &mut App, _tx: &mut Tx| s.ws_tab = idx)
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.ws_tab = idx;
+                if idx == 0 && !s.ws_browse_loaded && !s.ws_browse_busy {
+                    s.ws_browse(1);
+                }
+            })
             .child(icon(ic, 14.0).color(if active { c.text_base } else { c.text_muted }))
             .child(
                 text(label.to_owned())
@@ -135,33 +140,558 @@ fn hist_btn(ic: &'static Icon, label: &str, enabled: bool, k: &Kit) -> El {
         .child(icon(ic, 16.0).color(c.text_muted))
 }
 
+fn browse_pager(s: &App, k: &Kit, total_pages: u32) -> El {
+    let c = &k.c;
+    row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "共 {} 条 · 第 {} / {} 页",
+                        s.ws_browse_total,
+                        s.ws_browse_page.min(total_pages),
+                        total_pages
+                    ))
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(c.text_muted),
+                )
+                .child(if s.ws_browse_busy {
+                    text("刷新中…".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(c.text_faint)
+                } else {
+                    row()
+                }),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(button(
+                    k,
+                    "上一页",
+                    None,
+                    BtnKind::Ghost,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| {
+                        let p = s.ws_browse_page.saturating_sub(1).max(1);
+                        s.ws_browse(p);
+                    },
+                ))
+                .child(button(
+                    k,
+                    "下一页",
+                    None,
+                    BtnKind::Ghost,
+                    true,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        let p = (s.ws_browse_page + 1).min(total_pages);
+                        s.ws_browse(p);
+                    },
+                )),
+        )
+}
+
 fn browse_pane(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    const SORTS: [(&str, &str); 5] = [
+        ("recent_updated", "最近更新"),
+        ("trend", "热门"),
+        ("newest", "最新发布"),
+        ("top_rated", "最多好评"),
+        ("most_subscribed", "订阅最多"),
+    ];
+    const TAGS: [(&str, &str); 24] = [
+        ("Campaigns", "战役"),
+        ("Versus", "对抗"),
+        ("Survival", "生存"),
+        ("Scavenge", "清道夫"),
+        ("Realism", "写实"),
+        ("Co-op", "合作"),
+        ("Maps", "地图"),
+        ("Scripts", "脚本"),
+        ("Survivors", "角色"),
+        ("Sounds", "音效"),
+        ("Models", "模型"),
+        ("Textures", "贴图"),
+        ("Weapons", "武器"),
+        ("Melee", "近战"),
+        ("UI", "界面"),
+        ("HUD", "HUD"),
+        ("Animations", "动作"),
+        ("Sprays", "喷漆"),
+        ("Items", "物品"),
+        ("Special Infected", "特感"),
+        ("Tank", "坦克"),
+        ("Witch", "女巫"),
+        ("Hunter", "猎人"),
+        ("Charger", "冲撞者"),
+    ];
+
+    // ---- 搜索 + 排序 ----
+    let mut sort_chips = row().gap(5.0).center_y().flex_wrap();
+    for (i, (_, label)) in SORTS.iter().enumerate() {
+        let active = s.ws_browse_sort == i;
+        sort_chips = sort_chips.child(
+            row()
+                .h(26.0)
+                .px(9.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .border(
+                    1.0,
+                    if active {
+                        hex("#c62f24").unwrap().alpha(0.3)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    if s.ws_browse_sort != i {
+                        s.ws_browse_sort = i;
+                        s.ws_browse(1);
+                    }
+                })
+                .child(
+                    text((*label).to_owned())
+                        .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                        .color(if active {
+                            hex("#ac261c").unwrap()
+                        } else {
+                            c.text_muted
+                        }),
+                ),
+        );
+    }
+    let mut type_chips = row().gap(5.0).center_y();
+    for (i, label) in [(0u8, "物品"), (1u8, "合集")] {
+        let active = s.ws_browse_type == i;
+        type_chips = type_chips.child(
+            row()
+                .h(26.0)
+                .px(9.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .border(
+                    1.0,
+                    if active {
+                        hex("#c62f24").unwrap().alpha(0.3)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    if s.ws_browse_type != i {
+                        s.ws_browse_type = i;
+                        s.ws_browse(1);
+                    }
+                })
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
+                        .color(if active {
+                            hex("#ac261c").unwrap()
+                        } else {
+                            c.text_muted
+                        }),
+                ),
+        );
+    }
+
+    let search_row = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            TextInput::new(&s.ws_browse_kw)
+                .placeholder("搜索工坊标题 / 描述，回车确认")
+                .leading_icon(&SEARCH)
+                .width(Some(320.0))
+                .clear_button()
+                .on_edit(|s: &mut App| &mut s.ws_browse_kw)
+                .on_submit(|s: &mut App, _tx: &mut Tx| {
+                    s.ws_browse_applied = s.ws_browse_kw.text.trim().to_owned();
+                    s.ws_browse(1);
+                })
+                .build(k)
+                .key("ws-browse-kw"),
+        )
+        .child(button(
+            k,
+            if s.ws_browse_busy { "搜索中…" } else { "搜索" },
+            Some(&SEARCH),
+            BtnKind::Primary,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                s.ws_browse_applied = s.ws_browse_kw.text.trim().to_owned();
+                s.ws_browse(1);
+            },
+        ))
+        .child(
+            text("排序".to_owned())
+                .font(TextStyle::new(10.5, 500.0))
+                .color(c.text_faint),
+        )
+        .child(sort_chips)
+        .child(type_chips);
+
+    // ---- 标签筛选 ----
+    let mut tag_chips = row().gap(5.0).center_y().flex_wrap();
+    for (raw, label) in TAGS {
+        let active = s.ws_browse_tags.iter().any(|t| t == raw);
+        tag_chips = tag_chips.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .radius(999.0)
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if active {
+                        hex("#c62f24").unwrap().alpha(0.35)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    if let Some(pos) = s.ws_browse_tags.iter().position(|t| t == raw) {
+                        s.ws_browse_tags.remove(pos);
+                    } else if s.ws_browse_tags.len() < 8 {
+                        s.ws_browse_tags.push(raw.to_owned());
+                    }
+                    if s.ws_browse_loaded {
+                        s.ws_browse(1);
+                    }
+                })
+                .child(
+                    text(format!("{label} {raw}"))
+                        .font(TextStyle::new(10.0, if active { 600.0 } else { 400.0 }))
+                        .color(if active {
+                            hex("#ac261c").unwrap()
+                        } else {
+                            c.text_faint
+                        }),
+                ),
+        );
+    }
+    let mut tag_bar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(
+            text("标签".to_owned())
+                .font(TextStyle::new(10.5, 500.0))
+                .color(c.text_faint),
+        )
+        .child(tag_chips);
+    if s.ws_browse_tags.len() >= 2 {
+        let active = s.ws_browse_match_all;
+        tag_bar = tag_bar.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .radius(999.0)
+                .fill(if active {
+                    hex("#c62f24").unwrap().alpha(0.08)
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .border(
+                    1.0,
+                    if active {
+                        hex("#c62f24").unwrap().alpha(0.35)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.ws_browse_match_all = !s.ws_browse_match_all;
+                    if s.ws_browse_loaded {
+                        s.ws_browse(1);
+                    }
+                })
+                .child(
+                    text(if active {
+                        "匹配全部所选标签 ✓".to_owned()
+                    } else {
+                        "匹配任意所选标签".to_owned()
+                    })
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(if active {
+                        hex("#ac261c").unwrap()
+                    } else {
+                        c.text_muted
+                    }),
+                ),
+        );
+    }
+    if !s.ws_browse_tags.is_empty() {
+        tag_bar = tag_bar.child(button(
+            k,
+            "清空标签",
+            None,
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| {
+                s.ws_browse_tags.clear();
+                if s.ws_browse_loaded {
+                    s.ws_browse(1);
+                }
+            },
+        ));
+    }
+
+    // ---- 结果 ----
+    let total_pages = ((s.ws_browse_total + 99) / 100).max(1) as u32;
+    let mut body = col().w_full().gap(12.0);
+    if let Some(err) = &s.ws_browse_error {
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#c4392c").unwrap().alpha(0.07))
+                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(hex("#ac261c").unwrap())
+                        .wrap(),
+                ),
+        );
+    }
+
+    if s.ws_browse_busy && s.ws_browse_items.is_empty() {
+        body = body.child(
+            col()
+                .w_full()
+                .h(160.0)
+                .center()
+                .gap(6.0)
+                .child(
+                    text("正在请求工坊列表…".to_owned())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(c.text_faint),
+                ),
+        );
+    } else if s.ws_browse_items.is_empty() && s.ws_browse_error.is_none() {
+        body = body.child(
+            col()
+                .w_full()
+                .h(160.0)
+                .center()
+                .gap(6.0)
+                .child(icon(&WORKSHOP, 26.0).color(c.text_faint))
+                .child(
+                    text(if s.ws_browse_loaded {
+                        "没有匹配的工坊条目".to_owned()
+                    } else {
+                        "正在加载工坊列表…".to_owned()
+                    })
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(c.text_muted),
+                ),
+        );
+    } else if !s.ws_browse_items.is_empty() {
+        // 统计 + 翻页
+        body = body.child(browse_pager(s, k, total_pages));
+
+        let mut grid = row().w_full().gap(12.0).flex_wrap();
+        for it in &s.ws_browse_items {
+            let img = s
+                .store
+                .lock()
+                .ok()
+                .and_then(|mut st| st.thumb_bytes(&format!("wsb-{}", it.id), None, 360.0));
+            let mut cover = el()
+                .w(286.0)
+                .h(150.0)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .fill(c.layer_02)
+                .border(1.0, c.border_base);
+            if let Some(im) = img {
+                cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+            } else {
+                cover = cover.center().child(icon(&WORKSHOP, 26.0).color(c.text_faint));
+            }
+
+            let mut meta = row().w_full().gap(8.0).center_y().flex_wrap();
+            meta = meta.child(
+                text(fmt_size(it.file_size))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint),
+            );
+            if it.subscriptions > 0 {
+                meta = meta.child(
+                    text(format!("订阅 {}", it.subscriptions))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                );
+            }
+            if it.time_updated > 0 {
+                meta = meta.child(
+                    text(format!(
+                        "更新于 {}",
+                        format_relative(Some(it.time_updated * 1000))
+                    ))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint),
+                );
+            }
+
+            let mut tags_row = row().w_full().gap(4.0).center_y().flex_wrap();
+            for t in it.tags.iter().take(3) {
+                tags_row = tags_row.child(neutral_chip(t, k));
+            }
+
+            let id_resolve = it.id.clone();
+            let id_dl = it.id.clone();
+            let id_url = it.id.clone();
+            let is_col = it.is_collection;
+            let desc = plain_desc(&it.short_description);
+
+            let mut card = col()
+                .w(286.0)
+                .gap(8.0)
+                .px(10.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .hover_border(c.border_strong)
+                .child(cover)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(it.title.clone())
+                                    .font(TextStyle::new(12.5, 600.0))
+                                    .color(c.text_base)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(if it.is_collection {
+                            neutral_chip("合集", k)
+                        } else {
+                            row()
+                        }),
+                )
+                .child(meta);
+            if !it.tags.is_empty() {
+                card = card.child(tags_row);
+            }
+            if !desc.is_empty() {
+                card = card.child(
+                    text(desc)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint)
+                        .truncate(),
+                );
+            }
+            card = card.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(button(
+                        k,
+                        "解析",
+                        Some(&SEARCH),
+                        BtnKind::Ghost,
+                        true,
+                        move |s: &mut App, tx: &mut Tx| s.ws_open_item(&id_resolve, false, tx),
+                    ))
+                    .child(button(
+                        k,
+                        if is_col { "下载合集" } else { "下载" },
+                        Some(&crate::icons::DOWNLOAD),
+                        BtnKind::Primary,
+                        true,
+                        move |s: &mut App, tx: &mut Tx| s.ws_open_item(&id_dl, true, tx),
+                    ))
+                    .child(
+                        row()
+                            .size(28.0, 28.0)
+                            .center()
+                            .radius(7.0)
+                            .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                            .cursor(rune::Cursor::Pointer)
+                            .label("在浏览器打开工坊页面".to_owned())
+                            .on_press(move |_s: &mut App, tx: &mut Tx| {
+                                let url = format!(
+                                    "https://steamcommunity.com/sharedfiles/filedetails/?id={id_url}"
+                                );
+                                let _ = tx.open_url(&url);
+                            })
+                            .child(icon(&LINK, 14.0).color(c.text_faint)),
+                    ),
+            );
+            grid = grid.child(card);
+        }
+        body = body.child(grid);
+        body = body.child(browse_pager(s, k, total_pages));
+    }
+
     col()
         .key("ws-browse")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(12.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .gap(10.0)
+        .pb(8.0)
         .child(
             col()
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .center()
-                .gap(8.0)
-                .child(icon(&WORKSHOP, 34.0).color(c.text_faint))
-                .child(
-                    text("浏览工坊")
-                        .font(TextStyle::new(15.0, 600.0))
-                        .color(c.text_muted),
-                )
-                .child(
-                    text("需要 Steam Web API 搜索与筛选，后续接入；当前可先在「解析链接」里粘贴工坊链接")
-                        .font(TextStyle::new(12.0, 400.0))
-                        .color(c.text_faint),
-                ),
+                .gap(10.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(12.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(search_row)
+                .child(tag_bar),
         )
+        .child(body)
 }
 
 fn resolve_pane(s: &App, k: &Kit) -> El {
