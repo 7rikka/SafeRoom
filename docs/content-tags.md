@@ -73,6 +73,18 @@ SafeRoom 里每个 MOD 有两套标签，互不相干：
 不在上表中的路径（`addoninfo.txt`、`readme.txt`、封面图等）不参与统计，
 所以它们不会因为「条数多」把标签顶歪。
 
+### 2.1 特殊一级标签：SourceMod插件
+
+`addons/sourcemod/` 目录存在，且该目录下带有 `.smx` 文件时，强制加上一级标签
+`SourceMod插件`（不看体积占比门槛——插件文件通常很小）。只有目录没有 `.smx`，
+或 `.smx` 不在 `addons/sourcemod/` 下，都不算。
+
+### 2.2 特殊一级标签：SourceMod插件源码
+
+`addons/sourcemod/scripting/` 下存在 `.sp` 源码文件时，强制加上一级标签
+`SourceMod插件源码`（同样不看体积占比门槛）。`scripting/include/` 下的 `.inc`
+头文件、或不在 `scripting/` 下的 `.sp` 都不算。同时带 `.smx` 的完整包两个标签都会给。
+
 ---
 
 ## 3. 第二层：精细主体（69 条）
@@ -166,7 +178,7 @@ materials/models/infected/armoured_charger/titan_body.vtf
 | `ak47` | AK-47 |
 | `deagle` | 沙鹰 |
 | `guitar` | 吉他 |
-| `tonfa` | 旋棍 |
+| `tonfa` | 警棍 |
 | `knife` | 小刀 |
 | `m60` | M60 |
 | `m16` | M16 |
@@ -203,12 +215,13 @@ materials/models/infected/armoured_charger/titan_body.vtf
 主体要**占包内总字节的 15%** 才写进标签（`SUBJECT_SHARE`）。
 一个音效包里夹带几个模型文件，不该变成「人物 · 教练」。
 
-同一类别（比如同时改了教练和尼克的皮肤）允许并列第二个名字，
-但它自己的份额要 ≥10%（`SUBJECT_SHARE_SECOND`），并且必须同类别：
+同一类别（比如同时改了教练和尼克的皮肤）允许各出一条单人标签，
+但其余主体的份额要 ≥10%（`SUBJECT_SHARE_SECOND`），并且必须同类别：
 
 ```
-人物 · 教练、尼克     ✓
-人物 · 教练、AK-47    ✗（跨类别并列不塞进一行）
+人物 · 教练   +   人物 · 尼克     ✓（两条独立单人标签）
+人物 · 教练、尼克                  ✗（不拼成一行）
+人物 · 教练   +   武器 · AK-47     ✗（跨类别不跟着出）
 ```
 
 ### 4.2 大类门槛
@@ -304,7 +317,7 @@ materials/models/infected/armoured_charger/titan_body.vtf
 精细主体标签按**前缀**归类（`SUBJECT_CATEGORY`）：
 `人物 · 罗谢尔` → 角色，`特感 · Charger` → 感染者，
 `武器 · AK-47` → 武器，`物品 · 除颤器` → 物品。
-前缀后面可以带多个名字（`特感 · Boomer、Tank`），只取前缀。
+前缀后面就是单个名字，按「 · 」取前缀归类即可。
 
 几条交互约定：
 

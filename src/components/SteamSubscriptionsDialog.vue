@@ -313,7 +313,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
         </ul>
 
         <p class="foot">
-          列表与订阅操作走 Steam Web API。取消订阅会立即作用到当前 Steam 账号，游戏下次启动时生效。
+          取消订阅会立即作用到当前 Steam 账号，游戏下次启动时生效。
         </p>
       </div>
     </div>
@@ -363,12 +363,14 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
 
 .head-title strong {
   font-size: 14px;
+  line-height: 24px;
   white-space: nowrap;
 }
 
 .head-icon {
   display: inline-grid;
   place-items: center;
+  flex: none;
   width: 24px;
   height: 24px;
   border-radius: 7px;
@@ -382,6 +384,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", onKeydown));
   gap: 5px;
   min-width: 0;
   font-size: 12px;
+  line-height: 24px;
   color: var(--text-dim);
 }
 

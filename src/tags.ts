@@ -17,6 +17,8 @@ export const TAG_ZH: Record<string, string> = {
   Realism: "写实模式",
   "Co-op": "合作",
   "Single Player": "单人",
+  // 部分旧接口/作者标签写成连写形式，同样按「单人」显示
+  Singleplayer: "单人",
   Mutations: "突变模式",
   ScavengeMode: "清道夫",
   // 内容类型
@@ -237,6 +239,8 @@ export const CONTENT_TAG_EN: Record<string, string> = {
   字幕文本: "Captions",
   角色语音: "Voice Lines",
   配置: "Config",
+  SourceMod插件: "SourceMod Plugin",
+  SourceMod插件源码: "SourceMod Plugin Source",
   // 「人物 · 教练」这类精细标签：只翻前面的类别，名字（教练 / Charger / AK-47）已经是可读的了
   人物: "Survivor",
   特感: "Special Infected",
@@ -266,11 +270,31 @@ export const TAG_CATEGORIES: TagCategory[] = [
   { key: "ui", zh: "界面", en: "Interface" },
   { key: "effect", zh: "特效", en: "Effects" },
   { key: "gameplay", zh: "玩法", en: "Gameplay" },
-  { key: "weapon", zh: "武器", en: "Weapons" },
+  { key: "firearm", zh: "枪械", en: "Firearms" },
+  { key: "melee", zh: "近战武器", en: "Melee" },
   { key: "infected", zh: "感染者", en: "Infected" },
   { key: "role", zh: "角色", en: "Survivors" },
   { key: "item", zh: "物品", en: "Items" },
+  { key: "sourcemod", zh: "SourceMod插件", en: "SourceMod Plugin" },
   { key: "other", zh: "其它", en: "Other" },
+];
+
+/** 精细标签 `武器 · xxx` 里属于近战武器的显示名（与后端 `content_tags.rs` 的 SUBJECTS 保持一致） */
+const MELEE_WEAPONS = [
+  "电锯",
+  "撬棍",
+  "高尔夫球杆",
+  "警棍",
+  "草叉",
+  "武士刀",
+  "砍刀",
+  "铁锹",
+  "棒球棍",
+  "板球棍",
+  "平底锅",
+  "吉他",
+  "小刀",
+  "斧头",
 ];
 
 /** 每个分类包含哪些标签（中文名） */
@@ -283,9 +307,8 @@ const CATEGORY_MEMBERS: Record<string, string[]> = {
   ui: ["界面", "界面 HUD", "字幕文本"],
   effect: ["粒子特效", "喷漆"],
   gameplay: ["脚本", "玩法脚本", "战役脚本", "数值调整", "配置"],
-  weapon: [
+  firearm: [
     "武器",
-    "近战武器",
     "步枪",
     "手枪",
     "霰弹枪",
@@ -295,6 +318,8 @@ const CATEGORY_MEMBERS: Record<string, string[]> = {
     "M60 机枪",
     "投掷物",
   ],
+  melee: ["近战武器", ...MELEE_WEAPONS],
+
   infected: [
     "特殊感染者",
     "普通感染者",
@@ -319,18 +344,20 @@ const CATEGORY_MEMBERS: Record<string, string[]> = {
     "罗谢尔",
   ],
   item: ["物品", "医疗包", "除颤器", "肾上腺素", "止痛药"],
+  sourcemod: ["SourceMod插件", "SourceMod插件源码"],
   other: ["其它", "杂项", "趣味", "服务器", "工具", "插件"],
 };
 
 /**
  * 精细标签（`特感 · Charger`）按前缀归类。
  *
- * 前缀本身就是类别，后面的名字可以带多个（`特感 · Boomer、Tank`），只取前缀。
+ * 前缀本身就是类别，按「 · 」取前缀即可（精细标签一律单人）。
+ * `武器 · xxx` 需要再按名字细分：近战武器（`武器 · 警棍`）归「近战武器」，
+ * 其余归「枪械」。
  */
 const SUBJECT_CATEGORY: Record<string, string> = {
   人物: "role",
   特感: "infected",
-  武器: "weapon",
   物品: "item",
 };
 
@@ -338,7 +365,11 @@ const SUBJECT_CATEGORY: Record<string, string> = {
 export function categoryKeyOf(zhLabel: string): string {
   const at = zhLabel.indexOf(" · ");
   if (at > 0) {
-    const key = SUBJECT_CATEGORY[zhLabel.slice(0, at)];
+    const prefix = zhLabel.slice(0, at);
+    if (prefix === "武器") {
+      return MELEE_WEAPONS.includes(zhLabel.slice(at + 3)) ? "melee" : "firearm";
+    }
+    const key = SUBJECT_CATEGORY[prefix];
     if (key) return key;
   }
   for (const [key, members] of Object.entries(CATEGORY_MEMBERS)) {

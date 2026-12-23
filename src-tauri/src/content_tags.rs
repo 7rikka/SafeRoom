@@ -16,13 +16,22 @@ use std::sync::OnceLock;
 ///
 /// 标签现在存在每个 MOD 的 `meta.json` 里（跟着文件夹走），改规则时没法靠
 /// 「扫描缓存版本」整体作废，只能带上版本号——对不上的那份下次扫描重算。
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 8;
 // 2：`maps/` 不再整片算「地图」。只有真正的地图本体（.bsp/.nav/.lmp/.ain）才算；
 //    `*_commentary.txt`（实体注入）、`*_entities*.txt`、`*_level_sounds.txt` 等
 //    引擎按固定名加载的关卡 txt 不是地图，3603551558 只覆盖一份 commentary 就被
 //    误标成「地图」，这里改掉。
 // 3：上面那些关卡 txt 虽不是地图本体，但确实是引擎加载的「脚本化配置」，
 //    归到「玩法脚本」（和 vscripts 同类），不再空着——3603551558 显示「玩法脚本」。
+// 4：主体不再拼成「人物 · 教练、尼克」这种并列标签，改为每个达标主体各出一条
+//    单人标签（`人物 · 教练`、`人物 · 尼克`），让筛选浮层里每个角色都是独立一项。
+// 5：新增一级标签「SourceMod插件」：包里有 `addons/sourcemod/` 目录且带着 `.smx`
+//    插件文件时强制加上（不走体积占比门槛）。
+// 6：新增一级标签「SourceMod插件源码」：`addons/sourcemod/scripting/` 下存在 `.sp`
+//    源码文件时强制加上（同样不走体积占比门槛）。
+// 7：`tonfa` 的显示名从「旋棍」改为社区常用叫法「警棍」。
+// 8：取消标签数量上限（原 MAX_TAGS = 3）。主体标签、SourceMod 标签占位后，
+//    地图/音效等达标大类会被前三个挤掉（3342140111 有 .bsp 却不显示「地图」）。
 
 /// 一个文件归到哪个分类。返回 None 表示不参与分类（addoninfo、封面图之类）。
 ///
@@ -144,7 +153,7 @@ const SUBJECTS: &[(&str, &str, &str)] = &[
     ("ak47", "武器", "AK-47"),
     ("deagle", "武器", "沙鹰"),
     ("guitar", "武器", "吉他"),
-    ("tonfa", "武器", "旋棍"),
+    ("tonfa", "武器", "警棍"),
     ("knife", "武器", "小刀"),
     ("m60", "武器", "M60"),
     ("m16", "武器", "M16"),
@@ -258,12 +267,17 @@ const MANY_FILES: usize = 8;
 const SUBJECT_SHARE: f64 = 0.15;
 /// 第二个同域主体（同时改了两个人的皮肤）门槛更高，避免并列出一长串。
 const SUBJECT_SHARE_SECOND: f64 = 0.10;
-/// 最多给几个标签。标签列放不下更多，排序已经保证留下的是主体内容。
-const MAX_TAGS: usize = 3;
+// 标签不再设数量上限：所有达到份额门槛的类别都保留，由界面自行换行/折叠。
 
 /// ASCII 前缀匹配，不分大小写，不分配内存（包里动辄上万条路径）。
 fn starts(path: &str, prefix: &str) -> bool {
     path.len() >= prefix.len() && path.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// ASCII 后缀匹配，不分大小写，不分配内存（包里动辄上万条路径）。
+fn ends_with(path: &str, suffix: &str) -> bool {
+    path.len() >= suffix.len()
+        && path.as_bytes()[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// `maps/` 下哪些是真地图本体，配打「地图」标签。
@@ -332,8 +346,20 @@ where
     // (域, 名字) → (文件数, 字节数)
     let mut subjects: HashMap<(&'static str, &'static str), (usize, u64)> = HashMap::new();
     let mut total: u64 = 0;
+    let mut has_sourcemod_dir = false;
+    let mut has_sourcemod_smx = false;
+    let mut has_sourcemod_sp = false;
     for (path, bytes) in entries {
         total = total.saturating_add(bytes);
+        if starts(path, "addons/sourcemod/") {
+            has_sourcemod_dir = true;
+            if ends_with(path, ".smx") {
+                has_sourcemod_smx = true;
+            }
+            if starts(path, "addons/sourcemod/scripting/") && ends_with(path, ".sp") {
+                has_sourcemod_sp = true;
+            }
+        }
         if let Some(tag) = bucket_of(path) {
             let slot = acc.entry(tag).or_insert((0, 0));
             slot.0 += 1;
@@ -347,8 +373,17 @@ where
     }
 
     let mut out: Vec<String> = Vec::new();
-    if let Some(label) = subject_label(&subjects, total) {
-        out.push(label);
+    out.extend(subject_labels(&subjects, total));
+    // SourceMod 插件包：一级标签，带 `addons/sourcemod/` 目录且有 `.smx` 才算。
+    // 不走体积占比门槛——插件本身很小，但标签必须出现。
+    let sourcemod = has_sourcemod_dir && has_sourcemod_smx;
+    if sourcemod {
+        out.push("SourceMod插件".to_string());
+    }
+    // SourceMod 插件源码：`addons/sourcemod/scripting/` 下有 `.sp` 源码。
+    // 和上面同理，不走体积占比门槛。
+    if has_sourcemod_sp {
+        out.push("SourceMod插件源码".to_string());
     }
 
     let mut ranked: Vec<(&'static str, usize, u64)> =
@@ -357,9 +392,6 @@ where
     ranked.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(b.0)));
 
     for (tag, files, bytes) in ranked {
-        if out.len() >= MAX_TAGS {
-            break;
-        }
         let share = if total > 0 {
             bytes as f64 / total as f64
         } else {
@@ -374,16 +406,17 @@ where
     out
 }
 
-/// 把主体统计压成一个标签：`人物 · 教练` / `人物 · 教练、尼克`。
+/// 把主体统计拆成一组单人标签：`人物 · 教练`、`人物 · 尼克`（不再拼成「人物 · 教练、尼克」）。
 ///
-/// 只认「占到总字节 SUBJECT_SHARE 以上」的主体：一个音效包里夹带几个模型文件，
-/// 不该让标签变成「人物 · 教练」。同域最多并列两个名字，再多就只留最大的那个。
-fn subject_label(
+/// 第一个主体要占到总字节 SUBJECT_SHARE 以上才会出标签：一个音效包里夹带几个模型文件，
+/// 不该让标签变成「人物 · 教练」。其余同域主体达到 SUBJECT_SHARE_SECOND 的，各出一条
+/// 独立的单人标签；跨域主体（既改枪又改人物）不跟着出。标签数量不设上限。
+fn subject_labels(
     subjects: &std::collections::HashMap<(&'static str, &'static str), (usize, u64)>,
     total: u64,
-) -> Option<String> {
+) -> Vec<String> {
     if total == 0 || subjects.is_empty() {
-        return None;
+        return Vec::new();
     }
     let mut ranked: Vec<(&'static str, &'static str, usize, u64)> = subjects
         .iter()
@@ -392,18 +425,18 @@ fn subject_label(
     ranked.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(a.1.cmp(b.1)));
 
     let (kind, _, _, bytes) = ranked[0];
-    let share = bytes as f64 / total as f64;
-    if share < SUBJECT_SHARE {
-        return None;
+    if (bytes as f64 / total as f64) < SUBJECT_SHARE {
+        return Vec::new();
     }
-    let mut names = vec![ranked[0].1];
-    if let Some(second) = ranked.get(1) {
-        // 第二名同域、份额也够，才一起列；跨域并列（既改枪又改人物）不塞进同一行
-        if second.0 == kind && (second.3 as f64 / total as f64) >= SUBJECT_SHARE_SECOND {
-            names.push(second.1);
+    let mut out = Vec::new();
+    for (k, name, _, b) in ranked {
+        // 只跟主主体同域的；第一名刚过 SUBJECT_SHARE，其余要过 SUBJECT_SHARE_SECOND
+        let need = if out.is_empty() { SUBJECT_SHARE } else { SUBJECT_SHARE_SECOND };
+        if k == kind && b as f64 / total as f64 >= need {
+            out.push(format!("{k} · {name}"));
         }
     }
-    Some(format!("{kind} · {}", names.join("、")))
+    out
 }
 
 #[cfg(test)]
@@ -447,6 +480,23 @@ mod tests {
             ("maps/c7m3_port.nav", 2_000_000),
         ]));
         assert_eq!(tags, vec!["地图"]);
+    }
+
+    #[test]
+    fn map_tag_is_not_crowded_out_by_other_categories() {
+        // 3342140111：地图本体只有 12MB，大头是 witch 模型贴图和音效，前面还压着
+        // 主体标签和 SourceMod 插件标签；取消数量上限后「地图」不该再被挤掉。
+        let tags = classify(pairs(&[
+            ("materials/models/custom/witch_headcrab/a.vtf", 200_000_000),
+            ("sound/music/witch/a.wav", 90_000_000),
+            ("materials/vgui/poster.vtf", 14_000_000),
+            ("maps/dontfall_gascanhell.bsp", 12_000_000),
+            ("maps/dontfall_gascanhell.nav", 10_000),
+            ("addons/sourcemod/plugins/tankthrowjunk.smx", 6_000),
+        ]));
+        assert!(tags.contains(&"特感 · Witch".to_string()), "{tags:?}");
+        assert!(tags.contains(&"SourceMod插件".to_string()), "{tags:?}");
+        assert!(tags.contains(&"地图".to_string()), "{tags:?}");
     }
 
     #[test]
@@ -532,6 +582,20 @@ mod tests {
     }
 
     #[test]
+    fn multi_survivor_pack_emits_one_tag_each() {
+        // 同时改了教练和尼克的皮肤：各出一条单人标签，不再拼成「人物 · 教练、尼克」
+        let tags = classify(pairs(&[
+            ("models/survivors/coach.mdl", 8_000_000),
+            ("materials/models/survivors/coach/coach_body.vtf", 20_000_000),
+            ("models/survivors/nick.mdl", 6_000_000),
+            ("materials/models/survivors/nick/nick_body.vtf", 12_000_000),
+        ]));
+        assert!(tags.contains(&"人物 · 教练".to_string()), "{:?}", tags);
+        assert!(tags.contains(&"人物 · 尼克".to_string()), "{:?}", tags);
+        assert!(!tags.iter().any(|t| t.contains('、')), "{:?}", tags);
+    }
+
+    #[test]
     fn small_side_models_do_not_hijack_the_label() {
         // 主体只占 5%，这是个音效包，不该标成「人物 · 教练」
         let mut rows: Vec<(&'static str, u64)> = Vec::new();
@@ -558,6 +622,63 @@ mod tests {
             subject_of("models/w_models/weapons/w_eq_defibrillator.mdl"),
             Some(("物品", "除颤器"))
         );
+    }
+
+    #[test]
+    fn sourcemod_plugin_pack_is_tagged() {
+        // 3507411218 这类服务器插件：addons/sourcemod/plugins/*.smx + cfg/sourcemod/*.cfg
+        let tags = classify(pairs(&[
+            ("addons/sourcemod/plugins/l4d_lasertag.smx", 6_818),
+            ("cfg/sourcemod/l4d_lasertag.cfg", 2_366),
+        ]));
+        assert_eq!(
+            tags.first().map(String::as_str),
+            Some("SourceMod插件"),
+            "{:?}",
+            tags
+        );
+    }
+
+    #[test]
+    fn sourcemod_tag_requires_folder_and_smx() {
+        // 只有 sourcemod 目录，没有 .smx
+        let tags = classify(pairs(&[
+            ("addons/sourcemod/configs/x.cfg", 4_000),
+            ("addons/sourcemod/plugins/readme.txt", 100),
+        ]));
+        assert!(!tags.contains(&"SourceMod插件".to_string()), "{:?}", tags);
+        // 有 .smx，但不在 addons/sourcemod 下
+        let tags = classify(pairs(&[
+            ("plugins/foo.smx", 6_818),
+            ("cfg/sourcemod/x.cfg", 2_366),
+        ]));
+        assert!(!tags.contains(&"SourceMod插件".to_string()), "{:?}", tags);
+        // 目录与扩展名都不区分大小写
+        let tags = classify(pairs(&[("Addons/SourceMod/Plugins/Foo.SMX", 6_818)]));
+        assert_eq!(tags, vec!["SourceMod插件"], "{:?}", tags);
+    }
+
+    #[test]
+    fn sourcemod_source_pack_is_tagged() {
+        // scripting 目录下的 .sp 源码：带 .smx 的完整包两个标签都给
+        let tags = classify(pairs(&[
+            ("addons/sourcemod/plugins/l4d_sprint.smx", 6_818),
+            ("addons/sourcemod/scripting/l4d_sprint.sp", 12_000),
+        ]));
+        assert!(tags.contains(&"SourceMod插件".to_string()), "{:?}", tags);
+        assert!(tags.contains(&"SourceMod插件源码".to_string()), "{:?}", tags);
+        // 只有源码没有 .smx：仍出「SourceMod插件源码」，不出「SourceMod插件」
+        let tags = classify(pairs(&[("addons/sourcemod/scripting/l4d_sprint.sp", 12_000)]));
+        assert_eq!(tags, vec!["SourceMod插件源码"], "{:?}", tags);
+        // 路径不在 scripting 下 / 不是 .sp 都不算
+        let tags = classify(pairs(&[
+            ("addons/sourcemod/plugins/foo.sp", 12_000),
+            ("addons/sourcemod/scripting/include/foo.inc", 12_000),
+        ]));
+        assert!(!tags.contains(&"SourceMod插件源码".to_string()), "{:?}", tags);
+        // 大小写不敏感
+        let tags = classify(pairs(&[("Addons/SourceMod/Scripting/Foo.SP", 12_000)]));
+        assert_eq!(tags, vec!["SourceMod插件源码"], "{:?}", tags);
     }
 
     #[test]

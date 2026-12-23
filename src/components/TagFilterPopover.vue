@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { TAG_CATEGORIES, categoryKeyOf, translateTag } from "@/tags";
+import { TAG_CATEGORIES, TAG_ZH, categoryKeyOf, translateTag } from "@/tags";
 import { uiZoom } from "@/utils";
 import Icon from "./Icon.vue";
 
@@ -49,7 +49,25 @@ interface TagRow {
   label: string;
   /** 中文名（归类用，也用来做搜索匹配） */
   zh: string;
+  /** 显示名已去掉 `武器 · ` 前缀（不再额外显示原始标签） */
+  bare: boolean;
   count: number;
+}
+
+/** 中文名 → 工坊英文标签名（如 `冲锋枪` → `SMG`），没有对应就原样返回 */
+function enNameForZh(zh: string): string {
+  const hit = Object.entries(TAG_ZH).find(([, v]) => v === zh);
+  return hit ? hit[0] : zh;
+}
+
+/** 精细标签的类别前缀（`人物 · 教练` 的 `人物`） */
+const SUBJECT_PREFIXES = ["武器", "人物", "特感", "物品"];
+
+/** `人物 · 教练` → `教练`；不是精细标签就返回 null */
+function subjectNameOf(zh: string): string | null {
+  const at = zh.indexOf(" · ");
+  if (at <= 0) return null;
+  return SUBJECT_PREFIXES.includes(zh.slice(0, at)) ? zh.slice(at + 3) : null;
 }
 
 /** 一个分类 */
@@ -65,6 +83,15 @@ const groups = computed<TagGroup[]>(() => {
   for (const raw of props.tags) {
     const zh = translateTag(raw, "zh");
     const key = categoryKeyOf(zh);
+    // 精细标签（`武器 · AK-47` / `人物 · 教练` / `特感 · Charger` / `物品 · 医疗包`）：
+    // 分类头已经说明是哪一类，再带一遍「武器 · 」前缀是多余的，只显示名字。
+    const bare = subjectNameOf(zh);
+    const label =
+      bare !== null
+        ? props.lang === "zh"
+          ? bare
+          : enNameForZh(bare)
+        : translateTag(raw, props.lang);
     let list = buckets.get(key);
     if (!list) {
       list = [];
@@ -72,8 +99,9 @@ const groups = computed<TagGroup[]>(() => {
     }
     list.push({
       raw,
-      label: translateTag(raw, props.lang),
+      label,
       zh,
+      bare: bare !== null,
       count: props.counts?.[raw] ?? 0,
     });
   }
@@ -339,7 +367,7 @@ onUnmounted(detach);
                   <Icon v-if="selected.includes(row.raw)" name="check" :size="11" />
                 </span>
                 <span class="tf-label">{{ row.label }}</span>
-                <span v-if="lang === 'zh' && row.label !== row.raw" class="tf-raw">
+                <span v-if="lang === 'zh' && !row.bare && row.label !== row.raw" class="tf-raw">
                   {{ row.raw }}
                 </span>
                 <span class="tf-num">{{ row.count }}</span>

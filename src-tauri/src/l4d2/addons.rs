@@ -240,7 +240,7 @@ pub struct FileFacts {
 /// 全部是纯数据，落进 meta.json 后打开详情就能一次 vpk 都不开：
 /// - `addon_info_raw`：addoninfo.txt 原文（详情「原文」页签）
 /// - `description`：从 addoninfo 解析出的简介
-/// - `title` / `author` / `version` / `tags`：addoninfo 里的同名条目
+/// - `title` / `author` / `version`：addoninfo 里的同名条目
 /// - `map_info`：地图 / 战役信息
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -250,7 +250,6 @@ pub struct DetailCache {
     pub title: Option<String>,
     pub author: Option<String>,
     pub version: Option<String>,
-    pub tags: Vec<String>,
     pub map_info: Option<crate::l4d2::mapinfo::MapInfo>,
 }
 
@@ -1735,7 +1734,8 @@ fn fill_from_vpk(
         }
         entry.author = meta.author;
         entry.version = meta.version;
-        entry.tags = meta.tags;
+        // 工坊标签只认 Steam 官方那套（`meta.json` 里由接口写下的），
+        // addoninfo 的 `addonTags` 是作者随手填的自由文本，不并进 `entry.tags`。
         entry.description = meta
             .description
             .map(|d| truncate_chars(&d, MAX_DESCRIPTION_CHARS));
@@ -1789,7 +1789,8 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         if entry.author.is_none() {
             entry.author = author_from_meta(meta);
         }
-        // 工坊标签：addoninfo 基本不填 addonTags，靠下载时存下来的这份
+        // 工坊标签：只取 `meta.json` 里由工坊接口写下的官方标签
+        // （addoninfo 的 addonTags 不参与，`entry.tags` 保持为纯官方标签）。
         for tag in &meta.tags {
             let tag = tag.trim();
             if !tag.is_empty() && !entry.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
@@ -1964,7 +1965,14 @@ const SCAN_CACHE_FILE: &str = "scan-cache.json";
 ///     老缓存里没有，详情面板那几格要等 `loadMeta` 两次 IPC 才蹦出来。
 /// 13：多了简介三件套（`workshopDescription` / `desc` / `descSegs`）。老缓存里
 ///     没有，详情面板第一帧会先显示 addoninfo，等 `loadMeta` 再跳成工坊简介。
-const SCAN_CACHE_VERSION: u32 = 13;
+/// 14：内容标签的精细主体改为单人标签（多人物包各出一条「人物 · 教练」「人物 · 尼克」）。
+///     老缓存里还是「人物 · 教练、尼克」这种并列整串，筛选按整串匹配会漏，必须重扫。
+/// 15：新增「SourceMod插件」一级标签（`addons/sourcemod/` + `.smx`），老缓存里没有。
+/// 16：新增「SourceMod插件源码」一级标签（`addons/sourcemod/scripting/` + `.sp`）。
+/// 17：`tonfa` 的显示名「旋棍」改为「警棍」。
+/// 18：工坊标签只保留 Steam 官方那套，不再把 addoninfo 的 `addonTags` 并进 `entry.tags`。
+/// 19：内容标签取消数量上限（原最多 3 个），老缓存要重算才能补回被挤掉的地图/音效等标签。
+const SCAN_CACHE_VERSION: u32 = 19;
 
 /// 一条缓存：先记「当时文件长什么样」，再记解析结果。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2554,7 +2562,7 @@ fn read_detail_impl(
         entry.title = detail.title.clone().unwrap_or_else(|| entry.title);
         entry.author = detail.author.clone();
         entry.version = detail.version.clone();
-        entry.tags = detail.tags.clone();
+        // 标签不在详情缓存里：统一由 `finish_entry` 从 `meta.json` 的工坊官方标签填
         entry.description = detail
             .description
             .chars()
@@ -2591,7 +2599,6 @@ fn read_detail_impl(
         title: addon.title,
         author: addon.author,
         version: addon.version,
-        tags: addon.tags,
         map_info: map_info.clone(),
     };
     let detail_out = ModDetail {

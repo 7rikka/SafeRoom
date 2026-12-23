@@ -100,7 +100,8 @@ use crate::l4d2::vpk::VpkArchive;
 ///     静态道具字典补全地图对模型的引用（避免静态道具模型被误判冗余）
 /// 38：补全 BSP cubemap 区块（lump 42）与水体深度补丁对贴图 / 材质的引用；
 ///     MDL 贴图目录允许空串（Portal 2 模型把完整路径写在贴图名里）
-pub const VERSION: u32 = 38;
+/// 39：新增「没有封面 addonimage」提示（Info 级，不影响 verdict）；旧报告重算一次才会出现。
+pub const VERSION: u32 = 39;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -724,6 +725,7 @@ where
     let mut garble: Vec<String> = Vec::new();
     let mut zero_byte = 0usize;
     let mut has_addoninfo = false;
+    let mut has_addonimage = false;
 
     for (path, bytes) in entries {
         let c = classify(path);
@@ -751,8 +753,12 @@ where
         if path.contains('\u{FFFD}') {
             garble.push(path.to_string());
         }
-        if normalize(path).ends_with("addoninfo.txt") {
+        let norm = normalize(path);
+        if norm.ends_with("addoninfo.txt") {
             has_addoninfo = true;
+        }
+        if norm.rsplit('/').next().unwrap_or("").starts_with("addonimage") {
+            has_addonimage = true;
         }
         // 第一层：凡是判为 Typo 的，全计入「路径不规范」，包括后面会在用的那些
         if irregular {
@@ -1034,6 +1040,18 @@ where
             level: QcLevel::Info,
             title: "没有 addoninfo.txt".to_string(),
             detail: "不影响加载，但游戏里的名字会退回文件名，标题和作者也不会显示。".to_string(),
+            count: 0,
+            samples: Vec::new(),
+        });
+    }
+
+    if !has_addonimage {
+        issues.push(QcIssue {
+            code: "no-addonimage".to_string(),
+            level: QcLevel::Info,
+            title: "没有封面 addonimage".to_string(),
+            detail: "不影响加载，但游戏「附加内容」列表里会显示默认图标，看不出这是什么 MOD。"
+                .to_string(),
             count: 0,
             samples: Vec::new(),
         });
@@ -1644,5 +1662,32 @@ mod tests {
         let vpk2 = VpkArchive::open(&mod_path).unwrap();
         assert!(detect_backups_with(&vpk2, &vanilla).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_cover_is_reported_as_info() {
+        // 没封面：给一条 Info 提示，不影响 verdict
+        let r = report(&[
+            "addoninfo.txt",
+            "materials/models/x.vmt",
+            "materials/models/x.vtf",
+        ]);
+        assert_eq!(r.verdict, "ok", "{:?}", r.issues);
+        let issue = r
+            .issues
+            .iter()
+            .find(|i| i.code == "no-addonimage")
+            .expect("缺封面要提示");
+        assert_eq!(issue.level, QcLevel::Info);
+        assert!(!codes(&r).contains(&"no-addoninfo"));
+
+        // 任意 addonimage.* 都算有封面
+        let r = report(&[
+            "addoninfo.txt",
+            "addonimage.png",
+            "materials/models/x.vmt",
+            "materials/models/x.vtf",
+        ]);
+        assert!(!codes(&r).contains(&"no-addonimage"), "{:?}", r.issues);
     }
 }

@@ -521,6 +521,10 @@ pub fn run_with(initial: Option<String>) {
             if window.label() == tray::MAIN {
                 if let tauri::WindowEvent::Focused(true) = event {
                     tray::hide_menu(window.app_handle());
+                    // 兜底：窗口从任务栏 / Alt-Tab 还原时不一定走 Resized 或 tray::reveal，
+                    // 若 HIDDEN 还停在 true，WebView2 会一直留在 LOW 内存档位，拖动窗口发卡。
+                    // on_window_shown 有原子守卫，正常前台状态只是一次 swap，几乎零开销。
+                    memory::on_window_shown(window.app_handle());
                 }
                 // 拖动 / 缩放只更新内存里的那一份，真正关窗（进托盘或退出）才落盘：
                 // 一秒几十次 Moved，每次都写 settings.json 太浪费。

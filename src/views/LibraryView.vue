@@ -1471,6 +1471,78 @@ const libraryPath = computed(() => activeLibrary.value?.path ?? "");
  * 不该顺手把整张表变成可拖拽、每行都塞两根箭头（点行还不弹详情）。要改顺序
  * 就明确点「加载顺序」。
  */
+/**
+ * 标签筛选条的出现 / 收起过渡。
+ *
+ * 这条栏是 v-if 挂载的，直接出现会「跳一下」：工具条和列表区之间突然多出
+ * 一行，下面整块内容被顶下去。用 JS 钩子把高度、透明度、下边距一起过渡，
+ * 收起时 Vue 会保留旧内容直到 done()，标签 chip 不会先消失再收起。
+ */
+const SUBBAR_MS = 220;
+const SUBBAR_EASE = "cubic-bezier(0.22, 0.61, 0.36, 1)";
+const subbarTimers = new WeakMap<Element, number>();
+
+function stopSubbarTimer(el: Element) {
+  const id = subbarTimers.get(el);
+  if (id !== undefined) {
+    window.clearTimeout(id);
+    subbarTimers.delete(el);
+  }
+}
+
+function clearSubbarInline(node: HTMLElement) {
+  node.style.removeProperty("height");
+  node.style.removeProperty("opacity");
+  node.style.removeProperty("margin-bottom");
+  node.style.removeProperty("overflow");
+  node.style.removeProperty("transition");
+}
+
+function subbarEnter(el: Element, done: () => void) {
+  const node = el as HTMLElement;
+  stopSubbarTimer(el);
+  const full = node.getBoundingClientRect().height;
+  const margin = getComputedStyle(node).marginBottom;
+  node.style.overflow = "hidden";
+  node.style.height = "0px";
+  node.style.opacity = "0";
+  node.style.marginBottom = "0px";
+  void node.offsetHeight;
+  node.style.transition = `height ${SUBBAR_MS}ms ${SUBBAR_EASE}, opacity 180ms ease, margin-bottom ${SUBBAR_MS}ms ${SUBBAR_EASE}`;
+  node.style.height = `${full}px`;
+  node.style.opacity = "1";
+  node.style.marginBottom = margin;
+  subbarTimers.set(
+    el,
+    window.setTimeout(() => {
+      clearSubbarInline(node);
+      stopSubbarTimer(el);
+      done();
+    }, SUBBAR_MS + 40),
+  );
+}
+
+function subbarLeave(el: Element, done: () => void) {
+  const node = el as HTMLElement;
+  stopSubbarTimer(el);
+  const full = node.getBoundingClientRect().height;
+  node.style.overflow = "hidden";
+  node.style.height = `${full}px`;
+  node.style.opacity = "1";
+  void node.offsetHeight;
+  node.style.transition = `height ${SUBBAR_MS}ms ${SUBBAR_EASE}, opacity 160ms ease, margin-bottom ${SUBBAR_MS}ms ${SUBBAR_EASE}`;
+  node.style.height = "0px";
+  node.style.opacity = "0";
+  node.style.marginBottom = "0px";
+  subbarTimers.set(
+    el,
+    window.setTimeout(() => {
+      stopSubbarTimer(el);
+      done();
+    }, SUBBAR_MS + 40),
+  );
+}
+
 const orderEditing = ref(false);
 /** 优先级编辑模式 = 已显式进入编辑 + 表格视图（卡片没有行可上下移动） */
 const priorityMode = computed(() => orderEditing.value && viewMode.value === "list");
@@ -2114,36 +2186,38 @@ function openBatchDelete(event: MouseEvent) {
       </div>
 
       <!-- 已选标签 / 优先级编辑提示 -->
-      <div v-if="tagFilter.length || priorityMode" class="sub-bar">
-        <template v-if="tagFilter.length">
-          <span class="sub-label">标签筛选</span>
-          <button v-for="tag in tagFilter" :key="tag" class="tag-chip" @click="removeTag(tag)">
-            {{ labelOf(tag) }}
-            <Icon name="x" :size="10" />
+      <Transition :css="false" @enter="subbarEnter" @leave="subbarLeave">
+        <div v-if="tagFilter.length || priorityMode" class="sub-bar">
+          <template v-if="tagFilter.length">
+            <span class="sub-label">标签筛选</span>
+            <button v-for="tag in tagFilter" :key="tag" class="tag-chip" @click="removeTag(tag)">
+              {{ labelOf(tag) }}
+              <Icon name="x" :size="10" />
+            </button>
+            <button class="sub-link" @click="clearTags">清空</button>
+          </template>
+          <span v-if="priorityMode" class="sub-tip">
+            <Icon name="arrowUp" :size="12" />
+            调整加载顺序：靠上的先加载{{
+              isGameLibrary ? "，会同步写入 addonlist.txt" : "，已装进游戏的那批按这个顺序写进游戏 addonlist.txt"
+            }}
+          </span>
+          <button
+            v-if="priorityMode"
+            class="btn btn-sm sub-save"
+            :disabled="savingOrder"
+            :title="
+              isGameLibrary
+                ? '把当前顺序写进 left4dead2/addonlist.txt，并按设置设为只读'
+                : '自建库没有 addonlist.txt，顺序只记在库内'
+            "
+            @click="saveCurrentOrder"
+          >
+            <Icon name="check" :size="12" />
+            {{ savingOrder ? "写入中…" : "保存顺序" }}
           </button>
-          <button class="sub-link" @click="clearTags">清空</button>
-        </template>
-        <span v-if="priorityMode" class="sub-tip">
-          <Icon name="arrowUp" :size="12" />
-          调整加载顺序：靠上的先加载{{
-            isGameLibrary ? "，会同步写入 addonlist.txt" : "，已装进游戏的那批按这个顺序写进游戏 addonlist.txt"
-          }}
-        </span>
-        <button
-          v-if="priorityMode"
-          class="btn btn-sm sub-save"
-          :disabled="savingOrder"
-          :title="
-            isGameLibrary
-              ? '把当前顺序写进 left4dead2/addonlist.txt，并按设置设为只读'
-              : '自建库没有 addonlist.txt，顺序只记在库内'
-          "
-          @click="saveCurrentOrder"
-        >
-          <Icon name="check" :size="12" />
-          {{ savingOrder ? "写入中…" : "保存顺序" }}
-        </button>
-      </div>
+        </div>
+      </Transition>
 
       <div v-if="warnings.length" class="warn">
         <button class="warn-head" @click="showWarnings = !showWarnings">
