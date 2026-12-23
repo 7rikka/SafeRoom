@@ -68,6 +68,8 @@ struct App {
     sort: usize,
     view: usize,
     selected: Option<usize>,
+    /// 多选中的 MOD（按 `key` 记，卡片 Ctrl/Shift 点击勾选）
+    picked: Vec<String>,
     store: Arc<Mutex<Store>>,
     /// 标题栏当前选中的导航页（0 首页 1 MOD 库 2 工坊 3 下载 4 工具箱 5 设置）
     nav: usize,
@@ -819,6 +821,7 @@ impl App {
         self.mods = mods;
         self.enabled = enabled;
         self.selected = None;
+        self.picked.clear();
         self.filter = 0;
         if let Ok(mut st) = self.store.lock() {
             st.thumbs.clear();
@@ -1092,6 +1095,75 @@ impl App {
         }
         self.recompute();
     }
+
+    fn is_picked(&self, idx: usize) -> bool {
+        self.mods
+            .get(idx)
+            .map(|m| self.picked.contains(&m.key))
+            .unwrap_or(false)
+    }
+
+    /// 卡片 / 列表行 Ctrl / Shift 点击：切换这一条的多选状态
+    fn pick_toggle(&mut self, idx: usize) {
+        let Some(m) = self.mods.get(idx) else { return };
+        let key = m.key.clone();
+        if let Some(pos) = self.picked.iter().position(|k| *k == key) {
+            self.picked.remove(pos);
+        } else {
+            self.picked.push(key);
+        }
+    }
+
+    fn picked_indices(&self) -> Vec<usize> {
+        self.mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| self.picked.contains(&m.key))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 启用 / 禁用勾中的 MOD（一次写回 state.json）
+    fn set_picked_enabled(&mut self, on: bool) {
+        let idxs = self.picked_indices();
+        if idxs.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(String, bool)> = Vec::new();
+        for &i in &idxs {
+            let Some(m) = self.mods.get_mut(i) else {
+                continue;
+            };
+            let key = m.key.clone();
+            if m.enabled != on {
+                m.enabled = on;
+                updates.push((key.clone(), on));
+            }
+            if on {
+                self.enabled.insert(key);
+            } else {
+                self.enabled.remove(&key);
+            }
+        }
+        if updates.is_empty() {
+            self.toast_info(if on {
+                format!("勾中的 {} 个 MOD 已经全部启用", idxs.len())
+            } else {
+                format!("勾中的 {} 个 MOD 已经全部禁用", idxs.len())
+            });
+            return;
+        }
+        let root = self.active_lib_root();
+        match data::update_enabled_state(&root, &updates) {
+            Ok(()) => self.toast(format!(
+                "已{} {} 个 MOD",
+                if on { "启用" } else { "禁用" },
+                updates.len()
+            )),
+            Err(e) => self.toast_err(format!("保存启用状态失败：{e}")),
+        }
+        self.recompute();
+    }
 }
 
 /// 在当前库里找第一个 .vpk：先看库根目录，再看一级子目录（MOD 目录）
@@ -1160,6 +1232,7 @@ fn init() -> App {
         sort: 0,
         view: 0,
         selected: None,
+        picked: Vec::new(),
         store: Arc::new(Mutex::new(Store {
             cache: None,
             thumbs: HashMap::new(),

@@ -167,7 +167,7 @@ fn tool_button(
 
 fn toolbar(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let selected = 0usize;
+    let selected = s.picked.len();
     let view_btn = |idx: usize, ic: &'static Icon, label: &str| -> El {
         let active = s.view == idx;
         row()
@@ -244,10 +244,10 @@ fn toolbar(s: &App, k: &Kit) -> El {
             &CHECK,
             selected > 0,
             |s: &mut App, _tx: &mut Tx| {
-                if let Some(idx) = s.selected {
-                    s.set_mod_enabled(idx, true);
-                } else {
+                if s.picked.is_empty() {
                     s.set_all_enabled(true);
+                } else {
+                    s.set_picked_enabled(true);
                 }
             },
         ))
@@ -257,10 +257,10 @@ fn toolbar(s: &App, k: &Kit) -> El {
             &X,
             selected > 0,
             |s: &mut App, _tx: &mut Tx| {
-                if let Some(idx) = s.selected {
-                    s.set_mod_enabled(idx, false);
-                } else {
+                if s.picked.is_empty() {
                     s.set_all_enabled(false);
+                } else {
+                    s.set_picked_enabled(false);
                 }
             },
         ))
@@ -288,6 +288,7 @@ fn card(s: &App, idx: usize) -> El {
     let c = &k.c;
     let m = &s.mods[idx];
     let selected = s.selected == Some(idx);
+    let picked = s.is_picked(idx);
     let img = s
         .store
         .lock()
@@ -343,19 +344,51 @@ fn card(s: &App, idx: usize) -> El {
                         .build(k),
                 ),
         );
-    col()
+    let mut card_el = col()
         .key(format!("card-{}", m.key))
         .w_full()
         .h_full()
         .fill(c.layer_01)
         .radius(12.0)
-        .border(1.0, if selected { c.bg_accent } else { c.border_base })
+        .border(1.0, if selected || picked { c.bg_accent } else { c.border_base });
+    if picked {
+        card_el = card_el.box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 2.0,
+            color: hex("#c62f24").unwrap().alpha(0.22),
+            inset: false,
+        });
+    }
+    card_el
         .clip_rounded(12.0)
         .hover_border(c.border_strong)
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut App| s.selected = Some(idx))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            let md = tx.mods();
+            if md.ctrl || md.cmd || md.shift {
+                s.pick_toggle(idx);
+            } else {
+                s.selected = Some(idx);
+            }
+        })
         .child(cover)
         .child(body)
+        .children(if picked {
+            Some(
+                el()
+                    .key("pick-mark")
+                    .pin(Some(7.0), Some(7.0), None, None)
+                    .size(18.0, 18.0)
+                    .radius(5.0)
+                    .fill(hex("#c62f24").unwrap())
+                    .center()
+                    .child(icon(&CHECK, 11.0).color(Color::WHITE)),
+            )
+        } else {
+            None
+        })
 }
 
 fn list_row(s: &App, idx: usize) -> El {
@@ -363,6 +396,7 @@ fn list_row(s: &App, idx: usize) -> El {
     let c = &k.c;
     let m = &s.mods[idx];
     let selected = s.selected == Some(idx);
+    let picked = s.is_picked(idx);
     let img = s
         .store
         .lock()
@@ -388,19 +422,37 @@ fn list_row(s: &App, idx: usize) -> El {
     } else {
         m.author.clone()
     };
-    row()
+    let mut row_el = row()
         .key(format!("row-{}", m.key))
         .w_full()
         .h(LIST_ROW_H)
         .fill(c.layer_01)
         .radius(10.0)
-        .border(1.0, if selected { c.bg_accent } else { c.border_base })
+        .border(1.0, if selected || picked { c.bg_accent } else { c.border_base });
+    if picked {
+        row_el = row_el.box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 2.0,
+            color: hex("#c62f24").unwrap().alpha(0.22),
+            inset: false,
+        });
+    }
+    row_el
         .hover_border(c.border_strong)
         .px(10.0)
         .gap(12.0)
         .center_y()
         .cursor(rune::Cursor::Pointer)
-        .on_press(move |s: &mut App| s.selected = Some(idx))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            let md = tx.mods();
+            if md.ctrl || md.cmd || md.shift {
+                s.pick_toggle(idx);
+            } else {
+                s.selected = Some(idx);
+            }
+        })
         .child(thumb)
         .child(
             col()
@@ -434,6 +486,20 @@ fn list_row(s: &App, idx: usize) -> El {
                 .on_toggle(move |s: &mut App| s.toggle(idx))
                 .build(k),
         )
+        .children(if picked {
+            Some(
+                el()
+                    .key("pick-mark")
+                    .pin(Some(6.0), Some(6.0), None, None)
+                    .size(18.0, 18.0)
+                    .radius(5.0)
+                    .fill(hex("#c62f24").unwrap())
+                    .center()
+                    .child(icon(&CHECK, 11.0).color(Color::WHITE)),
+            )
+        } else {
+            None
+        })
 }
 
 fn content(s: &App, k: &Kit) -> El {
