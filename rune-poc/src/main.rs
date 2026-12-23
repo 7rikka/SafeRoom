@@ -23,6 +23,7 @@ mod net;
 mod perf;
 mod servers;
 mod soundcache;
+mod spray;
 mod steamid;
 mod theme;
 mod views;
@@ -153,6 +154,25 @@ struct App {
     srv_one: Option<servers::ServerInfo>,
     srv_one_error: Option<String>,
     srv_players: Option<Result<Vec<servers::PlayerInfo>, String>>,
+    // ---- 工具箱 · 喷漆制作 ----
+    sp_img: rune::TextEdit,
+    sp_name: rune::TextEdit,
+    sp_title: rune::TextEdit,
+    sp_author: rune::TextEdit,
+    sp_out: rune::TextEdit,
+    sp_size: usize,
+    sp_fmt: usize,
+    sp_ver: usize,
+    sp_fit: usize,
+    sp_mips: bool,
+    sp_trans: bool,
+    sp_ignorez: bool,
+    sp_vmt: bool,
+    sp_cover: bool,
+    sp_src: Option<spray::Source>,
+    sp_error: Option<String>,
+    sp_result: Option<spray::SprayOutput>,
+    sp_vmt_text: Option<String>,
 }
 
 impl App {
@@ -315,6 +335,138 @@ impl App {
                 self.vtf = None;
                 self.vtf_error = Some(e);
             }
+        }
+    }
+
+    /// 喷漆：读取图片并自动填好贴图名 / 输出路径
+    fn sp_load(&mut self) {
+        self.sp_error = None;
+        self.sp_result = None;
+        self.sp_vmt_text = None;
+        let raw = self.sp_img.text.trim().to_owned();
+        if raw.is_empty() {
+            self.sp_src = None;
+            self.sp_error = Some("请先填入图片路径（支持 PNG / JPG / BMP）".to_owned());
+            return;
+        }
+        match spray::load_image(Path::new(&raw)) {
+            Ok(src) => {
+                let stem = Path::new(&raw)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("spray");
+                if let Ok(name) = spray::sanitize_name(stem) {
+                    let cur = self.sp_name.text.trim();
+                    if cur.is_empty() || cur == "my_spray" {
+                        self.sp_name = rune::TextEdit::new(&name);
+                    }
+                }
+                self.sp_src = Some(src);
+            }
+            Err(e) => {
+                self.sp_src = None;
+                self.sp_error = Some(e);
+            }
+        }
+    }
+
+    fn sp_opts(&self) -> Result<spray::SprayOpts, String> {
+        const SIZES: [u32; 4] = [128, 256, 512, 1024];
+        const FMTS: [&str; 5] = ["dxt5", "dxt1", "dxt1a", "bgra8888", "bgr888"];
+        const VERS: [&str; 4] = ["7.1", "7.2", "7.3", "7.4"];
+        const FITS: [&str; 3] = ["cover", "contain", "stretch"];
+        let name = spray::sanitize_name(&self.sp_name.text)?;
+        let size = SIZES.get(self.sp_size).copied().unwrap_or(256);
+        let format = spray::PixelFormat::from_key(FMTS.get(self.sp_fmt).copied().unwrap_or("dxt5"))
+            .ok_or("未知的像素格式")?;
+        let version = spray::VtfVersion::from_key(VERS.get(self.sp_ver).copied().unwrap_or("7.2"))
+            .ok_or("未知的 VTF 版本")?;
+        let fit = spray::Fit::from_key(FITS.get(self.sp_fit).copied().unwrap_or("cover"));
+        let mut out_raw = self.sp_out.text.trim().to_owned();
+        if out_raw.is_empty() {
+            let lib = self
+                .settings
+                .active_library()
+                .map(|l| l.path.clone())
+                .unwrap_or_else(|| MOD_ROOT.to_owned());
+            out_raw = format!("{lib}\\spray_{name}\\spray_{name}.vpk");
+        }
+        let out_path = PathBuf::from(&out_raw);
+        Ok(spray::SprayOpts {
+            name,
+            title: self.sp_title.text.trim().to_owned(),
+            author: self.sp_author.text.trim().to_owned(),
+            width: size,
+            height: size,
+            format,
+            version,
+            mipmaps: self.sp_mips,
+            shader: "UnlitGeneric".to_owned(),
+            translucent: self.sp_trans,
+            ignore_z: self.sp_ignorez,
+            fit,
+            write_vmt: self.sp_vmt,
+            cover: self.sp_cover,
+            out_path,
+        })
+    }
+
+    fn sp_build(&mut self) {
+        self.sp_error = None;
+        self.sp_result = None;
+        self.sp_vmt_text = None;
+        let Some(src) = self.sp_src.clone() else {
+            self.sp_error = Some("请先读取一张图片".to_owned());
+            return;
+        };
+        let opts = match self.sp_opts() {
+            Ok(o) => o,
+            Err(e) => {
+                self.sp_error = Some(e);
+                return;
+            }
+        };
+        match spray::build(&src, &opts).and_then(|b| {
+            let r = spray::write_vpk(&b, &opts)?;
+            Ok((r, b.vmt.clone()))
+        }) {
+            Ok((r, vmt)) => {
+                self.sp_result = Some(r);
+                self.sp_vmt_text = Some(vmt);
+            }
+            Err(e) => self.sp_error = Some(e),
+        }
+    }
+
+    fn sp_export(&mut self) {
+        self.sp_error = None;
+        self.sp_result = None;
+        self.sp_vmt_text = None;
+        let Some(src) = self.sp_src.clone() else {
+            self.sp_error = Some("请先读取一张图片".to_owned());
+            return;
+        };
+        let opts = match self.sp_opts() {
+            Ok(o) => o,
+            Err(e) => {
+                self.sp_error = Some(e);
+                return;
+            }
+        };
+        let dir = opts
+            .out_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
+        match spray::build(&src, &opts).and_then(|b| {
+            let r = spray::write_files(&b, &opts, &dir)?;
+            Ok((r, b.vmt.clone()))
+        }) {
+            Ok((r, vmt)) => {
+                self.sp_result = Some(r);
+                self.sp_vmt_text = Some(vmt);
+            }
+            Err(e) => self.sp_error = Some(e),
         }
     }
 
@@ -620,6 +772,24 @@ fn init() -> App {
         srv_one: None,
         srv_one_error: None,
         srv_players: None,
+        sp_img: rune::TextEdit::new(""),
+        sp_name: rune::TextEdit::new("my_spray"),
+        sp_title: rune::TextEdit::new("我的喷漆"),
+        sp_author: rune::TextEdit::new(""),
+        sp_out: rune::TextEdit::new(""),
+        sp_size: 1,
+        sp_fmt: 0,
+        sp_ver: 1,
+        sp_fit: 0,
+        sp_mips: true,
+        sp_trans: true,
+        sp_ignorez: false,
+        sp_vmt: true,
+        sp_cover: true,
+        sp_src: None,
+        sp_error: None,
+        sp_result: None,
+        sp_vmt_text: None,
     };
     app.recompute();
     app

@@ -381,10 +381,11 @@ pub fn pack(out: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
                 tree_bytes.extend_from_slice(&0xffffu16.to_le_bytes());
                 data_bytes.extend_from_slice(data);
             }
-            // 结束当前目录的文件名列表，再结束当前扩展名的目录列表
-            tree_bytes.push(0);
+            // 结束当前目录的文件名列表
             tree_bytes.push(0);
         }
+        // 结束当前扩展名的目录列表
+        tree_bytes.push(0);
     }
     // 结束扩展名列表
     tree_bytes.push(0);
