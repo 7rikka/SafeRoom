@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rune::{Image, ImageCache};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::MOD_ROOT;
 
@@ -432,7 +432,7 @@ pub fn config_dir() -> PathBuf {
     base.join("com.saferoom.app")
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Serialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LibraryEntry {
     pub id: String,
@@ -444,7 +444,7 @@ pub struct LibraryEntry {
     pub created_at: Option<u64>,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Serialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SettingsFile {
     pub game_dir: Option<String>,
@@ -457,14 +457,22 @@ pub struct SettingsFile {
     pub update_channel: Option<String>,
     pub start_view: Option<String>,
     pub request_mode: Option<String>,
+    pub first_run_done: Option<bool>,
     pub steam_api_key: Option<String>,
     pub workshop_relay: Option<String>,
     pub download_threads: Option<u32>,
     pub max_concurrent_downloads: Option<u32>,
+    pub download_strategy: Option<String>,
+    pub download_block_mb: Option<u64>,
     pub download_via_proxy: Option<bool>,
     pub download_egress: Option<String>,
+    pub download_cdn_ip: Option<String>,
     pub proxy: Option<String>,
+    pub proxy_username: Option<String>,
+    pub proxy_password: Option<String>,
     pub proxy_mode: Option<String>,
+    pub steam_accel: Option<bool>,
+    pub ip_optimize: Option<bool>,
     pub auto_enable_after_download: Option<bool>,
     pub keep_old_version_on_update: Option<bool>,
     pub verify_downloads: Option<bool>,
@@ -473,6 +481,7 @@ pub struct SettingsFile {
     pub tag_source: Option<String>,
     pub mod_text_lang: Option<String>,
     pub server_region: Option<String>,
+    pub server_page_size: Option<u32>,
     pub close_behavior: Option<String>,
     pub show_fps: Option<bool>,
     pub page_motion: Option<String>,

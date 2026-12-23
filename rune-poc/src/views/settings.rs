@@ -1093,7 +1093,9 @@ fn sec_display(s: &App, k: &Kit) -> El {
             false,
             vec![
                 thread_group(k, &page_opts, true, |s, i| {
-                    s.set_page_size = [100u32, 200, 500, 1000, 0][i.min(4)];
+                    let v = [100u32, 200, 500, 1000, 0][i.min(4)];
+                    s.set_page_size = v;
+                    s.settings.server_page_size = Some(v);
                 }),
                 note(
                     k,
@@ -1293,7 +1295,9 @@ fn sec_library(s: &App, k: &Kit) -> El {
             false,
             vec![
                 thread_group(k, &bulk_opts, true, |s, i| {
-                    s.set_bulk = [0u32, 10, 20, 50, 100, 200][i.min(5)];
+                    let v = [0u32, 10, 20, 50, 100, 200][i.min(5)];
+                    s.set_bulk = v;
+                    s.settings.bulk_confirm_threshold = Some(v);
                 }),
                 note(
                     k,
@@ -1505,7 +1509,13 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
                 None,
                 BtnKind::Normal,
                 false,
-                |_s: &mut App, _tx: &mut Tx| {},
+                |s: &mut App, _tx: &mut Tx| {
+                    let u = s.set_proxy_user.text.trim().to_owned();
+                    let p = s.set_proxy_pass.text.clone();
+                    s.settings.proxy_username = if u.is_empty() { None } else { Some(u) };
+                    s.settings.proxy_password = if p.is_empty() { None } else { Some(p) };
+                    s.toast("已保存代理认证");
+                },
             ));
         if !s.set_proxy_user.text.trim().is_empty() {
             auth_row = auth_row.child(button(
@@ -1538,6 +1548,7 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
     let mut accel_body = vec![
         thread_group(k, &[("关闭", !accel), ("启用", accel)], true, |s, i| {
             s.set_accel = i == 1;
+            s.settings.steam_accel = Some(i == 1);
         }),
         note(
             k,
@@ -1587,7 +1598,10 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
             "启用 IP 优选",
             &["自动向阿里 / 腾讯 / 360 / Google 的 DoH 查 cdn.steamusercontent.com 的候选 IP（再用几组 ECS 问出别的片区的节点），在本机逐个测速（TCP 握手 + 一次真实 HTTPS 校验），留下最快的节点。Steam 浏览加速启用后会自动从这里获取 IP；下载出口选「IP 优选」时会钉住这里最快的节点。关闭时 Steam 浏览加速会一并关闭，下载出口若为「IP 优选」则切回「跟随网络设置」。"],
             on,
-            |s| s.set_ipopt = !s.set_ipopt,
+            |s| {
+                s.set_ipopt = !s.set_ipopt;
+                s.settings.ip_optimize = Some(s.set_ipopt);
+            },
         )],
     ));
     if on {
@@ -1634,6 +1648,11 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
                     .placeholder("例如 203.0.113.10，留空 = 自动选优")
                     .width(Some(360.0))
                     .on_edit(|s: &mut App| &mut s.set_cdn_ip)
+                    .on_submit(|s: &mut App, _tx: &mut Tx| {
+                        let v = s.set_cdn_ip.text.trim().to_owned();
+                        s.settings.download_cdn_ip = if v.is_empty() { None } else { Some(v) };
+                        s.toast("已保存 CDN 节点");
+                    })
                     .build(k),
             )
             .child(note(
@@ -1993,7 +2012,11 @@ fn sec_download(s: &App, k: &Kit) -> El {
                         ("小块队列", "下完一块再取下一块", strategy == 0),
                         ("按线程均分", "一人一段下到底", strategy != 0),
                     ],
-                    |s, i| s.set_strategy = i,
+                    |s, i| {
+                        s.set_strategy = i;
+                        s.settings.download_strategy =
+                            Some(if i == 0 { "queue" } else { "segmented" }.to_owned());
+                    },
                 ),
                 note(
                     k,
@@ -2007,7 +2030,9 @@ fn sec_download(s: &App, k: &Kit) -> El {
             false,
             vec![
                 thread_group(k, &block_opts, block_enabled, |s, i| {
-                    s.set_block_mb = [1u32, 2, 4, 8, 16][i.min(4)];
+                    let v = [1u32, 2, 4, 8, 16][i.min(4)];
+                    s.set_block_mb = v;
+                    s.settings.download_block_mb = Some(v as u64);
                 }),
                 note(
                     k,

@@ -140,6 +140,9 @@ struct App {
     settings: SettingsFile,
     /// 原始 settings.json：写回时只改我们动过的键，未知字段原样保留
     settings_raw: serde_json::Value,
+    /// 上次落盘的设置快照：`poll` 里比对出被界面改过的字段再写回 settings.json
+    settings_snapshot: serde_json::Value,
+    settings_check_at: Instant,
     toast: Option<Toast>,
     confirm: Option<ConfirmBox>,
     prompt: Option<PromptBox>,
@@ -844,6 +847,45 @@ impl App {
             kind: 2,
             until: Instant::now() + Duration::from_millis(4200),
         });
+    }
+
+    /// 把界面改过的设置字段写回 settings.json（与上次落盘的快照比对，只写变化的键）
+    fn sync_settings(&mut self) -> bool {
+        let Ok(now) = serde_json::to_value(&self.settings) else {
+            return false;
+        };
+        let (Some(cur), Some(prev)) = (
+            now.as_object(),
+            self.settings_snapshot.as_object(),
+        ) else {
+            return false;
+        };
+        let mut changed: Vec<(String, serde_json::Value)> = Vec::new();
+        for (k, v) in cur {
+            if prev.get(k) != Some(v) {
+                changed.push((k.clone(), v.clone()));
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        if !self.settings_raw.is_object() {
+            self.settings_raw = serde_json::json!({});
+        }
+        if let Some(obj) = self.settings_raw.as_object_mut() {
+            for (k, v) in &changed {
+                if v.is_null() {
+                    obj.remove(k);
+                } else {
+                    obj.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        if let Err(e) = data::save_settings_raw(&self.settings_raw) {
+            self.toast_err(format!("保存设置失败：{e}"));
+        }
+        self.settings_snapshot = now;
+        true
     }
 
     /// 改一个设置键并写回 settings.json（失败只提示，不影响内存里的状态）
@@ -1619,8 +1661,23 @@ fn init() -> App {
     let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
     let set_gamedir_input = rune::TextEdit::new(settings.game_dir.as_deref().unwrap_or(""));
     let set_args_input = rune::TextEdit::new(settings.launch_options.as_deref().unwrap_or(""));
-    let set_ipopt = settings.download_cdn_optimize.unwrap_or(false);
+    let set_ipopt = settings
+        .ip_optimize
+        .unwrap_or_else(|| settings.download_cdn_optimize.unwrap_or(false));
     let set_bulk = settings.bulk_confirm_threshold.unwrap_or(20);
+    let set_page_size = settings.server_page_size.unwrap_or(200);
+    let set_accel = settings.steam_accel.unwrap_or(false);
+    let set_strategy = if settings.download_strategy.as_deref() == Some("segmented") {
+        1
+    } else {
+        0
+    };
+    let set_block_mb = settings.download_block_mb.unwrap_or(8) as u32;
+    let set_proxy_user = rune::TextEdit::new(settings.proxy_username.as_deref().unwrap_or(""));
+    let set_proxy_pass = rune::TextEdit::new(settings.proxy_password.as_deref().unwrap_or(""));
+    let set_cdn_ip = rune::TextEdit::new(settings.download_cdn_ip.as_deref().unwrap_or(""));
+    let settings_snapshot =
+        serde_json::to_value(&settings).unwrap_or_else(|_| serde_json::json!({}));
     let srv_region = [
         "asia", "eu", "us-east", "us-west", "sa", "au", "me", "af", "all",
     ]
@@ -1649,6 +1706,8 @@ fn init() -> App {
         nav: 0,
         settings,
         settings_raw,
+        settings_snapshot,
+        settings_check_at: Instant::now(),
         toast: None,
         confirm: None,
         prompt: None,
@@ -1702,22 +1761,22 @@ fn init() -> App {
         set_dark: false,
         set_skin: 0,
         set_accent: 0,
-        set_accel: false,
+        set_accel,
         set_ipopt,
         set_net_range: 0,
-        set_page_size: 200,
+        set_page_size,
         set_bulk,
-        set_strategy: 0,
-        set_block_mb: 8,
+        set_strategy,
+        set_block_mb,
         set_key_input,
         set_show_key: false,
         set_proxy_input,
-        set_proxy_user: rune::TextEdit::new(""),
-        set_proxy_pass: rune::TextEdit::new(""),
+        set_proxy_user,
+        set_proxy_pass,
         set_update_url,
         set_gamedir_input,
         set_args_input,
-        set_cdn_ip: rune::TextEdit::new(""),
+        set_cdn_ip,
         vpk_input: rune::TextEdit::new(""),
         vpk_filter: rune::TextEdit::new(""),
         vpk: None,
@@ -1797,6 +1856,13 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
 
     let now = Instant::now();
     let mut dirty = false;
+    // 设置页改了字段后自动写回 settings.json（每 120ms 比对一次，避免每帧序列化）
+    if now >= s.settings_check_at {
+        s.settings_check_at = now + Duration::from_millis(120);
+        if s.sync_settings() {
+            dirty = true;
+        }
+    }
     if let Some(t) = &s.toast {
         if Instant::now() >= t.until {
             s.toast = None;
