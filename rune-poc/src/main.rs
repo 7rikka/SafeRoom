@@ -1022,15 +1022,73 @@ impl App {
         self.toast(format!("已找到游戏目录：{}", loc.game_dir));
     }
 
+    fn active_lib_root(&self) -> PathBuf {
+        self.settings
+            .active_library()
+            .map(|l| PathBuf::from(&l.path))
+            .unwrap_or_else(|| PathBuf::from(MOD_ROOT))
+    }
+
+    /// 单个 MOD 启停：更新内存并写回库内 state.json
+    fn set_mod_enabled(&mut self, idx: usize, on: bool) {
+        let Some(m) = self.mods.get_mut(idx) else {
+            return;
+        };
+        if m.enabled == on {
+            return;
+        }
+        m.enabled = on;
+        let key = m.key.clone();
+        if on {
+            self.enabled.insert(key.clone());
+        } else {
+            self.enabled.remove(&key);
+        }
+        let root = self.active_lib_root();
+        if let Err(e) = data::update_enabled_state(&root, &[(key, on)]) {
+            self.toast_err(format!("保存启用状态失败：{e}"));
+        }
+        self.recompute();
+    }
+
     fn toggle(&mut self, idx: usize) {
-        if let Some(m) = self.mods.get_mut(idx) {
-            m.enabled = !m.enabled;
-            let key = m.key.clone();
-            if m.enabled {
-                self.enabled.insert(key);
-            } else {
-                self.enabled.remove(&key);
+        let Some(m) = self.mods.get(idx) else { return };
+        let next = !m.enabled;
+        self.set_mod_enabled(idx, next);
+    }
+
+    /// 整库启用 / 禁用（一次写回 state.json）
+    fn set_all_enabled(&mut self, on: bool) {
+        let mut updates: Vec<(String, bool)> = Vec::new();
+        for m in self.mods.iter_mut() {
+            if m.enabled != on {
+                m.enabled = on;
+                updates.push((m.key.clone(), on));
             }
+        }
+        for m in &self.mods {
+            if m.enabled {
+                self.enabled.insert(m.key.clone());
+            } else {
+                self.enabled.remove(&m.key);
+            }
+        }
+        if updates.is_empty() {
+            self.toast_info(if on {
+                "库内 MOD 已经全部启用"
+            } else {
+                "库内 MOD 已经全部禁用"
+            });
+            return;
+        }
+        let root = self.active_lib_root();
+        match data::update_enabled_state(&root, &updates) {
+            Ok(()) => self.toast(format!(
+                "已{} {} 个 MOD",
+                if on { "启用" } else { "禁用" },
+                updates.len()
+            )),
+            Err(e) => self.toast_err(format!("保存启用状态失败：{e}")),
         }
         self.recompute();
     }

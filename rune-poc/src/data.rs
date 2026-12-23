@@ -101,6 +101,30 @@ fn bare_subject(label: &str) -> String {
     }
 }
 
+/// 把若干条启停状态写回 `<库>/.saferoom/state.json`（保留其它键与未知字段）
+pub fn update_enabled_state(lib_root: &Path, updates: &[(String, bool)]) -> Result<(), String> {
+    let dir = lib_root.join(".saferoom");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建状态目录：{e}"))?;
+    let path = dir.join("state.json");
+    let mut root: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.get("enabled").map(|v| v.is_object()).unwrap_or(false) {
+        root["enabled"] = serde_json::json!({});
+    }
+    if let Some(obj) = root.get_mut("enabled").and_then(|v| v.as_object_mut()) {
+        for (k, v) in updates {
+            obj.insert(k.clone(), serde_json::Value::Bool(*v));
+        }
+    }
+    let text = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &text).map_err(|e| format!("写入 state.json 失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("替换 state.json 失败：{e}"))
+}
+
 /// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
 /// 封面在 `<库>/<工坊 id>/<封面文件>`。
 pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
@@ -159,7 +183,8 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             .or_else(|| non_empty(e.workshop_description.as_deref()))
             .unwrap_or("")
             .to_owned();
-        let is_enabled = state.enabled.get(&key).copied().unwrap_or(false) || e.enabled;
+        // 库内 state.json 是启停的权威记录；没记过的条目退回扫描时的值
+        let is_enabled = state.enabled.get(&key).copied().unwrap_or(e.enabled);
         if is_enabled {
             enabled.insert(key.clone());
         }

@@ -244,10 +244,11 @@ fn toolbar(s: &App, k: &Kit) -> El {
             &CHECK,
             selected > 0,
             |s: &mut App, _tx: &mut Tx| {
-                for m in s.mods.iter_mut() {
-                    m.enabled = true;
+                if let Some(idx) = s.selected {
+                    s.set_mod_enabled(idx, true);
+                } else {
+                    s.set_all_enabled(true);
                 }
-                s.recompute();
             },
         ))
         .child(tool_button(
@@ -256,10 +257,11 @@ fn toolbar(s: &App, k: &Kit) -> El {
             &X,
             selected > 0,
             |s: &mut App, _tx: &mut Tx| {
-                for m in s.mods.iter_mut() {
-                    m.enabled = false;
+                if let Some(idx) = s.selected {
+                    s.set_mod_enabled(idx, false);
+                } else {
+                    s.set_all_enabled(false);
                 }
-                s.recompute();
             },
         ))
         .child(
