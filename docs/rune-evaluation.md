@@ -236,3 +236,57 @@ fn mod_card(mod_: &ModView, tx: &Tx) -> El {
 - Rune 示例索引：<https://github.com/anomalyco/rune/blob/dev/examples/README.md>
 - 从 React / Electron 迁移说明：`REACT.md`、`ELECTRON.md`
 - Rune 组件库：`rune-kit` / <https://anoma.ly/rune/components/>
+
+## 12. 补充对比：改用 egui 会怎样
+
+> 以下为 2026-12-23 对 [emilk/egui](https://github.com/emilk/egui) 的核对结论。egui 是纯 Rust **即时模式** GUI 库，`eframe` 是官方应用框架（`egui-winit` + `egui-glow` / `egui-wgpu`）。
+
+### 12.1 结论
+
+**egui 同样能实现 SafeRoom 的功能对等，而且工程风险明显低于 Rune；代价是视觉还原和"现代精致感"要自己补，毛玻璃没有现成方案。**
+
+- 论"能不能做"：能。多窗口（viewport）、托盘（`tray-icon`）、菜单（`muda`）、文件对话框（`rfd`）、剪贴板（`arboard` / 内置）、拖放（`raw.dropped_files`）、虚拟列表（`ScrollArea::show_rows` / `TableBuilder`）、图片（`egui_extras` / 自建 `TextureHandle`）、SVG（`resvg`）、Canvas 自绘（`Painter`）、中文输入（winit IME + `TextEdit`）、无障碍（AccessKit）、无头测试（`egui_kittest`）都有成熟方案。
+- 论"好不好看"：egui 默认是工具/调试器风格，**样式系统不如 CSS 强大**，没有 Rune 那样的弹簧动画、`backdrop_blur` 和精细布局 DSL。想还原现在的留白/雾璃两套皮肤、卡片圆角阴影、层次分明的抽屉与动效，需要大量自定义绘制和主题封装。
+- 论"风险"：egui 社区大、文档全、版本发布频繁（2026 年已到 0.36 线），但官方同样声明接口仍在变化、会有破坏性更新；不过比 Rune 的"锁 git rev + 只收 issue + 示例当文档"稳得多。
+- 论"工作量"：同样要重写 8.5 万行前端，但 egui 对表格/表单/检查器类页面（SafeRoom 的工具箱、设置、冲突列表）更顺手，**功能对齐大概能比 Rune 快 20–30%**；若要求视觉高度还原，补自定义主题/动效/模糊的时间会把差距吃回去。
+
+### 12.2 egui vs Rune 关键差异
+
+| 维度 | egui / eframe | Rune | 对 SafeRoom 的影响 |
+|---|---|---|---|
+| 编程模型 | 即时模式：每帧重建 UI，状态自己持有 | 声明式 `El` 树 + `Tracked`/`Selector`/`Live`，带记忆化 | egui 写起来直接，但复杂页面状态借用较啰嗦；Rune 更接近 Vue 心智 |
+| 成熟度/生态 | 多年积累、社区大、crate 多（`egui_extras`、`egui_dock`、`egui_plot`、`egui_commonmark`、`egui_kittest`…） | pre-release、示例为主、生态小、只收 issue | egui 排障和招人更容易 |
+| 版本稳定性 | 0.x 频繁发布，有破坏性更新但有 changelog/文档 | 必须锁 `dev` 的 git rev，API 变动更快 | egui 明显更稳 |
+| 布局能力 | 水平/垂直/网格/`ScrollArea`，没有 Flexbox/Grid 那套 | 自研布局，支持 Flexbox / CSS Grid / Block | SafeRoom 的复杂响应式布局 Rune 更省事 |
+| 文本/中文 | 需自备 CJK 字体；基础排版够用，复杂塑形弱；`TextEdit` 支持 IME | Parley 塑形 + CJK 分词 + 富文本 + IMM32 IME | 两者都要 PoC 验证中文输入与字体回退；Rune 文本能力更强 |
+| 动效 | `animate_bool_with_time` 等基础补间，弹簧要自己写 | 内置 `Spring`、`Transition`（退场保持）、`Live` 高频值 | Rune 更接近现有 CSS 过渡体验 |
+| 毛玻璃/系统材质 | 无内置 `backdrop-filter`；整窗可用 `window-vibrancy` 开 Mica/Acrylic，面板级模糊要自研离屏+模糊 shader | 内置 `backdrop_blur`、`WindowBackdrop`、`system_material` | **雾璃皮肤是 egui 最大短板** |
+| 自绘/Canvas | `Painter` 很成熟，画图表/VTF 像素很顺手 | `Shape` / `Path` / `canvas` / `Pixels` 也够用 | 平手 |
+| 虚拟列表/表格 | `ScrollArea::show_rows`、`TableBuilder` 成熟 | `virtual_rows` / `virtual_items` | 平手 |
+| 托盘/多窗口/对话框 | 需组合 `tray-icon`、`muda`、`rfd`、viewport 等多个 crate，自行胶水 | 框架内置 `App::tray`、`App::menu`、`open_window`、`file_dialog` | Rune 集成度更高；egui 组合也不难 |
+| 无头测试 | `egui_kittest` 可做快照与交互测试 | 内置 `--snap`/`--tree`/`--script`/`--video` | Rune 工具链更完整，egui 够用 |
+| 性能特征 | 空闲不重绘；交互/动画期间每帧重建 UI，复杂页面 CPU 略高；虚拟化后列表没问题 | 保留树 + 记忆化 + 脏区追踪，复杂页面更省 | 两者都远轻于 WebView2；egui 复杂页需注意拆分与缓存 |
+| 包体/内存 | 小（几 MB～十几 MB），无 WebView2 | 小，无 WebView2 | 都满足去 WebView2 的目标 |
+| 打包/更新 | `cargo build` + 现有 NSIS/MSI；`self_update` 等 crate | `rune bundle` / `rune-update`，Windows 链路需验证 | egui 更可控 |
+| 许可 | MIT / Apache-2.0 | MIT | 都兼容 |
+
+### 12.3 用 egui 的落地方式（若选它）
+
+- 壳层：`eframe` + `egui-wgpu`（或 glow）；无边框窗口 + 自绘标题栏（`viewport().with_decorations(false)` + `Window::drag` 区域 + 自绘最小化/最大化/关闭）；托盘 `tray-icon`；原生菜单 `muda`；对话框 `rfd`；通知 `notify-rust`；单实例/深链用对应 crate 或保留现有 Rust 逻辑。
+- 多窗口：主窗口 + 托盘菜单/通知/调试窗用 `show_viewport` 或独立 `eframe` 窗口；托盘菜单也可以直接用 `muda` 原生菜单，省掉 `TrayMenu.vue`。
+- 组件层：先写一套内部 `ui/` 模块（主题 token、Button、Input、Tag、Card、Drawer、Modal、Toast、Table、VirtualGrid、Tooltip、ContextMenu），统一 `Visuals`/`Style`，否则每个页面各写一套会失控。
+- 毛玻璃：两条路——(a) 接受降级：雾璃皮肤改为半透明深色面板 + 整窗 `window-vibrancy`（Mica/Acrylic），不做面板级模糊；(b) 自研：把内容渲染到离屏纹理，用 wgpu 做 backdrop blur 再合成，工作量不小，且要处理裁剪/圆角/滚动同步。
+- 字体：启动时注册系统/内置中文字体（如 Noto Sans SC / 微软雅黑），按 4 档字号缩放 `TextStyle`；图标统一用 `egui-phosphor` 或预栅格化 SVG。
+- 图片：后端继续产出缩略图缓存；前端用 `egui_extras` 的 image loader 或自己解码成 `ColorImage` → `TextureHandle`；VTF 直接后端解码 RGBA 上传纹理。
+- 异步：GUI 线程绝不阻塞，后台任务用 channel + `ctx.request_repaint()` 回推，沿用 Rune 方案的 `saferoom-app` 状态层。
+- 测试：`egui_kittest` 做核心页面快照与交互回归；性能上对长列表用 `show_rows`，避免把上万行一次性塞进 `ScrollArea`。
+
+### 12.4 选型建议
+
+| 如果更看重… | 建议 |
+|---|---|
+| 尽快功能对齐、工程稳妥、生态与文档、表格/表单类工具页 | **egui**（风险最低的纯 Rust 方案） |
+| 还原现有精致视觉（雾璃毛玻璃、弹簧动效、复杂响应式布局）、统一现代 UI 组件 | **Rune**（更贴合设计，但要接受 pre-release 风险） |
+| 不想冒重写风险，只想降内存/去 WebView2 依赖 | 先做 egui PoC；仍不满意再考虑 Rune 或继续优化 Tauri |
+
+**对 SafeRoom 的具体判断**：SafeRoom 的页面以「列表 + 抽屉 + 表格 + 表单 + 工具检查器」为主，egui 的 `TableBuilder` / `show_rows` / `Painter` 很合适，功能迁移阻力比 Rune 小；真正的短板是雾璃皮肤的面板级毛玻璃和整体视觉还原。如果团队接受「先功能对等、视觉逐步打磨」或接受毛玻璃降级为整窗 Mica/Acrylic，**egui 是比 Rune 更稳的落地方案**；如果视觉还原是硬指标，Rune 的现成能力更接近目标。无论选哪个，都建议先用 1–2 周 PoC 验证中文输入、托盘、虚拟列表、图片/ VTF 预览和打包更新。
