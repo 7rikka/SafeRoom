@@ -19,6 +19,7 @@ use serde::Deserialize;
 mod characters;
 mod data;
 mod favorites;
+mod groups;
 mod icons;
 mod net;
 mod perf;
@@ -92,6 +93,9 @@ enum MenuAct {
     RenameMod(usize),
     DeleteTrash(Vec<String>),
     DeleteForever(Vec<String>),
+    GroupToggle(String),
+    GroupRename(String),
+    GroupDelete(String),
 }
 
 /// 文本输入弹窗（对应原版 `PromptDialog.vue` / `usePrompt.promptText`）
@@ -108,6 +112,8 @@ struct PromptBox {
 
 enum PromptAct {
     RenameMod { idx: usize },
+    NewGroup { members: Vec<String> },
+    RenameGroup { id: String },
 }
 
 struct MenuState {
@@ -118,11 +124,22 @@ struct MenuState {
     sub: Option<usize>,
 }
 
+/// 库页里的一块：单个 MOD 或一个合集（合集成员默认隐藏，只在合集里出现）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Mod(usize),
+    Group(usize),
+}
+
 struct App {
     kit: Kit,
     mods: Vec<ModItem>,
     enabled: HashSet<String>,
-    shown: Vec<usize>,
+    shown: Vec<Block>,
+    /// 库内合集（groups.json）
+    groups: Vec<groups::Group>,
+    /// 展开的合集 id（展开后在合集块后面列出成员）
+    expanded_groups: Vec<String>,
     counts: [usize; 4],
     filter_labels: Vec<String>,
     query: rune::TextEdit,
@@ -294,6 +311,24 @@ struct App {
 impl App {
     fn recompute(&mut self) {
         let q = self.query.text.trim().to_lowercase();
+        let filter = self.filter;
+        let filter_ok = |m: &ModItem| match filter {
+            0 => true,
+            1 => m.enabled,
+            2 => !m.enabled,
+            3 => m.is_workshop,
+            _ => !m.is_workshop,
+        };
+        // 每个 MOD（按 key 小写）属于哪个合集
+        let mut group_of: HashMap<String, usize> = HashMap::new();
+        for (gi, g) in self.groups.iter().enumerate() {
+            for m in &g.members {
+                group_of
+                    .entry(m.replace('\\', "/").to_ascii_lowercase())
+                    .or_insert(gi);
+            }
+        }
+        // 统计仍按整库（不受合集隐藏影响）
         let mut base: Vec<usize> = Vec::with_capacity(self.mods.len());
         for (i, m) in self.mods.iter().enumerate() {
             if !q.is_empty() && !m.matches(&q) {
@@ -313,30 +348,102 @@ impl App {
             format!("创意工坊 {}", shop),
             format!("本地导入 {}", local),
         ];
-        let filter = self.filter;
-        let mut shown: Vec<usize> = base
-            .into_iter()
-            .filter(|&i| {
-                let m = &self.mods[i];
-                match filter {
-                    0 => true,
-                    1 => m.enabled,
-                    2 => !m.enabled,
-                    3 => m.is_workshop,
-                    _ => !m.is_workshop,
+
+        // 成员列表：每个合集可见的成员（按合集内顺序）
+        let member_idx = |g: &groups::Group| -> Vec<usize> {
+            g.members
+                .iter()
+                .filter_map(|mk| {
+                    let k = mk.replace('\\', "/").to_ascii_lowercase();
+                    self.mods.iter().position(|m| m.key.to_lowercase() == k)
+                })
+                .collect()
+        };
+        // 合集可见性：有成员，且（无查询或名称/成员命中）且（无筛选或成员命中筛选）
+        let mut visible_groups: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (gi, g) in self.groups.iter().enumerate() {
+            let members = member_idx(g);
+            if members.is_empty() {
+                continue;
+            }
+            let name_hit = q.is_empty() || g.name.to_lowercase().contains(&q);
+            let q_ok = name_hit || members.iter().any(|&i| self.mods[i].matches(&q));
+            let f_ok = filter == 0 || members.iter().any(|&i| filter_ok(&self.mods[i]));
+            if q_ok && f_ok {
+                visible_groups.push((gi, members));
+            }
+        }
+        let mut shown: Vec<Block> = Vec::new();
+        if self.sort == 3 {
+            // 按加载顺序：合集在第一顺位成员出现的位置占一块
+            let mut emitted: HashSet<usize> = HashSet::new();
+            for i in 0..self.mods.len() {
+                let k = self.mods[i].key.replace('\\', "/").to_ascii_lowercase();
+                if let Some(&gi) = group_of.get(&k) {
+                    if emitted.insert(gi) {
+                        if let Some((_, members)) =
+                            visible_groups.iter().find(|(g, _)| *g == gi)
+                        {
+                            shown.push(Block::Group(gi));
+                            if self.expanded_groups.contains(&self.groups[gi].id) {
+                                for &mi in members {
+                                    if filter_ok(&self.mods[mi])
+                                        && (q.is_empty() || self.mods[mi].matches(&q))
+                                    {
+                                        shown.push(Block::Mod(mi));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
                 }
-            })
-            .collect();
-        match self.sort {
-            1 => shown.sort_by(|&a, &b| {
-                self.mods[a]
-                    .title
-                    .to_lowercase()
-                    .cmp(&self.mods[b].title.to_lowercase())
-            }),
-            2 => shown.sort_by(|&a, &b| self.mods[b].size.cmp(&self.mods[a].size)),
-            // 3 = 按加载优先级：`load_data` 已按 order.json 排好，保持原顺序
-            _ => {}
+                if (q.is_empty() || self.mods[i].matches(&q)) && filter_ok(&self.mods[i]) {
+                    shown.push(Block::Mod(i));
+                }
+            }
+        } else {
+            let mut mods: Vec<usize> = base
+                .into_iter()
+                .filter(|&i| {
+                    let k = self.mods[i].key.replace('\\', "/").to_ascii_lowercase();
+                    !group_of.contains_key(&k) && filter_ok(&self.mods[i])
+                })
+                .collect();
+            match self.sort {
+                1 => mods.sort_by(|&a, &b| {
+                    self.mods[a]
+                        .title
+                        .to_lowercase()
+                        .cmp(&self.mods[b].title.to_lowercase())
+                }),
+                2 => mods.sort_by(|&a, &b| self.mods[b].size.cmp(&self.mods[a].size)),
+                _ => {}
+            }
+            let mut gs = visible_groups.clone();
+            if self.sort == 1 {
+                gs.sort_by(|a, b| {
+                    self.groups[a.0]
+                        .name
+                        .to_lowercase()
+                        .cmp(&self.groups[b.0].name.to_lowercase())
+                });
+            }
+            for (gi, members) in gs {
+                shown.push(Block::Group(gi));
+                if self.expanded_groups.contains(&self.groups[gi].id) {
+                    for mi in members {
+                        if filter_ok(&self.mods[mi])
+                            && (q.is_empty() || self.mods[mi].matches(&q))
+                        {
+                            shown.push(Block::Mod(mi));
+                        }
+                    }
+                }
+            }
+            for i in mods {
+                shown.push(Block::Mod(i));
+            }
         }
         self.shown = shown;
     }
@@ -933,6 +1040,8 @@ impl App {
         let (mods, enabled) = data::load_data(&root);
         self.mods = mods;
         self.enabled = enabled;
+        self.groups = groups::load(&root);
+        self.expanded_groups.clear();
         self.selected = None;
         self.picked.clear();
         self.filter = 0;
@@ -1182,14 +1291,11 @@ impl App {
             self.toast_info("搜索或筛选时不能调整顺序，清掉筛选再试");
             return;
         }
-        let Some(pos) = self.shown.iter().position(|&i| i == idx) else {
-            return;
-        };
-        let target = pos as i32 + delta;
-        if target < 0 || target as usize >= self.shown.len() {
+        let target = idx as i32 + delta;
+        if target < 0 || target as usize >= self.mods.len() {
             return;
         }
-        let other = self.shown[target as usize];
+        let other = target as usize;
         self.mods.swap(idx, other);
         if self.selected == Some(idx) {
             self.selected = Some(other);
@@ -1395,6 +1501,12 @@ impl App {
             }
             // 重新扫一遍库：清掉已删文件的缓存、顺序表与启停记录
             let _ = scan::scan(&root);
+            let mut gs = groups::load(&root);
+            for g in gs.iter_mut() {
+                g.members.retain(|m| !deleted.contains(m));
+            }
+            gs.retain(|g| !g.members.is_empty());
+            let _ = groups::save(&root, &gs);
             let keep: Vec<String> = self
                 .picked
                 .iter()
@@ -1543,7 +1655,74 @@ impl App {
             MenuAct::RenameMod(idx) => self.open_rename_mod(idx),
             MenuAct::DeleteTrash(files) => self.open_delete_confirm(files, false),
             MenuAct::DeleteForever(files) => self.open_delete_confirm(files, true),
+            MenuAct::GroupToggle(id) => self.toggle_group_expand(&id),
+            MenuAct::GroupRename(id) => self.open_rename_group_prompt(&id),
+            MenuAct::GroupDelete(id) => self.delete_group(&id),
         }
+    }
+
+    /// 合集右键菜单（对应原版 `openGroupMenu` 的基础几项）
+    fn open_group_menu(&mut self, gi: usize, x: f32, y: f32) {
+        let Some(g) = self.groups.get(gi) else { return };
+        let id = g.id.clone();
+        let expanded = self.expanded_groups.contains(&id);
+        let n = g.members.len();
+        let items = vec![
+            MenuItem {
+                label: if expanded {
+                    "收起成员".to_owned()
+                } else {
+                    "展开成员".to_owned()
+                },
+                icon: Some(&crate::icons::LAYERS),
+                hint: String::new(),
+                danger: false,
+                disabled: false,
+                divider: false,
+                sub: Vec::new(),
+                act: MenuAct::GroupToggle(id.clone()),
+            },
+            MenuItem {
+                label: "重命名".to_owned(),
+                icon: Some(&crate::icons::PENCIL),
+                hint: String::new(),
+                danger: false,
+                disabled: false,
+                divider: false,
+                sub: Vec::new(),
+                act: MenuAct::GroupRename(id.clone()),
+            },
+            MenuItem {
+                label: String::new(),
+                icon: None,
+                hint: String::new(),
+                danger: false,
+                disabled: false,
+                divider: true,
+                sub: Vec::new(),
+                act: MenuAct::None,
+            },
+            MenuItem {
+                label: if n > 0 {
+                    format!("解散合集（{n} 个成员）")
+                } else {
+                    "解散合集".to_owned()
+                },
+                icon: Some(&crate::icons::X),
+                hint: String::new(),
+                danger: true,
+                disabled: false,
+                divider: false,
+                sub: Vec::new(),
+                act: MenuAct::GroupDelete(id),
+            },
+        ];
+        self.menu = Some(MenuState {
+            x,
+            y,
+            items,
+            sub: None,
+        });
     }
 
     /// 打开重命名 MOD 输入框（对应原版详情抽屉里点标题改名）
@@ -1612,7 +1791,164 @@ impl App {
                     Err(e) => self.toast_err(e),
                 }
             }
+            PromptAct::NewGroup { members } => {
+                if text.is_empty() {
+                    return;
+                }
+                let root = self.active_lib_root();
+                match groups::create(&root, &text, &members) {
+                    Ok(g) => {
+                        let n = g.members.len();
+                        self.groups.push(g.clone());
+                        self.expanded_groups.push(g.id.clone());
+                        self.picked.clear();
+                        self.recompute();
+                        self.toast(format!("已建合集「{}」· {n} 个文件", g.name));
+                    }
+                    Err(e) => self.toast_err(format!("创建合集失败：{e}")),
+                }
+            }
+            PromptAct::RenameGroup { id } => {
+                let root = self.active_lib_root();
+                match groups::rename(&root, &id, &text) {
+                    Ok(()) => {
+                        if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                            g.name = text.clone();
+                        }
+                        self.recompute();
+                        self.toast(format!("已重命名合集为「{text}」"));
+                    }
+                    Err(e) => self.toast_err(format!("重命名合集失败：{e}")),
+                }
+            }
         }
+    }
+
+    /// 某个 MOD 属于哪个合集（下标）
+    fn group_of_key(&self, key: &str) -> Option<usize> {
+        let k = key.replace('\\', "/").to_ascii_lowercase();
+        self.groups.iter().position(|g| {
+            g.members
+                .iter()
+                .any(|m| m.replace('\\', "/").to_ascii_lowercase() == k)
+        })
+    }
+
+    /// 工具栏「新建合集」：用勾选的 MOD 建合集（对应原版 `onNewGroup`）
+    fn open_new_group_prompt(&mut self) {
+        let idxs = self.picked_indices();
+        if idxs.is_empty() {
+            self.toast_info("先选中要放进合集的 MOD（Ctrl 多选），再建合集");
+            return;
+        }
+        let members: Vec<String> = idxs.iter().map(|&i| self.mods[i].key.clone()).collect();
+        if members.iter().any(|m| self.group_of_key(m).is_some()) {
+            self.toast_info("选中的里有已在合集中的文件：合集不能再套合集，先从原来的合集里移出来");
+            return;
+        }
+        self.prompt = Some(PromptBox {
+            title: format!("新建合集 · {} 个文件", members.len()),
+            message: String::new(),
+            label: "合集名".to_owned(),
+            placeholder: "例如：死亡中心（3 部分）".to_owned(),
+            input: rune::TextEdit::new(""),
+            confirm_text: "创建".to_owned(),
+            allow_empty: false,
+            action: PromptAct::NewGroup { members },
+        });
+    }
+
+    fn open_rename_group_prompt(&mut self, id: &str) {
+        let Some(g) = self.groups.iter().find(|g| g.id == id) else {
+            return;
+        };
+        self.prompt = Some(PromptBox {
+            title: "重命名合集".to_owned(),
+            message: String::new(),
+            label: String::new(),
+            placeholder: String::new(),
+            input: rune::TextEdit::new(&g.name),
+            confirm_text: "保存".to_owned(),
+            allow_empty: false,
+            action: PromptAct::RenameGroup { id: id.to_owned() },
+        });
+    }
+
+    /// 解散合集：只删记录，不动文件（对应原版 `deleteGroup`）
+    fn delete_group(&mut self, id: &str) {
+        let Some(pos) = self.groups.iter().position(|g| g.id == id) else {
+            return;
+        };
+        let name = self.groups[pos].name.clone();
+        let n = self.groups[pos].members.len();
+        let root = self.active_lib_root();
+        match groups::remove(&root, id) {
+            Ok(()) => {
+                self.groups.remove(pos);
+                self.expanded_groups.retain(|x| x != id);
+                self.recompute();
+                self.toast(format!("已解散合集「{name}」，{n} 个文件恢复为独立 MOD"));
+            }
+            Err(e) => self.toast_err(format!("解散合集失败：{e}")),
+        }
+    }
+
+    fn toggle_group_expand(&mut self, id: &str) {
+        if let Some(pos) = self.expanded_groups.iter().position(|x| x == id) {
+            self.expanded_groups.remove(pos);
+        } else {
+            self.expanded_groups.push(id.to_owned());
+        }
+        self.recompute();
+    }
+
+    /// 合集整体启用 / 禁用（写回 state.json）
+    fn set_group_enabled(&mut self, gi: usize, on: bool) {
+        let Some(g) = self.groups.get(gi) else { return };
+        let keys: Vec<String> = g
+            .members
+            .iter()
+            .map(|m| m.replace('\\', "/").to_ascii_lowercase())
+            .collect();
+        let idxs: Vec<usize> = self
+            .mods
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| keys.contains(&m.key.to_ascii_lowercase()))
+            .map(|(i, _)| i)
+            .collect();
+        if idxs.is_empty() {
+            return;
+        }
+        let mut updates: Vec<(String, bool)> = Vec::new();
+        for &i in &idxs {
+            let Some(m) = self.mods.get_mut(i) else {
+                continue;
+            };
+            let key = m.key.clone();
+            if m.enabled != on {
+                m.enabled = on;
+                updates.push((key.clone(), on));
+            }
+            if on {
+                self.enabled.insert(key);
+            } else {
+                self.enabled.remove(&key);
+            }
+        }
+        if !updates.is_empty() {
+            let root = self.active_lib_root();
+            if let Err(e) = data::update_enabled_state(&root, &updates) {
+                self.toast_err(format!("保存启用状态失败：{e}"));
+            } else {
+                self.toast(format!(
+                    "已{}合集里的 {} 个 MOD",
+                    if on { "启用" } else { "禁用" },
+                    updates.len()
+                ));
+            }
+        }
+        self.recompute();
     }
 }
 
@@ -1656,6 +1992,7 @@ fn init() -> App {
         .map(|l| PathBuf::from(&l.path))
         .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
     let (mods, enabled) = data::load_data(&lib_root);
+    let groups = groups::load(&lib_root);
     let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
     let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
@@ -1690,6 +2027,8 @@ fn init() -> App {
         mods,
         enabled,
         shown: Vec::new(),
+        groups,
+        expanded_groups: Vec::new(),
         counts: [0; 4],
         filter_labels: Vec::new(),
         query: rune::TextEdit::new(""),

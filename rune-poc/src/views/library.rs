@@ -9,8 +9,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
-    ARROW_DOWN, ARROW_UP, CHECK, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST, PACKAGE, PENCIL,
-    PLAY, REFRESH, SEARCH, SHIELD, SWAP, TRASH, UPDATE, X,
+    ARROW_DOWN, ARROW_UP, CHECK, CHEVRON_RIGHT, CONFLICT, FOLDER, GRID, LAYERS, LISTS, LIST,
+    PACKAGE, PENCIL, PLAY, REFRESH, SEARCH, SHIELD, SWAP, TRASH, UPDATE, X,
 };
 use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
@@ -252,7 +252,9 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .child(tool_button(k, "检查更新", &UPDATE, selected > 0, |_s, _tx| {}))
         .child(tool_button(k, "校验", &CHECK, selected > 0, |_s, _tx| {}))
         .child(tool_button(k, "质检", &SHIELD, selected > 0, |_s, _tx| {}))
-        .child(tool_button(k, "新建合集", &PACKAGE, false, |_s, _tx| {}))
+        .child(tool_button(k, "新建合集", &PACKAGE, false, |s: &mut App, _tx: &mut Tx| {
+            s.open_new_group_prompt();
+        }))
         .child(tool_button(k, "清单", &LISTS, false, |_s, _tx| {}))
         .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, |_s, _tx| {}))
         .child(tool_button(k, "删除选中", &TRASH, selected > 0, |s: &mut App, _tx: &mut Tx| {
@@ -583,6 +585,198 @@ fn rank_btn(
     b
 }
 
+fn group_member_indices(s: &App, gi: usize) -> Vec<usize> {
+    let Some(g) = s.groups.get(gi) else {
+        return Vec::new();
+    };
+    g.members
+        .iter()
+        .filter_map(|mk| {
+            let k = mk.replace('\\', "/").to_ascii_lowercase();
+            s.mods
+                .iter()
+                .position(|m| m.key.replace('\\', "/").to_ascii_lowercase() == k)
+        })
+        .collect()
+}
+
+fn group_cover(s: &App, members: &[usize]) -> Option<rune::Image> {
+    for &mi in members {
+        let m = &s.mods[mi];
+        if m.cover.is_some() {
+            if let Ok(mut st) = s.store.lock() {
+                if let Some(im) = st.thumb(&m.key, m.cover.as_deref(), 300.0) {
+                    return Some(im);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn group_card(s: &App, gi: usize) -> El {
+    let k = &s.kit;
+    let c = &k.c;
+    let g = &s.groups[gi];
+    let members = group_member_indices(s, gi);
+    let all_on = !members.is_empty() && members.iter().all(|&i| s.mods[i].enabled);
+    let expanded = s.expanded_groups.contains(&g.id);
+    let img = group_cover(s, &members);
+    let mut cover = el().w_full().h(COVER_H).fill(c.layer_02);
+    if let Some(im) = img {
+        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+    } else {
+        cover = cover.center().child(icon(&PACKAGE, 38.0).color(c.text_faint));
+    }
+    let gid = g.id.clone();
+    col()
+        .key(format!("group-{}", g.id))
+        .w_full()
+        .h_full()
+        .fill(c.layer_01)
+        .radius(12.0)
+        .border(1.0, hex("#c62f24").unwrap().alpha(0.35))
+        .clip_rounded(12.0)
+        .hover_border(hex("#c62f24").unwrap().alpha(0.6))
+        .cursor(rune::Cursor::Pointer)
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
+            s.open_group_menu(gi, p.x, p.y);
+        })
+        .on_press(move |s: &mut App, _tx: &mut Tx| s.toggle_group_expand(&gid))
+        .child(cover)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(12.0)
+                .pt(10.0)
+                .pb(10.0)
+                .gap(4.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&PACKAGE, 14.0).color(hex("#ac261c").unwrap()))
+                        .child(
+                            text(g.name.clone())
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!("合集 · {} 个 MOD", members.len()))
+                        .font(k.ty.caption())
+                        .color(c.text_muted),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .center_y()
+                                .child(
+                                    icon(
+                                        if expanded { &ARROW_DOWN } else { &CHEVRON_RIGHT },
+                                        13.0,
+                                    )
+                                    .color(c.text_faint),
+                                )
+                                .child(
+                                    text(
+                                        if expanded { "收起成员" } else { "展开成员" }.to_owned(),
+                                    )
+                                    .font(k.ty.caption())
+                                    .color(c.text_faint),
+                                ),
+                        )
+                        .child(
+                            Switch::new(all_on)
+                                .label(g.name.clone())
+                                .hide_label()
+                                .on_toggle(move |s: &mut App| s.set_group_enabled(gi, !all_on))
+                                .build(k),
+                        ),
+                ),
+        )
+}
+
+fn group_row(s: &App, gi: usize) -> El {
+    let k = &s.kit;
+    let c = &k.c;
+    let g = &s.groups[gi];
+    let members = group_member_indices(s, gi);
+    let all_on = !members.is_empty() && members.iter().all(|&i| s.mods[i].enabled);
+    let expanded = s.expanded_groups.contains(&g.id);
+    let img = group_cover(s, &members);
+    let mut thumb = el()
+        .w(72.0)
+        .h(40.0)
+        .radius(6.0)
+        .clip_rounded(6.0)
+        .fill(c.layer_02);
+    if let Some(im) = img {
+        thumb = thumb.pixels_fit(im.pixels(), SurfaceFit::Fill);
+    } else {
+        thumb = thumb.center().child(icon(&PACKAGE, 18.0).color(c.text_faint));
+    }
+    let gid = g.id.clone();
+    row()
+        .key(format!("group-row-{}", g.id))
+        .w_full()
+        .h(LIST_ROW_H)
+        .fill(c.layer_01)
+        .radius(10.0)
+        .border(1.0, hex("#c62f24").unwrap().alpha(0.35))
+        .hover_border(hex("#c62f24").unwrap().alpha(0.6))
+        .px(10.0)
+        .gap(12.0)
+        .center_y()
+        .cursor(rune::Cursor::Pointer)
+        .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
+            s.open_group_menu(gi, p.x, p.y);
+        })
+        .on_press(move |s: &mut App, _tx: &mut Tx| s.toggle_group_expand(&gid))
+        .child(thumb)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&PACKAGE, 13.0).color(hex("#ac261c").unwrap()))
+                        .child(
+                            text(g.name.clone())
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    text(format!("合集 · {} 个 MOD", members.len()))
+                        .font(k.ty.caption())
+                        .color(c.text_muted),
+                ),
+        )
+        .child(
+            icon(if expanded { &ARROW_DOWN } else { &CHEVRON_RIGHT }, 14.0).color(c.text_faint),
+        )
+        .child(
+            Switch::new(all_on)
+                .label(g.name.clone())
+                .hide_label()
+                .on_toggle(move |s: &mut App| s.set_group_enabled(gi, !all_on))
+                .build(k),
+        )
+}
+
 fn content(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let scroll = col()
@@ -622,8 +816,14 @@ fn content(s: &App, k: &Kit) -> El {
                 .virtual_grid(
                     s.shown.len(),
                     (CELL_W, CELL_H),
-                    |s: &App, i| Cow::Borrowed(s.mods[s.shown[i]].key.as_str()),
-                    |s: &App, i| card(s, s.shown[i]),
+                    |s: &App, i| match s.shown[i] {
+                        crate::Block::Mod(mi) => Cow::Borrowed(s.mods[mi].key.as_str()),
+                        crate::Block::Group(gi) => Cow::Owned(format!("grp-{}", s.groups[gi].id)),
+                    },
+                    |s: &App, i| match s.shown[i] {
+                        crate::Block::Mod(mi) => card(s, mi),
+                        crate::Block::Group(gi) => group_card(s, gi),
+                    },
                 ),
         )
     } else {
@@ -635,8 +835,14 @@ fn content(s: &App, k: &Kit) -> El {
                 .virtual_rows(
                     s.shown.len(),
                     LIST_PITCH,
-                    |s: &App, i| Cow::Borrowed(s.mods[s.shown[i]].key.as_str()),
-                    |s: &App, i| list_row(s, s.shown[i]),
+                    |s: &App, i| match s.shown[i] {
+                        crate::Block::Mod(mi) => Cow::Borrowed(s.mods[mi].key.as_str()),
+                        crate::Block::Group(gi) => Cow::Owned(format!("grp-{}", s.groups[gi].id)),
+                    },
+                    |s: &App, i| match s.shown[i] {
+                        crate::Block::Mod(mi) => list_row(s, mi),
+                        crate::Block::Group(gi) => group_row(s, gi),
+                    },
                 ),
         )
     }
