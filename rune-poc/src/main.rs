@@ -3366,6 +3366,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn main() {
+    // 任务栏 / 标题栏 / Alt+Tab 图标：与主线共用同一枚应用图标（必须在 run 之前设置，之后开的窗口才带上）
+    let _ = rune::set_app_icon(&include_bytes!("../assets/icon.png")[..]);
     let spec = AppSpec {
         fonts: &[],
         families: (
