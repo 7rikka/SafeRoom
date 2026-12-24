@@ -104,6 +104,14 @@ pub struct WorkshopChild {
     pub preview_url: String,
 }
 
+/// 工坊网页的标签分组（「游戏内容 / 游戏模式」这层归类接口不提供，只能从网页补）
+#[derive(Clone, Debug, Default)]
+pub struct TagGroup {
+    /// 分组标题，已去掉结尾的冒号
+    pub label: String,
+    pub tags: Vec<String>,
+}
+
 #[derive(Default, Clone)]
 pub struct WorkshopItem {
     pub id: String,
@@ -131,6 +139,11 @@ pub struct WorkshopItem {
     pub cn_description: Option<String>,
     /// 工坊网页轮播截图（去掉查询串的原图地址）
     pub screenshots: Vec<String>,
+    /// 网页评分：1–5 的整数（Steam 不支持半星）+ 评价人数
+    pub rating: Option<u8>,
+    pub rating_count: Option<u64>,
+    /// 网页标签分组（内容 / 模式等）；抓不到时界面退回扁平 tags
+    pub tag_groups: Vec<TagGroup>,
 }
 
 fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -246,6 +259,9 @@ fn parse_detail(v: &Value, id: &str) -> WorkshopItem {
         cn_title: None,
         cn_description: None,
         screenshots: Vec::new(),
+        rating: None,
+        rating_count: None,
+        tag_groups: Vec::new(),
     }
 }
 
@@ -484,12 +500,101 @@ fn parse_screenshots(html: &str) -> Vec<String> {
     out
 }
 
+/// 网页评分：`<div class="fileRatingDetails"><img src="…/5-star_large.png">`。
+/// 星级只可能是 1–5 的整数，从图片文件名里取；评价数在 `numRatings` 里。
+fn parse_rating(html: &str) -> (Option<u8>, Option<u64>) {
+    let rating = html.find("fileRatingDetails").and_then(|at| {
+        // 只看这一段，避免误伤页面别处的 `-star_` 图片
+        let seg = window_from(html, at, 400);
+        let star = seg.find("-star")?;
+        let head = &seg[..star];
+        let digits: String = head
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        digits.parse::<u8>().ok().filter(|v| (1..=5).contains(v))
+    });
+
+    let rating_count = extract_div_text(html, "numRatings").and_then(|text| {
+        let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    });
+
+    (rating, rating_count)
+}
+
+/// 网页 tag 分组：每个 `<div class="workshopTags">` 里有一个
+/// `<span class="workshopTagsTitle">Game Content:&nbsp;</span>` 加若干 `<a>标签</a>`。
+/// 接口给的 tag 是扁平的，丢了「内容 / 模式」这层归类，只能从这里补。
+fn parse_tag_groups(html: &str) -> Vec<TagGroup> {
+    let mut groups = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = html[pos..].find("class=\"workshopTags\"") {
+        let at = pos + rel;
+        // 整块到下一个 `</div>` 就够：这块本身不嵌套，标签都在 `<a>` 里
+        let end = html[at..]
+            .find("</div>")
+            .map(|e| at + e)
+            .unwrap_or(html.len());
+        let block = &html[at..end];
+        pos = end;
+
+        let label = block
+            .find("workshopTagsTitle")
+            .and_then(|t| {
+                let after = &block[t..];
+                let open = after.find('>')? + t + 1;
+                let close = block[open..].find("</span>")? + open;
+                Some(html_to_text(&block[open..close]))
+            })
+            .map(|t| {
+                t.trim()
+                    .trim_end_matches([':', '：'])
+                    .trim()
+                    .to_owned()
+            })
+            .unwrap_or_default();
+        if label.is_empty() {
+            continue;
+        }
+
+        let mut tags = Vec::new();
+        let mut cursor = 0;
+        while let Some(open) = block[cursor..].find("<a ") {
+            let start = cursor + open;
+            let Some(gt) = block[start..].find('>') else {
+                break;
+            };
+            let content_at = start + gt + 1;
+            let Some(close) = block[content_at..].find("</a>") else {
+                break;
+            };
+            let text = html_to_text(&block[content_at..content_at + close]);
+            if !text.is_empty() {
+                tags.push(text);
+            }
+            cursor = content_at + close + 4;
+        }
+        if !tags.is_empty() {
+            groups.push(TagGroup { label, tags });
+        }
+    }
+    groups
+}
+
 #[derive(Default)]
 struct PageScrape {
     cn_title: Option<String>,
     cn_description: Option<String>,
     preview_url: Option<String>,
     screenshots: Vec<String>,
+    rating: Option<u8>,
+    rating_count: Option<u64>,
+    tag_groups: Vec<TagGroup>,
 }
 
 impl PageScrape {
@@ -498,6 +603,9 @@ impl PageScrape {
             && self.cn_description.is_none()
             && self.preview_url.is_none()
             && self.screenshots.is_empty()
+            && self.rating.is_none()
+            && self.rating_count.is_none()
+            && self.tag_groups.is_empty()
     }
 }
 
@@ -520,11 +628,15 @@ fn fetch_page(agent: &ureq::Agent, id: &str) -> Option<PageScrape> {
     let desc = description_inner(&html, "workshopItemDescription")
         .map(html_to_text)
         .unwrap_or_default();
+    let (rating, rating_count) = parse_rating(&html);
     let page = PageScrape {
         cn_title: (!title.is_empty()).then_some(title),
         cn_description: (!desc.is_empty()).then_some(desc),
         preview_url: parse_preview_image(&html),
         screenshots: parse_screenshots(&html),
+        rating,
+        rating_count,
+        tag_groups: parse_tag_groups(&html),
     };
     (!page.is_empty()).then_some(page)
 }
@@ -597,6 +709,9 @@ pub fn fetch_item(id: &str, settings: &SettingsFile) -> Result<WorkshopItem, Str
             }
         }
         item.screenshots = page.screenshots;
+        item.rating = page.rating;
+        item.rating_count = page.rating_count;
+        item.tag_groups = page.tag_groups;
     }
     if !item.preview_url.is_empty() {
         item.preview = get_bytes(&agent, &item.preview_url, 8 * 1024 * 1024).ok();

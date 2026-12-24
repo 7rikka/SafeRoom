@@ -26,6 +26,37 @@ pub fn workshop_tag_label(tag: &str) -> String {
     translate_tag(tag, "zh")
 }
 
+/// 工坊网页的标签分组标题（`Game Content` → 「游戏内容」），未收录的原样显示
+pub fn translate_tag_group(label: &str) -> String {
+    match label.trim() {
+        "Game Content" => "游戏内容",
+        "Game Modes" => "游戏模式",
+        "Infected" => "感染者",
+        "Survivors" => "幸存者",
+        "Weapons" => "武器",
+        "Items" => "物品",
+        "Maps" => "地图",
+        "Media" => "媒体",
+        "Miscellaneous" => "杂项",
+        "Other" => "其它",
+        "Tools" => "工具",
+        other => other,
+    }
+    .to_owned()
+}
+
+/// 一组标签按中文显示，去重（翻译后同名只留一个），保持原顺序
+pub fn translate_tag_list(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let text = translate_tag(tag, "zh");
+        if !out.iter().any(|t| *t == text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
 const TAG_ZH: &[(&str, &str)] = &[
     ("Campaigns", "战役"),
     ("Campaign", "战役"),

@@ -1944,12 +1944,96 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
     if !stats.is_empty() {
         info = info.child(row().w_full().gap(22.0).flex_wrap().children(stats));
     }
-    if !item.tags.is_empty() {
+    // 评分（网页）：整颗实心星，和工坊页一致；Steam 不支持半星
+    if let Some(r) = item.rating {
+        let filled = (r as usize).min(5);
+        let stars: Vec<El> = (0..5)
+            .map(|i| {
+                text("★")
+                    .font(TextStyle::new(13.0, 400.0))
+                    .color(if i < filled {
+                        crate::theme::tok::warn()
+                    } else {
+                        c.border_strong
+                    })
+            })
+            .collect();
+        let count = item
+            .rating_count
+            .map(|n| format!("{} 个评价", short_num(n)))
+            .unwrap_or_else(|| "已评级".to_owned());
         info = info.child(
             row()
-                .gap(6.0)
-                .flex_wrap()
-                .children(item.tags.iter().take(8).map(|t| neutral_chip(t, k))),
+                .center_y()
+                .gap(8.0)
+                .child(row().gap(1.0).children(stars))
+                .child(
+                    text(count)
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+    // 标签分组（网页）：内容 / 模式这类归类接口没有；抓不到就退回接口扁平标签
+    let tag_groups: Vec<(String, String)> = if !item.tag_groups.is_empty() {
+        item.tag_groups
+            .iter()
+            .filter_map(|g| {
+                let tags = crate::tags::translate_tag_list(&g.tags);
+                (!tags.is_empty()).then(|| {
+                    (
+                        crate::tags::translate_tag_group(&g.label),
+                        tags.join("、"),
+                    )
+                })
+            })
+            .collect()
+    } else {
+        let tags = crate::tags::translate_tag_list(&item.tags);
+        (!tags.is_empty())
+            .then(|| ("标签".to_owned(), tags.join("、")))
+            .into_iter()
+            .collect()
+    };
+    if !tag_groups.is_empty() {
+        info = info.child(
+            col()
+                .gap(4.0)
+                .children(tag_groups.into_iter().map(|(label, value)| {
+                    row()
+                        .w_full()
+                        .items_start()
+                        .gap(4.0)
+                        .child(
+                            text(label)
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(c.text_faint)
+                                .min_w(52.0),
+                        )
+                        .child(
+                            text(value)
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
+                        )
+                })),
+        );
+    }
+    // 网页没抓到评分与标签分组时的说明（和主线一致）
+    if item.rating.is_none()
+        && item.tag_groups.is_empty()
+        && (item.views > 0
+            || item.favorited > 0
+            || item.lifetime_favorited > 0
+            || item.time_created > 0)
+    {
+        info = info.child(
+            text("评分 / 标签分组 / 中文简介来自工坊网页，部分物品需登录 Steam 才能查看；这里不显示不影响下载与解析")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .wrap(),
         );
     }
     info = info.child(ws_desc_block(item, k));
