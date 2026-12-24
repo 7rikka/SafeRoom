@@ -1,7 +1,10 @@
 //! 下载页（对应原版 `src/views/DownloadsView.vue`）：出口切换、批量操作、概况、任务列表。
 
-use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, hex, icon, row, text};
-use rune_kit::{Kit, SegmentedControl};
+use rune::{
+    Anim, Color, Curve, Easing, El, Icon, Live, ScrollSpec, Shadow, TextStyle, Tx, col, el, hex,
+    icon, row, text,
+};
+use rune_kit::Kit;
 
 use crate::data::{format_relative, DownloadTask};
 use crate::icons::{
@@ -70,10 +73,26 @@ fn status_colors(status: &str) -> (Color, Color, Color) {
     }
 }
 
-/// 原版 `.chip` 小胶囊（高 18）
-fn chip(label: &str, fg: Color, bg: Color, border: Color, tracking: f32) -> El {
+/// 原版全局 `.chip`（高 22，px 8，字号 11.5，字距 0.2）
+fn chip(label: &str, fg: Color, bg: Color, border: Color) -> El {
     row()
-        .h(18.0)
+        .h(22.0)
+        .px(8.0)
+        .center_y()
+        .radius(999.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, 500.0).lh(13.75).tracking(0.2))
+                .color(fg),
+        )
+}
+
+/// 原版 `.chip.ws / .chip.cdn / .chip.proxy / .chip.direct`（字 9.5，px 6）
+fn chip_sm(label: &str, fg: Color, bg: Color, border: Color, tracking: f32) -> El {
+    row()
+        .h(22.0)
         .px(6.0)
         .center_y()
         .radius(999.0)
@@ -81,13 +100,13 @@ fn chip(label: &str, fg: Color, bg: Color, border: Color, tracking: f32) -> El {
         .border(1.0, border)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(9.5, 500.0).tracking(tracking))
+                .font(TextStyle::new(9.5, 500.0).lh(11.88).tracking(tracking))
                 .color(fg),
         )
 }
 
 fn ws_chip() -> El {
-    chip(
+    chip_sm(
         "创意工坊",
         crate::theme::tok::info_text(),
         crate::theme::tok::info().alpha(0.10),
@@ -102,7 +121,7 @@ fn egress_chip(task: &DownloadTask) -> El {
             Some(geo) => format!("节点 {geo} · {ip}"),
             None => format!("节点 {ip}"),
         };
-        return chip(
+        return chip_sm(
             &label,
             crate::theme::tok::ok_text(),
             crate::theme::tok::ok().alpha(0.12),
@@ -111,7 +130,7 @@ fn egress_chip(task: &DownloadTask) -> El {
         );
     }
     if task.proxy.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
-        return chip(
+        return chip_sm(
             "代理",
             crate::theme::tok::accent_text(),
             crate::theme::tok::accent().alpha(0.08),
@@ -120,7 +139,7 @@ fn egress_chip(task: &DownloadTask) -> El {
         );
     }
     if task.cdn == Some(true) {
-        return chip(
+        return chip_sm(
             "IP 优选",
             crate::theme::tok::ok_text(),
             crate::theme::tok::ok().alpha(0.12),
@@ -128,7 +147,7 @@ fn egress_chip(task: &DownloadTask) -> El {
             0.4,
         );
     }
-    chip(
+    chip_sm(
         "直连",
         faint_c(),
         crate::theme::tok::text().alpha(0.028),
@@ -139,14 +158,12 @@ fn egress_chip(task: &DownloadTask) -> El {
 
 /// 原版 `.btn.btn-ghost.btn-sm`（带禁用态）
 fn ghost_btn(
-    k: &Kit,
     label: &str,
     ic: &'static Icon,
     disabled: bool,
     danger: bool,
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
-    let _ = k;
     let fg = if disabled {
         faint_c()
     } else if danger {
@@ -156,7 +173,7 @@ fn ghost_btn(
     };
     let mut b = row()
         .h(28.0)
-        .px(10.0)
+        .px(10.5)
         .gap(7.0)
         .center_y()
         .radius(8.0)
@@ -164,7 +181,7 @@ fn ghost_btn(
         .child(icon(ic, 14.0).color(fg))
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(12.5, 500.0))
+                .font(TextStyle::new(12.5, 500.0).lh(15.63))
                 .color(fg),
         );
     if disabled {
@@ -179,7 +196,7 @@ fn ghost_btn(
 }
 
 fn sep_line() -> El {
-    el().w(1.0).h(18.0).fill(border_c())
+    el().w(1.0).h(16.0).mx(5.0).fill(border_c())
 }
 
 /// 秒数 → 人话（对应原版 `humanEta`）
@@ -220,6 +237,115 @@ fn done_stat(task: &DownloadTask) -> String {
     )
 }
 
+/// 下载出口分段控件（对齐 master `.seg` + `SlideThumb`，带滑动效果）
+fn egress_seg(s: &App, k: &Kit) -> El {
+    let eg = s
+        .settings
+        .download_egress
+        .clone()
+        .unwrap_or_else(|| "follow".to_owned());
+    let idx = match eg.as_str() {
+        "direct" => 1,
+        "proxy" => 2,
+        "cdn" => 3,
+        _ => 0,
+    };
+    let labels = ["跟随", "直连", "代理", "IP 优选"];
+    let anim = Anim::new(Curve::tween(0.24, Easing::cubic(0.32, 0.72, 0.28, 1.0)));
+    let thumb_off = s.egress_thumb_off.smooth_with(anim);
+    let thumb_w = s.egress_thumb_w.smooth_with(anim);
+    let t = crate::theme::cur();
+    let seg = row()
+        .key("egress")
+        .h(33.0)
+        .gap(3.0)
+        .px(3.0)
+        .py(3.0)
+        .radius(8.0)
+        .fill(crate::theme::tok::fill())
+        .border(1.0, border_c())
+        .child(
+            el()
+                .key("egress-thumb-anchor")
+                .pin(Some(0.0), Some(3.0), None, None)
+                .size(0.0, 26.0)
+                .on_layout_tx(|s: &mut App, r, tx| {
+                    s.egress_anchor_x = Some(r[0]);
+                    s.sync_egress_thumb(false);
+                    tx.live_only();
+                })
+                .child(
+                    el()
+                        .key("egress-thumb")
+                        .h(26.0)
+                        .live_width(thumb_w)
+                        .live_offset(thumb_off)
+                        .radius(6.0)
+                        .fill(t.seg_active)
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 1.0,
+                            blur: 3.0,
+                            spread: 0.0,
+                            color: t.shadow.alpha(0.10),
+                            inset: false,
+                        })
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 0.0,
+                            blur: 0.0,
+                            spread: 1.0,
+                            color: t.accent_line,
+                            inset: true,
+                        }),
+                ),
+        );
+    let mut seg = seg;
+    for (i, label) in labels.iter().enumerate() {
+        let active = i == idx;
+        let fg = if active {
+            t.accent_text
+        } else {
+            faint_c()
+        };
+        let mut b = row()
+            .h(26.0)
+            .px(10.0)
+            .center_y()
+            .radius(6.0)
+            .cursor(rune::Cursor::Pointer)
+            .label(format!("下载出口 · {label}"))
+            .on_layout_tx(move |s: &mut App, r, tx| {
+                s.egress_items_rect[i] = r;
+                s.sync_egress_thumb(false);
+                tx.live_only();
+            })
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.settings.download_egress = Some(
+                    match i {
+                        1 => "direct",
+                        2 => "proxy",
+                        3 => "cdn",
+                        _ => "follow",
+                    }
+                    .to_owned(),
+                );
+                s.sync_egress_thumb(false);
+            })
+            .child(
+                text((*label).to_owned())
+                    .font(TextStyle::new(11.5, if active { 500.0 } else { 400.0 }).lh(13.75))
+                    .color(fg),
+            );
+        if !active {
+            b = b.hover_fill(crate::theme::tok::text().alpha(0.05));
+        }
+        seg = seg.child(b);
+    }
+    let _ = k;
+    seg
+}
+
 fn head(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let lib_name = s
@@ -231,17 +357,6 @@ fn head(s: &App, k: &Kit) -> El {
         "队列里的任务会按顺序下载到当前库".to_owned()
     } else {
         format!("队列里的任务会按顺序下载到当前库（{lib_name}）")
-    };
-    let egress = s
-        .settings
-        .download_egress
-        .clone()
-        .unwrap_or_else(|| "follow".to_owned());
-    let egress_idx = match egress.as_str() {
-        "direct" => 1,
-        "proxy" => 2,
-        "cdn" => 3,
-        _ => 0,
     };
     let paused = 0usize;
     let active = s.dlq.active_count();
@@ -260,19 +375,19 @@ fn head(s: &App, k: &Kit) -> El {
         .items_start()
         .justify_between()
         .gap(16.0)
-        .mb(14.0)
+        .mb(16.0)
         .child(
             col()
-                .gap(3.0)
+                .gap(4.0)
                 .min_w(0.0)
                 .child(
                     text("下载")
-                        .font(TextStyle::new(21.0, 650.0).tracking(0.4))
+                        .font(TextStyle::new(21.0, 700.0).lh(28.06).tracking(0.4))
                         .color(c.text_base),
                 )
                 .child(
                     text(sub)
-                        .font(TextStyle::new(12.0, 400.0))
+                        .font(TextStyle::new(12.0, 400.0).lh(15.81))
                         .color(c.text_faint),
                 ),
         )
@@ -281,26 +396,9 @@ fn head(s: &App, k: &Kit) -> El {
                 .gap(4.0)
                 .center_y()
                 .flex_wrap()
-                .child(
-                    SegmentedControl::new(&["跟随", "直连", "代理", "IP 优选"], Some(egress_idx))
-                        .on_pick(|s: &mut App, i, _| {
-                            s.settings.download_egress = Some(
-                                match i {
-                                    1 => "direct",
-                                    2 => "proxy",
-                                    3 => "cdn",
-                                    _ => "follow",
-                                }
-                                .to_owned(),
-                            );
-                        })
-                        .fit()
-                        .build(k)
-                        .key("egress"),
-                )
+                .child(egress_seg(s, k))
                 .child(sep_line())
                 .child(ghost_btn(
-                    k,
                     "全部开始",
                     &PLAY,
                     paused == 0,
@@ -310,7 +408,6 @@ fn head(s: &App, k: &Kit) -> El {
                     },
                 ))
                 .child(ghost_btn(
-                    k,
                     "全部暂停",
                     &PAUSE,
                     active == 0 && paused == 0,
@@ -320,7 +417,6 @@ fn head(s: &App, k: &Kit) -> El {
                     },
                 ))
                 .child(ghost_btn(
-                    k,
                     "全部取消",
                     &X,
                     active == 0 && paused == 0,
@@ -331,7 +427,6 @@ fn head(s: &App, k: &Kit) -> El {
                 ))
                 .child(sep_line())
                 .child(ghost_btn(
-                    k,
                     "全部重试",
                     &REFRESH,
                     retryable == 0,
@@ -341,7 +436,6 @@ fn head(s: &App, k: &Kit) -> El {
                     },
                 ))
                 .child(ghost_btn(
-                    k,
                     "清空已完成",
                     &TRASH,
                     history == 0,
@@ -370,16 +464,16 @@ fn summary(s: &App, k: &Kit) -> El {
         .sum();
     let sum_item = |label: &str, value: String, danger: bool| -> El {
         col()
-            .gap(3.0)
-            .px(4.0)
+            .gap(2.0)
+            .min_w(62.0)
             .child(
                 text(label.to_owned())
-                    .font(TextStyle::new(11.0, 400.0))
+                    .font(TextStyle::new(10.5, 400.0).lh(13.78).tracking(0.4))
                     .color(c.text_faint),
             )
             .child(
                 text(value)
-                    .font(TextStyle::new(17.0, 700.0))
+                    .font(TextStyle::new(17.0, 700.0).lh(22.45))
                     .color(if danger {
                         crate::theme::tok::accent_text()
                     } else {
@@ -422,10 +516,23 @@ fn summary(s: &App, k: &Kit) -> El {
     match live_text {
         Some((msg, col)) => {
             live = live
-                .child(row().size(7.0, 7.0).radius(999.0).fill(col))
+                .child(
+                    row()
+                        .size(7.0, 7.0)
+                        .radius(999.0)
+                        .fill(col)
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 0.0,
+                            blur: 0.0,
+                            spread: 3.0,
+                            color: col.alpha(0.12),
+                            inset: false,
+                        }),
+                )
                 .child(
                     text(msg)
-                        .font(TextStyle::new(11.5, 500.0))
+                        .font(TextStyle::new(11.5, 500.0).lh(15.3))
                         .color(c.text_muted)
                         .truncate(),
                 );
@@ -433,7 +540,7 @@ fn summary(s: &App, k: &Kit) -> El {
         None => {
             live = live.child(
                 text("空闲")
-                    .font(TextStyle::new(11.5, 400.0))
+                    .font(TextStyle::new(11.5, 400.0).lh(15.3))
                     .color(c.text_faint),
             );
         }
@@ -443,12 +550,12 @@ fn summary(s: &App, k: &Kit) -> El {
         .w_full()
         .center_y()
         .gap(26.0)
-        .px(18.0)
-        .py(12.0)
+        .px(16.0)
+        .py(12.5)
         .radius(12.0)
         .fill(c.layer_01)
         .border(1.0, border_c())
-        .mb(12.0)
+        .mb(18.0)
         .child(sum_item("进行中", active.to_string(), false))
         .child(sum_item("已完成", done.to_string(), false))
         .child(sum_item("失败", failed.to_string(), failed > 0))
@@ -474,22 +581,55 @@ fn hsl_hex(h: f32, s: f32, l: f32) -> String {
     format!("#{:02x}{:02x}{:02x}", to(r1), to(g1), to(b1))
 }
 
-/// 64×64 任务缩略图：优先用库里对应 MOD 的封面，没有则用标题色相渐变 + VPK 图标
-fn task_thumb(task: &DownloadTask, s: &App, mark: Option<(u8, Color)>) -> El {
+/// 任务缩略图本地缓存目录（与 master 共用 AppData，独立子目录避免干扰）
+pub fn dl_thumb_cache_dir() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join("com.saferoom.app")
+        .join("rune-thumbs")
+}
+
+/// URL → 稳定缓存文件名（FNV-1a 64 位）
+pub fn dl_thumb_key(url: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in url.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 64×64 任务缩略图：优先用任务自带的工坊封面字节，再找库里对应 MOD 的封面，最后色相兜底
+fn task_thumb(task: &DownloadTask, s: &App, mark: Option<(u8, Color)>, queue_no: Option<usize>) -> El {
     let wid = task
         .collection_id
         .as_deref()
         .or(task.workshop_id.as_deref())
         .unwrap_or("");
-    let img = s
-        .mods
-        .iter()
-        .find(|m| !m.archived && m.workshop_id == wid)
-        .and_then(|m| {
-            s.store
-                .lock()
-                .ok()
-                .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), 128.0))
+    let img = task
+        .thumb
+        .as_deref()
+        .and_then(|url| {
+            let key = format!("dl-{url}");
+            let mut st = s.store.lock().ok()?;
+            if let Some(hit) = st.thumb_bytes(&key, None, 64.0) {
+                return Some(hit);
+            }
+            let path = dl_thumb_cache_dir().join(format!("{}.jpg", dl_thumb_key(url)));
+            let bytes = std::fs::read(path).ok()?;
+            st.thumb_bytes(&key, Some(&bytes), 64.0)
+        })
+        .or_else(|| {
+            s.mods
+                .iter()
+                .find(|m| !m.archived && m.workshop_id == wid)
+                .and_then(|m| {
+                    s.store
+                        .lock()
+                        .ok()
+                        .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), 128.0))
+                })
         });
     let hue = {
         let mut h: u32 = 0;
@@ -508,9 +648,9 @@ fn task_thumb(task: &DownloadTask, s: &App, mark: Option<(u8, Color)>) -> El {
         .border(1.0, border_c())
         .gradient(c1, c2);
     if let Some(im) = img {
-        thumb = thumb.pixels_fit(im.pixels(), SurfaceFit::Fill);
+        thumb = thumb.pixels_fit(im.pixels(), rune::SurfaceFit::Fill);
     } else {
-        thumb = thumb.center().child(icon(&VPK, 20.0).color(faint_c()));
+        thumb = thumb.center().child(icon(&VPK, 20.0).color(faint_c().alpha(0.75)));
     }
     if let Some((kind, color)) = mark {
         let ic = match kind {
@@ -526,6 +666,21 @@ fn task_thumb(task: &DownloadTask, s: &App, mark: Option<(u8, Color)>) -> El {
                 .fill(color)
                 .center()
                 .child(icon(ic, 12.0).color(Color::WHITE)),
+        );
+    }
+    if let Some(no) = queue_no {
+        thumb = thumb.child(
+            row()
+                .pin(Some(4.0), None, None, Some(4.0))
+                .px(5.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(Color::srgb_u8(18, 22, 30).alpha(0.6))
+                .child(
+                    text(format!("#{no}"))
+                        .font(TextStyle::new(9.5, 700.0).lh(11.88))
+                        .color(Color::WHITE),
+                ),
         );
     }
     thumb
@@ -556,7 +711,7 @@ fn id_link(task: &DownloadTask) -> Option<El> {
             })
             .child(
                 text(format!("#{id}"))
-                    .font(TextStyle::new(11.0, 400.0))
+                    .font(TextStyle::new(11.0, 400.0).lh(15.3))
                     .color(crate::theme::tok::accent_text()),
             ),
     )
@@ -564,12 +719,13 @@ fn id_link(task: &DownloadTask) -> Option<El> {
 
 fn dot() -> El {
     text("·".to_owned())
-        .font(TextStyle::new(11.0, 400.0))
-        .color(crate::theme::tok::text3().alpha(0.55))
+        .font(TextStyle::new(11.0, 400.0).lh(15.3))
+        .color(crate::theme::tok::text3().alpha(0.5))
 }
 
 /// 历史任务卡（已完成 / 失败 / 已取消），对齐原版 `.task.card.hist`
 fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
+    let _ = k;
     let status = task.status.as_str();
     let (mark_kind, mark_color) = match status {
         "done" => (1u8, crate::theme::tok::ok()),
@@ -582,13 +738,13 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         .flex_wrap()
         .child(
             text(task.title.clone())
-                .font(TextStyle::new(13.5, 600.0))
+                .font(TextStyle::new(13.5, 600.0).lh(18.37))
                 .color(crate::theme::tok::text())
                 .truncate(),
         )
         .child(egress_chip(task));
-    if task.group_name.is_some() {
-        head_row = head_row.child(chip(
+    if let Some(g) = task.group_name.as_deref().filter(|s| !s.is_empty()) {
+        head_row = head_row.child(chip_sm(
             "合集",
             crate::theme::tok::accent(),
             crate::theme::tok::accent().alpha(0.08),
@@ -599,14 +755,13 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         head_row = head_row.child(ws_chip());
     }
     let (sfg, sbg, sborder) = status_colors(status);
-    head_row = head_row.child(chip(status_text(task), sfg, sbg, sborder, 0.2));
+    head_row = head_row.child(chip(status_text(task), sfg, sbg, sborder));
     if status == "done" && task.files_present == Some(false) {
         head_row = head_row.child(chip(
             "文件已不在",
             crate::theme::tok::warn_text(),
             crate::theme::tok::warn().alpha(0.14),
             crate::theme::tok::warn().alpha(0.32),
-            0.2,
         ));
     }
     if task.source.as_deref() == Some("game-cache") {
@@ -615,7 +770,6 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
             text2_c(),
             crate::theme::tok::text().alpha(0.045),
             border_c(),
-            0.2,
         ));
     }
 
@@ -626,7 +780,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
     if let Some(g) = task.group_name.as_deref().filter(|s| !s.is_empty()) {
         meta = meta.child(dot()).child(
             text(g.to_owned())
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(11.0, 400.0).lh(15.3))
                 .color(faint_c())
                 .truncate(),
         );
@@ -634,7 +788,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
     if let Some(at) = task.finished_at {
         meta = meta.child(dot()).child(
             text(format_relative(Some(at)))
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(11.0, 400.0).lh(15.3))
                 .color(faint_c()),
         );
     }
@@ -654,7 +808,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
                 .child(icon(&ALERT, 13.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(err.to_owned())
-                        .font(TextStyle::new(11.5, 400.0))
+                        .font(TextStyle::new(11.5, 400.0).lh(17.25))
                         .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
@@ -665,13 +819,13 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         let stat = done_stat(task);
         let mut done_line = row().gap(7.0).center_y().mt(6.0).flex_wrap().child(
             text(msg)
-                .font(TextStyle::new(11.5, 400.0))
+                .font(TextStyle::new(11.5, 400.0).lh(15.3))
                 .color(crate::theme::tok::ok_text()),
         );
         if !stat.is_empty() {
             done_line = done_line.child(
                 text(stat)
-                    .font(TextStyle::new(10.5, 400.0))
+                    .font(TextStyle::new(10.5, 400.0).lh(13.13))
                     .color(faint_c()),
             );
         }
@@ -685,7 +839,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
                     })
                     .child(
                         text("在 MOD 库查看")
-                            .font(TextStyle::new(11.5, 400.0))
+                            .font(TextStyle::new(11.5, 400.0).lh(15.3))
                             .color(crate::theme::tok::accent_text()),
                     ),
             )
@@ -700,7 +854,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
                     })
                     .child(
                         text("打开库目录")
-                            .font(TextStyle::new(11.5, 400.0))
+                            .font(TextStyle::new(11.5, 400.0).lh(15.3))
                             .color(crate::theme::tok::accent_text()),
                     ),
             );
@@ -716,7 +870,6 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
     let wid_open = wid.clone();
     let wid_retry = wid.clone();
     let mut actions = col().gap(4.0).child(ghost_btn(
-        k,
         "在工坊打开",
         &WORKSHOP,
         wid.is_empty(),
@@ -728,7 +881,6 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
     ));
     if status != "done" {
         actions = actions.child(ghost_btn(
-            k,
             "重试",
             &REFRESH,
             wid_retry.is_empty(),
@@ -740,7 +892,6 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         ));
     }
     actions = actions.child(ghost_btn(
-        k,
         "移除",
         &TRASH,
         false,
@@ -755,19 +906,20 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         .w_full()
         .gap(14.0)
         .px(15.0)
-        .py(13.0)
+        .py(13.5)
         .radius(12.0)
         .fill(crate::theme::tok::panel())
         .border(1.0, border_c())
         .items_start()
         .mb(9.0)
-        .child(task_thumb(task, s, Some((mark_kind, mark_color))))
+        .child(task_thumb(task, s, Some((mark_kind, mark_color)), None))
         .child(body)
         .child(actions)
 }
 
 /// 队列里正在进行 / 排队中的任务卡（对应原版 `.task.card.is-active`）
 fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
+    let _ = k;
     let pct = if t.bytes_total > 0 {
         (t.bytes_done as f64 / t.bytes_total as f64).clamp(0.0, 1.0) as f32
     } else {
@@ -831,11 +983,7 @@ fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
             crate::theme::tok::danger(),
             "失败",
         ),
-        dlq::Status::Canceled => (
-            "已取消".to_owned(),
-            crate::theme::tok::text3(),
-            "已取消",
-        ),
+        dlq::Status::Canceled => ("已取消".to_owned(), crate::theme::tok::text3(), "已取消"),
     };
     let (chip_fg, chip_bg, chip_border) = if t.status.active() {
         (
@@ -852,12 +1000,12 @@ fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
         .flex_wrap()
         .child(
             text(t.title.clone())
-                .font(TextStyle::new(13.5, 600.0))
+                .font(TextStyle::new(13.5, 600.0).lh(18.37))
                 .color(crate::theme::tok::text())
                 .truncate(),
         )
         .child(ws_chip())
-        .child(chip(chip_label, chip_fg, chip_bg, chip_border, 0.2));
+        .child(chip(chip_label, chip_fg, chip_bg, chip_border));
     let mut meta = row().gap(6.0).center_y().mt(3.0);
     if let Some(link) = id_link(&fake) {
         meta = meta.child(link);
@@ -865,7 +1013,7 @@ fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
     if !t.library_name.is_empty() {
         meta = meta.child(dot()).child(
             text(format!("库「{}」", t.library_name))
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(11.0, 400.0).lh(15.3))
                 .color(faint_c())
                 .truncate(),
         );
@@ -889,13 +1037,13 @@ fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
         .center_y()
         .child(
             text(detail_text)
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(11.0, 400.0).lh(15.3))
                 .color(text2_c())
                 .truncate(),
         )
         .child(
             text(format!("{:.0}%", pct * 100.0))
-                .font(TextStyle::new(11.0, 600.0))
+                .font(TextStyle::new(11.0, 600.0).lh(15.3))
                 .color(crate::theme::tok::accent_text()),
         );
     let body = col()
@@ -913,22 +1061,38 @@ fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
         .w_full()
         .gap(14.0)
         .px(15.0)
-        .py(13.0)
+        .py(13.5)
         .radius(12.0)
         .fill(crate::theme::tok::panel())
         .border(1.0, crate::theme::tok::accent().alpha(0.3))
         .items_start()
         .mb(9.0)
-        .child(task_thumb(&fake, s, None))
+        .child(task_thumb(&fake, s, None, Some(t.queued_pos.max(1))))
         .child(body)
         .child(col().gap(6.0).child(ghost_btn(
-            k,
             "取消",
             &X,
             !t.status.active(),
             true,
             move |s: &mut App, _tx: &mut Tx| s.cancel_download(&key),
         )))
+}
+
+fn group_title(label: &str, count: usize) -> El {
+    row()
+        .gap(0.0)
+        .center_y()
+        .mb(9.0)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(12.5, 600.0).lh(16.33).tracking(0.3))
+                .color(text2_c()),
+        )
+        .child(
+            text(format!(" · {count}"))
+                .font(TextStyle::new(12.5, 400.0).lh(16.33))
+                .color(faint_c()),
+        )
 }
 
 pub fn downloads_view(s: &App, k: &Kit) -> El {
@@ -940,26 +1104,14 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
     let snap = s.dlq.snapshot();
     let active_tasks: Vec<&dlq::Task> = snap.iter().filter(|t| t.status.active()).collect();
     let mut list = col().w_full().gap(0.0);
-    for t in &active_tasks {
-        list = list.child(task_card(t, s, k));
+    if !active_tasks.is_empty() {
+        list = list.child(group_title("进行中", active_tasks.len()));
+        for t in &active_tasks {
+            list = list.child(task_card(t, s, k));
+        }
     }
     if !history.is_empty() {
-        list = list.child(
-            row()
-                .gap(0.0)
-                .center_y()
-                .mb(9.0)
-                .child(
-                    text("历史记录")
-                        .font(TextStyle::new(12.5, 600.0).tracking(0.3))
-                        .color(text2_c()),
-                )
-                .child(
-                    text(format!(" · {}", history.len()))
-                        .font(TextStyle::new(12.5, 400.0))
-                        .color(faint_c()),
-                ),
-        );
+        list = list.child(group_title("历史记录", history.len()));
         for task in history {
             list = list.child(history_card(task, s, k));
         }
@@ -968,41 +1120,48 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         list = list.child(
             col()
                 .w_full()
-                .h(260.0)
+                .min_h(300.0)
                 .center()
                 .gap(8.0)
+                .px(30.0)
+                .py(30.0)
                 .child(
                     el()
-                        .size(48.0, 48.0)
-                        .radius(14.0)
-                        .fill(crate::theme::tok::text().alpha(0.045))
-                        .border(1.0, border_c())
+                        .size(46.0, 46.0)
+                        .radius(13.0)
+                        .fill(crate::theme::tok::accent().alpha(0.08))
+                        .border(1.0, crate::theme::tok::accent().alpha(0.3))
                         .center()
-                        .child(icon(&DOWNLOAD, 24.0).color(faint_c())),
+                        .child(icon(&DOWNLOAD, 24.0).color(crate::theme::tok::accent_text()))
+                        .mb(4.0),
                 )
                 .child(
                     text("还没有下载任务")
-                        .font(TextStyle::new(13.5, 600.0))
+                        .font(TextStyle::new(14.0, 600.0).lh(18.37))
                         .color(text2_c()),
                 )
                 .child(
                     text("在「工坊」里解析物品后点「下载到库」，任务会出现在这里")
-                        .font(TextStyle::new(11.5, 400.0))
+                        .font(TextStyle::new(11.5, 400.0).lh(15.3))
                         .color(faint_c()),
                 )
-                .child(button(
-                    k,
-                    "去工坊",
-                    Some(&WORKSHOP),
-                    BtnKind::Primary,
-                    true,
-                    |s: &mut App, _tx: &mut Tx| {
-                        s.nav = 2;
-                    },
-                )),
+                .child(
+                    button(
+                        k,
+                        "去工坊",
+                        Some(&WORKSHOP),
+                        BtnKind::Primary,
+                        true,
+                        |s: &mut App, _tx: &mut Tx| {
+                            s.nav = 2;
+                        },
+                    )
+                    .mt(8.0),
+                ),
         );
     }
     let _ = FOLDER;
+    // 右边预留系统滚动槽宽度，使内容右缘与 master 的 scrollbar-gutter 对齐
     col()
         .key("downloads-view")
         .w_full()
@@ -1013,6 +1172,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         .px(26.0)
         .pt(22.0)
         .pb(26.0)
+        .pr(35.3)
         .child(head(s, k))
         .child(summary(s, k))
         .child(
@@ -1024,7 +1184,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .pb(8.0)
+                .pb(30.0)
                 .child(list),
         )
 }

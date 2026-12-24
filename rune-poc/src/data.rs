@@ -711,15 +711,66 @@ pub fn validate_game_dir(path: &Path) -> Option<GameLocation> {
     };
     let game_dir = data_dir.parent()?.to_path_buf();
     let addons_dir = data_dir.join("addons");
-    let clean = |p: &Path| {
-        let s = p.to_string_lossy().to_string();
-        s.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(s)
-    };
     Some(GameLocation {
-        game_dir: clean(&game_dir),
-        addons_dir: clean(&addons_dir),
+        game_dir: real_case_path(&game_dir),
+        addons_dir: real_case_path(&addons_dir),
         source: "manual".to_owned(),
     })
+}
+
+/// 把路径逐段按磁盘上的真实大小写还原（对齐主线 `real_case_path`）：
+/// 例如设置里存的小写 `c://program files (x86)\steam\…` 显示成 `C://Program Files (x86)\Steam\…`。
+pub fn real_case_path(path: &Path) -> String {
+    use std::path::{Component, Prefix};
+
+    let raw = path.to_string_lossy().to_string();
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut out = String::new();
+    let mut current = PathBuf::new();
+
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::Prefix(p) => {
+                let fixed = match p.kind() {
+                    Prefix::Disk(d) => format!("{}:", (d as char).to_ascii_uppercase()),
+                    _ => p.as_os_str().to_string_lossy().into_owned(),
+                };
+                out.push_str(&fixed);
+                current.push(&fixed);
+            }
+            Component::RootDir => {
+                out.push('\\');
+                current.push("\\");
+            }
+            Component::Normal(seg) => {
+                let want = seg.to_string_lossy();
+                let real = std::fs::read_dir(&current)
+                    .ok()
+                    .and_then(|entries| {
+                        entries.flatten().find_map(|e| {
+                            let name = e.file_name();
+                            let s = name.to_string_lossy();
+                            s.eq_ignore_ascii_case(&want).then(|| s.into_owned())
+                        })
+                    })
+                    .unwrap_or_else(|| want.into_owned());
+                if !out.ends_with('\\') && !out.is_empty() {
+                    out.push('\\');
+                }
+                out.push_str(&real);
+                current.push(&real);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.ends_with('\\') && !out.is_empty() {
+                    out.push('\\');
+                }
+                out.push_str("..");
+                current.push("..");
+            }
+        }
+    }
+    out
 }
 
 /// 自动探测游戏目录：环境变量 L4D2_DIR → Steam 注册表 + libraryfolders.vdf → 常见默认路径。
@@ -957,6 +1008,8 @@ pub struct SteamStatus {
     pub logged_in: bool,
     pub persona: Option<String>,
     pub steamid: Option<String>,
+    /// 本机账号头像（`config\avatarcache\<steamid64>.png|jpg` 的原始字节）
+    pub avatar: Option<Vec<u8>>,
 }
 
 #[cfg(windows)]
@@ -1115,6 +1168,18 @@ mod steam_win {
                 }
             }
             if let Some((id, name)) = best {
+                // 本机账号头像：Steam 把当前账号的头像缓存在 config\avatarcache\<steamid64>.png
+                let cache = std::path::Path::new(&path.replace('/', "\\"))
+                    .join("config")
+                    .join("avatarcache");
+                for ext in ["png", "jpg"] {
+                    if let Ok(bytes) = std::fs::read(cache.join(format!("{id}.{ext}"))) {
+                        if !bytes.is_empty() {
+                            st.avatar = Some(bytes);
+                            break;
+                        }
+                    }
+                }
                 st.steamid = Some(id);
                 st.persona = Some(name);
             }

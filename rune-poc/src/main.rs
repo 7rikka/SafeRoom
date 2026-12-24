@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, AppSpec, Color, Cx, Drag, El, FrameOutcome, Icon, Image, ImageCache, Phase, Shadow, Shape,
-    Side, TextStyle, Titlebar, Tx, Waker, canvas, col, el, hex, icon, row, text,
+    Align, Anim, AppSpec, Color, Curve, Cx, Drag, Easing, El, FrameOutcome, Icon, Image, ImageCache,
+    Live, Phase, Shadow, Shape, Side, TextStyle, Titlebar, Tx, Waker, canvas, col, el, hex, icon,
+    row, text,
 };
 use rune_kit::Kit;
 use serde::Deserialize;
@@ -51,7 +52,7 @@ mod vtf;
 use audit::{JobKind, JobOutcome};
 use data::{CoverFitCfg, load_settings, ModItem, SettingsFile, Store};
 use icons::{
-    BRAND, LAYERS, MOON, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
+    BRAND, LAYERS, MOON, NAV_ITEMS, PLUS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
 use net::WorkshopItem;
 use perf::{PerfView, perf_readout, titlebar_drag};
@@ -298,6 +299,19 @@ struct App {
     store: Arc<Mutex<Store>>,
     /// 标题栏当前选中的导航页（0 首页 1 MOD 库 2 工坊 3 下载 4 工具箱 5 设置）
     nav: usize,
+    /// 标题栏导航滑块：Live 驱动的平滑平移与宽度过渡（对齐 master .nav-thumb）
+    nav_thumb_off: Live<[f32; 2]>,
+    nav_thumb_w: Live<f32>,
+    /// on_layout 实测的滑块锚点与 5 个导航项窗口坐标 [x, y, w, h]
+    nav_anchor_x: Option<f32>,
+    nav_items_rect: [[f32; 4]; 5],
+    nav_thumb_ready: bool,
+    /// 下载页出口分段控件滑块（对齐 master .seg .slide-thumb）
+    egress_thumb_off: Live<[f32; 2]>,
+    egress_thumb_w: Live<f32>,
+    egress_anchor_x: Option<f32>,
+    egress_items_rect: [[f32; 4]; 4],
+    egress_thumb_ready: bool,
     settings: SettingsFile,
     /// 原始 settings.json：写回时只改我们动过的键，未知字段原样保留
     settings_raw: serde_json::Value,
@@ -372,6 +386,9 @@ struct App {
     ws_shot_imgs: HashMap<String, Option<Vec<u8>>>,
     ws_shot_busy: HashSet<String>,
     ws_shot_rx: Arc<Mutex<Vec<(String, Option<Vec<u8>>)>>>,
+    /// 下载页任务缩略图：后台按需抓取并落盘缓存（对齐 master 任务缩略图）
+    dl_thumb_busy: HashSet<String>,
+    dl_thumb_rx: Arc<Mutex<Vec<(String, Option<Vec<u8>>)>>>,
     /// 灯箱当前下标；None = 没打开
     ws_light: Option<usize>,
     /// 截图带收起状态（本次会话内记着）
@@ -441,6 +458,8 @@ struct App {
     net_report: Option<diag::NetReport>,
     net_slot: Arc<Mutex<Option<diag::NetReport>>>,
     app_update_busy: bool,
+    /// 本次检查是不是启动时的静默自动检查（不弹提示）
+    app_update_silent: bool,
     app_update_result: Option<Result<diag::UpdateCheck, String>>,
     app_update_slot: Arc<Mutex<Option<Result<diag::UpdateCheck, String>>>>,
     cdn_busy: bool,
@@ -573,6 +592,8 @@ impl App {
         if self.nav != self.last_nav {
             self.page_dir = if self.nav > self.last_nav { 1.0 } else { -1.0 };
             self.last_nav = self.nav;
+            // 导航切换时驱动 .nav-thumb 滑块滑向新目标
+            self.sync_nav_thumb(false);
         }
         let app = self.appearance_now();
         if app == self.applied {
@@ -1444,6 +1465,73 @@ impl App {
                 g.push((key, res));
             }
         });
+    }
+
+    /// 下载页任务缩略图：后台抓取并写入本地缓存，下一帧直接命中 Store
+    fn sync_dl_thumbs(&mut self) -> bool {
+        let mut dirty = false;
+        let arrived: Vec<(String, Option<Vec<u8>>)> = self
+            .dl_thumb_rx
+            .lock()
+            .ok()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        for (url, res) in arrived {
+            self.dl_thumb_busy.remove(&url);
+            if let Some(bytes) = res {
+                let dir = views::downloads::dl_thumb_cache_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(
+                    dir.join(format!("{}.jpg", views::downloads::dl_thumb_key(&url))),
+                    &bytes,
+                );
+                if let Ok(mut st) = self.store.lock() {
+                    let _ = st.thumb_bytes(&format!("dl-{url}"), Some(&bytes), 64.0);
+                }
+                dirty = true;
+            }
+        }
+        if self.nav == 3 {
+            let urls: Vec<String> = self
+                .downloads
+                .iter()
+                .filter_map(|t| t.thumb.clone())
+                .collect();
+            for url in urls {
+                if self.dl_thumb_busy.contains(&url) {
+                    continue;
+                }
+                let key = format!("dl-{url}");
+                let cached = self
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| st.thumb_bytes(&key, None, 64.0))
+                    .is_some()
+                    || views::downloads::dl_thumb_cache_dir()
+                        .join(format!("{}.jpg", views::downloads::dl_thumb_key(&url)))
+                        .exists();
+                if cached {
+                    continue;
+                }
+                self.dl_thumb_busy.insert(url.clone());
+                let req_url = if url.contains("steamusercontent.com/ugc/") {
+                    let sep = if url.contains('?') { "&" } else { "?" };
+                    format!("{url}{sep}imw=192&imh=192&ima=fit&impolicy=Letterbox")
+                } else {
+                    url.clone()
+                };
+                let settings = self.settings.clone();
+                let rx = self.dl_thumb_rx.clone();
+                std::thread::spawn(move || {
+                    let res = net::fetch_image_bytes(&req_url, &settings, 4 * 1024 * 1024).ok();
+                    if let Ok(mut g) = rx.lock() {
+                        g.push((url, res));
+                    }
+                });
+            }
+        }
+        dirty
     }
 
     /// 按需取图：缩略图每张都取，大图只在灯箱打开当前这张时取
@@ -2501,10 +2589,17 @@ impl App {
 
     /// 在线更新：检查 latest.json（程序自身版本，不是 MOD 更新）。
     fn start_app_update_check(&mut self) {
+        self.start_app_update_check_opts(false);
+    }
+
+    /// `silent` = 启动时的自动检查：成功与否都不弹 toast（对齐主线 useUpdate.check(true)），
+    /// 失败原因留在 `app_update_result` 里给首页版本卡显示。
+    fn start_app_update_check_opts(&mut self, silent: bool) {
         if self.app_update_busy {
             return;
         }
         self.app_update_busy = true;
+        self.app_update_silent = silent;
         self.app_update_result = None;
         let slot = self.app_update_slot.clone();
         let settings = self.settings.clone();
@@ -2980,6 +3075,51 @@ impl App {
                 }
             }
             Err(e) => self.toast_err(e),
+        }
+    }
+
+    /// 用 on_layout 实测的导航项矩形同步滑块目标；首帧直接到位，之后沿曲线平滑滑过去
+    fn sync_nav_thumb(&mut self, initial: bool) {
+        let idx = self.nav.min(4);
+        let (Some(anchor_x), w) = (self.nav_anchor_x, self.nav_items_rect[idx][2]) else {
+            return;
+        };
+        if w <= 0.0 {
+            return;
+        }
+        let off = [self.nav_items_rect[idx][0] - anchor_x, 0.0];
+        if initial || !self.nav_thumb_ready {
+            self.nav_thumb_off.snap(off);
+            self.nav_thumb_w.snap(w);
+            self.nav_thumb_ready = true;
+        } else {
+            self.nav_thumb_off.set(off);
+            self.nav_thumb_w.set(w);
+        }
+    }
+
+    /// 下载出口滑块：用 on_layout 实测的按钮矩形对齐（对齐 master SlideThumb）
+    fn sync_egress_thumb(&mut self, initial: bool) {
+        let idx = match self.settings.download_egress.as_deref() {
+            Some("direct") => 1,
+            Some("proxy") => 2,
+            Some("cdn") => 3,
+            _ => 0,
+        };
+        let (Some(anchor_x), w) = (self.egress_anchor_x, self.egress_items_rect[idx][2]) else {
+            return;
+        };
+        if w <= 0.0 {
+            return;
+        }
+        let off = [self.egress_items_rect[idx][0] - anchor_x, 0.0];
+        if initial || !self.egress_thumb_ready {
+            self.egress_thumb_off.snap(off);
+            self.egress_thumb_w.snap(w);
+            self.egress_thumb_ready = true;
+        } else {
+            self.egress_thumb_off.set(off);
+            self.egress_thumb_w.set(w);
         }
     }
 
@@ -4307,6 +4447,16 @@ fn init() -> App {
             thumbs: HashMap::new(),
         })),
         nav: init_nav,
+        nav_thumb_off: Live::new([0.0, 0.0]),
+        nav_thumb_w: Live::new(0.0),
+        nav_anchor_x: None,
+        nav_items_rect: [[0.0; 4]; 5],
+        nav_thumb_ready: false,
+        egress_thumb_off: Live::new([0.0, 0.0]),
+        egress_thumb_w: Live::new(0.0),
+        egress_anchor_x: None,
+        egress_items_rect: [[0.0; 4]; 4],
+        egress_thumb_ready: false,
         settings,
         settings_raw,
         settings_snapshot,
@@ -4364,6 +4514,8 @@ fn init() -> App {
         ws_shot_imgs: HashMap::new(),
         ws_shot_busy: HashSet::new(),
         ws_shot_rx: Arc::new(Mutex::new(Vec::new())),
+        dl_thumb_busy: HashSet::new(),
+        dl_thumb_rx: Arc::new(Mutex::new(Vec::new())),
         ws_light: None,
         ws_shots_collapsed: false,
         fav_open: false,
@@ -4417,6 +4569,7 @@ fn init() -> App {
         net_report: None,
         net_slot: Arc::new(Mutex::new(None)),
         app_update_busy: false,
+        app_update_silent: false,
         app_update_result: None,
         app_update_slot: Arc::new(Mutex::new(None)),
         cdn_busy: false,
@@ -4747,12 +4900,20 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.start_scan_auto();
             dirty = true;
         }
+        // 主线 App.vue：autoCheckUpdate 默认开，启动时静默查一次程序更新
+        if s.settings.auto_check_update != Some(false) {
+            s.start_app_update_check_opts(true);
+            dirty = true;
+        }
     } else if !s.page_anim_armed {
         // 首帧之后才武装切页动画：启动落点那一页不播过渡（对齐原版）
         s.page_anim_armed = true;
     }
     // 详情抽屉：拆包分析缓存 / 单条校验结果回收
     s.sync_detail();
+    if s.sync_dl_thumbs() {
+        dirty = true;
+    }
 
     // 首启对话框：密钥验证结果回收
     if let Some(d) = s.dlg_request_mode.as_mut() {
@@ -4807,15 +4968,21 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     if s.app_update_busy {
         if let Some(res) = s.app_update_slot.lock().ok().and_then(|mut g| g.take()) {
             s.app_update_busy = false;
+            let silent = s.app_update_silent;
+            s.app_update_silent = false;
             if let Ok(uc) = &res {
                 s.settings.update_last_check = Some(data::now_millis());
-                if uc.newer {
-                    s.toast(format!("发现新版本 v{}（当前 v{}）", uc.latest, uc.current));
-                } else {
-                    s.toast(format!("已是最新版本 v{}", uc.current));
+                if !silent {
+                    if uc.newer {
+                        s.toast(format!("发现新版本 v{}（当前 v{}）", uc.latest, uc.current));
+                    } else {
+                        s.toast(format!("已是最新版本 v{}", uc.current));
+                    }
                 }
             } else if let Err(e) = &res {
-                s.toast_err(format!("检查更新失败：{e}"));
+                if !silent {
+                    s.toast_err(format!("检查更新失败：{e}"));
+                }
             }
             s.app_update_result = Some(res);
             dirty = true;
@@ -5451,51 +5618,64 @@ fn nav_item(label: &'static str, ic: &'static Icon, idx: usize, s: &App, k: &Kit
     let active = s.nav == idx;
     let t = theme::cur();
     let fg = if active { c.text_accent } else { c.text_muted };
-    row()
+    let mut item = row()
         .h(30.0)
         .px(10.0)
         .gap(5.0)
         .center_y()
         .radius(if t.wuli { 11.0 } else { 9.0 })
-        .border(
-            1.0,
-            if active { t.accent_line } else { Color::TRANSPARENT },
-        )
-        .fill(if active { t.panel } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
         .label(label)
         .on_press(move |s: &mut App| s.nav = idx)
+        .on_layout_tx(move |s: &mut App, r, tx| {
+            s.nav_items_rect[idx] = r;
+            s.sync_nav_thumb(false);
+            tx.live_only();
+        })
         .child(icon(ic, 15.0).color(fg))
         .child(
             text(label)
-                .font(TextStyle::new(12.5, 500.0))
+                .font(TextStyle::new(12.5, 500.0).lh(12.5))
                 .color(fg),
-        )
+        );
+    // 选中底色由独立的 .nav-thumb 滑块承载，切页时平滑滑过来；active 项只改文字/图标颜色
+    if !active {
+        item = item.hover_fill(t.hover);
+    }
+    item
 }
 
 fn tb_icon_btn(
     ic: &'static Icon,
     active: bool,
-    label: &'static str,
+    label: impl Into<String>,
     k: &Kit,
-    press: impl Fn(&mut App) + 'static,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
     let c = &k.c;
     let t = theme::cur();
-    row()
+    let mut b = row()
         .size(30.0, 30.0)
         .radius(8.0)
         .center()
-        .border(
-            1.0,
-            if active { t.accent_line } else { Color::TRANSPARENT },
-        )
         .fill(if active { t.accent_soft } else { Color::TRANSPARENT })
         .hover_fill(t.hover_strong)
         .cursor(rune::Cursor::Pointer)
-        .label(label)
+        .label(label.into())
         .on_press(press)
-        .child(icon(ic, 16.0).color(if active { c.text_accent } else { c.text_muted }))
+        .child(icon(ic, 16.0).color(if active { c.text_accent } else { c.text_muted }));
+    if active {
+        // 原版选中态不是 border，而是 inset 0 0 0 1px 的主色细描边
+        b = b.box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 1.0,
+            color: t.accent_line,
+            inset: true,
+        });
+    }
+    b
 }
 
 fn tb_win_btn(
@@ -5548,20 +5728,37 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
             row()
                 .center_y()
                 .gap(8.0)
-                .child(icon(&BRAND, 22.0))
+                .child(
+                    icon(&BRAND, 22.0)
+                        .clip_rounded(6.0)
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 1.0,
+                            blur: 4.0,
+                            spread: 0.0,
+                            color: rune::hex("#0a0e1429").unwrap_or(Color::TRANSPARENT),
+                            inset: false,
+                        }),
+                )
                 .child(
                     row()
                         .center_y()
                         .gap(7.0)
                         .child(
-                            text("安全屋Rune")
-                                .font(TextStyle::new(13.5, 600.0).tracking(1.2))
+                            text("安全屋")
+                                .font(TextStyle::new(13.5, 600.0).tracking(1.2).lh(13.5))
                                 .color(c.text_base),
                         )
                         .child(version_tag(k)),
                 ),
         )
         .child(perf_readout(s, k));
+
+    // 导航滑块：位置与宽度走 Live 平滑过渡，曲线对齐 master .nav-thumb 的 0.26s 回弹
+    let thumb_anim = Anim::new(Curve::tween(0.26, Easing::cubic(0.34, 1.12, 0.44, 1.0)));
+    let thumb_off = s.nav_thumb_off.smooth_with(thumb_anim);
+    let thumb_w = s.nav_thumb_w.smooth_with(thumb_anim);
+    let t_nav = theme::cur();
 
     let center = row()
         .key("tb-nav")
@@ -5570,8 +5767,52 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         .gap(2.0)
         .center_y()
         .radius(13.0)
-        .fill(theme::cur().fill)
-        .border(1.0, c.border_base)
+        .fill(t_nav.fill)
+        // 原版用 inset box-shadow 画 1px 轨线（不占位，滑块才能和导航项严丝合缝）
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 1.0,
+            color: c.border_base,
+            inset: true,
+        })
+        // 0 宽锚点不占 flex 空间，由 live_offset 把滑块平移到当前导航项
+        .child(
+            el()
+                .key("nav-thumb-anchor")
+                .size(0.0, 30.0)
+                .on_layout_tx(|s: &mut App, r, tx| {
+                    s.nav_anchor_x = Some(r[0]);
+                    s.sync_nav_thumb(false);
+                    tx.live_only();
+                })
+                .child(
+                    el()
+                        .key("nav-thumb")
+                        .h(30.0)
+                        .live_width(thumb_w)
+                        .live_offset(thumb_off)
+                        .radius(if t_nav.wuli { 11.0 } else { 9.0 })
+                        .fill(t_nav.seg_active)
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 1.0,
+                            blur: 3.0,
+                            spread: 0.0,
+                            color: t_nav.shadow.alpha(0.10),
+                            inset: false,
+                        })
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 0.0,
+                            blur: 0.0,
+                            spread: 1.0,
+                            color: t_nav.accent_line,
+                            inset: true,
+                        }),
+                ),
+        )
         .children(
             NAV_ITEMS
                 .iter()
@@ -5579,20 +5820,40 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
                 .map(|(i, (label, ic))| nav_item(label, ic, i, s, k)),
         );
 
+    // 库入口与原版一致：有当前库就打开其目录，没有库就是新建入口（不是切页签）
+    let lib_path = s.settings.active_library().map(|l| l.path.clone());
+    let lib_icon = if lib_path.is_some() { &LAYERS } else { &PLUS };
+    let lib_hint = match &lib_path {
+        Some(p) => format!("MOD 库 · {p}"),
+        None => "点这里新建一个 MOD 库".to_owned(),
+    };
+
     let right = row()
         .w(380.0)
         .min_w(0.0)
         .center_y()
         .justify_end()
         .gap(2.0)
-        .child(tb_icon_btn(&SLIDERS, s.nav == 5, "设置", k, |s| s.nav = 5))
-        .child(tb_icon_btn(&LAYERS, s.nav == 1, "MOD 库", k, |s| s.nav = 1))
+        .child(tb_icon_btn(&SLIDERS, s.nav == 5, "设置", k, |s, _tx| s.nav = 5))
+        .child(tb_icon_btn(
+            lib_icon,
+            false,
+            lib_hint,
+            k,
+            move |s, tx| {
+                if let Some(p) = &lib_path {
+                    let _ = tx.open_path(p.clone());
+                } else {
+                    s.open_new_library_dialog();
+                }
+            },
+        ))
         .child(tb_icon_btn(
             if s.set_dark { &MOON } else { &SUN },
             false,
             if s.set_dark { "切换到浅色" } else { "切换到深色" },
             k,
-            |s| s.set_dark = !s.set_dark,
+            |s, _tx| s.set_dark = !s.set_dark,
         ))
         .child(el().w(2.0).h(1.0))
         .child(tb_win_btn(&WIN_MIN, "最小化", k, |_s, tx| tx.minimize()))
@@ -5604,12 +5865,14 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         ))
         .child(tb_close_btn(k));
 
+    let tb_bg = theme::cur();
     row()
         .key("titlebar")
         .w_full()
         .h(TITLEBAR_H)
         .px(12.0)
-        .fill(theme::cur().bg_top)
+        .fill(tb_bg.sidebar_top)
+        .gradient(tb_bg.sidebar_top, tb_bg.sidebar_bottom)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .center_y()
         .gap(10.0)
@@ -5649,7 +5912,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         raw_page
     };
-    let root = col()
+    // 页面背景：底色 + 竖向渐变之上叠两层径向光斑（对齐主线 body::before 的 --bg-layer）。
+    // Rune 每个元素只挂一层径向渐变，所以第二层放在不滚动的 body 容器上（坐标换算到 body 内）。
+    let radials = theme::bg_radials(&s.applied);
+    let mut root = col()
         .key("app")
         .w_full()
         .h_full()
@@ -5661,17 +5927,28 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 s.win_w = w;
                 s.win_h = h;
             }
-        })
-        .child(titlebar(s, cx))
-        .child(
-            row()
-                .key("body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(page),
+        });
+    if let Some(r) = radials.first() {
+        root = root.radial_gradient(
+            r.center,
+            r.radius,
+            [(0.0, r.color), (r.end, r.color.alpha(0.0))],
         );
-    let mut root = root;
+    }
+    let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
+    if let Some(r) = radials.get(1) {
+        let wh = s.win_h.max(1.0);
+        let bh = (wh - TITLEBAR_H).max(1.0);
+        let cy = (r.center[1] * wh - TITLEBAR_H) / bh;
+        body = body.radial_gradient(
+            [r.center[0], cy],
+            r.radius,
+            [(0.0, r.color), (r.end, r.color.alpha(0.0))],
+        );
+    }
+    let mut root = root
+        .child(titlebar(s, cx))
+        .child(body.child(page));
     if s.perf_hover {
         root = root.child(perf::perf_card(s, k));
     }
@@ -5734,7 +6011,8 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 fn main() {
     // 任务栏 / 标题栏 / Alt+Tab 图标：与主线共用同一枚应用图标（必须在 run 之前设置，之后开的窗口才带上）
-    let _ = rune::set_app_icon(&include_bytes!("../assets/icon.png")[..]);
+    // 直接使用链接进 exe 的图标资源（与主线一致），避免任务栏读取默认空图标
+    rune::set_app_icon_resource(1);
     let spec = AppSpec {
         fonts: &[],
         families: (

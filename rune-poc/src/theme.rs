@@ -253,6 +253,9 @@ pub struct Tokens {
     /// 背景渐变的两端（对应 `--bg-layer` 的 linear-gradient）
     pub bg_top: Color,
     pub bg_bottom: Color,
+    /// 标题栏底色（对应 `--sidebar-bg`，留白浅色是竖向渐变，深色 / 雾璃是半透明纯色）
+    pub sidebar_top: Color,
+    pub sidebar_bottom: Color,
     /// 面板（卡片 / 抽屉 / 输入框）
     pub panel: Color,
     pub panel2: Color,
@@ -334,9 +337,11 @@ fn over(fg: Color, alpha: f32, bg: Color) -> Color {
 fn liubai(dark: bool) -> Tokens {
     if !dark {
         let text = c("#16191f");
+        // 交互填充的墨色是 rgba(22, 27, 37, …)，比正文色略偏蓝（对应 --hover / --fill / --fill-soft）
+        let ink = c("#161b25");
         let accent = c("#c62f24");
         let ok = c("#2f9e57");
-        let warn = c("#d69e2e");
+        let warn = c("#c08a24");
         let danger = c("#c4392c");
         let info = c("#3478ba");
         Tokens {
@@ -345,6 +350,8 @@ fn liubai(dark: bool) -> Tokens {
             bg: c("#f7f8fa"),
             bg_top: c("#fcfdfe"),
             bg_bottom: c("#f5f7fa"),
+            sidebar_top: c("#ffffff"),
+            sidebar_bottom: c("#fafbfd"),
             panel: c("#ffffff"),
             panel2: c("#f7f8fa"),
             panel3: c("#ebedf2"),
@@ -373,7 +380,8 @@ fn liubai(dark: bool) -> Tokens {
             ok_line: ok.alpha(0.30),
             warn,
             warn_text: c("#96631a"),
-            warn_soft: warn.alpha(0.14),
+            // --warn-soft 的基色是 #d69e2e，和 --warn 本身不是同一个色号
+            warn_soft: c("#d69e2e").alpha(0.14),
             warn_line: c("#c48d26").alpha(0.32),
             danger,
             danger_text: c("#ac261c"),
@@ -383,10 +391,10 @@ fn liubai(dark: bool) -> Tokens {
             info_text: c("#2b6ca6"),
             info_soft: info.alpha(0.10),
             info_line: info.alpha(0.28),
-            hover: text.alpha(0.05),
-            hover_strong: text.alpha(0.08),
-            fill: text.alpha(0.045),
-            fill_soft: text.alpha(0.028),
+            hover: ink.alpha(0.05),
+            hover_strong: ink.alpha(0.08),
+            fill: ink.alpha(0.045),
+            fill_soft: ink.alpha(0.028),
             seg_active: c("#ffffff"),
             tip_bg: c("#1c2129"),
             tip_text: c("#f5f7fa"),
@@ -417,6 +425,8 @@ fn liubai(dark: bool) -> Tokens {
             bg: c("#0a0b0e"),
             bg_top: c("#0c0d11"),
             bg_bottom: c("#08090c"),
+            sidebar_top: c("#14171d").alpha(0.92),
+            sidebar_bottom: c("#0b0d11").alpha(0.96),
             panel: c("#13161b"),
             panel2: c("#191d24"),
             panel3: c("#21262f"),
@@ -492,6 +502,8 @@ fn wuli(dark: bool, accent: Accent) -> Tokens {
             bg,
             bg_top: c("#fbfafc").mix(a1, 0.06),
             bg_bottom: c("#f3f2f7").mix(a1, 0.10),
+            sidebar_top: Color::WHITE.alpha(0.66),
+            sidebar_bottom: Color::WHITE.alpha(0.66),
             panel,
             panel2: over(Color::WHITE, 0.58, bg),
             panel3: over(Color::WHITE, 0.92, bg),
@@ -563,6 +575,8 @@ fn wuli(dark: bool, accent: Accent) -> Tokens {
             bg,
             bg_top: c("#0d0d11").mix(a1, 0.07),
             bg_bottom: c("#070709").mix(a1, 0.04),
+            sidebar_top: c("#181323").alpha(0.66),
+            sidebar_bottom: c("#181323").alpha(0.66),
             panel,
             panel2: over(c("#262036"), 0.60, bg),
             panel3: over(c("#302844"), 0.80, bg),
@@ -630,6 +644,84 @@ pub fn tokens(app: &Appearance) -> Tokens {
     match app.skin {
         Skin::Liubai => liubai(app.dark),
         Skin::Wuli => wuli(app.dark, app.accent),
+    }
+}
+
+/// 页面背景的一层径向光斑（对应 `--bg-layer` 里的 `radial-gradient(rx ry at cx cy, color, transparent end)`）。
+/// `center` 是相对整个窗口的归一化坐标，`radius` 是逻辑点。
+#[derive(Clone, Copy)]
+pub struct BgRadial {
+    pub center: [f32; 2],
+    pub radius: [f32; 2],
+    pub color: Color,
+    pub end: f32,
+}
+
+/// 当前外观的径向光斑（按从上到下的叠放顺序）。
+pub fn bg_radials(app: &Appearance) -> Vec<BgRadial> {
+    match (app.skin, app.dark) {
+        (Skin::Liubai, false) => vec![
+            BgRadial {
+                center: [0.10, -0.12],
+                radius: [900.0, 520.0],
+                color: c("#c62f24").alpha(0.035),
+                end: 0.68,
+            },
+            BgRadial {
+                center: [1.0, -0.06],
+                radius: [820.0, 520.0],
+                color: c("#4266a0").alpha(0.04),
+                end: 0.64,
+            },
+        ],
+        (Skin::Liubai, true) => vec![
+            BgRadial {
+                center: [0.12, -0.10],
+                radius: [900.0, 500.0],
+                color: c("#be2820").alpha(0.12),
+                end: 0.70,
+            },
+            BgRadial {
+                center: [1.0, 0.0],
+                radius: [800.0, 500.0],
+                color: c("#3c5a8c").alpha(0.1),
+                end: 0.65,
+            },
+        ],
+        (Skin::Wuli, false) => {
+            let (a1, a2, _, _) = app.accent.cols(false);
+            vec![
+                BgRadial {
+                    center: [0.08, 0.02],
+                    radius: [680.0, 560.0],
+                    color: a1.alpha(0.18),
+                    end: 0.62,
+                },
+                BgRadial {
+                    center: [0.96, 0.0],
+                    radius: [600.0, 520.0],
+                    color: a2.alpha(0.14),
+                    end: 0.64,
+                },
+            ]
+        }
+        (Skin::Wuli, true) => {
+            let (a1, a2, _, _) = app.accent.cols(true);
+            vec![
+                BgRadial {
+                    center: [0.10, -0.06],
+                    radius: [700.0, 560.0],
+                    color: a1.alpha(0.26),
+                    end: 0.64,
+                },
+                BgRadial {
+                    center: [0.98, 0.0],
+                    radius: [620.0, 520.0],
+                    color: a2.alpha(0.16),
+                    end: 0.66,
+                },
+            ]
+        }
     }
 }
 
@@ -1000,18 +1092,28 @@ pub fn neutral_chip(label: &str, k: &Kit) -> El {
                 .truncate(),
         )
 }
+/// `--accent-grad`：进度条填充用的横向主色渐变（90deg，两端）
+pub fn accent_grad(t: &Tokens) -> (Color, Color) {
+    match (t.wuli, t.dark) {
+        (false, false) => (c("#c02c21"), c("#df5840")),
+        (false, true) => (c("#b8342a"), c("#e2574a")),
+        (true, _) => (t.accent, t.accent2),
+    }
+}
+
 pub fn version_tag(k: &Kit) -> El {
     let c = &k.c;
     row()
         .h(16.0)
-        .px(4.0)
+        .px(5.25)
+        .mt(2.0)
         .radius(4.0)
         .border(1.0, c.border_base)
         .fill(tok::fill_soft())
         .center()
         .child(
             text(format!("v{VERSION}"))
-                .font(TextStyle::new(9.5, 500.0))
+                .font(TextStyle::new(9.5, 400.0).tracking(0.2).features("'tnum' 1"))
                 .color(c.text_faint),
         )
 }
@@ -1038,6 +1140,19 @@ pub fn button(
     small: bool,
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
+    button_ic(k, label, ic, 14.0, kind, small, press)
+}
+
+/// 同 [`button`]，但可指定图标尺寸（原版各处的 `<Icon :size>` 不完全一致：多数 14，版本卡按钮 13）
+pub fn button_ic(
+    k: &Kit,
+    label: &str,
+    ic: Option<&'static Icon>,
+    icon_size: f32,
+    kind: BtnKind,
+    small: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     let t = cur();
     let c = &k.c;
     let h = if small { 28.0 } else { 34.0 };
@@ -1048,7 +1163,8 @@ pub fn button(
     };
     let mut b = row()
         .h(h)
-        .px(if small { 10.0 } else { 14.0 })
+        // 主线 .btn 的 1px 边框参与布局（这里边框不占位，补半像素让文字起点 / 总宽对齐）
+        .px(if small { 10.5 } else { 14.5 })
         .gap(7.0)
         .center_y()
         .radius(8.0)
@@ -1072,9 +1188,12 @@ pub fn button(
         }
     } else {
         b = b.fill(fill);
+        if kind == BtnKind::Normal {
+            b = b.hover_border(t.border_strong);
+        }
     }
     if let Some(ic) = ic {
-        b = b.child(icon(ic, 14.0).color(if kind == BtnKind::Primary {
+        b = b.child(icon(ic, icon_size).color(if kind == BtnKind::Primary {
             Color::WHITE
         } else {
             fg
@@ -1082,7 +1201,7 @@ pub fn button(
     }
     b.child(
         text(label.to_owned())
-            .font(TextStyle::new(if small { 12.5 } else { 13.0 }, 500.0))
+            .font(TextStyle::new(if small { 12.5 } else { 14.0 }, 500.0))
             .color(fg),
     )
 }
@@ -1099,7 +1218,7 @@ pub fn icon_button(
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
-        .hover_fill(tok::hover_strong())
+        .hover_fill(tok::hover())
         .cursor(rune::Cursor::Pointer)
         .label(label.to_owned())
         .on_press(press)

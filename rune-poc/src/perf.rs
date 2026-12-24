@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, Color, Drag, El, Phase, Shadow, Shape, Side, TextStyle, Tx, canvas, col, el, hex, row,
+    Align, Color, Drag, El, Phase, Shadow, Shape, Side, TextStyle, Tx, canvas, col, el, row,
     text,
 };
 use rune_kit::Kit;
@@ -429,13 +429,13 @@ fn metric(label: &str, value: String, k: &Kit) -> El {
         .gap(2.0)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(10.5, 400.0))
+                .font(TextStyle::new(10.5, 400.0).lh(13.78).features("'tnum' 1"))
                 .color(c.text_faint)
                 .opacity(0.85),
         )
         .child(
             text(value)
-                .font(TextStyle::new(10.5, 600.0))
+                .font(TextStyle::new(10.5, 600.0).lh(13.78).features("'tnum' 1"))
                 .color(c.text_muted),
         )
 }
@@ -444,35 +444,43 @@ fn metric(label: &str, value: String, k: &Kit) -> El {
 pub fn perf_readout(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let p = &s.perf;
-    let (num_color, spark_color) = if p.samples.is_empty() || p.headline >= 50.0 {
-        (c.text_muted, c.text_muted)
+    // 色调对齐原版 FpsMeter 的 tone：idle / good（默认 text-2）、slow（warn）、bad（danger）
+    let (num_color, spark_color, spark_alpha) = if p.samples.is_empty() || p.headline >= 50.0 {
+        (c.text_muted, c.text_muted, 0.7)
     } else if p.headline >= 30.0 {
-        (crate::theme::tok::warn_text(), crate::theme::tok::warn())
+        (crate::theme::tok::warn_text(), crate::theme::tok::warn(), 0.8)
     } else {
-        (crate::theme::tok::accent_text(), crate::theme::tok::danger())
+        (
+            crate::theme::tok::danger_text(),
+            crate::theme::tok::danger(),
+            0.9,
+        )
     };
 
     let spark = if p.samples.len() < 2 {
         el().w(22.0).h(12.0)
     } else {
-        // 折线：满帧贴顶，下限按 60 算；峰值留 5% 余量、上下各留 1.5px（与原版 FpsMeter 一致）
+        // 折线：viewBox 100×13 拉伸铺满 22×12（preserveAspectRatio=none 的效果，线宽按视口缩放）；
+        // 满帧贴顶，下限按 60 算；峰值留 5% 余量、上下各留 1.5（与原版 sparkPoints 一致）
+        const SPARK_W: f64 = 100.0;
+        const SPARK_H: f64 = 13.0;
         let list = &p.samples;
         let scale = list.iter().cloned().fold(60.0_f64, f64::max) * 1.05;
         let pad = 1.5_f64;
-        let usable = 12.0 - pad * 2.0;
-        let step = 22.0 / (list.len() - 1) as f64;
+        let usable = SPARK_H - pad * 2.0;
+        let step = SPARK_W / (list.len() - 1) as f64;
         let pts: Vec<[f32; 2]> = list
             .iter()
             .enumerate()
             .map(|(i, v)| {
                 let x = i as f64 * step;
-                let y = 12.0 - pad - (v.min(scale) / scale) * usable;
+                let y = SPARK_H - pad - (v.min(scale) / scale) * usable;
                 [x as f32, y as f32]
             })
             .collect();
         let shape = Shape::new()
-            .stroke(pts, 1.2, spark_color.alpha(0.7))
-            .view_box(22.0, 12.0);
+            .stroke(pts, 1.2, spark_color.alpha(spark_alpha))
+            .view_box(SPARK_W as f32, SPARK_H as f32);
         canvas(shape).w(22.0).h(12.0)
     };
 
@@ -491,8 +499,6 @@ pub fn perf_readout(s: &App, k: &Kit) -> El {
         None => "—".to_owned(),
     };
     let gpu_text = match p.gpu_pct {
-        // GPU 空闲时往往不到 1%，保留一位小数才能看出读数在动
-        Some(v) if v < 10.0 => format!("{:.1}%", v),
         Some(v) => format!("{:.0}%", v),
         None => "—".to_owned(),
     };
@@ -519,12 +525,12 @@ pub fn perf_readout(s: &App, k: &Kit) -> El {
                 .child(spark)
                 .child(
                     text(fps_label)
-                        .font(TextStyle::new(12.0, 650.0))
+                        .font(TextStyle::new(12.0, 650.0).lh(15.82).features("'tnum' 1"))
                         .color(num_color),
                 )
                 .child(
                     text("fps")
-                        .font(TextStyle::new(10.5, 400.0).tracking(0.3))
+                        .font(TextStyle::new(10.5, 400.0).tracking(0.3).lh(13.78))
                         .color(c.text_faint),
                 ),
         )
@@ -556,13 +562,13 @@ fn card_row(label: &str, value: String, sub: Option<String>, k: &Kit) -> El {
         .min_w(0.0)
         .child(
             text(value)
-                .font(TextStyle::new(12.0, 650.0))
+                .font(TextStyle::new(12.0, 650.0).lh(16.0).features("'tnum' 1"))
                 .color(c.text_base),
         );
     if let Some(sub) = sub {
         val = val.child(
             text(sub)
-                .font(TextStyle::new(10.0, 400.0))
+                .font(TextStyle::new(10.0, 400.0).lh(13.0).features("'tnum' 1"))
                 .color(c.text_faint)
                 .single_line(),
         );
@@ -575,7 +581,7 @@ fn card_row(label: &str, value: String, sub: Option<String>, k: &Kit) -> El {
         .py(3.5)
         .child(
             text(label.to_owned())
-                .font(TextStyle::new(11.5, 400.0))
+                .font(TextStyle::new(11.5, 400.0).lh(16.0))
                 .color(c.text_faint),
         )
         .child(val)
@@ -596,23 +602,53 @@ pub fn perf_card(s: &App, k: &Kit) -> El {
     let cpu_val = fmt_pct(p.cpu_pct);
     let mem_val = fmt_mem(p.mem_mb);
     let gpu_val = match p.gpu_pct {
-        Some(v) if v < 10.0 => format!("{:.1}%", v),
         Some(v) => format!("{:.0}%", v),
         None => "—".to_owned(),
     };
-    let gpu_sub = if p.gpu_pct.is_some() {
-        "本进程 GPU 引擎".to_owned()
+    // 有采样快照时（对齐原版 snap != null）才显示进程 / CPU / 内存 / GPU 明细行
+    let has_snap = p.prev.is_some();
+    let proc_val = if has_snap {
+        "共 1 个".to_owned()
     } else {
-        "未取到 GPU 计数器".to_owned()
+        "—".to_owned()
+    };
+    let proc_sub = if has_snap {
+        "仅主进程".to_owned()
+    } else {
+        "正在采集…".to_owned()
+    };
+    let cpu_sub = if has_snap {
+        Some(format!("主进程 {}", fmt_pct(p.cpu_pct)))
+    } else {
+        None
+    };
+    let mem_sub = if has_snap {
+        Some(format!("主进程 {}", fmt_mem(p.mem_mb)))
+    } else {
+        None
+    };
+    let gpu_sub = if has_snap {
+        Some(if p.gpu_pct.is_some() {
+            "本进程 GPU 引擎占用".to_owned()
+        } else {
+            "未取到 GPU 计数器".to_owned()
+        })
+    } else {
+        None
     };
 
-    col()
-        .key("perf-card")
-        .anchored("perf", Side::Bottom, Align::Start, 6.0)
-        .w(236.0)
-        .px(11.0)
-        .pt(9.0)
-        .pb(10.0)
+    el()
+        .key("perf-card-anchor")
+        .anchored("perf", Side::Bottom, Align::Start, 10.07)
+        .w(252.76)
+        .child(
+            col()
+                .key("perf-card")
+                .ml(16.76)
+                .w(236.0)
+        .px(11.51)
+        .pt(9.5)
+        .pb(10.5)
         .radius(11.0)
         .fill(c.layer_01)
         .border(1.0, c.border_strong)
@@ -637,35 +673,35 @@ pub fn perf_card(s: &App, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
-                .pb(6.0)
+                .pb(6.5)
+                .mb(6.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
                 .child(
                     text("性能统计")
-                        .font(TextStyle::new(10.5, 400.0).tracking(0.4))
+                        .font(TextStyle::new(10.5, 400.0).tracking(0.4).lh(13.78))
                         .color(c.text_faint),
                 )
-                .child(el().size(6.0, 6.0).radius(3.0).fill(hex("#3ba55d").unwrap())),
+                .child(
+                    el()
+                        .size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(crate::theme::tok::ok())
+                        .box_shadow(Shadow {
+                            x: 0.0,
+                            y: 0.0,
+                            blur: 0.0,
+                            spread: 3.0,
+                            color: crate::theme::tok::ok().alpha(0.18),
+                            inset: false,
+                        }),
+                ),
         )
         .child(card_row("帧率", fps_val, low, k))
-        .child(card_row(
-            "进程",
-            "共 1 个".to_owned(),
-            Some("主进程 1 · 子进程 0".to_owned()),
-            k,
-        ))
-        .child(card_row(
-            "CPU",
-            cpu_val.clone(),
-            Some(format!("主进程 {}", cpu_val)),
-            k,
-        ))
-        .child(card_row(
-            "内存",
-            mem_val.clone(),
-            Some(format!("主进程 {}", mem_val)),
-            k,
-        ))
-        .child(card_row("GPU", gpu_val, Some(gpu_sub), k))
+        .child(card_row("进程", proc_val, Some(proc_sub), k))
+        .child(card_row("CPU", cpu_val, cpu_sub, k))
+        .child(card_row("内存", mem_val, mem_sub, k))
+        .child(card_row("GPU", gpu_val, gpu_sub, k))
+        )
 }
 pub fn titlebar_drag(s: &mut App, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
