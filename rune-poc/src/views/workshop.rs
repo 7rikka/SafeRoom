@@ -2705,6 +2705,7 @@ fn download_card(t: &dlq::Task, k: &Kit) -> El {
             c.text_muted,
         ),
         dlq::Status::Copying => ("写入库目录…".to_owned(), c.text_muted),
+        dlq::Status::Paused => ("已暂停".to_owned(), c.text_muted),
         dlq::Status::Done => (format!("已完成 · {}", fmt_size(t.bytes_done)), crate::theme::tok::ok_text()),
         dlq::Status::Failed => (
             format!("下载失败：{}", t.error.clone().unwrap_or_default()),

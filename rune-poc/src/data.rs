@@ -1212,6 +1212,36 @@ pub fn favorites_count() -> usize {
 // 下载任务记录（%APPDATA%\com.saferoom.app\downloads.json）
 // ---------------------------------------------------------------------------
 
+/// 下载进度分块（对齐主线 `ChunkProgress`；单线程 / 游戏缓存复制时为空）
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ChunkProgress {
+    pub index: usize,
+    /// 负责区间的起止字节（含两端）
+    pub start: u64,
+    pub end: u64,
+    pub done: u64,
+    /// 该线程瞬时速度（字节/秒）
+    pub speed: f64,
+    /// waiting / running / retrying / done
+    pub status: String,
+}
+
+/// 合集任务里的一个子项（对齐主线 `DownloadItem`）
+#[derive(Deserialize, Default, Clone)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DownloadItem {
+    pub workshop_id: String,
+    pub title: String,
+    pub status: String,
+    pub bytes_total: u64,
+    /// 落盘后的相对文件名（完成后才有）
+    pub file: Option<String>,
+    pub error: Option<String>,
+    /// 对应的子任务 key（从没离开任务列表，只是列表里不显示）
+    pub task_key: Option<String>,
+}
+
 #[derive(Deserialize, Default, Clone)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DownloadTask {
@@ -1219,6 +1249,7 @@ pub struct DownloadTask {
     pub workshop_id: Option<String>,
     pub title: String,
     pub library_name: Option<String>,
+    pub library_id: Option<String>,
     pub status: String,
     pub percent: Option<f64>,
     pub message: Option<String>,
@@ -1246,6 +1277,14 @@ pub struct DownloadTask {
     pub source: Option<String>,
     /// 下好的文件还在不在库里
     pub files_present: Option<bool>,
+    /// 入队时从详情页带过来的 CDN 直链
+    pub direct_url: Option<String>,
+    /// 落盘后的相对文件名
+    pub files: Vec<String>,
+    /// 多线程分块下载时每个线程的独立进度
+    pub chunks: Vec<ChunkProgress>,
+    /// 合集任务的子项（空 = 普通单物品任务）
+    pub items: Vec<DownloadItem>,
 }
 
 #[derive(Deserialize, Default)]

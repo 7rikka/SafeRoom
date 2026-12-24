@@ -91,6 +91,7 @@ enum ConfirmAction {
     DeleteMods { files: Vec<String>, permanent: bool },
     DisbandGroup { id: String },
     ClearDownloads,
+    CancelAllDownloads,
     ResetTraffic,
     ImportBundle(PathBuf),
     WriteSteamArgs,
@@ -405,6 +406,10 @@ struct App {
     dl_recorded: HashMap<String, Option<u64>>,
     /// 队列有活动任务时按节流触发界面刷新
     dl_last_dirty: Option<Instant>,
+    /// 上一轮 poll 时队列里是否还有真正在跑的（用来在「跑→暂停」那一刻补最后一帧）
+    dl_was_running: bool,
+    /// 下载页里展开了子项列表的合集任务 key（对应原版 `openItems`）
+    dl_items_open: Vec<String>,
     downloads: Vec<data::DownloadTask>,
     /// 合集解析页勾选要下载的子项 id
     ws_pick: Vec<String>,
@@ -1771,6 +1776,121 @@ impl App {
     fn retry_download(&mut self, key: &str) {
         if self.dlq.retry(key) {
             self.toast("已重新加入下载队列");
+        }
+    }
+
+    /// 暂停一条任务（进行中 / 排队中）
+    fn pause_download(&mut self, key: &str) {
+        if self.dlq.pause(key) {
+            self.toast_info("已暂停，进度已保留");
+        }
+    }
+
+    /// 恢复一条已暂停的任务
+    fn resume_download(&mut self, key: &str) {
+        if !self.dlq.resume(key) {
+            self.toast_err("这条任务已经不在暂停状态了");
+        }
+    }
+
+    /// 全部开始：恢复所有暂停中的任务（对应原版 `onResumeAll`）
+    fn resume_all_downloads(&mut self) {
+        let n = self.dlq.resume_all();
+        if n > 0 {
+            self.toast(format!("已恢复 {n} 个任务"));
+        }
+    }
+
+    /// 全部暂停：暂停所有排队 / 进行中的任务（对应原版 `onPauseAll`）
+    fn pause_all_downloads(&mut self) {
+        let n = self.dlq.pause_all();
+        if n > 0 {
+            self.toast(format!("已暂停 {n} 个任务"));
+        }
+    }
+
+    /// 静默批量重试若干 key，返回成功重新入队的条数
+    fn retry_download_keys(&mut self, keys: &[String]) -> usize {
+        let mut n = 0usize;
+        for k in keys {
+            if self.dlq.retry(k) {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// 全部重试：把历史里失败 / 已取消的任务重新放回队列（对应原版 `onRetryAll` → `retryAll`）
+    fn retry_all_downloads(&mut self) {
+        let history: Vec<data::DownloadTask> = self
+            .downloads
+            .iter()
+            .filter(|t| {
+                t.parent.is_none() && matches!(t.status.as_str(), "error" | "canceled")
+            })
+            .cloned()
+            .collect();
+        if history.is_empty() {
+            return;
+        }
+        let mut keys: Vec<String> = Vec::new();
+        for t in &history {
+            if !t.items.is_empty() {
+                let retryable: Vec<String> = t
+                    .items
+                    .iter()
+                    .filter(|it| it.task_key.is_some() && matches!(it.status.as_str(), "error" | "canceled"))
+                    .filter_map(|it| it.task_key.clone())
+                    .collect();
+                let targets: Vec<String> = if retryable.is_empty() {
+                    t.items.iter().filter_map(|it| it.task_key.clone()).collect()
+                } else {
+                    retryable
+                };
+                keys.extend(targets);
+            } else {
+                keys.push(t.key.clone());
+            }
+        }
+        let n = self.retry_download_keys(&keys);
+        if n > 0 {
+            self.toast(format!("已重新加入队列：{n} 个任务"));
+        }
+    }
+
+    /// 全部取消前的确认框（对应原版 `onCancelAll`：整队丢弃，先问一次）
+    fn open_cancel_all_confirm(&mut self) {
+        let snap = self.dlq.snapshot();
+        let active = snap.iter().filter(|t| t.status.active()).count();
+        if active == 0 {
+            return;
+        }
+        let paused = snap
+            .iter()
+            .filter(|t| t.status == dlq::Status::Paused)
+            .count();
+        let paused_tip = if paused > 0 {
+            format!("其中 {paused} 个是暂停中的（半成品会被删掉）。")
+        } else {
+            String::new()
+        };
+        self.confirm = Some(ConfirmBox {
+            title: "取消全部下载？".to_owned(),
+            message: format!("队列里还有 {active} 个任务，取消后正在下载的部分会被丢弃。"),
+            detail: format!("{paused_tip}已完成的记录不受影响，之后还能在历史里「重试」。"),
+            confirm_text: "全部取消".to_owned(),
+            cancel_text: "继续下载".to_owned(),
+            danger: true,
+            action: ConfirmAction::CancelAllDownloads,
+        });
+    }
+
+    /// 展开 / 收起下载页里某个合集任务的子项列表
+    fn dl_toggle_items(&mut self, key: &str) {
+        if let Some(pos) = self.dl_items_open.iter().position(|k| k == key) {
+            self.dl_items_open.remove(pos);
+        } else {
+            self.dl_items_open.push(key.to_owned());
         }
     }
 
@@ -3351,6 +3471,7 @@ impl App {
             ConfirmAction::DeleteMods { files, permanent } => self.delete_mods(files, permanent),
             ConfirmAction::DisbandGroup { id } => self.delete_group(&id),
             ConfirmAction::ClearDownloads => self.clear_downloads(),
+            ConfirmAction::CancelAllDownloads => self.cancel_all_downloads(),
             ConfirmAction::ResetTraffic => {
                 netstat::reset();
                 self.net_snapshot = Some(netstat::snapshot());
@@ -3688,6 +3809,7 @@ impl App {
             workshop_id: Some(id.clone()),
             title: t.title.clone(),
             library_name: Some(lib_name.clone()),
+            library_id: Some(lib_id.clone()),
             status: status_key.to_owned(),
             percent: Some(percent),
             message: Some(msg.clone()),
@@ -3709,6 +3831,10 @@ impl App {
             proxy: None,
             source: Some("cdn".to_owned()),
             files_present,
+            direct_url: None,
+            files: if t.status == dlq::Status::Done { t.files.clone() } else { Vec::new() },
+            chunks: Vec::new(),
+            items: Vec::new(),
         };
         self.downloads.retain(|x| x.key != t.key);
         self.downloads.insert(0, inmem);
@@ -4525,6 +4651,8 @@ fn init() -> App {
         dlq: dlq::Queue::new(),
         dl_recorded: HashMap::new(),
         dl_last_dirty: None,
+        dl_was_running: false,
+        dl_items_open: Vec::new(),
         downloads: data::load_downloads(),
         ws_pick: Vec::new(),
         tool_tab: init_tool_tab,
@@ -5503,12 +5631,16 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
-        if snap.iter().any(|t| t.status.active()) {
+        let running_now = snap.iter().any(|t| t.status.running());
+        let was_running = s.dl_was_running;
+        s.dl_was_running = running_now;
+        if running_now || was_running {
             let due = s
                 .dl_last_dirty
                 .map(|x| now.duration_since(x).as_millis() >= 120)
                 .unwrap_or(true);
-            if due {
+            // 刚停下来（暂停）的那一下必须补最后一遍重绘，把「下载中」换成「已暂停」
+            if due || (was_running && !running_now) {
                 s.dl_last_dirty = Some(now);
                 dirty_now = true;
             }

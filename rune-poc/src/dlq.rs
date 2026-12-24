@@ -27,6 +27,7 @@ pub enum Status {
     Resolving,
     Downloading,
     Copying,
+    Paused,
     Done,
     Failed,
     Canceled,
@@ -40,6 +41,7 @@ impl Status {
             Status::Resolving => "resolving",
             Status::Downloading => "downloading",
             Status::Copying => "copying",
+            Status::Paused => "paused",
             Status::Done => "done",
             Status::Failed => "error",
             Status::Canceled => "canceled",
@@ -47,20 +49,34 @@ impl Status {
     }
 
     /// 界面上的状态文案（对齐主线 `statusLabel`）
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Status::Queued => "排队中",
             Status::Resolving => "解析直链…",
             Status::Downloading => "下载中",
             Status::Copying => "写入库目录…",
+            Status::Paused => "已暂停",
             Status::Done => "已完成",
             Status::Failed => "下载失败",
             Status::Canceled => "已取消",
         }
     }
 
-    /// 还在队列里（未到终态）
+    /// 还在队列里（未到终态；暂停也算「进行中」那一栏）
     pub fn active(self) -> bool {
+        matches!(
+            self,
+            Status::Queued
+                | Status::Resolving
+                | Status::Downloading
+                | Status::Copying
+                | Status::Paused
+        )
+    }
+
+    /// 正在跑（暂停的不算：轮询不必为它持续重绘）
+    pub fn running(self) -> bool {
         matches!(
             self,
             Status::Queued | Status::Resolving | Status::Downloading | Status::Copying
@@ -91,6 +107,8 @@ pub struct Task {
     /// 排队中的位次（1 起，只在 `snapshot` 里算好）；不在排队则为 0
     pub queued_pos: usize,
     pub cancel_requested: bool,
+    /// 运行中的任务收到暂停请求：当前这块读完后停下并保留 `.part`
+    pub pause_requested: bool,
 }
 
 /// 入队请求
@@ -232,6 +250,7 @@ impl Queue {
             files_present: None,
             queued_pos: 0,
             cancel_requested: false,
+            pause_requested: false,
         };
         let entry = Entry {
             task,
@@ -322,8 +341,10 @@ impl Queue {
         Some(t)
     }
 
-    /// 取消一条任务：排队中的直接取消，正在跑的置取消标记由工作线程收尾
+    /// 取消一条任务：排队中的直接取消，正在跑的置取消标记由工作线程收尾；
+    /// 已暂停的立刻取消并删掉留下的 `.part` 半成品
     pub fn cancel(&self, key: &str) {
+        let mut cleanup: Option<std::path::PathBuf> = None;
         if let Ok(mut entries) = self.shared.entries.lock() {
             for e in entries.iter_mut() {
                 if e.task.key != key {
@@ -335,13 +356,31 @@ impl Queue {
                         e.task.finished_at = Some(now_ms());
                         e.task.message = "已取消".to_owned();
                         e.task.cancel_requested = false;
+                        e.task.pause_requested = false;
+                    }
+                    Status::Paused => {
+                        e.task.status = Status::Canceled;
+                        e.task.finished_at = Some(now_ms());
+                        e.task.message = "已取消".to_owned();
+                        e.task.speed = 0.0;
+                        e.task.cancel_requested = false;
+                        e.task.pause_requested = false;
+                        cleanup = Some(
+                            Path::new(&e.library_path)
+                                .join(&e.task.workshop_id)
+                                .join(format!("{}.vpk.part", e.task.workshop_id)),
+                        );
                     }
                     Status::Resolving | Status::Downloading | Status::Copying => {
                         e.task.cancel_requested = true;
+                        e.task.pause_requested = false;
                     }
                     _ => {}
                 }
             }
+        }
+        if let Some(p) = cleanup {
+            let _ = std::fs::remove_file(p);
         }
     }
 
@@ -381,9 +420,107 @@ impl Queue {
         e.task.files.clear();
         e.task.files_present = None;
         e.task.cancel_requested = false;
+        e.task.pause_requested = false;
         drop(entries);
         self.shared.cv.notify_one();
         true
+    }
+
+    /// 暂停一条任务：排队中的直接置暂停；正在跑的置暂停标记，由工作线程收拾当前缓冲后落成暂停态
+    pub fn pause(&self, key: &str) -> bool {
+        if let Ok(mut entries) = self.shared.entries.lock() {
+            for e in entries.iter_mut() {
+                if e.task.key != key {
+                    continue;
+                }
+                return match e.task.status {
+                    Status::Queued => {
+                        e.task.status = Status::Paused;
+                        e.task.speed = 0.0;
+                        e.task.finished_at = None;
+                        e.task.message = "已暂停，进度已保留".to_owned();
+                        true
+                    }
+                    Status::Resolving | Status::Downloading | Status::Copying => {
+                        e.task.pause_requested = true;
+                        true
+                    }
+                    _ => false,
+                };
+            }
+        }
+        false
+    }
+
+    /// 恢复一条已暂停的任务（重新排队，工作线程会接着下）
+    pub fn resume(&self, key: &str) -> bool {
+        let ok = if let Ok(mut entries) = self.shared.entries.lock() {
+            let mut hit = false;
+            for e in entries.iter_mut() {
+                if e.task.key != key {
+                    continue;
+                }
+                if e.task.status == Status::Paused {
+                    e.task.status = Status::Queued;
+                    e.task.pause_requested = false;
+                    e.task.message = "排队中…".to_owned();
+                    hit = true;
+                }
+                break;
+            }
+            hit
+        } else {
+            false
+        };
+        if ok {
+            self.shared.cv.notify_one();
+        }
+        ok
+    }
+
+    /// 全部暂停：返回这次真正被暂停的任务数
+    pub fn pause_all(&self) -> usize {
+        let mut n = 0usize;
+        if let Ok(mut entries) = self.shared.entries.lock() {
+            for e in entries.iter_mut() {
+                match e.task.status {
+                    Status::Queued => {
+                        e.task.status = Status::Paused;
+                        e.task.speed = 0.0;
+                        e.task.finished_at = None;
+                        e.task.message = "已暂停，进度已保留".to_owned();
+                        n += 1;
+                    }
+                    Status::Resolving | Status::Downloading | Status::Copying => {
+                        if !e.task.pause_requested {
+                            e.task.pause_requested = true;
+                        }
+                        n += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        n
+    }
+
+    /// 全部恢复：返回这次重新排队的任务数
+    pub fn resume_all(&self) -> usize {
+        let mut n = 0usize;
+        if let Ok(mut entries) = self.shared.entries.lock() {
+            for e in entries.iter_mut() {
+                if e.task.status == Status::Paused {
+                    e.task.status = Status::Queued;
+                    e.task.pause_requested = false;
+                    e.task.message = "排队中…".to_owned();
+                    n += 1;
+                }
+            }
+        }
+        if n > 0 {
+            self.shared.cv.notify_all();
+        }
+        n
     }
 }
 
@@ -397,26 +534,53 @@ fn is_cancelled(shared: &Shared, key: &str) -> bool {
     with_entry(shared, key, |e| e.task.cancel_requested).unwrap_or(false)
 }
 
+fn is_paused(shared: &Shared, key: &str) -> bool {
+    with_entry(shared, key, |e| e.task.pause_requested).unwrap_or(false)
+}
+
+/// 把任务落成暂停态：保留已下字节与 `.part`，不算终态（`finished_at` 保持空）
+fn to_paused(e: &mut Entry) {
+    e.task.status = Status::Paused;
+    e.task.speed = 0.0;
+    e.task.finished_at = None;
+    e.task.error = None;
+    e.task.message = "已暂停，进度已保留".to_owned();
+    e.task.files.clear();
+    e.task.files_present = None;
+    e.task.pause_requested = false;
+}
+
 fn finish(shared: &Shared, key: &str, status: Status, error: Option<String>, files: Vec<String>) {
     with_entry(shared, key, |e| {
         let cancelled = e.task.cancel_requested && status != Status::Done;
-        e.task.status = if cancelled { Status::Canceled } else { status };
+        if cancelled {
+            e.task.status = Status::Canceled;
+            e.task.speed = 0.0;
+            e.task.finished_at = Some(now_ms());
+            e.task.message = "已取消".to_owned();
+            e.task.error = None;
+            e.task.files.clear();
+            e.task.files_present = None;
+            e.task.cancel_requested = false;
+            e.task.pause_requested = false;
+            return;
+        }
+        if e.task.pause_requested && status != Status::Done {
+            to_paused(e);
+            return;
+        }
+        e.task.status = status;
         e.task.speed = 0.0;
         e.task.finished_at = Some(now_ms());
-        if e.task.status == Status::Done {
+        if status == Status::Done {
             e.task.bytes_total = e.task.bytes_total.max(e.task.bytes_done);
             e.task.error = None;
             e.task.message = "已完成".to_owned();
             e.task.files = files;
             e.task.files_present = Some(true);
         } else {
-            if e.task.status == Status::Canceled {
-                e.task.message = "已取消".to_owned();
-                e.task.error = None;
-            } else {
-                e.task.message = "下载失败".to_owned();
-                e.task.error = error;
-            }
+            e.task.message = "下载失败".to_owned();
+            e.task.error = error;
             e.task.files.clear();
             e.task.files_present = None;
         }
@@ -450,6 +614,10 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
             return;
         };
         if e.task.status != Status::Queued {
+            return;
+        }
+        if e.task.pause_requested {
+            to_paused(e);
             return;
         }
         e.task.status = if e.seed.is_none() {
@@ -512,6 +680,10 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
             finish(shared, key, Status::Canceled, None, Vec::new());
             return;
         }
+        if is_paused(shared, key) {
+            with_entry(shared, key, |e| to_paused(e));
+            return;
+        }
     }
 
     if direct.trim().is_empty() {
@@ -570,11 +742,24 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
         e.task.bytes_done = 0;
     });
     let done_bytes = match download_stream(shared, key, &settings, &direct, &tmp) {
-        Ok(n) => n,
+        Ok(out) => {
+            if is_cancelled(shared, key) {
+                let _ = std::fs::remove_file(&tmp);
+                finish(shared, key, Status::Canceled, None, Vec::new());
+                return;
+            }
+            if out.paused {
+                with_entry(shared, key, |e| to_paused(e));
+                return;
+            }
+            out.done
+        }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if is_cancelled(shared, key) {
                 finish(shared, key, Status::Canceled, None, Vec::new());
+            } else if is_paused(shared, key) {
+                with_entry(shared, key, |e| to_paused(e));
             } else {
                 finish(shared, key, Status::Failed, Some(e), Vec::new());
             }
@@ -656,14 +841,20 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
     );
 }
 
-/// 流式下载到 `.part`，每 200ms 回写一次进度与速度；用户取消时提前返回，由调用方清理
+/// 流式下载的结果：`done` 是已落盘字节，`paused` 表示是收到暂停请求提前收手的
+struct StreamOutcome {
+    done: u64,
+    paused: bool,
+}
+
+/// 流式下载到 `.part`，每 200ms 回写一次进度与速度；用户取消 / 暂停时提前返回，由调用方处置
 fn download_stream(
     shared: &Arc<Shared>,
     key: &str,
     settings: &SettingsFile,
     url: &str,
     tmp: &Path,
-) -> Result<u64, String> {
+) -> Result<StreamOutcome, String> {
     let agent = net::agent(settings);
     let resp = agent
         .get(url)
@@ -706,14 +897,24 @@ fn download_stream(
             } else {
                 0.0
             };
-            let cancelled = with_entry(shared, key, |e| {
+            let (cancelled, paused) = with_entry(shared, key, |e| {
                 e.task.bytes_done = done;
                 e.task.speed = speed;
-                e.task.cancel_requested
+                (e.task.cancel_requested, e.task.pause_requested)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
             if cancelled {
-                return Ok(done);
+                return Ok(StreamOutcome {
+                    done,
+                    paused: false,
+                });
+            }
+            if paused {
+                with_entry(shared, key, |e| {
+                    e.task.bytes_done = done;
+                    e.task.speed = 0.0;
+                });
+                return Ok(StreamOutcome { done, paused: true });
             }
             last_at = now;
             last_done = done;
@@ -724,5 +925,8 @@ fn download_stream(
         e.task.bytes_done = done;
         e.task.speed = 0.0;
     });
-    Ok(done)
+    Ok(StreamOutcome {
+        done,
+        paused: false,
+    })
 }

@@ -881,6 +881,33 @@ pub mod tok {
     pub fn accent_line() -> Color {
         cur().accent_line
     }
+    pub fn accent_ring() -> Color {
+        cur().accent_ring
+    }
+    pub fn ok_soft() -> Color {
+        cur().ok_soft
+    }
+    pub fn ok_line() -> Color {
+        cur().ok_line
+    }
+    pub fn warn_soft() -> Color {
+        cur().warn_soft
+    }
+    pub fn warn_line() -> Color {
+        cur().warn_line
+    }
+    pub fn danger_soft() -> Color {
+        cur().danger_soft
+    }
+    pub fn danger_line() -> Color {
+        cur().danger_line
+    }
+    pub fn info_soft() -> Color {
+        cur().info_soft
+    }
+    pub fn info_line() -> Color {
+        cur().info_line
+    }
     pub fn text() -> Color {
         cur().text
     }
