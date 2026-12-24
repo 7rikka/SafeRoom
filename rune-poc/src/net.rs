@@ -126,6 +126,11 @@ pub struct WorkshopItem {
     pub lifetime_favorited: u64,
     pub views: u64,
     pub banned: bool,
+    /// 工坊网页（简体中文）抓到的标题 / 简介；抓不到为 None，界面退回接口文本
+    pub cn_title: Option<String>,
+    pub cn_description: Option<String>,
+    /// 工坊网页轮播截图（去掉查询串的原图地址）
+    pub screenshots: Vec<String>,
 }
 
 fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -238,6 +243,9 @@ fn parse_detail(v: &Value, id: &str) -> WorkshopItem {
             .get("banned")
             .and_then(|x| x.as_bool())
             .unwrap_or_else(|| u("banned") == 1),
+        cn_title: None,
+        cn_description: None,
+        screenshots: Vec::new(),
     }
 }
 
@@ -318,6 +326,225 @@ pub fn fetch_raw_details(
     out
 }
 
+// ---------------------------------------------------------------------------
+// 工坊网页抓取（中文标题 / 简介 / 截图）：与主线 `scrape_page` 对齐
+// ---------------------------------------------------------------------------
+
+/// 从 `at` 往后最多取 `max_bytes` 字节的一段，回退到字符边界（页面是中文时不能硬切）。
+fn window_from(s: &str, at: usize, max_bytes: usize) -> &str {
+    if at >= s.len() {
+        return "";
+    }
+    let mut end = (at + max_bytes).min(s.len());
+    while end > at && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[at..end]
+}
+
+/// 极简 HTML → 纯文本：`<br>` 换行、去标签、解常见实体（保留首尾空白交给调用方 trim）。
+fn html_to_text_raw(html: &str) -> String {
+    let br = html
+        .replace("<br>", "\n")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n");
+    let p = br.replace("</p>", "\n").replace("<p>", "");
+    let mut out = String::with_capacity(p.len());
+    let mut in_tag = false;
+    for c in p.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+    // 折叠多余空白行
+    let mut cleaned = String::with_capacity(decoded.len());
+    let mut last_nl = false;
+    for c in decoded.chars() {
+        if c == '\n' {
+            if !last_nl {
+                cleaned.push('\n');
+            }
+            last_nl = true;
+        } else {
+            cleaned.push(c);
+            last_nl = false;
+        }
+    }
+    cleaned
+}
+
+fn html_to_text(html: &str) -> String {
+    html_to_text_raw(html).trim().to_owned()
+}
+
+/// 取 `<div class="<marker>">…</div>` 的内部 HTML，按 div 深度配平。
+fn description_inner<'a>(html: &'a str, marker: &str) -> Option<&'a str> {
+    // 必须匹配完整 class：`workshopItemDescription` 与 `workshopItemDescriptionTitle` 前缀相同
+    let needle = format!("class=\"{marker}\"");
+    let class_at = html.find(&needle)?;
+    let start = html[..class_at].rfind("<div")?;
+    let after_tag = html[start..].find('>')? + start + 1;
+    let mut depth: i32 = 1;
+    let mut pos = after_tag;
+    let bytes = html.as_bytes();
+    let mut end = None;
+    while pos + 1 < bytes.len() {
+        if bytes[pos] == b'<' {
+            if bytes[pos..].starts_with(b"<div") {
+                depth += 1;
+                pos += 4;
+                continue;
+            }
+            if bytes[pos..].starts_with(b"</div") {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(pos);
+                    break;
+                }
+                pos += 5;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    Some(&html[after_tag..end?])
+}
+
+fn extract_div_text(html: &str, marker: &str) -> Option<String> {
+    description_inner(html, marker).map(html_to_text)
+}
+
+/// 封面大图：`<img id="workshopItemPreviewImageMain" src="...">`，老版页面写在
+/// `style="background-image:url(...)"`，两种都认。去掉查询串（只是缩略尺寸参数）。
+fn parse_preview_image(html: &str) -> Option<String> {
+    const MARKS: [&str; 2] = [
+        "id=\"workshopItemPreviewImageMain\"",
+        "class=\"workshopItemPreviewImage",
+    ];
+    for mark in MARKS {
+        let Some(at) = html.find(mark) else { continue };
+        let seg = window_from(html, at, 1200);
+        for attr in ["src=\"", "url(", "url('"] {
+            let Some(p) = seg.find(attr) else { continue };
+            let rest = &seg[p + attr.len()..];
+            let end = rest
+                .find(if attr == "src=\"" { '"' } else { ')' })
+                .unwrap_or(rest.len());
+            let raw = rest[..end].trim().trim_matches('\'');
+            let base = raw.split('?').next().unwrap_or(raw);
+            if base.starts_with("http") {
+                return Some(base.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 轮播图地址：网页把真图藏在 `rgFullScreenshotURLs` 数组里（顺序即轮播顺序）。
+/// 返回去掉查询串的地址，界面按显示尺寸再拼 `?imw=&imh=`。
+fn parse_screenshots(html: &str) -> Vec<String> {
+    const MAX: usize = 24;
+    let block = if let Some(i) = html.find("rgFullScreenshotURLs") {
+        let end = html[i..].find("];").map(|e| i + e).unwrap_or(html.len());
+        &html[i..end]
+    } else if let Some(i) = html.find("rgScreenshotURLs") {
+        let end = html[i..].find("};").map(|e| i + e).unwrap_or(html.len());
+        &html[i..end]
+    } else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = block[pos..].find("https://images.steamusercontent.com/ugc/") {
+        let start = pos + rel;
+        let end = block[start..]
+            .find('\'')
+            .map(|e| start + e)
+            .unwrap_or(block.len());
+        let raw = &block[start..end];
+        let base = raw.split('?').next().unwrap_or(raw).trim_end_matches('\\');
+        if base.len() > 40 && !out.iter().any(|u| u == base) {
+            out.push(base.to_owned());
+            if out.len() >= MAX {
+                break;
+            }
+        }
+        pos = end.max(start + 1);
+    }
+    out
+}
+
+#[derive(Default)]
+struct PageScrape {
+    cn_title: Option<String>,
+    cn_description: Option<String>,
+    preview_url: Option<String>,
+    screenshots: Vec<String>,
+}
+
+impl PageScrape {
+    fn is_empty(&self) -> bool {
+        self.cn_title.is_none()
+            && self.cn_description.is_none()
+            && self.preview_url.is_none()
+            && self.screenshots.is_empty()
+    }
+}
+
+/// 抓工坊网页的简体中文页（标题 / 简介 / 截图）。失败返回 None，不影响主流程。
+fn fetch_page(agent: &ureq::Agent, id: &str) -> Option<PageScrape> {
+    let url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}&l=schinese");
+    let resp = agent
+        .get(&url)
+        .header("Accept-Language", "zh-CN,zh;q=0.9")
+        .call()
+        .ok()?;
+    let html = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 6 * 1024 * 1024).ok()?;
+    if html.is_empty() {
+        return None;
+    }
+    let title = extract_div_text(&html, "workshopItemTitle")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let desc = description_inner(&html, "workshopItemDescription")
+        .map(html_to_text)
+        .unwrap_or_default();
+    let page = PageScrape {
+        cn_title: (!title.is_empty()).then_some(title),
+        cn_description: (!desc.is_empty()).then_some(desc),
+        preview_url: parse_preview_image(&html),
+        screenshots: parse_screenshots(&html),
+    };
+    (!page.is_empty()).then_some(page)
+}
+
+/// 工坊图床按显示尺寸拼地址：去掉自带查询串，再拼 `?imw=&imh=...`。
+/// 同一张图原图有 5000px / 637×358 / 116×65 三种写法，只差查询参数，按需现拼即可。
+pub fn shot_url(url: &str, w: u32, h: u32) -> String {
+    if !url.contains("steamusercontent.com") {
+        return url.to_owned();
+    }
+    let base = url.split('?').next().unwrap_or(url);
+    format!("{base}?imw={w}&imh={h}&ima=fit&impolicy=Letterbox&letterbox=false")
+}
+
+/// 取一张远程图片的原始字节（工坊截图 / 大图）。阻塞调用，放后台线程里跑。
+pub fn fetch_image_bytes(url: &str, settings: &SettingsFile, limit: u64) -> Result<Vec<u8>, String> {
+    let agent = agent(settings);
+    get_bytes(&agent, url, limit)
+}
+
 /// 解析一个工坊物品（含合集子项与封面图片字节）。阻塞调用，放到后台线程里跑。
 pub fn fetch_item(id: &str, settings: &SettingsFile) -> Result<WorkshopItem, String> {
     let agent = agent(settings);
@@ -359,6 +586,17 @@ pub fn fetch_item(id: &str, settings: &SettingsFile) -> Result<WorkshopItem, Str
                 }
             }
         }
+    }
+    // 工坊网页：中文标题 / 简介 / 轮播截图（直连不通时静默退回接口数据）
+    if let Some(page) = fetch_page(&agent, id) {
+        item.cn_title = page.cn_title;
+        item.cn_description = page.cn_description;
+        if item.preview_url.is_empty() {
+            if let Some(p) = page.preview_url {
+                item.preview_url = p;
+            }
+        }
+        item.screenshots = page.screenshots;
     }
     if !item.preview_url.is_empty() {
         item.preview = get_bytes(&agent, &item.preview_url, 8 * 1024 * 1024).ok();

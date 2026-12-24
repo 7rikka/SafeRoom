@@ -17,6 +17,7 @@ use rune_kit::Kit;
 use serde::Deserialize;
 
 mod audit;
+mod bbcode;
 mod bundle;
 mod cdn;
 mod characters;
@@ -365,6 +366,15 @@ struct App {
     ws_hist_idx: i64,
     ws_hist_open: bool,
     ws_hist_rect: [f32; 4],
+    // ---- 工坊截图与灯箱（封面排第一 + 网页轮播截图） ----
+    /// 图片字节缓存：`t:<原图地址>` 缩略图 / `b:<原图地址>` 灯箱大图；`Some(None)` = 取失败
+    ws_shot_imgs: HashMap<String, Option<Vec<u8>>>,
+    ws_shot_busy: HashSet<String>,
+    ws_shot_rx: Arc<Mutex<Vec<(String, Option<Vec<u8>>)>>>,
+    /// 灯箱当前下标；None = 没打开
+    ws_light: Option<usize>,
+    /// 截图带收起状态（本次会话内记着）
+    ws_shots_collapsed: bool,
     // ---- 工坊收藏 ----
     favorites: Vec<favorites::FavoriteItem>,
     fav_open: bool,
@@ -1272,6 +1282,7 @@ impl App {
         self.ws_busy = true;
         self.ws_error = None;
         self.ws_item = None;
+        self.ws_reset_shots();
         if let Ok(mut g) = self.ws_slot.lock() {
             *g = None;
         }
@@ -1331,6 +1342,7 @@ impl App {
         self.ws_hist_open = false;
         self.ws_error = None;
         self.ws_input = rune::TextEdit::new(&input);
+        self.ws_reset_shots();
         self.ws_item = Some(item);
     }
 
@@ -1348,6 +1360,85 @@ impl App {
 
     fn ws_toggle_hist(&mut self) {
         self.ws_hist_open = !self.ws_hist_open;
+    }
+
+    /// 当前解析结果的图片列表：`(原图地址, 是否封面)`。封面排第一，后接网页轮播截图（去重）
+    fn ws_shot_list(&self) -> Vec<(String, bool)> {
+        let Some(item) = &self.ws_item else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, bool)> = Vec::new();
+        let cover = item.preview_url.trim();
+        if !cover.is_empty() {
+            out.push((cover.to_owned(), true));
+        }
+        for s in &item.screenshots {
+            let s = s.trim();
+            if !s.is_empty() && !out.iter().any(|(u, _)| u == s) {
+                out.push((s.to_owned(), false));
+            }
+        }
+        out
+    }
+
+    /// 切到新的解析结果 / 历史快照时关掉灯箱（图片字节按 URL 缓存，可跨条目复用）
+    fn ws_reset_shots(&mut self) {
+        self.ws_light = None;
+    }
+
+    fn ws_shot_request(&mut self, key: String, url: String) {
+        if !self.ws_shot_busy.insert(key.clone()) {
+            return;
+        }
+        let settings = self.settings.clone();
+        let rx = self.ws_shot_rx.clone();
+        std::thread::spawn(move || {
+            let res = net::fetch_image_bytes(&url, &settings, 12 * 1024 * 1024).ok();
+            if let Ok(mut g) = rx.lock() {
+                g.push((key, res));
+            }
+        });
+    }
+
+    /// 按需取图：缩略图每张都取，大图只在灯箱打开当前这张时取
+    fn ws_ensure_shots(&mut self) {
+        let urls = self.ws_shot_list();
+        let light = self.ws_light;
+        for (i, (u, _)) in urls.iter().enumerate() {
+            let tk = format!("t:{u}");
+            if !self.ws_shot_imgs.contains_key(&tk) && !self.ws_shot_busy.contains(&tk) {
+                self.ws_shot_request(tk, net::shot_url(u, 320, 320));
+            }
+            if light == Some(i) {
+                let bk = format!("b:{u}");
+                if !self.ws_shot_imgs.contains_key(&bk) && !self.ws_shot_busy.contains(&bk) {
+                    self.ws_shot_request(bk, net::shot_url(u, 1920, 1920));
+                }
+            }
+        }
+        // 图缓存只留当前条目用得到的，别让会话里无限涨
+        if self.ws_shot_imgs.len() > 48 {
+            let mut keep: HashSet<String> = HashSet::new();
+            for (u, _) in &urls {
+                keep.insert(format!("t:{u}"));
+                keep.insert(format!("b:{u}"));
+            }
+            self.ws_shot_imgs.retain(|k, _| keep.contains(k));
+        }
+    }
+
+    /// 灯箱上一张 / 下一张（到头就停，不循环）
+    fn ws_light_step(&mut self, d: i32) {
+        let Some(cur) = self.ws_light else {
+            return;
+        };
+        let n = self.ws_shot_list().len();
+        if n == 0 {
+            self.ws_light = None;
+            return;
+        }
+        let next = ((cur as i32) + d).clamp(0, n as i32 - 1) as usize;
+        self.ws_light = Some(next);
     }
 
     /// 拉一页工坊浏览列表（后台线程请求，poll 里取回）
@@ -4017,6 +4108,11 @@ fn init() -> App {
         ws_hist_idx: -1,
         ws_hist_open: false,
         ws_hist_rect: [0.0; 4],
+        ws_shot_imgs: HashMap::new(),
+        ws_shot_busy: HashSet::new(),
+        ws_shot_rx: Arc::new(Mutex::new(Vec::new())),
+        ws_light: None,
+        ws_shots_collapsed: false,
         fav_open: false,
         fav_kw: rune::TextEdit::new(""),
         fav_previews: Arc::new(Mutex::new(HashMap::new())),
@@ -4808,6 +4904,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                         }
                     }
                     s.ws_remember(item.clone());
+                    s.ws_reset_shots();
                     s.ws_item = Some(item);
                     s.ws_error = None;
                     if s.ws_auto_dl {
@@ -4821,12 +4918,36 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                 }
                 Err(e) => {
                     s.ws_item = None;
+                    s.ws_reset_shots();
                     s.ws_error = Some(e);
                     s.ws_auto_dl = false;
                 }
             }
             dirty = true;
         }
+    }
+
+    // 工坊截图 / 灯箱大图字节到达（只收当前条目还在等的 key）
+    {
+        let arrived: Vec<(String, Option<Vec<u8>>)> = s
+            .ws_shot_rx
+            .lock()
+            .ok()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        if !arrived.is_empty() {
+            for (key, bytes) in arrived {
+                let pending = s.ws_shot_busy.remove(&key);
+                if pending {
+                    s.ws_shot_imgs.insert(key, bytes);
+                }
+            }
+            dirty = true;
+        }
+    }
+    // 按需拉取：缩略图每张都取，灯箱大图只取当前这张
+    if s.ws_item.is_some() && (s.nav == 2 || s.ws_light.is_some()) {
+        s.ws_ensure_shots();
     }
 
     // 浏览封面图片字节到达：放进图片缓存
@@ -5421,6 +5542,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(hm) = views::workshop::ws_hist_popover(s, k) {
         root = root.child(hm);
+    }
+    if let Some(wl) = views::workshop::ws_lightbox(s, k) {
+        root = root.child(wl);
     }
     if let Some(ov) = views::dialogs::overlay(s, k) {
         root = root.child(ov);

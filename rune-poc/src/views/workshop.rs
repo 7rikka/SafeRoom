@@ -1,15 +1,17 @@
 //! 工坊页（对应原版 `src/views/WorkshopView.vue`）：浏览工坊 / 解析链接 两个页签。
 
 use rune::{
-    El, Icon, ScrollSpec, Shadow, SurfaceFit, TextEdit, TextStyle, Tx, col, el, hex, icon, row, text,
+    Color, El, Icon, Key, KeyEvent, Link, ScrollSpec, Shadow, Span, SurfaceFit, TextEdit, TextStyle,
+    Tx, col, el, hex, icon, rich, row, text,
 };
 use rune_kit::{Kit, TextInput};
 
+use crate::bbcode::{self, BlockKind, InlineSpan};
 use crate::data::format_relative;
 use crate::favorites;
 use crate::icons::{
-    ALERT, ARROW_DOWN, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, DOWNLOAD, GRID, INFO, LAYERS,
-    LINK, MENU, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
+    ALERT, ARROW_DOWN, ARROW_UP, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, DOWNLOAD, GALLERY, GRID,
+    IMAGE, INFO, LAYERS, LINK, MENU, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
 };
 use crate::net::{DlProgress, DlStatus, WorkshopItem};
 use crate::theme::{BtnKind, button, chip, fmt_size, neutral_chip};
@@ -1455,6 +1457,9 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
     }
     if let Some(item) = &s.ws_item {
         body = body.child(item_card(s, item, k));
+        if let Some(g) = ws_gallery(s, k) {
+            body = body.child(g);
+        }
     }
     if let Some(dl) = &s.dl {
         if let Ok(st) = dl.lock() {
@@ -1510,6 +1515,277 @@ fn local_state(s: &App, id: &str) -> Option<String> {
     Some(format!("库「{}」里已有 {name}", lib.name))
 }
 
+/// BBCode `[color=…]` → 颜色（只认白名单里的 hex 与常见 CSS 颜色名）
+fn color_from_css(raw: &str) -> Option<Color> {
+    let v = raw.trim().to_ascii_lowercase();
+    if v.starts_with('#') {
+        let h = &v[1..];
+        if h.len() == 4 {
+            // #rgba → #rrggbbaa（rune::hex 只认 3 / 6 / 8 位）
+            let mut out = String::from("#");
+            for ch in h.chars() {
+                out.push(ch);
+                out.push(ch);
+            }
+            return hex(&out);
+        }
+        return hex(&v);
+    }
+    let rgb: (u8, u8, u8) = match v.as_str() {
+        "red" => (255, 0, 0),
+        "darkred" => (139, 0, 0),
+        "crimson" => (220, 20, 60),
+        "tomato" => (255, 99, 71),
+        "orange" => (255, 165, 0),
+        "darkorange" => (255, 140, 0),
+        "gold" => (255, 215, 0),
+        "yellow" => (255, 255, 0),
+        "green" => (0, 128, 0),
+        "lime" => (0, 255, 0),
+        "limegreen" => (50, 205, 50),
+        "forestgreen" => (34, 139, 34),
+        "teal" => (0, 128, 128),
+        "cyan" | "aqua" => (0, 255, 255),
+        "skyblue" => (135, 206, 235),
+        "deepskyblue" => (0, 191, 255),
+        "blue" => (0, 0, 255),
+        "royalblue" => (65, 105, 225),
+        "dodgerblue" => (30, 144, 255),
+        "navy" => (0, 0, 128),
+        "purple" => (128, 0, 128),
+        "violet" => (238, 130, 238),
+        "magenta" | "fuchsia" => (255, 0, 255),
+        "orchid" => (218, 112, 214),
+        "pink" => (255, 192, 203),
+        "hotpink" => (255, 105, 180),
+        "salmon" => (250, 128, 114),
+        "coral" => (255, 127, 80),
+        "brown" => (165, 42, 42),
+        "chocolate" => (210, 105, 30),
+        "white" => (255, 255, 255),
+        "whitesmoke" => (245, 245, 245),
+        "black" => (0, 0, 0),
+        "gray" | "grey" => (128, 128, 128),
+        "silver" => (192, 192, 192),
+        "lightgray" | "lightgrey" => (211, 211, 211),
+        "darkgray" | "darkgrey" => (169, 169, 169),
+        "indigo" => (75, 0, 130),
+        "turquoise" => (64, 224, 208),
+        "olive" => (128, 128, 0),
+        "maroon" => (128, 0, 0),
+        "lightblue" => (173, 216, 230),
+        "lightgreen" => (144, 238, 144),
+        "lightyellow" => (255, 255, 224),
+        "lightpink" => (255, 182, 193),
+        "khaki" => (240, 230, 140),
+        "wheat" => (245, 222, 179),
+        _ => return None,
+    };
+    Some(Color::srgb_u8(rgb.0, rgb.1, rgb.2))
+}
+
+/// 一行内联片段 → `rune::rich`：颜色 / 加粗 / 斜体 / 下划线 / 删除线 / 可点链接。
+/// 工坊链接在应用内直接解析，其余外链交给系统浏览器。
+fn rich_from_spans(spans: &[InlineSpan], size: f32, weight: f32, color: Color, k: &Kit) -> El {
+    let kc = &k.c;
+    let link_c = crate::theme::tok::accent_text();
+    let mut content = String::new();
+    let mut rs: Vec<Span> = Vec::new();
+    let mut links: Vec<Link> = Vec::new();
+    let mut strikes: Vec<(usize, usize, Option<Color>)> = Vec::new();
+    for sp in spans {
+        let start = content.len();
+        content.push_str(&sp.text);
+        let end = content.len();
+        if start == end {
+            continue;
+        }
+        let is_link = sp.url.is_some();
+        let mut s = Span::new(start, end);
+        let mut touched = false;
+        let author_c = sp.color.as_deref().and_then(color_from_css);
+        if sp.bold {
+            s = s.weight(700.0);
+            if author_c.is_none() && !is_link {
+                s = s.color(kc.text_base);
+            }
+            touched = true;
+        }
+        if sp.italic {
+            s = s.italic();
+            touched = true;
+        }
+        if is_link {
+            let lc = author_c.unwrap_or(link_c);
+            s = s.color(lc).underline(lc.alpha(0.55));
+            touched = true;
+        } else if sp.underline {
+            s = s.underline(author_c.unwrap_or(color));
+            touched = true;
+        }
+        if let Some(c) = author_c {
+            s = s.color(c);
+            touched = true;
+        }
+        if touched {
+            rs.push(s);
+        }
+        if sp.strike {
+            strikes.push((start, end, None));
+        }
+        if let Some(url) = &sp.url {
+            links.push(Link::new(start..end, url.clone()).href(url.clone()));
+        }
+    }
+    let mut t = rich(content, rs)
+        .font(TextStyle::new(size, weight).lh(size * 1.55))
+        .color(color)
+        .wrap();
+    for l in links {
+        t = t.link(l);
+    }
+    t = t.on_link(|s: &mut App, url: &str, tx: &mut Tx| {
+        if url.contains("steamcommunity.com") && crate::net::parse_id(url).is_some() {
+            s.ws_input = TextEdit::new(url);
+            s.resolve_workshop(tx);
+        } else {
+            let _ = tx.open_url(url);
+        }
+    });
+    for (a, b, c) in strikes {
+        t = t.strike(a, b, c);
+    }
+    t
+}
+
+/// 纯文本简介（网页中文简介 / 接口兜底）：保留空行，裸地址切成可点链接
+fn plain_rich_desc(text: &str, k: &Kit) -> El {
+    let c = &k.c;
+    let mut body = col()
+        .w_full()
+        .max_h(240.0)
+        .gap(2.0)
+        .pr(4.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut lines = 0usize;
+    let mut blanks = 0usize;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    for raw in normalized.split('\n') {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            blanks += 1;
+            if blanks <= 1 && lines > 0 {
+                body = body.child(row().w_full().h(5.0));
+            }
+            continue;
+        }
+        blanks = 0;
+        lines += 1;
+        let spans = bbcode::linkify_spans(line);
+        body = body.child(rich_from_spans(&spans, 12.5, 400.0, c.text_muted, k));
+    }
+    body
+}
+
+/// BBCode 原文 → 富文本块（标题 / 加粗 / 颜色 / 列表 / 引用 / 分隔线 / 图片占位）
+fn bbcode_desc(raw: &str, k: &Kit) -> El {
+    let c = &k.c;
+    let accent = crate::theme::tok::accent_text();
+    let mut body = col()
+        .w_full()
+        .max_h(240.0)
+        .gap(2.0)
+        .pr(4.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for b in bbcode::parse(raw) {
+        let el = match b.kind {
+            BlockKind::H1 => rich_from_spans(&b.spans, 15.5, 700.0, c.text_base, k).mt(6.0),
+            BlockKind::H2 => rich_from_spans(&b.spans, 14.0, 700.0, c.text_base, k).mt(5.0),
+            BlockKind::H3 => rich_from_spans(&b.spans, 13.0, 650.0, c.text_base, k).mt(4.0),
+            BlockKind::Li => {
+                let mut r = row().w_full().items_start().gap(5.0);
+                if b.level > 0 {
+                    r = r.pl((b.level as f32 * 13.0).min(39.0));
+                }
+                r.child(
+                    text("·".to_owned())
+                        .font(TextStyle::new(12.5, 700.0))
+                        .color(c.text_faint),
+                )
+                .child(
+                    rich_from_spans(&b.spans, 12.5, 400.0, c.text_muted, k)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+            }
+            BlockKind::Quote => row()
+                .w_full()
+                .pl(10.0)
+                .border_sides([0.0, 0.0, 0.0, 3.0], c.border_strong)
+                .child(
+                    rich_from_spans(&b.spans, 12.5, 400.0, c.text_muted, k)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+            BlockKind::Hr => row().w_full().my(6.0).h(1.0).fill(c.border_base),
+            BlockKind::Img => {
+                let url = b.url.clone().unwrap_or_default();
+                let u2 = url.clone();
+                row()
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!("在浏览器打开简介里的图片：{url}"))
+                    .on_press(move |_s: &mut App, tx: &mut Tx| {
+                        let _ = tx.open_url(&u2);
+                    })
+                    .gap(5.0)
+                    .center_y()
+                    .child(icon(&LINK, 12.0).color(accent))
+                    .child(
+                        text("简介里的图片（点击在浏览器打开）".to_owned())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(accent),
+                    )
+            }
+            BlockKind::P => {
+                if b.spans.is_empty() {
+                    row().w_full().h(6.0)
+                } else {
+                    rich_from_spans(&b.spans, 12.5, 400.0, c.text_muted, k)
+                }
+            }
+        };
+        body = body.child(el);
+    }
+    body
+}
+
+/// 简介区：优先 BBCode 原文；作者在网页另写了中文简介时让位给中文（同主线判据）
+fn ws_desc_block(item: &WorkshopItem, k: &Kit) -> El {
+    let cn = item
+        .cn_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let bb = item.description.trim();
+    let cn_wins = cn
+        .map(|c| bbcode::cjk_ratio(c) > 0.4 && bbcode::cjk_ratio(bb) < 0.2)
+        .unwrap_or(false);
+    if !bb.is_empty() && !cn_wins {
+        return bbcode_desc(bb, k);
+    }
+    if let Some(cn) = cn {
+        return plain_rich_desc(cn, k);
+    }
+    if !bb.is_empty() {
+        return plain_rich_desc(&plain_desc(bb), k);
+    }
+    plain_rich_desc("作者没有填写简介。", k)
+}
+
 fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
     let c = &k.c;
     let img = s
@@ -1528,6 +1804,16 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         cover = cover.pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[0]));
     } else {
         cover = cover.center().child(icon(&WORKSHOP, 30.0).color(c.text_faint));
+    }
+    if !item.preview_url.trim().is_empty() {
+        cover = cover
+            .cursor(rune::Cursor::Pointer)
+            .label("点开看封面大图")
+            .on_press(|s: &mut App, _tx: &mut Tx| {
+                if !s.ws_shot_list().is_empty() {
+                    s.ws_light = Some(0);
+                }
+            });
     }
 
     let mut meta_parts: Vec<String> = Vec::new();
@@ -1549,8 +1835,15 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
     if item.subscriptions > 0 {
         meta_parts.push(format!("{} 订阅", short_num(item.subscriptions)));
     }
-    let desc = plain_desc(&item.description);
     let local = local_state(s, &item.id);
+    // 标题优先用网页简体中文版（接口给的是作者原文），和主线 displayTitle 一致
+    let title_txt = item
+        .cn_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| item.title.clone());
 
     let id_copy = item.id.clone();
     let id_chip = row()
@@ -1589,7 +1882,7 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
                 .items_start()
                 .gap(8.0)
                 .child(
-                    text(item.title.clone())
+                    text(title_txt)
                         .font(TextStyle::new(17.0, 650.0))
                         .color(c.text_base)
                         .grow(1.0)
@@ -1659,14 +1952,7 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
                 .children(item.tags.iter().take(8).map(|t| neutral_chip(t, k))),
         );
     }
-    if !desc.is_empty() {
-        info = info.child(
-            text(desc)
-                .font(TextStyle::new(12.0, 400.0))
-                .color(c.text_muted)
-                .wrap(),
-        );
-    }
+    info = info.child(ws_desc_block(item, k));
     if item.is_collection && !item.children.is_empty() {
         info = info.child(
             col()
@@ -1834,6 +2120,242 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         .child(cover)
         .child(info)
         .child(actions)
+}
+
+/// 截图带：封面排第一，后接网页抓到的轮播截图；缩略图从 `ws_shot_imgs` 按需取，点开进灯箱
+fn ws_gallery(s: &App, k: &Kit) -> Option<El> {
+    let shots = s.ws_shot_list();
+    if shots.is_empty() {
+        return None;
+    }
+    let c = &k.c;
+    let n = shots.len();
+    let collapsed = s.ws_shots_collapsed;
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(icon(&GALLERY, 13.0).color(c.text_faint))
+                .child(
+                    text(format!("截图 {n} 张"))
+                        .font(TextStyle::new(12.5, 600.0))
+                        .color(c.text_base),
+                )
+                .children((!collapsed).then(|| {
+                    text("点开看大图，← → 切换")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint)
+                })),
+        )
+        .child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(6.0)
+                .hover_fill(crate::theme::tok::text().alpha(0.05))
+                .cursor(rune::Cursor::Pointer)
+                .label(if collapsed { "展开截图" } else { "收起截图" })
+                .on_press(|s: &mut App, _tx: &mut Tx| s.ws_shots_collapsed = !s.ws_shots_collapsed)
+                .child(
+                    icon(if collapsed { &ARROW_DOWN } else { &ARROW_UP }, 12.0)
+                        .color(c.text_muted),
+                )
+                .child(
+                    text((if collapsed { "展开" } else { "收起" }).to_owned())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(c.text_muted),
+                ),
+        );
+    let mut card = col()
+        .key("ws-gallery")
+        .w_full()
+        .gap(10.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head);
+    if !collapsed {
+        let mut strip = row().w_full().gap(8.0).flex_wrap();
+        for (i, (url, is_cover)) in shots.iter().enumerate() {
+            let key = format!("t:{url}");
+            let bytes = s.ws_shot_imgs.get(&key).and_then(|v| v.as_ref());
+            let failed = matches!(s.ws_shot_imgs.get(&key), Some(None));
+            let im = bytes.and_then(|b| {
+                s.store
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| st.thumb_bytes(&format!("wst-{url}"), Some(b), 240.0))
+            });
+            let label = if *is_cover {
+                "封面".to_owned()
+            } else {
+                format!("第 {} 张", i + 1)
+            };
+            let mut tile = el()
+                .w(112.0)
+                .h(64.0)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .fill(c.layer_02)
+                .border(1.0, c.border_base)
+                .cursor(rune::Cursor::Pointer)
+                .label(format!("{label} · 点开看大图"))
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.ws_light = Some(i));
+            tile = if let Some(im) = im {
+                tile.pixels_fit(im.pixels(), SurfaceFit::Fill)
+            } else {
+                tile.center().child(
+                    icon(&IMAGE, 16.0)
+                        .color(if failed { c.text_faint } else { c.text_faint.alpha(0.45) }),
+                )
+            };
+            strip = strip.child(tile);
+        }
+        card = card.child(strip);
+    }
+    Some(card)
+}
+
+/// 截图 / 封面大图灯箱：压在页面之上，点空白处、Esc 关闭，← → 或按钮切换
+pub fn ws_lightbox(s: &App, k: &Kit) -> Option<El> {
+    let want = s.ws_light?;
+    let shots = s.ws_shot_list();
+    if shots.is_empty() {
+        return None;
+    }
+    let n = shots.len();
+    let idx = want.min(n - 1);
+    let (url, is_cover) = &shots[idx];
+    let bytes = s.ws_shot_imgs.get(&format!("b:{url}"));
+    let big = match bytes {
+        Some(Some(b)) => s
+            .store
+            .lock()
+            .ok()
+            .and_then(|mut st| st.thumb_bytes(&format!("wsb-{url}"), Some(b), 1600.0)),
+        _ => None,
+    };
+    let stage_w = (s.win_w * 0.86).max(320.0);
+    let stage_h = (s.win_h * 0.68).max(220.0);
+    let stage = match big {
+        Some(im) => el()
+            .w(stage_w)
+            .h(stage_h)
+            .pixels_fit(im.pixels(), SurfaceFit::Fit),
+        None => {
+            let failed = matches!(bytes, Some(None));
+            el().size(stage_w, stage_h).center().child(
+                text(if failed { "这张图没取回来" } else { "正在加载大图…" }.to_owned())
+                    .font(TextStyle::new(12.5, 500.0))
+                    .color(Color::WHITE.alpha(0.75)),
+            )
+        }
+    };
+    let white = |a: f32| Color::WHITE.alpha(a);
+    let close_btn = row()
+        .h(30.0)
+        .px(10.0)
+        .gap(5.0)
+        .center_y()
+        .radius(7.0)
+        .fill(white(0.12))
+        .hover_fill(white(0.24))
+        .cursor(rune::Cursor::Pointer)
+        .label("关闭大图")
+        .on_press(|s: &mut App, _tx: &mut Tx| s.ws_light = None)
+        .child(icon(&X, 13.0).color(white(0.92)))
+        .child(text("关闭".to_owned()).font(TextStyle::new(12.0, 550.0)).color(white(0.92)));
+    let nav_btn = |ic: &'static Icon, label: &'static str, enabled: bool, d: i32| -> El {
+        let fg = white(if enabled { 0.92 } else { 0.32 });
+        let base = row()
+            .h(32.0)
+            .px(12.0)
+            .gap(6.0)
+            .center_y()
+            .radius(8.0)
+            .fill(white(0.12))
+            .label(label.to_owned())
+            .child(icon(ic, 14.0).color(fg))
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(12.0, 550.0))
+                    .color(fg),
+            );
+        if enabled {
+            base.hover_fill(white(0.24))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.ws_light_step(d))
+        } else {
+            base.opacity(0.7)
+        }
+    };
+    let _ = k;
+    let inner = col()
+        .center()
+        .gap(10.0)
+        .modal::<App>(true, |s: &mut App| s.ws_light = None)
+        .on_escape(|s: &mut App, _tx: &mut Tx| s.ws_light = None)
+        .key_layer(|s: &mut App, e: &KeyEvent, _tx: &mut Tx| -> bool {
+            match e.key {
+                Key::Left => {
+                    s.ws_light_step(-1);
+                    true
+                }
+                Key::Right => {
+                    s.ws_light_step(1);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .child(
+            row()
+                .w(stage_w)
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .child(
+                    text(format!(
+                        "第 {} / {} 张 · {}",
+                        idx + 1,
+                        n,
+                        if *is_cover { "封面" } else { "截图" }
+                    ))
+                    .font(TextStyle::new(12.0, 550.0))
+                    .color(white(0.92)),
+                )
+                .child(close_btn),
+        )
+        .child(stage)
+        .child(
+            row()
+                .center_y()
+                .gap(10.0)
+                .child(nav_btn(&CHEVRON_LEFT, "上一张", idx > 0, -1))
+                .child(nav_btn(&CHEVRON_RIGHT, "下一张", idx + 1 < n, 1)),
+        )
+        .child(
+            text("点击空白处或按 Esc 关闭 · ← → 切换".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(white(0.62)),
+        );
+    Some(
+        el()
+            .key("ws-lightbox")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(Color::BLACK.alpha(0.9))
+            .center()
+            .child(inner),
+    )
 }
 
 fn download_card(st: &DlProgress, k: &Kit) -> El {
