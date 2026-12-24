@@ -5738,8 +5738,10 @@ fn main() {
     let spec = AppSpec {
         fonts: &[],
         families: (
-            "Inter, Microsoft YaHei UI, Microsoft YaHei, PingFang SC, Noto Sans SC",
-            "ui-monospace",
+            // 与主线 skin-liubai.css 的 --font 保持一致：Windows 上西文 Segoe UI Variable Display，中文回退 Microsoft YaHei
+            "Segoe UI Variable Display, Segoe UI, -apple-system, PingFang SC, Microsoft YaHei, Noto Sans SC, sans-serif",
+            // 与主线 --mono 保持一致
+            "Cascadia Mono, JetBrains Mono, Consolas, Courier New, monospace",
         ),
         setup: Some(setup),
         poll: Some(poll),
