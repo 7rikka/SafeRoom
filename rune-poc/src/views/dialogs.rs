@@ -1,7 +1,7 @@
 //! 全局浮层：Toast 提示、重命名库输入框、新建 MOD 库对话框（对应原版
 //! `ToastHost.vue` / `CreateLibraryDialog.vue` 以及首页的库改名）。
 
-use rune::{Color, El, Shadow, TextStyle, Tx, col, el, hex, icon, row, text};
+use rune::{Color, El, Shadow, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use crate::icons::{ALERT, CHECK, FOLDER, INFO, PLUS, X};
@@ -21,7 +21,7 @@ pub fn overlay(s: &App, k: &Kit) -> Option<El> {
 
 fn scrim(panel: El) -> El {
     el()
-        .fill(hex("#0b0e14").unwrap().alpha(0.42))
+        .fill(crate::theme::tok::scrim().alpha(0.42))
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(panel)
@@ -38,7 +38,7 @@ fn dialog_panel(k: &Kit) -> El {
             y: 20.0,
             blur: 56.0,
             spread: 0.0,
-            color: hex("#161d2b").unwrap().alpha(0.24),
+            color: crate::theme::tok::shadow().alpha(0.24),
             inset: false,
         })
 }
@@ -49,7 +49,7 @@ fn icon_close(k: &Kit) -> El {
         .size(28.0, 28.0)
         .center()
         .radius(7.0)
-        .hover_fill(hex("#16191f").unwrap().alpha(0.06))
+        .hover_fill(crate::theme::tok::text().alpha(0.06))
         .cursor(rune::Cursor::Pointer)
         .label("关闭".to_owned())
         .on_press(|s: &mut App, _tx: &mut Tx| {
@@ -222,13 +222,13 @@ fn new_library_dialog(s: &App, k: &Kit) -> El {
                 .px(11.0)
                 .py(8.0)
                 .radius(8.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 14.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 14.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(e.clone())
                         .font(TextStyle::new(11.5, 500.0))
-                        .color(hex("#ac261c").unwrap())
+                        .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
         );
@@ -241,7 +241,7 @@ fn new_library_dialog(s: &App, k: &Kit) -> El {
             .px(11.0)
             .py(9.0)
             .radius(8.0)
-            .fill(hex("#f7f8fa").unwrap())
+            .fill(crate::theme::tok::panel2())
             .border(1.0, c.border_base)
             .child(icon(&INFO, 14.0).color(c.text_faint))
             .child(
@@ -364,9 +364,9 @@ pub fn confirm_dialog(s: &App, k: &Kit) -> Option<El> {
             .h(28.0)
             .px(12.0)
             .radius(8.0)
-            .fill(hex("#c4392c").unwrap())
-            .border(1.0, hex("#a52d22").unwrap())
-            .hover_fill(hex("#ac261c").unwrap())
+            .fill(crate::theme::tok::danger())
+            .border(1.0, crate::theme::tok::accent_deep())
+            .hover_fill(crate::theme::tok::accent_text())
             .cursor(rune::Cursor::Pointer)
             .label(cb.confirm_text.clone())
             .on_press(|s: &mut App, _tx: &mut Tx| s.confirm_ok())
@@ -488,24 +488,25 @@ pub fn prompt_dialog(s: &App, k: &Kit) -> Option<El> {
 pub fn toast_host(s: &App, k: &Kit) -> Option<El> {
     let _ = k;
     let t = s.toast.as_ref()?;
+    let toast_bg = crate::theme::cur().toast_bg;
     let (ic, fg, bg, bd) = match t.kind {
         1 => (
             &CHECK,
-            hex("#1d7a41").unwrap(),
-            hex("#f2fbf5").unwrap(),
-            hex("#2f9e57").unwrap().alpha(0.45),
+            crate::theme::tok::ok_text(),
+            toast_bg,
+            crate::theme::tok::ok().alpha(0.45),
         ),
         2 => (
             &ALERT,
-            hex("#ac261c").unwrap(),
-            hex("#fdf4f3").unwrap(),
-            hex("#c4392c").unwrap().alpha(0.45),
+            crate::theme::tok::accent_text(),
+            toast_bg,
+            crate::theme::tok::danger().alpha(0.45),
         ),
         _ => (
             &INFO,
-            hex("#1f5f9e").unwrap(),
-            hex("#f2f7fd").unwrap(),
-            hex("#3b7dd8").unwrap().alpha(0.4),
+            crate::theme::tok::info_text(),
+            toast_bg,
+            crate::theme::tok::info().alpha(0.4),
         ),
     };
     Some(
@@ -526,7 +527,7 @@ pub fn toast_host(s: &App, k: &Kit) -> Option<El> {
                         y: 8.0,
                         blur: 24.0,
                         spread: 0.0,
-                        color: hex("#161d2b").unwrap().alpha(0.14),
+                        color: crate::theme::tok::shadow().alpha(0.14),
                         inset: false,
                     })
                     .child(icon(ic, 15.0).color(fg))

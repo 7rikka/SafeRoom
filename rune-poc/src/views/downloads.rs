@@ -12,13 +12,13 @@ use crate::theme::{BtnKind, button, fmt_size};
 use crate::App;
 
 fn faint_c() -> Color {
-    hex("#6d7583").unwrap()
+    crate::theme::tok::text3()
 }
 fn text2_c() -> Color {
-    hex("#4f5765").unwrap()
+    crate::theme::tok::text2()
 }
 fn border_c() -> Color {
-    hex("#e2e5eb").unwrap()
+    crate::theme::tok::border()
 }
 
 /// 原版 `statusText`
@@ -47,26 +47,26 @@ fn status_text(task: &DownloadTask) -> &'static str {
 fn status_colors(status: &str) -> (Color, Color, Color) {
     match status {
         "done" => (
-            hex("#1d7a41").unwrap(),
-            hex("#2f9e57").unwrap().alpha(0.12),
-            hex("#2f9e57").unwrap().alpha(0.32),
+            crate::theme::tok::ok_text(),
+            crate::theme::tok::ok().alpha(0.12),
+            crate::theme::tok::ok().alpha(0.32),
         ),
         "error" | "failed" => (
-            hex("#ac261c").unwrap(),
-            hex("#c4392c").unwrap().alpha(0.09),
-            hex("#c4392c").unwrap().alpha(0.28),
+            crate::theme::tok::accent_text(),
+            crate::theme::tok::danger().alpha(0.09),
+            crate::theme::tok::danger().alpha(0.28),
         ),
         "paused" => (
-            hex("#96631a").unwrap(),
-            hex("#d69e2e").unwrap().alpha(0.14),
-            hex("#c48d26").unwrap().alpha(0.32),
+            crate::theme::tok::warn_text(),
+            crate::theme::tok::warn().alpha(0.14),
+            crate::theme::tok::warn().alpha(0.32),
         ),
         "verifying" | "resolving" => (
-            hex("#2b6ca6").unwrap(),
-            hex("#3478ba").unwrap().alpha(0.10),
-            hex("#3478ba").unwrap().alpha(0.28),
+            crate::theme::tok::info_text(),
+            crate::theme::tok::info().alpha(0.10),
+            crate::theme::tok::info().alpha(0.28),
         ),
-        _ => (text2_c(), hex("#16191f").unwrap().alpha(0.045), border_c()),
+        _ => (text2_c(), crate::theme::tok::text().alpha(0.045), border_c()),
     }
 }
 
@@ -89,9 +89,9 @@ fn chip(label: &str, fg: Color, bg: Color, border: Color, tracking: f32) -> El {
 fn ws_chip() -> El {
     chip(
         "创意工坊",
-        hex("#2b6ca6").unwrap(),
-        hex("#3478ba").unwrap().alpha(0.10),
-        hex("#3478ba").unwrap().alpha(0.28),
+        crate::theme::tok::info_text(),
+        crate::theme::tok::info().alpha(0.10),
+        crate::theme::tok::info().alpha(0.28),
         0.6,
     )
 }
@@ -104,35 +104,35 @@ fn egress_chip(task: &DownloadTask) -> El {
         };
         return chip(
             &label,
-            hex("#1d7a41").unwrap(),
-            hex("#2f9e57").unwrap().alpha(0.12),
-            hex("#2f9e57").unwrap().alpha(0.32),
+            crate::theme::tok::ok_text(),
+            crate::theme::tok::ok().alpha(0.12),
+            crate::theme::tok::ok().alpha(0.32),
             0.4,
         );
     }
     if task.proxy.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
         return chip(
             "代理",
-            hex("#ac261c").unwrap(),
-            hex("#c62f24").unwrap().alpha(0.08),
-            hex("#c62f24").unwrap().alpha(0.3),
+            crate::theme::tok::accent_text(),
+            crate::theme::tok::accent().alpha(0.08),
+            crate::theme::tok::accent().alpha(0.3),
             0.4,
         );
     }
     if task.cdn == Some(true) {
         return chip(
             "IP 优选",
-            hex("#1d7a41").unwrap(),
-            hex("#2f9e57").unwrap().alpha(0.12),
-            hex("#2f9e57").unwrap().alpha(0.32),
+            crate::theme::tok::ok_text(),
+            crate::theme::tok::ok().alpha(0.12),
+            crate::theme::tok::ok().alpha(0.32),
             0.4,
         );
     }
     chip(
         "直连",
         faint_c(),
-        hex("#16191f").unwrap().alpha(0.028),
-        hex("#ccd2dc").unwrap(),
+        crate::theme::tok::text().alpha(0.028),
+        crate::theme::tok::border_strong(),
         0.4,
     )
 }
@@ -150,7 +150,7 @@ fn ghost_btn(
     let fg = if disabled {
         faint_c()
     } else if danger {
-        hex("#ac261c").unwrap()
+        crate::theme::tok::accent_text()
     } else {
         text2_c()
     };
@@ -172,7 +172,7 @@ fn ghost_btn(
     } else {
         b = b
             .cursor(rune::Cursor::Pointer)
-            .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+            .hover_fill(crate::theme::tok::text().alpha(0.05))
             .on_press(press);
     }
     b
@@ -391,7 +391,7 @@ fn summary(s: &App, k: &Kit) -> El {
                 text(value)
                     .font(TextStyle::new(17.0, 700.0))
                     .color(if danger {
-                        hex("#ac261c").unwrap()
+                        crate::theme::tok::accent_text()
                     } else {
                         c.text_base
                     }),
@@ -406,7 +406,7 @@ fn summary(s: &App, k: &Kit) -> El {
                         row()
                             .size(7.0, 7.0)
                             .radius(999.0)
-                            .fill(hex("#2f9e57").unwrap()),
+                            .fill(crate::theme::tok::ok()),
                     )
                     .child(
                         text(format!("{} · {}/s", st.title, fmt_size(st.speed as u64)))
@@ -536,10 +536,10 @@ fn id_link(task: &DownloadTask) -> Option<El> {
             .px(7.0)
             .py(1.0)
             .radius(6.0)
-            .fill(hex("#c62f24").unwrap().alpha(0.08))
-            .border(1.0, hex("#c62f24").unwrap().alpha(0.3))
+            .fill(crate::theme::tok::accent().alpha(0.08))
+            .border(1.0, crate::theme::tok::accent().alpha(0.3))
             .cursor(rune::Cursor::Pointer)
-            .hover_border(hex("#ac261c").unwrap())
+            .hover_border(crate::theme::tok::accent_text())
             .label(format!("在工坊里解析 #{id}"))
             .on_press(move |s: &mut App, tx: &mut Tx| {
                 s.ws_open_item(&id2, false, tx);
@@ -548,7 +548,7 @@ fn id_link(task: &DownloadTask) -> Option<El> {
             .child(
                 text(format!("#{id}"))
                     .font(TextStyle::new(11.0, 400.0))
-                    .color(hex("#ac261c").unwrap()),
+                    .color(crate::theme::tok::accent_text()),
             ),
     )
 }
@@ -556,16 +556,16 @@ fn id_link(task: &DownloadTask) -> Option<El> {
 fn dot() -> El {
     text("·".to_owned())
         .font(TextStyle::new(11.0, 400.0))
-        .color(hex("#6d7583").unwrap().alpha(0.55))
+        .color(crate::theme::tok::text3().alpha(0.55))
 }
 
 /// 历史任务卡（已完成 / 失败 / 已取消），对齐原版 `.task.card.hist`
 fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
     let status = task.status.as_str();
     let (mark_kind, mark_color) = match status {
-        "done" => (1u8, hex("#2f9e57").unwrap()),
-        "error" | "failed" => (2u8, hex("#c4392c").unwrap()),
-        _ => (3u8, hex("#6d7583").unwrap()),
+        "done" => (1u8, crate::theme::tok::ok()),
+        "error" | "failed" => (2u8, crate::theme::tok::danger()),
+        _ => (3u8, crate::theme::tok::text3()),
     };
     let mut head_row = row()
         .center_y()
@@ -574,16 +574,16 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         .child(
             text(task.title.clone())
                 .font(TextStyle::new(13.5, 600.0))
-                .color(hex("#16191f").unwrap())
+                .color(crate::theme::tok::text())
                 .truncate(),
         )
         .child(egress_chip(task));
     if task.group_name.is_some() {
         head_row = head_row.child(chip(
             "合集",
-            hex("#c62f24").unwrap(),
-            hex("#c62f24").unwrap().alpha(0.08),
-            hex("#c62f24").unwrap().alpha(0.3),
+            crate::theme::tok::accent(),
+            crate::theme::tok::accent().alpha(0.08),
+            crate::theme::tok::accent().alpha(0.3),
             0.2,
         ));
     } else {
@@ -594,9 +594,9 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
     if status == "done" && task.files_present == Some(false) {
         head_row = head_row.child(chip(
             "文件已不在",
-            hex("#96631a").unwrap(),
-            hex("#d69e2e").unwrap().alpha(0.14),
-            hex("#c48d26").unwrap().alpha(0.32),
+            crate::theme::tok::warn_text(),
+            crate::theme::tok::warn().alpha(0.14),
+            crate::theme::tok::warn().alpha(0.32),
             0.2,
         ));
     }
@@ -604,7 +604,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         head_row = head_row.child(chip(
             "游戏缓存",
             text2_c(),
-            hex("#16191f").unwrap().alpha(0.045),
+            crate::theme::tok::text().alpha(0.045),
             border_c(),
             0.2,
         ));
@@ -640,13 +640,13 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
                 .py(7.0)
                 .gap(5.0)
                 .radius(8.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.09))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 13.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.09))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 13.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(err.to_owned())
                         .font(TextStyle::new(11.5, 400.0))
-                        .color(hex("#ac261c").unwrap())
+                        .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
         );
@@ -657,7 +657,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         let mut done_line = row().gap(7.0).center_y().mt(6.0).flex_wrap().child(
             text(msg)
                 .font(TextStyle::new(11.5, 400.0))
-                .color(hex("#1d7a41").unwrap()),
+                .color(crate::theme::tok::ok_text()),
         );
         if !stat.is_empty() {
             done_line = done_line.child(
@@ -677,7 +677,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
                     .child(
                         text("在 MOD 库查看")
                             .font(TextStyle::new(11.5, 400.0))
-                            .color(hex("#ac261c").unwrap()),
+                            .color(crate::theme::tok::accent_text()),
                     ),
             )
             .child(
@@ -692,7 +692,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
                     .child(
                         text("打开库目录")
                             .font(TextStyle::new(11.5, 400.0))
-                            .color(hex("#ac261c").unwrap()),
+                            .color(crate::theme::tok::accent_text()),
                     ),
             );
         body = body.child(done_line);
@@ -748,7 +748,7 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         .px(15.0)
         .py(13.0)
         .radius(12.0)
-        .fill(Color::WHITE)
+        .fill(crate::theme::tok::panel())
         .border(1.0, border_c())
         .items_start()
         .mb(9.0)
@@ -771,17 +771,17 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
                 pct * 100.0,
                 fmt_size(st.speed as u64)
             ),
-            hex("#c62f24").unwrap(),
+            crate::theme::tok::accent(),
         ),
         DlStatus::Done => (
             format!("已完成 · {}", fmt_size(st.done)),
-            hex("#2f9e57").unwrap(),
+            crate::theme::tok::ok(),
         ),
         DlStatus::Failed => (
             format!("失败：{}", st.error.clone().unwrap_or_default()),
-            hex("#c4392c").unwrap(),
+            crate::theme::tok::danger(),
         ),
-        DlStatus::Canceled => ("已取消".to_owned(), hex("#6d7583").unwrap()),
+        DlStatus::Canceled => ("已取消".to_owned(), crate::theme::tok::text3()),
     };
     let fake = DownloadTask {
         key: format!("live-{}", st.id),
@@ -817,15 +817,15 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         .child(
             text(st.title.clone())
                 .font(TextStyle::new(13.5, 600.0))
-                .color(hex("#16191f").unwrap())
+                .color(crate::theme::tok::text())
                 .truncate(),
         )
         .child(ws_chip())
         .child(chip(
             "下载中",
-            hex("#ac261c").unwrap(),
-            hex("#c62f24").unwrap().alpha(0.08),
-            hex("#c62f24").unwrap().alpha(0.3),
+            crate::theme::tok::accent_text(),
+            crate::theme::tok::accent().alpha(0.08),
+            crate::theme::tok::accent().alpha(0.3),
             0.2,
         ));
     let mut meta = row().gap(6.0).center_y().mt(3.0);
@@ -836,7 +836,7 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         .w_full()
         .h(6.0)
         .radius(999.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(crate::theme::tok::text().alpha(0.045))
         .child(
             row()
                 .h(6.0)
@@ -858,7 +858,7 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         .child(
             text(format!("{:.0}%", pct * 100.0))
                 .font(TextStyle::new(11.0, 600.0))
-                .color(hex("#ac261c").unwrap()),
+                .color(crate::theme::tok::accent_text()),
         );
     let body = col()
         .w(0.0)
@@ -876,8 +876,8 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         .px(15.0)
         .py(13.0)
         .radius(12.0)
-        .fill(Color::WHITE)
-        .border(1.0, hex("#c62f24").unwrap().alpha(0.3))
+        .fill(crate::theme::tok::panel())
+        .border(1.0, crate::theme::tok::accent().alpha(0.3))
         .items_start()
         .mb(9.0)
         .child(task_thumb(&fake, s, None))
@@ -938,7 +938,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
                     el()
                         .size(48.0, 48.0)
                         .radius(14.0)
-                        .fill(hex("#16191f").unwrap().alpha(0.045))
+                        .fill(crate::theme::tok::text().alpha(0.045))
                         .border(1.0, border_c())
                         .center()
                         .child(icon(&DOWNLOAD, 24.0).color(faint_c())),
@@ -972,7 +972,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
+        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
         .px(26.0)
         .pt(22.0)
         .pb(26.0)

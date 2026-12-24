@@ -9,9 +9,9 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextIn
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
-    ARROW_DOWN, ARROW_UP, AUTHOR, CHECK, CHEVRON_RIGHT, CLOCK, CONFLICT, FILTER, FOLDER, GRID,
-    INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, REFRESH, SEARCH, SHIELD, SWAP, TRASH,
-    UPDATE, X,
+    ARROW_DOWN, ARROW_UP, AUTHOR, CHECK, CHEVRON_RIGHT, CLOCK, CONFLICT, FILTER, FOLDER, GALLERY,
+    GRID, INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, REFRESH, SEARCH, SHIELD, SWAP,
+    TRASH, UPDATE, VERIFY, X,
 };
 use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
@@ -26,21 +26,25 @@ const COL_RANK_EDIT: f32 = 68.0;
 const COL_ACT: f32 = 96.0;
 const COL_GAP: f32 = 10.0;
 const TABLE_PAD: f32 = 12.0;
+/// 缩略图模式的格子与封面高度
+const THUMB_W: f32 = 212.0;
+const THUMB_H: f32 = 196.0;
+const THUMB_COVER_H: f32 = 100.0;
 
 fn accent() -> Color {
-    hex("#c62f24").unwrap()
+    crate::theme::tok::accent()
 }
 fn accent_text_c() -> Color {
-    hex("#ac261c").unwrap()
+    crate::theme::tok::accent_text()
 }
 fn faint_c() -> Color {
-    hex("#6d7583").unwrap()
+    crate::theme::tok::text3()
 }
 fn text2_c() -> Color {
-    hex("#4f5765").unwrap()
+    crate::theme::tok::text2()
 }
 fn border_c() -> Color {
-    hex("#e2e5eb").unwrap()
+    crate::theme::tok::border()
 }
 
 /// 原版 `.mini` 小徽章（自定义 / 多版本 / 合集 / 无法解析 / 创意工坊 / 本地导入）
@@ -76,7 +80,7 @@ fn tag_pill(label: &str, w: f32) -> El {
         .px(6.0)
         .center_y()
         .radius(4.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(crate::theme::tok::text().alpha(0.045))
         .border(1.0, border_c())
         .child(
             text(label.to_owned())
@@ -154,18 +158,18 @@ pub(crate) fn toggle_switch(on: bool, press: impl Fn(&mut App, &mut Tx) + 'stati
         .border(
             1.0,
             if on {
-                hex("#2f9e57").unwrap()
+                crate::theme::tok::ok()
             } else {
-                hex("#c5cad4").unwrap()
+                crate::theme::tok::border_strong()
             },
         )
         .cursor(rune::Cursor::Pointer)
         .label(if on { "已启用，点击禁用" } else { "已禁用，点击启用" })
         .on_press(press);
     track = if on {
-        track.gradient(hex("#40b26a").unwrap(), hex("#2f9e57").unwrap())
+        track.gradient(crate::theme::cur().switch_on, crate::theme::tok::ok())
     } else {
-        track.fill(hex("#d7dbe3").unwrap())
+        track.fill(crate::theme::cur().switch_track)
     };
     track.child(
         el()
@@ -178,7 +182,7 @@ pub(crate) fn toggle_switch(on: bool, press: impl Fn(&mut App, &mut Tx) + 'stati
                 y: 1.0,
                 blur: 3.0,
                 spread: 0.0,
-                color: hex("#161d2b").unwrap().alpha(0.28),
+                color: crate::theme::tok::shadow().alpha(0.28),
                 inset: false,
             }),
     )
@@ -201,12 +205,12 @@ fn mod_cover(m: &crate::data::ModItem, s: &App, px: f32) -> El {
         .clip_rounded(6.0)
         .gradient(top, mid);
     if let Some(im) = img {
-        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+        cover = cover.pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[2]));
     } else {
         cover = cover.center().child(
             text(initial_of(&m.title))
                 .font(TextStyle::new(13.0, 700.0))
-                .color(hex("#16191b").unwrap().alpha(0.32)),
+                .color(crate::theme::tok::text().alpha(0.32)),
         );
     }
     cover
@@ -234,8 +238,8 @@ fn pick_box(checked: bool, partial: bool) -> El {
         el()
             .size(14.0, 14.0)
             .radius(3.0)
-            .fill(Color::WHITE)
-            .border(1.0, hex("#ccd2dc").unwrap())
+            .fill(crate::theme::tok::panel())
+            .border(1.0, crate::theme::tok::border_strong())
     }
 }
 
@@ -263,14 +267,14 @@ fn row_icon_btn(
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
     let fg = if danger {
-        hex("#ac261c").unwrap()
+        crate::theme::tok::accent_text()
     } else {
         faint_c()
     };
     let hover = if danger {
-        hex("#c4392c").unwrap().alpha(0.09)
+        crate::theme::tok::danger().alpha(0.09)
     } else {
-        hex("#c62f24").unwrap().alpha(0.08)
+        crate::theme::tok::accent().alpha(0.08)
     };
     row()
         .size(28.0, 28.0)
@@ -291,14 +295,14 @@ fn group_icon_btn(
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
     let fg = if danger {
-        hex("#ac261c").unwrap()
+        crate::theme::tok::accent_text()
     } else {
         faint_c()
     };
     let hover = if danger {
-        hex("#c4392c").unwrap().alpha(0.09)
+        crate::theme::tok::danger().alpha(0.09)
     } else {
-        hex("#16191f").unwrap().alpha(0.06)
+        crate::theme::tok::text().alpha(0.06)
     };
     row()
         .size(26.0, 26.0)
@@ -352,7 +356,7 @@ fn head(s: &App, k: &Kit) -> El {
                                 .px(7.0)
                                 .py(2.0)
                                 .radius(5.0)
-                                .fill(hex("#16191f").unwrap().alpha(0.045))
+                                .fill(crate::theme::tok::text().alpha(0.045))
                                 .border(1.0, c.border_base)
                                 .child(
                                     text(if is_game { "游戏库" } else { "自建库" })
@@ -437,27 +441,27 @@ fn tool_button(
 ) -> El {
     let (fill, border, fg, icfg, hover) = if on && danger_on {
         (
-            hex("#c4392c").unwrap().alpha(0.09),
-            hex("#c4392c").unwrap().alpha(0.28),
+            crate::theme::tok::danger().alpha(0.09),
+            crate::theme::tok::danger().alpha(0.28),
             accent_text_c(),
             accent_text_c(),
-            hex("#c4392c").unwrap().alpha(0.14),
+            crate::theme::tok::danger().alpha(0.14),
         )
     } else if on {
         (
-            hex("#c62f24").unwrap().alpha(0.08),
-            hex("#c62f24").unwrap().alpha(0.3),
+            crate::theme::tok::accent().alpha(0.08),
+            crate::theme::tok::accent().alpha(0.3),
             accent_text_c(),
             accent_text_c(),
-            hex("#c62f24").unwrap().alpha(0.12),
+            crate::theme::tok::accent().alpha(0.12),
         )
     } else {
         (
-            hex("#f7f8fa").unwrap(),
+            crate::theme::tok::panel2(),
             border_c(),
-            hex("#16191f").unwrap(),
+            crate::theme::tok::text(),
             faint_c(),
-            hex("#ebedf2").unwrap(),
+            crate::theme::tok::panel3(),
         )
     };
     let mut b = row()
@@ -486,6 +490,45 @@ fn tool_button(
     b
 }
 
+/// 工具栏「标签」按钮：点开筛选弹层；选中标签时高亮并显示数量徽章
+fn tag_button(k: &Kit, s: &App) -> El {
+    let n = s.tag_sel.len();
+    let mut b = tool_button(
+        k,
+        "标签",
+        &FILTER,
+        n > 0 || s.tag_open,
+        false,
+        false,
+        |s: &mut App, _tx: &mut Tx| {
+            s.tag_open = !s.tag_open;
+            if s.tag_open {
+                s.tag_kw = TextEdit::new("");
+            }
+        },
+    )
+    .on_layout_tx(|s: &mut App, r: [f32; 4], _tx: &mut Tx| {
+        s.tag_rect = r;
+    });
+    if n > 0 {
+        b = b.child(
+            row()
+                .h(16.0)
+                .min_w(16.0)
+                .px(4.0)
+                .center()
+                .radius(999.0)
+                .fill(crate::theme::tok::accent())
+                .child(
+                    text(format!("{n}"))
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(Color::WHITE),
+                ),
+        );
+    }
+    b
+}
+
 fn toolbar(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let selected = s.picked.len();
@@ -501,6 +544,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
             .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut App, _tx: &mut Tx| {
                 s.view = idx;
+                s.set_view_mode = crate::mode_for_view(idx);
                 if idx != 1 {
                     s.order_editing = false;
                 }
@@ -512,18 +556,18 @@ fn toolbar(s: &App, k: &Kit) -> El {
             }));
         if active {
             b = b
-                .fill(Color::WHITE)
+                .fill(crate::theme::tok::panel())
                 .border(1.0, border_c())
                 .box_shadow(rune::Shadow {
                     x: 0.0,
                     y: 1.0,
                     blur: 3.0,
                     spread: 0.0,
-                    color: hex("#141821").unwrap().alpha(0.08),
+                    color: crate::theme::tok::shadow().alpha(0.08),
                     inset: false,
                 });
         } else {
-            b = b.hover_fill(hex("#16191f").unwrap().alpha(0.06));
+            b = b.hover_fill(crate::theme::tok::text().alpha(0.06));
         }
         b
     };
@@ -561,9 +605,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .build(k)
                 .key("filter"),
         )
-        .child(tool_button(k, "标签", &FILTER, false, false, false, |s: &mut App, _tx: &mut Tx| {
-            s.toast_info("标签筛选暂未接入，后续版本支持按标签筛选");
-        }))
+        .child(tag_button(k, s))
         .child(
             row()
                 .key("sort")
@@ -574,7 +616,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .center_y()
                 .justify_between()
                 .radius(8.0)
-                .fill(Color::WHITE)
+                .fill(crate::theme::tok::panel())
                 .border(1.0, c.border_base)
                 .hover_border(c.border_strong)
                 .cursor(rune::Cursor::Pointer)
@@ -631,14 +673,21 @@ fn toolbar(s: &App, k: &Kit) -> El {
                     s.order_editing = true;
                     s.sort = 4;
                     s.view = 1;
+                    s.set_view_mode = 0;
                     s.recompute();
                     s.toast_info("上下箭头调整加载顺序，靠上的先加载");
                 }
             },
         ))
-        .child(tool_button(k, "检查更新", &UPDATE, selected > 0, false, false, |_s, _tx| {}))
-        .child(tool_button(k, "校验", &CHECK, selected > 0, false, false, |_s, _tx| {}))
-        .child(tool_button(k, "质检", &SHIELD, selected > 0, false, false, |_s, _tx| {}))
+        .child(tool_button(k, "检查更新", &UPDATE, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+            s.start_update_check();
+        }))
+        .child(tool_button(k, "校验", &VERIFY, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+            s.start_audit(crate::audit::JobKind::Verify);
+        }))
+        .child(tool_button(k, "质检", &SHIELD, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+            s.start_audit(crate::audit::JobKind::Qc);
+        }))
         .child(tool_button(
             k,
             "新建合集",
@@ -650,8 +699,12 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 s.open_new_group_prompt();
             },
         ))
-        .child(tool_button(k, "清单", &LISTS, false, false, false, |_s, _tx| {}))
-        .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, false, false, |_s, _tx| {}))
+        .child(tool_button(k, "清单", &LISTS, false, false, false, |s: &mut App, _tx: &mut Tx| {
+            s.open_lists_dialog();
+        }))
+        .child(tool_button(k, "冲突检测", &CONFLICT, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+            s.start_audit(crate::audit::JobKind::Conflict);
+        }))
         .child(tool_button(
             k,
             "删除选中",
@@ -706,10 +759,11 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .gap(2.0)
                 .center_y()
                 .radius(9.0)
-                .fill(hex("#16191f").unwrap().alpha(0.045))
+                .fill(crate::theme::tok::text().alpha(0.045))
                 .border(1.0, border_c())
-                .child(view_btn(0, &GRID, "网格"))
-                .child(view_btn(1, &LIST, "列表")),
+                .child(view_btn(0, &GRID, "大图"))
+                .child(view_btn(2, &GALLERY, "缩略图"))
+                .child(view_btn(1, &LIST, "表格")),
         )
 }
 
@@ -724,14 +778,14 @@ fn sub_bar(k: &Kit) -> El {
         .gap(6.0)
         .center_y()
         .radius(8.0)
-        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .fill(crate::theme::tok::text().alpha(0.028))
         .border(1.0, c.border_base)
         .mb(10.0)
-        .child(icon(&ARROW_UP, 12.0).color(hex("#96631a").unwrap()))
+        .child(icon(&ARROW_UP, 12.0).color(crate::theme::tok::warn_text()))
         .child(
             text("调整加载顺序：靠上的先加载，已装进游戏的那批按这个顺序写进游戏 addonlist.txt")
                 .font(TextStyle::new(11.0, 400.0))
-                .color(hex("#96631a").unwrap()),
+                .color(crate::theme::tok::warn_text()),
         )
         .child(row().w(0.0).grow(1.0))
         .child(button(
@@ -747,7 +801,7 @@ fn sub_bar(k: &Kit) -> El {
         ))
 }
 
-fn card(s: &App, idx: usize) -> El {
+fn card(s: &App, idx: usize, compact: bool) -> El {
     let k = &s.kit;
     let c = &k.c;
     let m = &s.mods[idx];
@@ -758,9 +812,12 @@ fn card(s: &App, idx: usize) -> El {
         .lock()
         .ok()
         .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), 300.0));
-    let mut cover = el().w_full().h(COVER_H).fill(c.layer_02);
+    let mut cover = el()
+        .w_full()
+        .h(if compact { THUMB_COVER_H } else { COVER_H })
+        .fill(c.layer_02);
     if let Some(im) = img {
-        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+        cover = cover.pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[1]));
     } else {
         cover = cover.center().child(
             text(initial_of(&m.title))
@@ -788,12 +845,16 @@ fn card(s: &App, idx: usize) -> El {
                 .truncate(),
         )
         .child(text(author).font(k.ty.caption()).color(c.text_muted).truncate())
-        .child(
-            row()
-                .h(20.0)
-                .gap(5.0)
-                .children(m.content_tags.iter().take(3).map(|t| chip(t, k))),
-        )
+        .children(if compact {
+            None
+        } else {
+            Some(
+                row()
+                    .h(20.0)
+                    .gap(5.0)
+                    .children(m.content_tags.iter().take(3).map(|t| chip(t, k))),
+            )
+        })
         .child(
             row()
                 .w_full()
@@ -817,7 +878,7 @@ fn card(s: &App, idx: usize) -> El {
             y: 0.0,
             blur: 0.0,
             spread: 2.0,
-            color: hex("#c62f24").unwrap().alpha(0.22),
+            color: crate::theme::tok::accent().alpha(0.22),
             inset: false,
         });
     }
@@ -845,7 +906,7 @@ fn card(s: &App, idx: usize) -> El {
                     .pin(Some(7.0), Some(7.0), None, None)
                     .size(18.0, 18.0)
                     .radius(5.0)
-                    .fill(hex("#c62f24").unwrap())
+                    .fill(crate::theme::tok::accent())
                     .center()
                     .child(icon(&CHECK, 11.0).color(Color::WHITE)),
             )
@@ -879,7 +940,7 @@ fn list_row(s: &App, idx: usize) -> El {
             Some(
                 text("·".to_owned())
                     .font(TextStyle::new(10.5, 400.0))
-                    .color(hex("#6d7583").unwrap().alpha(0.55)),
+                    .color(crate::theme::tok::text3().alpha(0.55)),
             )
         } else {
             None
@@ -893,8 +954,8 @@ fn list_row(s: &App, idx: usize) -> El {
         badges.push(mini_tag(
             "多版本",
             text2_c(),
-            hex("#16191f").unwrap().alpha(0.028),
-            hex("#ccd2dc").unwrap(),
+            crate::theme::tok::text().alpha(0.028),
+            crate::theme::tok::border_strong(),
         ));
     }
     if in_group {
@@ -904,23 +965,23 @@ fn list_row(s: &App, idx: usize) -> El {
         badges.push(mini_tag(
             "无法解析",
             accent_text_c(),
-            hex("#c4392c").unwrap().alpha(0.09),
-            hex("#c4392c").unwrap().alpha(0.28),
+            crate::theme::tok::danger().alpha(0.09),
+            crate::theme::tok::danger().alpha(0.28),
         ));
     }
     if m.is_workshop {
         badges.push(mini_tag(
             "创意工坊",
-            hex("#2b6ca6").unwrap(),
-            hex("#3478ba").unwrap().alpha(0.10),
-            hex("#3478ba").unwrap().alpha(0.28),
+            crate::theme::tok::info_text(),
+            crate::theme::tok::info().alpha(0.10),
+            crate::theme::tok::info().alpha(0.28),
         ));
     } else {
         badges.push(mini_tag(
             "本地导入",
             text2_c(),
-            hex("#16191f").unwrap().alpha(0.028),
-            hex("#ccd2dc").unwrap(),
+            crate::theme::tok::text().alpha(0.028),
+            crate::theme::tok::border_strong(),
         ));
     }
 
@@ -967,16 +1028,16 @@ fn list_row(s: &App, idx: usize) -> El {
         .gap(COL_GAP)
         .center_y()
         .fill(if picked {
-            hex("#faeeed").unwrap()
+            crate::theme::tok::accent_soft()
         } else {
             Color::WHITE
         })
         .hover_fill(if picked {
-            hex("#faeeed").unwrap()
+            crate::theme::tok::accent_soft()
         } else {
-            hex("#f7f8fa").unwrap()
+            crate::theme::tok::panel2()
         })
-        .border_sides([0.0, 0.0, 1.0, 0.0], hex("#161b25").unwrap().alpha(0.07))
+        .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::line_soft())
         .cursor(rune::Cursor::Pointer)
         .on_hover_change(move |s: &mut App, inside: bool, _tx: &mut Tx| {
             if inside {
@@ -1002,7 +1063,7 @@ fn list_row(s: &App, idx: usize) -> El {
             y: 0.0,
             blur: 0.0,
             spread: 0.0,
-            color: hex("#c4392c").unwrap(),
+            color: crate::theme::tok::danger(),
             inset: true,
         });
     }
@@ -1049,7 +1110,7 @@ fn list_row(s: &App, idx: usize) -> El {
                     text(if m.enabled { "已启用" } else { "已禁用" }.to_owned())
                         .font(TextStyle::new(10.5, 400.0))
                         .color(if m.enabled {
-                            hex("#1d7a41").unwrap()
+                            crate::theme::tok::ok_text()
                         } else {
                             faint_c()
                         }),
@@ -1115,15 +1176,15 @@ fn rank_btn(
         .size(20.0, 20.0)
         .center()
         .radius(5.0)
-        .fill(hex("#f7f8fa").unwrap())
-        .border(1.0, hex("#e3e6ec").unwrap())
-        .child(icon(ic, 12.0).color(hex("#5b6472").unwrap()));
+        .fill(crate::theme::tok::panel2())
+        .border(1.0, crate::theme::tok::border())
+        .child(icon(ic, 12.0).color(crate::theme::tok::text2()));
     if disabled {
         b = b.opacity(0.35);
     } else {
         b = b
             .cursor(rune::Cursor::Pointer)
-            .hover_border(hex("#c62f24").unwrap().alpha(0.4))
+            .hover_border(crate::theme::tok::accent().alpha(0.4))
             .on_press(press);
     }
     b
@@ -1158,7 +1219,7 @@ fn group_cover(s: &App, members: &[usize]) -> Option<rune::Image> {
     None
 }
 
-fn group_card(s: &App, gi: usize) -> El {
+fn group_card(s: &App, gi: usize, compact: bool) -> El {
     let k = &s.kit;
     let c = &k.c;
     let g = &s.groups[gi];
@@ -1166,9 +1227,12 @@ fn group_card(s: &App, gi: usize) -> El {
     let all_on = !members.is_empty() && members.iter().all(|&i| s.mods[i].enabled);
     let expanded = s.expanded_groups.contains(&g.id);
     let img = group_cover(s, &members);
-    let mut cover = el().w_full().h(COVER_H).fill(c.layer_02);
+    let mut cover = el()
+        .w_full()
+        .h(if compact { THUMB_COVER_H } else { COVER_H })
+        .fill(c.layer_02);
     if let Some(im) = img {
-        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+        cover = cover.pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[1]));
     } else {
         cover = cover.center().child(icon(&PACKAGE, 38.0).color(c.text_faint));
     }
@@ -1179,9 +1243,9 @@ fn group_card(s: &App, gi: usize) -> El {
         .h_full()
         .fill(c.layer_01)
         .radius(12.0)
-        .border(1.0, hex("#c62f24").unwrap().alpha(0.35))
+        .border(1.0, crate::theme::tok::accent().alpha(0.35))
         .clip_rounded(12.0)
-        .hover_border(hex("#c62f24").unwrap().alpha(0.6))
+        .hover_border(crate::theme::tok::accent().alpha(0.6))
         .cursor(rune::Cursor::Pointer)
         .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             s.open_group_menu(gi, p.x, p.y);
@@ -1201,7 +1265,7 @@ fn group_card(s: &App, gi: usize) -> El {
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(icon(&PACKAGE, 14.0).color(hex("#ac261c").unwrap()))
+                        .child(icon(&PACKAGE, 14.0).color(crate::theme::tok::accent_text()))
                         .child(
                             text(g.name.clone())
                                 .font(k.ty.ui_medium)
@@ -1209,11 +1273,15 @@ fn group_card(s: &App, gi: usize) -> El {
                                 .truncate(),
                         ),
                 )
-                .child(
-                    text(format!("合集 · {} 个 MOD", members.len()))
-                        .font(k.ty.caption())
-                        .color(c.text_muted),
-                )
+                .children(if compact {
+                    None
+                } else {
+                    Some(
+                        text(format!("合集 · {} 个 MOD", members.len()))
+                            .font(k.ty.caption())
+                            .color(c.text_muted),
+                    )
+                })
                 .child(
                     row()
                         .w_full()
@@ -1289,9 +1357,9 @@ fn group_row(s: &App, gi: usize) -> El {
     } else if enabled_count == 0 {
         ("已禁用", faint_c())
     } else if all_on {
-        ("已启用", hex("#1d7a41").unwrap())
+        ("已启用", crate::theme::tok::ok_text())
     } else {
-        ("部分启用", hex("#96631a").unwrap())
+        ("部分启用", crate::theme::tok::warn_text())
     };
 
     let faint = faint_c();
@@ -1300,7 +1368,7 @@ fn group_row(s: &App, gi: usize) -> El {
             Some(
                 text("·".to_owned())
                     .font(TextStyle::new(10.5, 400.0))
-                    .color(hex("#6d7583").unwrap().alpha(0.55)),
+                    .color(crate::theme::tok::text3().alpha(0.55)),
             )
         } else {
             None
@@ -1337,9 +1405,9 @@ fn group_row(s: &App, gi: usize) -> El {
         .px(TABLE_PAD)
         .gap(COL_GAP)
         .center_y()
-        .fill(hex("#f7f8fa").unwrap())
-        .hover_fill(hex("#eff1f4").unwrap())
-        .border_sides([0.0, 0.0, 1.0, 0.0], hex("#161b25").unwrap().alpha(0.07))
+        .fill(crate::theme::tok::panel2())
+        .hover_fill(crate::theme::tok::panel3())
+        .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::line_soft())
         .cursor(rune::Cursor::Pointer)
         .on_secondary_press(move |s: &mut App, p: rune::PointerPress, _tx: &mut Tx| {
             s.open_group_menu(gi, p.x, p.y);
@@ -1471,7 +1539,7 @@ fn list_head(s: &App, k: &Kit) -> El {
         .px(TABLE_PAD)
         .gap(COL_GAP)
         .center_y()
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border_sides([0.0, 0.0, 1.0, 0.0], border_c())
         .child(pick_cell(all_picked, some_picked && !all_picked, |s: &mut App, _tx: &mut Tx| {
             s.toggle_all_picked()
@@ -1514,22 +1582,28 @@ fn content(s: &App, k: &Kit) -> El {
                 ),
         );
     }
-    if s.view == 0 {
+    if s.view != 1 {
+        let compact = s.view == 2;
+        let (cw, chh) = if compact {
+            (THUMB_W, THUMB_H)
+        } else {
+            (CELL_W, CELL_H)
+        };
         scroll.child(
             col()
-                .key("grid")
+                .key(if compact { "grid-thumb" } else { "grid" })
                 .w_full()
-                .gap(14.0)
+                .gap(if compact { 10.0 } else { 14.0 })
                 .virtual_grid(
                     s.shown.len(),
-                    (CELL_W, CELL_H),
+                    (cw, chh),
                     |s: &App, i| match s.shown[i] {
                         crate::Block::Mod(mi) => Cow::Borrowed(s.mods[mi].key.as_str()),
                         crate::Block::Group(gi) => Cow::Owned(format!("grp-{}", s.groups[gi].id)),
                     },
-                    |s: &App, i| match s.shown[i] {
-                        crate::Block::Mod(mi) => card(s, mi),
-                        crate::Block::Group(gi) => group_card(s, gi),
+                    move |s: &App, i| match s.shown[i] {
+                        crate::Block::Mod(mi) => card(s, mi, compact),
+                        crate::Block::Group(gi) => group_card(s, gi, compact),
                     },
                 ),
         )
@@ -1539,7 +1613,7 @@ fn content(s: &App, k: &Kit) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .fill(Color::WHITE)
+            .fill(crate::theme::tok::panel())
             .border(1.0, border_c())
             .radius(11.0)
             .clip_rounded(11.0)
@@ -1579,116 +1653,6 @@ fn content(s: &App, k: &Kit) -> El {
     }
 }
 
-fn detail(s: &App, idx: usize, k: &Kit) -> El {
-    let c = &k.c;
-    let m = &s.mods[idx];
-    let img = s
-        .store
-        .lock()
-        .ok()
-        .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), 700.0));
-    let mut cover = el()
-        .w_full()
-        .h(196.0)
-        .radius(10.0)
-        .clip_rounded(10.0)
-        .fill(c.layer_02);
-    if let Some(im) = img {
-        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
-    }
-    let author = if m.author.is_empty() {
-        "未知作者".to_owned()
-    } else {
-        m.author.clone()
-    };
-    let meta = format!("{} · {}", author, fmt_size(m.size));
-    let wid = if m.workshop_id.is_empty() {
-        String::new()
-    } else {
-        format!("工坊 #{}", m.workshop_id)
-    };
-    let content_tags: Vec<El> = m.content_tags.iter().map(|t| chip(t, k)).collect();
-    let official: Vec<El> = m.tags.iter().take(10).map(|t| neutral_chip(t, k)).collect();
-    let desc = if m.desc.trim().is_empty() {
-        "暂无简介".to_owned()
-    } else {
-        m.desc.trim().to_owned()
-    };
-    col()
-        .key("detail")
-        .w(380.0)
-        .h_full()
-        .fill(c.layer_01)
-        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
-        .px(16.0)
-        .py(14.0)
-        .gap(12.0)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .center_y()
-                        .gap(4.0)
-                        .child(
-                            text("MOD 详情")
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base),
-                        )
-                        .child(icon_button(k, &PENCIL, "重命名", move |s: &mut App, _tx| {
-                            s.open_rename_mod(idx)
-                        })),
-                )
-                .child(
-                    Button::new("关闭")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut App| s.selected = None)
-                        .build(k)
-                        .key("detail-close"),
-                ),
-        )
-        .child(
-            col()
-                .key("detail-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .gap(10.0)
-                .pb(8.0)
-                .child(cover)
-                .child(
-                    text(m.title.clone())
-                        .font(TextStyle::new(16.0, 650.0))
-                        .color(c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(text(meta).font(k.ty.caption()).color(c.text_muted))
-                        .child(text(wid).font(k.ty.caption()).color(c.text_faint)),
-                )
-                .child(if content_tags.is_empty() {
-                    row()
-                } else {
-                    row().flex_wrap().gap(6.0).children(content_tags)
-                })
-                .child(text(desc).font(k.ty.small).color(c.text_muted).wrap())
-                .child(if official.is_empty() {
-                    row()
-                } else {
-                    row().flex_wrap().gap(6.0).children(official)
-                }),
-        )
-}
-
 pub fn library_view(s: &App, k: &Kit) -> El {
     col()
         .key("library-view")
@@ -1696,7 +1660,7 @@ pub fn library_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
+        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
         .px(26.0)
         .pt(22.0)
         .pb(26.0)
@@ -1713,7 +1677,427 @@ pub fn library_view(s: &App, k: &Kit) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(content(s, k))
-                .children(s.selected.map(|idx| detail(s, idx, k))),
+                .child(content(s, k)),
         )
+}
+
+// ============================================================================
+// 标签筛选弹层（对应原版 `TagFilterPopover.vue`）
+// ============================================================================
+
+struct TagPopupRow {
+    raw: String,
+    label: String,
+    zh: String,
+    count: usize,
+    bare: bool,
+}
+
+struct TagPopupGroup {
+    key: &'static str,
+    label: &'static str,
+    rows: Vec<TagPopupRow>,
+    /// 命中该分类任一标签的 MOD 数（去重）
+    hits: usize,
+}
+
+/// 按当前标签来源（工坊 / 内容）汇总标签、计数并归类
+fn tag_groups(s: &App) -> Vec<TagPopupGroup> {
+    let content = s.tag_source_content();
+    let q = s.tag_kw.text.trim().to_lowercase();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in s.mods.iter().filter(|m| !m.archived) {
+        let list = if content { &m.content_tags } else { &m.tags };
+        for t in list {
+            *counts.entry(t.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut buckets: std::collections::HashMap<&'static str, Vec<TagPopupRow>> =
+        std::collections::HashMap::new();
+    for (raw, count) in counts {
+        let zh = if content {
+            raw.clone()
+        } else {
+            crate::tags::workshop_tag_label(&raw)
+        };
+        let key = crate::tags::category_key_of(&zh);
+        let (bare, label) = match crate::tags::bare_subject(&zh) {
+            Some(x) => (true, x.to_owned()),
+            None => (false, zh.clone()),
+        };
+        buckets.entry(key).or_default().push(TagPopupRow {
+            raw,
+            label,
+            zh,
+            count,
+            bare,
+        });
+    }
+    let mut out: Vec<TagPopupGroup> = Vec::new();
+    for (key, cat_label, _) in crate::tags::TAG_CATEGORIES {
+        let Some(mut rows) = buckets.remove(key) else {
+            continue;
+        };
+        rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        let hit_group = !q.is_empty() && cat_label.to_lowercase().contains(&q);
+        let matched: Vec<TagPopupRow> = if q.is_empty() || hit_group {
+            rows
+        } else {
+            rows.into_iter()
+                .filter(|r| {
+                    r.raw.to_lowercase().contains(&q)
+                        || r.label.to_lowercase().contains(&q)
+                        || r.zh.to_lowercase().contains(&q)
+                })
+                .collect()
+        };
+        if matched.is_empty() {
+            continue;
+        }
+        // 分类合计：命中任一标签的 MOD 数
+        let raws: Vec<&str> = matched.iter().map(|r| r.raw.as_str()).collect();
+        let mut hits = 0usize;
+        for m in s.mods.iter().filter(|m| !m.archived) {
+            let list = if content { &m.content_tags } else { &m.tags };
+            if list.iter().any(|t| raws.iter().any(|r| *r == t.as_str())) {
+                hits += 1;
+            }
+        }
+        out.push(TagPopupGroup {
+            key,
+            label: cat_label,
+            rows: matched,
+            hits,
+        });
+    }
+    out
+}
+
+fn tag_checkbox(checked: bool, mixed: bool) -> El {
+    if checked {
+        row()
+            .size(14.0, 14.0)
+            .center()
+            .radius(4.0)
+            .fill(crate::theme::tok::accent())
+            .border(1.0, crate::theme::tok::accent())
+            .child(icon(&CHECK, 11.0).color(Color::WHITE))
+    } else if mixed {
+        row()
+            .size(14.0, 14.0)
+            .center()
+            .radius(4.0)
+            .fill(crate::theme::tok::accent_soft())
+            .border(1.0, crate::theme::tok::accent_line())
+            .child(icon(&MINUS, 11.0).color(accent_text_c()))
+    } else {
+        el()
+            .size(14.0, 14.0)
+            .radius(4.0)
+            .fill(crate::theme::tok::panel2())
+            .border(1.0, crate::theme::tok::border_strong())
+    }
+}
+
+/// 标签筛选弹层（挂在根节点上，坐标用工具栏「标签」按钮的矩形）
+pub fn tag_popover(s: &App, k: &Kit) -> Option<El> {
+    if !s.tag_open {
+        return None;
+    }
+    const W: f32 = 296.0;
+    let r = s.tag_rect;
+    let mut x = if r[2] > 1.0 { r[0] } else { 360.0 };
+    let mut y = if r[3] > 1.0 { r[1] + r[3] + 8.0 } else { 150.0 };
+    if x + W > s.win_w - 8.0 {
+        x = (s.win_w - W - 8.0).max(8.0);
+    }
+    y = y.min((s.win_h - 360.0).max(8.0));
+    let searching = !s.tag_kw.text.trim().is_empty();
+    let groups = tag_groups(s);
+    let selected_count = s.tag_sel.len();
+
+    let mut panel = col()
+        .key("tag-popover")
+        .w(W)
+        .max_h(340.0)
+        .radius(11.0)
+        .clip_rounded(11.0)
+        .fill(crate::theme::tok::panel())
+        .border(1.0, crate::theme::tok::border_strong())
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 12.0,
+            blur: 34.0,
+            spread: 0.0,
+            color: crate::theme::tok::shadow().alpha(0.22),
+            inset: false,
+        })
+        .pin(Some(x), Some(y), None, None)
+        .modal::<App>(true, |s: &mut App| s.tag_open = false);
+
+    // 顶部搜索框
+    panel = panel.child(
+        row()
+            .w_full()
+            .px(9.0)
+            .py(9.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::border())
+            .child(
+                TextInput::new(&s.tag_kw)
+                    .placeholder("搜索标签…")
+                    .leading_icon(&SEARCH)
+                    .width(Some(278.0))
+                    .clear_button()
+                    .on_edit(|s: &mut App| &mut s.tag_kw)
+                    .build(k)
+                    .key("tag-search"),
+            ),
+    );
+
+    // 中间分组列表（可滚动）
+    let mut body = col().w_full().gap(0.0).px(5.0).py(5.0);
+    if groups.is_empty() {
+        body = body.child(
+            row()
+                .w_full()
+                .h(70.0)
+                .center()
+                .child(
+                    text(if searching && !s.mods.is_empty() {
+                        "没有匹配的标签".to_owned()
+                    } else {
+                        "这个库里还没有标签".to_owned()
+                    })
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(faint_c()),
+                ),
+        );
+    }
+    for g in &groups {
+        let collapsed = if searching {
+            false
+        } else if s.tag_collapsed.contains(g.key) {
+            true
+        } else if s.tag_expanded.contains(g.key) {
+            false
+        } else {
+            g.rows.len() > 6
+        };
+        let raws: Vec<String> = g.rows.iter().map(|r| r.raw.clone()).collect();
+        let picked_in_group = g
+            .rows
+            .iter()
+            .filter(|r| s.tag_sel.iter().any(|t| t == &r.raw))
+            .count();
+        let all_on = picked_in_group > 0 && picked_in_group == g.rows.len();
+        let mixed = picked_in_group > 0 && picked_in_group < g.rows.len();
+        let gkey = g.key;
+        let group_raws = raws.clone();
+
+        // 分类头：箭头（收起/展开）+ 勾选框（整组）+ 名称 + 已选/合计 + 命中数
+        let caret = row()
+            .size(16.0, 16.0)
+            .center()
+            .radius(4.0)
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(crate::theme::tok::hover())
+            .label(if collapsed { "展开分类" } else { "收起分类" })
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                if s.tag_collapsed.contains(gkey) {
+                    s.tag_collapsed.remove(gkey);
+                    s.tag_expanded.insert(gkey.to_owned());
+                } else if s.tag_expanded.contains(gkey) {
+                    s.tag_expanded.remove(gkey);
+                    s.tag_collapsed.remove(gkey);
+                    s.tag_collapsed.insert(gkey.to_owned());
+                } else {
+                    s.tag_collapsed.insert(gkey.to_owned());
+                }
+            })
+            .child(
+                icon(
+                    if collapsed {
+                        &CHEVRON_RIGHT
+                    } else {
+                        &ARROW_DOWN
+                    },
+                    12.0,
+                )
+                .color(faint_c()),
+            );
+
+        let gbox = row()
+            .size(16.0, 16.0)
+            .center()
+            .cursor(rune::Cursor::Pointer)
+            .radius(4.0)
+            .hover_fill(crate::theme::tok::hover())
+            .label(if all_on { "取消这一类" } else { "全选这一类" })
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.toggle_tag_group(&group_raws, !all_on);
+            })
+            .child(tag_checkbox(all_on, mixed));
+
+        let mut head = row()
+            .w_full()
+            .h(26.0)
+            .pl(2.0)
+            .pr(6.0)
+            .gap(5.0)
+            .center_y()
+            .radius(6.0)
+            .hover_fill(crate::theme::tok::hover())
+            .child(caret)
+            .child(gbox)
+            .child(
+                text(g.label.to_owned())
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(crate::theme::tok::text())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            );
+        if picked_in_group > 0 {
+            head = head.child(
+                text(format!("{}/{}", picked_in_group, g.rows.len()))
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(accent_text_c()),
+            );
+        }
+        head = head.child(
+            text(format!("{}", g.hits))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(faint_c())
+                .w(26.0),
+        );
+        body = body.child(head);
+
+        if !collapsed {
+            let mut sub = col()
+                .w_full()
+                .gap(0.0)
+                .pl(18.0)
+                .ml(10.0)
+                .border_sides([0.0, 0.0, 0.0, 1.0], crate::theme::tok::border());
+            for row_ in &g.rows {
+                let picked = s.tag_sel.iter().any(|t| t == &row_.raw);
+                let raw = row_.raw.clone();
+                let mut rr = row()
+                    .w_full()
+                    .h(26.0)
+                    .px(7.0)
+                    .gap(7.0)
+                    .center_y()
+                    .radius(6.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .label(row_.label.clone())
+                    .on_press(move |s: &mut App, _tx: &mut Tx| s.toggle_tag(&raw))
+                    .child(tag_checkbox(picked, false))
+                    .child(
+                        text(row_.label.clone())
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(if picked {
+                                accent_text_c()
+                            } else {
+                                text2_c()
+                            })
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    );
+                if !row_.bare && row_.label != row_.raw {
+                    rr = rr.child(
+                        text(row_.raw.clone())
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(faint_c()),
+                    );
+                }
+                rr = rr.child(
+                    text(format!("{}", row_.count))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(faint_c()),
+                );
+                if picked {
+                    rr = rr.fill(crate::theme::tok::accent_soft());
+                } else {
+                    rr = rr.hover_fill(crate::theme::tok::hover());
+                }
+                sub = sub.child(rr);
+            }
+            body = body.child(sub);
+        }
+    }
+    let visible_raws: Vec<String> = groups
+        .iter()
+        .flat_map(|g| g.rows.iter().map(|r| r.raw.clone()))
+        .collect();
+    panel = panel.child(
+        col()
+            .w_full()
+            .min_h(0.0)
+            .grow(1.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(body),
+    );
+
+    // 底部：已选提示 + 全选结果 / 清空
+    let mut foot = row()
+        .w_full()
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .fill(crate::theme::tok::panel2())
+        .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::border())
+        .child(
+            text(if selected_count > 0 {
+                format!("已选 {selected_count} 个 · 命中任一即可")
+            } else {
+                "未筛选".to_owned()
+            })
+            .font(TextStyle::new(10.5, 400.0))
+            .color(faint_c())
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+        )
+        .child(
+            row()
+                .cursor(rune::Cursor::Pointer)
+                .label("全选结果")
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    for r in &visible_raws {
+                        if !s.tag_sel.iter().any(|t| t == r) {
+                            s.tag_sel.push(r.clone());
+                        }
+                    }
+                    s.recompute();
+                })
+                .child(
+                    text("全选结果".to_owned())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(accent_text_c()),
+                ),
+        );
+    let mut clear = row()
+        .label("清空")
+        .child(
+            text("清空".to_owned())
+                .font(TextStyle::new(11.5, 500.0))
+                .color(if selected_count > 0 {
+                    accent_text_c()
+                } else {
+                    faint_c()
+                }),
+        );
+    if selected_count > 0 {
+        clear = clear
+            .cursor(rune::Cursor::Pointer)
+            .on_press(|s: &mut App, _tx: &mut Tx| s.clear_tags());
+    } else {
+        clear = clear.opacity(0.6);
+    }
+    foot = foot.child(clear);
+    panel = panel.child(foot);
+    Some(panel)
 }

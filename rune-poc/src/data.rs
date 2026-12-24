@@ -27,11 +27,15 @@ struct ModEntry {
     has_image: bool,
     enabled: bool,
     published_at: Option<u64>,
+    workshop_updated: Option<u64>,
     modified_at: Option<u64>,
     valid: Option<bool>,
     versions: Option<u32>,
     group_id: Option<String>,
     sha1: Option<String>,
+    required_items: Vec<DepRef>,
+    file_url: Option<String>,
+    preview_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -52,6 +56,15 @@ struct ScanCache {
 #[serde(default)]
 struct StateFile {
     enabled: HashMap<String, bool>,
+}
+
+/// 工坊页上的「必需物品」（前置依赖）
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DepRef {
+    pub id: String,
+    pub title: String,
+    pub preview_url: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -77,6 +90,8 @@ pub struct ModItem {
     pub cover: Option<PathBuf>,
     /// 工坊发表时间（毫秒）
     pub published_at: Option<u64>,
+    /// 上次检查更新时记下的工坊更新时间（毫秒）；None = 还没检查过，下一轮只记基线
+    pub workshop_updated: Option<u64>,
     /// 文件修改时间（毫秒）
     pub modified_at: Option<u64>,
     /// VPK 能否解析（解析失败的会在列表打「无法解析」）
@@ -89,6 +104,11 @@ pub struct ModItem {
     pub sha1: Option<String>,
     /// 更新时留档的旧版本（`<id>_v1.vpk`，同基名下还有当前版本）：不进列表与统计，只算进占用空间
     pub archived: bool,
+    /// 工坊页上的「必需物品」（前置依赖）
+    pub deps: Vec<DepRef>,
+    /// 工坊内容直链 / 预览图地址
+    pub file_url: Option<String>,
+    pub preview_url: Option<String>,
 }
 
 /// `foo_v1.vpk` / `foo_v2.vpk` 这类更新时留档的旧版本
@@ -432,12 +452,20 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             desc,
             cover,
             published_at: e.published_at,
+            workshop_updated: e.workshop_updated,
             modified_at: e.modified_at.or(Some(rec_mtime)),
             valid: e.valid.unwrap_or(true),
             versions: e.versions.unwrap_or(1),
             group_id: e.group_id.clone(),
             sha1: e.sha1.clone(),
             archived,
+            deps: e
+                .required_items
+                .into_iter()
+                .filter(|d| !d.id.trim().is_empty())
+                .collect(),
+            file_url: non_empty(e.file_url.as_deref()).map(str::to_owned),
+            preview_url: non_empty(e.preview_url.as_deref()).map(str::to_owned),
         });
     }
     (mods, enabled)
@@ -553,6 +581,10 @@ pub struct SettingsFile {
     pub experimental_features: Option<bool>,
     pub auto_check_update: Option<bool>,
     pub update_url: Option<String>,
+    /// 上次手动/自动检查更新的时间（毫秒时间戳）
+    pub update_last_check: Option<u64>,
+    /// 打开 / 关闭后台日志窗口的快捷键（默认 Ctrl+F12）
+    pub debug_shortcut: Option<String>,
     pub install_mode: Option<String>,
     pub addonlist_lock: Option<bool>,
     pub metered_guard: Option<bool>,
@@ -561,6 +593,33 @@ pub struct SettingsFile {
     pub favorite_servers: Vec<String>,
     pub auto_backfill_titles: Option<bool>,
     pub bulk_confirm_threshold: Option<u32>,
+    // ---- 外观（Rune 自己持久化的界面偏好；主线对应 localStorage 的几项） ----
+    /// "light" | "dark"
+    pub theme: Option<String>,
+    /// "liubai" | "wuli"
+    pub skin: Option<String>,
+    /// 雾璃配色："violet" | "ocean" | "mint" | "amber" | "rose" | "graphite"
+    pub accent: Option<String>,
+    /// "sm" | "md" | "lg" | "xl"
+    pub font_scale: Option<String>,
+    /// "list" | "grid" | "thumb"
+    pub view_mode: Option<String>,
+    /// 切页动画时长（毫秒）
+    pub page_motion_ms: Option<u32>,
+    /// 切页动画缓动："standard" | "soft" | "decel" | "spring"
+    pub page_motion_ease: Option<String>,
+    /// 封面填充 4 处（与主线 settings.json 的 `coverFit` 同构）
+    pub cover_fit: Option<CoverFitCfg>,
+}
+
+/// 封面填充：`cover` 裁切填满 / `contain` 完整显示
+#[derive(Deserialize, Serialize, Default, Clone, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CoverFitCfg {
+    pub workshop: Option<String>,
+    pub card: Option<String>,
+    pub row: Option<String>,
+    pub detail: Option<String>,
 }
 
 impl SettingsFile {

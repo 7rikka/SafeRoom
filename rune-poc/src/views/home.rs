@@ -1,6 +1,6 @@
 //! 首页（对应原版 `src/views/HomeView.vue`）：游戏状态、版本卡、Steam 状态卡、MOD 库与快捷操作。
 
-use rune::{El, Icon, ScrollSpec, TextStyle, Tx, col, hex, icon, row, text};
+use rune::{El, Icon, ScrollSpec, TextStyle, Tx, col, icon, row, text};
 use rune_kit::Kit;
 
 use crate::data::format_relative;
@@ -18,14 +18,14 @@ fn dot(on: bool) -> El {
         row()
             .size(8.0, 8.0)
             .radius(999.0)
-            .fill(hex("#2f9e57").unwrap())
-            .border(3.0, hex("#2f9e57").unwrap().alpha(0.14))
+            .fill(crate::theme::tok::ok())
+            .border(3.0, crate::theme::tok::ok().alpha(0.14))
     } else {
         row()
             .size(8.0, 8.0)
             .radius(999.0)
-            .fill(hex("#c4392c").unwrap())
-            .border(3.0, hex("#c4392c").unwrap().alpha(0.10))
+            .fill(crate::theme::tok::danger())
+            .border(3.0, crate::theme::tok::danger().alpha(0.10))
     }
 }
 
@@ -90,7 +90,7 @@ fn stat_tile(label: &str, value: El, extra: Option<El>, k: &Kit) -> El {
         .px(13.0)
         .py(11.0)
         .radius(10.0)
-        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .fill(crate::theme::tok::text().alpha(0.028))
         .border(1.0, c.border_base)
         .child(
             text(label.to_owned())
@@ -201,7 +201,7 @@ fn hero_card(s: &App, k: &Kit) -> El {
         .h(3.0)
         .mt(4.0)
         .radius(999.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(crate::theme::tok::text().alpha(0.045))
         .child(
             row()
                 .h(3.0)
@@ -313,7 +313,7 @@ fn version_block(s: &App, k: &Kit) -> El {
                                 .px(6.0)
                                 .py(1.0)
                                 .radius(5.0)
-                                .fill(hex("#16191f").unwrap().alpha(0.045))
+                                .fill(crate::theme::tok::text().alpha(0.045))
                                 .border(1.0, c.border_base)
                                 .child(
                                     text(channel)
@@ -323,7 +323,10 @@ fn version_block(s: &App, k: &Kit) -> El {
                         ),
                 )
                 .child(
-                    text("上次检查：从未")
+                    text(match s.settings.update_last_check {
+                        Some(at) => format!("上次检查：{}", crate::data::format_relative(Some(at))),
+                        None => "上次检查：从未".to_owned(),
+                    })
                         .font(TextStyle::new(11.0, 400.0))
                         .color(c.text_faint)
                         .truncate(),
@@ -335,11 +338,11 @@ fn version_block(s: &App, k: &Kit) -> El {
                 .center_y()
                 .child(button(
                     k,
-                    "检查更新",
+                    if s.app_update_busy { "检查中…" } else { "检查更新" },
                     Some(&REFRESH),
                     BtnKind::Normal,
                     true,
-                    |_s: &mut App, _tx: &mut Tx| {},
+                    |s: &mut App, _tx: &mut Tx| s.start_app_update_check(),
                 )),
         );
     col()
@@ -370,7 +373,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                 .gap(5.0)
                 .center_y()
                 .radius(6.0)
-                .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                .hover_fill(crate::theme::tok::text().alpha(0.05))
                 .cursor(rune::Cursor::Pointer)
                 .label("管理已订阅的 L4D2 MOD")
                 .on_press(|s: &mut App, _tx: &mut Tx| {
@@ -409,7 +412,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                     .size(24.0, 24.0)
                     .radius(6.0)
                     .center()
-                    .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                    .hover_fill(crate::theme::tok::text().alpha(0.05))
                     .cursor(rune::Cursor::Pointer)
                     .label("刷新 Steam 状态")
                     .on_press(|s: &mut App, _tx: &mut Tx| {
@@ -493,7 +496,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                             .size(64.0, 64.0)
                             .radius(14.0)
                             .center()
-                            .fill(hex("#16191f").unwrap().alpha(0.045))
+                            .fill(crate::theme::tok::text().alpha(0.045))
                             .border(1.0, c.border_base)
                             .child(
                                 text(initial)
@@ -520,7 +523,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                                         row()
                                             .size(6.0, 6.0)
                                             .radius(999.0)
-                                            .fill(hex("#2f9e57").unwrap()),
+                                            .fill(crate::theme::tok::ok()),
                                     )
                                     .child(
                                         text("已登录 Steam")
@@ -547,7 +550,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                             .px(6.0)
                             .py(1.0)
                             .radius(6.0)
-                            .fill(hex("#16191f").unwrap().alpha(0.045))
+                            .fill(crate::theme::tok::text().alpha(0.045))
                             .child(
                                 text("0")
                                     .font(TextStyle::new(10.5, 400.0))
@@ -624,7 +627,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
         let path = lib.path.clone();
         let name = lib.name.clone();
         let border = if active {
-            hex("#c62f24").unwrap().alpha(0.3)
+            crate::theme::tok::accent().alpha(0.3)
         } else {
             c.border_base
         };
@@ -632,11 +635,11 @@ fn libs_block(s: &App, k: &Kit) -> El {
             row()
                 .gap(5.0)
                 .center_y()
-                .child(icon(&CHECK, 13.0).color(hex("#1d7a41").unwrap()))
+                .child(icon(&CHECK, 13.0).color(crate::theme::tok::ok_text()))
                 .child(
                     text("已启用状态写在此库")
                         .font(TextStyle::new(11.0, 400.0))
-                        .color(hex("#1d7a41").unwrap()),
+                        .color(crate::theme::tok::ok_text()),
                 )
         } else {
             button(
@@ -667,7 +670,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
                                 .size(30.0, 30.0)
                                 .radius(8.0)
                                 .center()
-                                .fill(hex("#16191f").unwrap().alpha(0.045))
+                                .fill(crate::theme::tok::text().alpha(0.045))
                                 .border(1.0, c.border_base)
                                 .child(icon(&LAYERS, 16.0).color(c.text_muted)),
                         )
@@ -694,12 +697,12 @@ fn libs_block(s: &App, k: &Kit) -> El {
                                     .px(7.0)
                                     .py(2.0)
                                     .radius(5.0)
-                                    .fill(hex("#c62f24").unwrap().alpha(0.08))
-                                    .border(1.0, hex("#c62f24").unwrap().alpha(0.3))
+                                    .fill(crate::theme::tok::accent().alpha(0.08))
+                                    .border(1.0, crate::theme::tok::accent().alpha(0.3))
                                     .child(
                                         text("使用中")
                                             .font(TextStyle::new(10.0, 400.0).tracking(0.4))
-                                            .color(hex("#ac261c").unwrap()),
+                                            .color(crate::theme::tok::accent_text()),
                                     ),
                             )
                         } else {
@@ -744,7 +747,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
                 .radius(12.0)
                 .fill(c.layer_01)
                 .border(1.0, c.border_base)
-                .hover_border(hex("#c62f24").unwrap().alpha(0.3))
+                .hover_border(crate::theme::tok::accent().alpha(0.3))
                 .cursor(rune::Cursor::Pointer)
                 .label("新建 MOD 库".to_owned())
                 .on_press(|s: &mut App, _tx: &mut Tx| s.open_new_library_dialog())
@@ -753,7 +756,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
                         .size(32.0, 32.0)
                         .radius(9.0)
                         .center()
-                        .fill(hex("#16191f").unwrap().alpha(0.045))
+                        .fill(crate::theme::tok::text().alpha(0.045))
                         .child(icon(&PLUS, 17.0).color(c.text_muted)),
                 )
                 .child(
@@ -813,7 +816,7 @@ fn quick_card(
         .radius(12.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
-        .hover_border(hex("#c62f24").unwrap().alpha(0.3))
+        .hover_border(crate::theme::tok::accent().alpha(0.3))
         .cursor(rune::Cursor::Pointer)
         .label(title.to_owned())
         .on_press(move |s: &mut App, _tx: &mut Tx| s.nav = nav)
@@ -822,7 +825,7 @@ fn quick_card(
                 .size(32.0, 32.0)
                 .radius(9.0)
                 .center()
-                .fill(hex("#16191f").unwrap().alpha(0.045))
+                .fill(crate::theme::tok::text().alpha(0.045))
                 .child(icon(ic, 17.0).color(c.text_muted)),
         )
         .child(
@@ -898,5 +901,5 @@ pub fn home_view(s: &App, k: &Kit) -> El {
         .child(top_row(s, k))
         .child(libs_block(s, k))
         .child(quick_block(k))
-        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
+        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
 }

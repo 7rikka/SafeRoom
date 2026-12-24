@@ -2,7 +2,7 @@
 //!
 //! 钉在窗口坐标上，靠近右/下边缘时往回收；带子菜单的项在悬停时向右展开。
 
-use rune::{El, Shadow, TextStyle, Tx, col, el, hex, icon, row, text};
+use rune::{El, Shadow, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::icons::CHEVRON_RIGHT;
@@ -33,14 +33,14 @@ fn render_item(k: &Kit, it: &MenuItem, idx: usize, in_sub: bool) -> El {
     }
     let has_sub = !it.sub.is_empty();
     let fg = if it.danger {
-        hex("#ac261c").unwrap()
+        crate::theme::tok::accent_text()
     } else {
         c.text_muted
     };
     let hover = if it.danger {
-        hex("#c4392c").unwrap().alpha(0.08)
+        crate::theme::tok::danger().alpha(0.08)
     } else {
-        hex("#16191f").unwrap().alpha(0.06)
+        crate::theme::tok::text().alpha(0.06)
     };
     let mut row_el = row()
         .w_full()
@@ -109,7 +109,7 @@ fn panel(k: &Kit) -> El {
             y: 24.0,
             blur: 60.0,
             spread: 0.0,
-            color: hex("#161d2b").unwrap().alpha(0.16),
+            color: crate::theme::tok::shadow().alpha(0.16),
             inset: false,
         })
 }

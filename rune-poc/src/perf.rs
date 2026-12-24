@@ -447,9 +447,9 @@ pub fn perf_readout(s: &App, k: &Kit) -> El {
     let (num_color, spark_color) = if p.samples.is_empty() || p.headline >= 50.0 {
         (c.text_muted, c.text_muted)
     } else if p.headline >= 30.0 {
-        (hex("#96631a").unwrap(), hex("#c08a24").unwrap())
+        (crate::theme::tok::warn_text(), crate::theme::tok::warn())
     } else {
-        (hex("#ac261c").unwrap(), hex("#c4392c").unwrap())
+        (crate::theme::tok::accent_text(), crate::theme::tok::danger())
     };
 
     let spark = if p.samples.len() < 2 {
@@ -614,14 +614,14 @@ pub fn perf_card(s: &App, k: &Kit) -> El {
         .pt(9.0)
         .pb(10.0)
         .radius(11.0)
-        .fill(Color::WHITE)
+        .fill(c.layer_01)
         .border(1.0, c.border_strong)
         .box_shadow(Shadow {
             x: 0.0,
             y: 24.0,
             blur: 60.0,
             spread: 0.0,
-            color: hex("#161d2b").unwrap().alpha(0.16),
+            color: crate::theme::tok::shadow().alpha(0.16),
             inset: false,
         })
         .on_hover_change(|s: &mut App, inside: bool, _tx: &mut Tx| {

@@ -1,72 +1,954 @@
-//! 主题（留白皮肤）与通用小部件。
+//! 主题：留白 / 雾璃 × 浅色 / 深色 × 主色，以及通用小部件。
+//!
+//! 颜色来源对齐主线 `src/styles/skin-liubai.css` 与 `skin-wuli.css`：
+//! - 留白：实色面板、紧圆角、砖红主色；
+//! - 雾璃：主色光斑底色、半透玻璃面板（这里用与底色混合后的实色近似）、大圆角、六套配色。
+//!
+//! `install(&Appearance)` 会把当前外观解析成 `Tokens`：一份写进全局（供没有 `&Kit` 参数的
+//! 旧视图函数通过 [`tok`] 取值），一份由 [`build_kit`] 写进 `Kit`。
+
+use std::sync::{OnceLock, RwLock};
 
 use rune::{Color, El, TextStyle, hex, row, text};
 use rune_kit::{Kit, PaletteSeed, Radius};
 
-pub fn build_kit() -> Kit {
+/// 真实版本号（来自 Cargo.toml，对应主线标题栏的版本标签）。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn c(s: &str) -> Color {
+    hex(s).expect("静态色值必须合法")
+}
+
+// ---------------------------------------------------------------------------
+// 外观选项（与主线设置页 / settings.json 的取值一一对应）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Skin {
+    Liubai,
+    Wuli,
+}
+
+impl Skin {
+    pub fn key(self) -> &'static str {
+        match self {
+            Skin::Liubai => "liubai",
+            Skin::Wuli => "wuli",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<Skin> {
+        match s {
+            "liubai" => Some(Skin::Liubai),
+            "wuli" => Some(Skin::Wuli),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Skin::Liubai => "留白",
+            Skin::Wuli => "雾璃",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Accent {
+    Violet,
+    Ocean,
+    Mint,
+    Amber,
+    Rose,
+    Graphite,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] = [
+        Accent::Violet,
+        Accent::Ocean,
+        Accent::Mint,
+        Accent::Amber,
+        Accent::Rose,
+        Accent::Graphite,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Accent::Violet => "violet",
+            Accent::Ocean => "ocean",
+            Accent::Mint => "mint",
+            Accent::Amber => "amber",
+            Accent::Rose => "rose",
+            Accent::Graphite => "graphite",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<Accent> {
+        Accent::ALL.into_iter().find(|a| a.key() == s)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Violet => "紫粉",
+            Accent::Ocean => "海蓝",
+            Accent::Mint => "薄荷",
+            Accent::Amber => "琥珀",
+            Accent::Rose => "玫瑰",
+            Accent::Graphite => "石墨",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Accent::Violet => "默认，玻璃紫",
+            Accent::Ocean => "冷色，安静",
+            Accent::Mint => "青绿，清爽",
+            Accent::Amber => "暖色，复古",
+            Accent::Rose => "红粉，热烈",
+            Accent::Graphite => "低饱和，克制",
+        }
+    }
+    /// 雾璃配色：`(主色, 第二色, 亮档, 深档)`，浅色版与深色版
+    fn cols(self, dark: bool) -> (Color, Color, Color, Color) {
+        match (self, dark) {
+            (Accent::Violet, false) => (c("#7c3aed"), c("#ec4899"), c("#8b5cf6"), c("#6d28d9")),
+            (Accent::Violet, true) => (c("#a78bfa"), c("#f472b6"), c("#b9a3ff"), c("#7c3aed")),
+            (Accent::Ocean, false) => (c("#2563eb"), c("#06b6d4"), c("#3b82f6"), c("#1d4ed8")),
+            (Accent::Ocean, true) => (c("#60a5fa"), c("#22d3ee"), c("#93c5fd"), c("#3b82f6")),
+            (Accent::Mint, false) => (c("#0f766e"), c("#10b981"), c("#14b8a6"), c("#115e59")),
+            (Accent::Mint, true) => (c("#2dd4bf"), c("#6ee7b7"), c("#5eead4"), c("#0d9488")),
+            (Accent::Amber, false) => (c("#b45309"), c("#dc2626"), c("#d97706"), c("#92400e")),
+            (Accent::Amber, true) => (c("#fbbf24"), c("#fb923c"), c("#fcd34d"), c("#b45309")),
+            (Accent::Rose, false) => (c("#e11d48"), c("#fb7185"), c("#f43f5e"), c("#be123c")),
+            (Accent::Rose, true) => (c("#fb7185"), c("#fda4af"), c("#fecdd3"), c("#e11d48")),
+            (Accent::Graphite, false) => (c("#475569"), c("#94a3b8"), c("#64748b"), c("#334155")),
+            (Accent::Graphite, true) => (c("#94a3b8"), c("#cbd5e1"), c("#e2e8f0"), c("#64748b")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MotionEffect {
+    Parallax,
+    Rise,
+    Scale,
+    Blur,
+    Wipe,
+}
+
+impl MotionEffect {
+    pub const ALL: [MotionEffect; 5] = [
+        MotionEffect::Parallax,
+        MotionEffect::Rise,
+        MotionEffect::Scale,
+        MotionEffect::Blur,
+        MotionEffect::Wipe,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            MotionEffect::Parallax => "parallax",
+            MotionEffect::Rise => "rise",
+            MotionEffect::Scale => "scale",
+            MotionEffect::Blur => "blur",
+            MotionEffect::Wipe => "wipe",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<MotionEffect> {
+        MotionEffect::ALL.into_iter().find(|m| m.key() == s)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MotionEase {
+    Standard,
+    Soft,
+    Decel,
+    Spring,
+}
+
+impl MotionEase {
+    pub const ALL: [MotionEase; 4] = [
+        MotionEase::Standard,
+        MotionEase::Soft,
+        MotionEase::Decel,
+        MotionEase::Spring,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            MotionEase::Standard => "standard",
+            MotionEase::Soft => "soft",
+            MotionEase::Decel => "decel",
+            MotionEase::Spring => "spring",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<MotionEase> {
+        MotionEase::ALL.into_iter().find(|e| e.key() == s)
+    }
+    /// 对应主线 `usePageMotion.ts` 的 `EASE_CURVES`
+    pub fn cubic(self) -> (f32, f32, f32, f32) {
+        match self {
+            MotionEase::Standard => (0.22, 0.61, 0.36, 1.0),
+            MotionEase::Soft => (0.4, 0.0, 0.2, 1.0),
+            MotionEase::Decel => (0.16, 1.0, 0.3, 1.0),
+            MotionEase::Spring => (0.34, 1.4, 0.64, 1.0),
+        }
+    }
+}
+
+/// 字号四档（对应主线 `FONT_SCALES`）
+pub const FONT_ZOOMS: [f32; 4] = [0.9, 1.0, 1.12, 1.25];
+
+/// 列表显示方式（对应主线 `VIEW_MODES`：表格 / 大图 / 缩略图）
+pub const VIEW_MODE_KEYS: [&str; 3] = ["list", "grid", "thumb"];
+
+/// 整仓外观状态（`App` 的 `set_*` 字段解析后的结果）。
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Appearance {
+    pub dark: bool,
+    pub skin: Skin,
+    pub accent: Accent,
+    /// 0 = 90% / 1 = 100% / 2 = 112% / 3 = 125%
+    pub font_scale: usize,
+    pub motion: MotionEffect,
+    pub motion_ms: u32,
+    pub ease: MotionEase,
+    /// 封面填充 4 处（工坊 / 卡片 / 列表行 / 详情）：0 裁切填满，1 完整显示
+    pub fit: [usize; 4],
+    /// MOD 列表显示方式：0 表格 / 1 大图 / 2 缩略图（对应主线 `VIEW_MODES`）
+    pub view_mode: usize,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            skin: Skin::Liubai,
+            accent: Accent::Violet,
+            font_scale: 1,
+            motion: MotionEffect::Scale,
+            motion_ms: 260,
+            ease: MotionEase::Standard,
+            fit: [0, 1, 0, 0],
+            view_mode: 0,
+        }
+    }
+}
+
+impl Appearance {
+    /// 整体缩放倍率（对应主线 `FONT_SCALES[i].zoom`，走 `Cx::zoom`）
+    pub fn zoom(&self) -> f32 {
+        FONT_ZOOMS[self.font_scale.min(3)]
+    }
+    pub fn motion_ms(&self) -> u32 {
+        self.motion_ms.clamp(100, 600)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 解析后的颜色令牌
+// ---------------------------------------------------------------------------
+
+/// 一套外观解析出来的颜色。字段覆盖主线两张皮肤表里用到的全部变量，外加 Rune 需要的基础色。
+#[derive(Clone, Copy, Debug)]
+pub struct Tokens {
+    pub dark: bool,
+    pub wuli: bool,
+    /// 底色（页面背景）
+    pub bg: Color,
+    /// 背景渐变的两端（对应 `--bg-layer` 的 linear-gradient）
+    pub bg_top: Color,
+    pub bg_bottom: Color,
+    /// 面板（卡片 / 抽屉 / 输入框）
+    pub panel: Color,
+    pub panel2: Color,
+    pub panel3: Color,
+    pub input_bg: Color,
+    pub drawer: Color,
+    pub toast_bg: Color,
+    pub overlay: Color,
+    /// 边框
+    pub border: Color,
+    pub border_strong: Color,
+    pub border_weak: Color,
+    pub line_soft: Color,
+    /// 文字
+    pub text: Color,
+    pub text2: Color,
+    pub text3: Color,
+    /// 主色
+    pub accent: Color,
+    pub accent2: Color,
+    pub accent_bright: Color,
+    pub accent_deep: Color,
+    pub accent_text: Color,
+    pub accent_soft: Color,
+    pub accent_line: Color,
+    pub accent_ring: Color,
+    /// 语义色
+    pub ok: Color,
+    pub ok_text: Color,
+    pub ok_soft: Color,
+    pub ok_line: Color,
+    pub warn: Color,
+    pub warn_text: Color,
+    pub warn_soft: Color,
+    pub warn_line: Color,
+    pub danger: Color,
+    pub danger_text: Color,
+    pub danger_soft: Color,
+    pub danger_line: Color,
+    pub info: Color,
+    pub info_text: Color,
+    pub info_soft: Color,
+    pub info_line: Color,
+    /// 交互填充
+    pub hover: Color,
+    pub hover_strong: Color,
+    pub fill: Color,
+    pub fill_soft: Color,
+    pub seg_active: Color,
+    /// 悬浮提示气泡
+    pub tip_bg: Color,
+    pub tip_text: Color,
+    pub tip_border: Color,
+    /// 开关
+    pub switch_track: Color,
+    pub switch_border: Color,
+    pub switch_on: Color,
+    pub switch_knob: Color,
+    /// 封面占位 / 品牌角标
+    pub thumb_bg: Color,
+    pub mark_fg: Color,
+    /// 滚动条 / 骨架屏
+    pub scroll: Color,
+    pub skeleton_a: Color,
+    pub skeleton_b: Color,
+    /// 分段控件轨道
+    pub track: Color,
+    /// 阴影用的墨色（浅色近黑，深色纯黑）
+    pub shadow: Color,
+    /// 遮罩底色（弹窗 / 抽屉背后的压暗层，再叠 alpha）
+    pub scrim: Color,
+}
+
+fn over(fg: Color, alpha: f32, bg: Color) -> Color {
+    fg.alpha(1.0).mix(bg, 1.0 - alpha)
+}
+
+/// 留白皮肤（`skin-liubai.css`）
+fn liubai(dark: bool) -> Tokens {
+    if !dark {
+        let text = c("#16191f");
+        let accent = c("#c62f24");
+        let ok = c("#2f9e57");
+        let warn = c("#d69e2e");
+        let danger = c("#c4392c");
+        let info = c("#3478ba");
+        Tokens {
+            dark: false,
+            wuli: false,
+            bg: c("#f7f8fa"),
+            bg_top: c("#fcfdfe"),
+            bg_bottom: c("#f5f7fa"),
+            panel: c("#ffffff"),
+            panel2: c("#f7f8fa"),
+            panel3: c("#ebedf2"),
+            input_bg: c("#ffffff"),
+            drawer: c("#ffffff"),
+            toast_bg: Color::WHITE.alpha(0.97),
+            overlay: c("#1a1f28").alpha(0.10),
+            border: c("#e2e5eb"),
+            border_strong: c("#ccd2dc"),
+            border_weak: c("#e8eaef"),
+            line_soft: c("#161b25").alpha(0.07),
+            text,
+            text2: c("#4f5765"),
+            text3: c("#6d7583"),
+            accent,
+            accent2: c("#df5840"),
+            accent_bright: c("#db4433"),
+            accent_deep: c("#a5251c"),
+            accent_text: c("#ac261c"),
+            accent_soft: accent.alpha(0.08),
+            accent_line: accent.alpha(0.30),
+            accent_ring: accent.alpha(0.14),
+            ok,
+            ok_text: c("#1d7a41"),
+            ok_soft: ok.alpha(0.10),
+            ok_line: ok.alpha(0.30),
+            warn,
+            warn_text: c("#96631a"),
+            warn_soft: warn.alpha(0.14),
+            warn_line: c("#c48d26").alpha(0.32),
+            danger,
+            danger_text: c("#ac261c"),
+            danger_soft: danger.alpha(0.09),
+            danger_line: danger.alpha(0.28),
+            info,
+            info_text: c("#2b6ca6"),
+            info_soft: info.alpha(0.10),
+            info_line: info.alpha(0.28),
+            hover: text.alpha(0.05),
+            hover_strong: text.alpha(0.08),
+            fill: text.alpha(0.045),
+            fill_soft: text.alpha(0.028),
+            seg_active: c("#ffffff"),
+            tip_bg: c("#1c2129"),
+            tip_text: c("#f5f7fa"),
+            tip_border: Color::WHITE.alpha(0.08),
+            switch_track: c("#d7dbe3"),
+            switch_border: c("#c5cad4"),
+            switch_on: ok,
+            switch_knob: c("#ffffff"),
+            thumb_bg: c("#e7eaf0"),
+            mark_fg: c("#ac261c"),
+            scroll: c("#ccd2db"),
+            skeleton_a: c("#eceef2"),
+            skeleton_b: c("#f7f8fa"),
+            track: c("#eff0f3"),
+            shadow: c("#161d2b"),
+            scrim: c("#0b0e14"),
+        }
+    } else {
+        let text = c("#e9ebef");
+        let accent = c("#d13a2c");
+        let ok = c("#46b16b");
+        let warn = c("#d8a13a");
+        let danger = c("#e05c4a");
+        let info = c("#61a0dc");
+        Tokens {
+            dark: true,
+            wuli: false,
+            bg: c("#0a0b0e"),
+            bg_top: c("#0c0d11"),
+            bg_bottom: c("#08090c"),
+            panel: c("#13161b"),
+            panel2: c("#191d24"),
+            panel3: c("#21262f"),
+            input_bg: c("#0e1116"),
+            drawer: c("#101318"),
+            toast_bg: c("#181c23").alpha(0.96),
+            overlay: c("#050608").alpha(0.62),
+            border: c("#252b35"),
+            border_strong: c("#333b48"),
+            border_weak: c("#1d222b"),
+            line_soft: Color::WHITE.alpha(0.045),
+            text,
+            text2: c("#a3aab7"),
+            text3: c("#6c7583"),
+            accent,
+            accent2: c("#e2574a"),
+            accent_bright: c("#e94f3d"),
+            accent_deep: c("#a82a1f"),
+            accent_text: c("#e9897c"),
+            accent_soft: accent.alpha(0.14),
+            accent_line: accent.alpha(0.42),
+            accent_ring: accent.alpha(0.14),
+            ok,
+            ok_text: c("#8fe0a9"),
+            ok_soft: ok.alpha(0.14),
+            ok_line: ok.alpha(0.32),
+            warn,
+            warn_text: c("#e0bd7c"),
+            warn_soft: c("#926e2c").alpha(0.12),
+            warn_line: c("#b48a3c").alpha(0.32),
+            danger,
+            danger_text: c("#ffb3a8"),
+            danger_soft: c("#782820").alpha(0.24),
+            danger_line: danger.alpha(0.32),
+            info,
+            info_text: c("#a8cdff"),
+            info_soft: c("#1c3458").alpha(0.72),
+            info_line: info.alpha(0.45),
+            hover: Color::WHITE.alpha(0.05),
+            hover_strong: Color::WHITE.alpha(0.08),
+            fill: Color::WHITE.alpha(0.06),
+            fill_soft: Color::WHITE.alpha(0.028),
+            seg_active: c("#232935"),
+            tip_bg: c("#3a4250"),
+            tip_text: c("#f0f3f7"),
+            tip_border: Color::WHITE.alpha(0.10),
+            switch_track: c("#2a3039"),
+            switch_border: c("#363d48"),
+            switch_on: c("#2f8a4f"),
+            switch_knob: c("#eef1f5"),
+            thumb_bg: c("#0d1014"),
+            mark_fg: c("#ffd9d4"),
+            scroll: c("#2c323c"),
+            skeleton_a: c("#161a20"),
+            skeleton_b: c("#1e242c"),
+            track: c("#1a1f28"),
+            shadow: c("#000000"),
+            scrim: c("#04060a"),
+        }
+    }
+}
+
+/// 雾璃皮肤（`skin-wuli.css`）：主色光斑底色 + 玻璃面板（用与底色混合后的实色近似）。
+fn wuli(dark: bool, accent: Accent) -> Tokens {
+    let (a1, a2, bright, deep) = accent.cols(dark);
+    let _ = a2;
+    if !dark {
+        let bg = c("#f5f5f8").mix(a1, 0.08);
+        let panel = over(Color::WHITE, 0.72, bg);
+        let mut t = Tokens {
+            dark: false,
+            wuli: true,
+            bg,
+            bg_top: c("#fbfafc").mix(a1, 0.06),
+            bg_bottom: c("#f3f2f7").mix(a1, 0.10),
+            panel,
+            panel2: over(Color::WHITE, 0.58, bg),
+            panel3: over(Color::WHITE, 0.92, bg),
+            input_bg: over(Color::WHITE, 0.72, bg),
+            drawer: over(Color::WHITE, 0.95, bg),
+            toast_bg: over(Color::WHITE, 0.94, bg),
+            overlay: deep.alpha(0.10),
+            border: c("#1f2430").alpha(0.08),
+            border_strong: c("#1f2430").alpha(0.15),
+            border_weak: c("#1f2430").alpha(0.05),
+            line_soft: c("#1f2430").alpha(0.05),
+            text: c("#1f2430"),
+            text2: c("#4a5163"),
+            text3: c("#7b8291"),
+            accent: a1,
+            accent2: a2,
+            accent_bright: bright,
+            accent_deep: deep,
+            accent_text: deep,
+            accent_soft: a1.alpha(0.09),
+            accent_line: a1.alpha(0.28),
+            accent_ring: a1.alpha(0.14),
+            ok: c("#2f9e6b"),
+            ok_text: c("#1f7a52"),
+            ok_soft: c("#2f9e6b").alpha(0.12),
+            ok_line: c("#2f9e6b").alpha(0.30),
+            warn: c("#c08a24"),
+            warn_text: c("#96631a"),
+            warn_soft: c("#d69e2e").alpha(0.14),
+            warn_line: c("#c48d26").alpha(0.30),
+            danger: c("#d2405b"),
+            danger_text: c("#b32744"),
+            danger_soft: c("#d2405b").alpha(0.10),
+            danger_line: c("#d2405b").alpha(0.26),
+            info: a1,
+            info_text: deep,
+            info_soft: a1.alpha(0.10),
+            info_line: a1.alpha(0.26),
+            hover: a1.alpha(0.06),
+            hover_strong: a1.alpha(0.10),
+            fill: a1.alpha(0.06),
+            fill_soft: a1.alpha(0.04),
+            seg_active: c("#ffffff"),
+            tip_bg: c("#1c1922").mix(deep, 0.26),
+            tip_text: c("#f6f3fd"),
+            tip_border: Color::WHITE.alpha(0.10),
+            switch_track: c("#1f2430").alpha(0.14),
+            switch_border: c("#1f2430").alpha(0.06),
+            switch_on: a1,
+            switch_knob: c("#ffffff"),
+            thumb_bg: c("#f3f2f7").mix(a1, 0.10),
+            mark_fg: deep,
+            scroll: a1.alpha(0.24),
+            skeleton_a: panel.mix(a1, 0.07),
+            skeleton_b: panel.mix(a1, 0.03),
+            track: a1.alpha(0.06),
+            shadow: deep,
+            scrim: deep.mix(c("#0b0e14"), 0.6),
+        };
+        // 面板色已经是与底色混合后的结果，分段选中块保持纯白
+        t.panel = panel;
+        t
+    } else {
+        let bg = c("#0a0a0d").mix(a1, 0.06);
+        let panel = over(c("#1c1728"), 0.72, bg);
+        Tokens {
+            dark: true,
+            wuli: true,
+            bg,
+            bg_top: c("#0d0d11").mix(a1, 0.07),
+            bg_bottom: c("#070709").mix(a1, 0.04),
+            panel,
+            panel2: over(c("#262036"), 0.60, bg),
+            panel3: over(c("#302844"), 0.80, bg),
+            input_bg: over(c("#14101e"), 0.70, bg),
+            drawer: over(c("#14101e"), 0.90, bg),
+            toast_bg: over(c("#1c1728"), 0.94, bg),
+            overlay: c("#06040a").alpha(0.60),
+            border: Color::WHITE.alpha(0.10),
+            border_strong: Color::WHITE.alpha(0.18),
+            border_weak: Color::WHITE.alpha(0.06),
+            line_soft: Color::WHITE.alpha(0.075),
+            text: c("#ece9f4"),
+            text2: c("#a9a3bd"),
+            text3: c("#7a748e"),
+            accent: a1,
+            accent2: a2,
+            accent_bright: bright,
+            accent_deep: deep,
+            accent_text: bright,
+            accent_soft: a1.alpha(0.14),
+            accent_line: a1.alpha(0.36),
+            accent_ring: a1.alpha(0.20),
+            ok: c("#3fbc84"),
+            ok_text: c("#8fe3b8"),
+            ok_soft: c("#3fbc84").alpha(0.14),
+            ok_line: c("#3fbc84").alpha(0.30),
+            warn: c("#d8a13a"),
+            warn_text: c("#e6c383"),
+            warn_soft: c("#926e2c").alpha(0.14),
+            warn_line: c("#b48a3c").alpha(0.30),
+            danger: c("#f0617a"),
+            danger_text: c("#ffb6c2"),
+            danger_soft: c("#962d42").alpha(0.28),
+            danger_line: c("#f0617a").alpha(0.32),
+            info: a1,
+            info_text: bright,
+            info_soft: deep.alpha(0.45),
+            info_line: a1.alpha(0.36),
+            hover: Color::WHITE.alpha(0.06),
+            hover_strong: Color::WHITE.alpha(0.10),
+            fill: Color::WHITE.alpha(0.065),
+            fill_soft: Color::WHITE.alpha(0.04),
+            seg_active: c("#232330").mix(a1, 0.18),
+            tip_bg: c("#212128").mix(a1, 0.14),
+            tip_text: c("#f3effc"),
+            tip_border: Color::WHITE.alpha(0.12),
+            switch_track: Color::WHITE.alpha(0.14),
+            switch_border: Color::WHITE.alpha(0.08),
+            switch_on: a1,
+            switch_knob: c("#f2eefb"),
+            thumb_bg: c("#0c0c11").mix(a1, 0.10),
+            mark_fg: bright,
+            scroll: Color::WHITE.alpha(0.14),
+            skeleton_a: Color::WHITE.alpha(0.06),
+            skeleton_b: Color::WHITE.alpha(0.02),
+            track: Color::WHITE.alpha(0.05),
+            shadow: c("#000000"),
+            scrim: c("#06040a"),
+        }
+    }
+}
+
+/// 按外观解析整份颜色令牌。
+pub fn tokens(app: &Appearance) -> Tokens {
+    match app.skin {
+        Skin::Liubai => liubai(app.dark),
+        Skin::Wuli => wuli(app.dark, app.accent),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 全局当前令牌（给没有 `&Kit` 参数的旧视图函数用）
+// ---------------------------------------------------------------------------
+
+static ACTIVE: OnceLock<RwLock<Tokens>> = OnceLock::new();
+
+fn cell() -> &'static RwLock<Tokens> {
+    ACTIVE.get_or_init(|| RwLock::new(tokens(&Appearance::default())))
+}
+
+/// 应用一套外观：写全局令牌并返回 Kit（供 `App.kit`）。
+pub fn build_kit(app: &Appearance) -> Kit {
+    let t = tokens(app);
+    if let Ok(mut g) = cell().write() {
+        *g = t;
+    }
+    kit_from_tokens(&t)
+}
+
+fn kit_from_tokens(t: &Tokens) -> Kit {
     let mut k = Kit::from_palette(PaletteSeed {
-        bg: hex("#f7f8fa").unwrap(),
-        fg: hex("#16191f").unwrap(),
-        accent: hex("#c62f24").unwrap(),
+        bg: t.bg,
+        fg: t.text,
+        accent: t.accent,
     });
+    k.dark = t.dark;
     let c = &mut k.c;
-    c.page = hex("#f7f8fa").unwrap();
-    c.bg_base = hex("#f7f8fa").unwrap();
-    c.bg_deep = hex("#f7f8fa").unwrap();
-    c.layer_01 = hex("#ffffff").unwrap();
-    c.layer_02 = hex("#f2f4f7").unwrap();
-    c.layer_03 = hex("#ebedf2").unwrap();
-    c.layer_04 = hex("#e2e5eb").unwrap();
-    c.surface_base = hex("#ffffff").unwrap();
-    c.surface_weak = hex("#f7f8fa").unwrap();
-    c.surface_raised = hex("#ffffff").unwrap();
-    c.surface_raised_base = hex("#ffffff").unwrap();
-    c.surface_raised_hover = hex("#f2f4f7").unwrap();
-    c.bg_button_neutral = hex("#ffffff").unwrap();
-    c.text_base = hex("#16191f").unwrap();
-    c.text_strong = hex("#16191f").unwrap();
-    c.text_muted = hex("#4f5765").unwrap();
-    c.text_weak = hex("#4f5765").unwrap();
-    c.text_faint = hex("#6d7583").unwrap();
-    c.border_base = hex("#e2e5eb").unwrap();
-    c.border_weak = hex("#e8eaef").unwrap();
-    c.border_strong = hex("#ccd2dc").unwrap();
-    c.border_focus = hex("#c62f24").unwrap();
-    c.hover = hex("#16191f").unwrap().alpha(0.05);
-    c.pressed = hex("#16191f").unwrap().alpha(0.08);
-    c.bg_accent = hex("#c62f24").unwrap();
-    c.text_accent = hex("#c62f24").unwrap();
-    c.icon_accent = hex("#c62f24").unwrap();
-    k.radius = Radius {
-        xs: 4.0,
-        sm: 6.0,
-        md: 8.0,
-        lg: 12.0,
-        xl: 16.0,
+    c.page = t.bg;
+    c.bg_base = t.bg;
+    c.bg_deep = t.bg_bottom;
+    c.layer_01 = t.panel;
+    c.layer_02 = t.panel2;
+    c.layer_03 = t.panel3;
+    c.layer_04 = t.panel3.mix(t.border_strong, 0.5);
+    c.surface_base = t.panel;
+    c.surface_weak = t.panel2;
+    c.surface_raised = t.panel;
+    c.surface_raised_base = t.panel;
+    c.surface_raised_hover = t.panel2;
+    c.surface_disabled = t.panel2;
+    c.bg_button_neutral = t.panel2;
+    c.text_base = t.text;
+    c.text_strong = t.text;
+    c.text_muted = t.text2;
+    c.text_weak = t.text2;
+    c.text_faint = t.text3;
+    c.icon_base = t.text;
+    c.icon_muted = t.text2;
+    c.icon_faint = t.text3;
+    c.border_base = t.border;
+    c.border_weak = t.border_weak;
+    c.border_strong = t.border_strong;
+    c.border_focus = t.accent;
+    c.hover = t.hover;
+    c.pressed = t.hover_strong;
+    c.bg_accent = t.accent;
+    c.text_accent = t.accent_text;
+    c.icon_accent = t.accent_text;
+    c.submit_fg = t.panel;
+    c.submit_icon = t.panel;
+    c.text_inverse = t.panel;
+    c.text_contrast = t.panel;
+    c.icon_inverse = t.panel;
+    c.icon_contrast = t.panel;
+    c.bg_inverse = t.text;
+    c.bg_contrast = t.text;
+    c.submit_hover = t.bg.alpha(0.12);
+    c.submit_highlight = Color::WHITE.alpha(0.20);
+    c.contrast_hover = t.bg.alpha(0.10);
+    c.contrast_pressed = t.bg.alpha(0.20);
+    c.scrim = t.scrim.alpha(0.42);
+    c.surface_hover = t.hover;
+    c.std_border = t.border_strong;
+    c.std_icon = t.text2;
+    c.std_icon_invert = t.panel;
+    c.std_icon_strong = t.text;
+    c.std_text = t.text;
+    c.border_muted = t.line_soft;
+    c.border_hover = t.border_strong;
+    c.border_active = t.accent;
+    c.border_disabled = t.border;
+    let state = |fg: Color, bg_a: f32, border: Color, icon: Color| rune_kit::StateColors {
+        bg: fg.alpha(bg_a),
+        fg,
+        border,
+        icon,
+    };
+    c.success = state(t.ok_text, 0.12, t.ok_line, t.ok);
+    c.warning = state(t.warn_text, 0.14, t.warn_line, t.warn);
+    c.danger = state(t.danger_text, 0.10, t.danger_line, t.danger);
+    c.info = state(t.info_text, 0.10, t.info_line, t.info);
+    c.knob = t.switch_knob;
+    c.knob_on = t.switch_knob;
+    k.radius = if t.wuli {
+        Radius {
+            xs: 6.0,
+            sm: 11.0,
+            md: 14.0,
+            lg: 16.0,
+            xl: 22.0,
+        }
+    } else {
+        Radius {
+            xs: 4.0,
+            sm: 6.0,
+            md: 8.0,
+            lg: 12.0,
+            xl: 16.0,
+        }
     };
     // 分段控件对齐原版 .seg：浅灰轨道 + 白底浮起选中块 + 主色文字
     k.metrics.segmented = Some(rune_kit::SegmentedMetrics {
         height: 32.0,
         padding_x: 10.0,
-        radius: 8.0,
+        radius: if t.wuli { 11.0 } else { 8.0 },
         inset: 3.0,
         gap: 3.0,
     });
     k.metrics.segmented_look = Some(rune_kit::SegmentedLook {
-        track_fill: hex("#eff0f3").unwrap(),
+        track_fill: t.track,
         track_border_width: 1.0,
-        track_border_color: hex("#e2e5eb").unwrap(),
-        indicator_fill: hex("#ffffff").unwrap(),
+        track_border_color: t.border,
+        indicator_fill: t.seg_active,
         indicator_border_width: 0.0,
-        indicator_border_color: hex("#e2e5eb").unwrap(),
+        indicator_border_color: t.border,
         indicator_elevated: true,
-        hover_fill: hex("#161b25").unwrap().alpha(0.05),
-        active_ink: hex("#ac261c").unwrap(),
-        inactive_ink: hex("#6d7583").unwrap(),
+        hover_fill: t.hover,
+        active_ink: t.accent_text,
+        inactive_ink: t.text3,
         flat: false,
     });
     k
 }
+
+/// 旧视图函数取色用的薄封装：每个函数读一次全局当前令牌。
+#[allow(dead_code)]
+pub mod tok {
+    use super::{cur, Color};
+    pub fn accent() -> Color {
+        cur().accent
+    }
+    pub fn accent_text() -> Color {
+        cur().accent_text
+    }
+    pub fn accent_deep() -> Color {
+        cur().accent_deep
+    }
+    pub fn accent_bright() -> Color {
+        cur().accent_bright
+    }
+    pub fn accent_soft() -> Color {
+        cur().accent_soft
+    }
+    pub fn accent_line() -> Color {
+        cur().accent_line
+    }
+    pub fn text() -> Color {
+        cur().text
+    }
+    pub fn text2() -> Color {
+        cur().text2
+    }
+    pub fn text3() -> Color {
+        cur().text3
+    }
+    pub fn bg() -> Color {
+        cur().bg
+    }
+    pub fn bg_top() -> Color {
+        cur().bg_top
+    }
+    pub fn bg_bottom() -> Color {
+        cur().bg_bottom
+    }
+    pub fn panel() -> Color {
+        cur().panel
+    }
+    pub fn panel2() -> Color {
+        cur().panel2
+    }
+    pub fn panel3() -> Color {
+        cur().panel3
+    }
+    pub fn border() -> Color {
+        cur().border
+    }
+    pub fn border_strong() -> Color {
+        cur().border_strong
+    }
+    pub fn border_weak() -> Color {
+        cur().border_weak
+    }
+    pub fn line_soft() -> Color {
+        cur().line_soft
+    }
+    pub fn ok() -> Color {
+        cur().ok
+    }
+    pub fn ok_text() -> Color {
+        cur().ok_text
+    }
+    pub fn warn() -> Color {
+        cur().warn
+    }
+    pub fn warn_text() -> Color {
+        cur().warn_text
+    }
+    pub fn info() -> Color {
+        cur().info
+    }
+    pub fn info_text() -> Color {
+        cur().info_text
+    }
+    pub fn danger() -> Color {
+        cur().danger
+    }
+    pub fn danger_text() -> Color {
+        cur().danger_text
+    }
+    pub fn shadow() -> Color {
+        cur().shadow
+    }
+    pub fn scrim() -> Color {
+        cur().scrim
+    }
+    pub fn track() -> Color {
+        cur().track
+    }
+    pub fn hover() -> Color {
+        cur().hover
+    }
+    pub fn hover_strong() -> Color {
+        cur().hover_strong
+    }
+    pub fn fill() -> Color {
+        cur().fill
+    }
+    pub fn fill_soft() -> Color {
+        cur().fill_soft
+    }
+    pub fn tip_bg() -> Color {
+        cur().tip_bg
+    }
+    pub fn tip_text() -> Color {
+        cur().tip_text
+    }
+    pub fn white() -> Color {
+        Color::WHITE
+    }
+}
+
+/// 封面填充：0 裁切填满（`cover`），1 完整显示（`Fit`）
+pub fn cover_fit(mode: usize) -> rune::SurfaceFit {
+    if mode == 1 {
+        rune::SurfaceFit::Fit
+    } else {
+        rune::SurfaceFit::Fill
+    }
+}
+
+/// 当前令牌快照。
+pub fn cur() -> Tokens {
+    cell().read().map(|g| *g).unwrap_or_else(|_| tokens(&Appearance::default()))
+}
+
+// ---------------------------------------------------------------------------
+// 切页动效（对应 `page-motion.css` 的五套起点 + 时长 / 缓动）
+// ---------------------------------------------------------------------------
+
+/// 返回 `(插入效果, 进入曲线)`；方向 `dir`：+1 向右（导航往右切），-1 向左。
+pub fn page_motion(app: &Appearance, dir: f32) -> (rune::Transition, rune::Anim) {
+    use rune::{Anim, Curve, Easing, Edge, Effect, Reveal, SpringPair, Transition, Vec2};
+    if app.motion_ms == 0 {
+        return (Transition::identity(), Anim::INSTANT);
+    }
+    let secs = app.motion_ms() as f32 / 1000.0;
+    let (x1, y1, x2, y2) = app.ease.cubic();
+    let anim = Anim::new(Curve::tween(secs, Easing::cubic(x1, y1, x2, y2)));
+    let insertion = match app.motion {
+        MotionEffect::Parallax => Effect {
+            opacity: 0.35,
+            offset: Vec2::new(dir * 44.0, 0.0),
+            ..Effect::IDENTITY
+        },
+        MotionEffect::Rise => Effect {
+            opacity: 0.0,
+            offset: Vec2::new(0.0, 12.0),
+            ..Effect::IDENTITY
+        },
+        MotionEffect::Scale => Effect {
+            opacity: 0.0,
+            scale: 0.982,
+            ..Effect::IDENTITY
+        },
+        MotionEffect::Blur => Effect {
+            opacity: 0.0,
+            blur: 4.0,
+            ..Effect::IDENTITY
+        },
+        MotionEffect::Wipe => Effect {
+            reveal: Some(Reveal {
+                edge: Edge::Leading,
+                feather: 4.0,
+            }),
+            ..Effect::IDENTITY
+        },
+    };
+    let t = Transition {
+        insertion,
+        removal: Effect::IDENTITY,
+        pop_layout: true,
+        springs: SpringPair::NONE,
+    };
+    (t, anim)
+}
+
 /// 对齐原版 `formatBytes`：>=100 取整，否则一位小数（单位 B/KB/MB/GB/TB）
 pub fn fmt_size(bytes: u64) -> String {
     if bytes == 0 {
@@ -96,7 +978,7 @@ pub fn chip(label: &str, k: &Kit) -> El {
         .px(7.0)
         .py(2.0)
         .radius(5.0)
-        .fill(hex("#c62f24").unwrap().alpha(0.09))
+        .fill(tok::accent_soft())
         .child(
             text(label.to_owned())
                 .font(k.ty.caption())
@@ -125,10 +1007,10 @@ pub fn version_tag(k: &Kit) -> El {
         .px(4.0)
         .radius(4.0)
         .border(1.0, c.border_base)
-        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .fill(tok::fill_soft())
         .center()
         .child(
-            text("v0.0.1")
+            text(format!("v{VERSION}"))
                 .font(TextStyle::new(9.5, 500.0))
                 .color(c.text_faint),
         )
@@ -156,27 +1038,13 @@ pub fn button(
     small: bool,
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
+    let t = cur();
     let c = &k.c;
     let h = if small { 28.0 } else { 34.0 };
     let (fill, border, fg, hover) = match kind {
-        BtnKind::Primary => (
-            hex("#c62f24").unwrap(),
-            hex("#a5251c").unwrap(),
-            Color::WHITE,
-            hex("#a5251c").unwrap(),
-        ),
-        BtnKind::Ghost => (
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            c.text_muted,
-            hex("#16191f").unwrap().alpha(0.05),
-        ),
-        BtnKind::Normal => (
-            hex("#f7f8fa").unwrap(),
-            c.border_base,
-            c.text_base,
-            hex("#ebedf2").unwrap(),
-        ),
+        BtnKind::Primary => (t.accent, t.accent_deep, Color::WHITE, t.accent_deep),
+        BtnKind::Ghost => (Color::TRANSPARENT, Color::TRANSPARENT, c.text_muted, t.hover),
+        BtnKind::Normal => (t.panel2, c.border_base, c.text_base, t.panel3),
     };
     let mut b = row()
         .h(h)
@@ -190,17 +1058,18 @@ pub fn button(
         .label(label.to_owned())
         .on_press(press);
     if kind == BtnKind::Primary {
-        // 原版 .btn-primary：上亮下暗的砖红渐变 + 主色投影
-        b = b
-            .gradient(hex("#db4433").unwrap(), hex("#c62f24").unwrap())
-            .box_shadow(rune::Shadow {
+        // 原版 .btn-primary：上亮下暗的主色渐变 + 主色投影（雾璃是扁平按钮，不投影）
+        b = b.gradient(t.accent_bright, t.accent);
+        if !t.wuli {
+            b = b.box_shadow(rune::Shadow {
                 x: 0.0,
                 y: 6.0,
                 blur: 16.0,
                 spread: 0.0,
-                color: hex("#c62f24").unwrap().alpha(0.22),
+                color: t.accent.alpha(0.22),
                 inset: false,
             });
+        }
     } else {
         b = b.fill(fill);
     }
@@ -230,7 +1099,7 @@ pub fn icon_button(
         .size(26.0, 26.0)
         .radius(6.0)
         .center()
-        .hover_fill(hex("#16191f").unwrap().alpha(0.06))
+        .hover_fill(tok::hover_strong())
         .cursor(rune::Cursor::Pointer)
         .label(label.to_owned())
         .on_press(press)

@@ -5,7 +5,8 @@ use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, i
 use rune_kit::{Kit, Slider, TextInput};
 
 use crate::icons::{
-    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, DOWNLOAD, EXTERNAL, FILE, FOLDER, IMAGE, LAYERS, PACKAGE,
+    ALERT, AUDIO, CHECK, COPY, CROSSHAIR, DOWNLOAD, EXTERNAL, FILE, FOLDER, IMAGE, INFO, LAYERS,
+    PACKAGE,
     PENCIL, PLUS, REFRESH, SEARCH, SPRAY, STEAMID, TRASH, USER, VPK, WRENCH, X,
 };
 use super::library::toggle_switch;
@@ -82,7 +83,7 @@ fn tab_bar(s: &App, k: &Kit) -> El {
         .px(3.0)
         .py(3.0)
         .radius(10.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(crate::theme::tok::text().alpha(0.045))
         .border(1.0, c.border_base)
         .flex_wrap()
         .mb(14.0);
@@ -95,16 +96,16 @@ fn tab_bar(s: &App, k: &Kit) -> El {
                 .gap(6.0)
                 .center_y()
                 .radius(7.0)
-                .fill(if active { hex("#ffffff").unwrap() } else { Color::TRANSPARENT })
+                .fill(if active { crate::theme::tok::panel() } else { Color::TRANSPARENT })
                 .border(1.0, if active { c.border_base } else { Color::TRANSPARENT })
                 .cursor(rune::Cursor::Pointer)
                 .label(t.hint.to_owned())
                 .on_press(move |s: &mut App, _tx: &mut Tx| s.enter_tool_tab(i))
-                .child(icon(t.icon, 14.0).color(if active { hex("#ac261c").unwrap() } else { c.text_faint }))
+                .child(icon(t.icon, 14.0).color(if active { crate::theme::tok::accent_text() } else { c.text_faint }))
                 .child(
                     text(t.label.to_owned())
                         .font(TextStyle::new(12.0, 500.0))
-                        .color(if active { hex("#ac261c").unwrap() } else { c.text_faint }),
+                        .color(if active { crate::theme::tok::accent_text() } else { c.text_faint }),
                 ),
         );
     }
@@ -136,7 +137,7 @@ fn mini_btn(k: &Kit, ic: &'static Icon, label: &str) -> El {
         .center()
         .fill(Color::TRANSPARENT)
         .border(1.0, c.border_base)
-        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+        .hover_fill(crate::theme::tok::text().alpha(0.05))
         .cursor(rune::Cursor::Pointer)
         .label(label.to_owned())
         .child(icon(ic, 13.0).color(c.text_faint))
@@ -223,7 +224,7 @@ fn steamid_pane(s: &App, k: &Kit) -> El {
                 .gap(8.0)
                 .px(8.0)
                 .radius(7.0)
-                .hover_fill(hex("#16191f").unwrap().alpha(0.035))
+                .hover_fill(crate::theme::tok::text().alpha(0.035))
                 .child(
                     text(label.to_owned())
                         .font(TextStyle::new(11.5, 400.0))
@@ -256,17 +257,17 @@ fn steamid_pane(s: &App, k: &Kit) -> El {
             .px(11.0)
             .py(9.0)
             .radius(8.0)
-            .fill(hex("#c4392c").unwrap().alpha(0.07))
-            .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+            .fill(crate::theme::tok::danger().alpha(0.07))
+            .border(1.0, crate::theme::tok::danger().alpha(0.28))
             .child(
                 row()
                     .center_y()
                     .gap(6.0)
-                    .child(icon(&ALERT, 13.0).color(hex("#ac261c").unwrap()))
+                    .child(icon(&ALERT, 13.0).color(crate::theme::tok::accent_text()))
                     .child(
                         text(res.error.clone().unwrap_or_default())
                             .font(TextStyle::new(11.5, 500.0))
-                            .color(hex("#ac261c").unwrap()),
+                            .color(crate::theme::tok::accent_text()),
                     ),
             );
         if let Some(hint) = &res.hint {
@@ -331,7 +332,7 @@ fn xh_num(
         .w(74.0)
         .center_y()
         .radius(6.0)
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border(1.0, c.border_base)
         .child(
             row()
@@ -385,7 +386,7 @@ fn xh_card(k: &Kit, head: El) -> El {
         .pb(16.0)
         .gap(12.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(head)
 }
@@ -468,7 +469,7 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
                     if active {
                         Color::WHITE
                     } else {
-                        hex("#ffffff").unwrap().alpha(0.35)
+                        crate::theme::tok::panel().alpha(0.35)
                     },
                 )
                 .cursor(rune::Cursor::Pointer)
@@ -513,9 +514,9 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
                 .px(11.0)
                 .py(6.0)
                 .radius(7.0)
-                .fill(hex("#f7f8fa").unwrap())
+                .fill(crate::theme::tok::panel2())
                 .border(1.0, c.border_base)
-                .hover_border(hex("#c62f24").unwrap())
+                .hover_border(crate::theme::tok::accent())
                 .cursor(rune::Cursor::Pointer)
                 .label(note.to_owned())
                 .on_press(move |s: &mut App, _tx: &mut Tx| s.xh = st)
@@ -658,7 +659,7 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
                         .px(3.0)
                         .py(3.0)
                         .radius(6.0)
-                        .fill(hex("#f7f8fa").unwrap())
+                        .fill(crate::theme::tok::panel2())
                         .border(1.0, c.border_base)
                         .child(row().w_full().h_full().radius(4.0).fill(rgb)),
                 ),
@@ -772,7 +773,7 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
             .px(14.0)
             .py(12.0)
             .radius(8.0)
-            .fill(hex("#f7f8fa").unwrap())
+            .fill(crate::theme::tok::panel2())
             .border(1.0, c.border_base)
             .child(
                 text(txt)
@@ -832,90 +833,646 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
 // 游戏路径（简版：列出游戏目录里的官方 VPK / 关键路径）
 // ---------------------------------------------------------------------------
 
+fn vn_seg_btn(
+    k: &Kit,
+    label: &str,
+    active: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    row()
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if active {
+            crate::theme::tok::panel()
+        } else {
+            Color::TRANSPARENT
+        })
+        .box_shadow(if active {
+            rune::Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: crate::theme::tok::shadow().alpha(0.08),
+                inset: false,
+            }
+        } else {
+            rune::Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: Color::TRANSPARENT,
+                inset: false,
+            }
+        })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
+                .color(if active { c.text_base } else { c.text_faint }),
+        )
+}
+
+fn vn_seg(k: &Kit, children: Vec<El>) -> El {
+    let c = &k.c;
+    row()
+        .gap(0.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(8.0)
+        .fill(crate::theme::tok::panel2())
+        .border(1.0, c.border_base)
+        .children(children)
+}
+
+fn vn_stat(k: &Kit, num: &str, label: &str, tail: &str, warn: bool) -> El {
+    let c = &k.c;
+    let mut b = row()
+        .gap(4.0)
+        .px(9.0)
+        .py(4.0)
+        .radius(7.0)
+        .border(
+            1.0,
+            if warn {
+                crate::theme::tok::warn_text().alpha(0.30)
+            } else {
+                c.border_base
+            },
+        )
+        .fill(if warn {
+            crate::theme::tok::warn_text().alpha(0.08)
+        } else {
+            crate::theme::tok::panel2()
+        })
+        .child(
+            text(num.to_owned())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(if warn {
+                    crate::theme::tok::warn_text()
+                } else {
+                    c.text_base
+                }),
+        )
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(if warn {
+                    crate::theme::tok::warn_text()
+                } else {
+                    c.text_faint
+                }),
+        );
+    if !tail.is_empty() {
+        b = b.child(
+            text(tail.to_owned())
+                .font(TextStyle::new(10.0, 400.0))
+                .color(c.text_faint),
+        );
+    }
+    b
+}
+
+fn rel_game_path(game_dir: &str, p: &str) -> String {
+    let low = p.to_lowercase();
+    let gd = game_dir.trim_end_matches(['\\', '/']).to_lowercase();
+    let rest = if !gd.is_empty() && low.starts_with(&gd) {
+        &p[gd.len()..]
+    } else {
+        p
+    };
+    rest.trim_start_matches(['\\', '/']).replace('/', "\\")
+}
+
 fn vanilla_pane(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let Some(dir) = s.settings.game_dir() else {
-        return row().w_full().child(
-            panel(k, "游戏路径").child(
-                text("还没有定位到游戏目录，请先在「设置 → 游戏目录」里指定")
-                    .font(TextStyle::new(12.0, 400.0))
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text("游戏路径".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(6.0)
+                .child(icon(&INFO, 13.0).color(c.text_faint))
+                .child(
+                    text("说明".to_owned())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(c.text_faint),
+                ),
+        );
+    let mut card = col()
+        .key("vn-card")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head);
+
+    if let Some(err) = &s.vn_error {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(err.clone())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(crate::theme::tok::accent_text())
+                            .wrap(),
+                    ),
+                ),
+        );
+        return card;
+    }
+    let Some(idx) = &s.vn else {
+        return card.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(
+                    text("正在整理官方路径索引…".to_owned())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    };
+
+    // 统计
+    let stats = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .child(vn_stat(k, &fmt_num(idx.count), "条路径", "", false))
+        .child(vn_stat(
+            k,
+            &fmt_num(idx.multi_paths),
+            "条相互覆盖",
+            "",
+            idx.multi_paths > 0,
+        ))
+        .child(vn_stat(
+            k,
+            &fmt_num(idx.vpk_sources),
+            "个 VPK 来源",
+            &format!("（涉及 {} 条路径）", fmt_num(idx.vpk_paths)),
+            false,
+        ))
+        .child(vn_stat(
+            k,
+            &fmt_num(idx.loose_sources),
+            "个散装来源",
+            &format!("（涉及 {} 条路径）", fmt_num(idx.loose_paths)),
+            false,
+        ));
+
+    // 过滤条
+    let search = TextInput::new(&s.vn_kw)
+        .placeholder("按路径关键字过滤，例如 sound/weapons/katana")
+        .leading_icon(&SEARCH)
+        .width(Some(420.0))
+        .clear_button()
+        .on_edit(|s: &mut App| &mut s.vn_kw)
+        .on_change(|s: &mut App, _tx: &mut Tx| s.vn_page = 0)
+        .build(k)
+        .key("vn-search");
+
+    let mut cov_seg = Vec::new();
+    for (i, label) in ["全部", "相互覆盖", "单一来源"].iter().enumerate() {
+        cov_seg.push(vn_seg_btn(k, label, s.vn_overlap == i, move |s: &mut App, _tx: &mut Tx| {
+            s.vn_overlap = i;
+            s.vn_page = 0;
+        }));
+    }
+    let mut kind_seg = Vec::new();
+    for (i, label) in ["全部", "生效为 VPK", "生效为散装"].iter().enumerate() {
+        kind_seg.push(vn_seg_btn(k, label, s.vn_kind == i, move |s: &mut App, _tx: &mut Tx| {
+            s.vn_kind = i;
+            s.vn_page = 0;
+        }));
+    }
+    let mut order_seg = Vec::new();
+    for (i, label) in ["路径 A–Z", "来源数优先"].iter().enumerate() {
+        order_seg.push(vn_seg_btn(k, label, s.vn_order == i, move |s: &mut App, _tx: &mut Tx| {
+            s.vn_order = i;
+            s.vn_page = 0;
+        }));
+    }
+    let bar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(search)
+        .child(vn_seg(k, cov_seg))
+        .child(vn_seg(k, kind_seg))
+        .child(vn_seg(k, order_seg));
+
+    // 过滤 + 排序
+    let kw = s.vn_kw.text.trim().to_lowercase();
+    let mut matched: Vec<&crate::vanilla::Entry> = idx
+        .entries
+        .iter()
+        .filter(|e| {
+            if !kw.is_empty() && !e.path.contains(&kw) {
+                return false;
+            }
+            let multi = e.sources.len() > 1;
+            match s.vn_overlap {
+                1 if !multi => return false,
+                2 if multi => return false,
+                _ => {}
+            }
+            let eff = e.sources.first().map(|x| x.kind).unwrap_or("");
+            match s.vn_kind {
+                1 if eff != "vpk" => return false,
+                2 if eff != "loose" => return false,
+                _ => {}
+            }
+            true
+        })
+        .collect();
+    if s.vn_order == 1 {
+        matched.sort_by(|a, b| {
+            b.sources
+                .len()
+                .cmp(&a.sources.len())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+
+    const PAGE: usize = 50;
+    let total = matched.len();
+    let page_count = ((total + PAGE - 1) / PAGE).max(1);
+    let page = s.vn_page.min(page_count - 1);
+    let from = page * PAGE;
+    let to = (from + PAGE).min(total);
+
+    // 列表
+    let head_row = row()
+        .w_full()
+        .gap(18.0)
+        .px(6.0)
+        .pt(8.0)
+        .pb(7.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            row().w(0.0).grow(1.0).min_w(0.0).child(
+                text("路径".to_owned())
+                    .font(TextStyle::new(10.5, 500.0).tracking(0.4))
+                    .color(c.text_faint),
+            ),
+        )
+        .child(
+            row().w(0.0).grow(1.2).min_w(0.0).child(
+                text("来源（按优先级从高到低）".to_owned())
+                    .font(TextStyle::new(10.5, 500.0).tracking(0.4))
                     .color(c.text_faint),
             ),
         );
-    };
-    let root = std::path::Path::new(&dir);
-    let mut rows: Vec<El> = Vec::new();
-    let mut total = 0u64;
-    let mut count = 0usize;
-    let mut entries: Vec<(String, u64, String)> = Vec::new();
-    for sub in ["", "left4dead2", "update", "left4dead2_dlc1", "left4dead2_dlc2", "left4dead2_dlc3"] {
-        let d = if sub.is_empty() { root.to_path_buf() } else { root.join(sub) };
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.to_lowercase().ends_with(".vpk") {
-                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-                let rel = if sub.is_empty() { name } else { format!("{sub}/{name}") };
-                entries.push((rel, size, sub.to_owned()));
-                total += size;
-                count += 1;
-            }
-        }
-    }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, size, _) in entries {
+
+    let mut rows: Vec<El> = vec![head_row];
+    if total == 0 {
         rows.push(
-            row()
+            col()
                 .w_full()
-                .h(32.0)
-                .center_y()
-                .gap(10.0)
-                .px(8.0)
-                .radius(6.0)
-                .hover_fill(hex("#16191f").unwrap().alpha(0.035))
-                .child(icon(&VPK, 14.0).color(c.text_faint))
+                .py(30.0)
+                .center()
+                .gap(6.0)
+                .child(icon(&INFO, 17.0).color(c.text_faint))
                 .child(
-                    text(rel)
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(c.text_base)
-                        .truncate(),
+                    text("没有符合条件的路径".to_owned())
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(c.text_muted),
                 )
-                .child(row().w(0.0).grow(1.0))
                 .child(
-                    text(fmt_size(size))
+                    text("换个关键字，或把筛选切回「全部」。".to_owned())
                         .font(TextStyle::new(11.0, 400.0))
                         .color(c.text_faint),
                 ),
         );
     }
-    let mut card = panel(k, "游戏路径")
+    for e in matched.iter().skip(from).take(PAGE) {
+        let multi = e.sources.len() > 1;
+        let mut left = col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(5.0)
+            .child(
+                text(e.path.clone())
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_base)
+                    .wrap(),
+            );
+        if multi {
+            left = left.child(
+                row()
+                    .center_y()
+                    .gap(4.0)
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(5.0)
+                    .fill(crate::theme::tok::warn_text().alpha(0.10))
+                    .border(1.0, crate::theme::tok::warn_text().alpha(0.30))
+                    .child(icon(&LAYERS, 11.0).color(crate::theme::tok::warn_text()))
+                    .child(
+                        text(format!("{} 处来源 · 相互覆盖", e.sources.len()))
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(crate::theme::tok::warn_text()),
+                    ),
+            );
+        }
+        let mut sources_col = col().w(0.0).grow(1.2).min_w(0.0).gap(5.0);
+        for src in &e.sources {
+            let is_vpk = src.kind == "vpk";
+            let mut meta = row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    row()
+                        .h(17.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(if is_vpk {
+                            crate::theme::tok::info_text().alpha(0.08)
+                        } else {
+                            crate::theme::tok::panel()
+                        })
+                        .border(
+                            1.0,
+                            if is_vpk {
+                                crate::theme::tok::info_text().alpha(0.28)
+                            } else {
+                                c.border_strong
+                            },
+                        )
+                        .child(
+                            text(if is_vpk { "VPK" } else { "散装" }.to_owned())
+                                .font(TextStyle::new(10.0, 600.0).tracking(0.3))
+                                .color(if is_vpk {
+                                    crate::theme::tok::info_text()
+                                } else {
+                                    c.text_muted
+                                }),
+                        ),
+                );
+            if src.effective {
+                meta = meta.child(
+                    row()
+                        .h(17.0)
+                        .px(6.0)
+                        .gap(2.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(crate::theme::tok::ok().alpha(0.08))
+                        .border(1.0, crate::theme::tok::ok().alpha(0.28))
+                        .child(icon(&CHECK, 11.0).color(crate::theme::tok::ok_text()))
+                        .child(
+                            text("生效中".to_owned())
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(crate::theme::tok::ok_text()),
+                        ),
+                );
+            } else {
+                meta = meta.child(
+                    row()
+                        .h(17.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .border(1.0, c.border_strong)
+                        .child(
+                            text("被覆盖".to_owned())
+                                .font(TextStyle::new(10.0, 400.0))
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+            meta = meta.child(
+                row().w(0.0).grow(1.0).min_w(0.0).child(
+                    text(src.label.clone())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+            );
+
+            let sp = src.path.clone();
+            let ep = e.path.clone();
+            let vpk_path = sp.clone();
+            let loose_path = sp.clone();
+            let acts = row()
+                .center_y()
+                .gap(3.0)
+                .child(
+                    row()
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover_fill(crate::theme::tok::text().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("复制来源路径")
+                        .on_press(move |_s: &mut App, tx: &mut Tx| tx.copy(sp.clone()))
+                        .child(icon(&COPY, 12.0).color(c.text_faint)),
+                )
+                .child(if is_vpk {
+                    row()
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover_fill(crate::theme::tok::text().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("在 VPK 工具里打开这个 VPK，并定位到这个文件")
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.open_vpk_path(&vpk_path);
+                            preview_vpk_entry(s, &ep);
+                        })
+                        .child(icon(&PACKAGE, 12.0).color(c.text_faint))
+                } else {
+                    row()
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover_fill(crate::theme::tok::text().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("在资源管理器中定位")
+                        .on_press(move |_s: &mut App, tx: &mut Tx| {
+                            let dir = std::path::Path::new(&loose_path)
+                                .parent()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| loose_path.clone());
+                            let _ = tx.open_path(dir);
+                        })
+                        .child(icon(&FOLDER, 12.0).color(c.text_faint))
+                });
+
+            let src_box = col()
+                .w_full()
+                .gap(3.0)
+                .px(7.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(if src.effective {
+                    crate::theme::tok::ok().alpha(0.05)
+                } else {
+                    crate::theme::tok::panel2()
+                })
+                .border(
+                    1.0,
+                    if src.effective {
+                        crate::theme::tok::ok().alpha(0.28)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .opacity(if src.effective { 1.0 } else { 0.78 })
+                .child(meta)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(rel_game_path(&idx.game_dir, &src.path))
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(if src.effective {
+                                        c.text_muted
+                                    } else {
+                                        c.text_faint
+                                    })
+                                    .truncate(),
+                            ),
+                        )
+                        .child(acts),
+                );
+            sources_col = sources_col.child(src_box);
+        }
+        rows.push(
+            row()
+                .w_full()
+                .gap(18.0)
+                .px(6.0)
+                .py(9.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::text().alpha(0.045))
+                .fill(if multi {
+                    crate::theme::tok::warn_text().alpha(0.03)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if multi {
+                    crate::theme::tok::warn_text().alpha(0.08)
+                } else {
+                    crate::theme::tok::text().alpha(0.04)
+                })
+                .child(left)
+                .child(sources_col),
+        );
+    }
+
+    let list_scroll = col()
+        .key("vn-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .children(rows);
+
+    let range_text = if total == 0 {
+        "没有匹配的路径".to_owned()
+    } else {
+        format!("第 {}–{} 条 · 共命中 {} 条", from + 1, to, fmt_num(total))
+    };
+    let page_btn = |label: &str, enabled: bool, delta: i32| -> El {
+        let mut b = row()
+            .h(27.0)
+            .px(11.0)
+            .center_y()
+            .radius(7.0)
+            .fill(crate::theme::tok::panel2())
+            .border(1.0, c.border_base)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_muted),
+            );
+        if enabled {
+            b = b
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    let cur = s.vn_page as i32 + delta;
+                    s.vn_page = cur.max(0) as usize;
+                });
+        }
+        b
+    };
+    let footer = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .pt(9.0)
+        .mt(2.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
         .child(
-            text(dir)
-                .font(TextStyle::new(11.5, 500.0))
-                .color(c.text_muted)
-                .truncate(),
+            text(range_text)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint),
         )
         .child(
-            text(format!("找到 {count} 个官方 VPK · 合计 {}", fmt_size(total)))
-                .font(TextStyle::new(11.5, 400.0))
-                .color(c.text_faint),
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(page_btn("上一页", page > 0, -1))
+                .child(
+                    text(format!("{} / {}", page + 1, page_count))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                )
+                .child(page_btn("下一页", page + 1 < page_count, 1)),
         );
-    if rows.is_empty() {
-        card = card.child(
-            text("游戏目录里没有找到 .vpk 文件")
-                .font(TextStyle::new(12.0, 400.0))
-                .color(c.text_faint),
-        );
-    } else {
-        card = card.child(col().w_full().gap(1.0).children(rows));
-    }
-    card = card.child(
-        text("说明：完整版会解析五份 pak01_dir.vpk 与散装资源索引，按搜索顺序列出每条路径的全部来源与生效项。")
-            .font(TextStyle::new(10.5, 400.0))
-            .color(c.text_faint)
-            .wrap(),
-    );
-    row().w_full().child(card)
+
+    card.child(stats)
+        .child(bar)
+        .child(list_scroll)
+        .child(footer)
 }
 
 /// 原版卡片头部的幽灵小按钮（打开 / 关闭 / 解包 / 封包 / 导出 / 清空）
@@ -926,9 +1483,9 @@ fn card_ghost(
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
     let fg = if disabled {
-        hex("#6d7583").unwrap()
+        crate::theme::tok::text3()
     } else {
-        hex("#4f5765").unwrap()
+        crate::theme::tok::text2()
     };
     let mut b = row()
         .h(28.0)
@@ -948,7 +1505,7 @@ fn card_ghost(
     } else {
         b = b
             .cursor(rune::Cursor::Pointer)
-            .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+            .hover_fill(crate::theme::tok::text().alpha(0.05))
             .on_press(press);
     }
     b
@@ -1035,13 +1592,13 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(err.clone())
                         .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#ac261c").unwrap())
+                        .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
         );
@@ -1057,13 +1614,13 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#2f9e57").unwrap().alpha(0.09))
-                .border(1.0, hex("#2f9e57").unwrap().alpha(0.28))
-                .child(icon(&CHECK, 14.0).color(hex("#1d7a41").unwrap()))
+                .fill(crate::theme::tok::ok().alpha(0.09))
+                .border(1.0, crate::theme::tok::ok().alpha(0.28))
+                .child(icon(&CHECK, 14.0).color(crate::theme::tok::ok_text()))
                 .child(
                     text(msg.clone())
                         .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#1d7a41").unwrap())
+                        .color(crate::theme::tok::ok_text())
                         .wrap(),
                 ),
         );
@@ -1076,16 +1633,16 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
                 .min_h(0.0)
                 .center()
                 .gap(7.0)
-                .child(icon(&PACKAGE, 28.0).color(hex("#9aa1ad").unwrap()))
+                .child(icon(&PACKAGE, 28.0).color(crate::theme::tok::text3()))
                 .child(
                     text("选一个 vpk 文件看它的内部结构".to_owned())
                         .font(TextStyle::new(13.0, 600.0))
-                        .color(hex("#4f5765").unwrap()),
+                        .color(crate::theme::tok::text2()),
                 )
                 .child(
                     text("只读目录树，不会解压出文件".to_owned())
                         .font(TextStyle::new(11.5, 400.0))
-                        .color(hex("#6d7583").unwrap()),
+                        .color(crate::theme::tok::text3()),
                 ),
         ),
         Some(v) => {
@@ -1150,11 +1707,11 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
                         .px(8.0)
                         .radius(6.0)
                         .fill(if active {
-                            hex("#c62f24").unwrap().alpha(0.08)
+                            crate::theme::tok::accent().alpha(0.08)
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(hex("#16191f").unwrap().alpha(0.035))
+                        .hover_fill(crate::theme::tok::text().alpha(0.035))
                         .cursor(rune::Cursor::Pointer)
                         .label(path.clone())
                         .on_press(move |s: &mut App, _tx: &mut Tx| preview_vpk_entry(s, &path))
@@ -1222,7 +1779,7 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(left_head)
         .child(left_body);
@@ -1275,16 +1832,16 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
             .min_h(0.0)
             .center()
             .gap(7.0)
-            .child(icon(&FILE, 28.0).color(hex("#9aa1ad").unwrap()))
+            .child(icon(&FILE, 28.0).color(crate::theme::tok::text3()))
             .child(
                 text("左边点一个文件看内容".to_owned())
                     .font(TextStyle::new(13.0, 600.0))
-                    .color(hex("#4f5765").unwrap()),
+                    .color(crate::theme::tok::text2()),
             )
             .child(
                 text("图片、音效、addoninfo.txt、.vtf 都在这里预览".to_owned())
                     .font(TextStyle::new(11.5, 400.0))
-                    .color(hex("#6d7583").unwrap()),
+                    .color(crate::theme::tok::text3()),
             ),
         Some((ppath, ptext)) => {
             let t = ptext.clone();
@@ -1344,7 +1901,7 @@ fn vpk_pane(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(right_head)
         .child(right_body);
@@ -1415,7 +1972,7 @@ fn kv_tile(k: &Kit, label: &str, value: &str) -> El {
         .px(11.0)
         .py(8.0)
         .radius(8.0)
-        .fill(hex("#16191f").unwrap().alpha(0.028))
+        .fill(crate::theme::tok::text().alpha(0.028))
         .border(1.0, c.border_base)
         .child(
             text(label.to_owned())
@@ -1503,13 +2060,13 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(err.clone())
                         .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#ac261c").unwrap())
+                        .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
         );
@@ -1631,13 +2188,13 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
             .px(12.0)
             .py(9.0)
             .radius(9.0)
-            .fill(hex("#d69e2e").unwrap().alpha(0.14))
-            .border(1.0, hex("#c48d26").unwrap().alpha(0.32));
+            .fill(crate::theme::tok::warn().alpha(0.14))
+            .border(1.0, crate::theme::tok::warn().alpha(0.32));
         for w in &v.warnings {
             wbox = wbox.child(
                 text(format!("· {w}"))
                     .font(TextStyle::new(11.5, 400.0))
-                    .color(hex("#96631a").unwrap())
+                    .color(crate::theme::tok::warn_text())
                     .wrap(),
             );
         }
@@ -1683,7 +2240,7 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
                 .gap(10.0)
                 .px(8.0)
                 .radius(6.0)
-                .fill(hex("#16191f").unwrap().alpha(0.028))
+                .fill(crate::theme::tok::text().alpha(0.028))
                 .child(
                     row().w(120.0).child(
                         text((*label).to_owned())
@@ -1746,7 +2303,7 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
                 .gap(10.0)
                 .px(8.0)
                 .radius(6.0)
-                .hover_fill(hex("#16191f").unwrap().alpha(0.028))
+                .hover_fill(crate::theme::tok::text().alpha(0.028))
                 .child(
                     row().w(56.0).child(
                         text(format!("mip {level}"))
@@ -1803,7 +2360,7 @@ fn vtf_pane(s: &App, k: &Kit) -> El {
                     .gap(10.0)
                     .px(8.0)
                     .radius(6.0)
-                    .hover_fill(hex("#16191f").unwrap().alpha(0.028))
+                    .hover_fill(crate::theme::tok::text().alpha(0.028))
                     .child(
                         row().w(96.0).child(
                             text(r.tag_hex())
@@ -1900,24 +2457,24 @@ fn cr_ext_badge(k: &Kit, ext: &str, cat: u8) -> El {
     let c = &k.c;
     let (bg, bd, fg) = match cat {
         0 => (
-            hex("#96631a").unwrap().alpha(0.10),
-            hex("#96631a").unwrap().alpha(0.30),
-            hex("#96631a").unwrap(),
+            crate::theme::tok::warn_text().alpha(0.10),
+            crate::theme::tok::warn_text().alpha(0.30),
+            crate::theme::tok::warn_text(),
         ),
         1 => (
-            hex("#2b6ca6").unwrap().alpha(0.10),
-            hex("#2b6ca6").unwrap().alpha(0.30),
-            hex("#2b6ca6").unwrap(),
+            crate::theme::tok::info_text().alpha(0.10),
+            crate::theme::tok::info_text().alpha(0.30),
+            crate::theme::tok::info_text(),
         ),
         2 => (
-            hex("#1d7a41").unwrap().alpha(0.10),
-            hex("#1d7a41").unwrap().alpha(0.30),
-            hex("#1d7a41").unwrap(),
+            crate::theme::tok::ok_text().alpha(0.10),
+            crate::theme::tok::ok_text().alpha(0.30),
+            crate::theme::tok::ok_text(),
         ),
         _ => (
-            hex("#c62f24").unwrap().alpha(0.08),
-            hex("#c62f24").unwrap().alpha(0.30),
-            hex("#ac261c").unwrap(),
+            crate::theme::tok::accent().alpha(0.08),
+            crate::theme::tok::accent().alpha(0.30),
+            crate::theme::tok::accent_text(),
         ),
     };
     let _ = c;
@@ -1948,7 +2505,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
         .pb(14.0)
         .gap(8.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(
             text("人物资源".to_owned())
@@ -1968,12 +2525,12 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                 .child(
                     col().w(0.0).grow(1.0).min_w(0.0).child(
                         text(err.clone())
                             .font(TextStyle::new(11.5, 500.0))
-                            .color(hex("#ac261c").unwrap())
+                            .color(crate::theme::tok::accent_text())
                             .wrap(),
                     ),
                 )
@@ -1984,7 +2541,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                         .child(
                             text("重试".to_owned())
                                 .font(TextStyle::new(11.5, 600.0))
-                                .color(hex("#ac261c").unwrap()),
+                                .color(crate::theme::tok::accent_text()),
                         ),
                 ),
         );
@@ -2042,14 +2599,14 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                     .center_y()
                     .radius(7.0)
                     .fill(if active {
-                        hex("#c62f24").unwrap().alpha(0.08)
+                        crate::theme::tok::accent().alpha(0.08)
                     } else {
-                        hex("#f7f8fa").unwrap()
+                        crate::theme::tok::panel2()
                     })
                     .border(
                         1.0,
                         if active {
-                            hex("#c62f24").unwrap().alpha(0.30)
+                            crate::theme::tok::accent().alpha(0.30)
                         } else {
                             c.border_base
                         },
@@ -2069,7 +2626,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                             text(ch.name.to_owned())
                                 .font(TextStyle::new(11.5, 600.0))
                                 .color(if active {
-                                    hex("#ac261c").unwrap()
+                                    crate::theme::tok::accent_text()
                                 } else {
                                     c.text_muted
                                 }),
@@ -2079,7 +2636,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                         text(fmt_num(counts[i]))
                             .font(TextStyle::new(10.0, 400.0))
                             .color(if active {
-                                hex("#ac261c").unwrap()
+                                crate::theme::tok::accent_text()
                             } else {
                                 c.text_faint
                             }),
@@ -2132,15 +2689,15 @@ fn characters_pane(s: &App, k: &Kit) -> El {
     let faction_chip = {
         let (bg, bd, fg) = if ch.faction == "幸存者" {
             (
-                hex("#2b6ca6").unwrap().alpha(0.08),
-                hex("#2b6ca6").unwrap().alpha(0.28),
-                hex("#2b6ca6").unwrap(),
+                crate::theme::tok::info_text().alpha(0.08),
+                crate::theme::tok::info_text().alpha(0.28),
+                crate::theme::tok::info_text(),
             )
         } else {
             (
-                hex("#96631a").unwrap().alpha(0.10),
-                hex("#96631a").unwrap().alpha(0.30),
-                hex("#96631a").unwrap(),
+                crate::theme::tok::warn_text().alpha(0.10),
+                crate::theme::tok::warn_text().alpha(0.30),
+                crate::theme::tok::warn_text(),
             )
         };
         row()
@@ -2183,7 +2740,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
         .px(2.0)
         .py(2.0)
         .radius(8.0)
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border(1.0, c.border_base)
         .flex_wrap();
     for (ti, label) in tab_labels.iter().enumerate() {
@@ -2201,7 +2758,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                 .center_y()
                 .radius(6.0)
                 .fill(if active {
-                    hex("#ffffff").unwrap()
+                    crate::theme::tok::panel()
                 } else {
                     Color::TRANSPARENT
                 })
@@ -2211,7 +2768,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                         y: 1.0,
                         blur: 3.0,
                         spread: 0.0,
-                        color: hex("#141821").unwrap().alpha(0.08),
+                        color: crate::theme::tok::shadow().alpha(0.08),
                         inset: false,
                     }
                 } else {
@@ -2280,7 +2837,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
             .px(2.0)
             .py(2.0)
             .radius(8.0)
-            .fill(hex("#f7f8fa").unwrap())
+            .fill(crate::theme::tok::panel2())
             .border(1.0, c.border_base)
             .flex_wrap();
         let cat_total: usize = ext_counts.iter().map(|(_, n)| *n).sum();
@@ -2293,7 +2850,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                 .center_y()
                 .radius(6.0)
                 .fill(if all_active {
-                    hex("#ffffff").unwrap()
+                    crate::theme::tok::panel()
                 } else {
                     Color::TRANSPARENT
                 })
@@ -2326,7 +2883,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                     .center_y()
                     .radius(6.0)
                     .fill(if active {
-                        hex("#ffffff").unwrap()
+                        crate::theme::tok::panel()
                     } else {
                         Color::TRANSPARENT
                     })
@@ -2446,7 +3003,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                     .gap(6.0)
                     .px(6.0)
                     .py(5.0)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], hex("#16191f").unwrap().alpha(0.05))
+                    .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::text().alpha(0.05))
                     .child(cr_ext_badge(k, &ext, gcat))
                     .child(
                         row().w(0.0).grow(1.0).min_w(0.0).child(
@@ -2472,13 +3029,13 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                         .gap(8.0)
                         .px(6.0)
                         .py(6.0)
-                        .border_sides([0.0, 0.0, 1.0, 0.0], hex("#16191f").unwrap().alpha(0.045))
+                        .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::text().alpha(0.045))
                         .fill(if active {
-                            hex("#c62f24").unwrap().alpha(0.08)
+                            crate::theme::tok::accent().alpha(0.08)
                         } else {
                             Color::TRANSPARENT
                         })
-                        .hover_fill(hex("#16191f").unwrap().alpha(0.04))
+                        .hover_fill(crate::theme::tok::text().alpha(0.04))
                         .cursor(rune::Cursor::Pointer)
                         .label(r.path.clone())
                         .on_press(move |s: &mut App, _tx: &mut Tx| s.char_pick = Some(ri))
@@ -2495,12 +3052,12 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                                 .px(5.0)
                                 .py(1.0)
                                 .radius(4.0)
-                                .fill(hex("#2b6ca6").unwrap().alpha(0.08))
-                                .border(1.0, hex("#2b6ca6").unwrap().alpha(0.28))
+                                .fill(crate::theme::tok::info_text().alpha(0.08))
+                                .border(1.0, crate::theme::tok::info_text().alpha(0.28))
                                 .child(
                                     text("VPK".to_owned())
                                         .font(TextStyle::new(9.5, 500.0))
-                                        .color(hex("#2b6ca6").unwrap()),
+                                        .color(crate::theme::tok::info_text()),
                                 ),
                         ),
                 );
@@ -2533,7 +3090,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
             .px(11.0)
             .center_y()
             .radius(7.0)
-            .fill(hex("#f7f8fa").unwrap())
+            .fill(crate::theme::tok::panel2())
             .border(1.0, c.border_base)
             .opacity(if enabled { 1.0 } else { 0.45 })
             .child(
@@ -2590,7 +3147,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
         .pb(12.0)
         .gap(8.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(char_head)
         .child(row().w_full().child(cat_seg));
@@ -2628,7 +3185,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                         .size(24.0, 24.0)
                         .center()
                         .radius(6.0)
-                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .hover_fill(crate::theme::tok::text().alpha(0.05))
                         .cursor(rune::Cursor::Pointer)
                         .label("复制资源路径")
                         .on_press(move |_s: &mut App, tx: &mut Tx| tx.copy(p.clone()))
@@ -2639,7 +3196,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                         .size(24.0, 24.0)
                         .center()
                         .radius(6.0)
-                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .hover_fill(crate::theme::tok::text().alpha(0.05))
                         .cursor(rune::Cursor::Pointer)
                         .label("在 VPK 工具里打开")
                         .on_press(move |s: &mut App, _tx: &mut Tx| {
@@ -2659,7 +3216,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
         .pb(16.0)
         .gap(10.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(prev_head);
 
@@ -2678,7 +3235,7 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                     .px(9.0)
                     .py(7.0)
                     .radius(8.0)
-                    .fill(hex("#f7f8fa").unwrap())
+                    .fill(crate::theme::tok::panel2())
                     .border(1.0, c.border_base)
                     .child(
                         text(r.path.clone())
@@ -2697,12 +3254,12 @@ fn characters_pane(s: &App, k: &Kit) -> El {
                                     .px(5.0)
                                     .py(1.0)
                                     .radius(4.0)
-                                    .fill(hex("#2b6ca6").unwrap().alpha(0.08))
-                                    .border(1.0, hex("#2b6ca6").unwrap().alpha(0.28))
+                                    .fill(crate::theme::tok::info_text().alpha(0.08))
+                                    .border(1.0, crate::theme::tok::info_text().alpha(0.28))
                                     .child(
                                         text("VPK".to_owned())
                                             .font(TextStyle::new(9.5, 500.0))
-                                            .color(hex("#2b6ca6").unwrap()),
+                                            .color(crate::theme::tok::info_text()),
                                     ),
                             )
                             .child(
@@ -2836,14 +3393,14 @@ fn spray_seg_btn(
         .justify_center()
         .radius(6.0)
         .fill(if active {
-            hex("#c62f24").unwrap().alpha(0.08)
+            crate::theme::tok::accent().alpha(0.08)
         } else {
             Color::TRANSPARENT
         })
         .border(
             1.0,
             if active {
-                hex("#c62f24").unwrap().alpha(0.30)
+                crate::theme::tok::accent().alpha(0.30)
             } else {
                 Color::TRANSPARENT
             },
@@ -2854,7 +3411,7 @@ fn spray_seg_btn(
             text(label.to_owned())
                 .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
                 .color(if active {
-                    hex("#ac261c").unwrap()
+                    crate::theme::tok::accent_text()
                 } else {
                     c.text_faint
                 }),
@@ -2870,7 +3427,7 @@ fn spray_seg(k: &Kit, children: Vec<El>) -> El {
         .px(3.0)
         .py(3.0)
         .radius(8.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(crate::theme::tok::text().alpha(0.045))
         .border(1.0, c.border_base)
         .children(children)
 }
@@ -2889,7 +3446,7 @@ fn spray_switch_row(
         .justify_between()
         .gap(12.0)
         .py(8.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], hex("#16191f").unwrap().alpha(0.05))
+        .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::text().alpha(0.05))
         .child(
             col()
                 .w(0.0)
@@ -2918,7 +3475,7 @@ fn spray_group(k: &Kit, title: &str, body: El, first: bool) -> El {
         g = g
             .mt(12.0)
             .pt(12.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], hex("#16191f").unwrap().alpha(0.05));
+            .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::text().alpha(0.05));
     }
     g.child(
         text(title.to_owned())
@@ -3011,7 +3568,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             .center()
             .gap(6.0)
             .radius(10.0)
-            .fill(hex("#f7f8fa").unwrap())
+            .fill(crate::theme::tok::panel2())
             .border(1.0, c.border_base)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut App, _tx: &mut Tx| s.sp_load())
@@ -3033,7 +3590,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             .center()
             .gap(6.0)
             .radius(10.0)
-            .fill(hex("#f7f8fa").unwrap())
+            .fill(crate::theme::tok::panel2())
             .border(1.0, c.border_base)
             .cursor(rune::Cursor::Pointer)
             .on_press(|s: &mut App, _tx: &mut Tx| s.sp_load())
@@ -3057,7 +3614,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .pb(16.0)
         .gap(12.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(material_head)
         .child(src_row)
@@ -3089,7 +3646,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .center()
         .gap(6.0)
         .radius(10.0)
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border(1.0, c.border_strong)
         .cursor(rune::Cursor::Pointer)
         .on_press(|s: &mut App, _tx: &mut Tx| s.sp_load());
@@ -3134,7 +3691,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .pb(16.0)
         .gap(12.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(prev_head)
         .child(row().w_full().justify_center().child(preview_box));
@@ -3370,7 +3927,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 ))
                 .font(TextStyle::new(11.0, 500.0))
                 .color(if over {
-                    hex("#ac261c").unwrap()
+                    crate::theme::tok::accent_text()
                 } else {
                     c.text_faint
                 }),
@@ -3379,7 +3936,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             line = line.child(
                 text("超出上限，游戏可能不会加载；建议改用 DXT1/DXT5 或降低尺寸".to_owned())
                     .font(TextStyle::new(10.5, 500.0))
-                    .color(hex("#ac261c").unwrap()),
+                    .color(crate::theme::tok::accent_text()),
             );
         }
         line
@@ -3421,7 +3978,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 .pt(10.0)
                 .pb(4.0)
                 .radius(10.0)
-                .fill(hex("#f7f8fa").unwrap())
+                .fill(crate::theme::tok::panel2())
                 .border(1.0, c.border_base)
                 .child(
                     row()
@@ -3460,7 +4017,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         vmt_body = vmt_body.child(
             text("没有 .vmt 时包里只有一张贴图：游戏不会自己找到它，透明 / 着色器 / 动图代理也全部失效。只有「已经有现成 VMT，只想换一张贴图」时才建议关掉。".to_owned())
                 .font(TextStyle::new(10.5, 400.0))
-                .color(hex("#96631a").unwrap())
+                .color(crate::theme::tok::warn_text())
                 .wrap(),
         );
     }
@@ -3477,14 +4034,14 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                 .child(
                     col().w(0.0).grow(1.0).min_w(0.0).child(
                         text(err.clone())
                             .font(TextStyle::new(12.0, 500.0))
-                            .color(hex("#ac261c").unwrap())
+                            .color(crate::theme::tok::accent_text())
                             .wrap(),
                     ),
                 ),
@@ -3497,18 +4054,18 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             .px(14.0)
             .py(12.0)
             .radius(10.0)
-            .fill(hex("#2f9e57").unwrap().alpha(0.06))
-            .border(1.0, hex("#2f9e57").unwrap().alpha(0.28))
+            .fill(crate::theme::tok::ok().alpha(0.06))
+            .border(1.0, crate::theme::tok::ok().alpha(0.28))
             .child(
                 row()
                     .w_full()
                     .center_y()
                     .gap(7.0)
-                    .child(icon(&CHECK, 15.0).color(hex("#1d7a41").unwrap()))
+                    .child(icon(&CHECK, 15.0).color(crate::theme::tok::ok_text()))
                     .child(
                         text(format!("已生成喷漆（{} 个文件）", res.entries))
                             .font(TextStyle::new(12.5, 600.0))
-                            .color(hex("#1d7a41").unwrap()),
+                            .color(crate::theme::tok::ok_text()),
                     ),
             )
             .child(
@@ -3565,12 +4122,12 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 row()
                     .w_full()
                     .gap(6.0)
-                    .child(icon(&ALERT, 13.0).color(hex("#96631a").unwrap()))
+                    .child(icon(&ALERT, 13.0).color(crate::theme::tok::warn_text()))
                     .child(
                         col().w(0.0).grow(1.0).min_w(0.0).child(
                             text(w.clone())
                                 .font(TextStyle::new(11.0, 500.0))
-                                .color(hex("#96631a").unwrap())
+                                .color(crate::theme::tok::warn_text())
                                 .wrap(),
                         ),
                     ),
@@ -3582,7 +4139,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                     .w_full()
                     .gap(4.0)
                     .pt(6.0)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], hex("#2f9e57").unwrap().alpha(0.28))
+                    .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::ok().alpha(0.28))
                     .child(
                         text("材质定义 VMT".to_owned())
                             .font(TextStyle::new(11.5, 600.0))
@@ -3594,7 +4151,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                             .px(10.0)
                             .py(8.0)
                             .radius(8.0)
-                            .fill(hex("#ffffff").unwrap())
+                            .fill(crate::theme::tok::panel())
                             .border(1.0, c.border_base)
                             .child(
                                 text(vmt.clone())
@@ -3630,7 +4187,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .pb(16.0)
         .gap(12.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(settings_head)
         .child(g_output)
@@ -3643,7 +4200,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 .w_full()
                 .mt(2.0)
                 .pt(12.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], hex("#16191f").unwrap().alpha(0.05))
+                .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::text().alpha(0.05))
                 .child(build_btn),
         );
 
@@ -3661,7 +4218,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .px(12.0)
         .py(10.0)
         .radius(10.0)
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border(1.0, c.border_base)
         .child(
             row()
@@ -3733,14 +4290,14 @@ fn srv_chip(k: &Kit, label: &str, active: bool, press: impl Fn(&mut App, &mut Tx
         .center_y()
         .radius(7.0)
         .fill(if active {
-            hex("#c62f24").unwrap().alpha(0.08)
+            crate::theme::tok::accent().alpha(0.08)
         } else {
-            hex("#f7f8fa").unwrap()
+            crate::theme::tok::panel2()
         })
         .border(
             1.0,
             if active {
-                hex("#c62f24").unwrap().alpha(0.3)
+                crate::theme::tok::accent().alpha(0.3)
             } else {
                 c.border_base
             },
@@ -3751,7 +4308,7 @@ fn srv_chip(k: &Kit, label: &str, active: bool, press: impl Fn(&mut App, &mut Tx
             text(label.to_owned())
                 .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
                 .color(if active {
-                    hex("#ac261c").unwrap()
+                    crate::theme::tok::accent_text()
                 } else {
                     c.text_muted
                 }),
@@ -3870,13 +4427,13 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(err.clone())
                         .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#ac261c").unwrap())
+                        .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
         );
@@ -3891,13 +4448,13 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#2b6ca6").unwrap().alpha(0.07))
-                .border(1.0, hex("#2b6ca6").unwrap().alpha(0.25))
-                .child(icon(&REFRESH, 14.0).color(hex("#2b6ca6").unwrap()))
+                .fill(crate::theme::tok::info_text().alpha(0.07))
+                .border(1.0, crate::theme::tok::info_text().alpha(0.25))
+                .child(icon(&REFRESH, 14.0).color(crate::theme::tok::info_text()))
                 .child(
                     text("正在获取服务器列表并探测实时延迟，请稍候…".to_owned())
                         .font(TextStyle::new(11.5, 500.0))
-                        .color(hex("#2b6ca6").unwrap()),
+                        .color(crate::theme::tok::info_text()),
                 ),
         );
     }
@@ -3961,14 +4518,14 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                     .center_y()
                     .radius(7.0)
                     .fill(if s.srv_filter == fi {
-                        hex("#c62f24").unwrap().alpha(0.08)
+                        crate::theme::tok::accent().alpha(0.08)
                     } else {
-                        hex("#f7f8fa").unwrap()
+                        crate::theme::tok::panel2()
                     })
                     .border(
                         1.0,
                         if s.srv_filter == fi {
-                            hex("#c62f24").unwrap().alpha(0.3)
+                            crate::theme::tok::accent().alpha(0.3)
                         } else {
                             c.border_base
                         },
@@ -3982,7 +4539,7 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                         text(label.to_owned())
                             .font(TextStyle::new(11.0, if s.srv_filter == fi { 600.0 } else { 500.0 }))
                             .color(if s.srv_filter == fi {
-                                hex("#ac261c").unwrap()
+                                crate::theme::tok::accent_text()
                             } else {
                                 c.text_muted
                             }),
@@ -4138,11 +4695,11 @@ fn servers_pane(s: &App, k: &Kit) -> El {
             };
             let ping_color = if x.pinged && x.ping_ms > 0 {
                 if x.ping_ms < 80 {
-                    hex("#1d7a41").unwrap()
+                    crate::theme::tok::ok_text()
                 } else if x.ping_ms < 160 {
-                    hex("#96631a").unwrap()
+                    crate::theme::tok::warn_text()
                 } else {
-                    hex("#ac261c").unwrap()
+                    crate::theme::tok::accent_text()
                 }
             } else {
                 c.text_faint
@@ -4156,11 +4713,11 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                     .px(8.0)
                     .radius(6.0)
                     .fill(if active {
-                        hex("#c62f24").unwrap().alpha(0.08)
+                        crate::theme::tok::accent().alpha(0.08)
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover_fill(hex("#16191f").unwrap().alpha(0.03))
+                    .hover_fill(crate::theme::tok::text().alpha(0.03))
                     .cursor(rune::Cursor::Pointer)
                     .on_press(move |s: &mut App, _tx: &mut Tx| {
                         s.srv_sel = Some(addr.clone());
@@ -4183,7 +4740,7 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                                     text(x.name.clone())
                                         .font(TextStyle::new(11.0, 500.0))
                                         .color(if active {
-                                            hex("#ac261c").unwrap()
+                                            crate::theme::tok::accent_text()
                                         } else {
                                             c.text_base
                                         })
@@ -4543,7 +5100,7 @@ fn sc_stat(k: &Kit, value: &str, label: &str) -> El {
         .px(12.0)
         .py(8.0)
         .radius(9.0)
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border(1.0, c.border_base)
         .child(
             text(value.to_owned())
@@ -4669,7 +5226,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
         .px(3.0)
         .py(3.0)
         .radius(9.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(crate::theme::tok::text().alpha(0.045))
         .border(1.0, c.border_base);
     for (idx, label, ic) in [(0u8, "构建", &REFRESH), (1u8, "分析", &SEARCH)] {
         let active = s.sc_view == idx;
@@ -4681,7 +5238,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                 .center_y()
                 .radius(7.0)
                 .fill(if active {
-                    hex("#ffffff").unwrap()
+                    crate::theme::tok::panel()
                 } else {
                     Color::TRANSPARENT
                 })
@@ -4695,7 +5252,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                 })
                 .child(
                     icon(ic, 13.0).color(if active {
-                        hex("#ac261c").unwrap()
+                        crate::theme::tok::accent_text()
                     } else {
                         c.text_muted
                     }),
@@ -4704,7 +5261,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                     text(label.to_owned())
                         .font(TextStyle::new(12.0, if active { 600.0 } else { 500.0 }))
                         .color(if active {
-                            hex("#ac261c").unwrap()
+                            crate::theme::tok::accent_text()
                         } else {
                             c.text_muted
                         }),
@@ -4836,13 +5393,13 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                     .px(12.0)
                     .py(9.0)
                     .radius(9.0)
-                    .fill(hex("#c4392c").unwrap().alpha(0.07))
-                    .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                    .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                    .fill(crate::theme::tok::danger().alpha(0.07))
+                    .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                    .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                     .child(
                         text(err.clone())
                             .font(TextStyle::new(12.0, 500.0))
-                            .color(hex("#ac261c").unwrap())
+                            .color(crate::theme::tok::accent_text())
                             .wrap(),
                     ),
             );
@@ -4855,18 +5412,18 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                 .px(14.0)
                 .py(12.0)
                 .radius(10.0)
-                .fill(hex("#2f9e57").unwrap().alpha(0.06))
-                .border(1.0, hex("#2f9e57").unwrap().alpha(0.28))
+                .fill(crate::theme::tok::ok().alpha(0.06))
+                .border(1.0, crate::theme::tok::ok().alpha(0.28))
                 .child(
                     row()
                         .w_full()
                         .center_y()
                         .gap(7.0)
-                        .child(icon(&CHECK, 15.0).color(hex("#1d7a41").unwrap()))
+                        .child(icon(&CHECK, 15.0).color(crate::theme::tok::ok_text()))
                         .child(
                             text(format!("已生成 {} 条缓存记录", res.entries))
                                 .font(TextStyle::new(12.5, 600.0))
-                                .color(hex("#1d7a41").unwrap()),
+                                .color(crate::theme::tok::ok_text()),
                         ),
                 )
                 .child(
@@ -4915,7 +5472,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                     .w_full()
                     .gap(4.0)
                     .pt(6.0)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], hex("#2f9e57").unwrap().alpha(0.28))
+                    .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::ok().alpha(0.28))
                     .child(
                         text(format!("跳过的文件（{}）", res.skipped.len()))
                             .font(TextStyle::new(11.5, 600.0))
@@ -4979,18 +5536,18 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                         .px(12.0)
                         .py(9.0)
                         .radius(9.0)
-                        .fill(hex("#f7f8fa").unwrap())
+                        .fill(crate::theme::tok::panel2())
                         .border(1.0, c.border_base)
                         .child(
                             row()
                                 .size(22.0, 22.0)
                                 .center()
                                 .radius(999.0)
-                                .fill(hex("#c62f24").unwrap().alpha(0.08))
+                                .fill(crate::theme::tok::accent().alpha(0.08))
                                 .child(
                                     text(no.to_owned())
                                         .font(TextStyle::new(11.0, 650.0))
-                                        .color(hex("#ac261c").unwrap()),
+                                        .color(crate::theme::tok::accent_text()),
                                 ),
                         )
                         .child(
@@ -5054,7 +5611,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                         .px(4.0)
                         .py(5.0)
                         .radius(7.0)
-                        .fill(hex("#f7f8fa").unwrap())
+                        .fill(crate::theme::tok::panel2())
                         .child(
                             text(v)
                                 .font(TextStyle::new(13.0, 650.0))
@@ -5248,13 +5805,13 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                     .px(12.0)
                     .py(9.0)
                     .radius(9.0)
-                    .fill(hex("#c4392c").unwrap().alpha(0.07))
-                    .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                    .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                    .fill(crate::theme::tok::danger().alpha(0.07))
+                    .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                    .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                     .child(
                         text(err.clone())
                             .font(TextStyle::new(12.0, 500.0))
-                            .color(hex("#ac261c").unwrap())
+                            .color(crate::theme::tok::accent_text())
                             .wrap(),
                     ),
             );
@@ -5336,14 +5893,14 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                     .center_y()
                     .radius(7.0)
                     .fill(if active {
-                        hex("#c62f24").unwrap().alpha(0.08)
+                        crate::theme::tok::accent().alpha(0.08)
                     } else {
-                        hex("#f7f8fa").unwrap()
+                        crate::theme::tok::panel2()
                     })
                     .border(
                         1.0,
                         if active {
-                            hex("#c62f24").unwrap().alpha(0.3)
+                            crate::theme::tok::accent().alpha(0.3)
                         } else {
                             c.border_base
                         },
@@ -5357,7 +5914,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                         text(label.to_owned())
                             .font(TextStyle::new(11.0, if active { 600.0 } else { 500.0 }))
                             .color(if active {
-                                hex("#ac261c").unwrap()
+                                crate::theme::tok::accent_text()
                             } else {
                                 c.text_muted
                             }),
@@ -5471,17 +6028,17 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                         .py(1.0)
                         .radius(5.0)
                         .fill(if e.extra_valid {
-                            hex("#2f9e57").unwrap().alpha(0.1)
+                            crate::theme::tok::ok().alpha(0.1)
                         } else {
-                            hex("#c4392c").unwrap().alpha(0.1)
+                            crate::theme::tok::danger().alpha(0.1)
                         })
                         .child(
                             text(format!("{} 音素", e.phoneme_count))
                                 .font(TextStyle::new(10.0, 500.0))
                                 .color(if e.extra_valid {
-                                    hex("#1d7a41").unwrap()
+                                    crate::theme::tok::ok_text()
                                 } else {
-                                    hex("#ac261c").unwrap()
+                                    crate::theme::tok::accent_text()
                                 }),
                         ),
                 );
@@ -5509,11 +6066,11 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                     .px(8.0)
                     .radius(6.0)
                     .fill(if active {
-                        hex("#c62f24").unwrap().alpha(0.08)
+                        crate::theme::tok::accent().alpha(0.08)
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover_fill(hex("#16191f").unwrap().alpha(0.03))
+                    .hover_fill(crate::theme::tok::text().alpha(0.03))
                     .cursor(rune::Cursor::Pointer)
                     .on_press(move |s: &mut App, _tx: &mut Tx| s.sc_sel = Some(idx))
                     .child(
@@ -5528,7 +6085,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                             text(e.path.clone())
                                 .font(TextStyle::new(11.0, 400.0))
                                 .color(if active {
-                                    hex("#ac261c").unwrap()
+                                    crate::theme::tok::accent_text()
                                 } else {
                                     c.text_base
                                 })
@@ -5650,7 +6207,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                                 .child(
                                     text(e.path.clone())
                                         .font(TextStyle::new(11.0, 600.0))
-                                        .color(hex("#ac261c").unwrap())
+                                        .color(crate::theme::tok::accent_text())
                                         .truncate(),
                                 ),
                         )
@@ -5700,7 +6257,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                         detail = detail.child(
                             text("附加块无法解码（长度不足或已损坏）".to_owned())
                                 .font(TextStyle::new(11.0, 500.0))
-                                .color(hex("#ac261c").unwrap())
+                                .color(crate::theme::tok::accent_text())
                                 .wrap(),
                         );
                     }
@@ -5729,7 +6286,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
                                             .child(
                                                 text(p.ipa.clone())
                                                     .font(TextStyle::new(12.0, 600.0))
-                                                    .color(hex("#ac261c").unwrap()),
+                                                    .color(crate::theme::tok::accent_text()),
                                             ),
                                     )
                                     .child(
@@ -5822,7 +6379,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
 }
 
 fn accent_text_color() -> Color {
-    hex("#ac261c").unwrap()
+    crate::theme::tok::accent_text()
 }
 
 fn grid_has_children(counts: &[[usize; 4]]) -> bool {
@@ -5869,7 +6426,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         8 => soundcache_pane(s, k),
         i => placeholder_pane(k, i),
     };
-    let body = if s.tool_tab == 1 || s.tool_tab == 2 || s.tool_tab == 7 {
+    let body = if s.tool_tab == 1 || s.tool_tab == 2 || s.tool_tab == 6 || s.tool_tab == 7 {
         col()
             .key("tool-pane")
             .w_full()
@@ -5894,7 +6451,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
+        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
         .px(26.0)
         .pt(22.0)
         .pb(26.0)

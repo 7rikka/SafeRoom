@@ -27,7 +27,7 @@ fn head(s: &App, k: &Kit) -> El {
             .gap(6.0)
             .center_y()
             .radius(6.0)
-            .fill(if active { hex("#ffffff").unwrap() } else { rune::Color::TRANSPARENT })
+            .fill(if active { crate::theme::tok::panel() } else { rune::Color::TRANSPARENT })
             .cursor(rune::Cursor::Pointer)
             .label(label.to_owned())
             .on_press(move |s: &mut App, _tx: &mut Tx| {
@@ -38,18 +38,18 @@ fn head(s: &App, k: &Kit) -> El {
             })
             .child(
                 icon(ic, 14.0).color(if active {
-                    hex("#ac261c").unwrap()
+                    crate::theme::tok::accent_text()
                 } else {
-                    hex("#4f5765").unwrap()
+                    crate::theme::tok::text2()
                 }),
             )
             .child(
                 text(label.to_owned())
                     .font(TextStyle::new(13.0, if active { 500.0 } else { 400.0 }))
                     .color(if active {
-                        hex("#ac261c").unwrap()
+                        crate::theme::tok::accent_text()
                     } else {
-                        hex("#4f5765").unwrap()
+                        crate::theme::tok::text2()
                     }),
             );
         if active {
@@ -58,7 +58,7 @@ fn head(s: &App, k: &Kit) -> El {
                 y: 1.0,
                 blur: 3.0,
                 spread: 0.0,
-                color: hex("#141821").unwrap().alpha(0.08),
+                color: crate::theme::tok::shadow().alpha(0.08),
                 inset: false,
             });
         }
@@ -95,7 +95,7 @@ fn head(s: &App, k: &Kit) -> El {
                                 .gap(0.0)
                                 .center_y()
                                 .radius(8.0)
-                                .fill(hex("#f7f8fa").unwrap())
+                                .fill(crate::theme::tok::panel2())
                                 .border(1.0, c.border_base)
                                 .child(tab_btn(0, &GRID, "浏览工坊"))
                                 .child(tab_btn(1, &LINK, "解析链接")),
@@ -118,9 +118,9 @@ fn head(s: &App, k: &Kit) -> El {
                         .gap(7.0)
                         .center_y()
                         .radius(8.0)
-                        .fill(hex("#f7f8fa").unwrap())
+                        .fill(crate::theme::tok::panel2())
                         .border(1.0, c.border_base)
-                        .hover_fill(hex("#ebedf2").unwrap())
+                        .hover_fill(crate::theme::tok::panel3())
                         .cursor(rune::Cursor::Pointer)
                         .label("打开收藏列表")
                         .on_press(|s: &mut App, _tx: &mut Tx| {
@@ -162,7 +162,7 @@ fn hist_btn(ic: &'static Icon, label: &str, enabled: bool, k: &Kit) -> El {
         .radius(6.0)
         .center()
         .opacity(if enabled { 1.0 } else { 0.45 })
-        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+        .hover_fill(crate::theme::tok::text().alpha(0.05))
         .label(label.to_owned())
         .child(icon(ic, 16.0).color(c.text_muted))
 }
@@ -377,7 +377,7 @@ fn ws_dd(
         .center_y()
         .justify_between()
         .radius(8.0)
-        .fill(hex("#f7f8fa").unwrap())
+        .fill(crate::theme::tok::panel2())
         .border(1.0, c.border_base)
         .hover_border(c.border_strong)
         .cursor(rune::Cursor::Pointer)
@@ -467,12 +467,12 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 .radius(4.0)
                 .border(
                     1.0,
-                    if req { hex("#c62f24").unwrap().alpha(0.3) } else { c.border_base },
+                    if req { crate::theme::tok::accent().alpha(0.3) } else { c.border_base },
                 )
                 .fill(if req {
-                    hex("#c62f24").unwrap().alpha(0.08)
+                    crate::theme::tok::accent().alpha(0.08)
                 } else {
-                    hex("#f7f8fa").unwrap()
+                    crate::theme::tok::panel2()
                 })
                 .cursor(rune::Cursor::Pointer)
                 .label(format!("要求 {label}"))
@@ -492,7 +492,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                     text("+".to_owned())
                         .font(TextStyle::new(12.0, if req { 700.0 } else { 400.0 }))
                         .color(if req {
-                            hex("#ac261c").unwrap()
+                            crate::theme::tok::accent_text()
                         } else {
                             c.text_faint
                         }),
@@ -503,12 +503,12 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 .radius(4.0)
                 .border(
                     1.0,
-                    if exc { hex("#c4392c").unwrap().alpha(0.28) } else { c.border_base },
+                    if exc { crate::theme::tok::danger().alpha(0.28) } else { c.border_base },
                 )
                 .fill(if exc {
-                    hex("#c4392c").unwrap().alpha(0.09)
+                    crate::theme::tok::danger().alpha(0.09)
                 } else {
-                    hex("#f7f8fa").unwrap()
+                    crate::theme::tok::panel2()
                 })
                 .cursor(rune::Cursor::Pointer)
                 .label(format!("排除 {label}"))
@@ -528,7 +528,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                     text("−".to_owned())
                         .font(TextStyle::new(12.0, if exc { 700.0 } else { 400.0 }))
                         .color(if exc {
-                            hex("#ac261c").unwrap()
+                            crate::theme::tok::accent_text()
                         } else {
                             c.text_faint
                         }),
@@ -541,14 +541,14 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 .py(1.0)
                 .radius(6.0)
                 .fill(if req {
-                    hex("#c62f24").unwrap().alpha(0.08)
+                    crate::theme::tok::accent().alpha(0.08)
                 } else {
                     rune::Color::TRANSPARENT
                 })
                 .hover_fill(if req {
-                    hex("#c62f24").unwrap().alpha(0.08)
+                    crate::theme::tok::accent().alpha(0.08)
                 } else {
-                    hex("#f7f8fa").unwrap()
+                    crate::theme::tok::panel2()
                 })
                 .child(plus)
                 .child(minus)
@@ -557,7 +557,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                         text(label.to_owned())
                             .font(TextStyle::new(12.5, if req { 600.0 } else { 400.0 }))
                             .color(if req {
-                                hex("#ac261c").unwrap()
+                                crate::theme::tok::accent_text()
                             } else if exc {
                                 c.text_faint
                             } else {
@@ -594,7 +594,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
         .pt(10.0)
         .pb(8.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(
             col()
@@ -687,13 +687,13 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                             .border(
                                 1.0,
                                 if on {
-                                    hex("#c62f24").unwrap()
+                                    crate::theme::tok::accent()
                                 } else {
-                                    hex("#ccd2dc").unwrap()
+                                    crate::theme::tok::border_strong()
                                 },
                             )
                             .fill(if on {
-                                hex("#c62f24").unwrap()
+                                crate::theme::tok::accent()
                             } else {
                                 rune::Color::WHITE
                             })
@@ -729,7 +729,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
         .px(14.0)
         .py(12.0)
         .radius(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base)
         .child(
             TextInput::new(&s.ws_browse_kw)
@@ -798,13 +798,13 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                         .border(
                             1.0,
                             if recent_on {
-                                hex("#c62f24").unwrap()
+                                crate::theme::tok::accent()
                             } else {
-                                hex("#ccd2dc").unwrap()
+                                crate::theme::tok::border_strong()
                             },
                         )
                         .fill(if recent_on {
-                            hex("#c62f24").unwrap()
+                            crate::theme::tok::accent()
                         } else {
                             rune::Color::WHITE
                         })
@@ -887,12 +887,12 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                     .w(257.0)
                     .h(265.0)
                     .radius(12.0)
-                    .fill(hex("#ffffff").unwrap())
+                    .fill(crate::theme::tok::panel())
                     .border(1.0, c.border_base)
-                    .child(el().w_full().h(145.0).fill(hex("#eef0f4").unwrap()))
+                    .child(el().w_full().h(145.0).fill(crate::theme::tok::panel3()))
                     .child(
                         col().w_full().gap(7.0).px(11.0).pt(10.0).child(
-                            el().w(190.0).h(12.0).radius(4.0).fill(hex("#eef0f4").unwrap()),
+                            el().w(190.0).h(12.0).radius(4.0).fill(crate::theme::tok::panel3()),
                         ),
                     ),
             );
@@ -931,7 +931,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
             let cover_bg = if let Some(im) = img {
                 el().w(257.0)
                     .h(145.0)
-                    .pixels_fit(im.pixels(), SurfaceFit::Fill)
+                    .pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[0]))
             } else {
                 row()
                     .w(257.0)
@@ -1067,7 +1067,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 .w(257.0)
                 .radius(12.0)
                 .clip_rounded(12.0)
-                .fill(hex("#ffffff").unwrap())
+                .fill(crate::theme::tok::panel())
                 .border(1.0, c.border_base)
                 .hover_border(c.border_strong)
                 .cursor(rune::Cursor::Pointer)
@@ -1089,7 +1089,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .radius(12.0)
         .clip_rounded(12.0)
-        .fill(hex("#ffffff").unwrap())
+        .fill(crate::theme::tok::panel())
         .border(1.0, c.border_base);
     if let Some(err) = &s.ws_browse_error {
         list_card = list_card.child(
@@ -1099,14 +1099,14 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 .gap(8.0)
                 .px(12.0)
                 .py(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.09))
-                .border_sides([0.0, 0.0, 1.0, 0.0], hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 16.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.09))
+                .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 16.0).color(crate::theme::tok::accent_text()))
                 .child(
                     row().w(0.0).grow(1.0).min_w(0.0).child(
                         text(err.clone())
                             .font(TextStyle::new(12.5, 400.0))
-                            .color(hex("#ac261c").unwrap())
+                            .color(crate::theme::tok::accent_text())
                             .wrap(),
                     ),
                 )
@@ -1251,13 +1251,13 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
                 .px(12.0)
                 .py(9.0)
                 .radius(9.0)
-                .fill(hex("#c4392c").unwrap().alpha(0.07))
-                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
-                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .fill(crate::theme::tok::danger().alpha(0.07))
+                .border(1.0, crate::theme::tok::danger().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(crate::theme::tok::accent_text()))
                 .child(
                     text(err.clone())
                         .font(TextStyle::new(12.0, 500.0))
-                        .color(hex("#ac261c").unwrap())
+                        .color(crate::theme::tok::accent_text())
                         .wrap(),
                 ),
         );
@@ -1287,8 +1287,8 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
                     row()
                         .size(56.0, 56.0)
                         .radius(16.0)
-                        .fill(hex("#f2f4f7").unwrap())
-                        .border(1.0, hex("#e8eaef").unwrap())
+                        .fill(crate::theme::tok::panel2())
+                        .border(1.0, crate::theme::tok::border_weak())
                         .center()
                         .child(icon(&WORKSHOP, 26.0).color(c.text_faint)),
                 )
@@ -1339,7 +1339,7 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         .fill(c.layer_02)
         .border(1.0, c.border_base);
     if let Some(im) = img {
-        cover = cover.pixels_fit(im.pixels(), SurfaceFit::Fill);
+        cover = cover.pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[0]));
     } else {
         cover = cover.center().child(icon(&WORKSHOP, 30.0).color(c.text_faint));
     }
@@ -1523,11 +1523,11 @@ fn download_card(st: &DlProgress, k: &Kit) -> El {
         ),
         DlStatus::Done => (
             format!("已完成 · {}", fmt_size(st.done)),
-            hex("#1d7a41").unwrap(),
+            crate::theme::tok::ok_text(),
         ),
         DlStatus::Failed => (
             format!("下载失败：{}", st.error.clone().unwrap_or_default()),
-            hex("#ac261c").unwrap(),
+            crate::theme::tok::accent_text(),
         ),
         DlStatus::Canceled => ("已取消".to_owned(), c.text_faint),
     };
@@ -1535,15 +1535,15 @@ fn download_card(st: &DlProgress, k: &Kit) -> El {
         .w_full()
         .h(5.0)
         .radius(999.0)
-        .fill(hex("#16191f").unwrap().alpha(0.06))
+        .fill(crate::theme::tok::text().alpha(0.06))
         .child(
             row()
                 .h(5.0)
                 .radius(999.0)
                 .fill(if st.status == DlStatus::Failed {
-                    hex("#c4392c").unwrap()
+                    crate::theme::tok::danger()
                 } else if st.status == DlStatus::Done {
-                    hex("#2f9e57").unwrap()
+                    crate::theme::tok::ok()
                 } else {
                     c.bg_accent
                 })
@@ -1625,7 +1625,7 @@ pub fn workshop_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
+        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
         .px(26.0)
         .pt(22.0)
         .pb(26.0)
@@ -1680,7 +1680,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
                 .size(28.0, 28.0)
                 .center()
                 .radius(7.0)
-                .hover_fill(hex("#16191f").unwrap().alpha(0.06))
+                .hover_fill(crate::theme::tok::text().alpha(0.06))
                 .cursor(rune::Cursor::Pointer)
                 .label("关闭".to_owned())
                 .on_press(|s: &mut App, _tx: &mut Tx| s.fav_open = false)
@@ -1708,7 +1708,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
             y: 20.0,
             blur: 56.0,
             spread: 0.0,
-            color: hex("#161d2b").unwrap().alpha(0.24),
+            color: crate::theme::tok::shadow().alpha(0.24),
             inset: false,
         })
         .modal::<App>(true, |s: &mut App| s.fav_open = false)
@@ -1722,7 +1722,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
                 .gap(8.0)
                 .px(14.0)
                 .py(10.0)
-                .fill(hex("#f7f8fa").unwrap())
+                .fill(crate::theme::tok::panel2())
                 .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
                 .child(
                     TextInput::new(&s.fav_kw)
@@ -1879,7 +1879,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
                         .size(26.0, 26.0)
                         .center()
                         .radius(7.0)
-                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .hover_fill(crate::theme::tok::text().alpha(0.05))
                         .cursor(rune::Cursor::Pointer)
                         .label("在工坊页解析这一条".to_owned())
                         .on_press(move |s: &mut App, tx: &mut Tx| {
@@ -1893,7 +1893,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
                         .size(26.0, 26.0)
                         .center()
                         .radius(7.0)
-                        .hover_fill(hex("#c4392c").unwrap().alpha(0.1))
+                        .hover_fill(crate::theme::tok::danger().alpha(0.1))
                         .cursor(rune::Cursor::Pointer)
                         .label("取消收藏".to_owned())
                         .on_press(move |s: &mut App, _tx: &mut Tx| s.fav_remove(&id_del))
@@ -1908,7 +1908,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
                     .px(8.0)
                     .py(8.0)
                     .radius(10.0)
-                    .hover_fill(hex("#16191f").unwrap().alpha(0.04))
+                    .hover_fill(crate::theme::tok::text().alpha(0.04))
                     .child(thumb)
                     .child(meta)
                     .child(acts),
@@ -1929,7 +1929,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
     el()
         .key("fav-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(hex("#0b0e14").unwrap().alpha(0.42))
+        .fill(crate::theme::tok::scrim().alpha(0.42))
         .center()
         .child(panel)
 }

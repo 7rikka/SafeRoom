@@ -1,9 +1,13 @@
 pub mod home;
 pub mod library;
+pub mod audit_dialogs;
+pub mod detail;
+pub mod lists_dialog;
 pub mod placeholder;
 pub mod workshop;
 pub mod downloads;
 pub mod settings;
+pub mod settings_dialogs;
 pub mod toolbox;
 pub mod dialogs;
 pub mod menu;

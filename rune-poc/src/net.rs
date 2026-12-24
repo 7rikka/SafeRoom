@@ -49,22 +49,41 @@ pub fn parse_id(input: &str) -> Option<String> {
     (!tail.is_empty()).then_some(tail)
 }
 
-/// 按设置里的全局 HTTP 代理构造 ureq Agent；没填代理就直连（不读系统环境变量）。
+/// 按设置里的全局代理构造 ureq Agent；「无代理」或没填地址就直连（不读系统环境变量）。
+/// 只有 `proxyMode == "http"`（或旧配置未写 proxyMode）且填了地址才走代理，
+/// 用户名/密码以 `user:pass@host:port` 拼进代理地址（HTTP Basic）。
 pub fn agent(settings: &SettingsFile) -> ureq::Agent {
     let mut b = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent("SafeRoom/0.0.1 (Rune prototype)");
+    let disabled = settings.proxy_mode.as_deref() == Some("none");
     let proxy = settings
         .proxy
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && !disabled);
     match proxy {
         Some(p) => {
-            let url = if p.starts_with("http://") || p.starts_with("https://") {
+            let base = if p.starts_with("http://") || p.starts_with("https://") {
                 p.to_owned()
             } else {
                 format!("http://{p}")
+            };
+            let auth = settings
+                .proxy_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(|u| {
+                    let pass = settings.proxy_password.as_deref().unwrap_or("");
+                    format!("{u}:{pass}@")
+                });
+            let url = match auth {
+                Some(a) => match base.find("://") {
+                    Some(pos) => format!("{}{}{}", &base[..pos + 3], a, &base[pos + 3..]),
+                    None => base.clone(),
+                },
+                None => base,
             };
             match ureq::Proxy::new(&url) {
                 Ok(px) => b = b.proxy(Some(px)),
@@ -106,13 +125,8 @@ fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
         .get(url)
         .call()
         .map_err(|e| format!("请求失败：{e}"))?;
-    let mut text = String::new();
-    resp.into_body()
-        .into_reader()
-        .take(4 * 1024 * 1024)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("读取响应失败：{e}"))?;
-    Ok(text)
+    crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 4 * 1024 * 1024)
+        .map_err(|e| format!("读取响应失败：{e}"))
 }
 
 fn get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -120,13 +134,8 @@ fn get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, Stri
         .get(url)
         .call()
         .map_err(|e| format!("请求失败：{e}"))?;
-    let mut out = Vec::new();
-    resp.into_body()
-        .into_reader()
-        .take(limit)
-        .read_to_end(&mut out)
-        .map_err(|e| format!("读取响应失败：{e}"))?;
-    Ok(out)
+    crate::netstat::read_bytes(resp, crate::netstat::NetKind::Image, limit)
+        .map_err(|e| format!("读取响应失败：{e}"))
 }
 
 fn details_json(agent: &ureq::Agent, ids: &[String]) -> Result<Vec<Value>, String> {
@@ -140,11 +149,7 @@ fn details_json(agent: &ureq::Agent, ids: &[String]) -> Result<Vec<Value>, Strin
         .post(API_URL)
         .send_form(pairs)
         .map_err(|e| format!("请求 Steam 接口失败：{e}"))?;
-    let mut text = String::new();
-    resp.into_body()
-        .into_reader()
-        .take(4 * 1024 * 1024)
-        .read_to_string(&mut text)
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 4 * 1024 * 1024)
         .map_err(|e| format!("读取响应失败：{e}"))?;
     let json: Value = serde_json::from_str(&text).map_err(|e| format!("解析接口响应失败：{e}"))?;
     let arr = json
@@ -160,12 +165,7 @@ fn collection_children(agent: &ureq::Agent, id: &str) -> Option<Vec<(String, i64
         .post(COLLECTION_URL)
         .send_form([("collectioncount", "1"), ("publishedfileids[0]", id)])
         .ok()?;
-    let mut text = String::new();
-    resp.into_body()
-        .into_reader()
-        .take(1024 * 1024)
-        .read_to_string(&mut text)
-        .ok()?;
+    let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 1024 * 1024).ok()?;
     let json: Value = serde_json::from_str(&text).ok()?;
     let entry = json.pointer("/response/collectiondetails/0")?;
     if entry.get("result").and_then(|v| v.as_i64()) != Some(1) {
@@ -221,6 +221,83 @@ fn parse_detail(v: &Value, id: &str) -> WorkshopItem {
         is_collection: false,
         children: Vec::new(),
     }
+}
+
+/// 批量查询工坊物品的更新信息（不下载封面与网页简介，供「检查更新」用）。阻塞调用。
+pub fn fetch_remote_infos(
+    ids: &[String],
+    settings: &SettingsFile,
+) -> std::collections::HashMap<String, Result<WorkshopItem, String>> {
+    let agent = agent(settings);
+    let mut out = std::collections::HashMap::new();
+    for chunk in ids.chunks(50) {
+        match details_json(&agent, chunk) {
+            Ok(list) => {
+                for (ci, id) in chunk.iter().enumerate() {
+                    let hit = list
+                        .iter()
+                        .find(|v| {
+                            v.get("publishedfileid").and_then(|x| x.as_str()) == Some(id.as_str())
+                        })
+                        .or_else(|| {
+                            // 少数响应不带 publishedfileid：条目数与请求一致时按顺序对
+                            if list.len() == chunk.len() {
+                                list.get(ci)
+                            } else {
+                                None
+                            }
+                        });
+                    match hit {
+                        Some(v) => {
+                            let result = v.get("result").and_then(|x| x.as_i64()).unwrap_or(1);
+                            if result == 1 {
+                                out.insert(id.clone(), Ok(parse_detail(v, id)));
+                            } else {
+                                out.insert(
+                                    id.clone(),
+                                    Err("工坊里找不到这个物品（可能已删除或设为私有）".to_owned()),
+                                );
+                            }
+                        }
+                        None => {
+                            out.insert(id.clone(), Err("Steam 没有返回这个物品的信息".to_owned()));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                for id in chunk {
+                    out.insert(id.clone(), Err(e.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 批量取工坊物品的原始 JSON（按 id 索引；供「按最新标准重刷 meta.json」补齐字段用）。
+pub fn fetch_raw_details(
+    ids: &[String],
+    settings: &SettingsFile,
+) -> std::collections::HashMap<String, Value> {
+    let agent = agent(settings);
+    let mut out = std::collections::HashMap::new();
+    for chunk in ids.chunks(100) {
+        let Ok(list) = details_json(&agent, chunk) else {
+            continue;
+        };
+        for (i, v) in list.iter().enumerate() {
+            let id = v
+                .get("publishedfileid")
+                .and_then(|x| x.as_str())
+                .map(str::to_owned)
+                .or_else(|| chunk.get(i).cloned());
+            if let Some(id) = id {
+                out.insert(id, v.clone());
+            }
+        }
+    }
+    out
 }
 
 /// 解析一个工坊物品（含合集子项与封面图片字节）。阻塞调用，放到后台线程里跑。
@@ -385,6 +462,7 @@ fn run_download(
     }
     let tmp = dest.with_extension("vpk.part");
     let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建文件失败：{e}"))?;
+    crate::netstat::count(crate::netstat::NetKind::Download);
     let mut reader = resp.into_body().into_reader();
     let mut buf = vec![0u8; 128 * 1024];
     let mut done: u64 = 0;
@@ -399,6 +477,7 @@ fn run_download(
         }
         file.write_all(&buf[..n])
             .map_err(|e| format!("写入文件失败：{e}"))?;
+        crate::netstat::add_in(crate::netstat::NetKind::Download, n as u64);
         done += n as u64;
         let now = Instant::now();
         if now.duration_since(last_at).as_millis() >= 200 {
@@ -699,8 +778,7 @@ pub fn browse(query: &BrowseQuery, settings: &SettingsFile) -> Result<BrowsePage
             .query("input_json", &input.to_string())
             .call()
             .map_err(|e| format!("工坊浏览失败：{e}"))?;
-        resp.into_body()
-            .read_to_string()
+        crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 8 * 1024 * 1024)
             .map_err(|e| format!("读取响应失败：{e}"))?
     } else {
         let relay = settings
@@ -738,9 +816,7 @@ pub fn browse(query: &BrowseQuery, settings: &SettingsFile) -> Result<BrowsePage
             .call()
             .map_err(|e| format!("工坊列表请求失败：{e}"))?;
         let status = resp.status().as_u16();
-        let body = resp
-            .into_body()
-            .read_to_string()
+        let body = crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 8 * 1024 * 1024)
             .map_err(|e| format!("读取响应失败：{e}"))?;
         if !(200..300).contains(&status) {
             let preview: String = body.chars().take(160).collect();

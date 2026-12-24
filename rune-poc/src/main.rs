@@ -16,12 +16,23 @@ use rune::{
 use rune_kit::Kit;
 use serde::Deserialize;
 
+mod audit;
+mod bundle;
+mod cdn;
 mod characters;
+mod diag;
+mod meta;
+mod migrate;
+mod netstat;
+mod steamcfg;
+mod tags;
+mod vanilla;
 mod data;
 mod favorites;
 mod game;
 mod groups;
 mod icons;
+mod lists;
 mod net;
 mod perf;
 mod scan;
@@ -30,15 +41,19 @@ mod soundcache;
 mod spray;
 mod steamid;
 mod theme;
+mod updates;
 mod views;
 mod vpk;
 mod vtf;
 
-use data::{load_settings, ModItem, SettingsFile, Store};
-use icons::{BRAND, LAYERS, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE};
+use audit::{JobKind, JobOutcome};
+use data::{CoverFitCfg, load_settings, ModItem, SettingsFile, Store};
+use icons::{
+    BRAND, LAYERS, MOON, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
+};
 use net::{DlProgress, DlStatus, WorkshopItem};
 use perf::{PerfView, perf_readout, titlebar_drag};
-use theme::{build_kit, version_tag};
+use theme::{Accent, Appearance, MotionEase, MotionEffect, Skin, build_kit, version_tag};
 
 const DATA_DIR: &str = r"D://mod//.saferoom";
 const MOD_ROOT: &str = r"D://mod";
@@ -73,6 +88,11 @@ enum ConfirmAction {
     DeleteMods { files: Vec<String>, permanent: bool },
     DisbandGroup { id: String },
     ClearDownloads,
+    ResetTraffic,
+    ImportBundle(PathBuf),
+    WriteSteamArgs,
+    StartUpdateCheck,
+    RunAudit(JobKind),
 }
 
 /// 右键菜单项（对应原版 `ContextMenu.vue` / `ContextMenuItem`）
@@ -137,6 +157,63 @@ enum Block {
     Group(usize),
 }
 
+/// 校验 / 质检 / 冲突检测对话框的状态（结果由后台线程算完塞回来）
+struct AuditDialog {
+    kind: JobKind,
+    running: bool,
+    rows: Vec<audit::ModCheck>,
+    conflicts: Vec<audit::ConflictGroup>,
+    scanned: usize,
+    failed: Vec<String>,
+    total_paths: usize,
+    elapsed_ms: u64,
+    /// 质检：只看异常（提示 + 无效）
+    only_bad: bool,
+    /// 冲突：只看和某个 MOD 有关的
+    focus: Option<String>,
+}
+
+/// 「MOD 清单」对话框状态（lists.json 的内存副本）
+struct ListsDialog {
+    lists: Vec<lists::ModList>,
+    selected: usize,
+    /// 新建清单的名字输入框（Some = 正在新建）
+    creating: Option<rune::TextEdit>,
+    /// 重命名：(清单 id, 输入框)
+    renaming: Option<(String, rune::TextEdit)>,
+    error: Option<String>,
+}
+
+/// 「检查更新」对话框状态
+struct UpdateDialog {
+    running: bool,
+    scanned: usize,
+    rows: Vec<updates::UpdateRow>,
+    elapsed_ms: u64,
+    /// 只看有新版 / 失败的
+    only_newer: bool,
+}
+
+/// 配置备份对话框状态（导出 / 导入）
+struct BundleDialog {
+    error: Option<String>,
+}
+
+/// 「迁移 MOD 库」对话框状态
+struct MigrateBox {
+    lib_id: String,
+    source: String,
+    target: rune::TextEdit,
+    error: Option<String>,
+}
+
+/// 目录选择对话框状态（游戏目录「浏览」）
+struct BrowseBox {
+    current: PathBuf,
+    error: Option<String>,
+    go_input: rune::TextEdit,
+}
+
 struct App {
     kit: Kit,
     mods: Vec<ModItem>,
@@ -157,6 +234,40 @@ struct App {
     order_editing: bool,
     /// 多选中的 MOD（按 `key` 记，卡片 Ctrl/Shift 点击勾选）
     picked: Vec<String>,
+    // ---- 库页 · 标签筛选 ----
+    /// 选中的标签（原始值；命中任一即可）
+    tag_sel: Vec<String>,
+    tag_open: bool,
+    tag_kw: rune::TextEdit,
+    /// 「标签」按钮在窗口里的位置（弹层贴它下面）
+    tag_rect: [f32; 4],
+    /// 手动收起 / 展开的标签分类
+    tag_collapsed: HashSet<String>,
+    tag_expanded: HashSet<String>,
+    // ---- 库页 · 校验 / 质检 / 冲突检测 ----
+    audit_running: bool,
+    audit_slot: Arc<Mutex<Option<JobOutcome>>>,
+    audit_dialog: Option<AuditDialog>,
+    audit_checked: usize,
+    // ---- 库页 · 检查更新 ----
+    update_dialog: Option<UpdateDialog>,
+    update_running: bool,
+    update_slot: Arc<Mutex<Option<(Vec<updates::UpdateRow>, u64, usize)>>>,
+    /// 正在解析下载地址的工坊 id（行内「更新」按钮）
+    upd_fetching: Option<String>,
+    upd_slot: Arc<Mutex<Option<(String, Result<WorkshopItem, String>)>>>,
+    // ---- 库页 · 清单 ----
+    lists_dialog: Option<ListsDialog>,
+    // ---- MOD 详情抽屉 ----
+    /// 封面大图灯箱是否打开
+    detail_lightbox: bool,
+    /// 拆包分析缓存：(key, size, 结果)
+    detail_unpack: Option<(String, u64, Option<views::detail::Unpack>)>,
+    /// 正在校验的 MOD key
+    detail_checking: Option<String>,
+    /// 单条校验结果缓存：(key, size, 结果)
+    detail_check: Option<(String, u64, audit::ModCheck)>,
+    detail_check_slot: Arc<Mutex<Option<(String, audit::ModCheck)>>>,
     store: Arc<Mutex<Store>>,
     /// 标题栏当前选中的导航页（0 首页 1 MOD 库 2 工坊 3 下载 4 工具箱 5 设置）
     nav: usize,
@@ -250,6 +361,16 @@ struct App {
     set_ease: usize,
     set_view_mode: usize,
     set_fit: [usize; 4],
+    /// 上一次构建 Kit 时的外观快照（有变化就重建）
+    applied: Appearance,
+    /// 切页方向：+1 向右、-1 向左（视差推进用）
+    page_dir: f32,
+    /// 上一次所在的导航页（判断切页方向）
+    last_nav: usize,
+    /// 是否已越过首帧（首帧启动落点不播切页动画）
+    page_anim_armed: bool,
+    /// 设置页「预览切页动画」的计数器（变了就重放演示盒的过渡）
+    motion_preview: u32,
     set_accel: bool,
     set_ipopt: bool,
     set_net_range: usize,
@@ -266,6 +387,34 @@ struct App {
     set_gamedir_input: rune::TextEdit,
     set_args_input: rune::TextEdit,
     set_cdn_ip: rune::TextEdit,
+    // ---- 设置页 · 真动作 ----
+    key_verifying: bool,
+    key_result: Option<diag::ProbeResult>,
+    key_slot: Arc<Mutex<Option<diag::ProbeResult>>>,
+    net_busy: bool,
+    net_report: Option<diag::NetReport>,
+    net_slot: Arc<Mutex<Option<diag::NetReport>>>,
+    app_update_busy: bool,
+    app_update_result: Option<Result<diag::UpdateCheck, String>>,
+    app_update_slot: Arc<Mutex<Option<Result<diag::UpdateCheck, String>>>>,
+    cdn_busy: bool,
+    cdn_cache: cdn::CdnCache,
+    cdn_error: Option<String>,
+    cdn_slot: Arc<Mutex<Option<Result<Vec<cdn::CdnNode>, String>>>>,
+    meta_busy: bool,
+    meta_report: Option<Result<meta::MetaReport, String>>,
+    meta_slot: Arc<Mutex<Option<Result<meta::MetaReport, String>>>>,
+    /// `saferoom://` 协议状态：(已注册, 是否指向当前 exe, 命令行)
+    deeplink_status: (bool, bool, Option<String>),
+    /// 流量快照（设置页展示用，poll 里刷新）
+    net_snapshot: Option<netstat::Snapshot>,
+    /// 最近一次全库校验的摘要：(检查数, 异常数, 耗时 ms)
+    last_verify: Option<(usize, usize, u64)>,
+    dlg_bundle: Option<BundleDialog>,
+    dlg_migrate: Option<MigrateBox>,
+    dlg_browse: Option<BrowseBox>,
+    migrate_busy: bool,
+    migrate_slot: Arc<Mutex<Option<Result<(String, migrate::MigrateOutcome), String>>>>,
     // ---- 工具箱 · VPK ----
     vpk_input: rune::TextEdit,
     vpk_filter: rune::TextEdit,
@@ -289,6 +438,17 @@ struct App {
     char_page: usize,
     /// 人物资源：选中的资源下标（cat.resources）
     char_pick: Option<usize>,
+    // ---- 工具箱 · 游戏路径 ----
+    vn: Option<vanilla::Index>,
+    vn_error: Option<String>,
+    vn_kw: rune::TextEdit,
+    /// 覆盖筛选：0 全部 / 1 相互覆盖 / 2 单一来源
+    vn_overlap: usize,
+    /// 生效来源筛选：0 全部 / 1 VPK / 2 散装
+    vn_kind: usize,
+    /// 排序：0 路径 A–Z / 1 来源数优先
+    vn_order: usize,
+    vn_page: usize,
     // ---- 工具箱 · 音效缓存 ----
     sc_dir: rune::TextEdit,
     sc_view: u8,
@@ -343,6 +503,61 @@ struct App {
 }
 
 impl App {
+    /// 由界面上的外观状态（设置页的 set_* 字段）拼出外观快照
+    pub fn appearance_now(&self) -> Appearance {
+        Appearance {
+            dark: self.set_dark,
+            skin: if self.set_skin == 1 { Skin::Wuli } else { Skin::Liubai },
+            accent: Accent::ALL[self.set_accent.min(Accent::ALL.len() - 1)],
+            font_scale: self.set_font_scale.min(theme::FONT_ZOOMS.len() - 1),
+            motion: MotionEffect::ALL[self.set_motion.min(MotionEffect::ALL.len() - 1)],
+            motion_ms: self.set_motion_ms.clamp(100, 600),
+            ease: MotionEase::ALL[self.set_ease.min(MotionEase::ALL.len() - 1)],
+            fit: self.set_fit,
+            view_mode: self.set_view_mode.min(2),
+        }
+    }
+
+    /// 外观有变化时：重建 Kit / 全局令牌，并把各项写回 settings 字段（由 `sync_settings` 落盘）。
+    /// 返回 true 表示这一帧需要重新渲染。
+    fn sync_appearance(&mut self) -> bool {
+        // 切页方向：导航页变化时记一下（视差推进用）
+        if self.nav != self.last_nav {
+            self.page_dir = if self.nav > self.last_nav { 1.0 } else { -1.0 };
+            self.last_nav = self.nav;
+        }
+        let app = self.appearance_now();
+        if app == self.applied {
+            return false;
+        }
+        let prev = self.applied;
+        self.kit = build_kit(&app);
+        self.applied = app;
+        let fit_str = |v: usize| if v == 1 { "contain" } else { "cover" }.to_owned();
+        self.settings.theme = Some(if app.dark { "dark" } else { "light" }.to_owned());
+        self.settings.skin = Some(app.skin.key().to_owned());
+        self.settings.accent = Some(app.accent.key().to_owned());
+        self.settings.font_scale = Some(["sm", "md", "lg", "xl"][app.font_scale.min(3)].to_owned());
+        self.settings.view_mode = Some(theme::VIEW_MODE_KEYS[app.view_mode.min(2)].to_owned());
+        self.settings.page_motion = Some(app.motion.key().to_owned());
+        self.settings.page_motion_ms = Some(app.motion_ms);
+        self.settings.page_motion_ease = Some(app.ease.key().to_owned());
+        self.settings.cover_fit = Some(CoverFitCfg {
+            workshop: Some(fit_str(app.fit[0])),
+            card: Some(fit_str(app.fit[1])),
+            row: Some(fit_str(app.fit[2])),
+            detail: Some(fit_str(app.fit[3])),
+        });
+        // 列表显示方式反过来驱动库页的 view（大图 0 / 表格 1 / 缩略图 2）
+        if app.view_mode != prev.view_mode {
+            self.view = view_for_mode(app.view_mode);
+            if self.view != 1 {
+                self.order_editing = false;
+            }
+        }
+        true
+    }
+
     fn recompute(&mut self) {
         let q = self.query.text.trim().to_lowercase();
         let filter = self.filter;
@@ -353,6 +568,23 @@ impl App {
             3 => m.is_workshop,
             _ => !m.is_workshop,
         };
+        // 标签筛选：按设置里的标签来源（工坊 / 内容）取标签，选中多个时命中任一即可
+        let content_source = self.settings.tag_source.as_deref() == Some("content");
+        fn pick_tags<'a>(m: &'a ModItem, content: bool) -> &'a [String] {
+            if content {
+                &m.content_tags
+            } else {
+                &m.tags
+            }
+        }
+        let tag_sel = &self.tag_sel;
+        let tag_ok = |m: &ModItem| {
+            tag_sel.is_empty()
+                || tag_sel
+                    .iter()
+                    .any(|t| pick_tags(m, content_source).iter().any(|x| x == t))
+        };
+        let visible = |m: &ModItem| filter_ok(m) && tag_ok(m);
         // 每个 MOD（按 key 小写）属于哪个合集
         let mut group_of: HashMap<String, usize> = HashMap::new();
         for (gi, g) in self.groups.iter().enumerate() {
@@ -407,7 +639,7 @@ impl App {
             }
             let name_hit = q.is_empty() || g.name.to_lowercase().contains(&q);
             let q_ok = name_hit || members.iter().any(|&i| self.mods[i].matches(&q));
-            let f_ok = filter == 0 || members.iter().any(|&i| filter_ok(&self.mods[i]));
+            let f_ok = filter == 0 || members.iter().any(|&i| visible(&self.mods[i]));
             if q_ok && f_ok {
                 visible_groups.push((gi, members));
             }
@@ -429,7 +661,7 @@ impl App {
                             shown.push(Block::Group(gi));
                             if self.expanded_groups.contains(&self.groups[gi].id) {
                                 for &mi in members {
-                                    if filter_ok(&self.mods[mi])
+                                    if visible(&self.mods[mi])
                                         && (q.is_empty() || self.mods[mi].matches(&q))
                                     {
                                         shown.push(Block::Mod(mi));
@@ -440,7 +672,7 @@ impl App {
                     }
                     continue;
                 }
-                if (q.is_empty() || self.mods[i].matches(&q)) && filter_ok(&self.mods[i]) {
+                if (q.is_empty() || self.mods[i].matches(&q)) && visible(&self.mods[i]) {
                     shown.push(Block::Mod(i));
                 }
             }
@@ -450,7 +682,7 @@ impl App {
                 .copied()
                 .filter(|&i| {
                     let k = self.mods[i].key.replace('\\', "/").to_ascii_lowercase();
-                    !group_of.contains_key(&k) && filter_ok(&self.mods[i])
+                    !group_of.contains_key(&k) && visible(&self.mods[i])
                 })
                 .collect();
             match self.sort {
@@ -482,7 +714,7 @@ impl App {
                 shown.push(Block::Group(gi));
                 if self.expanded_groups.contains(&self.groups[gi].id) {
                     for mi in members {
-                        if filter_ok(&self.mods[mi])
+                        if visible(&self.mods[mi])
                             && (q.is_empty() || self.mods[mi].matches(&q))
                         {
                             shown.push(Block::Mod(mi));
@@ -495,6 +727,500 @@ impl App {
             }
         }
         self.shown = shown;
+    }
+
+    // ---- 检查更新 ----
+    fn start_update_check(&mut self) {
+        self.start_update_check_inner(false);
+    }
+
+    fn start_update_check_inner(&mut self, skip_confirm: bool) {
+        if self.update_running {
+            self.toast_info("正在检查更新，请稍候");
+            return;
+        }
+        let idxs: Vec<usize> = if !self.picked.is_empty() {
+            self.picked_indices()
+        } else {
+            self.mods
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| !m.archived && !m.workshop_id.is_empty())
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let mut items: Vec<(String, String, String, Option<u64>)> = Vec::new();
+        for i in idxs {
+            let Some(m) = self.mods.get(i) else { continue };
+            if m.archived || m.workshop_id.is_empty() {
+                continue;
+            }
+            items.push((
+                m.key.clone(),
+                m.custom_title.clone().unwrap_or_else(|| m.title.clone()),
+                m.workshop_id.clone(),
+                m.workshop_updated,
+            ));
+        }
+        if items.is_empty() {
+            self.toast_info("没有工坊来源的 MOD 可检查（本地导入的 MOD 不参与更新检查）");
+            return;
+        }
+        let n = items.len();
+        let threshold = self.settings.bulk_confirm_threshold.unwrap_or(20);
+        if !skip_confirm && threshold > 0 && n > threshold as usize {
+            self.confirm = Some(ConfirmBox {
+                title: format!("要检查 {n} 个 MOD 的更新？"),
+                message: format!("超过「批量操作前确认」阈值（{threshold} 个）。"),
+                detail: "整库检查会连续请求工坊接口，数量多时耗时较长，也容易触发 Steam 限流。"
+                    .to_owned(),
+                confirm_text: "开始检查".to_owned(),
+                cancel_text: "取消".to_owned(),
+                danger: false,
+                action: ConfirmAction::StartUpdateCheck,
+            });
+            return;
+        }
+        self.update_dialog = Some(UpdateDialog {
+            running: true,
+            scanned: n,
+            rows: Vec::new(),
+            elapsed_ms: 0,
+            only_newer: false,
+        });
+        self.update_running = true;
+        let root = self.active_lib_root();
+        let settings = self.settings.clone();
+        let slot = self.update_slot.clone();
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let rows = updates::run(&root, &items, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((rows, t.elapsed().as_millis() as u64, n));
+            }
+        });
+    }
+
+    /// 行内「更新」：先把工坊条目解析出下载地址，再交给下载页的下载任务
+    fn start_mod_update(&mut self, id: &str) {
+        if self.upd_fetching.is_some() {
+            self.toast_info("正在解析上一个更新，请稍候");
+            return;
+        }
+        self.upd_fetching = Some(id.to_owned());
+        let settings = self.settings.clone();
+        let slot = self.upd_slot.clone();
+        let id2 = id.to_owned();
+        std::thread::spawn(move || {
+            let res = net::fetch_item(&id2, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((id2, res));
+            }
+        });
+    }
+
+    // ---- MOD 详情抽屉 ----
+    /// 抽屉里的「校验」：对单个 MOD 读 VPK、算条目 CRC 并给出质检结论（后台线程）
+    fn detail_verify(&mut self, idx: usize) {
+        let Some(m) = self.mods.get(idx) else { return };
+        if self.detail_checking.as_deref() == Some(m.key.as_str()) {
+            return;
+        }
+        let key = m.key.clone();
+        let title = m
+            .custom_title
+            .clone()
+            .unwrap_or_else(|| m.title.clone());
+        let size = m.size;
+        if let Ok(mut g) = self.detail_check_slot.lock() {
+            *g = None;
+        }
+        self.detail_checking = Some(key.clone());
+        let root = self.active_lib_root();
+        let slot = self.detail_check_slot.clone();
+        std::thread::spawn(move || {
+            let mc = audit::inspect(&root, &key, &title, size, true, false);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((key, mc));
+            }
+        });
+    }
+
+    /// 抽屉缓存同步（每帧开头调用，只在 key/size 变化或结果回来时做事）
+    fn sync_detail(&mut self) {
+        let Some(idx) = self.selected else {
+            self.detail_lightbox = false;
+            return;
+        };
+        let Some((key, size)) = self.mods.get(idx).map(|m| (m.key.clone(), m.size)) else {
+            self.selected = None;
+            self.detail_lightbox = false;
+            return;
+        };
+        // 拆包分析：选中项或文件大小变了才重新读目录树
+        let stale = !matches!(&self.detail_unpack, Some((k, sz, _)) if k == &key && *sz == size);
+        if stale {
+            let root = self.active_lib_root();
+            let res = views::detail::unpack(&root, &key);
+            self.detail_unpack = Some((key.clone(), size, res));
+        }
+        // 校验结果回收（缓存按被校验那条 MOD 自己的列表大小记，避免切换选中后对不上）
+        if let Ok(mut g) = self.detail_check_slot.lock() {
+            if let Some((k, mc)) = g.take() {
+                if self.detail_checking.as_deref() == Some(k.as_str()) {
+                    self.detail_checking = None;
+                }
+                let sz = self
+                    .mods
+                    .iter()
+                    .find(|m| m.key == k)
+                    .map(|m| m.size)
+                    .unwrap_or(size);
+                self.detail_check = Some((k, sz, mc));
+            }
+        }
+        // 没缓存、也没在跑：自动校验一次
+        let have = matches!(&self.detail_check, Some((k, sz, _)) if k == &key && *sz == size);
+        let running = self.detail_checking.as_deref() == Some(key.as_str());
+        if !have && !running {
+            self.detail_verify(idx);
+        }
+    }
+
+    // ---- 清单（lists.json） ----
+    fn open_lists_dialog(&mut self) {
+        let root = self.active_lib_root();
+        let lists = lists::load(&root);
+        self.lists_dialog = Some(ListsDialog {
+            lists,
+            selected: 0,
+            creating: None,
+            renaming: None,
+            error: None,
+        });
+    }
+
+    fn list_new_input(&mut self) -> &mut rune::TextEdit {
+        self.lists_dialog
+            .as_mut()
+            .unwrap()
+            .creating
+            .as_mut()
+            .unwrap()
+    }
+
+    fn list_rename_input(&mut self) -> &mut rune::TextEdit {
+        &mut self
+            .lists_dialog
+            .as_mut()
+            .unwrap()
+            .renaming
+            .as_mut()
+            .unwrap()
+            .1
+    }
+
+    /// 把对话框里的清单写回 lists.json
+    fn lists_persist(&mut self) {
+        let root = self.active_lib_root();
+        let Some(d) = self.lists_dialog.as_ref() else { return };
+        match lists::save(&root, &d.lists) {
+            Ok(()) => {
+                if let Some(d) = self.lists_dialog.as_mut() {
+                    d.error = None;
+                }
+            }
+            Err(e) => {
+                if let Some(d) = self.lists_dialog.as_mut() {
+                    d.error = Some(e.clone());
+                }
+                self.toast_err(format!("保存清单失败：{e}"));
+            }
+        }
+    }
+
+    fn lists_create(&mut self, name: &str) {
+        let now = data::now_millis();
+        let items: Vec<lists::ListItem> = self
+            .picked_indices()
+            .into_iter()
+            .filter_map(|i| self.mods.get(i))
+            .filter(|m| !m.archived)
+            .map(lists::item_of_mod)
+            .collect();
+        let n_items = items.len();
+        let Some(d) = self.lists_dialog.as_mut() else { return };
+        match lists::create(&mut d.lists, name, items, now) {
+            Ok(id) => {
+                d.selected = d.lists.iter().position(|l| l.id == id).unwrap_or(0);
+                d.creating = None;
+                d.error = None;
+                if n_items > 0 {
+                    self.picked.clear();
+                    self.recompute();
+                }
+                self.lists_persist();
+                self.toast(format!(
+                    "已新建清单「{}」{}",
+                    name.trim(),
+                    if n_items > 0 {
+                        format!(" · 加入 {n_items} 个选中的 MOD")
+                    } else {
+                        String::new()
+                    }
+                ));
+            }
+            Err(e) => {
+                if let Some(d) = self.lists_dialog.as_mut() {
+                    d.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn lists_add_picked(&mut self, id: &str) {
+        let items: Vec<lists::ListItem> = self
+            .picked_indices()
+            .into_iter()
+            .filter_map(|i| self.mods.get(i))
+            .filter(|m| !m.archived)
+            .map(lists::item_of_mod)
+            .collect();
+        if items.is_empty() {
+            self.toast_info("先在库页勾选要加入清单的 MOD");
+            return;
+        }
+        let now = data::now_millis();
+        let Some(d) = self.lists_dialog.as_mut() else { return };
+        let Some(list) = d.lists.iter_mut().find(|l| l.id == id) else { return };
+        let added = lists::add_items(list, items, now);
+        let total = list.mods.len();
+        let name = list.name.clone();
+        d.error = None;
+        if added > 0 {
+            self.lists_persist();
+            self.toast(format!("已向清单「{name}」加入 {added} 个 MOD（共 {total} 个）"));
+        } else {
+            self.toast_info(format!("选中的 MOD 已经都在清单「{name}」里了"));
+        }
+    }
+
+    fn lists_remove_item(&mut self, id: &str, file: &str) {
+        let now = data::now_millis();
+        let Some(d) = self.lists_dialog.as_mut() else { return };
+        if let Some(list) = d.lists.iter_mut().find(|l| l.id == id) {
+            if lists::remove_item(list, file, now) {
+                self.lists_persist();
+            }
+        }
+    }
+
+    fn lists_rename(&mut self, id: &str, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            if let Some(d) = self.lists_dialog.as_mut() {
+                d.error = Some("清单名称不能为空".to_owned());
+            }
+            return;
+        }
+        let Some(d) = self.lists_dialog.as_mut() else { return };
+        if d.lists.iter().any(|l| l.id != id && l.name == name) {
+            d.error = Some(format!("已经有叫「{name}」的清单了"));
+            return;
+        }
+        let now = data::now_millis();
+        if let Some(list) = d.lists.iter_mut().find(|l| l.id == id) {
+            list.name = name.to_owned();
+            list.updated_at = now;
+        }
+        d.renaming = None;
+        self.lists_persist();
+        self.toast(format!("已重命名为「{name}」"));
+    }
+
+    fn lists_delete(&mut self, id: &str) {
+        let Some(d) = self.lists_dialog.as_mut() else { return };
+        let Some(pos) = d.lists.iter().position(|l| l.id == id) else { return };
+        let removed = d.lists.remove(pos);
+        if d.selected >= d.lists.len() {
+            d.selected = d.lists.len().saturating_sub(1);
+        }
+        d.renaming = None;
+        self.lists_persist();
+        self.toast(format!("已删除清单「{}」（库里的 VPK 文件未改动）", removed.name));
+    }
+
+    /// 应用清单：启用清单内的 MOD、关闭清单外的 MOD，并写回 state.json 与游戏目录
+    fn lists_apply(&mut self, id: &str) {
+        let Some(list) = self
+            .lists_dialog
+            .as_ref()
+            .and_then(|d| d.lists.iter().find(|l| l.id == id).cloned())
+        else {
+            return;
+        };
+        let set: HashSet<String> = list
+            .mods
+            .iter()
+            .map(|i| i.file.replace('\\', "/").to_ascii_lowercase())
+            .collect();
+        let mut updates: Vec<(String, bool)> = Vec::new();
+        let mut on = 0usize;
+        let mut off = 0usize;
+        for m in self.mods.iter_mut().filter(|m| !m.archived) {
+            let want = set.contains(&m.key.replace('\\', "/").to_ascii_lowercase());
+            if m.enabled != want {
+                m.enabled = want;
+                updates.push((m.key.clone(), want));
+                if want {
+                    on += 1;
+                } else {
+                    off += 1;
+                }
+            }
+        }
+        let missing = list
+            .mods
+            .iter()
+            .filter(|it| {
+                let t = it.file.replace('\\', "/").to_ascii_lowercase();
+                !self
+                    .mods
+                    .iter()
+                    .any(|m| !m.archived && m.key.replace('\\', "/").to_ascii_lowercase() == t)
+            })
+            .count();
+        if !updates.is_empty() {
+            for (k, on) in &updates {
+                if *on {
+                    self.enabled.insert(k.clone());
+                } else {
+                    self.enabled.remove(k);
+                }
+            }
+            let root = self.active_lib_root();
+            if let Err(e) = data::update_enabled_state(&root, &updates) {
+                self.toast_err(format!("保存启用状态失败：{e}"));
+            }
+            self.sync_game_addons();
+            self.recompute();
+        }
+        let mut msg = format!("已应用清单《{}》：启用 {} 个，关闭 {} 个", list.name, on, off);
+        if missing > 0 {
+            msg.push_str(&format!("（{missing} 个条目不在库里）"));
+        }
+        self.toast(msg);
+    }
+
+    // ---- 标签筛选 ----
+    fn tag_source_content(&self) -> bool {
+        self.settings.tag_source.as_deref() == Some("content")
+    }
+
+    /// 勾选 / 取消一个标签并重算列表
+    fn toggle_tag(&mut self, raw: &str) {
+        if let Some(pos) = self.tag_sel.iter().position(|t| t == raw) {
+            self.tag_sel.remove(pos);
+        } else {
+            self.tag_sel.push(raw.to_owned());
+        }
+        self.recompute();
+    }
+
+    /// 整组全选 / 全不选
+    fn toggle_tag_group(&mut self, raws: &[String], all_on: bool) {
+        if all_on {
+            for r in raws {
+                if !self.tag_sel.iter().any(|t| t == r) {
+                    self.tag_sel.push(r.clone());
+                }
+            }
+        } else {
+            self.tag_sel.retain(|t| !raws.iter().any(|r| r == t));
+        }
+        self.recompute();
+    }
+
+    fn clear_tags(&mut self) {
+        if self.tag_sel.is_empty() {
+            return;
+        }
+        self.tag_sel.clear();
+        self.recompute();
+    }
+
+    // ---- 校验 / 质检 / 冲突检测 ----
+    fn start_audit(&mut self, kind: JobKind) {
+        self.start_audit_inner(kind, false);
+    }
+
+    fn start_audit_inner(&mut self, kind: JobKind, skip_confirm: bool) {
+        if self.audit_running {
+            self.toast_info("已有检查正在进行，请等它跑完");
+            return;
+        }
+        let mut items: Vec<(String, String, u64)> = Vec::new();
+        if self.picked.is_empty() {
+            for m in self.mods.iter().filter(|m| !m.archived) {
+                items.push((
+                    m.key.clone(),
+                    m.custom_title.clone().unwrap_or_else(|| m.title.clone()),
+                    m.size,
+                ));
+            }
+        } else {
+            for i in self.picked_indices() {
+                let m = &self.mods[i];
+                items.push((
+                    m.key.clone(),
+                    m.custom_title.clone().unwrap_or_else(|| m.title.clone()),
+                    m.size,
+                ));
+            }
+        }
+        if items.is_empty() {
+            self.toast_info("没有可检查的 MOD");
+            return;
+        }
+        let n = items.len();
+        let threshold = self.settings.bulk_confirm_threshold.unwrap_or(20);
+        if !skip_confirm
+            && matches!(kind, JobKind::Qc | JobKind::Conflict)
+            && threshold > 0
+            && n > threshold as usize
+        {
+            self.confirm = Some(ConfirmBox {
+                title: format!("要对 {n} 个 MOD 执行批量检查？"),
+                message: format!("超过「批量操作前确认」阈值（{threshold} 个）。"),
+                detail: "质检与冲突检测都要逐个读 VPK 目录树，数量多时耗时较长。".to_owned(),
+                confirm_text: "开始".to_owned(),
+                cancel_text: "取消".to_owned(),
+                danger: false,
+                action: ConfirmAction::RunAudit(kind),
+            });
+            return;
+        }
+        self.audit_dialog = Some(AuditDialog {
+            kind,
+            running: true,
+            rows: Vec::new(),
+            conflicts: Vec::new(),
+            scanned: n,
+            failed: Vec::new(),
+            total_paths: 0,
+            elapsed_ms: 0,
+            only_bad: false,
+            focus: None,
+        });
+        self.audit_running = true;
+        let root = self.active_lib_root();
+        let slot = self.audit_slot.clone();
+        std::thread::spawn(move || {
+            let out = audit::run(&root, kind, &items);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(out);
+            }
+        });
     }
 
     /// 发起一次工坊解析（后台线程请求 Steam 接口，`poll` 里取回结果）
@@ -701,12 +1427,27 @@ impl App {
         }
     }
 
-    /// 切换工具箱页签；进入「人物资源」时首次自动扫描
+    /// 切换工具箱页签；进入「人物资源 / 游戏路径」时首次自动加载
     pub(crate) fn enter_tool_tab(&mut self, i: usize) {
         self.tool_tab = i;
         if i == 7 && self.char_catalog.is_none() && self.char_error.is_none() {
             self.scan_characters();
         }
+        if i == 6 && self.vn.is_none() && self.vn_error.is_none() {
+            self.vn_load();
+        }
+    }
+
+    fn vn_load(&mut self) {
+        self.vn_error = None;
+        let dir = self.settings.game_dir();
+        if dir.is_none() {
+            self.vn = None;
+            self.vn_error = Some("还没有定位到游戏目录，请先在「设置 → 游戏目录」里指定".to_owned());
+            return;
+        }
+        self.vn = Some(vanilla::load(dir.as_deref()));
+        self.vn_page = 0;
     }
 
     /// 解析一个 VTF 文件
@@ -1373,7 +2114,351 @@ impl App {
         self.persist("gameDir", serde_json::json!(loc.game_dir));
         self.persist("gameDirSource", serde_json::json!(loc.source));
         self.sync_libraries_raw();
+        self.set_gamedir_input = rune::TextEdit::new(&loc.game_dir);
         self.toast(format!("已找到游戏目录：{}", loc.game_dir));
+    }
+
+    // ---- 设置页 · 真动作 ----
+
+    /// 「验证密钥」：用官方接口打一次，不保存；草稿框里有字就验草稿，否则验已存的。
+    fn start_key_verify(&mut self) {
+        if self.key_verifying {
+            return;
+        }
+        let typed = self.set_key_input.text.trim().to_owned();
+        let key = if !typed.is_empty() {
+            if diag::check_key_format(&typed).is_none() {
+                self.toast_err("Steam Web API Key 应该是 32 位十六进制字符串（可在 steamcommunity.com/dev/apikey 申请）");
+                return;
+            }
+            typed
+        } else {
+            match self.settings.steam_api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(k) => k.to_owned(),
+                None => {
+                    self.toast_err("还没填写 Steam Web API Key");
+                    return;
+                }
+            }
+        };
+        self.key_verifying = true;
+        self.key_result = None;
+        let slot = self.key_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = diag::verify_key(&key, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 「开始测试」：七条链路并行探测。
+    fn start_netcheck(&mut self) {
+        if self.net_busy {
+            return;
+        }
+        self.net_busy = true;
+        let slot = self.net_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = diag::netcheck(&settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 在线更新：检查 latest.json（程序自身版本，不是 MOD 更新）。
+    fn start_app_update_check(&mut self) {
+        if self.app_update_busy {
+            return;
+        }
+        self.app_update_busy = true;
+        self.app_update_result = None;
+        let slot = self.app_update_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = diag::check_update(&settings, theme::VERSION);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 「重新测速」：DoH 取候选 + TCP 握手测速。
+    fn start_cdn_measure(&mut self) {
+        if self.cdn_busy {
+            return;
+        }
+        self.cdn_busy = true;
+        self.cdn_error = None;
+        let slot = self.cdn_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = cdn::measure(&settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 「按最新标准重刷 meta.json」。
+    fn start_meta_normalize(&mut self) {
+        if self.meta_busy {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            self.toast_err("还没有可用的自建库，先建一个库再刷");
+            return;
+        };
+        if lib.kind == "game" {
+            self.toast_err("游戏库的 addons 归 Steam 管，不能往里写状态文件；换成自建库再刷");
+            return;
+        }
+        let root = PathBuf::from(&lib.path);
+        if !root.is_dir() {
+            self.toast_err(format!("库目录不存在：{}", lib.path));
+            return;
+        }
+        self.meta_busy = true;
+        self.meta_report = None;
+        let slot = self.meta_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = meta::normalize(&root, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 注册 `saferoom://` 到当前用户注册表（指向当前 exe）。
+    fn register_deeplink(&mut self) {
+        match diag::register_protocol() {
+            Ok(_) => {
+                self.deeplink_status = diag::protocol_status();
+                self.toast("已把 saferoom:// 指向当前程序");
+            }
+            Err(e) => self.toast_err(e),
+        }
+    }
+
+    fn open_traffic_reset_confirm(&mut self) {
+        self.confirm = Some(ConfirmBox {
+            title: "清零流量统计？".to_owned(),
+            message: String::new(),
+            detail: "「本次运行」「今天」「累计」三档会一起归零，已经记下的数据没法恢复。".to_owned(),
+            confirm_text: "清零".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: true,
+            action: ConfirmAction::ResetTraffic,
+        });
+    }
+
+    // ---- 配置备份（导出 / 导入） ----
+
+    fn open_bundle_dialog(&mut self) {
+        self.dlg_bundle = Some(BundleDialog { error: None });
+    }
+
+    /// 导出配置到 `<配置目录>/backups/saferoom-config-<时间>.json`。
+    fn bundle_export_now(&mut self) {
+        match bundle::export(None) {
+            Ok((path, count, bytes, missing)) => {
+                let miss = if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!("；本地没有：{}", missing.join("、"))
+                };
+                self.toast(format!(
+                    "已导出 {count} 项配置（{}），保存在 {}{miss}",
+                    human_size(bytes),
+                    path.to_string_lossy()
+                ));
+            }
+            Err(e) => {
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = Some(e.clone());
+                }
+                self.toast_err(e);
+            }
+        }
+    }
+
+    fn confirm_import_bundle(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        self.confirm = Some(ConfirmBox {
+            title: "导入配置备份？".to_owned(),
+            message: format!("将用 {name} 覆盖本机配置目录里的同名文件（覆盖前会先备份当前文件）。"),
+            detail: "导入后需要重启程序才会全部生效；MOD 文件与库目录不受影响。".to_owned(),
+            confirm_text: "导入".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: true,
+            action: ConfirmAction::ImportBundle(path),
+        });
+    }
+
+    fn import_bundle(&mut self, path: &Path) {
+        match bundle::import(path) {
+            Ok((n, names)) => {
+                // 导入后磁盘上的 settings.json 变了：同步内存里的 raw / 快照，避免后续界面改动把导入内容盖回去
+                self.settings_raw = data::load_settings_raw();
+                self.settings_snapshot =
+                    serde_json::to_value(&self.settings).unwrap_or_else(|_| serde_json::json!({}));
+                self.netstat_reload();
+                self.dlg_bundle = None;
+                self.toast(format!("已导入 {n} 项配置（{}），重启程序后生效", names.join("、")));
+            }
+            Err(e) => {
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = Some(e.clone());
+                }
+                self.toast_err(e);
+            }
+        }
+    }
+
+    /// 重置后重读流量账（导入 netstat.json 之后用）。
+    fn netstat_reload(&mut self) {
+        netstat::init(&data::config_dir());
+        self.net_snapshot = Some(netstat::snapshot());
+    }
+
+    // ---- 库迁移 ----
+
+    fn open_migrate_dialog(&mut self, lib_id: &str) {
+        let Some(lib) = self.settings.libraries.iter().find(|l| l.id == lib_id) else {
+            return;
+        };
+        if lib.kind != "folder" {
+            self.toast_err("游戏库路径由 Steam 管理，不能迁移");
+            return;
+        }
+        self.dlg_migrate = Some(MigrateBox {
+            lib_id: lib.id.clone(),
+            source: lib.path.clone(),
+            target: rune::TextEdit::new(""),
+            error: None,
+        });
+    }
+
+    fn migrate_input(&mut self) -> &mut rune::TextEdit {
+        &mut self.dlg_migrate.as_mut().unwrap().target
+    }
+
+    fn submit_migrate_dialog(&mut self) {
+        if self.migrate_busy {
+            return;
+        }
+        let Some(d) = self.dlg_migrate.as_ref() else { return };
+        let target = d.target.text.trim().to_owned();
+        if target.is_empty() {
+            if let Some(d) = self.dlg_migrate.as_mut() {
+                d.error = Some("请填写新的库目录路径".to_owned());
+            }
+            return;
+        }
+        let lib_id = d.lib_id.clone();
+        let source = d.source.clone();
+        if let Some(d) = self.dlg_migrate.as_mut() {
+            d.error = None;
+        }
+        self.migrate_busy = true;
+        let slot = self.migrate_slot.clone();
+        std::thread::spawn(move || {
+            let r = migrate::move_library(&source, &target).map(|o| (lib_id, o));
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    // ---- 目录选择（游戏目录「浏览」） ----
+
+    fn open_browse_dialog(&mut self) {
+        let typed = self.set_gamedir_input.text.trim().trim_matches('"').to_owned();
+        let mut current = PathBuf::from(&typed);
+        if !current.is_dir() {
+            current = self
+                .settings
+                .game_dir()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| {
+                    let drives = ["C:\\", "D:\\", "E:\\", "F:\\"];
+                    drives
+                        .iter()
+                        .map(PathBuf::from)
+                        .find(|p| p.is_dir())
+                        .unwrap_or_else(|| PathBuf::from("C:\\"))
+                });
+        }
+        let go = rune::TextEdit::new(&current.to_string_lossy().to_string());
+        self.dlg_browse = Some(BrowseBox {
+            current,
+            error: None,
+            go_input: go,
+        });
+    }
+
+    fn browse_go_input(&mut self) -> &mut rune::TextEdit {
+        &mut self.dlg_browse.as_mut().unwrap().go_input
+    }
+
+    fn browse_goto(&mut self, dir: &str) {
+        let p = PathBuf::from(dir.trim().trim_matches('"'));
+        if p.is_dir() {
+            if let Some(d) = self.dlg_browse.as_mut() {
+                d.current = p;
+                d.error = None;
+            }
+        } else if let Some(d) = self.dlg_browse.as_mut() {
+            d.error = Some(format!("目录不存在：{}", p.display()));
+        }
+    }
+
+    fn browse_choose(&mut self, dir: PathBuf) {
+        let text = dir.to_string_lossy().to_string();
+        self.set_gamedir_input = rune::TextEdit::new(&text);
+        self.settings.game_dir = Some(text.clone());
+        self.dlg_browse = None;
+        self.toast(format!("已选择游戏目录：{text}（点「保存」确认）"));
+    }
+
+    // ---- 写入 Steam 启动选项 ----
+
+    fn sync_steam_args_confirm(&mut self) {
+        self.confirm = Some(ConfirmBox {
+            title: "写入 Steam 启动选项？".to_owned(),
+            message: "会把当前启动选项写进 Steam 的 localconfig.vdf（L4D2 / app 550）。".to_owned(),
+            detail: "需要先完全退出 Steam，否则它退出时会把旧值写回去。写入前会自动备份 localconfig.vdf。"
+                .to_owned(),
+            confirm_text: "写入 Steam".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: false,
+            action: ConfirmAction::WriteSteamArgs,
+        });
+    }
+
+    fn sync_steam_args(&mut self) {
+        let args = self.set_args_input.text.trim().to_owned();
+        match steamcfg::sync_launch_options(&args) {
+            Ok(r) => {
+                if r.changed {
+                    let prev = r.previous.unwrap_or_else(|| "（空）".to_owned());
+                    self.toast(format!(
+                        "已写入 Steam 启动选项，下次从 Steam 启动就生效（原值：{prev}）"
+                    ));
+                } else {
+                    self.toast("Steam 里的启动选项已经和这里一致，无需修改");
+                }
+            }
+            Err(e) => self.toast_err(e),
+        }
     }
 
     fn active_lib_root(&self) -> PathBuf {
@@ -1604,6 +2689,15 @@ impl App {
             ConfirmAction::DeleteMods { files, permanent } => self.delete_mods(files, permanent),
             ConfirmAction::DisbandGroup { id } => self.delete_group(&id),
             ConfirmAction::ClearDownloads => self.clear_downloads(),
+            ConfirmAction::ResetTraffic => {
+                netstat::reset();
+                self.net_snapshot = Some(netstat::snapshot());
+                self.toast("流量统计已清零");
+            }
+            ConfirmAction::ImportBundle(path) => self.import_bundle(&path),
+            ConfirmAction::WriteSteamArgs => self.sync_steam_args(),
+            ConfirmAction::StartUpdateCheck => self.start_update_check_inner(true),
+            ConfirmAction::RunAudit(kind) => self.start_audit_inner(kind, true),
         }
     }
 
@@ -2362,6 +3456,22 @@ impl App {
     }
 }
 
+/// 人类可读的字节数（设置页导出提示、迁移完成提示用）
+fn human_size(n: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if n as f64 >= GB {
+        format!("{:.2} GB", n as f64 / GB)
+    } else if n as f64 >= MB {
+        format!("{:.1} MB", n as f64 / MB)
+    } else if n as f64 >= KB {
+        format!("{:.1} KB", n as f64 / KB)
+    } else {
+        format!("{n} B")
+    }
+}
+
 /// 在当前库里找第一个 .vpk：先看库根目录，再看一级子目录（MOD 目录）
 fn find_first_vpk(root: &Path) -> Option<String> {
     let mut subdirs: Vec<PathBuf> = Vec::new();
@@ -2395,6 +3505,7 @@ fn find_first_vpk(root: &Path) -> Option<String> {
 }
 
 fn init() -> App {
+    netstat::init(&data::config_dir());
     let settings = load_settings();
     let settings_raw = data::load_settings_raw();
     let lib_root = settings
@@ -2441,8 +3552,67 @@ fn init() -> App {
     .position(|k| Some(*k) == settings.server_region.as_deref())
     .unwrap_or(0);
     let fav_list = favorites::list();
+    // ---- 外观：从 settings.json 还原到界面状态 ----
+    let set_dark = settings.theme.as_deref() == Some("dark");
+    let set_skin = match settings.skin.as_deref() {
+        Some("wuli") => 1,
+        _ => 0,
+    };
+    let set_accent = settings
+        .accent
+        .as_deref()
+        .and_then(Accent::from_key)
+        .map(|a| Accent::ALL.iter().position(|x| *x == a).unwrap_or(0))
+        .unwrap_or(0);
+    let set_font_scale = match settings.font_scale.as_deref() {
+        Some("sm") => 0,
+        Some("lg") => 2,
+        Some("xl") => 3,
+        _ => 1,
+    };
+    let set_view_mode = match settings.view_mode.as_deref() {
+        Some("grid") => 1,
+        Some("thumb") => 2,
+        _ => 0,
+    };
+    let set_motion = settings
+        .page_motion
+        .as_deref()
+        .and_then(MotionEffect::from_key)
+        .map(|m| MotionEffect::ALL.iter().position(|x| *x == m).unwrap_or(2))
+        .unwrap_or(2);
+    let set_motion_ms = settings.page_motion_ms.unwrap_or(260).clamp(100, 600);
+    let set_ease = settings
+        .page_motion_ease
+        .as_deref()
+        .and_then(MotionEase::from_key)
+        .map(|e| MotionEase::ALL.iter().position(|x| *x == e).unwrap_or(0))
+        .unwrap_or(0);
+    let fit_cfg = settings.cover_fit.clone().unwrap_or_default();
+    let fit_bit = |v: Option<&str>, default: usize| match v {
+        Some("cover") => 0,
+        Some("contain") => 1,
+        _ => default,
+    };
+    let set_fit = [
+        fit_bit(fit_cfg.workshop.as_deref(), 0),
+        fit_bit(fit_cfg.card.as_deref(), 1),
+        fit_bit(fit_cfg.row.as_deref(), 0),
+        fit_bit(fit_cfg.detail.as_deref(), 0),
+    ];
+    let appearance = Appearance {
+        dark: set_dark,
+        skin: if set_skin == 1 { Skin::Wuli } else { Skin::Liubai },
+        accent: Accent::ALL[set_accent.min(Accent::ALL.len() - 1)],
+        font_scale: set_font_scale,
+        motion: MotionEffect::ALL[set_motion.min(MotionEffect::ALL.len() - 1)],
+        motion_ms: set_motion_ms,
+        ease: MotionEase::ALL[set_ease.min(MotionEase::ALL.len() - 1)],
+        fit: set_fit,
+        view_mode: set_view_mode,
+    };
     let mut app = App {
-        kit: build_kit(),
+        kit: build_kit(&appearance),
         mods,
         enabled,
         shown: Vec::new(),
@@ -2453,10 +3623,31 @@ fn init() -> App {
         query: rune::TextEdit::new(""),
         filter: 0,
         sort: 0,
-        view: 0,
+        view: view_for_mode(set_view_mode),
         selected: None,
         order_editing: false,
         picked: Vec::new(),
+        tag_sel: Vec::new(),
+        tag_open: false,
+        tag_kw: rune::TextEdit::new(""),
+        tag_rect: [0.0; 4],
+        tag_collapsed: HashSet::new(),
+        tag_expanded: HashSet::new(),
+        audit_running: false,
+        audit_slot: Arc::new(Mutex::new(None)),
+        audit_dialog: None,
+        audit_checked: 0,
+        update_dialog: None,
+        update_running: false,
+        update_slot: Arc::new(Mutex::new(None)),
+        upd_fetching: None,
+        upd_slot: Arc::new(Mutex::new(None)),
+        lists_dialog: None,
+        detail_lightbox: false,
+        detail_unpack: None,
+        detail_checking: None,
+        detail_check: None,
+        detail_check_slot: Arc::new(Mutex::new(None)),
         store: Arc::new(Mutex::new(Store {
             cache: None,
             thumbs: HashMap::new(),
@@ -2524,15 +3715,20 @@ fn init() -> App {
         xh: views::toolbox::Crosshair::default(),
         xh_bg: 0,
         set_sec: 0,
-        set_dark: false,
-        set_skin: 0,
-        set_accent: 0,
-        set_font_scale: 1,
-        set_motion: 2,
-        set_motion_ms: 260,
-        set_ease: 0,
-        set_view_mode: 0,
-        set_fit: [0, 1, 0, 0],
+        set_dark,
+        set_skin,
+        set_accent,
+        set_font_scale,
+        set_motion,
+        set_motion_ms,
+        set_ease,
+        set_view_mode,
+        set_fit,
+        applied: appearance,
+        page_dir: 1.0,
+        last_nav: 0,
+        page_anim_armed: false,
+        motion_preview: 0,
         set_accel,
         set_ipopt,
         set_net_range: 0,
@@ -2549,6 +3745,30 @@ fn init() -> App {
         set_gamedir_input,
         set_args_input,
         set_cdn_ip,
+        key_verifying: false,
+        key_result: None,
+        key_slot: Arc::new(Mutex::new(None)),
+        net_busy: false,
+        net_report: None,
+        net_slot: Arc::new(Mutex::new(None)),
+        app_update_busy: false,
+        app_update_result: None,
+        app_update_slot: Arc::new(Mutex::new(None)),
+        cdn_busy: false,
+        cdn_cache: cdn::load_cache(),
+        cdn_error: None,
+        cdn_slot: Arc::new(Mutex::new(None)),
+        meta_busy: false,
+        meta_report: None,
+        meta_slot: Arc::new(Mutex::new(None)),
+        deeplink_status: diag::protocol_status(),
+        net_snapshot: Some(netstat::snapshot()),
+        last_verify: None,
+        dlg_bundle: None,
+        dlg_migrate: None,
+        dlg_browse: None,
+        migrate_busy: false,
+        migrate_slot: Arc::new(Mutex::new(None)),
         vpk_input: rune::TextEdit::new(""),
         vpk_filter: rune::TextEdit::new(""),
         vpk: None,
@@ -2566,6 +3786,13 @@ fn init() -> App {
         char_kw: rune::TextEdit::new(""),
         char_page: 0,
         char_pick: None,
+        vn: None,
+        vn_error: None,
+        vn_kw: rune::TextEdit::new(""),
+        vn_overlap: 0,
+        vn_kind: 0,
+        vn_order: 0,
+        vn_page: 0,
         sc_dir: rune::TextEdit::new(""),
         sc_view: 0,
         sc_error: None,
@@ -2629,6 +3856,7 @@ fn init() -> App {
     if let Ok(v) = std::env::var("SR_ORDER") { if v == "1" { app.order_editing = true; app.view = 1; app.sort = 4; } }
     if let Ok(v) = std::env::var("SR_VPK") { app.open_vpk_path(&v); if let Ok(e) = std::env::var("SR_VPK_ENTRY") { crate::views::toolbox::preview_vpk_entry(&mut app, &e); } }
     if let Ok(v) = std::env::var("SR_DETAIL") { app.selected = v.parse().ok(); }
+    if std::env::var("SR_LIGHTBOX").is_ok() { app.detail_lightbox = true; }
     if let Ok(v) = std::env::var("SR_PICK") { for i in v.split(',').filter_map(|x| x.parse::<usize>().ok()) { if let Some(m) = app.mods.get(i) { app.picked.push(m.key.clone()); } } }
     if let Ok(v) = std::env::var("SR_TEST_GAME") {
         let base = PathBuf::from(&v);
@@ -2652,8 +3880,106 @@ fn init() -> App {
         if let Ok(mut g) = DBG_SCROLL.get_or_init(|| Mutex::new(None)).lock() { *g = Some(v); }
         DBG_FRAMES.store(70, Ordering::Relaxed);
     }
+    // 临时验收钩子：SR_APPEARANCE=dark,wuli,ocean,lg,grid（不写回设置）
+    if let Ok(v) = std::env::var("SR_APPEARANCE") {
+        for part in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            match part {
+                "dark" => app.set_dark = true,
+                "light" => app.set_dark = false,
+                "wuli" => app.set_skin = 1,
+                "liubai" => app.set_skin = 0,
+                "sm" => app.set_font_scale = 0,
+                "md" => app.set_font_scale = 1,
+                "lg" => app.set_font_scale = 2,
+                "xl" => app.set_font_scale = 3,
+                "grid" => app.set_view_mode = 1,
+                "list" => app.set_view_mode = 0,
+                "thumb" => app.set_view_mode = 2,
+                _ => {
+                    if let Some(a) = Accent::from_key(part) {
+                        app.set_accent = Accent::ALL.iter().position(|x| *x == a).unwrap_or(0);
+                    } else if let Some(m) = MotionEffect::from_key(part) {
+                        app.set_motion = MotionEffect::ALL.iter().position(|x| *x == m).unwrap_or(2);
+                    } else if let Some(e) = MotionEase::from_key(part) {
+                        app.set_ease = MotionEase::ALL.iter().position(|x| *x == e).unwrap_or(0);
+                    }
+                }
+            }
+        }
+        app.view = view_for_mode(app.set_view_mode);
+        let a = app.appearance_now();
+        app.kit = build_kit(&a);
+        app.applied = a;
+    }
+    if let Ok(v) = std::env::var("SR_TAGS") {
+        for part in v.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            app.tag_sel.push(part.to_owned());
+        }
+        app.tag_open = true;
+    }
+    if std::env::var("SR_LISTS").is_ok() {
+        app.open_lists_dialog();
+    }
+    if let Ok(v) = std::env::var("SR_AUDIT") {
+        let kind = match v.as_str() {
+            "qc" => Some(JobKind::Qc),
+            "conflict" => Some(JobKind::Conflict),
+            "verify" => Some(JobKind::Verify),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            app.start_audit(kind);
+        }
+    }
+    if std::env::var("SR_UPDATE").is_ok() {
+        app.start_update_check();
+    }
+    if let Ok(v) = std::env::var("SR_SETDLG") {
+        match v.as_str() {
+            "bundle" => app.open_bundle_dialog(),
+            "migrate" => {
+                let mid = app
+                    .settings
+                    .libraries
+                    .iter()
+                    .find(|l| l.kind == "folder")
+                    .or_else(|| app.settings.libraries.first())
+                    .map(|l| l.id.clone())
+                    .unwrap_or_default();
+                app.open_migrate_dialog(&mid);
+            }
+            "browse" => app.open_browse_dialog(),
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("SR_NETRANGE") {
+        if let Ok(n) = v.parse::<usize>() {
+            app.set_net_range = n;
+        }
+    }
+    app.last_nav = app.nav;
     app.recompute();
     app
+}
+
+/// MOD 库的 `view`（0 大图 / 1 表格 / 2 缩略图）↔ 设置里的 `viewMode`（0 表格 / 1 大图 / 2 缩略图）
+pub fn view_for_mode(mode: usize) -> usize {
+    match mode {
+        0 => 1,
+        1 => 0,
+        2 => 2,
+        _ => 1,
+    }
+}
+
+/// 设置里的 `viewMode` ← 库页当前 `view`
+pub fn mode_for_view(view: usize) -> usize {
+    match view {
+        1 => 0,
+        0 => 1,
+        2 => 2,
+        _ => 0,
+    }
 }
 
 static DBG_FRAMES: AtomicU32 = AtomicU32::new(0);
@@ -2690,6 +4016,179 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.start_scan_auto();
             dirty = true;
         }
+    } else if !s.page_anim_armed {
+        // 首帧之后才武装切页动画：启动落点那一页不播过渡（对齐原版）
+        s.page_anim_armed = true;
+    }
+    // 详情抽屉：拆包分析缓存 / 单条校验结果回收
+    s.sync_detail();
+
+    // ---- 设置页真动作：后台结果回收 ----
+    if s.key_verifying {
+        if let Some(r) = s.key_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.key_verifying = false;
+            if r.ok {
+                s.toast(format!("密钥验证通过（{} ms）：{}", r.latency_ms, r.message));
+            } else {
+                s.toast_err(r.message.clone());
+            }
+            s.key_result = Some(r);
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    if s.net_busy {
+        if let Some(r) = s.net_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.net_busy = false;
+            s.toast(format!(
+                "网络测试完成：通过 {} 条，失败 {} 条（{} ms）",
+                r.passed, r.failed, r.elapsed_ms
+            ));
+            s.net_report = Some(r);
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    if s.app_update_busy {
+        if let Some(res) = s.app_update_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.app_update_busy = false;
+            if let Ok(uc) = &res {
+                s.settings.update_last_check = Some(data::now_millis());
+                if uc.newer {
+                    s.toast(format!("发现新版本 v{}（当前 v{}）", uc.latest, uc.current));
+                } else {
+                    s.toast(format!("已是最新版本 v{}", uc.current));
+                }
+            } else if let Err(e) = &res {
+                s.toast_err(format!("检查更新失败：{e}"));
+            }
+            s.app_update_result = Some(res);
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    if s.cdn_busy {
+        if let Some(res) = s.cdn_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.cdn_busy = false;
+            match res {
+                Ok(nodes) => {
+                    s.cdn_cache = cdn::CdnCache {
+                        version: 1,
+                        host: "cdn.steamusercontent.com".to_owned(),
+                        measured_at: data::now_millis(),
+                        best: nodes.first().map(|n| n.ip.clone()),
+                        nodes: nodes.clone(),
+                    };
+                    match nodes.first() {
+                        Some(best) => s.toast(format!(
+                            "测速完成：{} 个可用节点，最快 {}（{} ms）",
+                            nodes.len(),
+                            best.ip,
+                            best.latency_ms
+                        )),
+                        None => s.toast_err("测速完成，但没有可用节点"),
+                    }
+                    s.cdn_error = None;
+                }
+                Err(e) => {
+                    s.cdn_error = Some(e.clone());
+                    s.toast_err(format!("测速失败：{e}"));
+                }
+            }
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    if s.meta_busy {
+        if let Some(res) = s.meta_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.meta_busy = false;
+            match &res {
+                Ok(rep) => {
+                    let mut parts = vec![format!("共 {} 个", rep.total)];
+                    if rep.created > 0 {
+                        parts.push(format!("新建 {}", rep.created));
+                    }
+                    if rep.updated > 0 {
+                        parts.push(format!("重写 {}", rep.updated));
+                    }
+                    if rep.authors_migrated > 0 {
+                        parts.push(format!("作者改存 ID {}", rep.authors_migrated));
+                    }
+                    parts.push(format!("未变 {}", rep.unchanged));
+                    if rep.remote_missing > 0 {
+                        parts.push(format!("工坊查不到 {}", rep.remote_missing));
+                    }
+                    if !rep.failed.is_empty() {
+                        parts.push(format!("失败 {}", rep.failed.len()));
+                    }
+                    s.toast(format!("meta.json 已按最新标准刷完：{}", parts.join(" · ")));
+                }
+                Err(e) => s.toast_err(format!("重刷 meta.json 失败：{e}")),
+            }
+            s.meta_report = Some(res);
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    if s.migrate_busy {
+        if let Some(res) = s.migrate_slot.lock().ok().and_then(|mut g| g.take()) {
+            s.migrate_busy = false;
+            match res {
+                Ok((lib_id, o)) => {
+                    if let Some(lib) = s.settings.libraries.iter_mut().find(|l| l.id == lib_id) {
+                        lib.path = o.new_path.clone();
+                    }
+                    s.sync_libraries_raw();
+                    if s.settings.active_library_id.as_deref() == Some(lib_id.as_str()) {
+                        s.reload_library();
+                    }
+                    s.dlg_migrate = None;
+                    s.toast(format!(
+                        "迁移完成：{} 个文件（{}）→ {}",
+                        o.files,
+                        human_size(o.bytes),
+                        o.new_path
+                    ));
+                }
+                Err(e) => {
+                    if let Some(d) = s.dlg_migrate.as_mut() {
+                        d.error = Some(e.clone());
+                    }
+                    s.toast_err(format!("迁移失败：{e}"));
+                }
+            }
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    // 设置页显示流量实时统计：在设置页时定期刷新快照
+    if s.nav == 5 {
+        let snap = netstat::snapshot();
+        let sum = |b: &[netstat::Bucket; 7]| -> (u64, u64) {
+            b.iter().fold((0u64, 0u64), |a, x| (a.0 + x.bytes, a.1 + x.requests))
+        };
+        let changed = match &s.net_snapshot {
+            Some(prev) => {
+                sum(&prev.session) != sum(&snap.session)
+                    || sum(&prev.today) != sum(&snap.today)
+                    || sum(&prev.total) != sum(&snap.total)
+            }
+            None => true,
+        };
+        if changed {
+            s.net_snapshot = Some(snap);
+            dirty = true;
+        }
+    }
+    // 外观（明暗 / 皮肤 / 主色 / 字号 / 切页动画 / 显示方式 / 封面填充）有变化：重建 Kit 并写回设置
+    if s.sync_appearance() {
+        dirty = true;
     }
     // 设置页改了字段后自动写回 settings.json（每 120ms 比对一次，避免每帧序列化）
     if now >= s.settings_check_at {
@@ -2737,6 +4236,148 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                 Err(e) => s.toast_err(format!("扫描失败：{e}")),
             }
             dirty = true;
+        }
+    }
+
+    // 检查更新结果回来
+    if s.update_running {
+        let taken = s.update_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some((rows, ms, n)) = taken {
+            s.update_running = false;
+            let newer = rows.iter().filter(|r| r.newer).count();
+            let failed = rows.iter().filter(|r| r.is_ok() == false).count();
+            if let Some(d) = s.update_dialog.as_mut() {
+                d.running = false;
+                d.rows = rows;
+                d.elapsed_ms = ms;
+                d.scanned = n;
+            }
+            if newer > 0 {
+                s.toast(format!("检查更新完成：{newer} 个有新版（共 {n} 个）"));
+            } else if failed == n && n > 0 {
+                s.toast_err(format!("检查更新：{n} 个全部查询失败"));
+            } else if failed > 0 {
+                s.toast(format!("检查更新完成：都已是最新（{failed} 个查询失败）"));
+            } else {
+                s.toast(format!("检查更新完成：{n} 个都已是最新"));
+            }
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+    // 行内「更新」解析结果回来：拿到下载地址就开下载
+    if s.upd_fetching.is_some() {
+        let taken = s.upd_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some((_id, res)) = taken {
+            s.upd_fetching = None;
+            match res {
+                Ok(item) => {
+                    if item.file_url.is_empty() {
+                        s.toast_err("工坊没有返回下载地址，可能这个物品已被删除或设为私有");
+                    } else {
+                        let title = if item.title.trim().is_empty() {
+                            item.id.clone()
+                        } else {
+                            item.title.clone()
+                        };
+                        s.start_download(item);
+                        s.toast(format!("已开始下载更新：{title}"));
+                    }
+                }
+                Err(e) => s.toast_err(format!("获取更新地址失败：{e}")),
+            }
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
+        }
+    }
+
+    // 校验 / 质检 / 冲突检测结果回来
+    if s.audit_running {
+        let taken = s.audit_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(out) = taken {
+            s.audit_running = false;
+            s.audit_checked = out.scanned;
+            let secs = out.elapsed_ms as f32 / 1000.0;
+            let (msg, is_err) = match out.kind {
+                JobKind::Verify => {
+                    let bad = out.rows.iter().filter(|r| !r.verify_ok).count();
+                    s.last_verify = Some((out.scanned, bad, out.elapsed_ms));
+                    if bad == 0 {
+                        (
+                            format!("校验完成：{} 个全部通过（{:.1} 秒）", out.scanned, secs),
+                            false,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "校验完成：{} 个通过，{} 个异常（{:.1} 秒）",
+                                out.scanned - bad,
+                                bad,
+                                secs
+                            ),
+                            true,
+                        )
+                    }
+                }
+                JobKind::Qc => {
+                    let good = out
+                        .rows
+                        .iter()
+                        .filter(|r| r.verdict == audit::Verdict::Good)
+                        .count();
+                    let warn = out
+                        .rows
+                        .iter()
+                        .filter(|r| r.verdict == audit::Verdict::Warn)
+                        .count();
+                    let invalid = out.rows.len() - good - warn;
+                    (
+                        format!(
+                            "质检完成：正常 {good} · 提示 {warn} · 无效 {invalid}（{:.1} 秒）",
+                            secs
+                        ),
+                        false,
+                    )
+                }
+                JobKind::Conflict => {
+                    let k = out.conflicts.len();
+                    if k == 0 {
+                        (
+                            format!(
+                                "冲突检测完成：没有发现文件冲突（扫描 {} 个 MOD，{:.1} 秒）",
+                                out.scanned, secs
+                            ),
+                            false,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "冲突检测完成：{k} 处包内路径冲突（扫描 {} 个 MOD，{:.1} 秒）",
+                                out.scanned, secs
+                            ),
+                            false,
+                        )
+                    }
+                }
+            };
+            if let Some(d) = s.audit_dialog.as_mut().filter(|d| d.kind == out.kind) {
+                d.running = false;
+                d.rows = out.rows;
+                d.conflicts = out.conflicts;
+                d.failed = out.failed;
+                d.total_paths = out.total_paths;
+                d.elapsed_ms = out.elapsed_ms;
+            }
+            if is_err {
+                s.toast_err(msg);
+            } else {
+                s.toast(msg);
+            }
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(80));
         }
     }
 
@@ -2959,7 +4600,11 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                                 desc: String::new(),
                                 cover,
                                 published_at: None,
+                                workshop_updated: None,
                                 modified_at: Some(data::now_millis()),
+                                deps: Vec::new(),
+                                file_url: None,
+                                preview_url: None,
                                 valid: true,
                                 versions: 1,
                                 group_id: None,
@@ -3133,22 +4778,19 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
 fn nav_item(label: &'static str, ic: &'static Icon, idx: usize, s: &App, k: &Kit) -> El {
     let c = &k.c;
     let active = s.nav == idx;
+    let t = theme::cur();
     let fg = if active { c.text_accent } else { c.text_muted };
     row()
         .h(30.0)
         .px(10.0)
         .gap(5.0)
         .center_y()
-        .radius(9.0)
+        .radius(if t.wuli { 11.0 } else { 9.0 })
         .border(
             1.0,
-            if active {
-                hex("#c62f24").unwrap().alpha(0.3)
-            } else {
-                Color::TRANSPARENT
-            },
+            if active { t.accent_line } else { Color::TRANSPARENT },
         )
-        .fill(if active { Color::WHITE } else { Color::TRANSPARENT })
+        .fill(if active { t.panel } else { Color::TRANSPARENT })
         .cursor(rune::Cursor::Pointer)
         .label(label)
         .on_press(move |s: &mut App| s.nav = idx)
@@ -3168,24 +4810,17 @@ fn tb_icon_btn(
     press: impl Fn(&mut App) + 'static,
 ) -> El {
     let c = &k.c;
+    let t = theme::cur();
     row()
         .size(30.0, 30.0)
         .radius(8.0)
         .center()
         .border(
             1.0,
-            if active {
-                hex("#c62f24").unwrap().alpha(0.3)
-            } else {
-                Color::TRANSPARENT
-            },
+            if active { t.accent_line } else { Color::TRANSPARENT },
         )
-        .fill(if active {
-            hex("#c62f24").unwrap().alpha(0.08)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(hex("#16191f").unwrap().alpha(0.08))
+        .fill(if active { t.accent_soft } else { Color::TRANSPARENT })
+        .hover_fill(t.hover_strong)
         .cursor(rune::Cursor::Pointer)
         .label(label)
         .on_press(press)
@@ -3203,7 +4838,7 @@ fn tb_win_btn(
         .size(30.0, 30.0)
         .radius(8.0)
         .center()
-        .hover_fill(hex("#16191f").unwrap().alpha(0.08))
+        .hover_fill(theme::cur().hover_strong)
         .cursor(rune::Cursor::Pointer)
         .label(label)
         .on_press(press)
@@ -3217,7 +4852,7 @@ fn tb_close_btn(k: &Kit) -> El {
         .radius(8.0)
         .center()
         .hover_group()
-        .hover_fill(hex("#c4392c").unwrap())
+        .hover_fill(theme::cur().danger)
         .cursor(rune::Cursor::Pointer)
         .label("关闭")
         .on_press(|_s: &mut App, tx: &mut Tx| tx.close_window())
@@ -3264,7 +4899,7 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         .gap(2.0)
         .center_y()
         .radius(13.0)
-        .fill(hex("#16191f").unwrap().alpha(0.045))
+        .fill(theme::cur().fill)
         .border(1.0, c.border_base)
         .children(
             NAV_ITEMS
@@ -3280,8 +4915,14 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         .justify_end()
         .gap(2.0)
         .child(tb_icon_btn(&SLIDERS, s.nav == 5, "设置", k, |s| s.nav = 5))
-        .child(tb_icon_btn(&LAYERS, false, "MOD 库", k, |s| s.nav = 1))
-        .child(tb_icon_btn(&SUN, false, "切换到深色", k, |_s| {}))
+        .child(tb_icon_btn(&LAYERS, s.nav == 1, "MOD 库", k, |s| s.nav = 1))
+        .child(tb_icon_btn(
+            if s.set_dark { &MOON } else { &SUN },
+            false,
+            if s.set_dark { "切换到浅色" } else { "切换到深色" },
+            k,
+            |s| s.set_dark = !s.set_dark,
+        ))
         .child(el().w(2.0).h(1.0))
         .child(tb_win_btn(&WIN_MIN, "最小化", k, |_s, tx| tx.minimize()))
         .child(tb_win_btn(
@@ -3297,7 +4938,7 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         .w_full()
         .h(TITLEBAR_H)
         .px(12.0)
-        .fill(hex("#fcfcfd").unwrap())
+        .fill(theme::cur().bg_top)
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .center_y()
         .gap(10.0)
@@ -3310,7 +4951,10 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = &s.kit;
     let c = &k.c;
-    let page = match s.nav {
+    let t = theme::cur();
+    // 字号四档：整页缩放（对应主线 html[data-font] 的 zoom）
+    cx.zoom(s.applied.zoom());
+    let raw_page = match s.nav {
         0 => views::home::home_view(s, k),
         1 => views::library::library_view(s, k),
         2 => views::workshop::workshop_view(s, k),
@@ -3319,11 +4963,27 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         5 => views::settings::settings_view(s, k),
         _ => views::placeholder::placeholder_view(s, k),
     };
+    // 切页动画：每页根节点带各自的 key，切页等于挂载新节点，由 Transition 播进入效果
+    let page = if s.page_anim_armed {
+        let (pt, pa) = theme::page_motion(&s.applied, s.page_dir);
+        col()
+            .key(format!("page-{}", s.nav))
+            .w_full()
+            .h_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .transition(pt)
+            .transition_motion(pa, rune::Anim::INSTANT)
+            .child(raw_page)
+    } else {
+        raw_page
+    };
     let root = col()
         .key("app")
         .w_full()
         .h_full()
-        .gradient(hex("#fcfdfe").unwrap(), hex("#f5f7fa").unwrap())
+        .fill(t.bg)
+        .gradient(t.bg_top, t.bg_bottom)
         .on_layout_tx(|s: &mut App, rect: [f32; 4], _tx: &mut Tx| {
             let (w, h) = (rect[2], rect[3]);
             if (s.win_w - w).abs() > 0.5 || (s.win_h - h).abs() > 0.5 {
@@ -3344,17 +5004,44 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if s.perf_hover {
         root = root.child(perf::perf_card(s, k));
     }
+    if let Some(tp) = views::library::tag_popover(s, k) {
+        root = root.child(tp);
+    }
+    if let Some(dd) = views::detail::detail_drawer(s, k) {
+        root = root.child(dd);
+    }
+    if let Some(lb) = views::detail::detail_lightbox(s, k) {
+        root = root.child(lb);
+    }
     if s.fav_open {
         root = root.child(views::workshop::favorites_dialog(s, k));
     }
     if let Some(ov) = views::dialogs::overlay(s, k) {
         root = root.child(ov);
     }
+    if let Some(bd) = views::settings_dialogs::bundle_dialog(s, k) {
+        root = root.child(bd);
+    }
+    if let Some(md) = views::settings_dialogs::migrate_dialog(s, k) {
+        root = root.child(md);
+    }
+    if let Some(br) = views::settings_dialogs::browse_dialog(s, k) {
+        root = root.child(br);
+    }
     if let Some(cf) = views::dialogs::confirm_dialog(s, k) {
         root = root.child(cf);
     }
     if let Some(pm) = views::dialogs::prompt_dialog(s, k) {
         root = root.child(pm);
+    }
+    if let Some(ld) = views::lists_dialog::lists_dialog(s, k) {
+        root = root.child(ld);
+    }
+    if let Some(ud) = views::audit_dialogs::update_dialog(s, k) {
+        root = root.child(ud);
+    }
+    if let Some(ad) = views::audit_dialogs::audit_dialog(s, k) {
+        root = root.child(ad);
     }
     if let Some(menu) = views::menu::context_menu(s, k) {
         root = root.child(menu);
