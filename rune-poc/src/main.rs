@@ -22,6 +22,7 @@ mod bundle;
 mod cdn;
 mod characters;
 mod diag;
+mod dlq;
 mod meta;
 mod migrate;
 mod netstat;
@@ -52,7 +53,7 @@ use data::{CoverFitCfg, load_settings, ModItem, SettingsFile, Store};
 use icons::{
     BRAND, LAYERS, MOON, NAV_ITEMS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
-use net::{DlProgress, DlStatus, WorkshopItem};
+use net::WorkshopItem;
 use perf::{PerfView, perf_readout, titlebar_drag};
 use theme::{Accent, Appearance, MotionEase, MotionEffect, Skin, build_kit, version_tag};
 
@@ -381,10 +382,15 @@ struct App {
     fav_kw: rune::TextEdit,
     fav_previews: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     fav_fetched: HashSet<String>,
-    // ---- 下载 ----
-    dl: Option<Arc<Mutex<DlProgress>>>,
-    dl_prev: Option<(u64, u8, bool)>,
+    // ---- 下载队列 ----
+    dlq: dlq::Queue,
+    /// 已落历史记录的队列任务：`task.key -> 记录时的 finished_at`（重试会刷新）
+    dl_recorded: HashMap<String, Option<u64>>,
+    /// 队列有活动任务时按节流触发界面刷新
+    dl_last_dirty: Option<Instant>,
     downloads: Vec<data::DownloadTask>,
+    /// 合集解析页勾选要下载的子项 id
+    ws_pick: Vec<String>,
     // ---- 工具箱 ----
     tool_tab: usize,
     sid_input: rune::TextEdit,
@@ -1344,6 +1350,46 @@ impl App {
         self.ws_input = rune::TextEdit::new(&input);
         self.ws_reset_shots();
         self.ws_item = Some(item);
+        self.ws_sync_pick();
+    }
+
+    /// 合集解析完成后默认勾选「还没在库里」的子项（对齐主线 `picked` 初始值）
+    fn ws_sync_pick(&mut self) {
+        let picks: Vec<String> = self
+            .ws_item
+            .as_ref()
+            .filter(|it| it.is_collection)
+            .map(|it| {
+                it.children
+                    .iter()
+                    .filter(|c| !views::workshop::has_local(&self.settings, &c.id))
+                    .map(|c| c.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.ws_pick = picks;
+    }
+
+    fn ws_toggle_pick(&mut self, id: &str) {
+        if let Some(pos) = self.ws_pick.iter().position(|x| x == id) {
+            self.ws_pick.remove(pos);
+        } else {
+            self.ws_pick.push(id.to_owned());
+        }
+    }
+
+    fn ws_toggle_pick_all(&mut self) {
+        let all: Vec<String> = self
+            .ws_item
+            .as_ref()
+            .filter(|it| it.is_collection)
+            .map(|it| it.children.iter().map(|c| c.id.clone()).collect())
+            .unwrap_or_default();
+        if !all.is_empty() && self.ws_pick.len() >= all.len() {
+            self.ws_pick.clear();
+        } else {
+            self.ws_pick = all;
+        }
     }
 
     fn ws_back(&mut self) {
@@ -1533,19 +1579,111 @@ impl App {
         }
     }
 
-    /// 把解析结果（单个物品）加入下载：后台线程流式写入当前库
+    /// 把解析结果加入下载队列：
+    /// - 单个物品：带完整元数据的任务（跳过解析阶段，直接用详情给的直链）
+    /// - 合集（深链自动下载）：把全部子项逐个入队
     fn start_download(&mut self, item: WorkshopItem) {
+        if item.is_collection {
+            let Some(lib) = self.settings.active_library().cloned() else {
+                self.toast_err("下载需要一个 MOD 库：请先在「库」页新建一个库");
+                return;
+            };
+            let settings = Arc::new(self.settings.clone());
+            for ch in &item.children {
+                if self.dlq.has_active_for(&ch.id) {
+                    continue;
+                }
+                self.dlq.enqueue(dlq::NewTask::brief(
+                    ch.id.clone(),
+                    ch.title.clone(),
+                    ch.preview_url.clone(),
+                    ch.size,
+                    ch.file_url.clone(),
+                    &lib,
+                    settings.clone(),
+                ));
+            }
+            return;
+        }
         if item.file_url.is_empty() {
             return;
         }
-        let library = self
-            .settings
-            .active_library()
-            .map(|l| l.path.clone())
-            .unwrap_or_else(|| MOD_ROOT.to_owned());
-        let settings = self.settings.clone();
-        self.dl = Some(net::spawn_download(item, settings, library));
-        self.dl_prev = None;
+        if self.dlq.has_active_for(&item.id) {
+            self.toast_info("这个物品已在下载队列中");
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            self.toast_err("下载需要一个 MOD 库：请先在「库」页新建一个库");
+            return;
+        };
+        let settings = Arc::new(self.settings.clone());
+        self.dlq
+            .enqueue(dlq::NewTask::from_item(item, &lib, settings));
+    }
+
+    /// 合集页：把勾选的子项批量加入下载队列（逐条入队，最后汇总一条 toast）
+    fn enqueue_collection_selected(&mut self) {
+        let Some(item) = self.ws_item.clone() else {
+            return;
+        };
+        if !item.is_collection || self.ws_pick.is_empty() {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            self.toast_err("下载需要一个 MOD 库：请先在「库」页新建一个库");
+            return;
+        };
+        let settings = Arc::new(self.settings.clone());
+        let mut ok = 0usize;
+        let mut dup = 0usize;
+        for ch in item.children.iter() {
+            if !self.ws_pick.iter().any(|id| id == &ch.id) {
+                continue;
+            }
+            if self.dlq.has_active_for(&ch.id) {
+                dup += 1;
+                continue;
+            }
+            self.dlq.enqueue(dlq::NewTask::brief(
+                ch.id.clone(),
+                ch.title.clone(),
+                ch.preview_url.clone(),
+                ch.size,
+                ch.file_url.clone(),
+                &lib,
+                settings.clone(),
+            ));
+            ok += 1;
+        }
+        let mut notes: Vec<String> = Vec::new();
+        if ok > 0 {
+            notes.push(format!("已加入 {ok} 个下载任务"));
+        }
+        if dup > 0 {
+            notes.push(format!("{dup} 个已在队列中"));
+        }
+        if ok > 0 || dup > 0 {
+            self.toast(notes.join("，"));
+        } else {
+            self.toast_err("一个都没加入，具体原因见「下载」页的失败记录");
+        }
+    }
+
+    /// 取消队列里的一条任务
+    fn cancel_download(&mut self, key: &str) {
+        self.dlq.cancel(key);
+    }
+
+    /// 取消所有进行中 / 排队中的任务
+    fn cancel_all_downloads(&mut self) {
+        self.dlq.cancel_all();
+    }
+
+    /// 重试一条失败 / 取消的任务（保持队列里的同一条记录）
+    fn retry_download(&mut self, key: &str) {
+        if self.dlq.retry(key) {
+            self.toast("已重新加入下载队列");
+        }
     }
 
     /// 打开 VPK：输入框为空时从当前库挑第一个 .vpk
@@ -2773,15 +2911,9 @@ impl App {
 
     // ---- 关闭行为（closeBehavior）与退出确认 ----
 
-    /// 队列里还在跑 / 排队的任务数（含当前正在下载的那一条）
+    /// 队列里还在跑 / 排队的任务数
     fn running_download_count(&self) -> usize {
-        let queued = self
-            .downloads
-            .iter()
-            .filter(|t| data::download_active(&t.status))
-            .count();
-        let live = if self.dl.is_some() { 1 } else { 0 };
-        queued.max(live)
+        self.dlq.active_count()
     }
 
     /// 用户点了关闭按钮 / Alt+F4：按 closeBehavior 决定收进托盘（最小化保活）还是退出；
@@ -3338,15 +3470,136 @@ impl App {
         }
     }
 
-    /// 取消正在进行的下载（后台线程下一个检查点退出并删掉半成品）
-    fn cancel_download(&mut self) {
-        if let Some(dl) = &self.dl {
-            if let Ok(mut st) = dl.lock() {
-                if st.status == DlStatus::Running {
-                    st.cancel = true;
-                }
+    /// 队列任务到达终态后落一条历史记录：完成的顺便补进内存 MOD 列表
+    fn record_dl_task(&mut self, t: &dlq::Task) {
+        let id = t.workshop_id.clone();
+        let lib = self
+            .settings
+            .libraries
+            .iter()
+            .find(|l| l.id == t.library_id)
+            .cloned();
+        let lib_name = lib
+            .as_ref()
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| t.library_name.clone());
+        let lib_id = lib
+            .as_ref()
+            .map(|l| l.id.clone())
+            .unwrap_or_else(|| t.library_id.clone());
+        let lib_path = lib.as_ref().map(|l| l.path.clone()).unwrap_or_default();
+        if t.status == dlq::Status::Done && !id.is_empty() {
+            let key_str = format!("{id}/{id}.vpk");
+            if !self.mods.iter().any(|m| m.key == key_str) {
+                let dir = Path::new(&lib_path).join(&id);
+                let cover = ["jpg", "png", "img"]
+                    .iter()
+                    .map(|ext| dir.join(format!("{id}.{ext}")))
+                    .find(|p| p.exists());
+                let size = t.bytes_total.max(t.bytes_done);
+                self.mods.insert(
+                    0,
+                    ModItem {
+                        key: key_str,
+                        title: t.title.clone(),
+                        custom_title: None,
+                        orig_title: String::new(),
+                        author: String::new(),
+                        size,
+                        enabled: false,
+                        workshop_id: id.clone(),
+                        is_workshop: true,
+                        content_tags: Vec::new(),
+                        tags: Vec::new(),
+                        desc: String::new(),
+                        cover,
+                        published_at: None,
+                        workshop_updated: None,
+                        modified_at: Some(data::now_millis()),
+                        deps: Vec::new(),
+                        file_url: None,
+                        preview_url: None,
+                        valid: true,
+                        versions: 1,
+                        group_id: None,
+                        sha1: None,
+                        archived: false,
+                    },
+                );
+                self.recompute();
             }
         }
+        let status_key = t.status.key();
+        let total = t.bytes_total.max(t.bytes_done);
+        let percent = if t.status == dlq::Status::Done {
+            100.0
+        } else if t.bytes_total > 0 {
+            (t.bytes_done as f64 * 100.0 / t.bytes_total as f64).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let (msg, err, files_present) = match t.status {
+            dlq::Status::Done => ("已完成 · 校验通过".to_owned(), None, Some(true)),
+            dlq::Status::Canceled => ("已取消".to_owned(), None, None),
+            _ => ("下载失败".to_owned(), t.error.clone(), None),
+        };
+        let inmem = data::DownloadTask {
+            key: t.key.clone(),
+            workshop_id: Some(id.clone()),
+            title: t.title.clone(),
+            library_name: Some(lib_name.clone()),
+            status: status_key.to_owned(),
+            percent: Some(percent),
+            message: Some(msg.clone()),
+            bytes_done: t.bytes_done,
+            bytes_total: total,
+            speed: Some(0.0),
+            created_at: Some(t.created_at),
+            started_at: t.started_at,
+            finished_at: t.finished_at,
+            error: err.clone(),
+            group_name: None,
+            collection_id: None,
+            parent: None,
+            thumb: (!t.thumb.is_empty()).then(|| t.thumb.clone()),
+            threads: None,
+            cdn_ip: None,
+            cdn_geo: None,
+            cdn: None,
+            proxy: None,
+            source: Some("cdn".to_owned()),
+            files_present,
+        };
+        self.downloads.retain(|x| x.key != t.key);
+        self.downloads.insert(0, inmem);
+        let record = serde_json::json!({
+            "key": t.key.clone(),
+            "workshopId": id,
+            "title": t.title.clone(),
+            "libraryId": lib_id,
+            "libraryName": lib_name,
+            "status": status_key,
+            "percent": percent,
+            "message": msg,
+            "bytesDone": t.bytes_done,
+            "bytesTotal": total,
+            "speed": 0,
+            "source": "cdn",
+            "files": if t.status == dlq::Status::Done { t.files.clone() } else { Vec::<String>::new() },
+            "filesPresent": files_present,
+            "error": err,
+            "createdAt": t.created_at,
+            "startedAt": t.started_at,
+            "finishedAt": t.finished_at,
+            "thumb": t.thumb.clone(),
+            "items": [],
+            "parent": null,
+        });
+        let key = t.key.clone();
+        let _ = data::edit_downloads(move |tasks| {
+            tasks.retain(|x| x.get("key").and_then(|k| k.as_str()) != Some(key.as_str()));
+            tasks.insert(0, record);
+        });
     }
 
     /// 从历史记录里移除一条下载任务（只删记录，不动库里的文件）
@@ -4117,9 +4370,11 @@ fn init() -> App {
         fav_kw: rune::TextEdit::new(""),
         fav_previews: Arc::new(Mutex::new(HashMap::new())),
         fav_fetched: HashSet::new(),
-        dl: None,
-        dl_prev: None,
+        dlq: dlq::Queue::new(),
+        dl_recorded: HashMap::new(),
+        dl_last_dirty: None,
         downloads: data::load_downloads(),
+        ws_pick: Vec::new(),
         tool_tab: init_tool_tab,
         sid_input: rune::TextEdit::new(""),
         xh: views::toolbox::Crosshair::default(),
@@ -4906,11 +5161,12 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                     s.ws_remember(item.clone());
                     s.ws_reset_shots();
                     s.ws_item = Some(item);
+                    s.ws_sync_pick();
                     s.ws_error = None;
                     if s.ws_auto_dl {
                         s.ws_auto_dl = false;
                         if let Some(it) = s.ws_item.clone() {
-                            if !it.file_url.is_empty() {
+                            if !it.file_url.is_empty() || it.is_collection {
                                 s.start_download(it);
                             }
                         }
@@ -5065,142 +5321,33 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // 下载进度
-    if let Some(dl) = s.dl.clone() {
-        let snap = dl.lock().ok().map(|st| {
-            (
-                st.done,
-                match st.status {
-                    DlStatus::Running => 0u8,
-                    DlStatus::Done => 1,
-                    DlStatus::Failed => 2,
-                    DlStatus::Canceled => 3,
-                },
-                st.status == DlStatus::Done,
-            )
-        });
-        if let Some(key) = snap {
-            let changed = s.dl_prev.map(|p| p.0 != key.0 || p.1 != key.1).unwrap_or(true);
-            if changed {
-                s.dl_prev = Some(key);
-                dirty = true;
-            }
-            if key.2 {
-                // 下载完成：把新 MOD 直接加进内存里的库列表（重启后重新扫描即可持久化）
-                let st = dl.lock().ok().map(|st| {
-                    (
-                        st.id.clone(),
-                        st.title.clone(),
-                        st.total,
-                        st.dest.clone(),
-                        st.started_at,
-                        st.finished_at.unwrap_or_else(data::now_millis),
-                    )
-                });
-                if let Some((id, title, size, dest, started, finished)) = st {
-                    let key_str = format!("{id}/{id}.vpk");
-                    if !s.mods.iter().any(|m| m.key == key_str) {
-                        let dir = dest.parent().map(|p| p.to_path_buf());
-                        let cover = dir.and_then(|d| {
-                            ["jpg", "png", "img"]
-                                .iter()
-                                .map(|ext| d.join(format!("{id}.{ext}")))
-                                .find(|p| p.exists())
-                        });
-                        s.mods.insert(
-                            0,
-                            ModItem {
-                                key: key_str,
-                                title: title.clone(),
-                                custom_title: None,
-                                orig_title: String::new(),
-                                author: String::new(),
-                                size,
-                                enabled: false,
-                                workshop_id: id.clone(),
-                                is_workshop: true,
-                                content_tags: Vec::new(),
-                                tags: Vec::new(),
-                                desc: String::new(),
-                                cover,
-                                published_at: None,
-                                workshop_updated: None,
-                                modified_at: Some(data::now_millis()),
-                                deps: Vec::new(),
-                                file_url: None,
-                                preview_url: None,
-                                valid: true,
-                                versions: 1,
-                                group_id: None,
-                                sha1: None,
-                                archived: false,
-                            },
-                        );
-                        s.recompute();
-                        dirty = true;
-                    }
-                    // 记一条下载历史（对应原版 downloads.json 的已完成任务）
-                    let task_key = format!("{id}-{finished}");
-                    if !s.downloads.iter().any(|t| t.key == task_key) {
-                        let lib = s.settings.active_library();
-                        let lib_id = lib.as_ref().map(|l| l.id.clone()).unwrap_or_default();
-                        let lib_name = lib.as_ref().map(|l| l.name.clone()).unwrap_or_default();
-                        s.downloads.insert(
-                            0,
-                            data::DownloadTask {
-                                key: task_key.clone(),
-                                workshop_id: Some(id.clone()),
-                                title: title.clone(),
-                                library_name: Some(lib_name.clone()),
-                                status: "done".to_owned(),
-                                percent: Some(100.0),
-                                message: Some("已完成 · 校验通过".to_owned()),
-                                bytes_done: size,
-                                bytes_total: size,
-                                speed: Some(0.0),
-                                created_at: Some(started),
-                                started_at: Some(started),
-                                finished_at: Some(finished),
-                                error: None,
-                                group_name: None,
-                                collection_id: None,
-                                parent: None,
-                                thumb: None,
-                                threads: None,
-                                cdn_ip: None,
-                                cdn_geo: None,
-                                cdn: None,
-                                proxy: None,
-                                source: Some("cdn".to_owned()),
-                                files_present: Some(true),
-                            },
-                        );
-                        let record = serde_json::json!({
-                            "key": task_key,
-                            "workshopId": id,
-                            "title": title,
-                            "libraryId": lib_id,
-                            "libraryName": lib_name,
-                            "status": "done",
-                            "percent": 100.0,
-                            "message": "已完成 · 校验通过",
-                            "bytesDone": size,
-                            "bytesTotal": size,
-                            "speed": 0,
-                            "source": "cdn",
-                            "files": [format!("{id}/{id}.vpk")],
-                            "filesPresent": true,
-                            "error": null,
-                            "createdAt": started,
-                            "startedAt": started,
-                            "finishedAt": finished,
-                            "items": [],
-                            "parent": null,
-                        });
-                        let _ = data::prepend_download_task(record);
-                    }
+    // 下载队列：终态（完成 / 失败 / 取消）发现 finished_at 变化就落历史记录；
+    // 有任务在跑时按 120ms 节流触发重绘
+    {
+        let snap = s.dlq.snapshot();
+        let mut dirty_now = false;
+        for t in &snap {
+            if let Some(fin) = t.finished_at {
+                let seen = s.dl_recorded.get(&t.key).copied().flatten();
+                if seen != Some(fin) {
+                    s.dl_recorded.insert(t.key.clone(), Some(fin));
+                    s.record_dl_task(t);
+                    dirty_now = true;
                 }
             }
+        }
+        if snap.iter().any(|t| t.status.active()) {
+            let due = s
+                .dl_last_dirty
+                .map(|x| now.duration_since(x).as_millis() >= 120)
+                .unwrap_or(true);
+            if due {
+                s.dl_last_dirty = Some(now);
+                dirty_now = true;
+            }
+        }
+        if dirty_now {
+            dirty = true;
         }
     }
 

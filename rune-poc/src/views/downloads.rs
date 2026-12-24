@@ -7,7 +7,7 @@ use crate::data::{format_relative, DownloadTask};
 use crate::icons::{
     ALERT, CHECK, DOWNLOAD, FOLDER, PAUSE, PLAY, REFRESH, TRASH, VPK, WORKSHOP, X,
 };
-use crate::net::{DlProgress, DlStatus};
+use crate::dlq;
 use crate::theme::{BtnKind, button, fmt_size};
 use crate::App;
 
@@ -243,12 +243,8 @@ fn head(s: &App, k: &Kit) -> El {
         "cdn" => 3,
         _ => 0,
     };
-    let paused = s.downloads.iter().filter(|t| t.status == "paused").count();
-    let active = s
-        .downloads
-        .iter()
-        .filter(|t| crate::data::download_active(&t.status) && t.status != "paused")
-        .count();
+    let paused = 0usize;
+    let active = s.dlq.active_count();
     let retryable = s
         .downloads
         .iter()
@@ -320,8 +316,7 @@ fn head(s: &App, k: &Kit) -> El {
                     active == 0 && paused == 0,
                     false,
                     |s: &mut App, _tx: &mut Tx| {
-                        s.cancel_download();
-                        s.toast_info("已暂停当前下载");
+                        s.toast_info("队列会自动依次下载，暂不支持暂停；可用「全部取消」取消全部任务");
                     },
                 ))
                 .child(ghost_btn(
@@ -331,7 +326,7 @@ fn head(s: &App, k: &Kit) -> El {
                     active == 0 && paused == 0,
                     true,
                     |s: &mut App, _tx: &mut Tx| {
-                        s.cancel_download();
+                        s.cancel_all_downloads();
                     },
                 ))
                 .child(sep_line())
@@ -366,12 +361,7 @@ fn summary(s: &App, k: &Kit) -> El {
         .iter()
         .filter(|t| matches!(t.status.as_str(), "error" | "failed"))
         .count();
-    let paused = s.downloads.iter().filter(|t| t.status == "paused").count();
-    let active = s
-        .downloads
-        .iter()
-        .filter(|t| crate::data::download_active(&t.status) && t.status != "paused")
-        .count();
+    let active = s.dlq.active_count();
     let total_bytes: u64 = s
         .downloads
         .iter()
@@ -397,37 +387,56 @@ fn summary(s: &App, k: &Kit) -> El {
                     }),
             )
     };
+    let snap = s.dlq.snapshot();
     let mut live = row().center_y().gap(7.0);
-    if let Some(dl) = &s.dl {
-        if let Ok(st) = dl.lock() {
-            if st.status == DlStatus::Running {
-                live = live
-                    .child(
-                        row()
-                            .size(7.0, 7.0)
-                            .radius(999.0)
-                            .fill(crate::theme::tok::ok()),
-                    )
-                    .child(
-                        text(format!("{} · {}/s", st.title, fmt_size(st.speed as u64)))
-                            .font(TextStyle::new(11.5, 500.0))
-                            .color(c.text_muted)
-                            .truncate(),
-                    );
-            }
-        }
-    }
-    if live.children.is_empty() {
-        let idle = if paused > 0 {
-            format!("已暂停 {paused} 个任务")
-        } else {
-            "空闲".to_owned()
+    let live_text: Option<(String, Color)> = if let Some(t) =
+        snap.iter().find(|t| t.status == dlq::Status::Downloading)
+    {
+        Some((
+            format!("{} · {}/s", t.title, fmt_size(t.speed as u64)),
+            crate::theme::tok::ok(),
+        ))
+    } else if let Some(t) = snap.iter().find(|t| t.status == dlq::Status::Resolving) {
+        Some((
+            format!("{} · 解析直链…", t.title),
+            crate::theme::tok::info(),
+        ))
+    } else if let Some(t) = snap.iter().find(|t| t.status == dlq::Status::Copying) {
+        Some((
+            format!("{} · 写入库目录…", t.title),
+            crate::theme::tok::info(),
+        ))
+    } else if active > 0 {
+        let head_title = snap
+            .iter()
+            .find(|t| t.status == dlq::Status::Queued)
+            .map(|t| t.title.clone());
+        let msg = match head_title {
+            Some(ti) => format!("{active} 个任务排队中 · 队首：{ti}"),
+            None => format!("{active} 个任务进行中"),
         };
-        live = live.child(
-            text(idle)
-                .font(TextStyle::new(11.5, 400.0))
-                .color(c.text_faint),
-        );
+        Some((msg, crate::theme::tok::text3()))
+    } else {
+        None
+    };
+    match live_text {
+        Some((msg, col)) => {
+            live = live
+                .child(row().size(7.0, 7.0).radius(999.0).fill(col))
+                .child(
+                    text(msg)
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(c.text_muted)
+                        .truncate(),
+                );
+        }
+        None => {
+            live = live.child(
+                text("空闲")
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_faint),
+            );
+        }
     }
     row()
         .key("dl-summary")
@@ -757,51 +766,32 @@ fn history_card(task: &DownloadTask, s: &App, k: &Kit) -> El {
         .child(actions)
 }
 
-/// 正在下载的实时卡片（对应原版 `.task.card.is-active`）
-fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
-    let pct = if st.total > 0 {
-        (st.done as f64 / st.total as f64).clamp(0.0, 1.0) as f32
+/// 队列里正在进行 / 排队中的任务卡（对应原版 `.task.card.is-active`）
+fn task_card(t: &dlq::Task, s: &App, k: &Kit) -> El {
+    let pct = if t.bytes_total > 0 {
+        (t.bytes_done as f64 / t.bytes_total as f64).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let (label, tone) = match st.status {
-        DlStatus::Running => (
-            format!(
-                "下载中 {:.0}% · {}/s",
-                pct * 100.0,
-                fmt_size(st.speed as u64)
-            ),
-            crate::theme::tok::accent(),
-        ),
-        DlStatus::Done => (
-            format!("已完成 · {}", fmt_size(st.done)),
-            crate::theme::tok::ok(),
-        ),
-        DlStatus::Failed => (
-            format!("失败：{}", st.error.clone().unwrap_or_default()),
-            crate::theme::tok::danger(),
-        ),
-        DlStatus::Canceled => ("已取消".to_owned(), crate::theme::tok::text3()),
-    };
     let fake = DownloadTask {
-        key: format!("live-{}", st.id),
-        workshop_id: Some(st.id.clone()),
-        title: st.title.clone(),
-        library_name: None,
-        status: "downloading".to_owned(),
+        key: t.key.clone(),
+        workshop_id: Some(t.workshop_id.clone()),
+        title: t.title.clone(),
+        library_name: Some(t.library_name.clone()),
+        status: t.status.key().to_owned(),
         percent: Some(pct as f64 * 100.0),
-        message: None,
-        bytes_done: st.done,
-        bytes_total: st.total,
-        speed: Some(st.speed),
-        created_at: Some(st.started_at),
-        started_at: Some(st.started_at),
-        finished_at: st.finished_at,
-        error: st.error.clone(),
+        message: Some(t.status.label().to_owned()),
+        bytes_done: t.bytes_done,
+        bytes_total: t.bytes_total,
+        speed: Some(t.speed),
+        created_at: Some(t.created_at),
+        started_at: t.started_at,
+        finished_at: t.finished_at,
+        error: t.error.clone(),
         group_name: None,
         collection_id: None,
         parent: None,
-        thumb: None,
+        thumb: (!t.thumb.is_empty()).then(|| t.thumb.clone()),
         threads: None,
         cdn_ip: None,
         cdn_geo: None,
@@ -810,27 +800,75 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         source: None,
         files_present: None,
     };
+    let (detail_text, tone, chip_label) = match t.status {
+        dlq::Status::Queued => (
+            format!("排队第 {} 位", t.queued_pos.max(1)),
+            crate::theme::tok::text3(),
+            "排队中",
+        ),
+        dlq::Status::Resolving => (
+            "正在解析直链…".to_owned(),
+            crate::theme::tok::info(),
+            "解析直链",
+        ),
+        dlq::Status::Downloading => (
+            format!("{}/s", fmt_size(t.speed as u64)),
+            crate::theme::tok::accent(),
+            "下载中",
+        ),
+        dlq::Status::Copying => (
+            "正在写入库目录…".to_owned(),
+            crate::theme::tok::info(),
+            "写入库目录",
+        ),
+        dlq::Status::Done => (
+            format!("已完成 · {}", fmt_size(t.bytes_done)),
+            crate::theme::tok::ok(),
+            "已完成",
+        ),
+        dlq::Status::Failed => (
+            format!("失败：{}", t.error.clone().unwrap_or_default()),
+            crate::theme::tok::danger(),
+            "失败",
+        ),
+        dlq::Status::Canceled => (
+            "已取消".to_owned(),
+            crate::theme::tok::text3(),
+            "已取消",
+        ),
+    };
+    let (chip_fg, chip_bg, chip_border) = if t.status.active() {
+        (
+            crate::theme::tok::accent_text(),
+            crate::theme::tok::accent().alpha(0.08),
+            crate::theme::tok::accent().alpha(0.3),
+        )
+    } else {
+        (text2_c(), crate::theme::tok::text().alpha(0.045), border_c())
+    };
     let head_row = row()
         .center_y()
         .gap(7.0)
         .flex_wrap()
         .child(
-            text(st.title.clone())
+            text(t.title.clone())
                 .font(TextStyle::new(13.5, 600.0))
                 .color(crate::theme::tok::text())
                 .truncate(),
         )
         .child(ws_chip())
-        .child(chip(
-            "下载中",
-            crate::theme::tok::accent_text(),
-            crate::theme::tok::accent().alpha(0.08),
-            crate::theme::tok::accent().alpha(0.3),
-            0.2,
-        ));
+        .child(chip(chip_label, chip_fg, chip_bg, chip_border, 0.2));
     let mut meta = row().gap(6.0).center_y().mt(3.0);
     if let Some(link) = id_link(&fake) {
         meta = meta.child(link);
+    }
+    if !t.library_name.is_empty() {
+        meta = meta.child(dot()).child(
+            text(format!("库「{}」", t.library_name))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(faint_c())
+                .truncate(),
+        );
     }
     let bar = row()
         .w_full()
@@ -850,7 +888,7 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         .gap(10.0)
         .center_y()
         .child(
-            text(label)
+            text(detail_text)
                 .font(TextStyle::new(11.0, 400.0))
                 .color(text2_c())
                 .truncate(),
@@ -869,8 +907,9 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
         .child(meta)
         .child(bar)
         .child(progress);
+    let key = t.key.clone();
     row()
-        .key("dl-live")
+        .key(format!("dl-task-{}", t.key))
         .w_full()
         .gap(14.0)
         .px(15.0)
@@ -886,9 +925,9 @@ fn live_card(st: &DlProgress, s: &App, k: &Kit) -> El {
             k,
             "取消",
             &X,
-            st.status != DlStatus::Running,
+            !t.status.active(),
             true,
-            |s: &mut App, _tx: &mut Tx| s.cancel_download(),
+            move |s: &mut App, _tx: &mut Tx| s.cancel_download(&key),
         )))
 }
 
@@ -898,13 +937,11 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         .iter()
         .filter(|t| !crate::data::download_active(&t.status))
         .collect();
+    let snap = s.dlq.snapshot();
+    let active_tasks: Vec<&dlq::Task> = snap.iter().filter(|t| t.status.active()).collect();
     let mut list = col().w_full().gap(0.0);
-    if let Some(dl) = &s.dl {
-        if let Ok(st) = dl.lock() {
-            if st.status == DlStatus::Running {
-                list = list.child(live_card(&st, s, k));
-            }
-        }
+    for t in &active_tasks {
+        list = list.child(task_card(t, s, k));
     }
     if !history.is_empty() {
         list = list.child(
@@ -927,7 +964,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
             list = list.child(history_card(task, s, k));
         }
     }
-    if s.dl.is_none() && s.downloads.is_empty() {
+    if active_tasks.is_empty() && s.downloads.is_empty() {
         list = list.child(
             col()
                 .w_full()

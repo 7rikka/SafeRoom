@@ -7,16 +7,16 @@ use rune::{
 use rune_kit::{Kit, TextInput};
 
 use crate::bbcode::{self, BlockKind, InlineSpan};
-use crate::data::format_relative;
+use crate::data::{SettingsFile, format_relative};
+use crate::dlq;
 use crate::favorites;
 use crate::icons::{
-    ALERT, ARROW_DOWN, ARROW_UP, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, DOWNLOAD, GALLERY, GRID,
-    IMAGE, INFO, LAYERS, LINK, MENU, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
+    ALERT, ARROW_DOWN, ARROW_UP, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, DOWNLOAD, EXTERNAL,
+    GALLERY, GRID, IMAGE, INFO, LAYERS, LINK, MENU, PLUS, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
 };
-use crate::net::{DlProgress, DlStatus, WorkshopItem};
-use crate::theme::{BtnKind, button, chip, fmt_size, neutral_chip};
+use crate::net::{WorkshopItem};
+use crate::theme::{BtnKind, button, fmt_size, neutral_chip};
 use crate::App;
-use std::sync::Mutex;
 
 fn head(s: &App, k: &Kit) -> El {
     let c = &k.c;
@@ -1427,7 +1427,7 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
                 ),
         );
     }
-    if s.ws_item.is_none() && !s.ws_busy && s.ws_error.is_none() && s.dl.is_none() {
+    if s.ws_item.is_none() && !s.ws_busy && s.ws_error.is_none() && s.dlq.active_count() == 0 {
         body = body.child(
             col()
                 .w_full()
@@ -1460,10 +1460,11 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
         if let Some(g) = ws_gallery(s, k) {
             body = body.child(g);
         }
-    }
-    if let Some(dl) = &s.dl {
-        if let Ok(st) = dl.lock() {
-            body = body.child(download_card(&st, k));
+        // 这件物品在下载队列里的状态（进行中 / 失败时才画；下完 vpk 后收起来，上面「已在库中」已说明）
+        if let Some(t) = s.dlq.latest_for(&item.id) {
+            if t.status.active() || t.status == dlq::Status::Failed {
+                body = body.child(download_card(&t, k));
+            }
         }
     }
     col()
@@ -1499,7 +1500,24 @@ fn local_vpk(root: &std::path::Path, id: &str) -> Option<String> {
     None
 }
 
-/// 已存在该物品时的说明（同主线 `local_state`）：游戏缓存优先，其次当前库。
+/// 这件物品是否已经在本机（游戏缓存或当前库里有 .vpk）——合集默认勾选与子项状态共用
+pub fn has_local(settings: &SettingsFile, id: &str) -> bool {
+    if let Some(gd) = settings.game_dir() {
+        // `<Steam>/steamapps/common/Left 4 Dead 2` → `<Steam>/steamapps/workshop/content/550/<id>`
+        if let Some(steamapps) = std::path::Path::new(&gd).parent().and_then(|p| p.parent()) {
+            let dir = steamapps.join("workshop").join("content").join("550").join(id);
+            if dir.is_dir() {
+                return true;
+            }
+        }
+    }
+    settings
+        .active_library()
+        .and_then(|lib| local_vpk(std::path::Path::new(&lib.path), id))
+        .is_some()
+}
+
+/// 已在库中时的说明（同主线 `local_state`）：游戏缓存优先，其次当前库。
 fn local_state(s: &App, id: &str) -> Option<String> {
     if let Some(gd) = s.settings.game_dir() {
         // `<Steam>/steamapps/common/Left 4 Dead 2` → `<Steam>/steamapps/workshop/content/550/<id>`
@@ -2037,30 +2055,131 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         );
     }
     info = info.child(ws_desc_block(item, k));
-    if item.is_collection && !item.children.is_empty() {
-        info = info.child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .children(item.children.iter().take(12).map(|ch| {
+    if item.is_collection {
+        let total = item.children.len();
+        let picked_n = item
+            .children
+            .iter()
+            .filter(|c| s.ws_pick.iter().any(|x| x == &c.id))
+            .count();
+        let mut sec = col().w_full().gap(6.0);
+        if total == 0 {
+            sec = sec.child(
+                text("这个合集没有直接包含可下载的物品")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_faint),
+            );
+        } else {
+            sec = sec
+                .child(
                     row()
                         .w_full()
                         .center_y()
                         .justify_between()
                         .gap(8.0)
                         .child(
-                            text(ch.title.clone())
-                                .font(TextStyle::new(12.0, 500.0))
-                                .color(c.text_base)
-                                .truncate(),
-                        )
+                            row()
+                                .center_y()
+                                .gap(6.0)
+                                .child(icon(&LAYERS, 13.0).color(c.text_faint))
+                                .child(
+                                    text(format!("合集内容 · {total} 项"))
+                                        .font(TextStyle::new(12.5, 600.0))
+                                        .color(c.text_base),
+                                )
+                                .child(
+                                    text(format!("已选 {picked_n}"))
+                                        .font(TextStyle::new(11.0, 400.0))
+                                        .color(c.text_faint),
+                                ),
+                        ),
+                );
+            for ch in item.children.iter() {
+                let checked = s.ws_pick.iter().any(|x| x == &ch.id);
+                let (st_text, st_hint) = child_state(s, &ch.id);
+                let toggle_id = ch.id.clone();
+                let open_id = ch.id.clone();
+                let mut line = row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(8.0)
+                    .px(6.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(if checked {
+                        crate::theme::tok::accent().alpha(0.06)
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(crate::theme::tok::text().alpha(0.035))
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!(
+                        "{}「{}」",
+                        if checked { "取消勾选" } else { "勾选" },
+                        ch.title
+                    ))
+                    .on_press(move |s: &mut App, _tx: &mut Tx| s.ws_toggle_pick(&toggle_id))
+                    .child(
+                        el()
+                            .size(16.0, 16.0)
+                            .radius(5.0)
+                            .fill(if checked {
+                                crate::theme::tok::accent()
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .border(
+                                1.0,
+                                if checked {
+                                    crate::theme::tok::accent()
+                                } else {
+                                    c.border_strong
+                                },
+                            )
+                            .center()
+                            .children(checked.then(|| icon(&CHECK, 11.0).color(Color::WHITE))),
+                    )
+                    .child(
+                        text(ch.title.clone())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    );
+                if !st_text.is_empty() {
+                    line = line.child(child_state_chip(&st_text, &st_hint, k));
+                }
+                line = line.child(
+                    text(fmt_size(ch.size))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                );
+                sec = sec.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(4.0)
+                        .child(line)
                         .child(
-                            text(fmt_size(ch.size))
-                                .font(TextStyle::new(11.0, 400.0))
-                                .color(c.text_faint),
-                        )
-                })),
-        );
+                            row()
+                                .key(format!("ws-child-open-{}", ch.id))
+                                .size(24.0, 24.0)
+                                .center()
+                                .radius(6.0)
+                                .hover_fill(crate::theme::tok::text().alpha(0.06))
+                                .cursor(rune::Cursor::Pointer)
+                                .label(format!("单独解析这一项 #{}", ch.id))
+                                .on_press(move |s: &mut App, tx: &mut Tx| {
+                                    s.ws_open_item(&open_id, false, tx);
+                                })
+                                .child(icon(&EXTERNAL, 12.0).color(c.text_faint)),
+                        ),
+                );
+            }
+        }
+        info = info.child(sec);
     }
 
     if let Some(note) = &local {
@@ -2078,8 +2197,6 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         );
     }
 
-    let downloadable = !item.file_url.is_empty();
-    let item_for_dl = item.clone();
     let is_fav = s.favorites.iter().any(|f| f.id == item.id);
     let fav_snap = favorites::FavoriteItem {
         id: item.id.clone(),
@@ -2092,27 +2209,96 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         is_collection: item.is_collection,
         added_at: 0,
     };
-    let actions = col()
-        .gap(8.0)
-        .child(if downloadable {
-            button(
+    let mut actions = col().gap(8.0);
+    if item.is_collection {
+        if s.settings.active_library().is_none() {
+            actions = actions.child(button(
+                k,
+                "先建 MOD 库",
+                Some(&PLUS),
+                BtnKind::Primary,
+                true,
+                |s: &mut App, _tx: &mut Tx| s.open_new_library_dialog(),
+            ));
+        } else {
+            let n = s.ws_pick.len();
+            let can = n > 0;
+            let b = button(
+                k,
+                &format!("下载选中 {n} 个"),
+                Some(&DOWNLOAD),
+                BtnKind::Primary,
+                true,
+                move |s: &mut App, _tx: &mut Tx| {
+                    if can {
+                        s.enqueue_collection_selected();
+                    }
+                },
+            );
+            actions = actions.child(if can {
+                b
+            } else {
+                b.opacity(0.45).label("先勾选要下载的子项")
+            });
+        }
+        let all_picked = !item.children.is_empty()
+            && item
+                .children
+                .iter()
+                .all(|c| s.ws_pick.iter().any(|x| x == &c.id));
+        actions = actions.child(button(
+            k,
+            if all_picked { "取消全选" } else { "全选" },
+            Some(&CHECK),
+            BtnKind::Normal,
+            true,
+            move |s: &mut App, _tx: &mut Tx| s.ws_toggle_pick_all(),
+        ));
+    } else if !item.file_url.is_empty() {
+        let cur = s.dlq.latest_for(&item.id).filter(|t| t.status.active());
+        let item_for_dl = item.clone();
+        if let Some(t) = cur {
+            let label = match t.status {
+                dlq::Status::Queued => "排队中…".to_owned(),
+                dlq::Status::Resolving => "解析直链…".to_owned(),
+                dlq::Status::Copying => "写入库目录…".to_owned(),
+                _ => "下载中…".to_owned(),
+            };
+            actions = actions.child(
+                button(
+                    k,
+                    &label,
+                    Some(&DOWNLOAD),
+                    BtnKind::Primary,
+                    true,
+                    |_s: &mut App, _tx: &mut Tx| {},
+                )
+                .opacity(0.6),
+            );
+        } else {
+            actions = actions.child(button(
                 k,
                 "下载到当前库",
                 Some(&crate::icons::DOWNLOAD),
                 BtnKind::Primary,
                 true,
                 move |s: &mut App, _tx: &mut Tx| s.start_download(item_for_dl.clone()),
-            )
-        } else {
+            ));
+        }
+    } else {
+        actions = actions.child(
             button(
                 k,
-                if item.is_collection { "合集暂不支持一键下载" } else { "没有可下载文件" },
+                "没有可下载文件",
                 None,
                 BtnKind::Normal,
                 true,
                 |_s: &mut App, _tx: &mut Tx| {},
             )
-        })
+            .opacity(0.45),
+        );
+    }
+    actions = actions
         .child(button(
             k,
             "打开工坊页面",
@@ -2136,8 +2322,9 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
             BtnKind::Normal,
             true,
             move |s: &mut App, _tx: &mut Tx| s.fav_toggle(fav_snap.clone()),
-        ))
-        .child({
+        ));
+    if !item.is_collection {
+        actions = actions.child({
             let url = item.file_url.clone();
             let can = !url.is_empty();
             let b = button(
@@ -2160,38 +2347,38 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
                 b.opacity(0.45)
                     .label("接口没给这个物品的直链（可能要订阅后才拿得到）")
             }
-        })
-        .child({
-            let cover = item.preview_url.clone();
-            let fallback = if item.is_collection {
-                format!(
-                    "https://steamcommunity.com/workshop/filedetails/?id={}",
-                    item.id
-                )
-            } else {
-                format!(
-                    "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
-                    item.id
-                )
-            };
-            button(
-                k,
-                "复制封面直链",
-                Some(&COPY),
-                BtnKind::Normal,
-                true,
-                move |s: &mut App, tx: &mut Tx| {
-                    if cover.is_empty() {
-                        tx.copy(fallback.clone());
-                        s.toast_info("没抓到封面直链，已复制工坊页链接");
-                    } else {
-                        tx.copy(cover.clone());
-                        s.toast("已复制封面直链");
-                    }
-                },
-            )
         });
-
+    }
+    actions = actions.child({
+        let cover = item.preview_url.clone();
+        let fallback = if item.is_collection {
+            format!(
+                "https://steamcommunity.com/workshop/filedetails/?id={}",
+                item.id
+            )
+        } else {
+            format!(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
+                item.id
+            )
+        };
+        button(
+            k,
+            "复制封面直链",
+            Some(&COPY),
+            BtnKind::Normal,
+            true,
+            move |s: &mut App, tx: &mut Tx| {
+                if cover.is_empty() {
+                    tx.copy(fallback.clone());
+                    s.toast_info("没抓到封面直链，已复制工坊页链接");
+                } else {
+                    tx.copy(cover.clone());
+                    s.toast("已复制封面直链");
+                }
+            },
+        )
+    });
     row()
         .key("ws-item")
         .w_full()
@@ -2442,35 +2629,88 @@ pub fn ws_lightbox(s: &App, k: &Kit) -> Option<El> {
     )
 }
 
-fn download_card(st: &DlProgress, k: &Kit) -> El {
+/// 合集子项在队列 / 本机的状态：短标签 + 悬停说明（对齐主线 `itemState`）
+fn child_state(s: &App, id: &str) -> (String, String) {
+    if let Some(t) = s.dlq.latest_for(id) {
+        match t.status {
+            dlq::Status::Done => {
+                let in_lib = s
+                    .settings
+                    .active_library()
+                    .and_then(|l| local_vpk(std::path::Path::new(&l.path), id))
+                    .is_some();
+                if in_lib {
+                    return ("已在库中".to_owned(), format!("已写入「{}」", t.library_name));
+                }
+                return (String::new(), String::new());
+            }
+            st if st.active() => {
+                return ("队列中".to_owned(), "在「下载」页里排队 / 下载".to_owned())
+            }
+            dlq::Status::Failed => {
+                return (
+                    "上次失败".to_owned(),
+                    t.error.unwrap_or_else(|| "下载失败".to_owned()),
+                )
+            }
+            _ => {}
+        }
+    }
+    match local_state(s, id) {
+        Some(note) => {
+            let cached = note.starts_with("游戏缓存");
+            (
+                (if cached { "游戏缓存已有" } else { "已在库中" }).to_owned(),
+                note,
+            )
+        }
+        None => (String::new(), String::new()),
+    }
+}
+
+fn child_state_chip(label: &str, hint: &str, k: &Kit) -> El {
     let c = &k.c;
-    let pct = if st.total > 0 {
-        (st.done as f64 / st.total as f64).clamp(0.0, 1.0) as f32
+    let color = match label {
+        "已在库中" => crate::theme::tok::ok_text(),
+        "队列中" | "上次失败" => crate::theme::tok::accent_text(),
+        _ => c.text_faint,
+    };
+    el().label(hint.to_owned()).child(
+        text(label.to_owned())
+            .font(TextStyle::new(10.5, 500.0))
+            .color(color),
+    )
+}
+
+fn download_card(t: &dlq::Task, k: &Kit) -> El {
+    let c = &k.c;
+    let pct = if t.bytes_total > 0 {
+        (t.bytes_done as f64 / t.bytes_total as f64).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
-    let (status_text, tone) = match st.status {
-        DlStatus::Running => (
+    let (status_text, tone) = match t.status {
+        dlq::Status::Queued => (format!("排队中 · 前面还有 {} 个任务", t.queued_pos.saturating_sub(1)), c.text_muted),
+        dlq::Status::Resolving => ("解析直链…".to_owned(), c.text_muted),
+        dlq::Status::Downloading => (
             format!(
                 "下载中 {} · {}/s",
-                if st.total > 0 {
+                if t.bytes_total > 0 {
                     format!("{:.0}%", pct * 100.0)
                 } else {
-                    fmt_size(st.done)
+                    fmt_size(t.bytes_done)
                 },
-                fmt_size(st.speed as u64)
+                fmt_size(t.speed as u64)
             ),
             c.text_muted,
         ),
-        DlStatus::Done => (
-            format!("已完成 · {}", fmt_size(st.done)),
-            crate::theme::tok::ok_text(),
-        ),
-        DlStatus::Failed => (
-            format!("下载失败：{}", st.error.clone().unwrap_or_default()),
+        dlq::Status::Copying => ("写入库目录…".to_owned(), c.text_muted),
+        dlq::Status::Done => (format!("已完成 · {}", fmt_size(t.bytes_done)), crate::theme::tok::ok_text()),
+        dlq::Status::Failed => (
+            format!("下载失败：{}", t.error.clone().unwrap_or_default()),
             crate::theme::tok::accent_text(),
         ),
-        DlStatus::Canceled => ("已取消".to_owned(), c.text_faint),
+        dlq::Status::Canceled => ("已取消".to_owned(), c.text_faint),
     };
     let bar = row()
         .w_full()
@@ -2481,9 +2721,9 @@ fn download_card(st: &DlProgress, k: &Kit) -> El {
             row()
                 .h(5.0)
                 .radius(999.0)
-                .fill(if st.status == DlStatus::Failed {
+                .fill(if t.status == dlq::Status::Failed {
                     crate::theme::tok::danger()
-                } else if st.status == DlStatus::Done {
+                } else if t.status == dlq::Status::Done {
                     crate::theme::tok::ok()
                 } else {
                     c.bg_accent
@@ -2491,6 +2731,9 @@ fn download_card(st: &DlProgress, k: &Kit) -> El {
                 .w(0.0)
                 .grow(pct.max(0.0001)),
         );
+    let key = t.key.clone();
+    let failed = t.status == dlq::Status::Failed;
+    let active = t.status.active();
     col()
         .key("ws-download")
         .w_full()
@@ -2507,15 +2750,31 @@ fn download_card(st: &DlProgress, k: &Kit) -> El {
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    text(st.title.clone())
+                    text(t.title.clone())
                         .font(TextStyle::new(13.0, 600.0))
                         .color(c.text_base)
                         .truncate(),
                 )
                 .child(
-                    text(status_text)
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(tone),
+                    row()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(status_text)
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tone),
+                        )
+                        .child(if failed {
+                            button(k, "重试", Some(&REFRESH), BtnKind::Normal, true, move |s: &mut App, _tx: &mut Tx| {
+                                s.retry_download(&key)
+                            })
+                        } else if active {
+                            button(k, "取消", Some(&X), BtnKind::Normal, true, move |s: &mut App, _tx: &mut Tx| {
+                                s.cancel_download(&key)
+                            })
+                        } else {
+                            el()
+                        }),
                 ),
         )
         .child(bar)
