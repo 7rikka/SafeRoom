@@ -8,6 +8,7 @@ pub mod workshop;
 pub mod downloads;
 pub mod settings;
 pub mod settings_dialogs;
+pub mod request_mode;
 pub mod toolbox;
 pub mod dialogs;
 pub mod menu;

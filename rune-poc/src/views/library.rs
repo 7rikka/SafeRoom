@@ -10,7 +10,7 @@ use rune::{Icon, Tx, icon};
 
 use crate::icons::{
     ARROW_DOWN, ARROW_UP, AUTHOR, CHECK, CHEVRON_RIGHT, CLOCK, CONFLICT, FILTER, FOLDER, GALLERY,
-    GRID, INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, REFRESH, SEARCH, SHIELD, SWAP,
+    GRID, INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, PLUS, REFRESH, SEARCH, SHIELD, SWAP,
     TRASH, UPDATE, VERIFY, X,
 };
 use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
@@ -351,19 +351,23 @@ fn head(s: &App, k: &Kit) -> El {
                                 .font(TextStyle::new(21.0, 650.0).tracking(0.4))
                                 .color(c.text_base),
                         )
-                        .child(
-                            row()
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(5.0)
-                                .fill(crate::theme::tok::text().alpha(0.045))
-                                .border(1.0, c.border_base)
-                                .child(
-                                    text(if is_game { "游戏库" } else { "自建库" })
-                                        .font(TextStyle::new(10.0, 600.0).tracking(0.6))
-                                        .color(c.text_muted),
-                                ),
-                        ),
+                        .children(if lib.is_some() {
+                            Some(
+                                row()
+                                    .px(7.0)
+                                    .py(2.0)
+                                    .radius(5.0)
+                                    .fill(crate::theme::tok::text().alpha(0.045))
+                                    .border(1.0, c.border_base)
+                                    .child(
+                                        text(if is_game { "游戏库" } else { "自建库" })
+                                            .font(TextStyle::new(10.0, 600.0).tracking(0.6))
+                                            .color(c.text_muted),
+                                    ),
+                            )
+                        } else {
+                            None
+                        }),
                 )
                 .child(
                     text(sub)
@@ -1653,7 +1657,79 @@ fn content(s: &App, k: &Kit) -> El {
     }
 }
 
+/// 一个自建库都没有时的大空态（对齐原版 LibraryView `!activeLibrary` 分支）
+fn no_library_empty(_s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    col()
+        .key("lib-empty")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .child(
+            col()
+                .w(560.0)
+                .items_center()
+                .gap(10.0)
+                .px(34.0)
+                .py(34.0)
+                .radius(14.0)
+                .fill(c.layer_01)
+                .border(1.0, c.border_base)
+                .child(
+                    row()
+                        .size(64.0, 64.0)
+                        .center()
+                        .radius(18.0)
+                        .fill(crate::theme::tok::panel2())
+                        .border(1.0, c.border_base)
+                        .child(icon(&LAYERS, 30.0).color(c.text_faint)),
+                )
+                .child(
+                    text("还没有 MOD 库".to_owned())
+                        .font(TextStyle::new(18.0, 650.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    text("新建一个库，指定任意目录来存放 MOD。游戏自带的 left4dead2/addons 不算 MOD 库 —— 那里只放游戏自己的内容，从库里「安装到游戏」时才往里建链接。".to_owned())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_muted)
+                        .wrap()
+                        .align(rune::Align::Center),
+                )
+                .child(
+                    row().mt(6.0).child(button(
+                        k,
+                        "新建库",
+                        Some(&PLUS),
+                        BtnKind::Primary,
+                        true,
+                        |s: &mut App, _tx: &mut Tx| s.open_new_library_dialog(),
+                    )),
+                )
+                .child(
+                    text("游戏目录可以稍后再指定，不影响先建库".to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        )
+}
+
 pub fn library_view(s: &App, k: &Kit) -> El {
+    if s.settings.mod_libraries().is_empty() {
+        return col()
+            .key("library-view")
+            .w_full()
+            .h_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
+            .px(26.0)
+            .pt(22.0)
+            .pb(26.0)
+            .child(head(s, k))
+            .child(no_library_empty(s, k));
+    }
     col()
         .key("library-view")
         .w_full()

@@ -369,7 +369,7 @@ pub fn confirm_dialog(s: &App, k: &Kit) -> Option<El> {
             .hover_fill(crate::theme::tok::accent_text())
             .cursor(rune::Cursor::Pointer)
             .label(cb.confirm_text.clone())
-            .on_press(|s: &mut App, _tx: &mut Tx| s.confirm_ok())
+            .on_press(|s: &mut App, tx: &mut Tx| s.confirm_ok(tx))
             .child(
                 text(cb.confirm_text.clone())
                     .font(TextStyle::new(12.0, 550.0))
@@ -382,7 +382,7 @@ pub fn confirm_dialog(s: &App, k: &Kit) -> Option<El> {
             None,
             BtnKind::Primary,
             true,
-            |s: &mut App, _tx: &mut Tx| s.confirm_ok(),
+            |s: &mut App, tx: &mut Tx| s.confirm_ok(tx),
         )
     };
     panel = panel.child(

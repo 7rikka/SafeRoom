@@ -93,6 +93,7 @@ enum ConfirmAction {
     WriteSteamArgs,
     StartUpdateCheck,
     RunAudit(JobKind),
+    QuitApp,
 }
 
 /// 右键菜单项（对应原版 `ContextMenu.vue` / `ContextMenuItem`）
@@ -212,6 +213,17 @@ struct BrowseBox {
     current: PathBuf,
     error: Option<String>,
     go_input: rune::TextEdit,
+}
+
+/// 首启访问模式选择对话框状态
+struct RequestModeBox {
+    /// 0 = 匿名模式，1 = API 模式
+    mode: usize,
+    key_input: rune::TextEdit,
+    show_key: bool,
+    verifying: bool,
+    probe: Option<diag::ProbeResult>,
+    error: Option<String>,
 }
 
 struct App {
@@ -413,6 +425,8 @@ struct App {
     dlg_bundle: Option<BundleDialog>,
     dlg_migrate: Option<MigrateBox>,
     dlg_browse: Option<BrowseBox>,
+    dlg_request_mode: Option<RequestModeBox>,
+    rm_slot: Arc<Mutex<Option<diag::ProbeResult>>>,
     migrate_busy: bool,
     migrate_slot: Arc<Mutex<Option<Result<(String, migrate::MigrateOutcome), String>>>>,
     // ---- 工具箱 · VPK ----
@@ -1965,6 +1979,10 @@ impl App {
             Ok(created) => {
                 self.dlg_new_lib = None;
                 self.toast(format!("已创建并切换到库「{created}」"));
+                // 对齐原版 onLibraryCreated：建完库直接落到库页
+                self.nav = 1;
+                // 建完库补一次扫描（空目录也会写 scan 元数据，与手动「重新扫描」一致）
+                self.start_scan_auto();
             }
             Err(e) => {
                 if let Some((_, _, err)) = self.dlg_new_lib.as_mut() {
@@ -2429,6 +2447,204 @@ impl App {
         self.toast(format!("已选择游戏目录：{text}（点「保存」确认）"));
     }
 
+    // ---- 首启访问模式（RequestModeDialog）与无库引导 ----
+
+    fn open_request_mode_dialog(&mut self) {
+        let existing = self
+            .settings
+            .steam_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or("");
+        self.dlg_request_mode = Some(RequestModeBox {
+            mode: if existing.is_empty() { 0 } else { 1 },
+            key_input: rune::TextEdit::new(existing),
+            show_key: false,
+            verifying: false,
+            probe: None,
+            error: None,
+        });
+    }
+
+    fn rm_choose(&mut self, idx: usize) {
+        let existing = self
+            .settings
+            .steam_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .unwrap_or("")
+            .to_owned();
+        let Some(d) = self.dlg_request_mode.as_mut() else {
+            return;
+        };
+        if d.mode != idx {
+            d.mode = idx;
+            d.error = None;
+            d.probe = None;
+            if idx == 1 && d.key_input.text.trim().is_empty() && !existing.is_empty() {
+                d.key_input = rune::TextEdit::new(&existing);
+            }
+        }
+    }
+
+    fn rm_input(&mut self) -> &mut rune::TextEdit {
+        let d = self.dlg_request_mode.as_mut().unwrap();
+        d.probe = None;
+        d.error = None;
+        &mut d.key_input
+    }
+
+    fn rm_toggle_show_key(&mut self) {
+        if let Some(d) = self.dlg_request_mode.as_mut() {
+            d.show_key = !d.show_key;
+        }
+    }
+
+    fn rm_key_valid(&self) -> bool {
+        self.dlg_request_mode
+            .as_ref()
+            .map(|d| diag::check_key_format(&d.key_input.text).is_some())
+            .unwrap_or(false)
+    }
+
+    fn rm_can_submit(&self) -> bool {
+        let Some(d) = self.dlg_request_mode.as_ref() else {
+            return false;
+        };
+        d.mode == 0 || diag::check_key_format(&d.key_input.text).is_some()
+    }
+
+    fn start_rm_verify(&mut self) {
+        let Some(d) = self.dlg_request_mode.as_mut() else {
+            return;
+        };
+        if d.verifying {
+            return;
+        }
+        let Some(key) = diag::check_key_format(&d.key_input.text) else {
+            d.error = Some(
+                "Steam Web API Key 应该是 32 位十六进制字符串（可在 steamcommunity.com/dev/apikey 申请）"
+                    .to_owned(),
+            );
+            return;
+        };
+        d.verifying = true;
+        d.probe = None;
+        d.error = None;
+        if let Ok(mut g) = self.rm_slot.lock() {
+            *g = None;
+        }
+        let slot = self.rm_slot.clone();
+        let settings = self.settings.clone();
+        std::thread::spawn(move || {
+            let r = diag::verify_key(&key, &settings);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(r);
+            }
+        });
+    }
+
+    /// 「进入应用」：保存访问模式，标记首启完成；若还没有 MOD 库接着弹建库引导
+    fn submit_request_mode(&mut self) {
+        if self.submit_request_mode_inner() {
+            self.maybe_guide_library();
+        }
+    }
+
+    /// 返回 true 表示已保存并关闭对话框
+    fn submit_request_mode_inner(&mut self) -> bool {
+        let Some(d) = self.dlg_request_mode.as_ref() else {
+            return false;
+        };
+        let mode = d.mode;
+        let typed = d.key_input.text.trim().to_owned();
+        if mode == 1 {
+            let Some(key) = diag::check_key_format(&typed) else {
+                if let Some(d) = self.dlg_request_mode.as_mut() {
+                    d.error = Some(
+                        "请填写 32 位十六进制的 Steam Web API Key（可在 steamcommunity.com/dev/apikey 申请）"
+                            .to_owned(),
+                    );
+                }
+                return false;
+            };
+            self.settings.steam_api_key = Some(key.clone());
+            self.set_key_input = rune::TextEdit::new(&key);
+            self.settings.request_mode = Some("own_key".to_owned());
+            self.persist("steamApiKey", serde_json::json!(key));
+            self.persist("requestMode", serde_json::json!("own_key"));
+        } else {
+            self.settings.request_mode = Some("anonymous".to_owned());
+            self.persist("requestMode", serde_json::json!("anonymous"));
+        }
+        self.settings.first_run_done = Some(true);
+        self.persist("firstRunDone", serde_json::json!(true));
+        self.dlg_request_mode = None;
+        self.toast(if mode == 1 {
+            "已选择 API 模式，可随时在「设置 → 访问模式」里修改"
+        } else {
+            "已选择匿名模式，可随时在「设置 → 访问模式」里修改"
+        });
+        true
+    }
+
+    /// 一个自建 MOD 库都没有时自动弹建库引导（对齐原版 `showCreateLibrary`）
+    fn maybe_guide_library(&mut self) {
+        if self.settings.mod_libraries().is_empty() && self.dlg_new_lib.is_none() {
+            self.open_new_library_dialog();
+        }
+    }
+
+    // ---- 关闭行为（closeBehavior）与退出确认 ----
+
+    /// 队列里还在跑 / 排队的任务数（含当前正在下载的那一条）
+    fn running_download_count(&self) -> usize {
+        let queued = self
+            .downloads
+            .iter()
+            .filter(|t| data::download_active(&t.status))
+            .count();
+        let live = if self.dl.is_some() { 1 } else { 0 };
+        queued.max(live)
+    }
+
+    /// 用户点了关闭按钮 / Alt+F4：按 closeBehavior 决定收进托盘（最小化保活）还是退出；
+    /// 退出前若还有下载在跑，先弹确认。
+    fn handle_close_request(&mut self, tx: &mut Tx) -> rune::CloseResponse {
+        if self.dlg_request_mode.is_some() {
+            // 首启的必答题，不许绕过
+            return rune::CloseResponse::Defer;
+        }
+        let quit = self.settings.close_behavior.as_deref() == Some("quit");
+        if quit {
+            let running = self.running_download_count();
+            if running > 0 {
+                self.open_quit_confirm(running);
+                return rune::CloseResponse::Defer;
+            }
+            rune::CloseResponse::Close
+        } else {
+            // 收进托盘：Rune 原型暂未实现系统托盘图标，以最小化到任务栏代替（程序继续在后台跑）
+            tx.minimize();
+            rune::CloseResponse::Defer
+        }
+    }
+
+    fn open_quit_confirm(&mut self, running: usize) {
+        self.confirm = Some(ConfirmBox {
+            title: "还有下载没跑完".to_owned(),
+            message: format!("队列里还有 {running} 个任务在跑或排队，现在退出会中断它们。"),
+            detail: "未完成的分块不会保留：下次启动时这些记录会标为「已中断」，需要重新添加。"
+                .to_owned(),
+            confirm_text: "仍然退出".to_owned(),
+            cancel_text: "继续下载".to_owned(),
+            danger: true,
+            action: ConfirmAction::QuitApp,
+        });
+    }
+
     // ---- 写入 Steam 启动选项 ----
 
     fn sync_steam_args_confirm(&mut self) {
@@ -2681,7 +2897,7 @@ impl App {
         });
     }
 
-    fn confirm_ok(&mut self) {
+    fn confirm_ok(&mut self, tx: &mut Tx) {
         let Some(box_) = self.confirm.take() else {
             return;
         };
@@ -2698,6 +2914,7 @@ impl App {
             ConfirmAction::WriteSteamArgs => self.sync_steam_args(),
             ConfirmAction::StartUpdateCheck => self.start_update_check_inner(true),
             ConfirmAction::RunAudit(kind) => self.start_audit_inner(kind, true),
+            ConfirmAction::QuitApp => tx.quit(),
         }
     }
 
@@ -3508,11 +3725,21 @@ fn init() -> App {
     netstat::init(&data::config_dir());
     let settings = load_settings();
     let settings_raw = data::load_settings_raw();
+    // 启动落点（settings.startView）：不播过渡直接停在配置的那一页
+    let start_target = settings.start_view.as_deref().and_then(start_view_target);
+    let init_nav = start_target.map(|(n, _)| n).unwrap_or(0);
+    let init_tool_tab = start_target.and_then(|(_, t)| t).unwrap_or(3);
     let lib_root = settings
         .active_library()
         .map(|l| PathBuf::from(&l.path))
         .unwrap_or_else(|| PathBuf::from(MOD_ROOT));
-    let (mut mods, mut enabled) = data::load_data(&lib_root);
+    // 没有任何自建库时不读 MOD_ROOT（那是早先的默认目录，会把旧数据当成当前库显示）
+    let has_lib = settings.active_library().is_some();
+    let (mut mods, mut enabled) = if has_lib {
+        data::load_data(&lib_root)
+    } else {
+        (Vec::new(), std::collections::HashSet::new())
+    };
     if let Some(dir) = settings.game_dir() {
         let pairs: Vec<(String, u64)> = mods.iter().map(|m| (m.key.clone(), m.size)).collect();
         if let Some(inst) = game::installed_keys(&lib_root, &dir, &pairs) {
@@ -3522,7 +3749,7 @@ fn init() -> App {
             enabled = inst;
         }
     }
-    let groups = groups::load(&lib_root);
+    let groups = if has_lib { groups::load(&lib_root) } else { Vec::new() };
     let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
     let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
@@ -3652,7 +3879,7 @@ fn init() -> App {
             cache: None,
             thumbs: HashMap::new(),
         })),
-        nav: 0,
+        nav: init_nav,
         settings,
         settings_raw,
         settings_snapshot,
@@ -3710,7 +3937,7 @@ fn init() -> App {
         dl: None,
         dl_prev: None,
         downloads: data::load_downloads(),
-        tool_tab: 3,
+        tool_tab: init_tool_tab,
         sid_input: rune::TextEdit::new(""),
         xh: views::toolbox::Crosshair::default(),
         xh_bg: 0,
@@ -3767,6 +3994,8 @@ fn init() -> App {
         dlg_bundle: None,
         dlg_migrate: None,
         dlg_browse: None,
+        dlg_request_mode: None,
+        rm_slot: Arc::new(Mutex::new(None)),
         migrate_busy: false,
         migrate_slot: Arc::new(Mutex::new(None)),
         vpk_input: rune::TextEdit::new(""),
@@ -3841,6 +4070,12 @@ fn init() -> App {
         sp_vmt_text: None,
     };
     app.favorites_count = app.favorites.len();
+    // 启动落点落在工具箱子页签时：进页签并触发该页签的首次加载
+    if std::env::var("SR_TOOL_TAB").is_err() {
+        if let Some((_, Some(tab))) = start_target {
+            app.enter_tool_tab(tab);
+        }
+    }
     // ==== TEMP DEBUG HOOK (remove) ====
     if let Ok(v) = std::env::var("SR_VIEW") {
         app.nav = match v.as_str() { "home"=>0,"library"=>1,"workshop"=>2,"downloads"=>3,"toolbox"=>4,"settings"=>5,_=>0 };
@@ -3957,9 +4192,67 @@ fn init() -> App {
             app.set_net_range = n;
         }
     }
+    if std::env::var("SR_CLOSE").is_ok() {
+        DBG_FRAMES.store(45, Ordering::Relaxed);
+    }
+    // ---- 首启引导：访问模式（RequestModeDialog）→ 无库时弹建库 ----
+    if let Ok(v) = std::env::var("SR_REQUESTMODE") {
+        app.open_request_mode_dialog();
+        if v == "api" {
+            app.rm_choose(1);
+        } else if v == "submit" {
+            app.submit_request_mode();
+        }
+    } else if std::env::var("SR_NO_GUIDE").is_err() {
+        let need_mode = first_run_needed(&app.settings);
+        if need_mode {
+            app.open_request_mode_dialog();
+        } else {
+            app.maybe_guide_library();
+        }
+    }
     app.last_nav = app.nav;
     app.recompute();
     app
+}
+
+/// `settings.startView` → (导航下标, 工具箱子页签)。`settings` 与未知值忽略（落回首页）。
+pub fn start_view_target(want: &str) -> Option<(usize, Option<usize>)> {
+    const TOOL_TABS: [&str; 9] = [
+        "spray", "vpk", "vtf", "crosshair", "steamid", "servers", "vanilla", "characters",
+        "soundcache",
+    ];
+    match want {
+        "home" => Some((0, None)),
+        "library" => Some((1, None)),
+        "workshop" => Some((2, None)),
+        "downloads" => Some((3, None)),
+        _ => {
+            let sub = want.strip_prefix("toolbox:")?;
+            let tab = TOOL_TABS.iter().position(|t| *t == sub)?;
+            Some((4, Some(tab)))
+        }
+    }
+}
+
+/// 是否需要弹首启访问模式选择：`firstRunDone` 明确为 false 或缺失且没有任何历史数据。
+/// 老配置（已有库 / Key / 扫描记录 / 游戏目录）缺 `firstRunDone` 时视为已迁移，不打断老用户。
+fn first_run_needed(settings: &data::SettingsFile) -> bool {
+    match settings.first_run_done {
+        Some(true) => false,
+        Some(false) => true,
+        None => {
+            let has_history = !settings.libraries.is_empty()
+                || settings
+                    .steam_api_key
+                    .as_deref()
+                    .map(|k| !k.trim().is_empty())
+                    .unwrap_or(false)
+                || settings.last_scan_at.is_some()
+                || settings.game_dir.is_some();
+            !has_history
+        }
+    }
 }
 
 /// MOD 库的 `view`（0 大图 / 1 表格 / 2 缩略图）↔ 设置里的 `viewMode`（0 表格 / 1 大图 / 2 缩略图）
@@ -4022,6 +4315,28 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     }
     // 详情抽屉：拆包分析缓存 / 单条校验结果回收
     s.sync_detail();
+
+    // 首启对话框：密钥验证结果回收
+    if let Some(d) = s.dlg_request_mode.as_mut() {
+        if d.verifying {
+            if let Some(r) = s.rm_slot.lock().ok().and_then(|mut g| g.take()) {
+                if let Some(d) = s.dlg_request_mode.as_mut() {
+                    d.verifying = false;
+                    d.probe = Some(r);
+                    dirty = true;
+                }
+            } else {
+                tx.wake_after(Duration::from_millis(80));
+            }
+        }
+    }
+    // 临时验收钩子：SR_CLOSE=1 时模拟用户点关闭（走 on_close_request）
+    if std::env::var("SR_CLOSE").is_ok() {
+        let df = DBG_FRAMES.load(Ordering::Relaxed);
+        if df == 20 {
+            tx.request_user_close();
+        }
+    }
 
     // ---- 设置页真动作：后台结果回收 ----
     if s.key_verifying {
@@ -4855,7 +5170,7 @@ fn tb_close_btn(k: &Kit) -> El {
         .hover_fill(theme::cur().danger)
         .cursor(rune::Cursor::Pointer)
         .label("关闭")
-        .on_press(|_s: &mut App, tx: &mut Tx| tx.close_window())
+        .on_press(|_s: &mut App, tx: &mut Tx| tx.request_user_close())
         .child(
             icon(&WIN_CLOSE, 10.0)
                 .color(c.text_muted)
@@ -5046,6 +5361,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(menu) = views::menu::context_menu(s, k) {
         root = root.child(menu);
     }
+    if let Some(rm) = views::request_mode::request_mode_dialog(s, k) {
+        root = root.child(rm);
+    }
     if let Some(host) = views::dialogs::toast_host(s, k) {
         root = root.child(host);
     }
@@ -5067,6 +5385,7 @@ fn main() {
     };
     rune::App::new(spec)
         .titlebar(Titlebar::new(TITLEBAR_H).controls(false))
+        .on_close_request(|s: &mut App, tx: &mut Tx| s.handle_close_request(tx))
         .centered()
         .on_frame_encoded(|f| {
             if matches!(f.outcome(), FrameOutcome::Drawn | FrameOutcome::Unchanged) {
