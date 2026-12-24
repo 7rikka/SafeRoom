@@ -8,8 +8,8 @@ use rune_kit::{Kit, TextInput};
 use crate::data::format_relative;
 use crate::favorites;
 use crate::icons::{
-    ALERT, ARROW_DOWN, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, DOWNLOAD, GRID, LAYERS, LINK, MENU,
-    REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
+    ALERT, ARROW_DOWN, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, DOWNLOAD, GRID, INFO, LAYERS,
+    LINK, MENU, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
 };
 use crate::net::{DlProgress, DlStatus, WorkshopItem};
 use crate::theme::{BtnKind, button, chip, fmt_size, neutral_chip};
@@ -1473,6 +1473,43 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
         .child(body)
 }
 
+/// 库根目录下这件物品的 vpk 相对路径（含子目录），没有就 `None`。
+/// 只认 `.vpk`：删掉 MOD 后 `<id>/` 文件夹还在，按「目录里有东西」判断会误报「已在库中」。
+fn local_vpk(root: &std::path::Path, id: &str) -> Option<String> {
+    let is_vpk = |name: &str| name.to_ascii_lowercase().ends_with(".vpk");
+    if let Ok(entries) = std::fs::read_dir(root.join(id)) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if is_vpk(&name) && entry.path().is_file() {
+                return Some(format!("{id}/{name}"));
+            }
+        }
+    }
+    let flat = format!("{id}.vpk");
+    for (dir, prefix) in [(root.to_path_buf(), ""), (root.join("workshop"), "workshop/")] {
+        if dir.join(&flat).is_file() {
+            return Some(format!("{prefix}{flat}"));
+        }
+    }
+    None
+}
+
+/// 已存在该物品时的说明（同主线 `local_state`）：游戏缓存优先，其次当前库。
+fn local_state(s: &App, id: &str) -> Option<String> {
+    if let Some(gd) = s.settings.game_dir() {
+        // `<Steam>/steamapps/common/Left 4 Dead 2` → `<Steam>/steamapps/workshop/content/550/<id>`
+        if let Some(steamapps) = std::path::Path::new(&gd).parent().and_then(|p| p.parent()) {
+            let dir = steamapps.join("workshop").join("content").join("550").join(id);
+            if dir.is_dir() {
+                return Some(format!("游戏缓存里已有：{}", dir.display()));
+            }
+        }
+    }
+    let lib = s.settings.active_library()?;
+    let name = local_vpk(std::path::Path::new(&lib.path), id)?;
+    Some(format!("库「{}」里已有 {name}", lib.name))
+}
+
 fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
     let c = &k.c;
     let img = s
@@ -1500,13 +1537,46 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
     if item.file_size > 0 {
         meta_parts.push(fmt_size(item.file_size));
     }
+    if item.time_created > 0 {
+        meta_parts.push(format!("发表于 {}", format_relative(Some(item.time_created * 1000))));
+    }
     if item.time_updated > 0 {
         meta_parts.push(format!("更新于 {}", format_relative(Some(item.time_updated * 1000))));
     }
     if item.is_collection {
         meta_parts.push(format!("合集 · {} 项", item.children.len()));
     }
+    if item.subscriptions > 0 {
+        meta_parts.push(format!("{} 订阅", short_num(item.subscriptions)));
+    }
     let desc = plain_desc(&item.description);
+    let local = local_state(s, &item.id);
+
+    let id_copy = item.id.clone();
+    let id_chip = row()
+        .px(7.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(c.layer_03)
+        .border(1.0, c.border_base)
+        .hover_fill(c.layer_02)
+        .cursor(rune::Cursor::Pointer)
+        .label(format!("复制物品编号 {}", item.id))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.copy(id_copy.clone());
+            s.toast(format!("已复制编号 {}", id_copy));
+        })
+        .child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(icon(&COPY, 11.0).color(c.text_faint))
+                .child(
+                    text(format!("#{}", item.id))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                ),
+        );
 
     let mut info = col()
         .w(0.0)
@@ -1514,26 +1584,73 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         .min_w(0.0)
         .gap(8.0)
         .child(
-            text(item.title.clone())
-                .font(TextStyle::new(17.0, 650.0))
-                .color(c.text_base)
-                .wrap(),
+            row()
+                .w_full()
+                .items_start()
+                .gap(8.0)
+                .child(
+                    text(item.title.clone())
+                        .font(TextStyle::new(17.0, 650.0))
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(id_chip),
         )
         .child(
             row()
                 .gap(8.0)
                 .flex_wrap()
-                .child(
-                    text(format!("工坊 #{}", item.id))
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(c.text_faint),
-                )
                 .children(meta_parts.iter().map(|p| {
                     text(p.clone())
                         .font(TextStyle::new(11.5, 400.0))
                         .color(c.text_faint)
+                }))
+                .children(item.banned.then(|| {
+                    row()
+                        .center_y()
+                        .gap(4.0)
+                        .px(6.0)
+                        .py(1.0)
+                        .radius(5.0)
+                        .fill(crate::theme::tok::danger().alpha(0.1))
+                        .child(icon(&ALERT, 11.0).color(crate::theme::tok::danger()))
+                        .child(
+                            text("已被封禁")
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(crate::theme::tok::danger()),
+                        )
                 })),
         );
+    // 统计栏（和工坊页右侧一致）：数字为 0 的项不画
+    let stat = |num: u64, label: &str| -> Option<El> {
+        (num > 0).then(|| {
+            col()
+                .gap(1.0)
+                .child(
+                    text(short_num(num))
+                        .font(TextStyle::new(16.0, 650.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                )
+        })
+    };
+    let stats: Vec<El> = [
+        (item.views, "不重复访客数"),
+        (item.favorited, "当前收藏人数"),
+        (item.lifetime_favorited, "不重复收藏总计"),
+    ]
+    .into_iter()
+    .filter_map(|(v, l)| stat(v, l))
+    .collect();
+    if !stats.is_empty() {
+        info = info.child(row().w_full().gap(22.0).flex_wrap().children(stats));
+    }
     if !item.tags.is_empty() {
         info = info.child(
             row()
@@ -1576,6 +1693,21 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         );
     }
 
+    if let Some(note) = &local {
+        info = info.child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(icon(&INFO, 13.0).color(crate::theme::tok::info_text()))
+                .child(
+                    text(note.clone())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(crate::theme::tok::info_text())
+                        .wrap(),
+                ),
+        );
+    }
+
     let downloadable = !item.file_url.is_empty();
     let item_for_dl = item.clone();
     let is_fav = s.favorites.iter().any(|f| f.id == item.id);
@@ -1584,7 +1716,7 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         title: item.title.clone(),
         preview_url: (!item.preview_url.is_empty()).then(|| item.preview_url.clone()),
         tags: item.tags.clone(),
-        subscriptions: 0,
+        subscriptions: item.subscriptions,
         file_size: item.file_size,
         time_updated: item.time_updated,
         is_collection: item.is_collection,
@@ -1634,7 +1766,61 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
             BtnKind::Normal,
             true,
             move |s: &mut App, _tx: &mut Tx| s.fav_toggle(fav_snap.clone()),
-        ));
+        ))
+        .child({
+            let url = item.file_url.clone();
+            let can = !url.is_empty();
+            let b = button(
+                k,
+                "复制 VPK 直链",
+                Some(&COPY),
+                BtnKind::Normal,
+                true,
+                move |s: &mut App, tx: &mut Tx| {
+                    if url.is_empty() {
+                        return;
+                    }
+                    tx.copy(url.clone());
+                    s.toast("已复制 VPK 直链");
+                },
+            );
+            if can {
+                b
+            } else {
+                b.opacity(0.45)
+                    .label("接口没给这个物品的直链（可能要订阅后才拿得到）")
+            }
+        })
+        .child({
+            let cover = item.preview_url.clone();
+            let fallback = if item.is_collection {
+                format!(
+                    "https://steamcommunity.com/workshop/filedetails/?id={}",
+                    item.id
+                )
+            } else {
+                format!(
+                    "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
+                    item.id
+                )
+            };
+            button(
+                k,
+                "复制封面直链",
+                Some(&COPY),
+                BtnKind::Normal,
+                true,
+                move |s: &mut App, tx: &mut Tx| {
+                    if cover.is_empty() {
+                        tx.copy(fallback.clone());
+                        s.toast_info("没抓到封面直链，已复制工坊页链接");
+                    } else {
+                        tx.copy(cover.clone());
+                        s.toast("已复制封面直链");
+                    }
+                },
+            )
+        });
 
     row()
         .key("ws-item")

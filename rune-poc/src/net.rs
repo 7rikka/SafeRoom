@@ -114,10 +114,18 @@ pub struct WorkshopItem {
     pub preview: Option<Vec<u8>>,
     pub file_size: u64,
     pub time_updated: u64,
+    /// 工坊发表时间（Unix 秒）
+    pub time_created: u64,
     pub file_url: String,
     pub tags: Vec<String>,
     pub is_collection: bool,
     pub children: Vec<WorkshopChild>,
+    /// 统计栏：订阅数 / 当前收藏 / 不重复收藏总计 / 不重复访客
+    pub subscriptions: u64,
+    pub favorited: u64,
+    pub lifetime_favorited: u64,
+    pub views: u64,
+    pub banned: bool,
 }
 
 fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -216,10 +224,20 @@ fn parse_detail(v: &Value, id: &str) -> WorkshopItem {
         preview: None,
         file_size: u("file_size"),
         time_updated: u("time_updated"),
+        time_created: u("time_created"),
         file_url: s("file_url"),
         tags,
         is_collection: false,
         children: Vec::new(),
+        subscriptions: u("subscriptions"),
+        favorited: u("favorited"),
+        lifetime_favorited: u("lifetime_favorited"),
+        views: u("views"),
+        // 匿名接口给 0/1，官方接口给 true/false，两种都认
+        banned: v
+            .get("banned")
+            .and_then(|x| x.as_bool())
+            .unwrap_or_else(|| u("banned") == 1),
     }
 }
 
