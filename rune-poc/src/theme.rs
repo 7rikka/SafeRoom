@@ -935,6 +935,9 @@ pub mod tok {
     pub fn panel3() -> Color {
         cur().panel3
     }
+    pub fn input_bg() -> Color {
+        cur().input_bg
+    }
     pub fn border() -> Color {
         cur().border
     }

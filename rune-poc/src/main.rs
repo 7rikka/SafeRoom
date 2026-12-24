@@ -458,6 +458,9 @@ struct App {
     set_gamedir_input: rune::TextEdit,
     set_args_input: rune::TextEdit,
     set_cdn_ip: rune::TextEdit,
+    /// 设置页「启动后默认打开」下拉：是否展开 + 触发框窗口坐标
+    set_start_open: bool,
+    set_start_rect: [f32; 4],
     // ---- 设置页 · 真动作 ----
     key_verifying: bool,
     key_result: Option<diag::ProbeResult>,
@@ -4731,6 +4734,8 @@ fn init() -> App {
         set_gamedir_input,
         set_args_input,
         set_cdn_ip,
+        set_start_open: false,
+        set_start_rect: [0.0; 4],
         key_verifying: false,
         key_result: None,
         key_slot: Arc::new(Mutex::new(None)),
@@ -6153,6 +6158,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         root = root.child(hm);
     }
     if let Some(sm) = views::toolbox::srv_menu_popover(s, k) {
+        root = root.child(sm);
+    }
+    if let Some(sm) = views::settings::start_view_popover(s, k) {
         root = root.child(sm);
     }
     if let Some(wl) = views::workshop::ws_lightbox(s, k) {
