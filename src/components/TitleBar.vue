@@ -398,7 +398,7 @@ function act(fn: (w: Window) => Promise<unknown>) {
   opacity: 0;
   transition:
     transform 0.26s cubic-bezier(0.34, 1.12, 0.44, 1),
-    width 0.2s cubic-bezier(0.34, 1.12, 0.44, 1),
+    width 0.26s cubic-bezier(0.34, 1.12, 0.44, 1),
     opacity 0.18s ease;
 }
 
