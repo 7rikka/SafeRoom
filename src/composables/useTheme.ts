@@ -51,34 +51,6 @@ function syncWindow(next: ThemeName) {
     });
 }
 
-/**
- * 换主题时的「圆形色幕」。
- *
- * 试过原生 View Transitions（拍新旧两张整页快照、新图按圆形推开）：效果最好，
- * 但快照要把整页光栅化，4928 行的列表上实测主线程卡 1.3 秒，不能用。
- * 现在改成一整块目标皮肤底色的纯色层做同样的圆形扩散 —— 只多一个合成层，
- * 扩散期间主线程不参与，卡顿点（样式重算）正好被铺满的色幕盖住。
- *
- * 圆心取鼠标位置，半径算到视口最远角，保证圆铺满整屏；没有点击坐标时（比如快捷键）
- * 从窗口中心扩散。
- */
-type ThemeOrigin = { x: number; y: number };
-
-function pointOf(from?: MouseEvent | ThemeOrigin | null): ThemeOrigin | undefined {
-  if (!from) return undefined;
-  // MouseEvent 和 {x,y} 靠 clientX 区分：前者是 DOM 事件，后者是我们自己的坐标
-  if ("clientX" in from) return { x: from.clientX, y: from.clientY };
-  return from;
-}
-
-function revealGeometry(origin?: ThemeOrigin) {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  const x = origin?.x ?? w / 2;
-  const y = origin?.y ?? h / 2;
-  return { x, y, r: Math.hypot(Math.max(x, w - x), Math.max(y, h - y)) };
-}
-
 /** 只改 DOM 上的主题标记（CSS 变量跟着切）；不改 Vue 状态 */
 function applyTheme(next: ThemeName) {
   const root = document.documentElement;
@@ -86,12 +58,36 @@ function applyTheme(next: ThemeName) {
   root.style.colorScheme = next;
 }
 
-/** 降级路径：不支持 View Transitions 时用全局颜色过渡，聊胜于无 */
+/** 换主题时全局颜色过渡的时长（ms），与 global.css 里 `.theme-anim` 的 transition 对齐 */
+const THEME_ANIM_MS = 200;
+/** 过渡结束、撤掉 `.theme-anim` 的定时器（连续快速切换时重置，避免提前收掉过渡） */
+let animTimer = 0;
+
+/**
+ * 换主题：整页颜色在 ~200ms 内从旧配色过渡到新配色，不铺整屏色幕。
+ *
+ * 做法是给 `<html>` 短暂挂上 `.theme-anim`（global.css 里给所有元素统一加
+ * background-color / border-color / color / fill / box-shadow 的 200ms transition），
+ * 再改 `data-theme` 让 CSS 变量切到新主题，颜色变化就被 transition 接住了。
+ * 换主题本身仍要重算整棵样式树（4928 行实测 ~230ms），但过渡期间主线程不参与补间，
+ * 卡顿点被摊进颜色渐变里，观感比整屏色幕更轻。
+ *
+ * 底图 `--bg-layer` 是整串渐变，transition 插不了值：先把旧底图存到
+ * `--bg-layer-prev`，由 global.css 里的 `body::after` 盖在新底图上方淡出，同步收尾。
+ */
 function paint(next: ThemeName, animate: boolean) {
   const root = document.documentElement;
   if (animate) {
+    const prevBg = getComputedStyle(document.body, "::before").backgroundImage;
+    if (prevBg && prevBg !== "none") {
+      root.style.setProperty("--bg-layer-prev", prevBg);
+    }
     root.classList.add("theme-anim");
-    window.setTimeout(() => root.classList.remove("theme-anim"), 240);
+    window.clearTimeout(animTimer);
+    animTimer = window.setTimeout(() => {
+      root.classList.remove("theme-anim");
+      animTimer = 0;
+    }, THEME_ANIM_MS + 40);
   }
   applyTheme(next);
 }
@@ -109,11 +105,7 @@ function broadcast(next: ThemeName) {
     });
 }
 
-export function setTheme(
-  next: ThemeName,
-  from?: MouseEvent | ThemeOrigin | null,
-  opts: { persist?: boolean } = {},
-) {
+export function setTheme(next: ThemeName, opts: { persist?: boolean } = {}) {
   const { persist = true } = opts;
   const changed = theme.value !== next;
   syncWindow(next);
@@ -131,71 +123,9 @@ export function setTheme(
     return;
   }
 
-  if (!motionAllowed()) {
-    theme.value = next;
-    paint(next, true);
-    return;
-  }
-  revealTo(next, pointOf(from));
-}
-
-/** 正在播的那块色幕：上一次还没演完时忽略新点击，免得两层叠在一起 */
-let veil: HTMLDivElement | null = null;
-
-/**
- * 圆形色幕：从点击处铺开 → 铺满的那一刻换主题 → 淡出露出新界面。
- *
- * 动画只碰 transform 和 opacity（合成器管），别用 clip-path 做这件事：
- * 它是非合成属性，全屏层每帧重绘，实测把主线程占满、连 rAF 都排不上。
- *
- * 铺满时才换主题，是因为换主题本身要重算整棵样式树（4928 行实测 ~230ms），
- * 这段卡顿正好被色幕盖住，用户看到的是「纯色停一下，然后界面浮出来」。
- */
-function revealTo(next: ThemeName, origin?: ThemeOrigin) {
-  if (veil) return;
-  const { x, y, r } = revealGeometry(origin);
-  const el = document.createElement("div");
-  el.className = "theme-veil";
-  // 色幕自己带上目标皮肤，才能拿到目标皮肤的 --bg（也就是铺满后界面该有的底色）。
-  // 皮肤也要一并带上：雾璃深色的底是墨紫，不写就退回留白的深色近黑，交界处会闪一下。
-  el.dataset.theme = next;
-  el.dataset.skin = document.documentElement.dataset.skin ?? "liubai";
-  // 颜色也要带上：雾璃的强调色写在 [data-skin][data-accent] 上，
-  // 不写 data-accent 的话色幕会命中基础规则用默认紫，盖掉当前配色。
-  el.dataset.accent = document.documentElement.dataset.accent ?? "violet";
-  el.style.setProperty("--veil-x", `${x}px`);
-  el.style.setProperty("--veil-y", `${y}px`);
-  el.style.setProperty("--veil-r", `${r}px`);
-  document.body.appendChild(el);
-  veil = el;
-
-  const spread = el.animate(
-    [
-      { transform: "translate(-50%, -50%) scale(0)" },
-      { transform: "translate(-50%, -50%) scale(1)" },
-    ],
-    { duration: 300, easing: "cubic-bezier(0.4, 0, 0.2, 1)", fill: "forwards" },
-  );
-
-  void spread.finished
-    .then(() => {
-      theme.value = next;
-      applyTheme(next);
-      return el.animate([{ opacity: 1 }, { opacity: 0 }], {
-        duration: 160,
-        easing: "ease-out",
-        fill: "forwards",
-      }).finished;
-    })
-    .catch(() => {
-      /* 被打断（关窗/连续切换）也要把主题落下去，别卡在旧皮肤 */
-      theme.value = next;
-      applyTheme(next);
-    })
-    .finally(() => {
-      el.remove();
-      if (veil === el) veil = null;
-    });
+  theme.value = next;
+  // 系统要求「减少动态效果」时直接换，不播颜色过渡
+  paint(next, motionAllowed());
 }
 
 export function toggleTheme() {

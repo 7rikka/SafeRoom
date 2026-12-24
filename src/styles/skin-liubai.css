@@ -134,7 +134,7 @@
 }
 
 /* ---------- 深色皮肤 ---------- */
-/* 选择器故意不限定 :root：主题切换的色幕要能挂 `data-theme` 直接拿到目标皮肤的背景色 */
+/* 选择器故意不限定 :root：任何挂了 `data-theme` 的元素都能直接取到深色令牌（useTheme 只改 <html> 上的 data-theme） */
 [data-theme="dark"] {
   color-scheme: dark;
 

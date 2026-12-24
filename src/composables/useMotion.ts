@@ -7,7 +7,7 @@ import { readonly, ref } from "vue";
  * 唯一还会关掉它的是系统的「减少动态效果」（prefers-reduced-motion）。
  *
  * 保留这个 composable 是因为很多地方要问「现在能不能播」——切页 `<Transition>`
- * 的 :css、主题色幕、列表滚动的 smooth、抽屉动画都读这里，
+ * 的 :css、主题切换的颜色过渡、列表滚动的 smooth、抽屉动画都读这里，
  * 所以对外接口不变，只是 enabled 恒为 true。
  */
 const enabled = ref(true);
@@ -19,7 +19,7 @@ export function setMotion(_next: boolean) {
 
 /**
  * 现在能不能播动画：只看系统有没有要求减少动态效果。
- * 主题色幕、以及需要 JS 决定「播不播」的地方都问这里。
+ * 主题切换的颜色过渡、以及需要 JS 决定「播不播」的地方都问这里。
  */
 export function motionAllowed(): boolean {
   return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;

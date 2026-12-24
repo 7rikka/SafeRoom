@@ -2209,7 +2209,7 @@ async function onSyncToSteam() {
                 class="skin-card"
                 :class="[`preview-${item.key}`, { active: theme === item.key }]"
                 :aria-pressed="theme === item.key"
-                @click="setTheme(item.key, $event)"
+                @click="setTheme(item.key)"
               >
                 <span class="skin-preview" aria-hidden="true">
                   <span class="sp-side">

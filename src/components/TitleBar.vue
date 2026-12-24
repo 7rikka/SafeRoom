@@ -205,7 +205,7 @@ function act(fn: (w: Window) => Promise<unknown>) {
         class="tb-icon"
         :title="theme === 'light' ? '切换到深色' : '切换到浅色'"
         :aria-label="theme === 'light' ? '切换到深色' : '切换到浅色'"
-        @click="setTheme(theme === 'light' ? 'dark' : 'light', $event)"
+        @click="setTheme(theme === 'light' ? 'dark' : 'light')"
       >
         <Icon :name="theme === 'light' ? 'sun' : 'moon'" :size="16" />
       </button>
