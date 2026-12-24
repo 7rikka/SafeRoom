@@ -1,0 +1,641 @@
+fn vn_seg_btn(
+    k: &Kit,
+    label: &str,
+    active: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    row()
+        .h(26.0)
+        .px(10.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if active {
+            hex("#ffffff").unwrap()
+        } else {
+            Color::TRANSPARENT
+        })
+        .box_shadow(if active {
+            rune::Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: hex("#141821").unwrap().alpha(0.08),
+                inset: false,
+            }
+        } else {
+            rune::Shadow {
+                x: 0.0,
+                y: 0.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: Color::TRANSPARENT,
+                inset: false,
+            }
+        })
+        .cursor(rune::Cursor::Pointer)
+        .on_press(press)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
+                .color(if active { c.text_base } else { c.text_faint }),
+        )
+}
+
+fn vn_seg(k: &Kit, children: Vec<El>) -> El {
+    let c = &k.c;
+    row()
+        .gap(0.0)
+        .px(2.0)
+        .py(2.0)
+        .radius(8.0)
+        .fill(hex("#f7f8fa").unwrap())
+        .border(1.0, c.border_base)
+        .children(children)
+}
+
+fn vn_stat(k: &Kit, num: &str, label: &str, tail: &str, warn: bool) -> El {
+    let c = &k.c;
+    let mut b = row()
+        .gap(4.0)
+        .px(9.0)
+        .py(4.0)
+        .radius(7.0)
+        .border(
+            1.0,
+            if warn {
+                hex("#96631a").unwrap().alpha(0.30)
+            } else {
+                c.border_base
+            },
+        )
+        .fill(if warn {
+            hex("#96631a").unwrap().alpha(0.08)
+        } else {
+            hex("#f7f8fa").unwrap()
+        })
+        .child(
+            text(num.to_owned())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(if warn {
+                    hex("#96631a").unwrap()
+                } else {
+                    c.text_base
+                }),
+        )
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(if warn {
+                    hex("#96631a").unwrap()
+                } else {
+                    c.text_faint
+                }),
+        );
+    if !tail.is_empty() {
+        b = b.child(
+            text(tail.to_owned())
+                .font(TextStyle::new(10.0, 400.0))
+                .color(c.text_faint),
+        );
+    }
+    b
+}
+
+fn rel_game_path(game_dir: &str, p: &str) -> String {
+    let low = p.to_lowercase();
+    let gd = game_dir.trim_end_matches(['\\', '/']).to_lowercase();
+    let rest = if !gd.is_empty() && low.starts_with(&gd) {
+        &p[gd.len()..]
+    } else {
+        p
+    };
+    rest.trim_start_matches(['\\', '/']).replace('/', "\\")
+}
+
+fn vanilla_pane(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            text("游戏路径".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .px(6.0)
+                .py(2.0)
+                .radius(6.0)
+                .child(icon(&INFO, 13.0).color(c.text_faint))
+                .child(
+                    text("说明".to_owned())
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(c.text_faint),
+                ),
+        );
+    let mut card = col()
+        .key("vn-card")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(16.0)
+        .pt(14.0)
+        .pb(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(head);
+
+    if let Some(err) = &s.vn_error {
+        card = card.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(hex("#c4392c").unwrap().alpha(0.07))
+                .border(1.0, hex("#c4392c").unwrap().alpha(0.28))
+                .child(icon(&ALERT, 15.0).color(hex("#ac261c").unwrap()))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(err.clone())
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(hex("#ac261c").unwrap())
+                            .wrap(),
+                    ),
+                ),
+        );
+        return card;
+    }
+    let Some(idx) = &s.vn else {
+        return card.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(
+                    text("正在整理官方路径索引…".to_owned())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    };
+
+    // 统计
+    let stats = row()
+        .w_full()
+        .gap(8.0)
+        .flex_wrap()
+        .child(vn_stat(k, &fmt_num(idx.count), "条路径", "", false))
+        .child(vn_stat(
+            k,
+            &fmt_num(idx.multi_paths),
+            "条相互覆盖",
+            "",
+            idx.multi_paths > 0,
+        ))
+        .child(vn_stat(
+            k,
+            &fmt_num(idx.vpk_sources),
+            "个 VPK 来源",
+            &format!("（涉及 {} 条路径）", fmt_num(idx.vpk_paths)),
+            false,
+        ))
+        .child(vn_stat(
+            k,
+            &fmt_num(idx.loose_sources),
+            "个散装来源",
+            &format!("（涉及 {} 条路径）", fmt_num(idx.loose_paths)),
+            false,
+        ));
+
+    // 过滤条
+    let search = TextInput::new(&s.vn_kw)
+        .placeholder("按路径关键字过滤，例如 sound/weapons/katana")
+        .leading_icon(&SEARCH)
+        .width(Some(420.0))
+        .clear_button()
+        .on_edit(|s: &mut App| &mut s.vn_kw)
+        .on_change(|s: &mut App, _tx: &mut Tx| s.vn_page = 0)
+        .build(k)
+        .key("vn-search");
+
+    let mut cov_seg = Vec::new();
+    for (i, label) in ["全部", "相互覆盖", "单一来源"].iter().enumerate() {
+        cov_seg.push(vn_seg_btn(k, label, s.vn_overlap == i, move |s: &mut App, _tx: &mut Tx| {
+            s.vn_overlap = i;
+            s.vn_page = 0;
+        }));
+    }
+    let mut kind_seg = Vec::new();
+    for (i, label) in ["全部", "生效为 VPK", "生效为散装"].iter().enumerate() {
+        kind_seg.push(vn_seg_btn(k, label, s.vn_kind == i, move |s: &mut App, _tx: &mut Tx| {
+            s.vn_kind = i;
+            s.vn_page = 0;
+        }));
+    }
+    let mut order_seg = Vec::new();
+    for (i, label) in ["路径 A–Z", "来源数优先"].iter().enumerate() {
+        order_seg.push(vn_seg_btn(k, label, s.vn_order == i, move |s: &mut App, _tx: &mut Tx| {
+            s.vn_order = i;
+            s.vn_page = 0;
+        }));
+    }
+    let bar = row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(search)
+        .child(vn_seg(k, cov_seg))
+        .child(vn_seg(k, kind_seg))
+        .child(vn_seg(k, order_seg));
+
+    // 过滤 + 排序
+    let kw = s.vn_kw.text.trim().to_lowercase();
+    let mut matched: Vec<&crate::vanilla::Entry> = idx
+        .entries
+        .iter()
+        .filter(|e| {
+            if !kw.is_empty() && !e.path.contains(&kw) {
+                return false;
+            }
+            let multi = e.sources.len() > 1;
+            match s.vn_overlap {
+                1 if !multi => return false,
+                2 if multi => return false,
+                _ => {}
+            }
+            let eff = e.sources.first().map(|x| x.kind).unwrap_or("");
+            match s.vn_kind {
+                1 if eff != "vpk" => return false,
+                2 if eff != "loose" => return false,
+                _ => {}
+            }
+            true
+        })
+        .collect();
+    if s.vn_order == 1 {
+        matched.sort_by(|a, b| {
+            b.sources
+                .len()
+                .cmp(&a.sources.len())
+                .then_with(|| a.path.cmp(&b.path))
+        });
+    }
+
+    const PAGE: usize = 50;
+    let total = matched.len();
+    let page_count = ((total + PAGE - 1) / PAGE).max(1);
+    let page = s.vn_page.min(page_count - 1);
+    let from = page * PAGE;
+    let to = (from + PAGE).min(total);
+
+    // 列表
+    let head_row = row()
+        .w_full()
+        .gap(18.0)
+        .px(6.0)
+        .pt(8.0)
+        .pb(7.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
+        .child(
+            row().w(0.0).grow(1.0).min_w(0.0).child(
+                text("路径".to_owned())
+                    .font(TextStyle::new(10.5, 500.0).tracking(0.4))
+                    .color(c.text_faint),
+            ),
+        )
+        .child(
+            row().w(0.0).grow(1.2).min_w(0.0).child(
+                text("来源（按优先级从高到低）".to_owned())
+                    .font(TextStyle::new(10.5, 500.0).tracking(0.4))
+                    .color(c.text_faint),
+            ),
+        );
+
+    let mut rows: Vec<El> = vec![head_row];
+    if total == 0 {
+        rows.push(
+            col()
+                .w_full()
+                .py(30.0)
+                .center()
+                .gap(6.0)
+                .child(icon(&INFO, 17.0).color(c.text_faint))
+                .child(
+                    text("没有符合条件的路径".to_owned())
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(c.text_muted),
+                )
+                .child(
+                    text("换个关键字，或把筛选切回「全部」。".to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    }
+    for e in matched.iter().skip(from).take(PAGE) {
+        let multi = e.sources.len() > 1;
+        let mut left = col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(5.0)
+            .child(
+                text(e.path.clone())
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_base)
+                    .wrap(),
+            );
+        if multi {
+            left = left.child(
+                row()
+                    .center_y()
+                    .gap(4.0)
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(5.0)
+                    .fill(hex("#96631a").unwrap().alpha(0.10))
+                    .border(1.0, hex("#96631a").unwrap().alpha(0.30))
+                    .child(icon(&LAYERS, 11.0).color(hex("#96631a").unwrap()))
+                    .child(
+                        text(format!("{} 处来源 · 相互覆盖", e.sources.len()))
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(hex("#96631a").unwrap()),
+                    ),
+            );
+        }
+        let mut sources_col = col().w(0.0).grow(1.2).min_w(0.0).gap(5.0);
+        for src in &e.sources {
+            let is_vpk = src.kind == "vpk";
+            let mut meta = row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    row()
+                        .h(17.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(if is_vpk {
+                            hex("#2b6ca6").unwrap().alpha(0.08)
+                        } else {
+                            hex("#ffffff").unwrap()
+                        })
+                        .border(
+                            1.0,
+                            if is_vpk {
+                                hex("#2b6ca6").unwrap().alpha(0.28)
+                            } else {
+                                c.border_strong
+                            },
+                        )
+                        .child(
+                            text(if is_vpk { "VPK" } else { "散装" }.to_owned())
+                                .font(TextStyle::new(10.0, 600.0).tracking(0.3))
+                                .color(if is_vpk {
+                                    hex("#2b6ca6").unwrap()
+                                } else {
+                                    c.text_muted
+                                }),
+                        ),
+                );
+            if src.effective {
+                meta = meta.child(
+                    row()
+                        .h(17.0)
+                        .px(6.0)
+                        .gap(2.0)
+                        .center_y()
+                        .radius(4.0)
+                        .fill(hex("#2f9e57").unwrap().alpha(0.08))
+                        .border(1.0, hex("#2f9e57").unwrap().alpha(0.28))
+                        .child(icon(&CHECK, 11.0).color(hex("#1d7a41").unwrap()))
+                        .child(
+                            text("生效中".to_owned())
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(hex("#1d7a41").unwrap()),
+                        ),
+                );
+            } else {
+                meta = meta.child(
+                    row()
+                        .h(17.0)
+                        .px(6.0)
+                        .center_y()
+                        .radius(4.0)
+                        .border(1.0, c.border_strong)
+                        .child(
+                            text("被覆盖".to_owned())
+                                .font(TextStyle::new(10.0, 400.0))
+                                .color(c.text_faint),
+                        ),
+                );
+            }
+            meta = meta.child(
+                row().w(0.0).grow(1.0).min_w(0.0).child(
+                    text(src.label.clone())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+            );
+
+            let sp = src.path.clone();
+            let ep = e.path.clone();
+            let vpk_path = sp.clone();
+            let loose_path = sp.clone();
+            let acts = row()
+                .center_y()
+                .gap(3.0)
+                .child(
+                    row()
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("复制来源路径")
+                        .on_press(move |_s: &mut App, tx: &mut Tx| tx.copy(sp.clone()))
+                        .child(icon(&COPY, 12.0).color(c.text_faint)),
+                )
+                .child(if is_vpk {
+                    row()
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("在 VPK 工具里打开这个 VPK，并定位到这个文件")
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.open_vpk_path(&vpk_path);
+                            preview_vpk_entry(s, &ep);
+                        })
+                        .child(icon(&PACKAGE, 12.0).color(c.text_faint))
+                } else {
+                    row()
+                        .size(22.0, 22.0)
+                        .center()
+                        .radius(5.0)
+                        .hover_fill(hex("#16191f").unwrap().alpha(0.05))
+                        .cursor(rune::Cursor::Pointer)
+                        .label("在资源管理器中定位")
+                        .on_press(move |_s: &mut App, tx: &mut Tx| {
+                            let dir = std::path::Path::new(&loose_path)
+                                .parent()
+                                .map(|d| d.display().to_string())
+                                .unwrap_or_else(|| loose_path.clone());
+                            let _ = tx.open_path(dir);
+                        })
+                        .child(icon(&FOLDER, 12.0).color(c.text_faint))
+                });
+
+            let src_box = col()
+                .w_full()
+                .gap(3.0)
+                .px(7.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(if src.effective {
+                    hex("#2f9e57").unwrap().alpha(0.05)
+                } else {
+                    hex("#f7f8fa").unwrap()
+                })
+                .border(
+                    1.0,
+                    if src.effective {
+                        hex("#2f9e57").unwrap().alpha(0.28)
+                    } else {
+                        c.border_base
+                    },
+                )
+                .opacity(if src.effective { 1.0 } else { 0.78 })
+                .child(meta)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(6.0)
+                        .child(
+                            row().w(0.0).grow(1.0).min_w(0.0).child(
+                                text(rel_game_path(&idx.game_dir, &src.path))
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(if src.effective {
+                                        c.text_muted
+                                    } else {
+                                        c.text_faint
+                                    })
+                                    .truncate(),
+                            ),
+                        )
+                        .child(acts),
+                );
+            sources_col = sources_col.child(src_box);
+        }
+        rows.push(
+            row()
+                .w_full()
+                .gap(18.0)
+                .px(6.0)
+                .py(9.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], hex("#16191f").unwrap().alpha(0.045))
+                .fill(if multi {
+                    hex("#96631a").unwrap().alpha(0.03)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if multi {
+                    hex("#96631a").unwrap().alpha(0.08)
+                } else {
+                    hex("#16191f").unwrap().alpha(0.04)
+                })
+                .child(left)
+                .child(sources_col),
+        );
+    }
+
+    let list_scroll = col()
+        .key("vn-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .children(rows);
+
+    let range_text = if total == 0 {
+        "没有匹配的路径".to_owned()
+    } else {
+        format!("第 {}–{} 条 · 共命中 {} 条", from + 1, to, fmt_num(total))
+    };
+    let page_btn = |label: &str, enabled: bool, delta: i32| -> El {
+        let mut b = row()
+            .h(27.0)
+            .px(11.0)
+            .center_y()
+            .radius(7.0)
+            .fill(hex("#f7f8fa").unwrap())
+            .border(1.0, c.border_base)
+            .opacity(if enabled { 1.0 } else { 0.45 })
+            .child(
+                text(label.to_owned())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(c.text_muted),
+            );
+        if enabled {
+            b = b
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    let cur = s.vn_page as i32 + delta;
+                    s.vn_page = cur.max(0) as usize;
+                });
+        }
+        b
+    };
+    let footer = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .pt(9.0)
+        .mt(2.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .child(
+            text(range_text)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint),
+        )
+        .child(
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(page_btn("上一页", page > 0, -1))
+                .child(
+                    text(format!("{} / {}", page + 1, page_count))
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(c.text_muted),
+                )
+                .child(page_btn("下一页", page + 1 < page_count, 1)),
+        );
+
+    card.child(stats)
+        .child(bar)
+        .child(list_scroll)
+        .child(footer)
+}
