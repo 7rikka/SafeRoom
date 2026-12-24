@@ -215,6 +215,19 @@ struct BrowseBox {
     go_input: rune::TextEdit,
 }
 
+/// 工坊解析历史快照（对齐原版 `ParsedView`）：切回去走缓存，不重新请求
+#[derive(Clone)]
+struct WsHistEntry {
+    /// 去重键，如 `item:123`
+    key: String,
+    title: String,
+    /// 解析完成的时间（毫秒时间戳），菜单里显示「x 分钟前」
+    at: u64,
+    item: WorkshopItem,
+    /// 切回这条时填回输入框的链接
+    input: String,
+}
+
 /// 首启访问模式选择对话框状态
 struct RequestModeBox {
     /// 0 = 匿名模式，1 = API 模式
@@ -347,6 +360,11 @@ struct App {
     ws_browse_loaded: bool,
     ws_browse_previews: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     ws_auto_dl: bool,
+    // ---- 工坊解析历史（本次会话的解析记录栈） ----
+    ws_hist: Vec<WsHistEntry>,
+    ws_hist_idx: i64,
+    ws_hist_open: bool,
+    ws_hist_rect: [f32; 4],
     // ---- 工坊收藏 ----
     favorites: Vec<favorites::FavoriteItem>,
     fav_open: bool,
@@ -1265,6 +1283,71 @@ impl App {
                 *g = Some(r);
             }
         });
+    }
+
+    /// 解析成功记一笔（对齐原版 rememberView）：从当前位置往前截断，同一条只刷新快照
+    fn ws_remember(&mut self, item: WorkshopItem) {
+        let snap = WsHistEntry {
+            key: format!("item:{}", item.id),
+            title: item.title.clone(),
+            at: data::now_millis(),
+            input: format!(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
+                item.id
+            ),
+            item,
+        };
+        let keep = (self.ws_hist_idx + 1).clamp(0, self.ws_hist.len() as i64) as usize;
+        self.ws_hist.truncate(keep);
+        if self.ws_hist.last().map(|e| e.key == snap.key).unwrap_or(false) {
+            if let Some(last) = self.ws_hist.last_mut() {
+                *last = snap;
+            }
+        } else {
+            self.ws_hist.push(snap);
+        }
+        while self.ws_hist.len() > 50 {
+            self.ws_hist.remove(0);
+        }
+        self.ws_hist_idx = self.ws_hist.len() as i64 - 1;
+    }
+
+    fn ws_hist_can_back(&self) -> bool {
+        self.ws_hist_idx > 0
+    }
+
+    fn ws_hist_can_forward(&self) -> bool {
+        self.ws_hist_idx >= 0 && (self.ws_hist_idx as usize) + 1 < self.ws_hist.len()
+    }
+
+    /// 切到历史第 `idx` 条：只换快照、填回输入框，不重新解析
+    fn ws_show_hist(&mut self, idx: usize) {
+        let Some(e) = self.ws_hist.get(idx) else {
+            return;
+        };
+        let item = e.item.clone();
+        let input = e.input.clone();
+        self.ws_hist_idx = idx as i64;
+        self.ws_hist_open = false;
+        self.ws_error = None;
+        self.ws_input = rune::TextEdit::new(&input);
+        self.ws_item = Some(item);
+    }
+
+    fn ws_back(&mut self) {
+        if self.ws_hist_can_back() {
+            self.ws_show_hist((self.ws_hist_idx - 1) as usize);
+        }
+    }
+
+    fn ws_forward(&mut self) {
+        if self.ws_hist_can_forward() {
+            self.ws_show_hist((self.ws_hist_idx + 1) as usize);
+        }
+    }
+
+    fn ws_toggle_hist(&mut self) {
+        self.ws_hist_open = !self.ws_hist_open;
     }
 
     /// 拉一页工坊浏览列表（后台线程请求，poll 里取回）
@@ -3930,6 +4013,10 @@ fn init() -> App {
         ws_browse_loaded: false,
         ws_browse_previews: Arc::new(Mutex::new(HashMap::new())),
         ws_auto_dl: false,
+        ws_hist: Vec::new(),
+        ws_hist_idx: -1,
+        ws_hist_open: false,
+        ws_hist_rect: [0.0; 4],
         fav_open: false,
         fav_kw: rune::TextEdit::new(""),
         fav_previews: Arc::new(Mutex::new(HashMap::new())),
@@ -4720,6 +4807,7 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                             let _ = st.thumb_bytes("ws-preview", Some(bytes), 520.0);
                         }
                     }
+                    s.ws_remember(item.clone());
                     s.ws_item = Some(item);
                     s.ws_error = None;
                     if s.ws_auto_dl {
@@ -5330,6 +5418,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if s.fav_open {
         root = root.child(views::workshop::favorites_dialog(s, k));
+    }
+    if let Some(hm) = views::workshop::ws_hist_popover(s, k) {
+        root = root.child(hm);
     }
     if let Some(ov) = views::dialogs::overlay(s, k) {
         root = root.child(ov);

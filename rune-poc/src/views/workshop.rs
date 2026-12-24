@@ -32,6 +32,7 @@ fn head(s: &App, k: &Kit) -> El {
             .label(label.to_owned())
             .on_press(move |s: &mut App, _tx: &mut Tx| {
                 s.ws_tab = idx;
+                s.ws_hist_open = false;
                 if idx == 0 && !s.ws_browse_loaded && !s.ws_browse_busy {
                     s.ws_browse(1);
                 }
@@ -155,16 +156,28 @@ fn head(s: &App, k: &Kit) -> El {
         )
 }
 
-fn hist_btn(ic: &'static Icon, label: &str, enabled: bool, k: &Kit) -> El {
+fn hist_btn(
+    ic: &'static Icon,
+    label: &str,
+    enabled: bool,
+    k: &Kit,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     let c = &k.c;
-    row()
+    let b = row()
         .size(24.0, 24.0)
         .radius(6.0)
         .center()
         .opacity(if enabled { 1.0 } else { 0.45 })
-        .hover_fill(crate::theme::tok::text().alpha(0.05))
-        .label(label.to_owned())
-        .child(icon(ic, 16.0).color(c.text_muted))
+        .label(label.to_owned());
+    if enabled {
+        b.hover_fill(crate::theme::tok::text().alpha(0.05))
+            .cursor(rune::Cursor::Pointer)
+            .on_press(press)
+            .child(icon(ic, 16.0).color(c.text_muted))
+    } else {
+        b.child(icon(ic, 16.0).color(c.text_muted))
+    }
 }
 
 fn browse_pager(s: &App, k: &Kit, total_pages: u32) -> El {
@@ -1192,6 +1205,123 @@ fn browse_pane(s: &App, k: &Kit) -> El {
         .child(main_col)
 }
 
+/// 解析记录弹层（挂在根节点上，坐标用「解析记录」按钮的矩形）：最新在最上面，点一条直接切过去
+pub fn ws_hist_popover(s: &App, k: &Kit) -> Option<El> {
+    if !s.ws_hist_open {
+        return None;
+    }
+    const W: f32 = 288.0;
+    let c = &k.c;
+    let r = s.ws_hist_rect;
+    let mut x = if r[2] > 1.0 { r[0] } else { 300.0 };
+    if x + W > s.win_w - 8.0 {
+        x = (s.win_w - W - 8.0).max(8.0);
+    }
+    let y = if r[3] > 1.0 { r[1] + r[3] + 6.0 } else { 150.0 };
+    let y = y.min((s.win_h - 260.0).max(8.0));
+
+    let mut panel = col()
+        .key("ws-hist-menu")
+        .w(W)
+        .max_h(360.0)
+        .radius(11.0)
+        .clip_rounded(11.0)
+        .fill(crate::theme::tok::panel())
+        .border(1.0, crate::theme::tok::border_strong())
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: 12.0,
+            blur: 34.0,
+            spread: 0.0,
+            color: crate::theme::tok::shadow().alpha(0.22),
+            inset: false,
+        })
+        .pin(Some(x), Some(y), None, None)
+        .modal::<App>(true, |s: &mut App| s.ws_hist_open = false);
+
+    panel = panel.child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .px(12.0)
+            .py(9.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::border())
+            .child(
+                text("本次会话的解析记录".to_owned())
+                    .font(TextStyle::new(11.0, 600.0).tracking(0.6))
+                    .color(c.text_faint),
+            )
+            .child(
+                text(format!("{} 条", s.ws_hist.len()))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(c.text_faint),
+            ),
+    );
+
+    let mut list = col()
+        .w_full()
+        .gap(0.0)
+        .px(5.0)
+        .py(5.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    if s.ws_hist.is_empty() {
+        list = list.child(
+            row()
+                .w_full()
+                .px(8.0)
+                .py(14.0)
+                .center()
+                .child(
+                    text("这次还没解析过任何条目".to_owned())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(c.text_faint),
+                ),
+        );
+    } else {
+        for i in (0..s.ws_hist.len()).rev() {
+            let e = &s.ws_hist[i];
+            let current = i as i64 == s.ws_hist_idx;
+            let title = e.title.clone();
+            let time = format_relative(Some(e.at));
+            let mut item_row = row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(8.0)
+                .py(7.0)
+                .radius(7.0)
+                .label(format!("{title}（{time}）"))
+                .cursor(rune::Cursor::Pointer)
+                .hover_fill(crate::theme::tok::text().alpha(0.05))
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.ws_show_hist(i))
+                .child(
+                    text(time)
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(c.text_faint),
+                )
+                .child(
+                    text(title)
+                        .font(TextStyle::new(12.0, if current { 600.0 } else { 500.0 }))
+                        .color(if current {
+                            crate::theme::tok::accent_text()
+                        } else {
+                            c.text_base
+                        })
+                        .truncate(),
+                );
+            if current {
+                item_row = item_row.fill(crate::theme::tok::accent_soft());
+            }
+            list = list.child(item_row);
+        }
+    }
+    Some(panel.child(list))
+}
+
 fn resolve_pane(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let input_card = row()
@@ -1209,9 +1339,28 @@ fn resolve_pane(s: &App, k: &Kit) -> El {
                 .center_y()
                 .px(4.0)
                 .border_sides([0.0, 0.0, 0.0, 1.0], c.border_base)
-                .child(hist_btn(&MENU, "解析记录", false, k))
-                .child(hist_btn(&CHEVRON_LEFT, "上一个解析结果", false, k))
-                .child(hist_btn(&CHEVRON_RIGHT, "下一个解析结果", false, k)),
+                .child(
+                    hist_btn(&MENU, "本次会话的解析记录", true, k, |s: &mut App, _tx: &mut Tx| {
+                        s.ws_toggle_hist()
+                    })
+                    .on_layout_tx(|s: &mut App, r: [f32; 4], _tx: &mut Tx| {
+                        s.ws_hist_rect = r;
+                    }),
+                )
+                .child(hist_btn(
+                    &CHEVRON_LEFT,
+                    "上一个解析结果（走缓存，不重新解析）",
+                    s.ws_hist_can_back(),
+                    k,
+                    |s: &mut App, _tx: &mut Tx| s.ws_back(),
+                ))
+                .child(hist_btn(
+                    &CHEVRON_RIGHT,
+                    "下一个解析结果（走缓存，不重新解析）",
+                    s.ws_hist_can_forward(),
+                    k,
+                    |s: &mut App, _tx: &mut Tx| s.ws_forward(),
+                )),
         )
         .child(
             TextInput::new(&s.ws_input)
