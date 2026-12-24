@@ -1,5 +1,5 @@
 import { computed, readonly, ref } from "vue";
-import { IS_TAURI } from "@/api";
+import { IS_TAURI, themeSnapshot } from "@/api";
 import { motionAllowed } from "./useMotion";
 
 /**
@@ -51,45 +51,133 @@ function syncWindow(next: ThemeName) {
     });
 }
 
+/** 已经真正写进 DOM 的主题（诊断淡出中途又点的情况） */
+let applied: ThemeName = theme.value;
+
 /** 只改 DOM 上的主题标记（CSS 变量跟着切）；不改 Vue 状态 */
 function applyTheme(next: ThemeName) {
   const root = document.documentElement;
   root.dataset.theme = next;
   root.style.colorScheme = next;
+  applied = next;
 }
 
-/** 换主题时全局颜色过渡的时长（ms），与 global.css 里 `.theme-anim` 的 transition 对齐 */
-const THEME_ANIM_MS = 200;
-/** 过渡结束、撤掉 `.theme-anim` 的定时器（连续快速切换时重置，避免提前收掉过渡） */
-let animTimer = 0;
-
 /**
- * 换主题：整页颜色在 ~200ms 内从旧配色过渡到新配色，不铺整屏色幕。
+ * 换主题时的「旧画面淡出」。
  *
- * 做法是给 `<html>` 短暂挂上 `.theme-anim`（global.css 里给所有元素统一加
- * background-color / border-color / color / fill / box-shadow 的 200ms transition），
- * 再改 `data-theme` 让 CSS 变量切到新主题，颜色变化就被 transition 接住了。
- * 换主题本身仍要重算整棵样式树（4928 行实测 ~230ms），但过渡期间主线程不参与补间，
- * 卡顿点被摊进颜色渐变里，观感比整屏色幕更轻。
+ * 为什么不直接给所有元素挂 CSS transition：实测首页 2000 多个节点会创建
+ * 2300+ 条 CSSTransition，而且每个文字节点的 color 过渡把主线程拖到
+ * 每帧 25~50ms（体感掉帧），第一帧出来时 200ms 已经过去，观感就是「卡一下再跳」。
  *
- * 底图 `--bg-layer` 是整串渐变，transition 插不了值：先把旧底图存到
- * `--bg-layer-prev`，由 global.css 里的 `body::after` 盖在新底图上方淡出，同步收尾。
+ * 现在改成：换之前先让后端 WebView2 截一张当前画面（JPEG），盖回页面最上层，
+ * 底下立刻切到新配色（无过渡，样式重算实测只要几毫秒），等新页面画出第一帧后
+ * 让旧图 200ms opacity 淡出 —— opacity 走合成器，整页（底图渐变、卡片、文字）
+ * 一起平滑过渡，主线程不参与补间。
+ *
+ * 截图失败或浏览器预览模式直接切，不阻塞功能。
  */
-function paint(next: ThemeName, animate: boolean) {
-  const root = document.documentElement;
-  if (animate) {
-    const prevBg = getComputedStyle(document.body, "::before").backgroundImage;
-    if (prevBg && prevBg !== "none") {
-      root.style.setProperty("--bg-layer-prev", prevBg);
-    }
-    root.classList.add("theme-anim");
-    window.clearTimeout(animTimer);
-    animTimer = window.setTimeout(() => {
-      root.classList.remove("theme-anim");
-      animTimer = 0;
-    }, THEME_ANIM_MS + 40);
+const THEME_FADE_MS = 200;
+
+/** 正在播淡出；期间再点只记下最后目标，播完再切，避免两层叠在一起 */
+let fading = false;
+let queued: ThemeName | null = null;
+
+function takeQueued(): ThemeName | null {
+  const q = queued;
+  queued = null;
+  return q === null || q === applied ? null : q;
+}
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+/** 换主题前抓旧画面的缓存：WebView2 截图大约 120ms，pointerdown 时先开始 */
+let snapCache: { at: number; promise: Promise<ArrayBuffer | null> } | null = null;
+
+function snapshotRequest(): Promise<ArrayBuffer | null> {
+  const now = performance.now();
+  if (snapCache && now - snapCache.at < 600) return snapCache.promise;
+  const promise = themeSnapshot().catch(() => null);
+  snapCache = { at: now, promise };
+  return promise;
+}
+
+/** 鼠标按下时先抓旧画面；等 click 触发时通常已经抓好了，淡出能立刻开始 */
+export function prefetchThemeSnapshot() {
+  if (!IS_TAURI || !motionAllowed()) return;
+  void snapshotRequest();
+}
+
+function consumeSnapshot(): Promise<ArrayBuffer | null> {
+  const entry = snapCache;
+  snapCache = null;
+  if (entry && performance.now() - entry.at < 800) return entry.promise;
+  return themeSnapshot().catch(() => null);
+}
+
+async function makeLayer(buf: ArrayBuffer): Promise<{ img: HTMLImageElement; url: string } | null> {
+  const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
+  const img = new Image();
+  img.className = "theme-fade-layer";
+  img.decoding = "async";
+  img.src = url;
+  try {
+    await img.decode();
+  } catch {
+    URL.revokeObjectURL(url);
+    return null;
   }
-  applyTheme(next);
+  return { img, url };
+}
+
+async function crossfadeTo(target: ThemeName) {
+  if (fading) {
+    queued = target;
+    return;
+  }
+  fading = true;
+  let next: ThemeName | null = target === applied ? null : target;
+  while (next) {
+    queued = null;
+    const buf = await consumeSnapshot();
+    // 等截图期间又点过：以最后一次为准；若已经回到当前画面就不用切
+    if (queued !== null) {
+      next = takeQueued();
+      continue;
+    }
+    const layer = buf && buf.byteLength > 0 ? await makeLayer(buf) : null;
+    if (!layer) {
+      // 没有截图（预览模式 / 截图失败）：直接切，保证主题仍然生效
+      applyTheme(next);
+      next = takeQueued();
+      continue;
+    }
+    if (queued !== null) {
+      URL.revokeObjectURL(layer.url);
+      next = takeQueued();
+      continue;
+    }
+    document.body.appendChild(layer.img);
+    // 底层立刻换新配色；等新页面至少画出一帧后，再让旧图淡出
+    applyTheme(next);
+    await nextFrame();
+    const fade = layer.img.animate([{ opacity: 1 }, { opacity: 0 }], {
+      duration: THEME_FADE_MS,
+      easing: "ease",
+      fill: "forwards",
+    });
+    try {
+      await fade.finished;
+    } catch {
+      /* 被打断也要收尾 */
+    }
+    layer.img.remove();
+    URL.revokeObjectURL(layer.url);
+    // 淡出期间又点过：接着切到队列里的最后目标
+    next = takeQueued();
+  }
+  fading = false;
 }
 
 /**
@@ -124,8 +212,12 @@ export function setTheme(next: ThemeName, opts: { persist?: boolean } = {}) {
   }
 
   theme.value = next;
-  // 系统要求「减少动态效果」时直接换，不播颜色过渡
-  paint(next, motionAllowed());
+  // 系统要求「减少动态效果」或不在 Tauri 里时直接换，不播交叉淡出
+  if (!motionAllowed() || !IS_TAURI) {
+    applyTheme(next);
+    return;
+  }
+  void crossfadeTo(next);
 }
 
 export function toggleTheme() {
@@ -136,7 +228,7 @@ export function toggleTheme() {
 export function initTheme() {
   const stored = readStored();
   theme.value = stored;
-  paint(stored, false);
+  applyTheme(stored);
   syncWindow(stored);
 }
 
@@ -147,5 +239,6 @@ export function useTheme() {
     themes: THEMES,
     setTheme,
     toggleTheme,
+    prefetchThemeSnapshot,
   };
 }

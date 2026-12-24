@@ -111,6 +111,10 @@ windows = { version = "0.62", features = [
   "Win32_System_Diagnostics_ToolHelp",
   # 计费网络判定：WinRT 要先初始化 COM
   "Win32_System_Com",
+  # 换主题截图：CreateStreamOnHGlobal / GetHGlobalFromStream 把 JPEG 取出来
+  "Win32_System_Com_StructuredStorage",
+  # 换主题截图：GlobalLock / GlobalSize 读取内存流
+  "Win32_System_Memory",
   # 软链接子程序自提权：ShellExecuteExW(runas) 拉起提权实例，再等它收工
   "Win32_UI_Shell",
   "Win32_System_Threading",

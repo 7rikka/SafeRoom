@@ -235,7 +235,7 @@ const TAG_SOURCES = [
   },
 ];
 
-const { theme, setTheme } = useTheme();
+const { theme, setTheme, prefetchThemeSnapshot } = useTheme();
 const { skin, setSkin } = useSkin();
 const { accent, custom, setAccent, setCustomPair, resetCustomPair } = useAccent();
 const { motion } = useMotion();
@@ -2209,6 +2209,7 @@ async function onSyncToSteam() {
                 class="skin-card"
                 :class="[`preview-${item.key}`, { active: theme === item.key }]"
                 :aria-pressed="theme === item.key"
+                @pointerdown="prefetchThemeSnapshot"
                 @click="setTheme(item.key)"
               >
                 <span class="skin-preview" aria-hidden="true">

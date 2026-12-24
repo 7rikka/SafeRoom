@@ -24,38 +24,25 @@
   --img-badge-danger-text: #ffc4ba;
 }
 
-/* 切换主题时的全局颜色过渡：整页在 ~200ms 内从旧配色渐变到新配色。
-   由 useTheme 在换主题前挂上 `.theme-anim`、过渡结束再摘掉；
-   系统要求减少动态效果时 JS 会跳过，直接切换。 */
-:root.theme-anim,
-:root.theme-anim * {
-  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease,
-    fill 0.2s ease, stroke 0.2s ease, box-shadow 0.2s ease, outline-color 0.2s ease,
-    text-decoration-color 0.2s ease !important;
-}
-
 /*
- * 底图（body::before 的 --bg-layer 是一整串渐变，transition 插不了值）：
- * useTheme 在换主题前把旧底图存到 --bg-layer-prev，这里用 body::after 把旧底图
- * 盖在新底图上方淡出，200ms 后跟其余颜色一起收尾。
+ * 换主题时的旧画面淡出层：useTheme 换主题前让后端 WebView2 截一张当前界面（JPEG），
+ * 盖回页面最上层，底下立刻换成新配色，等新页面画出后让这张图 200ms opacity 淡出。
+ *
+ * 为什么不用 CSS transition 给所有元素做颜色过渡：首页 2000+ 节点会创建 2300+ 条
+ * CSSTransition，文字 color 过渡直接把主线程拖到每帧 25~50ms（掉帧），等第一帧
+ * 出来时 200ms 早就过去了。改用一张静态截图 + opacity（只走合成器）后，整页
+ * 包括底图渐变、卡片、文字都一起平滑过渡，主线程重算样式不影响动画。
  */
-:root.theme-anim body::after {
-  content: "";
+.theme-fade-layer {
   position: fixed;
   inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  z-index: 9990;
   pointer-events: none;
-  z-index: 0;
-  background: var(--bg-layer-prev, none);
-  animation: theme-bg-fade 0.2s ease forwards;
-}
-
-@keyframes theme-bg-fade {
-  from {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-  }
+  will-change: opacity;
 }
 
 /* 设置里关掉「界面过渡动画」：一切过渡/动画立即结束（保留 0.01ms 让 transitionend 照常触发） */

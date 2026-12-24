@@ -781,6 +781,7 @@ pub fn run_with(initial: Option<String>) {
             commands::fps_meter_set,
             commands::perf_snapshot,
             commands::page_motion_set,
+            commands::theme_snapshot,
             commands::steam_presence,
             commands::steam_subscriptions,
             commands::steam_subscription_set,

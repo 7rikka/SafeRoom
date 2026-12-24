@@ -530,6 +530,16 @@ export function toMessage(err: unknown): string {
   return "未知错误";
 }
 
+/**
+ * 抓一张主窗口 WebView 的当前画面（JPEG 字节）。
+ *
+ * 换主题时当旧画面用：盖在页面最上层，主题在底下直接切好，再让这张图
+ * 200ms opacity 淡出。浏览器预览模式没有 WebView2 截图，返回空缓冲走直接切换。
+ */
+export function themeSnapshot(): Promise<ArrayBuffer> {
+  return call<ArrayBuffer>("theme_snapshot", {}, async () => new ArrayBuffer(0));
+}
+
 /** 系统目录选择（浏览器预览模式下返回 null，由界面手输兜底） */
 export async function pickDirectory(title = "选择目录"): Promise<string | null> {
   if (!IS_TAURI) return null;

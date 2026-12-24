@@ -40,7 +40,7 @@ const emit = defineEmits<{
 const APP_VERSION = __APP_VERSION__;
 
 const { activeLibrary } = useLibrary();
-const { theme, setTheme } = useTheme();
+const { theme, setTheme, prefetchThemeSnapshot } = useTheme();
 const { active: activeDownloads } = useDownloads();
 
 /** 库入口的悬停说明：有库就报路径，没库就提示能新建 */
@@ -205,6 +205,7 @@ function act(fn: (w: Window) => Promise<unknown>) {
         class="tb-icon"
         :title="theme === 'light' ? '切换到深色' : '切换到浅色'"
         :aria-label="theme === 'light' ? '切换到深色' : '切换到浅色'"
+        @pointerdown="prefetchThemeSnapshot"
         @click="setTheme(theme === 'light' ? 'dark' : 'light')"
       >
         <Icon :name="theme === 'light' ? 'sun' : 'moon'" :size="16" />
