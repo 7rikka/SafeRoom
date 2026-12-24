@@ -417,6 +417,9 @@ struct App {
     tool_tab: usize,
     sid_input: rune::TextEdit,
     xh: views::toolbox::Crosshair,
+    xh_r: rune::TextEdit,
+    xh_g: rune::TextEdit,
+    xh_b: rune::TextEdit,
     xh_bg: usize,
     // ---- 设置页 ----
     set_sec: usize,
@@ -537,13 +540,28 @@ struct App {
     // ---- 工具箱 · 服务器 ----
     srv_region: usize,
     srv_input: rune::TextEdit,
-    srv_keyword: rune::TextEdit,
     srv_busy: bool,
     srv_error: Option<String>,
     srv_list: Vec<servers::ServerInfo>,
     srv_slot: Arc<Mutex<Option<Result<Vec<servers::ServerInfo>, String>>>>,
-    srv_filter: usize,
-    srv_page: usize,
+    /// 服务器页签：0 全部 / 1 收藏 / 2 已屏蔽 / 3 黑名单
+    srv_tab: usize,
+    /// 收藏的服务器地址（原型阶段只存内存，不落盘）
+    srv_favs: Vec<String>,
+    /// 地图筛选：0 全部 / 1 只看官方 / 2 只看第三方 / 3+ 指定地图（`srv_map_list` 下标 + 3）
+    srv_f_map: usize,
+    /// 人数 / 延迟 / VAC 筛选（对应下拉选项下标）
+    srv_f_players: usize,
+    srv_f_ping: usize,
+    srv_f_vac: usize,
+    /// 表头排序：0 名称 / 1 地图 / 2 人数 / 3 延迟；None = 默认序
+    srv_sort: Option<usize>,
+    srv_sort_desc: bool,
+    /// 当前打开的下拉菜单：0 区域 / 1 地图 / 2 人数 / 3 延迟 / 4 VAC
+    srv_menu: Option<u8>,
+    srv_menu_rect: [[f32; 4]; 5],
+    /// 列表已放出多少行（「再显示 200 台」）
+    srv_shown: usize,
     srv_sel: Option<String>,
     srv_one_busy: bool,
     srv_one_slot:
@@ -554,6 +572,7 @@ struct App {
     // ---- 工具箱 · 喷漆制作 ----
     sp_img: rune::TextEdit,
     sp_name: rune::TextEdit,
+    sp_file: rune::TextEdit,
     sp_title: rune::TextEdit,
     sp_author: rune::TextEdit,
     sp_out: rune::TextEdit,
@@ -568,6 +587,10 @@ struct App {
     sp_ignorez: bool,
     sp_vmt: bool,
     sp_cover: bool,
+    /// 着色器：0 = UnlitGeneric，1 = DecalModulate，2 = LightmappedGeneric
+    sp_shader: usize,
+    /// 打包明细分段：0 = 体积，1 = VMT，2 = mip
+    sp_detail: usize,
     sp_src: Option<spray::Source>,
     sp_error: Option<String>,
     sp_result: Option<spray::SprayOutput>,
@@ -2035,14 +2058,25 @@ impl App {
     }
 
     fn sp_opts(&self) -> Result<spray::SprayOpts, String> {
-        const SIZES: [u32; 4] = [128, 256, 512, 1024];
-        const FMTS: [&str; 5] = ["dxt5", "dxt1", "dxt1a", "bgra8888", "bgr888"];
+        // 1020 是社区「高清喷漆」尺寸（非 2 的幂，只能 DXT1 + 无 mipmap）
+        const SIZES: [u32; 4] = [128, 256, 512, 1020];
+        const FMTS: [&str; 4] = ["dxt5", "dxt1", "bgra8888", "bgr888"];
         const VERS: [&str; 4] = ["7.1", "7.2", "7.3", "7.4"];
         const FITS: [&str; 3] = ["cover", "contain", "stretch"];
+        const SHADERS: [&str; 3] = ["UnlitGeneric", "DecalModulate", "LightmappedGeneric"];
         let name = spray::sanitize_name(&self.sp_name.text)?;
+        // VPK 文件名：留空用贴图名；填了就清洗成合法文件名
+        let file_raw = self.sp_file.text.trim();
+        let file_name = if file_raw.is_empty() {
+            name.clone()
+        } else {
+            spray::sanitize_name(file_raw)?
+        };
         let size = SIZES.get(self.sp_size).copied().unwrap_or(256);
+        let hd = !size.is_power_of_two();
         let format = spray::PixelFormat::from_key(FMTS.get(self.sp_fmt).copied().unwrap_or("dxt5"))
             .ok_or("未知的像素格式")?;
+        let format = if hd { spray::PixelFormat::Dxt1 } else { format };
         let version = spray::VtfVersion::from_key(VERS.get(self.sp_ver).copied().unwrap_or("7.2"))
             .ok_or("未知的 VTF 版本")?;
         let fit = spray::Fit::from_key(FITS.get(self.sp_fit).copied().unwrap_or("cover"));
@@ -2056,16 +2090,16 @@ impl App {
             // 输出到库：留空写到 <库>\spray_<贴图名>\spray_<贴图名>.vpk
             0 => {
                 if out_raw.is_empty() {
-                    out_raw = format!("{lib}\\spray_{name}\\spray_{name}.vpk");
+                    out_raw = format!("{lib}\\spray_{name}\\spray_{file_name}.vpk");
                 }
                 PathBuf::from(&out_raw)
             }
             // VPK 到文件夹：留空写到库根目录；给了目录就写 <目录>\<贴图名>.vpk
             1 => {
                 if out_raw.is_empty() {
-                    out_raw = format!("{lib}\\{name}.vpk");
+                    out_raw = format!("{lib}\\{file_name}.vpk");
                 } else if !out_raw.to_lowercase().ends_with(".vpk") {
-                    out_raw = format!("{}\\{name}.vpk", out_raw.trim_end_matches(['\\', '/']));
+                    out_raw = format!("{}\\{file_name}.vpk", out_raw.trim_end_matches(['\\', '/']));
                 }
                 PathBuf::from(&out_raw)
             }
@@ -2080,8 +2114,12 @@ impl App {
             height: size,
             format,
             version,
-            mipmaps: self.sp_mips,
-            shader: "UnlitGeneric".to_owned(),
+            mipmaps: if hd { false } else { self.sp_mips },
+            shader: SHADERS
+                .get(self.sp_shader)
+                .copied()
+                .unwrap_or("UnlitGeneric")
+                .to_owned(),
             translucent: self.sp_trans,
             ignore_z: self.sp_ignorez,
             fit,
@@ -4658,6 +4696,9 @@ fn init() -> App {
         tool_tab: init_tool_tab,
         sid_input: rune::TextEdit::new(""),
         xh: views::toolbox::Crosshair::default(),
+        xh_r: rune::TextEdit::new("138"),
+        xh_g: rune::TextEdit::new("182"),
+        xh_b: rune::TextEdit::new("220"),
         xh_bg: 0,
         set_sec: 0,
         set_dark,
@@ -4755,13 +4796,21 @@ fn init() -> App {
         sc_sel: None,
         srv_region,
         srv_input: rune::TextEdit::new(""),
-        srv_keyword: rune::TextEdit::new(""),
         srv_busy: false,
         srv_error: None,
         srv_list: Vec::new(),
         srv_slot: Arc::new(Mutex::new(None)),
-        srv_filter: 0,
-        srv_page: 0,
+        srv_tab: 0,
+        srv_favs: Vec::new(),
+        srv_f_map: 0,
+        srv_f_players: 0,
+        srv_f_ping: 0,
+        srv_f_vac: 0,
+        srv_sort: None,
+        srv_sort_desc: false,
+        srv_menu: None,
+        srv_menu_rect: [[0.0; 4]; 5],
+        srv_shown: 200,
         srv_sel: None,
         srv_one_busy: false,
         srv_one_slot: Arc::new(Mutex::new(None)),
@@ -4770,6 +4819,7 @@ fn init() -> App {
         srv_players: None,
         sp_img: rune::TextEdit::new(""),
         sp_name: rune::TextEdit::new("my_spray"),
+        sp_file: rune::TextEdit::new(""),
         sp_title: rune::TextEdit::new("我的喷漆"),
         sp_author: rune::TextEdit::new(""),
         sp_out: rune::TextEdit::new(""),
@@ -4783,6 +4833,8 @@ fn init() -> App {
         sp_ignorez: false,
         sp_vmt: true,
         sp_cover: true,
+        sp_shader: 0,
+        sp_detail: 0,
         sp_src: None,
         sp_error: None,
         sp_result: None,
@@ -5582,7 +5634,8 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                 Ok(list) => {
                     s.srv_list = list;
                     s.srv_error = None;
-                    s.srv_page = 0;
+                    s.srv_shown = 200;
+                    s.srv_f_map = 0;
                 }
                 Err(e) => {
                     s.srv_error = Some(e);
@@ -6098,6 +6151,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(hm) = views::workshop::ws_hist_popover(s, k) {
         root = root.child(hm);
+    }
+    if let Some(sm) = views::toolbox::srv_menu_popover(s, k) {
+        root = root.child(sm);
     }
     if let Some(wl) = views::workshop::ws_lightbox(s, k) {
         root = root.child(wl);

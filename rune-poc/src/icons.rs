@@ -250,6 +250,11 @@ pub static CHEVRON_RIGHT: Icon = Icon {
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4.5 16.5 12 9 19.5"/></g>"#,
 };
+pub static CHEVRON_DOWN: Icon = Icon {
+    name: "sr-chevronDown",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9 12 16.5 19.5 9"/></g>"#,
+};
 pub static FILTER: Icon = Icon {
     name: "sr-filter",
     view: 24.0,

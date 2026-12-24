@@ -324,6 +324,18 @@ fn encode_cover(src: &Source) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// 社区「高清喷漆」尺寸（1020×1020）的放行条件（与主线 `spray.rs::non_pot_allowed` 一致）。
+///
+/// 1020×1020 = 255×255 个 DXT1 块 = 520200 B，加 80 字节头仍在 512 KB 以下；
+/// 非 2 的幂没法逐级减半，所以只允许 DXT1 / DXT1 单比特透明 + 无 mipmap。
+fn non_pot_allowed(w: usize, h: usize, format: PixelFormat, mipmaps: bool) -> bool {
+    matches!(format, PixelFormat::Dxt1 | PixelFormat::Dxt1OneBitAlpha)
+        && !mipmaps
+        && w % BLOCK == 0
+        && h % BLOCK == 0
+        && w * h <= 1024 * 1024
+}
+
 pub fn check_dimensions(w: usize, h: usize, format: PixelFormat, mipmaps: bool) -> Result<(), String> {
     if w == 0 || h == 0 {
         return Err("图片尺寸为 0".into());
@@ -332,8 +344,12 @@ pub fn check_dimensions(w: usize, h: usize, format: PixelFormat, mipmaps: bool) 
         return Err(format!("VTF 单边最大 4096px（现在是 {w}x{h}）"));
     }
     let is_pot = w.is_power_of_two() && h.is_power_of_two();
-    if !is_pot {
-        return Err(format!("VTF 要求宽高都是 2 的幂（现在是 {w}x{h}）"));
+    if !is_pot && !non_pot_allowed(w, h, format, mipmaps) {
+        return Err(format!(
+            "VTF 要求宽高都是 2 的幂（现在是 {w}x{h}）。\
+             非 2 的幂只有高清喷漆尺寸（如 1020×1020）能用，且必须同时满足：\
+             DXT1、关闭 mipmap、宽高是 4 的倍数、不超过 1024×1024 像素"
+        ));
     }
     if format.is_compressed() && (w % BLOCK != 0 || h % BLOCK != 0) {
         return Err(format!("DXT 压缩要求宽高是 4 的倍数（现在是 {w}x{h}），请选 ≥64 的尺寸"));

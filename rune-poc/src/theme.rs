@@ -992,6 +992,9 @@ pub mod tok {
     pub fn fill_soft() -> Color {
         cur().fill_soft
     }
+    pub fn seg_active() -> Color {
+        cur().seg_active
+    }
     pub fn tip_bg() -> Color {
         cur().tip_bg
     }
@@ -1108,13 +1111,17 @@ pub fn chip(label: &str, k: &Kit) -> El {
 
 pub fn neutral_chip(label: &str, k: &Kit) -> El {
     row()
-        .px(7.0)
-        .py(2.0)
-        .radius(5.0)
-        .fill(k.c.layer_03)
+        .h(22.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(999.0)
+        .fill(tok::fill())
+        .border(1.0, k.c.border_base)
+        .border_layout()
         .child(
             text(label.to_owned())
-                .font(k.ty.caption())
+                .font(TextStyle::new(11.5, 400.0).tracking(0.2))
                 .color(k.c.text_muted)
                 .truncate(),
         )
