@@ -37,6 +37,41 @@ pub struct SmxImage {
     pub enums: Vec<String>,
     pub classdefs: Vec<String>,
     pub file_name: String,
+    /// `rtti.data` 段（类型签名 blob，用于解码全局变量的类型 ID）
+    pub rtti_data: Vec<u8>,
+    /// v1 `rtti.enumstructs` + `rtti.enumstruct_fields` 还原的 enum struct 定义
+    pub enum_structs: Vec<EnumStructDef>,
+}
+
+/// enum struct 字段类型（按 SMX RTTI 编码解码）
+#[derive(Clone, Debug)]
+pub enum RttType {
+    /// 基础类型（0x01 bool / 0x06 int / 0x0c float / 0x0e char 等）
+    Scalar(u8),
+    /// 定长数组 `T x[N]`
+    FixedArray(u32, Box<RttType>),
+    /// 动态数组 `T x[]`
+    Array(Box<RttType>),
+    /// 嵌套 enum struct（索引到 rtti.enumstructs）
+    EnumStruct(u32),
+    /// 其它未建模类型（function/class/typeset 等）
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumStructField {
+    pub name: String,
+    pub ty: RttType,
+    /// 字段相对结构体起点的偏移（单位 cell，1 cell = 4 字节）
+    pub offset_cells: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumStructDef {
+    pub name: String,
+    /// 结构体总大小（cell 数）
+    pub size_cells: u32,
+    pub fields: Vec<EnumStructField>,
 }
 
 fn u8_at(b: &[u8], o: usize) -> Option<u8> {
@@ -111,11 +146,26 @@ fn rtti_rows<'a>(b: &'a [u8], range: (usize, usize)) -> Option<(usize, usize, Ve
     Some((hs, rs, rows))
 }
 
-fn extract_strings(data: &[u8], base: u32) -> (Vec<SmxDataString>, BTreeMap<u32, String>) {
+fn extract_strings(
+    data: &[u8],
+    base: u32,
+    data_refs: &std::collections::BTreeSet<u32>,
+) -> (Vec<SmxDataString>, BTreeMap<u32, String>) {
     let mut out = Vec::new();
     let mut map = BTreeMap::new();
     let mut i = 0usize;
-    let printable = |c: u8| (c >= 0x20 && c != 0x7f) || c == b'\t' || c == b'\r' || c == b'\n';
+    let printable = |c: u8| {
+        (c >= 0x20 && c != 0x7f)
+            || c == b'\t'
+            || c == b'\r'
+            || c == b'\n'
+            // SourceMod 聊天颜色控制码 \x01..\x07 常出现在字符串开头（如
+            // "\x07FFD700[SKYNET]..."）。若把它们当非可打印字节跳过，串首地址
+            // 会错开几个字节，字节码里引用的真实地址就匹配不到字符串表。
+            // 另有一类翻译/提示前缀（\x01\x0b\x01\x03…，\x0b 垂直制表），
+            // 同样要以串首地址为准，故把 0x08..=0x0d 也纳入（0x0a/0x0d 已含）。
+            || (0x01..=0x0d).contains(&c)
+    };
     while i < data.len() && out.len() < MAX_STRINGS {
         let c = data[i];
         if !printable(c) {
@@ -126,12 +176,93 @@ fn extract_strings(data: &[u8], base: u32) -> (Vec<SmxDataString>, BTreeMap<u32,
         while i < data.len() && printable(data[i]) {
             i += 1;
         }
-        let len = i - start;
-        if len >= 4 && len <= 512 {
+        // 短字符串（"pw"、"no"、"%t"、颜色码前缀 "\x07FFD700"）也是合法的字符串常量，
+        // 字节码会直接引用它们的地址。只收 >=4 会把这类地址漏掉，伪源码里就剩下裸数字。
+        // 2~3 字节的片段噪音较多，要求后面紧跟 NUL（真正的字符串常量都带终止符）。
+        let nul_terminated = data.get(i) == Some(&0);
+        // 0.3f 之类的 float 常量（位模式 `9a 99 99 3e`）高位字节会被当成可打印字节，
+        // 与紧随其后的字符串（如 `CPistol`）连成一段，整段解码会带替换字符。
+        // 这时在段内找最早的合法起点重新切出字符串：优先严格 UTF-8（中文串也是 UTF-8），
+        // 退而求其次用 GBK 且要求首字节是可打印 ASCII。
+        let mut s_ok: Option<(usize, String)> = {
             let s = decode_text(&data[start..i]);
-            // GBK 解码失败（随机二进制字节）会产生替换字符，把它们滤掉免得污染字符串表
-            if !s.contains('\u{fffd}') {
-                let addr = base.wrapping_add(start as u32);
+            if !s.contains('\u{fffd}') { Some((start, s)) } else { None }
+        };
+        if s_ok.is_none() && nul_terminated {
+            let seg = &data[start..i];
+            let mut best_utf8: Option<(usize, String)> = None;
+            let mut best_gbk: Option<(usize, String)> = None;
+            for j in 1..seg.len() {
+                let sub = &seg[j..];
+                if sub.len() > 512 || sub.len() < 2 {
+                    continue;
+                }
+                if let Ok(t) = std::str::from_utf8(sub) {
+                    best_utf8 = Some((start + j, t.to_string()));
+                    break;
+                }
+                if best_gbk.is_none() && sub[0] >= 0x20 && sub[0] != 0x7f {
+                    let t = encoding_rs::GBK.decode(sub).0.into_owned();
+                    if !t.contains('\u{fffd}') && !t.trim().is_empty() {
+                        best_gbk = Some((start + j, t));
+                    }
+                }
+            }
+            s_ok = best_utf8.or(best_gbk);
+        }
+        // float 常量的位模式（如 50.0f = 00 00 48 42、0.3f = 9a 99 99 3e）高位字节
+        // 落在可打印区间，会与紧随其后的字符串常量粘成一段（"HBm_vecMaxs"）。
+        // 字节码里引用的是真实字符串起点（data_refs 中直接出现的地址）：
+        // 若该地址落在段的起始 4 字节内、后缀是合法的 NUL 结尾 UTF-8 串，
+        // 且该地址前 4 字节按小端解释是个量级合理的 float，就以该地址重新切分。
+        if nul_terminated && i - start >= 4 {
+            // 最多只有 float 的高 3 个字节可能是可打印 ASCII（低位字节通常不可打印，
+            // 所以段起点落在 float 尾字节上）。偏移 4 字节（如 "FORC"）是普通英文
+            // 单词前缀，不可能是 float 尾字节。
+            let hi = (start as u32 + 3).min(i as u32 - 4);
+            if start as u32 + 1 <= hi {
+                for &rv in data_refs.range(start as u32 + 1..=hi) {
+                    let r = rv as usize;
+                    if r < 4 || r <= start {
+                        continue;
+                    }
+                    // 段起点必须是 float 位模式里的第一个可打印字节：它前面的字节
+                    // 只能是 0x00 或高位字节（>=0x80），否则就是普通文本被误切。
+                    if !data[r - 4..start].iter().all(|&b| b == 0 || b >= 0x80) {
+                        continue;
+                    }
+                    let tail = &data[r..i];
+                    if tail.len() < 4 {
+                        continue;
+                    }
+                    let Ok(t) = std::str::from_utf8(tail) else { continue };
+                    let bits = u32::from_le_bytes([
+                        data[r - 4],
+                        data[r - 3],
+                        data[r - 2],
+                        data[r - 1],
+                    ]);
+                    let mag = f32::from_bits(bits).abs();
+                    // 量级过滤：0.3 / 50.0 / -1.0 这类正常常量通过；
+                    // 把操作数误当地址的假阳性（如 "20:10:58" 的 27）会解出
+                    // ~1e-4 或 ~1e25 的异常值而被拒绝。
+                    if f32::from_bits(bits).is_finite() && (1e-3..=1e6).contains(&mag) {
+                        s_ok = Some((r, t.to_string()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((st, s)) = s_ok {
+            let len = i - st;
+            // 长 SQL：源码里用 `...` 续行拼接的语句（CREATE TABLE / INSERT ...）
+            // 编译后是整条 800+ 字节的字符串常量，且以 NUL 结尾。上限放宽到 4096，
+            // 但仍要求 NUL 终止，避免把 .data 里无终止的随机可打印区间也当成串。
+            let accept = (4..=512).contains(&len)
+                || ((2..=3).contains(&len) && nul_terminated)
+                || ((512..=4096).contains(&len) && nul_terminated);
+            if accept {
+                let addr = base.wrapping_add(st as u32);
                 // 0..15 是 NULL / 布尔 / 小枚举常量的常见取值；.data 偏移 0 往往是
                 // 编译器版本元数据字符串，绝不能让整数 0 被解析成字符串指针。
                 if addr >= 16 {
@@ -262,7 +393,16 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
     };
     // 字节码 const.pri / 全局变量的地址均以 .data 数据块起点为 0（blob 相对偏移），
     // 不能再叠加 data_base，否则字符串常量会错位 data_base 个字节。
-    let (strings, string_at) = extract_strings(&data, 0);
+    // 字节码里直接引用的数据地址很有用：float 常量（如 50.0f 的 `00 00 48 42`）高位字节
+    // 恰好是可打印 ASCII 时，会把它后面的字符串粘成一段 `"HBm_vecMaxs"`，
+    // 仅靠「整段解码不含替换字符」判断会误接受这串拼接文本，真实字符串地址就丢了。
+    // 这时用「字节码明确引用了段内某个偏移」来确认真正的起点并重新切分。
+    let data_refs: std::collections::BTreeSet<u32> = cells
+        .iter()
+        .filter(|&&c| c >= 16 && (c as u32) < data.len() as u32)
+        .map(|&c| c as u32)
+        .collect();
+    let (strings, string_at) = extract_strings(&data, 0, &data_refs);
 
     // ---- 符号表 ----
     let mut pubs = Vec::new();
@@ -318,6 +458,50 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
                 _ => "classdef",
             };
             classdefs.push(format!("{kind} {}", cstr(&names, n as usize)));
+        }
+    }
+
+    // ---- RTTI enum struct 定义（v1：rtti.enumstructs + rtti.enumstruct_fields） ----
+    let rtti_data: Vec<u8> = get("rtti.data").unwrap_or(&[]).to_vec();
+    let mut enum_structs: Vec<EnumStructDef> = Vec::new();
+    if let (Some((_, _, srows)), Some((_, _, frows))) = (
+        sec.get("rtti.enumstructs").and_then(|&(o, s)| rtti_rows(&image, (o, s))),
+        sec.get("rtti.enumstruct_fields").and_then(|&(o, s)| rtti_rows(&image, (o, s))),
+    ) {
+        for (si, sr) in srows.iter().enumerate() {
+            if sr.len() < 12 {
+                continue;
+            }
+            let name_off = u32_at(sr, 0).unwrap_or(0) as usize;
+            let first_field = u32_at(sr, 4).unwrap_or(0) as usize;
+            let size_cells = u32_at(sr, 8).unwrap_or(0);
+            let next_first = srows
+                .get(si + 1)
+                .and_then(|r| u32_at(r, 4))
+                .map(|v| v as usize)
+                .unwrap_or(frows.len())
+                .min(frows.len());
+            let first_field = first_field.min(frows.len());
+            let mut fields = Vec::new();
+            for fr in &frows[first_field..next_first.max(first_field)] {
+                if fr.len() < 12 {
+                    continue;
+                }
+                let fname_off = u32_at(fr, 0).unwrap_or(0) as usize;
+                let ty_id = u32_at(fr, 4).unwrap_or(0);
+                let offset_cells = u32_at(fr, 8).unwrap_or(0);
+                let ty = decode_type_id(ty_id, &rtti_data, 0).unwrap_or(RttType::Other);
+                fields.push(EnumStructField {
+                    name: cstr(&names, fname_off),
+                    ty,
+                    offset_cells,
+                });
+            }
+            enum_structs.push(EnumStructDef {
+                name: cstr(&names, name_off),
+                size_cells,
+                fields,
+            });
         }
     }
 
@@ -451,6 +635,8 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
                 vclass_label: vclass_label(u8_at(r, 4).unwrap_or(0)),
                 name: cstr(&debug_names, u32_at(r, 5).unwrap_or(0) as usize),
                 type_id: u32_at(r, 17).unwrap_or(0),
+                start_pc: u32_at(r, 9).unwrap_or(0) / 4,
+                end_pc: u32_at(r, 13).unwrap_or(0) / 4,
             });
         }
     }
@@ -464,6 +650,7 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
         while off + 22 <= b.len() && legacy_locals.len() < 50_000 {
             let addr = i32_at(b, off).unwrap_or(0);
             let codestart = u32_at(b, off + 6).unwrap_or(0) / 4;
+            let codeend = u32_at(b, off + 10).unwrap_or(0) / 4;
             let ident = u8_at(b, off + 14).unwrap_or(0);
             let vclass = u8_at(b, off + 15).unwrap_or(0);
             let dimcount = u16_at(b, off + 16).unwrap_or(0) as usize;
@@ -475,6 +662,8 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
                 vclass_label: vclass_label(vclass),
                 name,
                 type_id: ident as u32,
+                start_pc: codestart as u32,
+                end_pc: codeend as u32,
             };
             if vclass == 0 || vclass == 2 {
                 globals.push(v);
@@ -497,6 +686,8 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
                     vclass_label: vclass_label(u8_at(r, 4).unwrap_or(0)),
                     name: cstr(&debug_names, u32_at(r, 5).unwrap_or(0) as usize),
                     type_id: u32_at(r, 17).unwrap_or(0),
+                    start_pc: u32_at(r, 9).unwrap_or(0) / 4,
+                    end_pc: u32_at(r, 13).unwrap_or(0) / 4,
                 })
                 .collect()
         })
@@ -531,13 +722,13 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
         }
     }
 
-    // myinfo 插件信息：pubvar "myinfo" 指向 data 段里的 4 个字符串指针
+    // myinfo 插件信息：pubvar "myinfo" 指向 data 段里的 5 个字符串指针
+    // （官方 smx_struct_info 的 5 个字段：name / description / author / version / url）
     let mut plugin_info = Vec::new();
     if let Some(mi) = pubvars.iter().find(|p| p.name == "myinfo") {
         let addr = mi.address as usize;
-        if addr + 16 <= data.len() {
-            // myinfo 的 4 个字符串指针顺序实测为：名称、说明、作者、版本
-            let labels = ["名称", "说明", "作者", "版本"];
+        if addr + 20 <= data.len() {
+            let labels = ["名称", "说明", "作者", "版本", "网址"];
             for (i, label) in labels.iter().enumerate() {
                 let ptr = u32_at(&data, addr + i * 4).unwrap_or(0) as usize;
                 let s = cstr(&data, ptr);
@@ -599,6 +790,8 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
         enums: enums.clone(),
         classdefs: classdefs.clone(),
         file_name: file_name.clone(),
+        rtti_data,
+        enum_structs: enum_structs.clone(),
     };
     let analysis = SmxAnalysis {
         file_name,
@@ -649,6 +842,618 @@ fn type_char_name(c: u8) -> &'static str {
     }
 }
 
+/// 解码一个 SMX 类型签名（`rtti.data` 里的 <type> 字节序列，或 4 字节内联 type_id）。
+/// 返回解码后的类型与消耗的字节数。只建模 enum struct 数组初始化需要的部分：
+/// 标量 / 定长数组 / 动态数组 / 命名 enum struct，其余归为 `Other`。
+fn decode_type_signature(blob: &[u8], pos: usize) -> Option<(RttType, usize)> {
+    let mut p = pos;
+    loop {
+        match blob.get(p)? {
+            0x73 => p += 1, // kConst
+            0x72 => p += 1, // kByRef
+            0x61 => p += 1, // kClosureSlots 前缀等指示字节
+            _ => break,
+        }
+    }
+    let t = *blob.get(p)?;
+    p += 1;
+    match t {
+        0x01 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0c | 0x0d | 0x0e | 0x10 | 0x11 | 0x12 | 0x70 => {
+            Some((RttType::Scalar(t), p - pos))
+        }
+        0x30 | 0x34 => {
+            // kFixedArray / kFlatArray: leb128 长度 + 元素类型
+            let mut size: u32 = 0;
+            let mut shift = 0;
+            let mut q = p;
+            loop {
+                let b = *blob.get(q)?;
+                q += 1;
+                size |= ((b & 0x7f) as u32) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift >= 32 {
+                    return None;
+                }
+            }
+            let (inner, used) = decode_type_signature(blob, q)?;
+            Some((RttType::FixedArray(size, Box::new(inner)), q + used - pos))
+        }
+        0x31 => {
+            let (inner, used) = decode_type_signature(blob, p)?;
+            Some((RttType::Array(Box::new(inner)), p + used - pos))
+        }
+        0x46 | 0x45 => {
+            // kEnumStruct / kClassDef: leb128 索引
+            let mut idx: u32 = 0;
+            let mut shift = 0;
+            let mut q = p;
+            loop {
+                let b = *blob.get(q)?;
+                q += 1;
+                idx |= ((b & 0x7f) as u32) << shift;
+                if b & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift >= 32 {
+                    return None;
+                }
+            }
+            Some((RttType::EnumStruct(idx), q - pos))
+        }
+        _ => Some((RttType::Other, p - pos)),
+    }
+}
+
+/// type_id 的编码：低 4 位是 kind，高 28 位是 payload。
+/// kind=0 表示类型签名内联在 payload 的 4 个字节里；kind=1 表示 payload 是 `rtti.data` 偏移。
+fn decode_type_id(type_id: u32, rtti_data: &[u8], depth: u8) -> Option<RttType> {
+    if depth > 8 {
+        return None;
+    }
+    let kind = type_id & 0xf;
+    let payload = (type_id >> 4) & 0x0fff_ffff;
+    if kind == 0 {
+        let bytes = [
+            (payload & 0xff) as u8,
+            ((payload >> 8) & 0xff) as u8,
+            ((payload >> 16) & 0xff) as u8,
+            ((payload >> 24) & 0xff) as u8,
+        ];
+        let (ty, _) = decode_type_signature(&bytes, 0)?;
+        Some(ty)
+    } else if kind == 1 {
+        let (ty, _) = decode_type_signature(rtti_data, payload as usize)?;
+        Some(ty)
+    } else {
+        None
+    }
+}
+
+// ===== 全局数组初始化式（.data 段多级指针表递归展开） =====
+//
+// 形如 `static char names[][2][] = {{"a","b"}, ...}` 的全局字符串表不会出现在
+// 指令流里，只存在于 .data 段的指针表中：外层是一组指向各行的指针（等间距递增），
+// 行内是一组指向字符串常量的指针。反编译若只按「指令流引用的字符串地址」还原，
+// 这些全局表里的字符串就会整段丢失；因此这里按指针结构递归展开并输出声明。
+
+#[derive(Debug, Clone)]
+enum GNode {
+    /// 一行字符串常量
+    Leaf(Vec<String>),
+    /// 指向多行的指针表
+    Rows(Vec<GNode>),
+}
+
+impl GNode {
+    fn leaf_count(&self, non_empty: &mut usize) -> usize {
+        match self {
+            GNode::Leaf(v) => {
+                *non_empty += v.iter().filter(|s| !s.is_empty()).count();
+                v.len()
+            }
+            GNode::Rows(rows) => rows.iter().map(|r| r.leaf_count(non_empty)).sum(),
+        }
+    }
+    /// 数组维度：一行字符串是 `char x[N][]`（下标 + 字符两层），
+    /// Rows 每多一层再追加一个下标维度，如 `char x[][2][]` 共 3 维。
+    fn dims(&self) -> usize {
+        match self {
+            GNode::Leaf(_) => 2,
+            GNode::Rows(rows) => 1 + rows.first().map(|r| r.dims()).unwrap_or(2),
+        }
+    }
+}
+
+struct GlobalTableParser<'a> {
+    data: &'a [u8],
+    budget: usize,
+    cache: std::collections::HashMap<usize, Option<String>>,
+}
+
+fn is_text_byte(c: u8) -> bool {
+    (0x20..0x7f).contains(&c) || matches!(c, 1..=7 | 9 | 10 | 13) || c >= 0x80
+}
+
+impl<'a> GlobalTableParser<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, budget: 20_000, cache: std::collections::HashMap::new() }
+    }
+
+    /// 从 `addr` 抽取一个 NUL 结尾的字符串（要求是字符串起点：前一字节不是可见文本）。
+    fn text_at(&mut self, addr: usize) -> Option<String> {
+        if let Some(c) = self.cache.get(&addr) {
+            return c.clone();
+        }
+        let res = self.text_at_inner(addr);
+        self.cache.insert(addr, res.clone());
+        res
+    }
+
+    /// 已知地址就是一个全局变量的起始位置时使用：不再检查前一字节。
+    /// 例：`0.3f`（`9a 99 99 3e`）的尾字节 `>` 是可打印字节，紧贴后面的
+    /// "CPistol" 常量，普通起点判定会把它拒掉。
+    fn text_at_known_start(&mut self, addr: usize) -> Option<String> {
+        let d = self.data;
+        if addr < 16 || addr >= d.len() {
+            return None;
+        }
+        self.text_at_inner_unchecked(addr)
+    }
+
+    fn text_at_inner(&mut self, addr: usize) -> Option<String> {
+        let d = self.data;
+        if addr < 16 || addr >= d.len() {
+            return None;
+        }
+        if addr > 0 && is_text_byte(d[addr - 1]) {
+            return None;
+        }
+        self.text_at_inner_unchecked(addr)
+    }
+
+    fn text_at_inner_unchecked(&mut self, addr: usize) -> Option<String> {
+        let d = self.data;
+        if !is_text_byte(d[addr]) {
+            return None;
+        }
+        let end = d[addr..(addr + 512).min(d.len())].iter().position(|&c| c == 0)? + addr;
+        let raw = &d[addr..end];
+        if !raw.iter().all(|&c| is_text_byte(c)) {
+            return None;
+        }
+        let s = decode_text(raw);
+        if s.contains('\u{fffd}') || s.trim().is_empty() {
+            return None;
+        }
+        Some(s)
+    }
+
+    /// 单元值 `v` 是否是一个指向字符串常量的指针。
+    fn str_val(&mut self, v: u32) -> Option<String> {
+        let addr = v as usize;
+        let d = self.data;
+        if addr < 16 || addr >= d.len() {
+            return None;
+        }
+        // 指向 4 字节全零单元的指针表示空字符串（`""`，如 L4D2WeaponWorldModel[0]）
+        if d[addr] == 0 {
+            return if addr % 4 == 0 { Some(String::new()) } else { None };
+        }
+        let s = self.text_at(addr)?;
+        // 该地址前 4 字节若是「指向字符串的指针」，说明这里是表头而不是字符串起点
+        // （否则会把行指针的低位字节误读成 `"h!"` 之类的伪字符串）。
+        if let Some(w) = u32_at(d, addr) {
+            if w != v && self.str_val(w).is_some() {
+                return None;
+            }
+        }
+        Some(s)
+    }
+
+    fn cell(&self, off: usize) -> Option<u32> {
+        if off + 4 > self.data.len() {
+            return None;
+        }
+        u32_at(self.data, off + 0)
+    }
+
+    fn parse_leaf(&mut self, addr: usize, cells: usize) -> Option<GNode> {
+        if cells < 1 || cells > 256 {
+            return None;
+        }
+        let mut vals = Vec::with_capacity(cells);
+        for i in 0..cells {
+            if self.budget == 0 {
+                return None;
+            }
+            let v = self.cell(addr + i * 4)?;
+            let s = self.str_val(v)?;
+            vals.push(s);
+            self.budget -= 1;
+        }
+        Some(GNode::Leaf(vals))
+    }
+
+    fn parse_table(&mut self, addr: usize, cells: usize, depth: u8) -> Option<GNode> {
+        if cells < 2 || self.budget == 0 {
+            return None;
+        }
+        let ncells = cells.min(512);
+        // 1a) 「行指针表」的精确判定：外层是 n 个指向行的指针，表本身紧接行数据
+        //     （p0 = addr + n*4），每行等宽 w 个字符串指针。
+        //     多层数组（weapons_name_standard[][2][]）布局即是：外层表 | 行数组 | 字符串池。
+        if let Some(first) = self.cell(addr) {
+            let first = first as usize;
+            if first > addr && (first - addr) % 4 == 0 {
+                let n_outer = (first - addr) / 4;
+                if (2..=512).contains(&n_outer) {
+                    for w in 2usize..=8 {
+                        let row_bytes = w * 4;
+                        let mut all_match = true;
+                        for i in 0..n_outer {
+                            match self.cell(addr + i * 4) {
+                                Some(v) if v as usize == first + i * row_bytes => {}
+                                _ => {
+                                    all_match = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !all_match {
+                            continue;
+                        }
+                        let mut rows = Vec::with_capacity(n_outer);
+                        let mut ok = true;
+                        for i in 0..n_outer {
+                            match self.parse_leaf(first + i * row_bytes, w) {
+                                Some(node) => rows.push(node),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok && rows.len() >= 2 {
+                            let mut ne = 0usize;
+                            let total: usize = rows.iter().map(|r| r.leaf_count(&mut ne)).sum();
+                            if total >= 2 && ne >= 2 {
+                                return Some(GNode::Rows(rows));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 1b) 回退：外层行指针等间距递增（行数据不在表后紧邻时）
+        let mut ptrs: Vec<usize> = Vec::new();
+        let mut stride: Option<usize> = None;
+        for i in 0..ncells {
+            let Some(v) = self.cell(addr + i * 4) else { break };
+            let v = v as usize;
+            if v < 16 || v >= self.data.len() || v % 4 != 0 {
+                break;
+            }
+            if let Some(&prev) = ptrs.last() {
+                if v <= prev {
+                    break;
+                }
+                let diff = v - prev;
+                if diff > 256 || diff % 4 != 0 {
+                    break;
+                }
+                match stride {
+                    None => stride = Some(diff),
+                    Some(s) if s == diff => {}
+                    Some(_) => break,
+                }
+            }
+            ptrs.push(v);
+        }
+        if ptrs.len() >= 2 {
+            if let Some(s) = stride {
+                let w = s / 4;
+                if (2..=64).contains(&w) {
+                    let mut rows = Vec::with_capacity(ptrs.len());
+                    let mut ok = true;
+                    for &t in &ptrs {
+                        let node = match self.parse_leaf(t, w) {
+                            Some(n) => Some(n),
+                            None if depth > 0 => self.parse_table(t, w, depth - 1),
+                            None => None,
+                        };
+                        match node {
+                            Some(n) => rows.push(n),
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && rows.len() >= 2 {
+                        let mut ne = 0usize;
+                        let total: usize = rows.iter().map(|r| r.leaf_count(&mut ne)).sum();
+                        if total >= 2 && ne >= 2 {
+                            return Some(GNode::Rows(rows));
+                        }
+                    }
+                }
+            }
+        }
+        // 2) 扁平字符串指针数组
+        let mut vals = Vec::new();
+        for i in 0..ncells.min(1024) {
+            if self.budget == 0 {
+                break;
+            }
+            let Some(v) = self.cell(addr + i * 4) else { break };
+            match self.str_val(v) {
+                Some(s) => {
+                    vals.push(s);
+                    self.budget -= 1;
+                }
+                None => break,
+            }
+        }
+        if vals.len() >= 2 && vals.iter().filter(|s| !s.is_empty()).count() >= 2 {
+            return Some(GNode::Leaf(vals));
+        }
+        None
+    }
+}
+
+fn escape_sp(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_gnode(node: &GNode, depth: usize, out: &mut String) {
+    match node {
+        GNode::Leaf(vals) => {
+            out.push('{');
+            for (i, s) in vals.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push('"');
+                out.push_str(&escape_sp(s));
+                out.push('"');
+            }
+            out.push('}');
+        }
+        GNode::Rows(rows) => {
+            out.push_str("{\n");
+            let pad = "    ".repeat(depth + 1);
+            for (i, r) in rows.iter().enumerate() {
+                out.push_str(&pad);
+                render_gnode(r, depth + 1, out);
+                if i + 1 < rows.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&"    ".repeat(depth));
+            out.push('}');
+        }
+    }
+}
+
+/// 从数据段地址读取一个字段的源码字面量形态（enum struct 数组初始化用）。
+fn field_repr(image: &SmxImage, off: usize, ty: &RttType, elem_end: usize) -> Option<String> {
+    match ty {
+        RttType::Scalar(0x0e) => {
+            // 单 char
+            let b = *image.data.get(off)?;
+            Some(format!("\"{}\"", escape_sp(&(b as char).to_string())))
+        }
+        RttType::FixedArray(len, inner) => match &**inner {
+            // `char name[32]` 在结构体里是内联的 N 字节字符串（不是指针）
+            RttType::Scalar(0x0e) => {
+                let len = *len as usize;
+                if len == 0 {
+                    return None;
+                }
+                let end = off
+                    .checked_add(len)?
+                    .min(elem_end)
+                    .min(image.data.len());
+                let raw = image.data.get(off..end)?;
+                let nul = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+                let s = decode_text(&raw[..nul]);
+                if s.contains('\u{fffd}') {
+                    return None;
+                }
+                Some(format!("\"{}\"", escape_sp(&s)))
+            }
+            _ => None,
+        },
+        RttType::Scalar(0x06) | RttType::Scalar(0x09) | RttType::Scalar(0x05) | RttType::Scalar(0x08) => {
+            Some(format!("{}", i32_at(&image.data, off)?))
+        }
+        RttType::Scalar(0x01) => {
+            let v = i32_at(&image.data, off)?;
+            Some(if v != 0 { "true".into() } else { "false".into() })
+        }
+        RttType::Scalar(0x0c) => {
+            let u = u32_at(&image.data, off)?;
+            Some(format!("{}f", f32::from_bits(u)))
+        }
+        _ => None,
+    }
+}
+
+/// 还原 `ColorInfo g_Colors[] = { {"- Green", 0, 255, 0}, ... }` 这类
+/// enum struct 全局数组：.data 里是内联布局（不是指针表），
+/// 每个元素按 RTTI 的字段偏移与类型逐个解码。
+fn render_enum_struct_array(
+    image: &SmxImage,
+    name: &str,
+    start: usize,
+    end: usize,
+    n: usize,
+    def: &EnumStructDef,
+) -> Option<String> {
+    let stride = def.size_cells as usize * 4;
+    if stride == 0 || n == 0 || n > 1024 || def.fields.is_empty() {
+        return None;
+    }
+    let limit = end.min(image.data.len());
+    let avail = limit.saturating_sub(start);
+    let n = n.min(avail / stride);
+    if n == 0 {
+        return None;
+    }
+    let mut rows: Vec<String> = Vec::with_capacity(n);
+    let mut informative = 0usize;
+    for i in 0..n {
+        let base = start + i * stride;
+        let elem_end = base + stride;
+        let mut parts: Vec<String> = Vec::with_capacity(def.fields.len());
+        for f in &def.fields {
+            let off = base + f.offset_cells as usize * 4;
+            if off >= elem_end || off >= limit {
+                parts.push("0".into());
+                continue;
+            }
+            let v = field_repr(image, off, &f.ty, elem_end).unwrap_or_else(|| "0".into());
+            if v != "0" && v != "\"\"" && v != "false" {
+                informative += 1;
+            }
+            parts.push(v);
+        }
+        rows.push(format!("{{{}}}", parts.join(", ")));
+    }
+    if informative == 0 {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(&format!("{} {}[] = {{\n", def.name, name));
+    for r in &rows {
+        out.push_str("    ");
+        out.push_str(r);
+        out.push_str(",\n");
+    }
+    out.push_str("};\n");
+    Some(out)
+}
+
+/// 还原 .data 段里全局字符串表的初始化式，产出 `static const char NAME[] = {...};` 文本。
+pub fn global_declarations(image: &SmxImage) -> String {
+    if image.data.is_empty() || image.globals.is_empty() {
+        return String::new();
+    }
+    let mut globs: Vec<(i32, String, u32)> = image
+        .globals
+        .iter()
+        .filter(|g| g.address >= 16 && !g.name.is_empty())
+        .map(|g| (g.address, g.name.clone(), g.type_id))
+        .collect();
+    globs.sort_by_key(|g| g.0);
+    globs.dedup_by_key(|g| g.0);
+    let mut parser = GlobalTableParser::new(&image.data);
+    let mut out = String::new();
+    let mut emitted = 0usize;
+    for i in 0..globs.len() {
+        let (addr, name, type_id) = &globs[i];
+        if name.starts_with("__") || name == "myinfo" || name == "cellmin" {
+            continue;
+        }
+        let start = *addr as usize;
+        let end = if i + 1 < globs.len() {
+            globs[i + 1].0 as usize
+        } else {
+            image.data.len()
+        };
+        if end <= start || end > image.data.len() {
+            continue;
+        }
+        // 短全局（区间 ≤ 8 字节）放不下指针表，只可能是内联字符数组本体：
+        // `static const char PISTOLNETCLASS[] = "CPistol";`（恰 8 字节，含 NUL）。
+        if end - start <= 8 {
+            if let Some(s) = parser.text_at_known_start(start) {
+                let n = s.as_bytes().len();
+                let clean = s.chars().all(|c| c >= ' ' || matches!(c, '\t' | '\r' | '\n'));
+                if clean && n >= 2 && n + 1 <= end - start {
+                    out.push_str(&format!(
+                        "static const char {}[] = \"{}\";\n",
+                        name,
+                        escape_sp(&s)
+                    ));
+                    emitted += 1;
+                }
+            }
+            continue;
+        }
+        // 先试 enum struct 数组（内联布局，按 RTTI 类型还原）
+        if !image.enum_structs.is_empty() {
+            let ty = decode_type_id(*type_id, &image.rtti_data, 0);
+            if let Some(RttType::FixedArray(n, inner)) = ty {
+                if let RttType::EnumStruct(idx) = *inner {
+                    if let Some(def) = image.enum_structs.get(idx as usize) {
+                        if let Some(text) = render_enum_struct_array(image, name, start, end, n as usize, def) {
+                            out.push_str(&text);
+                            emitted += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let cells = (end - start) / 4;
+        parser.budget = 20_000;
+        let Some(node) = parser.parse_table(start, cells, 1) else {
+            // 内联字符数组全局：`char g_State[16] = "missing";`
+            // .data 里就是字符串本体（不是指针），指令流只引用变量名，
+            // 不输出初始化式的话这个字符串就整个丢了。
+            if let Some(s) = parser.text_at(start) {
+                let n = s.as_bytes().len();
+                let clean = s.chars().all(|c| c >= ' ' || matches!(c, '\t' | '\r' | '\n'));
+                if clean && n >= 2 && start + n + 1 <= end.min(image.data.len()) {
+                    out.push_str(&format!(
+                        "static const char {}[] = \"{}\";\n",
+                        name,
+                        escape_sp(&s)
+                    ));
+                    emitted += 1;
+                }
+            }
+            continue;
+        };
+        let mut ne = 0usize;
+        let total = node.leaf_count(&mut ne);
+        if total < 2 || ne < 2 {
+            continue;
+        }
+        let dims = node.dims();
+        out.push_str(&format!(
+            "static const char {}{} = ",
+            name,
+            "[]".repeat(dims.max(1))
+        ));
+        render_gnode(&node, 0, &mut out);
+        out.push_str(";\n");
+        emitted += 1;
+    }
+    if emitted == 0 {
+        return String::new();
+    }
+    format!("// ---- 全局字符串表（由 .data 段指针表还原的初始化式） ----\n{out}\n")
+}
+
 /// 由 `SmxImage` 补全反汇编、伪源码与统计，产出最终分析结果。
 pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis {
     let dis = disasm::disassemble(image);
@@ -690,6 +1495,7 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
                 "说明" => "description",
                 "作者" => "author",
                 "版本" => "version",
+                "网址" => "url",
                 _ => continue,
             };
             let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
@@ -700,6 +1506,11 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
             full.push_str(&lines.join("\n"));
             full.push_str("\n};\n\n");
         }
+    }
+    // 全局字符串表（.data 指针表）在指令流之外，单独还原成初始化式输出
+    let globals_src = global_declarations(image);
+    if !globals_src.is_empty() {
+        full.push_str(&globals_src);
     }
     full.push_str(&pseudo.full);
     analysis.pseudo_source = full;

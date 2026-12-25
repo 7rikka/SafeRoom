@@ -26,6 +26,11 @@ path = "src/main.rs"
 name = "SafeRoomLink"
 path = "src/bin/link.rs"
 
+# 开发用：不打包，仅用于语料库批量反编译回归（见 src/bin/smx_batch.rs）
+[[bin]]
+name = "SmxBatch"
+path = "src/bin/smx_batch.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

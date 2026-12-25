@@ -64,6 +64,11 @@ pub struct SmxVar {
     pub vclass: u8,
     pub vclass_label: String,
     pub type_id: u32,
+    /// `.dbg.locals` 里的作用域可见区间（pc 范围，单位 cell 指令地址）。
+    /// 同一个栈槽会被不同作用域复用（`for (int i …)` 的 i 与循环后的 z 都在 -12），
+    /// 必须按 pc 选名字，否则还原出的变量名会张冠李戴。
+    pub start_pc: u32,
+    pub end_pc: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +166,92 @@ mod tests {
                 assert!(a.pseudo_source.contains("public Plugin myinfo = {"), "{path} 缺少 myinfo");
             }
             assert!(a.stats.instructions > 0);
+        }
+    }
+
+    /// 语料库批量回归：`SMX_CORPUS=D:/smx-corpus cargo test --lib smx::tests::corpus_batch -- --ignored --nocapture`
+    /// 读取 `<corpus>/work/smx/*.smx`，逐个反编译，写 `<corpus>/work/analysis/<stem>.sp`。
+    #[test]
+    #[ignore]
+    fn corpus_batch() {
+        let root = std::env::var("SMX_CORPUS").unwrap_or_else(|_| "D:/smx-corpus".to_string());
+        let smx_dir = std::path::PathBuf::from(&root).join("work").join("smx");
+        let out_dir = std::path::PathBuf::from(&root).join("work").join("analysis");
+        let Ok(rd) = std::fs::read_dir(&smx_dir) else {
+            eprintln!("跳过：找不到语料目录 {}", smx_dir.display());
+            return;
+        };
+        let _ = std::fs::create_dir_all(&out_dir);
+        let mut files: Vec<std::path::PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|s| s.to_str()).map_or(false, |s| s.eq_ignore_ascii_case("smx")))
+            .collect();
+        files.sort();
+        if files.is_empty() {
+            eprintln!("跳过：{} 下没有 .smx", smx_dir.display());
+            return;
+        }
+        let (mut ok, mut fail, mut bytes_out) = (0usize, 0usize, 0usize);
+        for path in &files {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown").to_string();
+            let label = path.to_string_lossy().into_owned();
+            let Ok(bytes) = std::fs::read(path) else { fail += 1; continue };
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyze(&bytes, &label)
+            }));
+            match outcome {
+                Ok(Ok(a)) => {
+                    let _ = std::fs::write(out_dir.join(format!("{stem}.sp")), &a.pseudo_source);
+                    let meta = serde_json::json!({
+                        "file": label,
+                        "ok": true,
+                        "methods": a.methods.iter().map(|m| serde_json::json!({
+                            "name": m.name,
+                            "publicName": m.public_name,
+                            "isPublic": m.is_public,
+                            "start": m.start,
+                            "end": m.end,
+                            "paramCount": m.param_count,
+                            "returnType": m.return_type,
+                            "locals": m.locals.iter().map(|v| serde_json::json!({
+                                "name": v.name, "address": v.address,
+                                "vclass": v.vclass_label, "type": v.type_id,
+                            })).collect::<Vec<_>>(),
+                            "notes": m.notes,
+                            "disasm": m.disassembly,
+                            "pseudo": m.pseudo_code,
+                        })).collect::<Vec<_>>(),
+                    });
+                    let _ = std::fs::write(
+                        out_dir.join(format!("{stem}.json")),
+                        serde_json::to_string(&meta).unwrap_or_default(),
+                    );
+                    bytes_out += a.pseudo_source.len();
+                    ok += 1;
+                }
+                _ => fail += 1,
+            }
+        }
+        println!("SmxBatch: 成功 {ok} / {}，失败 {fail}，伪源码总字节 {bytes_out}", files.len());
+        assert_eq!(fail, 0, "有样本反编译失败");
+    }
+
+    /// 单文件调试：`SMX_ONE=<path> cargo test --lib smx::tests::decompile_one -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn decompile_one() {
+        let Ok(path) = std::env::var("SMX_ONE") else {
+            eprintln!("未设置 SMX_ONE");
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("读取失败 {path}");
+            return;
+        };
+        match analyze(&bytes, &path) {
+            Ok(a) => println!("{}\n{}", a.pseudo_source, a.full_disassembly),
+            Err(e) => eprintln!("解析失败: {e}"),
         }
     }
 

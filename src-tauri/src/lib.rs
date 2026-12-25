@@ -44,7 +44,7 @@ mod servers;
 mod settings;
 mod sha1;
 mod single_instance;
-mod smx;
+pub mod smx;
 mod spray;
 mod state;
 mod steam_config;

@@ -111,21 +111,22 @@ fn format_operand(args: &[i32], info: &OpInfo, image: &SmxImage, m_idx: Option<u
             }
         }
         OperandKind::CaseTable => {
+            // 官方布局（vm/legacy/pcode-reader.h::OP_CASETBL）：
+            //   opcode, ncases, default 字节偏移, 随后 ncases 对 (case 值, 目标字节偏移)。
             let n = args.first().copied().unwrap_or(0).max(0) as usize;
-            let pairs: Vec<String> = args
-                .iter()
-                .skip(1)
-                .take(n.saturating_mul(2))
-                .enumerate()
-                .map(|(i, &v)| {
-                    if i % 2 == 0 {
-                        format!("{v}")
-                    } else {
-                        format!("L{:04}", v as u32)
-                    }
+            let cell = image.header.cell_size.max(1) as u32;
+            let pairs: Vec<String> = (0..n)
+                .filter_map(|i| {
+                    let val = *args.get(2 + i * 2)?;
+                    let tgt = *args.get(3 + i * 2)?;
+                    Some(format!("{val} => L{:04}", (tgt as u32) / cell))
                 })
                 .collect();
-            text = format!("{n} [{}]", pairs.join(", "));
+            let default = args
+                .get(1)
+                .map(|&v| format!("L{:04}", (v as u32) / cell))
+                .unwrap_or_default();
+            text = format!("{n} default {default} [{}]", pairs.join(", "));
         }
         OperandKind::Raw => {
             text = args
@@ -172,8 +173,11 @@ pub fn disassemble(image: &SmxImage) -> DisasmResult {
         let (name, size, kind) = match info {
             Some(i) => {
                 let sz = if i.cells < 0 {
+                    // casetbl 布局：opcode(1) + count(1) + count 个 (case, target) 对 + default target(1)
+                    // 即 3 + 2*count。此前写成 1 + 2*n*2（n=5 时 21，实际 13），
+                    // 一条 casetbl 就让后面所有方法整体错位（反汇编 `??` 与漏定义）。
                     let n = cells.get(addr + 1).copied().unwrap_or(0).max(0) as usize;
-                    (1 + 2 * n.saturating_mul(2)).min(4096)
+                    (3 + 2 * n).min(4096)
                 } else {
                     (i.cells as usize).max(1)
                 };
