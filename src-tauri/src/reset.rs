@@ -392,7 +392,7 @@ pub fn relaunch<R: tauri::Runtime>(app: &tauri::AppHandle<R>, dir: &Path) -> Res
         Ok(child) => child,
         Err(err) => {
             std::env::remove_var(RELAUNCH_ENV);
-            return Err(format!("{err}，已取消本次初始化"));
+            return Err(format!("{err}，已取消本次重启"));
         }
     };
     crate::trace(&format!("spawn 结果：pid={}", child.id()));
