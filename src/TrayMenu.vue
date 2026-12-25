@@ -14,15 +14,16 @@ import { initTheme } from "@/composables/useTheme";
  * 外观偏好，不重读的话中途换了皮肤 / 配色，菜单还停在旧样子上。
  *
  * 尺寸由后端定死（见 `tray.rs` 的 CARD_W / CARD_H），这里只负责把卡片撑满：
- * 4 行 × 33px + 2 处 2px 间距 + 分隔线 9px + 内边距 12 + 边框 2 = 159。
+ * 5 行 × 33px + 3 处 2px 间距 + 分隔线 9px + 内边距 12 + 边框 2 = 194。
  */
 
-type Action = "show" | "game" | "library" | "quit";
+type Action = "show" | "game" | "library" | "restart" | "quit";
 
 const ITEMS: { action: Action; label: string; icon: IconName; danger?: boolean }[] = [
   { action: "show", label: "显示窗口", icon: "eye" },
   { action: "game", label: "打开游戏", icon: "play" },
   { action: "library", label: "打开 MOD 库", icon: "library" },
+  { action: "restart", label: "重启程序", icon: "refresh" },
   { action: "quit", label: "退出", icon: "power", danger: true },
 ];
 
@@ -154,7 +155,7 @@ body.tray-body {
   display: flex;
   flex-direction: column;
   padding: 6px;
-  /* 行高加起来正好填满 145px 的内高（159 - 2 边框 - 12 内边距），见脚本注释 */
+  /* 行高加起来正好填满 180px 的内高（194 - 2 边框 - 12 内边距），见脚本注释 */
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--panel);

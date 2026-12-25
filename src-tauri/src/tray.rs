@@ -37,7 +37,7 @@ const TRAY_ID: &str = "saferoom-tray";
 /// 宽度按最长那项（「打开 MOD 库」约 75px + 图标 + 内边距 ≈ 118px）留了点余量：
 /// 固定宽度的菜单一旦宽过内容太多，右边就会空出一大块，看着像没做完。
 const CARD_W: f64 = 156.0;
-const CARD_H: f64 = 159.0;
+const CARD_H: f64 = 194.0;
 /// 卡片四周留给投影的透明边，和 CSS 里 `.tray` 的 padding 是同一个值
 const SHADOW_PAD: f64 = 12.0;
 
@@ -397,11 +397,42 @@ pub fn tray_menu_action(app: AppHandle, action: String) {
             reveal(&app);
             let _ = app.emit_to(MAIN, EVENT_NAV, "library");
         }
+        "restart" => {
+            restart(&app);
+        }
         // 托盘里的「退出」和点 X 走同一条路：有下载在跑就先问一句
         "quit" => {
             request_quit(&app);
         }
         other => crate::logs::warn("tray", format!("未知的托盘菜单动作：{other}")),
+    }
+}
+
+/// 托盘里「重启程序」：拉起一个新进程替换自己，不删任何配置。
+///
+/// 复用 [`crate::reset::relaunch`] 的拉起经验：先起新进程（带重启暗号，单实例闸口会让它
+/// 等旧进程退出），等它站稳再让旧进程正常退出；出错时把原因用桌面通知报出来。
+///
+/// 不碰下载队列：这里和点 X 退出再打开走同一条恢复路径——没下完的任务在
+/// `DownloadManager::restore` 里重新排回 `queued`，新进程启动后自动接着下。
+/// 要是先 `pause_all` 再退，落盘的状态会变成「已暂停」，重启后就没人替用户点继续了。
+fn restart(app: &AppHandle) {
+    let state = app.state::<crate::state::AppState>();
+    let Some(dir) = state.config_path().parent().map(|p| p.to_path_buf()) else {
+        crate::logs::warn("tray", "重启：找不到配置目录");
+        return;
+    };
+    crate::logs::info("tray", "托盘菜单：重启程序");
+    if let Err(e) = crate::reset::relaunch(app, &dir) {
+        crate::logs::warn("tray", format!("重启程序失败：{e}"));
+        crate::notify::push(
+            app,
+            crate::notify::Notice {
+                kind: "error".to_string(),
+                title: "重启程序失败".to_string(),
+                body: e,
+            },
+        );
     }
 }
 
