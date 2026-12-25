@@ -493,7 +493,7 @@ if (querySmx) void openSource({ kind: "file", path: querySmx });
 .smx-code-tools .btn { display: inline-flex; align-items: center; gap: 5px; }
 .smx-notes { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 14px; border-bottom: 1px solid var(--border); }
 .smx-code { flex: 1; margin: 0; padding: 12px 14px; overflow: auto; font-family: var(--font-mono, ui-monospace, Consolas, monospace); font-size: 12px; line-height: 1.55; color: var(--text); background: var(--panel-2); white-space: pre; tab-size: 4; }
-.smx-code :deep(mark) { background: var(--accent-soft); color: var(--accent-text); border-radius: 2px; }
+.smx-code :deep(mark) { background: #ffe800; color: #1a1400; border-radius: 2px; box-shadow: 0 0 6px rgba(255, 232, 0, 0.75); }
 .smx-list { flex: 1; overflow: auto; padding: 8px 14px; }
 .smx-row { display: flex; gap: 14px; padding: 5px 0; border-bottom: 1px solid var(--line-soft); font-size: 12px; }
 .smx-row-addr { width: 96px; flex-shrink: 0; color: var(--text-3); font-size: 11px; }
