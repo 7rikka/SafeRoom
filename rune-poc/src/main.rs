@@ -303,6 +303,9 @@ struct App {
     /// 标题栏导航滑块：Live 驱动的平滑平移与宽度过渡（对齐 master .nav-thumb）
     nav_thumb_off: Live<[f32; 2]>,
     nav_thumb_w: Live<f32>,
+    /// 设置页时滑块淡出（对齐 master .nav-thumb 的 ready=false + opacity 0.18s），位置保持不动
+    nav_thumb_fill: Live<Color>,
+    nav_thumb_shadow: Live<Color>,
     /// on_layout 实测的滑块锚点与 5 个导航项窗口坐标 [x, y, w, h]
     nav_anchor_x: Option<f32>,
     nav_items_rect: [[f32; 4]; 5],
@@ -633,6 +636,8 @@ impl App {
         let prev = self.applied;
         self.kit = build_kit(&app);
         self.applied = app;
+        // 主题/皮肤变更后同步滑块基色（含设置页淡出态）
+        self.sync_nav_thumb(false);
         let fit_str = |v: usize| if v == 1 { "contain" } else { "cover" }.to_owned();
         self.settings.theme = Some(if app.dark { "dark" } else { "light" }.to_owned());
         self.settings.skin = Some(app.skin.key().to_owned());
@@ -3239,8 +3244,24 @@ impl App {
         }
     }
 
-    /// 用 on_layout 实测的导航项矩形同步滑块目标；首帧直接到位，之后沿曲线平滑滑过去
+    /// 用 on_layout 实测的导航项矩形同步滑块目标；首帧直接到位，之后沿曲线平滑滑过去。
+    /// 设置页（nav=5）对齐 master measureThumb：没有 .nav-item.active 时只把滑块淡出，位置不动。
     fn sync_nav_thumb(&mut self, initial: bool) {
+        let vis = self.nav < 5;
+        let t = theme::cur();
+        let target_fill = if vis { t.seg_active } else { t.seg_active.alpha(0.0) };
+        let base_shadow = t.shadow.alpha(0.10);
+        let target_shadow = if vis { base_shadow } else { base_shadow.alpha(0.0) };
+        if initial || !self.nav_thumb_ready {
+            self.nav_thumb_fill.snap(target_fill);
+            self.nav_thumb_shadow.snap(target_shadow);
+        } else {
+            self.nav_thumb_fill.set(target_fill);
+            self.nav_thumb_shadow.set(target_shadow);
+        }
+        if !vis {
+            return;
+        }
         let idx = self.nav.min(4);
         let (Some(anchor_x), w) = (self.nav_anchor_x, self.nav_items_rect[idx][2]) else {
             return;
@@ -4616,6 +4637,8 @@ fn init() -> App {
         nav: init_nav,
         nav_thumb_off: Live::new([0.0, 0.0]),
         nav_thumb_w: Live::new(0.0),
+        nav_thumb_fill: Live::new(Color::TRANSPARENT),
+        nav_thumb_shadow: Live::new(Color::TRANSPARENT),
         nav_anchor_x: None,
         nav_items_rect: [[0.0; 4]; 5],
         nav_thumb_ready: false,
@@ -5944,10 +5967,14 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         )
         .child(perf_readout(s, k));
 
-    // 导航滑块：位置与宽度走 Live 平滑过渡，曲线对齐 master .nav-thumb 的 0.26s 回弹
+    // 导航滑块：位置与宽度走 Live 平滑过渡，曲线对齐 master .nav-thumb 的 0.26s 回弹；
+    // 填充与阴影走 0.18s ease 淡入淡出（对齐 master .nav-thumb 的 opacity 过渡）
     let thumb_anim = Anim::new(Curve::tween(0.26, Easing::cubic(0.34, 1.12, 0.44, 1.0)));
+    let thumb_fade = Anim::new(Curve::tween(0.18, Easing::EASE));
     let thumb_off = s.nav_thumb_off.smooth_with(thumb_anim);
     let thumb_w = s.nav_thumb_w.smooth_with(thumb_anim);
+    let thumb_fill = s.nav_thumb_fill.smooth_with(thumb_fade);
+    let thumb_shadow = s.nav_thumb_shadow.smooth_with(thumb_fade);
     let t_nav = theme::cur();
 
     let center = row()
@@ -5985,6 +6012,7 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
                         .live_offset(thumb_off)
                         .radius(if t_nav.wuli { 11.0 } else { 9.0 })
                         .fill(t_nav.seg_active)
+                        .live_fill(thumb_fill)
                         .box_shadow(Shadow {
                             x: 0.0,
                             y: 1.0,
@@ -5993,12 +6021,13 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
                             color: t_nav.shadow.alpha(0.10),
                             inset: false,
                         })
+                        .live_shadow(thumb_shadow)
                         .box_shadow(Shadow {
                             x: 0.0,
                             y: 0.0,
                             blur: 0.0,
                             spread: 1.0,
-                            color: t_nav.accent_line,
+                            color: if s.nav < 5 { t_nav.accent_line } else { Color::TRANSPARENT },
                             inset: true,
                         }),
                 ),
