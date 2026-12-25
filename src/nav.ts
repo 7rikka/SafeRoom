@@ -26,7 +26,7 @@ export function isViewKey(value: unknown): value is ViewKey {
 }
 
 /** 工具箱的子页签（和 ToolboxView 的 Tab 一一对应） */
-export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "crosshair", "steamid", "servers", "vanilla", "characters", "soundcache"] as const;
+export const TOOLBOX_TABS = ["spray", "vpk", "vtf", "crosshair", "steamid", "servers", "vanilla", "characters", "soundcache", "smx"] as const;
 export type ToolboxTab = (typeof TOOLBOX_TABS)[number];
 
 /**
@@ -49,6 +49,7 @@ export const START_VIEW_OPTIONS: { key: string; label: string }[] = [
   { key: "toolbox:vanilla", label: "工具箱 · 游戏路径" },
   { key: "toolbox:characters", label: "工具箱 · 人物资源" },
   { key: "toolbox:soundcache", label: "工具箱 · 音效缓存" },
+  { key: "toolbox:smx", label: "工具箱 · SMX 反编译" },
 ];
 
 /** `toolbox:vpk` → `vpk`；不是工具箱前缀就返回 null */

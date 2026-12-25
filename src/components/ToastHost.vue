@@ -76,6 +76,7 @@ const bottom = computed(() => (hudHeight.value ? `${18 + hudHeight.value + 8}px`
 .msg {
   min-width: 0;
   white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .toast-enter-active,

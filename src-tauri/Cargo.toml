@@ -56,6 +56,10 @@ sevenz-rust = { version = "0.6", default-features = false }
 # 更新包校验：只认 SHA-256（sha1 已有可行的碰撞构造，防篡改不够用）。
 # sha2 本来就在依赖树里（sevenz / zip 都会拉），这里只是把它提成直接依赖。
 sha2 = "0.10"
+# SMX（SourceMod 插件）容器压缩段是 zlib 流；flate2 已在依赖树中（zip 用）。
+flate2 = "1"
+# 中文 Windows 下编译的 SourceMod 插件 myinfo 常为 GBK/CP936，UTF-8 解码失败时回退 GBK。
+encoding_rs = "0.8"
 # 本地加速：自签根证书与按域名即时签发叶子证书
 rcgen = { version = "0.13", features = ["x509-parser"] }
 # 本地加速：本地 443 反向代理的 TLS 服务端 / 上游 TLS 客户端

@@ -70,6 +70,8 @@ import type {
   ServerInfo,
   ServerBlockRule,
   Settings,
+  SmxAnalysis,
+  SmxSource,
   ProxyMode,
   DownloadEgress,
   PhonemeId,
@@ -2303,4 +2305,20 @@ export const api = {
       title: null,
       error: "浏览器预览模式下无法联动本机应用",
     })),
+
+  /** SMX 反编译：解析本地文件或 VPK 条目 */
+  smxAnalyze: (source: SmxSource) =>
+    call<SmxAnalysis>("smx_analyze", { source }, async () => {
+      throw new Error("浏览器预览模式下无法解析 SMX");
+    }),
+
+  /** 导出近似 .sp 伪源码到磁盘 */
+  smxExport: (source: SmxSource, target: string) =>
+    call<string>("smx_export", { source, target }, async () => {
+      throw new Error("浏览器预览模式下无法导出 SMX");
+    }),
+
+  /** 扫描目录里的全部 .smx */
+  smxScanDir: (path: string) =>
+    call<string[]>("smx_scan_dir", { path }, async () => []),
 };

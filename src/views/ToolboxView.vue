@@ -22,6 +22,7 @@ import SteamIdTool from "@/components/SteamIdTool.vue";
 import VanillaPathsTool from "@/components/VanillaPathsTool.vue";
 import CharacterResourcesTool from "@/components/CharacterResourcesTool.vue";
 import SoundCacheTool from "@/components/SoundCacheTool.vue";
+import SmxDecompiler from "@/components/SmxDecompiler.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
 import VpkPackDialog from "@/components/VpkPackDialog.vue";
 import VtfInlinePreview from "@/components/VtfInlinePreview.vue";
@@ -55,10 +56,10 @@ const props = defineProps<{
   /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
   active?: boolean;
   /** 启动落点指定的子页签（设置页「启动后默认打开 → 工具箱 · xxx」） */
-  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache";
+  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache" | "smx";
 }>();
 
-type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache";
+type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache" | "smx";
 
 /** 被「实验性功能」开关控制的两页；关掉时既不显示页签，也不让启动落点落进去 */
 const EXPERIMENTAL_TABS: Tab[] = ["vanilla", "characters"];
@@ -75,7 +76,7 @@ const vtfSource = ref<VtfSource | null>(null);
 const TABS: {
   key: Tab;
   label: string;
-  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers" | "user" | "audio";
+  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers" | "user" | "audio" | "code";
   hint: string;
 }[] = [
   { key: "spray", label: "喷漆制作", icon: "spray", hint: "图片 → VTF + VMT → VPK" },
@@ -87,6 +88,7 @@ const TABS: {
   { key: "vanilla", label: "游戏路径", icon: "layers", hint: "官方 VPK / 散装路径与相互覆盖来源" },
   { key: "characters", label: "人物资源", icon: "user", hint: "按人物查看模型、贴图、脚本与语音" },
   { key: "soundcache", label: "音效缓存", icon: "audio", hint: "按目录里的 wav / mp3 重建 sound.cache" },
+  { key: "smx", label: "SMX 反编译", icon: "code", hint: "解析 SourceMod 插件，还原近似 .sp 源码与反汇编" },
 ];
 
 /** 实际展示的页签：实验性功能关掉时隐藏「游戏路径」「人物资源」 */
@@ -4006,7 +4008,7 @@ function copyXhairAutoexec() {
     class="view"
     :class="{
       'view-fit': tab === 'servers',
-      'view-fill': tab === 'vpk' || tab === 'soundcache',
+      'view-fill': tab === 'vpk' || tab === 'soundcache' || tab === 'smx',
       'view-vtf': tab === 'vtf',
       'view-vanilla': tab === 'vanilla',
       'view-characters': tab === 'characters',
@@ -5302,6 +5304,11 @@ function copyXhairAutoexec() {
       <SoundCacheTool :preset="soundCachePreset" @consumed="soundCachePreset = null" />
     </div>
 
+    <!-- ================= SMX 反编译 ================= -->
+    <div v-else-if="tab === 'smx'" class="pane pane-smx">
+      <SmxDecompiler />
+    </div>
+
     <div v-else class="pane pane-server">
       <div class="card panel">
         <div class="panel-head">
@@ -5737,6 +5744,9 @@ function copyXhairAutoexec() {
 }
 
 /* 音效缓存页：主卡同样铺到底，阴影降一档，避免被窗口下缘裁出扇形灰影 */
+.pane-smx { display: flex; }
+.pane-smx > * { width: 100%; }
+
 .pane-soundcache > .card {
   box-shadow: var(--shadow-sm) !important;
 }

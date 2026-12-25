@@ -72,7 +72,8 @@ export type IconName =
   | "map"
   | "model"
   | "author"
-  | "key";
+  | "key"
+  | "code";
 
 export const ICON_PATHS: Record<IconName, string> = {
   search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/>',
@@ -207,4 +208,6 @@ export const ICON_PATHS: Record<IconName, string> = {
   // 人像 + 两行署名：工坊作者比裸 user 多一层「他写的东西」
   author:
     '<circle cx="8.8" cy="8.4" r="3.4"/><path d="M2.6 19.6a6.2 6.2 0 0 1 12.4 0"/><path d="M15.4 7.4h5.4M15.4 11h3.6"/>',
+  // 尖括号 + 斜杠：源码 / 反编译
+  code: '<path d="M8.4 7.4 3.8 12l4.6 4.6M15.6 7.4 20.2 12l-4.6 4.6M13.6 4.8l-3.2 14.4"/>',
 };

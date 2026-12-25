@@ -2602,3 +2602,104 @@ export interface AccelStatus {
   /** 上一次开启或关闭失败的原因；成功后为 null */
   error: string | null;
 }
+
+/** SMX（SourceMod 插件）只读解析 / 反汇编 / 近似反编译结果 */
+export interface SmxSource {
+  kind: "file" | "vpk";
+  path?: string;
+  vpk?: string;
+  entry?: string;
+}
+
+export interface SmxSection {
+  name: string;
+  dataOffset: number;
+  size: number;
+}
+
+export interface SmxHeader {
+  magic: string;
+  version: number;
+  versionLabel: string;
+  compression: number;
+  diskSize: number;
+  imageSize: number;
+  stringtab: number;
+  dataoffs: number;
+  codeVersion: number;
+  codeFeatures: number;
+  cellSize: number;
+  codeFlags: number;
+  main: number;
+  bytecodeCells: number;
+  isV2Code: boolean;
+  hasRtti: boolean;
+  hasLegacyDebug: boolean;
+}
+
+export interface SmxPublic {
+  name: string;
+  address: number;
+}
+
+export interface SmxVar {
+  name: string;
+  address: number;
+  vclass: number;
+  vclassLabel: string;
+  typeId: number;
+}
+
+export interface SmxMethod {
+  index: number;
+  name: string;
+  publicName: string | null;
+  start: number;
+  end: number;
+  signatureOffset: number;
+  returnType: string;
+  paramCount: number;
+  isPublic: boolean;
+  startLine: number | null;
+  locals: SmxVar[];
+  disassembly: string;
+  pseudoCode: string;
+  notes: string[];
+}
+
+export interface SmxDataString {
+  address: number;
+  value: string;
+}
+
+export interface SmxStats {
+  sections: number;
+  publics: number;
+  natives: number;
+  pubvars: number;
+  methods: number;
+  strings: number;
+  sourceLines: number;
+  instructions: number;
+}
+
+export interface SmxAnalysis {
+  fileName: string;
+  size: number;
+  header: SmxHeader;
+  sections: SmxSection[];
+  sourceFiles: string[];
+  pluginInfo: [string, string][];
+  strings: SmxDataString[];
+  publics: SmxPublic[];
+  natives: string[];
+  pubvars: SmxPublic[];
+  tags: [number, string][];
+  globals: SmxVar[];
+  enums: string[];
+  classdefs: string[];
+  methods: SmxMethod[];
+  fullDisassembly: string;
+  pseudoSource: string;
+  stats: SmxStats;
+}

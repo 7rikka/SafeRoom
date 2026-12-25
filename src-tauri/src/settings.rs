@@ -222,7 +222,7 @@ pub const DEFAULT_START_VIEW: &str = "home";
 /// 而不是先打开工具箱再让人自己点一下。设成「设置」没意义，所以不列。
 /// 留着裸 `toolbox` 是为了兼容已经存过这个值的老配置。
 /// 必须和前端 `src/nav.ts` 的 `START_VIEW_OPTIONS` 一一对应。
-pub const START_VIEWS: [&str; 14] = [
+pub const START_VIEWS: [&str; 15] = [
     "home",
     "library",
     "workshop",
@@ -237,6 +237,7 @@ pub const START_VIEWS: [&str; 14] = [
     "toolbox:vanilla",
     "toolbox:characters",
     "toolbox:soundcache",
+    "toolbox:smx",
 ];
 
 /// 服务器页的筛选条件。

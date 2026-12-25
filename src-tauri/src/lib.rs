@@ -44,6 +44,7 @@ mod servers;
 mod settings;
 mod sha1;
 mod single_instance;
+mod smx;
 mod spray;
 mod state;
 mod steam_config;
@@ -659,6 +660,9 @@ pub fn run_with(initial: Option<String>) {
             commands::server_via_proxy_set,
             commands::server_favorite_toggle,
             commands::vpk_entry_read,
+            commands::smx_analyze,
+            commands::smx_export,
+            commands::smx_scan_dir,
             commands::vtf_inspect,
             commands::vtf_preview,
             commands::vtf_frame_rgba,
