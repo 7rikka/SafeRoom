@@ -10,6 +10,7 @@
 //! 这里按「实际段 + codeversion」分派，不硬套单一版本号。
 
 mod decompile;
+mod includes;
 mod disasm;
 mod opcodes;
 mod parser;
@@ -154,6 +155,8 @@ mod tests {
             assert!(!a.natives.is_empty(), "{path} 没有 natives");
             assert!(!a.full_disassembly.is_empty(), "{path} 反汇编为空");
             assert!(!a.pseudo_source.is_empty(), "{path} 伪源码为空");
+            assert!(a.pseudo_source.contains("#pragma semicolon 1"), "{path} 缺少文件头");
+            assert!(a.pseudo_source.contains("#include <sourcemod>"), "{path} 缺少 sourcemod include");
             if !a.plugin_info.is_empty() {
                 assert!(a.pseudo_source.contains("public Plugin myinfo = {"), "{path} 缺少 myinfo");
             }

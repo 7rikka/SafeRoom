@@ -668,9 +668,20 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
         }
     }
     analysis.full_disassembly = dis.full;
-    // myinfo 由 SourceMod 加载器直接读 .data，不出现在指令流中；
-    // 在整份伪源码顶部补回，保证「完整 SP」视图与导出的 .sp 都包含原插件元数据。
+    // #pragma / #include 等预处理指令不保存在 SMX 中，按实际引用的 natives 反推必要 include；
+    // myinfo 同样由加载器直接读 .data，不出现在指令流中。两者一并补回顶部，
+    // 使「完整 SP」视图与导出的 .sp 具备可用的 SourcePawn 文件头。
     let mut full = String::new();
+    full.push_str("#pragma semicolon 1\n");
+    full.push_str("#pragma newdecls required\n");
+    let incs = includes::infer_includes(&analysis.natives);
+    for inc in &incs {
+        if inc == "adminmenu" {
+            full.push_str("#undef REQUIRE_PLUGIN\n");
+        }
+        full.push_str(&format!("#include <{inc}>\n"));
+    }
+    full.push('\n');
     if analysis.plugin_info.len() >= 2 {
         let mut lines = Vec::new();
         for (label, value) in &analysis.plugin_info {
