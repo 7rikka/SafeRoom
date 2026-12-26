@@ -800,6 +800,17 @@ fn switch_line(k: &Kit, title: &str, desc: &[&str], on: bool, toggle: fn(&mut Ap
 }
 
 fn info_row(k: &Kit, label: &str, value: &str, action: Option<El>, last: bool) -> El {
+    info_row_c(k, label, value, k.c.text_muted, action, last)
+}
+
+fn info_row_c(
+    k: &Kit,
+    label: &str,
+    value: &str,
+    value_color: Color,
+    action: Option<El>,
+    last: bool,
+) -> El {
     let c = &k.c;
     let mut r = row()
         .w_full()
@@ -828,7 +839,7 @@ fn info_row(k: &Kit, label: &str, value: &str, action: Option<El>, last: bool) -
                 .child(
                     text(value.to_owned())
                         .font(TextStyle::new(12.0, 400.0))
-                        .color(c.text_muted)
+                        .color(value_color)
                         .truncate(),
                 ),
         );
@@ -4444,23 +4455,46 @@ fn sec_ext(s: &App, k: &Kit) -> El {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "—".to_owned());
-    let (registered, matches, cmd) = &s.deeplink_status;
+    let (registered, matches, _cmd) = &s.deeplink_status;
+    let registered = *registered;
     let ready = *matches;
     let badge = if ready {
         pill("已启用", Tone::Ok, k)
     } else {
         pill("未启用", Tone::Neutral, k)
     };
-    let proto_value = match (registered, cmd) {
-        (true, Some(c)) => c.clone(),
-        (true, None) => "已注册 saferoom://".to_owned(),
-        (false, _) => "未注册 saferoom://".to_owned(),
+    let (proto_text, proto_color) = if !registered {
+        ("未注册 saferoom://".to_owned(), k.c.text_muted)
+    } else if ready {
+        ("已注册".to_owned(), k.c.text_muted)
+    } else {
+        ("已注册，但未指向当前程序".to_owned(), warn_text())
     };
-    let register_label = if cmd.is_some() { "重新注册" } else { "立即注册" };
-    let action = dim_if(
-        link(k, register_label, |s, _tx| s.register_deeplink()),
-        s.saving_deeplink,
-    );
+    let register_label = if registered { "重新注册" } else { "立即注册" };
+    let reg_btn = row()
+        .h(28.0)
+        .px(10.0)
+        .center_y()
+        .gap(6.0)
+        .radius(8.0)
+        .border(1.0, k.c.border_base)
+        .fill(crate::theme::tok::panel2())
+        .hover_fill(crate::theme::tok::panel3())
+        .hover_border(k.c.border_strong)
+        .cursor(rune::Cursor::Pointer)
+        .label(register_label.to_owned())
+        .on_press(|s: &mut App, _tx: &mut Tx| {
+            if !s.saving_deeplink {
+                s.register_deeplink();
+            }
+        })
+        .child(icon(&REFRESH, 12.0).color(k.c.text_muted))
+        .child(
+            text(register_label.to_owned())
+                .font(TextStyle::new(12.0, 500.0))
+                .color(k.c.text_base),
+        );
+    let action = dim_if(reg_btn, s.saving_deeplink);
     let tip = row()
         .w_full()
         .items_start()
@@ -4493,7 +4527,7 @@ fn sec_ext(s: &App, k: &Kit) -> El {
             true,
             vec![
                 info_row(k, "当前程序", &exe, None, false),
-                info_row(k, "协议注册", &proto_value, Some(action), true),
+                info_row_c(k, "协议注册", &proto_text, proto_color, Some(action), true),
                 tip,
             ],
         ))
@@ -4873,6 +4907,7 @@ fn sec_args(s: &App, k: &Kit) -> El {
             }
         },
     );
+    copy_args_btn = copy_args_btn.label("复制这段参数原文");
     if !has_raw {
         copy_args_btn = copy_args_btn.opacity(0.45);
     }
@@ -4935,6 +4970,7 @@ fn sec_args(s: &App, k: &Kit) -> El {
         !s.syncing_steam,
         |s: &mut App, _tx: &mut Tx| s.sync_steam_args_confirm(),
     );
+    steam_btn = steam_btn.label("直接把这一串写进 Steam 的启动选项（会先备份配置文件，要求 Steam 已完全退出）");
     if s.syncing_steam {
         steam_btn = steam_btn.opacity(0.45);
     }
