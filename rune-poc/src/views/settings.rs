@@ -2917,6 +2917,7 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
                 TextInput::new(&s.set_proxy_input)
                     .placeholder("http://127.0.0.1:7890 或 127.0.0.1:7890")
                     .width(Some(360.0))
+                    .text_style(TextStyle::new(14.0, 400.0).lh(18.0))
                     .on_edit(|s: &mut App| &mut s.set_proxy_input)
                     .on_submit(|s: &mut App, _tx: &mut Tx| s.save_proxy(None))
                     .build(k),
@@ -2961,6 +2962,7 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
         let mut pass_in = TextInput::new(&s.set_proxy_pass)
             .placeholder("密码")
             .width(Some(160.0))
+            .text_style(TextStyle::new(14.0, 400.0).lh(18.0))
             .on_edit(|s: &mut App| &mut s.set_proxy_pass)
             .on_submit(|s: &mut App, _tx: &mut Tx| s.save_proxy_auth());
         if !s.set_show_proxy_pass {
@@ -3013,6 +3015,7 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
                 TextInput::new(&s.set_proxy_user)
                     .placeholder("用户名")
                     .width(Some(170.0))
+                    .text_style(TextStyle::new(14.0, 400.0).lh(18.0))
                     .on_edit(|s: &mut App| &mut s.set_proxy_user)
                     .on_submit(|s: &mut App, _tx: &mut Tx| s.save_proxy_auth())
                     .build(k),
@@ -3693,7 +3696,7 @@ fn sec_update(s: &App, k: &Kit) -> El {
                 TextInput::new(&s.set_update_url)
                     .placeholder("留空使用默认地址")
                     .width(None)
-                    .text_style(TextStyle::new(13.0, 400.0))
+                    .text_style(TextStyle::new(14.0, 400.0).lh(18.0))
                     .on_edit(|s: &mut App| &mut s.set_update_url)
                     .on_focus_change(|s: &mut App, focused: bool, _tx: &mut Tx| {
                         if focused {
@@ -4665,6 +4668,7 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
                 TextInput::new(&s.set_gamedir_input)
                     .placeholder("例如 D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2")
                     .width(None)
+                    .text_style(TextStyle::new(14.0, 400.0).lh(18.0))
                     .on_edit(|s: &mut App| &mut s.set_gamedir_input)
                     .on_submit(|s: &mut App, _tx: &mut Tx| s.save_game_dir())
                     .build(k),

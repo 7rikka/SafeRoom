@@ -916,6 +916,13 @@ fn kit_from_tokens(t: &Tokens) -> Kit {
         focus_width: 1.0,
         focus_offset: -1.0,
     });
+    // 多行输入框对齐主线 .args-input：等宽字体 12.5px / line-height 1.7 (21.25) / 最小高 58。
+    // Kit 默认是普通 UI 字体 13px / 17.5 行高 / 8 内边距 / 80 最小高，字形和行距都偏。
+    k.metrics.text_area = Some(rune_kit::TextAreaMetrics {
+        style: TextStyle::new(12.5, 400.0).mono().lh(21.25),
+        padding: 9.0,
+    });
+    k.metrics.text_area_min_height = Some(58.0);
     // 分段控件对齐原版 .seg：浅灰轨道 + 白底浮起选中块 + 主色文字
     k.metrics.segmented = Some(rune_kit::SegmentedMetrics {
         height: 32.0,
