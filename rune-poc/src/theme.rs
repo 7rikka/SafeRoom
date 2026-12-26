@@ -952,7 +952,7 @@ fn kit_from_tokens(t: &Tokens) -> Kit {
 /// 旧视图函数取色用的薄封装：每个函数读一次全局当前令牌。
 #[allow(dead_code)]
 pub mod tok {
-    use super::{cur, Color};
+    use super::{cur, over, Color};
     pub fn accent() -> Color {
         cur().accent
     }
@@ -1024,6 +1024,10 @@ pub mod tok {
     }
     pub fn panel3() -> Color {
         cur().panel3
+    }
+    /// 雾璃皮肤列表区底色（主线 `--glass-panel-strong` = 84% 白）
+    pub fn glass_strong() -> Color {
+        over(Color::WHITE, 0.84, cur().bg)
     }
     pub fn input_bg() -> Color {
         cur().input_bg

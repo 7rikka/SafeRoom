@@ -64,8 +64,8 @@ const MOD_ROOT: &str = r"D://mod";
 const CELL_W: f32 = 272.0;
 const CELL_H: f32 = 268.0;
 const COVER_H: f32 = 150.0;
-const LIST_PITCH: f32 = 53.0;
-const LIST_ROW_H: f32 = 53.0;
+const LIST_PITCH: f32 = 48.0;
+const LIST_ROW_H: f32 = 48.0;
 
 pub(crate) const TITLEBAR_H: f32 = 48.0;
 
@@ -267,7 +267,7 @@ struct App {
     groups: Vec<groups::Group>,
     /// 展开的合集 id（展开后在合集块后面列出成员）
     expanded_groups: Vec<String>,
-    counts: [usize; 4],
+    counts: [usize; 5],
     filter_labels: Vec<String>,
     query: rune::TextEdit,
     filter: usize,
@@ -759,7 +759,8 @@ impl App {
             1 => m.enabled,
             2 => !m.enabled,
             3 => m.is_workshop,
-            _ => !m.is_workshop,
+            4 => !m.is_workshop,
+            _ => m.qc_invalid,
         };
         // 标签筛选：按设置里的标签来源（工坊 / 内容）取标签，选中多个时命中任一即可
         let content_source = self.settings.tag_source.as_deref() == Some("content");
@@ -802,13 +803,15 @@ impl App {
         let on = base.iter().filter(|&&i| self.mods[i].enabled).count();
         let shop = base.iter().filter(|&&i| self.mods[i].is_workshop).count();
         let local = total - shop;
-        self.counts = [total, on, total - on, shop];
+        let invalid = base.iter().filter(|&&i| self.mods[i].qc_invalid).count();
+        self.counts = [total, on, total - on, shop, invalid];
         self.filter_labels = vec![
             format!("全部 {}", total),
             format!("已启用 {}", on),
             format!("已禁用 {}", total - on),
             format!("创意工坊 {}", shop),
             format!("本地导入 {}", local),
+            format!("无效 {}", invalid),
         ];
 
         // 成员列表：每个合集可见的成员（按合集内顺序）
@@ -879,11 +882,14 @@ impl App {
                 })
                 .collect();
             match self.sort {
-                1 => mods.sort_by(|&a, &b| {
+                // 主线默认排序就是按显示名（zh-CN collator）重排，不是加载顺序。
+                // zh-CN 把直双引号排在直单引号之后，Rust 字节序相反，统一折算一下。
+                0 | 1 => mods.sort_by(|&a, &b| {
                     self.mods[a]
                         .title
                         .to_lowercase()
-                        .cmp(&self.mods[b].title.to_lowercase())
+                        .replace('"', "'")
+                        .cmp(&self.mods[b].title.to_lowercase().replace('"', "'"))
                 }),
                 2 => mods.sort_by(|&a, &b| self.mods[b].size.cmp(&self.mods[a].size)),
                 3 => mods.sort_by(|&a, &b| {
@@ -895,7 +901,7 @@ impl App {
                 _ => {}
             }
             let mut gs = visible_groups.clone();
-            if self.sort == 1 {
+            if self.sort == 0 || self.sort == 1 {
                 gs.sort_by(|a, b| {
                     self.groups[a.0]
                         .name
@@ -4835,6 +4841,7 @@ impl App {
                         file_url: None,
                         preview_url: None,
                         valid: true,
+                        qc_invalid: false,
                         versions: 1,
                         group_id: None,
                         sha1: None,
@@ -5637,7 +5644,7 @@ fn init() -> App {
         shown: Vec::new(),
         groups,
         expanded_groups: Vec::new(),
-        counts: [0; 4],
+        counts: [0; 5],
         filter_labels: Vec::new(),
         query: rune::TextEdit::new(""),
         filter: 0,

@@ -96,6 +96,8 @@ pub struct ModItem {
     pub modified_at: Option<u64>,
     /// VPK 能否解析（解析失败的会在列表打「无法解析」）
     pub valid: bool,
+    /// meta.json 的 qc.verdict == "invalid"（主线列表的「无效」红标与筛选）
+    pub qc_invalid: bool,
     /// 同名版本数（>1 显示「多版本」）
     pub versions: u32,
     /// 所属合集 id（扫描缓存里的旧字段）
@@ -356,6 +358,55 @@ pub fn set_custom_title(
 
 /// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
 /// 封面在 `<库>/<工坊 id>/<封面文件>`。
+/// 从每个 MOD 目录下的 meta.json 读质检结论（对应主线 `isQcInvalid` + 基线校验）
+/// 主线 qc::VERSION = 39，且要求 qcSize / qcMtime 与 vpk 文件一致，否则当没质检过。
+const QC_VERSION: u64 = 39;
+
+fn meta_qc_invalid(lib_root: &Path, wid: &str, key: &str) -> bool {
+    let stem = Path::new(key).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut dirs: Vec<&str> = Vec::new();
+    if !wid.is_empty() {
+        dirs.push(wid);
+    }
+    if !stem.is_empty() && !dirs.contains(&stem) {
+        dirs.push(stem);
+    }
+    let (vpk_size, vpk_mtime) = std::fs::metadata(lib_root.join(key))
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0));
+    for d in dirs {
+        let Ok(text) = std::fs::read_to_string(lib_root.join(d).join("meta.json")) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
+        else {
+            return false;
+        };
+        let Some(q) = v.get("qc") else {
+            return false;
+        };
+        if q.get("version").and_then(|x| x.as_u64()) != Some(QC_VERSION) {
+            return false;
+        }
+        if v.get("qcSize").and_then(|x| x.as_u64()) != Some(vpk_size)
+            || v.get("qcMtime").and_then(|x| x.as_u64()) != Some(vpk_mtime)
+        {
+            return false;
+        }
+        return q.get("verdict").and_then(|x| x.as_str()) == Some("invalid");
+    }
+    false
+}
+
 pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
     let dir = lib_root.join(".saferoom");
     let mut cache: ScanCache = read_json(dir.join("scan-cache.json"));
@@ -437,6 +488,7 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
         if is_enabled {
             enabled.insert(key.clone());
         }
+        let qc_invalid = meta_qc_invalid(lib_root, &wid, &key);
         mods.push(ModItem {
             key,
             title,
@@ -455,6 +507,7 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             workshop_updated: e.workshop_updated,
             modified_at: e.modified_at.or(Some(rec_mtime)),
             valid: e.valid.unwrap_or(true),
+            qc_invalid,
             versions: e.versions.unwrap_or(1),
             group_id: e.group_id.clone(),
             sha1: e.sha1.clone(),

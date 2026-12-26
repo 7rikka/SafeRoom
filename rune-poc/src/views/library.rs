@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use rune::{
     Color, El, GrowthSpec, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, hex, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
@@ -71,37 +71,52 @@ fn est_text_w(label: &str) -> f32 {
         .sum()
 }
 
-/// 原版 `.tag` 内容标签胶囊（固定宽度 + 省略号）
-fn tag_pill(label: &str, w: f32) -> El {
+/// 原版 `.tag` 内容标签胶囊（固定宽度 + 省略号）；`danger` 是质检「无效」红标
+fn tag_pill(label: &str, w: f32, danger: bool) -> El {
     let w = w.max(16.0);
     row()
-        .h(17.0)
+        .h(16.4)
         .w(w)
         .px(6.0)
         .center_y()
         .radius(4.0)
-        .fill(crate::theme::tok::text().alpha(0.045))
-        .border(1.0, border_c())
+        .fill(if danger {
+            crate::theme::tok::danger_soft()
+        } else {
+            crate::theme::tok::fill()
+        })
+        .border(1.0, if danger {
+            crate::theme::tok::danger_line()
+        } else {
+            border_c()
+        })
         .child(
             text(label.to_owned())
                 .w((w - 12.0).max(4.0))
-                .font(TextStyle::new(10.0, 400.0))
-                .color(text2_c())
+                .font(TextStyle::new(10.0, if danger { 600.0 } else { 400.0 }))
+                .color(if danger {
+                    crate::theme::tok::danger_text()
+                } else {
+                    text2_c()
+                })
                 .truncate(),
         )
 }
 
-/// 标签列的内容：前 2 个标签 + `+N`，放不下时按比例压缩（对应原版 flex 收缩），空时显示 `—`
-fn tag_cells(tags: &[String]) -> Vec<El> {
+/// 标签列的内容：质检「无效」红标 + 前 2 个标签 + `+N`，放不下时按比例压缩，空时显示 `—`
+fn tag_cells(tags: &[String], invalid: bool) -> Vec<El> {
     let total = tags.len();
     let show = total.min(2);
-    if show == 0 {
+    if show == 0 && !invalid {
         return vec![text("—".to_owned())
             .font(TextStyle::new(11.0, 400.0))
             .color(faint_c())];
     }
     let more = total > 2;
-    let gaps = if show > 1 { 4.0 } else { 0.0 } + if more { 4.0 } else { 0.0 };
+    let danger_w = if invalid { 34.0 } else { 0.0 };
+    let gaps = if show > 1 { 4.0 } else { 0.0 }
+        + if more { 4.0 } else { 0.0 }
+        + if invalid && (show > 0 || more) { 4.0 } else { 0.0 };
     let more_label = if more {
         Some(format!("+{}", total - 2))
     } else {
@@ -111,16 +126,19 @@ fn tag_cells(tags: &[String]) -> Vec<El> {
         .as_ref()
         .map(|l| est_text_w(l) + 12.0)
         .unwrap_or(0.0);
-    let avail = (COL_TAGS - gaps - more_w).max(24.0);
+    let avail = (COL_TAGS - gaps - more_w - danger_w).max(24.0);
     let natural: Vec<f32> = tags.iter().take(show).map(|t| est_text_w(t) + 12.0).collect();
     let sum: f32 = natural.iter().sum();
     let scale = if sum > avail { avail / sum } else { 1.0 };
     let mut out: Vec<El> = Vec::new();
+    if invalid {
+        out.push(tag_pill("无效", 33.6, true));
+    }
     for (i, t) in tags.iter().take(show).enumerate() {
-        out.push(tag_pill(t, natural[i] * scale));
+        out.push(tag_pill(t, natural[i] * scale, false));
     }
     if let Some(l) = more_label {
-        out.push(tag_pill(&l, more_w));
+        out.push(tag_pill(&l, more_w, false));
     }
     out
 }
@@ -348,7 +366,7 @@ fn head(s: &App, k: &Kit) -> El {
                         .gap(9.0)
                         .child(
                             text(lib_name)
-                                .font(TextStyle::new(21.0, 650.0).tracking(0.4))
+                                .font(TextStyle::new(22.0, 700.0).tracking(-0.2))
                                 .color(c.text_base),
                         )
                         .children(if lib.is_some() {
@@ -357,12 +375,20 @@ fn head(s: &App, k: &Kit) -> El {
                                     .px(7.0)
                                     .py(2.0)
                                     .radius(5.0)
-                                    .fill(crate::theme::tok::text().alpha(0.045))
+                                    .fill(if is_game {
+                                        crate::theme::tok::accent_soft()
+                                    } else {
+                                        accent().alpha(0.06)
+                                    })
                                     .border(1.0, c.border_base)
                                     .child(
                                         text(if is_game { "游戏库" } else { "自建库" })
                                             .font(TextStyle::new(10.0, 600.0).tracking(0.6))
-                                            .color(c.text_muted),
+                                            .color(if is_game {
+                                                accent_text_c()
+                                            } else {
+                                                c.text_muted
+                                            }),
                                     ),
                             )
                         } else {
@@ -471,9 +497,9 @@ fn tool_button(
     let mut b = row()
         .h(28.0)
         .px(10.0)
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
-        .radius(8.0)
+        .radius(11.0)
         .fill(fill)
         .border(1.0, border)
         .label(label.to_owned())
@@ -533,6 +559,78 @@ fn tag_button(k: &Kit, s: &App) -> El {
     b
 }
 
+/// 对齐主线 `.segmented`：各项按文字宽度自适应（rune-kit 的 SegmentedControl 只能等宽，
+/// 会把第一行挤到「检查更新」就换行，主线能一直排到「质检」）
+fn filter_seg(s: &App, k: &Kit) -> El {
+    let c = &k.c;
+    let seg_width = |label: &str| -> f32 {
+        let (name, count) = label.rsplit_once(' ').unwrap_or((label, ""));
+        let name_w: f32 = name
+            .chars()
+            .map(|ch| if ch.is_ascii() { 6.8 } else { 12.0 })
+            .sum();
+        let count_w: f32 = count
+            .chars()
+            .map(|ch| if ch.is_ascii() { 5.8 } else { 10.5 })
+            .sum();
+        name_w + if count.is_empty() { 0.0 } else { 5.0 + count_w } + 18.0
+    };
+    let mut out = row()
+        .key("filter")
+        .h(31.6)
+        .px(3.0)
+        .gap(2.0)
+        .center_y()
+        .radius(11.0)
+        .fill(accent().alpha(0.06))
+        .border(1.0, border_c());
+    for (i, label) in s.filter_labels.iter().enumerate() {
+        let active = s.filter == i;
+        let (name, count) = label.rsplit_once(' ').unwrap_or((label.as_str(), ""));
+        let mut b = row()
+            .w(seg_width(label))
+            .h(24.0)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .radius(8.0)
+            .label(label.clone())
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.filter = i;
+                s.recompute();
+            });
+        if active {
+            b = b
+                .fill(crate::theme::tok::panel3())
+                .box_shadow(rune::Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: crate::theme::tok::shadow().alpha(0.08),
+                    inset: false,
+                });
+        } else {
+            b = b.hover_fill(crate::theme::tok::text().alpha(0.05));
+        }
+        b = b.child(
+            text(name.to_owned())
+                .font(TextStyle::new(12.0, 400.0))
+                .color(c.text_base),
+        );
+        if !count.is_empty() {
+            b = b.child(
+                text(count.to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(accent_text_c()),
+            );
+        }
+        out = out.child(b);
+    }
+    out
+}
+
 fn toolbar(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let selected = s.picked.len();
@@ -542,7 +640,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
         let active = s.view == idx;
         let mut b = row()
             .size(28.0, 24.0)
-            .radius(6.0)
+            .radius(8.0)
             .center()
             .label(label.to_owned())
             .cursor(rune::Cursor::Pointer)
@@ -583,12 +681,14 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .gap(8.0)
         .center_y()
         .flex_wrap()
-        .mb(12.0)
+        .px(12.0)
+        .pt(10.0)
+        .pb(11.0)
         .child(
             TextInput::new(&s.query)
                 .placeholder("搜索名称 / 作者 / 标签…")
                 .leading_icon(&SEARCH)
-                .width(Some(320.0))
+                .width(Some(257.0))
                 .clear_button()
                 .on_edit(|s: &mut App| &mut s.query)
                 .on_change(|s: &mut App, _| s.recompute())
@@ -599,27 +699,18 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .build(k)
                 .key("search"),
         )
-        .child(
-            SegmentedControl::new(&s.filter_labels, Some(s.filter))
-                .on_pick(|s: &mut App, i, _| {
-                    s.filter = i;
-                    s.recompute();
-                })
-                .fit()
-                .build(k)
-                .key("filter"),
-        )
+        .child(filter_seg(s, k))
         .child(tag_button(k, s))
         .child(
             row()
                 .key("sort")
                 .h(34.0)
                 .w(118.0)
-                .px(10.0)
+                .px(12.0)
                 .gap(6.0)
                 .center_y()
                 .justify_between()
-                .radius(8.0)
+                .radius(11.0)
                 .fill(crate::theme::tok::panel())
                 .border(1.0, c.border_base)
                 .hover_border(c.border_strong)
@@ -658,7 +749,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 })
                 .child(
                     text(sort_cur.to_owned())
-                        .font(TextStyle::new(13.0, 400.0))
+                        .font(TextStyle::new(14.0, 400.0))
                         .color(text2_c()),
                 )
                 .child(icon(&ARROW_DOWN, 12.0).color(text2_c())),
@@ -758,12 +849,12 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .child(row().w(0.0).grow(1.0))
         .child(
             row()
-                .h(32.0)
+                .h(31.6)
                 .px(3.0)
                 .gap(2.0)
                 .center_y()
-                .radius(9.0)
-                .fill(crate::theme::tok::text().alpha(0.045))
+                .radius(11.0)
+                .fill(accent().alpha(0.06))
                 .border(1.0, border_c())
                 .child(view_btn(0, &GRID, "大图"))
                 .child(view_btn(2, &GALLERY, "缩略图"))
@@ -1022,7 +1113,7 @@ fn list_row(s: &App, idx: usize) -> El {
         );
     }
 
-    let tags = tag_cells(&m.content_tags);
+    let tags = tag_cells(&m.content_tags, m.qc_invalid);
 
     let mut row_el = row()
         .key(format!("row-{}", m.key))
@@ -1034,7 +1125,7 @@ fn list_row(s: &App, idx: usize) -> El {
         .fill(if picked {
             crate::theme::tok::accent_soft()
         } else {
-            Color::WHITE
+            crate::theme::tok::panel()
         })
         .hover_fill(if picked {
             crate::theme::tok::accent_soft()
@@ -1354,7 +1445,7 @@ fn group_row(s: &App, gi: usize) -> El {
             }
         }
     }
-    let tags = tag_cells(&union);
+    let tags = tag_cells(&union, false);
 
     let (state_text, state_color) = if n == 0 {
         ("空合集", faint_c())
@@ -1534,7 +1625,7 @@ fn list_head(s: &App, k: &Kit) -> El {
     let hdr = |label: &str| -> El {
         text(label.to_owned())
             .font(TextStyle::new(10.5, 500.0).tracking(0.6))
-            .color(faint_c())
+            .color(text2_c())
     };
     let rank_w = if s.order_editing { COL_RANK_EDIT } else { COL_RANK };
     row()
@@ -1617,10 +1708,7 @@ fn content(s: &App, k: &Kit) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .fill(crate::theme::tok::panel())
-            .border(1.0, border_c())
-            .radius(11.0)
-            .clip_rounded(11.0)
+            .fill(crate::theme::tok::glass_strong())
             .child(list_head(s, k))
             .child(
                 col()
@@ -1724,9 +1812,10 @@ pub fn library_view(s: &App, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
-            .px(26.0)
+            .pl(24.0)
+            .pr(12.0)
             .pt(22.0)
-            .pb(26.0)
+            .pb(18.0)
             .child(head(s, k))
             .child(no_library_empty(s, k));
     }
@@ -1737,22 +1826,37 @@ pub fn library_view(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
-        .px(26.0)
+        .pl(24.0)
+        .pr(12.0)
         .pt(22.0)
-        .pb(26.0)
+        .pb(18.0)
         .child(head(s, k))
-        .child(toolbar(s, k))
-        .children(if s.order_editing {
-            Some(sub_bar(k))
-        } else {
-            None
-        })
+        // 主线雾璃皮肤把 .toolbar 与 .list-area 拼成一张玻璃卡：
+        // 上圆角归工具栏、下圆角归列表区，中间不留缝、不叠第二道边框。
         .child(
-            row()
-                .key("body")
+            col()
+                .key("lib-card")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
+                .radius(18.0)
+                .clip_rounded(18.0)
+                .fill(crate::theme::tok::panel())
+                .border(1.0, border_c())
+                .box_shadow(rune::Shadow {
+                    x: 0.0,
+                    y: 18.0,
+                    blur: 44.0,
+                    spread: 0.0,
+                    color: crate::theme::tok::accent_deep().alpha(0.15),
+                    inset: false,
+                })
+                .child(toolbar(s, k))
+                .children(if s.order_editing {
+                    Some(sub_bar(k))
+                } else {
+                    None
+                })
                 .child(content(s, k)),
         )
 }
