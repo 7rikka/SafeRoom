@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ mod vpk;
 mod vtf;
 
 use audit::{JobKind, JobOutcome};
-use data::{CoverFitCfg, load_settings, ModItem, SettingsFile, Store};
+use data::{AccentCustomCfg, CoverFitCfg, load_settings, ModItem, SettingsFile, Store};
 use icons::{
     BRAND, LAYERS, MOON, NAV_ITEMS, PLUS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
@@ -89,6 +89,8 @@ struct ConfirmBox {
 
 enum ConfirmAction {
     DeleteMods { files: Vec<String>, permanent: bool },
+    RemoveLibrary(String),
+    FactoryReset,
     DisbandGroup { id: String },
     ClearDownloads,
     CancelAllDownloads,
@@ -201,7 +203,20 @@ struct UpdateDialog {
 
 /// 配置备份对话框状态（导出 / 导入）
 struct BundleDialog {
+    /// 0 = 导出配置，1 = 导入配置
+    mode: u8,
     error: Option<String>,
+    /// 导出页签勾选的文件名
+    picked_export: Vec<String>,
+    /// 导入页签：选中的 zip 路径与里面认得的条目
+    zip_path: Option<PathBuf>,
+    zip_entries: Vec<(String, &'static str, &'static str, u64)>,
+    zip_others: Vec<String>,
+    picked_import: Vec<String>,
+    /// 「选择 zip…」展开的已有备份列表
+    show_pick: bool,
+    exported: Option<(String, usize, u64)>,
+    imported: Option<(usize, usize)>,
 }
 
 /// 「迁移 MOD 库」对话框状态
@@ -426,9 +441,25 @@ struct App {
     xh_bg: usize,
     // ---- 设置页 ----
     set_sec: usize,
+    /// 目录点击跳转目标：滚动到位前只亮它
+    set_jump: Option<usize>,
     set_dark: bool,
     set_skin: usize,
     set_accent: usize,
+    set_accent_custom: [Color; 2],
+    /// 自定义配色正在挑哪一槽（0 主色 / 1 副色；None 不显示色板）
+    set_accent_pick: Option<u8>,
+    set_mode_unlock: bool,
+    set_proxy_tab_http: bool,
+    /// 代理密码是否明文显示
+    set_show_proxy_pass: bool,
+    /// 设置页各卡片上次布局的 y 坐标（scrollspy 用）
+    set_sec_ys: [f32; 18],
+    set_sec_stack_y: f32,
+    /// 设置页滚动容器的当前滚动偏移（scrollspy 用）
+    set_scroll_off: f32,
+    /// 更新地址输入框是否处于编辑态（聚焦过才启用保存）
+    set_url_edited: bool,
     set_font_scale: usize,
     set_motion: usize,
     set_motion_ms: u32,
@@ -468,8 +499,16 @@ struct App {
     key_verifying: bool,
     key_result: Option<diag::ProbeResult>,
     key_slot: Arc<Mutex<Option<diag::ProbeResult>>>,
+    saving_proxy: bool,
+    saving_proxy_auth: bool,
+    saving_accel: bool,
+    saving_ipopt: bool,
+    saving_deeplink: bool,
+    detecting_game: bool,
+    saving_gamedir: bool,
     net_busy: bool,
     net_report: Option<diag::NetReport>,
+    net_error: Option<String>,
     net_slot: Arc<Mutex<Option<diag::NetReport>>>,
     app_update_busy: bool,
     /// 本次检查是不是启动时的静默自动检查（不弹提示）
@@ -480,15 +519,53 @@ struct App {
     cdn_cache: cdn::CdnCache,
     cdn_error: Option<String>,
     cdn_slot: Arc<Mutex<Option<Result<Vec<cdn::CdnNode>, String>>>>,
+    cdn_cancel: Arc<AtomicBool>,
+    cdn_progress: Arc<Mutex<cdn::CdnProgress>>,
+    cdn_cancelling: bool,
+    cdn_message: String,
     meta_busy: bool,
     meta_report: Option<Result<meta::MetaReport, String>>,
     meta_slot: Arc<Mutex<Option<Result<meta::MetaReport, String>>>>,
     /// `saferoom://` 协议状态：(已注册, 是否指向当前 exe, 命令行)
     deeplink_status: (bool, bool, Option<String>),
+    // ---- Steam 浏览加速运行态（Rune 原型里由开关模拟） ----
+    accel_running: bool,
+    accel_port: u16,
+    accel_error: Option<String>,
+    accel_domains_open: bool,
+    accel_requests: u64,
+    accel_failures: u64,
+    accel_fingerprint: Option<String>,
+    /// 当前网络的计费状态（「节流模式」说明里显示）
+    net_cost: netstat::NetCost,
+    // ---- 启动参数编辑 / 快捷键录制 / 库内联重命名 / 初始化 ----
+    args_dirty: bool,
+    args_save_at: Option<Instant>,
+    args_saving: bool,
+    launching: bool,
+    syncing_steam: bool,
+    recording_shortcut: bool,
+    record_hint: String,
+    lib_rename_id: Option<String>,
+    lib_rename_input: rune::TextEdit,
+    reset_busy: bool,
+    /// 是否显示「发现新版本」弹窗
+    update_info_open: bool,
     /// 流量快照（设置页展示用，poll 里刷新）
     net_snapshot: Option<netstat::Snapshot>,
     /// 最近一次全库校验的摘要：(检查数, 异常数, 耗时 ms)
     last_verify: Option<(usize, usize, u64)>,
+    /// 上次校验是不是中途被「停止」取消的
+    last_verify_canceled: bool,
+    /// 校验进度（后台线程写）
+    audit_progress: Arc<Mutex<audit::AuditProgress>>,
+    audit_cancel: Arc<AtomicBool>,
+    /// 点过「停止」、当前这条还在跑完
+    verify_cancelling: bool,
+    /// 「校验全部 MOD」勾选的 5 个步骤（查工坊数据/比对版本/同步封面/包内路径与质检/sha1）
+    verify_steps: [bool; 5],
+    /// 是否打开「校验整个库」的步骤勾选弹窗
+    dlg_verify_steps: bool,
     dlg_bundle: Option<BundleDialog>,
     dlg_migrate: Option<MigrateBox>,
     dlg_browse: Option<BrowseBox>,
@@ -609,7 +686,12 @@ impl App {
         Appearance {
             dark: self.set_dark,
             skin: if self.set_skin == 1 { Skin::Wuli } else { Skin::Liubai },
-            accent: Accent::ALL[self.set_accent.min(Accent::ALL.len() - 1)],
+            accent: if self.set_accent >= Accent::ALL.len() {
+                Accent::Custom
+            } else {
+                Accent::ALL[self.set_accent]
+            },
+            accent_custom: self.set_accent_custom,
             font_scale: self.set_font_scale.min(theme::FONT_ZOOMS.len() - 1),
             motion: MotionEffect::ALL[self.set_motion.min(MotionEffect::ALL.len() - 1)],
             motion_ms: self.set_motion_ms.clamp(100, 600),
@@ -642,6 +724,11 @@ impl App {
         self.settings.theme = Some(if app.dark { "dark" } else { "light" }.to_owned());
         self.settings.skin = Some(app.skin.key().to_owned());
         self.settings.accent = Some(app.accent.key().to_owned());
+        let (ca, cb) = app.accent_custom_hex();
+        self.settings.accent_custom = Some(AccentCustomCfg {
+            a: Some(ca),
+            b: Some(cb),
+        });
         self.settings.font_scale = Some(["sm", "md", "lg", "xl"][app.font_scale.min(3)].to_owned());
         self.settings.view_mode = Some(theme::VIEW_MODE_KEYS[app.view_mode.min(2)].to_owned());
         self.settings.page_motion = Some(app.motion.key().to_owned());
@@ -1318,10 +1405,21 @@ impl App {
             focus: None,
         });
         self.audit_running = true;
+        self.verify_cancelling = false;
+        self.audit_cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = self.audit_progress.lock() {
+            *g = audit::AuditProgress {
+                total: n,
+                running: true,
+                ..audit::AuditProgress::default()
+            };
+        }
         let root = self.active_lib_root();
         let slot = self.audit_slot.clone();
+        let cancel = self.audit_cancel.clone();
+        let progress = self.audit_progress.clone();
         std::thread::spawn(move || {
-            let out = audit::run(&root, kind, &items);
+            let out = audit::run_with(&root, kind, &items, &cancel, &progress);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(out);
             }
@@ -2743,6 +2841,7 @@ impl App {
             return;
         }
         self.net_busy = true;
+        self.net_error = None;
         let slot = self.net_slot.clone();
         let settings = self.settings.clone();
         std::thread::spawn(move || {
@@ -2783,15 +2882,472 @@ impl App {
             return;
         }
         self.cdn_busy = true;
+        self.cdn_cancelling = false;
         self.cdn_error = None;
+        self.cdn_message = "正在通过 DoH 查询候选节点…".to_owned();
+        self.cdn_cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut g) = self.cdn_progress.lock() {
+            *g = cdn::CdnProgress {
+                phase: "正在通过 DoH 查询候选节点…".to_owned(),
+                percent: 2.0,
+                done: 0,
+                total: 0,
+            };
+        }
         let slot = self.cdn_slot.clone();
         let settings = self.settings.clone();
+        let cancel = self.cdn_cancel.clone();
+        let progress = self.cdn_progress.clone();
         std::thread::spawn(move || {
-            let r = cdn::measure(&settings);
+            let r = cdn::measure_with(&settings, &cancel, &progress);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(r);
             }
         });
+    }
+
+
+    /// 停止校验：置取消标志，后台线程当前这条跑完就停。
+    fn cancel_audit(&mut self) {
+        if !self.audit_running || self.verify_cancelling {
+            return;
+        }
+        self.verify_cancelling = true;
+        self.audit_cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// 停止 CDN 测速：置取消标志，正在跑的 TCP 握手超时后结束。
+    fn cancel_cdn_measure(&mut self) {
+        if !self.cdn_busy || self.cdn_cancelling {
+            return;
+        }
+        self.cdn_cancelling = true;
+        self.cdn_cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn open_verify_steps_dialog(&mut self) {
+        if self.audit_running {
+            return;
+        }
+        self.dlg_verify_steps = true;
+    }
+
+    fn close_verify_steps_dialog(&mut self) {
+        self.dlg_verify_steps = false;
+    }
+
+    fn toggle_verify_step(&mut self, i: usize) {
+        if i >= 5 {
+            return;
+        }
+        // 依赖项：比对版本需要先勾「查工坊数据」
+        if i == 1 && !self.verify_steps[0] {
+            return;
+        }
+        self.verify_steps[i] = !self.verify_steps[i];
+        if !self.verify_steps[0] {
+            self.verify_steps[1] = false;
+        }
+        let keys = ["workshop", "version", "cover", "paths", "sha1"];
+        let picked: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.verify_steps[*idx])
+            .map(|(_, k)| (*k).to_owned())
+            .collect();
+        self.settings.verify_steps = Some(picked);
+    }
+
+    fn select_all_verify_steps(&mut self) {
+        self.verify_steps = [true; 5];
+        self.settings.verify_steps = Some(
+            ["workshop", "version", "cover", "paths", "sha1"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+        );
+    }
+
+    /// 「开始校验」：关掉步骤弹窗并按当前勾选跑校验（只勾本地步骤时也走同一条校验路径）。
+    fn start_verify_from_dialog(&mut self) {
+        if self.verify_steps.iter().all(|v| !*v) {
+            self.toast_err("至少勾选一项要做的校验步骤");
+            return;
+        }
+        self.dlg_verify_steps = false;
+        self.start_audit(JobKind::Verify);
+    }
+
+    /// 从应用里移除库记录：只删列表项，磁盘文件原样保留。
+    fn ask_remove_library(&mut self, id: &str) {
+        let Some(lib) = self.settings.libraries.iter().find(|l| l.id == id) else {
+            return;
+        };
+        if lib.kind == "game" {
+            return;
+        }
+        self.confirm = Some(ConfirmBox {
+            title: "从应用里移除这个库？".to_owned(),
+            message: format!("{}\n{}", lib.name, lib.path),
+            detail: "只删掉应用内的库记录，磁盘上已下载的 MOD 一个都不会删。之后把这个目录重新添加回来，就能继续用。".to_owned(),
+            confirm_text: "移除".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: true,
+            action: ConfirmAction::RemoveLibrary(id.to_owned()),
+        });
+    }
+
+    fn remove_library(&mut self, id: &str) {
+        let Some(pos) = self.settings.libraries.iter().position(|l| l.id == id) else {
+            return;
+        };
+        if self.settings.libraries[pos].kind == "game" {
+            return;
+        }
+        let name = self.settings.libraries[pos].name.clone();
+        self.settings.libraries.remove(pos);
+        if self.settings.active_library_id.as_deref() == Some(id) {
+            let next = self
+                .settings
+                .mod_libraries()
+                .first()
+                .map(|l| l.id.clone());
+            self.settings.active_library_id = next.clone();
+            if let Some(obj) = self.settings_raw.as_object_mut() {
+                match next {
+                    Some(v) => {
+                        obj.insert("activeLibraryId".to_owned(), serde_json::json!(v));
+                    }
+                    None => {
+                        obj.remove("activeLibraryId");
+                    }
+                }
+            }
+            self.reload_library();
+        }
+        self.sync_libraries_raw();
+        self.toast(format!("已从应用里移除库「{name}」，磁盘上的 MOD 原样保留"));
+    }
+
+    fn start_lib_rename(&mut self, id: &str) {
+        let name = self
+            .settings
+            .libraries
+            .iter()
+            .find(|l| l.id == id)
+            .map(|l| l.name.clone())
+            .unwrap_or_default();
+        self.lib_rename_id = Some(id.to_owned());
+        self.lib_rename_input = rune::TextEdit::new(&name);
+    }
+
+    fn cancel_lib_rename(&mut self) {
+        self.lib_rename_id = None;
+        self.lib_rename_input = rune::TextEdit::new("");
+    }
+
+    /// 回车 / 失焦提交：名字为空或没变都当取消。
+    fn commit_lib_rename(&mut self) {
+        let Some(id) = self.lib_rename_id.take() else {
+            return;
+        };
+        let next = self.lib_rename_input.text.trim().to_owned();
+        self.lib_rename_input = rune::TextEdit::new("");
+        let Some(lib) = self.settings.libraries.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        if next.is_empty() || next == lib.name {
+            return;
+        }
+        lib.name = next.clone();
+        self.sync_libraries_raw();
+        self.toast(format!("已重命名为「{next}」"));
+    }
+
+    /// 初始化：删掉配置目录里本程序的几份 JSON 并把内存恢复默认（原型不重启进程）。
+    fn factory_reset(&mut self) {
+        if self.reset_busy {
+            return;
+        }
+        self.reset_busy = true;
+        let dir = data::config_dir();
+        let mut failed: Vec<String> = Vec::new();
+        for (name, _, _) in bundle::ENTRIES {
+            let path = dir.join(name);
+            if path.exists() {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    failed.push(format!("{name}：{e}"));
+                }
+            }
+        }
+        if !failed.is_empty() {
+            self.reset_busy = false;
+            self.toast_err(format!("初始化失败：{}", failed.join("；")));
+            return;
+        }
+        self.dlq = dlq::Queue::new();
+        self.settings = SettingsFile::default();
+        self.settings_raw = serde_json::json!({});
+        self.settings_snapshot = serde_json::to_value(&self.settings)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        self.mods.clear();
+        self.enabled.clear();
+        self.groups.clear();
+        self.picked.clear();
+        self.recompute();
+        self.set_dark = false;
+        self.set_skin = 0;
+        self.set_accent = 0;
+        self.set_accent_custom = Accent::default_custom();
+        self.set_accent_pick = None;
+        self.set_show_proxy_pass = false;
+        self.set_font_scale = 1;
+        self.set_motion = 2;
+        self.set_motion_ms = 260;
+        self.set_ease = 0;
+        self.set_view_mode = 0;
+        self.set_fit = [0, 1, 0, 0];
+        self.set_accel = false;
+        self.set_ipopt = false;
+        self.set_key_input = rune::TextEdit::new("");
+        self.set_proxy_input = rune::TextEdit::new("");
+        self.set_proxy_user = rune::TextEdit::new("");
+        self.set_proxy_pass = rune::TextEdit::new("");
+        self.set_update_url = rune::TextEdit::new("");
+        self.set_gamedir_input = rune::TextEdit::new("");
+        self.set_args_input = rune::TextEdit::new("");
+        self.set_cdn_ip = rune::TextEdit::new("");
+        self.set_proxy_tab_http = false;
+        self.set_mode_unlock = false;
+        let fresh = self.appearance_now();
+        self.applied = fresh;
+        self.kit = build_kit(&fresh);
+        self.reset_busy = false;
+        self.toast("已初始化：配置已清空（Rune 原型未重启进程，重新打开即第一次打开的样子）");
+    }
+
+    /// 折叠启动参数里的空白（不纠正拼写；引号里的空格保留），对齐主线 normalize_launch_options。
+    fn normalize_args(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut last_space = false;
+        let mut quote: Option<char> = None;
+        for ch in raw.chars() {
+            match quote {
+                Some(q) => {
+                    out.push(ch);
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                        out.push(ch);
+                        last_space = false;
+                    } else if ch.is_whitespace() {
+                        if !last_space && !out.is_empty() {
+                            out.push(' ');
+                            last_space = true;
+                        }
+                    } else {
+                        out.push(ch);
+                        last_space = false;
+                    }
+                }
+            }
+        }
+        out.trim_end().to_owned()
+    }
+
+    /// 防抖落盘：把启动参数折叠空白后写进 settings.launch_options。
+    fn save_args_now(&mut self) {
+        if !self.args_dirty {
+            return;
+        }
+        self.args_dirty = false;
+        self.args_save_at = None;
+        self.args_saving = true;
+        let raw = self.set_args_input.text.clone();
+        let cleaned = Self::normalize_args(&raw);
+        self.settings.launch_options = Some(cleaned.clone());
+        if cleaned != raw {
+            self.set_args_input = rune::TextEdit::new(&cleaned);
+        }
+        self.args_saving = false;
+        if !self.sync_settings() {
+            // 即使与快照相同也算保存完成
+        }
+    }
+
+    /// 带参数直接启动 left4dead2.exe；没有参数且走不通时回退 Steam 协议。
+    /// 返回 `(via, args_count)`，via = "exe" | "steam"。
+    fn launch_game_with(&mut self, raw: &str) -> Result<(&'static str, usize), String> {
+        let args = crate::views::settings::split_args(raw);
+        let with_args = !args.is_empty();
+        let dir = self.settings.game_dir();
+        let Some(dir) = dir else {
+            if with_args {
+                return Err("还没设置游戏目录，没法带参数启动".to_owned());
+            }
+            self.open_steam_game_url()?;
+            return Ok(("steam", 0));
+        };
+        let exe = Path::new(&dir).join("left4dead2.exe");
+        if !exe.is_file() {
+            if with_args {
+                return Err(format!(
+                    "{} 下没找到 left4dead2.exe，请先在「游戏目录」里重新检测",
+                    dir
+                ));
+            }
+            self.open_steam_game_url()?;
+            return Ok(("steam", 0));
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args)
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("启动 left4dead2.exe 失败：{e}"))?;
+        Ok(("exe", args.len()))
+    }
+
+    fn open_steam_game_url(&self) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", "steam://rungameid/550"])
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("打开 Steam 启动协议失败：{e}"))
+        }
+        #[cfg(not(windows))]
+        {
+            Err("只有 Windows 支持 Steam 启动协议".to_owned())
+        }
+    }
+
+    /// 跳到 Windows「设置 → 系统 → 开发者选项」。
+    fn open_dev_mode(&mut self) {
+        #[cfg(windows)]
+        {
+            if let Err(e) = std::process::Command::new("cmd")
+                .args(["/C", "start", "", "ms-settings:developers"])
+                .spawn()
+            {
+                self.toast_err(format!("打开开发者模式设置失败：{e}"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.toast_err("只有 Windows 需要「开发者模式」");
+        }
+    }
+
+    /// 保存手动指定的 CDN 节点：非法 / 内网 / 回环地址自动清空并回到自动选优。
+    /// 空串 = 取消手动指定（不弹提示，与主线 onCustomIpCommit 一致）。
+    fn save_cdn_ip(&mut self) {
+        let v = self.set_cdn_ip.text.trim().to_owned();
+        if v.is_empty() {
+            if self.settings.download_cdn_ip.is_some() {
+                self.settings.download_cdn_ip = None;
+            }
+            return;
+        }
+        if let Some(addr) = Self::normalize_cdn_ip(&v) {
+            self.settings.download_cdn_ip = Some(addr.clone());
+            self.set_cdn_ip = rune::TextEdit::new(&addr);
+            self.toast(format!("已固定使用节点 {addr}"));
+        } else {
+            self.set_cdn_ip = rune::TextEdit::new("");
+            self.settings.download_cdn_ip = None;
+            self.toast_err("节点地址无效（或为内网 / 回环地址），已清空并回到自动选优");
+        }
+    }
+
+    /// 快捷键录制：把一次按键事件转成 `Ctrl+Alt+F12` 这样的组合串。
+    fn record_shortcut_event(&mut self, ev: &rune::KeyEvent) -> bool {
+        use rune::Key;
+        if !self.recording_shortcut {
+            return false;
+        }
+        if matches!(ev.key, Key::Escape) {
+            self.recording_shortcut = false;
+            self.record_hint.clear();
+            return true;
+        }
+        let mut mods: Vec<&'static str> = Vec::new();
+        if ev.mods.ctrl || ev.mods.cmd {
+            mods.push("Ctrl");
+        }
+        if ev.mods.alt {
+            mods.push("Alt");
+        }
+        if ev.mods.shift {
+            mods.push("Shift");
+        }
+        if ev.mods.logo && !(ev.mods.ctrl || ev.mods.cmd) {
+            mods.push("Win");
+        }
+        if matches!(ev.key, Key::Modifier { .. }) {
+            if mods.is_empty() {
+                self.record_hint = "至少要带 Ctrl / Alt / Shift 里的一个".to_owned();
+            } else {
+                self.record_hint = format!("{}…", mods.join("+"));
+            }
+            return true;
+        }
+        if mods.is_empty() {
+            self.record_hint = "至少要带 Ctrl / Alt / Shift 里的一个".to_owned();
+            return true;
+        }
+        let key = match &ev.key {
+            Key::Function(n) => format!("F{}", n),
+            Key::Text(t) => {
+                let mut cs = t.chars();
+                let first = cs.next();
+                if let Some(c) = first {
+                    if cs.next().is_none() && c.is_ascii_alphabetic() {
+                        c.to_ascii_uppercase().to_string()
+                    } else {
+                        t.clone()
+                    }
+                } else {
+                    String::new()
+                }
+            }
+            Key::Enter => "Enter".to_owned(),
+            Key::Tab => "Tab".to_owned(),
+            Key::Backspace => "Backspace".to_owned(),
+            Key::Delete => "Delete".to_owned(),
+            Key::Insert => "Insert".to_owned(),
+            Key::Home => "Home".to_owned(),
+            Key::End => "End".to_owned(),
+            Key::PageUp => "PageUp".to_owned(),
+            Key::PageDown => "PageDown".to_owned(),
+            Key::Up => "Up".to_owned(),
+            Key::Down => "Down".to_owned(),
+            Key::Left => "Left".to_owned(),
+            Key::Right => "Right".to_owned(),
+            other => format!("{other:?}"),
+        };
+        if key.is_empty() {
+            return true;
+        }
+        let combo = format!("{}+{}", mods.join("+"), key);
+        self.settings.debug_shortcut = Some(combo.clone());
+        self.recording_shortcut = false;
+        self.record_hint.clear();
+        self.toast(format!("快捷键已改为 {combo}"));
+        true
     }
 
     /// 「按最新标准重刷 meta.json」。
@@ -2824,6 +3380,357 @@ impl App {
         });
     }
 
+    /// 初始化确认框：说明会删哪些配置、哪些东西不动。
+    fn open_factory_reset_confirm(&mut self) {
+        if self.reset_busy {
+            return;
+        }
+        self.confirm = Some(ConfirmBox {
+            title: "初始化：删除全部配置并重启".to_owned(),
+            message: "会删掉这台机器上这个程序的全部配置：设置、MOD 库列表、下载队列与历史、工坊收藏、作者昵称缓存、优选节点、流量统计，以及界面记住的主题、皮肤、字号与强调色。\n\nMOD 文件、库目录、游戏目录都不动，但正在下载和排队的任务会中断并清空。".to_owned(),
+            detail: "删完立即重启，回到第一次打开的样子，且无法撤销。想留底请先点「导出配置」。".to_owned(),
+            confirm_text: "删除并重启".to_owned(),
+            cancel_text: "取消".to_owned(),
+            danger: true,
+            action: ConfirmAction::FactoryReset,
+        });
+    }
+
+    /// 校验代理地址：只支持 http / https，且必须带端口。
+    fn validate_proxy_target(raw: &str) -> Result<String, String> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Err("请填写 HTTP 代理地址".to_owned());
+        }
+        let rest = if let Some(r) = t.strip_prefix("http://") {
+            r
+        } else if let Some(r) = t.strip_prefix("https://") {
+            r
+        } else if t.contains("://") {
+            return Err("只支持 http / https 代理（如 127.0.0.1:7890）".to_owned());
+        } else {
+            t
+        };
+        let (host, port) = if let Some(after) = rest.strip_prefix('[') {
+            let Some(end) = after.find(']') else {
+                return Err("代理地址格式不对：IPv6 地址缺少右括号".to_owned());
+            };
+            let host = &after[..end];
+            let Some(port) = after[end + 1..].strip_prefix(':') else {
+                return Err("代理地址必须带端口（如 127.0.0.1:7890）".to_owned());
+            };
+            (host, port)
+        } else {
+            let Some((h, p)) = rest.rsplit_once(':') else {
+                return Err("代理地址必须带端口（如 127.0.0.1:7890）".to_owned());
+            };
+            if h.contains(':') {
+                return Err("IPv6 地址请用方括号包起来，如 [::1]:7890".to_owned());
+            }
+            (h, p)
+        };
+        if host.trim().is_empty() {
+            return Err("代理地址缺少主机名（如 127.0.0.1:7890）".to_owned());
+        }
+        let port_num: u32 = port
+            .parse()
+            .map_err(|_| "代理端口必须是 1~65535 的数字（如 127.0.0.1:7890）".to_owned())?;
+        if port_num == 0 || port_num > 65535 {
+            return Err("代理端口必须是 1~65535 的数字（如 127.0.0.1:7890）".to_owned());
+        }
+        Ok(t.to_owned())
+    }
+
+    /// 合法 CDN 节点地址（公网 IPv4）规整。
+    fn normalize_cdn_ip(raw: &str) -> Option<String> {
+        let v = raw.trim();
+        if v.is_empty() {
+            return None;
+        }
+        let parsed = v.parse::<std::net::Ipv4Addr>().ok()?;
+        cdn::usable(parsed).then(|| parsed.to_string())
+    }
+
+    /// 全局代理两档：无代理 / HTTP 代理（HTTP 需要已有地址才切模式）。
+    fn pick_proxy_mode(&mut self, http: bool) {
+        if http {
+            self.set_proxy_tab_http = true;
+            let has_proxy = self
+                .settings
+                .proxy
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if has_proxy && self.settings.proxy_mode.as_deref() != Some("http") {
+                self.settings.proxy_mode = Some("http".to_owned());
+                self.net_report = None;
+                self.start_netcheck();
+            }
+        } else {
+            self.set_proxy_tab_http = false;
+            if self.settings.proxy_mode.as_deref() == Some("http") {
+                self.settings.proxy_mode = Some("none".to_owned());
+                self.net_report = None;
+                self.start_netcheck();
+            }
+        }
+    }
+
+    /// 保存并启用 HTTP 代理；`target` 传空串 = 清除代理。
+    fn save_proxy(&mut self, target: Option<&str>) {
+        if self.saving_proxy {
+            return;
+        }
+        let raw = match target {
+            Some(v) => v.trim().to_owned(),
+            None => self.set_proxy_input.text.trim().to_owned(),
+        };
+        if raw.is_empty() && target.is_none() {
+            return;
+        }
+        self.saving_proxy = true;
+        self.net_report = None;
+        if raw.is_empty() {
+            self.settings.proxy = None;
+            self.settings.proxy_mode = Some("none".to_owned());
+            self.set_proxy_input = rune::TextEdit::new("");
+            self.set_proxy_tab_http = false;
+            self.saving_proxy = false;
+            self.toast("已清除 HTTP 代理");
+            self.start_netcheck();
+            return;
+        }
+        match Self::validate_proxy_target(&raw) {
+            Ok(addr) => {
+                self.settings.proxy = Some(addr);
+                self.settings.proxy_mode = Some("http".to_owned());
+                self.set_proxy_input = rune::TextEdit::new("");
+                self.set_proxy_tab_http = true;
+                self.saving_proxy = false;
+                self.toast("已保存并启用 HTTP 代理");
+                self.start_netcheck();
+            }
+            Err(e) => {
+                self.saving_proxy = false;
+                self.toast_err(e);
+            }
+        }
+    }
+
+    /// 保存代理认证：用户名留空 = 不需要认证。
+    fn save_proxy_auth(&mut self) {
+        if self.saving_proxy_auth {
+            return;
+        }
+        self.saving_proxy_auth = true;
+        let u = self.set_proxy_user.text.trim().to_owned();
+        let p = self.set_proxy_pass.text.clone();
+        self.settings.proxy_username = if u.is_empty() { None } else { Some(u) };
+        self.settings.proxy_password = if p.is_empty() { None } else { Some(p) };
+        self.set_proxy_pass = rune::TextEdit::new("");
+        self.set_show_proxy_pass = false;
+        self.saving_proxy_auth = false;
+        self.net_report = None;
+        self.toast("已保存代理认证");
+    }
+
+    /// 取消代理认证：清用户名与密码，代理地址不动。
+    fn clear_proxy_auth(&mut self) {
+        if self.saving_proxy_auth {
+            return;
+        }
+        self.settings.proxy_username = None;
+        self.settings.proxy_password = None;
+        self.set_proxy_user = rune::TextEdit::new("");
+        self.set_proxy_pass = rune::TextEdit::new("");
+        self.set_show_proxy_pass = false;
+        self.net_report = None;
+        self.toast("已取消代理认证");
+    }
+
+    /// Steam 浏览加速开关（启用时自动打开 IP 优选并拉一轮节点）。
+    fn pick_steam_accel(&mut self, enabled: bool) {
+        if self.saving_accel || self.set_accel == enabled {
+            return;
+        }
+        self.saving_accel = true;
+        self.set_accel = enabled;
+        self.settings.steam_accel = Some(enabled);
+        self.net_report = None;
+        if enabled {
+            self.set_ipopt = true;
+            self.settings.ip_optimize = Some(true);
+            self.accel_running = true;
+            self.accel_port = 17890;
+            self.accel_requests = 0;
+            self.accel_failures = 0;
+            self.accel_error = None;
+            let custom = self
+                .settings
+                .download_cdn_ip
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !self.cdn_busy && !custom && self.cdn_cache.nodes.is_empty() {
+                self.start_cdn_measure();
+            }
+        } else {
+            self.accel_running = false;
+        }
+        self.start_netcheck();
+        self.saving_accel = false;
+    }
+
+    /// IP 优选独立开关：关闭时级联关掉 Steam 浏览加速、下载出口「IP 优选」回「跟随网络设置」。
+    fn toggle_ip_optimize(&mut self, enabled: bool) {
+        if self.saving_ipopt || self.set_ipopt == enabled {
+            return;
+        }
+        self.saving_ipopt = true;
+        self.set_ipopt = enabled;
+        self.settings.ip_optimize = Some(enabled);
+        self.net_report = None;
+        if !enabled {
+            if self.set_accel {
+                self.set_accel = false;
+                self.settings.steam_accel = Some(false);
+                self.accel_running = false;
+            }
+            if self.settings.download_egress.as_deref() == Some("cdn") {
+                self.settings.download_egress = Some("follow".to_owned());
+                self.settings.download_via_proxy = Some(false);
+            }
+        } else if !self.cdn_busy {
+            self.start_cdn_measure();
+        }
+        self.start_netcheck();
+        self.saving_ipopt = false;
+    }
+
+    /// 行尾「指定 / 取消」：固定用这颗节点，或取消后回到自动选优。
+    fn specify_cdn_ip(&mut self, ip: &str) {
+        let cur = self
+            .settings
+            .download_cdn_ip
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if cur == Some(ip) {
+            self.settings.download_cdn_ip = None;
+            self.set_cdn_ip = rune::TextEdit::new("");
+            self.toast("已取消指定，回到自动选优");
+            return;
+        }
+        let Some(addr) = Self::normalize_cdn_ip(ip) else {
+            self.toast_err("节点地址无效（或为内网 / 回环地址），无法指定");
+            return;
+        };
+        self.settings.download_cdn_ip = Some(addr.clone());
+        self.set_cdn_ip = rune::TextEdit::new(&addr);
+        self.toast(format!("已指定使用节点 {addr}"));
+    }
+
+    /// 下载出口四档；选「IP 优选」时顺带打开独立开关。
+    fn set_download_egress(&mut self, mode: &str) {
+        if self.settings.download_egress.as_deref().unwrap_or("follow") == mode {
+            return;
+        }
+        self.settings.download_egress = Some(mode.to_owned());
+        self.settings.download_via_proxy = Some(mode == "proxy");
+        if mode == "cdn" {
+            self.set_ipopt = true;
+            self.settings.ip_optimize = Some(true);
+            if !self.cdn_busy && self.cdn_cache.nodes.is_empty() {
+                self.start_cdn_measure();
+            }
+        }
+    }
+
+    /// 更新频道：稳定版 / 测试版。
+    fn pick_update_channel(&mut self, key: &str) {
+        let cur = self
+            .settings
+            .update_channel
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("stable");
+        if cur == key {
+            return;
+        }
+        self.settings.update_channel = Some(key.to_owned());
+        self.toast(if key == "beta" {
+            "已切到测试版频道（版本号会带 -beta）"
+        } else {
+            "已切回稳定版频道"
+        });
+    }
+
+    fn toggle_auto_check_update(&mut self, on: bool) {
+        self.settings.auto_check_update = Some(on);
+        self.toast(if on {
+            "启动时会自动检查更新"
+        } else {
+            "已关闭自动检查，只能手动查"
+        });
+    }
+
+    fn save_update_url(&mut self) {
+        if !self.set_url_edited {
+            return;
+        }
+        let v = self.set_update_url.text.trim().to_owned();
+        self.settings.update_url = if v.is_empty() { None } else { Some(v.clone()) };
+        self.set_url_edited = false;
+        self.set_update_url = rune::TextEdit::new(&v);
+        self.toast(if v.is_empty() {
+            "已恢复默认更新地址"
+        } else {
+            "更新地址已保存"
+        });
+    }
+
+    /// 手动指定游戏目录：校验是否包含 left4dead2，写回并登记游戏库。
+    fn save_game_dir(&mut self) {
+        if self.saving_gamedir {
+            return;
+        }
+        let raw = self
+            .set_gamedir_input
+            .text
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        if raw.is_empty() {
+            return;
+        }
+        self.saving_gamedir = true;
+        let Some(loc) = data::validate_game_dir(Path::new(&raw)) else {
+            self.saving_gamedir = false;
+            self.toast_err("这个目录不是 Left 4 Dead 2 的安装位置（需要包含 left4dead2 文件夹）");
+            return;
+        };
+        self.settings.game_dir = Some(loc.game_dir.clone());
+        self.settings.game_dir_source = Some(loc.source.clone());
+        if let Some(existing) = self.settings.libraries.iter_mut().find(|l| l.kind == "game") {
+            existing.path = loc.addons_dir.clone();
+            existing.game_dir = Some(loc.game_dir.clone());
+            existing.name = "Left 4 Dead 2".to_owned();
+        } else {
+            self.settings.libraries.push(data::LibraryEntry {
+                id: "game".to_owned(),
+                name: "Left 4 Dead 2".to_owned(),
+                path: loc.addons_dir.clone(),
+                kind: "game".to_owned(),
+                game_dir: Some(loc.game_dir.clone()),
+                created_at: Some(data::now_millis()),
+            });
+        }
+        self.sync_libraries_raw();
+        self.set_gamedir_input = rune::TextEdit::new(&loc.game_dir);
+        self.saving_gamedir = false;
+        self.toast(format!("已保存游戏目录：{}", loc.game_dir));
+    }
+
     /// 注册 `saferoom://` 到当前用户注册表（指向当前 exe）。
     fn register_deeplink(&mut self) {
         match diag::register_protocol() {
@@ -2849,23 +3756,50 @@ impl App {
 
     // ---- 配置备份（导出 / 导入） ----
 
-    fn open_bundle_dialog(&mut self) {
-        self.dlg_bundle = Some(BundleDialog { error: None });
+    fn open_bundle_dialog(&mut self, mode: u8) {
+        let picked_export = crate::bundle::list()
+            .into_iter()
+            .filter(|f| f.exists)
+            .map(|f| f.name)
+            .collect();
+        self.dlg_bundle = Some(BundleDialog {
+            mode,
+            error: None,
+            picked_export,
+            zip_path: None,
+            zip_entries: Vec::new(),
+            zip_others: Vec::new(),
+            picked_import: Vec::new(),
+            show_pick: false,
+            exported: None,
+            imported: None,
+        });
     }
 
-    /// 导出配置到 `<配置目录>/backups/saferoom-config-<时间>.json`。
+    /// 导出配置到 `<配置目录>/backups/saferoom-config-<时间>.json`（按弹窗勾选的文件名）。
     fn bundle_export_now(&mut self) {
-        match bundle::export(None) {
+        let picked: Vec<String> = self
+            .dlg_bundle
+            .as_ref()
+            .map(|d| d.picked_export.clone())
+            .unwrap_or_default();
+        if picked.is_empty() {
+            return;
+        }
+        match bundle::export_selected(None, &picked) {
             Ok((path, count, bytes, missing)) => {
                 let miss = if missing.is_empty() {
                     String::new()
                 } else {
                     format!("；本地没有：{}", missing.join("、"))
                 };
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = None;
+                    d.exported = Some((path.to_string_lossy().to_string(), count, bytes));
+                }
                 self.toast(format!(
-                    "已导出 {count} 项配置（{}），保存在 {}{miss}",
-                    human_size(bytes),
-                    path.to_string_lossy()
+                    "已导出 {count} 项配置（{}）{miss}",
+                    human_size(bytes)
                 ));
             }
             Err(e) => {
@@ -2873,6 +3807,64 @@ impl App {
                     d.error = Some(e.clone());
                 }
                 self.toast_err(e);
+            }
+        }
+    }
+
+    /// 导入页签选中一份已有备份：读出里面认得的条目与不认识的条目。
+    fn bundle_pick_zip(&mut self, path: PathBuf) {
+        match bundle::inspect(&path) {
+            Ok((entries, others)) => {
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = if entries.is_empty() {
+                        Some("这个备份包里没有认识的配置文件".to_owned())
+                    } else {
+                        None
+                    };
+                    d.picked_import = entries.iter().map(|e| e.name.clone()).collect();
+                    d.zip_entries = entries
+                        .into_iter()
+                        .map(|e| (e.name, e.title, e.note, e.size))
+                        .collect();
+                    d.zip_others = others;
+                    d.zip_path = Some(path);
+                    d.show_pick = false;
+                    d.imported = None;
+                }
+            }
+            Err(e) => {
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = Some(e);
+                }
+            }
+        }
+    }
+
+    /// 导入页签「导入选中项」。
+    fn bundle_import_now(&mut self) {
+        let Some(d) = self.dlg_bundle.as_ref() else { return };
+        let Some(path) = d.zip_path.clone() else { return };
+        let picked = d.picked_import.clone();
+        if picked.is_empty() {
+            return;
+        }
+        match bundle::import_selected(&path, &picked) {
+            Ok((names, backup)) => {
+                self.settings_raw = data::load_settings_raw();
+                self.settings_snapshot = serde_json::to_value(&self.settings)
+                    .unwrap_or_else(|_| serde_json::json!({}));
+                self.netstat_reload();
+                let n = names.len();
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = None;
+                    d.imported = Some((n, backup));
+                }
+                self.toast(format!("已恢复 {n} 项配置"));
+            }
+            Err(e) => {
+                if let Some(d) = self.dlg_bundle.as_mut() {
+                    d.error = Some(e);
+                }
             }
         }
     }
@@ -3540,6 +4532,8 @@ impl App {
                 self.toast("流量统计已清零");
             }
             ConfirmAction::ImportBundle(path) => self.import_bundle(&path),
+            ConfirmAction::RemoveLibrary(id) => self.remove_library(&id),
+            ConfirmAction::FactoryReset => self.factory_reset(),
             ConfirmAction::WriteSteamArgs => self.sync_steam_args(),
             ConfirmAction::StartUpdateCheck => self.start_update_check_inner(true),
             ConfirmAction::RunAudit(kind) => self.start_audit_inner(kind, true),
@@ -4507,6 +5501,7 @@ fn init() -> App {
     let groups = if has_lib { groups::load(&lib_root) } else { Vec::new() };
     let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
+    let proxy_tab_http = settings.proxy_mode.as_deref() == Some("http");
     let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
     let set_gamedir_input = rune::TextEdit::new(settings.game_dir.as_deref().unwrap_or(""));
     let set_args_input = rune::TextEdit::new(settings.launch_options.as_deref().unwrap_or(""));
@@ -4534,18 +5529,41 @@ fn init() -> App {
     .position(|k| Some(*k) == settings.server_region.as_deref())
     .unwrap_or(0);
     let fav_list = favorites::list();
+    let verify_steps_init = {
+        let mut st = [true; 5];
+        if let Some(saved) = &settings.verify_steps {
+            let keys = ["workshop", "version", "cover", "paths", "sha1"];
+            for (i, k) in keys.iter().enumerate() {
+                st[i] = saved.iter().any(|x| x == k);
+            }
+        }
+        st
+    };
     // ---- 外观：从 settings.json 还原到界面状态 ----
     let set_dark = settings.theme.as_deref() == Some("dark");
     let set_skin = match settings.skin.as_deref() {
         Some("wuli") => 1,
         _ => 0,
     };
-    let set_accent = settings
-        .accent
-        .as_deref()
-        .and_then(Accent::from_key)
-        .map(|a| Accent::ALL.iter().position(|x| *x == a).unwrap_or(0))
-        .unwrap_or(0);
+    let mut set_accent_custom = Accent::default_custom();
+    if let Some(cc) = &settings.accent_custom {
+        if let Some(a) = cc.a.as_deref().and_then(hex) {
+            set_accent_custom[0] = a;
+        }
+        if let Some(b) = cc.b.as_deref().and_then(hex) {
+            set_accent_custom[1] = b;
+        }
+    }
+    let set_accent = if settings.accent.as_deref() == Some("custom") {
+        Accent::ALL.len()
+    } else {
+        settings
+            .accent
+            .as_deref()
+            .and_then(Accent::from_key)
+            .map(|a| Accent::ALL.iter().position(|x| *x == a).unwrap_or(0))
+            .unwrap_or(0)
+    };
     let set_font_scale = match settings.font_scale.as_deref() {
         Some("sm") => 0,
         Some("lg") => 2,
@@ -4585,7 +5603,12 @@ fn init() -> App {
     let appearance = Appearance {
         dark: set_dark,
         skin: if set_skin == 1 { Skin::Wuli } else { Skin::Liubai },
-        accent: Accent::ALL[set_accent.min(Accent::ALL.len() - 1)],
+        accent: if set_accent >= Accent::ALL.len() {
+            Accent::Custom
+        } else {
+            Accent::ALL[set_accent]
+        },
+        accent_custom: set_accent_custom,
         font_scale: set_font_scale,
         motion: MotionEffect::ALL[set_motion.min(MotionEffect::ALL.len() - 1)],
         motion_ms: set_motion_ms,
@@ -4727,9 +5750,19 @@ fn init() -> App {
         xh_b: rune::TextEdit::new("220"),
         xh_bg: 0,
         set_sec: 0,
+        set_jump: None,
         set_dark,
         set_skin,
         set_accent,
+        set_accent_custom,
+        set_accent_pick: None,
+        set_mode_unlock: false,
+        set_proxy_tab_http: proxy_tab_http,
+        set_show_proxy_pass: false,
+        set_sec_ys: [-1.0; 18],
+        set_sec_stack_y: 0.0,
+        set_scroll_off: 0.0,
+        set_url_edited: false,
         set_font_scale,
         set_motion,
         set_motion_ms,
@@ -4762,8 +5795,16 @@ fn init() -> App {
         key_verifying: false,
         key_result: None,
         key_slot: Arc::new(Mutex::new(None)),
+        saving_proxy: false,
+        saving_proxy_auth: false,
+        saving_accel: false,
+        saving_ipopt: false,
+        saving_deeplink: false,
+        detecting_game: false,
+        saving_gamedir: false,
         net_busy: false,
         net_report: None,
+        net_error: None,
         net_slot: Arc::new(Mutex::new(None)),
         app_update_busy: false,
         app_update_silent: false,
@@ -4773,12 +5814,30 @@ fn init() -> App {
         cdn_cache: cdn::load_cache(),
         cdn_error: None,
         cdn_slot: Arc::new(Mutex::new(None)),
+        cdn_cancel: Arc::new(AtomicBool::new(false)),
+        cdn_progress: Arc::new(Mutex::new(cdn::CdnProgress::default())),
+        cdn_cancelling: false,
+        cdn_message: String::new(),
         meta_busy: false,
         meta_report: None,
         meta_slot: Arc::new(Mutex::new(None)),
         deeplink_status: diag::protocol_status(),
+        accel_running: false,
+        accel_port: 0,
+        accel_error: None,
+        accel_domains_open: false,
+        accel_requests: 0,
+        accel_failures: 0,
+        accel_fingerprint: None,
+        net_cost: netstat::net_cost(),
         net_snapshot: Some(netstat::snapshot()),
         last_verify: None,
+        last_verify_canceled: false,
+        audit_progress: Arc::new(Mutex::new(audit::AuditProgress::default())),
+        audit_cancel: Arc::new(AtomicBool::new(false)),
+        verify_cancelling: false,
+        verify_steps: verify_steps_init,
+        dlg_verify_steps: false,
         dlg_bundle: None,
         dlg_migrate: None,
         dlg_browse: None,
@@ -4786,6 +5845,17 @@ fn init() -> App {
         rm_slot: Arc::new(Mutex::new(None)),
         migrate_busy: false,
         migrate_slot: Arc::new(Mutex::new(None)),
+        args_dirty: false,
+        args_save_at: None,
+        args_saving: false,
+        launching: false,
+        syncing_steam: false,
+        recording_shortcut: false,
+        record_hint: String::new(),
+        lib_rename_id: None,
+        lib_rename_input: rune::TextEdit::new(""),
+        reset_busy: false,
+        update_info_open: false,
         vpk_input: rune::TextEdit::new(""),
         vpk_filter: rune::TextEdit::new(""),
         vpk: None,
@@ -4970,7 +6040,8 @@ fn init() -> App {
     }
     if let Ok(v) = std::env::var("SR_SETDLG") {
         match v.as_str() {
-            "bundle" => app.open_bundle_dialog(),
+            "bundle" => app.open_bundle_dialog(0),
+            "bundle-import" => app.open_bundle_dialog(1),
             "migrate" => {
                 let mid = app
                     .settings
@@ -5180,12 +6251,14 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.app_update_silent = false;
             if let Ok(uc) = &res {
                 s.settings.update_last_check = Some(data::now_millis());
-                if !silent {
-                    if uc.newer {
+                s.persist("updateLastCheck", serde_json::json!(s.settings.update_last_check));
+                if uc.newer {
+                    s.update_info_open = true;
+                    if !silent {
                         s.toast(format!("发现新版本 v{}（当前 v{}）", uc.latest, uc.current));
-                    } else {
-                        s.toast(format!("已是最新版本 v{}", uc.current));
                     }
+                } else if !silent {
+                    s.toast(format!("已是最新版本 v{}", uc.current));
                 }
             } else if let Err(e) = &res {
                 if !silent {
@@ -5199,8 +6272,16 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         }
     }
     if s.cdn_busy {
+        // 进度：后台线程写进 cdn_progress，界面每帧读
+        if let Ok(g) = s.cdn_progress.lock() {
+            if s.cdn_message != g.phase {
+                s.cdn_message = g.phase.clone();
+                dirty = true;
+            }
+        }
         if let Some(res) = s.cdn_slot.lock().ok().and_then(|mut g| g.take()) {
             s.cdn_busy = false;
+            s.cdn_cancelling = false;
             match res {
                 Ok(nodes) => {
                     s.cdn_cache = cdn::CdnCache {
@@ -5220,6 +6301,10 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
                         None => s.toast_err("测速完成，但没有可用节点"),
                     }
                     s.cdn_error = None;
+                }
+                Err(e) if e == "已取消测速" => {
+                    s.cdn_error = None;
+                    s.toast_info("已停止测速");
                 }
                 Err(e) => {
                     s.cdn_error = Some(e.clone());
@@ -5334,6 +6419,26 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // 启动参数：600ms 防抖落盘（对齐主线 onArgsInput）
+    if let Some(at) = s.args_save_at {
+        if now >= at {
+            s.save_args_now();
+            dirty = true;
+        } else {
+            tx.wake_after(Duration::from_millis(40));
+        }
+    }
+    // 校验进度变化时刷新界面
+    if s.audit_running {
+        if let Ok(g) = s.audit_progress.lock() {
+            if s.audit_checked != g.done {
+                s.audit_checked = g.done;
+                dirty = true;
+            }
+        }
+        tx.wake_after(Duration::from_millis(80));
+    }
+
     // 扫描结果回来
     if s.scanning {
         let taken = s.scan_slot.lock().ok().and_then(|mut g| g.take());
@@ -5426,13 +6531,23 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         let taken = s.audit_slot.lock().ok().and_then(|mut g| g.take());
         if let Some(out) = taken {
             s.audit_running = false;
+            s.verify_cancelling = false;
             s.audit_checked = out.scanned;
             let secs = out.elapsed_ms as f32 / 1000.0;
             let (msg, is_err) = match out.kind {
                 JobKind::Verify => {
                     let bad = out.rows.iter().filter(|r| !r.verify_ok).count();
                     s.last_verify = Some((out.scanned, bad, out.elapsed_ms));
-                    if bad == 0 {
+                    s.last_verify_canceled = out.canceled;
+                    if out.canceled {
+                        (
+                            format!(
+                                "校验已停止：已检查 {} 个，{} 个异常（{:.1} 秒）",
+                                out.scanned, bad, secs
+                            ),
+                            false,
+                        )
+                    } else if bad == 0 {
                         (
                             format!("校验完成：{} 个全部通过（{:.1} 秒）", out.scanned, secs),
                             false,
@@ -6201,6 +7316,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(bd) = views::settings_dialogs::bundle_dialog(s, k) {
         root = root.child(bd);
     }
+    if let Some(vd) = views::settings_dialogs::verify_steps_dialog(s, k) {
+        root = root.child(vd);
+    }
+    if let Some(ud) = views::settings_dialogs::update_info_dialog(s, k) {
+        root = root.child(ud);
+    }
     if let Some(md) = views::settings_dialogs::migrate_dialog(s, k) {
         root = root.child(md);
     }
@@ -6251,6 +7372,7 @@ fn main() {
         ..AppSpec::new("SafeRoom · Rune PoC", (1320.0, 860.0), init, view)
     };
     rune::App::new(spec)
+        .modifier_keys()
         .titlebar(Titlebar::new(TITLEBAR_H).controls(false))
         .on_close_request(|s: &mut App, tx: &mut Tx| s.handle_close_request(tx))
         .centered()
