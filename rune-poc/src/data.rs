@@ -1034,6 +1034,59 @@ mod steam_win {
         data: [u16; 260],
     }
 
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    /// 与主线 `steam_config::steam_running()` 同语义：真的有 steam.exe 进程才算在跑。
+    /// 注册表 `ActiveProcess\pid` / `ActiveUser` 在 Steam 退出后经常残留非零值，
+    /// 只信它会把「上次登录的账号」当成当前账号显示出来。
+    fn steam_running() -> bool {
+        const TH32CS_SNAPPROCESS: u32 = 0x2;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap as isize == -1 {
+                return false;
+            }
+            let mut e: ProcessEntry32W = std::mem::zeroed();
+            e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut found = false;
+            if Process32FirstW(snap, &mut e) != 0 {
+                loop {
+                    let n = e.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                    let name = String::from_utf16_lossy(&e.sz_exe_file[..n]);
+                    if name.eq_ignore_ascii_case("steam.exe") {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snap, &mut e) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
+
     #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(
@@ -1130,11 +1183,11 @@ mod steam_win {
             return st;
         };
         st.installed = true;
+        st.running = steam_running();
         if let Some(active) = open(r"Software\Valve\Steam\ActiveProcess") {
-            let pid = query_dword(active, "pid").unwrap_or(0);
             let user = query_dword(active, "ActiveUser").unwrap_or(0);
-            st.running = pid != 0;
-            st.logged_in = user != 0;
+            // 主线 SteamPresence：运行中且注册表里有非零 ActiveUser 才算已登录
+            st.logged_in = st.running && user != 0;
             unsafe {
                 RegCloseKey(active);
             }
