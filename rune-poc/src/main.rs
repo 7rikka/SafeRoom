@@ -6981,10 +6981,13 @@ fn nav_item(label: &'static str, ic: &'static Icon, idx: usize, s: &App, k: &Kit
     let active = s.nav == idx;
     let t = theme::cur();
     let fg = if active { c.text_accent } else { c.text_muted };
+    // 主线 TitleBar.vue 的 @container titlebar (max-width: 1000px)：容器查询按主线 1.25×
+    // 界面缩放折算到 Rune 的布局坐标即 1250，半屏（~1022）收成纯图标、全窗（~1320）保持文字
+    let compact = s.win_w <= 1250.0;
     let mut item = row()
         .h(30.0)
-        .px(10.0)
-        .gap(5.0)
+        .px(if compact { 8.0 } else { 10.0 })
+        .gap(if compact { 0.0 } else { 5.0 })
         .center_y()
         .radius(if t.wuli { 11.0 } else { 9.0 })
         .cursor(rune::Cursor::Pointer)
@@ -6995,12 +6998,14 @@ fn nav_item(label: &'static str, ic: &'static Icon, idx: usize, s: &App, k: &Kit
             s.sync_nav_thumb(false);
             tx.live_only();
         })
-        .child(icon(ic, 15.0).color(fg))
-        .child(
+        .child(icon(ic, 15.0).color(fg));
+    if !compact {
+        item = item.child(
             text(label)
                 .font(TextStyle::new(12.5, 500.0).lh(12.5))
                 .color(fg),
         );
+    }
     // 选中底色由独立的 .nav-thumb 滑块承载，切页时平滑滑过来；active 项只改文字/图标颜色
     if !active {
         item = item.hover_fill(t.hover);

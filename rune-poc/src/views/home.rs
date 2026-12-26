@@ -297,20 +297,22 @@ fn hero_card(s: &App, k: &Kit) -> El {
             )),
     );
 
-    col()
+    // 主线 .hero：两列 minmax(260,1fr) minmax(340,1.15fr)，@media (max-width:720px) 并回单列
+    let mut hero = col()
         .w_full()
-        .grid_columns(&[
-            GridTrack::new(260.0, 1.0),
-            GridTrack::new(340.0, 1.15),
-        ])
         .gap(18.0)
         .px(18.5)
         .py(18.5)
         .radius(if t.wuli { 18.0 } else { 12.0 })
         .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(left)
-        .child(stats)
+        .border(1.0, c.border_base);
+    if s.win_w > 720.0 {
+        hero = hero.grid_columns(&[
+            GridTrack::new(260.0, 1.0),
+            GridTrack::new(340.0, 1.15),
+        ]);
+    }
+    hero.child(left).child(stats)
 }
 
 fn version_block(s: &App, k: &Kit) -> El {
@@ -719,24 +721,24 @@ fn placeholder_avatar(initial: &str, k: &Kit) -> El {
 }
 
 fn top_row(s: &App, k: &Kit) -> El {
-    // 主线 .top-row：grid minmax(0,3fr) minmax(250px,1fr)，gap 18
-    col()
-        .w_full()
-        .mb(20.0)
-        .grid_columns(&[
+    // 主线 .top-row：grid minmax(0,3fr) minmax(250px,1fr)，gap 18；
+    // @media (max-width:1100px) 并回单列，Steam 卡跟到版本下面、库列表上面
+    let mut out = col().w_full().mb(20.0).gap(18.0);
+    if s.win_w > 1100.0 {
+        out = out.grid_columns(&[
             GridTrack::new(0.0, 3.0),
             GridTrack::new(250.0, 1.0),
-        ])
-        .gap(18.0)
-        .child(
-            col()
-                .min_w(0.0)
-                .w_full()
-                .gap(18.0)
-                .child(hero_card(s, k))
-                .child(version_block(s, k)),
-        )
-        .child(steam_card(s, k))
+        ]);
+    }
+    out.child(
+        col()
+            .min_w(0.0)
+            .w_full()
+            .gap(18.0)
+            .child(hero_card(s, k))
+            .child(version_block(s, k)),
+    )
+    .child(steam_card(s, k))
 }
 
 fn libs_block(s: &App, k: &Kit) -> El {
