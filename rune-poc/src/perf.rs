@@ -1,12 +1,11 @@
-//! 性能采集（CPU / 内存 / GPU）、帧率统计与标题栏性能读数、自绘标题栏拖动。
+//! 性能采集（CPU / 内存 / GPU）、帧率统计与标题栏性能读数。
 
 use std::sync::atomic::AtomicU32;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, Color, Drag, El, Phase, Shadow, Shape, Side, TextStyle, Tx, canvas, col, el, row,
-    text,
+    Align, Color, El, Shadow, Shape, Side, TextStyle, Tx, canvas, col, el, row, text,
 };
 use rune_kit::Kit;
 
@@ -286,119 +285,6 @@ pub fn frame_times() -> &'static Mutex<Vec<Instant>> {
 /// 显示器刷新率 ×100（`FrameEncoded::refresh_hz`）。事件触发的即时重绘可能让一秒内的
 /// 帧数略超刷新率，读数按刷新率封顶，和原版 rAF 永远不超过刷新率一致。
 pub static REFRESH_CENTIHZ: AtomicU32 = AtomicU32::new(0);
-
-// ---------------------------------------------------------------------------
-// 窗口位置（自绘标题栏拖动用）
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-pub mod win_pos {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetActiveWindow() -> *mut c_void;
-        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
-        fn SetWindowPos(
-            hwnd: *mut c_void,
-            after: *mut c_void,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            flags: u32,
-        ) -> i32;
-        fn GetCursorPos(point: *mut Point) -> i32;
-        fn IsZoomed(hwnd: *mut c_void) -> i32;
-    }
-
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-
-    /// 拖动起点：窗口句柄（isize）与外层矩形的左上角（物理像素）。
-    pub fn drag_anchor() -> Option<(isize, i32, i32)> {
-        unsafe {
-            let h = GetActiveWindow();
-            if h.is_null() {
-                return None;
-            }
-            let mut r = Rect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetWindowRect(h, &mut r) == 0 {
-                return None;
-            }
-            Some((h as isize, r.left, r.top))
-        }
-    }
-
-    pub fn is_maximized() -> bool {
-        unsafe {
-            let h = GetActiveWindow();
-            !h.is_null() && IsZoomed(h) != 0
-        }
-    }
-
-    /// 屏幕坐标系下的鼠标位置（物理像素）。
-    pub fn cursor_pos() -> Option<(i32, i32)> {
-        unsafe {
-            let mut p = Point { x: 0, y: 0 };
-            if GetCursorPos(&mut p) == 0 {
-                return None;
-            }
-            Some((p.x, p.y))
-        }
-    }
-
-    /// 直接移动窗口外层位置（不改尺寸、不改 Z 序、不激活）。
-    /// 不用 `Tx::set_window_frame`：Rune 会把位置夹在显示器可用工作区内，
-    /// 导致窗口碰到屏幕边缘就停住、无法像原生窗口那样拖出屏幕或跨显示器。
-    pub fn move_outer(hwnd: isize, x: i32, y: i32) {
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd as *mut c_void,
-                std::ptr::null_mut(),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub mod win_pos {
-    pub fn drag_anchor() -> Option<(isize, i32, i32)> {
-        None
-    }
-    pub fn is_maximized() -> bool {
-        false
-    }
-    pub fn cursor_pos() -> Option<(i32, i32)> {
-        None
-    }
-    pub fn move_outer(_hwnd: isize, _x: i32, _y: i32) {}
-}
 
 pub const PERF_SAMPLE_SECS: f64 = 0.25;
 pub const PERF_KEEP: usize = 24;
@@ -702,31 +588,4 @@ pub fn perf_card(s: &App, k: &Kit) -> El {
         .child(card_row("内存", mem_val, mem_sub, k))
         .child(card_row("GPU", gpu_val, gpu_sub, k))
         )
-}
-pub fn titlebar_drag(s: &mut App, d: &mut Drag, tx: &mut Tx) {
-    match d.phase {
-        Phase::Down => {
-            if d.clicks >= 2 {
-                s.drag_origin = None;
-                tx.toggle_maximized();
-            } else if win_pos::is_maximized() {
-                s.drag_origin = None;
-            } else {
-                s.drag_origin = match (win_pos::drag_anchor(), win_pos::cursor_pos()) {
-                    (Some((h, x, y)), Some(c)) => Some((h, x, y, c)),
-                    _ => None,
-                };
-            }
-        }
-        Phase::Move => {
-            if let Some((h, x, y, c0)) = s.drag_origin {
-                if let Some(c) = win_pos::cursor_pos() {
-                    win_pos::move_outer(h, x + (c.0 - c0.0), y + (c.1 - c0.1));
-                }
-            }
-        }
-        Phase::Up => {
-            s.drag_origin = None;
-        }
-    }
 }

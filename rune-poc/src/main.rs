@@ -55,7 +55,7 @@ use icons::{
     BRAND, LAYERS, MOON, NAV_ITEMS, PLUS, SLIDERS, SUN, WIN_CLOSE, WIN_MAX, WIN_MIN, WIN_RESTORE,
 };
 use net::WorkshopItem;
-use perf::{PerfView, perf_readout, titlebar_drag};
+use perf::{PerfView, perf_readout};
 use theme::{Accent, Appearance, MotionEase, MotionEffect, Skin, build_kit, version_tag};
 
 const DATA_DIR: &str = r"D://mod//.saferoom";
@@ -367,8 +367,6 @@ struct App {
     perf_hover: bool,
     /// 离开读数条后延迟收起的截止时间（留出移到卡片上的过桥时间）
     perf_hide_at: Option<Instant>,
-    /// 自绘标题栏拖动开始时的窗口句柄、外层左上角（物理像素）与鼠标屏幕位置
-    drag_origin: Option<(isize, i32, i32, (i32, i32))>,
     // ---- 工坊页 ----
     ws_tab: usize,
     ws_input: rune::TextEdit,
@@ -5709,7 +5707,6 @@ fn init() -> App {
         perf: PerfView::default(),
         perf_hover: false,
         perf_hide_at: None,
-        drag_origin: None,
         ws_tab: 1,
         ws_input: rune::TextEdit::new(""),
         ws_busy: false,
@@ -7248,7 +7245,9 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_base)
         .center_y()
         .gap(10.0)
-        .on_drag(titlebar_drag)
+        // 交回 Windows 原生 HTCAPTION 拖动：拖到屏幕边缘自动贴靠半屏/四分之一屏，
+        // 双击标题栏最大化/还原、右键窗口菜单也一并按系统行为；内部按钮自带 on_press 不受影响
+        .window_drag()
         .child(left)
         .child(row().w(0.0).grow(1.0).min_w(0.0).justify_center().child(center))
         .child(right)
