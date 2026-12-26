@@ -1,14 +1,16 @@
 //! 设置页（对应原版 `src/views/SettingsView.vue`）：左侧 18 个分区目录，右侧一列设置卡片。
 //! 所有改动只落在内存里的 `s.settings` / `s.set_*` 上（与原型其它页面一致，不写回 settings.json）。
 
-use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, icon, row, text};
-use rune_kit::{Kit, TextInput};
+use std::time::{Duration, Instant};
 
-use crate::data::format_relative;
+use rune::{Color, Drag, El, Icon, Phase, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, icon, row, text};
+use rune_kit::{Kit, TextArea, TextInput};
+
+use crate::data::{format_date, format_relative};
 use crate::icons::{
     BOX, BUG, CHECK, CHEVRON_DOWN, COPY, CROSSHAIR, DOWNLOAD, EYE, EYE_OFF, FILE, FILTER, FOLDER, GALLERY, GAMEPAD,
     GRID, IMPORT, INFO, LAYERS, LINK, LIST, MOON, PACKAGE, PALETTE, PENCIL, PLAY, PLUS, PROXY, REFRESH,
-    SERVERS, SHIELD, STEAMID, SUN, TAG, TRASH, UPDATE, VERIFY, WRENCH,
+    SERVERS, SHIELD, STEAMID, SUN, TAG, TRASH, UPDATE, VERIFY, WRENCH, X,
 };
 use crate::theme::{BtnKind, button, neutral_chip};
 use super::library::toggle_switch;
@@ -78,7 +80,7 @@ const VERIFY_STEPS: [(&str, &str); 5] = [
     ),
     (
         "解析 vpk、记录包内路径并质检",
-        "直接读文件、不走扫描缓存，只解目录树不解压；顺手算内容标签，并按同一棵树判质检（装进去会不会生效）。",
+        "直接读文件、不走扫描缓存，只解目录树不解压；顺手算内容标签，并按同一棵树判质检（装进去会不会生效）。包坏了或被手动换过会当场报错，同时记成「装了不生效」。",
     ),
     (
         "重算 sha1",
@@ -86,50 +88,217 @@ const VERIFY_STEPS: [(&str, &str); 5] = [
     ),
 ];
 
-const LAUNCH_GROUPS: [(&str, &[(&str, &str, bool)]); 5] = [
-    (
-        "启动",
-        &[
-            ("-novid", "跳过片头", false),
-            ("-console", "开控制台", false),
-            ("-condebug", "控制台写日志", false),
-            ("-dev", "开发者模式", false),
-        ],
-    ),
-    (
-        "画面",
-        &[
-            ("-windowed -noborder", "无边框窗口", false),
-            ("-w 1920 -h 1080", "分辨率", false),
-            ("-fullscreen", "强制全屏", false),
-            ("-novsync", "关垂直同步", false),
-            ("+fps_max 0", "解除帧率上限", false),
-        ],
-    ),
-    (
-        "性能",
-        &[
-            ("+mat_queue_mode 2", "多核渲染", false),
-            ("-high", "高优先级", false),
-        ],
-    ),
-    (
-        "联机",
-        &[
-            ("-tickrate 100", "本地服 100tick", false),
-            ("+rate 100000", "放宽速率上限", false),
-        ],
-    ),
-    (
-        "进阶",
-        &[
-            ("-language schinese", "简体中文", false),
-            ("+exec autoexec.cfg", "执行配置文件", false),
-            ("-insecure", "关闭 VAC", true),
-            ("-nosound", "静音启动", true),
-        ],
-    ),
+/// 常用启动参数（对应主线 `src/launch-options.ts` 的 `LAUNCH_ARGS`）
+#[derive(Clone, Copy)]
+struct LaunchArg {
+    insert: &'static str,
+    name: &'static str,
+    desc: &'static str,
+    group: &'static str,
+    caution: bool,
+}
+
+const LAUNCH_ARGS: [LaunchArg; 17] = [
+    LaunchArg { insert: "-novid", name: "跳过片头", desc: "直接进主菜单，省掉每次启动那几秒 Valve 片头。", group: "boot", caution: false },
+    LaunchArg { insert: "-console", name: "开控制台", desc: "启动即打开控制台，进游戏不用再按 ~；配合 -condebug 才会把输出写进文件。", group: "boot", caution: false },
+    LaunchArg { insert: "-condebug", name: "控制台写日志", desc: "输出落到 left4dead2/console.log。崩溃、掉线、MOD 报错时翻它比看屏幕强。", group: "boot", caution: false },
+    LaunchArg { insert: "-dev", name: "开发者模式", desc: "控制台多出诊断信息，部分调试命令需要它才可用；正常游玩不必开。", group: "boot", caution: false },
+    LaunchArg { insert: "-windowed -noborder", name: "无边框窗口", desc: "窗口化但去掉标题栏，看起来像全屏、切出去又快。-noborder 必须和 -windowed 一起才有效。", group: "video", caution: false },
+    LaunchArg { insert: "-w 1920 -h 1080", name: "分辨率", desc: "窗口模式下指定渲染分辨率，数字直接改（2K 就写 -w 2560 -h 1440）。全屏时游戏按显示器来，不用写。", group: "video", caution: false },
+    LaunchArg { insert: "-fullscreen", name: "强制全屏", desc: "游戏里改成窗口模式后想强制回全屏时用；和 -windowed 同时写会互相打架。", group: "video", caution: false },
+    LaunchArg { insert: "-novsync", name: "关垂直同步", desc: "降低输入延迟，代价是可能出现画面撕裂；开了显卡的 G-Sync/FreeSync 就别关。", group: "video", caution: false },
+    LaunchArg { insert: "+fps_max 0", name: "解除帧率上限", desc: "默认最高 300。写 0 表示不限制（部分版本仍按 300 算）；想省电防过热就改成 120。", group: "video", caution: false },
+    LaunchArg { insert: "+mat_queue_mode 2", name: "多核渲染", desc: "双核以上建议开，帧数更稳；个别老机器上会贴图闪烁，遇到就删掉这条。", group: "perf", caution: false },
+    LaunchArg { insert: "-high", name: "高优先级", desc: "让游戏进程优先拿 CPU。后台还开着录屏、浏览器时能少卡几下，但会拖慢别的程序。", group: "perf", caution: false },
+    LaunchArg { insert: "-tickrate 100", name: "本地服 100tick", desc: "自己开本地服务器时的 tickrate；进别人的服务器不起作用。", group: "net", caution: false },
+    LaunchArg { insert: "+rate 100000", name: "放宽速率上限", desc: "高延迟、丢包时把客户端带宽上限调高；服务器本身限速的话改了也没用。", group: "net", caution: false },
+    LaunchArg { insert: "-language schinese", name: "简体中文", desc: "强制界面语言，和 Steam 客户端语言不一致时用；可换成 english / tchinese。", group: "misc", caution: false },
+    LaunchArg { insert: "+exec autoexec.cfg", name: "执行配置文件", desc: "一次套用一堆设置。把 autoexec.cfg 放到 left4dead2/cfg/ 下，参数里用引号包住带空格的文件名。", group: "misc", caution: false },
+    LaunchArg { insert: "-insecure", name: "关闭 VAC", desc: "只用于连未开 VAC 的服务器；日常联机会被 VAC 服直接踢出，也不要在装了 MOD 的公开服里开。", group: "misc", caution: true },
+    LaunchArg { insert: "-nosound", name: "静音启动", desc: "挂机、多开时用；开了之后游戏内的音量设置基本不起作用。", group: "misc", caution: true },
 ];
+
+const LAUNCH_GROUPS: [(&str, &str); 5] = [
+    ("boot", "启动"),
+    ("video", "画面"),
+    ("perf", "性能"),
+    ("net", "联机"),
+    ("misc", "进阶"),
+];
+
+fn quote_token(token: &str) -> String {
+    if token.chars().any(|c| c.is_whitespace()) {
+        format!("\"{token}\"")
+    } else {
+        token.to_owned()
+    }
+}
+
+/// 把参数串切成一个个参数（与主线 `splitArgs` / 后端 `split_launch_args` 同规则）
+pub fn split_args(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn join_args(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .map(|t| quote_token(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_flag(token: &str) -> bool {
+    (token.starts_with('-') || token.starts_with('+')) && token.chars().count() > 1
+}
+
+fn tokens_of(entry: &LaunchArg) -> Vec<String> {
+    split_args(entry.insert)
+}
+
+fn has_arg(tokens: &[String], entry: &LaunchArg) -> bool {
+    let own = tokens_of(entry);
+    tokens_of(entry).iter().all(|t| tokens.iter().any(|x| x == t)) && !own.is_empty()
+}
+
+fn toggle_arg(raw: &str, entry: &LaunchArg) -> String {
+    let want = tokens_of(entry);
+    let mut tokens = split_args(raw);
+    if want.iter().all(|w| tokens.iter().any(|t| t == w)) {
+        for w in &want {
+            if let Some(at) = tokens.iter().position(|t| t == w) {
+                tokens.remove(at);
+            }
+        }
+        return join_args(&tokens);
+    }
+    for w in want {
+        if !tokens.iter().any(|t| t == &w) {
+            tokens.push(w);
+        }
+    }
+    join_args(&tokens)
+}
+
+struct ArgRow {
+    flag: String,
+    values: Vec<String>,
+    name: Option<&'static str>,
+    desc: String,
+    known: bool,
+    secondary: bool,
+}
+
+fn resolve_row(flag: &str, values: &[String]) -> ArgRow {
+    let base = ArgRow {
+        flag: flag.to_owned(),
+        values: values.to_vec(),
+        name: None,
+        desc: String::new(),
+        known: false,
+        secondary: false,
+    };
+    if flag.is_empty() {
+        return ArgRow {
+            desc: "单独的值，前面没有对应的参数：多半是漏写了一个 - 或 +。".to_owned(),
+            ..base
+        };
+    }
+    let wanted: Vec<String> = std::iter::once(flag.to_owned())
+        .chain(values.iter().cloned())
+        .map(|s| s.to_lowercase())
+        .collect();
+    let mut lead: Option<&LaunchArg> = None;
+    for arg in LAUNCH_ARGS.iter() {
+        let tokens: Vec<String> = tokens_of(arg).into_iter().map(|s| s.to_lowercase()).collect();
+        if tokens.first().map(String::as_str) != wanted.first().map(String::as_str) {
+            continue;
+        }
+        if lead.is_none() {
+            lead = Some(arg);
+        }
+        if tokens.len() == wanted.len() && tokens.iter().zip(&wanted).all(|(a, b)| a == b) {
+            return ArgRow {
+                name: Some(arg.name),
+                desc: arg.desc.to_owned(),
+                known: true,
+                ..base
+            };
+        }
+    }
+    if let Some(arg) = lead {
+        return ArgRow {
+            name: Some(arg.name),
+            desc: arg.desc.to_owned(),
+            known: true,
+            ..base
+        };
+    }
+    let head = wanted.first().cloned().unwrap_or_default();
+    if let Some(partner) = LAUNCH_ARGS.iter().find(|arg| {
+        tokens_of(arg)
+            .iter()
+            .any(|t| t.to_lowercase() == head)
+    }) {
+        return ArgRow {
+            name: Some(partner.name),
+            desc: format!("和 {} 一起用：{}", tokens_of(partner).first().cloned().unwrap_or_default(), partner.desc),
+            known: true,
+            secondary: true,
+            ..base
+        };
+    }
+    ArgRow {
+        desc: "未收录的参数：会原样传给游戏，拼错时不会有任何提示。".to_owned(),
+        ..base
+    }
+}
+
+fn preview_args(tokens: &[String]) -> Vec<ArgRow> {
+    let mut rows: Vec<ArgRow> = Vec::new();
+    for token in tokens {
+        if is_flag(token) {
+            rows.push(resolve_row(token, &[]));
+            continue;
+        }
+        if let Some(last) = rows.last() {
+            if !last.flag.is_empty() {
+                let mut vals = last.values.clone();
+                vals.push(token.clone());
+                let flag = last.flag.clone();
+                let n = rows.len();
+                rows[n - 1] = resolve_row(&flag, &vals);
+                continue;
+            }
+        }
+        rows.push(resolve_row("", std::slice::from_ref(token)));
+    }
+    rows
+}
 
 // ---------------------------------------------------------------------------
 // 颜色与取值小工具
@@ -167,6 +336,73 @@ fn danger_line() -> Color {
 }
 fn warn_text() -> Color {
     crate::theme::tok::warn_text()
+}
+
+/// 盘符大写（对齐主线 `upperDrive`）：`d:\Steam...` → `D:\Steam...`
+/// Steam 浏览加速接管的 24 个域名（对应主线 `src-tauri/src/accel/rules.rs::DOMAINS`）。
+const ACCEL_DOMAINS: [&str; 24] = [
+    "steamcommunity.com",
+    "www.steamcommunity.com",
+    "store.steampowered.com",
+    "api.steampowered.com",
+    "login.steampowered.com",
+    "help.steampowered.com",
+    "checkout.steampowered.com",
+    "partner.steampowered.com",
+    "media.steampowered.com",
+    "community.akamai.steamstatic.com",
+    "community.cloudflare.steamstatic.com",
+    "store.akamai.steamstatic.com",
+    "store.cloudflare.steamstatic.com",
+    "cdn.cloudflare.steamstatic.com",
+    "clan.cloudflare.steamstatic.com",
+    "shared.cloudflare.steamstatic.com",
+    "avatars.akamai.steamstatic.com",
+    "avatars.steamstatic.com",
+    "steamcommunity-a.akamaihd.net",
+    "steamcdn-a.akamaihd.net",
+    "steamuserimages-a.akamaihd.net",
+    "images.steamusercontent.com",
+    "cdn.steamusercontent.com",
+    "cdn.steamcommunity.com",
+];
+
+const VERIFY_ALWAYS: &str =
+    "全部走完才写 `meta.json`；中途哪一步出错，磁盘上还是上一份记录，不会留半份。";
+
+fn upper_drive(path: &str) -> String {
+    let mut ch = path.chars();
+    match (ch.next(), ch.next()) {
+        (Some(d), Some(':')) if d.is_ascii_lowercase() => {
+            format!("{}:{}", d.to_ascii_uppercase(), ch.as_str())
+        }
+        _ => path.to_owned(),
+    }
+}
+
+/// 上线检查时间：今天只显示时分，更早的带月日（对齐主线 `formatCheckedAt`）。
+fn format_checked_at(ms: u64) -> String {
+    let full = format_date(ms);
+    let today = format_date(crate::data::now_millis());
+    if full.len() >= 16 && today.len() >= 10 {
+        let date = &full[..10];
+        let hm = &full[11..16];
+        if date == &today[..10] {
+            return format!("今天 {hm}");
+        }
+        let month = full[5..7].trim_start_matches('0');
+        let day = full[8..10].trim_start_matches('0');
+        return format!("{month}/{day} {hm}");
+    }
+    full
+}
+
+/// 展开/折叠的提示按钮图标禁用态（主线部分按钮走 `:disabled` + opacity）
+fn dim_if(mut e: El, dim: bool) -> El {
+    if dim {
+        e = e.opacity(0.45).disabled(true);
+    }
+    e
 }
 
 fn s_str(v: &Option<String>, d: &str) -> String {
@@ -218,6 +454,25 @@ fn pill(label: &str, tone: Tone, k: &Kit) -> El {
         )
 }
 
+/// 主线 `.chip.on`：主色浅底 + 主色描边 + 主色文字。
+fn chip_accent(label: &str, _k: &Kit) -> El {
+    row()
+        .h(22.0)
+        .px(8.0)
+        .gap(4.0)
+        .center_y()
+        .radius(999.0)
+        .fill(accent_soft())
+        .border(1.0, accent_line())
+        .border_layout()
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.0, 400.0).tracking(0.2))
+                .color(accent_text())
+                .truncate(),
+        )
+}
+
 fn card(k: &Kit, idx: usize, ic: &'static Icon, title: &str, badge: Option<El>) -> El {
     let c = &k.c;
     let mut head = row()
@@ -242,6 +497,7 @@ fn card(k: &Kit, idx: usize, ic: &'static Icon, title: &str, badge: Option<El>) 
     if let Some(b) = badge {
         head = head.child(b);
     }
+    let idx = idx;
     col()
         .key(format!("set-sec-{idx}"))
         .w_full()
@@ -252,6 +508,11 @@ fn card(k: &Kit, idx: usize, ic: &'static Icon, title: &str, badge: Option<El>) 
         .radius(12.0)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
+        .on_layout_tx(move |s: &mut App, r: [f32; 4], _tx: &mut Tx| {
+            if (s.set_sec_ys[idx] - r[1]).abs() > 0.5 {
+                s.set_sec_ys[idx] = r[1];
+            }
+        })
         .child(head)
 }
 
@@ -721,22 +982,115 @@ fn skin_card(
 // ---------------------------------------------------------------------------
 // 各分区卡片
 // ---------------------------------------------------------------------------
+fn api_save_key(s: &mut App, target: &str) {
+    let api = s_str(&s.settings.request_mode, "anonymous") == "own_key";
+    if !api && !s.set_mode_unlock {
+        return;
+    }
+    let t = target.trim().to_owned();
+    let bad_format = || "Steam Web API Key 应该是 32 位十六进制字符串（可在 steamcommunity.com/dev/apikey 申请）";
+    s.key_result = None;
+    if !api {
+        // 匿名模式解锁后填的 Key：保存即生效，顺手把模式切过去
+        if let Some(key) = crate::diag::check_key_format(&t) {
+            s.settings.steam_api_key = Some(key.clone());
+            s.settings.request_mode = Some("own_key".to_owned());
+            s.set_mode_unlock = false;
+            s.set_key_input = TextEdit::new(&key);
+            s.set_show_key = false;
+        } else if !t.is_empty() {
+            s.toast_err(bad_format());
+        }
+        return;
+    }
+    if t.is_empty() {
+        // 清除 Key：回到匿名模式
+        s.settings.steam_api_key = None;
+        s.settings.request_mode = Some("anonymous".to_owned());
+        s.set_mode_unlock = false;
+        s.set_key_input = TextEdit::new("");
+        s.set_show_key = false;
+        return;
+    }
+    if let Some(key) = crate::diag::check_key_format(&t) {
+        s.settings.steam_api_key = Some(key.clone());
+        s.settings.request_mode = Some("own_key".to_owned());
+        s.set_mode_unlock = false;
+        s.set_key_input = TextEdit::new(&key);
+        s.set_show_key = false;
+    } else {
+        s.toast_err(bad_format());
+    }
+}
 
 fn sec_api(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let api = s_str(&s.settings.request_mode, "anonymous") == "own_key";
+    let unlocked = s.set_mode_unlock && !api;
+    let key_editable = api || unlocked;
     let badge = pill(if api { "API" } else { "匿名" }, if api { Tone::Ok } else { Tone::Neutral }, k);
 
+    // 切换访问模式：匿名模式不用 Key；点「API 模式」时若还没有 Key，先解锁输入框等用户填
+    let mut mode_row = row().w_full().flex_wrap().gap(6.0);
+    mode_row = mode_row.child(thread_btn(k, "匿名模式", !api, true, |s, _tx| {
+        if s_str(&s.settings.request_mode, "anonymous") == "anonymous" {
+            if s.set_mode_unlock {
+                s.set_mode_unlock = false;
+                s.set_show_key = false;
+                s.set_key_input = TextEdit::new("");
+                s.key_result = None;
+            }
+            return;
+        }
+        s.settings.request_mode = Some("anonymous".to_owned());
+        s.settings.steam_api_key = None;
+        s.set_mode_unlock = false;
+        s.set_show_key = false;
+        s.set_key_input = TextEdit::new("");
+        s.key_result = None;
+    }));
+    let mut api_btn = thread_btn(k, "API 模式", api, true, |s, _tx| {
+        if s_str(&s.settings.request_mode, "anonymous") == "own_key" {
+            return;
+        }
+        let draft = s.set_key_input.text.trim().to_owned();
+        let saved = s
+            .settings
+            .steam_api_key
+            .clone()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        if draft.is_empty() && saved.is_none() {
+            // 还没有 Key：只是解锁输入框，保存成功才真的切模式
+            s.set_mode_unlock = true;
+            return;
+        }
+        let target = if draft.is_empty() {
+            saved.unwrap_or_default()
+        } else {
+            draft
+        };
+        if let Some(key) = crate::diag::check_key_format(&target) {
+            s.settings.steam_api_key = Some(key.clone());
+            s.settings.request_mode = Some("own_key".to_owned());
+            s.set_mode_unlock = false;
+            s.set_key_input = TextEdit::new(&key);
+        } else {
+            s.toast_err(
+                "Steam Web API Key 应该是 32 位十六进制字符串（可在 steamcommunity.com/dev/apikey 申请）",
+            );
+        }
+    });
+    if unlocked {
+        // 等填 Key：虚线描边表示「模式还没切过去」
+        api_btn = api_btn
+            .border_dash(4.0, 3.0)
+            .border(1.0, accent_line());
+    }
+    mode_row = mode_row.child(api_btn);
+
     let mode_body = vec![
-        thread_group(
-            k,
-            &[("匿名模式", !api), ("API 模式", api)],
-            true,
-            |s, i| {
-                s.settings.request_mode =
-                    Some(if i == 0 { "anonymous" } else { "own_key" }.to_owned());
-            },
-        ),
+        mode_row,
         note(
             k,
             "**匿名模式**不用申请 Key：工坊与服务器列表走内置中转，工坊详情走匿名接口，装上就能用。",
@@ -761,7 +1115,7 @@ fn sec_api(s: &App, k: &Kit) -> El {
         .fill(t.input_bg)
         .border(1.0, c.border_base)
         .border_layout();
-    if api {
+    if key_editable {
         let mut ti = TextInput::new(&s.set_key_input)
             .placeholder("32 位十六进制 Key")
             .plain()
@@ -770,11 +1124,8 @@ fn sec_api(s: &App, k: &Kit) -> El {
             .text_style(TextStyle::new(12.0, 400.0).mono())
             .on_edit(|s: &mut App| &mut s.set_key_input)
             .on_submit(|s: &mut App, _tx: &mut Tx| {
-                let v = s.set_key_input.text.trim().to_owned();
-                if !v.is_empty() {
-                    s.settings.steam_api_key = Some(v);
-                    s.settings.request_mode = Some("own_key".to_owned());
-                }
+                let v = s.set_key_input.text.clone();
+                api_save_key(s, &v);
             });
         if !s.set_show_key {
             ti = ti.secure();
@@ -812,7 +1163,7 @@ fn sec_api(s: &App, k: &Kit) -> El {
         .child(
             icon(if s.set_show_key { &EYE_OFF } else { &EYE }, 13.0).color(c.text_faint),
         );
-    if api {
+    if key_editable {
         eye = eye
             .hover_fill(crate::theme::tok::text().alpha(0.06))
             .cursor(rune::Cursor::Pointer)
@@ -824,7 +1175,7 @@ fn sec_api(s: &App, k: &Kit) -> El {
 
     // 按钮另起一行（主线 .key-row flex-wrap + 密码框 100% 宽）
     let mut btns = row().w_full().flex_wrap().gap(8.0).center_y().mt(8.0);
-    let save_en = api && !key_empty;
+    let save_en = key_editable && !key_empty;
     let mut save = button(
         k,
         "保存",
@@ -832,18 +1183,15 @@ fn sec_api(s: &App, k: &Kit) -> El {
         BtnKind::Normal,
         false,
         |s: &mut App, _tx: &mut Tx| {
-            let v = s.set_key_input.text.trim().to_owned();
-            if !v.is_empty() {
-                s.settings.steam_api_key = Some(v);
-                s.settings.request_mode = Some("own_key".to_owned());
-            }
+            let v = s.set_key_input.text.clone();
+            api_save_key(s, &v);
         },
     );
     if !save_en {
         save = save.opacity(0.45);
     }
     btns = btns.child(save);
-    let verify_en = api && !key_empty && !s.key_verifying;
+    let verify_en = key_editable && !key_empty && !s.key_verifying;
     let mut verify = button(
         k,
         if s.key_verifying { "验证中…" } else { "验证密钥" },
@@ -851,7 +1199,7 @@ fn sec_api(s: &App, k: &Kit) -> El {
         BtnKind::Normal,
         false,
         |s: &mut App, _tx: &mut Tx| {
-            if s_str(&s.settings.request_mode, "anonymous") == "own_key"
+            if (s_str(&s.settings.request_mode, "anonymous") == "own_key" || s.set_mode_unlock)
                 && !s.set_key_input.text.trim().is_empty()
             {
                 s.start_key_verify();
@@ -874,13 +1222,9 @@ fn sec_api(s: &App, k: &Kit) -> El {
             None,
             BtnKind::Ghost,
             false,
-            |s: &mut App, _tx: &mut Tx| {
-                s.settings.steam_api_key = None;
-                s.set_key_input = TextEdit::new("");
-                s.settings.request_mode = Some("anonymous".to_owned());
-            },
+            |s: &mut App, _tx: &mut Tx| api_save_key(s, ""),
         );
-        if !api {
+        if !key_editable {
             clear = clear.opacity(0.45);
         }
         btns = btns.child(clear);
@@ -891,37 +1235,14 @@ fn sec_api(s: &App, k: &Kit) -> El {
         btns,
         note(
             k,
-            if api {
+            if key_editable {
                 "保存 Key 会自动切到 API 模式；清除 Key 会回到匿名模式。Key 无效、限流或额度用尽会明确报错，不再自动退回匿名接口。"
             } else {
                 "匿名模式不用 Key，输入框锁着。点上面的**「API 模式」**就能填写，保存后自动切过去。"
             },
         ),
     ];
-    if let Some(res) = &s.key_result {
-        let ok = res.ok;
-        let colr = if ok { ok_text() } else { danger_text() };
-        key_body.push(
-            row()
-                .mt(8.0)
-                .gap(5.0)
-                .center_y()
-                .child(icon(if ok { &CHECK } else { &INFO }, 13.0).color(colr))
-                .child(
-                    text(res.message.clone())
-                        .font(TextStyle::new(11.5, 400.0).lh(17.25))
-                        .color(colr)
-                        .wrap(),
-                )
-                .child(
-                    text(format!("{} ms", res.latency_ms))
-                        .font(TextStyle::new(11.5, 400.0).lh(17.25))
-                        .color(colr)
-                        .opacity(0.7),
-                ),
-        );
-    }
-    if api {
+    if key_editable {
         key_body.push(
             row().mt(10.0).child(button(
                 k,
@@ -938,6 +1259,43 @@ fn sec_api(s: &App, k: &Kit) -> El {
             k,
             "密钥明文保存在本机 `settings.json`（和代理密码一样，不上传）。中文标题与简介仍来自工坊网页——Steam 不会机器翻译作者原文。",
         ));
+    }
+    if s.key_verifying {
+        key_body.push(
+            row()
+                .mt(8.0)
+                .gap(5.0)
+                .center_y()
+                .child(icon(&REFRESH, 13.0).color(c.text_muted))
+                .child(
+                    text("正在连 Steam 验证 Key…（最长 8 秒）".to_owned())
+                        .font(TextStyle::new(11.5, 400.0).lh(17.25))
+                        .color(c.text_muted),
+                ),
+        );
+    } else if let Some(res) = &s.key_result {
+        let ok = res.ok;
+        let colr = if ok { ok_text() } else { danger_text() };
+        let mut probe = row()
+            .mt(8.0)
+            .gap(5.0)
+            .center_y()
+            .child(icon(if ok { &CHECK } else { &INFO }, 13.0).color(colr))
+            .child(
+                text(res.message.clone())
+                    .font(TextStyle::new(11.5, 400.0).lh(17.25))
+                    .color(colr)
+                    .wrap(),
+            );
+        if res.latency_ms > 0 {
+            probe = probe.child(
+                text(format!("{} ms", res.latency_ms))
+                    .font(TextStyle::new(11.5, 400.0).lh(17.25))
+                    .color(colr)
+                    .opacity(0.7),
+            );
+        }
+        key_body.push(probe);
     }
 
     card(k, 0, &SHIELD, "访问模式", Some(badge))
@@ -978,7 +1336,13 @@ fn opt_card(
         .on_press(pick)
 }
 
-fn ease_chip(k: &Kit, label: &str, active: bool, pick: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+fn ease_chip(
+    k: &Kit,
+    label: &str,
+    hint: &str,
+    active: bool,
+    pick: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     let c = &k.c;
     row()
         .px(10.0)
@@ -992,7 +1356,7 @@ fn ease_chip(k: &Kit, label: &str, active: bool, pick: impl Fn(&mut App, &mut Tx
         })
         .hover_border(c.border_strong)
         .cursor(rune::Cursor::Pointer)
-        .label(label.to_owned())
+        .label(hint.to_owned())
         .on_press(pick)
         .child(
             text(label.to_owned())
@@ -1000,6 +1364,12 @@ fn ease_chip(k: &Kit, label: &str, active: bool, pick: impl Fn(&mut App, &mut Tx
                 .color(if active { accent_text() } else { c.text_muted }),
         )
 }
+const ACCENT_PALETTE: [&str; 28] = [
+    "#ef4444", "#f97316", "#f59e0b", "#eab308", "#84cc16", "#22c55e", "#10b981", "#14b8a6",
+    "#06b6d4", "#0ea5e9", "#3b82f6", "#6366f1", "#8b5cf6", "#a855f7", "#d946ef", "#ec4899",
+    "#f43f5e", "#fda4af", "#fecdd3", "#fde68a", "#bbf7d0", "#bfdbfe", "#e9d5ff", "#64748b",
+    "#475569", "#1e293b", "#0f172a", "#ffffff",
+];
 
 fn sec_appearance(s: &App, k: &Kit) -> El {
     let c = &k.c;
@@ -1011,7 +1381,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         k,
         &SUN,
         "浅色",
-        "留白与雾璃默认的浅色界面",
+        "默认，干净明亮",
         !s.set_dark,
         skin_preview(false, s.set_skin == 1),
         |s| s.set_dark = false,
@@ -1020,7 +1390,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         k,
         &MOON,
         "深色",
-        "夜里不刺眼",
+        "夜间护眼",
         s.set_dark,
         skin_preview(true, s.set_skin == 1),
         |s| s.set_dark = true,
@@ -1029,7 +1399,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         k,
         &BOX,
         "留白",
-        "实色面板 · 干净基线",
+        "素面 · 实色",
         s.set_skin == 0,
         skin_preview(s.set_dark, false),
         |s| s.set_skin = 0,
@@ -1038,7 +1408,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         k,
         &LAYERS,
         "雾璃",
-        "玻璃面板 · 柔和光斑",
+        "通透 · 玻璃",
         s.set_skin == 1,
         skin_preview(s.set_dark, true),
         |s| s.set_skin = 1,
@@ -1065,33 +1435,255 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                     note(
                         k,
                         if s.set_skin == 0 {
-                            "实色面板、素圆角。所有装饰收掉，只留排版和信息，只换表面，布局和功能不动。"
+                            "实色面板、紧圆角。所有装饰收掉，只留排版和信息。只换表面，布局和功能不动。"
                         } else {
-                            "玻璃质感、柔和光斑。只换表面，布局和功能不动。"
+                            "半透明玻璃、大圆角、背景光斑。支持换配色，包括自定义。只换表面，布局和功能不动。"
                         },
                     ),
                 ],
             ));
     }
     if s.set_skin == 1 {
-        c_el = c_el.child(field(
-            k,
-            "配色",
-            false,
-            vec![thread_group(
+        let accent_idx = if s.set_accent >= 6 { 6 } else { s.set_accent };
+        let mut acc_row = row().w_full().flex_wrap().gap(6.0);
+        for i in 0..7usize {
+            let active = accent_idx == i;
+            let (label, hint, from, to) = if i < 6 {
+                let a = crate::theme::Accent::ALL[i];
+                let cols = a.cols_with(false, crate::theme::Accent::default_custom());
+                (a.label(), a.hint(), cols.0, cols.1)
+            } else {
+                (
+                    crate::theme::Accent::Custom.label(),
+                    crate::theme::Accent::Custom.hint(),
+                    s.set_accent_custom[0],
+                    s.set_accent_custom[1],
+                )
+            };
+            let mut btn = row()
+                .h(30.0)
+                .pl(5.0)
+                .pr(10.0)
+                .center_y()
+                .gap(6.0)
+                .radius(999.0)
+                .border(1.0, if active { accent_line() } else { c.border_base })
+                .fill(if active {
+                    accent_soft()
+                } else {
+                    crate::theme::tok::panel2()
+                })
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .label(format!("{label} · {hint}"))
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.set_accent = i;
+                    if i != 6 {
+                        s.set_accent_pick = None;
+                    }
+                })
+                .child(
+                    el()
+                        .size(20.0, 20.0)
+                        .radius(999.0)
+                        .border(1.0, Color::WHITE.alpha(0.55))
+                        .gradient(from, to),
+                )
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(if active {
+                            accent_text()
+                        } else {
+                            c.text_muted
+                        }),
+                );
+            if active {
+                btn = btn
+                    .box_shadow(rune::Shadow {
+                        x: 0.0,
+                        y: 0.0,
+                        blur: 0.0,
+                        spread: 1.0,
+                        color: accent_line(),
+                        inset: true,
+                    })
+                    .child(icon(&CHECK, 12.0).color(accent_text()));
+            }
+            acc_row = acc_row.child(btn);
+        }
+
+        let custom = accent_idx == 6;
+        let mut accent_body = vec![acc_row];
+        if custom {
+            let a = s.set_accent_custom[0];
+            let b = s.set_accent_custom[1];
+            let hex_a: String = a.hex().chars().take(7).collect::<String>().to_uppercase();
+            let hex_b: String = b.hex().chars().take(7).collect::<String>().to_uppercase();
+            let pick = s.set_accent_pick;
+            let slot_btn = |slot: u8, name: &str, swatch: Color, hexs: &str| -> El {
+                row()
+                    .gap(7.0)
+                    .center_y()
+                    .radius(6.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!("点击选{name}"))
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.set_accent_pick = if s.set_accent_pick == Some(slot) {
+                            None
+                        } else {
+                            Some(slot)
+                        };
+                    })
+                    .child(
+                        el()
+                            .size(26.0, 26.0)
+                            .radius(8.0)
+                            .fill(swatch)
+                            .border(1.0, Color::WHITE.alpha(0.6)),
+                    )
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .child(
+                                text(name.to_owned())
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(c.text_faint),
+                            )
+                            .child(
+                                text(hexs.to_owned())
+                                    .font(TextStyle::new(11.5, 400.0).mono())
+                                    .color(c.text_muted),
+                            ),
+                    )
+            };
+            let picker = row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(8.0)
+                .mt(8.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .border(1.0, c.border_base)
+                .fill(crate::theme::tok::panel2())
+                .child(slot_btn(0, "主色", a, &hex_a))
+                .child(
+                    text("→".to_owned())
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(c.text_faint),
+                )
+                .child(slot_btn(1, "副色", b, &hex_b))
+                .child(
+                    el()
+                        .h(10.0)
+                        .grow(1.0)
+                        .min_w(84.0)
+                        .max_w(240.0)
+                        .radius(999.0)
+                        .gradient(a, b),
+                );
+            accent_body.push(picker);
+
+            if let Some(slot) = pick.filter(|v| *v <= 1) {
+                let mut grid = row().w_full().flex_wrap().gap(6.0);
+                for name in ACCENT_PALETTE.iter() {
+                    let name = *name;
+                    let colr = hex(name).unwrap_or(Color::TRANSPARENT);
+                    let cur = s.set_accent_custom[slot as usize].hex() == colr.hex();
+                    let mut sw = row()
+                        .size(22.0, 22.0)
+                        .radius(6.0)
+                        .fill(colr)
+                        .border(
+                            1.0,
+                            if cur {
+                                accent_line()
+                            } else {
+                                c.border_base
+                            },
+                        )
+                        .cursor(rune::Cursor::Pointer)
+                        .label(name.to_owned())
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            if let Some(cc) = hex(name) {
+                                s.set_accent_custom[slot as usize] = cc;
+                            }
+                            s.set_accent_pick = None;
+                        });
+                    if cur {
+                        sw = sw.box_shadow(rune::Shadow {
+                            x: 0.0,
+                            y: 0.0,
+                            blur: 0.0,
+                            spread: 2.0,
+                            color: accent(),
+                            inset: false,
+                        });
+                    }
+                    grid = grid.child(sw);
+                }
+                accent_body.push(
+                    col()
+                        .w_full()
+                        .mt(6.0)
+                        .px(8.0)
+                        .py(8.0)
+                        .gap(6.0)
+                        .radius(8.0)
+                        .border(1.0, c.border_base)
+                        .fill(crate::theme::tok::panel2())
+                        .child(
+                            text(format!(
+                                "选{}（点一下即生效）",
+                                if slot == 0 { "主色" } else { "副色" }
+                            ))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_faint),
+                        )
+                        .child(grid),
+                );
+            }
+
+            accent_body.push(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .items_center()
+                    .mt(7.0)
+                    .child(
+                        text("调色板里拖一下就立刻生效，改坏了可以 ".to_owned())
+                            .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                            .color(c.text_faint),
+                    )
+                    .child(
+                        row()
+                            .cursor(rune::Cursor::Pointer)
+                            .label("恢复默认")
+                            .on_press(|s: &mut App, _tx: &mut Tx| {
+                                s.set_accent_custom = crate::theme::Accent::default_custom();
+                                s.set_accent_pick = None;
+                            })
+                            .child(
+                                text("恢复默认".to_owned())
+                                    .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                                    .color(accent_text()),
+                            ),
+                    )
+                    .child(
+                        text("。深色下亮的那一档会自动提亮，暗底上也看得清。".to_owned())
+                            .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                            .color(c.text_faint),
+                    ),
+            );
+        } else {
+            accent_body.push(note(
                 k,
-                &[
-                    ("紫粉", s.set_accent == 0),
-                    ("海蓝", s.set_accent == 1),
-                    ("薄荷", s.set_accent == 2),
-                    ("琥珀", s.set_accent == 3),
-                    ("玫瑰", s.set_accent == 4),
-                    ("石墨", s.set_accent == 5),
-                ],
-                true,
-                |s, i| s.set_accent = i,
-            )],
-        ));
+                "只换主色和背景光斑，玻璃质感、圆角、阴影都不动；切到深色会自动换成更亮的一档。",
+            ));
+        }
+        c_el = c_el.child(field(k, "配色", false, accent_body));
     }
 
     // 字号
@@ -1158,7 +1750,10 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         opt_card(
             k,
             active,
-            move |s: &mut App, _tx: &mut Tx| s.set_motion = i,
+            move |s: &mut App, _tx: &mut Tx| {
+                s.set_motion = i;
+                s.motion_preview = s.motion_preview.wrapping_add(1);
+            },
         )
         .w(236.0)
         .items_start()
@@ -1188,33 +1783,61 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
 
     let ms = s.set_motion_ms.clamp(100, 600);
     let fill_w = 616.0 * (ms as f32 - 100.0) / 500.0;
-    let slider = el().w(616.0).h(14.0).child(
-        el()
-            .pin(Some(0.0), Some(5.0), None, None)
-            .size(616.0, 4.0)
-            .radius(2.0)
-            .fill(crate::theme::tok::border()),
-    )
-    .child(
-        el()
-            .pin(Some(0.0), Some(5.0), None, None)
-            .size(fill_w.max(4.0), 4.0)
-            .radius(2.0)
-            .fill(accent()),
-    )
-    .child(
-        el()
-            .pin(Some((fill_w - 6.0).max(0.0)), Some(1.0), None, None)
-            .size(12.0, 12.0)
-            .radius(999.0)
-            .fill(accent()),
-    );
+    let slider = el()
+        .w(616.0)
+        .h(14.0)
+        .cursor(rune::Cursor::Pointer)
+        .label("切页动画时长")
+        .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+            if d.phase == Phase::Up {
+                if !d.cancelled() {
+                    s.motion_preview = s.motion_preview.wrapping_add(1);
+                }
+                return;
+            }
+            if d.w <= 0.0 {
+                return;
+            }
+            let ratio = (d.x / d.w).clamp(0.0, 1.0);
+            let stepped = (((100.0 + ratio * 500.0) / 20.0).round() * 20.0).clamp(100.0, 600.0)
+                as u32;
+            if s.set_motion_ms != stepped {
+                s.set_motion_ms = stepped;
+            }
+        })
+        .child(
+            el()
+                .pin(Some(0.0), Some(5.0), None, None)
+                .size(616.0, 4.0)
+                .radius(2.0)
+                .fill(crate::theme::tok::border()),
+        )
+        .child(
+            el()
+                .pin(Some(0.0), Some(5.0), None, None)
+                .size(fill_w.max(4.0), 4.0)
+                .radius(2.0)
+                .fill(accent()),
+        )
+        .child(
+            el()
+                .pin(Some((fill_w - 6.0).max(0.0)), Some(1.0), None, None)
+                .size(12.0, 12.0)
+                .radius(999.0)
+                .fill(accent()),
+        );
 
-    let eases = ["标准", "柔和", "快出慢收", "轻回弹"];
+    let eases = [
+        ("标准", "起得快、收得稳"),
+        ("柔和", "起步收着，尾巴长"),
+        ("快出慢收", "一下出去，慢慢停"),
+        ("轻回弹", "过一点再回位"),
+    ];
     let mut ease_row = row().gap(6.0);
-    for (i, label) in eases.iter().enumerate() {
-        ease_row = ease_row.child(ease_chip(k, label, s.set_ease == i, move |s, _tx| {
+    for (i, (label, hint)) in eases.iter().enumerate() {
+        ease_row = ease_row.child(ease_chip(k, label, hint, s.set_ease == i, move |s, _tx| {
             s.set_ease = i;
+            s.motion_preview = s.motion_preview.wrapping_add(1);
         }));
     }
 
@@ -1685,42 +2308,92 @@ fn sec_display(s: &App, k: &Kit) -> El {
                 }),
                 note(
                     k,
-                    "一次往列表里铺多少行。中转一次给满一万台，全塞进页面会明显掉帧，所以默认 200，看不够点行尾的「再显示」续一页。「不分页」就一次全部显示——机器较弱时滚动会变钝。",
+                    "一次往列表里铺多少行。中转一次给满一万台，全塞进页面会明显掉帧，所以默认 200，看不够点行尾的「再显示」续一页。「不分页」就一次全部显示——机器较弱时滚动会变钝。无论选哪档，浏览时自动补的那遍延迟都只探前 600 台，其余行显示「—」，可以点行尾 ↻ 单探。",
                 ),
             ],
         ))
 }
-
 fn sec_library(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let active_id = s.settings.active_library_id.clone().unwrap_or_default();
     let libs = s.settings.mod_libraries();
+    let has_lib = !libs.is_empty();
     let mut rows: Vec<El> = Vec::new();
     for lib in libs {
         let current = lib.id == active_id;
         let lib_id = lib.id.clone();
         let lib_path = lib.path.clone();
+        let renaming = s.lib_rename_id.as_deref() == Some(lib.id.as_str());
+
+        let name_el: El = if renaming {
+            TextInput::new(&s.lib_rename_input)
+                .width(Some(200.0))
+                .height(24.0)
+                .plain()
+                .text_style(TextStyle::new(12.5, 600.0))
+                .on_edit(|s: &mut App| &mut s.lib_rename_input)
+                .on_key(|s: &mut App, ev: &rune::KeyEvent, _tx: &mut Tx| -> bool {
+                    use rune::Key;
+                    match ev.key {
+                        Key::Enter => {
+                            s.commit_lib_rename();
+                            true
+                        }
+                        Key::Escape => {
+                            s.cancel_lib_rename();
+                            true
+                        }
+                        _ => false,
+                    }
+                })
+                .on_blur(|s: &mut App, _tx: &mut Tx| s.commit_lib_rename())
+                .build(k)
+        } else {
+            let id_name = lib_id.clone();
+            let id_pencil = lib_id.clone();
+            let name = lib.name.clone();
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    row()
+                        .cursor(rune::Cursor::Pointer)
+                        .label(format!("{}（双击改名）", lib.name))
+                        .on_double_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.start_lib_rename(&id_name);
+                        })
+                        .child(
+                            text(name)
+                                .font(TextStyle::new(12.5, 600.0))
+                                .color(c.text_base)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    row()
+                        .size(18.0, 18.0)
+                        .radius(4.0)
+                        .center()
+                        .cursor(rune::Cursor::Pointer)
+                        .label("重命名库")
+                        .hover_fill(crate::theme::tok::hover())
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.start_lib_rename(&id_pencil);
+                        })
+                        .child(icon(&PENCIL, 12.0).color(c.text_faint).opacity(0.55)),
+                )
+        };
+
         let name_row = row()
             .center_y()
             .gap(4.0)
-            .child(
-                text(lib.name.clone())
-                    .font(TextStyle::new(12.5, 600.0))
-                    .color(c.text_base),
-            )
-            .child(
-                row()
-                    .size(18.0, 18.0)
-                    .radius(4.0)
-                    .center()
-                    .child(icon(&PENCIL, 12.0).color(c.text_faint)),
-            )
+            .child(name_el)
             .child(
                 row()
                     .px(5.0)
                     .py(1.0)
                     .radius(4.0)
-                    .fill(crate::theme::tok::text().alpha(0.045))
+                    .fill(crate::theme::tok::fill())
                     .child(
                         text("自建库".to_owned())
                             .font(TextStyle::new(10.0, 500.0))
@@ -1751,7 +2424,7 @@ fn sec_library(s: &App, k: &Kit) -> El {
             .hover_fill(if current {
                 accent_soft()
             } else {
-                crate::theme::tok::text().alpha(0.028)
+                crate::theme::tok::hover()
             })
             .child(
                 row()
@@ -1767,18 +2440,19 @@ fn sec_library(s: &App, k: &Kit) -> El {
                     .gap(1.0)
                     .child(name_row)
                     .child(
-                        text(lib.path.clone())
-                            .font(TextStyle::new(10.5, 400.0))
+                        text(upper_drive(&lib.path))
+                            .font(TextStyle::new(10.5, 400.0).mono())
                             .color(c.text_faint)
+                            .label(lib.path.clone())
                             .truncate(),
                     ),
             );
         if current {
-            r = r.child(pill("使用中", Tone::Ok, k));
+            r = r.child(chip_accent("使用中", k));
         } else {
             let id = lib_id.clone();
             r = r.child(link(k, "切换", move |s, _tx| {
-                s.settings.active_library_id = Some(id.clone());
+                s.activate_library(&id);
             }));
         }
         let path = lib_path.clone();
@@ -1786,16 +2460,23 @@ fn sec_library(s: &App, k: &Kit) -> El {
             let _ = tx.open_path(path.clone());
         }));
         let mid = lib_id.clone();
-        r = r.child(link(k, "迁移", move |s, _tx| s.open_migrate_dialog(&mid)));
+        r = r.child(
+            link(k, "迁移", move |s, _tx| s.open_migrate_dialog(&mid))
+                .label("把整个库搬到另一个目录（MOD、启用状态、加载顺序一起走）"),
+        );
+        let rid = lib_id.clone();
         r = r.child(
             row()
                 .size(22.0, 22.0)
                 .radius(6.0)
                 .center()
+                .opacity(0.45)
                 .cursor(rune::Cursor::Pointer)
                 .label("从应用里移除（磁盘上的 MOD 不会被删）")
                 .hover_fill(danger_soft())
-                .child(icon(&TRASH, 12.0).color(c.text_faint).opacity(0.6)),
+                .hover_border(danger_line())
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.ask_remove_library(&rid))
+                .child(icon(&TRASH, 12.0).color(c.text_muted)),
         );
         rows.push(r);
     }
@@ -1807,8 +2488,9 @@ fn sec_library(s: &App, k: &Kit) -> El {
                 .wrap(),
         );
     }
+    let rows_col = col().w_full().gap(4.0).children(rows);
 
-    let bulk = s.set_bulk;
+    let bulk = s_u32(s.settings.bulk_confirm_threshold, 20);
     let bulk_opts: Vec<(&str, bool)> = vec![
         ("不询问", bulk == 0),
         ("10 个", bulk == 10),
@@ -1818,77 +2500,95 @@ fn sec_library(s: &App, k: &Kit) -> El {
         ("200 个", bulk == 200),
     ];
 
-    let new_btn = button(
-        k,
-        "新建库",
-        Some(&PLUS),
-        BtnKind::Normal,
-        true,
-        |s: &mut App, _tx: &mut Tx| s.open_new_library_dialog(),
+    let new_btn = if has_lib {
+        dim_if(
+            button(k, "新建库", Some(&PLUS), BtnKind::Normal, true, |_s, _tx| {}),
+            true,
+        )
+        .label("目前只支持一个自建库，先移除现有的")
+    } else {
+        button(k, "新建库", Some(&PLUS), BtnKind::Normal, true, |s, _tx| {
+            s.open_new_library_dialog()
+        })
+        .label("新建自建库")
+    };
+
+    let active_lib = s.settings.active_library();
+    let meta_enabled = !s.meta_busy
+        && active_lib.map(|l| l.kind != "game").unwrap_or(false);
+    let meta_label = if s.meta_busy {
+        "刷写中…".to_owned()
+    } else {
+        "按最新标准重刷 meta.json".to_owned()
+    };
+    let meta_can = meta_enabled;
+    let meta_btn = dim_if(
+        button(
+            k,
+            &meta_label,
+            Some(&WRENCH),
+            BtnKind::Normal,
+            false,
+            move |s: &mut App, _tx: &mut Tx| {
+                if meta_can {
+                    s.start_meta_normalize();
+                }
+            },
+        ),
+        !meta_enabled,
     );
+    let meta_result_el = match &s.meta_report {
+        Some(Ok(rep)) => {
+            let mut parts = vec![format!("共 {} 个", rep.total)];
+            if rep.created > 0 {
+                parts.push(format!("新建 {}", rep.created));
+            }
+            if rep.updated > 0 {
+                parts.push(format!("重写 {}", rep.updated));
+            }
+            if rep.authors_migrated > 0 {
+                parts.push(format!("作者改存 ID {}", rep.authors_migrated));
+            }
+            parts.push(format!("未变 {}", rep.unchanged));
+            if rep.remote_missing > 0 {
+                parts.push(format!("工坊查不到 {}", rep.remote_missing));
+            }
+            if !rep.failed.is_empty() {
+                parts.push(format!("失败 {}", rep.failed.len()));
+            }
+            note(k, &format!("上次结果：{}", parts.join(" · ")))
+        }
+        Some(Err(e)) => note_warn(k, &format!("上次失败：{e}")),
+        None => note(
+            k,
+            "会联网批量取工坊数据，几千个 MOD 约几十秒；只对自建库有效。",
+        ),
+    };
 
     card(k, 3, &LAYERS, "MOD 库", Some(new_btn))
-        .child(field(k, "", true, rows))
         .child(field(
             k,
             "",
-            false,
-            vec![note(
-                k,
-                "MOD 原文件只存在自建库里，游戏目录的 addons 里放的是它的链接或副本。MOD 列表就是唯一真值：在列表里启用一份，就把它装进 addons 并按库内顺序写进 addonlist.txt；禁用一份，就把 addons 里那份撤掉、连同清单里那条一起删掉。这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着；「迁移」会把整个目录（含启用状态和加载顺序）搬到新位置，并同步改掉库路径。",
-            )],
+            true,
+            vec![
+                rows_col,
+                note(
+                    k,
+                    "MOD 原文件只存在自建库里，游戏目录的 `addons` 里放的是它的链接或副本。**MOD 列表就是唯一真值**：在列表里启用一份，就把它装进 `addons` 并按库内顺序写进 `addonlist.txt`；禁用一份，就把 `addons` 里那份撤掉、连同清单里那条一起删掉（清单只留启用项，作用只是加载顺序）。所以列表上的开关状态 = 游戏目录里真实的样子。这里的「移除」只删应用内的记录，磁盘上的 MOD 原样留着。「迁移」会把整个目录（含启用状态和加载顺序）搬到新位置，并同步改掉库路径。",
+                ),
+            ],
         ))
         .child(field(
             k,
             "元数据维护",
             false,
             vec![
-                row().child(button(
-                    k,
-                    if s.meta_busy {
-                        "刷写中…"
-                    } else {
-                        "按最新标准重刷 meta.json"
-                    },
-                    Some(&WRENCH),
-                    BtnKind::Normal,
-                    false,
-                    |s: &mut App, _tx: &mut Tx| s.start_meta_normalize(),
-                )),
-                match &s.meta_report {
-                    Some(Ok(rep)) => note(
-                        k,
-                        &{
-                            let mut parts = vec![format!("共 {} 个", rep.total)];
-                            if rep.created > 0 {
-                                parts.push(format!("新建 {}", rep.created));
-                            }
-                            if rep.updated > 0 {
-                                parts.push(format!("重写 {}", rep.updated));
-                            }
-                            if rep.authors_migrated > 0 {
-                                parts.push(format!("作者改存 ID {}", rep.authors_migrated));
-                            }
-                            parts.push(format!("未变 {}", rep.unchanged));
-                            if rep.remote_missing > 0 {
-                                parts.push(format!("工坊查不到 {}", rep.remote_missing));
-                            }
-                            if !rep.failed.is_empty() {
-                                parts.push(format!("失败 {}", rep.failed.len()));
-                            }
-                            format!("上次重刷：{}", parts.join(" · "))
-                        },
-                    ),
-                    Some(Err(e)) => note_warn(k, &format!("上次重刷失败：{e}")),
-                    None => note(
-                        k,
-                        "给库内每个 MOD 目录重写一份 meta.json：工坊字段（订阅数、收藏数、直链、更新时间…）按接口原样补齐，author 统一存成 SteamID64，昵称挪到 authorName。已经是新标准的文件不会重写。",
-                    ),
-                },
+                row().child(meta_btn),
                 note(
                     k,
-                    "会联网批量取工坊数据，几千个 MOD 约几十秒；只对自建库有效。",
+                    "给库内每个 MOD 目录重写一份 `meta.json`：工坊字段（订阅数、收藏数、直链、更新时间…）按接口原样补齐，`author` 统一存成 SteamID64，昵称挪到 `authorName`。已经是新标准的文件不会重写。",
                 ),
+                meta_result_el,
             ],
         ))
         .child(field(
@@ -1900,7 +2600,7 @@ fn sec_library(s: &App, k: &Kit) -> El {
                 "启动时自动补全工坊数据",
                 &[
                     "给只有工坊 ID 的 MOD 补名称、简介、标签、发布时间。每条要打好几次网络，新下载几千个时能跑几个小时，日志刷屏还容易撞 Steam 限流（429）。",
-                    "关掉后启动不再自动跑，正在跑的也会立刻停（当前这条处理完即止）；之后用右键「校验」或详情面板单独拉。",
+                    "关掉后启动不再自动跑，**正在跑的也会立刻停**（当前这条处理完即止）；之后用右键「校验」或详情面板单独拉。",
                 ],
                 s_bool(s.settings.auto_backfill_titles, true),
                 |s| flip(&mut s.settings.auto_backfill_titles, true),
@@ -1918,50 +2618,60 @@ fn sec_library(s: &App, k: &Kit) -> El {
                 }),
                 note(
                     k,
-                    "「检查更新」「质检」「冲突检测」要处理的 MOD 超过这个数量时，先弹窗问一句再开始。默认 20：勾十几个查更新是日常操作，每次都拦一下只会烦；而整库那几千个点错一下就是几分钟（还会连着打几千次网络请求，容易撞 Steam 限流）。",
+                    "「检查更新」「质检」「冲突检测」要处理的 MOD **超过**这个数量时，先弹窗问一句再开始。默认 20：勾十几个查更新是日常操作，每次都拦一下只会烦；而整库那几千个点错一下就是几分钟（还会连着打几千次网络请求，容易撞 Steam 限流）。",
                 ),
-                note(k, "只影响这三个批量动作。单个 MOD 的启用、校验、删除都不问；选「不询问」就一律直接跑。"),
+                note(
+                    k,
+                    "只影响这三个批量动作。单个 MOD 的启用、校验、删除都不问；选「不询问」就一律直接跑。",
+                ),
             ],
         ))
 }
-
 fn sec_verify(s: &App, k: &Kit) -> El {
+    let t = crate::theme::cur();
     let c = &k.c;
-    // 主线只在校验中 / 跑过至少一次时才在卡头右侧给 chip；默认无
     let badge = if s.audit_running {
-        Some(
-            row()
-                .px(8.0)
-                .py(2.0)
-                .radius(999.0)
-                .fill(accent_soft())
-                .border(1.0, accent_line())
-                .child(
-                    text("校验中".to_owned())
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(accent_text()),
-                ),
-        )
+        Some(chip_accent("校验中", k))
     } else if s.last_verify.is_some() {
-        Some(neutral_chip("上次已完成", k))
+        Some(neutral_chip(
+            if s.last_verify_canceled {
+                "上次已取消"
+            } else {
+                "上次已完成"
+            },
+            k,
+        ))
     } else {
         None
     };
-    let status_line = match s.last_verify {
-        Some((checked, bad, ms)) => {
-            let secs = ms as f32 / 1000.0;
-            if bad == 0 {
-                format!("上次校验：{checked} 个全部通过（{secs:.1} 秒）。")
-            } else {
-                format!("上次校验：{checked} 个中 {bad} 个异常（{secs:.1} 秒）。打开库页的校验对话框或右键「校验」看明细。")
-            }
+    let status_msg: Option<String> = s.last_verify.map(|(checked, bad, ms)| {
+        let secs = ms as f32 / 1000.0;
+        if s.last_verify_canceled {
+            format!("校验已停止：已检查 {checked} 个，{bad} 个异常（{secs:.1} 秒）")
+        } else if bad == 0 {
+            format!("校验完成：{checked} 个全部通过（{secs:.1} 秒）")
+        } else {
+            format!(
+                "校验完成：{} 个通过，{bad} 个异常（{secs:.1} 秒）",
+                checked.saturating_sub(bad)
+            )
         }
-        None => "还没跑过。".to_owned(),
-    };
-    let mut btn_row = row()
-        .gap(8.0)
-        .center_y()
-        .child(button(
+    });
+
+    let (p_percent, p_done, p_total, p_current) = s
+        .audit_progress
+        .lock()
+        .map(|g| (g.percent, g.done, g.total, g.current.clone()))
+        .unwrap_or((0.0, 0, 0, String::new()));
+
+    let lib_name = s.settings.active_library().map(|l| l.name.clone());
+    let can_start = !s.audit_running && lib_name.is_some();
+    let start_title = lib_name
+        .as_ref()
+        .map(|n| format!("校验「{n}」里的全部 MOD"))
+        .unwrap_or_else(|| "先选一个库".to_owned());
+    let start_btn = dim_if(
+        button(
             k,
             if s.audit_running {
                 "校验中…"
@@ -1971,19 +2681,84 @@ fn sec_verify(s: &App, k: &Kit) -> El {
             Some(&VERIFY),
             BtnKind::Normal,
             false,
-            |s: &mut App, _tx: &mut Tx| s.start_audit(crate::audit::JobKind::Verify),
-        ));
+            move |s: &mut App, _tx: &mut Tx| {
+                if can_start {
+                    s.open_verify_steps_dialog();
+                }
+            },
+        ),
+        !can_start,
+    )
+    .label(start_title);
+
+    let mut btn_row = row().gap(8.0).center_y().child(start_btn);
     if s.audit_running {
-        btn_row = btn_row.child(button(
-            k,
-            "停止",
-            None,
-            BtnKind::Ghost,
-            false,
-            |_s: &mut App, _tx: &mut Tx| {},
-        ));
+        let stop_btn = dim_if(
+            button(k, "停止", Some(&X), BtnKind::Ghost, false, |s, _tx| {
+                s.cancel_audit()
+            }),
+            s.verify_cancelling,
+        )
+        .label("当前这条跑完就停");
+        btn_row = btn_row.child(stop_btn);
     } else if s.last_verify.is_some() {
-        btn_row = btn_row.child(link(k, "查看结果", |s, _tx| s.nav = 3));
+        btn_row = btn_row.child(
+            link(k, "查看结果", |s, _tx| s.nav = 3)
+                .label("进度卡片和历史明细在「下载」页"),
+        );
+    }
+
+    let mut left_body: Vec<El> = vec![btn_row];
+    if s.audit_running {
+        let p = (p_percent / 100.0).clamp(0.0, 1.0);
+        let (g1, g2) = crate::theme::accent_grad(&t);
+        let mut track = row()
+            .w_full()
+            .h(6.0)
+            .mt(10.0)
+            .radius(999.0)
+            .fill(crate::theme::tok::fill())
+            .clip_rounded(999.0);
+        if p > 0.0 {
+            track = track.child(
+                row()
+                    .h(6.0)
+                    .grow(p)
+                    .radius(999.0)
+                    .gradient(g1, g2),
+            );
+            if p < 1.0 {
+                track = track.child(row().h(6.0).grow(1.0 - p));
+            }
+        }
+        left_body.push(track);
+        let counter = if p_total > 0 {
+            format!("{p_done} / {p_total}")
+        } else {
+            "正在清点库里的 MOD…".to_owned()
+        };
+        let mut live = row()
+            .w_full()
+            .mt(6.0)
+            .center_y()
+            .child(
+                text(counter)
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(t.text2),
+            );
+        if !p_current.is_empty() {
+            live = live.child(
+                text(format!(" · {p_current}"))
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(t.text2)
+                    .truncate(),
+            );
+        }
+        left_body.push(live);
+    } else if let Some(msg) = status_msg {
+        left_body.push(note(k, &msg));
+    } else {
+        left_body.push(note(k, "还没跑过。"));
     }
     let left = col()
         .w(0.0)
@@ -1991,8 +2766,7 @@ fn sec_verify(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_w(190.0)
         .gap(0.0)
-        .child(btn_row)
-        .child(note(k, &status_line));
+        .children(left_body);
 
     let mut right = col()
         .w(0.0)
@@ -2003,10 +2777,10 @@ fn sec_verify(s: &App, k: &Kit) -> El {
         .child(rich_note(
             k,
             "对**当前库**里的每个 MOD 依次执行下面这些操作（按实际执行顺序，和右键「校验」是同一套逻辑，只是不用一个个点）；点上面的按钮可以只挑其中几项跑：",
-            c.text_faint,
+            t.text3,
             0.0,
         ));
-    let mut steps = col().w_full().gap(5.0).mt(6.0);
+    let mut steps = col().w_full().gap(5.0).mt(6.0).pl(4.0);
     for (i, (title, detail)) in VERIFY_STEPS.iter().enumerate() {
         steps = steps.child(
             row()
@@ -2016,7 +2790,7 @@ fn sec_verify(s: &App, k: &Kit) -> El {
                 .child(
                     text(format!("{}.", i + 1))
                         .font(TextStyle::new(12.0, 400.0).lh(18.6))
-                        .color(c.text_faint),
+                        .color(t.text3),
                 )
                 .child(
                     row().w(0.0).grow(1.0).min_w(0.0).child(rich_line(
@@ -2026,17 +2800,14 @@ fn sec_verify(s: &App, k: &Kit) -> El {
                         18.6,
                         400.0,
                         600.0,
-                        c.text_faint,
+                        t.text3,
                     )),
                 ),
         );
     }
     right = right
         .child(steps)
-        .child(note(
-            k,
-            "全部走完才写 `meta.json`；中途哪一步出错，磁盘上还是上一份记录，不会留半份。",
-        ));
+        .child(note(k, VERIFY_ALWAYS));
 
     card(k, 4, &VERIFY, "MOD 校验", badge)
         .child(
@@ -2055,14 +2826,20 @@ fn sec_verify(s: &App, k: &Kit) -> El {
         // 本卡结尾不是 field，补足 .panel 的 18px 底部内边距（card 自带 4）
         .child(el().h(14.0))
 }
-
 fn sec_proxy(s: &App, k: &Kit) -> El {
     let proxy = s.settings.proxy.clone().unwrap_or_default();
-    let http = s_str(&s.settings.proxy_mode, "none") == "http";
+    let mode_http = s_str(&s.settings.proxy_mode, "none") == "http";
+    let http = s.set_proxy_tab_http || mode_http;
     let accel_on = s.set_accel;
     let badge = if accel_on {
-        pill("Steam 浏览加速", Tone::Neutral, k)
-    } else if http {
+        if s.accel_running {
+            pill("Steam 浏览加速 · 运行中", Tone::Ok, k)
+        } else if s.accel_error.is_some() {
+            pill("Steam 浏览加速 · 未运行", Tone::Bad, k)
+        } else {
+            pill("Steam 浏览加速", Tone::Neutral, k)
+        }
+    } else if mode_http {
         if proxy.is_empty() {
             pill("HTTP 代理未配置", Tone::Bad, k)
         } else {
@@ -2072,6 +2849,7 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
         pill("无代理", Tone::Neutral, k)
     };
 
+    let mode_busy = s.saving_proxy;
     let mut c_el = card(k, 5, &PROXY, "网络设置", Some(badge)).child(field(
         k,
         "全局代理",
@@ -2080,11 +2858,8 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
             thread_group(
                 k,
                 &[("无代理", !http), ("HTTP 代理", http)],
-                true,
-                |s, i| {
-                    s.settings.proxy_mode =
-                        Some(if i == 0 { "none" } else { "http" }.to_owned());
-                },
+                !mode_busy,
+                |s, i| s.pick_proxy_mode(i == 1),
             ),
             note(
                 k,
@@ -2098,8 +2873,10 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
     ));
 
     if http {
+        let can_save = !s.set_proxy_input.text.trim().is_empty() && !s.saving_proxy;
         let mut proxy_row = row()
             .w_full()
+            .flex_wrap()
             .gap(8.0)
             .center_y()
             .child(
@@ -2107,42 +2884,28 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
                     .placeholder("http://127.0.0.1:7890 或 127.0.0.1:7890")
                     .width(Some(360.0))
                     .on_edit(|s: &mut App| &mut s.set_proxy_input)
-                    .on_submit(|s: &mut App, _tx: &mut Tx| {
-                        let v = s.set_proxy_input.text.trim().to_owned();
-                        if !v.is_empty() {
-                            s.settings.proxy = Some(v);
-                            s.settings.proxy_mode = Some("http".to_owned());
-                        }
-                    })
+                    .on_submit(|s: &mut App, _tx: &mut Tx| s.save_proxy(None))
                     .build(k),
-            )
-            .child(button(
-                k,
-                "保存并启用",
-                None,
-                BtnKind::Normal,
-                false,
-                |s: &mut App, _tx: &mut Tx| {
-                    let v = s.set_proxy_input.text.trim().to_owned();
-                    if !v.is_empty() {
-                        s.settings.proxy = Some(v);
-                        s.settings.proxy_mode = Some("http".to_owned());
-                    }
-                },
-            ));
+            );
+        let save_btn = button(
+            k,
+            if s.saving_proxy { "校验中…" } else { "保存并启用" },
+            None,
+            BtnKind::Normal,
+            false,
+            |s: &mut App, _tx: &mut Tx| s.save_proxy(None),
+        );
+        proxy_row = proxy_row.child(dim_if(save_btn, !can_save));
         if !proxy.is_empty() {
-            proxy_row = proxy_row.child(button(
+            let clr = button(
                 k,
                 "清除",
                 None,
                 BtnKind::Ghost,
                 false,
-                |s: &mut App, _tx: &mut Tx| {
-                    s.settings.proxy = None;
-                    s.set_proxy_input = TextEdit::new("");
-                    s.settings.proxy_mode = Some("none".to_owned());
-                },
-            ));
+                |s: &mut App, _tx: &mut Tx| s.save_proxy(Some("")),
+            );
+            proxy_row = proxy_row.child(dim_if(clr, s.saving_proxy));
         }
         let mut body = vec![
             proxy_row,
@@ -2152,10 +2915,61 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
             ),
         ];
         if !proxy.is_empty() {
-            body.push(note(k, &format!("当前已保存：{proxy}")));
+            body.push(rich_note(
+                k,
+                &format!("当前已保存：`{proxy}`"),
+                k.c.text_faint,
+                7.0,
+            ));
         }
         c_el = c_el.child(field(k, "HTTP 代理地址", false, body));
 
+        let mut pass_in = TextInput::new(&s.set_proxy_pass)
+            .placeholder("密码")
+            .width(Some(160.0))
+            .on_edit(|s: &mut App| &mut s.set_proxy_pass)
+            .on_submit(|s: &mut App, _tx: &mut Tx| s.save_proxy_auth());
+        if !s.set_show_proxy_pass {
+            pass_in = pass_in.secure();
+        }
+        let pass_row = row()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .child(row().w(0.0).grow(1.0).min_w(0.0).child(pass_in.build(k)))
+            .child(
+                row()
+                    .w(24.0)
+                    .h(24.0)
+                    .center_y()
+                    .justify_center()
+                    .radius(6.0)
+                    .cursor(rune::Cursor::Pointer)
+                    .hover_fill(crate::theme::tok::hover())
+                    .label(if s.set_show_proxy_pass {
+                        "隐藏密码"
+                    } else {
+                        "显示密码"
+                    })
+                    .on_press(|s: &mut App, _tx: &mut Tx| {
+                        s.set_show_proxy_pass = !s.set_show_proxy_pass
+                    })
+                    .child(
+                        icon(
+                            if s.set_show_proxy_pass {
+                                &EYE_OFF
+                            } else {
+                                &EYE
+                            },
+                            13.0,
+                        )
+                        .color(k.c.text_muted),
+                    ),
+            );
+
+        let auth_disabled = s.saving_proxy_auth
+            || (s.set_proxy_user.text.trim().is_empty()
+                && s.settings.proxy_password.as_deref().unwrap_or("").is_empty());
         let mut auth_row = row()
             .w_full()
             .flex_wrap()
@@ -2166,41 +2980,33 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
                     .placeholder("用户名")
                     .width(Some(170.0))
                     .on_edit(|s: &mut App| &mut s.set_proxy_user)
+                    .on_submit(|s: &mut App, _tx: &mut Tx| s.save_proxy_auth())
                     .build(k),
             )
-            .child(
-                TextInput::new(&s.set_proxy_pass)
-                    .placeholder("密码")
-                    .width(Some(170.0))
-                    .on_edit(|s: &mut App| &mut s.set_proxy_pass)
-                    .build(k),
-            )
-            .child(button(
-                k,
-                "保存",
-                None,
-                BtnKind::Normal,
-                false,
-                |s: &mut App, _tx: &mut Tx| {
-                    let u = s.set_proxy_user.text.trim().to_owned();
-                    let p = s.set_proxy_pass.text.clone();
-                    s.settings.proxy_username = if u.is_empty() { None } else { Some(u) };
-                    s.settings.proxy_password = if p.is_empty() { None } else { Some(p) };
-                    s.toast("已保存代理认证");
-                },
-            ));
-        if !s.set_proxy_user.text.trim().is_empty() {
-            auth_row = auth_row.child(button(
+            .child(row().w(170.0).child(pass_row));
+        let auth_btn = button(
+            k,
+            if s.saving_proxy_auth {
+                "保存中…"
+            } else {
+                "保存"
+            },
+            None,
+            BtnKind::Normal,
+            false,
+            |s: &mut App, _tx: &mut Tx| s.save_proxy_auth(),
+        );
+        auth_row = auth_row.child(dim_if(auth_btn, auth_disabled));
+        if s.settings.proxy_username.is_some() {
+            let cancel_btn = button(
                 k,
                 "取消认证",
                 None,
                 BtnKind::Ghost,
                 false,
-                |s: &mut App, _tx: &mut Tx| {
-                    s.set_proxy_user = TextEdit::new("");
-                    s.set_proxy_pass = TextEdit::new("");
-                },
-            ));
+                |s: &mut App, _tx: &mut Tx| s.clear_proxy_auth(),
+            );
+            auth_row = auth_row.child(dim_if(cancel_btn, s.saving_proxy_auth));
         }
         c_el = c_el.child(field(
             k,
@@ -2217,29 +3023,99 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
     }
 
     let accel = s.set_accel;
+    let accel_busy = s.saving_accel;
     let mut accel_body = vec![
-        thread_group(k, &[("关闭", !accel), ("启用", accel)], true, |s, i| {
-            s.set_accel = i == 1;
-            s.settings.steam_accel = Some(i == 1);
-        }),
+        thread_group(
+            k,
+            &[("关闭", !accel), ("启用", accel)],
+            !accel_busy,
+            |s, i| s.pick_steam_accel(i == 1),
+        ),
         note(
             k,
             "用于代理程序内与 Steam 相关的请求（社区、商店、工坊、Web API、图片与 MOD 下载）：启用后自动开启 IP 优选并从中获取 IP，Steam 相关请求优先经本机加速转发；不可用时回退到全局代理，全局代理未开启则回退到直连。程序内其他请求始终走全局代理，全局代理未开启则直连。",
         ),
     ];
     if accel {
-        accel_body.push(note(
-            k,
-            if http && !proxy.is_empty() {
-                "尚未运行，Steam 相关请求已回退到全局 HTTP 代理。"
-            } else {
-                "尚未运行，Steam 相关请求已回退到直连。"
-            },
-        ));
-        accel_body.push(note(
-            k,
-            "仅在本程序内部跑一个本机回环代理，只接管本程序的 Steam 请求；不改 hosts、不占 443、不装系统根证书、不需管理员授权，关闭或退出即恢复。",
-        ));
+        let status = if s.accel_running {
+            let mut st = format!(
+                "运行中：本程序代理 `127.0.0.1:{}`，覆盖 {} 个 Steam 域名；本次已转发 {} 个请求，失败 {} 个。",
+                s.accel_port,
+                ACCEL_DOMAINS.len(),
+                s.accel_requests,
+                s.accel_failures
+            );
+            let custom = s
+                .settings
+                .download_cdn_ip
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let using_ip = custom.or_else(|| s.cdn_cache.nodes.first().map(|n| n.ip.clone()));
+            if let Some(ip) = using_ip {
+                st.push_str(&format!("优选节点：`{ip}`。"));
+            }
+            st
+        } else if accel_busy {
+            "正在启动本机加速代理，无需管理员授权，稍等片刻。".to_owned()
+        } else if mode_http && !proxy.is_empty() {
+            "尚未运行，Steam 相关请求已回退到全局 HTTP 代理。".to_owned()
+        } else {
+            "尚未运行，Steam 相关请求已回退到直连。".to_owned()
+        };
+        accel_body.push(rich_note(k, &status, k.c.text_muted, 7.0));
+        if let Some(err) = &s.accel_error {
+            accel_body.push(rich_note(k, err, danger_text(), 7.0));
+        }
+        let mut faint_col = col()
+            .w_full()
+            .gap(0.0)
+            .child(rich_note(
+                k,
+                "仅在本程序内部跑一个本机回环代理，只接管本程序的 Steam 请求；不改 hosts、不占 443、不装系统根证书、不需管理员授权，关闭或退出即恢复。",
+                k.c.text_faint,
+                7.0,
+            ))
+            .child(
+                row()
+                    .mt(4.0)
+                    .child(link(
+                        k,
+                        &if s.accel_domains_open {
+                            format!(
+                                "收起已接管域名（{}）",
+                                ACCEL_DOMAINS.len()
+                            )
+                        } else {
+                            format!(
+                                "已接管域名（{}）",
+                                ACCEL_DOMAINS.len()
+                            )
+                        },
+                        |s, _tx| s.accel_domains_open = !s.accel_domains_open,
+                    )),
+            );
+        if s.accel_domains_open {
+            let mut doms = col().w_full().mt(6.0).gap(4.0);
+            for d in ACCEL_DOMAINS.iter() {
+                doms = doms.child(
+                    text((*d).to_owned())
+                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                        .color(k.c.text_muted),
+                );
+            }
+            faint_col = faint_col.child(doms);
+        }
+        accel_body.push(faint_col);
+        if let Some(fp) = &s.accel_fingerprint {
+            accel_body.push(rich_note(
+                k,
+                &format!("本地证书 SHA-256 指纹（仅本程序信任，不装入系统）：`{fp}`"),
+                k.c.text_faint,
+                7.0,
+            ));
+        }
     }
     c_el = c_el.child(field(k, "Steam 浏览加速", false, accel_body));
 
@@ -2253,7 +3129,7 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
                     k,
                     "匿名模式下固定走内置中转 `https://queryfile.l4d2game.workers.dev`（代码在 `server-api/worker-query.js`）：密钥留在 Worker 的 Secret 里，不用自己申请 Steam Web API Key；同一组筛选的列表在边缘缓存 5 分钟，多人共用时不容易撞限流。",
                     k.c.text_faint,
-                    7.0,
+                    0.0,
                 ),
                 rich_note(
                     k,
@@ -2266,11 +3142,15 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
     }
     c_el
 }
-
 fn sec_ip_optimize(s: &App, k: &Kit) -> El {
-    let c = &k.c;
+    let c = crate::theme::cur();
+    let t_border_base = k.c.border_base;
     let on = s.set_ipopt;
-    let badge = pill(if on { "已开启" } else { "已关闭" }, if on { Tone::Ok } else { Tone::Neutral }, k);
+    let badge = pill(
+        if on { "已开启" } else { "已关闭" },
+        if on { Tone::Ok } else { Tone::Neutral },
+        k,
+    );
     let mut c_el = card(k, 6, &CROSSHAIR, "IP 优选", Some(badge)).child(field(
         k,
         "",
@@ -2278,260 +3158,309 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
         vec![switch_line(
             k,
             "启用 IP 优选",
-            &["自动向阿里 / 腾讯 / 360 / Google 的 DoH 查 cdn.steamusercontent.com 的候选 IP（再用几组 ECS 问出别的片区的节点），在本机逐个测速（TCP 握手 + 一次真实 HTTPS 校验），留下最快的节点。Steam 浏览加速启用后会自动从这里获取 IP；下载出口选「IP 优选」时会钉住这里最快的节点。关闭时 Steam 浏览加速会一并关闭，下载出口若为「IP 优选」则切回「跟随网络设置」。"],
+            &["自动向阿里 / 腾讯 / 360 / Google 的 DoH 查 `cdn.steamusercontent.com` 的候选 IP（再用几组 ECS 问出别的片区的节点），在本机逐个测速（TCP 握手 + 一次真实 HTTPS 校验），留下最快的节点。Steam 浏览加速启用后会自动从这里获取 IP；下载出口选「IP 优选」时会钉住这里最快的节点。关闭时 Steam 浏览加速会一并关闭，下载出口若为「IP 优选」则切回「跟随网络设置」。"],
             on,
-            |s| {
-                s.set_ipopt = !s.set_ipopt;
-                s.settings.ip_optimize = Some(s.set_ipopt);
-            },
+            |s| s.toggle_ip_optimize(!s.set_ipopt),
         )],
     ));
-    if on {
-        let custom = s
-            .settings
-            .download_cdn_ip
-            .as_deref()
-            .map(str::trim)
-            .filter(|x| !x.is_empty())
-            .map(str::to_owned);
-        let cache = &s.cdn_cache;
-        let nodes = &cache.nodes;
-        let best = nodes.first();
-        let current_ip = custom.clone().or_else(|| best.map(|n| n.ip.clone()));
-        let age = if cache.measured_at > 0 {
-            format_relative(Some(cache.measured_at))
-        } else {
-            "刚刚".to_owned()
-        };
-        let current_rich = match (&current_ip, &custom) {
-            (Some(ip), Some(_)) => format!("当前节点：`{ip}` · 手动指定"),
-            (Some(ip), None) => format!("当前节点：`{ip}` · 测速于 {age}"),
-            (None, _) => "当前节点：—".to_owned(),
-        };
-        let head_text = if s.cdn_busy {
-            "正在测速…".to_owned()
-        } else if let Some(e) = &s.cdn_error {
-            format!("测速失败：{e}")
-        } else if let Some(b) = best {
-            format!(
-                "上次测速于 {} · 最快 {} · {} ms",
-                format_relative(Some(cache.measured_at)),
-                b.ip,
-                b.latency_ms
-            )
-        } else {
-            "还没有测速结果".to_owned()
-        };
-        let head_color = if s.cdn_error.is_some() && !s.cdn_busy {
-            danger_text()
-        } else {
-            c.text_muted
-        };
-        let t = crate::theme::cur();
-
-        let mut box_el = col()
-            .w_full()
-            .mt(12.0)
-            .px(14.0)
-            .py(12.0)
-            .gap(0.0)
-            .radius(10.0)
-            .border(1.0, t.border)
-            .fill(t.panel2)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(12.0)
-                    .child(
-                        text(head_text)
-                            .font(TextStyle::new(12.5, 400.0))
-                            .color(head_color),
-                    )
-                    .child(button(
-                        k,
-                        if s.cdn_busy { "测速中…" } else { "重新测速" },
-                        None,
-                        BtnKind::Ghost,
-                        true,
-                        |s: &mut App, _tx: &mut Tx| s.start_cdn_measure(),
-                    )),
-            );
-        if nodes.is_empty() {
-            box_el = box_el.child(note(
-                k,
-                "还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。",
-            ));
-        } else {
-            let mut list = col().w_full().mt(10.0).gap(4.0);
-            for (i, n) in nodes.iter().take(12).enumerate() {
-                let ip = n.ip.clone();
-                let ip_copy = n.ip.clone();
-                let label = if custom.as_deref() == Some(n.ip.as_str()) {
-                    "取消"
-                } else {
-                    "指定"
-                };
-                let is_custom = custom.as_deref() == Some(n.ip.as_str());
-                let using = current_ip.as_deref() == Some(n.ip.as_str());
-                let is_best = i == 0;
-                let r = row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(7.0)
-                    .fill(if using { accent_soft() } else { t.panel })
-                    .border(
-                        1.0,
-                        if using || is_best {
-                            crate::theme::tok::accent_ring()
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
-                    .child(
-                        row()
-                            .w(104.0)
-                            .cursor(rune::Cursor::Pointer)
-                            .label("点击复制 IP")
-                            .on_press(move |_s: &mut App, tx: &mut Tx| tx.copy(ip_copy.clone()))
-                            .child(
-                                text(n.ip.clone())
-                                    .font(TextStyle::new(12.0, 400.0).mono())
-                                    .color(if is_best || using { t.text } else { t.text2 }),
-                            ),
-                    )
-                    .child(
-                        row().w(62.0).child(
-                            text(n.geo.clone().unwrap_or_default())
-                                .font(TextStyle::new(12.0, 400.0))
-                                .color(t.text2)
-                                .truncate(),
-                        ),
-                    )
-                    .child(
-                        row().w(52.0).justify_end().child(
-                            text(format!("{} ms", n.latency_ms))
-                                .font(TextStyle::new(12.5, 400.0).features("'tnum' 1"))
-                                .color(t.text2),
-                        ),
-                    )
-                    .child(
-                        row().w(0.0).grow(1.0).min_w(0.0).justify_end().child(
-                            text(n.source.clone().unwrap_or_default())
-                                .font(TextStyle::new(11.5, 400.0))
-                                .color(t.text3)
-                                .truncate(),
-                        ),
-                    )
-                    .child(
-                        row().w(52.0).justify_end().child(
-                            if using || is_best {
-                                row()
-                                    .px(6.0)
-                                    .py(1.0)
-                                    .radius(999.0)
-                                    .border(1.0, accent_line())
-                                    .child(
-                                        text(if using { "使用中" } else { "最快" }.to_owned())
-                                            .font(TextStyle::new(11.0, 400.0))
-                                            .color(accent()),
-                                    )
-                            } else {
-                                el().w(52.0)
-                            },
-                        ),
-                    )
-                    .child(
-                        row()
-                            .h(20.0)
-                            .px(7.0)
-                            .center_y()
-                            .radius(6.0)
-                            .border(1.0, if is_custom { accent_line() } else { t.border })
-                            .fill(if is_custom { accent_soft() } else { t.panel })
-                            .hover_border(crate::theme::tok::accent_ring())
-                            .cursor(rune::Cursor::Pointer)
-                            .label(if is_custom {
-                                "取消指定，回到自动选优"
-                            } else {
-                                "固定使用该节点"
-                            })
-                            .on_press(move |s: &mut App, _tx: &mut Tx| {
-                                if s.settings.download_cdn_ip.as_deref() == Some(ip.as_str()) {
-                                    s.settings.download_cdn_ip = None;
-                                    s.set_cdn_ip = TextEdit::new("");
-                                } else {
-                                    s.settings.download_cdn_ip = Some(ip.clone());
-                                    s.set_cdn_ip = TextEdit::new(&ip);
-                                }
-                            })
-                            .child(
-                                text(label.to_owned())
-                                    .font(TextStyle::new(11.0, 400.0))
-                                    .color(if is_custom { accent_text() } else { t.text2 }),
-                            ),
-                    );
-                list = list.child(r);
-            }
-            if nodes.len() > 12 {
-                list = list.child(note(
-                    k,
-                    &format!("共 {} 个可用节点，这里列出最快的 12 个。", nodes.len()),
-                ));
-            }
-            box_el = box_el.child(list);
-        }
-        box_el = box_el
-            .child(
-                text("手动指定节点（可选）")
-                    .font(TextStyle::new(11.0, 400.0).tracking(0.3))
-                    .color(c.text_faint)
-                    .mt(14.0)
-                    .mb(6.0),
-            )
-            .child(
-                row().w_full().child(
-                    row().w(0.0).grow(1.0).min_w(0.0).child(
-                        TextInput::new(&s.set_cdn_ip)
-                            .placeholder("例如 203.0.113.10，留空 = 自动选优")
-                            .width(None)
-                            .text_style(TextStyle::new(12.0, 400.0).mono())
-                            .on_edit(|s: &mut App| &mut s.set_cdn_ip)
-                            .on_submit(|s: &mut App, _tx: &mut Tx| {
-                                let v = s.set_cdn_ip.text.trim().to_owned();
-                                s.settings.download_cdn_ip =
-                                    if v.is_empty() { None } else { Some(v) };
-                                s.toast("已保存 CDN 节点");
-                            })
-                            .build(k),
-                    ),
-                ),
-            )
-            .child(note(
-                k,
-                "不填就用测速最快的那一个；列表行尾的「指定」是同一个开关，点一次固定、再点一次取消。填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。内网 / 回环 / 非法地址会被自动清空，回到自动选优。",
-            ));
-        let mut ip_notes = vec![rich_note(k, &current_rich, c.text_faint, 0.0)];
-        if s.set_accel {
-            ip_notes.push(rich_note(
-                k,
-                "正在使用这里的优选 IP：Steam 浏览加速。",
-                c.text_faint,
-                7.0,
-            ));
-        }
-        ip_notes.push(box_el);
-        c_el = c_el.child(field(k, "", false, ip_notes));
+    if !on {
+        return c_el;
     }
+
+    let custom = s
+        .settings
+        .download_cdn_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_owned);
+    let cache = &s.cdn_cache;
+    let nodes = &cache.nodes;
+    let best = nodes.first();
+    let current_ip = custom.clone().or_else(|| best.map(|n| n.ip.clone()));
+    let egress_text = if let Some(ip) = &custom {
+        format!("{ip} · 手动指定")
+    } else if let Some(b) = best {
+        match b.geo.as_deref().filter(|g| !g.is_empty()) {
+            Some(geo) => format!("{} · {geo} · {} ms", b.ip, b.latency_ms),
+            None => format!("{} · {} ms", b.ip, b.latency_ms),
+        }
+    } else {
+        "还没测过速".to_owned()
+    };
+    let mut cur_line = format!("当前节点：`{egress_text}`");
+    if !nodes.is_empty() && cache.measured_at > 0 {
+        cur_line.push_str(&format!(
+            " · 测速于 {}",
+            format_relative(Some(cache.measured_at))
+        ));
+    }
+    let mut using_parts: Vec<&str> = Vec::new();
+    if s.set_accel && s.accel_running {
+        using_parts.push("Steam 浏览加速");
+    }
+    if s_str(&s.settings.download_egress, "follow") == "cdn" {
+        using_parts.push("下载出口「IP 优选」");
+    }
+    let using_text = using_parts.join("、");
+
+    let bg = crate::theme::tok::panel2();
+    let state_text = if s.cdn_busy {
+        if s.cdn_message.is_empty() {
+            "正在测速…".to_owned()
+        } else {
+            s.cdn_message.clone()
+        }
+    } else if let Some(e) = &s.cdn_error {
+        e.clone()
+    } else if nodes.is_empty() {
+        "从未测速".to_owned()
+    } else {
+        format!("测速于 {}", format_relative(Some(cache.measured_at)))
+    };
+    let state_err = !s.cdn_busy && s.cdn_error.is_some();
+    let progress = s
+        .cdn_progress
+        .lock()
+        .ok()
+        .map(|g| g.percent.clamp(0.0, 100.0))
+        .unwrap_or(0.0);
+
+    let mut head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            text(state_text)
+                .font(TextStyle::new(12.5, 400.0).lh(19.0))
+                .color(if state_err { danger_text() } else { c.text2 })
+                .wrap(),
+        )
+        .child(dim_if(
+            button(
+                k,
+                if s.cdn_busy { "停止测速" } else { "重新测速" },
+                None,
+                BtnKind::Ghost,
+                true,
+                |s: &mut App, _tx: &mut Tx| {
+                    if s.cdn_busy {
+                        s.cancel_cdn_measure();
+                    } else {
+                        s.start_cdn_measure();
+                    }
+                },
+            ),
+            s.cdn_cancelling,
+        ));
+
+    let mut box_el = col()
+        .w_full()
+        .mt(12.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(0.0)
+        .radius(10.0)
+        .border(1.0, t_border_base)
+        .fill(bg)
+        .child(head);
+
+    if s.cdn_busy {
+        let p = progress / 100.0;
+        let mut bar = row()
+            .w_full()
+            .h(4.0)
+            .mt(8.0)
+            .mb(4.0)
+            .radius(999.0)
+            .fill(t_border_base);
+        if p > 0.0 {
+            bar = bar.child(
+                row()
+                    .h(4.0)
+                    .grow(p)
+                    .radius(999.0)
+                    .fill(accent()),
+            );
+            if p < 1.0 {
+                bar = bar.child(row().h(4.0).grow(1.0 - p));
+            }
+        }
+        box_el = box_el.child(bar);
+    }
+
+    if nodes.is_empty() {
+        box_el = box_el.child(note(
+            k,
+            "还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。",
+        ));
+    } else {
+        let mut list = col().w_full().mt(10.0).gap(2.0);
+        for (i, n) in nodes.iter().take(12).enumerate() {
+            let ip = n.ip.clone();
+            let ip_copy = n.ip.clone();
+            let is_custom = custom.as_deref() == Some(n.ip.as_str());
+            let using = current_ip.as_deref() == Some(n.ip.as_str());
+            let is_best = i == 0;
+            let row_bg = if using {
+                accent_soft()
+            } else if is_best {
+                c.panel
+            } else {
+                Color::TRANSPARENT
+            };
+            let r = row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(7.0)
+                .fill(row_bg)
+                .border(
+                    1.0,
+                    if using || is_best {
+                        crate::theme::tok::accent_ring()
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(
+                    row()
+                        .w(104.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .label("点击复制 IP")
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            tx.copy(ip_copy.clone());
+                            s.toast(format!("已复制 {ip_copy}"));
+                        })
+                        .child(
+                            text(n.ip.clone())
+                                .font(TextStyle::new(11.5, 400.0).mono())
+                                .color(if is_best || using { c.text } else { c.text2 }),
+                        ),
+                )
+                .child(
+                    row().w(62.0).child(
+                        text(n.geo.clone().unwrap_or_default())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text2)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    row().w(52.0).justify_end().child(
+                        text(format!("{} ms", n.latency_ms))
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text2),
+                    ),
+                )
+                .child(
+                    row().w(0.0).grow(1.0).min_w(0.0).justify_end().child(
+                        text(n.source.clone().unwrap_or_default())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text3)
+                            .truncate(),
+                    ),
+                );
+            let tag_el: El = if using || is_best {
+                row()
+                    .h(20.0)
+                    .px(7.0)
+                    .center_y()
+                    .radius(999.0)
+                    .border(1.0, accent_line())
+                    .child(
+                        text(if using { "使用中" } else { "最快" }.to_owned())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(accent_text()),
+                    )
+            } else {
+                el().w(0.0)
+            };
+            let r = if using || is_best {
+                r.child(row().w(52.0).justify_end().child(tag_el))
+            } else {
+                r.child(row().w(52.0))
+            };
+            let spec_btn = row()
+                .h(20.0)
+                .px(7.0)
+                .center_y()
+                .radius(6.0)
+                .border(
+                    1.0,
+                    if is_custom { accent_line() } else { t_border_base },
+                )
+                .fill(if is_custom {
+                    accent_soft()
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_border(crate::theme::tok::accent_ring())
+                .cursor(rune::Cursor::Pointer)
+                .label(if is_custom {
+                    "取消指定，回到自动选优"
+                } else {
+                    "固定使用该节点"
+                })
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.specify_cdn_ip(&ip))
+                .child(
+                    text(if is_custom { "取消" } else { "指定" }.to_owned())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(if is_custom { accent_text() } else { c.text2 }),
+                );
+            list = list.child(r.child(spec_btn));
+        }
+        if nodes.len() > 12 {
+            list = list.child(note(
+                k,
+                &format!("共 {} 个可用节点，这里列出最快的 12 个。", nodes.len()),
+            ));
+        }
+        box_el = box_el.child(list);
+    }
+
+    box_el = box_el
+        .child(
+            text("手动指定节点（可选）".to_owned())
+                .font(TextStyle::new(11.0, 400.0).tracking(0.3))
+                .color(k.c.text_faint)
+                .mt(14.0)
+                .mb(6.0),
+        )
+        .child(
+            row().w_full().child(
+                row().w(0.0).grow(1.0).min_w(0.0).child(
+                    TextInput::new(&s.set_cdn_ip)
+                        .placeholder("例如 203.0.113.10，留空 = 自动选优")
+                        .width(None)
+                        .text_style(TextStyle::new(12.0, 400.0).mono())
+                        .on_edit(|s: &mut App| &mut s.set_cdn_ip)
+                        .on_submit(|s: &mut App, _tx: &mut Tx| s.save_cdn_ip())
+                        .on_blur(|s: &mut App, _tx: &mut Tx| s.save_cdn_ip())
+                        .build(k),
+                ),
+            ),
+        )
+        .child(note(
+            k,
+            "不填就用测速最快的那一个；列表行尾的「指定」是同一个开关，点一次固定、再点一次取消。填了它就只用这一个 IP、不再自动测速——是「优选出来的也不好使」时的逃生口。内网 / 回环 / 非法地址会被自动清空，回到自动选优。",
+        ));
+
+    let mut notes = vec![rich_note(k, &cur_line, k.c.text_muted, 0.0)];
+    if !using_text.is_empty() {
+        notes.push(note(k, &format!("正在使用这里的优选 IP：{using_text}。")));
+    }
+    notes.push(box_el);
+    c_el = c_el.child(field(k, "", false, notes));
     c_el
 }
-
 fn sec_netcheck(s: &App, k: &Kit) -> El {
-    let c = &k.c;
+    let c = crate::theme::cur();
+    let t_border_strong = k.c.border_strong;
+    let tb = k.c.border_base;
     let badge = if s.net_busy {
         pill("测试中", Tone::Neutral, k)
     } else if let Some(r) = &s.net_report {
@@ -2549,47 +3478,39 @@ fn sec_netcheck(s: &App, k: &Kit) -> El {
         .mt(8.0)
         .gap(10.0)
         .center_y()
-        .child(button(
-            k,
-            if s.net_busy {
-                "测试中…"
-            } else if s.net_report.is_some() {
-                "重新测试"
-            } else {
-                "开始测试"
-            },
-            Some(&REFRESH),
-            BtnKind::Normal,
-            false,
-            |s: &mut App, _tx: &mut Tx| s.start_netcheck(),
+        .child(dim_if(
+            button(
+                k,
+                if s.net_busy {
+                    "测试中…"
+                } else if s.net_report.is_some() {
+                    "重新测试"
+                } else {
+                    "开始测试"
+                },
+                Some(&REFRESH),
+                BtnKind::Normal,
+                false,
+                |s: &mut App, _tx: &mut Tx| s.start_netcheck(),
+            ),
+            s.net_busy,
         ));
     if let Some(r) = &s.net_report {
-        let skipped = r
-            .items
-            .iter()
-            .filter(|i| i.state == crate::diag::CheckState::Skip)
-            .count();
         let parse = if let Some(p) = crate::diag::proxy_of(&s.settings) {
             format!("代理 {p}")
-        } else if s_bool(s.settings.steam_accel, false) {
+        } else if s.set_accel && s.accel_running {
             "Steam 浏览加速".to_owned()
         } else {
             "直连".to_owned()
         };
-        let mut meta = format!("下载 {} · 解析 {}", r.egress, parse);
-        if r.failed > 0 {
-            meta.push_str(&format!(" · {} 通", r.passed));
-        } else {
-            meta.push_str(&format!(" · {} 通", r.passed));
-        }
-        if skipped > 0 {
-            meta.push_str(&format!("，{skipped} 跳过"));
-        }
-        meta.push_str(&format!(" · {} ms", r.elapsed_ms));
+        let meta = format!(
+            "下载 {} · 解析 {} · {} 通 · {} ms",
+            r.egress, parse, r.passed, r.elapsed_ms
+        );
         test_row = test_row.child(
             text(meta)
                 .font(TextStyle::new(11.5, 400.0).mono())
-                .color(c.text_faint),
+                .color(c.text3),
         );
     }
     let mut body: Vec<El> = vec![
@@ -2599,24 +3520,23 @@ fn sec_netcheck(s: &App, k: &Kit) -> El {
         ),
         test_row,
     ];
+    if let Some(e) = &s.net_error {
+        body.push(note_colored(k, e, danger_text()));
+    }
     if let Some(r) = &s.net_report {
         let t = crate::theme::cur();
-        let mut list = col()
-            .w_full()
-            .mt(8.0)
-            .gap(0.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::line_soft());
+        let mut list = col().w_full().mt(8.0).gap(0.0);
         for (i, it) in r.items.iter().enumerate() {
             let skip = it.state == crate::diag::CheckState::Skip;
             let dot_color = match it.state {
-                crate::diag::CheckState::Ok => t.ok,
-                crate::diag::CheckState::Slow | crate::diag::CheckState::Warn => t.warn,
-                crate::diag::CheckState::Fail => t.danger,
+                crate::diag::CheckState::Ok => ok_text(),
+                crate::diag::CheckState::Slow | crate::diag::CheckState::Warn => warn_text(),
+                crate::diag::CheckState::Fail => danger_text(),
                 crate::diag::CheckState::Skip => Color::TRANSPARENT,
             };
             let mut dot_el = row().w(7.0).h(7.0).mt(6.0).radius(999.0).fill(dot_color);
             if skip {
-                dot_el = dot_el.border(1.5, t.border_strong);
+                dot_el = dot_el.border(1.5, t_border_strong);
             }
             let detail_color = if it.state == crate::diag::CheckState::Fail {
                 danger_text()
@@ -2640,20 +3560,14 @@ fn sec_netcheck(s: &App, k: &Kit) -> El {
                             .truncate(),
                     ),
                 );
-            let combined;
-            let mut spans = Vec::new();
-            if it.latency_ms > 0 && !skip {
+            let detail_el = if it.latency_ms > 0 && !skip {
                 let lat = format!("{} ms", it.latency_ms);
-                combined = format!("{}  {}", it.detail, lat);
-                let start = combined.len() - lat.len();
-                spans.push(rune::Span::new(start, combined.len()).color(t.text3));
+                let combined = format!("{}  {}", it.detail, lat);
+                let end = combined.len();
+                let start = end - lat.len();
+                rune::rich(combined, vec![rune::Span::new(start, end).color(t.text3)])
             } else {
-                combined = it.detail.clone();
-            }
-            let detail_el = if spans.is_empty() {
-                text(combined)
-            } else {
-                rune::rich(combined, spans)
+                text(it.detail.clone())
             };
             let detail_el = detail_el
                 .font(TextStyle::new(11.5, 400.0).lh(17.825))
@@ -2688,7 +3602,8 @@ fn sec_netcheck(s: &App, k: &Kit) -> El {
                 row_el = row_el.opacity(0.62);
             }
             if i + 1 < r.items.len() {
-                row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::line_soft());
+                row_el =
+                    row_el.border_sides([0.0, 0.0, 1.0, 0.0], crate::theme::tok::line_soft());
             }
             list = list.child(row_el);
         }
@@ -2700,7 +3615,11 @@ fn sec_netcheck(s: &App, k: &Kit) -> El {
 
 fn sec_servers(s: &App, k: &Kit) -> El {
     let via = s_bool(s.settings.server_via_proxy, false);
-    let badge = pill(if via { "经代理" } else { "直连" }, if via { Tone::Ok } else { Tone::Neutral }, k);
+    let badge = pill(
+        if via { "经代理" } else { "直连" },
+        if via { Tone::Ok } else { Tone::Neutral },
+        k,
+    );
     card(k, 8, &SERVERS, "服务器搜索", Some(badge)).child(field(
         k,
         "",
@@ -2729,8 +3648,6 @@ fn sec_update(s: &App, k: &Kit) -> El {
         "只收正式发布：新功能先在测试版里放一阵，确认没大问题再进这里。"
     };
 
-    let stored_url = s.settings.update_url.clone().unwrap_or_default();
-    let url_edited = s.set_update_url.text.trim() != stored_url.trim();
     let mut url_row = row()
         .w_full()
         .gap(8.0)
@@ -2740,50 +3657,89 @@ fn sec_update(s: &App, k: &Kit) -> El {
                 TextInput::new(&s.set_update_url)
                     .placeholder("留空使用默认地址")
                     .width(None)
-                    .height(34.0)
-                    .text_style(TextStyle::new(14.0, 400.0))
+                    .text_style(TextStyle::new(13.0, 400.0))
                     .on_edit(|s: &mut App| &mut s.set_update_url)
+                    .on_focus_change(|s: &mut App, focused: bool, _tx: &mut Tx| {
+                        if focused {
+                            s.set_url_edited = true;
+                        }
+                    })
+                    .on_submit(|s: &mut App, _tx: &mut Tx| s.save_update_url())
                     .build(k),
             ),
         );
-    let mut save_url = button(
-        k,
-        "保存",
-        None,
-        BtnKind::Normal,
-        true,
-        |s: &mut App, _tx: &mut Tx| {
-            let v = s.set_update_url.text.trim().to_owned();
-            s.settings.update_url = if v.is_empty() { None } else { Some(v) };
-        },
+    let save_url = dim_if(
+        button(
+            k,
+            "保存",
+            None,
+            BtnKind::Normal,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.save_update_url(),
+        ),
+        !s.set_url_edited,
     );
-    if !url_edited {
-        save_url = save_url.opacity(0.45);
-    }
     url_row = url_row.child(save_url);
 
     let current_ver = format!("v{}", crate::theme::VERSION);
-    // 手动检查那一行右侧：有新版本 → 主色小按钮；已是最新 → 灰字
-    let check_extra: Option<El> = match &s.app_update_result {
-        Some(Ok(uc)) if uc.newer => Some(button(
+    let mut manual_row = row().gap(8.0).center_y().child(dim_if(
+        button(
             k,
-            &format!("有新版本 v{}", uc.latest),
-            None,
-            BtnKind::Primary,
+            if s.app_update_busy {
+                "检查中…"
+            } else {
+                "检查更新"
+            },
+            Some(&REFRESH),
+            BtnKind::Normal,
             true,
-            |_s: &mut App, _tx: &mut Tx| {},
-        )),
-        Some(Ok(uc)) => Some(
-            text(format!("已是最新（{}）", uc.current))
-                .font(TextStyle::new(11.5, 400.0).lh(18.4))
-                .color(crate::theme::cur().text3),
+            |s: &mut App, _tx: &mut Tx| s.start_app_update_check(),
         ),
-        _ => None,
-    };
-    let check_err: Option<String> = match &s.app_update_result {
-        Some(Err(e)) => Some(e.clone()),
-        _ => None,
-    };
+        s.app_update_busy,
+    ));
+    let mut check_err: Option<String> = None;
+    match &s.app_update_result {
+        Some(Ok(uc)) if uc.newer => {
+            manual_row = manual_row.child(button(
+                k,
+                &format!("有新版本 v{}", uc.latest),
+                None,
+                BtnKind::Primary,
+                true,
+                |s: &mut App, _tx: &mut Tx| s.update_info_open = true,
+            ));
+        }
+        Some(Ok(uc)) => {
+            manual_row = manual_row.child(
+                text(format!("已是最新（{}）", uc.current))
+                    .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                    .color(k.c.text_muted),
+            );
+        }
+        Some(Err(e)) => {
+            check_err = Some(e.clone());
+        }
+        None => {}
+    }
+
+    let mut manual_body = vec![
+        manual_row,
+        note(
+            k,
+            &format!(
+                "查到的版本会跟当前 {current_ver} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里的版本号带 `-beta` 后缀。"
+            ),
+        ),
+    ];
+    if let Some(err) = check_err {
+        manual_body.push(note_warn(k, &format!("上次检查没成功：{err}")));
+    } else if let Some(at) = s.settings.update_last_check {
+        manual_body.push(note_colored(
+            k,
+            &format!("上次检查：{}", format_checked_at(at)),
+            k.c.text_faint,
+        ));
+    }
 
     card(k, 9, &UPDATE, "在线更新", Some(badge))
         .child(field(
@@ -2795,10 +3751,7 @@ fn sec_update(s: &App, k: &Kit) -> El {
                     k,
                     &[("稳定版", channel != "beta"), ("测试版", channel == "beta")],
                     true,
-                    |s, i| {
-                        s.settings.update_channel =
-                            Some(if i == 0 { "stable" } else { "beta" }.to_owned());
-                    },
+                    |s, i| s.pick_update_channel(if i == 0 { "stable" } else { "beta" }),
                 ),
                 note(k, hint),
             ],
@@ -2812,52 +3765,10 @@ fn sec_update(s: &App, k: &Kit) -> El {
                 "启动时自动检查更新",
                 &["打开后每次启动静默查一次：有新版本才弹窗，没新版本或断网都一声不吭。"],
                 auto,
-                |s| flip(&mut s.settings.auto_check_update, true),
+                |s| s.toggle_auto_check_update(!s_bool(s.settings.auto_check_update, true)),
             )],
         ))
-        .child(field(
-            k,
-            "手动检查",
-            false,
-            {
-                let mut r = row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(button(
-                        k,
-                        if s.app_update_busy {
-                            "检查中…"
-                        } else {
-                            "检查更新"
-                        },
-                        Some(&REFRESH),
-                        BtnKind::Normal,
-                        true,
-                        |s: &mut App, _tx: &mut Tx| s.start_app_update_check(),
-                    ));
-                if let Some(extra) = check_extra {
-                    r = r.child(extra);
-                }
-                let mut body = vec![
-                    r,
-                    note(
-                        k,
-                        &format!(
-                            "查到的版本会跟当前 {current_ver} 比较（这一栏是手上这版程序，不随频道变）；「测试版」频道里的版本号带 `-beta` 后缀。"
-                        ),
-                    ),
-                ];
-                if let Some(err) = check_err {
-                    body.push(note_warn(k, &format!("上次检查没成功：{err}")));
-                } else if let Some(at) = s.settings.update_last_check {
-                    body.push(note(
-                        k,
-                        &format!("上次检查：{}", format_relative(Some(at))),
-                    ));
-                }
-                body
-            },
-        ))
+        .child(field(k, "手动检查", false, manual_body))
         .child(field(
             k,
             "更新地址（latest.json）",
@@ -2872,9 +3783,13 @@ fn sec_update(s: &App, k: &Kit) -> El {
 fn sec_debug(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let dbg = s_bool(s.settings.debug_mode, false);
-    let fps = s_bool(s.settings.show_fps, true);
+    let fps = s_bool(s.settings.show_fps, false);
     let exp = s_bool(s.settings.experimental_features, true);
-    let badge = pill(if dbg { "已开启" } else { "已关闭" }, if dbg { Tone::Ok } else { Tone::Neutral }, k);
+    let badge = pill(
+        if dbg { "已开启" } else { "已关闭" },
+        if dbg { Tone::Ok } else { Tone::Neutral },
+        k,
+    );
 
     let shortcut = s
         .settings
@@ -2884,6 +3799,61 @@ fn sec_debug(s: &App, k: &Kit) -> El {
         .filter(|v| !v.is_empty())
         .unwrap_or("Ctrl+F12")
         .to_owned();
+    let recording = s.recording_shortcut;
+    let key_label = if recording {
+        if s.record_hint.is_empty() {
+            "请按下组合键…".to_owned()
+        } else {
+            s.record_hint.clone()
+        }
+    } else {
+        shortcut.clone()
+    };
+    let mut key_btn = row()
+        .min_w(150.0)
+        .h(34.0)
+        .px(14.0)
+        .center_y()
+        .radius(6.0)
+        .border(
+            1.0,
+            if recording {
+                accent_line()
+            } else {
+                c.border_strong
+            },
+        )
+        .fill(if recording {
+            accent_soft()
+        } else {
+            crate::theme::tok::panel()
+        })
+        .hover_border(crate::theme::tok::accent_line())
+        .cursor(rune::Cursor::Pointer)
+        .label(if recording {
+            "按 Esc 取消录制"
+        } else {
+            "点一下，再按下新的组合键"
+        })
+        .on_press(|s: &mut App, _tx: &mut Tx| {
+            if s.recording_shortcut {
+                s.recording_shortcut = false;
+                s.record_hint.clear();
+            } else {
+                s.recording_shortcut = true;
+                s.record_hint.clear();
+            }
+        })
+        .child(
+            text(key_label)
+                .font(TextStyle::new(12.5, 500.0).mono().tracking(0.3))
+                .color(if recording {
+                    accent_text()
+                } else {
+                    c.text_base
+                }),
+        );
+
     card(k, 10, &BUG, "调试模式", Some(badge))
         .child(field(
             k,
@@ -2903,23 +3873,10 @@ fn sec_debug(s: &App, k: &Kit) -> El {
             false,
             vec![
                 row()
+                    .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(
-                        row()
-                            .min_w(150.0)
-                            .h(34.0)
-                            .px(14.0)
-                            .center_y()
-                            .radius(6.0)
-                            .border(1.0, c.border_strong)
-                            .fill(crate::theme::tok::panel())
-                            .child(
-                                text(shortcut.clone())
-                                    .font(TextStyle::new(12.5, 500.0).tracking(0.3))
-                                    .color(c.text_base),
-                            ),
-                    )
+                    .child(key_btn)
                     .child(button(
                         k,
                         "恢复默认",
@@ -2928,12 +3885,16 @@ fn sec_debug(s: &App, k: &Kit) -> El {
                         true,
                         |s: &mut App, _tx: &mut Tx| {
                             s.settings.debug_shortcut = Some("Ctrl+F12".to_owned());
+                            s.recording_shortcut = false;
+                            s.record_hint.clear();
                             s.toast("快捷键已恢复默认 Ctrl+F12");
                         },
                     )),
-                note(
+                rich_note(
                     k,
-                    "默认 Ctrl+F12。只在程序窗口处于最前（有焦点）时生效，不会抢游戏或其它软件里的按键。",
+                    "默认 `Ctrl+F12`。只在程序窗口处于最前（有焦点）时生效，不会抢游戏或其它软件里的按键。",
+                    k.c.text_faint,
+                    7.0,
                 ),
             ],
         ))
@@ -2946,7 +3907,7 @@ fn sec_debug(s: &App, k: &Kit) -> El {
                 "性能检测",
                 &["标题栏左侧常驻帧率（带最近 6 秒折线）、本程序占用的 CPU、内存与 GPU。翻长列表、切主题、开抽屉时掉不掉帧、吃多少资源，一眼就能看出来。平时不必一直开着——截图、录屏时它也会一起被拍进去。"],
                 fps,
-                |s| flip(&mut s.settings.show_fps, true),
+                |s| flip(&mut s.settings.show_fps, false),
             )],
         ))
         .child(field(
@@ -2964,17 +3925,13 @@ fn sec_debug(s: &App, k: &Kit) -> El {
 }
 
 fn sec_download(s: &App, k: &Kit) -> El {
+    let c = &k.c;
     let threads = s_u32(s.settings.download_threads, 4);
-    let badge_text = if threads > 1 {
-        format!("{threads} 线程")
+    let badge = if threads > 1 {
+        pill(&format!("{threads} 线程"), Tone::Ok, k)
     } else {
-        "单线程".to_owned()
+        pill("单线程", Tone::Neutral, k)
     };
-    let badge = pill(
-        &badge_text,
-        if threads > 1 { Tone::Ok } else { Tone::Neutral },
-        k,
-    );
 
     let thread_opts: Vec<(&str, bool)> = [1u32, 2, 4, 8, 16]
         .iter()
@@ -2990,38 +3947,99 @@ fn sec_download(s: &App, k: &Kit) -> El {
         })
         .collect();
 
-    let strategy = s.set_strategy;
-    let block = s.set_block_mb;
-    let block_enabled = strategy == 0;
-    let block_opts: Vec<(&str, bool)> = [1u32, 2, 4, 8, 16]
+    let strategy = s_str(&s.settings.download_strategy, "queue");
+    let block = s.settings.download_block_mb.unwrap_or(8) as u32;
+    let block_enabled = strategy == "queue";
+    let block_opts: Vec<(String, bool)> = [1u32, 2, 4, 8, 16]
         .iter()
-        .map(|&n| {
-            let l: &'static str = match n {
-                1 => "1 MB",
-                2 => "2 MB",
-                4 => "4 MB",
-                8 => "8 MB",
-                _ => "16 MB",
-            };
-            (l, block == n)
-        })
+        .map(|&n| (format!("{n} MB"), block == n))
+        .collect();
+    let block_refs: Vec<(&str, bool)> = block_opts
+        .iter()
+        .map(|(l, a)| (l.as_str(), *a))
         .collect();
 
     let conc = s_u32(s.settings.max_concurrent_downloads, 2);
-    let conc_opts: Vec<(&str, bool)> = [
-        ("1 个", conc == 1),
-        ("2 个", conc == 2),
-        ("3 个", conc == 3),
-        ("4 个", conc == 4),
-        ("5 个", conc == 5),
-    ]
-    .to_vec();
+    let conc_opts: Vec<(String, bool)> = [1u32, 2, 3, 4, 5]
+        .iter()
+        .map(|&n| (format!("{n} 个"), conc == n))
+        .collect();
+    let conc_refs: Vec<(&str, bool)> = conc_opts
+        .iter()
+        .map(|(l, a)| (l.as_str(), *a))
+        .collect();
 
     let egress = s_str(&s.settings.download_egress, "follow");
     let verify = s_bool(s.settings.verify_downloads, true);
     let notify = s_bool(s.settings.notifications, true);
     let auto_enable = s_bool(s.settings.auto_enable_after_download, false);
     let keep_old = s_bool(s.settings.keep_old_version_on_update, true);
+
+    let proxy = s.settings.proxy.clone().unwrap_or_default();
+    let proxy_mode_http = s_str(&s.settings.proxy_mode, "none") == "http";
+    let accel_on = s.set_accel;
+    let custom_ip = s
+        .settings
+        .download_cdn_ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
+    let using_ip = custom_ip.or_else(|| s.cdn_cache.nodes.first().map(|n| n.ip.clone()));
+    let egress_text = if egress == "cdn" {
+        match using_ip {
+            Some(ip) => format!("IP 优选 · 节点 {ip}"),
+            None => "IP 优选（按系统 DNS）".to_owned(),
+        }
+    } else if egress == "direct" {
+        "直连（不走代理与 Steam 浏览加速）".to_owned()
+    } else if egress == "proxy" {
+        if !proxy.is_empty() {
+            format!("代理（固定走 {proxy}）")
+        } else {
+            "代理（未填写 HTTP 代理地址，按直连处理）".to_owned()
+        }
+    } else if accel_on && s.accel_running {
+        if proxy_mode_http && !proxy.is_empty() {
+            format!("跟随网络设置 · 经 Steam 浏览加速（不可用时回退 HTTP 代理 {proxy}）")
+        } else {
+            "跟随网络设置 · 经 Steam 浏览加速".to_owned()
+        }
+    } else if accel_on {
+        if proxy_mode_http && !proxy.is_empty() {
+            format!("跟随网络设置 · Steam 浏览加速未运行（回退 HTTP 代理 {proxy}）")
+        } else {
+            "跟随网络设置 · Steam 浏览加速未运行（回退直连）".to_owned()
+        }
+    } else if proxy_mode_http {
+        if !proxy.is_empty() {
+            format!("跟随网络设置 · 经 HTTP 代理 {proxy}")
+        } else {
+            "跟随网络设置 · HTTP 代理未配置（直连）".to_owned()
+        }
+    } else {
+        "跟随网络设置 · 直连".to_owned()
+    };
+
+    let egress_current = row()
+        .w_full()
+        .flex_wrap()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text("当前出口：".to_owned())
+                .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                .color(k.c.text_faint),
+        )
+        .child(
+            text(egress_text.clone())
+                .font(TextStyle::new(11.5, 400.0).mono().lh(18.4))
+                .color(k.c.text_faint),
+        )
+        .child(link(k, "去设置 IP 优选", |s, tx| {
+            s.set_sec = 6;
+            tx.scroll_into_view("set-sec-6");
+        }));
 
     card(k, 11, &DOWNLOAD, "工坊下载", Some(badge))
         .child(field(
@@ -3032,9 +4050,11 @@ fn sec_download(s: &App, k: &Kit) -> El {
                 thread_group(k, &thread_opts, true, |s, i| {
                     s.settings.download_threads = Some([1u32, 2, 4, 8, 16][i.min(4)]);
                 }),
-                note(
+                rich_note(
                     k,
-                    "文件走 Steam CDN 直链（cdn.steamusercontent.com，详情接口直接给 file_url），匿名可下，不需要 SteamCMD、不用登录 Steam；下载按 Range 分块并发，游戏缓存里已有这份内容时直接本地复制。",
+                    "文件走 Steam CDN 直链（`cdn.steamusercontent.com`，详情接口直接给 `file_url`），匿名可下，不需要 SteamCMD、不用登录 Steam；下载按 `Range` 分块并发，游戏缓存里已有这份内容时直接本地复制。",
+                    k.c.text_faint,
+                    7.0,
                 ),
                 note(
                     k,
@@ -3050,8 +4070,8 @@ fn sec_download(s: &App, k: &Kit) -> El {
                 strategy_group(
                     k,
                     &[
-                        ("小块队列", "下完一块再取下一块", strategy == 0),
-                        ("按线程均分", "一人一段下到底", strategy != 0),
+                        ("小块队列", "下完一块再取下一块", strategy == "queue"),
+                        ("按线程均分", "一人一段下到底", strategy != "queue"),
                     ],
                     |s, i| {
                         s.set_strategy = i;
@@ -3059,9 +4079,17 @@ fn sec_download(s: &App, k: &Kit) -> El {
                             Some(if i == 0 { "queue" } else { "segmented" }.to_owned());
                     },
                 ),
-                note(
+                rich_note(
                     k,
-                    "小块队列：把文件切成 16 MB 以内的小块排队，谁下完一块谁取下一块。各连接快慢不一时（Steam CDN 常见）不会互相等，整体速度最稳，默认选它。按线程均分：开始时就按线程数把文件切成几段，一人一段下到底。界面上每段正好一条线程，续传最直观；但只要有一段分到的连接慢，其它线程下完就只能干等。",
+                    "**小块队列**：把文件切成 16 MB 以内的小块排队，谁下完一块谁取下一块。各连接快慢不一时（Steam CDN 常见）不会互相等，整体速度最稳，默认选它。",
+                    k.c.text_faint,
+                    7.0,
+                ),
+                rich_note(
+                    k,
+                    "**按线程均分**：开始时就按线程数把文件切成几段，一人一段下到底。界面上每段正好一条线程，续传最直观；但只要有一段分到的连接慢，其它线程下完就只能干等。",
+                    k.c.text_faint,
+                    4.0,
                 ),
             ],
         ))
@@ -3070,7 +4098,7 @@ fn sec_download(s: &App, k: &Kit) -> El {
             "小块大小",
             false,
             vec![
-                thread_group(k, &block_opts, block_enabled, |s, i| {
+                thread_group(k, &block_refs, block_enabled, |s, i| {
                     let v = [1u32, 2, 4, 8, 16][i.min(4)];
                     s.set_block_mb = v;
                     s.settings.download_block_mb = Some(v as u64);
@@ -3086,7 +4114,7 @@ fn sec_download(s: &App, k: &Kit) -> El {
             "同时下载任务数",
             false,
             vec![
-                thread_group(k, &conc_opts, true, |s, i| {
+                thread_group(k, &conc_refs, true, |s, i| {
                     s.settings.max_concurrent_downloads = Some([1u32, 2, 3, 4, 5][i.min(4)]);
                 }),
                 note(
@@ -3102,7 +4130,7 @@ fn sec_download(s: &App, k: &Kit) -> El {
             vec![switch_line(
                 k,
                 "下载后校验",
-                &["下完先核对文件大小和 VPK 结构，再算一遍 SHA1，跟下载直链里带的 SHA1 比对（Steam CDN 路径末尾那串 40 位十六进制就是文件指纹）。指纹对不上就删掉文件并报错，不会留一个坏 MOD 在库里；这份 sha1 顺手存进 meta.json，合集详情里能直接看到。关掉只保留体积和 VPK 魔数检查，校验更快但抓不出内容损坏。"],
+                &["下完先核对文件大小和 VPK 结构，再算一遍 SHA1，跟下载直链里带的 SHA1 比对（Steam CDN 路径末尾那串 40 位十六进制就是文件指纹）。指纹对不上就删掉文件并报错，不会留一个坏 MOD 在库里；这份 sha1 顺手存进 meta.json，合集详情里能直接看到。拿不到直链指纹时（比如从游戏缓存复制）退回比对 VPK 目录树里的 CRC32。关掉只保留体积和 VPK 魔数检查，校验更快但抓不出内容损坏。"],
                 verify,
                 |s| flip(&mut s.settings.verify_downloads, true),
             )],
@@ -3121,17 +4149,15 @@ fn sec_download(s: &App, k: &Kit) -> El {
                         ("IP 优选", egress == "cdn"),
                     ],
                     true,
-                    |s, i| {
-                        s.settings.download_egress = Some(
-                            ["follow", "direct", "proxy", "cdn"][i.min(3)].to_owned(),
-                        );
-                    },
+                    |s, i| s.set_download_egress(["follow", "direct", "proxy", "cdn"][i.min(3)]),
                 ),
-                note(
+                rich_note(
                     k,
-                    "拉取 MOD 文件（cdn.steamusercontent.com）的出口，四选一：跟随网络设置（加速 → 全局代理 → 直连）、直连、代理（固定走已保存的 HTTP 代理，未填则直连）、IP 优选（直连并钉住最快的 CDN 节点，节点在「IP 优选」卡片维护）。其他请求不受这里影响；切换后排队与下载中的任务都按新出口走。",
+                    "拉取 MOD 文件（`cdn.steamusercontent.com`）的出口，四选一：**跟随网络设置**（加速 → 全局代理 → 直连）、**直连**、**代理**（固定走已保存的 HTTP 代理，未填则直连）、**IP 优选**（直连并钉住最快的 CDN 节点，节点在「IP 优选」卡片维护）。其他请求不受这里影响；切换后排队与下载中的任务都按新出口走。",
+                    k.c.text_faint,
+                    7.0,
                 ),
-                note(k, &format!("当前出口：{egress}。")),
+                egress_current,
             ],
         ))
         .child(field(
@@ -3172,29 +4198,13 @@ fn sec_download(s: &App, k: &Kit) -> El {
         ))
 }
 
-fn fmt_bytes(n: u64) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
-    if n as f64 >= GB {
-        format!("{:.2} GB", n as f64 / GB)
-    } else if n as f64 >= MB {
-        format!("{:.1} MB", n as f64 / MB)
-    } else if n as f64 >= KB {
-        format!("{:.1} KB", n as f64 / KB)
-    } else {
-        format!("{n} B")
-    }
-}
-
 fn sec_net(s: &App, k: &Kit) -> El {
-    let c = &k.c;
     let t = crate::theme::cur();
+    let c = &k.c;
     let range = s.set_net_range;
     let metered = s_bool(s.settings.metered_guard, false);
-    let snap = s.net_snapshot.as_ref();
     let bucket = |idx: usize| -> (u64, u64) {
-        match snap {
+        match s.net_snapshot.as_ref() {
             Some(sn) => {
                 let b = match range {
                     0 => &sn.session[idx],
@@ -3206,92 +4216,97 @@ fn sec_net(s: &App, k: &Kit) -> El {
             None => (0, 0),
         }
     };
-    // 分类顺序与主线 NetKind::ALL 一致；展示时按字节降序，字节相同按 kind 字符串排
-    const KINDS: [(&str, &str); 7] = [
-        ("download", "MOD 下载"),
-        ("workshop", "工坊解析"),
-        ("image", "图片"),
-        ("update", "更新检查"),
-        ("probe", "测速探测"),
-        ("servers", "服务器列表"),
-        ("other", "其它"),
+    const KINDS: [(&str, &str, &str); 7] = [
+        ("download", "MOD 下载", "MOD 本体从 Steam CDN 下载的字节"),
+        (
+            "workshop",
+            "工坊解析",
+            "工坊接口与页面：详情、搜索、作者、合集",
+        ),
+        ("image", "图片", "封面、截图、简介里的外链图"),
+        ("update", "更新检查", "检查新版本、下载安装包"),
+        ("probe", "测速探测", "CDN 节点测速、DoH 查询、连通性探测"),
+        ("servers", "服务器列表", "服务器列表与详情"),
+        ("other", "其它", "没归到上面几类的请求"),
     ];
-    let mut rows_data: Vec<(&str, &str, u64, u64)> = KINDS
+    let mut rows_data: Vec<(&str, &str, &str, u64, u64)> = KINDS
         .iter()
         .enumerate()
-        .map(|(i, (key, label))| {
+        .map(|(i, (key, label, hint))| {
             let (b, r) = bucket(i);
-            (*key, *label, b, r)
+            (*key, *label, *hint, b, r)
         })
         .collect();
-    rows_data.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(b.0)));
-    let total_b: u64 = rows_data.iter().map(|r| r.2).sum();
-    let total_r: u64 = rows_data.iter().map(|r| r.3).sum();
-    let badge = pill(&fmt_bytes(total_b), Tone::Neutral, k);
+    rows_data.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(b.0)));
+    let total_b: u64 = rows_data.iter().map(|r| r.3).sum();
+    let total_r: u64 = rows_data.iter().map(|r| r.4).sum();
 
-    let mut bars = col().w_full().pt(12.0).mt(10.0).gap(6.0);
-    bars = bars.border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::line_soft());
-    for (_key, name, bytes, reqs) in rows_data {
-        let share = if total_b > 0 {
-            (bytes as f32 / total_b as f32).clamp(0.0, 1.0)
+    let cost = &s.net_cost;
+    let cost_text = if let Some(err) = &cost.error {
+        err.clone()
+    } else {
+        let name = if cost.network.is_empty() {
+            "未知网络"
         } else {
-            0.0
+            &cost.network
         };
-        let mut bar = row()
-            .w(0.0)
-            .grow(1.0)
-            .min_w(0.0)
-            .h(6.0)
-            .radius(999.0)
-            .fill(c.border_base);
-        if share > 0.0 {
-            bar = bar.child(
-                row()
-                    .h(6.0)
-                    .grow(share)
-                    .radius(999.0)
-                    .fill(accent()),
-            );
-            if share < 1.0 {
-                bar = bar.child(row().h(6.0).grow(1.0 - share));
-            }
+        if !cost.connected {
+            format!("{name} · 未联网")
+        } else if cost.metered {
+            format!("{name} · 计费网络{}", if cost.wwan { "（蜂窝）" } else { "" })
+        } else {
+            format!("{name} · 不计费")
         }
-        bars = bars.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.0)
+    };
+    let cost_color = if cost.metered && cost.error.is_none() {
+        warn_text()
+    } else if cost.error.is_some() {
+        danger_text()
+    } else {
+        c.text_faint
+    };
+
+    let metered_line = row()
+        .w_full()
+        .items_start()
+        .justify_between()
+        .gap(16.0)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(0.0)
                 .child(
-                    row().w(92.0).child(
-                        text(name.to_owned())
-                            .font(TextStyle::new(12.5, 400.0))
-                            .color(c.text_base),
-                    ),
+                    text("节流模式".to_owned())
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(c.text_base),
                 )
-                .child(bar)
                 .child(
-                    row().w(78.0).justify_end().child(
-                        text(fmt_bytes(bytes))
-                            .font(TextStyle::new(12.5, 500.0))
-                            .color(c.text_base),
-                    ),
+                    text("开着的时候，如果当前网络被系统标记为「按流量计费」（或者走的是蜂窝网络），点下载会先弹窗说明大概要花多少流量，确认了才入队。同一网络在本次运行内只提醒一次，换网络会重新提醒。".to_owned())
+                        .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                        .color(c.text_faint)
+                        .wrap()
+                        .mt(6.0),
                 )
                 .child(
-                    row().w(52.0).justify_end().child(
-                        text(format!("{reqs} 次"))
-                            .font(TextStyle::new(11.5, 400.0))
-                            .color(c.text_faint),
-                    ),
+                    text(format!("现在：{cost_text}"))
+                        .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                        .color(cost_color)
+                        .wrap()
+                        .mt(4.0),
                 ),
-        );
-    }
+        )
+        .child(toggle_switch(metered, move |s: &mut App, _tx: &mut Tx| {
+            flip(&mut s.settings.metered_guard, false)
+        }));
 
     let mut ranges = row()
         .gap(2.0)
         .px(2.0)
         .py(2.0)
         .radius(8.0)
-        .border(1.0, t.border)
+        .border(1.0, k.c.border_base)
         .fill(t.panel2);
     for (i, label) in ["本次运行", "今天", "累计"].iter().enumerate() {
         let active = range == i;
@@ -3317,12 +4332,12 @@ fn sec_net(s: &App, k: &Kit) -> El {
         .center_y()
         .gap(10.0)
         .child(
-            text("流量统计")
+            text("流量统计".to_owned())
                 .font(TextStyle::new(11.0, 400.0).tracking(0.3))
                 .color(c.text_faint),
         )
         .child(ranges)
-        .child(row().w(0.3).grow(1.0))
+        .child(row().h(1.0).grow(1.0))
         .child(button(
             k,
             "清零",
@@ -3332,19 +4347,72 @@ fn sec_net(s: &App, k: &Kit) -> El {
             |s: &mut App, _tx: &mut Tx| s.open_traffic_reset_confirm(),
         ));
 
-    card(k, 12, &PROXY, "网络与流量", Some(badge))
-        .child(field(
-            k,
-            "",
-            true,
-            vec![switch_line(
-                k,
-                "节流模式",
-                &["开着的时候，如果当前网络被系统标记为「按流量计费」（或者走的是蜂窝网络），点下载会先弹窗说明大概要花多少流量，确认了才入队。同一网络在本次运行内只提醒一次，换网络会重新提醒。"],
-                metered,
-                |s| flip(&mut s.settings.metered_guard, false),
-            )],
-        ))
+    let mut bars = col().w_full().pt(12.0).mt(10.0).gap(6.0);
+    for (_key, name, hint, bytes, reqs) in rows_data {
+        let share = if total_b > 0 {
+            (bytes as f32 / total_b as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut bar = row()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(6.0)
+            .radius(999.0)
+            .fill(k.c.border_base);
+        if share > 0.0 {
+            bar = bar.child(
+                row()
+                    .h(6.0)
+                    .grow(share)
+                    .radius(999.0)
+                    .fill(accent()),
+            );
+            if share < 1.0 {
+                bar = bar.child(row().h(6.0).grow(1.0 - share));
+            }
+        }
+        bars = bars.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    row().w(92.0).child(
+                        text(name.to_owned())
+                            .font(TextStyle::new(12.5, 400.0))
+                            .color(c.text_base)
+                            .label(hint.to_owned()),
+                    ),
+                )
+                .child(bar)
+                .child(
+                    row().w(78.0).justify_end().child(
+                        text(crate::theme::fmt_size(bytes))
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(c.text_base),
+                    ),
+                )
+                .child(
+                    row().w(52.0).justify_end().child(
+                        text(format!("{reqs} 次"))
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(c.text_faint),
+                    ),
+                ),
+        );
+    }
+
+    let mut foot = format!(
+        "只统计本程序自己发出的请求，算的是下行字节（请求头那几百字节不计）。界面渲染用的本地资源不经过网络，不在其中。"
+    );
+    if let Some(e) = &s.net_error {
+        foot.push_str(&format!(" · 读取失败：{e}"));
+    }
+
+    card(k, 12, &PROXY, "网络与流量", Some(pill(&crate::theme::fmt_size(total_b), Tone::Neutral, k)))
+        .child(field(k, "", true, vec![metered_line]))
         .child(field(
             k,
             "",
@@ -3358,7 +4426,7 @@ fn sec_net(s: &App, k: &Kit) -> El {
                     .mt(12.0)
                     .mb(4.0)
                     .child(
-                        text(fmt_bytes(total_b))
+                        text(crate::theme::fmt_size(total_b))
                             .font(TextStyle::new(20.0, 700.0))
                             .color(c.text_base),
                     )
@@ -3368,20 +4436,17 @@ fn sec_net(s: &App, k: &Kit) -> El {
                             .color(c.text_muted),
                     ),
                 bars,
-                note(
-                    k,
-                    "只统计本程序自己发出的请求，算的是下行字节（请求头那几百字节不计）。界面渲染用的本地资源不经过网络，不在其中。",
-                ),
+                note(k, &foot),
             ],
         ))
 }
-
 fn sec_ext(s: &App, k: &Kit) -> El {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "—".to_owned());
     let (registered, matches, cmd) = &s.deeplink_status;
-    let badge = if *registered && *matches {
+    let ready = *matches;
+    let badge = if ready {
         pill("已启用", Tone::Ok, k)
     } else {
         pill("未启用", Tone::Neutral, k)
@@ -3391,15 +4456,36 @@ fn sec_ext(s: &App, k: &Kit) -> El {
         (true, None) => "已注册 saferoom://".to_owned(),
         (false, _) => "未注册 saferoom://".to_owned(),
     };
-    let proto_action = if *matches {
-        None
-    } else {
-        Some(link(
-            k,
-            if cmd.is_some() { "重新注册" } else { "立即注册" },
-            |s, _tx| s.register_deeplink(),
-        ))
-    };
+    let register_label = if cmd.is_some() { "重新注册" } else { "立即注册" };
+    let action = dim_if(
+        link(k, register_label, |s, _tx| s.register_deeplink()),
+        s.saving_deeplink,
+    );
+    let tip = row()
+        .w_full()
+        .items_start()
+        .gap(8.0)
+        .mt(14.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(9.0)
+        .fill(accent_soft())
+        .border(1.0, accent_line())
+        .child(icon(&INFO, 14.0).color(accent_text()))
+        .child(
+            row().w(0.0).grow(1.0).min_w(0.0).child(
+                rich_line(
+                    k,
+                    "装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，点它就通过 `saferoom://item/<物品ID>` 把链接交给本程序；合集页的按钮走 `saferoom://list/<合集ID>`，本程序会把合集里的物品整包加进队列。首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。",
+                    11.5,
+                    18.975,
+                    400.0,
+                    400.0,
+                    accent_text(),
+                ),
+            ),
+        );
+
     card(k, 13, &LINK, "浏览器扩展联动", Some(badge))
         .child(field(
             k,
@@ -3407,39 +4493,20 @@ fn sec_ext(s: &App, k: &Kit) -> El {
             true,
             vec![
                 info_row(k, "当前程序", &exe, None, false),
-                info_row(k, "协议注册", &proto_value, proto_action, true),
-                row()
-                    .w_full()
-                    .items_start()
-                    .gap(8.0)
-                    .mt(14.0)
-                    .px(12.0)
-                    .py(10.0)
-                    .radius(9.0)
-                    .fill(danger_soft())
-                    .border(1.0, danger_line())
-                    .child(icon(&INFO, 14.0).color(danger_text()))
-                    .child(
-                        row().w(0.0).grow(1.0).min_w(0.0).child(
-                            text("装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，点它就通过 saferoom://item/<物品ID> 把链接交给本程序；合集页的按钮走 saferoom://list/<合集ID>，本程序会把合集里的物品整包加进队列。首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。")
-                                .font(TextStyle::new(11.5, 400.0))
-                                .color(danger_text())
-                                .wrap(),
-                        ),
-                    ),
+                info_row(k, "协议注册", &proto_value, Some(action), true),
+                tip,
             ],
         ))
 }
-
 fn sec_gamedir(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let dir = s.settings.game_dir();
     let located = dir.is_some();
-    let badge = pill(
-        if located { "已定位" } else { "未定位" },
-        if located { Tone::Ok } else { Tone::Bad },
-        k,
-    );
+    let badge = if located {
+        pill("已定位", Tone::Ok, k)
+    } else {
+        pill("未定位", Tone::Bad, k)
+    };
     let addons = dir
         .as_ref()
         .map(|d| std::path::Path::new(d).join("left4dead2").join("addons"));
@@ -3461,11 +4528,16 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
                 .border(1.0, c.border_base)
                 .child(
                     text(
-                        dir.clone()
+                        dir.as_deref()
+                            .map(upper_drive)
                             .unwrap_or_else(|| "尚未设置".to_owned()),
                     )
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(c.text_muted)
+                    .font(TextStyle::new(12.5, 400.0).mono())
+                    .color(if located {
+                        c.text_base
+                    } else {
+                        c.text_muted
+                    })
                     .truncate(),
                 ),
         );
@@ -3489,22 +4561,108 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
         _ => "同一份数据在库里和 addons 各有一个名字：不占第二份空间，库里删掉文件游戏里照样能读。要求两边在同一个盘（同卷）。",
     };
 
+    let detecting = s.detecting_game;
     let mut auto_row = row()
-        .gap(8.0)
+        .w_full()
+        .flex_wrap()
+        .gap(10.0)
         .center_y()
-        .child(button(
-            k,
-            "重新检测游戏位置",
-            Some(&CROSSHAIR),
-            BtnKind::Primary,
-            false,
-            |s: &mut App, _tx: &mut Tx| s.detect_game_dir(),
+        .child(dim_if(
+            button(
+                k,
+                if detecting {
+                    "检测中…"
+                } else {
+                    "重新检测游戏位置"
+                },
+                Some(&CROSSHAIR),
+                BtnKind::Primary,
+                false,
+                |s: &mut App, _tx: &mut Tx| s.detect_game_dir(),
+            ),
+            detecting,
         ));
     if let Some(at) = s.settings.last_scan_at {
         auto_row = auto_row.child(
             text(format!("上次扫描 {}", format_relative(Some(at))))
                 .font(TextStyle::new(11.5, 400.0))
                 .color(c.text_faint),
+        );
+    }
+
+    let can_save = !s.set_gamedir_input.text.trim().is_empty() && !s.saving_gamedir;
+    let manual_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            row().w(0.0).grow(1.0).min_w(0.0).child(
+                TextInput::new(&s.set_gamedir_input)
+                    .placeholder("例如 D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2")
+                    .width(None)
+                    .on_edit(|s: &mut App| &mut s.set_gamedir_input)
+                    .on_submit(|s: &mut App, _tx: &mut Tx| s.save_game_dir())
+                    .build(k),
+            ),
+        )
+        .child(button(
+            k,
+            "浏览",
+            Some(&FOLDER),
+            BtnKind::Normal,
+            false,
+            |s: &mut App, _tx: &mut Tx| s.open_browse_dialog(),
+        ))
+        .child(dim_if(
+            button(
+                k,
+                if s.saving_gamedir { "校验中…" } else { "保存" },
+                None,
+                BtnKind::Normal,
+                false,
+                |s: &mut App, _tx: &mut Tx| s.save_game_dir(),
+            ),
+            !can_save,
+        ));
+
+    let mut install_body = vec![
+        thread_group(
+            k,
+            &[
+                ("硬链接", mode == "hardlink"),
+                ("符号链接", mode == "symlink"),
+                ("复制", mode == "copy"),
+            ],
+            true,
+            |s, i| {
+                s.settings.install_mode =
+                    Some(["hardlink", "symlink", "copy"][i.min(2)].to_owned());
+            },
+        ),
+        note(k, mode_hint),
+    ];
+    if mode == "symlink" {
+        install_body.push(
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(8.0)
+                .center_y()
+                .mt(7.0)
+                .child(button(
+                    k,
+                    "打开「开发者模式」设置",
+                    Some(&WRENCH),
+                    BtnKind::Normal,
+                    true,
+                    |s: &mut App, _tx: &mut Tx| s.open_dev_mode(),
+                ))
+                .child(
+                    text("开了之后普通账号也能建链接，推送时不再弹「用户账户控制」；只是本机的一个开关，不影响游戏。".to_owned())
+                        .font(TextStyle::new(11.5, 400.0).lh(18.4))
+                        .color(c.text_faint)
+                        .wrap(),
+                ),
         );
     }
 
@@ -3515,9 +4673,11 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
             true,
             vec![
                 path_row,
-                note(
+                rich_note(
                     k,
-                    "管理器通过注册表 + Steam libraryfolders.vdf 自动查找，每次启动会校验路径是否仍然有效。",
+                    "管理器通过注册表 + Steam `libraryfolders.vdf` 自动查找，每次启动会校验路径是否仍然有效。",
+                    c.text_faint,
+                    7.0,
                 ),
             ],
         ))
@@ -3527,58 +4687,16 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
             "手动指定",
             false,
             vec![
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        TextInput::new(&s.set_gamedir_input)
-                            .placeholder("例如 D:\\SteamLibrary\\steamapps\\common\\Left 4 Dead 2")
-                            .width(Some(380.0))
-                            .on_edit(|s: &mut App| &mut s.set_gamedir_input)
-                            .on_submit(|s: &mut App, _tx: &mut Tx| save_gamedir(s))
-                            .build(k),
-                    )
-                    .child(button(
-                        k,
-                        "浏览",
-                        Some(&FOLDER),
-                        BtnKind::Normal,
-                        false,
-                        |s: &mut App, _tx: &mut Tx| s.open_browse_dialog(),
-                    ))
-                    .child(button(
-                        k,
-                        "保存",
-                        None,
-                        BtnKind::Normal,
-                        false,
-                        |s: &mut App, _tx: &mut Tx| save_gamedir(s),
-                    )),
-                note(k, "选择包含 left4dead2 文件夹的那一层即可。"),
-            ],
-        ))
-        .child(field(
-            k,
-            "安装到游戏的方式",
-            false,
-            vec![
-                thread_group(
+                manual_row,
+                rich_note(
                     k,
-                    &[
-                        ("硬链接", mode == "hardlink"),
-                        ("符号链接", mode == "symlink"),
-                        ("复制", mode == "copy"),
-                    ],
-                    true,
-                    |s, i| {
-                        s.settings.install_mode =
-                            Some(["hardlink", "symlink", "copy"][i.min(2)].to_owned());
-                    },
+                    "选择包含 `left4dead2` 文件夹的那一层即可。",
+                    c.text_faint,
+                    7.0,
                 ),
-                note(k, mode_hint),
             ],
         ))
+        .child(field(k, "安装到游戏的方式", false, install_body))
         .child(field(
             k,
             "",
@@ -3587,8 +4705,8 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
                 k,
                 "锁定 addonlist.txt（只读）",
                 &["游戏退出时会把 left4dead2\\addonlist.txt 整个重写一遍，在这里调好的加载顺序一关游戏就被冲掉。设成只读后游戏写不进去，顺序才能留住；本应用自己写之前会临时解锁、写完再锁回去。"],
-                s_bool(s.settings.addonlist_lock, false),
-                |s| flip(&mut s.settings.addonlist_lock, false),
+                s_bool(s.settings.addonlist_lock, true),
+                |s| flip(&mut s.settings.addonlist_lock, true),
             )],
         ))
 }
@@ -3623,81 +4741,84 @@ fn toggle_phrase(text: &mut String, phrase: &str) {
         };
     }
 }
-
 fn sec_args(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let args = s.set_args_input.text.trim().to_owned();
-    let n = args.split_whitespace().count();
-    let badge = if n > 0 {
+    let raw = s.set_args_input.text.clone();
+    let tokens = split_args(&raw);
+    let n = tokens.len();
+    let badge = if s.args_saving {
+        pill("保存中…", Tone::Neutral, k)
+    } else if n > 0 {
         pill(&format!("{n} 个参数"), Tone::Ok, k)
     } else {
         pill("未设置", Tone::Neutral, k)
     };
 
     let mut groups: Vec<El> = Vec::new();
-    for (group, items) in LAUNCH_GROUPS.iter() {
+    for (group_key, group_label) in LAUNCH_GROUPS.iter() {
         let mut chips = row().w(0.0).grow(1.0).min_w(0.0).flex_wrap().gap(6.0);
-        for (insert, name, caution) in items.iter() {
-            let on = has_phrase(&args, insert);
-            let mut chip = row()
+        for arg in LAUNCH_ARGS.iter().filter(|a| a.group == *group_key) {
+            let arg = *arg;
+            let on = has_arg(&tokens, &arg);
+            let caution = arg.caution;
+            let border = if on && caution {
+                danger_line()
+            } else if on {
+                accent_line()
+            } else {
+                c.border_base
+            };
+            let fill = if on && caution {
+                danger_soft()
+            } else if on {
+                accent_soft()
+            } else {
+                crate::theme::tok::panel2()
+            };
+            let mono_color = if on && caution {
+                danger_text()
+            } else if on {
+                accent_text()
+            } else {
+                c.text_faint
+            };
+            let name_color = if on && caution {
+                danger_text()
+            } else if on {
+                accent_text()
+            } else if caution {
+                danger_text()
+            } else {
+                c.text_muted
+            };
+            let chip = row()
                 .h(27.0)
                 .px(9.0)
                 .center_y()
                 .gap(6.0)
                 .radius(7.0)
-                .border(
-                    1.0,
-                    if on && *caution {
-                        danger_line()
-                    } else if on {
-                        accent_line()
-                    } else {
-                        c.border_base
-                    },
-                )
-                .fill(if on && *caution {
-                    danger_soft()
-                } else if on {
-                    accent_soft()
-                } else {
-                    crate::theme::tok::panel2()
-                })
+                .border(1.0, border)
+                .fill(fill)
                 .hover_border(c.border_strong)
                 .cursor(rune::Cursor::Pointer)
-                .label((*insert).to_owned())
+                .label(arg.desc.to_owned())
                 .on_press(move |s: &mut App, _tx: &mut Tx| {
-                    let mut t = s.set_args_input.text.clone();
-                    toggle_phrase(&mut t, insert);
-                    s.set_args_input = TextEdit::new(t);
-                    s.settings.launch_options = Some(s.set_args_input.text.clone());
+                    let cur = s.set_args_input.text.clone();
+                    let next = toggle_arg(&cur, &arg);
+                    s.set_args_input = TextEdit::new(&next);
+                    s.args_dirty = true;
+                    s.args_save_at = Some(Instant::now() + Duration::from_millis(600));
                 })
                 .child(
-                    text((*insert).to_owned())
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(if on {
-                            if *caution {
-                                danger_text()
-                            } else {
-                                accent_text()
-                            }
-                        } else {
-                            c.text_faint
-                        }),
+                    text(arg.insert.to_owned())
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(mono_color),
+                )
+                .child(
+                    text(arg.name.to_owned())
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(name_color),
                 );
-            let name_color = if on && *caution {
-                danger_text()
-            } else if on {
-                accent_text()
-            } else if *caution {
-                danger_text()
-            } else {
-                c.text_muted
-            };
-            chip = chip.child(
-                text((*name).to_owned())
-                    .font(TextStyle::new(11.5, 400.0))
-                    .color(name_color),
-            );
             chips = chips.child(chip);
         }
         groups.push(
@@ -3708,7 +4829,7 @@ fn sec_args(s: &App, k: &Kit) -> El {
                 .mb(10.0)
                 .child(
                     row().w(34.0).pt(5.0).child(
-                        text((*group).to_owned())
+                        text((*group_label).to_owned())
                             .font(TextStyle::new(11.0, 400.0))
                             .color(c.text_faint),
                     ),
@@ -3717,7 +4838,7 @@ fn sec_args(s: &App, k: &Kit) -> El {
         );
     }
 
-    let option_line = args.clone();
+    let option_line = join_args(&tokens);
     let option_line_copy = option_line.clone();
     let exe_path = match s.settings.game_dir() {
         Some(d) => {
@@ -3731,43 +4852,41 @@ fn sec_args(s: &App, k: &Kit) -> El {
         }
         None => "left4dead2.exe".to_owned(),
     };
-    let command_line = if args.is_empty() {
+    let command_line = if option_line.is_empty() {
         exe_path.clone()
     } else {
-        format!("{exe_path} {args}")
+        format!("{exe_path} {option_line}")
     };
 
-    let mut copy_args_btn = row()
-        .h(22.0)
-        .px(7.0)
-        .center_y()
-        .gap(4.0)
-        .radius(6.0)
-        .cursor(rune::Cursor::Pointer)
-        .label("复制这段参数原文")
-        .child(icon(&COPY, 12.0).color(c.text_faint))
-        .child(
-            text("复制".to_owned())
-                .font(TextStyle::new(11.5, 400.0))
-                .color(c.text_faint),
-        );
-    if !args.is_empty() {
-        let a = args.clone();
-        copy_args_btn = copy_args_btn.on_press(move |_s: &mut App, tx: &mut Tx| {
-            tx.copy(a.clone());
-        });
+    let has_raw = !raw.trim().is_empty();
+    let mut copy_args_btn = button(
+        k,
+        "复制",
+        Some(&COPY),
+        BtnKind::Ghost,
+        has_raw,
+        |s: &mut App, tx: &mut Tx| {
+            let text = s.set_args_input.text.trim().to_owned();
+            if !text.is_empty() {
+                tx.copy(text);
+                s.toast("参数已复制");
+            }
+        },
+    );
+    if !has_raw {
+        copy_args_btn = copy_args_btn.opacity(0.45);
     }
 
     let preview_line = |label: &str, value: &str, extra: Option<El>| -> El {
         let mut line = row()
             .w_full()
-            .center_y()
+            .items_start()
             .gap(10.0)
             .px(8.0)
             .pl(12.0)
             .py(7.0)
             .child(
-                row().w(52.0).child(
+                row().w(52.0).pt(1.0).child(
                     text(label.to_owned())
                         .font(TextStyle::new(11.0, 400.0))
                         .color(c.text_faint),
@@ -3787,6 +4906,38 @@ fn sec_args(s: &App, k: &Kit) -> El {
         line
     };
 
+    let has_option = !option_line.is_empty();
+    let mut copy_option_btn = button(
+        k,
+        "复制",
+        Some(&COPY),
+        BtnKind::Ghost,
+        has_option,
+        move |s: &mut App, tx: &mut Tx| {
+            if !option_line_copy.is_empty() {
+                tx.copy(option_line_copy.clone());
+                s.toast("启动选项已复制，粘到 Steam 的启动选项里即可");
+            }
+        },
+    );
+    if !has_option {
+        copy_option_btn = copy_option_btn.opacity(0.45);
+    }
+    let mut steam_btn = button(
+        k,
+        if s.syncing_steam {
+            "写入中…"
+        } else {
+            "写入 Steam"
+        },
+        Some(&STEAMID),
+        BtnKind::Ghost,
+        !s.syncing_steam,
+        |s: &mut App, _tx: &mut Tx| s.sync_steam_args_confirm(),
+    );
+    if s.syncing_steam {
+        steam_btn = steam_btn.opacity(0.45);
+    }
     let preview = col()
         .w_full()
         .radius(8.0)
@@ -3795,33 +4946,13 @@ fn sec_args(s: &App, k: &Kit) -> El {
         .clip_rounded(8.0)
         .child(preview_line(
             "启动选项",
-            if option_line.is_empty() {
-                "（空）"
-            } else {
-                &option_line
-            },
+            if has_option { &option_line } else { "（空）" },
             Some(
                 row()
                     .gap(6.0)
                     .center_y()
-                    .child(button(
-                        k,
-                        "复制",
-                        Some(&COPY),
-                        BtnKind::Ghost,
-                        true,
-                        move |_s: &mut App, tx: &mut Tx| {
-                            tx.copy(option_line_copy.clone());
-                        },
-                    ))
-                    .child(button(
-                        k,
-                        "写入 Steam",
-                        Some(&STEAMID),
-                        BtnKind::Ghost,
-                        true,
-                        |s: &mut App, _tx: &mut Tx| s.sync_steam_args_confirm(),
-                    )),
+                    .child(copy_option_btn)
+                    .child(steam_btn),
             ),
         ))
         .child(
@@ -3831,49 +4962,172 @@ fn sec_args(s: &App, k: &Kit) -> El {
                 .child(preview_line("命令行", &command_line, None)),
         );
 
+    let mut preview_children = vec![preview];
+    if tokens.is_empty() {
+        preview_children.push(rich_note(
+            k,
+            "还没填参数：启动游戏时直接跑 `left4dead2.exe`，**不会**带上 Steam 里配置的那串。",
+            c.text_faint,
+            7.0,
+        ));
+    } else {
+        let mut rows = col().w_full().mt(10.0).gap(6.0);
+        for row_data in preview_args(&tokens) {
+            let flag_color = if !row_data.known {
+                danger_text()
+            } else {
+                c.text_base
+            };
+            let flag_border = if !row_data.known {
+                danger_line()
+            } else {
+                c.border_base
+            };
+            let flag_fill = if !row_data.known {
+                danger_soft()
+            } else {
+                crate::theme::tok::panel2()
+            };
+            let desc_color = if !row_data.known {
+                danger_text()
+            } else {
+                c.text_faint
+            };
+            let desc = match row_data.name {
+                Some(name) => format!("**{name}** · {}", row_data.desc),
+                None => row_data.desc.clone(),
+            };
+            let mut r = row()
+                .w_full()
+                .items_start()
+                .gap(8.0)
+                .child(
+                    row()
+                        .px(6.0)
+                        .py(1.0)
+                        .radius(5.0)
+                        .border(1.0, flag_border)
+                        .fill(flag_fill)
+                        .child(
+                            text(if row_data.flag.is_empty() {
+                                "—".to_owned()
+                            } else {
+                                row_data.flag.clone()
+                            })
+                            .font(TextStyle::new(11.0, 400.0).mono())
+                            .color(flag_color),
+                        ),
+                );
+            if !row_data.values.is_empty() {
+                r = r.child(
+                    text(row_data.values.join(" "))
+                        .font(TextStyle::new(11.5, 400.0).mono())
+                        .color(accent_text()),
+                );
+            }
+            r = r.child(
+                row().w(0.0).grow(1.0).min_w(0.0).child(rich_line(
+                    k,
+                    &desc,
+                    11.5,
+                    18.4,
+                    400.0,
+                    600.0,
+                    desc_color,
+                )),
+            );
+            if row_data.secondary {
+                r = r.opacity(0.78);
+            }
+            rows = rows.child(r);
+        }
+        preview_children.push(rows);
+    }
+
+    let mut launch_btn = button(
+        k,
+        if s.launching {
+            "启动中…"
+        } else if n > 0 {
+            "使用以上参数启动"
+        } else {
+            "启动游戏"
+        },
+        Some(&PLAY),
+        BtnKind::Primary,
+        !s.launching,
+        |s: &mut App, _tx: &mut Tx| {
+            if s.launching {
+                return;
+            }
+            s.launching = true;
+            let raw = s.set_args_input.text.clone();
+            match s.launch_game_with(&raw) {
+                Ok((via, count)) => {
+                    if via == "exe" {
+                        if count > 0 {
+                            s.toast(format!("已用 {count} 个参数启动游戏"));
+                        } else {
+                            s.toast("已启动游戏（未附加参数）");
+                        }
+                    } else {
+                        s.toast("已通过 Steam 启动游戏");
+                    }
+                }
+                Err(e) => s.toast_err(e),
+            }
+            s.launching = false;
+        },
+    );
+    if s.launching {
+        launch_btn = launch_btn.opacity(0.45);
+    }
+    let mut clear_btn = button(
+        k,
+        "清空",
+        None,
+        BtnKind::Normal,
+        has_raw,
+        |s: &mut App, _tx: &mut Tx| {
+            s.set_args_input = TextEdit::new("");
+            s.args_dirty = true;
+            s.args_save_at = Some(Instant::now() + Duration::from_millis(600));
+        },
+    );
+    if !has_raw {
+        clear_btn = clear_btn.opacity(0.45);
+    }
+    let status_text = if s.args_saving {
+        "保存中…"
+    } else if s.args_dirty {
+        "有改动待保存…"
+    } else {
+        "只存在本应用里；要 Steam 也带上就点「写入 Steam」"
+    };
     let bottom = row()
         .w_full()
         .center_y()
         .gap(8.0)
         .pt(12.0)
         .pb(8.0)
-        .child(button(
-            k,
-            if n > 0 {
-                "使用以上参数启动"
-            } else {
-                "启动游戏"
-            },
-            Some(&PLAY),
-            BtnKind::Primary,
-            false,
-            |s: &mut App, tx: &mut Tx| {
-                if let Some(dir) = s.settings.game_dir() {
-                    let exe = std::path::Path::new(&dir)
-                        .join("left4dead2")
-                        .join("left4dead2.exe");
-                    if exe.exists() {
-                        let _ = tx.open_path(exe);
-                    }
-                }
-            },
-        ))
-        .child(button(
-            k,
-            "清空",
-            None,
-            BtnKind::Normal,
-            false,
-            |s: &mut App, _tx: &mut Tx| {
-                s.set_args_input = TextEdit::new("");
-                s.settings.launch_options = None;
-            },
-        ))
+        .child(launch_btn)
+        .child(clear_btn)
         .child(
-            text("只存在本应用里；要 Steam 也带上就点「写入 Steam」".to_owned())
+            text(status_text.to_owned())
                 .font(TextStyle::new(11.5, 400.0))
                 .color(c.text_faint),
         );
+
+    let mut args_input = TextArea::new(&s.set_args_input)
+        .placeholder("-novid -console -windowed -noborder")
+        .rows(2)
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.set_args_input)
+        .on_change(|s: &mut App, _tx: &mut Tx| {
+            s.args_dirty = true;
+            s.args_save_at = Some(Instant::now() + Duration::from_millis(600));
+        })
+        .build(k);
 
     card(k, 15, &PLAY, "游戏启动参数", Some(badge))
         .child(field(
@@ -3887,22 +5141,17 @@ fn sec_args(s: &App, k: &Kit) -> El {
                     .justify_between()
                     .mb(6.0)
                     .child(
-                        text("参数")
+                        text("参数".to_owned())
                             .font(TextStyle::new(11.0, 400.0).tracking(0.3))
                             .color(c.text_faint),
                     )
                     .child(copy_args_btn),
-                TextInput::new(&s.set_args_input)
-                    .placeholder("-novid -console -windowed -noborder")
-                    .width(Some(700.0))
-                    .on_edit(|s: &mut App| &mut s.set_args_input)
-                    .on_change(|s: &mut App, _tx: &mut Tx| {
-                        s.settings.launch_options = Some(s.set_args_input.text.clone());
-                    })
-                    .build(k),
-                note(
+                args_input,
+                rich_note(
                     k,
-                    "空格分隔，值里带空格就用双引号包住（如 +exec \"my cfg.cfg\"）。下面两个按钮对应两种用法：带参数启动会直接执行 left4dead2.exe（需要 Steam 已登录，且不会叠加 Steam 里那串选项）；复制启动选项则是给 Steam 用的，粘到「库 → 右键 Left 4 Dead 2 → 属性 → 启动选项」。",
+                    "空格分隔，值里带空格就用双引号包住（如 `+exec \"my cfg.cfg\"`）。下面两个按钮对应两种用法：**带参数启动**会直接执行 `left4dead2.exe`（需要 Steam 已登录，且不会叠加 Steam 里那串选项）；**复制启动选项**则是给 Steam 用的，粘到「库 → 右键 Left 4 Dead 2 → 属性 → 启动选项」。",
+                    c.text_faint,
+                    7.0,
                 ),
             ],
         ))
@@ -3912,36 +5161,13 @@ fn sec_args(s: &App, k: &Kit) -> El {
             false,
             groups,
         ))
-        .child(field(
-            k,
-            "预览",
-            false,
-            vec![
-                preview,
-                if n == 0 {
-                    rich_note(
-                        k,
-                        "还没填参数：启动游戏时直接跑 `left4dead2.exe`，**不会**带上 Steam 里配置的那串。",
-                        c.text_faint,
-                        7.0,
-                    )
-                } else {
-                    note(
-                        k,
-                        "下面两个按钮对应两种用法：带参数启动会直接执行 left4dead2.exe（需要 Steam 已登录，且不会叠加 Steam 里那串选项）；写入 Steam 则是给 Steam 用的，粘到「库 → 右键 Left 4 Dead 2 → 属性 → 启动选项」。",
-                    )
-                },
-            ],
-        ))
+        .child(field(k, "预览", false, preview_children))
         .child(bottom)
 }
-
 fn sec_files(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let active = s.settings.active_library();
-    let lib_path = active
-        .map(|l| l.path.clone())
-        .unwrap_or_else(|| "—".to_owned());
+    let lib_path = active.as_ref().map(|l| upper_drive(&l.path));
     let game_dir = s.settings.game_dir();
     let addons = game_dir
         .as_ref()
@@ -3958,7 +5184,7 @@ fn sec_files(s: &App, k: &Kit) -> El {
             Some(&PACKAGE),
             BtnKind::Normal,
             true,
-            |s: &mut App, _tx: &mut Tx| s.open_bundle_dialog(),
+            |s: &mut App, _tx: &mut Tx| s.open_bundle_dialog(0),
         ))
         .child(button(
             k,
@@ -3966,68 +5192,84 @@ fn sec_files(s: &App, k: &Kit) -> El {
             Some(&IMPORT),
             BtnKind::Normal,
             true,
-            |s: &mut App, _tx: &mut Tx| s.open_bundle_dialog(),
+            |s: &mut App, _tx: &mut Tx| s.open_bundle_dialog(1),
         ));
 
     let enabled = s.mods.iter().filter(|m| m.enabled).count();
-
     let mut rows: Vec<El> = Vec::new();
-    let p = lib_path.clone();
-    rows.push(info_row(
-        k,
-        "当前库目录",
-        &lib_path,
-        Some(link(k, "打开", move |_s, tx| {
-            let _ = tx.open_path(p.clone());
-        })),
-        false,
-    ));
-    let a = addons
+
+    if let (Some(path), Some(_)) = (lib_path.as_ref(), active.as_ref()) {
+        let p = path.clone();
+        let lib_id = active.as_ref().map(|l| l.id.clone());
+        rows.push(info_row(
+            k,
+            "当前库目录",
+            path,
+            Some(dim_if(
+                link(k, "打开", move |_s, tx| {
+                    let _ = tx.open_path(p.clone());
+                }),
+                lib_id.is_none(),
+            )),
+            false,
+        ));
+    } else {
+        rows.push(info_row(k, "当前库目录", "—", None, false));
+    }
+
+    let addons_text = addons
         .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| upper_drive(&p.to_string_lossy()))
         .unwrap_or_else(|| "尚未设置游戏目录".to_owned());
     rows.push(info_row(
         k,
         "addons 目录",
-        &a,
+        &addons_text,
         addons.clone().map(|p| {
+            let p = upper_drive(&p.to_string_lossy());
             link(k, "打开", move |_s, tx| {
                 let _ = tx.open_path(p.clone());
             })
         }),
         false,
     ));
-    let al = addonlist
+
+    let al_text = addonlist
         .as_ref()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| upper_drive(&p.to_string_lossy()))
         .unwrap_or_else(|| "尚未设置游戏目录".to_owned());
     rows.push(info_row(
         k,
         "addonlist.txt",
-        &al,
+        &al_text,
         addonlist.clone().map(|p| {
+            let p = upper_drive(&p.to_string_lossy());
             link(k, "定位", move |_s, tx| {
-                let _ = tx.open_path(p.clone());
+                let _ = tx.reveal_path(p.clone());
             })
         }),
         false,
     ));
-    let cfg = config.to_string_lossy().to_string();
-    let cfg_path = config.clone();
+
+    let cfg = upper_drive(&config.to_string_lossy());
+    let cfg_p = cfg.clone();
     rows.push(info_row(
         k,
         "配置文件",
         &cfg,
         Some(link(k, "打开", move |_s, tx| {
-            let _ = tx.open_path(cfg_path.clone());
+            let _ = tx.open_path(cfg_p.clone());
         })),
         false,
     ));
-    let scan = s
-        .settings
-        .last_scan_at
-        .map(|at| crate::data::format_date(at))
-        .unwrap_or_else(|| "—".to_owned());
+
+    let scan = match s.settings.last_scan_at {
+        Some(at) => match s.scan_elapsed_ms {
+            Some(ms) => format!("{} · {} ms", format_date(at), ms),
+            None => format_date(at),
+        },
+        None => "—".to_owned(),
+    };
     rows.push(info_row(k, "上次扫描", &scan, None, false));
     rows.push(info_row(
         k,
@@ -4037,13 +5279,47 @@ fn sec_files(s: &App, k: &Kit) -> El {
         true,
     ));
 
+    let mut reset_btn = row()
+        .h(34.0)
+        .px(14.0)
+        .center_y()
+        .gap(7.0)
+        .radius(8.0)
+        .border(1.0, danger_line())
+        .fill(danger_soft())
+        .hover_fill(danger_text())
+        .hover_border(danger_text())
+        .cursor(rune::Cursor::Pointer)
+        .label("初始化：删除本机全部配置并重启")
+        .on_press(|s: &mut App, _tx: &mut Tx| {
+            if !s.reset_busy {
+                s.open_factory_reset_confirm();
+            }
+        })
+        .child(icon(&REFRESH, 13.0).color(danger_text()))
+        .child(
+            text(
+                if s.reset_busy {
+                    "正在重启…"
+                } else {
+                    "初始化"
+                }
+                .to_owned(),
+            )
+            .font(TextStyle::new(13.0, 500.0))
+            .color(danger_text()),
+        );
+    if s.reset_busy {
+        reset_btn = reset_btn.opacity(0.55);
+    }
+
     let reset = row()
         .w_full()
         .items_start()
         .gap(14.0)
         .mt(12.0)
         .pt(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::text().alpha(0.07))
+        .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::line_soft())
         .child(
             col()
                 .w(0.0)
@@ -4055,29 +5331,14 @@ fn sec_files(s: &App, k: &Kit) -> El {
                         .font(TextStyle::new(12.5, 600.0))
                         .color(c.text_base),
                 )
-                .child(note(
+                .child(rich_note(
                     k,
-                    "删掉本机全部配置并重启，回到第一次打开的样子。MOD 文件、库目录、游戏目录都不动。",
+                    "删掉本机全部配置并重启，回到第一次打开的样子。**MOD 文件、库目录、游戏目录都不动。**",
+                    c.text_faint,
+                    4.0,
                 )),
         )
-        .child(
-            row()
-                .h(34.0)
-                .px(14.0)
-                .center_y()
-                .gap(7.0)
-                .radius(8.0)
-                .border(1.0, danger_line())
-                .fill(danger_soft())
-                .cursor(rune::Cursor::Pointer)
-                .label("初始化")
-                .child(icon(&REFRESH, 13.0).color(danger_text()))
-                .child(
-                    text("初始化".to_owned())
-                        .font(TextStyle::new(13.0, 500.0))
-                        .color(danger_text()),
-                ),
-        );
+        .child(reset_btn);
 
     card(k, 16, &FILE, "文件与数据", Some(actions))
         .child(field(k, "", true, rows))
@@ -4444,6 +5705,7 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
                 .label((*full).to_owned())
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     s.set_sec = i;
+                    s.set_jump = Some(i);
                     tx.scroll_into_view(format!("set-sec-{i}"));
                 })
                 .child(
@@ -4484,6 +5746,38 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
             stick_bottom: false,
         })
         .pb(10.0)
+        .on_scroll_offset_state::<App>(|s: &mut App, pos: rune::ScrollPos, _tx: &mut Tx| {
+            s.set_scroll_off = pos.offset[1];
+            if s.set_sec_ys.iter().all(|y| *y < 0.0) {
+                return;
+            }
+            let line = pos.offset[1] + 34.0;
+            let at_bottom =
+                pos.offset[1] + pos.viewport[1] >= pos.max[1] - 8.0 && pos.max[1] > 1.0;
+            let mut cur = 0usize;
+            if at_bottom {
+                cur = s.set_sec_ys.len().saturating_sub(1);
+            } else {
+                let mut best = f32::NEG_INFINITY;
+                for (i, y) in s.set_sec_ys.iter().enumerate() {
+                    if *y <= line && *y >= best {
+                        best = *y;
+                        cur = i;
+                    }
+                }
+            }
+            if let Some(j) = s.set_jump {
+                let target = s.set_sec_ys.get(j).copied().unwrap_or(-1.0);
+                let arrived = at_bottom || (target - pos.offset[1]).abs() <= 48.0;
+                if !arrived {
+                    return;
+                }
+                s.set_jump = None;
+            }
+            if s.set_sec != cur {
+                s.set_sec = cur;
+            }
+        })
         .children(cards);
 
     col()
@@ -4491,6 +5785,9 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         .w_full()
         .h_full()
         .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
+        .key_layer(|s: &mut App, e: &rune::KeyEvent, _tx: &mut Tx| -> bool {
+            s.record_shortcut_event(e)
+        })
         .child(head)
         .child(
             row()
