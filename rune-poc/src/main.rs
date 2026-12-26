@@ -67,7 +67,7 @@ const COVER_H: f32 = 150.0;
 const LIST_PITCH: f32 = 53.0;
 const LIST_ROW_H: f32 = 53.0;
 
-const TITLEBAR_H: f32 = 48.0;
+pub(crate) const TITLEBAR_H: f32 = 48.0;
 
 /// 右下角提示条（对应原版 `useToast`：0 信息 / 1 成功 / 2 错误）
 struct Toast {
@@ -453,8 +453,11 @@ struct App {
     set_proxy_tab_http: bool,
     /// 代理密码是否明文显示
     set_show_proxy_pass: bool,
-    /// 设置页各卡片上次布局的 y 坐标（scrollspy 用）
+    /// 设置页各卡片上次布局的 y / 高（窗口坐标，scrollspy 用）
     set_sec_ys: [f32; 18],
+    set_sec_hs: [f32; 18],
+    /// 目录跳转落地后记下的滚动偏移：用户再滚超过阈值就交出高亮
+    set_jump_off: f32,
     set_sec_stack_y: f32,
     /// 设置页滚动容器的当前滚动偏移（scrollspy 用）
     set_scroll_off: f32,
@@ -2796,7 +2799,6 @@ impl App {
         self.persist("gameDir", serde_json::json!(loc.game_dir));
         self.persist("gameDirSource", serde_json::json!(loc.source));
         self.sync_libraries_raw();
-        self.set_gamedir_input = rune::TextEdit::new(&loc.game_dir);
         self.toast(format!("已找到游戏目录：{}", loc.game_dir));
     }
 
@@ -3726,7 +3728,7 @@ impl App {
             });
         }
         self.sync_libraries_raw();
-        self.set_gamedir_input = rune::TextEdit::new(&loc.game_dir);
+        self.set_gamedir_input = rune::TextEdit::new("");
         self.saving_gamedir = false;
         self.toast(format!("已保存游戏目录：{}", loc.game_dir));
     }
@@ -4007,9 +4009,7 @@ impl App {
     fn browse_choose(&mut self, dir: PathBuf) {
         let text = dir.to_string_lossy().to_string();
         self.set_gamedir_input = rune::TextEdit::new(&text);
-        self.settings.game_dir = Some(text.clone());
         self.dlg_browse = None;
-        self.toast(format!("已选择游戏目录：{text}（点「保存」确认）"));
     }
 
     // ---- 首启访问模式（RequestModeDialog）与无库引导 ----
@@ -5472,7 +5472,22 @@ fn find_first_vpk(root: &Path) -> Option<String> {
 
 fn init() -> App {
     netstat::init(&data::config_dir());
-    let settings = load_settings();
+    let mut settings = load_settings();
+    // 设置里存的路径可能是旧版写入的小写盘符/目录名：按磁盘真实大小写还原，
+    // 与主线后端返回的 location 保持一致（主界面各处的「当前路径 / addons 目录」都一样）
+    if let Some(dir) = settings.game_dir.clone() {
+        if let Some(loc) = data::validate_game_dir(Path::new(&dir)) {
+            if loc.game_dir != dir {
+                settings.game_dir = Some(loc.game_dir.clone());
+            }
+            for lib in settings.libraries.iter_mut() {
+                if lib.kind == "game" {
+                    lib.path = loc.addons_dir.clone();
+                    lib.game_dir = Some(loc.game_dir.clone());
+                }
+            }
+        }
+    }
     let settings_raw = data::load_settings_raw();
     // 启动落点（settings.startView）：不播过渡直接停在配置的那一页
     let start_target = settings.start_view.as_deref().and_then(start_view_target);
@@ -5503,7 +5518,7 @@ fn init() -> App {
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
     let proxy_tab_http = settings.proxy_mode.as_deref() == Some("http");
     let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
-    let set_gamedir_input = rune::TextEdit::new(settings.game_dir.as_deref().unwrap_or(""));
+    let set_gamedir_input = rune::TextEdit::new("");
     let set_args_input = rune::TextEdit::new(settings.launch_options.as_deref().unwrap_or(""));
     let set_ipopt = settings
         .ip_optimize
@@ -5760,6 +5775,8 @@ fn init() -> App {
         set_proxy_tab_http: proxy_tab_http,
         set_show_proxy_pass: false,
         set_sec_ys: [-1.0; 18],
+        set_sec_hs: [0.0; 18],
+        set_jump_off: -1.0,
         set_sec_stack_y: 0.0,
         set_scroll_off: 0.0,
         set_url_edited: false,
@@ -6164,9 +6181,29 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     let df = DBG_FRAMES.load(Ordering::Relaxed);
     if df > 0 {
         DBG_FRAMES.store(df - 1, Ordering::Relaxed);
-        if df == 3 {
-            if let Some(k) = DBG_SCROLL.get_or_init(|| Mutex::new(None)).lock().ok().and_then(|g| g.clone()) {
+        // 等布局把卡片的绝对 y 填好再跳：只在某一帧试一次会和首屏布局竞态，
+        // 偶发滚回顶部。成功后清掉标记，避免每帧重复跳。
+        let gate = DBG_SCROLL.get_or_init(|| Mutex::new(None));
+        let pending = gate.lock().ok().and_then(|g| g.clone());
+        if let Some(k) = pending {
+            let mut done = false;
+            if let Some(n) = k.strip_prefix("set-sec-").and_then(|x| x.parse::<usize>().ok()) {
+                if n < 18 && (n == 0 || s.set_sec_ys[n] >= 0.0) {
+                    s.set_sec = n;
+                    s.set_jump = Some(n);
+                    let target = if n == 0 { 0.0 } else { (s.set_sec_ys[n] - 18.0).max(0.0) };
+                    s.set_jump_off = target;
+                    tx.scroll_to_y("settings-scroll", target);
+                    done = true;
+                }
+            } else {
                 tx.scroll_into_view(k);
+                done = true;
+            }
+            if done {
+                if let Ok(mut g) = gate.lock() {
+                    *g = None;
+                }
             }
         }
     }
