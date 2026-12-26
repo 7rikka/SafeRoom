@@ -822,7 +822,9 @@ fn kit_from_tokens(t: &Tokens) -> Kit {
     k.dark = t.dark;
     let c = &mut k.c;
     c.page = t.bg;
-    c.bg_base = t.bg;
+    // 输入框 /  segmented 选中块等「基础控件面」用主线的 --input-bg（雾璃是白玻璃），
+    // 不是页面底色（雾璃页面底带主色），否则所有输入框都会泛一层淡紫。
+    c.bg_base = t.input_bg;
     c.bg_deep = t.bg_bottom;
     c.layer_01 = t.panel;
     c.layer_02 = t.panel2;
@@ -904,6 +906,16 @@ fn kit_from_tokens(t: &Tokens) -> Kit {
             xl: 16.0,
         }
     };
+    // 输入框对齐主线 .input：34 高、左右 12、圆角 --radius-sm、白玻璃底。
+    // 不设的话 rune-kit 默认 28 高 / 8 内边距 / radius.md（雾璃 14）会成胶囊状灰紫框。
+    k.metrics.field = Some(rune_kit::FieldMetrics {
+        height: 34.0,
+        large_height: 34.0,
+        padding_x: 12.0,
+        radius: if t.wuli { 11.0 } else { 8.0 },
+        focus_width: 1.0,
+        focus_offset: -1.0,
+    });
     // 分段控件对齐原版 .seg：浅灰轨道 + 白底浮起选中块 + 主色文字
     k.metrics.segmented = Some(rune_kit::SegmentedMetrics {
         height: 32.0,
@@ -1280,8 +1292,18 @@ pub fn button_ic(
         .label(label.to_owned())
         .on_press(press);
     if kind == BtnKind::Primary {
-        // 原版 .btn-primary：上亮下暗的主色渐变 + 主色投影（雾璃是扁平按钮，不投影）
-        b = b.gradient(t.accent_bright, t.accent);
+        // 原版 .btn-primary：上亮下暗的主色渐变 + 主色投影。
+        // 雾璃有专属覆盖：--accent-grad（90deg 主色→辅色）铺满边框盒，边框透明、不投影。
+        if t.wuli {
+            b = b
+                .border(1.0, Color::TRANSPARENT)
+                .linear_gradient(
+                    std::f32::consts::FRAC_PI_2,
+                    [(0.0, t.accent), (1.0, t.accent2)],
+                );
+        } else {
+            b = b.gradient(t.accent_bright, t.accent);
+        }
         if !t.wuli {
             b = b.box_shadow(rune::Shadow {
                 x: 0.0,
