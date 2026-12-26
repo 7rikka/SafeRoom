@@ -44,6 +44,7 @@ mod soundcache;
 mod spray;
 mod steamid;
 mod theme;
+mod tray;
 mod updates;
 mod views;
 mod vpk;
@@ -4181,8 +4182,8 @@ impl App {
         self.dlq.active_count()
     }
 
-    /// 用户点了关闭按钮 / Alt+F4：按 closeBehavior 决定收进托盘（最小化保活）还是退出；
-    /// 退出前若还有下载在跑，先弹确认。
+    /// 用户点了关闭按钮 / Alt+F4：按 closeBehavior 决定收进托盘还是退出；
+    /// 退出前若还有下载在跑，先弹确认（与主线 tray::on_main_close 一致）。
     fn handle_close_request(&mut self, tx: &mut Tx) -> rune::CloseResponse {
         if self.dlg_request_mode.is_some() {
             // 首启的必答题，不许绕过
@@ -4197,9 +4198,46 @@ impl App {
             }
             rune::CloseResponse::Close
         } else {
-            // 收进托盘：Rune 原型暂未实现系统托盘图标，以最小化到任务栏代替（程序继续在后台跑）
-            tx.minimize();
+            // 收进托盘：隐藏窗口但程序继续在后台跑；托盘没建出来才退回最小化
+            if !tray::hide() {
+                tx.minimize();
+            }
             rune::CloseResponse::Defer
+        }
+    }
+
+    /// 托盘右键菜单动作（对应主线 tray::tray_menu_action）。
+    fn tray_action(&mut self, action: &str, tx: &mut Tx) {
+        match action {
+            "show" => {
+                tray::reveal();
+            }
+            "game" => {
+                // 与设置页「启动游戏」走同一条逻辑，用持久化的启动参数
+                let raw = self.settings.launch_options.clone().unwrap_or_default();
+                if let Err(e) = self.launch_game_with(&raw) {
+                    // 菜单已经收起，叫回主窗口用 toast 兜住错误，别静默失败
+                    tray::reveal();
+                    self.toast_err(e);
+                }
+            }
+            "library" => {
+                tray::reveal();
+                self.nav = 1;
+            }
+            "quit" => self.request_quit(tx),
+            _ => {}
+        }
+    }
+
+    /// 托盘「退出」与关闭按钮走同一条退出关卡：有下载在跑先确认，否则直接退。
+    fn request_quit(&mut self, tx: &mut Tx) {
+        let running = self.running_download_count();
+        if running > 0 {
+            tray::reveal();
+            self.open_quit_confirm(running);
+        } else {
+            tx.quit();
         }
     }
 
@@ -7445,7 +7483,7 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new("SafeRoom · Rune PoC", (1320.0, 860.0), init, view)
     };
-    rune::App::new(spec)
+    let app = rune::App::new(spec)
         .modifier_keys()
         .titlebar(Titlebar::new(TITLEBAR_H).controls(false))
         .on_close_request(|s: &mut App, tx: &mut Tx| s.handle_close_request(tx))
@@ -7461,6 +7499,15 @@ fn main() {
                     v.push(Instant::now());
                 }
             }
-        })
-        .run();
+        });
+    // 托盘图标在 run() 期间必须保持存活（Tray 一 drop 图标就从通知区移除）
+    let tray = match tray::setup(&app.handle()) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("托盘图标创建失败：{e}");
+            None
+        }
+    };
+    app.run();
+    drop(tray);
 }
