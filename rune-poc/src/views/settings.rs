@@ -326,7 +326,9 @@ fn ok_line() -> Color {
     crate::theme::tok::ok().alpha(0.30)
 }
 fn danger_text() -> Color {
-    crate::theme::tok::accent_text()
+    // 主线的 --danger-text（雾璃是玫红 #b32744），不是主色文字：错误提示、
+    // 「未定位」红标和初始化按钮都得是危险色，之前误用了 accent_text 变紫。
+    crate::theme::tok::danger_text()
 }
 fn danger_soft() -> Color {
     crate::theme::tok::danger().alpha(0.09)
@@ -340,7 +342,7 @@ fn warn_text() -> Color {
 
 /// 盘符大写（对齐主线 `upperDrive`）：`d:\Steam...` → `D:\Steam...`
 /// Steam 浏览加速接管的 24 个域名（对应主线 `src-tauri/src/accel/rules.rs::DOMAINS`）。
-const ACCEL_DOMAINS: [&str; 24] = [
+const ACCEL_DOMAINS: [&str; 23] = [
     "steamcommunity.com",
     "www.steamcommunity.com",
     "store.steampowered.com",
@@ -364,7 +366,6 @@ const ACCEL_DOMAINS: [&str; 24] = [
     "steamuserimages-a.akamaihd.net",
     "images.steamusercontent.com",
     "cdn.steamusercontent.com",
-    "cdn.steamcommunity.com",
 ];
 
 const VERIFY_ALWAYS: &str =
@@ -509,8 +510,14 @@ fn card(k: &Kit, idx: usize, ic: &'static Icon, title: &str, badge: Option<El>) 
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .on_layout_tx(move |s: &mut App, r: [f32; 4], _tx: &mut Tx| {
-            if (s.set_sec_ys[idx] - r[1]).abs() > 0.5 {
-                s.set_sec_ys[idx] = r[1];
+            // r[1] 是窗口坐标，滚动时每帧都在变、且视口外卡片可能不重排：直接存窗口 y，
+            // scrollspy 拿到的是过期值，跳转后会错亮两三项。换算成滚动内容里的绝对 y：
+            // 卡片窗口 y - 滚动视口窗口 y + 当前滚动偏移。
+            // 视口窗口 y 固定是标题栏高度，不依赖 set_sec_stack_y 的就绪顺序
+            let content_y = r[1] + s.set_scroll_off - crate::TITLEBAR_H;
+            if (s.set_sec_ys[idx] - content_y).abs() > 0.5 || (s.set_sec_hs[idx] - r[3]).abs() > 0.5 {
+                s.set_sec_ys[idx] = content_y;
+                s.set_sec_hs[idx] = r[3];
             }
         })
         .child(head)
@@ -800,7 +807,12 @@ fn switch_line(k: &Kit, title: &str, desc: &[&str], on: bool, toggle: fn(&mut Ap
 }
 
 fn info_row(k: &Kit, label: &str, value: &str, action: Option<El>, last: bool) -> El {
-    info_row_c(k, label, value, k.c.text_muted, action, last)
+    info_row_c(k, label, value, k.c.text_muted, false, action, last)
+}
+
+/// 主线路径行写的是 `<span class="mono ellipsis">`，等宽字体、12px。
+fn info_row_mono(k: &Kit, label: &str, value: &str, action: Option<El>, last: bool) -> El {
+    info_row_c(k, label, value, k.c.text_muted, true, action, last)
 }
 
 fn info_row_c(
@@ -808,6 +820,7 @@ fn info_row_c(
     label: &str,
     value: &str,
     value_color: Color,
+    mono: bool,
     action: Option<El>,
     last: bool,
 ) -> El {
@@ -820,8 +833,9 @@ fn info_row_c(
         .center_y()
         .border_sides(
             [0.0, 0.0, if last { 0.0 } else { 1.0 }, 0.0],
-            crate::theme::tok::text().alpha(0.07),
+            crate::theme::tok::line_soft(),
         )
+        .border_dash(3.0, 3.0)
         .child(
             row().w(92.0).child(
                 text(label.to_owned())
@@ -838,7 +852,11 @@ fn info_row_c(
                 .gap(8.0)
                 .child(
                     text(value.to_owned())
-                        .font(TextStyle::new(12.0, 400.0))
+                        .font(if mono {
+                            TextStyle::new(12.0, 400.0).mono()
+                        } else {
+                            TextStyle::new(12.0, 400.0)
+                        })
                         .color(value_color)
                         .truncate(),
                 ),
@@ -850,15 +868,18 @@ fn info_row_c(
 }
 
 fn skin_preview(dark: bool, wuli: bool) -> El {
-    let (bg, side, bar, dot, title_c, card_bg, card_bd) = if wuli {
+    // 与主线预览一致：明暗两张卡固定用浅色 / 深色底（不跟随当前皮肤），
+    // 皮肤两张卡固定用留白 / 雾璃本身的样子（不跟随当前明暗）；强调色也不跟当前配色走。
+    let (bg, side, bar, dot, title_c, card_bg, card_bd, card_r) = if wuli {
         (
-            hex("#f3f0fb").unwrap(),
-            hex("#ffffff").unwrap().alpha(0.75),
+            hex("#f6f4fb").unwrap(),
+            hex("#ffffff").unwrap().alpha(0.70),
             hex("#7c3aed").unwrap().alpha(0.16),
             hex("#7c3aed").unwrap(),
             hex("#7c3aed").unwrap().alpha(0.22),
-            hex("#ffffff").unwrap().alpha(0.88),
+            hex("#ffffff").unwrap().alpha(0.82),
             hex("#ffffff").unwrap(),
+            6.0,
         )
     } else if dark {
         (
@@ -869,16 +890,18 @@ fn skin_preview(dark: bool, wuli: bool) -> El {
             hex("#262d37").unwrap(),
             hex("#171b22").unwrap(),
             hex("#262d36").unwrap(),
+            4.0,
         )
     } else {
         (
             hex("#eef1f5").unwrap(),
             hex("#ffffff").unwrap(),
             hex("#dfe3ea").unwrap(),
-            accent(),
+            hex("#c62f24").unwrap(),
             hex("#c8ced8").unwrap(),
             hex("#ffffff").unwrap(),
             hex("#e5e8ee").unwrap(),
+            4.0,
         )
     };
     let mini = |n: usize| -> Vec<El> {
@@ -886,7 +909,7 @@ fn skin_preview(dark: bool, wuli: bool) -> El {
             .map(|_| {
                 el().grow(1.0)
                     .h(34.0)
-                    .radius(4.0)
+                    .radius(card_r)
                     .fill(card_bg)
                     .border(1.0, card_bd)
             })
@@ -1394,7 +1417,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         "浅色",
         "默认，干净明亮",
         !s.set_dark,
-        skin_preview(false, s.set_skin == 1),
+        skin_preview(false, false),
         |s| s.set_dark = false,
     );
     let dark_card = skin_card(
@@ -1403,7 +1426,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         "深色",
         "夜间护眼",
         s.set_dark,
-        skin_preview(true, s.set_skin == 1),
+        skin_preview(true, false),
         |s| s.set_dark = true,
     );
     let lb_card = skin_card(
@@ -1412,7 +1435,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         "留白",
         "素面 · 实色",
         s.set_skin == 0,
-        skin_preview(s.set_dark, false),
+        skin_preview(false, false),
         |s| s.set_skin = 0,
     );
     let wl_card = skin_card(
@@ -1421,7 +1444,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         "雾璃",
         "通透 · 玻璃",
         s.set_skin == 1,
-        skin_preview(s.set_dark, true),
+        skin_preview(false, true),
         |s| s.set_skin = 1,
     );
 
@@ -3227,7 +3250,7 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
     } else if nodes.is_empty() {
         "从未测速".to_owned()
     } else {
-        format!("测速于 {}", format_relative(Some(cache.measured_at)))
+        format_relative(Some(cache.measured_at))
     };
     let state_err = !s.cdn_busy && s.cdn_error.is_some();
     let progress = s
@@ -3307,8 +3330,14 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
             "还没有测速结果。点「重新测速」跑一轮；开关打开后缓存过期时也会自动测。",
         ));
     } else {
-        let mut list = col().w_full().mt(10.0).gap(2.0);
-        for (i, n) in nodes.iter().take(12).enumerate() {
+        // 主线 .cdn-list：最多 216px 高，超出在框里滚（12 行左右），不把卡片撑长
+        let mut list = col()
+            .w_full()
+            .mt(10.0)
+            .gap(4.0)
+            .max_h(216.0)
+            .scroll(ScrollSpec { stick_bottom: false });
+        for (i, n) in nodes.iter().enumerate() {
             let ip = n.ip.clone();
             let ip_copy = n.ip.clone();
             let is_custom = custom.as_deref() == Some(n.ip.as_str());
@@ -3316,10 +3345,8 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
             let is_best = i == 0;
             let row_bg = if using {
                 accent_soft()
-            } else if is_best {
-                c.panel
             } else {
-                Color::TRANSPARENT
+                crate::theme::tok::panel()
             };
             let r = row()
                 .w_full()
@@ -3341,21 +3368,21 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
                     row()
                         .w(104.0)
                         .cursor(rune::Cursor::Pointer)
-                        .label("点击复制 IP")
+                        .label(format!("点击复制 {ip_copy}"))
                         .on_press(move |s: &mut App, tx: &mut Tx| {
                             tx.copy(ip_copy.clone());
                             s.toast(format!("已复制 {ip_copy}"));
                         })
                         .child(
                             text(n.ip.clone())
-                                .font(TextStyle::new(11.5, 400.0).mono())
-                                .color(if is_best || using { c.text } else { c.text2 }),
+                                .font(TextStyle::new(12.5, 400.0).mono())
+                                .color(if is_best { k.c.text_base } else { c.text2 }),
                         ),
                 )
                 .child(
                     row().w(62.0).child(
                         text(n.geo.clone().unwrap_or_default())
-                            .font(TextStyle::new(11.5, 400.0))
+                            .font(TextStyle::new(12.0, 400.0))
                             .color(c.text2)
                             .truncate(),
                     ),
@@ -3363,7 +3390,7 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
                 .child(
                     row().w(52.0).justify_end().child(
                         text(format!("{} ms", n.latency_ms))
-                            .font(TextStyle::new(11.5, 400.0))
+                            .font(TextStyle::new(12.5, 400.0))
                             .color(c.text2),
                     ),
                 )
@@ -3377,15 +3404,15 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
                 );
             let tag_el: El = if using || is_best {
                 row()
-                    .h(20.0)
-                    .px(7.0)
+                    .px(6.0)
+                    .py(1.0)
                     .center_y()
                     .radius(999.0)
-                    .border(1.0, accent_line())
+                    .border(1.0, crate::theme::tok::accent_ring())
                     .child(
                         text(if using { "使用中" } else { "最快" }.to_owned())
                             .font(TextStyle::new(11.0, 400.0))
-                            .color(accent_text()),
+                            .color(accent()),
                     )
             } else {
                 el().w(0.0)
@@ -3402,19 +3429,23 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
                 .radius(6.0)
                 .border(
                     1.0,
-                    if is_custom { accent_line() } else { t_border_base },
+                    if is_custom {
+                        crate::theme::tok::accent_ring()
+                    } else {
+                        t_border_base
+                    },
                 )
                 .fill(if is_custom {
                     accent_soft()
                 } else {
-                    Color::TRANSPARENT
+                    crate::theme::tok::panel()
                 })
                 .hover_border(crate::theme::tok::accent_ring())
                 .cursor(rune::Cursor::Pointer)
                 .label(if is_custom {
-                    "取消指定，回到自动选优"
+                    "取消指定，回到自动选优".to_owned()
                 } else {
-                    "固定使用该节点"
+                    format!("固定使用 {ip}")
                 })
                 .on_press(move |s: &mut App, _tx: &mut Tx| s.specify_cdn_ip(&ip))
                 .child(
@@ -3423,12 +3454,6 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
                         .color(if is_custom { accent_text() } else { c.text2 }),
                 );
             list = list.child(r.child(spec_btn));
-        }
-        if nodes.len() > 12 {
-            list = list.child(note(
-                k,
-                &format!("共 {} 个可用节点，这里列出最快的 12 个。", nodes.len()),
-            ));
         }
         box_el = box_el.child(list);
     }
@@ -4358,7 +4383,13 @@ fn sec_net(s: &App, k: &Kit) -> El {
             |s: &mut App, _tx: &mut Tx| s.open_traffic_reset_confirm(),
         ));
 
-    let mut bars = col().w_full().pt(12.0).mt(10.0).gap(6.0);
+    // 主线 .net-bars：margin-top 10 / padding-top 12 / 顶部一条 --line-soft 发丝线
+    let mut bars = col()
+        .w_full()
+        .pt(12.0)
+        .mt(10.0)
+        .gap(6.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], crate::theme::tok::line_soft());
     for (_key, name, hint, bytes, reqs) in rows_data {
         let share = if total_b > 0 {
             (bytes as f32 / total_b as f32).clamp(0.0, 1.0)
@@ -4508,6 +4539,7 @@ fn sec_ext(s: &App, k: &Kit) -> El {
         .child(icon(&INFO, 14.0).color(accent_text()))
         .child(
             row().w(0.0).grow(1.0).min_w(0.0).child(
+                // row 的子元素按内容定宽，不给 w_full 的话 rich 文本会撑成一行并溢出提示框
                 rich_line(
                     k,
                     "装上配套浏览器扩展后，Steam 创意工坊的物品页会多出一个「使用SAFEROOM下载」按钮，点它就通过 `saferoom://item/<物品ID>` 把链接交给本程序；合集页的按钮走 `saferoom://list/<合集ID>`，本程序会把合集里的物品整包加进队列。首次点击浏览器会问「是否打开 SafeRoom」，勾选始终允许即可。",
@@ -4516,7 +4548,8 @@ fn sec_ext(s: &App, k: &Kit) -> El {
                     400.0,
                     400.0,
                     accent_text(),
-                ),
+                )
+                .w_full(),
             ),
         );
 
@@ -4526,24 +4559,26 @@ fn sec_ext(s: &App, k: &Kit) -> El {
             "",
             true,
             vec![
-                info_row(k, "当前程序", &exe, None, false),
-                info_row_c(k, "协议注册", &proto_text, proto_color, Some(action), true),
+                info_row_mono(k, "当前程序", &exe, None, false),
+                info_row_c(k, "协议注册", &proto_text, proto_color, false, Some(action), true),
                 tip,
             ],
         ))
 }
 fn sec_gamedir(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let dir = s.settings.game_dir();
+    let loc = s
+        .settings
+        .game_dir()
+        .and_then(|d| crate::data::validate_game_dir(std::path::Path::new(&d)));
+    let dir = loc.as_ref().map(|l| l.game_dir.clone());
     let located = dir.is_some();
     let badge = if located {
         pill("已定位", Tone::Ok, k)
     } else {
         pill("未定位", Tone::Bad, k)
     };
-    let addons = dir
-        .as_ref()
-        .map(|d| std::path::Path::new(d).join("left4dead2").join("addons"));
+    let addons = loc.as_ref().map(|l| std::path::PathBuf::from(&l.addons_dir));
 
     let mut path_row = row()
         .w_full()
@@ -4566,12 +4601,8 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
                             .map(upper_drive)
                             .unwrap_or_else(|| "尚未设置".to_owned()),
                     )
-                    .font(TextStyle::new(12.5, 400.0).mono())
-                    .color(if located {
-                        c.text_base
-                    } else {
-                        c.text_muted
-                    })
+                    .font(TextStyle::new(12.0, 400.0).mono())
+                    .color(c.text_muted)
                     .truncate(),
                 ),
         );
@@ -4619,7 +4650,7 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
     if let Some(at) = s.settings.last_scan_at {
         auto_row = auto_row.child(
             text(format!("上次扫描 {}", format_relative(Some(at))))
-                .font(TextStyle::new(11.5, 400.0))
+                .font(TextStyle::new(11.0, 400.0))
                 .color(c.text_faint),
         );
     }
@@ -5204,10 +5235,11 @@ fn sec_files(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let active = s.settings.active_library();
     let lib_path = active.as_ref().map(|l| upper_drive(&l.path));
-    let game_dir = s.settings.game_dir();
-    let addons = game_dir
-        .as_ref()
-        .map(|d| std::path::Path::new(d).join("left4dead2").join("addons"));
+    let loc = s
+        .settings
+        .game_dir()
+        .and_then(|d| crate::data::validate_game_dir(std::path::Path::new(&d)));
+    let addons = loc.as_ref().map(|l| std::path::PathBuf::from(&l.addons_dir));
     let addonlist = addons.as_ref().map(|d| d.join("addonlist.txt"));
     let config = crate::data::config_dir().join("settings.json");
 
@@ -5237,7 +5269,7 @@ fn sec_files(s: &App, k: &Kit) -> El {
     if let (Some(path), Some(_)) = (lib_path.as_ref(), active.as_ref()) {
         let p = path.clone();
         let lib_id = active.as_ref().map(|l| l.id.clone());
-        rows.push(info_row(
+        rows.push(info_row_mono(
             k,
             "当前库目录",
             path,
@@ -5257,7 +5289,7 @@ fn sec_files(s: &App, k: &Kit) -> El {
         .as_ref()
         .map(|p| upper_drive(&p.to_string_lossy()))
         .unwrap_or_else(|| "尚未设置游戏目录".to_owned());
-    rows.push(info_row(
+    rows.push(info_row_mono(
         k,
         "addons 目录",
         &addons_text,
@@ -5274,7 +5306,7 @@ fn sec_files(s: &App, k: &Kit) -> El {
         .as_ref()
         .map(|p| upper_drive(&p.to_string_lossy()))
         .unwrap_or_else(|| "尚未设置游戏目录".to_owned());
-    rows.push(info_row(
+    rows.push(info_row_mono(
         k,
         "addonlist.txt",
         &al_text,
@@ -5289,7 +5321,7 @@ fn sec_files(s: &App, k: &Kit) -> El {
 
     let cfg = upper_drive(&config.to_string_lossy());
     let cfg_p = cfg.clone();
-    rows.push(info_row(
+    rows.push(info_row_mono(
         k,
         "配置文件",
         &cfg,
@@ -5323,7 +5355,9 @@ fn sec_files(s: &App, k: &Kit) -> El {
         .radius(8.0)
         .border(1.0, danger_line())
         .fill(danger_soft())
-        .hover_fill(danger_text())
+        // 主线 hover 是实心 --danger + 白字；这里没有 hover 改字色的通道，
+        // 用一层略深的危险色面代替（红底红字会糊掉）
+        .hover_fill(crate::theme::tok::danger().alpha(0.18))
         .hover_border(danger_text())
         .cursor(rune::Cursor::Pointer)
         .label("初始化：删除本机全部配置并重启")
@@ -5342,7 +5376,7 @@ fn sec_files(s: &App, k: &Kit) -> El {
                 }
                 .to_owned(),
             )
-            .font(TextStyle::new(13.0, 500.0))
+            .font(TextStyle::new(14.0, 500.0))
             .color(danger_text()),
         );
     if s.reset_busy {
@@ -5376,10 +5410,13 @@ fn sec_files(s: &App, k: &Kit) -> El {
         )
         .child(reset_btn);
 
+    // 主线 .rows 是卡片直接子节点（gap 2px），后面紧跟 .reset-zone 的 12px 上边距；
+    // 用 field() 包一层会多出 14px 底部内边距，把两块的间距撑大。
     card(k, 16, &FILE, "文件与数据", Some(actions))
-        .child(field(k, "", true, rows))
+        .child(col().w_full().gap(2.0).children(rows))
         .child(reset)
-        .child(el().h(8.0))
+        // card 固定 pb4；其它卡片靠末尾 field 的 pb14 补到主线 .panel 的 18px 底内边距
+        .child(el().h(14.0))
 }
 
 fn sec_about(s: &App, k: &Kit) -> El {
@@ -5692,7 +5729,8 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         .w_full()
         .px(26.0)
         .pt(22.0)
-        .pb(16.0)
+        .pb(0.0)
+        .mb(16.0)
         .gap(3.0)
         .child(
             text("设置")
@@ -5711,6 +5749,8 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         .gap(4.0)
         .pt(12.0)
         .pb(2.0)
+        .self_start()
+        .sticky_top(0.0)
         .children(SECTIONS.iter().enumerate().map(|(i, (label, full))| {
             let active = s.set_sec == i;
             row()
@@ -5742,7 +5782,10 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     s.set_sec = i;
                     s.set_jump = Some(i);
-                    tx.scroll_into_view(format!("set-sec-{i}"));
+                    // 与主线 jumpSec 一致：第一块回到绝对顶部，其余把卡片顶对齐到判定线下方 18px
+                    let target = if i == 0 { 0.0 } else { (s.set_sec_ys[i] - 18.0).max(0.0) };
+                    s.set_jump_off = target;
+                    tx.scroll_to("settings-scroll", 0.0, target);
                 })
                 .child(
                     text((*label).to_owned())
@@ -5771,80 +5814,129 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         sec_files(s, k),
         sec_about(s, k),
     ];
-    let stack = col()
+    let stack = col().w(760.0).min_w(0.0).gap(16.0).children(cards);
+    let body = row()
+        .w(1200.0)
+        .px(26.0)
+        .pb(30.0)
+        .gap(20.0)
+        .items_start()
+        .child(nav)
+        .child(stack)
+        .child(col().w(168.0));
+
+    let scroll = col()
         .key("settings-scroll")
-        .w(760.0)
+        .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .gap(16.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .pb(10.0)
+        .on_layout_tx(|s: &mut App, r: [f32; 4], _tx: &mut Tx| {
+            if (s.set_sec_stack_y - r[1]).abs() > 0.5 {
+                s.set_sec_stack_y = r[1];
+            }
+        })
         .on_scroll_offset_state::<App>(|s: &mut App, pos: rune::ScrollPos, _tx: &mut Tx| {
             s.set_scroll_off = pos.offset[1];
             if s.set_sec_ys.iter().all(|y| *y < 0.0) {
                 return;
             }
-            let line = pos.offset[1] + 34.0;
-            let at_bottom =
-                pos.offset[1] + pos.viewport[1] >= pos.max[1] - 8.0 && pos.max[1] > 1.0;
-            let mut cur = 0usize;
-            if at_bottom {
-                cur = s.set_sec_ys.len().saturating_sub(1);
-            } else {
-                let mut best = f32::NEG_INFINITY;
-                for (i, y) in s.set_sec_ys.iter().enumerate() {
-                    if *y <= line && *y >= best {
-                        best = *y;
-                        cur = i;
+            // set_sec_ys 存的是滚动内容里的绝对 y，所以判定线 / 视口也换算到内容坐标
+            // （主线 spyScroll 的 box.top + 34 等价于滚动偏移 + 34）。
+            let box_top = pos.offset[1];
+            let box_bottom = box_top + pos.viewport[1];
+            // 判定线贴着滚动视口上沿再让 34px：`[data-sec]` 的 scroll-margin 18px 落在线下，
+            // 刚跳过去的那张自己也算「正在看」（与主线 spyScroll 同一套规矩）
+            let line = box_top + 34.0;
+            let at_bottom = pos.max[1] > 1.0 && pos.offset[1] + pos.viewport[1] >= pos.max[1] - 24.0;
+            let n = s.set_sec_ys.len();
+
+            // 目录点击后的粘性高亮：滚动在飞时只认点的那块；落地后只要它还在屏幕里也继续亮它；
+            // 用户自己再滚开（或它滚出屏幕）就把记号清掉，交回位置判定。
+            if let Some(j) = s.set_jump {
+                if j >= n {
+                    s.set_jump = None;
+                } else {
+                    let cur_off = pos.offset[1];
+                    let target = s.set_jump_off;
+                    let landed = (cur_off - target).abs() <= 16.0 || at_bottom;
+                    if landed && (target - cur_off).abs() > 0.5 {
+                        s.set_jump_off = cur_off;
+                    }
+                    let top = s.set_sec_ys[j];
+                    let h = s.set_sec_hs[j];
+                    let visible = h > 0.0 && top + h > line && top < box_bottom;
+                    let drifted =
+                        landed && !at_bottom && (cur_off - s.set_jump_off).abs() > 56.0;
+                    if (landed && !visible) || drifted {
+                        s.set_jump = None;
+                    } else {
+                        if s.set_sec != j {
+                            s.set_sec = j;
+                        }
+                        return;
                     }
                 }
             }
-            if let Some(j) = s.set_jump {
-                let target = s.set_sec_ys.get(j).copied().unwrap_or(-1.0);
-                let arrived = at_bottom || (target - pos.offset[1]).abs() <= 48.0;
-                if !arrived {
-                    return;
+
+            // 候选：顶端已越过判定线、整块还没滚出屏幕的卡片 → 取最靠下的那张
+            let mut best = f32::NEG_INFINITY;
+            let mut cand: Option<usize> = None;
+            let mut ahead_top = f32::INFINITY;
+            let mut ahead: Option<usize> = None;
+            for i in 0..n {
+                let top = s.set_sec_ys[i];
+                let h = s.set_sec_hs[i];
+                if h <= 0.0 {
+                    continue;
                 }
-                s.set_jump = None;
+                if top <= line && top + h >= box_top && top > best {
+                    best = top;
+                    cand = Some(i);
+                }
+                if top + h > box_top && top < ahead_top {
+                    ahead_top = top;
+                    ahead = Some(i);
+                }
+            }
+            let mut cur = if at_bottom && cand.is_some() {
+                n - 1
+            } else {
+                match cand.or(ahead) {
+                    Some(i) => i,
+                    None => return,
+                }
+            };
+            // 死区：现在亮着的这块也还在候选里、只是被甩开不到 18px，就继续亮它
+            if !at_bottom && cur != s.set_sec {
+                let a = s.set_sec.min(n - 1);
+                let a_top = s.set_sec_ys[a];
+                let a_h = s.set_sec_hs[a];
+                let a_cand = a_h > 0.0 && a_top <= line && a_top + a_h >= box_top;
+                if a_cand && best - a_top < 18.0 && best > f32::NEG_INFINITY {
+                    cur = a;
+                }
             }
             if s.set_sec != cur {
                 s.set_sec = cur;
             }
         })
-        .children(cards);
+        .child(head)
+        .child(row().w_full().justify_center().child(body));
 
     col()
         .key("settings-view")
         .w_full()
         .h_full()
-        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
+        // 不铺不透明渐变：根 app 已有底色渐变 + 第一层光斑，body 上还有第二层，
+        // 这里再盖一层就把主线的 --bg-layer 径向光斑全挡住了（背景会变成一块死白）。
         .key_layer(|s: &mut App, e: &rune::KeyEvent, _tx: &mut Tx| -> bool {
             s.record_shortcut_event(e)
         })
-        .child(head)
-        .child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .justify_center()
-                .child(
-                    row()
-                        .key("settings-body")
-                        .w(1200.0)
-                        .h_full()
-                        .min_h(0.0)
-                        .px(26.0)
-                        .pb(30.0)
-                        .gap(20.0)
-                        .child(nav)
-                        .child(stack)
-                        .child(col().w(168.0)),
-                ),
-        )
+        .child(scroll)
 }
 
 /// 「启动后默认打开」下拉菜单（对应主线原生 `<select>` 展开后的选项列表）。
