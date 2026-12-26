@@ -69,6 +69,19 @@ pub struct JobOutcome {
     pub failed: Vec<String>,
     pub total_paths: usize,
     pub elapsed_ms: u64,
+    /// 中途被用户停止（已扫完的条目仍保留在结果里）
+    pub canceled: bool,
+}
+
+/// 校验进度：后台线程写，界面 `poll` / 渲染时读。
+#[derive(Clone, Default)]
+pub struct AuditProgress {
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+    pub percent: f32,
+    pub running: bool,
+    pub canceled: bool,
 }
 
 const ROOTS: &[&str] = &[
@@ -393,31 +406,77 @@ fn qc_summary(mc: &ModCheck) -> String {
     }
 }
 
-/// 后台线程入口：对一批 MOD 做指定检查。
+/// 后台线程入口：对一批 MOD 做指定检查（不可取消、无进度回调；保留给旧调用方）。
 pub fn run(
     root: &Path,
     kind: JobKind,
     items: &[(String, String, u64)],
 ) -> JobOutcome {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    run_with(root, kind, items, &cancel, &std::sync::Mutex::new(AuditProgress::default()))
+}
+
+/// 带进度与取消检查的后台线程入口：每扫完一条写一次进度，`cancel` 置位时
+/// 等当前这条跑完就停（和主线「当前这条跑完就停」一致）。
+pub fn run_with(
+    root: &Path,
+    kind: JobKind,
+    items: &[(String, String, u64)],
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &std::sync::Mutex<AuditProgress>,
+) -> JobOutcome {
+    use std::sync::atomic::Ordering;
     let start = std::time::Instant::now();
     let mut rows = Vec::new();
     let mut failed = Vec::new();
     let mut path_owners: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut total_paths = 0usize;
+    let total = items.len();
+    if let Ok(mut g) = progress.lock() {
+        g.running = true;
+        g.total = total;
+        g.done = 0;
+        g.current.clear();
+        g.percent = 0.0;
+        g.canceled = false;
+    }
+    let mut canceled = false;
+    let mut done = 0usize;
     for (key, title, size) in items {
+        if cancel.load(Ordering::Relaxed) {
+            canceled = true;
+            break;
+        }
+        if let Ok(mut g) = progress.lock() {
+            g.current = title.clone();
+            g.done = done;
+            g.percent = if total > 0 { done as f32 / total as f32 * 100.0 } else { 0.0 };
+        }
         let mc = inspect(root, key, title, *size, kind == JobKind::Verify, kind == JobKind::Conflict);
         if !mc.parse_ok && kind != JobKind::Verify {
             failed.push(title.clone());
         }
+        done += 1;
         if kind == JobKind::Conflict {
             for p in &mc.paths {
                 let owners = path_owners.entry(p.clone()).or_insert_with(Vec::new);
                 owners.push((key.clone(), title.clone()));
             }
             total_paths += mc.paths.len();
-            continue;
+        } else {
+            rows.push(mc);
         }
-        rows.push(mc);
+        if let Ok(mut g) = progress.lock() {
+            g.done = done;
+            g.percent = if total > 0 { done as f32 / total as f32 * 100.0 } else { 100.0 };
+        }
+    }
+    if let Ok(mut g) = progress.lock() {
+        g.running = false;
+        g.done = done;
+        g.current.clear();
+        g.percent = if total > 0 { done as f32 / total as f32 * 100.0 } else { 100.0 };
+        g.canceled = canceled;
     }
     let conflicts: Vec<ConflictGroup> = path_owners
         .into_iter()
@@ -428,9 +487,10 @@ pub fn run(
         kind,
         rows,
         conflicts,
-        scanned: items.len(),
+        scanned: done,
         failed,
         total_paths,
         elapsed_ms: start.elapsed().as_millis() as u64,
+        canceled,
     }
 }

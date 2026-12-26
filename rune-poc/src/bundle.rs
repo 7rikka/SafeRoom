@@ -88,29 +88,42 @@ fn stamp(ms: u64) -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
 }
 
-/// 导出：把本地存在的白名单文件打进一个 JSON 容器，默认写到配置目录 `backups/` 下。
+/// 导出：把本地存在且勾中的白名单文件打进一个 JSON 容器，默认写到配置目录 `backups/` 下。
 /// 返回 `(文件路径, 条目数, 总字节, 不存在的项)`。
 pub fn export(dest: Option<&Path>) -> Result<(PathBuf, usize, u64, Vec<String>), String> {
+    let all: Vec<String> = list()
+        .into_iter()
+        .filter(|f| f.exists)
+        .map(|f| f.name)
+        .collect();
+    export_selected(dest, &all)
+}
+
+/// 按勾选的文件名导出；没勾中的文件跳过，不存在的记进 `missing`。
+pub fn export_selected(
+    dest: Option<&Path>,
+    picked: &[String],
+) -> Result<(PathBuf, usize, u64, Vec<String>), String> {
     let dir = crate::data::config_dir();
     let mut files = serde_json::Map::new();
     let mut missing: Vec<String> = Vec::new();
     let mut count = 0usize;
     let mut bytes = 0u64;
     for (name, title, _) in ENTRIES {
+        if !picked.iter().any(|p| p == name) {
+            continue;
+        }
         match std::fs::read_to_string(dir.join(name)) {
             Ok(text) if !text.trim().is_empty() => {
                 bytes += text.len() as u64;
                 count += 1;
-                files.insert(
-                    name.to_owned(),
-                    json!({ "title": title, "text": text }),
-                );
+                files.insert(name.to_owned(), json!({ "title": title, "text": text }));
             }
             _ => missing.push((*name).to_owned()),
         }
     }
     if count == 0 {
-        return Err("配置目录里没有任何可导出的文件".to_owned());
+        return Err("没有勾选任何可导出的配置文件".to_owned());
     }
     let now = now_ms();
     let path = match dest {
@@ -133,9 +146,46 @@ pub fn export(dest: Option<&Path>) -> Result<(PathBuf, usize, u64, Vec<String>),
     Ok((path, count, bytes, missing))
 }
 
-/// 导入：从容器文件还原白名单内的配置（先原样备份现有文件再覆盖）。
-/// 返回 `(恢复条数, 覆盖的文件名列表)`。
-pub fn import(path: &Path) -> Result<(usize, Vec<String>), String> {
+/// 读一份备份包，列出里面认得的配置项（带大小）与不认识的条目。
+pub fn inspect(path: &Path) -> Result<(Vec<BundleFile>, Vec<String>), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取备份文件失败：{e}"))?;
+    let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("备份文件格式不对：{e}"))?;
+    if root.get("kind").and_then(|v| v.as_str()) != Some("saferoom-config-bundle") {
+        return Err("这不是本程序导出的配置备份文件".to_owned());
+    }
+    let files = root
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "备份文件里没有 files".to_owned())?;
+    let mut entries = Vec::new();
+    let mut others = Vec::new();
+    for (key, val) in files {
+        let Some(content) = val.get("text").and_then(|v| v.as_str()) else {
+            others.push(key.clone());
+            continue;
+        };
+        if let Some((name, title, note)) = ENTRIES.iter().find(|(n, _, _)| *n == key) {
+            entries.push(BundleFile {
+                name: (*name).to_owned(),
+                title,
+                note,
+                exists: true,
+                size: content.len() as u64,
+            });
+        } else {
+            others.push(key.clone());
+        }
+    }
+    // 按 ENTRIES 顺序排列
+    entries.sort_by_key(|e| ENTRIES.iter().position(|(n, _, _)| *n == e.name).unwrap_or(99));
+    others.sort();
+    Ok((entries, others))
+}
+
+/// 导入：从容器文件还原勾选的白名单配置（先原样备份现有文件再覆盖）。
+/// 返回 `(恢复的文件名列表, 覆盖前留下的 .bak 份数)`。
+pub fn import_selected(path: &Path, picked: &[String]) -> Result<(Vec<String>, usize), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("读取备份文件失败：{e}"))?;
     let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
         .map_err(|e| format!("备份文件格式不对：{e}"))?;
@@ -149,7 +199,11 @@ pub fn import(path: &Path) -> Result<(usize, Vec<String>), String> {
     let dir = crate::data::config_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
     let mut names: Vec<String> = Vec::new();
+    let mut backup = 0usize;
     for (name, _, _) in ENTRIES {
+        if !picked.iter().any(|p| p == name) {
+            continue;
+        }
         let Some(entry) = files.get(name) else { continue };
         let Some(content) = entry.get("text").and_then(|v| v.as_str()) else {
             continue;
@@ -157,7 +211,9 @@ pub fn import(path: &Path) -> Result<(usize, Vec<String>), String> {
         // 覆盖前留一份当前文件的副本，导错还能手动找回
         let current = dir.join(name);
         if current.exists() {
-            let _ = std::fs::copy(&current, dir.join(format!("{name}.before-import.bak")));
+            if std::fs::copy(&current, dir.join(format!("{name}.before-import.bak"))).is_ok() {
+                backup += 1;
+            }
         }
         let tmp = dir.join(format!("{name}.tmp"));
         std::fs::write(&tmp, content).map_err(|e| format!("写入 {name} 失败：{e}"))?;
@@ -165,8 +221,17 @@ pub fn import(path: &Path) -> Result<(usize, Vec<String>), String> {
         names.push((*name).to_owned());
     }
     if names.is_empty() {
-        return Err("备份文件里没有本程序认识的配置项".to_owned());
+        return Err("备份文件里没有勾选任何本程序认识的配置项".to_owned());
     }
+    Ok((names, backup))
+}
+
+/// 导入：从容器文件还原白名单内的全部配置（先原样备份现有文件再覆盖）。
+/// 返回 `(恢复条数, 覆盖的文件名列表)`。
+pub fn import(path: &Path) -> Result<(usize, Vec<String>), String> {
+    let (entries, _) = inspect(path)?;
+    let picked: Vec<String> = entries.into_iter().map(|e| e.name).collect();
+    let (names, _) = import_selected(path, &picked)?;
     Ok((names.len(), names))
 }
 

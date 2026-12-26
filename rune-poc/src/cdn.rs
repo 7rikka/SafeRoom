@@ -162,13 +162,46 @@ fn tcp_latency(ip: Ipv4Addr) -> Option<u64> {
 }
 
 /// 跑一轮测速：DoH 取候选 → TCP 握手 → 排序截断 → 写缓存。
+/// 测速进度：后台线程写，界面渲染时读。
+#[derive(Clone, Default)]
+pub struct CdnProgress {
+    pub phase: String,
+    pub percent: f32,
+    pub done: usize,
+    pub total: usize,
+}
+
 pub fn measure(settings: &crate::data::SettingsFile) -> Result<Vec<CdnNode>, String> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let progress = std::sync::Mutex::new(CdnProgress::default());
+    measure_with(settings, &cancel, &progress)
+}
+
+/// 带取消与进度的测速：查 DoH 占前 30%，逐个 TCP 握手占余下 70%。
+pub fn measure_with(
+    settings: &crate::data::SettingsFile,
+    cancel: &std::sync::atomic::AtomicBool,
+    progress: &std::sync::Mutex<CdnProgress>,
+) -> Result<Vec<CdnNode>, String> {
+    use std::sync::atomic::Ordering;
+    let set_progress = |phase: &str, percent: f32, done: usize, total: usize| {
+        if let Ok(mut g) = progress.lock() {
+            g.phase = phase.to_owned();
+            g.percent = percent;
+            g.done = done;
+            g.total = total;
+        }
+    };
+    set_progress("正在通过 DoH 查询候选节点…", 2.0, 0, 0);
     let agent = crate::net::agent(settings);
     let mut candidates: Vec<Ipv4Addr> = Vec::new();
     let mut seen: HashSet<Ipv4Addr> = HashSet::new();
     let mut source_of: HashMap<Ipv4Addr, String> = HashMap::new();
     let mut any_doh = false;
     'outer: for (name, url) in DOH_ENDPOINTS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消测速".to_owned());
+        }
         if let Ok(resp) = agent.get(url).call() {
             let code = resp.status().as_u16();
             let text = crate::netstat::read_text(resp, crate::netstat::NetKind::Probe, 256 * 1024)
@@ -203,29 +236,53 @@ pub fn measure(settings: &crate::data::SettingsFile) -> Result<Vec<CdnNode>, Str
     if candidates.is_empty() {
         return Err("没有拿到任何 cdn.steamusercontent.com 的候选 IP（DoH 与系统 DNS 均失败）".to_owned());
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消测速".to_owned());
+    }
+    let total = candidates.len();
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    set_progress("正在逐个测速候选节点…", 30.0, 0, total);
     let mut tested: Vec<CdnNode> = std::thread::scope(|scope| {
         let handles: Vec<_> = candidates
             .iter()
             .map(|ip| {
                 let src = source_of.get(ip).cloned();
+                let cancel = &*cancel;
+                let done = &done;
+                let progress = &*progress;
                 scope.spawn(move || -> Option<CdnNode> {
-                    tcp_latency(*ip).map(|ms| CdnNode {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let out = tcp_latency(*ip).map(|ms| CdnNode {
                         ip: ip.to_string(),
                         latency_ms: ms,
                         source: src,
                         geo: None,
                         ok: true,
-                    })
+                    });
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Ok(mut g) = progress.lock() {
+                        g.done = n;
+                        g.total = total;
+                        g.percent = 30.0 + 68.0 * (n as f32 / total.max(1) as f32);
+                        g.phase = format!("测速中 {n}/{total}…");
+                    }
+                    out
                 })
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
     });
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消测速".to_owned());
+    }
     if tested.is_empty() {
         return Err("候选 IP 全部连不上（TCP 443 握手超时）".to_owned());
     }
     tested.sort_by_key(|n| n.latency_ms);
     tested.truncate(KEEP_TOP);
     save_cache(&tested);
+    set_progress("测速完成", 100.0, total, total);
     Ok(tested)
 }

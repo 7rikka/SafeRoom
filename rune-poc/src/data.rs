@@ -598,8 +598,10 @@ pub struct SettingsFile {
     pub theme: Option<String>,
     /// "liubai" | "wuli"
     pub skin: Option<String>,
-    /// 雾璃配色："violet" | "ocean" | "mint" | "amber" | "rose" | "graphite"
+    /// 雾璃配色："violet" | "ocean" | "mint" | "amber" | "rose" | "graphite" | "custom"
     pub accent: Option<String>,
+    /// 自定义配色的主色 / 副色（`accent == "custom"` 时使用）
+    pub accent_custom: Option<AccentCustomCfg>,
     /// "sm" | "md" | "lg" | "xl"
     pub font_scale: Option<String>,
     /// "list" | "grid" | "thumb"
@@ -610,6 +612,16 @@ pub struct SettingsFile {
     pub page_motion_ease: Option<String>,
     /// 封面填充 4 处（与主线 settings.json 的 `coverFit` 同构）
     pub cover_fit: Option<CoverFitCfg>,
+    /// 「校验全部 MOD」里勾选的步骤（空/缺省 = 全选）：workshop/version/cover/paths/sha1
+    pub verify_steps: Option<Vec<String>>,
+}
+
+/// 自定义配色的两个色值（hex 字符串，如 `#8b5cf6`）
+#[derive(Deserialize, Serialize, Default, Clone, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AccentCustomCfg {
+    pub a: Option<String>,
+    pub b: Option<String>,
 }
 
 /// 封面填充：`cover` 裁切填满 / `contain` 完整显示

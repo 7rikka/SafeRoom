@@ -359,3 +359,37 @@ pub fn reset() {
         h.write();
     }
 }
+
+// ---------------------------------------------------------------------------
+// 计费网络判定（Rune 原型简化：只保留界面需要的字段；Windows 上系统未提供时按不计费处理）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct NetCost {
+    /// 计费（按流量收费 / 系统标记了按流量计费）
+    pub metered: bool,
+    /// `unrestricted` / `fixed` / `variable` / `unknown`
+    pub cost: String,
+    /// 网络名：Wi-Fi 是 SSID，有线是连接名
+    pub network: String,
+    /// 蜂窝网络
+    pub wwan: bool,
+    /// 有网
+    pub connected: bool,
+    /// 判定失败时的原因；此时 `metered` 一律为 false
+    pub error: Option<String>,
+}
+
+/// 查当前网络的计费状态（结果进程内缓存；Rune 原型不做 WinRT 查询，按「已连接 · 不计费」展示）。
+pub fn net_cost() -> NetCost {
+    static COST: OnceLock<NetCost> = OnceLock::new();
+    COST.get_or_init(|| NetCost {
+        metered: false,
+        cost: "unrestricted".to_owned(),
+        network: String::new(),
+        wwan: false,
+        connected: true,
+        error: None,
+    })
+    .clone()
+}

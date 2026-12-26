@@ -59,6 +59,7 @@ pub enum Accent {
     Amber,
     Rose,
     Graphite,
+    Custom,
 }
 
 impl Accent {
@@ -78,6 +79,7 @@ impl Accent {
             Accent::Amber => "amber",
             Accent::Rose => "rose",
             Accent::Graphite => "graphite",
+            Accent::Custom => "custom",
         }
     }
     pub fn from_key(s: &str) -> Option<Accent> {
@@ -91,6 +93,7 @@ impl Accent {
             Accent::Amber => "琥珀",
             Accent::Rose => "玫瑰",
             Accent::Graphite => "石墨",
+            Accent::Custom => "自定义",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -101,10 +104,38 @@ impl Accent {
             Accent::Amber => "暖色，复古",
             Accent::Rose => "红粉，热烈",
             Accent::Graphite => "低饱和，克制",
+            Accent::Custom => "自己挑两个颜色",
         }
+    }
+    /// 自定义配色的默认色对（主色 / 副色）
+    pub fn default_custom() -> [Color; 2] {
+        [c("#8b5cf6"), c("#06b6d4")]
     }
     /// 雾璃配色：`(主色, 第二色, 亮档, 深档)`，浅色版与深色版
     fn cols(self, dark: bool) -> (Color, Color, Color, Color) {
+        self.cols_with(dark, Self::default_custom())
+    }
+    /// 带自定义色对的配色解析：`Custom` 时主色=用户主色、副色=用户副色，
+    /// 亮档 / 深档由主色提亮 / 压暗派生（深色下亮档自动提亮，暗底上也看得清）。
+    pub fn cols_with(self, dark: bool, custom: [Color; 2]) -> (Color, Color, Color, Color) {
+        if self == Accent::Custom {
+            let (a1, a2) = (custom[0], custom[1]);
+            return if dark {
+                (
+                    a1.mix(Color::WHITE, 0.22),
+                    a2.mix(Color::WHITE, 0.18),
+                    a1.mix(Color::WHITE, 0.42),
+                    a1.mix(Color::BLACK, 0.18),
+                )
+            } else {
+                (
+                    a1,
+                    a2,
+                    a1.mix(Color::WHITE, 0.16),
+                    a1.mix(Color::BLACK, 0.24),
+                )
+            };
+        }
         match (self, dark) {
             (Accent::Violet, false) => (c("#7c3aed"), c("#ec4899"), c("#8b5cf6"), c("#6d28d9")),
             (Accent::Violet, true) => (c("#a78bfa"), c("#f472b6"), c("#b9a3ff"), c("#7c3aed")),
@@ -118,6 +149,30 @@ impl Accent {
             (Accent::Rose, true) => (c("#fb7185"), c("#fda4af"), c("#fecdd3"), c("#e11d48")),
             (Accent::Graphite, false) => (c("#475569"), c("#94a3b8"), c("#64748b"), c("#334155")),
             (Accent::Graphite, true) => (c("#94a3b8"), c("#cbd5e1"), c("#e2e8f0"), c("#64748b")),
+            (Accent::Custom, _) => Self::default_custom().into_pair(dark),
+        }
+    }
+}
+
+trait CustomPairExt {
+    fn into_pair(self, dark: bool) -> (Color, Color, Color, Color);
+}
+impl CustomPairExt for [Color; 2] {
+    fn into_pair(self, dark: bool) -> (Color, Color, Color, Color) {
+        if dark {
+            (
+                self[0].mix(Color::WHITE, 0.22),
+                self[1].mix(Color::WHITE, 0.18),
+                self[0].mix(Color::WHITE, 0.42),
+                self[0].mix(Color::BLACK, 0.18),
+            )
+        } else {
+            (
+                self[0],
+                self[1],
+                self[0].mix(Color::WHITE, 0.16),
+                self[0].mix(Color::BLACK, 0.24),
+            )
         }
     }
 }
@@ -202,6 +257,8 @@ pub struct Appearance {
     pub dark: bool,
     pub skin: Skin,
     pub accent: Accent,
+    /// 自定义配色的两色（`accent == Accent::Custom` 时生效）
+    pub accent_custom: [Color; 2],
     /// 0 = 90% / 1 = 100% / 2 = 112% / 3 = 125%
     pub font_scale: usize,
     pub motion: MotionEffect,
@@ -219,6 +276,7 @@ impl Default for Appearance {
             dark: false,
             skin: Skin::Liubai,
             accent: Accent::Violet,
+            accent_custom: Accent::default_custom(),
             font_scale: 1,
             motion: MotionEffect::Scale,
             motion_ms: 260,
@@ -236,6 +294,17 @@ impl Appearance {
     }
     pub fn motion_ms(&self) -> u32 {
         self.motion_ms.clamp(100, 600)
+    }
+    /// 雾璃配色的 `(主色, 第二色, 亮档, 深档)`
+    pub fn accent_cols(&self, dark: bool) -> (Color, Color, Color, Color) {
+        self.accent.cols_with(dark, self.accent_custom)
+    }
+    /// 序列化用的自定义配色 hex 对
+    pub fn accent_custom_hex(&self) -> (String, String) {
+        (
+            self.accent_custom[0].hex(),
+            self.accent_custom[1].hex(),
+        )
     }
 }
 
@@ -490,8 +559,8 @@ fn liubai(dark: bool) -> Tokens {
 }
 
 /// 雾璃皮肤（`skin-wuli.css`）：主色光斑底色 + 玻璃面板（用与底色混合后的实色近似）。
-fn wuli(dark: bool, accent: Accent) -> Tokens {
-    let (a1, a2, bright, deep) = accent.cols(dark);
+fn wuli(dark: bool, accent: Accent, custom: [Color; 2]) -> Tokens {
+    let (a1, a2, bright, deep) = accent.cols_with(dark, custom);
     let _ = a2;
     if !dark {
         let bg = c("#f5f5f8").mix(a1, 0.08);
@@ -643,7 +712,7 @@ fn wuli(dark: bool, accent: Accent) -> Tokens {
 pub fn tokens(app: &Appearance) -> Tokens {
     match app.skin {
         Skin::Liubai => liubai(app.dark),
-        Skin::Wuli => wuli(app.dark, app.accent),
+        Skin::Wuli => wuli(app.dark, app.accent, app.accent_custom),
     }
 }
 
@@ -689,7 +758,7 @@ pub fn bg_radials(app: &Appearance) -> Vec<BgRadial> {
             },
         ],
         (Skin::Wuli, false) => {
-            let (a1, a2, _, _) = app.accent.cols(false);
+            let (a1, a2, _, _) = app.accent_cols(false);
             vec![
                 BgRadial {
                     center: [0.08, 0.02],
@@ -706,7 +775,7 @@ pub fn bg_radials(app: &Appearance) -> Vec<BgRadial> {
             ]
         }
         (Skin::Wuli, true) => {
-            let (a1, a2, _, _) = app.accent.cols(true);
+            let (a1, a2, _, _) = app.accent_cols(true);
             vec![
                 BgRadial {
                     center: [0.10, -0.06],
