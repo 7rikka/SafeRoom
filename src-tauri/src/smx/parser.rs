@@ -9,7 +9,12 @@ use super::*;
 
 const MAGIC: u32 = 0x5350_4646; // "FFPS"
 const MAX_IMAGE: usize = 128 * 1024 * 1024;
-const MAX_STRINGS: usize = 8000;
+// 大插件（如 l4d2_item_hint，.data 段 270KB）里可打印片段可达 1.6 万条以上，
+// 而字节码真正引用的字符串常量集中在 .data 尾部。早期上限 8000 会在扫描到
+// 一半时提前截断，导致后面被引用的字符串地址（如 `info_target`）查不到，
+// 伪源码里只剩裸地址整数（`CreateEntityByName(0x43628, -1)`）。
+// 上限放宽到 20 万，仍远小于单个 SMX 的合理字符串规模。
+const MAX_STRINGS: usize = 200_000;
 
 /// 解析后的内存镜像：段表、名称表、字节码、调试信息等都已解引用。
 pub struct SmxImage {
