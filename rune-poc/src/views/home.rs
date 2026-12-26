@@ -110,7 +110,7 @@ fn stat_tile(label: &str, value: El, extra: Option<El>, k: &Kit) -> El {
         .px(13.0)
         .pt(11.0)
         .pb(11.5)
-        .radius(10.0)
+        .radius(if t.wuli { 14.0 } else { 10.0 })
         .fill(t.fill_soft)
         .border(1.0, c.border_base)
         .child(
@@ -306,7 +306,7 @@ fn hero_card(s: &App, k: &Kit) -> El {
         .gap(18.0)
         .px(18.5)
         .py(18.5)
-        .radius(12.0)
+        .radius(if t.wuli { 18.0 } else { 12.0 })
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .child(left)
@@ -398,7 +398,7 @@ fn version_block(s: &App, k: &Kit) -> El {
         .gap(12.0)
         .px(14.5)
         .py(13.5)
-        .radius(12.0)
+        .radius(if t.wuli { 18.0 } else { 12.0 })
         .fill(c.layer_01)
         .border(1.0, if has_newer { t.accent_line } else { c.border_base })
         .center_y();
@@ -684,7 +684,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
         .px(15.5)
         .pt(14.5)
         .pb(13.5)
-        .radius(12.0)
+        .radius(if t.wuli { 18.0 } else { 12.0 })
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .child(head)
@@ -772,7 +772,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
             .gap(9.0)
             .px(14.5)
             .py(13.5)
-            .radius(12.0)
+            .radius(if t.wuli { 16.0 } else { 12.0 })
             .fill(c.layer_01)
             .border(1.0, if active { t.accent_line } else { c.border_base });
         if active {
@@ -901,7 +901,7 @@ fn libs_block(s: &App, k: &Kit) -> El {
                 .gap(6.0)
                 .px(14.5)
                 .py(13.5)
-                .radius(12.0)
+                .radius(if t.wuli { 16.0 } else { 12.0 })
                 .items_start()
                 .justify_center()
                 .fill(rune::Color::TRANSPARENT)
@@ -976,7 +976,7 @@ fn quick_card(
         .center_y()
         .px(13.5)
         .py(12.5)
-        .radius(12.0)
+        .radius(if t.wuli { 16.0 } else { 12.0 })
         .fill(c.layer_01)
         .border(1.0, c.border_base)
         .hover_border(t.accent_line)
@@ -1053,7 +1053,10 @@ fn quick_block(k: &Kit) -> El {
 }
 
 pub fn home_view(s: &App, k: &Kit) -> El {
-    // 主线 .view：padding 22 26 30 + scrollbar-gutter: stable（右侧常驻 10px 滚动条槽）
+    // 留白皮肤：.view padding 22 26 30 + scrollbar-gutter: stable（右侧常驻 10px 槽）。
+    // 雾璃皮肤：[data-skin=wuli] 下 .main 左右各留 12、.view padding-left 24 / right 0，
+    // 于是卡片左缘落在 36、右缘落在窗口宽 -12，内容宽正好和主线 1272 一致。
+    let wuli = tokcur().wuli;
     col()
         .key("home-view")
         .w_full()
@@ -1063,10 +1066,10 @@ pub fn home_view(s: &App, k: &Kit) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .pl(26.0)
+        .pl(if wuli { 36.0 } else { 26.0 })
         .pt(22.0)
-        .pr(36.0)
-        .pb(30.0)
+        .pr(if wuli { 12.0 } else { 36.0 })
+        .pb(if wuli { 12.0 } else { 30.0 })
         .child(page_head(s, k))
         .child(top_row(s, k))
         .child(libs_block(s, k))

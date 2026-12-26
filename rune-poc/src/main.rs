@@ -5557,8 +5557,9 @@ fn init() -> App {
     // ---- 外观：从 settings.json 还原到界面状态 ----
     let set_dark = settings.theme.as_deref() == Some("dark");
     let set_skin = match settings.skin.as_deref() {
-        Some("wuli") => 1,
-        _ => 0,
+        Some("liubai") => 0,
+        // 没存过就按主线当前外观（雾璃）来，两套皮肤的留白与圆角不一样
+        _ => 1,
     };
     let mut set_accent_custom = Accent::default_custom();
     if let Some(cc) = &settings.accent_custom {

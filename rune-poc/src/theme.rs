@@ -274,7 +274,9 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             dark: false,
-            skin: Skin::Liubai,
+            // 主线当前用的雾璃皮肤（localStorage l4d2.skin=wuli）；原型默认跟它一致，
+            // 否则首屏留白与雾璃两套留白/圆角/玻璃质感并存，看起来像布局错位。
+            skin: Skin::Wuli,
             accent: Accent::Violet,
             accent_custom: Accent::default_custom(),
             font_scale: 1,
