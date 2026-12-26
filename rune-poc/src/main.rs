@@ -4833,6 +4833,8 @@ impl App {
                         content_tags: Vec::new(),
                         tags: Vec::new(),
                         desc: String::new(),
+                        desc_segs: Vec::new(),
+                        desc_source: "addoninfo.txt",
                         cover,
                         published_at: None,
                         workshop_updated: None,

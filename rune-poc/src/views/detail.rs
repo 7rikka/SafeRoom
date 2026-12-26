@@ -350,7 +350,7 @@ fn desc_line(line: &str) -> El {
     t
 }
 
-fn desc_block(desc: &str) -> El {
+fn desc_block(desc: &str, segs: &[crate::data::DescSeg]) -> El {
     let mut body = col().w_full().gap(7.0);
     let trimmed = desc.trim();
     if trimmed.is_empty() {
@@ -360,12 +360,39 @@ fn desc_block(desc: &str) -> El {
                 .color(tok::text3()),
         );
     }
-    for line in trimmed.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() {
-            continue;
+    if segs.is_empty() {
+        for line in trimmed.lines() {
+            let line = line.trim_end();
+            if line.trim().is_empty() {
+                continue;
+            }
+            body = body.child(desc_line(line));
         }
-        body = body.child(desc_line(line));
+        return body;
+    }
+    // 主线 descSegs：带 url 的段是可点链接，其余段仍做裸链接识别
+    for seg in segs {
+        for line in seg.text.split('\n') {
+            let line = line.trim_end();
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(url) = seg.url.as_deref() {
+                let u = url.to_owned();
+                body = body.child(
+                    text(line.to_owned())
+                        .font(TextStyle::new(12.0, 400.0).lh(19.5))
+                        .color(tok::accent_text())
+                        .wrap()
+                        .link(Link::new(0..line.len(), u.clone()))
+                        .on_link(move |_s: &mut App, url: &str, tx: &mut Tx| {
+                            let _ = tx.open_url(url);
+                        }),
+                );
+            } else {
+                body = body.child(desc_line(line));
+            }
+        }
     }
     body
 }
@@ -1310,8 +1337,8 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         col()
             .w_full()
             .gap(7.0)
-            .child(block_head("简介", "meta.json", None))
-            .child(desc_block(&m.desc)),
+            .child(block_head("简介", m.desc_source, None))
+            .child(desc_block(&m.desc, &m.desc_segs)),
     );
 
     // ---- 工坊数据 ----

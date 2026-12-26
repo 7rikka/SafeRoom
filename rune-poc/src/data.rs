@@ -74,6 +74,13 @@ struct OrderFile {
     order: Vec<String>,
 }
 
+/// 简介里的「文字 + 链接」分段（对应主线 `DescSeg`）
+#[derive(Clone, Default, Debug)]
+pub struct DescSeg {
+    pub text: String,
+    pub url: Option<String>,
+}
+
 pub struct ModItem {
     pub key: String,
     pub title: String,
@@ -88,6 +95,10 @@ pub struct ModItem {
     pub content_tags: Vec<String>,
     pub tags: Vec<String>,
     pub desc: String,
+    /// 简介带链接分段（来自 meta.json 的 descSegs）
+    pub desc_segs: Vec<DescSeg>,
+    /// 简介来源标签（对应主线 descSource）
+    pub desc_source: &'static str,
     pub cover: Option<PathBuf>,
     /// 工坊发表时间（毫秒）
     pub published_at: Option<u64>,
@@ -374,6 +385,10 @@ const QC_VERSION: u64 = 39;
 #[derive(Default)]
 struct MetaFacts {
     qc_invalid: bool,
+    cover: Option<String>,
+    desc: Option<String>,
+    description: Option<String>,
+    desc_segs: Vec<DescSeg>,
     subscriptions: Option<u64>,
     favorited: Option<u64>,
     views: Option<u64>,
@@ -412,6 +427,31 @@ fn meta_facts(lib_root: &Path, wid: &str, key: &str) -> MetaFacts {
             return out;
         };
         let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
+        let non_empty_str = |k: &str| {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        out.cover = non_empty_str("cover");
+        out.desc = non_empty_str("desc");
+        out.description = non_empty_str("description");
+        if let Some(arr) = v.get("descSegs").and_then(|x| x.as_array()) {
+            for seg in arr {
+                let text = seg
+                    .get("text")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let url = seg
+                    .get("url")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                out.desc_segs.push(DescSeg { text, url });
+            }
+        }
         out.subscriptions = num("subscriptions");
         out.favorited = num("favorited");
         out.views = num("views");
@@ -428,6 +468,60 @@ fn meta_facts(lib_root: &Path, wid: &str, key: &str) -> MetaFacts {
         return out;
     }
     out
+}
+
+/// 与主线 `cover_candidates` 一致：扫描缓存的 coverName / meta.cover，
+/// 再按 `<工坊id>`、`<vpk 同名>`、`<目录名>` 试 jpg/jpeg/png/gif/webp，
+/// 本地 MOD（无工坊 id）最后回退 `addonimage.*`。
+fn find_cover(
+    lib_root: &Path,
+    key: &str,
+    wid: &str,
+    cached: Option<&str>,
+    meta_cover: Option<&str>,
+) -> Option<PathBuf> {
+    let vpk = lib_root.join(key);
+    let dir = vpk.parent()?;
+    let safe_name = |s: &str| {
+        !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains("..")
+    };
+    let mut names: Vec<String> = Vec::new();
+    if let Some(n) = cached.filter(|s| safe_name(s)) {
+        names.push(n.to_owned());
+    }
+    // `addonimage.*` 是早期包内图：只对无工坊 id 的本地 MOD 生效
+    if let Some(n) = meta_cover
+        .filter(|s| safe_name(s) && (wid.is_empty() || !s.to_ascii_lowercase().starts_with("addonimage.")))
+    {
+        names.push(n.to_owned());
+    }
+    let mut stems: Vec<&str> = Vec::new();
+    if !wid.is_empty() {
+        stems.push(wid);
+    }
+    if let Some(s) = vpk.file_stem().and_then(|s| s.to_str()) {
+        stems.push(s);
+    }
+    if let Some(s) = dir.file_name().and_then(|s| s.to_str()) {
+        stems.push(s);
+    }
+    for stem in stems {
+        for ext in ["jpg", "jpeg", "png", "gif", "webp"] {
+            let n = format!("{stem}.{ext}");
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    if wid.is_empty() {
+        for ext in ["jpg", "jpeg", "png", "gif", "webp"] {
+            let n = format!("addonimage.{ext}");
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names.into_iter().map(|n| dir.join(n)).find(|p| p.is_file())
 }
 
 pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
@@ -486,15 +580,14 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             })
             .unwrap_or("")
             .to_owned();
-        let cover = if e.has_image && !wid.is_empty() {
-            let file = non_empty(rec.cover_name.as_deref())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("{wid}.jpg"));
-            let p = lib_root.join(&wid).join(file);
-            p.exists().then_some(p)
-        } else {
-            None
-        };
+        let facts = meta_facts(lib_root, &wid, &key);
+        let cover = find_cover(
+            lib_root,
+            &key,
+            &wid,
+            rec.cover_name.as_deref(),
+            facts.cover.as_deref(),
+        );
         let mut content_tags: Vec<String> = Vec::new();
         for t in &e.content_tags {
             let b = bare_subject(t);
@@ -502,16 +595,24 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
                 content_tags.push(b);
             }
         }
-        let desc = non_empty(e.description.as_deref())
-            .or_else(|| non_empty(e.workshop_description.as_deref()))
-            .unwrap_or("")
-            .to_owned();
+        // 与主线默认「中文」一致：meta.json 的 desc（工坊网页）→ description（接口原文）
+        // → scan-cache 里的工坊/包内简介；带链接分段只属于工坊网页那份。
+        let (desc, desc_source, desc_segs) = if let Some(d) = facts.desc {
+            (d, "工坊网页", facts.desc_segs)
+        } else if let Some(d) = facts.description {
+            (d, "工坊简介", Vec::new())
+        } else {
+            let fallback = non_empty(e.workshop_description.as_deref())
+                .or_else(|| non_empty(e.description.as_deref()))
+                .unwrap_or("")
+                .to_owned();
+            (fallback, "addoninfo.txt", Vec::new())
+        };
         // 库内 state.json 是启停的权威记录；没记过的条目退回扫描时的值
         let is_enabled = state.enabled.get(&key).copied().unwrap_or(e.enabled);
         if is_enabled {
             enabled.insert(key.clone());
         }
-        let facts = meta_facts(lib_root, &wid, &key);
         mods.push(ModItem {
             key,
             title,
@@ -525,6 +626,8 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             content_tags,
             tags: e.tags,
             desc,
+            desc_segs,
+            desc_source,
             cover,
             published_at: e.published_at,
             workshop_updated: e.workshop_updated,
