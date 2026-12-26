@@ -16,7 +16,7 @@ use crate::data::{resolve_inside, ModItem};
 use crate::icons::{
     CHECK, COPY, DOWNLOAD, EXTERNAL, FOLDER, PACKAGE, PENCIL, REFRESH, VPK, WORKSHOP, X,
 };
-use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, neutral_chip, tok};
+use crate::theme::{BtnKind, button, fmt_size, icon_button, neutral_chip, tok};
 use crate::App;
 
 // ============================================================================
@@ -142,26 +142,34 @@ fn block_head(title: &str, tag: &str, right: Option<El>) -> El {
     r
 }
 
-fn kv_row(label: &str, value: El) -> El {
-    row()
+/// 主线详情 `DL.kv` 的单格：标签在上、值在下
+fn kv_cell(label: &str, value: El) -> El {
+    col()
         .w_full()
-        .gap(8.0)
-        .py(4.0)
-        .items_start()
+        .gap(3.0)
         .child(
             text(label.to_owned())
-                .w(72.0)
-                .font(TextStyle::new(11.0, 400.0))
+                .font(TextStyle::new(10.5, 400.0))
                 .color(tok::text3()),
         )
-        .child(col().grow(1.0).min_w(0.0).child(value))
+        .child(value)
+}
+
+/// 两列一行，行高取左右较高者（对应主线 `display:grid; grid-template-columns:1fr 1fr`）
+fn kv_pair(a: (&str, El), b: (&str, El)) -> El {
+    row()
+        .w_full()
+        .gap(14.0)
+        .items_start()
+        .child(col().grow(1.0).min_w(0.0).child(kv_cell(a.0, a.1)))
+        .child(col().grow(1.0).min_w(0.0).child(kv_cell(b.0, b.1)))
 }
 
 fn kv_text(v: &str) -> El {
     text(v.to_owned())
-        .font(TextStyle::new(11.5, 450.0))
+        .font(TextStyle::new(12.5, 400.0))
         .color(tok::text())
-        .wrap()
+        .truncate()
 }
 
 fn pill(label: String, fg: Color, bg: Color, bd: Color) -> El {
@@ -606,40 +614,31 @@ fn check_block(s: &App, m: &ModItem, k: &Kit) -> El {
 // 抽屉正文
 // ============================================================================
 
-fn kv_block(s: &App, m: &ModItem, idx: usize, k: &Kit) -> El {
-    let mut kv = col().w_full().gap(0.0);
+fn link_buttons(url: Option<&str>, label: &'static str) -> El {
+    let Some(url) = url else {
+        return kv_text("—");
+    };
+    let u1 = url.to_owned();
+    let u2 = url.to_owned();
+    row()
+        .gap(6.0)
+        .center_y()
+        .child(mini_btn("打开", Some(&EXTERNAL), move |_s, tx| {
+            let _ = tx.open_url(&u1);
+        }))
+        .child(mini_btn("复制", None, move |s: &mut App, tx: &mut Tx| {
+            tx.copy(u2.clone());
+            s.toast_info(label);
+        }))
+}
 
-    kv = kv.child(kv_row(
-        "作者",
-        kv_text(if m.author.trim().is_empty() {
-            "未知"
-        } else {
-            m.author.trim()
-        }),
-    ));
-    kv = kv.child(kv_row("体积", kv_text(&fmt_size(m.size))));
-    if let Some(t) = m.modified_at {
-        kv = kv.child(kv_row("安装时间", kv_text(&crate::data::format_date(t))));
-    }
-    if let Some(t) = m.published_at {
-        kv = kv.child(kv_row("发表时间", kv_text(&crate::data::format_date(t))));
-    }
-    if let Some(t) = m.workshop_updated {
-        let mut v = format!("{}", crate::data::format_date(t));
-        let rel = crate::data::format_relative(Some(t));
-        if !rel.is_empty() {
-            v.push_str(&format!("（{rel}）"));
-        }
-        kv = kv.child(kv_row("工坊更新", kv_text(&v)));
-    }
-    // 文件数：拆包分析缓存里有就显示
+/// 主线详情 `DL.kv`：两列键值卡，标签在上、值在下
+fn kv_block(s: &App, m: &ModItem, idx: usize, k: &Kit) -> El {
     let files_txt = match s.detail_unpack.as_ref() {
         Some((k2, sz, Some(u))) if k2 == &m.key && *sz == m.size => format!("{} 个", u.files),
         Some((k2, sz, _)) if k2 == &m.key && *sz == m.size => "无法解析".to_owned(),
         _ => "—".to_owned(),
     };
-    kv = kv.child(kv_row("内含文件", kv_text(&files_txt)));
-
     let source = if m.is_workshop {
         "创意工坊".to_owned()
     } else if let Some(dir) = s.settings.game_dir() {
@@ -653,17 +652,65 @@ fn kv_block(s: &App, m: &ModItem, idx: usize, k: &Kit) -> El {
     } else {
         "自建库".to_owned()
     };
-    kv = kv.child(kv_row("来源", kv_text(&source)));
+    let updated = m.workshop_updated.map(|t| {
+        let mut v = format!("{}", crate::data::format_date(t));
+        let rel = crate::data::format_relative(Some(t));
+        if !rel.is_empty() {
+            v.push_str(&format!("（{rel}）"));
+        }
+        v
+    });
+    let author = if m.author.trim().is_empty() {
+        "未知"
+    } else {
+        m.author.trim()
+    };
+    let workshop_file = m
+        .filename
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or("—");
 
-    kv = kv.child(kv_row(
-        "文件名",
-        text(m.key.clone())
-            .font(TextStyle::new(10.5, 450.0).mono())
-            .color(tok::text2())
-            .wrap(),
+    let mut kv = col().w_full().gap(12.0);
+    kv = kv.child(kv_pair(
+        ("作者", kv_text(author)),
+        ("体积", kv_text(&fmt_size(m.size))),
     ));
+    kv = kv.child(kv_pair(
+        (
+            "安装时间",
+            kv_text(&m.modified_at.map(crate::data::format_date).unwrap_or_default()),
+        ),
+        (
+            "发表时间",
+            kv_text(&m.published_at.map(crate::data::format_date).unwrap_or_default()),
+        ),
+    ));
+    kv = kv.child(kv_pair(
+        ("文件", kv_text(&files_txt)),
+        ("来源", kv_text(&source)),
+    ));
+    kv = kv.child(kv_pair(
+        ("工坊更新", kv_text(updated.as_deref().unwrap_or("—"))),
+        ("工坊文件", kv_text(workshop_file)),
+    ));
+    kv = kv.child(kv_pair(
+        ("内容直链", link_buttons(m.file_url.as_deref(), "已复制内容直链")),
+        ("预览图", link_buttons(m.preview_url.as_deref(), "已复制预览图地址")),
+    ));
+    let _ = (idx, k);
+    col()
+        .w_full()
+        .px(14.0)
+        .py(14.0)
+        .radius(10.0)
+        .fill(tok::accent().alpha(0.04))
+        .border(1.0, tok::border())
+        .child(kv)
+}
 
-    // SHA-1
+/// 独立的「文件指纹」块（主线在校验与质检之后单列一块）
+fn sha_block(m: &ModItem) -> El {
     let sha_el = match &m.sha1 {
         Some(sha) if !sha.trim().is_empty() => {
             let full = sha.trim().to_owned();
@@ -694,45 +741,35 @@ fn kv_block(s: &App, m: &ModItem, idx: usize, k: &Kit) -> El {
             .font(TextStyle::new(11.0, 400.0))
             .color(tok::text3()),
     };
-    kv = kv.child(kv_row("文件指纹", sha_el));
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(block_head("文件指纹", "meta.json", None))
+        .child(
+            col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(tok::fill_soft())
+                .border(1.0, tok::border_weak())
+                .child(kv_row_compat("SHA-1", sha_el)),
+        )
+}
 
-    // 工坊直链 / 预览图
-    if let Some(url) = &m.file_url {
-        let u1 = url.clone();
-        let u2 = url.clone();
-        kv = kv.child(kv_row(
-            "内容直链",
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(mini_btn("打开", Some(&EXTERNAL), move |_s, tx| {
-                    let _ = tx.open_url(&u1);
-                }))
-                .child(mini_btn("复制", None, move |s: &mut App, tx: &mut Tx| {
-                    tx.copy(u2.clone());
-                    s.toast_info("已复制内容直链");
-                })),
-        ));
-    }
-    if let Some(url) = &m.preview_url {
-        let u1 = url.clone();
-        let u2 = url.clone();
-        kv = kv.child(kv_row(
-            "预览图",
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(mini_btn("打开", Some(&EXTERNAL), move |_s, tx| {
-                    let _ = tx.open_url(&u1);
-                }))
-                .child(mini_btn("复制", None, move |s: &mut App, tx: &mut Tx| {
-                    tx.copy(u2.clone());
-                    s.toast_info("已复制预览图地址");
-                })),
-        ));
-    }
-    let _ = (idx, k);
-    kv
+fn kv_row_compat(label: &str, value: El) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .py(2.0)
+        .center_y()
+        .child(
+            text(label.to_owned())
+                .w(72.0)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(tok::text3()),
+        )
+        .child(col().grow(1.0).min_w(0.0).child(value))
 }
 
 fn deps_block(s: &App, m: &ModItem, k: &Kit) -> Option<El> {
@@ -855,23 +892,47 @@ fn deps_block(s: &App, m: &ModItem, k: &Kit) -> Option<El> {
     Some(b)
 }
 
-fn tags_block(m: &ModItem, content_source: bool, k: &Kit, invalid: bool) -> El {
+/// 主线详情 `.tags .tag`：方角小标签（h 22.8, px7 py3, r5, accent 6%）
+fn detail_tag(label: &str, danger: bool) -> El {
+    row()
+        .h(22.8)
+        .px(7.0)
+        .py(3.0)
+        .center_y()
+        .radius(5.0)
+        .fill(if danger {
+            tok::danger_soft()
+        } else {
+            tok::accent().alpha(0.06)
+        })
+        .border(1.0, if danger {
+            tok::danger_line()
+        } else {
+            tok::border()
+        })
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.0, if danger { 600.0 } else { 400.0 }))
+                .color(if danger {
+                    tok::danger_text()
+                } else {
+                    tok::text2()
+                }),
+        )
+}
+
+fn tags_block(m: &ModItem, content_source: bool, _k: &Kit, invalid: bool) -> El {
     let mut cells: Vec<El> = Vec::new();
     if invalid {
-        cells.push(pill(
-            "无效".to_owned(),
-            tok::accent_text(),
-            tok::danger().alpha(0.12),
-            tok::danger().alpha(0.34),
-        ));
+        cells.push(detail_tag("无效", true));
     }
     if content_source {
         for t in &m.content_tags {
-            cells.push(chip(t, k));
+            cells.push(detail_tag(t, false));
         }
     } else {
         for t in m.tags.iter().take(24) {
-            cells.push(neutral_chip(&crate::tags::workshop_tag_label(t), k));
+            cells.push(detail_tag(&crate::tags::workshop_tag_label(t), false));
         }
     }
     let body = if cells.is_empty() {
@@ -893,18 +954,44 @@ fn workshop_stats_block(m: &ModItem) -> Option<El> {
     if !m.is_workshop {
         return None;
     }
-    let mut cards: Vec<El> = Vec::new();
-    cards.push(stat_card(format!("{}", m.versions), "同名版本"));
-    cards.push(stat_card(
-        if m.is_workshop { "工坊".to_owned() } else { "本地".to_owned() },
-        "来源",
-    ));
-    cards.push(stat_card(
-        if m.valid { "正常".to_owned() } else { "异常".to_owned() },
-        "文件状态",
-    ));
-    let mut b = col().w_full().gap(6.0).child(block_head("工坊数据", "scan-cache.json", None));
-    b = b.child(row().w_full().gap(8.0).children(cards));
+    // 主线「工坊数据」：3 列 × 2 行共 5 个统计卡（meta.json）
+    let num = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "—".to_owned());
+    let mut b = col().w_full().gap(6.0).child(block_head("工坊数据", "meta.json", None));
+    if m.subscriptions.is_some()
+        || m.favorited.is_some()
+        || m.views.is_some()
+        || m.lifetime_subscriptions.is_some()
+        || m.lifetime_favorited.is_some()
+    {
+        b = b.child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .child(stat_card(num(m.subscriptions), "当前订阅者"))
+                .child(stat_card(num(m.favorited), "当前收藏"))
+                .child(stat_card(num(m.views), "不重复访客")),
+        );
+        b = b.child(
+            row()
+                .w_full()
+                .gap(7.0)
+                .child(stat_card(num(m.lifetime_subscriptions), "订阅总计"))
+                .child(stat_card(num(m.lifetime_favorited), "收藏总计"))
+                .child(el().grow(1.0).min_w(0.0)),
+        );
+    } else {
+        let mut cards: Vec<El> = Vec::new();
+        cards.push(stat_card(format!("{}", m.versions), "同名版本"));
+        cards.push(stat_card(
+            if m.is_workshop { "工坊".to_owned() } else { "本地".to_owned() },
+            "来源",
+        ));
+        cards.push(stat_card(
+            if m.valid { "正常".to_owned() } else { "异常".to_owned() },
+            "文件状态",
+        ));
+        b = b.child(row().w_full().gap(8.0).children(cards));
+    }
     Some(b)
 }
 
@@ -1049,13 +1136,11 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         .ok()
         .and_then(|mut st| st.thumb(&m.key, m.cover.as_deref(), 900.0));
     let has_img = img.is_some();
+    // 主线 `.hero` 通栏、高 252，左上角叠「创意工坊」角标
     let mut hero = el()
         .w_full()
-        .h(206.0)
-        .radius(11.0)
-        .clip_rounded(11.0)
-        .fill(c.layer_02)
-        .border(1.0, tok::border_weak());
+        .h(252.0)
+        .fill(c.layer_02);
     if let Some(im) = img {
         hero = hero
             .pixels_fit(im.pixels(), crate::theme::cover_fit(s.set_fit[3]))
@@ -1066,6 +1151,22 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         hero = hero
             .center()
             .child(icon(&PACKAGE, 46.0).color(tok::text3()));
+    }
+    if m.is_workshop {
+        hero = hero.child(
+            row()
+                .pin(Some(12.0), Some(12.0), None, None)
+                .h(18.0)
+                .px(6.0)
+                .center_y()
+                .radius(4.0)
+                .fill(tok::accent_deep().alpha(0.88))
+                .child(
+                    text("创意工坊".to_owned())
+                        .font(TextStyle::new(9.5, 600.0))
+                        .color(rune::Color::WHITE),
+                ),
+        );
     }
 
     // ---- 标题行：标题（点击复制）+ 重命名 + 校验 ----
@@ -1101,8 +1202,8 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         move |s: &mut App, _tx: &mut Tx| s.detail_verify(idx),
     ));
 
-    let mut content = col().w_full().gap(13.0);
-    content = content.child(hero).child(title_row);
+    let mut content = col().w_full().gap(13.0).px(18.0);
+    content = content.child(title_row);
     if let Some(ct) = &m.custom_title {
         if !m.orig_title.is_empty() && m.orig_title != *ct {
             content = content.child(
@@ -1133,10 +1234,23 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
                 },
             ));
             let wid2 = m.workshop_id.clone();
-            chips.push(mini_btn("复制 ID", Some(&COPY), move |s: &mut App, tx: &mut Tx| {
-                tx.copy(wid2.clone());
-                s.toast_info("已复制工坊 ID");
-            }));
+            chips.push(
+                row()
+                    .h(22.0)
+                    .w(24.0)
+                    .center()
+                    .radius(999.0)
+                    .fill(tok::accent_soft())
+                    .border(1.0, tok::accent_line())
+                    .hover_fill(tok::hover_strong())
+                    .cursor(rune::Cursor::Pointer)
+                    .label("复制工坊 ID")
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        tx.copy(wid2.clone());
+                        s.toast_info("已复制工坊 ID");
+                    })
+                    .child(icon(&COPY, 11.0).color(tok::accent_text())),
+            );
             let url = format!(
                 "https://steamcommunity.com/sharedfiles/filedetails/?id={}",
                 m.workshop_id
@@ -1217,6 +1331,9 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
             .child(check_block(s, m, k)),
     );
 
+    // ---- 文件指纹 ----
+    content = content.child(sha_block(m));
+
     // ---- 底部文件栏 ----
     let abs = resolve_inside(&root, &m.key);
     let abs_reveal = abs.clone();
@@ -1259,6 +1376,12 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
             },
         ));
     }
+
+    let content = col()
+        .w_full()
+        .gap(16.0)
+        .child(hero)
+        .child(content);
 
     let panel = col()
         .key(format!("detail-panel-{}", m.key))
@@ -1318,7 +1441,6 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .px(18.0)
                 .pb(16.0)
                 .child(content),
         )

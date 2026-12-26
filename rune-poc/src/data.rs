@@ -28,6 +28,7 @@ struct ModEntry {
     enabled: bool,
     published_at: Option<u64>,
     workshop_updated: Option<u64>,
+    filename: Option<String>,
     modified_at: Option<u64>,
     valid: Option<bool>,
     versions: Option<u32>,
@@ -92,6 +93,14 @@ pub struct ModItem {
     pub published_at: Option<u64>,
     /// 上次检查更新时记下的工坊更新时间（毫秒）；None = 还没检查过，下一轮只记基线
     pub workshop_updated: Option<u64>,
+    /// meta.json 的 filename（详情「工坊文件」）
+    pub filename: Option<String>,
+    /// 工坊数据（详情「工坊数据」卡片）
+    pub subscriptions: Option<u64>,
+    pub favorited: Option<u64>,
+    pub views: Option<u64>,
+    pub lifetime_subscriptions: Option<u64>,
+    pub lifetime_favorited: Option<u64>,
     /// 文件修改时间（毫秒）
     pub modified_at: Option<u64>,
     /// VPK 能否解析（解析失败的会在列表打「无法解析」）
@@ -358,11 +367,22 @@ pub fn set_custom_title(
 
 /// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
 /// 封面在 `<库>/<工坊 id>/<封面文件>`。
-/// 从每个 MOD 目录下的 meta.json 读质检结论（对应主线 `isQcInvalid` + 基线校验）
+/// 从每个 MOD 目录下的 meta.json 读质检结论与工坊统计（对应主线 `isQcInvalid` + 详情「工坊数据」）
 /// 主线 qc::VERSION = 39，且要求 qcSize / qcMtime 与 vpk 文件一致，否则当没质检过。
 const QC_VERSION: u64 = 39;
 
-fn meta_qc_invalid(lib_root: &Path, wid: &str, key: &str) -> bool {
+#[derive(Default)]
+struct MetaFacts {
+    qc_invalid: bool,
+    subscriptions: Option<u64>,
+    favorited: Option<u64>,
+    views: Option<u64>,
+    lifetime_subscriptions: Option<u64>,
+    lifetime_favorited: Option<u64>,
+}
+
+fn meta_facts(lib_root: &Path, wid: &str, key: &str) -> MetaFacts {
+    let mut out = MetaFacts::default();
     let stem = Path::new(key).file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let mut dirs: Vec<&str> = Vec::new();
     if !wid.is_empty() {
@@ -389,22 +409,25 @@ fn meta_qc_invalid(lib_root: &Path, wid: &str, key: &str) -> bool {
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}'))
         else {
-            return false;
+            return out;
         };
-        let Some(q) = v.get("qc") else {
-            return false;
-        };
-        if q.get("version").and_then(|x| x.as_u64()) != Some(QC_VERSION) {
-            return false;
+        let num = |k: &str| v.get(k).and_then(|x| x.as_u64());
+        out.subscriptions = num("subscriptions");
+        out.favorited = num("favorited");
+        out.views = num("views");
+        out.lifetime_subscriptions = num("lifetimeSubscriptions");
+        out.lifetime_favorited = num("lifetimeFavorited");
+        if let Some(q) = v.get("qc") {
+            if q.get("version").and_then(|x| x.as_u64()) == Some(QC_VERSION)
+                && v.get("qcSize").and_then(|x| x.as_u64()) == Some(vpk_size)
+                && v.get("qcMtime").and_then(|x| x.as_u64()) == Some(vpk_mtime)
+            {
+                out.qc_invalid = q.get("verdict").and_then(|x| x.as_str()) == Some("invalid");
+            }
         }
-        if v.get("qcSize").and_then(|x| x.as_u64()) != Some(vpk_size)
-            || v.get("qcMtime").and_then(|x| x.as_u64()) != Some(vpk_mtime)
-        {
-            return false;
-        }
-        return q.get("verdict").and_then(|x| x.as_str()) == Some("invalid");
+        return out;
     }
-    false
+    out
 }
 
 pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
@@ -488,7 +511,7 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
         if is_enabled {
             enabled.insert(key.clone());
         }
-        let qc_invalid = meta_qc_invalid(lib_root, &wid, &key);
+        let facts = meta_facts(lib_root, &wid, &key);
         mods.push(ModItem {
             key,
             title,
@@ -505,9 +528,15 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
             cover,
             published_at: e.published_at,
             workshop_updated: e.workshop_updated,
+            filename: e.filename,
+            subscriptions: facts.subscriptions,
+            favorited: facts.favorited,
+            views: facts.views,
+            lifetime_subscriptions: facts.lifetime_subscriptions,
+            lifetime_favorited: facts.lifetime_favorited,
             modified_at: e.modified_at.or(Some(rec_mtime)),
             valid: e.valid.unwrap_or(true),
-            qc_invalid,
+            qc_invalid: facts.qc_invalid,
             versions: e.versions.unwrap_or(1),
             group_id: e.group_id.clone(),
             sha1: e.sha1.clone(),
