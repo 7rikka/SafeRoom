@@ -146,6 +146,59 @@ fn rtti_rows<'a>(b: &'a [u8], range: (usize, usize)) -> Option<(usize, usize, Ve
     Some((hs, rs, rows))
 }
 
+/// 识别编译器写在 `.data` 段开头的固定元数据块（构建时间戳 + `Core`/`core` +
+/// 内置 native 名表 `GetFeatureStatus` … `Protobuf.AddMessage`），返回块尾偏移。
+///
+/// 识别方法：从偏移 16 起找第一段「密集标识符串表」——连续 ≥ 40 个
+/// `[A-Za-z_][A-Za-z0-9_.]*` token，token 之间只隔 1~4 个 NUL。
+/// 这段区间内的字节不是插件自己的字符串常量，必须排除在字符串表之外，
+/// 否则 `256`(FCVAR_NOTIFY)、`1024`(ADMFLAG_*) 这类地址会撞上 `BfWriteFloat`
+/// 之类的 native 名，反编译输出里冒出大量伪字符串字面量。
+fn compiler_meta_end(data: &[u8]) -> usize {
+    let n = data.len();
+    let mut i = 16usize;
+    while i < n && i < 600 {
+        if !(data[i].is_ascii_alphabetic() || data[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut toks = 0usize;
+        let mut last_end = i;
+        loop {
+            let mut k = j;
+            while k < n
+                && (data[k].is_ascii_alphanumeric() || data[k] == b'_' || data[k] == b'.')
+            {
+                k += 1;
+            }
+            if k == j {
+                break;
+            }
+            toks += 1;
+            last_end = k;
+            // token 后是 1~4 个 NUL，再紧跟下一个标识符才算同一张表
+            let mut z = k;
+            while z < n && data[z] == 0 && z - k <= 4 {
+                z += 1;
+            }
+            if z == k || z - k > 4 || z >= n {
+                break;
+            }
+            if !(data[z].is_ascii_alphabetic() || data[z] == b'_') {
+                break;
+            }
+            j = z;
+        }
+        if toks >= 40 {
+            // 块尾：最后一个 token 的结尾偏移（其后是 NUL 填充）
+            return last_end;
+        }
+        i += 1;
+    }
+    0
+}
+
 fn extract_strings(
     data: &[u8],
     base: u32,
@@ -164,7 +217,10 @@ fn extract_strings(
             // 会错开几个字节，字节码里引用的真实地址就匹配不到字符串表。
             // 另有一类翻译/提示前缀（\x01\x0b\x01\x03…，\x0b 垂直制表），
             // 同样要以串首地址为准，故把 0x08..=0x0d 也纳入（0x0a/0x0d 已含）。
+            // ESC（\x1b）在 VDF/KeyValues 输出的转义序列里出现（`"...\x1bKill\x1b..."`），
+            // 不纳入会把整条字符串从 ESC 处截断。
             || (0x01..=0x0d).contains(&c)
+            || c == 0x1b
     };
     while i < data.len() && out.len() < MAX_STRINGS {
         let c = data[i];
@@ -254,21 +310,58 @@ fn extract_strings(
             }
         }
         if let Some((st, s)) = s_ok {
-            let len = i - st;
-            // 长 SQL：源码里用 `...` 续行拼接的语句（CREATE TABLE / INSERT ...）
-            // 编译后是整条 800+ 字节的字符串常量，且以 NUL 结尾。上限放宽到 4096，
-            // 但仍要求 NUL 终止，避免把 .data 里无终止的随机可打印区间也当成串。
-            let accept = (4..=512).contains(&len)
-                || ((2..=3).contains(&len) && nul_terminated)
-                || ((512..=4096).contains(&len) && nul_terminated);
-            if accept {
-                let addr = base.wrapping_add(st as u32);
-                // 0..15 是 NULL / 布尔 / 小枚举常量的常见取值；.data 偏移 0 往往是
-                // 编译器版本元数据字符串，绝不能让整数 0 被解析成字符串指针。
-                if addr >= 16 {
-                    map.entry(addr).or_insert_with(|| s.clone());
+            // 段内还有字节码直接引用的子串起点：例如 `"free"` 与 `"%s by %N"`
+            // 没有各自的 NUL 分隔，会被粘成一段 `"free%s by %N"`；但字节码
+            // 引用的地址是 6080（`"%s by %N"`）。按被引用的地址再切一次，
+            // 让两个起点都能命中字符串表（`"free"` 与 `"%s by %N"` 各归其位）。
+            let mut cands: Vec<(usize, String)> = vec![(st, s)];
+            if nul_terminated {
+                for &rv in data_refs.range(st as u32 + 1..i as u32) {
+                    let r = rv as usize;
+                    if r < st + 1 || r >= i {
+                        continue;
+                    }
+                    let tail = &data[r..i];
+                    if tail.len() < 2 {
+                        continue;
+                    }
+                    let decoded = match std::str::from_utf8(tail) {
+                        Ok(t) => t.to_string(),
+                        Err(_) => {
+                            let t = decode_text(tail);
+                            if t.contains('\u{fffd}') {
+                                continue;
+                            }
+                            t
+                        }
+                    };
+                    if decoded.contains('\u{fffd}') {
+                        continue;
+                    }
+                    cands.push((r, decoded));
                 }
-                out.push(SmxDataString { address: addr, value: s });
+            }
+            for (st, s) in cands {
+                let len = i - st;
+                // 长 SQL：源码里用 `...` 续行拼接的语句（CREATE TABLE / INSERT ...）
+                // 编译后是整条 800+ 字节的字符串常量，且以 NUL 结尾。上限放宽到 4096，
+                // 但仍要求 NUL 终止，避免把 .data 里无终止的随机可打印区间也当成串。
+                // 单字节串（`"1"`、`"0"`，常见于 ConVar 默认值或 `char c = 'x'`）只在
+                // 字节码确实引用了该地址时才收，否则 `"1\0"` 会从海量常量里误报。
+                let addr = base.wrapping_add(st as u32);
+                let referenced = data_refs.contains(&addr);
+                let accept = (4..=512).contains(&len)
+                    || ((2..=3).contains(&len) && nul_terminated)
+                    || ((512..=4096).contains(&len) && nul_terminated)
+                    || (len == 1 && nul_terminated && referenced);
+                if accept {
+                    // 0..15 是 NULL / 布尔 / 小枚举常量的常见取值；.data 偏移 0 往往是
+                    // 编译器版本元数据字符串，绝不能让整数 0 被解析成字符串指针。
+                    if addr >= 16 {
+                        map.entry(addr).or_insert_with(|| s.clone());
+                    }
+                    out.push(SmxDataString { address: addr, value: s });
+                }
             }
         }
         i += 1;
@@ -402,7 +495,31 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
         .filter(|&&c| c >= 16 && (c as u32) < data.len() as u32)
         .map(|&c| c as u32)
         .collect();
-    let (strings, string_at) = extract_strings(&data, 0, &data_refs);
+    // 编译器在 .data 段开头写了一段固定元数据：编译时间戳、`Core`/`core`、
+    // 内置 native 名表（`GetFeatureStatus` … `Protobuf.AddMessage`）。
+    // 这段区间里的字节**永远不是**插件自己的字符串常量，但地址值会与
+    // 小整数/2 的幂标志位（256 = FCVAR_NOTIFY、1024 = ADMFLAG_*、4096 = 标志位…）
+    // 撞上：一旦把 256 当成字符串地址，伪源码里就会出现 7500+ 处
+    // `CreateConVar(..., "BfWriteFloat", ...)` 之类的误报。
+    // 因此先识别这段元数据区间，让它**不参与**字符串表构建。
+    let meta_end = compiler_meta_end(&data);
+    let (mut strings, mut string_at) = extract_strings(&data, 0, &data_refs);
+    if meta_end > 0 {
+        let mut kept = Vec::with_capacity(strings.len());
+        for s in strings.drain(..) {
+            // 区间内部的串（含跨在边界上的短片段）一律丢弃；
+            // 边界前 1 字节起算的串仍保留（`Core` 等是边界内的，不在此列）。
+            if (s.address as usize) < meta_end {
+                continue;
+            }
+            if meta_end <= s.address as usize {
+                kept.push(s);
+            }
+        }
+        // 重建 string_at：只保留地址 >= meta_end 的条目
+        string_at.retain(|&a, _| (a as usize) >= meta_end);
+        strings = kept;
+    }
 
     // ---- 符号表 ----
     let mut pubs = Vec::new();
@@ -722,6 +839,35 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
         }
     }
 
+    // 函数内的 `static` 变量（`static const char prefixes[][] = {...}`）在 `.dbg.globals`
+    // 里没有登记，只出现在 `.dbg.locals` 的 vclass=static 行。它们的初始化数据同样在
+    // `.data` 段，反编译时既需要名字（`prefixes[i]` 而不是 `*(3428 + i*4)`），
+    // 也需要在文件头输出全局字符串表。因此把地址 >=16 的 static 符号并进 globals。
+    {
+        let mut known: std::collections::BTreeSet<i32> = globals
+            .iter()
+            .filter(|g| g.address >= 16)
+            .map(|g| g.address)
+            .collect();
+        let mut extra: Vec<SmxVar> = Vec::new();
+        for m in &methods {
+            for l in &m.locals {
+                if l.vclass == 2 && l.address >= 16 && known.insert(l.address) {
+                    let mut v = l.clone();
+                    v.vclass_label = "static".into();
+                    // 只保留静态变量本身作为全局符号，作用域不限制到方法内
+                    v.start_pc = 0;
+                    v.end_pc = u32::MAX;
+                    extra.push(v);
+                }
+            }
+        }
+        if !extra.is_empty() {
+            extra.sort_by_key(|v| v.address);
+            globals.extend(extra);
+        }
+    }
+
     // myinfo 插件信息：pubvar "myinfo" 指向 data 段里的 5 个字符串指针
     // （官方 smx_struct_info 的 5 个字段：name / description / author / version / url）
     let mut plugin_info = Vec::new();
@@ -1026,7 +1172,13 @@ impl<'a> GlobalTableParser<'a> {
             return None;
         }
         let s = decode_text(raw);
-        if s.contains('\u{fffd}') || s.trim().is_empty() {
+        // 纯空白串不能一律拒绝：`char g_sSpaces[128] = "   …   ";`（对齐填充）
+        // 在 .data 里就是一串空格，是合法的全局初始化式。只拒绝空串与过短的
+        // 空白片段（1~3 个空白多半是对齐填充噪音）。
+        if s.contains('\u{fffd}') {
+            return None;
+        }
+        if s.trim().is_empty() && s.len() < 4 {
             return None;
         }
         Some(s)
@@ -1351,6 +1503,56 @@ fn render_enum_struct_array(
     Some(out)
 }
 
+/// 还原 `public Extension:__ext_xxx = { name = ..., file = ..., autoload = ..., required = ... }`
+/// 扩展依赖结构：`.data` 里是 4 个 cell（name 串地址 / file 串地址 / autoload / required）。
+/// 可选扩展（如 `__ext_voice` / `voicehook.ext`）在源码里显式声明，若丢弃则这些字符串
+/// 既不出现在输出里，也丢了插件对扩展的依赖关系。
+fn extension_declarations(image: &SmxImage) -> String {
+    let data = &image.data;
+    if data.len() < 16 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for g in &image.globals {
+        if !g.name.starts_with("__ext_") || g.name == "__ext_core" {
+            continue;
+        }
+        let a = g.address as usize;
+        if a < 16 || a + 16 > data.len() {
+            continue;
+        }
+        let name_ptr = u32_at(data, a).unwrap_or(0) as usize;
+        let file_ptr = u32_at(data, a + 4).unwrap_or(0) as usize;
+        if name_ptr < 16 || file_ptr < 16 || name_ptr >= data.len() || file_ptr >= data.len() {
+            continue;
+        }
+        // 两个指针都必须指向可打印文本，否则这不是 Extension 结构
+        let nm = cstr(data, name_ptr);
+        let fl = cstr(data, file_ptr);
+        if nm.is_empty()
+            || fl.is_empty()
+            || !nm.chars().all(|c| (0x20..0x7f).contains(&(c as u32)))
+            || !fl.chars().all(|c| (0x20..0x7f).contains(&(c as u32)))
+        {
+            continue;
+        }
+        let autoload = i32_at(data, a + 8).unwrap_or(0);
+        let required = i32_at(data, a + 12).unwrap_or(0);
+        out.push_str(&format!(
+            "public Extension:{} = \n{{\n\tname = \"{}\",\n\tfile = \"{}\",\n\tautoload = {},\n\trequired = {},\n}}\n",
+            g.name,
+            escape_sp(&nm),
+            escape_sp(&fl),
+            autoload,
+            required
+        ));
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("// ---- 扩展依赖（.data 中的 Extension 结构） ----\n{out}\n")
+}
+
 /// 还原 .data 段里全局字符串表的初始化式，产出 `static const char NAME[] = {...};` 文本。
 pub fn global_declarations(image: &SmxImage) -> String {
     if image.data.is_empty() || image.globals.is_empty() {
@@ -1366,6 +1568,7 @@ pub fn global_declarations(image: &SmxImage) -> String {
     globs.dedup_by_key(|g| g.0);
     let mut parser = GlobalTableParser::new(&image.data);
     let mut out = String::new();
+    let ext = extension_declarations(image);
     let mut emitted = 0usize;
     for i in 0..globs.len() {
         let (addr, name, type_id) = &globs[i];
@@ -1419,7 +1622,9 @@ pub fn global_declarations(image: &SmxImage) -> String {
             // 内联字符数组全局：`char g_State[16] = "missing";`
             // .data 里就是字符串本体（不是指针），指令流只引用变量名，
             // 不输出初始化式的话这个字符串就整个丢了。
-            if let Some(s) = parser.text_at(start) {
+            // 用 text_at_known_start：`static const char hexchars[] = "0123…"` 前面
+            // 紧挨着随机字节（如 0xc6，is_text_byte 为真）时前字节检查会误拒。
+            if let Some(s) = parser.text_at_known_start(start) {
                 let n = s.as_bytes().len();
                 let clean = s.chars().all(|c| c >= ' ' || matches!(c, '\t' | '\r' | '\n'));
                 if clean && n >= 2 && start + n + 1 <= end.min(image.data.len()) {
@@ -1449,9 +1654,11 @@ pub fn global_declarations(image: &SmxImage) -> String {
         emitted += 1;
     }
     if emitted == 0 {
-        return String::new();
+        return ext;
     }
-    format!("// ---- 全局字符串表（由 .data 段指针表还原的初始化式） ----\n{out}\n")
+    format!(
+        "{ext}// ---- 全局字符串表（由 .data 段指针表还原的初始化式） ----\n{out}\n"
+    )
 }
 
 /// 由 `SmxImage` 补全反汇编、伪源码与统计，产出最终分析结果。

@@ -187,13 +187,16 @@ fn lit(v: i32, image: &SmxImage) -> String {
     }
     // 2 的幂小整数常作为 sizeof / 数组长度（如 char error[256] -> 256），
     // 即使 data 段恰好有同地址的字符串也不要误判成字符串指针。
-    // 但像 4096 这样的地址也可能真是字符串常量（FindConVar("survivor_max_incapacitated_count")）：
-    // 命中「标识符样」字符串（≥8 字符且全为字母数字/下划线）时以字符串为准。
-    let ident_at = image.string_at.get(&(v as u32)).map_or(false, |s| {
-        s.len() >= 8 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    // 但像 4096 这样的地址也可能真是字符串常量（FindConVar("survivor_max_incapacitated_count")、
+    // CreateConVar(..., "1", "Enable or Disable")）：命中「文本样」字符串时以字符串为准。
+    // 判定放宽到「含空格 或 ≥8 字符的标识符样串」：`Enable or Disable`（含空格）算文本，
+    // 而指针表字节误读出的 `"p/"`、`"8q"` 这类短碎片仍按整数处理。
+    let looks_text = image.string_at.get(&(v as u32)).map_or(false, |s| {
+        s.contains(' ')
+            || (s.len() >= 8 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
     });
     let likely_size =
-        v > 0 && v <= 4096 && (v as u32).is_power_of_two() && !ident_at;
+        v > 0 && v <= 4096 && (v as u32).is_power_of_two() && !looks_text;
     if u >= 16 && !likely_size {
         if let Some(s) = image.string_at.get(&u) {
             return format!("\"{}\"", sanitize(s));
@@ -1516,7 +1519,10 @@ fn build_implicits(instrs: &[Instr], m: &SmxMethod, cell: u32, decl_map: &mut BT
             || ins.name.starts_with("sref.s")
             || matches!(ins.name, "inc.s" | "dec.s" | "push.s" | "push.adr")
             || (ins.name.starts_with("push") && ins.name.ends_with(".s"))
-            || ins.name.ends_with(".adr");
+            || ins.name.ends_with(".adr")
+            // 取局部变量地址（变参/出参）：`addr.pri -16` 只有这一处访问，
+            // 但也算引用了该槽，否则该局部变量不会被命名，输出成 `stack_16`。
+            || matches!(ins.name, "addr.pri" | "addr.alt");
         if is_local_ref {
             if let Some(&a) = ins.args.first() {
                 if a < 0 {
@@ -1790,6 +1796,10 @@ fn decompile_method(
                     | "eq" | "neq" | "sless" | "sleq" | "sgrtr" | "sgeq"
                     | "add.c" | "smul.c" | "shl.c.pri" | "eq.c.pri" | "lidx" | "idxaddr"
                     | "inc.pri" | "dec.pri" | "move.pri" | "move.alt" | "xchg" | "swap.pri"
+                    // 比较/乘法等二元表达式会先把左操作数 `push.pri` 再求右操作数
+                    // （`load.s.pri -32; push.pri; zero.pri; pop.alt; xchg; sleq`），
+                    // 只是表达式求值的一部分，不产生语句，可安全放进纯表达式块。
+                    | "push.pri" | "push.alt" | "push.s" | "push.c" | "pop.pri"
                     | "bounds" | "break" | "nop" | "none" | "proc"
             );
             if !pure {
