@@ -192,8 +192,18 @@ fn lit(v: i32, image: &SmxImage) -> String {
     // 判定放宽到「含空格 或 ≥8 字符的标识符样串」：`Enable or Disable`（含空格）算文本，
     // 而指针表字节误读出的 `"p/"`、`"8q"` 这类短碎片仍按整数处理。
     let looks_text = image.string_at.get(&(v as u32)).map_or(false, |s| {
+        if s.starts_with('\u{e000}') {
+            return true; // 二进制签名串
+        }
+        let alpha_num = |c: char| c.is_ascii_alphanumeric() || c == '_';
         s.contains(' ')
-            || (s.len() >= 8 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            || s.contains('%')
+            || (s.len() >= 8 && s.chars().all(alpha_num))
+            // `"!activator"`（首字符非标识符字符）与 `"m_iAmmo"`/`"m_iName"`
+            // （带下划线的标识符样串）也是真实字符串常量，地址恰为 2 的幂时
+            // 不能被当成 sizeof/标志位整数。
+            || (s.len() >= 4 && !s.starts_with(alpha_num))
+            || (s.len() >= 6 && s.contains('_') && s.chars().all(|c| alpha_num(c) || c == '.'))
     });
     let likely_size =
         v > 0 && v <= 4096 && (v as u32).is_power_of_two() && !looks_text;
@@ -217,6 +227,15 @@ fn lit(v: i32, image: &SmxImage) -> String {
 }
 
 fn sanitize(s: &str) -> String {
+    // 二进制签名串（如 `PrepSDKCall_SetSignature` 的 `"\xA1\x3C..."`）以
+    // U+E000 私有区字符作前缀标记，逐字节转义成 \xNN 才与原始 .sp 字面量一致。
+    if let Some(body) = s.strip_prefix('\u{e000}') {
+        let mut out = String::with_capacity(body.len() * 4);
+        for c in body.chars() {
+            out.push_str(&format!("\\x{:02x}", (c as u32) & 0xff));
+        }
+        return out;
+    }
     s.chars()
         .flat_map(|c| match c {
             '\n' => vec!['\\', 'n'],
@@ -566,14 +585,39 @@ fn local_name_at(image: &SmxImage, method_idx: usize, addr: i32, pc: u32) -> Str
 
 /// 带隐式槽名称表的版本：`.dbg.locals` 查不到时先查隐式槽（函数级变量），
 /// 再退回 `stack_N`。
+///
+/// 关键修正：`.dbg.locals` 查名时**必须要求调试符号的作用域覆盖当前 pc**。
+/// 以前查不到覆盖 pc 的符号就回退到「同槽位的任意一条符号」（`.find(...)`），
+/// 于是编译器复用的栈槽（典型如 `e699` 的 -4：`sName` 的作用域早已结束，
+/// 运行期这里已经是另一个未登记进调试段的函数级变量）会被冠上过期名字，
+/// 隐式槽因此被 `build_implicits` 的 `dbg_slots` 当成「已有名字」跳过，
+/// 整段表达式求值静默消失。
 fn local_name_ex(image: &SmxImage, method_idx: usize, addr: i32, pc: u32, imp: &Implicits) -> String {
-    let n = local_name_at(image, method_idx, addr, pc);
-    if n.starts_with("stack_") {
+    if let Some(m) = image.methods.get(method_idx) {
+        // 1) 作用域覆盖 pc 的调试符号
+        if let Some(v) = m.locals.iter().find(|v| {
+            v.address == addr && !v.name.is_empty() && v.start_pc <= pc && pc < v.end_pc
+        }) {
+            return v.name.clone();
+        }
+    }
+    // 2) 隐式字段（函数级局部槽）
+    if addr < 0 {
         if let Some(x) = imp.name_at(addr, pc) {
             return x.to_string();
         }
     }
-    n
+    // 3) 退回到同槽位的任意符号（保留原行为，供无作用域信息的旧调试格式）
+    if let Some(m) = image.methods.get(method_idx) {
+        if let Some(v) = m.locals.iter().find(|v| v.address == addr && !v.name.is_empty()) {
+            return v.name.clone();
+        }
+    }
+    if addr < 0 {
+        format!("stack_{}", -addr)
+    } else {
+        format!("arg_{addr}")
+    }
 }
 
 fn local_name(image: &SmxImage, method_idx: usize, addr: i32) -> String {
@@ -1504,12 +1548,19 @@ fn build_implicits(instrs: &[Instr], m: &SmxMethod, cell: u32, decl_map: &mut BT
     }
 
     let taken_names: BTreeSet<String> = m.locals.iter().map(|v| v.name.clone()).collect();
-    let dbg_slots: BTreeSet<i32> = m
-        .locals
-        .iter()
-        .filter(|v| v.address < 0 && !v.name.is_empty())
-        .map(|v| v.address)
-        .collect();
+    // 调试段里登记过的槽：只有当符号的作用域真的覆盖到声明点附近时才算「已命名」。
+    // 编译器会复用栈槽（`sName` 结束后同槽给另一个函数级变量），后者的初始化
+    // push 不在 `.dbg.locals` 里；若把同槽的过期符号当作已有名字，隐式声明会被跳过。
+    let named_at = |slot: i32, pc: u32| -> bool {
+        m.locals.iter().any(|v| {
+            v.address == slot
+                && !v.name.is_empty()
+                && (v.start_pc <= pc && pc < v.end_pc
+                    // 变量的初始化指令（数组 heap/initarray、标量 push）在作用域
+                    // start_pc 之前几条指令，也算「这条声明已有调试符号」。
+                    || (pc < v.start_pc && v.start_pc <= pc + 12))
+        })
+    };
     // 槽位 → 引用计数，仅保留被 load.s*/stor.s* 等访问过的槽
     let mut referenced: BTreeSet<i32> = BTreeSet::new();
     for ins in instrs {
@@ -1538,11 +1589,18 @@ fn build_implicits(instrs: &[Instr], m: &SmxMethod, cell: u32, decl_map: &mut BT
                        slot: i32,
                        decl_addr: u32,
                        start: u32| {
-        if dbg_slots.contains(&slot) || !referenced.contains(&slot) {
+        if named_at(slot, decl_addr) || !referenced.contains(&slot) {
             return;
         }
-        if imp.entries.iter().any(|(a, _, _, _)| *a == slot) {
-            return;
+        // 同槽位在作用域结束后被再次声明（编译器复用栈槽）：把旧条目的作用域
+        // 截断到新声明处，再追加新条目。仅当两次声明挨得极近（同一初始化的
+        // 多条 push）才视为重复申报直接返回。
+        if let Some((_, _, prev_start, _)) =
+            imp.entries.iter().find(|(a, _, _, _)| *a == slot)
+        {
+            if *prev_start <= decl_addr && decl_addr - *prev_start < 8 {
+                return;
+            }
         }
         let mut name = String::new();
         while name.is_empty() {
@@ -1761,6 +1819,31 @@ fn decompile_method(
         let mut note_set = BTreeSet::new();
         while pos < instrs.len() && instrs[pos].addr < end {
             let ins = &instrs[pos];
+            if ins.name == "sysreq.n" || ins.name == "call" {
+                // 块内只允许「返回值参与比较/条件」的调用（`GetConVarInt(...) == -1 ? … : …`）：
+                // 向后跳过只写 ALT 的指令，若第一条真正用到 PRI 的不是比较/条件跳转，
+                // 说明这是一条独立调用语句（LogToFile/PrintToChat…），不能折进三元。
+                let mut k = pos + 1;
+                let mut ok = false;
+                while k < instrs.len() && instrs[k].addr < end {
+                    let n = instrs[k].name;
+                    if alt_only(n) {
+                        k += 1;
+                        continue;
+                    }
+                    ok = matches!(
+                        n,
+                        "eq" | "neq" | "sless" | "sleq" | "sgrtr" | "sgeq" | "jzer" | "jnz"
+                            | "eq.f32" | "neq.f32" | "less.f32" | "leq.f32" | "grtr.f32" | "geq.f32"
+                            | "jeq" | "jneq" | "jsless" | "jsleq" | "jsgrtr" | "jsgeq"
+                            | "eq.c.pri" | "add" | "sub" | "sub.alt" | "smul" | "and" | "or"
+                    );
+                    break;
+                }
+                if !ok {
+                    return None;
+                }
+            }
             if ins.name == "jump" {
                 if cur.pri.is_empty() {
                     return None;
@@ -1801,6 +1884,9 @@ fn decompile_method(
                     // 只是表达式求值的一部分，不产生语句，可安全放进纯表达式块。
                     | "push.pri" | "push.alt" | "push.s" | "push.c" | "pop.pri"
                     | "bounds" | "break" | "nop" | "none" | "proc"
+                    // 条件表达式里含 native/子程序调用（如 `GetConVarInt(...) == -1 ? ... : ...`）：
+                    // step 对它们只把调用表达式写进 PRI、不产生语句，折叠进三元不会丢代码。
+                    | "sysreq.n" | "call"
             );
             if !pure {
                 return None;

@@ -369,6 +369,111 @@ fn extract_strings(
     (out, map)
 }
 
+/// 二进制签名字符串：`PrepSDKCall_SetSignature(..., "\x55\x8B\xEC...", 25)` 的
+/// 常量是含非可打印/高位字节、以 NUL 结尾的 blob，`extract_strings` 会按可打印
+/// 字符切成碎片甚至整段丢弃，伪源码里只剩裸地址整数（`PrepSDKCall_SetSignature(0, 29184, 25)`）。
+/// 对字节码直接引用的地址：若前字节是 NUL、NUL 结尾长度 8..=128、且不是合法
+/// UTF-8（确认是二进制而非普通文本），就以「U+E000 前缀 + 逐字节 Latin-1 字符」
+/// 的形态写入 string_at，由 `decompile::sanitize` 渲染成 `"\xNN\xMM..."`。
+fn binary_signature_strings(
+    data: &[u8],
+    data_refs: &std::collections::BTreeSet<u32>,
+    string_at: &mut BTreeMap<u32, String>,
+) {
+    for &rv in data_refs {
+        let a = rv as usize;
+        if a < 16 || a >= data.len() || string_at.contains_key(&rv) {
+            continue;
+        }
+        if data[a - 1] != 0 || data[a] == 0 {
+            continue;
+        }
+        let lim = (a + 129).min(data.len());
+        let Some(zrel) = data[a..lim].iter().position(|&c| c == 0) else { continue };
+        // 签名串可能内嵌 NUL（如 `\xbe\x01\x00\x00\x00\x57`）。
+        // 只有在 NUL 之后读到 ≥4 个连续 0（cell 尾部的终止符+对齐填充），
+        // 或零段后正好对齐 4 字节且后一 cell 看起来是另一条文本串时，才认为串到此结束。
+        let mut end = zrel;
+        loop {
+            let mut z = end;
+            while z < lim - a && data[a + z] == 0 {
+                z += 1;
+            }
+            let run = z - end;
+            if run == 0 {
+                end += 1;
+                if end >= lim - a {
+                    break;
+                }
+                continue;
+            }
+            if run >= 4 {
+                break;
+            }
+            let next = a + z;
+            let aligned = z % 4 == 0;
+            let next_is_text = next >= data.len() || {
+                let stop = (next + 64).min(data.len());
+                match data[next..stop].iter().position(|&c| c == 0) {
+                    Some(rel) => {
+                        let t = &data[next..next + rel];
+                        !t.is_empty()
+                            && std::str::from_utf8(t).is_ok()
+                            && t.iter().all(|&c| c >= 0x20 && c != 0x7f)
+                    }
+                    None => false,
+                }
+            };
+            if aligned && next_is_text {
+                break;
+            }
+            end = z;
+            if end >= lim - a {
+                break;
+            }
+            match data[a + end..lim].iter().position(|&c| c == 0) {
+                Some(rel) => end += rel,
+                None => {
+                    end = lim - a;
+                    break;
+                }
+            }
+        }
+        let seg = &data[a..a + end];
+        if !(8..=128).contains(&seg.len()) {
+            continue;
+        }
+        if std::str::from_utf8(seg).is_ok() {
+            continue;
+        }
+        let hi: Vec<usize> = seg
+            .iter()
+            .enumerate()
+            .filter(|(_, &c)| (0x80..=0xf5).contains(&c))
+            .map(|(i, _)| i)
+            .collect();
+        // 少于 2 个高位字节、或高位字节全挤在头 4 字节（多为 float 常量尾字节），
+        // 大概率是普通文本/数值数据，不是签名串。
+        if hi.len() < 2 || *hi.last().unwrap_or(&0) < 4 {
+            continue;
+        }
+        // 4 字节对齐且每个 cell 都是量级合理的 float：是 float 常量数组，不是签名。
+        if seg.len() % 4 == 0 {
+            let all_f32 = seg.chunks_exact(4).all(|c| {
+                let f = f32::from_bits(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                f.is_finite() && (1e-6..=1e6).contains(&f.abs())
+            });
+            if all_f32 {
+                continue;
+            }
+        }
+        let s: String = std::iter::once('\u{e000}')
+            .chain(seg.iter().map(|&b| b as char))
+            .collect();
+        string_at.insert(rv, s);
+    }
+}
+
 /// 入口：把磁盘字节解析成完整的 SMX 分析对象。
 pub fn analyze(bytes: &[u8], path: &str) -> Result<SmxAnalysis, String> {
     let (image, analysis) = parse_only(bytes, path)?;
@@ -520,6 +625,7 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
         string_at.retain(|&a, _| (a as usize) >= meta_end);
         strings = kept;
     }
+    binary_signature_strings(&data, &data_refs, &mut string_at);
 
     // ---- 符号表 ----
     let mut pubs = Vec::new();
@@ -1118,6 +1224,8 @@ struct GlobalTableParser<'a> {
     data: &'a [u8],
     budget: usize,
     cache: std::collections::HashMap<usize, Option<String>>,
+    /// 已被具名全局变量消耗掉的指针单元地址（避免匿名表重复输出同一段数据）
+    used: std::collections::HashSet<usize>,
 }
 
 fn is_text_byte(c: u8) -> bool {
@@ -1126,7 +1234,25 @@ fn is_text_byte(c: u8) -> bool {
 
 impl<'a> GlobalTableParser<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, budget: 20_000, cache: std::collections::HashMap::new() }
+        Self {
+            data,
+            budget: 20_000,
+            cache: std::collections::HashMap::new(),
+            used: std::collections::HashSet::new(),
+        }
+    }
+
+    fn mark_cells(&mut self, addr: usize, n: usize) {
+        for i in 0..n {
+            self.mark_range(addr + i * 4, 4);
+        }
+    }
+
+    /// 把一段字节标记为「已被具名全局变量消耗」，匿名表扫描时会跳过这些单元。
+    fn mark_range(&mut self, addr: usize, len: usize) {
+        for i in 0..len {
+            self.used.insert(addr + i);
+        }
     }
 
     /// 从 `addr` 抽取一个 NUL 结尾的字符串（要求是字符串起点：前一字节不是可见文本）。
@@ -1227,6 +1353,7 @@ impl<'a> GlobalTableParser<'a> {
             vals.push(s);
             self.budget -= 1;
         }
+        self.mark_cells(addr, cells);
         Some(GNode::Leaf(vals))
     }
 
@@ -1553,6 +1680,54 @@ fn extension_declarations(image: &SmxImage) -> String {
     format!("// ---- 扩展依赖（.data 中的 Extension 结构） ----\n{out}\n")
 }
 
+/// 还原 `public SharedPlugin:__pl_xxx = { name = ..., file = ..., required = ... }`
+/// 插件依赖结构：源码里 `#undef REQUIRE_PLUGIN #include <adminmenu>` 后编译器会
+/// 在 `.data` 生成 4 个 cell（name 串地址 / file 串地址 / required / 预留）。
+/// 名字以 `__pl_` 开头的全局被 `global_declarations` 当成编译器内部符号跳过，
+/// 若不单独还原，`"adminmenu"`、`"adminmenu.smx"` 这类字符串就彻底丢失。
+fn plugin_dependency_declarations(image: &SmxImage) -> String {
+    let data = &image.data;
+    if data.len() < 16 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for g in &image.globals {
+        if !g.name.starts_with("__pl_") {
+            continue;
+        }
+        let a = g.address as usize;
+        if a < 16 || a + 16 > data.len() {
+            continue;
+        }
+        let name_ptr = u32_at(data, a).unwrap_or(0) as usize;
+        let file_ptr = u32_at(data, a + 4).unwrap_or(0) as usize;
+        if name_ptr < 16 || file_ptr < 16 || name_ptr >= data.len() || file_ptr >= data.len() {
+            continue;
+        }
+        let nm = cstr(data, name_ptr);
+        let fl = cstr(data, file_ptr);
+        if nm.is_empty()
+            || fl.is_empty()
+            || !nm.chars().all(|c| (0x20..0x7f).contains(&(c as u32)))
+            || !fl.chars().all(|c| (0x20..0x7f).contains(&(c as u32)))
+        {
+            continue;
+        }
+        let required = i32_at(data, a + 8).unwrap_or(0);
+        out.push_str(&format!(
+            "public SharedPlugin:{} = \n{{\n\tname = \"{}\",\n\tfile = \"{}\",\n\trequired = {},\n}}\n",
+            g.name,
+            escape_sp(&nm),
+            escape_sp(&fl),
+            required
+        ));
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("// ---- 插件依赖（.data 中的 SharedPlugin 结构） ----\n{out}\n")
+}
+
 /// 还原 .data 段里全局字符串表的初始化式，产出 `static const char NAME[] = {...};` 文本。
 pub fn global_declarations(image: &SmxImage) -> String {
     if image.data.is_empty() || image.globals.is_empty() {
@@ -1567,8 +1742,25 @@ pub fn global_declarations(image: &SmxImage) -> String {
     globs.sort_by_key(|g| g.0);
     globs.dedup_by_key(|g| g.0);
     let mut parser = GlobalTableParser::new(&image.data);
+    // myinfo pubvar 的 5 个指针单元被 plugin_info 消耗（进文件头 myinfo 结构）
+    for p in &image.pubvars {
+        if p.name == "myinfo" && p.address >= 16 {
+            parser.mark_range(p.address as usize, 20);
+        }
+    }
+    // __ext_* / __pl_* 结构体本身（name/file 两指针 + autoload/required）由对应
+    // 声明函数输出；只标记这 16 字节，否则同一指针会被匿名表当普通字符串表重复输出。
+    for g in &image.globals {
+        if (g.name.starts_with("__ext_") || g.name.starts_with("__pl_")) && g.address >= 16 {
+            parser.mark_range(g.address as usize, 16);
+        }
+    }
     let mut out = String::new();
-    let ext = extension_declarations(image);
+    let ext = format!(
+        "{}{}",
+        extension_declarations(image),
+        plugin_dependency_declarations(image)
+    );
     let mut emitted = 0usize;
     for i in 0..globs.len() {
         let (addr, name, type_id) = &globs[i];
@@ -1653,12 +1845,84 @@ pub fn global_declarations(image: &SmxImage) -> String {
         out.push_str(";\n");
         emitted += 1;
     }
-    if emitted == 0 {
+    let anon = anonymous_string_tables(image, &parser.used);
+    if emitted == 0 && anon.is_empty() {
         return ext;
     }
     format!(
-        "{ext}// ---- 全局字符串表（由 .data 段指针表还原的初始化式） ----\n{out}\n"
+        "{ext}// ---- 全局字符串表（由 .data 段指针表还原的初始化式） ----\n{out}\n{anon}"
     )
+}
+
+/// 匿名（无调试符号）的字符串指针表：编译器会做死代码消除，未在代码中被引用的
+/// 全局 `char x[N][] = {...}` 在 `.dbg.globals` 里完全没有符号，`.data` 里只
+/// 剩一张「连续指针 → NUL 结尾字符串」的匿名表（define.sp 的 52 条字符串全是
+/// 这种，fireworks_01…、29 条武器模型路径…）。`global_declarations` 只能基于
+/// 具名全局变量工作，这里扫描未被具名全局覆盖的指针单元，把连续的指针串还原成
+/// `static const char __anon_N[] = {...};`。
+fn anonymous_string_tables(image: &SmxImage, used: &std::collections::HashSet<usize>) -> String {
+    let d = &image.data;
+    let n = d.len();
+    if n < 32 {
+        return String::new();
+    }
+    let smap = &image.string_at;
+    // 指针目标必须是「真正的字符串起点」：前字节为 NUL（紧接上一串的终止符）。
+    let good = |a: usize| -> Option<&String> {
+        let s = smap.get(&(a as u32))?;
+        if a < 16 || a >= n {
+            return None;
+        }
+        if s.starts_with('\u{e000}') {
+            return None; // 二进制签名串不是指针表项
+        }
+        if a > 0 && d[a - 1] != 0 {
+            return None;
+        }
+        if s.chars().any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) {
+            return None;
+        }
+        // 短碎片（"4 "、"8#" 之类）多半是指针低位字节被误当字符串，跳过
+        if s.len() < 3 {
+            return None;
+        }
+        Some(s)
+    };
+    let mut out = String::new();
+    let mut idx = 0usize;
+    let mut i = 16usize;
+    while i + 8 <= n {
+        let mut vals: Vec<String> = Vec::new();
+        let mut a = i;
+        while a + 4 <= n {
+            if used.contains(&a) {
+                break;
+            }
+            let Some(v) = u32_at(d, a) else { break };
+            let Some(s) = good(v as usize) else { break };
+            vals.push(s.clone());
+            a += 4;
+        }
+        if vals.len() >= 2 {
+            idx += 1;
+            out.push_str(&format!("static const char __anon_{idx}[] = \n{{\n"));
+            for (k, s) in vals.iter().enumerate() {
+                out.push_str(&format!(
+                    "    \"{}\"{}\n",
+                    escape_sp(s),
+                    if k + 1 < vals.len() { "," } else { "" }
+                ));
+            }
+            out.push_str("};\n");
+            i = a;
+        } else {
+            i += 4;
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("// ---- 未命名全局字符串表（.data 段匿名指针表还原） ----\n{out}\n")
 }
 
 /// 由 `SmxImage` 补全反汇编、伪源码与统计，产出最终分析结果。
