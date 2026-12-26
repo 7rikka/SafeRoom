@@ -1375,7 +1375,12 @@ impl<'a> GlobalTableParser<'a> {
             if first > addr && (first - addr) % 4 == 0 {
                 let n_outer = (first - addr) / 4;
                 if (2..=512).contains(&n_outer) {
-                    for w in 2usize..=8 {
+                    // 行宽按列数算：常见 2~8 列，但像 g_sWeaponName[MAX_SLOT][17]
+                    // 这样一行十几个字符串的武器/道具表很常见。上限给到 128 列；
+                    // 以前只试到 8 列，这类表会落到 1b 回退，而 1b 会把紧挨表尾的
+                    // 第一行首元素也当成行指针收集进来，整张具名表解析失败，
+                    // 随后匿名扫描又把它切成乱码字符串。
+                    for w in 2usize..=128 {
                         let row_bytes = w * 4;
                         let mut all_match = true;
                         for i in 0..n_outer {
@@ -1831,6 +1836,24 @@ pub fn global_declarations(image: &SmxImage) -> String {
                         escape_sp(&s)
                     ));
                     emitted += 1;
+                    continue;
+                }
+            }
+            // 单元素字符串表 `char X[][] = { "str" };`：指针表只有一个项，
+            // parse_table 的扁平数组分支要求至少 2 项，会整张表漏掉。
+            // 这里兜底：首 cell 是指向合法字符串的指针就还原成 1×1 表。
+            if cells >= 1 {
+                if let Some(v) = u32_at(&image.data, start) {
+                    if let Some(s) = parser.str_val(v) {
+                        if !s.is_empty() {
+                            out.push_str(&format!(
+                                "static const char {}[][] = {{\"{}\"}};\n",
+                                name,
+                                escape_sp(&s)
+                            ));
+                            emitted += 1;
+                        }
+                    }
                 }
             }
             continue;
@@ -1873,11 +1896,18 @@ fn anonymous_string_tables(image: &SmxImage, used: &std::collections::HashSet<us
     }
     let smap = &image.string_at;
     // 指针目标必须是「真正的字符串起点」：前字节为 NUL（紧接上一串的终止符）。
-    let good = |a: usize| -> Option<&String> {
-        let s = smap.get(&(a as u32))?;
+    let good = |a: usize| -> Option<String> {
         if a < 16 || a >= n {
             return None;
         }
+        // 空字符串表项：`""` 在 .data 里指向字符串池里的 NUL 字节（前后都是 0），
+        // string_at 不登记空串，直接按地址认。`g_sTeamName = {"Spectator","",…}`
+        // 这类带空串的表如果不认，连续指针串会在空串处被腰斩，前半截单独成表被
+        // 长度阈值丢弃，后半截又拆成多张碎表。
+        if d[a] == 0 && a > 0 && d[a - 1] == 0 {
+            return Some(String::new());
+        }
+        let s = smap.get(&(a as u32))?;
         if s.starts_with('\u{e000}') {
             return None; // 二进制签名串不是指针表项
         }
@@ -1887,17 +1917,14 @@ fn anonymous_string_tables(image: &SmxImage, used: &std::collections::HashSet<us
         if s.chars().any(|c| (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) {
             return None;
         }
-        // 短碎片（"4 "、"8#" 之类）多半是指针低位字节被误当字符串，跳过
-        if s.len() < 3 {
-            return None;
-        }
-        Some(s)
+        Some(s.clone())
     };
     let mut out = String::new();
     let mut idx = 0usize;
     let mut i = 16usize;
     while i + 8 <= n {
         let mut vals: Vec<String> = Vec::new();
+        let mut long_cnt = 0usize;
         let mut a = i;
         while a + 4 <= n {
             if used.contains(&a) {
@@ -1905,10 +1932,22 @@ fn anonymous_string_tables(image: &SmxImage, used: &std::collections::HashSet<us
             }
             let Some(v) = u32_at(d, a) else { break };
             let Some(s) = good(v as usize) else { break };
-            vals.push(s.clone());
+            // 1~2 字符的串（"35"、"80"、"1" 之类物品表数值、短名）不能作为表头，
+            // 否则指针低位字节凑出的碎片会被当成新表；但一旦已确认这是指针表
+            // （前面已有 ≥3 字符的正常串），表中间的短串必须照单全收，否则
+            // `{"item_pills","35","item_first_aid"}` 会在 "35" 处断成两截，
+            // 短串后面的那半张表只剩单条而被整体丢掉。
+            if s.len() < 3 {
+                if vals.is_empty() || long_cnt == 0 {
+                    break;
+                }
+            } else {
+                long_cnt += 1;
+            }
+            vals.push(s);
             a += 4;
         }
-        if vals.len() >= 2 {
+        if vals.len() >= 2 && long_cnt >= 1 {
             idx += 1;
             out.push_str(&format!("static const char __anon_{idx}[] = \n{{\n"));
             for (k, s) in vals.iter().enumerate() {

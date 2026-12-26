@@ -941,6 +941,14 @@ fn step(
                 format!("{name}[0] = {val};")
             });
         }
+        // 全局内存自增/自减：`inc <addr>` / `dec <addr>` 只改指定内存单元，
+        // 不改 PRI/ALT。编译器常编成 `load.pri X; push.pri; inc X; pop.pri`
+        // （表达式取旧值、副作用给 X++），漏掉它就会既丢语句又打出「未建模指令」。
+        "inc" | "dec" => {
+            let name = global_name(image, a0);
+            let op = if ins.name == "inc" { "++" } else { "--" };
+            *stmt_out = Some(format!("{name}{op};"));
+        }
         "inc.s" | "dec.s" => {
             let name = local_name_ex(image, method_idx, a0, ins.addr, imp);
             let op = if ins.name.starts_with("inc") { "++" } else { "--" };
@@ -1285,6 +1293,7 @@ fn alt_only(name: &str) -> bool {
             | "stor.alt" | "stor.s.alt" | "pop.alt" | "move.alt" | "push.alt" | "sref.s.alt"
             | "inc.alt" | "dec.alt" | "shl.c.alt" | "eq.c.alt" | "swap.alt" | "inc.i" | "dec.i"
             | "none" | "nop" | "break" | "proc" | "endproc" | "heap" | "stack"
+            | "inc" | "dec"
             // `bounds` 只做越界检查，PRI 原样保留（`bounds N; pop.alt; idxaddr` 这种
             // 数组下标序列里它夹在调用结果和真正消费 PRI 的指令之间）。
             | "bounds" | "heap.save" | "heap.restore" | "trk.push.c" | "trk.pop"
@@ -1454,6 +1463,25 @@ fn fold_branches(lines: Vec<OutLine>) -> Vec<OutLine> {
                             continue;
                         }
                     }
+                }
+            }
+            i += 1;
+        }
+        // 折叠后可能剩下 `if (cond) { goto Lx; } Lx:`（条件成立与不成立都到同一处），
+        // 且 Lx 无其它引用：这是纯空跳转，直接删掉，避免伪源码里出现大片空 if 块。
+        let mut i = 0;
+        while i + 3 < lines.len() {
+            let t = lines[i].text.trim();
+            if t.starts_with("if (") && t.ends_with(") {")
+                && lines[i + 1].text.trim().starts_with("goto ")
+                && lines[i + 2].text.trim() == "}"
+                && lines[i + 3].is_label
+            {
+                let target = lines[i + 1].text.trim().trim_start_matches("goto ").trim_end_matches(';');
+                if lines[i + 3].text == format!("{target}:") && goto_refs(&lines, target) == 1 {
+                    lines.drain(i..=i + 3);
+                    changed = true;
+                    continue;
                 }
             }
             i += 1;
@@ -1761,34 +1789,19 @@ fn decompile_method(
     states.insert(m.start, State::new());
     let mut queue = VecDeque::new();
     queue.push_back(m.start);
+    // 有些编译器产物在入口处放了一条无条件 `return`（如被 #if 裁掉的旧实现），
+    // 随后的实际代码从 CFG 上看不可达；只从 m.start 遍历会把整个函数体丢光。
+    // 把其余基本块排在入口块之后兜底入队，可达块仍先由正常 CFG 遍历拿到正确状态。
+    for &a in &leader_list {
+        if a != m.start {
+            queue.push_back(a);
+        }
+    }
     let mut stmts_by_block: BTreeMap<u32, Vec<OutLine>> = BTreeMap::new();
     let mut target_addrs = BTreeSet::new();
     let mut note_set = BTreeSet::new();
     let mut visits: BTreeMap<u32, u8> = BTreeMap::new();
 
-    // 统计每个地址被多少条跳转指令引用（含 switch 的 case 目标）。
-    // 三元表达式合并时会「吞掉」then/else 两个分支块，必须确认这两个块只有
-    // 当前这一条入边，否则其它 goto 会指向一个不再输出的标签。
-    let jump_refs: BTreeMap<u32, usize> = {
-        let mut c: BTreeMap<u32, usize> = BTreeMap::new();
-        let cell = image.header.cell_size.max(1) as u32;
-        for ins in instrs {
-            if ins.addr < m.start || ins.addr >= m.end {
-                continue;
-            }
-            if ins.name == "switch" {
-                let ta = (ins.args.first().copied().unwrap_or(0) as u32) / cell;
-                let (def, cases) = switch_targets(instrs, ta, cell);
-                for t in def.into_iter().chain(cases.into_iter().map(|(_, t)| t)) {
-                    *c.entry(t).or_insert(0) += 1;
-                }
-            } else if is_jump(&ins.name) {
-                let t = (ins.args.first().copied().unwrap_or(0) as u32) / cell;
-                *c.entry(t).or_insert(0) += 1;
-            }
-        }
-        c
-    };
     // 单值分支块：块内只有「把纯值装进 PRI」的指令（load.s.pri / load.pri /
     // const.pri / addr.pri / zero.pri），最后 `jump` 或自然落空。
     // 返回 (PRI 的值表达式, 出口目标地址)。出现任何有副作用或分支的指令返回 None。
@@ -1824,7 +1837,9 @@ fn decompile_method(
                 // 向后跳过只写 ALT 的指令，若第一条真正用到 PRI 的不是比较/条件跳转，
                 // 说明这是一条独立调用语句（LogToFile/PrintToChat…），不能折进三元。
                 let mut k = pos + 1;
-                let mut ok = false;
+                // 调用之后块就结束了（返回值作为本分支的值被 `jump` 带去汇合点，
+                // 或直接 `retn`）：这时调用值本身就是分支结果，不能当成独立调用语句。
+                let mut ok = true;
                 while k < instrs.len() && instrs[k].addr < end {
                     let n = instrs[k].name;
                     if alt_only(n) {
@@ -1837,6 +1852,8 @@ fn decompile_method(
                             | "eq.f32" | "neq.f32" | "less.f32" | "leq.f32" | "grtr.f32" | "geq.f32"
                             | "jeq" | "jneq" | "jsless" | "jsleq" | "jsgrtr" | "jsgeq"
                             | "eq.c.pri" | "add" | "sub" | "sub.alt" | "smul" | "and" | "or"
+                            // 调用结果直接作为分支值/返回值离开本块
+                            | "jump" | "retn"
                     );
                     break;
                 }
@@ -1868,7 +1885,33 @@ fn decompile_method(
                 if mf != mt {
                     return None;
                 }
-                return Some((format!("({cond_true} ? {vf} : {vt})"), mf));
+                let expr = format!("({cond_true} ? {vf} : {vt})");
+                // 汇合块可能只是 `jump Lnext`（中间跳板），PRI 会原样带过去；
+                // 顺着无条件跳转链找到真正消费 PRI 的块，把合并点报到那里，
+                // 这样外层三元才能看到两个分支汇合到同一地址并完整折叠。
+                // 若汇合块直接覆写 PRI（addr.pri / const.pri），三元值连同分支里的
+                // 调用与字符串会被静默丢弃，必须拒绝折叠、退回普通 if/goto 块。
+                let mut cur_addr = mf;
+                let mut hops = 0;
+                let mut merge_head = String::new();
+                while hops < 4 {
+                    let Some(&i) = pos_of.get(&cur_addr) else { return None };
+                    let Some(head) = instrs[i..].iter().find(|x| !alt_only(&x.name)) else { return None };
+                    merge_head = head.name.to_string();
+                    if merge_head != "jump" {
+                        break;
+                    }
+                    cur_addr = (head.args.first().copied().unwrap_or(0) as u32)
+                        / image.header.cell_size.max(1) as u32;
+                    hops += 1;
+                }
+                if consumes_pri(&merge_head) || matches!(merge_head.as_str(), "endproc") {
+                    return Some((expr, cur_addr));
+                }
+                // 汇合块第一条有效指令不消费 PRI（例如 addr.pri / const.pri 直接覆写
+                // PRI），续算会把三元表达式连同分支里的调用/字符串一起丢掉，宁可拒绝
+                // 折叠，退回普通的 if/goto 块输出。
+                return None;
             }
             let pure = matches!(
                 ins.name,
@@ -1886,7 +1929,14 @@ fn decompile_method(
                     | "bounds" | "break" | "nop" | "none" | "proc"
                     // 条件表达式里含 native/子程序调用（如 `GetConVarInt(...) == -1 ? ... : ...`）：
                     // step 对它们只把调用表达式写进 PRI、不产生语句，折叠进三元不会丢代码。
+                    // 调用带默认参数时，编译器给每个缺省实参生成
+                    // `zero.pri; heap 4; stor.i; move.pri; push.pri` 的堆临时槽序列，
+                    // 这串指令只把 0 写进 `__heap_N`、不产生语句，必须一并放行，
+                    // 否则 `FindSendPropInfo("CTerrorPlayer", "m_bSurvivorGlowEnabled")`
+                    // 这类带默认参数调用的分支会整块求值失败，三元被拆成
+                    // `if (cond) { goto Lmerge; }` 并丢掉 then 分支。
                     | "sysreq.n" | "call"
+                    | "heap" | "heap.save" | "heap.restore" | "stack" | "stor.i"
             );
             if !pure {
                 return None;
@@ -1908,6 +1958,43 @@ fn decompile_method(
     let single_pri_block = |start: u32| -> Option<(String, u32)> {
         single_pri_rec(instrs, m, method_idx, image, &imp, &pos_of, &block_end, start, 0)
     };
+    // 三元折叠的前提：汇合块的第一条有效指令必须消费 PRI。若汇合块直接覆写 PRI
+    // （典型 `addr.pri; push.pri; ... LogAction(...)`），把 `cond ? f() : g()` 装进
+    // PRI 后会在汇合块被静默覆盖，两个分支的调用与字符串常量全部消失。
+    // 这类 `if (cond) { f(); } else { g(); }` 必须保留普通分支输出。
+    let merge_consumes_pri = |mut addr: u32| -> bool {
+        let cell = image.header.cell_size.max(1) as u32;
+        for _ in 0..4 {
+            let Some(&i) = pos_of.get(&addr) else { return false };
+            if i == 0 {
+                return false;
+            }
+            let Some(head) = instrs[i..].iter().find(|x| !alt_only(&x.name)) else { return false };
+            if head.name == "jump" {
+                addr = (head.args.first().copied().unwrap_or(0) as u32) / cell;
+                continue;
+            }
+            return consumes_pri(&head.name);
+        }
+        false
+    };
+    // 折叠三元后，两个值块的标签不再输出；若函数里还有别的分支从表达式区间
+    // 之外跳进值块，那个标签就不能吞掉（否则出现悬空 goto / 丢块）。
+    // 表达式内部（条件跳转自身与嵌套短路分支）对值块的引用会随折叠一起消失，
+    // 不算外部引用。区间 [span_start, merge) 内除当前条件跳转以外的跳转都属于嵌套。
+    let has_external_ref = |target_addr: u32, branch_addr: u32, span_start: u32, merge: u32| -> bool {
+        instrs.iter().any(|x| {
+            if x.addr < m.start || x.addr >= m.end || x.addr == branch_addr || !is_jump(&x.name) {
+                return false;
+            }
+            if x.addr >= span_start && x.addr < merge {
+                return false;
+            }
+            let t = (x.args.first().copied().unwrap_or(0) as u32)
+                / image.header.cell_size.max(1) as u32;
+            t == target_addr
+        })
+    };
 
     while let Some(addr) = queue.pop_front() {
         let visit = visits.entry(addr).or_insert(0);
@@ -1925,7 +2012,11 @@ fn decompile_method(
             let ins = &instrs[pos];
             let next_name = instrs.get(pos + 1).map(|x| x.name).unwrap_or("");
             let mut stmt = None;
-            step(ins, next_name, &mut cur, image, method_idx, &mut stmt, &mut note_set, &imp);
+            // 跳转/switch/casetbl 由本循环专门处理（branch_cond / switch_targets），
+            // 不需要再丢给 step 产生「未建模指令」噪声；casetbl 本身是跳转表数据。
+            if !is_jump(&ins.name) && !matches!(ins.name, "switch" | "casetbl") {
+                step(ins, next_name, &mut cur, image, method_idx, &mut stmt, &mut note_set, &imp);
+            }
             // 声明存储：`… push.pri; break` 把刚算好的表达式存进栈帧局部槽。
             // 普通 push 只是压参数/中间值，只有命中 `.dbg.locals` 的 start_pc
             // （也就是紧接下一条指令是 break 的那条）才是变量声明。
@@ -2057,9 +2148,11 @@ fn decompile_method(
                     && then_addr != else_addr
                 {
                     if let (Some((vf, mf)), Some((vt, mt))) = (single_pri_block(then_addr), single_pri_block(else_addr)) {
+                        let span_start = then_addr.min(else_addr);
                         if mf == mt && mf >= m.start && mf < m.end && mf != else_addr
-                            && jump_refs.get(&else_addr).copied().unwrap_or(0) <= 1
-                            && jump_refs.get(&then_addr).copied().unwrap_or(0) <= 1
+                            && merge_consumes_pri(mf)
+                            && !has_external_ref(else_addr, ins.addr, span_start, mf)
+                            && !has_external_ref(then_addr, ins.addr, span_start, mf)
                         {
                             let expr = format!("({cond_true} ? {vf} : {vt})");
                             let mut merged = cur.clone();

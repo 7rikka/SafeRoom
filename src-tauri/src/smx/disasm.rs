@@ -150,11 +150,15 @@ fn format_operand(args: &[i32], info: &OpInfo, image: &SmxImage, m_idx: Option<u
 fn escape(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
+            '\\' => vec!['\\', '\\'],
             '\n' => vec!['\\', 'n'],
             '\r' => vec!['\\', 'r'],
             '\t' => vec!['\\', 't'],
             '"' => vec!['\\', '"'],
-            c if (c as u32) < 0x20 => vec!['\\', 'x'],
+            // 控制字符输出成真正的 `\xNN` 转义：以前只写了反斜杠和 x，
+            // 所有控制字节都变成没有十六进制位的 `\x`，反汇编里无法分辨
+            // 颜色码 `\x03`/`\x04`/`\x05` 与 `\n` 等，也无法和伪源码对照。
+            c if (c as u32) < 0x20 => format!("\\x{:02x}", c as u32).chars().collect(),
             c => vec![c],
         })
         .take(120)
