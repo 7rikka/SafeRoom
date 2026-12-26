@@ -305,6 +305,12 @@ struct App {
     // ---- MOD 详情抽屉 ----
     /// 封面大图灯箱是否打开
     detail_lightbox: bool,
+    /// 质检明细弹窗是否打开（对应主线 QcDialog）
+    detail_qc_open: bool,
+    /// 详情「附加信息」视图：0 原文 / 1 JSON / 2 表格
+    detail_addon_view: usize,
+    /// 详情「完整信息」视图：0 表格 / 1 JSON
+    detail_field_view: usize,
     /// 拆包分析缓存：(key, size, 结果)
     detail_unpack: Option<(String, u64, Option<views::detail::Unpack>)>,
     /// 正在校验的 MOD key
@@ -1049,11 +1055,13 @@ impl App {
     fn sync_detail(&mut self) {
         let Some(idx) = self.selected else {
             self.detail_lightbox = false;
+            self.detail_qc_open = false;
             return;
         };
         let Some((key, size)) = self.mods.get(idx).map(|m| (m.key.clone(), m.size)) else {
             self.selected = None;
             self.detail_lightbox = false;
+            self.detail_qc_open = false;
             return;
         };
         // 拆包分析：选中项或文件大小变了才重新读目录树
@@ -5678,6 +5686,9 @@ fn init() -> App {
         upd_slot: Arc::new(Mutex::new(None)),
         lists_dialog: None,
         detail_lightbox: false,
+        detail_qc_open: false,
+        detail_addon_view: 2,
+        detail_field_view: 0,
         detail_unpack: None,
         detail_checking: None,
         detail_check: None,
@@ -7351,6 +7362,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(lb) = views::detail::detail_lightbox(s, k) {
         root = root.child(lb);
+    }
+    if let Some(qd) = views::detail::qc_dialog(s, k) {
+        root = root.child(qd);
     }
     if s.fav_open {
         root = root.child(views::workshop::favorites_dialog(s, k));
