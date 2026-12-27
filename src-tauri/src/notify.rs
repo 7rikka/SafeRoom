@@ -27,7 +27,11 @@ pub const LABEL: &str = "notify";
 pub const EVENT: &str = "notify://show";
 
 const WIDTH: f64 = 380.0;
-const HEIGHT: f64 = 96.0;
+/// 保留「标签 1 行 + 标题最多 2 行 + 正文最多 2 行」的完整空间：
+/// 正文区 13 + 1 + 34 + 2 + 29 ≈ 79，加卡片上下内边距 20、边框 2、
+/// 窗口四周留白 12，共 113；取 116 留两行余量。
+/// 之前 96 会让两行标题 + 两行正文上下溢出，顶部的「下载失败」标签被卡片裁掉。
+const HEIGHT: f64 = 116.0;
 const MARGIN: f64 = 16.0;
 
 /// 一条提醒。`kind` 决定图标和配色：created / done / error。

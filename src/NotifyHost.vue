@@ -202,7 +202,9 @@ body.notify-body {
   display: flex;
   align-items: center;
   gap: 11px;
-  height: calc(100% - 6px);
+  /* 根节点四边已各留 6px，卡片吃满剩余高度即可；以前再减 6px 会多出一条
+     12px 底边距，把正文可用的垂直空间挤掉，长标题 + 长正文时顶部标签被裁 */
+  height: 100%;
   box-sizing: border-box;
   padding: 10px 13px;
   border: 1px solid var(--border);
