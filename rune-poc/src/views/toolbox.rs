@@ -820,6 +820,30 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
         )
         .child(code_box(autoexec));
 
+    // 与主线 `.xh-grid` 的媒体查询一致（1180 / 760 按 1.25× 折算到 Rune 布局坐标，
+    // 同 titlebar 断点）：宽窗口三栏（预览 / 参数 / 交付）；上排两栏 + 交付整行；单列竖排。
+    if s.win_w <= 608.0 {
+        return col()
+            .w_full()
+            .gap(14.0)
+            .child(col1.w_full())
+            .child(col2.w_full())
+            .child(col3.w_full());
+    }
+    if s.win_w <= 944.0 {
+        return col()
+            .w_full()
+            .gap(14.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(14.0)
+                    .items_start()
+                    .child(col1.w(0.0).min_w(0.0).flex_basis(0.0).grow(1.0))
+                    .child(col2.w(0.0).min_w(0.0).flex_basis(0.0).grow(0.9)),
+            )
+            .child(col3.w_full());
+    }
     row()
         .w_full()
         .gap(14.0)
