@@ -15,7 +15,7 @@ use rune_kit::{Kit, PaletteSeed, Radius};
 /// 真实版本号（来自 Cargo.toml，对应主线标题栏的版本标签）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn c(s: &str) -> Color {
+pub(crate) fn c(s: &str) -> Color {
     hex(s).expect("静态色值必须合法")
 }
 
@@ -581,7 +581,8 @@ fn wuli(dark: bool, accent: Accent, custom: [Color; 2]) -> Tokens {
             input_bg: over(Color::WHITE, 0.72, bg),
             drawer: over(Color::WHITE, 0.95, bg),
             toast_bg: over(Color::WHITE, 0.94, bg),
-            overlay: deep.alpha(0.10),
+            // 主线 skin-wuli.css 浅色 --overlay 是主色 8%，这里同步
+            overlay: deep.alpha(0.08),
             border: c("#1f2430").alpha(0.08),
             border_strong: c("#1f2430").alpha(0.15),
             border_weak: c("#1f2430").alpha(0.05),
@@ -952,6 +953,9 @@ fn kit_from_tokens(t: &Tokens) -> Kit {
 /// 旧视图函数取色用的薄封装：每个函数读一次全局当前令牌。
 #[allow(dead_code)]
 pub mod tok {
+    pub fn dark() -> bool {
+        cur().dark
+    }
     use super::{cur, over, Color};
     pub fn accent() -> Color {
         cur().accent
@@ -1073,6 +1077,10 @@ pub mod tok {
     }
     pub fn scrim() -> Color {
         cur().scrim
+    }
+    /// 弹窗 / 抽屉遮罩：对齐主线各皮肤的 `--overlay`
+    pub fn overlay() -> Color {
+        cur().overlay
     }
     pub fn track() -> Color {
         cur().track

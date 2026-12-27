@@ -1914,7 +1914,7 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
 
     let mut overlay = row()
         .key("detail-overlay")
-        .fill(tok::scrim().alpha(0.42))
+        .fill(tok::overlay())
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .justify_end()
         .transition(scrim_t)

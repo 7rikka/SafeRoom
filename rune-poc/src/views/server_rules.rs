@@ -513,7 +513,7 @@ pub fn server_detail_drawer(s: &App, k: &Kit) -> Option<El> {
                     .w(0.0)
                     .grow(1.0)
                     .h_full()
-                    .fill(Color::BLACK.alpha(0.3))
+                    .fill(crate::theme::tok::overlay())
                     .on_press(|s: &mut App, _tx: &mut Tx| s.srv_detail_addr = None),
             )
             .child(panel),

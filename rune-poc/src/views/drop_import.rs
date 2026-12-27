@@ -41,7 +41,7 @@ pub fn drop_overlay(s: &App, k: &Kit) -> Option<El> {
     Some(
         col()
             .key("drop-overlay")
-            .fill(tok::scrim().alpha(0.62))
+            .fill(tok::overlay())
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .child(
@@ -338,9 +338,15 @@ pub fn drop_confirm_dialog(s: &App, k: &Kit) -> Option<El> {
                     .color(c.text_faint),
                 ),
         );
+    // 主线 DropImport.vue `.import-overlay`：浅色 rgba(20,24,32,.34) / 深色 rgba(2,4,8,.62)
+    let fill = if crate::theme::tok::dark() {
+        crate::theme::c("#020408").alpha(0.62)
+    } else {
+        crate::theme::c("#141820").alpha(0.34)
+    };
     Some(
         el()
-            .fill(tok::scrim().alpha(0.42))
+            .fill(fill)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .child(panel),

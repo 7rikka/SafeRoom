@@ -1354,7 +1354,7 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
         el()
             .key("qc-overlay")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.42))
+            .fill(crate::theme::tok::overlay())
             .center()
             .child(dialog),
     )

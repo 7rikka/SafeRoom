@@ -11,7 +11,7 @@ use crate::App;
 
 fn scrim(panel: El) -> El {
     el()
-        .fill(crate::theme::tok::scrim().alpha(0.42))
+        .fill(crate::theme::tok::overlay())
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(panel)

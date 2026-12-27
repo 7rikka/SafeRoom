@@ -23,7 +23,7 @@ pub struct SubsDialog {
 
 fn scrim(panel: El) -> El {
     el()
-        .fill(tok::scrim().alpha(0.42))
+        .fill(tok::overlay())
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(panel)
