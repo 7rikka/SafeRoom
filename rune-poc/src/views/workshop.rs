@@ -3276,6 +3276,7 @@ pub fn favorites_dialog(s: &App, k: &Kit) -> El {
         .key("fav-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(crate::theme::tok::overlay())
+        .backdrop_blur(3.0)
         .center()
         .child(panel)
 }

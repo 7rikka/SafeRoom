@@ -24,6 +24,7 @@ pub struct SubsDialog {
 fn scrim(panel: El) -> El {
     el()
         .fill(tok::overlay())
+        .backdrop_blur(2.0) // 主线 SteamSubscriptionsDialog .overlay: blur(2px)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(panel)

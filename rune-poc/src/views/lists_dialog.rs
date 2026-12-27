@@ -13,6 +13,7 @@ use crate::App;
 fn scrim(panel: El) -> El {
     el()
         .fill(crate::theme::tok::overlay())
+        .backdrop_blur(2.0) // 主线 ModListsDialog .overlay: blur(2px)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(panel)

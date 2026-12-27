@@ -42,6 +42,7 @@ pub fn drop_overlay(s: &App, k: &Kit) -> Option<El> {
         col()
             .key("drop-overlay")
             .fill(tok::overlay())
+            .backdrop_blur(3.0) // 主线 DropImport .import-overlay: blur(3px)
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .center()
             .child(

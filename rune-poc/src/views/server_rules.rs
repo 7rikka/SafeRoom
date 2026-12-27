@@ -514,6 +514,7 @@ pub fn server_detail_drawer(s: &App, k: &Kit) -> Option<El> {
                     .grow(1.0)
                     .h_full()
                     .fill(crate::theme::tok::overlay())
+                    .backdrop_blur(2.0) // 主线 ServerBlockDialog .overlay: blur(2px)
                     .on_press(|s: &mut App, _tx: &mut Tx| s.srv_detail_addr = None),
             )
             .child(panel),

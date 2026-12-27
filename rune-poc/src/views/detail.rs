@@ -1915,6 +1915,7 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
     let mut overlay = row()
         .key("detail-overlay")
         .fill(tok::overlay())
+        .backdrop_blur(2.0) // 主线 ModDetailDrawer .overlay: blur(2px)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .justify_end()
         .transition(scrim_t)

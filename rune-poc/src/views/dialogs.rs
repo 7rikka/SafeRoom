@@ -22,6 +22,7 @@ pub fn overlay(s: &App, k: &Kit) -> Option<El> {
 fn scrim(panel: El) -> El {
     el()
         .fill(crate::theme::tok::overlay())
+        .backdrop_blur(3.0) // 主线通用弹窗 .overlay: blur(3px)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .child(panel)

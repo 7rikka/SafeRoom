@@ -1355,6 +1355,7 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             .key("qc-overlay")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(crate::theme::tok::overlay())
+            .backdrop_blur(3.0) // 主线 QcDialog .overlay: blur(3px)
             .center()
             .child(dialog),
     )

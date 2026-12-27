@@ -16,6 +16,7 @@ fn scrim(panel: El, dark: f32) -> El {
         .key("lists-extra-overlay")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(Color::BLACK.alpha(dark))
+        .backdrop_blur(3.0)
         .center()
         .child(panel)
 }
