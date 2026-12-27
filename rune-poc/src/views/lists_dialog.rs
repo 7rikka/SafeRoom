@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rune::{El, ScrollSpec, Shadow, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
-use crate::icons::{LISTS, PLAY, PLUS, TRASH, X};
+use crate::icons::{CHECK, LISTS, PLUS, TRASH, X};
 use crate::theme::{BtnKind, button};
 use crate::App;
 
@@ -418,7 +418,7 @@ pub fn lists_dialog(s: &App, k: &Kit) -> Option<El> {
                     .child(button(
                         k,
                         "应用清单",
-                        Some(&PLAY),
+                        Some(&CHECK),
                         BtnKind::Primary,
                         true,
                         move |s: &mut App, _tx: &mut Tx| s.lists_apply(&a1),

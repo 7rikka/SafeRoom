@@ -2447,7 +2447,7 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         .child(button(
             k,
             "打开工坊页面",
-            Some(&LINK),
+            Some(&EXTERNAL),
             BtnKind::Normal,
             true,
             move |s: &mut App, tx: &mut Tx| {
