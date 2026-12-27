@@ -30,6 +30,7 @@ import VtfInspector from "@/components/VtfInspector.vue";
 import type {
   ServerBlockRule,
   ServerInfo,
+  SmxSource,
   SprayPlan,
   VpkEntryView,
   VpkSummary,
@@ -1025,6 +1026,8 @@ function onPickFile() {
  *   从磁盘路径读字节、自己造 File 再走同一套 addFiles。
  */
 const dragActive = ref(false);
+/// 窗口级拖放收到的 .smx 路径，交给 SmxDecompiler 的 preset 打开
+const smxPreset = ref<SmxSource | null>(null);
 let dragDepth = 0;
 
 function onDragEnter(e: DragEvent) {
@@ -1104,15 +1107,16 @@ async function listenWindowDrop() {
   if (!IS_TAURI) return;
   try {
     unlistenWindowDrop = await getCurrentWebview().onDragDropEvent(async (event) => {
-      const mine = props.active === true && tab.value === "spray";
+      const isSpray = props.active === true && tab.value === "spray";
+      const isSmx = props.active === true && tab.value === "smx";
       const payload = event.payload;
-      if (!mine) {
+      if (!isSpray && !isSmx) {
         if (dragActive.value) dragActive.value = false;
         return;
       }
       if (payload.type === "enter") {
         // 拖的要是 VPK 或文件夹，喷漆收不了，干脆不亮遮罩
-        dragActive.value = imagePathsOf(payload.paths).length > 0;
+        dragActive.value = isSpray && imagePathsOf(payload.paths).length > 0;
         return;
       }
       if (payload.type === "leave") {
@@ -1121,6 +1125,17 @@ async function listenWindowDrop() {
       }
       if (payload.type === "drop") {
         dragActive.value = false;
+        if (isSmx) {
+          // WebView2 开了窗口级拖放后会吞掉 HTML5 drop，且 File.path 不可用；
+          // 这里直接拿 Tauri 给的磁盘路径，交给 SmxDecompiler 的 preset 打开。
+          const smx = payload.paths.find((p) => p.toLowerCase().endsWith(".smx"));
+          if (!smx) {
+            toast.error("SMX 反编译只收 .smx 文件");
+            return;
+          }
+          smxPreset.value = { kind: "file", path: smx };
+          return;
+        }
         const paths = imagePathsOf(payload.paths);
         if (!paths.length) {
           toast.error("喷漆只收图片：PNG / JPG / WebP / GIF / BMP");
@@ -5306,7 +5321,7 @@ function copyXhairAutoexec() {
 
     <!-- ================= SMX 反编译 ================= -->
     <div v-else-if="tab === 'smx'" class="pane pane-smx">
-      <SmxDecompiler />
+      <SmxDecompiler :preset="smxPreset" @consumed="smxPreset = null" />
     </div>
 
     <div v-else class="pane pane-server">
