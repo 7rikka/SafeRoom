@@ -18,6 +18,7 @@ use rune_kit::Kit;
 use serde::Deserialize;
 
 mod accel;
+mod archive;
 mod app_update;
 mod audit;
 mod bbcode;
@@ -1217,6 +1218,10 @@ impl App {
     /// 抽屉里的「校验」：对单个 MOD 读 VPK、算条目 CRC 并给出质检结论（后台线程）
     fn detail_verify(&mut self, idx: usize) {
         let Some(m) = self.mods.get(idx) else { return };
+        if let Some(ext) = m.archive.as_deref() {
+            self.toast_err(crate::archive::warning_of(ext));
+            return;
+        }
         if self.detail_checking.as_deref() == Some(m.key.as_str()) {
             return;
         }
@@ -1794,7 +1799,11 @@ impl App {
         let mut items: Vec<(String, String, u64)> = Vec::new();
         if let Some(files) = override_files.as_ref() {
             for key in files {
-                if let Some(m) = self.mods.iter().find(|m| &m.key == key) {
+                if let Some(m) = self
+                    .mods
+                    .iter()
+                    .find(|m| &m.key == key && m.archive.is_none())
+                {
                     items.push((
                         m.key.clone(),
                         m.custom_title.clone().unwrap_or_else(|| m.title.clone()),
@@ -1803,7 +1812,7 @@ impl App {
                 }
             }
         } else if self.picked.is_empty() {
-            for m in self.mods.iter().filter(|m| !m.archived) {
+            for m in self.mods.iter().filter(|m| !m.archived && m.archive.is_none()) {
                 items.push((
                     m.key.clone(),
                     m.custom_title.clone().unwrap_or_else(|| m.title.clone()),
@@ -1812,6 +1821,9 @@ impl App {
             }
         } else {
             for i in self.picked_indices() {
+                if self.mods[i].archive.is_some() {
+                    continue;
+                }
                 let m = &self.mods[i];
                 items.push((
                     m.key.clone(),
@@ -5800,9 +5812,18 @@ impl App {
 
     /// 单个 MOD 启停：更新内存并写回库内 state.json
     fn set_mod_enabled(&mut self, idx: usize, on: bool) {
+        if on {
+            if let Some(ext) = self.mods.get(idx).and_then(|m| m.archive.as_deref()) {
+                self.toast_err(crate::archive::warning_of(ext));
+                return;
+            }
+        }
         let Some(m) = self.mods.get_mut(idx) else {
             return;
         };
+        if m.archive.is_some() {
+            return;
+        }
         if m.enabled == on {
             return;
         }
@@ -5859,6 +5880,9 @@ impl App {
     fn set_all_enabled(&mut self, on: bool) {
         let mut updates: Vec<(String, bool)> = Vec::new();
         for m in self.mods.iter_mut() {
+            if m.archive.is_some() {
+                continue;
+            }
             if m.enabled != on {
                 m.enabled = on;
                 updates.push((m.key.clone(), on));
@@ -6274,25 +6298,39 @@ impl App {
             }
         };
         let is_on = self.mods[idx].enabled;
+        // 压缩包仅存档展示：启停 / 校验 / 质检 / 合集 / 清单都不可用，避免误推送
+        let archive_ext = targets
+            .iter()
+            .find_map(|&i| self.mods[i].archive.as_deref());
+        let blocked = archive_ext.is_some();
         let group_sub = self.group_submenu(&files);
         let list_sub = self.list_submenu(&files, self.covering_group(&files));
+        let mut toggle_item = mi(
+            if is_on { "禁用" } else { "启用" },
+            Some(&crate::icons::CHECK),
+            MenuAct::Toggle(idx),
+        );
+        toggle_item.disabled = n != 1 || blocked;
+        if let Some(ext) = archive_ext {
+            toggle_item.hint = crate::archive::warning_of(ext);
+        }
         let items = vec![
             MenuItem {
                 disabled: n != 1,
                 ..mi("查看详情", Some(&crate::icons::INFO), MenuAct::OpenDetail(idx))
             },
+            toggle_item,
             MenuItem {
-                disabled: n != 1,
-                ..mi(
-                    if is_on { "禁用" } else { "启用" },
-                    Some(&crate::icons::CHECK),
-                    MenuAct::Toggle(idx),
-                )
+                disabled: blocked,
+                ..mi(with_count("校验"), Some(&crate::icons::SHIELD), MenuAct::Verify)
             },
-            mi(with_count("校验"), Some(&crate::icons::SHIELD), MenuAct::Verify),
-            mi(with_count("质检"), Some(&crate::icons::SHIELD), MenuAct::Qc),
+            MenuItem {
+                disabled: blocked,
+                ..mi(with_count("质检"), Some(&crate::icons::SHIELD), MenuAct::Qc)
+            },
             mi_div(),
             MenuItem {
+                disabled: blocked,
                 sub: group_sub,
                 ..mi(
                     with_count("加入合集"),
@@ -6301,6 +6339,7 @@ impl App {
                 )
             },
             MenuItem {
+                disabled: blocked,
                 sub: list_sub,
                 ..mi(
                     with_count("添加到清单"),
@@ -6476,6 +6515,7 @@ impl App {
                         deps: Vec::new(),
                         file_url: None,
                         preview_url: None,
+                        archive: None,
                         valid: true,
                         qc_invalid: false,
                         versions: 1,
@@ -6762,6 +6802,10 @@ impl App {
     /// 打开重命名 MOD 输入框（对应原版详情抽屉里点标题改名）
     fn open_rename_mod(&mut self, idx: usize) {
         let Some(m) = self.mods.get(idx) else { return };
+        if let Some(ext) = m.archive.as_deref() {
+            self.toast_err(crate::archive::warning_of(ext));
+            return;
+        }
         let cur = m
             .custom_title
             .clone()

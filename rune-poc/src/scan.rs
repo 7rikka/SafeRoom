@@ -23,6 +23,23 @@ struct Candidate {
     abs: PathBuf,
     size: u64,
     mtime: u64,
+    /// 按魔数认出的压缩包格式；VPK 为 None
+    archive: Option<crate::archive::ArchiveKind>,
+}
+
+/// 扫描候选判断：VPK 或魔数确认为压缩包才收进 MOD 列表。
+fn candidate_kind(path: &Path, name: &str) -> Option<Option<crate::archive::ArchiveKind>> {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".vpk") {
+        return Some(crate::archive::sniff(path));
+    }
+    if crate::archive::ArchiveKind::EXTS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+    {
+        return crate::archive::sniff(path).map(Some);
+    }
+    None
 }
 
 fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
@@ -45,15 +62,19 @@ fn scan_candidates(root: &Path) -> Vec<Candidate> {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".vpk") {
+            if name.starts_with('.') {
                 continue;
             }
+            let Some(archive) = candidate_kind(&path, &name) else {
+                continue;
+            };
             let Ok(meta) = entry.metadata() else { continue };
             out.push(Candidate {
                 rel: name,
                 abs: path,
                 size: meta.len(),
                 mtime: mtime_ms(&meta),
+                archive,
             });
         } else if ft.is_dir() {
             let Some(dir_name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -73,15 +94,19 @@ fn scan_candidates(root: &Path) -> Vec<Candidate> {
                 let Some(name) = file.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".vpk") {
+                if name.starts_with('.') {
                     continue;
                 }
+                let Some(archive) = candidate_kind(&file.path(), &name) else {
+                    continue;
+                };
                 let Ok(meta) = file.metadata() else { continue };
                 out.push(Candidate {
                     rel: format!("{dir_name}/{name}"),
                     abs: file.path(),
                     size: meta.len(),
                     mtime: mtime_ms(&meta),
+                    archive,
                 });
             }
         }
@@ -268,10 +293,11 @@ fn build_entry(c: &Candidate, root: &Path, enabled: bool, warnings: &mut Vec<Str
     let mut version: Option<String> = None;
     let mut description: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
-    let mut content_tags: Vec<String> = Vec::new();
+    let content_tags: Vec<String> = Vec::new();
     let mut valid = true;
     let mut parse_error: Option<String> = None;
 
+    if c.archive.is_none() {
     match crate::vpk::parse(&c.abs) {
         Ok(vpk) => {
             if let Some(e) = addoninfo_entry(&vpk) {
@@ -305,6 +331,7 @@ fn build_entry(c: &Candidate, root: &Path, enabled: bool, warnings: &mut Vec<Str
             parse_error = Some(err.clone());
             warnings.push(format!("{}：{err}", c.rel));
         }
+    }
     }
 
     // meta.json（工坊下载时写入）：补工坊标题 / 作者 / 工坊 id / 封面名
@@ -390,7 +417,8 @@ fn build_entry(c: &Candidate, root: &Path, enabled: bool, warnings: &mut Vec<Str
         "tags": tags,
         "contentTags": content_tags,
         "description": description,
-        "enabled": enabled,
+        "enabled": if c.archive.is_some() { false } else { enabled },
+        "archive": c.archive.map(|k| k.ext()),
         "sizeBytes": c.size,
         "modifiedAt": c.mtime,
         "hasImage": has_image,
@@ -474,10 +502,11 @@ pub fn scan(root: &Path) -> Result<ScanOutcome, String> {
             let same_size = rec.get("size").and_then(|v| v.as_u64()) == Some(c.size);
             let same_mtime = rec.get("mtime").and_then(|v| v.as_u64()) == Some(c.mtime);
             let has_entry = rec.get("entry").map(|e| e.is_object()).unwrap_or(false);
+            let is_archive = rec["entry"]["archive"].as_str().is_some();
             if same_size && same_mtime && has_entry {
                 let mut rec = rec.clone();
                 let prev = rec["entry"]["enabled"].as_bool().unwrap_or(false);
-                let en = state_enabled.unwrap_or(prev);
+                let en = !is_archive && state_enabled.unwrap_or(prev);
                 rec["entry"]["enabled"] = json!(en);
                 if en {
                     enabled_count += 1;
@@ -487,7 +516,7 @@ pub fn scan(root: &Path) -> Result<ScanOutcome, String> {
                 continue;
             }
         }
-        let en = state_enabled.unwrap_or(false);
+        let en = c.archive.is_none() && state_enabled.unwrap_or(false);
         if en {
             enabled_count += 1;
         }

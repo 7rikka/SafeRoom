@@ -1565,7 +1565,7 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
 
     // ---- 标题行 ----
     let t_copy = m.title.clone();
-    let mut title_row = row()
+    let title_row = row()
         .w_full()
         .gap(7.0)
         .items_start()
@@ -1583,42 +1583,44 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
                     s.toast_info("已复制标题");
                 }),
         )
-        .child(
-            row()
-                .size(24.0, 24.0)
-                .mt(3.0)
-                .center()
-                .radius(6.0)
-                .border(1.0, tok::border())
-                .fill(tok::panel2())
-                .hover_fill(tok::accent_soft())
-                .cursor(rune::Cursor::Pointer)
-                .label("重命名")
-                .on_press(move |s: &mut App, _tx: &mut Tx| s.open_rename_mod(idx))
-                .child(icon(&PENCIL, 13.0).color(tok::text3())),
-        );
-    let checking_this = s.detail_checking.as_deref() == Some(m.key.as_str());
-    title_row = title_row.child(
-        row()
-            .h(24.0)
-            .mt(3.0)
-            .px(7.0)
-            .gap(4.0)
-            .center_y()
-            .radius(6.0)
-            .border(1.0, tok::border())
-            .fill(tok::panel2())
-            .hover_fill(tok::accent_soft())
-            .cursor(rune::Cursor::Pointer)
-            .label("校验")
-            .on_press(move |s: &mut App, _tx: &mut Tx| s.detail_verify(idx))
-            .child(icon(&REFRESH, 12.0).color(tok::text2()))
-            .child(
-                text(if checking_this { "校验中" } else { "校验" }.to_owned())
-                    .font(TextStyle::new(12.0, 400.0))
-                    .color(tok::text2()),
-            ),
-    );
+        .children(if m.archive.is_none() {
+            let checking_this = s.detail_checking.as_deref() == Some(m.key.as_str());
+            vec![
+                row()
+                    .size(24.0, 24.0)
+                    .mt(3.0)
+                    .center()
+                    .radius(6.0)
+                    .border(1.0, tok::border())
+                    .fill(tok::panel2())
+                    .hover_fill(tok::accent_soft())
+                    .cursor(rune::Cursor::Pointer)
+                    .label("重命名")
+                    .on_press(move |s: &mut App, _tx: &mut Tx| s.open_rename_mod(idx))
+                    .child(icon(&PENCIL, 13.0).color(tok::text3())),
+                row()
+                    .h(24.0)
+                    .mt(3.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(6.0)
+                    .border(1.0, tok::border())
+                    .fill(tok::panel2())
+                    .hover_fill(tok::accent_soft())
+                    .cursor(rune::Cursor::Pointer)
+                    .label("校验")
+                    .on_press(move |s: &mut App, _tx: &mut Tx| s.detail_verify(idx))
+                    .child(icon(&REFRESH, 12.0).color(tok::text2()))
+                    .child(
+                        text(if checking_this { "校验中" } else { "校验" }.to_owned())
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(tok::text2()),
+                    ),
+            ]
+        } else {
+            Vec::new()
+        });
 
     let mut content = col().w_full().px(18.0).pb(22.0).pt(16.0);
     content = content.child(title_row);
@@ -1636,7 +1638,13 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
 
     // ---- 徽章 ----
     let mut chips: Vec<El> = Vec::new();
-    chips.push(state_chip(m.enabled));
+    chips.push(state_chip(if m.archive.is_some() { false } else { m.enabled }));
+    if let Some(ext) = m.archive.as_deref() {
+        chips.push(
+            icon_chip(&ALERT, &format!("{} 压缩包 · 仅存档", ext.to_ascii_uppercase()), "danger")
+                .label(crate::archive::warning_of(ext)),
+        );
+    }
     let wid = m.workshop_id.trim().to_owned();
     if m.is_workshop || !wid.is_empty() {
         if !wid.is_empty() {
@@ -1716,10 +1724,47 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         }
     }
     chips.push(chip_text(&format!("加载顺序 #{}", idx + 1), ""));
-    if !m.valid {
+    if !m.valid && m.archive.is_none() {
         chips.push(icon_chip(&ALERT, "文件异常", "danger"));
     }
     content = content.child(row().w_full().gap(6.0).flex_wrap().mt(10.0).children(chips));
+
+    // 压缩包安全警告：不支持推送到游戏，且提醒不要运行包里可执行文件
+    if let Some(ext) = m.archive.as_deref() {
+        content = content.child(
+            row()
+                .w_full()
+                .mt(12.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(9.0)
+                .items_start()
+                .radius(9.0)
+                .fill(tok::danger_soft())
+                .border(1.0, tok::danger_line())
+                .child(icon(&ALERT, 15.0).color(tok::danger_text()))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text(format!(
+                                "{} 压缩包 · 不支持推送到游戏",
+                                ext.to_ascii_uppercase()
+                            ))
+                            .font(TextStyle::new(12.5, 650.0))
+                            .color(tok::danger_text()),
+                        )
+                        .child(
+                            text(crate::archive::warning_of(ext))
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(tok::danger_text())
+                                .wrap(),
+                        ),
+                ),
+        );
+    }
 
     // ---- 键值卡（紧贴 chips，主线 `.kv` margin-top 16） ----
     content = content.child(kv_block(s, m, k).mt(16.0));

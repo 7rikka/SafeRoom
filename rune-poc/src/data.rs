@@ -37,6 +37,8 @@ struct ModEntry {
     required_items: Vec<DepRef>,
     file_url: Option<String>,
     preview_url: Option<String>,
+    /// 压缩包格式（`zip` / `7z` / `rar` …）；VPK 为 None
+    archive: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -131,6 +133,8 @@ pub struct ModItem {
     /// 工坊内容直链 / 预览图地址
     pub file_url: Option<String>,
     pub preview_url: Option<String>,
+    /// 非 VPK 但确认为压缩包时的格式（`zip` / `7z` …）：仅存档展示，不支持推送
+    pub archive: Option<String>,
 }
 
 /// `foo_v1.vpk` / `foo_v2.vpk` 这类更新时留档的旧版本
@@ -608,8 +612,10 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
                 .to_owned();
             (fallback, "addoninfo.txt", Vec::new())
         };
-        // 库内 state.json 是启停的权威记录；没记过的条目退回扫描时的值
-        let is_enabled = state.enabled.get(&key).copied().unwrap_or(e.enabled);
+        // 库内 state.json 是启停的权威记录；没记过的条目退回扫描时的值。
+        // 压缩包永远不能被启用/推送到游戏，即使旧 state.json 里留过记录。
+        let is_enabled = e.archive.is_none()
+            && state.enabled.get(&key).copied().unwrap_or(e.enabled);
         if is_enabled {
             enabled.insert(key.clone());
         }
@@ -651,6 +657,7 @@ pub fn load_data(lib_root: &Path) -> (Vec<ModItem>, HashSet<String>) {
                 .collect(),
             file_url: non_empty(e.file_url.as_deref()).map(str::to_owned),
             preview_url: non_empty(e.preview_url.as_deref()).map(str::to_owned),
+            archive: e.archive,
         });
     }
     (mods, enabled)

@@ -47,6 +47,17 @@ fn border_c() -> Color {
     crate::theme::tok::border()
 }
 
+/// 压缩包徽章 + 安全警告（悬浮/无障碍标签里也有完整提示）
+fn archive_tag(ext: &str) -> El {
+    mini_tag(
+        &format!("{} 压缩包", ext.to_ascii_uppercase()),
+        crate::theme::tok::danger_text(),
+        crate::theme::tok::danger().alpha(0.12),
+        crate::theme::tok::danger().alpha(0.35),
+    )
+    .label(crate::archive::warning_of(ext))
+}
+
 /// 原版 `.mini` 小徽章（自定义 / 多版本 / 合集 / 无法解析 / 创意工坊 / 本地导入）
 fn mini_tag(label: &str, fg: Color, bg: Color, border: Color) -> El {
     row()
@@ -1011,6 +1022,7 @@ fn card(s: &App, idx: usize, compact: bool) -> El {
                 .color(c.text_base)
                 .truncate(),
         )
+        .children(m.archive.as_deref().map(archive_tag))
         .child(text(author).font(k.ty.caption()).color(c.text_muted).truncate())
         .children(if compact {
             None
@@ -1028,9 +1040,19 @@ fn card(s: &App, idx: usize, compact: bool) -> El {
                 .center_y()
                 .justify_between()
                 .child(text(fmt_size(m.size)).font(k.ty.mono).color(c.text_faint))
-                .child(toggle_switch(m.enabled, move |s: &mut App, _tx: &mut Tx| {
-                    s.toggle(idx)
-                })),
+                .child(if let Some(ext) = m.archive.as_deref() {
+                    mini_tag(
+                        "仅存档",
+                        crate::theme::tok::danger_text(),
+                        crate::theme::tok::danger_soft(),
+                        crate::theme::tok::danger_line(),
+                    )
+                    .label(crate::archive::warning_of(ext))
+                } else {
+                    toggle_switch(m.enabled, move |s: &mut App, _tx: &mut Tx| {
+                        s.toggle(idx)
+                    })
+                }),
         );
     let mut card_el = col()
         .key(format!("card-{}", m.key))
@@ -1128,7 +1150,10 @@ fn list_row(s: &App, idx: usize) -> El {
     if in_group {
         badges.push(mini_tag("合集", accent(), accent().alpha(0.08), accent().alpha(0.3)));
     }
-    if !m.valid {
+    if let Some(ext) = m.archive.as_deref() {
+        badges.push(archive_tag(ext));
+    }
+    if !m.valid && m.archive.is_none() {
         badges.push(mini_tag(
             "无法解析",
             accent_text_c(),
@@ -1224,7 +1249,7 @@ fn list_row(s: &App, idx: usize) -> El {
                 s.selected = Some(idx);
             }
         });
-    if !m.valid {
+    if !m.valid && m.archive.is_none() {
         row_el = row_el.box_shadow(rune::Shadow {
             x: 3.0,
             y: 0.0,
@@ -1274,19 +1299,36 @@ fn list_row(s: &App, idx: usize) -> El {
                 .gap(7.0)
                 .center_y()
                 .child(
-                    text(if m.enabled { "已启用" } else { "已禁用" }.to_owned())
-                        .font(TextStyle::new(10.5, 400.0))
-                        .color(if m.enabled {
-                            crate::theme::tok::ok_text()
+                    text(
+                        if m.archive.is_some() {
+                            "仅存档"
+                        } else if m.enabled {
+                            "已启用"
                         } else {
-                            faint_c()
-                        }),
+                            "已禁用"
+                        }
+                        .to_owned(),
+                    )
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(if m.enabled {
+                        crate::theme::tok::ok_text()
+                    } else {
+                        faint_c()
+                    }),
                 )
-                .child(
+                .child(if let Some(ext) = m.archive.as_deref() {
+                    mini_tag(
+                        "不可推送",
+                        crate::theme::tok::danger_text(),
+                        crate::theme::tok::danger_soft(),
+                        crate::theme::tok::danger_line(),
+                    )
+                    .label(crate::archive::warning_of(ext))
+                } else {
                     toggle_switch(m.enabled, move |s: &mut App, _tx: &mut Tx| {
                         s.toggle(idx)
-                    }),
-                ),
+                    })
+                }),
         )
         .child(if s.order_editing {
             row()

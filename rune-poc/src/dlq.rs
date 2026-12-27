@@ -795,8 +795,8 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
     item.file_url = direct.clone();
 
     let dest_dir = Path::new(&library_path).join(&workshop_id);
-    let dest = dest_dir.join(format!("{}.vpk", workshop_id));
-    let tmp = dest.with_extension("vpk.part");
+    // 最终扩展名等文件下完按魔数定：工坊 filename 写 .vpk 但内容可能是 zip
+    let tmp = dest_dir.join(format!("{}.vpk.part", workshop_id));
     if let Err(e) = std::fs::create_dir_all(&dest_dir) {
         finish(
             shared,
@@ -843,7 +843,31 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
         return;
     }
 
-    // 写入库目录：改名 + 封面 + meta.json
+    // 写入库目录：按文件头魔数决定落盘扩展名，再改名 + 封面 + meta.json
+    let detected = crate::archive::sniff(&tmp);
+    let head = std::fs::File::open(&tmp)
+        .and_then(|mut f| {
+            use std::io::Read;
+            let mut m = [0u8; 4];
+            f.read_exact(&mut m).map(|_| m)
+        })
+        .unwrap_or([0; 4]);
+    if detected.is_none() && head != [0x34, 0x12, 0xAA, 0x55] {
+        let _ = std::fs::remove_file(&tmp);
+        finish(
+            shared,
+            key,
+            Status::Failed,
+            Some(format!(
+                "物品 {workshop_id} 下载到的既不是 VPK 也不是已知压缩包（可能是错误页或被网络中断），已删除。"
+            )),
+            Vec::new(),
+        );
+        return;
+    }
+    let final_ext = detected.map(|k| k.ext()).unwrap_or("vpk");
+    let dest = dest_dir.join(format!("{workshop_id}.{final_ext}"));
+    let rel_file = format!("{workshop_id}/{workshop_id}.{final_ext}");
     with_entry(shared, key, |e| {
         e.task.status = Status::Copying;
         e.task.bytes_done = done_bytes;
@@ -890,7 +914,7 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
         "cover": if cover_name.is_empty() { Value::Null } else { Value::String(cover_name.clone()) },
         "addedAt": now_ms(),
         "sourceUrl": format!("https://steamcommunity.com/sharedfiles/filedetails/?id={}", workshop_id),
-        "filename": format!("{}/{}", workshop_id, format!("{}.vpk", workshop_id)),
+        "filename": rel_file,
         "fileSize": done_bytes,
         "fileUrl": item.file_url,
         "previewUrl": item.preview_url,
@@ -903,13 +927,13 @@ fn run_task(shared: &Arc<Shared>, key: &str) {
         e.task.bytes_done = done_bytes;
         e.task.bytes_total = done_bytes;
     });
-    finish(
-        shared,
-        key,
-        Status::Done,
-        None,
-        vec![format!("{}/{}", workshop_id, format!("{}.vpk", workshop_id))],
-    );
+    finish(shared, key, Status::Done, None, vec![rel_file]);
+    if let Some(kind) = detected {
+        // 压缩包仅存档展示，下载完成时就把安全警告推给界面
+        with_entry(shared, key, |e| {
+            e.task.message = kind.warning();
+        });
+    }
 }
 
 /// 流式下载的结果：`done` 是已落盘字节，`paused` 表示是收到暂停请求提前收手的
