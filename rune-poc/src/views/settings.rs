@@ -5910,8 +5910,20 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
             let at_bottom = pos.max[1] > 1.0 && pos.offset[1] + pos.viewport[1] >= pos.max[1] - 24.0;
             let n = s.set_sec_ys.len();
 
-            // 目录点击后的粘性高亮：滚动在飞时只认点的那块；落地后只要它还在屏幕里也继续亮它；
-            // 用户自己再滚开（或它滚出屏幕）就把记号清掉，交回位置判定。
+            // 用户自己滚了（滚轮 / 触控 / 惯性 / 滚动条 / 翻页键）：立刻放开目录点击的粘性高亮，
+            // 交回位置判定（与主线 view.addEventListener("wheel"|"touchstart"|"keydown", dropJump) 一致）。
+            // 不能只靠「离跳转落点多远」判断：滚轮一格常常直接跨过落点，landed 再也不成立，
+            // 粘性就会永久卡在点击的那一项上，滚到其他分区也不换高亮。
+            if matches!(
+                pos.source,
+                rune::ScrollSource::Direct
+                    | rune::ScrollSource::Momentum
+                    | rune::ScrollSource::EdgeReturn
+            ) {
+                s.set_jump = None;
+            }
+            // 目录点击后的粘性高亮：程序跳转还在飞、或落地后目标仍在屏幕里时继续亮它，
+            // 压住两列/文末位置判定的死角；目标滚出屏幕后也交回位置判定。
             if let Some(j) = s.set_jump {
                 if j >= n {
                     s.set_jump = None;
@@ -5919,22 +5931,16 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
                     let cur_off = pos.offset[1];
                     let target = s.set_jump_off;
                     let landed = (cur_off - target).abs() <= 16.0 || at_bottom;
-                    if landed && (target - cur_off).abs() > 0.5 {
-                        s.set_jump_off = cur_off;
-                    }
                     let top = s.set_sec_ys[j];
                     let h = s.set_sec_hs[j];
                     let visible = h > 0.0 && top + h > line && top < box_bottom;
-                    let drifted =
-                        landed && !at_bottom && (cur_off - s.set_jump_off).abs() > 56.0;
-                    if (landed && !visible) || drifted {
-                        s.set_jump = None;
-                    } else {
+                    if visible || !landed {
                         if s.set_sec != j {
                             s.set_sec = j;
                         }
                         return;
                     }
+                    s.set_jump = None;
                 }
             }
 
