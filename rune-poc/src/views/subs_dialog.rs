@@ -363,8 +363,8 @@ pub fn subs_dialog(s: &App, k: &Kit) -> Option<El> {
         .child(
             el()
                 .w_full()
-                .grow(1.0)
                 .min_h(0.0)
+                .max_h(470.0)
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(body),
         )
