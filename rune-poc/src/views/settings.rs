@@ -2827,7 +2827,7 @@ fn sec_verify(s: &App, k: &Kit) -> El {
                         .color(t.text3),
                 )
                 .child(
-                    row().w(0.0).grow(1.0).min_w(0.0).child(rich_line(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(rich_line(
                         k,
                         &format!("**{title}** — {detail}"),
                         12.0,
@@ -5097,7 +5097,7 @@ fn sec_args(s: &App, k: &Kit) -> El {
                 );
             }
             r = r.child(
-                row().w(0.0).grow(1.0).min_w(0.0).child(rich_line(
+                col().w(0.0).grow(1.0).min_w(0.0).child(rich_line(
                     k,
                     &desc,
                     11.5,
