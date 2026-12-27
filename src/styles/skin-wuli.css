@@ -372,36 +372,25 @@
    ========================================================================== */
 
 /*
- * 主内容区四边的留白统一 12px：导航搬进标题栏之后没有侧栏占位了，
- * 内容区左缘也留出和右 / 下一样的边距，卡片不会贴着窗口边。
- * 各页自己的 `.view`（或 `.view-inner`）留白原本是 26~30px，
- * 在那之上再叠 12px 会变成两道留白，所以雾璃下统一接管：
- * 卡片左缘离窗口 24px（12 边距 + 24 内边距），和下载页一样宽。
+ * 主内容区四边的留白统一 25px，以右侧边距为准：导航搬进标题栏之后没有侧栏占位，
+ * 上 / 下 / 左 / 右都留 25px，不再额外叠 `.view` 的 22~30px 内边距。
+ * 各页自己的 `.view`（或 `.view-inner`、下载页的 `.head`）留白在雾璃下统一收掉，
+ * 卡片四边离窗口都是 25px。
  */
 [data-skin="wuli"] #app .main {
-  margin-left: 12px;
-  margin-right: 12px;
-  margin-bottom: 12px;
-  height: calc(100% - 12px);
+  margin: 25px;
+  height: calc(100% - 50px);
 }
 
 /* 滚动条槽常驻会让卡片又往左缩 10px，留白就对不齐了 */
 [data-skin="wuli"] #app .main .view {
   scrollbar-gutter: auto;
+  padding: 0;
 }
 
-[data-skin="wuli"] #app .main .view {
-  /* 卡片左缘离窗口 24px（12 边距 + 24 内边距），和下载页一致 */
-  padding-left: 24px;
-  padding-right: 0;
-  padding-bottom: 0;
-}
-
-/* 设置页的 .view 已经给了 24px，内层容器不再叠第二道 */
+/* 设置页的 .view-inner 同样不再叠第二道留白 */
 [data-skin="wuli"] #app .main .view-inner {
-  padding-left: 0;
-  padding-right: 0;
-  padding-bottom: 0;
+  padding: 0;
 }
 
 /* 最后一张卡片自带的下外边距也要收掉，否则底边还是多一截 */
@@ -409,16 +398,14 @@
   margin-bottom: 0;
 }
 
-/* 下载页把左右留白写在子块上（为了滚动条贴窗口），这里统一收到 .view 上，
-   子块不再叠第二道，左边距和别的页一样是 24px */
+/* 下载页把左右留白写在子块上（为了滚动条贴窗口），这里统一收到 .main 上，
+   子块不再叠第二道，四边都与右侧 25px 对齐 */
 [data-skin="wuli"] #app .main .view > .head {
-  padding-left: 0;
-  padding-right: 0;
-  padding-bottom: 0;
+  padding: 0;
 }
 
 /*
- * 下载页的卡片离窗口左边只有 24px、离滚动条槽不到 10px，而雾璃默认的 --shadow-card
+ * 下载页的卡片离窗口左边只有 25px、离滚动条槽不到 10px，而雾璃默认的 --shadow-card
  * 是 `0 18px 44px`，横向要铺开四十多像素：放在这里会被 .view / .task-scroll 的
  * 滚动口裁掉，卡片左边就积出一条发灰的硬边竖带，颜色和周围背景对不上。
  * 这里给汇总卡和列表项换一档收窄的投影，让它在滚动口留白里自然衰减到看不见；
@@ -510,7 +497,11 @@
   border-top: none;
   border-radius: 0 0 18px 18px;
   background: var(--glass-panel-strong);
-  box-shadow: var(--shadow-card);
+  /* 列表卡一直铺到主内容区下沿，只剩 25px 留白；--shadow-card 的
+     0 18px 44px 紫色大投影会穿透这段留白，在窗口左下/右下积成两块紫斑。
+     换一档收窄的投影，让它在 25px 内自然衰减掉。 */
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent-deep) 9%, transparent),
+    0 1px 3px rgba(24, 20, 34, 0.04);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.2);
   backdrop-filter: blur(var(--glass-blur)) saturate(1.2);
 }
@@ -668,6 +659,15 @@
 
 [data-skin="wuli"] body .ctx .ctx-item {
   border-radius: 8px;
+}
+
+/* 好友服务器悬浮窗：浮在别的卡片之上，沿用 --panel(0.72) 会透出底下文字，
+   提到抽屉同档不透明度并补一层背景模糊，保证浮层内容清楚 */
+[data-skin="wuli"] body .sp-pop {
+  border-color: var(--glass-edge);
+  background: var(--drawer-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  backdrop-filter: blur(20px) saturate(1.25);
 }
 
 /* 按钮与输入：白玻璃 + 主色聚焦环 */
