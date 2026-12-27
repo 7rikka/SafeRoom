@@ -355,6 +355,23 @@ fn steamid_pane(s: &App, k: &Kit) -> El {
 // 自定义准星
 // ---------------------------------------------------------------------------
 
+/// 对齐主线 `copyXhair()`：复制完成后给成功/失败提示，避免点了没反应
+fn xh_copy_handler(
+    text: String,
+    what: &'static str,
+) -> impl Fn(&mut App, &mut Tx) + 'static {
+    move |_s: &mut App, tx: &mut Tx| {
+        let text = text.clone();
+        tx.copy_then(text, move |s: &mut App, res, _tx| {
+            if res.is_ok() {
+                s.toast(format!("{what}已复制，去控制台粘贴就行"));
+            } else {
+                s.toast_err("复制失败，手动选中下面的代码复制吧");
+            }
+        });
+    }
+}
+
 fn xh_card(k: &Kit, head: El) -> El {
     let c = &k.c;
     col()
@@ -747,7 +764,7 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
             Some(&COPY),
             BtnKind::Primary,
             true,
-            move |_s: &mut App, tx: &mut Tx| tx.copy(code_console.clone()),
+            xh_copy_handler(code_console.clone(), "控制台代码"),
         ));
 
     let code_box = |txt: String| -> El {
@@ -792,7 +809,7 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
                     Some(&COPY),
                     BtnKind::Ghost,
                     true,
-                    move |_s: &mut App, tx: &mut Tx| tx.copy(code_autoexec.clone()),
+                    xh_copy_handler(code_autoexec.clone(), "autoexec.cfg 片段"),
                 )),
         )
         .child(
