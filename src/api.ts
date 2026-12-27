@@ -502,10 +502,11 @@ function call<T>(
   command: string,
   args: Record<string, unknown> | undefined,
   fallback: () => Promise<T>,
+  timeoutMs?: number,
 ): Promise<T> {
   if (!IS_TAURI) return fallback();
   const started = performance.now();
-  return invoke<T>(command, args).then(
+  const task = invoke<T>(command, args).then(
     (result) => {
       trace("cmd", command, performance.now() - started, traceDetail(args, command, result));
       return result;
@@ -520,6 +521,18 @@ function call<T>(
       throw err;
     },
   );
+  // 个别同步命令会跑在 Win32 的模态拖动循环里；主线程被占住时 invoke 永远不返回，
+  // 界面按钮就会一直转圈。只给明确传了超时的命令加看门狗，避免无限 loading。
+  if (timeoutMs == null) return task;
+  let timer: number | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = window.setTimeout(() => {
+      reject(new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒无响应），请重试；持续如此请重启应用`));
+    }, timeoutMs);
+  });
+  return Promise.race([task, timeout]).finally(() => {
+    if (timer != null) window.clearTimeout(timer);
+  });
 }
 
 /** 统一把后端错误转成可展示的字符串 */
@@ -753,7 +766,12 @@ export const api = {
 
   /** 首页 Steam 卡片：本机登录状态 + 正在玩 L4D2 的好友 */
   steamPresence: () =>
-    call<SteamPresence>("steam_presence", undefined, () => mockApi.steamPresence()),
+    call<SteamPresence>(
+      "steam_presence",
+      undefined,
+      () => mockApi.steamPresence(),
+      25_000,
+    ),
 
   /** 当前账号在 L4D2 下订阅的工坊 MOD 列表（仅自带 Key 模式可用） */
   steamSubscriptions: () =>
