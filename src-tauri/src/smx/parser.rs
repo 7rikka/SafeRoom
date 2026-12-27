@@ -878,7 +878,7 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
     if let Some((_, _, rows)) = sec.get(".dbg.globals").and_then(|&(o, s)| rtti_rows(&image, (o, s))) {
         for r in rows {
             if r.len() < 21 { continue; }
-            globals.push(SmxVar {
+            let v = SmxVar {
                 address: i32_at(r, 0).unwrap_or(0),
                 vclass: u8_at(r, 4).unwrap_or(0),
                 vclass_label: vclass_label(u8_at(r, 4).unwrap_or(0)),
@@ -886,7 +886,13 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
                 type_id: u32_at(r, 17).unwrap_or(0),
                 start_pc: u32_at(r, 9).unwrap_or(0) / 4,
                 end_pc: u32_at(r, 13).unwrap_or(0) / 4,
-            });
+            };
+            // 函数符号的地址是代码字节地址而非 .data 偏移；留在这里会让
+            // `known_global_name` 把同地址的字符串常量误替换成函数名
+            // （如 `strcmp(gamedir, OnPluginStart, 1)` 而非 `"cstrike"`），
+            // 也会把全局字符串表的区间切碎。
+            if is_func_symbol(&v) { continue; }
+            globals.push(v);
         }
     }
     // 旧版 .dbg.symbols：`<addr i32, tagid i16, codestart u32, codeend u32, ident u8, vclass u8, dimcount u16, name u32>` + 维度
@@ -915,7 +921,7 @@ fn parse_only(bytes: &[u8], path: &str) -> Result<(SmxImage, SmxAnalysis), Strin
                 end_pc: codeend as u32,
             };
             if vclass == 0 || vclass == 2 {
-                globals.push(v);
+                if !is_func_symbol(&v) { globals.push(v); }
             } else {
                 legacy_locals.push((codestart as usize, v));
             }
@@ -1759,6 +1765,14 @@ fn plugin_dependency_declarations(image: &SmxImage) -> String {
     format!("// ---- 插件依赖（.data 中的 SharedPlugin 结构） ----\n{out}\n")
 }
 
+/// `.dbg.globals` 里混入了函数符号：其 `address` 是代码字节地址（= `start_pc * 4`），
+/// `type_id` 为函数 tag 9，并非 `.data` 段偏移。若当成全局变量，会让
+/// `known_global_name` 把同地址的字符串常量误替换成函数名（如 `"cstrike"` 变成
+/// `OnPluginStart`），并干扰全局字符串表的区间划分。
+fn is_func_symbol(g: &SmxVar) -> bool {
+    g.type_id == 9 && g.start_pc > 0 && g.address as u32 == g.start_pc * 4
+}
+
 /// 还原 .data 段里全局字符串表的初始化式，产出 `static const char NAME[] = {...};` 文本。
 pub fn global_declarations(image: &SmxImage) -> String {
     if image.data.is_empty() || image.globals.is_empty() {
@@ -1767,7 +1781,7 @@ pub fn global_declarations(image: &SmxImage) -> String {
     let mut globs: Vec<(i32, String, u32)> = image
         .globals
         .iter()
-        .filter(|g| g.address >= 16 && !g.name.is_empty())
+        .filter(|g| g.address >= 16 && !g.name.is_empty() && !is_func_symbol(g))
         .map(|g| (g.address, g.name.clone(), g.type_id))
         .collect();
     globs.sort_by_key(|g| g.0);

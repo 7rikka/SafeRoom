@@ -1183,24 +1183,21 @@ fn step(
             let n = s.chars().nth(4).and_then(|c| c.to_digit(10)).unwrap_or(2) as usize;
             let suffix = s.split('.').nth(1).unwrap_or("");
             // legacy `call` 的实参个数以栈上最后一个常量给出，spcomp 会把
-            // `push.c <argc>` 合并进 `push3.c a, b, <argc>`。若最后一个常量
-            // 恰好等于被调函数的形参个数，就把它当 argc 记下、不压栈，
-            // 否则 `call` 少弹一个实参会让后续 `pop.alt; stor.i` 整条错位
-            // （典型 `g_hPlayerNames[iClient] = new ArrayList(...)` 变成
-            // `/* 间接写内存（栈状态缺失） */`）。
+            // `push.c <argc>` 合并进 `push3.c a, b, <argc>`；既然本条是紧接
+            // `call` 的最后一条压栈指令，末位常量就只能是 argc（不会是真实
+            // 实参，否则 argc 无处安放）。判定不看被调函数的声明形参个数：
+            // 变参函数如 CPrintToChatAll 的 param_count 不含 "..." 后的实参，
+            // 真实 argc 更大，按声明匹配会让 `call` 少弹/错弹实参，既把整批
+            // 字符串参数丢掉，又会让后续 `pop.alt; stor.i` 错位成
+            // `/* 间接写内存（栈状态缺失） */`。
+            // 只看抽象栈深度也不可靠：跨调用保留的默认参数占位会让栈多出残留项。
             let call_argc = if next_name == "call" && suffix == "c" && n > 0 {
-                next.and_then(|nx| {
-                    let target = (nx.args.first().copied().unwrap_or(0) as u32)
-                        / image.header.cell_size.max(1) as u32;
-                    let declared = image.methods.iter()
-                        .find(|mm| mm.start == target)
-                        .map(|mm| mm.param_count as usize);
-                    let last = ins.args.get(n - 1).copied().unwrap_or(-1);
-                    match declared {
-                        Some(d) if last >= 1 && last <= 32 && d == last as usize => Some(d),
-                        _ => None,
-                    }
-                })
+                let last = ins.args.get(n - 1).copied().unwrap_or(-1);
+                if last >= (n as i32 - 1) && last <= 32 {
+                    Some(last as usize)
+                } else {
+                    None
+                }
             } else {
                 None
             };
