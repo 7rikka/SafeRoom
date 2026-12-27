@@ -9177,6 +9177,10 @@ fn main() {
         ..AppSpec::new("SafeRoom · Rune PoC", (1320.0, 860.0), init, view)
     };
     let app = rune::App::new(spec)
+        // 主线 WebView2(Chromium) 在 Windows 上用 DirectWrite 灰度光栅化；
+        // Rune 默认 WindfoilChromium 自绘轮廓，边缘灰度与主线有可见差异。
+        // 显式切到 DirectWrite，让字形走同一套 DirectWrite + Skia gamma。
+        .font_smoothing(rune::FontSmoothing::DirectWrite)
         .modifier_keys()
         .on_open_url(|s: &mut App, url: &str, tx: &mut Tx| {
             if let Ok(mut g) = s.deeplink_inbox.lock() {
