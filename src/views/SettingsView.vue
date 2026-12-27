@@ -3794,8 +3794,17 @@ async function onSyncToSteam() {
             <div class="info-row">
               <span class="label">协议注册</span>
               <div class="info-value">
-                <span class="mono ellipsis">{{ deeplink?.command || "未注册 saferoom://" }}</span>
-                <button class="link" :disabled="savingDeeplink" @click="registerDeeplink">
+                <span class="ellipsis" :class="{ 'proto-warn': deeplink?.command && !deeplinkReady }">
+                  {{
+                    !deeplink?.command
+                      ? "未注册 saferoom://"
+                      : deeplinkReady
+                        ? "已注册"
+                        : "已注册，但未指向当前程序"
+                  }}
+                </span>
+                <button class="btn btn-sm proto-btn" :disabled="savingDeeplink" @click="registerDeeplink">
+                  <Icon name="refresh" :size="12" :class="{ spin: savingDeeplink }" />
                   {{ deeplink?.command ? "重新注册" : "立即注册" }}
                 </button>
               </div>
@@ -4888,6 +4897,16 @@ async function onSyncToSteam() {
   flex: 1;
   min-width: 0;
   color: var(--text-3);
+}
+
+/* 协议注册行：状态靠左、操作按钮靠最右，和下面「文件与数据」的按钮同一套尺寸 */
+.info-value .proto-btn {
+  flex: none;
+  margin-left: auto;
+}
+
+.proto-warn {
+  color: var(--warn-text);
 }
 
 .link {
