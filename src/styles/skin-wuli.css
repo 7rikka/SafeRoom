@@ -657,6 +657,15 @@
   border-radius: 8px;
 }
 
+/* 好友服务器悬浮窗：浮在别的卡片之上，沿用 --panel(0.72) 会透出底下文字，
+   提到抽屉同档不透明度并补一层背景模糊，保证浮层内容清楚 */
+[data-skin="wuli"] body .sp-pop {
+  border-color: var(--glass-edge);
+  background: var(--drawer-bg);
+  -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  backdrop-filter: blur(20px) saturate(1.25);
+}
+
 /* 按钮与输入：白玻璃 + 主色聚焦环 */
 [data-skin="wuli"] #app .btn {
   border-color: var(--glass-line);
