@@ -15,7 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::disasm::{DisasmResult, Instr};
-use super::includes::STOCK_FUNCTIONS;
+use super::includes::{
+    infer_includes, CALLBACK_ARGS, PUBLIC_PROTOTYPES, STOCK_FUNCTIONS, STOCK_OWNERS,
+};
+use super::parser::{decode_type_id, RttType};
 use super::{SmxImage, SmxMethod, SmxVar};
 
 #[derive(Default)]
@@ -444,6 +447,14 @@ fn cap(s: String) -> String {
 /// 反编译时 `&` 前缀还原回实参本身，源码形态才是 `FormatEx(buf, 256, "%T", key, client, n)`。
 /// 只处理「简单实参」：`&ident`、`&ident[...]`、`&"字面量"`，复杂表达式保持原样。
 fn strip_ref_arg(a: &str) -> String {
+    // `(&fPos + fPos[0])` 是数组出参的地址表达式，源码里直接传 `fPos` 即可，
+    // 否则 spcomp 报 E029（invalid expression）。
+    if let Some(inner) = a.strip_prefix("(&").and_then(|s| s.strip_suffix(')')) {
+        let base = inner.split('+').next().unwrap_or("").trim();
+        if valid_ident(base) {
+            return base.to_string();
+        }
+    }
     let Some(rest) = a.strip_prefix('&') else { return a.to_string() };
     if rest.is_empty() {
         return a.to_string();
@@ -455,6 +466,31 @@ fn strip_ref_arg(a: &str) -> String {
         rest.to_string()
     } else {
         a.to_string()
+    }
+}
+
+/// 把回调型形参里的整数（其实是代码 cell 地址）还原成函数名。
+/// legacy 编译器把 `CreateTimer(1.0, TimerCallback)` 的回调地址直接 `push.c <addr>`，
+/// 反编译若照抄成整数，spcomp 会报 E450（no viable conversion from "int" to "typeset"）。
+fn restore_callback_args(args: &mut [String], callee: &str, image: &SmxImage) {
+    let Some((_, slots)) = CALLBACK_ARGS.iter().find(|(n, _)| *n == callee) else { return };
+    for &idx in slots.iter() {
+        let Some(a) = args.get_mut(idx as usize) else { continue };
+        let s = a.trim().split_whitespace().next().unwrap_or("");
+        let Ok(v) = s.parse::<u32>() else { continue };
+        // spcomp 1.12 的回调编码是函数 ID = 2 * method_index + 1（按方法名排序的
+        // `rtti.methods` 下标）；少数旧产物直接用 cell 地址。
+        let m = if v % 2 == 1 {
+            image.methods.get((v / 2) as usize)
+        } else {
+            None
+        }
+        .or_else(|| image.methods.iter().find(|m| m.start == v));
+        let Some(m) = m else { continue };
+        if m.name.starts_with("operator") || m.name.starts_with("__") {
+            continue;
+        }
+        *a = safe_method_name(&m.name, m.start);
     }
 }
 
@@ -837,6 +873,179 @@ fn guess_type(v: &SmxVar) -> &'static str {
     }
 }
 
+fn rtt_scalar_name(c: u8) -> &'static str {
+    match c {
+        0x01 => "bool",
+        0x06 => "int",
+        0x0c => "float",
+        0x0e => "char",
+        0x42 => "Handle",
+        // 0x10 是 `any`：伪源码里用 int 更稳妥，避免 any 触发额外类型检查
+        _ => "int",
+    }
+}
+
+fn enum_struct_name(image: &SmxImage, idx: u32) -> String {
+    image
+        .enum_structs
+        .get(idx as usize)
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| "int".into())
+}
+
+/// 由 `.dbg.locals` / `.dbg.globals` 的 RTTI type_id 还原声明类型。
+/// 返回 `(基础类型, 数组后缀)`，例如 `("char", "[32]")`、`("float", "[3]")`、
+/// `("char", "[]")`、`("CaseInfo", "")`。失败时退回 `guess_type`。
+fn var_type_parts(v: &SmxVar, image: &SmxImage) -> (String, String) {
+    let mut suffix = String::new();
+    let mut cur = match decode_type_id(v.type_id, &image.rtti_data, 0) {
+        Some(t) => t,
+        None => return (guess_type(v).into(), String::new()),
+    };
+    loop {
+        match cur {
+            RttType::Scalar(c) => return (rtt_scalar_name(c).into(), suffix),
+            RttType::FixedArray(n, inner) => {
+                suffix.push_str(&format!("[{n}]"));
+                cur = *inner;
+            }
+            RttType::Array(inner) => {
+                suffix.push_str("[]");
+                cur = *inner;
+            }
+            RttType::EnumStruct(idx) => return (enum_struct_name(image, idx), suffix),
+            RttType::Other => return (guess_type(v).into(), suffix),
+        }
+    }
+}
+
+fn var_type_decl(v: &SmxVar, image: &SmxImage, name: &str) -> String {
+    let (base, suffix) = var_type_parts(v, image);
+    if suffix.starts_with('[') {
+        // SourcePawn 定长数组：`char s[32]`、`float pos[3]`；动态数组形参：`char[] error`
+        if suffix == "[]" {
+            format!("{}[] {}", base, name)
+        } else {
+            format!("{} {}{}", base, name, suffix)
+        }
+    } else {
+        format!("{} {}", base, name)
+    }
+}
+
+/// 解析 forward 原型的形参列表为 `(类型前缀, 形参名)`。
+/// 例如 `const char[] classname` → `("const char[]", "classname")`。
+fn split_prototype_args(args: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes: Vec<char> = args.chars().collect();
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(split_prototype_arg(&bytes[start..i].iter().collect::<String>()));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < bytes.len() {
+        out.push(split_prototype_arg(&bytes[start..].iter().collect::<String>()));
+    }
+    out
+}
+
+/// 拆解单个 forward 形参：返回 `(类型前缀, 形参名)`。
+/// `float vel[3]` → `("float", "vel[3]")`；`char[] error` → `("char[]", "error")`；
+/// `const char[] classname` → `("const char[]", "classname")`；`int &level` → `("int", "&level")`。
+fn split_prototype_arg(arg: &str) -> (String, String) {
+    let t = arg.trim();
+    if t == "..." {
+        return ("...".into(), String::new());
+    }
+    // 名字前的类型前缀总是以空白或 `const ` 结束；`char[] error` 的 `[]` 在类型侧，
+    // `float vel[3]` 的 `[3]` 在名字侧，靠最后一个空白拆分即可区分。
+    if let Some(pos) = t.rfind(char::is_whitespace) {
+        let ty = t[..pos].trim();
+        let name = t[pos..].trim();
+        if !ty.is_empty() && !name.is_empty() {
+            return (ty.to_string(), name.to_string());
+        }
+    }
+    (t.into(), String::new())
+}
+
+/// `int a[3]; a = {0};` / `float vel[3]; vel = {0};` 在 spcomp 里会因初始化式长度
+/// 或元素类型不匹配报 E450，按 RTTI 定长数组的维度与元素类型补齐（只处理全零初始化，
+/// 且总 cell 上限 4096）。char 单维数组零初始化用 `""`，float 用 `0.0`。
+fn pad_array_init(stmt: String, types: &BTreeMap<String, (String, Vec<u32>)>) -> String {
+    let Some((lhs, rhs)) = stmt.split_once(" = ") else { return stmt };
+    let lhs = lhs.trim();
+    let Some((base, dims)) = types.get(lhs) else { return stmt };
+    if dims.is_empty() {
+        return stmt;
+    }
+    let total: usize = dims.iter().map(|&d| d as usize).product();
+    if total == 0 || total > 4096 {
+        return stmt;
+    }
+    let r = rhs.trim().trim_end_matches(';').trim();
+    if !r.starts_with('{') || !r.ends_with('}') {
+        return stmt;
+    }
+    let inner = r[1..r.len() - 1].trim();
+    if inner.contains('{') {
+        return stmt;
+    }
+    let items: Vec<&str> = if inner.is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').map(|s| s.trim()).collect()
+    };
+    if !items.iter().all(|s| matches!(*s, "0" | "0.0" | "")) {
+        return stmt;
+    }
+    if base == "char" {
+        if dims.len() == 1 {
+            return format!("{lhs} = \"\";");
+        }
+        return stmt;
+    }
+    let zero = if base == "float" { "0.0" } else { "0" };
+    let mut flat = vec![zero; total];
+    for (i, it) in items.iter().enumerate().take(total) {
+        if !it.is_empty() {
+            flat[i] = it;
+        }
+    }
+    fn render(flat: &[&str], dims: &[u32], pos: &mut usize) -> String {
+        if dims.len() == 1 {
+            let n = dims[0] as usize;
+            let slice = &flat[*pos..(*pos + n).min(flat.len())];
+            *pos += n;
+            return format!("{{{}}}", slice.join(", "));
+        }
+        let n = dims[0] as usize;
+        let mut parts = Vec::new();
+        for _ in 0..n {
+            parts.push(render(flat, &dims[1..], pos));
+        }
+        format!("{{{}}}", parts.join(", "))
+    }
+    let mut pos = 0;
+    let init = render(&flat, dims, &mut pos);
+    format!("{lhs} = {init};")
+}
+
+fn public_prototype(name: &str) -> Option<(&'static str, Vec<(String, String)>)> {
+    PUBLIC_PROTOTYPES
+        .iter()
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, ret, args)| (*ret, split_prototype_args(args)))
+}
+
 /// 单条指令的抽象执行；返回可选的语句（赋值/调用/条件）。
 fn step(
     ins: &Instr,
@@ -968,12 +1177,14 @@ fn step(
             }
         }
         "load.both" => {
-            st.pri = un("*", &global_name(image, a0));
-            st.alt = un("*", &global_name(image, a1));
+            // load.both 直接把两个全局变量的值装入 PRI/ALT，不做解引用
+            st.pri = global_name(image, a0);
+            st.alt = global_name(image, a1);
         }
         "load.s.both" => {
-            st.pri = un("*", &local_name_ex(image, method_idx, a0, ins.addr, imp));
-            st.alt = un("*", &local_name_ex(image, method_idx, a1, ins.addr, imp));
+            // load.s.both 直接把两个局部/参数槽的值装入 PRI/ALT，不做解引用
+            st.pri = local_name_ex(image, method_idx, a0, ins.addr, imp);
+            st.alt = local_name_ex(image, method_idx, a1, ins.addr, imp);
         }
         "addr.pri" | "addr.alt" => {
             // addr.* 的操作数可能是栈帧偏移（负数 = 局部变量，正数 = 参数/局部），
@@ -1219,14 +1430,17 @@ fn step(
             for _ in 0..argc {
                 let v = st.pop();
                 let v = st.value_of(&v);
-                args.push(if v.is_empty() || v.contains("/*undef*/") { "/*?*/".into() } else { v });
+                args.push(if v.is_empty() || v.contains("/*undef*/") { "0 /*?*/".into() } else { v });
             }
             trim_default_args(&mut args);
             let name = native_name(image, a0);
+            let callee_tail = name.rsplit_once('.').map(|(_, t)| t).unwrap_or(&name);
+            restore_callback_args(&mut args, callee_tail, image);
             let call = if let Some((_, method)) = name.rsplit_once('.') {
                 if !args.is_empty() {
                     // 接收者句柄是第一个参数，绝不能去掉 `&` 之外的引用形态（本身就不会是 &）
                     let receiver = lvalue_of(&args.remove(0));
+                    let receiver = if receiver.contains("/*?*/") { "0".to_string() } else { receiver };
                     // `Handle.~Handle(x)` 是 `delete x` 的字节码形态；C++ 析构
                     // 语法在 SourcePawn 里非法（E001），还原成 `delete` 才合法。
                     if method.starts_with('~') {
@@ -1285,12 +1499,22 @@ fn step(
             for _ in 0..argc {
                 let v = st.pop();
                 let v = st.value_of(&v);
-                args.push(if v.is_empty() || v.contains("/*undef*/") { "/*?*/".into() } else { v });
+                args.push(if v.is_empty() || v.contains("/*undef*/") { "0 /*?*/".into() } else { v });
             }
             let fname = method_name(image, target);
+            let raw_name = image
+                .methods
+                .iter()
+                .find(|m| m.start == target)
+                .map(|m| m.name.as_str())
+                .unwrap_or("");
             trim_default_args(&mut args);
+            restore_callback_args(&mut args, &fname, image);
             let rendered: Vec<String> = args.iter().map(|a| strip_ref_arg(a)).collect();
-            st.pri = match operator_overload(&fname, &rendered) {
+            // 运算符辅助函数的原始名字是 `operator*(float,float)`，经 safe_method_name
+            // 后才变成 `sub_0872`；必须用原始名字匹配中缀，否则调用点会引用被略过
+            // 的函数体而报 E017。
+            st.pri = match operator_overload(raw_name, &rendered) {
                 Some(infix) => infix,
                 None => format!("{fname}({})", rendered.join(", ")),
             };
@@ -1304,7 +1528,7 @@ fn step(
             for _ in 0..dims {
                 let v = st.pop();
                 let v = st.value_of(&v);
-                parts.push(if v.is_empty() { "/*?*/".into() } else { v });
+                parts.push(if v.is_empty() { "0 /*?*/".into() } else { v });
             }
             parts.reverse();
             st.pri = format!("new /*array*/[{}]", parts.join("]["));
@@ -1528,8 +1752,15 @@ impl OutLine {
     }
 }
 
-/// 参数列表：优先用调试符号里的名字；符号缺失的参数按槽位补 `arg_N`。
-fn render_params(m: &SmxMethod, args: &[&SmxVar], byref_offsets: &BTreeSet<i32>) -> String {
+/// 参数列表：public 回调优先匹配头文件 forward 原型（保证 E180/E181 签名一致），
+/// 其余按 RTTI 还原类型，并用调试符号里的名字；符号缺失的参数按槽位补 `arg_N`。
+fn render_params(
+    m: &SmxMethod,
+    args: &[&SmxVar],
+    byref_offsets: &BTreeSet<i32>,
+    image: &SmxImage,
+    proto: Option<(&str, Vec<(String, String)>)>,
+) -> String {
     let want = (m.param_count as usize).max(args.len());
     if want == 0 {
         return String::new();
@@ -1540,15 +1771,42 @@ fn render_params(m: &SmxMethod, args: &[&SmxVar], byref_offsets: &BTreeSet<i32>)
     let fixed_want = if has_varargs { want.saturating_sub(1) } else { want };
     let mut parts: Vec<String> = Vec::new();
     for i in 0..fixed_want {
-        if let Some(v) = fixed.get(i) {
-            // 按引用传参在字节码里用 lref/sref 访问参数槽，源码需声明 `int &v`
-            if byref_offsets.contains(&v.address) {
-                parts.push(format!("{} &{}", guess_type(v), v.name));
+        let v = fixed.get(i).copied();
+        let p = proto.as_ref().and_then(|(_, a)| a.get(i));
+        let (pty, praw) = p.map(|(ty, n)| (ty.as_str(), n.as_str())).unwrap_or(("", ""));
+        let pname = praw.split('[').next().unwrap_or("").trim_start_matches('&');
+        let arr_suffix = praw.find('[').map(|k| &praw[k..]).unwrap_or("");
+        let byref = v.map_or(false, |v| byref_offsets.contains(&v.address))
+            || praw.starts_with('&')
+            || pty.trim_end().ends_with('&');
+        let name = match v.map(|v| v.name.as_str()).filter(|n| !n.is_empty() && valid_ident(n)) {
+            Some(n) => n,
+            None if !pname.is_empty() && valid_ident(pname) => pname,
+            None => {
+                // 栈帧约定：首个参数在 +12，之后每格 4 字节
+                parts.push(format!("int arg_{}", 12 + i * 4));
+                continue;
+            }
+        };
+        if p.is_some() {
+            let base = pty.trim().trim_end_matches('&').trim();
+            if byref {
+                parts.push(format!("{} &{}", base, name));
+            } else if base.ends_with("[]") {
+                parts.push(format!("{} {}", base, name));
             } else {
-                parts.push(format!("{} {}", guess_type(v), v.name));
+                parts.push(format!("{} {}{}", base, name, arr_suffix));
+            }
+        } else if let Some(v) = v {
+            let (base, suffix) = var_type_parts(v, image);
+            if byref {
+                parts.push(format!("{} &{}", base, name));
+            } else if suffix == "[]" {
+                parts.push(format!("{}[] {}", base, name));
+            } else {
+                parts.push(format!("{} {}{}", base, name, suffix));
             }
         } else {
-            // 栈帧约定：首个参数在 +12，之后每格 4 字节
             parts.push(format!("int arg_{}", 12 + i * 4));
         }
     }
@@ -1562,13 +1820,16 @@ fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits, byref_offsets: 
     let mut out = String::new();
     out.push_str(&format!("// 近似反编译自 {} · {} ({}..{})\n", image.file_name, m.name, m.start, m.end));
     let pub_tag = if m.is_public { "public " } else { "" };
-    let ret = if m.return_type.is_empty() { "void" } else { m.return_type.as_str() };
+    let proto = if m.is_public { public_prototype(&m.name) } else { None };
+    let ret = proto.as_ref().map(|(r, _)| r.to_string()).unwrap_or_else(|| {
+        if m.return_type.is_empty() { "void".into() } else { m.return_type.clone() }
+    });
     let mut args: Vec<&SmxVar> = m.locals.iter().filter(|v| v.vclass_label == "arg").collect();
     args.sort_by_key(|v| v.address);
     // `.dbg.locals` 偶尔会漏记某个参数的符号（例如 GetRealClient 少了 client），
     // 这时签名会变成 `()`，而函数体里仍在用 arg_12。按 param_count 与栈帧约定
     // （首个参数在 +12，之后每 4 字节一个）补齐形参，保证签名和函数体一致。
-    let arg_str = render_params(m, &args, byref_offsets);
+    let arg_str = render_params(m, &args, byref_offsets, image, proto);
     out.push_str(&format!("{pub_tag}{ret} {}({arg_str})\n{{\n", safe_method_name(&m.name, m.start)));
 
     // 局部变量按栈地址降序（-4, -8, -12…）即源码声明顺序
@@ -1579,7 +1840,7 @@ fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits, byref_offsets: 
         if !seen.insert(v.name.clone()) || v.name.starts_with("__") || v.name.starts_with("unnamed") {
             continue;
         }
-        out.push_str(&format!("    {} {};\n", guess_type(v), v.name));
+        out.push_str(&format!("    {};\n", var_type_decl(v, image, &v.name)));
     }
     // 隐式局部槽（`.dbg.locals` 缺失的函数级变量）按槽位从 -4 向下补声明
     let mut imp_names: Vec<(i32, String)> = imp
@@ -2109,6 +2370,36 @@ fn decompile_method(
     // 栈帧偏移 -4、-8…，后面读取用 `load.s.pri -4`。`.dbg.locals` 里每条局部
     // 符号的 `start_pc` 恰好等于这条 push 的**下一条指令地址**，据此把
     // push 指令映射到变量名，还原出 `x = f();` 这样的赋值语句。
+    // 定长数组局部变量的维度与元素类型，用于补齐 `a = {0};` 这类长度/类型不足的初始化式
+    let mut local_array_types: BTreeMap<String, (String, Vec<u32>)> = BTreeMap::new();
+    for v in &m.locals {
+        if v.vclass_label != "local" || v.name.is_empty() {
+            continue;
+        }
+        let mut ty = match decode_type_id(v.type_id, &image.rtti_data, 0) {
+            Some(t) => t,
+            None => continue,
+        };
+        let mut dims = Vec::new();
+        loop {
+            match ty {
+                RttType::FixedArray(n, inner) => {
+                    dims.push(n);
+                    ty = *inner;
+                }
+                RttType::Scalar(c) => {
+                    if !dims.is_empty() {
+                        local_array_types.insert(
+                            v.name.clone(),
+                            (rtt_scalar_name(c).to_string(), dims),
+                        );
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
     let mut decl_map: BTreeMap<u32, String> = BTreeMap::new();
     for v in &m.locals {
         if v.address >= 0 || v.name.is_empty() || v.start_pc == 0 {
@@ -2413,7 +2704,7 @@ fn decompile_method(
                 }
             }
             if let Some(s) = stmt {
-                out.push(OutLine::stmt(s));
+                out.push(OutLine::stmt(pad_array_init(s, &local_array_types)));
             } else if cur.pri_call && is_call_expr(&cur.pri) {
                 // 调用结果没有被下一条指令消费（典型 void native / 子程序调用），
                 // 必须在这里落成语句，否则整条调用消失；条件/算术表达式不在此列。
@@ -2609,6 +2900,8 @@ pub fn decompile(image: &SmxImage, dis: &DisasmResult) -> DecompileResult {
     let mut res = DecompileResult::default();
     let by_addr: BTreeMap<u32, usize> = dis.instrs.iter().enumerate().map(|(i, x)| (x.addr, i)).collect();
 
+    let incs = infer_includes(&image.natives);
+    let native_names: BTreeSet<&str> = image.natives.iter().map(|s| s.as_str()).collect();
     for (mi, m) in image.methods.iter().enumerate() {
         let Some(&first) = by_addr.get(&m.start) else { continue };
         let mut last = first;
@@ -2638,7 +2931,18 @@ pub fn decompile(image: &SmxImage, dis: &DisasmResult) -> DecompileResult {
         // spcomp 会把被调用的 stock 函数整段编进 .smx；再次输出同名函数体会与
         // #include 的 stock 定义重复（E021）。完整 .sp 里把它转成注释保留字符串
         // 与代码线索，调用点仍由头文件中的 stock 实现解析；单函数视图保持原样。
-        let is_header_stock = STOCK_FUNCTIONS.contains(&m.name.as_str());
+        let emitted_name = safe_method_name(&m.name, m.start);
+        // 只有「确实来自已 #include 头文件的 stock」或「与 native 重名的旧式 wrapper」
+        // 才转注释；第三方 stock（inc_all 有但生成的 .sp 未 include）必须保留函数体，
+        // 否则调用点会报 E017。
+        let is_header_stock = (STOCK_FUNCTIONS.contains(&emitted_name.as_str())
+            && STOCK_OWNERS.iter().any(|(fn_name, inc)| {
+                *fn_name == emitted_name && incs.iter().any(|i| i == inc)
+            }))
+            || native_names.contains(&emitted_name.as_str())
+            || native_names
+                .iter()
+                .any(|n| n.rsplit_once('.').map_or(false, |(_, tail)| tail == emitted_name));
         if !is_extension_bootstrap && !is_operator_helper {
             if is_header_stock {
                 for line in code.lines() {

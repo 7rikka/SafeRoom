@@ -1194,7 +1194,7 @@ fn decode_type_signature(blob: &[u8], pos: usize) -> Option<(RttType, usize)> {
 
 /// type_id 的编码：低 4 位是 kind，高 28 位是 payload。
 /// kind=0 表示类型签名内联在 payload 的 4 个字节里；kind=1 表示 payload 是 `rtti.data` 偏移。
-fn decode_type_id(type_id: u32, rtti_data: &[u8], depth: u8) -> Option<RttType> {
+pub fn decode_type_id(type_id: u32, rtti_data: &[u8], depth: u8) -> Option<RttType> {
     if depth > 8 {
         return None;
     }
@@ -1929,6 +1929,43 @@ pub fn global_declarations(image: &SmxImage) -> String {
     )
 }
 
+/// 由 `.dbg.globals` 的 RTTI type_id 还原全局变量声明（含定长数组维度）。
+fn rtti_global_decl(name: &str, type_id: u32, image: &SmxImage) -> Option<String> {
+    let mut suffix = String::new();
+    let mut cur = decode_type_id(type_id, &image.rtti_data, 0)?;
+    loop {
+        match cur {
+            RttType::Scalar(c) => {
+                let base = match c {
+                    0x01 => "bool",
+                    0x06 => "int",
+                    0x0c => "float",
+                    0x0e => "char",
+                    0x42 => "Handle",
+                    _ => return None,
+                };
+                return Some(format!("{base} {name}{suffix}"));
+            }
+            RttType::FixedArray(n, inner) => {
+                if n == 0 || n > 4096 {
+                    return None;
+                }
+                suffix.push_str(&format!("[{n}]"));
+                cur = *inner;
+            }
+            RttType::Array(inner) => {
+                suffix.push_str("[]");
+                cur = *inner;
+            }
+            RttType::EnumStruct(idx) => {
+                let s = image.enum_structs.get(idx as usize)?;
+                return Some(format!("{} {name}{suffix}", s.name));
+            }
+            RttType::Other => return None,
+        }
+    }
+}
+
 /// 给伪源码里引用、却没被字符串表段声明的具名全局补声明（否则 E017）。
 /// `.dbg.globals` 中的标量/句柄/普通数组全局在 `global_declarations` 里不会输出，
 /// 而字节码的 `load.pri` / `stor.pri` 直接引用它们的名字，回编译必然缺符号。
@@ -1957,6 +1994,12 @@ fn missing_global_declarations(image: &SmxImage, globals_src: &str, body: &str) 
     // global_declarations 输出，这里只补标量/句柄/普通数组。三个内建 pubvar
     // 由 sourcemod 头文件声明，不能再定义一次。
     let builtin_pubvars = ["MaxClients", "NULL_STRING", "NULL_VECTOR"];
+    let mut rtti_types: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    for g in &image.globals {
+        if !is_func_symbol(g) && !g.name.is_empty() {
+            rtti_types.entry(g.name.as_str()).or_insert(g.type_id);
+        }
+    }
     let mut names: Vec<&str> = image
         .globals
         .iter()
@@ -1987,29 +2030,14 @@ fn missing_global_declarations(image: &SmxImage, globals_src: &str, body: &str) 
         }) {
             continue;
         }
-        let decl = if body.contains(&format!("{name}[")) {
-            let is_str = name.starts_with("g_s")
-                || name.starts_with("s_")
-                || name.contains("name")
-                || name.contains("path")
-                || name.contains("str");
-            if is_str {
-                format!("char {name}[1024]")
+        let decl = if let Some(&tid) = rtti_types.get(name) {
+            if let Some(d) = rtti_global_decl(name, tid, image) {
+                d
             } else {
-                format!("int {name}[1024]")
+                fallback_global_decl(name, body, &member_types)
             }
         } else {
-            let mut mapped = None;
-            for (member, mtype) in &member_types {
-                if body.contains(&format!("{name}.{member}")) {
-                    mapped = Some(*mtype);
-                    break;
-                }
-            }
-            match mapped {
-                Some(t) => format!("{t} {name}"),
-                None => format!("int {name}"),
-            }
+            fallback_global_decl(name, body, &member_types)
         };
         out.push_str(&decl);
         out.push_str(";\n");
@@ -2018,6 +2046,37 @@ fn missing_global_declarations(image: &SmxImage, globals_src: &str, body: &str) 
         String::new()
     } else {
         format!("// ---- 标量/句柄全局声明 ----\n{out}\n")
+    }
+}
+
+fn fallback_global_decl(
+    name: &str,
+    body: &str,
+    member_types: &std::collections::HashMap<&str, &str>,
+) -> String {
+    if body.contains(&format!("{name}[")) {
+        let is_str = name.starts_with("g_s")
+            || name.starts_with("s_")
+            || name.contains("name")
+            || name.contains("path")
+            || name.contains("str");
+        if is_str {
+            format!("char {name}[1024]")
+        } else {
+            format!("int {name}[1024]")
+        }
+    } else {
+        let mut mapped = None;
+        for (member, mtype) in member_types {
+            if body.contains(&format!("{name}.{member}")) {
+                mapped = Some(*mtype);
+                break;
+            }
+        }
+        match mapped {
+            Some(t) => format!("{t} {name}"),
+            None => format!("int {name}"),
+        }
     }
 }
 
@@ -2088,7 +2147,7 @@ fn anonymous_string_tables(image: &SmxImage, used: &std::collections::HashSet<us
         }
         if vals.len() >= 2 && long_cnt >= 1 {
             idx += 1;
-            out.push_str(&format!("static const char __anon_{idx}[] = \n{{\n"));
+            out.push_str(&format!("static const char __anon_{idx}[][] = \n{{\n"));
             for (k, s) in vals.iter().enumerate() {
                 out.push_str(&format!(
                     "    \"{}\"{}\n",
@@ -2153,9 +2212,16 @@ fn sanitize_reserved_idents(src: &str) -> String {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
+            // 调试符号可能真的叫 `int` / `float` 等保留字。声明处的类型关键字要保留，
+            // 而表达式位置（`int++`、`return int`、`int = 5`）必须改名，否则 E001。
+            let next_sig = chars[i..].iter().copied().find(|c| !c.is_ascii_whitespace());
+            let expr_use = matches!(next_sig, Some('+' | '-' | '=' | '[' | '.' | ')' | ',' | ';'))
+                && !(TYPE_KW.contains(&word.as_str()) && matches!(next_sig, Some('[' | ')')))
+                && !matches!(word.as_str(), "return" | "if" | "else" | "for" | "while" | "switch"
+                    | "case" | "default" | "break" | "continue" | "true" | "false" | "null");
             let rename = word == "this"
                 || (RESERVED.contains(&word.as_str())
-                    && (TYPE_KW.contains(&prev_word.as_str()) || prev_word == "return"));
+                    && (TYPE_KW.contains(&prev_word.as_str()) || prev_word == "return" || expr_use));
             if rename {
                 out.push_str(&word);
                 out.push_str("_arg");
