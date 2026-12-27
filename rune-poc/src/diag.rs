@@ -490,38 +490,18 @@ pub fn check_update(settings: &SettingsFile, current: &str) -> Result<UpdateChec
 
 /* ---------------- saferoom:// 协议注册 ---------------- */
 
-#[cfg(windows)]
-fn reg_exe() -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut c = std::process::Command::new("reg.exe");
-    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    c
-}
-
 /// 注册表里 `saferoom://` 的命令行（未注册返回 None）。
+/// 和主线一样直接走 Win32 RegKey，不 spawn `reg.exe`（会被安全策略/沙箱拦下）。
 #[cfg(windows)]
 pub fn protocol_command() -> Option<String> {
-    let out = reg_exe()
-        .args([
-            "query",
-            r"HKCU\Software\Classes\saferoom\shell\open\command",
-            "/ve",
-        ])
-        .output()
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let cmd = hkcu
+        .open_subkey(r"Software\Classes\saferoom\shell\open\command")
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(pos) = line.find("REG_SZ") {
-            let v = line[pos + "REG_SZ".len()..].trim();
-            if !v.is_empty() {
-                return Some(v.to_owned());
-            }
-        }
-    }
-    None
+    let v: String = cmd.get_value("").ok()?;
+    (!v.trim().is_empty()).then_some(v)
 }
 
 #[cfg(not(windows))]
@@ -542,61 +522,36 @@ pub fn protocol_status() -> (bool, bool, Option<String>) {
     (cmd.is_some(), matches, cmd)
 }
 
-/// 把 `saferoom://` 写到当前用户注册表，指向当前 exe。
+/// 把 `saferoom://` 写到当前用户注册表，指向当前 exe（与主线 `deeplink::register_protocol` 同源）。
 #[cfg(windows)]
 pub fn register_protocol() -> Result<String, String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
     let exe = std::env::current_exe()
         .map_err(|e| format!("拿不到程序路径，无法注册协议：{e}"))?
         .to_string_lossy()
         .to_string();
     let command = format!("\"{exe}\" \"%1\"");
-    let run = |args: &[&str]| -> Result<(), String> {
-        let out = reg_exe()
-            .args(args)
-            .output()
-            .map_err(|e| format!("无法调用 reg.exe：{e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "写注册表失败：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))
-        }
-    };
-    run(&[
-        "add",
-        r"HKCU\Software\Classes\saferoom",
-        "/ve",
-        "/d",
-        "URL:saferoom Protocol",
-        "/f",
-    ])?;
-    run(&[
-        "add",
-        r"HKCU\Software\Classes\saferoom",
-        "/v",
-        "URL Protocol",
-        "/d",
-        "",
-        "/f",
-    ])?;
-    run(&[
-        "add",
-        r"HKCU\Software\Classes\saferoom\shell\open\command",
-        "/ve",
-        "/d",
-        &command,
-        "/f",
-    ])?;
-    let _ = run(&[
-        "add",
-        r"HKCU\Software\Classes\saferoom\DefaultIcon",
-        "/ve",
-        "/d",
-        &format!("{exe},0"),
-        "/f",
-    ]);
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let map = |e: std::io::Error| format!("写注册表失败：{e}");
+
+    let (root, _) = hkcu
+        .create_subkey(r"Software\Classes\saferoom")
+        .map_err(map)?;
+    root.set_value("", &"URL:saferoom Protocol").map_err(map)?;
+    // 有这个空值项，系统才会把它当协议而不是普通文件类型
+    root.set_value("URL Protocol", &"").map_err(map)?;
+
+    let (cmd, _) = hkcu
+        .create_subkey(r"Software\Classes\saferoom\shell\open\command")
+        .map_err(map)?;
+    cmd.set_value("", &command).map_err(map)?;
+
+    // 「打开 SafeRoom?」对话框里显示的是这个图标，不写就是一张白纸
+    if let Ok((icon, _)) = hkcu.create_subkey(r"Software\Classes\saferoom\DefaultIcon") {
+        let _ = icon.set_value("", &format!("{exe},0"));
+    }
     Ok(command)
 }
 
