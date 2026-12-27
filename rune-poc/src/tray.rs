@@ -70,7 +70,9 @@ pub fn menu_items() -> Vec<TrayItem> {
 }
 
 /// 自绘菜单窗口创建后登记句柄（由 `SharedWindowSpec::on_created` 调用）。
+/// 共享窗口的 `visible(false)` 选项在 Windows 上不会生效，这里显式隐藏一次。
 pub fn register_menu_handle(h: WindowHandle) {
+    h.hide();
     let _ = MENU_HANDLE.set(h);
 }
 
