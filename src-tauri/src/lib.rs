@@ -773,6 +773,7 @@ pub fn run_with(initial: Option<String>) {
             commands::deeplink_take,
             commands::deeplink_open,
             notify::notify_ready,
+            notify::notify_resize,
             notify::notify_dismiss,
             notify::window_focus_state,
             commands::notifications_set,

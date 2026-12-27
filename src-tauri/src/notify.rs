@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
-    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
 };
 
 use crate::state::AppState;
@@ -27,12 +28,20 @@ pub const LABEL: &str = "notify";
 pub const EVENT: &str = "notify://show";
 
 const WIDTH: f64 = 380.0;
-/// 保留「标签 1 行 + 标题最多 2 行 + 正文最多 2 行」的完整空间：
-/// 正文区 13 + 1 + 34 + 2 + 29 ≈ 79，加卡片上下内边距 20、边框 2、
-/// 窗口四周留白 12，共 113；取 116 留两行余量。
-/// 之前 96 会让两行标题 + 两行正文上下溢出，顶部的「下载失败」标签被卡片裁掉。
-const HEIGHT: f64 = 116.0;
+/// 窗口初始高度：页面挂载后会按卡片实际内容回调 `notify_resize` 改成贴合高度。
+/// 先给足最大内容的空间，避免第一条长文案在回调到达前被裁一下。
+const INITIAL_HEIGHT: f64 = 116.0;
+/// 内容自适应时的上下限（标签+单行标题+单行正文约 81，两行标题+两行正文约 113）
+const MIN_HEIGHT: f64 = 72.0;
+const MAX_HEIGHT: f64 = 148.0;
 const MARGIN: f64 = 16.0;
+
+/// 当前窗口逻辑高度；`place()` 贴右下角时要用它，不能再用固定常量。
+static WIN_HEIGHT: Mutex<f64> = Mutex::new(INITIAL_HEIGHT);
+
+fn window_height() -> f64 {
+    WIN_HEIGHT.lock().map(|h| *h).unwrap_or(INITIAL_HEIGHT)
+}
 
 /// 一条提醒。`kind` 决定图标和配色：created / done / error。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +239,22 @@ pub fn notify_ready(app: AppHandle) {
     pump(&app);
 }
 
+/// 前端量出卡片实际内容高度后回传，窗口跟着收放并重新贴右下角。
+/// 这样短文案（「已加入下载队列」）不会留一大截空白，长文案也不会被裁。
+#[tauri::command]
+pub fn notify_resize(app: AppHandle, height: f64) {
+    if !height.is_finite() || height < MIN_HEIGHT || height > MAX_HEIGHT {
+        return;
+    }
+    if let Ok(mut cur) = WIN_HEIGHT.lock() {
+        *cur = height;
+    }
+    if let Some(win) = app.get_webview_window(LABEL) {
+        let _ = win.set_size(LogicalSize::new(WIDTH, height));
+        place(&win);
+    }
+}
+
 /// 当前这条展示完了（自动超时或用户点掉），接着放队列里的下一条。
 #[tauri::command]
 pub fn notify_dismiss(app: AppHandle) {
@@ -367,7 +392,7 @@ fn ensure_window(app: &AppHandle) -> Option<WebviewWindow> {
     }
     let mut builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("notify.html".into()))
         .title("SafeRoom 提醒")
-        .inner_size(WIDTH, HEIGHT)
+        .inner_size(WIDTH, INITIAL_HEIGHT)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -402,7 +427,7 @@ fn place(win: &WebviewWindow) {
     let area = monitor.work_area();
     let scale = monitor.scale_factor();
     let w = WIDTH * scale;
-    let h = HEIGHT * scale;
+    let h = window_height() * scale;
     let m = MARGIN * scale;
     let x = area.position.x as f64 + area.size.width as f64 - w - m;
     let y = area.position.y as f64 + area.size.height as f64 - h - m;

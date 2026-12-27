@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { nextTick, onMounted, ref } from "vue";
 import Icon from "@/components/Icon.vue";
 import type { IconName } from "@/components/icon-paths";
 import { IS_TAURI } from "@/api";
@@ -22,9 +22,11 @@ interface Notice {
 
 const notice = ref<Notice | null>(null);
 const leaving = ref(false);
+const rootEl = ref<HTMLElement | null>(null);
 /** 每次来新消息都自增：用作 key，逼着卡片和进度条重新入场 */
 const seq = ref(0);
 let timer: number | null = null;
+let lastHeight = 0;
 
 const ICONS: Record<Notice["kind"], IconName> = {
   created: "download",
@@ -38,14 +40,26 @@ const LABELS: Record<Notice["kind"], string> = {
   error: "下载失败",
 };
 
-async function call(command: string) {
+async function call(command: string, args?: Record<string, unknown>) {
   if (!IS_TAURI) return;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    await invoke(command);
+    await invoke(command, args);
   } catch {
     /* 提醒窗口只是附属功能，出异常不要连累主程序 */
   }
+}
+
+/**
+ * 卡片高度由内容撑开（不再固定窗口高度），量到真实高度后告诉后端收放窗口；
+ * 后端会按新高度重新贴右下角。短文案不空、长文案不裁。
+ */
+async function syncHeight() {
+  if (!IS_TAURI || !notice.value || !rootEl.value) return;
+  const h = Math.ceil(rootEl.value.offsetHeight);
+  if (!h || h === lastHeight) return;
+  lastHeight = h;
+  await call("notify_resize", { height: h });
 }
 
 function show(next: Notice) {
@@ -53,6 +67,7 @@ function show(next: Notice) {
   notice.value = next;
   seq.value += 1;
   syncTheme();
+  void nextTick(() => void syncHeight());
   if (timer !== null) window.clearTimeout(timer);
   timer = window.setTimeout(dismiss, 3800);
 }
@@ -132,6 +147,10 @@ onMounted(async () => {
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") dismiss();
   });
+  // 字号/主题切换导致文字换行数变化时补一次同步；高度没变会被 lastHeight 过滤掉
+  if (typeof ResizeObserver !== "undefined" && rootEl.value) {
+    new ResizeObserver(() => void syncHeight()).observe(rootEl.value);
+  }
   if (!IS_TAURI) return;
   const { listen } = await import("@tauri-apps/api/event");
   await listen<Notice>("notify://show", (event) => show(event.payload));
@@ -140,7 +159,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="notify-root" :class="{ leaving }">
+  <div ref="rootEl" class="notify-root" :class="{ leaving }">
     <div
       v-if="notice"
       :key="seq"
@@ -188,7 +207,8 @@ body.notify-body {
 .notify-root {
   box-sizing: border-box;
   width: 100vw;
-  height: 100vh;
+  /* 高度由卡片内容决定，后端按这里的真实高度收放窗口（见 syncHeight） */
+  height: auto;
   padding: 6px;
   animation: notice-in 180ms ease-out both;
 }
@@ -202,9 +222,8 @@ body.notify-body {
   display: flex;
   align-items: center;
   gap: 11px;
-  /* 根节点四边已各留 6px，卡片吃满剩余高度即可；以前再减 6px 会多出一条
-     12px 底边距，把正文可用的垂直空间挤掉，长标题 + 长正文时顶部标签被裁 */
-  height: 100%;
+  /* 高度随文字行数撑开，短文案不空、长文案不裁；窗口尺寸由 syncHeight 回传 */
+  height: auto;
   box-sizing: border-box;
   padding: 10px 13px;
   border: 1px solid var(--border);
