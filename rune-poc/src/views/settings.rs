@@ -5751,6 +5751,7 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
     let nav = col()
         .key("set-nav")
         .w(168.0)
+        .shrink_by(0.0)
         .gap(4.0)
         .pt(12.0)
         .pb(2.0)
@@ -5819,16 +5820,19 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
         sec_files(s, k),
         sec_about(s, k),
     ];
-    let stack = col().w(760.0).min_w(0.0).gap(16.0).children(cards);
+    // 与主线 `.view-inner` 一致：三列 168 / minmax(0,760) / 168，总宽最多 1200，
+    // 窗口比 1200 窄时只收中间列；固定 w(1200) 会被居中挤出左边界，把左侧分区目录裁掉。
+    let stack = col().w(0.0).min_w(0.0).max_w(760.0).grow(1.0).gap(16.0).children(cards);
     let body = row()
-        .w(1200.0)
+        .w_full()
+        .max_w(1200.0)
         .px(if wuli { 25.0 } else { 26.0 })
         .pb(if wuli { 25.0 } else { 30.0 })
         .gap(20.0)
         .items_start()
         .child(nav)
         .child(stack)
-        .child(col().w(168.0));
+        .child(col().w(168.0).shrink_by(0.0));
 
     let scroll = col()
         .key("settings-scroll")
