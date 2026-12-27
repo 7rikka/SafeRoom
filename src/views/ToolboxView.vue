@@ -5266,40 +5266,34 @@ function copyXhairAutoexec() {
           </div>
         </div>
 
-        <!-- 交付：两段代码左右并排，整块占满一行，矮窗口也不用滚 -->
+        <!-- 交付 -->
         <div class="card panel xh-code-panel">
-          <div class="xh-code-cols">
-            <div class="xh-code-col">
-              <div class="panel-head">
-                <h2>控制台代码</h2>
-                <div class="head-actions">
-                  <button class="btn btn-primary btn-sm" @click="copyXhairConsole">
-                    <Icon name="copy" :size="13" /> 复制代码
-                  </button>
-                </div>
-              </div>
-
-              <p class="hint">
-                进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效
-              </p>
-              <pre class="xh-code mono">{{ xhairConsoleCode }}</pre>
-            </div>
-
-            <div class="xh-code-col">
-              <div class="panel-head">
-                <h2>autoexec.cfg</h2>
-                <div class="head-actions">
-                  <button class="btn btn-ghost btn-sm" @click="copyXhairAutoexec">
-                    <Icon name="copy" :size="13" /> 复制片段
-                  </button>
-                </div>
-              </div>
-              <p class="hint">
-                粘到 <span class="mono">left4dead2\cfg\autoexec.cfg</span>，每次开游戏自动生效。
-              </p>
-              <pre class="xh-code mono">{{ xhairAutoexec }}</pre>
+          <div class="panel-head">
+            <h2>控制台代码</h2>
+            <div class="head-actions">
+              <button class="btn btn-primary btn-sm" @click="copyXhairConsole">
+                <Icon name="copy" :size="13" /> 复制代码
+              </button>
             </div>
           </div>
+
+          <p class="hint">
+            进游戏按 <kbd>~</kbd> 呼出控制台，整段粘进去回车即可生效
+          </p>
+          <pre class="xh-code mono">{{ xhairConsoleCode }}</pre>
+
+          <div class="panel-head">
+            <h2>autoexec.cfg</h2>
+            <div class="head-actions">
+              <button class="btn btn-ghost btn-sm" @click="copyXhairAutoexec">
+                <Icon name="copy" :size="13" /> 复制片段
+              </button>
+            </div>
+          </div>
+          <p class="hint">
+            粘到 <span class="mono">left4dead2\cfg\autoexec.cfg</span>，每次开游戏自动生效。
+          </p>
+          <pre class="xh-code mono">{{ xhairAutoexec }}</pre>
         </div>
       </div>
     </div>
@@ -7918,39 +7912,26 @@ function copyXhairAutoexec() {
 
 /* ===================== 自定义准星 ===================== */
 
-/* 上排两栏（预览 / 参数），交付整块占满一行；卡片随窗口自适应，不出纵向滚动条 */
+/* 三栏：预览 / 参数 / 交付。窄屏时依次竖排 */
 .xh-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 0.9fr);
+  grid-template-columns: minmax(260px, 1fr) minmax(270px, 0.9fr) minmax(300px, 1.15fr);
   gap: 14px;
   align-items: start;
 }
 
-.xh-code-panel {
-  grid-column: 1 / -1;
-}
-
-/* 控制台代码与 autoexec.cfg 并排，矮窗口里两段高度取较大者而非相加 */
-.xh-code-cols {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 20px;
-  /* 默认 stretch 让两列等高，再由 .xh-code { flex: 1 } 把代码块撑到同样高 */
-}
-
-.xh-code-col {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.xh-code-col .xh-code {
-  flex: 1;
+@media (max-width: 1180px) {
+  .xh-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  /* 交付那栏内容多，单独占满一行 */
+  .xh-code-panel {
+    grid-column: 1 / -1;
+  }
 }
 
 @media (max-width: 760px) {
-  .xh-grid,
-  .xh-code-cols {
+  .xh-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .xh-code-panel {
