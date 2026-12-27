@@ -179,39 +179,71 @@ fn hue_of(text: &str) -> f32 {
     h as f32
 }
 
-/// 原版 ToggleSwitch（40×22，白色圆钮 16×16）
+/// 对齐主线 ToggleSwitch（40×22，16×16 圆钮；雾璃打开态为 90° 主色渐变 + 半透明白边与内高光）
 pub(crate) fn toggle_switch(on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let t = crate::theme::cur();
+    let inset_base = rune::Shadow {
+        x: 0.0,
+        y: 1.0,
+        blur: 2.0,
+        spread: 0.0,
+        color: Color::BLACK.alpha(0.18),
+        inset: true,
+    };
     let mut track = el()
         .size(40.0, 22.0)
         .radius(999.0)
-        .border(
-            1.0,
-            if on {
-                crate::theme::tok::ok()
-            } else {
-                crate::theme::tok::border_strong()
-            },
-        )
+        .border(1.0, t.switch_border)
+        .box_shadow(inset_base)
         .cursor(rune::Cursor::Pointer)
         .label(if on { "已启用，点击禁用" } else { "已禁用，点击启用" })
         .on_press(press);
-    track = if on {
-        track.gradient(crate::theme::cur().switch_on, crate::theme::tok::ok())
+    if on {
+        if t.wuli {
+            // [data-skin="wuli"] #app .toggle.on：渐变收在 padding-box，边框改为半透明白细线
+            let (g1, g2) = crate::theme::accent_grad(&t);
+            track = track
+                .border(1.0, Color::WHITE.alpha(0.22))
+                .linear_gradient(std::f32::consts::FRAC_PI_2, [(0.0, g1), (1.0, g2)])
+                .box_shadow(rune::Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 0.0,
+                    spread: 0.0,
+                    color: Color::WHITE.alpha(0.26),
+                    inset: true,
+                });
+        } else {
+            // 留白皮肤：`--switch-on` 是纵向绿色渐变，`.toggle.on` 借 `--ok` 做边框
+            let (g1, g2) = if t.dark {
+                (crate::theme::c("#3ea862"), crate::theme::c("#2f8a4f"))
+            } else {
+                (crate::theme::c("#40b26a"), crate::theme::c("#2f9e57"))
+            };
+            track = track.border(1.0, t.ok).gradient(g1, g2);
+        }
     } else {
-        track.fill(crate::theme::cur().switch_track)
+        track = track.fill(t.switch_track);
+    }
+    let knob_shadow = if t.wuli {
+        0.24
+    } else if t.dark {
+        0.50
+    } else {
+        0.28
     };
     track.child(
         el()
             .pin(Some(if on { 20.0 } else { 2.0 }), Some(2.0), None, None)
             .size(16.0, 16.0)
             .radius(999.0)
-            .fill(Color::WHITE)
+            .fill(t.switch_knob)
             .box_shadow(rune::Shadow {
                 x: 0.0,
                 y: 1.0,
                 blur: 3.0,
                 spread: 0.0,
-                color: crate::theme::tok::shadow().alpha(0.28),
+                color: crate::theme::tok::shadow().alpha(knob_shadow),
                 inset: false,
             }),
     )
