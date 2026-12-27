@@ -9,7 +9,7 @@ import type { EgressMode } from "@/composables/useLibrary";
 import { useVerify } from "@/composables/useVerify";
 import { ask } from "@/composables/useConfirm";
 import type { ChunkProgress, DownloadItem, DownloadTask } from "@/types";
-import { formatBytes, formatRelative, hueOf, scaledThumb } from "@/utils";
+import { archiveLabel, archiveWarning, formatBytes, formatRelative, hueOf, scaledThumb } from "@/utils";
 import { isEveryStep, stepNames } from "@/verify-steps";
 
 const emit = defineEmits<{
@@ -1448,6 +1448,9 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
                 <span>已下成的 {{ doneItemCount(task) }} 个文件已经入库</span>
               </template>
               <template v-else>
+                <span v-if="task.archive" class="archive-note" :title="archiveWarning(task.archive)">
+                  <Icon name="alert" :size="12" /> {{ archiveLabel(task.archive) }} 压缩包
+                </span>
                 <span>{{ doneMessage(task) }}</span>
                 <span v-if="doneStat(task)" class="progress-stat">{{ doneStat(task) }}</span>
               </template>
@@ -2569,6 +2572,21 @@ function lanesOf(task: DownloadTask, limit = MAX_LANES): Lane[] {
   gap: 10px;
   font-size: 11px;
   color: var(--text-2);
+}
+
+.archive-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: help;
 }
 
 .progress-stat {

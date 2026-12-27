@@ -238,6 +238,11 @@ export interface ModEntry {
    * 是用户的决定。没选过为 null，界面按「当前版本 > 最新那版」回退。单份的 MOD 恒为 null。
    */
   activeVersion?: string | null;
+  /**
+   * 非 VPK 但按魔数确认为压缩包的格式（`zip` / `7z` / `rar` …）；VPK 为 null。
+   * 压缩包只在列表里存档展示，不能启用/推送，并提示不要运行其中的可执行文件。
+   */
+  archive?: string | null;
 }
 
 export interface GameLocation {
@@ -1756,6 +1761,8 @@ export interface DownloadTask {
   collectionId: string | null;
   /** 父合集任务的 key（子任务才有）：前端据此把子任务从列表里藏起来 */
   parent: string | null;
+  /** 落盘文件按魔数识别为压缩包时的格式（`zip` / `7z` …）；VPK 为 null */
+  archive?: string | null;
 }
 
 /** 批量删除的结果（`mod_delete_many`） */

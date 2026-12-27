@@ -19,6 +19,8 @@ import type {
   QcReport,
 } from "@/types";
 import {
+  archiveLabel,
+  archiveWarning,
   basename,
   copyText,
   flattenKeyValues,
@@ -1108,11 +1110,16 @@ watch(
                 @blur="commitEdit()"
               />
               <h2 v-else class="title copyable" title="点击复制标题" @click="copyTitle">{{ title }}</h2>
-              <button v-if="!editing" class="title-edit framed" title="重命名（留空恢复原名）" @click="startEdit">
+              <button
+                v-if="!editing && !viewMod.archive"
+                class="title-edit framed"
+                title="重命名（留空恢复原名）"
+                @click="startEdit"
+              >
                 <Icon name="pencil" :size="13" />
               </button>
               <button
-                v-if="!editing"
+                v-if="!editing && !viewMod.archive"
                 class="title-verify framed"
                 :disabled="verifyBusy"
                 title="校验：查工坊、检查更新、解析包并算 sha1"
@@ -1129,7 +1136,10 @@ watch(
             <div class="chips">
               <span class="chip" :class="{ on: mod.enabled }">
                 <i class="dot" />
-                {{ mod.enabled ? "已启用" : "已禁用" }}
+                {{ viewMod.archive ? "仅存档" : mod.enabled ? "已启用" : "已禁用" }}
+              </span>
+              <span v-if="viewMod.archive" class="chip danger" :title="archiveWarning(viewMod.archive)">
+                <Icon name="alert" :size="11" /> {{ archiveLabel(viewMod.archive) }} 压缩包
               </span>
               <span v-if="fromWorkshop" class="chip info chip-split">
                 <button
@@ -1162,9 +1172,17 @@ watch(
               <span v-if="viewMod.priorityRank !== null" class="chip">
                 加载顺序 #{{ viewMod.priorityRank + 1 }}
               </span>
-              <span v-if="!viewMod.valid" class="chip danger">
+              <span v-else-if="!viewMod.valid" class="chip danger">
                 <Icon name="alert" :size="11" /> 文件异常
               </span>
+            </div>
+
+            <div v-if="viewMod.archive" class="archive-warning">
+              <Icon name="alert" :size="16" />
+              <div>
+                <strong>{{ archiveLabel(viewMod.archive) }} 压缩包 · 不支持推送到游戏</strong>
+                <p>{{ archiveWarning(viewMod.archive) }}</p>
+              </div>
             </div>
 
             <div v-if="error" class="error">
@@ -1435,8 +1453,8 @@ watch(
               </p>
             </section>
 
-            <!-- 拆包分析 -->
-            <section class="block">
+            <!-- 拆包分析（压缩包没有 VPK 目录树，不提供分析/质检） -->
+            <section v-if="!viewMod.archive" class="block">
               <div class="block-head">
                 <h4>
                   拆包分析
@@ -1489,7 +1507,7 @@ watch(
               一层、E05 目录名写错 …），结论写进 meta.json，列表上的红标和「无效」
               筛选都读那份。
             -->
-            <section class="block">
+            <section v-if="!viewMod.archive" class="block">
               <button class="qc-entry" :class="qcReport?.verdict ?? 'none'" @click="qcOpen = true">
                 <Icon name="shield" :size="13" class="qc-entry-icon" />
                 <span class="qc-entry-label">质检</span>
@@ -2166,6 +2184,30 @@ watch(
   height: 5px;
   border-radius: 50%;
   background: currentColor;
+}
+
+.archive-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-top: 12px;
+  padding: 11px 12px;
+  border-radius: 9px;
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-line);
+  color: var(--danger-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.archive-warning strong {
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.archive-warning p {
+  margin: 3px 0 0;
 }
 
 .error {

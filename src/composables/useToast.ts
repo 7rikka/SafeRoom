@@ -27,6 +27,8 @@ export function useToast() {
     dismiss,
     success: (msg: string) => push("success", msg),
     error: (msg: string) => push("error", msg, 4200),
+    /** 安全警告：文案较长，多留一会儿让人看清 */
+    warn: (msg: string) => push("error", msg, 6500),
     info: (msg: string) => push("info", msg),
   };
 }

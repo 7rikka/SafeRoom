@@ -1130,6 +1130,10 @@ pub struct ModEntry {
     /// MOD 上没意义，恒为 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_version: Option<String>,
+    /// 非 VPK 但识别为压缩包时的格式（`zip` / `7z` / `rar` …）。
+    /// 这种条目只在 MOD 列表里做下载存档展示，不能启用、不能推送进游戏。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<String>,
 }
 
 /// 拆包分析：不真正解压，只读目录树统计。
@@ -1256,15 +1260,29 @@ fn collect_vpks(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
 struct Candidate {
     rel: String,
     abs: PathBuf,
-    /// `None` 表示 vpk 直接躺在库根（游戏库平铺）：那层目录里是整个库，
+    /// `None` 表示文件直接躺在库根（游戏库平铺）：那层目录里是整个库，
     /// 收集下来既没用又占内存
     siblings: Option<Vec<(String, u64, u64)>>,
+}
+
+/// 扫描时判断一个文件是不是该收进 MOD 列表：VPK 或魔数确认为压缩包。
+/// 只看扩展名不够——工坊有些「.vpk」实际是 zip，而且不能把随便一个 .txt 收进来。
+fn is_candidate(path: &Path, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".vpk") {
+        // 名字写 .vpk 但内容是压缩包时，也按压缩包收（下载时已按魔数改名，这里兜住手工放的）
+        return true;
+    }
+    crate::archive::ArchiveKind::EXTS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+        && crate::archive::sniff(path).is_some()
 }
 
 fn scan_candidates(addons_dir: &Path) -> Vec<Candidate> {
     let mut out = Vec::new();
 
-    // 根层文件：游戏库平铺的 `addons/123.vpk`
+    // 根层文件：游戏库平铺的 `addons/123.vpk`（或手工放进去的压缩包）
     if let Ok(entries) = std::fs::read_dir(addons_dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -1274,7 +1292,10 @@ fn scan_candidates(addons_dir: &Path) -> Vec<Candidate> {
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
-            if name.starts_with('.') || !name.to_ascii_lowercase().ends_with(".vpk") {
+            if name.starts_with('.') {
+                continue;
+            }
+            if !is_candidate(&path, &name) {
                 continue;
             }
             out.push(Candidate {
@@ -1319,7 +1340,7 @@ fn scan_candidates(addons_dir: &Path) -> Vec<Candidate> {
                 let Ok(meta) = file.metadata() else {
                     continue;
                 };
-                if name.to_ascii_lowercase().ends_with(".vpk") {
+                if is_candidate(&file.path(), &name) {
                     vpks.push((name.clone(), file.path()));
                 }
                 siblings.push((name, meta.len(), mtime_ms(&meta)));
@@ -1462,6 +1483,15 @@ fn truncate_chars(s: &str, max: usize) -> String {
 pub fn load_mod(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> ModEntry {
     let meta = read_folder_meta(abs_path);
     let mut entry = entry_skeleton(rel_name, abs_path, list);
+    // 压缩包不是 VPK：照样进列表（带安全警告），但永不启用、不参与版本组/推送。
+    // 元数据（工坊标题、封面、简介等）仍从同目录 meta.json 带出，显示和解压出的内容一致。
+    if let Some(kind) = crate::archive::detect(abs_path) {
+        entry.archive = Some(kind.ext().to_string());
+        entry.enabled = false;
+        entry.valid = true;
+        entry.has_image = cover_path_with(abs_path, meta.as_ref()).is_some();
+        return finish_entry(entry, meta.as_ref());
+    }
     match VpkArchive::open(abs_path) {
         Ok(vpk) => fill_from_vpk(&mut entry, abs_path, meta.as_ref(), &vpk),
         Err(err) => {
@@ -1702,6 +1732,7 @@ fn entry_skeleton(rel_name: &str, abs_path: &Path, list: &dyn EnabledSource) -> 
         group_id: None,
         versions: 1,
         active_version: None,
+        archive: None,
     };
 
     entry
@@ -2258,7 +2289,11 @@ fn load_mod_cached(
         // 不碰 vpk 的 mtime，缓存里存着会一直是旧状态
         entry.file_name = rel_name.to_string();
         entry.abs_path = abs_path.to_string_lossy().to_string();
-        entry.enabled = list.is_enabled(rel_name, true);
+        entry.enabled = if entry.archive.is_some() {
+            false
+        } else {
+            list.is_enabled(rel_name, true)
+        };
         return entry;
     }
 
@@ -2346,6 +2381,9 @@ fn finalize_versions(addons_dir: &Path, mods: &mut [ModEntry]) {
     let mut names: std::collections::HashMap<String, std::collections::HashSet<String>> =
         std::collections::HashMap::new();
     for entry in mods.iter() {
+        if entry.archive.is_some() {
+            continue;
+        }
         let file = entry
             .file_name
             .rsplit(['/', '\\'])
@@ -2378,6 +2416,9 @@ fn finalize_versions(addons_dir: &Path, mods: &mut [ModEntry]) {
     let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (idx, entry) in mods.iter().enumerate() {
+        if entry.archive.is_some() {
+            continue;
+        }
         groups
             .entry(version_base(&entry.file_name))
             .or_default()

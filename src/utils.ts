@@ -312,3 +312,13 @@ export function flattenKeyValues(node: KvNode): Array<{ label: string; value: st
   walk(node, "");
   return rows;
 }
+
+/** 压缩包格式对应的显示名 */
+export function archiveLabel(ext?: string | null): string {
+  return (ext ?? "压缩包").toUpperCase();
+}
+
+/** 压缩包条目的安全提示：仅存档展示、不支持推送，且不要运行里面的可执行文件 */
+export function archiveWarning(ext?: string | null): string {
+  return `这是 ${archiveLabel(ext)} 压缩包，仅作为下载存档展示，不支持推送到游戏。解压后请先检查内容，不要随意运行压缩包中的可执行文件。`;
+}

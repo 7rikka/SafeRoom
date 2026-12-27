@@ -25,7 +25,7 @@ import { promptText } from "@/composables/usePrompt";
 import type { ContextMenuItem } from "@/context-menu";
 import { translateTag } from "@/tags";
 import type { FilterKey, ListItem, ModEntry, ModGroup, ModList, ModUpdate, QcReport } from "@/types";
-import { formatBytes, formatRelative, isLocalMod } from "@/utils";
+import { archiveWarning, formatBytes, formatRelative, isLocalMod } from "@/utils";
 
 const emit = defineEmits<{
   (e: "open-detail", mod: ModEntry): void;
@@ -1224,6 +1224,9 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
   const targets = targetsOf(mod);
   const n = targets.length;
   const withCount = (text: string) => (n > 1 ? `${text}（${n} 个）` : text);
+  // 压缩包只作存档展示：启停 / 校验 / 质检 / 合集 / 清单都不可用，避免误推送到游戏
+  const archiveTarget = targets.find((m) => !!m.archive);
+  const archiveBlocked = !!archiveTarget;
   const items: ContextMenuItem[] = [
     {
       key: "open",
@@ -1236,24 +1239,39 @@ function openRowMenu(mod: ModEntry, event: MouseEvent) {
       key: "toggle",
       label: mod.enabled ? "禁用" : "启用",
       icon: "check",
-      disabled: n !== 1,
+      disabled: n !== 1 || archiveBlocked,
+      hint: archiveTarget ? archiveWarning(archiveTarget.archive) : undefined,
       action: () => toggle(mod),
     },
     {
       key: "verify",
       label: withCount("校验"),
       icon: "shield",
+      disabled: archiveBlocked,
       action: () => void verifyMods(targets),
     },
     {
       key: "qc",
       label: withCount("质检"),
       icon: "shield",
+      disabled: archiveBlocked,
       action: () => void qcMods(targets),
     },
     { key: "d1", divider: true, label: "" },
-    { key: "group", label: withCount("加入合集"), icon: "package", children: groupItems(targets) },
-    { key: "list", label: withCount("添加到清单"), icon: "list", children: listItems(targets) },
+    {
+      key: "group",
+      label: withCount("加入合集"),
+      icon: "package",
+      disabled: archiveBlocked,
+      children: groupItems(targets),
+    },
+    {
+      key: "list",
+      label: withCount("添加到清单"),
+      icon: "list",
+      disabled: archiveBlocked,
+      children: listItems(targets),
+    },
     { key: "d2", divider: true, label: "" },
     {
       key: "delete",

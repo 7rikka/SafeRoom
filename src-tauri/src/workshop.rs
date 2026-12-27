@@ -4790,9 +4790,14 @@ fn verify_download(path: &Path, expected: u64, wants_vpk: bool, id: &str) -> App
         if !ok {
             let _ = std::fs::remove_file(path);
             return Err(AppError::other(format!(
-                "物品 {id} 下载到的不是 VPK 文件（可能是错误页或被网络中断），已删除。"
+                "物品 {id} 下载到的既不是 VPK 也不是已知压缩包（可能是错误页或被网络中断），已删除。"
             )));
         }
+    } else if crate::archive::sniff(path).is_none() {
+        let _ = std::fs::remove_file(path);
+        return Err(AppError::other(format!(
+            "物品 {id} 下载到的既不是 VPK 也不是已知压缩包（可能是错误页或被网络中断），已删除。"
+        )));
     }
     Ok(())
 }
@@ -5698,8 +5703,7 @@ pub fn download(
         .and_then(|f| Path::new(f).extension().and_then(|e| e.to_str()))
         .unwrap_or("vpk")
         .to_ascii_lowercase();
-    // 统一命名成 `<id>.<ext>`，和游戏自己下载工坊物品的命名一致
-    let dest = work_dir.join(format!("{id}.{ext}"));
+    // 最终文件名在下载完嗅过魔数后再定（接口给的 ext 可能和实际内容不符）；
     // 半成品写 `.part`：暂停时它会留在库里，用最终文件名会被 MOD 列表当成一个坏 mod
     let part = work_dir.join(format!("{id}.{ext}.part"));
 
@@ -5933,7 +5937,15 @@ pub fn download(
         return Ok(DownloadOutcome::Paused { offsets, part });
     }
 
-    verify_download(&part, remote.size, ext == "vpk", id)?;
+    // 工坊接口给的 `filename` 不一定和直链内容一致（有些物品写 `.vpk`，
+    // 实际 CDN 下发的是 `.zip` 工具包/整合包）。以文件头魔数为准决定最终落盘扩展名，
+    // 这样压缩包不会被当成坏 VPK 删掉，而是按真实格式入库、以受限形态展示。
+    let detected = crate::archive::sniff(&part);
+    let final_ext = detected
+        .map(|kind| kind.ext().to_string())
+        .unwrap_or_else(|| ext.clone());
+    let dest = work_dir.join(format!("{id}.{final_ext}"));
+    verify_download(&part, remote.size, final_ext == "vpk", id)?;
 
     // 字节已全部落盘（长度 / 魔数也过了），但进校验前强制补一拍满进度。
     //
@@ -5981,8 +5993,8 @@ pub fn download(
     // 长度和魔数都过了不代表内容对：sha1 跟直链里那串指纹比一遍（取不到才退回 CRC）
     let mut verified = false;
     let mut sha1_by_file: HashMap<String, String> = HashMap::new();
-    if ext == "vpk" {
-        let expected = url_sha1(&url);
+    let expected = url_sha1(&url);
+    if final_ext == "vpk" {
         match verify_with_progress(
             report,
             &part,
@@ -5992,7 +6004,7 @@ pub fn download(
         ) {
             Ok(sha1) => {
                 if let Some(hash) = sha1 {
-                    sha1_by_file.insert(format!("{rel_prefix}{id}.{ext}"), hash);
+                    sha1_by_file.insert(format!("{rel_prefix}{id}.{final_ext}"), hash);
                 }
             }
             Err(err) => {
@@ -6001,20 +6013,35 @@ pub fn download(
             }
         }
         verified = true;
+    } else if settings.verify_downloads {
+        // 压缩包没有 VPK 目录树/CRC 可校，有直链指纹时仍逐字节比一次 sha1
+        if let Some(want) = expected.as_deref() {
+            report("verifying", None, "校验指纹…", &ProgressSnapshot::default());
+            let got = crate::l4d2::addons::file_sha1(&part)?;
+            if !got.eq_ignore_ascii_case(want) {
+                let _ = std::fs::remove_file(&part);
+                return Err(AppError::other(format!(
+                    "物品 {id} 压缩包内容与直链指纹不一致，已删除，请重试下载。"
+                )));
+            }
+            sha1_by_file.insert(format!("{rel_prefix}{id}.{final_ext}"), got);
+        }
+        verified = true;
     }
     // Windows 上 rename 不覆盖已存在的目标，先删
     if dest.exists() {
         let _ = std::fs::remove_file(&dest);
     }
     std::fs::rename(&part, &dest)?;
-    // 非 VPK（zip / 7z 这类工具包）照样落盘，但要直说是「压缩包」：
-    // MOD 列表只认 vpk，不说清楚用户会以为没下成功。
-    let done_msg = if ext == "vpk" {
-        "已完成"
-    } else {
-        "已完成（压缩包 / 工具包，需手动解压使用）"
+    // 压缩包照样落盘，但要直说清楚：仅存档展示、不能推送，且警惕里面的可执行文件
+    let done_msg = match detected {
+        Some(kind) => format!(
+            "已完成（{} 压缩包，仅存档展示；不要随意运行压缩包中的可执行文件）",
+            kind.label()
+        ),
+        None => "已完成".to_string(),
     };
-    report("done", Some(100.0), done_msg, &ProgressSnapshot::default());
+    report("done", Some(100.0), &done_msg, &ProgressSnapshot::default());
 
     Ok(DownloadOutcome::Done(DownloadReport {
         id: id.to_string(),
@@ -6022,7 +6049,7 @@ pub fn download(
         threads,
         library_id,
         library_path: target_dir.to_string_lossy().to_string(),
-        files: vec![format!("{rel_prefix}{id}.{ext}")],
+        files: vec![format!("{rel_prefix}{id}.{final_ext}")],
         elapsed_ms: started.elapsed().as_millis() as u64,
         sha1: sha1_by_file,
         verified,
