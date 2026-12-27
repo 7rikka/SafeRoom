@@ -19,3 +19,4 @@ pub mod verify_hud;
 pub mod lists_extra;
 pub mod server_rules;
 pub mod menu;
+pub mod tray_menu;

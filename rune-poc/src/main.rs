@@ -435,6 +435,14 @@ struct App {
     perf_hide_at: Option<Instant>,
     /// 启动时是否已按 settings.windowState 恢复过窗口位置
     win_restored: bool,
+    /// 自绘托盘菜单当前悬停的动作
+    tray_menu_hover: Option<&'static str>,
+    /// 自绘托盘菜单刚弹出的时刻（用于忽略弹出瞬间误报的失焦）
+    tray_menu_opened_at: u64,
+    /// 是否已经发起过自绘托盘菜单窗口的创建
+    tray_menu_creating: bool,
+    /// 启动时刻，用于把托盘菜单窗口的创建推迟到首帧稳定后
+    boot_at: Instant,
     // ---- 工坊页 ----
     /// 鼠标侧键上一次状态（检测上升沿）
     xbtn_back: bool,
@@ -5478,6 +5486,62 @@ impl App {
         );
     }
 
+    /// 建自绘托盘菜单小窗（对齐主线 tray.rs 的 menu_window）：一直藏着复用，
+    /// 首次右键由 `tray_menu_open_at` 摆位显示。创建失败退回系统原生菜单。
+    fn ensure_tray_menu(&mut self, tx: &mut Tx) {
+        #[cfg(windows)]
+        if tray::menu_handle().is_none() {
+            tx.open_shared_window(
+                rune::SharedWindowSpec::new(
+                    "tray-menu",
+                    "SafeRoom 菜单",
+                    (
+                        views::tray_menu::WIN_W,
+                        views::tray_menu::WIN_H,
+                    ),
+                    views::tray_menu::tray_menu_view,
+                )
+                .options(
+                    rune::WindowOptions::default()
+                        .visible(false)
+                        .borderless(true)
+                        .resizable(false)
+                        .always_on_top(true),
+                )
+                .open_inactive()
+                .on_created(|h| crate::tray::register_menu_handle(h))
+                .on_open_failed(|_s: &mut App, _reason, _tx| {
+                    crate::tray::fallback_to_native_menu();
+                })
+                .on_focus(|s: &mut App, focused, _tx| {
+                    // 主线：窗口失焦即收起；弹出瞬间 Windows 可能先报一次 false，忽略 200ms
+                    if !focused && now_ms().saturating_sub(s.tray_menu_opened_at) > 200 {
+                        crate::tray::hide_menu();
+                        s.tray_menu_hover = None;
+                    }
+                })
+                .on_key_capture(|s: &mut App, key, _tx| {
+                    if matches!(key.key, rune::Key::Escape) {
+                        crate::tray::hide_menu();
+                        s.tray_menu_hover = None;
+                        true
+                    } else {
+                        false
+                    }
+                }),
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = tx;
+    }
+
+    /// 托盘右键：把自绘菜单摆到指针旁并弹出（物理像素坐标来自托盘线程）。
+    fn tray_menu_open_at(&mut self, px: i32, py: i32) {
+        self.tray_menu_opened_at = now_ms();
+        self.tray_menu_hover = None;
+        tray::show_menu_at(px, py);
+    }
+
     /// 关窗 / 退出前把内存里记住的窗口位置写进 settings.json（对齐主线 window_state::save）
     fn flush_window_state(&mut self) {
         if let Some(state) = window_state::flush() {
@@ -7052,6 +7116,10 @@ fn init() -> App {
         perf_hover: false,
         perf_hide_at: None,
         win_restored: false,
+        tray_menu_hover: None,
+        tray_menu_opened_at: 0,
+        tray_menu_creating: false,
+        boot_at: Instant::now(),
         xbtn_back: false,
         xbtn_fwd: false,
         ws_tab: 1,
@@ -7567,6 +7635,13 @@ pub fn mode_for_view(view: usize) -> usize {
 }
 
 /// 调试窗口自己的 poll：处理设置页「关闭后台日志窗口」的请求。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn debug_poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     if s.dbg_close_requested {
         s.dbg_close_requested = false;
@@ -7634,6 +7709,11 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
             s.debug_mode_applied = true;
             s.open_debug_window(tx);
         }
+    }
+    // 首帧（含 GPU / 字体 / 库扫描初始化）彻底稳定后再建自绘托盘菜单小窗
+    if !s.tray_menu_creating && s.boot_at.elapsed() >= Duration::from_secs(2) {
+        s.tray_menu_creating = true;
+        s.ensure_tray_menu(tx);
     }
     let df = DBG_FRAMES.load(Ordering::Relaxed);
     if df > 0 {
@@ -9128,13 +9208,8 @@ fn main() {
             }
         });
     // 托盘图标在 run() 期间必须保持存活（Tray 一 drop 图标就从通知区移除）
-    let tray = match tray::setup(&app.handle()) {
-        Ok(t) => Some(t),
-        Err(e) => {
-            eprintln!("托盘图标创建失败：{e}");
-            None
-        }
-    };
+    if let Err(e) = tray::setup(&app.handle()) {
+        eprintln!("托盘图标创建失败：{e}");
+    }
     app.run();
-    drop(tray);
 }
