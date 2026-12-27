@@ -5497,19 +5497,21 @@ fn sec_about(s: &App, k: &Kit) -> El {
     let cpu = std::thread::available_parallelism()
         .map(|n| format!("{} 核", n.get()))
         .unwrap_or_else(|_| "—".to_owned());
+    // 主线 .env-grid 里除「网络状态」外的值都带 .mono（12px Cascadia Mono / lh 19.2），
+    // 键是 11.5px / lh 18.4；Rune 之前值也用 11.5px 无衬线，字重和行距都偏小偏紧。
     let env_rows = [
-        ("操作系统", sys.os.clone()),
-        ("系统架构", sys.arch.clone()),
-        ("应用版本", ver.clone()),
-        ("WebView2", "Rune 自绘".to_owned()),
-        ("界面缩放", format!("{}×", zoom)),
-        ("系统语言", sys.lang.clone()),
-        ("时区", sys.tz.clone()),
-        ("网络状态", "在线".to_owned()),
-        ("CPU 逻辑核数", cpu),
-        ("总内存", sys.mem.clone()),
+        ("操作系统", sys.os.clone(), true),
+        ("系统架构", sys.arch.clone(), true),
+        ("应用版本", ver.clone(), true),
+        ("WebView2", "Rune 自绘".to_owned(), true),
+        ("界面缩放", format!("{}×", zoom), true),
+        ("系统语言", sys.lang.clone(), true),
+        ("时区", sys.tz.clone(), true),
+        ("网络状态", "在线".to_owned(), false),
+        ("CPU 逻辑核数", cpu, true),
+        ("总内存", sys.mem.clone(), true),
     ];
-    for (key, val) in env_rows {
+    for (key, val, mono) in env_rows {
         env = env.child(
             row()
                 .w_full()
@@ -5517,14 +5519,21 @@ fn sec_about(s: &App, k: &Kit) -> El {
                 .child(
                     row().w(88.0).child(
                         text(key.to_owned())
-                            .font(TextStyle::new(11.5, 400.0))
+                            .font(TextStyle::new(11.5, 400.0).lh(18.4))
                             .color(c.text_faint),
                     ),
                 )
                 .child(
                     row().w(0.0).grow(1.0).min_w(0.0).child(
                         text(val)
-                            .font(TextStyle::new(11.5, 400.0))
+                            .font(if mono {
+                                TextStyle::new(12.0, 400.0)
+                                    .mono()
+                                    .tracking(-0.2)
+                                    .lh(19.2)
+                            } else {
+                                TextStyle::new(11.5, 400.0).lh(18.4)
+                            })
                             .color(c.text_muted)
                             .truncate(),
                     ),
