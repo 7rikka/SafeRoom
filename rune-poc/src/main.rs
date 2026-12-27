@@ -9513,6 +9513,9 @@ fn main() {
     // 直接使用链接进 exe 的图标资源（与主线一致），避免任务栏读取默认空图标
     rune::set_app_icon_resource(1);
     let spec = AppSpec {
+        // 主线 tauri.conf.json minWidth 1100 / minHeight 700，按 1.25× 折算到 Rune 布局坐标
+        // （同准星页断点与标题栏断点）；否则引擎默认只有 420×400，窗口能缩到把界面挤坏。
+        min_size: Some((880.0, 560.0)),
         fonts: &[],
         families: (
             // 主线 --font 在 Chromium 下西文 Segoe UI Variable Display、中文 Microsoft YaHei。
