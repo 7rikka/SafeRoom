@@ -9344,8 +9344,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         raw_page
     };
-    // 页面背景：底色 + 竖向渐变之上叠两层径向光斑（对齐主线 body::before 的 --bg-layer）。
-    // Rune 每个元素只挂一层径向渐变，所以第二层放在不滚动的 body 容器上（坐标换算到 body 内）。
+    // 页面背景：底色 + 竖向渐变之上叠径向光斑（对齐主线 body::before 的 --bg-layer）。
+    // Rune 每个元素只挂一层径向渐变，所以第一层挂在 root，其余每层套一层不滚动的
+    // 全尺寸透明容器；坐标换算到标题栏下方，与主线整窗百分比一致。
     let radials = theme::bg_radials(&s.applied);
     let mut root = col()
         .key("app")
@@ -9373,20 +9374,24 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
             [(0.0, r.color), (r.end, r.color.alpha(0.0))],
         );
     }
-    let mut body = row().key("body").w_full().grow(1.0).min_h(0.0);
-    if let Some(r) = radials.get(1) {
-        let wh = s.win_h.max(1.0);
-        let bh = (wh - TITLEBAR_H).max(1.0);
+    let mut body: El = row().key("body").w_full().grow(1.0).min_h(0.0).child(page);
+    let wh = s.win_h.max(1.0);
+    let bh = (wh - TITLEBAR_H).max(1.0);
+    for (i, r) in radials.iter().enumerate().skip(1).rev() {
         let cy = (r.center[1] * wh - TITLEBAR_H) / bh;
-        body = body.radial_gradient(
-            [r.center[0], cy],
-            r.radius,
-            [(0.0, r.color), (r.end, r.color.alpha(0.0))],
-        );
+        body = col()
+            .key(format!("bg-radial-{i}"))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .radial_gradient(
+                [r.center[0], cy],
+                r.radius,
+                [(0.0, r.color), (r.end, r.color.alpha(0.0))],
+            )
+            .child(body);
     }
-    let mut root = root
-        .child(titlebar(s, cx))
-        .child(body.child(page));
+    let mut root = root.child(titlebar(s, cx)).child(body);
     if s.perf_hover && s.settings.show_fps.unwrap_or(false) {
         root = root.child(perf::perf_card(s, k));
     }

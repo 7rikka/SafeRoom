@@ -775,6 +775,18 @@ pub fn bg_radials(app: &Appearance) -> Vec<BgRadial> {
                     color: a2.alpha(0.14),
                     end: 0.64,
                 },
+                BgRadial {
+                    center: [0.88, 0.94],
+                    radius: [720.0, 640.0],
+                    color: a1.alpha(0.12),
+                    end: 0.68,
+                },
+                BgRadial {
+                    center: [0.02, 0.96],
+                    radius: [560.0, 520.0],
+                    color: a2.alpha(0.10),
+                    end: 0.68,
+                },
             ]
         }
         (Skin::Wuli, true) => {
@@ -791,6 +803,18 @@ pub fn bg_radials(app: &Appearance) -> Vec<BgRadial> {
                     radius: [620.0, 520.0],
                     color: a2.alpha(0.16),
                     end: 0.66,
+                },
+                BgRadial {
+                    center: [0.86, 0.96],
+                    radius: [760.0, 640.0],
+                    color: a1.alpha(0.18),
+                    end: 0.68,
+                },
+                BgRadial {
+                    center: [0.02, 0.98],
+                    radius: [560.0, 520.0],
+                    color: a2.alpha(0.10),
+                    end: 0.68,
                 },
             ]
         }
