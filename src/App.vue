@@ -421,7 +421,11 @@ function openVpkFromDetail(path: string) {
       @create-library="showCreateLibrary = true"
     />
     <div class="shell">
-      <main class="main" :class="{ 'no-page-anim': noPageAnim }" :style="pageStyle">
+      <main
+        class="main"
+        :class="{ 'no-page-anim': noPageAnim, 'main-settings': view === 'settings' }"
+        :style="pageStyle"
+      >
         <!--
           每个页面常驻（v-show），切页是「新页整块盖上来 + 旧页原位淡出」。
           没有换成 v-if / 动态组件：六个视图都带着自己的一次性状态（滚动位置、

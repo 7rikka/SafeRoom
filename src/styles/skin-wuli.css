@@ -388,6 +388,21 @@
   padding: 0;
 }
 
+/*
+ * 设置页的顶部 25px 随内容一起滚走，不常驻在标题栏下面。
+ * 雾璃的 `.main { margin: 25px }` 会让滚动时标题栏下永远留一条露出紫色底色的横带，
+ * 而 Rune 的 25px 是 .head 的内边距、滚过就没了。这里把顶部 margin 挪到 .head 上：
+ * 顶部静止时位置不变，一滚起来卡片和左侧目录就贴到标题栏下沿。
+ */
+[data-skin="wuli"] #app .main.main-settings {
+  margin-top: 0;
+  height: calc(100% - 25px);
+}
+
+[data-skin="wuli"] #app .main.main-settings .view > .head {
+  padding: 47px 0 0;
+}
+
 /* 设置页的 .view-inner 同样不再叠第二道留白 */
 [data-skin="wuli"] #app .main .view-inner {
   padding: 0;
