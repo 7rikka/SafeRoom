@@ -1819,7 +1819,8 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                 s.motion_preview = s.motion_preview.wrapping_add(1);
             },
         )
-        .w(236.0)
+        // 主线 `.pm-effects` 是 repeat(3, minmax(0,1fr))：三列等分，第二行只占两列
+        .w_frac(1.0 / 3.0)
         .items_start()
         .child(
             text(label.to_owned())
@@ -1846,9 +1847,13 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
     }
 
     let ms = s.set_motion_ms.clamp(100, 600);
-    let fill_w = 616.0 * (ms as f32 - 100.0) / 500.0;
+    let ratio = (ms as f32 - 100.0) / 500.0;
+    // 与主线 `.pm-range { flex:1; min-width:0 }` 一致：滑杆随卡片宽度收缩，
+    // 填充与滑块用比例宽度定位，不再写死 616px（缩放 / 窄窗时不溢出）。
     let slider = el()
-        .w(616.0)
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
         .h(14.0)
         .cursor(rune::Cursor::Pointer)
         .label("切页动画时长")
@@ -1872,23 +1877,33 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         .child(
             el()
                 .pin(Some(0.0), Some(5.0), None, None)
-                .size(616.0, 4.0)
+                .w_full()
+                .h(4.0)
                 .radius(2.0)
                 .fill(crate::theme::tok::border()),
         )
         .child(
             el()
                 .pin(Some(0.0), Some(5.0), None, None)
-                .size(fill_w.max(4.0), 4.0)
+                .w_frac(ratio)
+                .h(4.0)
                 .radius(2.0)
                 .fill(accent()),
         )
         .child(
             el()
-                .pin(Some((fill_w - 6.0).max(0.0)), Some(1.0), None, None)
-                .size(12.0, 12.0)
-                .radius(999.0)
-                .fill(accent()),
+                .pin(Some(0.0), Some(1.0), None, None)
+                .w_full()
+                .h(12.0)
+                .pr(12.0)
+                .child(
+                    el().w_frac(ratio).h(12.0).justify_end().child(
+                        el()
+                            .size(12.0, 12.0)
+                            .radius(999.0)
+                            .fill(accent()),
+                    ),
+                ),
         );
 
     let eases = [
@@ -2001,7 +2016,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                 .gap(14.0)
                 .mt(8.0)
                 .child(
-                    row().w(0.0).grow(1.0).min_w(0.0).child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
                         text("预览和真正切页用的是同一套规则。视差方向跟着导航顺序走，擦入固定从左往右；模糊是每帧重绘，MOD 库那种长列表切过去可能会掉一帧。".to_owned())
                             .font(TextStyle::new(11.5, 400.0))
                             .color(c.text_faint)
