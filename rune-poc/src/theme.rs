@@ -956,6 +956,9 @@ pub mod tok {
     pub fn dark() -> bool {
         cur().dark
     }
+    pub fn wuli() -> bool {
+        cur().wuli
+    }
     use super::{cur, over, Color};
     pub fn accent() -> Color {
         cur().accent
@@ -1032,6 +1035,50 @@ pub mod tok {
     /// 雾璃皮肤列表区底色（主线 `--glass-panel-strong` = 84% 白）
     pub fn glass_strong() -> Color {
         over(Color::WHITE, 0.84, cur().bg)
+    }
+    /// 工具栏按钮底（主线 `--glass-btn`；雾璃浅 66% 白 / 深 7% 白，留白用 `--panel-2`）
+    pub fn glass_btn() -> Color {
+        let t = cur();
+        if !t.wuli {
+            t.panel2
+        } else if t.dark {
+            Color::WHITE.alpha(0.07)
+        } else {
+            Color::WHITE.alpha(0.66)
+        }
+    }
+    /// 工具栏按钮悬停底（主线 `--glass-btn-hover`）
+    pub fn glass_btn_hover() -> Color {
+        let t = cur();
+        if !t.wuli {
+            t.panel3
+        } else if t.dark {
+            Color::WHITE.alpha(0.13)
+        } else {
+            Color::WHITE.alpha(0.90)
+        }
+    }
+    /// 工具栏玻璃描边（主线 `--glass-line`）
+    pub fn glass_line() -> Color {
+        let t = cur();
+        if !t.wuli {
+            t.border
+        } else if t.dark {
+            Color::WHITE.alpha(0.09)
+        } else {
+            super::c("#1f2430").alpha(0.075)
+        }
+    }
+    /// 分段控件 / 视图切换选中底（主线 `--seg-active-bg`）
+    pub fn seg_active_bg() -> Color {
+        let t = cur();
+        if !t.wuli {
+            if t.dark { super::c("#232935") } else { Color::WHITE }
+        } else if t.dark {
+            over(t.accent, 0.18, super::c("#232330"))
+        } else {
+            Color::WHITE
+        }
     }
     pub fn input_bg() -> Color {
         cur().input_bg

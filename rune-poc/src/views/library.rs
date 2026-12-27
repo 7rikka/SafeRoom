@@ -469,29 +469,49 @@ fn tool_button(
     danger_on: bool,
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
-    let (fill, border, fg, icfg, hover) = if on && danger_on {
+    // 主线雾璃皮肤 `[data-skin=wuli] .view > .toolbar .btn` 把背景/描边统一锁在
+    // --glass-btn / --glass-line，普通 `.on` 不改底色；「删除选中」`.del-many.on`
+    // 只把文字改 --danger-text（留白皮肤还会叠 --danger-soft / --danger-line）。
+    use crate::theme::tok;
+    let wuli = tok::wuli();
+    let (fill, border, fg, icfg, hover_fill, hover_border) = if danger_on && !on {
         (
-            crate::theme::tok::danger().alpha(0.09),
-            crate::theme::tok::danger().alpha(0.28),
-            accent_text_c(),
-            accent_text_c(),
-            crate::theme::tok::danger().alpha(0.14),
+            tok::glass_btn(),
+            tok::glass_line(),
+            text2_c(),
+            faint_c(),
+            tok::glass_btn_hover(),
+            if wuli { tok::accent_line() } else { k.c.border_strong },
         )
-    } else if on {
-        (
-            crate::theme::tok::accent().alpha(0.08),
-            crate::theme::tok::accent().alpha(0.3),
-            accent_text_c(),
-            accent_text_c(),
-            crate::theme::tok::accent().alpha(0.12),
-        )
+    } else if danger_on && on {
+        let fg = tok::danger_text();
+        if wuli {
+            (
+                tok::glass_btn(),
+                tok::glass_line(),
+                fg,
+                fg,
+                tok::glass_btn_hover(),
+                tok::accent_line(),
+            )
+        } else {
+            (
+                tok::danger_soft(),
+                tok::danger_line(),
+                fg,
+                fg,
+                tok::danger_soft(),
+                tok::danger_line(),
+            )
+        }
     } else {
         (
-            crate::theme::tok::panel2(),
-            border_c(),
-            crate::theme::tok::text(),
+            tok::glass_btn(),
+            tok::glass_line(),
+            tok::text(),
             faint_c(),
-            crate::theme::tok::panel3(),
+            tok::glass_btn_hover(),
+            if wuli { tok::accent_line() } else { k.c.border_strong },
         )
     };
     let mut b = row()
@@ -513,11 +533,56 @@ fn tool_button(
         b = b.opacity(0.45);
     } else {
         b = b
-            .hover_fill(hover)
+            .hover_fill(hover_fill)
+            .hover_border(hover_border)
             .cursor(rune::Cursor::Pointer)
             .on_press(press);
     }
     b
+}
+
+/// 工具栏「加载顺序」：主线 `.prio-btn`，未选时灰字，开启时主色软底 + 主色描边
+fn prio_tool_button(
+    k: &Kit,
+    on: bool,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    use crate::theme::tok;
+    let (fill, border, fg, icfg, hover_fill) = if on {
+        (
+            tok::accent_soft(),
+            tok::accent_line(),
+            tok::accent_text(),
+            tok::accent_text(),
+            tok::accent_soft(),
+        )
+    } else {
+        (
+            tok::glass_btn(),
+            tok::glass_line(),
+            text2_c(),
+            faint_c(),
+            tok::glass_btn_hover(),
+        )
+    };
+    row()
+        .h(28.0)
+        .px(10.0)
+        .gap(5.0)
+        .center_y()
+        .radius(11.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(hover_fill)
+        .cursor(rune::Cursor::Pointer)
+        .label("加载顺序".to_owned())
+        .child(icon(&SWAP, 13.0).color(icfg))
+        .child(
+            text("加载顺序".to_owned())
+                .font(TextStyle::new(12.5, 500.0))
+                .color(fg),
+        )
+        .on_press(press)
 }
 
 /// 工具栏「标签」按钮：点开筛选弹层；选中标签时高亮并显示数量徽章
@@ -582,8 +647,8 @@ fn filter_seg(s: &App, k: &Kit) -> El {
         .gap(2.0)
         .center_y()
         .radius(11.0)
-        .fill(accent().alpha(0.06))
-        .border(1.0, border_c());
+        .fill(crate::theme::tok::fill())
+        .border(1.0, crate::theme::tok::glass_line());
     for (i, label) in s.filter_labels.iter().enumerate() {
         let active = s.filter == i;
         let (name, count) = label.rsplit_once(' ').unwrap_or((label.as_str(), ""));
@@ -602,7 +667,7 @@ fn filter_seg(s: &App, k: &Kit) -> El {
             });
         if active {
             b = b
-                .fill(crate::theme::tok::panel3())
+                .fill(crate::theme::tok::seg_active_bg())
                 .box_shadow(rune::Shadow {
                     x: 0.0,
                     y: 1.0,
@@ -617,13 +682,21 @@ fn filter_seg(s: &App, k: &Kit) -> El {
         b = b.child(
             text(name.to_owned())
                 .font(TextStyle::new(12.0, 400.0))
-                .color(c.text_base),
+                .color(if active {
+                    crate::theme::tok::text()
+                } else {
+                    crate::theme::tok::text2()
+                }),
         );
         if !count.is_empty() {
             b = b.child(
                 text(count.to_owned())
                     .font(TextStyle::new(10.5, 400.0))
-                    .color(accent_text_c()),
+                    .color(if active {
+                        crate::theme::tok::accent_text()
+                    } else {
+                        crate::theme::tok::text3()
+                    }),
             );
         }
         out = out.child(b);
@@ -658,8 +731,8 @@ fn toolbar(s: &App, k: &Kit) -> El {
             }));
         if active {
             b = b
-                .fill(crate::theme::tok::panel())
-                .border(1.0, border_c())
+                .fill(crate::theme::tok::seg_active_bg())
+                .border(1.0, crate::theme::tok::border())
                 .box_shadow(rune::Shadow {
                     x: 0.0,
                     y: 1.0,
@@ -754,13 +827,9 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 )
                 .child(icon(&ARROW_DOWN, 12.0).color(text2_c())),
         )
-        .child(tool_button(
+        .child(prio_tool_button(
             k,
-            "加载顺序",
-            &SWAP,
             s.order_editing,
-            false,
-            false,
             |s: &mut App, _tx: &mut Tx| {
                 if s.order_editing {
                     s.order_editing = false;
@@ -854,11 +923,11 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .gap(2.0)
                 .center_y()
                 .radius(11.0)
-                .fill(accent().alpha(0.06))
-                .border(1.0, border_c())
+                .fill(crate::theme::tok::fill())
+                .border(1.0, crate::theme::tok::glass_line())
+                .child(view_btn(1, &LIST, "表格"))
                 .child(view_btn(0, &GRID, "大图"))
-                .child(view_btn(2, &GALLERY, "缩略图"))
-                .child(view_btn(1, &LIST, "表格")),
+                .child(view_btn(2, &GALLERY, "缩略图")),
         )
 }
 
