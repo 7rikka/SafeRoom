@@ -1673,6 +1673,16 @@ fn render_enum_struct_array(
 /// 扩展依赖结构：`.data` 里是 4 个 cell（name 串地址 / file 串地址 / autoload / required）。
 /// 可选扩展（如 `__ext_voice` / `voicehook.ext`）在源码里显式声明，若丢弃则这些字符串
 /// 既不出现在输出里，也丢了插件对扩展的依赖关系。
+/// 把编译器自动生成的 `__ext_*` / `__pl_*` 声明整段转成注释：
+/// 这些符号由 spcomp 按 `#include` 自动生成，照抄成 `public Extension:...` 会触发
+/// E021 重复定义；转成注释后字符串仍留在伪源码里，可被搜索与覆盖率统计命中。
+fn comment_lines(s: &str) -> String {
+    s.lines()
+        .map(|l| if l.trim().is_empty() { "//".to_string() } else { format!("// {l}") })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn extension_declarations(image: &SmxImage) -> String {
     let data = &image.data;
     if data.len() < 16 {
@@ -1716,7 +1726,7 @@ fn extension_declarations(image: &SmxImage) -> String {
     if out.is_empty() {
         return String::new();
     }
-    format!("// ---- 扩展依赖（.data 中的 Extension 结构） ----\n{out}\n")
+    format!("// ---- 扩展依赖（.data 中的 Extension 结构） ----\n{}\n", comment_lines(&out))
 }
 
 /// 还原 `public SharedPlugin:__pl_xxx = { name = ..., file = ..., required = ... }`
@@ -1764,7 +1774,7 @@ fn plugin_dependency_declarations(image: &SmxImage) -> String {
     if out.is_empty() {
         return String::new();
     }
-    format!("// ---- 插件依赖（.data 中的 SharedPlugin 结构） ----\n{out}\n")
+    format!("// ---- 插件依赖（.data 中的 SharedPlugin 结构） ----\n{}\n", comment_lines(&out))
 }
 
 /// `.dbg.globals` 里混入了函数符号：其 `address` 是代码字节地址（= `start_pc * 4`），
@@ -1917,6 +1927,98 @@ pub fn global_declarations(image: &SmxImage) -> String {
     format!(
         "{ext}// ---- 全局字符串表（由 .data 段指针表还原的初始化式） ----\n{out}\n{anon}"
     )
+}
+
+/// 给伪源码里引用、却没被字符串表段声明的具名全局补声明（否则 E017）。
+/// `.dbg.globals` 中的标量/句柄/普通数组全局在 `global_declarations` 里不会输出，
+/// 而字节码的 `load.pri` / `stor.pri` 直接引用它们的名字，回编译必然缺符号。
+fn missing_global_declarations(image: &SmxImage, globals_src: &str, body: &str) -> String {
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut tok = String::new();
+    for c in body.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            tok.push(c);
+        } else if !tok.is_empty() {
+            used.insert(std::mem::take(&mut tok));
+        }
+    }
+    if !tok.is_empty() {
+        used.insert(tok);
+    }
+    // 从 methodmap native 名推导「成员 -> 所属 methodmap」：`ConVar.BoolValue.get` → BoolValue: ConVar
+    let mut member_types: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for n in &image.natives {
+        let parts: Vec<&str> = n.split('.').collect();
+        if parts.len() >= 2 && includes::METHODMAP_TYPES.contains(&parts[0]) {
+            member_types.entry(parts[1]).or_insert(parts[0]);
+        }
+    }
+    // 具名 pubvar 与 .dbg.globals 都是源码里的全局符号；后者中的字符串表已由
+    // global_declarations 输出，这里只补标量/句柄/普通数组。三个内建 pubvar
+    // 由 sourcemod 头文件声明，不能再定义一次。
+    let builtin_pubvars = ["MaxClients", "NULL_STRING", "NULL_VECTOR"];
+    let mut names: Vec<&str> = image
+        .globals
+        .iter()
+        .filter(|g| !is_func_symbol(g))
+        .map(|g| g.name.as_str())
+        .chain(image.pubvars.iter().map(|p| p.name.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut out = String::new();
+    for name in names {
+        if name.is_empty()
+            || name.starts_with("__")
+            || name == "myinfo"
+            || name == "cellmin"
+            || builtin_pubvars.contains(&name)
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || name.chars().next().map_or(true, |c| c.is_ascii_digit())
+            || !used.contains(name)
+        {
+            continue;
+        }
+        // 已在字符串表段声明过（跳过，避免重复定义 E021）
+        if globals_src.lines().any(|l| {
+            let t = l.trim_start();
+            (t.starts_with("static ") || t.starts_with("int ") || t.starts_with("char "))
+                && (t.contains(&format!("{name}[")) || t.contains(&format!("{name} =")))
+        }) {
+            continue;
+        }
+        let decl = if body.contains(&format!("{name}[")) {
+            let is_str = name.starts_with("g_s")
+                || name.starts_with("s_")
+                || name.contains("name")
+                || name.contains("path")
+                || name.contains("str");
+            if is_str {
+                format!("char {name}[1024]")
+            } else {
+                format!("int {name}[1024]")
+            }
+        } else {
+            let mut mapped = None;
+            for (member, mtype) in &member_types {
+                if body.contains(&format!("{name}.{member}")) {
+                    mapped = Some(*mtype);
+                    break;
+                }
+            }
+            match mapped {
+                Some(t) => format!("{t} {name}"),
+                None => format!("int {name}"),
+            }
+        };
+        out.push_str(&decl);
+        out.push_str(";\n");
+    }
+    if out.is_empty() {
+        String::new()
+    } else {
+        format!("// ---- 标量/句柄全局声明 ----\n{out}\n")
+    }
 }
 
 /// 匿名（无调试符号）的字符串指针表：编译器会做死代码消除，未在代码中被引用的
@@ -2140,7 +2242,12 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
     if !globals_src.is_empty() {
         full.push_str(&globals_src);
     }
-    full.push_str(&sanitize_reserved_idents(&pseudo.full));
+    let body = sanitize_reserved_idents(&pseudo.full);
+    let extra_decls = missing_global_declarations(image, &globals_src, &body);
+    if !extra_decls.is_empty() {
+        full.push_str(&extra_decls);
+    }
+    full.push_str(&body);
     analysis.pseudo_source = full;
     analysis.stats = SmxStats {
         sections: analysis.sections.len(),

@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::disasm::{DisasmResult, Instr};
+use super::includes::STOCK_FUNCTIONS;
 use super::{SmxImage, SmxMethod, SmxVar};
 
 #[derive(Default)]
@@ -495,7 +496,7 @@ fn un(op: &str, a: &str) -> String {
 /// - 字节访问：`*(char*)(base + k)` → `base[k]`（`\`*(char*)\`` 只做 byte 读取）
 /// 只处理「基址是简单标识符/下标、偏移是常量或 `i * 4`」的形态，其余保持原样，
 /// 避免把真正的指针运算误改成下标。
-fn deref_index(expr: &str) -> Option<String> {
+fn deref_index(expr: &str, image: &SmxImage) -> Option<String> {
     // 剥掉外层多余括号与可选 `(char*)` 前缀
     let mut inner = expr.trim();
     let mut byte = false;
@@ -503,15 +504,16 @@ fn deref_index(expr: &str) -> Option<String> {
         byte = true;
         inner = rest.trim();
     }
-    while let Some(rest) = inner.strip_prefix('(') {
-        if !rest.ends_with(')') {
-            break;
-        }
-        // 只有括号真的包住整体时才剥：`(buf + i)` 的 `)` 在末尾且深度归零
-        if paren_balanced(&rest[..rest.len() - 1]) {
-            inner = rest[..rest.len() - 1].trim();
-        } else {
-            break;
+    inner = strip_outer_parens(inner);
+    // 两个常量相加是取全局地址：`const.pri 7964; add.c 8; load.i` → 全局名
+    if let Some((a, b)) = inner.split_once(" + ") {
+        if let (Ok(x), Ok(y)) = (a.trim().parse::<i64>(), b.trim().parse::<i64>()) {
+            let addr = x + y;
+            if addr >= 16 {
+                if let Some(g) = known_global_name(image, addr as i32) {
+                    return Some(g);
+                }
+            }
         }
     }
     let is_ident = |s: &str| {
@@ -526,18 +528,21 @@ fn deref_index(expr: &str) -> Option<String> {
         return if is_ident(bare) { Some(format!("{bare}[0]")) } else { None };
     };
     let base = base.trim().trim_start_matches('&').trim();
+    let off = off.trim();
+    // 常量在前：`*((4 + this_arg))` → `this_arg[1]`（反过来仍按常规处理）
     if !is_ident(base) {
+        let swapped = strip_outer_parens(off);
+        if is_ident(swapped) {
+            if let Ok(v) = base.parse::<i64>() {
+                if byte || v % 4 == 0 {
+                    let idx = if byte { v } else { v / 4 };
+                    return Some(format!("{swapped}[{idx}]"));
+                }
+            }
+        }
         return None;
     }
-    let off = off.trim();
-    let mut off_clean = off;
-    while let Some(rest) = off_clean.strip_prefix('(') {
-        if rest.ends_with(')') && paren_balanced(&rest[..rest.len() - 1]) {
-            off_clean = rest[..rest.len() - 1].trim();
-        } else {
-            break;
-        }
-    }
+    let off_clean = strip_outer_parens(off);
     let index = if let Ok(v) = off.parse::<i64>() {
         // 常量偏移：cell 访问按 4 字节换算，字节访问直接用
         if byte {
@@ -549,9 +554,10 @@ fn deref_index(expr: &str) -> Option<String> {
             (v / 4).to_string()
         }
     } else if let Some(sym) = off_clean.strip_suffix(" * 4") {
-        // `*(base + (i * 4))` 这类 idxaddr 结果：cell 下标就是 i
+        // `*(base + (i * 4))` 这类 idxaddr 结果：cell 下标就是 i；
+        // 复合下标如 `(1 + j) * 4` / `(client * 11) * 4` 同样可还原成 `base[1 + j]`。
         let s = sym.trim();
-        if s.is_empty() || s.contains(' ') {
+        if s.is_empty() || s.contains("/*undef*/") {
             return None;
         }
         s.to_string()
@@ -562,6 +568,85 @@ fn deref_index(expr: &str) -> Option<String> {
         return None;
     };
     Some(format!("{base}[{index}]"))
+}
+
+/// 剥掉所有真正包住整个表达式的外层括号（支持嵌套如 `((a + b))`）。
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        if !t.starts_with('(') || !t.ends_with(')') {
+            break;
+        }
+        let mut depth = 0i32;
+        let mut wraps_all = false;
+        for (i, c) in t.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        wraps_all = i + 1 == t.len();
+                        break;
+                    }
+                    if depth < 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !wraps_all {
+            break;
+        }
+        s = &t[1..t.len() - 1];
+    }
+    s.trim()
+}
+
+/// 把 `&x` / `(*x)` / `*(x)` 这类 C 形态左值还原成 SourcePawn 变量名 `x`。
+fn lvalue_of(s: &str) -> String {
+    let mut t = s.trim();
+    loop {
+        let before = t;
+        if let Some(rest) = t.strip_prefix('&') {
+            t = rest.trim();
+        }
+        if let Some(rest) = t.strip_prefix("(*") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                if paren_balanced(inner) {
+                    t = inner.trim();
+                }
+            }
+        }
+        if let Some(rest) = t.strip_prefix("*(") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                if paren_balanced(inner) {
+                    let bare = strip_outer_parens(inner).trim_start_matches('&').trim();
+                    if !bare.is_empty()
+                        && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        t = bare;
+                    }
+                }
+            }
+        }
+        if let Some(rest) = t.strip_prefix("*(char*)(") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                if paren_balanced(inner) {
+                    let bare = strip_outer_parens(inner).trim_start_matches('&').trim();
+                    if !bare.is_empty()
+                        && bare.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '[' || c == ']')
+                    {
+                        t = bare;
+                    }
+                }
+            }
+        }
+        if t == before {
+            break;
+        }
+    }
+    t.to_string()
 }
 
 /// 括号是否配平（去掉外层括号后用来判断括号是否真的包住整个表达式）。
@@ -858,25 +943,28 @@ fn step(
 
         "load.s.pri" | "lref.s.pri" => {
             let name = local_name_ex(image, method_idx, a0, ins.addr, imp);
-            st.pri = if ins.name.starts_with("lref") { format!("(*{name})") } else { name };
+            // lref 取的是按引用传参的**值**：SourcePawn 的 `int &v` 形参在源码里
+            // 直接写 `v` 即可，旧版输出 `(*v)` 会被 spcomp 判为非法指针解引用（E029）。
+            // ALT 侧常作为 stor.i / movs 的目标地址，保留 `&name` 形态供后面化简。
+            st.pri = name;
         }
         "load.s.alt" | "lref.s.alt" => {
             let name = local_name_ex(image, method_idx, a0, ins.addr, imp);
-            st.alt = if ins.name.starts_with("lref") { format!("(*{name})") } else { name };
+            st.alt = if ins.name.starts_with("lref") { format!("&{name}") } else { name };
         }
         "load.pri" => st.pri = global_name(image, a0),
         "load.alt" => st.alt = global_name(image, a0),
         // 解引用：优先还原成数组下标 `arr[i]`，识别不出再保留 `*addr` 形态
         "load.i" => {
-            st.pri = match deref_index(&st.pri) {
+            st.pri = match deref_index(&st.pri, image) {
                 Some(v) => v,
-                None => un("*", &st.pri),
+                None => lvalue_of(&un("*", &st.pri)),
             }
         }
         "lodb.i" => {
-            st.pri = match deref_index(&format!("(char*)({})", st.pri)) {
+            st.pri = match deref_index(&format!("(char*)({})", st.pri), image) {
                 Some(v) => v,
-                None => un("*(char*)", &st.pri),
+                None => lvalue_of(&un("*(char*)", &st.pri)),
             }
         }
         "load.both" => {
@@ -939,9 +1027,9 @@ fn step(
                     && !p.contains("/*undef*/") && !v.contains("/*undef*/") && !v.contains("undef")
                 {
                     // 写数组元素：`*(base + k) = v` → `base[k] = v`
-                    let lhs = match deref_index(&p) {
+                    let lhs = match deref_index(&p, image) {
                         Some(x) => x,
-                        None => format!("*({p})"),
+                        None => lvalue_of(&format!("*({p})")),
                     };
                     *stmt_out = Some(format!("{lhs} = {v};"));
                 } else {
@@ -957,9 +1045,9 @@ fn step(
                 && !v.contains("/*undef*/") && !v.contains("undef")
             {
                 // 字节写：`*((char*)(base + i)) = v` → `base[i] = v`
-                let lhs = match deref_index(&format!("(char*)({p})")) {
+                let lhs = match deref_index(&format!("(char*)({p})"), image) {
                     Some(x) => x,
-                    None => format!("*((char*)({p}))"),
+                    None => lvalue_of(&format!("*((char*)({p}))")),
                 };
                 *stmt_out = Some(format!("{lhs} = {v};"));
             } else {
@@ -970,10 +1058,11 @@ fn step(
         "sref.s.pri" | "sref.s.alt" => {
             let name = local_name_ex(image, method_idx, a0, ins.addr, imp);
             let val = if ins.name.ends_with("pri") { std::mem::take(&mut st.pri) } else { std::mem::take(&mut st.alt) };
+            let val = lvalue_of(&val);
             *stmt_out = Some(if val.is_empty() {
-                format!("{name}[0] = /*undef*/;")
+                format!("{name} = /*undef*/;")
             } else {
-                format!("{name}[0] = {val};")
+                format!("{name} = {val};")
             });
         }
         // 全局内存自增/自减：`inc <addr>` / `dec <addr>` 只改指定内存单元，
@@ -998,7 +1087,11 @@ fn step(
             // `ldb.i` 还要用同一个地址，如 `arr[i]++; x = arr[i];`）。
             let p = st.pri.clone();
             let op = if ins.name.starts_with("inc") { "++" } else { "--" };
-            *stmt_out = Some(format!("(*({p})){op};"));
+            let lhs = match deref_index(&p, image) {
+                Some(v) => v,
+                None => lvalue_of(&format!("(*({p}))")),
+            };
+            *stmt_out = Some(format!("{lhs}{op};"));
         }
 
         // `push.c N` 有两种用途：
@@ -1028,7 +1121,7 @@ fn step(
         // 编译器用它来生成数组/字符串赋值：`load.s.pri dst; push.pri;
         // const.pri "str"; pop.alt; movs N`（N 是字节数），源码即 `dst = "str"`。
         "movs" => {
-            let dst = st.value_of(&st.alt);
+            let dst = lvalue_of(&st.value_of(&st.alt));
             let src = st.pri.clone();
             if !dst.is_empty() && !src.is_empty() && !dst.starts_with("__heap_") {
                 *stmt_out = Some(format!("{dst} = {src};"));
@@ -1040,7 +1133,13 @@ fn step(
         "xchg" => std::mem::swap(&mut st.pri, &mut st.alt),
         // interpreter.cpp: visitIDXADDR => PRI = ALT + PRI*4; visitLIDX => PRI = *(ALT + PRI*4)
         "idxaddr" => st.pri = bin("+", &st.alt, &bin("*", &st.pri, "4")),
-        "lidx" => st.pri = un("*", &bin("+", &st.alt, &bin("*", &st.pri, "4"))),
+        "lidx" => {
+            let addr = bin("+", &st.alt, &bin("*", &st.pri, "4"));
+            st.pri = match deref_index(&addr, image) {
+                Some(v) => v,
+                None => un("*", &addr),
+            };
+        }
 
         // 操作数方向：legacy 编译器先求左操作数压栈、再求右操作数放 PRI，然后
         // `pop.alt` 把左操作数装进 ALT，因此「不可交换」的指令里 ALT 才是左操作数：
@@ -1127,11 +1226,24 @@ fn step(
             let call = if let Some((_, method)) = name.rsplit_once('.') {
                 if !args.is_empty() {
                     // 接收者句柄是第一个参数，绝不能去掉 `&` 之外的引用形态（本身就不会是 &）
-                    let receiver = args.remove(0);
+                    let receiver = lvalue_of(&args.remove(0));
                     // `Handle.~Handle(x)` 是 `delete x` 的字节码形态；C++ 析构
                     // 语法在 SourcePawn 里非法（E001），还原成 `delete` 才合法。
                     if method.starts_with('~') {
                         format!("delete {receiver}")
+                    } else if (method == "get" || method == "set") && name.matches('.').count() >= 2 {
+                        // `ConVar.BoolValue.get` / `Menu.ExitButton.set` 是 methodmap 的
+                        // 属性访问器 native，源码形态是 `x.BoolValue` / `x.ExitButton = v`，
+                        // 不能照抄成 `x.get()`（E105/E017）。
+                        let prop = name.rsplit_once('.').and_then(|(p, _)| p.rsplit_once('.')).map(|(_, p)| p).unwrap_or("");
+                        let rest: Vec<String> = args.iter().map(|a| strip_ref_arg(a)).collect();
+                        if method == "get" && rest.is_empty() {
+                            format!("{receiver}.{prop}")
+                        } else if method == "set" && rest.len() == 1 {
+                            format!("{receiver}.{prop} = {}", rest[0])
+                        } else {
+                            format!("{receiver}.{method}({})", rest.join(", "))
+                        }
                     } else {
                         let rest: Vec<String> = args.iter().map(|a| strip_ref_arg(a)).collect();
                         format!("{receiver}.{method}({})", rest.join(", "))
@@ -1417,7 +1529,7 @@ impl OutLine {
 }
 
 /// 参数列表：优先用调试符号里的名字；符号缺失的参数按槽位补 `arg_N`。
-fn render_params(m: &SmxMethod, args: &[&SmxVar]) -> String {
+fn render_params(m: &SmxMethod, args: &[&SmxVar], byref_offsets: &BTreeSet<i32>) -> String {
     let want = (m.param_count as usize).max(args.len());
     if want == 0 {
         return String::new();
@@ -1429,7 +1541,12 @@ fn render_params(m: &SmxMethod, args: &[&SmxVar]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for i in 0..fixed_want {
         if let Some(v) = fixed.get(i) {
-            parts.push(format!("{} {}", guess_type(v), v.name));
+            // 按引用传参在字节码里用 lref/sref 访问参数槽，源码需声明 `int &v`
+            if byref_offsets.contains(&v.address) {
+                parts.push(format!("{} &{}", guess_type(v), v.name));
+            } else {
+                parts.push(format!("{} {}", guess_type(v), v.name));
+            }
         } else {
             // 栈帧约定：首个参数在 +12，之后每格 4 字节
             parts.push(format!("int arg_{}", 12 + i * 4));
@@ -1441,7 +1558,7 @@ fn render_params(m: &SmxMethod, args: &[&SmxVar]) -> String {
     parts.join(", ")
 }
 
-fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits) -> String {
+fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits, byref_offsets: &BTreeSet<i32>) -> String {
     let mut out = String::new();
     out.push_str(&format!("// 近似反编译自 {} · {} ({}..{})\n", image.file_name, m.name, m.start, m.end));
     let pub_tag = if m.is_public { "public " } else { "" };
@@ -1451,7 +1568,7 @@ fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits) -> String {
     // `.dbg.locals` 偶尔会漏记某个参数的符号（例如 GetRealClient 少了 client），
     // 这时签名会变成 `()`，而函数体里仍在用 arg_12。按 param_count 与栈帧约定
     // （首个参数在 +12，之后每 4 字节一个）补齐形参，保证签名和函数体一致。
-    let arg_str = render_params(m, &args);
+    let arg_str = render_params(m, &args, byref_offsets);
     out.push_str(&format!("{pub_tag}{ret} {}({arg_str})\n{{\n", safe_method_name(&m.name, m.start)));
 
     // 局部变量按栈地址降序（-4, -8, -12…）即源码声明顺序
@@ -1642,6 +1759,90 @@ fn fold_branches(lines: Vec<OutLine>) -> Vec<OutLine> {
         lines = rebuilt;
     }
     lines
+}
+
+/// SourcePawn 1.12 不再支持 `goto` / 标签（E029）。对无法结构化折叠的 CFG，
+/// 把整个函数体降级成 `while (__sr_pc != 0) { switch (__sr_pc) { case k: if (1) { ... } } }`：
+/// 每条 `goto Lx` 变为 `__sr_pc = <id>; continue;`，块末自然落空则补跳到下一个 case。
+/// `case` 后用 `if (1) { ... }` 包装，既满足 spcomp「case 后只能跟一条语句」（E002），
+/// 又让 `continue` 作用于外层 `while`，语义与原来的顺序落空 + 无条件跳转完全等价。
+fn lower_goto(lines: Vec<OutLine>) -> Vec<OutLine> {
+    if !lines.iter().any(|l| l.is_label || l.text.contains("goto ")) {
+        return lines;
+    }
+    let is_label_text = |t: &str| t.ends_with(':') && t.starts_with('L') && t[1..].chars().all(|c| c.is_ascii_digit());
+    // 标签按出现顺序编号，1 留给入口块（第一个标签之前的语句）
+    let mut ids = std::collections::HashMap::<String, usize>::new();
+    for l in &lines {
+        let t = l.text.trim();
+        if l.is_label || is_label_text(t) {
+            let name = t.trim_end_matches(':').to_string();
+            if !ids.contains_key(&name) {
+                let id = ids.len() + 2;
+                ids.insert(name, id);
+            }
+        }
+    }
+    // 目标缺失时保持原样，避免生成悬空跳转
+    for l in &lines {
+        if let Some(pos) = l.text.find("goto ") {
+            let target = l.text[pos + 5..].trim().trim_end_matches(';').trim();
+            if !ids.contains_key(target) {
+                return lines;
+            }
+        }
+    }
+    let mut pc = String::from("__sr_pc");
+    while lines.iter().any(|l| l.text.contains(&pc)) {
+        pc.push('_');
+    }
+    let mut out = Vec::with_capacity(lines.len() + 20);
+    out.push(OutLine::new(format!("    int {pc} = 1;")));
+    out.push(OutLine::new(format!("    while ({pc} != 0) {{")));
+    out.push(OutLine::new(format!("        switch ({pc}) {{")));
+    let mut last = String::new();
+    let mut case_id = 1usize;
+    out.push(OutLine::new(format!("            case {case_id}: if (1) {{")));
+    for l in &lines {
+        let t = l.text.trim();
+        if l.is_label || is_label_text(t) {
+            let name = t.trim_end_matches(':');
+            let next_id = ids.get(name).copied().unwrap_or(0);
+            let tail = last.trim();
+            if !(tail.ends_with("continue;") || tail.ends_with("return;")) {
+                out.push(OutLine::new(format!("                {pc} = {next_id}; continue;")));
+            }
+            out.push(OutLine::new("            }".into()));
+            case_id = next_id;
+            out.push(OutLine::new(format!("            case {case_id}: if (1) {{")));
+            last.clear();
+            continue;
+        }
+        let emitted = if let Some(rest) = t.strip_prefix("goto ") {
+            let target = rest.trim().trim_end_matches(';').trim();
+            format!("                {pc} = {}; continue;", ids.get(target).copied().unwrap_or(0))
+        } else if let Some((head, rest)) = t.rsplit_once(") goto ") {
+            let target = rest.trim().trim_end_matches(';').trim();
+            format!("                {head}) {{ {pc} = {}; continue; }}", ids.get(target).copied().unwrap_or(0))
+        } else if let Some((head, rest)) = t.rsplit_once(": goto ") {
+            let target = rest.trim().trim_end_matches(';').trim();
+            format!("                {head}: if (1) {{ {pc} = {}; continue; }}", ids.get(target).copied().unwrap_or(0))
+        } else {
+            format!("                {}", l.text)
+        };
+        if !t.is_empty() {
+            last = emitted.clone();
+        }
+        out.push(OutLine::new(emitted));
+    }
+    let tail = last.trim();
+    if !(tail.ends_with("continue;") || tail.ends_with("return;")) {
+        out.push(OutLine::new(format!("                {pc} = 0; continue;")));
+    }
+    out.push(OutLine::new("            }".into()));
+    out.push(OutLine::new("        }".into()));
+    out.push(OutLine::new("    }".into()));
+    out
 }
 
 /// 推导隐式局部槽并把它们塞进 `decl_map`（供初始化语句输出）。
@@ -2162,7 +2363,7 @@ fn decompile_method(
         let mut ended = false;
         while pos < instrs.len() && instrs[pos].addr < end {
             let ins = &instrs[pos];
-            let next_name = instrs.get(pos + 1).map(|x| x.name).unwrap_or("");
+            let _next_name = instrs.get(pos + 1).map(|x| x.name).unwrap_or("");
             let mut stmt = None;
             // 跳转/switch/casetbl 由本循环专门处理（branch_cond / switch_targets），
             // 不需要再丢给 step 产生「未建模指令」噪声；casetbl 本身是跳转表数据。
@@ -2238,7 +2439,14 @@ fn decompile_method(
                 let table_addr = (ins.args.first().copied().unwrap_or(0) as u32) / cell;
                 let (def, cases) = switch_targets(instrs, table_addr, cell);
                 let expr = cur.value_of(&cur.pri);
-                let expr = if expr.is_empty() { "/*pri*/".to_string() } else { expr };
+                // `/*pri*/` 会让 spcomp 直接报 E029；回退成合法常量表达式，
+                // 并在注释里标记需要人工核对 switch 表达式。
+                let expr = if expr.is_empty() || expr.contains("/*undef*/") {
+                    out.push(OutLine::new("// switch 表达式缺失，暂以 0 占位".into()));
+                    "0".to_string()
+                } else {
+                    expr
+                };
                 out.push(OutLine::new(format!("switch ({expr}) {{")));
                 for (val, t) in &cases {
                     out.push(OutLine::new(format!("    case {}: goto {};", case_label(*val), label(*t))));
@@ -2370,7 +2578,7 @@ fn decompile_method(
             flat.extend(block.iter().cloned());
         }
     }
-    let flat = fold_branches(flat);
+    let flat = lower_goto(fold_branches(flat));
 
     for n in note_set {
         if notes.len() < 6 {
@@ -2378,7 +2586,18 @@ fn decompile_method(
         }
     }
 
-    let mut out = emit_header(m, image, &imp);
+    // 按引用传参的参数槽：lref/sref 只在正数栈槽（+12 起）上工作
+    let mut byref_offsets = BTreeSet::new();
+    for ins in instrs {
+        if matches!(ins.name, "lref.s.pri" | "lref.s.alt" | "sref.s.pri" | "sref.s.alt") {
+            if let Some(&a0) = ins.args.first() {
+                if a0 > 0 {
+                    byref_offsets.insert(a0);
+                }
+            }
+        }
+    }
+    let mut out = emit_header(m, image, &imp, &byref_offsets);
     for l in flat {
         out.push_str(&format!("    {}\n", l.text));
     }
@@ -2416,8 +2635,20 @@ pub fn decompile(image: &SmxImage, dis: &DisasmResult) -> DecompileResult {
         let is_operator_helper = m.name.starts_with("operator");
         res.by_method.insert(m.start, code.clone());
         res.notes_by_method.insert(m.start, notes);
+        // spcomp 会把被调用的 stock 函数整段编进 .smx；再次输出同名函数体会与
+        // #include 的 stock 定义重复（E021）。完整 .sp 里把它转成注释保留字符串
+        // 与代码线索，调用点仍由头文件中的 stock 实现解析；单函数视图保持原样。
+        let is_header_stock = STOCK_FUNCTIONS.contains(&m.name.as_str());
         if !is_extension_bootstrap && !is_operator_helper {
-            res.full.push_str(&code);
+            if is_header_stock {
+                for line in code.lines() {
+                    res.full.push_str("// ");
+                    res.full.push_str(line);
+                    res.full.push('\n');
+                }
+            } else {
+                res.full.push_str(&code);
+            }
             res.full.push('\n');
         }
     }
