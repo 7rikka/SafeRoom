@@ -9344,9 +9344,10 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     } else {
         raw_page
     };
-    // 页面背景：底色 + 竖向渐变之上叠径向光斑（对齐主线 body::before 的 --bg-layer）。
-    // Rune 每个元素只挂一层径向渐变，所以第一层挂在 root，其余每层套一层不滚动的
-    // 全尺寸透明容器；坐标换算到标题栏下方，与主线整窗百分比一致。
+    // 页面背景：底色 + 竖向线性渐变作为最底层，之上依次叠四团径向光斑
+    // （对齐主线 body::before 的 --bg-layer：radial×4 在上、linear 在下）。
+    // `gradient` 与 `radial_gradient` 共用同一个视觉槽，直接挂在 root 会互相覆盖；
+    // 各视图也不能再铺不透明渐变，否则会把外层光斑全挡住（此前渐变不一致的根因）。
     let radials = theme::bg_radials(&s.applied);
     let mut root = col()
         .key("app")
@@ -9367,31 +9368,29 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_drop_files::<App>(|s: &mut App, files: &[std::path::PathBuf], _tx: &mut Tx| {
             s.on_files_dropped(files);
         });
-    if let Some(r) = radials.first() {
-        root = root.radial_gradient(
-            r.center,
-            r.radius,
-            [(0.0, r.color), (r.end, r.color.alpha(0.0))],
-        );
-    }
-    let mut body: El = row().key("body").w_full().grow(1.0).min_h(0.0).child(page);
-    let wh = s.win_h.max(1.0);
-    let bh = (wh - TITLEBAR_H).max(1.0);
-    for (i, r) in radials.iter().enumerate().skip(1).rev() {
-        let cy = (r.center[1] * wh - TITLEBAR_H) / bh;
-        body = col()
+    let body: El = row().key("body").w_full().grow(1.0).min_h(0.0).child(page);
+    let mut content = col()
+        .key("shell")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(titlebar(s, cx))
+        .child(body);
+    // 从最后一团往第一团套：第一团在最内层（最先被看到），与 CSS 背景层顺序一致
+    for (i, r) in radials.iter().enumerate().rev() {
+        content = col()
             .key(format!("bg-radial-{i}"))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .radial_gradient(
-                [r.center[0], cy],
+                r.center,
                 r.radius,
                 [(0.0, r.color), (r.end, r.color.alpha(0.0))],
             )
-            .child(body);
+            .child(content);
     }
-    let mut root = root.child(titlebar(s, cx)).child(body);
+    let mut root = root.child(content);
     if s.perf_hover && s.settings.show_fps.unwrap_or(false) {
         root = root.child(perf::perf_card(s, k));
     }

@@ -2222,7 +2222,6 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gradient(tok::bg_top(), tok::bg_bottom())
         .pl(if wuli { 25.0 } else { 26.0 })
         .pt(if wuli { 25.0 } else { 22.0 })
         .pb(if wuli { 25.0 } else { 26.0 })

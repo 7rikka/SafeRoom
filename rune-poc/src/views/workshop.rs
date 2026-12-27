@@ -2972,7 +2972,6 @@ pub fn workshop_view(s: &App, k: &Kit) -> El {
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
         .px(if wuli { 25.0 } else { 26.0 })
         .pt(if wuli { 25.0 } else { 22.0 })
         .pb(if wuli { 25.0 } else { 26.0 })
