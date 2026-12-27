@@ -1606,7 +1606,9 @@ fn field_repr(image: &SmxImage, off: usize, ty: &RttType, elem_end: usize) -> Op
         }
         RttType::Scalar(0x0c) => {
             let u = u32_at(&image.data, off)?;
-            Some(format!("{}f", f32::from_bits(u)))
+            let s = format!("{}", f32::from_bits(u));
+            // SourcePawn 不认 C 的 `0f` / `1f` 后缀（E001），整值补 `.0`
+            Some(if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!("{s}.0") })
         }
         _ => None,
     }
@@ -2004,6 +2006,73 @@ fn anonymous_string_tables(image: &SmxImage, used: &std::collections::HashSet<us
     format!("// ---- 未命名全局字符串表（.data 段匿名指针表还原） ----\n{out}\n")
 }
 
+/// 调试符号里的变量名可能是 SourcePawn 保留字（`this`、`int` 等），
+/// 直接输出 `int this` / `int int` / `return int` 会触发 E001。
+/// 仅替换字符串字面量之外的代码 token，保证声明与引用同步改名且不改动任何字符串常量。
+fn sanitize_reserved_idents(src: &str) -> String {
+    const RESERVED: &[&str] = &[
+        "this", "int", "float", "bool", "char", "void", "Handle", "new", "delete",
+        "return", "if", "else", "for", "while", "switch", "case", "default", "break",
+        "continue", "const", "static", "public", "stock", "native", "sizeof", "view_as",
+        "true", "false", "null", "operator", "enum", "struct", "methodmap", "property",
+    ];
+    const TYPE_KW: &[&str] = &["int", "float", "bool", "char", "void", "Handle", "String", "Float"];
+    // 按 Unicode 字符扫描，绝不能逐字节 push，否则 UTF-8 多字节字符串会被破坏
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut in_str = false;
+    let mut escape = false;
+    let mut prev_word = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_str {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            out.push(c);
+            prev_word.clear();
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let rename = word == "this"
+                || (RESERVED.contains(&word.as_str())
+                    && (TYPE_KW.contains(&prev_word.as_str()) || prev_word == "return"));
+            if rename {
+                out.push_str(&word);
+                out.push_str("_arg");
+                prev_word.clear();
+            } else {
+                out.push_str(&word);
+                prev_word = word;
+            }
+            continue;
+        }
+        out.push(c);
+        if !c.is_ascii_whitespace() {
+            prev_word.clear();
+        }
+        i += 1;
+    }
+    out
+}
+
 /// 由 `SmxImage` 补全反汇编、伪源码与统计，产出最终分析结果。
 pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis {
     let dis = disasm::disassemble(image);
@@ -2071,7 +2140,7 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
     if !globals_src.is_empty() {
         full.push_str(&globals_src);
     }
-    full.push_str(&pseudo.full);
+    full.push_str(&sanitize_reserved_idents(&pseudo.full));
     analysis.pseudo_source = full;
     analysis.stats = SmxStats {
         sections: analysis.sections.len(),

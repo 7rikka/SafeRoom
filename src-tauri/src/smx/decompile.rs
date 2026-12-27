@@ -212,10 +212,11 @@ fn lit(v: i32, image: &SmxImage) -> String {
             return format!("\"{}\"", sanitize(s));
         }
     }
-    // SourcePawn 用 32 位位模式传递 float 常量（如 1.0 -> 0x3f800000）
+    // SourcePawn 用 32 位位模式传递 float 常量（如 1.0 -> 0x3f800000）。
+    // 注意 SourcePawn 不接受 C 的 `1.0f` 后缀（E001），必须写成 `1.0`。
     if matches!(u, 0x3f80_0000 | 0x4000_0000 | 0x4040_0000 | 0x4080_0000) {
         let f = f32::from_bits(u);
-        return format!("{f:.1}f /*{u:#x}*/");
+        return format!("{f:.1} /*{u:#x}*/");
     }
     // 用 i64 判绝对值：v == i32::MIN（0x80000000，常见于位掩码常量）时
     // v.abs() 会在 debug 构建下直接 panic，release 下也仍是负数。
@@ -701,12 +702,27 @@ fn clean_method_name(name: &str) -> String {
     name.rsplit('.').next().unwrap_or(name).to_string()
 }
 
+fn valid_ident(name: &str) -> bool {
+    let mut cs = name.chars();
+    match cs.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => cs.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        _ => false,
+    }
+}
+
+/// 老编译器会生成 `.2920.40000005+0` 这类非标识符函数名，直接输出会触发 E001；
+/// 统一退化为 `sub_<起始地址>`，保证声明与调用点命名一致且合法。
+fn safe_method_name(name: &str, addr: u32) -> String {
+    let n = clean_method_name(name);
+    if valid_ident(&n) { n } else { format!("sub_{addr:04}") }
+}
+
 fn method_name(image: &SmxImage, addr: u32) -> String {
     image
         .methods
         .iter()
         .find(|m| m.start == addr)
-        .map(|m| clean_method_name(&m.name))
+        .map(|m| safe_method_name(&m.name, m.start))
         .unwrap_or_else(|| format!("sub_{addr:04}"))
 }
 
@@ -1112,8 +1128,14 @@ fn step(
                 if !args.is_empty() {
                     // 接收者句柄是第一个参数，绝不能去掉 `&` 之外的引用形态（本身就不会是 &）
                     let receiver = args.remove(0);
-                    let rest: Vec<String> = args.iter().map(|a| strip_ref_arg(a)).collect();
-                    format!("{receiver}.{method}({})", rest.join(", "))
+                    // `Handle.~Handle(x)` 是 `delete x` 的字节码形态；C++ 析构
+                    // 语法在 SourcePawn 里非法（E001），还原成 `delete` 才合法。
+                    if method.starts_with('~') {
+                        format!("delete {receiver}")
+                    } else {
+                        let rest: Vec<String> = args.iter().map(|a| strip_ref_arg(a)).collect();
+                        format!("{receiver}.{method}({})", rest.join(", "))
+                    }
                 } else {
                     format!("{name}()")
                 }
@@ -1430,7 +1452,7 @@ fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits) -> String {
     // 这时签名会变成 `()`，而函数体里仍在用 arg_12。按 param_count 与栈帧约定
     // （首个参数在 +12，之后每 4 字节一个）补齐形参，保证签名和函数体一致。
     let arg_str = render_params(m, &args);
-    out.push_str(&format!("{pub_tag}{ret} {}({arg_str})\n{{\n", clean_method_name(&m.name)));
+    out.push_str(&format!("{pub_tag}{ret} {}({arg_str})\n{{\n", safe_method_name(&m.name, m.start)));
 
     // 局部变量按栈地址降序（-4, -8, -12…）即源码声明顺序
     let mut locals: Vec<&SmxVar> = m.locals.iter().filter(|v| v.vclass_label == "local").collect();
@@ -2388,9 +2410,13 @@ pub fn decompile(image: &SmxImage, dis: &DisasmResult) -> DecompileResult {
         // 又不是合法 SourcePawn 实参。导出完整 .sp 时略过，单函数视图保留。
         let is_extension_bootstrap = (m.name.starts_with("__ext_") || m.name.starts_with("__pl_"))
             && m.name.ends_with("_SetNTVOptional");
+        // `operator*(float,float)` 这类浮点运算符重载是编译期辅助函数，调用点
+        // 已由 operator_overload 折成中缀表达式；把声明照抄出来会形成非法函数名
+        // （E001 / E437）。
+        let is_operator_helper = m.name.starts_with("operator");
         res.by_method.insert(m.start, code.clone());
         res.notes_by_method.insert(m.start, notes);
-        if !is_extension_bootstrap {
+        if !is_extension_bootstrap && !is_operator_helper {
             res.full.push_str(&code);
             res.full.push('\n');
         }
