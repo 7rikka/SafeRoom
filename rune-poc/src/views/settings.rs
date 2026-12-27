@@ -4975,21 +4975,29 @@ fn sec_args(s: &App, k: &Kit) -> El {
     };
 
     let has_raw = !raw.trim().is_empty();
-    let mut copy_args_btn = button(
-        k,
-        "复制",
-        Some(&COPY),
-        BtnKind::Ghost,
-        has_raw,
-        |s: &mut App, tx: &mut Tx| {
+    // 主线 .field-head .args-copy：22px 高、px 7、11.5px 字、13px 图标（比普通 btn-sm 更克制）
+    let mut copy_args_btn = row()
+        .h(22.0)
+        .px(7.0)
+        .gap(7.0)
+        .center_y()
+        .radius(8.0)
+        .hover_fill(crate::theme::cur().hover)
+        .cursor(rune::Cursor::Pointer)
+        .label("复制这段参数原文")
+        .on_press(|s: &mut App, tx: &mut Tx| {
             let text = s.set_args_input.text.trim().to_owned();
             if !text.is_empty() {
                 tx.copy(text);
                 s.toast("参数已复制");
             }
-        },
-    );
-    copy_args_btn = copy_args_btn.label("复制这段参数原文");
+        })
+        .child(icon(&COPY, 13.0).color(c.text_faint))
+        .child(
+            text("复制".to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(c.text_faint),
+        );
     if !has_raw {
         copy_args_btn = copy_args_btn.opacity(0.45);
     }
