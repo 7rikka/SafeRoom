@@ -1486,18 +1486,50 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         let mut acc_row = row().w_full().flex_wrap().gap(6.0);
         for i in 0..7usize {
             let active = accent_idx == i;
-            let (label, hint, from, to) = if i < 6 {
+            // 色点图标按主线 `.accent-dot`：135° 双色渐变、白色细边与下方轻投影；
+            // 「自定义」一律是固定彩虹锥形渐变（from 200deg），不随用户选的色对变化。
+            let (label, hint, dot) = if i < 6 {
                 let a = crate::theme::Accent::ALL[i];
                 let cols = a.cols_with(false, crate::theme::Accent::default_custom());
-                (a.label(), a.hint(), cols.0, cols.1)
+                (
+                    a.label(),
+                    a.hint(),
+                    el()
+                        .size(20.0, 20.0)
+                        .radius(999.0)
+                        .border(1.0, Color::WHITE.alpha(0.55))
+                        .linear_gradient(
+                            std::f32::consts::FRAC_PI_4 * 3.0,
+                            [(0.0, cols.0), (1.0, cols.1)],
+                        ),
+                )
             } else {
+                let wheel = [
+                    (0.0, hex("#7c3aed").unwrap()),
+                    (0.2, hex("#2563eb").unwrap()),
+                    (0.4, hex("#10b981").unwrap()),
+                    (0.6, hex("#f59e0b").unwrap()),
+                    (0.8, hex("#e11d48").unwrap()),
+                    (1.0, hex("#7c3aed").unwrap()),
+                ];
                 (
                     crate::theme::Accent::Custom.label(),
                     crate::theme::Accent::Custom.hint(),
-                    s.set_accent_custom[0],
-                    s.set_accent_custom[1],
+                    el()
+                        .size(20.0, 20.0)
+                        .radius(999.0)
+                        .border(1.0, Color::WHITE.alpha(0.55))
+                        .conic_gradient([0.5, 0.5], 200.0_f32.to_radians(), wheel),
                 )
             };
+            let dot = dot.box_shadow(rune::Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 3.0,
+                spread: 0.0,
+                color: hex("#181422").unwrap().alpha(0.18),
+                inset: false,
+            });
             let mut btn = row()
                 .h(30.0)
                 .pl(5.0)
@@ -1520,13 +1552,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                         s.set_accent_pick = None;
                     }
                 })
-                .child(
-                    el()
-                        .size(20.0, 20.0)
-                        .radius(999.0)
-                        .border(1.0, Color::WHITE.alpha(0.55))
-                        .gradient(from, to),
-                )
+                .child(dot)
                 .child(
                     text(label.to_owned())
                         .font(TextStyle::new(12.0, 500.0))
