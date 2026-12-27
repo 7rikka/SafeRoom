@@ -1052,8 +1052,7 @@ fn quick_block(k: &Kit) -> El {
 
 pub fn home_view(s: &App, k: &Kit) -> El {
     // 留白皮肤：.view padding 22 26 30 + scrollbar-gutter: stable（右侧常驻 10px 槽）。
-    // 雾璃皮肤：[data-skin=wuli] 下 .main 左右各留 12、.view padding-left 24 / right 0，
-    // 于是卡片左缘落在 36、右缘落在窗口宽 -12，内容宽正好和主线 1272 一致。
+    // 雾璃皮肤：[data-skin=wuli] 下 .main 四边各留 25，以右侧为准，上下左与右侧一致。
     let wuli = tokcur().wuli;
     col()
         .key("home-view")
@@ -1064,10 +1063,10 @@ pub fn home_view(s: &App, k: &Kit) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .pl(if wuli { 36.0 } else { 26.0 })
-        .pt(22.0)
-        .pr(if wuli { 12.0 } else { 36.0 })
-        .pb(if wuli { 12.0 } else { 30.0 })
+        .pl(if wuli { 25.0 } else { 26.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
+        .pr(if wuli { 25.0 } else { 36.0 })
+        .pb(if wuli { 25.0 } else { 30.0 })
         .child(page_head(s, k))
         .child(top_row(s, k))
         .child(libs_block(s, k))

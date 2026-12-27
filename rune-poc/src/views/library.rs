@@ -1876,6 +1876,8 @@ fn no_library_empty(_s: &App, k: &Kit) -> El {
 }
 
 pub fn library_view(s: &App, k: &Kit) -> El {
+    // 雾璃皮肤四边留白统一 25px（以右侧为准），留白皮肤维持原有间距
+    let wuli = crate::theme::tok::wuli();
     if s.settings.mod_libraries().is_empty() {
         return col()
             .key("library-view")
@@ -1884,10 +1886,10 @@ pub fn library_view(s: &App, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
-            .pl(24.0)
-            .pr(12.0)
-            .pt(22.0)
-            .pb(18.0)
+            .pl(if wuli { 25.0 } else { 24.0 })
+            .pr(if wuli { 25.0 } else { 12.0 })
+            .pt(if wuli { 25.0 } else { 22.0 })
+            .pb(if wuli { 25.0 } else { 18.0 })
             .child(head(s, k))
             .child(no_library_empty(s, k));
     }
@@ -1898,10 +1900,10 @@ pub fn library_view(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
-        .pl(24.0)
-        .pr(12.0)
-        .pt(22.0)
-        .pb(18.0)
+        .pl(if wuli { 25.0 } else { 24.0 })
+        .pr(if wuli { 25.0 } else { 12.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
+        .pb(if wuli { 25.0 } else { 18.0 })
         .child(head(s, k))
         // 主线雾璃皮肤把 .toolbar 与 .list-area 拼成一张玻璃卡：
         // 上圆角归工具栏、下圆角归列表区，中间不留缝、不叠第二道边框。

@@ -7895,9 +7895,10 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .pb(30.0)
+            .pb(if crate::theme::tok::wuli() { 12.0 } else { 30.0 })
             .child(pane)
     };
+    let wuli = crate::theme::tok::wuli();
     let mut root = col()
         .key("toolbox-view")
         .w_full()
@@ -7905,13 +7906,13 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
-        .px(26.0)
-        .pt(22.0)
+        .px(if wuli { 25.0 } else { 26.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
         .child(head(k))
         .child(tab_bar(s, k))
         .child(body);
     if fill_pane {
-        root = root.pb(30.0);
+        root = root.pb(if wuli { 25.0 } else { 30.0 });
     } else {
         root = root.pb(0.0);
     }

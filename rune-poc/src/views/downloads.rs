@@ -2213,7 +2213,9 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         list = list.child(empty_state(k));
     }
 
-    // 右边预留系统滚动槽宽度，使内容右缘与 master 的 scrollbar-gutter 对齐
+    // 留白皮肤右边预留系统滚动槽宽度，使内容右缘与 master 的 scrollbar-gutter 对齐；
+    // 雾璃皮肤四边统一 25px（以右侧为准）
+    let wuli = tok::wuli();
     col()
         .key("downloads-view")
         .w_full()
@@ -2221,10 +2223,10 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gradient(tok::bg_top(), tok::bg_bottom())
-        .px(26.0)
-        .pt(22.0)
-        .pb(26.0)
-        .pr(35.3)
+        .pl(if wuli { 25.0 } else { 26.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
+        .pb(if wuli { 25.0 } else { 26.0 })
+        .pr(if wuli { 25.0 } else { 35.3 })
         .child(head(s, &active, &history, k))
         .child(summary(&cx, &active, &history))
         .child(
@@ -2236,7 +2238,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .pb(30.0)
+                .pb(if wuli { 25.0 } else { 30.0 })
                 .child(list),
         )
 }

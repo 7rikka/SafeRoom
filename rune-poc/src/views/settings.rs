@@ -5729,10 +5729,11 @@ mod sysinfo_win {
 
 pub fn settings_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
+    let wuli = crate::theme::tok::wuli();
     let head = col()
         .w_full()
-        .px(26.0)
-        .pt(22.0)
+        .px(if wuli { 25.0 } else { 26.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
         .pb(0.0)
         .mb(16.0)
         .gap(3.0)
@@ -5821,8 +5822,8 @@ pub fn settings_view(s: &App, k: &Kit) -> El {
     let stack = col().w(760.0).min_w(0.0).gap(16.0).children(cards);
     let body = row()
         .w(1200.0)
-        .px(26.0)
-        .pb(30.0)
+        .px(if wuli { 25.0 } else { 26.0 })
+        .pb(if wuli { 25.0 } else { 30.0 })
         .gap(20.0)
         .items_start()
         .child(nav)

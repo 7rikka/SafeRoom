@@ -14,15 +14,16 @@ pub fn placeholder_view(s: &App, k: &Kit) -> El {
         5 => ("设置", "游戏目录、访问模式、下载与界面偏好"),
         _ => ("页面", ""),
     };
+    let wuli = crate::theme::tok::wuli();
     col()
         .key("placeholder-view")
         .w_full()
         .h_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(26.0)
-        .pt(22.0)
-        .pb(30.0)
+        .px(if wuli { 25.0 } else { 26.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
+        .pb(if wuli { 25.0 } else { 30.0 })
         .gap(6.0)
         .child(
             text(title.to_owned())

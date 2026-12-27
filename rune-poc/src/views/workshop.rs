@@ -2965,6 +2965,7 @@ pub fn workshop_view(s: &App, k: &Kit) -> El {
     } else {
         resolve_pane(s, k)
     };
+    let wuli = crate::theme::tok::wuli();
     col()
         .key("workshop-view")
         .w_full()
@@ -2972,9 +2973,9 @@ pub fn workshop_view(s: &App, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gradient(crate::theme::tok::bg_top(), crate::theme::tok::bg_bottom())
-        .px(26.0)
-        .pt(22.0)
-        .pb(26.0)
+        .px(if wuli { 25.0 } else { 26.0 })
+        .pt(if wuli { 25.0 } else { 22.0 })
+        .pb(if wuli { 25.0 } else { 26.0 })
         .child(head(s, k))
         .child(pane)
 }
