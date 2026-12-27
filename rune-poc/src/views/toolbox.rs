@@ -764,91 +764,69 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
             )
     };
 
-    let code_part = |title: &str, btn: El, hint: &str, txt: String| -> El {
-        col()
-            .w(0.0)
-            .min_w(0.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .justify_between()
-                    .gap(10.0)
-                    .child(
-                        text(title.to_owned())
-                            .font(TextStyle::new(13.0, 600.0).tracking(0.3))
-                            .color(c.text_base),
-                    )
-                    .child(btn),
-            )
-            .child(
-                text(hint.to_owned())
-                    .font(TextStyle::new(11.0, 400.0))
-                    .color(c.text_faint)
-                    .wrap(),
-            )
-            // 与主线 `.xh-code-col .xh-code { flex: 1 }` 一致：两段代码框等高
-            .child(code_box(txt).grow(1.0))
-    };
-
-    // 与主线一致：上排「预览 / 参数」两栏，交付整块占满一行、内部两段代码并排
-    let col3 = col()
+    let head3 = row()
         .w_full()
-        .px(16.0)
-        .pt(15.0)
-        .pb(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .fill(crate::theme::tok::panel())
-        .border(1.0, c.border_base)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
         .child(
-            row().w_full().gap(20.0).child(
-                code_part(
-                    "控制台代码",
-                    button(
-                        k,
-                        "复制代码",
-                        Some(&COPY),
-                        BtnKind::Primary,
-                        true,
-                        xh_copy_handler(code_console, "控制台代码"),
-                    ),
-                    "进游戏按 ~ 呼出控制台，整段粘进去回车即可生效",
-                    console_code,
-                )
-                .grow(1.0),
-            )
-            .child(
-                code_part(
-                    "autoexec.cfg",
-                    button(
-                        k,
-                        "复制片段",
-                        Some(&COPY),
-                        BtnKind::Ghost,
-                        true,
-                        xh_copy_handler(code_autoexec, "autoexec.cfg 片段"),
-                    ),
-                    "粘到 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效。",
-                    autoexec,
-                )
-                .grow(1.0),
-            ),
-        );
+            text("控制台代码".to_owned())
+                .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                .color(c.text_base),
+        )
+        .child(button(
+            k,
+            "复制代码",
+            Some(&COPY),
+            BtnKind::Primary,
+            true,
+            xh_copy_handler(code_console.clone(), "控制台代码"),
+        ));
 
-    col()
-        .w_full()
-        .gap(14.0)
+    let col3 = xh_card(k, head3)
+        .child(
+            text("进游戏按 ~ 呼出控制台，整段粘进去回车即可生效".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        )
+        .child(code_box(console_code))
         .child(
             row()
                 .w_full()
-                .gap(14.0)
-                .items_start()
-                .child(col1.w(0.0).min_w(0.0).flex_basis(0.0).grow(1.0))
-                .child(col2.w(0.0).min_w(0.0).flex_basis(0.0).grow(0.9)),
+                .center_y()
+                .justify_between()
+                .gap(10.0)
+                .mt(4.0)
+                .child(
+                    text("autoexec.cfg".to_owned())
+                        .font(TextStyle::new(13.0, 600.0).tracking(0.3))
+                        .color(c.text_base),
+                )
+                .child(button(
+                    k,
+                    "复制片段",
+                    Some(&COPY),
+                    BtnKind::Ghost,
+                    true,
+                    xh_copy_handler(code_autoexec.clone(), "autoexec.cfg 片段"),
+                )),
         )
-        .child(col3)
+        .child(
+            text("粘到 left4dead2\\cfg\\autoexec.cfg，每次开游戏自动生效。".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+        )
+        .child(code_box(autoexec));
+
+    row()
+        .w_full()
+        .gap(14.0)
+        .items_start()
+        .child(col1.w(0.0).min_w(0.0).flex_basis(0.0).grow(1.0))
+        .child(col2.w(0.0).min_w(0.0).flex_basis(0.0).grow(0.9))
+        .child(col3.w(0.0).min_w(0.0).flex_basis(0.0).grow(1.15))
 }
 
 // ---------------------------------------------------------------------------
