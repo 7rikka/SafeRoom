@@ -95,12 +95,33 @@ fn i32_at(b: &[u8], o: usize) -> Option<i32> {
 }
 
 /// SMX 字符串表里的文本多数是 UTF-8，但中文 Windows 下编译的老插件常用 GBK/CP936。
-/// 先严格按 UTF-8 解，失败再用 GBK 回退，避免出现 `������AI` 这类乱码。
+/// 先严格按 UTF-8 解，失败再用 GBK 回退；若两者都含无法解码的字节（如 CP1252 的
+/// `0x99`/`0xB0`  trademark 字节），则用 `\u{e002}` 前缀 + 已转义的 ASCII 串表示，
+/// 由 `decompile::sanitize` 原样输出成 `\xNN`，避免伪源码里出现 U+FFFD 且精确
+/// 保留原始字节值。
 fn decode_text(b: &[u8]) -> String {
     match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => encoding_rs::GBK.decode(b).0.into_owned(),
+        Ok(s) => return s.to_string(),
+        Err(_) => {}
     }
+    let gbk = encoding_rs::GBK.decode(b).0.into_owned();
+    if !gbk.contains('\u{fffd}') {
+        return gbk;
+    }
+    let mut out = String::with_capacity(b.len() * 4 + 1);
+    out.push('\u{e002}');
+    for &c in b {
+        match c {
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(c as char),
+            _ => out.push_str(&format!("\\x{:02x}", c)),
+        }
+    }
+    out
 }
 
 fn cstr(b: &[u8], off: usize) -> String {
@@ -2013,7 +2034,13 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
                 "网址" => "url",
                 _ => continue,
             };
-            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            let escaped = if let Some(body) = value.strip_prefix('\u{e002}') {
+                body.to_string()
+            } else if let Some(body) = value.strip_prefix('\u{e000}') {
+                body.chars().map(|c| format!("\\x{:02x}", (c as u32) & 0xff)).collect()
+            } else {
+                value.replace('\\', "\\\\").replace('"', "\\\"")
+            };
             lines.push(format!("    {key} = \"{escaped}\","));
         }
         if lines.len() >= 2 {

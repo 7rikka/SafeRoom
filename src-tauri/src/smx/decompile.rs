@@ -227,6 +227,11 @@ fn lit(v: i32, image: &SmxImage) -> String {
 }
 
 fn sanitize(s: &str) -> String {
+    // 非 UTF-8 / 非 GBK 字节已在 parser::decode_text 里转义为 `\xNN`，
+    // 这里只去掉 U+E002 标记、原样输出（不可再转义反斜杠）。
+    if let Some(body) = s.strip_prefix('\u{e002}') {
+        return body.to_string();
+    }
     // 二进制签名串（如 `PrepSDKCall_SetSignature` 的 `"\xA1\x3C..."`）以
     // U+E000 私有区字符作前缀标记，逐字节转义成 \xNN 才与原始 .sp 字面量一致。
     if let Some(body) = s.strip_prefix('\u{e000}') {
@@ -409,11 +414,23 @@ fn array_init_repr(
 }
 
 fn cap(s: String) -> String {
-    if s.len() > 200 {
-        format!("{}…", &s[..196])
-    } else {
-        s
+    if s.len() <= 200 {
+        return s;
     }
+    let mut cut = 196;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    // 超长字面量（尤其 U+E000 前缀的二进制签名串，已逐字节转成 \xNN）
+    // 不能从中间截断，否则会留下 `\xf` / `\x` 这种不完整转义。
+    let prefix = &s[..cut];
+    if let Some(pos) = prefix.rfind("\\x") {
+        let esc = &prefix[pos..];
+        if esc.len() != 4 || !esc.as_bytes()[2..4].iter().all(|b| b.is_ascii_hexdigit()) {
+            cut = pos;
+        }
+    }
+    format!("{}…", &s[..cut])
 }
 
 /// 尾部默认实参裁剪：编译器会把「声明了默认值的参数」按实参压栈调用，
@@ -503,10 +520,11 @@ fn deref_index(expr: &str) -> Option<String> {
             && !s.chars().next().map_or(true, |c| c.is_ascii_digit())
     };
     let Some((base, off)) = inner.split_once(" + ") else {
-        // 裸指针解引用 `*(arr)` → `arr[0]`
-        return if is_ident(inner) { Some(format!("{inner}[0]")) } else { None };
+        // 裸指针解引用 `*(arr)` / `*(&arr)` → `arr[0]`
+        let bare = inner.trim_start_matches('&').trim();
+        return if is_ident(bare) { Some(format!("{bare}[0]")) } else { None };
     };
-    let base = base.trim();
+    let base = base.trim().trim_start_matches('&').trim();
     if !is_ident(base) {
         return None;
     }
@@ -721,7 +739,7 @@ fn guess_type(v: &SmxVar) -> &'static str {
 /// 单条指令的抽象执行；返回可选的语句（赋值/调用/条件）。
 fn step(
     ins: &Instr,
-    next_name: &str,
+    next: Option<&Instr>,
     st: &mut State,
     image: &SmxImage,
     method_idx: usize,
@@ -729,6 +747,7 @@ fn step(
     notes: &mut BTreeSet<String>,
     imp: &Implicits,
 ) {
+    let next_name = next.map(|x| x.name).unwrap_or("");
     let a0 = ins.args.first().copied().unwrap_or(0);
     let a1 = ins.args.get(1).copied().unwrap_or(0);
     st.pri_call = false;
@@ -1163,7 +1182,30 @@ fn step(
         s if s.starts_with("push2.") || s.starts_with("push3.") || s.starts_with("push4.") || s.starts_with("push5.") || (s.starts_with("push") && s.len() == 6 && s[4..].chars().all(|c| c.is_ascii_digit())) => {
             let n = s.chars().nth(4).and_then(|c| c.to_digit(10)).unwrap_or(2) as usize;
             let suffix = s.split('.').nth(1).unwrap_or("");
-            for (i, &v) in ins.args.iter().take(n).enumerate() {
+            // legacy `call` 的实参个数以栈上最后一个常量给出，spcomp 会把
+            // `push.c <argc>` 合并进 `push3.c a, b, <argc>`。若最后一个常量
+            // 恰好等于被调函数的形参个数，就把它当 argc 记下、不压栈，
+            // 否则 `call` 少弹一个实参会让后续 `pop.alt; stor.i` 整条错位
+            // （典型 `g_hPlayerNames[iClient] = new ArrayList(...)` 变成
+            // `/* 间接写内存（栈状态缺失） */`）。
+            let call_argc = if next_name == "call" && suffix == "c" && n > 0 {
+                next.and_then(|nx| {
+                    let target = (nx.args.first().copied().unwrap_or(0) as u32)
+                        / image.header.cell_size.max(1) as u32;
+                    let declared = image.methods.iter()
+                        .find(|mm| mm.start == target)
+                        .map(|mm| mm.param_count as usize);
+                    let last = ins.args.get(n - 1).copied().unwrap_or(-1);
+                    match declared {
+                        Some(d) if last >= 1 && last <= 32 && d == last as usize => Some(d),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let push_n = if call_argc.is_some() { n - 1 } else { n };
+            for (i, &v) in ins.args.iter().take(push_n).enumerate() {
                 let e = match suffix {
                     "c" => lit(v, image),
                     "s" => local_name_ex(image, method_idx, v, ins.addr, imp),
@@ -1172,6 +1214,9 @@ fn step(
                 };
                 if i == 0 { st.alt = e.clone(); }
                 st.push(e);
+            }
+            if let Some(argc) = call_argc {
+                st.pending_argc = Some(argc);
             }
         }
 
@@ -1286,12 +1331,17 @@ fn is_call_expr(s: &str) -> bool {
 /// 它们夹在「调用」与「真正消费返回值的指令」之间是常见形态
 /// （`StringMap.Size.get(); zero.alt; eq; jzer` 即 `if (Size() == 0)`），
 /// 判断调用结果是否被消费时必须跳过它们，否则会把返回值清空成 `/*undef*/`。
+///
+/// 注意 `move.alt`（ALT = PRI）和 `inc.i`/`dec.i`（以 PRI 为地址写内存）都会**读** PRI，
+/// 绝不能归到这里：否则 `strlen(s); move.alt; zero.pri; sub.alt; ...; strb.i` 里的
+/// 调用返回值会被当成「无人消费」提前打印成独立语句并清空，导致后续 ALT 为空、
+/// `strb.i` 退化成 `/* 写字节（栈状态缺失） */`。
 fn alt_only(name: &str) -> bool {
     matches!(
         name,
         "zero.alt" | "const.alt" | "load.alt" | "addr.alt" | "load.s.alt" | "lref.s.alt"
-            | "stor.alt" | "stor.s.alt" | "pop.alt" | "move.alt" | "push.alt" | "sref.s.alt"
-            | "inc.alt" | "dec.alt" | "shl.c.alt" | "eq.c.alt" | "swap.alt" | "inc.i" | "dec.i"
+            | "stor.alt" | "stor.s.alt" | "pop.alt" | "push.alt" | "sref.s.alt"
+            | "inc.alt" | "dec.alt" | "shl.c.alt" | "eq.c.alt" | "swap.alt"
             | "none" | "nop" | "break" | "proc" | "endproc" | "heap" | "stack"
             | "inc" | "dec"
             // `bounds` 只做越界检查，PRI 原样保留（`bounds N; pop.alt; idxaddr` 这种
@@ -1412,83 +1462,165 @@ fn emit_header(m: &SmxMethod, image: &SmxImage, imp: &Implicits) -> String {
 
 /// 统计有多少条语句跳转到该标签；只有唯一引用时才能删除/折叠标签，
 /// 否则会让其它 `goto Lx` 变成悬空引用。
-fn goto_refs(lines: &[OutLine], target: &str) -> usize {
-    let needle = format!("goto {target}");
-    lines.iter().filter(|l| l.text.contains(&needle)).count()
+/// 单行文本的花括号净变化（忽略字符串字面量里的 `{` / `}`）。
+fn brace_delta(line: &str) -> i32 {
+    let mut delta = 0;
+    let mut in_str = false;
+    let mut escape = false;
+    for c in line.chars() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_str = true,
+            '{' => delta += 1,
+            '}' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
+}
+
+/// 每行开始处的花括号嵌套深度。
+fn line_depths(lines: &[OutLine]) -> Vec<i32> {
+    let mut depths = Vec::with_capacity(lines.len());
+    let mut d = 0;
+    for l in lines {
+        depths.push(d);
+        d += brace_delta(&l.text);
+    }
+    depths
+}
+
+/// 解析 `if (cond) goto Lx;` 行，返回 `(cond, inv, target)`。
+fn parse_if_goto(text: &str) -> Option<(&str, String, &str)> {
+    let rest = text.trim().strip_prefix("if (")?;
+    let (cond, tail) = rest.rsplit_once(") goto ")?;
+    let target = tail.trim_end_matches(';');
+    let inv = cond.strip_prefix("!(")
+        .and_then(|s| s.strip_suffix(')'))
+        .filter(|s| paren_balanced(s))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("!({cond})"));
+    Some((cond, inv, target))
 }
 
 /// 把「if (cond) goto Lx; <连续无标签语句> Lx:」折叠成 `if (!cond) { ... }`。
 /// 只做等价改写，不删任何语句；无法安全折叠的分支保留 goto + 标签。
+///
+/// 关键约束：折叠范围必须**在同一花括号层级内**（`depths[end] == depths[i]`
+/// 且中间不低于该层级）。否则会把外层 `if` 的闭合 `}` 吸进内层新块，
+/// 造成 `if (enable) { }` 这类空块并打乱语句归属。
+///
+/// 每趟先一次性收集互不重叠的折叠区间，再单遍重建 Vec，避免逐次 splice
+/// 造成 O(n²) 退化（大插件有上万行伪代码时曾直接卡死）。
 fn fold_branches(lines: Vec<OutLine>) -> Vec<OutLine> {
     let mut lines = lines;
     for _ in 0..8 {
-        let mut changed = false;
-        // 先去掉 `if (...) goto Lx; Lx:` 这类空跳转（目标就是紧邻的下一条）
-        let mut i = 0;
-        while i + 1 < lines.len() {
-            let text = lines[i].text.trim().to_string();
-            if let Some(target) = text.strip_prefix("if (").and_then(|s| s.rsplit_once(") goto ")).map(|(_, t)| t.trim_end_matches(';')) {
-                if lines[i + 1].is_label && lines[i + 1].text == format!("{target}:")
-                    && goto_refs(&lines, target) == 1
-                {
-                    lines.remove(i);
-                    changed = true;
-                    continue;
-                }
+        let depths = line_depths(&lines);
+        let mut label_at = std::collections::HashMap::<String, usize>::new();
+        let mut label_prefix = Vec::with_capacity(lines.len() + 1);
+        label_prefix.push(0usize);
+        for (i, l) in lines.iter().enumerate() {
+            if l.is_label {
+                label_at.insert(l.text.trim().to_string(), i);
             }
-            i += 1;
+            label_prefix.push(label_prefix[i] + if l.is_label { 1 } else { 0 });
         }
+        let mut refs = std::collections::HashMap::<String, usize>::new();
+        for l in &lines {
+            if let Some(pos) = l.text.find("goto ") {
+                let t = l.text[pos + 5..].trim().trim_end_matches(';');
+                *refs.entry(t.to_string()).or_insert(0) += 1;
+            }
+        }
+        enum Fold { Drop, Stmt(String), Block(String) }
+        let mut ops: Vec<(usize, usize, Fold)> = Vec::new();
         let mut i = 0;
         while i < lines.len() {
-            let text = lines[i].text.trim().to_string();
-            if let Some(rest) = text.strip_prefix("if (") {
-                if let Some((cond, tail)) = rest.rsplit_once(") goto ") {
-                    let target = tail.trim_end_matches(';');
-                    if let Some(end) = lines.iter().position(|l| l.is_label && l.text == format!("{target}:")) {
-                        if end > i + 1 && end - i <= 40
-                            && !lines[i + 1..end].iter().any(|l| l.is_label)
-                            && goto_refs(&lines, target) == 1
-                        {
-                            let inv = cond.strip_prefix("!(")
-                                .and_then(|s| s.strip_suffix(')'))
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| format!("!({cond})"));
-                            let mut block = vec![OutLine::new(format!("if ({inv}) {{"))];
-                            for l in &lines[i + 1..end] {
-                                block.push(OutLine::new(format!("    {}", l.text)));
-                            }
-                            block.push(OutLine::new("}".into()));
-                            lines.splice(i..=end, block);
-                            changed = true;
-                            continue;
-                        }
+            if let Some((cond, inv, target)) = parse_if_goto(&lines[i].text) {
+                let label = format!("{target}:");
+                if i + 1 < lines.len() && lines[i + 1].is_label && lines[i + 1].text == label
+                    && depths[i + 1] == depths[i] && refs.get(target).copied().unwrap_or(0) == 1
+                {
+                    // `if (...) goto Lnext; Lnext:` 控制流上是空跳转，可删；
+                    // 但条件里若含调用（如 `if (strcmp(name, "left4dhooks", 1))`），
+                    // 删掉整行会把调用与其字符串常量一起丢掉，须保留成独立调用语句。
+                    let action = if is_call_expr(cond) {
+                        Fold::Stmt(format!("{cond};"))
+                    } else {
+                        Fold::Drop
+                    };
+                    ops.push((i, i + 1, action));
+                    i += 2;
+                    continue;
+                }
+                if let Some(&end) = label_at.get(&label) {
+                    let same_level = end > i + 1
+                        && depths[end] == depths[i]
+                        && depths[i + 1..end].iter().all(|&d| d >= depths[i]);
+                    if end > i + 1 && end - i <= 40 && same_level
+                        && label_prefix[end] == label_prefix[i + 1]
+                        && refs.get(target).copied().unwrap_or(0) == 1
+                    {
+                        ops.push((i, end, Fold::Block(inv)));
+                        i = end + 1;
+                        continue;
                     }
                 }
             }
-            i += 1;
-        }
-        // 折叠后可能剩下 `if (cond) { goto Lx; } Lx:`（条件成立与不成立都到同一处），
-        // 且 Lx 无其它引用：这是纯空跳转，直接删掉，避免伪源码里出现大片空 if 块。
-        let mut i = 0;
-        while i + 3 < lines.len() {
-            let t = lines[i].text.trim();
-            if t.starts_with("if (") && t.ends_with(") {")
-                && lines[i + 1].text.trim().starts_with("goto ")
+            // `if (cond) { goto Lx; } Lx:`（条件成立与不成立都到同一处）纯空跳转
+            if i + 3 < lines.len()
+                && lines[i].text.trim().starts_with("if (") && lines[i].text.trim().ends_with(") {")
                 && lines[i + 2].text.trim() == "}"
+                && lines[i + 1].text.trim().starts_with("goto ")
                 && lines[i + 3].is_label
+                && depths[i + 3] == depths[i]
             {
                 let target = lines[i + 1].text.trim().trim_start_matches("goto ").trim_end_matches(';');
-                if lines[i + 3].text == format!("{target}:") && goto_refs(&lines, target) == 1 {
-                    lines.drain(i..=i + 3);
-                    changed = true;
+                let cond = lines[i].text.trim().strip_prefix("if (")
+                    .and_then(|s| s.strip_suffix(") {"))
+                    .unwrap_or("");
+                if lines[i + 3].text == format!("{target}:")
+                    && refs.get(target).copied().unwrap_or(0) == 1
+                    && !is_call_expr(cond)
+                {
+                    ops.push((i, i + 3, Fold::Drop));
+                    i += 4;
                     continue;
                 }
             }
             i += 1;
         }
-        if !changed {
+        if ops.is_empty() {
             break;
         }
+        let mut rebuilt = Vec::with_capacity(lines.len());
+        let mut k = 0;
+        for (s, e, action) in ops {
+            rebuilt.extend_from_slice(&lines[k..s]);
+            match action {
+                Fold::Drop => {}
+                Fold::Stmt(text) => rebuilt.push(OutLine::new(text)),
+                Fold::Block(inv) => {
+                    rebuilt.push(OutLine::new(format!("if ({inv}) {{")));
+                    for l in &lines[s + 1..e] {
+                        rebuilt.push(OutLine::new(format!("    {}", l.text)));
+                    }
+                    rebuilt.push(OutLine::new("}".into()));
+                }
+            }
+            k = e + 1;
+        }
+        rebuilt.extend_from_slice(&lines[k..]);
+        lines = rebuilt;
     }
     lines
 }
@@ -1941,9 +2073,8 @@ fn decompile_method(
             if !pure {
                 return None;
             }
-            let next_name = instrs.get(pos + 1).map(|x| x.name).unwrap_or("");
             let mut stmt = None;
-            step(ins, next_name, &mut cur, image, method_idx, &mut stmt, &mut note_set, imp);
+            step(ins, instrs.get(pos + 1), &mut cur, image, method_idx, &mut stmt, &mut note_set, imp);
             if stmt.is_some() {
                 return None;
             }
@@ -1982,17 +2113,19 @@ fn decompile_method(
     // 之外跳进值块，那个标签就不能吞掉（否则出现悬空 goto / 丢块）。
     // 表达式内部（条件跳转自身与嵌套短路分支）对值块的引用会随折叠一起消失，
     // 不算外部引用。区间 [span_start, merge) 内除当前条件跳转以外的跳转都属于嵌套。
+    // 预先按跳转目标建索引，避免每做一次三元折叠都全方法扫描一遍指令
+    // （大插件里单方法上万条指令时原来会退化成 O(n²)、耗时数分钟）。
+    let cell = image.header.cell_size.max(1) as u32;
+    let mut jumps_to: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for x in instrs {
+        if is_jump(&x.name) {
+            let t = (x.args.first().copied().unwrap_or(0) as u32) / cell;
+            jumps_to.entry(t).or_default().push(x.addr);
+        }
+    }
     let has_external_ref = |target_addr: u32, branch_addr: u32, span_start: u32, merge: u32| -> bool {
-        instrs.iter().any(|x| {
-            if x.addr < m.start || x.addr >= m.end || x.addr == branch_addr || !is_jump(&x.name) {
-                return false;
-            }
-            if x.addr >= span_start && x.addr < merge {
-                return false;
-            }
-            let t = (x.args.first().copied().unwrap_or(0) as u32)
-                / image.header.cell_size.max(1) as u32;
-            t == target_addr
+        jumps_to.get(&target_addr).map_or(false, |srcs| {
+            srcs.iter().any(|&a| a != branch_addr && !(a >= span_start && a < merge))
         })
     };
 
@@ -2015,7 +2148,7 @@ fn decompile_method(
             // 跳转/switch/casetbl 由本循环专门处理（branch_cond / switch_targets），
             // 不需要再丢给 step 产生「未建模指令」噪声；casetbl 本身是跳转表数据。
             if !is_jump(&ins.name) && !matches!(ins.name, "switch" | "casetbl") {
-                step(ins, next_name, &mut cur, image, method_idx, &mut stmt, &mut note_set, &imp);
+                step(ins, instrs.get(pos + 1), &mut cur, image, method_idx, &mut stmt, &mut note_set, &imp);
             }
             // 声明存储：`… push.pri; break` 把刚算好的表达式存进栈帧局部槽。
             // 普通 push 只是压参数/中间值，只有命中 `.dbg.locals` 的 start_pc
@@ -2068,7 +2201,10 @@ fn decompile_method(
                 // 紧随块末的指令（下一基本块的头一条）才是真正消费 PRI 的指令。
                 // 若按块尾截断，`GetAdminFlag(...); L3286: zero.alt; eq; jzer`
                 // 这种跨块序列会被误判为「返回值没人要」，调用提前清空 → `/*undef*/`。
-                let next_consumes = pri_consumed_after(instrs, pos, m.end);
+                // 条件跳转本身消费 PRI（jzer/jnz 直接用它做判断），不能把
+                // 上一次调用的结果再当成「无人消费」打印成独立语句并清空，
+                // 否则紧接着的 branch_cond 只会得到 `/*cond*/`。
+                let next_consumes = is_jump(&ins.name) || pri_consumed_after(instrs, pos, m.end);
                 if !next_consumes {
                     out.push(OutLine::new(format!("{};", cur.pri)));
                     cur.pri.clear();

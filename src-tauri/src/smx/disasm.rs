@@ -148,6 +148,15 @@ fn format_operand(args: &[i32], info: &OpInfo, image: &SmxImage, m_idx: Option<u
 }
 
 fn escape(s: &str) -> String {
+    if let Some(body) = s.strip_prefix('\u{e002}') {
+        return body.chars().take(120).collect();
+    }
+    if let Some(body) = s.strip_prefix('\u{e000}') {
+        return body.chars()
+            .take(30)
+            .map(|c| format!("\\x{:02x}", (c as u32) & 0xff))
+            .collect::<String>();
+    }
     s.chars()
         .flat_map(|c| match c {
             '\\' => vec!['\\', '\\'],
