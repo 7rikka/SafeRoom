@@ -114,6 +114,10 @@ pub struct DownloadTask {
     /// 下载新版时保留旧版：落盘前先把已有的 `<id>.vpk` 改名成 `<id>_v1.vpk`
     #[serde(default)]
     pub keep_old: bool,
+    /// 落盘文件是压缩包时的格式（`zip` / `7z` / `rar` …）；VPK 为 None。
+    /// 界面据此标「压缩包」并弹安全警告，且不提供推送/启用入口。
+    #[serde(default)]
+    pub archive: Option<String>,
 }
 
 /// 合集任务里的一个子项（对应一个工坊物品）
@@ -207,6 +211,7 @@ impl DownloadTask {
             collection_id: None,
             parent: None,
             keep_old: false,
+            archive: None,
         }
     }
 
@@ -1943,6 +1948,7 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         ),
     );
 
+    let mut downloaded_archive: Option<crate::archive::ArchiveKind> = None;
     let result = (|| -> AppResult<DownloadOutcome> {
         let settings = state.settings()?;
         // 真正开跑这一刻才定的出口：用户可能在排队期间把「直连 / 代理」拨过了，
@@ -2082,6 +2088,10 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
         let DownloadOutcome::Done(ref report_result) = outcome else {
             return Ok(outcome);
         };
+        // 按落盘文件的魔数记下压缩包格式（接口给的 filename 可能是 .vpk，不能信）
+        if let Some(rel) = report_result.files.first() {
+            downloaded_archive = crate::archive::detect(&ctx.mods_dir.join(rel));
+        }
 
         // 封面：vpk 里没有图（老 MOD 很常见），把工坊缩略图存一份到 MOD 旁边。
         // 文件名就用工坊 id（扩展名按图片二进制定），和游戏自己下的工坊物品一致。
@@ -2266,10 +2276,14 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
                 t.percent = 100.0;
                 // 用时 / 平均速度交给界面统一展示（它还能把秒数写成「6 分 53 秒」），
                 // 这里只留「做完了没有、校验过没有」
-                t.message = format!(
-                    "已完成{}",
-                    if report.verified { " · 校验通过" } else { "" }
-                );
+                t.message = match downloaded_archive {
+                    Some(kind) => kind.warning(),
+                    None => format!(
+                        "已完成{}",
+                        if report.verified { " · 校验通过" } else { "" }
+                    ),
+                };
+                t.archive = downloaded_archive.map(|kind| kind.ext().to_string());
                 t.speed = 0;
                 t.threads = report.threads;
                 t.resume.clear();
@@ -2293,9 +2307,11 @@ fn run_task(app: &AppHandle, task: &DownloadTask) {
             if let Some(task) = updated {
                 emit_task(app, &task);
             }
-            // 入库成功 → 按设置自动启用这一条任务的文件。
+            // 入库成功 → 按设置自动启用这一条任务的文件。压缩包不能推送进游戏，跳过。
             // 只传本次落盘的名字，不碰库里其它 MOD；开关与线程都在那函数里处理。
-            auto_enable_downloaded(app, task.library_id.clone(), report.files.clone());
+            if downloaded_archive.is_none() {
+                auto_enable_downloaded(app, task.library_id.clone(), report.files.clone());
+            }
         }
         Err(AppError::Canceled) => {
             crate::logs::warn("download", format!("已取消 #{}", task.workshop_id));
@@ -2370,12 +2386,21 @@ fn move_aside_old(
         Some(name) => mods_dir.join(name),
         None => mods_dir.to_path_buf(),
     };
-    let current = dir.join(format!("{id}.vpk"));
-    if !current.is_file() {
-        return Ok(None);
+    // 旧版可能是 vpk，也可能是上次下回来的压缩包（同一 id 换了格式），按扩展名找
+    let mut current: Option<(PathBuf, String)> = None;
+    let candidates = std::iter::once("vpk").chain(crate::archive::ArchiveKind::EXTS.iter().copied());
+    for ext in candidates {
+        let path = dir.join(format!("{id}.{ext}"));
+        if path.is_file() {
+            current = Some((path, ext.to_string()));
+            break;
+        }
     }
+    let Some((current, ext)) = current else {
+        return Ok(None);
+    };
     for n in 1..=99 {
-        let target = dir.join(format!("{id}_v{n}.vpk"));
+        let target = dir.join(format!("{id}_v{n}.{ext}"));
         if !target.exists() {
             std::fs::rename(&current, &target)
                 .map_err(|e| AppError::other(format!("给旧版改名失败：{e}")))?;

@@ -5,7 +5,7 @@ import { api } from "@/api";
 import { useLibrary } from "@/composables/useLibrary";
 import { IMPORT_TAG, isQcInvalid, labeledTags, type LabeledTag } from "@/tags";
 import type { ModEntry, ModGroup } from "@/types";
-import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
+import { archiveLabel, archiveWarning, basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
 import GroupRow from "./GroupRow.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
@@ -1075,7 +1075,14 @@ const groupDropTarget = ref<string | null>(null);
           <span v-if="row.mod.groupId" class="mini group-of" title="属于一个合集：这些 VPK 必须一起用">
             合集
           </span>
-          <span v-if="!row.mod.valid" class="mini danger">无法解析</span>
+          <span
+            v-if="row.mod.archive"
+            class="mini danger"
+            :title="archiveWarning(row.mod.archive)"
+          >
+            {{ archiveLabel(row.mod.archive) }} 压缩包
+          </span>
+          <span v-else-if="!row.mod.valid" class="mini danger">无法解析</span>
           <!-- 来源标签固定排在最右：它说的是「这文件从哪来」，一份 MOD 只有一个来源，
                位置钉死才好在一长列里成列扫读；临时状态类的标签在它左边流动，不会把它挤走 -->
           <span v-if="row.mod.isWorkshop" class="mini workshop">创意工坊</span>
@@ -1118,8 +1125,14 @@ const groupDropTarget = ref<string | null>(null);
 
       <!-- 状态 -->
       <div class="cell col-state" @click.stop>
-        <span class="state" :class="{ on: row.mod.enabled }">{{ row.mod.enabled ? "已启用" : "已禁用" }}</span>
+        <span class="state" :class="{ on: row.mod.enabled }">
+          {{ row.mod.archive ? "仅存档" : row.mod.enabled ? "已启用" : "已禁用" }}
+        </span>
+        <span v-if="row.mod.archive" class="archive-lock" :title="archiveWarning(row.mod.archive)">
+          <Icon name="alert" :size="11" />
+        </span>
         <ToggleSwitch
+          v-else
           :model-value="row.mod.enabled"
           :busy="isBusy(row.mod.fileName)"
           :title="row.mod.groupId ? '只切这一份；合集里其它文件不动' : undefined"
@@ -1485,6 +1498,19 @@ const groupDropTarget = ref<string | null>(null);
 
 .state.on {
   color: var(--ok-text);
+}
+
+.archive-lock {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  cursor: help;
 }
 
 .rank-ctrl {

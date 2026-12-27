@@ -6,7 +6,7 @@ import { withThumbSlot } from "@/composables/useThumbGate";
 import { useLibrary } from "@/composables/useLibrary";
 import { IMPORT_TAG, isQcInvalid, labeledTags } from "@/tags";
 import type { ModEntry } from "@/types";
-import { basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
+import { archiveLabel, archiveWarning, basename, formatBytes, formatDate, hueOf, isLocalMod } from "@/utils";
 import Icon from "./Icon.vue";
 import ToggleSwitch from "./ToggleSwitch.vue";
 
@@ -270,12 +270,23 @@ onBeforeUnmount(() => {
         <span v-if="mod.isWorkshop" class="badge workshop">创意工坊</span>
         <span v-else-if="isLocalImport" class="badge local" title="从本地文件导入的 MOD">本地导入</span>
       </div>
-      <span v-if="!mod.valid" class="badge broken">
+      <span v-if="mod.archive" class="badge archive" :title="archiveWarning(mod.archive)">
+        <Icon name="alert" :size="11" /> {{ archiveLabel(mod.archive) }}
+      </span>
+      <span v-else-if="!mod.valid" class="badge broken">
         <Icon name="alert" :size="11" /> 无法解析
       </span>
 
       <div class="thumb-actions" @click.stop>
-        <ToggleSwitch :model-value="mod.enabled" :busy="busy" @update:model-value="$emit('toggle')" />
+        <span v-if="mod.archive" class="archive-lock" :title="archiveWarning(mod.archive)">
+          <Icon name="alert" :size="11" /> 仅存档
+        </span>
+        <ToggleSwitch
+          v-else
+          :model-value="mod.enabled"
+          :busy="busy"
+          @update:model-value="$emit('toggle')"
+        />
         <button class="card-del" title="删除" @click="$emit('delete')">
           <Icon name="trash" :size="13" />
         </button>
@@ -476,13 +487,29 @@ onBeforeUnmount(() => {
   color: var(--img-badge-info-text);
 }
 
-.badge.broken {
+.badge.broken,
+.badge.archive {
   left: auto;
   right: 8px;
   background: var(--img-badge-danger-bg);
   border-color: var(--img-badge-danger-border);
   color: var(--img-badge-danger-text);
   letter-spacing: 0;
+}
+
+.archive-lock {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--img-badge-danger-bg);
+  border: 1px solid var(--img-badge-danger-border);
+  color: var(--img-badge-danger-text);
+  cursor: help;
 }
 
 /* 本地导入：和「创意工坊」抢同一个左上角，两者互斥（工坊物品不会被标成本地导入） */

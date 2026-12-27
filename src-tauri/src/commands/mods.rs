@@ -251,6 +251,24 @@ pub async fn mod_set_enabled_many(
         }
         let mut ctx = libraries::open(&settings, library_id.as_deref())?;
 
+        if enabled {
+            let archives: Vec<String> = files
+                .iter()
+                .filter(|f| {
+                    addons::resolve_inside(&ctx.mods_dir, f)
+                        .is_ok_and(|p| crate::archive::detect(&p).is_some())
+                })
+                .cloned()
+                .collect();
+            if !archives.is_empty() {
+                return Err(AppError::other(format!(
+                    "不能启用 / 推送压缩包：{}。压缩包仅作为下载存档展示，不支持推送到游戏；\
+                     解压后请先检查内容，不要随意运行压缩包中的可执行文件。",
+                    archives.join("、")
+                )));
+            }
+        }
+
         if ctx.is_game() {
             return library_toggle::toggle_in_game(&mut ctx, &files, enabled);
         }
@@ -456,6 +474,30 @@ pub async fn mod_detail(
             let ctx = libraries::open(&settings, library_id.as_deref())?;
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
             let (size, mtime) = addons::file_stamp(&path);
+
+            // 压缩包：不按 VPK 拆包，只把扫描条目 + meta.json 里的工坊信息交给详情面板
+            if let Some(kind) = crate::archive::detect(&path) {
+                let meta = addons::read_folder_meta(&path);
+                let mut entry = addons::load_mod(&key, &path, &ctx.enabled);
+                if entry.archive.is_none() {
+                    entry.archive = Some(kind.ext().to_string());
+                }
+                let desc = meta.as_ref().and_then(|m| m.description.clone());
+                let order = ctx.order_store();
+                return Ok((
+                    ModDetail {
+                        entry,
+                        description: desc.unwrap_or_default(),
+                        addon_info_raw: String::new(),
+                        vpk_version: None,
+                        file_count: 0,
+                        analysis: None,
+                        map_info: None,
+                        qc: None,
+                    },
+                    order,
+                ));
+            }
 
             // 三份缓存都按「算它时看到的 size + mtime」和现在比对，全对得上才走
             // 快路径：一次 vpk 都不开，也不写盘。缺任一份（老数据 / 文件刚换过）

@@ -26,7 +26,7 @@ import { useToast } from "./useToast";
 import { initPageMotion } from "./usePageMotion";
 import { initCoverFit, useCoverFit } from "./useCoverFit";
 import { chooseInstallMode } from "./useInstallModeChoice";
-import { basename, isLocalMod, vpkVersionBase, vpkVersionNo } from "@/utils";
+import { archiveWarning, basename, isLocalMod, vpkVersionBase, vpkVersionNo } from "@/utils";
 import { readSortKey, saveSortKey } from "./usePrefs";
 
 /**
@@ -695,6 +695,10 @@ export function useLibrary() {
     // 启用推的是「选中的那一份」，不是手上这条：多版本里选中旧版回退时，点列表上
     // 那一行（当前版本）也得把旧版推进去，否则等于白选
     const target = next ? pickedOf(mod) : mod;
+    if (target.archive) {
+      toast.warn(archiveWarning(target.archive));
+      return;
+    }
 
     // 启用才会真的往 addons 推文件。设置里的方式用不了时先让用户选这次怎么推，
     // 别等文件复制完才甩一条「已改用复制」——那等于替用户做了决定。

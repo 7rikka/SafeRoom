@@ -1,4 +1,5 @@
 pub mod accel;
+mod archive;
 mod authors;
 mod cdn_ip;
 mod characters;
