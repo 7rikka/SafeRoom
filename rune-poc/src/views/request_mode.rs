@@ -205,7 +205,9 @@ pub fn request_mode_dialog(s: &App, k: &Kit) -> Option<El> {
     let mut body = col().w_full().gap(14.0).px(22.0).py(18.0).child(choices);
 
     if api {
-        let mut ti = TextInput::new(&d.key_input)
+        let mut key_edit = d.key_input.clone();
+        key_edit.set_secure(!d.show_key);
+        let mut ti = TextInput::new(&key_edit)
             .placeholder("32 位十六进制")
             .width(Some(360.0))
             .on_edit(|s: &mut App| s.rm_input())

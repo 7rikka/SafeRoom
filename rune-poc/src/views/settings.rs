@@ -1150,7 +1150,11 @@ fn sec_api(s: &App, k: &Kit) -> El {
         .border(1.0, c.border_base)
         .border_layout();
     if key_editable {
-        let mut ti = TextInput::new(&s.set_key_input)
+        // 按显示开关同步底层 TextEdit 的 secure 状态：只切 TextInput.secure()
+        // 不会解除已掩码的输入模型，点击眼睛后仍是一串圆点。
+        let mut key_edit = s.set_key_input.clone();
+        key_edit.set_secure(!s.set_show_key);
+        let mut ti = TextInput::new(&key_edit)
             .placeholder("32 位十六进制 Key")
             .plain()
             .width(None)
@@ -2959,7 +2963,9 @@ fn sec_proxy(s: &App, k: &Kit) -> El {
         }
         c_el = c_el.child(field(k, "HTTP 代理地址", false, body));
 
-        let mut pass_in = TextInput::new(&s.set_proxy_pass)
+        let mut pass_edit = s.set_proxy_pass.clone();
+        pass_edit.set_secure(!s.set_show_proxy_pass);
+        let mut pass_in = TextInput::new(&pass_edit)
             .placeholder("密码")
             .width(Some(160.0))
             .text_style(TextStyle::new(14.0, 400.0).lh(18.0))
