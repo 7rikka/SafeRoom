@@ -190,3 +190,113 @@ pub fn detach(game_dir: &Path, lib_root: &Path, removed: &[(String, u64)]) {
         let _ = lib_root;
     }
 }
+
+// ============================================================================
+// 应用清单推送进度（对应主线 ApplyListDialog.vue / useApplyList.ts）
+// ============================================================================
+
+#[derive(Clone, Default)]
+pub struct ApplyProgress {
+    /// start / push / apply / done / blocked / error
+    pub phase: &'static str,
+    pub list_name: String,
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub enabled: usize,
+    pub disabled: usize,
+    pub pushed: usize,
+    pub reused: usize,
+    pub missing: usize,
+    pub message: String,
+    pub finished_at: u64,
+}
+
+/// 带进度与取消的同步（逐条推送启用的 VPK 到游戏 addons，再重写 addonlist.txt）。
+/// 与 `sync_game` 的落盘语义完全一致，区别只在每处理完一条回传进度。
+pub fn sync_game_with_progress(
+    game_dir: &Path,
+    lib_root: &Path,
+    mods: &[(String, u64, bool)],
+    list_name: &str,
+    prog: &std::sync::Mutex<ApplyProgress>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<usize, String> {
+    use std::sync::atomic::Ordering;
+    let l4d2 = l4d2_dir(game_dir);
+    let addons = l4d2.join("addons");
+    std::fs::create_dir_all(&addons).map_err(|e| format!("创建 addons 目录失败：{e}"))?;
+
+    let enabling: Vec<&(String, u64, bool)> = mods.iter().filter(|m| m.2).collect();
+    let total_bytes: u64 = enabling.iter().map(|m| m.1).sum();
+    {
+        if let Ok(mut g) = prog.lock() {
+            g.phase = "push";
+            g.list_name = list_name.to_owned();
+            g.total = enabling.len();
+            g.done = 0;
+            g.bytes_total = total_bytes;
+            g.bytes_done = 0;
+        }
+    }
+
+    let mut names: Vec<String> = Vec::new();
+    let mut pushed = 0usize;
+    let mut reused = 0usize;
+    for (key, size, enabled) in mods {
+        if cancel.load(Ordering::Relaxed) {
+            if let Ok(mut g) = prog.lock() {
+                g.phase = "blocked";
+                g.message = "已停止，未写入 addonlist.txt".into();
+            }
+            return Err("已停止".into());
+        }
+        let base = base_name(key);
+        let dest = addons.join(&base);
+        let existing = std::fs::metadata(&dest).ok().map(|m| m.len());
+        if *enabled {
+            let need_copy = match existing {
+                Some(sz) => sz != *size,
+                None => true,
+            };
+            if need_copy {
+                let src = lib_root.join(key);
+                std::fs::copy(&src, &dest)
+                    .map_err(|e| format!("复制 {} 到 addons 失败：{e}", base))?;
+                pushed += 1;
+            } else {
+                reused += 1;
+            }
+            names.push(base.clone());
+        } else if let Some(sz) = existing {
+            if sz == *size {
+                let _ = std::fs::remove_file(&dest);
+            }
+        }
+        if *enabled {
+            if let Ok(mut g) = prog.lock() {
+                g.done += 1;
+                g.current = base;
+                g.bytes_done += *size;
+                g.pushed = pushed;
+                g.reused = reused;
+            }
+        }
+    }
+    {
+        if let Ok(mut g) = prog.lock() {
+            g.phase = "apply";
+        }
+    }
+    write_addonlist(&l4d2.join("addonlist.txt"), &names)?;
+    {
+        if let Ok(mut g) = prog.lock() {
+            g.phase = "done";
+            g.message = format!("已写入 {} 条到 addonlist.txt", names.len());
+            g.finished_at = crate::data::now_millis();
+        }
+    }
+    Ok(names.len())
+}

@@ -1053,12 +1053,10 @@ pub fn update_info_dialog(s: &App, k: &Kit) -> Option<El> {
                 Some(&DOWNLOAD),
                 BtnKind::Primary,
                 false,
-                move |s: &mut App, tx: &mut Tx| {
+                move |s: &mut App, _tx: &mut Tx| {
                     s.update_info_open = false;
-                    if !url.is_empty() {
-                        let _ = tx.open_url(&url);
-                    }
-                    s.toast_info("Rune 原型不支持自动安装更新，已打开下载地址");
+                    let _ = &url;
+                    s.start_app_update_download();
                 },
             )),
     );

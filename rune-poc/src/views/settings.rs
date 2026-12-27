@@ -1,5 +1,5 @@
 //! 设置页（对应原版 `src/views/SettingsView.vue`）：左侧 18 个分区目录，右侧一列设置卡片。
-//! 所有改动只落在内存里的 `s.settings` / `s.set_*` 上（与原型其它页面一致，不写回 settings.json）。
+//! 改动会同步回 `settings.json`（与主线一致）。
 
 use std::time::{Duration, Instant};
 

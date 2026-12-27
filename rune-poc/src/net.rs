@@ -54,11 +54,21 @@ pub fn agent(settings: &SettingsFile) -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(20)))
         .user_agent("SafeRoom/0.0.1 (Rune prototype)");
     let disabled = settings.proxy_mode.as_deref() == Some("none");
-    let proxy = settings
-        .proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !disabled);
+    // Steam 浏览加速开启时，所有本程序的请求先过本机回环代理，由其按白名单转发；
+    // 否则按全局 HTTP 代理设置走。
+    let accel = if settings.steam_accel == Some(true) {
+        crate::accel::proxy_url()
+    } else {
+        None
+    };
+    let proxy = accel.or_else(|| {
+        settings
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !disabled)
+            .map(str::to_owned)
+    });
     match proxy {
         Some(p) => {
             let base = if p.starts_with("http://") || p.starts_with("https://") {
@@ -101,6 +111,14 @@ pub struct WorkshopChild {
     pub preview_url: String,
 }
 
+/// 「必需物品」：作者标了先装这些才能用的前置依赖（来自工坊网页 RequiredItems 容器）
+#[derive(Clone, Debug, Default)]
+pub struct RequiredItem {
+    pub id: String,
+    pub title: String,
+    pub preview_url: Option<String>,
+}
+
 /// 工坊网页的标签分组（「游戏内容 / 游戏模式」这层归类接口不提供，只能从网页补）
 #[derive(Clone, Debug, Default)]
 pub struct TagGroup {
@@ -141,6 +159,10 @@ pub struct WorkshopItem {
     pub rating_count: Option<u64>,
     /// 网页标签分组（内容 / 模式等）；抓不到时界面退回扁平 tags
     pub tag_groups: Vec<TagGroup>,
+    /// 必需物品（前置依赖），由工坊网页解析
+    pub required_items: Vec<RequiredItem>,
+    /// 合集里 filetype=2 的「已链接的合集」
+    pub linked_collections: Vec<WorkshopChild>,
 }
 
 fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
@@ -259,6 +281,8 @@ fn parse_detail(v: &Value, id: &str) -> WorkshopItem {
         rating: None,
         rating_count: None,
         tag_groups: Vec::new(),
+        required_items: Vec::new(),
+        linked_collections: Vec::new(),
     }
 }
 
@@ -583,6 +607,79 @@ fn parse_tag_groups(html: &str) -> Vec<TagGroup> {
     groups
 }
 
+/// 必需物品：只在 `requiredItemsContainer` 容器里找，别把页面别处的推荐链接算成依赖。
+fn parse_required_items(html: &str) -> Vec<RequiredItem> {
+    let Some(start) = html
+        .find("class=\"requiredItemsContainer\"")
+        .or_else(|| html.find("id=\"RequiredItems\""))
+        .or_else(|| html.find("id=\"requiredItems\""))
+    else {
+        return Vec::new();
+    };
+    let region = window_from(html, start, 40_000);
+    const MARK: &str = "class=\"requiredItem\"";
+    let mut out: Vec<RequiredItem> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = region[pos..].find(MARK) {
+        let at = pos + rel;
+        let end = region[at + MARK.len()..]
+            .find(MARK)
+            .map(|e| at + MARK.len() + e)
+            .unwrap_or(region.len());
+        let block = &region[at..end];
+        pos = end.max(at + MARK.len());
+        let item_end = block
+            .find("</a>")
+            .map(|i| i + 4)
+            .or_else(|| block.find("</div>").map(|i| i + 6))
+            .unwrap_or_else(|| window_from(block, 0, 600).len());
+        let item = &block[..item_end];
+        let take_id = |text: &str, at: usize| -> Option<String> {
+            let digits: String = text[at + "filedetails/?id=".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            (!digits.is_empty()).then_some(digits)
+        };
+        let id = item
+            .find("filedetails/?id=")
+            .and_then(|i| take_id(item, i))
+            .or_else(|| {
+                region[..at]
+                    .rfind("filedetails/?id=")
+                    .and_then(|i| take_id(&region[..at], i))
+            });
+        let Some(id) = id else { continue };
+        let title = extract_div_text(block, "requiredItemTitle")
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .or_else(|| {
+                let body = &block[MARK.len()..];
+                let from = body.find('>')? + 1;
+                let to = body[from..].find("</div>")? + from;
+                let text = html_to_text(&body[from..to]).trim().to_owned();
+                (!text.is_empty()).then_some(text)
+            })
+            .unwrap_or_default();
+        if title.is_empty() || out.iter().any(|r: &RequiredItem| r.id == id) {
+            continue;
+        }
+        let preview_url = item.find("<img").and_then(|i| {
+            let seg = &item[i..];
+            let src = seg.find("src=\"")? + 5;
+            let rest = &seg[src..];
+            let e = rest.find('"')?;
+            Some(rest[..e].to_owned())
+        });
+        out.push(RequiredItem {
+            id,
+            title,
+            preview_url,
+        });
+    }
+    out
+}
+
 #[derive(Default)]
 struct PageScrape {
     cn_title: Option<String>,
@@ -592,6 +689,7 @@ struct PageScrape {
     rating: Option<u8>,
     rating_count: Option<u64>,
     tag_groups: Vec<TagGroup>,
+    required_items: Vec<RequiredItem>,
 }
 
 impl PageScrape {
@@ -603,6 +701,7 @@ impl PageScrape {
             && self.rating.is_none()
             && self.rating_count.is_none()
             && self.tag_groups.is_empty()
+            && self.required_items.is_empty()
     }
 }
 
@@ -634,6 +733,7 @@ fn fetch_page(agent: &ureq::Agent, id: &str) -> Option<PageScrape> {
         rating,
         rating_count,
         tag_groups: parse_tag_groups(&html),
+        required_items: parse_required_items(&html),
     };
     (!page.is_empty()).then_some(page)
 }
@@ -675,6 +775,29 @@ pub fn fetch_item(id: &str, settings: &SettingsFile) -> Result<WorkshopItem, Str
             .filter(|(_, ft)| *ft != 2)
             .map(|(id, _)| id.clone())
             .collect();
+        let linked_ids: Vec<String> = children
+            .iter()
+            .filter(|(_, ft)| *ft == 2)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !linked_ids.is_empty() {
+            if let Ok(list) = details_json(&agent, &linked_ids) {
+                for v in list {
+                    let cid = v.get("publishedfileid").and_then(|x| x.as_str()).unwrap_or("");
+                    if cid.is_empty() {
+                        continue;
+                    }
+                    let d = parse_detail(&v, cid);
+                    item.linked_collections.push(WorkshopChild {
+                        id: d.id,
+                        title: d.title,
+                        size: d.file_size,
+                        file_url: d.file_url,
+                        preview_url: d.preview_url,
+                    });
+                }
+            }
+        }
         if !ids.is_empty() {
             if let Ok(list) = details_json(&agent, &ids) {
                 let mut by_id: std::collections::HashMap<String, WorkshopItem> = list
@@ -709,6 +832,7 @@ pub fn fetch_item(id: &str, settings: &SettingsFile) -> Result<WorkshopItem, Str
         item.rating = page.rating;
         item.rating_count = page.rating_count;
         item.tag_groups = page.tag_groups;
+        item.required_items = page.required_items;
     }
     if !item.preview_url.is_empty() {
         item.preview = get_bytes(&agent, &item.preview_url, 8 * 1024 * 1024).ok();

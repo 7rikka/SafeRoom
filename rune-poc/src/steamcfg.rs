@@ -81,7 +81,7 @@ fn steam_root() -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-fn registry_active_user() -> Option<String> {
+pub(crate) fn registry_active_user() -> Option<String> {
     let raw = reg_query_value(r"HKCU\Software\Valve\Steam\ActiveProcess", "ActiveUser")?;
     let id: u32 = if let Some(hex) = raw.trim().strip_prefix("0x") {
         u32::from_str_radix(hex, 16).ok()?

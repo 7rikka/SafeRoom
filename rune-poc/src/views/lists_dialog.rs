@@ -269,6 +269,23 @@ pub fn lists_dialog(s: &App, k: &Kit) -> Option<El> {
             .scroll(ScrollSpec { stick_bottom: false })
             .child(rows_col),
     );
+    // 底栏：分享码 / 二维码 / 从 Steam 合集导入
+    let share_id = d.lists.get(d.selected).map(|l| l.id.clone());
+    let mut tools = row().w_full().gap(6.0).px(12.0).py(10.0).center_y();
+    if let Some(sid) = share_id {
+        tools = tools.child(link("分享", false, move |s: &mut App, _tx: &mut Tx| {
+            s.lists_open_share(&sid);
+        }));
+    }
+    tools = tools
+        .child(link("导入分享码", false, |s: &mut App, _tx: &mut Tx| {
+            s.list_import_open = true;
+            s.list_import_error = None;
+        }))
+        .child(link("从合集导入", false, |s: &mut App, _tx: &mut Tx| {
+            s.list_coll_open = true;
+        }));
+    left = left.child(tools);
 
     // ---- 右栏：选中的清单 ----
     let mut right = col().grow(1.0).min_w(0.0).h(500.0).min_h(0.0).px(18.0).py(14.0).gap(10.0);

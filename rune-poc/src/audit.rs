@@ -84,6 +84,41 @@ pub struct AuditProgress {
     pub canceled: bool,
 }
 
+/// 单条校验浮层状态（对应主线 `useVerifyOne.ts` / `VerifyHud.vue`）。
+/// `inspect` 在关键阶段写入，`detail_verify` 的后台线程在收尾时标记完成/失败。
+#[derive(Clone, Default)]
+pub struct OneVerifyState {
+    pub running: bool,
+    /// 0 运行中 / 1 完成 / 2 失败
+    pub status: u8,
+    pub title: String,
+    pub label: String,
+    pub step: u8,
+    pub steps: u8,
+    pub percent: u8,
+    pub message: String,
+    pub ended_at: u64,
+}
+
+pub static ONE_VERIFY: std::sync::OnceLock<std::sync::Mutex<OneVerifyState>> =
+    std::sync::OnceLock::new();
+
+pub fn one_state() -> &'static std::sync::Mutex<OneVerifyState> {
+    ONE_VERIFY.get_or_init(|| std::sync::Mutex::new(OneVerifyState::default()))
+}
+
+fn one_progress(step: u8, label: &str, percent: u8, message: impl Into<String>) {
+    if let Ok(mut g) = one_state().lock() {
+        g.running = true;
+        g.status = 0;
+        g.step = step;
+        g.steps = 5;
+        g.label = label.to_owned();
+        g.percent = percent;
+        g.message = message.into();
+    }
+}
+
 const ROOTS: &[&str] = &[
     "materials/",
     "models/",
@@ -224,6 +259,7 @@ pub fn inspect(
         typo_samples: Vec::new(),
         paths: Vec::new(),
     };
+    one_progress(1, "检查文件", 5, "");
     let Some(path) = resolve_inside(root, key) else {
         mc.verify_ok = false;
         mc.steps.push(Step {
@@ -249,6 +285,7 @@ pub fn inspect(
         mc.verify_ok = false;
         return mc;
     }
+    one_progress(2, "读取文件大小", 15, crate::theme::fmt_size(mc.size));
     let size_ok = expected_size == 0 || mc.size == expected_size;
     mc.verify_ok &= size_ok;
     mc.steps.push(Step {
@@ -296,7 +333,17 @@ pub fn inspect(
     }
 
     // 包内文件分类（质检）
-    for e in &vpk.entries {
+    one_progress(3, "解析 VPK 目录树", 35, format!("{} 个条目", mc.entries));
+    let classify_n = vpk.entries.len().max(1);
+    for (ci, e) in vpk.entries.iter().enumerate() {
+        if ci % 256 == 0 {
+            one_progress(
+                3,
+                "分类包内文件",
+                35 + (ci * 20 / classify_n) as u8,
+                format!("{ci} / {}", vpk.entries.len()),
+            );
+        }
         if keep_paths {
             mc.paths.push(e.path.clone());
         }
@@ -338,7 +385,16 @@ pub fn inspect(
         } else {
             let mut ok_cnt = 0usize;
             let mut bad: Vec<String> = Vec::new();
-            for e in &vpk.entries {
+            let crc_n = vpk.entries.len().max(1);
+            for (ci, e) in vpk.entries.iter().enumerate() {
+                if ci % 32 == 0 {
+                    one_progress(
+                        4,
+                        "校验条目数据",
+                        60 + (ci * 30 / crc_n) as u8,
+                        format!("{ci} / {}", vpk.entries.len()),
+                    );
+                }
                 match vpk.read_entry(e) {
                     Ok(data) => {
                         if vpk::crc32(&data) == e.crc {
@@ -376,6 +432,7 @@ pub fn inspect(
         ok: qc_ok,
         detail: qc_summary(&mc),
     });
+    one_progress(5, "质检", 100, qc_summary(&mc));
     mc
 }
 

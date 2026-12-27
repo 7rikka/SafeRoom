@@ -10,4 +10,11 @@ rune-kit = { path = "D:/rune-src/crates/rune-kit", default-features = false, fea
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json", "socks-proxy"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+png = "0.18"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sevenz-rust = { version = "0.6", default-features = false }
+flate2 = "1"
+base64 = "0.23"
+qrcode = "0.14"
+rqrr = "0.8"

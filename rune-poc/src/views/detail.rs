@@ -1270,7 +1270,12 @@ fn qc_entry(root: &Path, m: &ModItem) -> El {
         .hover_border(tok::border_strong())
         .cursor(rune::Cursor::Pointer)
         .label("查看质检明细")
-        .on_press(|s: &mut App, _tx: &mut Tx| s.detail_qc_open = true)
+        .on_press(|s: &mut App, _tx: &mut Tx| {
+            if !s.detail_qc_open {
+                s.qc_ui.reset();
+            }
+            s.detail_qc_open = true;
+        })
         .child(icon(&SHIELD, 13.0).color(tok::text3()))
         .child(
             text("质检".to_owned())
@@ -1919,114 +1924,6 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         overlay = overlay.label("MOD 详情");
     }
     Some(overlay)
-}
-
-/// 质检明细弹窗（对应主线 QcDialog），压在抽屉之上
-pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
-    if !s.detail_qc_open {
-        return None;
-    }
-    let idx = s.selected?;
-    let m = s.mods.get(idx)?;
-    let root = s.active_lib_root();
-    let qc = qc_info(&root, m);
-    let cached: Option<&ModCheck> = s
-        .detail_check
-        .as_ref()
-        .filter(|(k2, sz, _)| k2 == &m.key && *sz == m.size)
-        .map(|(_, _, c)| c);
-    let mut body = col().w_full().gap(8.0).px(20.0).pb(20.0);
-    match &qc {
-        Some(q) => {
-            body = body.child(
-                text(q.verdict.to_owned())
-                    .font(TextStyle::new(14.0, 650.0))
-                    .color(tok::text()),
-            );
-            body = body.child(
-                text(format!(
-                    "{} / {} 个文件会被读取",
-                    fmt_num(q.live),
-                    fmt_num(q.content_files)
-                ))
-                .font(TextStyle::new(11.5, 400.0))
-                .color(tok::text2()),
-            );
-            for issue in q.issues.iter().take(20) {
-                body = body.child(
-                    text(issue.clone())
-                        .font(TextStyle::new(10.5, 400.0).mono())
-                        .color(tok::text3())
-                        .truncate(),
-                );
-            }
-        }
-        None => {
-            body = body.child(
-                text("还没有质检记录，点标题右侧「校验」检查这个包。".to_owned())
-                    .font(TextStyle::new(11.5, 400.0))
-                    .color(tok::text3()),
-            );
-        }
-    }
-    if let Some(mc) = cached {
-        body = body.child(
-            text(format!("步骤：{} / {} 通过", mc.steps.iter().filter(|s| s.ok).count(), mc.steps.len()))
-                .font(TextStyle::new(11.0, 400.0))
-                .color(tok::text3()),
-        );
-    }
-    let _ = k;
-    let dialog = col()
-        .w(520.0)
-        .max_h(620.0)
-        .radius(14.0)
-        .fill(tok::panel())
-        .border(1.0, tok::border_strong())
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 24.0,
-            blur: 64.0,
-            spread: 0.0,
-            color: tok::shadow().alpha(0.3),
-            inset: false,
-        })
-        .modal::<App>(true, |s: &mut App| s.detail_qc_open = false)
-        .on_escape(|s: &mut App, _tx: &mut Tx| s.detail_qc_open = false)
-        .child(
-            row()
-                .w_full()
-                .px(20.0)
-                .py(14.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    text(format!("质检明细 · {}", m.title))
-                        .font(TextStyle::new(13.0, 650.0))
-                        .color(tok::text())
-                        .truncate(),
-                )
-                .child(
-                    row()
-                        .size(28.0, 28.0)
-                        .center()
-                        .radius(7.0)
-                        .hover_fill(tok::hover_strong())
-                        .cursor(rune::Cursor::Pointer)
-                        .label("关闭质检明细")
-                        .on_press(|s: &mut App, _tx: &mut Tx| s.detail_qc_open = false)
-                        .child(icon(&X, 15.0).color(tok::text2())),
-                ),
-        )
-        .child(col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(body));
-    Some(
-        el()
-            .key("detail-qc-overlay")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.42))
-            .center()
-            .child(dialog),
-    )
 }
 
 /// 封面大图灯箱：压在抽屉之上，点空白处或 Esc 关闭

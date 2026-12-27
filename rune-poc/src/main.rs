@@ -1,7 +1,7 @@
 //! SafeRoom 的 Rune 原型：多页面外壳（首页 / MOD 库 / 工坊 / 下载 / 工具箱 / 设置）。
 //!
 //! 数据直接读取本机真实库：`D://mod//.saferoom//scan-cache.json`、`state.json`、`order.json`，
-//! 设置读取 `%APPDATA%\com.saferoom.app\settings.json`。启用开关只改内存，不写回 state.json。
+//! 设置读取 `%APPDATA%\com.saferoom.app\settings.json`，改动会同步写回。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,11 +17,15 @@ use rune::{
 use rune_kit::Kit;
 use serde::Deserialize;
 
+mod accel;
+mod app_update;
 mod audit;
 mod bbcode;
 mod bundle;
 mod cdn;
 mod characters;
+mod deeplink;
+mod debug_console;
 mod diag;
 mod dlq;
 mod meta;
@@ -35,18 +39,23 @@ mod favorites;
 mod game;
 mod groups;
 mod icons;
+mod import_drop;
 mod lists;
 mod net;
+mod notify;
 mod perf;
 mod scan;
 mod servers;
+mod share_qr;
 mod soundcache;
 mod spray;
 mod steamid;
+mod steamsubs;
 mod theme;
 mod tray;
 mod updates;
 mod views;
+mod window_state;
 mod vpk;
 mod vtf;
 
@@ -69,6 +78,33 @@ const LIST_PITCH: f32 = 48.0;
 const LIST_ROW_H: f32 = 48.0;
 
 pub(crate) const TITLEBAR_H: f32 = 48.0;
+
+/// 鼠标侧键导航（对应主线 `App.vue` 的 BrowserBack/BrowserForward）：仅在本窗口在前台时生效。
+#[cfg(windows)]
+mod xbutton {
+    use std::ffi::c_void;
+
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    pub fn foreground_is_self() -> bool {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid == unsafe { GetCurrentProcessId() }
+    }
+
+    pub fn down(vk: i32) -> bool {
+        (unsafe { GetAsyncKeyState(vk) }) < 0
+    }
+}
 
 /// 右下角提示条（对应原版 `useToast`：0 信息 / 1 成功 / 2 错误）
 struct Toast {
@@ -97,6 +133,7 @@ enum ConfirmAction {
     CancelAllDownloads,
     ResetTraffic,
     ImportBundle(PathBuf),
+    UnsubscribeMod { id: String, title: String },
     WriteSteamArgs,
     StartUpdateCheck,
     RunAudit(JobKind),
@@ -303,11 +340,31 @@ struct App {
     upd_slot: Arc<Mutex<Option<(String, Result<WorkshopItem, String>)>>>,
     // ---- 库页 · 清单 ----
     lists_dialog: Option<ListsDialog>,
+    /// 清单分享弹窗：正在分享的清单 id + 分享码 + 二维码 PNG
+    list_share_id: Option<String>,
+    list_share_code: String,
+    list_share_qr: Option<Vec<u8>>,
+    /// 导入分享码弹窗
+    list_import_open: bool,
+    list_import_text: rune::TextEdit,
+    list_import_error: Option<String>,
+    /// 从 Steam 合集导入清单弹窗
+    list_coll_open: bool,
+    list_coll_input: rune::TextEdit,
+    list_coll_loading: bool,
+    list_coll_slot: Arc<Mutex<Option<Result<(String, Vec<(String, String)>), String>>>>,
+    /// 应用清单推送进度弹窗
+    apply_dialog_open: bool,
+    apply_running: bool,
+    apply_cancel: Arc<AtomicBool>,
+    apply_progress: Arc<Mutex<game::ApplyProgress>>,
     // ---- MOD 详情抽屉 ----
     /// 封面大图灯箱是否打开
     detail_lightbox: bool,
     /// 质检明细弹窗是否打开（对应主线 QcDialog）
     detail_qc_open: bool,
+    /// 质检弹窗的页签 / 图例筛选 / 目录展开与选中状态
+    qc_ui: views::qc_dialog::QcUi,
     /// 详情「附加信息」视图：0 原文 / 1 JSON / 2 表格
     detail_addon_view: usize,
     /// 详情「完整信息」视图：0 表格 / 1 JSON
@@ -316,6 +373,8 @@ struct App {
     detail_unpack: Option<(String, u64, Option<views::detail::Unpack>)>,
     /// 正在校验的 MOD key
     detail_checking: Option<String>,
+    /// 单条校验进度浮层是否被用户收起（只影响显示，不影响后台校验）
+    verify_hud_dismissed: bool,
     /// 单条校验结果缓存：(key, size, 结果)
     detail_check: Option<(String, u64, audit::ModCheck)>,
     detail_check_slot: Arc<Mutex<Option<(String, audit::ModCheck)>>>,
@@ -374,13 +433,20 @@ struct App {
     perf_hover: bool,
     /// 离开读数条后延迟收起的截止时间（留出移到卡片上的过桥时间）
     perf_hide_at: Option<Instant>,
+    /// 启动时是否已按 settings.windowState 恢复过窗口位置
+    win_restored: bool,
     // ---- 工坊页 ----
+    /// 鼠标侧键上一次状态（检测上升沿）
+    xbtn_back: bool,
+    xbtn_fwd: bool,
     ws_tab: usize,
     ws_input: rune::TextEdit,
     ws_busy: bool,
     ws_error: Option<String>,
     ws_item: Option<WorkshopItem>,
     ws_slot: Arc<Mutex<Option<Result<WorkshopItem, String>>>>,
+    /// 「连同依赖一起下载」默认勾上（对齐主线 WorkshopView.vue）
+    ws_with_deps: bool,
     favorites_count: usize,
     ws_browse_page: u32,
     ws_browse_total: u64,
@@ -428,6 +494,8 @@ struct App {
     /// 已落历史记录的队列任务：`task.key -> 记录时的 finished_at`（重试会刷新）
     dl_recorded: HashMap<String, Option<u64>>,
     /// 队列有活动任务时按节流触发界面刷新
+    /// 下载提醒状态：task.key -> 上次通知的状态码（1 排队/进行、3 完成、4 失败）
+    notify_seen: HashMap<String, u8>,
     dl_last_dirty: Option<Instant>,
     /// 上一轮 poll 时队列里是否还有真正在跑的（用来在「跑→暂停」那一刻补最后一帧）
     dl_was_running: bool,
@@ -536,6 +604,22 @@ struct App {
     meta_slot: Arc<Mutex<Option<Result<meta::MetaReport, String>>>>,
     /// `saferoom://` 协议状态：(已注册, 是否指向当前 exe, 命令行)
     deeplink_status: (bool, bool, Option<String>),
+    /// `App::on_open_url` 收进来的链接（冷启动参数与运行中唤起共用）
+    deeplink_inbox: Arc<Mutex<Vec<String>>>,
+    /// 合集深链后台解析结果：(合集标题, [(id, title)])
+    deeplink_collection_slot:
+        Arc<Mutex<Option<Result<(String, Vec<(String, String)>), String>>>>,
+    // ---- Steam 订阅管理 ----
+    dlg_subs: Option<views::subs_dialog::SubsDialog>,
+    subs_slot: Arc<Mutex<Option<Result<steamsubs::SubscriptionsPayload, String>>>>,
+    sub_op_slot: Arc<Mutex<Option<(String, bool, Result<(), String>)>>>,
+    // ---- 拖拽导入 ----
+    drop_dragging: bool,
+    drop_candidates: Option<Vec<import_drop::Candidate>>,
+    drop_mode: usize,
+    drop_busy: bool,
+    drop_errors: Vec<String>,
+    drop_slot: Arc<Mutex<Option<Result<(usize, usize), String>>>>,
     // ---- Steam 浏览加速运行态（Rune 原型里由开关模拟） ----
     accel_running: bool,
     accel_port: u16,
@@ -544,6 +628,7 @@ struct App {
     accel_requests: u64,
     accel_failures: u64,
     accel_fingerprint: Option<String>,
+    accel_stat_at: Instant,
     /// 当前网络的计费状态（「节流模式」说明里显示）
     net_cost: netstat::NetCost,
     // ---- 启动参数编辑 / 快捷键录制 / 库内联重命名 / 初始化 ----
@@ -559,6 +644,13 @@ struct App {
     reset_busy: bool,
     /// 是否显示「发现新版本」弹窗
     update_info_open: bool,
+    /// 右下角更新横幅（对应主线 UpdateBanner.vue）
+    update_banner: Option<app_update::Banner>,
+    /// 后台下载更新包的状态
+    app_dl_busy: bool,
+    app_dl_progress: Arc<Mutex<app_update::Progress>>,
+    app_dl_cancel: Arc<AtomicBool>,
+    app_dl_slot: Arc<Mutex<Option<Result<std::path::PathBuf, String>>>>,
     /// 流量快照（设置页展示用，poll 里刷新）
     net_snapshot: Option<netstat::Snapshot>,
     /// 最近一次全库校验的摘要：(检查数, 异常数, 耗时 ms)
@@ -637,10 +729,21 @@ struct App {
     srv_slot: Arc<Mutex<Option<Result<Vec<servers::ServerInfo>, String>>>>,
     /// 服务器页签：0 全部 / 1 收藏 / 2 已屏蔽 / 3 黑名单
     srv_tab: usize,
-    /// 收藏的服务器地址（原型阶段只存内存，不落盘）
+    /// 收藏的服务器地址
     srv_favs: Vec<String>,
+    /// 屏蔽规则弹窗与编辑副本（value 用 TextEdit 承接输入，保存时同步回 draft）
+    srv_block_open: bool,
+    srv_block_draft: Vec<servers::ServerBlock>,
+    srv_block_values: Vec<rune::TextEdit>,
+    /// 全局服务器详情抽屉
+    srv_detail_addr: Option<String>,
+    srv_detail_loading: bool,
+    srv_detail_players: Option<Result<Vec<servers::PlayerInfo>, String>>,
+    srv_detail_rules: Option<Result<Vec<(String, String)>, String>>,
+    srv_detail_slot: Arc<Mutex<Option<(String, Result<Vec<servers::PlayerInfo>, String>, Result<Vec<(String, String)>, String>)>>>,
     /// 地图筛选：0 全部 / 1 只看官方 / 2 只看第三方 / 3+ 指定地图（`srv_map_list` 下标 + 3）
     srv_f_map: usize,
+    srv_f_map_name: String,
     /// 人数 / 延迟 / VAC 筛选（对应下拉选项下标）
     srv_f_players: usize,
     srv_f_ping: usize,
@@ -686,6 +789,36 @@ struct App {
     sp_error: Option<String>,
     sp_result: Option<spray::SprayOutput>,
     sp_vmt_text: Option<String>,
+    // ---- 动图喷漆（对齐主线「这一张 · 动图喷漆」） ----
+    sp_animated: bool,
+    /// 抽帧方式：0 = 自动（按 512 KB 预算均分），1 = 手动
+    sp_extract_mode: usize,
+    sp_max_frames: rune::TextEdit,
+    sp_fps: rune::TextEdit,
+    sp_manual_start: rune::TextEdit,
+    sp_manual_count: rune::TextEdit,
+    sp_manual_step: rune::TextEdit,
+    /// 抽出来的帧（已适配到当前目标尺寸），与 sp_frame_keep 等长
+    sp_frames: Vec<spray::Source>,
+    sp_frame_keep: Vec<bool>,
+    sp_frame_picker: bool,
+    sp_source_frames: usize,
+    sp_source_fps: u32,
+    sp_extract_busy: bool,
+    sp_extract_slot: Arc<Mutex<Option<Result<spray::DecodedFrames, String>>>>,
+    /// 参数签名变了就重新抽帧（对齐主线对尺寸/格式/抽帧参数的 watch）
+    sp_extract_sig: String,
+    sp_fps_dirty: bool,
+    // ---- 独立后台日志窗口 ----
+    dbg_filter: usize,
+    dbg_kw: rune::TextEdit,
+    dbg_paused: bool,
+    dbg_caches_open: bool,
+    dbg_exported: Option<String>,
+    debug_win_open: bool,
+    dbg_close_requested: bool,
+    debug_mode_applied: bool,
+    debug_shortcut_at: Option<Instant>,
 }
 
 impl App {
@@ -1042,10 +1175,40 @@ impl App {
             *g = None;
         }
         self.detail_checking = Some(key.clone());
+        self.verify_hud_dismissed = false;
+        if let Ok(mut g) = audit::one_state().lock() {
+            *g = audit::OneVerifyState {
+                running: true,
+                status: 0,
+                title: title.clone(),
+                label: "准备中".into(),
+                step: 0,
+                steps: 5,
+                percent: 0,
+                message: String::new(),
+                ended_at: 0,
+            };
+        }
         let root = self.active_lib_root();
         let slot = self.detail_check_slot.clone();
         std::thread::spawn(move || {
             let mc = audit::inspect(&root, &key, &title, size, true, false);
+            let summary = mc
+                .steps
+                .last()
+                .map(|s| s.detail.clone())
+                .unwrap_or_default();
+            let failed = !mc.verify_ok;
+            if let Ok(mut g) = audit::one_state().lock() {
+                g.running = false;
+                g.status = if failed { 2 } else { 1 };
+                g.title = title.clone();
+                g.step = 5;
+                g.percent = 100;
+                g.label = if failed { "校验失败".into() } else { "校验完成".into() };
+                g.message = summary;
+                g.ended_at = data::now_millis();
+            }
             if let Ok(mut g) = slot.lock() {
                 *g = Some((key, mc));
             }
@@ -1056,13 +1219,19 @@ impl App {
     fn sync_detail(&mut self) {
         let Some(idx) = self.selected else {
             self.detail_lightbox = false;
-            self.detail_qc_open = false;
+            if self.detail_qc_open {
+                self.detail_qc_open = false;
+                self.qc_ui.reset();
+            }
             return;
         };
         let Some((key, size)) = self.mods.get(idx).map(|m| (m.key.clone(), m.size)) else {
             self.selected = None;
             self.detail_lightbox = false;
-            self.detail_qc_open = false;
+            if self.detail_qc_open {
+                self.detail_qc_open = false;
+                self.qc_ui.reset();
+            }
             return;
         };
         // 拆包分析：选中项或文件大小变了才重新读目录树
@@ -1106,6 +1275,14 @@ impl App {
             renaming: None,
             error: None,
         });
+    }
+
+    fn list_import_input(&mut self) -> &mut rune::TextEdit {
+        &mut self.list_import_text
+    }
+
+    fn list_coll_input_mut(&mut self) -> &mut rune::TextEdit {
+        &mut self.list_coll_input
     }
 
     fn list_new_input(&mut self) -> &mut rune::TextEdit {
@@ -1259,7 +1436,12 @@ impl App {
     }
 
     /// 应用清单：启用清单内的 MOD、关闭清单外的 MOD，并写回 state.json 与游戏目录
+    /// 应用清单：先更新库内启用状态，再在后台逐条推送到游戏 addons 并显示进度
     fn lists_apply(&mut self, id: &str) {
+        if self.apply_running {
+            self.toast("正在应用上一份清单，请稍候");
+            return;
+        }
         let Some(list) = self
             .lists_dialog
             .as_ref()
@@ -1298,26 +1480,208 @@ impl App {
                     .any(|m| !m.archived && m.key.replace('\\', "/").to_ascii_lowercase() == t)
             })
             .count();
-        if !updates.is_empty() {
-            for (k, on) in &updates {
-                if *on {
-                    self.enabled.insert(k.clone());
-                } else {
-                    self.enabled.remove(k);
-                }
+        for (k, en) in &updates {
+            if *en {
+                self.enabled.insert(k.clone());
+            } else {
+                self.enabled.remove(k);
             }
-            let root = self.active_lib_root();
+        }
+        let root = self.active_lib_root();
+        if !updates.is_empty() {
             if let Err(e) = data::update_enabled_state(&root, &updates) {
                 self.toast_err(format!("保存启用状态失败：{e}"));
             }
-            self.sync_game_addons();
-            self.recompute();
         }
-        let mut msg = format!("已应用清单《{}》：启用 {} 个，关闭 {} 个", list.name, on, off);
-        if missing > 0 {
-            msg.push_str(&format!("（{missing} 个条目不在库里）"));
+        self.recompute();
+
+        let Some(game_dir) = self.settings.game_dir() else {
+            self.toast_err("还没有设置游戏目录，无法推送到游戏");
+            return;
+        };
+        let game_dir = PathBuf::from(game_dir);
+        let list_name = list.name.clone();
+        let snapshot: Vec<(String, u64, bool)> = self
+            .mods
+            .iter()
+            .filter(|m| !m.archived)
+            .map(|m| (m.key.clone(), m.size, m.enabled))
+            .collect();
+        self.apply_cancel.store(false, Ordering::Relaxed);
+        self.apply_running = true;
+        self.apply_dialog_open = true;
+        if let Ok(mut g) = self.apply_progress.lock() {
+            *g = game::ApplyProgress {
+                phase: "start",
+                list_name: list_name.clone(),
+                total: snapshot.iter().filter(|m| m.2).count(),
+                enabled: on,
+                disabled: off,
+                missing,
+                ..game::ApplyProgress::default()
+            };
         }
-        self.toast(msg);
+        let prog = self.apply_progress.clone();
+        let cancel = self.apply_cancel.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = game::sync_game_with_progress(
+                &game_dir,
+                &root,
+                &snapshot,
+                &list_name,
+                &prog,
+                &cancel,
+            ) {
+                if e != "已停止" {
+                    if let Ok(mut g) = prog.lock() {
+                        g.phase = "error";
+                        g.message = e.clone();
+                        g.finished_at = data::now_millis();
+                    }
+                }
+            }
+        });
+    }
+
+    /// 打开「分享清单」弹窗：生成分享码与二维码
+    fn lists_open_share(&mut self, id: &str) {
+        let Some(list) = self
+            .lists_dialog
+            .as_ref()
+            .and_then(|d| d.lists.iter().find(|l| l.id == id).cloned())
+        else {
+            return;
+        };
+        match lists::encode_share(&list.name, &list.mods) {
+            Ok(code) => {
+                let qr = share_qr::render_png(&code).ok();
+                self.list_share_id = Some(id.to_owned());
+                self.list_share_code = code;
+                self.list_share_qr = qr;
+            }
+            Err(e) => self.toast_err(e),
+        }
+    }
+
+    /// 导入分享码，建成新清单并选中
+    fn lists_import_share(&mut self) {
+        let raw = self.list_import_text.text.clone();
+        match lists::decode_share(&raw) {
+            Ok((name, items)) => {
+                let now = data::now_millis();
+                let root = self.active_lib_root();
+                let mut all = lists::load(&root);
+                match lists::create(&mut all, &name, items, now) {
+                    Ok(new_id) => {
+                        if let Err(e) = lists::save(&root, &all) {
+                            self.toast_err(format!("保存清单失败：{e}"));
+                            return;
+                        }
+                        self.list_import_open = false;
+                        self.list_import_text = rune::TextEdit::new("");
+                        self.list_import_error = None;
+                        if let Some(d) = self.lists_dialog.as_mut() {
+                            d.lists = all;
+                            d.selected = d.lists.iter().position(|l| l.id == new_id).unwrap_or(0);
+                        }
+                        self.toast(format!("已导入清单《{name}》"));
+                    }
+                    Err(e) => self.list_import_error = Some(e),
+                }
+            }
+            Err(e) => self.list_import_error = Some(e),
+        }
+    }
+
+    /// 从 Steam 工坊合集导入清单（只记引用，不下载本体）
+    fn lists_import_collection(&mut self) {
+        let raw = self.list_coll_input.text.trim();
+        let id: String = if let Some(pos) = raw.find("id=") {
+            raw[pos + 3..].chars().take_while(|c| c.is_ascii_digit()).collect()
+        } else if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            raw.to_owned()
+        } else {
+            String::new()
+        };
+        if id.len() < 4 {
+            self.toast_err("看不懂这个地址。可以直接粘贴合集 id（一串数字）或它的创意工坊链接");
+            return;
+        }
+        let cfg = self.settings.clone();
+        let slot = self.list_coll_slot.clone();
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        self.list_coll_loading = true;
+        std::thread::spawn(move || {
+            let res = match net::fetch_item(&id, &cfg) {
+                Ok(item) if item.is_collection => {
+                    let children: Vec<(String, String)> = item
+                        .children
+                        .iter()
+                        .filter(|c| !c.id.is_empty())
+                        .map(|c| (c.id.clone(), c.title.clone()))
+                        .collect();
+                    Ok((item.title, children))
+                }
+                Ok(_) => Err("这个链接是单个物品，不是合集。单个物品可以直接下载，不用走清单".into()),
+                Err(e) => Err(e),
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    /// 消费合集导入后台结果
+    fn sync_list_collection(&mut self) {
+        if !self.list_coll_loading {
+            return;
+        }
+        let taken = self.list_coll_slot.lock().ok().and_then(|mut g| g.take());
+        let Some(res) = taken else { return };
+        self.list_coll_loading = false;
+        match res {
+            Ok((title, children)) => {
+                if children.is_empty() {
+                    self.toast_err("这个合集里没有物品");
+                    return;
+                }
+                let name: String = title.trim().chars().take(40).collect::<String>();
+                let name = if name.is_empty() { "未命名合集".to_owned() } else { name };
+                let items: Vec<lists::ListItem> = children
+                    .into_iter()
+                    .map(|(id, title)| lists::ListItem {
+                        file: format!("{id}/{id}.vpk"),
+                        title: Some(title),
+                        workshop_id: Some(id),
+                        group_id: None,
+                        group_name: None,
+                    })
+                    .collect();
+                let n = items.len();
+                let now = data::now_millis();
+                let root = self.active_lib_root();
+                let mut all = lists::load(&root);
+                match lists::create(&mut all, &name, items, now) {
+                    Ok(new_id) => {
+                        if let Err(e) = lists::save(&root, &all) {
+                            self.toast_err(format!("保存清单失败：{e}"));
+                            return;
+                        }
+                        self.list_coll_open = false;
+                        self.list_coll_input = rune::TextEdit::new("");
+                        if let Some(d) = self.lists_dialog.as_mut() {
+                            d.lists = all;
+                            d.selected = d.lists.iter().position(|l| l.id == new_id).unwrap_or(0);
+                        }
+                        self.toast(format!("已导入合集《{name}》，{n} 个条目（只记引用，没有下载 MOD 本体）"));
+                    }
+                    Err(e) => self.toast_err(e),
+                }
+            }
+            Err(e) => self.toast_err(e),
+        }
     }
 
     // ---- 标签筛选 ----
@@ -1456,6 +1820,15 @@ impl App {
             self.ws_item = None;
             return;
         };
+        self.resolve_workshop_id(&id);
+    }
+
+    fn resolve_workshop_id(&mut self, id: &str) {
+        if self.ws_busy {
+            return;
+        }
+        let id = id.to_owned();
+        self.ws_input = rune::TextEdit::new(&id);
         self.ws_busy = true;
         self.ws_error = None;
         self.ws_item = None;
@@ -1855,8 +2228,593 @@ impl App {
             return;
         };
         let settings = Arc::new(self.settings.clone());
+        let deps = if self.ws_with_deps {
+            item.required_items.clone()
+        } else {
+            Vec::new()
+        };
         self.dlq
             .enqueue(dlq::NewTask::from_item(item, &lib, settings));
+        self.enqueue_required_items(&deps);
+    }
+
+    /// 把必需物品依赖一起塞进下载队列（已在队列里的跳过）
+    fn enqueue_required_items(&mut self, deps: &[net::RequiredItem]) {
+        if !self.ws_with_deps || deps.is_empty() {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            return;
+        };
+        let settings = Arc::new(self.settings.clone());
+        let mut added = 0usize;
+        for d in deps {
+            if self.dlq.has_active_for(&d.id) {
+                continue;
+            }
+            self.dlq.enqueue(dlq::NewTask::brief(
+                d.id.clone(),
+                d.title.clone(),
+                d.preview_url.clone().unwrap_or_default(),
+                0,
+                String::new(),
+                &lib,
+                settings.clone(),
+            ));
+            added += 1;
+        }
+        if added > 0 {
+            self.toast(format!("连同依赖一起下载：已加入 {added} 个必需物品"));
+        }
+    }
+
+    /// 合集页「作为合集下载」：勾选的子项归为一组，全部下完后自动建库内合集
+    fn enqueue_as_group(&mut self) {
+        let Some(item) = self.ws_item.clone() else {
+            return;
+        };
+        if !item.is_collection || self.ws_pick.is_empty() {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().cloned() else {
+            self.toast_err("下载需要一个 MOD 库：请先在「库」页新建一个库");
+            return;
+        };
+        let gid = format!("col-{}", item.id);
+        if self
+            .dlq
+            .snapshot()
+            .iter()
+            .any(|t| t.group.as_deref() == Some(gid.as_str()))
+        {
+            self.toast_info("这个合集已经在下载队列里了");
+            return;
+        }
+        let name = if item.cn_title.as_deref().unwrap_or("").trim().is_empty() {
+            if item.title.trim().is_empty() {
+                "工坊合集".to_owned()
+            } else {
+                item.title.clone()
+            }
+        } else {
+            item.cn_title.clone().unwrap()
+        };
+        let settings = Arc::new(self.settings.clone());
+        let mut ok = 0usize;
+        let mut dup = 0usize;
+        for ch in &item.children {
+            if !self.ws_pick.iter().any(|id| id == &ch.id) {
+                continue;
+            }
+            if self.dlq.has_active_for(&ch.id) {
+                dup += 1;
+                continue;
+            }
+            let mut req = dlq::NewTask::brief(
+                ch.id.clone(),
+                ch.title.clone(),
+                ch.preview_url.clone(),
+                ch.size,
+                ch.file_url.clone(),
+                &lib,
+                settings.clone(),
+            );
+            req.group = Some((gid.clone(), name.clone()));
+            self.dlq.enqueue(req);
+            ok += 1;
+        }
+        if ok > 0 {
+            self.toast(format!("已把「{name}」作为合集加入下载队列（{ok} 个文件）"));
+        } else if dup > 0 {
+            self.toast_info(format!("{dup} 个物品都已在队列中"));
+        }
+    }
+
+    /// 打开首页「订阅管理」弹窗并拉一次列表。
+    fn open_subs_dialog(&mut self) {
+        self.dlg_subs = Some(views::subs_dialog::SubsDialog {
+            items: Vec::new(),
+            kw: rune::TextEdit::new(""),
+            sub_id: rune::TextEdit::new(""),
+            loading: true,
+            error: None,
+            busy_id: None,
+            subscribing: false,
+        });
+        self.start_subs_load();
+    }
+
+    /// 后台拉取当前账号的订阅列表。
+    fn start_subs_load(&mut self) {
+        if let Some(d) = self.dlg_subs.as_mut() {
+            d.loading = true;
+            d.error = None;
+        } else {
+            return;
+        }
+        let cfg = self.settings.clone();
+        let slot = self.subs_slot.clone();
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        std::thread::spawn(move || {
+            let res = steamsubs::subscriptions(&cfg);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    /// 从输入框的纯数字或工坊链接里抠出工坊 ID。
+    fn parse_workshop_id(raw: &str) -> Option<String> {
+        let digits: String = raw
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        (digits.len() >= 4 && digits.len() <= 20).then_some(digits)
+    }
+
+    /// 按工坊 ID 或链接订阅。
+    fn subs_subscribe(&mut self, raw: &str) {
+        let Some(id) = Self::parse_workshop_id(raw) else {
+            self.toast_err("没认出工坊 ID：填纯数字，或直接粘贴创意工坊物品链接");
+            return;
+        };
+        if self
+            .dlg_subs
+            .as_ref()
+            .is_some_and(|d| d.items.iter().any(|it| it.id == id))
+        {
+            self.toast_info("这个 MOD 已经在订阅列表里了");
+            return;
+        }
+        if let Some(d) = self.dlg_subs.as_mut() {
+            d.subscribing = true;
+        }
+        self.subs_set(&id, true);
+    }
+
+    /// 取消订阅前先确认（与主线一致，写操作会改 Steam 账号）。
+    fn confirm_unsubscribe(&mut self, id: &str) {
+        let Some(d) = self.dlg_subs.as_ref() else {
+            return;
+        };
+        if d.busy_id.is_some() {
+            return;
+        }
+        let Some(it) = d.items.iter().find(|it| it.id == id) else {
+            return;
+        };
+        let title = it.title.clone();
+        let id = id.to_owned();
+        self.confirm = Some(ConfirmBox {
+            title: "取消订阅这个 MOD？".to_owned(),
+            message: title.clone(),
+            detail: format!(
+                "工坊 ID {id}。取消后会从当前 Steam 账号的 L4D2 订阅列表里移除，游戏下次启动时不再自动下载。"
+            ),
+            confirm_text: "取消订阅".to_owned(),
+            cancel_text: "保留".to_owned(),
+            danger: true,
+            action: ConfirmAction::UnsubscribeMod { id, title },
+        });
+    }
+
+    /// 后台执行订阅 / 取消订阅。
+    fn subs_set(&mut self, id: &str, subscribe: bool) {
+        let cfg = self.settings.clone();
+        let id = id.to_owned();
+        let slot = self.sub_op_slot.clone();
+        if let Some(d) = self.dlg_subs.as_mut() {
+            if subscribe {
+                d.subscribing = true;
+            } else {
+                d.busy_id = Some(id.clone());
+            }
+        }
+        std::thread::spawn(move || {
+            let res = steamsubs::set_subscription(&cfg, &id, subscribe);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((id, subscribe, res));
+            }
+        });
+    }
+
+    /// `poll` 回收订阅列表与订阅操作的后台结果。
+    fn sync_subs(&mut self) -> bool {
+        let mut dirty = false;
+        let list_res = self.subs_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some(res) = list_res {
+            if let Some(d) = self.dlg_subs.as_mut() {
+                d.loading = false;
+                match res {
+                    Ok(payload) => {
+                        d.items = payload.items;
+                        d.error = None;
+                    }
+                    Err(e) => d.error = Some(e),
+                }
+            }
+            dirty = true;
+        }
+        let op = self.sub_op_slot.lock().ok().and_then(|mut g| g.take());
+        if let Some((id, subscribe, res)) = op {
+            if let Some(d) = self.dlg_subs.as_mut() {
+                if subscribe {
+                    d.subscribing = false;
+                } else if d.busy_id.as_deref() == Some(&id) {
+                    d.busy_id = None;
+                }
+            }
+            match res {
+                Ok(()) => {
+                    if subscribe {
+                        if let Some(d) = self.dlg_subs.as_mut() {
+                            d.sub_id = rune::TextEdit::new("");
+                        }
+                        self.toast("订阅成功，正在刷新列表…");
+                        self.start_subs_load();
+                    } else {
+                        if let Some(d) = self.dlg_subs.as_mut() {
+                            d.items.retain(|it| it.id != id);
+                        }
+                        self.toast("已取消订阅");
+                    }
+                }
+                Err(e) => self.toast_err(e),
+            }
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// 文件拖入窗口：探测 VPK 候选（含文件夹与压缩包），弹确认框。
+    fn on_files_dropped(&mut self, files: &[std::path::PathBuf]) {
+        self.drop_dragging = false;
+        if self.nav == 4 || self.nav == 5 {
+            return;
+        }
+        let Some(lib) = self.settings.active_library().map(|l| l.path.clone()) else {
+            self.toast_err("还没有可用的 MOD 库，请先新建一个库");
+            return;
+        };
+        let (cands, errors) = import_drop::probe(files, std::path::Path::new(&lib));
+        if cands.is_empty() {
+            self.toast_err(if errors.is_empty() {
+                "没有找到 .vpk 文件。可以拖单个 vpk、文件夹，或者 zip / 7z / rar 压缩包".to_owned()
+            } else {
+                errors.join("；")
+            });
+            return;
+        }
+        self.drop_candidates = Some(cands);
+        self.drop_errors = errors;
+        self.drop_busy = false;
+    }
+
+    fn drop_toggle(&mut self, idx: usize) {
+        if let Some(cands) = self.drop_candidates.as_mut() {
+            if let Some(c) = cands.get_mut(idx) {
+                c.picked = !c.picked;
+            }
+        }
+    }
+
+    fn drop_toggle_all(&mut self) {
+        if let Some(cands) = self.drop_candidates.as_mut() {
+            let all = cands.iter().all(|c| c.picked);
+            for c in cands.iter_mut() {
+                c.picked = !all;
+            }
+        }
+    }
+
+    /// 后台执行复制 / 移动，完成后重扫库。
+    fn drop_commit(&mut self) {
+        let Some(cands) = self.drop_candidates.clone() else {
+            return;
+        };
+        let Some(lib) = self.settings.active_library().map(|l| l.path.clone()) else {
+            return;
+        };
+        let archives = cands
+            .iter()
+            .filter(|c| c.picked && c.source.is_some())
+            .count();
+        let move_files = self.drop_mode == 1 && archives == 0;
+        self.drop_busy = true;
+        let slot = self.drop_slot.clone();
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        std::thread::spawn(move || {
+            let res = import_drop::execute(&cands, std::path::Path::new(&lib), move_files);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    fn sync_drop(&mut self) -> bool {
+        let res = self.drop_slot.lock().ok().and_then(|mut g| g.take());
+        let Some(res) = res else {
+            return false;
+        };
+        self.drop_busy = false;
+        match res {
+            Ok((ok, renamed)) => {
+                self.drop_candidates = None;
+                self.drop_errors.clear();
+                let hint = if renamed > 0 {
+                    format!("（{renamed} 个重名已自动改名）")
+                } else {
+                    String::new()
+                };
+                self.toast(format!("已导入 {ok} 个 VPK{hint}"));
+                self.start_scan_auto();
+            }
+            Err(e) => self.toast_err(e),
+        }
+        true
+    }
+
+    /// 开始后台下载安装包，右下角横幅显示进度。
+    fn start_app_update_download(&mut self) {
+        let Some(Ok(uc)) = &self.app_update_result else {
+            return;
+        };
+        if uc.url.is_empty() || self.app_dl_busy {
+            return;
+        }
+        let url = uc.url.clone();
+        self.app_dl_busy = true;
+        self.app_dl_cancel.store(false, Ordering::Relaxed);
+        self.update_banner = Some(app_update::Banner {
+            phase: 0,
+            done: 0,
+            total: uc.size.unwrap_or(0),
+            path: None,
+            error: None,
+        });
+        let cfg = self.settings.clone();
+        let prog = self.app_dl_progress.clone();
+        let cancel = self.app_dl_cancel.clone();
+        let slot = self.app_dl_slot.clone();
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        std::thread::spawn(move || {
+            let res = app_update::download(&url, &cfg, &prog, &cancel);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    /// 启动安装程序并退出自己（让安装器接管后续重启）。
+    fn install_app_update(&mut self) {
+        let Some(path) = self.update_banner.as_ref().and_then(|b| b.path.clone()) else {
+            return;
+        };
+        if let Err(e) = app_update::install(&path) {
+            self.update_banner = Some(app_update::Banner {
+                phase: 2,
+                done: 0,
+                total: 0,
+                path: None,
+                error: Some(e.clone()),
+            });
+            self.toast_err(e);
+            return;
+        }
+        self.update_banner = Some(app_update::Banner {
+            phase: 3,
+            done: 0,
+            total: 0,
+            path: None,
+            error: None,
+        });
+        // 给安装程序一点时间起来，再退出自己，让安装器接管后续重启
+        std::thread::sleep(Duration::from_millis(800));
+        std::process::exit(0);
+    }
+
+    fn dismiss_update_banner(&mut self) {
+        if self.update_banner.as_ref().is_some_and(|b| b.phase == 0) {
+            return;
+        }
+        self.update_banner = None;
+    }
+
+    /// `poll` 回收更新包下载结果与进度。
+    fn sync_app_update(&mut self) -> bool {
+        let mut dirty = false;
+        if self.app_dl_busy {
+            if let Ok(p) = self.app_dl_progress.lock() {
+                if let Some(b) = self.update_banner.as_mut() {
+                    if b.phase == 0 && (b.done != p.done || b.total != p.total) {
+                        b.done = p.done;
+                        if p.total > 0 {
+                            b.total = p.total;
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+            let res = self.app_dl_slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(res) = res {
+                self.app_dl_busy = false;
+                match res {
+                    Ok(path) => {
+                        self.update_banner = Some(app_update::Banner {
+                            phase: 1,
+                            done: 0,
+                            total: 0,
+                            path: Some(path),
+                            error: None,
+                        });
+                        self.toast("更新包已下载完成，点右下角的「安装」即可");
+                    }
+                    Err(e) => {
+                        self.update_banner = Some(app_update::Banner {
+                            phase: 2,
+                            done: 0,
+                            total: 0,
+                            path: None,
+                            error: Some(e.clone()),
+                        });
+                        self.toast_err(e);
+                    }
+                }
+                dirty = true;
+            }
+        }
+        dirty
+    }
+
+    /// 下载任务状态变化 → 桌面右下角提醒小窗（与主线 `notify::on_task` 对齐）。
+    fn sync_download_notifications(&mut self) {
+        let enabled = self.settings.notifications != Some(false);
+        if !enabled {
+            notify::clear();
+            self.notify_seen.clear();
+            return;
+        }
+        for t in self.dlq.snapshot() {
+            let code = match t.status {
+                dlq::Status::Done => 3u8,
+                dlq::Status::Failed => 4u8,
+                _ => 1u8,
+            };
+            match self.notify_seen.insert(t.key.clone(), code) {
+                None => {
+                    if code == 1 {
+                        notify::push(notify::notice("已加入下载", t.title.clone(), 0));
+                    }
+                }
+                Some(prev) if prev != code && (code == 3 || code == 4) => {
+                    if code == 3 {
+                        notify::push(notify::notice("下载完成", t.title.clone(), 1));
+                    } else {
+                        let body = t
+                            .error
+                            .as_deref()
+                            .filter(|e| !e.is_empty())
+                            .map(|e| format!("{}：{e}", t.title))
+                            .unwrap_or_else(|| t.title.clone());
+                        notify::push(notify::notice("下载失败", body, 2));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 浏览器扩展 `saferoom://` 唤起：静默入队，结果用 toast 反馈。
+    fn handle_deeplink(&mut self, url: &str) {
+        let Some(n) = deeplink::accept(
+            url,
+            &self.dlq,
+            &self.settings,
+            &self.deeplink_collection_slot,
+        ) else {
+            self.toast_err(format!(
+                "链接格式不对：{url}。应该是 saferoom://item/<物品ID> 或 saferoom://list/<合集ID>"
+            ));
+            return;
+        };
+        if !n.ok {
+            self.toast_err(n.error.unwrap_or_else(|| "加入下载队列失败".to_owned()));
+            return;
+        }
+        if n.duplicate {
+            self.toast_info(format!("已经在下载队列里了：工坊 {}", n.id));
+            return;
+        }
+        if n.kind == deeplink::LinkKind::Collection {
+            self.toast_info(format!("正在解析合集 {}…", n.id));
+            return;
+        }
+        self.toast(format!("已加入下载队列：工坊 {}", n.id));
+    }
+
+    /// 合集深链后台解析回来：把子项批量入队。
+    fn finish_deeplink_collection(&mut self) {
+        let Some(res) = self
+            .deeplink_collection_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        else {
+            return;
+        };
+        match res {
+            Ok((title, children)) if !children.is_empty() => {
+                let Some(lib) = self.settings.active_library().cloned() else {
+                    self.toast_err("下载需要一个 MOD 库：请先在「库」页新建一个库");
+                    return;
+                };
+                let settings = Arc::new(self.settings.clone());
+                let mut ok = 0usize;
+                let mut dup = 0usize;
+                for (id, ctitle) in children {
+                    if self.dlq.has_active_for(&id) {
+                        dup += 1;
+                        continue;
+                    }
+                    let name = if ctitle.trim().is_empty() {
+                        format!("工坊物品 {id}")
+                    } else {
+                        ctitle
+                    };
+                    self.dlq.enqueue(dlq::NewTask::brief(
+                        id,
+                        name,
+                        String::new(),
+                        0,
+                        String::new(),
+                        &lib,
+                        settings.clone(),
+                    ));
+                    ok += 1;
+                }
+                let label = if title.trim().is_empty() {
+                    "合集".to_owned()
+                } else {
+                    title
+                };
+                if ok > 0 {
+                    self.toast(format!("{label}：已加入 {ok} 个下载任务"));
+                } else {
+                    self.toast_info(format!("{label}：{dup} 个物品都已在队列中"));
+                }
+            }
+            Ok((title, _)) => {
+                self.toast_info(format!("{} 里没有可直接下载的物品", title));
+            }
+            Err(e) => self.toast_err(format!("解析合集失败：{e}")),
+        }
     }
 
     /// 合集页：把勾选的子项批量加入下载队列（逐条入队，最后汇总一条 toast）
@@ -2108,6 +3066,9 @@ impl App {
 
     /// 切换工具箱页签；进入「人物资源 / 游戏路径」时首次自动加载
     pub(crate) fn enter_tool_tab(&mut self, i: usize) {
+        if self.settings.experimental_features == Some(false) && matches!(i, 6 | 7) {
+            return;
+        }
         self.tool_tab = i;
         if i == 7 && self.char_catalog.is_none() && self.char_error.is_none() {
             self.scan_characters();
@@ -2147,15 +3108,59 @@ impl App {
         }
     }
 
+    fn sp_cfg(&self) -> (u32, spray::PixelFormat, spray::VtfVersion, spray::Fit, bool) {
+        const SIZES: [u32; 4] = [128, 256, 512, 1020];
+        const FMTS: [&str; 4] = ["dxt5", "dxt1", "bgra8888", "bgr888"];
+        const VERS: [&str; 4] = ["7.1", "7.2", "7.3", "7.4"];
+        const FITS: [&str; 3] = ["cover", "contain", "stretch"];
+        let size = SIZES.get(self.sp_size).copied().unwrap_or(256);
+        let hd = !size.is_power_of_two();
+        let format = if hd {
+            spray::PixelFormat::Dxt1
+        } else {
+            spray::PixelFormat::from_key(FMTS.get(self.sp_fmt).copied().unwrap_or("dxt5"))
+                .unwrap_or(spray::PixelFormat::Dxt5)
+        };
+        let version = spray::VtfVersion::from_key(VERS.get(self.sp_ver).copied().unwrap_or("7.2"))
+            .unwrap_or(spray::VtfVersion::V72);
+        let fit = spray::Fit::from_key(FITS.get(self.sp_fit).copied().unwrap_or("cover"));
+        (size, format, version, fit, if hd { false } else { self.sp_mips })
+    }
+
+    fn sp_budget(&self) -> usize {
+        let (size, format, version, _, mipmaps) = self.sp_cfg();
+        spray::budget_frames(size, size, format, mipmaps, version)
+    }
+
+    fn sp_extract_mode(&self, budget: usize) -> spray::ExtractMode {
+        if self.sp_extract_mode == 1 {
+            spray::ExtractMode::Manual {
+                start: self.sp_manual_start.text.trim().parse::<usize>().unwrap_or(0),
+                count: self.sp_manual_count.text.trim().parse::<usize>().unwrap_or(1).max(1),
+                step: self.sp_manual_step.text.trim().parse::<usize>().unwrap_or(1).max(1),
+            }
+        } else {
+            spray::ExtractMode::Auto {
+                max_frames: self.sp_max_frames.text.trim().parse::<usize>().unwrap_or(16).max(1),
+            }
+        }
+        .into_budget(budget)
+    }
+
     /// 喷漆：读取图片并自动填好贴图名 / 输出路径
     fn sp_load(&mut self) {
         self.sp_error = None;
         self.sp_result = None;
         self.sp_vmt_text = None;
+        self.sp_frames.clear();
+        self.sp_frame_keep.clear();
+        self.sp_source_frames = 0;
+        self.sp_source_fps = 0;
+        self.sp_frame_picker = false;
         let raw = self.sp_img.text.trim().to_owned();
         if raw.is_empty() {
             self.sp_src = None;
-            self.sp_error = Some("请先填入图片路径（支持 PNG / JPG / BMP）".to_owned());
+            self.sp_error = Some("请先填入图片路径（支持 PNG / JPG / BMP / GIF / WebP / APNG）".to_owned());
             return;
         }
         match spray::load_image(Path::new(&raw)) {
@@ -2170,7 +3175,14 @@ impl App {
                         self.sp_name = rune::TextEdit::new(&name);
                     }
                 }
-                self.sp_src = Some(src);
+                // GIF / WebP / APNG 单帧解码往往会失败，只留动图抽帧路径
+                if !spray::is_animated_file(&raw) {
+                    self.sp_src = Some(src);
+                } else {
+                    self.sp_src = None;
+                }
+                self.sp_extract_sig.clear();
+                self.sp_extract();
             }
             Err(e) => {
                 self.sp_src = None;
@@ -2179,12 +3191,58 @@ impl App {
         }
     }
 
+    /// 后台抽帧（对齐主线 extractAnimatedFrames）；参数签名变了自动重新抽
+    fn sp_extract(&mut self) {
+        let (size, format, version, fit, mipmaps) = self.sp_cfg();
+        let budget = spray::budget_frames(size, size, format, mipmaps, version);
+        let mode = self.sp_extract_mode(budget);
+        let sig = format!(
+            "{}|{size}|{}|{}|{}|{mipmaps}|{:?}",
+            self.sp_img.text.trim(),
+            format.key(),
+            version.key(),
+            fit.key(),
+            mode,
+        );
+        let raw = self.sp_img.text.trim().to_owned();
+        let hd = !size.is_power_of_two();
+        if !self.sp_animated || hd || raw.is_empty() || !spray::is_animated_file(&raw) {
+            self.sp_frames.clear();
+            self.sp_frame_keep.clear();
+            self.sp_source_frames = 0;
+            self.sp_source_fps = 0;
+            self.sp_frame_picker = false;
+            self.sp_extract_sig = sig;
+            return;
+        }
+        if self.sp_extract_busy || self.sp_extract_sig == sig {
+            return;
+        }
+        self.sp_extract_sig = sig;
+        self.sp_extract_busy = true;
+        let slot = Arc::clone(&self.sp_extract_slot);
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        let path = PathBuf::from(&raw);
+        std::thread::spawn(move || {
+            let res = spray::extract_animated(&path, mode, size, size, fit, budget);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    fn sp_kept_frames(&self) -> Vec<Vec<u8>> {
+        self.sp_frames
+            .iter()
+            .zip(self.sp_frame_keep.iter())
+            .filter(|(_, keep)| **keep)
+            .map(|(src, _)| src.rgba.clone())
+            .collect()
+    }
+
     fn sp_opts(&self) -> Result<spray::SprayOpts, String> {
-        // 1020 是社区「高清喷漆」尺寸（非 2 的幂，只能 DXT1 + 无 mipmap）
-        const SIZES: [u32; 4] = [128, 256, 512, 1020];
-        const FMTS: [&str; 4] = ["dxt5", "dxt1", "bgra8888", "bgr888"];
-        const VERS: [&str; 4] = ["7.1", "7.2", "7.3", "7.4"];
-        const FITS: [&str; 3] = ["cover", "contain", "stretch"];
         const SHADERS: [&str; 3] = ["UnlitGeneric", "DecalModulate", "LightmappedGeneric"];
         let name = spray::sanitize_name(&self.sp_name.text)?;
         // VPK 文件名：留空用贴图名；填了就清洗成合法文件名
@@ -2194,14 +3252,8 @@ impl App {
         } else {
             spray::sanitize_name(file_raw)?
         };
-        let size = SIZES.get(self.sp_size).copied().unwrap_or(256);
+        let (size, format, version, fit, mipmaps) = self.sp_cfg();
         let hd = !size.is_power_of_two();
-        let format = spray::PixelFormat::from_key(FMTS.get(self.sp_fmt).copied().unwrap_or("dxt5"))
-            .ok_or("未知的像素格式")?;
-        let format = if hd { spray::PixelFormat::Dxt1 } else { format };
-        let version = spray::VtfVersion::from_key(VERS.get(self.sp_ver).copied().unwrap_or("7.2"))
-            .ok_or("未知的 VTF 版本")?;
-        let fit = spray::Fit::from_key(FITS.get(self.sp_fit).copied().unwrap_or("cover"));
         let mut out_raw = self.sp_out.text.trim().to_owned();
         let lib = self
             .settings
@@ -2236,7 +3288,7 @@ impl App {
             height: size,
             format,
             version,
-            mipmaps: if hd { false } else { self.sp_mips },
+            mipmaps,
             shader: SHADERS
                 .get(self.sp_shader)
                 .copied()
@@ -2247,6 +3299,13 @@ impl App {
             fit,
             write_vmt: self.sp_vmt,
             cover: self.sp_cover,
+            animated: self.sp_animated && !hd,
+            frame_rate: self.sp_fps.text.trim().parse::<u32>().unwrap_or(10).max(1),
+            frames: if self.sp_animated && !hd {
+                self.sp_kept_frames()
+            } else {
+                Vec::new()
+            },
             out_path,
         })
     }
@@ -2255,9 +3314,22 @@ impl App {
         self.sp_error = None;
         self.sp_result = None;
         self.sp_vmt_text = None;
-        let Some(src) = self.sp_src.clone() else {
-            self.sp_error = Some("请先读取一张图片".to_owned());
-            return;
+        let src = match self.sp_src.clone() {
+            Some(src) => src,
+            None => {
+                let frames = self.sp_kept_frames();
+                if frames.is_empty() {
+                    self.sp_error = Some("请先读取一张图片".to_owned());
+                    return;
+                }
+                // 动图走多帧路径：首帧当封面/尺寸来源
+                spray::Source {
+                    path: self.sp_img.text.trim().to_owned(),
+                    w: self.sp_cfg().0,
+                    h: self.sp_cfg().0,
+                    rgba: frames[0].clone(),
+                }
+            }
         };
         let opts = match self.sp_opts() {
             Ok(o) => o,
@@ -2282,9 +3354,22 @@ impl App {
         self.sp_error = None;
         self.sp_result = None;
         self.sp_vmt_text = None;
-        let Some(src) = self.sp_src.clone() else {
-            self.sp_error = Some("请先读取一张图片".to_owned());
-            return;
+        let src = match self.sp_src.clone() {
+            Some(src) => src,
+            None => {
+                let frames = self.sp_kept_frames();
+                if frames.is_empty() {
+                    self.sp_error = Some("请先读取一张图片".to_owned());
+                    return;
+                }
+                // 动图走多帧路径：首帧当封面/尺寸来源
+                spray::Source {
+                    path: self.sp_img.text.trim().to_owned(),
+                    w: self.sp_cfg().0,
+                    h: self.sp_cfg().0,
+                    rgba: frames[0].clone(),
+                }
+            }
         };
         let opts = match self.sp_opts() {
             Ok(o) => o,
@@ -2459,8 +3544,10 @@ impl App {
 
     /// 右下角提示：成功（绿色）
     fn toast(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        debug_console::info("app", msg.clone());
         self.toast = Some(Toast {
-            msg: msg.into(),
+            msg,
             kind: 1,
             until: Instant::now() + Duration::from_millis(3200),
         });
@@ -2477,8 +3564,10 @@ impl App {
 
     /// 右下角提示：错误（红色，停留久一点）
     fn toast_err(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        debug_console::error("app", msg.clone());
         self.toast = Some(Toast {
-            msg: msg.into(),
+            msg,
             kind: 2,
             until: Instant::now() + Duration::from_millis(4200),
         });
@@ -2531,6 +3620,120 @@ impl App {
         if let Err(e) = data::save_settings_raw(&self.settings_raw) {
             self.toast_err(format!("保存设置失败：{e}"));
         }
+    }
+
+    /// 服务器收藏与筛选条件落盘（对齐主线 settings.favoriteServers / serverFilters）
+    fn sync_srv_prefs(&mut self) {
+        if self.settings.favorite_servers != self.srv_favs {
+            self.settings.favorite_servers = self.srv_favs.clone();
+            self.persist("favoriteServers", serde_json::json!(self.srv_favs));
+        }
+        let f = servers::ServerFilters {
+            map: String::new(),
+            players: match self.srv_f_players {
+                1 => "empty", 2 => "has", 3 => "busy", 4 => "vacant", 5 => "full", _ => "any",
+            }
+            .to_owned(),
+            ping: match self.srv_f_ping {
+                1 => "50", 2 => "100", 3 => "200", _ => "any",
+            }
+            .to_owned(),
+            vac: match self.srv_f_vac {
+                1 => "on", 2 => "off", _ => "any",
+            }
+            .to_owned(),
+        }
+        .cleaned();
+        let mut f = f;
+        f.map = if self.srv_f_map >= 3 {
+            self.srv_f_map_name.clone()
+        } else {
+            String::new()
+        };
+        if self.settings.server_filters.as_ref() != Some(&f) {
+            self.settings.server_filters = Some(f.clone());
+            self.persist("serverFilters", serde_json::to_value(&f).unwrap_or_default());
+        }
+    }
+
+    fn open_srv_block_dialog(&mut self) {
+        self.srv_block_draft = self.settings.server_blocks.clone();
+        self.srv_block_values = self
+            .srv_block_draft
+            .iter()
+            .map(|r| rune::TextEdit::new(&r.value))
+            .collect();
+        self.srv_block_open = true;
+    }
+
+    fn save_srv_block_dialog(&mut self) {
+        for (r, e) in self.srv_block_draft.iter_mut().zip(self.srv_block_values.iter()) {
+            r.value = e.text.clone();
+        }
+        let mut out: Vec<servers::ServerBlock> = Vec::new();
+        for mut r in self.srv_block_draft.drain(..) {
+            let kind = r.kind().to_owned();
+            let value = r.value.trim().to_owned();
+            if value.is_empty() || kind == "black" {
+                continue;
+            }
+            if out.iter().any(|x| x.kind() == kind && x.value.eq_ignore_ascii_case(&value)) {
+                continue;
+            }
+            if out.len() >= 200 {
+                break;
+            }
+            r.kind = kind;
+            r.value = value;
+            if r.id.trim().is_empty() {
+                r.id = format!("blk-{}", out.len() + 1);
+            }
+            out.push(r);
+        }
+        self.srv_block_draft = out.clone();
+        self.settings.server_blocks = out.clone();
+        self.persist("serverBlocks", serde_json::to_value(&out).unwrap_or_default());
+        self.srv_block_open = false;
+        let on = out.iter().filter(|r| r.enabled).count();
+        self.toast(format!("屏蔽规则已保存（{on} 条生效）"));
+    }
+
+    /// 打开全局服务器详情抽屉：后台并发查玩家列表与服务器 cvars
+    fn open_srv_detail(&mut self, addr: &str) {
+        let addr = addr.trim().to_owned();
+        if addr.is_empty() {
+            return;
+        }
+        self.srv_detail_addr = Some(addr.clone());
+        self.srv_detail_loading = true;
+        self.srv_detail_players = None;
+        self.srv_detail_rules = None;
+        if let Ok(mut g) = self.srv_detail_slot.lock() {
+            *g = None;
+        }
+        let slot = self.srv_detail_slot.clone();
+        std::thread::spawn(move || {
+            let timeout = Duration::from_secs(3);
+            let players = servers::query_players(&addr, timeout);
+            let rules = servers::query_rules(&addr, timeout);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some((addr, players, rules));
+            }
+        });
+    }
+
+    fn sync_srv_detail(&mut self) {
+        if !self.srv_detail_loading {
+            return;
+        }
+        let taken = self.srv_detail_slot.lock().ok().and_then(|mut g| g.take());
+        let Some((addr, players, rules)) = taken else { return };
+        if self.srv_detail_addr.as_deref() != Some(addr.as_str()) {
+            return;
+        }
+        self.srv_detail_loading = false;
+        self.srv_detail_players = Some(players);
+        self.srv_detail_rules = Some(rules);
     }
 
     /// 把内存里的库列表整份同步进 settings_raw（并写盘）
@@ -3575,11 +4778,21 @@ impl App {
         if enabled {
             self.set_ipopt = true;
             self.settings.ip_optimize = Some(true);
-            self.accel_running = true;
-            self.accel_port = 17890;
-            self.accel_requests = 0;
-            self.accel_failures = 0;
-            self.accel_error = None;
+            match accel::start() {
+                Ok(st) => {
+                    self.accel_running = st.running;
+                    self.accel_port = st.port;
+                    self.accel_requests = st.requests;
+                    self.accel_failures = st.failures;
+                    self.accel_error = None;
+                    self.accel_fingerprint = None;
+                }
+                Err(e) => {
+                    self.accel_running = false;
+                    self.accel_error = Some(e.clone());
+                    self.toast_err(e);
+                }
+            }
             let custom = self
                 .settings
                 .download_cdn_ip
@@ -3590,7 +4803,10 @@ impl App {
                 self.start_cdn_measure();
             }
         } else {
+            accel::stop();
             self.accel_running = false;
+            self.accel_port = 0;
+            self.accel_error = None;
         }
         self.start_netcheck();
         self.saving_accel = false;
@@ -4196,6 +5412,7 @@ impl App {
                 self.open_quit_confirm(running);
                 return rune::CloseResponse::Defer;
             }
+            self.flush_window_state();
             rune::CloseResponse::Close
         } else {
             // 收进托盘：隐藏窗口但程序继续在后台跑；托盘没建出来才退回最小化
@@ -4231,12 +5448,53 @@ impl App {
     }
 
     /// 托盘「退出」与关闭按钮走同一条退出关卡：有下载在跑先确认，否则直接退。
+    /// 打开独立后台日志窗口（对齐主线 debug_window::open）；已开就聚焦不重复建。
+    fn open_debug_window(&mut self, tx: &mut Tx) {
+        if self.debug_win_open {
+            tx.focus_window("debug-log");
+            return;
+        }
+        self.debug_win_open = true;
+        debug_console::info("debug", "打开后台日志窗口");
+        tx.open_shared_window(
+            rune::SharedWindowSpec::new(
+                "debug-log",
+                "后台日志 · 调试模式",
+                (880.0, 560.0),
+                debug_console::debug_view,
+            )
+            .min_size((520.0, 320.0))
+            .poll(debug_poll)
+            .on_close(|s: &mut App, _tx| {
+                s.debug_win_open = false;
+                // 主线：关掉后台日志窗口即等于关闭调试模式，下次启动不再自动弹
+                if s.settings.debug_mode.unwrap_or(false) {
+                    s.settings.debug_mode = Some(false);
+                    s.debug_mode_applied = false;
+                    s.persist("debugMode", serde_json::json!(false));
+                }
+                debug_console::info("debug", "后台日志窗口已关闭");
+            }),
+        );
+    }
+
+    /// 关窗 / 退出前把内存里记住的窗口位置写进 settings.json（对齐主线 window_state::save）
+    fn flush_window_state(&mut self) {
+        if let Some(state) = window_state::flush() {
+            if self.settings.window_state != Some(state) {
+                self.settings.window_state = Some(state);
+                self.persist("windowState", serde_json::json!(state));
+            }
+        }
+    }
+
     fn request_quit(&mut self, tx: &mut Tx) {
         let running = self.running_download_count();
         if running > 0 {
             tray::reveal();
             self.open_quit_confirm(running);
         } else {
+            self.flush_window_state();
             tx.quit();
         }
     }
@@ -4582,12 +5840,16 @@ impl App {
                 self.toast("流量统计已清零");
             }
             ConfirmAction::ImportBundle(path) => self.import_bundle(&path),
+            ConfirmAction::UnsubscribeMod { id, .. } => self.subs_set(&id, false),
             ConfirmAction::RemoveLibrary(id) => self.remove_library(&id),
             ConfirmAction::FactoryReset => self.factory_reset(),
             ConfirmAction::WriteSteamArgs => self.sync_steam_args(),
             ConfirmAction::StartUpdateCheck => self.start_update_check_inner(true),
             ConfirmAction::RunAudit(kind) => self.start_audit_inner(kind, true),
-            ConfirmAction::QuitApp => tx.quit(),
+            ConfirmAction::QuitApp => {
+                self.flush_window_state();
+                tx.quit();
+            }
         }
     }
 
@@ -5691,6 +6953,8 @@ fn init() -> App {
         fit: set_fit,
         view_mode: set_view_mode,
     };
+    let init_favs = settings.favorite_servers.clone();
+    let init_filters = settings.server_filters.clone().unwrap_or_default();
     let mut app = App {
         kit: build_kit(&appearance),
         mods,
@@ -5723,12 +6987,28 @@ fn init() -> App {
         upd_fetching: None,
         upd_slot: Arc::new(Mutex::new(None)),
         lists_dialog: None,
+        list_share_id: None,
+        list_share_code: String::new(),
+        list_share_qr: None,
+        list_import_open: false,
+        list_import_text: rune::TextEdit::new(""),
+        list_import_error: None,
+        list_coll_open: false,
+        list_coll_input: rune::TextEdit::new(""),
+        list_coll_loading: false,
+        list_coll_slot: Arc::new(Mutex::new(None)),
+        apply_dialog_open: false,
+        apply_running: false,
+        apply_cancel: Arc::new(AtomicBool::new(false)),
+        apply_progress: Arc::new(Mutex::new(game::ApplyProgress::default())),
         detail_lightbox: false,
         detail_qc_open: false,
+        qc_ui: views::qc_dialog::QcUi::default(),
         detail_addon_view: 2,
         detail_field_view: 0,
         detail_unpack: None,
         detail_checking: None,
+        verify_hud_dismissed: false,
         detail_check: None,
         detail_check_slot: Arc::new(Mutex::new(None)),
         store: Arc::new(Mutex::new(Store {
@@ -5771,12 +7051,16 @@ fn init() -> App {
         perf: PerfView::default(),
         perf_hover: false,
         perf_hide_at: None,
+        win_restored: false,
+        xbtn_back: false,
+        xbtn_fwd: false,
         ws_tab: 1,
         ws_input: rune::TextEdit::new(""),
         ws_busy: false,
         ws_error: None,
         ws_item: None,
         ws_slot: Arc::new(Mutex::new(None)),
+        ws_with_deps: true,
         favorites: fav_list,
         favorites_count: 0,
         ws_browse_page: 1,
@@ -5814,6 +7098,7 @@ fn init() -> App {
         fav_fetched: HashSet::new(),
         dlq: dlq::Queue::new(),
         dl_recorded: HashMap::new(),
+        notify_seen: HashMap::new(),
         dl_last_dirty: None,
         dl_was_running: false,
         dl_items_open: Vec::new(),
@@ -5901,6 +7186,17 @@ fn init() -> App {
         meta_report: None,
         meta_slot: Arc::new(Mutex::new(None)),
         deeplink_status: diag::protocol_status(),
+        deeplink_inbox: Arc::new(Mutex::new(Vec::new())),
+        deeplink_collection_slot: Arc::new(Mutex::new(None)),
+        dlg_subs: None,
+        subs_slot: Arc::new(Mutex::new(None)),
+        sub_op_slot: Arc::new(Mutex::new(None)),
+        drop_dragging: false,
+        drop_candidates: None,
+        drop_mode: 0,
+        drop_busy: false,
+        drop_errors: Vec::new(),
+        drop_slot: Arc::new(Mutex::new(None)),
         accel_running: false,
         accel_port: 0,
         accel_error: None,
@@ -5908,6 +7204,7 @@ fn init() -> App {
         accel_requests: 0,
         accel_failures: 0,
         accel_fingerprint: None,
+        accel_stat_at: Instant::now(),
         net_cost: netstat::net_cost(),
         net_snapshot: Some(netstat::snapshot()),
         last_verify: None,
@@ -5935,6 +7232,11 @@ fn init() -> App {
         lib_rename_input: rune::TextEdit::new(""),
         reset_busy: false,
         update_info_open: false,
+        update_banner: None,
+        app_dl_busy: false,
+        app_dl_progress: Arc::new(Mutex::new(app_update::Progress::default())),
+        app_dl_cancel: Arc::new(AtomicBool::new(false)),
+        app_dl_slot: Arc::new(Mutex::new(None)),
         vpk_input: rune::TextEdit::new(""),
         vpk_filter: rune::TextEdit::new(""),
         vpk: None,
@@ -5978,11 +7280,26 @@ fn init() -> App {
         srv_list: Vec::new(),
         srv_slot: Arc::new(Mutex::new(None)),
         srv_tab: 0,
-        srv_favs: Vec::new(),
+        srv_favs: init_favs,
+        srv_block_open: false,
+        srv_block_draft: Vec::new(),
+        srv_block_values: Vec::new(),
+        srv_detail_addr: None,
+        srv_detail_loading: false,
+        srv_detail_players: None,
+        srv_detail_rules: None,
+        srv_detail_slot: Arc::new(Mutex::new(None)),
         srv_f_map: 0,
-        srv_f_players: 0,
-        srv_f_ping: 0,
-        srv_f_vac: 0,
+        srv_f_map_name: init_filters.map,
+        srv_f_players: match init_filters.players.as_str() {
+            "empty" => 1, "has" => 2, "busy" => 3, "full" => 5, _ => 0,
+        },
+        srv_f_ping: match init_filters.ping.as_str() {
+            "50" => 1, "100" => 2, "200" => 3, _ => 0,
+        },
+        srv_f_vac: match init_filters.vac.as_str() {
+            "on" => 1, "off" => 2, _ => 0,
+        },
         srv_sort: None,
         srv_sort_desc: false,
         srv_menu: None,
@@ -6016,6 +7333,31 @@ fn init() -> App {
         sp_error: None,
         sp_result: None,
         sp_vmt_text: None,
+        sp_animated: false,
+        sp_extract_mode: 0,
+        sp_max_frames: rune::TextEdit::new("16"),
+        sp_fps: rune::TextEdit::new("10"),
+        sp_manual_start: rune::TextEdit::new("0"),
+        sp_manual_count: rune::TextEdit::new("16"),
+        sp_manual_step: rune::TextEdit::new("1"),
+        sp_frames: Vec::new(),
+        sp_frame_keep: Vec::new(),
+        sp_frame_picker: false,
+        sp_source_frames: 0,
+        sp_source_fps: 0,
+        sp_extract_busy: false,
+        sp_extract_slot: Arc::new(Mutex::new(None)),
+        sp_extract_sig: String::new(),
+        sp_fps_dirty: false,
+        dbg_filter: 0,
+        dbg_kw: rune::TextEdit::new(""),
+        dbg_paused: false,
+        dbg_caches_open: false,
+        dbg_exported: None,
+        debug_win_open: false,
+        dbg_close_requested: false,
+        debug_mode_applied: false,
+        debug_shortcut_at: None,
     };
     app.favorites_count = app.favorites.len();
     // 启动落点落在工具箱子页签时：进页签并触发该页签的首次加载
@@ -6224,10 +7566,51 @@ pub fn mode_for_view(view: usize) -> usize {
     }
 }
 
+/// 调试窗口自己的 poll：处理设置页「关闭后台日志窗口」的请求。
+fn debug_poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
+    if s.dbg_close_requested {
+        s.dbg_close_requested = false;
+        tx.close_window();
+    }
+    false
+}
+
+/// 调试窗口全局快捷键（默认 Ctrl+F12，可在设置页录制成别的组合）。
+fn debug_shortcut_hit(combo: &str, ev: &rune::RawKeyEvent) -> bool {
+    if !ev.pressed || ev.repeat {
+        return false;
+    }
+    let parts: Vec<&str> = combo.split('+').map(str::trim).collect();
+    let Some(want_key) = parts.last() else { return false };
+    let has = |name: &str| {
+        parts[..parts.len() - 1]
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(name))
+    };
+    let want_ctrl = has("Ctrl") || has("Cmd");
+    let want_alt = has("Alt");
+    let want_shift = has("Shift");
+    let want_logo = has("Win");
+    if (ev.mods.ctrl || ev.mods.cmd) != want_ctrl
+        || ev.mods.alt != want_alt
+        || ev.mods.shift != want_shift
+        || ev.mods.logo != want_logo
+    {
+        return false;
+    }
+    let got = match &ev.logical_key {
+        rune::LogicalKey::Named(n) => n.as_str(),
+        rune::LogicalKey::Character(c) => c.as_str(),
+        _ => return false,
+    };
+    got.eq_ignore_ascii_case(want_key) || got.eq_ignore_ascii_case(&want_key.to_uppercase())
+}
+
 static DBG_FRAMES: AtomicU32 = AtomicU32::new(0);
 static DBG_SCROLL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn setup(s: &mut App, waker: Waker) {
+    app_update::set_waker(waker.clone());
     let cache = Arc::new(ImageCache::new(waker));
     if let Ok(mut st) = s.store.lock() {
         st.cache = Some(cache);
@@ -6240,6 +7623,18 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
+    if !s.win_restored {
+        s.win_restored = true;
+        window_state::restore(tx, s.settings.window_state);
+        debug_console::info(
+            "app",
+            format!("SafeRoom Rune PoC {} 启动", theme::VERSION),
+        );
+        if s.settings.debug_mode.unwrap_or(false) {
+            s.debug_mode_applied = true;
+            s.open_debug_window(tx);
+        }
+    }
     let df = DBG_FRAMES.load(Ordering::Relaxed);
     if df > 0 {
         DBG_FRAMES.store(df - 1, Ordering::Relaxed);
@@ -6272,6 +7667,34 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
 
     let now = Instant::now();
     let mut dirty = false;
+    if now >= s.accel_stat_at {
+        s.accel_stat_at = now + Duration::from_millis(500);
+        let upstream = if s.settings.proxy_mode.as_deref() == Some("none") {
+            None
+        } else {
+            s.settings.proxy.clone()
+        };
+        accel::set_upstream(upstream);
+        if s.settings.steam_accel == Some(true) && !s.accel_running {
+            if let Ok(st) = accel::start() {
+                s.accel_running = st.running;
+                s.accel_port = st.port;
+                s.accel_error = st.error;
+            }
+        }
+        if s.accel_running {
+            let st = accel::status();
+            if st.running {
+                s.accel_requests = st.requests;
+                s.accel_failures = st.failures;
+                s.accel_port = st.port;
+            } else {
+                s.accel_running = false;
+                s.accel_error = st.error;
+            }
+            dirty = true;
+        }
+    }
     if !s.auto_scan_done {
         s.auto_scan_done = true;
         if s.settings.active_library().is_some() {
@@ -6286,6 +7709,90 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     } else if !s.page_anim_armed {
         // 首帧之后才武装切页动画：启动落点那一页不播过渡（对齐原版）
         s.page_anim_armed = true;
+    }
+    // 浏览器扩展深链：`on_open_url` 收到的链接按到达顺序处理
+    let urls = s
+        .deeplink_inbox
+        .lock()
+        .ok()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if !urls.is_empty() {
+        for u in urls {
+            s.handle_deeplink(&u);
+        }
+        dirty = true;
+    }
+    if s.deeplink_collection_slot.lock().ok().is_some_and(|g| g.is_some()) {
+        s.finish_deeplink_collection();
+        dirty = true;
+    }
+    if s.sync_subs() {
+        dirty = true;
+    }
+    if s.sync_drop() {
+        dirty = true;
+    }
+    if s.sync_app_update() {
+        dirty = true;
+    }
+    s.sync_download_notifications();
+    s.sync_list_collection();
+    s.sync_srv_detail();
+    s.sync_srv_prefs();
+    // 清单推送进度：结束后自动收尾并提示结果
+    if s.apply_running {
+        let done = s.apply_progress.lock().ok().is_some_and(|g| {
+            g.phase == "done" || g.phase == "error" || g.phase == "blocked"
+        });
+        if done {
+            s.apply_running = false;
+            let outcome = s.apply_progress.lock().ok().map(|g| {
+                (g.phase, g.list_name.clone(), g.enabled, g.disabled, g.pushed, g.reused, g.message.clone())
+            });
+            if let Some((phase, name, enabled, disabled, pushed, reused, message)) = outcome {
+                match phase {
+                    "done" => s.toast(format!(
+                        "已应用清单《{name}》：启用 {enabled} 个，关闭 {disabled} 个 · 推送 {pushed} 个 / 复用 {reused} 个"
+                    )),
+                    "blocked" => s.toast("已停止应用清单"),
+                    "error" => s.toast_err(message),
+                    _ => {}
+                }
+            }
+        }
+        tx.wake_after(Duration::from_millis(120));
+    }
+    // 单条校验浮层：运行中持续唤醒刷新百分比；结束后到点自动消失
+    if s.detail_checking.is_some() || !s.verify_hud_dismissed {
+        if let Ok(g) = audit::one_state().lock() {
+            if g.running {
+                tx.wake_after(Duration::from_millis(120));
+            } else if g.status != 0 && g.ended_at > 0 {
+                let ttl = if g.status == 2 { 7000 } else { 2600 };
+                if data::now_millis().saturating_sub(g.ended_at) < ttl + 100 {
+                    tx.wake_after(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    if s.nav == 2 && xbutton::foreground_is_self() {
+        let back = xbutton::down(0x05);
+        let fwd = xbutton::down(0x06);
+        if back && !s.xbtn_back {
+            s.ws_back();
+            dirty = true;
+        }
+        if fwd && !s.xbtn_fwd {
+            s.ws_forward();
+            dirty = true;
+        }
+        s.xbtn_back = back;
+        s.xbtn_fwd = fwd;
+    } else {
+        s.xbtn_back = false;
+        s.xbtn_fwd = false;
     }
     // 详情抽屉：拆包分析缓存 / 单条校验结果回收
     s.sync_detail();
@@ -6508,6 +8015,48 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         if s.sync_settings() {
             dirty = true;
         }
+        let dbg_on = s.settings.debug_mode.unwrap_or(false);
+        if dbg_on != s.debug_mode_applied {
+            s.debug_mode_applied = dbg_on;
+            if dbg_on {
+                s.open_debug_window(tx);
+            } else {
+                s.dbg_close_requested = true;
+            }
+        }
+        // 动图抽帧：参数变化后自动重抽，后台完成后消费结果
+        s.sp_extract();
+        let taken = s
+            .sp_extract_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(res) = taken {
+            s.sp_extract_busy = false;
+            match res {
+                Ok(d) => {
+                    s.sp_source_frames = d.source_frames;
+                    s.sp_source_fps = d.source_fps;
+                    s.sp_frames = d.frames;
+                    s.sp_frame_keep = vec![true; s.sp_frames.len()];
+                    s.sp_frame_picker = false;
+                    if d.source_fps > 0 && !s.sp_fps_dirty {
+                        s.sp_fps = rune::TextEdit::new(&d.source_fps.to_string());
+                    }
+                    if d.skipped > 0 {
+                        s.sp_error = Some(format!("有 {} 帧解码失败，已跳过", d.skipped));
+                    }
+                }
+                Err(e) => {
+                    s.sp_source_frames = 0;
+                    s.sp_source_fps = 0;
+                    s.sp_frames.clear();
+                    s.sp_frame_keep.clear();
+                    s.sp_error = Some(e);
+                }
+            }
+            dirty = true;
+        }
     }
     if let Some(t) = &s.toast {
         if Instant::now() >= t.until {
@@ -6723,8 +8272,14 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // 悬停详情卡片的延迟收起
-    if let Some(at) = s.perf_hide_at {
+    // 悬停详情卡片的延迟收起（性能检测关闭时立即清掉悬停态）
+    if !s.settings.show_fps.unwrap_or(false) {
+        if s.perf_hover || s.perf_hide_at.is_some() {
+            s.perf_hover = false;
+            s.perf_hide_at = None;
+            dirty = true;
+        }
+    } else if let Some(at) = s.perf_hide_at {
         if now >= at {
             s.perf_hide_at = None;
             if s.perf_hover {
@@ -7183,8 +8738,13 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
                         )
                         .child(version_tag(k)),
                 ),
-        )
-        .child(perf_readout(s, k));
+        );
+    // 对齐主线 FpsMeter.vue 的 v-if="fpsShown"：未开启「性能检测」时标题栏不显示帧率读数
+    let left = if s.settings.show_fps.unwrap_or(false) {
+        left.child(perf_readout(s, k))
+    } else {
+        left
+    };
 
     // 导航滑块：位置与宽度走 Live 平滑过渡，曲线对齐 master .nav-thumb 的 0.26s 回弹；
     // 填充与阴影走 0.18s ease 淡入淡出（对齐 master .nav-thumb 的 opacity 过渡）
@@ -7367,6 +8927,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
                 s.win_w = w;
                 s.win_h = h;
             }
+        })
+        .on_drop_hover::<App>(|s: &mut App, over: bool, _tx: &mut Tx| {
+            s.drop_dragging = over && s.settings.active_library().is_some();
+        })
+        .on_drop_files::<App>(|s: &mut App, files: &[std::path::PathBuf], _tx: &mut Tx| {
+            s.on_files_dropped(files);
         });
     if let Some(r) = radials.first() {
         root = root.radial_gradient(
@@ -7389,7 +8955,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut root = root
         .child(titlebar(s, cx))
         .child(body.child(page));
-    if s.perf_hover {
+    if s.perf_hover && s.settings.show_fps.unwrap_or(false) {
         root = root.child(perf::perf_card(s, k));
     }
     if let Some(tp) = views::library::tag_popover(s, k) {
@@ -7401,7 +8967,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(lb) = views::detail::detail_lightbox(s, k) {
         root = root.child(lb);
     }
-    if let Some(qd) = views::detail::qc_dialog(s, k) {
+    if let Some(qd) = views::qc_dialog::qc_dialog(s, k) {
         root = root.child(qd);
     }
     if s.fav_open {
@@ -7421,6 +8987,15 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(ov) = views::dialogs::overlay(s, k) {
         root = root.child(ov);
+    }
+    if let Some(sd) = views::subs_dialog::subs_dialog(s, k) {
+        root = root.child(sd);
+    }
+    if let Some(df) = views::drop_import::drop_overlay(s, k) {
+        root = root.child(df);
+    }
+    if let Some(dc) = views::drop_import::drop_confirm_dialog(s, k) {
+        root = root.child(dc);
     }
     if let Some(bd) = views::settings_dialogs::bundle_dialog(s, k) {
         root = root.child(bd);
@@ -7446,6 +9021,24 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(ld) = views::lists_dialog::lists_dialog(s, k) {
         root = root.child(ld);
     }
+    if let Some(sd) = views::lists_extra::share_dialog(s, k) {
+        root = root.child(sd);
+    }
+    if let Some(im) = views::lists_extra::import_dialog(s, k) {
+        root = root.child(im);
+    }
+    if let Some(cd) = views::lists_extra::collection_dialog(s, k) {
+        root = root.child(cd);
+    }
+    if let Some(ap) = views::lists_extra::apply_dialog(s, k) {
+        root = root.child(ap);
+    }
+    if let Some(bd) = views::server_rules::block_dialog(s, k) {
+        root = root.child(bd);
+    }
+    if let Some(sd) = views::server_rules::server_detail_drawer(s, k) {
+        root = root.child(sd);
+    }
     if let Some(ud) = views::audit_dialogs::update_dialog(s, k) {
         root = root.child(ud);
     }
@@ -7458,6 +9051,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(rm) = views::request_mode::request_mode_dialog(s, k) {
         root = root.child(rm);
     }
+    if let Some(ub) = views::update_banner::update_banner(s, k) {
+        root = root.child(ub);
+    }
+    if let Some(vh) = views::verify_hud::verify_hud(s) {
+        root = root.child(vh);
+    }
     if let Some(host) = views::dialogs::toast_host(s, k) {
         root = root.child(host);
     }
@@ -7465,6 +9064,12 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
 }
 
 fn main() {
+    // 浏览器扩展联动：`saferoom://` 的冷启动参数与运行中唤起都由 Rune 的单实例管道
+    // 转发到 `on_open_url`，避免重复开进程、抢同一个下载队列。
+    rune::url_schemes(["saferoom"]);
+    if !rune::single_instance("com.saferoom.app") {
+        return;
+    }
     // 任务栏 / 标题栏 / Alt+Tab 图标：与主线共用同一枚应用图标（必须在 run 之前设置，之后开的窗口才带上）
     // 直接使用链接进 exe 的图标资源（与主线一致），避免任务栏读取默认空图标
     rune::set_app_icon_resource(1);
@@ -7485,9 +9090,31 @@ fn main() {
     };
     let app = rune::App::new(spec)
         .modifier_keys()
+        .on_open_url(|s: &mut App, url: &str, tx: &mut Tx| {
+            if let Ok(mut g) = s.deeplink_inbox.lock() {
+                g.push(url.to_owned());
+            }
+            tx.wake_after(Duration::ZERO);
+        })
         .titlebar(Titlebar::new(TITLEBAR_H).controls(false))
         .on_close_request(|s: &mut App, tx: &mut Tx| s.handle_close_request(tx))
         .centered()
+        .on_window_event(|s, event, tx| {
+            window_state::observe(event, tx.window_maximized());
+            if let rune::WindowEvent::Key(ev) = event {
+                let combo = s.settings.debug_shortcut.as_deref().unwrap_or("Ctrl+F12");
+                let recent = s
+                    .debug_shortcut_at
+                    .map(|at| at.elapsed() < Duration::from_millis(300))
+                    .unwrap_or(false);
+                if !recent && debug_shortcut_hit(combo, ev) {
+                    s.debug_shortcut_at = Some(Instant::now());
+                    s.open_debug_window(tx);
+                    return true;
+                }
+            }
+            false
+        })
         .on_frame_encoded(|f| {
             if matches!(f.outcome(), FrameOutcome::Drawn | FrameOutcome::Unchanged) {
                 if let Some(hz) = f.refresh_hz() {

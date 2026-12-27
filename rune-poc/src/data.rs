@@ -775,6 +775,10 @@ pub struct SettingsFile {
     pub metered_guard: Option<bool>,
     pub server_via_proxy: Option<bool>,
     pub server_blacklist: Vec<String>,
+    pub server_blocks: Vec<crate::servers::ServerBlock>,
+    pub server_filters: Option<crate::servers::ServerFilters>,
+    /// 主窗口位置与大小（对齐主线 settings.windowState）
+    pub window_state: Option<crate::window_state::WindowState>,
     pub favorite_servers: Vec<String>,
     pub auto_backfill_titles: Option<bool>,
     pub bulk_confirm_threshold: Option<u32>,

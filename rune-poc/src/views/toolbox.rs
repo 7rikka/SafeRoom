@@ -1,5 +1,4 @@
-//! 工具箱（对应原版 `src/views/ToolboxView.vue`）：9 个子页签。
-//! 当前已实现：SteamID 转换、自定义准星、游戏路径；其余页签保留入口与占位。
+//! 工具箱（对应原版 `src/views/ToolboxView.vue`）：含喷漆、服务器、音效、准星、SteamID 等页签。
 
 use rune::{Color, El, Icon, ScrollSpec, TextStyle, TextEdit, Tx, col, el, hex, icon, row, text};
 use rune_kit::{Kit, Slider, TextInput};
@@ -86,7 +85,12 @@ fn tab_bar(s: &App, k: &Kit) -> El {
         .border(1.0, c.border_base)
         .border_layout()
         .flex_wrap();
+    let exp = s.settings.experimental_features != Some(false);
     for (i, t) in tabs().iter().enumerate() {
+        // 主线「实验性功能」关掉时隐藏「游戏路径」「人物资源」两页
+        if !exp && matches!(i, 6 | 7) {
+            continue;
+        }
         let active = s.tool_tab == i;
         let mut tab = row()
             .h(30.0)
@@ -3497,6 +3501,23 @@ const SPRAY_SHADERS: [(&str, &str); 3] = [
     ("LightmappedGeneric", "LightmappedGeneric"),
 ];
 
+fn spray_num_field(
+    k: &Kit,
+    label: &str,
+    edit: &rune::TextEdit,
+    get: impl Fn(&mut App) -> &mut rune::TextEdit + 'static,
+) -> El {
+    spray_field(
+        k,
+        label,
+        TextInput::new(edit)
+            .width(None)
+            .height(30.0)
+            .on_edit(get)
+            .build(k),
+    )
+}
+
 fn spray_field(k: &Kit, label: &str, control: El) -> El {
     let c = &k.c;
     col()
@@ -3622,6 +3643,7 @@ fn spray_pick_file() -> impl Fn(&mut App, &mut Tx) + 'static {
                     "bmp".to_owned(),
                     "webp".to_owned(),
                     "gif".to_owned(),
+                    "apng".to_owned(),
                 ],
             )],
             ..Default::default()
@@ -3832,7 +3854,22 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .border_dash(3.0, 3.0)
         .cursor(rune::Cursor::Pointer)
         .on_press(spray_pick_file());
-    let preview_box = if let Some(src) = &s.sp_src {
+    let preview_box = if s.sp_animated && !s.sp_frames.is_empty() {
+        let sz = SPRAY_SIZES[s.sp_size.min(SPRAY_SIZES.len() - 1)];
+        let kept = s.sp_frame_keep.iter().filter(|v| **v).count();
+        preview_box
+            .child(icon(&IMAGE, 26.0).color(c.text_faint))
+            .child(
+                text(format!("{sz} × {sz} · {} 帧", kept))
+                    .font(TextStyle::new(12.5, 600.0))
+                    .color(c.text_muted),
+            )
+            .child(
+                text("动图喷漆已抽帧，可在右侧「动图喷漆」调整抽帧与帧率".to_owned())
+                    .font(TextStyle::new(12.0, 400.0).lh(19.2))
+                    .color(c.text_faint),
+            )
+    } else if let Some(src) = &s.sp_src {
         preview_box
             .child(icon(&IMAGE, 26.0).color(c.text_faint))
             .child(
@@ -4101,6 +4138,227 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                 ),
         );
     let g_pack = spray_group(k, "打包信息", pack_body, false);
+
+    // ---- 动图喷漆（对齐主线「这一张 · 动图喷漆」） ----
+    let hd_mode = s.sp_size == 3;
+    let budget = s.sp_budget();
+    let anim_on = s.sp_animated && !hd_mode;
+    let mut anim_body = col()
+        .w_full()
+        .gap(10.0)
+        .child(spray_switch_row(
+            k,
+            "动图喷漆 实验性",
+            if hd_mode {
+                "高清档单帧就顶满 512 KB，放不下动画"
+            } else {
+                "多帧 VTF + AnimatedTexture 代理；只对这一张生效"
+            },
+            anim_on,
+            move |s: &mut App, _tx: &mut Tx| {
+                if s.sp_size == 3 {
+                    return;
+                }
+                s.sp_animated = !s.sp_animated;
+                s.sp_error = None;
+                if s.sp_animated {
+                    s.sp_extract_sig.clear();
+                    s.sp_extract();
+                }
+            },
+        ));
+    if anim_on {
+        let raw = s.sp_img.text.trim().to_owned();
+        let is_anim = crate::spray::is_animated_file(&raw);
+        let kept = s.sp_frame_keep.iter().filter(|k| **k).count();
+        if !is_anim {
+            anim_body = anim_body.child(
+                text("动图抽帧需要 GIF / WebP / APNG 源文件；当前选的是静态图，将按单帧生成。".to_owned())
+                    .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                    .color(crate::theme::tok::warn_text())
+                    .wrap(),
+            );
+        }
+        let mut mode_btns = Vec::new();
+        for (i, label) in ["自动", "手动"].iter().enumerate() {
+            mode_btns.push(spray_seg_btn(
+                k,
+                label,
+                s.sp_extract_mode == i,
+                move |s: &mut App, _tx: &mut Tx| s.sp_extract_mode = i,
+            ));
+        }
+        anim_body = anim_body
+            .child(spray_field(k, "抽帧方式", spray_seg(k, mode_btns)))
+            .child(if s.sp_extract_mode == 0 {
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_end()
+                    .child(
+                        spray_num_field(
+                            k,
+                            "最大帧数",
+                            &s.sp_max_frames,
+                            |s: &mut App| &mut s.sp_max_frames,
+                        )
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        spray_num_field(k, "帧率 (fps)", &s.sp_fps, |s: &mut App| {
+                            s.sp_fps_dirty = true;
+                            &mut s.sp_fps
+                        })
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+            } else {
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_end()
+                    .child(
+                        spray_num_field(
+                            k,
+                            "起始帧",
+                            &s.sp_manual_start,
+                            |s: &mut App| &mut s.sp_manual_start,
+                        )
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        spray_num_field(
+                            k,
+                            "帧数",
+                            &s.sp_manual_count,
+                            |s: &mut App| &mut s.sp_manual_count,
+                        )
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        spray_num_field(
+                            k,
+                            "步进",
+                            &s.sp_manual_step,
+                            |s: &mut App| &mut s.sp_manual_step,
+                        )
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        spray_num_field(
+                            k,
+                            "fps",
+                            &s.sp_fps,
+                            |s: &mut App| {
+                                s.sp_fps_dirty = true;
+                                &mut s.sp_fps
+                            },
+                        )
+                        .w(60.0),
+                    )
+            })
+            .child(
+                text(format!(
+                    "按 512 KB 上限约 {budget} 帧{}",
+                    if s.sp_source_fps > 0 {
+                        format!(" · 源动画 {} fps", s.sp_source_fps)
+                    } else {
+                        String::new()
+                    }
+                ))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint)
+                .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(format!(
+                            "源动画 {} 帧，将写入 {} 帧{}",
+                            s.sp_source_frames,
+                            if s.sp_frames.is_empty() { 0 } else { kept },
+                            if s.sp_extract_busy { "（抽帧中…）" } else { "" }
+                        ))
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(c.text_muted)
+                        .wrap(),
+                    )
+                    .child(button(
+                        k,
+                        "重新抽帧",
+                        Some(&REFRESH),
+                        BtnKind::Ghost,
+                        !s.sp_extract_busy && is_anim,
+                        |s: &mut App, _tx: &mut Tx| {
+                            s.sp_extract_sig.clear();
+                            s.sp_extract();
+                        },
+                    ))
+                    .child(button(
+                        k,
+                        "逐帧挑选",
+                        Some(&IMAGE),
+                        BtnKind::Ghost,
+                        !s.sp_frames.is_empty() && !s.sp_extract_busy,
+                        |s: &mut App, _tx: &mut Tx| s.sp_frame_picker = !s.sp_frame_picker,
+                    )),
+            );
+        if s.sp_frame_picker && !s.sp_frames.is_empty() {
+            let mut grid = row().w_full().gap(4.0).flex_wrap();
+            for (i, keep) in s.sp_frame_keep.iter().enumerate() {
+                let idx = i;
+                grid = grid.child(
+                    row()
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(if *keep {
+                            crate::theme::tok::accent_soft()
+                        } else {
+                            crate::theme::tok::panel2()
+                        })
+                        .border(
+                            1.0,
+                            if *keep {
+                                crate::theme::tok::accent()
+                            } else {
+                                c.border_base
+                            },
+                        )
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            if let Some(v) = s.sp_frame_keep.get_mut(idx) {
+                                *v = !*v;
+                            }
+                        })
+                        .child(
+                            text(format!("{}", idx + 1))
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(if *keep {
+                                    crate::theme::tok::accent_text()
+                                } else {
+                                    c.text_faint
+                                }),
+                        ),
+                );
+            }
+            anim_body = anim_body.child(grid);
+        }
+    }
+    let g_anim = spray_group(k, "动图喷漆", anim_body, false);
 
     // 贴图
     let hd = s.sp_size == 3;
@@ -4429,6 +4687,7 @@ fn spray_pane(s: &App, k: &Kit) -> El {
         .child(settings_head)
         .child(g_output)
         .child(g_pack)
+        .child(g_anim)
         .child(g_tex)
         .child(g_vmt)
         .children(tail)
@@ -4587,6 +4846,77 @@ fn spray_pane(s: &App, k: &Kit) -> El {
             }
         }
         _ => {
+            let (sz, sfmt, sver, _, smips) = s.sp_cfg();
+            let frames = if s.sp_animated && s.sp_size != 3 {
+                s.sp_frame_keep.iter().filter(|v| **v).count().max(1)
+            } else {
+                1
+            };
+            let vtf_est = crate::spray::vtf_size_estimate(sz, sz, frames as u32, sfmt, smips, sver);
+            let opts = s.sp_opts().ok();
+            let vmt_est = match &opts {
+                Some(o) if s.sp_vmt => crate::spray::build_vmt(o, &o.name).len(),
+                _ => 0,
+            };
+            let manifest_est = opts.as_ref().map(|o| {
+                let label = if o.title.is_empty() { o.name.clone() } else { o.title.clone() };
+                crate::spray::build_manifest(&label, &o.name).len()
+            }).unwrap_or(0);
+            let addoninfo_est = opts.as_ref().map(|o| {
+                let title = if o.title.is_empty() { o.name.clone() } else { o.title.clone() };
+                let author = if o.author.is_empty() { "安全屋 SafeRoom".to_owned() } else { o.author.clone() };
+                crate::spray::build_addoninfo(&title, &author).len()
+            }).unwrap_or(0);
+            let total_est = if files_mode {
+                vtf_est + vmt_est
+            } else {
+                vtf_est + vmt_est + manifest_est + addoninfo_est
+            };
+            let mip_levels = if smips { (sz.max(sz).ilog2() as usize) + 1 } else { 1 };
+            let rows: [(&str, String); 8] = [
+                ("贴图 VTF（1 张合计）", if s.sp_src.is_some() || !s.sp_frames.is_empty() { fmt_size(vtf_est as u64) } else { "—".to_owned() }),
+                ("像素格式", sfmt.label().to_owned()),
+                (
+                    "材质 VMT",
+                    if !s.sp_vmt {
+                        "不生成".to_owned()
+                    } else if opts.is_some() {
+                        fmt_size(vmt_est as u64)
+                    } else {
+                        "—".to_owned()
+                    },
+                ),
+                (
+                    "addoninfo.txt",
+                    if files_mode {
+                        "不生成".to_owned()
+                    } else if opts.is_some() {
+                        fmt_size(addoninfo_est as u64)
+                    } else {
+                        "—".to_owned()
+                    },
+                ),
+                (
+                    "喷漆清单 manifest",
+                    if files_mode {
+                        "不生成".to_owned()
+                    } else if opts.is_some() {
+                        fmt_size(manifest_est as u64)
+                    } else {
+                        "—".to_owned()
+                    },
+                ),
+                (
+                    "封面 addonimage",
+                    if files_mode || !s.sp_cover {
+                        "不生成".to_owned()
+                    } else {
+                        "—".to_owned()
+                    },
+                ),
+                ("动画帧数", frames.to_string()),
+                ("mipmap 级数", mip_levels.to_string()),
+            ];
             let mut est = col()
                 .w_full()
                 .gap(3.0)
@@ -4603,46 +4933,32 @@ fn spray_pane(s: &App, k: &Kit) -> El {
                         .color(c.text_faint),
                 )
                 .child(
-                    text("—".to_owned())
-                        .font(TextStyle::new(21.0, 700.0))
-                        .color(crate::theme::tok::accent_text()),
+                    text(if s.sp_src.is_some() || !s.sp_frames.is_empty() {
+                        fmt_size(total_est as u64)
+                    } else {
+                        "—".to_owned()
+                    })
+                    .font(TextStyle::new(21.0, 700.0))
+                    .color(if vtf_est > crate::spray::L4D2_SPRAY_LIMIT {
+                        crate::theme::tok::danger_text()
+                    } else {
+                        crate::theme::tok::accent_text()
+                    }),
                 )
                 .child(
-                    text(if files_mode {
-                        "只含两个导出文件"
-                    } else {
-                        "各文件原始数据之和，未压缩"
-                    }
-                    .to_owned())
+                    text(format!(
+                        "{} · {} {} KB",
+                        if files_mode {
+                            "只含两个导出文件"
+                        } else {
+                            "各文件原始数据之和，未压缩"
+                        },
+                        if vtf_est > crate::spray::L4D2_SPRAY_LIMIT { "超出" } else { "未超" },
+                        crate::spray::L4D2_SPRAY_LIMIT / 1024
+                    ))
                     .font(TextStyle::new(10.0, 400.0))
                     .color(c.text_faint),
                 );
-            let rows: [(&str, String); 8] = [
-                ("贴图 VTF（1 张合计）", "—".to_owned()),
-                ("像素格式", SPRAY_FMTS[s.sp_fmt.min(SPRAY_FMTS.len() - 1)].1.to_owned()),
-                (
-                    "材质 VMT",
-                    if s.sp_vmt { "—".to_owned() } else { "不生成".to_owned() },
-                ),
-                (
-                    "addoninfo.txt",
-                    if files_mode { "不生成".to_owned() } else { "—".to_owned() },
-                ),
-                (
-                    "喷漆清单 manifest",
-                    if files_mode { "不生成".to_owned() } else { "—".to_owned() },
-                ),
-                (
-                    "封面 addonimage",
-                    if files_mode || !s.sp_cover {
-                        "不生成".to_owned()
-                    } else {
-                        "—".to_owned()
-                    },
-                ),
-                ("动画帧数", "—".to_owned()),
-                ("mipmap 级数", "—".to_owned()),
-            ];
             for (i, (label, value)) in rows.iter().enumerate() {
                 let mut r = row()
                     .w_full()
@@ -4897,7 +5213,7 @@ fn srv_empty_mini(
 }
 
 /// 「直连」/「进服」：走 Steam 的 `steam://connect/<addr>`（Windows 下 `start` 交给 Shell 打开）。
-fn srv_connect_with(addr: String) -> impl Fn(&mut App, &mut Tx) + 'static {
+pub(crate) fn srv_connect_with(addr: String) -> impl Fn(&mut App, &mut Tx) + 'static {
     move |s: &mut App, _tx: &mut Tx| {
         let a = addr.trim().to_owned();
         if a.is_empty() {
@@ -4991,7 +5307,22 @@ fn servers_pane(s: &App, k: &Kit) -> El {
         .iter()
         .filter(|x| s.srv_favs.iter().any(|a| a == &x.addr))
         .count();
-    let tab_counts = [all_count, fav_count, 0usize, 0usize];
+    let hits: Vec<Option<&'static str>> = s
+        .srv_list
+        .iter()
+        .map(|x| {
+            crate::servers::block_hit(
+                x,
+                &s.settings.server_blocks,
+                &s.settings.server_blacklist,
+            )
+        })
+        .collect();
+    let blocked_count = hits.iter().filter(|k| matches!(k, Some("addr" | "name" | "map"))).count();
+    let black_count = hits.iter().filter(|k| matches!(k, Some("black"))).count();
+    // 命中的服务器不进「全部」，但收藏夹里的照样能进；已屏蔽/黑名单分开统计
+    let normal_count = all_count - blocked_count - black_count;
+    let tab_counts = [normal_count + fav_count, fav_count, blocked_count, black_count];
     let tab_labels = ["全部", "收藏", "已屏蔽", "黑名单"];
     let tab_icons: [Option<&'static Icon>; 4] =
         [None, Some(&STAR), Some(&SHIELD), Some(&BAN)];
@@ -5071,9 +5402,63 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                 .gap(8.0)
                 .flex_wrap()
                 .child(seg)
-                .child(region_sel)
-                .child(search_btn),
-        );
+        .child(region_sel)
+        .child(search_btn)
+        .child(button_ic(
+            k,
+            "屏蔽规则",
+            Some(&SHIELD),
+            14.0,
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, _tx: &mut Tx| s.open_srv_block_dialog(),
+        ))
+        .child(button_ic(
+            k,
+            "导出黑名单",
+            Some(&FILE),
+            14.0,
+            BtnKind::Ghost,
+            true,
+            |s: &mut App, tx: &mut Tx| {
+                let list: Vec<String> = s
+                    .settings
+                    .server_blacklist
+                    .iter()
+                    .map(|a| a.trim().to_owned())
+                    .filter(|a| !a.is_empty())
+                    .collect();
+                if list.is_empty() {
+                    s.toast("黑名单是空的，没有可导出的地址");
+                    return;
+                }
+                let options = rune::FileDialogOptions {
+                    title: "导出黑名单".to_owned(),
+                    file_name: Some("ipblacklist.json".to_owned()),
+                    filters: vec![("JSON".to_owned(), vec!["json".to_owned()])],
+                    ..Default::default()
+                };
+                let payload = serde_json::json!({
+                    "ver": "6.0",
+                    "tag": "ipblacklist",
+                    "data": list.iter().enumerate().map(|(i, addr)| serde_json::json!({
+                        "id": i + 1,
+                        "tmp_field_sel": true,
+                        "raddr": addr,
+                        "memo": "",
+                    })).collect::<Vec<_>>(),
+                });
+                tx.save_file(options, move |s: &mut App, result, _tx| {
+                    if let Ok(Some(path)) = result {
+                        match std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap_or_default()) {
+                            Ok(_) => s.toast(format!("已导出 {} 条黑名单 → {}", list.len(), path.display())),
+                            Err(e) => s.toast_err(format!("导出黑名单失败：{e}")),
+                        }
+                    }
+                });
+            },
+        )),
+    );
 
     // ---- 直接查某台 ----
     let mut manual = row()
@@ -5134,10 +5519,15 @@ fn servers_pane(s: &App, k: &Kit) -> El {
         .srv_list
         .iter()
         .enumerate()
-        .filter(|(_, x)| match s.srv_tab {
-            1 => favs.iter().any(|a| a == &x.addr),
-            2 | 3 => false,
-            _ => true,
+        .filter(|(i, x)| {
+            let is_fav = favs.iter().any(|a| a == &x.addr);
+            let kind = hits[*i];
+            match s.srv_tab {
+                1 => is_fav,
+                2 => matches!(kind, Some("addr" | "name" | "map")),
+                3 => matches!(kind, Some("black")),
+                _ => kind.is_none() || is_fav,
+            }
         })
         .map(|(i, _)| i)
         .collect();
@@ -5570,13 +5960,8 @@ fn servers_pane(s: &App, k: &Kit) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover_fill(crate::theme::tok::hover())
                 .on_press(move |s: &mut App, _tx: &mut Tx| {
-                    s.srv_sel = Some(addr.clone());
-                    s.srv_players = None;
-                    s.srv_one_error = None;
-                    if !s.srv_one_busy {
-                        let a = addr.clone();
-                        s.srv_query_one(&a);
-                    }
+                    // 主线：点整行打开服务器详情抽屉（玩家 / 规则 / 收藏 / 拉黑 / 进服）
+                    s.open_srv_detail(&addr);
                 });
             if picking {
                 r = r.fill(crate::theme::tok::seg_active());
@@ -5697,6 +6082,20 @@ fn servers_pane(s: &App, k: &Kit) -> El {
 
             // 标记
             let mut marks = row().w(0.0).grow(1.0).min_w(0.0).center_y().gap(4.0);
+            if let Some(kind) = hits[idx] {
+                let label = match kind {
+                    "black" => "黑名单",
+                    "name" => "按名屏蔽",
+                    "map" => "按图屏蔽",
+                    _ => "按址屏蔽",
+                };
+                marks = marks.child(srv_mark_chip(
+                    label,
+                    crate::theme::tok::danger_text(),
+                    crate::theme::tok::danger_soft(),
+                    crate::theme::tok::danger_line(),
+                ));
+            }
             if x.password {
                 marks = marks.child(srv_mark_chip(
                     "密码",
@@ -5935,7 +6334,17 @@ pub fn srv_menu_popover(s: &App, k: &Kit) -> Option<El> {
                             s.srv_search();
                         }
                     }
-                    1 => s.srv_f_map = val,
+                    1 => {
+                        s.srv_f_map = val;
+                        s.srv_f_map_name = if val >= 3 {
+                            srv_map_list(&s.srv_list)
+                                .get(val - 3)
+                                .map(|(m, _, _)| m.clone())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                    }
                     2 => s.srv_f_players = val,
                     3 => s.srv_f_ping = val,
                     _ => s.srv_f_vac = val,
@@ -7455,7 +7864,9 @@ fn placeholder_pane(k: &Kit, idx: usize) -> El {
 
 pub fn toolbox_view(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let pane = match s.tool_tab {
+    let exp = s.settings.experimental_features != Some(false);
+    let active_tab = if !exp && matches!(s.tool_tab, 6 | 7) { 0 } else { s.tool_tab };
+    let pane = match active_tab {
         0 => spray_pane(s, k),
         1 => vpk_pane(s, k),
         2 => vtf_pane(s, k),
@@ -7467,7 +7878,7 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         8 => soundcache_pane(s, k),
         i => placeholder_pane(k, i),
     };
-    let fill_pane = matches!(s.tool_tab, 1 | 2 | 5 | 6 | 7 | 8);
+    let fill_pane = matches!(active_tab, 1 | 2 | 5 | 6 | 7 | 8);
     let body = if fill_pane {
         col()
             .key("tool-pane")

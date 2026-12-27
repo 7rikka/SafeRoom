@@ -205,6 +205,12 @@ pub struct SprayOpts {
     pub fit: Fit,
     pub write_vmt: bool,
     pub cover: bool,
+    /// 动图喷漆：多帧 VTF + AnimatedTexture 代理 VMT（与主线 `SprayOptions.animated` 对齐）
+    pub animated: bool,
+    /// 动画帧率（fps），仅 animated && frames.len() > 1 时写入 VMT
+    pub frame_rate: u32,
+    /// 动图帧像素（每项都是 width×height×4 RGBA）；空则用单张 `Source`
+    pub frames: Vec<Vec<u8>>,
     pub out_path: PathBuf,
 }
 
@@ -361,22 +367,25 @@ pub fn check_dimensions(w: usize, h: usize, format: PixelFormat, mipmaps: bool) 
 pub fn vtf_size_estimate(
     width: u32,
     height: u32,
+    frame_count: u32,
     format: PixelFormat,
     mipmaps: bool,
     version: VtfVersion,
 ) -> usize {
+    let num_res = if version.has_resource_dir() { 2 } else { 0 };
+    let header = version.header_size(num_res) as usize;
     let w = width as usize;
     let h = height as usize;
-    let mip_count = if mipmaps {
-        (w.max(h).ilog2() as usize) + 1
-    } else {
-        1
-    };
-    let mut data = 0usize;
-    for m in 0..mip_count {
-        let lw = (w >> m).max(1);
-        let lh = (h >> m).max(1);
-        data += format.level_bytes(lw, lh);
+    if w == 0 || h == 0 {
+        return header;
+    }
+    // 单帧的 mip 链体积：帧数只乘这一份，缩略图是整张贴图共用一张
+    let mut per_frame = format.level_bytes(w, h);
+    if mipmaps {
+        let mip_count = (w.max(h).ilog2() as usize) + 1;
+        for m in 1..mip_count {
+            per_frame += format.level_bytes((w >> m).max(1), (h >> m).max(1));
+        }
     }
     let (mut tw, mut th) = (w, h);
     while tw > 16 || th > 16 {
@@ -384,8 +393,32 @@ pub fn vtf_size_estimate(
         th = (th / 2).max(1);
     }
     let thumb = PixelFormat::Dxt1.level_bytes(tw, th);
+    header + per_frame * frame_count.max(1) as usize + thumb
+}
+
+/// 512 KB 上限内能塞下多少帧（与主线 `budgetFrames()` 同口径，留 128 字节给头）。
+pub fn budget_frames(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    mipmaps: bool,
+    version: VtfVersion,
+) -> usize {
+    // 单帧 mip 链数据 = 单帧总估计 - 头 - 共用缩略图
     let num_res = if version.has_resource_dir() { 2 } else { 0 };
-    version.header_size(num_res) as usize + thumb + data
+    let header = version.header_size(num_res) as usize;
+    let (mut tw, mut th) = (width as usize, height as usize);
+    while tw > 16 || th > 16 {
+        tw = (tw / 2).max(1);
+        th = (th / 2).max(1);
+    }
+    let thumb = PixelFormat::Dxt1.level_bytes(tw, th);
+    let per = vtf_size_estimate(width, height, 1, format, mipmaps, version)
+        .saturating_sub(header + thumb);
+    if per == 0 {
+        return 1;
+    }
+    ((L4D2_SPRAY_LIMIT - 128) / per).max(1)
 }
 
 /// 2x2 盒式降采样
@@ -613,15 +646,47 @@ pub fn build_vtf(
     mipmaps: bool,
     version: VtfVersion,
 ) -> Result<Vec<u8>, String> {
+    build_vtf_frames(width, height, &[rgba], format, mipmaps, version)
+}
+
+/// 多帧 VTF：`frames` 每项都是 `width*height*4` 的 RGBA，帧顺序即播放顺序。
+/// 单帧就是 `build_vtf`；多帧时头部 `frames` 字段写帧数，图像数据按
+/// 「最小 mip → mip0，每级内按帧排列」写入，与主线 `build_vtf_with_frames` 一致。
+pub fn build_vtf_frames(
+    width: u32,
+    height: u32,
+    frames: &[&[u8]],
+    format: PixelFormat,
+    mipmaps: bool,
+    version: VtfVersion,
+) -> Result<Vec<u8>, String> {
     let w = width as usize;
     let h = height as usize;
     check_dimensions(w, h, format, mipmaps)?;
-    if rgba.len() != w * h * 4 {
-        return Err(format!(
-            "像素数据长度不对：期望 {}，收到 {}",
-            w * h * 4,
-            rgba.len()
-        ));
+    if frames.is_empty() {
+        return Err("至少需要一帧图像".into());
+    }
+    if frames.len() > u16::MAX as usize {
+        return Err(format!("帧数太多：VTF 头部最多 {} 帧", u16::MAX));
+    }
+    if !(w.is_power_of_two() && h.is_power_of_two()) {
+        let est = vtf_size_estimate(width, height, frames.len() as u32, format, false, version);
+        if est > L4D2_SPRAY_LIMIT {
+            return Err(format!(
+                "高清尺寸 {w}x{h} 成品 {} KB，超过 L4D2 喷漆的 512 KB 上限，游戏不会加载",
+                est.div_ceil(1024)
+            ));
+        }
+    }
+    for (i, f) in frames.iter().enumerate() {
+        if f.len() != w * h * 4 {
+            return Err(format!(
+                "第 {} 帧像素数据长度不对：期望 {}，收到 {}",
+                i,
+                w * h * 4,
+                f.len()
+            ));
+        }
     }
     let mip_count: usize = if mipmaps {
         (w.max(h).ilog2() as usize) + 1
@@ -629,16 +694,20 @@ pub fn build_vtf(
         1
     };
 
-    // mip 链：mip0 在最前
-    let mut chain: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(mip_count);
-    chain.push((w, h, rgba.to_vec()));
-    for _ in 1..mip_count {
-        let (pw, ph, prev) = chain.last().unwrap();
-        let (nw, nh, next) = downsample(prev, *pw, *ph);
-        chain.push((nw, nh, next));
+    // 逐帧 mip 链：mip0 在最前
+    let mut frame_chains: Vec<Vec<(usize, usize, Vec<u8>)>> = Vec::with_capacity(frames.len());
+    for f in frames {
+        let mut chain: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(mip_count);
+        chain.push((w, h, f.to_vec()));
+        for _ in 1..mip_count {
+            let (pw, ph, prev) = chain.last().unwrap();
+            let (nw, nh, next) = downsample(prev, *pw, *ph);
+            chain.push((nw, nh, next));
+        }
+        frame_chains.push(chain);
     }
 
-    // 缩略图：逐次减半到 ≤16，固定 DXT1
+    // 缩略图：逐次减半到 ≤16，固定 DXT1（整张贴图共用第一帧的缩略图）
     let (thumb_w, thumb_h) = {
         let (mut tw, mut th) = (w, h);
         while tw > 16 || th > 16 {
@@ -647,11 +716,13 @@ pub fn build_vtf(
         }
         (tw, th)
     };
-    let thumb_src = match chain.iter().find(|(lw, lh, _)| *lw == thumb_w && *lh == thumb_h) {
+    let thumb_src = match frame_chains[0]
+        .iter()
+        .find(|(lw, lh, _)| *lw == thumb_w && *lh == thumb_h)
+    {
         Some((_, _, px)) => px.clone(),
         None => {
-            // 从 mip0 盒式缩小
-            let (mut cw, mut ch, mut cur) = (w, h, rgba.to_vec());
+            let (mut cw, mut ch, mut cur) = (w, h, frames[0].to_vec());
             while cw > thumb_w || ch > thumb_h {
                 let (nw, nh, next) = downsample(&cur, cw, ch);
                 cw = nw;
@@ -672,7 +743,17 @@ pub fn build_vtf(
     if !mipmaps {
         flags |= FLAG_NO_MIP | FLAG_NO_LOD;
     }
-    let reflectivity = compute_image_reflectivity(rgba, w, h);
+    let mut reflectivity = [0.0f32; 3];
+    for f in frames {
+        let [rx, ry, rz] = compute_image_reflectivity(f, w, h);
+        reflectivity[0] += rx;
+        reflectivity[1] += ry;
+        reflectivity[2] += rz;
+    }
+    let inv = 1.0f32 / frames.len() as f32;
+    for v in &mut reflectivity {
+        *v *= inv;
+    }
 
     let has_thumb = true;
     let num_resources: u32 = if version.has_resource_dir() {
@@ -687,7 +768,7 @@ pub fn build_vtf(
     let header_size = version.header_size(num_resources);
     let image_off = header_size as usize + thumb_data.len();
 
-    let mut out = Vec::with_capacity(image_off + w * h * 4);
+    let mut out = Vec::with_capacity(image_off + w * h * 4 * frames.len());
     out.extend_from_slice(VTF_SIGNATURE);
     out.extend_from_slice(&7u32.to_le_bytes());
     out.extend_from_slice(&version.minor().to_le_bytes());
@@ -695,7 +776,7 @@ pub fn build_vtf(
     out.extend_from_slice(&(width as u16).to_le_bytes());
     out.extend_from_slice(&(height as u16).to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes()); // frames
+    out.extend_from_slice(&(frames.len() as u16).to_le_bytes()); // frames
     out.extend_from_slice(&0u16.to_le_bytes()); // first frame
     out.extend_from_slice(&[0u8; 4]); // padding0
     for value in reflectivity {
@@ -727,8 +808,10 @@ pub fn build_vtf(
     debug_assert_eq!(out.len(), header_size as usize);
     out.extend_from_slice(&thumb_data);
     for level in (0..mip_count).rev() {
-        let (lw, lh, pixels) = &chain[level];
-        write_level(&mut out, pixels, *lw, *lh, format);
+        for chain in &frame_chains {
+            let (lw, lh, pixels) = &chain[level];
+            write_level(&mut out, pixels, *lw, *lh, format);
+        }
     }
     Ok(out)
 }
@@ -757,6 +840,15 @@ pub fn build_vmt(opts: &SprayOpts, name: &str) -> String {
     if shader == "UnlitGeneric" {
         out.push_str("\t\"$nolod\" \"1\"\n");
     }
+    if opts.animated && opts.frames.len() > 1 {
+        let rate = if opts.frame_rate == 0 { 10 } else { opts.frame_rate };
+        out.push_str("\t\"Proxies\"\n\t{\n");
+        out.push_str("\t\t\"AnimatedTexture\"\n\t\t{\n");
+        out.push_str("\t\t\t\"animatedTextureVar\" \"$basetexture\"\n");
+        out.push_str("\t\t\t\"animatedTextureFrameNumVar\" \"$frame\"\n");
+        out.push_str(&format!("\t\t\t\"animatedTextureFrameRate\" \"{rate}\"\n"));
+        out.push_str("\t\t}\n\t}\n");
+    }
     out.push_str("}\n");
     out
 }
@@ -784,11 +876,17 @@ pub fn build(src: &Source, opts: &SprayOpts) -> Result<Built, String> {
         opts.format,
         opts.mipmaps,
     )?;
-    let rgba = fit_source(src, opts.width, opts.height, opts.fit);
-    let vtf = build_vtf(
+    let owned: Vec<Vec<u8>>;
+    let frames: Vec<&[u8]> = if !opts.frames.is_empty() {
+        opts.frames.iter().map(|f| f.as_slice()).collect()
+    } else {
+        owned = vec![fit_source(src, opts.width, opts.height, opts.fit)];
+        owned.iter().map(|f| f.as_slice()).collect()
+    };
+    let vtf = build_vtf_frames(
         opts.width,
         opts.height,
-        &rgba,
+        &frames,
         opts.format,
         opts.mipmaps,
         opts.version,
@@ -902,5 +1000,380 @@ fn warnings_for(built: &Built, opts: &SprayOpts) -> Vec<String> {
     if !opts.write_vmt {
         out.push("未生成 VMT：包里只有贴图，游戏不会自动加载这张喷漆".to_owned());
     }
+    if opts.animated && opts.frames.len() > 1 {
+        out.push("动图属实验性功能：L4D2 的 decal 贴图对多帧支持有限，若游戏里只显示第一帧属正常现象".to_owned());
+    }
     out
+}
+
+// ---------------------------------------------------------------------------
+// 动图抽帧（GIF / WebP / APNG），对齐主线 ToolboxView.vue 的 ImageDecoder 路径
+
+/// 抽帧方式：自动按预算均分，或手动指定起始帧 / 帧数 / 步进。
+#[derive(Clone, Copy, Debug)]
+pub enum ExtractMode {
+    Auto { max_frames: usize },
+    Manual { start: usize, count: usize, step: usize },
+}
+
+impl ExtractMode {
+    pub fn into_budget(self, budget: usize) -> Self {
+        match self {
+            Self::Auto { max_frames } => Self::Auto {
+                max_frames: max_frames.min(budget).max(1),
+            },
+            other => other,
+        }
+    }
+}
+
+pub struct DecodedFrames {
+    /// 已按目标尺寸和缩放方式适配好的帧（每项 w×h×4 RGBA）
+    pub frames: Vec<Source>,
+    pub source_frames: usize,
+    pub source_fps: u32,
+    pub skipped: usize,
+}
+
+/// 与主线 `isAnimatedFile` 对齐：扩展名命中即认为可能是动图（APNG 常被报成 image/png）
+pub fn is_animated_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".gif") || lower.ends_with(".webp") || lower.ends_with(".apng") || lower.ends_with(".avif")
+}
+
+pub fn choose_indices(total: usize, mode: ExtractMode, budget: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    match mode {
+        ExtractMode::Manual { start, count, step } => {
+            let mut out = Vec::new();
+            let mut i = start;
+            let step = step.max(1);
+            while out.len() < count && i < total {
+                out.push(i);
+                i += step;
+            }
+            out
+        }
+        ExtractMode::Auto { max_frames } => {
+            let cap = max_frames.min(budget).min(total).max(1);
+            (0..cap)
+                .map(|k| {
+                    if cap == 1 {
+                        0
+                    } else {
+                        ((k as f64 * (total - 1) as f64) / (cap - 1) as f64).round() as usize
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+/// 按显示时长中位数推算源帧率（与主线 VideoFrame.duration 中位数一致）
+fn median_fps(durations_ms: &[f64]) -> u32 {
+    if durations_ms.is_empty() {
+        return 0;
+    }
+    let mut sorted = durations_ms.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted[sorted.len() / 2];
+    if mid <= 0.0 {
+        return 0;
+    }
+    (1000.0 / mid).round().clamp(1.0, 60.0) as u32
+}
+
+const MAX_DECODE_FRAMES: usize = 600;
+
+/// 读取 GIF / WebP / APNG 并按 `mode` 抽帧，输出已适配到 `tw×th` 的 RGBA 帧。
+pub fn extract_animated(
+    path: &Path,
+    mode: ExtractMode,
+    tw: u32,
+    th: u32,
+    fit: Fit,
+    budget: usize,
+) -> Result<DecodedFrames, String> {
+    use image::AnimationDecoder;
+
+    let bytes = fs::read(path).map_err(|e| format!("读取动图失败：{e}"))?;
+    let mut all: Vec<(image::RgbaImage, Option<f64>)> = Vec::new();
+
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+            .map_err(|e| format!("打开 GIF 失败：{e}"))?;
+        for fr in dec.into_frames().take(MAX_DECODE_FRAMES) {
+            match fr {
+                Ok(f) => {
+                    let (n, d) = f.delay().numer_denom_ms();
+                    let ms = if d > 0 { Some(n as f64 / d as f64) } else { None };
+                    all.push((f.into_buffer(), ms));
+                }
+                Err(_) => continue,
+            }
+        }
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let dec = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&bytes))
+            .map_err(|e| format!("打开 WebP 失败：{e}"))?;
+        for fr in dec.into_frames().take(MAX_DECODE_FRAMES) {
+            match fr {
+                Ok(f) => {
+                    let (n, d) = f.delay().numer_denom_ms();
+                    let ms = if d > 0 { Some(n as f64 / d as f64) } else { None };
+                    all.push((f.into_buffer(), ms));
+                }
+                Err(_) => continue,
+            }
+        }
+    } else if bytes.len() >= 8 && bytes[0] == 0x89 && &bytes[1..4] == b"PNG" {
+        all = decode_apng(&bytes)?;
+    } else {
+        return Err("不是支持的动图（GIF / WebP / APNG）".into());
+    }
+
+    let total = all.len();
+    if total == 0 {
+        return Err("动图里没有可用的帧".into());
+    }
+    let idxs = choose_indices(total, mode, budget);
+    let path_str = path.display().to_string();
+    let mut frames = Vec::with_capacity(idxs.len());
+    let mut durations = Vec::new();
+    let mut skipped = 0usize;
+    for idx in idxs {
+        if let Some((img, ms)) = all.get(idx) {
+            if let Some(v) = ms {
+                if *v > 0.0 {
+                    durations.push(*v);
+                }
+            }
+            let src = Source {
+                path: path_str.clone(),
+                w: img.width(),
+                h: img.height(),
+                rgba: img.as_raw().clone(),
+            };
+            frames.push(Source {
+                path: path_str.clone(),
+                w: tw,
+                h: th,
+                rgba: fit_source(&src, tw, th, fit),
+            });
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok(DecodedFrames {
+        frames,
+        source_frames: total,
+        source_fps: median_fps(&durations),
+        skipped,
+    })
+}
+
+fn png_to_rgba8(buf: &[u8], color: png::ColorType, w: usize, h: usize) -> image::RgbaImage {
+    use png::ColorType;
+    let mut out = image::RgbaImage::new(w as u32, h as u32);
+    match color {
+        ColorType::Rgba => {
+            for (i, px) in out.pixels_mut().enumerate() {
+                let j = i * 4;
+                if j + 3 < buf.len() {
+                    *px = image::Rgba([buf[j], buf[j + 1], buf[j + 2], buf[j + 3]]);
+                }
+            }
+        }
+        ColorType::Rgb => {
+            for (i, px) in out.pixels_mut().enumerate() {
+                let j = i * 3;
+                if j + 2 < buf.len() {
+                    *px = image::Rgba([buf[j], buf[j + 1], buf[j + 2], 255]);
+                }
+            }
+        }
+        ColorType::GrayscaleAlpha => {
+            for (i, px) in out.pixels_mut().enumerate() {
+                let j = i * 2;
+                if j + 1 < buf.len() {
+                    *px = image::Rgba([buf[j], buf[j], buf[j], buf[j + 1]]);
+                }
+            }
+        }
+        ColorType::Grayscale => {
+            for (i, px) in out.pixels_mut().enumerate() {
+                if i < buf.len() {
+                    *px = image::Rgba([buf[i], buf[i], buf[i], 255]);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// APNG：`png` crate 的 `next_frame` 给的是原始子帧，需要按 fcTL 的 blend/dispose 合成。
+fn decode_apng(bytes: &[u8]) -> Result<Vec<(image::RgbaImage, Option<f64>)>, String> {
+    use png::{BlendOp, DisposeOp};
+    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().map_err(|e| format!("解析 APNG 失败：{e}"))?;
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    let num_frames = reader
+        .info()
+        .animation_control
+        .map(|a| a.num_frames as usize)
+        .unwrap_or(0);
+    if num_frames == 0 {
+        return Err("这个 PNG 没有动画帧".into());
+    }
+    let num_frames = num_frames.min(MAX_DECODE_FRAMES);
+    let mut canvas = image::RgbaImage::new(w as u32, h as u32);
+    let mut out = Vec::with_capacity(num_frames);
+    for _ in 0..num_frames {
+        let fc = match reader.next_frame_info() {
+            Ok(fc) => *fc,
+            Err(_) => break,
+        };
+        let need = reader.output_buffer_size().unwrap_or(0);
+        let mut buf = vec![0u8; need];
+        let Ok(out_info) = reader.next_frame(&mut buf) else {
+            break;
+        };
+        let color = reader.info().color_type;
+        let used = &buf[..out_info.buffer_size()];
+        let sub = png_to_rgba8(used, color, fc.width as usize, fc.height as usize);
+        let before = canvas.clone();
+        let ox = fc.x_offset as i64;
+        let oy = fc.y_offset as i64;
+        for y in 0..sub.height() as i64 {
+            for x in 0..sub.width() as i64 {
+                let dx = ox + x;
+                let dy = oy + y;
+                if dx < 0 || dy < 0 || dx >= w as i64 || dy >= h as i64 {
+                    continue;
+                }
+                let sp = sub.get_pixel(x as u32, y as u32).0;
+                let dp = canvas.get_pixel_mut(dx as u32, dy as u32);
+                match fc.blend_op {
+                    BlendOp::Source => *dp = image::Rgba(sp),
+                    BlendOp::Over => {
+                        let a = sp[3] as f32 / 255.0;
+                        if a >= 1.0 {
+                            *dp = image::Rgba(sp);
+                        } else if a > 0.0 {
+                            let inv = 1.0 - a;
+                            dp.0 = [
+                                (sp[0] as f32 * a + dp.0[0] as f32 * inv) as u8,
+                                (sp[1] as f32 * a + dp.0[1] as f32 * inv) as u8,
+                                (sp[2] as f32 * a + dp.0[2] as f32 * inv) as u8,
+                                (sp[3] as f32 + dp.0[3] as f32 * inv).min(255.0) as u8,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+        out.push((canvas.clone(), apng_delay_ms(&fc)));
+        match fc.dispose_op {
+            DisposeOp::None => {}
+            DisposeOp::Background => {
+                for y in 0..sub.height() as i64 {
+                    for x in 0..sub.width() as i64 {
+                        let dx = ox + x;
+                        let dy = oy + y;
+                        if dx >= 0 && dy >= 0 && dx < w as i64 && dy < h as i64 {
+                            *canvas.get_pixel_mut(dx as u32, dy as u32) = image::Rgba([0, 0, 0, 0]);
+                        }
+                    }
+                }
+            }
+            DisposeOp::Previous => canvas = before,
+        }
+    }
+    Ok(out)
+}
+
+fn apng_delay_ms(fc: &png::FrameControl) -> Option<f64> {
+    if fc.delay_den > 0 {
+        Some(fc.delay_num as f64 * 1000.0 / fc.delay_den as f64)
+    } else if fc.delay_num > 0 {
+        Some(fc.delay_num as f64 * 10.0)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_frame_vtf_header_and_size() {
+        let f1 = vec![255u8; 16 * 16 * 4];
+        let f2 = vec![0u8; 16 * 16 * 4];
+        let vtf = build_vtf_frames(
+            16,
+            16,
+            &[&f1, &f2],
+            PixelFormat::Dxt5,
+            true,
+            VtfVersion::V72,
+        )
+        .unwrap();
+        assert_eq!(&vtf[0..4], b"VTF\0");
+        assert_eq!(u16::from_le_bytes([vtf[24], vtf[25]]), 2);
+        assert_eq!(
+            vtf.len(),
+            vtf_size_estimate(16, 16, 2, PixelFormat::Dxt5, true, VtfVersion::V72)
+        );
+        let one = build_vtf(16, 16, &f1, PixelFormat::Dxt5, true, VtfVersion::V72).unwrap();
+        assert_eq!(u16::from_le_bytes([one[24], one[25]]), 1);
+        assert_eq!(
+            vtf.len() - one.len(),
+            vtf_size_estimate(16, 16, 2, PixelFormat::Dxt5, true, VtfVersion::V72)
+                - vtf_size_estimate(16, 16, 1, PixelFormat::Dxt5, true, VtfVersion::V72)
+        );
+    }
+
+    #[test]
+    fn budget_respects_l4d2_limit() {
+        let budget = budget_frames(256, 256, PixelFormat::Dxt5, true, VtfVersion::V72);
+        assert!(budget >= 1);
+        assert!(
+            vtf_size_estimate(256, 256, budget as u32, PixelFormat::Dxt5, true, VtfVersion::V72)
+                <= L4D2_SPRAY_LIMIT
+        );
+        assert!(
+            vtf_size_estimate(
+                256,
+                256,
+                (budget + 1) as u32,
+                PixelFormat::Dxt5,
+                true,
+                VtfVersion::V72
+            ) > L4D2_SPRAY_LIMIT
+        );
+    }
+
+    #[test]
+    fn choose_indices_auto_and_manual() {
+        assert_eq!(
+            choose_indices(10, ExtractMode::Auto { max_frames: 4 }, 10),
+            vec![0, 3, 6, 9]
+        );
+        assert_eq!(
+            choose_indices(
+                10,
+                ExtractMode::Manual {
+                    start: 2,
+                    count: 3,
+                    step: 3
+                },
+                10
+            ),
+            vec![2, 5, 8]
+        );
+    }
 }

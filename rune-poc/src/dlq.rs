@@ -109,6 +109,8 @@ pub struct Task {
     pub cancel_requested: bool,
     /// 运行中的任务收到暂停请求：当前这块读完后停下并保留 `.part`
     pub pause_requested: bool,
+    /// 「作为合集下载」：同一 group_id 的全部任务下完后自动建库内合集
+    pub group: Option<String>,
 }
 
 /// 入队请求
@@ -124,6 +126,8 @@ pub struct NewTask {
     pub settings: Arc<SettingsFile>,
     /// 从详情页入队时带上的完整元数据（封面字节 / 作者 / 简介 / 标签），可跳过解析阶段
     pub seed: Option<WorkshopItem>,
+    /// `(group_id, group_name)`：作为合集下载时填，全部完成后建合集
+    pub group: Option<(String, String)>,
 }
 
 impl NewTask {
@@ -140,6 +144,7 @@ impl NewTask {
             library_path: lib.path.clone(),
             settings,
             seed: Some(item),
+            group: None,
         }
     }
 
@@ -164,6 +169,7 @@ impl NewTask {
             library_path: lib.path.clone(),
             settings,
             seed: None,
+            group: None,
         }
     }
 }
@@ -174,6 +180,7 @@ struct Entry {
     settings: Arc<SettingsFile>,
     seed: Option<WorkshopItem>,
     library_path: String,
+    group_name: Option<String>,
 }
 
 struct Shared {
@@ -251,6 +258,7 @@ impl Queue {
             queued_pos: 0,
             cancel_requested: false,
             pause_requested: false,
+            group: req.group.as_ref().map(|(id, _)| id.clone()),
         };
         let entry = Entry {
             task,
@@ -258,6 +266,7 @@ impl Queue {
             settings: req.settings,
             seed: req.seed,
             library_path: req.library_path,
+            group_name: req.group.map(|(_, name)| name),
         };
         if let Ok(mut entries) = self.shared.entries.lock() {
             // 长会话只保留最近 200 条终态记录
@@ -551,6 +560,7 @@ fn to_paused(e: &mut Entry) {
 }
 
 fn finish(shared: &Shared, key: &str, status: Status, error: Option<String>, files: Vec<String>) {
+    let mut completed_group: Option<(String, String, String)> = None;
     with_entry(shared, key, |e| {
         let cancelled = e.task.cancel_requested && status != Status::Done;
         if cancelled {
@@ -578,6 +588,9 @@ fn finish(shared: &Shared, key: &str, status: Status, error: Option<String>, fil
             e.task.message = "已完成".to_owned();
             e.task.files = files;
             e.task.files_present = Some(true);
+            if let (Some(gid), Some(gname)) = (&e.task.group, &e.group_name) {
+                completed_group = Some((gid.clone(), gname.clone(), e.library_path.clone()));
+            }
         } else {
             e.task.message = "下载失败".to_owned();
             e.task.error = error;
@@ -585,6 +598,64 @@ fn finish(shared: &Shared, key: &str, status: Status, error: Option<String>, fil
             e.task.files_present = None;
         }
     });
+    if let Some((gid, gname, lib_path)) = completed_group {
+        maybe_create_group(shared, &gid, &gname, &lib_path);
+    }
+}
+
+/// 同组任务全部下完后，把各自写进库的文件合成一个库内合集（对齐主线 download_group_add）。
+fn maybe_create_group(shared: &Shared, gid: &str, gname: &str, lib_path: &str) {
+    let members = {
+        let Ok(entries) = shared.entries.lock() else { return };
+        let group: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| e.task.group.as_deref() == Some(gid))
+            .collect();
+        if group.is_empty() || group.iter().any(|e| e.task.status != Status::Done) {
+            return;
+        }
+        let mut ordered = group;
+        ordered.sort_by_key(|e| e.task.created_at);
+        let mut members = Vec::new();
+        for e in ordered {
+            for f in &e.task.files {
+                if !members.contains(f) {
+                    members.push(f.clone());
+                }
+            }
+        }
+        members
+    };
+    if members.is_empty() {
+        return;
+    }
+    let lib_root = Path::new(lib_path);
+    let mut groups = crate::groups::load(lib_root);
+    if groups.iter().any(|g| g.collection_id.as_deref() == Some(gid)) {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for g in groups.iter_mut() {
+        g.members.retain(|m| seen.insert(crate::groups::key(m)));
+    }
+    for m in &members {
+        seen.insert(crate::groups::key(m));
+    }
+    groups.push(crate::groups::Group {
+        id: crate::groups::new_id(),
+        name: gname.to_owned(),
+        created_at: now_ms(),
+        source: "workshop".to_owned(),
+        collection_id: Some(gid.to_owned()),
+        members,
+        cover: None,
+        note: None,
+    });
+    if let Err(e) = crate::groups::save(lib_root, &groups) {
+        crate::debug_console::error("download", format!("合集下载完成后建组失败：{e}"));
+    } else {
+        crate::debug_console::info("download", format!("合集「{gname}」下载完成，已建库内合集"));
+    }
 }
 
 fn worker(shared: Arc<Shared>) {

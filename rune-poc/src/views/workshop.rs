@@ -12,7 +12,8 @@ use crate::dlq;
 use crate::favorites;
 use crate::icons::{
     ALERT, ARROW_DOWN, ARROW_UP, CHECK, CHEVRON_LEFT, CHEVRON_RIGHT, COPY, DOWNLOAD, EXTERNAL,
-    GALLERY, GRID, IMAGE, INFO, LAYERS, LINK, MENU, PLUS, REFRESH, SEARCH, STAR, TRASH, WORKSHOP, X,
+    GALLERY, GRID, IMAGE, INFO, LAYERS, LINK, MENU, PACKAGE, PLUS, REFRESH, SEARCH, STAR, TRASH,
+    WORKSHOP, X,
 };
 use crate::net::{WorkshopItem};
 use crate::theme::{BtnKind, button, fmt_size, neutral_chip};
@@ -2182,6 +2183,134 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
         info = info.child(sec);
     }
 
+    // 必需物品（前置依赖）：只认工坊网页 RequiredItems 容器里的项
+    if !item.required_items.is_empty() {
+        let mut sec = col()
+            .w_full()
+            .gap(7.0)
+            .px(10.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(crate::theme::tok::warn().alpha(0.06))
+            .border(1.0, crate::theme::tok::warn().alpha(0.25));
+        sec = sec.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "必需物品 · 先装上这 {} 件",
+                        item.required_items.len()
+                    ))
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(crate::theme::tok::warn_text()),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(6.0)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(|s: &mut App, _tx: &mut Tx| {
+                            s.ws_with_deps = !s.ws_with_deps;
+                        })
+                        .child(
+                            text(if s.ws_with_deps { "☑" } else { "☐" })
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(crate::theme::tok::accent_text()),
+                        )
+                        .child(
+                            text("连同依赖一起下载")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(c.text_muted),
+                        ),
+                ),
+        );
+        let mut list = row().gap(6.0).flex_wrap();
+        for r in &item.required_items {
+            let rid = r.id.clone();
+            list = list.child(
+                row()
+                    .center_y()
+                    .gap(5.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(crate::theme::tok::panel2())
+                    .border(1.0, c.border_base)
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!("在工坊里打开「{}」", r.title))
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.resolve_workshop_id(&rid);
+                    })
+                    .child(
+                        text(format!("{} · #{}", r.title, r.id))
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(c.text_muted),
+                    ),
+            );
+        }
+        info = info.child(sec.child(list));
+    }
+
+    // 已链接的合集：children[].filetype = 2，指向另一个合集，不计入上面的物品数
+    if !item.linked_collections.is_empty() {
+        let mut sec = col()
+            .w_full()
+            .gap(7.0)
+            .px(10.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(crate::theme::tok::panel2())
+            .border(1.0, c.border_base);
+        sec = sec.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("已链接的合集")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(c.text_base),
+                )
+                .child(
+                    text(format!(
+                        "{} 个 · 指向另一个合集，不计入上面的 {} 个物品",
+                        item.linked_collections.len(),
+                        item.children.len()
+                    ))
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(c.text_faint),
+                ),
+        );
+        let mut grid = row().gap(6.0).flex_wrap();
+        for lc in &item.linked_collections {
+            let lid = lc.id.clone();
+            grid = grid.child(
+                row()
+                    .center_y()
+                    .gap(5.0)
+                    .px(9.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(crate::theme::tok::accent_soft())
+                    .border(1.0, crate::theme::tok::accent_line())
+                    .cursor(rune::Cursor::Pointer)
+                    .label(format!("解析合集「{}」", lc.title))
+                    .on_press(move |s: &mut App, _tx: &mut Tx| {
+                        s.resolve_workshop_id(&lid);
+                    })
+                    .child(
+                        text(format!("{} · #{}", lc.title, lc.id))
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(crate::theme::tok::accent_text()),
+                    ),
+            );
+        }
+        info = info.child(sec.child(grid));
+    }
+
     if let Some(note) = &local {
         info = info.child(
             row()
@@ -2240,6 +2369,22 @@ fn item_card(s: &App, item: &WorkshopItem, k: &Kit) -> El {
             } else {
                 b.opacity(0.45).label("先勾选要下载的子项")
             });
+            actions = actions.child(
+                button(
+                    k,
+                    "作为合集下载",
+                    Some(&PACKAGE),
+                    BtnKind::Normal,
+                    true,
+                    move |s: &mut App, _tx: &mut Tx| {
+                        if can {
+                            s.enqueue_as_group();
+                        }
+                    },
+                )
+                .label(if can { "作为合集下载" } else { "作为合集下载（先勾选）" })
+                .opacity(if can { 1.0 } else { 0.45 }),
+            );
         }
         let all_picked = !item.children.is_empty()
             && item

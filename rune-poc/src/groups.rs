@@ -37,7 +37,7 @@ fn path(lib_root: &Path) -> PathBuf {
     lib_root.join(".saferoom").join(FILE)
 }
 
-fn key(name: &str) -> String {
+pub(crate) fn key(name: &str) -> String {
     name.replace('\\', "/").to_ascii_lowercase()
 }
 

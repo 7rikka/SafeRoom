@@ -484,3 +484,149 @@ pub fn browse(region: &str, settings: &SettingsFile) -> Result<Vec<ServerInfo>, 
     });
     Ok(out)
 }
+
+// ============================================================================
+// 屏蔽规则 / 筛选条件（对应主线 settings::ServerBlock / ServerFilters）
+// ============================================================================
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerBlock {
+    pub id: String,
+    /// addr / name / map（老配置里可能有 black，界面不显示）
+    pub kind: String,
+    pub value: String,
+    pub enabled: bool,
+}
+
+impl ServerBlock {
+    pub fn kind(&self) -> &str {
+        match self.kind.as_str() {
+            "name" | "map" | "black" => self.kind.as_str(),
+            _ => "addr",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerFilters {
+    pub map: String,
+    pub players: String,
+    pub ping: String,
+    pub vac: String,
+}
+
+impl Default for ServerFilters {
+    fn default() -> Self {
+        Self {
+            map: String::new(),
+            players: "any".into(),
+            ping: "any".into(),
+            vac: "any".into(),
+        }
+    }
+}
+
+impl ServerFilters {
+    pub fn cleaned(mut self) -> Self {
+        self.map = self.map.trim().to_owned();
+        if !matches!(self.players.as_str(), "empty" | "has" | "busy" | "vacant" | "full") {
+            self.players = "any".into();
+        }
+        if !matches!(self.ping.as_str(), "50" | "100" | "200") {
+            self.ping = "any".into();
+        }
+        if !matches!(self.vac.as_str(), "on" | "off") {
+            self.vac = "any".into();
+        }
+        self
+    }
+}
+
+/// 命中哪一类屏蔽：`black`（手动拉黑）/ `addr` / `name` / `map`；None = 未命中。
+/// 黑名单优先于规则，规则不分大小写、按「包含」算。
+pub fn block_hit(
+    server: &ServerInfo,
+    blocks: &[ServerBlock],
+    blacklist: &[String],
+) -> Option<&'static str> {
+    let addr = server.addr.trim().to_ascii_lowercase();
+    let name = server.name.to_ascii_lowercase();
+    let map = server.map.to_ascii_lowercase();
+    let hits = |kind: &str, value: &str| -> bool {
+        let v = value.trim().to_ascii_lowercase();
+        if v.is_empty() {
+            return false;
+        }
+        match kind {
+            "name" => name.contains(&v),
+            "map" => map.contains(&v),
+            _ => {
+                if v.contains(':') {
+                    addr == v
+                } else {
+                    addr.rsplit_once(':').map(|(ip, _)| ip == v).unwrap_or(addr == v)
+                }
+            }
+        }
+    };
+    if blacklist.iter().any(|s| hits("addr", s)) {
+        return Some("black");
+    }
+    for block in blocks.iter().filter(|b| b.enabled && b.kind() != "black") {
+        if hits(block.kind(), &block.value) {
+            return Some(match block.kind() {
+                "name" => "name",
+                "map" => "map",
+                _ => "addr",
+            });
+        }
+    }
+    None
+}
+
+// ============================================================================
+// A2S_RULES：服务器详情抽屉的服务器 cvars
+// ============================================================================
+
+const A2S_RULES: [u8; 5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x56];
+
+pub fn query_rules(addr: &str, timeout: Duration) -> Result<Vec<(String, String)>, String> {
+    let target = parse_addr(addr)?;
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP 绑定失败：{e}"))?;
+    sock.set_read_timeout(Some(timeout))
+        .map_err(|e| format!("设置超时失败：{e}"))?;
+    let mut request = A2S_RULES.to_vec();
+    request.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    sock.send_to(&request, target)
+        .map_err(|e| format!("发送失败：{e}"))?;
+    let mut packet = recv_message(&sock, target)?;
+    if packet.len() >= 9 && packet[4] == 0x41 {
+        let challenge = packet[5..9].to_vec();
+        request.truncate(A2S_RULES.len());
+        request.extend_from_slice(&challenge);
+        sock.send_to(&request, target)
+            .map_err(|e| format!("重发失败：{e}"))?;
+        packet = recv_message(&sock, target)?;
+    }
+    parse_rules(&packet)
+}
+
+pub fn parse_rules(buf: &[u8]) -> Result<Vec<(String, String)>, String> {
+    if buf.len() < 7 || buf[0..4] != [0xFF, 0xFF, 0xFF, 0xFF] {
+        return Err("规则列表响应不是 A2S 格式".into());
+    }
+    if buf[4] != 0x45 {
+        return Err(format!("服务器返回了非 RULES 包（0x{:02X}）", buf[4]));
+    }
+    let mut cur = Reader::new(&buf[5..]);
+    let count = cur.u16()? as usize;
+    let mut out = Vec::with_capacity(count.min(256));
+    for _ in 0..count {
+        let Ok(k) = cur.cstr() else { break };
+        let Ok(v) = cur.cstr() else { break };
+        out.push((k, v));
+    }
+    Ok(out)
+}

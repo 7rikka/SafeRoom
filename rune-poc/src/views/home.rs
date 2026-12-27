@@ -503,17 +503,13 @@ fn steam_card(s: &App, k: &Kit) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .label("管理已订阅的 L4D2 MOD")
                 .on_press(|s: &mut App, _tx: &mut Tx| {
-                    let key_ok = s
-                        .settings
-                        .steam_api_key
-                        .as_deref()
-                        .map(|k| !k.trim().is_empty())
-                        .unwrap_or(false);
-                    if key_ok {
-                        s.toast_info("订阅管理需要连接 Steam Web API，当前版本暂未接入");
-                    } else {
+                    let ready = s.settings.request_mode.as_deref() == Some("own_key")
+                        && s.settings.steam_api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+                    if !ready {
                         s.toast_info("订阅列表、订阅与取消订阅只能通过 Steam Web API 操作：请在「设置 → 访问模式」填入 Steam Web API Key");
+                        return;
                     }
+                    s.open_subs_dialog();
                 })
                 .child(icon(&WORKSHOP, 12.0).color(manage_fg))
                 .child(
