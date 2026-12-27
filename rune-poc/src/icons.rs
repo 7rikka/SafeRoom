@@ -2,8 +2,8 @@ use rune::Icon;
 
 pub static SEARCH: Icon = Icon {
     name: "sr-search",
-    view: 16.0,
-    body: r#"<circle cx="7" cy="7" r="3.75" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10 10L13 13" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></g>"#,
 };
 
 /// 应用标记（对应原版 `BrandMark.vue`：深色圆角底 + 包裹箱 + 血红勾）。

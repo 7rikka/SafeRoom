@@ -9,9 +9,9 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
-    ARROW_DOWN, ARROW_UP, AUTHOR, CHECK, CHEVRON_RIGHT, CLOCK, CONFLICT, FILTER, FOLDER, GALLERY,
-    GRID, INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, PLUS, REFRESH, SEARCH, SHIELD, SWAP,
-    TRASH, UPDATE, VERIFY, X,
+    ARROW_DOWN, ARROW_UP, AUTHOR, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, CONFLICT, FILTER,
+    FOLDER, GALLERY, GRID, INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, PLUS, REFRESH,
+    SEARCH, SHIELD, SWAP, TRASH, UPDATE, X,
 };
 use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
@@ -757,12 +757,15 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .px(12.0)
         .pt(10.0)
         .pb(11.0)
-        .child(
-            TextInput::new(&s.query)
+        .child({
+            let mut search = TextInput::new(&s.query)
                 .placeholder("搜索名称 / 作者 / 标签…")
                 .leading_icon(&SEARCH)
-                .width(Some(257.0))
-                .clear_button()
+                .width(Some(257.0));
+            if !s.query.text.is_empty() {
+                search = search.clear_button();
+            }
+            search
                 .on_edit(|s: &mut App| &mut s.query)
                 .on_change(|s: &mut App, _| s.recompute())
                 .on_action(|s: &mut App, _| {
@@ -770,8 +773,8 @@ fn toolbar(s: &App, k: &Kit) -> El {
                     s.recompute();
                 })
                 .build(k)
-                .key("search"),
-        )
+                .key("search")
+        })
         .child(filter_seg(s, k))
         .child(tag_button(k, s))
         .child(
@@ -825,7 +828,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                         .font(TextStyle::new(14.0, 400.0))
                         .color(text2_c()),
                 )
-                .child(icon(&ARROW_DOWN, 12.0).color(text2_c())),
+                .child(icon(&CHEVRON_DOWN, 14.0).color(text2_c())),
         )
         .child(prio_tool_button(
             k,
@@ -846,7 +849,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
         .child(tool_button(k, "检查更新", &UPDATE, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
             s.start_update_check();
         }))
-        .child(tool_button(k, "校验", &VERIFY, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
+        .child(tool_button(k, "校验", &CHECK, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
             s.start_audit(crate::audit::JobKind::Verify);
         }))
         .child(tool_button(k, "质检", &SHIELD, selected > 0, false, false, |s: &mut App, _tx: &mut Tx| {
