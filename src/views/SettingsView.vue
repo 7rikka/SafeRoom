@@ -4232,8 +4232,10 @@ async function onSyncToSteam() {
 }
 
 /*
- * 三列网格：左列放纵向分区导航，中列放单列卡片（水平真正居中），右列是等宽留白。
- * 左右等宽让中列卡片在页面正中，而不是被左侧导航推得偏右。
+ * 三列网格：两侧弹性等宽，中列卡片上限 760px 且始终水平居中。
+ * 与 Rune 的 760px 卡片宽度对齐：最小窗口（1100px）下两侧各收到 124px，
+ * 中列照样能撑满 760px；窗口放宽到 1200px 时两侧回到 174px，接近原来的 168px。
+ * 两侧等宽让中列卡片在页面正中，而不是被左侧导航推得偏右。
  */
 /* 标题与首页 / 下载页一致：贴着窗口左边距，不进居中容器 */
 .head {
@@ -4243,7 +4245,7 @@ async function onSyncToSteam() {
 
 .view-inner {
   display: grid;
-  grid-template-columns: 168px minmax(0, 760px) 168px;
+  grid-template-columns: minmax(124px, 1fr) minmax(0, 760px) minmax(124px, 1fr);
   column-gap: 20px;
   align-items: start;
   padding: 0 26px 30px;
