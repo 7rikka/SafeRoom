@@ -1,6 +1,6 @@
 //! 系统托盘图标与右键菜单（对应主线 `src-tauri/src/tray.rs` + `src/TrayMenu.vue`）。
 //!
-//! 左键点图标叫回主窗口，右键弹出四项菜单：显示窗口 / 打开游戏 / 打开 MOD 库 / 退出，
+//! 左键点图标叫回主窗口，右键弹出五项菜单：显示窗口 / 打开游戏 / 打开 MOD 库 / 重启程序 / 退出，
 //! 与主线完全一致。Rune 的 `rune::Tray` 在 Windows 上跑独立线程，窗口收进托盘后仍能
 //! 响应点击，因此不需要自己写 `Shell_NotifyIcon`。
 //!
@@ -64,6 +64,7 @@ pub fn menu_items() -> Vec<TrayItem> {
         TrayItem::action("show", "显示窗口"),
         TrayItem::action("game", "打开游戏"),
         TrayItem::action("library", "打开 MOD 库"),
+        TrayItem::action("restart", "重启程序"),
         TrayItem::Separator,
         TrayItem::action("quit", "退出"),
     ]

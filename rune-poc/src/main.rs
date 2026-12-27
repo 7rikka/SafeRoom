@@ -5450,6 +5450,13 @@ impl App {
                 tray::reveal();
                 self.nav = 1;
             }
+            "restart" => {
+                // 与主线托盘「重启程序」一致：不碰下载队列，新进程启动后自动恢复未完成任务。
+                // Rune 的 tx.relaunch() 会等本进程放开单实例锁后再拉起，避免二次启动被转发掉。
+                debug_console::info("tray", "托盘菜单：重启程序");
+                self.flush_window_state();
+                tx.relaunch();
+            }
             "quit" => self.request_quit(tx),
             _ => {}
         }
@@ -5506,6 +5513,7 @@ impl App {
                         .visible(false)
                         .borderless(true)
                         .resizable(false)
+                        .min_size((0.0, 0.0))
                         .always_on_top(true),
                 )
                 .open_inactive()

@@ -181,7 +181,7 @@ fn visible_on_some_monitor(_x: i32, _y: i32) -> bool {
 pub fn tray_menu_position(px: i32, py: i32) -> (i32, i32) {
     // 与主线 tray.rs 的 CARD_W / CARD_H 一致（逻辑点）
     const MENU_W: f32 = 156.0;
-    const MENU_H: f32 = 159.0;
+    const MENU_H: f32 = 194.0;
     let scale = system_scale();
     let w = (MENU_W * scale as f32).round() as i32;
     let h = (MENU_H * scale as f32).round() as i32;
