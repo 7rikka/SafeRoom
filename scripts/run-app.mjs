@@ -137,7 +137,13 @@ function cdpConfigPath() {
   const windows = (conf.app?.windows ?? []).map((w) => {
     const args = w.additionalBrowserArgs ?? "";
     if (w.label !== "main" || args.includes("remote-debugging-port")) return w;
-    return { ...w, additionalBrowserArgs: `${args} --remote-debugging-port=${cdpPort}`.trim() };
+    // 仅调试构建：启动时不抢前台焦点，免得重建/自检把用户正在操作的窗口顶掉；
+    // 正式构建（不带 --cdp）仍沿用 tauri.conf.json 的默认聚焦行为。
+    return {
+      ...w,
+      focus: false,
+      additionalBrowserArgs: `${args} --remote-debugging-port=${cdpPort}`.trim(),
+    };
   });
   const out = join(tmpdir(), `saferoom-cdp-${cdpPort}.json`);
   writeFileSync(out, JSON.stringify({ app: { windows } }, null, 2), "utf8");
