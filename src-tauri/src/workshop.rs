@@ -5480,6 +5480,15 @@ fn game_cache_dir(id: &str) -> Option<PathBuf> {
     None
 }
 
+/// 给临时文件、封面、meta.json 预留的余量，随本次下载量浮动（4~64 MB）。
+///
+/// 以前固定留 256 MB：目标盘只剩 97 MB 时，哪怕这次只要下 150 KB 也会被
+/// 误判成「空间不足」，明明放得下却下不了。现在按 5% 浮动，大文件仍留足缓冲，
+/// 小文件只留 4 MB 底噪；真写不下时写盘会报 ENOSPC，自动暂停兜底。
+fn space_reserve(remaining: u64) -> u64 {
+    (remaining / 20).clamp(4 * 1024 * 1024, 64 * 1024 * 1024)
+}
+
 /// 开跑前看一眼目标盘：这次还要写多少、盘上还剩多少。
 ///
 /// 查不到（非 Windows / 目录异常）就直接放行——这只是个提前提示，不能变成新的
@@ -5490,8 +5499,7 @@ fn ensure_disk_space(part: &Path, total: u64) -> AppResult<()> {
     };
     let already = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let remaining = total.saturating_sub(already);
-    // 留 256 MB 余量：临时文件、封面、meta.json 都要落在这块盘上
-    let need = remaining.saturating_add(256 * 1024 * 1024);
+    let need = remaining.saturating_add(space_reserve(remaining));
     if free < need {
         return Err(AppError::other(format!(
             "磁盘空间不足：这次还要下载 {}，目标盘只剩 {}。先清理一些空间（或把库换到别的盘）再试。",
@@ -7655,6 +7663,21 @@ mod tests {
         assert!(page_cooling_down());
         page_reset_for_test();
         assert!(!page_cooling_down(), "清了就该能继续抓");
+    }
+
+    #[test]
+    fn disk_space_reserve_does_not_block_small_downloads() {
+        const MB: u64 = 1024 * 1024;
+        // 150.7 KB 的文件在只剩 97.3 MB 的盘上必须放行（以前固定留 256 MB 会误拦）
+        let small = 150 * 1024;
+        assert_eq!(super::space_reserve(small), 4 * MB);
+        assert!(small + super::space_reserve(small) < 97 * MB);
+        // 100 MB 级的文件在同样 97 MB 剩余空间里仍应被拦住
+        let big = 100 * MB;
+        assert_eq!(super::space_reserve(big), 5 * MB);
+        assert!(big + super::space_reserve(big) > 97 * MB);
+        // 大文件预留封顶 64 MB，不会无限膨胀
+        assert_eq!(super::space_reserve(4 * 1024 * MB), 64 * MB);
     }
 
     #[test]

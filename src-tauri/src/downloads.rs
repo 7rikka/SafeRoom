@@ -630,6 +630,10 @@ impl DownloadManager {
             }
             tasks.push(task.clone());
         }
+        // 磁盘写满会自动暂停整队（queue_paused=true）。用户随后又把新任务加入队列，
+        // 就是明确要它开跑：必须解除队列级暂停，否则调度线程一直不取牌，新任务
+        // 会卡在「排队中 0%」不动（之前被暂停的旧任务仍保持 paused，不受影响）。
+        self.queue_paused.store(false, Ordering::Relaxed);
         // 新任务落位后写一次：下次启动还能看到这条（已完成的历史尤其重要）
         self.persist();
         EnqueueResult {
@@ -3033,6 +3037,22 @@ mod tests {
         // 已结束（取消/失败/完成）的不挡路，重新下载要能建新任务
         assert!(manager.cancel(&first.task.key));
         assert!(manager.push(DownloadTask::new("123", "lib", "演示库")).created);
+    }
+
+    /// 磁盘空间不足自动暂停整队后，新入队一条必须放行队列，否则它会卡「排队中」不动；
+    /// 之前已经暂停的旧任务仍保持 paused，不会偷偷跟着开跑。
+    #[test]
+    fn enqueue_after_disk_full_unpauses_queue() {
+        let manager = DownloadManager::default();
+        let old = manager.push(DownloadTask::new("111", "lib", "演示库")).task;
+        assert_eq!(manager.pause_all(), 1);
+        assert!(manager.queue_paused());
+        assert_eq!(status_of(&manager, &old.key), "paused");
+
+        let fresh = manager.push(DownloadTask::new("222", "lib", "演示库")).task;
+        assert!(!manager.queue_paused());
+        assert_eq!(status_of(&manager, &fresh.key), "queued");
+        assert_eq!(status_of(&manager, &old.key), "paused");
     }
 
     fn status_of(manager: &DownloadManager, key: &str) -> String {
