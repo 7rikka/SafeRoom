@@ -5411,9 +5411,12 @@ fn sec_files(s: &App, k: &Kit) -> El {
         .px(14.0)
         .center_y()
         .gap(7.0)
-        .radius(8.0)
-        .border(1.0, danger_line())
-        .fill(danger_soft())
+        .radius(11.0) // 主线 --radius-sm: 11px
+        // 主线雾璃皮肤里 [data-skin="wuli"] #app .btn 的特异性压过 .reset-btn 的
+        // --danger-soft / --danger-line，实际是中性玻璃底 + 极浅灰边 + 危险色文字；
+        // Rune 没有 CSS 特异性这一层，直接取对应的 glass_btn / glass_line。
+        .border(1.0, crate::theme::tok::glass_line())
+        .fill(crate::theme::tok::glass_btn())
         // 主线 hover 是实心 --danger + 白字；这里没有 hover 改字色的通道，
         // 用一层略深的危险色面代替（红底红字会糊掉）
         .hover_fill(crate::theme::tok::danger().alpha(0.18))
