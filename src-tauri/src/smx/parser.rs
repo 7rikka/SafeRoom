@@ -2028,7 +2028,10 @@ pub(crate) fn finish(image: &SmxImage, mut analysis: SmxAnalysis) -> SmxAnalysis
     // 使「完整 SP」视图与导出的 .sp 具备可用的 SourcePawn 文件头。
     let mut full = String::new();
     full.push_str("#pragma semicolon 1\n");
-    full.push_str("#pragma newdecls required\n");
+    // 反编译器会还原 `public Extension:__ext_xxx = {...}` 等旧式声明，
+    // 若强行要求 newdecls required 会与自身输出冲突（E147）。optional 同时
+    // 允许新旧两种声明，是唯一能容纳还原结果的设置。
+    full.push_str("#pragma newdecls optional\n");
     let incs = includes::infer_includes(&analysis.natives);
     for inc in &incs {
         if inc == "adminmenu" {

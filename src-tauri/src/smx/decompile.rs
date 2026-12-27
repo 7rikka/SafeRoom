@@ -2382,10 +2382,18 @@ pub fn decompile(image: &SmxImage, dis: &DisasmResult) -> DecompileResult {
         } else {
             decompile_method(slice, mi, image, &mut notes)
         };
+        // `__ext_*_SetNTVOptional` / `__pl_*_SetNTVOptional` 是 spcomp 为
+        // 每个#include 的扩展自动生成的引导函数，不属于插件源码；它们内部调用
+        // `MarkNativeAsOptional(<裸 native 编号>)`，既与标准头文件重复定义，
+        // 又不是合法 SourcePawn 实参。导出完整 .sp 时略过，单函数视图保留。
+        let is_extension_bootstrap = (m.name.starts_with("__ext_") || m.name.starts_with("__pl_"))
+            && m.name.ends_with("_SetNTVOptional");
         res.by_method.insert(m.start, code.clone());
         res.notes_by_method.insert(m.start, notes);
-        res.full.push_str(&code);
-        res.full.push('\n');
+        if !is_extension_bootstrap {
+            res.full.push_str(&code);
+            res.full.push('\n');
+        }
     }
     res
 }
