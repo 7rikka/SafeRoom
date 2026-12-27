@@ -14,8 +14,8 @@ use rune_kit::Kit;
 
 use crate::data::{self, format_relative};
 use crate::icons::{
-    CHECK, CROSSHAIR, DOWNLOAD, EXTERNAL, FOLDER, GRID, LAYERS, PENCIL, PLUS, REFRESH, SLIDERS,
-    STEAMID, UPDATE, WORKSHOP,
+    CHECK, CROSSHAIR, DOWNLOAD, EXTERNAL, FOLDER, GRID, LAYERS, PENCIL, PLUS, REFRESH, SERVERS,
+    SLIDERS, STEAMID, UPDATE, WORKSHOP, X,
 };
 use crate::theme::{accent_grad, button, button_ic, cur as tokcur, fmt_size, icon_button, BtnKind};
 use crate::App;
@@ -546,6 +546,7 @@ fn steam_card(s: &App, k: &Kit) -> El {
                     .label("刷新 Steam 状态")
                     .on_press(|s: &mut App, _tx: &mut Tx| {
                         s.steam = data::steam_status();
+                        s.start_steam_friends_load();
                         s.toast_info("已刷新 Steam 状态");
                     })
                     .child(icon(&REFRESH, 13.0).color(c.text_faint)),
@@ -662,18 +663,119 @@ fn steam_card(s: &App, k: &Kit) -> El {
                             .radius(6.0)
                             .fill(t.fill)
                             .child(
-                                text("0")
+                                text(s.steam_friends.len().to_string())
                                     .font(TextStyle::new(10.5, 600.0).lh(13.77).features("'tnum' 1"))
                                     .color(c.text_faint),
                             ),
                     ),
-            )
-            .child(
+            );
+        if s.steam_friends_error.is_some() && s.steam_friends.is_empty() {
+            body = body.child(
+                text(s.steam_friends_error.clone().unwrap_or_default())
+                    .font(TextStyle::new(11.5, 400.0).lh(17.25))
+                    .color(c.text_faint)
+                    .wrap(),
+            );
+        } else if s.steam_friends.is_empty() {
+            body = body.child(
                 text("暂无好友在玩 L4D2。")
                     .font(TextStyle::new(11.5, 400.0).lh(17.25))
                     .color(c.text_faint)
                     .wrap(),
             );
+        } else {
+            for f in &s.steam_friends {
+                let initial = f
+                    .name
+                    .chars()
+                    .find(|ch| !ch.is_whitespace())
+                    .map(|ch| ch.to_uppercase().collect::<String>())
+                    .unwrap_or_else(|| "?".to_owned());
+                let fav: El = match f.avatar.as_deref().and_then(|bytes| {
+                    s.store
+                        .lock()
+                        .ok()
+                        .and_then(|mut store| store.thumb_bytes(&f.steamid, Some(bytes), 32.0))
+                }) {
+                    Some(im) => el()
+                        .size(26.0, 26.0)
+                        .clip_rounded(7.0)
+                        .fill(t.fill)
+                        .pixels_fit(im.pixels(), SurfaceFit::Fill),
+                    None => el()
+                        .size(26.0, 26.0)
+                        .clip_rounded(7.0)
+                        .fill(t.fill)
+                        .border(1.0, c.border_base)
+                        .center()
+                        .child(text(initial).font(TextStyle::new(11.0, 600.0)).color(c.text_muted)),
+                };
+                let tag = s.friend_servers.tag(f.server_ip.as_deref());
+                let full = f
+                    .server_ip
+                    .as_deref()
+                    .and_then(|ip| s.friend_servers.detail(ip))
+                    .is_some_and(|(info, _)| info.max_players > 0 && info.players >= info.max_players);
+                let has_detail = f
+                    .server_ip
+                    .as_deref()
+                    .and_then(|ip| s.friend_servers.detail(ip))
+                    .is_some();
+                let (tag_fg, tag_bg) = if !has_detail {
+                    (c.text_faint, c.layer_01)
+                } else if full {
+                    (crate::theme::tok::warn_text(), crate::theme::tok::warn_soft())
+                } else {
+                    (crate::theme::tok::ok_text(), crate::theme::tok::ok_soft())
+                };
+                let sid = f.steamid.clone();
+                let addr = f.server_ip.clone();
+                body = body.child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(10.0)
+                        .fill(t.fill)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            if s.friend_pop_id.as_deref() == Some(sid.as_str()) {
+                                s.friend_pop_id = None;
+                            } else {
+                                s.friend_pop_id = Some(sid.clone());
+                                if let Some(ip) = addr.as_deref() {
+                                    s.friend_servers.request(ip, false);
+                                }
+                            }
+                        })
+                        .on_layout_tx(|s: &mut App, r: [f32; 4], _tx: &mut Tx| {
+                            s.friend_pop_rect = r;
+                        })
+                        .child(fav)
+                        .child(
+                            text(f.name.clone())
+                                .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                                .color(c.text_base)
+                                .truncate(),
+                        )
+                        .child(row().w(0.0).grow(1.0).min_w(0.0))
+                        .child(
+                            row()
+                                .px(6.0)
+                                .py(1.0)
+                                .radius(6.0)
+                                .fill(tag_bg)
+                                .child(
+                                    text(tag)
+                                        .font(TextStyle::new(10.5, 600.0).lh(13.77))
+                                        .color(tag_fg),
+                                ),
+                        ),
+                );
+            }
+        }
     }
 
     col()
@@ -1071,4 +1173,211 @@ pub fn home_view(s: &App, k: &Kit) -> El {
         .child(top_row(s, k))
         .child(libs_block(s, k))
         .child(quick_block(k))
+}
+
+/// 好友所在服务器悬浮窗（对齐主线 `SteamPanel.vue` 的 `.sp-pop`）：
+/// 贴在好友行左侧，显示服务器名称 / 地图 / 人数 / 延迟 / VAC / 模式与难度。
+pub fn friend_server_popover(s: &App, k: &Kit) -> Option<El> {
+    let id = s.friend_pop_id.as_deref()?;
+    let f = s.steam_friends.iter().find(|f| f.steamid == id)?;
+    let c = &k.c;
+    const W: f32 = 288.0;
+    let addr = f.server_ip.as_deref();
+    // 按内容估算高度（主线是渲染后量 offsetHeight 再居中）
+    let h = match addr {
+        None => 72.0,
+        Some(a) if s.friend_servers.detail(a).is_some() => 150.0,
+        Some(a) if s.friend_servers.error(a).is_some() => 115.0,
+        Some(_) => 100.0,
+    };
+    let r = s.friend_pop_rect;
+    let mut x = r[0] - W - 10.0;
+    let below = x < 8.0;
+    if below {
+        x = (r[0] + r[2] - W)
+            .max(8.0)
+            .min((s.win_w - W - 8.0).max(8.0));
+    }
+    let mut y = if below {
+        r[1] + r[3] + 6.0
+    } else {
+        r[1] + r[3] / 2.0 - h / 2.0
+    };
+    y = y.max(8.0).min((s.win_h - h - 8.0).max(8.0));
+
+    let head = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            row()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .child(icon(&SERVERS, 13.0).color(c.text_muted))
+                .child(
+                    text(format!("{} 所在服务器", f.name))
+                        .font(TextStyle::new(11.5, 600.0).lh(15.77))
+                        .color(c.text_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .cursor(rune::Cursor::Pointer)
+                .hover_fill(crate::theme::tok::hover())
+                .on_press(|s: &mut App, _tx: &mut Tx| s.friend_pop_id = None)
+                .child(icon(&X, 13.0).color(c.text_faint)),
+        );
+
+    let mut body = col().w_full().gap(8.0);
+    if let Some(addr) = addr {
+        let a = addr.to_owned();
+        body = body.child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(a.clone())
+                        .font(TextStyle::new(11.0, 400.0).mono().lh(15.0))
+                        .color(c.text_faint)
+                        .truncate(),
+                )
+                .child(
+                    text("重新查询".to_owned())
+                        .font(TextStyle::new(10.5, 500.0).lh(14.0))
+                        .color(crate::theme::tok::accent_text())
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut App, _tx: &mut Tx| {
+                            s.friend_servers.request(&a, true);
+                        }),
+                ),
+        );
+        if let Some((info, rules)) = s.friend_servers.detail(addr) {
+            let name = info.name.clone();
+            let map = info.map.clone();
+            let players = info.players;
+            let max_players = info.max_players;
+            let ping = info.ping_ms;
+            let vac = info.vac;
+            let mode = crate::friend_servers::FriendServers::rule(rules, "mp_gamemode")
+                .map(str::to_owned);
+            let diff = crate::friend_servers::FriendServers::rule(rules, "z_difficulty")
+                .map(str::to_owned);
+            let mut detail = col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(name)
+                        .font(TextStyle::new(12.5, 600.0).lh(17.25))
+                        .color(c.text_base)
+                        .truncate(),
+                );
+            let cell = |label: &str, value: String| -> El {
+                row()
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .child(
+                        text(label.to_owned())
+                            .font(TextStyle::new(10.0, 400.0).lh(15.0))
+                            .color(c.text_faint),
+                    )
+                    .child(
+                        text(value)
+                            .font(TextStyle::new(11.5, 500.0).lh(15.0))
+                            .color(c.text_muted)
+                            .truncate(),
+                    )
+            };
+            detail = detail.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(cell("地图", map))
+                            .child(cell("人数", format!("{players}/{max_players}"))),
+                    )
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(cell("延迟", format!("{ping} ms")))
+                            .child(cell("VAC", if vac { "开启" } else { "关闭" }.to_owned())),
+                    ),
+            );
+            if mode.is_some() || diff.is_some() {
+                let mut rr = row().w_full().gap(10.0);
+                if let Some(m) = mode {
+                    rr = rr.child(
+                        text(format!("模式 {m}"))
+                            .font(TextStyle::new(10.5, 400.0).lh(14.5))
+                            .color(c.text_faint),
+                    );
+                }
+                if let Some(d) = diff {
+                    rr = rr.child(
+                        text(format!("难度 {d}"))
+                            .font(TextStyle::new(10.5, 400.0).lh(14.5))
+                            .color(c.text_faint),
+                    );
+                }
+                detail = detail.child(rr);
+            }
+            body = body.child(detail);
+        } else if let Some(err) = s.friend_servers.error(addr) {
+            body = body.child(
+                text(err.to_owned())
+                    .font(TextStyle::new(11.0, 400.0).lh(16.5))
+                    .color(crate::theme::tok::danger_text())
+                    .wrap(),
+            );
+        } else {
+            body = body.child(
+                text("正在查询服务器信息…".to_owned())
+                    .font(TextStyle::new(11.5, 400.0).lh(17.25))
+                    .color(c.text_faint),
+            );
+        }
+    } else {
+        body = body.child(
+            text("好友未公开所在服务器地址".to_owned())
+                .font(TextStyle::new(11.5, 400.0).lh(17.25))
+                .color(c.text_faint),
+        );
+    }
+
+    Some(
+        col()
+            .key("friend-server-pop")
+            .w(W)
+            .gap(8.0)
+            .px(12.0)
+            .py(11.0)
+            .radius(12.0)
+            .fill(crate::theme::tok::panel())
+            .border(1.0, crate::theme::tok::border_strong())
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 12.0,
+                blur: 34.0,
+                spread: 0.0,
+                color: crate::theme::tok::shadow().alpha(0.22),
+                inset: false,
+            })
+            .pin(Some(x), Some(y), None, None)
+            .modal::<App>(true, |s: &mut App| s.friend_pop_id = None)
+            .child(head)
+            .child(body),
+    )
 }

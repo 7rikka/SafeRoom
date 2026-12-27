@@ -57,7 +57,15 @@ pub fn agent(settings: &SettingsFile) -> ureq::Agent {
     // Steam 浏览加速开启时，所有本程序的请求先过本机回环代理，由其按白名单转发；
     // 否则按全局 HTTP 代理设置走。
     let accel = if settings.steam_accel == Some(true) {
-        crate::accel::proxy_url()
+        // 加速代理还没起来（或独立调用）时退回用户已配的本机代理，避免 Steam 接口直连超时
+        crate::accel::proxy_url().or_else(|| {
+            settings
+                .proxy
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+        })
     } else {
         None
     };

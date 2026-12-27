@@ -31,11 +31,14 @@ mod dlq;
 mod meta;
 mod migrate;
 mod netstat;
+mod steam_friends;
+mod steam_local;
 mod steamcfg;
 mod tags;
 mod vanilla;
 mod data;
 mod favorites;
+mod friend_servers;
 mod game;
 mod groups;
 mod icons;
@@ -463,6 +466,15 @@ struct App {
     /// 新建库弹窗：(库名称, 目录路径, 错误提示)
     dlg_new_lib: Option<(rune::TextEdit, rune::TextEdit, Option<String>)>,
     steam: data::SteamStatus,
+    /// 正在玩 L4D2 的好友（首页 Steam 卡片下半截，后台拉取）
+    steam_friends: Vec<steam_friends::PlayingFriend>,
+    steam_friends_error: Option<String>,
+    steam_friends_slot: Arc<Mutex<Option<steam_friends::FriendsResult>>>,
+    /// 好友所在服务器的 A2S 查询缓存与悬浮窗锚点（对齐主线 SteamPanel）
+    friend_servers: friend_servers::FriendServers,
+    friend_pop_id: Option<String>,
+    friend_pop_rect: [f32; 4],
+    friends_poll_at: Instant,
     perf: PerfView,
     /// 鼠标是否停在性能读数条 / 详情卡片上
     perf_hover: bool,
@@ -2497,6 +2509,44 @@ impl App {
                 *g = Some((id, subscribe, res));
             }
         });
+    }
+
+    /// 后台拉取正在玩 L4D2 的好友（避免 Web API / steamclient64.dll 阻塞 UI 帧）。
+    fn start_steam_friends_load(&mut self) {
+        self.friends_poll_at = Instant::now();
+        let cfg = self.settings.clone();
+        let slot = self.steam_friends_slot.clone();
+        if let Ok(mut g) = slot.lock() {
+            *g = None;
+        }
+        std::thread::spawn(move || {
+            let res = steam_friends::fetch(&cfg);
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(res);
+            }
+        });
+    }
+
+    /// `poll` 回收好友动态的后台结果。
+    fn sync_steam_friends(&mut self) -> bool {
+        let res = self
+            .steam_friends_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(res) = res {
+            self.friend_servers.queue_friends(&res.friends);
+            // 好友下线就收掉悬浮窗，别留指向不存在行的浮层
+            if let Some(id) = self.friend_pop_id.as_deref() {
+                if !res.friends.iter().any(|f| f.steamid == id) {
+                    self.friend_pop_id = None;
+                }
+            }
+            self.steam_friends = res.friends;
+            self.steam_friends_error = res.error;
+            return true;
+        }
+        false
     }
 
     /// `poll` 回收订阅列表与订阅操作的后台结果。
@@ -7392,6 +7442,13 @@ fn init() -> App {
         dlg_rename: None,
         dlg_new_lib: None,
         steam: data::steam_status(),
+        steam_friends: Vec::new(),
+        steam_friends_error: None,
+        steam_friends_slot: Arc::new(Mutex::new(None)),
+        friend_servers: friend_servers::FriendServers::default(),
+        friend_pop_id: None,
+        friend_pop_rect: [0.0; 4],
+        friends_poll_at: Instant::now(),
         perf: PerfView::default(),
         perf_hover: false,
         perf_hide_at: None,
@@ -7708,6 +7765,8 @@ fn init() -> App {
         debug_shortcut_at: None,
     };
     app.favorites_count = app.favorites.len();
+    // 首页 Steam 卡片：启动即后台拉取好友动态，之后每分钟刷新一次（对齐主线 SteamPanel）
+    app.start_steam_friends_load();
     // 启动落点落在工具箱子页签时：进页签并触发该页签的首次加载
     if std::env::var("SR_TOOL_TAB").is_err() {
         if let Some((_, Some(tab))) = start_target {
@@ -8029,7 +8088,11 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     let mut dirty = false;
     if now >= s.accel_stat_at {
         s.accel_stat_at = now + Duration::from_millis(500);
-        let upstream = if s.settings.proxy_mode.as_deref() == Some("none") {
+        // Rune 的加速代理只是白名单转发，没有主线那套优选 IP 出口；
+        // 开启加速时把用户已配的本机代理作为上游，否则 Steam Web API 直连会超时。
+        let upstream = if s.settings.steam_accel == Some(true) {
+            s.settings.proxy.clone()
+        } else if s.settings.proxy_mode.as_deref() == Some("none") {
             None
         } else {
             s.settings.proxy.clone()
@@ -8085,6 +8148,15 @@ fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     }
     if s.deeplink_collection_slot.lock().ok().is_some_and(|g| g.is_some()) {
         s.finish_deeplink_collection();
+        dirty = true;
+    }
+    if s.friends_poll_at.elapsed() >= Duration::from_secs(60) {
+        s.start_steam_friends_load();
+    }
+    if s.sync_steam_friends() {
+        dirty = true;
+    }
+    if s.friend_servers.sync() {
         dirty = true;
     }
     if s.sync_subs() {
@@ -9092,7 +9164,7 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
                         .center_y()
                         .gap(7.0)
                         .child(
-                            text("安全屋")
+                            text("安全屋Rune")
                                 .font(TextStyle::new(13.5, 600.0).tracking(1.2).lh(13.5))
                                 .color(c.text_base),
                         )
@@ -9321,6 +9393,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     if let Some(tp) = views::library::tag_popover(s, k) {
         root = root.child(tp);
     }
+    if let Some(fp) = views::home::friend_server_popover(s, k) {
+        root = root.child(fp);
+    }
     if let Some(dd) = views::detail::detail_drawer(s, k) {
         root = root.child(dd);
     }
@@ -9446,7 +9521,7 @@ fn main() {
         ),
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("SafeRoom · Rune PoC", (1320.0, 860.0), init, view)
+        ..AppSpec::new("安全屋Rune", (1320.0, 860.0), init, view)
     };
     let app = rune::App::new(spec)
         // 主线 WebView2(Chromium) 在 Windows 上用 DirectWrite 灰度光栅化；

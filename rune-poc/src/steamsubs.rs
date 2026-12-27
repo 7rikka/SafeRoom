@@ -43,18 +43,21 @@ pub struct SubscriptionsPayload {
 }
 
 fn require_key(settings: &SettingsFile) -> Result<String, String> {
-    if settings.request_mode.as_deref() != Some("own_key") {
+    // 与主线 Settings::is_own_key() / steam_api_key() 同口径：
+    // 自带 Key 模式 + 32 位十六进制 Key 才算就绪；匿名模式一律报错，不静默退回匿名接口。
+    let own_key = match settings.request_mode.as_deref() {
+        Some("anonymous") => false,
+        Some("own_key") => true,
+        _ => true,
+    };
+    if !own_key {
         return Err(NEED_KEY.to_owned());
     }
-    let key = settings
-        .steam_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    key.map(str::to_owned).ok_or_else(|| NEED_KEY.to_owned())
+    crate::steam_friends::steam_api_key(settings).ok_or_else(|| NEED_KEY.to_owned())
 }
 
 fn current_steamid() -> Result<String, String> {
+    // 与主线 steam_config::registry_active_user() 同口径（已改为直读 Win32 注册表，不 spawn reg.exe）
     let account = steamcfg::registry_active_user()
         .and_then(|raw| raw.trim().parse::<u32>().ok())
         .filter(|id| *id != 0)
@@ -236,5 +239,24 @@ mod tests {
         assert_eq!(items[0].id, "3482847628");
         assert_eq!(items[0].file_size, 24_501_388);
         assert_eq!(items[0].subscriptions, 82_368);
+    }
+}
+
+#[cfg(test)]
+mod diag_tests {
+    #[test]
+    #[ignore = "需要本机 Steam 已登录并配置了 Web API Key"]
+    fn real_subscriptions() {
+        let path = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default())
+            .join("com.saferoom.app")
+            .join("settings.json");
+        let cfg: super::SettingsFile =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        eprintln!("request_mode={:?} key_len={}", cfg.request_mode, cfg.steam_api_key.as_deref().map_or(0, str::len));
+        eprintln!("steamid={:?}", super::current_steamid());
+        match super::subscriptions(&cfg) {
+            Ok(p) => eprintln!("items={}", p.items.len()),
+            Err(e) => eprintln!("ERR={e}"),
+        }
     }
 }

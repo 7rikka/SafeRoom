@@ -33,30 +33,80 @@ fn split_bom(bytes: &[u8]) -> (&[u8], &[u8]) {
 
 #[cfg(windows)]
 fn reg_query_value(key: &str, value: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("reg.exe")
-        .args(["query", key, "/v", value])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+    // 直接走 Win32 注册表 API，不 spawn reg.exe：
+    // reg.exe 会被本机安全策略拦截，一旦拦了就既读不到 Steam 账号（订阅列表空）
+    // 又会在启动时触发黑名单告警。与 data.rs::steam_win 保持同一套读法。
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            key: *mut c_void,
+            sub: *const u16,
+            options: u32,
+            access: u32,
+            out: *mut *mut c_void,
+        ) -> i32;
+        fn RegQueryValueExW(
+            key: *mut c_void,
+            name: *const u16,
+            reserved: *mut u32,
+            ty: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(key: *mut c_void) -> i32;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let t = line.trim();
-        if t.to_ascii_lowercase().starts_with(&value.to_ascii_lowercase()) {
-            for ty in ["REG_SZ", "REG_EXPAND_SZ", "REG_DWORD"] {
-                if let Some(pos) = line.find(ty) {
-                    let v = line[pos + ty.len()..].trim();
-                    if !v.is_empty() {
-                        return Some(v.to_owned());
-                    }
-                }
+    const HKCU: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const HKLM: *mut c_void = 0x8000_0002usize as *mut c_void;
+    const KEY_READ: u32 = 0x20019;
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let (root, sub) = if let Some(rest) = key.strip_prefix("HKCU\\") {
+        (HKCU, rest)
+    } else if let Some(rest) = key.strip_prefix("HKLM\\") {
+        (HKLM, rest)
+    } else {
+        return None;
+    };
+    let mut h: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        if RegOpenKeyExW(root, wide(sub).as_ptr(), 0, KEY_READ, &mut h) != 0 || h.is_null() {
+            return None;
+        }
+        let mut ty = 0u32;
+        let mut buf = [0u8; 1024];
+        let mut size = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            h,
+            wide(value).as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut size,
+        );
+        RegCloseKey(h);
+        if rc != 0 {
+            return None;
+        }
+        let used = (size as usize).min(buf.len());
+        match ty {
+            // REG_SZ / REG_EXPAND_SZ
+            1 | 2 => {
+                let n = (used / 2).min(511);
+                let units: Vec<u16> = buf[..n * 2]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let s = String::from_utf16_lossy(&units);
+                let s = s.trim_end_matches('\0');
+                (!s.is_empty()).then(|| s.to_owned())
             }
+            // REG_DWORD
+            4 if used >= 4 => Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]).to_string()),
+            _ => None,
         }
     }
-    None
 }
 
 #[cfg(not(windows))]
@@ -64,7 +114,7 @@ fn reg_query_value(_key: &str, _value: &str) -> Option<String> {
     None
 }
 
-fn steam_root() -> Option<PathBuf> {
+pub(crate) fn steam_root() -> Option<PathBuf> {
     let mut raw = reg_query_value(r"HKCU\Software\Valve\Steam", "SteamPath");
     if raw.is_none() {
         for key in [

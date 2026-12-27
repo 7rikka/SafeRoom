@@ -1012,34 +1012,9 @@ pub fn detect_game_dir() -> Option<GameLocation> {
 }
 
 #[cfg(windows)]
-fn steam_root() -> Option<PathBuf> {
-    // 用 reg.exe 读，省一个 winreg 依赖
-    for (key, value) in [
-        (r"HKCU\Software\Valve\Steam", "SteamPath"),
-        (r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
-        (r"HKLM\SOFTWARE\Valve\Steam", "InstallPath"),
-    ] {
-        let Ok(out) = std::process::Command::new("reg")
-            .args(["query", key, "/v", value])
-            .output()
-        else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            if let Some(pos) = line.find("REG_SZ") {
-                let raw = line[pos + "REG_SZ".len()..].trim();
-                if raw.is_empty() {
-                    continue;
-                }
-                let p = PathBuf::from(raw.replace('/', "\\"));
-                if p.is_dir() {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
+pub fn steam_root() -> Option<PathBuf> {
+    // 走 Win32 注册表 API（steamcfg），不 spawn reg.exe，避免安全策略拦截
+    crate::steamcfg::steam_root()
 }
 
 #[cfg(not(windows))]
@@ -1248,7 +1223,7 @@ mod steam_win {
     /// 与主线 `steam_config::steam_running()` 同语义：真的有 steam.exe 进程才算在跑。
     /// 注册表 `ActiveProcess\pid` / `ActiveUser` 在 Steam 退出后经常残留非零值，
     /// 只信它会把「上次登录的账号」当成当前账号显示出来。
-    fn steam_running() -> bool {
+    pub fn steam_running() -> bool {
         const TH32CS_SNAPPROCESS: u32 = 0x2;
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -1359,16 +1334,21 @@ mod steam_win {
         }
     }
 
-    pub fn read() -> super::SteamStatus {
-        let mut st = super::SteamStatus::default();
-        let Some(steam_key) = open(r"Software\Valve\Steam") else {
-            return st;
-        };
+    /// Steam 安装目录（HKCU\Software\Valve\Steam\SteamPath），给本机好友组件用。
+    pub fn steam_root() -> Option<std::path::PathBuf> {
+        let steam_key = open(r"Software\Valve\Steam")?;
         let path = query_sz(steam_key, "SteamPath");
         unsafe {
             RegCloseKey(steam_key);
         }
-        let Some(path) = path.filter(|p| !p.is_empty()) else {
+        let path = path.filter(|p| !p.is_empty())?;
+        let root = std::path::PathBuf::from(path.replace('/', "\\"));
+        root.is_dir().then_some(root)
+    }
+
+    pub fn read() -> super::SteamStatus {
+        let mut st = super::SteamStatus::default();
+        let Some(path) = steam_root() else {
             return st;
         };
         st.installed = true;
@@ -1423,9 +1403,7 @@ mod steam_win {
             }
             if let Some((id, name)) = best {
                 // 本机账号头像：Steam 把当前账号的头像缓存在 config\avatarcache\<steamid64>.png
-                let cache = std::path::Path::new(&path.replace('/', "\\"))
-                    .join("config")
-                    .join("avatarcache");
+                let cache = path.join("config").join("avatarcache");
                 for ext in ["png", "jpg"] {
                     if let Ok(bytes) = std::fs::read(cache.join(format!("{id}.{ext}"))) {
                         if !bytes.is_empty() {
@@ -1444,10 +1422,18 @@ mod steam_win {
 
 #[cfg(not(windows))]
 mod steam_win {
+    pub fn steam_running() -> bool {
+        false
+    }
+    pub fn steam_root() -> Option<std::path::PathBuf> {
+        None
+    }
     pub fn read() -> super::SteamStatus {
         super::SteamStatus::default()
     }
 }
+
+pub use steam_win::steam_running;
 
 pub fn steam_status() -> SteamStatus {
     steam_win::read()
