@@ -497,7 +497,11 @@
   border-top: none;
   border-radius: 0 0 18px 18px;
   background: var(--glass-panel-strong);
-  box-shadow: var(--shadow-card);
+  /* 列表卡一直铺到主内容区下沿，只剩 25px 留白；--shadow-card 的
+     0 18px 44px 紫色大投影会穿透这段留白，在窗口左下/右下积成两块紫斑。
+     换一档收窄的投影，让它在 25px 内自然衰减掉。 */
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent-deep) 9%, transparent),
+    0 1px 3px rgba(24, 20, 34, 0.04);
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(1.2);
   backdrop-filter: blur(var(--glass-blur)) saturate(1.2);
 }
