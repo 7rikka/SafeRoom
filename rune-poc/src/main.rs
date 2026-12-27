@@ -136,7 +136,7 @@ enum ConfirmAction {
     UnsubscribeMod { id: String, title: String },
     WriteSteamArgs,
     StartUpdateCheck,
-    RunAudit(JobKind),
+    RunAudit { kind: JobKind, files: Option<Vec<String>> },
     QuitApp,
 }
 
@@ -152,6 +152,32 @@ struct MenuItem {
     act: MenuAct,
 }
 
+fn mi(label: impl Into<String>, icon: Option<&'static Icon>, act: MenuAct) -> MenuItem {
+    MenuItem {
+        label: label.into(),
+        icon,
+        hint: String::new(),
+        danger: false,
+        disabled: false,
+        divider: false,
+        sub: Vec::new(),
+        act,
+    }
+}
+
+fn mi_div() -> MenuItem {
+    MenuItem {
+        label: String::new(),
+        icon: None,
+        hint: String::new(),
+        danger: false,
+        disabled: false,
+        divider: true,
+        sub: Vec::new(),
+        act: MenuAct::None,
+    }
+}
+
 /// 菜单项点击后执行的动作
 #[derive(Clone)]
 enum MenuAct {
@@ -159,6 +185,14 @@ enum MenuAct {
     OpenDetail(usize),
     Toggle(usize),
     RenameMod(usize),
+    Verify,
+    Qc,
+    AuditFiles { kind: crate::audit::JobKind, files: Vec<String> },
+    NewGroup,
+    GroupAdd(String),
+    ListAdd { id: String, files: Option<Vec<String>>, group: Option<(String, String)> },
+    ListNew,
+    ListManage,
     DeleteTrash(Vec<String>),
     DeleteForever(Vec<String>),
     GroupToggle(String),
@@ -184,6 +218,7 @@ struct PromptBox {
 enum PromptAct {
     RenameMod { idx: usize },
     NewGroup { members: Vec<String> },
+    NewList,
     RenameGroup { id: String },
 }
 
@@ -1731,16 +1766,31 @@ impl App {
 
     // ---- 校验 / 质检 / 冲突检测 ----
     fn start_audit(&mut self, kind: JobKind) {
-        self.start_audit_inner(kind, false);
+        self.start_audit_inner(kind, false, None);
     }
 
-    fn start_audit_inner(&mut self, kind: JobKind, skip_confirm: bool) {
+    fn start_audit_inner(
+        &mut self,
+        kind: JobKind,
+        skip_confirm: bool,
+        override_files: Option<Vec<String>>,
+    ) {
         if self.audit_running {
             self.toast_info("已有检查正在进行，请等它跑完");
             return;
         }
         let mut items: Vec<(String, String, u64)> = Vec::new();
-        if self.picked.is_empty() {
+        if let Some(files) = override_files.as_ref() {
+            for key in files {
+                if let Some(m) = self.mods.iter().find(|m| &m.key == key) {
+                    items.push((
+                        m.key.clone(),
+                        m.custom_title.clone().unwrap_or_else(|| m.title.clone()),
+                        m.size,
+                    ));
+                }
+            }
+        } else if self.picked.is_empty() {
             for m in self.mods.iter().filter(|m| !m.archived) {
                 items.push((
                     m.key.clone(),
@@ -1776,7 +1826,7 @@ impl App {
                 confirm_text: "开始".to_owned(),
                 cancel_text: "取消".to_owned(),
                 danger: false,
-                action: ConfirmAction::RunAudit(kind),
+                action: ConfirmAction::RunAudit { kind, files: override_files },
             });
             return;
         }
@@ -5917,7 +5967,7 @@ impl App {
             ConfirmAction::FactoryReset => self.factory_reset(),
             ConfirmAction::WriteSteamArgs => self.sync_steam_args(),
             ConfirmAction::StartUpdateCheck => self.start_update_check_inner(true),
-            ConfirmAction::RunAudit(kind) => self.start_audit_inner(kind, true),
+            ConfirmAction::RunAudit { kind, files } => self.start_audit_inner(kind, true, files),
             ConfirmAction::QuitApp => {
                 self.flush_window_state();
                 tx.quit();
@@ -6026,6 +6076,130 @@ impl App {
         }
     }
 
+    /// targets 正好凑齐某个合集的全员时，返回 (id, name)（对应原版 `coveringGroup`）
+    fn covering_group(&self, files: &[String]) -> Option<(String, String)> {
+        if files.is_empty() {
+            return None;
+        }
+        let set: std::collections::HashSet<&str> =
+            files.iter().map(|f| f.as_str()).collect();
+        self.groups
+            .iter()
+            .find(|g| {
+                !g.members.is_empty()
+                    && g.members.len() == set.len()
+                    && g.members.iter().all(|m| set.contains(m.as_str()))
+            })
+            .map(|g| (g.id.clone(), g.name.clone()))
+    }
+
+    /// 「加入合集」子菜单（对应原版 `groupItems`）
+    fn group_submenu(&self, files: &[String]) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        for g in &self.groups {
+            let all_here = !files.is_empty()
+                && files.iter().all(|f| g.members.iter().any(|m| m == f));
+            items.push(MenuItem {
+                hint: g.members.len().to_string(),
+                disabled: all_here,
+                ..mi(&g.name, Some(&crate::icons::PACKAGE), MenuAct::GroupAdd(g.id.clone()))
+            });
+        }
+        if items.is_empty() {
+            items.push(MenuItem {
+                disabled: true,
+                ..mi("还没有合集", None, MenuAct::None)
+            });
+        }
+        items.push(mi_div());
+        let grouped = files.iter().filter(|f| self.group_of_key(f).is_some()).count();
+        items.push(MenuItem {
+            disabled: grouped > 0,
+            ..mi("新建合集…", Some(&crate::icons::PLUS), MenuAct::NewGroup)
+        });
+        items
+    }
+
+    /// 「添加到清单」子菜单（对应原版 `listItems`）
+    fn list_submenu(&self, files: &[String], group: Option<(String, String)>) -> Vec<MenuItem> {
+        let lists = lists::load(&self.active_lib_root());
+        let mut items: Vec<MenuItem> = lists
+            .iter()
+            .map(|l| {
+                MenuItem {
+                    hint: l.mods.len().to_string(),
+                    ..mi(
+                        &l.name,
+                        Some(&crate::icons::LIST),
+                        MenuAct::ListAdd {
+                            id: l.id.clone(),
+                            files: Some(files.to_vec()),
+                            group: group.clone(),
+                        },
+                    )
+                }
+            })
+            .collect();
+        if items.is_empty() {
+            items.push(MenuItem {
+                disabled: true,
+                ..mi("还没有清单", None, MenuAct::None)
+            });
+        }
+        items.push(mi_div());
+        items.push(mi("创建清单…", Some(&crate::icons::PLUS), MenuAct::ListNew));
+        items.push(mi("管理清单…", Some(&crate::icons::SLIDERS), MenuAct::ListManage));
+        items
+    }
+
+    /// 把一批 MOD 加入指定清单（对应原版 `addToList`）
+    fn list_add_files(
+        &mut self,
+        id: &str,
+        files: &[String],
+        group: Option<(String, String)>,
+    ) {
+        let group = group.or_else(|| self.covering_group(files));
+        let items: Vec<lists::ListItem> = files
+            .iter()
+            .filter_map(|f| {
+                self.mods.iter().find(|m| &m.key == f).map(|m| lists::ListItem {
+                    file: m.key.clone(),
+                    title: Some(m.custom_title.clone().unwrap_or_else(|| m.title.clone())),
+                    workshop_id: Some(m.workshop_id.clone()),
+                    group_id: group.as_ref().map(|(id, _)| id.clone()),
+                    group_name: group.as_ref().map(|(_, n)| n.clone()),
+                })
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let root = self.active_lib_root();
+        let mut lists = lists::load(&root);
+        let Some(list) = lists.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        let added = lists::add_items(list, items, data::now_millis());
+        let (total, name, group_name) = (list.mods.len(), list.name.clone(), group.map(|(_, n)| n));
+        if let Err(e) = lists::save(&root, &lists) {
+            self.toast_err(format!("保存清单失败：{e}"));
+            return;
+        }
+        if let Some(d) = self.lists_dialog.as_mut() {
+            d.lists = lists.clone();
+        }
+        if added > 0 {
+            self.toast(if let Some(g) = group_name {
+                format!("已把合集「{g}」（{added} 个）加入清单「{name}」（共 {total} 个）")
+            } else {
+                format!("已把 {added} 个 MOD 加入清单「{name}」（共 {total} 个）")
+            });
+        } else {
+            self.toast_info(format!("这些 MOD 已经在清单「{name}」里了"));
+        }
+    }
+
     /// 卡片 / 列表行右键菜单（对应原版 `openRowMenu`）
     fn open_row_menu(&mut self, idx: usize, x: f32, y: f32) {
         if idx >= self.mods.len() {
@@ -6050,77 +6224,55 @@ impl App {
             }
         };
         let is_on = self.mods[idx].enabled;
+        let group_sub = self.group_submenu(&files);
+        let list_sub = self.list_submenu(&files, self.covering_group(&files));
         let items = vec![
             MenuItem {
-                label: "查看详情".to_owned(),
-                icon: Some(&crate::icons::INFO),
-                hint: String::new(),
-                danger: false,
                 disabled: n != 1,
-                divider: false,
-                sub: Vec::new(),
-                act: MenuAct::OpenDetail(idx),
+                ..mi("查看详情", Some(&crate::icons::INFO), MenuAct::OpenDetail(idx))
             },
             MenuItem {
-                label: if is_on { "禁用" } else { "启用" }.to_owned(),
-                icon: Some(&crate::icons::CHECK),
-                hint: String::new(),
-                danger: false,
                 disabled: n != 1,
-                divider: false,
-                sub: Vec::new(),
-                act: MenuAct::Toggle(idx),
+                ..mi(
+                    if is_on { "禁用" } else { "启用" },
+                    Some(&crate::icons::CHECK),
+                    MenuAct::Toggle(idx),
+                )
+            },
+            mi(with_count("校验"), Some(&crate::icons::SHIELD), MenuAct::Verify),
+            mi(with_count("质检"), Some(&crate::icons::SHIELD), MenuAct::Qc),
+            mi_div(),
+            MenuItem {
+                sub: group_sub,
+                ..mi(
+                    with_count("加入合集"),
+                    Some(&crate::icons::PACKAGE),
+                    MenuAct::None,
+                )
             },
             MenuItem {
-                label: "重命名".to_owned(),
-                icon: Some(&crate::icons::PENCIL),
-                hint: String::new(),
-                danger: false,
-                disabled: n != 1,
-                divider: false,
-                sub: Vec::new(),
-                act: MenuAct::RenameMod(idx),
+                sub: list_sub,
+                ..mi(
+                    with_count("添加到清单"),
+                    Some(&crate::icons::LIST),
+                    MenuAct::None,
+                )
             },
+            mi_div(),
             MenuItem {
-                label: String::new(),
-                icon: None,
-                hint: String::new(),
-                danger: false,
-                disabled: false,
-                divider: true,
-                sub: Vec::new(),
-                act: MenuAct::None,
-            },
-            MenuItem {
-                label: with_count("删除"),
-                icon: Some(&crate::icons::TRASH),
-                hint: String::new(),
                 danger: true,
-                disabled: false,
-                divider: false,
                 sub: vec![
                     MenuItem {
-                        label: "移入回收站".to_owned(),
-                        icon: None,
                         hint: "可找回".to_owned(),
-                        danger: false,
-                        disabled: false,
-                        divider: false,
-                        sub: Vec::new(),
-                        act: MenuAct::DeleteTrash(files.clone()),
+                        ..mi("移入回收站", None, MenuAct::DeleteTrash(files.clone()))
                     },
                     MenuItem {
-                        label: "彻底删除".to_owned(),
-                        icon: None,
                         hint: "不可恢复".to_owned(),
                         danger: true,
-                        disabled: false,
-                        divider: false,
-                        sub: Vec::new(),
-                        act: MenuAct::DeleteForever(files),
+                        ..mi("彻底删除", None, MenuAct::DeleteForever(files))
                     },
                 ],
-                act: MenuAct::None,
+                ..mi(with_count("删除"), Some(&crate::icons::TRASH), MenuAct::None)
             },
         ];
         self.menu = Some(MenuState {
@@ -6139,6 +6291,52 @@ impl App {
             MenuAct::OpenDetail(idx) => self.selected = Some(idx),
             MenuAct::Toggle(idx) => self.toggle(idx),
             MenuAct::RenameMod(idx) => self.open_rename_mod(idx),
+            MenuAct::Verify => self.start_audit(crate::audit::JobKind::Verify),
+            MenuAct::Qc => self.start_audit(crate::audit::JobKind::Qc),
+            MenuAct::AuditFiles { kind, files } => {
+                self.start_audit_inner(kind, false, Some(files));
+            }
+            MenuAct::NewGroup => self.open_new_group_prompt(),
+            MenuAct::GroupAdd(id) => {
+                let files: Vec<String> = self
+                    .picked_indices()
+                    .into_iter()
+                    .map(|i| self.mods[i].key.clone())
+                    .collect();
+                let root = self.active_lib_root();
+                match groups::add_members(&root, &id, &files) {
+                    Ok(added) => {
+                        self.groups = groups::load(&root);
+                        self.recompute();
+                        let name = self.groups.iter().find(|g| g.id == id)
+                            .map(|g| g.name.clone()).unwrap_or_default();
+                        self.toast(format!("已把 {added} 个 MOD 加入合集「{name}」"));
+                    }
+                    Err(e) => self.toast_err(format!("加入合集失败：{e}")),
+                }
+            }
+            MenuAct::ListAdd { id, files, group } => {
+                let files = files.unwrap_or_else(|| {
+                    self.picked_indices()
+                        .into_iter()
+                        .map(|i| self.mods[i].key.clone())
+                        .collect()
+                });
+                self.list_add_files(&id, &files, group);
+            }
+            MenuAct::ListNew => {
+                self.prompt = Some(PromptBox {
+                    title: "创建清单".to_owned(),
+                    message: String::new(),
+                    label: "清单名称".to_owned(),
+                    placeholder: "比如「周末联机」".to_owned(),
+                    input: rune::TextEdit::new(""),
+                    confirm_text: "创建".to_owned(),
+                    allow_empty: false,
+                    action: PromptAct::NewList,
+                });
+            }
+            MenuAct::ListManage => self.open_lists_dialog(),
             MenuAct::DeleteTrash(files) => self.open_delete_confirm(files, false),
             MenuAct::DeleteForever(files) => self.open_delete_confirm(files, true),
             MenuAct::GroupToggle(id) => self.toggle_group_expand(&id),
@@ -6411,60 +6609,96 @@ impl App {
         }
     }
 
-    /// 合集右键菜单（对应原版 `openGroupMenu` 的基础几项）
+    /// 合集右键菜单（对应原版 `openGroupMenu`）
     fn open_group_menu(&mut self, gi: usize, x: f32, y: f32) {
         let Some(g) = self.groups.get(gi) else { return };
         let id = g.id.clone();
+        let name = g.name.clone();
         let expanded = self.expanded_groups.contains(&id);
         let n = g.members.len();
-        let items = vec![
+        let members = g.members.clone();
+        let del_files = if self.picked.is_empty() {
+            members.clone()
+        } else {
+            self.picked.clone()
+        };
+        let del_n = del_files.len();
+        let with_count = |text: &str| {
+            if n > 0 {
+                format!("{text}（{n} 个）")
+            } else {
+                text.to_owned()
+            }
+        };
+        let del_sub = vec![
             MenuItem {
-                label: if expanded {
-                    "收起成员".to_owned()
-                } else {
-                    "展开成员".to_owned()
-                },
-                icon: Some(&crate::icons::LAYERS),
-                hint: String::new(),
-                danger: false,
-                disabled: false,
-                divider: false,
-                sub: Vec::new(),
-                act: MenuAct::GroupToggle(id.clone()),
+                hint: "可找回".to_owned(),
+                ..mi(
+                    format!("移入回收站（{del_n} 个）"),
+                    Some(&crate::icons::TRASH),
+                    MenuAct::DeleteTrash(del_files.clone()),
+                )
             },
             MenuItem {
-                label: "重命名".to_owned(),
-                icon: Some(&crate::icons::PENCIL),
-                hint: String::new(),
-                danger: false,
-                disabled: false,
-                divider: false,
-                sub: Vec::new(),
-                act: MenuAct::GroupRename(id.clone()),
-            },
-            MenuItem {
-                label: String::new(),
-                icon: None,
-                hint: String::new(),
-                danger: false,
-                disabled: false,
-                divider: true,
-                sub: Vec::new(),
-                act: MenuAct::None,
-            },
-            MenuItem {
-                label: if n > 0 {
-                    format!("解散合集（{n} 个成员）")
-                } else {
-                    "解散合集".to_owned()
-                },
-                icon: Some(&crate::icons::X),
-                hint: String::new(),
+                hint: "不可恢复".to_owned(),
                 danger: true,
-                disabled: false,
-                divider: false,
-                sub: Vec::new(),
-                act: MenuAct::GroupDelete(id),
+                ..mi(
+                    format!("彻底删除（{del_n} 个）"),
+                    Some(&crate::icons::TRASH),
+                    MenuAct::DeleteForever(del_files),
+                )
+            },
+        ];
+        let items = vec![
+            mi(
+                if expanded { "收起成员" } else { "展开成员" },
+                Some(&crate::icons::LAYERS),
+                MenuAct::GroupToggle(id.clone()),
+            ),
+            MenuItem {
+                disabled: n == 0,
+                ..mi(
+                    with_count("校验合集"),
+                    Some(&crate::icons::SHIELD),
+                    MenuAct::AuditFiles {
+                        kind: crate::audit::JobKind::Verify,
+                        files: members.clone(),
+                    },
+                )
+            },
+            MenuItem {
+                disabled: n == 0,
+                ..mi(
+                    with_count("质检合集"),
+                    Some(&crate::icons::SHIELD),
+                    MenuAct::AuditFiles {
+                        kind: crate::audit::JobKind::Qc,
+                        files: members.clone(),
+                    },
+                )
+            },
+            MenuItem {
+                disabled: n == 0,
+                sub: self.list_submenu(&members, Some((id.clone(), name))),
+                ..mi("整体加入清单", Some(&crate::icons::LIST), MenuAct::None)
+            },
+            mi_div(),
+            mi("重命名", Some(&crate::icons::PENCIL), MenuAct::GroupRename(id.clone())),
+            // 解散只取消「它们是一套」的记录，不删文件，因此不标红
+            mi("解散合集", Some(&crate::icons::X), MenuAct::GroupDelete(id)),
+            MenuItem {
+                danger: true,
+                disabled: del_n == 0,
+                sub: del_sub,
+                ..mi(
+                    if del_n > 0 {
+                        format!("删除选中（{del_n} 个）")
+                    } else {
+                        "删除选中".to_owned()
+                    },
+                    Some(&crate::icons::TRASH),
+                    MenuAct::None,
+                )
             },
         ];
         self.menu = Some(MenuState {
@@ -6556,6 +6790,44 @@ impl App {
                         self.toast(format!("已建合集「{}」· {n} 个文件", g.name));
                     }
                     Err(e) => self.toast_err(format!("创建合集失败：{e}")),
+                }
+            }
+            PromptAct::NewList => {
+                if text.is_empty() {
+                    return;
+                }
+                let files: Vec<String> = self
+                    .picked_indices()
+                    .into_iter()
+                    .map(|i| self.mods[i].key.clone())
+                    .collect();
+                let group = self.covering_group(&files);
+                let items: Vec<lists::ListItem> = files
+                    .iter()
+                    .filter_map(|f| {
+                        self.mods.iter().find(|m| &m.key == f).map(|m| lists::ListItem {
+                            file: m.key.clone(),
+                            title: Some(m.custom_title.clone().unwrap_or_else(|| m.title.clone())),
+                            workshop_id: Some(m.workshop_id.clone()),
+                            group_id: group.as_ref().map(|(id, _)| id.clone()),
+                            group_name: group.as_ref().map(|(_, n)| n.clone()),
+                        })
+                    })
+                    .collect();
+                let root = self.active_lib_root();
+                let mut lists = lists::load(&root);
+                match lists::create(&mut lists, &text, items, data::now_millis()) {
+                    Ok(id) => match lists::save(&root, &lists) {
+                        Ok(()) => {
+                            if let Some(d) = self.lists_dialog.as_mut() {
+                                d.lists = lists.clone();
+                            }
+                            let n = lists.iter().find(|l| l.id == id).map(|l| l.mods.len()).unwrap_or(0);
+                            self.toast(format!("已创建清单「{text}」· {n} 个 MOD"));
+                        }
+                        Err(e) => self.toast_err(format!("保存清单失败：{e}")),
+                    },
+                    Err(e) => self.toast_err(e),
                 }
             }
             PromptAct::RenameGroup { id } => {

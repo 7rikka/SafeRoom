@@ -116,6 +116,29 @@ pub fn create(lib_root: &Path, name: &str, members: &[String]) -> Result<Group, 
     Ok(g)
 }
 
+/// 把若干 MOD 加入已有合集（成员自动从其它合集摘走，返回实际新增数量）
+pub fn add_members(lib_root: &Path, group_id: &str, members: &[String]) -> Result<usize, String> {
+    let mut groups = load(lib_root);
+    let Some(pos) = groups.iter().position(|g| g.id == group_id) else {
+        return Err("合集不存在".to_owned());
+    };
+    let member_keys: HashSet<String> = members.iter().map(|m| key(m)).collect();
+    for (i, g) in groups.iter_mut().enumerate() {
+        if i != pos {
+            g.members.retain(|m| !member_keys.contains(&key(m)));
+        }
+    }
+    let mut added = 0;
+    for m in members {
+        if !groups[pos].members.iter().any(|x| key(x) == key(m)) {
+            groups[pos].members.push(m.clone());
+            added += 1;
+        }
+    }
+    save(lib_root, &groups)?;
+    Ok(added)
+}
+
 pub fn rename(lib_root: &Path, id: &str, name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {

@@ -33,12 +33,12 @@ fn render_item(k: &Kit, it: &MenuItem, idx: usize, in_sub: bool) -> El {
     }
     let has_sub = !it.sub.is_empty();
     let fg = if it.danger {
-        crate::theme::tok::accent_text()
+        crate::theme::tok::danger_text()
     } else {
         c.text_muted
     };
     let hover = if it.danger {
-        crate::theme::tok::danger().alpha(0.08)
+        crate::theme::tok::danger_soft()
     } else {
         crate::theme::tok::text().alpha(0.06)
     };
@@ -104,6 +104,7 @@ fn panel(k: &Kit) -> El {
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_strong)
+        .backdrop_blur(10.0) // 主线 ContextMenu.vue .ctx: backdrop-filter: blur(10px)
         .box_shadow(Shadow {
             x: 0.0,
             y: 24.0,
