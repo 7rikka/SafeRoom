@@ -8,8 +8,8 @@ publish = false
 # 锁定上游 dev 分支的具体 rev（Rune 处于 pre-release，API 会变动）。
 # 本机如需用本地源码调试，可在 .cargo/config.toml 里通过 [patch] 覆盖到任意路径，
 # 不必改动本文件，也不会把本机绝对路径带进仓库。
-rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = true }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["shell-layout"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = true }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = false, features = ["shell-layout"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3", features = ["json", "socks-proxy"] }
