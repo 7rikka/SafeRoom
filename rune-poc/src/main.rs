@@ -3,6 +3,9 @@
 //! 数据直接读取本机真实库：`D://mod//.saferoom//scan-cache.json`、`state.json`、`order.json`，
 //! 设置读取 `%APPDATA%\com.saferoom.app\settings.json`，改动会同步写回。
 
+// GUI 子系统程序：启动时不额外分配控制台窗口（Rune 引擎的 GPU 日志走 stderr）
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -410,8 +413,7 @@ struct App {
     detail_checking: Option<String>,
     /// 单条校验进度浮层是否被用户收起（只影响显示，不影响后台校验）
     verify_hud_dismissed: bool,
-    /// 单条校验结果缓存：(key, size, 结果)
-    detail_check: Option<(String, u64, audit::ModCheck)>,
+    /// 单条校验结果回传槽（线程 → UI）：仅在手动校验后用于结束「校验中」状态
     detail_check_slot: Arc<Mutex<Option<(String, audit::ModCheck)>>>,
     store: Arc<Mutex<Store>>,
     /// 标题栏当前选中的导航页（0 首页 1 MOD 库 2 工坊 3 下载 4 工具箱 5 设置）
@@ -1297,26 +1299,14 @@ impl App {
             let res = views::detail::unpack(&root, &key);
             self.detail_unpack = Some((key.clone(), size, res));
         }
-        // 校验结果回收（缓存按被校验那条 MOD 自己的列表大小记，避免切换选中后对不上）
+        // 校验结果回收：只用于结束「校验中」状态（结果已由 audit::inspect 落盘）。
+        // 与主线一致：打开详情不自动校验，只有点「校验」按钮才触发。
         if let Ok(mut g) = self.detail_check_slot.lock() {
-            if let Some((k, mc)) = g.take() {
+            if let Some((k, _mc)) = g.take() {
                 if self.detail_checking.as_deref() == Some(k.as_str()) {
                     self.detail_checking = None;
                 }
-                let sz = self
-                    .mods
-                    .iter()
-                    .find(|m| m.key == k)
-                    .map(|m| m.size)
-                    .unwrap_or(size);
-                self.detail_check = Some((k, sz, mc));
             }
-        }
-        // 没缓存、也没在跑：自动校验一次
-        let have = matches!(&self.detail_check, Some((k, sz, _)) if k == &key && *sz == size);
-        let running = self.detail_checking.as_deref() == Some(key.as_str());
-        if !have && !running {
-            self.detail_verify(idx);
         }
     }
 
@@ -7354,7 +7344,6 @@ fn init() -> App {
         detail_unpack: None,
         detail_checking: None,
         verify_hud_dismissed: false,
-        detail_check: None,
         detail_check_slot: Arc::new(Mutex::new(None)),
         store: Arc::new(Mutex::new(Store {
             cache: None,

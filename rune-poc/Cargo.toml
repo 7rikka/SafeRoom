@@ -8,7 +8,21 @@ publish = false
 # 锁定上游 dev 分支的具体 rev（Rune 处于 pre-release，API 会变动）。
 # 本机如需用本地源码调试，可在 .cargo/config.toml 里通过 [patch] 覆盖到任意路径，
 # 不必改动本文件，也不会把本机绝对路径带进仓库。
-rune = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = true }
+# 关掉上游默认全套（web-browser/web-video/pdf-preview/hunspell/devtools 等用不到），只开本应用实际需要的能力。
+# full-runtime / icons / text-full / css-grid / virtual-list 由 rune-kit(shell-layout) 传递开启。
+rune = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = false, features = [
+    "dx12-backend",
+    "desktop-shell",
+    "native-file-dialog",
+    "embedded-fonts",
+    "text-edit",
+    "animated",
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = false, features = ["shell-layout"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,3 +36,11 @@ base64 = "0.23"
 qrcode = "0.14"
 rqrr = "0.8"
 winreg = "0.56"
+
+# 与主线 src-tauri/Cargo.toml 的 release 配置对齐，压小单文件体积：
+# 跨 crate LTO、单 codegen unit、优化体积、去掉符号表。
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
