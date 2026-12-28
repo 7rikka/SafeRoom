@@ -297,11 +297,14 @@ const MAP_COMPANION_SUFFIXES: &[&str] = &[
 
 /// 内容里真的写着别的文件路径的扩展名。
 ///
-/// VVD / VTX / PHY / ANI 不在这里：它们和 MDL 是靠文件名隐式配对的，文件内容里
-/// 一个路径都没有，读进来只会白吃 [`TOTAL_BUDGET`]。模型配套关系由下面单独补
-/// `Companion` 边，不需要解包。
+/// VVD / VTX / ANI 不在这里：它们和 MDL 是靠文件名隐式配对的，文件内容里
+/// 一个路径都没有，读进来只会白吃 [`TOTAL_BUDGET`]。PHY 要读：可破坏模型在
+/// 物理文件里用 `break { "model" "props_junk\plate_001_gib_01.mdl" }` 点名
+/// 碎块模型，不解析它那些 gib 模型永远是 0 引用、全被打成冗余。
+///
+/// 模型配套关系由下面单独补 `Companion` 边，不需要为 VVD/VTX 解包。
 fn ref_ext(ext: &str) -> bool {
-    matches!(ext, "vmt" | "mdl" | "txt" | "res" | "pcf" | "nut" | "nuc")
+    matches!(ext, "vmt" | "mdl" | "txt" | "res" | "pcf" | "nut" | "nuc" | "phy")
 }
 
 /// 只有「被引用才会被加载」的资源才可能是冗余。
@@ -866,6 +869,138 @@ fn mdl_model_refs(data: &[u8]) -> Vec<String> {
         }
     }
     flush(&mut run, &mut out);
+    out
+}
+
+/// `.phy`（模型物理）里 `break` 块点名的碎块模型。
+///
+/// L4D2 的可破坏道具把子模型写在物理文件的 `break` 块里，例如
+/// `break { "model" "props_junk\plate_001_gib_01.mdl" "fadetime" "30" }`；
+/// 有的写的是没 `.mdl` 后缀的短名（`props_watertreatment\glassware_003_gib_01`）。
+/// 碎块模型只有被这条边点着才会被加载，否则整组 gib 模型会被误判成冗余。
+fn phy_break_models(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data).replace('\\', "/");
+    let lower = text.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find("\"model\"") {
+        let after = from + pos + "\"model\"".len();
+        let Some(q1) = text[after..].find('"') else { break };
+        let start = after + q1 + 1;
+        let Some(q2) = text[start..].find('"') else { break };
+        let raw = crate::qc::normalize(&text[start..start + q2]);
+        from = start + q2 + 1;
+        if raw.is_empty() || raw.contains(' ') || raw.len() > 260 {
+            continue;
+        }
+        let ok = raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'));
+        if !ok {
+            continue;
+        }
+        let mut target = if raw.starts_with("models/") {
+            raw
+        } else {
+            format!("models/{raw}")
+        };
+        if !target.ends_with(".mdl") {
+            target.push_str(".mdl");
+        }
+        if !out.contains(&target) {
+            out.push(target);
+        }
+    }
+    out
+}
+
+/// 内嵌在主 VPK 里的子 VPK（`pak01_dir.vpk` 这类）中的文本脚本内容。
+///
+/// 有的 MOD 是被工具二次打包的：`scripts/game_sounds_*.txt` 这些音效脚本
+/// 整个塞在一个内嵌 VPK 里，外层 VPK 里根本没有；只扫外层就看不到
+/// `"wave" "player\survivor\voice\..."` 这些映射，整包语音都会被当成没人引用。
+/// 这里只支持内联数据（archive = 0x7fff）的版本，单文件上限
+/// [`NESTED_VPK_CAP`]，每个脚本上限 [`NESTED_SCRIPT_CAP`]。
+const NESTED_VPK_CAP: usize = 16 * 1024 * 1024;
+const NESTED_SCRIPT_CAP: usize = 256 * 1024;
+
+fn nested_vpk_scripts(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if data.len() < 12 || data.len() > NESTED_VPK_CAP {
+        return out;
+    }
+    let u32_at = |off: usize| -> Option<u32> {
+        data.get(off..off + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    if u32_at(0) != Some(0x55aa_1234) {
+        return out;
+    }
+    let header = match u32_at(4) {
+        Some(1) => 12usize,
+        Some(2) => 28usize,
+        _ => return out,
+    };
+    let Some(tree_size) = u32_at(8).map(|n| n as usize) else {
+        return out;
+    };
+    let Some(data_start) = header.checked_add(tree_size).filter(|&v| v <= data.len()) else {
+        return out;
+    };
+    let tree = &data[header..data_start];
+
+    let next_str = |pos: &mut usize| -> Option<String> {
+        let rest = tree.get(*pos..)?;
+        let end = rest.iter().position(|&b| b == 0)?;
+        *pos += end + 1;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    };
+    let mut pos = 0usize;
+    while let Some(ext) = next_str(&mut pos) {
+        if ext.is_empty() {
+            break;
+        }
+        while let Some(path) = next_str(&mut pos) {
+            if path.is_empty() {
+                break;
+            }
+            while let Some(name) = next_str(&mut pos) {
+                if name.is_empty() {
+                    break;
+                }
+                let Some(meta) = tree.get(pos..pos + 18) else {
+                    return out;
+                };
+                pos += 18;
+                let preload_len = u16::from_le_bytes([meta[4], meta[5]]) as usize;
+                let archive = u16::from_le_bytes([meta[6], meta[7]]);
+                let offset = u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]) as usize;
+                let length = u32::from_le_bytes([meta[12], meta[13], meta[14], meta[15]]) as usize;
+                let Some(preload) = tree.get(pos..pos + preload_len) else {
+                    return out;
+                };
+                pos += preload_len;
+                if !ext.eq_ignore_ascii_case("txt") || archive != 0x7fff {
+                    continue;
+                }
+                let total = preload_len + length;
+                if total == 0 || total > NESTED_SCRIPT_CAP {
+                    continue;
+                }
+                let Some(from) = data_start.checked_add(offset) else {
+                    continue;
+                };
+                let Some(chunk) = data.get(from..from.saturating_add(length)) else {
+                    continue;
+                };
+                let mut buf = Vec::with_capacity(total);
+                buf.extend_from_slice(preload);
+                buf.extend_from_slice(chunk);
+                out.push(buf);
+            }
+        }
+    }
     out
 }
 
@@ -2032,6 +2167,22 @@ pub fn build_packs(packs: &[(String, &VpkArchive)]) -> Built {
                 continue;
             }
 
+            // 内嵌 VPK：二次打包的 MOD 会把音效脚本整个塞在 pak01_dir.vpk 里，
+            // 只扫外层看不到 `"wave"` 映射，整包自定义语音都会被误判成没人引用。
+            if ext == "vpk" {
+                if let Ok(data) = read_limited(vpk, e, &mut budget) {
+                    for script in nested_vpk_scripts(&data) {
+                        for raw in script_paths(&script) {
+                            push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                        }
+                        for raw in crate::vanilla::soundscript_waves(&script) {
+                            push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                        }
+                    }
+                }
+                continue;
+            }
+
             if !ref_ext(ext) {
                 continue;
             }
@@ -2142,6 +2293,16 @@ pub fn build_packs(packs: &[(String, &VpkArchive)]) -> Built {
                             name.clone(),
                         ];
                         push_best(&mut edges, &key, &candidates[..], RefKind::ResImage, &path_map);
+                    }
+                }
+                "phy" => {
+                    // 可破坏模型的碎块：物理文件 `break` 块里点名 gib 模型
+                    for target in phy_break_models(&data) {
+                        if path_map.contains_key(&target)
+                            || crate::vanilla::source_of(&target).is_some()
+                        {
+                            push_edge(&mut edges, &key, &target, RefKind::MdlModel, &path_map);
+                        }
                     }
                 }
                 _ => {}
@@ -2707,10 +2868,11 @@ mod tests {
 
     #[test]
     fn vvd_is_not_read_for_edges() {
-        // 配套文件靠文件名配对，内容里没有路径；读它们只会白吃预算
+        // 配套文件靠文件名配对，内容里没有路径；读它们只会白吃预算。
+        // 例外是 phy：`break` 块点名碎块模型，必须读。
         assert!(!ref_ext("vvd"));
         assert!(!ref_ext("vtx"));
-        assert!(!ref_ext("phy"));
+        assert!(ref_ext("phy"));
         assert!(!ref_ext("ani"));
         assert!(ref_ext("vmt"));
         assert!(ref_ext("mdl"));
@@ -3054,6 +3216,71 @@ mod tests {
                 "models/xdreanims/francis_slot_001.mdl".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn phy_break_models_reads_gib_models() {
+        // 真实 L4D2 物理文件里的两种写法：带 `.mdl` 的反斜杠路径，以及不带后缀的短名
+        let s = br#"
+        prop_data { "base" "Pottery.Base" }
+        break { "model" "props_junk\plate_001_gib_01.mdl" "fadetime" "30" }
+        break { "model" "props_watertreatment/glassware_003_gib_01" "fadetime" "30" }
+        "#;
+        assert_eq!(
+            phy_break_models(s),
+            vec![
+                "models/props_junk/plate_001_gib_01.mdl".to_string(),
+                "models/props_watertreatment/glassware_003_gib_01.mdl".to_string(),
+            ]
+        );
+    }
+
+    /// 造一个只含单个内联文本条目的 VPK（版本 1，archive = 0x7fff）
+    fn nested_vpk_with_txt(path: &str, name: &str, body: &[u8]) -> Vec<u8> {
+        let mut tree = Vec::new();
+        tree.extend_from_slice(b"txt\0");
+        tree.extend_from_slice(path.as_bytes());
+        tree.push(0);
+        tree.extend_from_slice(name.as_bytes());
+        tree.push(0);
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&0u32.to_le_bytes()); // crc
+        meta.extend_from_slice(&0u16.to_le_bytes()); // preload
+        meta.extend_from_slice(&0x7fffu16.to_le_bytes()); // archive：内联
+        meta.extend_from_slice(&0u32.to_le_bytes()); // offset
+        meta.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        meta.extend_from_slice(&0xffffu16.to_le_bytes()); // terminator
+        tree.extend_from_slice(&meta);
+        tree.extend_from_slice(b"\0\0\0"); // name / path / ext 结束符
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&(tree.len() as u32).to_le_bytes());
+        out.extend_from_slice(&tree);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn nested_vpk_scripts_reads_inline_soundscripts() {
+        let body = br#"
+        "Player.TeenGirl_TakeFryingPan01"
+        {
+            "wave" "player\survivor\voice\Teengirl\TakeFryingPan01.wav"
+        }
+        "#;
+        let vpk = nested_vpk_with_txt("scripts", "game_sounds_teengirl_extras", body);
+        let scripts = nested_vpk_scripts(&vpk);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0], body);
+        let waves = crate::vanilla::soundscript_waves(&scripts[0]);
+        assert_eq!(
+            waves,
+            vec!["sound/player/survivor/voice/teengirl/takefryingpan01.wav".to_string()]
+        );
+        // 非 VPK 字节 / 坏树不 panic
+        assert!(nested_vpk_scripts(b"not a vpk at all").is_empty());
+        assert!(nested_vpk_scripts(&vpk[..vpk.len() - 4]).is_empty());
     }
 
     #[test]

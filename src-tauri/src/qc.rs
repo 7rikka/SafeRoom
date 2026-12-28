@@ -106,7 +106,9 @@ use crate::l4d2::vpk::VpkArchive;
 /// 41：VMT `$fallbackmaterial` 按回退材质（.vmt）建边、BSP `env_screenoverlay`
 ///     的 `OverlayNameN` 按屏幕叠加材质建边（Back To School 的 `_dx8/_dx60` 材质、
 ///     `bts/screen_vaccine1..4`、`bts/100_alpha` 不再被误判冗余）。
-pub const VERSION: u32 = 41;
+/// 42：`.phy` `break` 块点名的碎块（gib）模型建边；内嵌 VPK（`pak01_dir.vpk` 等）
+///     里的音效脚本按 `"wave"` 路径建边，沿用/自定义语音不再整批误判冗余。
+pub const VERSION: u32 = 42;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
