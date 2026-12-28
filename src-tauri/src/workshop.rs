@@ -72,7 +72,7 @@ pub struct DescSeg {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopItem {
     pub id: String,
@@ -1313,7 +1313,11 @@ pub fn fetch(id: &str, settings: &Settings, target: Option<&str>) -> AppResult<W
 
     if let Some(page) = page {
         item.page_ok = true;
-        item.cn_title = page.cn_title;
+        // 中文页标题的版本号常常落后于原文标题（作者改了原文、译文没更新）：
+        // 存下来之前先按原文标题同步末尾版本号
+        item.cn_title = page.cn_title.as_deref().map(|cn| {
+            crate::l4d2::addons::sync_cn_title_version(&item.title, cn)
+        });
         item.cn_description = page.cn_description;
         item.cn_description_segments = page.cn_description_segments;
         item.rating = page.rating;
@@ -3060,7 +3064,10 @@ pub fn item_meta(id: &str, settings: &Settings) -> AppResult<WorkshopItem> {
     // 下载收尾写 `meta.json` 时要的正是这一份，见 `downloads::run_task`。
     if let Some(page) = page {
         item.page_ok = true;
-        item.cn_title = page.cn_title;
+        // 同 `fetch`：中文标题末尾的版本号以原文标题为准
+        item.cn_title = page.cn_title.as_deref().map(|cn| {
+            crate::l4d2::addons::sync_cn_title_version(&item.title, cn)
+        });
         item.cn_description = page.cn_description;
         item.cn_description_segments = page.cn_description_segments;
         // 下载收尾写 meta.json 要存依赖关系，和 fetch_item 那条路径保持一致。

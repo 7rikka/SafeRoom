@@ -269,7 +269,13 @@ pub async fn mod_verify(
         // 「重新获取」；老 MOD 的这两个字段原本是 `null`。
         if let Some(page) = &desc {
             match page.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-                Some(title) => folder.cn_title = Some(title.to_string()),
+                // 中文页标题的版本号可能还停在旧版（作者只改了原文标题）：按原文同步
+                Some(title) => {
+                    folder.cn_title = Some(addons::sync_cn_title_version(
+                        folder.title.as_deref().unwrap_or(""),
+                        title,
+                    ))
+                }
                 // 页面抓到了但没有中文标题：记空串当「补过」标记，下次别再当成
                 // 「没补过」重来一遍（`finish_entry` 不把空串当标题）
                 None if folder.cn_title.is_none() => folder.cn_title = Some(String::new()),

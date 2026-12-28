@@ -228,7 +228,12 @@ pub async fn mods_cn_titles_fill(
             let Some(page) = workshop::page_desc(&id, &settings) else {
                 continue;
             };
-            folder.cn_title = Some(page.title.as_deref().unwrap_or("").trim().to_string());
+            // 中文页标题的版本号可能落后于原文标题：写回前按原文同步末尾版本号
+            let page_title = page.title.as_deref().unwrap_or("").trim();
+            folder.cn_title = Some(addons::sync_cn_title_version(
+                folder.title.as_deref().unwrap_or(""),
+                page_title,
+            ));
             // 顺手把中文简介也留下：同一页带回来的，不额外花一次请求
             if folder.desc.as_deref().unwrap_or("").trim().is_empty()
                 && !page.description.trim().is_empty()
@@ -366,10 +371,14 @@ impl ModMetaView {
         let file_count = meta
             .file_count
             .or_else(|| (!meta.files.is_empty()).then_some(meta.files.len()));
+        // 中文标题末尾的版本号跟原文标题对齐（老 meta.json 可能还留着旧版本号）
+        let cn_title = meta.cn_title.as_deref().map(|cn| {
+            addons::sync_cn_title_version(meta.title.as_deref().unwrap_or(""), cn)
+        });
         Self {
             workshop_id: meta.workshop_id,
             title: meta.title,
-            cn_title: meta.cn_title,
+            cn_title,
             author: meta.author,
             author_name: meta.author_name,
             published_at: meta.published_at,
@@ -481,8 +490,10 @@ pub async fn mod_desc_refresh(
         .map(str::trim)
         .filter(|t| !t.is_empty())
     {
-        if meta.cn_title.as_deref().map(str::trim) != Some(title) {
-            meta.cn_title = Some(title.to_string());
+        // 中文页标题的版本号可能落后于原文标题：按原文同步末尾版本号
+        let synced = addons::sync_cn_title_version(meta.title.as_deref().unwrap_or(""), title);
+        if meta.cn_title.as_deref().map(str::trim) != Some(synced.as_str()) {
+            meta.cn_title = Some(synced);
         }
     }
     // 顺带把昵称补上：这次抓的就是作者那一栏，别再单独请求一遍

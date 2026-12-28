@@ -479,6 +479,71 @@ impl FolderMeta {
     }
 }
 
+/// 拆出标题末尾的版本号：返回 `(版本号之前的部分, 版本号本身)`。
+///
+/// 只认 `v` / `V` 开头、后接点分数字并且贴着标题末尾的写法：
+/// `Dead Man v1.5` → `("Dead Man ", "v1.5")`，`某模组 V2.0.1` → `("某模组 ", "V2.0.1")`。
+/// `Left 4 Dead 2` 这种结尾光秃秃的数字不算（没有 `v` 前缀）；
+/// `Lv5` 也不算（`v` 前面是字母，不是一个独立词）。
+fn split_version_suffix(title: &str) -> Option<(&str, &str)> {
+    let text = title.trim_end();
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes[bytes.len() - 1].is_ascii_digit() {
+        return None;
+    }
+    // 往回吃数字和小数点
+    let mut i = bytes.len();
+    while i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.') {
+        i -= 1;
+    }
+    if i == bytes.len() {
+        return None;
+    }
+    // 数字段不能以点开头（`v.5`）——虽然不太可能，别把奇怪的后缀当版本
+    if bytes[i] == b'.' {
+        return None;
+    }
+    // `v` 和数字之间允许一个空格（`v 1.5`）
+    let mut j = i;
+    while j > 0 && bytes[j - 1] == b' ' {
+        j -= 1;
+    }
+    if j == 0 || !matches!(bytes[j - 1], b'v' | b'V') {
+        return None;
+    }
+    let vpos = j - 1;
+    // `v` 前不能紧挨着英文字母/数字（`Lv5` / `v2v3` 都不算）
+    if vpos > 0 && bytes[vpos - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some((&text[..vpos], &text[vpos..]))
+}
+
+/// 让中文标题末尾的版本号跟原文标题同步。
+///
+/// Steam 工坊页的中文标题是翻译过来的，作者把原文标题改成 `Dead Man v1.5` 后，
+/// 简体中文页往往还停在 `“僵”死之人 v1.3`（抓到的 `cnTitle` 就是这个旧值）。
+/// 原文标题是作者亲手维护的，版本号以它为准：两边都带末尾版本号且不一致时，
+/// 只把中文标题末尾那一截换成原文的，翻译名本身不动。
+///
+/// 任一边没有可识别的版本号就原样返回，不猜、不追加。
+pub fn sync_cn_title_version(title: &str, cn_title: &str) -> String {
+    let cn = cn_title.trim();
+    if cn.is_empty() {
+        return String::new();
+    }
+    let Some((_, version)) = split_version_suffix(title) else {
+        return cn.to_string();
+    };
+    let Some((cn_head, cn_version)) = split_version_suffix(cn) else {
+        return cn.to_string();
+    };
+    if cn_version.eq_ignore_ascii_case(version) {
+        return cn.to_string();
+    }
+    format!("{cn_head}{version}")
+}
+
 impl FolderMeta {
     /// 用工坊解析结果补齐缺的字段（已有值不覆盖）。
     ///
@@ -497,6 +562,13 @@ impl FolderMeta {
                 if !title.is_empty() {
                     self.cn_title = Some(title.to_string());
                 }
+            }
+        }
+        // 工坊中文页的标题比原文标题慢一拍（版本号还停在旧版）：以原文为准同步末尾版本号
+        if let Some(cn) = self.cn_title.as_deref() {
+            let synced = sync_cn_title_version(self.title.as_deref().unwrap_or(""), cn);
+            if synced != cn {
+                self.cn_title = Some(synced);
             }
         }
         // 作者存 id；昵称单独一份，别把昵称写进 author
@@ -597,6 +669,22 @@ impl FolderMeta {
         }
         if !item.title.trim().is_empty() {
             self.title = Some(item.title.trim().to_string());
+        }
+        // 接口/网页这次带了中文标题就一并刷新（只有空值时不覆盖，保留上次抓到的）
+        if let Some(cn) = item
+            .cn_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|cn| !cn.is_empty())
+        {
+            self.cn_title = Some(cn.to_string());
+        }
+        // 标题改了（多半是作者升了版本），中文标题末尾的版本号跟着原文走
+        if let Some(cn) = self.cn_title.as_deref() {
+            let synced = sync_cn_title_version(self.title.as_deref().unwrap_or(""), cn);
+            if synced != cn {
+                self.cn_title = Some(synced);
+            }
         }
         if !item.author_steam_id.trim().is_empty() {
             self.author = Some(item.author_steam_id.trim().to_string());
@@ -1826,14 +1914,18 @@ fn finish_entry(mut entry: ModEntry, meta: Option<&FolderMeta>) -> ModEntry {
         }
         // 前置关系来自 MOD 自己的 meta.json（下载/校验时抓工坊页存的）
         entry.required_items = meta.required_items.clone();
-        // 中文标题单独挂一份：列表/详情选中「中文」时优先用它，选「原文」时不用
+        // 中文标题单独挂一份：列表/详情选中「中文」时优先用它，选「原文」时不用。
+        // 老的 meta.json 里可能还存着原文升级前的旧版本号（工坊中文页没跟着改），
+        // 读出来时按原文标题同步一次，免得列表已经显示 v1.5、切到中文又退回 v1.3
         if let Some(title) = meta
             .cn_title
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            entry.cn_title = Some(title.to_string());
+            let synced =
+                sync_cn_title_version(entry.workshop_title.as_deref().unwrap_or(""), title);
+            entry.cn_title = Some(synced);
         }
         if entry.author.is_none() {
             entry.author = author_from_meta(meta);
@@ -2312,6 +2404,13 @@ fn load_mod_cached(
         } else {
             list.is_enabled(rel_name, true)
         };
+        // 缓存命中也得对齐一次中文标题的版本号：老缓存里存的可能是原文升版前的旧值
+        if let Some(cn) = entry.cn_title.as_deref() {
+            let synced = sync_cn_title_version(entry.workshop_title.as_deref().unwrap_or(""), cn);
+            if synced != cn {
+                entry.cn_title = Some(synced);
+            }
+        }
         return entry;
     }
 
@@ -3341,5 +3440,106 @@ mod tests {
         // 老 meta.json（没有这个字段）要能读成空依赖，不能报错
         let old: FolderMeta = serde_json::from_str(r#"{"title":"老数据"}"#).unwrap();
         assert!(old.required_items.is_empty());
+    }
+
+    /// 作者把原文标题升了版本、工坊中文页还停在旧版（实测 3838201491：
+    /// 原文 `Dead Man v1.5`、中文 `“僵”死之人 v1.3`）时，中文标题的版本号要跟着原文走。
+    #[test]
+    fn cn_title_version_follows_original_title() {
+        assert_eq!(
+            sync_cn_title_version("Dead Man v1.5", "“僵”死之人 v1.3"),
+            "“僵”死之人 v1.5"
+        );
+        // 大小写不同的同一版本不重写
+        assert_eq!(
+            sync_cn_title_version("Dead Man v1.5", "死人 V1.5"),
+            "死人 V1.5"
+        );
+        // 多段版本号、带空格的写法
+        assert_eq!(
+            sync_cn_title_version("Foo v2.0.1", "福 v1.0"),
+            "福 v2.0.1"
+        );
+        assert_eq!(
+            sync_cn_title_version("Foo V 3", "福 v1"),
+            "福 V 3"
+        );
+        // 中文标题没有版本号：不猜、不追加
+        assert_eq!(
+            sync_cn_title_version("Dead Man v1.5", "“僵”死之人"),
+            "“僵”死之人"
+        );
+        // 原文标题没有版本号：中文那份原样保留
+        assert_eq!(
+            sync_cn_title_version("Dead Man", "“僵”死之人 v1.3"),
+            "“僵”死之人 v1.3"
+        );
+        // 光秃秃的数字不算版本号（`Left 4 Dead 2`），`Lv5` 这种也不碰
+        assert_eq!(
+            sync_cn_title_version("Left 4 Dead 2", "求生之路 3"),
+            "求生之路 3"
+        );
+        assert_eq!(
+            sync_cn_title_version("Hero Lv5", "英雄 Lv1"),
+            "英雄 Lv1"
+        );
+        // 空中文标题保持空串（`finish_entry` 不认空串当标题）
+        assert_eq!(sync_cn_title_version("Dead Man v1.5", "  "), "");
+    }
+
+    /// `fill_workshop` 写入 meta 时就把版本号对齐，新下载的 MOD 不会先存下旧版本号。
+    #[test]
+    fn fill_workshop_syncs_cn_title_version() {
+        let item = crate::workshop::WorkshopItem {
+            id: "3838201491".to_string(),
+            title: "Dead Man v1.5".to_string(),
+            cn_title: Some("“僵”死之人 v1.3".to_string()),
+            ..Default::default()
+        };
+        let mut meta = FolderMeta::default();
+        meta.fill_workshop(&item);
+        assert_eq!(meta.title.as_deref(), Some("Dead Man v1.5"));
+        assert_eq!(meta.cn_title.as_deref(), Some("“僵”死之人 v1.5"));
+
+        // 老 meta.json（cnTitle 还是 v1.3）+ 刷新到 v1.5：两次写入路径都要对齐
+        let mut old = FolderMeta {
+            title: Some("Dead Man v1.4".to_string()),
+            cn_title: Some("“僵”死之人 v1.3".to_string()),
+            ..Default::default()
+        };
+        old.refresh_workshop(&item);
+        assert_eq!(old.title.as_deref(), Some("Dead Man v1.5"));
+        assert_eq!(old.cn_title.as_deref(), Some("“僵”死之人 v1.5"));
+    }
+
+    /// 老的 `meta.json` + 扫描缓存命中时，列表拿到的中文标题也要是同步后的版本号。
+    #[test]
+    fn scan_syncs_stale_cn_title_even_on_cache_hit() {
+        let dir = std::env::temp_dir().join(format!("l4d2_cn_sync_{}", now_millis()));
+        let mod_dir = dir.join("3838201491");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        std::fs::write(mod_dir.join("3838201491.vpk"), b"not a real vpk").unwrap();
+        std::fs::write(
+            mod_dir.join("meta.json"),
+            r#"{"workshopId":"3838201491","title":"Dead Man v1.5","cnTitle":"“僵”死之人 v1.3"}"#,
+        )
+        .unwrap();
+
+        // 第一次：未命中缓存，走 finish_entry
+        let mut cache = ScanCache::load(&dir);
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cache), |_, _| {});
+        assert_eq!(mods[0].workshop_title.as_deref(), Some("Dead Man v1.5"));
+        assert_eq!(mods[0].cn_title.as_deref(), Some("“僵”死之人 v1.5"));
+        cache.save().unwrap();
+
+        // 第二次：文件没动、命中缓存（缓存里存的还是旧中文标题）→ 仍要同步
+        let mut cached = ScanCache::load(&dir);
+        let stale = cached.entries.get_mut("3838201491/3838201491.vpk").unwrap();
+        stale.entry.cn_title = Some("“僵”死之人 v1.3".to_string());
+        let (mods, _) = scan_with(&dir, &AllEnabled, Some(&mut cached), |_, _| {});
+        assert_eq!(cached.hits, 1, "这次应该命中缓存");
+        assert_eq!(mods[0].cn_title.as_deref(), Some("“僵”死之人 v1.5"));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
