@@ -340,6 +340,10 @@ pub struct ModMetaView {
     pub lifetime_subscriptions: Option<u64>,
     pub lifetime_favorited: Option<u64>,
     pub views: Option<u64>,
+    /// 工坊星级 1–5（来自工坊网页；没抓到或没评分是 `None`）
+    pub rating: Option<u8>,
+    /// 工坊评价条数
+    pub rating_count: Option<u64>,
     pub workshop_updated: Option<u64>,
     /// 包内文件数（校验或拆包分析时数出来的；`None` = 这个包还没打开过）
     pub file_count: Option<usize>,
@@ -380,6 +384,8 @@ impl ModMetaView {
             lifetime_subscriptions: meta.lifetime_subscriptions,
             lifetime_favorited: meta.lifetime_favorited,
             views: meta.views,
+            rating: meta.rating,
+            rating_count: meta.rating_count,
             workshop_updated: meta.workshop_updated,
             file_count,
             description: meta.description,

@@ -1021,6 +1021,10 @@ export interface ModMetaView {
   lifetimeSubscriptions: number | null;
   lifetimeFavorited: number | null;
   views: number | null;
+  /** 工坊星级 1–5（来自工坊网页；没抓到或没评分是 null） */
+  rating: number | null;
+  /** 工坊评价条数 */
+  ratingCount: number | null;
   workshopUpdated: number | null;
   /** 包内文件数（校验或拆包分析时数出来的；null = 这个包还没打开过） */
   fileCount: number | null;

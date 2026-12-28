@@ -576,25 +576,11 @@ const workshopSize = computed(() => {
 });
 
 /**
- * 「文件」格：直接读 `meta.json` 里的 `fileCount`（校验或拆包分析时记下的）。
- *
- * 后端不再为这一个数字开一遍 vpk。来源按「谁先有值」排：
- *   1. viewMod.fileCount —— 扫描时从 meta.json 读出的轻量缓存，面板第一帧就有；
- *   2. wsMeta —— meta.json 刚读回来的那份；
- *   3. detail —— 详情接口带回来的（走缓存也要几十 ms）；
- *   4. viewMod.analysis —— 完整的拆包分析（点开详情才算，通常最晚）。
- *
- * 第 1 条是关键：面板刚打开时后几条都还在路上，但列表那条扫描时就带了这个
- * 数字，直接顶上就不会闪一下「读取中」的骨架屏。
+ * 「评分」格：工坊星级与评价条数，读 `meta.json`（校验或补全工坊信息时写入）。
+ * 老数据没有这两个字段 —— 显示「—」，不假装 0 分；下次校验/刷新会补上。
  */
-const fileCount = computed(
-  () =>
-    viewMod.value.fileCount ??
-    wsMeta.value?.fileCount ??
-    detail.value?.fileCount ??
-    viewMod.value.analysis?.fileCount ??
-    null,
-);
+const wsRating = computed(() => wsMeta.value?.rating ?? null);
+const wsRatingCount = computed(() => wsMeta.value?.ratingCount ?? null);
 
 /**
  * 「工坊更新 / 工坊文件 / 内容直链 / 预览图」四格同样第一帧就要显示。
@@ -901,11 +887,6 @@ async function load() {
  * 因为它本来就要读同一棵目录树，判定只是再遍历一遍）。
  */
 const qcReport = computed<QcReport | null>(() => localQc.value ?? detail.value?.qc ?? null);
-/** 「x / y 个文件会被读取」的分母：addoninfo / 封面这类元数据不算，跟 QcDialog 一个口径 */
-const qcContentFiles = computed(() => {
-  const c = qcReport.value?.counts;
-  return c ? Math.max(0, c.fileCount - c.meta) : 0;
-});
 /** 判「无效」才在标签最左边挂红标 */
 const qcInvalid = computed(() => qcReport.value?.verdict === "invalid");
 
@@ -920,6 +901,28 @@ const qcVerdict = computed(() => {
     default:
       return "未质检";
   }
+});
+
+/** 质检条标题：结论一句话（通过 / 提醒 / 不通过） */
+const qcTitle = computed(() => {
+  switch (qcReport.value?.verdict) {
+    case "ok":
+      return "质检通过 · 无冲突";
+    case "warn":
+      return "质检提醒 · 能用但有毛病";
+    case "invalid":
+      return "质检不通过 · 装了不生效";
+    default:
+      return "尚未质检";
+  }
+});
+
+/** 质检条副文案：核对了多少条目、多少会被读取、什么时候检查的 */
+const qcSummary = computed(() => {
+  const report = qcReport.value;
+  if (!report) return "点开看明细，确认这个包会不会生效";
+  const c = report.counts;
+  return `已核对 ${fmtNum(c.fileCount)} 个条目，${fmtNum(c.live)} 个会被游戏读取 · ${formatRelative(report.checkedAt)}`;
 });
 
 /** 重跑质检：结论会写进 meta.json，列表上的红标和筛选跟着变 */
@@ -1190,6 +1193,34 @@ watch(
               <span>{{ error }}</span>
             </div>
 
+            <!--
+              质检入口移到标签行与信息卡之间：它是「装了有没有用」的第一结论，
+              不该压在拆包分析后面要滚大半屏才看到。结论一句话就够（能生效 / 有毛病 /
+              装了没用），明细是一串路径样例，收进 `QcDialog`，点开再看。判定规则来自
+              边界案例详录（E01 空壳、E03 多套一层、E05 目录名写错 …），结论写进
+              meta.json，列表上的红标和「无效」筛选都读那份。
+            -->
+            <section v-if="!viewMod.archive" class="block qc-block">
+              <button
+                class="qc-entry"
+                :class="qcReport?.verdict ?? 'none'"
+                :title="qcSummary"
+                @click="qcOpen = true"
+              >
+                <span class="qc-entry-badge">
+                  <Icon name="shield" :size="16" />
+                </span>
+                <span class="qc-entry-text">
+                  <span class="qc-entry-title">{{ qcTitle }}</span>
+                  <span class="qc-entry-sub">{{ qcSummary }}</span>
+                </span>
+                <span class="qc-entry-go">
+                  查看明细
+                  <Icon name="chevronRight" :size="12" />
+                </span>
+              </button>
+            </section>
+
             <dl class="kv">
               <div><dt>作者</dt><dd>{{ authorName || "未知" }}</dd></div>
               <div>
@@ -1208,11 +1239,12 @@ watch(
                 <dd :title="formatRelative(mod.publishedAt)">{{ formatDate(mod.publishedAt) }}</dd>
               </div>
               <div>
-                <dt>文件</dt>
-                <dd>
-                  <span v-if="loading && fileCount === null" class="skeleton inline" />
-                  <template v-else>{{ fileCount === null ? "—" : `${fmtNum(fileCount)} 个` }}</template>
+                <dt>评分</dt>
+                <dd v-if="wsRating !== null" :title="wsRatingCount !== null ? `${fmtNum(wsRatingCount)} 条评价` : '工坊星级'">
+                  <span class="rating-star">★</span> {{ wsRating.toFixed(1) }}
+                  <span v-if="wsRatingCount" class="aside">{{ fmtNum(wsRatingCount) }} 条评价</span>
                 </dd>
+                <dd v-else class="aside" title="工坊评分；校验或刷新工坊信息后写入">—</dd>
               </div>
               <div>
                 <dt>来源</dt>
@@ -1498,30 +1530,6 @@ watch(
               <p v-else class="analysis-empty">
                 {{ loading ? "正在读取 VPK 目录树…" : "还没有拆包记录，点「立即分析」读一下 VPK 的目录树。" }}
               </p>
-            </section>
-
-            <!--
-              质检入口。结论一句话就够（能生效 / 有毛病 / 装了没用），明细是一串
-              路径样例，铺在抽屉里会把这以下的指纹、完整信息顶走很远——所以收进
-              `QcDialog`，点开再看。判定规则来自边界案例详录（E01 空壳、E03 多套
-              一层、E05 目录名写错 …），结论写进 meta.json，列表上的红标和「无效」
-              筛选都读那份。
-            -->
-            <section v-if="!viewMod.archive" class="block">
-              <button class="qc-entry" :class="qcReport?.verdict ?? 'none'" @click="qcOpen = true">
-                <Icon name="shield" :size="13" class="qc-entry-icon" />
-                <span class="qc-entry-label">质检</span>
-                <span class="qc-entry-verdict">{{ qcVerdict }}</span>
-                <span v-if="qcReport" class="qc-entry-meta">
-                  {{ qcReport.counts.live }} / {{ qcContentFiles }} 个文件会被读取
-                  · {{ formatRelative(qcReport.checkedAt) }}
-                </span>
-                <span v-else class="qc-entry-meta">点开看明细</span>
-                <span class="qc-entry-go">
-                  <Icon name="eye" :size="12" />
-                  详情
-                </span>
-              </button>
             </section>
 
             <!--
@@ -1889,9 +1897,16 @@ watch(
   color: var(--text);
 }
 
+/* 面板内容照常滚动，但不显示右侧滚动条（460px 窄栏不挤占内容宽度） */
 .scroll {
   flex: 1;
   overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
 }
 
 .hero {
@@ -2237,6 +2252,11 @@ watch(
 
 .kv > div {
   min-width: 0;
+}
+
+.rating-star {
+  color: #e0a11e;
+  margin-right: 1px;
 }
 
 dt {
@@ -3010,85 +3030,124 @@ dd {
   font-weight: 600;
 }
 
-/* 质检入口：窄成一行按钮，明细在 QcDialog 里 */
+/* 质检入口：结论卡片（圆形徽标 + 结论 + 副文案 + 查看明细），明细在 QcDialog 里 */
+/* 放在标签行与信息卡之间：上边比通用 .block 略紧，贴近 chips */
+.qc-block {
+  margin-top: 14px;
+}
+
 .qc-entry {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   width: 100%;
-  padding: 9px 10px;
-  border-radius: 8px;
+  padding: 9px 10px 9px 11px;
+  border-radius: 12px;
   border: 1px solid var(--border);
-  background: var(--fill);
+  background: var(--fill-soft);
   color: var(--text-2);
-  font-size: 12px;
   text-align: left;
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease;
 }
 
 .qc-entry:hover {
-  background: var(--hover);
   border-color: var(--border-strong);
 }
 
-.qc-entry-icon {
-  color: var(--text-3);
-  flex: 0 0 auto;
-}
-
-.qc-entry-label {
-  font-weight: 600;
-  color: var(--text);
-  flex: 0 0 auto;
-}
-
-/* 结论色：只有「有毛病」「装了没用」两档上色，正常那份保持中性，
-   否则一屏里三行绿色会抢走标签和指纹的注意力 */
-.qc-entry-verdict {
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
+.qc-entry-badge {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  border-radius: 50%;
+  background: var(--fill);
   color: var(--text-2);
-  flex: 0 0 auto;
 }
 
-.qc-entry.warn .qc-entry-verdict {
-  color: var(--warn-text);
-  background: var(--warn-soft);
-  border-color: var(--warn-soft);
-}
-
-.qc-entry.invalid .qc-entry-verdict {
-  color: var(--danger-text);
-  background: var(--danger-soft);
-  border-color: var(--danger-line);
-}
-
-.qc-entry-meta {
+.qc-entry-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
   min-width: 0;
+}
+
+.qc-entry-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--text-3);
+}
+
+.qc-entry-sub {
   font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .qc-entry-go {
-  margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  height: 26px;
+  padding: 0 8px 0 10px;
   flex: 0 0 auto;
-  color: var(--text-3);
-  font-size: 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 11.5px;
+  transition: border-color 0.14s ease, color 0.14s ease;
 }
 
 .qc-entry:hover .qc-entry-go {
-  color: var(--text-2);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* 结论配色：通过=绿、提醒=黄、不通过=红；未质检保持中性 */
+.qc-entry.ok {
+  border-color: var(--ok-line);
+  background: var(--ok-soft);
+}
+
+.qc-entry.warn {
+  border-color: var(--warn-line);
+  background: var(--warn-soft);
+}
+
+.qc-entry.invalid {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+}
+
+.qc-entry.ok .qc-entry-badge,
+.qc-entry.warn .qc-entry-badge,
+.qc-entry.invalid .qc-entry-badge {
+  background: var(--panel);
+}
+
+.qc-entry.ok .qc-entry-badge,
+.qc-entry.ok .qc-entry-title {
+  color: var(--ok-text);
+}
+
+.qc-entry.warn .qc-entry-badge,
+.qc-entry.warn .qc-entry-title {
+  color: var(--warn-text);
+}
+
+.qc-entry.invalid .qc-entry-badge,
+.qc-entry.invalid .qc-entry-title {
+  color: var(--danger-text);
 }
 
 /* 底部固定条：文件名 + 定位。只显示库内相对路径，绝对路径留给「完整字段」 */

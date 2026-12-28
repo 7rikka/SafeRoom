@@ -1592,6 +1592,8 @@ export const mockApi = {
       lifetimeSubscriptions: 41_003,
       lifetimeFavorited: 1_260,
       views: 3_120_000,
+      rating: 4.6,
+      ratingCount: 1284,
       workshopUpdated: mod.publishedAt,
       fileCount: 137,
       description: mod.workshopDescription,

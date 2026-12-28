@@ -99,6 +99,10 @@ pub struct FolderMeta {
     pub lifetime_favorited: Option<u64>,
     /// 不重复访客数（接口字段就叫 `views`）
     pub views: Option<u64>,
+    /// 工坊星级 1–5（来自工坊网页评分图；没抓到或没评分是 `None`）
+    pub rating: Option<u8>,
+    /// 工坊评价条数（来自工坊网页 `numRatings`）
+    pub rating_count: Option<u64>,
     /// VPK 的 sha1（内容身份）。
     ///
     /// 文件名会变（`_v1` 后缀、重命名），addoninfo 里的 version 作者也常常不写，
@@ -563,6 +567,12 @@ impl FolderMeta {
         if self.views.is_none() {
             self.views = Some(item.views);
         }
+        if self.rating.is_none() {
+            self.rating = item.rating;
+        }
+        if self.rating_count.is_none() {
+            self.rating_count = item.rating_count;
+        }
         if self.workshop_updated.is_none() {
             self.workshop_updated = Some(item.time_updated).filter(|v| *v > 0);
         }
@@ -637,6 +647,14 @@ impl FolderMeta {
             if value > 0 {
                 *slot = Some(value);
             }
+        }
+        // 评分来自工坊网页，抓不到就是 `None`：这次没抓到（网络差 / 页面变了）
+        // 保持原值，别把上次抓到的评分洗掉。
+        if item.rating.is_some() {
+            self.rating = item.rating;
+        }
+        if item.rating_count.is_some() {
+            self.rating_count = item.rating_count;
         }
         // 前置也会被作者改（加了新依赖 / 去掉旧的），刷新时以工坊为准；
         // 这次没抓到网页就保持原值，别把已有依赖洗空。
