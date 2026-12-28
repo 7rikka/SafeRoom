@@ -20,18 +20,28 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon.png");
 
-    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let res = out.join("icon.res");
-    let rc = find_rc().expect("Windows SDK rc.exe not found");
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    // 仅 Windows 上把图标嵌进 exe 资源（任务栏 / Alt+Tab 读的是 exe 资源而非窗口图标）。
+    // 没装 Windows SDK（找不到 rc.exe）时降级跳过，不影响正常运行与编译。
+    #[cfg(not(windows))]
+    return;
+    #[cfg(windows)]
+    {
+        let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+        let res = out.join("icon.res");
+        let Some(rc) = find_rc() else {
+            println!("cargo:warning=Windows SDK rc.exe not found; skip embedding exe icon");
+            return;
+        };
+        let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 
-    let status = Command::new(&rc)
-        .current_dir(&root)
-        .args(["/nologo", "/fo"])
-        .arg(&res)
-        .arg("assets\\icon.rc")
-        .status()
-        .expect("failed to launch rc.exe");
-    assert!(status.success(), "rc.exe failed with {status}");
-    println!("cargo:rustc-link-arg={}", res.display());
+        let status = Command::new(&rc)
+            .current_dir(&root)
+            .args(["/nologo", "/fo"])
+            .arg(&res)
+            .arg("assets\\icon.rc")
+            .status()
+            .expect("failed to launch rc.exe");
+        assert!(status.success(), "rc.exe failed with {status}");
+        println!("cargo:rustc-link-arg={}", res.display());
+    }
 }

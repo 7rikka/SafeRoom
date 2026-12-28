@@ -2,7 +2,6 @@
 * text=auto
 
 .githooks/* text eol=lf
-scripts/*.mjs text eol=lf
 
 # 二进制，别做换行转换 / diff
 *.png binary
