@@ -1804,7 +1804,8 @@ pub fn detail_drawer(s: &App, k: &Kit) -> Option<El> {
         content = content.child(vb);
     }
     content = content.child(unpack_block(s, m));
-    content = content.child(qc_entry(&root, m).mt(2.0));
+    // 主线质检入口也是 .block（margin-top: 18px），与上下区块间距保持一致
+    content = content.child(qc_entry(&root, m).mt(18.0));
     content = content.child(sha_block(m));
     let unpack_addon = s
         .detail_unpack
