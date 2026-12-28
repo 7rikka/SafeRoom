@@ -130,6 +130,7 @@ pub enum CheckState {
     Skip,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct CheckItem {
     pub id: &'static str,
     pub label: &'static str,

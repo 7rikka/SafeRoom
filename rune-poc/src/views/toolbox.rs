@@ -5,7 +5,7 @@ use rune_kit::{Kit, Slider, TextInput};
 
 use crate::icons::{
     ALERT, ARROW_DOWN, ARROW_UP, AUDIO, BAN, CHECK, CHEVRON_DOWN, COPY, CROSSHAIR, DOWNLOAD,
-    EXTERNAL, FILE, FILTER, FOLDER, IMAGE, INFO, LAYERS, PACKAGE, PENCIL, PLAY, PLUS, REFRESH,
+    EXTERNAL, FILE, FILTER, FOLDER, IMAGE, INFO, LAYERS, PACKAGE, PLAY, PLUS, REFRESH,
     SEARCH, SERVERS, SHIELD, SPRAY, STAR, STEAMID, TRASH, USER, VPK, WRENCH, X,
 };
 use super::library::toggle_switch;
@@ -190,7 +190,7 @@ fn steamid_pane(s: &App, k: &Kit) -> El {
             ),
     );
     // .field：label mb5 / input / hint mt5，field mb12
-    let mut field = col()
+    let field = col()
         .w_full()
         .mb(12.0)
         .child(
@@ -394,7 +394,6 @@ fn crosshair_pane(s: &App, k: &Kit) -> El {
         .unwrap_or(Color::WHITE);
     let color = rgb.alpha(xh.alpha as f32 / 255.0);
 
-    let clamp_u8 = |v: i32| -> u8 { v.clamp(0, 255) as u8 };
 
     // ---- 第一栏：预览 ----
     let head1 = row()
@@ -3672,7 +3671,7 @@ fn spray_hd_tag(k: &Kit, active: bool) -> El {
 
 /// 选 1020×1020 高清档时，主线会强制 DXT1 + 关闭 mipmap；点回普通尺寸时保留当前格式。
 fn spray_pick_file() -> impl Fn(&mut App, &mut Tx) + 'static {
-    |s: &mut App, tx: &mut Tx| {
+    |_s: &mut App, tx: &mut Tx| {
         let options = rune::FileDialogOptions {
             title: "添加图片".to_owned(),
             filters: vec![(
@@ -5193,7 +5192,7 @@ fn srv_mark_chip(label: &str, fg: Color, bg: Color, bd: Color) -> El {
         )
 }
 
-fn srv_alert(k: &Kit, msg: &str) -> El {
+fn srv_alert(_k: &Kit, msg: &str) -> El {
     row()
         .w_full()
         .center_y()
@@ -7228,7 +7227,7 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             });
-        let mut toolbar = row()
+        let toolbar = row()
             .w_full()
             .center_y()
             .justify_between()
@@ -7869,14 +7868,6 @@ fn soundcache_pane(s: &App, k: &Kit) -> El {
     card
 }
 
-fn accent_text_color() -> Color {
-    crate::theme::tok::accent_text()
-}
-
-fn grid_has_children(counts: &[[usize; 4]]) -> bool {
-    counts.iter().any(|c| c.iter().sum::<usize>() > 0)
-}
-
 fn placeholder_pane(k: &Kit, idx: usize) -> El {
     let c = &k.c;
     let t = &tabs()[idx];
@@ -7904,7 +7895,6 @@ fn placeholder_pane(k: &Kit, idx: usize) -> El {
 }
 
 pub fn toolbox_view(s: &App, k: &Kit) -> El {
-    let c = &k.c;
     let exp = s.settings.experimental_features != Some(false);
     let active_tab = if !exp && matches!(s.tool_tab, 6 | 7) { 0 } else { s.tool_tab };
     let pane = match active_tab {

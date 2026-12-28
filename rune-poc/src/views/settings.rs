@@ -2708,7 +2708,6 @@ fn sec_library(s: &App, k: &Kit) -> El {
 }
 fn sec_verify(s: &App, k: &Kit) -> El {
     let t = crate::theme::cur();
-    let c = &k.c;
     let badge = if s.audit_running {
         Some(chip_accent("校验中", k))
     } else if s.last_verify.is_some() {
@@ -3310,7 +3309,7 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
         .map(|g| g.percent.clamp(0.0, 100.0))
         .unwrap_or(0.0);
 
-    let mut head = row()
+    let head = row()
         .w_full()
         .center_y()
         .justify_between()
@@ -3546,7 +3545,6 @@ fn sec_ip_optimize(s: &App, k: &Kit) -> El {
 fn sec_netcheck(s: &App, k: &Kit) -> El {
     let c = crate::theme::cur();
     let t_border_strong = k.c.border_strong;
-    let tb = k.c.border_base;
     let badge = if s.net_busy {
         pill("测试中", Tone::Neutral, k)
     } else if let Some(r) = &s.net_report {
@@ -3895,7 +3893,7 @@ fn sec_debug(s: &App, k: &Kit) -> El {
     } else {
         shortcut.clone()
     };
-    let mut key_btn = row()
+    let key_btn = row()
         .min_w(150.0)
         .h(34.0)
         .px(14.0)
@@ -4011,7 +4009,6 @@ fn sec_debug(s: &App, k: &Kit) -> El {
 }
 
 fn sec_download(s: &App, k: &Kit) -> El {
-    let c = &k.c;
     let threads = s_u32(s.settings.download_threads, 4);
     let badge = if threads > 1 {
         pill(&format!("{threads} 线程"), Tone::Ok, k)
@@ -4827,36 +4824,6 @@ fn sec_gamedir(s: &App, k: &Kit) -> El {
         ))
 }
 
-fn save_gamedir(s: &mut App) {
-    let v = s.set_gamedir_input.text.trim().to_owned();
-    s.settings.game_dir = if v.is_empty() { None } else { Some(v) };
-}
-
-fn has_phrase(text: &str, phrase: &str) -> bool {
-    text.contains(phrase)
-}
-
-fn toggle_phrase(text: &mut String, phrase: &str) {
-    if let Some(pos) = text.find(phrase) {
-        let end = pos + phrase.len();
-        let before = text[..pos].trim_end().to_owned();
-        let rest = text[end..].trim_start().to_owned();
-        *text = if before.is_empty() {
-            rest
-        } else if rest.is_empty() {
-            before
-        } else {
-            format!("{before} {rest}")
-        };
-    } else {
-        let t = text.trim_end().to_owned();
-        *text = if t.is_empty() {
-            phrase.to_owned()
-        } else {
-            format!("{t} {phrase}")
-        };
-    }
-}
 fn sec_args(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let raw = s.set_args_input.text.clone();
@@ -5244,7 +5211,7 @@ fn sec_args(s: &App, k: &Kit) -> El {
                 .color(c.text_faint),
         );
 
-    let mut args_input = TextArea::new(&s.set_args_input)
+    let args_input = TextArea::new(&s.set_args_input)
         .placeholder("-novid -console -windowed -noborder")
         .rows(2)
         .width(None)

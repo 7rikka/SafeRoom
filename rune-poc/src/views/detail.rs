@@ -13,7 +13,6 @@ use rune::{
 };
 use rune_kit::Kit;
 
-use crate::audit::ModCheck;
 use crate::data::{self, resolve_inside, ModItem};
 use crate::icons::{
     ALERT, AUDIO, COPY, DOWNLOAD, EYE, EXTERNAL, FILE, FOLDER, IMAGE, MAP, MODEL, PACKAGE,
@@ -150,6 +149,7 @@ fn mod_meta(root: &Path, key: &str, wid: &str) -> Option<serde_json::Value> {
     None
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 struct QcInfo {
     cls: &'static str,
     verdict: &'static str,

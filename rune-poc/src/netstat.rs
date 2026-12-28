@@ -317,6 +317,7 @@ fn session_bucket(kind: NetKind) -> Bucket {
     }
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct Snapshot {
     pub session: [Bucket; 7],
     pub today: [Bucket; 7],
@@ -364,6 +365,7 @@ pub fn reset() {
 // 计费网络判定（Rune 原型简化：只保留界面需要的字段；Windows 上系统未提供时按不计费处理）
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Clone, Debug)]
 pub struct NetCost {
     /// 计费（按流量收费 / 系统标记了按流量计费）

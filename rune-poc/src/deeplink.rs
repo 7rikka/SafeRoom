@@ -22,6 +22,7 @@ pub struct DeepLink {
     pub kind: LinkKind,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 /// 一次深链的结果，给界面提示用。
 #[derive(Debug, Clone)]
 pub struct Notice {

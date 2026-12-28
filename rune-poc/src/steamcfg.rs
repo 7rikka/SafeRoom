@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 const APP_ID: &str = "550";
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct SyncReport {
     pub path: String,
     pub account_id: String,

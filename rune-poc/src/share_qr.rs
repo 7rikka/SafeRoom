@@ -3,7 +3,7 @@
 //! 生成用 `qrcode`（容错 M，太长退到 L），白底 + 四周静区，保存成 PNG 给手机扫；
 //! 识别用 `rqrr`，图片先缩到 1024 以内并转灰度，避免手机大截图解码卡顿。
 
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, ImageFormat, Rgb};
 use qrcode::QrCode;
 
 /// 把分享码画成 220px 以上、白底带静区的 PNG

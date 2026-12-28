@@ -173,15 +173,9 @@ impl Fit {
             Self::Stretch => "stretch",
         }
     }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Cover => "裁剪铺满",
-            Self::Contain => "完整留边",
-            Self::Stretch => "拉伸变形",
-        }
-    }
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Clone)]
 pub struct Source {
     pub path: String,
@@ -214,6 +208,7 @@ pub struct SprayOpts {
     pub out_path: PathBuf,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct Built {
     pub vtf: Vec<u8>,
     pub vmt: String,
@@ -636,17 +631,6 @@ fn write_level(out: &mut Vec<u8>, rgba: &[u8], w: usize, h: usize, format: Pixel
         }
         _ => unreachable!(),
     }
-}
-
-pub fn build_vtf(
-    width: u32,
-    height: u32,
-    rgba: &[u8],
-    format: PixelFormat,
-    mipmaps: bool,
-    version: VtfVersion,
-) -> Result<Vec<u8>, String> {
-    build_vtf_frames(width, height, &[rgba], format, mipmaps, version)
 }
 
 /// 多帧 VTF：`frames` 每项都是 `width*height*4` 的 RGBA，帧顺序即播放顺序。

@@ -23,6 +23,7 @@ const API_URL: &str = "https://api.steampowered.com/IGameServersService/GetServe
 const FETCH_LIMIT: usize = 10_000;
 const PING_BUDGET: usize = 200;
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Clone)]
 pub struct ServerInfo {
     pub addr: String,

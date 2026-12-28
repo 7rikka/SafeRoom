@@ -171,12 +171,6 @@ pub struct CdnProgress {
     pub total: usize,
 }
 
-pub fn measure(settings: &crate::data::SettingsFile) -> Result<Vec<CdnNode>, String> {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let progress = std::sync::Mutex::new(CdnProgress::default());
-    measure_with(settings, &cancel, &progress)
-}
-
 /// 带取消与进度的测速：查 DoH 占前 30%，逐个 TCP 握手占余下 70%。
 pub fn measure_with(
     settings: &crate::data::SettingsFile,

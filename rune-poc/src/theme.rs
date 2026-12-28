@@ -36,19 +36,6 @@ impl Skin {
             Skin::Wuli => "wuli",
         }
     }
-    pub fn from_key(s: &str) -> Option<Skin> {
-        match s {
-            "liubai" => Some(Skin::Liubai),
-            "wuli" => Some(Skin::Wuli),
-            _ => None,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Skin::Liubai => "留白",
-            Skin::Wuli => "雾璃",
-        }
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,10 +97,6 @@ impl Accent {
     /// 自定义配色的默认色对（主色 / 副色）
     pub fn default_custom() -> [Color; 2] {
         [c("#8b5cf6"), c("#06b6d4")]
-    }
-    /// 雾璃配色：`(主色, 第二色, 亮档, 深档)`，浅色版与深色版
-    fn cols(self, dark: bool) -> (Color, Color, Color, Color) {
-        self.cols_with(dark, Self::default_custom())
     }
     /// 带自定义色对的配色解析：`Custom` 时主色=用户主色、副色=用户副色，
     /// 亮档 / 深档由主色提亮 / 压暗派生（深色下亮档自动提亮，暗底上也看得清）。
@@ -314,6 +297,7 @@ impl Appearance {
 // 解析后的颜色令牌
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 /// 一套外观解析出来的颜色。字段覆盖主线两张皮肤表里用到的全部变量，外加 Rune 需要的基础色。
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {

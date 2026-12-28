@@ -90,7 +90,7 @@ fn header(k: &Kit, title: &str, sub: &str, close: impl Fn(&mut App, &mut Tx) + '
         .child(close_btn(k, close))
 }
 
-fn error_box(k: &Kit, msg: &str) -> El {
+fn error_box(_k: &Kit, msg: &str) -> El {
     row()
         .w_full()
         .items_start()
@@ -338,7 +338,7 @@ pub fn bundle_dialog(s: &App, k: &Kit) -> Option<El> {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "还没有选择备份包".to_owned());
         let has_zip = d.zip_path.is_some();
-        let mut picker = row()
+        let picker = row()
             .w_full()
             .center_y()
             .gap(8.0)
@@ -639,7 +639,6 @@ pub fn bundle_dialog(s: &App, k: &Kit) -> Option<El> {
     ))
 }
 
-const VSTEP_KEYS: [&str; 5] = ["workshop", "version", "cover", "paths", "sha1"];
 const VSTEP_TITLES: [&str; 5] = [
     "查工坊数据",
     "比对版本",

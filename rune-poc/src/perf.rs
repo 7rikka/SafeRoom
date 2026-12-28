@@ -5,7 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, Color, El, Shadow, Shape, Side, TextStyle, Tx, canvas, col, el, row, text,
+    Align, El, Shadow, Shape, Side, TextStyle, Tx, canvas, col, el, row, text,
 };
 use rune_kit::Kit;
 

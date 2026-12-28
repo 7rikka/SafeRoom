@@ -7,7 +7,6 @@ use std::sync::Arc;
 use rune::{Image, ImageCache};
 use serde::{Deserialize, Serialize};
 
-use crate::MOD_ROOT;
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -1446,15 +1445,6 @@ pub fn steam_status() -> SteamStatus {
     steam_win::read()
 }
 
-/// 收藏列表条数（`%APPDATA%\com.saferoom.app\favorites.json` 的 items 长度）
-pub fn favorites_count() -> usize {
-    let v: serde_json::Value = read_json(config_dir().join("favorites.json"));
-    v.get("items")
-        .and_then(|i| i.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0)
-}
-
 // ---------------------------------------------------------------------------
 // 下载任务记录（%APPDATA%\com.saferoom.app\downloads.json）
 // ---------------------------------------------------------------------------
@@ -1575,9 +1565,3 @@ pub fn edit_downloads(f: impl FnOnce(&mut Vec<serde_json::Value>)) -> Result<(),
     std::fs::rename(&tmp, &path).map_err(|e| format!("替换 downloads.json 失败：{e}"))
 }
 
-/// 记一条新完成的下载任务（插到最前面）
-pub fn prepend_download_task(task: serde_json::Value) -> Result<(), String> {
-    edit_downloads(move |tasks| {
-        tasks.insert(0, task);
-    })
-}

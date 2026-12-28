@@ -28,20 +28,6 @@ impl VpkEntry {
         self.preload.len() as u64 + self.length as u64
     }
 
-    /// 路径的目录部分（不含文件名）
-    pub fn dir(&self) -> &str {
-        match self.path.rfind('/') {
-            Some(i) => &self.path[..i],
-            None => "",
-        }
-    }
-
-    pub fn file_name(&self) -> &str {
-        match self.path.rfind('/') {
-            Some(i) => &self.path[i + 1..],
-            None => &self.path,
-        }
-    }
 }
 
 pub struct Vpk {

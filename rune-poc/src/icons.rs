@@ -160,11 +160,6 @@ pub static HOME: Icon = Icon {
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 3l8 7.5"/><path d="M6.2 9.6V20h11.6V9.6"/><path d="M10 20v-5.2h4V20"/></g>"#,
 };
-pub static STORE: Icon = Icon {
-    name: "sr-store",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h14A1.5 1.5 0 0 0 20.5 19V9.5"/><path d="M2.6 9.5 5.2 4h13.6l2.6 5.5z"/><path d="M9.6 13.4a2.4 2.4 0 0 0 4.8 0"/></g>"#,
-};
 pub static PLUS: Icon = Icon {
     name: "sr-plus",
     view: 24.0,
@@ -194,11 +189,6 @@ pub static WRENCH: Icon = Icon {
     name: "sr-wrench",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a3.9 3.9 0 0 0 5 5L21 12l-3 3-8.5 8.5-2.5-2.5L15 13l-2-2-8 8 2.5 2.5"/><path d="M14.7 6.3 18 3l3 3-3.3 3.3"/></g>"#,
-};
-pub static SERVER: Icon = Icon {
-    name: "sr-server",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" width="18" height="7" rx="2"/><rect x="3" y="13.5" width="18" height="7" rx="2"/><path d="M7 7h.01M7 17h.01"/></g>"#,
 };
 pub static PENCIL: Icon = Icon {
     name: "sr-pencil",
@@ -334,11 +324,6 @@ pub static WORKSHOP: Icon = Icon {
     name: "sr-workshop",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.4"/><path d="M3.6 12h16.8"/><path d="M12 3.6c2.6 2.5 2.6 14.4 0 16.8"/><path d="M12 3.6c-2.6 2.5-2.6 14.4 0 16.8"/></g>"#,
-};
-pub static GROUPS: Icon = Icon {
-    name: "sr-groups",
-    view: 24.0,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.6 7.6a2 2 0 0 1 2-2h3.4a2 2 0 0 1 1.5.7l1.5 1.9h5.4a2 2 0 0 1 2 2v7.2a2 2 0 0 1-2 2H5.6a2 2 0 0 1-2-2z"/></g>"#,
 };
 pub static LISTS: Icon = Icon {
     name: "sr-lists",

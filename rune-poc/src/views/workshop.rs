@@ -183,65 +183,6 @@ fn hist_btn(
     }
 }
 
-fn browse_pager(s: &App, k: &Kit, total_pages: u32) -> El {
-    let c = &k.c;
-    row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .gap(8.0)
-        .flex_wrap()
-        .child(
-            row()
-                .center_y()
-                .gap(8.0)
-                .child(
-                    text(format!(
-                        "共 {} 条 · 第 {} / {} 页",
-                        s.ws_browse_total,
-                        s.ws_browse_page.min(total_pages),
-                        total_pages
-                    ))
-                    .font(TextStyle::new(11.0, 500.0))
-                    .color(c.text_muted),
-                )
-                .child(if s.ws_browse_busy {
-                    text("刷新中…".to_owned())
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(c.text_faint)
-                } else {
-                    row()
-                }),
-        )
-        .child(
-            row()
-                .center_y()
-                .gap(6.0)
-                .child(button(
-                    k,
-                    "上一页",
-                    None,
-                    BtnKind::Ghost,
-                    true,
-                    |s: &mut App, _tx: &mut Tx| {
-                        let p = s.ws_browse_page.saturating_sub(1).max(1);
-                        s.ws_browse(p);
-                    },
-                ))
-                .child(button(
-                    k,
-                    "下一页",
-                    None,
-                    BtnKind::Ghost,
-                    true,
-                    move |s: &mut App, _tx: &mut Tx| {
-                        let p = (s.ws_browse_page + 1).min(total_pages);
-                        s.ws_browse(p);
-                    },
-                )),
-        )
-}
-
 fn hue_of(text: &str) -> u32 {
     let mut h: u32 = 0;
     for u in text.encode_utf16() {
@@ -803,7 +744,7 @@ fn browse_pane(s: &App, k: &Kit) -> El {
                 })),
         )
         .child({
-            let mut cb = row()
+            let cb = row()
                 .center_y()
                 .gap(5.0)
                 .child(
@@ -1142,8 +1083,6 @@ fn browse_pane(s: &App, k: &Kit) -> El {
     }
     list_card = list_card.child(results);
     if total_pages > 1 {
-        let prev_on = page > 1 && !s.ws_browse_busy;
-        let next_on = page < total_pages && !s.ws_browse_busy;
         let p = page;
         let tp = total_pages;
         list_card = list_card.child(
@@ -2959,7 +2898,6 @@ fn plain_desc(raw: &str) -> String {
 }
 
 pub fn workshop_view(s: &App, k: &Kit) -> El {
-    let c = &k.c;
     let pane = if s.ws_tab == 0 {
         browse_pane(s, k)
     } else {

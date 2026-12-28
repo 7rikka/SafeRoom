@@ -463,16 +463,6 @@ fn qc_summary(mc: &ModCheck) -> String {
     }
 }
 
-/// 后台线程入口：对一批 MOD 做指定检查（不可取消、无进度回调；保留给旧调用方）。
-pub fn run(
-    root: &Path,
-    kind: JobKind,
-    items: &[(String, String, u64)],
-) -> JobOutcome {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    run_with(root, kind, items, &cancel, &std::sync::Mutex::new(AuditProgress::default()))
-}
-
 /// 带进度与取消检查的后台线程入口：每扫完一条写一次进度，`cancel` 置位时
 /// 等当前这条跑完就停（和主线「当前这条跑完就停」一致）。
 pub fn run_with(

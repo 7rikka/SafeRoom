@@ -28,6 +28,7 @@ impl VtfResource {
     }
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct VtfInfo {
     pub path: PathBuf,
     pub file_name: String,

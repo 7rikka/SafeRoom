@@ -10,12 +10,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rune::{
-    Align, Anim, AppSpec, Color, Curve, Cx, Drag, Easing, El, FrameOutcome, Icon, Image, ImageCache,
-    Live, Phase, Shadow, Shape, Side, TextStyle, Titlebar, Tx, Waker, canvas, col, el, hex, icon,
+    Anim, AppSpec, Color, Curve, Cx, Easing, El, FrameOutcome, Icon, ImageCache,
+    Live, Shadow, TextStyle, Titlebar, Tx, Waker, col, el, hex, icon,
     row, text,
 };
 use rune_kit::Kit;
-use serde::Deserialize;
 
 mod accel;
 mod archive;
@@ -72,7 +71,6 @@ use net::WorkshopItem;
 use perf::{PerfView, perf_readout};
 use theme::{Accent, Appearance, MotionEase, MotionEffect, Skin, build_kit, version_tag};
 
-const DATA_DIR: &str = r"D://mod//.saferoom";
 const MOD_ROOT: &str = r"D://mod";
 
 const CELL_W: f32 = 272.0;
@@ -136,8 +134,7 @@ enum ConfirmAction {
     ClearDownloads,
     CancelAllDownloads,
     ResetTraffic,
-    ImportBundle(PathBuf),
-    UnsubscribeMod { id: String, title: String },
+    UnsubscribeMod { id: String },
     WriteSteamArgs,
     StartUpdateCheck,
     RunAudit { kind: JobKind, files: Option<Vec<String>> },
@@ -188,7 +185,6 @@ enum MenuAct {
     None,
     OpenDetail(usize),
     Toggle(usize),
-    RenameMod(usize),
     Verify,
     Qc,
     AuditFiles { kind: crate::audit::JobKind, files: Vec<String> },
@@ -2499,7 +2495,7 @@ impl App {
             confirm_text: "取消订阅".to_owned(),
             cancel_text: "保留".to_owned(),
             danger: true,
-            action: ConfirmAction::UnsubscribeMod { id, title },
+            action: ConfirmAction::UnsubscribeMod { id },
         });
     }
 
@@ -3115,25 +3111,6 @@ impl App {
         } else {
             self.dl_items_open.push(key.to_owned());
         }
-    }
-
-    /// 打开 VPK：输入框为空时从当前库挑第一个 .vpk
-    fn open_vpk(&mut self) {
-        self.vpk_error = None;
-        self.vpk_preview = None;
-        self.vpk_msg = None;
-        let mut raw = self.vpk_input.text.trim().to_owned();
-        if raw.is_empty() {
-            if let Some(lib) = self.settings.active_library() {
-                raw = find_first_vpk(Path::new(&lib.path)).unwrap_or_default();
-            }
-        }
-        if raw.is_empty() {
-            self.vpk = None;
-            self.vpk_error = Some("请先填入 .vpk 文件路径".to_owned());
-            return;
-        }
-        self.open_vpk_path(&raw);
     }
 
     /// 打开指定路径的 VPK（文件对话框选中的文件也走这里）
@@ -5220,42 +5197,6 @@ impl App {
         }
     }
 
-    fn confirm_import_bundle(&mut self, path: PathBuf) {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        self.confirm = Some(ConfirmBox {
-            title: "导入配置备份？".to_owned(),
-            message: format!("将用 {name} 覆盖本机配置目录里的同名文件（覆盖前会先备份当前文件）。"),
-            detail: "导入后需要重启程序才会全部生效；MOD 文件与库目录不受影响。".to_owned(),
-            confirm_text: "导入".to_owned(),
-            cancel_text: "取消".to_owned(),
-            danger: true,
-            action: ConfirmAction::ImportBundle(path),
-        });
-    }
-
-    fn import_bundle(&mut self, path: &Path) {
-        match bundle::import(path) {
-            Ok((n, names)) => {
-                // 导入后磁盘上的 settings.json 变了：同步内存里的 raw / 快照，避免后续界面改动把导入内容盖回去
-                self.settings_raw = data::load_settings_raw();
-                self.settings_snapshot =
-                    serde_json::to_value(&self.settings).unwrap_or_else(|_| serde_json::json!({}));
-                self.netstat_reload();
-                self.dlg_bundle = None;
-                self.toast(format!("已导入 {n} 项配置（{}），重启程序后生效", names.join("、")));
-            }
-            Err(e) => {
-                if let Some(d) = self.dlg_bundle.as_mut() {
-                    d.error = Some(e.clone());
-                }
-                self.toast_err(e);
-            }
-        }
-    }
-
     /// 重置后重读流量账（导入 netstat.json 之后用）。
     fn netstat_reload(&mut self) {
         netstat::init(&data::config_dir());
@@ -6035,7 +5976,6 @@ impl App {
                 self.net_snapshot = Some(netstat::snapshot());
                 self.toast("流量统计已清零");
             }
-            ConfirmAction::ImportBundle(path) => self.import_bundle(&path),
             ConfirmAction::UnsubscribeMod { id, .. } => self.subs_set(&id, false),
             ConfirmAction::RemoveLibrary(id) => self.remove_library(&id),
             ConfirmAction::FactoryReset => self.factory_reset(),
@@ -6379,7 +6319,6 @@ impl App {
             MenuAct::None => {}
             MenuAct::OpenDetail(idx) => self.selected = Some(idx),
             MenuAct::Toggle(idx) => self.toggle(idx),
-            MenuAct::RenameMod(idx) => self.open_rename_mod(idx),
             MenuAct::Verify => self.start_audit(crate::audit::JobKind::Verify),
             MenuAct::Qc => self.start_audit(crate::audit::JobKind::Qc),
             MenuAct::AuditFiles { kind, files } => {
@@ -7195,38 +7134,6 @@ fn human_size(n: u64) -> String {
     } else {
         format!("{n} B")
     }
-}
-
-/// 在当前库里找第一个 .vpk：先看库根目录，再看一级子目录（MOD 目录）
-fn find_first_vpk(root: &Path) -> Option<String> {
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(root) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_file() {
-                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                    if n.to_lowercase().ends_with(".vpk") {
-                        return Some(p.to_string_lossy().to_string());
-                    }
-                }
-            } else if p.is_dir() && subdirs.len() < 64 {
-                subdirs.push(p);
-            }
-        }
-    }
-    for d in subdirs {
-        if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                    if p.is_file() && n.to_lowercase().ends_with(".vpk") {
-                        return Some(p.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 fn init() -> App {
@@ -9360,7 +9267,6 @@ fn titlebar(s: &App, cx: &mut Cx<App>) -> El {
 
 fn view(s: &App, cx: &mut Cx<App>) -> El {
     let k = &s.kit;
-    let c = &k.c;
     let t = theme::cur();
     // 字号四档：整页缩放（对应主线 html[data-font] 的 zoom）
     cx.zoom(s.applied.zoom());
@@ -9393,7 +9299,7 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     // `gradient` 与 `radial_gradient` 共用同一个视觉槽，直接挂在 root 会互相覆盖；
     // 各视图也不能再铺不透明渐变，否则会把外层光斑全挡住（此前渐变不一致的根因）。
     let radials = theme::bg_radials(&s.applied);
-    let mut root = col()
+    let root = col()
         .key("app")
         .w_full()
         .h_full()

@@ -37,6 +37,7 @@ pub struct Skip {
     pub reason: String,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct RebuildResult {
     pub selected_dir: String,
     pub sound_dir: String,
@@ -69,6 +70,7 @@ pub struct FormatStat {
     pub count: usize,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct CacheEntry {
     pub index: usize,
     pub path: String,
@@ -93,6 +95,7 @@ pub struct CacheEntry {
     pub extra: Vec<u8>,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct Analysis {
     pub cache_path: String,
     pub cache_size: u64,
@@ -123,6 +126,7 @@ pub struct Emphasis {
     pub weight: u16,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct EntryExtra {
     pub has_extra: bool,
     pub extra_size: usize,

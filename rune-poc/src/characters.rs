@@ -54,6 +54,7 @@ pub struct CharRes {
     pub size: u64,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct CharCatalog {
     pub game_dir: String,
     pub scanned_vpks: usize,

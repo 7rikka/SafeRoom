@@ -14,6 +14,7 @@ pub struct SteamId {
     pub from: String,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct SteamIdResult {
     pub ok: bool,
     pub id: Option<SteamId>,

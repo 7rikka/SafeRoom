@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 
 use rune::{
-    Color, El, GrowthSpec, ScrollSpec, SurfaceFit, TextEdit, TextStyle, col, el, hex, row, text,
+    Color, El, GrowthSpec, ScrollSpec, TextEdit, TextStyle, col, el, hex, row, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
+use rune_kit::{Kit, TextInput};
 use rune::{Icon, Tx, icon};
 
 use crate::icons::{
@@ -13,7 +13,7 @@ use crate::icons::{
     FOLDER, GALLERY, GRID, INFO, LAYERS, LIST, LISTS, MINUS, PACKAGE, PENCIL, PLAY, PLUS, REFRESH,
     SEARCH, SHIELD, SWAP, TRASH, UPDATE, X,
 };
-use crate::theme::{BtnKind, button, chip, fmt_size, icon_button, initial_of, neutral_chip};
+use crate::theme::{BtnKind, button, chip, fmt_size, initial_of};
 use crate::{App, CELL_H, CELL_W, COVER_H, LIST_PITCH, LIST_ROW_H};
 
 // ---- 表格列宽（对齐原版 ModTable 的 --cols） ----
@@ -586,7 +586,7 @@ fn tool_button(
 
 /// 工具栏「加载顺序」：主线 `.prio-btn`，未选时灰字，开启时主色软底 + 主色描边
 fn prio_tool_button(
-    k: &Kit,
+    _k: &Kit,
     on: bool,
     press: impl Fn(&mut App, &mut Tx) + 'static,
 ) -> El {
@@ -669,8 +669,7 @@ fn tag_button(k: &Kit, s: &App) -> El {
 
 /// 对齐主线 `.segmented`：各项按文字宽度自适应（rune-kit 的 SegmentedControl 只能等宽，
 /// 会把第一行挤到「检查更新」就换行，主线能一直排到「质检」）
-fn filter_seg(s: &App, k: &Kit) -> El {
-    let c = &k.c;
+fn filter_seg(s: &App) -> El {
     let seg_width = |label: &str| -> f32 {
         let (name, count) = label.rsplit_once(' ').unwrap_or((label, ""));
         let name_w: f32 = name
@@ -818,7 +817,7 @@ fn toolbar(s: &App, k: &Kit) -> El {
                 .build(k)
                 .key("search")
         })
-        .child(filter_seg(s, k))
+        .child(filter_seg(s))
         .child(tag_button(k, s))
         .child(
             row()
@@ -1578,7 +1577,6 @@ fn group_row(s: &App, gi: usize) -> El {
     let gid2 = g.id.clone();
     let gid3 = g.id.clone();
     let gid4 = g.id.clone();
-    let name_for_switch = g.name.clone();
     let member_keys: Vec<String> = members.iter().map(|&i| s.mods[i].key.clone()).collect();
     let all_picked = n > 0 && member_keys.iter().all(|mk| s.picked.contains(mk));
     let some_picked = member_keys.iter().any(|mk| s.picked.contains(mk));
@@ -1639,7 +1637,7 @@ fn group_row(s: &App, gi: usize) -> El {
         );
     }
 
-    let mut row_el = row()
+    let row_el = row()
         .key(format!("group-row-{}", g.id))
         .w_full()
         .h(LIST_ROW_H)

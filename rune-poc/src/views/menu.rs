@@ -6,7 +6,7 @@ use rune::{El, Shadow, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::Kit;
 
 use crate::icons::CHEVRON_RIGHT;
-use crate::{App, MenuAct, MenuItem};
+use crate::{App, MenuItem};
 
 const ITEM_H: f32 = 30.0;
 const DIV_H: f32 = 9.0;

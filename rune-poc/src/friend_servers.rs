@@ -14,6 +14,7 @@ use crate::steam_friends::PlayingFriend;
 const TTL: Duration = Duration::from_secs(45);
 const ERR_BACKOFF: Duration = Duration::from_secs(15);
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Clone)]
 pub enum FriendServerState {
     Loading { at: Instant },

@@ -26,6 +26,7 @@ pub struct PlayingFriend {
     pub server_ip: Option<String>,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 /// 一次查询的结果，带来源和失败原因，方便界面提示。
 #[derive(Debug, Clone)]
 pub struct FriendsResult {

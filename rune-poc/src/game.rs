@@ -26,10 +26,6 @@ pub fn l4d2_dir(game_dir: &Path) -> PathBuf {
     }
 }
 
-pub fn addons_dir(game_dir: &Path) -> PathBuf {
-    l4d2_dir(game_dir).join("addons")
-}
-
 /// 解析 `addonlist.txt`：返回（保持原写法的名字，是否启用）
 fn parse_addonlist(text: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();

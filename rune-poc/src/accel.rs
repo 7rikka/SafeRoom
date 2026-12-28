@@ -46,6 +46,7 @@ pub fn is_allowed(host: &str) -> bool {
     DOMAINS.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Clone, Debug)]
 pub struct Status {
     pub running: bool,

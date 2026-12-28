@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use rune::{
-    El, GridTrack, Icon, ScrollSpec, Shadow, SurfaceFit, TextStyle, Tx, col, el, hex, icon, row,
+    El, GridTrack, Icon, ScrollSpec, Shadow, SurfaceFit, TextStyle, Tx, col, el, icon, row,
     text,
 };
 use rune_kit::Kit;

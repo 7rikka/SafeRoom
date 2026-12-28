@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::data::SettingsFile;
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Default, Clone, Debug)]
 pub struct Progress {
     pub done: u64,

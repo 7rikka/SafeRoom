@@ -88,17 +88,6 @@ fn stamp(ms: u64) -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{m:02}{s:02}")
 }
 
-/// 导出：把本地存在且勾中的白名单文件打进一个 JSON 容器，默认写到配置目录 `backups/` 下。
-/// 返回 `(文件路径, 条目数, 总字节, 不存在的项)`。
-pub fn export(dest: Option<&Path>) -> Result<(PathBuf, usize, u64, Vec<String>), String> {
-    let all: Vec<String> = list()
-        .into_iter()
-        .filter(|f| f.exists)
-        .map(|f| f.name)
-        .collect();
-    export_selected(dest, &all)
-}
-
 /// 按勾选的文件名导出；没勾中的文件跳过，不存在的记进 `missing`。
 pub fn export_selected(
     dest: Option<&Path>,
@@ -224,15 +213,6 @@ pub fn import_selected(path: &Path, picked: &[String]) -> Result<(Vec<String>, u
         return Err("备份文件里没有勾选任何本程序认识的配置项".to_owned());
     }
     Ok((names, backup))
-}
-
-/// 导入：从容器文件还原白名单内的全部配置（先原样备份现有文件再覆盖）。
-/// 返回 `(恢复条数, 覆盖的文件名列表)`。
-pub fn import(path: &Path) -> Result<(usize, Vec<String>), String> {
-    let (entries, _) = inspect(path)?;
-    let picked: Vec<String> = entries.into_iter().map(|e| e.name).collect();
-    let (names, _) = import_selected(path, &picked)?;
-    Ok((names.len(), names))
 }
 
 /// 备份目录下已有的备份文件（新的在前）：`(路径, 文件名, 大小, 修改时间 ms)`。

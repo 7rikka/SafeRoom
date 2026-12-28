@@ -22,6 +22,7 @@ const L4D2_APP_ID: &str = "550";
 pub const NEED_KEY: &str =
     "管理已订阅的 L4D2 MOD 需要 Steam Web API Key：请到「设置 → 访问模式」选择自带 Key 并填入 Key";
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Debug, Clone)]
 pub struct SubscribedItem {
     pub id: String,
@@ -35,6 +36,7 @@ pub struct SubscribedItem {
     pub banned: bool,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Debug, Clone)]
 pub struct SubscriptionsPayload {
     pub steamid: String,

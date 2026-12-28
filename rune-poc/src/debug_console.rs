@@ -53,17 +53,8 @@ pub fn push(level: &'static str, target: &'static str, message: impl Into<String
 pub fn info(target: &'static str, message: impl Into<String>) {
     push("info", target, message);
 }
-pub fn warn(target: &'static str, message: impl Into<String>) {
-    push("warn", target, message);
-}
 pub fn error(target: &'static str, message: impl Into<String>) {
     push("error", target, message);
-}
-pub fn cmd(target: &'static str, message: impl Into<String>) {
-    push("cmd", target, message);
-}
-pub fn net(target: &'static str, message: impl Into<String>) {
-    push("net", target, message);
 }
 
 pub fn snapshot(max: usize) -> Vec<DebugLogLine> {
@@ -160,6 +151,7 @@ const FILTERS: [(&str, &str); 7] = [
     ("info", "信息"),
 ];
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct CacheItem {
     pub name: String,
     pub path: String,
@@ -263,7 +255,7 @@ fn btn(k: &Kit, label: &str, active: bool, press: impl Fn(&mut App, &mut Tx) + '
 }
 
 /// 调试窗口的视图函数（注册到 `SharedWindowSpec::new`）。
-pub fn debug_view(s: &App, cx: &mut Cx<App>) -> El {
+pub fn debug_view(s: &App, _cx: &mut Cx<App>) -> El {
     let k = &s.kit;
     let c = &k.c;
     let lines = snapshot(MAX_LINES);
@@ -399,7 +391,7 @@ pub fn debug_view(s: &App, cx: &mut Cx<App>) -> El {
                     s.dbg_paused,
                     |s: &mut App, _tx| s.dbg_paused = !s.dbg_paused,
                 ))
-                .child(btn(k, "清空", false, |s: &mut App, _tx| {
+                .child(btn(k, "清空", false, |_s: &mut App, _tx| {
                     clear();
                 }))
                 .child(btn(k, "导出日志", false, |_s: &mut App, tx: &mut Tx| {

@@ -173,15 +173,6 @@ pub struct WorkshopItem {
     pub linked_collections: Vec<WorkshopChild>,
 }
 
-fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
-    let resp = agent
-        .get(url)
-        .call()
-        .map_err(|e| format!("请求失败：{e}"))?;
-    crate::netstat::read_text(resp, crate::netstat::NetKind::Workshop, 4 * 1024 * 1024)
-        .map_err(|e| format!("读取响应失败：{e}"))
-}
-
 fn get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, String> {
     let resp = agent
         .get(url)
@@ -854,6 +845,7 @@ const QUERY_API_URL: &str = "https://api.steampowered.com/IPublishedFileService/
 const DEFAULT_WORKSHOP_RELAY: &str = "https://queryfile.l4d2game.workers.dev";
 pub const BROWSE_PER_PAGE: u32 = 100;
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 #[derive(Clone)]
 pub struct BrowseItem {
     pub id: String,
@@ -873,6 +865,7 @@ pub struct BrowseItem {
     pub short_description: String,
 }
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct BrowsePage {
     pub total: u64,
     pub page: u32,

@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 
 use crate::data::SettingsFile;
 
+#[allow(dead_code)]  // 数据模型字段，保留以兼容外部数据/解析结果
 pub struct MetaReport {
     pub total: usize,
     pub with_workshop: usize,
