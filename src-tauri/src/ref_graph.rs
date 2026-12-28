@@ -517,9 +517,21 @@ const VMT_TEXTURE_KEYS: &[&str] = &[
 /// `$bottommaterial`（水面下方的材质）、`$crackmaterial`（玻璃碎裂纹理）在引擎里
 /// 都是再加载一份材质，补 `.vtf` 会造出 `xxx.vtf` 缺失的假报。
 ///
+/// `$fallbackmaterial` 是低画质 / 旧 API 的回退材质（VMT 里常写在
+/// `<dx90 { $fallbackmaterial "nature/x_dx8" }` 或 `Refract_DX60 { ... }` 这类
+/// 条件块里），值同样是**材质名**而不是贴图名——L4D2 地图的作者把贴图材质拆成
+/// dx90 / dx8 两套（如 `blendrockdirt_tunnel03a.vmt` 回退到
+/// `blendrockdirt_tunnel03a_dx8.vmt`），少了这条边，整套 `_dx8` / `_dx60` 材质
+/// 连着它们的贴图都会被判成没人引用。
+///
 /// `include` 是 VMT 补丁（patch）引用基础材质的键：地图 overlay 生成的
 /// `materials/maps/<图>/<材质>_x_y_z.vmt` 就靠它指回原材质。
-const VMT_MATERIAL_KEYS: &[&str] = &["$bottommaterial", "$crackmaterial", "include"];
+const VMT_MATERIAL_KEYS: &[&str] = &[
+    "$bottommaterial",
+    "$crackmaterial",
+    "$fallbackmaterial",
+    "include",
+];
 
 /// VMT 的 token 流：引号里的整段算一个 token（去引号），`{` `}` 和空白当分隔符，
 /// `//` 到行尾是注释。
@@ -1333,8 +1345,8 @@ fn skybox_materials(raw: &str) -> Vec<String> {
 ///   的 `message`、`func_tracktrain` / `func_door` / `func_elevator` 的声音键等）；
 /// - `model`（`.mdl`）→ 模型；`env_sprite` 等的 `model` 是精灵材质，走材质分支；
 /// - `worldspawn.skyname` → 六面天空盒；`infodecal.texture`、`RopeMaterial`、
-///   `material` / `overlaymaterial` / `texturename` / `fireballsprite` /
-///   `detailmaterial` → `materials/...vmt`；
+///   `material` / `overlaymaterial` / `env_screenoverlay.OverlayNameN` /
+///   `texturename` / `fireballsprite` / `detailmaterial` → `materials/...vmt`；
 /// - `vscripts` → `scripts/vscripts/*.nut`；`SceneFile` → `scenes/*.vcd`。
 ///
 /// 粒子（`info_particle_system.effect_name`）没做：L4D2 的粒子效果是 PCF 里的
@@ -1380,6 +1392,9 @@ fn parse_bsp_entity_refs(text: &str) -> BspEntityRefs {
                 continue;
             }
             // `func_breakable.material` 是材质类型枚举（0/1/2…），不是材质名
+            // `env_screenoverlay` 的 `OverlayName0..N` 是屏幕叠加材质（`bts/screen_vaccine1`）：
+            // 不是标准 `material` 键名，按前缀认；值是材质名（不带扩展名也算）
+            let is_overlay_name = k.starts_with("overlayname");
             let is_material_key = (matches!(
                 k.as_str(),
                 "material"
@@ -1389,6 +1404,7 @@ fn parse_bsp_entity_refs(text: &str) -> BspEntityRefs {
                     | "fireballsprite"
                     | "detailmaterial"
             ) && !(k == "material" && cls.starts_with("func_breakable")))
+                || is_overlay_name
                 || (k == "texture"
                 && matches!(
                     cls.as_str(),
@@ -2507,6 +2523,22 @@ mod tests {
     }
 
     #[test]
+    fn bsp_entity_parser_reads_screen_overlay_materials() {
+        // env_screenoverlay 的 OverlayName1..N 是材质名（不带扩展名），不是标准 material 键
+        let s = r#"
+{ "classname" "env_screenoverlay" "targetname" "scrovl_c1" "OverlayName1" "bts/100_alpha" "OverlayName2" "bts/screen_vaccine1" "OverlayAlpha" "0.7" }
+"#;
+        let r = parse_bsp_entity_refs(s);
+        assert_eq!(
+            r.materials,
+            vec![
+                "materials/bts/100_alpha.vmt".to_string(),
+                "materials/bts/screen_vaccine1.vmt".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn entity_sound_parser_reads_ambient_and_tracktrain_paths() {
         // City 17 那种包：音乐只写在地图实体的 message / StartSound 里，
         // 脚本里一个字都没有。事件名（Car.Alarm / explode_1）不是路径，要跳过。
@@ -2923,12 +2955,23 @@ mod tests {
         {
             $crackmaterial "glass\offwndwb_break"
         }
+        "Refract"
+        {
+            Refract_DX60
+            {
+                $fallbackmaterial "bts/shader_glass/tank_glass001_dx60"
+            }
+            $basetexture "bts/shader_glass/water"
+        }
         "#;
         let out = vmt_textures(s);
         assert!(out.contains(&"liquids/water_c5m1_flow_beneath.vmt".to_string()), "{out:?}");
         assert!(out.contains(&"liquids/water_river_normal_sharp".to_string()), "{out:?}");
         assert!(out.contains(&"lights/fluorescentcool003a".to_string()), "{out:?}");
         assert!(out.contains(&"glass/offwndwb_break.vmt".to_string()), "{out:?}");
+        // `$fallbackmaterial` 是回退材质（.vmt），不是贴图；补成 .vtf 会造出假缺失
+        assert!(out.contains(&"bts/shader_glass/tank_glass001_dx60.vmt".to_string()), "{out:?}");
+        assert!(!out.iter().any(|x| x == "bts/shader_glass/tank_glass001_dx60"), "{out:?}");
         assert!(out.contains(&"models/props_vehicles/police_car_lit".to_string()), "{out:?}");
         assert!(out.contains(&"models/props_vehicles/police_car3_ref".to_string()), "{out:?}");
         assert!(!out.iter().any(|x| x == "0"), "{out:?}");

@@ -103,7 +103,10 @@ use crate::l4d2::vpk::VpkArchive;
 /// 39：新增「没有封面 addonimage」提示（Info 级，不影响 verdict）；旧报告重算一次才会出现。
 /// 40：合集联合质检——同一合集的多个分包并成一张引用图再按包投影（跨包引用不再算缺失，
 ///     只被兄弟包引用的文件不再算冗余）；报告带 `scope`，引用图带 `part` / `fromPart`。
-pub const VERSION: u32 = 40;
+/// 41：VMT `$fallbackmaterial` 按回退材质（.vmt）建边、BSP `env_screenoverlay`
+///     的 `OverlayNameN` 按屏幕叠加材质建边（Back To School 的 `_dx8/_dx60` 材质、
+///     `bts/screen_vaccine1..4`、`bts/100_alpha` 不再被误判冗余）。
+pub const VERSION: u32 = 41;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
