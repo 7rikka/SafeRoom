@@ -499,6 +499,14 @@ pub async fn mod_detail(
                 ));
             }
 
+            // 质检按合集作用域校验：目标是合集成员、而名单里有分包变了 / 还是旧的单包报告
+            // （规则版本升级等），先把整组联检一遍并写回各自 meta.json，下面读缓存才能
+            // 直接命中新报告；否则会沿用只算了自己那一份的旧结论（跨包引用全算缺失）。
+            let qc_plan = crate::qc::plan(&ctx.mods_dir, &key);
+            if qc_plan.is_group() && !crate::qc::scope_cached(&qc_plan) {
+                crate::qc::refresh_scope(&ctx.mods_dir, &qc_plan);
+            }
+
             // 三份缓存都按「算它时看到的 size + mtime」和现在比对，全对得上才走
             // 快路径：一次 vpk 都不开，也不写盘。缺任一份（老数据 / 文件刚换过）
             // 就重算一遍，顺手把三份都补齐，下次打开就能命中。

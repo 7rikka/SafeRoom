@@ -36,20 +36,39 @@ pub async fn mod_qc(
     let settings = state.settings()?;
     let key = file_name.clone();
 
-    let (report, mods_dir, path, size, mtime) = tauri::async_runtime::spawn_blocking(
-        move || -> AppResult<(crate::qc::QcReport, PathBuf, PathBuf, u64, u64)> {
+    let (report, mods_dir, path, size, mtime, stored) = tauri::async_runtime::spawn_blocking(
+        move || -> AppResult<(crate::qc::QcReport, PathBuf, PathBuf, u64, u64, bool)> {
             let ctx = libraries::open(&settings, library_id.as_deref())?;
             let path = addons::resolve_inside(&ctx.mods_dir, &key)?;
             let (size, mtime) = addons::file_stamp(&path);
-            // 打不开也出报告（`invalid` + 原因），不往界面抛 IO 错误
-            let report = crate::qc::run(&path);
-            Ok((report, ctx.mods_dir.clone(), path, size, mtime))
+            // 质检按「合集作用域」算：同合集的分包并成一张引用图再投影回每个包，
+            // 跨包引用不再算缺失、只被兄弟包引用的文件不再算冗余。每个成员的报告
+            // 都写回各自的 meta.json；不在合集里时就是原来的单包质检。
+            let plan = crate::qc::plan(&ctx.mods_dir, &key);
+            let want = crate::qc::file_key(&key);
+            let mut found: Option<crate::qc::QcReport> = None;
+            let mut stored = false;
+            for (file, rep, ok) in crate::qc::refresh_scope(&ctx.mods_dir, &plan) {
+                if crate::qc::file_key(&file) == want {
+                    found = Some(rep);
+                    stored = ok;
+                }
+            }
+            // 兜底：目标没进作用域（解析不到 / 命名对不上）时仍按单包出结论
+            let report = match found {
+                Some(rep) => rep,
+                None => crate::qc::run(&path),
+            };
+            Ok((report, ctx.mods_dir.clone(), path, size, mtime, stored))
         },
     )
     .await
     .map_err(|e| AppError::other(format!("质检任务异常: {e}")))??;
 
-    addons::store_qc(&path, &mods_dir, &report, size, mtime);
+    // 还没落盘（单包兜底 / 不在作用域里）才补这一步；合集路径在 refresh_scope 里已写回
+    if !stored {
+        addons::store_qc(&path, &mods_dir, &report, size, mtime);
+    }
     if report.invalid() {
         // 判「无效」是用户最需要知道的一条，单独留痕，方便事后查「为什么红标」
         logs::warn(
@@ -123,32 +142,73 @@ pub async fn mods_qc(
     let app_handle = app.clone();
 
     let items = tauri::async_runtime::spawn_blocking(move || {
-        let mut out: Vec<QcItem> = Vec::with_capacity(total);
-        for (idx, (file, title)) in targets.into_iter().enumerate() {
-            let mut note = None;
-            let summary = match addons::resolve_inside(&mods_dir, &file) {
-                Ok(path) => {
-                    let (size, mtime) = addons::file_stamp(&path);
-                    let report = crate::qc::run(&path);
-                    if !addons::store_qc(&path, &mods_dir, &report, size, mtime) {
-                        note = Some("结果没能写进 meta.json（平铺或只读）".to_string());
-                    }
-                    report.summary()
-                }
+        let mut out: Vec<Option<QcItem>> = (0..total).map(|_| None).collect();
+        let mut done = 0usize;
+        // 合集表整批读一次就够（几千条逐条读 groups.json 纯属浪费）
+        let groups = crate::groups::GroupStore::load(&mods_dir).snapshot();
+        for i in 0..total {
+            if out[i].is_some() {
+                continue;
+            }
+            let (file, title) = targets[i].clone();
+            // 目标自己先解析：失败就是「找不到文件」，不进合集逻辑
+            let path = match addons::resolve_inside(&mods_dir, &file) {
+                Ok(p) => p,
                 Err(err) => {
-                    note = Some(format!("找不到文件：{err}"));
-                    crate::qc::QcReport::broken("路径解析失败", 0).summary()
+                    out[i] = Some(QcItem {
+                        file,
+                        title,
+                        summary: crate::qc::QcReport::broken("路径解析失败", 0).summary(),
+                        note: Some(format!("找不到文件：{err}")),
+                    });
+                    done += 1;
+                    emit_progress(&app_handle, done, total);
+                    continue;
                 }
             };
-            out.push(QcItem {
-                file,
-                title,
-                summary,
-                note,
-            });
-            emit_progress(&app_handle, idx + 1, total);
+            // 作用域质检：合集成员一起建图、一起写回各自 meta.json
+            // （不在合集里 / 合集只剩自己 → refresh_scope 内部就是原单包质检）
+            let plan = crate::qc::plan_with(&mods_dir, &file, &groups);
+            let reports = crate::qc::refresh_scope(&mods_dir, &plan);
+            let mut by_key: std::collections::HashMap<String, (crate::qc::QcReport, bool)> = reports
+                .into_iter()
+                .map(|(f, r, ok)| (crate::qc::file_key(&f), (r, ok)))
+                .collect();
+            // 这一轮作用域可能顺手覆盖了请求里排在后面的同合集成员（如勾了 5 个分包）：
+            // 直接记账，后面轮到它们时不再重算
+            for j in i..total {
+                if out[j].is_some() {
+                    continue;
+                }
+                let key = crate::qc::file_key(&targets[j].0);
+                let Some((rep, ok)) = by_key.remove(&key) else {
+                    continue;
+                };
+                out[j] = Some(QcItem {
+                    file: targets[j].0.clone(),
+                    title: targets[j].1.clone(),
+                    summary: rep.summary(),
+                    note: (!ok).then(|| "结果没能写进 meta.json（平铺或只读）".to_string()),
+                });
+                done += 1;
+                emit_progress(&app_handle, done, total);
+            }
+            // 兜底：作用域里没找到目标（命名对不上等）→ 单包按原逻辑跑
+            if out[i].is_none() {
+                let (size, mtime) = addons::file_stamp(&path);
+                let report = crate::qc::run(&path);
+                let ok = addons::store_qc(&path, &mods_dir, &report, size, mtime);
+                out[i] = Some(QcItem {
+                    file,
+                    title,
+                    summary: report.summary(),
+                    note: (!ok).then(|| "结果没能写进 meta.json（平铺或只读）".to_string()),
+                });
+                done += 1;
+                emit_progress(&app_handle, done, total);
+            }
         }
-        out
+        out.into_iter().map(|x| x.expect("每个目标都有结果")).collect::<Vec<QcItem>>()
     })
     .await
     .map_err(|e| AppError::other(format!("批量质检异常: {e}")))?;

@@ -493,8 +493,11 @@ pub async fn mod_verify(
 
                     // 质检：判据就是刚读出来的这棵树，只多走一遍内存里的条目表，
                     // 不额外读盘——开了包却不判「装进去会不会生效」，等于白开一次。
-                    // 判定逻辑与 `mod_qc` 完全同源（都是 `qc::inspect`），两处结论不会打架。
-                    let qc = crate::qc::inspect_vpk(&vpk, addons::now_millis());
+                    // 走作用域版（`qc::inspect_for`）：同合集的分包并成一张引用图再
+                    // 投影回本包，跨包引用不算缺失、只被兄弟包引用的文件不算冗余；
+                    // 不在这里写兄弟分包的 meta（全库校验是 4 路并发，各自写各自的）。
+                    // 不在合集里时就是原来的单包质检，结论与 `mod_qc` 完全同源。
+                    let qc = crate::qc::inspect_for(&ctx.mods_dir, &file_name, addons::now_millis());
                     report.qc = Some(qc.summary());
                     folder.store_qc(&file_name, &qc, entry.size_bytes, entry.modified_at);
                     if qc.invalid() {

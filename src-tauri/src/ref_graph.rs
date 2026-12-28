@@ -60,6 +60,9 @@ pub struct RefEdge {
     /// 这类文件不在 VPK 目录树里，但引擎加载地图时会自动挂载，不是缺失。
     #[serde(default)]
     pub embedded_in: Option<String>,
+    /// 这条边是从哪个分包的文件里解析出来的（合集联合建图时才填；单包 / 原版来源为 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_part: Option<String>,
 }
 
 /// 引用类型。前端按它决定标签和颜色。
@@ -160,6 +163,9 @@ pub struct RefFile {
     /// 见 [`is_color_correction`]
     #[serde(default)]
     pub color_correction: bool,
+    /// 这个文件属于哪个分包（合集联合建图时才填；单包报告里为 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
 }
 
 /// 引擎在地图/模式启动时按固定文件名**自动执行**的 VScript 入口。
@@ -1764,6 +1770,7 @@ fn push_edge_embedded(
         resolved,
         vanilla_in,
         embedded_in,
+        from_part: None,
     });
 }
 
@@ -1817,268 +1824,321 @@ fn push_best(
     }
 }
 
+/// 合集联合建图的结果：一张跨分包大图 + 每个分包的读取统计与路径表。
+///
+/// `stats` / `keys` 与传入的 `packs` 同序：投影单包视图（[`RefGraph::project`]）时
+/// 按分包下标取回各自的 `scanned` / `skipped` 与「本包有哪些文件」。
+pub struct Built {
+    pub graph: RefGraph,
+    /// 每个分包实际解析了 / 没读成的文件数
+    pub stats: Vec<(usize, usize)>,
+    /// 每个分包的规范路径表
+    pub keys: Vec<HashSet<String>>,
+}
+
 /// 建一张引用图。纯函数（只读 VPK），可以直接拿测试包跑。
 pub fn build(vpk: &VpkArchive) -> RefGraph {
-    // 包内所有文件的规范路径 → 原样路径
+    build_packs(&[(String::new(), vpk)]).graph
+}
+
+/// 多包联合建图：把合集里所有分包的路径表并成一份，引用可以跨分包命中；
+/// 冗余、被引用数在整张图上算一次（「引用方自己死了，子文件跟着死」也跨包）。
+///
+/// 单包调用（[`build`]）走的就是这里传一个 `packs.len() == 1` 的数组——成员名为空，
+/// 输出不带任何 `part` / `from_part` 标记，与老的单包代码路径完全一致。
+pub fn build_packs(packs: &[(String, &VpkArchive)]) -> Built {
+    // 成员名：空串表示「不是合集分包」（单包调用），不写 part / fromPart
+    let part_names: Vec<Option<String>> = packs
+        .iter()
+        .map(|(name, _)| (!name.is_empty()).then(|| name.clone()))
+        .collect();
+
+    // 所有分包的规范路径 → 原样路径（同名路径先出现的为准）；
+    // 同时记下每条路径来自哪个分包，以及每个分包自己的路径表
     let mut path_map: HashMap<String, String> = HashMap::new();
-    for e in &vpk.entries {
-        path_map.entry(crate::qc::normalize(&e.path)).or_insert_with(|| e.path.clone());
+    let mut owner: HashMap<String, Option<String>> = HashMap::new();
+    let mut pack_keys: Vec<HashSet<String>> = Vec::with_capacity(packs.len());
+    for (pi, (_, vpk)) in packs.iter().enumerate() {
+        let mut keys = HashSet::new();
+        for e in &vpk.entries {
+            let key = crate::qc::normalize(&e.path);
+            keys.insert(key.clone());
+            if !path_map.contains_key(&key) {
+                path_map.insert(key.clone(), e.path.clone());
+                owner.insert(key, part_names[pi].clone());
+            }
+        }
+        pack_keys.push(keys);
     }
 
     let mut edges: Vec<RefEdge> = Vec::new();
-    let mut budget = TOTAL_BUDGET;
-    let mut scanned = 0usize;
-    let mut skipped = 0usize;
+    // 预算按分包数放大：每个包单算时各有一份 64 MB 额度，联合算不该更少
+    let mut budget = TOTAL_BUDGET.saturating_mul(packs.len().max(1));
+    let mut stats: Vec<(usize, usize)> = Vec::with_capacity(packs.len());
 
-    for e in &vpk.entries {
-        let key = crate::qc::normalize(&e.path);
-        let ext = ext_of(&key);
+    for (pi, (_, vpk)) in packs.iter().enumerate() {
+        let mut scanned = 0usize;
+        let mut skipped = 0usize;
+        let edge_start = edges.len();
 
-        // BSP 单独处理：整张地图可能几十 MB，只读 texdata / 实体表 / pakfile 几个小 lump。
-        if ext == "bsp" {
-            let emb = bsp_embedded(vpk, e);
-            let embedded = emb.names;
-            let mats = bsp_materials(vpk, e);
-            // texdata 材质名（小写、去 `materials/` 前缀与 `.vmt` 后缀），水体深度补丁按它匹配
-            let tex_mats: HashSet<&str> = mats
-                .iter()
-                .map(|m| {
-                    let m = m.strip_prefix("materials/").unwrap_or(m);
-                    m.strip_suffix(".vmt").unwrap_or(m)
-                })
-                .collect();
-            for name in &mats {
-                let target = if name.starts_with("materials/") {
-                    name.clone()
-                } else {
-                    format!("materials/{name}")
-                };
-                let target = if target.ends_with(".vmt") { target } else { format!("{target}.vmt") };
-                push_edge_embedded(
-                    &mut edges,
-                    &key,
-                    &target,
-                    RefKind::BspTexture,
-                    &path_map,
-                    Some((&embedded, key.as_str())),
-                );
-            }
-            let map_stem = e
-                .path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&e.path)
-                .trim_end_matches(".bsp")
-                .to_ascii_lowercase();
-            let embed = Some((&embedded, key.as_str()));
-            // 水体深度补丁：引擎渲染水面时按 `maps/<图>/<texdata 材质名>_depth_<深度>.vmt`
-            // 找 VBSP 生成的 `$waterdepth` 补丁（原版 c2m1_highway 的 `liquids/water_c2m1`
-            // → `materials/maps/c2m1_highway/liquids/water_c2m1_depth_96.vmt`；移植地图的
-            // texdata 材质名本身带 `maps/<图>/` 前缀时路径会出现两段图名，也是合法查找路径）。
-            // 这些名字不在 texdata / 实体表里，以前全被当成没人引用判冗余。
-            let map_prefix = format!("materials/maps/{map_stem}/");
-            for p in path_map.keys() {
-                let Some(rest) = p.strip_prefix(map_prefix.as_str()) else {
-                    continue;
-                };
-                let Some(mat) = water_depth_base(rest) else {
-                    continue;
-                };
-                if tex_mats.contains(mat) {
-                    push_edge_embedded(&mut edges, &key, p, RefKind::BspTexture, &path_map, embed);
-                }
-            }
-            // cubemap 贴图：引擎按 cubemap 区块（lump 42）里的原点拼
-            // `materials/maps/<图>/c<x>_<y>_<z>.vtf`（HDR 再读 `.hdr.vtf`）加载，
-            // 文件名不写进 texdata / 实体表，只能从这张表推。只连真的存在（包内或
-            // 内嵌 pakfile）的，没烘焙 cubemap 的自制地图不报缺失。
-            for target in bsp_cubemaps(vpk, e) {
-                if path_map.contains_key(&target) || embedded.contains(&target) {
-                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
-                }
-            }
-            for suffix in ["", ".hdr"] {
-                let def = format!("materials/maps/{map_stem}/cubemapdefault{suffix}.vtf");
-                if path_map.contains_key(&def) || embedded.contains(&def) {
-                    push_edge_embedded(&mut edges, &key, &def, RefKind::BspTexture, &path_map, embed);
-                }
-            }
-            let refs = bsp_entity_refs(vpk, e);
-            // 地图里的 color_correction 实体：filename 指向颜色校正查找表
-            for raw in refs.color_corrections {
-                let target = color_correction_target(&raw, &path_map);
-                if !target.is_empty() {
+        for e in &vpk.entries {
+            let key = crate::qc::normalize(&e.path);
+            let ext = ext_of(&key);
+
+            // BSP 单独处理：整张地图可能几十 MB，只读 texdata / 实体表 / pakfile 几个小 lump。
+            if ext == "bsp" {
+                let emb = bsp_embedded(vpk, e);
+                let embedded = emb.names;
+                let mats = bsp_materials(vpk, e);
+                // texdata 材质名（小写、去 `materials/` 前缀与 `.vmt` 后缀），水体深度补丁按它匹配
+                let tex_mats: HashSet<&str> = mats
+                    .iter()
+                    .map(|m| {
+                        let m = m.strip_prefix("materials/").unwrap_or(m);
+                        m.strip_suffix(".vmt").unwrap_or(m)
+                    })
+                    .collect();
+                for name in &mats {
+                    let target = if name.starts_with("materials/") {
+                        name.clone()
+                    } else {
+                        format!("materials/{name}")
+                    };
+                    let target = if target.ends_with(".vmt") { target } else { format!("{target}.vmt") };
                     push_edge_embedded(
                         &mut edges,
                         &key,
                         &target,
-                        RefKind::ColorCorrection,
+                        RefKind::BspTexture,
                         &path_map,
-                        embed,
+                        Some((&embedded, key.as_str())),
                     );
                 }
-            }
-            // 地图实体直接挂的音频（ambient_generic.message / 各种声音键）
-            for target in refs.sounds {
-                push_edge_embedded(&mut edges, &key, &target, RefKind::BspSound, &path_map, embed);
-            }
-            // 地图的天空盒：worldspawn.skyname 对应的六面材质，单独标「天空盒」
-            for target in refs.skyboxes {
-                push_edge_embedded(&mut edges, &key, &target, RefKind::BspSkybox, &path_map, embed);
-            }
-            // 地图实体引用的材质：贴花 / 绳子 / 精灵 / 太阳 / 烟雾等
-            for target in refs.materials {
-                push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
-            }
-            // 地图实体摆放的模型（prop_static / prop_dynamic / prop_physics …）
-            for target in refs.models {
-                push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
-            }
-            // 静态道具字典（game lump prps）：prop_static 的模型名不在实体表里
-            for target in bsp_static_models(vpk, e) {
-                push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
-            }
-            // 地图挂的 VScript（logic_script 的 vscripts 键）
-            for raw in refs.scripts {
-                push_script_ref(&mut edges, &key, &raw, &path_map, embed);
-            }
-            // 地图播放的场景（logic_choreographed_scene 的 SceneFile）
-            for target in refs.scenes {
-                push_edge_embedded(&mut edges, &key, &target, RefKind::BspScene, &path_map, embed);
-            }
-            // 内嵌 pakfile 里的 VMT 补丁：`include` 指回基础材质，wvt_patch 直接写贴图名
-            for vmt in &emb.vmts {
-                for tex in vmt_textures(vmt) {
-                    let target = if tex.starts_with("materials/") {
-                        tex.clone()
-                    } else {
-                        format!("materials/{tex}")
+                let map_stem = e
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&e.path)
+                    .trim_end_matches(".bsp")
+                    .to_ascii_lowercase();
+                let embed = Some((&embedded, key.as_str()));
+                // 水体深度补丁：引擎渲染水面时按 `maps/<图>/<texdata 材质名>_depth_<深度>.vmt`
+                // 找 VBSP 生成的 `$waterdepth` 补丁（原版 c2m1_highway 的 `liquids/water_c2m1`
+                // → `materials/maps/c2m1_highway/liquids/water_c2m1_depth_96.vmt`；移植地图的
+                // texdata 材质名本身带 `maps/<图>/` 前缀时路径会出现两段图名，也是合法查找路径）。
+                // 这些名字不在 texdata / 实体表里，以前全被当成没人引用判冗余。
+                let map_prefix = format!("materials/maps/{map_stem}/");
+                for p in path_map.keys() {
+                    let Some(rest) = p.strip_prefix(map_prefix.as_str()) else {
+                        continue;
                     };
-                    let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
-                        target
-                    } else {
-                        format!("{target}.vtf")
+                    let Some(mat) = water_depth_base(rest) else {
+                        continue;
                     };
+                    if tex_mats.contains(mat) {
+                        push_edge_embedded(&mut edges, &key, p, RefKind::BspTexture, &path_map, embed);
+                    }
+                }
+                // cubemap 贴图：引擎按 cubemap 区块（lump 42）里的原点拼
+                // `materials/maps/<图>/c<x>_<y>_<z>.vtf`（HDR 再读 `.hdr.vtf`）加载，
+                // 文件名不写进 texdata / 实体表，只能从这张表推。只连真的存在（包内或
+                // 内嵌 pakfile）的，没烘焙 cubemap 的自制地图不报缺失。
+                for target in bsp_cubemaps(vpk, e) {
+                    if path_map.contains_key(&target) || embedded.contains(&target) {
+                        push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
+                    }
+                }
+                for suffix in ["", ".hdr"] {
+                    let def = format!("materials/maps/{map_stem}/cubemapdefault{suffix}.vtf");
+                    if path_map.contains_key(&def) || embedded.contains(&def) {
+                        push_edge_embedded(&mut edges, &key, &def, RefKind::BspTexture, &path_map, embed);
+                    }
+                }
+                let refs = bsp_entity_refs(vpk, e);
+                // 地图里的 color_correction 实体：filename 指向颜色校正查找表
+                for raw in refs.color_corrections {
+                    let target = color_correction_target(&raw, &path_map);
+                    if !target.is_empty() {
+                        push_edge_embedded(
+                            &mut edges,
+                            &key,
+                            &target,
+                            RefKind::ColorCorrection,
+                            &path_map,
+                            embed,
+                        );
+                    }
+                }
+                // 地图实体直接挂的音频（ambient_generic.message / 各种声音键）
+                for target in refs.sounds {
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspSound, &path_map, embed);
+                }
+                // 地图的天空盒：worldspawn.skyname 对应的六面材质，单独标「天空盒」
+                for target in refs.skyboxes {
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspSkybox, &path_map, embed);
+                }
+                // 地图实体引用的材质：贴花 / 绳子 / 精灵 / 太阳 / 烟雾等
+                for target in refs.materials {
                     push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
                 }
-            }
-            continue;
-        }
-
-        if !ref_ext(ext) {
-            continue;
-        }
-        let data = match read_limited(vpk, e, &mut budget) {
-            Ok(d) => d,
-            // 读坏了：这条边本来也不存在，不算「图不完整」
-            Err(Skip::Failed) => continue,
-            // 体积超限 / 预算没了：包里有东西我们没看，冗余清单只能算下限
-            Err(_) => {
-                skipped += 1;
+                // 地图实体摆放的模型（prop_static / prop_dynamic / prop_physics …）
+                for target in refs.models {
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
+                }
+                // 静态道具字典（game lump prps）：prop_static 的模型名不在实体表里
+                for target in bsp_static_models(vpk, e) {
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspModel, &path_map, embed);
+                }
+                // 地图挂的 VScript（logic_script 的 vscripts 键）
+                for raw in refs.scripts {
+                    push_script_ref(&mut edges, &key, &raw, &path_map, embed);
+                }
+                // 地图播放的场景（logic_choreographed_scene 的 SceneFile）
+                for target in refs.scenes {
+                    push_edge_embedded(&mut edges, &key, &target, RefKind::BspScene, &path_map, embed);
+                }
+                // 内嵌 pakfile 里的 VMT 补丁：`include` 指回基础材质，wvt_patch 直接写贴图名
+                for vmt in &emb.vmts {
+                    for tex in vmt_textures(vmt) {
+                        let target = if tex.starts_with("materials/") {
+                            tex.clone()
+                        } else {
+                            format!("materials/{tex}")
+                        };
+                        let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
+                            target
+                        } else {
+                            format!("{target}.vtf")
+                        };
+                        push_edge_embedded(&mut edges, &key, &target, RefKind::BspTexture, &path_map, embed);
+                    }
+                }
                 continue;
             }
-        };
-        scanned += 1;
 
-        match ext {
-            "vmt" => {
-                for tex in vmt_textures(&data) {
-                    let target = if tex.starts_with("materials/") {
-                        tex.clone()
-                    } else {
-                        format!("materials/{tex}")
-                    };
-                    // `$bottommaterial` 等材质键已经带 `.vmt`，别补成 `.vmt.vtf`
-                    let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
-                        target
-                    } else {
-                        format!("{target}.vtf")
-                    };
-                    push_edge(&mut edges, &key, &target, RefKind::VmtTexture, &path_map);
-                }
+            if !ref_ext(ext) {
+                continue;
             }
-            "mdl" => {
-                if let Some(groups) = crate::model_refs::mdl_material_groups(&data) {
-                    // 同一个贴图名在每个 cdtexture 目录下都有候选，引擎命中一个就停：
-                    // 只给命中的那个建边（优先包内，其次原版），一个都没命中才按第一个
-                    // 候选报缺失，避免多目录模型成倍放大假缺失。
-                    for cands in groups {
-                        let pick = cands
-                            .iter()
-                            .find(|c| path_map.contains_key(&crate::qc::normalize(c)))
-                            .or_else(|| {
-                                cands
-                                    .iter()
-                                    .find(|c| crate::vanilla::source_of(c).is_some())
-                            })
-                            .unwrap_or(&cands[0]);
-                        push_edge(&mut edges, &key, pick, RefKind::MdlTexture, &path_map);
+            let data = match read_limited(vpk, e, &mut budget) {
+                Ok(d) => d,
+                // 读坏了：这条边本来也不存在，不算「图不完整」
+                Err(Skip::Failed) => continue,
+                // 体积超限 / 预算没了：包里有东西我们没看，冗余清单只能算下限
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            scanned += 1;
+
+            match ext {
+                "vmt" => {
+                    for tex in vmt_textures(&data) {
+                        let target = if tex.starts_with("materials/") {
+                            tex.clone()
+                        } else {
+                            format!("materials/{tex}")
+                        };
+                        // `$bottommaterial` 等材质键已经带 `.vmt`，别补成 `.vmt.vtf`
+                        let target = if target.ends_with(".vtf") || target.ends_with(".vmt") {
+                            target
+                        } else {
+                            format!("{target}.vtf")
+                        };
+                        push_edge(&mut edges, &key, &target, RefKind::VmtTexture, &path_map);
                     }
                 }
-                // MDL 里点名的其它模型（模型组 / 包含模型）。只连包内或原版真的有的
-                // 目标：缺失的模型组不往「目标缺失」里灌水，但存在的 xnim / xdreanims
-                // 模型会因此拿到「引用」标。
-                for target in mdl_model_refs(&data) {
-                    if target == key {
-                        continue;
+                "mdl" => {
+                    if let Some(groups) = crate::model_refs::mdl_material_groups(&data) {
+                        // 同一个贴图名在每个 cdtexture 目录下都有候选，引擎命中一个就停：
+                        // 只给命中的那个建边（优先包内，其次原版），一个都没命中才按第一个
+                        // 候选报缺失，避免多目录模型成倍放大假缺失。
+                        for cands in groups {
+                            let pick = cands
+                                .iter()
+                                .find(|c| path_map.contains_key(&crate::qc::normalize(c)))
+                                .or_else(|| {
+                                    cands
+                                        .iter()
+                                        .find(|c| crate::vanilla::source_of(c).is_some())
+                                })
+                                .unwrap_or(&cands[0]);
+                            push_edge(&mut edges, &key, pick, RefKind::MdlTexture, &path_map);
+                        }
                     }
-                    if path_map.contains_key(&target)
-                        || crate::vanilla::source_of(&target).is_some()
-                    {
-                        push_edge(&mut edges, &key, &target, RefKind::MdlModel, &path_map);
+                    // MDL 里点名的其它模型（模型组 / 包含模型）。只连包内或原版真的有的
+                    // 目标：缺失的模型组不往「目标缺失」里灌水，但存在的 xnim / xdreanims
+                    // 模型会因此拿到「引用」标。
+                    for target in mdl_model_refs(&data) {
+                        if target == key {
+                            continue;
+                        }
+                        if path_map.contains_key(&target)
+                            || crate::vanilla::source_of(&target).is_some()
+                        {
+                            push_edge(&mut edges, &key, &target, RefKind::MdlModel, &path_map);
+                        }
                     }
                 }
+                "txt" => {
+                    for raw in script_paths(&data) {
+                        push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                    }
+                    // soundscript 的 `"wave" "weapons/x.wav"` 相对 `sound/` 写，
+                    // 近战脚本的 `"sprite_active" "icon_katana"` 只有名字：
+                    // 这两种都是引擎会读、脚本里却没有完整路径的引用。
+                    for raw in crate::vanilla::soundscript_waves(&data) {
+                        push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                    }
+                    for raw in crate::vanilla::melee_sprites(&data) {
+                        push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                    }
+                    for name in script_images(&data) {
+                        push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
+                    }
+                }
+                "pcf" => {
+                    for mat in pcf_materials(&data) {
+                        push_edge(&mut edges, &key, &mat, RefKind::PcfMaterial, &path_map);
+                    }
+                }
+                "nut" | "nuc" => {
+                    for raw in script_paths(&data) {
+                        push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                    }
+                    for raw in script_audio_paths(&data) {
+                        push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
+                    }
+                }
+                "res" => {
+                    for name in res_images(&data) {
+                        // 引擎按名字去 resource/ 找；作者也常写成相对 materials/ 的
+                        // 完整材质路径（`"image" "r2l/vgui/menu_mode_arena"`），
+                        // 少这一条候选，那一整批菜单图就会被算成没人引用。
+                        let candidates = [
+                            format!("resource/{name}.vtf"),
+                            format!("resource/{name}.vmt"),
+                            format!("resource/ui/{name}.vtf"),
+                            format!("materials/{name}.vmt"),
+                            format!("materials/{name}.vtf"),
+                            format!("materials/vgui/{name}.vmt"),
+                            format!("materials/vgui/{name}.vtf"),
+                            name.clone(),
+                        ];
+                        push_best(&mut edges, &key, &candidates[..], RefKind::ResImage, &path_map);
+                    }
+                }
+                _ => {}
             }
-            "txt" => {
-                for raw in script_paths(&data) {
-                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
-                }
-                // soundscript 的 `"wave" "weapons/x.wav"` 相对 `sound/` 写，
-                // 近战脚本的 `"sprite_active" "icon_katana"` 只有名字：
-                // 这两种都是引擎会读、脚本里却没有完整路径的引用。
-                for raw in crate::vanilla::soundscript_waves(&data) {
-                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
-                }
-                for raw in crate::vanilla::melee_sprites(&data) {
-                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
-                }
-                for name in script_images(&data) {
-                    push_best(&mut edges, &key, &image_candidates(&name), RefKind::ScriptPath, &path_map);
-                }
-            }
-            "pcf" => {
-                for mat in pcf_materials(&data) {
-                    push_edge(&mut edges, &key, &mat, RefKind::PcfMaterial, &path_map);
-                }
-            }
-            "nut" | "nuc" => {
-                for raw in script_paths(&data) {
-                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
-                }
-                for raw in script_audio_paths(&data) {
-                    push_edge(&mut edges, &key, &raw, RefKind::ScriptPath, &path_map);
-                }
-            }
-            "res" => {
-                for name in res_images(&data) {
-                    // 引擎按名字去 resource/ 找；作者也常写成相对 materials/ 的
-                    // 完整材质路径（`"image" "r2l/vgui/menu_mode_arena"`），
-                    // 少这一条候选，那一整批菜单图就会被算成没人引用。
-                    let candidates = [
-                        format!("resource/{name}.vtf"),
-                        format!("resource/{name}.vmt"),
-                        format!("resource/ui/{name}.vtf"),
-                        format!("materials/{name}.vmt"),
-                        format!("materials/{name}.vtf"),
-                        format!("materials/vgui/{name}.vmt"),
-                        format!("materials/vgui/{name}.vtf"),
-                        name.clone(),
-                    ];
-                    push_best(&mut edges, &key, &candidates[..], RefKind::ResImage, &path_map);
-                }
-            }
-            _ => {}
         }
+
+        // 这个包解析出来的边统一打上来源分包标签；单包时 part_names 为 None，不动
+        if let Some(part) = &part_names[pi] {
+            for edge in &mut edges[edge_start..] {
+                edge.from_part = Some(part.clone());
+            }
+        }
+        stats.push((scanned, skipped));
     }
 
     // 配套文件：MDL → 同名 VVD / VTX（三种格式）/ PHY / ANI。
@@ -2144,6 +2204,14 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         }
     }
 
+    // 后补的边（同名配套 / 原版脚本点名）按「引用方归属哪个分包」补标签；
+    // 原版脚本的 `from` 不在任何包里，保持 None（与从文件内容解析出的边口径一致）
+    for edge in &mut edges {
+        if edge.from_part.is_none() {
+            edge.from_part = owner.get(&edge.from).cloned().flatten();
+        }
+    }
+
     edges.sort_by(|a, b| a.from.cmp(&b.from).then(a.to.cmp(&b.to)).then(a.kind.label().cmp(b.kind.label())));
     edges.dedup();
 
@@ -2154,58 +2222,113 @@ pub fn build(vpk: &VpkArchive) -> RefGraph {
         .map(|e| e.to.clone())
         .collect();
     // 覆盖原版路径的也算活：引用方在原版 pak01 里，见 `could_be_redundant` 的注释
-    let override_keys: HashSet<String> = vpk
-        .entries
+    let override_keys: HashSet<String> = packs
         .iter()
+        .flat_map(|(_, vpk)| vpk.entries.iter())
         .filter(|e| crate::vanilla::source_of(&e.path).is_some())
         .map(|e| crate::qc::normalize(&e.path))
         .collect();
     let keys: HashSet<String> = path_map.into_keys().collect();
     let (dead, referred) = redundancy(&edges, &keys, &companions, &override_keys);
 
-    let mut files = Vec::with_capacity(vpk.entries.len());
+    let mut files = Vec::with_capacity(packs.iter().map(|(_, v)| v.entries.len()).sum());
     let mut redundant = Vec::new();
     let mut overrides = 0usize;
-    for e in &vpk.entries {
-        let key = crate::qc::normalize(&e.path);
-        let is_companion = companions.contains(&key);
-        // 覆盖：这条路径原版就有。来源标签给界面解释「顶掉的是哪个包里的文件」
-        let overrides_in = crate::vanilla::source_of(&e.path).map(str::to_string);
-        if overrides_in.is_some() {
-            overrides += 1;
+    for (pi, (_, vpk)) in packs.iter().enumerate() {
+        for e in &vpk.entries {
+            let key = crate::qc::normalize(&e.path);
+            let is_companion = companions.contains(&key);
+            // 覆盖：这条路径原版就有。来源标签给界面解释「顶掉的是哪个包里的文件」
+            let overrides_in = crate::vanilla::source_of(&e.path).map(str::to_string);
+            if overrides_in.is_some() {
+                overrides += 1;
+            }
+            let is_redundant = dead.contains(&key);
+            if is_redundant {
+                redundant.push(e.path.clone());
+            }
+            files.push(RefFile {
+                path: e.path.clone(),
+                key: key.clone(),
+                bytes: e.preload.len() as u64 + e.length as u64,
+                category: crate::qc::category_of(&e.path).to_string(),
+                companion: is_companion,
+                redundant: is_redundant,
+                overrides: overrides_in.is_some(),
+                overrides_in,
+                referenced: referred.get(&key).copied().unwrap_or(0),
+                backup_of: None,
+                entry: is_script_entry(&key),
+                script: is_script_file(&key),
+                map: is_map_file(&key),
+                color_correction: is_color_correction(&key),
+                part: part_names[pi].clone(),
+            });
         }
-        let is_redundant = dead.contains(&key);
-        if is_redundant {
-            redundant.push(e.path.clone());
-        }
-        files.push(RefFile {
-            path: e.path.clone(),
-            key: key.clone(),
-            bytes: e.preload.len() as u64 + e.length as u64,
-            category: crate::qc::category_of(&e.path).to_string(),
-            companion: is_companion,
-            redundant: is_redundant,
-            overrides: overrides_in.is_some(),
-            overrides_in,
-            referenced: referred.get(&key).copied().unwrap_or(0),
-            backup_of: None,
-            entry: is_script_entry(&key),
-            script: is_script_file(&key),
-            map: is_map_file(&key),
-            color_correction: is_color_correction(&key),
-        });
     }
     redundant.sort();
 
-    RefGraph {
-        files,
-        edges,
-        redundant,
-        overrides,
-        scanned,
-        skipped,
-        // 只要有一个文件没读到，图就是残的：它可能正是某个 VTF 的引用方
-        truncated: skipped > 0,
+    let scanned_total: usize = stats.iter().map(|(s, _)| *s).sum();
+    let skipped_total: usize = stats.iter().map(|(_, k)| *k).sum();
+    Built {
+        graph: RefGraph {
+            files,
+            edges,
+            redundant,
+            overrides,
+            scanned: scanned_total,
+            skipped: skipped_total,
+            // 只要有一个文件没读到，图就是残的：它可能正是某个 VTF 的引用方
+            truncated: skipped_total > 0,
+        },
+        stats,
+        keys: pack_keys,
+    }
+}
+
+impl RefGraph {
+    /// 从联合大图里切出某个分包自己的视图（合集质检投影回单包时用）。
+    ///
+    /// - 文件只留 `part == part` 的（连同立过滤，来自整图的冗余 / 被引用数）；
+    /// - 边留三类：本包发出的（`fromPart == part`）、指向本包的（含其它分包与
+    ///   原版脚本发来的入边，界面要显示「谁引用了它」）、`to` 在本包路径表里的；
+    /// - `redundant` / `overrides` 按投影后的文件重算，`scanned` / `skipped` 用该分包
+    ///   自己的读取统计——这些必须与 `files` 口径一致，否则界面上数字对不上。
+    pub fn project(
+        &self,
+        part: &str,
+        keys: &HashSet<String>,
+        scanned: usize,
+        skipped: usize,
+    ) -> RefGraph {
+        let files: Vec<RefFile> = self
+            .files
+            .iter()
+            .filter(|f| f.part.as_deref() == Some(part))
+            .cloned()
+            .collect();
+        let edges: Vec<RefEdge> = self
+            .edges
+            .iter()
+            .filter(|e| e.from_part.as_deref() == Some(part) || keys.contains(&e.to))
+            .cloned()
+            .collect();
+        let mut redundant: Vec<String> = files
+            .iter()
+            .filter(|f| f.redundant)
+            .map(|f| f.path.clone())
+            .collect();
+        redundant.sort();
+        let overrides = files.iter().filter(|f| f.overrides).count();
+        RefGraph {
+            files,
+            edges,
+            redundant,
+            overrides,
+            scanned,
+            skipped,
+            truncated: skipped > 0,
+        }
     }
 }
 
@@ -2924,6 +3047,7 @@ mod tests {
             resolved: true,
             vanilla_in: None,
             embedded_in: None,
+            from_part: None,
         }
     }
 
@@ -3003,6 +3127,74 @@ mod tests {
         let edges = [edge(a, b, RefKind::VmtTexture), edge(b, a, RefKind::VmtTexture)];
         let (dead, _) = redundancy(&edges, &all, &HashSet::new(), &HashSet::new());
         assert!(dead.is_empty(), "{dead:?}");
+    }
+
+    #[test]
+    fn group_packs_resolve_cross_pack_refs_and_project() {
+        use crate::l4d2::vpk::fixtures::build_vpk;
+
+        let dir = std::env::temp_dir().join("saferoom_refgraph_group_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a.vpk 的音效脚本点名 b.vpk 里的音效（分包合集的常见形态）
+        let a_path = dir.join("a.vpk");
+        let b_path = dir.join("b.vpk");
+        std::fs::write(
+            &a_path,
+            build_vpk(&[(
+                "txt",
+                "scripts",
+                "x_weapons",
+                b"\"GameSounds\"\n{\n  \"MyEvent.Hit\"\n  {\n    \"wave\" \"weapons/test_hit.wav\"\n  }\n}\n",
+            )]),
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            build_vpk(&[("wav", "sound/weapons", "test_hit", b"riff-bytes")]),
+        )
+        .unwrap();
+        let a = VpkArchive::open(&a_path).unwrap();
+        let b = VpkArchive::open(&b_path).unwrap();
+
+        // 单包：B 的音效本包内没人引用 → 冗余；输出不带任何 part 标记
+        let alone = build(&b);
+        assert!(alone.redundant.iter().any(|p| p.ends_with("test_hit.wav")), "{:?}", alone.redundant);
+        assert!(alone.files.iter().all(|f| f.part.is_none()));
+        assert!(alone.edges.iter().all(|e| e.from_part.is_none()));
+
+        // 联合建图：跨包命中，投影回各包后口径一致
+        let built = build_packs(&[("a.vpk".to_string(), &a), ("b.vpk".to_string(), &b)]);
+        assert_eq!(built.keys.len(), 2);
+        let ga = built.graph.project("a.vpk", &built.keys[0], built.stats[0].0, built.stats[0].1);
+        let gb = built.graph.project("b.vpk", &built.keys[1], built.stats[1].0, built.stats[1].1);
+
+        assert!(ga.redundant.is_empty(), "A 的脚本不是冗余候选：{:?}", ga.redundant);
+        assert!(gb.redundant.is_empty(), "B 的音效被 A 的脚本引用，不算冗余：{:?}", gb.redundant);
+        let wav = gb.files.iter().find(|f| f.key == "sound/weapons/test_hit.wav").unwrap();
+        assert_eq!(wav.referenced, 1);
+        assert!(!wav.redundant);
+        assert_eq!(wav.part.as_deref(), Some("b.vpk"));
+
+        // B 的投影里保留来自 A 的入边，并标出源分包；A 的投影里出边已解析
+        let in_edge = gb
+            .edges
+            .iter()
+            .find(|e| e.to == "sound/weapons/test_hit.wav")
+            .expect("B 要看到入边");
+        assert!(in_edge.resolved);
+        assert_eq!(in_edge.from_part.as_deref(), Some("a.vpk"));
+        let out_edge = ga
+            .edges
+            .iter()
+            .find(|e| e.from == "scripts/x_weapons.txt")
+            .expect("A 要看到出边");
+        assert!(out_edge.resolved);
+        assert_eq!(out_edge.from_part.as_deref(), Some("a.vpk"));
+        // 投影只留本包文件
+        assert!(ga.files.iter().all(|f| f.part.as_deref() == Some("a.vpk")));
+        assert!(!ga.files.iter().any(|f| f.key == "sound/weapons/test_hit.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

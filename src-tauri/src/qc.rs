@@ -101,7 +101,9 @@ use crate::l4d2::vpk::VpkArchive;
 /// 38：补全 BSP cubemap 区块（lump 42）与水体深度补丁对贴图 / 材质的引用；
 ///     MDL 贴图目录允许空串（Portal 2 模型把完整路径写在贴图名里）
 /// 39：新增「没有封面 addonimage」提示（Info 级，不影响 verdict）；旧报告重算一次才会出现。
-pub const VERSION: u32 = 39;
+/// 40：合集联合质检——同一合集的多个分包并成一张引用图再按包投影（跨包引用不再算缺失，
+///     只被兄弟包引用的文件不再算冗余）；报告带 `scope`，引用图带 `part` / `fromPart`。
+pub const VERSION: u32 = 40;
 
 /// 游戏真的会去读的顶层目录（Source 的搜索路径，L4D2 实际用的那些）。
 const ROOTS: &[&str] = &[
@@ -296,6 +298,24 @@ pub struct QcIssue {
     pub samples: Vec<String>,
 }
 
+/// 合集联合质检的范围（哪些分包一起算的、当时各自的文件状态）。
+///
+/// 只在「这个文件属于一个有多个有效成员（vpk 且存在）的合集」时才写；
+/// 单包质检（不在合集 / 合集只剩自己）为 `None`。缓存比对靠 `fp`：
+/// 成员名单或任一成员的 size / mtime 变了，旧报告就作废重算。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct QcScope {
+    /// 合集 id（`groups.json` 的 `id`）
+    pub group_id: String,
+    /// 合集名（界面显示「已联合合集『xxx』」）
+    pub name: String,
+    /// 参与联合建图的成员（库内文件名，合集成员顺序）
+    pub members: Vec<String>,
+    /// 指纹：成员 + 各自 size/mtime；任一变化即作废
+    pub fp: String,
+}
+
 /// 质检报告。跟着 MOD 走，存在它自己的 `meta.json` 里。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -310,6 +330,9 @@ pub struct QcReport {
     /// 引用图：目录树 + 四类引用关系 + 冗余清单。老报告没有这段，`default` 补空。
     #[serde(default)]
     pub graph: crate::ref_graph::RefGraph,
+    /// 这次是联合合集里其他分包一起算的（单包质检为 `None`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<QcScope>,
 }
 
 impl Default for QcReport {
@@ -321,6 +344,7 @@ impl Default for QcReport {
             counts: QcCounts::default(),
             issues: Vec::new(),
             graph: crate::ref_graph::RefGraph::default(),
+            scope: None,
         }
     }
 }
@@ -363,6 +387,7 @@ impl QcReport {
                 samples: Vec::new(),
             }],
             graph: crate::ref_graph::RefGraph::default(),
+            scope: None,
         }
     }
 }
@@ -679,6 +704,21 @@ pub fn inspect_with_refs<'a, I>(
     graph: crate::ref_graph::RefGraph,
     backups: &std::collections::HashMap<String, crate::ref_graph::BackupInfo>,
     checked_at: u64,
+) -> QcReport
+where
+    I: IntoIterator<Item = (&'a str, u64)>,
+{
+    inspect_full(entries, refs, graph, backups, checked_at, None)
+}
+
+/// [`inspect_with_refs`] 的本体，多带一个「本次是联合哪个合集算的」（单包传 `None`）。
+fn inspect_full<'a, I>(
+    entries: I,
+    refs: &crate::model_refs::ModelRefs,
+    graph: crate::ref_graph::RefGraph,
+    backups: &std::collections::HashMap<String, crate::ref_graph::BackupInfo>,
+    checked_at: u64,
+    scope: Option<QcScope>,
 ) -> QcReport
 where
     I: IntoIterator<Item = (&'a str, u64)>,
@@ -1092,6 +1132,7 @@ where
         counts,
         issues,
         graph,
+        scope,
     }
 }
 
@@ -1134,6 +1175,310 @@ pub fn run(path: &Path) -> QcReport {
         Ok(vpk) => inspect_vpk(&vpk, checked_at),
         Err(err) => QcReport::broken(&err.to_string(), checked_at),
     }
+}
+
+/* ---------------- 质检作用域：单包，或它所属的整个合集 ---------------- */
+
+/// 库内文件名的比对键（正斜杠 + 小写，和 `groups` 的成员表一致）
+pub(crate) fn file_key(name: &str) -> String {
+    name.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// 作用域里的一个成员（一个分包 vpk）。
+#[derive(Debug, Clone)]
+pub struct ScopeMember {
+    /// 库内文件名（`groups.json` / `ModEntry.fileName` 同款，正斜杠相对路径）
+    pub file: String,
+    pub path: std::path::PathBuf,
+    /// 这次算质检时看到的文件状态（写回 meta 当失效基线）
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// 一次质检要覆盖的范围：目标自己，或它所属合集里**盘上真有的全部 vpk 成员**。
+///
+/// 合集成员是用户显式分组的语义整体（分包地图最典型），所以质检把它们并成一张
+/// 引用图算、再投影回每个包；不在合集里 / 合集只剩自己时退化成单包，
+/// 结论与旧版单包质检完全一致。
+#[derive(Debug, Clone)]
+pub struct ScopePlan {
+    pub group_id: Option<String>,
+    pub group_name: String,
+    pub members: Vec<ScopeMember>,
+    /// 成员名单 + 每个成员的 size/mtime 的指纹，写进报告 `scope.fp`
+    pub fp: String,
+}
+
+impl ScopePlan {
+    /// 是否真的需要联合（至少两个可用的 vpk 成员）
+    pub fn is_group(&self) -> bool {
+        self.members.len() > 1
+    }
+
+    /// 写进报告的 scope 描述；单包（含合集只剩自己）返回 `None`
+    pub fn scope_of(&self) -> Option<QcScope> {
+        if !self.is_group() {
+            return None;
+        }
+        Some(QcScope {
+            group_id: self.group_id.clone().unwrap_or_default(),
+            name: self.group_name.clone(),
+            members: self.members.iter().map(|m| m.file.clone()).collect(),
+            fp: self.fp.clone(),
+        })
+    }
+}
+
+/// 看盘解析作用域：读 `groups.json` 找到目标所属合集，把它盘上存在的 vpk 成员
+/// （按合集成员顺序）全纳入，逐个 stat 记下 size/mtime。
+///
+/// 目标不在合集里（或合集里只有它一个活着的 vpk 成员）→ 只剩目标一个成员，
+/// `is_group()` 为假，调用方照旧按单包质检。
+pub fn plan(mods_dir: &Path, file_name: &str) -> ScopePlan {
+    let snap = crate::groups::GroupStore::load(mods_dir).snapshot();
+    plan_with(mods_dir, file_name, &snap)
+}
+
+/// [`plan`] 的本体，合集快照由调用方读一次传进来（批量质检逐条调它，不必每条重读
+/// 一遍 `groups.json`）。
+pub fn plan_with(
+    mods_dir: &Path,
+    file_name: &str,
+    snap: &crate::groups::GroupsFile,
+) -> ScopePlan {
+    let target_key = file_key(file_name);
+    let mut members: Vec<ScopeMember> = Vec::new();
+    let mut group_id: Option<String> = None;
+    let mut group_name = String::new();
+
+    if let Some(group) = snap
+        .groups
+        .iter()
+        .find(|g| g.members.iter().any(|m| file_key(m) == target_key))
+    {
+        for name in &group.members {
+            // 只算真的能质检的 vpk：压缩包 / 非 vpk / 盘上已删的成员跳过
+            if !name.to_ascii_lowercase().ends_with(".vpk") {
+                continue;
+            }
+            let Ok(path) = crate::l4d2::addons::resolve_inside(mods_dir, name) else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let (size, mtime) = crate::l4d2::addons::file_stamp(&path);
+            members.push(ScopeMember {
+                file: name.clone(),
+                path,
+                size,
+                mtime,
+            });
+        }
+        if members.len() > 1 {
+            group_id = Some(group.id.clone());
+            group_name = group.name.clone();
+        }
+    }
+
+    if !members.iter().any(|m| file_key(&m.file) == target_key) {
+        // 不在合集里（或合集里没找到它）：退化成只管它自己
+        members.clear();
+        if let Ok(path) = crate::l4d2::addons::resolve_inside(mods_dir, file_name) {
+            let (size, mtime) = crate::l4d2::addons::file_stamp(&path);
+            members.push(ScopeMember {
+                file: file_name.to_string(),
+                path,
+                size,
+                mtime,
+            });
+        }
+        group_id = None;
+        group_name.clear();
+    }
+
+    let is_group = members.len() > 1;
+    let fp = if is_group {
+        let mut bits: Vec<String> = members
+            .iter()
+            .map(|m| format!("{}:{}:{}", file_key(&m.file), m.size, m.mtime))
+            .collect();
+        bits.sort();
+        format!("{}|{}", group_id.as_deref().unwrap_or(""), bits.join(";"))
+    } else {
+        String::new()
+    };
+    ScopePlan {
+        group_id,
+        group_name,
+        members,
+        fp,
+    }
+}
+
+/// 合集联合质检：所有成员并成一张引用图（跨包引用能互相命中、冗余传递也跨包），
+/// 再逐包投影成各自的报告。返回与 `packs` 同序的报告。
+pub fn inspect_group(
+    packs: &[(String, &VpkArchive)],
+    scope: Option<QcScope>,
+    checked_at: u64,
+) -> Vec<QcReport> {
+    let built = crate::ref_graph::build_packs(packs);
+    let group = &built.graph;
+    let mut out = Vec::with_capacity(packs.len());
+    for (i, (file, vpk)) in packs.iter().enumerate() {
+        let need_refs = vpk
+            .entries
+            .iter()
+            .any(|e| classify(&e.path).kind == Kind::Typo);
+        let refs = if need_refs {
+            crate::model_refs::ModelRefs::collect(vpk)
+        } else {
+            crate::model_refs::ModelRefs::default()
+        };
+        let backups = detect_backups(vpk);
+        let (scanned, skipped) = built.stats[i];
+        let projected = group.project(file, &built.keys[i], scanned, skipped);
+        out.push(inspect_full(
+            vpk.entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.preload.len() as u64 + e.length as u64)),
+            &refs,
+            projected,
+            &backups,
+            checked_at,
+            scope.clone(),
+        ));
+    }
+    out
+}
+
+/// 按作用域跑质检。
+///
+/// - 单包（`plan.is_group()` 为假）：就是原来的 [`run`]，报告 `scope` 为 `None`；
+/// - 合集：成员全部打开，联合建图后逐包投影；打不开的成员单独出 `broken` 报告，
+///   不影响其它成员。
+///
+/// 返回与 `plan.members` 同序的 `(成员文件名, 报告)`。
+pub fn run_plan(plan: &ScopePlan, checked_at: u64) -> Vec<(String, QcReport)> {
+    if !plan.is_group() {
+        return plan
+            .members
+            .iter()
+            .map(|m| (m.file.clone(), run(&m.path)))
+            .collect();
+    }
+    let scope = plan.scope_of();
+    let mut reports: Vec<Option<QcReport>> = vec![None; plan.members.len()];
+    let mut opened: Vec<usize> = Vec::new();
+    let mut vpks: Vec<VpkArchive> = Vec::new();
+    for (i, m) in plan.members.iter().enumerate() {
+        match VpkArchive::open(&m.path) {
+            Ok(vpk) => {
+                opened.push(i);
+                vpks.push(vpk);
+            }
+            Err(err) => {
+                let mut rep = QcReport::broken(&err.to_string(), checked_at);
+                rep.scope = scope.clone();
+                reports[i] = Some(rep);
+            }
+        }
+    }
+    if !vpks.is_empty() {
+        let packs: Vec<(String, &VpkArchive)> = opened
+            .iter()
+            .zip(vpks.iter())
+            .map(|(&i, vpk)| (plan.members[i].file.clone(), vpk))
+            .collect();
+        let built = inspect_group(&packs, scope, checked_at);
+        for (&i, rep) in opened.iter().zip(built) {
+            reports[i] = Some(rep);
+        }
+    }
+    plan.members
+        .iter()
+        .zip(reports)
+        .map(|(m, rep)| {
+            (
+                m.file.clone(),
+                rep.unwrap_or_else(|| QcReport::broken("成员读取失败", checked_at)),
+            )
+        })
+        .collect()
+}
+
+/// 按作用域算质检，并把每个成员的报告写回各自的 meta.json。
+/// 返回与 `plan.members` 同序的 `(成员文件名, 报告, 是否写盘成功)`。
+pub fn refresh_scope(mods_dir: &Path, plan: &ScopePlan) -> Vec<(String, QcReport, bool)> {
+    let now = crate::l4d2::addons::now_millis();
+    let reports = run_plan(plan, now);
+    let mut out = Vec::with_capacity(reports.len());
+    for ((file, report), member) in reports.into_iter().zip(plan.members.iter()) {
+        let stored =
+            crate::l4d2::addons::store_qc(&member.path, mods_dir, &report, member.size, member.mtime);
+        out.push((file, report, stored));
+    }
+    out
+}
+
+/// 某个成员的缓存报告还作数吗：版本对、scope 指纹一致、基线（size/mtime）对得上。
+fn member_cached(m: &ScopeMember, fp: &str) -> bool {
+    let Some(meta) = crate::l4d2::addons::read_folder_meta(&m.path) else {
+        return false;
+    };
+    let Some(rep) = meta.qc.as_ref() else {
+        return false;
+    };
+    rep.is_current()
+        && meta.qc_size == Some(m.size)
+        && meta.qc_mtime == Some(m.mtime)
+        && rep.scope.as_ref().is_some_and(|s| s.fp == fp)
+}
+
+/// 整个作用域的缓存都还作数吗（成员名单或任一文件变了就该重算）。
+pub fn scope_cached(plan: &ScopePlan) -> bool {
+    plan.is_group() && plan.members.iter().all(|m| member_cached(m, &plan.fp))
+}
+
+/// 作用域缓存有效时，取目标文件那份缓存报告（只读 meta，不重算）。
+pub fn cached_report_for(plan: &ScopePlan, file_name: &str) -> Option<QcReport> {
+    if !scope_cached(plan) {
+        return None;
+    }
+    let want = file_key(file_name);
+    let member = plan.members.iter().find(|m| file_key(&m.file) == want)?;
+    crate::l4d2::addons::read_folder_meta(&member.path)?.qc
+}
+
+/// 给一个文件算一份「感知合集作用域」的质检：返回它自己的报告，**不写任何 meta**
+/// （目标那份由调用方写；其它分包的报告交给它们自己的质检 / 打开详情时的刷新去写）。
+///
+/// 不在这里顺手写兄弟分包的 meta：全库校验是 4 条线路并发的，各成员自己的 meta
+/// 由各自线路在收尾时整份落盘，这边再插一脚做「读-改-写」会和它们抢同一个文件。
+/// 全组缓存都还作数时直接读缓存，不重复建图。
+///
+/// 单包 / 不在合集时等价于对目标跑 [`run`]。
+pub fn inspect_for(mods_dir: &Path, file_name: &str, checked_at: u64) -> QcReport {
+    let plan = plan(mods_dir, file_name);
+    if let Some(cached) = cached_report_for(&plan, file_name) {
+        return cached;
+    }
+    let want = file_key(file_name);
+    let reports = run_plan(&plan, checked_at);
+    let mut found: Option<QcReport> = None;
+    for (file, report) in reports {
+        if file_key(&file) == want {
+            found = Some(report);
+        }
+    }
+    found.unwrap_or_else(|| {
+        // 目标解析不到（文件不在 / 名字对不上）：退回单文件直跑，坏文件也要有结论
+        match crate::l4d2::addons::resolve_inside(mods_dir, file_name) {
+            Ok(path) => run(&path),
+            Err(err) => QcReport::broken(&err.to_string(), checked_at),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1689,5 +2034,153 @@ mod tests {
             "materials/models/x.vtf",
         ]);
         assert!(!codes(&r).contains(&"no-addonimage"), "{:?}", r.issues);
+    }
+
+    /// 造一个跨包引用的合集夹具：a.vpk 的音效脚本点名 b.vpk 里的音效
+    /// （声音脚本不是冗余候选，能当「活引用方」；材质还需要模型/地图来引用才活）
+    fn write_group_fixture(tag: &str) -> (std::path::PathBuf, VpkArchive, VpkArchive) {
+        use crate::l4d2::vpk::fixtures::build_vpk;
+        let dir = std::env::temp_dir().join(format!("saferoom_qc_group_{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("a.vpk");
+        let b_path = dir.join("b.vpk");
+        std::fs::write(
+            &a_path,
+            build_vpk(&[(
+                "txt",
+                "scripts",
+                "x_weapons",
+                b"\"GameSounds\"\n{\n  \"MyEvent.Hit\"\n  {\n    \"wave\" \"weapons/test_hit.wav\"\n  }\n}\n",
+            )]),
+        )
+        .unwrap();
+        std::fs::write(
+            &b_path,
+            build_vpk(&[("wav", "sound/weapons", "test_hit", b"riff-bytes")]),
+        )
+        .unwrap();
+        (
+            dir,
+            VpkArchive::open(&a_path).unwrap(),
+            VpkArchive::open(&b_path).unwrap(),
+        )
+    }
+
+    #[test]
+    fn group_qc_does_not_call_sibling_references_missing_or_redundant() {
+        let (dir, a, b) = write_group_fixture("join");
+        // 旧的单包视角：B 的音效在本包内没人引用 → 判冗余；A 的引用目标是「缺失」
+        let alone_b = inspect_vpk(&b, 1);
+        assert_eq!(alone_b.counts.redundant, 1, "单包时 B 的音效没人引用");
+        assert_eq!(alone_b.scope, None);
+        let alone_a = inspect_vpk(&a, 1);
+        assert!(
+            alone_a
+                .graph
+                .edges
+                .iter()
+                .any(|e| !e.resolved && e.to == "sound/weapons/test_hit.wav"),
+            "单包时 A 的引用落到包外，算未解析：{:?}",
+            alone_a.graph.edges
+        );
+
+        // 联合质检：跨包命中，B 的音效被 A 的脚本引用 → 不再冗余；A 的边 resolved
+        let scope = QcScope {
+            group_id: "g1".to_string(),
+            name: "测试合集".to_string(),
+            members: vec!["a.vpk".to_string(), "b.vpk".to_string()],
+            fp: "fp-1".to_string(),
+        };
+        let packs = [("a.vpk".to_string(), &a), ("b.vpk".to_string(), &b)];
+        let reps = inspect_group(&packs, Some(scope.clone()), 1);
+        assert_eq!(reps.len(), 2);
+        let (ra, rb) = (&reps[0], &reps[1]);
+
+        assert_eq!(rb.counts.redundant, 0, "{:?}", rb.graph.redundant);
+        assert!(rb.graph.redundant.is_empty());
+        let wav = rb
+            .graph
+            .files
+            .iter()
+            .find(|f| f.path == "sound/weapons/test_hit.wav")
+            .expect("投影里要有 B 的音效");
+        assert!(!wav.redundant);
+        assert_eq!(wav.referenced, 1, "被 A 的脚本引用");
+        // 入边保留并标明来自哪个分包
+        let in_edge = rb
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.to == "sound/weapons/test_hit.wav")
+            .expect("B 要看到来自 A 的入边");
+        assert!(in_edge.resolved);
+        assert_eq!(in_edge.from_part.as_deref(), Some("a.vpk"));
+
+        // A 的视图：出边指向 B 仍解析成功，不再算缺失
+        let out_edge = ra
+            .graph
+            .edges
+            .iter()
+            .find(|e| e.from == "scripts/x_weapons.txt")
+            .expect("A 的脚本要有出边");
+        assert!(out_edge.resolved, "跨包命中不再是缺失");
+        assert_eq!(out_edge.from_part.as_deref(), Some("a.vpk"));
+        assert!(ra
+            .graph
+            .files
+            .iter()
+            .all(|f| f.path != "sound/weapons/test_hit.wav"));
+        assert_eq!(ra.scope.as_ref().map(|s| s.fp.as_str()), Some("fp-1"));
+        assert_eq!(rb.scope.as_ref().map(|s| s.group_id.as_str()), Some("g1"));
+
+        // 投影的计数口径：冗余 / 被引用与整图一致
+        assert_eq!(ra.counts.redundant, ra.graph.redundant.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_scopes_to_group_members_and_falls_back_to_single() {
+        let dir = std::env::temp_dir().join("saferoom_qc_plan_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".saferoom")).unwrap();
+        std::fs::write(dir.join("a.vpk"), b"not-a-vpk").unwrap();
+        std::fs::write(dir.join("b.vpk"), b"not-a-vpk-b").unwrap();
+        std::fs::write(dir.join("solo.vpk"), b"not-a-vpk-solo").unwrap();
+        std::fs::write(
+            dir.join(".saferoom/groups.json"),
+            r#"{"version":1,"groups":[
+                {"id":"g1","name":"合集甲","members":["a.vpk","b.vpk","missing.vpk"]}
+            ]}"#,
+        )
+        .unwrap();
+
+        // 合集成员：只收盘上真有的 vpk（missing.vpk 跳过），按成员顺序
+        let p = plan(&dir, "a.vpk");
+        assert!(p.is_group());
+        assert_eq!(p.group_id.as_deref(), Some("g1"));
+        assert_eq!(p.group_name, "合集甲");
+        let files: Vec<&str> = p.members.iter().map(|m| m.file.as_str()).collect();
+        assert_eq!(files, vec!["a.vpk", "b.vpk"]);
+        assert!(!p.fp.is_empty());
+        let scope = p.scope_of().expect("合集要有 scope");
+        assert_eq!(scope.members, vec!["a.vpk".to_string(), "b.vpk".to_string()]);
+        assert_eq!(scope.fp, p.fp);
+
+        // 成员 b 查到的是同一份作用域（指纹一致，不随入口变）
+        let pb = plan(&dir, "b.vpk");
+        assert_eq!(pb.fp, p.fp);
+
+        // 不在合集里：退化成单包，scope 为空
+        let solo = plan(&dir, "solo.vpk");
+        assert!(!solo.is_group());
+        assert_eq!(solo.members.len(), 1);
+        assert!(solo.scope_of().is_none());
+
+        // 成员文件变了 → 指纹跟着变（缓存作废）
+        std::fs::write(dir.join("b.vpk"), b"changed-content").unwrap();
+        let p2 = plan(&dir, "a.vpk");
+        assert_ne!(p2.fp, p.fp);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

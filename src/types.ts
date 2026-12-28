@@ -103,6 +103,8 @@ export interface QcRefEdge {
   vanillaIn?: string | null;
   /** 目标内嵌在这个 BSP 的 pakfile 里（如 `maps/jap2.bsp`），不算缺失 */
   embeddedIn?: string | null;
+  /** 这条边是从哪个分包解析出来的（合集联合质检时才有；原版来源 / 单包为 null） */
+  fromPart?: string | null;
 }
 
 /** 引用图目录树上的一个文件 */
@@ -131,6 +133,8 @@ export interface QcRefFile {
   colorCorrection?: boolean;
   /** 被多少个文件引用（入边数，含原版脚本点名的那些） */
   referenced: number;
+  /** 属于哪个分包（合集联合质检时才有） */
+  part?: string | null;
 }
 
 /** 引用图：目录树 + 引用边 + 冗余清单 */
@@ -146,6 +150,17 @@ export interface QcRefGraph {
   truncated: boolean;
 }
 
+/** 合集联合质检的范围：这次是和哪些分包一起算的 */
+export interface QcScope {
+  groupId: string;
+  /** 合集名（界面显示「已联合合集『xxx』」） */
+  name: string;
+  /** 参与联合建图的成员（库内文件名，合集成员顺序） */
+  members: string[];
+  /** 指纹：成员 + 各自 size/mtime；任一变化旧报告即作废 */
+  fp: string;
+}
+
 /** 一次质检的完整报告（详情面板） */
 export interface QcReport {
   version: number;
@@ -156,6 +171,8 @@ export interface QcReport {
   issues: QcIssue[];
   /** 引用图；老报告没有这段 */
   graph?: QcRefGraph;
+  /** 联合了合集里其他分包一起质检时才有；单包质检为 null */
+  scope?: QcScope | null;
 }
 
 /** 列表用的精简版：几千条一起扫，不能把样例路径也带着走 */

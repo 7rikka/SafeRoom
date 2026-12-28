@@ -522,6 +522,13 @@ const selectedSet = computed<CompanionSet | null>(
   () => (selectedFile.value && setForFile(selectedFile.value)) ?? null,
 );
 
+/** 分包文件名只留主体（`3839417167/3839417167.vpk` → `3839417167`），全名放 title */
+function partLabel(part: string | null | undefined): string {
+  if (!part) return "";
+  const base = part.split("/").pop() ?? part;
+  return base.replace(/\.vpk$/i, "");
+}
+
 const refKindText: Record<QcRefKind, string> = {
   vmtTexture: "材质贴图",
   mdlTexture: "模型贴图",
@@ -759,6 +766,14 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                 </span>
               </div>
               <p class="qc-note">{{ verdictNote }}</p>
+              <p
+                v-if="report.scope"
+                class="qc-scope"
+                :title="`联合质检的分包：${report.scope.members.join('、')}`"
+              >
+                已联合合集「{{ report.scope.name }}」的 {{ report.scope.members.length }} 个分包一起质检
+                （跨包引用按整个合集算）
+              </p>
 
               <div class="qc-stats">
                 <div v-for="s in stats" :key="s.label" class="qc-stat" :class="s.tone" :title="s.title">
@@ -816,6 +831,13 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                     :title="`${report.graph.skipped} 个文件太大没解析，它们引用谁看不到，冗余数字可能多算`"
                   >
                     （不完整）
+                  </span>
+                  <span
+                    v-if="report.scope"
+                    class="qc-scope-tag"
+                    :title="`联合质检的分包：${report.scope.members.join('、')}`"
+                  >
+                    合集「{{ report.scope.name }}」{{ report.scope.members.length }} 个分包联合质检
                   </span>
                 </span>
                 <span class="qc-legend">
@@ -1106,6 +1128,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                             class="qc-ref-missing"
                             title="包里没有这个文件，原版也没有"
                           >缺失</span>
+                          <span
+                            v-else-if="report?.scope && !fileByKey.has(e.to)"
+                            class="qc-ref-inpart"
+                            :title="`目标在合集的其他分包里，已一起质检：${e.to}`"
+                          >合集内</span>
                         </li>
                       </ul>
                       <p v-else class="qc-ref-none">没有引用其他文件。</p>
@@ -1125,6 +1152,11 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
                             {{ e.from }}<span class="qc-ref-jump">跳转</span>
                           </button>
                           <span v-else class="qc-ref-target mono" :title="e.from">{{ e.from }}</span>
+                          <span
+                            v-if="e.fromPart && !fileByKey.has(e.from)"
+                            class="qc-ref-inpart"
+                            :title="`引用方在合集的其他分包里：${e.fromPart}`"
+                          >分包 {{ partLabel(e.fromPart) }}</span>
                           <span
                             v-if="deadKeys.has(e.from)"
                             class="qc-ref-dead"
@@ -1893,6 +1925,13 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   color: var(--accent-2, var(--info-text));
 }
 
+/* 合集联合质检：跨包引用命中的目标 / 来自其他分包的引用方 */
+.qc-ref-inpart {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  color: var(--accent-2, var(--info-text));
+}
+
 /* 引用方自己是冗余的：这条边在引擎里等于不存在 */
 .qc-ref-dead {
   flex: 0 0 auto;
@@ -1945,6 +1984,23 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
 .qc-when {
   font-size: 11.5px;
   color: var(--text-2);
+}
+
+/* 合集联合质检说明：这次是把同合集的分包并成一张引用图算的 */
+.qc-scope {
+  margin: 6px 0 0;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.qc-scope-tag {
+  margin-left: 8px;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: var(--fill);
+  border: 1px solid var(--border);
 }
 
 .qc-note {
