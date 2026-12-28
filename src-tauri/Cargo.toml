@@ -137,7 +137,9 @@ windows = { version = "0.62", features = [
 # 不开这个 feature，release 二进制照样去连 devUrl(1420)，dev server 没起就是
 # 「localhost 拒绝连接」空白页。裸 `cargo build --release` 不会自动带上它，
 # 所以必须在这里显式定义，构建时加 `--features custom-protocol`
-# （`tauri build` 会自动加）。
+# （`tauri build` 会自动加）。正式 exe 请用 `npm run build:release`
+# （= tauri build --no-bundle）或 `npm run desktop:build`（带安装包）。
+# main.rs 还有 release 缺此 feature 时直接编译报错的守卫。
 custom-protocol = ["tauri/custom-protocol"]
 
 [profile.release]

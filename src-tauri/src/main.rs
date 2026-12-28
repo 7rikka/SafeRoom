@@ -8,6 +8,15 @@
 // 从资源管理器 / 浏览器启动时没有控制台，日志落在设置的「调试模式」窗口里。
 #![windows_subsystem = "windows"]
 
+// release 构建必须带 custom-protocol feature，否则 tauri 会把 devUrl(localhost:1420)
+// 当成页面源，窗口显示「localhost 拒绝连接」。裸 `cargo build --release` 容易漏掉，
+// 这里在编译期直接拦住；只作用于主 bin，不影响 SmxBatch 与单元测试。
+#[cfg(all(not(debug_assertions), not(feature = "custom-protocol")))]
+compile_error!(
+    "release 构建缺少 custom-protocol feature：请用 `npm run build:release`（tauri build --no-bundle）、\
+     `npm run desktop:build`（带安装包），或手动 `cargo build --release --features custom-protocol`"
+);
+
 fn main() {
     saferoom_lib::trace("main 进入");
     // 带参数启动（`SafeRoom.exe "saferoom://item/123"`，由注册表里的浏览器协议触发）时
