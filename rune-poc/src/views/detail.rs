@@ -21,7 +21,7 @@ use crate::icons::{
 use crate::theme::{self, BtnKind, button, fmt_size, tok};
 use crate::App;
 
-const QC_VERSION: u64 = 39;
+const QC_VERSION: u64 = 43;
 
 fn hx(s: &str) -> Color {
     hex(s).unwrap_or(Color::BLACK)

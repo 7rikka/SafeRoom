@@ -1,6 +1,6 @@
 //! 质检结果弹窗（逐项对齐主线 `src/components/QcDialog.vue`）。
 //!
-//! 只读 `meta.json` 里由主线 `qc::VERSION = 39` 写下的完整 `QcReport`：
+//! 只读 `meta.json` 里由主线 `qc::VERSION = 43` 写下的完整 `QcReport`：
 //! 基础页签给结论、分类统计和带路径样例的问题卡片；详细页签给目录树、
 //! 多选图例筛选、选中文件的引用关系与「同一套文件」分组。
 //! 旧报告没有 `graph` 时详细页签提示重新质检；Rune 自己算出的精简 `ModCheck`
@@ -18,7 +18,7 @@ use crate::icons::X;
 use crate::theme::{fmt_size, tok};
 use crate::App;
 
-const QC_VERSION: u64 = 39;
+const QC_VERSION: u64 = 43;
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -82,6 +82,8 @@ pub struct QcRefFile {
     pub map: bool,
     pub color_correction: bool,
     pub referenced: u64,
+    /// 属于哪个分包（合集联合质检时才有）
+    pub part: Option<String>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -93,6 +95,21 @@ pub struct QcRefEdge {
     pub resolved: bool,
     pub vanilla_in: Option<String>,
     pub embedded_in: Option<String>,
+    /// 这条边是从哪个分包解析出来的（合集联合质检时才有）
+    pub from_part: Option<String>,
+}
+
+/// 合集联合质检的范围：这次是和哪些分包一起算的（对应主线 `QcScope`）
+#[derive(Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QcScope {
+    pub group_id: String,
+    /// 合集名（界面显示「已联合合集『xxx』」）
+    pub name: String,
+    /// 参与联合建图的成员（库内文件名，合集成员顺序）
+    pub members: Vec<String>,
+    /// 指纹：成员 + 各自 size/mtime；任一变化旧报告即作废
+    pub fp: String,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -116,6 +133,8 @@ pub struct QcReport {
     pub counts: QcCounts,
     pub issues: Vec<QcIssue>,
     pub graph: Option<QcGraph>,
+    /// 联合了合集里其他分包一起质检时才有；单包质检为 None
+    pub scope: Option<QcScope>,
 }
 
 /// 弹窗的交互状态（挂 App 上，随窗口重建保留页签与筛选）
@@ -319,6 +338,17 @@ fn verdict_note(v: &str) -> &'static str {
     }
 }
 
+/// 分包文件名只留主体（`3839417167/3839417167.vpk` → `3839417167`）
+fn part_label(part: &str) -> String {
+    let base = part.rsplit('/').next().unwrap_or(part);
+    let b = base.as_bytes();
+    if b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".vpk") {
+        base[..base.len() - 4].to_owned()
+    } else {
+        base.to_owned()
+    }
+}
+
 fn pill(label: String, fg: Color, bg: Color, border: Color, size: f32) -> El {
     row()
         .h(size + 8.0)
@@ -424,6 +454,23 @@ fn basic_page(report: &QcReport, m: &ModItem, k: &Kit) -> El {
             .color(tok::text2())
             .wrap(),
     );
+    if let Some(sc) = &report.scope {
+        body = body.child(
+            col()
+                .w_full()
+                .label(format!("联合质检的分包：{}", sc.members.join("、")))
+                .child(
+                    text(format!(
+                        "已联合合集「{}」的 {} 个分包一起质检（跨包引用按整个合集算）",
+                        sc.name,
+                        sc.members.len()
+                    ))
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(tok::text2())
+                    .wrap(),
+                ),
+        );
+    }
 
     let mut stats: Vec<(&str, String, String, &str)> = vec![
         ("会生效", format!("{live_files} / {content_files}"), String::new(), ""),
@@ -707,7 +754,7 @@ fn hit_filter(ui: &QcUi, g: &QcGraph, f: &QcRefFile) -> bool {
     (0..12u16).any(|b| ui.has(b) && match_filter(g, b, f))
 }
 
-fn detail_page(g: &QcGraph, ui: &QcUi, k: &Kit) -> El {
+fn detail_page(g: &QcGraph, scope: Option<&QcScope>, ui: &QcUi, k: &Kit) -> El {
     let mut body = col().w_full().gap(8.0).px(22.0).py(12.0);
     let bar = row()
         .w_full()
@@ -724,7 +771,19 @@ fn detail_page(g: &QcGraph, ui: &QcUi, k: &Kit) -> El {
             ))
             .font(TextStyle::new(11.5, 400.0))
             .color(tok::text2()),
-        );
+        )
+        .child(if let Some(sc) = scope {
+            pill(
+                format!("合集「{}」{} 个分包联合质检", sc.name, sc.members.len()),
+                tok::text2(),
+                tok::fill(),
+                tok::border(),
+                10.5,
+            )
+            .label(format!("联合质检的分包：{}", sc.members.join("、")))
+        } else {
+            el()
+        });
     body = body.child(bar);
     // 图例兼多选筛选器（6 个一行）
     for chunk in LEGEND.chunks(6) {
@@ -1145,6 +1204,19 @@ fn detail_page(g: &QcGraph, ui: &QcUi, k: &Kit) -> El {
                     item = item.child(badge("原版", "info"));
                 } else if !e.resolved {
                     item = item.child(badge("缺失", "bad"));
+                } else if outgoing && scope.is_some() && !by_key.contains_key(e.to.as_str()) {
+                    item = item
+                        .child(badge("合集内", "info"))
+                        .label(format!("目标在合集的其他分包里，已一起质检：{}", e.to));
+                }
+                if !outgoing {
+                    if let Some(fp) = &e.from_part {
+                        if !by_key.contains_key(e.from.as_str()) {
+                            item = item
+                                .child(badge(&format!("分包 {}", part_label(fp)), "info"))
+                                .label(format!("引用方在合集的其他分包里：{fp}"));
+                        }
+                    }
                 }
                 if !outgoing && by_key.get(other.as_str()).is_some_and(|x| x.redundant) {
                     item = item.child(badge("引用方已死", "warn"));
@@ -1274,7 +1346,7 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
         Some(r) => {
             if s.qc_ui.tab == 1 {
                 if let Some(g) = r.graph.as_ref() {
-                    content = detail_page(g, &s.qc_ui, k);
+                    content = detail_page(g, r.scope.as_ref(), &s.qc_ui, k);
                 } else {
                     content = col().w_full().grow(1.0).center().child(
                         text("这份质检记录还没有引用图，点右下角「重新质检」生成。".to_owned())

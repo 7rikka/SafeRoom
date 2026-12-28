@@ -382,8 +382,8 @@ pub fn set_custom_title(
 /// 读取某个 MOD 库的数据：`<库>/.saferoom/{scan-cache,state,order}.json`，
 /// 封面在 `<库>/<工坊 id>/<封面文件>`。
 /// 从每个 MOD 目录下的 meta.json 读质检结论与工坊统计（对应主线 `isQcInvalid` + 详情「工坊数据」）
-/// 主线 qc::VERSION = 39，且要求 qcSize / qcMtime 与 vpk 文件一致，否则当没质检过。
-const QC_VERSION: u64 = 39;
+/// 主线 qc::VERSION = 43，且要求 qcSize / qcMtime 与 vpk 文件一致，否则当没质检过。
+const QC_VERSION: u64 = 43;
 
 #[derive(Default)]
 struct MetaFacts {
