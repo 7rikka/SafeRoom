@@ -11,7 +11,6 @@ pub struct Instr {
     pub cells: usize,
     pub op: u32,
     pub name: &'static str,
-    pub kind: OperandKind,
     pub args: Vec<i32>,
     pub operand: String,
     pub line: Option<u32>,
@@ -203,7 +202,7 @@ pub fn disassemble(image: &SmxImage) -> DisasmResult {
             ),
         };
         let size = size.min(cells.len() - addr);
-        let op_info = OpInfo { code: op, name, cells: size as i32, kind };
+        let op_info = OpInfo { name, cells: size as i32, kind };
         let args = cells[addr + 1..addr + size].to_vec();
         let m_idx = image
             .methods
@@ -215,7 +214,6 @@ pub fn disassemble(image: &SmxImage) -> DisasmResult {
             cells: size,
             op,
             name,
-            kind,
             args,
             operand,
             line: image.lines.get(&(addr as u32)).copied(),

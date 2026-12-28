@@ -99,15 +99,10 @@ struct Entry {
     extra: Vec<u8>,
 }
 
-/// 扫描目录并写入 `<sound_dir>/sound.cache`。
-///
+/// 扫描目录并写入 `<sound_dir>/sound.cache`，每处理一个文件前回调
+/// `on_progress(当前缓存键, 已处理数, 总数)`；
 /// 目录可以是 MOD 根目录（下面有 `sound/` 子目录），也可以直接是 `sound` 目录。
 /// 口型数据只从语音 WAV 内嵌的 `VDAT` 块解析，不读取已有缓存。
-pub fn rebuild(selected: &Path) -> AppResult<SoundCacheResult> {
-    rebuild_with_progress(selected, |_, _, _| {})
-}
-
-/// 同 [`rebuild`]，每处理一个文件前回调 `on_progress(当前缓存键, 已处理数, 总数)`；
 /// 开始前先回调一次 `("", 0, total)`，全部处理完再回调一次 `("", total, total)`。
 pub fn rebuild_with_progress<F>(selected: &Path, mut on_progress: F) -> AppResult<SoundCacheResult>
 where
@@ -1480,6 +1475,10 @@ fn le32(b: &[u8], at: usize) -> u32 {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn rebuild(selected: &Path) -> AppResult<SoundCacheResult> {
+        rebuild_with_progress(selected, |_, _, _| {})
+    }
 
     fn wav_bytes(channels: u16, rate: u32, bits: u16, frames: usize) -> Vec<u8> {
         let block = channels as usize * (bits as usize / 8);

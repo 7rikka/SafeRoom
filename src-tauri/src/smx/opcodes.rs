@@ -32,7 +32,6 @@ pub enum OperandKind {
 
 #[derive(Debug, Clone, Copy)]
 pub struct OpInfo {
-    pub code: u32,
     pub name: &'static str,
     pub cells: i32,
     pub kind: OperandKind,
@@ -346,24 +345,12 @@ pub fn lookup_v1(code: u32) -> Option<OpInfo> {
     V1_LIST
         .iter()
         .find(|(c, _, _, _)| *c == code)
-        .map(|&(code, name, cells, kind)| OpInfo { code, name, cells, kind })
+        .map(|&(_, name, cells, kind)| OpInfo { name, cells, kind })
 }
 
 pub fn lookup_v2(code: u32) -> Option<OpInfo> {
     V2_LIST
         .iter()
         .find(|(c, _, _, _)| *c == code)
-        .map(|&(code, name, cells, kind)| OpInfo { code, name, cells, kind })
-}
-
-/// 编译器内部伪操作码（在 `OPCODES_LAST` 之后），仅用于异常字节码提示。
-pub fn internal_v1_name(code: u32) -> Option<&'static str> {
-    [
-        "fabs", "float", "floatadd", "floatsub", "floatmul", "floatdiv",
-        "rnd_to_nearest", "rnd_to_floor", "rnd_to_ceil", "rnd_to_zero",
-        "floatcmp", "float_gt", "float_ge", "float_lt", "float_le",
-        "float_ne", "float_eq", "float_not",
-    ]
-    .get((code - 218) as usize)
-    .copied()
+        .map(|&(_, name, cells, kind)| OpInfo { name, cells, kind })
 }
