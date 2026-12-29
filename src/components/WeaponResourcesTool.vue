@@ -140,15 +140,35 @@ async function copyScript() {
 
 const ROLE_LABEL: Record<string, string> = {
   fire: "开火 / 使用",
+  use: "使用",
   reload: "换弹 / 上膛",
   miss: "挥空",
   hit: "命中",
-  deploy: "切枪",
+  deploy: "切枪 / 取出",
   zoom: "开镜",
   other: "其它",
 };
 
-const ROLE_ORDER = ["fire", "reload", "miss", "hit", "deploy", "zoom", "other"];
+const ROLE_ORDER = ["fire", "use", "reload", "miss", "hit", "deploy", "zoom", "other"];
+
+const itemCategory = computed(() => detail.value?.category ?? "");
+
+/** 关联声音分组与试听按钮：按物品类别改措辞，枪械以外不用「切枪」 */
+function roleLabel(role: string): string {
+  if (role === "fire") {
+    if (itemCategory.value === "gun") return "开火";
+    if (itemCategory.value === "throw") return "投掷";
+    if (itemCategory.value === "heal") return "使用";
+  }
+  if (role === "deploy") {
+    if (itemCategory.value === "gun") return "切枪";
+    if (itemCategory.value === "melee") return "拔出";
+    return "取出";
+  }
+  return ROLE_LABEL[role] ?? role;
+}
+
+const deployLabel = computed(() => roleLabel("deploy"));
 
 function playable(s: WeaponSound): boolean {
   return !s.missing && s.waves.some((w) => w.source !== "missing");
@@ -187,6 +207,13 @@ const missSound = computed<WeaponSound | null>(() => {
 const reloadSounds = computed<WeaponSound[]>(() =>
   (detail.value?.sounds ?? []).filter((s) => s.role === "reload" && playable(s)),
 );
+const useSounds = computed<WeaponSound[]>(() =>
+  (detail.value?.sounds ?? []).filter((s) => s.role === "use" && playable(s)),
+);
+/** 电击器的充电音，用于在「电击除颤」之前按顺序连播 */
+const useStartSound = computed<WeaponSound | null>(
+  () => useSounds.value.find((s) => s.event.toLowerCase().endsWith(".usestart")) ?? null,
+);
 const deploySounds = computed<WeaponSound[]>(() =>
   (detail.value?.sounds ?? []).filter((s) => s.role === "deploy" && playable(s)),
 );
@@ -198,7 +225,7 @@ const zoomSounds = computed<WeaponSound[]>(() =>
 const soundGroups = computed(() =>
   ROLE_ORDER.map((role) => ({
     role,
-    label: ROLE_LABEL[role] ?? role,
+    label: roleLabel(role),
     items: (detail.value?.sounds ?? []).filter((s) => s.role === role),
   })).filter((g) => g.items.length > 0),
 );
@@ -212,7 +239,7 @@ const autoReload = computed(() => !!detail.value?.fireCycle?.autoReload);
 
 /** 主试听按钮要播的声音：枪械 = 开火声，近战 = 挥空声，物品 = 使用声（开火角色） */
 const primarySound = computed<WeaponSound | null>(() => {
-  if (isGun.value || cycleKind.value === "item") return fireSound.value;
+  if (isGun.value || cycleKind.value === "item") return fireSound.value ?? useSounds.value[0] ?? null;
   if (isMelee.value) return missSound.value;
   return null;
 });
@@ -673,6 +700,30 @@ async function playFireReload() {
   }
 }
 
+/** 先充电再使用（电击器：UseStart → Use） */
+async function playUseWithStart() {
+  const sound = primarySound.value;
+  const start = useStartSound.value;
+  if (!sound || !start) return;
+  const label = `充电 + ${sound.label}`;
+  const token = beginPlayback(label);
+  try {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const steps = await decodeSequence([start, sound], token);
+    if (token !== runToken) return;
+    if (!steps.length) {
+      playHint.value = "没读到可播放的音频文件。";
+      return;
+    }
+    await scheduleDecoded(ctx, steps, token);
+  } catch (e) {
+    if (token === runToken) playHint.value = `试听失败：${toMessage(e)}`;
+  } finally {
+    finishPlayback(token);
+  }
+}
+
 /** 顺序播放一串声音：每条放完（有声部分）再放下一条，中间留 30ms 间隔 */
 async function decodeSequence(sounds: WeaponSound[], token: number): Promise<DecodedStep[]> {
   const out: DecodedStep[] = [];
@@ -717,14 +768,14 @@ function sleep(ms: number): Promise<void> {
 async function playRole(kind: "reload" | "deploy" | "zoom") {
   const list = kind === "reload" ? reloadSounds.value : kind === "deploy" ? deploySounds.value : zoomSounds.value;
   if (!list.length) return;
-  const token = beginPlayback(ROLE_LABEL[kind] ?? kind);
+  const token = beginPlayback(roleLabel(kind));
   try {
     const ctx = getCtx();
     if (!ctx) return;
     const steps = await decodeSequence(list, token);
     if (token !== runToken) return;
     if (!steps.length) {
-      playHint.value = `没读到可播放的${ROLE_LABEL[kind] ?? kind}音频文件。`;
+      playHint.value = `没读到可播放的${roleLabel(kind)}音频文件。`;
       return;
     }
     await scheduleDecoded(ctx, steps, token);
@@ -971,8 +1022,16 @@ onBeforeUnmount(() => {
                 <button v-if="!isClaw && reloadSounds.length" class="btn btn-sm" :disabled="playing" @click="playRole('reload')">
                   换弹
                 </button>
+                <button
+                  v-if="useStartSound && primarySound?.role === 'use' && primarySound !== useStartSound"
+                  class="btn btn-sm"
+                  :disabled="playing"
+                  @click="playUseWithStart"
+                >
+                  充电 + {{ primarySound.label }}
+                </button>
                 <button v-if="!isClaw && deploySounds.length" class="btn btn-sm" :disabled="playing" @click="playRole('deploy')">
-                  切枪
+                  {{ deployLabel }}
                 </button>
                 <button v-if="!isClaw && zoomSounds.length" class="btn btn-sm" :disabled="playing" @click="playRole('zoom')">
                   开镜
@@ -1036,8 +1095,8 @@ onBeforeUnmount(() => {
               <span class="wr-count mono">{{ g.fields.length }}</span>
             </div>
             <div class="wr-fields">
-              <div v-for="f in g.fields" :key="f.key" class="wr-field" :title="f.hint ?? ''">
-                <span class="wr-field-label" :class="{ 'has-hint': !!f.hint }">{{ f.label }}</span>
+              <div v-for="f in g.fields" :key="f.key" class="wr-field">
+                <span class="wr-field-label">{{ f.label }}</span>
                 <code class="wr-field-key">{{ f.key }}</code>
                 <span class="wr-field-value mono">{{ f.value }}</span>
                 <span v-if="f.hint" class="wr-field-hint">{{ f.hint }}</span>
@@ -1641,12 +1700,6 @@ onBeforeUnmount(() => {
 .wr-field-label {
   font-size: 11px;
   color: var(--text-2);
-}
-
-.wr-field-label.has-hint {
-  text-decoration: underline dotted;
-  text-underline-offset: 3px;
-  cursor: help;
 }
 
 .wr-field-key {

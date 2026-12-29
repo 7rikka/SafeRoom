@@ -918,6 +918,10 @@ fn add_extra_family(
                 break;
             }
             let low = ev.name.to_ascii_lowercase();
+            // 肾上腺素共用 PainPills.Use 占位使用音，但 PainPills.Deploy 是药瓶的切枪声，不属于肾上腺素
+            if ws.stem == "weapon_adrenaline" && low == "painpills.deploy" {
+                continue;
+            }
             if !seen.insert(low.clone()) {
                 continue;
             }
@@ -977,7 +981,47 @@ fn classify_extra(suffix: &str) -> (&'static str, u8, &'static str) {
         }
         "impacthard" => ("other", 15, "掉落碰撞（硬物）"),
         "impactsoft" => ("other", 16, "掉落碰撞（软物）"),
+        "drydebris" => ("other", 17, "爆炸尘土碎屑"),
+        "wetdebris" => ("other", 18, "爆炸血肉碎屑"),
         _ => ("other", 30, ""),
+    }
+}
+
+/// 按物品类别修正动作措辞：非枪械不用「切枪」，医疗 / 投掷 / 可搬运物品的使用音独立成「使用」组。
+fn apply_item_labels(item: &LibItem, sounds: &mut [WeaponSound]) {
+    let cat = item.category;
+    for s in sounds.iter_mut() {
+        let low = s.event.to_ascii_lowercase();
+        let suffix = low.rsplit('.').next().unwrap_or(&low);
+        if s.role == "deploy" && cat != "gun" {
+            s.label = if cat == "melee" { "拔出" } else { "取出" }.to_string();
+        }
+        if matches!(cat, "heal" | "throw" | "prop")
+            && (suffix == "use" || suffix == "usestart" || suffix == "useend" || s.key == "single_shot")
+        {
+            s.role = "use".to_string();
+            s.order = if suffix == "usestart" { 1 } else { 0 };
+            s.label = match (item.key.as_str(), suffix) {
+                ("weapon_defibrillator", "use") => "电击除颤",
+                ("weapon_defibrillator", "usestart") => "开始充电",
+                ("weapon_pain_pills", "use") => "服药",
+                ("weapon_adrenaline", "use") => "注射",
+                _ => "使用",
+            }
+            .to_string();
+        }
+        if item.key == "weapon_adrenaline" && suffix == "needlein" {
+            s.label = "针头刺入".to_string();
+        }
+        if cat == "claw" {
+            if s.key == "single_shot" {
+                s.label = "共享占位事件".to_string();
+                s.role = "other".to_string();
+            } else if s.key == "reload" {
+                s.label = "通用占位事件".to_string();
+                s.role = "other".to_string();
+            }
+        }
     }
 }
 
@@ -1018,7 +1062,7 @@ fn cycle_info(item: &LibItem, fire_cycle: &Option<FireCycle>, sounds: &[WeaponSo
         },
         // 医疗 / 投掷物：脚本里的 CycleTime 不是射速（例如肾上腺素 1.533 是使用动画时长），只按单次使用试听
         "heal" | "throw" => {
-            if sounds.iter().any(|s| s.role == "fire" && !s.missing) {
+            if sounds.iter().any(|s| (s.role == "fire" || s.role == "use") && !s.missing) {
                 (None, "item".to_string())
             } else {
                 (None, "other".to_string())
@@ -1045,6 +1089,10 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
     } else {
         add_extra_family(&mut sounds, &item.ws, &l.events, &l.waves);
     }
+    // 肾上腺素借用 PainPills.Use 作为使用音，但 PainPills.Deploy 是药瓶的切枪声，不属于肾上腺素
+    if item.key == "weapon_adrenaline" {
+        sounds.retain(|s| !s.event.eq_ignore_ascii_case("PainPills.Deploy"));
+    }
     // 非枪械物品没有「开火」概念：SoundData 的 single_shot 改叫「使用」；
     // 投掷物的 * .Throw 事件（投掷动作音）改归「主声音」（fire）角色
     if matches!(item.category, "heal" | "throw" | "prop") {
@@ -1069,6 +1117,7 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
             }
         }
     }
+    apply_item_labels(item, &mut sounds);
     sort_sounds(&mut sounds);
 
     // 只有枪械需要按第一人称模型的动画事件跟播拉栓 / 装填动作音（其他物品的 cycle 不是射速）
@@ -1105,11 +1154,17 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
                 notes.push("「掉落碰撞」类事件来自 surfaceproperties 的 impacthard：是武器模型掉落或撞到场景时的物理撞击声，不是挥击 / 攻击音效。".to_string());
             }
         }
-        "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用效果音来自 SoundData 的 single_shot 事件。".to_string()),
+        "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用、取出等音效来自 SoundData 或响应规则同名事件族。".to_string()),
         "throw" => notes.push("投掷物 / 爆炸物：脚本 clip_size 为 -1，单次使用；投掷、爆炸、计时滴答等音效来自响应规则同名事件族。".to_string()),
         "prop" => notes.push("可搬运物品：多数没有独立音效脚本，摔落 / 撞击声由物理材质与通用事件决定。".to_string()),
         "claw" => notes.push("感染者攻击脚本（非玩家武器）：SoundData 里只挂了共享占位事件 Player.StopItem，实际爪击声由引擎按角色播放；这里仅列脚本字段与引用事件。".to_string()),
         _ => {}
+    }
+    if item.key == "weapon_pipe_bomb" {
+        notes.push("DryDebris / WetDebris 是土制炸弹爆炸后的余波碎屑声：引擎按爆炸是否波及血肉选择尘土（dirt）或血肉（fleshy）版本，各 2 条随机 wave、约 4 秒。".to_string());
+    }
+    if item.key == "weapon_defibrillator" {
+        notes.push("电击器：UseStart 是充电音，Use 是电击除颤音；点「充电 + 电击除颤」可按顺序连播。".to_string());
     }
     if let Some(fc) = &fire_cycle {
         if fc.auto_reload {

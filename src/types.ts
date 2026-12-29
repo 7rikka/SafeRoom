@@ -218,7 +218,7 @@ export interface WeaponSound {
   /** SoundData 里的键名（如 `single_shot`）；由事件前缀补出来的换弹/切枪等为空 */
   key: string;
   label: string;
-  role: "fire" | "reload" | "miss" | "hit" | "deploy" | "zoom" | "other";
+  role: "fire" | "use" | "reload" | "miss" | "hit" | "deploy" | "zoom" | "other";
   /** 换弹类事件内的先后顺序（数字越小越先） */
   order: number;
   /** `mod` 事件被改过或含 MOD 替换的音效 / `vanilla` / `missing` 事件表里找不到 */
