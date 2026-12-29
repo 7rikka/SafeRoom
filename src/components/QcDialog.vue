@@ -804,6 +804,11 @@ const activeSources = new Set<AudioBufferSourceNode>();
 
 function getFireCtx(): AudioContext | null {
   try {
+    // 上下文被关掉（比如上次卸载时清理）就重建，别拿着 closed 的 ctx 去建源
+    if (fireCtx && fireCtx.state === "closed") {
+      fireCtx = null;
+      fireMaster = null;
+    }
     if (!fireCtx) fireCtx = new AudioContext();
     if (fireCtx.state === "suspended") void fireCtx.resume().catch(() => {});
     return fireCtx;
@@ -826,13 +831,13 @@ function loadSoundBuffer(path: string): Promise<AudioBuffer> {
   if (hit) return Promise.resolve(hit);
   let p = soundBufferPending.get(path);
   if (!p) {
-    p = loadSoundUrl(path)
+    p = withTimeout(loadSoundUrl(path), 6000)
       .then((url) => fetch(url))
       .then((res) => res.arrayBuffer())
       .then((buf) => {
         const ctx = getFireCtx();
         if (!ctx) throw new Error("no AudioContext");
-        return ctx.decodeAudioData(buf);
+        return withTimeout(ctx.decodeAudioData(buf), 6000);
       })
       .then((decoded) => {
         soundBuffers.set(path, decoded);
@@ -899,6 +904,32 @@ function stopPlayback() {
   playingLabel.value = "";
 }
 
+/** 给可能悬挂的异步操作兜底：超时按失败（reject）处理，免得序列永远停在 await 上 */
+function withTimeout<T>(p: Promise<T>, ms: number, label = "超时"): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(label));
+    }, ms);
+    p.then(
+      (v) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        resolve(v);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     let settled = false;
@@ -941,7 +972,7 @@ async function playSoundOnce(sound: WeaponSound, token: number): Promise<HTMLAud
     if (token !== runToken) return null;
     let url: string;
     try {
-      url = await loadSoundUrl(wave.path);
+      url = await withTimeout(loadSoundUrl(wave.path), 8000);
     } catch {
       continue;
     }
@@ -953,10 +984,26 @@ async function playSoundOnce(sound: WeaponSound, token: number): Promise<HTMLAud
     el.addEventListener("ended", drop);
     el.addEventListener("error", drop);
     try {
-      await el.play();
+      // play() 卡在 pending（解码失败 / 权限被拒又没 reject 等）时按失败处理，换下一条 wave
+      await withTimeout(el.play(), 1500);
     } catch {
+      try {
+        el.pause();
+      } catch {
+        // ignore
+      }
       audioPool.delete(el);
       continue;
+    }
+    // 起播期间用户已经点了停止 / 开了别的试听：别把这条漏在后台响
+    if (token !== runToken) {
+      try {
+        el.pause();
+      } catch {
+        // ignore
+      }
+      audioPool.delete(el);
+      return null;
     }
     return el;
   }
@@ -1182,6 +1229,7 @@ async function fireShotsWebAudio(
   const lead = 0.03;
   const t0 = ctx.currentTime + lead;
   let last: AudioBufferSourceNode | null = null;
+  const maxDur = buffers.reduce((m, b) => Math.max(m, b.duration), 0);
   for (let i = 0; i < count; i++) {
     if (token !== runToken) return i;
     const at = t0 + i * gap;
@@ -1207,7 +1255,9 @@ async function fireShotsWebAudio(
     last = src;
   }
   if (!last) return 0;
-  await waitSourceEnded(last, 3000);
+  // 最后一发不掐断、放完整段尾音；等它的时长按实际 buffer 时长算，别固定 3s 提前收尾
+  const tailMs = Math.min(12000, Math.max(1000, Math.round((lead + (count - 1) * gap + maxDur + 0.25) * 1000)));
+  await waitSourceEnded(last, tailMs);
   return count;
 }
 
@@ -1253,8 +1303,21 @@ async function fireShots(
 ): Promise<number> {
   const ctx = getFireCtx();
   if (ctx) {
-    const played = await fireShotsWebAudio(info, sound, count, token, ctx);
-    if (played > 0 || token !== runToken) return played;
+    try {
+      const played = await fireShotsWebAudio(info, sound, count, token, ctx);
+      if (played > 0 || token !== runToken) return played;
+    } catch {
+      // 排程中途意外（上下文被关 / 参数异常等）：先停掉已排上的，退回 HTMLAudio 路径
+      for (const src of [...activeSources]) {
+        try {
+          src.stop();
+        } catch {
+          // 已停过：忽略
+        }
+      }
+      activeSources.clear();
+      if (token !== runToken) return 0;
+    }
   }
   return fireShotsDom(info, sound, count, token);
 }
@@ -1388,6 +1451,15 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener("keydown", onKey);
   stopPlayback();
+  // 每次打开弹窗都会新建实例，关掉时释放 AudioContext，免得开开关关把浏览器的上下文配额耗光
+  try {
+    void fireCtx?.close();
+  } catch {
+    // ignore
+  }
+  fireCtx = null;
+  fireMaster = null;
+  activeSources.clear();
 });
 </script>
 
