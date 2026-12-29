@@ -71,6 +71,9 @@ pub struct WeaponInfo {
     pub changes: Vec<WeaponChange>,
     pub stats: WeaponStats,
     pub sounds: Vec<WeaponSound>,
+    /// 射击循环（每发开火后要跟播的拉栓 / 装填音效、单发装填的真实间隔）；
+    /// 从第一人称模型的动画事件里读，没有模型或模型没写这类事件时为 None
+    pub fire_cycle: Option<FireCycle>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -128,6 +131,27 @@ pub struct WeaponSound {
     /// 事件在生效事件表里找不到对应定义
     pub missing: bool,
     pub waves: Vec<SoundWave>,
+}
+
+/// 一次射击的完整循环：开火后还要跟着播的动作音效（拉栓、推栓、泵动，或单发装填的整套装填）
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FireCycle {
+    /// 每发开火后要跟播的动作音效（`at` 相对本发开火起点，秒）
+    pub actions: Vec<FireAction>,
+    /// 单发装填武器的实际两发间隔（秒，取装填动画时长）；None = 用脚本 `CycleTime`
+    pub interval: Option<f32>,
+    /// 是否每发后都自动装填（弹匣 1 发，如榴弹发射器）：此时 `actions` 是整段装填音序
+    pub auto_reload: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct FireAction {
+    /// 声音事件名（与 `sounds` 里的 `event` 对齐）
+    pub event: String,
+    /// 相对本发开火起点的秒数
+    pub at: f32,
 }
 
 /* ------------------------------------------------------------------ */
@@ -957,6 +981,323 @@ fn build_sounds(
 }
 
 /* ------------------------------------------------------------------ */
+/* 内部：射击循环（模型动画事件）                                      */
+/* ------------------------------------------------------------------ */
+
+/// 模型文件读取上限（第一人称武器模型一般几十 KB ~ 几百 KB）。
+const MAX_MODEL: usize = 16 * 1024 * 1024;
+
+/// 一个模型动画序列里我们关心的部分。
+struct MdlSeq {
+    name: String,
+    activity: String,
+    /// 动画时长（秒）；读不到为 0
+    duration: f32,
+    /// 内嵌声音事件：`(动画进度 0..1, 事件表里的事件名)`
+    sounds: Vec<(f32, String)>,
+}
+
+/// 脚本里 `viewmodel` 字段 → 规范化包内路径（小写、`/`、`models/` 开头、`.mdl` 结尾）。
+fn normalize_model_path(raw: &str) -> Option<String> {
+    let mut p = crate::qc::normalize(raw.trim());
+    if p.is_empty() || p.contains("..") {
+        return None;
+    }
+    if !p.starts_with("models/") {
+        p = format!("models/{p}");
+    }
+    if !p.ends_with(".mdl") {
+        p.push_str(".mdl");
+    }
+    Some(p)
+}
+
+/// 读模型字节：MOD 里替换了同名模型优先，否则取原版的。
+fn read_model_bytes(
+    want: &str,
+    mod_entries: &HashMap<String, &VpkEntry>,
+    mod_vpk: Option<&VpkArchive>,
+) -> Option<Vec<u8>> {
+    if let (Some(e), Some(vpk)) = (mod_entries.get(want), mod_vpk) {
+        if let Ok(bytes) = vpk.read_entry_max(e, MAX_MODEL) {
+            return Some(bytes);
+        }
+    }
+    read_official_bytes(want, MAX_MODEL)
+}
+
+fn mdl_i32(d: &[u8], off: usize) -> Option<i32> {
+    let b = d.get(off..off + 4)?;
+    Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn mdl_i16(d: &[u8], off: usize) -> Option<i16> {
+    let b = d.get(off..off + 2)?;
+    Some(i16::from_le_bytes([b[0], b[1]]))
+}
+
+fn mdl_f32(d: &[u8], off: usize) -> Option<f32> {
+    let b = d.get(off..off + 4)?;
+    Some(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn mdl_cstr(d: &[u8], off: usize) -> Option<String> {
+    if off == 0 || off >= d.len() {
+        return None;
+    }
+    let end = d[off..].iter().position(|&b| b == 0).map(|n| off + n).unwrap_or(d.len());
+    Some(String::from_utf8_lossy(&d[off..end]).into_owned())
+}
+
+/// 解析 Source 模型（StudioMDL v49，L4D2 武器都是 49）的动画序列：
+/// 取序列名 / activity / 动画时长 / 内嵌声音事件（选项字符串恰好是生效事件表里的事件名）。
+/// 结构不认得或越界就返回空表，调用方退回「无射击循环」。
+fn parse_mdl_seqs(d: &[u8], events: &HashMap<String, SoundEvent>) -> Vec<MdlSeq> {
+    if d.len() < 200 || &d[0..4] != b"IDST" || mdl_i32(d, 4) != Some(49) {
+        return Vec::new();
+    }
+    let Some(localanimidx) = mdl_i32(d, 184).filter(|v| *v > 0).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(numseq) = mdl_i32(d, 188).filter(|v| *v > 0 && *v < 256).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    let Some(seqbase) = mdl_i32(d, 192).filter(|v| *v > 0).map(|v| v as usize) else {
+        return Vec::new();
+    };
+    const SEQ_SIZE: usize = 212;
+    const ANIM_SIZE: usize = 100;
+    const EVENT_SIZE: usize = 80;
+    let mut out = Vec::with_capacity(numseq);
+    for i in 0..numseq {
+        let base = seqbase + i * SEQ_SIZE;
+        if base + SEQ_SIZE > d.len() {
+            break;
+        }
+        let name = mdl_i32(d, base + 4)
+            .filter(|v| *v > 0)
+            .and_then(|rel| mdl_cstr(d, base + rel as usize))
+            .unwrap_or_default();
+        let activity = mdl_i32(d, base + 8)
+            .filter(|v| *v > 0)
+            .and_then(|rel| mdl_cstr(d, base + rel as usize))
+            .unwrap_or_default();
+
+        // 动画时长：第一个 blend 的 animdesc 里读 fps / 帧数
+        let mut duration = 0.0f32;
+        let numblends = mdl_i32(d, base + 56).unwrap_or(0);
+        let animrel = mdl_i32(d, base + 60).unwrap_or(0);
+        if numblends > 0 && animrel > 0 {
+            for b in 0..numblends.clamp(1, 6) as usize {
+                let Some(idx) = mdl_i16(d, base + animrel as usize + b * 2).filter(|v| *v > 0) else {
+                    continue;
+                };
+                let ao = localanimidx + idx as usize * ANIM_SIZE;
+                let fps = mdl_f32(d, ao + 8).unwrap_or(0.0);
+                let frames = mdl_i32(d, ao + 16).unwrap_or(0);
+                if (1.0..=240.0).contains(&fps) && frames > 0 {
+                    duration = frames as f32 / fps;
+                    break;
+                }
+            }
+        }
+
+        // 内嵌事件：只保留选项字符串能对上事件表的声音事件（`#1`、抛壳之类会被滤掉）
+        let mut sounds = Vec::new();
+        let numevents = mdl_i32(d, base + 24).unwrap_or(0);
+        let evrel = mdl_i32(d, base + 28).unwrap_or(0);
+        if numevents > 0 && numevents < 64 && evrel > 0 {
+            let ev0 = base + evrel as usize;
+            for j in 0..numevents as usize {
+                let eb = ev0 + j * EVENT_SIZE;
+                if eb + EVENT_SIZE > d.len() {
+                    break;
+                }
+                let Some(cycle) = mdl_f32(d, eb) else { continue };
+                let opt_end = (eb + 12 + 64).min(d.len());
+                let opt_start = eb + 12;
+                if opt_start >= opt_end {
+                    continue;
+                }
+                let Some(nul) = d[opt_start..opt_end].iter().position(|&b| b == 0) else {
+                    continue;
+                };
+                let opt = String::from_utf8_lossy(&d[opt_start..opt_start + nul]);
+                if let Some(ev) = events.get(&opt.to_ascii_lowercase()) {
+                    if cycle.is_finite() {
+                        sounds.push((cycle.clamp(0.0, 1.0), ev.name.clone()));
+                    }
+                }
+            }
+        }
+        out.push(MdlSeq {
+            name,
+            activity,
+            duration,
+            sounds,
+        });
+    }
+    out
+}
+
+/// 开火动画层（`ACT_VM_PRIMARYATTACK_LAYER`）：AWP 的 Bolt / BoltForward、泵动霰弹的 Pump 都在这里。
+fn find_fire_seq(seqs: &[MdlSeq]) -> Option<&MdlSeq> {
+    let has_sound = |s: &&MdlSeq| !s.sounds.is_empty() && s.duration > 0.05;
+    if let Some(s) = seqs.iter().find(|s| has_sound(s) && s.activity.to_ascii_lowercase().contains("primaryattack_layer")) {
+        return Some(s);
+    }
+    if let Some(s) = seqs.iter().find(|s| {
+        has_sound(s) && {
+            let n = s.name.to_ascii_lowercase();
+            n.ends_with("_layer") && (n.contains("fire") || n.contains("shoot"))
+        }
+    }) {
+        return Some(s);
+    }
+    if let Some(s) = seqs.iter().find(|s| has_sound(s) && s.activity.to_ascii_lowercase().contains("primaryattack")) {
+        return Some(s);
+    }
+    seqs.iter().find(|s| {
+        has_sound(s) && {
+            let n = s.name.to_ascii_lowercase();
+            n == "fire" || n == "shoot" || n.starts_with("fire_") || n.starts_with("shoot_")
+        }
+    })
+}
+
+/// 换弹动画层（`ACT_VM_RELOAD_LAYER` / `reload_layer`）：榴弹单发装填的整段音序在这里。
+fn find_reload_seq(seqs: &[MdlSeq]) -> Option<&MdlSeq> {
+    let has_sound = |s: &&MdlSeq| !s.sounds.is_empty() && s.duration > 0.05;
+    if let Some(s) = seqs.iter().find(|s| has_sound(s) && s.activity.eq_ignore_ascii_case("ACT_VM_RELOAD_LAYER")) {
+        return Some(s);
+    }
+    if let Some(s) = seqs.iter().find(|s| has_sound(s) && s.name.eq_ignore_ascii_case("reload_layer")) {
+        return Some(s);
+    }
+    seqs.iter().find(|s| {
+        has_sound(s) && {
+            let n = s.name.to_ascii_lowercase();
+            n == "reload" || s.activity.eq_ignore_ascii_case("ACT_VM_RELOAD")
+        }
+    })
+}
+
+/// 一把武器的射击循环：开火后要跟播哪些动作声、每发真实间隔是多少。
+fn build_fire_cycle(
+    ws: &WeaponScript,
+    events: &HashMap<String, SoundEvent>,
+    mod_entries: &HashMap<String, &VpkEntry>,
+    mod_vpk: Option<&VpkArchive>,
+) -> Option<FireCycle> {
+    let clip_one = ws
+        .field("clip_size")
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|n| (n - 1.0).abs() < 0.01)
+        .unwrap_or(false);
+    let model_path = normalize_model_path(ws.field("viewmodel")?)?;
+    let bytes = read_model_bytes(&model_path, mod_entries, mod_vpk)?;
+    let seqs = parse_mdl_seqs(&bytes, events);
+    if seqs.is_empty() {
+        return None;
+    }
+    let round3 = |v: f32| (v * 1000.0).round() / 1000.0;
+    let mut actions: Vec<FireAction> = Vec::new();
+    let mut interval: Option<f32> = None;
+    let mut auto_reload = false;
+
+    // 弹匣 1 发（榴弹发射器）：每发后自动装填，整套装填音序按装填动画时间轴排
+    if clip_one {
+        if let Some(rs) = find_reload_seq(&seqs) {
+            auto_reload = true;
+            interval = Some(round3(rs.duration));
+            for (cycle, event) in &rs.sounds {
+                actions.push(FireAction {
+                    event: event.clone(),
+                    at: round3(cycle * rs.duration),
+                });
+            }
+        }
+    }
+
+    // 每发后的上膛动作（拉栓 / 推栓 / 泵动）：按开火动画的时间轴排，周期一般仍用脚本 CycleTime；
+    // 脚本把 CycleTime 删掉 / 写 0 时（如「5 Round Pump Shotgun」）射速由开火动画本身决定，取开火动画时长
+    if !auto_reload {
+        if let Some(fs) = find_fire_seq(&seqs) {
+            let ct = ws
+                .field("cycletime")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .unwrap_or(0.0);
+            if ct <= 0.0 && fs.duration > 0.05 {
+                interval = Some(round3(fs.duration));
+            }
+            for (cycle, event) in &fs.sounds {
+                actions.push(FireAction {
+                    event: event.clone(),
+                    at: round3(cycle * fs.duration),
+                });
+            }
+        }
+    }
+
+    if actions.is_empty() && interval.is_none() {
+        return None;
+    }
+    actions.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+    Some(FireCycle {
+        actions,
+        interval,
+        auto_reload,
+    })
+}
+
+/// 计算射击循环，并把循环里用到、但武器事件族里还没列出的声音事件补进 `sounds`
+/// （例如镀铬霰弹枪的模型事件是 `Shotgun.Pump`，不在 `Shotgun_Chrome.*` 族里）。
+fn attach_fire_cycle(
+    ws: &WeaponScript,
+    events: &HashMap<String, SoundEvent>,
+    mod_entries: &HashMap<String, &VpkEntry>,
+    mod_vpk: &VpkArchive,
+    mod_event_names: &HashSet<String>,
+    mod_sounds: &HashSet<String>,
+    base_waves: &HashSet<String>,
+    mut sounds: Vec<WeaponSound>,
+) -> (Vec<WeaponSound>, Option<FireCycle>) {
+    let Some(fc) = build_fire_cycle(ws, events, mod_entries, Some(mod_vpk)) else {
+        return (sounds, None);
+    };
+    let mut seen: HashSet<String> = sounds.iter().map(|s| s.event.to_ascii_lowercase()).collect();
+    for a in &fc.actions {
+        let low = a.event.to_ascii_lowercase();
+        if seen.contains(&low) {
+            continue;
+        }
+        let suffix = event_suffix(&a.event);
+        let (role, order, label) = classify(&suffix);
+        let label = if label.is_empty() { suffix } else { label.to_string() };
+        push_sound(
+            &mut sounds,
+            &mut seen,
+            &a.event,
+            "",
+            &label,
+            role,
+            order,
+            events,
+            mod_event_names,
+            mod_sounds,
+            base_waves,
+        );
+    }
+    sounds.sort_by(|a, b| {
+        role_rank(&a.role)
+            .cmp(&role_rank(&b.role))
+            .then_with(|| a.order.cmp(&b.order))
+            .then_with(|| a.event.to_ascii_lowercase().cmp(&b.event.to_ascii_lowercase()))
+    });
+    (sounds, Some(fc))
+}
+
+/* ------------------------------------------------------------------ */
 /* 内部：武器中文名                                                    */
 /* ------------------------------------------------------------------ */
 
@@ -1126,6 +1467,16 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
             &mod_sounds,
             &base_waves,
         );
+        let (sounds, fire_cycle) = attach_fire_cycle(
+            mws,
+            &events,
+            &mod_entries,
+            &vpk,
+            &mod_event_names,
+            &mod_sounds,
+            &base_waves,
+            sounds,
+        );
         let changes = match base_ws {
             Some(b) => diff_scripts(b, mws),
             None => Vec::new(),
@@ -1143,6 +1494,7 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
             changes,
             stats: build_stats(base_ws, Some(mws)),
             sounds,
+            fire_cycle,
         });
         seen_stems.insert(stem.clone());
     }
@@ -1186,6 +1538,16 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
             &mod_sounds,
             &base_waves,
         );
+        let (sounds, fire_cycle) = attach_fire_cycle(
+            bws,
+            &events,
+            &mod_entries,
+            &vpk,
+            &mod_event_names,
+            &mod_sounds,
+            &base_waves,
+            sounds,
+        );
         weapons.push(WeaponInfo {
             key: stem.clone(),
             script: bws.path.clone(),
@@ -1197,6 +1559,7 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
             changes: Vec::new(),
             stats: build_stats(Some(bws), None),
             sounds,
+            fire_cycle,
         });
     }
 
@@ -1254,6 +1617,11 @@ pub fn sound_data_url(mods_dir: &Path, file_name: &str, path: &str) -> AppResult
 }
 
 fn read_official_wav(want: &str) -> Option<Vec<u8>> {
+    read_official_bytes(want, MAX_WAV)
+}
+
+/// 读官方包 / 散装里的任意文件（音效按 MAX_WAV、模型按 MAX_MODEL 传上限）。
+fn read_official_bytes(want: &str, cap: usize) -> Option<Vec<u8>> {
     let v = vanilla::get();
     if let Some(ent) = v.entry_of(want) {
         if let Some(src) = ent.sources.iter().find(|s| s.effective) {
@@ -1267,7 +1635,7 @@ fn read_official_wav(want: &str) -> Option<Vec<u8>> {
                     .iter()
                     .find(|e| crate::qc::normalize(&e.path) == want)
                 {
-                    if let Ok(bytes) = vpk.read_entry_max(e, MAX_WAV) {
+                    if let Ok(bytes) = vpk.read_entry_max(e, cap) {
                         return Some(bytes);
                     }
                 }
@@ -1285,7 +1653,7 @@ fn read_official_wav(want: &str) -> Option<Vec<u8>> {
             .iter()
             .find(|e| crate::qc::normalize(&e.path) == want)
         {
-            if let Ok(bytes) = vpk.read_entry_max(e, MAX_WAV) {
+            if let Ok(bytes) = vpk.read_entry_max(e, cap) {
                 return Some(bytes);
             }
         }

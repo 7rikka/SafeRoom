@@ -227,6 +227,24 @@ export interface WeaponSound {
   waves: SoundWave[];
 }
 
+/** 每发开火后跟播的一次动作音效（拉栓 / 推栓 / 泵动 / 单发装填） */
+export interface WeaponFireAction {
+  /** 声音事件名（与 WeaponSound.event 对齐） */
+  event: string;
+  /** 相对本发开火起点的秒数 */
+  at: number;
+}
+
+/** 一次射击的完整循环（从武器第一人称模型的动画事件推出） */
+export interface WeaponFireCycle {
+  /** 每发开火后要跟播的动作音效（`at` 相对本发开火起点，秒） */
+  actions: WeaponFireAction[];
+  /** 单发装填武器的实际两发间隔（秒，取装填动画时长）；null = 用脚本 CycleTime */
+  interval: number | null;
+  /** 每发后自动装填（弹匣 1 发，如榴弹发射器） */
+  autoReload: boolean;
+}
+
 export interface WeaponInfo {
   /** 脚本名（不含 .txt），如 `weapon_rifle` */
   key: string;
@@ -245,6 +263,8 @@ export interface WeaponInfo {
   changes: WeaponChange[];
   stats: WeaponStats;
   sounds: WeaponSound[];
+  /** 射击循环（拉栓 / 装填动作与真实间隔）；读不到模型事件时为 null */
+  fireCycle: WeaponFireCycle | null;
 }
 
 export interface WeaponReport {

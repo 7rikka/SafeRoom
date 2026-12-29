@@ -416,6 +416,7 @@ function mockWeaponReport(): WeaponReport {
             waves: [{ path: v("rifle_deploy_1.wav"), source: "vanilla" }],
           },
         ],
+        fireCycle: null,
       },
     ],
   };

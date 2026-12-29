@@ -1110,15 +1110,33 @@ function clipCount(info: WeaponInfo): number {
 function shellCount(info: WeaponInfo): number {
   return Math.max(1, Math.min(12, clipCount(info) || 6));
 }
-/** 连发间隔（毫秒）：取生效的 CycleTime（MOD 改过用 MOD，没改用原版） */
+/** 实际两发间隔（秒）：单发装填武器取装填动画时长（如榴弹 3.37 秒），不能只看脚本 CycleTime(0.5)；
+ *  脚本把 CycleTime 删掉 / 写 0 时（如泵动霰弹枪脚本）取后端算出的开火动画时长 */
+function fireIntervalSec(info: WeaponInfo): number {
+  const ctRaw = asNumber(info.stats.cycleTime?.value);
+  const ct = ctRaw != null && ctRaw > 0 ? ctRaw : 0.1;
+  const extra = info.fireCycle?.interval ?? 0;
+  return Math.max(0.03, Math.min(30, Math.max(ct, extra)));
+}
+/** 连发间隔（毫秒）：按实际射击循环（单发装填受装填动画限制） */
 function cycleMs(info: WeaponInfo): number {
-  const ct = asNumber(info.stats.cycleTime?.value) ?? 0.1;
-  return Math.round(Math.max(0.03, Math.min(2, ct)) * 1000);
+  return Math.round(fireIntervalSec(info) * 1000);
 }
 function cycleRate(info: WeaponInfo): string {
   const ct = asNumber(info.stats.cycleTime?.value);
-  if (ct == null || ct <= 0) return "未知";
-  return `${Math.round(60 / ct)} 发/分 · 间隔 ${ct} 秒`;
+  const sec = fireIntervalSec(info);
+  if ((ct == null || ct <= 0) && !info.fireCycle?.interval) return "未知";
+  const rpm = Math.round(60 / sec);
+  if (info.fireCycle?.autoReload) return `单发装填 · 约 ${rpm} 发/分（间隔 ${sec} 秒）`;
+  return `${rpm} 发/分 · 间隔 ${sec} 秒`;
+}
+/** 射击循环里动作事件对应的可播声音（优先同名，退而按事件后缀匹配） */
+function cycleActionSound(info: WeaponInfo, event: string): WeaponSound | null {
+  const low = event.toLowerCase();
+  const exact = info.sounds.find((s) => s.event.toLowerCase() === low && playable(s));
+  if (exact) return exact;
+  const suffix = low.includes(".") ? low.slice(low.lastIndexOf(".") + 1) : low;
+  return info.sounds.find((s) => playable(s) && s.event.toLowerCase().endsWith(`.${suffix}`)) ?? null;
 }
 
 function shotPresets(info: WeaponInfo): Array<{ n: number; label: string }> {
@@ -1167,7 +1185,18 @@ function statCells(info: WeaponInfo): StatCell[] {
   const s = info.stats;
   push("伤害", s.damage);
   const ct = asNumber(s.cycleTime?.value);
-  push("射击间隔", s.cycleTime, "秒", ct && ct > 0 ? `约 ${Math.round(60 / ct)} 发/分` : undefined);
+  const fireSec = fireIntervalSec(info);
+  const autoReload = !!info.fireCycle?.autoReload;
+  push(
+    "射击间隔",
+    s.cycleTime,
+    "秒",
+    ct && ct > 0
+      ? autoReload
+        ? `单发装填，实际约 ${Math.round(60 / fireSec)} 发/分（${fireSec} 秒/发）`
+        : `约 ${Math.round(60 / ct)} 发/分`
+      : undefined,
+  );
   // 近战 / 投掷物之类没有弹匣的脚本写 -1，别显示成「-1 发」
   const clip = asNumber(s.clipSize?.value);
   if (clip != null && clip > 0) push("弹匣容量", s.clipSize, "发");
@@ -1199,9 +1228,53 @@ function waitSourceEnded(src: AudioBufferSourceNode, maxMs: number): Promise<voi
   });
 }
 
-/** 连发（Web Audio 排程）：按生效的 CycleTime 精确排每一发，到下一发开火时把上一发掐掉
- *  （游戏里同一把武器都在 CHAN_WEAPON 声道上，新的一发会顶掉还没播完的上一发）；
- *  掐断前做 6ms 淡出，避免硬切出爆音。返回实际排上的发数（0 = 解码不出可用音频，交给 DOM 回退） */
+/** 缓冲区里真正有声的终点（秒）：wav 尾部常带一截纯静音（例：MOD 的 awp1.wav 长 5.03 秒，2 秒后就是静音；
+ *  拉栓 / 装填音长 2.0 秒，实际只响 0.3~1 秒）。按有声终点排收尾，按钮能早 2~4 秒复位。
+ *  阈值取峰值 0.1% 与 -60 dBFS 的较大者，结果按 buffer 缓存。 */
+const audibleEndCache = new WeakMap<AudioBuffer, number>();
+function audibleEnd(buf: AudioBuffer): number {
+  const cached = audibleEndCache.get(buf);
+  if (cached != null) return cached;
+  let end = buf.duration;
+  try {
+    const n = buf.length;
+    const chans: Float32Array[] = [];
+    let peak = 0;
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const d = buf.getChannelData(c);
+      chans.push(d);
+      for (let i = 0; i < n; i++) {
+        const v = d[i] < 0 ? -d[i] : d[i];
+        if (v > peak) peak = v;
+      }
+    }
+    if (peak > 0.001) {
+      const th = Math.max(peak * 0.001, 0.0009);
+      let last = -1;
+      outer: for (let i = n - 1; i >= 0; i--) {
+        for (const d of chans) {
+          const v = d[i] < 0 ? -d[i] : d[i];
+          if (v > th) {
+            last = i;
+            break outer;
+          }
+        }
+      }
+      if (last >= 0) end = Math.min(buf.duration, (last + 1) / buf.sampleRate + 0.02);
+    }
+  } catch {
+    end = buf.duration;
+  }
+  audibleEndCache.set(buf, end);
+  return end;
+}
+
+/** 连发（Web Audio 排程）：一次射击 = 开火声 + 模型动画里定义的动作声（拉栓、推栓、泵动，或单发装填的整套装填）。
+ *  - 开火声排在每发起点，到下一发开火时掐掉上一发（游戏里同一把武器都在 CHAN_WEAPON 声道上，
+ *    新的一发会顶掉还没播完的上一发），掐断前 6ms 淡出；
+ *  - 动作声在 CHAN_ITEM 等其它声道，不会被下一发顶掉，按模型动画时间点跟播、放完整；
+ *  - 单发装填武器（如榴弹发射器）的两发间隔取装填动画时长，而不是脚本里的 CycleTime。
+ *  返回实际排上的发数（0 = 解码不出可用音频，交给 DOM 回退） */
 async function fireShotsWebAudio(
   info: WeaponInfo,
   sound: WeaponSound,
@@ -1222,46 +1295,90 @@ async function fireShotsWebAudio(
   }
   if (token !== runToken) return 0;
   if (!buffers.length) return 0;
+
+  const gap = fireIntervalSec(info);
+  // 每发后的动作音效（拉栓 / 推栓 / 泵动 / 单发装填）：按事件找到对应的可播事件并解码
+  const cycleActions: Array<{ at: number; buffers: AudioBuffer[] }> = [];
+  for (const act of info.fireCycle?.actions ?? []) {
+    if (!(act.at >= 0)) continue;
+    const actSound = cycleActionSound(info, act.event);
+    if (!actSound) continue;
+    const abufs: AudioBuffer[] = [];
+    for (const w of actSound.waves.filter((w) => w.source !== "missing")) {
+      if (token !== runToken) return 0;
+      try {
+        abufs.push(await loadSoundBuffer(w.path));
+      } catch {
+        // 这条读不到 / 解不了，换下一条
+      }
+    }
+    if (abufs.length) cycleActions.push({ at: act.at, buffers: abufs });
+  }
+  if (token !== runToken) return 0;
+
   const master = getFireMaster(ctx);
   master.gain.value = previewGain();
-  const gap = cycleMs(info) / 1000;
   const fade = 0.006;
   const lead = 0.03;
   const t0 = ctx.currentTime + lead;
-  let last: AudioBufferSourceNode | null = null;
-  const maxDur = buffers.reduce((m, b) => Math.max(m, b.duration), 0);
-  for (let i = 0; i < count; i++) {
-    if (token !== runToken) return i;
-    const at = t0 + i * gap;
+  let lastSrc: AudioBufferSourceNode | null = null;
+  let lastEnd = 0;
+  /** 排一个源；`cutAt` 不为空时到点前 6ms 淡出并掐断，否则放完整段 */
+  const schedule = (buffer: AudioBuffer, when: number, cutAt: number | null) => {
     const src = ctx.createBufferSource();
-    src.buffer = buffers[Math.floor(Math.random() * buffers.length)];
+    src.buffer = buffer;
     const gain = ctx.createGain();
     src.connect(gain);
     gain.connect(master);
-    gain.gain.setValueAtTime(1, at);
+    gain.gain.setValueAtTime(1, when);
     activeSources.add(src);
     src.onended = () => activeSources.delete(src);
     // 必须先 start 再 stop：AudioScheduledSourceNode.stop() 在 start() 之前调用会抛
     // InvalidStateError（cannot call stop without calling start first），之前先 stop 导致
     // 连发第一发排完就异常退出、界面卡在「开火 × N…」
-    src.start(at);
-    if (i < count - 1) {
-      if (gap > fade * 2) {
-        gain.gain.setValueAtTime(1, at + gap - fade);
-        gain.gain.linearRampToValueAtTime(0, at + gap);
+    src.start(when);
+    let end: number;
+    if (cutAt != null) {
+      if (cutAt - when > fade * 2) {
+        gain.gain.setValueAtTime(1, cutAt - fade);
+        gain.gain.linearRampToValueAtTime(0, cutAt);
       }
-      src.stop(at + gap);
+      src.stop(cutAt);
+      end = cutAt;
+    } else {
+      // 放到有声内容结束就停：wav 尾部的静音不计入播放时长，按钮不用陪着等
+      end = when + audibleEnd(buffer);
+      src.stop(end);
     }
-    last = src;
+    if (end >= lastEnd) {
+      lastEnd = end;
+      lastSrc = src;
+    }
+  };
+
+  for (let i = 0; i < count; i++) {
+    if (token !== runToken) return i;
+    const at = t0 + i * gap;
+    // 开火声：除了最后一发，都在下一发起点掐断（放完整段尾音）
+    schedule(
+      buffers[Math.floor(Math.random() * buffers.length)],
+      at,
+      i < count - 1 ? at + gap : null,
+    );
+    // 每发后的动作声（最后一发之后照样拉栓 / 装填）；落在下一发之后的动作会被下一发打断，不排
+    for (const act of cycleActions) {
+      if (i < count - 1 && act.at >= gap - 0.005) continue;
+      schedule(act.buffers[Math.floor(Math.random() * act.buffers.length)], at + act.at, null);
+    }
   }
-  if (!last) return 0;
-  // 最后一发不掐断、放完整段尾音；等它的时长按实际 buffer 时长算，别固定 3s 提前收尾
-  const tailMs = Math.min(12000, Math.max(1000, Math.round((lead + (count - 1) * gap + maxDur + 0.25) * 1000)));
-  await waitSourceEnded(last, tailMs);
+  if (!lastSrc) return 0;
+  // 等最晚结束的那个源（最后一发的开火尾音或收尾动作声）播完再复位按钮
+  const tailMs = Math.min(30000, Math.max(1000, Math.round((lastEnd - ctx.currentTime + 0.35) * 1000)));
+  await waitSourceEnded(lastSrc, tailMs);
   return count;
 }
 
-/** 连发（DOM 回退）：没有 AudioContext / 解码失败时用，逻辑与以前一致 */
+/** 连发（DOM 回退）：没有 AudioContext / 解码失败时用，含每发后的动作声 */
 async function fireShotsDom(
   info: WeaponInfo,
   sound: WeaponSound,
@@ -1269,6 +1386,9 @@ async function fireShotsDom(
   token: number,
 ): Promise<number> {
   const gap = cycleMs(info);
+  const actions = (info.fireCycle?.actions ?? [])
+    .map((a) => ({ at: Math.max(0, Math.round(a.at * 1000)), sound: cycleActionSound(info, a.event) }))
+    .filter((a): a is { at: number; sound: WeaponSound } => !!a.sound);
   let shot: HTMLAudioElement | null = null;
   let played = 0;
   for (let i = 0; i < count; i++) {
@@ -1285,12 +1405,21 @@ async function fireShotsDom(
     if (token !== runToken) return played;
     if (!shot) break;
     played++;
+    // 每发后的动作声：到点再播，不掐断；停播后 token 变了就不播
+    for (const a of actions) {
+      if (i < count - 1 && a.at >= gap - 5) continue;
+      window.setTimeout(() => {
+        if (token !== runToken) return;
+        void playSoundOnce(a.sound, token);
+      }, a.at);
+    }
     if (i < count - 1) {
       await sleep(gap);
       if (token !== runToken) return played;
     }
   }
-  if (shot && token === runToken) await waitEnded(shot, 2500);
+  const actionTail = actions.reduce((m, a) => Math.max(m, a.at), 0);
+  if (shot && token === runToken) await waitEnded(shot, Math.max(2500, actionTail + 700));
   return played;
 }
 
@@ -1357,7 +1486,8 @@ async function playFireReload(info: WeaponInfo) {
   const sound = fireEvent(info);
   if (!sound) return;
   const count = shotsOf(info);
-  const hasReload = reloadSounds(info).length > 0;
+  // 单发装填武器（榴弹发射器）开火过程中每发后已经装填过，不用再补一次换弹
+  const hasReload = reloadSounds(info).length > 0 && !info.fireCycle?.autoReload;
   const token = beginPlayback(info, hasReload ? `开火 × ${count} → 换弹` : `开火 × ${count}`);
   try {
     const played = await fireShots(info, sound, count, token);
@@ -1422,7 +1552,7 @@ async function playSingle(info: WeaponInfo, sound: WeaponSound) {
 
 const footHint = computed(() =>
   tab.value === "weapon"
-    ? "武器改动 · 射速 / 伤害没改时取原版游戏数据，改了取 MOD 的 · 试听按当前射速连发"
+    ? "武器改动 · 射速 / 伤害没改时取原版游戏数据，改了取 MOD 的 · 试听按实际射击循环连发（含拉栓 / 装填）"
     : "目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记",
 );
 
@@ -2026,7 +2156,11 @@ onUnmounted(() => {
                       </div>
                       <span
                         class="qc-au-rate"
-                        :title="`按${info.stats.cycleTime?.source === 'mod' ? ' MOD 改过的' : '原版'}射击间隔连发`"
+                        :title="
+                          info.fireCycle?.autoReload
+                            ? `单发装填：每发后都要装填（约 ${info.fireCycle.interval} 秒），脚本 CycleTime 只是最小间隔`
+                            : `按${info.stats.cycleTime?.source === 'mod' ? ' MOD 改过的' : '原版'}射击间隔连发`
+                        "
                       >
                         射速 {{ cycleRate(info) }}
                       </span>
@@ -2042,7 +2176,7 @@ onUnmounted(() => {
                       开火 {{ shotsOf(info) }} 发
                     </button>
                     <button
-                      v-if="fireEvent(info)"
+                      v-if="fireEvent(info) && !info.fireCycle?.autoReload"
                       class="btn btn-sm"
                       :disabled="playingWeapon !== null"
                       @click="playFireReload(info)"
