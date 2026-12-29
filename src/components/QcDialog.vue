@@ -1852,34 +1852,34 @@ onUnmounted(() => {
                   <p v-else-if="!info.changes.length" class="qc-wmuted">
                     脚本字段和原版完全一致（数值、特效等都没改）。
                   </p>
-                  <table v-else class="qc-wtable">
-                    <thead>
-                      <tr>
-                        <th>项目</th>
-                        <th>原版</th>
-                        <th>MOD 当前</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="c in info.changes" :key="c.key">
-                        <td>
-                          <span class="qc-wchg-label">{{ c.label }}</span>
-                          <code class="qc-wchg-key">{{ c.key }}</code>
-                        </td>
-                        <td class="mono qc-wchg-old">{{ c.vanilla ?? "（无）" }}</td>
-                        <td class="mono qc-wchg-new" :class="{ del: c.current == null }">
-                          <template v-if="c.current == null">（已删除）</template>
-                          <template v-else>{{ c.current }}</template>
-                          <span
-                            v-if="changeDir(c)"
-                            class="qc-arrow"
-                            :class="changeDir(c)"
-                            :title="changeDir(c) === 'up' ? '比原版增加' : '比原版减少'"
-                          >{{ changeDir(c) === "up" ? "↑" : "↓" }}</span>
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
+                  <!-- 项目 / 参数两列按内容完整显示，剩余空间由两列数值平分；数值不折行，过长省略并 hover 看全 -->
+                  <div v-else class="qc-wtable">
+                    <span class="qc-wth">项目</span>
+                    <span class="qc-wth">参数</span>
+                    <span class="qc-wth">原版</span>
+                    <span class="qc-wth">MOD 当前</span>
+                    <template v-for="c in info.changes" :key="c.key">
+                      <span class="qc-wtd qc-wchg-label">{{ c.label }}</span>
+                      <code class="qc-wtd qc-wchg-key">{{ c.key }}</code>
+                      <span class="qc-wtd mono qc-wchg-old" :title="c.vanilla ?? '（无）'">
+                        {{ c.vanilla ?? "（无）" }}
+                      </span>
+                      <span
+                        class="qc-wtd mono qc-wchg-new"
+                        :class="{ del: c.current == null }"
+                        :title="c.current == null ? '（已删除）' : c.current"
+                      >
+                        <template v-if="c.current == null">（已删除）</template>
+                        <template v-else>{{ c.current }}</template>
+                        <span
+                          v-if="changeDir(c)"
+                          class="qc-arrow"
+                          :class="changeDir(c)"
+                          :title="changeDir(c) === 'up' ? '比原版增加' : '比原版减少'"
+                        >{{ changeDir(c) === "up" ? "↑" : "↓" }}</span>
+                      </span>
+                    </template>
+                  </div>
                 </div>
 
                 <!-- 声音事件 -->
@@ -3323,29 +3323,37 @@ onUnmounted(() => {
   color: var(--text-3);
 }
 
+/* 改动内容：项目 / 参数两列按内容宽度完整显示，原版 / MOD 当前平分剩余空间；所有单元格都不折行 */
 .qc-wtable {
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: 18px;
+  align-items: baseline;
   width: 100%;
-  border-collapse: collapse;
   font-size: 11px;
 }
 
-.qc-wtable th {
-  padding: 3px 8px 4px 0;
-  text-align: left;
+.qc-wth {
+  padding: 3px 0 4px;
+  font-size: 11px;
   font-weight: 500;
   color: var(--text-3);
   border-bottom: 1px solid var(--border);
+  white-space: nowrap;
 }
 
-.qc-wtable td {
-  padding: 4px 8px 4px 0;
+.qc-wtd {
+  min-width: 0;
+  padding: 4px 0;
   border-bottom: 1px solid var(--border);
-  vertical-align: top;
   color: var(--text-2);
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.qc-wtable tr:last-child td {
+/* 最后一行（最后 4 个单元格）不要底边框 */
+.qc-wtd:nth-last-child(-n + 4) {
   border-bottom: 0;
 }
 
@@ -3354,7 +3362,6 @@ onUnmounted(() => {
 }
 
 .qc-wchg-key {
-  margin-left: 5px;
   font-size: 10px;
   color: var(--text-3);
   font-family: var(--mono, ui-monospace, monospace);
