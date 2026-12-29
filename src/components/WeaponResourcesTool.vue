@@ -243,12 +243,12 @@ const clawPlayButtons = computed<Array<{ label: string; sound: WeaponSound }>>((
   const pairs =
     detail.value?.key === "weapon_tank_claw"
       ? [
-          { label: "试听重拳命中", name: "hulkzombie.punch" },
-          { label: "试听击倒重击", name: "hulkzombie.punchincap" },
+          { label: "重拳命中", name: "hulkzombie.punch" },
+          { label: "击倒重击", name: "hulkzombie.punchincap" },
         ]
       : [
-          { label: "试听挥空", name: "playerzombie.attackmiss" },
-          { label: "试听命中", name: "playerzombie.attackhit" },
+          { label: "挥空", name: "playerzombie.attackmiss" },
+          { label: "命中", name: "playerzombie.attackhit" },
         ];
   return pairs.flatMap(({ label, name }) => {
     const sound = find(name);
@@ -1049,7 +1049,7 @@ onBeforeUnmount(() => {
                       ? `开火 ${shotCount} 发`
                       : isMelee
                         ? `连挥 ${shotCount} 次`
-                        : `试听「${primarySound.label}」`
+                        : primarySound.label
                   }}
                 </button>
                 <button
