@@ -55,3 +55,11 @@ export function rememberVolume(el: HTMLAudioElement) {
     // 存储被禁（隐私模式）也不该让预览挂掉，只是记不住而已
   }
 }
+
+/**
+ * 当前音量（0~1，静音时为 0）。Web Audio 试听排程不走 `<audio>` 元素，拿不到
+ * [`applyVolume`]，直接读这里。
+ */
+export function previewGain(): number {
+  return muted ? 0 : volume;
+}

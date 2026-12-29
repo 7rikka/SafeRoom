@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
 import { api } from "@/api";
-import { applyVolume } from "@/composables/useMediaVolume";
+import { applyVolume, previewGain } from "@/composables/useMediaVolume";
 import type {
   QcIssue,
   QcRefFile,
@@ -794,6 +794,59 @@ const soundCache = new Map<string, string>();
 const soundPending = new Map<string, Promise<string>>();
 /** 正在播 / 刚播完的 Audio（停播时要挨个 pause） */
 const audioPool = new Set<HTMLAudioElement>();
+/** 连发试听用 Web Audio 排程：HTMLAudio 元素每次新建再 play() 有几十毫秒启动延迟，
+ *  节奏会被拖慢；AudioBufferSourceNode 可以按 CycleTime 精确排好每发的起点和掐断点 */
+let fireCtx: AudioContext | null = null;
+let fireMaster: GainNode | null = null;
+const soundBuffers = new Map<string, AudioBuffer>();
+const soundBufferPending = new Map<string, Promise<AudioBuffer>>();
+const activeSources = new Set<AudioBufferSourceNode>();
+
+function getFireCtx(): AudioContext | null {
+  try {
+    if (!fireCtx) fireCtx = new AudioContext();
+    if (fireCtx.state === "suspended") void fireCtx.resume().catch(() => {});
+    return fireCtx;
+  } catch {
+    return null;
+  }
+}
+
+function getFireMaster(ctx: AudioContext): GainNode {
+  if (!fireMaster || fireMaster.context !== ctx) {
+    fireMaster = ctx.createGain();
+    fireMaster.connect(ctx.destination);
+  }
+  return fireMaster;
+}
+
+/** 把试听音频解码成 AudioBuffer（每个文件只解一次） */
+function loadSoundBuffer(path: string): Promise<AudioBuffer> {
+  const hit = soundBuffers.get(path);
+  if (hit) return Promise.resolve(hit);
+  let p = soundBufferPending.get(path);
+  if (!p) {
+    p = loadSoundUrl(path)
+      .then((url) => fetch(url))
+      .then((res) => res.arrayBuffer())
+      .then((buf) => {
+        const ctx = getFireCtx();
+        if (!ctx) throw new Error("no AudioContext");
+        return ctx.decodeAudioData(buf);
+      })
+      .then((decoded) => {
+        soundBuffers.set(path, decoded);
+        soundBufferPending.delete(path);
+        return decoded;
+      })
+      .catch((err) => {
+        soundBufferPending.delete(path);
+        throw err;
+      });
+    soundBufferPending.set(path, p);
+  }
+  return p;
+}
 /** 等待中的 `sleep` 唤醒函数：停播时立刻全部唤醒，正在跑的序列看到 token 变了就会退出 */
 const pendingSleeps = new Set<() => void>();
 /** 每次开播 / 停播自增；序列里每步都核对它，变了就放弃后面的步骤 */
@@ -834,6 +887,14 @@ function stopPlayback() {
     }
   }
   audioPool.clear();
+  for (const src of [...activeSources]) {
+    try {
+      src.stop();
+    } catch {
+      // 还没 start / 已经停过：忽略
+    }
+  }
+  activeSources.clear();
   playingWeapon.value = null;
   playingLabel.value = "";
 }
@@ -869,11 +930,13 @@ function waitEnded(el: HTMLAudioElement, maxMs: number): Promise<void> {
   });
 }
 
-/** 播一条声音事件：多条 wave（rndwave）随机挑一条，失败换下一条；拿不到可播文件返回 null */
+/** 播一条声音事件：多条 wave（rndwave）每次独立随机挑一条（和游戏 RandomInt 一致，可重复），
+ *  失败换下一条；拿不到可播文件返回 null */
 async function playSoundOnce(sound: WeaponSound, token: number): Promise<HTMLAudioElement | null> {
   const waves = sound.waves.filter((w) => w.source !== "missing");
   if (!waves.length) return null;
-  const order = [...waves].sort(() => Math.random() - 0.5);
+  const first = Math.floor(Math.random() * waves.length);
+  const order = [...waves.slice(first), ...waves.slice(0, first)];
   for (const wave of order) {
     if (token !== runToken) return null;
     let url: string;
@@ -1069,8 +1132,84 @@ function statCells(info: WeaponInfo): StatCell[] {
 
 /* ---- 试听动作 ---- */
 
-/** 按当前射速连发 `count` 发：下一发掐掉上一发（和游戏里同一个武器声道一致） */
-async function fireShots(
+function waitSourceEnded(src: AudioBufferSourceNode, maxMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      pendingSleeps.delete(finish);
+      resolve();
+    };
+    // stopPlayback 会立刻唤醒，不用等这一发声播完（或等到超时）
+    pendingSleeps.add(finish);
+    const prev = src.onended;
+    src.onended = (ev) => {
+      if (prev) prev.call(src, ev);
+      finish();
+    };
+    window.setTimeout(finish, maxMs);
+  });
+}
+
+/** 连发（Web Audio 排程）：按生效的 CycleTime 精确排每一发，到下一发开火时把上一发掐掉
+ *  （游戏里同一把武器都在 CHAN_WEAPON 声道上，新的一发会顶掉还没播完的上一发）；
+ *  掐断前做 6ms 淡出，避免硬切出爆音。返回实际排上的发数（0 = 解码不出可用音频，交给 DOM 回退） */
+async function fireShotsWebAudio(
+  info: WeaponInfo,
+  sound: WeaponSound,
+  count: number,
+  token: number,
+  ctx: AudioContext,
+): Promise<number> {
+  const waves = sound.waves.filter((w) => w.source !== "missing");
+  if (!waves.length) return 0;
+  const buffers: AudioBuffer[] = [];
+  for (const wave of waves) {
+    if (token !== runToken) return 0;
+    try {
+      buffers.push(await loadSoundBuffer(wave.path));
+    } catch {
+      // 这条读不到 / 解不了，换下一条
+    }
+  }
+  if (token !== runToken) return 0;
+  if (!buffers.length) return 0;
+  const master = getFireMaster(ctx);
+  master.gain.value = previewGain();
+  const gap = cycleMs(info) / 1000;
+  const fade = 0.006;
+  const lead = 0.03;
+  const t0 = ctx.currentTime + lead;
+  let last: AudioBufferSourceNode | null = null;
+  for (let i = 0; i < count; i++) {
+    if (token !== runToken) return i;
+    const at = t0 + i * gap;
+    const src = ctx.createBufferSource();
+    src.buffer = buffers[Math.floor(Math.random() * buffers.length)];
+    const gain = ctx.createGain();
+    src.connect(gain);
+    gain.connect(master);
+    gain.gain.setValueAtTime(1, at);
+    if (i < count - 1) {
+      if (gap > fade * 2) {
+        gain.gain.setValueAtTime(1, at + gap - fade);
+        gain.gain.linearRampToValueAtTime(0, at + gap);
+      }
+      src.stop(at + gap);
+    }
+    activeSources.add(src);
+    src.onended = () => activeSources.delete(src);
+    src.start(at);
+    last = src;
+  }
+  if (!last) return 0;
+  await waitSourceEnded(last, 3000);
+  return count;
+}
+
+/** 连发（DOM 回退）：没有 AudioContext / 解码失败时用，逻辑与以前一致 */
+async function fireShotsDom(
   info: WeaponInfo,
   sound: WeaponSound,
   count: number,
@@ -1100,6 +1239,21 @@ async function fireShots(
   }
   if (shot && token === runToken) await waitEnded(shot, 2500);
   return played;
+}
+
+/** 按当前射速连发 `count` 发：下一发掐掉上一发（和游戏里同一个武器声道一致） */
+async function fireShots(
+  info: WeaponInfo,
+  sound: WeaponSound,
+  count: number,
+  token: number,
+): Promise<number> {
+  const ctx = getFireCtx();
+  if (ctx) {
+    const played = await fireShotsWebAudio(info, sound, count, token, ctx);
+    if (played > 0 || token !== runToken) return played;
+  }
+  return fireShotsDom(info, sound, count, token);
 }
 
 /** 换弹序列：按事件先后（拔匣 → 插匣 → 锁紧 → 拉栓 / 上膛 …），霰弹的「装填霰弹」按弹匣量重复 */
