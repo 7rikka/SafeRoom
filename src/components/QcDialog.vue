@@ -3372,7 +3372,7 @@ onUnmounted(() => {
 }
 
 .qc-wchg-new {
-  color: var(--ok-text);
+  color: var(--text);
   font-weight: 600;
 }
 
