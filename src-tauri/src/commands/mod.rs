@@ -36,6 +36,7 @@ mod updates;
 mod vanilla_cmds;
 mod verify_cmds;
 mod vpk_cmds;
+mod weapons_cmds;
 mod workshop_cmds;
 
 pub(crate) use accel_cmds::*;
@@ -66,6 +67,7 @@ pub(crate) use updates::*;
 pub(crate) use vanilla_cmds::*;
 pub(crate) use verify_cmds::*;
 pub(crate) use vpk_cmds::*;
+pub(crate) use weapons_cmds::*;
 pub(crate) use workshop_cmds::*;
 
 /// 原先 `commands.rs` 顶部那份 import 清单，挪进来让各子模块共享同一套名字。

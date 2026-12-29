@@ -30,7 +30,7 @@ static VANILLA: OnceLock<Vanilla> = OnceLock::new();
 ///
 /// 顺序就是加载顺序：后面的会盖住前面的，所以同一条路径以最后命中的为准
 /// （`update` 是补丁包，真实文件也确实以它为准）。
-const PAKS: &[&str] = &["left4dead2", "left4dead2_dlc1", "left4dead2_dlc2", "left4dead2_dlc3", "update"];
+pub(crate) const PAKS: &[&str] = &["left4dead2", "left4dead2_dlc1", "left4dead2_dlc2", "left4dead2_dlc3", "update"];
 
 /// 散装资源目录：这些顶层目录游戏会去读，里面的文件等同原版内容。
 ///

@@ -175,6 +175,86 @@ export interface QcReport {
   scope?: QcScope | null;
 }
 
+/* ---------- 质检「武器」页签：武器 MOD 改了什么 / 声音试听 ---------- */
+
+/** 关键数值 + 来源：`mod` = MOD 脚本改过（用 MOD 的值），`vanilla` = 没改（用原版的值） */
+export interface WeaponStatVal {
+  value: string;
+  source: "mod" | "vanilla";
+  /** 原版值（仅当来源是 mod 时有参考意义，否则等于 value） */
+  vanilla: string | null;
+}
+
+/** 武器关键数值（射速等取「MOD 优先，没改则原版」） */
+export interface WeaponStats {
+  damage: WeaponStatVal | null;
+  cycleTime: WeaponStatVal | null;
+  clipSize: WeaponStatVal | null;
+  reloadDuration: WeaponStatVal | null;
+  bullets: WeaponStatVal | null;
+}
+
+/** 武器脚本里被 MOD 改动的一个字段 */
+export interface WeaponChange {
+  key: string;
+  label: string;
+  /** 原版值；null = 原版没有这个字段（MOD 新增） */
+  vanilla: string | null;
+  /** 当前值；null = MOD 删掉了这个字段 */
+  current: string | null;
+}
+
+/** 声音事件引用的一条音频文件 */
+export interface SoundWave {
+  /** 规范化路径：`sound/weapons/...wav` */
+  path: string;
+  /** `mod` 被 MOD 替换 / `vanilla` 原版自带 / `missing` 两边都没有 */
+  source: "mod" | "vanilla" | "missing";
+}
+
+/** 一把武器的一个声音事件（开火 / 换弹 / 切枪 …） */
+export interface WeaponSound {
+  event: string;
+  /** SoundData 里的键名（如 `single_shot`）；由事件前缀补出来的换弹/切枪等为空 */
+  key: string;
+  label: string;
+  role: "fire" | "reload" | "deploy" | "zoom" | "other";
+  /** 换弹类事件内的先后顺序（数字越小越先） */
+  order: number;
+  /** `mod` 事件被改过或含 MOD 替换的音效 / `vanilla` / `missing` 事件表里找不到 */
+  source: "mod" | "vanilla" | "missing";
+  missing: boolean;
+  waves: SoundWave[];
+}
+
+export interface WeaponInfo {
+  /** 脚本名（不含 .txt），如 `weapon_rifle` */
+  key: string;
+  /** 包内脚本路径 */
+  script: string;
+  /** 中文武器名 */
+  name: string;
+  /** 脚本里的英文名（printname） */
+  printName: string;
+  /** MOD 新增的官方没有的武器脚本 */
+  custom: boolean;
+  /** 脚本有字段改动 */
+  scriptChanged: boolean;
+  /** 只替换了声音，没有改脚本 */
+  soundOnly: boolean;
+  changes: WeaponChange[];
+  stats: WeaponStats;
+  sounds: WeaponSound[];
+}
+
+export interface WeaponReport {
+  isWeapon: boolean;
+  /** 是否读到了官方游戏目录（没读到就没法对比原版） */
+  hasVanilla: boolean;
+  note: string | null;
+  weapons: WeaponInfo[];
+}
+
 /** 列表用的精简版：几千条一起扫，不能把样例路径也带着走 */
 export interface QcSummary {
   verdict: "ok" | "warn" | "invalid";

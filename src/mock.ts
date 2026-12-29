@@ -50,6 +50,7 @@ import type {
   QcItem,
   QcReport,
   QcSummary,
+  WeaponReport,
   ModMetaView,
   PerfSnapshot,
   NetCheckItem,
@@ -272,6 +273,151 @@ function mockQcSummary(report: QcReport): QcSummary {
     fileCount: report.counts.fileCount,
     live: report.counts.live,
     issues: report.issues.length,
+  };
+}
+
+/* ---------- 质检「武器」页签的演示数据 ---------- */
+
+/** 演示用试听音频：一段 0.12 秒 440Hz 的短音（wav data URL），只在浏览器 mock 里用 */
+let mockBeepCache: string | null = null;
+function mockBeepDataUrl(): string {
+  if (mockBeepCache) return mockBeepCache;
+  const rate = 8000;
+  const n = 960;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const dv = new DataView(buf);
+  const ascii = (off: number, text: string) => {
+    for (let i = 0; i < text.length; i++) dv.setUint8(off + i, text.charCodeAt(i));
+  };
+  ascii(0, "RIFF");
+  dv.setUint32(4, 36 + n * 2, true);
+  ascii(8, "WAVEfmt ");
+  dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true);
+  dv.setUint16(22, 1, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * 2, true);
+  dv.setUint16(32, 2, true);
+  dv.setUint16(34, 16, true);
+  ascii(36, "data");
+  dv.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const sample = 12000 * Math.sin((2 * Math.PI * 440 * i) / rate) * (1 - i / n);
+    dv.setInt16(44 + i * 2, Math.round(sample), true);
+  }
+  let bin = "";
+  const u8 = new Uint8Array(buf);
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  mockBeepCache = `data:audio/wav;base64,${btoa(bin)}`;
+  return mockBeepCache;
+}
+
+/** 演示用的武器报告：模拟一个改了射速 / 伤害并替换了枪声的 M16 */
+function mockWeaponReport(): WeaponReport {
+  const w = (file: string) => `sound/weapons/rifle/gunfire/${file}`;
+  const v = (file: string) => `sound/weapons/rifle/gunother/${file}`;
+  return {
+    isWeapon: true,
+    hasVanilla: true,
+    note: null,
+    weapons: [
+      {
+        key: "weapon_rifle",
+        script: "scripts/weapon_rifle.txt",
+        name: "M16 突击步枪",
+        printName: "Assault Rifle",
+        custom: false,
+        scriptChanged: true,
+        soundOnly: false,
+        changes: [
+          { key: "Damage", label: "伤害", vanilla: "33", current: "40" },
+          { key: "CycleTime", label: "射击间隔（射速）", vanilla: "0.0875", current: "0.075" },
+        ],
+        stats: {
+          damage: { value: "40", source: "mod", vanilla: "33" },
+          cycleTime: { value: "0.075", source: "mod", vanilla: "0.0875" },
+          clipSize: { value: "50", source: "vanilla", vanilla: "50" },
+          reloadDuration: null,
+          bullets: { value: "1", source: "vanilla", vanilla: "1" },
+        },
+        sounds: [
+          {
+            event: "Rifle.Fire",
+            key: "single_shot",
+            label: "开火",
+            role: "fire",
+            order: 0,
+            source: "mod",
+            missing: false,
+            waves: [
+              { path: w("rifle_fire_1.wav"), source: "mod" },
+              { path: w("rifle_fire_2.wav"), source: "mod" },
+              { path: w("rifle_fire_3.wav"), source: "vanilla" },
+            ],
+          },
+          {
+            event: "Rifle.ClipOut",
+            key: "",
+            label: "拔出弹匣",
+            role: "reload",
+            order: 1,
+            source: "vanilla",
+            missing: false,
+            waves: [{ path: v("rifle_clip_out_1.wav"), source: "vanilla" }],
+          },
+          {
+            event: "Rifle.ClipIn",
+            key: "",
+            label: "插入弹匣",
+            role: "reload",
+            order: 2,
+            source: "vanilla",
+            missing: false,
+            waves: [{ path: v("rifle_clip_in_1.wav"), source: "vanilla" }],
+          },
+          {
+            event: "Rifle.ClipLocked",
+            key: "",
+            label: "弹匣锁紧",
+            role: "reload",
+            order: 3,
+            source: "vanilla",
+            missing: false,
+            waves: [{ path: v("rifle_clip_locked_1.wav"), source: "vanilla" }],
+          },
+          {
+            event: "Rifle.SlideBack",
+            key: "",
+            label: "拉栓",
+            role: "reload",
+            order: 4,
+            source: "vanilla",
+            missing: false,
+            waves: [{ path: v("rifle_slideback.wav"), source: "vanilla" }],
+          },
+          {
+            event: "Rifle.SlideForward",
+            key: "",
+            label: "上膛",
+            role: "reload",
+            order: 5,
+            source: "vanilla",
+            missing: false,
+            waves: [{ path: v("rifle_slideforward.wav"), source: "vanilla" }],
+          },
+          {
+            event: "Rifle.Deploy",
+            key: "",
+            label: "切枪",
+            role: "deploy",
+            order: 0,
+            source: "vanilla",
+            missing: false,
+            waves: [{ path: v("rifle_deploy_1.wav"), source: "vanilla" }],
+          },
+        ],
+      },
+    ],
   };
 }
 
@@ -1392,6 +1538,27 @@ export const mockApi = {
     const report = mockQcReport((entry?.sizeBytes ?? 0) < 20_000);
     if (entry) entry.qc = mockQcSummary(report);
     return report;
+  },
+
+  async weapons(libraryId: string | null | undefined, fileName: string): Promise<WeaponReport> {
+    await delay(120);
+    void libraryId;
+    if (!fileName.toLowerCase().includes("weapon")) {
+      return { isWeapon: false, hasVanilla: true, note: null, weapons: [] };
+    }
+    return mockWeaponReport();
+  },
+
+  async weaponSound(
+    libraryId: string | null | undefined,
+    fileName: string,
+    path: string,
+  ): Promise<string> {
+    await delay(50);
+    void libraryId;
+    void fileName;
+    void path;
+    return mockBeepDataUrl();
   },
 
   async qcMany(libraryId: string | null | undefined, files?: string[] | null): Promise<QcItem[]> {

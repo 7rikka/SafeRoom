@@ -2423,6 +2423,7 @@ function openBatchDelete(event: MouseEvent) {
       :busy="qcDialogBusy"
       :title="qcDialogTitle"
       :file="qcDialogMod.fileName"
+      :library-id="activeLibrary?.id ?? null"
       @rerun="rerunQcDialog"
       @close="closeQcDialog"
     />

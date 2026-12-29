@@ -106,6 +106,7 @@ import type {
   SteamPresence,
   SteamSubscriptions,
   AccelStatus,
+  WeaponReport,
 } from "./types";
 
 /**
@@ -349,6 +350,8 @@ const COMMAND_ZH: Record<string, string> = {
   mod_reveal: "在文件夹中显示",
   mod_verify: "校验 MOD",
   mod_workshop_refresh: "补全工坊字段",
+  mod_weapons: "解析武器改动",
+  weapon_sound: "读取试听音频",
   mods_backfill_titles: "补齐工坊标题",
   mods_backfill_stop: "中止补齐工坊标题",
   mods_cn_titles_fill: "补齐中文标题",
@@ -1007,6 +1010,25 @@ export const api = {
       "mods_qc",
       { libraryId: libraryId ?? null, files: files ?? null },
       () => mockApi.qcMany(libraryId, files),
+    ),
+
+  /**
+   * 质检「武器」页签：解析这个 MOD 改了哪些武器 / 字段 / 声音。
+   *
+   * 不是武器 MOD 时返回 `isWeapon: false`（前端据此决定要不要显示页签）。
+   */
+  weapons: (libraryId: string | null | undefined, fileName: string) =>
+    call<WeaponReport>("mod_weapons", { libraryId: libraryId ?? null, fileName }, () =>
+      mockApi.weapons(libraryId, fileName),
+    ),
+
+  /**
+   * 读取一个音效文件用于试听，返回 `data:audio/...;base64,...`。
+   * MOD 里替换了同名文件就用 MOD 的，否则从官方 pak / 散装目录取原版。
+   */
+  weaponSound: (libraryId: string | null | undefined, fileName: string, path: string) =>
+    call<string>("weapon_sound", { libraryId: libraryId ?? null, fileName, path }, () =>
+      mockApi.weaponSound(libraryId, fileName, path),
     ),
 
   renameMod: (libraryId: string, fileName: string, title: string | null) =>

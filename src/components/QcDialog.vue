@@ -1,7 +1,19 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import Icon from "./Icon.vue";
-import type { QcIssue, QcRefFile, QcRefKind, QcReport } from "@/types";
+import { api } from "@/api";
+import { applyVolume } from "@/composables/useMediaVolume";
+import type {
+  QcIssue,
+  QcRefFile,
+  QcRefKind,
+  QcReport,
+  WeaponChange,
+  WeaponInfo,
+  WeaponReport,
+  WeaponSound,
+  WeaponStatVal,
+} from "@/types";
 import { formatBytes, formatRelative } from "@/utils";
 
 /**
@@ -24,6 +36,8 @@ const props = defineProps<{
   title: string;
   /** 包内文件名，多版本时同一组有几份，得写清 */
   file: string;
+  /** 所属库 id：武器页签要按库定位这个 MOD 的 VPK（老调用方没传就用当前库） */
+  libraryId?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -191,7 +205,7 @@ const issueCount = computed(() => displayIssues.value.length);
 
 /* ---------- 详细页签：目录树 + 引用关系 ---------- */
 
-type Tab = "basic" | "detail";
+type Tab = "basic" | "detail" | "weapon";
 const tab = ref<Tab>("basic");
 
 /**
@@ -720,12 +734,489 @@ function noteTag(
   }
 }
 
+/* ---------- 武器页签：这个 MOD 改了哪些武器 / 数值 / 声音，并带试听 ---------- */
+
+const weaponReport = ref<WeaponReport | null>(null);
+const weaponLoading = ref(false);
+/** 只有真正的武器 MOD（改了武器脚本 / 音效脚本 / sound/weapons 下的音效）才显示页签 */
+const hasWeaponTab = computed(() => !!weaponReport.value?.isWeapon);
+const weaponCount = computed(() => weaponReport.value?.weapons.length ?? 0);
+/** 多把武器时用二级页签切着看，默认第一把 */
+const weaponIndex = ref(0);
+const activeWeapon = computed<WeaponInfo | null>(() => {
+  const list = weaponReport.value?.weapons ?? [];
+  if (!list.length) return null;
+  return list[Math.min(weaponIndex.value, list.length - 1)] ?? null;
+});
+/** 武器卡片一次只渲染当前选中的那把，多武器时靠上面的二级页签切 */
+const shownWeapons = computed<WeaponInfo[]>(() => (activeWeapon.value ? [activeWeapon.value] : []));
+
+function pickWeapon(i: number) {
+  if (i === weaponIndex.value) return;
+  stopPlayback();
+  playHint.value = "";
+  weaponIndex.value = i;
+}
+
+async function loadWeapons() {
+  weaponLoading.value = true;
+  weaponIndex.value = 0;
+  try {
+    weaponReport.value = await api.weapons(props.libraryId ?? null, props.file);
+  } catch {
+    // 解析失败（包被删 / 读不动）就不露这个页签，别干扰基础页签的结论
+    weaponReport.value = null;
+  } finally {
+    weaponLoading.value = false;
+  }
+}
+
+function setTab(next: Tab) {
+  // 切走或关掉就停播，免得声音在后台继续响
+  if (next !== "weapon") stopPlayback();
+  tab.value = next;
+}
+
+/* ---- 试听调度 ---- */
+
+/** 正在播放的武器（null = 没在播）；`playingLabel` 显示「开火 × 5」这类状态文字 */
+const playingWeapon = ref<string | null>(null);
+const playingLabel = ref("");
+/** 试听失败时的提示（读不到音频文件等） */
+const playHint = ref("");
+/** 某把武器选了哪条开火事件（多开火声时供切换）；空 = 默认 single_shot */
+const firePick = ref<Record<string, string>>({});
+/** 某把武器试听用几发；缺省 5 */
+const shots = ref<Record<string, number>>({});
+
+/** 音频 data URL 缓存：同一个音效文件读一次就够 */
+const soundCache = new Map<string, string>();
+const soundPending = new Map<string, Promise<string>>();
+/** 正在播 / 刚播完的 Audio（停播时要挨个 pause） */
+const audioPool = new Set<HTMLAudioElement>();
+/** 等待中的 `sleep` 唤醒函数：停播时立刻全部唤醒，正在跑的序列看到 token 变了就会退出 */
+const pendingSleeps = new Set<() => void>();
+/** 每次开播 / 停播自增；序列里每步都核对它，变了就放弃后面的步骤 */
+let runToken = 0;
+
+function loadSoundUrl(path: string): Promise<string> {
+  const hit = soundCache.get(path);
+  if (hit) return Promise.resolve(hit);
+  let p = soundPending.get(path);
+  if (!p) {
+    p = api
+      .weaponSound(props.libraryId ?? null, props.file, path)
+      .then((url) => {
+        soundCache.set(path, url);
+        soundPending.delete(path);
+        return url;
+      })
+      .catch((err) => {
+        soundPending.delete(path);
+        throw err;
+      });
+    soundPending.set(path, p);
+  }
+  return p;
+}
+
+function stopPlayback() {
+  runToken++;
+  for (const wake of [...pendingSleeps]) wake();
+  pendingSleeps.clear();
+  for (const el of [...audioPool]) {
+    try {
+      el.pause();
+      // 顺带把等待 `ended` 的序列唤醒，不用等到超时
+      el.dispatchEvent(new Event("ended"));
+    } catch {
+      // 元素已经释放之类：忽略
+    }
+  }
+  audioPool.clear();
+  playingWeapon.value = null;
+  playingLabel.value = "";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const wake = () => {
+      if (settled) return;
+      settled = true;
+      pendingSleeps.delete(wake);
+      resolve();
+    };
+    pendingSleeps.add(wake);
+    window.setTimeout(wake, ms);
+  });
+}
+
+function waitEnded(el: HTMLAudioElement, maxMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      el.removeEventListener("ended", finish);
+      el.removeEventListener("error", finish);
+      resolve();
+    };
+    el.addEventListener("ended", finish);
+    el.addEventListener("error", finish);
+    // 解码失败 / 被截断都不该让整段序列卡死
+    window.setTimeout(finish, maxMs);
+  });
+}
+
+/** 播一条声音事件：多条 wave（rndwave）随机挑一条，失败换下一条；拿不到可播文件返回 null */
+async function playSoundOnce(sound: WeaponSound, token: number): Promise<HTMLAudioElement | null> {
+  const waves = sound.waves.filter((w) => w.source !== "missing");
+  if (!waves.length) return null;
+  const order = [...waves].sort(() => Math.random() - 0.5);
+  for (const wave of order) {
+    if (token !== runToken) return null;
+    let url: string;
+    try {
+      url = await loadSoundUrl(wave.path);
+    } catch {
+      continue;
+    }
+    if (token !== runToken) return null;
+    const el = new Audio(url);
+    applyVolume(el);
+    audioPool.add(el);
+    const drop = () => audioPool.delete(el);
+    el.addEventListener("ended", drop);
+    el.addEventListener("error", drop);
+    try {
+      await el.play();
+    } catch {
+      audioPool.delete(el);
+      continue;
+    }
+    return el;
+  }
+  return null;
+}
+
+function beginPlayback(info: WeaponInfo, label: string): number {
+  stopPlayback();
+  playHint.value = "";
+  const token = runToken;
+  playingWeapon.value = info.key;
+  playingLabel.value = label;
+  return token;
+}
+
+function endPlayback(token: number) {
+  if (token !== runToken) return;
+  playingWeapon.value = null;
+  playingLabel.value = "";
+}
+
+/* ---- 武器 / 声音的小工具 ---- */
+
+const ROLE_LABEL: Record<string, string> = {
+  fire: "开火",
+  reload: "换弹",
+  deploy: "切枪",
+  zoom: "开镜",
+  other: "其他",
+};
+
+function playable(s: WeaponSound): boolean {
+  return !s.missing && s.waves.some((w) => w.source !== "missing");
+}
+function fireOptions(info: WeaponInfo): WeaponSound[] {
+  return info.sounds.filter((s) => s.role === "fire" && playable(s));
+}
+function reloadSounds(info: WeaponInfo): WeaponSound[] {
+  return info.sounds.filter((s) => s.role === "reload" && playable(s));
+}
+function deploySounds(info: WeaponInfo): WeaponSound[] {
+  return info.sounds.filter((s) => s.role === "deploy" && playable(s));
+}
+function zoomSounds(info: WeaponInfo): WeaponSound[] {
+  return info.sounds.filter((s) => s.role === "zoom" && playable(s));
+}
+function hasAudition(info: WeaponInfo): boolean {
+  return info.sounds.some(playable);
+}
+/** 连发试听用的开火声：优先 SoundData 的 single_shot，其次第一个可播的开火声 */
+function fireEvent(info: WeaponInfo): WeaponSound | null {
+  const opts = fireOptions(info);
+  if (!opts.length) return null;
+  const picked = firePick.value[info.key];
+  if (picked) {
+    const hit = opts.find((s) => s.event === picked);
+    if (hit) return hit;
+  }
+  return opts.find((s) => s.key === "single_shot") ?? opts[0];
+}
+
+function groupedSounds(
+  info: WeaponInfo,
+): Array<{ role: string; label: string; items: WeaponSound[] }> {
+  return ["fire", "reload", "deploy", "zoom", "other"]
+    .map((role) => ({
+      role,
+      label: ROLE_LABEL[role] ?? role,
+      items: info.sounds.filter((s) => s.role === role),
+    }))
+    .filter((g) => g.items.length > 0);
+}
+
+function sourceText(src: string): string {
+  return src === "mod" ? "MOD" : src === "vanilla" ? "原版" : "缺失";
+}
+
+function waveName(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i >= 0 ? path.slice(i + 1) : path;
+}
+
+function asNumber(v: string | null | undefined): number | null {
+  if (v == null) return null;
+  const n = Number.parseFloat(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function shotsOf(info: WeaponInfo): number {
+  return shots.value[info.key] ?? 5;
+}
+function setShots(info: WeaponInfo, e: Event) {
+  const input = e.target as HTMLInputElement;
+  const n = asNumber(input.value);
+  const fixed = n == null ? 5 : Math.max(1, Math.min(150, Math.round(n)));
+  shots.value[info.key] = fixed;
+  input.value = String(fixed);
+}
+function clipCount(info: WeaponInfo): number {
+  const n = asNumber(info.stats.clipSize?.value);
+  return n == null ? 0 : Math.max(0, Math.round(n));
+}
+/** 霰弹枪「装填霰弹」事件按弹匣容量重复，最多 12 发（再长试听没意义） */
+function shellCount(info: WeaponInfo): number {
+  return Math.max(1, Math.min(12, clipCount(info) || 6));
+}
+/** 连发间隔（毫秒）：取生效的 CycleTime（MOD 改过用 MOD，没改用原版） */
+function cycleMs(info: WeaponInfo): number {
+  const ct = asNumber(info.stats.cycleTime?.value) ?? 0.1;
+  return Math.round(Math.max(0.03, Math.min(2, ct)) * 1000);
+}
+function cycleRate(info: WeaponInfo): string {
+  const ct = asNumber(info.stats.cycleTime?.value);
+  if (ct == null || ct <= 0) return "未知";
+  return `${Math.round(60 / ct)} 发/分 · 间隔 ${ct} 秒`;
+}
+
+function shotPresets(info: WeaponInfo): Array<{ n: number; label: string }> {
+  const out = [1, 3, 5, 10].map((n) => ({ n, label: `${n} 发` }));
+  const clip = clipCount(info);
+  if (clip > 0 && clip <= 150 && !out.some((p) => p.n === clip)) {
+    out.push({ n: clip, label: `整匣 ${clip} 发` });
+  }
+  return out;
+}
+
+interface StatCell {
+  label: string;
+  value: string;
+  unit?: string;
+  source: "mod" | "vanilla";
+  /** MOD 改过的数值相对原版是增是减（红色 ↑ / 绿色 ↓） */
+  dir?: "up" | "down" | null;
+  extra?: string;
+  title: string;
+}
+
+/** 数值比较：大了返回 up（红 ↑），小了返回 down（绿 ↓），非数字或相等返回 null */
+function dirOf(current: string | number | null | undefined, base: string | number | null | undefined): "up" | "down" | null {
+  const a = typeof base === "number" ? base : asNumber(base ?? null);
+  const b = typeof current === "number" ? current : asNumber(current ?? null);
+  if (a == null || b == null || a === b) return null;
+  return b > a ? "up" : "down";
+}
+
+function changeDir(c: WeaponChange): "up" | "down" | null {
+  return dirOf(c.current, c.vanilla);
+}
+
+function statCells(info: WeaponInfo): StatCell[] {
+  const out: StatCell[] = [];
+  const push = (label: string, v: WeaponStatVal | null, unit = "", extra?: string) => {
+    if (!v) return;
+    const title =
+      v.source === "mod" && v.vanilla != null
+        ? `MOD 改成 ${v.value}（原版 ${v.vanilla}）`
+        : `原版值 ${v.value}（MOD 没改）`;
+    const dir = v.source === "mod" ? dirOf(v.value, v.vanilla) : null;
+    out.push({ label, value: v.value, unit, source: v.source, dir, extra, title });
+  };
+  const s = info.stats;
+  push("伤害", s.damage);
+  const ct = asNumber(s.cycleTime?.value);
+  push("射击间隔", s.cycleTime, "秒", ct && ct > 0 ? `约 ${Math.round(60 / ct)} 发/分` : undefined);
+  // 近战 / 投掷物之类没有弹匣的脚本写 -1，别显示成「-1 发」
+  const clip = asNumber(s.clipSize?.value);
+  if (clip != null && clip > 0) push("弹匣容量", s.clipSize, "发");
+  const rt = asNumber(s.reloadDuration?.value);
+  if (rt != null && rt > 0) push("单发装填", s.reloadDuration, "秒");
+  push("弹丸数", s.bullets, "颗");
+  return out;
+}
+
+/* ---- 试听动作 ---- */
+
+/** 按当前射速连发 `count` 发：下一发掐掉上一发（和游戏里同一个武器声道一致） */
+async function fireShots(
+  info: WeaponInfo,
+  sound: WeaponSound,
+  count: number,
+  token: number,
+): Promise<number> {
+  const gap = cycleMs(info);
+  let shot: HTMLAudioElement | null = null;
+  let played = 0;
+  for (let i = 0; i < count; i++) {
+    if (token !== runToken) return played;
+    if (shot) {
+      try {
+        shot.pause();
+        shot.dispatchEvent(new Event("ended"));
+      } catch {
+        // ignore
+      }
+    }
+    shot = await playSoundOnce(sound, token);
+    if (token !== runToken) return played;
+    if (!shot) break;
+    played++;
+    if (i < count - 1) {
+      await sleep(gap);
+      if (token !== runToken) return played;
+    }
+  }
+  if (shot && token === runToken) await waitEnded(shot, 2500);
+  return played;
+}
+
+/** 换弹序列：按事件先后（拔匣 → 插匣 → 锁紧 → 拉栓 / 上膛 …），霰弹的「装填霰弹」按弹匣量重复 */
+async function reloadPlay(info: WeaponInfo, token: number): Promise<boolean> {
+  let any = false;
+  for (const sound of reloadSounds(info)) {
+    const reps = /loadshell/i.test(sound.event) ? shellCount(info) : 1;
+    for (let r = 0; r < reps; r++) {
+      if (token !== runToken) return any;
+      const el = await playSoundOnce(sound, token);
+      if (token !== runToken) return any;
+      if (!el) break;
+      any = true;
+      await waitEnded(el, 4000);
+    }
+  }
+  return any;
+}
+
+async function playFire(info: WeaponInfo) {
+  const sound = fireEvent(info);
+  if (!sound) return;
+  const count = shotsOf(info);
+  const token = beginPlayback(info, `开火 × ${count}`);
+  const played = await fireShots(info, sound, count, token);
+  if (token !== runToken) return;
+  if (!played) playHint.value = "没读到可播放的开火音频文件（MOD 和原版里都没有）。";
+  endPlayback(token);
+}
+
+async function playFireReload(info: WeaponInfo) {
+  const sound = fireEvent(info);
+  if (!sound) return;
+  const count = shotsOf(info);
+  const hasReload = reloadSounds(info).length > 0;
+  const token = beginPlayback(info, hasReload ? `开火 × ${count} → 换弹` : `开火 × ${count}`);
+  const played = await fireShots(info, sound, count, token);
+  if (token !== runToken) return;
+  let reloaded = false;
+  if (hasReload) {
+    await sleep(90);
+    reloaded = await reloadPlay(info, token);
+  }
+  if (token !== runToken) return;
+  if (!played && !reloaded) playHint.value = "没读到可播放的开火 / 换弹音频文件。";
+  endPlayback(token);
+}
+
+async function playReload(info: WeaponInfo) {
+  if (!reloadSounds(info).length) return;
+  const token = beginPlayback(info, "换弹");
+  const ok = await reloadPlay(info, token);
+  if (token !== runToken) return;
+  if (!ok) playHint.value = "没读到可播放的换弹音频文件。";
+  endPlayback(token);
+}
+
+async function playRole(info: WeaponInfo, kind: "deploy" | "zoom") {
+  const list = kind === "deploy" ? deploySounds(info) : zoomSounds(info);
+  if (!list.length) return;
+  const token = beginPlayback(info, ROLE_LABEL[kind]);
+  let any = false;
+  for (const sound of list) {
+    if (token !== runToken) return;
+    const el = await playSoundOnce(sound, token);
+    if (token !== runToken) return;
+    if (!el) continue;
+    any = true;
+    await waitEnded(el, 4000);
+  }
+  if (token !== runToken) return;
+  if (!any) playHint.value = `没读到可播放的${ROLE_LABEL[kind]}音频文件。`;
+  endPlayback(token);
+}
+
+async function playSingle(info: WeaponInfo, sound: WeaponSound) {
+  if (!playable(sound)) return;
+  const token = beginPlayback(info, `试听「${sound.label}」`);
+  const el = await playSoundOnce(sound, token);
+  if (token !== runToken) return;
+  if (!el) playHint.value = `「${sound.event}」的音频文件读不到。`;
+  else await waitEnded(el, 4000);
+  endPlayback(token);
+}
+
+const footHint = computed(() =>
+  tab.value === "weapon"
+    ? "武器改动 · 射速 / 伤害没改时取原版游戏数据，改了取 MOD 的 · 试听按当前射速连发"
+    : "目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记",
+);
+
 function onKey(e: KeyboardEvent) {
   if (e.key === "Escape") emit("close");
 }
 
-onMounted(() => window.addEventListener("keydown", onKey));
-onUnmounted(() => window.removeEventListener("keydown", onKey));
+watch(
+  () => props.file,
+  () => {
+    stopPlayback();
+    soundCache.clear();
+    weaponReport.value = null;
+    void loadWeapons();
+  },
+);
+
+watch(hasWeaponTab, (ok) => {
+  if (!ok && tab.value === "weapon") tab.value = "basic";
+});
+
+onMounted(() => {
+  window.addEventListener("keydown", onKey);
+  void loadWeapons();
+});
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKey);
+  stopPlayback();
+});
 </script>
 
 <template>
@@ -745,14 +1236,23 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
             </button>
           </header>
 
-          <!-- 基础 / 详细 页签 -->
+          <!-- 基础 / 详细 / 武器 页签 -->
           <div class="qc-tabs">
-            <button class="qc-tab" :class="{ active: tab === 'basic' }" @click="tab = 'basic'">基础</button>
-            <button class="qc-tab" :class="{ active: tab === 'detail' }" @click="tab = 'detail'">
+            <button class="qc-tab" :class="{ active: tab === 'basic' }" @click="setTab('basic')">基础</button>
+            <button class="qc-tab" :class="{ active: tab === 'detail' }" @click="setTab('detail')">
               详细
               <span v-if="report?.graph?.redundant.length" class="qc-tab-badge">
                 {{ report.graph.redundant.length }}
               </span>
+            </button>
+            <button
+              v-if="hasWeaponTab"
+              class="qc-tab"
+              :class="{ active: tab === 'weapon' }"
+              @click="setTab('weapon')"
+            >
+              武器
+              <span v-if="weaponCount" class="qc-tab-badge weapon">{{ weaponCount }}</span>
             </button>
           </div>
 
@@ -1178,8 +1678,261 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
             </p>
           </div>
 
+          <!-- 武器：这个 MOD 改了哪些武器 / 数值 / 声音，并带试听 -->
+          <div v-show="tab === 'weapon'" class="qc-body qc-weapon">
+            <p v-if="weaponLoading && !weaponReport" class="qc-placeholder">正在解析武器改动…</p>
+            <template v-else-if="weaponReport">
+              <p v-if="weaponReport.note" class="qc-wnote">{{ weaponReport.note }}</p>
+              <p v-if="!weaponReport.weapons.length" class="qc-placeholder">没有解析到改了哪些武器。</p>
+
+              <!-- 多把武器：二级页签切换，一次只看一把 -->
+              <div v-if="weaponReport.weapons.length > 1" class="qc-wtabs" role="tablist" aria-label="选择武器">
+                <button
+                  v-for="(w, i) in weaponReport.weapons"
+                  :key="w.key"
+                  class="qc-wtab"
+                  :class="{ on: weaponIndex === i }"
+                  role="tab"
+                  :aria-selected="weaponIndex === i"
+                  :title="`${w.script}${w.changes.length ? ` · 改了 ${w.changes.length} 项` : ''}`"
+                  @click="pickWeapon(i)"
+                >
+                  <span class="qc-wtab-name">{{ w.name }}</span>
+                  <span v-if="w.changes.length" class="qc-wtab-n">{{ w.changes.length }}</span>
+                </button>
+              </div>
+
+              <section v-for="info in shownWeapons" :key="info.key" class="qc-wcard">
+                <header class="qc-whead">
+                  <div class="qc-wtitle">
+                    <span class="qc-wname">{{ info.name }}</span>
+                    <span v-if="info.printName && info.printName !== info.name" class="qc-wprint">
+                      {{ info.printName }}
+                    </span>
+                    <code class="qc-wscript" :title="info.script">{{ info.script }}</code>
+                  </div>
+                  <div class="qc-wtags">
+                    <span v-if="info.custom" class="qc-tag custom">自定义脚本</span>
+                    <span v-else-if="info.scriptChanged" class="qc-tag changed">脚本有改动</span>
+                    <span v-if="info.soundOnly" class="qc-tag sound">仅替换声音</span>
+                  </div>
+                </header>
+
+                <!-- 关键数值：MOD 改过的标 MOD + 红↑/绿↓，没改的标原版 -->
+                <div v-if="statCells(info).length" class="qc-wstats">
+                  <div v-for="st in statCells(info)" :key="st.label" class="qc-wstat" :title="st.title">
+                    <div class="qc-wstat-main">
+                      <span class="qc-wstat-k">{{ st.label }}</span>
+                      <span class="qc-wstat-v mono">
+                        {{ st.value }}<small v-if="st.unit">{{ st.unit }}</small>
+                        <span
+                          v-if="st.dir"
+                          class="qc-arrow"
+                          :class="st.dir"
+                          :title="st.dir === 'up' ? '比原版增加' : '比原版减少'"
+                        >{{ st.dir === "up" ? "↑" : "↓" }}</span>
+                      </span>
+                      <span class="qc-src" :class="st.source">{{ st.source === "mod" ? "MOD" : "原版" }}</span>
+                    </div>
+                    <span v-if="st.extra" class="qc-wstat-extra">{{ st.extra }}</span>
+                  </div>
+                </div>
+
+                <!-- 试听台 -->
+                <div v-if="hasAudition(info)" class="qc-audition">
+                  <div class="qc-au-title">试听</div>
+                  <template v-if="fireOptions(info).length">
+                    <div v-if="fireOptions(info).length > 1" class="qc-au-row">
+                      <span class="qc-au-k">开火声</span>
+                      <div class="qc-chips">
+                        <button
+                          v-for="f in fireOptions(info)"
+                          :key="f.event"
+                          class="qc-chip"
+                          :class="{ on: fireEvent(info)?.event === f.event }"
+                          :title="`用 ${f.event} 作为连发试听的开火声`"
+                          @click="firePick[info.key] = f.event"
+                        >
+                          {{ f.label }}
+                        </button>
+                      </div>
+                    </div>
+                    <div class="qc-au-row">
+                      <span class="qc-au-k">枪数</span>
+                      <input
+                        class="qc-shots mono"
+                        type="number"
+                        min="1"
+                        max="150"
+                        step="1"
+                        :value="shotsOf(info)"
+                        aria-label="开火试听的枪数"
+                        @change="setShots(info, $event)"
+                      />
+                      <div class="qc-chips">
+                        <button
+                          v-for="p in shotPresets(info)"
+                          :key="p.n"
+                          class="qc-chip"
+                          :class="{ on: shotsOf(info) === p.n }"
+                          @click="shots[info.key] = p.n"
+                        >
+                          {{ p.label }}
+                        </button>
+                      </div>
+                      <span
+                        class="qc-au-rate"
+                        :title="`按${info.stats.cycleTime?.source === 'mod' ? ' MOD 改过的' : '原版'}射击间隔连发`"
+                      >
+                        射速 {{ cycleRate(info) }}
+                      </span>
+                    </div>
+                  </template>
+                  <div class="qc-au-actions">
+                    <button
+                      v-if="fireEvent(info)"
+                      class="btn btn-sm btn-primary"
+                      :disabled="playingWeapon !== null"
+                      @click="playFire(info)"
+                    >
+                      开火 {{ shotsOf(info) }} 发
+                    </button>
+                    <button
+                      v-if="fireEvent(info)"
+                      class="btn btn-sm"
+                      :disabled="playingWeapon !== null"
+                      @click="playFireReload(info)"
+                    >
+                      开火 + 换弹
+                    </button>
+                    <button
+                      v-if="reloadSounds(info).length"
+                      class="btn btn-sm"
+                      :disabled="playingWeapon !== null"
+                      @click="playReload(info)"
+                    >
+                      换弹
+                    </button>
+                    <button
+                      v-if="deploySounds(info).length"
+                      class="btn btn-sm"
+                      :disabled="playingWeapon !== null"
+                      @click="playRole(info, 'deploy')"
+                    >
+                      切枪
+                    </button>
+                    <button
+                      v-if="zoomSounds(info).length"
+                      class="btn btn-sm"
+                      :disabled="playingWeapon !== null"
+                      @click="playRole(info, 'zoom')"
+                    >
+                      开镜
+                    </button>
+                    <button
+                      v-if="playingWeapon === info.key"
+                      class="btn btn-sm"
+                      @click="stopPlayback"
+                    >
+                      ■ 停止
+                    </button>
+                    <span v-if="playingWeapon === info.key && playingLabel" class="qc-au-now">
+                      {{ playingLabel }}…
+                    </span>
+                  </div>
+                  <p v-if="playHint" class="qc-au-hint">{{ playHint }}</p>
+                </div>
+
+                <!-- 改了哪些字段 -->
+                <div class="qc-wsection">
+                  <div class="qc-wsec-title">改动内容</div>
+                  <p v-if="info.custom" class="qc-wmuted">
+                    MOD 新增的武器脚本，原版没有同名脚本，无法逐项对比。
+                  </p>
+                  <p v-else-if="!info.changes.length" class="qc-wmuted">
+                    脚本字段和原版完全一致（数值、特效等都没改）。
+                  </p>
+                  <table v-else class="qc-wtable">
+                    <thead>
+                      <tr>
+                        <th>项目</th>
+                        <th>原版</th>
+                        <th>MOD 当前</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="c in info.changes" :key="c.key">
+                        <td>
+                          <span class="qc-wchg-label">{{ c.label }}</span>
+                          <code class="qc-wchg-key">{{ c.key }}</code>
+                        </td>
+                        <td class="mono qc-wchg-old">{{ c.vanilla ?? "（无）" }}</td>
+                        <td class="mono qc-wchg-new" :class="{ del: c.current == null }">
+                          <template v-if="c.current == null">（已删除）</template>
+                          <template v-else>{{ c.current }}</template>
+                          <span
+                            v-if="changeDir(c)"
+                            class="qc-arrow"
+                            :class="changeDir(c)"
+                            :title="changeDir(c) === 'up' ? '比原版增加' : '比原版减少'"
+                          >{{ changeDir(c) === "up" ? "↑" : "↓" }}</span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <!-- 声音事件 -->
+                <div class="qc-wsection">
+                  <div class="qc-wsec-title">声音（{{ info.sounds.length }}）</div>
+                  <p v-if="!info.sounds.length" class="qc-wmuted">没找到这把武器的声音事件。</p>
+                  <template v-else>
+                    <div v-for="g in groupedSounds(info)" :key="g.role" class="qc-snd-group">
+                      <div class="qc-snd-role">{{ g.label }}</div>
+                      <div
+                        v-for="s in g.items"
+                        :key="`${s.role}:${s.event}:${s.key}`"
+                        class="qc-snd"
+                        :class="{ missing: s.missing }"
+                      >
+                        <button
+                          class="qc-snd-play"
+                          :disabled="!playable(s) || playingWeapon !== null"
+                          :title="playable(s) ? `试听 ${s.event}` : '这个事件没有可播放的音频文件'"
+                          @click="playSingle(info, s)"
+                        >
+                          ▶
+                        </button>
+                        <span class="qc-snd-label">{{ s.label }}</span>
+                        <span class="qc-src" :class="s.source">{{ sourceText(s.source) }}</span>
+                        <code
+                          class="qc-snd-event"
+                          :title="s.key ? `SoundData 键名：${s.key}` : '按事件前缀补出来的事件'"
+                        >
+                          {{ s.event }}
+                        </code>
+                        <div v-if="s.waves.length" class="qc-waves">
+                          <code
+                            v-for="w in s.waves"
+                            :key="w.path"
+                            class="qc-wave"
+                            :class="w.source"
+                            :title="`${w.path}（${sourceText(w.source)}）`"
+                          >
+                            {{ waveName(w.path) }}
+                          </code>
+                        </div>
+                        <div v-else-if="!s.missing" class="qc-wmuted">事件表里没写 wave</div>
+                      </div>
+                    </div>
+                  </template>
+                </div>
+              </section>
+            </template>
+          </div>
+
           <footer class="qc-foot">
-            <span class="qc-hint">目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记</span>
+            <span class="qc-hint">{{ footHint }}</span>
             <div class="qc-actions">
               <button class="btn btn-sm" :disabled="busy || loading" @click="emit('rerun')">
                 <Icon name="shield" :size="12" :class="{ spin: busy }" />
@@ -2224,6 +2977,494 @@ onUnmounted(() => window.removeEventListener("keydown", onKey));
   margin-left: auto;
   display: flex;
   gap: 6px;
+}
+
+/* ---- 武器页签：改动 + 数值 + 试听 ---- */
+.qc-tab-badge.weapon {
+  color: var(--accent-text, var(--accent, var(--brand)));
+  background: var(--accent-soft, var(--fill));
+}
+
+.qc-wnote {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  color: var(--warn-text);
+}
+
+/* 多武器时的二级页签 */
+.qc-wtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.qc-wtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--fill);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.qc-wtab:hover {
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
+}
+
+.qc-wtab.on {
+  color: var(--accent-text, var(--accent, var(--brand)));
+  border-color: var(--accent, var(--brand));
+  background: var(--accent-soft, var(--fill));
+  font-weight: 600;
+}
+
+.qc-wtab-n {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  line-height: 15px;
+  text-align: center;
+  font-weight: 500;
+  color: var(--text-3);
+  background: var(--hover-strong, var(--panel));
+}
+
+.qc-wtab.on .qc-wtab-n {
+  color: var(--accent-text, var(--accent, var(--brand)));
+  background: var(--panel);
+}
+
+.qc-wcard {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--fill);
+  padding: 12px 14px 14px;
+  margin-bottom: 12px;
+}
+
+.qc-whead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.qc-wtitle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qc-wname {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.qc-wprint {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.qc-wscript {
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.qc-wtags {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.qc-tag {
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 4px;
+  color: var(--text-2);
+  background: var(--hover-strong, var(--fill));
+  border: 1px solid var(--border);
+}
+
+.qc-tag.changed {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+  border-color: transparent;
+}
+
+.qc-tag.custom {
+  color: var(--info-text, var(--accent));
+  background: var(--info-soft, var(--fill));
+  border-color: transparent;
+}
+
+.qc-tag.sound {
+  color: var(--ok-text);
+  background: var(--ok-soft);
+  border-color: transparent;
+}
+
+.qc-wstats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.qc-wstat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+}
+
+.qc-wstat-main {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.qc-wstat-k {
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.qc-wstat-v {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.qc-wstat-v small {
+  margin-left: 2px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+.qc-wstat .qc-src {
+  margin-left: auto;
+}
+
+.qc-wstat-extra {
+  font-size: 10px;
+  color: var(--text-3);
+}
+
+.qc-src {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  line-height: 14px;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.qc-src.mod {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+}
+
+.qc-src.vanilla {
+  color: var(--text-2);
+  background: var(--hover-strong, var(--fill));
+}
+
+.qc-src.missing {
+  color: var(--danger-text);
+  background: var(--danger-soft);
+}
+
+/* 数值增减标记：增加红色 ↑、减少绿色 ↓（A 股习惯：红涨绿跌） */
+.qc-arrow {
+  display: inline-block;
+  margin-left: 3px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: 0.05em;
+}
+
+.qc-arrow.up {
+  color: var(--danger-text);
+}
+
+.qc-arrow.down {
+  color: var(--ok-text);
+}
+
+/* 试听台 */
+.qc-audition {
+  margin-top: 10px;
+  padding: 9px 10px 10px;
+  border: 1px solid var(--accent-line, var(--border));
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.qc-au-title {
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.qc-au-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.qc-au-k {
+  min-width: 40px;
+  font-size: 10.5px;
+  color: var(--text-2);
+}
+
+.qc-chips {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.qc-chip {
+  font-size: 10.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--fill);
+  color: var(--text-2);
+}
+
+.qc-chip:hover {
+  color: var(--text);
+  border-color: var(--border-strong, var(--border));
+}
+
+.qc-chip.on {
+  color: var(--accent-text, var(--accent, var(--brand)));
+  border-color: var(--accent, var(--brand));
+  background: var(--accent-soft, var(--fill));
+  font-weight: 600;
+}
+
+.qc-shots {
+  width: 58px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--fill);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+.qc-au-rate {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.qc-au-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.qc-au-now {
+  font-size: 11px;
+  color: var(--accent-text, var(--accent, var(--brand)));
+}
+
+.qc-au-hint {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: var(--warn-text);
+}
+
+/* 改动内容 */
+.qc-wsection {
+  margin-top: 12px;
+}
+
+.qc-wsec-title {
+  margin-bottom: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.qc-wmuted {
+  margin: 2px 0;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.qc-wtable {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.qc-wtable th {
+  padding: 3px 8px 4px 0;
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-3);
+  border-bottom: 1px solid var(--border);
+}
+
+.qc-wtable td {
+  padding: 4px 8px 4px 0;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.qc-wtable tr:last-child td {
+  border-bottom: 0;
+}
+
+.qc-wchg-label {
+  color: var(--text);
+}
+
+.qc-wchg-key {
+  margin-left: 5px;
+  font-size: 10px;
+  color: var(--text-3);
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.qc-wchg-old {
+  color: var(--text-3);
+}
+
+.qc-wchg-new {
+  color: var(--ok-text);
+  font-weight: 600;
+}
+
+.qc-wchg-new.del {
+  color: var(--danger-text);
+}
+
+/* 声音列表 */
+.qc-snd-group {
+  margin-bottom: 6px;
+}
+
+.qc-snd-role {
+  margin: 4px 0 2px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.qc-snd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.qc-snd:last-child {
+  border-bottom: 0;
+}
+
+.qc-snd.missing {
+  opacity: 0.65;
+}
+
+.qc-snd-play {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 8px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-2);
+}
+
+.qc-snd-play:hover:not(:disabled) {
+  color: var(--accent, var(--brand));
+  border-color: var(--accent, var(--brand));
+}
+
+.qc-snd-play:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.qc-snd-label {
+  min-width: 72px;
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.qc-snd-event {
+  font-size: 10.5px;
+  color: var(--text-2);
+  font-family: var(--mono, ui-monospace, monospace);
+}
+
+.qc-waves {
+  flex: 1 1 220px;
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.qc-wave {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-family: var(--mono, ui-monospace, monospace);
+  background: var(--hover-strong, var(--fill));
+  color: var(--text-2);
+}
+
+.qc-wave.mod {
+  color: var(--warn-text);
+  background: var(--warn-soft);
+}
+
+.qc-wave.vanilla {
+  color: var(--text-2);
+}
+
+.qc-wave.missing {
+  color: var(--danger-text);
+  background: var(--danger-soft);
 }
 
 .mono {

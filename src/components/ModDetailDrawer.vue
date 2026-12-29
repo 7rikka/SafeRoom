@@ -1792,6 +1792,7 @@ watch(
         :loading="loading"
         :title="title"
         :file="viewMod.fileName"
+        :library-id="activeId"
         @rerun="runQc"
         @close="qcOpen = false"
       />
