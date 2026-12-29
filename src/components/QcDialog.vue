@@ -1191,6 +1191,12 @@ async function fireShotsWebAudio(
     src.connect(gain);
     gain.connect(master);
     gain.gain.setValueAtTime(1, at);
+    activeSources.add(src);
+    src.onended = () => activeSources.delete(src);
+    // 必须先 start 再 stop：AudioScheduledSourceNode.stop() 在 start() 之前调用会抛
+    // InvalidStateError（cannot call stop without calling start first），之前先 stop 导致
+    // 连发第一发排完就异常退出、界面卡在「开火 × N…」
+    src.start(at);
     if (i < count - 1) {
       if (gap > fade * 2) {
         gain.gain.setValueAtTime(1, at + gap - fade);
@@ -1198,9 +1204,6 @@ async function fireShotsWebAudio(
       }
       src.stop(at + gap);
     }
-    activeSources.add(src);
-    src.onended = () => activeSources.delete(src);
-    src.start(at);
     last = src;
   }
   if (!last) return 0;
@@ -1278,10 +1281,13 @@ async function playFire(info: WeaponInfo) {
   if (!sound) return;
   const count = shotsOf(info);
   const token = beginPlayback(info, `开火 × ${count}`);
-  const played = await fireShots(info, sound, count, token);
-  if (token !== runToken) return;
-  if (!played) playHint.value = "没读到可播放的开火音频文件（MOD 和原版里都没有）。";
-  endPlayback(token);
+  try {
+    const played = await fireShots(info, sound, count, token);
+    if (token !== runToken) return;
+    if (!played) playHint.value = "没读到可播放的开火音频文件（MOD 和原版里都没有）。";
+  } finally {
+    endPlayback(token);
+  }
 }
 
 async function playFireReload(info: WeaponInfo) {
@@ -1290,53 +1296,65 @@ async function playFireReload(info: WeaponInfo) {
   const count = shotsOf(info);
   const hasReload = reloadSounds(info).length > 0;
   const token = beginPlayback(info, hasReload ? `开火 × ${count} → 换弹` : `开火 × ${count}`);
-  const played = await fireShots(info, sound, count, token);
-  if (token !== runToken) return;
-  let reloaded = false;
-  if (hasReload) {
-    await sleep(90);
-    reloaded = await reloadPlay(info, token);
+  try {
+    const played = await fireShots(info, sound, count, token);
+    if (token !== runToken) return;
+    let reloaded = false;
+    if (hasReload) {
+      await sleep(90);
+      reloaded = await reloadPlay(info, token);
+    }
+    if (token !== runToken) return;
+    if (!played && !reloaded) playHint.value = "没读到可播放的开火 / 换弹音频文件。";
+  } finally {
+    endPlayback(token);
   }
-  if (token !== runToken) return;
-  if (!played && !reloaded) playHint.value = "没读到可播放的开火 / 换弹音频文件。";
-  endPlayback(token);
 }
 
 async function playReload(info: WeaponInfo) {
   if (!reloadSounds(info).length) return;
   const token = beginPlayback(info, "换弹");
-  const ok = await reloadPlay(info, token);
-  if (token !== runToken) return;
-  if (!ok) playHint.value = "没读到可播放的换弹音频文件。";
-  endPlayback(token);
+  try {
+    const ok = await reloadPlay(info, token);
+    if (token !== runToken) return;
+    if (!ok) playHint.value = "没读到可播放的换弹音频文件。";
+  } finally {
+    endPlayback(token);
+  }
 }
 
 async function playRole(info: WeaponInfo, kind: "deploy" | "zoom") {
   const list = kind === "deploy" ? deploySounds(info) : zoomSounds(info);
   if (!list.length) return;
   const token = beginPlayback(info, ROLE_LABEL[kind]);
-  let any = false;
-  for (const sound of list) {
+  try {
+    let any = false;
+    for (const sound of list) {
+      if (token !== runToken) return;
+      const el = await playSoundOnce(sound, token);
+      if (token !== runToken) return;
+      if (!el) continue;
+      any = true;
+      await waitEnded(el, 4000);
+    }
     if (token !== runToken) return;
-    const el = await playSoundOnce(sound, token);
-    if (token !== runToken) return;
-    if (!el) continue;
-    any = true;
-    await waitEnded(el, 4000);
+    if (!any) playHint.value = `没读到可播放的${ROLE_LABEL[kind]}音频文件。`;
+  } finally {
+    endPlayback(token);
   }
-  if (token !== runToken) return;
-  if (!any) playHint.value = `没读到可播放的${ROLE_LABEL[kind]}音频文件。`;
-  endPlayback(token);
 }
 
 async function playSingle(info: WeaponInfo, sound: WeaponSound) {
   if (!playable(sound)) return;
   const token = beginPlayback(info, `试听「${sound.label}」`);
-  const el = await playSoundOnce(sound, token);
-  if (token !== runToken) return;
-  if (!el) playHint.value = `「${sound.event}」的音频文件读不到。`;
-  else await waitEnded(el, 4000);
-  endPlayback(token);
+  try {
+    const el = await playSoundOnce(sound, token);
+    if (token !== runToken) return;
+    if (!el) playHint.value = `「${sound.event}」的音频文件读不到。`;
+    else await waitEnded(el, 4000);
+  } finally {
+    endPlayback(token);
+  }
 }
 
 const footHint = computed(() =>
