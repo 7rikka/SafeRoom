@@ -971,6 +971,8 @@ fn classify_extra(suffix: &str) -> (&'static str, u8, &'static str) {
         "helpinghandextend" | "helpinghandretract" | "itempickupextend" | "itempickupretract" => {
             ("other", 20, "拾取 / 递出")
         }
+        "impacthard" => ("other", 15, "掉落碰撞（硬物）"),
+        "impactsoft" => ("other", 16, "掉落碰撞（软物）"),
         _ => ("other", 30, ""),
     }
 }
@@ -1094,6 +1096,9 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
                 notes.push("近战武器：refire_delay 是两次挥击的间隔，试听按它连挥；命中音效分血肉与场景两套。".to_string());
             } else {
                 notes.push("该近战武器脚本没有 refire_delay（如电锯按 CycleTime 与油量连续锯切），不按挥击连发试听；可在下方逐条试听启动 / 循环 / 锯切音效。".to_string());
+            }
+            if sounds.iter().any(|s| s.event.to_ascii_lowercase().ends_with(".impacthard")) {
+                notes.push("「掉落碰撞」类事件（如 Chainsaw.ImpactHard）来自 surfaceproperties 的 impacthard：是武器模型掉落或撞到场景时的物理撞击声，不是挥击 / 攻击音效。".to_string());
             }
         }
         "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用效果音来自 SoundData 的 single_shot 事件。".to_string()),
