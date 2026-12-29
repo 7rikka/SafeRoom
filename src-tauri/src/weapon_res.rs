@@ -885,6 +885,10 @@ fn extra_family_prefixes(ws: &WeaponScript) -> Vec<String> {
     if let Some(rest) = ws.stem.strip_prefix("weapon_") {
         push(rest);
     }
+    // 近战脚本在 scripts/melee/<name>.txt，物理撞击事件按武器名命名（如 Fireaxe.ImpactHard）
+    if ws.path.starts_with("scripts/melee/") {
+        push(&ws.stem);
+    }
     for (_, ev) in &ws.sound_data {
         if let Some((p, _)) = ev.rsplit_once('.') {
             push(p);
@@ -1098,7 +1102,7 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
                 notes.push("该近战武器脚本没有 refire_delay（如电锯按 CycleTime 与油量连续锯切），不按挥击连发试听；可在下方逐条试听启动 / 循环 / 锯切音效。".to_string());
             }
             if sounds.iter().any(|s| s.event.to_ascii_lowercase().ends_with(".impacthard")) {
-                notes.push("「掉落碰撞」类事件（如 Chainsaw.ImpactHard）来自 surfaceproperties 的 impacthard：是武器模型掉落或撞到场景时的物理撞击声，不是挥击 / 攻击音效。".to_string());
+                notes.push("「掉落碰撞」类事件来自 surfaceproperties 的 impacthard：是武器模型掉落或撞到场景时的物理撞击声，不是挥击 / 攻击音效。".to_string());
             }
         }
         "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用效果音来自 SoundData 的 single_shot 事件。".to_string()),
