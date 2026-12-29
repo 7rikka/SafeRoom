@@ -951,6 +951,99 @@ fn add_extra_family(
     }
 }
 
+/// 感染者爪击脚本的 SoundData 只挂了共享占位事件（Player.StopItem / Default.Reload，
+/// 两者都指向 null.wav），真实爪击声由引擎按攻击结果直接播放。这里把对应的官方事件补进详情。
+fn add_claw_sounds(
+    item: &LibItem,
+    events: &HashMap<String, SoundEvent>,
+    waves: &HashSet<String>,
+    sounds: &mut Vec<WeaponSound>,
+) {
+    // (事件名, 角色, 组内顺序, 中文标签)
+    const COMMON: &[(&str, &str, u8, &str)] = &[
+        ("PlayerZombie.AttackMiss", "miss", 0, "爪击挥空"),
+        ("PlayerZombie.AttackHit", "hit", 0, "爪击命中"),
+        ("Claw.Swing", "miss", 1, "挥空（通用）"),
+        ("Claw.Hit", "hit", 1, "命中（抓挠）"),
+        ("Claw.HitFlesh", "hit", 2, "命中血肉"),
+    ];
+    const TANK: &[(&str, &str, u8, &str)] = &[
+        ("HulkZombie.Punch", "hit", 0, "重拳命中"),
+        ("HulkZombie.PunchIncap", "hit", 1, "击倒重击"),
+        ("HulkZombie.Attack", "other", 30, "攻击吼叫"),
+    ];
+    const SPECIAL: &[(&str, &[(&str, &str, u8, &str)])] = &[
+        (
+            "weapon_smoker_claw",
+            &[
+                ("SmokerZombie.TongueAttack", "other", 30, "舌击发射"),
+                ("SmokerZombie.Attack", "other", 31, "攻击吼叫"),
+            ],
+        ),
+        (
+            "weapon_hunter_claw",
+            &[
+                ("HunterZombie.Lunge", "other", 30, "扑击"),
+                ("HunterZombie.Pounce.Hit", "other", 31, "扑击命中"),
+                ("HunterZombie.Pounce.shred", "other", 32, "扑击撕扯"),
+            ],
+        ),
+        (
+            "weapon_jockey_claw",
+            &[("JockeyZombie.Ride", "other", 30, "骑乘撕咬")],
+        ),
+        (
+            "weapon_spitter_claw",
+            &[("SpitterZombie.Spit", "other", 30, "喷吐酸液")],
+        ),
+        (
+            "weapon_charger_claw",
+            &[
+                ("ChargerZombie.Melee", "other", 30, "近战吼叫"),
+                ("ChargerZombie.Smash", "other", 31, "重拳猛击"),
+                ("ChargerZombie.HitPerson", "other", 32, "撞击命中"),
+            ],
+        ),
+    ];
+
+    let mut list: Vec<(&str, &str, u8, &str)> = Vec::new();
+    if item.key == "weapon_tank_claw" {
+        list.extend_from_slice(TANK);
+    } else {
+        list.extend_from_slice(COMMON);
+        if let Some((_, extra)) = SPECIAL.iter().find(|(k, _)| *k == item.key) {
+            list.extend_from_slice(extra);
+        }
+    }
+
+    let mut seen: HashSet<String> = sounds.iter().map(|s| s.event.to_ascii_lowercase()).collect();
+    for (name, role, order, label) in list {
+        let low = name.to_ascii_lowercase();
+        if !seen.insert(low.clone()) {
+            continue;
+        }
+        let Some(ev) = events.get(&low) else { continue };
+        let ws_list: Vec<weapons::SoundWave> = ev
+            .waves
+            .iter()
+            .map(|p| weapons::SoundWave {
+                path: p.clone(),
+                source: if waves.contains(p) { "vanilla" } else { "missing" }.to_string(),
+            })
+            .collect();
+        sounds.push(WeaponSound {
+            event: ev.name.clone(),
+            key: String::new(),
+            label: label.to_string(),
+            role: role.to_string(),
+            order,
+            source: "vanilla".to_string(),
+            missing: false,
+            waves: ws_list,
+        });
+    }
+}
+
 /// 与 weapons.rs 的 classify 同一张表，但只用于额外补齐的事件（按后缀认角色 / 标签）。
 fn classify_extra(suffix: &str) -> (&'static str, u8, &'static str) {
     match suffix {
@@ -1086,6 +1179,7 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
         // 爪击脚本的 single_shot = Player.StopItem 只是共享占位事件；build_sounds 会按 "Player"
         // 前缀把整个引擎 Player 事件族（几千条）都拉进来，这里只保留脚本 SoundData 本身写明的条目
         sounds.retain(|s| !s.key.is_empty());
+        add_claw_sounds(item, &l.events, &l.waves, &mut sounds);
     } else {
         add_extra_family(&mut sounds, &item.ws, &l.events, &l.waves);
     }
@@ -1157,7 +1251,7 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
         "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用、取出等音效来自 SoundData 或响应规则同名事件族。".to_string()),
         "throw" => notes.push("投掷物 / 爆炸物：脚本 clip_size 为 -1，单次使用；投掷、爆炸、计时滴答等音效来自响应规则同名事件族。".to_string()),
         "prop" => notes.push("可搬运物品：多数没有独立音效脚本，摔落 / 撞击声由物理材质与通用事件决定。".to_string()),
-        "claw" => notes.push("感染者攻击脚本（非玩家武器）：SoundData 里只挂了共享占位事件 Player.StopItem，实际爪击声由引擎按角色播放；这里仅列脚本字段与引用事件。".to_string()),
+        "claw" => notes.push("感染者攻击脚本（非玩家武器）：SoundData 里的 Player.StopItem / Default.Reload 只是指向 null.wav 的共享占位事件；实际挥空与命中爪击声由引擎直接播放 PlayerZombie.AttackMiss / AttackHit（坦克为重拳 HulkZombie.Punch），下方已补出对应官方事件与角色攻击音供试听。".to_string()),
         _ => {}
     }
     if item.key == "weapon_pipe_bomb" {

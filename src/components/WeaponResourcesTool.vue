@@ -233,8 +233,28 @@ const soundGroups = computed(() =>
 const cycleKind = computed(() => detail.value?.cycleKind ?? "other");
 const isGun = computed(() => cycleKind.value === "gun");
 const isMelee = computed(() => cycleKind.value === "melee");
-/** 感染者爪击脚本没有真正可用的物品音效，不提供整体试听按钮 */
+/** 感染者攻击：脚本 SoundData 是占位事件，真实爪击声由引擎事件播放 */
 const isClaw = computed(() => detail.value?.category === "claw");
+/** 爪击分开试听：挥空、命中各一个按钮（坦克为重拳、击倒重击） */
+const clawPlayButtons = computed<Array<{ label: string; sound: WeaponSound }>>(() => {
+  if (!isClaw.value) return [];
+  const all = (detail.value?.sounds ?? []).filter(playable);
+  const find = (name: string) => all.find((s) => s.event.toLowerCase() === name);
+  const pairs =
+    detail.value?.key === "weapon_tank_claw"
+      ? [
+          { label: "试听重拳命中", name: "hulkzombie.punch" },
+          { label: "试听击倒重击", name: "hulkzombie.punchincap" },
+        ]
+      : [
+          { label: "试听挥空", name: "playerzombie.attackmiss" },
+          { label: "试听命中", name: "playerzombie.attackhit" },
+        ];
+  return pairs.flatMap(({ label, name }) => {
+    const sound = find(name);
+    return sound ? [{ label, sound }] : [];
+  });
+});
 const autoReload = computed(() => !!detail.value?.fireCycle?.autoReload);
 
 /** 主试听按钮要播的声音：枪械 = 开火声，近战 = 挥空声，物品 = 使用声（开火角色） */
@@ -246,7 +266,8 @@ const primarySound = computed<WeaponSound | null>(() => {
 
 /** 有没有任何整体试听按钮（开火 / 连挥 / 使用 / 换弹 / 切枪 / 开镜）；没有就提示逐条点 wave */
 const hasAnyAction = computed(() => {
-  if (!detail.value || isClaw.value) return false;
+  if (!detail.value) return false;
+  if (isClaw.value) return clawPlayButtons.value.length > 0;
   return !!(primarySound.value || reloadSounds.value.length || deploySounds.value.length || zoomSounds.value.length);
 });
 
@@ -724,6 +745,26 @@ async function playUseWithStart() {
   }
 }
 
+/** 爪击单独试听：挥空 / 命中（坦克为重拳 / 击倒重击） */
+async function playClawOne(sound: WeaponSound, label: string) {
+  const token = beginPlayback(label);
+  try {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const steps = await decodeSequence([sound], token);
+    if (token !== runToken) return;
+    if (!steps.length) {
+      playHint.value = "没读到可播放的音频文件。";
+      return;
+    }
+    await scheduleDecoded(ctx, steps, token);
+  } catch (e) {
+    if (token === runToken) playHint.value = `试听失败：${toMessage(e)}`;
+  } finally {
+    finishPlayback(token);
+  }
+}
+
 /** 顺序播放一串声音：每条放完（有声部分）再放下一条，中间留 30ms 间隔 */
 async function decodeSequence(sounds: WeaponSound[], token: number): Promise<DecodedStep[]> {
   const out: DecodedStep[] = [];
@@ -1021,6 +1062,15 @@ onBeforeUnmount(() => {
                 </button>
                 <button v-if="!isClaw && reloadSounds.length" class="btn btn-sm" :disabled="playing" @click="playRole('reload')">
                   换弹
+                </button>
+                <button
+                  v-for="b in clawPlayButtons"
+                  :key="b.label"
+                  class="btn btn-sm btn-primary"
+                  :disabled="playing"
+                  @click="playClawOne(b.sound, b.label)"
+                >
+                  {{ b.label }}
                 </button>
                 <button
                   v-if="useStartSound && primarySound?.role === 'use' && primarySound !== useStartSound"
