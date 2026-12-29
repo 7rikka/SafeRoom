@@ -348,12 +348,15 @@ onMounted(() => {
   for (const el of watched.values()) observer?.observe(el);
 
   tableEl.value?.addEventListener("scroll", onTableScroll, { passive: true });
+  rowResize = new ResizeObserver(scheduleMeasure);
   tableResize = new ResizeObserver(() => {
     measureScroll();
     syncWindow();
   });
   if (tableEl.value) tableResize.observe(tableEl.value);
   measureScroll();
+  measureRows();
+  observeRows();
   syncWindow();
 });
 
@@ -363,6 +366,13 @@ onBeforeUnmount(() => {
     cancelAnimationFrame(windowRaf);
     windowRaf = 0;
   }
+  if (measureRaf) {
+    cancelAnimationFrame(measureRaf);
+    measureRaf = 0;
+  }
+  rowResize?.disconnect();
+  rowResize = null;
+  observedRows.clear();
   tableResize?.disconnect();
   tableResize = null;
   observer?.disconnect();
@@ -477,82 +487,163 @@ type TableRow =
  * 封面观察器和一堆节点，任何一次刷新都要把整张表走一遍。这里只渲染视口上下
  * 各十几行，跳过的行用等高占位撑住滚动条，滚动时按 rAF 节流更新窗口。
  *
- * 只在「普通排序 + 未展开合集 + 不在加载顺序编辑」时启用：优先级模式行会交错、
- * 合集展开后行高不定，这几种情况退回全量渲染。
+ * 优先级模式下合集与 MOD 交错、合集展开后还带成员明细，行高和顺序都不固定，
+ * 所以按「key → 实测行高」建前缀和来定位视口，所有模式共用同一套窗口。
  */
 const OVERSCAN_ROWS = 12;
 const ROW_H_FALLBACK = 49;
-const rowH = ref(ROW_H_FALLBACK);
+const headH = ref(32);
 const scrollTop = ref(0);
 const viewportH = ref(0);
-/** 第一行 MOD 在滚动内容里的 y 坐标（表头 + 合集行占掉的高度） */
-const modsTop = ref(0);
+/** key → 实测行高（合集行含其展开明细的高度） */
+const rowHeights = new Map<string, number>();
+/** rowHeights 是非响应式 Map，用它通知计算属性重算前缀和 */
+const heightVersion = ref(0);
 
-const virtualOn = computed(
-  () =>
-    props.mods.length > 80 &&
-    !props.priorityMode &&
-    !props.sortedByPriority &&
-    !(props.groupExpanded?.length ?? 0),
-);
-
-/** 当前要渲染的 MOD 区间 [start, end) */
-const windowRange = computed(() => {
-  const total = props.mods.length;
-  if (!virtualOn.value) return { start: 0, end: total };
-  const h = rowH.value || ROW_H_FALLBACK;
-  const firstVisible = Math.floor((scrollTop.value - modsTop.value) / h);
-  const start = Math.max(0, Math.min(total, firstVisible - OVERSCAN_ROWS));
-  const visibleCount = Math.ceil(Math.max(viewportH.value, 600) / h);
-  const end = Math.max(start, Math.min(total, firstVisible + visibleCount + OVERSCAN_ROWS));
-  return { start, end };
-});
-
-/** 真正挂到 DOM 上的行：合集行全渲染（数量少），MOD 行只留窗口内的一段 */
-const displayRows = computed<TableRow[]>(() => {
-  const all = rows.value;
-  if (!virtualOn.value) return all;
-  const groups: TableRow[] = [];
-  const mods: TableRow[] = [];
-  for (const row of all) {
-    if (row.kind === "group") groups.push(row);
-    else if (row.kind === "mod") mods.push(row);
+/** 没量过的行先给估算值，渲染后立刻由 ResizeObserver / measureRows 校正 */
+function estimateHeight(row: TableRow): number {
+  if (row.kind === "group") {
+    const n = (props.groupMembers?.[row.group.id] ?? []).length;
+    return (props.groupExpanded ?? []).includes(row.group.id)
+      ? ROW_H_FALLBACK + n * 44 + 36
+      : ROW_H_FALLBACK;
   }
-  const h = rowH.value || ROW_H_FALLBACK;
-  const { start, end } = windowRange.value;
-  const out: TableRow[] = [...groups];
-  if (start > 0) out.push({ key: "__pad_top", kind: "pad", height: start * h });
-  out.push(...mods.slice(start, end));
-  if (end < mods.length) {
-    out.push({ key: "__pad_bottom", kind: "pad", height: (mods.length - end) * h });
+  return ROW_H_FALLBACK;
+}
+
+/** 每一行的顶部 y 坐标（相对表头下方），长度 = rows.length + 1，末尾即总高度 */
+const rowOffsets = computed<number[]>(() => {
+  void heightVersion.value;
+  const out = new Array<number>(rows.value.length + 1);
+  out[0] = 0;
+  for (let i = 0; i < rows.value.length; i++) {
+    const row = rows.value[i];
+    out[i + 1] = out[i] + (rowHeights.get(row.key) ?? estimateHeight(row));
   }
   return out;
 });
 
+const virtualOn = computed(() => rows.value.length > 80);
+
+/** 前缀和里找第一个 >= y 的行下标 */
+function lowerBound(offsets: number[], y: number): number {
+  let lo = 0;
+  let hi = offsets.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] < y) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** 当前要渲染的行区间 [start, end) */
+const windowRange = computed(() => {
+  const total = rows.value.length;
+  if (!virtualOn.value) return { start: 0, end: total };
+  const offsets = rowOffsets.value;
+  const top = scrollTop.value - headH.value;
+  const bottom = top + Math.max(viewportH.value, 600);
+  const start = Math.max(0, Math.min(total, lowerBound(offsets, top) - OVERSCAN_ROWS));
+  const end = Math.max(start, Math.min(total, lowerBound(offsets, bottom) + OVERSCAN_ROWS));
+  return { start, end };
+});
+
+/** 真正挂到 DOM 上的行：窗口内的一段，上下用等高占位撑住滚动条 */
+const displayRows = computed<TableRow[]>(() => {
+  const all = rows.value;
+  if (!virtualOn.value) return all;
+  const { start, end } = windowRange.value;
+  const offsets = rowOffsets.value;
+  const out: TableRow[] = [];
+  if (offsets[start] > 0) out.push({ key: "__pad_top", kind: "pad", height: offsets[start] });
+  out.push(...all.slice(start, end));
+  const bottom = offsets[all.length] - offsets[end];
+  if (bottom > 0) out.push({ key: "__pad_bottom", kind: "pad", height: bottom });
+  return out;
+});
+
+/** 当前 DOM 中观察中的元素 → 它所属的虚拟行 key */
+const observedRows = new Map<Element, string>();
+let rowResize: ResizeObserver | null = null;
+let measureRaf = 0;
 let windowRaf = 0;
 
-/** 读一次滚动位置 / 行高，更新窗口参数；量到的行高和估算不一致时再校一轮 */
+/** 测一遍当前挂着的行，把实测高度写回缓存 */
+function measureRows() {
+  const el = tableEl.value;
+  if (!el) return;
+  const measured = new Map<string, number>();
+  for (const node of el.querySelectorAll<HTMLElement>(":scope > .row[data-file]")) {
+    const key = node.dataset.file;
+    if (!key) continue;
+    let h = node.offsetHeight;
+    // GroupRow 的展开明细是紧跟在合集行后面的兄弟 .row.group-expand，并到同一虚拟行里
+    const expand = node.nextElementSibling as HTMLElement | null;
+    if (expand && expand.classList.contains("group-expand")) h += expand.offsetHeight;
+    measured.set(key, (measured.get(key) ?? 0) + h);
+  }
+  let changed = false;
+  for (const [key, h] of measured) {
+    if (h >= 20 && Math.abs((rowHeights.get(key) ?? 0) - h) > 1) {
+      rowHeights.set(key, h);
+      changed = true;
+    }
+  }
+  if (changed) heightVersion.value++;
+}
+
+/** 新出现的行交给 ResizeObserver，离开窗口的行撤掉 */
+function observeRows() {
+  const el = tableEl.value;
+  if (!el || !rowResize) return;
+  const now = new Set<Element>();
+  for (const node of el.querySelectorAll<HTMLElement>(":scope > .row[data-file]")) {
+    const key = node.dataset.file;
+    if (!key) continue;
+    now.add(node);
+    if (!observedRows.has(node)) {
+      observedRows.set(node, key);
+      rowResize.observe(node);
+    }
+    const expand = node.nextElementSibling;
+    if (expand && expand.classList.contains("group-expand")) {
+      now.add(expand);
+      if (!observedRows.has(expand)) {
+        observedRows.set(expand, key);
+        rowResize.observe(expand);
+      }
+    }
+  }
+  for (const [node] of observedRows) {
+    if (!now.has(node)) {
+      rowResize.unobserve(node);
+      observedRows.delete(node);
+    }
+  }
+}
+
+/** 读一次滚动位置 / 视口高度，同步窗口参数 */
 function syncWindow() {
   const el = tableEl.value;
   if (!el) return;
   scrollTop.value = el.scrollTop;
   viewportH.value = el.clientHeight;
-  const first = el.querySelector<HTMLElement>(".row[data-file]");
-  if (!first) return;
-  let changed = false;
-  const h = first.offsetHeight;
-  if (h >= 30 && Math.abs(h - rowH.value) > 1) {
-    rowH.value = h;
-    changed = true;
-  }
-  if (virtualOn.value) {
-    const measured = first.offsetTop - windowRange.value.start * (rowH.value || ROW_H_FALLBACK);
-    if (measured >= 0 && Math.abs(measured - modsTop.value) > 1) {
-      modsTop.value = measured;
-      changed = true;
-    }
-  }
-  if (changed) void nextTick(syncWindow);
+  const head = el.querySelector<HTMLElement>(":scope > .head-row");
+  if (head) headH.value = head.offsetHeight;
+  measureScroll();
+  observeRows();
+}
+
+/** ResizeObserver 回调按帧合并，避免展开动画期间一帧内反复改 DOM */
+function scheduleMeasure() {
+  if (measureRaf) return;
+  measureRaf = requestAnimationFrame(() => {
+    measureRaf = 0;
+    measureRows();
+    observeRows();
+    syncWindow();
+  });
 }
 
 function onTableScroll() {
@@ -607,11 +698,23 @@ const rows = computed<TableRow[]>(() => {
  */
 const rowKeys = computed(() => rows.value.map((row) => row.key).join("|"));
 
-/** 行数 / 展开的合集变了，高度就变了：重算一次要不要滚动条，窗口也跟着校一遍 */
-watch(rowKeys, () => void nextTick(() => {
-  measureScroll();
-  syncWindow();
-}));
+/** 行数 / 顺序变了：清掉已不在表里的行高缓存，重算要不要滚动条，窗口也跟着校一遍 */
+watch(rowKeys, () => {
+  const liveKeys = new Set(rows.value.map((row) => row.key));
+  for (const key of rowHeights.keys()) {
+    if (!liveKeys.has(key)) rowHeights.delete(key);
+  }
+  void nextTick(() => {
+    measureScroll();
+    scheduleMeasure();
+  });
+});
+
+/** 窗口滚动后：新挂上的行立刻登记测高，保证占位高度紧贴实际内容 */
+watch(displayRows, () => scheduleMeasure(), { flush: "post" });
+
+/** 合集展开 / 收起会多出或少掉一块成员明细，补登记观察对象并重算高度 */
+watch(() => props.groupExpanded, () => void nextTick(scheduleMeasure));
 
 /** 渲染后：先瞬移到它原来的位置，再放掉偏移，让 CSS 过渡把它滑到新位置 */
 watch(
