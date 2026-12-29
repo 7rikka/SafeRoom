@@ -159,25 +159,25 @@ pub struct FireAction {
 /* ------------------------------------------------------------------ */
 
 #[derive(Debug, Clone, Default)]
-struct WeaponScript {
+pub(crate) struct WeaponScript {
     /// 文件名去掉 `.txt` 小写
-    stem: String,
+    pub(crate) stem: String,
     /// 包内路径（小写）
-    path: String,
+    pub(crate) path: String,
     /// 顶层标量字段：key 小写 → trim 后的值
-    fields: BTreeMap<String, String>,
+    pub(crate) fields: BTreeMap<String, String>,
     /// key 小写 → 脚本里的原始大小写
-    keys: HashMap<String, String>,
+    pub(crate) keys: HashMap<String, String>,
     /// SoundData 块：键名小写 → 事件名
-    sound_data: Vec<(String, String)>,
+    pub(crate) sound_data: Vec<(String, String)>,
 }
 
 impl WeaponScript {
-    fn field(&self, key: &str) -> Option<&str> {
+    pub(crate) fn field(&self, key: &str) -> Option<&str> {
         self.fields.get(key).map(String::as_str)
     }
 
-    fn print_name(&self) -> String {
+    pub(crate) fn print_name(&self) -> String {
         for k in ["printname", "displayname"] {
             if let Some(v) = self.field(k) {
                 let v = v.trim().trim_start_matches('#');
@@ -191,7 +191,7 @@ impl WeaponScript {
 }
 
 /// 解析一份武器脚本（WeaponData { ... }）。顶层标量进字段表，SoundData 子块单独收。
-fn parse_weapon_script(path: &str, text: &str) -> Option<WeaponScript> {
+pub(crate) fn parse_weapon_script(path: &str, text: &str) -> Option<WeaponScript> {
     let root = keyvalues::parse(text).ok()?;
     let obj: &KvObject = if root.iter().any(|(_, v)| matches!(v, KvValue::Obj(_))) {
         root.iter().find_map(|(_, v)| match v {
@@ -250,11 +250,11 @@ fn is_weapon_script_path(lower: &str) -> bool {
 /* ------------------------------------------------------------------ */
 
 #[derive(Debug, Clone, Default, PartialEq)]
-struct SoundEvent {
+pub(crate) struct SoundEvent {
     /// 事件名（事件表里原样）
-    name: String,
+    pub(crate) name: String,
     /// 规范化后的 wave 路径（可能多条，rndwave）
-    waves: Vec<String>,
+    pub(crate) waves: Vec<String>,
 }
 
 /// 事件名的「后缀」：`Rifle.ClipIn` → `clipin`。
@@ -275,6 +275,9 @@ fn classify(role_key: &str) -> (&'static str, u8, &'static str) {
         "double_shot" | "dualfire" => ("fire", 0, "双枪开火"),
         "special3" | "zoom" => ("zoom", 0, "开镜"),
         "idle" => ("other", 5, "待机循环"),
+        "melee_miss" => ("miss", 0, "挥空"),
+        "melee_hit" => ("hit", 0, "命中血肉"),
+        "melee_hit_world" => ("hit", 1, "命中场景"),
         "clipout" => ("reload", 1, "拔出弹匣"),
         "clipin" => ("reload", 2, "插入弹匣"),
         "cliplocked" => ("reload", 3, "弹匣锁紧"),
@@ -351,7 +354,7 @@ fn event_prefix(event: &str) -> Option<&str> {
 }
 
 /// 从 soundscript 文本里解析出全部事件。解析不了返回空表。
-fn parse_sound_events(text: &str) -> Vec<SoundEvent> {
+pub(crate) fn parse_sound_events(text: &str) -> Vec<SoundEvent> {
     let Ok(root) = keyvalues::parse(text) else {
         return Vec::new();
     };
@@ -616,7 +619,7 @@ const FIELD_LABELS: &[(&str, &str)] = &[
     ("viewmodel_dual", "双持第一人称模型"),
 ];
 
-fn field_label(key: &str) -> String {
+pub(crate) fn field_label(key: &str) -> String {
     let kl = key.to_ascii_lowercase();
     FIELD_LABELS
         .iter()
@@ -909,7 +912,7 @@ fn push_sound(
     }
 }
 
-fn build_sounds(
+pub(crate) fn build_sounds(
     ws: &WeaponScript,
     events: &HashMap<String, SoundEvent>,
     mod_event_names: &HashSet<String>,
@@ -1252,17 +1255,17 @@ fn build_fire_cycle(
 
 /// 计算射击循环，并把循环里用到、但武器事件族里还没列出的声音事件补进 `sounds`
 /// （例如镀铬霰弹枪的模型事件是 `Shotgun.Pump`，不在 `Shotgun_Chrome.*` 族里）。
-fn attach_fire_cycle(
+pub(crate) fn attach_fire_cycle(
     ws: &WeaponScript,
     events: &HashMap<String, SoundEvent>,
     mod_entries: &HashMap<String, &VpkEntry>,
-    mod_vpk: &VpkArchive,
+    mod_vpk: Option<&VpkArchive>,
     mod_event_names: &HashSet<String>,
     mod_sounds: &HashSet<String>,
     base_waves: &HashSet<String>,
     mut sounds: Vec<WeaponSound>,
 ) -> (Vec<WeaponSound>, Option<FireCycle>) {
-    let Some(fc) = build_fire_cycle(ws, events, mod_entries, Some(mod_vpk)) else {
+    let Some(fc) = build_fire_cycle(ws, events, mod_entries, mod_vpk) else {
         return (sounds, None);
     };
     let mut seen: HashSet<String> = sounds.iter().map(|s| s.event.to_ascii_lowercase()).collect();
@@ -1301,7 +1304,7 @@ fn attach_fire_cycle(
 /* 内部：武器中文名                                                    */
 /* ------------------------------------------------------------------ */
 
-const WEAPON_NAMES: &[(&str, &str)] = &[
+pub(crate) const WEAPON_NAMES: &[(&str, &str)] = &[
     ("weapon_rifle", "M16 突击步枪"),
     ("weapon_rifle_ak47", "AK-47"),
     ("weapon_rifle_desert", "三连发突击步枪"),
@@ -1337,7 +1340,7 @@ const WEAPON_NAMES: &[(&str, &str)] = &[
     ("weapon_gnome", "花园地精"),
 ];
 
-fn weapon_display_name(ws: &WeaponScript) -> String {
+pub(crate) fn weapon_display_name(ws: &WeaponScript) -> String {
     if let Some((_, name)) = WEAPON_NAMES.iter().find(|(k, _)| *k == ws.stem) {
         return (*name).to_string();
     }
@@ -1471,7 +1474,7 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
             mws,
             &events,
             &mod_entries,
-            &vpk,
+            Some(&vpk),
             &mod_event_names,
             &mod_sounds,
             &base_waves,
@@ -1542,7 +1545,7 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
             bws,
             &events,
             &mod_entries,
-            &vpk,
+            Some(&vpk),
             &mod_event_names,
             &mod_sounds,
             &base_waves,
@@ -1616,12 +1619,12 @@ pub fn sound_data_url(mods_dir: &Path, file_name: &str, path: &str) -> AppResult
     )))
 }
 
-fn read_official_wav(want: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_official_wav(want: &str) -> Option<Vec<u8>> {
     read_official_bytes(want, MAX_WAV)
 }
 
 /// 读官方包 / 散装里的任意文件（音效按 MAX_WAV、模型按 MAX_MODEL 传上限）。
-fn read_official_bytes(want: &str, cap: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_official_bytes(want: &str, cap: usize) -> Option<Vec<u8>> {
     let v = vanilla::get();
     if let Some(ent) = v.entry_of(want) {
         if let Some(src) = ent.sources.iter().find(|s| s.effective) {
@@ -1661,7 +1664,7 @@ fn read_official_bytes(want: &str, cap: usize) -> Option<Vec<u8>> {
     None
 }
 
-fn data_url(bytes: &[u8]) -> String {
+pub(crate) fn data_url(bytes: &[u8]) -> String {
     use base64::Engine;
     let mime = if bytes.len() >= 4 && bytes.starts_with(b"OggS") {
         "audio/ogg"

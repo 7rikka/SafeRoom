@@ -22,6 +22,7 @@ import SteamIdTool from "@/components/SteamIdTool.vue";
 import VanillaPathsTool from "@/components/VanillaPathsTool.vue";
 import CharacterResourcesTool from "@/components/CharacterResourcesTool.vue";
 import SoundCacheTool from "@/components/SoundCacheTool.vue";
+import WeaponResourcesTool from "@/components/WeaponResourcesTool.vue";
 import SmxDecompiler from "@/components/SmxDecompiler.vue";
 import VpkFileDrawer from "@/components/VpkFileDrawer.vue";
 import VpkPackDialog from "@/components/VpkPackDialog.vue";
@@ -57,10 +58,10 @@ const props = defineProps<{
   /** 当前是不是正在显示（视图用 v-show，切走时不会卸载） */
   active?: boolean;
   /** 启动落点指定的子页签（设置页「启动后默认打开 → 工具箱 · xxx」） */
-  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache" | "smx";
+  startTab?: "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache" | "weaponres" | "smx";
 }>();
 
-type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache" | "smx";
+type Tab = "spray" | "vpk" | "vtf" | "crosshair" | "steamid" | "servers" | "vanilla" | "characters" | "soundcache" | "weaponres" | "smx";
 
 /** 被「实验性功能」开关控制的两页；关掉时既不显示页签，也不让启动落点落进去 */
 const EXPERIMENTAL_TABS: Tab[] = ["vanilla", "characters"];
@@ -77,7 +78,7 @@ const vtfSource = ref<VtfSource | null>(null);
 const TABS: {
   key: Tab;
   label: string;
-  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers" | "user" | "audio" | "code";
+  icon: "layers" | "crosshair" | "spray" | "vpk" | "steamid" | "servers" | "user" | "audio" | "box" | "code";
   hint: string;
 }[] = [
   { key: "spray", label: "喷漆制作", icon: "spray", hint: "图片 → VTF + VMT → VPK" },
@@ -89,6 +90,7 @@ const TABS: {
   { key: "vanilla", label: "游戏路径", icon: "layers", hint: "官方 VPK / 散装路径与相互覆盖来源" },
   { key: "characters", label: "人物资源", icon: "user", hint: "按人物查看模型、贴图、脚本与语音" },
   { key: "soundcache", label: "音效缓存", icon: "audio", hint: "按目录里的 wav / mp3 重建 sound.cache" },
+  { key: "weaponres", label: "武器资源", icon: "box", hint: "查看官方物品脚本参数、关联声音并试听" },
   { key: "smx", label: "SMX 反编译", icon: "code", hint: "解析 SourceMod 插件，还原近似 .sp 源码与反汇编" },
 ];
 
@@ -4027,6 +4029,7 @@ function copyXhairAutoexec() {
       'view-vtf': tab === 'vtf',
       'view-vanilla': tab === 'vanilla',
       'view-characters': tab === 'characters',
+      'view-weaponres': tab === 'weaponres',
     }"
   >
     <header class="head">
@@ -5319,6 +5322,11 @@ function copyXhairAutoexec() {
       <SoundCacheTool :preset="soundCachePreset" @consumed="soundCachePreset = null" />
     </div>
 
+    <!-- ================= 武器资源 ================= -->
+    <div v-else-if="tab === 'weaponres'" class="pane pane-weaponres">
+      <WeaponResourcesTool />
+    </div>
+
     <!-- ================= SMX 反编译 ================= -->
     <div v-else-if="tab === 'smx'" class="pane pane-smx">
       <SmxDecompiler :preset="smxPreset" @consumed="smxPreset = null" />
@@ -6299,6 +6307,28 @@ function copyXhairAutoexec() {
 }
 
 .view-characters > .pane-characters > :deep(.cr) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* 武器资源页：同「人物资源」页，整页不滚，滚动交给目录与详情 */
+.view.view-weaponres {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.view-weaponres > :not(.pane-weaponres) {
+  flex-shrink: 0;
+}
+
+.view-weaponres > .pane-weaponres {
+  flex: 1 1 auto;
+  min-height: 460px;
+  display: flex;
+}
+
+.view-weaponres > .pane-weaponres > :deep(.wr) {
   flex: 1 1 auto;
   min-height: 0;
 }
@@ -8189,14 +8219,16 @@ function copyXhairAutoexec() {
 .view.view-fill,
 .view.view-vtf,
 .view.view-vanilla,
-.view.view-characters {
+.view.view-characters,
+.view.view-weaponres {
   scrollbar-width: none;
 }
 .view.view-fit::-webkit-scrollbar,
 .view.view-fill::-webkit-scrollbar,
 .view.view-vtf::-webkit-scrollbar,
 .view.view-vanilla::-webkit-scrollbar,
-.view.view-characters::-webkit-scrollbar {
+.view.view-characters::-webkit-scrollbar,
+.view.view-weaponres::-webkit-scrollbar {
   display: none;
 }
 </style>

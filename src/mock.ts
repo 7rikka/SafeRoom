@@ -51,6 +51,9 @@ import type {
   QcReport,
   QcSummary,
   WeaponReport,
+  ItemCatalog,
+  ItemDetail,
+  WeaponSound,
   ModMetaView,
   PerfSnapshot,
   NetCheckItem,
@@ -1558,6 +1561,44 @@ export const mockApi = {
     await delay(50);
     void libraryId;
     void fileName;
+    void path;
+    return mockBeepDataUrl();
+  },
+
+  async itemCatalog(): Promise<ItemCatalog> {
+    await delay(80);
+    const all = mockItemLibrary();
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const d of all) {
+      const c = counts.get(d.category) ?? { label: d.categoryLabel, count: 0 };
+      c.count++;
+      counts.set(d.category, c);
+    }
+    return {
+      gameDir: "（浏览器演示模式）",
+      total: all.length,
+      categories: [...counts.entries()].map(([key, v]) => ({ key, label: v.label, count: v.count })),
+      items: all.map((d) => ({
+        key: d.key,
+        name: d.name,
+        printName: d.printName,
+        script: d.script,
+        category: d.category,
+        categoryLabel: d.categoryLabel,
+        tags: d.tags,
+      })),
+    };
+  },
+
+  async itemDetail(key: string): Promise<ItemDetail> {
+    await delay(60);
+    const hit = mockItemLibrary().find((d) => d.key === key);
+    if (!hit) throw new Error(`没找到物品脚本 ${key}`);
+    return hit;
+  },
+
+  async itemSound(path: string): Promise<string> {
+    await delay(30);
     void path;
     return mockBeepDataUrl();
   },
@@ -4304,3 +4345,139 @@ export const mockApi = {
     };
   },
 };
+
+
+/** 工具箱「武器资源」演示数据（浏览器预览用）：枪械 / 近战 / 医疗 / 投掷各一件 */
+function mockItemLibrary(): ItemDetail[] {
+  const snd = (
+    event: string,
+    key: string,
+    label: string,
+    role: WeaponSound["role"],
+    order: number,
+    path: string,
+  ): WeaponSound => ({
+    event,
+    key,
+    label,
+    role,
+    order,
+    source: "vanilla",
+    missing: false,
+    waves: [{ path, source: "vanilla" }],
+  });
+  const w = (f: string) => `sound/weapons/rifle/gunfire/${f}`;
+  return [
+    {
+      key: "weapon_rifle",
+      name: "M16 突击步枪",
+      printName: "Assault Rifle",
+      script: "scripts/weapon_rifle.txt",
+      category: "gun",
+      categoryLabel: "枪械",
+      tags: ["伤害 33", "弹匣 50", "0.0875s/发"],
+      groups: [
+        {
+          key: "combat",
+          label: "核心数值",
+          fields: [
+            { key: "Damage", label: "伤害", value: "33", hint: "单发基础伤害，实际伤害还受距离衰减、命中部位、穿透影响" },
+            { key: "CycleTime", label: "射击间隔（射速）", value: "0.0875", hint: "两发之间的最短间隔（秒），射速 = 60 ÷ 该值" },
+            { key: "Bullets", label: "每次射击弹丸数", value: "1", hint: null },
+          ],
+        },
+        {
+          key: "ammo",
+          label: "弹匣与弹药",
+          fields: [
+            { key: "clip_size", label: "弹匣容量", value: "50", hint: "弹匣容量；-1 表示不是弹匣装填的消耗品" },
+            { key: "primary_ammo", label: "主弹药类型", value: "AMMO_TYPE_ASSAULTRIFLE", hint: null },
+          ],
+        },
+      ],
+      sounds: [
+        snd("Rifle.Fire", "single_shot", "开火", "fire", 0, w("rifle_fire_1.wav")),
+        snd("Rifle.ClipOut", "", "拔出弹匣", "reload", 1, "sound/weapons/rifle/gunother/rifle_clip_out_1.wav"),
+        snd("Rifle.ClipIn", "", "插入弹匣", "reload", 2, "sound/weapons/rifle/gunother/rifle_clip_in_1.wav"),
+        snd("Rifle.Deploy", "", "切枪", "deploy", 0, "sound/weapons/rifle/gunother/rifle_deploy_1.wav"),
+      ],
+      fireCycle: null,
+      cycleSec: 0.0875,
+      cycleKind: "gun",
+      notes: [],
+    },
+    {
+      key: "melee/crowbar",
+      name: "撬棍",
+      printName: "",
+      script: "scripts/melee/crowbar.txt",
+      category: "melee",
+      categoryLabel: "近战武器",
+      tags: ["伤害 50", "0.8s/挥"],
+      groups: [
+        {
+          key: "combat",
+          label: "核心数值",
+          fields: [
+            { key: "damage", label: "伤害", value: "50", hint: null },
+            { key: "refire_delay", label: "挥击间隔（秒）", value: "0.8", hint: "近战武器两次挥击之间的间隔（秒）" },
+          ],
+        },
+      ],
+      sounds: [
+        snd("Crowbar.Miss", "melee_miss", "挥空", "miss", 0, "sound/weapons/melee/miss.wav"),
+        snd("Crowbar.ImpactFlesh", "melee_hit", "命中血肉", "hit", 0, "sound/weapons/melee/hit_flesh.wav"),
+        snd("Crowbar.ImpactWorld", "melee_hit_world", "命中场景", "hit", 1, "sound/weapons/melee/hit_world.wav"),
+      ],
+      fireCycle: null,
+      cycleSec: 0.8,
+      cycleKind: "melee",
+      notes: ["近战武器：refire_delay 是两次挥击的间隔，试听按它连挥；命中音效分血肉与场景两套。"],
+    },
+    {
+      key: "weapon_first_aid_kit",
+      name: "急救包",
+      printName: "First Aid Kit",
+      script: "scripts/weapon_first_aid_kit.txt",
+      category: "heal",
+      categoryLabel: "医疗与辅助",
+      tags: ["伤害 50"],
+      groups: [
+        {
+          key: "placement",
+          label: "类型与槽位",
+          fields: [
+            { key: "WeaponType", label: "武器类型", value: "healing", hint: "武器类型，决定引擎走哪套射击 / 使用逻辑" },
+            { key: "viewmodel", label: "第一人称模型", value: "models/v_models/v_medkit.mdl", hint: null },
+          ],
+        },
+      ],
+      sounds: [],
+      fireCycle: null,
+      cycleSec: null,
+      cycleKind: "other",
+      notes: ["脚本 SoundData 为空，官方音效事件表里也没有匹配到它的事件族。"],
+    },
+    {
+      key: "weapon_pain_pills",
+      name: "止痛药",
+      printName: "Pain Pills",
+      script: "scripts/weapon_pain_pills.txt",
+      category: "heal",
+      categoryLabel: "医疗与辅助",
+      tags: ["伤害 50"],
+      groups: [
+        {
+          key: "combat",
+          label: "核心数值",
+          fields: [{ key: "Damage", label: "伤害", value: "50", hint: null }],
+        },
+      ],
+      sounds: [snd("PainPills.Use", "single_shot", "使用", "fire", 0, "sound/player/items/pain_pills/pills_use_1.wav")],
+      fireCycle: null,
+      cycleSec: null,
+      cycleKind: "item",
+      notes: [],
+    },
+  ];
+}

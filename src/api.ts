@@ -107,6 +107,8 @@ import type {
   SteamSubscriptions,
   AccelStatus,
   WeaponReport,
+  ItemCatalog,
+  ItemDetail,
 } from "./types";
 
 /**
@@ -1101,6 +1103,18 @@ export const api = {
     call<void>("game_addons_open", undefined, () => mockApi.openGameAddons()),
 
   openPath: (path: string) => call<void>("path_open", { path }, () => mockApi.openPath()),
+
+  /** 工具箱「武器资源」：官方全部物品脚本目录（枪械 / 近战 / 医疗 / 投掷物 / 搬运物等） */
+  itemCatalog: () =>
+    call<ItemCatalog>("item_catalog", undefined, () => mockApi.itemCatalog()),
+
+  /** 工具箱「武器资源」：单个物品的脚本字段、关联声音与试听排程 */
+  itemDetail: (key: string) =>
+    call<ItemDetail>("item_detail", { key }, () => mockApi.itemDetail(key)),
+
+  /** 工具箱「武器资源」：试听原版音效，返回 data URL */
+  itemSound: (path: string) =>
+    call<string>("item_sound", { path }, () => mockApi.itemSound(path)),
 
   /** 工具箱「人物资源」：按人物归档的官方资源目录（模型 / 贴图 / 脚本 / 语音数量） */
   characterCatalog: () =>

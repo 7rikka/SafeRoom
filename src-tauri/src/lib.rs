@@ -59,6 +59,7 @@ mod ua;
 mod vanilla;
 mod vtf;
 mod weapons;
+mod weapon_res;
 mod verify_job;
 #[cfg(windows)]
 mod window_chrome;
@@ -595,6 +596,9 @@ pub fn run_with(initial: Option<String>) {
             commands::mods_qc,
             commands::mod_weapons,
             commands::weapon_sound,
+            commands::item_catalog,
+            commands::item_detail,
+            commands::item_sound,
             commands::vanilla_paths,
             commands::sound_cache_rebuild,
             commands::sound_cache_analyze,

@@ -218,7 +218,7 @@ export interface WeaponSound {
   /** SoundData 里的键名（如 `single_shot`）；由事件前缀补出来的换弹/切枪等为空 */
   key: string;
   label: string;
-  role: "fire" | "reload" | "deploy" | "zoom" | "other";
+  role: "fire" | "reload" | "miss" | "hit" | "deploy" | "zoom" | "other";
   /** 换弹类事件内的先后顺序（数字越小越先） */
   order: number;
   /** `mod` 事件被改过或含 MOD 替换的音效 / `vanilla` / `missing` 事件表里找不到 */
@@ -273,6 +273,69 @@ export interface WeaponReport {
   hasVanilla: boolean;
   note: string | null;
   weapons: WeaponInfo[];
+}
+
+/* ---------- 工具箱 · 武器资源 ---------- */
+
+export interface ItemCategory {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface ItemSummary {
+  /** `weapon_rifle` / `melee/crowbar` */
+  key: string;
+  /** 中文名 */
+  name: string;
+  /** 脚本里的英文名 */
+  printName: string;
+  /** 包内脚本路径 */
+  script: string;
+  category: string;
+  categoryLabel: string;
+  /** 列表里的小标签：伤害、弹匣、间隔等 */
+  tags: string[];
+}
+
+export interface ItemCatalog {
+  /** 配置的游戏目录（没读到就是 null，目录为空） */
+  gameDir: string | null;
+  total: number;
+  categories: ItemCategory[];
+  items: ItemSummary[];
+}
+
+export interface ItemField {
+  key: string;
+  label: string;
+  value: string;
+  hint: string | null;
+}
+
+export interface ItemFieldGroup {
+  key: string;
+  label: string;
+  fields: ItemField[];
+}
+
+export interface ItemDetail {
+  key: string;
+  name: string;
+  printName: string;
+  script: string;
+  category: string;
+  categoryLabel: string;
+  tags: string[];
+  groups: ItemFieldGroup[];
+  sounds: WeaponSound[];
+  /** 射击循环（单发装填的真实间隔 + 每发跟播的动作音）；近战 / 物品为 null */
+  fireCycle: WeaponFireCycle | null;
+  /** 试听间隔（秒）：枪械 = max(CycleTime, 装填 / 开火动画时长)；近战 = refire_delay */
+  cycleSec: number | null;
+  /** gun = 开火连发；melee = 连续挥击；item = 单次使用；other = 仅逐条试听 */
+  cycleKind: string;
+  notes: string[];
 }
 
 /** 列表用的精简版：几千条一起扫，不能把样例路径也带着走 */
