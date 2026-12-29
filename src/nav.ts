@@ -49,7 +49,7 @@ export const START_VIEW_OPTIONS: { key: string; label: string }[] = [
   { key: "toolbox:vanilla", label: "工具箱 · 游戏路径" },
   { key: "toolbox:characters", label: "工具箱 · 人物资源" },
   { key: "toolbox:soundcache", label: "工具箱 · 音效缓存" },
-  { key: "toolbox:weaponres", label: "工具箱 · 武器资源" },
+  { key: "toolbox:weaponres", label: "工具箱 · 物品档案" },
   { key: "toolbox:smx", label: "工具箱 · SMX 反编译" },
 ];
 

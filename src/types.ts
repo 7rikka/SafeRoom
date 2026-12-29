@@ -275,7 +275,7 @@ export interface WeaponReport {
   weapons: WeaponInfo[];
 }
 
-/* ---------- 工具箱 · 武器资源 ---------- */
+/* ---------- 工具箱 · 物品档案 ---------- */
 
 export interface ItemCategory {
   key: string;
@@ -319,11 +319,22 @@ export interface ItemFieldGroup {
   fields: ItemField[];
 }
 
+export interface ItemSourceFile {
+  /** 官方包内相对路径，如 scripts/weapon_jockey_claw.txt */
+  path: string;
+  /** 所在原版 VPK 绝对路径；散装覆盖文件为 null */
+  vpk: string | null;
+  /** VPK 内条目路径（一般等于 path；散装文件为 null） */
+  entry: string | null;
+}
+
 export interface ItemDetail {
   key: string;
   name: string;
   printName: string;
   script: string;
+  /** 实际涉及的官方原版文件：物品脚本 + 关联声音事件所在的 game_sounds*.txt */
+  sourceFiles: ItemSourceFile[];
   category: string;
   categoryLabel: string;
   tags: string[];

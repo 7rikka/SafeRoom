@@ -5,10 +5,10 @@ import Icon from "@/components/Icon.vue";
 import { useToast } from "@/composables/useToast";
 import { previewGain } from "@/composables/useMediaVolume";
 import { copyText } from "@/utils";
-import type { ItemCatalog, ItemDetail, ItemSummary, WeaponSound, SoundWave } from "@/types";
+import type { ItemCatalog, ItemDetail, ItemSourceFile, ItemSummary, WeaponSound, SoundWave } from "@/types";
 
 /**
- * 工具箱「武器资源」：浏览官方全部物品脚本（枪械 / 近战 / 医疗 / 投掷物 / 可搬运物品 / 感染者攻击）
+ * 工具箱「物品档案」：浏览官方全部物品脚本（枪械 / 近战 / 医疗 / 投掷物 / 可搬运物品 / 感染者攻击）
  * 的脚本参数与关联声音，仿照质检弹窗里的「武器」页签做试听。
  *
  * 数据都在后端 `item_catalog` / `item_detail`（读官方 VPK 与散装 scripts）；试听走
@@ -18,6 +18,9 @@ import type { ItemCatalog, ItemDetail, ItemSummary, WeaponSound, SoundWave } fro
  */
 
 const toast = useToast();
+const emit = defineEmits<{
+  (e: "open-vpk", payload: { vpk: string; entry: string }): void;
+}>();
 
 /* ---------------- 目录与选中 ---------------- */
 
@@ -128,11 +131,14 @@ watch(selectedKey, (key) => {
   void loadDetail(key);
 });
 
-async function copyScript() {
-  const script = detail.value?.script;
-  if (!script) return;
-  const ok = await copyText(script);
-  if (ok) toast.success("脚本路径已复制");
+/** 点官方原版数据文件：在 VPK 预览里打开对应包并定位条目；散装文件只能复制路径 */
+async function openSourceFile(f: ItemSourceFile) {
+  if (f.vpk && f.entry) {
+    emit("open-vpk", { vpk: f.vpk, entry: f.entry });
+    return;
+  }
+  const ok = await copyText(f.path);
+  if (ok) toast.success("散装文件路径已复制");
   else toast.error("复制失败");
 }
 
@@ -864,7 +870,7 @@ onBeforeUnmount(() => {
     <!-- 左：物品目录 -->
     <div class="card wr-card wr-side">
       <div class="wr-head">
-        <h2>武器资源</h2>
+        <h2>物品档案</h2>
         <span v-if="catalog" class="wr-total mono">{{ catalog.total }} 项</span>
       </div>
       <p class="wr-lead">
@@ -880,7 +886,7 @@ onBeforeUnmount(() => {
 
       <div v-else-if="catalog && !catalog.gameDir" class="wr-empty">
         <Icon name="info" :size="17" />
-        <p class="wr-empty-title">还没有定位到游戏目录，武器资源是空的</p>
+        <p class="wr-empty-title">还没有定位到游戏目录，物品档案是空的</p>
         <p class="wr-empty-hint">在「设置」里选好 Left 4 Dead 2 的游戏目录后重启应用，这里才能读取官方脚本。</p>
       </div>
 
@@ -974,9 +980,15 @@ onBeforeUnmount(() => {
           </div>
           <span class="wr-detail-sub">
             官方原版数据
-            <button class="wr-script mono" title="点击复制脚本路径" @click="copyScript">
-              {{ detail.script }}
-              <Icon name="copy" :size="10" />
+            <button
+              v-for="f in detail.sourceFiles"
+              :key="f.path"
+              class="wr-script mono"
+              :title="f.vpk ? `在 VPK 预览中打开 ${f.path}` : `散装文件（不在 VPK 内），点击复制路径`"
+              @click="openSourceFile(f)"
+            >
+              {{ f.path }}
+              <Icon :name="f.vpk ? 'external' : 'copy'" :size="10" />
             </button>
           </span>
         </div>
@@ -1443,6 +1455,7 @@ onBeforeUnmount(() => {
 .wr-detail-sub {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   font-size: 10.5px;
   color: var(--text-3);
@@ -1452,6 +1465,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: 5px;
   border: 1px solid var(--border);

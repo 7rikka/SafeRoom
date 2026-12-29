@@ -4347,7 +4347,7 @@ export const mockApi = {
 };
 
 
-/** 工具箱「武器资源」演示数据（浏览器预览用）：枪械 / 近战 / 医疗 / 投掷各一件 */
+/** 工具箱「物品档案」演示数据（浏览器预览用）：枪械 / 近战 / 医疗 / 投掷各一件 */
 function mockItemLibrary(): ItemDetail[] {
   const snd = (
     event: string,
@@ -4373,6 +4373,7 @@ function mockItemLibrary(): ItemDetail[] {
       name: "M16 突击步枪",
       printName: "Assault Rifle",
       script: "scripts/weapon_rifle.txt",
+      sourceFiles: [{ path: "scripts/weapon_rifle.txt", vpk: null, entry: null }],
       category: "gun",
       categoryLabel: "枪械",
       tags: ["伤害 33", "弹匣 50", "0.0875s/发"],
@@ -4411,6 +4412,7 @@ function mockItemLibrary(): ItemDetail[] {
       name: "撬棍",
       printName: "",
       script: "scripts/melee/crowbar.txt",
+      sourceFiles: [{ path: "scripts/melee/crowbar.txt", vpk: null, entry: null }],
       category: "melee",
       categoryLabel: "近战武器",
       tags: ["伤害 50", "0.8s/挥"],
@@ -4439,6 +4441,7 @@ function mockItemLibrary(): ItemDetail[] {
       name: "急救包",
       printName: "First Aid Kit",
       script: "scripts/weapon_first_aid_kit.txt",
+      sourceFiles: [{ path: "scripts/weapon_first_aid_kit.txt", vpk: null, entry: null }],
       category: "heal",
       categoryLabel: "医疗与辅助",
       tags: ["伤害 50"],
@@ -4463,6 +4466,7 @@ function mockItemLibrary(): ItemDetail[] {
       name: "止痛药",
       printName: "Pain Pills",
       script: "scripts/weapon_pain_pills.txt",
+      sourceFiles: [{ path: "scripts/weapon_pain_pills.txt", vpk: null, entry: null }],
       category: "heal",
       categoryLabel: "医疗与辅助",
       tags: ["伤害 50"],

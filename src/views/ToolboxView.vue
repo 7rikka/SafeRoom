@@ -90,7 +90,7 @@ const TABS: {
   { key: "vanilla", label: "游戏路径", icon: "layers", hint: "官方 VPK / 散装路径与相互覆盖来源" },
   { key: "characters", label: "人物资源", icon: "user", hint: "按人物查看模型、贴图、脚本与语音" },
   { key: "soundcache", label: "音效缓存", icon: "audio", hint: "按目录里的 wav / mp3 重建 sound.cache" },
-  { key: "weaponres", label: "武器资源", icon: "box", hint: "查看官方物品脚本参数、关联声音并试听" },
+  { key: "weaponres", label: "物品档案", icon: "box", hint: "查看官方物品脚本参数、关联声音并试听" },
   { key: "smx", label: "SMX 反编译", icon: "code", hint: "解析 SourceMod 插件，还原近似 .sp 源码与反汇编" },
 ];
 
@@ -5322,9 +5322,9 @@ function copyXhairAutoexec() {
       <SoundCacheTool :preset="soundCachePreset" @consumed="soundCachePreset = null" />
     </div>
 
-    <!-- ================= 武器资源 ================= -->
+    <!-- ================= 物品档案 ================= -->
     <div v-else-if="tab === 'weaponres'" class="pane pane-weaponres">
-      <WeaponResourcesTool />
+      <WeaponResourcesTool @open-vpk="openVpkEntry" />
     </div>
 
     <!-- ================= SMX 反编译 ================= -->
@@ -6311,7 +6311,7 @@ function copyXhairAutoexec() {
   min-height: 0;
 }
 
-/* 武器资源页：同「人物资源」页，整页不滚，滚动交给目录与详情 */
+/* 物品档案页：同「人物资源」页，整页不滚，滚动交给目录与详情 */
 .view.view-weaponres {
   display: flex;
   flex-direction: column;

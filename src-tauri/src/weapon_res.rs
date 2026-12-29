@@ -1,4 +1,4 @@
-//! 工具箱「武器资源」：浏览官方全部物品脚本（枪械 / 近战 / 医疗 / 投掷物 / 可搬运物品 / 感染者攻击）
+//! 工具箱「物品档案」：浏览官方全部物品脚本（枪械 / 近战 / 医疗 / 投掷物 / 可搬运物品 / 感染者攻击）
 //! 的脚本参数与关联声音，并提供试听。
 //!
 //! 与质检弹窗「武器」页签的区别：那边看的是一个 MOD 相对原版改了什么；这里只看官方原版，
@@ -6,7 +6,7 @@
 //! 关联音效事件（事件表覆盖全部 `scripts/game_sounds*.txt`，不只武器那三份）与试听排程
 //! （射速 / 挥击间隔 / 单发装填动作音，复用 `weapons` 的模型动画事件解析）摊开给人看。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -81,11 +81,24 @@ pub struct ItemFieldGroup {
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct ItemSourceFile {
+    /// 官方包内相对路径，如 scripts/weapon_jockey_claw.txt
+    pub path: String,
+    /// 所在原版 VPK 绝对路径；散装覆盖文件为 None
+    pub vpk: Option<String>,
+    /// VPK 内条目路径（一般等于 path；散装文件为 None）
+    pub entry: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ItemDetail {
     pub key: String,
     pub name: String,
     pub print_name: String,
     pub script: String,
+    /// 实际涉及的官方原版文件：物品脚本 + 关联声音事件所在的 game_sounds*.txt
+    pub source_files: Vec<ItemSourceFile>,
     pub category: String,
     pub category_label: String,
     pub tags: Vec<String>,
@@ -111,6 +124,10 @@ struct Lib {
     items: Vec<LibItem>,
     /// 全部官方音效脚本合并后的生效事件表（事件小写名 → 事件）
     events: HashMap<String, SoundEvent>,
+    /// 事件小写名 → 定义它的 game_sounds*.txt 路径
+    event_file: HashMap<String, String>,
+    /// 官方脚本路径 → 所在原版 VPK 绝对路径（散装覆盖文件为 None）
+    file_source: HashMap<String, Option<String>>,
     /// 事件里出现过的全部 wave 路径
     waves: HashSet<String>,
 }
@@ -280,6 +297,22 @@ fn clean_print_name(ws: &WeaponScript) -> String {
     raw
 }
 
+/// 感染者攻击脚本的 printname 都是 "Claws"，列表与详情里改显示特感原始英文名
+/// （weapon_jockey_claw → Jockey、weapon_tank_claw → Tank）。
+fn claw_en_name(key: &str) -> String {
+    let Some(rest) = key
+        .strip_prefix("weapon_")
+        .and_then(|s| s.strip_suffix("_claw"))
+    else {
+        return String::new();
+    };
+    let mut chars = rest.chars();
+    match chars.next() {
+        Some(c) => c.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 fn category_of(ws: &WeaponScript, path: &str) -> &'static str {
     if path.starts_with("scripts/melee/") {
         return "melee";
@@ -376,6 +409,7 @@ fn item_key_of(path: &str) -> Option<String> {
 fn apply_sound_text(
     events: &mut HashMap<String, SoundEvent>,
     file_events: &mut HashMap<String, Vec<String>>,
+    event_file: &mut HashMap<String, String>,
     fname: &str,
     text: &str,
 ) {
@@ -386,13 +420,15 @@ fn apply_sound_text(
     if let Some(old) = file_events.get(fname) {
         for name in old {
             events.remove(name);
+            event_file.remove(name);
         }
     }
     let mut names = Vec::with_capacity(parsed.len());
     for ev in parsed {
         let key = ev.name.to_ascii_lowercase();
         names.push(key.clone());
-        events.insert(key, ev);
+        events.insert(key.clone(), ev);
+        event_file.insert(key, fname.to_string());
     }
     file_events.insert(fname.to_string(), names);
 }
@@ -408,9 +444,12 @@ fn loose_bases(root: &Path, root_name: &str) -> Vec<PathBuf> {
 
 fn collect_vpk(
     vpk: &VpkArchive,
+    vpk_path: &Path,
     items: &mut HashMap<String, WeaponScript>,
     events: &mut HashMap<String, SoundEvent>,
     file_events: &mut HashMap<String, Vec<String>>,
+    event_file: &mut HashMap<String, String>,
+    file_source: &mut HashMap<String, Option<String>>,
 ) {
     for e in &vpk.entries {
         let p = crate::qc::normalize(&e.path);
@@ -429,11 +468,13 @@ fn collect_vpk(
                 if is_item_script(&p, &ws.stem) {
                     if let Some(key) = item_key_of(&p) {
                         items.insert(key, ws);
+                        file_source.insert(p.clone(), Some(vpk_path.to_string_lossy().to_string()));
                     }
                 }
             }
         } else {
-            apply_sound_text(events, file_events, &p, &text);
+            apply_sound_text(events, file_events, event_file, &p, &text);
+            file_source.insert(p.clone(), Some(vpk_path.to_string_lossy().to_string()));
         }
     }
 }
@@ -444,6 +485,8 @@ fn collect_loose_dir(
     items: &mut HashMap<String, WeaponScript>,
     events: &mut HashMap<String, SoundEvent>,
     file_events: &mut HashMap<String, Vec<String>>,
+    event_file: &mut HashMap<String, String>,
+    file_source: &mut HashMap<String, Option<String>>,
 ) {
     let Ok(read) = std::fs::read_dir(dir) else { return };
     for ent in read.flatten() {
@@ -468,11 +511,14 @@ fn collect_loose_dir(
                 if is_item_script(&p, &ws.stem) {
                     if let Some(key) = item_key_of(&p) {
                         items.insert(key, ws);
+                        // 散装文件优先级高于 VPK，来源标成 None（不在 VPK 内）
+                        file_source.insert(p.clone(), None);
                     }
                 }
             }
         } else {
-            apply_sound_text(events, file_events, &p, &text);
+            apply_sound_text(events, file_events, event_file, &p, &text);
+            file_source.insert(p.clone(), None);
         }
     }
 }
@@ -488,16 +534,42 @@ fn load_lib() -> Lib {
     let mut items: HashMap<String, WeaponScript> = HashMap::new();
     let mut events: HashMap<String, SoundEvent> = HashMap::new();
     let mut file_events: HashMap<String, Vec<String>> = HashMap::new();
+    let mut event_file: HashMap<String, String> = HashMap::new();
+    let mut file_source: HashMap<String, Option<String>> = HashMap::new();
 
     for name in vanilla::PAKS {
         let pak = root.join(name).join("pak01_dir.vpk");
         if let Ok(vpk) = VpkArchive::open(&pak) {
-            collect_vpk(&vpk, &mut items, &mut events, &mut file_events);
+            collect_vpk(
+                &vpk,
+                &pak,
+                &mut items,
+                &mut events,
+                &mut file_events,
+                &mut event_file,
+                &mut file_source,
+            );
         }
         for base in loose_bases(&root, name) {
             let scripts = base.join("scripts");
-            collect_loose_dir(&scripts, "scripts/", &mut items, &mut events, &mut file_events);
-            collect_loose_dir(&scripts.join("melee"), "scripts/melee/", &mut items, &mut events, &mut file_events);
+            collect_loose_dir(
+                &scripts,
+                "scripts/",
+                &mut items,
+                &mut events,
+                &mut file_events,
+                &mut event_file,
+                &mut file_source,
+            );
+            collect_loose_dir(
+                &scripts.join("melee"),
+                "scripts/melee/",
+                &mut items,
+                &mut events,
+                &mut file_events,
+                &mut event_file,
+                &mut file_source,
+            );
         }
     }
 
@@ -506,7 +578,11 @@ fn load_lib() -> Lib {
         .map(|(key, ws)| {
             let category = category_of(&ws, &ws.path);
             let name = display_name(&key, &ws);
-            let print_name = clean_print_name(&ws);
+            let print_name = if category == "claw" {
+                claw_en_name(&key)
+            } else {
+                clean_print_name(&ws)
+            };
             let tags = summary_tags(&ws, category);
             LibItem {
                 ws,
@@ -528,6 +604,8 @@ fn load_lib() -> Lib {
 
     out.items = list;
     out.events = events;
+    out.event_file = event_file;
+    out.file_source = file_source;
     out.waves = out
         .events
         .values()
@@ -1236,6 +1314,31 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
 
     let (cycle_sec, cycle_kind) = cycle_info(item, &fire_cycle, &sounds);
 
+    // 官方原版数据不止一份物品脚本：关联声音事件实际定义在哪些 game_sounds*.txt 也要列出，
+    // 并附上所在 VPK，供前端点开直接定位到对应条目。
+    let mut source_paths: BTreeSet<String> = BTreeSet::new();
+    source_paths.insert(item.ws.path.clone());
+    for s in &sounds {
+        if let Some(f) = l.event_file.get(&s.event.to_ascii_lowercase()) {
+            source_paths.insert(f.clone());
+        }
+    }
+    if let Some(fc) = &fire_cycle {
+        for a in &fc.actions {
+            if let Some(f) = l.event_file.get(&a.event.to_ascii_lowercase()) {
+                source_paths.insert(f.clone());
+            }
+        }
+    }
+    let source_files: Vec<ItemSourceFile> = source_paths
+        .into_iter()
+        .map(|path| {
+            let vpk = l.file_source.get(&path).cloned().flatten();
+            let entry = vpk.as_ref().map(|_| path.clone());
+            ItemSourceFile { path, vpk, entry }
+        })
+        .collect();
+
     let mut notes: Vec<String> = Vec::new();
     match item.category {
         "melee" => {
@@ -1251,7 +1354,7 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
         "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用、取出等音效来自 SoundData 或响应规则同名事件族。".to_string()),
         "throw" => notes.push("投掷物 / 爆炸物：脚本 clip_size 为 -1，单次使用；投掷、爆炸、计时滴答等音效来自响应规则同名事件族。".to_string()),
         "prop" => notes.push("可搬运物品：多数没有独立音效脚本，摔落 / 撞击声由物理材质与通用事件决定。".to_string()),
-        "claw" => notes.push("感染者攻击脚本（非玩家武器）：SoundData 里的 Player.StopItem / Default.Reload 只是指向 null.wav 的共享占位事件；实际挥空与命中爪击声由引擎直接播放 PlayerZombie.AttackMiss / AttackHit（坦克为重拳 HulkZombie.Punch），下方已补出对应官方事件与角色攻击音供试听。".to_string()),
+        "claw" => notes.push("感染者攻击脚本（非玩家武器）：SoundData 里的 Player.StopItem / Default.Reload 只是指向 null.wav 的共享占位事件；实际挥空与命中爪击声由引擎直接播放 PlayerZombie.AttackMiss / AttackHit（坦克为重拳 HulkZombie.Punch），下方已补出对应官方事件与角色攻击音供试听。真实音效事件定义在上方列出的 game_sounds*.txt 中，而不在物品脚本里。".to_string()),
         _ => {}
     }
     if item.key == "weapon_pipe_bomb" {
@@ -1287,6 +1390,7 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
         name: item.name.clone(),
         print_name: item.print_name.clone(),
         script: item.ws.path.clone(),
+        source_files,
         category: item.category.to_string(),
         category_label: category_label(item.category).to_string(),
         tags: item.tags.clone(),
@@ -1370,5 +1474,13 @@ MeleeWeaponData
         let ws = weapons::parse_weapon_script("scripts/melee/crowbar.txt", text).unwrap();
         let prefixes = extra_family_prefixes(&ws);
         assert!(prefixes.contains(&"crowbar".to_string()));
+    }
+
+    #[test]
+    fn claw_original_names() {
+        assert_eq!(claw_en_name("weapon_jockey_claw"), "Jockey");
+        assert_eq!(claw_en_name("weapon_tank_claw"), "Tank");
+        assert_eq!(claw_en_name("weapon_smoker_claw"), "Smoker");
+        assert_eq!(claw_en_name("weapon_rifle"), "");
     }
 }

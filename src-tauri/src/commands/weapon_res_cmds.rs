@@ -1,4 +1,4 @@
-//! 工具箱「武器资源」：浏览官方物品脚本参数、关联声音与试听。
+//! 工具箱「物品档案」：浏览官方物品脚本参数、关联声音与试听。
 
 use super::prelude::*;
 
@@ -7,7 +7,7 @@ use super::prelude::*;
 pub async fn item_catalog() -> AppResult<crate::weapon_res::ItemCatalog> {
     tauri::async_runtime::spawn_blocking(crate::weapon_res::catalog)
         .await
-        .map_err(|e| AppError::other(format!("武器资源目录任务异常: {e}")))
+        .map_err(|e| AppError::other(format!("物品档案目录任务异常: {e}")))
 }
 
 /// 单个物品的完整脚本字段、关联声音与试听排程。
@@ -15,7 +15,7 @@ pub async fn item_catalog() -> AppResult<crate::weapon_res::ItemCatalog> {
 pub async fn item_detail(key: String) -> AppResult<crate::weapon_res::ItemDetail> {
     tauri::async_runtime::spawn_blocking(move || crate::weapon_res::detail(&key))
         .await
-        .map_err(|e| AppError::other(format!("武器资源详情任务异常: {e}")))?
+        .map_err(|e| AppError::other(format!("物品档案详情任务异常: {e}")))?
 }
 
 /// 试听某个原版音效，返回 `data:audio/...;base64,...`。

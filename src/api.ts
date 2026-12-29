@@ -1104,15 +1104,15 @@ export const api = {
 
   openPath: (path: string) => call<void>("path_open", { path }, () => mockApi.openPath()),
 
-  /** 工具箱「武器资源」：官方全部物品脚本目录（枪械 / 近战 / 医疗 / 投掷物 / 搬运物等） */
+  /** 工具箱「物品档案」：官方全部物品脚本目录（枪械 / 近战 / 医疗 / 投掷物 / 搬运物等） */
   itemCatalog: () =>
     call<ItemCatalog>("item_catalog", undefined, () => mockApi.itemCatalog()),
 
-  /** 工具箱「武器资源」：单个物品的脚本字段、关联声音与试听排程 */
+  /** 工具箱「物品档案」：单个物品的脚本字段、关联声音与试听排程 */
   itemDetail: (key: string) =>
     call<ItemDetail>("item_detail", { key }, () => mockApi.itemDetail(key)),
 
-  /** 工具箱「武器资源」：试听原版音效，返回 data URL */
+  /** 工具箱「物品档案」：试听原版音效，返回 data URL */
   itemSound: (path: string) =>
     call<string>("item_sound", { path }, () => mockApi.itemSound(path)),
 
