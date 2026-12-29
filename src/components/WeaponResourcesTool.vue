@@ -261,6 +261,10 @@ const clawPlayButtons = computed<Array<{ label: string; sound: WeaponSound }>>((
     return sound ? [{ label, sound }] : [];
   });
 });
+/** 电锯：没有单次开火 / 挥击事件，改用「启动 → 怠速 → 全速锯切 → 熄火」预设流程 */
+const isChainsaw = computed(
+  () => detail.value?.key === "weapon_chainsaw" || detail.value?.key === "melee/chainsaw",
+);
 const autoReload = computed(() => !!detail.value?.fireCycle?.autoReload);
 
 /** 主试听按钮要播的声音：枪械 = 开火声，近战 = 挥空声，物品 = 使用声（开火角色） */
@@ -274,7 +278,13 @@ const primarySound = computed<WeaponSound | null>(() => {
 const hasAnyAction = computed(() => {
   if (!detail.value) return false;
   if (isClaw.value) return clawPlayButtons.value.length > 0;
-  return !!(primarySound.value || reloadSounds.value.length || deploySounds.value.length || zoomSounds.value.length);
+  return !!(
+    isChainsaw.value ||
+    primarySound.value ||
+    reloadSounds.value.length ||
+    deploySounds.value.length ||
+    zoomSounds.value.length
+  );
 });
 
 /** 字段里取数字（clip_size / refire_delay 等） */
@@ -771,6 +781,45 @@ async function playClawOne(sound: WeaponSound, label: string) {
   }
 }
 
+/** 电锯预设流程：启动 → 怠速（掐断循环）→ 全速锯切（掐断循环）+ 锯切血肉 → 熄火 */
+async function playChainsawPreset() {
+  const d = detail.value;
+  if (!d) return;
+  const find = (name: string) =>
+    d.sounds.find((s) => s.event.toLowerCase() === name.toLowerCase() && playable(s)) ?? null;
+  const start = find("Chainsaw.Start");
+  const idle = find("Chainsaw.Idle");
+  const full = find("Chainsaw.FullThrottle");
+  const gore = find("Chainsaw.Gore");
+  const stop = find("Chainsaw.Stop") ?? find("Chainsaw.Die");
+  const steps: Array<{ sound: WeaponSound; at: number; cutAt: number | null }> = [];
+  if (start) steps.push({ sound: start, at: 0, cutAt: null });
+  if (idle) steps.push({ sound: idle, at: 2.0, cutAt: 4.5 });
+  if (full) steps.push({ sound: full, at: 4.5, cutAt: 8.0 });
+  if (gore) {
+    steps.push({ sound: gore, at: 5.0, cutAt: null });
+    steps.push({ sound: gore, at: 6.6, cutAt: null });
+  }
+  if (stop) steps.push({ sound: stop, at: 8.0, cutAt: null });
+  if (!steps.length) return;
+  const token = beginPlayback("启动 → 怠速 → 全速锯切 → 熄火");
+  try {
+    const ctx = getCtx();
+    if (!ctx) return;
+    const decoded = await decodeSteps(steps, token);
+    if (token !== runToken) return;
+    if (!decoded.length) {
+      playHint.value = "没读到可播放的音频文件。";
+      return;
+    }
+    await scheduleDecoded(ctx, decoded, token);
+  } catch (e) {
+    if (token === runToken) playHint.value = `试听失败：${toMessage(e)}`;
+  } finally {
+    finishPlayback(token);
+  }
+}
+
 /** 顺序播放一串声音：每条放完（有声部分）再放下一条，中间留 30ms 间隔 */
 async function decodeSequence(sounds: WeaponSound[], token: number): Promise<DecodedStep[]> {
   const out: DecodedStep[] = [];
@@ -1050,6 +1099,15 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="wr-au-actions">
+                <button
+                  v-if="isChainsaw"
+                  class="btn btn-sm btn-primary"
+                  :disabled="playing"
+                  title="按游戏实际流程顺序播放：启动 → 怠速 → 全速锯切 → 锯切血肉 → 熄火"
+                  @click="playChainsawPreset"
+                >
+                  预设播放
+                </button>
                 <button
                   v-if="primarySound"
                   class="btn btn-sm btn-primary"

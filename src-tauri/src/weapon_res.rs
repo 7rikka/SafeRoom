@@ -1122,6 +1122,49 @@ fn add_claw_sounds(
     }
 }
 
+/// 急救包 / 弹药包 / 弹药升级包的脚本 SoundData 为空，也没有同名事件族；
+/// 游戏里由引擎直接播放 Player.BandagingWounds / Player.AmmoPackUse / Player.AwardUpgrade。
+/// 补出这些真实官方事件，既能试听，也能在「官方原版数据」里带出定义文件。
+fn add_heal_sounds(
+    item: &LibItem,
+    events: &HashMap<String, SoundEvent>,
+    waves: &HashSet<String>,
+    sounds: &mut Vec<WeaponSound>,
+) {
+    const ITEM_EVENTS: &[(&str, &str, &str)] = &[
+        ("weapon_first_aid_kit", "Player.BandagingWounds", "包扎伤口"),
+        ("weapon_ammo_pack", "Player.AmmoPackUse", "补充弹药"),
+        ("weapon_upgradepack_incendiary", "Player.AwardUpgrade", "弹药升级提示音"),
+        ("weapon_upgradepack_explosive", "Player.AwardUpgrade", "弹药升级提示音"),
+    ];
+    let Some((_, name, label)) = ITEM_EVENTS.iter().find(|(k, _, _)| *k == item.key) else {
+        return;
+    };
+    let low = name.to_ascii_lowercase();
+    if sounds.iter().any(|s| s.event.to_ascii_lowercase() == low) {
+        return;
+    }
+    let Some(ev) = events.get(&low) else { return };
+    let ws_list: Vec<weapons::SoundWave> = ev
+        .waves
+        .iter()
+        .map(|p| weapons::SoundWave {
+            path: p.clone(),
+            source: if waves.contains(p) { "vanilla" } else { "missing" }.to_string(),
+        })
+        .collect();
+    sounds.push(WeaponSound {
+        event: ev.name.clone(),
+        key: String::new(),
+        label: label.to_string(),
+        role: "use".to_string(),
+        order: 0,
+        source: "vanilla".to_string(),
+        missing: false,
+        waves: ws_list,
+    });
+}
+
 /// 与 weapons.rs 的 classify 同一张表，但只用于额外补齐的事件（按后缀认角色 / 标签）。
 fn classify_extra(suffix: &str) -> (&'static str, u8, &'static str) {
     match suffix {
@@ -1260,6 +1303,9 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
         add_claw_sounds(item, &l.events, &l.waves, &mut sounds);
     } else {
         add_extra_family(&mut sounds, &item.ws, &l.events, &l.waves);
+        if item.category == "heal" {
+            add_heal_sounds(item, &l.events, &l.waves, &mut sounds);
+        }
     }
     // 肾上腺素借用 PainPills.Use 作为使用音，但 PainPills.Deploy 是药瓶的切枪声，不属于肾上腺素
     if item.key == "weapon_adrenaline" {
@@ -1351,7 +1397,15 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
                 notes.push("「掉落碰撞」类事件来自 surfaceproperties 的 impacthard：是武器模型掉落或撞到场景时的物理撞击声，不是挥击 / 攻击音效。".to_string());
             }
         }
-        "heal" => notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用、取出等音效来自 SoundData 或响应规则同名事件族。".to_string()),
+        "heal" => {
+            notes.push("医疗 / 辅助物品：脚本 clip_size 为 -1，不使用弹匣，也不按 CycleTime 连发；使用、取出等音效来自 SoundData 或响应规则同名事件族。".to_string());
+            match item.key.as_str() {
+                "weapon_first_aid_kit" => notes.push("急救包的 SoundData 与 FirstAidKit 事件族均为空；游戏里包扎音效由引擎直接播放 Player.BandagingWounds（上方已列出其定义文件），生还者使用急救包的台词语音另收录在「人物资源」里。".to_string()),
+                "weapon_ammo_pack" => notes.push("弹药包的 SoundData 为空，游戏里由引擎直接播放 Player.AmmoPackUse。".to_string()),
+                "weapon_upgradepack_incendiary" | "weapon_upgradepack_explosive" => notes.push("弹药升级包的 SoundData 为空，游戏里由引擎直接播放 Player.AwardUpgrade（获得弹药升级的提示音）。".to_string()),
+                _ => {}
+            }
+        }
         "throw" => notes.push("投掷物 / 爆炸物：脚本 clip_size 为 -1，单次使用；投掷、爆炸、计时滴答等音效来自响应规则同名事件族。".to_string()),
         "prop" => notes.push("可搬运物品：多数没有独立音效脚本，摔落 / 撞击声由物理材质与通用事件决定。".to_string()),
         "claw" => notes.push("感染者攻击脚本（非玩家武器）：SoundData 里的 Player.StopItem / Default.Reload 只是指向 null.wav 的共享占位事件；实际挥空与命中爪击声由引擎直接播放 PlayerZombie.AttackMiss / AttackHit（坦克为重拳 HulkZombie.Punch），下方已补出对应官方事件与角色攻击音供试听。真实音效事件定义在上方列出的 game_sounds*.txt 中，而不在物品脚本里。".to_string()),
