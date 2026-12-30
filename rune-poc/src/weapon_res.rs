@@ -1463,7 +1463,13 @@ pub fn detail(key: &str) -> AppResult<ItemDetail> {
 /* ------------------------------------------------------------------ */
 
 /// 读取官方原版音效文件，返回 `data:audio/...;base64,...`。
+#[allow(dead_code)]
 pub fn sound_url(path: &str) -> AppResult<String> {
+    Ok(weapons::data_url(&sound_bytes(path)?))
+}
+
+/// 读取官方原版音效的原始字节。
+pub fn sound_bytes(path: &str) -> AppResult<Vec<u8>> {
     let want = crate::qc::normalize(path.trim());
     if !want.starts_with("sound/")
         || want.contains("..")
@@ -1472,7 +1478,7 @@ pub fn sound_url(path: &str) -> AppResult<String> {
         return Err(AppError::InvalidPath(path.to_string()));
     }
     if let Some(bytes) = weapons::read_official_wav(&want) {
-        return Ok(weapons::data_url(&bytes));
+        return Ok(bytes);
     }
     Err(AppError::other(format!("找不到原版音效 {want}（游戏目录里没有这个文件）")))
 }

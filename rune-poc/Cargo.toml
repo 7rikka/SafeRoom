@@ -22,8 +22,12 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6
     "gif",
     "webp",
     "bmp",
-    # 音效试听（质检武器页 / 物品档案）：AudioClip 解码 WAV + WASAPI 输出
+    # 音效试听（质检武器页 / 物品档案）：AudioClip 解码 WAV / mp3 / ogg + WASAPI 输出
+    # 注意：只开 media 时 Windows 上音频输出是 unsupported 桩（AudioClipPlayer::open 报 Unsupported），
+    # 必须同时开 windows-media 才有 WASAPI；audio-decode 提供压缩音频解码（与 Web Audio 等价）。
     "media",
+    "windows-media",
+    "audio-decode",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = false, features = ["shell-layout"] }
 serde = { version = "1", features = ["derive"] }

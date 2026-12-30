@@ -25,6 +25,7 @@ mod kv;
 mod qc;
 mod weapons;
 mod weapon_res;
+mod playback;
 mod archive;
 mod app_update;
 mod audition;
@@ -419,6 +420,12 @@ struct App {
     qc_diff: Option<views::qc_weapon::DiffView>,
     /// 音效试听（质检武器页 / 物品档案共用一条播放通道）
     audition: audition::Audition,
+    /// 质检武器页试听：手动挑的开火声事件 + 枪数输入
+    qc_fire_pick: String,
+    qc_shots: rune::TextEdit,
+    /// 物品档案试听：手动挑的主声音事件 + 枪数 / 次数输入
+    wr_fire_pick: String,
+    wr_shots: rune::TextEdit,
     /// 工具箱「物品档案」：目录 / 详情 / 分类 / 搜索 / 选中项
     wr_catalog: Option<weapon_res::ItemCatalog>,
     wr_detail: Option<weapon_res::ItemDetail>,
@@ -7520,6 +7527,10 @@ fn init() -> App {
         qc_weapon_sel: 0,
         qc_diff: None,
         audition: audition::Audition::new(),
+        qc_fire_pick: String::new(),
+        qc_shots: rune::TextEdit::new("5"),
+        wr_fire_pick: String::new(),
+        wr_shots: rune::TextEdit::new("5"),
         wr_catalog: None,
         wr_detail: None,
         wr_sel: String::new(),
@@ -8176,6 +8187,10 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
+    // 脚本比对：搜索框内容变了就重算命中高亮 / 计数
+    if let Some(v) = s.qc_diff.as_mut() {
+        v.sync_search();
+    }
     // 音效试听：刷新进度 / 播完自动归位
     if !s.audition.key.is_empty() {
         s.audition.tick();

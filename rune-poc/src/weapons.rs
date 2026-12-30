@@ -1668,7 +1668,13 @@ pub fn report(mods_dir: &Path, file_name: &str) -> AppResult<WeaponReport> {
 /* ------------------------------------------------------------------ */
 
 /// 按需读取某个音效的音频数据（data URL）。MOD 里同名文件优先，否则取原版的。
+#[allow(dead_code)]
 pub fn sound_data_url(mods_dir: &Path, file_name: &str, path: &str) -> AppResult<String> {
+    Ok(data_url(&sound_bytes(mods_dir, file_name, path)?))
+}
+
+/// 按需读取某个音效的原始音频字节：MOD 里同名文件优先，否则取原版的。
+pub fn sound_bytes(mods_dir: &Path, file_name: &str, path: &str) -> AppResult<Vec<u8>> {
     let want = crate::qc::normalize(path.trim());
     if !want.starts_with("sound/")
         || want.contains("..")
@@ -1685,15 +1691,14 @@ pub fn sound_data_url(mods_dir: &Path, file_name: &str, path: &str) -> AppResult
                 .iter()
                 .find(|e| crate::qc::normalize(&e.path) == want)
             {
-                let bytes = vpk.read_entry_max(e, MAX_WAV)?;
-                return Ok(data_url(&bytes));
+                return vpk.read_entry_max(e, MAX_WAV).map_err(AppError::from);
             }
         }
     }
 
     // 官方：优先按原版索引的生效来源读（散装 > pak，update 优先）
     if let Some(bytes) = read_official_wav(&want) {
-        return Ok(data_url(&bytes));
+        return Ok(bytes);
     }
     Err(AppError::other(format!(
         "找不到音效 {want}（MOD 和原版包里都没有）"
@@ -1748,6 +1753,7 @@ pub(crate) fn read_official_bytes(want: &str, cap: usize) -> Option<Vec<u8>> {
     None
 }
 
+#[allow(dead_code)]
 pub(crate) fn data_url(bytes: &[u8]) -> String {
     use base64::Engine;
     let mime = if bytes.len() >= 4 && bytes.starts_with(b"OggS") {

@@ -1,19 +1,26 @@
 //! 工具箱「物品档案」页（对齐主线 `WeaponResourcesTool.vue` 与 `weapon_res.rs`）。
 //!
 //! 浏览官方全部物品脚本（枪械 / 近战 / 医疗 / 投掷物 / 可搬运物品 / 感染者攻击）的
-//! 脚本参数与关联声音，并逐条试听。数据来自 `crate::weapon_res::catalog / detail / sound_url`
-//! （与主线后端同一份实现）。
+//! 脚本参数与关联声音，并试听。数据来自 `crate::weapon_res::catalog / detail / sound_bytes`
+//! （与主线后端同一份实现）；试听排程在 [`crate::playback`]。
 //!
-//! Rune 版是精简版：左侧目录（分类 + 搜索 + 分组列表）+ 右侧详情（关联声音逐条试听 +
-//! 脚本参数分组）。主线那套 Web Audio 连发 / 换弹 / 预设播放排程没有移植，只逐条播 wave。
+//! 试听台对齐主线：
+//! - 主声音 chips（多个开火事件时手动挑一个）+ 枪数 / 次数输入与预设 + 射速 / 挥击间隔文字；
+//! - 开火 N 发（枪械按实际射击循环连发并跟播拉栓 / 装填动作声）、连挥 N 次、使用（单次）；
+//! - 开火 + 换弹、换弹 / 上膛、切枪 / 拔出 / 取出、开镜；
+//! - 感染者爪击：挥空 / 命中（坦克为重拳 / 击倒重击）分开试听；
+//! - 电锯预设播放：启动 → 怠速 → 全速锯切 → 锯切血肉 → 熄火；
+//! - 电击器：充电 + 电击除颤；医疗 / 投掷物使用音按主声音试听；
+//! - 关联声音按角色分组，每条 wave 可逐条试听（再点暂停 / 续播）。
 
 use rune::{El, TextStyle, Tx, col, icon, row, text};
 use rune_kit::Kit;
 
-use crate::audition::Audition;
 use crate::icons::{COPY, PAUSE, PLAY};
+use crate::playback;
 use crate::theme::tok;
 use crate::weapon_res;
+use crate::weapons::WeaponSound;
 use crate::App;
 
 /// 载入（或重试）物品目录；默认选中 M16（`weapon_rifle`），没有就第一项
@@ -56,31 +63,9 @@ pub fn load_detail(s: &mut App) {
             s.wr_err = e.to_string();
         }
     }
-}
-
-/// 试听一条物品音效（`id` 唯一键，`path` 是包内音效路径）
-pub fn play_item_sound(s: &mut App, id: &str, label: &str, path: &str) {
-    if s.audition.key == id {
-        let _ = s.audition.toggle(id, label, &[]);
-        return;
-    }
-    let url = match weapon_res::sound_url(path) {
-        Ok(u) => u,
-        Err(e) => {
-            s.toast_err(e.to_string());
-            return;
-        }
-    };
-    let bytes = match Audition::decode_data_url(&url) {
-        Ok(b) => b,
-        Err(e) => {
-            s.toast_err(e);
-            return;
-        }
-    };
-    if let Err(e) = s.audition.toggle(id, label, &bytes) {
-        s.toast_err(e);
-    }
+    // 换物品：主声音选择重新来，试听停掉
+    s.wr_fire_pick.clear();
+    s.audition.stop();
 }
 
 fn tag_chip(label: &str, mono: bool) -> El {
@@ -288,6 +273,7 @@ fn left_card(s: &App, k: &Kit) -> El {
             .label(format!("{} · {}", it.name, it.script))
             .on_press(move |s: &mut App, _tx: &mut Tx| {
                 s.wr_sel = key.clone();
+                s.wr_fire_pick.clear();
                 s.audition.stop();
                 load_detail(s);
             })
@@ -334,7 +320,7 @@ fn left_card(s: &App, k: &Kit) -> El {
     )
 }
 
-fn sound_block(s: &App, snd: &crate::weapons::WeaponSound) -> El {
+fn sound_block(s: &App, snd: &WeaponSound) -> El {
     let mut head = row().gap(6.0).center_y().flex_wrap().child(
         text(snd.label.clone())
             .font(TextStyle::new(11.5, 550.0))
@@ -366,7 +352,7 @@ fn sound_block(s: &App, snd: &crate::weapons::WeaponSound) -> El {
         let id = format!("item:{}", w.path);
         let playing = s.audition.is_playing(&id);
         let missing = w.source == "missing";
-        let name = w.path.rsplit('/').next().unwrap_or(&w.path).to_owned();
+        let name = playback::wave_name(&w.path).to_owned();
         let label = snd.label.clone();
         let path = w.path.clone();
         let id2 = id.clone();
@@ -382,7 +368,7 @@ fn sound_block(s: &App, snd: &crate::weapons::WeaponSound) -> El {
             .label(if missing { format!("缺失：{}", w.path) } else { format!("试听 {}", w.path) })
             .on_press(move |s: &mut App, _tx: &mut Tx| {
                 if !missing {
-                    play_item_sound(s, &id2, &label, &path);
+                    playback::toggle_item_wave(s, &id2, &label, &path);
                 }
             })
             .child(icon(if playing { &PAUSE } else { &PLAY }, 9.0).color(if missing {
@@ -408,6 +394,244 @@ fn sound_block(s: &App, snd: &crate::weapons::WeaponSound) -> El {
         .fill(tok::fill_soft())
         .child(head)
         .child(waves)
+}
+
+/* ------------------------------------------------------------------ */
+/* 试听台                                                              */
+/* ------------------------------------------------------------------ */
+
+/// 试听区：主声音选择 + 枪数 / 次数 + 整体试听动作按钮 + 进度条 / 音量
+fn audition_section(s: &App, d: &weapon_res::ItemDetail, k: &Kit) -> El {
+    let cat = d.category.as_str();
+    let is_gun = d.cycle_kind == "gun";
+    let is_melee = d.cycle_kind == "melee";
+    let is_claw = cat == "claw";
+    let is_chainsaw = playback::item_is_chainsaw(d);
+    let auto_reload = d.fire_cycle.as_ref().map(|c| c.auto_reload).unwrap_or(false);
+    let fire_opts = playback::item_fire_options(d);
+    let primary = playback::item_primary_sound(d, &s.wr_fire_pick);
+    let primary_idx = primary.and_then(|ps| d.sounds.iter().position(|x| x.event == ps.event));
+    let reload = playback::item_role_sounds(d, "reload");
+    let deploy = playback::item_role_sounds(d, "deploy");
+    let zoom = playback::item_role_sounds(d, "zoom");
+    let use_start = playback::item_use_start(d);
+    let claw_btns = playback::item_claw_buttons(d);
+    let rate = playback::item_rate_text(d);
+    let count = playback::parse_shots(&s.wr_shots);
+
+    let mut sec = col().w_full().gap(8.0);
+    sec = sec.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text("试听".to_owned())
+                    .font(TextStyle::new(12.5, 650.0))
+                    .color(tok::text()),
+            )
+            .children(if rate.is_empty() {
+                Vec::new()
+            } else {
+                vec![text(rate)
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tok::text3())]
+            }),
+    );
+
+    if d.sounds.is_empty() {
+        sec = sec.child(
+            text("这个物品没有可试听的关联声音（脚本 SoundData 为空，事件表里也没有它的事件族）。".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(tok::text3())
+                .wrap(),
+        );
+        return col()
+            .w_full()
+            .gap(8.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(tok::fill_soft())
+            .border(1.0, tok::border())
+            .child(sec);
+    }
+
+    // 主声音候选（有多个可播开火事件时手动挑一个）
+    if fire_opts.len() > 1 {
+        let cur_event = playback::item_fire_sound(d, &s.wr_fire_pick)
+            .map(|e| e.event.clone())
+            .unwrap_or_default();
+        let mut chips = row().gap(5.0).center_y().flex_wrap();
+        for f in &fire_opts {
+            let on = f.event == cur_event;
+            let label = f.label.clone();
+            let ev = f.event.clone();
+            let tip = format!("用 {} 作为主试听声音", f.event);
+            chips = chips
+                .child(crate::views::qc_weapon::pill(label, on, tip))
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.wr_fire_pick = ev.clone());
+        }
+        sec = sec.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .items_start()
+                .child(
+                    text("主声音".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tok::text3()),
+                )
+                .child(chips),
+        );
+    }
+
+    // 枪数 / 次数 + 预设
+    if is_gun || is_melee {
+        let mut presets = row().gap(5.0).center_y().flex_wrap();
+        for (n, label) in playback::item_shot_presets(d) {
+            let on = count == n;
+            presets = presets
+                .child(crate::views::qc_weapon::pill(
+                    label,
+                    on,
+                    format!("{} {n} {}", if is_melee { "连挥" } else { "连发" }, if is_melee { "次" } else { "发" }),
+                ))
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.wr_shots = rune::TextEdit::new(&n.to_string());
+                });
+        }
+        sec = sec.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text(if is_melee { "次数" } else { "枪数" }.to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tok::text3()),
+                )
+                .child(crate::views::qc_weapon::shots_input(
+                    &s.wr_shots,
+                    "wr-shots",
+                    "试听次数",
+                    k,
+                    |s| &mut s.wr_shots,
+                ))
+                .child(presets),
+        );
+    }
+
+    // 动作按钮
+    let mut actions = row().w_full().gap(6.0).center_y().flex_wrap();
+    if is_chainsaw {
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn("预设播放".to_owned(), true)
+                .label("按游戏实际流程顺序播放：启动 → 怠速 → 全速锯切 → 锯切血肉 → 熄火")
+                .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_chainsaw(s)),
+        );
+    }
+    if let Some(ps) = primary {
+        let label = if is_gun {
+            format!("开火 {count} 发")
+        } else if is_melee {
+            format!("连挥 {count} 次")
+        } else {
+            ps.label.clone()
+        };
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn(label, true)
+                .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_primary(s)),
+        );
+        if is_gun && !reload.is_empty() && !auto_reload {
+            actions = actions.child(
+                crate::views::qc_weapon::action_btn("开火 + 换弹".to_owned(), false)
+                    .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_fire_reload(s)),
+            );
+        }
+        // 电击器：先充电再电击除颤
+        if let Some(st) = use_start {
+            if ps.role == "use" && ps.event != st.event {
+                actions = actions.child(
+                    crate::views::qc_weapon::action_btn(format!("充电 + {}", ps.label), false)
+                        .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_use_with_start(s)),
+                );
+            }
+        }
+    }
+    if !is_claw && !reload.is_empty() {
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn("换弹".to_owned(), false)
+                .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_role(s, "reload")),
+        );
+    }
+    for (label, si) in claw_btns.iter().cloned() {
+        let lbl = label.clone();
+        let lbl2 = label.clone();
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn(lbl, true)
+                .on_press(move |s: &mut App, _tx: &mut Tx| playback::play_item_claw(s, si, &lbl2)),
+        );
+    }
+    if !is_claw && !deploy.is_empty() {
+        let label = playback::item_role_label(cat, "deploy");
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn(label, false)
+                .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_role(s, "deploy")),
+        );
+    }
+    if !is_claw && !zoom.is_empty() {
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn("开镜".to_owned(), false)
+                .on_press(|s: &mut App, _tx: &mut Tx| playback::play_item_role(s, "zoom")),
+        );
+    }
+    if s.audition.playing {
+        actions = actions.child(
+            crate::views::qc_weapon::action_btn("■ 停止".to_owned(), false)
+                .on_press(|s: &mut App, _tx: &mut Tx| s.audition.stop()),
+        );
+    }
+    if s.audition.playing && !s.audition.label.is_empty() {
+        actions = actions.child(
+            text(format!("{}…", s.audition.label))
+                .font(TextStyle::new(11.0, 550.0))
+                .color(tok::accent_text()),
+        );
+    }
+    sec = sec.child(actions);
+
+    // 有没有整体试听按钮
+    let has_any_action = if is_claw {
+        !claw_btns.is_empty()
+    } else {
+        is_chainsaw
+            || primary.is_some()
+            || !reload.is_empty()
+            || !deploy.is_empty()
+            || !zoom.is_empty()
+    };
+    if !has_any_action {
+        sec = sec.child(
+            text("这个物品没有整体试听按钮（脚本没有对应的开火 / 使用 / 挥击事件），点下方「关联声音」里每条声音的 wave 逐条试听。".to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tok::text3())
+                .wrap(),
+        );
+    }
+    let _ = primary_idx;
+    sec = sec.child(crate::views::qc_weapon::audition_bar(s, k));
+    col()
+        .w_full()
+        .gap(8.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(tok::fill_soft())
+        .border(1.0, tok::border())
+        .child(sec)
 }
 
 fn right_card(s: &App, k: &Kit) -> El {
@@ -502,11 +726,11 @@ fn right_card(s: &App, k: &Kit) -> El {
         );
     }
     card = card.child(head_title).child(sub);
-    if !s.audition.key.is_empty() {
-        card = card.child(crate::views::qc_weapon::audition_bar(s, k));
-    }
-    // 详情滚动区
+
+    // 详情滚动区：试听 → 关联声音 → 脚本参数 → 说明
     let mut inner = col().w_full().gap(12.0);
+    inner = inner.child(audition_section(s, d, k));
+
     if !d.sounds.is_empty() {
         let mut sec = col().w_full().gap(5.0).child(
             row()
@@ -523,8 +747,29 @@ fn right_card(s: &App, k: &Kit) -> El {
                         .color(tok::text3()),
                 ),
         );
-        for snd in &d.sounds {
-            sec = sec.child(sound_block(s, snd));
+        for (gname, idxs) in playback::item_sound_groups(d) {
+            sec = sec.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .mt(4.0)
+                    .child(
+                        text(gname)
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(tok::text3()),
+                    )
+                    .child(
+                        text(idxs.len().to_string())
+                            .font(TextStyle::new(9.5, 400.0).mono())
+                            .color(tok::text3()),
+                    ),
+            );
+            for si in idxs {
+                if let Some(snd) = d.sounds.get(si) {
+                    sec = sec.child(sound_block(s, snd));
+                }
+            }
         }
         inner = inner.child(sec);
     }

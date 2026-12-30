@@ -3,17 +3,19 @@
 //! 对齐主线：
 //! - `c8a397e` 质检新增「武器」页签，展示武器改动、数值来源与音效试听
 //! - `330f1e4` / `7e54f32` 武器改动表样式（项目 / 参数两列 + 数值列，数值常规色，只有增减箭头红绿）
-//! - `b5d91a0` / `3819de4` 脚本比对窗口（差异高亮、差异跳转、搜索、复制）
-//! - `c9f69e0` 试听进度条与音量 / 静音控制（Rune 版为单条试听，不做 Web Audio 连发排程；
-//!   连发 / 跟播动作音的完整时间轴仍是主线独有）
+//! - `c95fa57` / `367fdc6` / `53327a2` / `37e7733` 连发试听按射击循环精确排程：
+//!   每发开火声 + 模型动画里的拉栓 / 装填动作声，开火声在下一发起点掐断（[`crate::playback`]）
+//! - `c9f69e0` 试听进度条与音量 / 静音控制
+//! - `b5d91a0` / `3819de4` / 脚本比对：差异高亮、差异块跳转（连续差异行合并成一块）、
+//!   全文搜索（命中高亮 + 计数 + Enter / Shift+Enter 切换 + 清空）、复制原版 / MOD
 //!
 //! 数据来自 `crate::weapons`（与主线同一个 `weapons.rs` 原样移植）。
 
-use rune::{Color, El, ScrollSpec, Shadow, TextStyle, Tx, col, el, hex, icon, row, text};
+use rune::{Color, El, ScrollSpec, Shadow, Span, TextStyle, Tx, col, el, hex, icon, row, text};
 use rune_kit::Kit;
 
-use crate::audition::Audition;
-use crate::icons::{COPY, PAUSE, PLAY, X};
+use crate::icons::{CHEVRON_LEFT, CHEVRON_RIGHT, COPY, PAUSE, PLAY, X};
+use crate::playback;
 use crate::theme::tok;
 use crate::weapons::{self, StatVal, WeaponInfo, WeaponReport, WeaponSound};
 use crate::App;
@@ -22,7 +24,15 @@ use crate::App;
 /* 状态                                                                */
 /* ------------------------------------------------------------------ */
 
-/// 脚本比对浮层的数据：两边原文 + 逐行差异标记
+/// 搜索命中的一段（按字节偏移）；`idx` 是全局第几个命中（当前命中加深）
+#[derive(Clone)]
+pub struct HitRange {
+    pub start: usize,
+    pub end: usize,
+    pub idx: usize,
+}
+
+/// 脚本比对浮层的数据：两边原文 + 逐行差异标记 + 差异块 + 搜索命中
 pub struct DiffView {
     pub script: String,
     pub name: String,
@@ -34,12 +44,22 @@ pub struct DiffView {
     /// 逐行是否差异（与 left / right 等长）
     pub left_chg: Vec<bool>,
     pub right_chg: Vec<bool>,
-    /// 右侧差异行下标（上一处 / 下一处跳转用）
+    /// 右侧差异行下标（逐行着色 / 兼容旧跳转）
     pub changes: Vec<usize>,
-    /// 当前停在第几处差异
+    /// 差异块：连续的有差异行算一块（`(左栏起始行, 右栏起始行)`，没有改动的一侧为 None）
+    pub hunks: Vec<(Option<usize>, Option<usize>)>,
+    /// 当前停在第几块差异
     pub cur: usize,
     /// 搜索关键字
     pub query: rune::TextEdit,
+    /// 每行的命中片段（左右栏分别存，渲染时直接取）
+    pub left_spans: Vec<Vec<HitRange>>,
+    pub right_spans: Vec<Vec<HitRange>>,
+    /// 全局命中位置：`(是否右栏, 行下标)`，与 `idx` 对应
+    pub hit_pos: Vec<(bool, usize)>,
+    /// 当前第几个命中
+    pub hit_cur: usize,
+    synced_query: String,
 }
 
 impl Default for DiffView {
@@ -54,10 +74,114 @@ impl Default for DiffView {
             left_chg: Vec::new(),
             right_chg: Vec::new(),
             changes: Vec::new(),
+            hunks: Vec::new(),
             cur: 0,
             query: rune::TextEdit::new(""),
+            left_spans: Vec::new(),
+            right_spans: Vec::new(),
+            hit_pos: Vec::new(),
+            hit_cur: 0,
+            synced_query: String::new(),
         }
     }
+}
+
+impl DiffView {
+    /// 搜索框内容变了就重算命中（每帧在 poll 里调用；没变直接返回）
+    pub fn sync_search(&mut self) {
+        if self.query.text == self.synced_query {
+            return;
+        }
+        self.synced_query = self.query.text.clone();
+        self.left_spans = vec![Vec::new(); self.left.len()];
+        self.right_spans = vec![Vec::new(); self.right.len()];
+        self.hit_pos.clear();
+        let q = self.query.text.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            self.hit_cur = 0;
+            return;
+        }
+        let mut next = 0usize;
+        for side_right in [false, true] {
+            let lines = if side_right { &self.right } else { &self.left };
+            for (i, line) in lines.iter().enumerate() {
+                let low = line.to_ascii_lowercase();
+                if low.len() < q.len() {
+                    continue;
+                }
+                let mut from = 0usize;
+                while from + q.len() <= low.len() {
+                    let Some(rel) = low[from..].find(&q) else { break };
+                    let s = from + rel;
+                    let e = s + q.len();
+                    let hr = HitRange { start: s, end: e, idx: next };
+                    if side_right {
+                        self.right_spans[i].push(hr);
+                    } else {
+                        self.left_spans[i].push(hr);
+                    }
+                    self.hit_pos.push((side_right, i));
+                    next += 1;
+                    from = e.max(s + 1);
+                }
+            }
+        }
+        if self.hit_cur >= next {
+            self.hit_cur = 0;
+        }
+    }
+
+    pub fn hit_total(&self) -> usize {
+        self.hit_pos.len()
+    }
+
+    /// 在当前命中之间前后切换（循环），返回需要滚到的行的键
+    pub fn step_hit(&mut self, delta: i32) -> Option<String> {
+        let n = self.hit_pos.len();
+        if n == 0 {
+            return None;
+        }
+        let cur = (self.hit_cur.min(n - 1)) as i32;
+        let next = ((cur + delta) % n as i32 + n as i32) % n as i32;
+        self.hit_cur = next as usize;
+        Some(hit_key(&self.hit_pos[self.hit_cur]))
+    }
+
+    pub fn clear_search(&mut self) {
+        self.query = rune::TextEdit::new("");
+        self.sync_search();
+    }
+}
+
+fn hit_key(pos: &(bool, usize)) -> String {
+    if pos.0 {
+        format!("diff-line-{}", pos.1)
+    } else {
+        format!("diff-left-{}", pos.1)
+    }
+}
+
+/// 跳到下一处 / 上一处差异块，返回要滚到的行键（左右两栏各一个，可能只有一栏）
+pub fn step_hunk(v: &mut DiffView, delta: i32) -> Vec<String> {
+    let n = v.hunks.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let cur = (v.cur.min(n - 1)) as i32;
+    let next = ((cur + delta) % n as i32 + n as i32) % n as i32;
+    v.cur = next as usize;
+    hunk_keys(&v.hunks[v.cur])
+}
+
+fn hunk_keys(h: &(Option<usize>, Option<usize>)) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(l) = h.0 {
+        keys.push(format!("diff-left-{l}"));
+    }
+    if let Some(r) = h.1 {
+        keys.push(format!("diff-line-{r}"));
+    }
+    keys
 }
 
 /// 为当前选中的 MOD 载入武器报告（打开质检弹窗 / 切到武器页签时调用）。
@@ -80,6 +204,9 @@ pub fn ensure_report(s: &mut App) {
         }
     }
     s.qc_weapon_key = key;
+    s.qc_fire_pick.clear();
+    s.qc_shots = rune::TextEdit::new("5");
+    s.audition.stop();
 }
 
 /// 打开脚本比对浮层：读原版 + MOD 两边脚本原文
@@ -105,28 +232,65 @@ pub fn open_diff(s: &mut App, script: &str, name: &str) {
                 .as_deref()
                 .map(|t| t.lines().map(str::to_owned).collect())
                 .unwrap_or_default();
-            let (lchg, rchg, changes) = line_diff(&left, &right);
+            let (lchg, rchg, changes, hunks) = line_diff(&left, &right);
             view.left = left;
             view.right = right;
             view.left_chg = lchg;
             view.right_chg = rchg;
             view.changes = changes;
+            view.hunks = hunks;
+            view.cur = 0;
         }
         Err(e) => view.error = Some(e.to_string()),
     }
     s.qc_diff = Some(view);
 }
 
-/// 逐行 LCS 差异：返回（左侧逐行差异、右侧逐行差异、右侧差异行下标）。
-fn line_diff(left: &[String], right: &[String]) -> (Vec<bool>, Vec<bool>, Vec<usize>) {
+/// 逐行 LCS 差异：返回（左侧逐行差异、右侧逐行差异、右侧差异行下标、差异块列表）。
+/// 差异块 = 连续的有差异行合并成一块（与主线 ScriptDiff.vue 的 hunk 一致）。
+fn line_diff(
+    left: &[String],
+    right: &[String],
+) -> (
+    Vec<bool>,
+    Vec<bool>,
+    Vec<usize>,
+    Vec<(Option<usize>, Option<usize>)>,
+) {
     let n = left.len();
     let m = right.len();
     // 超长脚本（几千行）退回「按行号配对」的粗比对，避免 LCS 表占内存
     if n.saturating_mul(m) > 4_000_000 {
-        let l = (0..n).map(|i| left.get(i) != right.get(i)).collect::<Vec<_>>();
-        let r = (0..m).map(|i| left.get(i) != right.get(i)).collect::<Vec<_>>();
-        let changes = (0..m).filter(|i| r[*i]).collect();
-        return (l, r, changes);
+        let l: Vec<bool> = (0..n).map(|i| left.get(i) != right.get(i)).collect();
+        let r: Vec<bool> = (0..m).map(|i| left.get(i) != right.get(i)).collect();
+        let changes: Vec<usize> = (0..m).filter(|i| r[*i]).collect();
+        let mut hunks: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+        let mut in_hunk = false;
+        for i in 0..n.max(m) {
+            let lc = l.get(i).copied().unwrap_or(false);
+            let rc = r.get(i).copied().unwrap_or(false);
+            if lc || rc {
+                if in_hunk {
+                    if let Some(last) = hunks.last_mut() {
+                        if lc && last.0.is_none() {
+                            last.0 = Some(i);
+                        }
+                        if rc && last.1.is_none() {
+                            last.1 = Some(i);
+                        }
+                    }
+                } else {
+                    hunks.push((
+                        if lc { Some(i) } else { None },
+                        if rc { Some(i) } else { None },
+                    ));
+                    in_hunk = true;
+                }
+            } else {
+                in_hunk = false;
+            }
+        }
+        return (l, r, changes, hunks);
     }
     // dp[i][j] = left[i..] 与 right[j..] 的最长公共子序列长度
     let mut dp = vec![vec![0u32; m + 1]; n + 1];
@@ -139,52 +303,52 @@ fn line_diff(left: &[String], right: &[String]) -> (Vec<bool>, Vec<bool>, Vec<us
             };
         }
     }
-    let mut lchg = vec![true; n];
-    let mut rchg = vec![true; m];
+    let mut lchg = vec![false; n];
+    let mut rchg = vec![false; m];
+    let mut hunks: Vec<(Option<usize>, Option<usize>)> = Vec::new();
     let (mut i, mut j) = (0usize, 0usize);
+    let mut open = false;
+    let mark = |li: Option<usize>, ri: Option<usize>, hunks: &mut Vec<(Option<usize>, Option<usize>)>, open: &mut bool| {
+        if !*open {
+            hunks.push((None, None));
+            *open = true;
+        }
+        if let Some(last) = hunks.last_mut() {
+            if li.is_some() && last.0.is_none() {
+                last.0 = li;
+            }
+            if ri.is_some() && last.1.is_none() {
+                last.1 = ri;
+            }
+        }
+    };
     while i < n && j < m {
         if left[i] == right[j] {
-            lchg[i] = false;
-            rchg[j] = false;
+            open = false;
             i += 1;
             j += 1;
         } else if dp[i + 1][j] >= dp[i][j + 1] {
+            lchg[i] = true;
+            mark(Some(i), None, &mut hunks, &mut open);
             i += 1;
         } else {
+            rchg[j] = true;
+            mark(None, Some(j), &mut hunks, &mut open);
             j += 1;
         }
     }
+    while i < n {
+        lchg[i] = true;
+        mark(Some(i), None, &mut hunks, &mut open);
+        i += 1;
+    }
+    while j < m {
+        rchg[j] = true;
+        mark(None, Some(j), &mut hunks, &mut open);
+        j += 1;
+    }
     let changes = (0..m).filter(|k| rchg[*k]).collect();
-    (lchg, rchg, changes)
-}
-
-/// 正在播放 / 暂停某条音效。`id` 是唯一键，`path` 是包内音效路径。
-pub fn play_qc_sound(s: &mut App, id: &str, label: &str, path: &str) {
-    if s.audition.key == id {
-        let _ = s.audition.toggle(id, label, &[]);
-        return;
-    }
-    let Some(idx) = s.selected else { return };
-    let Some(m) = s.mods.get(idx) else { return };
-    let file = m.key.clone();
-    let root = s.active_lib_root();
-    let url = match weapons::sound_data_url(&root, &file, path) {
-        Ok(u) => u,
-        Err(e) => {
-            s.toast_err(e.to_string());
-            return;
-        }
-    };
-    let bytes = match Audition::decode_data_url(&url) {
-        Ok(b) => b,
-        Err(e) => {
-            s.toast_err(e);
-            return;
-        }
-    };
-    if let Err(e) = s.audition.toggle(id, label, &bytes) {
-        s.toast_err(e);
-    }
+    (lchg, rchg, changes, hunks)
 }
 
 /* ------------------------------------------------------------------ */
@@ -206,10 +370,72 @@ fn chip(label: &str, fg: Color, bg: Color, border: Color) -> El {
         )
 }
 
+/// 动作按钮：主按钮 = 强调色底，次按钮 = 浅底描边
+pub fn action_btn(label: String, primary: bool) -> El {
+    let b = row()
+        .h(28.0)
+        .px(11.0)
+        .center_y()
+        .gap(4.0)
+        .radius(7.0)
+        .cursor(rune::Cursor::Pointer)
+        .label(label.clone());
+    if primary {
+        b.fill(tok::accent())
+            .border(1.0, tok::accent_line())
+            .child(text(label).font(TextStyle::new(11.0, 600.0)).color(tok::accent_text()))
+    } else {
+        b.fill(tok::fill())
+            .border(1.0, tok::border_strong())
+            .child(text(label).font(TextStyle::new(11.0, 550.0)).color(tok::text()))
+    }
+}
+
+/// 可切换的小胶囊（开火声、枪数预设等）
+pub fn pill(label: String, on: bool, tip: String) -> El {
+    row()
+        .h(24.0)
+        .px(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if on { tok::accent_soft() } else { tok::fill() })
+        .border(1.0, if on { tok::accent_line() } else { tok::border() })
+        .cursor(rune::Cursor::Pointer)
+        .label(tip)
+        .child(
+            text(label)
+                .font(TextStyle::new(10.5, if on { 600.0 } else { 450.0 }))
+                .color(if on { tok::accent_text() } else { tok::text2() }),
+        )
+}
+
+/// 枪数输入框（只收数字；非法内容按 5 发算）
+pub fn shots_input(
+    edit: &rune::TextEdit,
+    key: &str,
+    label: &str,
+    k: &Kit,
+    on_edit: impl Fn(&mut App) -> &mut rune::TextEdit + 'static,
+) -> El {
+    rune_kit::TextInput::new(edit)
+        .label(label.to_owned())
+        .width(Some(58.0))
+        .height(26.0)
+        .text_style(TextStyle::new(11.0, 500.0).mono())
+        .on_edit(move |s: &mut App| on_edit(s))
+        .on_key_preview(|_s: &mut App, ev: &rune::KeyEvent, _tx: &mut Tx| match &ev.key {
+            rune::Key::Text(t) => t.chars().any(|c| !c.is_ascii_digit()),
+            _ => false,
+        })
+        .build(k)
+        .key(key)
+}
+
 /// 试听进度条 + 音量 / 静音 + 停止（质检武器页与物品档案共用）
 pub fn audition_bar(s: &App, _k: &Kit) -> El {
     let a = &s.audition;
-    let playing = a.key.as_str() != "" && a.pos > 0.0 || !a.key.is_empty();
+    let active = a.has_key();
+    let playing = active && a.playing;
     let ratio = if a.duration > 0.0 {
         (a.pos / a.duration).clamp(0.0, 1.0)
     } else {
@@ -220,10 +446,10 @@ pub fn audition_bar(s: &App, _k: &Kit) -> El {
         .grow(1.0)
         .min_w(60.0)
         .h(14.0)
-        .cursor(rune::Cursor::Pointer)
+        .cursor(if active { rune::Cursor::Pointer } else { rune::Cursor::Default })
         .label("试听进度")
         .on_drag(|s: &mut App, d: &mut rune::Drag, _tx: &mut Tx| {
-            if d.w <= 0.0 || s.audition.key.is_empty() {
+            if d.w <= 0.0 || !s.audition.has_key() {
                 return;
             }
             let r = (d.x / d.w).clamp(0.0, 1.0);
@@ -258,6 +484,18 @@ pub fn audition_bar(s: &App, _k: &Kit) -> El {
                 .radius(2.0)
                 .fill(tok::accent()),
         );
+    let shown_label = if playing {
+        if a.label.is_empty() {
+            "正在试听".to_owned()
+        } else {
+            format!("{}…", a.label)
+        }
+    } else if active {
+        a.label.clone()
+    } else {
+        "未播放".to_owned()
+    };
+    let vol_pct = if a.muted { 0 } else { (a.volume * 100.0).round() as i32 };
     let mut r = row()
         .key("audition-bar")
         .w_full()
@@ -269,19 +507,15 @@ pub fn audition_bar(s: &App, _k: &Kit) -> El {
         .fill(tok::panel2())
         .border(1.0, tok::border())
         .child(
-            text(if playing {
-                if a.label.is_empty() { "正在试听".to_owned() } else { format!("{}…", a.label) }
-            } else {
-                a.label.clone()
-            })
-            .font(TextStyle::new(11.0, 500.0))
-            .color(tok::text())
-            .truncate(),
+            text(shown_label)
+                .font(TextStyle::new(11.0, 500.0))
+                .color(if playing { tok::accent_text() } else { tok::text() })
+                .truncate(),
         );
     r = r
         .child(bar)
         .child(
-            text(format!("{:.1}/{:.1}s", a.pos, a.duration))
+            text(format!("{:.1} / {:.1} 秒", a.pos, a.duration))
                 .font(TextStyle::new(10.0, 400.0).mono())
                 .color(tok::text3()),
         )
@@ -302,6 +536,11 @@ pub fn audition_bar(s: &App, _k: &Kit) -> El {
                 ),
         )
         .child(vol)
+        .child(
+            text(format!("{vol_pct}%"))
+                .font(TextStyle::new(10.0, 400.0).mono())
+                .color(tok::text3()),
+        )
         .child(
             row()
                 .h(22.0)
@@ -410,12 +649,203 @@ fn change_row(label: &str, key: &str, vanilla: Option<&str>, current: Option<&st
         )
 }
 
-fn sound_row(s: &App, info: &WeaponInfo, snd: &WeaponSound) -> El {
-    let mut head = row().gap(6.0).center_y().child(
+/// 试听台：开火声选择 + 枪数输入 / 预设 + 动作按钮 + 进度条 / 音量
+fn audition_console(s: &App, info: &WeaponInfo, wi: usize, k: &Kit) -> Option<El> {
+    let has_any = info.sounds.iter().any(playback::playable);
+    if !has_any {
+        return None;
+    }
+    let fire_opts = playback::qc_fire_options(info);
+    let fire_ev = playback::qc_fire_event(info, &s.qc_fire_pick);
+    let auto_reload = info.fire_cycle.as_ref().map(|c| c.auto_reload).unwrap_or(false);
+    let has_reload = !playback::reload_sounds(&info.sounds).is_empty();
+    let has_deploy = !playback::deploy_sounds(&info.sounds).is_empty();
+    let has_zoom = !playback::zoom_sounds(&info.sounds).is_empty();
+
+    let mut body = col().w_full().gap(9.0);
+    body = body.child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                text("试听".to_owned())
+                    .font(TextStyle::new(12.0, 650.0))
+                    .color(tok::text()),
+            )
+            .child(
+                text("按实际射击循环连发（含拉栓 / 装填动作声）".to_owned())
+                    .font(TextStyle::new(10.0, 400.0))
+                    .color(tok::text3()),
+            ),
+    );
+
+    // 开火声候选（有多个可播开火事件时让用户挑一个当主声音）
+    if fire_opts.len() > 1 {
+        let cur_event = fire_ev.map(|e| e.event.clone()).unwrap_or_default();
+        let mut chips = row().gap(5.0).center_y().flex_wrap();
+        for f in &fire_opts {
+            let on = f.event == cur_event;
+            let label = f.label.clone();
+            let ev = f.event.clone();
+            let tip = format!("用 {} 作为连发试听的开火声", f.event);
+            chips = chips
+                .child(pill(label, on, tip))
+                .on_press(move |s: &mut App, _tx: &mut Tx| s.qc_fire_pick = ev.clone());
+        }
+        body = body.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .items_start()
+                .child(
+                    text("开火声".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tok::text3()),
+                )
+                .child(chips),
+        );
+    }
+
+    // 枪数 + 预设 + 射速
+    if fire_ev.is_some() {
+        let count = playback::parse_shots(&s.qc_shots);
+        let mut row_parts = row().gap(5.0).center_y().flex_wrap();
+        for (n, label) in playback::qc_shot_presets(info) {
+            let on = count == n;
+            row_parts = row_parts.child(pill(label, on, format!("连发 {n} 发"))).on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.qc_shots = rune::TextEdit::new(&n.to_string());
+            });
+        }
+        let rate = playback::qc_cycle_rate(info);
+        body = body.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    text("枪数".to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tok::text3()),
+                )
+                .child(shots_input(&s.qc_shots, "qc-shots", "开火试听的枪数", k, |s| &mut s.qc_shots))
+                .child(row_parts)
+                .child(
+                    text(format!("射速 {rate}"))
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tok::text3()),
+                ),
+        );
+    }
+
+    // 动作按钮
+    let label = if s.audition.playing && !s.audition.label.is_empty() {
+        format!("{}…", s.audition.label)
+    } else {
+        String::new()
+    };
+    let mut actions = row().w_full().gap(6.0).center_y().flex_wrap();
+    if fire_ev.is_some() {
+        let count = playback::parse_shots(&s.qc_shots);
+        actions = actions.child(
+            action_btn(format!("开火 {count} 发"), true)
+                .on_press(move |s: &mut App, _tx: &mut Tx| playback::play_qc_fire(s, wi)),
+        );
+        if !auto_reload {
+            actions = actions.child(
+                action_btn("开火 + 换弹".to_owned(), false)
+                    .on_press(move |s: &mut App, _tx: &mut Tx| playback::play_qc_fire_reload(s, wi)),
+            );
+        }
+    }
+    if has_reload {
+        actions = actions.child(
+            action_btn("换弹".to_owned(), false)
+                .on_press(move |s: &mut App, _tx: &mut Tx| playback::play_qc_reload(s, wi)),
+        );
+    }
+    if has_deploy {
+        actions = actions.child(
+            action_btn("切枪".to_owned(), false)
+                .on_press(move |s: &mut App, _tx: &mut Tx| playback::play_qc_role(s, wi, "deploy")),
+        );
+    }
+    if has_zoom {
+        actions = actions.child(
+            action_btn("开镜".to_owned(), false)
+                .on_press(move |s: &mut App, _tx: &mut Tx| playback::play_qc_role(s, wi, "zoom")),
+        );
+    }
+    if s.audition.playing {
+        actions = actions.child(
+            action_btn("■ 停止".to_owned(), false).on_press(|s: &mut App, _tx: &mut Tx| s.audition.stop()),
+        );
+    }
+    if !label.is_empty() {
+        actions = actions.child(
+            text(label)
+                .font(TextStyle::new(11.0, 550.0))
+                .color(tok::accent_text()),
+        );
+    }
+    body = body.child(actions).child(audition_bar(s, k));
+
+    Some(
+        col()
+            .w_full()
+            .gap(9.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(tok::fill_soft())
+            .border(1.0, tok::border())
+            .child(body),
+    )
+}
+
+/// 单条声音事件：▶ 试听按钮 + 标签 + 来源 + 事件名 + wave 列表（只读）
+fn sound_row(s: &App, info_key: &str, wi: usize, snd: &WeaponSound, si: usize) -> El {
+    let still = !playback::playable(snd);
+    let mut head = row().gap(6.0).center_y().flex_wrap();
+    let playing = s.audition.key == format!("qc:single:{info_key}:{}", snd.event) && s.audition.playing;
+    let btn = row()
+        .size(24.0, 24.0)
+        .center()
+        .radius(6.0)
+        .fill(if playing { tok::accent_soft() } else { tok::fill() })
+        .border(1.0, if playing { tok::accent_line() } else { tok::border() })
+        .cursor(if still { rune::Cursor::Default } else { rune::Cursor::Pointer })
+        .label(if still {
+            format!("{} 没有可播放的音频", snd.event)
+        } else {
+            format!("试听 {}", snd.event)
+        })
+        .on_press(move |s: &mut App, _tx: &mut Tx| {
+            if !still {
+                playback::play_qc_single(s, wi, si);
+            }
+        })
+        .child(icon(if playing { &PAUSE } else { &PLAY }, 9.0).color(if still {
+            tok::text3()
+        } else if playing {
+            tok::accent_text()
+        } else {
+            tok::text2()
+        }));
+    head = head.child(btn).child(
         text(snd.label.clone())
             .font(TextStyle::new(11.5, 550.0))
-            .color(tok::text()),
+            .color(if still { tok::text3() } else { tok::text() }),
     );
+    if snd.missing {
+        head = head.child(chip("事件表里找不到定义", tok::warn_text(), tok::warn_soft(), tok::warn_line()));
+    } else if snd.source == "mod" {
+        head = head.child(chip("MOD", tok::accent_text(), tok::accent_soft(), tok::accent_line()));
+    } else {
+        head = head.child(chip("原版", tok::text3(), tok::fill(), tok::border()));
+    }
     if !snd.event.is_empty() {
         head = head.child(
             text(snd.event.clone())
@@ -423,51 +853,29 @@ fn sound_row(s: &App, info: &WeaponInfo, snd: &WeaponSound) -> El {
                 .color(tok::text3()),
         );
     }
-    if snd.missing {
-        head = head.child(chip("事件表里找不到定义", tok::warn_text(), tok::warn_soft(), tok::warn_line()));
-    } else if snd.source == "mod" {
-        head = head.child(chip("MOD", tok::accent_text(), tok::accent_soft(), tok::accent_line()));
-    }
-    let mut waves = row().flex_wrap().gap(5.0);
+    let mut waves = row().w_full().gap(5.0).flex_wrap();
     if snd.waves.is_empty() && !snd.missing {
         waves = waves.child(text("没有 wave".to_owned()).font(TextStyle::new(10.0, 400.0)).color(tok::text3()));
     }
     for w in &snd.waves {
-        let id = format!("qc:{}:{}", info.key, w.path);
-        let playing = s.audition.is_playing(&id);
         let missing = w.source == "missing";
         let name = w.path.rsplit('/').next().unwrap_or(&w.path).to_owned();
-        let label = snd.label.clone();
-        let path = w.path.clone();
-        let id2 = id.clone();
-        let btn = row()
-            .h(24.0)
-            .px(8.0)
-            .center_y()
-            .gap(5.0)
-            .radius(6.0)
-            .fill(if playing { tok::accent_soft() } else { tok::fill() })
-            .border(1.0, if playing { tok::accent_line() } else { tok::border() })
-            .cursor(if missing { rune::Cursor::Default } else { rune::Cursor::Pointer })
-            .label(if missing { format!("缺失：{}", w.path) } else { format!("试听 {}", w.path) })
-            .on_press(move |s: &mut App, _tx: &mut Tx| {
-                if !missing {
-                    play_qc_sound(s, &id2, &label, &path);
-                }
-            })
-            .child(icon(if playing { &PAUSE } else { &PLAY }, 9.0).color(if missing {
-                tok::text3()
-            } else if playing {
-                tok::accent_text()
-            } else {
-                tok::text2()
-            }))
-            .child(
-                text(name)
-                    .font(TextStyle::new(10.0, 400.0).mono())
-                    .color(if missing { tok::text3() } else { tok::text2() }),
-            );
-        waves = waves.child(btn);
+        waves = waves.child(
+            row()
+                .h(20.0)
+                .px(6.0)
+                .center_y()
+                .gap(4.0)
+                .radius(5.0)
+                .fill(if missing { tok::warn_soft() } else { tok::fill() })
+                .border(1.0, if missing { tok::warn_line() } else { tok::border() })
+                .label(if missing { format!("缺失：{}", w.path) } else { w.path.clone() })
+                .child(
+                    text(name)
+                        .font(TextStyle::new(9.5, 400.0).mono())
+                        .color(if missing { tok::warn_text() } else if w.source == "mod" { tok::accent_text() } else { tok::text3() }),
+                ),
+        );
     }
     col()
         .w_full()
@@ -512,11 +920,13 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
         let mut tabs = row().w_full().flex_wrap().gap(5.0);
         for (i, w) in report.weapons.iter().enumerate() {
             let on = i == sel;
+            let n = w.changes.len();
             tabs = tabs.child(
                 row()
                     .h(28.0)
                     .px(10.0)
                     .center_y()
+                    .gap(5.0)
                     .radius(7.0)
                     .fill(if on { tok::accent_soft() } else { tok::fill() })
                     .border(1.0, if on { tok::accent_line() } else { tok::border() })
@@ -524,13 +934,21 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     .label(w.name.clone())
                     .on_press(move |s: &mut App, _tx: &mut Tx| {
                         s.qc_weapon_sel = i;
+                        s.qc_fire_pick.clear();
                         s.audition.stop();
                     })
                     .child(
                         text(w.name.clone())
                             .font(TextStyle::new(11.5, if on { 650.0 } else { 450.0 }))
                             .color(if on { tok::accent_text() } else { tok::text2() }),
-                    ),
+                    )
+                    .children(if n > 0 {
+                        vec![text(n.to_string())
+                            .font(TextStyle::new(10.0, 400.0).mono())
+                            .color(tok::text3())]
+                    } else {
+                        Vec::new()
+                    }),
             );
         }
         body = body.child(tabs);
@@ -604,11 +1022,6 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
             ),
     );
 
-    // 试听控制条（有播放记录或正在播时才出现）
-    if !s.audition.key.is_empty() {
-        body = body.child(audition_bar(s, k));
-    }
-
     // 关键数值
     let mut stats = row().w_full().flex_wrap().gap(6.0);
     for (label, st) in [
@@ -622,6 +1035,13 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
             stats = stats.child(c);
         }
     }
+    body = body.child(stats);
+
+    // 试听台
+    if let Some(console) = audition_console(s, info, sel, k) {
+        body = body.child(console);
+    }
+
     if info.custom {
         body = body.child(
             text("MOD 新增的武器脚本，原版没有同名脚本，无法逐项对比。".to_owned())
@@ -652,10 +1072,33 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
             )
             .child(table);
     }
+
+    // 声音事件：按角色分组，每条一个 ▶ 试听按钮
     if !info.sounds.is_empty() {
         let mut list = col().w_full().gap(5.0);
-        for snd in &info.sounds {
-            list = list.child(sound_row(s, info, snd));
+        for (gname, idxs) in playback::qc_sound_groups(info) {
+            list = list.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .mt(4.0)
+                    .child(
+                        text(gname)
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(tok::text3()),
+                    )
+                    .child(
+                        text(idxs.len().to_string())
+                            .font(TextStyle::new(9.5, 400.0).mono())
+                            .color(tok::text3()),
+                    ),
+            );
+            for si in idxs {
+                if let Some(snd) = info.sounds.get(si) {
+                    list = list.child(sound_row(s, &info.key, sel, snd, si));
+                }
+            }
         }
         body = body
             .child(
@@ -663,7 +1106,7 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
                     .gap(6.0)
                     .center_y()
                     .child(
-                        text("关联声音".to_owned())
+                        text("声音".to_owned())
                             .font(TextStyle::new(12.0, 650.0))
                             .color(tok::text()),
                     )
@@ -682,69 +1125,112 @@ pub fn weapon_page(s: &App, k: &Kit) -> El {
 /* 脚本比对浮层                                                        */
 /* ------------------------------------------------------------------ */
 
+#[allow(clippy::too_many_arguments)]
+fn diff_column_line(
+    line: &str,
+    idx: usize,
+    changed: bool,
+    side_right: bool,
+    in_cur_hunk: bool,
+    hits: &[HitRange],
+    hit_cur: usize,
+) -> El {
+    let bg = if changed {
+        if side_right {
+            tok::ok_soft()
+        } else {
+            tok::danger_soft()
+        }
+    } else {
+        Color::TRANSPARENT
+    };
+    let mut r = row()
+        .w_full()
+        .min_h(18.0)
+        .px(6.0)
+        .items_start()
+        .gap(8.0)
+        .key(if side_right {
+            format!("diff-line-{idx}")
+        } else {
+            format!("diff-left-{idx}")
+        });
+    if bg != Color::TRANSPARENT {
+        r = r.fill(bg);
+    }
+    if in_cur_hunk {
+        r = r.child(el().w(2.0).h(14.0).radius(1.0).fill(tok::accent()));
+    }
+    r = r.child(
+        text(format!("{:>4}", idx + 1))
+            .font(TextStyle::new(10.0, 400.0).mono())
+            .color(tok::text3()),
+    );
+    let comment = line.trim_start().starts_with("//");
+    let color = if comment { tok::text3() } else { tok::text() };
+    let mut t = text(line.to_owned())
+        .font(TextStyle::new(11.0, 400.0).mono())
+        .color(color)
+        .wrap();
+    if !hits.is_empty() {
+        let mut spans = Vec::with_capacity(hits.len());
+        for h in hits {
+            let mut sp = Span::new(h.start, h.end);
+            sp.bg = Some(if h.idx == hit_cur {
+                tok::warn_text().alpha(0.6)
+            } else {
+                tok::warn_soft()
+            });
+            sp.bg_pad = 1.0;
+            if h.idx == hit_cur {
+                sp.color = Some(tok::text());
+            }
+            spans.push(sp);
+        }
+        t = t.spans(spans);
+    }
+    r.child(t)
+}
+
 fn diff_column(
     lines: &[String],
     chg: &[bool],
-    query: &str,
-    side: &str,
-    width: f32,
+    spans: &[Vec<HitRange>],
+    hunk_range: Option<(usize, usize)>,
+    right: bool,
+    hit_cur: usize,
 ) -> El {
-    let q = query.trim().to_lowercase();
-    let mut col_el = col().w(width).gap(0.0);
+    let mut column = col().w_full().gap(0.0);
     for (i, line) in lines.iter().enumerate() {
-        let hit = !q.is_empty() && line.to_lowercase().contains(&q);
         let changed = *chg.get(i).unwrap_or(&false);
-        let bg = if hit {
-            tok::warn_soft()
-        } else if changed {
-            if side == "left" {
-                tok::danger_soft()
-            } else {
-                tok::ok_soft()
-            }
-        } else {
-            Color::TRANSPARENT
-        };
-        let mut r = row()
-            .w_full()
-            .min_h(18.0)
-            .px(6.0)
-            .items_start()
-            .gap(8.0);
-        if bg != Color::TRANSPARENT {
-            r = r.fill(bg);
-        }
-        if side == "right" && changed {
-            r = r.key(format!("diff-line-{i}"));
-        }
-        r = r
-            .child(
-                text(format!("{:>4}", i + 1))
-                    .font(TextStyle::new(10.0, 400.0).mono())
-                    .color(tok::text3()),
-            )
-            .child(
-                text(line.clone())
-                    .font(TextStyle::new(11.0, 400.0).mono())
-                    .color(if line.trim_start().starts_with("//") {
-                        tok::text3()
-                    } else {
-                        tok::text()
-                    })
-                    .wrap(),
-            );
-        col_el = col_el.child(r);
+        let in_hunk = hunk_range
+            .map(|(s, e)| i >= s && i <= e)
+            .unwrap_or(false);
+        let hits: &[HitRange] = spans.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+        column = column.child(diff_column_line(line, i, changed, right, in_hunk, hits, hit_cur));
     }
-    col_el
+    column
 }
 
-/// 脚本比对浮层：左原版、右 MOD，差异行底色高亮，支持上一处 / 下一处跳转、搜索、复制整栏
+fn step_hit_ui(s: &mut App, delta: i32, tx: &mut Tx) {
+    let key = s.qc_diff.as_mut().and_then(|v| v.step_hit(delta));
+    if let Some(key) = key {
+        tx.scroll_into_view(&key);
+    }
+}
+
+/// 脚本比对浮层：左原版、右 MOD，差异行底色高亮，支持上一处 / 下一处差异块跳转、
+/// 全文搜索（命中高亮 + 计数 + Enter / Shift+Enter + 清空）、复制原版 / MOD 整栏
 pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
     let view = s.qc_diff.as_ref()?;
-    let header = row()
+    let hunk_total = view.hunks.len();
+    let cur_hunk = view.hunks.get(view.cur.min(hunk_total.saturating_sub(1))).copied();
+    let hit_total = view.hit_total();
+    let cur_hit = view.hit_cur;
+    let title_row = row()
         .w_full()
         .px(20.0)
-        .py(12.0)
+        .py(11.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], tok::border())
@@ -774,7 +1260,11 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                     } else if view.changes.is_empty() {
                         "两边内容一致，没有差异".to_owned()
                     } else {
-                        format!("共 {} 处差异（左侧原版 · 右侧 MOD）", view.changes.len())
+                        format!(
+                            "共 {} 行差异 · {} 处差异块（左侧原版 · 右侧 MOD，差异行淡红 / 淡绿底）",
+                            view.changes.len(),
+                            hunk_total
+                        )
                     })
                     .font(TextStyle::new(11.0, 400.0))
                     .color(tok::text3()),
@@ -782,92 +1272,207 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
         )
         .child(
             row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    rune_kit::TextInput::new(&view.query)
-                        .placeholder("搜索…")
-                        .width(Some(150.0))
-                        .text_style(TextStyle::new(11.5, 400.0))
-                        .on_edit(|s: &mut App| &mut s.qc_diff.as_mut().unwrap().query)
-                        .build(k)
-                        .key("diff-search"),
-                )
-                .child(
-                    row()
-                        .h(26.0)
-                        .px(9.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(tok::fill())
-                        .border(1.0, tok::border_strong())
-                        .cursor(rune::Cursor::Pointer)
-                        .label("上一处差异".to_owned())
-                        .on_press(|s: &mut App, tx: &mut Tx| {
-                            if let Some(v) = s.qc_diff.as_mut() {
-                                if v.changes.is_empty() {
-                                    return;
-                                }
-                                v.cur = if v.cur == 0 { v.changes.len() - 1 } else { v.cur - 1 };
-                                let line = v.changes[v.cur];
-                                tx.scroll_into_view(&format!("diff-line-{line}"));
-                            }
-                        })
-                        .child(text("上一处".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
-                )
-                .child(
-                    row()
-                        .h(26.0)
-                        .px(9.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(tok::fill())
-                        .border(1.0, tok::border_strong())
-                        .cursor(rune::Cursor::Pointer)
-                        .label("下一处差异".to_owned())
-                        .on_press(|s: &mut App, tx: &mut Tx| {
-                            if let Some(v) = s.qc_diff.as_mut() {
-                                if v.changes.is_empty() {
-                                    return;
-                                }
-                                v.cur = (v.cur + 1) % v.changes.len();
-                                let line = v.changes[v.cur];
-                                tx.scroll_into_view(&format!("diff-line-{line}"));
-                            }
-                        })
-                        .child(text("下一处".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
-                )
-                .child(
-                    row()
-                        .h(26.0)
-                        .px(9.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(tok::fill())
-                        .border(1.0, tok::border_strong())
-                        .cursor(rune::Cursor::Pointer)
-                        .label("复制 MOD 脚本")
-                        .on_press(|s: &mut App, tx: &mut Tx| {
-                            let Some(v) = s.qc_diff.as_ref() else { return };
-                            let text_all = v.right.join("\n");
-                            tx.copy(text_all);
-                            s.toast("已复制 MOD 脚本原文".to_owned());
-                        })
-                        .child(icon(&COPY, 11.0).color(tok::text2()))
-                        .child(text("复制 MOD".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
-                )
-                .child(
-                    row()
-                        .size(26.0, 26.0)
-                        .center()
-                        .radius(6.0)
-                        .hover_fill(tok::hover_strong())
-                        .cursor(rune::Cursor::Pointer)
-                        .label("关闭脚本比对".to_owned())
-                        .on_press(|s: &mut App, _tx: &mut Tx| s.qc_diff = None)
-                        .child(icon(&X, 14.0).color(tok::text2())),
-                ),
+                .size(26.0, 26.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(tok::hover_strong())
+                .cursor(rune::Cursor::Pointer)
+                .label("关闭脚本比对".to_owned())
+                .on_press(|s: &mut App, _tx: &mut Tx| s.qc_diff = None)
+                .child(icon(&X, 14.0).color(tok::text2())),
         );
+
+    // 工具栏（第二行）：上一处 / 位置 / 下一处 + 搜索 + 复制整栏
+    let mut tools = row().gap(7.0).center_y().flex_wrap().child(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .center_y()
+            .radius(6.0)
+            .fill(tok::fill())
+            .border(1.0, tok::border_strong())
+            .cursor(if hunk_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
+            .label("上一处差异".to_owned())
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                if let Some(v) = s.qc_diff.as_mut() {
+                    let keys = step_hunk(v, -1);
+                    for key in &keys {
+                        tx.scroll_into_view(key);
+                    }
+                }
+            })
+            .child(icon(&CHEVRON_LEFT, 11.0).color(tok::text2()))
+            .child(text("上一处差异".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
+    )
+    .child(
+        text(if hunk_total == 0 {
+            "无差异".to_owned()
+        } else {
+            format!("第 {} / {} 处", view.cur.min(hunk_total - 1) + 1, hunk_total)
+        })
+        .font(TextStyle::new(10.5, 500.0).mono())
+        .color(tok::text3()),
+    )
+    .child(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .center_y()
+            .radius(6.0)
+            .fill(tok::fill())
+            .border(1.0, tok::border_strong())
+            .cursor(if hunk_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
+            .label("下一处差异".to_owned())
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                if let Some(v) = s.qc_diff.as_mut() {
+                    let keys = step_hunk(v, 1);
+                    for key in &keys {
+                        tx.scroll_into_view(key);
+                    }
+                }
+            })
+            .child(text("下一处差异".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text()))
+            .child(icon(&CHEVRON_RIGHT, 11.0).color(tok::text2())),
+    )
+    .child(row().grow(1.0));
+
+    // 搜索框：Enter 下一命中 / Shift+Enter 上一命中 / Esc 清空
+    let search = rune_kit::TextInput::new(&view.query)
+        .placeholder("搜索脚本内容…")
+        .width(Some(180.0))
+        .text_style(TextStyle::new(11.5, 400.0))
+        .on_edit(|s: &mut App| &mut s.qc_diff.as_mut().unwrap().query)
+        .on_key_preview(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            rune::Key::Enter => {
+                let delta = if ev.mods.shift { -1 } else { 1 };
+                step_hit_ui(s, delta, tx);
+                true
+            }
+            rune::Key::Escape => {
+                if let Some(v) = s.qc_diff.as_mut() {
+                    v.clear_search();
+                }
+                true
+            }
+            _ => false,
+        })
+        .build(k)
+        .key("diff-search");
+    tools = tools.child(search);
+    if view.query.text.trim().is_empty() {
+        // 不占位
+    } else if hit_total == 0 {
+        tools = tools.child(
+            text("无结果".to_owned())
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tok::warn_text()),
+        );
+    } else {
+        tools = tools.child(
+            text(format!("命中 {} / {}", cur_hit.min(hit_total - 1) + 1, hit_total))
+                .font(TextStyle::new(10.5, 500.0).mono())
+                .color(tok::text2()),
+        );
+    }
+    tools = tools
+        .child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(tok::fill())
+                .border(1.0, tok::border_strong())
+                .cursor(if hit_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
+                .label("上一个匹配（Shift+Enter）".to_owned())
+                .on_press(|s: &mut App, tx: &mut Tx| step_hit_ui(s, -1, tx))
+                .child(icon(&CHEVRON_LEFT, 11.0).color(tok::text2())),
+        )
+        .child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(tok::fill())
+                .border(1.0, tok::border_strong())
+                .cursor(if hit_total == 0 { rune::Cursor::Default } else { rune::Cursor::Pointer })
+                .label("下一个匹配（Enter）".to_owned())
+                .on_press(|s: &mut App, tx: &mut Tx| step_hit_ui(s, 1, tx))
+                .child(icon(&CHEVRON_RIGHT, 11.0).color(tok::text2())),
+        );
+    if !view.query.text.is_empty() {
+        tools = tools.child(
+            row()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .hover_fill(tok::hover_strong())
+                .cursor(rune::Cursor::Pointer)
+                .label("清空搜索".to_owned())
+                .on_press(|s: &mut App, _tx: &mut Tx| {
+                    if let Some(v) = s.qc_diff.as_mut() {
+                        v.clear_search();
+                    }
+                })
+                .child(icon(&X, 10.0).color(tok::text2())),
+        );
+    }
+    tools = tools
+        .child(
+            row()
+                .h(26.0)
+                .px(9.0)
+                .center_y()
+                .radius(6.0)
+                .fill(tok::fill())
+                .border(1.0, tok::border_strong())
+                .cursor(rune::Cursor::Pointer)
+                .label("复制原版脚本")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    let Some(v) = s.qc_diff.as_ref() else { return };
+                    if v.left.is_empty() {
+                        s.toast_err("原版没有同名脚本".to_owned());
+                        return;
+                    }
+                    tx.copy(v.left.join("\n"));
+                    s.toast("已复制原版脚本原文".to_owned());
+                })
+                .child(icon(&COPY, 11.0).color(tok::text2()))
+                .child(text("复制原版".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
+        )
+        .child(
+            row()
+                .h(26.0)
+                .px(9.0)
+                .center_y()
+                .radius(6.0)
+                .fill(tok::fill())
+                .border(1.0, tok::border_strong())
+                .cursor(rune::Cursor::Pointer)
+                .label("复制 MOD 脚本")
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    let Some(v) = s.qc_diff.as_ref() else { return };
+                    if v.right.is_empty() {
+                        s.toast_err("MOD 包里没有这个脚本".to_owned());
+                        return;
+                    }
+                    tx.copy(v.right.join("\n"));
+                    s.toast("已复制 MOD 脚本原文".to_owned());
+                })
+                .child(icon(&COPY, 11.0).color(tok::text2()))
+                .child(text("复制 MOD".to_owned()).font(TextStyle::new(11.0, 500.0)).color(tok::text())),
+        );
+    let tools_row = row()
+        .w_full()
+        .px(20.0)
+        .py(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], tok::border())
+        .child(tools);
+    let header = col().w_full().child(title_row).child(tools_row);
+
     let content = if let Some(err) = &view.error {
         col().w_full().grow(1.0).center().child(
             text(err.clone())
@@ -875,11 +1480,51 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                 .color(tok::danger_text()),
         )
     } else {
-        // 两边各占一半宽度；行号 + 等宽 11 号
-        let col_w = ((s.win_w as f32 - 100.0) / 2.0).max(200.0);
-        let q = view.query.text.clone();
-        let left = diff_column(&view.left, &view.left_chg, &q, "left", col_w);
-        let right = diff_column(&view.right, &view.right_chg, &q, "right", col_w);
+        // 当前差异块在左右两栏各自的行范围
+        let left_range = cur_hunk.and_then(|h| {
+            let s = h.0?;
+            // 块持续到该栏下一块差异之前；只高亮本栏连续差异行
+            let _ = s;
+            let e = view
+                .left_chg
+                .iter()
+                .enumerate()
+                .skip(s)
+                .take_while(|(_, c)| **c)
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(s);
+            Some((s, e))
+        });
+        let right_range = cur_hunk.and_then(|h| {
+            let s = h.1?;
+            let e = view
+                .right_chg
+                .iter()
+                .enumerate()
+                .skip(s)
+                .take_while(|(_, c)| **c)
+                .last()
+                .map(|(i, _)| i)
+                .unwrap_or(s);
+            Some((s, e))
+        });
+        let left = diff_column(
+            &view.left,
+            &view.left_chg,
+            &view.left_spans,
+            left_range,
+            false,
+            cur_hit,
+        );
+        let right = diff_column(
+            &view.right,
+            &view.right_chg,
+            &view.right_spans,
+            right_range,
+            true,
+            cur_hit,
+        );
         row()
             .w_full()
             .gap(0.0)
@@ -896,6 +1541,7 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                     )
                     .child(
                         col()
+                            .key("diff-left-scroll")
                             .w_full()
                             .grow(1.0)
                             .min_h(0.0)
@@ -917,6 +1563,7 @@ pub fn script_diff_overlay(s: &App, k: &Kit) -> Option<El> {
                     )
                     .child(
                         col()
+                            .key("diff-right-scroll")
                             .w_full()
                             .grow(1.0)
                             .min_h(0.0)
