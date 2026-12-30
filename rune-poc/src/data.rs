@@ -809,6 +809,21 @@ pub struct SettingsFile {
     pub cover_fit: Option<CoverFitCfg>,
     /// 「校验全部 MOD」里勾选的步骤（空/缺省 = 全选）：workshop/version/cover/paths/sha1
     pub verify_steps: Option<Vec<String>>,
+    /// 界面字体（对齐主线 localStorage `l4d2.font`）：系统字体或导入的外部字体
+    pub font: Option<FontCfg>,
+}
+
+/// 界面字体选择：`kind` 为 `default` / `system` / `custom`
+#[derive(Deserialize, Serialize, Default, Clone, PartialEq, Debug)]
+#[serde(default, rename_all = "camelCase")]
+pub struct FontCfg {
+    pub kind: Option<String>,
+    /// `kind == "system"` 时的字体族名
+    pub family: Option<String>,
+    /// `kind == "custom"` 时 `fonts/` 里的文件名
+    pub file: Option<String>,
+    /// `kind == "custom"` 时的展示名（文件主名）
+    pub label: Option<String>,
 }
 
 /// 自定义配色的两个色值（hex 字符串，如 `#8b5cf6`）

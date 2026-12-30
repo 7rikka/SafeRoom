@@ -228,8 +228,43 @@ impl MotionEase {
     }
 }
 
-/// 字号四档（对应主线 `FONT_SCALES`）
-pub const FONT_ZOOMS: [f32; 4] = [0.9, 1.0, 1.12, 1.25];
+/// 字号滑块范围（对应主线 `FONT_ZOOM_MIN_PCT` / `FONT_ZOOM_MAX_PCT`：80% ~ 150%，1% 步进）
+pub const ZOOM_MIN: f32 = 0.8;
+pub const ZOOM_MAX: f32 = 1.5;
+
+/// 把任意倍率收进 80%~150% 并按 1% 对齐（对应主线 `clampZoom`）
+pub fn clamp_zoom(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 1.0;
+    }
+    let pct = (value * 100.0).round().clamp(ZOOM_MIN * 100.0, ZOOM_MAX * 100.0);
+    pct / 100.0
+}
+
+/// 读取持久化的字号：新版本存倍率字符串（`"1.12"`），旧版本存的档位 key
+/// （`sm` / `md` / `lg` / `xl`）仍然认。
+pub fn parse_zoom(raw: Option<&str>) -> f32 {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 1.0;
+    };
+    match raw {
+        "sm" => return 0.9,
+        "md" => return 1.0,
+        "lg" => return 1.12,
+        "xl" => return 1.25,
+        _ => {}
+    }
+    match raw.parse::<f32>() {
+        Ok(z) if z.is_finite() && z > 0.0 => clamp_zoom(z),
+        _ => 1.0,
+    }
+}
+
+/// 落盘用的倍率字符串（`1` / `1.12`），和主线存进 localStorage 的格式一致。
+pub fn zoom_str(zoom: f32) -> String {
+    let z = clamp_zoom(zoom);
+    format!("{}", ((z * 100.0).round() / 100.0))
+}
 
 /// 列表显示方式（对应主线 `VIEW_MODES`：表格 / 大图 / 缩略图）
 pub const VIEW_MODE_KEYS: [&str; 3] = ["list", "grid", "thumb"];
@@ -242,8 +277,8 @@ pub struct Appearance {
     pub accent: Accent,
     /// 自定义配色的两色（`accent == Accent::Custom` 时生效）
     pub accent_custom: [Color; 2],
-    /// 0 = 90% / 1 = 100% / 2 = 112% / 3 = 125%
-    pub font_scale: usize,
+    /// 界面缩放倍率：预设档 0.9 / 1.0 / 1.12 / 1.25，滑块 0.8 ~ 1.5 按 1% 连续调
+    pub zoom: f32,
     pub motion: MotionEffect,
     pub motion_ms: u32,
     pub ease: MotionEase,
@@ -262,7 +297,7 @@ impl Default for Appearance {
             skin: Skin::Wuli,
             accent: Accent::Violet,
             accent_custom: Accent::default_custom(),
-            font_scale: 1,
+            zoom: 1.0,
             motion: MotionEffect::Scale,
             motion_ms: 260,
             ease: MotionEase::Standard,
@@ -273,9 +308,9 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    /// 整体缩放倍率（对应主线 `FONT_SCALES[i].zoom`，走 `Cx::zoom`）
+    /// 整体缩放倍率（对应主线 `html { zoom }`，走 `Cx::zoom`）
     pub fn zoom(&self) -> f32 {
-        FONT_ZOOMS[self.font_scale.min(3)]
+        clamp_zoom(self.zoom)
     }
     pub fn motion_ms(&self) -> u32 {
         self.motion_ms.clamp(100, 600)

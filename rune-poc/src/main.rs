@@ -41,6 +41,7 @@ mod tags;
 mod vanilla;
 mod data;
 mod favorites;
+mod fonts;
 mod friend_servers;
 mod game;
 mod groups;
@@ -590,7 +591,26 @@ struct App {
     set_scroll_off: f32,
     /// 更新地址输入框是否处于编辑态（聚焦过才启用保存）
     set_url_edited: bool,
-    set_font_scale: usize,
+    set_zoom: f32,
+    /// 字号滑块拖动中：只预览一行示例文字，松手才把整页缩放应用上去
+    zoom_dragging: bool,
+    /// 界面字体（对齐主线 `l4d2.font`）：0 默认 / 1 系统字体 / 2 导入的外部字体
+    font_kind: u8,
+    font_family: String,
+    font_file: String,
+    font_label: String,
+    /// 等下一帧把字体应用到窗口（`poll` 里调 `tx.set_font_families`）
+    font_apply_pending: bool,
+    /// 已注册到 Rune 的自定义字体：文件名 → sans 字体栈
+    font_faces: HashMap<String, String>,
+    /// 设置页字体列表摊平后的行（搜索词 / 已导入列表变化时重建）
+    font_rows: Vec<fonts::FontRow>,
+    /// 字体行还没加载（首次进设置页时再枚举系统字体，不拖慢启动）
+    font_rows_stale: bool,
+    /// 有新的已导入字体还没注册进 Rune（列表里按各自字体预览用）
+    font_preview_pending: bool,
+    /// 字体搜索框
+    set_font_search: rune::TextEdit,
     set_motion: usize,
     set_motion_ms: u32,
     set_ease: usize,
@@ -887,7 +907,11 @@ impl App {
                 Accent::ALL[self.set_accent]
             },
             accent_custom: self.set_accent_custom,
-            font_scale: self.set_font_scale.min(theme::FONT_ZOOMS.len() - 1),
+            zoom: if self.zoom_dragging {
+                self.applied.zoom
+            } else {
+                theme::clamp_zoom(self.set_zoom)
+            },
             motion: MotionEffect::ALL[self.set_motion.min(MotionEffect::ALL.len() - 1)],
             motion_ms: self.set_motion_ms.clamp(100, 600),
             ease: MotionEase::ALL[self.set_ease.min(MotionEase::ALL.len() - 1)],
@@ -924,7 +948,7 @@ impl App {
             a: Some(ca),
             b: Some(cb),
         });
-        self.settings.font_scale = Some(["sm", "md", "lg", "xl"][app.font_scale.min(3)].to_owned());
+        self.settings.font_scale = Some(theme::zoom_str(app.zoom));
         self.settings.view_mode = Some(theme::VIEW_MODE_KEYS[app.view_mode.min(2)].to_owned());
         self.settings.page_motion = Some(app.motion.key().to_owned());
         self.settings.page_motion_ms = Some(app.motion_ms);
@@ -2694,6 +2718,7 @@ impl App {
             return;
         }
         let url = uc.url.clone();
+        let sha = uc.sha256.clone();
         self.app_dl_busy = true;
         self.app_dl_cancel.store(false, Ordering::Relaxed);
         self.update_banner = Some(app_update::Banner {
@@ -2711,7 +2736,7 @@ impl App {
             *g = None;
         }
         std::thread::spawn(move || {
-            let res = app_update::download(&url, &cfg, &prog, &cancel);
+            let res = app_update::download(&url, sha.as_deref(), &cfg, &prog, &cancel);
             if let Ok(mut g) = slot.lock() {
                 *g = Some(res);
             }
@@ -4406,7 +4431,15 @@ impl App {
         self.set_accent_custom = Accent::default_custom();
         self.set_accent_pick = None;
         self.set_show_proxy_pass = false;
-        self.set_font_scale = 1;
+        self.set_zoom = 1.0;
+        self.zoom_dragging = false;
+        self.font_kind = 0;
+        self.font_family.clear();
+        self.font_file.clear();
+        self.font_label.clear();
+        self.font_apply_pending = true;
+        self.set_font_search = rune::TextEdit::new("");
+        self.refresh_font_rows();
         self.set_motion = 2;
         self.set_motion_ms = 260;
         self.set_ease = 0;
@@ -4981,6 +5014,127 @@ impl App {
         } else {
             "已切回稳定版频道"
         });
+    }
+
+    /* ---------- 界面字体（对齐主线 useFont / FontPicker） ---------- */
+
+    fn persist_font(&mut self) {
+        self.settings.font = Some(data::FontCfg {
+            kind: Some(
+                match self.font_kind {
+                    1 => "system",
+                    2 => "custom",
+                    _ => "default",
+                }
+                .to_owned(),
+            ),
+            family: (self.font_kind == 1).then(|| self.font_family.clone()),
+            file: (self.font_kind == 2).then(|| self.font_file.clone()),
+            label: (self.font_kind == 2).then(|| self.font_label.clone()),
+        });
+        self.font_apply_pending = true;
+    }
+
+    fn pick_default_font(&mut self) {
+        self.font_kind = 0;
+        self.persist_font();
+    }
+
+    fn pick_system_font(&mut self, family: &str) {
+        self.font_kind = 1;
+        self.font_family = family.to_owned();
+        self.persist_font();
+    }
+
+    fn pick_custom_font(&mut self, file: &str, label: &str) {
+        self.font_kind = 2;
+        self.font_file = file.to_owned();
+        self.font_label = label.to_owned();
+        self.persist_font();
+    }
+
+    fn remove_custom_font(&mut self, file: &str) {
+        match fonts::remove(file) {
+            Ok(()) => {
+                self.font_faces.remove(file);
+                if self.font_kind == 2 && self.font_file == file {
+                    self.font_kind = 0;
+                    self.persist_font();
+                }
+                self.refresh_font_rows();
+                self.toast(format!("已移除导入的字体 {file}"));
+            }
+            Err(e) => self.toast_err(e),
+        }
+    }
+
+    fn import_font_file(&mut self, path: &str) {
+        match fonts::import(path) {
+            Ok(cf) => {
+                self.toast(format!("已导入字体 {}", cf.label));
+                self.pick_custom_font(&cf.file, &cf.label);
+                self.font_preview_pending = true;
+                self.refresh_font_rows();
+            }
+            Err(e) => self.toast_err(e),
+        }
+    }
+
+    /// 重建设置页字体列表的行（搜索词变了、导入 / 移除了字体时调用；每帧不重复扫盘）
+    fn refresh_font_rows(&mut self) {
+        self.font_rows = fonts::rows(
+            &self.set_font_search.text,
+            &fonts::list_custom(),
+            fonts::system_families(),
+        );
+        self.font_rows_stale = false;
+    }
+
+    /// 把已导入的字体都注册进 Rune，让字体列表里每一项能按自己的字体预览。
+    /// 与当前生效字体共用 `font_faces` 缓存（文件名 → sans 字体栈）。
+    fn register_font_previews(&mut self, tx: &mut Tx) {
+        for cf in fonts::list_custom() {
+            if self.font_faces.contains_key(&cf.file) {
+                continue;
+            }
+            let Ok(bytes) = fonts::read_custom(&cf.file) else {
+                continue;
+            };
+            if let Some(first) = tx.add_font(bytes).into_iter().next() {
+                self.font_faces
+                    .insert(cf.file, fonts::family_stack(&first));
+            }
+        }
+    }
+
+    /// 当前字体对应的 Rune sans 字体栈。自定义字体首次用到时读文件字节注册进 Rune
+    /// （`tx.add_font` 返回字体自带的族名），按文件名缓存，不用每次读盘。
+    fn font_sans(&mut self, tx: &mut Tx) -> String {
+        match self.font_kind {
+            1 => fonts::family_stack(&self.font_family),
+            2 => {
+                let file = self.font_file.clone();
+                if file.is_empty() {
+                    return fonts::DEFAULT_SANS.to_owned();
+                }
+                if let Some(stack) = self.font_faces.get(&file) {
+                    return stack.clone();
+                }
+                match fonts::read_custom(&file) {
+                    Ok(bytes) => {
+                        let families = tx.add_font(bytes);
+                        let stack = families
+                            .first()
+                            .map(|f| fonts::family_stack(f))
+                            .unwrap_or_else(|| fonts::DEFAULT_SANS.to_owned());
+                        self.font_faces.insert(file, stack.clone());
+                        stack
+                    }
+                    Err(_) => fonts::DEFAULT_SANS.to_owned(),
+                }
+            }
+            _ => fonts::DEFAULT_SANS.to_owned(),
+        }
     }
 
     fn toggle_auto_check_update(&mut self, on: bool) {
@@ -7173,7 +7327,8 @@ fn init() -> App {
     let set_key_input = rune::TextEdit::new(settings.steam_api_key.as_deref().unwrap_or(""));
     let set_proxy_input = rune::TextEdit::new(settings.proxy.as_deref().unwrap_or(""));
     let proxy_tab_http = settings.proxy_mode.as_deref() == Some("http");
-    let set_update_url = rune::TextEdit::new(settings.update_url.as_deref().unwrap_or(""));
+    let set_update_url =
+        rune::TextEdit::new(&crate::diag::editable_update_url(&settings));
     let set_gamedir_input = rune::TextEdit::new("");
     let set_args_input = rune::TextEdit::new(settings.launch_options.as_deref().unwrap_or(""));
     let set_ipopt = settings
@@ -7236,12 +7391,16 @@ fn init() -> App {
             .map(|a| Accent::ALL.iter().position(|x| *x == a).unwrap_or(0))
             .unwrap_or(0)
     };
-    let set_font_scale = match settings.font_scale.as_deref() {
-        Some("sm") => 0,
-        Some("lg") => 2,
-        Some("xl") => 3,
-        _ => 1,
+    let set_zoom = theme::parse_zoom(settings.font_scale.as_deref());
+    let font_cfg = settings.font.clone().unwrap_or_default();
+    let font_kind = match font_cfg.kind.as_deref() {
+        Some("system") if font_cfg.family.as_deref().is_some_and(|s| !s.trim().is_empty()) => 1,
+        Some("custom") if font_cfg.file.as_deref().is_some_and(|s| !s.trim().is_empty()) => 2,
+        _ => 0,
     };
+    let font_family = font_cfg.family.unwrap_or_default();
+    let font_file = font_cfg.file.unwrap_or_default();
+    let font_label = font_cfg.label.unwrap_or_default();
     let set_view_mode = match settings.view_mode.as_deref() {
         Some("grid") => 1,
         Some("thumb") => 2,
@@ -7281,7 +7440,7 @@ fn init() -> App {
             Accent::ALL[set_accent]
         },
         accent_custom: set_accent_custom,
-        font_scale: set_font_scale,
+        zoom: set_zoom,
         motion: MotionEffect::ALL[set_motion.min(MotionEffect::ALL.len() - 1)],
         motion_ms: set_motion_ms,
         ease: MotionEase::ALL[set_ease.min(MotionEase::ALL.len() - 1)],
@@ -7472,7 +7631,18 @@ fn init() -> App {
         set_sec_stack_y: 0.0,
         set_scroll_off: 0.0,
         set_url_edited: false,
-        set_font_scale,
+        set_zoom,
+        zoom_dragging: false,
+        font_kind,
+        font_family,
+        font_file,
+        font_label,
+        font_apply_pending: font_kind != 0,
+        font_faces: HashMap::new(),
+        font_rows: Vec::new(),
+        font_rows_stale: true,
+        font_preview_pending: true,
+        set_font_search: rune::TextEdit::new(""),
         set_motion,
         set_motion_ms,
         set_ease,
@@ -7760,10 +7930,10 @@ fn init() -> App {
                 "light" => app.set_dark = false,
                 "wuli" => app.set_skin = 1,
                 "liubai" => app.set_skin = 0,
-                "sm" => app.set_font_scale = 0,
-                "md" => app.set_font_scale = 1,
-                "lg" => app.set_font_scale = 2,
-                "xl" => app.set_font_scale = 3,
+                "sm" => app.set_zoom = 0.9,
+                "md" => app.set_zoom = 1.0,
+                "lg" => app.set_zoom = 1.12,
+                "xl" => app.set_zoom = 1.25,
                 "grid" => app.set_view_mode = 1,
                 "list" => app.set_view_mode = 0,
                 "thumb" => app.set_view_mode = 2,
@@ -7977,6 +8147,19 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
+    if s.font_apply_pending {
+        s.font_apply_pending = false;
+        let sans = s.font_sans(tx);
+        tx.set_font_families(sans, fonts::MONO_STACK);
+    }
+    if s.font_preview_pending && s.nav == 5 {
+        s.font_preview_pending = false;
+        s.register_font_previews(tx);
+    }
+    // 系统字体枚举和已导入字体扫描都留到第一次真正看设置页时再做，别拖慢启动
+    if s.font_rows_stale && s.nav == 5 {
+        s.refresh_font_rows();
+    }
     if !s.win_restored {
         s.win_restored = true;
         window_state::restore(tx, s.settings.window_state);
@@ -9486,7 +9669,7 @@ fn main() {
         .on_close_request(|s: &mut App, tx: &mut Tx| s.handle_close_request(tx))
         .centered()
         .on_window_event(|s, event, tx| {
-            window_state::observe(event, tx.window_maximized());
+            window_state::observe(event, tx.window_maximized(), tx.window_visible());
             if let rune::WindowEvent::Key(ev) = event {
                 let combo = s.settings.debug_shortcut.as_deref().unwrap_or("Ctrl+F12");
                 let recent = s

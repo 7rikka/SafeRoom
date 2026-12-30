@@ -41,7 +41,14 @@ fn memory() -> &'static Mutex<Memory> {
 }
 
 /// `on_window_event` 钩子调用：只记内存，不碰磁盘。
-pub fn observe(event: &rune::WindowEvent, maximized: bool) {
+///
+/// `visible` 是 `tx.window_visible()`：最小化 / 隐藏时为 false。最小化时 Windows 会把窗口
+/// 挪到 (-32000, -32000)、尺寸换成任务栏图标大小，这不是用户放窗口的位置——记下来会让
+/// 下次启动判成「不在任何显示器上」（对齐主线 b6803c6 的修复）。
+pub fn observe(event: &rune::WindowEvent, maximized: bool, visible: bool) {
+    if !visible {
+        return;
+    }
     let Ok(mut m) = memory().lock() else { return };
     m.maximized = maximized;
     match event {

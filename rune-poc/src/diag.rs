@@ -8,7 +8,95 @@ use serde_json::Value;
 use crate::data::SettingsFile;
 use crate::netstat::{self, NetKind};
 
-pub const DEFAULT_UPDATE_URL: &str = "https://server.l4d2game.workers.dev/latest.json";
+/// 没在设置里填地址时用的默认位置：GitHub 仓库根目录的 `latest.json`（原始线路）。
+pub const DEFAULT_UPDATE_URL: &str =
+    "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+/// 旧版本的默认地址（内置 Worker）。老配置里存的如果还是这个值，视同「没填」，
+/// 改走新的 GitHub 线路——否则老用户升级后会一直停在旧地址上，拿不到新清单。
+pub const LEGACY_UPDATE_URL: &str = "https://server.l4d2game.workers.dev/latest.json";
+/// 国内能用的 GitHub 中转（URL 前缀式：`https://<中转>/<原始完整地址>`）。
+/// 只收录实测能通、同时支持仓库 raw 文件与 Release 附件的；中转没有 SLA，
+/// 所以永远排在原始线路之后当兜底。只对公开仓库有效，不能带 token 用。
+pub const GITHUB_MIRRORS: [&str; 4] = [
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://ghproxy.net/",
+    "https://ghproxy.com/",
+];
+
+/// 给定一个 GitHub 原始地址，按优先级列出候选线路：原始线路 → 各中转。
+///
+/// - 不是 GitHub 的地址（用户在设置里填的自定义静态站）原样返回一条，不套中转；
+/// - 中转是「把完整 URL 拼在前面」的形式，`raw.githubusercontent.com` 的清单和
+///   `github.com` 的 Release 附件都认；
+/// - jsDelivr 只能取仓库文件、取不到 Release 附件，而且缓存较久，所以只给清单
+///   地址追加一条当最后兜底。重复地址会去掉，保持首次出现的顺序。
+pub fn candidate_urls(primary: &str) -> Vec<String> {
+    let primary = primary.trim();
+    let mut urls = vec![primary.to_string()];
+    if !is_github_url(primary) {
+        return urls;
+    }
+    for mirror in GITHUB_MIRRORS {
+        let wrapped = format!("{mirror}{primary}");
+        if !urls.contains(&wrapped) {
+            urls.push(wrapped);
+        }
+    }
+    if let Some(jsdelivr) = jsdelivr_url(primary) {
+        if !urls.contains(&jsdelivr) {
+            urls.push(jsdelivr);
+        }
+    }
+    urls
+}
+
+/// 只有 GitHub 的地址才派生中转：仓库文件（raw）或 Release 附件（github.com）。
+fn is_github_url(url: &str) -> bool {
+    url.starts_with("https://raw.githubusercontent.com/")
+        || url.starts_with("https://github.com/")
+}
+
+/// `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`
+/// → `https://cdn.jsdelivr.net/gh/<owner>/<repo>@<branch>/<path>`
+fn jsdelivr_url(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("https://raw.githubusercontent.com/")?;
+    let mut parts = rest.splitn(4, '/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    let branch = parts.next().filter(|s| !s.is_empty())?;
+    let path = parts.next().filter(|s| !s.is_empty())?;
+    Some(format!(
+        "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
+    ))
+}
+
+/// 实际要请求的清单地址：没填、或还留着旧版内置 Worker 地址时用默认的 GitHub 原始线路。
+pub fn configured_update_url(settings: &SettingsFile) -> String {
+    let raw = trimmed(&settings.update_url).unwrap_or("");
+    if raw.is_empty() || raw == LEGACY_UPDATE_URL {
+        DEFAULT_UPDATE_URL.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// 设置页里显示的更新地址：旧版内置地址不当成用户填的，显示成空（占位符即默认）。
+pub fn editable_update_url(settings: &SettingsFile) -> String {
+    match trimmed(&settings.update_url) {
+        Some(raw) if raw != LEGACY_UPDATE_URL => raw.to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// Rune 版读 latest.json 里自己的频道：设置里的「稳定版 / 测试版」映射到
+/// `rune` / `rune-beta`（主线读 `stable` / `beta`，两套安装包分开发）。
+fn rune_channel(settings: &SettingsFile) -> &'static str {
+    match settings.update_channel.as_deref() {
+        Some("beta") => "rune-beta",
+        _ => "rune",
+    }
+}
 const API_URL: &str = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 const QUERY_API_URL: &str = "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/";
 const RELAY_DEFAULT: &str = "https://queryfile.l4d2game.workers.dev";
@@ -343,11 +431,48 @@ fn run_checks(settings: &SettingsFile) -> Vec<CheckItem> {
                             }
                         }
                         _ => {
-                            let url = trimmed(&settings.update_url)
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| DEFAULT_UPDATE_URL.to_owned());
-                            let out = probe_get(&a, &url);
-                            finish(*id, label, url, started, out, "检查更新".into())
+                            let primary = configured_update_url(settings);
+                            let candidates = candidate_urls(&primary);
+                            let mut first_failure: Option<(String, ureq::Error)> = None;
+                            for (index, candidate) in candidates.iter().enumerate() {
+                                match a.get(candidate).call() {
+                                    Ok(resp) => {
+                                        let code = resp.status().as_u16();
+                                        let detail = if index == 0 {
+                                            "检查更新（原始线路）"
+                                        } else {
+                                            "检查更新（中转线路）"
+                                        };
+                                        return finish(
+                                            *id,
+                                            label,
+                                            candidate.clone(),
+                                            started,
+                                            Ok(code),
+                                            detail.into(),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        if first_failure.is_none() {
+                                            first_failure = Some((candidate.clone(), e));
+                                        }
+                                    }
+                                }
+                            }
+                            match first_failure {
+                                // 全部失败时把第一条（原始线路）的失败原因报出去
+                                Some((target, err)) => {
+                                    finish(*id, label, target, started, Err(err), String::new())
+                                }
+                                None => finish(
+                                    *id,
+                                    label,
+                                    primary,
+                                    started,
+                                    Ok(0),
+                                    String::new(),
+                                ),
+                            }
                         }
                     }
                 })
@@ -402,6 +527,8 @@ pub struct UpdateCheck {
     pub notes: Option<String>,
     pub published_at: Option<String>,
     pub url: String,
+    /// 安装包 SHA-256（64 位小写十六进制）。缺了下载时直接拒绝。
+    pub sha256: Option<String>,
     pub size: Option<u64>,
 }
 
@@ -458,25 +585,18 @@ fn parse_latest(text: &str, channel: &str, current: &str) -> Result<UpdateCheck,
         notes: entry.get("notes").and_then(|v| v.as_str()).map(str::to_owned),
         published_at: entry.get("pubDate").and_then(|v| v.as_str()).map(str::to_owned),
         size: asset.and_then(|a| a.get("size")).and_then(|v| v.as_u64()),
+        sha256: asset
+            .and_then(|a| a.get("sha256"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
         latest,
         url,
     })
 }
 
-/// 查一次更新：读 `latest.json`、比版本号。
-pub fn check_update(settings: &SettingsFile, current: &str) -> Result<UpdateCheck, String> {
-    let channel = match settings.update_channel.as_deref() {
-        Some("beta") => "beta",
-        _ => "stable",
-    };
-    let url = trimmed(&settings.update_url)
-        .map(str::to_owned)
-        .unwrap_or_else(|| DEFAULT_UPDATE_URL.to_owned());
-    if !url.to_ascii_lowercase().starts_with("http://") && !url.to_ascii_lowercase().starts_with("https://") {
-        return Err("更新地址要以 http:// 或 https:// 开头".to_owned());
-    }
-    let a = agent(settings, Duration::from_secs(12), Duration::from_secs(5));
-    let resp = a.get(&url).call().map_err(|e| format!("连不上更新服务器：{}", classify(&e)))?;
+/// 从单条线路拉 `latest.json` 并解析。
+fn fetch_latest(a: &ureq::Agent, url: &str, channel: &str, current: &str) -> Result<UpdateCheck, String> {
+    let resp = a.get(url).call().map_err(|e| format!("连不上更新服务器：{}", classify(&e)))?;
     let code = resp.status().as_u16();
     if code == 404 {
         return Err("更新地址上没有 latest.json（404）：检查「设置 → 更新」里的地址".to_owned());
@@ -487,6 +607,32 @@ pub fn check_update(settings: &SettingsFile, current: &str) -> Result<UpdateChec
     let text = netstat::read_text(resp, NetKind::Update, 1024 * 1024)
         .map_err(|e| format!("读更新信息失败：{e}"))?;
     parse_latest(&text, channel, current)
+}
+
+/// 查一次更新：按 `candidate_urls` 的顺序逐条尝试（原始 GitHub 线路先试，失败再依次走
+/// 中转），拿到第一份能解析的清单就返回。只填了一条的自定义地址不会套中转。
+pub fn check_update(settings: &SettingsFile, current: &str) -> Result<UpdateCheck, String> {
+    let channel = rune_channel(settings);
+    let url = configured_update_url(settings);
+    if !url.to_ascii_lowercase().starts_with("http://") && !url.to_ascii_lowercase().starts_with("https://") {
+        return Err("更新地址要以 http:// 或 https:// 开头".to_owned());
+    }
+    let a = agent(settings, Duration::from_secs(12), Duration::from_secs(5));
+    let candidates = candidate_urls(&url);
+    if candidates.len() == 1 {
+        return fetch_latest(&a, &candidates[0], channel, current);
+    }
+    let mut failures = Vec::new();
+    for candidate in &candidates {
+        match fetch_latest(&a, candidate, channel, current) {
+            Ok(info) => return Ok(info),
+            Err(err) => failures.push(format!("  {candidate}\n    {err}")),
+        }
+    }
+    Err(format!(
+        "所有更新线路都没拿到 latest.json：\n{}",
+        failures.join("\n")
+    ))
 }
 
 /* ---------------- saferoom:// 协议注册 ---------------- */

@@ -50,13 +50,44 @@ pub fn parse_id(input: &str) -> Option<String> {
 /// 只有 `proxyMode == "http"`（或旧配置未写 proxyMode）且填了地址才走代理，
 /// 用户名/密码以 `user:pass@host:port` 拼进代理地址（HTTP Basic）。
 pub fn agent(settings: &SettingsFile) -> ureq::Agent {
+    build_agent(
+        settings,
+        Duration::from_secs(20),
+        false,
+        true,
+    )
+}
+
+/// 更新包下载专用 agent：全局超时放宽到 10 分钟（几十兆走代理可能很慢），
+/// 且按全局代理 / 直连走、不经过 Steam 浏览加速（本机加速代理只放行 Steam 域名）。
+pub fn download_agent(settings: &SettingsFile) -> ureq::Agent {
+    build_agent(
+        settings,
+        Duration::from_secs(600),
+        true,
+        false,
+    )
+}
+
+fn build_agent(
+    settings: &SettingsFile,
+    timeout_global: Duration,
+    relax_status: bool,
+    use_accel: bool,
+) -> ureq::Agent {
     let mut b = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout_global))
         .user_agent("SafeRoom/0.0.1 (Rune prototype)");
+    if relax_status {
+        // 4xx / 5xx 交给调用方按状态码处理（读响应体里的错误说明），不直接当 Err 抛出
+        b = b
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(6)));
+    }
     let disabled = settings.proxy_mode.as_deref() == Some("none");
     // Steam 浏览加速开启时，所有本程序的请求先过本机回环代理，由其按白名单转发；
     // 否则按全局 HTTP 代理设置走。
-    let accel = if settings.steam_accel == Some(true) {
+    let accel = if use_accel && settings.steam_accel == Some(true) {
         // 加速代理还没起来（或独立调用）时退回用户已配的本机代理，避免 Steam 接口直连超时
         crate::accel::proxy_url().or_else(|| {
             settings

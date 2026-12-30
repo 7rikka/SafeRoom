@@ -12,6 +12,7 @@ use crate::icons::{
     GRID, IMPORT, INFO, LAYERS, LINK, LIST, MOON, PACKAGE, PALETTE, PENCIL, PLAY, PLUS, PROXY, REFRESH,
     SERVERS, SHIELD, STEAMID, SUN, TAG, TRASH, UPDATE, VERIFY, WRENCH, X,
 };
+use crate::icons::SEARCH;
 use crate::theme::{BtnKind, button, neutral_chip};
 use super::library::toggle_switch;
 use crate::App;
@@ -1409,6 +1410,310 @@ const ACCENT_PALETTE: [&str; 28] = [
     "#475569", "#1e293b", "#0f172a", "#ffffff",
 ];
 
+/// 当前界面字体的展示名（对齐主线 `FontPicker.currentLabel`）
+fn font_current_label(s: &App) -> String {
+    match s.font_kind {
+        1 if !s.font_family.is_empty() => s.font_family.clone(),
+        2 if !s.font_label.is_empty() => s.font_label.clone(),
+        _ => "默认字体".to_owned(),
+    }
+}
+
+/// 字体文件大小：≥1 MB 按 MB 显示，否则四舍五入到 KB（最小 1 KB）
+fn font_size_label(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+    } else {
+        format!("{} KB", ((bytes as f64 / 1024.0).round() as u64).max(1))
+    }
+}
+
+/// 列表项按自己的字体预览：系统字体按族名，已导入字体用注册后回报的族名；
+/// 还没注册好（或读不出来）就退回默认字体。缺字自动退到 sans 栈。
+fn font_preview_family(s: &App, file: Option<&str>, name: Option<&str>) -> rune::Family {
+    if let Some(stack) = file.and_then(|f| s.font_faces.get(f)) {
+        return rune::Family::intern(stack);
+    }
+    match name {
+        Some(n) => rune::Family::intern(n),
+        None => rune::Family::Sans,
+    }
+}
+
+/// 字体列表里的一项：名字（按目标字体渲染）+ 可选说明 + 选中时的勾。
+fn font_item(
+    k: &Kit,
+    active: bool,
+    name: &str,
+    desc: Option<&str>,
+    family: rune::Family,
+    press: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
+    let c = &k.c;
+    let mut it = row()
+        .w_full()
+        .h(34.0)
+        .px(9.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if active {
+            accent_soft()
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, if active { accent_line() } else { Color::TRANSPARENT })
+        .hover_fill(crate::theme::tok::hover())
+        .cursor(rune::Cursor::Pointer)
+        .label(name.to_owned())
+        .on_press(press)
+        .child(
+            col().w(0.0).grow(1.0).min_w(0.0).child(
+                text(name.to_owned())
+                    .font(TextStyle::new(13.0, 400.0).family(family))
+                    .color(if active {
+                        accent_text()
+                    } else {
+                        c.text_base
+                    })
+                    .truncate(),
+            ),
+        );
+    if let Some(d) = desc {
+        it = it.child(
+            text(d.to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(if active {
+                    accent_text().alpha(0.72)
+                } else {
+                    c.text_faint
+                })
+                .truncate(),
+        );
+    }
+    if active {
+        it = it.child(icon(&CHECK, 13.0).color(accent_text()));
+    }
+    it
+}
+
+/// 设置页「字体」一栏（对齐主线 `c7e3cb2` / `FontPicker.vue`）：
+/// 预览条 → 搜索 + 导入 → 虚拟滚动的字体列表 → 说明。
+fn font_body(s: &App, k: &Kit) -> Vec<El> {
+    let c = &k.c;
+
+    // 预览条：文字继承当前生效的界面字体
+    let preview = row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .px(12.0)
+        .py(9.0)
+        .radius(8.0)
+        .border(1.0, c.border_base)
+        .fill(crate::theme::tok::panel2())
+        .child(
+            col().w(0.0).grow(1.0).min_w(0.0).child(
+                text("安全屋 SafeRoom · 字体预览 Aa 0123".to_owned())
+                    .font(TextStyle::new(16.0, 600.0).lh(21.6))
+                    .color(c.text_base)
+                    .truncate(),
+            ),
+        )
+        .child(chip_accent(&font_current_label(s), k));
+
+    // 搜索框 + 导入按钮
+    let mut search = TextInput::new(&s.set_font_search)
+        .placeholder("搜索系统字体或已导入字体")
+        .leading_icon(&SEARCH)
+        .width(None)
+        .height(32.0)
+        .text_style(TextStyle::new(12.5, 400.0));
+    if !s.set_font_search.text.is_empty() {
+        search = search.clear_button();
+    }
+    let tools = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            row().w(0.0).grow(1.0).min_w(0.0).child(
+                search
+                    .on_edit(|s: &mut App| &mut s.set_font_search)
+                    .on_change(|s: &mut App, _tx: &mut Tx| s.refresh_font_rows())
+                    .on_action(|s: &mut App, _tx: &mut Tx| {
+                        s.set_font_search = TextEdit::new("");
+                        s.refresh_font_rows();
+                    })
+                    .build(k)
+                    .key("set-font-search"),
+            ),
+        )
+        .child(
+            row()
+                .h(32.0)
+                .px(11.0)
+                .gap(5.0)
+                .center_y()
+                .radius(8.0)
+                .border(1.0, c.border_base)
+                .fill(crate::theme::tok::panel2())
+                .hover_fill(crate::theme::tok::panel3())
+                .hover_border(c.border_strong)
+                .cursor(rune::Cursor::Pointer)
+                .label("导入字体文件")
+                .on_press(|_s: &mut App, tx: &mut Tx| {
+                    let options = rune::FileDialogOptions {
+                        title: "选择字体文件".to_owned(),
+                        filters: vec![(
+                            "字体文件 (ttf / otf / woff / woff2)".to_owned(),
+                            vec![
+                                "ttf".to_owned(),
+                                "otf".to_owned(),
+                                "woff".to_owned(),
+                                "woff2".to_owned(),
+                            ],
+                        )],
+                        ..Default::default()
+                    };
+                    tx.open_file(options, |s: &mut App, result, _tx| {
+                        if let Ok(Some(path)) = result {
+                            s.import_font_file(&path.to_string_lossy());
+                        }
+                    });
+                })
+                .child(icon(&IMPORT, 13.0).color(c.text_muted))
+                .child(
+                    text("导入字体文件…".to_owned())
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(c.text_muted),
+                ),
+        );
+
+    // 字体列表：固定最高 292px 自己滚，虚拟列表只挂视口里那十几行（系统字体有两百多项）
+    let list = col()
+        .key("set-font-list")
+        .w_full()
+        .max_h(292.0)
+        .px(4.0)
+        .py(4.0)
+        .radius(8.0)
+        .border(1.0, c.border_base)
+        .fill(crate::theme::tok::panel2())
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col().key("set-font-rows").w_full().virtual_rows(
+                s.font_rows.len(),
+                34.0,
+                |s: &App, i| std::borrow::Cow::Borrowed(s.font_rows[i].key()),
+                font_row,
+            ),
+        );
+
+    vec![
+        preview,
+        tools,
+        list,
+        note(
+            k,
+            "选系统已安装的字体，或导入外部字体文件（ttf / otf / woff / woff2，会复制进配置目录的 `fonts` 文件夹，原文件不动）。列表里每一项都按自己的字体预览，点一下立刻生效；等宽字体（代码、路径）不受影响。",
+        ),
+    ]
+}
+
+/// 字体列表的一行（虚拟列表按索引构建，只拿 `&App`）
+fn font_row(s: &App, i: usize) -> El {
+    let k = &s.kit;
+    let c = &k.c;
+    let Some(row_data) = s.font_rows.get(i) else {
+        return el();
+    };
+    match row_data {
+        crate::fonts::FontRow::Default => {
+            let active = s.font_kind == 0;
+            font_item(
+                k,
+                active,
+                "默认字体",
+                Some("Segoe UI · 微软雅黑"),
+                rune::Family::Sans,
+                |s: &mut App, _tx: &mut Tx| s.pick_default_font(),
+            )
+        }
+        crate::fonts::FontRow::Group { label, .. } => col()
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .justify_center()
+            .child(
+                text((*label).to_owned())
+                    .font(TextStyle::new(10.5, 600.0).tracking(0.2))
+                    .color(c.text_faint),
+            ),
+        crate::fonts::FontRow::Custom(cf) => {
+            let active = s.font_kind == 2 && s.font_file == cf.file;
+            let family = font_preview_family(s, Some(&cf.file), None);
+            let label = cf.label.clone();
+            let desc = format!("{} · {}", font_size_label(cf.size), cf.file);
+            let file_a = cf.file.clone();
+            let label_a = cf.label.clone();
+            let file_b = cf.file.clone();
+            let label_b = cf.label.clone();
+            row()
+                .w_full()
+                .gap(2.0)
+                .center_y()
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(font_item(
+                        k,
+                        active,
+                        &label,
+                        Some(&desc),
+                        family,
+                        move |s: &mut App, _tx: &mut Tx| s.pick_custom_font(&file_a, &label_a),
+                    )),
+                )
+                .child(
+                    row()
+                        .size(30.0, 30.0)
+                        .center()
+                        .radius(7.0)
+                        .hover_fill(danger_soft())
+                        .cursor(rune::Cursor::Pointer)
+                        .label(format!("移除字体 {label_b}"))
+                        .on_press(move |s: &mut App, _tx: &mut Tx| s.remove_custom_font(&file_b))
+                        .child(icon(&TRASH, 13.0).color(c.text_faint)),
+                )
+        }
+        crate::fonts::FontRow::System(name) => {
+            let active = s.font_kind == 1 && s.font_family == *name;
+            let family = font_preview_family(s, None, Some(name));
+            let n = name.clone();
+            font_item(
+                k,
+                active,
+                name,
+                None,
+                family,
+                move |s: &mut App, _tx: &mut Tx| s.pick_system_font(&n),
+            )
+        }
+        crate::fonts::FontRow::Empty(msg) => row()
+            .w_full()
+            .h(38.0)
+            .px(9.0)
+            .center_y()
+            .child(
+                text(msg.clone())
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(c.text_faint)
+                    .truncate(),
+            ),
+    }
+}
+
 fn sec_appearance(s: &App, k: &Kit) -> El {
     let c = &k.c;
     let skin_label = if s.set_skin == 0 { "留白" } else { "雾璃" };
@@ -1750,18 +2055,22 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         c_el = c_el.child(field(k, "配色", false, accent_body));
     }
 
+    // 字体（对齐主线 c7e3cb2 / FontPicker）
+    c_el = c_el.child(field(k, "字体", false, font_body(s, k)));
+
     // 字号
     let mut font_row = row().w_full().gap(8.0);
-    for (i, (label, hint, zoom)) in [
+    for (label, hint, zoom) in [
         ("小", "90%", 0.9f32),
         ("标准", "100%", 1.0),
         ("大", "112%", 1.12),
         ("特大", "125%", 1.25),
     ]
     .iter()
-    .enumerate()
     {
-        let active = s.set_font_scale == i;
+        let z = *zoom;
+        // 当前倍率恰好等于某个预设档时高亮（滑块拖到 112% 时「大」也会亮）
+        let active = (s.set_zoom - z).abs() < 0.005;
         font_row = font_row.child(
             col()
                 .w(0.0)
@@ -1782,7 +2091,10 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                 .hover_border(c.border_strong)
                 .cursor(rune::Cursor::Pointer)
                 .label((*label).to_owned())
-                .on_press(move |s: &mut App, _tx: &mut Tx| s.set_font_scale = i)
+                .on_press(move |s: &mut App, _tx: &mut Tx| {
+                    s.zoom_dragging = false;
+                    s.set_zoom = z;
+                })
                 .child(
                     text("Aa".to_owned())
                         .font(TextStyle::new(13.0 * zoom, 650.0).tracking(0.3))
@@ -1800,6 +2112,104 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                 ),
         );
     }
+
+    // 字号滑块：80% ~ 150% 按 1% 步进。拖动中只实时预览下面这行示例文字，松手才把整页
+    // 缩放应用上去（和主线 a066aeb 一致：整页逐帧重排太贵，拖动时只改一行字的 font-size）。
+    let zoom_pct = (s.set_zoom * 100.0).round().clamp(80.0, 150.0);
+    let zoom_ratio = (zoom_pct - 80.0) / 70.0;
+    let zoom_slider = el()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(14.0)
+        .cursor(rune::Cursor::Pointer)
+        .label("界面缩放比例")
+        .on_drag(|s: &mut App, d: &mut Drag, _tx: &mut Tx| {
+            if d.clicks >= 2 && d.phase != Phase::Up {
+                // 双击回到 100%
+                s.zoom_dragging = false;
+                s.set_zoom = 1.0;
+                return;
+            }
+            if d.phase == Phase::Up {
+                // 松手：整页缩放生效（拖动中只预览示例文字）
+                s.zoom_dragging = false;
+                return;
+            }
+            if d.w <= 0.0 {
+                return;
+            }
+            let ratio = (d.x / d.w).clamp(0.0, 1.0);
+            let pct = (80.0 + ratio * 70.0).round().clamp(80.0, 150.0);
+            s.zoom_dragging = true;
+            s.set_zoom = pct / 100.0;
+        })
+        .child(
+            el()
+                .pin(Some(0.0), Some(5.0), None, None)
+                .w_full()
+                .h(4.0)
+                .radius(2.0)
+                .fill(crate::theme::tok::border()),
+        )
+        .child(
+            el()
+                .pin(Some(0.0), Some(5.0), None, None)
+                .w_frac(zoom_ratio)
+                .h(4.0)
+                .radius(2.0)
+                .fill(accent()),
+        )
+        .child(
+            el()
+                .pin(Some(0.0), Some(1.0), None, None)
+                .w_full()
+                .h(12.0)
+                .pr(12.0)
+                .child(
+                    el().w_frac(zoom_ratio).h(12.0).justify_end().child(
+                        el()
+                            .size(12.0, 12.0)
+                            .radius(999.0)
+                            .fill(accent()),
+                    ),
+                ),
+        );
+    let zoom_row = row()
+        .w_full()
+        .gap(9.0)
+        .center_y()
+        .child(
+            text("80%".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint),
+        )
+        .child(zoom_slider)
+        .child(
+            text("150%".to_owned())
+                .font(TextStyle::new(11.0, 400.0))
+                .color(c.text_faint),
+        )
+        .child(
+            text(format!("{:.0}%", zoom_pct))
+                .font(TextStyle::new(12.0, 600.0))
+                .color(accent_text()),
+        );
+    // 拖动中的示例行：字号跟着滑块实时变，但整页缩放等松手才应用
+    let zoom_preview = row()
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text("预览".to_owned())
+                .font(TextStyle::new(10.5, 400.0))
+                .color(c.text_faint),
+        )
+        .child(
+            text("拖动调整字号，松手后整页生效".to_owned())
+                .font(TextStyle::new(13.0 * s.set_zoom, 400.0))
+                .color(c.text_muted),
+        );
 
     // 切页动画
     let effects = [
@@ -2150,9 +2560,11 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
             false,
             vec![
                 font_row,
+                zoom_row,
+                zoom_preview,
                 note(
                     k,
-                    "整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。",
+                    "整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。也可以拖动上面的滑块在 80%–150% 之间细调，正好落在预设档上时按钮会跟着高亮。",
                 ),
             ],
         ))
@@ -3859,7 +4271,7 @@ fn sec_update(s: &App, k: &Kit) -> El {
             false,
             vec![
                 url_row,
-                note(k, "填 latest.json 的完整地址（支持 http / https）。留空就用内置的中转地址。"),
+                note(k, "填 latest.json 的完整地址（支持 http / https）。留空就用内置默认地址（GitHub 原始线路，连不上时自动回退到内置中转线路）。"),
             ],
         ))
 }
