@@ -8,7 +8,7 @@ use rune_kit::{Kit, TextArea, TextInput};
 
 use crate::data::{format_date, format_relative};
 use crate::icons::{
-    BOX, BUG, CHECK, CHEVRON_DOWN, COPY, CROSSHAIR, DOWNLOAD, EYE, EYE_OFF, FILE, FILTER, FOLDER, GALLERY, GAMEPAD,
+    BUG, CHECK, CHEVRON_DOWN, COPY, CROSSHAIR, DOWNLOAD, EYE, EYE_OFF, FILE, FILTER, FOLDER, GALLERY, GAMEPAD,
     GRID, IMPORT, INFO, LAYERS, LINK, LIST, MOON, PACKAGE, PALETTE, PENCIL, PLAY, PLUS, PROXY, REFRESH,
     SERVERS, SHIELD, STEAMID, SUN, TAG, TRASH, UPDATE, VERIFY, WRENCH, X,
 };
@@ -1716,9 +1716,8 @@ fn font_row(s: &App, i: usize) -> El {
 
 fn sec_appearance(s: &App, k: &Kit) -> El {
     let c = &k.c;
-    let skin_label = if s.set_skin == 0 { "留白" } else { "雾璃" };
     let theme_label = if s.set_dark { "深色" } else { "浅色" };
-    let badge = neutral_chip(&format!("{skin_label} · {theme_label}"), k);
+    let badge = neutral_chip(theme_label, k);
 
     let light_card = skin_card(
         k,
@@ -1738,71 +1737,49 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
         skin_preview(true, false),
         |s| s.set_dark = true,
     );
-    let lb_card = skin_card(
-        k,
-        &BOX,
-        "留白",
-        "素面 · 实色",
-        s.set_skin == 0,
-        skin_preview(false, false),
-        |s| s.set_skin = 0,
-    );
-    let wl_card = skin_card(
-        k,
-        &LAYERS,
-        "雾璃",
-        "通透 · 玻璃",
-        s.set_skin == 1,
-        skin_preview(false, true),
-        |s| s.set_skin = 1,
-    );
-
     let mut c_el = card(k, 1, &PALETTE, "外观", Some(badge));
     {
-        c_el = c_el
-            .child(field(
-                k,
-                "明暗",
-                true,
-                vec![
-                    row().w_full().gap(12.0).child(light_card).child(dark_card),
-                    note(k, "切换立即生效，并会在下次启动时保留。默认使用浅色。"),
-                ],
-            ))
-            .child(field(
-                k,
-                "皮肤",
-                false,
-                vec![
-                    row().w_full().gap(12.0).child(lb_card).child(wl_card),
-                    note(
-                        k,
-                        if s.set_skin == 0 {
-                            "实色面板、紧圆角。所有装饰收掉，只留排版和信息。只换表面，布局和功能不动。"
-                        } else {
-                            "半透明玻璃、大圆角、背景光斑。支持换配色，包括自定义。只换表面，布局和功能不动。"
-                        },
-                    ),
-                ],
-            ));
+        c_el = c_el.child(field(
+            k,
+            "明暗",
+            true,
+            vec![
+                row().w_full().gap(12.0).child(light_card).child(dark_card),
+                note(k, "切换立即生效，并会在下次启动时保留。默认使用浅色。"),
+            ],
+        ));
     }
-    if s.set_skin == 1 {
-        let accent_idx = if s.set_accent >= 6 { 6 } else { s.set_accent };
+    {
+        // 留白皮肤已下线，雾璃是唯一外观（主线 a03f96a）：配色一栏始终显示
+        let n_accent = crate::theme::Accent::ALL.len();
+        let accent_idx = if s.set_accent >= n_accent {
+            n_accent
+        } else {
+            s.set_accent
+        };
         let mut acc_row = row().w_full().flex_wrap().gap(6.0);
-        for i in 0..7usize {
+        for i in 0..n_accent + 1 {
             let active = accent_idx == i;
             // 色点图标按主线 `.accent-dot`：135° 双色渐变、白色细边与下方轻投影；
             // 「自定义」一律是固定彩虹锥形渐变（from 200deg），不随用户选的色对变化。
-            let (label, hint, dot) = if i < 6 {
+            let (label, hint, dot) = if i < n_accent {
                 let a = crate::theme::Accent::ALL[i];
                 let cols = a.cols_with(false, crate::theme::Accent::default_custom());
+                let is_liubai = a == crate::theme::Accent::Liubai;
                 (
                     a.label(),
                     a.hint(),
                     el()
                         .size(20.0, 20.0)
                         .radius(999.0)
-                        .border(1.0, Color::WHITE.alpha(0.55))
+                        .border(
+                            1.0,
+                            if is_liubai {
+                                c.border_strong
+                            } else {
+                                Color::WHITE.alpha(0.55)
+                            },
+                        )
                         .linear_gradient(
                             std::f32::consts::FRAC_PI_4 * 3.0,
                             [(0.0, cols.0), (1.0, cols.1)],
@@ -1853,7 +1830,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
                 .label(format!("{label} · {hint}"))
                 .on_press(move |s: &mut App, _tx: &mut Tx| {
                     s.set_accent = i;
-                    if i != 6 {
+                    if i != n_accent {
                         s.set_accent_pick = None;
                     }
                 })
@@ -1882,7 +1859,7 @@ fn sec_appearance(s: &App, k: &Kit) -> El {
             acc_row = acc_row.child(btn);
         }
 
-        let custom = accent_idx == 6;
+        let custom = accent_idx == n_accent;
         let mut accent_body = vec![acc_row];
         if custom {
             let a = s.set_accent_custom[0];

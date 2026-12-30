@@ -73,7 +73,7 @@ use icons::{
 };
 use net::WorkshopItem;
 use perf::{PerfView, perf_readout};
-use theme::{Accent, Appearance, MotionEase, MotionEffect, Skin, build_kit, version_tag};
+use theme::{Accent, Appearance, MotionEase, MotionEffect, build_kit, version_tag};
 
 const MOD_ROOT: &str = r"D://mod";
 
@@ -572,7 +572,6 @@ struct App {
     /// 目录点击跳转目标：滚动到位前只亮它
     set_jump: Option<usize>,
     set_dark: bool,
-    set_skin: usize,
     set_accent: usize,
     set_accent_custom: [Color; 2],
     /// 自定义配色正在挑哪一槽（0 主色 / 1 副色；None 不显示色板）
@@ -900,7 +899,6 @@ impl App {
     pub fn appearance_now(&self) -> Appearance {
         Appearance {
             dark: self.set_dark,
-            skin: if self.set_skin == 1 { Skin::Wuli } else { Skin::Liubai },
             accent: if self.set_accent >= Accent::ALL.len() {
                 Accent::Custom
             } else {
@@ -941,7 +939,7 @@ impl App {
         self.sync_nav_thumb(false);
         let fit_str = |v: usize| if v == 1 { "contain" } else { "cover" }.to_owned();
         self.settings.theme = Some(if app.dark { "dark" } else { "light" }.to_owned());
-        self.settings.skin = Some(app.skin.key().to_owned());
+        // 留白皮肤已下线：雾璃是唯一外观，skin 字段不再写入（旧配置里的 liubai 被忽略）
         self.settings.accent = Some(app.accent.key().to_owned());
         let (ca, cb) = app.accent_custom_hex();
         self.settings.accent_custom = Some(AccentCustomCfg {
@@ -4426,8 +4424,7 @@ impl App {
         self.picked.clear();
         self.recompute();
         self.set_dark = false;
-        self.set_skin = 0;
-        self.set_accent = 0;
+        self.set_accent = 1;
         self.set_accent_custom = Accent::default_custom();
         self.set_accent_pick = None;
         self.set_show_proxy_pass = false;
@@ -7367,11 +7364,6 @@ fn init() -> App {
     };
     // ---- 外观：从 settings.json 还原到界面状态 ----
     let set_dark = settings.theme.as_deref() == Some("dark");
-    let set_skin = match settings.skin.as_deref() {
-        Some("liubai") => 0,
-        // 没存过就按主线当前外观（雾璃）来，两套皮肤的留白与圆角不一样
-        _ => 1,
-    };
     let mut set_accent_custom = Accent::default_custom();
     if let Some(cc) = &settings.accent_custom {
         if let Some(a) = cc.a.as_deref().and_then(hex) {
@@ -7388,8 +7380,8 @@ fn init() -> App {
             .accent
             .as_deref()
             .and_then(Accent::from_key)
-            .map(|a| Accent::ALL.iter().position(|x| *x == a).unwrap_or(0))
-            .unwrap_or(0)
+            .map(|a| Accent::ALL.iter().position(|x| *x == a).unwrap_or(1))
+            .unwrap_or(1)
     };
     let set_zoom = theme::parse_zoom(settings.font_scale.as_deref());
     let font_cfg = settings.font.clone().unwrap_or_default();
@@ -7433,7 +7425,6 @@ fn init() -> App {
     ];
     let appearance = Appearance {
         dark: set_dark,
-        skin: if set_skin == 1 { Skin::Wuli } else { Skin::Liubai },
         accent: if set_accent >= Accent::ALL.len() {
             Accent::Custom
         } else {
@@ -7618,7 +7609,6 @@ fn init() -> App {
         set_sec: 0,
         set_jump: None,
         set_dark,
-        set_skin,
         set_accent,
         set_accent_custom,
         set_accent_pick: None,
@@ -7928,8 +7918,9 @@ fn init() -> App {
             match part {
                 "dark" => app.set_dark = true,
                 "light" => app.set_dark = false,
-                "wuli" => app.set_skin = 1,
-                "liubai" => app.set_skin = 0,
+                "wuli" => {}
+                // 留白皮肤已下线，这里把 liubai 当配色选（等价于「留白」配色）
+                "liubai" => app.set_accent = 0,
                 "sm" => app.set_zoom = 0.9,
                 "md" => app.set_zoom = 1.0,
                 "lg" => app.set_zoom = 1.12,
@@ -9631,6 +9622,20 @@ fn main() {
     if !rune::single_instance("com.saferoom.app") {
         return;
     }
+    // 输入框右键菜单、系统标题栏按钮等 Rune 自绘文案统一为中文
+    // （对齐主线 8a7909a：输入框右键菜单是应用自己的「全选 / 复制 / 粘贴」，不是系统原生菜单）
+    rune::labels::set_locale("zh-CN");
+    rune::set_labels(|label| match label {
+        rune::Label::Cut => Some("剪切".into()),
+        rune::Label::Copy => Some("复制".into()),
+        rune::Label::Paste => Some("粘贴".into()),
+        rune::Label::SelectAll => Some("全选".into()),
+        rune::Label::Minimize => Some("最小化".into()),
+        rune::Label::Maximize => Some("最大化".into()),
+        rune::Label::Restore => Some("还原".into()),
+        rune::Label::Close => Some("关闭".into()),
+        _ => None,
+    });
     // 任务栏 / 标题栏 / Alt+Tab 图标：与主线共用同一枚应用图标（必须在 run 之前设置，之后开的窗口才带上）
     // 直接使用链接进 exe 的图标资源（与主线一致），避免任务栏读取默认空图标
     rune::set_app_icon_resource(1);

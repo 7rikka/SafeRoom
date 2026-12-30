@@ -23,6 +23,13 @@ pub fn workshop_tag_label(tag: &str) -> String {
     if tag == "Survivors" {
         return "幸存者".to_owned();
     }
+    // 特感在工坊里玩家一律按英文原名认（Boomer / Charger …），中文译名反而对不上号
+    if let Some(name) = ["Boomer", "Charger", "Hunter", "Jockey", "Smoker", "Spitter", "Tank", "Witch"]
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(tag))
+    {
+        return (*name).to_owned();
+    }
     translate_tag(tag, "zh")
 }
 

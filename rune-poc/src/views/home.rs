@@ -1168,7 +1168,7 @@ pub fn home_view(s: &App, k: &Kit) -> El {
         .pl(if wuli { 25.0 } else { 26.0 })
         .pt(if wuli { 25.0 } else { 22.0 })
         .pr(if wuli { 25.0 } else { 36.0 })
-        .pb(if wuli { 25.0 } else { 30.0 })
+        .pb(if wuli { 25.0 } else { 26.0 })
         .child(page_head(s, k))
         .child(top_row(s, k))
         .child(libs_block(s, k))

@@ -60,27 +60,26 @@ fn write_addonlist(path: &Path, names: &[String]) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("写 addonlist.txt 失败：{e}"))
 }
 
-/// 读取游戏 addons 里此刻装着的 vpk：小写文件名 → 字节数
+/// 读取游戏 addons 里此刻装着的 vpk：小写文件名 → 字节数。
+///
+/// 目录只扫一次，文件类型与体积都直接取 `read_dir` 已经拿到的目录项属性
+/// （`DirEntry::file_type` / `metadata`，Windows 上是 `WIN32_FIND_DATA`），
+/// 不再对每一项再发一次按路径的 `stat`（对齐主线 d8429f8 的做法）。
 fn scan_addons(addons: &Path) -> HashMap<String, u64> {
     let mut files = HashMap::new();
     if let Ok(rd) = std::fs::read_dir(addons) {
         for entry in rd.flatten() {
-            let path = entry.path();
-            let is_vpk = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|e| e.eq_ignore_ascii_case("vpk"))
-                .unwrap_or(false);
-            if !is_vpk {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.to_ascii_lowercase().ends_with(".vpk") {
                 continue;
             }
-            let Ok(meta) = std::fs::metadata(&path) else { continue };
-            if !meta.is_file() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_file() {
                 continue;
             }
-            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                files.insert(lower(name), meta.len());
-            }
+            let Ok(meta) = entry.metadata() else { continue };
+            files.insert(lower(name), meta.len());
         }
     }
     files
@@ -145,11 +144,16 @@ pub fn sync_game(
     let l4d2 = l4d2_dir(game_dir);
     let addons = l4d2.join("addons");
     std::fs::create_dir_all(&addons).map_err(|e| format!("创建 addons 目录失败：{e}"))?;
+    // addons 目录只枚举一次，之后按内存里的清单判断是否存在 / 体积是否一致，
+    // 不再对每个 MOD 都去 stat 一次目标路径（对齐主线 d8429f8：启用 / 禁用单个 MOD 时
+    // 整库上千条逐项 stat 是主要耗时）
+    let mut present = scan_addons(&addons);
     let mut names: Vec<String> = Vec::new();
     for (key, size, enabled) in mods {
         let base = base_name(key);
+        let lower_base = lower(&base);
         let dest = addons.join(&base);
-        let existing = std::fs::metadata(&dest).ok().map(|m| m.len());
+        let existing = present.get(&lower_base).copied();
         if *enabled {
             let need_copy = match existing {
                 Some(sz) => sz != *size,
@@ -159,11 +163,13 @@ pub fn sync_game(
                 let src = lib_root.join(key);
                 std::fs::copy(&src, &dest)
                     .map_err(|e| format!("复制 {} 到 addons 失败：{e}", base))?;
+                present.insert(lower_base, *size);
             }
             names.push(base);
         } else if let Some(sz) = existing {
             if sz == *size {
                 let _ = std::fs::remove_file(&dest);
+                present.remove(&lower_base);
             }
         }
     }
@@ -175,13 +181,11 @@ pub fn sync_game(
 pub fn detach(game_dir: &Path, lib_root: &Path, removed: &[(String, u64)]) {
     let l4d2 = l4d2_dir(game_dir);
     let addons = l4d2.join("addons");
+    let present = scan_addons(&addons);
     for (key, size) in removed {
         let base = base_name(key);
-        let dest = addons.join(&base);
-        if let Ok(m) = std::fs::metadata(&dest) {
-            if m.len() == *size {
-                let _ = std::fs::remove_file(&dest);
-            }
+        if present.get(&lower(&base)).copied() == Some(*size) {
+            let _ = std::fs::remove_file(addons.join(&base));
         }
         let _ = lib_root;
     }
@@ -238,6 +242,7 @@ pub fn sync_game_with_progress(
         }
     }
 
+    let mut present = scan_addons(&addons);
     let mut names: Vec<String> = Vec::new();
     let mut pushed = 0usize;
     let mut reused = 0usize;
@@ -250,8 +255,9 @@ pub fn sync_game_with_progress(
             return Err("已停止".into());
         }
         let base = base_name(key);
+        let lower_base = lower(&base);
         let dest = addons.join(&base);
-        let existing = std::fs::metadata(&dest).ok().map(|m| m.len());
+        let existing = present.get(&lower_base).copied();
         if *enabled {
             let need_copy = match existing {
                 Some(sz) => sz != *size,
@@ -261,6 +267,7 @@ pub fn sync_game_with_progress(
                 let src = lib_root.join(key);
                 std::fs::copy(&src, &dest)
                     .map_err(|e| format!("复制 {} 到 addons 失败：{e}", base))?;
+                present.insert(lower_base, *size);
                 pushed += 1;
             } else {
                 reused += 1;
@@ -269,6 +276,7 @@ pub fn sync_game_with_progress(
         } else if let Some(sz) = existing {
             if sz == *size {
                 let _ = std::fs::remove_file(&dest);
+                present.remove(&lower_base);
             }
         }
         if *enabled {

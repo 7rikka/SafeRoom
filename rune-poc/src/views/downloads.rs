@@ -2237,7 +2237,7 @@ pub fn downloads_view(s: &App, k: &Kit) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .pb(if wuli { 25.0 } else { 30.0 })
+                .pb(if wuli { 25.0 } else { 26.0 })
                 .child(list),
         )
 }

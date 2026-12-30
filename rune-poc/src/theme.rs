@@ -24,22 +24,8 @@ pub(crate) fn c(s: &str) -> Color {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Skin {
-    Liubai,
-    Wuli,
-}
-
-impl Skin {
-    pub fn key(self) -> &'static str {
-        match self {
-            Skin::Liubai => "liubai",
-            Skin::Wuli => "wuli",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Accent {
+    Liubai,
     Violet,
     Ocean,
     Mint,
@@ -50,7 +36,8 @@ pub enum Accent {
 }
 
 impl Accent {
-    pub const ALL: [Accent; 6] = [
+    pub const ALL: [Accent; 7] = [
+        Accent::Liubai,
         Accent::Violet,
         Accent::Ocean,
         Accent::Mint,
@@ -60,6 +47,7 @@ impl Accent {
     ];
     pub fn key(self) -> &'static str {
         match self {
+            Accent::Liubai => "liubai",
             Accent::Violet => "violet",
             Accent::Ocean => "ocean",
             Accent::Mint => "mint",
@@ -74,6 +62,7 @@ impl Accent {
     }
     pub fn label(self) -> &'static str {
         match self {
+            Accent::Liubai => "留白",
             Accent::Violet => "紫粉",
             Accent::Ocean => "海蓝",
             Accent::Mint => "薄荷",
@@ -85,6 +74,7 @@ impl Accent {
     }
     pub fn hint(self) -> &'static str {
         match self {
+            Accent::Liubai => "素白 · 砖红点缀",
             Accent::Violet => "默认，玻璃紫",
             Accent::Ocean => "冷色，安静",
             Accent::Mint => "青绿，清爽",
@@ -120,6 +110,8 @@ impl Accent {
             };
         }
         match (self, dark) {
+            (Accent::Liubai, false) => (c("#c62f24"), c("#df5840"), c("#db4433"), c("#a5251c")),
+            (Accent::Liubai, true) => (c("#d13a2c"), c("#e2574a"), c("#e94f3d"), c("#a82a1f")),
             (Accent::Violet, false) => (c("#7c3aed"), c("#ec4899"), c("#8b5cf6"), c("#6d28d9")),
             (Accent::Violet, true) => (c("#a78bfa"), c("#f472b6"), c("#b9a3ff"), c("#7c3aed")),
             (Accent::Ocean, false) => (c("#2563eb"), c("#06b6d4"), c("#3b82f6"), c("#1d4ed8")),
@@ -273,7 +265,6 @@ pub const VIEW_MODE_KEYS: [&str; 3] = ["list", "grid", "thumb"];
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Appearance {
     pub dark: bool,
-    pub skin: Skin,
     pub accent: Accent,
     /// 自定义配色的两色（`accent == Accent::Custom` 时生效）
     pub accent_custom: [Color; 2],
@@ -292,9 +283,6 @@ impl Default for Appearance {
     fn default() -> Self {
         Self {
             dark: false,
-            // 主线当前用的雾璃皮肤（localStorage l4d2.skin=wuli）；原型默认跟它一致，
-            // 否则首屏留白与雾璃两套留白/圆角/玻璃质感并存，看起来像布局错位。
-            skin: Skin::Wuli,
             accent: Accent::Violet,
             accent_custom: Accent::default_custom(),
             zoom: 1.0,
@@ -423,164 +411,158 @@ fn over(fg: Color, alpha: f32, bg: Color) -> Color {
     fg.alpha(1.0).mix(bg, 1.0 - alpha)
 }
 
-/// 留白皮肤（`skin-liubai.css`）
-fn liubai(dark: bool) -> Tokens {
+/// 雾璃 + 「留白」配色：把留白皮肤那套「中性灰底 + 砖红强调」搬进玻璃。
+/// 对应主线 `skin-wuli.css` 的 `[data-skin="wuli"][data-accent="liubai"]` /
+/// `[data-theme="dark"][data-skin="wuli"][data-accent="liubai"]` 两块令牌覆盖：
+/// 只换四个源色不够（底色光斑、悬停填充、投影、滚动条、封面占位都会泛粉），
+/// 所以把原本属于留白的中性灰令牌一并写死，玻璃的透明度与大圆角保留。
+fn wuli_liubai(dark: bool) -> Tokens {
     if !dark {
-        let text = c("#16191f");
-        // 交互填充的墨色是 rgba(22, 27, 37, …)，比正文色略偏蓝（对应 --hover / --fill / --fill-soft）
+        let bg = c("#f7f8fa");
         let ink = c("#161b25");
-        let accent = c("#c62f24");
-        let ok = c("#2f9e57");
-        let warn = c("#c08a24");
-        let danger = c("#c4392c");
-        let info = c("#3478ba");
         Tokens {
             dark: false,
-            wuli: false,
-            bg: c("#f7f8fa"),
+            wuli: true,
+            bg,
             bg_top: c("#fcfdfe"),
             bg_bottom: c("#f5f7fa"),
-            sidebar_top: c("#ffffff"),
-            sidebar_bottom: c("#fafbfd"),
-            panel: c("#ffffff"),
-            panel2: c("#f7f8fa"),
-            panel3: c("#ebedf2"),
-            input_bg: c("#ffffff"),
-            drawer: c("#ffffff"),
-            toast_bg: Color::WHITE.alpha(0.97),
+            sidebar_top: Color::WHITE.alpha(0.66),
+            sidebar_bottom: Color::WHITE.alpha(0.66),
+            panel: over(Color::WHITE, 0.72, bg),
+            panel2: over(Color::WHITE, 0.58, bg),
+            panel3: over(Color::WHITE, 0.92, bg),
+            input_bg: over(Color::WHITE, 0.72, bg),
+            drawer: over(Color::WHITE, 0.95, bg),
+            toast_bg: over(Color::WHITE, 0.94, bg),
             overlay: c("#1a1f28").alpha(0.10),
-            border: c("#e2e5eb"),
-            border_strong: c("#ccd2dc"),
-            border_weak: c("#e8eaef"),
-            line_soft: c("#161b25").alpha(0.07),
-            text,
-            text2: c("#4f5765"),
-            text3: c("#6d7583"),
-            accent,
+            border: c("#1f2430").alpha(0.08),
+            border_strong: c("#1f2430").alpha(0.15),
+            border_weak: c("#1f2430").alpha(0.05),
+            line_soft: c("#1f2430").alpha(0.05),
+            text: c("#1f2430"),
+            text2: c("#4a5163"),
+            text3: c("#7b8291"),
+            accent: c("#c62f24"),
             accent2: c("#df5840"),
             accent_bright: c("#db4433"),
             accent_deep: c("#a5251c"),
             accent_text: c("#ac261c"),
-            accent_soft: accent.alpha(0.08),
-            accent_line: accent.alpha(0.30),
-            accent_ring: accent.alpha(0.14),
-            ok,
+            accent_soft: c("#c62f24").alpha(0.08),
+            accent_line: c("#c62f24").alpha(0.30),
+            accent_ring: c("#c62f24").alpha(0.14),
+            ok: c("#2f9e57"),
             ok_text: c("#1d7a41"),
-            ok_soft: ok.alpha(0.10),
-            ok_line: ok.alpha(0.30),
-            warn,
+            ok_soft: c("#2f9e57").alpha(0.10),
+            ok_line: c("#2f9e57").alpha(0.30),
+            warn: c("#c08a24"),
             warn_text: c("#96631a"),
-            // --warn-soft 的基色是 #d69e2e，和 --warn 本身不是同一个色号
             warn_soft: c("#d69e2e").alpha(0.14),
             warn_line: c("#c48d26").alpha(0.32),
-            danger,
+            danger: c("#c4392c"),
             danger_text: c("#ac261c"),
-            danger_soft: danger.alpha(0.09),
-            danger_line: danger.alpha(0.28),
-            info,
+            danger_soft: c("#c4392c").alpha(0.09),
+            danger_line: c("#c4392c").alpha(0.28),
+            info: c("#c62f24"),
             info_text: c("#2b6ca6"),
-            info_soft: info.alpha(0.10),
-            info_line: info.alpha(0.28),
+            info_soft: c("#3478ba").alpha(0.10),
+            info_line: c("#3478ba").alpha(0.28),
             hover: ink.alpha(0.05),
             hover_strong: ink.alpha(0.08),
             fill: ink.alpha(0.045),
             fill_soft: ink.alpha(0.028),
             seg_active: c("#ffffff"),
-            tip_bg: c("#1c2129"),
+            tip_bg: c("#1c2129").alpha(0.96),
             tip_text: c("#f5f7fa"),
             tip_border: Color::WHITE.alpha(0.08),
             switch_track: c("#d7dbe3"),
             switch_border: c("#c5cad4"),
-            switch_on: ok,
+            switch_on: c("#38a860"),
             switch_knob: c("#ffffff"),
             thumb_bg: c("#e7eaf0"),
-            mark_fg: c("#ac261c"),
+            mark_fg: ink.alpha(0.32),
             scroll: c("#ccd2db"),
             skeleton_a: c("#eceef2"),
             skeleton_b: c("#f7f8fa"),
-            track: c("#eff0f3"),
+            track: ink.alpha(0.045),
             shadow: c("#161d2b"),
-            scrim: c("#0b0e14"),
+            scrim: c("#161d2b"),
         }
     } else {
-        let text = c("#e9ebef");
-        let accent = c("#d13a2c");
-        let ok = c("#46b16b");
-        let warn = c("#d8a13a");
-        let danger = c("#e05c4a");
-        let info = c("#61a0dc");
+        let bg = c("#0a0b0e");
         Tokens {
             dark: true,
-            wuli: false,
-            bg: c("#0a0b0e"),
+            wuli: true,
+            bg,
             bg_top: c("#0c0d11"),
             bg_bottom: c("#08090c"),
-            sidebar_top: c("#14171d").alpha(0.92),
-            sidebar_bottom: c("#0b0d11").alpha(0.96),
-            panel: c("#13161b"),
-            panel2: c("#191d24"),
-            panel3: c("#21262f"),
-            input_bg: c("#0e1116"),
-            drawer: c("#101318"),
-            toast_bg: c("#181c23").alpha(0.96),
+            sidebar_top: c("#14171d").alpha(0.66),
+            sidebar_bottom: c("#14171d").alpha(0.66),
+            panel: over(c("#13161b"), 0.72, bg),
+            panel2: over(c("#191d24"), 0.60, bg),
+            panel3: over(c("#21262f"), 0.80, bg),
+            input_bg: over(c("#0e1116"), 0.70, bg),
+            drawer: over(c("#101318"), 0.90, bg),
+            toast_bg: over(c("#181c23"), 0.94, bg),
             overlay: c("#050608").alpha(0.62),
-            border: c("#252b35"),
-            border_strong: c("#333b48"),
-            border_weak: c("#1d222b"),
-            line_soft: Color::WHITE.alpha(0.045),
-            text,
-            text2: c("#a3aab7"),
-            text3: c("#6c7583"),
-            accent,
+            border: Color::WHITE.alpha(0.10),
+            border_strong: Color::WHITE.alpha(0.18),
+            border_weak: Color::WHITE.alpha(0.06),
+            line_soft: Color::WHITE.alpha(0.075),
+            text: c("#ece9f4"),
+            text2: c("#a9a3bd"),
+            text3: c("#7a748e"),
+            accent: c("#d13a2c"),
             accent2: c("#e2574a"),
             accent_bright: c("#e94f3d"),
             accent_deep: c("#a82a1f"),
             accent_text: c("#e9897c"),
-            accent_soft: accent.alpha(0.14),
-            accent_line: accent.alpha(0.42),
-            accent_ring: accent.alpha(0.14),
-            ok,
+            accent_soft: c("#d13a2c").alpha(0.14),
+            accent_line: c("#d13a2c").alpha(0.42),
+            accent_ring: c("#d13a2c").alpha(0.14),
+            ok: c("#46b16b"),
             ok_text: c("#8fe0a9"),
-            ok_soft: ok.alpha(0.14),
-            ok_line: ok.alpha(0.32),
-            warn,
+            ok_soft: c("#46b16b").alpha(0.14),
+            ok_line: c("#46b16b").alpha(0.32),
+            warn: c("#d8a13a"),
             warn_text: c("#e0bd7c"),
             warn_soft: c("#926e2c").alpha(0.12),
             warn_line: c("#b48a3c").alpha(0.32),
-            danger,
+            danger: c("#e05c4a"),
             danger_text: c("#ffb3a8"),
             danger_soft: c("#782820").alpha(0.24),
-            danger_line: danger.alpha(0.32),
-            info,
+            danger_line: c("#e05c4a").alpha(0.32),
+            info: c("#d13a2c"),
             info_text: c("#a8cdff"),
             info_soft: c("#1c3458").alpha(0.72),
-            info_line: info.alpha(0.45),
+            info_line: c("#61a0dc").alpha(0.45),
             hover: Color::WHITE.alpha(0.05),
             hover_strong: Color::WHITE.alpha(0.08),
             fill: Color::WHITE.alpha(0.06),
             fill_soft: Color::WHITE.alpha(0.028),
             seg_active: c("#232935"),
-            tip_bg: c("#3a4250"),
+            tip_bg: c("#3a4250").alpha(0.98),
             tip_text: c("#f0f3f7"),
             tip_border: Color::WHITE.alpha(0.10),
             switch_track: c("#2a3039"),
             switch_border: c("#363d48"),
-            switch_on: c("#2f8a4f"),
+            switch_on: c("#37995a"),
             switch_knob: c("#eef1f5"),
             thumb_bg: c("#0d1014"),
-            mark_fg: c("#ffd9d4"),
+            mark_fg: Color::WHITE.alpha(0.28),
             scroll: c("#2c323c"),
             skeleton_a: c("#161a20"),
             skeleton_b: c("#1e242c"),
-            track: c("#1a1f28"),
+            track: Color::WHITE.alpha(0.05),
             shadow: c("#000000"),
-            scrim: c("#04060a"),
+            scrim: c("#050608"),
         }
     }
 }
 
-/// 雾璃皮肤（`skin-wuli.css`）：主色光斑底色 + 玻璃面板（用与底色混合后的实色近似）。
 fn wuli(dark: bool, accent: Accent, custom: [Color; 2]) -> Tokens {
+    if accent == Accent::Liubai {
+        return wuli_liubai(dark);
+    }
     let (a1, a2, bright, deep) = accent.cols_with(dark, custom);
     let _ = a2;
     if !dark {
@@ -732,10 +714,8 @@ fn wuli(dark: bool, accent: Accent, custom: [Color; 2]) -> Tokens {
 
 /// 按外观解析整份颜色令牌。
 pub fn tokens(app: &Appearance) -> Tokens {
-    match app.skin {
-        Skin::Liubai => liubai(app.dark),
-        Skin::Wuli => wuli(app.dark, app.accent, app.accent_custom),
-    }
+    // 留白皮肤已下线，雾璃是唯一外观（主线 a03f96a）
+    wuli(app.dark, app.accent, app.accent_custom)
 }
 
 /// 页面背景的一层径向光斑（对应 `--bg-layer` 里的 `radial-gradient(rx ry at cx cy, color, transparent end)`）。
@@ -750,93 +730,95 @@ pub struct BgRadial {
 
 /// 当前外观的径向光斑（按从上到下的叠放顺序）。
 pub fn bg_radials(app: &Appearance) -> Vec<BgRadial> {
-    match (app.skin, app.dark) {
-        (Skin::Liubai, false) => vec![
+    if app.accent == Accent::Liubai {
+        // 留白配色：中性底 + 极淡的砖红 / 蓝灰光斑（主线 `[data-accent="liubai"]` 的 --bg-layer）
+        return if !app.dark {
+            vec![
+                BgRadial {
+                    center: [0.10, -0.12],
+                    radius: [900.0, 520.0],
+                    color: c("#c62f24").alpha(0.035),
+                    end: 0.68,
+                },
+                BgRadial {
+                    center: [1.0, -0.06],
+                    radius: [820.0, 520.0],
+                    color: c("#4266a0").alpha(0.04),
+                    end: 0.64,
+                },
+            ]
+        } else {
+            vec![
+                BgRadial {
+                    center: [0.12, -0.10],
+                    radius: [900.0, 500.0],
+                    color: c("#be2820").alpha(0.12),
+                    end: 0.70,
+                },
+                BgRadial {
+                    center: [1.0, 0.0],
+                    radius: [800.0, 500.0],
+                    color: c("#3c5a8c").alpha(0.10),
+                    end: 0.65,
+                },
+            ]
+        };
+    }
+    let (a1, a2, _, _) = app.accent_cols(app.dark);
+    if !app.dark {
+        vec![
             BgRadial {
-                center: [0.10, -0.12],
-                radius: [900.0, 520.0],
-                color: c("#c62f24").alpha(0.035),
+                center: [0.08, 0.02],
+                radius: [680.0, 560.0],
+                color: a1.alpha(0.18),
+                end: 0.62,
+            },
+            BgRadial {
+                center: [0.96, 0.0],
+                radius: [600.0, 520.0],
+                color: a2.alpha(0.14),
+                end: 0.64,
+            },
+            BgRadial {
+                center: [0.88, 0.94],
+                radius: [720.0, 640.0],
+                color: a1.alpha(0.12),
                 end: 0.68,
             },
             BgRadial {
-                center: [1.0, -0.06],
-                radius: [820.0, 520.0],
-                color: c("#4266a0").alpha(0.04),
+                center: [0.02, 0.96],
+                radius: [560.0, 520.0],
+                color: a2.alpha(0.10),
+                end: 0.68,
+            },
+        ]
+    } else {
+        vec![
+            BgRadial {
+                center: [0.10, -0.06],
+                radius: [700.0, 560.0],
+                color: a1.alpha(0.26),
                 end: 0.64,
             },
-        ],
-        (Skin::Liubai, true) => vec![
             BgRadial {
-                center: [0.12, -0.10],
-                radius: [900.0, 500.0],
-                color: c("#be2820").alpha(0.12),
-                end: 0.70,
+                center: [0.98, 0.0],
+                radius: [620.0, 520.0],
+                color: a2.alpha(0.16),
+                end: 0.66,
             },
             BgRadial {
-                center: [1.0, 0.0],
-                radius: [800.0, 500.0],
-                color: c("#3c5a8c").alpha(0.1),
-                end: 0.65,
+                center: [0.86, 0.96],
+                radius: [760.0, 640.0],
+                color: a1.alpha(0.18),
+                end: 0.68,
             },
-        ],
-        (Skin::Wuli, false) => {
-            let (a1, a2, _, _) = app.accent_cols(false);
-            vec![
-                BgRadial {
-                    center: [0.08, 0.02],
-                    radius: [680.0, 560.0],
-                    color: a1.alpha(0.18),
-                    end: 0.62,
-                },
-                BgRadial {
-                    center: [0.96, 0.0],
-                    radius: [600.0, 520.0],
-                    color: a2.alpha(0.14),
-                    end: 0.64,
-                },
-                BgRadial {
-                    center: [0.88, 0.94],
-                    radius: [720.0, 640.0],
-                    color: a1.alpha(0.12),
-                    end: 0.68,
-                },
-                BgRadial {
-                    center: [0.02, 0.96],
-                    radius: [560.0, 520.0],
-                    color: a2.alpha(0.10),
-                    end: 0.68,
-                },
-            ]
-        }
-        (Skin::Wuli, true) => {
-            let (a1, a2, _, _) = app.accent_cols(true);
-            vec![
-                BgRadial {
-                    center: [0.10, -0.06],
-                    radius: [700.0, 560.0],
-                    color: a1.alpha(0.26),
-                    end: 0.64,
-                },
-                BgRadial {
-                    center: [0.98, 0.0],
-                    radius: [620.0, 520.0],
-                    color: a2.alpha(0.16),
-                    end: 0.66,
-                },
-                BgRadial {
-                    center: [0.86, 0.96],
-                    radius: [760.0, 640.0],
-                    color: a1.alpha(0.18),
-                    end: 0.68,
-                },
-                BgRadial {
-                    center: [0.02, 0.98],
-                    radius: [560.0, 520.0],
-                    color: a2.alpha(0.10),
-                    end: 0.68,
-                },
-            ]
-        }
+            BgRadial {
+                center: [0.02, 0.98],
+                radius: [560.0, 520.0],
+                color: a2.alpha(0.10),
+                end: 0.68,
+            },
+        ]
     }
 }
 
