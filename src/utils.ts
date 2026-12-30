@@ -190,7 +190,7 @@ export function workshopIdFromUrl(url: string): string | null {
 }
 
 /**
- * 当前界面缩放。外观设置里的界面字号是 `html { zoom }`（0.9~1.25）。
+ * 当前界面缩放。外观设置里的界面字号是 `html { zoom }`（滑块范围 80%~150%）。
  *
  * 关键点：`clientX/clientY` 与 `getBoundingClientRect()` 是**视觉**坐标，而
  * `position: fixed` 的 `left/top`、`offsetWidth`、`clientWidth` 是**布局**坐标，

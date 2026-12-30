@@ -5,8 +5,13 @@
  * - 系统字体列表由 Rust 侧 DirectWrite 枚举（中文名优先），进设置页时拉一次；
  * - 每项按自己的字体渲染（「所见即所得」），所以一眼就能看出哪个好看；
  * - 导入的字体文件拷进配置目录 `fonts/`，列表里排在系统字体前面，可单独移除。
+ *
+ * 列表是虚拟滚动的：系统字体有两百多项，每项又用各自不同的字体渲染，
+ * 全部挂进 DOM 的话，字号缩放（`html { zoom }`）一变就要把这些文字全部重新整形，
+ * 光这一块就占掉几百毫秒（实测）。所以只渲染滚动窗口里的十几项，
+ * 用绝对定位的槽位撑出总高度。
  */
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api, pickFile, toMessage } from "@/api";
 import Icon from "@/components/Icon.vue";
 import {
@@ -83,6 +88,99 @@ function formatSize(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+/* ---------- 虚拟列表 ---------- */
+
+/** 行高（px）：普通字体项 34 高 + 2 间距；分组标题矮一点；提示行和项差不多高 */
+const ROW_ITEM = 36;
+const ROW_GROUP = 28;
+const ROW_NOTE = 40;
+/** 可视区上下各多渲染一点，滚轮快滚时不至于看到空白 */
+const OVERSCAN = 120;
+
+type Row =
+  | { kind: "default"; key: string; top: number; h: number }
+  | { kind: "group"; key: string; label: string; top: number; h: number }
+  | { kind: "custom"; key: string; font: CustomFont; top: number; h: number }
+  | { kind: "system"; key: string; name: string; top: number; h: number }
+  | { kind: "note"; key: string; text: string; spin?: boolean; top: number; h: number };
+
+const listEl = ref<HTMLDivElement | null>(null);
+const scrollTop = ref(0);
+const viewH = ref(292);
+let resizeObs: ResizeObserver | null = null;
+
+function onScroll() {
+  if (listEl.value) scrollTop.value = listEl.value.scrollTop;
+}
+
+/** 把这几块（默认项 / 已导入 / 系统）摊平成一维行，每行记好 top 与高度 */
+const virtualList = computed(() => {
+  const rows: Row[] = [];
+  let y = 0;
+  rows.push({ kind: "default", key: "default", top: y, h: ROW_ITEM });
+  y += ROW_ITEM;
+
+  if (shownCustom.value.length) {
+    rows.push({ kind: "group", key: "g:custom", label: "已导入", top: y, h: ROW_GROUP });
+    y += ROW_GROUP;
+    for (const f of shownCustom.value) {
+      rows.push({ kind: "custom", key: `c:${f.file}`, font: f, top: y, h: ROW_ITEM });
+      y += ROW_ITEM;
+    }
+  }
+
+  rows.push({ kind: "group", key: "g:system", label: "系统已安装", top: y, h: ROW_GROUP });
+  y += ROW_GROUP;
+
+  if (loading.value) {
+    rows.push({ kind: "note", key: "n:loading", text: "正在读取系统字体…", spin: true, top: y, h: ROW_NOTE });
+  } else if (loadError.value) {
+    rows.push({ kind: "note", key: "n:error", text: `读取系统字体失败：${loadError.value}`, top: y, h: ROW_NOTE });
+  } else if (!shownSystem.value.length) {
+    rows.push({ kind: "note", key: "n:empty", text: `没有找到匹配「${query.value}」的字体`, top: y, h: ROW_NOTE });
+  }
+  for (const name of shownSystem.value) {
+    rows.push({ kind: "system", key: `s:${name}`, name, top: y, h: ROW_ITEM });
+    y += ROW_ITEM;
+  }
+  return { rows, total: y };
+});
+
+const visibleRows = computed(() => {
+  const { rows } = virtualList.value;
+  const top = scrollTop.value - OVERSCAN;
+  const bottom = scrollTop.value + viewH.value + OVERSCAN;
+  const out: Row[] = [];
+  for (const r of rows) {
+    if (r.top + r.h <= top) continue;
+    if (r.top >= bottom) break;
+    out.push(r);
+  }
+  return out;
+});
+
+/** 搜索词一变就回到列表顶部，免得停在一个和当前结果毫无关系的位置 */
+watch(keyword, () => {
+  scrollTop.value = 0;
+  if (listEl.value) listEl.value.scrollTop = 0;
+});
+
+/** 列表变短（搜索、移除字体）后把滚动位置夹回合法范围 */
+watch(
+  () => virtualList.value.total,
+  (total) => {
+    const el = listEl.value;
+    if (!el) return;
+    const max = Math.max(0, total - el.clientHeight);
+    if (el.scrollTop > max) {
+      el.scrollTop = max;
+      scrollTop.value = max;
+    }
+  },
+);
+
+/* ---------- 数据 ---------- */
+
 async function previewCustom(file: string) {
   try {
     const family = await loadCustomFace(file);
@@ -106,6 +204,15 @@ async function loadCustomList() {
 }
 
 onMounted(async () => {
+  // 列表高度：内容不满 max-height 时是实际高度，用 ResizeObserver 跟着数据 / 缩放更新
+  if (listEl.value) {
+    viewH.value = listEl.value.clientHeight || 292;
+    resizeObs = new ResizeObserver(() => {
+      if (listEl.value) viewH.value = listEl.value.clientHeight || 292;
+    });
+    resizeObs.observe(listEl.value);
+  }
+
   loading.value = true;
   loadError.value = "";
   try {
@@ -123,6 +230,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   alive = false;
+  resizeObs?.disconnect();
+  resizeObs = null;
 });
 
 async function pick(next: FontChoice) {
@@ -203,88 +312,99 @@ async function removeCustom(entry: CustomFont) {
       </button>
     </div>
 
-    <div class="fp-list" role="listbox" aria-label="界面字体">
-      <button
-        type="button"
-        class="fp-item"
-        role="option"
-        :class="{ active: isDefault }"
-        :aria-selected="isDefault"
-        @click="pick({ kind: 'default' })"
-      >
-        <span class="fp-name">默认字体</span>
-        <span class="fp-desc">Segoe UI · 微软雅黑</span>
-        <Icon v-if="isDefault" name="check" :size="13" class="fp-check" />
-      </button>
-
-      <template v-if="shownCustom.length">
-        <div class="fp-group">已导入</div>
+    <div
+      ref="listEl"
+      class="fp-list"
+      role="listbox"
+      aria-label="界面字体"
+      @scroll.passive="onScroll"
+    >
+      <div class="fp-spacer" :style="{ height: virtualList.total + 'px' }">
         <div
-          v-for="f in shownCustom"
-          :key="f.file"
-          class="fp-row"
-          :class="{ active: isActive({ kind: 'custom', file: f.file, label: f.label }) }"
+          v-for="e in visibleRows"
+          :key="e.key"
+          class="fp-slot"
+          :style="{ top: e.top + 'px', height: e.h + 'px' }"
         >
           <button
+            v-if="e.kind === 'default'"
             type="button"
             class="fp-item"
             role="option"
-            :class="{ active: isActive({ kind: 'custom', file: f.file, label: f.label }) }"
-            :aria-selected="isActive({ kind: 'custom', file: f.file, label: f.label })"
-            :style="customStyle(f.file)"
-            @click="pick({ kind: 'custom', file: f.file, label: f.label })"
+            :class="{ active: isDefault }"
+            :aria-selected="isDefault"
+            @click="pick({ kind: 'default' })"
           >
-            <span class="fp-name">{{ f.label }}</span>
-            <span class="fp-desc">{{ formatSize(f.size) }} · {{ f.file }}</span>
+            <span class="fp-name">默认字体</span>
+            <span class="fp-desc">Segoe UI · 微软雅黑</span>
+            <Icon v-if="isDefault" name="check" :size="13" class="fp-check" />
+          </button>
+
+          <div v-else-if="e.kind === 'group'" class="fp-group">{{ e.label }}</div>
+
+          <div
+            v-else-if="e.kind === 'custom'"
+            class="fp-row"
+            :class="{ active: isActive({ kind: 'custom', file: e.font.file, label: e.font.label }) }"
+          >
+            <button
+              type="button"
+              class="fp-item"
+              role="option"
+              :class="{ active: isActive({ kind: 'custom', file: e.font.file, label: e.font.label }) }"
+              :aria-selected="isActive({ kind: 'custom', file: e.font.file, label: e.font.label })"
+              :style="customStyle(e.font.file)"
+              @click="pick({ kind: 'custom', file: e.font.file, label: e.font.label })"
+            >
+              <span class="fp-name">{{ e.font.label }}</span>
+              <span class="fp-desc">{{ formatSize(e.font.size) }} · {{ e.font.file }}</span>
+              <Icon
+                v-if="isActive({ kind: 'custom', file: e.font.file, label: e.font.label })"
+                name="check"
+                :size="13"
+                class="fp-check"
+              />
+            </button>
+            <button
+              type="button"
+              class="fp-remove"
+              :disabled="removing === e.font.file"
+              :title="`移除 ${e.font.label}`"
+              @click="removeCustom(e.font)"
+            >
+              <Icon
+                :name="removing === e.font.file ? 'refresh' : 'trash'"
+                :size="13"
+                :class="{ spin: removing === e.font.file }"
+              />
+            </button>
+          </div>
+
+          <p v-else-if="e.kind === 'note'" class="fp-empty">
+            <Icon v-if="e.spin" name="refresh" :size="13" class="spin" />
+            {{ e.text }}
+          </p>
+
+          <button
+            v-else
+            type="button"
+            class="fp-item"
+            role="option"
+            :class="{ active: isActive({ kind: 'system', family: e.name }) }"
+            :aria-selected="isActive({ kind: 'system', family: e.name })"
+            :style="fontStyle(e.name)"
+            @click="pick({ kind: 'system', family: e.name })"
+          >
+            <span class="fp-name">{{ e.name }}</span>
             <Icon
-              v-if="isActive({ kind: 'custom', file: f.file, label: f.label })"
+              v-if="isActive({ kind: 'system', family: e.name })"
               name="check"
               :size="13"
               class="fp-check"
             />
           </button>
-          <button
-            type="button"
-            class="fp-remove"
-            :disabled="removing === f.file"
-            :title="`移除 ${f.label}`"
-            @click="removeCustom(f)"
-          >
-            <Icon
-              :name="removing === f.file ? 'refresh' : 'trash'"
-              :size="13"
-              :class="{ spin: removing === f.file }"
-            />
-          </button>
         </div>
-      </template>
-
-      <div class="fp-group">系统已安装</div>
-      <p v-if="loading" class="fp-empty">
-        <Icon name="refresh" :size="13" class="spin" />
-        正在读取系统字体…
-      </p>
-      <p v-else-if="loadError" class="fp-empty">读取系统字体失败：{{ loadError }}</p>
-      <p v-else-if="!shownSystem.length" class="fp-empty">没有找到匹配「{{ query }}」的字体</p>
-      <button
-        v-for="name in shownSystem"
-        :key="name"
-        type="button"
-        class="fp-item"
-        role="option"
-        :class="{ active: isActive({ kind: 'system', family: name }) }"
-        :aria-selected="isActive({ kind: 'system', family: name })"
-        :style="fontStyle(name)"
-        @click="pick({ kind: 'system', family: name })"
-      >
-        <span class="fp-name">{{ name }}</span>
-        <Icon
-          v-if="isActive({ kind: 'system', family: name })"
-          name="check"
-          :size="13"
-          class="fp-check"
-        />
-      </button>
+      </div>
     </div>
   </div>
 </template>
@@ -417,9 +537,7 @@ async function removeCustom(entry: CustomFont) {
 
 /* 字体列表：固定高度自己滚，系统字体几百个不会把设置页撑到天边 */
 .fp-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: block;
   max-height: 292px;
   overflow-y: auto;
   padding: 4px;
@@ -428,8 +546,29 @@ async function removeCustom(entry: CustomFont) {
   background: var(--panel-2);
 }
 
+/* 虚拟滚动：spacer 撑出总高度，行绝对定位在里面 */
+.fp-spacer {
+  position: relative;
+}
+
+.fp-slot {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+}
+
+.fp-slot > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .fp-group {
-  padding: 8px 8px 3px;
+  display: flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 8px;
   color: var(--text-3);
   font-size: 10.5px;
   font-weight: 600;
@@ -487,8 +626,9 @@ async function removeCustom(entry: CustomFont) {
   display: flex;
   align-items: center;
   gap: 6px;
+  height: 100%;
   margin: 0;
-  padding: 10px 9px;
+  padding: 0 9px;
   color: var(--text-3);
   font-size: 12px;
 }

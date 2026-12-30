@@ -611,7 +611,124 @@ const {
   openDialog: openUpdateDialog,
   savePrefs: saveUpdatePrefs,
 } = useUpdate();
-const { fontScale, viewMode, fontScales, viewModes, setFontScale, setViewMode } = usePrefs();
+const {
+  zoomPercent,
+  appliedZoom,
+  zoomMinPct,
+  zoomMaxPct,
+  fontScale,
+  viewMode,
+  fontScales,
+  viewModes,
+  setFontScale,
+  setZoom,
+  previewZoom,
+  commitZoom,
+  setViewMode,
+} = usePrefs();
+
+/* ---------- 字号滑块 ----------
+ *
+ * 拖动期间不写 `html { zoom }`：整页缩放会强制全文档重新排版并重新整形所有文字，
+ * 设置页一次要一两百毫秒（见 usePrefs 顶部注释），每帧都写就是一顿一顿的掉帧。
+ * 拖的时候只有滑块、百分比和下面那行预览文字跟着变（只动一个文本节点的字号），
+ * 松手（pointerup / 失焦）才由 commitZoom 应用到整个界面并落盘。
+ */
+
+/**
+ * 拖动期间锁定的滑轨几何。
+ *
+ * 按下那一刻量一次，整次拖动都按这份几何换算；松手前界面不缩放，
+ * 滑轨几何不会变，拇指也就不会来回跳。
+ */
+let zoomDrag: { pointerId: number; left: number; width: number } | null = null;
+/** 是否正在拖动：模板里用它切换预览文字的内联字号 */
+const zoomDragging = ref(false);
+
+/** 滑块拇指半径（和样式里 14px 的拇指一致）：轨道两端各缩进这么多 */
+const ZOOM_THUMB_PAD = 7;
+
+function zoomFromClientX(clientX: number, geom: { left: number; width: number }): number {
+  const usable = Math.max(1, geom.width - ZOOM_THUMB_PAD * 2);
+  const frac = Math.min(1, Math.max(0, (clientX - geom.left - ZOOM_THUMB_PAD) / usable));
+  return (zoomMinPct + frac * (zoomMaxPct - zoomMinPct)) / 100;
+}
+
+/** 当前倍率在滑轨上的位置：给轨道左侧填充做渐变用 */
+const zoomFill = computed(() => {
+  const span = zoomMaxPct - zoomMinPct;
+  const pct = ((zoomPercent.value - zoomMinPct) / span) * 100;
+  return `${Math.min(100, Math.max(0, pct)).toFixed(1)}%`;
+});
+
+/**
+ * 拖动中预览文字内联字号。
+ *
+ * 不拖动时返回 undefined，文字就继承样式里的 13px（已包含整页 zoom 的缩放）。
+ * 拖动时整页 zoom 还是旧的 `appliedZoom`，要让它的实际视觉大小等于 13px × 拖动倍率，
+ * 内联字号就得再除以 `appliedZoom`。
+ */
+const ZOOM_PREVIEW_BASE = 13;
+const zoomPreviewStyle = computed(() => {
+  if (!zoomDragging.value) return undefined;
+  return {
+    fontSize: `${(ZOOM_PREVIEW_BASE * (zoomPercent.value / 100)) / appliedZoom.value}px`,
+  };
+});
+
+function onZoomPointerDown(event: PointerEvent) {
+  const el = event.currentTarget as HTMLInputElement;
+  if (event.button !== 0) return;
+  // 自己接管拖动：不让原生滑块按它自己的换算再改一次值
+  event.preventDefault();
+  const rect = el.getBoundingClientRect();
+  zoomDrag = { pointerId: event.pointerId, left: rect.left, width: rect.width };
+  zoomDragging.value = true;
+  el.focus({ preventScroll: true });
+  previewZoom(zoomFromClientX(event.clientX, zoomDrag));
+}
+
+/** 移动 / 松手挂在 window 上，不靠 setPointerCapture：指针移出滑块也能继续拖 */
+function onZoomPointerMove(event: PointerEvent) {
+  if (!zoomDrag || event.pointerId !== zoomDrag.pointerId) return;
+  previewZoom(zoomFromClientX(event.clientX, zoomDrag));
+}
+
+function onZoomPointerUp(event: PointerEvent) {
+  if (!zoomDrag || event.pointerId !== zoomDrag.pointerId) return;
+  zoomDrag = null;
+  zoomDragging.value = false;
+  commitZoom();
+}
+
+/** 拖到一半窗口失焦（Alt+Tab）：按松手处理，把当前值应用并落盘 */
+function onZoomPointerCancel() {
+  if (!zoomDrag) return;
+  zoomDrag = null;
+  zoomDragging.value = false;
+  commitZoom();
+}
+
+onMounted(() => {
+  window.addEventListener("pointermove", onZoomPointerMove);
+  window.addEventListener("pointerup", onZoomPointerUp);
+  window.addEventListener("pointercancel", onZoomPointerCancel);
+  window.addEventListener("blur", onZoomPointerCancel);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("pointermove", onZoomPointerMove);
+  window.removeEventListener("pointerup", onZoomPointerUp);
+  window.removeEventListener("pointercancel", onZoomPointerCancel);
+  window.removeEventListener("blur", onZoomPointerCancel);
+});
+
+/** 原生 input 事件只剩键盘方向键会触发（指针拖动被上面接管了） */
+function onZoomInput(event: Event) {
+  if (zoomDrag) return;
+  const pct = Number((event.target as HTMLInputElement).value);
+  if (Number.isFinite(pct)) setZoom(pct / 100);
+}
 
 /** 「上次检查」的时间：今天只显示时分，更早的带月日 */
 function formatCheckedAt(ms: number) {
@@ -2311,8 +2428,36 @@ async function onSyncToSteam() {
                 <span class="font-hint">{{ f.hint }}</span>
               </button>
             </div>
+
+            <!-- 滑块：预设档之间按 1% 步进连续调；拖动只动这行预览，松手才应用到整页 -->
+            <div class="zoom-slider">
+              <span class="zoom-end">{{ zoomMinPct }}%</span>
+              <input
+                class="zoom-range"
+                type="range"
+                :min="zoomMinPct"
+                :max="zoomMaxPct"
+                step="1"
+                :value="zoomPercent"
+                :style="{ '--zoom-fill': zoomFill }"
+                aria-label="界面缩放比例"
+                title="拖动细调，松手生效，双击回到 100%"
+                @mousedown.prevent
+                @pointerdown="onZoomPointerDown"
+                @dblclick="setZoom(1)"
+                @input="onZoomInput"
+              />
+              <span class="zoom-end">{{ zoomMaxPct }}%</span>
+              <span class="zoom-value">{{ zoomPercent }}%</span>
+            </div>
+            <div class="zoom-preview-row" aria-hidden="true">
+              <span class="zoom-preview-label">预览</span>
+              <span class="zoom-preview" :style="zoomPreviewStyle">安全屋 SafeRoom · 字号预览 Aa 0123</span>
+            </div>
             <p class="note">
               整体缩放界面（文字、间距、封面一起变），而不是只放大文字——只放大字会把按钮和卡片撑破。
+              也可以拖动上面的滑块在 {{ zoomMinPct }}%–{{ zoomMaxPct }}% 之间细调，拖动时预览文字实时跟着变、
+              松手应用到整个界面，正好落在预设档上时按钮会跟着高亮。
             </p>
           </div>
 
@@ -5381,6 +5526,111 @@ code.mono {
 .font-hint {
   font-size: 10px;
   color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 字号滑块：轨道左段按当前比例填主色，拇指是一颗主色圆点 */
+.zoom-slider {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 10px;
+}
+
+.zoom-end {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.zoom-range {
+  --zoom-fill: 0%;
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  margin: 0;
+  padding: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+.zoom-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    var(--accent) 0 var(--zoom-fill),
+    var(--panel-3) var(--zoom-fill) 100%
+  );
+}
+
+.zoom-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  border: 2px solid var(--panel);
+  background: var(--accent);
+  box-shadow: 0 1px 4px rgba(24, 20, 34, 0.28);
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+
+.zoom-range:hover::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+.zoom-range:active::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+.zoom-range:focus {
+  outline: none;
+}
+
+.zoom-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 4px var(--accent-ring);
+}
+
+.zoom-value {
+  flex: 0 0 auto;
+  min-width: 42px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 拖动中的即时预览：整页要松手才缩放，这行文字的 font-size 实时跟着滑块走。
+   行高写死，预览字号变大时不会把下面的内容顶下去。 */
+.zoom-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 26px;
+  margin-top: 6px;
+  overflow: hidden;
+}
+
+.zoom-preview-label {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+
+.zoom-preview {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  line-height: 26px;
+  color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
 

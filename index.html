@@ -10,7 +10,8 @@
       (function () {
         var theme = "light";
         var accent = "violet";
-        var zoom = { sm: "0.9", md: "1", lg: "1.12", xl: "1.25" };
+        // 字号存的是倍率（"1.12"），也认旧版存的档位 key（"md"）；范围与 usePrefs 的滑块一致
+        var zoomPresets = { sm: 0.9, md: 1, lg: 1.12, xl: 1.25 };
         try {
           var saved = localStorage.getItem("l4d2.theme");
           if (saved === "dark" || saved === "light") theme = saved;
@@ -18,9 +19,19 @@
           /* 存储不可用时用默认值 */
         }
         var font = "md";
+        var zoomValue = 1;
         try {
           var f = localStorage.getItem("l4d2.fontScale");
-          if (f && zoom[f]) font = f;
+          if (f && zoomPresets[f]) {
+            font = f;
+            zoomValue = zoomPresets[f];
+          } else if (f) {
+            var z = parseFloat(f);
+            if (isFinite(z) && z >= 0.8 && z <= 1.5) {
+              font = "custom";
+              zoomValue = Math.round(z * 100) / 100;
+            }
+          }
         } catch (e) {
           /* 同上 */
         }
@@ -39,7 +50,7 @@
         document.documentElement.dataset.accent = accent;
         document.documentElement.dataset.font = font;
         document.documentElement.style.colorScheme = theme;
-        document.documentElement.style.zoom = zoom[font];
+        document.documentElement.style.zoom = String(zoomValue);
 
         // 字体：系统字体能赶在首帧前写进 --font；导入的外部字体文件要异步读，交给 useFont
         try {
