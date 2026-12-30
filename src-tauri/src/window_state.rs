@@ -66,6 +66,11 @@ pub fn restore<R: Runtime>(app: &AppHandle<R>) {
 
 /// `Moved` / `Resized` 时调用：只更新内存，不碰磁盘。
 pub fn observe<R: Runtime>(window: &Window<R>) {
+    // 最小化时 Windows 会把窗口挪到 (-32000, -32000)、尺寸换成任务栏图标大小，
+    // 这不是用户放窗口的位置；记下来会让下次启动判成「不在任何显示器上」。
+    if matches!(window.is_minimized(), Ok(true)) {
+        return;
+    }
     let Ok(maximized) = window.is_maximized() else {
         return;
     };
