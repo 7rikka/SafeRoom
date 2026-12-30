@@ -813,3 +813,24 @@
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
+
+/*
+ * 工坊浏览页：左栏标签、筛选条、列表卡三张玻璃卡贴满 .view 四边，而
+ * .main → .view → .browse-pane → .browse 这一路都是 overflow: hidden，
+ * --shadow-md（0 10px 26px 主色 14%）的投影在卡片边缘被一刀切掉：
+ * 卡片缝隙里堆着阴影、外沿却干干净净，左下角 / 右侧还露出硬边。
+ *
+ * 裁剪本来只该由内部滚动容器（.results / .rail-scroll）负责，这里把外层放开，
+ * 让投影画进 .main 四周的 25px 留白里自然衰减。只在 browse-fit 状态下生效，
+ * 切到解析页签即恢复原样（解析页卡片是整页滚动，体积正常，不受影响）。
+ *
+ * .main 的那条还要限定「工坊页当前可见」：切到别的页时工坊的 .page 只是
+ * display: none 藏起来，.view.browse-fit 仍在 DOM 里，不排除掉的话首页 / 下载页
+ * 的 .main 也会被一起放开裁剪，其它页的溢出就漏出来了。
+ */
+[data-skin="wuli"] #app .main:has(> .page:not([style*="display: none"]) .view.browse-fit),
+[data-skin="wuli"] #app .view.browse-fit,
+[data-skin="wuli"] #app .view.browse-fit > .browse-pane,
+[data-skin="wuli"] #app .view.browse-fit .browse {
+  overflow: visible;
+}
