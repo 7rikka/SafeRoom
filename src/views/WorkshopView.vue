@@ -184,6 +184,29 @@ const browseMounted = ref(tab.value === "browse");
 const viewEl = ref<HTMLElement | null>(null);
 let browseScroll = 0;
 
+/**
+ * 滚动条槽宽。
+ *
+ * 全局 `.view` 是 `scrollbar-gutter: stable`（右侧常驻 10px 槽），但工坊页的滚动都在
+ * 容器里：浏览是 `.results`、合集是 `.col-list`、简介是 `.bb`，外层不该白占一条槽
+ * （那会让左右 padding 虽然都是 26，右边看起来却多了 10px）。这里把 `.view` 覆盖成
+ * auto：只有解析结果超过一屏、真的出现整页滚动条时才有滚动条。
+ *
+ * 真出现时量出它占的宽度写到 `--sb-gutter` 上，右内边距扣掉，内容左右仍对齐 26px
+ * ——和下载页同一个约定。用 ResizeObserver 而不是只跑一次：页面被 v-show 藏着时
+ * 宽度是 0，切过来才量得到；滚动条出现 / 消失时内容宽度变化也会触发。
+ */
+let viewGutterRO: ResizeObserver | null = null;
+
+function measureGutter() {
+  const el = viewEl.value;
+  if (!el || !el.offsetWidth) return;
+  const next = `${Math.max(0, el.offsetWidth - el.clientWidth)}px`;
+  if (el.style.getPropertyValue("--sb-gutter") !== next) {
+    el.style.setProperty("--sb-gutter", next);
+  }
+}
+
 watch(tab, async (next, prev) => {
   if (next === "browse") browseMounted.value = true;
   const el = viewEl.value;
@@ -192,6 +215,7 @@ watch(tab, async (next, prev) => {
   // 等 DOM 切换（display 变化）落地再设，否则 scrollTop 还是被夹在 0
   await nextTick();
   el.scrollTop = next === "browse" ? browseScroll : 0;
+  measureGutter();
 });
 
 function setTab(next: WorkshopTab) {
@@ -354,10 +378,17 @@ onMounted(() => {
   document.addEventListener("keydown", onDocKeydown);
   // 星标状态、收藏弹窗都要这份数据；内部只读一次盘，重复调用无副作用
   void favorites.load();
+  if (viewEl.value) {
+    viewGutterRO = new ResizeObserver(measureGutter);
+    viewGutterRO.observe(viewEl.value);
+  }
+  measureGutter();
 });
 onUnmounted(() => {
   document.removeEventListener("mousedown", onDocMouseDown);
   document.removeEventListener("keydown", onDocKeydown);
+  viewGutterRO?.disconnect();
+  viewGutterRO = null;
 });
 
 /** 简介里的工坊链接：就地解析，不用去浏览器 */
@@ -1808,9 +1839,22 @@ function openInSteam(id: string) {
   height: 100%;
   overflow-y: auto;
   padding: 22px 26px 30px;
+  /* 外层不预留滚动条槽：工坊页的滚动都在容器里（浏览 .results / 合集 .col-list /
+     简介 .bb），全局 `.view` 的 `scrollbar-gutter: stable` 会在右侧白占 10px，
+     左右 padding 明明都是 26，看起来右边却宽一截。auto 只在解析结果超过一屏时
+     才按需出现滚动条。 */
+  scrollbar-gutter: auto;
   /* 纵向弹性：结果卡片能吃掉剩余高度，简介不再被钉死在 240px、下面空一大片 */
   display: flex;
   flex-direction: column;
+}
+
+/*
+ * 解析页结果超过一屏时按需出现滚动条（不常驻）：把量出来的滚动条宽（--sb-gutter，
+ * 见 measureGutter）从右内边距扣掉，内容左右仍对齐 26px；没滚动条时是 26。
+ */
+.view {
+  padding-right: max(0px, calc(26px - var(--sb-gutter, 0px)));
 }
 
 /* 合集视图：整页不滚，只有中间那个文件列表自己滚。
