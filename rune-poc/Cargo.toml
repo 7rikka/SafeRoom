@@ -28,6 +28,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6
     "media",
     "windows-media",
     "audio-decode",
+    # 弹窗 / 抽屉 / 右键菜单的 backdrop_blur 需要 rune-render-fx（layer-effects）；
+    # 不开时 debug 构建只要出现半透明遮罩就会触发
+    # `Kind::BackdropBlur queried without BACKDROP_BLUR_HOOK registered` 断言崩溃
+    "layer-effects",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "14ea76ef0f8c0c91637b6aad184049675e650d5c", default-features = false, features = ["shell-layout"] }
 serde = { version = "1", features = ["derive"] }
