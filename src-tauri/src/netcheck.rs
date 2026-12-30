@@ -485,17 +485,50 @@ fn check_servers(ctx: &Ctx) -> Item {
 }
 
 /// 在线更新：`latest.json` 所在的地址（可被用户改成自己的静态站）。
+///
+/// 默认地址是 GitHub 原始线路，国内可能直连不通——所以和真正的「检查更新」
+/// 一样按 `update::candidate_urls` 逐条试，哪条通就报哪条，免得更新明明能用、
+/// 这里却报红。
 fn check_update(ctx: &Ctx) -> Item {
     const ID: &str = "update";
     const LABEL: &str = "在线更新";
-    let target = ctx.settings.update_url();
     let started = Instant::now();
     let agent = match ctx.agent() {
         Ok(a) => a,
         Err(e) => return agent_failed(e),
     };
-    let outcome = agent.get(&target).call();
-    finish(ID, LABEL, target, started, outcome_status(outcome), "检查更新".into())
+    let primary = ctx.settings.update_url();
+    let candidates = crate::update::candidate_urls(&primary);
+    let mut first_failure: Option<(String, ureq::Error)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        match agent.get(candidate).call() {
+            Ok(resp) => {
+                let detail = if index == 0 {
+                    "检查更新（原始线路）".to_string()
+                } else {
+                    "检查更新（中转线路）".to_string()
+                };
+                return finish(
+                    ID,
+                    LABEL,
+                    candidate.clone(),
+                    started,
+                    Ok(crate::netstat::status_code(&resp)),
+                    detail,
+                );
+            }
+            Err(err) => {
+                if first_failure.is_none() {
+                    first_failure = Some((candidate.clone(), err));
+                }
+            }
+        }
+    }
+    match first_failure {
+        // 全部失败时把第一条（原始线路）的失败原因报出去，和只填一条地址时口径一致
+        Some((target, err)) => finish(ID, LABEL, target, started, Err(err), "检查更新".to_string()),
+        None => unreachable!("candidate_urls 至少返回一条线路"),
+    }
 }
 
 /// 只需状态码的调用：统一把 `Response` 折成 `Result<u16, Error>`。

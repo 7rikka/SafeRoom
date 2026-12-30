@@ -606,7 +606,7 @@ pub struct Settings {
     /// 启动后自动查一次更新
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
-    /// `latest.json` 的地址；留空时用内置默认（同一个 Worker）
+    /// `latest.json` 的地址；留空时用内置默认（GitHub 原始线路，失败自动回退中转）
     #[serde(default = "default_update_url")]
     pub update_url: String,
     /// 打开 / 关闭调试窗口的快捷键（默认 `Ctrl+F12`）
@@ -1202,10 +1202,10 @@ impl Settings {
         }
     }
 
-    /// 更新地址；没填就用默认中转
+    /// 更新地址；没填（或还留着旧版内置 Worker 地址）就用默认的 GitHub 原始线路
     pub fn update_url(&self) -> String {
         let raw = self.update_url.trim();
-        if raw.is_empty() {
+        if raw.is_empty() || raw == crate::update::LEGACY_UPDATE_URL {
             crate::update::DEFAULT_UPDATE_URL.to_string()
         } else {
             raw.to_string()

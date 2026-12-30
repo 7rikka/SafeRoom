@@ -22,10 +22,17 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MANIFEST = join(ROOT, "latest.json");
-/** 默认下载前缀：和内置中转是同一个 Worker */
-const DEFAULT_URL_BASE = "https://server.l4d2game.workers.dev/download";
+/**
+ * 默认下载前缀：GitHub Release 的原始地址（`…/releases/download/<tag>`）。
+ *
+ * tag 约定为 `v<版本号>`；客户端下载时会从这条原始地址开始，连不上再自动
+ * 回退到内置的中转线路（见 `src-tauri/src/update.rs` 的 `candidate_urls`），
+ * 所以清单里写的永远是 GitHub 原始地址，不要写成某个中转。
+ */
+const DEFAULT_RELEASE_BASE = "https://github.com/7rikka/s/releases/download";
 const PLATFORM_KEY = "windows-x86_64";
-const CHANNELS = ["stable", "beta"];
+/** 两条产品线：Tauri 主线（stable / beta）与 Rune 版（rune / rune-beta） */
+const CHANNELS = ["stable", "beta", "rune", "rune-beta"];
 
 function fail(message) {
   console.error(`\n[release] ${message}\n`);
@@ -39,7 +46,7 @@ function parseArgs(argv) {
     notes: "",
     installer: "",
     targetDir: "",
-    urlBase: DEFAULT_URL_BASE,
+    urlBase: "",
     dryRun: false,
     verify: false,
   };
@@ -82,12 +89,12 @@ function parseArgs(argv) {
           [
             "用法: node scripts/release.mjs [选项]",
             "",
-            "  --channel stable|beta   要发布的频道（必填，--verify 除外）",
+            "  --channel stable|beta|rune|rune-beta   要发布的频道（必填，--verify 除外）",
             "  --version <x.y.z>       默认读 package.json",
             "  --notes <文字>          这个版本的更新说明",
-            "  --installer <路径>      直接指定安装包，跳过自动查找",
+            "  --installer <路径>      直接指定安装包，跳过自动查找（rune / rune-beta 必须指定）",
             "  --target-dir <路径>     cargo target 目录（默认 src-tauri/target）",
-            "  --url-base <前缀>       下载地址前缀，默认内置中转",
+            "  --url-base <前缀>       下载地址前缀，默认 GitHub Release 原始地址（v<版本号>）",
             "  --dry-run               只打印结果，不写 latest.json",
             "  --verify                只检查清单里每个平台的 sha256 是否齐全",
           ].join("\n"),
@@ -197,19 +204,30 @@ async function main() {
   const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
   const version = opts.version || pkg.version;
   if (!/^\d+\.\d+\.\d+/.test(version)) fail(`版本号不像版本号：${version}`);
-  // 频道和版本号要对得上：beta 频道的版本号带 -beta，stable 不带
-  if (opts.channel === "beta" && !/-beta/.test(version)) {
-    console.warn(`[release] 提醒：在 beta 频道发 ${version}（不带 -beta 后缀）`);
+  // 频道和版本号要对得上：带 beta 的频道版本号带 -beta，正式频道不带
+  const beta = opts.channel.endsWith("beta");
+  if (beta && !/-beta/.test(version)) {
+    console.warn(`[release] 提醒：在 ${opts.channel} 频道发 ${version}（不带 -beta 后缀）`);
   }
-  if (opts.channel === "stable" && /-beta/.test(version)) {
-    fail(`stable 频道不能发带 -beta 的版本：${version}`);
+  if (!beta && /-beta/.test(version)) {
+    fail(`${opts.channel} 频道不能发带 -beta 的版本：${version}`);
   }
 
-  const installer = opts.installer ? resolve(opts.installer) : findInstaller(version, opts.targetDir);
+  let installer;
+  if (opts.installer) {
+    installer = resolve(opts.installer);
+  } else if (opts.channel.startsWith("rune")) {
+    // Rune 版是单文件便携 exe（没有 NSIS 安装包），产物名随构建而定，不猜
+    fail(`Rune 版请用 --installer 指定单文件 exe 的路径`);
+  } else {
+    installer = findInstaller(version, opts.targetDir);
+  }
   if (!existsSync(installer)) fail(`安装包不存在：${installer}`);
   const size = statSync(installer).size;
   const sha256 = await sha256Of(installer);
-  const url = `${opts.urlBase.replace(/\/+$/, "")}/${basename(installer)}`;
+  // 默认写 GitHub Release 原始地址；客户端下载时会自动回退到内置中转
+  const urlBase = opts.urlBase.trim() || `${DEFAULT_RELEASE_BASE}/v${version}`;
+  const url = `${urlBase.replace(/\/+$/, "")}/${basename(installer)}`;
 
   const entry = manifest.channels[opts.channel];
   if (!entry) fail(`latest.json 里没有「${opts.channel}」频道`);
@@ -236,7 +254,8 @@ async function main() {
   console.log(`  file    : ${basename(installer)}（${(size / 1024 / 1024).toFixed(1)} MB）`);
   console.log(`  sha256  : ${sha256}`);
   console.log(`  url     : ${url}`);
-  console.log("\n接下来要把安装包和 latest.json 都传到服务器上，客户端才拿得到。");
+  console.log("\n接下来把安装包传到 GitHub Release（tag 与 url 里的 v<版本号> 一致），");
+  console.log("并把 latest.json 推到仓库根目录（master 分支），客户端才能通过原始线路或中转拿到。");
 }
 
 main().catch((err) => fail(err?.stack || String(err)));

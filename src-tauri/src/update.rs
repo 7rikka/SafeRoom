@@ -8,6 +8,12 @@
 //! 「有人把安装包换掉」不够看；sha1 只能挡住传输损坏，而传输损坏本来就是 HTTPS
 //! 在管的事。sha256 至少要求攻击者构造真正的原像。
 //!
+//! 更新线路：清单和安装包都以 **GitHub 原始地址**为准（仓库根目录的 `latest.json`、
+//! Release 里的发行版）。国内直连 GitHub 经常不通，所以每条 GitHub 地址都会再派生
+//! 几条 URL 前缀式中转（见 `GITHUB_MIRRORS`），按「原始线路 → 各中转」顺序回退；
+//! 安装包每条线路都会重新按清单里的 sha256 校验，中转改不动内容。
+//! 用户在「设置 → 更新」里自己填了非 GitHub 的地址时，只走那一条，不套中转。
+//!
 //! `latest.json` 约定（放在项目根，随便挂静态站或同一个 Worker 都行）：
 //!
 //! ```json
@@ -20,13 +26,15 @@
 //!       "notes": "改了什么",
 //!       "platforms": {
 //!         "windows-x86_64": {
-//!           "url": "https://example.com/SafeRoom_0.2.0_x64-setup.exe",
+//!           "url": "https://github.com/7rikka/s/releases/download/v0.2.0/SafeRoom_0.2.0_x64-setup.exe",
 //!           "sha256": "…64 位小写十六进制…",
 //!           "size": 12345678
 //!         }
 //!       }
 //!     },
-//!     "beta": { … 同结构 … }
+//!     "beta": { … 同结构 … },
+//!     "rune": { … Rune 版（rune-version 分支）… },
+//!     "rune-beta": { … Rune 版的测试通道 … }
 //!   }
 //! }
 //! ```
@@ -40,11 +48,74 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 
-/// 没在设置里填地址时用的默认位置（和服务器中转同一个 Worker）
-pub const DEFAULT_UPDATE_URL: &str = "https://server.l4d2game.workers.dev/latest.json";
+/// 没在设置里填地址时用的默认位置：GitHub 仓库根目录的 `latest.json`（原始线路）。
+pub const DEFAULT_UPDATE_URL: &str =
+    "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+/// 旧版本的默认地址（内置 Worker）。
+///
+/// 老配置里存的如果还是这个值，`Settings::update_url` 会当成「没填」，改走新的
+/// GitHub 线路——否则老用户升级后会一直停在旧地址上，拿不到新清单。
+pub const LEGACY_UPDATE_URL: &str = "https://server.l4d2game.workers.dev/latest.json";
+/// 国内能用的 GitHub 中转（URL 前缀式：`https://<中转>/<原始完整地址>`）。
+///
+/// 只收录实测能通、同时支持仓库 raw 文件与 Release 附件的；中转没有 SLA，
+/// 所以永远排在原始线路之后当兜底。只对公开仓库有效，不能带 token 用。
+pub const GITHUB_MIRRORS: [&str; 4] = [
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://ghproxy.net/",
+    "https://ghproxy.com/",
+];
 /// 支持的两个频道
 pub const CHANNELS: [&str; 2] = ["stable", "beta"];
 const MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// 给定一个 GitHub 原始地址，按优先级列出候选线路：原始线路 → 各中转。
+///
+/// - 不是 GitHub 的地址（用户在设置里填的自定义静态站）原样返回一条，不套中转；
+/// - 中转是「把完整 URL 拼在前面」的形式，`raw.githubusercontent.com` 的清单和
+///   `github.com` 的 Release 附件都认；
+/// - jsDelivr 只能取仓库文件、取不到 Release 附件，而且缓存较久，所以只给清单
+///   地址追加一条当最后兜底。重复地址会去掉，保持首次出现的顺序。
+pub fn candidate_urls(primary: &str) -> Vec<String> {
+    let primary = primary.trim();
+    let mut urls = vec![primary.to_string()];
+    if !is_github_url(primary) {
+        return urls;
+    }
+    for mirror in GITHUB_MIRRORS {
+        let wrapped = format!("{mirror}{primary}");
+        if !urls.contains(&wrapped) {
+            urls.push(wrapped);
+        }
+    }
+    if let Some(jsdelivr) = jsdelivr_url(primary) {
+        if !urls.contains(&jsdelivr) {
+            urls.push(jsdelivr);
+        }
+    }
+    urls
+}
+
+/// 只有 GitHub 的地址才派生中转：仓库文件（raw）或 Release 附件（github.com）。
+fn is_github_url(url: &str) -> bool {
+    url.starts_with("https://raw.githubusercontent.com/")
+        || url.starts_with("https://github.com/")
+}
+
+/// `https://raw.githubusercontent.com/<owner>/<repo>/<branch>/<path>`
+/// → `https://cdn.jsdelivr.net/gh/<owner>/<repo>@<branch>/<path>`
+fn jsdelivr_url(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("https://raw.githubusercontent.com/")?;
+    let mut parts = rest.splitn(4, '/');
+    let owner = parts.next().filter(|s| !s.is_empty())?;
+    let repo = parts.next().filter(|s| !s.is_empty())?;
+    let branch = parts.next().filter(|s| !s.is_empty())?;
+    let path = parts.next().filter(|s| !s.is_empty())?;
+    Some(format!(
+        "https://cdn.jsdelivr.net/gh/{owner}/{repo}@{branch}/{path}"
+    ))
+}
 
 #[derive(Debug, Deserialize)]
 struct LatestFile {
@@ -152,6 +223,9 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 /// 查一次更新。`current` 是当前程序版本（来自 tauri 的 package 版本）。
+///
+/// 按 `candidate_urls` 的顺序逐条尝试：原始 GitHub 线路先试，失败再依次走中转；
+/// 拿到第一份能解析的清单就返回。只填了一条的自定义地址不会套中转。
 pub fn check(url: &str, channel: &str, proxy: Option<&str>, current: &str) -> AppResult<UpdateCheck> {
     let channel = if CHANNELS.contains(&channel) {
         channel.to_string()
@@ -159,21 +233,53 @@ pub fn check(url: &str, channel: &str, proxy: Option<&str>, current: &str) -> Ap
         "stable".to_string()
     };
     let agent = agent(proxy)?;
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|err| match err {
-            ureq::Error::StatusCode(404) => {
-                AppError::other("更新地址上没有 latest.json（404）：检查「设置 → 更新」里的地址")
+    let candidates = candidate_urls(url);
+    if candidates.len() == 1 {
+        return fetch_latest(&agent, &candidates[0], &channel, current);
+    }
+    let mut failures = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        match fetch_latest(&agent, candidate, &channel, current) {
+            Ok(info) => {
+                if index > 0 {
+                    crate::logs::net("update", format!("更新清单改走中转线路：{candidate}"));
+                }
+                return Ok(info);
             }
-            ureq::Error::StatusCode(code) => {
-                AppError::other(format!("更新服务器返回 HTTP {code}"))
+            Err(err) => {
+                crate::logs::warn(
+                    "update",
+                    format!("更新清单线路不可用（{candidate}）：{err}"),
+                );
+                failures.push(format!("  {candidate}\n    {err}"));
             }
-            other => AppError::other(format!("连不上更新服务器：{other}")),
-        })?;
+        }
+    }
+    Err(AppError::other(format!(
+        "所有更新线路都没拿到 latest.json：\n{}",
+        failures.join("\n")
+    )))
+}
+
+/// 从单条线路拉 `latest.json` 并解析。
+fn fetch_latest(
+    agent: &ureq::Agent,
+    url: &str,
+    channel: &str,
+    current: &str,
+) -> AppResult<UpdateCheck> {
+    let response = agent.get(url).call().map_err(|err| match err {
+        ureq::Error::StatusCode(404) => {
+            AppError::other("更新地址上没有 latest.json（404）：检查「设置 → 更新」里的地址")
+        }
+        ureq::Error::StatusCode(code) => {
+            AppError::other(format!("更新服务器返回 HTTP {code}"))
+        }
+        other => AppError::other(format!("连不上更新服务器：{other}")),
+    })?;
     let text = crate::netstat::try_read_text(response, crate::netstat::NetKind::Update)
         .map_err(|err| AppError::other(format!("读更新信息失败：{err}")))?;
-    parse_latest(&text, &channel, current)
+    parse_latest(&text, channel, current)
 }
 
 /// 解析 `latest.json`（单独拆出来，好写单测）。
@@ -215,6 +321,10 @@ pub fn parse_latest(text: &str, channel: &str, current: &str) -> AppResult<Updat
 ///
 /// `sha256` 为空一律拒绝：没有摘要就没法确认「下到的确实是发布者那份」，装了等于
 /// 盲目信任中间链路。宁可让用户看到一句明确的错误，也不要静默装一个来路不明的东西。
+///
+/// 下载地址同样按 `candidate_urls` 生成候选：GitHub Release 原始地址先试，连不上
+/// 或者下回来的内容校验不过，就换下一条中转重下。每条线路都按同一份 sha256 校验，
+/// 中转换不掉安装包。
 pub fn download(
     url: &str,
     sha256: Option<&str>,
@@ -253,6 +363,42 @@ pub fn download(
     prune_old_installers(out_dir, &target);
 
     let agent = agent(proxy)?;
+    let candidates = candidate_urls(url);
+    if candidates.len() == 1 {
+        return download_once(&agent, &candidates[0], &expected, &target, &mut on_progress)
+            .map(|()| target);
+    }
+    let mut failures = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        match download_once(&agent, candidate, &expected, &target, &mut on_progress) {
+            Ok(()) => {
+                if index > 0 {
+                    crate::logs::net("update", format!("安装包改从中转线路下载：{candidate}"));
+                }
+                return Ok(target);
+            }
+            Err(err) => {
+                // 换下一条线路前把半截文件清掉：不然下一次失败时可能留着上一轮的残片
+                let _ = std::fs::remove_file(&target);
+                crate::logs::warn("update", format!("下载线路不可用（{candidate}）：{err}"));
+                failures.push(format!("  {candidate}\n    {err}"));
+            }
+        }
+    }
+    Err(AppError::other(format!(
+        "所有下载线路都没下到安装包：\n{}",
+        failures.join("\n")
+    )))
+}
+
+/// 从一条线路下载并校验。成功时文件已落在 `target` 且摘要一致；失败时调用方负责清掉它。
+fn download_once(
+    agent: &ureq::Agent,
+    url: &str,
+    expected: &str,
+    target: &std::path::Path,
+    on_progress: &mut impl FnMut(&str, u64, u64),
+) -> AppResult<()> {
     let response = agent
         .get(url)
         .call()
@@ -269,7 +415,7 @@ pub fn download(
         response.into_body().into_reader(),
         crate::netstat::NetKind::Update,
     );
-    let mut file = std::fs::File::create(&target)?;
+    let mut file = std::fs::File::create(target)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut done = 0u64;
@@ -286,7 +432,6 @@ pub fn download(
         hasher.update(&buffer[..read]);
         done += read as u64;
         if done > MAX_DOWNLOAD_BYTES {
-            let _ = std::fs::remove_file(&target);
             return Err(AppError::other("安装包超过 1GB，已中止并删除"));
         }
         // 150ms 一报：几十毫秒一条事件会把界面刷爆，人眼也看不清
@@ -301,13 +446,12 @@ pub fn download(
     on_progress("verify", done, done);
     let actual = hex(&hasher.finalize());
     if actual != expected {
-        let _ = std::fs::remove_file(&target);
         return Err(AppError::other(format!(
             "安装包校验失败：sha256 应为 {expected}，实际是 {actual}（文件已删除）"
         )));
     }
     on_progress("done", done, done);
-    Ok(target)
+    Ok(())
 }
 
 /// 清掉更新目录里除 `keep` 之外的安装包。
@@ -475,5 +619,55 @@ mod tests {
         assert!(!dir.join("SafeRoom_0.1.0_x64_en-US.msi").exists());
         assert!(dir.join("readme.txt").exists(), "非安装包不该被删");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn candidate_urls_keep_original_first_then_mirrors() {
+        // 清单地址：原始 GitHub → 4 条前缀中转 → jsDelivr 兜底
+        let raw = "https://raw.githubusercontent.com/7rikka/s/master/latest.json";
+        let urls = candidate_urls(raw);
+        assert_eq!(urls[0], raw, "原始线路永远排第一");
+        assert_eq!(urls.len(), 1 + GITHUB_MIRRORS.len() + 1);
+        assert_eq!(
+            urls[1],
+            "https://gh-proxy.com/https://raw.githubusercontent.com/7rikka/s/master/latest.json"
+        );
+        assert_eq!(
+            urls.last().unwrap(),
+            "https://cdn.jsdelivr.net/gh/7rikka/s@master/latest.json"
+        );
+
+        // Release 附件：原始地址 + 前缀中转；jsDelivr 取不到 release，不该出现
+        let asset =
+            "https://github.com/7rikka/s/releases/download/v0.1.0/SafeRoom_0.1.0_x64-setup.exe";
+        let asset_urls = candidate_urls(asset);
+        assert_eq!(asset_urls[0], asset);
+        assert_eq!(asset_urls.len(), 1 + GITHUB_MIRRORS.len());
+        assert_eq!(
+            asset_urls[1],
+            format!("https://gh-proxy.com/{asset}")
+        );
+        assert!(asset_urls.iter().all(|u| !u.contains("jsdelivr")));
+
+        // 自定义静态站不套中转，原样一条
+        let custom = "https://example.com/downloads/latest.json";
+        assert_eq!(candidate_urls(custom), vec![custom.to_string()]);
+        // 前后空白顺手清掉
+        assert_eq!(
+            candidate_urls("  https://example.com/a.json  "),
+            vec!["https://example.com/a.json".to_string()]
+        );
+    }
+
+    #[test]
+    fn jsdelivr_url_only_for_raw_repo_files() {
+        assert_eq!(
+            jsdelivr_url("https://raw.githubusercontent.com/7rikka/s/master/latest.json")
+                .as_deref(),
+            Some("https://cdn.jsdelivr.net/gh/7rikka/s@master/latest.json")
+        );
+        // 路径段不齐 / 不是 raw 域名都不生成
+        assert!(jsdelivr_url("https://raw.githubusercontent.com/7rikka/s/master").is_none());
+        assert!(jsdelivr_url("https://github.com/7rikka/s/blob/master/latest.json").is_none());
     }
 }

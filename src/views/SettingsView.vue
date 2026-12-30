@@ -3496,7 +3496,8 @@ async function onSyncToSteam() {
               </button>
             </div>
             <p class="note">
-              填 latest.json 的完整地址（支持 http / https）。留空就用内置的中转地址。
+              填 latest.json 的完整地址（支持 http / https）。留空就用内置默认地址（GitHub
+              原始线路，连不上时自动回退到内置中转线路）。
             </p>
           </div>
         </div>
