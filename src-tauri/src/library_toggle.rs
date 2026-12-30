@@ -249,12 +249,16 @@ fn clear_conflicts(addons_dir: &Path, mods_dir: &Path, rel: &str) {
 }
 
 /// addons 里此刻「真的装着」的库内文件，按库内加载顺序排好（给 addonlist 用）。
-fn installed_in_order(ctx: &LibraryContext, installed: &libraries::InstalledAddons) -> Vec<String> {
-    let names: Vec<String> = addons::list_vpks(&ctx.mods_dir)
-        .into_iter()
+fn installed_in_order(
+    ctx: &LibraryContext,
+    all: &[String],
+    installed: &libraries::InstalledAddons,
+) -> Vec<String> {
+    let names: Vec<String> = all
+        .iter()
         // 只看文件在不在：addonlist 马上就要被整份重写，旧条目里的 0/1 不作数
-        .filter(|(rel, _)| installed.has_file(rel))
-        .map(|(rel, _)| base_name(&rel))
+        .filter(|rel| installed.has_file(rel))
+        .map(|rel| base_name(rel))
         .collect();
     // 顺序表里记的是库内相对名，平铺的库（绝大多数）与 addons 里的文件名一致
     ctx.order_store().sort_names(&names)
@@ -494,7 +498,7 @@ pub fn apply(
     // 4) 回读真实状态，把 addonlist.txt 重写成「正好是启用的这些」
     let after = libraries::installed_addons(settings, &ctx.mods_dir)
         .ok_or_else(|| AppError::other("读不到游戏 addons 目录"))?;
-    let in_order = installed_in_order(ctx, &after);
+    let in_order = installed_in_order(ctx, &all, &after);
     match libraries::sync_game_addonlist(Path::new(&game_dir), &in_order) {
         Ok((entries, _)) => {
             report.addonlist_entries = Some(entries);
@@ -716,8 +720,12 @@ pub fn align_addonlist(settings: &Settings, ctx: &LibraryContext) -> Option<usiz
         return None;
     }
     let game_dir = settings.game_dir.as_deref()?;
+    let all: Vec<String> = addons::list_vpks(&ctx.mods_dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
     let installed = libraries::installed_addons(settings, &ctx.mods_dir)?;
-    let in_order = installed_in_order(ctx, &installed);
+    let in_order = installed_in_order(ctx, &all, &installed);
     match libraries::sync_game_addonlist(Path::new(game_dir), &in_order) {
         Ok((entries, _)) => Some(entries),
         Err(err) => {

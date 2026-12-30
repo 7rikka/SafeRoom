@@ -1313,22 +1313,63 @@ pub struct ModDetail {
 /// `<id>/<id>.vpk`。再深就不扫了——游戏本身也不认更深的结构。
 pub fn list_vpks(addons_dir: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
-    collect_vpks(addons_dir, "", &mut out);
-
-    if let Ok(entries) = std::fs::read_dir(addons_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
+    let Ok(entries) = std::fs::read_dir(addons_dir) else {
+        return out;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        // `.saferoom` 之类的隐藏项直接跳过（目录里不会有 vpk，文件也不是 MOD）
+        if name.starts_with('.') {
+            continue;
+        }
+        match entry_kind(&entry) {
+            Some(true) => {
+                if name.to_ascii_lowercase().ends_with(".vpk") {
+                    out.push((name, entry.path()));
+                }
             }
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            // `.saferoom` 之类的隐藏目录里没有 vpk，别浪费一次 read_dir
-            if name.starts_with('.') {
-                continue;
+            Some(false) => subdirs.push((name, entry.path())),
+            None => {}
+        }
+    }
+    // 一层子目录：游戏库的 `workshop/<id>.vpk`、自建库按 MOD 分的 `<id>/<id>.vpk`。
+    // 各目录互不相干，分给几个线程并发枚举——几千个文件夹在机械盘 / 实时扫描下
+    // 逐个 read_dir 要好几秒，并发能让这段时间塌下来。
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1)
+        .min(subdirs.len().max(1));
+    if workers <= 1 {
+        for (dir_name, path) in &subdirs {
+            collect_vpks(path, &format!("{dir_name}/"), &mut out);
+        }
+    } else {
+        let chunk = subdirs.len().div_ceil(workers);
+        let mut parts: Vec<Vec<(String, PathBuf)>> = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = subdirs
+                .chunks(chunk)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for (dir_name, path) in slice {
+                            collect_vpks(path, &format!("{dir_name}/"), &mut local);
+                        }
+                        local
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(local) = handle.join() {
+                    parts.push(local);
+                }
             }
-            collect_vpks(&path, &format!("{name}/"), &mut out);
+        });
+        for part in parts {
+            out.extend(part);
         }
     }
 
@@ -1336,16 +1377,30 @@ pub fn list_vpks(addons_dir: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// 判断一个目录项是文件还是目录：`DirEntry::file_type` 直接读 `read_dir` 已经拿到的
+/// 属性（Windows 上是 `WIN32_FIND_DATA`），不再为每一项多一次 `metadata` 系统调用。
+/// 软链接这类特殊项才回退到跟随目标的 `metadata`。
+fn entry_kind(entry: &std::fs::DirEntry) -> Option<bool> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_symlink() {
+        let meta = std::fs::metadata(entry.path()).ok()?;
+        return Some(meta.is_file());
+    }
+    if ft.is_dir() {
+        Some(false)
+    } else if ft.is_file() {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 fn collect_vpks(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
         if name.starts_with('.') {
@@ -1354,7 +1409,10 @@ fn collect_vpks(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) {
         if !name.to_ascii_lowercase().ends_with(".vpk") {
             continue;
         }
-        out.push((format!("{prefix}{name}"), path));
+        if entry_kind(&entry) != Some(true) {
+            continue;
+        }
+        out.push((format!("{prefix}{name}"), entry.path()));
     }
 }
 
