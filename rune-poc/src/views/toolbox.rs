@@ -41,7 +41,7 @@ struct Tab {
     icon: &'static Icon,
 }
 
-fn tabs() -> [Tab; 9] {
+fn tabs() -> [Tab; 10] {
     [
         Tab { label: "喷漆制作", hint: "图片 → VTF + VMT → VPK", icon: &SPRAY },
         Tab { label: "VPK 工具", hint: "拆包 / 封包 / 结构预览", icon: &VPK },
@@ -52,6 +52,7 @@ fn tabs() -> [Tab; 9] {
         Tab { label: "游戏路径", hint: "官方 VPK / 散装路径与相互覆盖来源", icon: &LAYERS },
         Tab { label: "人物资源", hint: "按人物查看模型、贴图、脚本与语音", icon: &USER },
         Tab { label: "音效缓存", hint: "按目录里的 wav / mp3 重建 sound.cache", icon: &AUDIO },
+        Tab { label: "物品档案", hint: "查看官方物品脚本参数、关联声音并试听", icon: &PACKAGE },
     ]
 }
 
@@ -7907,9 +7908,10 @@ pub fn toolbox_view(s: &App, k: &Kit) -> El {
         6 => vanilla_pane(s, k),
         7 => characters_pane(s, k),
         8 => soundcache_pane(s, k),
+        9 => crate::views::weapon_res::item_archive_pane(s, k),
         i => placeholder_pane(k, i),
     };
-    let fill_pane = matches!(active_tab, 1 | 2 | 5 | 6 | 7 | 8);
+    let fill_pane = matches!(active_tab, 1 | 2 | 5 | 6 | 7 | 8 | 9);
     let body = if fill_pane {
         col()
             .key("tool-pane")

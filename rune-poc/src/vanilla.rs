@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-const PAKS: &[&str] = &[
+pub const PAKS: &[&str] = &[
     "left4dead2",
     "left4dead2_dlc1",
     "left4dead2_dlc2",
@@ -265,5 +265,42 @@ pub fn load(game_dir: Option<&str>) -> Index {
         vpk_sources,
         loose_sources,
         game_dir: dir.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 全局原版索引（武器 / 物品档案解析官方脚本与音效时用）
+// ---------------------------------------------------------------------------
+
+static GAME_DIR: std::sync::OnceLock<std::sync::RwLock<Option<String>>> = std::sync::OnceLock::new();
+static ACTIVE: std::sync::OnceLock<Index> = std::sync::OnceLock::new();
+
+fn dir_cell() -> &'static std::sync::RwLock<Option<String>> {
+    GAME_DIR.get_or_init(|| std::sync::RwLock::new(None))
+}
+
+/// 记录游戏目录（很轻，只存字符串）；真正的原版索引在首次 [`get`] 时按需构建。
+pub fn init(game_dir: Option<&str>) {
+    if let Ok(mut g) = dir_cell().write() {
+        *g = game_dir.map(str::to_owned);
+    }
+}
+
+/// 全局原版索引（按需加载一次，之后进程内复用）。
+pub fn get() -> &'static Index {
+    ACTIVE.get_or_init(|| {
+        let dir = dir_cell().read().ok().and_then(|g| g.clone());
+        load(dir.as_deref())
+    })
+}
+
+impl Index {
+    /// 查一条路径（归一化后）在原版里有哪些来源。
+    pub fn entry_of(&self, path: &str) -> Option<&Entry> {
+        let key = crate::qc::normalize(path);
+        self.entries
+            .binary_search_by(|e| e.path.as_str().cmp(key.as_str()))
+            .ok()
+            .map(|i| &self.entries[i])
     }
 }

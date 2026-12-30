@@ -1316,7 +1316,17 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
 
     // 基础 / 详细 页签
     let mut tabs = row().w_full().gap(4.0).px(22.0).border_sides([0.0, 0.0, 1.0, 0.0], tok::border());
-    for (i, name) in [(0u8, "基础"), (1u8, "详细")] {
+    let has_weapon = s
+        .qc_weapon_report
+        .as_ref()
+        .map(|r| r.is_weapon && !r.weapons.is_empty())
+        .unwrap_or(false);
+    let weapon_count = s.qc_weapon_report.as_ref().map(|r| r.weapons.len()).unwrap_or(0);
+    let mut tab_list: Vec<(u8, &str)> = vec![(0u8, "基础"), (1u8, "详细")];
+    if has_weapon {
+        tab_list.push((2u8, "武器"));
+    }
+    for (i, name) in tab_list {
         let active = s.qc_ui.tab == i;
         let mut t = row()
             .h(36.0)
@@ -1325,7 +1335,12 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             .center_y()
             .cursor(rune::Cursor::Pointer)
             .label(name.to_owned())
-            .on_press(move |s: &mut App, _tx: &mut Tx| s.qc_ui.tab = i)
+            .on_press(move |s: &mut App, _tx: &mut Tx| {
+                s.qc_ui.tab = i;
+                if i == 2 {
+                    crate::views::qc_weapon::ensure_report(s);
+                }
+            })
             .child(
                 text(name.to_owned())
                     .font(TextStyle::new(12.0, if active { 650.0 } else { 400.0 }))
@@ -1333,6 +1348,9 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             );
         if i == 1 && redundant_cnt > 0 {
             t = t.child(badge(&redundant_cnt.to_string(), "warn"));
+        }
+        if i == 2 && weapon_count > 0 {
+            t = t.child(badge(&weapon_count.to_string(), "accent"));
         }
         if active {
             t = t.border_sides([0.0, 0.0, 2.0, 0.0], tok::accent());
@@ -1343,6 +1361,9 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
 
     let mut content: El;
     match &report {
+        Some(_) if s.qc_ui.tab == 2 => {
+            content = crate::views::qc_weapon::weapon_page(s, k);
+        }
         Some(r) => {
             if s.qc_ui.tab == 1 {
                 if let Some(g) = r.graph.as_ref() {
@@ -1379,10 +1400,17 @@ pub fn qc_dialog(s: &App, k: &Kit) -> Option<El> {
             .py(11.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], tok::border())
             .child(
-                text("目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记".to_owned())
-                    .font(TextStyle::new(10.5, 400.0))
-                    .color(tok::text3())
-                    .truncate(),
+                text(
+                    if s.qc_ui.tab == 2 {
+                        "武器改动 · 射速 / 伤害没改时取原版游戏数据，改了取 MOD 的 · 试听为单条音效"
+                    } else {
+                        "目录树 + 引用关系 · 配套文件按「主件 / 配套」成套标记"
+                    }
+                    .to_owned(),
+                )
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tok::text3())
+                .truncate(),
             )
             .child(
                 row()

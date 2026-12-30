@@ -20,8 +20,14 @@ use rune::{
 use rune_kit::Kit;
 
 mod accel;
+mod error;
+mod kv;
+mod qc;
+mod weapons;
+mod weapon_res;
 mod archive;
 mod app_update;
+mod audition;
 mod audit;
 mod bbcode;
 mod bundle;
@@ -404,6 +410,23 @@ struct App {
     detail_qc_open: bool,
     /// 质检弹窗的页签 / 图例筛选 / 目录展开与选中状态
     qc_ui: views::qc_dialog::QcUi,
+    /// 质检「武器」页签：当前 MOD 的武器报告（按 qc_weapon_key 缓存，换 MOD 重新解析）
+    qc_weapon_report: Option<weapons::WeaponReport>,
+    qc_weapon_key: String,
+    /// 多把武器时选中的那把
+    qc_weapon_sel: usize,
+    /// 脚本比对浮层（None = 没打开）
+    qc_diff: Option<views::qc_weapon::DiffView>,
+    /// 音效试听（质检武器页 / 物品档案共用一条播放通道）
+    audition: audition::Audition,
+    /// 工具箱「物品档案」：目录 / 详情 / 分类 / 搜索 / 选中项
+    wr_catalog: Option<weapon_res::ItemCatalog>,
+    wr_detail: Option<weapon_res::ItemDetail>,
+    wr_sel: String,
+    wr_cat: String,
+    wr_query: rune::TextEdit,
+    wr_err: String,
+    wr_loaded: bool,
     /// 详情「附加信息」视图：0 原文 / 1 JSON / 2 表格
     detail_addon_view: usize,
     /// 详情「完整信息」视图：0 表格 / 1 JSON
@@ -3185,6 +3208,9 @@ impl App {
         }
         if i == 6 && self.vn.is_none() && self.vn_error.is_none() {
             self.vn_load();
+        }
+        if i == 9 && !self.wr_loaded {
+            views::weapon_res::load_catalog(self);
         }
     }
 
@@ -7489,6 +7515,18 @@ fn init() -> App {
         detail_lightbox: false,
         detail_qc_open: false,
         qc_ui: views::qc_dialog::QcUi::default(),
+        qc_weapon_report: None,
+        qc_weapon_key: String::new(),
+        qc_weapon_sel: 0,
+        qc_diff: None,
+        audition: audition::Audition::new(),
+        wr_catalog: None,
+        wr_detail: None,
+        wr_sel: String::new(),
+        wr_cat: "all".to_owned(),
+        wr_query: rune::TextEdit::new(""),
+        wr_err: String::new(),
+        wr_loaded: false,
         detail_addon_view: 2,
         detail_field_view: 0,
         detail_unpack: None,
@@ -8138,6 +8176,10 @@ fn setup(s: &mut App, waker: Waker) {
 /// 但只有读数真正更新时才返回 `true`，避免每帧重建整棵视图树造成掉帧。
 fn poll(s: &mut App, _t: f64, tx: &mut Tx) -> bool {
     tx.wake_after(Duration::ZERO);
+    // 音效试听：刷新进度 / 播完自动归位
+    if !s.audition.key.is_empty() {
+        s.audition.tick();
+    }
     if s.font_apply_pending {
         s.font_apply_pending = false;
         let sans = s.font_sans(tx);
@@ -9521,6 +9563,9 @@ fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     if let Some(qd) = views::qc_dialog::qc_dialog(s, k) {
         root = root.child(qd);
+    }
+    if let Some(sd) = views::qc_weapon::script_diff_overlay(s, k) {
+        root = root.child(sd);
     }
     if s.fav_open {
         root = root.child(views::workshop::favorites_dialog(s, k));

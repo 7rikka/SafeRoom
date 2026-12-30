@@ -1275,6 +1275,8 @@ fn qc_entry(root: &Path, m: &ModItem) -> El {
                 s.qc_ui.reset();
             }
             s.detail_qc_open = true;
+            // 顺带解析这个 MOD 的武器改动（有武器改动时质检弹窗会多出「武器」页签）
+            crate::views::qc_weapon::ensure_report(s);
         })
         .child(icon(&SHIELD, 13.0).color(tok::text3()))
         .child(
